@@ -35,12 +35,9 @@ limitations under the License.
 #include "core/distributed_runtime/model_residency_coordinator.h"
 #include "core/distributed_runtime/runtime_options_creator.h"
 #include "core/framework/config/kv_cache_config.h"
-#include "core/framework/config/kv_cache_store_config.h"
 #include "core/framework/config/load_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/parallel_config_validation.h"
-#include "core/framework/config/scheduler_config.h"
-#include "core/framework/config/service_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/model_loader/hf_model_args.h"
 #include "framework/chat_template/chat_template_factory.h"
@@ -64,7 +61,6 @@ namespace xllm {
 
 LLMMaster::LLMMaster(const Options& options)
     : Master(options), master_status_(options.master_status()) {
-  const SchedulerConfig& scheduler_config = SchedulerConfig::get_instance();
 #if defined(USE_NPU)
   resolve_npu_kernel_backend(&options_, /*model_component=*/"causal_lm");
 #endif
@@ -74,22 +70,10 @@ LLMMaster::LLMMaster(const Options& options)
   const std::string& model_type = model_args_.model_type();
   options_.validate(model_type);
   options_.enable_mla(model_args_.enable_mla());
-  const bool use_speculative_engine = options_.num_speculative_tokens() > 0;
-  const EngineType engine_type =
-      use_speculative_engine ? EngineType::SSM : EngineType::LLM;
+  const bool use_speculative_engine = options_.use_speculative_engine();
   const std::optional<std::string> cp_error =
-      validate_context_parallel_config(options_, engine_type, model_type);
+      validate_context_parallel_config(options_, model_type);
   CHECK(!cp_error.has_value()) << cp_error.value();
-
-  if (options_.host_blocks_factor() > 1.0) {
-    const bool supports_host_offload =
-        engine_type == EngineType::LLM ||
-        SpeculativeConfig::supports_host_kv_cache(
-            options_.speculative_algorithm());
-    CHECK(supports_host_offload)
-        << "Basic host KV cache offload supports the LLM engine and "
-           "model-based speculative engines only.";
-  }
 
   if (!use_speculative_engine &&
       (options_.task_type() == "embed" || options_.task_type() == "mm_embed")) {
@@ -100,17 +84,6 @@ LLMMaster::LLMMaster(const Options& options)
 
   runtime::Options engine_options = create_runtime_options(options_, devices_);
 
-  if (use_speculative_engine) {
-    engine_options.draft_model_path(options_.draft_model_path())
-        .num_speculative_tokens(options_.num_speculative_tokens())
-        .speculative_algorithm(options_.speculative_algorithm())
-        .enable_probabilistic_draft(options_.enable_probabilistic_draft())
-        .enable_mtp_draft_body_tp1(options_.enable_mtp_draft_body_tp1())
-        .speculative_suffix_cache_max_depth(
-            options_.speculative_suffix_cache_max_depth())
-        .speculative_suffix_max_cached_requests(
-            options_.speculative_suffix_max_cached_requests());
-  }
   if (use_speculative_engine && !SpeculativeConfig::is_suffix_algorithm(
                                     options_.speculative_algorithm())) {
     speculative_engine_ =
@@ -164,70 +137,13 @@ LLMMaster::LLMMaster(const Options& options)
                                                            engine_options);
     }
     model_args_ = engine->model_args();
-    if (options_.enable_service_routing()) {
-      xservice_client_ = XServiceClient::get_instance();
-      CHECK(xservice_client_->init(options_.etcd_addr().value_or(""),
-                                   options_.instance_name().value_or(""),
-                                   options_.etcd_namespace().value_or("")))
-          << "XServiceClient init fail!";
-    }
   };
   dispatch_engine(
       initialize_engine, llm_engine_.get(), speculative_engine_.get());
   task_type_ = options_.task_type();
 
-  SchedulerOptions scheduler_options;
-  scheduler_options.model_id(engine_options.model_id())
-      .model_impl(engine_options.model_impl())
-      .enable_graph(options_.enable_graph())
-      .disable_graph_warmup(options_.disable_graph_warmup())
-      .enable_fia_decode(engine_options.enable_fia_decode())
-      .enable_prefix_cache(options_.enable_prefix_cache())
-      .enable_in_batch_prefix_cache(
-          KVCacheConfig::get_instance().enable_in_batch_prefix_cache())
-      .max_tokens_per_batch(options_.max_tokens_per_batch())
-      .max_seqs_per_batch(options_.max_seqs_per_batch())
-      .max_concurrent_requests(options_.max_concurrent_requests())
-      .num_response_handling_threads(
-          ServiceConfig::get_instance().num_response_handling_threads())
-      .request_queue_size(options_.request_queue_size())
-      .max_tokens_per_chunk_for_prefill(
-          options_.max_tokens_per_chunk_for_prefill())
-      .num_speculative_tokens(options_.num_speculative_tokens())
-      .speculative_algorithm(options_.speculative_algorithm())
-      .decode_graph_warmup_config(options_.decode_graph_warmup_config())
-      .nnodes(options_.nnodes())
-      .dp_size(options_.dp_size())
-      .cp_size(options_.cp_size())
-      .kv_split_size(options_.kv_split_size_effective())
-      .enable_mix_batch(scheduler_config.enable_mix_batch())
-      .prefill_scheduling_memory_usage_threshold(
-          scheduler_config.prefill_scheduling_memory_usage_threshold())
-      .chunked_match_frequency(scheduler_config.chunked_match_frequency())
-      .aggressive_coeff(scheduler_config.aggressive_coeff())
-      .enable_starve_prevent(scheduler_config.enable_starve_prevent())
-      .starve_threshold(scheduler_config.starve_threshold())
-      .enable_disagg_pd(options_.enable_disagg_pd())
-      .enable_schedule_overlap(options_.enable_schedule_overlap())
-      .enable_chunked_prefill(options_.enable_chunked_prefill())
-      .enable_dp_fair_token_budget(options_.enable_dp_fair_token_budget())
-      .instance_name(options_.instance_name())
-      .instance_role(options_.instance_role())
-      .kv_cache_transfer_mode(options_.kv_cache_transfer_mode())
-      .enable_service_routing(options_.enable_service_routing())
-      .disable_log_stats(options_.disable_log_stats())
-      .priority_strategy(options_.priority_strategy())
-      .enable_profile_step_time(options_.enable_profile_step_time())
-      .enable_profile_token_budget(options_.enable_profile_token_budget())
-      .enable_latency_aware_schedule(options_.enable_latency_aware_schedule())
-      .enable_control_h2d_block_num(
-          KVCacheStoreConfig::get_instance().enable_control_h2d_block_num())
-      .profile_max_prompt_length(options_.profile_max_prompt_length())
-      .enable_profile_kv_blocks(options_.enable_profile_kv_blocks())
-      .disable_ttft_profiling(options_.disable_ttft_profiling())
-      .max_global_ttft_ms(options_.max_global_ttft_ms())
-      .max_global_tpot_ms(options_.max_global_tpot_ms())
-      .server_idx(options_.server_idx());
+  auto* client = init_service_routing();
+  const SchedulerOptions scheduler_options = create_scheduler_options();
   PDServiceOptions response_options =
       make_pd_service_options(options_, model_args_);
   auto create_scheduler = [this,
@@ -245,9 +161,8 @@ LLMMaster::LLMMaster(const Options& options)
   dispatch_engine(
       create_scheduler, llm_engine_.get(), speculative_engine_.get());
 
-  if (options_.enable_service_routing()) {
-    auto& instance_info = scheduler_->get_instance_info();
-    XServiceClient::get_instance()->register_instance(instance_info);
+  if (client != nullptr) {
+    client->register_instance(scheduler_->get_instance_info());
   }
 
   auto initialize_tokenizer = [this](auto* engine) {
@@ -271,8 +186,8 @@ LLMMaster::LLMMaster(const Options& options)
       &options_,
       get_rate_limiter(),
       task_type_,
-      [this](const std::vector<RequestOutput>& outputs) {
-        return handle_rpc_responses(outputs);
+      [client](const std::vector<RequestOutput>& outputs) {
+        return client->generations(outputs);
       });
 }
 
@@ -541,25 +456,8 @@ void LLMMaster::generate() {
   running_.store(false, std::memory_order_relaxed);
 }
 
-bool LLMMaster::handle_rpc_response(const RequestOutput& output) {
-  // response to xllm service to avoid the redirect cost.
-  if (xservice_client_ == nullptr) return false;
-  auto return_status = xservice_client_->generations({output});
-  CHECK_EQ(return_status.size(), 1)
-      << "return size of generations is not equal to 1";
-  return return_status[0];
-}
-
-std::vector<bool> LLMMaster::handle_rpc_responses(
-    const std::vector<RequestOutput>& outputs) {
-  // response to xllm service to avoid the redirect cost.
-  if (xservice_client_ == nullptr)
-    return std::vector<bool>(outputs.size(), false);
-  return xservice_client_->generations(outputs);
-}
-
 bool LLMMaster::sleep() {
-  if (options_.num_speculative_tokens() > 0) {
+  if (options_.use_speculative_engine()) {
     LOG(ERROR) << "Sleep is not supported for speculative engines.";
     return false;
   }
@@ -573,7 +471,7 @@ bool LLMMaster::requires_wakeup() const {
 }
 
 bool LLMMaster::wakeup(const WakeupOptions& options) {
-  if (options_.num_speculative_tokens() > 0) {
+  if (options_.use_speculative_engine()) {
     LOG(ERROR) << "Wakeup is not supported for speculative engines.";
     return false;
   }

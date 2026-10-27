@@ -16,14 +16,12 @@ limitations under the License.
 #pragma once
 
 #include <memory>
-#include <string>
 
 #include "core/distributed_runtime/master.h"
 
 namespace xllm {
 
-std::unique_ptr<Master> create_master(const std::string& backend,
-                                      const Options& options);
+std::unique_ptr<Master> create_master(const Options& options);
 
 std::unique_ptr<Master> fork_generation_master(const Master& master,
                                                const Options& options);

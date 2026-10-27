@@ -234,11 +234,11 @@ TEST(StaticKVTensorAllocatorNpuTest,
     EXPECT_TRUE(views.values[layer][8].eq(9).all().item<bool>());
     EXPECT_TRUE(views.keys[layer][12].eq(17).all().item<bool>());
     EXPECT_TRUE(views.values[layer][12].eq(19).all().item<bool>());
-    EXPECT_TRUE(views.keys[layer][layout.full_read_padding_page()]
+    EXPECT_TRUE(views.keys[layer][layout.full_read_padding_row()]
                     .eq(0)
                     .all()
                     .item<bool>());
-    EXPECT_TRUE(views.values[layer][layout.full_read_padding_page()]
+    EXPECT_TRUE(views.values[layer][layout.full_read_padding_row()]
                     .eq(0)
                     .all()
                     .item<bool>());
@@ -305,11 +305,13 @@ TEST(StaticKVTensorAllocatorNpuTest,
     ASSERT_EQ(live.size(), 1U);
     ASSERT_EQ(state.size(), 1U);
     const int32_t source_id = source.front().id();
-    const int32_t source_page = block_pool->final_full_page(source_id);
-    const int32_t live_page = block_pool->final_full_page(live.front().id());
     std::vector<int32_t> source_rows{source_id};
     std::vector<uint64_t> source_epochs;
     block_pool->append_full_block_rows(source_id, &source_rows, &source_epochs);
+    const int32_t source_page = source_rows.back();
+    std::vector<int32_t> live_pages;
+    block_pool->append_final_full_pages(live, &live_pages);
+    const int32_t live_page = live_pages.front();
     allocator.initialize_full_blocks(source_rows, source_epochs);
     for (size_t layer = 0; layer < views.keys.size(); ++layer) {
       views.keys[layer][source_page].fill_(17);
@@ -372,11 +374,11 @@ TEST(StaticKVTensorAllocatorNpuTest,
     auto reused = history.allocate(/*num_blocks=*/1);
     ASSERT_EQ(reused.size(), 1U);
     ASSERT_EQ(reused.front().id(), source_id);
-    const int32_t reused_page = block_pool->final_full_page(source_id);
-    EXPECT_EQ(reused_page, source_page);
     std::vector<int32_t> reused_rows{source_id};
     std::vector<uint64_t> reused_epochs;
     block_pool->append_full_block_rows(source_id, &reused_rows, &reused_epochs);
+    const int32_t reused_page = reused_rows.back();
+    EXPECT_EQ(reused_page, source_page);
     ASSERT_EQ(reused_epochs.size(), 1U);
     ASSERT_EQ(source_epochs.size(), 1U);
     EXPECT_GT(reused_epochs.front(), source_epochs.front());

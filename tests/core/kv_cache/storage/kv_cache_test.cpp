@@ -296,7 +296,7 @@ TEST(NativeKVCacheTest, FP8PagesMatchBudgetAndKeepLinearStateDtypes) {
   estimate.block_size = 16;
   estimate.cache_size_in_bytes = 1024 * 1024;
   estimate.max_seqs_per_batch = 4;
-  const KVCacheCapacity capacity = KVCacheEstimator(args).estimate(estimate);
+  const KVCacheCapacity capacity = estimate_kv_cache_capacity(args, estimate);
   const KVCacheShape shape(capacity, args, /*world_size=*/1);
   const auto paged = build_paged_cache_partition(CachePartitionId{},
                                                  *capacity.model_layout(),
@@ -1590,7 +1590,6 @@ TEST(KVCacheTest, IndexerInt8ShapeUsesCapacityDecisionWhenGlobalIsAuto) {
   options.indexer_cache_dtype = "int8";
   options.cache_size_in_bytes = 1024 * 1024;
   options.block_size = 16;
-  options.n_local_kv_heads = 2;
 
   const KVCacheCapacity capacity =
       estimate_kv_cache_capacity(model_args, options);
@@ -1617,7 +1616,6 @@ TEST(KVCacheTest, IndexerAutoShapeUsesCapacityDecisionWhenGlobalIsInt8) {
   options.indexer_cache_dtype = "auto";
   options.cache_size_in_bytes = 1024 * 1024;
   options.block_size = 16;
-  options.n_local_kv_heads = 2;
 
   const KVCacheCapacity capacity =
       estimate_kv_cache_capacity(model_args, options);
@@ -1922,7 +1920,6 @@ TEST_F(HostKVCacheTest, HostLinearKPoolOnlyPreservesTailRoleAndAllowsStore) {
   estimate_options.kpool_layout = KPoolCacheLayout::COMPRESSED_WITH_TAIL;
   estimate_options.cache_size_in_bytes = 1024 * 1024;
   estimate_options.block_size = 16;
-  estimate_options.n_local_kv_heads = 1;
   estimate_options.max_seqs_per_batch = 3;
   estimate_options.num_speculative_tokens = 5;
   const KVCacheCapacity capacity =
@@ -2247,7 +2244,6 @@ TEST(KVCacheTest, KPoolShapeRoundTripKeepsRequestTailSeparateFromPages) {
   options.kpool_layout = KPoolCacheLayout::COMPRESSED_WITH_TAIL;
   options.cache_size_in_bytes = 1024 * 1024;
   options.block_size = 16;
-  options.n_local_kv_heads = 1;
   options.max_seqs_per_batch = 3;
   options.num_speculative_tokens = 5;
   const KVCacheCapacity capacity = estimate_kv_cache_capacity(args, options);
@@ -2317,7 +2313,6 @@ TEST(KVCacheTest, SharedKPoolBudgetCoversBothModelsWithoutDoubleCounting) {
   options.kpool_layout = KPoolCacheLayout::COMPRESSED_WITH_TAIL;
   options.cache_size_in_bytes = 64 * 1024;
   options.block_size = 32;
-  options.n_local_kv_heads = 1;
   options.max_seqs_per_batch = 2;
   options.num_speculative_tokens = 5;
   KVCacheEstimateOptions draft_options = options;
@@ -2340,7 +2335,7 @@ TEST(KVCacheTest, SharedKPoolBudgetCoversBothModelsWithoutDoubleCounting) {
       ASSERT_NE(target_cap.num_linear_state_blocks(),
                 draft_cap.num_linear_state_blocks());
       const KVCacheCapacity plan =
-          plan_shared_kpool(target_cap, draft_cap, draft_args);
+          estimate_speculative_kv_cache_capacity(target_cap, draft_cap);
       const int64_t budget = std::min(target_cap.cache_size_in_bytes(),
                                       draft_cap.cache_size_in_bytes());
       const auto measure = [&](const KVCacheCapacity& target_capacity) {
@@ -2394,7 +2389,6 @@ TEST_P(DcpIndexerShapeTest, MatchesCapacityBudget) {
   options.cache_size_in_bytes = 1024 * 1024;
   options.block_size = 16;
   options.world_size = 1;
-  options.n_local_kv_heads = 2;
   options.kv_split_size = effective_kv_split_size();
 
   const auto element_count = [](const std::vector<int64_t>& dims) {

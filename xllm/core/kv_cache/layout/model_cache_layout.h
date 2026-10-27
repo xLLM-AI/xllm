@@ -63,9 +63,6 @@ struct CacheLayoutOptions {
   CacheNamespace cache_namespace = CacheNamespace::MAIN;
   int32_t layerwise_split_size = 1;
   int64_t world_size = 1;
-  std::optional<int64_t> n_local_kv_heads;
-  std::optional<int64_t> n_local_linear_k_heads;
-  std::optional<int64_t> n_local_linear_v_heads;
   int64_t num_speculative_tokens = 0;
   bool enable_prefix_cache = false;
   // Physical format is independent of draft prefix-reuse eligibility.
@@ -164,6 +161,7 @@ class ModelCacheLayout final {
   }
   int64_t head_dim() const { return head_dim_; }
   int64_t index_head_dim() const { return index_head_dim_; }
+  int64_t index_kpool() const { return index_kpool_; }
   const std::vector<CacheAllocationRow>& allocation_rows() const {
     return allocation_rows_;
   }
@@ -245,6 +243,7 @@ class ModelCacheLayout final {
   int64_t n_local_linear_k_heads_;
   int64_t n_local_linear_v_heads_;
   int64_t index_head_dim_ = 0;
+  int64_t index_kpool_ = 0;
   int64_t head_dim_ = 0;
   bool grouped_cache_ = false;
   bool grouped_kv_reuse_ = false;

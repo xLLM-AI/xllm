@@ -39,19 +39,10 @@ namespace xllm {
 
 DiTMaster::DiTMaster(const Options& options) : Master(options) {
   options_.validate(/*model_type=*/"");
-  const std::optional<std::string> cp_error = validate_context_parallel_config(
-      options_, /*engine_type=*/EngineType::DIT, /*model_type=*/"");
+  const std::optional<std::string> cp_error =
+      validate_context_parallel_config(options_, /*model_type=*/"");
   CHECK(!cp_error.has_value()) << cp_error.value();
-  CHECK(!options_.enable_disagg_pd())
-      << "Disaggregated PD is not supported by the DiT engine.";
-  CHECK(options_.host_blocks_factor() <= 1.0)
-      << "Basic host KV cache offload is not supported by the DiT engine.";
-  const DiTRequestPolicy request_policy =
-      resolve_dit_request_policy(options_, options_.model_impl());
-  if (request_policy.required_batch_size.has_value()) {
-    CHECK_EQ(options_.max_requests_per_batch(),
-             *request_policy.required_batch_size);
-  }
+  const auto request_policy = resolve_dit_request_policy(options_);
   request_validator_ = request_policy.validator;
   video_request_policy_ = request_policy.video_request_policy;
   CHECK(video_request_policy_.has_value() ||

@@ -49,7 +49,7 @@ StaticKVBlockPool::StaticKVBlockPool(uint32_t logical_capacity,
     : slots_per_linear_state_(0),
       logical_capacity_(logical_capacity),
       full_read_padding_page_(
-          static_cast<int32_t>(layout.full_read_padding_page())),
+          static_cast<int32_t>(layout.full_read_padding_row())),
       slab_allocator_(std::make_unique<SharedSlabAllocator>(layout)) {
   CHECK_GT(logical_capacity_, 1u);
   CHECK_LE(logical_capacity_,
@@ -320,18 +320,6 @@ void StaticKVBlockPool::append_changed_rows(
     rows->insert(rows->end(), begin, begin + width);
     epochs->emplace_back(allocation_epochs[id]);
   }
-}
-
-int32_t StaticKVBlockPool::final_full_page(int32_t logical_id) const {
-  CHECK(uses_slabs());
-  if (logical_id <= 0) {
-    return logical_id;
-  }
-  std::lock_guard<std::mutex> lock(mutex_);
-  CHECK_LT(static_cast<uint32_t>(logical_id), logical_capacity_);
-  CHECK_NE(logical_states_[0][logical_id], 0u);
-  return physical_rows_[0][static_cast<size_t>(logical_id) *
-                           slab_allocator_->rows_per_block(BlockType::KV)];
 }
 
 void StaticKVBlockPool::append_final_full_pages(

@@ -54,7 +54,7 @@ class KVCapacityPlannerTest : public ::testing::Test {
   }
 
   KVCacheCapacity capacity() const {
-    return KVCacheEstimator(args_).estimate(estimate_);
+    return estimate_kv_cache_capacity(args_, estimate_);
   }
 
   void expect_rejection(KVCacheCapacity target,
@@ -116,7 +116,8 @@ TEST_F(KVCapacityPlannerTest, RejectsGroupedTargetAndKPoolDraftBeforePool) {
       .index_head_dim(8)
       .sliding_window(128)
       .compress_ratios({1, 4, 128});
-  expect_rejection(KVCacheEstimator(grouped).estimate(estimate_), "grouped");
+  expect_rejection(estimate_kv_cache_capacity(grouped, estimate_),
+                   /*reason=*/"grouped");
 }
 
 TEST_F(KVCapacityPlannerTest, RejectsUnsupportedStorageFormatsBeforePool) {
@@ -133,9 +134,6 @@ TEST_F(KVCapacityPlannerTest, RejectsUnsupportedStorageFormatsBeforePool) {
 
 TEST_F(KVCapacityPlannerTest, RejectsIncompatiblePlacementBeforePool) {
   const auto target = capacity();
-  options_.layerwise_split_size(2);
-  expect_rejection(target, "layerwise split");
-  options_.layerwise_split_size(1);
   config_.enable_shared_kv_cache(true);
   expect_rejection(target, "static shared");
 }
@@ -188,10 +186,9 @@ TEST_F(KVCapacityPlannerTest, ReservesHybridStateOnlyWithIndependentKVPool) {
   EXPECT_EQ(target.n_blocks(), 128);
 }
 
-TEST_F(KVCapacityPlannerTest, RequiresFixedMainCacheForTransfer) {
+TEST_F(KVCapacityPlannerTest, RequiresMainCacheForTransfer) {
   auto target = capacity();
   options_.instance_role(InstanceRole::PREFILL);
-  expect_rejection(target, "fixed pool");
   config_.vmm_elastic(false);
   expect_rejection(target, "main cache namespace", &target);
   const auto layout = KVCapacityPlanner::prepare_virtual_memory(

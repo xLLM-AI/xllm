@@ -77,15 +77,11 @@ class StaticKVBlockPool final {
                                 const std::vector<int32_t>& block_ids) const;
   bool uses_slabs() const { return slab_allocator_ != nullptr; }
   // Final page relative to every Full layer's fixed cache base.
-  int32_t final_full_page(int32_t logical_id) const;
   void append_final_full_pages(Slice<Block> blocks,
                                std::vector<int32_t>* pages) const;
-  int32_t scratch_full_page() const { return 0; }
   int32_t full_read_padding_page() const;
 
  private:
-  friend class StaticKVBlockPoolTestPeer;
-
   size_t block_type_index(BlockType type) const;
   std::vector<int32_t> allocate_slab_blocks(size_t num_blocks,
                                             BlockType type,

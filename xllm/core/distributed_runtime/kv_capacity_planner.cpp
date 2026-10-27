@@ -20,9 +20,11 @@ limitations under the License.
 #include <algorithm>
 #include <limits>
 #include <tuple>
+#include <utility>
 
 #include "core/common/metrics.h"
 #include "core/distributed_runtime/distributed_vmm_coordinator.h"
+#include "core/distributed_runtime/worker_step_dispatch.h"
 #include "core/framework/allocator/virtual_memory/physical_page_pool.h"
 #include "core/framework/allocator/vmm_arena_capacity.h"
 #include "core/framework/config/kv_cache_config.h"
@@ -40,14 +42,15 @@ KVCapacityPlanner::KVCapacityPlanner(
     const ModelArgs& model_args,
     const runtime::Options& options,
     torch::ScalarType dtype,
-    int64_t world_size,
     const std::vector<std::shared_ptr<WorkerClient>>& worker_clients,
     int64_t reserved_memory_bytes)
     : model_args_(model_args),
       options_(options),
       worker_clients_(worker_clients),
       dtype_(dtype),
-      world_size_(world_size),
+      world_size_(
+          get_workers_per_dp_rank(worker_clients.size(), options.dp_size()) /
+          options.cp_size()),
       reserved_memory_bytes_(reserved_memory_bytes) {}
 
 KVCacheEstimateContext KVCapacityPlanner::observe_memory() const {
@@ -118,9 +121,6 @@ std::optional<VmmKVLayout> KVCapacityPlanner::prepare_virtual_memory(
                       return device.is_privateuseone();
                     }))
       << "Virtual KV cache requires NPU devices";
-  CHECK(!options.model_id().empty()) << "Virtual KV cache requires a model ID";
-  CHECK_EQ(options.layerwise_split_size(), 1)
-      << "Virtual KV cache does not support layerwise split";
   CHECK(!config.enable_shared_kv_cache())
       << "Virtual memory cannot use static shared KV cache slabs";
 
@@ -142,8 +142,6 @@ std::optional<VmmKVLayout> KVCapacityPlanner::prepare_virtual_memory(
       options.instance_role() != InstanceRole::DEFAULT) {
     CHECK(draft == nullptr && options.cache_namespace() == CacheNamespace::MAIN)
         << "Virtual memory PD requires the main cache namespace only";
-    CHECK(!config.vmm_elastic())
-        << "Virtual memory PD requires a fixed pool (--vmm_elastic=false)";
     CHECK_EQ(state_bytes, 0)
         << "Virtual memory PD supports only K/V/INDEX tensors";
     layout.validate_pd_page_size(page_size);
@@ -180,6 +178,11 @@ KVCachePlan KVCapacityPlanner::plan(const KVCacheCapacity* draft) const {
             options_.encoder_cache_size_bytes(model_args_));
         return coordinator.get_num_total_phy_pages();
       });
+  if (draft && !plan.vmm_layout &&
+      !plan.capacity.model_layout()->is_grouped()) {
+    plan.capacity = estimate_speculative_kv_cache_capacity(
+        std::move(plan.capacity), *draft);
+  }
   GAUGE_SET(total_kv_cache_size_in_kilobytes,
             plan.capacity.cache_size_in_bytes() / 1024);
   return plan;

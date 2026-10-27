@@ -48,7 +48,6 @@ class KVCapacityPlanner final {
       const ModelArgs& model_args,
       const runtime::Options& options,
       torch::ScalarType dtype,
-      int64_t world_size,
       const std::vector<std::shared_ptr<WorkerClient>>& worker_clients,
       int64_t reserved_memory_bytes = 0);
 

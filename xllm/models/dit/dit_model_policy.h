@@ -41,7 +41,6 @@ using DiTRequestValidator = const char* (*)(const DiTRequestParams&);
 struct DiTRequestPolicy {
   std::optional<int32_t> encoder_tp;
   DiTRequestValidator validator = nullptr;
-  std::optional<int32_t> required_batch_size;
   std::optional<VideoRequestPolicy> video_request_policy;
 };
 
@@ -70,7 +69,6 @@ const DiTModelPolicy* find_dit_model_policy(const std::string& model_type);
 std::string resolve_dit_model_type(const std::string& checkpoint_model_type,
                                    const std::string& model_id);
 
-DiTRequestPolicy resolve_dit_request_policy(const Options& options,
-                                            const std::string& model_impl);
+DiTRequestPolicy resolve_dit_request_policy(const Options& options);
 
 }  // namespace xllm

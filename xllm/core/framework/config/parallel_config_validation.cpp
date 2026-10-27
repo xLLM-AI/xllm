@@ -30,8 +30,8 @@ namespace xllm {
 
 std::optional<std::string> validate_context_parallel_config(
     const Options& options,
-    EngineType engine_type,
     const std::string& model_type) {
+  EngineType engine_type(options.backend());
   const int32_t global_world_size = options.nnodes();
   const int32_t cp_size = options.cp_size();
   const int32_t dp_size = options.dp_size();
@@ -98,7 +98,7 @@ std::optional<std::string> validate_context_parallel_config(
   }
 
   if (Platform::is_mlu()) {
-    if (engine_type != EngineType::LLM && engine_type != EngineType::SSM) {
+    if (engine_type != EngineType::LLM) {
       return "MLU CP supports only LLM text generation";
     }
     if (!is_mlu_model_cp_capable(model_type)) {
@@ -130,7 +130,7 @@ std::optional<std::string> validate_context_parallel_config(
   }
 
   if (Platform::is_npu()) {
-    if (engine_type != EngineType::LLM && engine_type != EngineType::SSM) {
+    if (engine_type != EngineType::LLM) {
       return "Model-side CP supports only LLM text generation";
     }
     if (options.task_type() != "generate") {
@@ -138,7 +138,7 @@ std::optional<std::string> validate_context_parallel_config(
     }
     const bool is_python =
         ModelConfig::is_python_model_impl(options.model_impl());
-    if (engine_type == EngineType::SSM &&
+    if (options.use_speculative_engine() &&
         SpeculativeConfig::requires_aux_hidden_capture(
             options.speculative_algorithm()) &&
         (is_python || !is_deepseek_v4_family(model_type))) {
@@ -182,7 +182,7 @@ std::optional<std::string> validate_context_parallel_config(
                "kv_split_size=1";
       }
       if (is_glm5_next) {
-        if (engine_type == EngineType::SSM) {
+        if (options.use_speculative_engine()) {
           return "Python GLM-5 Next CP does not support target-side "
                  "speculative "
                  "verification; run speculation on a cp_size=1 Decode instance";

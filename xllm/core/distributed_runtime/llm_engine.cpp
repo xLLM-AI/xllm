@@ -267,7 +267,6 @@ KVCachePlan LLMEngine::plan_kv_cache(const KVCacheCapacity* draft) {
   return KVCapacityPlanner(args_,
                            options_,
                            dtype_,
-                           dp_local_tp_size_,
                            worker_clients_,
                            initial_weight_reservation_bytes_)
       .plan(draft);

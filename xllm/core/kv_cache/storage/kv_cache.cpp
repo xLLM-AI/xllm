@@ -311,11 +311,7 @@ int64_t KVCache::shared_ssm_scratch_row() const { return 0; }
 int64_t KVCache::shared_full_read_padding_page() const {
   return static_layout_ == nullptr
              ? 0
-             : static_cast<int64_t>(static_layout_->full_read_padding_page());
-}
-
-int64_t KVCache::cache_row_stride(KVCacheTensorRole /*role*/) const {
-  return 1;
+             : static_cast<int64_t>(static_layout_->full_read_padding_row());
 }
 
 int64_t KVCache::linear_state_slot_count() const {
@@ -355,20 +351,6 @@ torch::Tensor KVCache::physical_row_indices(const torch::Tensor& state_ids,
     return linear_state_slots_->slots(state_ids, group);
   }
   return full_block_slots_->slots(state_ids, full_layer_index_);
-}
-
-torch::Tensor KVCache::physical_token_slots(const torch::Tensor& token_slots,
-                                            int64_t block_size) const {
-  if (!token_slots.defined() || static_layout_ == nullptr) {
-    return token_slots;
-  }
-  const torch::Tensor rows = torch::floor_divide(token_slots, block_size);
-  const torch::Tensor physical_rows =
-      physical_row_indices(rows, KVCacheTensorRole::KEY);
-  return torch::where(
-      token_slots.lt(0),
-      token_slots,
-      physical_rows * block_size + torch::remainder(token_slots, block_size));
 }
 
 KVCache KVCache::create_shared_view() const {

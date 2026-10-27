@@ -27,8 +27,6 @@ limitations under the License.
 
 namespace xllm {
 
-class KVCapacityPlanner;
-
 template <typename TargetEngine>
 class SpeculativeEngineBase : public Engine {
  public:
@@ -75,14 +73,6 @@ class SpeculativeEngineBase : public Engine {
   std::vector<RawForwardOutput> collect_step_outputs(const BatchGroup& batch);
 
  private:
-  bool allocate_kv_cache(
-      const ModelArgs& draft_model_args,
-      const KVCapacityPlanner& draft_planner,
-      std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator);
-
-  int64_t calculate_kv_cache(const KVCacheCapacity& target_kv_cache_cap,
-                             const KVCacheCapacity& draft_kv_cache_cap) const;
-
   std::shared_ptr<DistributedWorkerManager> distributed_worker_manager_;
   std::unique_ptr<TargetEngine> engine_;
   ModelArgs model_args_;
