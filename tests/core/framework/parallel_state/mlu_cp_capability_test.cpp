@@ -43,8 +43,10 @@ TEST(MluCpCapabilityTest, AcceptsOrthogonalDeepseekV4TargetAndSuffix) {
                                                 /*engine_type=*/EngineType::LLM,
                                                 /*model_type=*/"deepseek_v4")
                    .has_value());
-  EXPECT_FALSE(validate_context_parallel_config(options,
-                                                /*engine_type=*/EngineType::SSM,
+  Options suffix_decode_options = options;
+  suffix_decode_options.num_speculative_tokens(/*value=*/2);
+  EXPECT_FALSE(validate_context_parallel_config(suffix_decode_options,
+                                                /*engine_type=*/EngineType::LLM,
                                                 /*model_type=*/"deepseek_v4")
                    .has_value());
 }
@@ -105,9 +107,10 @@ TEST(MluCpCapabilityTest, RejectsUnsupportedTopologyAndAcceptsMtp) {
                   .has_value());
 
   Options mtp_options = make_cp_options(kWorldSize);
-  mtp_options.speculative_algorithm("MTP");
+  mtp_options.speculative_algorithm(/*value=*/"MTP")
+      .num_speculative_tokens(/*value=*/2);
   EXPECT_FALSE(validate_context_parallel_config(mtp_options,
-                                                /*engine_type=*/EngineType::SSM,
+                                                /*engine_type=*/EngineType::LLM,
                                                 /*model_type=*/"glm_moe_dsa")
                    .has_value());
 
