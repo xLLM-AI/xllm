@@ -55,6 +55,12 @@ class SpeculativeConfig final {
     return boost::iequals(algorithm, "Suffix");
   }
 
+  template <typename OptionsT>
+  static bool loads_draft_model(const OptionsT& options);
+
+  template <typename FromOptions, typename ToOptions>
+  static void apply_speculative_options(const FromOptions& from, ToOptions& to);
+
   static bool is_mtp_algorithm(std::string_view algorithm) {
     return boost::iequals(algorithm, "MTP");
   }

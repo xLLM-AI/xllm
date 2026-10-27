@@ -31,7 +31,6 @@ namespace xllm {
 namespace {
 
 const EngineType kLlmEngine = EngineType::LLM;
-const EngineType kSsmEngine = EngineType::SSM;
 const EngineType kVlmEngine = EngineType::VLM;
 const std::string kGlm52 = "glm_moe_dsa";
 const std::string kGlm5Next = "glm5_next";
@@ -209,19 +208,17 @@ TEST(NpuCpCapabilityTest, PythonCpPreservesQwenAndRestrictsGlm) {
       .ep_size(16)
       .instance_role(InstanceRole::PREFILL)
       .enable_graph(false)
-      .speculative_algorithm("MTP");
+      .speculative_algorithm(/*value=*/"MTP")
+      .num_speculative_tokens(/*value=*/2);
   EXPECT_FALSE(validate_context_parallel_config(options, kLlmEngine, kQwen3)
                    .has_value());
-  EXPECT_FALSE(validate_context_parallel_config(options, kSsmEngine, kQwen3)
-                   .has_value());
-  EXPECT_FALSE(validate_context_parallel_config(options, kSsmEngine, kGlm52)
+  EXPECT_FALSE(validate_context_parallel_config(options, kLlmEngine, kGlm52)
                    .has_value());
 
-  options.speculative_algorithm("DSpark");
-  EXPECT_NE(validate_context_parallel_config(options, kSsmEngine, kGlm52)
-                .value_or(std::string{})
-                .find(/*str=*/"aux-hidden-capture"),
-            std::string::npos);
+  options.speculative_algorithm(/*value=*/"DSpark")
+      .draft_model_path(/*value=*/"/tmp/draft");
+  EXPECT_TRUE(validate_context_parallel_config(options, kLlmEngine, kGlm52)
+                  .has_value());
 
   options.cp_size(1).instance_role(InstanceRole::DECODE).enable_disagg_pd(true);
   EXPECT_FALSE(validate_context_parallel_config(options, kLlmEngine, kGlm52)
@@ -297,10 +294,17 @@ TEST(NpuCpCapabilityTest, PythonGlm5NextCapabilityGate) {
   EXPECT_FALSE(validate_context_parallel_config(options, kLlmEngine, kGlm5Next)
                    .has_value());
 
-  EXPECT_NE(validate_context_parallel_config(options, kSsmEngine, kGlm5Next)
-                .value_or(std::string{})
-                .find(/*str=*/"target-side speculative verification"),
-            std::string::npos);
+  options.speculative_algorithm(/*value=*/"MTP")
+      .num_speculative_tokens(/*value=*/2)
+      .draft_model_path(/*value=*/"/tmp/draft");
+  EXPECT_EQ(
+      validate_context_parallel_config(options, kLlmEngine, kGlm5Next),
+      std::optional<std::string>{
+          /*value=*/
+          "Python GLM-5 Next CP does not support target-side speculative "
+          "verification; run speculation on a cp_size=1 Decode instance"});
+
+  options.num_speculative_tokens(/*value=*/0).draft_model_path(std::nullopt);
 
   execution_config.enable_graph(/*value=*/false);
   for (int32_t dp_size : {1, 2}) {
@@ -404,8 +408,9 @@ TEST(NpuCpCapabilityTest, PythonGlmMtpSupportsCpWithDecodeAclGraph) {
       .ep_size(1)
       .instance_role(InstanceRole::DEFAULT)
       .enable_graph(true)
-      .speculative_algorithm("MTP");
-  EXPECT_FALSE(validate_context_parallel_config(options, kSsmEngine, kGlm52)
+      .speculative_algorithm(/*value=*/"MTP")
+      .num_speculative_tokens(/*value=*/2);
+  EXPECT_FALSE(validate_context_parallel_config(options, kLlmEngine, kGlm52)
                    .has_value());
 
   // The automatic KV split follows CP and uses the same DCP owners during
@@ -413,17 +418,17 @@ TEST(NpuCpCapabilityTest, PythonGlmMtpSupportsCpWithDecodeAclGraph) {
   options.instance_role(InstanceRole::PREFILL).enable_disagg_pd(true);
   options.kv_split_size(/*value=*/0);
   EXPECT_EQ(options.kv_split_size_effective(), 2);
-  EXPECT_FALSE(validate_context_parallel_config(options, kSsmEngine, kGlm52)
+  EXPECT_FALSE(validate_context_parallel_config(options, kLlmEngine, kGlm52)
                    .has_value());
 
   options.cp_size(/*value=*/4);
   EXPECT_EQ(options.kv_split_size_effective(), 4);
-  EXPECT_FALSE(validate_context_parallel_config(options, kSsmEngine, kGlm52)
+  EXPECT_FALSE(validate_context_parallel_config(options, kLlmEngine, kGlm52)
                    .has_value());
 
   options.kv_split_size(/*value=*/1);
   EXPECT_EQ(options.kv_split_size_effective(), 1);
-  EXPECT_FALSE(validate_context_parallel_config(options, kSsmEngine, kGlm52)
+  EXPECT_FALSE(validate_context_parallel_config(options, kLlmEngine, kGlm52)
                    .has_value());
 }
 

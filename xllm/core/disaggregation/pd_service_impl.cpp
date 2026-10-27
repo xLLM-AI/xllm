@@ -25,15 +25,14 @@ limitations under the License.
 #include "api_service/openai_json.h"
 #include "common/options.h"
 #include "common/types.h"
-#include "core/common/types.h"
 #include "core/disaggregation/pd_kv_response.h"
 #include "core/disaggregation/pd_request_converter.h"
 #include "core/disaggregation/pd_response.h"
 #include "core/disaggregation/pd_scheduler.h"
 #include "core/distributed_runtime/distributed_vmm_coordinator.h"
-#include "core/distributed_runtime/engine.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/constrained/json_object_grammar.h"
+#include "core/framework/model/model_args.h"
 #include "core/framework/request/request_output.h"
 #include "core/kv_cache/manager/kv_cache_manager.h"
 #include "core/util/tensor_codec.h"
@@ -71,13 +70,14 @@ std::shared_ptr<const JsonObjectGrammar> PDServiceImpl::get_json_object_grammar(
   std::shared_ptr<const JsonObjectGrammar>& grammar =
       reasoning_enabled ? json_reasoning_grammar_ : json_object_grammar_;
   if (grammar == nullptr) {
-    grammar = JsonObjectGrammar::create_from_tokenizer(
-        *scheduler_.engine_->tokenizer(),
-        scheduler_.engine_->model_args().eos_token_id(),
-        scheduler_.engine_->model_args().stop_token_ids(),
-        scheduler_.engine_->model_args().vocab_size(),
-        reasoning_enabled,
-        error);
+    const ModelArgs* model_args = scheduler_.model_args();
+    grammar =
+        JsonObjectGrammar::create_from_tokenizer(*scheduler_.tokenizer(),
+                                                 model_args->eos_token_id(),
+                                                 model_args->stop_token_ids(),
+                                                 model_args->vocab_size(),
+                                                 reasoning_enabled,
+                                                 error);
   }
   return grammar;
 }
@@ -201,7 +201,7 @@ bool PDServiceImpl::append_vmm_kv_offsets(int32_t dp_rank,
   const bool offsets_available =
       DistributedVmmCoordinator::get_instance().get_vmm_kv_offsets(
           dp_rank,
-          scheduler_.kv_cache_manager_->model_id(),
+          scheduler_.kv_cache_manager()->model_id(),
           block_ids,
           layer_offsets);
   if (!offsets_available) {
@@ -281,9 +281,9 @@ void PDServiceImpl::decode_recv_new_requests(
     std::vector<int32_t> virtual_memory_block_ids;
     append_pd_kv_transfer_groups(
         sequence->kv_state(),
-        has_linear_attention_layers(scheduler_.engine_->model_args()),
+        has_linear_attention_layers(*scheduler_.model_args()),
         resp,
-        scheduler_.kv_cache_manager_->uses_virtual_memory()
+        scheduler_.kv_cache_manager()->uses_virtual_memory()
             ? &virtual_memory_block_ids
             : nullptr);
     if (!append_vmm_kv_offsets(sequence->dp_rank(),

@@ -26,7 +26,6 @@ namespace xllm {
 namespace {
 
 const EngineType kLlmEngine = EngineType::LLM;
-const EngineType kSsmEngine = EngineType::SSM;
 const std::string kDeepSeekV4 = "deepseek_v4";
 const std::string kGlm52 = "glm_moe_dsa";
 
@@ -49,9 +48,11 @@ TEST(MluCpCapabilityTest, AcceptsOrthogonalDeepseekV4TargetAndSuffix) {
   EXPECT_FALSE(
       validate_context_parallel_config(options, kLlmEngine, kDeepSeekV4)
           .has_value());
-  EXPECT_FALSE(
-      validate_context_parallel_config(options, kSsmEngine, kDeepSeekV4)
-          .has_value());
+  Options suffix_decode_options = options;
+  suffix_decode_options.num_speculative_tokens(/*value=*/2);
+  EXPECT_FALSE(validate_context_parallel_config(
+                   suffix_decode_options, kLlmEngine, kDeepSeekV4)
+                   .has_value());
 }
 
 TEST(MluCpCapabilityTest, SupportsGlmPcpDcpAndRejectsLegacyDraftTargets) {
@@ -112,8 +113,9 @@ TEST(MluCpCapabilityTest, RejectsUnsupportedTopologyAndAcceptsMtp) {
           .has_value());
 
   Options mtp_options = make_cp_options(kWorldSize);
-  mtp_options.speculative_algorithm("MTP");
-  EXPECT_FALSE(validate_context_parallel_config(mtp_options, kSsmEngine, kGlm52)
+  mtp_options.speculative_algorithm(/*value=*/"MTP")
+      .num_speculative_tokens(/*value=*/2);
+  EXPECT_FALSE(validate_context_parallel_config(mtp_options, kLlmEngine, kGlm52)
                    .has_value());
 
   Options invalid_kv_split = make_cp_options(kWorldSize);

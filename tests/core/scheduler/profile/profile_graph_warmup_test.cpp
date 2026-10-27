@@ -24,7 +24,6 @@ limitations under the License.
 #include <vector>
 
 #include "core/common/options.h"
-#include "core/distributed_runtime/engine.h"
 #include "core/framework/config/disagg_pd_config.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/kv_cache_config.h"
@@ -37,6 +36,7 @@ limitations under the License.
 #include "core/framework/request/stopping_checker.h"
 #include "core/framework/sampling/sampling_params.h"
 #include "core/kv_cache/manager/kv_cache_manager.h"
+#include "core/scheduler/scheduler_callbacks.h"
 #include "platform/platform.h"
 #include "runtime/decode_graph_bucket.h"
 #include "scheduler/profile/decode_graph_warmup_plan.h"
@@ -144,7 +144,7 @@ DecodeGraphWarmupConfig make_decode_graph_warmup_config(
   return warmup_config;
 }
 
-class RecordingProfileEngine final : public Engine {
+class RecordingProfileEngine final {
  public:
   explicit RecordingProfileEngine(bool overlap = false,
                                   int32_t dp_size = 1,
@@ -152,9 +152,7 @@ class RecordingProfileEngine final : public Engine {
                                   InstanceRole role = InstanceRole::DEFAULT,
                                   int32_t num_speculative_tokens = 0,
                                   bool enable_prefix_cache = false)
-      : overlap_(overlap),
-        linear_attention_(linear_attention),
-        num_speculative_tokens_(num_speculative_tokens) {
+      : overlap_(overlap), linear_attention_(linear_attention) {
     KVCacheManager::Options options;
     options.num_blocks(/*num_blocks=*/64)
         .block_size(/*block_size=*/4)
@@ -229,11 +227,9 @@ class RecordingProfileEngine final : public Engine {
     return std::vector<RawForwardOutput>(batches.size());
   }
 
-  KVCacheManager* kv_cache_manager() const override {
-    return block_manager_.get();
-  }
+  KVCacheManager* kv_cache_manager() const { return block_manager_.get(); }
 
-  const ModelArgs& model_args() const override { return model_args_; }
+  const ModelArgs& model_args() const { return model_args_; }
 
   void set_max_context_len(int32_t max_context_len) {
     model_args_.max_position_embeddings(max_context_len);
@@ -267,7 +263,6 @@ class RecordingProfileEngine final : public Engine {
   bool all_requests_marked_ = true;
   bool overlap_ = false;
   bool linear_attention_ = false;
-  int32_t num_speculative_tokens_ = 0;
   int32_t pending_steps_ = 0;
   std::vector<int32_t> observed_batches_;
   std::vector<size_t> observed_token_lengths_;
@@ -325,7 +320,10 @@ TEST_P(LinearProfileGraphWarmupTest, PrefillWarmupDoesNotSplitIntoChunks) {
       /*linear_attention=*/true,
       InstanceRole::PREFILL,
       std::get<1>(GetParam()));
-  ProfileManager profile_manager(&engine, options(InstanceRole::PREFILL));
+  ProfileManager profile_manager(engine.kv_cache_manager(),
+                                 &engine.model_args(),
+                                 options(/*role=*/InstanceRole::PREFILL),
+                                 make_scheduler_callbacks(&engine));
 
   EXPECT_EQ(engine.prefill_batches(),
             (std::vector<std::vector<int32_t>>{{10}}));
@@ -347,7 +345,10 @@ TEST_P(LinearProfileGraphWarmupTest,
   profile_options.dp_size(3)
       .enable_dp_fair_token_budget(true)
       .max_tokens_per_chunk_for_prefill(-1);
-  ProfileManager profile_manager(&engine, profile_options);
+  ProfileManager profile_manager(engine.kv_cache_manager(),
+                                 &engine.model_args(),
+                                 profile_options,
+                                 make_scheduler_callbacks(&engine));
   EXPECT_EQ(engine.prefill_batches(),
             (std::vector<std::vector<int32_t>>{{10}}));
 }
@@ -366,7 +367,10 @@ TEST_P(LinearProfileGraphWarmupTest, PrefillUsesInjectedFairBudget) {
         .enable_dp_fair_token_budget(true)
         .enable_chunked_prefill(chunked)
         .max_tokens_per_chunk_for_prefill(6);
-    ProfileManager profile_manager(&engine, profile_options);
+    ProfileManager profile_manager(engine.kv_cache_manager(),
+                                   &engine.model_args(),
+                                   profile_options,
+                                   make_scheduler_callbacks(&engine));
     const int32_t expected_tokens = chunked ? 6 : 10;
     EXPECT_EQ(engine.prefill_batches(),
               (std::vector<std::vector<int32_t>>{{expected_tokens}}));
@@ -380,8 +384,11 @@ TEST_P(LinearProfileGraphWarmupTest, PrefillRespectsSequenceLimit) {
       /*linear_attention=*/true,
       InstanceRole::PREFILL,
       std::get<1>(GetParam()));
-  ProfileManager profile_manager(&engine,
-                                 options(InstanceRole::PREFILL, 10, 2));
+  ProfileManager profile_manager(
+      engine.kv_cache_manager(),
+      &engine.model_args(),
+      options(/*role=*/InstanceRole::PREFILL, /*sequence_budget=*/2),
+      make_scheduler_callbacks(&engine));
 
   EXPECT_EQ(engine.prefill_batches(),
             (std::vector<std::vector<int32_t>>{{10}}));
@@ -396,7 +403,10 @@ TEST_P(LinearProfileGraphWarmupTest, EagerWarmupAcceptsMoreThanOneCheckpoint) {
       std::get<1>(GetParam()));
   ProfileManager::Options profile_options = options(InstanceRole::PREFILL);
   profile_options.enable_graph(false);
-  ProfileManager profile_manager(&engine, profile_options);
+  ProfileManager profile_manager(engine.kv_cache_manager(),
+                                 &engine.model_args(),
+                                 profile_options,
+                                 make_scheduler_callbacks(&engine));
   EXPECT_EQ(engine.prefill_batches(),
             (std::vector<std::vector<int32_t>>{{10}}));
   EXPECT_EQ(engine.kv_cache_manager()->num_used_blocks(),
@@ -413,7 +423,10 @@ TEST_P(LinearProfileGraphWarmupTest,
       std::get<1>(GetParam()));
   ProfileManager::Options profile_options = options(InstanceRole::PREFILL);
   profile_options.disable_graph_warmup(true);
-  ProfileManager profile_manager(&engine, profile_options);
+  ProfileManager profile_manager(engine.kv_cache_manager(),
+                                 &engine.model_args(),
+                                 profile_options,
+                                 make_scheduler_callbacks(&engine));
   profile_manager.run_request(10, 3);
   profile_manager.run_request(8, 0);
   EXPECT_EQ(engine.prefill_batches(),
@@ -430,7 +443,10 @@ TEST_P(LinearProfileGraphWarmupTest, UnifiedWarmupSeedsDecodeSlots) {
       InstanceRole::DEFAULT,
       std::get<1>(GetParam()),
       /*enable_prefix_cache=*/true);
-  ProfileManager profile_manager(&engine, options(InstanceRole::DEFAULT));
+  ProfileManager profile_manager(engine.kv_cache_manager(),
+                                 &engine.model_args(),
+                                 options(/*role=*/InstanceRole::DEFAULT),
+                                 make_scheduler_callbacks(&engine));
 
   EXPECT_EQ(engine.prefill_batches(),
             (std::vector<std::vector<int32_t>>{{10}}));
@@ -449,7 +465,10 @@ TEST_P(LinearProfileGraphWarmupTest, DecodeOnlyWarmupAllocatesWorkingSlots) {
       /*linear_attention=*/true,
       InstanceRole::DECODE,
       std::get<1>(GetParam()));
-  ProfileManager profile_manager(&engine, options(InstanceRole::DECODE));
+  ProfileManager profile_manager(engine.kv_cache_manager(),
+                                 &engine.model_args(),
+                                 options(/*role=*/InstanceRole::DECODE),
+                                 make_scheduler_callbacks(&engine));
 
   EXPECT_TRUE(engine.prefill_batches().empty());
   EXPECT_GT(engine.decode_sequences(), 0);
@@ -747,27 +766,6 @@ TEST(GraphWarmupTest, DecodeRoleUsesDecodeOnlyPlan) {
             GraphWarmupPlan::DECODE_ONLY);
 }
 
-TEST(GraphWarmupTest, FormatsWarmupProgress) {
-  const std::string progress = graph_warmup_progress(
-      /*completed=*/3, /*total=*/8, /*token_bucket=*/8, /*latency_ms=*/12.5);
-
-  EXPECT_EQ(progress,
-            "Graph warmup progress: [########------------] 3/8 37.5%, "
-            "token_bucket=8, latency=12.50 ms");
-}
-
-TEST(GraphWarmupTest, FormatsCompletedWarmupProgress) {
-  const std::string progress = graph_warmup_progress(
-      /*completed=*/8,
-      /*total=*/8,
-      /*token_bucket=*/64,
-      /*latency_ms=*/100.0);
-
-  EXPECT_EQ(progress,
-            "Graph warmup progress: [####################] 8/8 100.0%, "
-            "token_bucket=64, latency=100.00 ms");
-}
-
 TEST(GraphWarmupTest, InjectsBootstrapEmbeddingWhenSpeculativeEnabled) {
   Sequence sequence = make_sequence(/*index=*/0, /*tokens=*/{1, 2, 3});
 
@@ -860,8 +858,13 @@ TEST(GraphWarmupTest, PresetDpRankControlsBlockAllocation) {
 TEST(GraphWarmupTest, MarksOrdinaryProfileRequestsAsSyntheticLoad) {
   RecordingProfileEngine engine;
   ProfileManager::Options options;
-  options.max_tokens_per_batch(4).max_seqs_per_batch(1).dp_size(1);
-  ProfileManager profile_manager(&engine, options);
+  options.max_tokens_per_batch(/*value=*/4)
+      .max_seqs_per_batch(/*value=*/1)
+      .dp_size(/*value=*/1);
+  ProfileManager profile_manager(engine.kv_cache_manager(),
+                                 &engine.model_args(),
+                                 options,
+                                 make_scheduler_callbacks(&engine));
   engine.reset_profile_markers();
 
   profile_manager.run_request(/*token_length=*/4, /*prefix_length=*/0);
@@ -881,7 +884,10 @@ TEST(GraphWarmupTest, DecodeProfileUsesConfiguredSpeculativeGeometry) {
       .dp_size(1)
       .instance_role(InstanceRole::DECODE)
       .decode_graph_warmup_config(engine_options.decode_graph_warmup_config());
-  ProfileManager profile_manager(&engine, options);
+  ProfileManager profile_manager(engine.kv_cache_manager(),
+                                 &engine.model_args(),
+                                 options,
+                                 make_scheduler_callbacks(&engine));
 
   profile_manager.profile_decode_step_time(/*token_length=*/5,
                                            /*batch_size=*/1,
@@ -921,7 +927,10 @@ TEST(GraphWarmupTest, StartupWarmupUsesInstanceModeAndRole) {
               .max_seqs_per_batch(2)
               .enable_schedule_overlap(overlap)
               .instance_role(role);
-          ProfileManager manager(&engine, options);
+          ProfileManager manager(engine.kv_cache_manager(),
+                                 &engine.model_args(),
+                                 options,
+                                 make_scheduler_callbacks(&engine));
           std::vector<int32_t> expected;
           expected.reserve(3);
           if (graph && !disabled) {
@@ -974,7 +983,10 @@ TEST(GraphWarmupTest, OrdinaryStepsWarmBucketsAndDrainBeforeReleasingKv) {
             /*num_speculative_tokens=*/0,
             /*enable_no_padding=*/false,
             /*max_graph_batch_size=*/4));
-    ProfileManager profile_manager(&engine, options);
+    ProfileManager profile_manager(engine.kv_cache_manager(),
+                                   &engine.model_args(),
+                                   options,
+                                   make_scheduler_callbacks(&engine));
     EXPECT_EQ(engine.observed_batches(), (std::vector<int32_t>{4, 2, 1}));
     EXPECT_EQ(engine.pending_steps(), 0);
     EXPECT_EQ(engine.kv_cache_manager()->num_used_blocks(), used_blocks);
@@ -1010,7 +1022,10 @@ TEST(GraphWarmupTest, DecodeLimitUsesInstanceOptionsAcrossDpGroups) {
               /*num_speculative_tokens=*/0,
               /*enable_no_padding=*/false,
               limit));
-      ProfileManager manager(&engine, options);
+      ProfileManager manager(engine.kv_cache_manager(),
+                             &engine.model_args(),
+                             options,
+                             make_scheduler_callbacks(&engine));
       const auto& batches = engine.observed_batches();
       ASSERT_FALSE(batches.empty());
       EXPECT_EQ(*std::max_element(batches.begin(), batches.end()),
@@ -1047,7 +1062,10 @@ TEST(GraphWarmupTest, ConcurrencyLimitUsesInstanceOptions) {
               /*enable_no_padding=*/false,
               /*max_graph_batch_size=*/4));
 
-      ProfileManager manager(&engine, options);
+      ProfileManager manager(engine.kv_cache_manager(),
+                             &engine.model_args(),
+                             options,
+                             make_scheduler_callbacks(&engine));
 
       const auto& batches = engine.observed_batches();
       ASSERT_FALSE(batches.empty());
@@ -1078,7 +1096,10 @@ TEST(GraphWarmupTest, FiaDecodeLengthUsesInstanceOptions) {
         .max_seqs_per_batch(2)
         .instance_role(InstanceRole::DECODE);
 
-    ProfileManager manager(&engine, options);
+    ProfileManager manager(engine.kv_cache_manager(),
+                           &engine.model_args(),
+                           options,
+                           make_scheduler_callbacks(&engine));
 
     const auto& lengths = engine.observed_token_lengths();
     ASSERT_FALSE(lengths.empty());
@@ -1107,7 +1128,10 @@ TEST(GraphWarmupTest, DisaggProfilingUsesInstanceOptions) {
         .enable_disagg_pd(disagg_enabled)
         .instance_role(InstanceRole::DECODE);
 
-    ProfileManager manager(&engine, options);
+    ProfileManager manager(engine.kv_cache_manager(),
+                           &engine.model_args(),
+                           options,
+                           make_scheduler_callbacks(&engine));
 
     const auto& batches = engine.observed_batches();
     ASSERT_FALSE(batches.empty());
@@ -1133,7 +1157,10 @@ TEST(GraphWarmupTest, NativeNoPaddingIgnoresGlobalPythonImplementation) {
           /*enable_no_padding=*/true,
           /*max_graph_batch_size=*/4));
 
-  ProfileManager manager(&engine, options);
+  ProfileManager manager(engine.kv_cache_manager(),
+                         &engine.model_args(),
+                         options,
+                         make_scheduler_callbacks(&engine));
 
   EXPECT_EQ(engine.observed_batches(), (std::vector<int32_t>{4, 2, 1}));
 #else
@@ -1174,7 +1201,10 @@ TEST(GraphWarmupTest, PythonNoPaddingWarmsEverySequenceCount) {
                                                 no_padding,
                                                 /*max_graph_batch_size=*/4));
 
-        ProfileManager profile_manager(&engine, options);
+        ProfileManager profile_manager(engine.kv_cache_manager(),
+                                       &engine.model_args(),
+                                       options,
+                                       make_scheduler_callbacks(&engine));
 
         std::vector<int32_t> expected = {4, 3, 2, 1};
         if (!no_padding) {
@@ -1214,7 +1244,10 @@ TEST(GraphWarmupTest, VmmUsesOrdinaryEagerWarmup) {
         .enable_profile_step_time(false)
         .instance_role(InstanceRole::DEFAULT);
 
-    ProfileManager profile_manager(&engine, options);
+    ProfileManager profile_manager(engine.kv_cache_manager(),
+                                   &engine.model_args(),
+                                   options,
+                                   make_scheduler_callbacks(&engine));
 
     EXPECT_EQ(engine.observed_batches(), (std::vector<int32_t>{1}));
     EXPECT_EQ(engine.observed_token_lengths(), (std::vector<size_t>{16}));
@@ -1244,7 +1277,10 @@ TEST(GraphWarmupTest, VmmDecodeOnlySkipsEagerWarmup) {
       .enable_profile_step_time(false)
       .instance_role(InstanceRole::DECODE);
 
-  ProfileManager profile_manager(&engine, options);
+  ProfileManager profile_manager(engine.kv_cache_manager(),
+                                 &engine.model_args(),
+                                 options,
+                                 make_scheduler_callbacks(&engine));
 
   EXPECT_TRUE(engine.observed_batches().empty());
   EXPECT_EQ(engine.pending_steps(), 0);
@@ -1273,7 +1309,10 @@ TEST(GraphWarmupTest, VmmGraphWarmupCanBeDisabled) {
       .enable_profile_step_time(false)
       .instance_role(InstanceRole::DEFAULT);
 
-  ProfileManager profile_manager(&engine, options);
+  ProfileManager profile_manager(engine.kv_cache_manager(),
+                                 &engine.model_args(),
+                                 options,
+                                 make_scheduler_callbacks(&engine));
 
   EXPECT_TRUE(engine.observed_batches().empty());
   EXPECT_EQ(engine.pending_steps(), 0);

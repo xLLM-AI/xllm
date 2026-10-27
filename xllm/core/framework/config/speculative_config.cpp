@@ -22,8 +22,10 @@ limitations under the License.
 #include <filesystem>
 #include <limits>
 
+#include "core/common/options.h"
 #include "core/framework/config/config_input.h"
 #include "core/framework/config/config_utils.h"
+#include "core/runtime/options.h"
 
 DEFINE_string(draft_model, "", "draft hf model path to the model file.");
 
@@ -108,6 +110,31 @@ std::size_t SpeculativeConfig::num_lookahead_tokens(
 bool SpeculativeConfig::supports_host_kv_cache(std::string_view algorithm) {
   return is_eagle_family(algorithm) || is_block_diffusion_algorithm(algorithm);
 }
+
+template <typename OptionsT>
+bool SpeculativeConfig::loads_draft_model(const OptionsT& options) {
+  return options.num_speculative_tokens() > 0 &&
+         !is_suffix_algorithm(options.speculative_algorithm());
+}
+
+template <typename FromOptions, typename ToOptions>
+void SpeculativeConfig::apply_speculative_options(const FromOptions& from,
+                                                  ToOptions& to) {
+  to.draft_model_path(from.draft_model_path())
+      .num_speculative_tokens(from.num_speculative_tokens())
+      .speculative_algorithm(from.speculative_algorithm())
+      .enable_probabilistic_draft(from.enable_probabilistic_draft())
+      .enable_mtp_draft_body_tp1(from.enable_mtp_draft_body_tp1())
+      .speculative_suffix_cache_max_depth(
+          from.speculative_suffix_cache_max_depth())
+      .speculative_suffix_max_cached_requests(
+          from.speculative_suffix_max_cached_requests());
+}
+
+template bool SpeculativeConfig::loads_draft_model(const Options&);
+template bool SpeculativeConfig::loads_draft_model(const runtime::Options&);
+template void SpeculativeConfig::apply_speculative_options(const Options&,
+                                                           runtime::Options&);
 
 SpeculativeConfig& SpeculativeConfig::get_instance() {
   static SpeculativeConfig config;
