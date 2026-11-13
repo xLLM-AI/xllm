@@ -26,7 +26,6 @@ limitations under the License.
 #include "core/common/macros.h"
 #include "core/common/metrics.h"
 #include "core/framework/config/load_config.h"
-#include "core/framework/config/model_config.h"
 #include "core/framework/sampling/sampler.h"
 #include "core/kv_cache/transfer/kv_transfer_completion.h"
 #include "core/runtime/executor.h"
@@ -71,24 +70,8 @@ SampleOutput sample_decoder_tokens(torch::Tensor& logits,
 
 }  // namespace
 
-bool DecoderWorkerImpl::init_decoder(
-    ModelContext& context,
-    std::unique_ptr<CausalLM> (*create_model)(const ModelContext&)) {
-  CHECK(model_ == nullptr) << "Model is already initialized.";
-  model_ = create_model(context);
-  CHECK(model_ != nullptr) << "Failed to create model.";
-  // Only the Python target migrates experts. Keep the existing VLM check
-  // for other implementations without changing legacy LLM initialization.
-  const bool check_migration =
-      ModelConfig::is_python_model_impl(context.get_model_impl())
-          ? !options_.is_draft_engine()
-          : options_.backend() == "vlm";
-  if (options_.eplb_worker_config().enabled && check_migration) {
-    CHECK(model_->supports_eplb())
-        << "Model does not support EPLB expert weight migration: "
-        << context.get_model_args().model_type();
-  }
-  model_executor_ = std::make_unique<Executor>(model_.get(), context, options_);
+bool DecoderWorkerImpl::init_decoder(ModelContext& context) {
+  WorkerImpl::init_model(context);
   model_executor_->set_dp_process_group(
       context.get_parallel_args().dp_local_process_group_);
   initialize_eplb(context);
@@ -135,7 +118,8 @@ std::optional<ForwardOutput> DecoderWorkerImpl::step_internal(
   if (empty_shard) {
     ForwardOutput output;
     if (eplb_executor_ != nullptr) {
-      eplb_executor_->eplb_execute(input.input_params.expert.eplb_info);
+      eplb_executor_->start_eplb_step(input.input_params.expert.eplb_info);
+      eplb_executor_->finish_eplb_step();
       expert_load_data_.zero_();
       output.expert_load_data = expert_load_data_;
       output.prepared_token = eplb_executor_->consume_ready_prepare_token();

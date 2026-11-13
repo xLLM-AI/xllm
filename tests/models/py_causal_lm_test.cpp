@@ -79,6 +79,37 @@ class BridgeTestModel:
       .attr("MODEL_PLATFORM_SUPPORT")[kBridgeTestModule] = support;
 }
 
+TEST(PyCausalLMMegaMoeCapacityTest, DecodeCoversGraphAndEagerFallbackLayouts) {
+  EXPECT_EQ(python_mega_moe_max_num_tokens_per_rank(
+                /*max_seqs_per_batch=*/16,
+                /*num_decode_tokens_per_req=*/1,
+                /*dp_size=*/1),
+            16);
+  EXPECT_EQ(python_mega_moe_max_num_tokens_per_rank(
+                /*max_seqs_per_batch=*/16,
+                /*num_decode_tokens_per_req=*/1,
+                /*dp_size=*/16),
+            31);
+  EXPECT_EQ(python_mega_moe_max_num_tokens_per_rank(
+                /*max_seqs_per_batch=*/17,
+                /*num_decode_tokens_per_req=*/1,
+                /*dp_size=*/16),
+            32);
+}
+
+TEST(PyCausalLMMegaMoeCapacityTest, SpeculativeDecodeScalesRowsBySpecWidth) {
+  EXPECT_EQ(python_mega_moe_max_num_tokens_per_rank(
+                /*max_seqs_per_batch=*/16,
+                /*num_decode_tokens_per_req=*/4,
+                /*dp_size=*/16),
+            79);
+  EXPECT_EQ(python_mega_moe_max_num_tokens_per_rank(
+                /*max_seqs_per_batch=*/17,
+                /*num_decode_tokens_per_req=*/4,
+                /*dp_size=*/16),
+            128);
+}
+
 // Shared scaffolding for tests that construct a PyCausalLM: registers the
 // dependency-free BridgeTestModel and returns a CPU ModelContext carrying the
 // given model_type (the Python side instantiates BridgeTestModel regardless —
@@ -91,13 +122,10 @@ ModelContext make_bridge_model_context(const char* model_type,
                                        bool is_draft_engine = false) {
   {
     py::gil_scoped_acquire gil;
-    // Idempotent, but run the py::exec/registry writes only once across the
-    // truth table's per-case calls.
-    static const bool registered = [] {
+    [[maybe_unused]] static const bool registered = [] {
       register_bridge_test_model();
       return true;
     }();
-    (void)registered;
   }
   // The context only copies ParallelArgs' raw group pointers, so the group
   // must outlive every PyCausalLM built from the context. Keep it in
@@ -150,13 +178,22 @@ TEST(PyCausalLMConfigBridgeTest, AscendCheckpointCreatesEngramOffloadGroup) {
   py::gil_scoped_acquire gil;
   py::object distributed = py::module_::import("xllm.python.distributed");
   py::object original = distributed.attr("init_process_group");
+  py::module_ registry = py::module_::import(/*name=*/"xllm.python.registry");
+  py::object lookup = registry.attr(/*key=*/"get_model_class");
+  registry.attr(/*key=*/"get_model_class") =
+      py::cpp_function([lookup](const std::string&, py::kwargs) {
+        return lookup(kBridgeTestModelType);
+      });
+  ScopeGuard restore_lookup(
+      [&] { registry.attr(/*key=*/"get_model_class") = lookup; });
   std::vector<std::string> groups;
   distributed.attr("init_process_group") = py::cpp_function(
       [&](const std::string& name, py::args) { groups.push_back(name); });
   ScopeGuard restore(
       [&] { distributed.attr("init_process_group") = original; });
-  PyCausalLM model(context, kBridgeTestModelType);
-  EXPECT_TRUE(model.python_model()
+  PyCausalLM model(context);
+  EXPECT_TRUE(model.model()
+                  .python_model()
                   .attr(/*key=*/"config")[/*key=*/"enable_engram_host_offload"]
                   .cast<bool>());
   EXPECT_EQ(groups, std::vector<std::string>{"engram_tp"});
@@ -173,17 +210,18 @@ TEST(PyCausalLMConfigBridgeTest, UsesWorkerEplbInsteadOfGlobalConfig) {
   enabled_config.enabled = true;
   const ModelContext context = make_bridge_model_context(
       kBridgeTestModelType, ModelArgs{}, enabled_config);
-  PyCausalLM enabled_model(context, kBridgeTestModelType);
+  PyCausalLM enabled_model(context);
 
   global_config.enable_eplb(/*value=*/true);
-  PyCausalLM disabled_model(make_bridge_model_context(kBridgeTestModelType),
-                            kBridgeTestModelType);
+  PyCausalLM disabled_model(make_bridge_model_context(kBridgeTestModelType));
 
   py::gil_scoped_acquire gil;
-  EXPECT_TRUE(enabled_model.python_model()
+  EXPECT_TRUE(enabled_model.model()
+                  .python_model()
                   .attr(/*key=*/"config")[/*key=*/"enable_eplb"]
                   .cast<bool>());
-  EXPECT_FALSE(disabled_model.python_model()
+  EXPECT_FALSE(disabled_model.model()
+                   .python_model()
                    .attr(/*key=*/"config")[/*key=*/"enable_eplb"]
                    .cast<bool>());
 }
@@ -209,16 +247,18 @@ TEST(PyCausalLMConfigBridgeTest,
     context.set_enable_dsa_multi_stream(!enabled);
     context.set_enable_attn_dp_weight_sharding(enabled);
 
-    PyCausalLM model(copied_context, kBridgeTestModelType);
+    PyCausalLM model(copied_context);
     global_config.enable_dsa_multi_stream(enabled)
         .enable_attn_dp_weight_sharding(!enabled);
     py::gil_scoped_acquire gil;
-    EXPECT_EQ(model.python_model()
+    EXPECT_EQ(model.model()
+                  .python_model()
                   .attr(/*key=*/"config")[/*key=*/"enable_dsa_multi_stream"]
                   .cast<bool>(),
               enabled);
     EXPECT_EQ(
-        model.python_model()
+        model.model()
+            .python_model()
             .attr(/*key=*/"config")[/*key=*/"enable_attn_dp_weight_sharding"]
             .cast<bool>(),
         !enabled);
@@ -228,15 +268,17 @@ TEST(PyCausalLMConfigBridgeTest,
       .enable_attn_dp_weight_sharding(/*value=*/true);
   const ModelContext default_context =
       make_bridge_model_context(kBridgeTestModelType);
-  PyCausalLM default_model(default_context, kBridgeTestModelType);
+  PyCausalLM default_model(default_context);
   global_config.enable_dsa_multi_stream(/*value=*/false)
       .enable_attn_dp_weight_sharding(/*value=*/false);
   py::gil_scoped_acquire gil;
-  EXPECT_FALSE(default_model.python_model()
+  EXPECT_FALSE(default_model.model()
+                   .python_model()
                    .attr(/*key=*/"config")[/*key=*/"enable_dsa_multi_stream"]
                    .cast<bool>());
   EXPECT_FALSE(
-      default_model.python_model()
+      default_model.model()
+          .python_model()
           .attr(/*key=*/"config")[/*key=*/"enable_attn_dp_weight_sharding"]
           .cast<bool>());
 }
@@ -244,7 +286,7 @@ TEST(PyCausalLMConfigBridgeTest,
 TEST(PyCausalLMPoolingTest,
      DefaultModelPreservesSelectedRowsWithoutNormalization) {
   ModelContext context = make_bridge_model_context(kBridgeTestModelType);
-  PyCausalLM model(context, kBridgeTestModelType);
+  PyCausalLM model(context);
   const torch::Tensor hidden = torch::tensor({{3.0F, 4.0F}, {0.0F, 5.0F}});
   const torch::Tensor selected = torch::tensor({1, 0}, torch::kInt32);
   EXPECT_TRUE(torch::equal(model.pooler(hidden, selected),
@@ -255,14 +297,15 @@ TEST(PyCausalLMPoolingTest,
 
 TEST(PyCausalLMPoolingTest, DispatchesQwen3PoolerAndPreservesEmptySelection) {
   ModelContext context = make_bridge_model_context(kBridgeTestModelType);
-  PyCausalLM model(context, kBridgeTestModelType);
+  PyCausalLM model(context);
   {
     py::gil_scoped_acquire gil;
     py::object pooler = py::module_::import("xllm.python.models.qwen3")
                             .attr("Qwen3ForCausalLM")
-                            .attr("pooler");
-    model.python_model().attr("pooler") = py::module_::import("types").attr(
-        "MethodType")(pooler, model.python_model());
+                            .attr(/*key=*/"pooler");
+    model.model().python_model().attr(/*key=*/"pooler") =
+        py::module_::import(/*name=*/"types")
+            .attr(/*key=*/"MethodType")(pooler, model.model().python_model());
   }
   const torch::Tensor hidden = torch::tensor({{3.0F, 4.0F}, {0.0F, 5.0F}});
   const torch::Tensor selected = torch::tensor({1, 0}, torch::kInt32);
@@ -351,16 +394,14 @@ TEST(PyCausalLMConfigBridgeTest, PreservesBlockDraftWindowEnablement) {
       continue;
     }
     const bool is_dflash2 = draft_type == "dflash2";
-    const char* model_type =
-        is_dflash2 ? "DFlash2DraftModel" : "DSparkDraftModel";
     ModelContext context =
-        make_bridge_model_context(model_type,
+        make_bridge_model_context(kBridgeTestModelType,
                                   std::move(args),
                                   {},
                                   /*num_speculative_tokens=*/3,
                                   draft_type,
                                   /*is_draft_engine=*/true);
-    PyCausalLM model(context, kBridgeTestModelType);
+    PyCausalLM model(context);
     py::gil_scoped_acquire gil;
     const char* module = is_dflash2 ? "xllm.python.models.qwen3_dflash2"
                                     : "xllm.python.models.qwen3_dspark";
@@ -370,8 +411,8 @@ TEST(PyCausalLMConfigBridgeTest, PreservesBlockDraftWindowEnablement) {
         py::module_::import(module)
             .attr(config_class)
             .attr(/*key=*/"from_dict")(
-                model.python_model().attr(/*key=*/"config"),
-                model.python_model().attr(/*key=*/"parallel_config"));
+                model.model().python_model().attr(/*key=*/"config"),
+                model.model().python_model().attr(/*key=*/"parallel_config"));
     EXPECT_EQ(python_config.attr("sliding_window").cast<int32_t>(),
               expected_window);
   }

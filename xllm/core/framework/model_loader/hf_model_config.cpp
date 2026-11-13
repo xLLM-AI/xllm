@@ -37,10 +37,13 @@ ModelLoadMode model_load_mode(std::string_view backend) {
                           : ModelLoadMode::TEXT_ONLY;
 }
 
-bool supports_multimodal(const std::string& model_type, ModelLoadMode mode) {
+bool supports_multimodal(const std::string& model_type,
+                         ModelLoadMode mode,
+                         const std::string& extension_impl) {
   return mode == ModelLoadMode::ALLOW_MULTIMODAL &&
          ModelRegistry::get_multimodal_processor_factory(
-             canonical_model_registration_name(model_type)) != nullptr;
+             canonical_model_registration_name(model_type), extension_impl) !=
+             nullptr;
 }
 
 std::string get_model_type(const JsonReader& reader,
@@ -116,7 +119,8 @@ std::string get_model_type(const std::filesystem::path& model_path,
   return get_model_type(reader, model_path, model_load_mode(backend));
 }
 
-std::string get_model_backend(const std::filesystem::path& model_path) {
+std::string get_model_backend(const std::filesystem::path& model_path,
+                              const std::string& extension_impl) {
   JsonReader reader;
   const std::filesystem::path model_index_json_path =
       model_path / "model_index.json";
@@ -130,7 +134,8 @@ std::string get_model_backend(const std::filesystem::path& model_path) {
                << model_path << ", it should contain _diffusers_version key.";
   }
 
-  return ModelRegistry::get_model_backend(get_model_type(model_path));
+  return ModelRegistry::get_model_backend(get_model_type(model_path),
+                                          extension_impl);
 }
 
 bool should_enable_mla(std::string_view model_type, std::string_view backend) {

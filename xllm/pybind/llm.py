@@ -135,7 +135,7 @@ class LLM:
         if not os.path.exists(model):
             raise ValueError(f"model {model} not exists")
 
-        backend = utils._infer_backend(model)
+        backend = utils._infer_backend(model, extension_impl)
         if backend == "dit":
             raise ValueError("LLM does not support DiT backend models")
 

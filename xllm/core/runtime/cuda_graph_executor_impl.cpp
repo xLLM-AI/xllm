@@ -145,13 +145,7 @@ CudaGraphPersistentParam::CudaGraphPersistentParam(
                    torch::dtype(torch::kInt).device(device));
 
   // Output tensor for hidden states
-  torch::ScalarType dtype = util::parse_dtype(args.dtype(), device);
-  if (args.dtype() == "float" || args.dtype() == "float32") {
-    LOG(WARNING)
-        << "Cuda graph executor init hidden_states compatible with float32 "
-           "dtype: float32. This should not happen in production but for test.";
-    dtype = torch::kFloat32;
-  }
+  const torch::ScalarType dtype = util::parse_dtype(args.dtype(), device);
   hidden_states_ = torch::zeros({max_tokens_per_batch, args.hidden_size()},
                                 torch::dtype(dtype).device(device));
 
@@ -205,6 +199,8 @@ void CudaGraphPersistentParam::update_llm_decode_metadata_fast_path(
     uint32_t padded_num_tokens) {
   const int64_t actual_num_tokens = tokens.size(/*dim=*/0);
   const int64_t actual_batch_size = params.meta.num_sequences;
+  CHECK_GE(actual_batch_size, 0) << "actual_batch_size must be >= 0";
+  CHECK_GE(actual_num_tokens, 0) << "actual_num_tokens must be >= 0";
   const int64_t actual_indices_size =
       params.attention.device.paged_kv_indices.size(0);
   xllm::kernel::cuda::LlmDecodeMetadataUpdateParams update_params{
@@ -251,10 +247,7 @@ void CudaGraphPersistentParam::set_aux_hidden_states(
     const int64_t max_tokens_per_batch = options_.max_tokens_per_batch();
     auto shape = value.sizes().vec();
     shape[0] = max_tokens_per_batch;
-    torch::ScalarType dtype = util::parse_dtype(args_.dtype(), device_);
-    if (args_.dtype() == "float" || args_.dtype() == "float32") {
-      dtype = torch::kFloat32;
-    }
+    const torch::ScalarType dtype = util::parse_dtype(args_.dtype(), device_);
     aux_hidden_states_ =
         torch::zeros(shape, torch::dtype(dtype).device(device_));
   }
@@ -298,6 +291,10 @@ std::shared_ptr<layer::AttentionMetadata> CudaGraphPersistentParam::update(
     const ModelParams& params,
     uint32_t padded_num_tokens,
     ModelParams* capture_params) {
+  if (capture_params != nullptr) {
+    CHECK_GT(padded_num_tokens, 0)
+        << "padded_num_tokens must be > 0 when capture params are requested";
+  }
   const int64_t actual_batch_size = params.meta.num_sequences;
   CHECK_GE(actual_batch_size, 0);
   const auto& device_metadata = params.attention.device;
@@ -567,7 +564,7 @@ std::shared_ptr<layer::AttentionMetadata> CudaGraphPersistentParam::update(
 }
 
 // CudaGraph implementation
-bool CudaGraph::capture(CausalLM* model,
+bool CudaGraph::capture(DecoderModel* model,
                         const ModelArgs& args,
                         const runtime::Options& options,
                         const torch::Tensor& tokens,
@@ -743,6 +740,9 @@ ModelOutput CudaGraph::replay(const torch::Tensor& tokens,
   if (is_piecewise_) {
     const auto attn_metadata =
         persistent_param_.update(tokens, positions, params, padded_num_tokens_);
+    CHECK(piecewise_graph_.num_runners() > 0)
+        << "Piecewise graph must have attention runners";
+
     VLOG(kGraphExecutorLogVerboseLevel)
         << "CudaGraph::replay() piecewise replay with uri="
         << attn_metadata->plan_info->uri << ", plan_info.defined="
@@ -765,7 +765,7 @@ CudaGraphExecutorImpl::CudaGraphExecutorImpl(CausalLM* model,
                                              const ModelArgs& args,
                                              const torch::Device& device,
                                              const runtime::Options& options)
-    : model_(model), args_(args), device_(device), options_(options) {
+    : model_(&model->model()), args_(args), device_(device), options_(options) {
   initialize();
 }
 

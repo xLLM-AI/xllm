@@ -150,7 +150,8 @@ bool log_safetensors_error(::Status status,
 
 HFModelLoader::HFModelLoader(std::string model_weights_path,
                              const std::string& backend,
-                             const ModelArgsAdapter& transform_model_args)
+                             const ModelArgsAdapter& transform_model_args,
+                             const std::string& extension_impl)
     : model_weights_path_(std::move(model_weights_path)) {
   for (const auto& entry :
        std::filesystem::directory_iterator(model_weights_path_)) {
@@ -162,7 +163,7 @@ HFModelLoader::HFModelLoader(std::string model_weights_path,
       << "Failed to find model weights files in " << model_weights_path_;
   std::sort(model_weights_files_.begin(), model_weights_files_.end());
 
-  CHECK(load_args(backend, transform_model_args))
+  CHECK(load_args(backend, transform_model_args, extension_impl))
       << "Failed to load model args from " << model_weights_path_;
 
   threadpool_ = std::make_unique<ThreadPool>(
@@ -368,10 +369,14 @@ int64_t HFModelLoader::get_max_decoder_layer_weight_size() const {
 }
 
 bool HFModelLoader::load_args(const std::string& backend,
-                              const ModelArgsAdapter& transform_model_args) {
+                              const ModelArgsAdapter& transform_model_args,
+                              const std::string& extension_impl) {
   JsonReader checkpoint_config;
-  if (!load_hf_model_args(
-          model_weights_path_, backend, &args_, &checkpoint_config)) {
+  if (!load_hf_model_args(model_weights_path_,
+                          backend,
+                          &args_,
+                          &checkpoint_config,
+                          extension_impl)) {
     return false;
   }
 

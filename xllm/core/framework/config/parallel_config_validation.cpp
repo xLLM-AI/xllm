@@ -93,7 +93,8 @@ std::optional<std::string> validate_context_parallel_config(
   // Only existing text decoder implementations have CP/DCP contracts. A VLM
   // worker may execute these decoders without a vision encoder.
   if (engine_type == EngineType::VLM &&
-      ModelRegistry::get_model_backend(model_type) == "llm") {
+      ModelRegistry::get_model_backend(model_type, options.extension_impl()) ==
+          "llm") {
     engine_type = EngineType::LLM;
   }
 

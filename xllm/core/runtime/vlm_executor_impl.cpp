@@ -24,12 +24,13 @@ limitations under the License.
 
 namespace xllm {
 
-VlmExecutorImpl::VlmExecutorImpl(CausalLM* model,
+VlmExecutorImpl::VlmExecutorImpl(CausalVLM* model,
                                  const ModelArgs& args,
                                  const torch::Device& device,
                                  const runtime::Options& options)
-    : model_(dynamic_cast<CausalVLM*>(model)),
-      args_(args),
+    : model_(model),
+      decoder_(model->language_model().model()),
+      collapse_mrope_(args.rope_scaling_rope_type() == "mrope"),
       device_(device),
       options_(options) {
   const int64_t encoder_cache_bytes = options.encoder_cache_size_bytes(args);
@@ -39,12 +40,8 @@ VlmExecutorImpl::VlmExecutorImpl(CausalLM* model,
 
   if (options_.enable_graph() || options_.enable_prefill_piecewise_graph()) {
     llm_executor_ = ExecutorImplFactory::get_instance().create_executor_impl(
-        model, args, device, options_, Platform::type_str());
+        &model->language_model(), args, device, options_, Platform::type_str());
   }
-}
-
-MMDict VlmExecutorImpl::encode(const ModelParams& params) {
-  return model_->encode(params);
 }
 
 void VlmExecutorImpl::clear_multimodal_cache() {
@@ -72,7 +69,7 @@ ModelOutput VlmExecutorImpl::run(const torch::Tensor& tokens,
     if (llm_executor_ && options_.enable_graph()) {
       return llm_executor_->run(tokens, decode_positions, kv_caches, params);
     }
-    return model_->forward(tokens, decode_positions, kv_caches, params);
+    return decoder_.forward(tokens, decode_positions, kv_caches, params);
   }
 
   if (llm_executor_ && (options_.enable_graph() ||
@@ -80,7 +77,7 @@ ModelOutput VlmExecutorImpl::run(const torch::Tensor& tokens,
     return llm_executor_->run(tokens, positions, kv_caches, params);
   }
 
-  return model_->forward(tokens, positions, kv_caches, params);
+  return decoder_.forward(tokens, positions, kv_caches, params);
 }
 
 void VlmExecutorImpl::prepare_multimodal_embeddings(const torch::Tensor& tokens,
@@ -95,7 +92,7 @@ void VlmExecutorImpl::prepare_multimodal_embeddings(const torch::Tensor& tokens,
   mm_data.foreach (input_gather);
   CHECK(input_gather.finish(mm_data));
 
-  MMDict embedding = encode(params);
+  MMDict embedding = model_->encode(params);
   EncoderOutputScatterVisitor scatter(embedding);
   mm_data.foreach (scatter);
   CHECK(scatter.finish());
@@ -136,7 +133,7 @@ void VlmExecutorImpl::set_dp_process_group(ProcessGroup* group) {
 
 torch::Tensor VlmExecutorImpl::collapse_mrope_decode_positions(
     const torch::Tensor& positions) const {
-  if (args_.rope_scaling_rope_type() == "mrope" && positions.dim() == 2) {
+  if (collapse_mrope_ && positions.dim() == 2) {
     return positions[0].contiguous();
   }
   return positions;

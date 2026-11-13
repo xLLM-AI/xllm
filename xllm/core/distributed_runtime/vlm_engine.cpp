@@ -223,7 +223,8 @@ bool VLMEngine::init_model(MasterStatus master_status,
       options_.num_speculative_tokens() > 0
           ? build_target_model_args_adapter(options_.speculative_algorithm(),
                                             options_.draft_model_path())
-          : ModelArgsAdapter{});
+          : ModelArgsAdapter{},
+      options_.extension_impl());
   LOG(INFO) << "Initializing model from: " << model_path;
 
   tokenizer_ = model_loader->tokenizer();

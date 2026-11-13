@@ -66,7 +66,8 @@ class ModelLoader {
   static std::unique_ptr<ModelLoader> create(
       std::string model_weights_path,
       const std::string& backend,
-      const ModelArgsAdapter& transform_model_args = {});
+      const ModelArgsAdapter& transform_model_args = {},
+      const std::string& extension_impl = {});
 };
 
 }  // namespace xllm

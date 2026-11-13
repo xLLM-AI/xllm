@@ -45,10 +45,13 @@ def test_constructor_keeps_extension_selection_per_instance(
     monkeypatch.setattr(api_module, "VLMMaster" if backend == "vlm" else "LLMMaster", master)
     monkeypatch.setattr(signal, "signal", MagicMock())
     monkeypatch.setattr(utils, "get_free_port", lambda: 26001)
-    monkeypatch.setattr(utils.xllm_export, "get_model_backend", lambda _: backend)
+    get_backend = MagicMock(return_value=backend)
+    monkeypatch.setattr("xllm_export.get_model_backend", get_backend)
     constructor = getattr(api_module, api_name)
 
     selected = constructor(model=str(tmp_path), extension_impl="custom")
+    if api_module is llm:
+        get_backend.assert_called_once_with("qwen2_vl" if backend == "vlm" else "qwen3", "custom")
     selected_options = master.call_args.args[0]
     default = constructor(model=str(tmp_path))
     default_options = master.call_args.args[0]

@@ -266,7 +266,7 @@ std::optional<int64_t> MTPWorkerImpl::decode_graph_block_table_capacity(
   const auto& target_options = impl_->options();
   if (!target_options.enable_graph() ||
       !target_options.enable_graph_mode_decode_no_padding() ||
-      !impl_->get_causal_lm()->is_hybrid_linear_attention() ||
+      !impl_->get_causal_lm()->model().is_hybrid_linear_attention() ||
       !kernel::npu::is_custom_paged_attention_block_size_aligned(
           options_.block_size()) ||
       !kernel::npu::tilelang::has_uniform_decode_token_packing(
@@ -564,7 +564,7 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_decode(
       matching_device_target_context && batch_context_ready;
   ForwardInput input = raw_input.clone();
   if (defer_host_decode_update || !embedding.linear_state_ids.empty() ||
-      impl_->get_causal_lm()->is_hybrid_linear_attention() ||
+      impl_->get_causal_lm()->model().is_hybrid_linear_attention() ||
       (context_.get_model_args().index_n_heads() > 0 &&
        ModelConfig::is_python_model_impl(context_.get_model_impl()))) {
     snapshot_host_tensor(input.token_ids_host);
@@ -1450,7 +1450,7 @@ ForwardInput MTPWorkerImpl::prepare_decode_inputs(
   const auto& embedding = input_params.embedding;
   const bool uses_recurrent_state =
       !embedding.linear_state_ids.empty() ||
-      impl_->get_causal_lm()->is_hybrid_linear_attention() ||
+      impl_->get_causal_lm()->model().is_hybrid_linear_attention() ||
       impl_->has_request_state_cache();
   if (uses_recurrent_state) {
     accepted_prefix_lengths = embedding_cache_->read_accepted_prefix_lengths(

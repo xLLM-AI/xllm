@@ -419,7 +419,7 @@ std::size_t DcuGraphPersistentParam::get_persistent_tensor_bytes() const {
   return total;
 }
 
-void DcuGraph::capture(CausalLM* model,
+void DcuGraph::capture(DecoderModel* model,
                        const runtime::Options& options,
                        const torch::Tensor& tokens,
                        const torch::Tensor& positions,
@@ -546,7 +546,7 @@ DcuGraphExecutorImpl::DcuGraphExecutorImpl(CausalLM* model,
                                            const ModelArgs& args,
                                            const torch::Device& device,
                                            const runtime::Options& options)
-    : model_(model),
+    : model_(&model->model()),
       args_(args),
       device_(device),
       options_(options),

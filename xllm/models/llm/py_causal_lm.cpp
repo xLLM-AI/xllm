@@ -52,14 +52,30 @@ namespace py = pybind11;
 
 namespace xllm {
 
-PyCausalLM::PyCausalLM(const ModelContext& context,
-                       std::string python_model_name)
-    : options_(context.get_tensor_options()) {
+namespace detail {
+
+int64_t python_mega_moe_max_num_tokens_per_rank(
+    int64_t max_seqs_per_batch,
+    int64_t num_decode_tokens_per_req,
+    int64_t dp_size) {
+  CHECK_GT(max_seqs_per_batch, 0);
+  CHECK_GT(dp_size, 0);
+
+  // Graph pads sequences before expanding speculative rows; eager also pads
+  // one dummy row on each empty DP rank. The fixed buffer must cover both.
+  return std::max(
+      util::align_up(max_seqs_per_batch, dp_size) * num_decode_tokens_per_req,
+      max_seqs_per_batch * num_decode_tokens_per_req + dp_size - 1);
+}
+
+}  // namespace detail
+
+PyModel::PyModel(const ModelContext& context) {
   ensure_python_interpreter();
 
   const ModelArgs& model_args = context.get_model_args();
   const std::string& model_type = model_args.model_type();
-  const torch::Device model_device = device();
+  const torch::Device model_device = context.get_tensor_options().device();
   const ParallelArgs& parallel_args = context.get_parallel_args();
   tp_group_ = parallel_args.tp_group_;
   const int64_t cp_size = parallel_args.cp_size();
@@ -144,13 +160,11 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
           static_cast<int64_t>(batch_limits.max_seqs_per_batch) *
               num_decode_tokens_per_req);
     } else {
-      const int64_t max_seqs = batch_limits.max_seqs_per_batch;
-      CHECK_GT(max_seqs, 0);
-      // Graph pads before expanding speculative rows; eager pads each empty DP
-      // rank.
-      comm_spec.max_num_tokens_per_rank = std::max(
-          util::align_up(max_seqs, dp_size) * num_decode_tokens_per_req,
-          max_seqs * num_decode_tokens_per_req + dp_size - 1);
+      comm_spec.max_num_tokens_per_rank =
+          detail::python_mega_moe_max_num_tokens_per_rank(
+              batch_limits.max_seqs_per_batch,
+              num_decode_tokens_per_req,
+              dp_size);
     }
     mega_moe_comm_resource_ =
         moe_ep_group_->acquire_mega_moe_comm_resource(comm_spec);
@@ -238,16 +252,14 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
           layerwise_split_size);
     }
   }
-  const std::string& configured_name =
-      python_model_name.empty() ? model_type : python_model_name;
   const std::string module_name =
-      configured_name.empty() ? "Qwen3ForCausalLM" : configured_name;
+      model_type.empty() ? "Qwen3ForCausalLM" : model_type;
   py::module_ registry = py::module_::import("xllm.python.registry");
   py::dict model_config;
   PyDictVisitor model_visitor(model_config);
   visit_properties(model_args, model_visitor);
   model_config.attr(/*key=*/"pop")(/*key=*/"max_concurrent_prefills_per_dp");
-  model_config["dtype"] = options_.dtype().toScalarType();
+  model_config["dtype"] = context.get_tensor_options().dtype().toScalarType();
   model_config["model_path"] = context.get_model_path();
   model_config["requires_kpool_tail_cache"] =
       uses_compressed_kpool_tail_cache(model_args);
@@ -318,7 +330,8 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
         mega_moe_comm_resource_->max_num_tokens_per_rank();
   }
 #endif
-  py_model_ = registry.attr(/*key=*/"get_model_class")(module_name)(
+  py_model_ = registry.attr(/*key=*/"get_model_class")(
+      module_name, py::arg(/*name=*/"backend") = context.get_backend())(
       constructor_config, parallel_config, model_device);
   if (model_type == "deepseek_v4" && !context.is_draft_engine() &&
       context.num_speculative_tokens() > 0) {
@@ -329,13 +342,13 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
   py_model_.attr(/*key=*/"eval")();
 }
 
-PyCausalLM::~PyCausalLM() {
+PyModel::~PyModel() {
   clear_python_object(py_model_);
   clear_python_object(model_config_);
   clear_python_object(parallel_config_);
 }
 
-bool PyCausalLM::has_mega_moe() const {
+bool PyModel::has_mega_moe() const {
 #if defined(USE_NPU)
   return mega_moe_comm_resource_ != nullptr;
 #else
@@ -345,13 +358,17 @@ bool PyCausalLM::has_mega_moe() const {
 
 std::vector<torch::Tensor> PyCausalLM::weight_parameters() {
   py::gil_scoped_acquire gil;
-  return py::list(py_model_.attr("parameters")())
+  return py::list(model_->python_model().attr(/*key=*/"parameters")())
       .cast<std::vector<torch::Tensor>>();
 }
 
 void PyCausalLM::load_model(std::unique_ptr<ModelLoader> loader) {
+  load_d2t(loader->get_state_dicts());
+  Base::load_model(std::move(loader));
+}
+
+void PyModel::load_model(std::unique_ptr<ModelLoader> loader) {
   const auto& state_dicts = loader->get_state_dicts();
-  load_d2t(state_dicts);
   py::gil_scoped_acquire gil;
   ensure_xllm_weight_loader_module();
 
@@ -364,53 +381,16 @@ void PyCausalLM::load_model(std::unique_ptr<ModelLoader> loader) {
   py_model_.attr(/*key=*/"load_weights")(py_state_dicts);
 }
 
-ModelOutput PyCausalLM::forward(const torch::Tensor& tokens,
-                                const torch::Tensor& positions,
-                                std::vector<KVCache>& kv_caches,
-                                const ModelParams& parameters) {
-  LOG(FATAL) << "PyCausalLM::forward() must not be called directly. "
+ModelOutput PyModel::forward(const torch::Tensor& tokens,
+                             const torch::Tensor& positions,
+                             std::vector<KVCache>& kv_caches,
+                             const ModelParams& parameters) {
+  LOG(FATAL) << "PyModel::forward() must not be called directly. "
              << "Python model forward goes through PyExecutorImpl.";
   return ModelOutput(torch::Tensor());
 }
 
-torch::Tensor PyCausalLM::pooler(const torch::Tensor& hidden_states,
-                                 const torch::Tensor& selected_idxes) {
-  torch::NoGradGuard no_grad;
-  py::gil_scoped_acquire gil;
-  if (py::hasattr(py_model_, "pooler")) {
-    return py_model_
-        .attr("pooler")(hidden_states, optional_tensor(selected_idxes))
-        .cast<torch::Tensor>();
-  }
-  return CausalLM::pooler(hidden_states, selected_idxes);
-}
-
-torch::Tensor PyCausalLM::logits(const torch::Tensor& hidden_states,
-                                 const torch::Tensor& seleted_idxes) {
-  torch::NoGradGuard no_grad;
-  py::gil_scoped_acquire gil;
-  py::object selected = optional_tensor(seleted_idxes);
-  py::object out = py_model_.attr("compute_logits")(hidden_states, selected);
-  return out.cast<torch::Tensor>();
-}
-
-torch::Tensor PyCausalLM::logits(const torch::Tensor& hidden_states,
-                                 const torch::Tensor& seleted_idxes,
-                                 torch::Tensor& out_hidden) {
-  torch::NoGradGuard no_grad;
-  // Select the draft's hidden rows once and reuse the two-argument
-  // projection path, avoiding a second Python-side index_select.
-  if (seleted_idxes.defined() && seleted_idxes.numel() > 0) {
-    const auto idxes = seleted_idxes.to(
-        torch::dtype(torch::kLong).device(hidden_states.device()));
-    out_hidden = hidden_states.index_select(/*dim=*/0, idxes);
-    return logits(out_hidden, /*seleted_idxes=*/torch::Tensor());
-  }
-  out_hidden = hidden_states;
-  return logits(hidden_states, seleted_idxes);
-}
-
-DFlash2CandidateOutput PyCausalLM::dflash2_candidates(
+DFlash2CandidateOutput PyModel::dflash2_candidates(
     const torch::Tensor& hidden_states,
     const torch::Tensor& unary_logits,
     const torch::Tensor& anchor_token_ids) {
@@ -430,7 +410,7 @@ DFlash2CandidateOutput PyCausalLM::dflash2_candidates(
   return candidates;
 }
 
-torch::Tensor PyCausalLM::dspark_markov_bias(
+torch::Tensor PyModel::dspark_markov_bias(
     const torch::Tensor& previous_token_ids) {
   torch::NoGradGuard no_grad;
   py::gil_scoped_acquire gil;
@@ -438,14 +418,14 @@ torch::Tensor PyCausalLM::dspark_markov_bias(
       .cast<torch::Tensor>();
 }
 
-bool PyCausalLM::supports_eplb() const {
+bool PyModel::supports_eplb() const {
   py::gil_scoped_acquire gil;
   return py::hasattr(py_model_, "prepare_expert_weight") &&
          py::hasattr(py_model_, "update_expert_weight");
 }
 
-void PyCausalLM::prepare_expert_weight(int32_t layer_id,
-                                       const std::vector<int32_t>& expert_ids) {
+void PyModel::prepare_expert_weight(int32_t layer_id,
+                                    const std::vector<int32_t>& expert_ids) {
   torch::NoGradGuard no_grad;
   py::gil_scoped_acquire gil;
   if (!py::hasattr(py_model_, "prepare_expert_weight")) {
@@ -458,7 +438,7 @@ void PyCausalLM::prepare_expert_weight(int32_t layer_id,
   last_prepare_expert_weight_ok_[layer_id] = prepare_ok;
 }
 
-void PyCausalLM::start_expert_weight_transfer(int32_t layer_id) {
+void PyModel::start_expert_weight_transfer(int32_t layer_id) {
   torch::NoGradGuard no_grad;
   py::gil_scoped_acquire gil;
   if (!py::hasattr(py_model_, "start_expert_weight_transfer")) {
@@ -468,7 +448,7 @@ void PyCausalLM::start_expert_weight_transfer(int32_t layer_id) {
   py_model_.attr("start_expert_weight_transfer")(layer_id);
 }
 
-void PyCausalLM::update_expert_weight(int32_t layer_id) {
+void PyModel::update_expert_weight(int32_t layer_id) {
   torch::NoGradGuard no_grad;
   py::gil_scoped_acquire gil;
   if (!py::hasattr(py_model_, "update_expert_weight")) {
@@ -478,27 +458,24 @@ void PyCausalLM::update_expert_weight(int32_t layer_id) {
   py_model_.attr("update_expert_weight")(layer_id);
 }
 
-bool PyCausalLM::last_prepare_expert_weight_ok(int32_t layer_id) const {
+bool PyModel::last_prepare_expert_weight_ok(int32_t layer_id) const {
   const auto result = last_prepare_expert_weight_ok_.find(layer_id);
   return result == last_prepare_expert_weight_ok_.end() || result->second;
 }
 
-thread_local PyCausalLM* PyCausalLM::active_instance_ = nullptr;
+thread_local PyModel* PyModel::active_instance_ = nullptr;
 
-PyCausalLM* PyCausalLM::active_instance() { return active_instance_; }
+PyModel* PyModel::active_instance() { return active_instance_; }
 
-void PyCausalLM::set_active_instance(PyCausalLM* py_causal_lm) {
-  active_instance_ = py_causal_lm;
-}
+void PyModel::set_active_instance(PyModel* model) { active_instance_ = model; }
 
-void PyCausalLM::tp_all_reduce(torch::Tensor& tensor) {
+void PyModel::tp_all_reduce(torch::Tensor& tensor) {
   if (tp_group_ != nullptr) {
     tp_group_->allreduce(tensor);
   }
 }
 
-torch::Tensor PyCausalLM::tp_all_gather(const torch::Tensor& tensor,
-                                        int64_t dim) {
+torch::Tensor PyModel::tp_all_gather(const torch::Tensor& tensor, int64_t dim) {
   if (tp_group_ == nullptr) {
     return tensor;
   }
@@ -525,27 +502,27 @@ torch::Tensor PyCausalLM::tp_all_gather(const torch::Tensor& tensor,
   return gathered.reshape(output_shape).contiguous();
 }
 
-torch::Tensor PyCausalLM::dp_all_gather(
+torch::Tensor PyModel::dp_all_gather(
     const torch::Tensor& tensor,
     const std::vector<int32_t>& execution_token_counts) {
   return parallel_state::gather(tensor, dp_group_, execution_token_counts);
 }
 
-void PyCausalLM::moe_tp_all_reduce(torch::Tensor& tensor) {
+void PyModel::moe_tp_all_reduce(torch::Tensor& tensor) {
   if (moe_tp_group_ != nullptr) {
     moe_tp_group_->allreduce(tensor);
   }
 }
 
-void PyCausalLM::moe_ep_all_reduce(torch::Tensor& tensor) {
+void PyModel::moe_ep_all_reduce(torch::Tensor& tensor) {
   if (moe_ep_group_ != nullptr) {
     moe_ep_group_->allreduce(tensor);
   }
 }
 
-void PyCausalLM::eplb_batch_isend_irecv(const py::list& operation_types,
-                                        const py::list& tensors,
-                                        const py::list& remote_ranks) {
+void PyModel::eplb_batch_isend_irecv(const py::list& operation_types,
+                                     const py::list& tensors,
+                                     const py::list& remote_ranks) {
   CHECK_EQ(operation_types.size(), tensors.size())
       << "EPLB P2P operation types and tensors must align.";
   CHECK_EQ(operation_types.size(), remote_ranks.size())
@@ -572,7 +549,7 @@ void PyCausalLM::eplb_batch_isend_irecv(const py::list& operation_types,
 #endif
 }
 
-void PyCausalLM::eplb_wait_batch_isend_irecv() {
+void PyModel::eplb_wait_batch_isend_irecv() {
 #if defined(USE_NPU)
   if (eplb_p2p_work_ == nullptr) {
     return;
@@ -584,9 +561,47 @@ void PyCausalLM::eplb_wait_batch_isend_irecv() {
 #endif
 }
 
+torch::Tensor PyCausalLM::pooler(const torch::Tensor& hidden_states,
+                                 const torch::Tensor& selected_idxes) {
+  torch::NoGradGuard no_grad;
+  py::gil_scoped_acquire gil;
+  if (py::hasattr(model_->python_model(), /*name=*/"pooler")) {
+    return model_->python_model()
+        .attr(/*key=*/"pooler")(hidden_states, optional_tensor(selected_idxes))
+        .cast<torch::Tensor>();
+  }
+  return CausalLM::pooler(hidden_states, selected_idxes);
+}
+
+torch::Tensor PyCausalLM::logits(const torch::Tensor& hidden_states,
+                                 const torch::Tensor& seleted_idxes) {
+  torch::NoGradGuard no_grad;
+  py::gil_scoped_acquire gil;
+  py::object selected = optional_tensor(seleted_idxes);
+  py::object out = model_->python_model().attr(/*key=*/"compute_logits")(
+      hidden_states, selected);
+  return out.cast<torch::Tensor>();
+}
+
+torch::Tensor PyCausalLM::logits(const torch::Tensor& hidden_states,
+                                 const torch::Tensor& seleted_idxes,
+                                 torch::Tensor& out_hidden) {
+  torch::NoGradGuard no_grad;
+  // Select the draft's hidden rows once and reuse the two-argument
+  // projection path, avoiding a second Python-side index_select.
+  if (seleted_idxes.defined() && seleted_idxes.numel() > 0) {
+    const auto idxes = seleted_idxes.to(
+        torch::dtype(/*dtype=*/torch::kLong).device(hidden_states.device()));
+    out_hidden = hidden_states.index_select(/*dim=*/0, idxes);
+    return logits(out_hidden, /*seleted_idxes=*/torch::Tensor());
+  }
+  out_hidden = hidden_states;
+  return logits(hidden_states, seleted_idxes);
+}
+
 bool PyCausalLM::has_own_lm_head() const {
   py::gil_scoped_acquire gil;
-  return !py_model_.attr(/*key=*/"lm_head").is_none();
+  return !model_->python_model().attr(/*key=*/"lm_head").is_none();
 }
 
 void PyCausalLM::rotate_context_projection(CausalLM& target) {
@@ -608,7 +623,7 @@ void PyCausalLM::call_draft_method(const char* method, CausalLM& target) {
     return;
   }
   py::gil_scoped_acquire gil;
-  py_model_.attr(method)(target_model->py_model_);
+  model_->python_model().attr(method)(target_model->model_->python_model());
 }
 
 }  // namespace xllm
