@@ -110,7 +110,7 @@ std::optional<ForwardOutput> DFlash2WorkerImpl::run_draft_and_verify(
          num_speculative_tokens,
          draft_output.selected_hidden.size(/*dim=*/-1)});
 
-    auto candidates = draft_impl_->get_causal_lm()->dflash2_candidates(
+    auto candidates = draft_impl_->get_causal_lm()->model().dflash2_candidates(
         hidden_states, unary_logits, anchors);
     const auto shape = candidates.candidate_ids.sizes();
     const int64_t draft_width = shape[1];

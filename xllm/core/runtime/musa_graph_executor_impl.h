@@ -232,7 +232,7 @@ class MusaGraph final {
 
   // Capture computation graph for given bucket num_tokens
 
-  bool capture(CausalLM* model,
+  bool capture(DecoderModel* model,
                const ModelArgs& args,
                const runtime::Options& options,
                const torch::Tensor& tokens,
@@ -361,7 +361,7 @@ class MusaGraphExecutorImpl final : public ExecutorImpl {
 
  private:
   // not own
-  CausalLM* model_;
+  DecoderModel* model_;
 
   ModelArgs args_;
   torch::Device device_;

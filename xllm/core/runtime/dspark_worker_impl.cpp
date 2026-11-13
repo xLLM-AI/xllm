@@ -90,9 +90,10 @@ std::pair<torch::Tensor, torch::Tensor> DSparkWorkerImpl::run_decode_draft(
       !retain_draft_logits || remap_draft_logits
           ? torch::empty({num_reqs, draft_vocab_size}, logits_options)
           : torch::Tensor();
+  auto& draft_model = draft_impl_->get_causal_lm()->model();
   auto previous = anchors;
   for (int64_t step = 0; step < num_speculative_tokens; ++step) {
-    auto bias = draft_impl_->get_causal_lm()->dspark_markov_bias(previous);
+    auto bias = draft_model.dspark_markov_bias(previous);
     CHECK_EQ(bias.sizes(), torch::IntArrayRef({num_reqs, draft_vocab_size}))
         << "DSpark markov bias must be [rows, draft_model_vocab].";
     torch::Tensor step_logits =

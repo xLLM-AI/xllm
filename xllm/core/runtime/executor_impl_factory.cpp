@@ -23,7 +23,6 @@ limitations under the License.
 #include "core/common/extension_registry.h"
 #include "runtime/base_executor_impl.h"
 #include "runtime/py_executor_impl.h"
-#include "runtime/vlm_executor_impl.h"
 #if defined(USE_NPU)
 #include "runtime/acl_graph_executor_impl.h"
 #elif defined(USE_MLU)
@@ -39,20 +38,6 @@ namespace xllm {
 ExecutorImplFactory& ExecutorImplFactory::get_instance() {
   static ExecutorImplFactory instance;
   return instance;
-}
-
-bool ExecutorImplFactory::register_creator(const std::string& executor_type,
-                                           Creator creator) {
-  return register_creator(executor_type, std::move(creator), /*priority=*/0);
-}
-
-bool ExecutorImplFactory::register_creator(const std::string& executor_type,
-                                           Creator creator,
-                                           int32_t priority) {
-  return register_creator(executor_type,
-                          /*extension_impl=*/"",
-                          std::move(creator),
-                          priority);
 }
 
 bool ExecutorImplFactory::register_creator(std::string executor_type,
@@ -75,7 +60,7 @@ bool ExecutorImplFactory::register_creator(std::string executor_type,
 }
 
 std::unique_ptr<ExecutorImpl> ExecutorImplFactory::create_executor_impl(
-    CausalLM* model,
+    ModelRef model,
     const ModelArgs& args,
     const torch::Device& device,
     const runtime::Options& options,
@@ -108,13 +93,28 @@ std::unique_ptr<ExecutorImpl> ExecutorImplFactory::create_executor_impl(
     throw std::runtime_error("No valid executor type found: " + executor_type);
   }
 
+  return std::visit(
+      [&](const auto& creator,
+          auto* typed_model) -> std::unique_ptr<ExecutorImpl> {
+        if constexpr (std::is_invocable_v<decltype(creator),
+                                          decltype(typed_model),
+                                          const ModelArgs&,
+                                          const torch::Device&,
+                                          const runtime::Options&>) {
 #if defined(USE_MUSA)
-  if (executor_type == "musa" && extension_impl.empty()) {
-    CHECK(!options.enable_graph_vmm_pool())
-        << "MUSA graphs require enable_graph_vmm_pool=false";
-  }
+          if (executor_type == "musa" && extension_impl.empty()) {
+            CHECK(!options.enable_graph_vmm_pool())
+                << "MUSA graphs require enable_graph_vmm_pool=false";
+          }
 #endif
-  return implementation_it->second.creator(model, args, device, options);
+          return creator(typed_model, args, device, options);
+        } else {
+          throw std::invalid_argument(
+              "Executor type is incompatible with model: " + executor_type);
+        }
+      },
+      implementation_it->second.creator,
+      model);
 }
 
 }  // namespace xllm

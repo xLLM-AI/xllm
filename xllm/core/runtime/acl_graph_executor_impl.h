@@ -71,7 +71,7 @@ class AclGraph {
   ~AclGraph();
 
   // Capture computation graph for given bucket num_tokens
-  void capture(CausalLM* model,
+  void capture(DecoderModel* model,
                const torch::Tensor& tokens,
                const torch::Tensor& positions,
                const ModelParams& params,
@@ -80,7 +80,7 @@ class AclGraph {
                c10_npu::MempoolId_t graph_pool);
 
   // Replay captured graph with new input data
-  ModelOutput replay(CausalLM* model,
+  ModelOutput replay(DecoderModel* model,
                      const torch::Tensor& tokens,
                      const torch::Tensor& positions,
                      std::vector<KVCache>& kv_cache,
@@ -97,7 +97,7 @@ class AclGraph {
  private:
   void make_graph_wait_for_current_stream(aclrtStream current_stream);
   void make_current_stream_wait_for_graph(aclrtStream current_stream);
-  void prepare_model_graph_metadata(CausalLM* model,
+  void prepare_model_graph_metadata(DecoderModel* model,
                                     const torch::Tensor& positions,
                                     ModelParams& params);
   void update_paged_decode_tiling(const ModelParams& params);
@@ -160,7 +160,7 @@ class AclGraphExecutorImpl final : public ExecutorImpl {
 
  private:
   // not own
-  CausalLM* model_ = nullptr;
+  DecoderModel* model_ = nullptr;
 
   ModelArgs args_;
   torch::Device device_;

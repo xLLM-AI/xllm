@@ -54,27 +54,13 @@ VLMWorkerImpl::VLMWorkerImpl(const ParallelArgs& parallel_args,
 }
 
 bool VLMWorkerImpl::init_model(ModelContext& context) {
-  CHECK(model_ == nullptr) << "Model is already initialized.";
-
-  // initialize model
   context.set_encoder_embedding_mode(false);
-  const std::string& model_type = context.get_model_args().model_type();
-  const std::string& implementation = context.get_extension_impl().empty()
-                                          ? context.get_model_impl()
-                                          : context.get_extension_impl();
-  // A model type may register both a text decoder and a vision wrapper.
-  const bool text_model = ModelRegistry::get_causalvlm_factory(
-                              canonical_model_registration_name(model_type),
-                              implementation) == nullptr &&
-                          ModelRegistry::get_model_backend(model_type) == "llm";
-  model_ = text_model ? create_llm_model(context) : create_vlm_model(context);
-  CHECK(model_ != nullptr) << "Failed to create model.";
+  WorkerImpl::init_model(context);
   if (options_.eplb_worker_config().enabled) {
-    CHECK(model_->supports_eplb())
+    CHECK(language_model_->model().supports_eplb())
         << "Model does not support EPLB expert weight migration: "
-        << model_type;
+        << context.get_model_args().model_type();
   }
-  model_executor_ = std::make_unique<Executor>(model_.get(), context, options_);
   model_executor_->set_dp_process_group(
       context.get_parallel_args().dp_local_process_group_);
   initialize_eplb(context);
@@ -125,7 +111,8 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
   if (empty_shard) {
     ForwardOutput output;
     if (eplb_executor_ != nullptr) {
-      eplb_executor_->eplb_execute(input.input_params.expert.eplb_info);
+      eplb_executor_->start_eplb_step(input.input_params.expert.eplb_info);
+      eplb_executor_->finish_eplb_step();
       expert_load_data_.zero_();
       output.expert_load_data = expert_load_data_;
       output.prepared_token = eplb_executor_->consume_ready_prepare_token();

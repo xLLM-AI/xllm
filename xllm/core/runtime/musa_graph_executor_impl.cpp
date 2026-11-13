@@ -238,13 +238,7 @@ MusaGraphPersistentParam::MusaGraphPersistentParam(
                   torch::dtype(torch::kInt).device(device));
 
   // Output tensor for hidden states
-  torch::ScalarType dtype = util::parse_dtype(args.dtype(), device);
-  if (args.dtype() == "float" || args.dtype() == "float32") {
-    LOG(WARNING)
-        << "MUSA graph executor init hidden_states compatible with float32 "
-           "dtype: float32. This should not happen in production but for test.";
-    dtype = torch::kFloat32;
-  }
+  const torch::ScalarType dtype = util::parse_dtype(args.dtype(), device);
   hidden_states_ = torch::zeros({max_tokens_per_batch, args.hidden_size()},
                                 torch::dtype(dtype).device(device));
 
@@ -407,10 +401,7 @@ void MusaGraphPersistentParam::set_aux_hidden_states(
     const int64_t max_tokens_per_batch = options_.max_tokens_per_batch();
     auto shape = value.sizes().vec();
     shape[0] = max_tokens_per_batch;
-    torch::ScalarType dtype = util::parse_dtype(args_.dtype(), device_);
-    if (args_.dtype() == "float" || args_.dtype() == "float32") {
-      dtype = torch::kFloat32;
-    }
+    const torch::ScalarType dtype = util::parse_dtype(args_.dtype(), device_);
     aux_hidden_states_ =
         torch::zeros(shape, torch::dtype(dtype).device(device_));
   }
@@ -960,7 +951,7 @@ void MusaGraph::refresh_persistent_paged_kv_host_mirrors(
 }
 
 // MusaGraph implementation
-bool MusaGraph::capture(CausalLM* model,
+bool MusaGraph::capture(DecoderModel* model,
                         const ModelArgs& args,
                         const runtime::Options& options,
                         const torch::Tensor& tokens,
@@ -1245,6 +1236,8 @@ MusaGraphExecutorImpl::MusaGraphExecutorImpl(CausalLM* model,
                                              const torch::Device& device,
                                              const runtime::Options& options)
     : model_(model), args_(args), device_(device), options_(options) {
+  CHECK(!options_.enable_graph() || !options_.enable_graph_vmm_pool())
+      << "MUSA graphs require enable_graph_vmm_pool=false";
   // Keep one pool per executor instance so all captured graphs can reuse it,
   // while avoiding cross-instance stale-handle reuse.
   graph_pool_ = at::musa::graph_pool_handle();
@@ -1301,7 +1294,7 @@ void MusaGraphExecutorImpl::prepare_graph_embedding(
     return;
   }
 
-  auto embed_layer = model_->get_word_embedding();
+  auto embed_layer = model_->model().get_word_embedding();
   if (embed_layer.is_empty()) {
     return;
   }

@@ -98,14 +98,14 @@ void register_xllm_runtime_module(py::module_& m) {
       .def("size", &LayerSynchronizer::size);
 
   m.def("tp_all_reduce", [](torch::Tensor tensor) {
-    PyCausalLM* py_causal_lm = PyCausalLM::active_instance();
+    PyModel* py_causal_lm = PyModel::active_instance();
     if (py_causal_lm != nullptr) {
       py_causal_lm->tp_all_reduce(tensor);
     }
     return tensor;
   });
   m.def("tp_all_gather", [](torch::Tensor tensor, int64_t dim) {
-    PyCausalLM* py_causal_lm = PyCausalLM::active_instance();
+    PyModel* py_causal_lm = PyModel::active_instance();
     if (py_causal_lm != nullptr) {
       return py_causal_lm->tp_all_gather(tensor, dim);
     }
@@ -114,21 +114,21 @@ void register_xllm_runtime_module(py::module_& m) {
   m.def("dp_all_gather",
         [](torch::Tensor tensor,
            const std::vector<int32_t>& execution_token_counts) {
-          PyCausalLM* py_causal_lm = PyCausalLM::active_instance();
+          PyModel* py_causal_lm = PyModel::active_instance();
           if (py_causal_lm != nullptr) {
             return py_causal_lm->dp_all_gather(tensor, execution_token_counts);
           }
           return tensor;
         });
   m.def("moe_tp_all_reduce", [](torch::Tensor tensor) {
-    PyCausalLM* py_causal_lm = PyCausalLM::active_instance();
+    PyModel* py_causal_lm = PyModel::active_instance();
     if (py_causal_lm != nullptr) {
       py_causal_lm->moe_tp_all_reduce(tensor);
     }
     return tensor;
   });
   m.def("moe_ep_all_reduce", [](torch::Tensor tensor) {
-    PyCausalLM* py_causal_lm = PyCausalLM::active_instance();
+    PyModel* py_causal_lm = PyModel::active_instance();
     if (py_causal_lm != nullptr) {
       py_causal_lm->moe_ep_all_reduce(tensor);
     }
@@ -136,16 +136,16 @@ void register_xllm_runtime_module(py::module_& m) {
   });
   m.def("eplb_batch_isend_irecv",
         [](py::list operation_types, py::list tensors, py::list remote_ranks) {
-          PyCausalLM* py_causal_lm = PyCausalLM::active_instance();
+          PyModel* py_causal_lm = PyModel::active_instance();
           CHECK(py_causal_lm != nullptr)
-              << "EPLB P2P transfer requires an active PyCausalLM.";
+              << "EPLB P2P transfer requires an active PyModel.";
           py_causal_lm->eplb_batch_isend_irecv(
               operation_types, tensors, remote_ranks);
         });
   m.def("eplb_wait_batch_isend_irecv", []() {
-    PyCausalLM* py_causal_lm = PyCausalLM::active_instance();
+    PyModel* py_causal_lm = PyModel::active_instance();
     CHECK(py_causal_lm != nullptr)
-        << "EPLB P2P transfer requires an active PyCausalLM.";
+        << "EPLB P2P transfer requires an active PyModel.";
     py_causal_lm->eplb_wait_batch_isend_irecv();
   });
 
@@ -192,16 +192,17 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
                                const ModelArgs& args,
                                const torch::Device& device,
                                const runtime::Options& options)
-    : py_causal_lm_(dynamic_cast<PyCausalLM*>(model)),
+    : model_(dynamic_cast<PyModel*>(&model->model())),
+      args_(args),
       device_(device),
       enable_mla_(args.enable_mla()) {
-  CHECK(py_causal_lm_ != nullptr) << "PyExecutorImpl requires PyCausalLM";
+  CHECK(model_ != nullptr) << "PyExecutorImpl requires PyModel";
   if (options.backend() == "vlm" && options.max_encoder_cache_size() > 0) {
     encoder_cache_ = std::make_unique<EncoderCache>(
         options.max_encoder_cache_size() * 1024 * 1024);
   }
   py::gil_scoped_acquire gil;
-  const py::object& parallel_config = py_causal_lm_->parallel_config();
+  const py::object& parallel_config = model_->parallel_config();
   const int32_t kv_split_size =
       parallel_config["kv_split_size"].cast<int32_t>();
   const int32_t cp_size = parallel_config["cp_size"].cast<int32_t>();
@@ -213,10 +214,9 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
   ensure_xllm_runtime_module();
   py::module_ executor_module =
       py::module_::import("xllm.python.model_executor.executor");
-  py::dict executor_config =
-      py_causal_lm_->model_config().attr(/*key=*/"copy")();
+  py::dict executor_config = model_->model_config().attr(/*key=*/"copy")();
   executor_config["kv_cache_dtype"] = options.kv_cache_dtype();
-  executor_config["enable_mega_moe"] = py_causal_lm_->has_mega_moe();
+  executor_config["enable_mega_moe"] = model_->has_mega_moe();
   executor_config["enable_graph"] = options.enable_graph();
   executor_config["enable_torch_compile"] = options.enable_torch_compile();
   executor_config["enable_disagg_pd"] = options.enable_disagg_pd();
@@ -263,8 +263,7 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
        model_type == "qwen3_5_mtp") &&
       args.n_routed_experts() == 0) {
     executor_config["kv_capacity_mode"] =
-        py::hasattr(py_causal_lm_->python_model(), /*name=*/"vision_model")
-            ? "host"
+        py::hasattr(model_->python_model(), /*name=*/"vision_model") ? "host"
         : is_draft_engine ? "fixed_device"
                           : "device";
   }
@@ -275,7 +274,7 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
   executor_config["mm_encoder_graph_capture_shapes"] =
       options.mm_encoder_graph_capture_shapes();
   py_executor_ = executor_module.attr("ModelExecutor")(
-      py_causal_lm_->python_model(), executor_config, parallel_config);
+      model_->python_model(), executor_config, parallel_config);
   requires_input_batch_metadata_ =
       py_executor_.attr("requires_input_batch_metadata").cast<bool>();
   supports_layerwise_kv_load_ =
@@ -283,8 +282,8 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
 }
 
 PyExecutorImpl::~PyExecutorImpl() {
-  if (PyCausalLM::active_instance() == py_causal_lm_) {
-    PyCausalLM::set_active_instance(nullptr);
+  if (PyModel::active_instance() == model_) {
+    PyModel::set_active_instance(/*model=*/nullptr);
   }
   clear_python_object(py_executor_);
 }
@@ -306,7 +305,7 @@ std::optional<bool> PyExecutorImpl::write_context_kv(
     const ModelParams& params) {
   torch::NoGradGuard no_grad;
   py::gil_scoped_acquire gil;
-  PyCausalLM::set_active_instance(py_causal_lm_);
+  PyModel::set_active_instance(model_);
   bind_kv_caches(kv_caches);
   py::object output = py_executor_.attr(/*key=*/"write_context_kv")(
       target_hidden,
@@ -328,7 +327,7 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
                                 std::vector<KVCache>& kv_caches,
                                 ModelParams& params) {
   torch::NoGradGuard no_grad;
-  PyCausalLM::set_active_instance(py_causal_lm_);
+  PyModel::set_active_instance(model_);
 
   // Build or reuse attention metadata.
   std::shared_ptr<layer::AttentionMetadata> attn_metadata =
@@ -412,7 +411,7 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
     CHECK_EQ(input_features.defined(), speech_lengths.defined())
         << "input_features and speech_lengths must be provided together";
 
-    py::object top_model = py_causal_lm_->python_model();
+    py::object top_model = model_->python_model();
     MMDict encoded;
     // Models whose image encoder needs every gathered multimodal key (e.g.
     // DeepSeek-OCR's separate global-view and crop tensors) expose
