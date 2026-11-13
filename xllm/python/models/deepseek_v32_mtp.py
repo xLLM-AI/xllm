@@ -27,7 +27,7 @@ from typing import TYPE_CHECKING, ClassVar
 import torch
 import torch.nn as nn
 
-from xllm.python.layers import ColumnParallelLinear, RMSNorm
+from xllm.python.layers import ColumnParallelLinear, HiddenParallelEmbedding, RMSNorm
 from xllm.python.model_executor.cp_utils import cp_merge_rows, cp_shard_rows
 from xllm.python.model_executor.forward_context import record_layer_event
 from xllm.python.model_loader import W8A8WeightLoader

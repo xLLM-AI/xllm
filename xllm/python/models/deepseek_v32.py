@@ -147,9 +147,7 @@ def _yarn_linear_ramp_mask(low: float, high: float, dim: int, dtype: torch.dtype
     return torch.clamp(linear, 0, 1)
 
 
-def _expand_interleave_rope_cos_sin(
-    half_cos: torch.Tensor, half_sin: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor]:
+def expand_interleave_rope_cos_sin(half_cos: torch.Tensor, half_sin: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     cos = torch.cat([half_cos, half_cos], dim=-1).unsqueeze(1).unsqueeze(1)
     sin = torch.cat([half_sin, half_sin], dim=-1).unsqueeze(1).unsqueeze(1)
     return cos, sin
@@ -232,7 +230,7 @@ class DeepseekYarnRotaryEmbedding(RotaryEmbedding):
 
     def forward(self, positions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         half_cos, half_sin = gather_half_rope_cos_sin(self.cos_sin_cache, positions)
-        cos, sin = _expand_interleave_rope_cos_sin(half_cos, half_sin)
+        cos, sin = expand_interleave_rope_cos_sin(half_cos, half_sin)
         return half_cos, half_sin, cos, sin
 
     @staticmethod

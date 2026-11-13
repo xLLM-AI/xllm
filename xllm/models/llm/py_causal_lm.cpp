@@ -295,12 +295,13 @@ bool PyCausalLM::has_mega_moe() const {
 
 void PyCausalLM::load_model(std::unique_ptr<ModelLoader> loader) {
   const auto& state_dicts = loader->get_state_dicts();
-  load_d2t(state_dicts);
+  d2t_ = torch::Tensor();
   py::gil_scoped_acquire gil;
   ensure_xllm_weight_loader_module();
 
   py::list py_state_dicts;
   for (const auto& sd : state_dicts) {
+    load_draft_token_offsets(*sd, d2t_);
     py_state_dicts.append(
         py::cast(PyStateDict(sd.get()), py::return_value_policy::move));
   }
@@ -329,29 +330,11 @@ torch::Tensor PyCausalLM::pooler(const torch::Tensor& hidden_states,
   return CausalLM::pooler(hidden_states, selected_idxes);
 }
 
-torch::Tensor PyCausalLM::logits(const torch::Tensor& hidden_states,
-                                 const torch::Tensor& seleted_idxes) {
+torch::Tensor PyCausalLM::logits_processor(const torch::Tensor& hidden_states) {
   torch::NoGradGuard no_grad;
   py::gil_scoped_acquire gil;
-  py::object selected = optional_tensor(seleted_idxes);
-  py::object out = py_model_.attr("compute_logits")(hidden_states, selected);
-  return out.cast<torch::Tensor>();
-}
-
-torch::Tensor PyCausalLM::logits(const torch::Tensor& hidden_states,
-                                 const torch::Tensor& seleted_idxes,
-                                 torch::Tensor& out_hidden) {
-  torch::NoGradGuard no_grad;
-  // Select the draft's hidden rows once and reuse the two-argument
-  // projection path, avoiding a second Python-side index_select.
-  if (seleted_idxes.defined() && seleted_idxes.numel() > 0) {
-    const auto idxes = seleted_idxes.to(
-        torch::dtype(torch::kLong).device(hidden_states.device()));
-    out_hidden = hidden_states.index_select(/*dim=*/0, idxes);
-    return logits(out_hidden, /*seleted_idxes=*/torch::Tensor());
-  }
-  out_hidden = hidden_states;
-  return logits(hidden_states, seleted_idxes);
+  return py_model_.attr(/*key=*/"logits_processor")(hidden_states)
+      .cast<torch::Tensor>();
 }
 
 DFlash2CandidateOutput PyCausalLM::dflash2_candidates(
@@ -553,6 +536,33 @@ void PyCausalLM::call_draft_method(const char* method, CausalLM& target) {
   }
   py::gil_scoped_acquire gil;
   py_model_.attr(method)(target_model->py_model_);
+}
+
+PyCausalVLM::PyCausalVLM(const ModelContext& context,
+                         std::string python_model_name)
+    : language_model_(context, std::move(python_model_name)) {}
+
+CausalLM& PyCausalVLM::language_model() { return language_model_; }
+
+MMDict PyCausalVLM::encode(const ModelParams&) {
+  LOG(FATAL) << "PyExecutorImpl drives the Python model's encode via pybind.";
+  return {};
+}
+
+torch::Tensor PyCausalVLM::get_input_embeddings(const torch::Tensor&,
+                                                ModelParams&) {
+  LOG(FATAL) << "PyExecutorImpl drives the Python model's input embeddings.";
+  return {};
+}
+
+void PyCausalVLM::load_model(std::unique_ptr<ModelLoader> loader) {
+  language_model_.load_model(std::move(loader));
+}
+
+torch::Device PyCausalVLM::device() const { return language_model_.device(); }
+
+const torch::TensorOptions& PyCausalVLM::options() const {
+  return language_model_.options();
 }
 
 }  // namespace xllm
