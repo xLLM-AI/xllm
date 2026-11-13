@@ -277,4 +277,4 @@ def test_quarot_draft_shares_target_vocab_in_the_draft_basis() -> None:
     assert draft.lm_head is head
     hidden = torch.rand(2, 4, dtype=draft.dtype)
     expected_logits = head((hidden @ rotation).to(target.dtype))
-    torch.testing.assert_close(draft.compute_logits(hidden, None), expected_logits.to(draft.dtype))
+    torch.testing.assert_close(draft.logits_processor(hidden), expected_logits.to(draft.dtype))
