@@ -157,25 +157,32 @@ PYBIND11_MODULE(xllm_export, m) {
   // 1. export Options
   py::class_<Options>(m, "Options")
       .def(py::init())
-      .def(
-          py::init([](const std::string& model_path, bool language_model_only) {
-            const auto model =
-                resolve_checkpoint_model(model_path, language_model_only);
-            if (model.model_type.empty()) {
-              throw py::value_error(
-                  "LLM requires a config.json with model_type");
-            }
-            if (!ModelRegistry::get_model_args_loader(
-                    canonical_model_registration_name(model.model_type))) {
-              throw py::value_error("Unsupported model_type: " +
-                                    model.model_type);
-            }
-            auto options = std::make_unique<Options>();
-            options->model_path(model_path).multimodal(model.multimodal);
-            return options;
-          }),
-          py::arg("model_path"),
-          py::arg("language_model_only") = false)
+      .def(py::init([](const std::string& model_path,
+                       bool language_model_only,
+                       const std::string& extension_impl,
+                       const std::string& model_impl) {
+             const auto model = resolve_checkpoint_model(
+                 model_path, language_model_only, extension_impl, model_impl);
+             if (model.model_type.empty()) {
+               throw py::value_error(
+                   /*what_arg=*/"LLM requires a config.json with model_type");
+             }
+             if (!ModelRegistry::get_model_args_loader(
+                     canonical_model_registration_name(model.model_type))) {
+               throw py::value_error("Unsupported model_type: " +
+                                     model.model_type);
+             }
+             auto options = std::make_unique<Options>();
+             options->model_path(model_path)
+                 .multimodal(model.multimodal)
+                 .extension_impl(extension_impl)
+                 .model_impl(model_impl);
+             return options;
+           }),
+           py::arg(/*name=*/"model_path"),
+           py::arg(/*name=*/"language_model_only") = false,
+           py::arg(/*name=*/"extension_impl") = "",
+           py::arg(/*name=*/"model_impl") = "")
       .def_readwrite("model_path", &Options::model_path_)
       .def_readwrite("random_seed", &Options::random_seed_)
       .def_readwrite("model_impl", &Options::model_impl_)

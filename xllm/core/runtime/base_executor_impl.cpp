@@ -50,7 +50,7 @@ BaseExecutorImpl::BaseExecutorImpl(CausalLM* model,
   // consume embeddings prepared here and may run only during prefill.
   if (enable_decode_graph_ || options.enable_prefill_piecewise_graph()) {
     graph_executor_ = ExecutorImplFactory::get_instance().create_executor_impl(
-        model, args, device, options, Platform::type_str());
+        &model->language_model(), args, device, options, Platform::type_str());
   }
 }
 
@@ -62,7 +62,7 @@ ModelOutput BaseExecutorImpl::run(const torch::Tensor& tokens,
                                   ModelParams& params) {
   if (!multimodal_) {
     COUNTER_INC(num_model_execution_total_eager);
-    return model_->forward(tokens, positions, kv_caches, params);
+    return model_->model().forward(tokens, positions, kv_caches, params);
   }
 
   torch::NoGradGuard no_grad;
@@ -80,7 +80,7 @@ ModelOutput BaseExecutorImpl::run(const torch::Tensor& tokens,
     return graph_executor_->run(tokens, model_positions, kv_caches, params);
   }
 
-  return model_->forward(tokens, model_positions, kv_caches, params);
+  return model_->model().forward(tokens, model_positions, kv_caches, params);
 }
 
 void BaseExecutorImpl::prepare_multimodal_embeddings(

@@ -21,6 +21,7 @@ limitations under the License.
 
 #include "core/distributed_runtime/llm_master.h"
 #include "core/framework/config/config_utils.h"
+#include "core/framework/config/execution_config.h"
 #include "core/framework/config/load_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/model_loader/hf_model_config.h"
@@ -36,7 +37,10 @@ int32_t serve_language_model() {
   const auto model_path =
       std::filesystem::path(model_config.model()).lexically_normal();
   const ResolvedModel model =
-      resolve_checkpoint_model(model_path, model_config.language_model_only());
+      resolve_checkpoint_model(model_path,
+                               model_config.language_model_only(),
+                               ExecutionConfig::get_instance().extension_impl(),
+                               model_config.model_impl());
   CHECK(!model.model_type.empty())
       << "Missing config.json or model_type in " << model_path;
   model_config.tool_call_parser(

@@ -66,8 +66,8 @@ bool can_use_device_anchors(const ForwardInput& input) {
 }  // namespace
 
 void DSparkWorkerImpl::init_draft_state() {
-  auto& target = dynamic_cast<PyCausalLM&>(*impl_->get_causal_lm());
-  auto& draft = dynamic_cast<PyCausalLM&>(*draft_impl_->get_causal_lm());
+  auto& target = dynamic_cast<PyModel&>(impl_->get_causal_lm()->model());
+  auto& draft = dynamic_cast<PyModel&>(draft_impl_->get_causal_lm()->model());
   pybind11::gil_scoped_acquire gil;
   use_greedy_target_ = options_.cp_size() == 1 &&
                        pybind11::hasattr(target.python_model(),
@@ -75,7 +75,8 @@ void DSparkWorkerImpl::init_draft_state() {
   reuse_verify_slots_ = draft_impl_->context_.get_model_args().model_type() ==
                         "deepseek_v41_dspark";
   use_markov_sampler_ =
-      draft_impl_->options().enable_graph() && !draft.d2t().defined() &&
+      draft_impl_->options().enable_graph() &&
+      !draft_impl_->get_causal_lm()->d2t().defined() &&
       pybind11::hasattr(pybind11::type::of(draft.python_model()),
                         /*name=*/"markov_sampler");
 }
@@ -109,12 +110,12 @@ std::optional<ForwardOutput> DSparkWorkerImpl::run_draft_and_verify(
   if (validate_input.lm_head_output == LmHeadOutput::HIDDEN_ONLY) {
     const int64_t width = draft_token_ids.size(1) + 1;
     const auto& sampling = target_forward_input.sampling_params;
-    auto* model = static_cast<PyCausalLM*>(impl_->get_causal_lm());
+    auto* model = static_cast<PyModel*>(&impl_->get_causal_lm()->model());
     torch::Tensor tokens;
     {
       torch::NoGradGuard no_grad;
       pybind11::gil_scoped_acquire gil;
-      PyCausalLM::set_active_instance(model);
+      PyModel::set_active_instance(model);
       tokens = model->python_model()
                    .attr(/*key=*/"greedy_target_tokens")(
                        target.selected_hidden,
@@ -285,7 +286,7 @@ std::pair<torch::Tensor, torch::Tensor> DSparkWorkerImpl::run_decode_draft(
                                            num_reqs * num_speculative_tokens,
                                            num_speculative_tokens)
                                     .to(torch::kLong);
-  auto& draft = static_cast<PyCausalLM&>(*draft_impl_->get_causal_lm());
+  auto& draft = static_cast<PyModel&>(draft_impl_->get_causal_lm()->model());
   if (use_markov_sampler_ && can_use_greedy_argmax(sampling)) {
     torch::NoGradGuard no_grad;
     pybind11::gil_scoped_acquire gil;

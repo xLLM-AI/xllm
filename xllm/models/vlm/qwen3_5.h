@@ -309,7 +309,15 @@ REGISTER_MPOSITION_GENERATOR(qwen3_5, Qwen3VLMPositionGenerator);
 using Qwen35MultimodalProcessor = MultimodalProcessor<Qwen3VLPromptProcessor,
                                                       Qwen2VLImageProcessor,
                                                       Qwen3VLVideoProcessor>;
+#if defined(USE_NPU)
 REGISTER_MULTIMODAL_PROCESSOR(qwen3_5, Qwen35MultimodalProcessor);
+#else
+REGISTER_CAUSAL_MODEL(
+    qwen3_5,
+    Qwen3_5ForConditionalGeneration,
+    /*priority=*/0,
+    ModelRegistry::make_multimodal_processor<Qwen35MultimodalProcessor>);
+#endif
 REGISTER_MODEL_ARGS(qwen3_5, [&] {
   LOAD_QWEN3_5_COMMON_ARGS();
   LOAD_QWEN3_5_VISION_ARGS();
@@ -323,7 +331,15 @@ REGISTER_MODEL_ARGS(qwen3_5, [&] {
 });
 
 REGISTER_MPOSITION_GENERATOR(qwen3_5_moe, Qwen3VLMPositionGenerator);
+#if defined(USE_NPU)
 REGISTER_MULTIMODAL_PROCESSOR(qwen3_5_moe, Qwen35MultimodalProcessor);
+#else
+REGISTER_CAUSAL_MODEL(
+    qwen3_5_moe,
+    Qwen3_5ForConditionalGeneration,
+    /*priority=*/0,
+    ModelRegistry::make_multimodal_processor<Qwen35MultimodalProcessor>);
+#endif
 REGISTER_MODEL_ARGS(qwen3_5_moe, [&] {
   LOAD_QWEN3_5_COMMON_ARGS();
   LOAD_QWEN3_5_VISION_ARGS();
@@ -334,11 +350,8 @@ REGISTER_MODEL_ARGS(qwen3_5_moe, [&] {
 });
 
 #if !defined(USE_NPU)
-REGISTER_CAUSAL_MODEL(qwen3_5, Qwen3_5ForConditionalGeneration);
 REGISTER_CAUSAL_MODEL(qwen3_5, Qwen3_5ForCausalLM);
-REGISTER_CAUSAL_MODEL(qwen3_5_moe, Qwen3_5ForConditionalGeneration);
 REGISTER_CAUSAL_MODEL(qwen3_5_moe, Qwen3_5ForCausalLM);
-
 REGISTER_CAUSAL_MODEL(qwen3_5_text, Qwen3_5ForCausalLM);
 REGISTER_MODEL_ARGS(qwen3_5_text, [&] {
   LOAD_QWEN3_5_COMMON_ARGS();

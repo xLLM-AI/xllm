@@ -53,8 +53,13 @@ class TestDecoder {
 
 class TwoArgLogitsModel : public TestDecoder {
  public:
+  TwoArgLogitsModel*& model() { return decoder_; }
+
   void prepare_expert_weight(int32_t, const std::vector<int32_t>&) {}
   void update_expert_weight(int32_t) {}
+
+ private:
+  TwoArgLogitsModel* decoder_ = this;
 };
 
 class TextDecoderImpl final : public TwoArgLogitsModel,
@@ -70,6 +75,7 @@ class VisionDecoderImpl final : public TestDecoder, public torch::nn::Module {
     register_parameter("vision_weight", torch::ones({1}));
   }
 
+  TextDecoder& language_model() { return language_; }
   MMDict get_multimodal_embeddings(const ModelParams& params) {
     return {{"image|embedding", params.embedding.input_embedding}};
   }
@@ -88,6 +94,9 @@ class VisionDecoderImpl final : public TestDecoder, public torch::nn::Module {
   bool last_prepare_expert_weight_ok(int32_t /*layer_id*/) const {
     return false;
   }
+
+ private:
+  TextDecoder language_{ModelContext{}};
 };
 TORCH_MODULE(VisionDecoder);
 
@@ -123,9 +132,9 @@ TEST(CausalLMImplTest, SameNameNativeModulesSelectTextAndVisionFactories) {
 TEST(CausalLMImplTest, MultimodalAdapterSkipsExpertMigrationHooks) {
   CausalLMImpl<VisionDecoder> vision(VisionDecoder(ModelContext{}),
                                      torch::TensorOptions{});
-  EXPECT_FALSE(vision.supports_eplb());
-  vision.start_expert_weight_transfer(/*layer_id=*/1);
-  EXPECT_TRUE(vision.last_prepare_expert_weight_ok(/*layer_id=*/1));
+  EXPECT_FALSE(vision.model().supports_eplb());
+  vision.model().start_expert_weight_transfer(/*layer_id=*/1);
+  EXPECT_TRUE(vision.model().last_prepare_expert_weight_ok(/*layer_id=*/1));
 }
 
 TEST(CausalLMWeightStorageTest, ReturnsLiveNestedModuleParameters) {
@@ -148,15 +157,19 @@ TEST(CausalLMWeightStorageTest, ReturnsLiveNestedModuleParameters) {
 TEST(CausalLMImplTest, OnlyExplicitExpertMigrationSupportEnablesEplb) {
   class MigratingModel : public TwoArgLogitsModel {
    public:
+    MigratingModel*& model() { return decoder_; }
     bool supports_eplb() const { return true; }
+
+   private:
+    MigratingModel* decoder_ = this;
   };
   const auto options = torch::TensorOptions().device(torch::kCPU);
   CausalLMImpl<std::shared_ptr<TwoArgLogitsModel>> plain(
       std::make_shared<TwoArgLogitsModel>(), options);
   CausalLMImpl<std::shared_ptr<MigratingModel>> migrating(
       std::make_shared<MigratingModel>(), options);
-  EXPECT_FALSE(plain.supports_eplb());
-  EXPECT_TRUE(migrating.supports_eplb());
+  EXPECT_FALSE(plain.model().supports_eplb());
+  EXPECT_TRUE(migrating.model().supports_eplb());
 }
 
 class CausalLMImplLogitsWithHiddenTest : public ::testing::Test {

@@ -78,6 +78,8 @@ REGISTER_EXECUTOR("llm", "custom", ExampleExecutor, 100);
 `encode` 和 `get_input_embeddings`。多模态扩展覆写这两个方法，文本扩展继承
 基类的默认实现。只覆写其中一个方法会导致编译报错。
 
+扩展通过 `DecoderModel& model()` 返回解码器。解码器实现 `forward`，并可按需实现图执行和专家迁移接口。
+
 同一扩展族可以为同一模型名注册两种实现，加载时由
 `ModelArgs::supports_multimodal()` 选择，两种模式的优先级相互独立。
 扩展族只注册一种模式时，另一种模式仍使用原有模型后端。扩展族已注册当前模式

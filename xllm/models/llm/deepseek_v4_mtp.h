@@ -190,6 +190,13 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
     return ModelOutput(output, torch::Tensor(), aux_hidden_states.flatten(1));
   }
 
+  bool requires_graph_forward_metadata() { return true; }
+
+  std::unique_ptr<ModelGraphMetadataState>
+  create_graph_forward_metadata_state() {
+    return std::make_unique<DeepseekV4GraphMetadataState>();
+  }
+
   void prepare_graph_forward_metadata(ModelGraphMetadataState* state,
                                       const torch::Tensor& positions,
                                       ModelParams& input_params) {
@@ -237,20 +244,6 @@ class DeepseekV4MtpForCausalLMImpl final
                     const std::string& prefix) override {
     lm_head_->load_state_dict(
         state_dict.get_dict_with_prefix(prefix + "layers.0.head."));
-  }
-
-  bool requires_graph_forward_metadata() { return true; }
-
-  std::unique_ptr<ModelGraphMetadataState>
-  create_graph_forward_metadata_state() {
-    return std::make_unique<DeepseekV4GraphMetadataState>();
-  }
-
-  void prepare_graph_forward_metadata(ModelGraphMetadataState* state,
-                                      const torch::Tensor& positions,
-                                      ModelParams& input_params) {
-    this->model_->prepare_graph_forward_metadata(
-        state, positions, input_params);
   }
 };
 TORCH_MODULE(DeepseekV4MtpForCausalLM);

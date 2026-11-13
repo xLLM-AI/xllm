@@ -59,7 +59,7 @@ std::optional<ForwardOutput> DFlash2WorkerImpl::run_draft_and_verify(
   torch::Tensor candidate_ids;
   {
     Timer draft_timer;
-    auto& draft = dynamic_cast<PyCausalLM&>(*draft_impl_->get_causal_lm());
+    auto& draft = dynamic_cast<PyModel&>(draft_impl_->get_causal_lm()->model());
     auto query_input = make_draft_query_input(input);
     query_input.skip_sampling_for_logits_only = true;
     prepare_query_inputs(query_input);

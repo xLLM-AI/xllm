@@ -15,6 +15,7 @@ limitations under the License.
 
 #pragma once
 
+#include <glog/logging.h>
 #include <pybind11/pybind11.h>
 #include <torch/types.h>
 
@@ -36,28 +37,23 @@ class ProcessGroup;
 class MegaMoeCommResource;
 #endif
 
-// PyExecutorImpl calls the Python model's multimodal methods via pybind.
-class __attribute__((visibility("hidden"))) PyCausalLM : public CausalLM {
+namespace detail {
+int64_t python_mega_moe_max_num_tokens_per_rank(
+    int64_t max_seqs_per_batch,
+    int64_t num_decode_tokens_per_req,
+    int64_t dp_size);
+}  // namespace detail
+
+class [[gnu::visibility("hidden")]] PyModel : public DecoderModel {
  public:
-  explicit PyCausalLM(const ModelContext& context,
-                      std::string python_model_name = {});
-  ~PyCausalLM() override;
+  explicit PyModel(const ModelContext& context,
+                   const std::string& python_model_name = {});
+  ~PyModel() override;
 
   ModelOutput forward(const torch::Tensor& tokens,
                       const torch::Tensor& positions,
                       std::vector<KVCache>& kv_caches,
                       const ModelParams& parameters) override;
-
-  torch::Tensor pooler(const torch::Tensor& hidden_states,
-                       const torch::Tensor& selected_idxes) override;
-
-  torch::Tensor logits(const torch::Tensor& hidden_states,
-                       const torch::Tensor& seleted_idxes) override;
-
-  // Expose selected hidden rows to MTP and reuse the projection path.
-  torch::Tensor logits(const torch::Tensor& hidden_states,
-                       const torch::Tensor& seleted_idxes,
-                       torch::Tensor& out_hidden) override;
 
   std::pair<torch::Tensor, torch::Tensor> dflash2_candidates(
       const torch::Tensor& hidden_states,
@@ -66,14 +62,7 @@ class __attribute__((visibility("hidden"))) PyCausalLM : public CausalLM {
 
   torch::Tensor dspark_markov_bias(const torch::Tensor& previous_token_ids);
 
-  void load_model(std::unique_ptr<ModelLoader> loader) override;
-
-  bool supports_tensor_weight_storage() const override { return true; }
-
-  std::vector<torch::Tensor> weight_parameters() override;
-
-  torch::Device device() const override { return options_.device(); }
-  const torch::TensorOptions& options() const override { return options_; }
+  void load_model(std::unique_ptr<ModelLoader> loader);
 
   bool supports_eplb() const override;
 
@@ -82,11 +71,6 @@ class __attribute__((visibility("hidden"))) PyCausalLM : public CausalLM {
   void start_expert_weight_transfer(int32_t layer_id) override;
   void update_expert_weight(int32_t layer_id) override;
   bool last_prepare_expert_weight_ok(int32_t layer_id) const override;
-
-  bool has_own_lm_head() const override;
-  void rotate_context_projection(CausalLM& target) override;
-  void share_lm_head(CausalLM& target) override;
-  void share_embed_tokens(CausalLM& target) override;
 
   void tp_all_reduce(torch::Tensor& tensor);
   torch::Tensor tp_all_gather(const torch::Tensor& tensor, int64_t dim);
@@ -100,8 +84,8 @@ class __attribute__((visibility("hidden"))) PyCausalLM : public CausalLM {
                               const pybind11::list& remote_ranks);
   void eplb_wait_batch_isend_irecv();
 
-  static PyCausalLM* active_instance();
-  static void set_active_instance(PyCausalLM* py_causal_lm);
+  static PyModel* active_instance();
+  static void set_active_instance(PyModel* model);
 
   pybind11::object& python_model() { return py_model_; }
   const pybind11::object& model_config() const { return model_config_; }
@@ -109,10 +93,6 @@ class __attribute__((visibility("hidden"))) PyCausalLM : public CausalLM {
   bool has_mega_moe() const;
 
  private:
-  void call_draft_method(const char* method, CausalLM& target);
-
-  torch::TensorOptions options_;
-
   ProcessGroup* tp_group_ = nullptr;
   ProcessGroup* dp_group_ = nullptr;
   ProcessGroup* moe_tp_group_ = nullptr;
@@ -128,7 +108,42 @@ class __attribute__((visibility("hidden"))) PyCausalLM : public CausalLM {
   std::unordered_map<int32_t, bool> last_prepare_expert_weight_ok_;
   c10::intrusive_ptr<c10d::Work> eplb_p2p_work_;
 
-  static thread_local PyCausalLM* active_instance_;
+  static thread_local PyModel* active_instance_;
+};
+
+class [[gnu::visibility("hidden")]] PyCausalLM final
+    : public ModelImpl<std::unique_ptr<PyModel>, CausalLM> {
+ public:
+  using Base = ModelImpl<std::unique_ptr<PyModel>, CausalLM>;
+
+  explicit PyCausalLM(const ModelContext& context,
+                      const std::string& python_model_name = {})
+      : Base(std::make_unique<PyModel>(context, python_model_name),
+             context.get_tensor_options()) {}
+
+  PyModel& model() override { return *model_; }
+
+  bool supports_tensor_weight_storage() const override { return true; }
+
+  std::vector<torch::Tensor> weight_parameters() override;
+
+  void load_model(std::unique_ptr<ModelLoader> loader) override;
+
+  torch::Tensor pooler(const torch::Tensor& hidden_states,
+                       const torch::Tensor& selected_idxes) override;
+  torch::Tensor logits(const torch::Tensor& hidden_states,
+                       const torch::Tensor& selected_idxes) override;
+  torch::Tensor logits(const torch::Tensor& hidden_states,
+                       const torch::Tensor& selected_idxes,
+                       torch::Tensor& out_hidden) override;
+
+  void share_lm_head(CausalLM& target) override;
+  void share_embed_tokens(CausalLM& target) override;
+  bool has_own_lm_head() const override;
+  void rotate_context_projection(CausalLM& target) override;
+
+ private:
+  void call_draft_method(const char* method, CausalLM& target);
 };
 
 }  // namespace xllm

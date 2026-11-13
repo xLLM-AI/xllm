@@ -41,6 +41,32 @@ CausalLMFactory unused_lm_factory() {
   };
 }
 
+TEST(ModelRegistryTest, MultimodalProcessorFollowsSelectedWinningFactory) {
+  const std::string name = "registry_multimodal_selection_test";
+  const std::string family = "registry_multimodal_extension_test";
+  ASSERT_TRUE(
+      ModelRegistry::register_causal_factory(name,
+                                             /*implementation=*/"native",
+                                             /*multimodal=*/true,
+                                             unused_lm_factory(),
+                                             /*priority=*/0));
+  auto processor =
+      [](const auto&...) -> std::unique_ptr<MultimodalProcessorBase> {
+    return nullptr;
+  };
+  ASSERT_TRUE(ModelRegistry::register_causal_factory(name,
+                                                     family,
+                                                     /*multimodal=*/true,
+                                                     unused_lm_factory(),
+                                                     /*priority=*/1,
+                                                     processor));
+  EXPECT_FALSE(ModelRegistry::get_multimodal_processor_factory(name));
+  EXPECT_TRUE(ModelRegistry::get_multimodal_processor_factory(name, family));
+  ASSERT_TRUE(ModelRegistry::register_causal_factory(
+      name, family, /*multimodal=*/true, unused_lm_factory(), /*priority=*/2));
+  EXPECT_FALSE(ModelRegistry::get_multimodal_processor_factory(name, family));
+}
+
 TEST(ModelRegistryTest, PythonModelsExposeLoadersAndImageProcessors) {
   for (const char* name :
        {"deepseek_v32", "glm_moe_dsa", "glm4v", "kimi_k25"}) {

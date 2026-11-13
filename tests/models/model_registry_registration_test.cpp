@@ -26,8 +26,9 @@ namespace xllm {
 namespace {
 
 template <int32_t Marker>
-class RegistryTestModel : public CausalLM {
+class RegistryTestModel : public CausalLM, public DecoderModel {
  public:
+  DecoderModel& model() override { return *this; }
   explicit RegistryTestModel(const ModelContext& /*context*/) {
     register_module("dropout", torch::nn::Dropout(/*p=*/0.5));
   }

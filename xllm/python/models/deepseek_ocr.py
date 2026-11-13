@@ -927,7 +927,9 @@ class DeepseekOCRForCausalLM(PyModelBase):
         dtype = cfg.dtype
         self.image_token_id = cfg.image_token_id
 
-        self.vision_model = DeepseekVisionModel(cfg.hidden_size, dtype, device)
+        self.vision_model = (
+            DeepseekVisionModel(cfg.hidden_size, dtype, device) if config.get("enable_vision", True) else None
+        )
         self.model = DeepseekOCRModel(cfg, device)
         self.lm_head = ColumnParallelLinear(
             cfg.hidden_size,
@@ -945,6 +947,8 @@ class DeepseekOCRForCausalLM(PyModelBase):
         (N, 2), and "pixel_values_crops" (M, 3, crop, crop) when any image
         was tiled (all images' crops concatenated in image order).
         """
+        if self.vision_model is None:
+            raise RuntimeError("Vision encoder is disabled")
         return self.vision_model.encode(
             inputs["pixel_values"],
             inputs.get("pixel_values_crops"),
@@ -969,7 +973,8 @@ class DeepseekOCRForCausalLM(PyModelBase):
         return MultimodalEmbeddings(inputs_embeds)
 
     def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
-        self.vision_model.load_weights(state_dicts)
+        if self.vision_model is not None:
+            self.vision_model.load_weights(state_dicts)
         context = ParallelLoadContext.from_config(self.cfg)
         all_weights = ScopedWeightLoader(state_dicts, src_prefixes=("model.", ""))
         load_causal_lm_weights(

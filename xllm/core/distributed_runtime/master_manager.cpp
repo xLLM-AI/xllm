@@ -51,9 +51,10 @@ std::shared_ptr<LLMMaster> fork_llm_master(const LLMMaster& master,
   if (!options.model_path().empty()) {
     new_options.model_path() = options.model_path();
     if (new_options.multimodal()) {
-      const auto model =
-          resolve_checkpoint_model(new_options.model_path(),
-                                   /*language_model_only=*/false);
+      const auto model = resolve_checkpoint_model(new_options.model_path(),
+                                                  /*language_model_only=*/false,
+                                                  new_options.extension_impl(),
+                                                  new_options.model_impl());
       if (!new_options.uses_python_model() && model.multimodal) {
         LOG(WARNING) << "Cannot fork native multimodal weights: "
                      << model.model_type;

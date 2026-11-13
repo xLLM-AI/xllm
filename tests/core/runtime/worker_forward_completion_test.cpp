@@ -86,12 +86,19 @@ struct ForwardObservation {
   std::shared_ptr<NPULayerEventRecorder> push_synchronizer;
 };
 
-class CompletionTestModel final : public CausalLM {
+class CompletionTestModel final : public CausalLM, public DecoderModel {
  public:
+  DecoderModel& model() override { return *this; }
+
   CompletionTestModel(const ModelContext& context,
-                      std::shared_ptr<ForwardObservation> observation)
+                      std::shared_ptr<ForwardObservation> observation,
+                      std::string executor_type)
       : options_(context.get_tensor_options()),
-        observation_(std::move(observation)) {}
+        observation_(std::move(observation)),
+        executor_type_(std::move(executor_type)) {}
+
+  // The shared fixture also serves LLM inputs, which have no vision domain.
+  std::string executor_type() const override { return executor_type_; }
 
   ModelOutput forward(const torch::Tensor& tokens,
                       const torch::Tensor& /*positions*/,
@@ -136,12 +143,29 @@ class CompletionTestModel final : public CausalLM {
 
   const torch::TensorOptions& options() const override { return options_; }
 
-  void prepare_expert_weight(
-      int32_t /*layer_id*/,
-      const std::vector<int32_t>& /*expert_ids*/) override {}
+ private:
+  torch::TensorOptions options_;
+  std::shared_ptr<ForwardObservation> observation_;
+  std::string executor_type_;
+};
 
-  void update_expert_weight(int32_t /*layer_id*/) override {}
-
+class EmbeddingTestModel final : public CausalLM {
+ public:
+  explicit EmbeddingTestModel(const ModelContext& context)
+      : language_(context, std::make_shared<ForwardObservation>(), "vlm") {}
+  DecoderModel& model() override { return language_.model(); }
+  torch::Tensor logits(const torch::Tensor& hidden,
+                       const torch::Tensor& indices) override {
+    return language_.logits(hidden, indices);
+  }
+  CausalLM& language_model() override { return language_; }
+  void load_model(std::unique_ptr<ModelLoader> loader) override {
+    language_.load_model(std::move(loader));
+  }
+  torch::Device device() const override { return language_.device(); }
+  const torch::TensorOptions& options() const override {
+    return language_.options();
+  }
   MMDict encode(const ModelParams& params) override {
     const auto pixels =
         params.multimodal->mm_data.get<torch::Tensor>("pixel_values");
@@ -158,8 +182,7 @@ class CompletionTestModel final : public CausalLM {
   }
 
  private:
-  torch::TensorOptions options_;
-  std::shared_ptr<ForwardObservation> observation_;
+  CompletionTestModel language_;
 };
 
 TEST(EmbeddingWorkerTest, GroupsEncoderOutputsBySequenceWithoutDecoding) {
@@ -180,8 +203,7 @@ TEST(EmbeddingWorkerTest, GroupsEncoderOutputsBySequenceWithoutDecoding) {
       /*multimodal=*/true,
       [](const ModelContext& context) {
         EXPECT_TRUE(context.get_model_args().encoder_embedding_mode());
-        return std::make_unique<CompletionTestModel>(
-            context, std::make_shared<ForwardObservation>());
+        return std::make_unique<EmbeddingTestModel>(context);
       }));
   ModelArgs args;
   args.model_type(model_name).supports_multimodal(/*value=*/true);
@@ -872,9 +894,10 @@ class WorkerForwardCompletionTest
                                    executor_type + "_" +
                                    std::to_string(next_model_id.fetch_add(1));
     const std::weak_ptr<ForwardObservation> weak_observation = observation;
-    const auto make_model = [weak_observation](const ModelContext& context) {
-      return std::make_unique<CompletionTestModel>(context,
-                                                   weak_observation.lock());
+    const auto make_model = [weak_observation,
+                             executor_type](const ModelContext& context) {
+      return std::make_unique<CompletionTestModel>(
+          context, weak_observation.lock(), executor_type);
     };
     if (!ModelRegistry::register_causal_factory(
             model_name, "native", is_multimodal, make_model)) {

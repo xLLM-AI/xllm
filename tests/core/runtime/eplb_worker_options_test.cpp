@@ -40,8 +40,9 @@ limitations under the License.
 namespace xllm {
 namespace {
 
-class EplbLoadTestModel final : public CausalLM {
+class EplbLoadTestModel final : public CausalLM, public DecoderModel {
  public:
+  DecoderModel& model() override { return *this; }
   explicit EplbLoadTestModel(const ModelContext& context,
                              bool supports_eplb = true)
       : options_(context.get_tensor_options()), supports_eplb_(supports_eplb) {}

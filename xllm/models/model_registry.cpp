@@ -291,11 +291,13 @@ ModelRegistry* ModelRegistry::get_instance() {
   return &registry;
 }
 
-bool ModelRegistry::register_causal_factory(std::string name,
-                                            std::string implementation,
-                                            bool multimodal,
-                                            CausalLMFactory factory,
-                                            int32_t priority) {
+bool ModelRegistry::register_causal_factory(
+    std::string name,
+    std::string implementation,
+    bool multimodal,
+    CausalLMFactory factory,
+    int32_t priority,
+    MultimodalProcessorFactory processor_factory) {
   CHECK(factory != nullptr) << "Cannot register an empty causal model factory";
   implementation = canonical_model_impl(std::move(implementation));
   auto& factories =
@@ -310,7 +312,9 @@ bool ModelRegistry::register_causal_factory(std::string name,
         std::move(implementation), kCausalLMComponent);
   }
   factories.insert_or_assign(
-      std::move(name), CausalLMRegistration{std::move(factory), priority});
+      std::move(name),
+      CausalLMRegistration{
+          std::move(factory), std::move(processor_factory), priority});
   return true;
 }
 
@@ -374,7 +378,29 @@ bool ModelRegistry::has_causal_extension(const std::string& implementation,
 }
 
 MultimodalProcessorFactory ModelRegistry::get_multimodal_processor_factory(
-    const std::string& name) {
+    const std::string& name,
+    const std::string& extension_impl,
+    const std::string& model_impl) {
+  const auto& implementations = get_instance()->causal_factories_[true];
+  const auto processor_impl =
+      !extension_impl.empty() &&
+              has_causal_extension(extension_impl, /*multimodal=*/true)
+          ? extension_impl
+          : canonical_model_impl(model_impl);
+  for (const auto& key : {processor_impl, std::string(/*s=*/"native")}) {
+    if (key.empty()) {
+      continue;
+    }
+    auto it = implementations.find(key);
+    if (it == implementations.end()) {
+      continue;
+    }
+    auto registration = it->second.find(name);
+    if (registration != it->second.end() &&
+        registration->second.processor_factory_) {
+      return registration->second.processor_factory_;
+    }
+  }
   ModelRegistry* instance = get_instance();
   const auto it = instance->model_registry_.find(name);
   return it == instance->model_registry_.end()
@@ -436,7 +462,9 @@ std::unique_ptr<MultimodalProcessorBase> create_multimodal_processor(
     std::shared_ptr<Tokenizer> tokenizer,
     int64_t max_cache_items,
     const TokenizerArgs& tokenizer_args,
-    int32_t max_sequence_length) {
+    int32_t max_sequence_length,
+    const std::string& extension_impl,
+    const std::string& model_impl) {
   const std::string& model_type = model_args.model_type();
   std::string resolved_name;
   std::string error_message;
@@ -453,7 +481,8 @@ std::unique_ptr<MultimodalProcessorBase> create_multimodal_processor(
         model_path);
   }
   MultimodalProcessorFactory multimodal_processor_factory =
-      ModelRegistry::get_multimodal_processor_factory(resolved_name);
+      ModelRegistry::get_multimodal_processor_factory(
+          resolved_name, extension_impl, model_impl);
   CHECK(multimodal_processor_factory != nullptr)
       << "Missing multimodal processor for model type: " << model_type;
   std::unique_ptr<MultimodalProcessorBase> processor =

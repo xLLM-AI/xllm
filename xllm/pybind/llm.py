@@ -124,9 +124,12 @@ class LLM(GenerationModel):
             raise ValueError(f"model {model} not exists")
 
         self.model = model
-        options = Options(os.fspath(model), language_model_only=language_model_only)
-        options.model_impl = model_impl
-        options.extension_impl = extension_impl
+        options = Options(
+            os.fspath(model),
+            language_model_only=language_model_only,
+            extension_impl=extension_impl,
+            model_impl=model_impl,
+        )
         options.task_type = task
         options.draft_model_path = draft_model
         options.limit_image_per_prompt = limit_image_per_prompt

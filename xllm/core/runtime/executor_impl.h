@@ -31,6 +31,15 @@ limitations under the License.
 
 namespace xllm {
 
+#if defined(USE_CUDA) || defined(USE_MUSA)
+struct ModelArgs;
+void copy_graph_aux_hidden_states(torch::Tensor& storage,
+                                  const torch::Tensor& value,
+                                  int64_t capacity,
+                                  const ModelArgs& args,
+                                  const torch::Device& device);
+#endif
+
 class ProcessGroup;
 
 struct DecodeGraphTaskSignal {
