@@ -51,16 +51,8 @@ class Qwen3_5ForCausalLMImpl final : public Qwen3HybridForCausalLMImplBase {
             context,
             std::make_shared<Qwen3_5ModelImpl>(context)) {}
 
-  void load_model(std::unique_ptr<ModelLoader> loader) {
-    Qwen3HybridForCausalLMImplBase::load_model(
-        std::move(loader), "model.language_model.", "lm_head.");
-  }
-
-  void load_model(std::unique_ptr<ModelLoader> loader,
-                  std::string model_prefix) override {
-    Qwen3HybridForCausalLMImplBase::load_model(
-        std::move(loader), model_prefix, "lm_head.");
-  }
+  static constexpr const char* kWeightPrefix = "model.language_model.";
+  static constexpr const char* kDecoderCheckpointPrefix = kWeightPrefix;
 };
 TORCH_MODULE(Qwen3_5ForCausalLM);
 #endif

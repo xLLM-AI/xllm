@@ -49,7 +49,7 @@ class PyAttentionMetadataView final {
   const torch::Tensor& paged_kv_indices() const;
   const torch::Tensor& paged_kv_last_page_len() const;
   const torch::Tensor& q_cu_seq_lens() const;
-  const pybind11::object& q_cu_seq_lens_host_values() const;
+  pybind11::object q_cu_seq_lens_host_values() const;
   pybind11::object kv_seq_lens_host() const;
   const std::vector<int32_t>& kv_seq_lens_host_values() const;
   const std::vector<int32_t>& new_cache_slots_host_values() const;
@@ -89,7 +89,7 @@ class PyAttentionMetadataView final {
 
  private:
   std::shared_ptr<layer::AttentionMetadata> metadata_;
-  mutable std::shared_ptr<void> q_cu_seq_lens_host_values_;
+  mutable std::shared_ptr<PyObject> q_cu_seq_lens_host_values_;
   int64_t batch_id_ = -1;
   torch::Tensor kv_seq_lens_host_;
   std::vector<int32_t> new_cache_slots_host_values_;
@@ -107,7 +107,7 @@ class PyAttentionMetadataView final {
   std::vector<int32_t> dp_global_kv_max_seq_lens_;
   std::vector<int32_t> dp_sequence_counts_;
   SwaReplayInput swa_replay_;
-  std::shared_ptr<void> dsa_metadata_holder_;
+  std::shared_ptr<PyObject> dsa_metadata_holder_;
   torch::Tensor dsa_positions_;
   torch::Tensor dsa_cos_sin_;
   torch::Tensor dsa_c4_cos_sin_;

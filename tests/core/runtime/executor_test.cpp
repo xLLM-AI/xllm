@@ -70,10 +70,7 @@ class RoutingTestModel final : public CausalLM {
         .value();
   }
 
-  torch::Tensor logits(const torch::Tensor& hidden_states,
-                       const torch::Tensor& /*selected_indices*/) override {
-    return hidden_states;
-  }
+  CausalLM& language_model() override { return *this; }
 
   void load_model(std::unique_ptr<ModelLoader> /*loader*/) override {}
   void prepare_expert_weight(

@@ -10,11 +10,14 @@ cc_library(
     seq_lens.h
     causal_lm.h
     model.h
+    model_weight_loader.h
     moe_execution_input.h
     aux_hidden_capture.h
     model_args.h
     model_params.h
     mtp_topk_state.h
+  SRCS
+    causal_lm.cpp
   DEPS
     :common
     :common_layers

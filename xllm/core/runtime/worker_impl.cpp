@@ -233,6 +233,10 @@ WorkerImpl::WorkerImpl(const ParallelArgs& parallel_args,
 #endif
 }
 
+CausalLM* WorkerImpl::get_causal_lm() const {
+  return model_ ? &model_->language_model() : nullptr;
+}
+
 WorkerImpl::~WorkerImpl() {
   drain_pending_execution();
   if (hierarchy_kv_transfer_ != nullptr) {
@@ -261,7 +265,8 @@ void WorkerImpl::initialize_eplb(const ModelContext& context) {
     // MTP draft MoE layers still write to their own load buffer, but only
     // the target reports loads and consumes EPLB prepare/update commands.
     if (!options_.is_draft_engine()) {
-      eplb_executor_ = std::make_unique<EplbExecutor>(*model_, device_);
+      eplb_executor_ =
+          std::make_unique<EplbExecutor>(model_->language_model(), device_);
     }
   }
 }
@@ -1446,30 +1451,21 @@ torch::Tensor WorkerImpl::compute_logits(
   const auto& hidden_states = model_output.hidden_states;
   indices = remap_logits_indices(
       sampling_params.logits_indices(), parallel, hidden_states);
-  if (indices.device() != hidden_states.device()) {
-    indices =
-        indices.to(hidden_states.device(), /*non_blocking=*/false).contiguous();
-  }
+  indices =
+      indices.to(hidden_states.device(), /*dtype=*/torch::kLong).contiguous();
   const bool reuse_lm_head_hidden = options_.num_speculative_tokens() > 0 &&
                                     !model_output.aux_hidden_states.defined();
+  auto logits_input = hidden_states.index_select(/*dim=*/0, indices);
   if (lm_head_output == LmHeadOutput::HIDDEN_ONLY) {
-    selected_hidden =
-        hidden_states.index_select(/*dim=*/0, indices.to(torch::kLong));
+    selected_hidden = std::move(logits_input);
     return {};
   }
+  auto logits = model_->language_model().logits_processor(logits_input);
   if (lm_head_output == LmHeadOutput::LOGITS_AND_HIDDEN ||
       reuse_lm_head_hidden) {
-    torch::Tensor logits =
-        model_->logits(hidden_states, indices, selected_hidden);
-    if (!selected_hidden.defined()) {
-      // The model may implement only the two-argument logits overload.
-      // Gather in selection order, including permutations with equal counts.
-      selected_hidden = hidden_states.index_select(
-          /*dim=*/0, indices.to(torch::kLong));
-    }
-    return logits;
+    selected_hidden = std::move(logits_input);
   }
-  return model_->logits(hidden_states, indices);
+  return logits;
 }
 
 void WorkerImpl::set_hidden_states_for_drafter(

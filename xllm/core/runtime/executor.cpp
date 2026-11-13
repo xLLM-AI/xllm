@@ -26,7 +26,7 @@ namespace xllm {
 Executor::Executor(CausalLM* model,
                    const ModelContext& context,
                    const runtime::Options& options) {
-  std::string executor_type = model->executor_type();
+  std::string executor_type = model->language_model().executor_type();
   if (executor_type.empty()) {
     if (ModelConfig::is_python_model_impl(context.get_model_impl())) {
       executor_type = "python";
@@ -37,7 +37,7 @@ Executor::Executor(CausalLM* model,
     }
   }
   impl_ = ExecutorImplFactory::get_instance().create_executor_impl(
-      model,
+      executor_type == "vlm" ? model : &model->language_model(),
       context.get_model_args(),
       context.get_tensor_options().device(),
       options,

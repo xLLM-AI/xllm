@@ -487,6 +487,8 @@ def tp_all_reduce(x: torch.Tensor) -> None:
 
 
 def tp_all_gather(x: torch.Tensor, dim: int, world_size: int) -> torch.Tensor:
+    if world_size == 1:
+        return x
     op = _native_runtime_op("tp_all_gather", x, "tp")
     if op is not None:
         return op(x, dim)

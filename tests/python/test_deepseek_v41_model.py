@@ -1115,7 +1115,9 @@ class _V41ForwardHarness:
 
     def logits(self, hidden: torch.Tensor) -> torch.Tensor:
         with torch.inference_mode():
-            return self.lm.compute_logits(hidden, None).float()
+            assert self.lm.lm_head is not None
+            logits: torch.Tensor = self.lm.lm_head(hidden)
+            return logits.float()
 
 
 def _make_forward_lm(
@@ -1660,7 +1662,7 @@ def test_v41_source_checkpoint_matches_cold_logits(fork: bool) -> None:
             )
             with forward_context(ForwardContext(backend, torch.device("cpu"), metadata, caches)):
                 hidden = lm.model(batch[start:end], torch.arange(start, end))
-            return lm.compute_logits(hidden[-1:], None).float()
+            return lm.logits_processor(hidden[-1:]).float()
 
         start = 0
         if restore:

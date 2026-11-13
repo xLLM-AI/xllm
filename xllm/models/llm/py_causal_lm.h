@@ -36,8 +36,7 @@ class ProcessGroup;
 class MegaMoeCommResource;
 #endif
 
-// PyExecutorImpl calls the Python model's multimodal methods via pybind.
-class __attribute__((visibility("hidden"))) PyCausalLM : public CausalLM {
+class [[gnu::visibility("hidden")]] PyCausalLM final : public CausalLM {
  public:
   explicit PyCausalLM(const ModelContext& context,
                       std::string python_model_name = {});
@@ -48,16 +47,10 @@ class __attribute__((visibility("hidden"))) PyCausalLM : public CausalLM {
                       std::vector<KVCache>& kv_caches,
                       const ModelParams& parameters) override;
 
+  torch::Tensor logits_processor(const torch::Tensor& hidden_states) override;
+
   torch::Tensor pooler(const torch::Tensor& hidden_states,
                        const torch::Tensor& selected_idxes) override;
-
-  torch::Tensor logits(const torch::Tensor& hidden_states,
-                       const torch::Tensor& seleted_idxes) override;
-
-  // Expose selected hidden rows to MTP and reuse the projection path.
-  torch::Tensor logits(const torch::Tensor& hidden_states,
-                       const torch::Tensor& seleted_idxes,
-                       torch::Tensor& out_hidden) override;
 
   std::pair<torch::Tensor, torch::Tensor> dflash2_candidates(
       const torch::Tensor& hidden_states,
@@ -114,6 +107,7 @@ class __attribute__((visibility("hidden"))) PyCausalLM : public CausalLM {
   torch::TensorOptions options_;
 
   ProcessGroup* tp_group_ = nullptr;
+  ProcessGroup* tp_gather_group_ = nullptr;
   ProcessGroup* dp_group_ = nullptr;
   ProcessGroup* moe_tp_group_ = nullptr;
   ProcessGroup* moe_ep_group_ = nullptr;

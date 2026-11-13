@@ -62,6 +62,10 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
   const torch::Device model_device = device();
   const ParallelArgs& parallel_args = context.get_parallel_args();
   tp_group_ = parallel_args.tp_group_;
+  // A TP1 draft body can still gather the target's sharded embedding and head.
+  tp_gather_group_ = parallel_args.lm_head_group_ != nullptr
+                         ? parallel_args.lm_head_group_
+                         : tp_group_;
   const int64_t cp_size = parallel_args.cp_size();
   const int64_t cp_rank = parallel_args.cp_rank();
   const int64_t layerwise_split_size = parallel_args.layerwise_split_size();
@@ -276,6 +280,7 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
   parallel_config["layerwise_split_size"] = layerwise_split_size;
   parallel_config["layerwise_split_rank"] = layerwise_split_rank;
   py::dict constructor_config = model_config.attr(/*key=*/"copy")();
+  constructor_config["is_draft_engine"] = context.is_draft_engine();
   constructor_config["num_speculative_tokens"] =
       context.num_speculative_tokens();
   if (model_type == "deepseek_v41") {
@@ -350,12 +355,13 @@ std::vector<torch::Tensor> PyCausalLM::weight_parameters() {
 
 void PyCausalLM::load_model(std::unique_ptr<ModelLoader> loader) {
   const auto& state_dicts = loader->get_state_dicts();
-  load_d2t(state_dicts);
+  d2t_ = torch::Tensor();
   py::gil_scoped_acquire gil;
   ensure_xllm_weight_loader_module();
 
   py::list py_state_dicts;
   for (const auto& sd : state_dicts) {
+    load_draft_token_offsets(*sd, d2t_);
     py_state_dicts.append(
         py::cast(PyStateDict(sd.get()), py::return_value_policy::move));
   }
@@ -384,29 +390,11 @@ torch::Tensor PyCausalLM::pooler(const torch::Tensor& hidden_states,
   return CausalLM::pooler(hidden_states, selected_idxes);
 }
 
-torch::Tensor PyCausalLM::logits(const torch::Tensor& hidden_states,
-                                 const torch::Tensor& seleted_idxes) {
+torch::Tensor PyCausalLM::logits_processor(const torch::Tensor& hidden_states) {
   torch::NoGradGuard no_grad;
   py::gil_scoped_acquire gil;
-  py::object selected = optional_tensor(seleted_idxes);
-  py::object out = py_model_.attr("compute_logits")(hidden_states, selected);
-  return out.cast<torch::Tensor>();
-}
-
-torch::Tensor PyCausalLM::logits(const torch::Tensor& hidden_states,
-                                 const torch::Tensor& seleted_idxes,
-                                 torch::Tensor& out_hidden) {
-  torch::NoGradGuard no_grad;
-  // Select the draft's hidden rows once and reuse the two-argument
-  // projection path, avoiding a second Python-side index_select.
-  if (seleted_idxes.defined() && seleted_idxes.numel() > 0) {
-    const auto idxes = seleted_idxes.to(
-        torch::dtype(torch::kLong).device(hidden_states.device()));
-    out_hidden = hidden_states.index_select(/*dim=*/0, idxes);
-    return logits(out_hidden, /*seleted_idxes=*/torch::Tensor());
-  }
-  out_hidden = hidden_states;
-  return logits(hidden_states, seleted_idxes);
+  return py_model_.attr(/*key=*/"logits_processor")(hidden_states)
+      .cast<torch::Tensor>();
 }
 
 std::pair<torch::Tensor, torch::Tensor> PyCausalLM::dflash2_candidates(
@@ -490,11 +478,11 @@ void PyCausalLM::tp_all_reduce(torch::Tensor& tensor) {
 
 torch::Tensor PyCausalLM::tp_all_gather(const torch::Tensor& tensor,
                                         int64_t dim) {
-  if (tp_group_ == nullptr) {
+  if (tp_gather_group_ == nullptr) {
     return tensor;
   }
-  auto gathered = tp_group_->allgather_base_sync(tensor);
-  const int64_t world_size = tp_group_->world_size();
+  auto gathered = tp_gather_group_->allgather_base_sync(tensor);
+  const int64_t world_size = tp_gather_group_->world_size();
   const int64_t ndim = tensor.dim();
   if (dim < 0) {
     dim += ndim;

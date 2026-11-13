@@ -847,13 +847,6 @@ class DeepseekV4ForCausalLMImpl
         first_k_dense_replace_(
             context.get_model_args().first_k_dense_replace()) {}
 
-  void load_model(std::unique_ptr<ModelLoader> loader,
-                  std::string prefix = "model.") override {
-    LlmForCausalLMImplBase<DeepseekV4Model>::load_model(std::move(loader),
-                                                        std::move(prefix));
-    model_->verify_loaded_weights();
-  }
-
   bool requires_graph_forward_metadata() { return true; }
 
   std::unique_ptr<ModelGraphMetadataState>

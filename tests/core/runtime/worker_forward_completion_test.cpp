@@ -120,8 +120,7 @@ class CompletionTestModel final : public CausalLM {
     return output;
   }
 
-  torch::Tensor logits(const torch::Tensor& /*hidden_states*/,
-                       const torch::Tensor& /*selected_idxes*/) override {
+  torch::Tensor logits_processor(const torch::Tensor&) override {
     observation_->logits_saw_sampling_history =
         observation_->sampling_params != nullptr &&
         observation_->sampling_params->prefix_tokens().defined();

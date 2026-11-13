@@ -34,7 +34,8 @@ limitations under the License.
 #include "core/framework/model/model_args.h"
 #include "core/framework/model/model_output.h"
 #include "core/framework/model/model_params.h"
-#include "core/framework/model/model_traits.h"
+#include "core/framework/model/model_weight_loader.h"
+#include "core/framework/model_loader/model_loader.h"
 #include "core/framework/multimodal/mm_data_item.h"
 #include "core/framework/quantization/quant_args.h"
 #include "core/framework/state_dict/state_dict.h"
@@ -57,11 +58,9 @@ class CausalLM : public torch::nn::Module, public Model {
   ~CausalLM() override = default;
 
   // An empty key keeps the runtime's default executor selection.
+  virtual CausalLM& language_model() { return *this; }
+
   virtual std::string executor_type() const { return {}; }
-
-  virtual bool supports_tensor_weight_storage() const { return false; }
-
-  virtual std::vector<torch::Tensor> weight_parameters() { return {}; }
 
   // Native multimodal execution prepares embeddings before decoder forward.
   virtual MMDict encode(const ModelParams& /*parameters*/) {
@@ -109,28 +108,17 @@ class CausalLM : public torch::nn::Module, public Model {
     return hidden_states;
   }
 
-  // hidden_states: [num_tokens, hidden_size]
-  // seleted_idxes: [num_tokens]
-  // returns: [num_tokens, vocab_size]
-  virtual torch::Tensor logits(const torch::Tensor& hidden_states,
-                               const torch::Tensor& seleted_idxes) = 0;
-
-  // hidden_states: [num_tokens, hidden_size]
-  // seleted_idxes: [num_tokens]
-  // out_hidden: [num_selected_tokens, hidden_size]
-  // returns: [num_selected_tokens, vocab_size]
-  virtual torch::Tensor logits(const torch::Tensor& hidden_states,
-                               const torch::Tensor& seleted_idxes,
-                               torch::Tensor& out_hidden) {
-    if (seleted_idxes.defined()) {
-      const auto idxes = seleted_idxes.to(
-          torch::dtype(torch::kLong).device(hidden_states.device()));
-      out_hidden = hidden_states.index_select(/*dim=*/0, idxes);
-    } else {
-      out_hidden = hidden_states;
-    }
-    return logits(hidden_states, seleted_idxes);
+  virtual torch::Tensor logits_processor(const torch::Tensor& hidden_states) {
+    return lm_head_(hidden_states);
   }
+
+  virtual torch::nn::Module& model();
+
+  virtual torch::Tensor get_token_embeddings(const torch::Tensor&) {
+    return {};
+  }
+
+  layer::LmHead get_lm_head() const { return lm_head_; }
 
   const torch::Tensor& d2t() const { return d2t_; }
 
@@ -138,11 +126,12 @@ class CausalLM : public torch::nn::Module, public Model {
 
   virtual void rotate_context_projection(CausalLM&) {}
   virtual void share_lm_head(CausalLM&) {}
+  virtual layer::WordEmbedding word_embedding() { return nullptr; }
   virtual void share_embed_tokens(CausalLM&) {}
 
   void share_target_embed_and_head(CausalLM& target) {
-    share_lm_head(target);
-    share_embed_tokens(target);
+    share_lm_head(target.language_model());
+    share_embed_tokens(target.language_model());
   }
 
   virtual bool supports_eplb() const { return false; }
@@ -164,57 +153,57 @@ class CausalLM : public torch::nn::Module, public Model {
   }
 
  protected:
-  void load_d2t(const std::vector<std::unique_ptr<StateDict>>& state_dicts) {
-    for (const auto& state_dict : state_dicts) {
-      const auto offsets = state_dict->get_tensor(/*tensor_name=*/"d2t");
-      if (offsets.defined()) {
-        d2t_ = offsets.clone();
-        return;
-      }
-    }
-    d2t_ = torch::Tensor();
-  }
-
- private:
+  layer::LmHead lm_head_{nullptr};
   torch::Tensor d2t_;
 };
 
 template <typename ModelType>
 class CausalLMImpl final : public CausalLM {
  public:
-  static constexpr bool kIsMultimodal =
-      requires(ModelType& model, const ModelParams& params) {
-        model->get_multimodal_embeddings(params);
-      };
+  static constexpr bool kIsMultimodal = false;
 
-  CausalLMImpl(ModelType model, const torch::TensorOptions& options)
-      : model_(std::move(model)), options_(options) {}
+  explicit CausalLMImpl(const ModelContext& context, bool defer_lm_head = false)
+      : CausalLMImpl(ModelType(context), context, defer_lm_head) {
+    model_->eval();
+  }
+
+  CausalLMImpl(ModelType model,
+               const ModelContext& context,
+               bool defer_lm_head = false)
+      : model_(std::move(model)), options_(context.get_tensor_options()) {
+    const auto& args = context.get_model_args();
+    if (!args.embedding_mode() && !args.encoder_embedding_mode()) {
+      if (defer_lm_head) {
+        lm_head_context_ = std::make_unique<ModelContext>(context);
+      } else {
+        lm_head_ = layer::LmHead(context);
+        lm_head_->eval();
+      }
+    }
+  }
+
+  torch::nn::Module& model() override { return model_->model(); }
+
+  torch::Tensor get_token_embeddings(const torch::Tensor& tokens) override {
+    return model_->get_input_embeddings(tokens);
+  }
 
   bool supports_tensor_weight_storage() const override {
-    return !kIsMultimodal && !detail::has_lazy_load_model<ModelType>::value &&
-           requires { model_->parameters(); };
+    return !requires(std::unique_ptr<ModelLoader> loader) {
+      model_->lazy_load_model(std::move(loader));
+    } && requires { model_->parameters(); };
   }
 
   std::vector<torch::Tensor> weight_parameters() override {
-    if constexpr (!kIsMultimodal && requires { model_->parameters(); }) {
-      return model_->parameters();
+    if constexpr (requires { model_->parameters(); }) {
+      auto weights = model_->parameters();
+      if (!lm_head_.is_empty()) {
+        auto head_weights = lm_head_->parameters();
+        weights.insert(weights.end(), head_weights.begin(), head_weights.end());
+      }
+      return weights;
     }
     return {};
-  }
-
-  MMDict encode(const ModelParams& parameters) override {
-    if constexpr (kIsMultimodal) {
-      return model_->get_multimodal_embeddings(parameters);
-    }
-    return CausalLM::encode(parameters);
-  }
-
-  torch::Tensor get_input_embeddings(const torch::Tensor& input_ids,
-                                     ModelParams& parameters) override {
-    if constexpr (kIsMultimodal) {
-      return model_->get_input_embeddings(input_ids, parameters);
-    }
-    return CausalLM::get_input_embeddings(input_ids, parameters);
   }
 
   ModelOutput forward(const torch::Tensor& tokens,
@@ -225,25 +214,21 @@ class CausalLMImpl final : public CausalLM {
   }
 
   bool requires_graph_forward_metadata() override {
-    if constexpr (detail::has_requires_graph_forward_metadata<
-                      ModelType>::value) {
+    if constexpr (requires { model_->requires_graph_forward_metadata(); }) {
       return model_->requires_graph_forward_metadata();
-    } else {
-      return CausalLM::requires_graph_forward_metadata();
     }
+    return CausalLM::requires_graph_forward_metadata();
   }
 
   bool is_hybrid_linear_attention() override {
-    if constexpr (detail::has_is_hybrid_linear_attention<ModelType>::value) {
+    if constexpr (requires { model_->is_hybrid_linear_attention(); }) {
       return model_->is_hybrid_linear_attention();
-    } else {
-      return CausalLM::is_hybrid_linear_attention();
     }
+    return CausalLM::is_hybrid_linear_attention();
   }
 
   bool supports_mla_graph_kv_bucketing() const override {
-    if constexpr (detail::has_supports_mla_graph_kv_bucketing<
-                      ModelType>::value) {
+    if constexpr (requires { model_->supports_mla_graph_kv_bucketing(); }) {
       return model_->supports_mla_graph_kv_bucketing();
     }
     return CausalLM::supports_mla_graph_kv_bucketing();
@@ -251,61 +236,51 @@ class CausalLMImpl final : public CausalLM {
 
   std::unique_ptr<ModelGraphMetadataState> create_graph_forward_metadata_state()
       override {
-    if constexpr (detail::has_create_graph_forward_metadata_state<
-                      ModelType>::value) {
+    if constexpr (requires { model_->create_graph_forward_metadata_state(); }) {
       return model_->create_graph_forward_metadata_state();
-    } else {
-      return CausalLM::create_graph_forward_metadata_state();
     }
+    return CausalLM::create_graph_forward_metadata_state();
   }
 
   void prepare_graph_forward_metadata(ModelGraphMetadataState* state,
                                       const torch::Tensor& positions,
                                       ModelParams& parameters) override {
-    if constexpr (detail::has_prepare_graph_forward_metadata<
-                      ModelType>::value) {
+    if constexpr (requires {
+                    model_->prepare_graph_forward_metadata(
+                        state, positions, parameters);
+                  }) {
       model_->prepare_graph_forward_metadata(state, positions, parameters);
     }
   }
 
   torch::Tensor pooler(const torch::Tensor& hidden_states,
                        const torch::Tensor& seleted_idxes) override {
-    if constexpr (detail::has_pooler<ModelType>::value) {
-      return model_->pooler(hidden_states, seleted_idxes);
-    }
-    return CausalLM::pooler(hidden_states, seleted_idxes);
-  }
-
-  torch::Tensor logits(const torch::Tensor& hidden_states,
-                       const torch::Tensor& seleted_idxes) override {
-    return model_->logits(hidden_states, seleted_idxes);
-  }
-
-  torch::Tensor logits(const torch::Tensor& hidden_states,
-                       const torch::Tensor& seleted_idxes,
-                       torch::Tensor& out_hidden) override {
-    if constexpr (detail::has_logits_with_hidden<ModelType>::value) {
-      return model_->logits(hidden_states, seleted_idxes, out_hidden);
-    } else {
-      return CausalLM::logits(hidden_states, seleted_idxes, out_hidden);
-    }
+    return model_->pooler(hidden_states, seleted_idxes);
   }
 
   void load_model(std::unique_ptr<ModelLoader> loader) override {
-    // Multimodal modules load the vision tower and decoder weights themselves.
-    if constexpr (!kIsMultimodal) {
-      load_d2t(loader->get_state_dicts());
-    }
-    model_->load_model(std::move(loader));
-    if constexpr (!kIsMultimodal &&
-                  detail::has_tie_word_embeddings<ModelType>::value &&
-                  detail::has_get_word_embedding<ModelType>::value) {
-      model_->tie_word_embeddings(model_->get_word_embedding());
+    d2t_ =
+        load_model_weights(*model_, *loader, lm_head_, lm_head_context_.get());
+    lm_head_context_.reset();
+    if (model_->tie_word_embeddings() && !lm_head_.is_empty()) {
+      auto embedding = model_->model().get_word_embedding();
+      if (embedding.is_empty() || !embedding->is_weight_loaded()) {
+        return;
+      }
+      auto head_weight = lm_head_->weight();
+      auto embedding_weight = embedding->weight();
+      // Tensor-parallel head and embedding weights can use different shard
+      // axes.
+      if (head_weight.defined() && embedding_weight.defined() &&
+          head_weight.sizes() == embedding_weight.sizes() &&
+          head_weight.scalar_type() == embedding_weight.scalar_type()) {
+        lm_head_->tie_weights(embedding_weight);
+      }
     }
   }
 
   void lazy_load_model(std::unique_ptr<ModelLoader> loader) override {
-    if constexpr (detail::has_lazy_load_model<ModelType>::value) {
+    if constexpr (requires { model_->lazy_load_model(std::move(loader)); }) {
       model_->lazy_load_model(std::move(loader));
     } else {
       CausalLM::lazy_load_model(std::move(loader));
@@ -313,7 +288,7 @@ class CausalLMImpl final : public CausalLM {
   }
 
   void free_model_weights() override {
-    if constexpr (detail::has_free_model_weights<ModelType>::value) {
+    if constexpr (requires { model_->free_model_weights(); }) {
       model_->free_model_weights();
     } else {
       CausalLM::free_model_weights();
@@ -321,7 +296,7 @@ class CausalLMImpl final : public CausalLM {
   }
 
   void reload_model_weights() override {
-    if constexpr (detail::has_reload_model_weights<ModelType>::value) {
+    if constexpr (requires { model_->reload_model_weights(); }) {
       model_->reload_model_weights();
     } else {
       CausalLM::reload_model_weights();
@@ -329,8 +304,7 @@ class CausalLMImpl final : public CausalLM {
   }
 
   void reload_model_weights_from_device() override {
-    if constexpr (detail::has_reload_model_weights_from_device<
-                      ModelType>::value) {
+    if constexpr (requires { model_->reload_model_weights_from_device(); }) {
       model_->reload_model_weights_from_device();
     } else {
       CausalLM::reload_model_weights_from_device();
@@ -338,8 +312,7 @@ class CausalLMImpl final : public CausalLM {
   }
 
   bool supports_eplb() const override {
-    if constexpr (!kIsMultimodal &&
-                  detail::has_supports_eplb<ModelType>::value) {
+    if constexpr (requires { model_->supports_eplb(); }) {
       return model_->supports_eplb();
     }
     return false;
@@ -347,70 +320,55 @@ class CausalLMImpl final : public CausalLM {
 
   void prepare_expert_weight(int32_t layer_id,
                              const std::vector<int32_t>& expert_ids) override {
-    if constexpr (!kIsMultimodal) {
-      model_->prepare_expert_weight(layer_id, expert_ids);
-    }
+    return model_->prepare_expert_weight(layer_id, expert_ids);
   }
 
   void start_expert_weight_transfer(int32_t layer_id) override {
-    if constexpr (!kIsMultimodal &&
-                  detail::has_start_expert_weight_transfer<ModelType>::value) {
+    if constexpr (requires {
+                    model_->start_expert_weight_transfer(layer_id);
+                  }) {
       model_->start_expert_weight_transfer(layer_id);
     }
   }
 
   void update_expert_weight(int32_t layer_id) override {
-    if constexpr (!kIsMultimodal) {
-      model_->update_expert_weight(layer_id);
-    }
+    return model_->update_expert_weight(layer_id);
   }
 
   bool last_prepare_expert_weight_ok(int32_t layer_id) const override {
-    if constexpr (!kIsMultimodal &&
-                  detail::has_last_prepare_expert_weight_ok<ModelType>::value) {
+    if constexpr (requires {
+                    model_->last_prepare_expert_weight_ok(layer_id);
+                  }) {
       return model_->last_prepare_expert_weight_ok(layer_id);
-    } else {
-      return CausalLM::last_prepare_expert_weight_ok(layer_id);
     }
-  }
-
-  layer::LmHead get_lm_head() override {
-    if constexpr (detail::has_get_lm_head<ModelType>::value) {
-      return model_->get_lm_head();
-    } else {
-      return CausalLM::get_lm_head();
-    }
-  }
-
-  layer::WordEmbedding get_word_embedding() override {
-    if constexpr (detail::has_get_word_embedding<ModelType>::value) {
-      return model_->get_word_embedding();
-    } else {
-      return CausalLM::get_word_embedding();
-    }
+    return CausalLM::last_prepare_expert_weight_ok(layer_id);
   }
 
   bool has_own_lm_head() const override {
-    if constexpr (detail::has_own_lm_head<ModelType>::value) {
-      return model_->has_own_lm_head();
-    }
-    return false;
+    return !lm_head_.is_empty() && lm_head_->is_weight_loaded();
   }
 
   void share_lm_head(CausalLM& target_model) override {
-    if constexpr (detail::has_own_lm_head<ModelType>::value) {
-      model_->share_lm_head(target_model.get_lm_head());
+    if (lm_head_.is_empty() || !lm_head_->is_weight_loaded()) {
+      auto head = target_model.get_lm_head();
+      CHECK(!head.is_empty() && head->is_weight_loaded())
+          << "Target model has no loaded native LM head";
+      lm_head_ = std::move(head);
     }
   }
 
+  layer::WordEmbedding word_embedding() override {
+    return model_->model().get_word_embedding();
+  }
+
   void share_embed_tokens(CausalLM& target_model) override {
-    if constexpr (detail::has_get_word_embedding<ModelType>::value &&
-                  detail::has_set_word_embedding<ModelType>::value) {
-      auto own = model_->get_word_embedding();
-      if (own.is_empty() || !own->is_weight_loaded()) {
-        auto embedding = target_model.get_word_embedding();
-        model_->set_word_embedding(embedding);
-      }
+    auto& decoder = model_->model();
+    auto own = decoder.get_word_embedding();
+    if (own.is_empty() || !own->is_weight_loaded()) {
+      auto embedding = target_model.word_embedding();
+      CHECK(!embedding.is_empty() && embedding->is_weight_loaded())
+          << "Target model has no loaded native word embedding";
+      decoder.set_word_embedding(embedding);
     }
   }
 
@@ -420,8 +378,76 @@ class CausalLMImpl final : public CausalLM {
 
  private:
   ModelType model_;
-
   torch::TensorOptions options_;
+  std::unique_ptr<ModelContext> lm_head_context_;
+};
+
+template <typename ModelType>
+  requires requires(ModelType& model, const ModelParams& params) {
+    model->get_multimodal_embeddings(params);
+  }
+class CausalLMImpl<ModelType> final : public CausalLM {
+  using LanguageModel = std::remove_reference_t<
+      decltype(std::declval<ModelType>()->language_model())>;
+
+ public:
+  static constexpr bool kIsMultimodal = true;
+
+  explicit CausalLMImpl(const ModelContext& context)
+      : model_(context), language_model_(model_->language_model(), context) {
+    model_->eval();
+  }
+
+  CausalLM& language_model() override { return language_model_; }
+
+  ModelOutput forward(const torch::Tensor& tokens,
+                      const torch::Tensor& positions,
+                      std::vector<KVCache>& kv_caches,
+                      const ModelParams& params) override {
+    return language_model().forward(tokens, positions, kv_caches, params);
+  }
+  void prepare_expert_weight(int32_t layer,
+                             const std::vector<int32_t>& ids) override {
+    language_model().prepare_expert_weight(layer, ids);
+  }
+  void update_expert_weight(int32_t layer) override {
+    language_model().update_expert_weight(layer);
+  }
+  bool is_hybrid_linear_attention() override {
+    return language_model().is_hybrid_linear_attention();
+  }
+
+  MMDict encode(const ModelParams& parameters) override {
+    return model_->get_multimodal_embeddings(parameters);
+  }
+
+  torch::Tensor get_input_embeddings(const torch::Tensor& input_ids,
+                                     ModelParams& input_params) override {
+    return model_->get_input_embeddings(input_ids, input_params);
+  }
+
+  torch::Tensor pooler(const torch::Tensor& hidden_states,
+                       const torch::Tensor& seleted_idxes) override {
+    if constexpr (requires { model_->pooler(hidden_states, seleted_idxes); }) {
+      return model_->pooler(hidden_states, seleted_idxes);
+    }
+    return language_model_.pooler(hidden_states, seleted_idxes);
+  }
+
+  void load_model(std::unique_ptr<ModelLoader> loader) override {
+    auto lm_head = language_model_.get_lm_head();
+    load_model_weights(*model_, *loader, lm_head);
+  }
+
+  torch::Device device() const override { return language_model_.device(); }
+
+  const torch::TensorOptions& options() const override {
+    return language_model_.options();
+  }
+
+ private:
+  ModelType model_;
+  CausalLMImpl<LanguageModel> language_model_;
 };
 
 }  // namespace xllm

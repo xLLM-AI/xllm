@@ -21,55 +21,43 @@ limitations under the License.
 #include <variant>
 #include <vector>
 
+#include "models/llm/llm_model_base.h"
 #include "models/model_registry.h"
 
 namespace xllm {
 namespace {
 
-class TestDecoder {
+class TestDecoderImpl : public torch::nn::Module {
  public:
-  ModelOutput forward(const torch::Tensor& tokens,
-                      const torch::Tensor& positions,
-                      std::vector<KVCache>& kv_caches,
-                      const ModelParams& parameters) {
-    (void)tokens;
-    (void)positions;
-    (void)kv_caches;
-    (void)parameters;
-    return ModelOutput();
+  explicit TestDecoderImpl(const ModelContext&) {}
+  ModelOutput forward(const torch::Tensor&,
+                      const torch::Tensor&,
+                      std::vector<KVCache>&,
+                      const ModelParams&) {
+    return {};
   }
-
-  // Stand-in projection with vocab_size == hidden_size.
-  torch::Tensor logits(const torch::Tensor& hidden_states,
-                       const torch::Tensor& seleted_idxes) {
-    if (seleted_idxes.defined()) {
-      return hidden_states.index_select(/*dim=*/0, seleted_idxes);
-    }
-    return hidden_states;
-  }
-
-  void load_model(std::unique_ptr<ModelLoader> loader) { (void)loader; }
+  layer::WordEmbedding get_word_embedding() { return nullptr; }
+  void set_word_embedding(layer::WordEmbedding&) {}
+  void load_state_dict(const StateDict&) {}
 };
+TORCH_MODULE(TestDecoder);
 
-class TwoArgLogitsModel : public TestDecoder {
+class TextDecoderImpl : public LlmForCausalLMImplBase<TestDecoder> {
  public:
-  void prepare_expert_weight(int32_t, const std::vector<int32_t>&) {}
-  void update_expert_weight(int32_t) {}
-};
-
-class TextDecoderImpl final : public TwoArgLogitsModel,
-                              public torch::nn::Module {
- public:
-  explicit TextDecoderImpl(const ModelContext& /*context*/) {}
+  using LlmForCausalLMImplBase<TestDecoder>::LlmForCausalLMImplBase;
 };
 TORCH_MODULE(TextDecoder);
 
-class VisionDecoderImpl final : public TestDecoder, public torch::nn::Module {
+class VisionDecoderImpl final : public torch::nn::Module {
  public:
-  explicit VisionDecoderImpl(const ModelContext& /*context*/) {
+  static constexpr const char* kVisionWeightPrefix = "visual.";
+  static constexpr const char* kLanguageWeightPrefix = "language.";
+  explicit VisionDecoderImpl(const ModelContext& context) : decoder_(context) {
     register_parameter("vision_weight", torch::ones({1}));
   }
-
+  TextDecoder& language_model() { return decoder_; }
+  TestDecoderImpl& vision_model() { return decoder_->model(); }
+  bool encoder_embedding_mode() const { return false; }
   MMDict get_multimodal_embeddings(const ModelParams& params) {
     return {{"image|embedding", params.embedding.input_embedding}};
   }
@@ -88,6 +76,9 @@ class VisionDecoderImpl final : public TestDecoder, public torch::nn::Module {
   bool last_prepare_expert_weight_ok(int32_t /*layer_id*/) const {
     return false;
   }
+
+ private:
+  TextDecoder decoder_;
 };
 TORCH_MODULE(VisionDecoder);
 
@@ -101,7 +92,8 @@ TEST(CausalLMImplTest, SameNameNativeModulesSelectTextAndVisionFactories) {
       "test_dual_mode_decoder", "native", /*multimodal=*/true);
   ASSERT_TRUE(text_factory);
   ASSERT_TRUE(vision_factory);
-  const ModelContext context;
+  ModelContext context;
+  context.set_encoder_embedding_mode(/*encoder_embedding_mode=*/true);
   auto text = text_factory(context);
   auto vision = vision_factory(context);
   EXPECT_TRUE(text->supports_tensor_weight_storage());
@@ -121,20 +113,22 @@ TEST(CausalLMImplTest, SameNameNativeModulesSelectTextAndVisionFactories) {
 }
 
 TEST(CausalLMImplTest, MultimodalAdapterSkipsExpertMigrationHooks) {
-  CausalLMImpl<VisionDecoder> vision(VisionDecoder(ModelContext{}),
-                                     torch::TensorOptions{});
+  ModelContext context;
+  context.set_encoder_embedding_mode(/*encoder_embedding_mode=*/true);
+  CausalLMImpl<VisionDecoder> vision(context);
   EXPECT_FALSE(vision.supports_eplb());
   vision.start_expert_weight_transfer(/*layer_id=*/1);
   EXPECT_TRUE(vision.last_prepare_expert_weight_ok(/*layer_id=*/1));
 }
 
 TEST(CausalLMWeightStorageTest, ReturnsLiveNestedModuleParameters) {
-  class NativeModel : public TwoArgLogitsModel, public torch::nn::Module {};
-  auto model = std::make_shared<NativeModel>();
+  ModelContext context;
+  context.set_encoder_embedding_mode(/*encoder_embedding_mode=*/true);
+  TextDecoder model(context);
   auto projection = model->register_module(
       "projection",
       torch::nn::Linear(torch::nn::LinearOptions(3, 1).bias(false)));
-  CausalLMImpl<std::shared_ptr<NativeModel>> lm(model, torch::TensorOptions());
+  CausalLMImpl<TextDecoder> lm(model, context);
 
   ASSERT_TRUE(lm.supports_tensor_weight_storage());
   auto weights = lm.weight_parameters();
@@ -146,44 +140,18 @@ TEST(CausalLMWeightStorageTest, ReturnsLiveNestedModuleParameters) {
 }
 
 TEST(CausalLMImplTest, OnlyExplicitExpertMigrationSupportEnablesEplb) {
-  class MigratingModel : public TwoArgLogitsModel {
+  class MigratingModel : public TextDecoderImpl {
    public:
+    using TextDecoderImpl::TextDecoderImpl;
     bool supports_eplb() const { return true; }
   };
-  const auto options = torch::TensorOptions().device(torch::kCPU);
-  CausalLMImpl<std::shared_ptr<TwoArgLogitsModel>> plain(
-      std::make_shared<TwoArgLogitsModel>(), options);
+  ModelContext context;
+  context.set_encoder_embedding_mode(/*encoder_embedding_mode=*/true);
+  CausalLMImpl<TextDecoder> plain(context);
   CausalLMImpl<std::shared_ptr<MigratingModel>> migrating(
-      std::make_shared<MigratingModel>(), options);
+      std::make_shared<MigratingModel>(context), context);
   EXPECT_FALSE(plain.supports_eplb());
   EXPECT_TRUE(migrating.supports_eplb());
-}
-
-class CausalLMImplLogitsWithHiddenTest : public ::testing::Test {
- protected:
-  CausalLMImpl<std::shared_ptr<TwoArgLogitsModel>> lm_{
-      std::make_shared<TwoArgLogitsModel>(),
-      torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCPU)};
-
-  torch::Tensor make_hidden() {
-    return torch::arange(0, 12, torch::TensorOptions().dtype(torch::kFloat32))
-        .reshape({4, 3});
-  }
-};
-
-TEST_F(CausalLMImplLogitsWithHiddenTest,
-       GathersSelectedHiddenWhenModelLacksFusedVariant) {
-  torch::Tensor hidden = make_hidden();
-  torch::Tensor idxes =
-      torch::tensor({3, 0}, torch::TensorOptions().dtype(torch::kInt32));
-
-  torch::Tensor out_hidden;
-  torch::Tensor logits = lm_.logits(hidden, idxes, out_hidden);
-
-  torch::Tensor expected =
-      hidden.index_select(/*dim=*/0, idxes.to(torch::kLong));
-  EXPECT_TRUE(torch::equal(out_hidden, expected));
-  EXPECT_TRUE(torch::equal(logits, lm_.logits(hidden, idxes)));
 }
 
 }  // namespace

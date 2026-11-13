@@ -29,17 +29,6 @@ limitations under the License.
 namespace py = pybind11;
 
 namespace xllm {
-namespace {
-
-struct PythonObjectHolder final {
-  explicit PythonObjectHolder(py::object value) : value(std::move(value)) {}
-
-  ~PythonObjectHolder() { clear_python_object(value); }
-
-  py::object value;
-};
-
-}  // namespace
 
 void register_attention_metadata_views(py::module_& module) {
   py::class_<PyAttentionMetadataView>(module, "AttentionMetadataView")
@@ -252,14 +241,12 @@ const torch::Tensor& PyAttentionMetadataView::q_cu_seq_lens() const {
   return metadata_->q_cu_seq_lens;
 }
 
-const py::object& PyAttentionMetadataView::q_cu_seq_lens_host_values() const {
+py::object PyAttentionMetadataView::q_cu_seq_lens_host_values() const {
   if (!q_cu_seq_lens_host_values_) {
-    q_cu_seq_lens_host_values_ = std::make_shared<PythonObjectHolder>(
+    q_cu_seq_lens_host_values_ = share_python_object(
         py::tuple(py::cast(metadata_->q_cu_seq_lens_host_)));
   }
-  return std::static_pointer_cast<PythonObjectHolder>(
-             q_cu_seq_lens_host_values_)
-      ->value;
+  return py::reinterpret_borrow<py::object>(q_cu_seq_lens_host_values_.get());
 }
 
 py::object PyAttentionMetadataView::kv_seq_lens_host() const {
@@ -342,8 +329,7 @@ py::object PyAttentionMetadataView::dsa_metadata() const {
   if (!dsa_metadata_holder_) {
     return py::none();
   }
-  return std::static_pointer_cast<PythonObjectHolder>(dsa_metadata_holder_)
-      ->value;
+  return py::reinterpret_borrow<py::object>(dsa_metadata_holder_.get());
 }
 
 void PyAttentionMetadataView::set_dsa_metadata(py::object value) {
@@ -351,7 +337,7 @@ void PyAttentionMetadataView::set_dsa_metadata(py::object value) {
     dsa_metadata_holder_.reset();
     return;
   }
-  dsa_metadata_holder_ = std::make_shared<PythonObjectHolder>(std::move(value));
+  dsa_metadata_holder_ = share_python_object(std::move(value));
 }
 
 py::object PyAttentionMetadataView::dsa_positions() const {

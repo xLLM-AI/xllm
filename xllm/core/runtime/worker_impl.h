@@ -116,7 +116,7 @@ class WorkerImpl {
   void allocate_kv_cache(const KVCacheAllocation& allocation,
                          const KVCacheCreateOptions& layout,
                          std::shared_ptr<KVTransfer> transfer = nullptr);
-  CausalLM* get_causal_lm() const { return model_.get(); }
+  CausalLM* get_causal_lm() const;
   std::vector<KVCache>& kv_caches() { return kv_caches_; }
 
   virtual bool allocate_kv_cache_with_transfer(

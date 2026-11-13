@@ -221,24 +221,12 @@ TORCH_MODULE(DeepseekV4MtpModel);
 class DeepseekV4MtpForCausalLMImpl final
     : public LlmForCausalLMImplBase<DeepseekV4MtpModel> {
  public:
+  static constexpr const char* kDecoderCheckpointPrefix = kWeightPrefix;
+
   explicit DeepseekV4MtpForCausalLMImpl(const ModelContext& context)
-      : LlmForCausalLMImplBase<DeepseekV4MtpModel>(context) {}
+      : LlmForCausalLMImplBase(context) {}
 
-  void load_model(std::unique_ptr<ModelLoader> loader,
-                  std::string prefix = "model.") override {
-    LlmForCausalLMImplBase<DeepseekV4MtpModel>::load_lm_head(loader, prefix);
-    for (const auto& state_dict : loader->get_state_dicts()) {
-      model_->load_state_dict(state_dict->get_dict_with_prefix(prefix));
-    }
-    model_->verify_loaded_weights();
-  }
-
-  void load_lm_head(const StateDict& state_dict,
-                    const std::string& prefix) override {
-    lm_head_->load_state_dict(
-        state_dict.get_dict_with_prefix(prefix + "layers.0.head."));
-  }
-
+  static constexpr const char* kOutputWeightPrefixes = "model.layers.0.head.";
   bool requires_graph_forward_metadata() { return true; }
 
   std::unique_ptr<ModelGraphMetadataState>
