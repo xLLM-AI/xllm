@@ -17,11 +17,10 @@ limitations under the License.
 #include <torch/torch.h>
 
 #include <memory>
+#include <vector>
 
 #include "common/macros.h"
 #include "core/framework/model_loader/model_loader.h"
-#include "core/layers/common/lm_head.h"
-#include "core/layers/common/word_embedding.h"
 
 namespace xllm {
 
@@ -31,20 +30,15 @@ class Model {
  public:
   virtual ~Model() = default;
 
+  virtual bool supports_tensor_weight_storage() const { return false; }
+
+  virtual std::vector<torch::Tensor> weight_parameters() { return {}; }
+
   virtual void load_model(std::unique_ptr<ModelLoader> loader) = 0;
 
   virtual torch::Device device() const = 0;
 
   virtual const torch::TensorOptions& options() const = 0;
-
-  virtual layer::LmHead get_lm_head() {
-    NOT_IMPLEMENTED();
-    return nullptr;
-  }
-  virtual layer::WordEmbedding get_word_embedding() {
-    NOT_IMPLEMENTED();
-    return nullptr;
-  }
 
   virtual void lazy_load_model(std::unique_ptr<ModelLoader> loader) {
     NOT_IMPLEMENTED();

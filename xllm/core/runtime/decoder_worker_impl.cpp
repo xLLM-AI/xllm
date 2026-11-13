@@ -21,6 +21,7 @@ limitations under the License.
 
 #include <memory>
 #include <optional>
+#include <type_traits>
 #include <utility>
 
 #include "core/common/macros.h"
@@ -71,12 +72,23 @@ SampleOutput sample_decoder_tokens(torch::Tensor& logits,
 
 }  // namespace
 
-bool DecoderWorkerImpl::init_decoder(
-    ModelContext& context,
-    std::unique_ptr<CausalLM> (*create_model)(const ModelContext&)) {
+bool DecoderWorkerImpl::init_decoder(ModelContext& context,
+                                     CausalModel decoder) {
   CHECK(model_ == nullptr) << "Model is already initialized.";
-  model_ = create_model(context);
-  CHECK(model_ != nullptr) << "Failed to create model.";
+  std::visit(
+      [this, &context](auto model) {
+        CHECK(model != nullptr) << "Failed to create model.";
+        using ModelType = typename decltype(model)::element_type;
+        if constexpr (std::is_same_v<ModelType, CausalLM>) {
+          language_model_ = model.get();
+        } else {
+          language_model_ = &model->language_model();
+        }
+        model_executor_ =
+            std::make_unique<Executor>(model.get(), context, options_);
+        model_ = std::move(model);
+      },
+      std::move(decoder));
   // Only the Python target migrates experts. Keep the existing VLM check
   // for other implementations without changing legacy LLM initialization.
   const bool check_migration =
@@ -84,11 +96,10 @@ bool DecoderWorkerImpl::init_decoder(
           ? !options_.is_draft_engine()
           : options_.backend() == "vlm";
   if (options_.eplb_worker_config().enabled && check_migration) {
-    CHECK(model_->supports_eplb())
+    CHECK(language_model_->supports_eplb())
         << "Model does not support EPLB expert weight migration: "
         << context.get_model_args().model_type();
   }
-  model_executor_ = std::make_unique<Executor>(model_.get(), context, options_);
   model_executor_->set_dp_process_group(
       context.get_parallel_args().dp_local_process_group_);
   initialize_eplb(context);

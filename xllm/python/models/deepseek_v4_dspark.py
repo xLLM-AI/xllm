@@ -34,6 +34,7 @@ from xllm.python.models.deepseek_v4 import (
     DeepseekV4Config,
     DeepseekV4ForCausalLM,
     DeepseekV4Model,
+    _find_checkpoint_key,
     _require_checkpoint_key,
 )
 from xllm.python.models.dspark import DSparkForCausalLMBase
@@ -41,15 +42,6 @@ from xllm.python.models.dspark import DSparkForCausalLMBase
 if TYPE_CHECKING:
     from xllm.python.attention.backend import LayerCache
     from xllm.python.models.deepseek_v4 import DeepseekV4DecoderLayer
-
-
-class _DSparkQuantAwareLinear(QLinear):
-    """FP or dynamic-W8A8 linear; the fp weight is dropped when quantized."""
-
-    def resolve_quant(self, has_quant_tensors: bool) -> None:
-        super().resolve_quant(has_quant_tensors)
-        if self.use_w8a8:
-            self.register_parameter("weight", None)
 
 
 @dataclass
@@ -93,7 +85,7 @@ class DeepseekV4DSparkModel(DeepseekV4Model):
     ) -> None:
         dtype = cfg.dtype
         super().__init__(cfg, device)
-        self.main_proj = _DSparkQuantAwareLinear(
+        self.main_proj = QLinear(
             cfg.hidden_size * cfg.n_layers,
             cfg.hidden_size,
             dtype=dtype,
@@ -144,6 +136,20 @@ class DeepseekV4DSparkModel(DeepseekV4Model):
         return projected
 
 
+class _DSparkLmHead(QLinear):
+    def __init__(self, cfg: DeepseekV4DSparkConfig, dtype: torch.dtype, device: torch.device) -> None:
+        super().__init__(
+            cfg.hidden_size, cfg.draft_vocab_size // cfg.tp_size, dtype=dtype, device=device, kind="dynamic"
+        )
+        self.tp_size = cfg.tp_size
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        logits = super().forward(x)
+        if self.tp_size > 1:
+            return distributed.tp_all_gather(logits, dim=-1, world_size=self.tp_size)
+        return logits
+
+
 class DeepseekV4DSparkForCausalLM(
     DeepseekV4ForCausalLM,
     DSparkForCausalLMBase,
@@ -165,19 +171,7 @@ class DeepseekV4DSparkForCausalLM(
         )
         self.cfg = cfg
         self.model = DeepseekV4DSparkModel(cfg, device)
-        self.lm_head = _DSparkQuantAwareLinear(
-            cfg.hidden_size,
-            cfg.draft_vocab_size // cfg.tp_size,
-            dtype=dtype,
-            device=device,
-            kind="dynamic",
-        )
-
-    def compute_logits(self, hidden: torch.Tensor, selected_idxes: torch.Tensor | None) -> torch.Tensor:
-        logits = super().compute_logits(hidden, selected_idxes)
-        if self.cfg.tp_size > 1:
-            logits = distributed.tp_all_gather(logits, dim=-1, world_size=self.cfg.tp_size)
-        return logits
+        self.lm_head = _DSparkLmHead(cfg, dtype, device)
 
     def _load_quant_aware_linear(
         self,
@@ -185,7 +179,7 @@ class DeepseekV4DSparkForCausalLM(
         weight_key: str,
         parameter_module: str,
     ) -> None:
-        linear = cast("_DSparkQuantAwareLinear", self.get_submodule(parameter_module))
+        linear = cast("QLinear", self.get_submodule(parameter_module))
         shard_dim = 0 if linear is self.lm_head else None
         checkpoint_module = weight_key.removesuffix(".weight")
         if not loader.has(checkpoint_module + ".weight_scale"):
@@ -197,6 +191,7 @@ class DeepseekV4DSparkForCausalLM(
             return
 
         linear.resolve_quant(True)
+        linear.register_parameter("weight", None)
         shard_dims = (
             dict.fromkeys(("weight", "weight_scale", "weight_offset"), shard_dim) if shard_dim is not None else None
         )
@@ -226,7 +221,7 @@ class DeepseekV4DSparkForCausalLM(
 
         first_prefix = layer_prefixes[0]
         last_prefix = layer_prefixes[-1]
-        embed_key = _require_checkpoint_key(
+        embed_key = _find_checkpoint_key(
             loader,
             (
                 first_prefix + "embed.weight",
@@ -234,24 +229,23 @@ class DeepseekV4DSparkForCausalLM(
                 "embed.weight",
                 "embed_tokens.weight",
             ),
-            "DeepSeek-V4 DSpark embedding weight",
         )
         norm_key = _require_checkpoint_key(
             loader,
             (last_prefix + "norm.weight", "norm.weight", "final_layernorm.weight"),
             "DeepSeek-V4 DSpark final norm",
         )
-        head_key = _require_checkpoint_key(
+        head_key = _find_checkpoint_key(
             loader,
             (last_prefix + "head.weight", "head.weight", "lm_head.weight"),
-            "DeepSeek-V4 DSpark output head",
         )
         main_proj_key = first_prefix + "main_proj.weight"
-        for key in (main_proj_key, head_key):
+        quant_keys = (main_proj_key,) if head_key is None else (main_proj_key, head_key)
+        for key in quant_keys:
             weight = loader.get_tensor(key)
             if not weight.is_floating_point() and not loader.has(key.removesuffix(".weight") + ".weight_scale"):
                 raise KeyError(f"DeepSeek-V4 DSpark quantized {key} requires weight_scale")
-        embed = loader.get_tensor(embed_key)
+        embed = loader.get_tensor(embed_key) if embed_key is not None else None
         required = {
             "model.norm.weight": norm_key,
             "model.main_norm.weight": first_prefix + "main_norm.weight",
@@ -267,7 +261,13 @@ class DeepseekV4DSparkForCausalLM(
             self._load_dsv4_decoder_layer(loader, checkpoint_prefix, layer_id)
 
         self._load_quant_aware_linear(loader, main_proj_key, "model.main_proj")
-        loader.copy_in("model.embed_tokens.weight", loader.shard(embed, dim=1))
+        if embed is None:
+            self.model.add_module("embed_tokens", None)
+        else:
+            loader.copy_in("model.embed_tokens.weight", loader.shard(embed, dim=1))
         for name, tensor in tensors.items():
             loader.copy_in(name, tensor)
-        self._load_quant_aware_linear(loader, head_key, "lm_head")
+        if head_key is None:
+            self.add_module("lm_head", None)
+        else:
+            self._load_quant_aware_linear(loader, head_key, "lm_head")

@@ -160,11 +160,6 @@ class _Decoder(nn.Module):
         return hidden + 1, None
 
 
-class _HyperHead(nn.Module):
-    def forward(self, hidden: torch.Tensor) -> torch.Tensor:
-        return hidden.mean(2)
-
-
 @pytest.mark.parametrize("model_type", ["glm", "mtp"])
 def test_model_records_each_event_after_its_layer(model_type: str, monkeypatch: pytest.MonkeyPatch) -> None:
     def _concat_hidden(embed: torch.Tensor, carried: torch.Tensor, *norm_args: object) -> torch.Tensor:
@@ -181,7 +176,6 @@ def test_model_records_each_event_after_its_layer(model_type: str, monkeypatch: 
     model.cfg = SimpleNamespace(hidden_size=4, hc_mult=2)
     model.embed_tokens = nn.Embedding(8, 4)
     model.norm = nn.Identity()
-    model.hc_head = _HyperHead()
     model.aux_hidden_capture = AuxHiddenCapture(())
     model.enorm = SimpleNamespace(weight=torch.ones(4), eps=1e-6)
     model.hnorm = SimpleNamespace(weight=torch.ones(4), eps=1e-6)

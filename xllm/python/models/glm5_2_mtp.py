@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar
 
 import torch
 
@@ -31,6 +31,9 @@ from xllm.python.models.glm5_2 import (
     _attn_dp_gather_inputs,
     _attn_dp_owner_rows,
 )
+
+if TYPE_CHECKING:
+    from xllm.python.model_loader import StateDictLike
 
 
 def _resolve_mtp_topk_reuse(cfg: Glm52Config) -> tuple[bool, ...]:

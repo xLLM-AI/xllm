@@ -35,9 +35,9 @@ from xllm.python.models.deepseek_v4 import (
     DeepseekV4ForCausalLM,
     _build_rotary_tables,
     _DeepseekV4ForwardSetup,
+    _find_checkpoint_key,
     _find_checkpoint_prefix,
     _hc_head_merge,
-    _require_checkpoint_key,
 )
 
 
@@ -181,18 +181,18 @@ class DeepseekV4MtpForCausalLM(DeepseekV4ForCausalLM):
             layer_prefixes.append(checkpoint_prefix)
 
         first_prefix = layer_prefixes[0]
-        embed_key = _require_checkpoint_key(
+        embed_key = _find_checkpoint_key(
             loader,
             (
                 first_prefix + "emb.tok_emb.weight",
                 first_prefix + "embed.weight",
                 first_prefix + "embed_tokens.weight",
             ),
-            "DeepSeek-V4 MTP embedding weight",
         )
         norm = loader.get_tensor(first_prefix + "norm.weight")
-        head = loader.get_tensor(first_prefix + "head.weight")
-        embed = loader.get_tensor(embed_key)
+        head_key = first_prefix + "head.weight"
+        head = loader.get_tensor(head_key) if loader.has(head_key) else None
+        embed = loader.get_tensor(embed_key) if embed_key is not None else None
 
         for layer_id, checkpoint_prefix in enumerate(layer_prefixes):
             parameter_prefix = f"model.layers.{layer_id}."
@@ -212,6 +212,12 @@ class DeepseekV4MtpForCausalLM(DeepseekV4ForCausalLM):
             for name, tensor in weights.items():
                 loader.copy_in(parameter_prefix + name, tensor)
 
-        loader.copy_in("model.embed_tokens.weight", loader.shard(embed, dim=1))
+        if embed is None:
+            self.model.add_module("embed_tokens", None)
+        else:
+            loader.copy_in("model.embed_tokens.weight", loader.shard(embed, dim=1))
         loader.copy_in("model.norm.weight", norm)
-        loader.copy_in("lm_head.weight", loader.shard(head, dim=0))
+        if head is None:
+            self.add_module("lm_head", None)
+        else:
+            loader.copy_in("lm_head.weight", loader.shard(head, dim=0))

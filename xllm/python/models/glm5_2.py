@@ -121,12 +121,10 @@ class Glm52Config:
     rope_beta_slow: int = 1
     rope_mscale: float = 1.0
     rope_mscale_all_dim: float = 1.0
-    tie_word_embeddings: bool = False
     q_lora_rank: int = 2048
     kv_lora_rank: int = 512
     qk_nope_head_dim: int = 192
     qk_rope_head_dim: int = 64
-    qk_head_dim: int = 256
     v_head_dim: int = 256
     index_n_heads: int = 32
     index_head_dim: int = 128
@@ -139,7 +137,6 @@ class Glm52Config:
     n_group: int = 1
     topk_group: int = 1
     routed_scaling_factor: float = 2.5
-    topk_method: str = "noaux_tc"
     norm_topk_prob: bool = True
     moe_intermediate_size: int = 2048
     tp_size: int = 1
@@ -162,7 +159,6 @@ class Glm52Config:
     index_topk_pattern: str | list[str] | None = None
     indexer_rope_interleave: bool = True
     enable_dsa_multi_stream: bool = False
-    num_nextn_predict_layers: int = 0
     index_share_for_mtp_iteration: bool = False
     enable_mlapo: bool = True
     enable_attn_dp_weight_sharding: bool = False

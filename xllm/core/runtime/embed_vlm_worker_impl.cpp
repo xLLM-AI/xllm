@@ -42,11 +42,18 @@ bool EmbedVLMWorkerImpl::init_model(ModelContext& context) {
   CHECK(model_ == nullptr) << "Model is already initialized.";
 
   context.set_encoder_embedding_mode(false);
-  model_ = ModelConfig::is_python_model_impl(context.get_model_impl())
-               ? create_decoder_model(context)
-               : create_vlm_model(context);
-  CHECK(model_ != nullptr) << "Failed to create model.";
-  model_executor_ = std::make_unique<Executor>(model_.get(), context, options_);
+  CausalModel model =
+      ModelConfig::is_python_model_impl(context.get_model_impl())
+          ? create_decoder_model(context)
+          : CausalModel(create_vlm_model(context));
+  std::visit(
+      [this, &context](auto model) {
+        CHECK(model != nullptr) << "Failed to create model.";
+        model_executor_ =
+            std::make_unique<Executor>(model.get(), context, options_);
+        model_ = std::move(model);
+      },
+      std::move(model));
 
   return true;
 }
@@ -97,8 +104,8 @@ std::optional<ForwardOutput> EmbedVLMWorkerImpl::step(
             /*dim=*/0, q_cu_seq_lens[i - 1], q_cu_seq_lens[i])});
       }
     } else {
-      sample_output.embeddings =
-          model_->pooler(hidden_states, sampling_params.logits_indices());
+      sample_output.embeddings = static_cast<CausalVLM&>(*model_).pooler(
+          hidden_states, sampling_params.logits_indices());
     }
     output.sample_output = sample_output;
   }

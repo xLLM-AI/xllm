@@ -19,6 +19,7 @@ limitations under the License.
 #include <memory>
 #include <utility>
 
+#include "core/framework/model/model_weight_loader.h"
 #include "core/framework/model_loader/hf_model_loader.h"
 
 namespace xllm {
@@ -29,6 +30,16 @@ std::unique_ptr<ModelLoader> ModelLoader::create(
     const ModelArgsAdapter& transform_model_args) {
   return std::make_unique<HFModelLoader>(
       std::move(model_weights_path), backend, transform_model_args);
+}
+
+void load_draft_token_offsets(const StateDict& state_dict,
+                              torch::Tensor& offsets) {
+  if (!offsets.defined()) {
+    const torch::Tensor d2t = state_dict.get_tensor(/*tensor_name=*/"d2t");
+    if (d2t.defined()) {
+      offsets = d2t.clone();
+    }
+  }
 }
 
 }  // namespace xllm
