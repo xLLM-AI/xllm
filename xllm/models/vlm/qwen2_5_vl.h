@@ -16,6 +16,8 @@ limitations under the License.
 #pragma once
 
 #include "core/framework/model/model_output.h"
+#include "core/framework/model/model_weight_loader.h"
+#include "core/framework/model_loader/model_loader.h"
 #include "core/framework/multimodal/mposition.h"
 #include "core/layers/common/lm_head.h"
 #include "core/layers/qwen2_5_vision_layer.h"
@@ -58,17 +60,10 @@ class Qwen2_5_VisionPatchEmbedImpl : public torch::nn::Module {
       DCHECK_EQ(proj_->weight.sizes(), weight.sizes())
           << "proj weight size mismatch for " << name();
       proj_->weight.data().copy_(weight);
-      proj_weight_loaded_ = true;
     }
   }
 
-  void verify_loaded_weights(const std::string& prefix) const {
-    CHECK(proj_weight_loaded_)
-        << "weight is not loaded for " << prefix + "proj.weight";
-  }
-
  private:
-  bool proj_weight_loaded_ = false;
   torch::nn::Linear proj_{nullptr};
 };
 TORCH_MODULE(Qwen2_5_VisionPatchEmbed);
@@ -109,7 +104,7 @@ class Qwen2_5_VisionRotaryEmbeddingImpl : public torch::nn::Module {
   }
 
  private:
-  int dim_ = 0;
+  int64_t dim_ = 0;
   double theta_ = 0.0;
 
   int64_t seq_len_cached_ = 0;
@@ -582,39 +577,29 @@ class Qwen2_5_VLForConditionalGenerationImpl : public torch::nn::Module {
 
   torch::Tensor pooler(const torch::Tensor& hidden_states,
                        const torch::Tensor& seleted_idxes) {
-    auto h = hidden_states;
     if (enable_return_mm_full_embeddings_) {
-      return h;
+      return hidden_states;
     }
 
-    if (seleted_idxes.defined()) {
-      h = h.index_select(/*dim=*/0, seleted_idxes);
-    }
-    auto pooler_output = torch::nn::functional::normalize(
-        h, torch::nn::functional::NormalizeFuncOptions().p(2).dim(1));
-    return pooler_output;
-  }
-
-  torch::Tensor logits(const torch::Tensor& hidden_states,
-                       const torch::Tensor& seleted_idxes) {
-    return language_model_->logits(hidden_states, seleted_idxes);
+    namespace F = torch::nn::functional;
+    return F::normalize(language_model_->pooler(hidden_states, seleted_idxes));
   }
 
   void load_model(std::unique_ptr<ModelLoader> loader) {
-    for (const auto& state_dict : loader->get_state_dicts()) {
-      visual_->load_state_dict(state_dict->get_dict_with_prefix(
-          std::vector<std::string>{"visual.", "model.visual."}));
-    }
-
-    if (!model_args_.encoder_embedding_mode()) {
-      language_model_->load_model(std::move(loader));
-    }
+    layer::LmHead lm_head{nullptr};
+    load_model_weights(*this, *loader, lm_head);
   }
 
-  layer::LmHead get_lm_head() { return language_model_->get_lm_head(); }
-  layer::WordEmbedding get_word_embedding() {
-    return language_model_->get_word_embedding();
+  bool encoder_embedding_mode() const {
+    return model_args_.encoder_embedding_mode();
   }
+  auto& vision_model() { return *visual_; }
+  auto& language_model() { return language_model_; }
+
+  inline static const std::vector<std::string> kVisionWeightPrefix{
+      "visual.",
+      "model.visual."};
+  static constexpr const char* kLanguageWeightPrefix = "model.";
 
  private:
   ModelArgs model_args_;
@@ -682,12 +667,10 @@ REGISTER_MODEL_ARGS(qwen2_5_vl, [&] {
   LOAD_ARG_OR(mm_window_size, "vision_config.window_size", 112);
   LOAD_ARG_OR(mm_fullatt_block_indexes,
               "vision_config.fullatt_block_indexes",
-              std::vector<int64_t>({7, 15, 23, 31}));
+              std::vector<int64_t>(/*init=*/{7, 15, 23, 31}));
   LOAD_ARG_OR(mm_tokens_per_second, "vision_config.tokens_per_second", 2);
   LOAD_ARG_OR(mm_temporal_patch_size, "vision_config.temporal_patch_size", 2);
-  LOAD_ARG_OR_FUNC(mm_head_dim, "head_dim", [&] {
-    return args->mm_hidden_size() / args->mm_num_attention_heads();
-  });
+  args->mm_head_dim() = args->mm_hidden_size() / args->mm_num_attention_heads();
 
   LOAD_ARG_OR(rope_scaling_rope_type, "rope_scaling.type", "mrope");
   LOAD_ARG_OR(rope_scaling_mrope_section,

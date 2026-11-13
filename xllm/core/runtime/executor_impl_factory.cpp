@@ -41,6 +41,12 @@ ExecutorImplFactory& ExecutorImplFactory::get_instance() {
   return instance;
 }
 
+bool ExecutorImplFactory::has_default_creator(
+    const std::string& executor_type) const {
+  auto it = creators_.find(executor_type);
+  return it != creators_.end() && it->second.contains(/*key=*/"");
+}
+
 bool ExecutorImplFactory::register_creator(const std::string& executor_type,
                                            Creator creator) {
   return register_creator(executor_type, std::move(creator), /*priority=*/0);

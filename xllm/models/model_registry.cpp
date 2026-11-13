@@ -667,11 +667,11 @@ std::unique_ptr<CausalLM> create_llm_model(const ModelContext& context) {
   return nullptr;
 }
 
-std::unique_ptr<CausalLM> create_decoder_model(const ModelContext& context) {
-  // Both factories can be registered for the same checkpoint.
-  return context.get_model_args().supports_multimodal()
-             ? create_vlm_model(context)
-             : create_llm_model(context);
+CausalModel create_decoder_model(const ModelContext& context) {
+  if (context.get_model_args().supports_multimodal()) {
+    return create_vlm_model(context);
+  }
+  return create_llm_model(context);
 }
 
 std::unique_ptr<CausalVLM> create_vlm_model(const ModelContext& context) {
@@ -724,7 +724,7 @@ std::unique_ptr<CausalVLM> create_vlm_model(const ModelContext& context) {
     } else {
       python_model_name = canonical_model_registration_name(python_model_name);
     }
-    return std::make_unique<PyCausalLM>(context, std::move(python_model_name));
+    return std::make_unique<PyCausalVLM>(context, std::move(python_model_name));
   }
 
   LOG(ERROR) << "Unsupported model type: "

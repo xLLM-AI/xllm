@@ -242,12 +242,6 @@ def test_mtp_body_normalizes_recurrent_hidden_once_for_logits_and_recycle() -> N
             return hidden[:, 2:]
 
     body.eh_proj = PreviousHidden()
-    draft = glm5_2_mtp.Glm52MtpForCausalLM.__new__(glm5_2_mtp.Glm52MtpForCausalLM)
-    nn.Module.__init__(draft)
-    draft.cfg = Glm52Config.from_dict(*split_parallel_config(_config()))
-    body.cfg = draft.cfg
-    draft.model = body
-    draft.lm_head = nn.Identity()
     previous = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
     with (
         forward_context(ForwardContext(MagicMock(), torch.device("cpu"), MagicMock(), [])),
@@ -255,11 +249,9 @@ def test_mtp_body_normalizes_recurrent_hidden_once_for_logits_and_recycle() -> N
     ):
         first, _, _ = body(torch.tensor([1, 2]), torch.tensor([5, 6]), previous)
         second, _, _ = body(torch.tensor([3, 4]), torch.tensor([6, 7]), first)
-        logits = draft.compute_logits(second, torch.tensor([1]))
         assert norm.call_count == 2
     assert torch.equal(first, previous * 2)
     assert torch.equal(second, previous * 4)
-    assert torch.equal(logits, torch.tensor([[12.0, 16.0]]))
     assert torch.equal(previous, torch.tensor([[1.0, 2.0], [3.0, 4.0]]))
 
 

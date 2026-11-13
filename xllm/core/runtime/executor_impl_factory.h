@@ -56,6 +56,8 @@ class ExecutorImplFactory {
       const runtime::Options& options,
       const std::string& executor_type);
 
+  bool has_default_creator(const std::string& executor_type) const;
+
   DISALLOW_COPY_AND_ASSIGN(ExecutorImplFactory);
 
  private:
