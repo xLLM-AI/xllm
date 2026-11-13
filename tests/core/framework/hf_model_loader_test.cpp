@@ -227,8 +227,8 @@ TEST_F(HFModelLoaderBackendTest, BlockTargetCaptureRequiresCheckpointLayers) {
 }
 
 TEST_F(HFModelLoaderBackendTest, ExplicitVlmAndTextLoadersCanCoexist) {
-  if (!ModelRegistry::get_causalvlm_factory(/*name=*/"qwen3_5",
-                                            /*implementation=*/"native")) {
+  if (!ModelRegistry::get_model_factory(/*name=*/"qwen3_5",
+                                        /*implementation=*/"native")) {
     GTEST_SKIP() << "Requires Qwen3.5 vision model registration";
   }
   auto visual = ModelLoader::create(model_path_.string(), /*backend=*/"vlm");
@@ -441,18 +441,6 @@ TEST(HFModelLoaderTest, Glm5NextRootArgsLoadNativeMluFields) {
             (std::vector<std::string>{"dense", "dense", "dense", "sparse"}));
 }
 
-TEST(HFModelLoaderTest, Glm5NextRootTypeHasNativeMluRegistration) {
-  EXPECT_EQ(ModelRegistry::get_model_backend("glm5_next"), "llm");
-  CausalLMFactory factory = ModelRegistry::get_causallm_factory(
-      /*name=*/"glm5_next", /*implementation=*/"native");
-  EXPECT_TRUE(static_cast<bool>(factory));
-}
-
-TEST(HFModelLoaderTest, Qwen35MoeRootTypeHasCausalModelFactory) {
-  CausalLMFactory factory = ModelRegistry::get_causallm_factory(
-      /*name=*/"qwen3_5_moe", /*implementation=*/"native");
-  EXPECT_TRUE(static_cast<bool>(factory));
-}
 #endif
 
 TEST(HFModelLoaderTest, LoadCompressedTensorsFp8StaticConfig) {

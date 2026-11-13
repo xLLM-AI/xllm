@@ -228,7 +228,7 @@ std::optional<std::array<const void*, 8>> bound_decode_input_addresses(
   return addresses;
 }
 
-ModelOutput forward_eager(CausalLM* model,
+ModelOutput forward_eager(DecoderModel* model,
                           const torch::Tensor& tokens,
                           const torch::Tensor& positions,
                           std::vector<KVCache>& kv_cache,
@@ -266,7 +266,7 @@ uint64_t get_mla_graph_key(uint32_t bucket_num_tokens,
 }
 }  // namespace
 
-void AclGraph::capture(CausalLM* model,
+void AclGraph::capture(DecoderModel* model,
                        const torch::Tensor& tokens,
                        const torch::Tensor& positions,
                        const ModelParams& params,
@@ -285,14 +285,12 @@ void AclGraph::capture(CausalLM* model,
           ? std::nullopt
           : static_decode_task_signature(params, bucket_num_tokens, options);
 
-  auto& tensor_options = model->options();
-
+  const c10::DeviceIndex device_idx = capture_stream_->device_index();
   c10_npu::npuSynchronizeDevice();
 
   // Begin graph capture using NPUGraph mempool for temporary tensor management
   // Get current NPU stream from libtorch NPU API
-  aclrtStream stream =
-      c10_npu::getCurrentNPUStream(tensor_options.device().index()).stream();
+  aclrtStream stream = c10_npu::getCurrentNPUStream(device_idx).stream();
 
   // For hybrid models (e.g., qwen3_next with mixed GDN/full_attention layers),
   // we need to find the first Full Attention layer to get the correct kv_cache.
@@ -365,7 +363,6 @@ void AclGraph::capture(CausalLM* model,
   // Acquire device-level lock to prevent prepare_work_before_execute from
   // executing simultaneously, which would trigger synchronous operations
   // that conflict with capture mode
-  auto device_idx = tensor_options.device().index();
   Device::empty_cache(device_idx);
 
   bool need_restore_stream = false;
@@ -426,8 +423,7 @@ void AclGraph::capture(CausalLM* model,
         graph_.reset();
       }
       if (need_restore_stream) {
-        c10_npu::setCurrentNPUStream(
-            c10_npu::getDefaultNPUStream(tensor_options.device().index()));
+        c10_npu::setCurrentNPUStream(c10_npu::getDefaultNPUStream(device_idx));
       }
       throw;
     }
@@ -435,8 +431,7 @@ void AclGraph::capture(CausalLM* model,
       graph_task_context_->end_capture();
     }
     if (need_restore_stream) {
-      c10_npu::setCurrentNPUStream(
-          c10_npu::getDefaultNPUStream(tensor_options.device().index()));
+      c10_npu::setCurrentNPUStream(c10_npu::getDefaultNPUStream(device_idx));
     }
   }
   // Capture uses padding state; replay real inputs once after capture finishes.
@@ -602,7 +597,8 @@ AclGraph::AclGraph(GraphPersistentParam& persistent_param,
     : persistent_param_(persistent_param) {
   capture_stream_ = capture_stream;
   const auto device_index = capture_stream.device_index();
-  update_stream_ = c10_npu::getStreamFromPool(true, device_index);
+  update_stream_ =
+      c10_npu::getStreamFromPool(/*isHighPriority=*/true, device_index);
   CHECK_EQ(aclrtCreateEventWithFlag(&replay_input_ready_event_, ACL_EVENT_SYNC),
            ACL_SUCCESS)
       << "Failed to create ACL graph replay input-ready event";
@@ -643,7 +639,7 @@ void AclGraph::make_current_stream_wait_for_graph(aclrtStream current_stream) {
   }
 }
 
-void AclGraph::prepare_model_graph_metadata(CausalLM* model,
+void AclGraph::prepare_model_graph_metadata(DecoderModel* model,
                                             const torch::Tensor& positions,
                                             ModelParams& params) {
   CHECK(model != nullptr) << "ACL graph model must not be null";
@@ -669,7 +665,7 @@ void AclGraph::update_paged_decode_tiling(const ModelParams& params) {
       params.meta.kv_max_seq_len);
 }
 
-ModelOutput AclGraph::replay(CausalLM* model,
+ModelOutput AclGraph::replay(DecoderModel* model,
                              const torch::Tensor& tokens,
                              const torch::Tensor& positions,
                              std::vector<KVCache>& kv_cache,
@@ -816,7 +812,7 @@ AclGraphExecutorImpl::AclGraphExecutorImpl(CausalLM* model,
                                            const ModelArgs& args,
                                            const torch::Device& device,
                                            const runtime::Options& options)
-    : model_(model),
+    : model_(&model->model()),
       args_(args),
       device_(device),
       options_(options),
@@ -824,9 +820,9 @@ AclGraphExecutorImpl::AclGraphExecutorImpl(CausalLM* model,
           options.num_speculative_tokens(),
           options.speculative_algorithm(),
           options.is_draft_engine())) {
-  const bool is_hybrid_linear_attention = model->is_hybrid_linear_attention();
+  const bool is_hybrid_linear_attention = model_->is_hybrid_linear_attention();
   const bool supports_mla_graph_kv_bucketing =
-      model->supports_mla_graph_kv_bucketing();
+      model_->supports_mla_graph_kv_bucketing();
   graph_slot_count_ = options_.enable_graph_double_buffer() ? 2 : 1;
   for (int32_t slot_idx = 0; slot_idx < graph_slot_count_; ++slot_idx) {
     GraphSlot& slot = graph_slots_[slot_idx];

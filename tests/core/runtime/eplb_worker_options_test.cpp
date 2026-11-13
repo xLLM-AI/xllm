@@ -41,11 +41,13 @@ limitations under the License.
 namespace xllm {
 namespace {
 
-class EplbLoadTestModel final : public CausalLM {
+class EplbLoadTestModel final : public CausalLM, public DecoderModel {
  public:
   explicit EplbLoadTestModel(const ModelContext& context,
                              bool supports_eplb = true)
       : options_(context.get_tensor_options()), supports_eplb_(supports_eplb) {}
+
+  DecoderModel& model() override { return *this; }
 
   ModelOutput forward(const torch::Tensor& tokens,
                       const torch::Tensor& /*positions*/,
@@ -101,10 +103,9 @@ class EplbInitWorkerBase final : public Worker {
                                             : "eplb_worker_load_test";
 
   bool initialize_model() {
-    static const bool registered = ModelRegistry::register_causallm_factory(
-        kModelType, "native", [](const ModelContext& context) {
-          return std::make_unique<EplbLoadTestModel>(context);
-        });
+    static const bool registered =
+        ModelRegistry::register_model_factory<EplbLoadTestModel>(
+            kModelType, /*implementation=*/"native");
     if (!registered) {
       return false;
     }
@@ -388,8 +389,10 @@ TYPED_TEST(EplbWorkerInitializationTest,
   }
   GTEST_FLAG_SET(death_test_style, "threadsafe");
   using Worker = EplbInitWorkerBase<TypeParam>;
-  ASSERT_TRUE(ModelRegistry::register_causallm_factory(
-      Worker::kModelType, "python", [](const ModelContext& context) {
+  ASSERT_TRUE(ModelRegistry::register_model_factory(
+      /*name=*/Worker::kModelType,
+      /*implementation=*/"python",
+      [](const ModelContext& context) {
         return std::make_unique<EplbLoadTestModel>(context,
                                                    /*supports_eplb=*/false);
       }));

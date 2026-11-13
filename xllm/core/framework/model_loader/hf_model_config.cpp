@@ -38,7 +38,8 @@ ModelLoadMode model_load_mode(std::string_view backend) {
 bool supports_multimodal(const std::string& model_type, ModelLoadMode mode) {
   return mode == ModelLoadMode::ALLOW_MULTIMODAL &&
          ModelRegistry::get_multimodal_processor_factory(
-             canonical_model_registration_name(model_type)) != nullptr;
+             canonical_model_registration_name(model_type),
+             /*extension_impl=*/{}) != nullptr;
 }
 
 std::string get_model_type(const JsonReader& reader,

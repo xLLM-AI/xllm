@@ -34,7 +34,7 @@ limitations under the License.
 
 namespace xllm {
 
-class PyCausalLM;
+class PyModel;
 class EncoderCache;
 
 class __attribute__((visibility("hidden"))) PyExecutorImpl final
@@ -73,7 +73,8 @@ class __attribute__((visibility("hidden"))) PyExecutorImpl final
   std::shared_ptr<layer::AttentionMetadata> claim_attn_metadata(
       const ModelParams& params);
 
-  PyCausalLM* py_causal_lm_;
+  PyModel* model_;
+  ModelArgs args_;
   torch::Device device_;
   bool enable_mla_ = false;
   std::optional<KVShardLayout> kv_shard_layout_;

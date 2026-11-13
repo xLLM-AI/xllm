@@ -113,7 +113,7 @@ class TestExecutor:
 
 executor_configs = []
 registry = types.ModuleType('xllm.python.registry')
-registry.get_model_class = lambda name: TestModel
+registry.get_model_class = lambda name, *, backend="llm": TestModel
 executor_module = types.ModuleType('xllm.python.model_executor.executor')
 executor_module.ModelExecutor = TestExecutor
 patch = unittest.mock.patch.dict(sys.modules, {
@@ -139,8 +139,8 @@ patch.__enter__()
     // This executor double runs on the CPU.
     ModelContext context(
         parallel, args, QuantArgs(), torch::TensorOptions().device(device));
-    PyCausalLM model(context, "test_reload");
-    py::dict model_config = model.model_config().cast<py::dict>();
+    PyCausalLM model(context);
+    py::dict model_config = model.model().model_config().cast<py::dict>();
     model_config["enable_graph_mode_decode_no_padding"] = true;
     model_config["enable_graph_mm_encoder"] = true;
     model_config["mm_encoder_graph_capture_shapes"] = 77;
