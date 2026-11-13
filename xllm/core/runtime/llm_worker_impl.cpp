@@ -36,7 +36,6 @@ limitations under the License.
 #endif
 #include "core/framework/sampling/sampler.h"
 #include "core/framework/speculative/draft_extend_input.h"
-#include "models/model_registry.h"
 #include "runtime/executor.h"
 #include "util/env_var.h"
 #include "util/threadpool.h"
@@ -72,7 +71,6 @@ LLMWorkerImpl::LLMWorkerImpl(const ParallelArgs& parallel_args,
 }
 
 bool LLMWorkerImpl::init_model(ModelContext& context) {
-  CHECK(model_ == nullptr) << "Model is already initialized.";
 #if defined(USE_MUSA)
   static const bool use_pool_compute_stream = util::get_bool_env(
       "XLLM_MUSA_POOL_COMPUTE_STREAM", /*default_value=*/true);
@@ -106,12 +104,7 @@ bool LLMWorkerImpl::init_model(ModelContext& context) {
   }
 #endif
 
-  // Try to create a causal LM model
-  model_ = create_llm_model(context);
-
-  // Dont find model in causal models
-  CHECK(model_ != nullptr) << "Failed to create model.";
-  model_executor_ = std::make_unique<Executor>(model_.get(), context, options_);
+  WorkerImpl::init_model(context);
   model_executor_->set_dp_process_group(
       context.get_parallel_args().dp_local_process_group_);
 
@@ -251,7 +244,7 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
       // Emit both selected hidden and logits from a single lm_head pass so the
       // ConfidenceHead and CP speculative paths can consume hidden without a
       // second projection.
-      logits = model_->logits(
+      logits = language_model_->logits(
           model_output.hidden_states, logits_indices, selected_hidden);
       if (!selected_hidden.defined()) {
         // Models with only the two-argument logits overload leave this unset.
@@ -261,7 +254,8 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
             /*dim=*/0, logits_indices.to(torch::kLong));
       }
     } else {
-      logits = model_->logits(model_output.hidden_states, logits_indices);
+      logits =
+          language_model_->logits(model_output.hidden_states, logits_indices);
     }
   }
 

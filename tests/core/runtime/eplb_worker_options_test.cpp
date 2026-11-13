@@ -42,10 +42,12 @@ limitations under the License.
 namespace xllm {
 namespace {
 
-class EplbLoadTestModel final : public CausalLM {
+class EplbLoadTestModel final : public CausalLM, public DecoderModel {
  public:
   explicit EplbLoadTestModel(const ModelContext& context)
       : options_(context.get_tensor_options()) {}
+
+  DecoderModel& model() override { return *this; }
 
   ModelOutput forward(const torch::Tensor& tokens,
                       const torch::Tensor& /*positions*/,
@@ -100,10 +102,9 @@ class EplbInitWorkerBase final : public Worker {
                                             : "eplb_worker_load_test";
 
   bool initialize_model() {
-    static const bool registered = ModelRegistry::register_causallm_factory(
-        kModelType, "native", [](const ModelContext& context) {
-          return std::make_unique<EplbLoadTestModel>(context);
-        });
+    static const bool registered =
+        ModelRegistry::register_model_factory<EplbLoadTestModel>(
+            kModelType, /*implementation=*/"native");
     if (!registered) {
       return false;
     }

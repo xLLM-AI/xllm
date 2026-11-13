@@ -196,14 +196,12 @@ class MusaGraphPersistentParam final {
   }
 
  private:
-  template <typename Params>
   bool can_use_llm_decode_fast_path(const torch::Tensor& tokens,
                                     const torch::Tensor& positions,
-                                    const Params& params) const;
-  template <typename Params>
+                                    const ModelParamsView& params) const;
   void update_llm_decode_metadata_fast_path(const torch::Tensor& tokens,
                                             const torch::Tensor& positions,
-                                            const Params& params,
+                                            const ModelParamsView& params,
                                             uint32_t padded_num_tokens,
                                             int64_t actual_batch_size,
                                             int64_t actual_num_tokens);
@@ -248,7 +246,7 @@ class MusaGraph final {
 
   // Capture computation graph for given bucket num_tokens
 
-  bool capture(CausalLM* model,
+  bool capture(DecoderModel* model,
                const ModelArgs& args,
                const runtime::Options& options,
                const torch::Tensor& tokens,
@@ -375,12 +373,9 @@ class MusaGraphExecutorImpl final : public ExecutorImpl {
                   std::vector<KVCache>& kv_caches,
                   const ModelParamsView& params) override;
 
-  static std::optional<std::pair<torch::Tensor, torch::Tensor>>
-  find_first_full_attention_cache(const std::vector<KVCache>& kv_caches);
-
  private:
   // not own
-  CausalLM* model_;
+  DecoderModel* model_;
 
   ModelArgs args_;
   torch::Device device_;
