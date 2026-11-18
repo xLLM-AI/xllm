@@ -149,4 +149,8 @@ void Options::validate(std::string_view model_type,
 #endif
 }
 
+bool Options::kv_receive_enabled() const {
+  return instance_role().kv_receive_enabled(enable_disagg_pd());
+}
+
 }  // namespace xllm::runtime

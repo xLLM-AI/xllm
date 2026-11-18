@@ -114,8 +114,9 @@ RecurrentStateGrowthPlan plan_recurrent_growth(const BlockManager& leaf,
   CHECK(slots.empty() || slots.back().is_valid());
   RecurrentLiveSlot live_slot = RecurrentLiveSlot::ABSENT;
   if (!slots.empty()) {
-    live_slot = slots.back().is_shared() ? RecurrentLiveSlot::SHARED
-                                         : RecurrentLiveSlot::PRIVATE;
+    live_slot = slots.back().unpinned_ref_count() > 1
+                    ? RecurrentLiveSlot::SHARED
+                    : RecurrentLiveSlot::PRIVATE;
   }
   return RecurrentStateGrowthPlan(
       leaf.block_size(),

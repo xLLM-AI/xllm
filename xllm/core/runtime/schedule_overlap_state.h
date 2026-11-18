@@ -53,7 +53,7 @@ class ScheduleOverlapState final {
   // Only valid for host-visible ranks. Waits for publication or shutdown and
   // consumes the publication flag. Returns a copy when relevant to the caller.
   // The cached prior output is retained for the next overlapped device step.
-  ForwardOutput consume();
+  std::optional<ForwardOutput> consume();
 
   // Wakes blocked producer and consumer calls. Cached device state is kept
   // intact so destruction can drain already submitted work safely.
