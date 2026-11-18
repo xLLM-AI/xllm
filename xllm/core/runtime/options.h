@@ -212,6 +212,8 @@ class Options {
            kv_cache_transfer_mode() == "PUSH";
   }
 
+  bool kv_receive_enabled() const;
+
   // transfer_listen_port needed in disaggregated prefill and decode execution.
   PROPERTY(uint16_t, transfer_listen_port) = 26000;
 
