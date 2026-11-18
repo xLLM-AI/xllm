@@ -126,7 +126,7 @@ RecurrentStateGrowthPlan plan_recurrent_growth(const BlockManager& leaf,
     // checkpoint. Only a mounted restore source needs a separate write ID.
     const bool shared = leaf.options().virtual_block_pool()
                             ? state.shared_blocks_num(id) == slots.size()
-                            : slots.back().is_shared();
+                            : slots.back().unpinned_ref_count() > 1;
     live_slot = shared ? RecurrentLiveSlot::SHARED : RecurrentLiveSlot::PRIVATE;
   }
   return RecurrentStateGrowthPlan(

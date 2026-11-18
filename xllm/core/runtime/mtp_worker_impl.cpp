@@ -545,8 +545,13 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_decode(
   const auto extend_mode = draft_extend_mode(raw_input);
   if (extend_mode == DraftExtendMode::DEVICE) {
     const auto& target_context = pending_target_context_;
+    const auto host_tokens = tensor_slice(raw_input.token_ids_host);
     matching_device_target_context =
-        target_context && target_context->positions_.defined() &&
+        target_context &&
+        host_tokens.size() == embedding.embedding_ids.size() &&
+        std::ranges::all_of(host_tokens,
+                            [](int32_t token) { return token < 0; }) &&
+        target_context->positions_.defined() &&
         target_context->failed_sequence_indices_.empty() &&
         target_context->embedding_ids_ == embedding.embedding_ids &&
         target_context->request_ids_ == embedding.request_ids;
@@ -1027,7 +1032,10 @@ std::optional<ForwardOutput> MTPWorkerImpl::run_validate(
                                                pending_draft.prepared_input)
                                  .value();
     }
-    target_output.ready_event = std::move(target_context_ready_event);
+    target_output.ready_event =
+        next_first_draft_input && options_.kv_receive_enabled()
+            ? compute_stream_->record_event_or_sync()
+            : std::move(target_context_ready_event);
     target_output.retained_inputs.emplace_back(
         std::make_shared<ForwardInputs>(std::move(forward_inputs)));
   } else {

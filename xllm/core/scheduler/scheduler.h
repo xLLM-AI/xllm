@@ -53,7 +53,8 @@ class CancelRequestQueue final {
   std::vector<std::shared_ptr<Request>> requests_;
 };
 
-struct SchedulerOptions {
+class SchedulerOptions {
+ public:
   PROPERTY(std::string, model_id);
 
   PROPERTY(std::string, model_impl);
@@ -116,6 +117,10 @@ struct SchedulerOptions {
   PROPERTY(std::optional<std::string>, instance_name);
 
   PROPERTY(InstanceRole, instance_role) = InstanceRole::DEFAULT;
+
+  bool kv_receive_enabled() const {
+    return instance_role().kv_receive_enabled(enable_disagg_pd());
+  }
 
   PROPERTY(std::string, kv_cache_transfer_mode) = "PUSH";
 

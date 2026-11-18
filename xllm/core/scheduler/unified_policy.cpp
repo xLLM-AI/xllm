@@ -375,6 +375,7 @@ void UnifiedPolicy::schedule_from_unified_queue(
       continue;
     }
     if (has_pending_block_release(state)) {
+      budget.is_preemption_deferred_ = true;
       break;
     }
 

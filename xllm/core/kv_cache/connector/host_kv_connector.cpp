@@ -976,19 +976,19 @@ void HostKVConnector::save(Sequence* sequence, bool defer_checkpoint) {
   const auto prefix = store_prefix(*sequence, *host, completed_tokens);
   KVCacheState& host_state = sequence->host_kv_state();
   for (const auto& [id, entry] : host->partition_entries()) {
-    std::vector<Block>* hbm_blocks = hbm_state.mutable_blocks(id);
+    const auto hbm_blocks = hbm_state.blocks(id);
     std::vector<Block>* host_blocks = host_state.mutable_blocks(id);
     const size_t block_size = entry.leaf->block_size();
     if (entry.leaf->cache_retention() == CacheRetention::RECURRENT) {
       if (defer_checkpoint || !sequence->is_prefill_stage() ||
-          hbm_blocks->size() < 2) {
+          hbm_blocks.size() < 2) {
         continue;
       }
       const size_t checkpoint_count = hbm_state.num_cached_blocks(id);
       if (checkpoint_count == 0 || checkpoint_count > host_blocks->size()) {
         continue;
       }
-      const Block& hbm_block = hbm_blocks->front();
+      const Block& hbm_block = hbm_blocks.front();
       Block& host_destination = (*host_blocks)[checkpoint_count - 1];
       if (!hbm_block.is_valid() || !host_destination.is_valid() ||
           host_destination.is_shared()) {
@@ -1026,13 +1026,13 @@ void HostKVConnector::save(Sequence* sequence, bool defer_checkpoint) {
                           block_size));
     }
     const size_t comparable_blocks =
-        std::min({hbm_blocks->size(), host_blocks->size(), completed_blocks});
+        std::min({hbm_blocks.size(), host_blocks->size(), completed_blocks});
     // Cached HBM blocks have an extra prefix-cache reference.
     const uint32_t expected_hbm_refs = needs_sequence_hash ? 1 : 2;
     for (size_t i = 0; i < comparable_blocks; ++i) {
-      Block& hbm_block = (*hbm_blocks)[i];
+      const Block& hbm_block = hbm_blocks[i];
       Block& host_block = (*host_blocks)[i];
-      if (hbm_block.ref_count() != expected_hbm_refs ||
+      if (hbm_block.unpinned_ref_count() != expected_hbm_refs ||
           host_block.ref_count() != 1) {
         continue;
       }

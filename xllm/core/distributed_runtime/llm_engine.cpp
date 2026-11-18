@@ -449,10 +449,10 @@ std::vector<RawForwardOutput> LLMEngine::collect_step_outputs(
   std::vector<RawForwardOutput> raw_forward_outputs;
   raw_forward_outputs.reserve(dp_size_);
 
-  // Non-drivers publish no result unless EPLB collects every expert shard.
   const uint32_t stride =
-      eplb_controller_ != nullptr &&
-              eplb_controller_->requires_all_worker_results()
+      options_.kv_receive_enabled() ||
+              (eplb_controller_ != nullptr &&
+               eplb_controller_->requires_all_worker_results())
           ? 1
           : dp_local_size_;
   auto last_step_results = collect_worker_step_results(worker_clients_, stride);

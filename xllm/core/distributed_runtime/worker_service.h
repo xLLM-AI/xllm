@@ -15,6 +15,7 @@ limitations under the License.
 
 #pragma once
 
+#include <atomic>
 #include <string>
 #include <vector>
 
@@ -30,9 +31,6 @@ class CollectiveCommunicator;
 class WorkerService final : public WorkerEndpoint {
  public:
   WorkerService(runtime::Options options, const torch::Device& device);
-  WorkerService(runtime::Options options,
-                const torch::Device& device,
-                std::unique_ptr<Worker> worker);
 
   ~WorkerService() override;
 
@@ -189,7 +187,7 @@ class WorkerService final : public WorkerEndpoint {
   // runtime options
   runtime::Options options_;
 
-  bool initialized_;
+  std::atomic<bool> initialized_;
 
   Device device_;
 
