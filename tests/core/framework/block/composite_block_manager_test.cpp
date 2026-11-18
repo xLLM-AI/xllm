@@ -224,9 +224,6 @@ class TestVmmKVPageAllocator final : public VmmKVPageAllocator {
     }
   }
 
-  void trim_kv_cache(const std::string& /*model_id*/,
-                     int32_t /*dp_rank*/) override {}
-
   size_t get_num_available_virt_pages(const std::string& /*model_id*/,
                                       int32_t dp_rank) const override {
     if (before_available) {
@@ -237,13 +234,8 @@ class TestVmmKVPageAllocator final : public VmmKVPageAllocator {
     return page_limit > inuse_pages ? page_limit - inuse_pages : 0;
   }
 
-  size_t get_num_inuse_virt_pages(const std::string& /*model_id*/,
-                                  int32_t dp_rank) const override {
+  size_t num_inuse_virt_pages(int32_t dp_rank) const {
     return allocated_pages_.at(dp_rank).size();
-  }
-  size_t get_num_reserved_virt_pages(const std::string& /*model_id*/,
-                                     int32_t dp_rank) const override {
-    return allocated_pages_.at(dp_rank).empty() ? 1 : 0;
   }
   int64_t get_virt_page_id(int64_t block_id,
                            size_t block_memory_size) const override {
@@ -251,11 +243,6 @@ class TestVmmKVPageAllocator final : public VmmKVPageAllocator {
            static_cast<int64_t>(page_size());
   }
   size_t page_size() const override { return 64; }
-  size_t phy_pages_per_virt_page(
-      const std::string& /*model_id*/) const override {
-    return 4;
-  }
-
   int32_t prealloc_starts = 0;
   std::vector<std::pair<std::string, int32_t>> allocation_requests;
   std::vector<std::pair<std::string, int32_t>> released_pages;
@@ -1772,8 +1759,7 @@ TEST(CompositeBlockManagerTest, VirtualHistoryPlanningDoesNotMapPages) {
                    leaf, sequence, sequence.kv_state(), /*num_tokens=*/20)
                    .has_value());
   EXPECT_FALSE(sequence.kv_state().has_any_blocks());
-  EXPECT_EQ(
-      allocator.get_num_inuse_virt_pages(kHistoryPlanModel, /*dp_rank=*/0), 0u);
+  EXPECT_EQ(allocator.num_inuse_virt_pages(/*dp_rank=*/0), 0u);
 
   const size_t allocation_attempts = allocator.allocation_requests.size();
   const HistoryGrowthPlan fits =
@@ -1809,16 +1795,12 @@ TEST(CompositeBlockManagerTest, PagedShortageReturnsPagesToInjectedAllocator) {
   // One page holds four blocks. A five-block request must release its partial
   // allocation, making the same page capacity available to the next request.
   EXPECT_TRUE(leaf.allocate(/*num_blocks=*/5).empty());
-  EXPECT_EQ(
-      allocator.get_num_inuse_virt_pages(kInjectedCacheModel, /*dp_rank=*/0),
-      0u);
+  EXPECT_EQ(allocator.num_inuse_virt_pages(/*dp_rank=*/0), 0u);
   ASSERT_EQ(allocator.released_pages.size(), 1u);
   std::vector<Block> blocks = leaf.allocate(/*num_blocks=*/1);
   ASSERT_EQ(blocks.size(), 1u);
   blocks.clear();
-  EXPECT_EQ(
-      allocator.get_num_inuse_virt_pages(kInjectedCacheModel, /*dp_rank=*/0),
-      0u);
+  EXPECT_EQ(allocator.num_inuse_virt_pages(/*dp_rank=*/0), 0u);
   EXPECT_EQ(allocator.released_pages.size(), 2u);
 }
 
@@ -1840,9 +1822,7 @@ TEST(CompositeBlockManagerTest, VirtualPrefixRetainsPagesAndReusesBlockIds) {
     EXPECT_EQ(leaf.num_blocks_in_prefix_cache(), 2u);
     EXPECT_EQ(leaf.num_used_blocks(), 0u);
     EXPECT_EQ(leaf.num_free_blocks(), 4u);
-    EXPECT_EQ(
-        allocator.get_num_inuse_virt_pages(kPrefixCacheModel, /*dp_rank=*/0),
-        1u);
+    EXPECT_EQ(allocator.num_inuse_virt_pages(/*dp_rank=*/0), 1u);
     EXPECT_TRUE(allocator.released_pages.empty());
 
     std::vector<Block> matched = leaf.allocate_shared(tokens);
@@ -1878,8 +1858,7 @@ TEST(CompositeBlockManagerTest, VirtualPrefixEvictsIdleBlocksUnderPressure) {
   ASSERT_EQ(replacement.size(), 2u);
   EXPECT_EQ(leaf.num_blocks_in_prefix_cache(), 2u);
   EXPECT_EQ(leaf.num_used_blocks(), 2u);
-  EXPECT_EQ(
-      allocator.get_num_inuse_virt_pages(kPrefixCacheModel, /*dp_rank=*/0), 1u);
+  EXPECT_EQ(allocator.num_inuse_virt_pages(/*dp_rank=*/0), 1u);
   EXPECT_TRUE(allocator.released_pages.empty());
   std::vector<Block> matched = leaf.allocate_shared(tokens);
   ASSERT_EQ(matched.size(), 2u);
@@ -2294,15 +2273,11 @@ TEST(CompositeBlockManagerTest,
   // must keep its page mapped until its original owner releases it.
   EXPECT_TRUE(leaf.allocate(/*num_blocks=*/4).empty());
   EXPECT_EQ(leaf.num_used_blocks(), 1u);
-  EXPECT_EQ(
-      allocator.get_num_inuse_virt_pages(kInjectedCacheModel, /*dp_rank=*/0),
-      1u);
+  EXPECT_EQ(allocator.num_inuse_virt_pages(/*dp_rank=*/0), 1u);
   EXPECT_TRUE(allocator.released_pages.empty());
   held.clear();
   EXPECT_EQ(leaf.num_used_blocks(), 0u);
-  EXPECT_EQ(
-      allocator.get_num_inuse_virt_pages(kInjectedCacheModel, /*dp_rank=*/0),
-      0u);
+  EXPECT_EQ(allocator.num_inuse_virt_pages(/*dp_rank=*/0), 0u);
   EXPECT_EQ(allocator.released_pages.size(), 1u);
 }
 
@@ -2317,9 +2292,7 @@ TEST(CompositeBlockManagerTest, VirtualMemoryRejectsDoubleFreeAfterPageDetach) {
   const int32_t block_id = blocks.front().id();
   blocks.clear();
   EXPECT_EQ(leaf.num_used_blocks(), 0u);
-  EXPECT_EQ(
-      allocator.get_num_inuse_virt_pages(kInjectedCacheModel, /*dp_rank=*/0),
-      0u);
+  EXPECT_EQ(allocator.num_inuse_virt_pages(/*dp_rank=*/0), 0u);
   ASSERT_EQ(allocator.released_pages.size(), 1u);
 
   // The page-state object is already gone, so the manager must reject a

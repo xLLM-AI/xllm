@@ -862,15 +862,20 @@ TEST(BlockManagerTest, Basic) {
   Block& block = blocks[0];
   {
     const Block alias = block;
-    EXPECT_EQ(alias, block);
+    EXPECT_EQ(alias.id(), block.id());
     EXPECT_EQ(block.ref_count(), 2);
   }
   blocks.back() = block;
-  EXPECT_EQ(blocks.back(), block);
+  EXPECT_EQ(blocks.back().id(), block.id());
   EXPECT_EQ(block.ref_count(), 2);
   blocks.pop_back();
   EXPECT_EQ(block.ref_count(), 1);
 
+  {
+    const Block pinned(block, /*pin_block=*/true);
+    EXPECT_EQ(block.ref_count(), 2);
+    EXPECT_EQ(block.unpinned_ref_count(), 1);
+  }
   const int32_t id = block.id();
   const Block moved = std::move(block);
   EXPECT_EQ(moved.id(), id);

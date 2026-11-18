@@ -151,9 +151,13 @@ class InstanceRole {
     }
   }
 
-  InstanceRole(RoleType role) : role_(role) {}
+  constexpr InstanceRole(RoleType role) : role_(role) {}
   bool can_serve_prefill() const { return role_ == PREFILL || role_ == MIX; }
   operator RoleType() const { return role_; }
+
+  constexpr bool can_receive_pd_kv() const {
+    return role_ == DECODE || role_ == MIX;
+  }
   explicit operator bool() const = delete;
 
   bool operator==(InstanceRole rhs) const { return role_ == rhs.role_; }
