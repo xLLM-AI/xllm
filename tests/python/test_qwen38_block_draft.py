@@ -139,11 +139,10 @@ def _draft_config() -> dict:
 
 
 def test_incoai_qwen38_dflash2_geometry() -> None:
-    num_speculative_tokens = 7
     config = _draft_config()
     config.update(
         sliding_window=2048,
-        num_speculative_tokens=num_speculative_tokens,
+        num_decode_tokens_per_req=8,
         dflash_config={
             "conv_group_size": 16,
             "conv_kernel_size": 2,
@@ -154,7 +153,6 @@ def test_incoai_qwen38_dflash2_geometry() -> None:
     cfg = DFlash2Qwen3Config.from_dict(config)
     cfg.validate()
     assert cfg.rope_theta == 10000000
-    assert cfg.num_speculative_tokens == num_speculative_tokens
     assert cfg.head_split() == (32, 8)
 
 
@@ -166,8 +164,6 @@ def test_radixark_qwen38_dspark_preserves_yarn_and_null_window() -> None:
     config = _draft_config()
     config.update(
         markov_rank=256,
-        enable_confidence_head=True,
-        confidence_head_with_markov=True,
         sliding_window=None,
         rope_scaling={"rope_type": "yarn", "factor": 32.0, "original_max_position_embeddings": 8192},
     )
@@ -175,7 +171,6 @@ def test_radixark_qwen38_dspark_preserves_yarn_and_null_window() -> None:
     cfg.validate()
     assert cfg.sliding_window == 0
     assert cfg.rope_scaling["factor"] == 32.0
-    assert cfg.enable_confidence_head
 
 
 def test_reflected_dspark_rope_matches_hf_rope() -> None:

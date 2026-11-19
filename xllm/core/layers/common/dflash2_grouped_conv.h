@@ -30,7 +30,7 @@ class DFlash2GroupedConvImpl final : public torch::nn::Module {
   DFlash2GroupedConvImpl(int64_t hidden_size,
                          int32_t taps,
                          int32_t group_size,
-                         int32_t num_speculative_tokens,
+                         int32_t num_decode_tokens_per_req,
                          const torch::TensorOptions& options);
 
   std::tuple<torch::Tensor, torch::Tensor> prepare(
@@ -50,7 +50,7 @@ class DFlash2GroupedConvImpl final : public torch::nn::Module {
   AddMatmul kernel_projection_{nullptr};
   torch::Tensor base_kernel_;
   bool base_kernel_is_loaded_ = false;
-  int32_t num_speculative_tokens_ = 0;
+  int32_t num_decode_tokens_per_req_ = 0;
   int32_t taps_ = 0;
   int32_t group_size_ = 0;
   int32_t num_groups_ = 0;

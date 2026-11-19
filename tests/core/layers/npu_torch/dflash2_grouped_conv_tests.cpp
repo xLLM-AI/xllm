@@ -29,7 +29,7 @@ TEST(DFlash2GroupedConvTest, ResetsHistoryAtEachBlockBoundary) {
   DFlash2GroupedConv convolution(/*hidden_size=*/4,
                                  /*taps=*/2,
                                  /*group_size=*/2,
-                                 /*num_speculative_tokens=*/1,
+                                 /*num_decode_tokens_per_req=*/2,
                                  hidden.options());
   convolution->named_parameters(/*recurse=*/false)["base_kernel"].fill_(
       /*value=*/1);
@@ -46,7 +46,7 @@ TEST(DFlash2GroupedConvTest, BroadcastsDynamicKernelWithinEachGroup) {
   DFlash2GroupedConv convolution(/*hidden_size=*/4,
                                  /*taps=*/1,
                                  /*group_size=*/2,
-                                 /*num_speculative_tokens=*/1,
+                                 /*num_decode_tokens_per_req=*/2,
                                  hidden.options());
   convolution->named_parameters(/*recurse=*/false)["base_kernel"].zero_();
   torch::Tensor output = convolution->finish(hidden, delta);

@@ -27,12 +27,14 @@ limitations under the License.
 
 #include <algorithm>
 #include <boost/algorithm/string.hpp>
-#include <cctype>
+#include <charconv>
 #include <filesystem>
 #include <fstream>
 #include <limits>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <system_error>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -60,58 +62,24 @@ namespace xllm {
 
 namespace {
 
-bool try_parse_layer_id_with_prefix(const std::string& tensor_name,
-                                    const std::string& prefix,
-                                    int64_t* layer_id) {
-  if (!absl::StartsWith(tensor_name, prefix) || layer_id == nullptr) {
-    return false;
-  }
-
-  const size_t begin = prefix.size();
-  if (begin >= tensor_name.size() ||
-      !std::isdigit(static_cast<unsigned char>(tensor_name[begin]))) {
-    return false;
-  }
-
-  int64_t value = 0;
-  size_t end = begin;
-  while (end < tensor_name.size() &&
-         std::isdigit(static_cast<unsigned char>(tensor_name[end]))) {
-    const int digit = tensor_name[end] - '0';
-    if (value > (std::numeric_limits<int64_t>::max() - digit) / 10) {
-      return false;
-    }
-    value = value * 10 + digit;
-    ++end;
-  }
-  if (end >= tensor_name.size() || tensor_name[end] != '.') {
-    return false;
-  }
-
-  *layer_id = value;
-  return true;
-}
-
-bool try_parse_layer_id(const std::string& tensor_name, int64_t* layer_id) {
-  static const std::vector<std::string> kLayerPrefixes = {
+std::optional<size_t> parse_layer_id(std::string_view tensor_name) {
+  constexpr std::string_view kLayerPrefixes[] = {
       "model.layers.", "layers.", "transformer.layers."};
-  for (const auto& prefix : kLayerPrefixes) {
-    if (try_parse_layer_id_with_prefix(tensor_name, prefix, layer_id)) {
-      return true;
+  const char* name = tensor_name.data();
+  const char* limit = name + tensor_name.size();
+  for (std::string_view prefix : kLayerPrefixes) {
+    if (!tensor_name.starts_with(prefix)) {
+      continue;
     }
+    const char* start = name + prefix.size();
+    size_t layer_id;
+    const auto [end, error] = std::from_chars(start, limit, layer_id);
+    if (error == std::errc{} && end != limit && *end == '.') {
+      return layer_id;
+    }
+    break;
   }
-  return false;
-}
-
-std::string infer_quantize_type_from_desc(bool has_w4a8_dynamic,
-                                          bool has_w8a8_dynamic) {
-  if (has_w4a8_dynamic) {
-    return "w4a8_dynamic";
-  }
-  if (has_w8a8_dynamic) {
-    return "w8a8_dynamic";
-  }
-  return "";
+  return std::nullopt;
 }
 
 class ScopedMmap {
@@ -162,22 +130,6 @@ class ScopedMmap {
   int fd_ = -1;
 };
 
-bool try_compute_tensor_nbytes(const View* tensor_view, int64_t* nbytes) {
-  if (tensor_view == nullptr || nbytes == nullptr) {
-    return false;
-  }
-
-  if (tensor_view->stop < tensor_view->start) {
-    return false;
-  }
-  const size_t byte_size = tensor_view->stop - tensor_view->start;
-  if (byte_size > static_cast<size_t>(std::numeric_limits<int64_t>::max())) {
-    return false;
-  }
-  *nbytes = static_cast<int64_t>(byte_size);
-  return true;
-}
-
 bool log_safetensors_error(::Status status,
                            const char* op,
                            const std::string& weights_file,
@@ -196,45 +148,24 @@ bool log_safetensors_error(::Status status,
   return false;
 }
 
-void check_safetensors_cleanup(::Status status,
-                               const char* op,
-                               const std::string& weights_file,
-                               const char* tensor_name = nullptr) {
-  if (tensor_name == nullptr) {
-    CHECK(status == ::Status::Ok)
-        << op << " cleanup failed for " << weights_file
-        << ", status=" << static_cast<int>(status);
-  } else {
-    CHECK(status == ::Status::Ok)
-        << op << " cleanup failed for " << weights_file
-        << ", tensor_name=" << tensor_name
-        << ", status=" << static_cast<int>(status);
-  }
-}
-
 }  // namespace
 
-HFModelLoader::HFModelLoader(std::string model_weights_path)
-    : HFModelLoader(std::move(model_weights_path),
-                    ModelConfig::get_instance().backend()) {}
-
 HFModelLoader::HFModelLoader(std::string model_weights_path,
-                             const std::string& backend)
+                             const std::string& backend,
+                             const ModelArgsAdapter& transform_model_args)
     : model_weights_path_(std::move(model_weights_path)) {
-  CHECK(load_args(model_weights_path_, backend))
-      << "Failed to load model args from " << model_weights_path_;
-  // try to load safetensors first
   for (const auto& entry :
        std::filesystem::directory_iterator(model_weights_path_)) {
-    // load bin or safe tensors
     if (entry.path().extension() == ".safetensors") {
       model_weights_files_.push_back(entry.path().string());
     }
   }
   CHECK(!model_weights_files_.empty())
       << "Failed to find model weights files in " << model_weights_path_;
-  // sort the model weights files by name
   std::sort(model_weights_files_.begin(), model_weights_files_.end());
+
+  CHECK(load_args(backend, transform_model_args))
+      << "Failed to load model args from " << model_weights_path_;
 
   threadpool_ = std::make_unique<ThreadPool>(
       /*num_threads=*/32,
@@ -249,17 +180,15 @@ std::unique_ptr<Tokenizer> HFModelLoader::tokenizer() const {
 
 std::vector<std::unique_ptr<StateDict>>& HFModelLoader::get_state_dicts() {
   if (state_dicts_.empty()) {
-    // load state dict
-    state_dicts_.reserve(model_weights_files_.size());
-    auto file_cnt = model_weights_files_.size();
+    const size_t file_cnt = model_weights_files_.size();
     BlockingCounter counter(file_cnt);
-    state_dicts_.resize(model_weights_files_.size());
-    for (int file_id = 0; file_id < file_cnt; file_id++) {
-      threadpool_->schedule([this, file_id, &counter]() mutable {
+    state_dicts_.resize(file_cnt);
+    for (size_t file_id = 0; file_id < file_cnt; ++file_id) {
+      threadpool_->schedule([this, file_id, &counter]() {
         LOG(INFO) << "Loading model weights from "
                   << model_weights_files_[file_id];
-        state_dicts_[file_id] = std::move(
-            StateDictFromSafeTensor::load(model_weights_files_[file_id]));
+        state_dicts_[file_id] =
+            StateDictFromSafeTensor::load(model_weights_files_[file_id]);
         counter.decrement_count();
       });
     }
@@ -371,13 +300,7 @@ int64_t HFModelLoader::get_max_decoder_layer_weight_size() const {
             weights_file)) {
       return kInvalidLayerSize;
     }
-    xllm::ScopeGuard handle_guard([&] {
-      if (handle != nullptr) {
-        check_safetensors_cleanup(
-            safetensors_destroy(handle), "safetensors_destroy", weights_file);
-        handle = nullptr;
-      }
-    });
+    xllm::ScopeGuard handle_guard([&] { safetensors_destroy(handle); });
 
     const char* const* tensor_names = nullptr;
     size_t num_tensors = 0;
@@ -387,23 +310,13 @@ int64_t HFModelLoader::get_max_decoder_layer_weight_size() const {
             weights_file)) {
       return kInvalidLayerSize;
     }
-    xllm::ScopeGuard names_guard([&] {
-      if (tensor_names != nullptr) {
-        check_safetensors_cleanup(
-            safetensors_free_names(tensor_names, num_tensors),
-            "safetensors_free_names",
-            weights_file);
-        tensor_names = nullptr;
-        num_tensors = 0;
-      }
-    });
+    xllm::ScopeGuard names_guard(
+        [&] { safetensors_free_names(tensor_names, num_tensors); });
 
     for (size_t i = 0; i < num_tensors; ++i) {
       const char* tensor_name_cstr = tensor_names[i];
-      const std::string tensor_name(tensor_name_cstr);
-      int64_t layer_id = -1;
-      if (!try_parse_layer_id(tensor_name, &layer_id) || layer_id < 0 ||
-          layer_id >= args_.n_layers()) {
+      const auto layer_id = parse_layer_id(tensor_name_cstr);
+      if (!layer_id || *layer_id >= layer_sizes.size()) {
         continue;
       }
 
@@ -415,30 +328,18 @@ int64_t HFModelLoader::get_max_decoder_layer_weight_size() const {
               tensor_name_cstr)) {
         return kInvalidLayerSize;
       }
-      xllm::ScopeGuard tensor_guard([&] {
-        if (tensor_view != nullptr) {
-          check_safetensors_cleanup(safetensors_free_tensor(tensor_view),
-                                    "safetensors_free_tensor",
-                                    weights_file,
-                                    tensor_name_cstr);
-          tensor_view = nullptr;
-        }
-      });
+      xllm::ScopeGuard tensor_guard(
+          [&] { safetensors_free_tensor(tensor_view); });
 
-      int64_t tensor_nbytes = 0;
-      if (!try_compute_tensor_nbytes(tensor_view, &tensor_nbytes)) {
-        LOG(ERROR) << "Failed to compute tensor bytes for tensor_name="
-                   << tensor_name << " in " << weights_file;
-        return kInvalidLayerSize;
-      }
-
-      if (layer_sizes[static_cast<size_t>(layer_id)] >
-          std::numeric_limits<int64_t>::max() - tensor_nbytes) {
+      const auto tensor_nbytes =
+          static_cast<int64_t>(tensor_view->stop - tensor_view->start);
+      auto& layer_size = layer_sizes[*layer_id];
+      if (layer_size > std::numeric_limits<int64_t>::max() - tensor_nbytes) {
         LOG(ERROR) << "Decoder layer size overflow while accumulating layer "
-                   << layer_id;
+                   << *layer_id;
         return kInvalidLayerSize;
       }
-      layer_sizes[static_cast<size_t>(layer_id)] += tensor_nbytes;
+      layer_size += tensor_nbytes;
     }
   }
 
@@ -468,70 +369,50 @@ int64_t HFModelLoader::get_max_decoder_layer_weight_size() const {
   return max_layer_size;
 }
 
-bool HFModelLoader::load_args(const std::string& model_weights_path,
-                              const std::string& backend) {
-  if (!load_hf_model_args(model_weights_path, backend, &args_)) {
-    LOG(ERROR) << "Failed to load model args from " << model_weights_path;
+bool HFModelLoader::load_args(const std::string& backend,
+                              const ModelArgsAdapter& transform_model_args) {
+  JsonReader checkpoint_config;
+  if (!load_hf_model_args(
+          model_weights_path_, backend, &args_, &checkpoint_config)) {
     return false;
   }
 
 #if defined(USE_CUDA)
-  if (ModelConfig::is_python_model_impl(
-          ModelConfig::get_instance().model_impl())) {
+  if (!transform_model_args && ModelConfig::is_python_model_impl(
+                                   ModelConfig::get_instance().model_impl())) {
     configure_flashinfer_kv_cache_layout(args_);
   }
 #endif
 
-  if (!load_quant_args(model_weights_path)) {
-    LOG(ERROR) << "Failed to load quant args from " << model_weights_path;
+  if (!load_quant_args(checkpoint_config)) {
+    LOG(ERROR) << "Failed to load quant args from " << model_weights_path_;
     return false;
   }
 
-  if (!load_tokenizer_args(model_weights_path)) {
-    LOG(ERROR) << "Failed to load tokenizer args from " << model_weights_path;
+  if (!load_tokenizer_args()) {
+    LOG(ERROR) << "Failed to load tokenizer args from " << model_weights_path_;
     return false;
   }
 
-  if (!load_hf_image_preprocessor_args(model_weights_path, args_)) {
-    LOG(ERROR) << "Failed to load image preprocess args from "
-               << model_weights_path;
+  if (!load_hf_preprocessor_args(model_weights_path_, args_)) {
+    LOG(ERROR) << "Failed to load preprocess args from " << model_weights_path_;
     return false;
   }
 
-  if (!load_hf_video_preprocessor_args(model_weights_path, args_)) {
-    LOG(ERROR) << "Failed to load video preprocess args from "
-               << model_weights_path;
-    return false;
-  }
-
-  if (!load_hf_audio_preprocessor_args(model_weights_path, args_)) {
-    LOG(ERROR) << "Failed to load audio preprocess args from "
-               << model_weights_path;
-    return false;
-  }
-
-  // Some hacky logics to support loading of old models
-  // always use float16 for quantization
-  // TODO: support quantization for other data types
   if (!quant_args_.quant_method().empty() && args_.dtype() != "bfloat16") {
     LOG(WARNING) << "Overwriting dtype from " << args_.dtype()
-                 << " to float16 for quantization";
+                 << " to bfloat16 for quantization";
     args_.dtype() = "bfloat16";
+  }
+
+  if (transform_model_args) {
+    transform_model_args(args_, checkpoint_config);
   }
 
   return true;
 }
 
-bool HFModelLoader::load_quant_args(const std::string& model_weights_path) {
-  JsonReader reader;
-  const std::string args_file_path = model_weights_path + "/config.json";
-  if (!reader.parse(args_file_path)) {
-    LOG(ERROR) << "Failed to parse model args file: " << args_file_path;
-    return false;
-  }
-
-  normalize_config_torch_dtype(reader);
-
+bool HFModelLoader::load_quant_args(const JsonReader& reader) {
   if (!load_quant_cfg(reader, quant_args_)) {
     return false;
   }
@@ -553,11 +434,6 @@ bool HFModelLoader::load_quant_args(const std::string& model_weights_path) {
   }
   bool model_is_w4a8_dynamic =
       boost::iequals(quant_args_.quantize_type(), "w4a8_dynamic");
-  if (boost::iequals(quant_args_.quantize_type(), "w4a8_dynamic")) {
-    quant_args_.bits() = 8;
-    quant_args_.moe_weight_bits() = 4;
-    quant_args_.activation_dynamic() = true;
-  }
 
   bool explicit_quant_group_size =
       reader.contains("quantization_config.group_size");
@@ -567,11 +443,10 @@ bool HFModelLoader::load_quant_args(const std::string& model_weights_path) {
   // "layers.0.attn.wq_a.weight": "W8A8_DYNAMIC".
   JsonReader quant_desc_reader;
   const std::string quant_desc_file_path =
-      model_weights_path + "/quant_model_description.json";
+      model_weights_path_ + "/quant_model_description.json";
   if (quant_desc_reader.parse(quant_desc_file_path)) {
     std::unordered_map<std::string, std::string> quant_descs;
-    const auto quant_desc_data = quant_desc_reader.data();
-    bool desc_model_quant_is_w4a8_dynamic = false;
+    const auto& quant_desc_data = quant_desc_reader.mutable_data();
     bool desc_has_w4a8 = false;
     bool desc_has_w8a8 = false;
     bool desc_has_w4a8_dynamic = false;
@@ -591,25 +466,24 @@ bool HFModelLoader::load_quant_args(const std::string& model_weights_path) {
         if (it.key().find('.') == std::string::npos) {
           continue;
         }
-        const std::string quant_type = it.value().get<std::string>();
-        std::string quant_type_lower = quant_type;
-        boost::algorithm::to_lower(quant_type_lower);
-        if (boost::algorithm::starts_with(quant_type_lower, "w4a8")) {
+        const auto& quant_type = it.value().get_ref<const std::string&>();
+        if (boost::istarts_with(quant_type, /*Input2=*/"w4a8")) {
           desc_has_w4a8 = true;
-        } else if (boost::algorithm::starts_with(quant_type_lower, "w8a8")) {
+          desc_has_w4a8_dynamic =
+              desc_has_w4a8_dynamic ||
+              boost::iequals(quant_type, /*Input2=*/"w4a8_dynamic");
+        } else if (boost::istarts_with(quant_type, /*Input2=*/"w8a8")) {
           desc_has_w8a8 = true;
-        }
-        if (boost::iequals(quant_type, "w4a8_dynamic")) {
-          desc_has_w4a8_dynamic = true;
-        } else if (boost::iequals(quant_type, "w8a8_dynamic")) {
-          desc_has_w8a8_dynamic = true;
+          desc_has_w8a8_dynamic =
+              desc_has_w8a8_dynamic ||
+              boost::iequals(quant_type, /*Input2=*/"w8a8_dynamic");
         }
         quant_descs.emplace(it.key(), quant_type);
-        std::string mapped_key = it.key();
-        const std::string packed_weight = "weight_packed";
-        if (const auto pos = mapped_key.find(packed_weight);
+        constexpr std::string_view kPackedWeight = "weight_packed";
+        if (const size_t pos = it.key().find(kPackedWeight);
             pos != std::string::npos) {
-          mapped_key.replace(pos, packed_weight.size(), "weight");
+          std::string mapped_key = it.key();
+          mapped_key.replace(pos, kPackedWeight.size(), /*str=*/"weight");
           quant_descs.emplace(std::move(mapped_key), quant_type);
         }
       }
@@ -627,11 +501,12 @@ bool HFModelLoader::load_quant_args(const std::string& model_weights_path) {
                       ? "<empty>"
                       : quant_args_.quant_method());
 
-    const std::string desc_inferred_quantize_type =
-        infer_quantize_type_from_desc(desc_has_w4a8_dynamic,
-                                      desc_has_w8a8_dynamic);
-    if (!has_config_quantize && !desc_inferred_quantize_type.empty()) {
-      quant_args_.quantize_type() = desc_inferred_quantize_type;
+    if (!has_config_quantize) {
+      if (desc_has_w4a8_dynamic) {
+        quant_args_.quantize_type() = "w4a8_dynamic";
+      } else if (desc_has_w8a8_dynamic) {
+        quant_args_.quantize_type() = "w8a8_dynamic";
+      }
     }
     if (quant_args_.quantize_type().empty()) {
       if (auto v = quant_desc_reader.value<std::string>("model_quant_type")) {
@@ -642,49 +517,42 @@ bool HFModelLoader::load_quant_args(const std::string& model_weights_path) {
                   << quant_args_.quantize_type();
       }
     }
-    desc_model_quant_is_w4a8_dynamic =
-        boost::iequals(quant_args_.quantize_type(), "w4a8_dynamic") ||
-        desc_has_w4a8_dynamic;
     model_is_w4a8_dynamic =
-        model_is_w4a8_dynamic || desc_model_quant_is_w4a8_dynamic;
-    if (desc_model_quant_is_w4a8_dynamic) {
-      if (quant_args_.quantize_type().empty()) {
-        quant_args_.quantize_type() = "w4a8_dynamic";
-      }
-      quant_args_.bits() = 8;
-      quant_args_.moe_weight_bits() = 4;
-      quant_args_.activation_dynamic() = true;
+        model_is_w4a8_dynamic || desc_has_w4a8_dynamic ||
+        boost::iequals(quant_args_.quantize_type(), /*Input2=*/"w4a8_dynamic");
+    if (desc_has_w4a8_dynamic && quant_args_.quantize_type().empty()) {
+      quant_args_.quantize_type() = "w4a8_dynamic";
     }
     if (auto v = quant_desc_reader.value<int64_t>("group_size")) {
       quant_args_.group_size() = v.value();
-      explicit_quant_group_size = true;
-    } else if (desc_model_quant_is_w4a8_dynamic && !explicit_quant_group_size) {
-      // Match vllm-ascend W4A8_DYNAMIC's default. A config value of 0 is still
-      // respected as the per-channel mode.
-      quant_args_.group_size() = 256;
       explicit_quant_group_size = true;
     }
     if (auto v = quant_desc_reader.value<std::string>("version")) {
       quant_args_.quant_version() = v.value();
     }
   }
-  if (model_is_w4a8_dynamic && !explicit_quant_group_size) {
-    quant_args_.group_size() = 256;
-  }
-  if (model_is_w4a8_dynamic && quant_args_.quant_version() != "1.0.0") {
-    LOG(ERROR) << "W4A8_DYNAMIC only supports quant_version 1.0.0, got "
-               << (quant_args_.quant_version().empty()
-                       ? "<empty>"
-                       : quant_args_.quant_version())
-               << ". Please provide quant_model_description.json version "
-                  "\"1.0.0\".";
-    return false;
+  if (model_is_w4a8_dynamic) {
+    quant_args_.bits() = 8;
+    quant_args_.moe_weight_bits() = 4;
+    quant_args_.activation_dynamic() = true;
+    if (!explicit_quant_group_size) {
+      quant_args_.group_size() = 256;
+    }
+    if (quant_args_.quant_version() != "1.0.0") {
+      LOG(ERROR) << "W4A8_DYNAMIC only supports quant_version 1.0.0, got "
+                 << (quant_args_.quant_version().empty()
+                         ? "<empty>"
+                         : quant_args_.quant_version())
+                 << ". Please provide quant_model_description.json version "
+                    "\"1.0.0\".";
+      return false;
+    }
   }
 
   // awq quantization args
   JsonReader awq_reader;
   const std::string quant_args_file_path =
-      model_weights_path + "/quant_config.json";
+      model_weights_path_ + "/quant_config.json";
   if (awq_reader.parse(quant_args_file_path)) {
     // hardcode the quant_method to awq if not exists
     quant_args_.quant_method() =
@@ -700,7 +568,7 @@ bool HFModelLoader::load_quant_args(const std::string& model_weights_path) {
 
   // gptq quantization args
   const std::string gptq_args_file_path =
-      model_weights_path + "/quantize_config.json";
+      model_weights_path_ + "/quantize_config.json";
   JsonReader gptq_reader;
   if (gptq_reader.parse(gptq_args_file_path)) {
     // hardcode the quant_method to gptq if not exists
@@ -746,7 +614,7 @@ std::optional<std::string> load_chat_template_file(const std::string& dir) {
 }
 }  // namespace
 
-bool HFModelLoader::load_tokenizer_args(const std::string& model_weights_path) {
+bool HFModelLoader::load_tokenizer_args() {
   // tokenizer args from tokenizer_config.json
   JsonReader tokenizer_reader;
   const std::string tokenizer_args_file_path =
@@ -754,7 +622,7 @@ bool HFModelLoader::load_tokenizer_args(const std::string& model_weights_path) {
 
   // check if tokenizer.json exists, if exists, set the tokenizer type to fast
   const std::string tokenizer_json_path =
-      model_weights_path + "/tokenizer.json";
+      model_weights_path_ + "/tokenizer.json";
   if (std::filesystem::exists(tokenizer_json_path)) {
     tokenizer_args_.tokenizer_type() = "fast";
     tokenizer_args_.vocab_file() = tokenizer_json_path;
@@ -798,12 +666,11 @@ bool HFModelLoader::load_tokenizer_args(const std::string& model_weights_path) {
 
   auto tokenizer_args_loader =
       ModelRegistry::get_tokenizer_args_loader(args_.model_type());
-  if (tokenizer_args_loader != nullptr) {
-    if (!tokenizer_args_loader(tokenizer_reader, &tokenizer_args_)) {
-      LOG(ERROR) << "Failed to load tokenizer args from "
-                 << tokenizer_args_file_path;
-      return false;
-    }
+  if (tokenizer_args_loader &&
+      !tokenizer_args_loader(tokenizer_reader, &tokenizer_args_)) {
+    LOG(ERROR) << "Failed to load tokenizer args from "
+               << tokenizer_args_file_path;
+    return false;
   }
 
   return true;

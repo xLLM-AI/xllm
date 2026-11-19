@@ -46,24 +46,8 @@ uint32_t align_tokens(uint32_t tokens, uint32_t align) {
   return rem == 0 ? tokens : tokens + align - rem;
 }
 
-bool has_zero_tokens(const std::vector<int32_t>& dp_token_nums) {
-  return std::any_of(dp_token_nums.begin(),
-                     dp_token_nums.end(),
-                     [](int32_t token_num) { return token_num == 0; });
-}
-
-bool dp_tokens_equal(const std::vector<int32_t>& dp_token_nums) {
-  return dp_token_nums.empty() ||
-         std::all_of(
-             dp_token_nums.begin(),
-             dp_token_nums.end(),
-             [first_token_num = dp_token_nums.front()](int32_t token_num) {
-               return token_num == first_token_num;
-             });
-}
-
 bool allows_graph_mode(const xllm::runtime::Options& options,
-                       const xllm::MtpModelCapabilities& capabilities,
+                       xllm::mlu::GraphContextPolicy context_policy,
                        const xllm::ModelParamsView& params) {
   if (!params.meta.batch_forward_type.is_decode()) {
     return false;
@@ -74,7 +58,7 @@ bool allows_graph_mode(const xllm::runtime::Options& options,
   if (options.enable_speculative_decode() &&
       xllm::SpeculativeConfig::is_mtp_algorithm(
           options.speculative_algorithm()) &&
-      capabilities.supports_grouped_graph) {
+      context_policy != xllm::mlu::GraphContextPolicy::MAX_CONTEXT) {
     return params.meta.q_max_seq_len > 1;
   }
   return params.meta.q_max_seq_len <= 1;
@@ -108,11 +92,12 @@ uint32_t get_graph_dp_tokens(int64_t actual_tokens,
 
 bool supports_ordinary_graph(const xllm::runtime::Options& options,
                              const xllm::ModelParamsView& params) {
+  const auto& token_nums = params.parallel.dp_global_token_nums;
   if (options.is_draft_engine() ||
-      has_zero_tokens(params.parallel.dp_global_token_nums)) {
+      std::find(token_nums.begin(), token_nums.end(), /*value=*/0) !=
+          token_nums.end()) {
     return false;
   }
-  const auto& token_nums = params.parallel.dp_global_token_nums;
   const auto& decode_flags = params.parallel.dp_is_decode;
   if (options.dp_size() > 1 &&
       token_nums.size() != static_cast<std::size_t>(options.dp_size())) {
@@ -132,18 +117,20 @@ bool supports_grouped_graph(const xllm::runtime::Options& options,
       params.meta.num_sequences <= 0 || params.prefill_without_cache) {
     return false;
   }
-  if (!dp_tokens_equal(params.parallel.dp_global_token_nums) ||
-      has_zero_tokens(params.parallel.dp_global_token_nums)) {
+  const auto& token_nums = params.parallel.dp_global_token_nums;
+  if (!token_nums.empty() &&
+      (token_nums.front() == 0 ||
+       std::adjacent_find(token_nums.begin(),
+                          token_nums.end(),
+                          std::not_equal_to<int32_t>()) != token_nums.end())) {
     return false;
   }
+  const auto& decode_flags = params.parallel.dp_is_decode;
   if (options.dp_size() > 1 &&
-      (params.parallel.dp_global_token_nums.size() !=
-           static_cast<std::size_t>(options.dp_size()) ||
-       params.parallel.dp_is_decode.size() !=
-           params.parallel.dp_global_token_nums.size() ||
-       std::find(params.parallel.dp_is_decode.begin(),
-                 params.parallel.dp_is_decode.end(),
-                 0) != params.parallel.dp_is_decode.end())) {
+      (token_nums.size() != static_cast<std::size_t>(options.dp_size()) ||
+       decode_flags.size() != token_nums.size() ||
+       std::find(decode_flags.begin(), decode_flags.end(), /*value=*/0) !=
+           decode_flags.end())) {
     return false;
   }
   return params.attention.device.block_tables.defined() &&
@@ -286,7 +273,7 @@ std::size_t GraphKeyHash::operator()(const GraphKey& key) const {
 }
 
 int64_t get_graph_token_capacity(const runtime::Options& options,
-                                 const MtpModelCapabilities& capabilities) {
+                                 GraphContextPolicy context_policy) {
   int64_t width =
       options.is_draft_engine() ? 1 : options.num_speculative_tokens() + 1;
   const int64_t max_requests =
@@ -296,7 +283,7 @@ int64_t get_graph_token_capacity(const runtime::Options& options,
   const uint32_t tp_size = get_tp_size(options);
   capacity = align_tokens(
       static_cast<uint32_t>(std::max<int64_t>(capacity, tp_size)), tp_size);
-  if (!capabilities.supports_grouped_graph) {
+  if (context_policy == GraphContextPolicy::MAX_CONTEXT) {
     return capacity;
   }
   width = options.num_speculative_tokens() + 1;
@@ -315,17 +302,23 @@ int64_t get_graph_token_capacity(const runtime::Options& options,
 }
 
 MluGraphPlanner::MluGraphPlanner(GraphPlannerConfig config)
-    : config_(std::move(config)) {}
+    : config_(std::move(config)),
+      max_tokens_(std::min<int64_t>(
+          std::max<int64_t>(config_.options.max_tokens_for_graph_mode(),
+                            config_.options.max_seqs_per_batch()),
+          get_graph_token_capacity(config_.options, config_.context_policy_))) {
+}
 
 GraphDecision MluGraphPlanner::plan(int64_t tokens,
                                     const ModelParamsView& params) const {
   const runtime::Options& options = config_.options;
-  if (!allows_graph_mode(options, config_.capabilities, params)) {
+  if (!allows_graph_mode(options, config_.context_policy_, params)) {
     return EagerReason::NON_DECODE;
   }
-  const bool grouped = config_.capabilities.supports_grouped_graph &&
-                       (config_.state_required || options.is_draft_engine() ||
-                        params.meta.q_max_seq_len > 1);
+  const bool grouped =
+      config_.context_policy_ != GraphContextPolicy::MAX_CONTEXT &&
+      (config_.state_required || options.is_draft_engine() ||
+       params.meta.q_max_seq_len > 1);
   if (params.mtp_topk_state != nullptr ||
       (grouped ? !supports_grouped_graph(options, params)
                : !supports_ordinary_graph(options, params))) {
@@ -336,11 +329,10 @@ GraphDecision MluGraphPlanner::plan(int64_t tokens,
   if (!layout) {
     return EagerReason::INVALID_LAYOUT;
   }
-  if (layout->padded_num_tokens > config_.max_tokens) {
+  if (layout->padded_num_tokens > max_tokens_) {
     return EagerReason::TOKEN_LIMIT;
   }
-  if (config_.capabilities.graph_context_policy ==
-      GraphContextPolicy::QWEN_FULL_ATTENTION) {
+  if (config_.context_policy_ == GraphContextPolicy::QWEN_FULL_ATTENTION) {
     layout->cache_pad_slot = xllm::kPadSlotId;
   }
   const int64_t capacity = params.attention.device.block_tables.defined()
@@ -362,7 +354,7 @@ GraphDecision MluGraphPlanner::plan(int64_t tokens,
   }
   const int64_t main_columns =
       capacity > 0 ? get_block_capacity(capacity, options.block_size()) +
-                         (config_.capabilities.graph_context_policy ==
+                         (config_.context_policy_ ==
                                   GraphContextPolicy::QWEN_FULL_ATTENTION
                               ? 1
                               : 0)

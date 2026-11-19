@@ -1149,52 +1149,6 @@ TEST(PropertyReflectTest,
 }
 
 TEST(PropertyReflectTest,
-     SharesConfidenceHeadStorageAndKeepsFlatReflectionKeys) {
-  static_assert(std::is_same_v<decltype(std::declval<const ModelArgs&>()
-                                            .enable_confidence_head()),
-                               const bool&>);
-  static_assert(std::is_same_v<
-                decltype(std::declval<ModelArgs&>().enable_confidence_head()),
-                bool&>);
-  static_assert(std::is_same_v<
-                decltype(std::declval<ModelArgs&&>().enable_confidence_head()),
-                bool&&>);
-  static_assert(
-      noexcept(std::declval<const ModelArgs&>().enable_confidence_head()));
-  static_assert(noexcept(std::declval<ModelArgs&>().enable_confidence_head()));
-  static_assert(noexcept(std::declval<ModelArgs&&>().enable_confidence_head()));
-
-  ModelArgs args{};
-  args.confidence_head_args()
-      .enable_confidence_head(/*value=*/true)
-      .confidence_head_with_markov(/*value=*/false);
-  EXPECT_TRUE(args.enable_confidence_head());
-  EXPECT_FALSE(args.confidence_head_with_markov());
-  EXPECT_EQ(&args.enable_confidence_head(),
-            &args.confidence_head_args().enable_confidence_head());
-  EXPECT_EQ(&args.confidence_head_with_markov(),
-            &args.confidence_head_args().confidence_head_with_markov());
-
-  ModelArgs& chained = args.enable_confidence_head(/*value=*/false)
-                           .confidence_head_with_markov(/*value=*/true);
-  EXPECT_EQ(&chained, &args);
-  EXPECT_FALSE(args.confidence_head_args().enable_confidence_head());
-  EXPECT_TRUE(args.confidence_head_args().confidence_head_with_markov());
-
-  RecordingPropertyVisitor visitor;
-  visit_properties(args, visitor);
-  EXPECT_FALSE(visitor.bool_values_.at("enable_confidence_head"));
-  EXPECT_TRUE(visitor.bool_values_.at("confidence_head_with_markov"));
-  for (const std::string name :
-       {"enable_confidence_head", "confidence_head_with_markov"}) {
-    EXPECT_EQ(visitor.visit_counts_.at(name), 1) << name;
-    EXPECT_EQ(visitor.visit_counts_.count("confidence_head_args." + name), 0)
-        << name;
-  }
-  EXPECT_EQ(visitor.visit_counts_.count("confidence_head_args"), 0);
-}
-
-TEST(PropertyReflectTest,
      SharesImagePreprocessStorageAndPreservesFlatReflectionKeys) {
   ModelArgs args{};
   args.image_preprocess_args().mm_image_do_center_crop() = true;

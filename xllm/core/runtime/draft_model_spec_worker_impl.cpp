@@ -35,6 +35,7 @@ limitations under the License.
 #include "core/framework/multimodal/content_hash.h"
 #include "core/framework/parallel_state/process_group.h"
 #include "core/framework/sampling/sampling_params.h"
+#include "core/framework/speculative/draft_config.h"
 #include "core/framework/speculative/embedding_cache.h"
 #include "core/kv_cache/layout/kv_cache_capacity.h"
 #include "core/kv_cache/layout/kv_cache_estimation.h"
@@ -65,29 +66,6 @@ ParallelArgs configure_draft_parallel_args(ParallelArgs parallel_args) {
         std::vector<uint32_t>{static_cast<uint32_t>(parallel_args.rank())};
   }
   return parallel_args;
-}
-
-template <typename TargetInput>
-ModelContext DraftModelSpecWorkerImpl<TargetInput>::load_model_config(
-    ModelLoader& loader) {
-  const auto& draft_options = draft_impl_->options();
-  if (!draft_options.model_path().empty() &&
-      draft_options.model_path() != loader.model_weights_path()) {
-    loader.set_reference_model_weights_path(draft_options.model_path());
-  }
-
-  ModelArgs args = loader.model_args();
-  apply_draft_model_overrides(args);
-  if (args.draft_vocab_size() == 0) {
-    args.draft_vocab_size(args.vocab_size());
-  }
-  const int32_t num_speculative_tokens =
-      SpeculativeConfig::is_block_diffusion_algorithm(
-          draft_options.speculative_algorithm())
-          ? draft_options.num_speculative_tokens()
-          : 0;
-  return draft_impl_->load_model_config(
-      std::move(args), loader.quant_args(), num_speculative_tokens, nullptr);
 }
 
 template <typename TargetInput>
@@ -304,11 +282,17 @@ bool DraftModelSpecWorkerImpl<TargetInput>::init_model(
         model_weights_path, random_seed, master_status);
   } else {
     CHECK_EQ(draft_impl_->get_status(), WorkerImpl::Status::UNINITIALIZED);
-    auto loader = ModelLoader::create(model_weights_path);
-    auto context = load_model_config(*loader);
+    const auto& options = draft_impl_->options();
+    auto loader = ModelLoader::create(
+        model_weights_path,
+        options.backend(),
+        build_draft_model_args_adapter(options.speculative_algorithm(),
+                                       options.model_impl()));
+    auto context = draft_impl_->load_model_config(
+        loader->model_args(), loader->quant_args(), /*tokenizer=*/nullptr);
     result = draft_impl_->WorkerImpl::init_model(std::move(loader),
                                                  std::move(context),
-                                                 nullptr,
+                                                 /*tokenizer=*/nullptr,
                                                  random_seed,
                                                  master_status);
   }
@@ -321,13 +305,17 @@ bool DraftModelSpecWorkerImpl<TargetInput>::init_model(
   if (result && draft_impl_->get_status() == WorkerImpl::Status::LOADED) {
     auto& draft_model = *draft_impl_->get_causal_lm();
     auto& target_model = *impl_->get_causal_lm();
+    const auto draft_vocab_size =
+        draft_impl_->context_.get_model_args().draft_vocab_size();
+    const auto target_vocab_size =
+        impl_->context_.get_model_args().vocab_size();
+    CHECK(draft_vocab_size == target_vocab_size ||
+          draft_model.has_own_lm_head())
+        << "A reduced-vocabulary draft must provide its own lm_head.";
     draft_vocab_ = DraftVocabMapping(
-        draft_model.d2t(),
-        draft_impl_->context_.get_model_args().draft_vocab_size(),
-        impl_->context_.get_model_args().vocab_size(),
-        device_);
-    draft_model.share_lm_head(target_model);
-    draft_model.share_embed_tokens(target_model);
+        draft_model.d2t(), draft_vocab_size, target_vocab_size, device_);
+    draft_model.rotate_context_projection(target_model);
+    draft_model.share_target_embed_and_head(target_model);
   }
   return result;
 }

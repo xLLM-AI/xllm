@@ -18,10 +18,12 @@ limitations under the License.
 
 #include <torch/types.h>
 
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "core/framework/model/model_args.h"
+#include "core/framework/model_loader/hf_model_args.h"
 #include "core/framework/quantization/quant_args.h"
 #include "core/framework/state_dict/state_dict.h"
 #include "core/framework/tokenizer/tokenizer.h"
@@ -31,8 +33,6 @@ namespace xllm {
 
 class ModelLoader {
  public:
-  enum ModelType : uint8_t { HF_MODEL_TYPE = 0, INVALID = 1 };
-
   virtual ~ModelLoader() = default;
 
   virtual const ModelArgs& model_args() const { return args_; }
@@ -44,13 +44,6 @@ class ModelLoader {
   virtual std::vector<std::unique_ptr<StateDict>>& get_state_dicts() = 0;
   virtual std::string model_weights_path() const = 0;
   virtual int64_t get_total_weight_size() const { return 0; }
-
-  void set_reference_model_weights_path(const std::string& path) {
-    reference_model_weights_path_ = path;
-  }
-  const std::string& reference_model_weights_path() const {
-    return reference_model_weights_path_;
-  }
 
   // Returns the total byte size of non-decoder-layer weights
   // (embed_tokens, norm, lm_head). Used by rolling load to size VirtualMemory
@@ -68,15 +61,12 @@ class ModelLoader {
   QuantArgs quant_args_;
   // tokenizer args
   TokenizerArgs tokenizer_args_;
-  std::string reference_model_weights_path_;
 
  public:
-  // create a model loader from the given path
   static std::unique_ptr<ModelLoader> create(
-      const std::string& model_weights_path);
-
-  static std::unique_ptr<ModelLoader> create(std::string model_weights_path,
-                                             const std::string& backend);
+      std::string model_weights_path,
+      const std::string& backend,
+      const ModelArgsAdapter& transform_model_args = {});
 };
 
 }  // namespace xllm

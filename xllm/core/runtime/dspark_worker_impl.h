@@ -27,7 +27,6 @@ class DSparkWorkerImpl final : public DFlashWorkerImpl {
   using DFlashWorkerImpl::DFlashWorkerImpl;
 
  protected:
-  void apply_draft_model_overrides(ModelArgs& args) override;
   std::pair<torch::Tensor, torch::Tensor> run_decode_draft(
       const LlmForwardInput& input,
       LlmForwardInput& validate_input,

@@ -526,7 +526,8 @@ class DeepseekV4ModelImpl
             context.get_model_args()),
         parallel_args_(context.get_parallel_args()),
         flash_comm1_options_(context.get_flash_comm1_options()),
-        num_speculative_tokens_(context.num_speculative_tokens()),
+        capture_pre_hc_head_(!context.is_draft_engine() &&
+                             context.num_speculative_tokens() > 0),
         aux_capture_(context.get_model_args(),
                      context.get_tensor_options(),
                      context.batch_limits().max_tokens_per_batch) {
@@ -1026,7 +1027,7 @@ class DeepseekV4ModelImpl
       }
     }
     torch::Tensor pre_hc_head_hidden_states;
-    if (!aux_capture_.enabled() && num_speculative_tokens_ > 0) {
+    if (!aux_capture_.enabled() && capture_pre_hc_head_) {
       pre_hc_head_hidden_states = h;
     }
     h = hc_head(h);
@@ -1479,7 +1480,7 @@ class DeepseekV4ModelImpl
   ParallelArgs parallel_args_;
   FlashComm1Options flash_comm1_options_;
 
-  const int32_t num_speculative_tokens_;
+  const bool capture_pre_hc_head_;
   AuxHiddenCapture aux_capture_;
 
   // DSA cache group info: built once at model init from compress_ratios
@@ -1641,10 +1642,6 @@ inline void load_deepseek_v4_model_args(const JsonReader& json,
   // DSpark draft metadata. The 0731 checkpoint stores three draft layers
   // under mtp.0/1/2 and uses DeepSeek-specific top-level key names.
   LOAD_ARG_OR(markov_rank, "dspark_markov_rank", 0);
-  args->dspark_num_layers() = static_cast<int32_t>(
-      json.value_or<std::vector<int32_t>>("dspark_target_layer_ids",
-                                          std::vector<int32_t>{})
-          .size());
 
   // Token ids
   LOAD_ARG_OR(bos_token_id, "bos_token_id", 0);

@@ -27,9 +27,9 @@ DFlash2GroupedConvImpl::DFlash2GroupedConvImpl(
     int64_t hidden_size,
     int32_t taps,
     int32_t group_size,
-    int32_t num_speculative_tokens,
+    int32_t num_decode_tokens_per_req,
     const torch::TensorOptions& options)
-    : num_speculative_tokens_(num_speculative_tokens),
+    : num_decode_tokens_per_req_(num_decode_tokens_per_req),
       taps_(taps),
       group_size_(group_size) {
   CHECK_GT(hidden_size, 0);
@@ -85,8 +85,7 @@ torch::Tensor DFlash2GroupedConvImpl::convolve(
   CHECK_EQ(hidden_states.dim(), 2);
   const int64_t num_tokens = hidden_states.size(/*dim=*/0);
   CHECK_EQ(delta.size(/*dim=*/0), num_tokens);
-  const int32_t num_decoding_tokens = num_speculative_tokens_ + 1;
-  CHECK_EQ(num_tokens % num_decoding_tokens, 0)
+  CHECK_EQ(num_tokens % num_decode_tokens_per_req_, 0)
       << "DFlash2 convolution rows must contain complete sequence blocks.";
   torch::Tensor blocks =
       hidden_states.view({num_tokens, num_groups_, group_size_});
@@ -98,10 +97,10 @@ torch::Tensor DFlash2GroupedConvImpl::convolve(
                                           torch::TensorOptions()
                                               .dtype(torch::kLong)
                                               .device(hidden_states.device())) %
-                            num_decoding_tokens;
+                            num_decode_tokens_per_req_;
 
   const int64_t num_taps =
-      std::min<int64_t>({taps_, num_decoding_tokens, num_tokens});
+      std::min<int64_t>({taps_, num_decode_tokens_per_req_, num_tokens});
   for (int32_t tap = 1; tap < num_taps; ++tap) {
     // Aligned-slice add_ replaces the previous zeros+cat shift: the first
     // `tap` output rows would receive padding-block contributions (zero) and

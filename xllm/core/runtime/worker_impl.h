@@ -97,7 +97,6 @@ class WorkerImpl {
                   MasterStatus master_status);
   ModelContext load_model_config(ModelArgs args,
                                  const QuantArgs& quant_args,
-                                 int32_t num_speculative_tokens,
                                  Tokenizer* tokenizer);
 
   virtual void load_model(std::unique_ptr<ModelLoader> loader);
@@ -388,9 +387,6 @@ class WorkerImpl {
 
  private:
   friend class ScheduleOverlap;
-
-  std::unique_ptr<ModelLoader> create_model_loader(
-      const std::string& model_weights_path) const;
 
   bool init_model_impl(std::unique_ptr<ModelLoader> model_loader,
                        ModelContext context,

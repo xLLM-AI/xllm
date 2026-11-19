@@ -61,7 +61,7 @@ def model(monkeypatch: pytest.MonkeyPatch) -> Glm5DSparkForCausalLM:
 
     monkeypatch.setattr(kernels, "rms_norm", rms_norm)
     monkeypatch.setattr(kernels, "prepare_row_parallel_weight", lambda weight: (weight, False))
-    result = Glm5DSparkForCausalLM(_config(enable_confidence_head=True, confidence_head_with_markov=True))
+    result = Glm5DSparkForCausalLM(_config())
     torch.manual_seed(17)
     with torch.no_grad():
         result.model.context_proj.load_weight(torch.randn(8, 16), 0)

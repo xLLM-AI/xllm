@@ -158,11 +158,6 @@ void DFlashWorkerImpl::apply_target_model_overrides(ModelArgs& args) const {
       read_capture_layer_ids(options_.draft_model_path().value()));
 }
 
-void DFlashWorkerImpl::apply_draft_model_overrides(ModelArgs& args) {
-  args.layers_to_capture({});
-  args.model_type(/*model_type=*/"DFlashDraftModel");
-}
-
 DFlashWorkerImpl::~DFlashWorkerImpl() {
   // Keep launch-thread-owned context alive until queued execution completes.
   drain_pending_execution();
@@ -218,12 +213,10 @@ bool DFlashWorkerImpl::init_model(const std::string& model_weights_path,
         << ").";
     const auto& draft_options = draft_impl_->options();
     const auto& algorithm = draft_options.speculative_algorithm();
-    const auto& draft_args = draft_impl_->context_.get_model_args();
+    const auto& draft_context = draft_impl_->context_;
+    const auto& draft_args = draft_context.get_model_args();
     decode_options_ = {
-        {.query_width = SpeculativeConfig::num_decode_tokens_per_req(
-             draft_options.num_speculative_tokens(),
-             algorithm,
-             draft_options.is_draft_engine()),
+        {.query_width = draft_context.num_decode_tokens_per_req(),
          .per_request = SpeculativeConfig::chunked_block_diffusion(
                             algorithm, draft_args.model_type())
                             .value(),

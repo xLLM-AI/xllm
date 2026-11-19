@@ -35,7 +35,7 @@ from xllm.python.models.qwen3_dflash import (
 
 @dataclass
 class DFlash2Qwen3Config(DFlashQwen3Config):
-    num_speculative_tokens: int = 0
+    num_decode_tokens_per_req: int = 1
     conv_group_size: int = 0
     conv_kernel_size: int = 0
     selector_rank: int = 0
@@ -55,7 +55,7 @@ class DFlash2Qwen3Config(DFlashQwen3Config):
 
         return cls(
             **base.__dict__,
-            num_speculative_tokens=int(d.get("num_speculative_tokens", 0)),
+            num_decode_tokens_per_req=int(d.get("num_decode_tokens_per_req", 1)),
             conv_group_size=pick("conv_group_size"),
             conv_kernel_size=pick("conv_kernel_size"),
             selector_rank=pick("selector_rank"),
@@ -65,8 +65,8 @@ class DFlash2Qwen3Config(DFlashQwen3Config):
     def validate(self) -> None:
         super().validate()
         if (
-            min(
-                self.num_speculative_tokens,
+            self.num_decode_tokens_per_req <= 1
+            or min(
                 self.conv_group_size,
                 self.conv_kernel_size,
                 self.selector_rank,
@@ -152,7 +152,7 @@ class DFlash2Qwen3DecoderLayer(Qwen3DecoderLayer):
             cfg.hidden_size,
             cfg.conv_kernel_size,
             cfg.conv_group_size,
-            cfg.num_speculative_tokens,
+            cfg.num_decode_tokens_per_req,
             dtype,
             device,
         )
@@ -160,7 +160,7 @@ class DFlash2Qwen3DecoderLayer(Qwen3DecoderLayer):
             cfg.hidden_size,
             cfg.conv_kernel_size,
             cfg.conv_group_size,
-            cfg.num_speculative_tokens,
+            cfg.num_decode_tokens_per_req,
             dtype,
             device,
         )
@@ -216,15 +216,14 @@ class DFlash2Qwen3Model(DFlashQwen3Model):
             device,
         )
 
-    def load_weights(self, state_dicts: list, tp_rank: int, tp_size: int) -> ScopedWeightLoader:
-        weights = super().load_weights(state_dicts, tp_rank, tp_size)
+    def load_weights(self, weights: ScopedWeightLoader, context: ParallelLoadContext) -> None:
+        super().load_weights(weights, context)
         for name in (
             "candidate_selector.hidden_projection.weight",
             "candidate_selector.predecessor_codebook",
             "candidate_selector.successor_codebook",
         ):
             weights.load_tensor(self.get_parameter(name), name)
-        return weights
 
 
 class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):

@@ -48,9 +48,6 @@ REGISTER_MODEL_ARGS(glm5_dspark, [&] {
   SET_ARG(sliding_window, -1);
   SET_ARG(tie_word_embeddings, false);
   LOAD_ARG_OR(markov_rank, "markov_rank", 256);
-  LOAD_ARG_OR(enable_confidence_head, "enable_confidence_head", false);
-  LOAD_ARG_OR(
-      confidence_head_with_markov, "confidence_head_with_markov", false);
 });
 
 }  // namespace xllm

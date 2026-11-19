@@ -131,14 +131,8 @@ std::string get_model_backend(const std::filesystem::path& model_path) {
   return ModelRegistry::get_model_backend(get_model_type(model_path));
 }
 
-bool should_enable_mla(const std::filesystem::path& model_path,
-                       const std::optional<std::string>& backend) {
-  const std::string resolved_backend =
-      backend.has_value() ? backend.value() : get_model_backend(model_path);
-  if (resolved_backend == "dit") {
-    return false;
-  }
-  return util::is_mla_model_type(get_model_type(model_path, backend));
+bool should_enable_mla(std::string_view model_type, std::string_view backend) {
+  return backend != "dit" && is_mla_model_type(model_type);
 }
 
 }  // namespace xllm

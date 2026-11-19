@@ -19,7 +19,6 @@ limitations under the License.
 
 #include <atomic>
 #include <chrono>
-#include <filesystem>
 #include <future>
 #include <memory>
 #include <stdexcept>
@@ -140,8 +139,9 @@ VLMMaster::VLMMaster(const Options& options)
   const SchedulerConfig& scheduler_config = SchedulerConfig::get_instance();
   const bool enable_dp_fair_token_budget =
       scheduler_config.enable_dp_fair_token_budget();
-  options_.enable_mla(should_enable_mla(
-      std::filesystem::path(options_.model_path()), options_.backend()));
+  const std::string model_type =
+      get_model_type(options_.model_path(), options_.backend());
+  options_.enable_mla(should_enable_mla(model_type, options_.backend()));
 #if defined(USE_NPU)
   CHECK(!EPLBConfig::get_instance().enable_eplb())
       << "EPLB does not support VLM engines because VLMEngine has no EPLB "
@@ -155,8 +155,6 @@ VLMMaster::VLMMaster(const Options& options)
   const bool use_speculative_engine =
       draft_model_path && !draft_model_path->empty() &&
       !SpeculativeConfig::is_suffix_algorithm(options_.speculative_algorithm());
-  const std::string model_type =
-      get_model_type(options_.model_path(), options_.backend());
   options_.validate(model_type);
   const std::optional<std::string> cp_error = validate_context_parallel_config(
       options_,
