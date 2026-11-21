@@ -751,6 +751,26 @@ TEST(KVCacheStoreConfigTest, ReadsAndExportsRdmaDevices) {
             "mlx5_0,mlx5_1");
 }
 
+TEST(KVCacheStoreConfigTest, ServerAddressHonorsCliOverridesAndIsExported) {
+  google::FlagSaver flag_saver;
+  const auto json = config::parse_json_string(
+      R"({"store_backend":"yuanrong","store_yuanrong_server_address":"worker-b:31501"})");
+  KVCacheStoreConfig config;
+  config.from_json(json);
+  EXPECT_EQ(config.store_yuanrong_server_address(), "worker-b:31501");
+  ASSERT_FALSE(google::SetCommandLineOption("store_yuanrong_server_address",
+                                            "worker-a:18889")
+                   .empty());
+  config.from_flags();
+  config.from_json(json);
+  EXPECT_EQ(config.store_backend(), "yuanrong");
+  EXPECT_EQ(config.store_yuanrong_server_address(), "worker-a:18889");
+  nlohmann::ordered_json exported;
+  config.append_config_json(exported);
+  EXPECT_EQ(exported.at("store_backend"), "yuanrong");
+  EXPECT_EQ(exported.at("store_yuanrong_server_address"), "worker-a:18889");
+}
+
 TEST(ConfigJsonTest, RegistersContextParallelCommandLineOptions) {
   google::CommandLineFlagInfo flag_info;
   EXPECT_TRUE(google::GetCommandLineFlagInfo("cp_size", &flag_info));
