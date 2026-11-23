@@ -41,7 +41,8 @@ class Executor final {
   ModelOutput forward(const torch::Tensor& tokens,
                       const torch::Tensor& positions,
                       std::vector<KVCache>& kv_caches,
-                      ModelParams& params);
+                      ModelParams& params,
+                      MMBatchData* mm_data = nullptr);
 
   bool write_context_kv(const torch::Tensor& target_hidden,
                         const torch::Tensor& positions,

@@ -142,10 +142,10 @@ class CompletionTestModel final : public CausalVLM {
 
   void update_expert_weight(int32_t /*layer_id*/) override {}
 
-  MMDict encode(const ModelParams& /*parameters*/) override { return {}; }
+  MMDict encode(const MMBatchData&) override { return {}; }
 
-  torch::Tensor get_input_embeddings(const torch::Tensor& /*input_ids*/,
-                                     ModelParams& /*input_params*/) override {
+  MultimodalEmbeddings get_input_embeddings(const torch::Tensor&,
+                                            const MMBatchData&) override {
     return {};
   }
 

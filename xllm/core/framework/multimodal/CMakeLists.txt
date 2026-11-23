@@ -16,7 +16,6 @@ cc_library(
     mm_input.h
     mm_item_state.h
     mm_type.h
-    multimodal_utils.h
   SRCS
     download_headers.cpp
     mm_batch_data.cpp
@@ -28,7 +27,6 @@ cc_library(
     mm_handler.cpp
     mm_input.cpp
     mm_type.cpp
-    multimodal_utils.cpp
   DEPS
     :content_hash
     common

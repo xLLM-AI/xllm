@@ -34,7 +34,6 @@ import torch
 from xllm.python.models.deepseek_ocr import (
     DeepseekOCRConfig,
     DeepseekVisionModel,
-    _find_closest_aspect_ratio,
     preprocess_images,
 )
 
@@ -158,10 +157,6 @@ class TestCropGridInterleave:
 
 
 class TestDynamicPreprocess:
-    def test_aspect_ratio_selection(self) -> None:
-        assert _find_closest_aspect_ratio(1.0, [(1, 1), (1, 2), (2, 1)], 100, 100, 640) == (1, 1)
-        assert _find_closest_aspect_ratio(2.0, [(1, 1), (1, 2), (2, 1)], 640, 320, 640) == (2, 1)
-
     def test_small_image_not_tiled(self) -> None:
         img = torch.zeros(3, 400, 400, dtype=torch.uint8)
         item = preprocess_images([img], BASE_SIZE, CROP_SIZE)[0]
