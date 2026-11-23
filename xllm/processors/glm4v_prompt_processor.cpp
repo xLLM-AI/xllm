@@ -166,7 +166,7 @@ bool GLM4VPromptProcessor::find_mm_spans(const std::vector<int32_t>& token_ids,
           return false;
         }
         auto& item = mm_items[global_mm_index++];
-        const auto grid = item.get<torch::Tensor>("video_grid_thw");
+        const auto grid = item.get(/*key=*/"video_grid_thw");
         if (item.type() != MMType::VIDEO || !grid.has_value() ||
             video_token_count != grid->prod().item<int64_t>() / merge_length) {
           return false;
@@ -211,7 +211,7 @@ bool GLM4VPromptProcessor::find_mm_spans(const std::vector<int32_t>& token_ids,
         return false;
       }
       auto& item = mm_items[global_mm_index++];
-      const auto grid = item.get<torch::Tensor>("image_grid_thw");
+      const auto grid = item.get(/*key=*/"image_grid_thw");
       if (item.type() != MMType::IMAGE || !grid.has_value() ||
           image_span_length != grid->prod().item<int64_t>() / merge_length) {
         return false;

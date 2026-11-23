@@ -142,9 +142,8 @@ class CompletionTestModel final : public CausalLM {
 
   void update_expert_weight(int32_t /*layer_id*/) override {}
 
-  MMDict encode(const ModelParams& params) override {
-    const auto pixels =
-        params.multimodal->mm_data.get<torch::Tensor>("pixel_values");
+  MMDict encode(const MMBatchData& data) override {
+    const auto pixels = data.get(/*key=*/"pixel_values");
     if (!pixels) {
       return {};
     }
@@ -152,8 +151,8 @@ class CompletionTestModel final : public CausalLM {
              pixels->split(/*split_size=*/1, /*dim=*/0)}};
   }
 
-  torch::Tensor get_input_embeddings(const torch::Tensor& /*input_ids*/,
-                                     ModelParams& /*input_params*/) override {
+  MultimodalEmbeddings get_input_embeddings(const torch::Tensor&,
+                                            const MMBatchData&) override {
     return {};
   }
 
@@ -200,7 +199,7 @@ TEST(EmbeddingWorkerTest, GroupsEncoderOutputsBySequenceWithoutDecoding) {
   ForwardInput input(/*is_multimodal=*/true);
   input.sampling_params.is_embeddings(/*value=*/true);
   input.input_params.meta.num_sequences = 2;
-  input.input_params.multimodal->mm_data.batch(std::move(sequences));
+  input.mm_data_.emplace().batch(std::move(sequences));
 
   const auto output = impl.step(input);
   ASSERT_TRUE(output.has_value());
@@ -212,7 +211,7 @@ TEST(EmbeddingWorkerTest, GroupsEncoderOutputsBySequenceWithoutDecoding) {
   EXPECT_EQ(images[0][1].item<int32_t>(), 5);
   EXPECT_EQ(images[1][0].item<int32_t>(), 7);
 
-  input.input_params.multimodal->mm_data = MMBatchData{};
+  input.mm_data_.emplace();
   EXPECT_FALSE(impl.step(input).has_value());
 }
 

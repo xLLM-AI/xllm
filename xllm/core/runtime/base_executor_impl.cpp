@@ -26,6 +26,7 @@ limitations under the License.
 #include "core/framework/model/causal_lm.h"
 #include "core/framework/multimodal/mm_visitor.h"
 #include "core/platform/platform.h"
+#include "core/util/scope_guard.h"
 
 namespace xllm {
 
@@ -35,7 +36,6 @@ BaseExecutorImpl::BaseExecutorImpl(CausalLM* model,
                                    const runtime::Options& options)
     : model_(model),
       multimodal_(args.supports_multimodal()),
-      device_(device),
       use_mrope_(args.rope_scaling_rope_type() == "mrope"),
       enable_decode_graph_(options.enable_graph()) {
   if (!multimodal_) {
@@ -64,57 +64,66 @@ ModelOutput BaseExecutorImpl::run(const torch::Tensor& tokens,
     COUNTER_INC(num_model_execution_total_eager);
     return model_->forward(tokens, positions, kv_caches, params);
   }
-
-  torch::NoGradGuard no_grad;
-  const bool has_media = params.has_multimodal_input();
-  if (has_media) {
-    prepare_multimodal_embeddings(tokens, params);
-  }
-
-  const auto& batch = params.meta.batch_forward_type;
-  const bool single_token_decode =
-      !has_media && batch.is_decode() && params.meta.q_max_seq_len <= 1;
-  const torch::Tensor model_positions =
-      single_token_decode ? decode_positions(positions) : positions;
-  if (graph_executor_ && (enable_decode_graph_ || batch.is_prefill())) {
-    return graph_executor_->run(tokens, model_positions, kv_caches, params);
-  }
-
-  return model_->forward(tokens, model_positions, kv_caches, params);
+  return run_impl(tokens, positions, kv_caches, params, /*mm_data=*/nullptr);
 }
 
-void BaseExecutorImpl::prepare_multimodal_embeddings(
-    const torch::Tensor& tokens,
-    ModelParams& params) {
-  auto& mm_data = params.multimodal->mm_data;
-  if (encoder_cache_) {
-    EncoderCacheLookupVisitor lookup(encoder_cache_.get());
-    mm_data.foreach (lookup);
+ModelOutput BaseExecutorImpl::run_multimodal(const torch::Tensor& tokens,
+                                             const torch::Tensor& positions,
+                                             std::vector<KVCache>& kv_caches,
+                                             ModelParams& params,
+                                             MMBatchData& mm_data) {
+  CHECK(multimodal_);
+  return run_impl(tokens, positions, kv_caches, params, &mm_data);
+}
+
+ModelOutput BaseExecutorImpl::run_impl(const torch::Tensor& tokens,
+                                       const torch::Tensor& positions,
+                                       std::vector<KVCache>& kv_caches,
+                                       ModelParams& params,
+                                       MMBatchData* mm_data) {
+  torch::NoGradGuard no_grad;
+  const bool use_graph_executor =
+      graph_executor_ &&
+      (enable_decode_graph_ || params.meta.batch_forward_type.is_prefill());
+  const bool text_decode =
+      !mm_data && (params.meta.batch_forward_type.is_decode() &&
+                   params.meta.q_max_seq_len <= 1);
+  if (mm_data) {
+    prepare_mm_embeddings(
+        *mm_data,
+        tokens.device(),
+        params.attention.host.kv_seq_lens,
+        params.attention.host.q_cu_seq_lens,
+        encoder_cache_.get(),
+        [this](const MMBatchData& inputs) { return model_->encode(inputs); });
+    auto [input_embedding, deep_stacks] =
+        model_->get_input_embeddings(tokens, *mm_data);
+    auto& embedding = params.embedding;
+    std::swap(embedding.input_embedding, input_embedding);
+    std::swap(embedding.deep_stacks_, deep_stacks);
+    ScopeGuard restore([&] {
+      std::swap(embedding.input_embedding, input_embedding);
+      std::swap(embedding.deep_stacks_, deep_stacks);
+    });
+    return use_graph_executor
+               ? graph_executor_->run(tokens, positions, kv_caches, params)
+               : model_->forward(tokens, positions, kv_caches, params);
+  } else if (use_graph_executor &&
+             !params.meta.batch_forward_type.is_decode() &&
+             !params.embedding.input_embedding.defined()) {
+    params.embedding.input_embedding =
+        model_->get_input_embeddings(tokens, MMBatchData{}).first;
+    ScopeGuard clear_embedding(
+        [&params] { params.embedding.input_embedding.reset(); });
+    return graph_executor_->run(tokens, positions, kv_caches, params);
   }
 
-  EncoderInputGatherVisitor input_gather;
-  mm_data.foreach (input_gather);
-  CHECK(input_gather.finish(mm_data));
-
-  MMDict embedding = model_->encode(params);
-  EncoderOutputScatterVisitor scatter(embedding);
-  mm_data.foreach (scatter);
-  CHECK(scatter.finish());
-
-  if (encoder_cache_) {
-    EncoderCacheInsertVisitor insert(encoder_cache_.get());
-    mm_data.foreach (insert);
+  const auto execution_positions =
+      text_decode ? decode_positions(positions) : positions;
+  if (use_graph_executor) {
+    return graph_executor_->run(tokens, execution_positions, kv_caches, params);
   }
-
-  EncoderEmbeddingGatherVisitor gather(device_,
-                                       mm_data.type(),
-                                       params.attention.host.kv_seq_lens,
-                                       params.attention.host.q_cu_seq_lens);
-  mm_data.foreach (gather);
-  CHECK(gather.finish(mm_data));
-
-  params.embedding.input_embedding =
-      model_->get_input_embeddings(tokens, params);
+  return model_->forward(tokens, execution_positions, kv_caches, params);
 }
 
 void BaseExecutorImpl::prepare_graph_input(const torch::Tensor& tokens,
@@ -124,7 +133,13 @@ void BaseExecutorImpl::prepare_graph_input(const torch::Tensor& tokens,
   // Prefill-only graphs have no decode slots to prewarm.
   if (graph_executor_ && enable_decode_graph_) {
     graph_executor_->prepare_graph_input(
-        tokens, decode_positions(positions), kv_caches, params);
+        tokens,
+        params.meta.batch_forward_type.is_decode() &&
+                params.meta.q_max_seq_len <= 1
+            ? decode_positions(positions)
+            : positions,
+        kv_caches,
+        params);
   }
 }
 

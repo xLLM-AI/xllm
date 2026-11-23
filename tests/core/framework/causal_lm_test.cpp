@@ -70,13 +70,16 @@ class VisionDecoderImpl final : public TestDecoder, public torch::nn::Module {
     register_parameter("vision_weight", torch::ones({1}));
   }
 
-  MMDict get_multimodal_embeddings(const ModelParams& params) {
-    return {{"image|embedding", params.embedding.input_embedding}};
+  MMDict get_multimodal_embeddings(const MMBatchData& params) {
+    return {{"image|embedding", params.get(/*key=*/"pixel_values").value()}};
   }
 
-  torch::Tensor get_input_embeddings(const torch::Tensor& input_ids,
-                                     ModelParams& params) {
-    return params.embedding.input_embedding.index_select(/*dim=*/0, input_ids);
+  MultimodalEmbeddings get_input_embeddings(const torch::Tensor& input_ids,
+                                            const MMBatchData& params) {
+    return {params.get(/*key=*/"image|embedding")
+                .value()
+                .index_select(/*dim=*/0, input_ids),
+            {}};
   }
 
   bool supports_eplb() const { return true; }
@@ -105,14 +108,15 @@ TEST(CausalLMImplTest, SameNameNativeModulesSelectTextAndVisionFactories) {
   auto text = text_factory(context);
   auto vision = vision_factory(context);
   EXPECT_TRUE(text->supports_tensor_weight_storage());
-  ModelParams params(/*is_multimodal=*/true);
-  params.embedding.input_embedding = torch::tensor({{1.0f}, {2.0f}, {3.0f}});
-  const auto encoded = vision->encode(params);
+  MMBatchData media;
+  auto pixels = torch::tensor({{1.0f}, {2.0f}, {3.0f}});
+  media.replace({{"pixel_values", pixels}});
+  media.replace(vision->encode(media));
   EXPECT_TRUE(
-      torch::equal(std::get<torch::Tensor>(encoded.at("image|embedding")),
-                   params.embedding.input_embedding));
+      torch::equal(media.get(/*key=*/"image|embedding").value(), pixels));
   const auto embeddings =
-      vision->get_input_embeddings(torch::tensor({2, 0}), params);
+      vision->get_input_embeddings(torch::tensor(/*tensor_data=*/{2, 0}), media)
+          .first;
   EXPECT_TRUE(torch::equal(embeddings, torch::tensor({{3.0f}, {1.0f}})));
   EXPECT_TRUE(torch::equal(vision->pooler(embeddings, torch::tensor({1})),
                            torch::tensor({{1.0f}})));

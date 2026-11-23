@@ -37,11 +37,12 @@ std::optional<MMDataItem> ProcessorCache::lookup(const XXH3Key& key) {
   return it->second.item;
 }
 
-void ProcessorCache::insert(const XXH3Key& key, const MMDataItem& item) {
-  if (max_items_ == 0 || !item.valid()) {
+void ProcessorCache::insert(const MMDataItem& item) {
+  if (max_items_ == 0 || !item.valid() || item.is_embedded()) {
     return;
   }
 
+  const auto& key = item.state().schedule_data().key;
   MMDataItem cached_item = item;
   std::lock_guard<std::mutex> lock(mutex_);
   EntryMap::iterator it = entries_.find(key);

@@ -89,7 +89,7 @@ bool Mistral3PromptProcessor::find_mm_spans(
       return false;
     }
     auto& item = items[item_index];
-    const auto grid = item.get<torch::Tensor>("image_grid_thw");
+    const auto grid = item.get(/*key=*/"image_grid_thw");
     if (item.type() != MMType::IMAGE || !grid.has_value()) {
       return false;
     }

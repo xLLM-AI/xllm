@@ -275,11 +275,10 @@ TEST(ScheduleOverlapTest, PreparationUsesInstanceGraphMode) {
   }
 }
 
-template <typename Input>
-Input step_input(bool decode,
-                 int32_t token_id = 7,
-                 std::string request_id = "request") {
-  Input input;
+ForwardInput step_input(bool decode,
+                        int32_t token_id = 7,
+                        std::string request_id = "request") {
+  ForwardInput input;
   input.token_ids = torch::tensor({token_id}, torch::kInt32);
   input.input_params.meta.batch_forward_type =
       decode ? BatchForwardType::DECODE : BatchForwardType::PREFILL;
@@ -288,7 +287,6 @@ Input step_input(bool decode,
   return input;
 }
 
-template <typename Input>
 void expect_rejected_json_continuation(torch::Tensor prior_tokens) {
   JsonObjectGrammar grammar({"{", "}", "stop"}, /*stop_token_ids=*/{2});
   ForwardOutput prior_output;
@@ -296,18 +294,18 @@ void expect_rejected_json_continuation(torch::Tensor prior_tokens) {
   OverlapTestWorker worker({std::move(prior_output), token_output(2)},
                            /*driver=*/true,
                            OverlapTestWorker::ContinuationMode::MODEL_MANAGED);
-  auto first = worker.step_async(step_input<Input>(/*decode=*/false));
+  auto first = worker.step_async(step_input(/*decode=*/false));
   ASSERT_TRUE(std::move(first).get().has_value());
   worker.get_last_step_result();
 
-  auto input = step_input<Input>(/*decode=*/true, /*token_id=*/-1);
+  auto input = step_input(/*decode=*/true, /*token_id=*/-1);
   input.json_object_states = {grammar.initial_state()};
   input.sample_prior_output_rows = {0};
   auto step = worker.step_async(input);
   const auto output = std::move(step).get();
   ASSERT_TRUE(output.has_value());
   EXPECT_FALSE(worker.executed_grammar_initialized());
-  EXPECT_EQ(worker.executed_tokens().template item<int32_t>(), 0);
+  EXPECT_EQ(worker.executed_tokens().item<int32_t>(), 0);
   ASSERT_EQ(output->json_object_errors.size(), 1U);
   EXPECT_EQ(output->json_object_errors.front().sample_sequence_id, "request#0");
   EXPECT_EQ(output->json_object_errors.front().message,
@@ -318,17 +316,11 @@ void expect_rejected_json_continuation(torch::Tensor prior_tokens) {
             "request#0");
   EXPECT_EQ(published.json_object_errors.front().message,
             output->json_object_errors.front().message);
-  EXPECT_EQ(input.token_ids.template item<int32_t>(), -1);
+  EXPECT_EQ(input.token_ids.item<int32_t>(), -1);
   EXPECT_TRUE(input.json_object_states.front().initialized());
   EXPECT_TRUE(input.json_object_states.front().snapshot().token_ids.empty());
   EXPECT_TRUE(input.json_object_errors.empty());
 }
-
-template <typename Input>
-class ScheduleOverlapTest : public ::testing::Test {};
-
-using ForwardInputTypes = ::testing::Types<ForwardInput>;
-TYPED_TEST_SUITE(ScheduleOverlapTest, ForwardInputTypes);
 
 TEST(ScheduleOverlapContinuationTest,
      ConsumedResultRemainsAvailableForRebuild) {
@@ -337,29 +329,28 @@ TEST(ScheduleOverlapContinuationTest,
                             token_output(/*token_id=*/41)},
                            /*driver=*/true,
                            OverlapTestWorker::ContinuationMode::CUSTOM_REBUILD);
-  auto first = worker.step_async(step_input<ForwardInput>(/*decode=*/false));
+  auto first = worker.step_async(step_input(/*decode=*/false));
   ASSERT_TRUE(std::move(first).get().has_value());
-  ASSERT_EQ(worker.get_last_step_result()
-                .sample_output.next_tokens.template item<int64_t>(),
-            17);
+  ASSERT_EQ(
+      worker.get_last_step_result().sample_output.next_tokens.item<int64_t>(),
+      17);
 
-  auto second = worker.step_async(step_input<ForwardInput>(/*decode=*/false));
+  auto second = worker.step_async(step_input(/*decode=*/false));
   ASSERT_TRUE(std::move(second).get().has_value());
-  EXPECT_EQ(worker.executed_tokens().template item<int32_t>(), 7);
-  ASSERT_EQ(worker.get_last_step_result()
-                .sample_output.next_tokens.template item<int64_t>(),
-            23);
+  EXPECT_EQ(worker.executed_tokens().item<int32_t>(), 7);
+  ASSERT_EQ(
+      worker.get_last_step_result().sample_output.next_tokens.item<int64_t>(),
+      23);
 
-  auto third = worker.step_async(step_input<ForwardInput>(/*decode=*/true));
+  auto third = worker.step_async(step_input(/*decode=*/true));
   ASSERT_TRUE(std::move(third).get().has_value());
-  EXPECT_EQ(worker.executed_tokens().template item<int32_t>(), 23);
-  EXPECT_EQ(worker.get_last_step_result()
-                .sample_output.next_tokens.template item<int64_t>(),
-            41);
+  EXPECT_EQ(worker.executed_tokens().item<int32_t>(), 23);
+  EXPECT_EQ(
+      worker.get_last_step_result().sample_output.next_tokens.item<int64_t>(),
+      41);
 }
 
-TYPED_TEST(ScheduleOverlapTest,
-           DefaultContinuationReplacesIndexedPlaceholders) {
+TEST(ScheduleOverlapTest, DefaultContinuationReplacesIndexedPlaceholders) {
   const torch::Device device(torch::kPrivateUse1, /*index=*/0);
   ForwardOutput prior_output;
   prior_output.sample_output.next_tokens =
@@ -368,11 +359,11 @@ TYPED_TEST(ScheduleOverlapTest,
       {std::move(prior_output), token_output(31)},
       /*driver=*/true,
       OverlapTestWorker::ContinuationMode::DEFAULT_REPLACEMENT);
-  auto first = worker.step_async(step_input<TypeParam>(/*decode=*/false));
+  auto first = worker.step_async(step_input(/*decode=*/false));
   ASSERT_TRUE(std::move(first).get().has_value());
   worker.get_last_step_result();
 
-  auto input = step_input<TypeParam>(/*decode=*/true);
+  auto input = step_input(/*decode=*/true);
   input.token_ids = torch::tensor({-2, 9, -1}, torch::kInt32);
   auto second = worker.step_async(input);
   ASSERT_TRUE(std::move(second).get().has_value());
@@ -384,31 +375,31 @@ TYPED_TEST(ScheduleOverlapTest,
   worker.get_last_step_result();
 }
 
-TYPED_TEST(ScheduleOverlapTest, ModelManagedContinuationPreservesModelInput) {
+TEST(ScheduleOverlapTest, ModelManagedContinuationPreservesModelInput) {
   JsonObjectGrammar grammar({"{", "}", "stop"}, /*stop_token_ids=*/{2});
   OverlapTestWorker worker({token_output(0), token_output(1)},
                            /*driver=*/true,
                            OverlapTestWorker::ContinuationMode::MODEL_MANAGED);
-  auto first = worker.step_async(step_input<TypeParam>(/*decode=*/false));
+  auto first = worker.step_async(step_input(/*decode=*/false));
   ASSERT_TRUE(std::move(first).get().has_value());
   worker.get_last_step_result();
 
-  auto input = step_input<TypeParam>(/*decode=*/true, /*token_id=*/-1);
+  auto input = step_input(/*decode=*/true, /*token_id=*/-1);
   input.json_object_states = {grammar.initial_state()};
   input.sample_prior_output_rows = {0};
   auto second = worker.step_async(input);
   const auto output = std::move(second).get();
   ASSERT_TRUE(output.has_value());
   EXPECT_TRUE(output->json_object_errors.empty());
-  EXPECT_EQ(worker.executed_tokens().template item<int32_t>(), -1);
+  EXPECT_EQ(worker.executed_tokens().item<int32_t>(), -1);
   EXPECT_EQ(worker.executed_grammar_tokens(), std::vector<int32_t>({0}));
-  EXPECT_EQ(input.token_ids.template item<int32_t>(), -1);
+  EXPECT_EQ(input.token_ids.item<int32_t>(), -1);
   EXPECT_TRUE(input.json_object_states.front().snapshot().token_ids.empty());
   worker.get_last_step_result();
 }
 
-TYPED_TEST(ScheduleOverlapTest,
-           SpeculativeContinuationStopsAtSentinelAndRefreshesMasks) {
+TEST(ScheduleOverlapTest,
+     SpeculativeContinuationStopsAtSentinelAndRefreshesMasks) {
   JsonObjectGrammar grammar({"{", "}", "stop"}, /*stop_token_ids=*/{2});
   ForwardOutput prior_output;
   prior_output.sample_output.next_tokens =
@@ -416,11 +407,11 @@ TYPED_TEST(ScheduleOverlapTest,
   OverlapTestWorker worker({std::move(prior_output), token_output(2)},
                            /*driver=*/true,
                            OverlapTestWorker::ContinuationMode::MODEL_MANAGED);
-  auto first = worker.step_async(step_input<TypeParam>(/*decode=*/false));
+  auto first = worker.step_async(step_input(/*decode=*/false));
   ASSERT_TRUE(std::move(first).get().has_value());
   worker.get_last_step_result();
 
-  auto input = step_input<TypeParam>(/*decode=*/true, /*token_id=*/-1);
+  auto input = step_input(/*decode=*/true, /*token_id=*/-1);
   input.json_object_states = {grammar.initial_state()};
   input.sample_prior_output_rows = {0};
   input.sampling_params.filter_bitmask() = torch::zeros({1, 1}, torch::kInt32);
@@ -433,41 +424,41 @@ TYPED_TEST(ScheduleOverlapTest,
   EXPECT_EQ(worker.executed_filter_bitmask().sizes(),
             torch::IntArrayRef({1, 1}));
   EXPECT_EQ(worker.executed_filter_bitmask().scalar_type(), torch::kInt32);
-  EXPECT_EQ(
-      worker.executed_filter_bitmask().to(torch::kCPU).template item<int32_t>(),
-      1 << 2);
+  EXPECT_EQ(worker.executed_filter_bitmask()
+                .to(/*device=*/torch::kCPU)
+                .item<int32_t>(),
+            1 << 2);
   EXPECT_TRUE(input.json_object_states.front().snapshot().token_ids.empty());
-  EXPECT_EQ(input.sampling_params.filter_bitmask().template item<int32_t>(), 0);
+  EXPECT_EQ(input.sampling_params.filter_bitmask().item<int32_t>(), 0);
   worker.get_last_step_result();
 }
 
-TYPED_TEST(ScheduleOverlapTest,
-           InvalidPriorTokenRejectsConstrainedContinuation) {
-  expect_rejected_json_continuation<TypeParam>(
-      torch::tensor({1}, torch::kInt64));
+TEST(ScheduleOverlapTest, InvalidPriorTokenRejectsConstrainedContinuation) {
+  expect_rejected_json_continuation(
+      torch::tensor(/*values=*/{1}, /*options=*/torch::kInt64));
 }
 
-TYPED_TEST(ScheduleOverlapTest,
-           InvalidSpeculativeTokenRejectsConstrainedContinuation) {
-  expect_rejected_json_continuation<TypeParam>(
-      torch::tensor({{0, 0, -1}}, torch::kInt64));
+TEST(ScheduleOverlapTest,
+     InvalidSpeculativeTokenRejectsConstrainedContinuation) {
+  expect_rejected_json_continuation(
+      torch::tensor(/*values=*/{{0, 0, -1}}, /*options=*/torch::kInt64));
 }
 
-TYPED_TEST(ScheduleOverlapTest, ExistingErrorsSanitizeOnlyTheirPlaceholders) {
+TEST(ScheduleOverlapTest, ExistingErrorsSanitizeOnlyTheirPlaceholders) {
   ForwardOutput prior_output;
   prior_output.sample_output.next_tokens =
       torch::tensor({17, 23}, torch::kInt64);
   OverlapTestWorker worker({std::move(prior_output), token_output(31)},
                            /*driver=*/true,
                            OverlapTestWorker::ContinuationMode::MODEL_MANAGED);
-  auto initial_input = step_input<TypeParam>(/*decode=*/false);
+  auto initial_input = step_input(/*decode=*/false);
   initial_input.input_params.embedding.request_ids = {"request", "other"};
   initial_input.sample_sequence_ids = {"request#0", "other#0"};
   auto first = worker.step_async(initial_input);
   ASSERT_TRUE(std::move(first).get().has_value());
   worker.get_last_step_result();
 
-  auto input = step_input<TypeParam>(/*decode=*/true);
+  auto input = step_input(/*decode=*/true);
   input.token_ids = torch::tensor({-1, -2, 9}, torch::kInt32);
   input.input_params.embedding.request_ids = {"request", "other"};
   input.sample_sequence_ids = {"request#0", "other#0"};
@@ -489,32 +480,31 @@ TYPED_TEST(ScheduleOverlapTest, ExistingErrorsSanitizeOnlyTheirPlaceholders) {
   worker.get_last_step_result();
 }
 
-TYPED_TEST(ScheduleOverlapTest, EmptyStepClearsPriorContinuation) {
+TEST(ScheduleOverlapTest, EmptyStepClearsPriorContinuation) {
   OverlapTestWorker worker({token_output(17), std::nullopt, token_output(23)});
-  auto first = worker.step_async(step_input<TypeParam>(/*decode=*/false));
+  auto first = worker.step_async(step_input(/*decode=*/false));
   ASSERT_TRUE(std::move(first).get().has_value());
   worker.get_last_step_result();
 
-  auto empty = step_input<TypeParam>(/*decode=*/true);
+  auto empty = step_input(/*decode=*/true);
   empty.token_ids = torch::empty({0}, torch::kInt32);
   auto idle = worker.step_async(empty);
   EXPECT_FALSE(std::move(idle).get().has_value());
   EXPECT_FALSE(
       worker.get_last_step_result().sample_output.next_tokens.defined());
 
-  auto next = worker.step_async(
-      step_input<TypeParam>(/*decode=*/true, /*token_id=*/-1));
+  auto next = worker.step_async(step_input(/*decode=*/true, /*token_id=*/-1));
   ASSERT_TRUE(std::move(next).get().has_value());
-  EXPECT_EQ(worker.executed_tokens().template item<int32_t>(), -1);
+  EXPECT_EQ(worker.executed_tokens().item<int32_t>(), -1);
   worker.get_last_step_result();
 }
 
-TYPED_TEST(ScheduleOverlapTest, AddsWarmupAndJsonErrorsToBothResultPaths) {
+TEST(ScheduleOverlapTest, AddsWarmupAndJsonErrorsToBothResultPaths) {
   ForwardOutput produced = token_output(17);
   produced.json_object_errors.emplace_back(
       JsonObjectOutputError{"model#0", "model error"});
   OverlapTestWorker worker({std::move(produced)});
-  auto input = step_input<TypeParam>(/*decode=*/false);
+  auto input = step_input(/*decode=*/false);
   input.input_params.meta.is_graph_warmup = true;
   input.json_object_errors.emplace_back(
       JsonObjectOutputError{"request#0", "input error"});
@@ -534,22 +524,22 @@ TYPED_TEST(ScheduleOverlapTest, AddsWarmupAndJsonErrorsToBothResultPaths) {
   EXPECT_EQ(published.json_object_errors[1].message, "input error");
 }
 
-TYPED_TEST(ScheduleOverlapTest, ConstrainedDecodeRejectsUnrelatedPriorResult) {
+TEST(ScheduleOverlapTest, ConstrainedDecodeRejectsUnrelatedPriorResult) {
   JsonObjectGrammar grammar({"{", "}", "stop"}, /*stop_token_ids=*/{2});
   OverlapTestWorker worker({token_output(0), token_output(1)});
-  auto first = worker.step_async(step_input<TypeParam>(
+  auto first = worker.step_async(step_input(
       /*decode=*/false, /*token_id=*/7, /*request_id=*/"previous"));
   ASSERT_TRUE(std::move(first).get().has_value());
   worker.get_last_step_result();
 
-  auto input = step_input<TypeParam>(
+  auto input = step_input(
       /*decode=*/true, /*token_id=*/-1, /*request_id=*/"current");
   input.json_object_states = {grammar.initial_state()};
   input.sample_prior_output_rows = {0};
   auto step = worker.step_async(input);
   const auto output = std::move(step).get();
   ASSERT_TRUE(output.has_value());
-  EXPECT_EQ(worker.executed_tokens().template item<int32_t>(), 0);
+  EXPECT_EQ(worker.executed_tokens().item<int32_t>(), 0);
   EXPECT_FALSE(worker.executed_grammar_initialized());
   ASSERT_EQ(output->json_object_errors.size(), 1U);
   EXPECT_EQ(output->json_object_errors.front().sample_sequence_id, "current#0");
@@ -558,14 +548,14 @@ TYPED_TEST(ScheduleOverlapTest, ConstrainedDecodeRejectsUnrelatedPriorResult) {
   ASSERT_EQ(worker.get_last_step_result().json_object_errors.size(), 1U);
 }
 
-TYPED_TEST(ScheduleOverlapTest, ConstrainedContinuationAdvancesGrammar) {
+TEST(ScheduleOverlapTest, ConstrainedContinuationAdvancesGrammar) {
   JsonObjectGrammar grammar({"{", "}", "stop"}, /*stop_token_ids=*/{2});
   OverlapTestWorker worker({token_output(0), token_output(1)});
-  auto first = worker.step_async(step_input<TypeParam>(/*decode=*/false));
+  auto first = worker.step_async(step_input(/*decode=*/false));
   ASSERT_TRUE(std::move(first).get().has_value());
   worker.get_last_step_result();
 
-  auto input = step_input<TypeParam>(/*decode=*/true, /*token_id=*/-1);
+  auto input = step_input(/*decode=*/true, /*token_id=*/-1);
   input.json_object_states = {grammar.initial_state()};
   input.sample_prior_output_rows = {0};
   auto step = worker.step_async(input);
@@ -577,16 +567,16 @@ TYPED_TEST(ScheduleOverlapTest, ConstrainedContinuationAdvancesGrammar) {
   worker.get_last_step_result();
 }
 
-TYPED_TEST(ScheduleOverlapTest, NewConstrainedSequenceStartsWithoutPriorRow) {
+TEST(ScheduleOverlapTest, NewConstrainedSequenceStartsWithoutPriorRow) {
   JsonObjectGrammar grammar({"{", "}", "stop"}, /*stop_token_ids=*/{2});
   OverlapTestWorker worker({token_output(0), token_output(1)},
                            /*driver=*/true,
                            OverlapTestWorker::ContinuationMode::MODEL_MANAGED);
-  auto first = worker.step_async(step_input<TypeParam>(/*decode=*/false));
+  auto first = worker.step_async(step_input(/*decode=*/false));
   ASSERT_TRUE(std::move(first).get().has_value());
   worker.get_last_step_result();
 
-  auto input = step_input<TypeParam>(/*decode=*/true);
+  auto input = step_input(/*decode=*/true);
   input.sample_sequence_ids = {"request#new"};
   input.sample_prior_output_rows = {-1};
   input.json_object_states = {grammar.initial_state()};
@@ -602,18 +592,18 @@ TYPED_TEST(ScheduleOverlapTest, NewConstrainedSequenceStartsWithoutPriorRow) {
   worker.get_last_step_result();
 }
 
-TYPED_TEST(ScheduleOverlapTest, MixedConstrainedSequencesAdvancePriorRow) {
+TEST(ScheduleOverlapTest, MixedConstrainedSequencesAdvancePriorRow) {
   JsonObjectGrammar grammar({"{", "}", "stop"}, /*stop_token_ids=*/{2});
   ForwardOutput next_output;
   next_output.sample_output.next_tokens = torch::tensor({1, 0}, torch::kInt64);
   OverlapTestWorker worker({token_output(0), std::move(next_output)},
                            /*driver=*/true,
                            OverlapTestWorker::ContinuationMode::MODEL_MANAGED);
-  auto first = worker.step_async(step_input<TypeParam>(/*decode=*/false));
+  auto first = worker.step_async(step_input(/*decode=*/false));
   ASSERT_TRUE(std::move(first).get().has_value());
   worker.get_last_step_result();
 
-  auto input = step_input<TypeParam>(/*decode=*/true);
+  auto input = step_input(/*decode=*/true);
   input.token_ids = torch::tensor({-1, 7}, torch::kInt32);
   input.input_params.embedding.request_ids = {"request", "new"};
   input.sample_sequence_ids = {"request#0", "new#0"};
@@ -630,8 +620,8 @@ TYPED_TEST(ScheduleOverlapTest, MixedConstrainedSequencesAdvancePriorRow) {
   worker.get_last_step_result();
 }
 
-TYPED_TEST(ScheduleOverlapTest,
-           SamplingHistoryFollowsReorderedSequenceRowsAfterForward) {
+TEST(ScheduleOverlapTest,
+     SamplingHistoryFollowsReorderedSequenceRowsAfterForward) {
   const torch::Device device(torch::kPrivateUse1, /*index=*/0);
   for (const torch::Device& prior_device :
        {torch::Device(torch::kCPU), device}) {
@@ -648,14 +638,14 @@ TYPED_TEST(ScheduleOverlapTest,
       output.ready_event = stream.record_event();
       CHECK(output.ready_event != nullptr);
     });
-    auto initial_input = step_input<TypeParam>(/*decode=*/false);
+    auto initial_input = step_input(/*decode=*/false);
     initial_input.input_params.embedding.request_ids = {"first", "second"};
     initial_input.sample_sequence_ids = {"first#0", "second#0"};
     auto first = worker.step_async(initial_input);
     ASSERT_TRUE(std::move(first).get().has_value());
     worker.get_last_step_result();
 
-    auto input = step_input<TypeParam>(/*decode=*/true);
+    auto input = step_input(/*decode=*/true);
     input.token_ids = torch::tensor({1, 2, 7}, torch::kInt32).to(device);
     input.input_params.embedding.request_ids = {"second", "first", "new"};
     input.sample_sequence_ids = {"second#0", "first#0", "new#0"};
@@ -712,12 +702,11 @@ TYPED_TEST(ScheduleOverlapTest,
   }
 }
 
-TYPED_TEST(ScheduleOverlapTest, NonDriverContinuesWithoutHostConsumption) {
+TEST(ScheduleOverlapTest, NonDriverContinuesWithoutHostConsumption) {
   ScopedConfigValue<bool> eplb(EPLBConfig::get_instance().enable_eplb(), true);
   OverlapTestWorker worker({token_output(17), token_output(23)},
                            /*driver=*/false);
-  auto first = worker.step_async(step_input<TypeParam>(/*decode=*/false))
-                   .toUnsafeFuture();
+  auto first = worker.step_async(step_input(/*decode=*/false)).toUnsafeFuture();
   first.wait(2s);
   const bool first_ready = first.isReady();
   if (!first_ready) {
@@ -726,9 +715,8 @@ TYPED_TEST(ScheduleOverlapTest, NonDriverContinuesWithoutHostConsumption) {
   ASSERT_TRUE(first_ready);
   ASSERT_TRUE(std::move(first).get().has_value());
 
-  auto second =
-      worker.step_async(step_input<TypeParam>(/*decode=*/true, /*token_id=*/-1))
-          .toUnsafeFuture();
+  auto second = worker.step_async(step_input(/*decode=*/true, /*token_id=*/-1))
+                    .toUnsafeFuture();
   second.wait(2s);
   const bool second_ready = second.isReady();
   if (!second_ready) {
@@ -736,11 +724,11 @@ TYPED_TEST(ScheduleOverlapTest, NonDriverContinuesWithoutHostConsumption) {
   }
   EXPECT_TRUE(second_ready);
   ASSERT_TRUE(std::move(second).get().has_value());
-  EXPECT_EQ(worker.executed_tokens().template item<int32_t>(), 17);
+  EXPECT_EQ(worker.executed_tokens().item<int32_t>(), 17);
 }
 
-TYPED_TEST(ScheduleOverlapTest,
-           EplbNonDriverPublishesTokenlessMetadataWithFixedPolicy) {
+TEST(ScheduleOverlapTest,
+     EplbNonDriverPublishesTokenlessMetadataWithFixedPolicy) {
   ScopedConfigValue<bool> eplb(EPLBConfig::get_instance().enable_eplb(), false);
   ForwardOutput output;
   output.expert_load_data = torch::tensor({3, 5}, torch::kInt64);
@@ -752,8 +740,7 @@ TYPED_TEST(ScheduleOverlapTest,
       EplbWorkerConfig{.enabled = true});
   ScopedConfigValue<bool> changed_eplb(EPLBConfig::get_instance().enable_eplb(),
                                        true);
-  auto step = worker.step_async(step_input<TypeParam>(/*decode=*/false))
-                  .toUnsafeFuture();
+  auto step = worker.step_async(step_input(/*decode=*/false)).toUnsafeFuture();
   step.wait(2s);
   const bool step_ready = step.isReady();
   if (!step_ready) {
@@ -778,15 +765,14 @@ TYPED_TEST(ScheduleOverlapTest,
   EXPECT_EQ(published.prepared_token, 11);
 }
 
-TYPED_TEST(ScheduleOverlapTest, DpDriverPublishesWithoutEplb) {
+TEST(ScheduleOverlapTest, DpDriverPublishesWithoutEplb) {
   ScopedConfigValue<bool> eplb(EPLBConfig::get_instance().enable_eplb(), false);
   const ParallelArgs parallel_args(/*rank=*/2,
                                    /*world_size=*/4,
                                    /*dp_size=*/2,
                                    /*process_group=*/nullptr);
   OverlapTestWorker worker({token_output(17)}, parallel_args);
-  auto step = worker.step_async(step_input<TypeParam>(/*decode=*/false))
-                  .toUnsafeFuture();
+  auto step = worker.step_async(step_input(/*decode=*/false)).toUnsafeFuture();
   step.wait(2s);
   const bool step_ready = step.isReady();
   if (!step_ready) {
@@ -805,11 +791,10 @@ TYPED_TEST(ScheduleOverlapTest, DpDriverPublishesWithoutEplb) {
   ASSERT_EQ(publication_status, std::future_status::ready);
   const ForwardOutput published = publication.get();
   ASSERT_TRUE(published.sample_output.next_tokens.defined());
-  EXPECT_EQ(published.sample_output.next_tokens.template item<int64_t>(), 17);
+  EXPECT_EQ(published.sample_output.next_tokens.item<int64_t>(), 17);
 }
 
-TYPED_TEST(ScheduleOverlapTest,
-           DriverDefersTokenlessInputsAfterFilteredPublication) {
+TEST(ScheduleOverlapTest, DriverDefersTokenlessInputsAfterFilteredPublication) {
   ScopedConfigValue<bool> eplb(EPLBConfig::get_instance().enable_eplb(), false);
   std::promise<void> callback_entered;
   auto entered = callback_entered.get_future();
@@ -843,7 +828,7 @@ TYPED_TEST(ScheduleOverlapTest,
           delete value;
         }));
   });
-  auto first = worker.step_async(step_input<TypeParam>(/*decode=*/false))
+  auto first = worker.step_async(step_input(/*decode=*/false))
                    .toUnsafeFuture()
                    .thenValue([](std::optional<ForwardOutput> output) {
                      return output.has_value();
@@ -859,7 +844,7 @@ TYPED_TEST(ScheduleOverlapTest,
     worker.begin_shutdown();
   }
   const ForwardOutput published = publication.get();
-  auto second = worker.step_async(step_input<TypeParam>(/*decode=*/false))
+  auto second = worker.step_async(step_input(/*decode=*/false))
                     .toUnsafeFuture()
                     .thenValue([](std::optional<ForwardOutput> output) {
                       return output.has_value();
@@ -888,15 +873,14 @@ TYPED_TEST(ScheduleOverlapTest,
   ASSERT_TRUE(completion->synchronize());
   (void)worker.get_last_step_result();
   worker.set_output_hook({});
-  const auto next =
-      worker.step_async(step_input<TypeParam>(/*decode=*/false)).get();
+  const auto next = worker.step_async(step_input(/*decode=*/false)).get();
   EXPECT_TRUE(next.has_value());
   EXPECT_TRUE(owner_released.load());
   EXPECT_FALSE(owner_released_early.load());
 }
 
-TYPED_TEST(ScheduleOverlapTest,
-           DpSpeculativeNonDriverDefersInputsWithoutBlockingNextForward) {
+TEST(ScheduleOverlapTest,
+     DpSpeculativeNonDriverDefersInputsWithoutBlockingNextForward) {
   ScopedConfigValue<bool> eplb(EPLBConfig::get_instance().enable_eplb(), false);
   std::promise<void> callback_entered;
   auto entered = callback_entered.get_future();
@@ -946,7 +930,7 @@ TYPED_TEST(ScheduleOverlapTest,
           delete value;
         }));
   });
-  auto first = worker.step_async(step_input<TypeParam>(/*decode=*/false))
+  auto first = worker.step_async(step_input(/*decode=*/false))
                    .toUnsafeFuture()
                    .thenValue([](std::optional<ForwardOutput> output) {
                      return output.has_value();
@@ -955,7 +939,7 @@ TYPED_TEST(ScheduleOverlapTest,
   const bool first_ready_without_device_completion = first.isReady();
   const std::future_status callback_status = entered.wait_for(2s);
   auto second =
-      worker.step_async(step_input<TypeParam>(/*decode=*/false))
+      worker.step_async(step_input(/*decode=*/false))
           .toUnsafeFuture()
           .thenValue([&](std::optional<ForwardOutput> output) {
             returned_after_device_completion.store(device_finished.load());
@@ -988,15 +972,14 @@ TYPED_TEST(ScheduleOverlapTest,
   ASSERT_NE(prior_completion, nullptr);
   ASSERT_TRUE(prior_completion->synchronize());
   worker.set_output_hook({});
-  const auto next =
-      worker.step_async(step_input<TypeParam>(/*decode=*/false)).get();
+  const auto next = worker.step_async(step_input(/*decode=*/false)).get();
   EXPECT_TRUE(next.has_value());
   EXPECT_TRUE(owner_released.load());
   EXPECT_FALSE(owner_released_early.load());
 }
 
-TYPED_TEST(ScheduleOverlapTest,
-           CacheOnlyNonDriverDefersTokenlessInputsAfterClearingOutput) {
+TEST(ScheduleOverlapTest,
+     CacheOnlyNonDriverDefersTokenlessInputsAfterClearingOutput) {
   ScopedConfigValue<bool> eplb(EPLBConfig::get_instance().enable_eplb(), false);
   for (const ParallelArgs& parallel_args :
        {ParallelArgs(/*rank=*/1,
@@ -1052,7 +1035,7 @@ TYPED_TEST(ScheduleOverlapTest,
             delete value;
           }));
     });
-    auto first = worker.step_async(step_input<TypeParam>(/*decode=*/false))
+    auto first = worker.step_async(step_input(/*decode=*/false))
                      .toUnsafeFuture()
                      .thenValue([](std::optional<ForwardOutput> output) {
                        return output.has_value();
@@ -1060,7 +1043,7 @@ TYPED_TEST(ScheduleOverlapTest,
     first.wait(2s);
     const bool first_ready_without_completion = first.isReady();
     const std::future_status callback_status = entered.wait_for(2s);
-    auto second = worker.step_async(step_input<TypeParam>(/*decode=*/false))
+    auto second = worker.step_async(step_input(/*decode=*/false))
                       .toUnsafeFuture()
                       .thenValue([](std::optional<ForwardOutput> output) {
                         return output.has_value();
@@ -1082,16 +1065,14 @@ TYPED_TEST(ScheduleOverlapTest,
     ASSERT_NE(completion, nullptr);
     ASSERT_TRUE(completion->synchronize());
     worker.set_output_hook({});
-    const auto next =
-        worker.step_async(step_input<TypeParam>(/*decode=*/false)).get();
+    const auto next = worker.step_async(step_input(/*decode=*/false)).get();
     EXPECT_TRUE(next.has_value());
     EXPECT_TRUE(owner_released.load());
     EXPECT_FALSE(owner_released_early.load());
   }
 }
 
-TYPED_TEST(ScheduleOverlapTest,
-           NonDriverShutdownWaitsBeforeReturningRetainedInputs) {
+TEST(ScheduleOverlapTest, NonDriverShutdownWaitsBeforeReturningRetainedInputs) {
   std::promise<void> callback_entered;
   auto entered = callback_entered.get_future();
   std::promise<void> release_callback;
@@ -1133,7 +1114,7 @@ TYPED_TEST(ScheduleOverlapTest,
     forward_exiting.set_value();
   });
   auto step =
-      worker.step_async(step_input<TypeParam>(/*decode=*/false))
+      worker.step_async(step_input(/*decode=*/false))
           .toUnsafeFuture()
           .thenValue([&](std::optional<ForwardOutput> output) {
             returned_after_device_completion.store(device_finished.load());

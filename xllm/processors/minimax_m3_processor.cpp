@@ -35,8 +35,7 @@ namespace xllm {
 std::optional<MiniMaxM3PromptProcessor::VisualGrid>
 MiniMaxM3PromptProcessor::visual_grid(const MMDataItem& item) const {
   const bool video = item.type() == MMType::VIDEO;
-  const auto grid =
-      item.get<torch::Tensor>(video ? "video_grid_thw" : "image_grid_thw");
+  const auto grid = item.get(video ? "video_grid_thw" : "image_grid_thw");
   if (!grid || grid->numel() != 3 ||
       !torch::isIntegralType(grid->scalar_type(), /*includeBool=*/false)) {
     return std::nullopt;
@@ -123,8 +122,7 @@ bool MiniMaxM3PromptProcessor::find_mm_spans(
     return false;
   }
   for (const auto& item : mm_data.items<MMItemVec>()) {
-    const auto embedding =
-        item.get<torch::Tensor>(get_embedding_key(item.type()));
+    const auto embedding = item.get(get_embedding_key(item.type()));
     if (!embedding) {
       continue;
     }

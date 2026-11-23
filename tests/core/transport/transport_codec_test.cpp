@@ -155,6 +155,17 @@ TEST(TransportCodecTest, PackedBufferMatchesRpcPayloadWithoutShmControl) {
   EXPECT_EQ(payload_size, expected.payload().size());
   EXPECT_EQ(std::string(bytes.data() + sizeof(payload_size), payload_size),
             expected.payload());
+
+  ForwardInput decoded;
+  decoded.input_host_sample_count = 1;
+  decoded.sampling_params.logits_indices() =
+      torch::tensor(/*values=*/{0}, /*options=*/torch::kInt32);
+  ASSERT_TRUE(codec.input_read(
+      decoded,
+      torch::Device(/*type=*/torch::kCPU),
+      /*policy=*/InputDeviceMaterializationPolicy::DEFER_TO_WORKER_PREPARE));
+  EXPECT_FALSE(decoded.sampling_params.logits_indices().defined());
+
   EXPECT_TRUE(PackedForwardCodec::can_write_input(input, capacity));
   EXPECT_FALSE(PackedForwardCodec::can_write_input(input, capacity - 1));
   PackedForwardCodec undersized(bytes.data(),

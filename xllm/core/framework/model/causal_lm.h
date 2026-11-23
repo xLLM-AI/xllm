@@ -35,7 +35,7 @@ limitations under the License.
 #include "core/framework/model/model_output.h"
 #include "core/framework/model/model_params.h"
 #include "core/framework/model/model_traits.h"
-#include "core/framework/multimodal/mm_data_item.h"
+#include "core/framework/multimodal/mm_batch_data.h"
 #include "core/framework/quantization/quant_args.h"
 #include "core/framework/state_dict/state_dict.h"
 #include "core/kv_cache/storage/kv_cache.h"
@@ -64,13 +64,14 @@ class CausalLM : public torch::nn::Module, public Model {
   virtual std::vector<torch::Tensor> weight_parameters() { return {}; }
 
   // Native multimodal execution prepares embeddings before decoder forward.
-  virtual MMDict encode(const ModelParams& /*parameters*/) {
+  virtual MMDict encode(const MMBatchData& /*parameters*/) {
     NOT_IMPLEMENTED();
     return {};
   }
 
-  virtual torch::Tensor get_input_embeddings(const torch::Tensor& /*input_ids*/,
-                                             ModelParams& /*parameters*/) {
+  virtual MultimodalEmbeddings get_input_embeddings(
+      const torch::Tensor& /*input_ids*/,
+      const MMBatchData& /*parameters*/) {
     NOT_IMPLEMENTED();
     return {};
   }
@@ -183,7 +184,7 @@ template <typename ModelType>
 class CausalLMImpl final : public CausalLM {
  public:
   static constexpr bool kIsMultimodal =
-      requires(ModelType& model, const ModelParams& params) {
+      requires(ModelType& model, const MMBatchData& params) {
         model->get_multimodal_embeddings(params);
       };
 
@@ -202,15 +203,16 @@ class CausalLMImpl final : public CausalLM {
     return {};
   }
 
-  MMDict encode(const ModelParams& parameters) override {
+  MMDict encode(const MMBatchData& parameters) override {
     if constexpr (kIsMultimodal) {
       return model_->get_multimodal_embeddings(parameters);
     }
     return CausalLM::encode(parameters);
   }
 
-  torch::Tensor get_input_embeddings(const torch::Tensor& input_ids,
-                                     ModelParams& parameters) override {
+  MultimodalEmbeddings get_input_embeddings(
+      const torch::Tensor& input_ids,
+      const MMBatchData& parameters) override {
     if constexpr (kIsMultimodal) {
       return model_->get_input_embeddings(input_ids, parameters);
     }

@@ -85,7 +85,7 @@ std::optional<ForwardOutput> EmbedLLMWorkerImpl::step(
   MULTI_MODEL_STEP_LOCK(LoadConfig::get_instance().enable_vmm_weights());
 
   torch::DeviceGuard device_guard(device_);
-  std::unique_ptr<Stream> stream = device_.current_stream();
+  const auto stream = device_.current_stream();
   CHECK(stream->wait_event(input.runtime.metadata_ready_event))
       << "failed to wait embedding input metadata ready event";
   CHECK_EQ(device_.synchronize_default_stream(), 0)
@@ -100,19 +100,34 @@ std::optional<ForwardOutput> EmbedLLMWorkerImpl::step(
   if (encoder_only) {
     CHECK(sampling_params.is_embeddings())
         << "mm_embed requires an embedding request.";
-    auto encoded = model_->encode(params);
+    CHECK(input.mm_data_.has_value());
+    auto encoded = model_->encode(*input.mm_data_);
     const auto it = encoded.find(get_embedding_key(MMType::IMAGE));
-    auto* images = it == encoded.end()
-                       ? nullptr
-                       : std::get_if<std::vector<torch::Tensor>>(&it->second);
-    if (images == nullptr) {
+    if (it == encoded.end()) {
+      LOG(ERROR) << "Missing image embeddings";
+      return std::nullopt;
+    }
+    if (auto* images = std::get_if<std::vector<torch::Tensor>>(&it->second)) {
+      image_embeddings = std::move(*images);
+    } else if (const auto* packed = std::get_if<torch::Tensor>(&it->second)) {
+      const auto grid = input.mm_data_->get(/*key=*/"image_grid_thw");
+      const int64_t merge = context_.get_model_args().mm_image_merge_size();
+      if (!grid || !grid->defined() || !packed->defined() || merge <= 0) {
+        LOG(ERROR) << "Invalid packed image embeddings or grid";
+        return std::nullopt;
+      }
+      const auto sizes = grid->prod(/*dim=*/-1)
+                             .floor_divide(merge * merge)
+                             .to(/*device=*/torch::kCPU, /*dtype=*/torch::kLong)
+                             .contiguous();
+      image_embeddings = packed->split_with_sizes(
+          at::IntArrayRef(sizes.data_ptr<int64_t>(), sizes.numel()), /*dim=*/0);
+    } else {
       LOG(ERROR) << "Invalid 'image|embedding' in encode output.";
       return std::nullopt;
     }
-    image_embeddings = std::move(*images);
   } else {
-    model_output = model_executor_->forward(
-        input.token_ids, input.positions, kv_caches_, params);
+    model_output = forward_model(input);
   }
   CHECK_EQ(device_.synchronize_default_stream(), 0)
       << "Failed to synchronize embedding forward";
@@ -122,8 +137,7 @@ std::optional<ForwardOutput> EmbedLLMWorkerImpl::step(
     return std::nullopt;
   }
   if (encoder_only) {
-    return group_image_embeddings(params.multimodal->mm_data,
-                                  std::move(image_embeddings));
+    return group_image_embeddings(*input.mm_data_, std::move(image_embeddings));
   }
 
   torch::Tensor hidden_states =
