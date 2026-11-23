@@ -66,7 +66,7 @@ TEST(GraphExecutionInputTest, SnapshotSurvivesAdapterDestruction) {
 }
 
 TEST(GraphExecutionInputTest, SharesTensorStorageWhileIsolatingTensorHandles) {
-  ModelParams source(/*is_multimodal=*/true);
+  ModelParams source;
   source.embedding.input_embedding = torch::ones({1, 3});
   GraphExecutionInput input(source);
   ModelParams& prepared = input.mutable_params();

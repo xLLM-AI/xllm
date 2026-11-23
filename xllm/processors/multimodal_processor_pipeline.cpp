@@ -86,9 +86,8 @@ std::vector<bool> MultimodalProcessorPipeline::tokenize_batch(
     const bool succeeded =
         tokenizer_->batch_encode(*pending, &tokens, add_special_tokens);
     COUNTER_ADD(tokenization_latency_seconds, timer.elapsed_seconds());
-    CHECK_LE(tokens.size(), pending->size());
-    CHECK(succeeded ? tokens.size() == pending->size()
-                    : tokens.size() < pending->size());
+    CHECK((succeeded ? tokens.size() == pending->size()
+                     : tokens.size() < pending->size()));
     for (size_t j = 0; j < tokens.size(); ++j) {
       token_ids[offset + j] = std::move(tokens[j]);
       pad_to_max_length(token_ids[offset + j]);
@@ -104,20 +103,6 @@ std::vector<bool> MultimodalProcessorPipeline::tokenize_batch(
     pending = &suffix;
   }
   return encoded;
-}
-
-void MultimodalProcessorPipeline::assign_mm_hash_keys(const MMInput& mm_input,
-                                                      MMData& mm_data) const {
-  const std::vector<MMInputItem>& input_items = mm_input.items();
-  MMItemVec& output_items = mm_data.items<MMItemVec>();
-  CHECK_EQ(input_items.size(), output_items.size());
-  for (size_t index = 0; index < input_items.size(); ++index) {
-    const std::optional<XXH3Key>& hash_key = input_items[index].hash_key;
-    if (hash_key.has_value()) {
-      output_items[index].mutable_state().mutable_schedule_data().key =
-          hash_key.value();
-    }
-  }
 }
 
 void MultimodalProcessorPipeline::pad_to_max_length(

@@ -790,7 +790,7 @@ ForwardInput ForwardInputBuilder::build_forward_input() {
     batch_mm_data_vec.insert(batch_mm_data_vec.end(),
                              state_.scheduled_mm_data_vec.begin(),
                              state_.scheduled_mm_data_vec.end());
-    input_params.multimodal->mm_data.batch(std::move(batch_mm_data_vec));
+    forward_input.mm_data_->batch(std::move(batch_mm_data_vec));
   }
 
   util::pad_2d_vector(state_.block_tables_vec, /*pad_value=*/0);

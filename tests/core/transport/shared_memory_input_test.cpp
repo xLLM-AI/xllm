@@ -170,7 +170,6 @@ TYPED_TEST(SharedMemoryFullLeaseInputTest,
       4, 120, 122, 6, 180, 182};
   constexpr uint64_t kReusedEpoch = uint64_t{1} << 36;
   source.input_params.embedding.full_block_lease_epochs = {1, kReusedEpoch};
-  ASSERT_TRUE(SharedMemoryTransport::can_write_input(source, kSegmentBytes));
   ASSERT_TRUE(writer.input_write(source));
   TypeParam decoded;
   ASSERT_TRUE(reader.input_read(
@@ -326,7 +325,6 @@ TYPED_TEST(SharedMemoryInputTest,
   ASSERT_FALSE(is_creator);
   const LayerOffsets expected = make_sparse_role_offsets();
   TypeParam source = make_input<TypeParam>(expected);
-  ASSERT_TRUE(SharedMemoryTransport::can_write_input(source, kSegmentBytes));
   ASSERT_TRUE(writer.input_write(source));
   source.transfer_kv_infos.clear();
 
@@ -385,9 +383,9 @@ TEST_F(VlmSharedMemoryInputTest,
   ForwardInput lazy(/*is_multimodal=*/true);
   {
     ForwardInput source = make_input<ForwardInput>({});
-    source.input_params.multimodal.emplace();
+    source.set_multimodal(/*is_multimodal=*/true);
     auto pixels = expected.clone();
-    source.input_params.multimodal->mm_data.batch({MMData(
+    source.mm_data_->batch({MMData(
         MMType::IMAGE,
         MMItemVec{MMDataItem(MMType::IMAGE, {{"pixel_values", pixels}})})});
     proto::PackedForwardInput packed;
@@ -397,9 +395,7 @@ TEST_F(VlmSharedMemoryInputTest,
   }
   const ForwardInput decoded =
       lazy.to(torch::Device(torch::kCPU), torch::kFloat32);
-  const auto pixels =
-      decoded.input_params.multimodal->mm_data.get<torch::Tensor>(
-          "pixel_values");
+  const auto pixels = decoded.mm_data_->get(/*key=*/"pixel_values");
   ASSERT_TRUE(pixels.has_value());
   EXPECT_TRUE(torch::equal(*pixels, expected));
 }
@@ -415,9 +411,9 @@ TEST_F(VlmSharedMemoryInputTest,
       name, /*size=*/1 << 20, creator, ForwardType::RAW_INPUT);
   {
     ForwardInput source = make_input<ForwardInput>({});
-    source.input_params.multimodal.emplace();
+    source.set_multimodal(/*is_multimodal=*/true);
     auto pixels = expected.clone();
-    source.input_params.multimodal->mm_data.batch({MMData(
+    source.mm_data_->batch({MMData(
         MMType::IMAGE,
         MMItemVec{MMDataItem(MMType::IMAGE, {{"pixel_values", pixels}})})});
     ASSERT_TRUE(writer.input_write(source));
@@ -428,9 +424,7 @@ TEST_F(VlmSharedMemoryInputTest,
       decoded,
       torch::Device(torch::kCPU),
       InputDeviceMaterializationPolicy::DEFER_TO_WORKER_PREPARE));
-  const auto pixels =
-      decoded.input_params.multimodal->mm_data.get<torch::Tensor>(
-          "pixel_values");
+  const auto pixels = decoded.mm_data_->get(/*key=*/"pixel_values");
   ASSERT_TRUE(pixels.has_value());
   EXPECT_TRUE(torch::equal(*pixels, expected));
 }

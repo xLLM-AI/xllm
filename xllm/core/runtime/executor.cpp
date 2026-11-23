@@ -16,9 +16,11 @@ limitations under the License.
 #include "core/runtime/executor.h"
 
 #include <c10/util/Exception.h>
+#include <glog/logging.h>
 
 #include "core/framework/config/model_config.h"
 #include "core/framework/model/causal_vlm.h"
+#include "core/framework/multimodal/mm_batch_data.h"
 #include "core/runtime/executor_impl_factory.h"
 #include "platform/platform.h"
 
@@ -31,7 +33,7 @@ Executor::Executor(CausalLM* model,
   if (executor_type.empty()) {
     if (ModelConfig::is_python_model_impl(context.get_model_impl())) {
       executor_type = "python";
-    } else if (dynamic_cast<CausalVLM*>(model)) {
+    } else if (dynamic_cast<CausalVLM*>(model) != nullptr) {
       executor_type = "vlm";
     } else {
       executor_type = options.enable_graph() ? Platform::type_str() : "llm";
@@ -54,8 +56,12 @@ void Executor::clear_multimodal_cache() { impl_->clear_multimodal_cache(); }
 ModelOutput Executor::forward(const torch::Tensor& tokens,
                               const torch::Tensor& positions,
                               std::vector<KVCache>& kv_caches,
-                              ModelParams& params) {
-  return impl_->run(tokens, positions, kv_caches, params);
+                              ModelParams& params,
+                              MMBatchData* mm_data) {
+  if (mm_data == nullptr || !mm_data->valid()) {
+    return impl_->run(tokens, positions, kv_caches, params);
+  }
+  return impl_->run_multimodal(tokens, positions, kv_caches, params, *mm_data);
 }
 
 void ExecutorImpl::write_context_kv(const torch::Tensor& /*target_hidden*/,
@@ -74,6 +80,14 @@ void Executor::write_context_kv(const torch::Tensor& target_hidden,
                                 const std::vector<KVCache>& kv_caches,
                                 const ModelParams& params) {
   impl_->write_context_kv(target_hidden, positions, slots, kv_caches, params);
+}
+
+ModelOutput ExecutorImpl::run_multimodal(const torch::Tensor& /*unused*/,
+                                         const torch::Tensor& /*unused*/,
+                                         std::vector<KVCache>& /*unused*/,
+                                         ModelParams& /*unused*/,
+                                         MMBatchData& /*unused*/) {
+  LOG(FATAL) << "Executor does not support multimodal input";
 }
 
 void Executor::prepare_graph_input(const torch::Tensor& tokens,
