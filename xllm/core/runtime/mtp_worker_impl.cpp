@@ -1466,8 +1466,6 @@ bool MTPWorkerImpl::can_prelaunch_next_first_draft(
 void MTPWorkerImpl::submit_pending_first_draft(
     const ParallelInput& target_parallel,
     const ForwardInput& draft_input) {
-  CHECK(!pending_draft_context_.has_value())
-      << "MTP first-draft prelaunch was not consumed";
   auto& pending = pending_draft_context_.emplace();
   pending.dp_global_token_nums = target_parallel.dp_global_token_nums;
   pending.raw_dp_global_token_nums = target_parallel.raw_dp_global_token_nums;

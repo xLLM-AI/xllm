@@ -207,9 +207,7 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
     eplb_executor_->start_eplb_step(input.input_params.expert.eplb_info);
   }
 
-  // call model executor forward to get hidden states
-  auto model_output =
-      forward_model(input.token_ids, input.positions, input.input_params);
+  auto model_output = forward_model(input);
   if (eplb_executor_ != nullptr) {
     eplb_executor_->finish_eplb_step();
   }
@@ -276,8 +274,7 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
   bool should_sync_default_stream = true;
 #if defined(USE_NPU)
   should_sync_default_stream =
-      !return_model_output ||
-      !can_skip_npu_graph_decode_sync(input.input_params.meta);
+      !return_model_output || !can_skip_npu_graph_decode_sync(input);
 #endif
   if (sync_policy != ForwardSyncPolicy::NO_SYNC && should_sync_default_stream) {
     int ret = device_.synchronize_default_stream();

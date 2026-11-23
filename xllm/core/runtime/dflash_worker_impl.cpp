@@ -86,7 +86,6 @@ bool DFlashWorkerImpl::prepare_draft_metadata(ForwardInput& query_input) {
   auto& params = query_input.input_params;
   auto& meta = params.meta;
   params.attn_metadata.reset();
-  params.clear_linear_attention_state();
   params.attention.host.is_causal =
       draft_impl_->context_.get_model_args().attention_args().causal();
   const int32_t num_decode_tokens_per_req =

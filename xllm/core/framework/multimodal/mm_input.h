@@ -31,25 +31,7 @@ limitations under the License.
 namespace xllm {
 
 struct MMInputItem {
-  class IVisitor {
-   public:
-    virtual ~IVisitor() = default;
-    virtual bool visit(const MMInputItem& item) = 0;
-  };
-
   void clear() { *this = MMInputItem(); }
-
-  std::optional<torch::Tensor> get_decode_data(MMType type_) const {
-    if (type_ == MMType::IMAGE) {
-      return decode_image;
-    } else if (type_ == MMType::VIDEO) {
-      return decode_video;
-    } else if (type_ == MMType::AUDIO) {
-      return decode_audio;
-    } else {
-      return std::nullopt;
-    }
-  }
 
   bool has_type(MMType type_) const { return (type & type_) != 0; }
 
@@ -112,25 +94,6 @@ class MMInput {
                   std::make_move_iterator(inputs.end()));
   }
 
-  std::vector<torch::Tensor> get_decode_data(MMType type) const {
-    std::vector<torch::Tensor> vec;
-
-    for (const auto& item : items_) {
-      if (item.has_type(type)) {
-        if (item.is_embedding()) {
-          continue;
-        }
-        auto t = item.get_decode_data(type);
-        if (t) {
-          vec.emplace_back(*t);
-        }
-      }
-    }
-    return vec;
-  }
-
-  bool foreach (MMInputItem::IVisitor& v) const;
-
   MMPayload& payload() { return payload_; }
   const MMPayload& payload() const { return payload_; }
 
@@ -192,10 +155,6 @@ class MMInputTransfer {
   MMErrCode trans_parallel(const MMContentVec& mmc,
                            std::vector<MMInputItem>& inputs,
                            MMPayload& payload);
-  MMErrCode trans(const MMContentVec& mmc,
-                  std::vector<MMInputItem>& inputs,
-                  MMPayload& payload);
-
   std::unique_ptr<MMHandlerSet> mm_handlers_;
   std::unique_ptr<ThreadPool> threadpool_;
 };

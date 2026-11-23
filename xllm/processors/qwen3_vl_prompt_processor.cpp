@@ -210,7 +210,7 @@ bool Qwen3VLPromptProcessor::find_mm_spans(
     int32_t first_token = *(vision_start_it + 1);
     if (first_token == image_token_id_) {
       auto& item = mm_items[global_mm_index];
-      const auto grid = item.get<torch::Tensor>("image_grid_thw");
+      const auto grid = item.get(/*key=*/"image_grid_thw");
       if (video_frames_left != 0 || item.type() != MMType::IMAGE ||
           !grid.has_value() ||
           length != grid->prod().item<int64_t>() / merge_length ||

@@ -131,35 +131,27 @@ bool add_sampling_to_plan(const SamplingParameters& source,
          plan.add(source.filter_bitmask(), target.filter_bitmask());
 }
 
-template <typename Attention>
-bool add_attention_to_plan(const Attention& source,
-                           Attention& target,
+bool add_attention_to_plan(const AttentionDeviceInput& source,
+                           AttentionDeviceInput& target,
                            ForwardInputBufferPlan& plan) {
-  return plan.add(source.device.q_seq_lens, target.device.q_seq_lens) &&
-         plan.add(source.device.kv_seq_lens, target.device.kv_seq_lens) &&
-         plan.add(source.device.q_cu_seq_lens, target.device.q_cu_seq_lens) &&
-         plan.add(source.device.new_cache_slots,
-                  target.device.new_cache_slots) &&
-         plan.add(source.device.block_tables, target.device.block_tables) &&
-         plan.add(source.device.shared_full_block_table,
-                  target.device.shared_full_block_table) &&
-         plan.add(source.device.shared_full_slot_mapping,
-                  target.device.shared_full_slot_mapping) &&
-         plan.add(source.device.paged_kv_indptr,
-                  target.device.paged_kv_indptr) &&
-         plan.add(source.device.paged_kv_indices,
-                  target.device.paged_kv_indices) &&
-         plan.add(source.device.paged_kv_last_page_len,
-                  target.device.paged_kv_last_page_len) &&
-         plan.add(source.device.kv_cache_tokens_nums,
-                  target.device.kv_cache_tokens_nums) &&
-         plan.add(source.device.history_compressed_kv,
-                  target.device.history_compressed_kv) &&
-         plan.add(source.device.history_k_rope, target.device.history_k_rope) &&
-         plan.add(source.device.ring_cur_seqlen,
-                  target.device.ring_cur_seqlen) &&
-         plan.add(source.device.ring_cache_seqlen,
-                  target.device.ring_cache_seqlen);
+  return plan.add(source.q_seq_lens, target.q_seq_lens) &&
+         plan.add(source.kv_seq_lens, target.kv_seq_lens) &&
+         plan.add(source.q_cu_seq_lens, target.q_cu_seq_lens) &&
+         plan.add(source.new_cache_slots, target.new_cache_slots) &&
+         plan.add(source.block_tables, target.block_tables) &&
+         plan.add(source.shared_full_block_table,
+                  target.shared_full_block_table) &&
+         plan.add(source.shared_full_slot_mapping,
+                  target.shared_full_slot_mapping) &&
+         plan.add(source.paged_kv_indptr, target.paged_kv_indptr) &&
+         plan.add(source.paged_kv_indices, target.paged_kv_indices) &&
+         plan.add(source.paged_kv_last_page_len,
+                  target.paged_kv_last_page_len) &&
+         plan.add(source.kv_cache_tokens_nums, target.kv_cache_tokens_nums) &&
+         plan.add(source.history_compressed_kv, target.history_compressed_kv) &&
+         plan.add(source.history_k_rope, target.history_k_rope) &&
+         plan.add(source.ring_cur_seqlen, target.ring_cur_seqlen) &&
+         plan.add(source.ring_cache_seqlen, target.ring_cache_seqlen);
 }
 
 void copy_forward_request_metadata(const ForwardInput& source,
@@ -202,11 +194,9 @@ bool materialize_contiguous_input(const ForwardInput& source,
                                   const torch::Device& device,
                                   ForwardInput& target) {
   const auto& source_params = source.input_params;
-  if (source.has_multimodal()) {
-    if (source_params.multimodal->mm_data.valid() ||
-        !source_params.multimodal->deep_stacks.empty()) {
-      return false;
-    }
+  if ((source.mm_data_ && source.mm_data_->valid()) ||
+      !source_params.embedding.deep_stacks_.empty()) {
+    return false;
   }
   set_host_views(source, target);
   if ((source.token_ids.defined() && !target.token_ids_host.defined()) ||
@@ -219,31 +209,36 @@ bool materialize_contiguous_input(const ForwardInput& source,
   auto& target_embedding = target_params.embedding;
   ForwardInputBufferPlan plan;
   if (!plan.add(target.token_ids_host, target.token_ids) ||
-      !add_attention_to_plan(
-          source_params.attention, target_params.attention, plan) ||
+      !add_attention_to_plan(source_params.attention.device,
+                             target_params.attention.device,
+                             plan) ||
       !plan.add(source_embedding.input_embedding,
                 target_embedding.input_embedding) ||
-      !plan.add(source_embedding.linear_state_indices,
-                target_embedding.linear_state_indices) ||
       !plan.add(source_embedding.mtp_bootstrap_embeddings,
                 target_embedding.mtp_bootstrap_embeddings) ||
       !plan.add(source_params.graph.attn_mask, target_params.graph.attn_mask) ||
       !plan.add(source_params.graph.tiling_data,
                 target_params.graph.tiling_data) ||
       !add_sampling_to_plan(
-          source.sampling_params, target.sampling_params, plan)) {
-    return false;
-  }
-
-  if (!plan.add(detail::normalize_positions_for_device(target.positions_host),
+          source.sampling_params, target.sampling_params, plan) ||
+      !plan.add(detail::normalize_positions_for_device(target.positions_host),
                 target.positions)) {
     return false;
   }
 
+  const auto [write_indices, read_indices] =
+      source_embedding.materialize_linear_state_indices(/*device=*/torch::kCPU);
+  const bool shared_linear_state_indices = read_indices.is_same(write_indices);
+  if (!plan.add(write_indices, target_embedding.linear_state_indices) ||
+      (!shared_linear_state_indices &&
+       !plan.add(read_indices, target_embedding.linear_state_read_indices))) {
+    return false;
+  }
   target.input_params = source_params.clone();
   target.sampling_params = source.sampling_params;
   target_embedding.input_embedding = torch::Tensor();
   target_embedding.linear_state_indices = torch::Tensor();
+  target_embedding.linear_state_read_indices = torch::Tensor();
   target_embedding.mtp_bootstrap_embeddings = torch::Tensor();
   target_params.graph.attn_mask = torch::Tensor();
   target_params.graph.tiling_data = torch::Tensor();
@@ -256,54 +251,14 @@ bool materialize_contiguous_input(const ForwardInput& source,
         /*non_blocking=*/true);
     plan.bind_device_views(target.runtime.device_input_buffer);
   }
+  if (shared_linear_state_indices) {
+    target_embedding.linear_state_read_indices =
+        target_embedding.linear_state_indices;
+  }
 
   copy_forward_metadata(source, target);
   target.runtime.device_tensors_ready = true;
   return true;
-}
-
-ForwardInput prepare_forward_input(const ForwardInput& source,
-                                   const torch::Device& device,
-                                   torch::ScalarType dtype) {
-  const bool is_vlm = source.has_multimodal();
-  if (source.runtime.input_host_buffer_has_layout) {
-    ForwardInput target;
-    if (detail::unpack_from_input_host_buffer(source, target, device, dtype)) {
-      if (target.runtime.device_tensors_ready) {
-        if (is_vlm) {
-          target.runtime.input_host_buffer_has_layout = false;
-        }
-        return target;
-      }
-      return target.to(device, dtype);
-    }
-  }
-
-  if (detail::supports_contiguous_input_buffer(device.type()) &&
-      ExecutionConfig::get_instance().use_contiguous_input_buffer()) {
-    ForwardInput target;
-    if (materialize_contiguous_input(source, device, target)) {
-      return target;
-    }
-  }
-
-  ForwardInput target;
-  set_host_views(source, target);
-  target.token_ids =
-      safe_to(source.host_token_ids(), device, /*non_blocking=*/true);
-  target.positions = detail::normalize_positions_for_device(
-      safe_to(source.host_positions(), device, /*non_blocking=*/true));
-  target.input_params = source.input_params.to(device);
-  target.sampling_params = source.sampling_params.to(device, dtype);
-  copy_forward_metadata(source, target);
-  target.runtime.input_host_buffer = source.runtime.input_host_buffer;
-  target.runtime.device_input_buffer = source.runtime.device_input_buffer;
-  if (!is_vlm) {
-    target.runtime.input_host_buffer_has_layout =
-        source.runtime.input_host_buffer_has_layout;
-  }
-  target.runtime.device_tensors_ready = true;
-  return target;
 }
 
 void copy_forward_clone_fields(const ForwardInput& source,
@@ -316,24 +271,30 @@ void copy_forward_clone_fields(const ForwardInput& source,
   target.token_ids_host = source.token_ids_host;
   target.positions_host = source.positions_host;
   target.sampling_params = source.sampling_params;
-}
-
-void clear_independent_draft_mapping(AttentionInput& attention,
-                                     bool shared_full_cache) {
-  if (!shared_full_cache) {
-    attention.host.shared_full_block_table = torch::Tensor();
-    attention.host.shared_full_slot_mapping = torch::Tensor();
-    attention.device.shared_full_block_table = torch::Tensor();
-    attention.device.shared_full_slot_mapping = torch::Tensor();
-  }
+  target.input_params = source.input_params.clone();
 }
 
 }  // namespace
 
+ForwardInput::ForwardInput(bool is_multimodal) {
+  set_multimodal(is_multimodal);
+}
+
+bool ForwardInput::has_multimodal() const { return mm_data_.has_value(); }
+
+void ForwardInput::set_multimodal(bool is_multimodal) {
+  input_params.embedding.deep_stacks_.clear();
+  if (is_multimodal) {
+    mm_data_.emplace();
+  } else {
+    mm_data_.reset();
+  }
+}
+
 ForwardInput ForwardInput::clone() const {
   ForwardInput target;
   copy_forward_clone_fields(*this, target);
-  target.input_params = input_params.clone();
+  target.mm_data_ = mm_data_;
   return target;
 }
 
@@ -346,28 +307,73 @@ ForwardInput ForwardInput::to(const torch::Device& device,
     }
     return target;
   }
-  return prepare_forward_input(*this, device, dtype);
+  const bool is_vlm = has_multimodal();
+  if (runtime.input_host_buffer_has_layout) {
+    ForwardInput target;
+    if (detail::unpack_from_input_host_buffer(*this, target, device, dtype)) {
+      if (target.runtime.device_tensors_ready) {
+        if (is_vlm) {
+          target.runtime.input_host_buffer_has_layout = false;
+        }
+        return target;
+      }
+      return target.to(device, dtype);
+    }
+  }
+
+  if (detail::supports_contiguous_input_buffer(device.type()) &&
+      ExecutionConfig::get_instance().use_contiguous_input_buffer()) {
+    ForwardInput target(is_vlm);
+    if (materialize_contiguous_input(*this, device, target)) {
+      return target;
+    }
+  }
+
+  ForwardInput target;
+  set_host_views(*this, target);
+  target.token_ids = safe_to(host_token_ids(), device, /*non_blocking=*/true);
+  target.positions = detail::normalize_positions_for_device(
+      safe_to(host_positions(), device, /*non_blocking=*/true));
+  target.input_params = input_params.to(device);
+  if (is_vlm) {
+    target.mm_data_ = mm_data_->copy_to(device);
+  }
+  target.sampling_params = sampling_params.to(device, dtype);
+  copy_forward_metadata(*this, target);
+  target.runtime.input_host_buffer = runtime.input_host_buffer;
+  target.runtime.device_input_buffer = runtime.device_input_buffer;
+  target.runtime.input_host_buffer_has_layout =
+      !is_vlm && runtime.input_host_buffer_has_layout;
+  target.runtime.device_tensors_ready = true;
+  return target;
 }
 
 ForwardInput make_llm_draft_input(const ForwardInput& target,
                                   bool shared_full_cache) {
-  CHECK(!target.has_multimodal() ||
-        !target.runtime.input_host_buffer_has_layout ||
+  const bool is_vlm = target.has_multimodal();
+  CHECK(!is_vlm || !target.runtime.input_host_buffer_has_layout ||
         target.runtime.device_tensors_ready)
       << "Cannot create an LLM draft input from an unmaterialized packed VLM "
          "input.";
-  ForwardInput draft = target.clone();
-  draft.input_params.multimodal.reset();
-  if (target.has_multimodal()) {
-    draft.input_params.embedding.linear_state_slot_rows.clear();
-    draft.input_params.embedding.full_block_slot_rows.clear();
-    draft.input_params.embedding.full_block_lease_epochs.clear();
+  ForwardInput draft;
+  copy_forward_clone_fields(target, draft);
+  auto& params = draft.input_params;
+  params.embedding.deep_stacks_.clear();
+  if (is_vlm) {
+    params.embedding.linear_state_slot_rows.clear();
+    params.embedding.full_block_slot_rows.clear();
+    params.embedding.full_block_lease_epochs.clear();
     draft.input_host_sample_count = kUnknownPackedSampleCount;
     draft.runtime.input_host_buffer_has_layout = false;
   }
-  draft.input_params.clear_linear_attention_state();
-  clear_independent_draft_mapping(draft.input_params.attention,
-                                  shared_full_cache);
+  params.clear_linear_attention_state();
+  if (!shared_full_cache) {
+    params.attention.host.shared_full_block_table = torch::Tensor();
+    params.attention.host.shared_full_slot_mapping = torch::Tensor();
+    params.attention.host.shared_full_read_padding_page = 0;
+    params.attention.device.shared_full_block_table = torch::Tensor();
+    params.attention.device.shared_full_slot_mapping = torch::Tensor();
+  }
   return draft;
 }
 

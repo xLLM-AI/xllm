@@ -33,7 +33,7 @@ limitations under the License.
 
 namespace xllm {
 
-class VlmExecutorImpl : public ExecutorImpl {
+class VlmExecutorImpl final : public ExecutorImpl {
  public:
   VlmExecutorImpl(CausalLM* model,
                   const ModelArgs& args,
@@ -48,6 +48,12 @@ class VlmExecutorImpl : public ExecutorImpl {
                   std::vector<KVCache>& kv_caches,
                   ModelParams& params) override;
 
+  ModelOutput run_multimodal(const torch::Tensor& tokens,
+                             const torch::Tensor& positions,
+                             std::vector<KVCache>& kv_caches,
+                             ModelParams& params,
+                             MMBatchData& mm_data) override;
+
   void prepare_graph_input(const torch::Tensor& tokens,
                            const torch::Tensor& positions,
                            std::vector<KVCache>& kv_caches,
@@ -55,20 +61,21 @@ class VlmExecutorImpl : public ExecutorImpl {
 
   void set_dp_process_group(ProcessGroup* group) override;
 
-  virtual MMDict encode(const ModelParams& params);
-
-  // not own
-  CausalVLM* model_;
-  ModelArgs args_;
-  torch::Device device_;
-  runtime::Options options_;
-  std::unique_ptr<ExecutorImpl> llm_executor_;
-  std::unique_ptr<EncoderCache> encoder_cache_;
-
  private:
+  ModelOutput run_impl(const torch::Tensor& tokens,
+                       const torch::Tensor& positions,
+                       std::vector<KVCache>& kv_caches,
+                       ModelParams& params,
+                       MMBatchData* mm_data);
+
   torch::Tensor collapse_mrope_decode_positions(
       const torch::Tensor& positions) const;
+
+  CausalVLM* model_;
+  const bool enable_graph_;
+  const bool uses_mrope_;
+  std::unique_ptr<ExecutorImpl> llm_executor_;
+  std::unique_ptr<EncoderCache> encoder_cache_;
 };
-// Q: backend device ?
 REGISTER_EXECUTOR("vlm", VlmExecutorImpl);
 }  // namespace xllm

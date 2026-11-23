@@ -32,7 +32,7 @@ class ProcessorCache final {
   ~ProcessorCache() = default;
 
   std::optional<MMDataItem> lookup(const XXH3Key& key);
-  void insert(const XXH3Key& key, const MMDataItem& item);
+  void insert(const MMDataItem& item);
   void clear();
 
  private:

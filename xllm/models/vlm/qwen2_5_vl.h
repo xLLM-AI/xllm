@@ -448,17 +448,6 @@ class Qwen2_5_VisionTransformerImpl : public torch::nn::Module {
 };
 TORCH_MODULE(Qwen2_5_VisionTransformer);
 
-struct Qwen2_5_VLImageInputs {
-  torch::Tensor pixel_values;
-  torch::Tensor image_grid_thw;
-};
-
-struct Qwen2_5_VLVideoInputs {
-  torch::Tensor pixel_values_videos;
-  torch::Tensor video_grid_thw;
-  torch::Tensor second_per_grid_ts;
-};
-
 class Qwen2_5_VLForConditionalGenerationImpl : public torch::nn::Module {
  public:
   Qwen2_5_VLForConditionalGenerationImpl(const ModelContext& context)
@@ -469,107 +458,18 @@ class Qwen2_5_VLForConditionalGenerationImpl : public torch::nn::Module {
     language_model_ =
         register_module("language_model", QWen2ForCausalLM(context));
   }
-  void prepare_encoder_input(
-      const ModelParams& input_params,
-      std::optional<Qwen2_5_VLImageInputs>& image_inputs,
-      std::optional<Qwen2_5_VLVideoInputs>& video_inputs) {
-    const auto& mm_data = input_params.multimodal->mm_data;
-    torch::Tensor pixel_values;
-    if (const auto& res = mm_data.get<torch::Tensor>("pixel_values"))
-      pixel_values = res.value();
-
-    torch::Tensor image_grid_thw;
-    if (const auto& res = mm_data.get<torch::Tensor>("image_grid_thw"))
-      image_grid_thw = res.value();
-
-    torch::Tensor pixel_values_videos;
-    if (const auto& res = mm_data.get<torch::Tensor>("pixel_values_videos"))
-      pixel_values_videos = res.value();
-
-    torch::Tensor video_grid_thw;
-    if (const auto& res = mm_data.get<torch::Tensor>("video_grid_thw"))
-      video_grid_thw = res.value();
-
-    torch::Tensor second_per_grid_ts;
-    if (const auto& res = mm_data.get<torch::Tensor>("second_per_grid_ts"))
-      second_per_grid_ts = res.value();
-
-    if (pixel_values.defined() && image_grid_thw.defined())
-      image_inputs = Qwen2_5_VLImageInputs{pixel_values, image_grid_thw};
-
-    if (pixel_values_videos.defined() && video_grid_thw.defined() &&
-        second_per_grid_ts.defined())
-      video_inputs = Qwen2_5_VLVideoInputs{
-          pixel_values_videos, video_grid_thw, second_per_grid_ts};
+  MMDict get_multimodal_embeddings(const MMBatchData& mm_data) {
+    return mm_data.encode_visual_inputs([this](MMType::Value,
+                                               const torch::Tensor& pixels,
+                                               const torch::Tensor& grid) {
+      return visual_(pixels.to(options_), grid);
+    });
   }
 
-  MMDict get_multimodal_embeddings(const ModelParams& input_params) {
-    std::optional<Qwen2_5_VLImageInputs> image_input;
-    std::optional<Qwen2_5_VLVideoInputs> video_input;
-    prepare_encoder_input(input_params, image_input, video_input);
-    auto merge_size = model_args_.mm_image_merge_size();
-    MMDict multimodal_embeds;
-    if (image_input) {
-      // visual
-      auto image_embeds = visual_(image_input->pixel_values.to(options_),
-                                  image_input->image_grid_thw);
-      auto image_tokens =
-          (image_input->image_grid_thw.prod(-1) / merge_size / merge_size)
-              .cpu()
-              .contiguous()
-              .to(torch::kLong);
-
-      std::vector<int64_t> image_tokens_vec(
-          image_tokens.data_ptr<int64_t>(),
-          image_tokens.data_ptr<int64_t>() + image_tokens.numel());
-      multimodal_embeds["image|embedding"] =
-          image_embeds.split(image_tokens_vec, /*dim=*/0);
-    }
-    if (video_input) {
-      // visual
-      auto video_embeds = visual_(video_input->pixel_values_videos.to(options_),
-                                  video_input->video_grid_thw);
-      auto video_tokens =
-          (video_input->video_grid_thw.prod(-1) / merge_size / merge_size)
-              .cpu()
-              .contiguous()
-              .to(torch::kLong);
-      std::vector<int64_t> video_tokens_vec(
-          video_tokens.data_ptr<int64_t>(),
-          video_tokens.data_ptr<int64_t>() + video_tokens.numel());
-
-      multimodal_embeds["video|embedding"] =
-          video_embeds.split(video_tokens_vec, /*dim=*/0);
-    }
-    return multimodal_embeds;
-  }
-
-  torch::Tensor merge_multimodal_embeddings(
-      torch::Tensor inputs_embeds,
-      const torch::Tensor& multimodal_embeds,
-      const torch::Tensor& is_multimodal) {
-    inputs_embeds.index_put_({is_multimodal}, multimodal_embeds);
-    return inputs_embeds;
-  }
-
-  torch::Tensor get_input_embeddings(const torch::Tensor input_ids,
-                                     const ModelParams& input_params) {
-    const auto& mm_data = input_params.multimodal->mm_data;
-    auto inputs_embeds = language_model_->get_input_embeddings(input_ids);
-    auto merge_modality = [&](const std::string& embed_key,
-                              const std::string& mask_key) {
-      auto emb = mm_data.get<torch::Tensor>(embed_key);
-      if (!emb.has_value()) return;
-      auto mask = mm_data.get<torch::Tensor>(mask_key);
-      if (!mask.has_value()) return;
-      inputs_embeds =
-          merge_multimodal_embeddings(inputs_embeds, emb.value(), mask.value());
-    };
-
-    merge_modality("image|embedding", "image|mask");
-    merge_modality("video|embedding", "video|mask");
-
-    return inputs_embeds;
+  MultimodalEmbeddings get_input_embeddings(const torch::Tensor& input_ids,
+                                            const MMBatchData& mm_data) {
+    return mm_data.merge_visual_embeddings(
+        language_model_->get_input_embeddings(input_ids));
   }
 
   ModelOutput forward(const torch::Tensor& tokens,

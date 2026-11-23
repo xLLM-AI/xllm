@@ -187,12 +187,14 @@ PyAttentionMetadataView::PyAttentionMetadataView(
     CHECK_EQ(params.embedding.linear_state_read_ids.size(),
              static_cast<size_t>(linear_state_indices_.numel()))
         << "linear-state read ids must align with Python metadata rows";
-    linear_state_read_indices_ = params.embedding.linear_state_read_indices;
-    if (!linear_state_read_indices_.defined()) {
-      materialize_linear_state_indices(params.embedding,
-                                       linear_state_indices_.device());
-      linear_state_read_indices_ = params.embedding.linear_state_read_indices;
+    auto& read_indices = params.embedding.linear_state_read_indices;
+    if (!read_indices.defined()) {
+      read_indices =
+          params.embedding
+              .materialize_linear_state_indices(linear_state_indices_.device())
+              .second;
     }
+    linear_state_read_indices_ = read_indices;
   }
   raw_dp_execution_token_counts_ =
       params.parallel.raw_dp_global_token_nums.empty()

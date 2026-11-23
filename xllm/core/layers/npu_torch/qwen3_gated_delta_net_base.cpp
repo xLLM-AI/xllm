@@ -419,30 +419,39 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
   torch::Tensor ssm_cache = kv_cache.get_ssm_cache();
   torch::Device device = mixed_qkv.device();
   torch::Tensor conv_weight = conv1d_->weight();
-  torch::Tensor logical_state_indices =
-      get_linear_state_indices(input_params, device);
   const int64_t checkpoint_stride = kv_cache.linear_checkpoint_stride();
   const bool checkpointed_decode =
       checkpoint_stride > 1 && seq_len > 1 &&
       input_params.meta.batch_forward_type.is_decode();
-  const torch::Tensor conv_state_indices = kv_cache.physical_row_indices(
-      logical_state_indices, KVCacheTensorRole::CONV);
+  const bool prefill = !checkpointed_decode && is_any_prefill;
+  const auto& validity_mask = input_params.linear_state_validity_mask;
+  if (prefill) {
+    CHECK_EQ(validity_mask.size(),
+             input_params.embedding.linear_state_ids.size())
+        << "linear state validity mask must be sequence-scoped.";
+  }
+  const auto logical_state_indices =
+      get_linear_state_indices(input_params, device);
+  const bool is_static_shared = kv_cache.is_static_shared();
   torch::Tensor linear_state_base_indices =
-      kv_cache.is_static_shared()
+      is_static_shared
           ? kv_cache.physical_row_indices(logical_state_indices,
-                                          KVCacheTensorRole::SSM)
+                                          /*role=*/KVCacheTensorRole::SSM)
           : build_linear_state_base_indices(logical_state_indices,
                                             checkpoint_stride);
-  if (!checkpointed_decode && is_any_prefill) {
-    torch::IntArrayRef num_accepted_tokens_opt;
-    std::vector<int64_t> linear_state_indices_vec(
-        input_params.embedding.linear_state_ids.begin(),
-        input_params.embedding.linear_state_ids.end());
-    if (kv_cache.is_static_shared()) {
-      for (int64_t& index : linear_state_indices_vec) {
-        index = kv_cache.physical_row_index(index, KVCacheTensorRole::CONV);
+  std::vector<int64_t> linear_state_indices_host;
+  if (checkpointed_decode || prefill) {
+    const auto& ids = input_params.embedding.linear_state_ids;
+    linear_state_indices_host.assign(ids.begin(), ids.end());
+    if (is_static_shared) {
+      for (int64_t& index : linear_state_indices_host) {
+        index = kv_cache.physical_row_index(index,
+                                            /*role=*/KVCacheTensorRole::CONV);
       }
     }
+  }
+  if (prefill) {
+    torch::IntArrayRef num_accepted_tokens_opt;
     torch::Tensor conv_input = reshape_qkvz_unpad(attn_metadata, mixed_qkv);
 
     const bool direct_qkv_model_supported =
@@ -455,21 +464,22 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
         input_params.parallel.query_start_loc.size() ==
             static_cast<size_t>(batch_size + 1) &&
         input_params.embedding.linear_state_ids.size() ==
-            static_cast<size_t>(batch_size) &&
-        input_params.linear_state_validity_mask.size() ==
             static_cast<size_t>(batch_size);
     int64_t total_valid_tokens = 0;
-    bool direct_qkv_lengths_valid = direct_qkv_metadata_available;
-    if (direct_qkv_metadata_available) {
+    bool direct_qkv_lengths_valid =
+        direct_qkv_model_supported && direct_qkv_metadata_available;
+    if (direct_qkv_lengths_valid) {
       for (const int32_t valid_len : attn_metadata.q_seq_lens_vec()) {
-        direct_qkv_lengths_valid =
-            direct_qkv_lengths_valid && valid_len >= 0 && valid_len <= seq_len;
+        if (valid_len < 0 || valid_len > seq_len) {
+          direct_qkv_lengths_valid = false;
+          break;
+        }
         total_valid_tokens += valid_len;
       }
     }
     const bool direct_qkv_sequence_supported =
-        direct_qkv_model_supported && direct_qkv_lengths_valid &&
-        conv_input.dim() == 2 && total_valid_tokens == conv_input.size(0);
+        direct_qkv_lengths_valid && conv_input.dim() == 2 &&
+        total_valid_tokens == conv_input.size(/*dim=*/0);
     const bool direct_qkv_shape_supported =
         direct_qkv_sequence_supported && conv_input.size(1) == local_conv_dim &&
         conv_weight.dim() == 2 && conv_weight.size(0) == 4 &&
@@ -490,8 +500,8 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
               conv_weight,
               conv_cache,
               torch::IntArrayRef(input_params.parallel.query_start_loc),
-              torch::IntArrayRef(linear_state_indices_vec),
-              torch::IntArrayRef(input_params.linear_state_validity_mask),
+              torch::IntArrayRef(linear_state_indices_host),
+              torch::IntArrayRef(validity_mask),
               local_q_heads,
               local_v_heads,
               head_k_dim_,
@@ -504,28 +514,16 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
           conv_cache,
           std::optional<torch::Tensor>(),  // bias (no bias for qwen3)
           torch::IntArrayRef(input_params.parallel.query_start_loc),
-          torch::IntArrayRef(linear_state_indices_vec),
-          torch::IntArrayRef(input_params.linear_state_validity_mask),
+          torch::IntArrayRef(linear_state_indices_host),
+          torch::IntArrayRef(validity_mask),
           num_accepted_tokens_opt,
           xllm::npu::kCausalConv1dActivationSilu,
           xllm::npu::kCausalConv1dGraphPadSlotId,
           xllm::npu::kCausalConv1dRunModeForward);
-
-      mixed_qkv = reshape_projected_tokens_with_pad(attn_metadata, mixed_qkv);
-      mixed_qkv = mixed_qkv.transpose(1, 2);
     }
   } else {
     torch::Tensor conv_input = reshape_qkvz_unpad(attn_metadata, mixed_qkv);
     if (checkpointed_decode) {
-      std::vector<int64_t> linear_state_indices_host(
-          input_params.embedding.linear_state_ids.begin(),
-          input_params.embedding.linear_state_ids.end());
-      if (kv_cache.is_static_shared()) {
-        for (int64_t& index : linear_state_indices_host) {
-          index = kv_cache.physical_row_index(index,
-                                              /*role=*/KVCacheTensorRole::CONV);
-        }
-      }
       const auto& accepted_host = input_params.num_accepted_tokens_host;
       const auto default_accepted =
           accepted_host.empty() ? std::vector<int64_t>(batch_size, /*value=*/1)
@@ -547,7 +545,8 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
       conv1d_params.x = conv_input_2d;
       conv1d_params.conv_state = conv_cache;
       conv1d_params.weight = conv_weight;
-      conv1d_params.conv_state_indices = conv_state_indices;
+      conv1d_params.conv_state_indices = kv_cache.physical_row_indices(
+          logical_state_indices, /*role=*/KVCacheTensorRole::CONV);
       conv1d_params.query_start_loc = attn_metadata.q_cu_seq_lens;
       conv1d_params.max_query_len = attn_metadata.max_query_len();
       mixed_qkv = xllm::kernel::causal_conv1d_update(conv1d_params);
@@ -556,8 +555,10 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
             {conv_input.size(/*dim=*/0), -1, mixed_qkv.size(/*dim=*/-1)});
       }
     }
-    mixed_qkv = reshape_projected_tokens_with_pad(attn_metadata, mixed_qkv);
-    mixed_qkv = mixed_qkv.transpose(1, 2);
+  }
+  if (!used_direct_prefill_qkv) {
+    mixed_qkv = reshape_projected_tokens_with_pad(attn_metadata, mixed_qkv)
+                    .transpose(/*dim0=*/1, /*dim1=*/2);
   }
   const bool use_fused_sigmoid_gdn_decode =
       fla_ssm_state_layout && !is_any_prefill && checkpoint_stride == 1;
@@ -693,12 +694,8 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
     // Shape: [batch_size, num_heads, head_k_dim, head_v_dim]
     torch::Tensor initial_state_tensor =
         torch::index_select(ssm_cache, 0, linear_state_base_indices);
-    CHECK_EQ(input_params.linear_state_validity_mask.size(),
-             input_params.embedding.linear_state_ids.size())
-        << "linear state validity mask must be sequence-scoped.";
-    for (size_t i = 0; i < input_params.linear_state_validity_mask.size();
-         ++i) {
-      if (input_params.linear_state_validity_mask[i] == 0) {
+    for (size_t i = 0; i < validity_mask.size(); ++i) {
+      if (validity_mask[i] == 0) {
         initial_state_tensor.select(0, static_cast<int64_t>(i)).fill_(0.0);
       }
     }

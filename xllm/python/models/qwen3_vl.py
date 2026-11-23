@@ -738,47 +738,7 @@ class Qwen3VLModel(nn.Module):
 # ---------------------------------------------------------------------------
 
 
-def _scatter_multimodal(
-    inputs_embeds: torch.Tensor,
-    deepstack_acc: torch.Tensor | None,
-    embeds: torch.Tensor,
-    mask: torch.Tensor,
-    visual_dim: int,
-    num_level: int,
-) -> None:
-    """Scatter one modality's embeddings into ``inputs_embeds`` + deepstack buffer.
-
-    Splits ``embeds`` (last dim = ``visual_dim * (1 + num_level)``) into the main
-    projection (``visual_dim``) and the multiscale / deepstack part
-    (``num_level * visual_dim``). The main part overwrites the ``inputs_embeds``
-    rows selected by ``mask``; the multiscale part is written into ``deepstack_acc``
-    at the same rows. ``mask`` is a boolean over the flattened batch selecting one
-    modality's placeholder-token positions; image and video masks are disjoint, so
-    accumulation across modalities never collides.
-
-    Assumes every multimodal token of the modality is in the current batch (i.e.
-    enable_chunked_prefill=False). In-place: both tensors are mutated.
-    """
-    if num_level > 0:
-        main, multiscale = torch.split(embeds, [visual_dim, visual_dim * num_level], dim=-1)
-    else:
-        main = embeds
-        multiscale = None
-    inputs_embeds[mask] = main.to(inputs_embeds.dtype)
-    if multiscale is not None:
-        assert deepstack_acc is not None
-        deepstack_acc[mask] = multiscale.to(deepstack_acc.dtype)
-
-
 class Qwen3VLForConditionalGeneration(PyModelBase):
-    """Qwen3-VL top-level model: ViT + LLM + lm_head.
-
-    The ``self.model`` attribute (required by ``PyModelBase``) is the
-    :class:`Qwen3VLModel` LLM.  Vision encoding and embedding merge happen
-    in :meth:`encode` and :meth:`get_input_embeddings`, which are called
-    before the runner drives ``self.model``.
-    """
-
     model: Qwen3VLModel
     lm_head: ColumnParallelLinear
 
@@ -795,14 +755,9 @@ class Qwen3VLForConditionalGeneration(PyModelBase):
         text_cfg.mrope_section = list(mrope_section)
 
         self.text_cfg = text_cfg
+        self.vision_cfg = vision_cfg
         self.image_token_id = int(config.get("image_token_id", 151655))
         self.video_token_id = int(config.get("video_token_id", 151656))
-        self.vision_start_token_id = int(config.get("vision_start_token_id", 151652))
-        self.vision_end_token_id = int(config.get("vision_end_token_id", 151653))
-
-        # Deepstack parameters
-        self.deepstack_num_level = len(vision_cfg.deepstack_visual_indexes)
-        self.visual_dim = vision_cfg.out_hidden_size
 
         # Vision tower
         self.vision_model = Qwen3VLVisionTransformer(
@@ -867,51 +822,37 @@ class Qwen3VLForConditionalGeneration(PyModelBase):
         image_embeds: torch.Tensor | None = None,
         video_embeds: torch.Tensor | None = None,
     ) -> MultimodalEmbeddings:
-        """Stage 2: merge text + multimodal embeddings.
+        if image_embeds is None and video_embeds is None:
+            return MultimodalEmbeddings(self.model.embed_tokens(input_ids), deepstack_input_embeds=())
 
-        Each present modality's embedding is scattered at its placeholder-token
-        positions (``image_token_id`` for still images, ``video_token_id`` for
-        video) into ``inputs_embeds``; the multiscale part is accumulated into a
-        shared deepstack buffer. The two masks are disjoint, so image and video
-        coexist in one batch.
-
-        The C++ gather selects the current chunk's visual rows. Return both
-        decoder inputs explicitly so a later request cannot overwrite them.
-        """
-        inputs_embeds = self.model.embed_tokens(input_ids)
-
-        modalities: list[tuple[torch.Tensor, int]] = []
-        if image_embeds is not None:
-            modalities.append((image_embeds, self.image_token_id))
-        if video_embeds is not None:
-            modalities.append((video_embeds, self.video_token_id))
-
-        if not modalities:
-            return MultimodalEmbeddings(inputs_embeds, deepstack_input_embeds=())
-
-        visual_dim = self.visual_dim
-        num_level = self.deepstack_num_level
-        seq_len = input_ids.shape[0]
-
-        deepstack_acc: torch.Tensor | None = None
-        if num_level > 0:
-            deepstack_acc = torch.zeros(
-                seq_len,
-                num_level * visual_dim,
-                dtype=inputs_embeds.dtype,
-                device=inputs_embeds.device,
-            )
-
-        for embeds, token_id in modalities:
-            mask = input_ids == token_id
-            if not mask.any():
+        visual_dim = self.vision_cfg.out_hidden_size
+        num_level = len(self.vision_cfg.deepstack_visual_indexes)
+        flat_ids = input_ids.reshape(-1)
+        indexed_visual_embeddings: list[tuple[torch.Tensor, torch.Tensor]] = []
+        for embeds, token_id in ((image_embeds, self.image_token_id), (video_embeds, self.video_token_id)):
+            if embeds is None:
                 continue
-            _scatter_multimodal(inputs_embeds, deepstack_acc, embeds, mask, visual_dim, num_level)
+            indices = (flat_ids == token_id).nonzero().flatten()
+            if indices.numel() == 0:
+                continue
+            expected_shape = (indices.numel(), visual_dim * (num_level + 1))
+            if tuple(embeds.shape) != expected_shape:
+                raise ValueError(f"visual embedding shape {tuple(embeds.shape)} does not match {expected_shape}")
+            indexed_visual_embeddings.append((indices, embeds))
+
+        inputs_embeds = self.model.embed_tokens(input_ids)
+        flat_input_embeddings = inputs_embeds.flatten(0, -2)
+        deepstack_acc = inputs_embeds.new_zeros((flat_ids.numel(), num_level * visual_dim)) if num_level else None
+        for indices, embeds in indexed_visual_embeddings:
+            embeds = embeds.to(inputs_embeds)
+            flat_input_embeddings.index_copy_(0, indices, embeds[:, :visual_dim])
+            if deepstack_acc is not None:
+                deepstack_acc.index_copy_(0, indices, embeds[:, visual_dim:])
 
         deepstack_inputs: tuple[torch.Tensor, ...] = ()
         if deepstack_acc is not None:
-            deepstack_acc = deepstack_acc.view(seq_len, num_level, visual_dim)
-            deepstack_inputs = tuple(deepstack_acc[:, i, :].contiguous() for i in range(num_level))
+            layers = deepstack_acc.view(flat_ids.numel(), num_level, visual_dim).unbind(1)
+            deepstack_inputs = tuple(layer.contiguous() for layer in layers)
         return MultimodalEmbeddings(inputs_embeds, deepstack_input_embeds=deepstack_inputs)
 
     # ------------------------------------------------------------------

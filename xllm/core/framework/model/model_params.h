@@ -17,7 +17,6 @@ limitations under the License.
 
 #include <cstdint>
 #include <memory>
-#include <optional>
 #include <vector>
 
 #include "core/framework/model/domain_attention_input.h"
@@ -28,11 +27,6 @@ namespace xllm {
 class ModelParams final {
  public:
   ModelParams() = default;
-  explicit ModelParams(bool is_multimodal) {
-    if (is_multimodal) {
-      multimodal.emplace();
-    }
-  }
   ModelParams& operator=(const ModelParams&) = delete;
   ModelParams(ModelParams&&) = default;
   ModelParams& operator=(ModelParams&&) = default;
@@ -45,9 +39,6 @@ class ModelParams final {
     params.attention = attention.to(device);
     params.embedding = embedding.to(device);
     params.parallel = parallel.to(device);
-    if (multimodal.has_value()) {
-      params.multimodal = multimodal->to(device);
-    }
     params.expert = expert.to(device);
     params.graph = graph.to(device);
     params.linear_state_validity_mask = linear_state_validity_mask;
@@ -61,14 +52,12 @@ class ModelParams final {
       params.multi_block_tables.emplace_back(
           safe_to(table, table.options().device(torch::kCPU), true));
     }
-    materialize_linear_state_indices(params.embedding, device);
 #if defined(USE_MUSA)
     params.attn_metadata = attn_metadata;
 #endif
     return params;
   }
 
-  bool has_multimodal() const { return multimodal.has_value(); }
   bool record_layer(uint32_t layer_idx, const torch::Device& device) const {
 #if defined(USE_NPU)
     if (parallel.layer_synchronizer) {
@@ -99,8 +88,6 @@ class ModelParams final {
   AttentionInput attention;
   EmbeddingInput embedding;
   ParallelInput parallel;
-  // Presence identifies a VLM, including decode steps without visual data.
-  std::optional<VlmVisionInput> multimodal;
   ExpertInput expert;
   GraphInput graph;
   std::vector<torch::Tensor> multi_block_tables;

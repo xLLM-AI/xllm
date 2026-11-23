@@ -16,14 +16,13 @@ limitations under the License.
 #include <glog/logging.h>
 #include <torch/torch.h>
 
+#include <iterator>
 #include <memory>
+#include <numeric>
 #include <optional>
-#include <utility>
 
 #include "common/metrics.h"
-#include "core/kv_cache/storage/kv_cache.h"
 #include "framework/model/causal_vlm.h"
-#include "framework/model/model_params.h"
 #include "models/model_registry.h"
 #include "options.h"
 #include "util/timer.h"
@@ -48,61 +47,56 @@ bool MMEmbedVLMWorkerImpl::init_model(ModelContext& context) {
 
 std::optional<ForwardOutput> MMEmbedVLMWorkerImpl::step(
     const ForwardInput& input) {
-  torch::DeviceGuard device_guard(device_);
-  auto ret = device_.synchronize_default_stream();
-
-  Timer timer;
-
-  // TODO remove language params in only vision model forward.
-  // TODO to adapt multi stream parallel later, just use [0] temporarily
-  // all tensors should be on the same device as model
-  auto params = input.input_params.to(device_);
   CHECK(input.sampling_params.is_embeddings())
       << "Only mm embedding is supported.";
+  const auto& mm_data = input.mm_data_.value();
 
-  // call model executor forward to get hidden states
-  CausalVLM* vlm_model = dynamic_cast<CausalVLM*>(model_.get());
-  CHECK(vlm_model != nullptr) << "Model is not a CausalVLM.";
-  auto encode_output = vlm_model->encode(params);
-  const auto it = encode_output.find("image|embedding");
-  if (it == encode_output.end() ||
-      !std::holds_alternative<std::vector<torch::Tensor>>(it->second)) {
+  torch::DeviceGuard device_guard(device_);
+  const auto stream = device_.current_stream();
+  CHECK(stream->wait_event(input.runtime.metadata_ready_event))
+      << "failed to wait ForwardInput metadata ready event";
+
+  Timer timer;
+  auto* vlm_model = static_cast<CausalVLM*>(model_.get());
+  const auto encode_output = vlm_model->encode(mm_data);
+  CHECK_EQ(stream->synchronize(), 0) << "multimodal embedding forward failed";
+  const auto it = encode_output.find(get_embedding_key(/*type=*/MMType::IMAGE));
+  const auto* packed = it == encode_output.end()
+                           ? nullptr
+                           : std::get_if<torch::Tensor>(&it->second);
+  if (packed == nullptr) {
     LOG(ERROR) << "Invalid 'image|embedding' in encode output.";
     return std::nullopt;
   }
-  const auto& mm_embeddings = std::get<std::vector<torch::Tensor>>(it->second);
-
-  ret = device_.synchronize_default_stream();
   COUNTER_ADD(execution_latency_seconds_model, timer.elapsed_seconds());
 
   if (!driver_) {
     return std::nullopt;
   }
 
-  // driver prepare model output
+  const auto& mm_data_vec = mm_data.mm_data_vec();
+  std::vector<int64_t> item_token_counts;
+  item_token_counts.reserve(std::accumulate(
+      mm_data_vec.begin(),
+      mm_data_vec.end(),
+      size_t{0},
+      [](size_t count, const MMData& seq) { return count + seq.size(); }));
+  for (const auto& seq : mm_data_vec) {
+    for (const auto& item : seq.items<MMItemVec>()) {
+      item_token_counts.push_back(item.state().mm_token_num());
+    }
+  }
+  auto embeddings = packed->split_with_sizes(item_token_counts, /*dim=*/0);
 
   ForwardOutput output;
-  SampleOutput sample_output;
-  // Group the flattened per-image embeddings by sequence, using each sequence's
-  // image count from the host-side mm_data. Outer = sequence, inner = images.
-  const auto& mm_data_vec =
-      input.input_params.multimodal->mm_data.mm_data_vec();
-  sample_output.mm_embeddings.reserve(mm_data_vec.size());
-  size_t image_idx = 0;
-  for (const auto& seq_mm_data : mm_data_vec) {
-    const size_t seq_image_count = seq_mm_data.size();
-    std::vector<torch::Tensor> seq_mm_embeddings;
-    seq_mm_embeddings.reserve(seq_image_count);
-    for (size_t i = 0; i < seq_image_count; ++i) {
-      CHECK_LT(image_idx, mm_embeddings.size());
-      seq_mm_embeddings.emplace_back(mm_embeddings[image_idx++]);
-    }
-    sample_output.mm_embeddings.emplace_back(std::move(seq_mm_embeddings));
+  auto& mm_embeddings = output.sample_output.mm_embeddings;
+  mm_embeddings.reserve(mm_data_vec.size());
+  auto next = std::make_move_iterator(embeddings.begin());
+  for (const auto& seq : mm_data_vec) {
+    const auto end = next + seq.size();
+    mm_embeddings.emplace_back(next, end);
+    next = end;
   }
-  CHECK_EQ(image_idx, mm_embeddings.size())
-      << "mm_embedding count mismatch: grouped " << image_idx << " but got "
-      << mm_embeddings.size();
-  output.sample_output = sample_output;
 
   return output;
 }

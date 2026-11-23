@@ -35,7 +35,6 @@ limitations under the License.
 #include "core/framework/multimodal/mm_batch_data.h"
 #include "core/framework/multimodal/mm_data.h"
 #include "core/framework/multimodal/mm_visitor.h"
-#include "core/framework/multimodal/multimodal_utils.h"
 #include "core/layers/common/attention_metadata.h"
 #include "core/layers/common/attention_metadata_builder.h"
 #include "core/platform/platform.h"
@@ -66,6 +65,66 @@ py::object py_layer_synchronizer(const ModelParams& params) {
   (void)params;
 #endif
   return py::none();
+}
+
+MMDict encode_python_mm_inputs(const py::object& top_model,
+                               const MMBatchData& encoder_inputs) {
+  const auto& inputs = encoder_inputs.data();
+  const auto get_tensor = [&inputs](const MMKey& key) {
+    const auto it = inputs.find(key);
+    return it == inputs.end() ? torch::Tensor()
+                              : std::get<torch::Tensor>(it->second);
+  };
+  const auto pixel_values = get_tensor(/*key=*/"pixel_values");
+  const auto image_grid_thw = get_tensor(/*key=*/"image_grid_thw");
+  const auto pixel_values_videos = get_tensor(/*key=*/"pixel_values_videos");
+  const auto video_grid_thw = get_tensor(/*key=*/"video_grid_thw");
+  const auto input_features = get_tensor(/*key=*/"input_features");
+  const auto speech_lengths = get_tensor(/*key=*/"speech_lengths");
+  CHECK_EQ(input_features.defined(), speech_lengths.defined())
+      << "input_features and speech_lengths must be provided together";
+  const auto audio_meta = input_features.defined()
+                              ? get_tensor(/*key=*/"audio_encode_meta")
+                              : torch::Tensor();
+  CHECK(!input_features.defined() || audio_meta.defined())
+      << "Missing audio encoder metadata";
+  const bool encode_image_with_inputs =
+      pixel_values.defined() &&
+      py::hasattr(top_model, /*name=*/"encode_with_inputs");
+  CHECK(!pixel_values.defined() || encode_image_with_inputs ||
+        image_grid_thw.defined())
+      << "Missing image encoder grid";
+  CHECK(!pixel_values_videos.defined() || video_grid_thw.defined())
+      << "Missing video encoder grid";
+
+  MMDict encoded;
+  const auto encode_visual = [&](const torch::Tensor& pixels,
+                                 const torch::Tensor& grid,
+                                 MMType type) {
+    encoded[get_embedding_key(type)] =
+        top_model.attr(/*key=*/"encode")(pixels, grid).cast<torch::Tensor>();
+  };
+  if (encode_image_with_inputs) {
+    py::dict py_inputs;
+    for (const auto& [key, value] : inputs) {
+      py_inputs[py::str(key)] = py::cast(value);
+    }
+    encoded[get_embedding_key(/*type=*/MMType::IMAGE)] =
+        top_model.attr(/*key=*/"encode_with_inputs")(py_inputs)
+            .cast<torch::Tensor>();
+  } else if (pixel_values.defined()) {
+    encode_visual(pixel_values, image_grid_thw, /*type=*/MMType::IMAGE);
+  }
+  if (pixel_values_videos.defined()) {
+    encode_visual(pixel_values_videos, video_grid_thw, /*type=*/MMType::VIDEO);
+  }
+  if (audio_meta.defined()) {
+    encoded[get_embedding_key(/*type=*/MMType::AUDIO)] =
+        top_model
+            .attr(/*key=*/"encode")(input_features, speech_lengths, audio_meta)
+            .cast<std::vector<torch::Tensor>>();
+  }
+  return encoded;
 }
 
 py::object mtp_topk_indices(const ModelParams& params) {
@@ -327,6 +386,22 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
                                 const torch::Tensor& positions,
                                 std::vector<KVCache>& kv_caches,
                                 ModelParams& params) {
+  return run_impl(tokens, positions, kv_caches, params, /*mm_data=*/nullptr);
+}
+
+ModelOutput PyExecutorImpl::run_multimodal(const torch::Tensor& tokens,
+                                           const torch::Tensor& positions,
+                                           std::vector<KVCache>& kv_caches,
+                                           ModelParams& params,
+                                           MMBatchData& mm_data) {
+  return run_impl(tokens, positions, kv_caches, params, &mm_data);
+}
+
+ModelOutput PyExecutorImpl::run_impl(const torch::Tensor& tokens,
+                                     const torch::Tensor& positions,
+                                     std::vector<KVCache>& kv_caches,
+                                     ModelParams& params,
+                                     MMBatchData* mm_batch_data) {
   torch::NoGradGuard no_grad;
   PyCausalLM::set_active_instance(py_causal_lm_);
 
@@ -385,103 +460,31 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
 
   // Full encoder outputs belong to the MM items; the shared gather selects
   // this step's chunk rows and builds modality masks before Python merges them.
-  if (params.has_multimodal() && params.multimodal->mm_data.valid()) {
-    auto& mm_data = params.multimodal->mm_data;
-    if (encoder_cache_) {
-      EncoderCacheLookupVisitor lookup(encoder_cache_.get());
-      CHECK(mm_data.foreach (lookup));
-    }
-    EncoderInputGatherVisitor input_gather;
-    CHECK(mm_data.foreach (input_gather));
-    CHECK(input_gather.finish(mm_data));
+  if (mm_batch_data != nullptr) {
+    auto& mm_data = *mm_batch_data;
+    const auto& top_model = py_causal_lm_->python_model();
+    prepare_mm_embeddings(mm_data,
+                          device_,
+                          params.attention.host.kv_seq_lens,
+                          params.attention.host.q_seq_lens,
+                          encoder_cache_.get(),
+                          [&top_model](const MMBatchData& encoder_inputs) {
+                            return encode_python_mm_inputs(top_model,
+                                                           encoder_inputs);
+                          });
 
-    torch::Tensor pixel_values =
-        mm_data.get<torch::Tensor>("pixel_values").value_or(torch::Tensor());
-    torch::Tensor image_grid_thw =
-        mm_data.get<torch::Tensor>("image_grid_thw").value_or(torch::Tensor());
-    torch::Tensor pixel_values_videos =
-        mm_data.get<torch::Tensor>("pixel_values_videos")
-            .value_or(torch::Tensor());
-    torch::Tensor video_grid_thw =
-        mm_data.get<torch::Tensor>("video_grid_thw").value_or(torch::Tensor());
-
-    torch::Tensor input_features =
-        mm_data.get<torch::Tensor>("input_features").value_or(torch::Tensor());
-    torch::Tensor speech_lengths =
-        mm_data.get<torch::Tensor>("speech_lengths").value_or(torch::Tensor());
-    CHECK_EQ(input_features.defined(), speech_lengths.defined())
-        << "input_features and speech_lengths must be provided together";
-
-    py::object top_model = py_causal_lm_->python_model();
-    MMDict encoded;
-    // Models whose image encoder needs every gathered multimodal key (e.g.
-    // DeepSeek-OCR's separate global-view and crop tensors) expose
-    // encode_with_inputs; they take over the whole batch dict and the
-    // per-modality 2-argument encode branches below are skipped. The
-    // pixel_values guard keeps chunked prefill safe: later chunks see their
-    // image items already embedded, EncoderInputGatherVisitor skips them,
-    // and the gathered dict is empty — encoding is skipped, and
-    // EncoderEmbeddingGatherVisitor below re-slices the per-item embeddings
-    // stored by the first chunk.
-    if (py::hasattr(top_model, "encode_with_inputs") &&
-        pixel_values.defined()) {
-      py::dict inputs;
-      for (const auto& [key, value] : mm_data.data()) {
-        inputs[py::str(key)] = py::cast(value);
-      }
-      torch::Tensor raw =
-          top_model.attr("encode_with_inputs")(inputs).cast<torch::Tensor>();
-      encoded[get_embedding_key(MMType::IMAGE)] =
-          split_by_token_nums(raw, get_mm_token_nums(mm_data, MMType::IMAGE));
-    } else if (pixel_values.defined() && image_grid_thw.defined()) {
-      torch::Tensor raw = top_model.attr("encode")(pixel_values, image_grid_thw)
-                              .cast<torch::Tensor>();
-      encoded[get_embedding_key(MMType::IMAGE)] =
-          split_by_token_nums(raw, get_mm_token_nums(mm_data, MMType::IMAGE));
-    }
-    if (pixel_values_videos.defined() && video_grid_thw.defined()) {
-      torch::Tensor raw =
-          top_model.attr("encode")(pixel_values_videos, video_grid_thw)
-              .cast<torch::Tensor>();
-      encoded[get_embedding_key(MMType::VIDEO)] =
-          split_by_token_nums(raw, get_mm_token_nums(mm_data, MMType::VIDEO));
-    }
-    if (input_features.defined()) {
-      torch::Tensor audio_meta = mm_data.get<torch::Tensor>("audio_encode_meta")
-                                     .value_or(torch::Tensor());
-      CHECK(audio_meta.defined()) << "Missing audio encoder metadata";
-      encoded[get_embedding_key(MMType::AUDIO)] =
-          top_model.attr("encode")(input_features, speech_lengths, audio_meta)
-              .cast<std::vector<torch::Tensor>>();
-    }
-
-    EncoderOutputScatterVisitor scatter(encoded);
-    CHECK(mm_data.foreach (scatter));
-    CHECK(scatter.finish());
-    if (encoder_cache_) {
-      EncoderCacheInsertVisitor insert(encoder_cache_.get());
-      CHECK(mm_data.foreach (insert));
-    }
-    EncoderEmbeddingGatherVisitor gather(device_,
-                                         mm_data.type(),
-                                         params.attention.host.kv_seq_lens,
-                                         params.attention.host.q_seq_lens);
-    CHECK(mm_data.foreach (gather));
-    CHECK(gather.finish(mm_data));
-
-    py::object image_embeds = optional_tensor(
-        mm_data.get<torch::Tensor>(get_embedding_key(MMType::IMAGE)));
-    py::object video_embeds = optional_tensor(
-        mm_data.get<torch::Tensor>(get_embedding_key(MMType::VIDEO)));
-    py::object audio_embeds = optional_tensor(
-        mm_data.get<torch::Tensor>(get_embedding_key(MMType::AUDIO)));
+    py::object image_embeds =
+        optional_tensor(mm_data.get(get_embedding_key(/*type=*/MMType::IMAGE)));
+    py::object video_embeds =
+        optional_tensor(mm_data.get(get_embedding_key(/*type=*/MMType::VIDEO)));
+    py::object audio_embeds =
+        optional_tensor(mm_data.get(get_embedding_key(/*type=*/MMType::AUDIO)));
     if (!image_embeds.is_none() || !video_embeds.is_none() ||
         !audio_embeds.is_none()) {
       py::kwargs embedding_kwargs;
       if (!audio_embeds.is_none()) {
-        const auto audio_mask = mm_data.get<torch::Tensor>("audio|mask");
+        const auto audio_mask = mm_data.get(/*key=*/"audio|mask");
         CHECK(audio_mask.has_value());
-        CHECK_EQ(audio_mask->numel(), execution_tokens.numel());
         embedding_kwargs["audio_embeds"] = audio_embeds;
         embedding_kwargs["audio_mask"] =
             audio_mask->view(execution_tokens.sizes());
@@ -493,21 +496,13 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
     }
   }
 
-  // --- mRoPE: collapse [3, N] decode positions to 1-D ---
-  // Only PURE decode collapses to 1-D: decode rows are identical
-  // (forward_input_builder get_mrope_positions), and mRoPE(p,p,p) == standard
-  // RoPE at p, so a single row feeds the captured aclgraph's 1-D
-  // static_positions unchanged. Chunked/mixed prefill (is_prefill=false but
-  // is_chunked_prefill=true) still needs the full [3, N] for the Python mRoPE
-  // path, so it is excluded here. The 2-D shape itself is the mRoPE signal:
-  // non-mRoPE models never receive 2-D positions, so no config flag is needed.
-  torch::Tensor positions_arg = positions;
-  if (positions.dim() == 2 && !attn_metadata->is_prefill() &&
-      !attn_metadata->is_chunked_prefill()) {
-    positions_arg = positions.slice(/*dim=*/0, /*start=*/0, /*end=*/1)
-                        .squeeze(0)
-                        .contiguous();
-  }
+  // Pure decode has identical mRoPE rows and feeds the graph a 1-D position
+  // tensor. Prefill uses all three axes.
+  const auto positions_arg =
+      positions.dim() == 2 && !attn_metadata->is_prefill() &&
+              !attn_metadata->is_chunked_prefill()
+          ? positions.select(/*dim=*/0, /*index=*/0).contiguous()
+          : positions;
 
   py::object expert_load_data = optional_tensor(params.expert.expert_load_data);
   py::object eplb_decode_token_mask =

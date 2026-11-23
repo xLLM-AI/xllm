@@ -29,10 +29,8 @@ class OxygenModelImpl : public QWen3ModelImpl {
                       torch::Tensor positions,
                       std::vector<KVCache>& kv_caches,
                       const ModelParams& input_params) override {
-    const bool use_deepstack = input_params.has_multimodal() &&
-                               !input_params.multimodal->deep_stacks.empty();
     ModelParams input_params_new = input_params.clone();
-    std::vector<torch::Tensor> deep_stacks;
+    const auto& deep_stacks = input_params.embedding.deep_stacks_;
 
     if (tokens.numel() == 0) {
       tokens = torch::tensor({1}).to(torch::kInt32).to(tokens.device());
@@ -45,11 +43,6 @@ class OxygenModelImpl : public QWen3ModelImpl {
     } else {
       h = embed_tokens_(tokens);
     }
-    if (use_deepstack) {
-      deep_stacks =
-          input_params.multimodal->deep_stacks;  // [num_deepstack, hidden_size]
-    }
-
     auto& dp_token_nums = input_params_new.parallel.dp_global_token_nums;
     std::replace(dp_token_nums.begin(), dp_token_nums.end(), 0, 1);
     if (!input_params_new.attn_metadata) {
@@ -77,10 +70,8 @@ class OxygenModelImpl : public QWen3ModelImpl {
         return ModelOutput();
       }
 
-      if (use_deepstack) {
-        if (deep_stacks.size() > 0 && i < deep_stacks.size()) {
-          h = h + deep_stacks[i];
-        }
+      if (i < deep_stacks.size()) {
+        h = h + deep_stacks[i];
       }
     }
     auto [hidden_states, residual_out] = norm_(h, residual);

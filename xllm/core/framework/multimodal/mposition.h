@@ -31,6 +31,14 @@ limitations under the License.
 
 namespace xllm {
 
+torch::Tensor expand_video_grid_to_frames(const torch::Tensor& video_grid_thw);
+
+torch::Tensor build_mrope_positions(const torch::Tensor& input_ids,
+                                    const torch::Tensor& attention_mask,
+                                    const torch::Tensor& image_grid_thw,
+                                    int64_t spatial_merge_size,
+                                    const ModelArgs& model_args);
+
 class MPositionGenerator {
  public:
   virtual ~MPositionGenerator() = default;

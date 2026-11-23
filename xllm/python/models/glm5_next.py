@@ -2327,13 +2327,14 @@ class Glm5NextModel(nn.Module):
         *,
         attention_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        # The C++ EagerRunner passes the flattened token tensor, which is 1-D
-        # ``[num_tokens]`` for a single sequence; normalise to ``[B, S]``.
-        if input_ids.dim() == 1:
-            input_ids = input_ids.unsqueeze(0)
+        if input_embedding is None:
+            if input_ids.dim() == 1:
+                input_ids = input_ids.unsqueeze(0)
+            hidden = self.embed_tokens(input_ids)
+        else:
+            hidden = input_embedding
         if position_ids is not None and position_ids.dim() == 1:
             position_ids = position_ids.unsqueeze(0)
-        hidden = self.embed_tokens(input_ids) if input_embedding is None else input_embedding
         if hidden.dim() == 2:
             hidden = hidden.unsqueeze(0)
         batch_size, seq_len = hidden.shape[:2]

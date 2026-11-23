@@ -33,6 +33,7 @@ limitations under the License.
 
 namespace xllm {
 
+class MMBatchData;
 class ProcessGroup;
 
 struct DecodeGraphTaskSignal {
@@ -53,6 +54,12 @@ class ExecutorImpl {
                           const torch::Tensor& positions,
                           std::vector<KVCache>& kv_caches,
                           ModelParams& params) = 0;
+
+  virtual ModelOutput run_multimodal(const torch::Tensor& tokens,
+                                     const torch::Tensor& positions,
+                                     std::vector<KVCache>& kv_caches,
+                                     ModelParams& params,
+                                     MMBatchData& mm_data);
 
   virtual std::optional<bool> write_context_kv(
       const torch::Tensor& target_hidden,

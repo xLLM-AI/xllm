@@ -1600,18 +1600,15 @@ TEST(BatchTest, NativeVlmPrefillSchedulesOnlyVisibleVisionItems) {
   EXPECT_EQ(input.input_params.meta.num_sequences, 1);
   EXPECT_TRUE(equal(input.token_ids, std::vector<int32_t>{10, 11, 12}));
   EXPECT_TRUE(equal(input.positions, std::vector<int32_t>{0, 1, 2}));
-  const MMBatchData& vision = input.input_params.multimodal->mm_data;
-  ASSERT_TRUE(vision.valid());
+  const MMBatchData& vision = *input.mm_data_;
   ASSERT_EQ(vision.mm_data_vec().size(), 1u);
-  const MMData& scheduled_data = vision.mm_data_vec().front();
-  ASSERT_TRUE(scheduled_data.hold<MMItemVec>());
-  const MMItemVec& scheduled_items = scheduled_data.items<MMItemVec>();
+  const auto& scheduled_items = vision.mm_data_vec().front().items<MMItemVec>();
   ASSERT_EQ(scheduled_items.size(), 1u);
   const MMItemState& scheduled_state = scheduled_items.front().state();
   EXPECT_EQ(scheduled_state.seq_index(), 0);
   EXPECT_EQ(scheduled_state.schedule_data().start_pos, 0);
   EXPECT_EQ(scheduled_state.schedule_data().end_pos, 2);
-  const auto pixels = vision.get<torch::Tensor>("pixel_values");
+  const auto pixels = vision.get(/*key=*/"pixel_values");
   ASSERT_TRUE(pixels.has_value());
   EXPECT_TRUE(torch::equal(*pixels, visible_pixels));
 }
@@ -1638,8 +1635,7 @@ TEST(BatchTest, NativeVlmDecodeKeepsDomainWithoutVisionPayload) {
   EXPECT_EQ(input.input_params.meta.num_sequences, 1);
   EXPECT_TRUE(equal(input.token_ids, std::vector<int32_t>{13}));
   EXPECT_TRUE(equal(input.positions, std::vector<int32_t>{3}));
-  EXPECT_FALSE(input.input_params.multimodal->mm_data.valid());
-  EXPECT_TRUE(input.input_params.multimodal->mm_data.mm_data_vec().empty());
+  EXPECT_TRUE(input.mm_data_->mm_data_vec().empty());
   EXPECT_TRUE(sequence.mm_data().valid());
 }
 

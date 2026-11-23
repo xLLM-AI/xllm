@@ -17,7 +17,6 @@ limitations under the License.
 
 #include <cstdint>
 #include <memory>
-#include <optional>
 #include <string>
 #include <vector>
 
@@ -48,12 +47,8 @@ class CacheableMultimodalProcessor final : public MultimodalProcessorBase {
   bool process_multimodal(const MMInput& inputs, MMData& data) const override;
 
  private:
-  void assemble(std::vector<std::optional<MMDataItem>>& cache_hits,
-                MMItemVec miss_items,
-                MMData& data) const;
-
   std::unique_ptr<MultimodalProcessorBase> inner_;
-  std::unique_ptr<ProcessorCache> cache_;
+  mutable ProcessorCache cache_;
 };
 
 }  // namespace xllm
