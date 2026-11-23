@@ -663,7 +663,17 @@ DcuStream DcuGraphExecutorImpl::get_capture_stream(
 ModelOutput DcuGraphExecutorImpl::run(const torch::Tensor& tokens,
                                       const torch::Tensor& positions,
                                       std::vector<KVCache>& kv_caches,
-                                      const ModelParamsView& params) {
+                                      const ModelParamsView& params,
+                                      MMBatchData* /*mm_data*/) {
+  return run_impl(model_, tokens, positions, kv_caches, params);
+}
+
+template <typename ModelType, typename Params>
+ModelOutput DcuGraphExecutorImpl::run_impl(ModelType* model,
+                                           const torch::Tensor& tokens,
+                                           const torch::Tensor& positions,
+                                           std::vector<KVCache>& kv_caches,
+                                           const Params& params) {
   const bool is_prefill = params.meta.batch_forward_type.is_prefill();
   const bool is_decode = params.meta.batch_forward_type.is_decode() &&
                          params.meta.q_max_seq_len <= 1;

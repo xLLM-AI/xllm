@@ -498,12 +498,12 @@ template <typename TargetInput>
 std::optional<ForwardOutput> DraftModelSpecWorkerImpl<TargetInput>::step(
     const TargetInput& input) {
   if (draft_impl_->uses_shared_static_kv_cache()) {
-    const auto& embedding = input.input_params.embedding;
+    const auto& cache_state = input.input_params.cache_state_;
     // Decode can execute draft before target. Initialize their common leases
     // here so a newly admitted draft page cannot expose previous Linear state.
     // The compute stream orders this after preceding target/draft consumers.
-    impl_->initialize_shared_full_blocks(embedding.full_block_slot_rows,
-                                         embedding.full_block_lease_epochs,
+    impl_->initialize_shared_full_blocks(cache_state.full_block_slot_rows,
+                                         cache_state.full_block_lease_epochs,
                                          *compute_stream_);
   }
   return SpeculativeWorkerImpl<TargetInput>::step(input);
@@ -646,14 +646,14 @@ ForwardOutput DraftModelSpecWorkerImpl<TargetInput>::run_target_forward(
 template <typename TargetInput>
 std::vector<int32_t>
 DraftModelSpecWorkerImpl<TargetInput>::read_accepted_prefix_lengths(
-    const typename SpeculativeWorkerImpl<TargetInput>::TargetModelParams&
-        params) const {
-  const auto& embedding = params.embedding;
-  if (embedding_cache_ && !embedding.embedding_ids.empty()) {
-    return embedding_cache_->read_accepted_prefix_lengths(
-        embedding.embedding_ids, embedding.request_ids);
+    const TargetInput& input) const {
+  const auto& embedding_ids = input.speculative_.embedding_ids_;
+  if (embedding_cache_ && !embedding_ids.empty()) {
+    return embedding_cache_->read_accepted_prefix_lengths(embedding_ids,
+                                                          input.request_ids);
   }
-  return std::vector<int32_t>(params.meta.num_sequences, /*value=*/1);
+  return std::vector<int32_t>(input.input_params.meta.num_sequences,
+                              /*value=*/1);
 }
 
 template <typename TargetInput>

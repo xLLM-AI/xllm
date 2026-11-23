@@ -129,8 +129,7 @@ class DraftModelSpecWorkerImpl : public SpeculativeWorkerImpl<TargetInput> {
                                    Stream* prepare_stream = nullptr);
 
   std::vector<int32_t> read_accepted_prefix_lengths(
-      const typename SpeculativeWorkerImpl<TargetInput>::TargetModelParams&
-          params) const;
+      const TargetInput& input) const;
 
   std::optional<ForwardOutput> finalize_step_output(
       ForwardOutput output,

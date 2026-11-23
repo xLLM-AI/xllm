@@ -220,7 +220,8 @@ class DcuGraphExecutorImpl final : public ExecutorImpl {
   ModelOutput run(const torch::Tensor& tokens,
                   const torch::Tensor& positions,
                   std::vector<KVCache>& kv_caches,
-                  const ModelParamsView& params) override;
+                  const ModelParamsView& params,
+                  MMBatchData* mm_data = nullptr) override;
 
  private:
   uint32_t get_graph_max_seq_len(uint32_t kv_max_seq_len) const;

@@ -47,6 +47,7 @@ limitations under the License.
 namespace xllm::npu {
 
 namespace {
+
 constexpr uint64_t kSpecVerifyGraphKeyMask = 1ull << 63;
 constexpr uint64_t kSpecVerifyBucketMask = (1ull << 16) - 1;
 constexpr uint64_t kSpecVerifyFieldMask = (1ull << 16) - 1;
@@ -59,12 +60,12 @@ constexpr uint64_t kMlaGraphKeyPayloadMask = (1ull << 62) - 1;
 std::optional<StaticGraphTaskSignature> make_static_graph_task_signature(
     const ModelParamsView& params) {
   if (params.parallel.query_start_loc.size() != 2 ||
-      params.embedding.linear_state_ids.size() != 1 ||
+      params.cache_state_.linear_state_ids.size() != 1 ||
       params.num_accepted_tokens_host.size() != 1) {
     return std::nullopt;
   }
   return StaticGraphTaskSignature{
-      .linear_state_id = params.embedding.linear_state_ids.front(),
+      .linear_state_id = params.cache_state_.linear_state_ids.front(),
       .num_accepted_tokens = params.num_accepted_tokens_host.front(),
       .query_start_loc_begin = params.parallel.query_start_loc.front(),
       .query_start_loc_end = params.parallel.query_start_loc.back(),
@@ -82,26 +83,26 @@ StaticGraphTaskSignature make_static_graph_task_signature(
 }
 
 void reset_capture_linear_state_to_padding(ModelParamsView& params) {
-  if (params.embedding.linear_state_ids.empty()) {
+  if (params.cache_state_.linear_state_ids.empty()) {
     return;
   }
-  std::fill(params.embedding.linear_state_ids.begin(),
-            params.embedding.linear_state_ids.end(),
+  std::fill(params.cache_state_.linear_state_ids.begin(),
+            params.cache_state_.linear_state_ids.end(),
             kPaddingLinearStateId);
-  CHECK(params.embedding.linear_state_indices.defined())
+  CHECK(params.cache_state_.linear_state_indices.defined())
       << "ACL graph capture requires persistent linear-state indices.";
-  CHECK_EQ(params.embedding.linear_state_indices.numel(),
-           static_cast<int64_t>(params.embedding.linear_state_ids.size()))
+  CHECK_EQ(params.cache_state_.linear_state_indices.numel(),
+           static_cast<int64_t>(params.cache_state_.linear_state_ids.size()))
       << "ACL graph capture linear-state host/device sizes must match.";
-  params.embedding.linear_state_indices.fill_(kPaddingLinearStateId);
-  std::fill(params.embedding.linear_state_read_ids.begin(),
-            params.embedding.linear_state_read_ids.end(),
+  params.cache_state_.linear_state_indices.fill_(kPaddingLinearStateId);
+  std::fill(params.cache_state_.linear_state_read_ids.begin(),
+            params.cache_state_.linear_state_read_ids.end(),
             kPaddingLinearStateId);
-  if (params.embedding.linear_state_read_indices.defined()) {
-    params.embedding.linear_state_read_indices.fill_(kPaddingLinearStateId);
+  if (params.cache_state_.linear_state_read_indices.defined()) {
+    params.cache_state_.linear_state_read_indices.fill_(kPaddingLinearStateId);
   }
-  params.linear_state_validity_mask.assign(
-      params.embedding.linear_state_ids.size(), 0);
+  params.cache_state_.linear_state_validity_mask.assign(
+      params.cache_state_.linear_state_ids.size(), /*value=*/0);
 }
 
 bool is_qwen3_5_dp_graph_step_supported(const ModelArgs& args,
@@ -246,8 +247,8 @@ std::optional<std::array<const void*, 11>> spec_verify_input_addresses(
       &params.attention.device.kv_seq_lens,
       &params.attention.device.new_cache_slots,
       &params.attention.device.block_tables,
-      &params.embedding.linear_state_indices,
-      &params.embedding.linear_state_read_indices,
+      &params.cache_state_.linear_state_indices,
+      &params.cache_state_.linear_state_read_indices,
       &params.attention.device.q_cu_seq_lens,
       &params.graph.expanded_kv_seq_lens,
       &params.graph.expanded_block_tables};
@@ -507,7 +508,7 @@ void AclGraph::replay_and_update_task_params(const ModelParamsView& params,
     return;
   }
 
-  const auto& state_ids = params.embedding.linear_state_ids;
+  const auto& state_ids = params.cache_state_.linear_state_ids;
   if (has_causal_conv1d_tasks) {
     const auto& query_start_loc = params.parallel.query_start_loc;
     CHECK_EQ(query_start_loc.size(), state_ids.size() + 1)
@@ -913,7 +914,8 @@ bool AclGraphExecutorImpl::supports_graph_input(
 ModelOutput AclGraphExecutorImpl::run(const torch::Tensor& tokens,
                                       const torch::Tensor& positions,
                                       std::vector<KVCache>& kv_caches,
-                                      const ModelParamsView& params) {
+                                      const ModelParamsView& params,
+                                      MMBatchData* /*mm_data*/) {
   auto run_eager = [&]() {
     return forward_eager(model_, tokens, positions, kv_caches, params);
   };

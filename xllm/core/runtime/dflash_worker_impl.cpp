@@ -51,7 +51,7 @@ bool DFlashWorkerImpl::prepare_draft_metadata(LlmForwardInput& query_input) {
   auto& params = query_input.input_params;
   auto& meta = params.meta;
   params.attn_metadata.reset();
-  params.clear_linear_attention_state();
+  params.cache_state_.clear_linear_attention_state();
   params.attention.host.is_causal =
       draft_impl_->context_.get_model_args().attention_args().causal();
   const int32_t num_decode_tokens_per_req =
@@ -234,9 +234,8 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_decode(
       << "DFlash embedding cache is not allocated";
 
   std::vector<EmbeddingCache::DecodeState> last_states =
-      embedding_cache_->read_decode_states(
-          input.input_params.embedding.embedding_ids,
-          input.input_params.embedding.request_ids);
+      embedding_cache_->read_decode_states(input.speculative_.embedding_ids_,
+                                           input.request_ids);
   update_decode_step_input(input, last_states);
   c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();
   return run_draft_and_verify(input);
@@ -313,7 +312,6 @@ std::optional<ForwardOutput> DFlashWorkerImpl::finalize_verify(
       to_cpu_contiguous(val_output.next_tokens, /*dtype=*/torch::kInt64);
   const auto& accepted_tokens = val_output.next_tokens;
   const auto& embeddings = target_output.sample_output.embeddings;
-  const auto& embedding = input.input_params.embedding;
 
   const DecodeBatchContext batch_ctx = make_decode_batch_context(input);
   const int32_t block_size = options_.block_size();
@@ -363,8 +361,8 @@ std::optional<ForwardOutput> DFlashWorkerImpl::finalize_verify(
         write_context_kv(
             input, context_hidden, positions_device, new_cache_slots_device));
   }
-  embedding_cache_->write_target_context(embedding.embedding_ids,
-                                         embedding.request_ids,
+  embedding_cache_->write_target_context(input.speculative_.embedding_ids_,
+                                         input.request_ids,
                                          accepted_tokens,
                                          embeddings);
 
@@ -393,8 +391,7 @@ void DFlashWorkerImpl::prepare_validate_inputs(
   validate_input.input_params.embedding.input_embedding = torch::Tensor();
   if (target_is_hybrid_recurrent_) {
     LlmModelParams& input_params = validate_input.input_params;
-    const auto accepted_prefix_lengths =
-        read_accepted_prefix_lengths(input.input_params);
+    const auto accepted_prefix_lengths = read_accepted_prefix_lengths(input);
     input_params.num_accepted_tokens_host.assign(
         accepted_prefix_lengths.begin(), accepted_prefix_lengths.end());
     input_params.num_accepted_tokens =
