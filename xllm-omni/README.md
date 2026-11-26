@@ -143,6 +143,10 @@ and installs the schemas and generated headers in `xllm_omni/include/xllm-omni/p
 Use both directories on the protobuf import path when generating an Omni
 client. The host and `xllm-service` compile only the host schemas.
 
+To use a MiniMax-H3 server from ComfyUI, install the
+[xLLM custom nodes](apps/comfyui/README.md). The examples cover both text
+prompts and saved conditioning files.
+
 ## Distributed RPCs
 
 The host registers `DistributeWorker` for worker initialization and health
