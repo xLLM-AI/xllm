@@ -850,9 +850,14 @@ std::unique_ptr<DiTModel> create_dit_model(const DiTModelContext& context) {
           << "Python MiniMax-H3 Ref2VA requires "
              "dit_laser_attention_enabled=false";
       CHECK(!config.dit_sparse_attention_enabled() &&
-            !ExecutionConfig::get_instance().enable_graph() &&
             !LoadConfig::get_instance().enable_rolling_load())
-          << "Python MiniMax-H3 requires dense eager execution";
+          << "Python MiniMax-H3 requires dense execution with resident weights";
+      if (ExecutionConfig::get_instance().enable_graph()) {
+        CHECK_EQ(task_type, "fl2va")
+            << "Python MiniMax-H3 ACL graph supports FL2VA";
+        CHECK(!config.enable_cache_dit())
+            << "Python MiniMax-H3 ACL graph requires enable_cache_dit=false";
+      }
       const int32_t world_size = parallel.world_size();
       const bool fl2va =
           task_type == "fl2va" && (world_size == 4 || world_size == 8);

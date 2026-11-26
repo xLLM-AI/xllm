@@ -29,6 +29,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/framework/config/dit_config.h"
+#include "core/framework/config/execution_config.h"
 #include "core/framework/model_context/dit_model_context.h"
 #include "core/framework/parallel_state/parallel_state.h"
 #include "core/framework/parallel_state/process_group.h"
@@ -119,6 +120,8 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
       config.dit_laser_attention_enabled();
 #if defined(USE_NPU)
   if (minimax_h3) {
+    pipeline_args["enable_graph"] =
+        ExecutionConfig::get_instance().enable_graph();
     pipeline_args["video_vae_fp16"] = config.dit_minimax_h3_video_vae_fp16();
   }
 #endif

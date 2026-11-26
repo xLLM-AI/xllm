@@ -25,6 +25,7 @@ from diffusers import MiniMaxH3Scheduler
 from scripts.logger import logger
 from xllm.python.device_stream import get_device_stream
 from xllm.python.dit import ComponentLoad
+from xllm.python.dit.acl_graph import DiTAclGraphRunner
 from xllm.python.dit.models.transformers.minimax_h3 import AUDIO_CHANNELS as _AUDIO_CHANNELS
 from xllm.python.dit.models.transformers.minimax_h3 import (
     MiniMaxH3Denoiser,
@@ -216,6 +217,7 @@ class MiniMaxH3Pipeline:
         tp_broadcast: Callable[[torch.Tensor, int], torch.Tensor] | None = None,
         *,
         laser_attention_enabled: bool = False,
+        enable_graph: bool = False,
         rainfusion_enabled: bool = False,
         vae_decoder_partition: bool = False,
         video_vae_fp16: bool = False,
@@ -224,6 +226,10 @@ class MiniMaxH3Pipeline:
         prepare_reference_media: Callable[[torch.Tensor, float | None, float, int], torch.Tensor] | None = None,
         prepare_reference_audio: Callable[[torch.Tensor, int, float], tuple[torch.Tensor, int]] | None = None,
     ) -> None:
+        if enable_graph and task_type != "fl2va":
+            raise ValueError("MiniMax-H3 ACL graph supports FL2VA")
+        self._enable_graph = enable_graph
+        self._graph_runner: DiTAclGraphRunner | None = None
         if video_vae_fp16 and vae_decoder_partition:
             raise ValueError("MiniMax-H3 FP16 video VAE decode cannot be combined with VAE decoder partitioning")
         if task_type not in ("fl2va", "ref2va"):
@@ -296,6 +302,8 @@ class MiniMaxH3Pipeline:
                 tp_collectives=self._tp_collectives,
                 rainfusion_enabled=self._rainfusion_enabled,
             )
+            if self._enable_graph:
+                self._graph_runner = DiTAclGraphRunner(self._denoiser, self._device)
         elif name == "vae":
             self._video_decoder = load_video_decoder(
                 path,
@@ -425,6 +433,8 @@ class MiniMaxH3Pipeline:
         *,
         media_sources: Sequence[tuple[str, str, torch.Tensor, Mapping[str, Any]]] = (),
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        if self._enable_graph and cache_parameters is not None:
+            raise ValueError("MiniMax-H3 ACL graph requires enable_cache_dit=false")
         geometry = self._video_geometry(height, width, frames)
         duration = geometry.output_frames / fps
         if not 5 <= duration <= 15 or sampling_rate != self._audio_geometry.sampling_rate:
@@ -591,13 +601,31 @@ class MiniMaxH3Pipeline:
                 step_rainfusion = (
                     rainfusion if rainfusion is not None and rainfusion.policy.includes_step(step) else None
                 )
-                video_pred, audio_pred = self._denoiser(
-                    video, audio, times, timestep_indices, conditioning, rainfusion=step_rainfusion
-                )
+                if self._graph_runner is None:
+                    video_pred, audio_pred = self._denoiser(
+                        video, audio, times, timestep_indices, conditioning, rainfusion=step_rainfusion
+                    )
+                else:
+                    inputs = dict(
+                        video=video,
+                        audio=audio,
+                        timestep=times,
+                        timestep_indices=timestep_indices,
+                        conditioning=conditioning,
+                    )
+                    self._graph_runner.capture(**inputs)
+                    video_pred, audio_pred = self._graph_runner(**inputs)
                 video = _step_generated_rows(
                     video_scheduler, video_t, video, video_pred, layout.num_condition_video_rows, ref2va
                 )
                 audio = _step_generated_rows(
                     audio_scheduler, audio_t, audio, audio_pred, layout.num_condition_audio_rows, ref2va
                 )
+        if self._graph_runner is not None:
+            logger.info(
+                "Python MiniMax-H3 ACL graph denoising complete: device=%s captures=%d replays=%d",
+                self._device,
+                self._graph_runner.captured_steps,
+                self._graph_runner.replayed_steps,
+            )
         return video, audio
