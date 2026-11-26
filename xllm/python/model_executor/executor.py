@@ -112,7 +112,8 @@ def _create_attention_backend(
 ) -> AttentionBackend:
     model_type = config.get("model_type", "")
     is_npu = current_platform.is_npu()
-    if model_type == "deepseek_v41" and not is_npu:
+    is_v41 = model_type in ("deepseek_v41", "deepseek_v41_dspark")
+    if is_v41 and not is_npu:
         raise NotImplementedError(
             f"DeepSeek-V4.1 runs on NPU only; no attention backend available for device type '{device.type}'"
         )
@@ -124,19 +125,20 @@ def _create_attention_backend(
             num_heads=first_attention.num_heads,
             attn_head_dim=first_attention.head_dim,
             index_topk=int(config.get("index_topk", 512)),
-            index_n_heads=int(config.get("index_n_heads", 32 if model_type == "deepseek_v41" else 64)),
+            index_n_heads=int(config.get("index_n_heads", 32 if is_v41 else 64)),
             index_head_dim=int(config.get("index_head_dim", 128)),
             rope_head_dim=int(config.get("qk_rope_head_dim", 64)),
             device=device,
             dtype=dtype,
         )
-        if model_type == "deepseek_v41":
+        if is_v41:
             from xllm.python.attention.csa2_attention import Csa2AttentionBackend
 
             serving_len = int(config.get("max_position_embeddings", 0) or 0)
+            kv_sources = list(config.get("kv_source_layer_ids", []))
             return Csa2AttentionBackend(
                 **dsa_kwargs,
-                kv_source_layer_ids=list(config.get("kv_source_layer_ids", [])),
+                kv_source_layer_ids=kv_sources,
                 index_source_layer_ids=list(config.get("index_source_layer_ids", [])),
                 candidate_source_layer_id=int(config.get("candidate_source_layer_id", -1)),
                 candidate_topk_blocks=int(config.get("candidate_topk_blocks", 2048)),
@@ -144,6 +146,11 @@ def _create_attention_backend(
                 max_model_len=serving_len,
                 quant_mode=cast("DeepseekV41Attention", first_attention).quant_mode,
                 graph_backend=graph_backend,
+                num_speculative_tokens=(
+                    int(config["num_speculative_tokens"]) if model_type == "deepseek_v41_dspark" else 0
+                ),
+                dp_rank=int(config.get("dp_rank", 0)),
+                decoder_swa_start_layer=max(kv_sources) if config.get("enable_swa_bounded_replay") else None,
             )
         from xllm.python.attention.dsa_attention import DsaAttentionBackend
 
@@ -439,6 +446,10 @@ class ModelExecutor:
                 enable_mega_moe_token_mask=bool(config.get("enable_mega_moe", False)),
                 enable_graph_mode_decode_no_padding=bool(config.get("enable_graph_mode_decode_no_padding", False)),
                 kv_capacity_mode=kv_capacity_mode,
+                fixed_dp_graph_layout=(
+                    dp_size > 1 and model_type == "deepseek_v41" and speculative_algorithm == "dspark"
+                    and num_speculative_tokens > 0
+                ),
             )
         else:
             from xllm.python.model_executor.runners.inductor import InductorRunner

@@ -149,7 +149,8 @@ bool DFlashWorkerImpl::init_model(const std::string& model_weights_path,
     const int32_t mask_token_id =
         reader.value_or<int32_t>({"dflash_config.mask_token_id",
                                   "mask_token_id",
-                                  "dspark_noise_token_id"},
+                                  "dspark_noise_token_id",
+                                  "text_config.dspark_noise_token_id"},
                                  /*default=*/-1);
     CHECK_GE(mask_token_id, 0)
         << "Block-diffusion draft config requires mask_token_id, "

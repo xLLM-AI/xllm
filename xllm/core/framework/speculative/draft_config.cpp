@@ -130,8 +130,34 @@ void adapt_mtp_args(ModelArgs& args, [[maybe_unused]] bool is_python_model) {
 }
 
 void adapt_dspark_args(ModelArgs& args,
-                       [[maybe_unused]] const JsonReader& config) {
+                       [[maybe_unused]] const JsonReader& config,
+                       [[maybe_unused]] bool is_python_model) {
   args.layers_to_capture({});
+#if defined(USE_NPU)
+  if (args.model_type() == "deepseek_v41") {
+    CHECK(is_python_model)
+        << "DeepSeek-V4.1 DSpark requires the Python model implementation.";
+    const int32_t num_draft_layers = args.num_nextn_predict_layers();
+    CHECK_GT(num_draft_layers, 0)
+        << "DeepSeek-V4.1 DSpark requires at least one draft layer.";
+    args.n_routed_experts(
+        config.value_or<int32_t>("text_config.dspark_n_routed_experts", 128));
+    args.num_experts_per_tok(
+        config.value_or<int32_t>("text_config.dspark_num_experts_per_tok", 3));
+    args.n_activated_experts(args.num_experts_per_tok());
+    args.kv_source_layer_ids({});
+    args.index_source_layer_ids({});
+    args.candidate_source_layer_id(-1);
+    args.engram_layer_ids({});
+    args.engram_num_embeddings({});
+    args.first_k_dense_replace(0);
+    args.n_layers(num_draft_layers);
+    args.n_hash_layers(0);
+    args.compress_ratios(std::vector<int32_t>(num_draft_layers, 0));
+    args.model_type(std::string(kDeepseekV41DSparkModelType));
+    return;
+  }
+#endif
   if (is_deepseek_v4_family(args.model_type())) {
     args.model_type(/*value=*/"deepseek_v4_dspark");
 #if defined(USE_NPU)
@@ -178,7 +204,7 @@ ModelArgsAdapter build_draft_model_args_adapter(std::string_view algorithm,
     if (is_mtp) {
       adapt_mtp_args(args, is_python_model);
     } else if (is_dspark) {
-      adapt_dspark_args(args, config);
+      adapt_dspark_args(args, config, is_python_model);
     } else if (dflash_model_type) {
       args.layers_to_capture({});
       args.model_type(dflash_model_type);
@@ -201,6 +227,7 @@ std::vector<int32_t> read_capture_layer_ids(
   std::vector<int32_t> capture_layer_ids =
       reader.value_or<std::vector<int32_t>>(
           std::vector<std::string>{"dspark_target_layer_ids",
+                                   "text_config.dspark_target_layer_ids",
                                    "target_layer_ids",
                                    "dflash_config.target_layer_ids"},
           std::vector<int32_t>{});

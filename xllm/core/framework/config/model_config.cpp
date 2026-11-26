@@ -59,6 +59,11 @@ DEFINE_bool(enable_return_embedding_modality_tags,
             false,
             "Append per-token modality tags to full multimodal embeddings.");
 
+DEFINE_bool(enable_engram_host_offload,
+            true,
+            "Store DeepSeek-V4.1 Ascend INT8 Engram tables in host memory "
+            "shared among local DP peers.");
+
 DEFINE_int32(limit_image_per_prompt,
              8,
              "Maximum number of image per prompt. Only applicable for "
@@ -155,6 +160,7 @@ void ModelConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(backend);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(task);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(use_ctc);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_engram_host_offload);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_return_embedding_modality_tags);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(limit_image_per_prompt);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(max_encoder_cache_size);
@@ -228,6 +234,7 @@ void ModelConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(backend);
   XLLM_CONFIG_ASSIGN_FROM_JSON(task);
   XLLM_CONFIG_ASSIGN_FROM_JSON(use_ctc);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(enable_engram_host_offload);
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_return_embedding_modality_tags);
   XLLM_CONFIG_ASSIGN_FROM_JSON(limit_image_per_prompt);
   XLLM_CONFIG_ASSIGN_FROM_JSON(max_encoder_cache_size);
@@ -255,6 +262,8 @@ void ModelConfig::append_config_json(
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(config_json, default_config, backend);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(config_json, default_config, task);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(config_json, default_config, use_ctc);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, enable_engram_host_offload);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, enable_return_embedding_modality_tags);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(

@@ -20,6 +20,7 @@ limitations under the License.
 #include <pybind11/stl.h>
 #include <torch/python.h>
 
+#include <algorithm>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -28,6 +29,7 @@ limitations under the License.
 #include "common/metrics.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/encoder_cache/encoder_cache.h"
+#include "core/framework/model/model_type.h"
 #include "core/framework/model/mtp_topk_state.h"
 #include "core/framework/multimodal/mm_batch_data.h"
 #include "core/framework/multimodal/mm_data.h"
@@ -279,10 +281,43 @@ std::optional<bool> PyExecutorImpl::write_context_kv(
   py::gil_scoped_acquire gil;
   PyCausalLM::set_active_instance(py_causal_lm_);
   bind_kv_caches(kv_caches);
+  torch::Tensor context_hidden = target_hidden;
+  torch::Tensor context_positions = positions;
+  torch::Tensor context_slots = slots;
+  const auto& replay_starts =
+      params.meta.execution_batch.swa_prefix_replay.decoder_starts;
+  if (args_.model_type() == kDeepseekV41DSparkModelType &&
+      !replay_starts.empty() && !params.meta.batch_forward_type.is_decode()) {
+    const auto& query_lengths = params.attention.host.q_seq_lens;
+    const auto& kv_lengths = params.attention.host.kv_seq_lens;
+    CHECK_EQ(query_lengths.size(), replay_starts.size());
+    CHECK_EQ(kv_lengths.size(), replay_starts.size());
+    std::vector<int64_t> tail_rows;
+    int64_t end = 0;
+    for (size_t seq = 0; seq < replay_starts.size(); ++seq) {
+      end += query_lengths[seq];
+      const int32_t keep = std::clamp(
+          kv_lengths[seq] - replay_starts[seq], 0, query_lengths[seq]);
+      for (int64_t row = end - keep; row < end; ++row) {
+        tail_rows.emplace_back(row);
+      }
+    }
+    CHECK_EQ(end, positions.numel());
+    if (tail_rows.empty()) {
+      return true;
+    }
+    if (tail_rows.size() != static_cast<size_t>(end)) {
+      const torch::Tensor rows =
+          torch::tensor(tail_rows, torch::kLong).to(positions.device());
+      context_hidden = target_hidden.index_select(0, rows);
+      context_positions = positions.index_select(0, rows);
+      context_slots = slots.index_select(0, rows);
+    }
+  }
   py::object output = py_executor_.attr(/*key=*/"write_context_kv")(
-      target_hidden,
-      positions,
-      slots,
+      context_hidden,
+      context_positions,
+      context_slots,
       py_layer_synchronizer(params),
       params.meta.batch_forward_type.is_decode());
   return output.cast<bool>();
@@ -311,6 +346,9 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
       build_options.chunked_block_diffusion =
           SpeculativeConfig::chunked_block_diffusion(
               options_.speculative_algorithm(), args_.model_type());
+    } else if (params.meta.batch_forward_type.is_decode() &&
+               is_deepseek_v41_family(args_.model_type())) {
+      build_options.dummy_query_rows = tokens.size(0);
     }
     attn_metadata = std::make_shared<layer::AttentionMetadata>(
         layer::AttentionMetadataBuilder::build(params,

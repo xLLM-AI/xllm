@@ -84,6 +84,7 @@ class ForwardInputBuilder final {
     std::vector<int32_t> num_scheduled_tokens;
     std::vector<int32_t> num_computed_tokens;
     std::vector<uint8_t> is_prefilling;
+    SwaPrefixReplayInput swa_prefix_replay;
     std::vector<int32_t> seq_lens;
     std::vector<int32_t> q_seq_lens;
 
@@ -156,6 +157,7 @@ class ForwardInputBuilder final {
   // Configuration
   bool use_mrope_ = false;
   uint32_t num_sequences_ = 0;
+  bool build_swa_prefix_replay_ = false;
   bool is_graph_warmup_ = false;
   ForwardInputOptions options_;
 
