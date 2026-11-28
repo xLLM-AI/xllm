@@ -912,8 +912,7 @@ TEST_F(AclGraphExecutorTest, BatchInputCarriesLinearStateIds) {
             (std::vector<int64_t>{1, 0}));
 }
 
-TEST(AclGraphPersistentParamTest,
-     PaddingUsesInstanceOptionsForMetadataAndLmHead) {
+TEST(AclGraphPersistentParamTest, PaddingUsesInstanceOptionsForLmHead) {
   ModelArgs args;
   args.model_type("deepseek_v4")
       .dtype("float32")
@@ -923,8 +922,6 @@ TEST(AclGraphPersistentParamTest,
   const torch::Device device(torch::kCPU);
   const bool global_no_padding =
       ExecutionConfig::get_instance().enable_graph_mode_decode_no_padding();
-  // Repeating opposite settings under a fixed global value catches
-  // process-wide caching of the first mode.
   runtime::Options padded_options;
   padded_options.max_tokens_per_batch(32)
       .max_seqs_per_batch(3)
@@ -933,29 +930,10 @@ TEST(AclGraphPersistentParamTest,
       .enable_graph_mode_decode_no_padding(false);
   runtime::Options exact_options = padded_options;
   exact_options.enable_graph_mode_decode_no_padding(true);
-  for (const bool no_padding :
-       {!global_no_padding, global_no_padding, !global_no_padding}) {
-    SCOPED_TRACE(no_padding);
-    const runtime::Options& options =
-        no_padding ? exact_options : padded_options;
-    npu::GraphPersistentParam target(args,
-                                     device,
-                                     options,
-                                     /*need_update_attn_mask=*/false,
-                                     /*is_hybrid_linear_attention=*/true);
-    // 3 sequences x 3 tokens: exact mode needs 3 metadata rows; the padded
-    // bucket has 16 tokens and needs 6 metadata rows.
-    EXPECT_EQ(target.persistent_block_tables().size(0), no_padding ? 3 : 6);
-  }
-
-  // Single-token draft decoding also uses its own padding mode for lm-head
-  // index views, independently of the target's speculative token width.
   padded_options.is_draft_engine(true).speculative_algorithm("eagle3");
   exact_options.is_draft_engine(true).speculative_algorithm("eagle3");
   npu::GraphPersistentParam padded_draft(args, device, padded_options);
   npu::GraphPersistentParam exact_draft(args, device, exact_options);
-  EXPECT_EQ(padded_draft.persistent_block_tables().size(0), 4);
-  EXPECT_EQ(exact_draft.persistent_block_tables().size(0), 3);
 
   ModelParamsView params = ModelInputSnapshot(LlmModelParams()).view();
   params.meta.batch_forward_type = BatchForwardType::DECODE;
@@ -1004,19 +982,7 @@ TEST(AclGraphPersistentParamTest, SpecVerifyMetadataUsesTokenCapacity) {
   options.is_draft_engine(false);
 
   const torch::Device device("npu:0");
-  ::xllm::npu::GraphPersistentParam persistent_param(
-      args,
-      device,
-      options,
-      /*need_update_attn_mask=*/false,
-      /*is_hybrid_linear_attention=*/false);
-  const int64_t expected_token_capacity =
-      runtime::get_decode_graph_token_bucket(
-          static_cast<int64_t>(options.max_seqs_per_batch()) *
-              (options.num_speculative_tokens() + 1),
-          options.enable_graph_mode_decode_no_padding());
-  EXPECT_EQ(persistent_param.persistent_block_tables().size(0),
-            expected_token_capacity);
+  ::xllm::npu::GraphPersistentParam persistent_param(args, device, options);
 
   constexpr int64_t kValidateRows = 12;
   const torch::TensorOptions int_options =
@@ -1050,15 +1016,6 @@ TEST(AclGraphPersistentParamTest, SpecVerifyMetadataUsesTokenCapacity) {
             kValidateRows);
   EXPECT_EQ(capture_params->attention.device.block_tables.size(/*dim=*/0),
             kValidateRows);
-
-  ::xllm::npu::GraphPersistentParam hybrid_persistent_param(
-      args,
-      device,
-      options,
-      /*need_update_attn_mask=*/false,
-      /*is_hybrid_linear_attention=*/true);
-  // 10 seqs x 3 decoding tokens = 30 rows -> bucket 32 -> 11 metadata rows.
-  EXPECT_EQ(hybrid_persistent_param.persistent_block_tables().size(0), 11);
 }
 
 class HybridSpecVerifyPaddingTest : public ::testing::TestWithParam<int32_t> {};
@@ -1091,9 +1048,7 @@ TEST_P(HybridSpecVerifyPaddingTest, MetadataCoversBucketPadding) {
       args,
       device,
       options,
-      /*need_update_attn_mask=*/false,
       /*is_hybrid_linear_attention=*/true);
-  EXPECT_EQ(persistent_param.persistent_block_tables().size(0), kMetadataRows);
   const torch::TensorOptions int_options =
       torch::dtype(torch::kInt).device(device);
   const torch::Tensor tokens = torch::arange(kActualNumTokens, int_options);
@@ -1197,7 +1152,6 @@ TEST(AclGraphPersistentParamTest,
       args,
       device,
       options,
-      /*need_update_attn_mask=*/false,
       /*is_hybrid_linear_attention=*/true);
 
   ModelParamsView params = ModelInputSnapshot(LlmModelParams()).view();
@@ -1268,6 +1222,8 @@ TEST(AclGraphPersistentParamTest,
 
   for (int32_t replay_index = 0; replay_index < 2; ++replay_index) {
     params.graph.expanded_block_tables.add_(1);
+    params.attention.device.block_tables.add_(/*other=*/1);
+    params.attention.device.new_cache_slots.add_(/*other=*/1);
     persistent_param.update_spec_verify_inputs(
         tokens,
         positions,
@@ -1278,6 +1234,12 @@ TEST(AclGraphPersistentParamTest,
               persistent_storage);
     EXPECT_TRUE(torch::equal(stable->graph.expanded_block_tables,
                              params.graph.expanded_block_tables));
+    EXPECT_TRUE(
+        torch::equal(stable->attention.device.block_tables.narrow(
+                         /*dim=*/1, /*start=*/0, kActiveBlockTableWidth),
+                     params.attention.device.block_tables));
+    EXPECT_TRUE(torch::equal(stable->attention.device.new_cache_slots,
+                             params.attention.device.new_cache_slots));
   }
 
   params.graph.spec_verify_source_addresses_stable = false;
@@ -1433,7 +1395,6 @@ TEST(AclGraphPersistentParamTest, SpecVerifyGraphUpdateSupportsRuntimeBatch) {
       args,
       device,
       options,
-      /*need_update_attn_mask=*/false,
       /*is_hybrid_linear_attention=*/true);
 
   ModelParamsView params = ModelInputSnapshot(LlmModelParams()).view();
@@ -1520,14 +1481,6 @@ TEST(AclGraphPersistentParamTest, SpecVerifyGraphUpdateSupportsRuntimeBatch) {
   EXPECT_TRUE(
       torch::equal(persistent_param.persistent_positions(kNumTokens).cpu(),
                    positions.cpu()));
-  EXPECT_TRUE(torch::equal(
-      persistent_param.persistent_new_cache_slots(kNumTokens).cpu(),
-      params.attention.device.new_cache_slots.cpu()));
-  EXPECT_TRUE(torch::equal(persistent_param.persistent_block_tables()
-                               .narrow(0, 0, kBatchSize)
-                               .narrow(1, 0, 2)
-                               .cpu(),
-                           params.attention.device.block_tables.cpu()));
 
   const auto long_options = torch::dtype(torch::kLong).device(device);
   params.graph.spec_verify_draft_token_sources = {

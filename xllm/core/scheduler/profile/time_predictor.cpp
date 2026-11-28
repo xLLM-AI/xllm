@@ -24,17 +24,10 @@ limitations under the License.
 namespace xllm {
 
 TimePredictor::TimePredictor(bool if_profile_prefix, bool is_prefill)
-    : if_profile_prefix_(if_profile_prefix), is_prefill_(is_prefill) {
-  if (is_prefill) {
-    if (!if_profile_prefix) {
-      coefficients_ = Eigen::VectorXd::Zero(3);
-    } else {
-      coefficients_ = Eigen::VectorXd::Zero(5);
-    }
-  } else {
-    coefficients_ = Eigen::VectorXd::Zero(3);
-  }
-}
+    : coefficients_(
+          Eigen::VectorXd::Zero(is_prefill && if_profile_prefix ? 5 : 3)),
+      if_profile_prefix_(if_profile_prefix),
+      is_prefill_(is_prefill) {}
 
 void TimePredictor::fit_for_decode(
     const std::vector<std::tuple<int32_t, int32_t, double>>&
@@ -89,7 +82,7 @@ void TimePredictor::fit_for_decode(
             << coefficients_(0);
   LOG(INFO) << "MAE: " << mae << ", MAPE: " << mape << "%";
 
-  check_coefficients_non_neg(n);
+  check_coefficients_non_neg();
 }
 
 void TimePredictor::fit_for_prefill(
@@ -149,52 +142,11 @@ void TimePredictor::fit_for_prefill(
   LOG(INFO) << equation.str();
   LOG(INFO) << "MAE: " << mae << ", MAPE: " << mape << "%";
 
-  check_coefficients_non_neg(n);
-}
-
-std::vector<double> TimePredictor::get_coefficients() {
-  std::vector<double> coeffs;
-  for (int32_t i = 0; i < coefficients_.size(); ++i) {
-    coeffs.push_back(coefficients_(i));
-  }
-  return coeffs;
+  check_coefficients_non_neg();
 }
 
 double TimePredictor::get_constant_overhead() {
-  double result = coefficients_(0);
-  if (result < 0) {
-    LOG(ERROR) << "Negative constant term: " << result;
-    result = 0.0;
-  }
-  return result;
-}
-
-int32_t TimePredictor::get_quadratic_root(int32_t prefix_length,
-                                          double budget) {
-  CHECK(is_prefill_) << "This function is only for prefill.";
-  double a = 0.0, b = 0.0, c = 0.0;
-  if (if_profile_prefix_) {
-    a = coefficients_(1);
-    b = coefficients_(2) + coefficients_(3) * prefix_length;
-    c = coefficients_(4) * prefix_length - budget;
-  } else {
-    a = coefficients_(1);
-    b = coefficients_(2);
-    c = -budget;
-  }
-  double discriminant = b * b - 4 * a * c;
-  if (discriminant < 0) {
-    LOG(ERROR) << "No real roots exist for the given budget: " << budget;
-    return prefix_length;  // No real roots exist
-  } else {
-    double root = (-b + std::sqrt(discriminant)) / (2 * a);
-    if (root >= 0) {
-      return static_cast<int32_t>(root) + prefix_length;
-    } else {
-      LOG(ERROR) << "roots are negative for the given budget: " << budget;
-      return prefix_length;  // Both roots are negative
-    }
-  }
+  return coefficients_(/*index=*/0);
 }
 
 void TimePredictor::fit_for_prefill(
@@ -255,15 +207,12 @@ void TimePredictor::fit_for_prefill(
             << " * prefix_length + " << coefficients_(0);
   LOG(INFO) << "MAE: " << mae << ", MAPE: " << mape << "%";
 
-  check_coefficients_non_neg(n);
+  check_coefficients_non_neg();
 }
 
-void TimePredictor::check_coefficients_non_neg(int32_t num) {
-  for (int32_t i = 0; i < num; ++i) {
-    // Sanitize non-finite as well as negative values: a rank-deficient QR
-    // solve or a NaN latency sample can produce NaN/Inf, and `NaN < 0` is
-    // false, so a negative-only clamp would let poison through to consumers
-    // (e.g. broadcast to workers on the adaptive path).
+void TimePredictor::check_coefficients_non_neg() {
+  const auto coefficient_count = coefficients_.size();
+  for (Eigen::Index i = 0; i < coefficient_count; ++i) {
     if (!std::isfinite(coefficients_(i)) || coefficients_(i) < 0) {
       LOG(ERROR) << "Invalid coefficient[" << i << "]: " << coefficients_(i)
                  << ", set it to 0.";
@@ -297,7 +246,8 @@ double TimePredictor::predict_time(int32_t length,
                  coefficients_(4) * prefix_length);
     }
   } else {
-    result += (coefficients_(1) * 1 + coefficients_(2) * (length - 1));
+    result +=
+        coefficients_(/*index=*/1) + coefficients_(/*index=*/2) * (length - 1);
   }
   if (result < 0) {
     LOG(ERROR) << "Negative time prediction: " << result

@@ -42,20 +42,5 @@ MODEL_PLATFORM_SUPPORT: dict[str, dict[str, bool]] = {
 }
 
 
-def is_deepseek_v4_model(config: dict) -> bool:
-    """Whether the executor config describes a DeepSeek-V4 model family."""
-    model_type = config.get("model_type", "")
-    return (
-        model_type == "deepseek_v4"
-        or model_type == "deepseek_v41"
-        or model_type == "deepseek_v4_dspark"
-        or (model_type.startswith("deepseek_v4") and "mtp" in model_type)
-    )
-
-
-_DSPARK_DRAFT_MODEL_TYPES = ("DSparkDraftModel", "glm5_dspark", "deepseek_v4_dspark")
-
-
-def is_dspark_draft_model(config: dict) -> bool:
-    """Whether the config describes a DSpark block-diffusion draft."""
-    return config.get("model_type", "") in _DSPARK_DRAFT_MODEL_TYPES
+def is_deepseek_v4_model(model_type: str) -> bool:
+    return model_type in ("deepseek_v4", "deepseek_v41", "deepseek_v4_dspark", "deepseek_v4_mtp")

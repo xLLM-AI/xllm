@@ -17,7 +17,7 @@
 import os
 from contextlib import ExitStack, nullcontext
 from types import SimpleNamespace
-from typing import cast
+from typing import Literal, cast
 from unittest.mock import Mock, patch
 
 import pytest
@@ -44,8 +44,7 @@ def _runner(
     num_speculative_tokens: int = 0,
     enable_graph_mode_decode_no_padding: bool = False,
     enable_mega_moe_token_mask: bool = False,
-    device_kv_lengths: bool = False,
-    kv_capacity_graphs: bool = False,
+    kv_capacity_mode: Literal["host", "device"] | None = None,
     max_capture_tokens: int | None = None,
 ) -> DecodeAclGraphRunner:
     attention_backend = SimpleNamespace(page_size=4, is_mla=False, create_graph_block_tables=lambda *_: ())
@@ -61,8 +60,7 @@ def _runner(
         num_speculative_tokens=num_speculative_tokens,
         enable_graph_mode_decode_no_padding=enable_graph_mode_decode_no_padding,
         enable_mega_moe_token_mask=enable_mega_moe_token_mask,
-        device_kv_lengths=device_kv_lengths,
-        kv_capacity_graphs=kv_capacity_graphs,
+        kv_capacity_mode=kv_capacity_mode,
     )
 
 
@@ -131,7 +129,6 @@ def test_shared_gdn_verify_admission_uses_bound_model_capability() -> None:
     runner.attention_backend.supports_linear_spec_verify_graph = False
     runner.bind_layer_caches([LayerCache(key=None, value=None, conv=torch.empty(2, 1), ssm=torch.empty(2, 1))])
 
-    assert runner._model_owns_linear_spec_verify
     assert (
         runner.prepare_execution(torch.arange(4, dtype=torch.int32), _capacity_metadata(4, query_width=2)) is not None
     )
@@ -145,13 +142,14 @@ def test_shared_kda_verify_still_requires_role_specific_graph_support() -> None:
     assert runner.prepare_execution(torch.arange(4, dtype=torch.int32), _capacity_metadata(4, query_width=2)) is None
 
 
-@pytest.mark.parametrize("device_kv_lengths", [False, True], ids=["host-lengths", "device-lengths"])
-def test_decode_startup_captures_kv_capacities_from_short_metadata(device_kv_lengths: bool) -> None:
+@pytest.mark.parametrize("kv_capacity_mode", ["host", "device"])
+def test_decode_startup_captures_kv_capacities_from_short_metadata(
+    kv_capacity_mode: Literal["host", "device"],
+) -> None:
     runner = _runner(
         max_batch=4,
         max_model_len=512,
-        device_kv_lengths=device_kv_lengths,
-        kv_capacity_graphs=True,
+        kv_capacity_mode=kv_capacity_mode,
     )
     tokens = torch.arange(3, dtype=torch.int32)
     metadata = _capacity_metadata(3)
@@ -167,23 +165,23 @@ def test_decode_startup_captures_kv_capacities_from_short_metadata(device_kv_len
     with patch.object(runner, "_prepare_graph_entry", side_effect=_prepare_entry):
         runner.warmup(tokens, tokens, metadata, is_graph_warmup=True)
         runner.warmup(tokens, tokens, metadata, is_graph_warmup=True)
-        expected_tiers = [4, 32, 129] if device_kv_lengths else [129]
+        expected_tiers = [4, 32, 129] if kv_capacity_mode == "device" else [129]
         assert captured_pages == expected_tiers
         for length, expected_pages in ((1, 4), (128, 32), (512, 129)):
             runtime_metadata = _capacity_metadata(3, length)
             assert runner.prepare_execution(tokens, runtime_metadata) is not None
             key = runner.warmup(tokens, tokens, runtime_metadata)
-            assert key[-1] == (expected_pages if device_kv_lengths else 129)
+            assert key[-1] == (expected_pages if kv_capacity_mode == "device" else 129)
             assert key in runner._graphs
         assert captured_pages == expected_tiers
 
 
-@pytest.mark.parametrize("device_kv_lengths", [False, True], ids=["host-lengths", "device-lengths"])
+@pytest.mark.parametrize("kv_capacity_mode", ["host", "device"])
 @pytest.mark.parametrize("query_width", [1, 4], ids=["decode", "mtp-verify"])
 def test_capacity_warmup_bounds_long_synthetic_lengths_without_mutating_source(
-    device_kv_lengths: bool, query_width: int
+    kv_capacity_mode: Literal["host", "device"], query_width: int
 ) -> None:
-    runner = _runner(max_batch=8, max_model_len=65536, device_kv_lengths=device_kv_lengths, kv_capacity_graphs=True)
+    runner = _runner(max_batch=8, max_model_len=65536, kv_capacity_mode=kv_capacity_mode)
     runner.attention_backend.page_size = 128
     metadata = _capacity_metadata(8, 2048, query_width, page_size=128)
     metadata.kv_cu_seq_lens = torch.arange(9, dtype=torch.int32) * 2048
@@ -214,8 +212,8 @@ def test_capacity_warmup_bounds_long_synthetic_lengths_without_mutating_source(
 
     with patch.object(runner, "_prepare_graph_entry", side_effect=_capture):
         runner.warmup(tokens, tokens, metadata, preparation=preparation, is_graph_warmup=True)
-        assert captured_pages == ([4, 32, 256, 513] if device_kv_lengths else [513])
-        assert runner.warmup(tokens, tokens, metadata)[-1] == (32 if device_kv_lengths else 513)
+        assert captured_pages == ([4, 32, 256, 513] if kv_capacity_mode == "device" else [513])
+        assert runner.warmup(tokens, tokens, metadata)[-1] == (32 if kv_capacity_mode == "device" else 513)
     assert metadata.kv_seq_lens_host_values == [2048] * 8
     assert metadata.kv_seq_lens.tolist() == [2048] * 8
     assert metadata.kv_cu_seq_lens.tolist() == [2048 * i for i in range(9)]
@@ -227,7 +225,7 @@ def test_decode_startup_tracks_sparse_prefix_rows_and_expanded_verify_separately
         max_batch=160,
         num_speculative_tokens=4,
         enable_graph_mode_decode_no_padding=True,
-        device_kv_lengths=True,
+        kv_capacity_mode="device",
     )
     runner._has_linear_cache = True
     runner._model_owns_linear_spec_verify = True
@@ -260,15 +258,14 @@ def test_decode_startup_tracks_sparse_prefix_rows_and_expanded_verify_separately
 
 
 @pytest.mark.parametrize("missing_variant", ["capacity", "embedding", "topk", "query_layout"])
-@pytest.mark.parametrize("device_kv_lengths", [False, True], ids=["host-lengths", "device-lengths"])
+@pytest.mark.parametrize("kv_capacity_mode", ["host", "device"])
 def test_admitted_decode_shape_still_rejects_missing_graph_variants(
-    missing_variant: str, device_kv_lengths: bool
+    missing_variant: str, kv_capacity_mode: Literal["host", "device"]
 ) -> None:
     runner = _runner(
         max_batch=4,
         max_model_len=512,
-        device_kv_lengths=device_kv_lengths,
-        kv_capacity_graphs=True,
+        kv_capacity_mode=kv_capacity_mode,
     )
     tokens = torch.arange(4, dtype=torch.int32)
     metadata = _capacity_metadata(4)
@@ -291,11 +288,11 @@ def test_admitted_decode_shape_still_rejects_missing_graph_variants(
         assert runner.prepare_execution(tokens, metadata, embedding, topk) is not None
         with pytest.raises(RuntimeError, match="not captured during startup warmup: graph_key="):
             runner.warmup(tokens, tokens, metadata, embedding, topk)
-        assert capture.call_count == (3 if device_kv_lengths else 1)
+        assert capture.call_count == (3 if kv_capacity_mode == "device" else 1)
 
 
 def test_failed_decode_startup_capture_does_not_admit_shape() -> None:
-    runner = _runner(max_batch=4, max_model_len=512, device_kv_lengths=True)
+    runner = _runner(max_batch=4, max_model_len=512, kv_capacity_mode="device")
     tokens = torch.arange(4, dtype=torch.int32)
     metadata = _capacity_metadata(4)
 
@@ -1077,7 +1074,7 @@ def test_device_length_graph_refreshes_only_consumed_inputs(device_type: str, us
     if device_type == "npu" and not torch.npu.is_available():
         pytest.skip("requires an NPU")
     device = torch.device(device_type)
-    runner = _runner(max_batch=8, max_model_len=32, device_kv_lengths=True)
+    runner = _runner(max_batch=8, max_model_len=32, kv_capacity_mode="device")
     runner.attention_backend.prepare_metadata = Mock()
     tokens = torch.arange(8, dtype=torch.int64, device=device)
     metadata = _capacity_metadata(8, 12)
@@ -1118,7 +1115,7 @@ def test_device_length_graph_refreshes_only_consumed_inputs(device_type: str, us
 
 
 def test_decode_graph_replay_clears_stale_page_table_tail() -> None:
-    runner = _runner(max_batch=4, max_model_len=32, device_kv_lengths=True)
+    runner = _runner(max_batch=4, max_model_len=32, kv_capacity_mode="device")
     runner.attention_backend.prepare_metadata = Mock()
     input_ids = torch.arange(4, dtype=torch.int32)
 
