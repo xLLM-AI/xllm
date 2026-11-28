@@ -22,6 +22,7 @@ import pytest
 import torch
 import torch.nn as nn
 
+from xllm.python.attention.backend import LayerCache
 from xllm.python.attention.paged_kv_metadata import build_row_aligned_paged_kv_metadata
 from xllm.python.model_executor.executor import ModelExecutor
 from xllm.python.model_executor.forward_context import AclGraphExecutionState
@@ -65,7 +66,7 @@ def runner(monkeypatch: pytest.MonkeyPatch) -> DecodeAclGraphRunner:
     monkeypatch.setattr(torch.npu, "stream", lambda _: nullcontext(), raising=False)
     monkeypatch.setattr(runner, "_prepare_attention", Mock())
 
-    def capture(entry: AclGraphEntry, stream: object) -> None:
+    def capture(entry: AclGraphEntry) -> None:
         entry.graph = Mock()
         entry.static_output = torch.ones((entry.batch_size, 2))
 
@@ -80,9 +81,8 @@ def runner(monkeypatch: pytest.MonkeyPatch) -> DecodeAclGraphRunner:
 def executor(runner: DecodeAclGraphRunner) -> ModelExecutor:
     executor = object.__new__(ModelExecutor)
     executor.model = runner.model
-    executor._kv_bound = True
+    executor._layer_caches = [LayerCache(None, None)]
     executor._serving_acl_graph_logged = False
-    executor.context_kv_graph_runner = None
     executor.layerwise_split_size = 1
     executor.decode_graph_runner = runner
     executor.inductor_runner = None
@@ -177,7 +177,7 @@ def test_mirrored_graph_addresses_keep_entry_owned_storage_and_clear_stale_pages
     assert table.data_ptr() != second.static_metadata.shared_full_block_table.data_ptr()
     assert slots.data_ptr() != second.static_metadata.shared_full_slot_mapping.data_ptr()
 
-    runner._fill_entry(first, input_ids, input_ids, metadata, 2, None)
+    runner._fill_entry(first, input_ids, input_ids, metadata, None)
     assert table.tolist() == [[16, 6, 6], [24, 32, 6], [6, 6, 6], [6, 6, 6]]
     assert slots.tolist() == [65, 98, -1, -1]
     metadata.block_table = metadata.block_table[:, :1].contiguous()
@@ -185,7 +185,7 @@ def test_mirrored_graph_addresses_keep_entry_owned_storage_and_clear_stale_pages
     metadata.kv_seq_lens_host_values = [2, 3]
     metadata.shared_full_block_table = torch.tensor([[40], [48]], dtype=torch.int32)
     metadata.shared_full_slot_mapping = torch.tensor([161, 194], dtype=torch.int32)
-    runner._fill_entry(first, input_ids, input_ids, metadata, 2, None)
+    runner._fill_entry(first, input_ids, input_ids, metadata, None)
     assert table.tolist() == [[40, 6, 6], [48, 6, 6], [6, 6, 6], [6, 6, 6]]
     assert slots.tolist() == [161, 194, -1, -1]
     assert pointers == (table.data_ptr(), slots.data_ptr())
@@ -201,9 +201,9 @@ def test_mirrored_graph_dummy_has_explicit_finite_addresses_and_real_batch_requi
     input_ids = torch.arange(2, dtype=torch.int32)
     entry = runner._allocate_entry(4, input_ids, metadata)
     with pytest.raises(ValueError, match="native final"):
-        runner._fill_entry(entry, input_ids, input_ids, metadata, 2, None)
+        runner._fill_entry(entry, input_ids, input_ids, metadata, None)
     metadata.is_dummy = True
-    runner._fill_entry(entry, input_ids, input_ids, metadata, 2, None)
+    runner._fill_entry(entry, input_ids, input_ids, metadata, None)
     assert entry.static_metadata.shared_full_block_table.eq(6).all()
     assert entry.static_metadata.shared_full_slot_mapping.eq(-1).all()
 
@@ -214,7 +214,7 @@ def test_draft_graph_ignores_target_final_addresses_without_shared_layout(runner
     metadata.shared_full_slot_mapping = torch.tensor([65, 98], dtype=torch.int32)
     input_ids = torch.arange(2, dtype=torch.int32)
     entry = runner._allocate_entry(2, input_ids, metadata)
-    runner._fill_entry(entry, input_ids, input_ids, metadata, 2, None)
+    runner._fill_entry(entry, input_ids, input_ids, metadata, None)
     assert entry.static_metadata.shared_full_block_table is None
     assert entry.static_metadata.shared_full_slot_mapping is None
 
@@ -236,7 +236,7 @@ def test_capture_preserves_live_checkpoints_on_success_and_failure(
     metadata.linear_state_indices = indices
     metadata.has_initial_state = torch.ones_like(indices, dtype=torch.bool)
 
-    def capture(entry: AclGraphEntry, _stream: object) -> None:
+    def capture(entry: AclGraphEntry) -> None:
         capture_indices = entry.static_metadata.linear_state_indices.long()
         assert not capture_indices.any()
         conv.index_fill_(0, capture_indices, -1)
@@ -267,16 +267,15 @@ def test_capture_passes_runner_error_mode_to_npu_graph(
     entry.static_input_ids = torch.arange(3)
     entry.static_mtp_topk_indices = None
     entry.execution_state = AclGraphExecutionState({})
-    stream = Mock()
     graph_context = Mock(return_value=nullcontext())
     monkeypatch.setattr(torch.npu, "NPUGraph", Mock(), raising=False)
     monkeypatch.setattr(torch.npu, "graph", graph_context, raising=False)
     monkeypatch.setattr(torch.npu, "synchronize", Mock(), raising=False)
     monkeypatch.setattr(runner, "_forward_static", Mock(return_value=torch.ones(3, 2)))
     with patch("xllm.python.model_executor.runners.acl_graph._get_graph_pool", return_value=(1, 2)):
-        AclGraphRunner._capture(runner, entry, stream)
+        AclGraphRunner._capture(runner, entry)
     assert graph_context.call_args.kwargs["capture_error_mode"] == mode
-    assert graph_context.call_args.kwargs["stream"] is stream
+    assert graph_context.call_args.kwargs["stream"] is runner._stream
 
 
 @pytest.mark.parametrize("granularity", [0, 1])
@@ -375,7 +374,7 @@ def test_executor_uses_eager_when_decode_admission_returns_none(
 def test_executor_preserves_mtp_inputs_and_owned_outputs_with_metadata_reuse(
     runner: DecodeAclGraphRunner, executor: ModelExecutor, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def capture(entry: AclGraphEntry, stream: object) -> None:
+    def capture(entry: AclGraphEntry) -> None:
         entry.static_output = (
             torch.empty_like(entry.static_input_embedding),
             None,
@@ -745,7 +744,6 @@ def test_one_runner_keeps_token_and_request_kv_layouts_and_output_lifetimes_sepa
             layout = preparation.request_layout
             assert layout is not None
             assert layout.query_width == width
-            assert layout.sequence_count == sequences
         else:
             assert preparation.request_layout is None
         entry = next(

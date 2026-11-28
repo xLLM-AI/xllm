@@ -55,6 +55,17 @@ namespace py = pybind11;
 namespace xllm {
 namespace {
 
+py::object py_layer_synchronizer(const ModelParamsView& params) {
+#if defined(USE_NPU)
+  if (const auto& synchronizer = params.parallel.layer_synchronizer) {
+    return py::cast(synchronizer);
+  }
+#else
+  (void)params;
+#endif
+  return py::none();
+}
+
 py::object mtp_topk_indices(const ModelParamsView& params) {
   if (params.mtp_topk_state != nullptr) {
     const auto tensor = params.mtp_topk_state->as_tensor();
@@ -202,9 +213,11 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
   executor_config["task_type"] = options_.task_type();
   executor_config["max_encoder_cache_size"] = options_.max_encoder_cache_size();
   executor_config["num_speculative_tokens"] = options_.num_speculative_tokens();
+  const auto& speculative_algorithm = options_.speculative_algorithm();
+  executor_config["speculative_algorithm"] = speculative_algorithm;
   executor_config["engine_type"] = SpeculativeConfig::uses_ssm_engine(
                                        options_.draft_model_path().value_or(""),
-                                       options_.speculative_algorithm(),
+                                       speculative_algorithm,
                                        options_.num_speculative_tokens())
                                        ? "SSM"
                                        : "LLM";
@@ -213,14 +226,8 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
   executor_config["enable_schedule_overlap"] =
       options_.enable_schedule_overlap();
   executor_config["is_draft_engine"] = options_.is_draft_engine();
-  executor_config["is_mtp_algorithm"] =
-      SpeculativeConfig::is_mtp_algorithm(options_.speculative_algorithm());
-  executor_config["is_block_diffusion_algorithm"] =
-      SpeculativeConfig::is_block_diffusion_algorithm(
-          options_.speculative_algorithm());
   executor_config["requires_aux_hidden_capture"] =
-      SpeculativeConfig::requires_aux_hidden_capture(
-          options_.speculative_algorithm());
+      SpeculativeConfig::requires_aux_hidden_capture(speculative_algorithm);
   executor_config["enable_graph_mode_decode_no_padding"] =
       options_.enable_graph_mode_decode_no_padding();
   // Offline vision graph capture remains unsupported. Keep this policy local
@@ -230,22 +237,18 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
       !options_.enable_offline_inference();
   executor_config["mm_encoder_graph_capture_shapes"] =
       options_.mm_encoder_graph_capture_shapes();
-  // DFlash2 defaults to eager in the model config. Enable its independent
-  // full-block ACL runner when the worker requests graph execution.
-  const bool independent_block_graph =
-      Platform::is_npu() && args_.model_type() == "DFlash2DraftModel" &&
-      options_.enable_graph() && options_.num_speculative_tokens() > 0;
-  if (independent_block_graph) {
-    executor_config["enable_graph"] = true;
-    executor_config["python_graph_backend"] = "aclgraph";
+  if (Platform::is_npu() && options_.is_draft_engine() &&
+      SpeculativeConfig::is_block_diffusion_algorithm(speculative_algorithm)) {
+    executor_config["enable_graph"] = options_.enable_graph();
+    if (options_.enable_graph()) {
+      executor_config["python_graph_backend"] = "aclgraph";
+    }
   }
   py_executor_ = executor_module.attr("ModelExecutor")(
       py_causal_lm_->python_model(),
       executor_config,
       options_.max_seqs_per_batch(),
       options_.acl_graph_decode_batch_size_limit());
-  py_causal_lm_->set_context_kv_graph_runner(
-      py_executor_.attr("context_kv_graph_runner"));
   requires_input_batch_metadata_ =
       py_executor_.attr("requires_input_batch_metadata").cast<bool>();
   supports_layerwise_kv_load_ =
@@ -259,16 +262,32 @@ PyExecutorImpl::~PyExecutorImpl() {
   clear_python_object(py_executor_);
 }
 
-void PyExecutorImpl::bind_kv_caches(std::vector<KVCache>& kv_caches) {
-  const int64_t num_layers = static_cast<int64_t>(kv_caches.size());
-  if (!kv_bound_) {
-    py_executor_.attr("bind_kv_caches")(build_python_kv_caches(kv_caches));
-    kv_bound_ = true;
-    kv_layer_count_ = num_layers;
-  } else {
-    CHECK_EQ(num_layers, kv_layer_count_)
-        << "KV cache layer count changed after initial bind";
+void PyExecutorImpl::bind_kv_caches(const std::vector<KVCache>& kv_caches) {
+  if (kv_bound_) {
+    return;
   }
+  py_executor_.attr(/*key=*/"bind_kv_caches")(
+      build_python_kv_caches(kv_caches));
+  kv_bound_ = true;
+}
+
+std::optional<bool> PyExecutorImpl::write_context_kv(
+    const torch::Tensor& target_hidden,
+    const torch::Tensor& positions,
+    const torch::Tensor& slots,
+    std::vector<KVCache>& kv_caches,
+    const ModelParamsView& params) {
+  torch::NoGradGuard no_grad;
+  py::gil_scoped_acquire gil;
+  PyCausalLM::set_active_instance(py_causal_lm_);
+  bind_kv_caches(kv_caches);
+  py::object output = py_executor_.attr(/*key=*/"write_context_kv")(
+      target_hidden,
+      positions,
+      slots,
+      py_layer_synchronizer(params),
+      params.meta.batch_forward_type.is_decode());
+  return output.cast<bool>();
 }
 
 void PyExecutorImpl::clear_multimodal_cache() {
@@ -474,13 +493,6 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
                         .contiguous();
   }
 
-  py::object py_sync = py::none();
-#if defined(USE_NPU)
-  if (params.parallel.layer_synchronizer) {
-    py_sync = py::cast(params.parallel.layer_synchronizer);
-  }
-#endif
-
   py::object expert_load_data = optional_tensor(params.expert.expert_load_data);
   py::object eplb_decode_token_mask =
       optional_tensor(params.expert.eplb_decode_token_mask);
@@ -501,7 +513,7 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
                                    positions_arg,
                                    py_metadata,
                                    input_embedding,
-                                   py_sync,
+                                   py_layer_synchronizer(params),
                                    topk_indices,
                                    /*enable_graph=*/false,
                                    expert_load_data,

@@ -16,9 +16,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Literal
+from functools import cached_property
+from typing import TYPE_CHECKING, cast
 
 import torch
 import torch.nn as nn
@@ -31,6 +32,7 @@ from xllm.python.model_executor.forward_context import (
     AclGraphTask,
     EplbRuntimeState,
     ForwardContext,
+    borrow_acl_graph_tensor,
     forward_context,
 )
 from xllm.python.model_executor.runners.base import BaseRunner, ModelExecutionOutput
@@ -40,6 +42,9 @@ _GRAPH_POOL: tuple[int, int] | None = None
 
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
+
+    from xllm.python.model_executor.forward_context import AclGraphExecutionState
     from xllm.python.model_executor.input_batch import InputBatch
 
 
@@ -115,15 +120,23 @@ class StaticGraphAttentionMetadata:
 
 class AclGraphEntry:
     batch_size: int
+    graph: torch.npu.NPUGraph
     static_input_ids: torch.Tensor
     static_positions: torch.Tensor
     static_metadata: StaticGraphAttentionMetadata
+    static_output: ModelExecutionOutput
+    execution_state: AclGraphExecutionState
+    graph_tasks: list[AclGraphTask]
+    static_tensor_inputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+    num_context_tokens: int
 
     __slots__ = (
         "batch_size",
         "mega_moe_token_counts",
         "graph",
         "static_output",
+        "static_tensor_inputs",
+        "num_context_tokens",
         "static_input_ids",
         "static_positions",
         "static_input_embedding",
@@ -136,16 +149,15 @@ class AclGraphEntry:
         "eplb",
         "layer_shared_cache",
         "is_padding",
-        "graph_input_batch",
         "replay_logged",
         "kv_capacity_pages",
     )
 
     def __init__(self) -> None:
+        self.graph = None
         self.eplb: EplbRuntimeState | None = None
         self.kv_capacity_pages = 0
         self.is_padding: torch.Tensor | None = None
-        self.graph_input_batch: InputBatch | None = None
         self.layer_shared_cache: dict[object, object] = {}
 
 
@@ -156,6 +168,7 @@ class AclGraphRunner(BaseRunner):
         super().__init__(model, attention_backend, device)
         self._update_stream: torch.npu.Stream | None = None
         self._replay_done_event: torch.npu.Event | None = None
+        self._update_done_event: torch.npu.Event | None = None
         self._capture_error_mode = "global"
 
     def _bind_graph_input_batch(self, entry: AclGraphEntry, input_batch: InputBatch | None) -> None:
@@ -163,15 +176,16 @@ class AclGraphRunner(BaseRunner):
             return
         if input_batch is None:
             raise RuntimeError("execution metadata builders require upstream InputBatch metadata")
-        token_capacity = entry.static_input_ids.numel()
         is_padding = entry.is_padding
-        if is_padding is None or tuple(is_padding.shape) != (token_capacity,):
+        if is_padding is None:
             with torch.inference_mode(False):
-                entry.is_padding = torch.empty(token_capacity, dtype=torch.bool, device=input_batch.input_ids.device)
-            is_padding = entry.is_padding
+                is_padding = torch.empty(
+                    entry.static_input_ids.numel(), dtype=torch.bool, device=entry.static_input_ids.device
+                )
+            entry.is_padding = is_padding
         is_padding.fill_(True)
         is_padding[: input_batch.query_start_loc[input_batch.num_reqs]].fill_(False)
-        entry.graph_input_batch = input_batch.bind_graph_inputs(
+        graph_input_batch = input_batch.bind_graph_inputs(
             entry.static_input_ids,
             entry.static_positions,
             is_padding,
@@ -181,13 +195,11 @@ class AclGraphRunner(BaseRunner):
             with torch.inference_mode(False):
                 for builder in self.execution_metadata_builders:
                     execution_contexts[builder.metadata_type] = builder.allocate_persistent(
-                        entry.graph_input_batch, entry.static_metadata
+                        graph_input_batch, entry.static_metadata
                     )
         for builder in self.execution_metadata_builders:
-            if builder.metadata_type not in execution_contexts:
-                raise RuntimeError(f"missing persistent execution metadata for {builder.metadata_type.__name__}")
             builder.update_persistent(
-                execution_contexts[builder.metadata_type], entry.graph_input_batch, entry.static_metadata
+                execution_contexts[builder.metadata_type], graph_input_batch, entry.static_metadata
             )
 
     @staticmethod
@@ -217,62 +229,44 @@ class AclGraphRunner(BaseRunner):
         entry: AclGraphEntry,
         eplb: EplbRuntimeState | None,
         metadata: AttentionMetadata,
-        *,
-        first_capture: bool,
     ) -> None:
-        if first_capture:
-            entry.eplb = self._allocate_graph_eplb_state(eplb, entry.batch_size)
         entry_eplb = entry.eplb
-        if (entry_eplb is None) != (eplb is None):
-            raise RuntimeError("EPLB state changed after ACL graph capture")
-        if eplb is not None and entry_eplb is not None:
+        if eplb is None:
+            if entry_eplb is not None:
+                raise RuntimeError("EPLB state changed after ACL graph capture")
+            return
+        source_mask = eplb.decode_token_mask
+        if entry.graph is None:
+            destination = None
+            if source_mask is not None:
+                with torch.inference_mode(False):
+                    destination = torch.empty(
+                        entry.batch_size * self.dp_size, dtype=source_mask.dtype, device=source_mask.device
+                    )
+            entry.eplb = EplbRuntimeState(
+                expert_load_data=eplb.expert_load_data,
+                decode_token_mask=destination,
+                is_graph_warmup=eplb.is_graph_warmup,
+            )
+        else:
+            if entry_eplb is None:
+                raise RuntimeError("EPLB state changed after ACL graph capture")
             if entry_eplb.expert_load_data.data_ptr() != eplb.expert_load_data.data_ptr():
                 raise RuntimeError("EPLB expert-load tensor changed after ACL graph capture")
-            if (entry_eplb.decode_token_mask is None) != (eplb.decode_token_mask is None):
+            destination = entry_eplb.decode_token_mask
+            if (destination is None) != (source_mask is None):
                 raise RuntimeError("EPLB decode-mask availability changed after ACL graph capture")
             entry_eplb.is_graph_warmup = eplb.is_graph_warmup
-        self._fill_graph_eplb_decode_mask(entry, eplb, metadata)
 
-    def _allocate_graph_eplb_state(
-        self,
-        eplb: EplbRuntimeState | None,
-        padded_batch_size: int,
-    ) -> EplbRuntimeState | None:
-        if eplb is None:
-            return None
-        decode_token_mask = None
-        if eplb.decode_token_mask is not None:
-            with torch.inference_mode(False):
-                decode_token_mask = torch.zeros(
-                    padded_batch_size * self.dp_size,
-                    dtype=eplb.decode_token_mask.dtype,
-                    device=eplb.decode_token_mask.device,
-                )
-        return EplbRuntimeState(
-            expert_load_data=eplb.expert_load_data,
-            decode_token_mask=decode_token_mask,
-            is_graph_warmup=eplb.is_graph_warmup,
-        )
-
-    def _fill_graph_eplb_decode_mask(
-        self,
-        entry: AclGraphEntry,
-        eplb: EplbRuntimeState | None,
-        metadata: AttentionMetadata,
-    ) -> None:
-        entry_eplb = entry.eplb
-        if entry_eplb is None or entry_eplb.decode_token_mask is None:
+        if destination is None:
             return
-        if eplb is None or eplb.decode_token_mask is None:
-            raise RuntimeError("EPLB decode-mask state is missing for a captured graph")
-
-        destination = entry_eplb.decode_token_mask
-        source = eplb.decode_token_mask.reshape(-1)
+        source = cast("torch.Tensor", source_mask).reshape(-1)
+        source_size = source.numel()
         destination.zero_()
         if self.dp_size == 1:
-            if source.numel() > entry.batch_size:
+            if source_size > entry.batch_size:
                 raise RuntimeError("EPLB decode mask exceeds graph bucket capacity")
-            destination[: source.numel()].copy_(source)
+            destination[:source_size].copy_(source)
             return
 
         raw_counts = tuple(metadata.raw_dp_execution_token_counts)
@@ -282,7 +276,7 @@ class AclGraphRunner(BaseRunner):
             raise RuntimeError(
                 f"DP token counts must fit the ACL graph batch bucket: counts={raw_counts}, bucket={entry.batch_size}"
             )
-        if source.numel() != sum(raw_counts):
+        if source_size != sum(raw_counts):
             raise RuntimeError("EPLB decode mask does not match DP token counts")
         source_begin = 0
         for rank, count in enumerate(raw_counts):
@@ -291,15 +285,6 @@ class AclGraphRunner(BaseRunner):
                 source[source_begin : source_begin + count]
             )
             source_begin += count
-
-    def _initialize_task_updates(self) -> None:
-        self._initialize_replay_state()
-        if self._update_stream is None:
-            self._update_stream = torch.npu.Stream(device=self.device, priority=-1)
-
-    def _initialize_replay_state(self) -> None:
-        if self._replay_done_event is None:
-            self._replay_done_event = torch.npu.Event()
 
     def _prepare_attention(self, entry: AclGraphEntry, metadata: AttentionMetadata, *, replay: bool = False) -> None:
         context = ForwardContext(
@@ -317,21 +302,17 @@ class AclGraphRunner(BaseRunner):
             else:
                 self.attention_backend.prepare(metadata, graph_mode=True)
 
-    def _update_after_replay(
-        self,
-        entry: AclGraphEntry,
-        stream: torch.npu.Stream,
-        completion_event: torch.npu.Event | None = None,
-    ) -> None:
-        if not entry.graph_tasks:
-            return
-        assert self._update_stream is not None
-        assert self._replay_done_event is not None
+    def _update_after_replay(self, entry: AclGraphEntry, stream: torch.npu.Stream) -> None:
+        if self._replay_done_event is None:
+            self._replay_done_event = torch.npu.Event()
+        if self._update_stream is None:
+            self._update_stream = torch.npu.Stream(device=self.device, priority=-1)
+        if self._update_done_event is None:
+            self._update_done_event = torch.npu.Event()
         with torch.npu.stream(self._update_stream):
             self._update_stream.wait_event(self._replay_done_event)
             self._update_graph_tasks(self._update_stream, entry.graph_tasks)
-            if completion_event is not None:
-                completion_event.record(self._update_stream)
+            self._update_done_event.record(self._update_stream)
         self._replay_done_event.record(stream)
 
     @staticmethod
@@ -348,61 +329,81 @@ class AclGraphRunner(BaseRunner):
         if positions is not None and (positions.dim() != 1 or positions.numel() != metadata_row_count):
             raise RuntimeError("ACL graph decode positions must contain one value per token")
 
-    def _retain_graph_output(self, entry: AclGraphEntry, output: ModelExecutionOutput) -> ModelExecutionOutput:
-        return output
+    @cached_property
+    def _stream(self) -> torch.npu.Stream:
+        return torch.npu.Stream(device=self.device)
 
     def _capture(
         self,
         entry: AclGraphEntry,
-        stream: torch.npu.Stream,
+        forward: Callable[[AclGraphEntry], ModelExecutionOutput] | None = None,
     ) -> None:
-        assert stream is not None
-        logger.info(
-            "Python ACL graph capture start: model=%s bucket=%d mtp_topk=%s",
-            type(self.model).__name__,
-            entry.batch_size,
-            entry.static_mtp_topk_indices is not None,
-        )
-        # Input copies and backend metadata preparation run on the caller's
-        # stream. A new bucket's eager warmup must observe those writes before
-        # reading token IDs or page tables, just like an existing graph replay.
-        stream.wait_stream(torch.npu.current_stream())
-        context = ForwardContext(
-            self.attention_backend,
-            self.device,
-            entry.static_metadata,
-            self.layer_caches,
-            execution_state=entry.execution_state,
-            eplb=entry.eplb,
-            # Rebuild warmup-derived tensors inside capture.
-            layer_shared_cache=entry.layer_shared_cache.copy(),
-        )
-        with forward_context(context), torch.npu.stream(stream):
+        stream = self._stream
+        context = None
+        if forward is None:
+            forward = self._forward_static
+            logger.info(
+                "Python ACL graph capture start: model=%s bucket=%d mtp_topk=%s",
+                type(self.model).__name__,
+                entry.batch_size,
+                entry.static_mtp_topk_indices is not None,
+            )
+            # Warmup reads the inputs and metadata prepared on the caller's stream.
+            stream.wait_stream(torch.npu.current_stream())
+            context = ForwardContext(
+                self.attention_backend,
+                self.device,
+                entry.static_metadata,
+                self.layer_caches,
+                execution_state=entry.execution_state,
+                eplb=entry.eplb,
+                # Rebuild warmup-derived tensors inside capture.
+                layer_shared_cache=entry.layer_shared_cache.copy(),
+            )
+        with nullcontext() if context is None else forward_context(context), torch.npu.stream(stream):
             for _ in range(_CAPTURE_WARMUP_STEPS):
-                self._forward_static(entry)
-        torch.npu.synchronize()
+                forward(entry)
+
+        if context is None:
+            stream.synchronize()
+        else:
+            torch.npu.synchronize()
+            capture_context = AclGraphCaptureContext(stream, [])
+            context = replace(context, acl_graph=capture_context, layer_shared_cache=entry.layer_shared_cache)
+            entry.graph_tasks = capture_context.tasks
         entry.graph = torch.npu.NPUGraph()
-        capture_context = AclGraphCaptureContext(stream, [])
-        context = replace(context, acl_graph=capture_context, layer_shared_cache=entry.layer_shared_cache)
         with (
-            forward_context(context),
+            nullcontext() if context is None else forward_context(context),
             torch.npu.graph(
                 entry.graph,
                 pool=_get_graph_pool(),
                 stream=stream,
-                capture_error_mode=self._capture_error_mode,
+                capture_error_mode="global" if context is None else self._capture_error_mode,
             ),
         ):
-            entry.static_output = self._forward_static(entry)
-        entry.static_output = self._retain_graph_output(entry, entry.static_output)
-        entry.graph_tasks = capture_context.tasks
-        logger.info(
-            "Python ACL graph captured: model=%s bucket=%d mtp_topk=%s tasks=%d",
-            type(self.model).__name__,
-            entry.batch_size,
-            entry.static_mtp_topk_indices is not None,
-            len(entry.graph_tasks),
-        )
+            output = forward(entry)
+
+        if context is not None:
+            if entry.execution_state.serial_buffers is not None:
+                # Let the graph pool reuse output storage for later captures.
+                if isinstance(output, torch.Tensor):
+                    output = borrow_acl_graph_tensor(output)
+                else:
+                    hidden = borrow_acl_graph_tensor(output[0])
+                    auxiliary = None if output[1] is None else borrow_acl_graph_tensor(output[1])
+                    if len(output) == 2:
+                        output = cast("ModelExecutionOutput", (hidden, auxiliary))
+                    else:
+                        third = None if output[2] is None else borrow_acl_graph_tensor(output[2])
+                        output = hidden, auxiliary, third
+            logger.info(
+                "Python ACL graph captured: model=%s bucket=%d mtp_topk=%s tasks=%d",
+                type(self.model).__name__,
+                entry.batch_size,
+                entry.static_mtp_topk_indices is not None,
+                len(entry.graph_tasks),
+            )
+        entry.static_output = output
 
     def _forward_static(self, entry: AclGraphEntry) -> ModelExecutionOutput:
         if entry.static_metadata.prepared_attention_state is not None:

@@ -18,8 +18,10 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
+from xllm.python.attention.backend import LayerCache
 from xllm.python.model_executor.executor import ModelExecutor
 from xllm.python.model_executor.forward_context import EplbRuntimeState
+from xllm.python.model_executor.runners.acl_graph import AclGraphEntry
 from xllm.python.model_executor.runners.decode_acl_graph import DecodeAclGraphRunner
 
 
@@ -34,15 +36,9 @@ def _decode_runner(max_batch: int, dp_size: int) -> DecodeAclGraphRunner:
     )
 
 
-def _graph_entry(runner: DecodeAclGraphRunner, state: EplbRuntimeState) -> SimpleNamespace:
-    return SimpleNamespace(batch_size=4, eplb=runner._allocate_graph_eplb_state(state, padded_batch_size=4))
-
-
 def test_executor_forwards_worker_eplb_state_to_eager_runner() -> None:
     executor = object.__new__(ModelExecutor)
-    executor.context_kv_graph_runner = None
-    executor._kv_bound = True
-    executor.requires_input_batch_metadata = False
+    executor._layer_caches = [LayerCache(None, None)]
     executor.layerwise_split_size = 1
     executor.decode_graph_runner = None
     executor.inductor_runner = None
@@ -80,13 +76,11 @@ def test_acl_graph_eplb_decode_mask_updates_persistent_storage() -> None:
         decode_token_mask=torch.tensor([True, False, True, True, False]),
         is_graph_warmup=True,
     )
-    entry = _graph_entry(runner, first)
-    metadata = SimpleNamespace(
-        dp_execution_token_counts=(3, 2),
-        raw_dp_execution_token_counts=(3, 2),
-    )
+    entry = AclGraphEntry()
+    entry.batch_size = 4
+    metadata = SimpleNamespace(raw_dp_execution_token_counts=(3, 2))
 
-    runner._fill_graph_eplb_decode_mask(entry, first, metadata)
+    runner._prepare_graph_eplb_state(entry, first, metadata)
     static_mask = entry.eplb.decode_token_mask
     assert static_mask is not None
     data_ptr = static_mask.data_ptr()
@@ -97,9 +91,9 @@ def test_acl_graph_eplb_decode_mask_updates_persistent_storage() -> None:
         decode_token_mask=torch.tensor([False, True, True]),
         is_graph_warmup=False,
     )
-    metadata.dp_execution_token_counts = (2, 1)
     metadata.raw_dp_execution_token_counts = (2, 1)
-    runner._fill_graph_eplb_decode_mask(entry, second, metadata)
+    entry.graph = MagicMock()
+    runner._prepare_graph_eplb_state(entry, second, metadata)
 
     assert static_mask.data_ptr() == data_ptr
     assert static_mask.tolist() == [False, True, False, False, True, False, False, False]
@@ -113,20 +107,18 @@ def test_acl_graph_eplb_decode_mask_ignores_empty_rank_dummy_rows() -> None:
         decode_token_mask=torch.tensor([True, False, True]),
         is_graph_warmup=False,
     )
-    entry = _graph_entry(runner, state)
-    metadata = SimpleNamespace(
-        dp_execution_token_counts=(3, 1),
-        raw_dp_execution_token_counts=(3, 0),
-    )
+    entry = AclGraphEntry()
+    entry.batch_size = 4
+    metadata = SimpleNamespace(raw_dp_execution_token_counts=(3, 0))
 
-    runner._fill_graph_eplb_decode_mask(entry, state, metadata)
+    runner._prepare_graph_eplb_state(entry, state, metadata)
     static_mask = entry.eplb.decode_token_mask
     assert static_mask.tolist() == [True, False, True, False, False, False, False, False]
 
     state.decode_token_mask = torch.tensor([False, True, True])
-    metadata.dp_execution_token_counts = (1, 3)
     metadata.raw_dp_execution_token_counts = (0, 3)
-    runner._fill_graph_eplb_decode_mask(entry, state, metadata)
+    entry.graph = MagicMock()
+    runner._prepare_graph_eplb_state(entry, state, metadata)
 
     assert static_mask.tolist() == [False, False, False, False, False, True, True, False]
 
@@ -138,32 +130,33 @@ def test_acl_graph_eplb_decode_mask_supports_non_dp_padding() -> None:
         decode_token_mask=torch.tensor([True, False]),
         is_graph_warmup=False,
     )
-    entry = _graph_entry(runner, state)
-    metadata = SimpleNamespace(dp_execution_token_counts=(2,))
+    entry = AclGraphEntry()
+    entry.batch_size = 4
+    metadata = SimpleNamespace()
 
-    runner._fill_graph_eplb_decode_mask(entry, state, metadata)
+    runner._prepare_graph_eplb_state(entry, state, metadata)
     static_mask = entry.eplb.decode_token_mask
     data_ptr = static_mask.data_ptr()
     assert static_mask.tolist() == [True, False, False, False]
 
     state.decode_token_mask = torch.tensor([False, True, True])
-    runner._fill_graph_eplb_decode_mask(entry, state, metadata)
+    entry.graph = MagicMock()
+    runner._prepare_graph_eplb_state(entry, state, metadata)
 
     assert static_mask.data_ptr() == data_ptr
     assert static_mask.tolist() == [False, True, True, False]
 
 
 @pytest.mark.parametrize(
-    ("source", "execution_counts", "raw_counts", "message"),
+    ("source", "raw_counts", "message"),
     [
-        (torch.ones(2, dtype=torch.bool), (2,), (2,), "requires 2 token counts"),
-        (torch.ones(2, dtype=torch.bool), (2, 1), (2, 1), "does not match DP token counts"),
-        (torch.ones(5, dtype=torch.bool), (5, 1), (5, 0), "must fit the ACL graph batch bucket"),
+        (torch.ones(2, dtype=torch.bool), (2,), "requires 2 token counts"),
+        (torch.ones(2, dtype=torch.bool), (2, 1), "does not match DP token counts"),
+        (torch.ones(5, dtype=torch.bool), (5, 0), "must fit the ACL graph batch bucket"),
     ],
 )
 def test_acl_graph_eplb_decode_mask_rejects_invalid_dp_layout(
     source: torch.Tensor,
-    execution_counts: tuple[int, ...],
     raw_counts: tuple[int, ...],
     message: str,
 ) -> None:
@@ -173,11 +166,9 @@ def test_acl_graph_eplb_decode_mask_rejects_invalid_dp_layout(
         decode_token_mask=source,
         is_graph_warmup=False,
     )
-    entry = _graph_entry(runner, state)
-    metadata = SimpleNamespace(
-        dp_execution_token_counts=execution_counts,
-        raw_dp_execution_token_counts=raw_counts,
-    )
+    entry = AclGraphEntry()
+    entry.batch_size = 4
+    metadata = SimpleNamespace(raw_dp_execution_token_counts=raw_counts)
 
     with pytest.raises(RuntimeError, match=message):
-        runner._fill_graph_eplb_decode_mask(entry, state, metadata)
+        runner._prepare_graph_eplb_state(entry, state, metadata)
