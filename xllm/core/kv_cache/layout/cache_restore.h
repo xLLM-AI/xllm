@@ -99,4 +99,59 @@ class RecurrentCacheRestore final {
   size_t history_stride_;
 };
 
+// Grouped history restores at a common stride and needs a complete tail window.
+// Earlier window slots may be absent. The caller bounds the token limit by
+// every dense partition's reach before selecting from the sparse window.
+class GroupedCacheRestore final {
+ public:
+  GroupedCacheRestore(size_t token_stride,
+                      size_t window_stride,
+                      size_t blocks_per_window)
+      : token_stride_(token_stride),
+        window_stride_(window_stride),
+        blocks_per_window_(blocks_per_window) {
+    CHECK_GT(token_stride_, 0u);
+    CHECK_GT(window_stride_, 0u);
+    CHECK_GT(blocks_per_window_, 0u);
+  }
+
+  // A resident prefix supplies the lower bound without requiring its window
+  // in the source tier. Only extensions beyond it need a source window.
+  template <typename IsAvailable>
+  size_t select_tokens(size_t token_limit,
+                       size_t logical_window_blocks,
+                       IsAvailable is_available,
+                       size_t resident_tokens = 0) const {
+    size_t tokens =
+        std::min(token_limit, logical_window_blocks * window_stride_) /
+        token_stride_ * token_stride_;
+    while (tokens > resident_tokens) {
+      if (has_window(tokens, is_available)) {
+        return tokens;
+      }
+      tokens -= token_stride_;
+    }
+    return resident_tokens;
+  }
+
+ private:
+  template <typename IsAvailable>
+  bool has_window(size_t tokens, const IsAvailable& is_available) const {
+    const size_t end = tokens / window_stride_;
+    if (end < blocks_per_window_) {
+      return false;
+    }
+    for (size_t index = end - blocks_per_window_; index < end; ++index) {
+      if (!is_available(index)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  size_t token_stride_;
+  size_t window_stride_;
+  size_t blocks_per_window_;
+};
+
 }  // namespace xllm

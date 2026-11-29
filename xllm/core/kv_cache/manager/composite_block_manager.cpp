@@ -234,19 +234,13 @@ TrimOutcome trim_swa_compressed(std::vector<ProbeResult> probes,
   for (const auto& p : probes) {
     safe_hit_tokens = std::min(safe_hit_tokens, p.blocks.size() * p.block_size);
   }
-  safe_hit_tokens = (safe_hit_tokens / c128_block_size) * c128_block_size;
-
   // A forward pass must retain at least one C128 unit; clamp an exact prompt
   // hit before validating SWA, whose preceding window may already be evicted.
-  const size_t max_prefix_tokens =
-      DenseCacheRestore::prefix_limit(prompt_tokens);
   safe_hit_tokens =
-      (std::min(safe_hit_tokens, max_prefix_tokens) / c128_block_size) *
-      c128_block_size;
+      DenseCacheRestore(c128_block_size)
+          .bounded_tokens(safe_hit_tokens,
+                          DenseCacheRestore::prefix_limit(prompt_tokens));
 
-  // SWA attention reads the last `swa_blocks_per_seq` base blocks; a middle
-  // invalid placeholder in that tail means garbage KV. Fall back in C128
-  // steps until the tail is fully valid.
   auto swa_it =
       std::find_if(probes.begin(), probes.end(), [](const ProbeResult& p) {
         return p.type == BlockType::SWA;
@@ -257,25 +251,12 @@ TrimOutcome trim_swa_compressed(std::vector<ProbeResult> probes,
         static_cast<size_t>(swa_it->leaf->options().swa_blocks_per_seq());
     const std::vector<Block>& swa_vector = swa_it->blocks;
     if (swa_block_size > 0 && tail_required > 0) {
-      while (safe_hit_tokens >= c128_block_size) {
-        const size_t trimmed_len = safe_hit_tokens / swa_block_size;
-        bool tail_ok = trimmed_len >= tail_required;
-        if (tail_ok) {
-          for (size_t i = trimmed_len - tail_required; i < trimmed_len; ++i) {
-            if (i >= swa_vector.size() || !swa_vector[i].is_valid()) {
-              tail_ok = false;
-              break;
-            }
-          }
-        }
-        if (tail_ok) {
-          break;
-        }
-        safe_hit_tokens -= c128_block_size;
-      }
-      if (safe_hit_tokens < c128_block_size) {
-        safe_hit_tokens = 0;
-      }
+      safe_hit_tokens =
+          GroupedCacheRestore(c128_block_size, swa_block_size, tail_required)
+              .select_tokens(
+                  safe_hit_tokens, swa_vector.size(), [&](size_t index) {
+                    return swa_vector[index].is_valid();
+                  });
     }
   }
 
