@@ -26,20 +26,22 @@ namespace xllm {
 // Reserved identities for callers that have not migrated from worker slots.
 // Model-declared identities are supplied explicitly by the layout builder.
 inline const CachePartitionId& legacy_cache_partition_id(BlockType type) {
-  static const std::array<CachePartitionId, 8> kIds = {{{"", 0xfffffff0u},
+  static const std::array<CachePartitionId, 9> kIds = {{{"", 0xfffffff0u},
                                                         {"", 0xfffffff1u},
                                                         {"", 0xfffffff2u},
                                                         {"", 0xfffffff3u},
                                                         {"", 0xfffffff4u},
                                                         {"", 0xfffffff5u},
                                                         {"", 0xfffffff6u},
-                                                        {"", 0xfffffff7u}}};
+                                                        {"", 0xfffffff7u},
+                                                        {"", 0xfffffff8u}}};
   return kIds.at(static_cast<size_t>(type));
 }
 
 inline CacheRetention legacy_cache_retention(BlockType type) {
   switch (type) {
     case BlockType::SWA:
+    case BlockType::DECODER_SWA:
       return CacheRetention::WINDOW;
     case BlockType::LINEAR:
       return CacheRetention::RECURRENT;
