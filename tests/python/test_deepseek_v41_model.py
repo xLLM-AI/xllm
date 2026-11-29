@@ -48,7 +48,7 @@ from xllm.python.layers import moe_parallel
 from xllm.python.model_executor import executor as executor_module
 from xllm.python.model_executor.executor import ModelExecutor
 from xllm.python.model_executor.forward_context import AclGraphCaptureContext, ForwardContext, forward_context
-from xllm.python.model_executor.runners.context_kv_acl_graph import ContextKvAclGraphRunner
+from xllm.python.model_executor.runners.decode_acl_graph import DecodeAclGraphRunner
 from xllm.python.models import deepseek_v41 as dq
 from xllm.python.models.deepseek_v41 import (
     CSA2_MODE_FULL,
@@ -236,9 +236,19 @@ def test_dspark_swa_context_graph_preserves_padding_and_matches_eager(
         for _ in model.model.layers
     ]
     reference_caches = [LayerCache(None, None, swa=cache.swa.clone()) for cache in caches]
-    runner = ContextKvAclGraphRunner(model, device, use_swa_cache=True)
-    runner.bind_kv_caches(caches)
-    runner.warmup(4)
+    backend = SimpleNamespace(page_size=128, draft_query_width=3)
+    runner = DecodeAclGraphRunner(
+        model.model,
+        backend,
+        device,
+        max_batch=4,
+        max_model_len=128,
+        num_speculative_tokens=3,
+        is_spec_draft=True,
+        speculative_algorithm="dspark",
+    )
+    runner.bind_layer_caches(caches)
+    runner._capture_kv_write_variants(SimpleNamespace(q_seq_lens=torch.ones(1, dtype=torch.int32)))
     for actual, expected in zip(caches, reference_caches, strict=True):
         torch.testing.assert_close(actual.swa, expected.swa, rtol=0, atol=0)
 
@@ -248,9 +258,8 @@ def test_dspark_swa_context_graph_preserves_padding_and_matches_eager(
         hidden = torch.randn(rows, hidden_width, dtype=torch.bfloat16, device=device)
         positions = torch.arange(1, rows + 1, dtype=torch.int32, device=device)
         cache_slots = torch.tensor(slots, dtype=torch.int32, device=device)
-        expected = model.write_context_kv(hidden, positions, cache_slots, reference_caches, None)
-        result = runner.execute(hidden, positions, cache_slots)
-        torch.testing.assert_close(result, expected)
+        model.write_context_kv(hidden, positions, cache_slots, reference_caches, None)
+        assert runner.replay_context_kv(hidden, positions, cache_slots)
         for actual, reference in zip(caches, reference_caches, strict=True):
             torch.testing.assert_close(actual.swa, reference.swa)
 
