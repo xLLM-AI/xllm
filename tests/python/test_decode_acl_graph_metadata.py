@@ -25,7 +25,7 @@ import torch.nn as nn
 from xllm.python.attention.backend import LayerCache
 from xllm.python.attention.paged_kv_metadata import build_row_aligned_paged_kv_metadata
 from xllm.python.model_executor.executor import ModelExecutor
-from xllm.python.model_executor.forward_context import AclGraphExecutionState
+from xllm.python.model_executor.forward_context import AclGraphExecutionState, get_forward_context
 from xllm.python.model_executor.runners.acl_graph import AclGraphEntry, AclGraphRunner
 from xllm.python.model_executor.runners.decode_acl_graph import DecodeAclGraphRunner
 
@@ -267,6 +267,14 @@ def test_capture_passes_runner_error_mode_to_npu_graph(
     entry.static_input_ids = torch.arange(3)
     entry.static_mtp_topk_indices = None
     entry.execution_state = AclGraphExecutionState({})
+
+    def capture_scope(input_ids: torch.Tensor) -> nullcontext[None]:
+        assert get_forward_context().attention_backend is runner.attention_backend
+        assert input_ids is entry.static_input_ids
+        return nullcontext()
+
+    model_scope = Mock(side_effect=capture_scope)
+    monkeypatch.setattr(runner.model, "acl_graph_capture_context", model_scope, raising=False)
     graph_context = Mock(return_value=nullcontext())
     monkeypatch.setattr(torch.npu, "NPUGraph", Mock(), raising=False)
     monkeypatch.setattr(torch.npu, "graph", graph_context, raising=False)
@@ -274,6 +282,7 @@ def test_capture_passes_runner_error_mode_to_npu_graph(
     monkeypatch.setattr(runner, "_forward_static", Mock(return_value=torch.ones(3, 2)))
     with patch("xllm.python.model_executor.runners.acl_graph._get_graph_pool", return_value=(1, 2)):
         AclGraphRunner._capture(runner, entry)
+    model_scope.assert_called_once_with(entry.static_input_ids)
     assert graph_context.call_args.kwargs["capture_error_mode"] == mode
     assert graph_context.call_args.kwargs["stream"] is runner._stream
 

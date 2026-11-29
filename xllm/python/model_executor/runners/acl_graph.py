@@ -361,10 +361,13 @@ class AclGraphRunner(BaseRunner):
                 layer_shared_cache=entry.layer_shared_cache.copy(),
             )
         capture_scope = getattr(self.model, "acl_graph_capture_context", None) if context is not None else None
-        with torch.npu.stream(stream), capture_scope(entry.static_input_ids) if capture_scope else nullcontext():
-            with nullcontext() if context is None else forward_context(context):
-                for _ in range(_CAPTURE_WARMUP_STEPS):
-                    forward(entry)
+        with (
+            torch.npu.stream(stream),
+            nullcontext() if context is None else forward_context(context),
+            capture_scope(entry.static_input_ids) if capture_scope is not None else nullcontext(),
+        ):
+            for _ in range(_CAPTURE_WARMUP_STEPS):
+                forward(entry)
 
             if context is None:
                 stream.synchronize()
