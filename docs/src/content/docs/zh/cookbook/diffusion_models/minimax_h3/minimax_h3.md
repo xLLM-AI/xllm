@@ -225,3 +225,42 @@ FBCache 不能与滚动加载权重同时使用。TP=1 时必须显式设置
 `--enable_rolling_load=false`，此时单个设备须能容纳完整常驻权重及推理工作区；
 关闭滚动加载并不保证 TP=1 能够装下模型。显存不足时，请使用上面的多卡布局。
 H3 仅支持 `None`、`TaylorSeer` 和 `FBCache`，不支持 `FBCacheTaylorSeer`。
+
+## Python eager Cache-DiT
+
+`--model_impl=python` 支持四卡 TP2/SP2/VAE4 或八卡 TP2/SP4/VAE8 下的可选 Cache-DiT 1.5.1，
+此依赖随 A2/A3 Docker 镜像构建安装，版本由 Dockerfile 中的
+`CACHE_DIT_VERSION` 构建参数控制。
+
+保持 `--enable_graph=false --enable_rolling_load=false --dit_cache_policy=None`。
+Cache-DiT 是近似计算：命中时使用缓存残差或 Taylor 外推替代中间 blocks。
+音视频质量需要独立评估。当前接入范围不含 ACLGraph、Ref2VA 和其他 DiT 模型。
+
+在 Python 服务启动命令中增加
+`--enable_cache_dit=true --cache_dit_config=/path/to/cache_dit.json`。
+JSON 文件接受以下七个字段，示例使用 H3 显式对照配置：
+
+```json
+{
+  "Fn_compute_blocks": 2,
+  "Bn_compute_blocks": 1,
+  "max_warmup_steps": 4,
+  "residual_diff_threshold": 0.4,
+  "max_continuous_cached_steps": 4,
+  "enable_taylorseer": true,
+  "taylorseer_order": 2
+}
+```
+
+未提供文件时默认值为 Fn=1、Bn=0、warmup=4、threshold=0.24、连续命中上限=3、
+TaylorSeer=false、order=1。每次请求可通过 `parameters.enable_cache_dit` 开关，
+并使用 `parameters.cache_dit_params` 中显式出现的字段覆盖服务配置。
+显式 `false` 会关闭服务默认开启的缓存，`0` 和 `-1` 原样保留。
+连续命中上限 `0` 禁止缓存命中，`-1` 不限制；未知字段会报错。
+Cache-DiT 1.5.1 开启时要求 Fn >= 1、Bn >= 0，且和不能超过 Transformer 的 block 数量。
+
+每个请求从空的残差、导数和步计数开始。缓存步数取实际 scheduler 布局数量，
+一个视频/音频双 timestep 布局仍只算一步。各 rank 日志记录有效配置、全算步与命中步、
+残差差异和实际 block 调用数。TP/SP 命中决策通过现有 xLLM C++ 通信组归约保持一致。
+
+服务端和 worker 需要使用同一构建版本，本次接入使用 packed input schema 14。

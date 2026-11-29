@@ -15,10 +15,24 @@ limitations under the License.
 
 #include "core/framework/config/dit_config.h"
 
+#include <glog/logging.h>
+#include <google/protobuf/util/json_util.h>
+
+#include <fstream>
+#include <iterator>
+
+#include "cache_dit.pb.h"
 #include "core/common/global_flags.h"
 #include "core/framework/config/config_utils.h"
 
 DEFINE_int32(max_requests_per_batch, 1, "Max number of request per batch.");
+
+DEFINE_bool(enable_cache_dit,
+            false,
+            "Enable optional Cache-DiT for Python MiniMax-H3 eager execution.");
+DEFINE_string(cache_dit_config,
+              "",
+              "JSON file containing Cache-DiT parameter overrides.");
 
 DEFINE_string(dit_cache_policy,
               "TaylorSeer",
@@ -127,6 +141,8 @@ namespace xllm {
 void DiTConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(max_requests_per_batch);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_cache_policy);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_cache_dit);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(cache_dit_config);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_cache_warmup_steps);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_cache_n_derivatives);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_cache_skip_interval_steps);
@@ -154,6 +170,8 @@ void DiTConfig::from_flags() {
 void DiTConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(max_requests_per_batch);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_cache_policy);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(enable_cache_dit);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(cache_dit_config);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_cache_warmup_steps);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_cache_n_derivatives);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_cache_skip_interval_steps);
@@ -182,6 +200,10 @@ void DiTConfig::append_config_json(nlohmann::ordered_json& config_json) const {
   const DiTConfig default_config;
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, max_requests_per_batch);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, enable_cache_dit);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, cache_dit_config);
   // H3 treats an omitted policy as None, so preserve explicit default choices.
   const auto& json_config = config::get_parsed_json_config();
   if (dit_cache_policy() != default_config.dit_cache_policy() ||
@@ -246,6 +268,23 @@ void DiTConfig::initialize() {
   if (const auto& json_config = config::get_parsed_json_config()) {
     from_json(*json_config);
   }
+  if (!cache_dit_config().empty()) {
+    std::ifstream file(cache_dit_config());
+    CHECK(file.is_open()) << "Cannot open Cache-DiT config: "
+                          << cache_dit_config();
+    const std::string contents((std::istreambuf_iterator<char>(file)), {});
+    proto::CacheDiTParams overrides;
+    const auto status =
+        google::protobuf::util::JsonStringToMessage(contents, &overrides);
+    CHECK(status.ok()) << "Invalid Cache-DiT config: " << status.ToString();
+    cache_dit_params_.merge_from_proto(overrides);
+  }
+  if (enable_cache_dit()) {
+    CHECK_GT(cache_dit_params_.fn_compute_blocks, 0)
+        << "Cache-DiT 1.5.1 requires Fn_compute_blocks >= 1";
+  }
+  CHECK(cache_dit_params_.validation_error().empty())
+      << cache_dit_params_.validation_error();
 }
 
 }  // namespace xllm

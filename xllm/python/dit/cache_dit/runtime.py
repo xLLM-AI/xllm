@@ -1,0 +1,178 @@
+# Copyright 2026 The xLLM Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+
+import importlib.util
+import json
+from collections.abc import Callable, Mapping
+from types import ModuleType
+from typing import Any
+
+import torch
+from torch import nn
+
+from scripts.logger import logger
+from xllm.python.dit.cache_dit.parallel import bind_parallel_similarity
+
+
+class CacheDiTRuntime:
+    """Own the optional library attachment and one request's cache history."""
+
+    def __init__(self, reduce_mean: Callable[[torch.Tensor], torch.Tensor], rank: int, parallel_size: int) -> None:
+        self._reduce_mean = reduce_mean
+        self._rank = rank
+        self._parallel_size = parallel_size
+        self._library: ModuleType | None = None
+        self._stack: nn.Module | None = None
+        self._adapter: Any = None
+        self._signature: dict[str, Any] | None = None
+        self._cache_config = None
+        self._calibrator_config = None
+        self._steps = 0
+        self._block_counts: list[int] = []
+        self._hooks: list[Any] = []
+        self._trace: list[dict[str, Any]] = []
+
+    def begin_request(self, stack: nn.Module, parameters: Mapping[str, Any], steps: int) -> None:
+        if self._library is None:
+            if importlib.util.find_spec("cache_dit") is None:
+                raise ImportError("Cache-DiT was enabled; install the optional dependency cache-dit==1.5.1")
+            import cache_dit
+
+            if cache_dit.__version__ != "1.5.1":
+                raise RuntimeError(f"Cache-DiT requires version 1.5.1, found {cache_dit.__version__}")
+            self._library = cache_dit
+        library = self._library
+        config = dict(parameters)
+        fn, bn = config["Fn_compute_blocks"], config["Bn_compute_blocks"]
+        blocks = len(stack.blocks)
+        if fn < 1 or bn < 0 or fn + bn > blocks:
+            raise ValueError(f"Cache-DiT 1.5.1 requires Fn>=1, Bn>=0 and Fn+Bn <= {blocks}")
+        if self._signature != config:
+            self.disable()
+            from cache_dit.caching.block_adapters.block_adapters import FakeDiffusionPipeline
+
+            # v1.5.1 marks the fake pipeline's class as cached. Give each
+            # attachment its own class, without changing other library users.
+            class _CachePipeline(FakeDiffusionPipeline):
+                _is_cached = False
+
+            adapter = library.BlockAdapter(
+                pipe=_CachePipeline(stack),
+                transformer=stack,
+                blocks=stack.blocks,
+                blocks_name="blocks",
+                forward_pattern=library.ForwardPattern.Pattern_3,
+                has_separate_cfg=False,
+            )
+            cache_fields = {
+                key: value for key, value in config.items() if key not in ("enable_taylorseer", "taylorseer_order")
+            }
+            calibrator = (
+                library.TaylorSeerCalibratorConfig(taylorseer_order=config["taylorseer_order"])
+                if config["enable_taylorseer"]
+                else None
+            )
+            self._cache_config = library.DBCacheConfig(num_inference_steps=steps, **cache_fields)
+            self._calibrator_config = calibrator
+            self._adapter = library.enable_cache(
+                adapter,
+                cache_config=self._cache_config,
+                calibrator_config=calibrator,
+                parallelism_config=None,
+            )
+            self._stack = stack
+            self._signature = config
+            bind_parallel_similarity(stack._context_manager, self._reduce_mean, self._parallel_size)
+        # Explicit refresh also covers same shape/config/step-count requests.
+        self._cache_config.num_inference_steps = steps
+        library.refresh_context(stack, cache_config=self._cache_config, calibrator_config=self._calibrator_config)
+        stack._context_manager.set_context(stack._context_names[0])
+        self._steps = steps
+        self._trace = []
+
+        def record_stack(module: nn.Module, args: tuple[Any, ...], output: torch.Tensor) -> None:
+            context = stack._context_manager.current_context
+            step = context.get_current_step()
+            cached = step in context.get_cached_steps()
+            diff = context.get_residual_diffs().get(step)
+            if cached:
+                reason = "cache_hit"
+            elif context.is_in_warmup():
+                reason = "warmup"
+            elif config["max_continuous_cached_steps"] == 0:
+                reason = "continuous_cache_disabled"
+            elif config["residual_diff_threshold"] <= 0:
+                reason = "threshold_disabled"
+            elif step == 0:
+                reason = "empty_history"
+            elif diff is None:
+                reason = "continuous_cache_limit"
+            else:
+                reason = "residual_difference"
+            self._trace.append(dict(step=step, cached=cached, diff=diff, reason=reason))
+
+        self._hooks.append(stack.register_forward_hook(record_stack))
+        self._block_counts = [0] * blocks
+        for index, block in enumerate(stack.blocks):
+
+            def count_call(module: nn.Module, args: tuple[Any, ...], index: int = index) -> None:
+                self._block_counts[index] += 1
+
+            self._hooks.append(block.register_forward_pre_hook(count_call))
+        logger.info(
+            "Cache-DiT begin rank=%s TPxSP=%s steps=%s blocks=%s config=%s",
+            self._rank,
+            self._parallel_size,
+            steps,
+            blocks,
+            json.dumps(config, sort_keys=True),
+        )
+
+    def end_request(self) -> dict[str, Any]:
+        stack = self._stack
+        manager = stack._context_manager
+        context = manager.get_context(stack._context_names[0])
+        cached = context.get_cached_steps()
+        config = self._signature
+        fn, bn = config["Fn_compute_blocks"], config["Bn_compute_blocks"]
+        stats = {
+            "rank": self._rank,
+            "parallel_size": self._parallel_size,
+            "steps": self._steps,
+            "stack_calls": context.get_accumulated_transformer_executed_steps(),
+            "cached_steps": cached,
+            "computed_steps": [step for step in range(self._steps) if step not in cached],
+            "residual_diffs": dict(context.get_residual_diffs()),
+            "step_trace": self._trace,
+            "block_calls": self._block_counts,
+            "Fn_block_calls": sum(self._block_counts[:fn]),
+            "middle_block_calls": sum(self._block_counts[fn : len(self._block_counts) - bn]),
+            "Bn_block_calls": sum(self._block_counts[len(self._block_counts) - bn :]) if bn else 0,
+            "enable_taylorseer": config["enable_taylorseer"],
+            "taylorseer_order": config["taylorseer_order"],
+        }
+        for hook in self._hooks:
+            hook.remove()
+        self._hooks.clear()
+        logger.info("Cache-DiT end %s", json.dumps(stats, sort_keys=True))
+        # Release residuals/derivatives before the much larger VAE stage.
+        self._library.refresh_context(stack, cache_config=self._cache_config, calibrator_config=self._calibrator_config)
+        manager.set_context(stack._context_names[0])
+        return stats
+
+    def disable(self) -> None:
+        if self._stack is not None:
+            self._library.disable_cache(self._adapter)
+            self._adapter = None
+            self._stack = None
+            self._signature = None

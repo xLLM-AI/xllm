@@ -1014,4 +1014,36 @@ TEST(TransportCodecTest, GenerationParamsAcceptLegacyAndExplicitZeroSeed) {
 }
 
 }  // namespace
+
+TEST(TransportCodecTest, CacheDiTResolvedParametersSurviveProtoRoundTrip) {
+  DiTGenerationParams source;
+  source.enable_cache_dit = true;
+  source.cache_dit_params.fn_compute_blocks = 2;
+  source.cache_dit_params.bn_compute_blocks = 1;
+  source.cache_dit_params.max_warmup_steps = 0;
+  source.cache_dit_params.residual_diff_threshold = 0.4;
+  source.cache_dit_params.max_continuous_cached_steps = -1;
+  source.cache_dit_params.enable_taylorseer = false;
+  source.cache_dit_params.taylorseer_order = 2;
+  proto::DiTGenerationParams encoded;
+  ASSERT_TRUE(source.to_proto(&encoded));
+  DiTGenerationParams decoded;
+  ASSERT_TRUE(decoded.from_proto(encoded));
+  EXPECT_EQ(source, decoded);
+  DiTForwardInput input;
+  input.model_params.batch_size = 1;
+  input.model_params.generation_params = source;
+  proto::PackedForwardInput packed;
+  ASSERT_TRUE(input.to_packed_proto(&packed));
+  DiTForwardInput lazy;
+  ASSERT_TRUE(lazy.from_packed_proto(packed));
+  const DiTForwardInput restored = lazy.to(torch::Device(torch::kCPU));
+  EXPECT_EQ(restored.model_params.generation_params, source);
+  decoded.cache_dit_params.enable_taylorseer = true;
+  EXPECT_NE(source, decoded);
+  decoded = source;
+  decoded.enable_cache_dit = false;
+  EXPECT_NE(source, decoded);
+}
+
 }  // namespace xllm

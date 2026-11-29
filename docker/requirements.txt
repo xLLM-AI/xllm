@@ -32,6 +32,7 @@ safetensors==${SAFETENSORS_VERSION}
 tqdm==${TQDM_VERSION}
 transformers==${TRANSFORMERS_VERSION}
 diffusers==${DIFFUSERS_VERSION}
+cache-dit==${CACHE_DIT_VERSION}
 ftfy
 sentencepiece
 loguru

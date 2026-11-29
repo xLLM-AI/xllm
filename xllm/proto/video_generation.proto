@@ -20,6 +20,7 @@ package xllm.proto;
 
 import "common.proto";
 import "tensor.proto";
+import "cache_dit.proto";
 
 // Input parameters container
 message VideoInput {
@@ -87,6 +88,9 @@ message VideoParameters {
 
   // Sample rate used for generated and reference audio.
   optional int32 sampling_rate = 15;
+
+  optional bool enable_cache_dit = 16;
+  optional CacheDiTParams cache_dit_params = 17;
 }
 
 // Request structure for video generation

@@ -191,6 +191,9 @@ class MiniMaxH3Pipeline:
         *,
         laser_attention_enabled: bool = False,
     ) -> None:
+        self._cache_runtime = None
+        self._cache_stack = None
+        self._cache_reduce_mean = None
         self._device = torch.device(device)
         self._laser_attention_enabled = laser_attention_enabled
         self._is_driver = is_driver
@@ -201,6 +204,9 @@ class MiniMaxH3Pipeline:
         self._packed_layout = lru_cache(maxsize=1)(_build_layout)
         self._initial_noise = lru_cache(maxsize=1)(_prepare_noise)
         self._denoise_schedule = lru_cache(maxsize=1)(_build_denoise_schedule)
+
+    def set_cache_reduce_mean(self, callback: Callable[[torch.Tensor], torch.Tensor]) -> None:
+        self._cache_reduce_mean = callback
 
     def checkpoint_components(self) -> tuple[ComponentLoad, ...]:
         return (
@@ -250,6 +256,7 @@ class MiniMaxH3Pipeline:
             sampling_rate=generation["audio_sampling_rate"],
             steps=generation["num_inference_steps"],
             seed=generation["seed"] if generation["seed_is_set"] else 42,
+            cache_parameters=generation["cache_dit_params"] if generation["enable_cache_dit"] else None,
         )
         if output is None:
             return [], [], []
@@ -284,6 +291,7 @@ class MiniMaxH3Pipeline:
         sampling_rate: int,
         steps: int,
         seed: int,
+        cache_parameters: Mapping[str, Any] | None,
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
         geometry = self._video_geometry(height, width, frames)
         duration = geometry.output_frames / fps
@@ -297,7 +305,7 @@ class MiniMaxH3Pipeline:
         video, audio = self._initial_noise(geometry, video_config.in_channels, audio_shape, seed, self._device)
         layout = self._packed_layout(tuple(prompt_tags), geometry, audio_latents, self._device)
         conditioning = self._denoiser.prepare_conditioning(prompt_embed, layout)
-        video, audio = self._denoise(video, audio, conditioning, steps)
+        video, audio = self._denoise(video, audio, conditioning, steps, cache_parameters)
 
         frames_out = self._video_decoder.decode_pixels(geometry.unpatchify(video))
         if not self._is_driver:
@@ -315,12 +323,34 @@ class MiniMaxH3Pipeline:
         audio: torch.Tensor,
         conditioning: PackedConditioning,
         steps: int,
+        cache_parameters: Mapping[str, Any] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         video_template, audio_template, step_layouts = self._denoise_schedule(
             steps, self._scheduler_shifts["scheduler"], self._scheduler_shifts["audio_scheduler"], self._device
         )
         # Schedule tensors are read-only. Each request advances its own cursor.
         video_scheduler, audio_scheduler = copy(video_template), copy(audio_template)
+        if cache_parameters is not None:
+            from xllm.python.dit.cache_dit.adapters.minimax_h3 import MiniMaxH3CacheStack
+            from xllm.python.dit.cache_dit.runtime import CacheDiTRuntime
+
+            if self._cache_runtime is None:
+                if self._cache_reduce_mean is None:
+                    raise RuntimeError("Cache-DiT requires the xLLM TPxSP statistics callback")
+                self._cache_runtime = CacheDiTRuntime(
+                    self._cache_reduce_mean,
+                    self._sp.rank * self._tp.size + self._tp.rank,
+                    self._tp.size * self._sp.size,
+                )
+                self._cache_stack = MiniMaxH3CacheStack(
+                    self._denoiser.model.transformer_blocks, self._sp, self._denoiser._laser
+                )
+            self._cache_runtime.begin_request(self._cache_stack, cache_parameters, len(step_layouts))
+            self._denoiser.cache_stack = self._cache_stack
+        else:
+            if self._cache_runtime is not None:
+                self._cache_runtime.disable()
+            self._denoiser.cache_stack = None
         timestep_indices = conditioning.layout.timestep_indices
         for step, (times, mode) in enumerate(step_layouts):
             video_t = video_scheduler.timesteps[step]
@@ -328,4 +358,6 @@ class MiniMaxH3Pipeline:
             video_pred, audio_pred = self._denoiser(video, audio, times, timestep_indices[mode], conditioning)
             video = video_scheduler.step(video_pred, video_t, video, return_dict=False)[0]
             audio = audio_scheduler.step(audio_pred, audio_t, audio, return_dict=False)[0]
+        if cache_parameters is not None:
+            self._cache_runtime.end_request()
         return video, audio

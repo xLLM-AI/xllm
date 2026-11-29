@@ -260,6 +260,8 @@ Current support covers ordinary non-PD text inference with prefix caching enable
 |:----------|:-----|:--------|:------------|
 | `max_requests_per_batch` | `int32` | `1` | Maximum number of requests per batch. |
 | `dit_cache_policy` | `string` | `"TaylorSeer"` | DiT cache policy, for example `None`, `FBCache`, `TaylorSeer`, `FBCacheTaylorSeer`, or `ResidualCache`. |
+| `enable_cache_dit` | `bool` | `false` | Enable optional Cache-DiT for Python MiniMax-H3 eager T2VA. Requires resident weights and `dit_cache_policy=None`. |
+| `cache_dit_config` | `string` | `""` | JSON file containing Cache-DiT parameter overrides. Request fields override these values. |
 | `dit_cache_warmup_steps` | `int64` | `0` | Number of warmup steps. |
 | `dit_cache_n_derivatives` | `int64` | `3` | Number of derivatives to use in TaylorSeer. |
 | `dit_cache_skip_interval_steps` | `int64` | `3` | Refresh interval for `TaylorSeer` and `ResidualCache`; must be greater than `0`. For `TaylorSeer`, `1` computes every step. Ignored by other policies. |
