@@ -167,8 +167,7 @@ ContinuousSchedulerBase::ContinuousSchedulerBase(
   if (options_.enable_schedule_overlap()) {
     const bool reserve_bonus_token =
         num_speculative_tokens > 0 &&
-        SpeculativeConfig::is_mtp_algorithm(
-            SpeculativeConfig::get_instance().speculative_algorithm());
+        SpeculativeConfig::is_mtp_algorithm(options_.speculative_algorithm());
     if (reserve_bonus_token) {
       CHECK_LE(num_speculative_tokens,
                (std::numeric_limits<int32_t>::max() - 1) / 2);
