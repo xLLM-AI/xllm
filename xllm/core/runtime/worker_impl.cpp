@@ -33,7 +33,6 @@ limitations under the License.
 #include <c10/cuda/CUDACachingAllocator.h>
 #endif
 
-#include <future>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -1575,18 +1574,18 @@ uint32_t WorkerImpl::transfer_kv_blocks(
       // worker executor so it runs after that forward; the hierarchy transfer
       // then makes its copy stream wait on compute_stream_. H2D must remain on
       // the RPC thread because it is registered before the matching forward.
-      auto result = std::make_shared<std::promise<uint32_t>>();
-      std::future<uint32_t> future = result->get_future();
-      threadpool_.schedule(
-          [this, batch_id, block_transfer_info, result]() mutable {
-            try {
-              result->set_value(hierarchy_kv_transfer_->transfer_kv_blocks(
-                  batch_id, block_transfer_info));
-            } catch (...) {
-              result->set_exception(std::current_exception());
-            }
-          });
-      return future.get();
+      auto [submitted, future] =
+          folly::makePromiseContract<folly::SemiFuture<uint32_t>>();
+      threadpool_.schedule([this,
+                            blocks = block_transfer_info,
+                            submitted = std::move(submitted)]() mutable {
+        submitted.setWith([this, &blocks] {
+          return hierarchy_kv_transfer_->offload_async(std::move(blocks));
+        });
+      });
+      // Wait on the RPC thread so the original block references cover the PUT.
+      auto completion = std::move(future).get();
+      return std::move(completion).get();
     }
     return hierarchy_kv_transfer_->transfer_kv_blocks(batch_id,
                                                       block_transfer_info);
