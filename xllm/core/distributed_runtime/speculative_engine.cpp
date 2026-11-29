@@ -28,7 +28,6 @@ limitations under the License.
 #include "core/distributed_runtime/distributed_vmm_coordinator.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/load_config.h"
-#include "core/framework/config/parallel_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/eplb/eplb_controller.h"
 #include "core/kv_cache/layout/kv_cache_estimation.h"
@@ -350,9 +349,7 @@ int64_t SpeculativeEngineBase<TargetEngine>::calculate_kv_cache(
       draft_kv_cache_cap.num_indexer_layers() *
           draft_kv_cache_cap.index_block_bytes();
   const int32_t layerwise_split_size =
-      options_.is_draft_engine()
-          ? 1
-          : ParallelConfig::get_instance().layerwise_split_size();
+      options_.is_draft_engine() ? 1 : options_.layerwise_split_size();
   if (layerwise_split_size > 1) {
     return estimate_layerwise_split_block_count(
         model_args_,
