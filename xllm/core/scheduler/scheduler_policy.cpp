@@ -24,7 +24,6 @@ limitations under the License.
 
 #include "common/metrics.h"
 #include "core/common/types.h"
-#include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/kv_cache_store_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/scheduler/request_output_dispatcher.h"
@@ -1109,12 +1108,8 @@ void SchedulerPolicy::cache_in_batch_prefix(
     const std::vector<Sequence*>& sequences,
     const std::vector<size_t>& token_budgets,
     SchedulerState& state) {
-  if (!state.enable_prefix_cache || sequences.empty()) {
-    return;
-  }
-  bool enable_in_batch =
-      ::xllm::KVCacheConfig::get_instance().enable_in_batch_prefix_cache();
-  if (!enable_in_batch) {
+  if (!state.enable_prefix_cache ||
+      !state.options.enable_in_batch_prefix_cache() || sequences.empty()) {
     return;
   }
   CHECK_EQ(sequences.size(), token_budgets.size());

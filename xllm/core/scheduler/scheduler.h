@@ -123,6 +123,10 @@ struct SchedulerOptions {
 
   PROPERTY(bool, enable_mix_batch) = true;
 
+  PROPERTY(bool, enable_prefix_cache) = true;
+
+  PROPERTY(bool, enable_in_batch_prefix_cache) = false;
+
   PROPERTY(bool, enable_service_routing) = false;
 
   PROPERTY(bool, disable_log_stats) = false;

@@ -216,9 +216,6 @@ class ContinuousSchedulerBase : public Scheduler {
   std::unique_ptr<ProfileManager> profile_manager_;
   std::unique_ptr<SchedulerMetrics> scheduler_metrics_;
 
-  bool enable_prefix_cache_ = false;
-  bool enable_in_batch_prefix_cache_ = false;
-
   // the number of requests that are waiting to be scheduled
   std::atomic<size_t> pending_requests_{0};
 

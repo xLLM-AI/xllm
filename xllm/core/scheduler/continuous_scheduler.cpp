@@ -98,12 +98,6 @@ ContinuousSchedulerBase::ContinuousSchedulerBase(
                                          options_.num_speculative_tokens(),
                                          options_.enable_disagg_pd());
 
-  enable_prefix_cache_ =
-      ::xllm::KVCacheConfig::get_instance().enable_prefix_cache();
-  enable_in_batch_prefix_cache_ =
-      enable_prefix_cache_ &&
-      ::xllm::KVCacheConfig::get_instance().enable_in_batch_prefix_cache();
-
   ProfileManager::Options profile_manager_options;
   profile_manager_options.enable_graph(options.enable_graph())
       .disable_graph_warmup(options.disable_graph_warmup())
@@ -424,7 +418,7 @@ SchedulerState ContinuousSchedulerBase::make_state() {
       .last_step_prefill = last_step_prefill_,
       .options = options_,
       .min_speculative_tokens_required = min_speculative_tokens_required_,
-      .enable_prefix_cache = enable_prefix_cache_,
+      .enable_prefix_cache = options_.enable_prefix_cache(),
       .release_failed_request =
           [this](const std::shared_ptr<Request>& request) {
             release_failed_request(request);

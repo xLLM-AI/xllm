@@ -325,10 +325,6 @@ class TestableContinuousScheduler final : public ContinuousScheduler<> {
     }
   }
 
-  bool in_batch_prefix_cache_enabled() const {
-    return enable_in_batch_prefix_cache_;
-  }
-
   uint64_t wakeup_generation() const {
     return notifier_->snapshot().generation;
   }
@@ -449,6 +445,9 @@ SchedulerOptions create_scheduler_options(
   opt.enable_latency_aware_schedule_ = enable_latency_aware_schedule;
   opt.max_global_ttft_ms_ = max_global_ttft_ms;
   opt.max_global_tpot_ms_ = max_global_tpot_ms;
+  opt.enable_prefix_cache(KVCacheConfig::get_instance().enable_prefix_cache())
+      .enable_in_batch_prefix_cache(
+          KVCacheConfig::get_instance().enable_in_batch_prefix_cache());
   return opt;
 }
 
@@ -805,27 +804,6 @@ TEST(EnginePrefixCacheTest, FullAttentionDecodeStillReusesKvPrefixes) {
   pool->deallocate(second_sequence);
 }
 
-TEST(ContinuousSchedulerTest, InBatchPrefixCacheUsesGlobalConfig) {
-  ScopedConfigValue<bool> vmm_kvcache(
-      KVCacheConfig::get_instance().enable_vmm_kvcache(), false);
-  for (const bool global_enabled : {false, true}) {
-    ScopedConfigValue<bool> global_prefix_cache(
-        KVCacheConfig::get_instance().enable_prefix_cache(), global_enabled);
-    FakeEngine engine(32, 4, global_enabled);
-    EXPECT_EQ(engine.kv_cache_manager()->options().enable_prefix_cache(),
-              global_enabled);
-    for (const bool in_batch_enabled : {false, true}) {
-      ScopedConfigValue<bool> in_batch_prefix_cache(
-          KVCacheConfig::get_instance().enable_in_batch_prefix_cache(),
-          in_batch_enabled);
-      auto options = create_scheduler_options(16, 4, 0, 4, 1);
-      TestableContinuousScheduler scheduler(&engine, options);
-      EXPECT_EQ(scheduler.in_batch_prefix_cache_enabled(),
-                global_enabled && in_batch_enabled);
-    }
-  }
-}
-
 TEST(ContinuousSchedulerTest, DecodeLinearKeepsIndependentInBatchState) {
   ScopedConfigValue<bool> global_prefix_cache(
       KVCacheConfig::get_instance().enable_prefix_cache(), true);
@@ -837,7 +815,6 @@ TEST(ContinuousSchedulerTest, DecodeLinearKeepsIndependentInBatchState) {
   auto options = create_scheduler_options(16, 4, 0, 4, 1);
   options.instance_role(InstanceRole::DECODE).enable_disagg_pd(true);
   TestableContinuousScheduler scheduler(&engine, options);
-  EXPECT_TRUE(scheduler.in_batch_prefix_cache_enabled());
 
   const std::vector<int32_t> prompt{1, 2, 3, 4, 5, 6, 7, 8};
   auto first_request = generate_request_with_prompt_tokens(prompt, 4, 32);
@@ -2045,17 +2022,24 @@ TEST(ContinuousSchedulerTest, BatchRejectedStreamsCancelAtSchedulingBoundary) {
 // scheduling step publishes its full prompt blocks, so a later request with the
 // same prefix reuses them (shared_kv_blocks_num > 0). When disabled, the later
 // request shares nothing within the same batch.
-TEST(ContinuousSchedulerTest,
-     InBatchCachePrefillBlocksIncreaseSharedBlocksForLaterRequests) {
+TEST(ContinuousSchedulerTest, PrefixCacheOptionsOverrideConflictingGlobals) {
   const auto run_with_in_batch_prefix_cache =
-      [](bool enable_in_batch_prefix_cache) -> size_t {
-    KVCacheConfig& kv_config = KVCacheConfig::get_instance();
-    const bool saved_prefix_cache = kv_config.enable_prefix_cache();
-    const bool saved_in_batch = kv_config.enable_in_batch_prefix_cache();
-    kv_config.enable_prefix_cache(true);
-    kv_config.enable_in_batch_prefix_cache(enable_in_batch_prefix_cache);
+      [](bool enable_prefix_cache,
+         bool enable_in_batch_prefix_cache,
+         bool enable_mix_batch,
+         const std::string& priority_strategy) -> size_t {
+    ScopedConfigValue<bool> global_prefix_cache(
+        KVCacheConfig::get_instance().enable_prefix_cache(),
+        !enable_prefix_cache);
+    ScopedConfigValue<bool> global_in_batch_prefix_cache(
+        KVCacheConfig::get_instance().enable_in_batch_prefix_cache(),
+        !enable_in_batch_prefix_cache);
 
     SchedulerOptions opt = create_scheduler_options(1024, 16, 0, 1024, 1);
+    opt.enable_prefix_cache(enable_prefix_cache)
+        .enable_in_batch_prefix_cache(enable_in_batch_prefix_cache)
+        .enable_mix_batch(enable_mix_batch)
+        .priority_strategy(priority_strategy);
     auto engine =
         std::make_unique<FakeEngine>(32, 4, /*enable_prefix_cache=*/true);
     auto scheduler =
@@ -2083,17 +2067,31 @@ TEST(ContinuousSchedulerTest,
     // teardown.
     (void)engine.release();
 
-    kv_config.enable_prefix_cache(saved_prefix_cache);
-    kv_config.enable_in_batch_prefix_cache(saved_in_batch);
     return second_shared;
   };
 
-  const size_t shared_when_enabled = run_with_in_batch_prefix_cache(true);
-  const size_t shared_when_disabled = run_with_in_batch_prefix_cache(false);
+  for (const auto& [strategy, enable_mix_batch] :
+       std::vector<std::pair<std::string, bool>>{
+           {"fcfs", false}, {"fcfs", true}, {"multi_slo_and_prio", true}}) {
+    SCOPED_TRACE(strategy);
+    SCOPED_TRACE(enable_mix_batch);
+    for (const bool enable_prefix_cache : {false, true}) {
+      SCOPED_TRACE(enable_prefix_cache);
+      const size_t shared_when_enabled =
+          run_with_in_batch_prefix_cache(enable_prefix_cache,
+                                         /*enable_in_batch_prefix_cache=*/true,
+                                         enable_mix_batch,
+                                         strategy);
+      const size_t shared_when_disabled =
+          run_with_in_batch_prefix_cache(enable_prefix_cache,
+                                         /*enable_in_batch_prefix_cache=*/false,
+                                         enable_mix_batch,
+                                         strategy);
 
-  EXPECT_GT(shared_when_enabled, shared_when_disabled);
-  EXPECT_GT(shared_when_enabled, 0u);
-  EXPECT_EQ(shared_when_disabled, 0u);
+      EXPECT_EQ(shared_when_disabled, 0u);
+      EXPECT_EQ(shared_when_enabled > 0, enable_prefix_cache);
+    }
+  }
 }
 
 // End-to-end check through the real scheduler path (add_request ->
@@ -2118,17 +2116,21 @@ TEST(ContinuousSchedulerTest, InBatchCacheReusesPartialPrefixWithinSameBatch) {
   };
 
   const auto run = [&](bool enable_in_batch_prefix_cache) -> Result {
-    KVCacheConfig& kv_config = KVCacheConfig::get_instance();
-    const bool saved_prefix_cache = kv_config.enable_prefix_cache();
-    const bool saved_in_batch = kv_config.enable_in_batch_prefix_cache();
-    kv_config.enable_prefix_cache(true);
-    kv_config.enable_in_batch_prefix_cache(enable_in_batch_prefix_cache);
+    ScopedConfigValue<bool> global_prefix_cache(
+        KVCacheConfig::get_instance().enable_prefix_cache(), false);
+    ScopedConfigValue<bool> global_in_batch_prefix_cache(
+        KVCacheConfig::get_instance().enable_in_batch_prefix_cache(),
+        enable_in_batch_prefix_cache);
 
     SchedulerOptions opt = create_scheduler_options(1024, 16, 0, 1024, 1);
+    opt.enable_prefix_cache(true).enable_in_batch_prefix_cache(
+        enable_in_batch_prefix_cache);
     auto engine =
         std::make_unique<FakeEngine>(64, 4, /*enable_prefix_cache=*/true);
     auto scheduler =
         std::make_unique<TestableContinuousScheduler>(engine.get(), opt);
+    KVCacheConfig::get_instance().enable_in_batch_prefix_cache(
+        !enable_in_batch_prefix_cache);
 
     auto first_request =
         generate_request_with_prompt_tokens(prompt_a, 1, 30000);
@@ -2156,8 +2158,6 @@ TEST(ContinuousSchedulerTest, InBatchCacheReusesPartialPrefixWithinSameBatch) {
     // teardown, which would otherwise trip the free-list check in dtor.
     (void)engine.release();
 
-    kv_config.enable_prefix_cache(saved_prefix_cache);
-    kv_config.enable_in_batch_prefix_cache(saved_in_batch);
     return r;
   };
 
