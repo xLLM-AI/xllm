@@ -48,6 +48,7 @@ def _runner(
     kv_capacity_mode: Literal["host", "device"] | None = None,
     max_capture_tokens: int | None = None,
     fixed_dp_graph_layout: bool = False,
+    device: torch.device | str = "cpu",
 ) -> DecodeAclGraphRunner:
     attention_backend = SimpleNamespace(page_size=4, is_mla=False, create_graph_block_tables=lambda *_: ())
     model = nn.Identity()
@@ -55,7 +56,7 @@ def _runner(
     return DecodeAclGraphRunner(
         model,
         attention_backend,
-        torch.device("cpu"),
+        torch.device(device),
         max_batch=max_batch,
         max_model_len=max_model_len,
         dp_size=dp_size,
@@ -1394,6 +1395,7 @@ def test_capture_preserves_live_state_until_first_replay(
         max_model_len=max(8, 2 * width),
         num_speculative_tokens=width - 1,
         enable_graph_mode_decode_no_padding=no_padding,
+        device=device,
     )
     runner.attention_backend.is_mla = is_mla
     slots = torch.tensor([1, 3], dtype=torch.int32)
