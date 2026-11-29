@@ -614,7 +614,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
         ):
             # Recurrent verify buckets must contain complete requests.
             width = metadata.decode_query_width
-            if width is None or batch_size % width:
+            if width is None or width <= 0 or batch_size % width:
                 raise ValueError("linear verify graph requires complete fixed-width requests")
             if self._enable_decode_no_padding:
                 return batch_size
