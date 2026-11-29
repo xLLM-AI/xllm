@@ -34,7 +34,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from operator import eq
-from typing import cast
+from typing import Literal, cast
 
 import torch
 import torch.distributed as dist
@@ -189,8 +189,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
         is_spec_draft: bool = False,
         speculative_algorithm: str = "",
         enable_graph_mode_decode_no_padding: bool = False,
-        device_kv_lengths: bool = False,
-        kv_capacity_graphs: bool = False,
+        kv_capacity_mode: Literal["host", "device"] | None = None,
     ) -> None:
         super().__init__(model, attention_backend, device)
         self.dp_size = dp_size
@@ -214,10 +213,10 @@ class DecodeAclGraphRunner(AclGraphRunner):
         self._serial_buffers = AclGraphBufferPool(self.max_batch)
         # Token-row capacity graphs are captured at startup. Request-row
         # layouts retain lazy tiers and coordinate missing variants under DP.
-        self._kv_capacity_graphs = kv_capacity_graphs or device_kv_lengths
+        self._kv_capacity_graphs = kv_capacity_mode is not None
         if self._kv_capacity_graphs and dp_size != 1:
             raise ValueError("KV-capacity ACL graphs require DP size one")
-        self._device_kv_lengths = device_kv_lengths
+        self._device_kv_lengths = kv_capacity_mode == "device"
         self._has_index_cache = False
         self._has_linear_cache = False
         self._model_owns_linear_spec_verify = any(
@@ -390,25 +389,20 @@ class DecodeAclGraphRunner(AclGraphRunner):
         except RuntimeError:
             return None
         is_expanded_spec_verify = expanded_view is not None
-        if is_expanded_spec_verify and self._shared_kv_layout() is not None and not self._model_owns_linear_spec_verify:
+        if is_expanded_spec_verify:
+            if self._model_owns_linear_spec_verify:
+                query_lens = self._expanded_query_lens(metadata)
+                width = metadata.decode_query_width
+                if width is None or _uniform_span_width(query_lens) != width:
+                    return None
             # Shared KDA verification still uses a single state-index space.
-            # Model-owned GDN metadata supplies independent Conv/SSM rows.
-            return None
-        if (metadata.is_prefill or metadata.is_chunked_prefill) and not is_expanded_spec_verify:
-            return None
-        if is_expanded_spec_verify and self._model_owns_linear_spec_verify:
-            query_lens = self._expanded_query_lens(metadata)
-            if metadata.decode_query_width is None or _uniform_span_width(query_lens) != metadata.decode_query_width:
+            elif self._shared_kv_layout() is not None or (
+                self._has_linear_cache
+                and not self.attention_backend.is_mla
+                and not self.attention_backend.supports_linear_spec_verify_graph
+            ):
                 return None
-
-        # Linear verify requires a backend recurrent-state protocol.
-        if (
-            is_expanded_spec_verify
-            and not self.attention_backend.is_mla
-            and self._has_linear_cache
-            and not self.attention_backend.supports_linear_spec_verify_graph
-            and not self._model_owns_linear_spec_verify
-        ):
+        elif metadata.is_prefill or metadata.is_chunked_prefill:
             return None
 
         batch_size = input_ids.numel()
@@ -2351,8 +2345,9 @@ class DecodeAclGraphRunner(AclGraphRunner):
         metadata: AttentionMetadata,
     ) -> None:
         static = entry.static_metadata
-        block_table = metadata.block_table.to(torch.int32)
-        if block_table.dim() != 2 or not 0 < block_table.shape[0] <= static.block_table.shape[0]:
+        static_block_table = cast("torch.Tensor", static.block_table)
+        block_table = cast("torch.Tensor", metadata.block_table).to(torch.int32)
+        if block_table.dim() != 2 or not 0 < block_table.shape[0] <= static_block_table.shape[0]:
             raise ValueError("Request-row decode ACL graph block_table shape changed within a graph bucket")
         sequence_count = block_table.shape[0]
         token_count = input_ids.numel()
@@ -2368,10 +2363,9 @@ class DecodeAclGraphRunner(AclGraphRunner):
             raise ValueError("Request-row decode ACL graph query layout changed within a graph bucket")
         if not self._valid_paged_metadata(metadata, sequence_count):
             raise ValueError("Request-row decode ACL graph paged KV metadata is inconsistent")
-        host_lengths = getattr(metadata, "kv_seq_lens_host_values", None)
-        if host_lengths is None or len(host_lengths) != sequence_count:
+        kv_host = getattr(metadata, "kv_seq_lens_host_values", None)
+        if kv_host is None or len(kv_host) != sequence_count:
             raise ValueError("Request-row decode ACL graph requires one Host KV length per sequence")
-        kv_host = list(map(int, host_lengths))
         page_size = self._logical_page_size
         if page_size <= 0 or min(kv_host) <= 0:
             raise ValueError("Request-row decode ACL graph Host KV lengths must be positive")
@@ -2379,10 +2373,10 @@ class DecodeAclGraphRunner(AclGraphRunner):
         live_pages = max(page_counts)
         if live_pages > block_table.shape[1]:
             raise RuntimeError("Request-row decode ACL graph Host KV lengths exceed the source block table")
-        if live_pages > static.block_table.shape[1]:
+        if live_pages > static_block_table.shape[1]:
             raise RuntimeError(
                 "Request-row decode ACL graph block_table exceeds the captured page-table capacity: "
-                f"live={live_pages}, capacity={static.block_table.shape[1]}"
+                f"live={live_pages}, capacity={static_block_table.shape[1]}"
             )
 
         entry.static_input_ids[:token_count].copy_(input_ids)
@@ -2391,12 +2385,12 @@ class DecodeAclGraphRunner(AclGraphRunner):
         entry.static_positions[token_count:].zero_()
         static.slot_mapping[:token_count].copy_(metadata.slot_mapping)
         static.slot_mapping[token_count:].fill_(-1)
-        static.block_table.zero_()
+        static_block_table.zero_()
         static.paged_kv_indices.zero_()
         static.paged_kv_last_page_len.fill_(1)
         page_offset = 0
         for row, page_count in enumerate(page_counts):
-            static.block_table[row, :page_count].copy_(block_table[row, :page_count])
+            static_block_table[row, :page_count].copy_(block_table[row, :page_count])
             # The scheduler's paging tensors may include reserved future
             # pages. Rebuild the graph-owned compact layout from the live KV
             # lengths instead of copying that unrelated allocation capacity.
@@ -2410,4 +2404,6 @@ class DecodeAclGraphRunner(AclGraphRunner):
         if static.kv_cu_seq_lens is not None:
             static.kv_cu_seq_lens[0].zero_()
             torch.cumsum(static.kv_seq_lens, dim=0, out=static.kv_cu_seq_lens[1:])
-        static.kv_seq_lens_host_values[:] = kv_host + [1] * (static.block_table.shape[0] - sequence_count)
+        cast("list[int]", static.kv_seq_lens_host_values)[:] = kv_host + [1] * (
+            static_block_table.shape[0] - sequence_count
+        )

@@ -357,9 +357,6 @@ bool AclGraph::capture(CausalLM* model,
   const bool capture_static_graph_tasks = uses_static_mtp_graph_task_variant(
       params, bucket_num_tokens, options.block_size());
 
-  // Get actual num_tokens from tokens tensor
-  // const uint32_t actual_num_tokens = tokens.size(0);
-
   auto& tensor_options = model->options();
 
   c10_npu::npuSynchronizeDevice();
@@ -889,8 +886,7 @@ ModelOutput AclGraph::replay(CausalLM* model,
     // update_graph_tasks() below.
     graph_params.emplace(params.clone().view());
   } else if (can_use_prepared_inputs) {
-    persistent_param_.update_tokens(
-        tokens, params, actual_num_tokens, num_tokens_);
+    persistent_param_.update_tokens(tokens, params, num_tokens_);
   } else {
     auto [k_cache, v_cache] = find_attention_plan_kv_cache(kv_cache);
     auto updated_graph_params =
@@ -1023,15 +1019,17 @@ AclGraphExecutorImpl::AclGraphExecutorImpl(CausalLM* model,
                                            const ModelArgs& args,
                                            const torch::Device& device,
                                            const runtime::Options& options)
-    : model_(model), args_(args), device_(device), options_(options) {
-  initialize(model->is_hybrid_linear_attention(),
-             model->is_hybrid_linear_attention(),
-             model->supports_mla_graph_kv_bucketing());
-}
-
-void AclGraphExecutorImpl::initialize(bool need_update_attn_mask,
-                                      bool is_hybrid_linear_attention,
-                                      bool supports_mla_graph_kv_bucketing) {
+    : model_(model),
+      args_(args),
+      device_(device),
+      options_(options),
+      num_decode_tokens_per_req_(SpeculativeConfig::num_decode_tokens_per_req(
+          options.num_speculative_tokens(),
+          options.speculative_algorithm(),
+          options.is_draft_engine())) {
+  const bool is_hybrid_linear_attention = model->is_hybrid_linear_attention();
+  const bool supports_mla_graph_kv_bucketing =
+      model->supports_mla_graph_kv_bucketing();
   graph_slot_count_ = options_.enable_graph_double_buffer() ? 2 : 1;
   for (int32_t slot_idx = 0; slot_idx < graph_slot_count_; ++slot_idx) {
     GraphSlot& slot = graph_slots_[slot_idx];
@@ -1039,7 +1037,6 @@ void AclGraphExecutorImpl::initialize(bool need_update_attn_mask,
         std::make_unique<GraphPersistentParam>(args_,
                                                device_,
                                                options_,
-                                               need_update_attn_mask,
                                                is_hybrid_linear_attention,
                                                supports_mla_graph_kv_bucketing);
     slot.graph_pool = c10_npu::graph_pool_handle();
@@ -1157,13 +1154,9 @@ ModelOutput AclGraphExecutorImpl::run(const torch::Tensor& tokens,
   const uint32_t n_tokens = tokens.size(/*dim=*/0);
   const uint32_t max_local_num_tokens =
       dp_token_nums.size() > 1 ? util::max(dp_token_nums) : n_tokens;
-  const int32_t num_decoding_tokens =
-      acl_graph_decode_tokens_per_sequence(options_.num_speculative_tokens(),
-                                           options_.speculative_algorithm(),
-                                           options_.is_draft_engine());
-  const uint32_t local_batch_size = n_tokens / num_decoding_tokens;
+  const uint32_t local_batch_size = n_tokens / num_decode_tokens_per_req_;
   const uint32_t max_local_batch_size =
-      max_local_num_tokens / num_decoding_tokens;
+      max_local_num_tokens / num_decode_tokens_per_req_;
 
   // Large decode batches create too many/too large ACL graphs and may OOM.
   // Fall back to eager mode when batch size exceeds the safety threshold.
@@ -1225,7 +1218,7 @@ ModelOutput AclGraphExecutorImpl::run(const torch::Tensor& tokens,
       auto [k_cache, v_cache] = find_attention_plan_kv_cache(kv_caches);
       auto descriptor =
           active_persistent_param.classify_spec_verify_paged_attention_plan(
-              tokens, k_cache, v_cache, params);
+              n_tokens, k_cache, v_cache, params);
       if (!descriptor.has_value()) {
         LOG_FIRST_N(ERROR, 1)
             << "Falling back to eager speculative verification because the "
@@ -1303,9 +1296,7 @@ ModelOutput AclGraphExecutorImpl::run(const torch::Tensor& tokens,
                                              max_graph_batch_size,
                                              dp_size,
                                              params.meta.is_graph_warmup,
-                                             options_.num_speculative_tokens(),
-                                             options_.speculative_algorithm(),
-                                             options_.is_draft_engine())) {
+                                             num_decode_tokens_per_req_)) {
       LOG_FIRST_N(WARNING, 1)
           << "Falling back to eager mode because no ACL graph was prewarmed "
              "for no-padding decode batch_size="

@@ -226,8 +226,6 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
   executor_config["enable_schedule_overlap"] =
       options_.enable_schedule_overlap();
   executor_config["is_draft_engine"] = options_.is_draft_engine();
-  executor_config["requires_aux_hidden_capture"] =
-      SpeculativeConfig::requires_aux_hidden_capture(speculative_algorithm);
   executor_config["enable_graph_mode_decode_no_padding"] =
       options_.enable_graph_mode_decode_no_padding();
   // Offline vision graph capture remains unsupported. Keep this policy local
@@ -515,7 +513,6 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
                                    input_embedding,
                                    py_layer_synchronizer(params),
                                    topk_indices,
-                                   /*enable_graph=*/false,
                                    expert_load_data,
                                    eplb_decode_token_mask,
                                    params.meta.is_graph_warmup,

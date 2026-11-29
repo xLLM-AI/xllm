@@ -15,37 +15,21 @@ limitations under the License.
 
 #include "core/runtime/acl_graph_bucket_policy.h"
 
-#include "core/framework/config/speculative_config.h"
+#include <algorithm>
 
 namespace xllm::npu {
-
-int32_t acl_graph_decode_tokens_per_sequence(
-    int32_t num_speculative_tokens,
-    std::string_view speculative_algorithm,
-    bool is_draft_engine) {
-  if (is_draft_engine) {
-    if (SpeculativeConfig::is_dspark_algorithm(speculative_algorithm)) {
-      return num_speculative_tokens;
-    }
-    if (SpeculativeConfig::is_eagle_family(speculative_algorithm)) {
-      return 1;
-    }
-  }
-  return num_speculative_tokens + 1;
-}
 
 bool is_acl_graph_decode_capture_allowed(uint32_t batch_size,
                                          uint32_t max_batch_size,
                                          uint32_t dp_size,
                                          bool is_graph_warmup,
-                                         int32_t num_speculative_tokens,
-                                         std::string_view speculative_algorithm,
-                                         bool is_draft_engine) {
-  if (batch_size == 0 || max_batch_size == 0 || dp_size == 0) {
+                                         int32_t num_decode_tokens_per_req) {
+  if (batch_size == 0 || dp_size == 0) {
     return false;
   }
+  const uint32_t max_full_local_batch_size = max_batch_size / dp_size;
   const uint32_t max_local_batch_size =
-      (static_cast<uint64_t>(max_batch_size) + dp_size - 1) / dp_size;
+      max_full_local_batch_size + (max_batch_size % dp_size != 0);
   if (batch_size > max_local_batch_size) {
     return false;
   }
@@ -66,19 +50,17 @@ bool is_acl_graph_decode_capture_allowed(uint32_t batch_size,
   }
 
   // No-padding MTP warmup also captures compatibility buckets in token rows.
-  const uint32_t max_full_local_batch_size =
-      acl_graph_max_full_local_batch_size(max_batch_size, dp_size);
-  if (batch_size > max_full_local_batch_size) {
+  if (num_decode_tokens_per_req <= 1 ||
+      batch_size > max_full_local_batch_size) {
     return false;
   }
-  const int32_t num_decoding_tokens = acl_graph_decode_tokens_per_sequence(
-      num_speculative_tokens, speculative_algorithm, is_draft_engine);
   const uint64_t token_batch_size =
-      static_cast<uint64_t>(batch_size) * num_decoding_tokens;
+      static_cast<uint64_t>(batch_size) * num_decode_tokens_per_req;
   const uint64_t max_token_batch_size =
-      static_cast<uint64_t>(max_full_local_batch_size) * num_decoding_tokens;
-  return num_decoding_tokens > 1 && is_acl_graph_compatibility_batch_size(
-                                        token_batch_size, max_token_batch_size);
+      static_cast<uint64_t>(max_full_local_batch_size) *
+      num_decode_tokens_per_req;
+  return is_acl_graph_compatibility_batch_size(token_batch_size,
+                                               max_token_batch_size);
 }
 
 }  // namespace xllm::npu
