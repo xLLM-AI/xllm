@@ -28,6 +28,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/framework/config/kv_cache_config.h"
+#include "core/framework/config/parallel_config.h"
 #include "core/kv_cache/block/block.h"
 #include "core/kv_cache/layout/deepseek_v4_cache_policy.h"
 #include "core/kv_cache/layout/kv_cache_capacity.h"
@@ -1986,6 +1987,7 @@ TEST_P(DcpIndexerShapeTest, MatchesCapacityBudget) {
   options.block_size = 16;
   options.world_size = 1;
   options.n_local_kv_heads = 2;
+  options.kv_split_size = effective_kv_split_size();
 
   const auto element_count = [](const std::vector<int64_t>& dims) {
     return std::accumulate(
@@ -1996,6 +1998,7 @@ TEST_P(DcpIndexerShapeTest, MatchesCapacityBudget) {
     options.indexer_cache_dtype = quantized ? "int8" : "auto";
     const KVCacheCapacity capacity =
         estimate_kv_cache_capacity(model_args, options);
+    ParallelConfig::get_instance().kv_split_size(8).cp_size(8);
     const KVCacheShape shape(capacity, model_args, /*world_size=*/1);
     ASSERT_TRUE(shape.has_index_cache_shape());
     EXPECT_EQ(shape.key_cache_shape()[0], capacity.n_blocks());
@@ -2023,6 +2026,38 @@ TEST_P(DcpIndexerShapeTest, MatchesCapacityBudget) {
   const KVCacheShape shape(capacity, model_args, /*world_size=*/1);
   EXPECT_FALSE(shape.has_index_cache_shape());
   EXPECT_FALSE(shape.has_index_cache_scale_shape());
+}
+
+TEST_P(DcpIndexerShapeTest, DraftUsesItsOwnSplitWithTargetBlockCount) {
+  ModelArgs model_args;
+  model_args.n_layers(1)
+      .n_heads(2)
+      .n_kv_heads(2)
+      .head_dim(16)
+      .index_n_heads(1)
+      .index_head_dim(16);
+  KVCacheCapacity target_capacity;
+  target_capacity.n_blocks(3).block_size(16).kv_split_size(8);
+  const KVCacheShape target_shape(
+      target_capacity, model_args, /*world_size=*/1);
+  KVCacheCapacity draft_capacity;
+  draft_capacity.kv_split_size(effective_kv_split_size())
+      .enable_indexer_cache_quant(true);
+
+  const KVCacheShape draft_shape =
+      build_speculative_draft_kv_cache_shape(target_shape,
+                                             draft_capacity,
+                                             model_args,
+                                             /*block_size=*/16,
+                                             /*draft_world_size=*/1,
+                                             /*kv_cache_dtype=*/"auto");
+
+  EXPECT_EQ(draft_shape.key_cache_shape(), target_shape.key_cache_shape());
+  ASSERT_TRUE(draft_shape.has_index_cache_shape());
+  EXPECT_EQ(draft_shape.index_cache_shape().front(), 3 * expected_factor());
+  ASSERT_TRUE(draft_shape.has_index_cache_scale_shape());
+  EXPECT_EQ(draft_shape.index_cache_scale_shape().front(),
+            draft_shape.index_cache_shape().front());
 }
 
 INSTANTIATE_TEST_SUITE_P(KvSplits,

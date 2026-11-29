@@ -2151,7 +2151,10 @@ TEST_P(DcpIndexerEstimationTest, RuntimeDtypeControlsCapacityAndScaleLayout) {
   ModelArgs model_args = make_standard_args();
   model_args.index_n_heads(1).index_head_dim(16);
   runtime::Options ordinary_options;
-  ordinary_options.block_size(16).indexer_cache_dtype("auto");
+  ordinary_options.block_size(16)
+      .indexer_cache_dtype("auto")
+      .kv_split_size(GetParam())
+      .cp_size(4);
   runtime::Options quantized_options = ordinary_options;
   quantized_options.indexer_cache_dtype("int8");
   KVCacheEstimateContext context;
@@ -2162,11 +2165,13 @@ TEST_P(DcpIndexerEstimationTest, RuntimeDtypeControlsCapacityAndScaleLayout) {
   for (const bool global_quantized : {false, true}) {
     SCOPED_TRACE(global_quantized);
     config.indexer_cache_dtype(global_quantized ? "int8" : "auto");
+    ParallelConfig::get_instance().kv_split_size(8).cp_size(8);
     const KVCacheCapacity ordinary =
         KVCacheEstimator(model_args).estimate(ordinary_options, context);
     const KVCacheCapacity quantized =
         KVCacheEstimator(model_args).estimate(quantized_options, context);
     EXPECT_EQ(ordinary.index_slot_size(), 32 * expected_factor());
+    EXPECT_EQ(ordinary.kv_split_size(), effective_kv_split_size());
     EXPECT_EQ(quantized.index_slot_size(), 20 * expected_factor());
     EXPECT_EQ(quantized.slot_size(), ordinary.slot_size());
     EXPECT_GT(quantized.n_blocks(), ordinary.n_blocks());
@@ -2182,6 +2187,7 @@ TEST_P(DcpIndexerEstimationTest, IncludesAllIndexerBytes) {
   ModelArgs model_args = make_standard_args();
   model_args.index_n_heads(1).index_head_dim(16);
   KVCacheEstimateOptions options = make_estimate_options();
+  options.kv_split_size = effective_kv_split_size();
   options.indexer_cache_dtype = "auto";
   const KVCacheCapacity ordinary =
       estimate_kv_cache_capacity(model_args, options);

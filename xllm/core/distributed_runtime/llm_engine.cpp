@@ -42,7 +42,6 @@ limitations under the License.
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/load_config.h"
 #include "core/framework/config/model_config.h"
-#include "core/framework/config/parallel_config.h"
 #include "core/framework/config/service_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/eplb/eplb_controller.h"
@@ -360,8 +359,7 @@ bool LLMEngine::allocate_kv_cache(
   };
   // initialize block manager
   // Logical block_size *= kv_split_size.
-  const int32_t kv_split_size_eff =
-      ::xllm::ParallelConfig::get_instance().kv_split_size_effective();
+  const int32_t kv_split_size_eff = kv_cache_cap.kv_split_size();
   KVCacheManagerOptions options;
   options.num_blocks(kv_cache_cap.n_blocks())
       .kv_events_config(options_.is_draft_engine()
