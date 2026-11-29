@@ -25,6 +25,7 @@
 #include "core/common/rate_limiter.h"
 #include "core/common/types.h"
 #include "core/framework/config/kv_cache_config.h"
+#include "core/framework/config/model_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/config/service_config.h"
 #include "core/framework/config/speculative_config.h"
@@ -360,6 +361,8 @@ class TestableContinuousScheduler final : public ContinuousScheduler<> {
   std::vector<size_t> get_running_sequences_budgets() {
     return running_sequences_budgets_;
   }
+
+  ProfileManager& profile_manager_for_test() { return *profile_manager_; }
 
   void reject_stream(const std::shared_ptr<Request>& request) {
     output_dispatcher_->process_stream_request(request);
@@ -1022,6 +1025,37 @@ TEST(ContinuousSchedulerTest, OverlapRetainsRequestsUntilPendingStepCompletes) {
   EXPECT_TRUE(alive_at_collection);
   EXPECT_TRUE(weak_request.expired());
   EXPECT_EQ(engine.calls, (std::vector<std::string>{"step", "consume"}));
+}
+
+TEST(ContinuousSchedulerTest, CopyProfileUsesSchedulerModelId) {
+  for (const bool known_model : {false, true}) {
+    SCOPED_TRACE(known_model);
+    ScopedConfigValue<std::string> global_model_id(
+        ModelConfig::get_instance().model_id(),
+        known_model ? "other-model" : "Qwen2-7B");
+    SchedulerOptions options = create_scheduler_options(
+        /*max_tokens_per_batch=*/64,
+        /*max_seqs_per_batch=*/4,
+        /*num_speculative_tokens=*/0,
+        /*max_tokens_per_chunk_for_prefill=*/64,
+        /*dp_size=*/1);
+    options.model_id(known_model ? "/models/Qwen2-7B" : "other-model")
+        .enable_graph(false)
+        .instance_role(InstanceRole::DECODE)
+        .enable_prefix_cache(false)
+        .enable_in_batch_prefix_cache(false);
+    FakeEngine engine(/*num_blocks=*/8, /*block_size=*/128);
+    TestableContinuousScheduler scheduler(&engine, options);
+    ProfileManager& profile_manager = scheduler.profile_manager_for_test();
+
+    EXPECT_DOUBLE_EQ(profile_manager.predict_copy_blocks_time(2),
+                     known_model ? 1.2 : 2.0);
+    EXPECT_DOUBLE_EQ(profile_manager.predict_copy_blocks_time(
+                         2, /*if_need_add_constant_term=*/false),
+                     known_model ? 0.96 : 2.0);
+    EXPECT_EQ(profile_manager.get_max_copy_block_num(/*latency_budget=*/1.5),
+              known_model ? 2 : 1);
+  }
 }
 
 TEST(ContinuousSchedulerTest, DecodeReservationUsesInstanceSpeculativeOptions) {

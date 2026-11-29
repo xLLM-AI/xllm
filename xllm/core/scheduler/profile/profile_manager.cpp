@@ -26,10 +26,7 @@ limitations under the License.
 #include "core/common/types.h"
 #include "core/distributed_runtime/distributed_worker_manager.h"
 #include "core/framework/batch/batch_factory.h"
-#include "core/framework/config/disagg_pd_config.h"
-#include "core/framework/config/execution_config.h"
 #include "core/framework/config/model_config.h"
-#include "core/framework/config/service_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/request/request_state.h"
 #include "core/runtime/acl_graph_bucket_policy.h"
@@ -149,7 +146,7 @@ void ProfileManager::profile_step_time() {
     }
     train_prefill_time_predictor(time_profiling_data);
   }
-  if (::xllm::DisaggPDConfig::get_instance().enable_disagg_pd()) {
+  if (options_.enable_disagg_pd()) {
     LOG(INFO) << "Disagg PD enabled, skip decode time profile.";
     return;
   }
@@ -266,8 +263,7 @@ std::pair<double, double> ProfileManager::copy_block_coefficients() const {
       {"Qwen2-7B", 64, 0.20, 0.25},
   };
   const int32_t block_size = kv_cache_manager_->block_size();
-  const std::string& model_name =
-      ::xllm::ModelConfig::get_instance().model_id();
+  const std::string& model_name = options_.model_id();
   for (const auto& profile : profiles) {
     if (profile.block_size == block_size &&
         model_name.find(profile.model_name) != std::string::npos) {
@@ -607,8 +603,7 @@ void ProfileManager::warmup_decode_for_graph() {
   const DecodeGraphWarmupConfig& config = options_.decode_graph_warmup_config();
   const bool is_npu = Platform::is_npu();
   int32_t max_decode_batch_size = options_.max_seqs_per_batch();
-  const int32_t max_concurrent_requests =
-      ::xllm::ServiceConfig::get_instance().max_concurrent_requests();
+  const int32_t max_concurrent_requests = options_.max_concurrent_requests();
   if (max_concurrent_requests > 0) {
     max_decode_batch_size =
         std::min(max_decode_batch_size, max_concurrent_requests);
@@ -622,8 +617,7 @@ void ProfileManager::warmup_decode_for_graph() {
   }
   constexpr int32_t kDefaultWarmupDecodeSeqLen = 16;
   constexpr int32_t kFiaWarmupDecodeSeqLen = 2048;
-  const bool fia_enabled =
-      is_npu && ::xllm::ExecutionConfig::get_instance().enable_fia_decode();
+  const bool fia_enabled = is_npu && options_.enable_fia_decode();
   const int32_t decode_seq_len = std::min(
       fia_enabled ? kFiaWarmupDecodeSeqLen : kDefaultWarmupDecodeSeqLen,
       max_context_len);
@@ -633,8 +627,7 @@ void ProfileManager::warmup_decode_for_graph() {
   std::vector<int32_t> decode_batch_sizes;
   if (is_npu && options_.dp_size() == 1 &&
       config.enable_graph_mode_decode_no_padding &&
-      ModelConfig::is_python_model_impl(
-          ModelConfig::get_instance().model_impl())) {
+      ModelConfig::is_python_model_impl(options_.model_impl())) {
     decode_batch_sizes.reserve(allocatable_sequences);
     for (int32_t batch_size = 1; batch_size <= allocatable_sequences;
          ++batch_size) {

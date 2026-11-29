@@ -54,15 +54,24 @@ class CancelRequestQueue final {
 };
 
 struct SchedulerOptions {
+  PROPERTY(std::string, model_id);
+
+  PROPERTY(std::string, model_impl);
+
   PROPERTY(bool, enable_graph) = false;
 
   PROPERTY(bool, disable_graph_warmup) = false;
+
+  PROPERTY(bool, enable_fia_decode) = false;
 
   // the maximum number of tokens per batch
   PROPERTY(int32_t, max_tokens_per_batch) = 20000;
 
   // the maximum number of sequences per batch
   PROPERTY(int32_t, max_seqs_per_batch) = 256;
+
+  // Service admission limit used to bound decode graph warmup; 0 is unlimited.
+  PROPERTY(int32_t, max_concurrent_requests) = 200;
 
   // the capacity of the request queue; requests arriving while it is full
   // are rejected at admission.
