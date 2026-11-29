@@ -1043,9 +1043,7 @@ KVCacheCapacity KVCacheEstimator::estimate(
       estimate_options.world_size = 1;
     }
     estimate_options.layerwise_split_size =
-        options.is_draft_engine()
-            ? 1
-            : ParallelConfig::get_instance().layerwise_split_size();
+        options.is_draft_engine() ? 1 : options.layerwise_split_size();
   }
 
   return estimate(std::move(estimate_options));

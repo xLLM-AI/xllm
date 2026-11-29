@@ -24,6 +24,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/framework/config/kv_cache_config.h"
+#include "core/framework/config/parallel_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "core/kv_cache/layout/deepseek_v4_cache_policy.h"
 #include "core/kv_cache/layout/kv_cache_shape.h"
@@ -215,6 +216,50 @@ TEST(KVCacheEstimationTest, DraftTp1OverridesTensorParallelHeadDerivation) {
 
   // TP1 draft uses all four KV heads instead of the target's local two.
   EXPECT_EQ(capacity.slot_size(), 256);
+}
+
+TEST(KVCacheEstimationTest, RuntimeLayerwiseBudgetsIgnoreGlobalSplit) {
+  ParallelConfig& config = ParallelConfig::get_instance();
+  const int32_t saved_split_size = config.layerwise_split_size();
+  ScopeGuard restore_config([&config, saved_split_size]() {
+    config.layerwise_split_size(saved_split_size);
+  });
+
+  ModelArgs model_args = make_standard_args();
+  runtime::Options split_options;
+  split_options.block_size(16).tp_size(2).layerwise_split_size(2);
+  runtime::Options unsplit_options = split_options;
+  unsplit_options.layerwise_split_size(1);
+  runtime::Options draft_options = split_options;
+  draft_options.is_draft_engine(true);
+
+  KVCacheEstimateContext context;
+  context.dtype = torch::kFloat16;
+  context.world_size = 2;
+  context.virtual_memory_cache_size = 1024 * 1024;
+  KVCacheEstimateContext multimodal_context = context;
+  multimodal_context.is_multimodal = true;
+
+  for (const int32_t global_split_size : {1, 4}) {
+    SCOPED_TRACE(global_split_size);
+    config.layerwise_split_size(global_split_size);
+    const KVCacheCapacity split =
+        KVCacheEstimator(model_args).estimate(split_options, context);
+    const KVCacheCapacity unsplit =
+        KVCacheEstimator(model_args).estimate(unsplit_options, context);
+    const KVCacheCapacity draft =
+        KVCacheEstimator(model_args).estimate(draft_options, context);
+    const KVCacheCapacity multimodal =
+        KVCacheEstimator(model_args)
+            .estimate(split_options, multimodal_context);
+
+    // A full-attention layer costs 2048 bytes per block. Split ranks retain
+    // two owned layers and one scratch layer; unsplit paths retain all four.
+    EXPECT_EQ(split.n_blocks(), 170);
+    EXPECT_EQ(unsplit.n_blocks(), 128);
+    EXPECT_EQ(draft.n_blocks(), 128);
+    EXPECT_EQ(multimodal.n_blocks(), 128);
+  }
 }
 
 TEST(KVCacheEstimationTest, RuntimeEstimatorRejectsMissingWorkerBudget) {
