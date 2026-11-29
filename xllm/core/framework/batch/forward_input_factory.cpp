@@ -34,15 +34,15 @@ limitations under the License.
 namespace xllm {
 namespace {
 
+template <typename Input>
 std::vector<int32_t> decoder_replay_dp_token_counts(
-    const std::vector<LlmForwardInput>& inputs,
+    const std::vector<Input>& inputs,
     const std::vector<int32_t>& dp_token_counts) {
   if (inputs.size() == 1 ||
-      std::none_of(
-          inputs.begin(), inputs.end(), [](const LlmForwardInput& input) {
-            return !input.input_params.meta.execution_batch.swa_prefix_replay
-                        .decoder_starts.empty();
-          })) {
+      std::none_of(inputs.begin(), inputs.end(), [](const Input& input) {
+        return !input.input_params.meta.execution_batch.swa_prefix_replay
+                    .decoder_starts.empty();
+      })) {
     return {};
   }
 
