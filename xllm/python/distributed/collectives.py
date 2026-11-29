@@ -47,6 +47,7 @@ _all_gather = _torch_all_gather
 _USE_PYTHON_NPU_GROUPS = current_platform.is_npu()
 if _USE_PYTHON_NPU_GROUPS:
     import torch_npu
+    from xllm_kernel.ops import collectives as hccl_collectives
 
     from xllm.python.distributed.npu import all_gather_on_current_stream as _all_gather
     from xllm.python.distributed.npu import all_reduce_on_current_stream as _all_reduce
@@ -417,7 +418,7 @@ class EngramTpAllGather:
         source = _contiguous_gather_input(x)
         size = self._group.size()
         gathered = source.new_empty((size * source.numel(),))
-        torch.ops.xllm_ops.npu_all_gather(source.view(-1), gathered, self._comm)
+        hccl_collectives.all_gather(source.view(-1), gathered, self._comm)
         return _concat_gathered(gathered.view(size, *source.shape), dim)
 
 
@@ -449,10 +450,10 @@ class DecodeTpCollectives:
         )
         self._comm = get_hccl_comm(self._group, device, initialize=True)
         warmup = torch.zeros((rows, hidden_size), dtype=torch.bfloat16, device=device)
-        torch.ops.xllm_ops.npu_all_reduce(warmup, self._comm)
+        hccl_collectives.all_reduce(warmup, self._comm)
         shard_rows = (rows + tp.size() - 1) // tp.size()
         gathered = warmup.new_empty((shard_rows * tp.size(), hidden_size))
-        torch.ops.xllm_ops.npu_all_gather(warmup[:shard_rows].view(-1), gathered.view(-1), self._comm)
+        hccl_collectives.all_gather(warmup[:shard_rows].view(-1), gathered.view(-1), self._comm)
         self._stream.synchronize()
 
     @contextmanager
@@ -472,7 +473,7 @@ def decode_tp_all_reduce(x: torch.Tensor) -> None:
     if comm is None:
         tp_all_reduce(x)
     else:
-        torch.ops.xllm_ops.npu_all_reduce(x, comm)
+        hccl_collectives.all_reduce(x, comm)
 
 
 def decode_tp_all_gather(x: torch.Tensor, world_size: int, *, dim: int = 0) -> torch.Tensor:
@@ -483,7 +484,7 @@ def decode_tp_all_gather(x: torch.Tensor, world_size: int, *, dim: int = 0) -> t
     dim = _normalize_gather_dim(x, dim)
     source = _contiguous_gather_input(x)
     gathered = source.new_empty((world_size * source.numel(),))
-    torch.ops.xllm_ops.npu_all_gather(source.view(-1), gathered, comm)
+    hccl_collectives.all_gather(source.view(-1), gathered, comm)
     gathered = gathered.view(world_size, *source.shape)
     if math.prod(source.shape[:dim]) == 1:
         shape = list(source.shape)
