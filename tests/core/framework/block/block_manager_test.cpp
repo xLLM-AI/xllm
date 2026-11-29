@@ -1717,8 +1717,28 @@ TEST_F(BlockManagerPoolTest,
   Sequence consumer = make_sequence(1, {1, 2, 3, 4, 5, 6, 7, 8, 9});
   pool.allocate_shared(&consumer);
   ASSERT_EQ(consumer.kv_cache_tokens_num(), 8u);
+  const Slice<Block> restored = consumer.kv_state().blocks(BlockType::LINEAR);
+  std::vector<int32_t> restored_ids;
+  restored_ids.reserve(restored.size());
+  for (const Block& block : restored) {
+    restored_ids.emplace_back(block.id());
+  }
+  const size_t restored_shared =
+      consumer.kv_state().shared_blocks_num(BlockType::LINEAR);
+  const auto published = consumer.kv_state().num_cached_blocks();
+  const size_t used = leaf->num_used_blocks();
   EXPECT_FALSE(pool.allocate(&consumer, 9));
-  EXPECT_EQ(consumer.kv_state().num_blocks(BlockType::LINEAR), 1u);
+  ASSERT_EQ(consumer.kv_state().num_blocks(BlockType::LINEAR),
+            restored_ids.size());
+  for (size_t index = 0; index < restored_ids.size(); ++index) {
+    EXPECT_EQ(consumer.kv_state().blocks(BlockType::LINEAR)[index].id(),
+              restored_ids[index]);
+  }
+  EXPECT_EQ(consumer.kv_state().shared_blocks_num(BlockType::LINEAR),
+            restored_shared);
+  EXPECT_EQ(consumer.kv_state().num_cached_blocks(), published);
+  EXPECT_EQ(consumer.kv_cache_tokens_num(), 8u);
+  EXPECT_EQ(leaf->num_used_blocks(), used);
   EXPECT_EQ(consumer.get_linear_state_slot_id(), source_id);
   pool.allocate_shared(&consumer);
   EXPECT_EQ(consumer.get_linear_state_slot_id(), source_id);

@@ -39,9 +39,9 @@ class EmbeddingBlockManager final : public BlockManagerImpl {
   // One block per sequence: empty when already held, else a single block (or
   // std::nullopt when the pool is exhausted). Does not insert into the sequence
   // -- the composite commits the returned block under BlockType::EMBEDDING.
-  std::optional<std::vector<Block>> allocate_for_sequence(
+  std::optional<CacheGrowthReservation> reserve_for_sequence(
       Sequence* seq,
-      KVCacheState& kv_state,
+      const KVCacheState& kv_state,
       size_t num_tokens) override;
 
   // Single-block allocate: reuses the base free list but reports exhaustion

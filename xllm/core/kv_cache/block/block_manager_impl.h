@@ -42,13 +42,11 @@ class BlockManagerImpl : public BlockManager {
   void deallocate(const Slice<Block>& blocks) override;
   void release(std::span<Block> blocks) override;
 
-  // Flat incremental growth: allocate ceil(num_tokens/block_size) - held blocks
-  // and return them (does not insert into the sequence). The shared default for
-  // flat-KV / compressed / virtual memory leaves; SlidingWindow and Single
-  // override.
-  std::optional<std::vector<Block>> allocate_for_sequence(
+  // Reserve flat history growth without changing the sequence. Window,
+  // recurrent and sequence-scoped leaves provide their own resource demand.
+  std::optional<CacheGrowthReservation> reserve_for_sequence(
       Sequence* seq,
-      KVCacheState& kv_state,
+      const KVCacheState& kv_state,
       size_t num_tokens) override;
   bool allocate_for_prefetch(Sequence* seq, size_t num_tokens) override;
   void trim_prefetch_blocks(Sequence& seq, size_t max_hit_tokens) override;
@@ -118,6 +116,14 @@ class BlockManagerImpl : public BlockManager {
   }
 
  protected:
+  // Prefer free blocks. Under pressure, borrow obsolete sequence slots after
+  // removing their cache aliases; the sequence keeps its original handles
+  // until commit, so an abandoned reservation preserves the old state.
+  std::vector<Block> reserve_growth_blocks(
+      size_t count,
+      Sequence* seq,
+      const Slice<Block>& recyclable,
+      std::vector<size_t>* recycled_positions);
   std::vector<Block> allocate_with_placement(size_t num_blocks,
                                              const void* placement_hint);
 

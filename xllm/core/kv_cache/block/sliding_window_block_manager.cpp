@@ -40,84 +40,54 @@ SlidingWindowBlockManager::SlidingWindowBlockManager(Options options)
   }
 }
 
-std::optional<std::vector<Block>>
-SlidingWindowBlockManager::allocate_for_sequence(Sequence* seq,
-                                                 KVCacheState& kv_state,
-                                                 size_t num_tokens) {
+std::optional<CacheGrowthReservation>
+SlidingWindowBlockManager::reserve_for_sequence(Sequence* seq,
+                                                const KVCacheState& kv_state,
+                                                size_t num_tokens) {
   if (seq == nullptr) {
     return std::nullopt;
   }
+  const HistoryGrowthPlan growth = plan_history_growth(kv_state, num_tokens);
+  if (growth.additional_blocks() == 0) {
+    return CacheGrowthReservation();
+  }
+  const size_t held = kv_state.num_blocks(partition_id());
   const size_t restore_tokens = seq->kv_cache_tokens_num();
+  size_t live_begin = held;
   if (restore_tokens > kv_state.kv_cache_tokens_num()) {
     CHECK_LE(restore_tokens, num_tokens);
-    const size_t held = kv_state.num_blocks(partition_id());
-    const HistoryGrowthPlan growth = plan_history_growth(kv_state, num_tokens);
-    if (growth.additional_blocks() == 0) {
-      return std::vector<Block>{};
-    }
-
-    const size_t live_begin =
-        std::max(held, retention_.restore_begin_block(restore_tokens));
-    const size_t active_blocks = growth.required_blocks() - live_begin;
-    std::vector<Block> live_blocks = allocate(active_blocks);
-    if (live_blocks.size() != active_blocks) {
-      const size_t reclaimable =
-          num_reclaimable_out_of_window_blocks(kv_state, restore_tokens);
-      if (num_free_blocks() + reclaimable < active_blocks) {
-        return std::nullopt;
-      }
-      release_out_of_window(kv_state, restore_tokens);
-      live_blocks = allocate(active_blocks);
-      if (live_blocks.size() != active_blocks) {
-        return std::nullopt;
-      }
-    }
-
-    std::vector<Block> sparse_blocks(live_begin - held);
-    sparse_blocks.insert(sparse_blocks.end(),
-                         std::make_move_iterator(live_blocks.begin()),
-                         std::make_move_iterator(live_blocks.end()));
-    return sparse_blocks;
+    live_begin = std::max(held, retention_.restore_begin_block(restore_tokens));
+  } else if (options_.instance_is_decode() && held == 0) {
+    live_begin = retention_.restore_begin_block(num_tokens);
   }
-  if (!options_.instance_is_decode() ||
-      kv_state.num_blocks(partition_id()) > 0) {
-    std::optional<std::vector<Block>> blocks =
-        BlockManagerImpl::allocate_for_sequence(seq, kv_state, num_tokens);
-    if (blocks.has_value()) {
-      return blocks;
-    }
-
-    // A block completed by the previous forward may now be outside the active
-    // window. Release slid-out sequence references, then retry: uncached blocks
-    // return directly to the free list, while cached checkpoint-window blocks
-    // can be evicted and reused. Only mutate the sequence when those
-    // reclaimable blocks make the retry large enough to succeed; otherwise a
-    // failed composite round must preserve the existing SWA state.
-    const HistoryGrowthPlan plan = plan_history_growth(kv_state, num_tokens);
-    const size_t num_additional = plan.additional_blocks();
-    CHECK_GT(num_additional, 0u);
-    const size_t reclaimable =
-        num_reclaimable_out_of_window_blocks(kv_state, restore_tokens);
-    if (num_free_blocks() + reclaimable < num_additional) {
-      return std::nullopt;
-    }
-    release_out_of_window(kv_state, restore_tokens);
-    return BlockManagerImpl::allocate_for_sequence(seq, kv_state, num_tokens);
-  }
-
-  const HistoryGrowthPlan growth = plan_history_growth(kv_state, num_tokens);
-  const size_t inactive_blocks = retention_.restore_begin_block(num_tokens);
-  const size_t active_blocks = growth.required_blocks() - inactive_blocks;
-  std::vector<Block> live_blocks = allocate(active_blocks);
+  const size_t active_blocks = growth.required_blocks() - live_begin;
+  const Slice<Block> existing = kv_state.blocks(partition_id());
+  const size_t release_end =
+      retention_.release_end_block(restore_tokens, existing.size());
+  std::vector<size_t> recycled_positions;
+  std::vector<Block> live_blocks = reserve_growth_blocks(
+      active_blocks, seq, existing.slice(0, release_end), &recycled_positions);
   if (live_blocks.size() != active_blocks) {
     return std::nullopt;
   }
+  std::vector<Block> blocks;
+  blocks.reserve(growth.additional_blocks());
+  blocks.resize(live_begin - held);
+  std::move(live_blocks.begin(), live_blocks.end(), std::back_inserter(blocks));
+  return CacheGrowthReservation(
+      std::move(blocks), std::nullopt, std::move(recycled_positions));
+}
 
-  std::vector<Block> sparse_blocks(inactive_blocks);
-  sparse_blocks.insert(sparse_blocks.end(),
-                       std::make_move_iterator(live_blocks.begin()),
-                       std::make_move_iterator(live_blocks.end()));
-  return sparse_blocks;
+void SlidingWindowBlockManager::commit_for_sequence(
+    Sequence* /*seq*/,
+    KVCacheState& kv_state,
+    const CacheGrowthReservation& reserved) {
+  // Remove recycled sources before prefix publication can expose them again.
+  // Other expired slots remain available for the completed checkpoint window.
+  std::vector<Block>* blocks = kv_state.mutable_blocks(partition_id());
+  for (size_t index : reserved.recycled_positions()) {
+    release(std::span<Block>(&(*blocks)[index], 1));
+  }
 }
 
 bool SlidingWindowBlockManager::allocate_for_prefetch(Sequence* seq,
@@ -227,24 +197,6 @@ void SlidingWindowBlockManager::release_out_of_window(KVCacheState& kv_state,
     return;
   }
   kv_state.release_blocks_before(partition_id(), release_blocks);
-}
-
-size_t SlidingWindowBlockManager::num_reclaimable_out_of_window_blocks(
-    const KVCacheState& kv_state,
-    size_t cached_tokens) const {
-  const Slice<Block> swa_blocks = kv_state.blocks(partition_id());
-  const size_t release_blocks =
-      retention_.release_end_block(cached_tokens, swa_blocks.size());
-  const uint32_t max_reclaimable_ref_count =
-      options_.enable_prefix_cache() ? 2u : 1u;
-  size_t reclaimable = 0;
-  for (size_t i = 0; i < release_blocks; ++i) {
-    if (swa_blocks[i].is_valid() &&
-        swa_blocks[i].ref_count() <= max_reclaimable_ref_count) {
-      ++reclaimable;
-    }
-  }
-  return reclaimable;
 }
 
 std::vector<Block> SlidingWindowBlockManager::allocate_shared(
