@@ -16,6 +16,7 @@ limitations under the License.
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -24,9 +25,11 @@ limitations under the License.
 
 namespace xllm {
 
+class MPMCThreadPool;
+
 class YuanRongStoreBackend final : public KVCacheStoreBackend {
  public:
-  YuanRongStoreBackend() = default;
+  YuanRongStoreBackend();
   YuanRongStoreBackend(const YuanRongStoreBackend&) = delete;
   YuanRongStoreBackend& operator=(const YuanRongStoreBackend&) = delete;
   ~YuanRongStoreBackend() override;
@@ -42,6 +45,7 @@ class YuanRongStoreBackend final : public KVCacheStoreBackend {
       const std::vector<StoreBuffer>& buffers) override;
 
  private:
+  std::unique_ptr<MPMCThreadPool> copy_pool_;
   void* library_ = nullptr;
   void* client_ = nullptr;
   decltype(&xllm_yr_store_destroy) destroy_ = nullptr;

@@ -111,10 +111,12 @@ extern "C" __attribute__((visibility("default"))) bool xllm_yr_store_mset(
     void* opaque,
     const char* const* keys,
     const XllmYrStoreBuffer* buffers,
-    size_t count) {
+    size_t count,
+    XllmYrCopyBlocks copy_blocks,
+    void* copy_context) {
   auto* client = static_cast<datasystem::KVClient*>(opaque);
   if (client == nullptr || keys == nullptr || buffers == nullptr ||
-      count == 0) {
+      count == 0 || copy_blocks == nullptr) {
     return set_error("Invalid YuanRong store Put batch");
   }
 
@@ -141,6 +143,8 @@ extern "C" __attribute__((visibility("default"))) bool xllm_yr_store_mset(
     if (objects.size() != count) {
       return set_error("YuanRong MCreate returned an unexpected buffer count");
     }
+    std::vector<XllmYrStoreCopy> copies;
+    copies.reserve(count);
     for (size_t index = 0; index < count; ++index) {
       const auto& object = objects[index];
       if (object == nullptr) {
@@ -157,14 +161,11 @@ extern "C" __attribute__((visibility("default"))) bool xllm_yr_store_mset(
       if (dst == nullptr) {
         return set_error("YuanRong MCreate returned no writable data");
       }
-      const auto& source = buffers[index];
-      for (size_t range = 0; range < source.count; ++range) {
-        const uint64_t bytes = source.sizes[range];
-        if (bytes != 0) {
-          std::memcpy(dst, source.addresses[range], bytes);
-          dst += bytes;
-        }
-      }
+      copies.push_back({&buffers[index], dst});
+    }
+    if (!copies.empty() &&
+        !copy_blocks(copy_context, copies.data(), copies.size())) {
+      return set_error("Failed to copy YuanRong store Put buffers");
     }
     status = client->MSet(objects);
     if (status.IsError()) {

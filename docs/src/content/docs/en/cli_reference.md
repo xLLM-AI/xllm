@@ -127,6 +127,8 @@ Current support covers ordinary non-PD text inference with prefix caching enable
 
 To use YuanRong, build the A2 wheel below and pass `--enable_prefix_cache=true --host_blocks_factor=1.125 --enable_kvcache_store=true --store_backend=yuanrong --store_yuanrong_server_address=192.168.0.213:18889` to `xllm serve`. Replace the example host and port with those of your running DataSystem Worker. The client uses a 30-second timeout for connections and requests.
 
+Set `XLLM_YUANRONG_PUT_COPY_THREADS` before starting xLLM to control how many threads each rank can use to copy KV blocks during PUT. It takes a positive integer and defaults to 16.
+
 ```bash
 git submodule update --init third_party/yuanrong-datasystem
 MAX_JOBS=32 CMAKE_ARGS="-DUSE_YUANRONG=ON" \

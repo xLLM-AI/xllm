@@ -127,6 +127,8 @@ xLLM 使用 gflags 管理服务启动参数。`--model <PATH>` 是唯一必填�
 
 构建支持元戎的 A2 wheel 后，在 `xllm serve` 中传入 `--enable_prefix_cache=true --host_blocks_factor=1.125 --enable_kvcache_store=true --store_backend=yuanrong --store_yuanrong_server_address=192.168.0.213:18889`。请将示例地址和端口替换为已启动的 DataSystem Worker 的实际值。客户端的连接超时和请求超时均为 30 秒。
 
+启动 xLLM 前可设置环境变量 `XLLM_YUANRONG_PUT_COPY_THREADS`，控制每个 rank 在 PUT 时最多使用多少个线程拷贝 KV 块。取值为正整数，默认 16。
+
 ```bash
 git submodule update --init third_party/yuanrong-datasystem
 MAX_JOBS=32 CMAKE_ARGS="-DUSE_YUANRONG=ON" \

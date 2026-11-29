@@ -25,13 +25,25 @@ struct XllmYrStoreBuffer {
   size_t count;
 };
 
+struct XllmYrStoreCopy {
+  const XllmYrStoreBuffer* source;
+  uint8_t* destination;
+};
+
+// All copies must complete before the SDK publishes or releases the buffers.
+using XllmYrCopyBlocks = bool (*)(void*,
+                                  const XllmYrStoreCopy*,
+                                  size_t) noexcept;
+
 extern "C" {
 void* xllm_yr_store_create(const char* host, int32_t port);
 void xllm_yr_store_destroy(void* client);
 bool xllm_yr_store_mset(void* client,
                         const char* const* keys,
                         const XllmYrStoreBuffer* buffers,
-                        size_t count);
+                        size_t count,
+                        XllmYrCopyBlocks copy_blocks,
+                        void* copy_context);
 bool xllm_yr_store_mget(void* client,
                         const char* const* keys,
                         const XllmYrStoreBuffer* buffers,

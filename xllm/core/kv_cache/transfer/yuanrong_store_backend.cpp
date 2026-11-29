@@ -16,11 +16,17 @@ limitations under the License.
 #include "core/kv_cache/transfer/yuanrong_store_backend.h"
 
 #include <absl/strings/escaping.h>
+#include <absl/strings/numbers.h>
 #include <dlfcn.h>
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <cstring>
+#include <exception>
 #include <string>
+
+#include "core/util/env_var.h"
+#include "core/util/threadpool.h"
 
 namespace xllm {
 namespace {
@@ -57,6 +63,31 @@ bool prepare_batch(const std::vector<std::string>& raw_keys,
   return true;
 }
 
+bool copy_blocks(void* context,
+                 const XllmYrStoreCopy* copies,
+                 size_t count) noexcept {
+  auto& pool = *static_cast<MPMCThreadPool*>(context);
+  try {
+    pool.parallel_for(count, /*grain=*/1, [copies](size_t begin, size_t end) {
+      for (size_t i = begin; i < end; ++i) {
+        const auto& source = *copies[i].source;
+        uint8_t* dst = copies[i].destination;
+        for (size_t range = 0; range < source.count; ++range) {
+          const size_t bytes = source.sizes[range];
+          if (bytes != 0) {
+            std::memcpy(dst, source.addresses[range], bytes);
+            dst += bytes;
+          }
+        }
+      }
+    });
+    return true;
+  } catch (const std::exception& error) {
+    LOG(ERROR) << "YuanRong store copy failed: " << error.what();
+    return false;
+  }
+}
+
 template <typename Function>
 Function load_function(void* library, const char* name) {
   auto fn = reinterpret_cast<Function>(dlsym(library, name));
@@ -67,6 +98,8 @@ Function load_function(void* library, const char* name) {
 }
 
 }  // namespace
+
+YuanRongStoreBackend::YuanRongStoreBackend() = default;
 
 YuanRongStoreBackend::~YuanRongStoreBackend() {
   if (client_) {
@@ -80,6 +113,15 @@ YuanRongStoreBackend::~YuanRongStoreBackend() {
 bool YuanRongStoreBackend::init(const std::string& host, int32_t port) {
   if (client_) {
     return true;
+  }
+  constexpr char kPutCopyThreadsEnv[] = "XLLM_YUANRONG_PUT_COPY_THREADS";
+  int32_t put_copy_threads = 16;
+  if (const auto value = util::get_optional_string_env(kPutCopyThreadsEnv);
+      value &&
+      (!absl::SimpleAtoi(*value, &put_copy_threads) || put_copy_threads <= 0)) {
+    LOG(ERROR) << kPutCopyThreadsEnv << " must be a positive integer, got '"
+               << *value << "'";
+    return false;
   }
   // DataSystem has process-wide state that outlives individual KV clients.
   if (!library_) {
@@ -101,13 +143,15 @@ bool YuanRongStoreBackend::init(const std::string& host, int32_t port) {
   if (!create || !destroy_ || !mset_ || !mget_ || !last_error_) {
     return false;
   }
+  copy_pool_ = std::make_unique<MPMCThreadPool>(put_copy_threads);
   client_ = create(host.c_str(), port);
   if (!client_) {
     LOG(ERROR) << "YuanRong store client create failed for " << host << ":"
                << port << ": " << last_error_();
     return false;
   }
-  LOG(INFO) << "YuanRong store backend ready, worker=" << host << ":" << port;
+  LOG(INFO) << "YuanRong store backend ready, worker=" << host << ":" << port
+            << ", put_copy_threads=" << put_copy_threads;
   return true;
 }
 
@@ -119,7 +163,12 @@ std::vector<uint8_t> YuanRongStoreBackend::batch_put(
   if (!client_ || keys.empty() || !prepare_batch(keys, buffers, batch)) {
     return statuses;
   }
-  if (mset_(client_, batch.key_ptrs.data(), batch.ranges.data(), keys.size())) {
+  if (mset_(client_,
+            batch.key_ptrs.data(),
+            batch.ranges.data(),
+            keys.size(),
+            copy_blocks,
+            copy_pool_.get())) {
     std::fill(statuses.begin(), statuses.end(), 1);
   } else {
     LOG(ERROR) << "YuanRong store MSet failed: " << last_error_();
