@@ -28,6 +28,7 @@ cc_library(
     kv_cache_block_types
   HDRS
     block.h
+    cache_growth_reservation.h
   SRCS
     block.cpp
   DEPS

@@ -71,9 +71,9 @@ class VmmKVBlockManager final : public BlockManager {
   // shortage. This manager derives from BlockManager (the pure interface), not
   // BlockManagerImpl (whose pool is a free list, not VMM pages), so it
   // implements this directly.
-  std::optional<std::vector<Block>> allocate_for_sequence(
+  std::optional<CacheGrowthReservation> reserve_for_sequence(
       Sequence* seq,
-      KVCacheState& kv_state,
+      const KVCacheState& kv_state,
       size_t num_tokens) override;
 
   // Match shared prefix blocks without changing their virtual addresses.

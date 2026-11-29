@@ -34,6 +34,7 @@ limitations under the License.
 #include "common/types.h"
 #include "core/framework/multimodal/mm_data.h"
 #include "core/kv_cache/block/block.h"
+#include "core/kv_cache/block/cache_growth_reservation.h"
 #include "core/kv_cache/block/cache_partition_binding.h"
 #include "core/kv_cache/events/kv_cache_event_journal.h"
 #include "core/kv_cache/layout/history_growth_plan.h"
@@ -209,19 +210,26 @@ class BlockManager {
   HistoryGrowthPlan plan_history_growth(const KVCacheState& kv_state,
                                         size_t num_tokens) const;
 
-  // —— Sequence-level growth interface (pure: every concrete manager defines
-  // its own policy) ——
-  // Grows this manager's partition for a sequence and returns the
-  // blocks it newly allocated this round (empty when nothing is needed),
-  // std::nullopt on shortage. The flat-KV default lives in BlockManagerImpl;
-  // SlidingWindow / Single override; CompositeBlockManager fans out to leaves.
-  // Most managers do NOT insert into the sequence -- the composite stages the
-  // returned blocks and commits them under partition_id() (the SWA leaf also
-  // releases its own slid-out blocks in place as part of this call).
-  virtual std::optional<std::vector<Block>> allocate_for_sequence(
+  // Reserve physical resources without changing sequence blocks or cursors.
+  // Cache eviction and hash memoization may occur while reserving resources.
+  virtual std::optional<CacheGrowthReservation> reserve_for_sequence(
+      Sequence* seq,
+      const KVCacheState& kv_state,
+      size_t num_tokens) = 0;
+
+  // Apply leaf-specific state changes after every partition has reserved its
+  // resources. This must not acquire additional physical blocks.
+  virtual void commit_for_sequence(Sequence* /*seq*/,
+                                   KVCacheState& /*kv_state*/,
+                                   const CacheGrowthReservation& /*reserved*/) {
+  }
+
+  // Immediate-use adapter for standalone callers. Returned blocks remain owned
+  // by the caller, which mounts them in its chosen KVCacheState.
+  std::optional<std::vector<Block>> allocate_for_sequence(
       Sequence* seq,
       KVCacheState& kv_state,
-      size_t num_tokens) = 0;
+      size_t num_tokens);
 
   virtual bool allocate_for_prefetch(Sequence* /*seq*/, size_t /*num_tokens*/) {
     return false;
@@ -235,7 +243,6 @@ class BlockManager {
 
   // Sliding-window hook: release leading blocks that have slid out of the
   // window. The composite calls this on every leaf after a successful commit;
-  // the SWA leaf may also call it after an allocation shortage before retrying.
   // Non-SWA leaves keep the empty default (no-op).
   virtual void release_out_of_window(Sequence* /*seq*/,
                                      KVCacheState& /*kv_state*/) {}

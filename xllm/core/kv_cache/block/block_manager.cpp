@@ -19,6 +19,19 @@ limitations under the License.
 
 namespace xllm {
 
+std::optional<std::vector<Block>> BlockManager::allocate_for_sequence(
+    Sequence* seq,
+    KVCacheState& kv_state,
+    size_t num_tokens) {
+  auto reserved = reserve_for_sequence(seq, kv_state, num_tokens);
+  if (!reserved.has_value()) {
+    return std::nullopt;
+  }
+  commit_for_sequence(seq, kv_state, *reserved);
+  release_out_of_window(seq, kv_state);
+  return std::move(*reserved).take_blocks();
+}
+
 HistoryGrowthPlan BlockManager::plan_history_growth(
     const KVCacheState& kv_state,
     size_t num_tokens) const {

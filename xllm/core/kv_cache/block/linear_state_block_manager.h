@@ -44,10 +44,14 @@ class LinearStateBlockManager final : public BlockManagerImpl {
   explicit LinearStateBlockManager(BlockManager::Options options);
   ~LinearStateBlockManager() override = default;
 
-  std::optional<std::vector<Block>> allocate_for_sequence(
+  std::optional<CacheGrowthReservation> reserve_for_sequence(
       Sequence* seq,
-      KVCacheState& kv_state,
+      const KVCacheState& kv_state,
       size_t num_tokens) override;
+
+  void commit_for_sequence(Sequence* seq,
+                           KVCacheState& kv_state,
+                           const CacheGrowthReservation& reserved) override;
 
   using BlockManagerImpl::allocate;
   Block allocate() override;

@@ -715,28 +715,13 @@ bool CompositeBlockManager::allocate_sequence(Sequence* seq,
   const size_t previous_checkpoint =
       kv_state.num_cached_blocks(BlockType::LINEAR);
 
-  // Publish blocks completed by the previous forward before growing again.
-  // SlidingWindowBlockManager can then release a cached, slid-out block and
-  // retry when its first allocation attempt exhausts the SWA pool.
-  if (cache_prefix) {
-    publish_prefix(seq);
-  }
-
-  // Fan out growth. Each leaf returns its newly allocated blocks (or nullopt
-  // on failure). Stage keyed by partition identity; commit only after every
-  // leaf succeeds so a failure rolls back cleanly.
-  std::map<CachePartitionId, std::vector<Block>> staged;
-
-  auto release_staged = [&]() {
-    for (auto& [id, blocks] : staged) {
-      Block::release(std::move(blocks));
-    }
-    staged.clear();
-  };
+  // Reservations own newly acquired resources and recyclable aliases. No leaf
+  // changes sequence blocks or publication cursors until all demands are met.
+  std::map<CachePartitionId, CacheGrowthReservation> staged;
 
   for (BlockManager* leaf : growth_order_) {
     const CachePartitionId& id = leaf->partition_id();
-    auto blocks = leaf->allocate_for_sequence(seq, kv_state, num_tokens);
+    auto blocks = leaf->reserve_for_sequence(seq, kv_state, num_tokens);
     if (!blocks.has_value() && shared_block_pool_ &&
         leaf->options().shared_block_pool() == shared_block_pool_) {
       // Bound retries to the cache snapshot: another thread may publish new
@@ -745,22 +730,13 @@ bool CompositeBlockManager::allocate_sequence(Sequence* seq,
       while (!blocks.has_value() && remaining_evictions > 0 &&
              reclaim_shared_cache()) {
         --remaining_evictions;
-        blocks = leaf->allocate_for_sequence(seq, kv_state, num_tokens);
+        blocks = leaf->reserve_for_sequence(seq, kv_state, num_tokens);
       }
     }
     if (!blocks.has_value()) {
-      release_staged();
       return false;
     }
-    if (!blocks->empty()) {
-      staged.emplace(id, std::move(*blocks));
-    }
-  }
-
-  const size_t checkpoint = kv_state.num_cached_blocks(BlockType::LINEAR);
-  if (shared_block_pool_ && shared_block_pool_->uses_slabs() &&
-      checkpoint > previous_checkpoint) {
-    record_shared_checkpoint(*seq, checkpoint);
+    staged.emplace(id, std::move(*blocks));
   }
 
   // Grow-or-fail: every cache-bearing leaf must cover num_tokens now.
@@ -784,20 +760,25 @@ bool CompositeBlockManager::allocate_sequence(Sequence* seq,
     const size_t staged_for_type =
         staged_it == staged.end() ? 0 : staged_it->second.size();
     if (!plan.is_satisfied_by(staged_for_type)) {
-      release_staged();
       return false;
     }
   }
 
-  // Commit staged blocks before publishing the completed prefix. The token
-  // cursor bounds publication, so newly allocated compute blocks are not
-  // cached until their tokens have been forwarded.
-  for (auto& [id, blocks] : staged) {
+  // Resource acquisition is complete. Leaf commits retire recycled sources
+  // before publication, then the sequence takes ownership of every partition.
+  for (auto& [id, reserved] : staged) {
+    partitions_.at(id).leaf->commit_for_sequence(seq, kv_state, reserved);
+    std::vector<Block> blocks = std::move(reserved).take_blocks();
     kv_state.add_blocks(id, blocks);
   }
   staged.clear();
   if (cache_prefix) {
     publish_prefix(seq);
+  }
+  const size_t checkpoint = kv_state.num_cached_blocks(BlockType::LINEAR);
+  if (shared_block_pool_ && shared_block_pool_->uses_slabs() &&
+      checkpoint > previous_checkpoint) {
+    record_shared_checkpoint(*seq, checkpoint);
   }
 
   // Release slid-out SWA blocks only after they have had a chance to enter the

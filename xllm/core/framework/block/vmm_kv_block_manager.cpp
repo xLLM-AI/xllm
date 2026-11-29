@@ -184,27 +184,27 @@ std::vector<Block> VmmKVBlockManager::allocate(size_t num_blocks) {
   return blocks;
 }
 
-std::optional<std::vector<Block>> VmmKVBlockManager::allocate_for_sequence(
+std::optional<CacheGrowthReservation> VmmKVBlockManager::reserve_for_sequence(
     Sequence* seq,
-    KVCacheState& kv_state,
+    const KVCacheState& kv_state,
     size_t num_tokens) {
   if (seq == nullptr) {
     return std::nullopt;
   }
   const size_t block_size = options_.block_size();
   if (block_size == 0) {
-    return std::vector<Block>{};
+    return CacheGrowthReservation();
   }
   const HistoryGrowthPlan plan = plan_history_growth(kv_state, num_tokens);
   const size_t num_additional = plan.additional_blocks();
   if (num_additional == 0) {
-    return std::vector<Block>{};
+    return CacheGrowthReservation();
   }
   std::vector<Block> blocks = allocate(num_additional);  // VMM page alloc
   if (blocks.size() != num_additional) {
     return std::nullopt;
   }
-  return blocks;
+  return CacheGrowthReservation(std::move(blocks));
 }
 
 Block VmmKVBlockManager::allocate() {
