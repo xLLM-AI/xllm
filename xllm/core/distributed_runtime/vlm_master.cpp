@@ -354,6 +354,7 @@ VLMMaster::VLMMaster(const Options& options)
       .max_tokens_per_chunk_for_prefill(
           options_.max_tokens_per_chunk_for_prefill())
       .num_speculative_tokens(options_.num_speculative_tokens())
+      .speculative_algorithm(options_.speculative_algorithm())
       .decode_graph_warmup_config(options_.decode_graph_warmup_config())
       .nnodes(options_.nnodes())
       .dp_size(options_.dp_size())

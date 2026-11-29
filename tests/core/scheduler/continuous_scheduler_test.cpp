@@ -27,6 +27,7 @@
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/config/service_config.h"
+#include "core/framework/config/speculative_config.h"
 #include "core/kv_cache/manager/block_manager_pool.h"
 #include "core/scheduler/request_output_dispatcher.h"
 #include "core/scheduler/scheduler_notifier_test_peer.h"
@@ -1021,6 +1022,66 @@ TEST(ContinuousSchedulerTest, OverlapRetainsRequestsUntilPendingStepCompletes) {
   EXPECT_TRUE(alive_at_collection);
   EXPECT_TRUE(weak_request.expired());
   EXPECT_EQ(engine.calls, (std::vector<std::string>{"step", "consume"}));
+}
+
+TEST(ContinuousSchedulerTest, DecodeReservationUsesInstanceSpeculativeOptions) {
+  struct TestCase {
+    const char* algorithm;
+    const char* global_algorithm;
+    int32_t num_speculative_tokens;
+    bool enable_overlap;
+    uint32_t expected_token_budget;
+  };
+  const TestCase cases[] = {
+      {"MTP", "Eagle3", 2, true, 6},
+      {"mTp", "DFlash", 2, true, 6},
+      {"Eagle3", "MTP", 2, true, 5},
+      {"DFlash", "MTP", 2, true, 5},
+      {"MTP", "Eagle3", 2, false, 3},
+      {"Eagle3", "MTP", 2, false, 3},
+      {"MTP", "Eagle3", 0, true, 1},
+  };
+  for (const TestCase& test_case : cases) {
+    SCOPED_TRACE(test_case.algorithm);
+    SCOPED_TRACE(test_case.num_speculative_tokens);
+    SCOPED_TRACE(test_case.enable_overlap);
+    ScopedConfigValue<std::string> global_algorithm(
+        SpeculativeConfig::get_instance().speculative_algorithm(),
+        test_case.global_algorithm);
+    SchedulerOptions options = create_scheduler_options(
+        /*max_tokens_per_batch=*/64,
+        /*max_seqs_per_batch=*/4,
+        test_case.num_speculative_tokens,
+        /*max_tokens_per_chunk_for_prefill=*/64,
+        /*dp_size=*/1);
+    options.speculative_algorithm(test_case.algorithm)
+        .enable_schedule_overlap(test_case.enable_overlap)
+        .enable_mix_batch(false)
+        .enable_prefix_cache(false)
+        .enable_in_batch_prefix_cache(false);
+    FakeEngine engine(/*num_blocks=*/32, /*block_size=*/1);
+    TestableContinuousScheduler scheduler(&engine, options);
+    auto request =
+        generate_request_with_prompt_tokens({1, 2},
+                                            /*max_tokens=*/16,
+                                            /*max_context_len=*/64,
+                                            test_case.enable_overlap);
+    ASSERT_TRUE(engine.kv_cache_manager()->allocate(
+        request->sequences().front().get()));
+    make_request_decode_ready(request);
+    ASSERT_TRUE(scheduler.add_request(request));
+
+    BatchGroup batches = scheduler.prepare_batch();
+
+    ASSERT_EQ(batches.size(), 1u);
+    ASSERT_EQ(batches.front().size(), 1u);
+    Sequence* sequence = request->sequences().front().get();
+    EXPECT_EQ(batches.front()[0], sequence);
+    EXPECT_EQ(batches.front().get_allowed_max_tokens(),
+              (std::vector<uint32_t>{test_case.expected_token_budget}));
+    EXPECT_EQ(sequence->kv_state().num_blocks(BlockType::KV),
+              sequence->num_tokens() + test_case.expected_token_budget - 1);
+  }
 }
 
 TEST(ContinuousSchedulerTest, SpeculativeOverlapSubmitsBeforeCollectingOutput) {

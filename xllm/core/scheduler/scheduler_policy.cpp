@@ -24,7 +24,6 @@ limitations under the License.
 
 #include "common/metrics.h"
 #include "core/common/types.h"
-#include "core/framework/config/kv_cache_store_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/scheduler/request_output_dispatcher.h"
 #include "core/util/scope_guard.h"
@@ -923,14 +922,13 @@ bool SchedulerPolicy::should_wait_for_decode_restore(
       state.options.instance_role().value() != InstanceRole::DECODE ||
       !state.enable_prefix_cache || state.options.enable_schedule_overlap() ||
       !state.kv_cache_manager->supports_host_cache_restore() ||
-      ::xllm::KVCacheStoreConfig::get_instance().host_blocks_factor() <= 1.0 ||
       request == nullptr || request->sequences().size() != 1) {
     return false;
   }
 
   return state.options.num_speculative_tokens() == 0 ||
          SpeculativeConfig::is_mtp_algorithm(
-             SpeculativeConfig::get_instance().speculative_algorithm());
+             state.options.speculative_algorithm());
 }
 
 void SchedulerPolicy::enqueue_decode_restore(

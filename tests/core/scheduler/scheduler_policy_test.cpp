@@ -39,6 +39,7 @@ limitations under the License.
 #include "core/framework/config/kv_cache_store_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/scheduler_config.h"
+#include "core/framework/config/speculative_config.h"
 #include "core/kv_cache/layout/static_kv_layout.h"
 #include "core/kv_cache/manager/block_manager_pool.h"
 #include "core/scheduler/request_output_dispatcher.h"
@@ -451,6 +452,7 @@ class TestUnifiedPolicy final : public UnifiedPolicy {
  public:
   using SchedulerPolicy::allocate_for_prefill;
   using SchedulerPolicy::compute_prefill_tokens;
+  using SchedulerPolicy::enqueue_decode_restore;
   using UnifiedPolicy::UnifiedPolicy;
 
   void allocate_shared_blocks_for_test(Sequence* sequence,
@@ -2131,9 +2133,107 @@ TEST(SchedulerPolicyTest,
   EXPECT_TRUE(finished.empty());
 }
 
+TEST(SchedulerPolicyTest,
+     DecodeRestoreUsesInstanceAlgorithmAndCacheCapability) {
+  struct TestCase {
+    const char* algorithm;
+    const char* global_algorithm;
+    int32_t num_speculative_tokens;
+    bool supports_host_restore;
+    bool expects_restore_wait;
+  };
+  const TestCase cases[] = {
+      {"MTP", "Eagle3", 2, true, true},
+      {"mTp", "DFlash", 2, true, true},
+      {"Eagle3", "MTP", 2, true, false},
+      {"Eagle3", "MTP", 0, true, true},
+      {"MTP", "MTP", 2, false, false},
+  };
+  for (const TestCase& test_case : cases) {
+    SCOPED_TRACE(test_case.algorithm);
+    SCOPED_TRACE(test_case.num_speculative_tokens);
+    SCOPED_TRACE(test_case.supports_host_restore);
+    ScopedConfigValue<std::string> global_algorithm(
+        SpeculativeConfig::get_instance().speculative_algorithm(),
+        test_case.global_algorithm);
+    ScopedConfigValue<double> global_host_blocks_factor(
+        KVCacheStoreConfig::get_instance().host_blocks_factor(),
+        test_case.supports_host_restore ? 0.0 : 2.0);
+    SchedulerOptions options = create_scheduler_options(
+        /*max_tokens_per_batch=*/64,
+        /*max_seqs_per_batch=*/4,
+        test_case.num_speculative_tokens,
+        /*max_tokens_per_chunk_for_prefill=*/64,
+        /*dp_size=*/1);
+    options.speculative_algorithm(test_case.algorithm)
+        .enable_disagg_pd(true)
+        .instance_role(InstanceRole::DECODE)
+        .enable_schedule_overlap(false)
+        .enable_prefix_cache(true);
+    TestUnifiedPolicy policy(create_batch_mode(options), options);
+    std::unique_ptr<BlockManagerPool> block_manager_pool;
+    if (test_case.supports_host_restore) {
+      block_manager_pool = std::make_unique<DecodeVictimBlockManagerPool>();
+    } else {
+      BlockManagerPool::Options pool_options;
+      pool_options.num_blocks(32).block_size(4).enable_prefix_cache(true);
+      block_manager_pool =
+          std::make_unique<BlockManagerPool>(pool_options, /*dp_size=*/1);
+    }
+    auto requests = generate_request({4},
+                                     {16},
+                                     std::nullopt,
+                                     std::nullopt,
+                                     /*max_context_len=*/64);
+    const auto& request = requests.front();
+    Sequence* sequence = request->sequences().front().get();
+    sequence->kv_state().set_kv_cache_tokens_num(sequence->num_prompt_tokens());
+    sequence->append_token(Token(1));
+    DequeQueue prefill_queue;
+    DequeQueue chunk_queue;
+    DequeQueue decode_queue;
+    std::list<std::shared_ptr<Request>> unified_queue;
+    std::deque<DecodeRestoreEntry> decode_restore_waiting;
+    std::vector<std::shared_ptr<Request>> running_requests;
+    std::vector<Sequence*> running_sequences;
+    std::vector<size_t> running_sequence_budgets;
+    bool last_step_prefill = false;
+    ModelArgs model_args;
+    SchedulerState state{
+        .prefill_queue = prefill_queue,
+        .chunk_queue = chunk_queue,
+        .decode_queue = decode_queue,
+        .unified_queue = unified_queue,
+        .decode_restore_waiting = decode_restore_waiting,
+        .running_requests = running_requests,
+        .running_sequences = running_sequences,
+        .running_sequences_budgets = running_sequence_budgets,
+        .kv_cache_manager = block_manager_pool.get(),
+        .profile_manager = nullptr,
+        .output_dispatcher = nullptr,
+        .model_args = model_args,
+        .last_step_prefill = last_step_prefill,
+        .options = options,
+        .min_speculative_tokens_required = 0,
+        .enable_prefix_cache = true,
+    };
+
+    policy.enqueue_decode_restore(request, state);
+
+    EXPECT_TRUE(request->preempted());
+    if (test_case.expects_restore_wait) {
+      ASSERT_EQ(decode_restore_waiting.size(), 1u);
+      EXPECT_EQ(decode_restore_waiting.front().request.get(), request.get());
+      EXPECT_TRUE(prefill_queue.empty());
+    } else {
+      EXPECT_TRUE(decode_restore_waiting.empty());
+      ASSERT_EQ(prefill_queue.size(), 1u);
+      EXPECT_EQ(prefill_queue.top().get(), request.get());
+    }
+  }
+}
+
 TEST(SchedulerPolicyTest, PendingDecodeReleaseStopsFurtherPreemption) {
-  ScopedConfigValue<double> host_blocks_factor(
-      KVCacheStoreConfig::get_instance().host_blocks_factor(), 2.0);
   SchedulerOptions options = create_scheduler_options(
       /*max_tokens_per_batch=*/16384,
       /*max_seqs_per_batch=*/16,
@@ -2251,8 +2351,6 @@ TEST(SchedulerPolicyTest, PendingDecodeReleaseStopsFurtherPreemption) {
 }
 
 TEST(SchedulerPolicyTest, RetriesBlockedDecodeBeforeRestoringVictim) {
-  ScopedConfigValue<double> host_blocks_factor(
-      KVCacheStoreConfig::get_instance().host_blocks_factor(), 2.0);
   SchedulerOptions options = create_scheduler_options(
       /*max_tokens_per_batch=*/16384,
       /*max_seqs_per_batch=*/16,
@@ -2352,8 +2450,6 @@ TEST(SchedulerPolicyTest, RetriesBlockedDecodeBeforeRestoringVictim) {
 
 TEST(SchedulerPolicyTest,
      DecodeFirstRetriesBlockedDecodeBeforeRestoringVictim) {
-  ScopedConfigValue<double> host_blocks_factor(
-      KVCacheStoreConfig::get_instance().host_blocks_factor(), 2.0);
   SchedulerOptions options = create_scheduler_options(
       /*max_tokens_per_batch=*/16384,
       /*max_seqs_per_batch=*/16,
