@@ -379,9 +379,11 @@ class DecodeAclGraphRunner(AclGraphRunner):
         """
         if is_graph_warmup and self.captures_kv_writes:
             self._capture_kv_write_variants(metadata)
-        metadata = self._normalize_dsa_metadata(metadata)
         if getattr(metadata, "decode_kv_per_request", False):
+            if self._swa_draft:
+                metadata = self._normalize_dsa_metadata(metadata)
             return self._prepare_request_execution(input_ids, metadata, input_embedding, mtp_topk_indices)
+        metadata = self._normalize_dsa_metadata(metadata)
         if not getattr(self.attention_backend, "moe_graph_capturable", True):
             return None
         if input_ids.dim() != 1:
@@ -535,9 +537,9 @@ class DecodeAclGraphRunner(AclGraphRunner):
         """Normalize busy and dummy DSA batches alike so every DP rank selects the same runner."""
         if isinstance(metadata, _DsaGraphMetadataView):
             return metadata
-        if self._is_spec_draft:
+        if self._swa_draft:
             tables = getattr(metadata, "multi_block_tables", ())
-            if self._fixed_dp_graph_layout and tables:
+            if tables:
                 return cast(
                     "AttentionMetadata",
                     _DsaGraphMetadataView(metadata, tables[0], metadata.slot_mapping, tuple(tables)),
@@ -1123,6 +1125,14 @@ class DecodeAclGraphRunner(AclGraphRunner):
         distributed.all_reduce_(presence, group_name="dp")
         return int(presence.item()) != self.dp_size
 
+    def _synchronize_dp_graph_execute(self, input_ids: torch.Tensor) -> None:
+        if self._fixed_dp_graph_layout or self.dp_size <= 1 or not dist.is_initialized():
+            return
+        from xllm.python import distributed
+
+        ready = torch.ones(1, dtype=torch.int32, device=input_ids.device)
+        distributed.all_reduce_(ready, group_name="dp")
+
     def execute(
         self,
         input_ids: torch.Tensor,
@@ -1144,11 +1154,8 @@ class DecodeAclGraphRunner(AclGraphRunner):
         metadata = self._normalize_dsa_metadata(metadata) if preparation is None else preparation.metadata
         decode_metadata = None if preparation is None else preparation.decode_metadata
         batch_size = input_ids.shape[0]
-        if graph_key is not None and self.dp_size > 1 and dist.is_initialized():
-            from xllm.python import distributed
-
-            ready = torch.ones(1, dtype=torch.int32, device=input_ids.device)
-            distributed.all_reduce_(ready, group_name="dp")
+        if graph_key is not None:
+            self._synchronize_dp_graph_execute(input_ids)
         prepare_kwargs = {} if decode_metadata is None else {"decode_metadata": decode_metadata}
         expanded = self._expanded_verify_view(metadata) if preparation is None else preparation.expanded
         if expanded is not None:
@@ -2133,7 +2140,11 @@ class DecodeAclGraphRunner(AclGraphRunner):
         if q_seq_lens.dim() != 1 or q_seq_lens.numel() == 0:
             return None
         query_width = metadata.decode_query_width
-        if query_width is None or query_width <= 0 or (self._swa_draft and query_width != self.attention_backend.draft_query_width):
+        if (
+            query_width is None
+            or query_width <= 0
+            or (self._swa_draft and query_width != self.attention_backend.draft_query_width)
+        ):
             return None
         sequence_count = q_seq_lens.numel()
         token_count = input_ids.numel()
@@ -2149,7 +2160,9 @@ class DecodeAclGraphRunner(AclGraphRunner):
             return None
         if block_table.dim() != 2 or block_table.shape[0] != sequence_count:
             return None
-        if not self._swa_draft and (slot_mapping is None or slot_mapping.dim() != 1 or slot_mapping.numel() != token_count):
+        if not self._swa_draft and (
+            slot_mapping is None or slot_mapping.dim() != 1 or slot_mapping.numel() != token_count
+        ):
             return None
         if kv_seq_lens.dtype != torch.int32 or kv_seq_lens.shape != (sequence_count,):
             return None
@@ -2190,7 +2203,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
 
     def _windowed_page_capacity(self) -> int | None:
         backend = self.attention_backend
-        if isinstance(backend, NpuPagedAttentionBackend) and not backend.is_mla and backend.sliding_window > 0:
+        if self._swa_draft or (isinstance(backend, NpuPagedAttentionBackend) and not backend.is_mla and backend.sliding_window > 0):
             page_size = self._logical_page_size
             return max(1, (self.max_model_len + page_size - 1) // page_size)
         return None

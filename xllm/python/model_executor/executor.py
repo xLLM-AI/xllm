@@ -447,7 +447,9 @@ class ModelExecutor:
                 enable_graph_mode_decode_no_padding=bool(config.get("enable_graph_mode_decode_no_padding", False)),
                 kv_capacity_mode=kv_capacity_mode,
                 fixed_dp_graph_layout=(
-                    dp_size > 1 and model_type == "deepseek_v41" and speculative_algorithm == "dspark"
+                    dp_size > 1
+                    and model_type == "deepseek_v41"
+                    and speculative_algorithm == "dspark"
                     and num_speculative_tokens > 0
                 ),
             )

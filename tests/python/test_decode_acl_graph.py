@@ -423,7 +423,13 @@ def test_fixed_draft_graph_uses_configured_width_without_reading_query_lengths(w
     backend = _FakeNonCausalAttentionBackend()
     backend.draft_query_width = width
     runner = DecodeAclGraphRunner(
-        nn.Identity(), backend, torch.device("cpu"), max_batch=2 * width, max_model_len=16, is_spec_draft=True, speculative_algorithm="dspark"
+        nn.Identity(),
+        backend,
+        torch.device("cpu"),
+        max_batch=2 * width,
+        max_model_len=16,
+        is_spec_draft=True,
+        speculative_algorithm="dspark",
     )
     table = torch.tensor([[2, 3], [5, 7]], dtype=torch.int32)
     metadata = _non_causal_metadata(table, width)
