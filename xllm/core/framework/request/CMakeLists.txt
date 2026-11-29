@@ -58,6 +58,7 @@ cc_library(
     :block_hasher
     :encoder_cache
     :kv_cache_block_types
+    :cache_restore
     :tokenizer
     :chat_template
     :multimodal

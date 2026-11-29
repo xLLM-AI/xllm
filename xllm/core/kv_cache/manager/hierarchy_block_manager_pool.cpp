@@ -32,6 +32,7 @@ limitations under the License.
 #include "core/kv_cache/block/concurrent_block_manager_impl.h"
 #include "core/kv_cache/block/linear_state_block_manager.h"
 #include "core/kv_cache/block/sliding_window_block_manager.h"
+#include "core/kv_cache/layout/cache_restore.h"
 #include "core/kv_cache/manager/composite_block_manager.h"
 
 namespace xllm {
@@ -121,7 +122,7 @@ struct PrefixMatch {
   size_t copy_units = 0;
 };
 
-size_t probe_reach(const ProbeResult& probe, bool sparse) {
+size_t probe_tokens(const ProbeResult& probe, bool sparse) {
   if (sparse) {
     size_t reach = 0;
     for (size_t i = 0; i < probe.blocks.size(); ++i) {
@@ -129,14 +130,12 @@ size_t probe_reach(const ProbeResult& probe, bool sparse) {
         reach = i + 1;
       }
     }
-    return reach;
+    return reach * probe.block_size;
   }
-  for (size_t i = 0; i < probe.blocks.size(); ++i) {
-    if (!probe.blocks[i].is_valid()) {
-      return i;
-    }
-  }
-  return probe.blocks.size();
+  return DenseCacheRestore(probe.block_size)
+      .contiguous_tokens(probe.blocks.size(), [&](size_t index) {
+        return probe.blocks[index].is_valid();
+      });
 }
 
 PrefixMatch trim_shared_probes(
@@ -150,7 +149,8 @@ PrefixMatch trim_shared_probes(
     return match;
   }
 
-  const size_t max_prefix_tokens = prompt_tokens == 0 ? 0 : prompt_tokens - 1;
+  const size_t max_prefix_tokens =
+      DenseCacheRestore::prefix_limit(prompt_tokens);
   const size_t restore_limit = std::min(target_tokens, max_prefix_tokens);
 
   if (combination == CompositeBlockManager::LeafCombination::FLAT_KV) {
@@ -159,17 +159,15 @@ PrefixMatch trim_shared_probes(
     CHECK(hbm_kv != nullptr && host_kv != nullptr);
     const size_t block_size = hbm_kv->block_size;
     CHECK_EQ(block_size, host_kv->block_size);
-    const size_t hbm_blocks = probe_reach(*hbm_kv, false);
-    const size_t host_blocks = probe_reach(*host_kv, false);
-    match.restore_tokens =
-        std::min(std::max(hbm_blocks, host_blocks) * block_size,
-                 restore_limit) /
-        block_size * block_size;
+    const DenseCacheRestore history(block_size);
+    const size_t hbm_tokens = probe_tokens(*hbm_kv, false);
+    const size_t host_tokens = probe_tokens(*host_kv, false);
+    match.restore_tokens = history.bounded_tokens(
+        std::max(hbm_tokens, host_tokens), restore_limit);
     const size_t restore_blocks = match.restore_tokens / block_size;
-    match.hbm_tokens = std::min(hbm_blocks, restore_blocks) * block_size;
-    match.host_tokens = std::min(host_blocks, restore_blocks) * block_size;
-    match.copy_units =
-        restore_blocks > hbm_blocks ? restore_blocks - hbm_blocks : 0;
+    match.hbm_tokens = std::min(hbm_tokens, match.restore_tokens);
+    match.host_tokens = std::min(host_tokens, match.restore_tokens);
+    match.copy_units = (match.restore_tokens - match.hbm_tokens) / block_size;
     trim_blocks_from_back(hbm_kv->blocks, restore_blocks);
     return match;
   }
@@ -200,18 +198,17 @@ PrefixMatch trim_shared_probes(
     return tokens;
   };
 
-  match.hbm_tokens = match_swa_window(
-      *hbm_swa,
-      std::min({probe_reach(*hbm_swa, true) * swa_block_size,
-                probe_reach(*hbm_c4, false) * hbm_c4->block_size,
-                probe_reach(*hbm_c128, false) * c128_block_size,
-                restore_limit}));
-  const size_t host_physical_tokens = match_swa_window(
-      *host_swa,
-      std::min({probe_reach(*host_swa, true) * swa_block_size,
-                probe_reach(*host_c4, false) * host_c4->block_size,
-                probe_reach(*host_c128, false) * c128_block_size,
-                prompt_tokens}));
+  match.hbm_tokens = match_swa_window(*hbm_swa,
+                                      std::min({probe_tokens(*hbm_swa, true),
+                                                probe_tokens(*hbm_c4, false),
+                                                probe_tokens(*hbm_c128, false),
+                                                restore_limit}));
+  const size_t host_physical_tokens =
+      match_swa_window(*host_swa,
+                       std::min({probe_tokens(*host_swa, true),
+                                 probe_tokens(*host_c4, false),
+                                 probe_tokens(*host_c128, false),
+                                 prompt_tokens}));
   match.host_tokens = host_physical_tokens <= restore_limit
                           ? host_physical_tokens
                           : match_swa_window(*host_swa, restore_limit);
@@ -1003,9 +1000,11 @@ HostCacheRestorePoint HierarchyBlockManagerPool::select_host_cache_restore(
                                  /*copy_units=*/0};
   }
 
-  size_t selected_copy_units = std::min(max_copy_units, full_copy_units);
+  const DenseCacheRestore history(copy_unit_tokens);
   size_t selected_tokens =
-      (hbm_cached_units + selected_copy_units) * copy_unit_tokens;
+      history.budgeted_tokens(restore_tokens, hbm_cached_units, max_copy_units);
+  size_t selected_copy_units =
+      selected_tokens / copy_unit_tokens - hbm_cached_units;
 
   if (composite->leaf_combination() ==
       CompositeBlockManager::LeafCombination::FLAT_KV_LINEAR) {
@@ -1013,14 +1012,13 @@ HostCacheRestorePoint HierarchyBlockManagerPool::select_host_cache_restore(
         composite->leaf_of(BlockType::LINEAR)->block_size();
     const Slice<Block> checkpoints =
         sequence->host_kv_state().blocks(BlockType::LINEAR);
-    size_t checkpoint_count =
-        std::min(selected_tokens / checkpoint_stride, checkpoints.size());
-    while (checkpoint_count > 0 &&
-           !checkpoints[checkpoint_count - 1].is_valid()) {
-      --checkpoint_count;
-    }
-    selected_tokens = std::max(hbm_cached_units * copy_unit_tokens,
-                               checkpoint_count * checkpoint_stride);
+    const RecurrentCacheRestore recurrent(checkpoint_stride, copy_unit_tokens);
+    selected_tokens =
+        std::max(hbm_cached_units * copy_unit_tokens,
+                 recurrent.select_tokens(
+                     selected_tokens, checkpoints.size(), [&](size_t index) {
+                       return checkpoints[index].is_valid();
+                     }));
     return HostCacheRestorePoint{
         /*restore_target_tokens=*/selected_tokens,
         /*copy_units=*/selected_tokens / copy_unit_tokens - hbm_cached_units};
