@@ -19,6 +19,7 @@ limitations under the License.
 #include <functional>
 #include <memory>
 #include <optional>
+#include <string>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -45,9 +46,15 @@ class ProfileManager {
 
  public:
   struct Options {
+    PROPERTY(std::string, model_id);
+
+    PROPERTY(std::string, model_impl);
+
     PROPERTY(bool, enable_graph) = false;
 
     PROPERTY(bool, disable_graph_warmup) = false;
+
+    PROPERTY(bool, enable_fia_decode) = false;
 
     PROPERTY(bool, enable_schedule_overlap) = false;
 
@@ -75,11 +82,15 @@ class ProfileManager {
 
     PROPERTY(int32_t, max_seqs_per_batch) = 1024;
 
+    PROPERTY(int32_t, max_concurrent_requests) = 200;
+
     PROPERTY(int32_t, max_global_ttft_ms) = std::numeric_limits<int32_t>::max();
 
     PROPERTY(int32_t, max_global_tpot_ms) = std::numeric_limits<int32_t>::max();
 
     PROPERTY(InstanceRole, instance_role) = InstanceRole::DEFAULT;
+
+    PROPERTY(bool, enable_disagg_pd) = false;
   };
 
   template <typename TargetEngine>

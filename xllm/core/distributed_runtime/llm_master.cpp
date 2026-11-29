@@ -41,6 +41,7 @@ limitations under the License.
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/parallel_config_validation.h"
 #include "core/framework/config/scheduler_config.h"
+#include "core/framework/config/service_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/model_loader/hf_model_args.h"
 #include "framework/chat_template/chat_template_factory.h"
@@ -274,13 +275,18 @@ LLMMaster::LLMMaster(const Options& options)
   task_type_ = options_.task_type();
 
   SchedulerOptions scheduler_options;
-  scheduler_options.enable_graph(options_.enable_graph())
+  scheduler_options.model_id(engine_options.model_id())
+      .model_impl(engine_options.model_impl())
+      .enable_graph(options_.enable_graph())
       .disable_graph_warmup(options_.disable_graph_warmup())
+      .enable_fia_decode(ExecutionConfig::get_instance().enable_fia_decode())
       .enable_prefix_cache(options_.enable_prefix_cache())
       .enable_in_batch_prefix_cache(
           KVCacheConfig::get_instance().enable_in_batch_prefix_cache())
       .max_tokens_per_batch(options_.max_tokens_per_batch())
       .max_seqs_per_batch(options_.max_seqs_per_batch())
+      .max_concurrent_requests(
+          ServiceConfig::get_instance().max_concurrent_requests())
       .request_queue_size(options_.request_queue_size())
       .max_tokens_per_chunk_for_prefill(
           options_.max_tokens_per_chunk_for_prefill())

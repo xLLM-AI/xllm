@@ -99,8 +99,12 @@ ContinuousSchedulerBase::ContinuousSchedulerBase(
                                          options_.enable_disagg_pd());
 
   ProfileManager::Options profile_manager_options;
-  profile_manager_options.enable_graph(options.enable_graph())
+  profile_manager_options.model_id(options.model_id())
+      .model_impl(options.model_impl())
+      .enable_graph(options.enable_graph())
       .disable_graph_warmup(options.disable_graph_warmup())
+      .enable_fia_decode(options.enable_fia_decode())
+      .enable_disagg_pd(options.enable_disagg_pd())
       .dp_size(options.dp_size())
       .enable_dp_fair_token_budget(options.enable_dp_fair_token_budget())
       .enable_chunked_prefill(options.enable_chunked_prefill())
@@ -113,6 +117,7 @@ ContinuousSchedulerBase::ContinuousSchedulerBase(
       .enable_profile_kv_blocks(options.enable_profile_kv_blocks())
       .max_tokens_per_batch(options.max_tokens_per_batch())
       .max_seqs_per_batch(options.max_seqs_per_batch())
+      .max_concurrent_requests(options.max_concurrent_requests())
       .max_global_tpot_ms(options.max_global_tpot_ms())
       .max_global_ttft_ms(options.max_global_ttft_ms())
       .instance_role(options.instance_role().value_or(InstanceRole::DEFAULT))

@@ -25,10 +25,12 @@ limitations under the License.
 
 #include "core/common/options.h"
 #include "core/distributed_runtime/engine.h"
+#include "core/framework/config/disagg_pd_config.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/scheduler_config.h"
+#include "core/framework/config/service_config.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/request/incremental_decoder.h"
 #include "core/framework/request/sequence.h"
@@ -86,17 +88,18 @@ class ScopedVmmConfigSnapshot final {
   bool elastic_;
 };
 
-class ScopedModelImplSnapshot final {
+template <typename T>
+class ScopedConfigValue final {
  public:
-  ScopedModelImplSnapshot()
-      : model_impl_(ModelConfig::get_instance().model_impl()) {}
-
-  ~ScopedModelImplSnapshot() {
-    ModelConfig::get_instance().model_impl(model_impl_);
+  ScopedConfigValue(T& value, T new_value) : value_(value), old_(value) {
+    value_ = std::move(new_value);
   }
 
+  ~ScopedConfigValue() { value_ = std::move(old_); }
+
  private:
-  std::string model_impl_;
+  T& value_;
+  T old_;
 };
 
 Sequence make_sequence(size_t index, const std::vector<int32_t>& tokens) {
@@ -231,6 +234,10 @@ class RecordingProfileEngine final : public Engine {
   }
 
   const ModelArgs& model_args() const override { return model_args_; }
+
+  void set_max_context_len(int32_t max_context_len) {
+    model_args_.max_position_embeddings(max_context_len);
+  }
 
   void reset_profile_markers() { all_requests_marked_ = true; }
 
@@ -1022,11 +1029,129 @@ TEST(GraphWarmupTest, DecodeLimitUsesInstanceOptionsAcrossDpGroups) {
 #endif
 }
 
+TEST(GraphWarmupTest, ConcurrencyLimitUsesInstanceOptions) {
+#if defined(USE_NPU) || defined(USE_CUDA) || defined(USE_MLU)
+  for (const int32_t dp_size : {1, 2}) {
+    for (const int32_t concurrent_limit : {0, 2}) {
+      SCOPED_TRACE(dp_size);
+      SCOPED_TRACE(concurrent_limit);
+      ScopedConfigValue<int32_t> global_concurrent_limit(
+          ServiceConfig::get_instance().max_concurrent_requests(),
+          concurrent_limit == 0 ? 1 : 4);
+      RecordingProfileEngine engine(/*overlap=*/false, dp_size);
+      const std::vector<size_t> blocks_before =
+          engine.kv_cache_manager()->num_used_blocks();
+      ProfileManager::Options options;
+      options.enable_graph(true)
+          .max_tokens_per_batch(8)
+          .max_seqs_per_batch(4)
+          .max_concurrent_requests(concurrent_limit)
+          .dp_size(dp_size)
+          .instance_role(InstanceRole::DECODE)
+          .decode_graph_warmup_config(make_decode_graph_warmup_config(
+              /*num_speculative_tokens=*/0,
+              /*enable_no_padding=*/false,
+              /*max_graph_batch_size=*/4));
+
+      ProfileManager manager(&engine, options);
+
+      const auto& batches = engine.observed_batches();
+      ASSERT_FALSE(batches.empty());
+      EXPECT_EQ(*std::max_element(batches.begin(), batches.end()),
+                concurrent_limit == 0 ? 4 : 2);
+      EXPECT_EQ(engine.kv_cache_manager()->num_used_blocks(), blocks_before);
+    }
+  }
+#else
+  GTEST_SKIP() << "Startup graph warmup requires a device execution platform.";
+#endif
+}
+
+TEST(GraphWarmupTest, FiaDecodeLengthUsesInstanceOptions) {
+#if defined(USE_NPU)
+  for (const bool fia_enabled : {false, true}) {
+    SCOPED_TRACE(fia_enabled);
+    ScopedConfigValue<bool> global_fia_decode(
+        ExecutionConfig::get_instance().enable_fia_decode(), !fia_enabled);
+    RecordingProfileEngine engine;
+    engine.set_max_context_len(64);
+    const std::vector<size_t> blocks_before =
+        engine.kv_cache_manager()->num_used_blocks();
+    ProfileManager::Options options;
+    options.enable_graph(true)
+        .enable_fia_decode(fia_enabled)
+        .max_tokens_per_batch(64)
+        .max_seqs_per_batch(2)
+        .instance_role(InstanceRole::DECODE);
+
+    ProfileManager manager(&engine, options);
+
+    const auto& lengths = engine.observed_token_lengths();
+    ASSERT_FALSE(lengths.empty());
+    EXPECT_EQ(lengths,
+              std::vector<size_t>(lengths.size(), fia_enabled ? 64 : 16));
+    EXPECT_EQ(engine.kv_cache_manager()->num_used_blocks(), blocks_before);
+  }
+#else
+  GTEST_SKIP() << "FIA decode applies only on NPU.";
+#endif
+}
+
+TEST(GraphWarmupTest, DisaggProfilingUsesInstanceOptions) {
+  for (const bool disagg_enabled : {false, true}) {
+    SCOPED_TRACE(disagg_enabled);
+    ScopedConfigValue<bool> global_disagg_pd(
+        DisaggPDConfig::get_instance().enable_disagg_pd(), !disagg_enabled);
+    RecordingProfileEngine engine;
+    const std::vector<size_t> blocks_before =
+        engine.kv_cache_manager()->num_used_blocks();
+    ProfileManager::Options options;
+    options.enable_profile_step_time(true)
+        .enable_profile_kv_blocks(false)
+        .profile_max_prompt_length(16)
+        .max_seqs_per_batch(2)
+        .enable_disagg_pd(disagg_enabled)
+        .instance_role(InstanceRole::DECODE);
+
+    ProfileManager manager(&engine, options);
+
+    const auto& batches = engine.observed_batches();
+    ASSERT_FALSE(batches.empty());
+    EXPECT_EQ(std::find(batches.begin(), batches.end(), 2) != batches.end(),
+              !disagg_enabled);
+    EXPECT_EQ(engine.kv_cache_manager()->num_used_blocks(), blocks_before);
+  }
+}
+
+TEST(GraphWarmupTest, NativeNoPaddingIgnoresGlobalPythonImplementation) {
+#if defined(USE_NPU)
+  ScopedConfigValue<std::string> global_model_impl(
+      ModelConfig::get_instance().model_impl(), "python");
+  RecordingProfileEngine engine;
+  ProfileManager::Options options;
+  options.model_impl("native")
+      .enable_graph(true)
+      .max_tokens_per_batch(8)
+      .max_seqs_per_batch(4)
+      .instance_role(InstanceRole::DECODE)
+      .decode_graph_warmup_config(make_decode_graph_warmup_config(
+          /*num_speculative_tokens=*/0,
+          /*enable_no_padding=*/true,
+          /*max_graph_batch_size=*/4));
+
+  ProfileManager manager(&engine, options);
+
+  EXPECT_EQ(engine.observed_batches(), (std::vector<int32_t>{4, 2, 1}));
+#else
+  GTEST_SKIP() << "Ordinary Python ACL graph warmup requires NPU.";
+#endif
+}
+
 TEST(GraphWarmupTest, PythonNoPaddingWarmsEverySequenceCount) {
 #if defined(USE_NPU)
   ScopedDecodeGraphConfigSnapshot execution_snapshot;
-  ScopedModelImplSnapshot model_snapshot;
-  ModelConfig::get_instance().model_impl("python");
+  ScopedConfigValue<std::string> global_model_impl(
+      ModelConfig::get_instance().model_impl(), "native");
   ExecutionConfig::get_instance()
       .enable_graph(true)
       .disable_graph_warmup(false)
@@ -1041,7 +1166,8 @@ TEST(GraphWarmupTest, PythonNoPaddingWarmsEverySequenceCount) {
         const std::vector<size_t> used_before =
             engine.kv_cache_manager()->num_used_blocks();
         ProfileManager::Options options;
-        options.enable_graph(true)
+        options.model_impl(num_speculative_tokens == 0 ? "python" : "py")
+            .enable_graph(true)
             .max_tokens_per_batch(20)
             .max_seqs_per_batch(4)
             .dp_size(1)
