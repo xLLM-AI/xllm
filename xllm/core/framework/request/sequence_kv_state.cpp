@@ -20,6 +20,7 @@ limitations under the License.
 
 #include "core/kv_cache/block/block.h"
 #include "core/kv_cache/block/block_manager.h"
+#include "core/kv_cache/layout/cache_restore.h"
 
 namespace xllm {
 
@@ -358,8 +359,8 @@ void KVCacheState::add_shared_blocks(BlockType type,
   if (num_shared_tokens == current_total_num_tokens) {
     size_t block_size = bs[0].size();
     CHECK_GT(block_size, 0);
-    num_shared_tokens =
-        ((current_total_num_tokens - 1) / block_size) * block_size;
+    num_shared_tokens = DenseCacheRestore(block_size)
+                            .prefix_tokens(bs.size(), current_total_num_tokens);
     if (shared > 0) {
       shared--;
       Block& released = bs.back();

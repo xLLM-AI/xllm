@@ -3037,6 +3037,11 @@ TEST_F(HierarchyBlockManagerPoolTest,
   EXPECT_TRUE(host_linear_blocks[2].is_valid());
   const int32_t host_state_id = host_linear_blocks[2].id();
   ASSERT_EQ(sequence.kv_state().kv_cache_tokens_num(), 128u);
+  const HostCacheRestorePoint limited =
+      pool.select_host_cache_restore(&sequence, /*max_copy_units=*/15);
+  EXPECT_EQ(limited.restore_target_tokens, 128u);
+  EXPECT_EQ(limited.copy_units, 0u);
+  EXPECT_EQ(sequence.get_linear_state_slot_id(), old_state_id);
   const HostCacheRestorePoint selected =
       pool.select_host_cache_restore(&sequence, /*max_copy_units=*/16);
   ASSERT_EQ(selected.restore_target_tokens, 384u);
@@ -3078,6 +3083,15 @@ TEST_F(HierarchyBlockManagerPoolTest,
       pool.select_host_cache_restore(&sequence, /*max_copy_units=*/1);
   EXPECT_EQ(selected.restore_target_tokens, 0u);
   EXPECT_EQ(selected.copy_units, 0u);
+
+  const HostCacheRestorePoint below_checkpoint =
+      pool.select_host_cache_restore(&sequence, /*max_copy_units=*/23);
+  EXPECT_EQ(below_checkpoint.restore_target_tokens, 0u);
+  EXPECT_EQ(below_checkpoint.copy_units, 0u);
+  const HostCacheRestorePoint at_checkpoint =
+      pool.select_host_cache_restore(&sequence, /*max_copy_units=*/24);
+  EXPECT_EQ(at_checkpoint.restore_target_tokens, 384u);
+  EXPECT_EQ(at_checkpoint.copy_units, 24u);
 
   pool.deallocate(&sequence);
 }

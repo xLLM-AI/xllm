@@ -43,6 +43,7 @@ cc_library(
     :block
     :paged_cache_partition
     :recurrent_cache_partition
+    :cache_restore
     :kv_cache_block
     :kv_transfer_completion
     :kv_cache_memory_interfaces

@@ -31,6 +31,7 @@ limitations under the License.
 #include "core/kv_cache/block/concurrent_block_manager_impl.h"
 #include "core/kv_cache/block/linear_state_block_manager.h"
 #include "core/kv_cache/block/sliding_window_block_manager.h"
+#include "core/kv_cache/layout/cache_restore.h"
 #include "core/kv_cache/layout/static_kv_layout.h"
 
 namespace xllm {
@@ -173,19 +174,15 @@ TrimOutcome trim_flat_kv_linear(std::vector<ProbeResult> probes,
   size_t safe_count = 0;
   size_t source_index = 0;
   if (linear.has_value() && kv_block_size > 0 && linear->block_size > 0) {
-    const size_t max_hit_tokens =
-        std::min(kv.blocks.size() * kv_block_size,
-                 prompt_tokens == 0 ? 0 : prompt_tokens - 1);
-    const size_t checkpoint_count =
-        std::min(linear->blocks.size(), max_hit_tokens / linear->block_size);
-    for (size_t index = checkpoint_count; index > 0; --index) {
-      const size_t checkpoint_tokens = index * linear->block_size;
-      if (checkpoint_tokens % kv_block_size == 0 &&
-          linear->blocks[index - 1].is_valid()) {
-        safe_count = checkpoint_tokens / kv_block_size;
-        source_index = index - 1;
-        break;
-      }
+    const DenseCacheRestore history(kv_block_size);
+    const RecurrentCacheRestore recurrent(linear->block_size, kv_block_size);
+    const size_t restored_tokens = recurrent.select_tokens(
+        history.prefix_tokens(kv.blocks.size(), prompt_tokens),
+        linear->blocks.size(),
+        [&](size_t index) { return linear->blocks[index].is_valid(); });
+    safe_count = restored_tokens / kv_block_size;
+    if (restored_tokens > 0) {
+      source_index = restored_tokens / linear->block_size - 1;
     }
   }
 
@@ -241,7 +238,8 @@ TrimOutcome trim_swa_compressed(std::vector<ProbeResult> probes,
 
   // A forward pass must retain at least one C128 unit; clamp an exact prompt
   // hit before validating SWA, whose preceding window may already be evicted.
-  const size_t max_prefix_tokens = prompt_tokens == 0 ? 0 : prompt_tokens - 1;
+  const size_t max_prefix_tokens =
+      DenseCacheRestore::prefix_limit(prompt_tokens);
   safe_hit_tokens =
       (std::min(safe_hit_tokens, max_prefix_tokens) / c128_block_size) *
       c128_block_size;

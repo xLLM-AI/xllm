@@ -2,6 +2,17 @@ include(cc_test)
 
 cc_test(
   NAME
+    cache_restore_test
+  CPU_ONLY
+  SRCS
+    cache_restore_test.cpp
+  DEPS
+    :cache_restore
+    GTest::gtest_main
+)
+
+cc_test(
+  NAME
     recurrent_state_growth_plan_test
   CPU_ONLY
   SRCS

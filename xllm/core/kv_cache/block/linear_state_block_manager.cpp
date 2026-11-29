@@ -22,6 +22,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/framework/request/sequence.h"
+#include "core/kv_cache/layout/cache_restore.h"
 #include "core/kv_cache/layout/recurrent_state_growth_plan.h"
 
 namespace xllm {
@@ -186,13 +187,14 @@ bool HostLinearStateBlockManager::allocate_for_prefetch(Sequence* seq,
   std::vector<Block> blocks(target_blocks);
   Block source;
   if (source_in_target) {
-    for (size_t index = std::min(cached_blocks, old_blocks.size()); index > 0;
-         --index) {
-      Block& candidate = old_blocks[index - 1];
-      if (candidate.is_valid()) {
-        source = std::move(candidate);
-        break;
-      }
+    const size_t source_tokens =
+        RecurrentCacheRestore(block_size())
+            .select_tokens(
+                cached_blocks * block_size(),
+                old_blocks.size(),
+                [&](size_t index) { return old_blocks[index].is_valid(); });
+    if (source_tokens > 0) {
+      source = std::move(old_blocks[source_tokens / block_size() - 1]);
     }
   }
   std::vector<Block> dropped;
@@ -246,23 +248,21 @@ void HostLinearStateBlockManager::trim_prefetch_blocks(Sequence& seq,
   host_state.bind_partition(
       partition_id(), legacy_cache_retention(block_type()), block_type());
   std::vector<Block> blocks = host_state.take_blocks(partition_id());
-  const size_t keep = std::min(max_hit_tokens / block_size(), blocks.size());
 
   // A Linear checkpoint vector is a logical index space. Keep only the
   // deepest valid checkpoint in the accepted gate range; all other physical
   // aliases, including valid blocks after the range, are temporary Store
   // state and must be released by this leaf.
-  size_t source_index = keep;
-  for (size_t index = keep; index > 0; --index) {
-    if (blocks[index - 1].is_valid()) {
-      source_index = index - 1;
-      break;
-    }
-  }
+  const size_t source_tokens =
+      RecurrentCacheRestore(block_size())
+          .select_tokens(max_hit_tokens, blocks.size(), [&](size_t index) {
+            return blocks[index].is_valid();
+          });
+  const size_t source_count = source_tokens / block_size();
 
   Block source;
-  if (source_index < keep) {
-    source = std::move(blocks[source_index]);
+  if (source_count > 0) {
+    source = std::move(blocks[source_count - 1]);
   }
   deallocate(blocks);
   blocks.clear();
@@ -270,7 +270,8 @@ void HostLinearStateBlockManager::trim_prefetch_blocks(Sequence& seq,
     host_state.erase_blocks(partition_id());
     return;
   }
-  blocks.resize(source_index + 1);
+  const size_t source_index = source_count - 1;
+  blocks.resize(source_count);
   blocks[source_index] = std::move(source);
 
   // Host restore selection addresses checkpoints by their absolute index.
