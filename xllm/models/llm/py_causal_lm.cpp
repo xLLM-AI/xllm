@@ -41,7 +41,6 @@ limitations under the License.
 
 #if defined(USE_NPU)
 #include "core/framework/parallel_state/mega_moe_comm_resource.h"
-#include "platform/npu/npu_layer_synchronizer.h"
 #endif
 
 namespace py = pybind11;
@@ -325,18 +324,8 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
 }
 
 PyCausalLM::~PyCausalLM() {
-  clear_python_object(context_kv_graph_runner_);
-  clear_python_object(python_kv_caches_);
   clear_python_object(py_model_);
   clear_python_object(config_dict_);
-}
-
-const py::object& PyCausalLM::get_or_build_python_kv_caches(
-    std::vector<KVCache>& kv_caches) {
-  if (!python_kv_caches_) {
-    python_kv_caches_ = build_python_kv_caches(kv_caches);
-  }
-  return python_kv_caches_;
 }
 
 py::dict PyCausalLM::build_config_dict(const ModelContext& context) const {
@@ -370,25 +359,17 @@ py::dict PyCausalLM::build_config_dict(const ModelContext& context) const {
   // a derived member function, so pass it explicitly for the Python executor.
   d["cp_rank"] = cp_rank_;
   d["layerwise_split_rank"] = layerwise_split_rank_;
-  d["enable_dsa_multi_stream"] =
-      ExecutionConfig::get_instance().enable_dsa_multi_stream();
+  const ExecutionConfig& execution_config = ExecutionConfig::get_instance();
+  d["enable_dsa_multi_stream"] = execution_config.enable_dsa_multi_stream();
   const bool enable_attn_dp_weight_sharding =
-      ExecutionConfig::get_instance().enable_attn_dp_weight_sharding();
+      execution_config.enable_attn_dp_weight_sharding();
   CHECK(!enable_attn_dp_weight_sharding ||
         model_args_.model_type() == "glm_moe_dsa" ||
         model_args_.model_type() == "glm_moe_dsa_mtp")
       << "--enable_attn_dp_weight_sharding only supports Python GLM MLA models";
   d["enable_attn_dp_weight_sharding"] = enable_attn_dp_weight_sharding;
-  const bool requires_eager_execution =
-      model_args_.model_type() == "DFlashDraftModel" ||
-      model_args_.model_type() == "DFlash2DraftModel";
-  d["enable_graph"] = requires_eager_execution
-                          ? false
-                          : ExecutionConfig::get_instance().enable_graph();
-  d["python_graph_backend"] =
-      requires_eager_execution
-          ? std::string("off")
-          : ExecutionConfig::get_instance().python_graph_backend();
+  d["enable_graph"] = execution_config.enable_graph();
+  d["python_graph_backend"] = execution_config.python_graph_backend();
 #if defined(USE_NPU)
   const auto& flash_comm1_options = context.get_flash_comm1_options();
   d["enable_flashcomm1"] = flash_comm1_options.enable_flashcomm1;
@@ -480,40 +461,6 @@ torch::Tensor PyCausalLM::logits(const torch::Tensor& hidden_states,
   }
   out_hidden = hidden_states;
   return logits(hidden_states, seleted_idxes);
-}
-
-ModelOutput PyCausalLM::write_context_kv(
-    const torch::Tensor& target_hidden,
-    const torch::Tensor& positions,
-    const torch::Tensor& device_cache_slots,
-    std::vector<KVCache>& kv_caches,
-    const ModelParamsView& input_params) {
-  torch::NoGradGuard no_grad;
-  py::gil_scoped_acquire gil;
-  py::object layer_synchronizer = py::none();
-#if defined(USE_NPU)
-  if (input_params.parallel.layer_synchronizer != nullptr) {
-    layer_synchronizer = py::cast(input_params.parallel.layer_synchronizer);
-  }
-#endif
-  const py::object& python_kv_caches = get_or_build_python_kv_caches(kv_caches);
-  set_active_instance(this);
-  if (context_kv_graph_runner_ && !context_kv_graph_runner_.is_none() &&
-      input_params.meta.batch_forward_type.is_decode() &&
-      layer_synchronizer.is_none()) {
-    py::object output = context_kv_graph_runner_.attr("execute")(
-        target_hidden, positions, device_cache_slots);
-    return ModelOutput(output.cast<torch::Tensor>());
-  }
-  py::object output = py_model_.attr("write_context_kv")(target_hidden,
-                                                         positions,
-                                                         device_cache_slots,
-                                                         python_kv_caches,
-                                                         layer_synchronizer);
-  if (output.is_none()) {
-    return ModelOutput();
-  }
-  return ModelOutput(output.cast<torch::Tensor>());
 }
 
 DFlash2CandidateOutput PyCausalLM::dflash2_candidates(

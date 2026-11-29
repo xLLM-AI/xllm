@@ -212,7 +212,7 @@ def test_empty_dp_shard_normalized_entry_fills_and_keeps_table_zero() -> None:
 
     entry = runner._allocate_entry(4, input_ids, metadata)
     with patch("xllm.python.model_executor.runners.decode_acl_graph.kernels.update_decode_graph_metadata", create=True):
-        runner._fill_entry(entry, input_ids, positions, metadata, batch_size=1, input_embedding=None)
+        runner._fill_entry(entry, input_ids, positions, metadata, input_embedding=None)
 
     for table in entry.static_metadata.multi_block_tables:
         assert torch.all(table == 0)
@@ -244,7 +244,7 @@ def test_busy_dsa_rank_fills_graph_without_flat_scheduler_slots() -> None:
     positions = torch.zeros_like(input_ids)
     entry = runner._allocate_entry(4, input_ids, metadata)
     with patch("xllm.python.model_executor.runners.decode_acl_graph.kernels.update_decode_graph_metadata", create=True):
-        runner._fill_entry(entry, input_ids, positions, metadata, batch_size=1, input_embedding=None)
+        runner._fill_entry(entry, input_ids, positions, metadata, input_embedding=None)
     assert entry.static_metadata.new_cache_slots_host_values == []
     zero_row = [0] * 5
     expected = [[3, 0, 0, 0, 0], zero_row, zero_row, zero_row]
