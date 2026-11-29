@@ -183,6 +183,8 @@ KVCacheEstimateOptions make_kv_cache_estimate_options(
   estimate_options.indexer_cache_dtype = options.indexer_cache_dtype();
   estimate_options.cache_size_in_bytes = cache_size_in_bytes;
   estimate_options.block_size = options.block_size();
+  estimate_options.kv_split_size =
+      context.get_parallel_args().kv_split_size_effective();
   estimate_options.world_size = dp_local_tp_size;
   estimate_options.n_local_kv_heads =
       std::max<int64_t>(n_kv_heads / dp_local_tp_size, 1);
@@ -333,13 +335,16 @@ bool DraftModelSpecWorkerImpl<TargetInput>::init_model(
 template <typename TargetInput>
 KVCacheShape DraftModelSpecWorkerImpl<TargetInput>::draft_kv_cache_shape(
     const KVCacheShape& target_kv_cache_shape) const {
+  const ParallelArgs& draft_parallel_args =
+      draft_impl_->context_.get_parallel_args();
   const int64_t draft_world_size =
       target_kv_cache_shape.has_grouped_cache_layout()
           ? -1
-          : get_dp_local_tp_size(draft_impl_->context_.get_parallel_args());
+          : get_dp_local_tp_size(draft_parallel_args);
   KVCacheCapacity draft_capacity;
-  draft_capacity.enable_indexer_cache_quant(
-      draft_impl_->options().indexer_cache_dtype() == "int8");
+  draft_capacity.kv_split_size(draft_parallel_args.kv_split_size_effective())
+      .enable_indexer_cache_quant(
+          draft_impl_->options().indexer_cache_dtype() == "int8");
   return build_speculative_draft_kv_cache_shape(
       target_kv_cache_shape,
       draft_capacity,

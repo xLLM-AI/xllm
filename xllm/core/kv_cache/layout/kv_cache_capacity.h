@@ -34,6 +34,9 @@ class KVCacheCapacity final {
   PROPERTY(uint32_t, shared_linear_state_slots) = 1;
   PROPERTY(int64_t, cache_size_in_bytes) = 0;
   PROPERTY(int64_t, block_size) = 0;
+  // Logical blocks cover block_size * kv_split_size tokens. Resolved from the
+  // instance topology before estimating capacity or constructing tensor shapes.
+  PROPERTY(int32_t, kv_split_size) = 1;
   PROPERTY(int64_t, slot_size) = 0;
 
   PROPERTY(KPoolCacheLayout, kpool_layout) = default_kpool_layout();

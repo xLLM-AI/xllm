@@ -30,7 +30,6 @@ limitations under the License.
 #include "core/common/prefill_policy.h"
 #include "core/common/types.h"
 #include "core/framework/config/kv_cache_config.h"
-#include "core/framework/config/parallel_config.h"
 #include "core/framework/config/service_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/model/model_type.h"
@@ -1011,6 +1010,8 @@ KVCacheCapacity KVCacheEstimator::estimate(
   estimate_options.cache_size_in_bytes =
       estimate_memory_budget(options, context);
   estimate_options.block_size = options.block_size();
+  estimate_options.kv_split_size =
+      options.kv_split_size() > 0 ? options.kv_split_size() : options.cp_size();
   estimate_options.world_size = context.world_size;
   estimate_options.max_seqs_per_batch =
       static_cast<int64_t>(options.max_seqs_per_batch());
@@ -1072,6 +1073,7 @@ KVCacheCapacity KVCacheEstimator::estimate(
 KVCacheCapacity estimate_kv_cache_capacity(
     const ModelArgs& model_args,
     const KVCacheEstimateOptions& options) {
+  CHECK_GT(options.kv_split_size, 0) << "Effective KV split must be positive";
   KVCacheCapacity kv_cache_cap;
   kv_cache_cap
       .cache_size_in_bytes(
@@ -1121,10 +1123,9 @@ KVCacheCapacity estimate_kv_cache_capacity(
       CHECK_GT(model_args.index_kpool(), 0)
           << "KPool requires index_kpool > 0.";
     }
-    const int64_t split_factor =
-        Platform::supports_dsa_indexer_cache_sharding()
-            ? ParallelConfig::get_instance().kv_split_size_effective()
-            : 1;
+    const int64_t split_factor = Platform::supports_dsa_indexer_cache_sharding()
+                                     ? options.kv_split_size
+                                     : 1;
     if (enable_indexer_cache_quantization) {
       // int8 index cache: one byte per element plus a per-token fp32 scale.
       index_cache_slot_size =
@@ -1162,7 +1163,8 @@ KVCacheCapacity estimate_kv_cache_capacity(
       .scale_slot_size(scale_slot_size(model_args, options))
       .linear_slot_size(linear_slot_size(model_args, options, dtype_size))
       .n_layers(model_args.n_layers())
-      .block_size(options.block_size);
+      .block_size(options.block_size)
+      .kv_split_size(options.kv_split_size);
   const int64_t num_speculative_tokens =
       enable_hybrid_spec_verify(model_args, options)
           ? options.num_speculative_tokens
