@@ -276,6 +276,9 @@ LLMMaster::LLMMaster(const Options& options)
   SchedulerOptions scheduler_options;
   scheduler_options.enable_graph(options_.enable_graph())
       .disable_graph_warmup(options_.disable_graph_warmup())
+      .enable_prefix_cache(options_.enable_prefix_cache())
+      .enable_in_batch_prefix_cache(
+          KVCacheConfig::get_instance().enable_in_batch_prefix_cache())
       .max_tokens_per_batch(options_.max_tokens_per_batch())
       .max_seqs_per_batch(options_.max_seqs_per_batch())
       .request_queue_size(options_.request_queue_size())
