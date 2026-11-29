@@ -98,23 +98,6 @@ void trim_blocks_from_back(std::vector<Block>& blocks, size_t keep) {
   Block::release(std::move(dropped));
 }
 
-bool has_valid_swa_window(size_t tokens,
-                          size_t block_size,
-                          size_t blocks_per_window,
-                          const Slice<Block>& blocks) {
-  size_t index = tokens / block_size;
-  if (index < blocks_per_window) {
-    return false;
-  }
-  for (size_t i = 0; i < blocks_per_window; ++i) {
-    --index;
-    if (index >= blocks.size() || !blocks[index].is_valid()) {
-      return false;
-    }
-  }
-  return true;
-}
-
 struct PrefixMatch {
   size_t restore_tokens = 0;
   size_t hbm_tokens = 0;
@@ -122,16 +105,7 @@ struct PrefixMatch {
   size_t copy_units = 0;
 };
 
-size_t probe_tokens(const ProbeResult& probe, bool sparse) {
-  if (sparse) {
-    size_t reach = 0;
-    for (size_t i = 0; i < probe.blocks.size(); ++i) {
-      if (probe.blocks[i].is_valid()) {
-        reach = i + 1;
-      }
-    }
-    return reach * probe.block_size;
-  }
+size_t dense_probe_tokens(const ProbeResult& probe) {
   return DenseCacheRestore(probe.block_size)
       .contiguous_tokens(probe.blocks.size(), [&](size_t index) {
         return probe.blocks[index].is_valid();
@@ -160,8 +134,8 @@ PrefixMatch trim_shared_probes(
     const size_t block_size = hbm_kv->block_size;
     CHECK_EQ(block_size, host_kv->block_size);
     const DenseCacheRestore history(block_size);
-    const size_t hbm_tokens = probe_tokens(*hbm_kv, false);
-    const size_t host_tokens = probe_tokens(*host_kv, false);
+    const size_t hbm_tokens = dense_probe_tokens(*hbm_kv);
+    const size_t host_tokens = dense_probe_tokens(*host_kv);
     match.restore_tokens = history.bounded_tokens(
         std::max(hbm_tokens, host_tokens), restore_limit);
     const size_t restore_blocks = match.restore_tokens / block_size;
@@ -188,26 +162,23 @@ PrefixMatch trim_shared_probes(
   const size_t blocks_per_window =
       static_cast<size_t>(hbm_swa->leaf->options().swa_blocks_per_seq());
 
-  auto match_swa_window = [&](const ProbeResult& swa, size_t tokens) {
-    tokens = tokens / c128_block_size * c128_block_size;
-    while (tokens > 0 &&
-           !has_valid_swa_window(
-               tokens, swa_block_size, blocks_per_window, swa.blocks)) {
-      tokens -= c128_block_size;
-    }
-    return tokens;
+  const GroupedCacheRestore restore(
+      c128_block_size, swa_block_size, blocks_per_window);
+  auto match_swa_window = [&](const ProbeResult& swa, size_t token_limit) {
+    return restore.select_tokens(
+        token_limit, swa.blocks.size(), [&](size_t index) {
+          return swa.blocks[index].is_valid();
+        });
   };
 
   match.hbm_tokens = match_swa_window(*hbm_swa,
-                                      std::min({probe_tokens(*hbm_swa, true),
-                                                probe_tokens(*hbm_c4, false),
-                                                probe_tokens(*hbm_c128, false),
+                                      std::min({dense_probe_tokens(*hbm_c4),
+                                                dense_probe_tokens(*hbm_c128),
                                                 restore_limit}));
   const size_t host_physical_tokens =
       match_swa_window(*host_swa,
-                       std::min({probe_tokens(*host_swa, true),
-                                 probe_tokens(*host_c4, false),
-                                 probe_tokens(*host_c128, false),
+                       std::min({dense_probe_tokens(*host_c4),
+                                 dense_probe_tokens(*host_c128),
                                  prompt_tokens}));
   match.host_tokens = host_physical_tokens <= restore_limit
                           ? host_physical_tokens
@@ -1034,16 +1005,16 @@ HostCacheRestorePoint HierarchyBlockManagerPool::select_host_cache_restore(
   const size_t swa_block_size = swa_leaf->second.leaf->block_size();
   const size_t blocks_per_window = static_cast<size_t>(
       swa_leaf->second.leaf->options().swa_blocks_per_seq());
-  CHECK_GT(blocks_per_window, 0u);
-
   const Slice<Block> host_swa =
       sequence->host_kv_state().blocks(BlockType::SWA);
-  while (selected_copy_units > 0 &&
-         !has_valid_swa_window(
-             selected_tokens, swa_block_size, blocks_per_window, host_swa)) {
-    --selected_copy_units;
-    selected_tokens -= copy_unit_tokens;
-  }
+  selected_tokens =
+      GroupedCacheRestore(copy_unit_tokens, swa_block_size, blocks_per_window)
+          .select_tokens(
+              selected_tokens,
+              host_swa.size(),
+              [&](size_t index) { return host_swa[index].is_valid(); },
+              /*resident_tokens=*/hbm_cached_units * copy_unit_tokens);
+  selected_copy_units = selected_tokens / copy_unit_tokens - hbm_cached_units;
 
   return HostCacheRestorePoint{/*restore_target_tokens=*/selected_tokens,
                                /*copy_units=*/selected_copy_units};

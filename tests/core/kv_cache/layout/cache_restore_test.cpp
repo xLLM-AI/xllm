@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <limits>
@@ -146,6 +147,145 @@ TEST(RecurrentCacheRestoreTest,
                               /*logical_checkpoints=*/2,
                               available),
       8u);
+}
+
+TEST(GroupedCacheRestoreTest, SparseWindowDoesNotRequireEarlierSlots) {
+  const GroupedCacheRestore restore(/*token_stride=*/8,
+                                    /*window_stride=*/2,
+                                    /*blocks_per_window=*/2);
+  const std::array<bool, 12> available = {false,
+                                          false,
+                                          true,
+                                          true,
+                                          false,
+                                          false,
+                                          true,
+                                          false,
+                                          false,
+                                          false,
+                                          true,
+                                          true};
+  const auto has_block = [&](size_t index) { return available[index]; };
+  EXPECT_EQ(
+      restore.select_tokens(/*token_limit=*/24, available.size(), has_block),
+      24u);
+  EXPECT_EQ(
+      restore.select_tokens(/*token_limit=*/23, available.size(), has_block),
+      8u);
+}
+
+TEST(GroupedCacheRestoreTest, RejectsAWindowWithAnInteriorHole) {
+  const GroupedCacheRestore restore(/*token_stride=*/8,
+                                    /*window_stride=*/2,
+                                    /*blocks_per_window=*/3);
+  const std::array<bool, 8> available = {
+      false, true, true, true, false, true, false, true};
+  EXPECT_EQ(
+      restore.select_tokens(/*token_limit=*/16,
+                            available.size(),
+                            [&](size_t index) { return available[index]; }),
+      8u);
+}
+
+TEST(GroupedCacheRestoreTest, RequiresAFullWindowEvenAtTheFirstRestoreUnit) {
+  const GroupedCacheRestore restore(/*token_stride=*/4,
+                                    /*window_stride=*/2,
+                                    /*blocks_per_window=*/3);
+  const std::array<bool, 4> available = {false, true, true, true};
+  const auto has_block = [&](size_t index) { return available[index]; };
+  EXPECT_EQ(
+      restore.select_tokens(/*token_limit=*/4, available.size(), has_block),
+      0u);
+  EXPECT_EQ(
+      restore.select_tokens(/*token_limit=*/8, available.size(), has_block),
+      8u);
+}
+
+TEST(GroupedCacheRestoreTest, PromptLimitAppliesBeforeWindowSelection) {
+  const GroupedCacheRestore restore(/*token_stride=*/8,
+                                    /*window_stride=*/2,
+                                    /*blocks_per_window=*/2);
+  const std::array<bool, 8> available = {
+      false, false, false, false, false, false, true, true};
+  const auto has_block = [&](size_t index) { return available[index]; };
+  EXPECT_EQ(restore.select_tokens(
+                DenseCacheRestore::prefix_limit(/*prompt_tokens=*/16),
+                available.size(),
+                has_block),
+            0u);
+  EXPECT_EQ(restore.select_tokens(
+                DenseCacheRestore::prefix_limit(/*prompt_tokens=*/17),
+                available.size(),
+                has_block),
+            16u);
+}
+
+TEST(GroupedCacheRestoreTest, WindowExtentBoundsTheRestoreTarget) {
+  const GroupedCacheRestore restore(/*token_stride=*/8,
+                                    /*window_stride=*/2,
+                                    /*blocks_per_window=*/2);
+  EXPECT_EQ(restore.select_tokens(/*token_limit=*/64,
+                                  /*logical_window_blocks=*/10,
+                                  [](size_t) { return true; }),
+            16u);
+  EXPECT_EQ(restore.select_tokens(/*token_limit=*/64,
+                                  /*logical_window_blocks=*/0,
+                                  [](size_t) { return true; }),
+            0u);
+}
+
+TEST(GroupedCacheRestoreTest, CopyBudgetPreservesTheResidentPrefix) {
+  const DenseCacheRestore history(/*token_stride=*/8);
+  const GroupedCacheRestore restore(/*token_stride=*/8,
+                                    /*window_stride=*/2,
+                                    /*blocks_per_window=*/2);
+  const std::array<bool, 12> available = {false,
+                                          false,
+                                          false,
+                                          false,
+                                          false,
+                                          false,
+                                          false,
+                                          false,
+                                          false,
+                                          false,
+                                          true,
+                                          true};
+  const auto has_block = [&](size_t index) { return available[index]; };
+  EXPECT_EQ(
+      restore.select_tokens(history.budgeted_tokens(/*matched_tokens=*/24,
+                                                    /*resident_blocks=*/1,
+                                                    /*max_copy_blocks=*/1),
+                            available.size(),
+                            has_block,
+                            /*resident_tokens=*/8),
+      8u);
+  EXPECT_EQ(restore.select_tokens(/*token_limit=*/8,
+                                  available.size(),
+                                  has_block,
+                                  /*resident_tokens=*/8),
+            8u);
+  EXPECT_EQ(restore.select_tokens(/*token_limit=*/24,
+                                  available.size(),
+                                  has_block,
+                                  /*resident_tokens=*/8),
+            24u);
+}
+
+TEST(GroupedCacheRestoreTest, EveryDensePartitionBoundsTheCommonRestoreUnit) {
+  const GroupedCacheRestore restore(/*token_stride=*/8,
+                                    /*window_stride=*/2,
+                                    /*blocks_per_window=*/2);
+  const size_t fine_history_tokens = 20;
+  const size_t coarse_history_tokens = 24;
+  const size_t prompt_limit =
+      DenseCacheRestore::prefix_limit(/*prompt_tokens=*/25);
+  EXPECT_EQ(
+      restore.select_tokens(
+          std::min({fine_history_tokens, coarse_history_tokens, prompt_limit}),
+          /*logical_window_blocks=*/12,
+          [](size_t) { return true; }),
+      16u);
 }
 
 }  // namespace

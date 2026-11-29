@@ -2242,6 +2242,53 @@ TEST_F(HierarchyBlockManagerPoolTest,
   pool.deallocate(&sequence);
 }
 
+TEST_F(HierarchyBlockManagerPoolTest,
+       GroupedCopyBudgetRetainsDevicePrefixWithoutItsHostWindow) {
+  constexpr size_t kResidentTokens = 16384;
+  constexpr size_t kHostTokens = 3 * kResidentTokens;
+  HierarchyBlockManagerPool pool(make_typed_cache_options(),
+                                 /*transfer_coordinator=*/nullptr,
+                                 /*dp_size=*/1);
+  const std::vector<int32_t> tokens(kHostTokens + 1, 67);
+  auto* device = HierarchyPoolTestPeer::device_composite(pool);
+  const std::vector<int32_t> resident(tokens.begin(),
+                                      tokens.begin() + kResidentTokens + 1);
+  for (const BlockType type :
+       {BlockType::SWA, BlockType::C4, BlockType::C128}) {
+    seed_host_prefix(device->leaf_of(type), resident);
+  }
+  auto& host = HierarchyPoolTestPeer::host_leaves(pool);
+  for (const BlockType type : {BlockType::C4, BlockType::C128}) {
+    seed_host_prefix(host.at(type).leaf, tokens);
+  }
+  BlockManager* swa = host.at(BlockType::SWA).leaf;
+  std::vector<Block> sparse(kHostTokens / swa->block_size());
+  std::vector<Block> checkpoint = swa->allocate(/*num_blocks=*/1);
+  ASSERT_EQ(checkpoint.size(), 1u);
+  sparse.back() = std::move(checkpoint.front());
+  swa->cache(tokens, sparse);
+  swa->deallocate(sparse);
+
+  Sequence sequence = make_test_sequence(/*index=*/0, tokens);
+  pool.allocate_shared(&sequence);
+  ASSERT_EQ(sequence.kv_state().kv_cache_tokens_num(), kResidentTokens);
+  ASSERT_EQ(sequence.host_kv_state().kv_cache_tokens_num(), kHostTokens);
+  const int32_t resident_id =
+      sequence.kv_state().blocks(BlockType::C128)[0].id();
+  for (const size_t budget : {0u, 1u}) {
+    const HostCacheRestorePoint selected =
+        pool.select_host_cache_restore(&sequence, budget);
+    EXPECT_EQ(selected.restore_target_tokens, kResidentTokens);
+    EXPECT_EQ(selected.copy_units, 0u);
+    EXPECT_EQ(sequence.kv_state().blocks(BlockType::C128)[0].id(), resident_id);
+  }
+  const HostCacheRestorePoint selected =
+      pool.select_host_cache_restore(&sequence, /*max_copy_units=*/2);
+  EXPECT_EQ(selected.restore_target_tokens, kHostTokens);
+  EXPECT_EQ(selected.copy_units, 2u);
+  pool.deallocate(&sequence);
+}
+
 TEST_F(HierarchyBlockManagerPoolTest, ExistingHostPrefixSkipsDuplicateD2h) {
   constexpr size_t kCachedTokens = 1024;
   HierarchyBlockManagerPool pool(make_flat_kv_options(),

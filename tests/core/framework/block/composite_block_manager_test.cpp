@@ -1413,6 +1413,53 @@ TEST(CompositeBlockManagerTest,
   manager.deallocate_for_sequence(&pressure);
 }
 
+TEST(CompositeBlockManagerTest,
+     GroupedRestoreRequiresDenseCoverageAndACompleteSparseWindow) {
+  BlockManager::Options options = MakeCompositeOptions(
+      /*base_num_blocks=*/4096,
+      kBaseBlockSize,
+      /*window_size=*/3 * kBaseBlockSize,
+      /*max_seqs_per_batch=*/1);
+  CompositeBlockManager manager(build_composite_leaves(options), options);
+  const std::vector<int32_t> tokens(3 * kBlockSizeRatio128 + 1, 47);
+
+  // C4 stops inside the third restore unit, while C128 covers all three.
+  for (const BlockType type : {BlockType::C4, BlockType::C128}) {
+    BlockManager* leaf = manager.leaf_of(type);
+    const size_t count = type == BlockType::C4 ? 65 : 3;
+    std::vector<Block> blocks = leaf->allocate(count);
+    ASSERT_EQ(blocks.size(), count);
+    leaf->cache(tokens, blocks);
+    leaf->deallocate(blocks);
+  }
+
+  BlockManager* swa = manager.leaf_of(BlockType::SWA);
+  std::vector<Block> sparse(3 * kBlockSizeRatio128 / kBaseBlockSize);
+  std::vector<Block> allocated = swa->allocate(/*num_blocks=*/8);
+  ASSERT_EQ(allocated.size(), 8u);
+  // The first and third windows are complete; the second has an interior hole.
+  const std::array<size_t, 8> positions = {
+      125, 126, 127, 253, 255, 381, 382, 383};
+  for (size_t index = 0; index < positions.size(); ++index) {
+    sparse[positions[index]] = std::move(allocated[index]);
+  }
+  swa->cache(tokens, sparse);
+  swa->deallocate(sparse);
+
+  Sequence sequence = MakeTestSequence(/*index=*/0, tokens);
+  manager.allocate_shared_for_sequence(&sequence);
+  EXPECT_EQ(sequence.kv_cache_tokens_num(), kBlockSizeRatio128);
+  EXPECT_EQ(sequence.kv_state().shared_blocks_num(BlockType::C4), 32u);
+  EXPECT_EQ(sequence.kv_state().shared_blocks_num(BlockType::C128), 1u);
+  const Slice<Block> restored = sequence.kv_state().blocks(BlockType::SWA);
+  ASSERT_EQ(restored.size(), 128u);
+  EXPECT_FALSE(restored.front().is_valid());
+  EXPECT_TRUE(restored[125].is_valid());
+  EXPECT_TRUE(restored[126].is_valid());
+  EXPECT_TRUE(restored[127].is_valid());
+  manager.deallocate_for_sequence(&sequence);
+}
+
 // DSV4 D-side (instance_is_decode=true) should skip the SWA leaf's prefix
 // cache entirely: no shared blocks on SWA even when the same prompt was
 // previously seeded. C4 / C128 continue to hit because the role predicate
