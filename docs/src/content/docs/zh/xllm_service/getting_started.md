@@ -56,63 +56,21 @@ ctest --test-dir build-tests/tests --output-on-failure
   --etcd_namespace=demo \
   --http_server_port=8888 \
   --rpc_server_port=8889 \
-  --load_balance_policy=RR \
-  --tokenizer_path=/models/Qwen2-7B-Instruct
+  --load_balance_policy=RR --block_size=128 \
+  --tokenizer_path=/path/to/Qwen3.8-27B
 ```
 
 `tokenizer_path` 应包含与引擎模型一致的 tokenizer 配置。HTTP 接收客户端请求，RPC 与引擎交互。完整实例组注册前，HTTP 端口可能尚未监听。引擎必须能够访问 RPC 端口；PD 模式下，Decode 通过该端口返回首 token 及后续生成结果。
 
 ## 启动引擎
 
-选择以下一种部署方式，并保持 etcd 地址和 namespace 与 service 一致。示例每个实例使用一张 Ascend 卡；请保留当前引擎版本和模型所需的硬件、并行与推理参数，参见[启动 xLLM](/zh/getting_started/launch_xllm/)。
+P/D 分离部署请按 [Qwen3.8-27B 图文对话示例](/zh/features/disagg_pd/)启动一组四卡 Prefill 和一组四卡 Decode，再通过此网关发送一张现场生成的图片和一个问题。
 
-### 非 PD 部署
-
-```bash
-ASCEND_RT_VISIBLE_DEVICES=0 /path/to/xllm --model=/models/Qwen2-7B-Instruct \
-  --port=8000 --master_node_addr=127.0.0.1:19888 \
-  --nnodes=1 --node_rank=0 \
-  --enable_service_routing=true --instance_role=DEFAULT \
-  --etcd_addr=127.0.0.1:2379 --etcd_namespace=demo
-```
-
-需要实例池时，在其他设备启动更多 DEFAULT 实例，为它们分别配置不同的 HTTP 和 master-node 端口。
-
-### PD 部署
-
-本示例与上述 DEFAULT 实例池分开部署。先按 [PD 分离部署](/zh/features/disagg_pd/)准备设备网络与容器映射；Ascend 环境包括对 `/etc/hccn.conf` 的访问。
-
-```bash
-# Decode: start first
-ASCEND_RT_VISIBLE_DEVICES=1 /path/to/xllm --model=/models/Qwen2-7B-Instruct \
-  --port=8020 --master_node_addr=127.0.0.1:19898 \
-  --nnodes=1 --node_rank=0 --enable_service_routing=true \
-  --enable_disagg_pd=true --instance_role=DECODE \
-  --etcd_addr=127.0.0.1:2379 --etcd_namespace=demo \
-  --transfer_listen_port=26100 --disagg_pd_port=7787
-
-# Prefill: run in another terminal after Decode is ready
-ASCEND_RT_VISIBLE_DEVICES=0 /path/to/xllm --model=/models/Qwen2-7B-Instruct \
-  --port=8010 --master_node_addr=127.0.0.1:19888 \
-  --nnodes=1 --node_rank=0 --enable_service_routing=true \
-  --enable_disagg_pd=true --instance_role=PREFILL \
-  --etcd_addr=127.0.0.1:2379 --etcd_namespace=demo \
-  --transfer_listen_port=26000 --disagg_pd_port=7777
-```
-
-传输端口属于引擎配置，与 service 的 HTTP/RPC 端口不同。Prefix cache、chunked prefill、图模式、投机解码及并行能力由引擎与模型决定，某次测试中的参数不是 service 的强制限制。
+若使用同一实例完成 Prefill 和 Decode，按[启动 xLLM](/zh/getting_started/launch_xllm/)启动模型，并追加 `--enable_service_routing=true --instance_role=DEFAULT --etcd_addr=127.0.0.1:2379 --etcd_namespace=demo`。启动更多 DEFAULT 实例时，为每个实例分配独立的设备和端口。
 
 ## 发送请求
 
-实例组就绪后，请求 service 的 HTTP 端口：
-
-```bash
-curl -sS http://127.0.0.1:8888/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{"model":"Qwen2-7B-Instruct","messages":[{"role":"user","content":"Explain prefix caching."}],"max_tokens":64,"stream":false}'
-```
-
-`model` 填写实际服务的模型名称。
+实例组注册后，用 `curl -fsS http://127.0.0.1:8888/v1/models` 确认模型 ID。按[图文请求示例](/zh/features/disagg_pd/#通过网关发送图文请求)向此网关发送一张现场生成的红色 PNG 图片，让 Qwen3.8-27B 回答图片的颜色。
 
 网关和直连 xLLM 使用相同的推理文本字段。非流式响应使用 `message.reasoning`，流式响应使用 `delta.reasoning`。下一轮请求可以把返回的 assistant 消息直接加入 `messages`。
 

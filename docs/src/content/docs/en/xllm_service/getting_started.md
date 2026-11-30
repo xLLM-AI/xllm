@@ -56,63 +56,21 @@ From the `xllm-service/` directory, start the combined HTTP/RPC entry point:
   --etcd_namespace=demo \
   --http_server_port=8888 \
   --rpc_server_port=8889 \
-  --load_balance_policy=RR \
-  --tokenizer_path=/models/Qwen2-7B-Instruct
+  --load_balance_policy=RR --block_size=128 \
+  --tokenizer_path=/path/to/Qwen3.8-27B
 ```
 
 `tokenizer_path` must contain the tokenizer configuration for the engines' model. HTTP accepts client requests; RPC communicates with engines. The HTTP port may remain closed until a complete instance group registers. Engines must be able to reach the RPC port; in PD mode, Decode returns all generated tokens, including the first, through this port.
 
 ## Start engines
 
-Choose one of the following deployments. Keep the etcd address and namespace identical to service. These commands illustrate one Ascend device per instance; retain the model, hardware and parallelism options required by your engine build, as described in [Launch xLLM](/en/getting_started/launch_xllm/).
+For a P/D deployment, follow [the Qwen3.8-27B image chat example](/en/features/disagg_pd/). It starts one four-device Prefill instance and one four-device Decode instance, then sends a generated image and a question through this gateway.
 
-### Non-PD deployment
-
-```bash
-ASCEND_RT_VISIBLE_DEVICES=0 /path/to/xllm --model=/models/Qwen2-7B-Instruct \
-  --port=8000 --master_node_addr=127.0.0.1:19888 \
-  --nnodes=1 --node_rank=0 \
-  --enable_service_routing=true --instance_role=DEFAULT \
-  --etcd_addr=127.0.0.1:2379 --etcd_namespace=demo
-```
-
-Start further DEFAULT instances on different devices with unique HTTP and master-node ports to form a pool.
-
-### PD deployment
-
-Use a separate deployment from the DEFAULT example. Prepare the device networking and container mounts described in [Disaggregated PD](/en/features/disagg_pd/), including access to `/etc/hccn.conf` on Ascend.
-
-```bash
-# Decode: start first
-ASCEND_RT_VISIBLE_DEVICES=1 /path/to/xllm --model=/models/Qwen2-7B-Instruct \
-  --port=8020 --master_node_addr=127.0.0.1:19898 \
-  --nnodes=1 --node_rank=0 --enable_service_routing=true \
-  --enable_disagg_pd=true --instance_role=DECODE \
-  --etcd_addr=127.0.0.1:2379 --etcd_namespace=demo \
-  --transfer_listen_port=26100 --disagg_pd_port=7787
-
-# Prefill: run in another terminal after Decode is ready
-ASCEND_RT_VISIBLE_DEVICES=0 /path/to/xllm --model=/models/Qwen2-7B-Instruct \
-  --port=8010 --master_node_addr=127.0.0.1:19888 \
-  --nnodes=1 --node_rank=0 --enable_service_routing=true \
-  --enable_disagg_pd=true --instance_role=PREFILL \
-  --etcd_addr=127.0.0.1:2379 --etcd_namespace=demo \
-  --transfer_listen_port=26000 --disagg_pd_port=7777
-```
-
-The transfer ports are engine settings, separate from service's HTTP/RPC ports. Prefix cache, chunked prefill, graph mode, speculative decoding and parallelism support are determined by the engine and model; service does not impose the settings of an individual benchmark.
+For an instance that performs both phases locally, start your model as described in [Launch xLLM](/en/getting_started/launch_xllm/) and add `--enable_service_routing=true --instance_role=DEFAULT --etcd_addr=127.0.0.1:2379 --etcd_namespace=demo`. Additional DEFAULT instances use separate devices and ports.
 
 ## Send a request
 
-After the engine group is ready, send requests to service's HTTP port:
-
-```bash
-curl -sS http://127.0.0.1:8888/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{"model":"Qwen2-7B-Instruct","messages":[{"role":"user","content":"Explain prefix caching."}],"max_tokens":64,"stream":false}'
-```
-
-Use the served model name.
+Once the group has registered, check the model ID with `curl -fsS http://127.0.0.1:8888/v1/models`. Run the [image and text request](/en/features/disagg_pd/#send-an-image-and-text-through-the-gateway) against this same gateway. It generates a red PNG locally and asks Qwen3.8-27B to identify its color.
 
 The gateway returns parsed reasoning in `message.reasoning` or, when streaming, `delta.reasoning`, just like the direct xLLM endpoint. You can include the returned assistant message in the next request’s `messages`.
 
