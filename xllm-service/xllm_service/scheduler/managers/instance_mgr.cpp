@@ -1390,45 +1390,16 @@ void InstanceMgr::remove_instance_from_index(const std::string& name,
 bool InstanceMgr::has_available_instances() const {
   std::shared_lock<std::shared_mutex> lock(cluster_mutex_);
 
-  bool has_default = false;
-  bool has_prefill = false;
-  bool has_decode = false;
-  bool has_mix_as_prefill = false;
-  bool has_mix_as_decode = false;
-
-  for (const auto& [name, info] : instances_) {
-    if (!is_instance_schedulable(info)) continue;
-
-    switch (info.type) {
-      case InstanceType::DEFAULT:
-        has_default = true;
-        break;
-      case InstanceType::PREFILL:
-        has_prefill = true;
-        break;
-      case InstanceType::DECODE:
-        has_decode = true;
-        break;
-      case InstanceType::MIX:
-        if (info.current_type == InstanceType::PREFILL) {
-          has_mix_as_prefill = true;
-        } else if (info.current_type == InstanceType::DECODE) {
-          has_mix_as_decode = true;
-        }
-        break;
-      default:
-        break;
-    }
-
-    // Early exit: any satisfied condition is enough
-    if (has_default || (has_prefill && has_decode) ||
-        (has_mix_as_prefill && has_mix_as_decode)) {
+  const bool has_decode =
+      count_schedulable_instances(instances_, decode_index_) > 0;
+  for (const auto& name : prefill_index_) {
+    const auto& info = instances_.at(name);
+    if (is_instance_schedulable(info) &&
+        (has_decode || info.type == InstanceType::DEFAULT)) {
       return true;
     }
   }
-
-  return has_default || (has_prefill && has_decode) ||
-         (has_mix_as_prefill && has_mix_as_decode);
+  return false;
 }
 
 }  // namespace xllm_service

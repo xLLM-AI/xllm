@@ -145,6 +145,18 @@ class RequestAdmissionTest : public testing::Test {
   std::unique_ptr<Scheduler> scheduler_;
 };
 
+TEST(InstanceReadinessTest, MixedWorkerCanFillEitherSideOfDedicatedPair) {
+  for (const auto dedicated : {InstanceType::DECODE, InstanceType::PREFILL}) {
+    auto scheduler = SchedulerTestPeer::create();
+    SchedulerTestPeer::add_instance(
+        *scheduler, "dedicated", "first", dedicated);
+    EXPECT_FALSE(scheduler->has_available_instances());
+    SchedulerTestPeer::add_instance(
+        *scheduler, "mix", "second", InstanceType::MIX);
+    EXPECT_TRUE(scheduler->has_available_instances());
+  }
+}
+
 TEST_F(RequestAdmissionTest, RemovalBeforePublicationRejectsAndReleasesPeer) {
   auto request = make_request("not-yet-published");
   ASSERT_TRUE(SchedulerTestPeer::bind(*scheduler_, request));

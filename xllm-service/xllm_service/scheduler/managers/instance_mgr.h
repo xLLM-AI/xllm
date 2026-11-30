@@ -101,11 +101,7 @@ class InstanceMgr final {
 
   void set_as_master();
 
-  // Returns true if at least one valid instance group is available:
-  // - a single DEFAULT instance, or
-  // - a PREFILL + DECODE pair, or
-  // - two MIX instances with complementary current_type (one PREFILL, one
-  // DECODE)
+  // A schedulable DEFAULT can serve alone. P/D needs a worker in each pool.
   bool has_available_instances() const;
 
  private:
