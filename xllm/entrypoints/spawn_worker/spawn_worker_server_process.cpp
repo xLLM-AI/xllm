@@ -87,6 +87,7 @@ limitations under the License.
 // @enable_mm_encoder_dp (optional)
 // @enable_graph_vmm_pool (optional)
 // @enable_prefix_cache (optional)
+// @enable_fia_decode (optional)
 int main(int argc, char* argv[]) {
   const std::optional<std::string> parsed_indexer_cache_dtype =
       xllm::spawn_worker_protocol::parse_indexer_cache_dtype(argc, argv);
@@ -167,6 +168,14 @@ int main(int argc, char* argv[]) {
       return 1;
     }
     enable_prefix_cache = enabled == "1";
+  }
+
+  const std::optional<bool> enable_fia_decode =
+      xllm::spawn_worker_protocol::parse_fia_decode(argc, argv);
+  if (!enable_fia_decode.has_value()) {
+    LOG(ERROR) << "Spawn worker process received invalid FIA decode "
+                  "argument: expected 0 or 1.";
+    return 1;
   }
 
   xllm::load_native_libraries();
@@ -269,6 +278,7 @@ int main(int argc, char* argv[]) {
       << ", npu_kernel_backend = " << npu_kernel_backend
       << ", rank_tablefile = " << rank_tablefile
       << ", enable_graph = " << enable_graph
+      << ", enable_fia_decode = " << enable_fia_decode.value()
       << ", enable_graph_double_buffer = " << enable_graph_double_buffer.value()
       << ", acl_graph_decode_batch_size_limit = "
       << graph_decode_batch_size_limit.value()
@@ -348,7 +358,8 @@ int main(int argc, char* argv[]) {
                                    graph_decode_batch_size_limit.value(),
                                    topology_config.value(),
                                    enable_graph_vmm_pool.value(),
-                                   enable_prefix_cache);
+                                   enable_prefix_cache,
+                                   enable_fia_decode.value());
 
     worker.run();
   }

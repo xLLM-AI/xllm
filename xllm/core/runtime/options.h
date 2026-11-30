@@ -264,6 +264,7 @@ struct Options {
 
   // enable CUDA graph/ACL graph for performance optimization
   PROPERTY(bool, enable_graph) = false;
+  PROPERTY(bool, enable_fia_decode) = false;
   // use VMM-backed memory pools for graph captures across shapes
   PROPERTY(bool, enable_graph_vmm_pool) = true;
   // Python vision encoder graph policy; offline executors retain eager

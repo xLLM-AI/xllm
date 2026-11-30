@@ -77,7 +77,8 @@ class SpawnWorkerServer final {
       int32_t acl_graph_decode_batch_size_limit,
       spawn_worker_protocol::TopologyConfig topology_config,
       bool enable_graph_vmm_pool,
-      bool enable_prefix_cache);
+      bool enable_prefix_cache,
+      bool enable_fia_decode);
 
   ~SpawnWorkerServer();
 

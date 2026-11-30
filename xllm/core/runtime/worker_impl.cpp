@@ -1431,7 +1431,8 @@ ModelContext WorkerImpl::load_model_config(ModelArgs args,
       num_speculative_tokens,
       options_.enable_chunked_prefill(),
       ModelBatchLimits{.max_tokens_per_batch = options_.max_tokens_per_batch(),
-                       .max_seqs_per_batch = options_.max_seqs_per_batch()});
+                       .max_seqs_per_batch = options_.max_seqs_per_batch()},
+      options_.enable_fia_decode());
   context.set_model_impl(options_.model_impl());
   context.set_extension_impl(options_.extension_impl());
   context.set_model_id(options_.model_id());

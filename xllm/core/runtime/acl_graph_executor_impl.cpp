@@ -25,8 +25,6 @@ limitations under the License.
 #include <algorithm>
 #include <type_traits>
 
-#include "core/common/global_flags.h"
-#include "core/framework/config/execution_config.h"
 #include "core/framework/config/speculative_config.h"
 #ifdef TORCH_HIGHER_THAN_PTA6
 #include <torch_npu/csrc/framework/OpCommand.h>
@@ -111,15 +109,15 @@ bool is_qwen3_5_dp_graph_step_supported(const ModelArgs& args,
 
 bool uses_static_mtp_graph_task_variant(const ModelParamsView& params,
                                         uint32_t bucket_num_tokens,
-                                        int64_t block_size) {
+                                        const runtime::Options& options) {
   const int64_t batch_size = params.meta.num_sequences;
   const int64_t spec_width = params.meta.q_max_seq_len;
   return params.meta.batch_forward_type.is_decode() && spec_width > 1 &&
-         !ExecutionConfig::get_instance().enable_fia_decode() &&
+         !options.enable_fia_decode() &&
          !params.graph.expanded_kv_seq_lens_vec.empty() &&
          params.graph.spec_verify_source_addresses_stable &&
          kernel::npu::tilelang::has_spec_verify_graph_update_specialization(
-             spec_width, block_size) &&
+             spec_width, options.block_size()) &&
          batch_size == 1 && bucket_num_tokens == batch_size * spec_width &&
          params.parallel.query_start_loc.size() ==
              static_cast<size_t>(batch_size + 1) &&
@@ -354,8 +352,8 @@ bool AclGraph::capture(CausalLM* model,
                        c10_npu::MempoolId_t graph_pool) {
   // Save bucket num_tokens for this graph instance
   num_tokens_ = bucket_num_tokens;
-  const bool capture_static_graph_tasks = uses_static_mtp_graph_task_variant(
-      params, bucket_num_tokens, options.block_size());
+  const bool capture_static_graph_tasks =
+      uses_static_mtp_graph_task_variant(params, bucket_num_tokens, options);
 
   auto& tensor_options = model->options();
 
@@ -1339,8 +1337,8 @@ ModelOutput AclGraphExecutorImpl::run(const torch::Tensor& tokens,
             << bucket_num_tokens << " (actual num_tokens: " << n_tokens
             << ") done";
 
-  const bool static_mtp_variant = uses_static_mtp_graph_task_variant(
-      params, bucket_num_tokens, options_.block_size());
+  const bool static_mtp_variant =
+      uses_static_mtp_graph_task_variant(params, bucket_num_tokens, options_);
   {
     std::lock_guard<std::mutex> lock(graph_slots_mutex_);
     if (static_mtp_variant) {
@@ -1460,7 +1458,7 @@ bool AclGraphExecutorImpl::prepare_static_mtp_graph_tasks(
   // uses_static_mtp_graph_task_variant), so stored graphs never carry a
   // signature-wrapped key and the lookup below is a guaranteed miss. Mirror
   // the same contract explicitly and skip the pointless computation.
-  if (::xllm::ExecutionConfig::get_instance().enable_fia_decode()) {
+  if (options_.enable_fia_decode()) {
     return false;
   }
   if (!model_->is_hybrid_linear_attention() || graph_slot_count_ != 1 ||
@@ -1550,12 +1548,12 @@ uint64_t AclGraphExecutorImpl::get_graph_key(
              "class";
       // FIA refreshes host params on replay; PA-only plan classes do not apply.
       const uint64_t base_key =
-          ::xllm::ExecutionConfig::get_instance().enable_fia_decode() &&
+          options_.enable_fia_decode() &&
                   is_qwen3_5_target_model_type(args_.model_type())
               ? packed_key
               : mix_graph_key(packed_key, attention_plan_class);
       if (uses_static_mtp_graph_task_variant(
-              params, bucket_num_tokens, options_.block_size())) {
+              params, bucket_num_tokens, options_)) {
         const auto signature = make_static_graph_task_signature(params);
         CHECK(signature.has_value());
         return static_mtp_graph_task_key(base_key, signature.value());

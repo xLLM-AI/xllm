@@ -55,7 +55,27 @@ inline constexpr int32_t kEnableGraphVmmPoolArgumentIndex =
     kEnableMmEncoderDpArgumentIndex + 1;
 inline constexpr int32_t kEnablePrefixCacheArgumentIndex =
     kEnableGraphVmmPoolArgumentIndex + 1;
+inline constexpr int32_t kEnableFiaDecodeArgumentIndex =
+    kEnablePrefixCacheArgumentIndex + 1;
 inline constexpr char kDefaultIndexerCacheDtype[] = "auto";
+
+inline std::optional<bool> parse_fia_decode(int32_t argc, char* const argv[]) {
+  if (argv == nullptr || argc < kMinimumArgumentCount) {
+    return std::nullopt;
+  }
+  // Older launchers retain the disabled FIA decode default.
+  if (argc <= kEnableFiaDecodeArgumentIndex) {
+    return false;
+  }
+  if (argv[kEnableFiaDecodeArgumentIndex] == nullptr) {
+    return std::nullopt;
+  }
+  const std::string_view enabled(argv[kEnableFiaDecodeArgumentIndex]);
+  if (enabled != "0" && enabled != "1") {
+    return std::nullopt;
+  }
+  return enabled == "1";
+}
 
 inline std::optional<bool> parse_graph_vmm_pool(int32_t argc,
                                                 char* const argv[]) {
