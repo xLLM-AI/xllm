@@ -68,8 +68,8 @@ class SchedulerTestPeer final {
       const std::string& name) {
     auto& manager = *scheduler.instance_mgr_;
     std::vector<std::pair<std::string, InstanceMetaInfo>> operations;
-    manager.gather_link_operations(manager.get_instance_info(name),
-                                   &operations);
+    std::shared_lock<std::shared_mutex> lock(manager.cluster_mutex_);
+    manager.gather_link_operations(manager.instances_.at(name), &operations);
     std::vector<std::pair<std::string, std::string>> pairs;
     for (const auto& [destination, source] : operations) {
       pairs.emplace_back(destination, source.name);
@@ -173,8 +173,7 @@ TEST(InstanceReadinessTest, MixedWorkerCanFillEitherSideOfDedicatedPair) {
   }
 }
 
-TEST(InstanceReadinessTest,
-     DecodeNegotiatesWithMixedPrefillInEitherRegistrationOrder) {
+TEST(InstanceReadinessTest, MixedLinksStartAtDecode) {
   for (const auto dedicated : {InstanceType::PREFILL, InstanceType::DECODE}) {
     auto scheduler = SchedulerTestPeer::create();
     SchedulerTestPeer::add_instance(
