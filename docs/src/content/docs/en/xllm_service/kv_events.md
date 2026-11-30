@@ -164,7 +164,7 @@ Recovery buffers bounded live deltas, removes duplicates against the watermark a
 
 ## Optional regression checks
 
-ZeroMQ is managed by service's vcpkg manifest. In a prepared build environment:
+The root vcpkg manifest declares ZeroMQ for the service build. In a prepared build environment:
 
 ```bash
 mkdir -p build

@@ -18,7 +18,7 @@ CAR 结合目录中的 Device/Host 连续前缀命中和实例负载选点，内
 
 ## 构建和回归
 
-ZeroMQ 由 service 自身的 vcpkg manifest 管理。
+仓库根目录的 vcpkg 清单为 service 构建声明 ZeroMQ 依赖。
 在已准备好项目依赖的开发环境执行：
 
 ```bash

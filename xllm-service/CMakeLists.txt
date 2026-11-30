@@ -76,6 +76,11 @@ if (DEFINED ENV{DEPENDENCES_ROOT})
   message(STATUS "Using DEPENDENCES_ROOT: $ENV{DEPENDENCES_ROOT}")
 endif()
 
+get_filename_component(XLLM_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
+set(VCPKG_MANIFEST_DIR "${XLLM_ROOT}")
+set(VCPKG_MANIFEST_NO_DEFAULT_FEATURES ON)
+list(APPEND VCPKG_MANIFEST_FEATURES service)
+
 # configure vcpkg
 # have to set CMAKE_TOOLCHAIN_FILE before first project call.
 # if (DEFINED ENV{VCPKG_ROOT} AND NOT DEFINED CMAKE_TOOLCHAIN_FILE)
@@ -114,7 +119,6 @@ endif()
 
 project("xllm_service" LANGUAGES C CXX)
 
-get_filename_component(XLLM_ROOT "${PROJECT_SOURCE_DIR}/.." ABSOLUTE)
 set(XLLM_THIRD_PARTY_DIR "${XLLM_ROOT}/third_party")
 
 list(APPEND CMAKE_MODULE_PATH ${PROJECT_SOURCE_DIR}/cmake)
