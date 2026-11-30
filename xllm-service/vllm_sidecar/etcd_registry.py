@@ -73,9 +73,7 @@ class EtcdGatewayClient:
             self._authenticate(username, password)
 
     def _authenticate(self, username: str, password: str) -> None:
-        resp = self._post(
-            "/v3/auth/authenticate", {"name": username, "password": password}
-        )
+        resp = self._post("/v3/auth/authenticate", {"name": username, "password": password})
         token = resp.get("token")
         if not token:
             raise EtcdError("etcd authenticate returned no token")
@@ -126,9 +124,7 @@ class EtcdGatewayClient:
     # --- kv ----------------------------------------------------------------
 
     def put(self, key: str, value: str, lease_id: str) -> None:
-        self._post(
-            "/v3/kv/put", {"key": _b64(key), "value": _b64(value), "lease": lease_id}
-        )
+        self._post("/v3/kv/put", {"key": _b64(key), "value": _b64(value), "lease": lease_id})
 
     def get(self, key: str) -> str | None:
         """Return the string value at ``key`` or None if absent."""

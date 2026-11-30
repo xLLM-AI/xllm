@@ -36,7 +36,7 @@ from types import FrameType
 
 import requests
 
-from .etcd_registry import EtcdGatewayClient, EtcdError
+from .etcd_registry import EtcdError, EtcdGatewayClient
 from .health import VllmHealthProbe
 from .meta import InstanceType, build_instance_key, build_instance_meta
 from .metrics import VllmMetricsScraper
@@ -55,17 +55,13 @@ class Sidecar:
         )
         self._health = VllmHealthProbe(args.vllm_url, timeout=args.health_timeout)
         self._instance_type = InstanceType[args.instance_type]
-        self._key = build_instance_key(
-            args.register_addr, self._instance_type, args.etcd_namespace
-        )
+        self._key = build_instance_key(args.register_addr, self._instance_type, args.etcd_namespace)
         self._stop = threading.Event()
         self._lease_id = None
         self._incarnation_id = None
         # heartbeat (LoadMetrics/LatencyMetrics) -> master HTTP endpoint
         self._hb_url = args.xllm_service_url.rstrip("/") + "/v1/internal/heartbeat"
-        self._metrics = VllmMetricsScraper(
-            args.metrics_url, timeout=args.health_timeout
-        )
+        self._metrics = VllmMetricsScraper(args.metrics_url, timeout=args.health_timeout)
         self._last_hb = 0.0
         # Reuse one connection for the periodic heartbeat POSTs (keep-alive).
         self._hb_session = requests.Session()
@@ -74,9 +70,7 @@ class Sidecar:
 
     def _new_incarnation(self) -> str:
         token = uuid.uuid4().hex[:12]
-        return (
-            f"{self._args.instance_name}-{token}" if self._args.instance_name else token
-        )
+        return f"{self._args.instance_name}-{token}" if self._args.instance_name else token
 
     def _register(self) -> bool:
         """Grant a fresh lease and put the instance key. Returns success."""
@@ -114,9 +108,7 @@ class Sidecar:
             logger.info("deregistered %s (lease=%s revoked)", self._key, self._lease_id)
         except EtcdError as e:
             # On failure the lease still expires within ttl; not fatal.
-            logger.warning(
-                "revoke failed (lease expires in <=%ds): %s", self._args.lease_ttl, e
-            )
+            logger.warning("revoke failed (lease expires in <=%ds): %s", self._args.lease_ttl, e)
         finally:
             self._lease_id = None
             self._incarnation_id = None
@@ -161,9 +153,7 @@ class Sidecar:
     def _wait_until_healthy(self) -> None:
         backoff = 1.0
         while not self._stop.is_set() and not self._health.is_healthy():
-            logger.info(
-                "waiting for vLLM at %s to become healthy ...", self._args.vllm_url
-            )
+            logger.info("waiting for vLLM at %s to become healthy ...", self._args.vllm_url)
             self._stop.wait(backoff)
             backoff = min(backoff * 2, self._args.lease_ttl)
 
@@ -258,8 +248,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--register-addr",
         default=None,
-        help="host:port the master uses to reach vLLM, NO scheme "
-        "(default: derived from --vllm-url)",
+        help="host:port the master uses to reach vLLM, NO scheme (default: derived from --vllm-url)",
     )
     p.add_argument("--backend-type", default="vllm")
     p.add_argument(

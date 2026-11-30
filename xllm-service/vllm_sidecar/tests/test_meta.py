@@ -21,7 +21,6 @@ Guards against drift from the C++ source of truth:
 """
 
 import pytest
-
 from vllm_sidecar.meta import (
     InstanceType,
     build_instance_key,

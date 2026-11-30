@@ -20,7 +20,6 @@ import json
 
 import pytest
 import requests
-
 from vllm_sidecar import sidecar as sidecar_mod
 from vllm_sidecar.etcd_registry import EtcdError, EtcdGatewayClient
 from vllm_sidecar.health import VllmHealthProbe
@@ -170,9 +169,7 @@ def test_etcd_gateway_lease_kv_auth_and_errors(monkeypatch):
     assert client.get("key") == "payload"
     assert client.get("missing") is None
 
-    monkeypatch.setattr(
-        requests, "Session", lambda: _Session([_Response(500, text="bad")])
-    )
+    monkeypatch.setattr(requests, "Session", lambda: _Session([_Response(500, text="bad")]))
     with pytest.raises(EtcdError):
         EtcdGatewayClient("127.0.0.1:2379").lease_grant(6)
     with pytest.raises(ValueError):
@@ -180,9 +177,7 @@ def test_etcd_gateway_lease_kv_auth_and_errors(monkeypatch):
 
 
 def test_etcd_gateway_endpoint_scheme_normalization():
-    client = EtcdGatewayClient(
-        "127.0.0.1:2379, https://secure:2379, http://plain:2379/"
-    )
+    client = EtcdGatewayClient("127.0.0.1:2379, https://secure:2379, http://plain:2379/")
     assert client._bases == [
         "http://127.0.0.1:2379",
         "https://secure:2379",
@@ -208,17 +203,13 @@ def test_etcd_gateway_raises_on_non_json_200(monkeypatch):
 def test_etcd_gateway_keepalive_handles_null_result(monkeypatch):
     # etcd may serialize an expired lease as {"result": null}; that must read
     # back as TTL 0, not raise AttributeError.
-    monkeypatch.setattr(
-        requests, "Session", lambda: _Session([_Response(payload={"result": None})])
-    )
+    monkeypatch.setattr(requests, "Session", lambda: _Session([_Response(payload={"result": None})]))
     assert EtcdGatewayClient("127.0.0.1:2379").lease_keepalive("lease-1") == 0
 
 
 def test_etcd_gateway_get_handles_empty_value(monkeypatch):
     # proto3 JSON omits an empty "value" field; get() must return "" not crash.
-    monkeypatch.setattr(
-        requests, "Session", lambda: _Session([_Response(payload={"kvs": [{}]})])
-    )
+    monkeypatch.setattr(requests, "Session", lambda: _Session([_Response(payload={"kvs": [{}]})]))
     assert EtcdGatewayClient("127.0.0.1:2379").get("key") == ""
 
 
@@ -329,10 +320,7 @@ def test_sidecar_parser_and_main(monkeypatch):
 
     monkeypatch.setattr(sidecar_mod, "Sidecar", FakeSidecar)
     assert sidecar_mod._derive_addr("http://host:18000/v1/models") == "host:18000"
-    assert (
-        sidecar_mod.main(["--vllm-url", "http://host:18000", "--log-level", "DEBUG"])
-        == 0
-    )
+    assert sidecar_mod.main(["--vllm-url", "http://host:18000", "--log-level", "DEBUG"]) == 0
     assert ran == [("host:18000", "DEBUG")]
 
     args = sidecar_mod.build_parser().parse_args(["--instance-type", "DEFAULT"])

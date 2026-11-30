@@ -40,9 +40,7 @@ def test_parse_samples_strips_labels_and_comments() -> None:
 
 
 def test_parse_samples_sums_duplicate_label_sets() -> None:
-    text = (
-        'vllm:num_requests_waiting{m="a"} 2.0\nvllm:num_requests_waiting{m="b"} 3.0\n'
-    )
+    text = 'vllm:num_requests_waiting{m="a"} 2.0\nvllm:num_requests_waiting{m="b"} 3.0\n'
     assert _parse_samples(text)["vllm:num_requests_waiting"] == 5.0
 
 
@@ -56,11 +54,7 @@ def test_parse_samples_handles_scientific_notation() -> None:
 def test_parse_samples_drops_nan_and_inf() -> None:
     # vLLM may emit NaN/Inf; these must be dropped so downstream int()/JSON
     # cannot crash the scrape loop.
-    text = (
-        "vllm:num_requests_waiting NaN\n"
-        "vllm:gpu_cache_usage_perc +Inf\n"
-        "vllm:other 2.0\n"
-    )
+    text = "vllm:num_requests_waiting NaN\nvllm:gpu_cache_usage_perc +Inf\nvllm:other 2.0\n"
     s = _parse_samples(text)
     assert "vllm:num_requests_waiting" not in s
     assert "vllm:gpu_cache_usage_perc" not in s
