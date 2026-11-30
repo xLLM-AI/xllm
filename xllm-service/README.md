@@ -1,5 +1,4 @@
-<!-- Copyright 2022 JD Co.
-
+<!--
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this project except in compliance with the License.
 You may obtain a copy of the License at
@@ -79,46 +78,16 @@ cmake -S . -B build
 cmake --build build --target xllm_master_serving --parallel 8
 ```
 
---- 
-
-## 5. Contributing
-
-There are several ways you can contribute to xLLM:
-
-1. Reporting Issues (Bugs & Errors)
-2. Suggesting Enhancements
-3. Improving Documentation
-    + Fork the repository
-    + Add your view in document
-    + Send your pull request
-4. Writing Code
-    + Fork the repository
-    + Create a new branch
-    + Add your feature or improvement
-    + Send your pull request
-
-We appreciate all kinds of contributions! 🎉🎉🎉
 For deployment and configuration, see the [xLLM Service guide](https://docs.xllm-ai.com/en/xllm_service/getting_started/).
 
 ---
 
-## 6. Community & Support
+## 5. Community & Support
 
 If you encounter any issues along the way, you are welcomed to submit reproducible steps and log snippets in the project's Issues area, or contact the xLLM Core team directly via your internal Slack.
 
 ---
-## 7. About the Contributors
 
-Thanks to all the following [developers](https://github.com/jd-opensource/xllm-service/graphs/contributors) who have contributed to xLLM.
-<a href="https://github.com/jd-opensource/xllm-service/graphs/contributors">
-  <img src="https://contrib.rocks/image?repo=jd-opensource/xllm-service" />
-</a>
+## 6. License
 
----
-
-## 8. License
-
-[Apache License](LICENSE)
-
-#### xLLM is provided by JD.com 
-#### Thanks for your Contributions!
+[Apache License](../LICENSE)
