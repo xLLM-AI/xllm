@@ -34,7 +34,6 @@ limitations under the License.
 #include "core/framework/batch/shared_kv_mapping_tracker.h"
 #include "core/framework/config/eplb_config.h"
 #include "core/framework/config/model_config.h"
-#include "core/framework/config/scheduler_config.h"
 #include "core/framework/config/service_config.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/model/model_params_view.h"
@@ -791,10 +790,8 @@ void ForwardInputBuilder::extract_tokens_and_positions(
           << "MTP bootstrap decode input must contain current token";
       const int32_t token_id = token_ids[n_kv_cache_tokens];
       const bool is_fake_token = token_id < 0;
-      const bool allow_fake_token =
-          ::xllm::SchedulerConfig::get_instance().enable_schedule_overlap();
       if (is_fake_token) {
-        CHECK(allow_fake_token)
+        CHECK(sequence->enable_schedule_overlap())
             << "MTP bootstrap fake token is only allowed with schedule "
             << "overlap";
       } else {

@@ -254,6 +254,9 @@ class Sequence final {
   }
 
   bool is_graph_warmup() const { return sequence_params_.is_graph_warmup; }
+  bool enable_schedule_overlap() const {
+    return sequence_params_.enable_schedule_overlap;
+  }
   // get input embedding
   torch::Tensor get_input_embedding() const { return input_embedding_; }
   bool has_input_embedding() const { return input_embedding_.defined(); }
