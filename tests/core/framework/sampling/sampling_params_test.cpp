@@ -16,7 +16,6 @@ limitations under the License.
 
 #include "core/framework/sampling/sampling_params.h"
 
-#include <glog/logging.h>
 #include <gtest/gtest.h>
 #include <torch/torch.h>
 
@@ -32,52 +31,14 @@ TEST(SamplingParamsTest, NormalizesGreedyAndSmallTemperatureRows) {
   random.temperature = 0.001;
   random.min_p = 0.2;
   SamplingParameters params;
-  params.init({&greedy, &random}, {0, 1}, {}, {}, {});
+  params.init({&greedy, &random}, /*logits_indices=*/{0, 1}, {}, {});
   EXPECT_TRUE(
       torch::allclose(params.temperatures(), torch::tensor({0.0F, 0.01F})));
   EXPECT_TRUE(torch::allclose(params.min_p(), torch::tensor({0.0F, 0.2F})));
   EXPECT_TRUE(torch::equal(params.do_sample(), torch::tensor({false, true})));
   EXPECT_FALSE(params.top_k().defined());
   EXPECT_FALSE(params.top_p().defined());
-  EXPECT_FALSE(params.sampling_mode() == SamplingMode::RANDOM);
-  EXPECT_FALSE(params.sampling_mode() == SamplingMode::GREEDY);
-}
-
-TEST(SamplingParamsTest, MinimumConstraintsExpandForVerifyAndStayOffDrafts) {
-  SamplingParameters params;
-  params.logits_indices() = torch::arange(2, torch::kInt32);
-  params.min_token_positions() = torch::tensor({100, 200}, torch::kInt64);
-  params.min_tokens_remaining() = torch::tensor({3, 4}, torch::kInt64);
-  params.min_token_ids() = torch::tensor({{7, -1}, {8, 9}}, torch::kInt64);
-  params.bad_words() = torch::ones({2, 1, 2}, torch::kInt64);
-  params.bad_word_suffix() = torch::ones({2, 1}, torch::kInt64);
-  params.seeds() = torch::ones({2}, torch::kInt64);
-  for (const auto& field : kSamplingFields) {
-    if (!field.per_request) {
-      repeat_interleave_if_defined(field.member(params), /*repeats=*/3);
-    }
-  }
-  params.logits_indices() = torch::arange(6, torch::kInt32);
-  EXPECT_TRUE(torch::equal(
-      params.min_token_positions(),
-      torch::tensor({100, 100, 100, 200, 200, 200}, torch::kInt64)));
-  EXPECT_TRUE(torch::equal(params.min_tokens_remaining(),
-                           torch::tensor({3, 3, 3, 4, 4, 4}, torch::kInt64)));
-  EXPECT_TRUE(torch::equal(
-      params.min_token_ids(),
-      torch::tensor({{7, -1}, {7, -1}, {7, -1}, {8, 9}, {8, 9}, {8, 9}},
-                    torch::kInt64)));
-  for (const bool probabilistic : {false, true}) {
-    SamplingParameters draft = params;
-    prepare_draft_sampling(probabilistic, draft);
-    EXPECT_FALSE(draft.min_token_positions().defined());
-    EXPECT_FALSE(draft.min_tokens_remaining().defined());
-    EXPECT_FALSE(draft.min_token_ids().defined());
-    EXPECT_FALSE(draft.bad_words().defined());
-    EXPECT_FALSE(draft.bad_word_suffix().defined());
-    EXPECT_FALSE(draft.seeds().defined());
-  }
-  EXPECT_TRUE(params.min_token_ids().defined());
+  EXPECT_EQ(params.sampling_mode(), SamplingMode::MIXED);
 }
 
 TEST(SamplingParamsTest, DeviceTransferPreservesSamplingStateAndTensorTypes) {
@@ -161,38 +122,6 @@ TEST(SamplingParamsTest, DeviceTransferPreservesSamplingStateAndTensorTypes) {
   EXPECT_TRUE(transferred.logprobs());
   EXPECT_TRUE(transferred.is_embeddings());
   EXPECT_EQ(transferred.max_top_logprobs(), 3);
-}
-
-TEST(SamplingParamsTest, ReinitializationClearsPreviousBatchState) {
-  SamplingParameters params;
-  for (const auto& field : kSamplingFields) {
-    field.member(params) = torch::ones({2});
-  }
-  params.do_sample() = torch::tensor({true, false});
-
-  params.sampling_mode() = SamplingMode::MIXED;
-  params.logprobs() = true;
-  params.is_embeddings() = true;
-  params.max_top_logprobs() = 5;
-
-  RequestSamplingParam greedy;
-  greedy.temperature = 0.0F;
-
-  params.init({&greedy}, {7}, {}, {}, {});
-
-  EXPECT_TRUE(
-      torch::equal(params.logits_indices(), torch::tensor({7}, torch::kInt32)));
-  for (const auto& field : kSamplingFields) {
-    EXPECT_FALSE(field.member(params).defined());
-  }
-  EXPECT_FALSE(params.do_sample().defined());
-
-  EXPECT_EQ(params.sampling_mode(), SamplingMode::GREEDY);
-  EXPECT_FALSE(params.logprobs());
-  EXPECT_FALSE(params.is_embeddings());
-  EXPECT_EQ(params.max_top_logprobs(), 0);
-
-  EXPECT_TRUE(params.is_all_greedy());
 }
 
 }  // namespace xllm

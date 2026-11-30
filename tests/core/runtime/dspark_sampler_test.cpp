@@ -18,7 +18,6 @@ limitations under the License.
 
 #include <limits>
 
-#include "core/framework/sampling/sampling_params.h"
 #include "core/framework/speculative/draft_vocab_mapping.h"
 
 namespace xllm {
@@ -28,15 +27,14 @@ TEST(DraftVocabMappingTest, RemapsDifferentVocabulary) {
                                   /*draft_vocab_size=*/2,
                                   /*target_vocab_size=*/3,
                                   torch::Device(torch::kCPU));
-  SampleOutput output;
-  output.next_tokens = torch::tensor({0, 1}, torch::kInt64);
-  output.draft_logits = torch::tensor({{0.5f, -1.0f}, {1.0f, -0.5f}});
-  mapping.remap(output);
+  auto token_ids = torch::tensor(/*values=*/{0, 1}, /*options=*/torch::kInt64);
+  auto draft_logits = torch::tensor({{0.5f, -1.0f}, {1.0f, -0.5f}});
+  mapping.draft_id_to_target_id(token_ids, &draft_logits);
   const float missing = -std::numeric_limits<float>::infinity();
-  EXPECT_TRUE(
-      torch::equal(output.next_tokens, torch::tensor({2, 0}, torch::kInt64)));
   EXPECT_TRUE(torch::equal(
-      output.draft_logits,
+      token_ids, torch::tensor(/*values=*/{2, 0}, /*options=*/torch::kInt64)));
+  EXPECT_TRUE(torch::equal(
+      draft_logits,
       torch::tensor({{-1.0f, missing, 0.5f}, {-0.5f, missing, 1.0f}})));
 }
 

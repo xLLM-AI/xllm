@@ -399,16 +399,6 @@ std::shared_ptr<Request> LLMRequestFactory::create(
                         sp.source_xservice_addr);
     return nullptr;
   }
-  // Model-aware complement to verify_params' 2000 cap: an oversized top-k
-  // would throw inside the sampler and take the whole batch down with it.
-  if (const auto error =
-          sampling_param.top_logprobs_vocab_error(model_args_->vocab_size())) {
-    CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
-                        *error,
-                        sp.service_request_id,
-                        sp.source_xservice_addr);
-    return nullptr;
-  }
   const bool json_object = sampling_param.json_object;
   SchedulerParam scheduler_param = sp.to_scheduler_param();
 

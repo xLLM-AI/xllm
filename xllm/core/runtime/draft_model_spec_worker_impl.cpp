@@ -20,6 +20,7 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <filesystem>
 #include <mutex>
 #include <system_error>
@@ -248,23 +249,6 @@ DraftModelSpecWorkerImpl<TargetInput>::~DraftModelSpecWorkerImpl() {
   }
 }
 
-template <typename Input>
-std::optional<ForwardOutput> run_worker_no_sync_impl(
-    WorkerImpl& worker,
-    const Input& input,
-    Input& processed_input,
-    Stream& prepare_stream,
-    Stream& compute_stream,
-    WorkerImpl::ForwardCompletion completion) {
-  worker.prepare_work_before_execute(
-      input,
-      processed_input,
-      &prepare_stream,
-      /*record_ready_event=*/&prepare_stream != &compute_stream);
-  return worker.execute_no_sync_on_stream(
-      processed_input, compute_stream, completion);
-}
-
 template <typename TargetInput>
 void DraftModelSpecWorkerImpl<TargetInput>::drain_pending_execution() {
   SpeculativeWorkerImpl<TargetInput>::drain_pending_execution();
@@ -452,6 +436,12 @@ void DraftModelSpecWorkerImpl<TargetInput>::finalize_hierarchy_kv_transfers() {
 }
 
 template <typename TargetInput>
+EmbeddingCache::Retention
+DraftModelSpecWorkerImpl<TargetInput>::embedding_retention() const {
+  return EmbeddingCache::Retention::TOKENS_ONLY;
+}
+
+template <typename TargetInput>
 bool DraftModelSpecWorkerImpl<TargetInput>::allocate_pools(
     const KVCacheShape& kv_cache_shape,
     absl::FunctionRef<bool(WorkerImpl&, const KVCacheShape&)> allocate) {
@@ -485,12 +475,7 @@ bool DraftModelSpecWorkerImpl<TargetInput>::allocate_pools(
   }
 
   embedding_cache_ = std::make_unique<EmbeddingCache>(
-      kv_cache_shape.key_cache_shape()[0], requires_full_target_replay());
-  const int64_t placeholder_size = get_embedding_placeholder_size();
-  if (placeholder_size > 0) {
-    embedding_cache_->set_placeholder(
-        torch::zeros({placeholder_size}, torch::dtype(dtype_).device(device_)));
-  }
+      kv_cache_shape.key_cache_shape()[0], embedding_retention());
   if (target_allocated) {
     if (bind_vmm_group) {
       // The scheduler's block IDs address both caches. Bind their mappings
@@ -595,6 +580,76 @@ bool DraftModelSpecWorkerImpl<TargetInput>::prepare_model_decode_continuation(
 }
 
 template <typename TargetInput>
+void DraftModelSpecWorkerImpl<TargetInput>::prepare_verify_token_ids(
+    TargetInput& validate_input,
+    const torch::Tensor& draft_token_ids) {
+  const auto num_val_tokens = draft_token_ids.size(/*dim=*/1) + 1;
+  validate_input.token_ids
+      .view({draft_token_ids.size(/*dim=*/0), num_val_tokens})
+      .slice(/*dim=*/1, /*start=*/1)
+      .copy_(draft_token_ids, /*non_blocking=*/true);
+  validate_input.runtime.device_tensors_ready = true;
+}
+
+template <typename TargetInput>
+template <typename Input>
+std::optional<ForwardOutput>
+DraftModelSpecWorkerImpl<TargetInput>::step_no_sync(
+    WorkerImpl& worker,
+    const Input& input,
+    Input& processed_input,
+    Stream* prepare_stream,
+    WorkerImpl::ForwardCompletion completion) {
+  Stream& compute_stream = *compute_stream_;
+  Stream& input_stream = prepare_stream ? *prepare_stream : compute_stream;
+  worker.prepare_work_before_execute(
+      input, processed_input, &input_stream, &input_stream != &compute_stream);
+  return worker.execute_no_sync_on_stream(
+      processed_input, compute_stream, completion);
+}
+
+template <typename TargetInput>
+std::optional<ForwardOutput>
+DraftModelSpecWorkerImpl<TargetInput>::run_draft_forward(
+    const LlmForwardInput& input,
+    LlmForwardInput& draft_forward_input,
+    Stream* prepare_stream) {
+  return step_no_sync(*draft_impl_, input, draft_forward_input, prepare_stream);
+}
+
+template <typename TargetInput>
+ForwardOutput DraftModelSpecWorkerImpl<TargetInput>::run_target_forward(
+    const TargetInput& validate_input,
+    TargetInput& target_forward_input,
+    Stream* prepare_stream) {
+  auto output =
+      step_no_sync(*impl_, validate_input, target_forward_input, prepare_stream)
+          .value();
+  auto& embeddings = output.sample_output.embeddings;
+  if (embeddings.defined()) {
+    const int64_t num_verify_tokens = options_.num_speculative_tokens() + 1;
+    embeddings = embeddings.view(
+        {validate_input.sampling_params.num_sample_seqs() / num_verify_tokens,
+         num_verify_tokens,
+         embeddings.size(/*dim=*/-1)});
+  }
+  return output;
+}
+
+template <typename TargetInput>
+std::vector<int32_t>
+DraftModelSpecWorkerImpl<TargetInput>::read_accepted_prefix_lengths(
+    const typename SpeculativeWorkerImpl<TargetInput>::TargetModelParams&
+        params) const {
+  const auto& embedding = params.embedding;
+  if (embedding_cache_ && !embedding.embedding_ids.empty()) {
+    return embedding_cache_->read_accepted_prefix_lengths(
+        embedding.embedding_ids, embedding.request_ids);
+  }
+  return std::vector<int32_t>(params.meta.num_sequences, /*value=*/1);
+}
+
+template <typename TargetInput>
 std::optional<ForwardOutput>
 DraftModelSpecWorkerImpl<TargetInput>::finalize_step_output(
     ForwardOutput output,
@@ -626,7 +681,7 @@ void DraftModelSpecWorkerImpl<TargetInput>::update_decode_step_input(
   const bool positions_decoupled =
       !impl_->context_.get_model_args().rope_scaling_mrope_section().empty();
   const int32_t num_sequences = input.input_params.meta.num_sequences;
-  CHECK_EQ(last_states.size(), static_cast<size_t>(num_sequences))
+  CHECK_EQ(last_states.size(), static_cast<std::size_t>(num_sequences))
       << "decode context state count mismatch";
 
   std::vector<int32_t> token_ids_vec;
@@ -634,7 +689,7 @@ void DraftModelSpecWorkerImpl<TargetInput>::update_decode_step_input(
   std::vector<int32_t> kv_seq_lens_vec;
   token_ids_vec.reserve(num_sequences);
   positions_vec.reserve(num_sequences);
-  kv_seq_lens_vec.reserve(static_cast<size_t>(num_sequences));
+  kv_seq_lens_vec.reserve(static_cast<std::size_t>(num_sequences));
 
   const Slice<int32_t> input_token_ids = tensor_slice(input.token_ids_host);
   const Slice<int32_t> input_positions = tensor_slice(input.positions_host);
@@ -710,20 +765,24 @@ void DraftModelSpecWorkerImpl<TargetInput>::update_decode_step_input(
   input.runtime.device_tensors_ready = false;
 }
 
-template std::optional<ForwardOutput> run_worker_no_sync_impl(
-    WorkerImpl&,
-    const LlmForwardInput&,
-    LlmForwardInput&,
-    Stream&,
-    Stream&,
-    WorkerImpl::ForwardCompletion);
-template std::optional<ForwardOutput> run_worker_no_sync_impl(
-    WorkerImpl&,
-    const VlmForwardInput&,
-    VlmForwardInput&,
-    Stream&,
-    Stream&,
-    WorkerImpl::ForwardCompletion);
+template std::optional<ForwardOutput> DraftModelSpecWorkerImpl<
+    LlmForwardInput>::step_no_sync(WorkerImpl&,
+                                   const LlmForwardInput&,
+                                   LlmForwardInput&,
+                                   Stream*,
+                                   WorkerImpl::ForwardCompletion);
+template std::optional<ForwardOutput> DraftModelSpecWorkerImpl<
+    VlmForwardInput>::step_no_sync(WorkerImpl&,
+                                   const LlmForwardInput&,
+                                   LlmForwardInput&,
+                                   Stream*,
+                                   WorkerImpl::ForwardCompletion);
+template std::optional<ForwardOutput> DraftModelSpecWorkerImpl<
+    VlmForwardInput>::step_no_sync(WorkerImpl&,
+                                   const VlmForwardInput&,
+                                   VlmForwardInput&,
+                                   Stream*,
+                                   WorkerImpl::ForwardCompletion);
 
 template class DraftModelSpecWorkerImpl<LlmForwardInput>;
 template class DraftModelSpecWorkerImpl<VlmForwardInput>;

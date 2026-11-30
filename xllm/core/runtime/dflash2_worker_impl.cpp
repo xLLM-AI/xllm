@@ -13,14 +13,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-// DFlash2 draft selection: walks the candidate tree step by step, argmaxing
-// each row over the predecessor's edge distribution with Gumbel noise.
-// Model-specific knowledge lives here; the sampling directory holds only
-// the model-agnostic gumbel primitives it consumes.
-
 #include "runtime/dflash2_worker_impl.h"
 
-#include <c10/core/StreamGuard.h>
 #include <glog/logging.h>
 
 #include <limits>
@@ -30,112 +24,15 @@ limitations under the License.
 
 #include "common/metrics.h"
 #include "core/framework/model/causal_lm.h"
-#include "core/framework/model/model_type.h"
 #include "core/framework/sampling/logits_processor.h"
 #include "core/framework/sampling/sampler.h"
 #include "core/framework/sampling/sampling_params.h"
+#include "core/framework/speculative/rejection_sampler.h"
 #include "core/util/tensor_helper.h"
 #include "runtime/llm_worker_impl.h"
 #include "util/timer.h"
 
 namespace xllm {
-
-namespace {
-// The selector takes only temperature — truncation, penalties, and grammar
-// constraints belong to verification.
-std::pair<torch::Tensor, torch::Tensor> sample_dflash2_path(
-    const DFlash2CandidateOutput& candidates,
-    const SamplingParameters& sampling_params,
-    torch::Tensor gumbel_noise,
-    int64_t vocab_size) {
-  CHECK_EQ(candidates.candidate_ids.dim(), 3);
-  const int64_t batch_size = candidates.candidate_ids.size(0);
-  const int64_t num_steps = candidates.candidate_ids.size(1);
-  const int64_t top_k = candidates.candidate_ids.size(2);
-  CHECK_EQ(candidates.edge_logits.sizes(),
-           torch::IntArrayRef({batch_size, num_steps, top_k, top_k}));
-  const bool is_probabilistic_draft = gumbel_noise.defined();
-  if (is_probabilistic_draft) {
-    CHECK_EQ(gumbel_noise.sizes(),
-             torch::IntArrayRef({batch_size, num_steps, top_k}));
-  }
-  const torch::Device device = candidates.edge_logits.device();
-  const torch::TensorOptions float_options =
-      torch::TensorOptions().dtype(torch::kFloat32).device(device);
-
-  torch::Tensor edge_logits = candidates.edge_logits.to(torch::kFloat32);
-  if (sampling_params.temperatures().defined()) {
-    apply_temperatures(edge_logits, sampling_params.temperatures());
-  }
-  // log_softmax is monotone per row, so argmax(log_probs + noise) matches
-  // argmax(logits + noise); normalize only when q is reported.
-  torch::Tensor edge_log_probs =
-      is_probabilistic_draft ? torch::log_softmax(edge_logits, /*dim=*/-1)
-                             : edge_logits;
-
-  torch::Tensor token_ids =
-      torch::empty({batch_size, num_steps}, candidates.candidate_ids.options());
-  torch::Tensor draft_logits;
-  if (is_probabilistic_draft) {
-    draft_logits = torch::full({batch_size, num_steps, vocab_size},
-                               -std::numeric_limits<float>::infinity(),
-                               float_options);
-  }
-  torch::Tensor previous_indices =
-      torch::zeros({batch_size}, candidates.candidate_ids.options());
-
-  torch::Tensor greedy_rows;
-  torch::Tensor zero_log_probs;
-  const bool use_mixed_sampling =
-      is_probabilistic_draft &&
-      sampling_params.sampling_mode() == SamplingMode::MIXED;
-  if (use_mixed_sampling) {
-    greedy_rows = greedy_mask(sampling_params, device);
-    zero_log_probs = torch::zeros({batch_size, 1}, float_options);
-  }
-
-  for (int64_t step = 0; step < num_steps; ++step) {
-    torch::Tensor gather_indices = previous_indices.view({batch_size, 1, 1})
-                                       .expand({batch_size, 1, top_k});
-    torch::Tensor row_log_probs =
-        edge_log_probs.select(/*dim=*/1, /*index=*/step)
-            .gather(/*dim=*/1, gather_indices)
-            .squeeze(/*dim=*/1);
-    // gumbel_argmax consumes its noise buffer in place; each step's slice
-    // has no later reader, so no clone.
-    torch::Tensor sampled_indices =
-        is_probabilistic_draft
-            ? gumbel_argmax(row_log_probs,
-                            gumbel_noise.select(/*dim=*/1, /*index=*/step))
-            : greedy_sample(row_log_probs);
-
-    torch::Tensor step_candidates =
-        candidates.candidate_ids.select(/*dim=*/1, /*index=*/step);
-    torch::Tensor sampled_tokens =
-        index_select_2d(step_candidates, /*dim=*/1, sampled_indices);
-    if (is_probabilistic_draft) {
-      torch::Tensor step_log_probs = row_log_probs;
-      if (use_mixed_sampling) {
-        // Greedy rows embed a log-space one-hot (q = 1).
-        torch::Tensor one_hot =
-            torch::full({batch_size, top_k},
-                        -std::numeric_limits<float>::infinity(),
-                        float_options);
-        one_hot.scatter_(
-            /*dim=*/1, sampled_indices.view({batch_size, 1}), zero_log_probs);
-        step_log_probs = torch::where(greedy_rows, one_hot, step_log_probs);
-      }
-      draft_logits.select(/*dim=*/1, step)
-          .scatter_(/*dim=*/1, step_candidates, step_log_probs);
-    }
-    token_ids.select(/*dim=*/1, step).copy_(sampled_tokens);
-    previous_indices = sampled_indices;
-  }
-
-  return {std::move(token_ids), std::move(draft_logits)};
-}
-
-}  // namespace
 
 bool DFlash2WorkerImpl::init_model(const std::string& model_weights_path,
                                    int32_t random_seed,
@@ -158,67 +55,147 @@ bool DFlash2WorkerImpl::init_model(const std::string& model_weights_path,
   return result;
 }
 
-std::pair<torch::Tensor, torch::Tensor> DFlash2WorkerImpl::run_decode_draft(
-    const LlmForwardInput& input,
-    LlmForwardInput& validate_input,
-    LlmForwardInput& draft_forward_input) {
-  Timer draft_timer;
-  LlmForwardInput query_input;
-  prepare_query_inputs(input, query_input);
+std::optional<ForwardOutput> DFlash2WorkerImpl::run_draft_and_verify(
+    const LlmForwardInput& input) {
+  LlmForwardInput validate_input;
+  LlmForwardInput draft_forward_input;
+  torch::Tensor draft_token_ids;
+  torch::Tensor draft_logprobs;
+  torch::Tensor draft_token_logprobs;
+  torch::Tensor candidate_ids;
+  {
+    Timer draft_timer;
+    auto query_input = input.clone();
+    query_input.skip_sampling_for_logits_only = true;
+    prepare_query_inputs(query_input);
 
-  const int32_t batch_size = input.input_params.meta.num_sequences;
-  const int32_t num_speculative_tokens = options_.num_speculative_tokens();
-  CHECK_GT(batch_size, 0);
-  const torch::Tensor anchors = anchor_token_ids(input);
+    const int32_t batch_size = input.input_params.meta.num_sequences;
+    const int32_t num_speculative_tokens = options_.num_speculative_tokens();
+    const torch::Tensor anchors = anchor_token_ids(input);
 
-  const ModelArgs& draft_args = draft_impl_->context_.get_model_args();
-  const int64_t selector_top_k = draft_args.dflash2_selector_top_k();
-  c10::StreamGuard noise_guard = compute_stream_->set_stream_guard();
-  SamplingParameters draft_sampling_params = input.sampling_params;
-  prepare_draft_sampling(options_.enable_probabilistic_draft(),
-                         draft_sampling_params);
-  draft_sampling_params =
-      draft_sampling_params.to(draft_impl_->device(), torch::kFloat32);
-  torch::Tensor selector_noise;
-  if (draft_sampling_params.sampling_mode() != SamplingMode::GREEDY) {
-    selector_noise =
-        gumbel_noise(draft_sampling_params,
-                     {batch_size, num_speculative_tokens, selector_top_k},
-                     draft_impl_->device());
-    this->broadcast_spec_tokens(selector_noise);
+    const auto& draft_device = draft_impl_->device();
+    SamplingParameters draft_sampling_params = input.sampling_params;
+    prepare_draft_sampling(options_.enable_probabilistic_draft(),
+                           draft_sampling_params);
+    const auto temperatures =
+        safe_to(draft_sampling_params.temperatures(),
+                torch::device(draft_device).dtype(/*dtype=*/torch::kFloat32),
+                /*non_blocking=*/true);
+    const bool probabilistic =
+        draft_sampling_params.sampling_mode() != SamplingMode::GREEDY;
+    torch::Tensor selector_noise;
+    if (probabilistic) {
+      const auto selector_top_k =
+          draft_impl_->context_.get_model_args().dflash2_selector_top_k();
+      selector_noise =
+          gumbel_noise(draft_sampling_params,
+                       {batch_size, num_speculative_tokens, selector_top_k},
+                       draft_device);
+      this->broadcast_spec_tokens(selector_noise);
+    }
+
+    query_input.return_selected_hidden = true;
+    const ForwardOutput draft_output =
+        run_draft_forward(
+            query_input, draft_forward_input, prepare_stream_.get())
+            .value();
+    prepare_validate_inputs(input, validate_input);
+
+    const auto unary_logits =
+        draft_output.logits.view({batch_size,
+                                  num_speculative_tokens,
+                                  draft_output.logits.size(/*dim=*/-1)});
+    const auto hidden_states = draft_output.selected_hidden.view(
+        {batch_size,
+         num_speculative_tokens,
+         draft_output.selected_hidden.size(/*dim=*/-1)});
+
+    auto candidates = draft_impl_->get_causal_lm()->dflash2_candidates(
+        hidden_states, unary_logits, anchors);
+    const auto shape = candidates.candidate_ids.sizes();
+    const int64_t draft_width = shape[1];
+    const int64_t top_k = shape[2];
+    auto edge_scores = candidates.edge_logits.to(/*dtype=*/torch::kFloat32);
+    if (temperatures.defined()) {
+      apply_temperatures(edge_scores, temperatures);
+    }
+    if (probabilistic) {
+      edge_scores = torch::log_softmax(edge_scores, /*dim=*/-1);
+      if (!input.sampling_params.seeds().defined()) {
+        draft_logprobs = torch::empty(shape, edge_scores.options());
+      }
+    }
+
+    auto path_indices = torch::empty(shape.slice(/*N=*/0, /*M=*/2),
+                                     candidates.candidate_ids.options());
+    torch::Tensor previous_indices;
+    for (int64_t step = 0; step < draft_width; ++step) {
+      const auto step_scores = edge_scores.select(/*dim=*/1, step);
+      const auto candidate_scores =
+          step == 0
+              ? step_scores.select(/*dim=*/1, /*index=*/0)
+              : index_select_2d(
+                    step_scores,
+                    /*dim=*/1,
+                    previous_indices.unsqueeze(/*dim=*/1).expand({-1, top_k}));
+      if (probabilistic) {
+        auto noise = selector_noise.select(/*dim=*/1, step);
+        previous_indices =
+            torch::sub_out(noise, candidate_scores, noise).argmax(/*dim=*/-1);
+      } else {
+        previous_indices = candidate_scores.argmax(/*dim=*/-1);
+      }
+      path_indices.select(/*dim=*/1, step).copy_(previous_indices);
+      if (draft_logprobs.defined()) {
+        draft_logprobs.select(/*dim=*/1, step).copy_(candidate_scores);
+      }
+    }
+
+    draft_token_ids =
+        index_select_2d(candidates.candidate_ids, /*dim=*/-1, path_indices);
+    if (draft_logprobs.defined()) {
+      draft_token_logprobs =
+          index_select_2d(draft_logprobs, /*dim=*/-1, path_indices);
+      candidate_ids = std::move(candidates.candidate_ids);
+    }
+    COUNTER_ADD(speculative_execution_latency_seconds_draft,
+                draft_timer.elapsed_seconds());
   }
-
-  query_input.skip_sampling_for_logits_only = true;
-  query_input.return_selected_hidden = true;
-  std::optional<ForwardOutput> draft_output =
-      run_worker_no_sync_impl(*draft_impl_,
-                              query_input,
-                              draft_forward_input,
-                              *prepare_stream_,
-                              *compute_stream_);
-  CHECK(draft_output.has_value());
-  CHECK(draft_output->logits.defined());
-  CHECK(draft_output->selected_hidden.defined())
-      << "DFlash2 requires selected pre-lm-head hidden states.";
-  prepare_validate_inputs(input, validate_input);
-
-  torch::Tensor unary_logits = draft_output->logits.view(
-      {batch_size, num_speculative_tokens, draft_output->logits.size(-1)});
-  torch::Tensor hidden_states = draft_output->selected_hidden.view(
-      {batch_size,
-       num_speculative_tokens,
-       draft_output->selected_hidden.size(-1)});
-
-  const DFlash2CandidateOutput candidates =
-      draft_impl_->get_causal_lm()->dflash2_candidates(
-          hidden_states, unary_logits, anchors);
-  auto draft_proposal = sample_dflash2_path(candidates,
-                                            draft_sampling_params,
-                                            selector_noise,
-                                            unary_logits.size(/*dim=*/-1));
-  COUNTER_ADD(speculative_execution_latency_seconds_draft,
-              draft_timer.elapsed_seconds());
-  return draft_proposal;
+  LlmForwardInput target_forward_input;
+  auto target =
+      run_target_forward(draft_token_ids, validate_input, target_forward_input);
+  Timer validation_timer;
+  SampleOutput sample;
+  if (draft_logprobs.defined()) {
+    const auto [grouped_logits, raw_logprobs] = prepare_target_logits(
+        input.sampling_params, draft_token_ids, target.logits);
+    auto [first_reject, final_logits, rejected_draft_index, valid_reject] =
+        prepare_resample_inputs(
+            draft_token_ids, grouped_logits, {}, draft_token_logprobs);
+    const auto indices = rejected_draft_index.expand(
+        {candidate_ids.size(/*dim=*/0), candidate_ids.size(/*dim=*/-1)});
+    const auto vocab_indices =
+        index_select_2d(candidate_ids, /*dim=*/1, indices)
+            .to(/*dtype=*/torch::kLong);
+    auto proposal = index_select_2d(draft_logprobs, /*dim=*/1, indices);
+    proposal.masked_fill_(valid_reject.logical_not(),
+                          -std::numeric_limits<float>::infinity());
+    auto target_candidates = final_logits.gather(/*dim=*/1, vocab_indices);
+    compute_residual_log_weights(target_candidates, std::move(proposal));
+    final_logits.scatter_(/*dim=*/1, vocab_indices, target_candidates);
+    sample = finalize_rejection_sample(input.sampling_params,
+                                       draft_token_ids,
+                                       grouped_logits,
+                                       raw_logprobs,
+                                       first_reject,
+                                       final_logits);
+  } else {
+    sample = xllm::rejection_sample(
+        input.sampling_params, draft_token_ids, {}, target.logits);
+  }
+  COUNTER_ADD(speculative_execution_latency_seconds_validation,
+              validation_timer.elapsed_seconds());
+  return finalize_verify(input, std::move(target), std::move(sample));
 }
 
 }  // namespace xllm

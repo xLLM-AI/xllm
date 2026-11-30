@@ -860,11 +860,7 @@ void ForwardInputBuilder::handle_sampling_parameters(Sequence* sequence,
   BuilderState& state = state_ptr ? *state_ptr : state_;
 
   state.sampling.append(
-      sequence->sampling_param(),
-      static_cast<int32_t>(state.flatten_tokens_vec.size() - 1),
-      need_unique_tokens_ ? &sequence->token_to_count_map() : nullptr,
-      /*excluded_counts=*/nullptr,
-      sequence);
+      *sequence, static_cast<int32_t>(state.flatten_tokens_vec.size() - 1));
   state.sample_sequence_ids.emplace_back(sequence->sample_sequence_id());
   const int32_t sampled_input_token = state.flatten_tokens_vec.back();
   state.sample_prior_output_rows.emplace_back(
@@ -1152,7 +1148,7 @@ Input ForwardInputBuilder::build_forward_input() {
   // Setup block tables
   util::pad_2d_vector(state_.block_tables_vec, /*pad_value=*/0);
   input_params.attention.device.block_tables =
-      create_2d_tensor(state_.block_tables_vec, torch::kInt);
+      create_2d_tensor(state_.block_tables_vec);
   input_params.attention.host.block_tables =
       input_params.attention.device.block_tables;
 
@@ -1164,7 +1160,7 @@ Input ForwardInputBuilder::build_forward_input() {
     const int32_t padding_page = *state_.shared_full_read_padding_page;
     util::pad_2d_vector(state_.shared_full_block_tables, padding_page);
     input_params.attention.host.shared_full_block_table =
-        create_2d_tensor(state_.shared_full_block_tables, torch::kInt);
+        create_2d_tensor(state_.shared_full_block_tables);
     input_params.attention.host.shared_full_slot_mapping =
         make_cpu_tensor(state_.shared_full_slot_mapping);
     input_params.attention.host.shared_full_read_padding_page = padding_page;
@@ -1221,7 +1217,7 @@ Input ForwardInputBuilder::build_forward_input() {
   forward_input.transfer_kv_infos = std::move(state_.transfer_kv_infos);
 
   if (!state_.sampling.empty()) {
-    forward_input.sampling_params = state_.sampling.build();
+    forward_input.sampling_params = std::move(state_.sampling).build();
     forward_input.sample_sequence_ids = std::move(state_.sample_sequence_ids);
     forward_input.sample_prior_output_rows =
         std::move(state_.sample_prior_output_rows);

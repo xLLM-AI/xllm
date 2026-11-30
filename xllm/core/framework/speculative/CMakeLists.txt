@@ -14,7 +14,6 @@ cc_library(
     embedding_cache.h
     metrics.h
     verify_layout.h
-    spec_verify.h
   SRCS
     draft_config.cpp
     draft_vocab_mapping.cpp
@@ -25,7 +24,6 @@ cc_library(
     embedding_cache.cpp
     metrics.cpp
     verify_layout.cpp
-    spec_verify.cpp
   DEPS
     Threads::Threads
     torch

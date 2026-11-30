@@ -32,7 +32,6 @@ limitations under the License.
 #include "core/common/global_flags.h"
 #include "core/framework/config/kernel_config.h"
 #include "core/framework/config/speculative_config.h"
-#include "core/framework/speculative/spec_verify.h"
 #include "core/kernels/npu/tilelang/tilelang_ops_api.h"
 #include "core/layers/common/expanded_decode_metadata_builder.h"
 #include "core/runtime/decode_graph_bucket.h"
@@ -95,6 +94,12 @@ int32_t get_mla_capture_kv_seq_len_bucket(const ModelParamsView& params,
 }
 
 // GraphPersistentParam implementation
+int64_t speculative_verify_block_table_capacity(int64_t max_position_embeddings,
+                                                int64_t block_size) {
+  CHECK_GT(max_position_embeddings, 0);
+  return util::ceil_div(max_position_embeddings, block_size) + 1;
+}
+
 GraphPersistentParam::GraphPersistentParam(const ModelArgs& args,
                                            const torch::Device& device,
                                            const runtime::Options& options,

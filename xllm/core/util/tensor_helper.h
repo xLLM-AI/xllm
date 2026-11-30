@@ -102,8 +102,12 @@ inline torch::Tensor make_cpu_tensor_with_options(
 }  // namespace detail
 
 template <typename T>
-inline torch::Tensor create_2d_tensor(const std::vector<std::vector<T>>& vec,
-                                      torch::ScalarType dtype) {
+constexpr torch::ScalarType get_scalar_type() {
+  return c10::CppTypeToScalarType<T>::value;
+}
+
+template <typename T>
+inline torch::Tensor create_2d_tensor(const std::vector<std::vector<T>>& vec) {
   if (vec.empty()) {
     return {};
   }
@@ -111,14 +115,14 @@ inline torch::Tensor create_2d_tensor(const std::vector<std::vector<T>>& vec,
   const size_t n_cols = vec[0].size();
   auto tensor =
       torch::empty({static_cast<int64_t>(n_rows), static_cast<int64_t>(n_cols)},
-                   detail::pinned_cpu_options(dtype));
-  // Fill the contiguous pinned buffer row-by-row with a plain memcpy. The
-  // element type T must match `dtype`'s storage; every current caller pairs
-  // int32_t with kInt and int64_t with kInt64. Copying directly avoids a
-  // per-row pinned allocation plus an autograd-aware `tensor[i] = ...`
-  // indexed assignment, which dominated large-batch input building.
-  CHECK_EQ(tensor.element_size(), sizeof(T))
-      << "create_2d_tensor element type does not match dtype storage size";
+                   detail::pinned_cpu_options(get_scalar_type<T>()));
+  if (n_cols == 0) {
+    CHECK(std::all_of(vec.begin() + 1, vec.end(), [](const auto& row) {
+      return row.empty();
+    }));
+    return tensor;
+  }
+  // Copy directly into pinned storage to avoid per-row tensor allocation.
   auto* dst = static_cast<T*>(tensor.data_ptr());
   for (size_t i = 0; i < n_rows; ++i) {
     CHECK_EQ(vec[i].size(), n_cols);
@@ -155,26 +159,10 @@ inline torch::Tensor safe_to(const torch::Tensor& t,
   return t.defined() ? t.to(options, non_blocking) : t;
 }
 
-// Repeat defined tensors while preserving undefined optional fields. Repeats
-// can be a scalar count or a tensor of per-row counts; dim follows LibTorch.
-template <typename Repeats>
-inline void repeat_interleave_if_defined(torch::Tensor& tensor,
-                                         const Repeats& repeats,
-                                         int64_t dim = 0) {
-  if (tensor.defined()) {
-    tensor = tensor.repeat_interleave(repeats, dim);
-  }
-}
-
 // Copies directly into independent contiguous storage, detached from autograd.
 inline torch::Tensor clone_contiguous_detached_tensor(
     const torch::Tensor& tensor) {
   return tensor.detach().clone(torch::MemoryFormat::Contiguous);
-}
-
-template <typename T>
-constexpr torch::ScalarType get_scalar_type() {
-  return c10::CppTypeToScalarType<T>::value;
 }
 
 // Pageable: pinned only pays off as a non_blocking H2D source; paths that
@@ -207,14 +195,6 @@ inline std::vector<int64_t> batch_broadcast_shape(int64_t batch, int64_t ndim) {
   std::vector<int64_t> shape{batch};
   shape.insert(shape.end(), ndim - 1, 1);
   return shape;
-}
-
-// [batch, X, ...] -> [batch, width, X, ...] stride-0 grouped view.
-inline torch::Tensor expand_batch_to_tokens(const torch::Tensor& tensor,
-                                            int64_t width) {
-  std::vector<int64_t> sizes = tensor.sizes().vec();
-  sizes.insert(sizes.begin() + 1, width);
-  return tensor.unsqueeze(/*dim=*/1).expand(sizes);
 }
 
 // Stages a host vector onto the device with an async H2D copy from a pinned
@@ -510,15 +490,15 @@ inline torch::Tensor get_tensor_from_blob(const std::vector<int64_t>& dims,
   CHECK(owner.defined())
       << "get_tensor_from_blob requires a valid owner tensor";
 
+#if defined(USE_CUDA) || defined(USE_DCU)
+  constexpr auto device_type = torch::kCUDA;
+#else
+  constexpr auto device_type = torch::kPrivateUse1;
+#endif
   auto options = torch::TensorOptions()
                      .dtype(dtype)
-#if defined(USE_CUDA) || defined(USE_DCU)
-                     .device(torch::kCUDA)
-#else
-                     .device(torch::kPrivateUse1)
-#endif
-                     .requires_grad(
-                         /*requires_grad=*/false);
+                     .device(device_type)
+                     .requires_grad(/*requires_grad=*/false);
   auto owner_ref = owner;
   auto deleter = [owner_ref](void*) {};
   return torch::from_blob(const_cast<void*>(dev_addr), dims, deleter, options);

@@ -27,71 +27,9 @@ limitations under the License.
 
 #include "core/framework/sampling/sampling_params.h"
 #include "core/kernels/ops_api.h"
+#include "core/util/tensor_helper.h"
 
 namespace xllm {
-
-void apply_frequency_presence_penalties(
-    torch::Tensor& logits,
-    const torch::Tensor& unique_token_ids,
-    const torch::Tensor& unique_token_counts,
-    const torch::Tensor& frequency_penalties,
-    const torch::Tensor& presence_penalties) {
-  const torch::Tensor penalty =
-      unique_token_counts * frequency_penalties.unsqueeze(-1) +
-      (unique_token_counts > 0) * presence_penalties.unsqueeze(-1);
-  // Padded zero-count entries must never overwrite a real token's penalty.
-  // dim=-1 serves both the flat and grouped domains; on the grouped domain
-  // the index gains a width axis via a stride-0 expand (no materialization).
-  const torch::Tensor src = (-penalty).to(logits.scalar_type());
-  logits.scatter_add_(
-      /*dim=*/-1,
-      unique_token_ids,
-      unique_token_ids.dim() == src.dim() + 1
-          ? expand_batch_to_tokens(src, unique_token_ids.size(1))
-          : src);
-}
-
-void apply_min_token_block(torch::Tensor& logits,
-                           const torch::Tensor& ids,
-                           const torch::Tensor& min_tokens_remaining) {
-  CHECK(min_tokens_remaining.defined());
-  CHECK_EQ(ids.dim(), 2);
-  CHECK_EQ(ids.size(0), logits.size(0));
-  CHECK_EQ(min_tokens_remaining.numel(), logits.size(0));
-  const auto active =
-      torch::logical_and(ids.ge(0), min_tokens_remaining.gt(0).unsqueeze(-1));
-  const auto bias =
-      torch::zeros(ids.sizes(), logits.options())
-          .masked_fill(active, -std::numeric_limits<float>::infinity());
-  // Additive, not scatter-assign: padding maps to index 0, and assignment
-  // could race a real stop id 0 back to unblocked.
-  torch::Tensor index = ids.clamp_min(0);
-  torch::Tensor src = bias;
-  if (logits.dim() == index.dim() + 1) {
-    index = expand_batch_to_tokens(index, logits.size(1));
-    src = expand_batch_to_tokens(bias, logits.size(1));
-  }
-  logits.scatter_add_(/*dim=*/-1, index, src);
-}
-
-void apply_repetition_penalties(torch::Tensor& logits,
-                                const torch::Tensor& unique_token_ids,
-                                const torch::Tensor& penalties,
-                                const torch::Tensor& unique_token_ids_lens) {
-  const torch::Tensor scores = logits.gather(/*dim=*/-1, unique_token_ids);
-  const torch::Tensor factors = penalties.unsqueeze(-1);
-  torch::Tensor delta =
-      torch::where(scores < 0, scores * factors, scores / factors) - scores;
-  delta.masked_fill_(~torch::isfinite(scores), 0);
-  if (unique_token_ids_lens.defined()) {
-    const torch::Tensor positions =
-        torch::arange(unique_token_ids.size(-1), unique_token_ids.options());
-    delta.masked_fill_(
-        positions.unsqueeze(0) >= unique_token_ids_lens.unsqueeze(-1), 0);
-  }
-  logits.scatter_add_(
-      /*dim=*/-1, unique_token_ids, delta.to(logits.scalar_type()));
-}
 
 // Rank-generic min-p ([batch] scalars broadcast like apply_temperatures).
 void apply_min_p(torch::Tensor& logits, const torch::Tensor& min_p) {
@@ -245,46 +183,67 @@ namespace {
 
 void apply_prefix_penalties(torch::Tensor& logits,
                             const SamplingParameters& params) {
-  if (!params.prefix_tokens().defined() ||
-      (!params.repetition_penalties().defined() &&
-       !params.frequency_penalties().defined())) {
+  const auto& prefix = params.prefix_tokens();
+  if (!prefix.defined()) {
     return;
   }
-  const auto& prefix = params.prefix_tokens();
-  for (int64_t column = 0; column < prefix.size(1); ++column) {
+  const bool has_repetition = params.repetition_penalties().defined();
+  const bool has_frequency = params.frequency_penalties().defined();
+  if (!has_repetition && !has_frequency) {
+    return;
+  }
+  const int64_t num_prefix_tokens = prefix.size(/*dim=*/1);
+  if (num_prefix_tokens == 0) {
+    return;
+  }
+
+  const auto& base_ids = params.unique_token_ids();
+  const torch::Tensor valid_base =
+      has_repetition
+          ? torch::arange(base_ids.size(/*dim=*/1), prefix.options())
+                .unsqueeze(/*dim=*/0)
+                .lt(params.unique_token_ids_lens().unsqueeze(/*dim=*/1))
+          : torch::Tensor();
+  const torch::Tensor counted_base =
+      has_frequency ? params.unique_token_counts().gt(/*other=*/0)
+                    : torch::Tensor();
+  const auto repetition =
+      has_repetition ? params.repetition_penalties().unsqueeze(/*dim=*/1)
+                     : torch::Tensor();
+  const auto frequency = has_frequency
+                             ? params.frequency_penalties().unsqueeze(/*dim=*/1)
+                             : torch::Tensor();
+  const auto presence = has_frequency
+                            ? params.presence_penalties().unsqueeze(/*dim=*/1)
+                            : torch::Tensor();
+  for (int64_t column = 0; column < num_prefix_tokens; ++column) {
     const torch::Tensor token = prefix.select(1, column).unsqueeze(1);
     const torch::Tensor index = token.clamp_min(0);
-    const torch::Tensor in_base = params.unique_token_ids().eq(token);
-    const torch::Tensor valid_base =
-        torch::arange(params.unique_token_ids().size(1), index.options())
-            .unsqueeze(0)
-            .lt(params.unique_token_ids_lens().unsqueeze(1));
+    const torch::Tensor valid_token = token.ge(/*other=*/0);
+    const torch::Tensor in_base = base_ids.eq(token);
     const torch::Tensor in_prefix =
         prefix.narrow(1, 0, column).eq(token).any(/*dim=*/1, /*keepdim=*/true);
-    if (params.repetition_penalties().defined()) {
-      const torch::Tensor fresh = token.ge(0).logical_and(
+    if (has_repetition) {
+      const torch::Tensor fresh = valid_token.logical_and(
           (in_base.logical_and(valid_base).any(1, true).logical_or(in_prefix))
               .logical_not());
       const torch::Tensor scores = logits.gather(1, index);
-      const torch::Tensor penalty = params.repetition_penalties().unsqueeze(1);
       torch::Tensor delta =
-          torch::where(scores < 0, scores * penalty, scores / penalty) - scores;
+          torch::where(scores < 0, scores * repetition, scores / repetition) -
+          scores;
       delta.masked_fill_(torch::isfinite(scores).logical_not(), 0);
       logits.scatter_add_(
           1, index, torch::where(fresh, delta, 0).to(logits.scalar_type()));
     }
-    if (params.frequency_penalties().defined()) {
-      const torch::Tensor seen =
-          in_base.logical_and(params.unique_token_counts().gt(0))
-              .any(1, true)
-              .logical_or(in_prefix);
-      const torch::Tensor penalty =
-          params.frequency_penalties().unsqueeze(1) +
-          params.presence_penalties().unsqueeze(1) * seen.logical_not();
-      logits.scatter_add_(
-          1,
-          index,
-          torch::where(token.ge(0), -penalty, 0).to(logits.scalar_type()));
+    if (has_frequency) {
+      const torch::Tensor seen = in_base.logical_and(counted_base)
+                                     .any(/*dim=*/1, /*keepdim=*/true)
+                                     .logical_or(in_prefix);
+      const torch::Tensor penalty = frequency + presence * seen.logical_not();
+      logits.scatter_add_(/*dim=*/1,
+                          index,
+                          torch::where(valid_token, -penalty, /*other=*/0)
+                              .to(logits.scalar_type()));
     }
   }
 }
@@ -305,8 +264,7 @@ void apply_bad_words(torch::Tensor& logits, const SamplingParameters& params) {
   }
   const torch::Tensor bias =
       torch::zeros(ids.sizes(), logits.options())
-          .masked_fill(matches.logical_and(ids.ge(0)),
-                       -std::numeric_limits<float>::infinity());
+          .masked_fill(matches, -std::numeric_limits<float>::infinity());
   logits.scatter_add_(/*dim=*/1, ids.clamp_min(0), bias);
 }
 
@@ -317,50 +275,45 @@ void apply_sampling_penalties(torch::Tensor& logits,
   if (params.logits_bias().defined()) {
     logits.add_(params.logits_bias());
   }
-  if (params.min_token_ids().defined()) {
-    apply_min_token_block(
-        logits, params.min_token_ids(), params.min_tokens_remaining());
+  if (const auto& ids = params.min_token_ids(); ids.defined()) {
+    const auto& remaining = params.min_tokens_remaining();
+    CHECK_EQ(ids.dim(), 2);
+    CHECK_EQ(ids.size(/*dim=*/0), logits.size(/*dim=*/0));
+    CHECK_EQ(remaining.numel(), logits.size(/*dim=*/0));
+    const auto active =
+        ids.ge(/*other=*/0)
+            .logical_and(remaining.gt(/*other=*/0).unsqueeze(/*dim=*/-1));
+    const auto bias =
+        torch::zeros(ids.sizes(), logits.options())
+            .masked_fill(active, -std::numeric_limits<float>::infinity());
+    // Padding aliases stop token 0 and must not overwrite its mask.
+    logits.scatter_add_(/*dim=*/-1, ids.clamp_min(/*min=*/0), bias);
   }
+  const auto& ids = params.unique_token_ids();
   // Apply repetition before frequency and presence penalties.
-  if (params.repetition_penalties().defined()) {
-    apply_repetition_penalties(logits,
-                               params.unique_token_ids(),
-                               params.repetition_penalties(),
-                               params.unique_token_ids_lens());
+  if (const auto& penalties = params.repetition_penalties();
+      penalties.defined()) {
+    const auto scores = logits.gather(/*dim=*/-1, ids);
+    const auto factors = penalties.unsqueeze(/*dim=*/-1);
+    auto delta =
+        torch::where(scores < 0, scores * factors, scores / factors) - scores;
+    delta.masked_fill_(~torch::isfinite(scores), /*value=*/0);
+    const auto positions = torch::arange(ids.size(/*dim=*/-1), ids.options());
+    delta.masked_fill_(positions.unsqueeze(/*dim=*/0) >=
+                           params.unique_token_ids_lens().unsqueeze(/*dim=*/-1),
+                       /*value=*/0);
+    logits.scatter_add_(/*dim=*/-1, ids, delta.to(logits.scalar_type()));
   }
-
-  if (params.frequency_penalties().defined()) {
-    apply_frequency_presence_penalties(logits,
-                                       params.unique_token_ids(),
-                                       params.unique_token_counts(),
-                                       params.frequency_penalties(),
-                                       params.presence_penalties());
+  if (const auto& frequency = params.frequency_penalties();
+      frequency.defined()) {
+    const auto& counts = params.unique_token_counts();
+    const auto penalty =
+        counts * frequency.unsqueeze(/*dim=*/-1) +
+        (counts > 0) * params.presence_penalties().unsqueeze(/*dim=*/-1);
+    logits.scatter_add_(/*dim=*/-1, ids, (-penalty).to(logits.scalar_type()));
   }
   apply_prefix_penalties(logits, params);
   apply_bad_words(logits, params);
-}
-
-void apply_logits_transforms(torch::Tensor& logits,
-                             const torch::Tensor& temperatures,
-                             const torch::Tensor& min_p,
-                             const torch::Tensor& top_k,
-                             const torch::Tensor& top_p) {
-  const bool has_transforms = temperatures.defined() || min_p.defined() ||
-                              top_k.defined() || top_p.defined();
-  if (has_transforms) {
-    kernel::FusedLogitsTransformParams transform_params{
-        logits, temperatures, min_p, top_k, top_p};
-    if (kernel::supports_fused_logits_transform(transform_params)) {
-      // Falling through would apply the same transforms a second time.
-      kernel::fused_logits_transform(transform_params);
-      return;
-    }
-  }
-  if (temperatures.defined()) {
-    apply_temperatures(logits, temperatures);
-  }
-  apply_min_p(logits, min_p);
-  apply_top_k_top_p(logits, top_k, top_p);
 }
 
 void process_logits(torch::Tensor& logits, const SamplingParameters& params) {
@@ -371,11 +324,26 @@ void process_logits(torch::Tensor& logits, const SamplingParameters& params) {
   if (params.is_all_greedy()) {
     return;
   }
-  apply_logits_transforms(logits,
-                          params.temperatures(),
-                          params.min_p(),
-                          params.top_k(),
-                          params.top_p());
+
+  const auto& temperatures = params.temperatures();
+  const auto& min_p = params.min_p();
+  const auto& top_k = params.top_k();
+  const auto& top_p = params.top_p();
+  if (!temperatures.defined() && !min_p.defined() && !top_k.defined() &&
+      !top_p.defined()) {
+    return;
+  }
+  kernel::FusedLogitsTransformParams transform_params{
+      logits, temperatures, min_p, top_k, top_p};
+  if (kernel::supports_fused_logits_transform(transform_params)) {
+    kernel::fused_logits_transform(transform_params);
+    return;
+  }
+  if (temperatures.defined()) {
+    apply_temperatures(logits, temperatures);
+  }
+  apply_min_p(logits, min_p);
+  apply_top_k_top_p(logits, top_k, top_p);
 }
 
 }  // namespace xllm

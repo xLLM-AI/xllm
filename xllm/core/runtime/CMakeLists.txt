@@ -68,6 +68,7 @@ cc_library(
     executor_impl_factory.cpp
     base_executor_impl.cpp
     vlm_executor_impl.cpp
+    graph_execution_input.cpp
     dit_executor.cpp
     $<$<BOOL:${USE_NPU}>:acl_graph_executor_impl.cpp>
     $<$<BOOL:${USE_NPU}>:acl_graph_persistent_param.cpp>

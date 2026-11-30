@@ -41,13 +41,11 @@ TEST(RejectionSamplerTest, Basic) {
   // (always rejected, recovery deterministic from the one-hot residual).
   const auto draft_token_ids =
       torch::tensor({{1, 2, 3}}, options.dtype(torch::kInt64));
-  // shape: [1, 3, 5]
   auto draft_probs = torch::tensor({{0.0f, 1.0f, 0.0f, 0.0f, 0.0f},
                                     {0.0f, 0.0f, 1.0f, 0.0f, 0.0f},
                                     {0.0f, 0.0f, 0.0f, 1.0f, 0.0f}},
                                    options)
                          .reshape({1, 3, 5});
-  // shape: [1, 3, 5]; the last row doubles as the bonus distribution.
   auto target_probs = torch::tensor({{0.0f, 1.0f, 0.0f, 0.0f, 0.0f},
                                      {0.0f, 0.0f, 1.0f, 0.0f, 0.0f},
                                      {1.0f, 0.0f, 0.0f, 0.0f, 0.0f}},
@@ -89,10 +87,9 @@ TEST(RejectionSamplerTest, Greedy) {
   int64_t batch_size = 2;
   int64_t n_speculative_tokens = 3;
   int64_t vocab_size = 4;
-  int64_t n_bonus_tokens = 1;
 
-  torch::Tensor full_logits = torch::randn(
-      {batch_size, n_speculative_tokens + n_bonus_tokens, vocab_size}, options);
+  torch::Tensor full_logits =
+      torch::randn({batch_size, n_speculative_tokens + 1, vocab_size}, options);
   const auto draft_token_ids =
       full_logits.argmax(/*dim=*/-1)
           .slice(/*dim=*/-1, /*start=*/0, /*end=*/n_speculative_tokens);
@@ -103,22 +100,6 @@ TEST(RejectionSamplerTest, Greedy) {
 
   EXPECT_TRUE(
       torch::allclose(output.next_tokens, full_logits.argmax(/*dim=*/-1)));
-  // Full-width acceptance, not the clamped gather index of width - 1.
-  EXPECT_TRUE(
-      torch::equal(output.num_accepted_tokens,
-                   torch::full({batch_size, 1},
-                               static_cast<int64_t>(n_speculative_tokens),
-                               options.dtype(torch::kInt32))));
-  const auto no_draft = rejection_sample(
-      rejection_params,
-      draft_token_ids.narrow(/*dim=*/1, /*start=*/0, /*length=*/0),
-      {},
-      flatten_rows(full_logits.narrow(/*dim=*/1,
-                                      /*start=*/0,
-                                      /*length=*/1)));
-  EXPECT_TRUE(torch::equal(
-      no_draft.num_accepted_tokens,
-      torch::zeros({batch_size, 1}, options.dtype(torch::kInt32))));
 }
 
 TEST(RejectionSamplerTest, GreedyFromTokenIds) {
@@ -147,9 +128,6 @@ TEST(RejectionSamplerTest, GreedyFromTokenIds) {
   EXPECT_TRUE(
       torch::equal(output.next_tokens,
                    torch::tensor({{1, 4, -1, -1}, {2, -1, -1, -1}}, device)));
-  EXPECT_TRUE(torch::equal(
-      output.num_accepted_tokens,
-      torch::tensor({{1}, {0}}, torch::dtype(torch::kInt32).device(device))));
 }
 
 TEST(RejectionSamplerTest, RandomForwardUsesGreedyDraftWithoutDraftProbs) {

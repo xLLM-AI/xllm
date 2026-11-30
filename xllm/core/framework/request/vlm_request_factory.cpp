@@ -302,16 +302,6 @@ std::shared_ptr<Request> VLMRequestFactory::build_request(
                         sp.source_xservice_addr);
     return nullptr;
   }
-  // Model-aware complement to verify_params' 2000 cap: an oversized top-k
-  // would throw inside the sampler and take the whole batch down with it.
-  if (const auto error =
-          sampling_param.top_logprobs_vocab_error(model_args_->vocab_size())) {
-    CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
-                        *error,
-                        sp.service_request_id,
-                        sp.source_xservice_addr);
-    return nullptr;
-  }
 
   std::optional<StoppingChecker> stopping_checker = build_stopping_checker(
       sp, effective_max_tokens, generated_context_len, callback);

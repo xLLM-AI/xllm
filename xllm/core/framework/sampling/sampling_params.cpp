@@ -32,59 +32,37 @@ namespace xllm {
 
 namespace {
 
-void check_host_tensor(const torch::Tensor& tensor,
-                       torch::ScalarType scalar_type) {
-  CHECK(tensor.defined());
-  CHECK(tensor.device().is_cpu()) << "token_at requires a CPU tensor";
-  CHECK(tensor.is_contiguous())
-      << "token_at requires contiguous tensor storage";
-  CHECK(tensor.scalar_type() == scalar_type)
-      << "token_at tensor dtype does not match its output field";
-}
-
-void check_next_tokens(const torch::Tensor& next_tokens, int64_t rank) {
-  CHECK(next_tokens.defined());
-  CHECK(next_tokens.device().is_cpu()) << "token_at requires CPU next_tokens";
-  CHECK(next_tokens.is_contiguous())
-      << "token_at requires contiguous next_tokens";
-  CHECK(next_tokens.scalar_type() == torch::kInt32 ||
-        next_tokens.scalar_type() == torch::kInt64)
-      << "token_at requires int32 or int64 next_tokens";
-  CHECK_EQ(next_tokens.dim(), rank)
-      << "token_at overload must match next_tokens rank";
-}
-
 Token token_at_offset(const SampleOutput& output, int64_t offset) {
-  const torch::Tensor& next_tokens = output.next_tokens;
+  const auto& next_tokens = output.next_tokens;
   const int64_t id = next_tokens.scalar_type() == torch::kInt32
-                         ? next_tokens.const_data_ptr<int32_t>()[offset]
-                         : next_tokens.const_data_ptr<int64_t>()[offset];
+                         ? tensor_slice<int32_t>(next_tokens)[offset]
+                         : tensor_slice<int64_t>(next_tokens)[offset];
   Token token(id);
-  CHECK_EQ(output.top_tokens.defined(), output.top_logprobs.defined())
+  const bool has_logprobs = output.logprobs.defined();
+  const bool has_top_tokens = output.top_tokens.defined();
+  CHECK_EQ(has_top_tokens, output.top_logprobs.defined())
       << "token_at requires paired top-k tensors";
-  CHECK(!output.top_tokens.defined() || output.logprobs.defined())
+  CHECK(!has_top_tokens || has_logprobs)
       << "token_at requires logprobs when top-k tensors are present";
-  if (output.logprobs.defined()) {
-    check_host_tensor(output.logprobs, torch::kFloat32);
+  if (has_logprobs) {
     CHECK(output.logprobs.sizes() == next_tokens.sizes())
         << "token_at logprobs must match next_tokens shape";
-    token.logprob = output.logprobs.const_data_ptr<float>()[offset];
+    token.logprob = tensor_slice<float>(output.logprobs)[offset];
   }
-  if (output.top_tokens.defined()) {
-    check_host_tensor(output.top_tokens, torch::kInt64);
-    check_host_tensor(output.top_logprobs, torch::kFloat32);
+  if (has_top_tokens) {
     CHECK_EQ(output.top_tokens.dim(), next_tokens.dim() + 1);
     CHECK(output.top_tokens.sizes() == output.top_logprobs.sizes());
     CHECK(output.top_tokens.sizes().slice(0, next_tokens.dim()) ==
           next_tokens.sizes());
     const int64_t top_k = output.top_tokens.size(-1);
     if (top_k > 0) {
-      token.top_tokens = {
-          output.top_tokens.const_data_ptr<int64_t>() + offset * top_k,
-          static_cast<size_t>(top_k)};
-      token.top_logprobs = {
-          output.top_logprobs.const_data_ptr<float>() + offset * top_k,
-          static_cast<size_t>(top_k)};
+      const auto top_tokens = tensor_slice<int64_t>(output.top_tokens);
+      const auto top_logprobs = tensor_slice<float>(output.top_logprobs);
+      const int64_t start = offset * top_k;
+      token.top_tokens = {top_tokens.data() + start,
+                          static_cast<size_t>(top_k)};
+      token.top_logprobs = {top_logprobs.data() + start,
+                            static_cast<size_t>(top_k)};
     }
   }
   return token;
@@ -93,14 +71,14 @@ Token token_at_offset(const SampleOutput& output, int64_t offset) {
 }  // namespace
 
 Token SampleOutput::token_at(int64_t output_idx) const {
-  check_next_tokens(next_tokens, /*rank=*/1);
+  CHECK_EQ(next_tokens.dim(), 1);
   CHECK_GE(output_idx, 0);
   CHECK_LT(output_idx, next_tokens.size(0));
   return token_at_offset(*this, output_idx);
 }
 
 Token SampleOutput::token_at(int64_t output_idx, int64_t token_idx) const {
-  check_next_tokens(next_tokens, /*rank=*/2);
+  CHECK_EQ(next_tokens.dim(), 2);
   CHECK_GE(output_idx, 0);
   CHECK_LT(output_idx, next_tokens.size(0));
   CHECK_GE(token_idx, 0);
@@ -121,20 +99,6 @@ torch::Tensor append_token_suffix(const torch::Tensor& suffix,
       torch::arange(suffix.size(1), lengths.options());
   return torch::cat({suffix, tokens.to(suffix.options())}, /*dim=*/1)
       .gather(/*dim=*/1, lengths + columns);
-}
-
-void advance_sampling_history(SamplingParameters& params,
-                              const torch::Tensor& prior_tokens,
-                              const std::vector<int32_t>& output_rows) {
-  if (!prior_tokens.defined() || output_rows.empty() ||
-      (!params.bad_words().defined() && !params.seeds().defined() &&
-       !params.repetition_penalties().defined() &&
-       !params.frequency_penalties().defined())) {
-    return;
-  }
-  const torch::Tensor rows =
-      torch::tensor(output_rows, torch::kInt64).to(prior_tokens.device());
-  advance_sampling_history(params, prior_tokens, rows);
 }
 
 void advance_sampling_history(SamplingParameters& params,
@@ -160,11 +124,9 @@ void advance_sampling_history(SamplingParameters& params,
 void SamplingParameters::init(
     const std::vector<const RequestSamplingParam*>& req_sampling_params,
     const std::vector<int32_t>& logits_indices,
-    const std::vector<std::vector<int64_t>>& unique_token_ids_vec,
-    const std::vector<std::vector<int32_t>>& unique_token_counts_vec,
-    const std::vector<int32_t>& unique_token_lens_vec) {
+    std::vector<std::vector<int64_t>> token_ids,
+    std::vector<std::vector<int32_t>> token_counts) {
   *this = SamplingParameters();
-  CHECK_EQ(req_sampling_params.size(), logits_indices.size());
 
   std::vector<float> frequency_penalties;
   std::vector<float> presence_penalties;
@@ -183,12 +145,14 @@ void SamplingParameters::init(
   bool logprobs = false;
   int64_t max_top_logprobs = 0;
   bool is_embeddings = false;
+  size_t num_random_seqs = 0;
   for (const auto* p : req_sampling_params) {
     frequency_penalties.push_back(p->frequency_penalty);
     presence_penalties.push_back(p->presence_penalty);
     repetition_penalties.push_back(p->repetition_penalty);
     temperatures.emplace_back(
         p->temperature > 0 ? std::max(p->temperature, 0.01F) : 0.0F);
+    num_random_seqs += temperatures.back() != 0.0F;
     top_p.emplace_back(p->temperature == 0 ? 1.0F : p->top_p);
     top_k.emplace_back(p->temperature == 0 ? 0 : p->top_k);
     min_p.emplace_back(p->temperature == 0 ? 0.0F : p->min_p);
@@ -196,8 +160,6 @@ void SamplingParameters::init(
     is_embeddings = is_embeddings || p->is_embeddings;
     max_top_logprobs = std::max(max_top_logprobs, p->top_logprobs);
   }
-
-  bool need_token_stats = false;
 
   if (std::any_of(frequency_penalties.begin(),
                   frequency_penalties.end(),
@@ -207,13 +169,19 @@ void SamplingParameters::init(
                   [](float t) { return t != 0.0; })) {
     this->frequency_penalties() = make_pinned_cpu_tensor(frequency_penalties);
     this->presence_penalties() = make_pinned_cpu_tensor(presence_penalties);
-    need_token_stats = true;
+    util::pad_2d_vector(token_counts, /*pad_value=*/0);
+    this->unique_token_counts() = create_2d_tensor(token_counts);
   }
   if (std::any_of(repetition_penalties.begin(),
                   repetition_penalties.end(),
                   [](float t) { return t != 1.0; })) {
     this->repetition_penalties() = make_pinned_cpu_tensor(repetition_penalties);
-    need_token_stats = true;
+    std::vector<int32_t> token_lengths;
+    token_lengths.reserve(token_ids.size());
+    for (const auto& ids : token_ids) {
+      token_lengths.emplace_back(static_cast<int32_t>(ids.size()));
+    }
+    this->unique_token_ids_lens() = make_pinned_cpu_tensor(token_lengths);
   }
   if (std::any_of(temperatures.begin(), temperatures.end(), [](float t) {
         return t != 0.0 && t != 1.0;
@@ -235,30 +203,18 @@ void SamplingParameters::init(
   }
 
   this->logits_indices() = make_pinned_cpu_tensor(logits_indices);
-  if (need_token_stats) {
-    CHECK_EQ(req_sampling_params.size(), unique_token_ids_vec.size());
-    CHECK_EQ(req_sampling_params.size(), unique_token_counts_vec.size());
-    CHECK_EQ(req_sampling_params.size(), unique_token_lens_vec.size());
-    this->unique_token_ids() =
-        create_2d_tensor(unique_token_ids_vec, torch::kInt64);
-    this->unique_token_counts() =
-        create_2d_tensor(unique_token_counts_vec, torch::kInt);
-    this->unique_token_ids_lens() =
-        make_pinned_cpu_tensor(unique_token_lens_vec);
+  if (this->repetition_penalties().defined() ||
+      this->frequency_penalties().defined()) {
+    util::pad_2d_vector<int64_t>(token_ids, /*pad_value=*/0);
+    this->unique_token_ids() = create_2d_tensor(token_ids);
   }
 
-  // Only a mixed batch dispatches per sequence; uniform batches (greedy or
-  // random, seeded or not) carry no do_sample tensor. The temperatures
-  // vector above normalizes temperature: 0.0F is greedy.
-  const size_t num_random_seqs = std::count_if(
-      temperatures.begin(), temperatures.end(), [](const float temperature) {
-        return temperature != 0.0F;
-      });
-  const bool any_random = num_random_seqs > 0;
-  const bool all_random =
-      !temperatures.empty() && num_random_seqs == temperatures.size();
-  if (any_random && !all_random) {
-    // The rejection sampler's torch::where requires a bool condition tensor.
+  this->sampling_mode() =
+      num_random_seqs == 0
+          ? SamplingMode::GREEDY
+          : (num_random_seqs == temperatures.size() ? SamplingMode::RANDOM
+                                                    : SamplingMode::MIXED);
+  if (this->sampling_mode() == SamplingMode::MIXED) {
     std::vector<bool> do_sample;
     do_sample.reserve(temperatures.size());
     for (const float temperature : temperatures) {
@@ -266,9 +222,6 @@ void SamplingParameters::init(
     }
     this->do_sample() = make_pinned_cpu_tensor(do_sample);
   }
-  this->sampling_mode() =
-      all_random ? SamplingMode::RANDOM
-                 : (any_random ? SamplingMode::MIXED : SamplingMode::GREEDY);
   this->logprobs() = logprobs;
   this->max_top_logprobs() = max_top_logprobs;
   this->is_embeddings() = is_embeddings;
@@ -281,18 +234,18 @@ SamplingParameters SamplingParameters::to(const torch::Device& device,
   // selected indices are tiny control tensors and correctness-critical. Use
   // blocking H2D copies to avoid consuming partially transferred index
   // buffers on NPU runtime paths.
-  params.logits_indices() = logits_indices().defined()
-                                ? safe_to(logits_indices(), device).contiguous()
-                                : logits_indices();
+  if (logits_indices().defined()) {
+    params.logits_indices() = logits_indices().to(device).contiguous();
+  }
   const torch::TensorOptions options = torch::device(device).dtype(dtype);
   if (filter_bitmask().defined()) {
     if (device.is_cpu()) {
       params.filter_bitmask() =
-          safe_to(filter_bitmask(), device, true).contiguous();
+          filter_bitmask().to(device, /*non_blocking=*/true).contiguous();
     } else {
       Timer transfer_timer;
       params.filter_bitmask() =
-          safe_to(filter_bitmask(), device, true).contiguous();
+          filter_bitmask().to(device, /*non_blocking=*/true).contiguous();
       HISTOGRAM_OBSERVE(
           json_object_mask_transfer_submission_latency_microseconds,
           static_cast<int64_t>(transfer_timer.elapsed_microseconds()));

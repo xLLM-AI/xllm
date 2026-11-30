@@ -22,6 +22,7 @@ limitations under the License.
 #include <optional>
 #include <string>
 #include <tuple>
+#include <vector>
 
 #include "core/framework/speculative/draft_vocab_mapping.h"
 #include "core/framework/speculative/embedding_cache.h"
@@ -35,16 +36,6 @@ ParallelArgs configure_draft_parallel_args(ParallelArgs parallel_args);
 class LLMWorkerImpl;
 class LlmForwardInput;
 class VlmForwardInput;
-
-template <typename Input>
-std::optional<ForwardOutput> run_worker_no_sync_impl(
-    WorkerImpl& worker,
-    const Input& input,
-    Input& processed_input,
-    Stream& prepare_stream,
-    Stream& compute_stream,
-    WorkerImpl::ForwardCompletion completion =
-        WorkerImpl::ForwardCompletion::CALLER_RETAINS_INPUT);
 
 // Base for draft-model speculative workers (MTP, DFlash/DSpark); Suffix has no
 // draft model and derives from SpeculativeWorkerImpl directly.
@@ -97,12 +88,7 @@ class DraftModelSpecWorkerImpl : public SpeculativeWorkerImpl<TargetInput> {
   virtual KVCacheShape draft_kv_cache_shape(
       const KVCacheShape& target_kv_cache_shape) const;
 
-  // MTP-family drafts reserve a pre-head hidden-state placeholder per row.
-  virtual int64_t get_embedding_placeholder_size() const { return 0; }
-
-  // Some drafts replay every verified KV position, so retain the full
-  // accepted span when allocating their embedding cache.
-  virtual bool requires_full_target_replay() const { return false; }
+  virtual EmbeddingCache::Retention embedding_retention() const;
 
   std::tuple<int64_t, int64_t> estimate_kv_cache_capacity() override;
 
@@ -119,6 +105,32 @@ class DraftModelSpecWorkerImpl : public SpeculativeWorkerImpl<TargetInput> {
   void update_decode_step_input(
       TargetInput& input,
       const std::vector<EmbeddingCache::DecodeState>& last_states) const;
+
+  // Caller holds the compute stream after waiting for the validate metadata.
+  void prepare_verify_token_ids(TargetInput& validate_input,
+                                const torch::Tensor& draft_token_ids);
+
+  template <typename Input>
+  std::optional<ForwardOutput> step_no_sync(
+      WorkerImpl& worker,
+      const Input& input,
+      Input& processed_input,
+      Stream* prepare_stream,
+      WorkerImpl::ForwardCompletion completion =
+          WorkerImpl::ForwardCompletion::CALLER_RETAINS_INPUT);
+
+  std::optional<ForwardOutput> run_draft_forward(
+      const LlmForwardInput& input,
+      LlmForwardInput& draft_forward_input,
+      Stream* prepare_stream = nullptr);
+
+  ForwardOutput run_target_forward(const TargetInput& validate_input,
+                                   TargetInput& target_forward_input,
+                                   Stream* prepare_stream = nullptr);
+
+  std::vector<int32_t> read_accepted_prefix_lengths(
+      const typename SpeculativeWorkerImpl<TargetInput>::TargetModelParams&
+          params) const;
 
   std::optional<ForwardOutput> finalize_step_output(
       ForwardOutput output,

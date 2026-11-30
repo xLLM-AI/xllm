@@ -370,7 +370,9 @@ class WorkerForwardCompletionTest
         input, *stream, completion, [&input, &prior_tokens]() {
           advance_sampling_history(input.sampling_params,
                                    prior_tokens,
-                                   input.sample_prior_output_rows);
+                                   torch::tensor(input.sample_prior_output_rows,
+                                                 /*options=*/torch::kLong)
+                                       .to(prior_tokens.device()));
         });
     EXPECT_EQ(stream->synchronize(), 0);
 

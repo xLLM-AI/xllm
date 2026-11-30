@@ -156,7 +156,6 @@ class ForwardInputBuilder final {
   // Configuration
   bool use_mrope_ = false;
   uint32_t num_sequences_ = 0;
-  bool need_unique_tokens_ = true;
   bool is_graph_warmup_ = false;
   ForwardInputOptions options_;
 

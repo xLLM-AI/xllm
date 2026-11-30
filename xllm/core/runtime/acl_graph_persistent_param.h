@@ -39,6 +39,10 @@ struct TilingBufferInfo;
 
 namespace xllm::npu {
 
+// One extra entry covers a speculative token crossing a block boundary.
+int64_t speculative_verify_block_table_capacity(int64_t max_position_embeddings,
+                                                int64_t block_size);
+
 int32_t get_mla_capture_kv_seq_len_bucket(const ModelParamsView& params,
                                           const runtime::Options& options);
 
