@@ -33,9 +33,6 @@ namespace {
 
 const char* validate_wan_i2v_request(const DiTRequestParams& params) {
   const auto& generation = params.generation_params;
-  if (generation.enable_cache_dit) {
-    return "Cache-DiT currently supports Python MiniMax-H3 T2VA only";
-  }
   const auto& media = params.input_params.media_sources;
   if (params.request_kind != DiTRequestKind::kVideo ||
       generation.num_videos_per_prompt != 1 || media.size() != 1 ||

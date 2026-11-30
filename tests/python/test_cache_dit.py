@@ -210,6 +210,7 @@ class RejectCacheDiT(importlib.abc.MetaPathFinder):
             raise ImportError('Cache-DiT is intentionally unavailable')
 sys.meta_path.insert(0,RejectCacheDiT())
 from xllm.python.dit.pipelines.minimax_h3 import MiniMaxH3Pipeline
+from xllm.python.dit.pipelines.wan_i2v import WanI2VPipeline
 assert 'cache_dit' not in sys.modules
 """
     subprocess.run([sys.executable, "-c", code], check=True)

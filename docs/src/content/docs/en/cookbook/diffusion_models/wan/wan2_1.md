@@ -63,3 +63,44 @@ Height and width must be positive multiples of 16. Frames are aligned to
 `floor(num_frames / 4) * 4 + 1`. The request controls `flow_shift`; omitting it
 retains xLLM's default of 1.0. Results use the existing MP4 encoding and
 Base64/binary response contract. This model does not generate audio.
+
+
+## Cache-DiT
+
+Python Wan2.1 I2V supports Cache-DiT for both 480P and 720P. Install
+`cache-dit==1.5.1` when building from source; the NPU Docker requirements
+already include it. `python setup.py install` does not install dependencies.
+Cache-DiT is disabled by default and requires resident weights, eager execution,
+and `dit_cache_policy=None`.
+
+Enable it with `--enable_cache_dit=true`. `--cache_dit_config=/path/to/cache.json`
+sets service defaults; for example:
+
+```json
+{
+  "Fn_compute_blocks": 1,
+  "Bn_compute_blocks": 0,
+  "max_warmup_steps": 8,
+  "residual_diff_threshold": 0.12,
+  "max_continuous_cached_steps": 2,
+  "enable_taylorseer": true,
+  "taylorseer_order": 1
+}
+```
+
+Each request can override `parameters.enable_cache_dit` and individual fields
+of `parameters.cache_dit_params`. Explicit `false` and zero values are preserved.
+`Fn_compute_blocks` must be at least 1, and the sum of Fn and Bn cannot exceed
+40 blocks. `max_continuous_cached_steps=0` forces full computation;
+`-1` removes the continuous-hit limit.
+
+The adapter uses Cache-DiT's Pattern_2 contract. Positive and negative CFG
+branches share weights and the first self-attention computation, with separate
+residual and TaylorSeer histories. Histories reset for every request, and cache
+decisions use global TP/SP statistics. Per-rank `Cache-DiT end` logs identify
+the branch, cache-hit steps and actual block calls.
+
+Caching approximates denoiser outputs. Compare quality on representative inputs
+when choosing the residual threshold and TaylorSeer settings. To validate the
+integration against Cache-Off, enable caching with
+`max_continuous_cached_steps=0` and use the same request and seed.

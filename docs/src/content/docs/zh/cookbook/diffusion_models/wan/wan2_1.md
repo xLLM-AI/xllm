@@ -59,3 +59,40 @@ CFG、DP、VAE 和文本编码器 TP 均设为 1。VAE 使用 FP32 完整空间�
 宽高必须为正的 16 的倍数，帧数按 `floor(num_frames / 4) * 4 + 1`
 对齐。`flow_shift` 使用请求值，未指定时遵循 xLLM 的默认值 1.0。
 输出沿用原有 MP4 编码和 Base64/binary 返回协议；此模型不生成音频。
+
+
+## Cache-DiT
+
+Python Wan2.1 I2V 的 480P、720P 均支持 Cache-DiT。源码安装需要额外安装
+`cache-dit==1.5.1`，NPU Docker 依赖已包含该版本。
+`python setup.py install` 不会安装依赖。Cache-DiT 默认关闭，要求权重常驻、
+eager 执行和 `dit_cache_policy=None`。
+
+使用 `--enable_cache_dit=true` 开启。
+`--cache_dit_config=/path/to/cache.json` 可以设置服务默认参数，例如：
+
+```json
+{
+  "Fn_compute_blocks": 1,
+  "Bn_compute_blocks": 0,
+  "max_warmup_steps": 8,
+  "residual_diff_threshold": 0.12,
+  "max_continuous_cached_steps": 2,
+  "enable_taylorseer": true,
+  "taylorseer_order": 1
+}
+```
+
+请求可以通过 `parameters.enable_cache_dit` 和
+`parameters.cache_dit_params` 按字段覆盖默认值，显式的 `false` 和零值均会保留。
+`Fn_compute_blocks` 至少为 1，Fn 与 Bn 的和不能超过 40 层。
+`max_continuous_cached_steps=0` 强制全计算，`-1` 表示不限制连续命中次数。
+
+适配器采用 Cache-DiT 的 Pattern_2 接口。正、负 CFG 分支共享权重和首层
+自注意力计算，分别维护残差及 TaylorSeer 历史。每个请求都会重置历史，
+缓存决策使用 TP/SP 全局统计。各 rank 的 `Cache-DiT end` 日志包含分支名、
+命中步数和实际 block 调用次数。
+
+缓存会近似去噪器输出，选择残差阈值及 TaylorSeer 参数时需要比较代表性输入的
+生成质量。验证适配逻辑时，可以开启缓存并设置
+`max_continuous_cached_steps=0`，使用相同请求和 seed 与 Cache-Off 对比。

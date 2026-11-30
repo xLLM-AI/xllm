@@ -142,7 +142,8 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
       }),
       py::arg("laser_attention_enabled") =
           DiTConfig::get_instance().dit_laser_attention_enabled());
-  if (context.model_type() == "MiniMaxH3ModularPipeline") {
+  if (context.model_type() == "MiniMaxH3ModularPipeline" ||
+      context.model_type() == "WanImageToVideoPipeline") {
     CHECK_EQ(parallel.cfg_size(), 1);
     CHECK_EQ(parallel.dp_size(), 1);
     pipeline_.attr("set_cache_reduce_mean")(
