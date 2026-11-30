@@ -351,7 +351,7 @@ sequenceDiagram
 ### 前置条件
 
 - 编译并安装 [xLLM](/zh/getting_started/quick_start/)。
-- 使用服务路由或 PD 分离时，安装 [xLLM Service](https://github.com/xLLM-AI/xllm-service)。
+- 使用服务路由或 PD 分离时，安装 [xLLM Service](/zh/xllm_service/getting_started/)。
 - 编译或安装 Mooncake Store 的 `mooncake_master` 和 `mooncake_client`。
 - 预留足够的 Host 内存。Mooncake Store 要求 `--enable_prefix_cache=true` 且 `--host_blocks_factor > 1`。
 

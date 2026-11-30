@@ -1,0 +1,45 @@
+include(cc_library)
+
+add_subdirectory(etcd_client)
+add_subdirectory(managers)
+add_subdirectory(loadbalance_policy)
+
+cc_library(
+  NAME
+    response_handler
+  HDRS
+    response_handler.h
+  SRCS
+    response_handler.cpp
+  DEPS
+    :anthropic_adapter
+    :anthropic_stream_encoder
+    :usage_proto_adapter
+    :common
+)
+
+cc_library(
+  NAME
+    scheduler
+  HDRS
+    scheduler.h
+    request_metrics.h
+    request_output.h
+  SRCS
+    scheduler.cpp
+  DEPS
+    :response_handler
+    :chat_template
+    :deepseek_v4_cpp_chat_template
+    :model_type
+    :common
+    :etcd_client
+    :loadbalance_policy
+    :kv_directory
+    :managers
+    :request
+    cpprest
+    etcd-cpp-api
+    glog::glog
+    nlohmann_json::nlohmann_json
+)

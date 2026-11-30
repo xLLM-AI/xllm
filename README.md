@@ -55,7 +55,7 @@ limitations under the License. -->
 
 * **Top-tier Performance**: Delivers high-throughput, low-latency inference through many advanced features.
 * **Mainstream Hardware Support**: Purpose-built and deeply optimized for Chinese AI accelerators.
-* **Service-Engine Decoupled Architecture**: Service layer handles scheduling and availability; engine layer handles computation.
+* **Service-Engine Decoupled Architecture**: The [service layer](https://docs.xllm-ai.com/en/xllm_service/overview/) handles scheduling and availability; engine layer handles computation.
 * **Enterprise-grade Deployment**: Battle-tested at scale across JD.com's core retail business.
 
 ## Hardware Support

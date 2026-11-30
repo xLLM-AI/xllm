@@ -3,9 +3,13 @@ title: "Overview"
 ---
 <!-- Copyright 2026 The xLLM Authors. Licensed under the Apache License, Version 2.0. -->
 
-[xLLM Service](https://github.com/xLLM-AI/xllm-service) is the cluster service layer for xLLM. It accepts inference requests, discovers registered engines, tracks their health and load, and schedules requests to instances. Deploy a single model with compatible engine settings in each service cluster.
+[xLLM Service](https://github.com/xLLM-AI/xllm/tree/main/xllm-service) is the cluster service layer for xLLM. It accepts inference requests, discovers registered engines, tracks their health and load, and schedules requests to instances. Deploy a single model with compatible engine settings in each service cluster.
 
 ## Components and request flow
+
+![xLLM Service architecture](../../assets/service_arch.png)
+
+The original architecture diagram shows the responsibilities of scheduling, instance management and the event plane. The table below lists the components involved in a deployed request.
 
 | Component | Responsibility |
 | --- | --- |

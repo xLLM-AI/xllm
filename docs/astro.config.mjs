@@ -165,6 +165,7 @@ export default defineConfig({
 								'xllm_service/overview',
 								'xllm_service/getting_started',
 								'xllm_service/kv_events',
+								'xllm_service/kv_events_validation',
 							],
 						},
 					],

@@ -18,7 +18,7 @@ CAR 结合目录中的 Device/Host 连续前缀命中和实例负载选点，内
 
 ## 构建和回归
 
-ZeroMQ 由 service 自身的 vcpkg manifest 管理。
+仓库根目录的 vcpkg 清单为 service 构建声明 ZeroMQ 依赖。
 在已准备好项目依赖的开发环境执行：
 
 ```bash
@@ -52,8 +52,7 @@ PD 模式先订阅 P；当前引擎的 D 侧预留块尚不能直接视为可用
 引擎按现有方式开启 service routing 并注册到同一 etcd namespace；可以由脚本、
 Docker 或 K8s 启动。自动订阅与 service 是否负责拉起引擎相互独立。
 
-参考 `xllm_service/examples/kv_events_discovery_config.json`，设置端口规则和事件参数。
-在原有 service 启动命令中增加：
+将下方「自动发现配置」中的 JSON 保存为 `/path/to/kv_events_discovery_config.json`，并在 `xllm_master_serving` 的启动命令中增加以下参数。
 
 ```bash
 --kv_events_config_file=/path/to/kv_events_discovery_config.json
@@ -61,7 +60,6 @@ Docker 或 K8s 启动。自动订阅与 service 是否负责拉起引擎相互�
 
 service 的 `kv_events_config_file` 是 JSON **文件路径**；引擎的 `kv_events_config`
 是 JSON **字符串**。空文件路径关闭索引；此时 CAR 在启动日志中提示，并将 P 的命中比置零。
-该参数用于 `xllm_master_serving` 入口，独立的示例 HTTP/RPC serving 程序不读取此配置。
 
 ## 自动发现配置
 
@@ -122,7 +120,7 @@ DECODE 实例和其他后端不纳入目录。沿用现有实例状态机：租�
 
 ## 静态配置
 
-显式端点的 `streams` 配置仍供协议回归使用，由测试代码构造，examples 不再额外提供一份。
+协议回归测试使用显式指定端点的 `streams` 配置。
 静态清单中的事件端口和恢复端口须与引擎实际启动参数一致。
 `discovery` 与非空 `streams` 互斥，避免两种来源重复管理同一订阅。
 
@@ -258,3 +256,5 @@ PUB 通道自身发送的 `AllBlocksCleared + Stored` 全量 batch 也能恢复�
 没有新增 KV 事件本身不等于实例断线。网络接收和恢复均不占用请求处理线程。
 全量快照按 xLLM 的父块在先顺序处理：父块在两层都已淘汰的孤立后缀不计入命中，
 也不会阻止其他独立前缀进入索引；增量中缺失父链则触发快照恢复。
+
+更多实测数据和协议差异见[两个 Prefill 与两个 Decode 实例的验证及协议对照](/zh/xllm_service/kv_events_validation/)。
