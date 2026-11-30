@@ -260,7 +260,7 @@ xLLM 使用 gflags 管理服务启动参数。`--model <PATH>` 是唯一必填�
 | 参数名称 | 类型 | 默认值 | 参数含义 |
 |:---------|:-----|:-------|:---------|
 | `max_requests_per_batch` | `int32` | `1` | 每个 batch 的最大 request 数。 |
-| `enable_cache_dit` | `bool` | `false` | 为 Python MiniMax-H3 T2VA 和 Wan2.1 I2V eager 执行启用可选 Cache-DiT，需要常驻权重。 |
+| `enable_cache_dit` | `bool` | `false` | 为 Python eager 的 MiniMax-H3 T2VA、4、8 或 16 张昇腾 A3 NPU 上的 MiniMax-H3 Ref2VA 及 Wan2.1 I2V 启用可选 Cache-DiT，需要常驻权重。 |
 | `cache_dit_config` | `string` | `""` | Cache-DiT 参数覆盖的 JSON 文件路径，请求中的显式字段优先。 |
 | `dit_sp_communication_overlap` | `bool` | `true` | 是否为 sequence parallel 启用通信与计算的 overlap。 |
 | `dit_debug_print` | `bool` | `false` | 是否打印 DiT 模型 debug 信息。 |

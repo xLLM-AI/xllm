@@ -145,10 +145,6 @@ const char* validate_minimax_h3_ref2va_request(const DiTRequestParams& params) {
           validate_python_minimax_h3_generation(params.generation_params)) {
     return error;
   }
-  if (params.generation_params.enable_cache_dit) {
-    return "The optional Cache-DiT backend supports Python MiniMax-H3 T2VA "
-           "and Wan2.1 I2V";
-  }
   if (const char* error = minimax_h3_media_reject_reason(
           params.input_params.media_sources, /*is_ref2va=*/true)) {
     return error;

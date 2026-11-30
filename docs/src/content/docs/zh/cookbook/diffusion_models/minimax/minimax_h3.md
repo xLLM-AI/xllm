@@ -195,13 +195,13 @@ TP 大于 1 且关闭 Cache-DiT 时，权重驻留的 Python eager 路径先计�
 再在每次 denoiser 调用中合并为一次 gather，保持 FP32 SiLU 和 BF16 调制的运算顺序。
 开启 Cache-DiT 时仍逐层计算 AdaLN，跳过的 block 不会被额外预计算。
 
-`--model_impl=python` 支持四卡 TP2/SP2/VAE4 或八卡 TP2/SP4/VAE8 下的可选 Cache-DiT 1.5.1，
-此依赖随 A2/A3 Docker 镜像构建安装，版本由 Dockerfile 中的
-`CACHE_DIT_VERSION` 构建参数控制。
+`--model_impl=python` 可启用 Cache-DiT 1.5.1。T2VA 支持四卡和八卡，Ref2VA 支持 4、8 或 16
+张昇腾 A3 NPU。各卡数分别使用 TP2/SP2/VAE4、TP2/SP4/VAE8 和 TP2/SP8/VAE16。A2/A3
+Docker 镜像构建时安装此依赖，版本由 `CACHE_DIT_VERSION` 构建参数控制。
 
 保持 `--enable_graph=false --enable_rolling_load=false`。
 Cache-DiT 是近似计算：命中时使用缓存残差或 Taylor 外推替代中间 blocks。
-音视频质量需要独立评估。当前接入范围不含 ACLGraph、Ref2VA 和其他 DiT 模型。
+音视频质量需要独立评估。
 
 在 Python 服务启动命令中增加
 `--enable_cache_dit=true --cache_dit_config=/path/to/cache_dit.json`。

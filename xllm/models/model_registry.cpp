@@ -811,7 +811,7 @@ std::unique_ptr<DiTModel> create_dit_model(const DiTModelContext& context) {
     CHECK(ModelConfig::is_python_model_impl(context.model_impl()) &&
           (context.model_type() == "MiniMaxH3ModularPipeline" ||
            context.model_type() == "WanImageToVideoPipeline"))
-        << "Cache-DiT supports Python MiniMax-H3 T2VA and Wan2.1 I2V";
+        << "Cache-DiT supports Python MiniMax-H3 T2VA/Ref2VA and Wan2.1 I2V";
   }
   if (ModelConfig::is_python_model_impl(context.model_impl())) {
     if (context.model_type() == "WanImageToVideoPipeline" &&

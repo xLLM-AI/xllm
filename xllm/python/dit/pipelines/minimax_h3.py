@@ -11,7 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from copy import copy
 from dataclasses import dataclass
 from functools import lru_cache
@@ -21,6 +22,7 @@ from typing import Any
 import torch
 from diffusers import MiniMaxH3Scheduler
 
+from scripts.logger import logger
 from xllm.python.device_stream import get_device_stream
 from xllm.python.dit import ComponentLoad
 from xllm.python.dit.models.transformers.minimax_h3 import (
@@ -31,7 +33,7 @@ from xllm.python.dit.models.transformers.minimax_h3 import (
     ReferenceBlock,
     VideoGeometry,
     build_reference_layout,
-    build_reference_timestep,
+    build_reference_step_layouts,
     build_target_layout,
 )
 from xllm.python.dit.models.vaes.minimax_h3_vae import (
@@ -214,6 +216,7 @@ class MiniMaxH3Pipeline:
             raise ValueError("MiniMax-H3 Ref2VA requires one prompt")
         _, embedding, parameters = next(source for source in batch["tensor_sources"] if source[0] == "prompt_embed")
         generation = batch["generation_params"]
+        cache_parameters = generation["cache_dit_params"] if generation["enable_cache_dit"] else None
         if self._task_type == "ref2va":
             output = self._generate_reference(
                 prompt_embed=embedding,
@@ -226,6 +229,7 @@ class MiniMaxH3Pipeline:
                 sampling_rate=generation["audio_sampling_rate"],
                 steps=generation["num_inference_steps"],
                 seed=generation["seed"] if generation["seed_is_set"] else 42,
+                cache_parameters=cache_parameters,
             )
         else:
             output = self._generate(
@@ -238,7 +242,7 @@ class MiniMaxH3Pipeline:
                 sampling_rate=generation["audio_sampling_rate"],
                 steps=generation["num_inference_steps"],
                 seed=generation["seed"] if generation["seed_is_set"] else 42,
-                cache_parameters=generation["cache_dit_params"] if generation["enable_cache_dit"] else None,
+                cache_parameters=cache_parameters,
             )
         if output is None:
             return [], [], []
@@ -326,6 +330,45 @@ class MiniMaxH3Pipeline:
 
         return self._decode_output(video, audio, geometry, audio_latents, floor(duration * sampling_rate + 0.5))
 
+    @contextmanager
+    def _cache_request(self, cache_parameters: Mapping[str, Any] | None, steps: int) -> Iterator[None]:
+        try:
+            if cache_parameters is None:
+                if self._cache_runtime is not None:
+                    self._cache_runtime.disable()
+            else:
+                from xllm.python.dit.cache_dit.adapters.minimax_h3 import MiniMaxH3CacheStack
+                from xllm.python.dit.cache_dit.runtime import CacheDiTRuntime
+
+                if self._cache_runtime is None:
+                    if self._cache_reduce_mean is None:
+                        raise RuntimeError("Cache-DiT requires the xLLM TPxSP statistics callback")
+                    self._cache_stack = MiniMaxH3CacheStack(
+                        self._denoiser.model.transformer_blocks, self._sp, self._denoiser._laser
+                    )
+                    self._cache_runtime = CacheDiTRuntime(
+                        self._cache_reduce_mean,
+                        self._sp.rank * self._tp.size + self._tp.rank,
+                        self._tp.size * self._sp.size,
+                        branch="ref2va" if self._task_type == "ref2va" else "transformer",
+                    )
+                self._cache_runtime.begin_request(self._cache_stack, cache_parameters, steps)
+                self._denoiser.cache_stack = self._cache_stack
+            yield
+            if cache_parameters is not None:
+                self._cache_runtime.end_request()
+        except BaseException:
+            if self._cache_runtime is not None:
+                try:
+                    self._cache_runtime.disable()
+                except Exception:
+                    self._cache_runtime = None
+                    self._cache_stack = None
+                    logger.exception("Cache-DiT cleanup also failed")
+            raise
+        finally:
+            self._denoiser.cache_stack = None
+
     def _denoise(
         self,
         video: torch.Tensor,
@@ -339,36 +382,14 @@ class MiniMaxH3Pipeline:
         )
         # Schedule tensors are read-only. Each request advances its own cursor.
         video_scheduler, audio_scheduler = copy(video_template), copy(audio_template)
-        if cache_parameters is not None:
-            from xllm.python.dit.cache_dit.adapters.minimax_h3 import MiniMaxH3CacheStack
-            from xllm.python.dit.cache_dit.runtime import CacheDiTRuntime
-
-            if self._cache_runtime is None:
-                if self._cache_reduce_mean is None:
-                    raise RuntimeError("Cache-DiT requires the xLLM TPxSP statistics callback")
-                self._cache_runtime = CacheDiTRuntime(
-                    self._cache_reduce_mean,
-                    self._sp.rank * self._tp.size + self._tp.rank,
-                    self._tp.size * self._sp.size,
-                )
-                self._cache_stack = MiniMaxH3CacheStack(
-                    self._denoiser.model.transformer_blocks, self._sp, self._denoiser._laser
-                )
-            self._cache_runtime.begin_request(self._cache_stack, cache_parameters, len(step_layouts))
-            self._denoiser.cache_stack = self._cache_stack
-        else:
-            if self._cache_runtime is not None:
-                self._cache_runtime.disable()
-            self._denoiser.cache_stack = None
         timestep_indices = conditioning.layout.timestep_indices
-        for step, (times, mode) in enumerate(step_layouts):
-            video_t = video_scheduler.timesteps[step]
-            audio_t = audio_scheduler.timesteps[step]
-            video_pred, audio_pred = self._denoiser(video, audio, times, timestep_indices[mode], conditioning)
-            video = video_scheduler.step(video_pred, video_t, video, return_dict=False)[0]
-            audio = audio_scheduler.step(audio_pred, audio_t, audio, return_dict=False)[0]
-        if cache_parameters is not None:
-            self._cache_runtime.end_request()
+        with self._cache_request(cache_parameters, len(step_layouts)):
+            for step, (times, mode) in enumerate(step_layouts):
+                video_t = video_scheduler.timesteps[step]
+                audio_t = audio_scheduler.timesteps[step]
+                video_pred, audio_pred = self._denoiser(video, audio, times, timestep_indices[mode], conditioning)
+                video = video_scheduler.step(video_pred, video_t, video, return_dict=False)[0]
+                audio = audio_scheduler.step(audio_pred, audio_t, audio, return_dict=False)[0]
         return video, audio
 
     @torch.no_grad()
@@ -447,6 +468,7 @@ class MiniMaxH3Pipeline:
         sampling_rate: int,
         steps: int,
         seed: int,
+        cache_parameters: Mapping[str, Any] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
         geometry = self._video_geometry(height, width, frames)
         duration = geometry.output_frames / fps
@@ -456,8 +478,11 @@ class MiniMaxH3Pipeline:
         video_config = self._denoiser.model.config
 
         references = self._prepare_reference_data(media_sources, geometry.output_frames, fps)
-        layout = build_reference_layout(prompt_tags, references.blocks, geometry, audio_latents, self._device)
-        video_template, audio_template, _ = self._denoise_schedule(
+        if references.blocks:
+            layout = build_reference_layout(prompt_tags, references.blocks, geometry, audio_latents, self._device)
+        else:
+            layout = self._packed_layout(tuple(prompt_tags), geometry, audio_latents, self._device)
+        video_template, audio_template, step_layouts = self._denoise_schedule(
             steps, self._scheduler_shifts["scheduler"], self._scheduler_shifts["audio_scheduler"], self._device
         )
         video_scheduler, audio_scheduler = copy(video_template), copy(audio_template)
@@ -487,7 +512,9 @@ class MiniMaxH3Pipeline:
         video = torch.cat([condition_rows, video], dim=1)
         audio = torch.cat([audio_condition_rows, audio], dim=1)
         conditioning = self._denoiser.prepare_conditioning(prompt_embed, layout)
-        video, audio = self._denoise_reference(video, audio, conditioning, video_scheduler, audio_scheduler)
+        video, audio = self._denoise_reference(
+            video, audio, conditioning, video_scheduler, audio_scheduler, step_layouts, cache_parameters
+        )
         video = video[:, layout.num_condition_video_rows :]
         audio = audio[:, layout.num_condition_audio_rows :]
 
@@ -500,31 +527,36 @@ class MiniMaxH3Pipeline:
         conditioning: PackedConditioning,
         video_scheduler: MiniMaxH3Scheduler,
         audio_scheduler: MiniMaxH3Scheduler,
+        step_layouts: tuple[tuple[torch.Tensor, int], ...],
+        cache_parameters: Mapping[str, Any] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         layout = conditioning.layout
         video = video.clone()
         audio = audio.clone()
-        for step in range(video_scheduler.timesteps.numel()):
-            video_t = video_scheduler.timesteps[step]
-            audio_t = audio_scheduler.timesteps[step]
-            timesteps, timestep_indices = build_reference_timestep(layout, video_t, audio_t, _KEYFRAME_NOISE_AUG)
-            video_pred, audio_pred = self._denoiser(video, audio, timesteps, timestep_indices, conditioning)
-            if layout.num_condition_video_rows:
-                video[:, layout.num_condition_video_rows :] = video_scheduler.step(
-                    video_pred[:, layout.num_condition_video_rows :].float(),
-                    video_t,
-                    video[:, layout.num_condition_video_rows :],
-                    return_dict=False,
-                )[0]
-            else:
-                video = video_scheduler.step(video_pred.float(), video_t, video, return_dict=False)[0]
-            if layout.num_condition_audio_rows:
-                audio[:, layout.num_condition_audio_rows :] = audio_scheduler.step(
-                    audio_pred[:, layout.num_condition_audio_rows :].float(),
-                    audio_t,
-                    audio[:, layout.num_condition_audio_rows :],
-                    return_dict=False,
-                )[0]
-            else:
-                audio = audio_scheduler.step(audio_pred.float(), audio_t, audio, return_dict=False)[0]
+        reference_layouts = build_reference_step_layouts(
+            layout, video_scheduler.timesteps, step_layouts, _KEYFRAME_NOISE_AUG
+        )
+        with self._cache_request(cache_parameters, len(reference_layouts)):
+            for step, (timesteps, timestep_indices) in enumerate(reference_layouts):
+                video_t = video_scheduler.timesteps[step]
+                audio_t = audio_scheduler.timesteps[step]
+                video_pred, audio_pred = self._denoiser(video, audio, timesteps, timestep_indices, conditioning)
+                if layout.num_condition_video_rows:
+                    video[:, layout.num_condition_video_rows :] = video_scheduler.step(
+                        video_pred[:, layout.num_condition_video_rows :].float(),
+                        video_t,
+                        video[:, layout.num_condition_video_rows :],
+                        return_dict=False,
+                    )[0]
+                else:
+                    video = video_scheduler.step(video_pred.float(), video_t, video, return_dict=False)[0]
+                if layout.num_condition_audio_rows:
+                    audio[:, layout.num_condition_audio_rows :] = audio_scheduler.step(
+                        audio_pred[:, layout.num_condition_audio_rows :].float(),
+                        audio_t,
+                        audio[:, layout.num_condition_audio_rows :],
+                        return_dict=False,
+                    )[0]
+                else:
+                    audio = audio_scheduler.step(audio_pred.float(), audio_t, audio, return_dict=False)[0]
         return video, audio

@@ -52,7 +52,6 @@ class PackedLayout:
     audio_indices: torch.Tensor
     text_indices: torch.Tensor
     timestep_indices: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None
-    audio_start: int = 0
     video_start: int = 0
     num_condition_video_rows: int = 0
     num_condition_audio_rows: int = 0
@@ -144,6 +143,7 @@ def build_target_layout(
             audio_mask.to(device),
             (1 - audio_mask).to(device),
         ),
+        video_start=video_start,
     )
 
 
@@ -192,34 +192,37 @@ def _fill_reference_audio_positions(
     )
 
 
-def build_reference_timestep(
+def build_reference_step_layouts(
     layout: PackedLayout,
-    video_timestep: torch.Tensor,
-    audio_timestep: torch.Tensor,
+    video_times: torch.Tensor,
+    step_layouts: tuple[tuple[torch.Tensor, int], ...],
     min_video_timestep: float,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    if not layout.num_condition_video_rows and not layout.num_condition_audio_rows:
-        if float(video_timestep) == float(audio_timestep):
-            return video_timestep.reshape(1), torch.zeros(
-                layout.tags.numel(), dtype=torch.long, device=layout.tags.device
-            )
-        video_first = float(video_timestep) < float(audio_timestep)
-        timesteps = torch.stack((video_timestep, audio_timestep) if video_first else (audio_timestep, video_timestep))
-        indices = torch.full(
-            (layout.tags.numel(),), 0 if video_first else 1, dtype=torch.long, device=layout.tags.device
-        )
-        indices[layout.audio_start : layout.video_start] = 1 if video_first else 0
-        return timesteps, indices
+) -> tuple[tuple[torch.Tensor, torch.Tensor], ...]:
+    if layout.timestep_indices is not None:
+        return tuple((times, layout.timestep_indices[mode]) for times, mode in step_layouts)
 
-    values = torch.full((layout.tags.numel(),), float(video_timestep), dtype=torch.float32)
-    if layout.num_condition_video_rows:
-        values[layout.video_indices[: layout.num_condition_video_rows].cpu()] = max(
-            float(video_timestep), min_video_timestep
-        )
-    if layout.num_condition_audio_rows:
-        values[layout.audio_indices[: layout.num_condition_audio_rows].cpu()] = 1.0
-    timesteps, indices = torch.unique(values, sorted=True, return_inverse=True)
-    return timesteps.to(layout.tags.device), indices.to(layout.tags.device)
+    # Reference conditioning uses the video time for generated rows and fixed
+    # rules for reference rows. Only these three values can affect the layout.
+    video_times = video_times.to(device="cpu", dtype=torch.float32)
+    reference_video = video_times.clamp_min(min_video_timestep) if layout.num_condition_video_rows else video_times
+    reference_audio = torch.ones_like(video_times) if layout.num_condition_audio_rows else video_times
+    row_kinds = torch.zeros_like(layout.tags)
+    row_kinds[layout.video_indices[: layout.num_condition_video_rows]] = 1
+    row_kinds[layout.audio_indices[: layout.num_condition_audio_rows]] = 2
+    step_timesteps = [
+        torch.unique(values, sorted=True, return_inverse=True)
+        for values in torch.stack((video_times, reference_video, reference_audio), dim=1)
+    ]
+    packed_times = torch.cat([times for times, _ in step_timesteps]).to(layout.tags.device)
+    times_on_device = packed_times.split([times.numel() for times, _ in step_timesteps])
+    indices_by_mode: dict[tuple[int, ...], torch.Tensor] = {}
+    result = []
+    for times, (_, indices) in zip(times_on_device, step_timesteps, strict=True):
+        mode = tuple(indices.tolist())
+        if mode not in indices_by_mode:
+            indices_by_mode[mode] = row_kinds.new_tensor(mode)[row_kinds]
+        result.append((times, indices_by_mode[mode]))
+    return tuple(result)
 
 
 def build_reference_layout(
@@ -316,7 +319,6 @@ def build_reference_layout(
         audio_indices=audio_indices.to(device),
         text_indices=text_indices.to(device),
         timestep_indices=None,
-        audio_start=audio_start,
         video_start=video_start,
         num_condition_video_rows=reference_video_rows,
         num_condition_audio_rows=reference_audio_rows,
