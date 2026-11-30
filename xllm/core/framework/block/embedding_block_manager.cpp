@@ -48,6 +48,14 @@ EmbeddingBlockManager::EmbeddingBlockManager(uint32_t num_blocks,
       resource_name_(std::move(resource_name)),
       exhaustion_message_(std::move(exhaustion_message)) {}
 
+CacheBlockGrowthRequirements EmbeddingBlockManager::cache_growth_requirements(
+    const Sequence& /*sequence*/,
+    const KVCacheState& kv_state,
+    size_t /*num_tokens*/) const {
+  return {.additional_blocks =
+              kv_state.num_blocks(partition_id()) == 0 ? 1u : 0u};
+}
+
 std::optional<CacheGrowthReservation>
 EmbeddingBlockManager::reserve_for_sequence(Sequence* seq,
                                             const KVCacheState& kv_state,

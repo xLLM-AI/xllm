@@ -1283,6 +1283,58 @@ bool CompositeBlockManager::reclaim_shared_prefix() {
   return false;
 }
 
+CacheGrowthRequirements CompositeBlockManager::cache_growth_requirements(
+    const Sequence& sequence,
+    size_t num_tokens,
+    int32_t dp_rank) const {
+  const KVCacheState& state = cache_tier_ == CacheTier::HOST
+                                  ? sequence.host_kv_state()
+                                  : sequence.kv_state();
+  CacheGrowthRequirements requirements{.dp_rank = dp_rank,
+                                       .target_tokens = num_tokens};
+  requirements.partitions.reserve(partitions_.size());
+  for (const auto& [id, entry] : partitions_) {
+    const BlockManager& leaf = *entry.leaf;
+    requirements.partitions.emplace_back(CachePartitionGrowthRequirements{
+        .partition_id = id,
+        .retention = leaf.cache_retention(),
+        .token_stride = leaf.block_size(),
+        .current = state.view(id),
+        .growth = leaf.cache_growth_requirements(sequence, state, num_tokens)});
+  }
+  return requirements;
+}
+
+CacheCapacitySnapshot CompositeBlockManager::capacity_snapshot(
+    int32_t dp_rank) const {
+  CacheCapacitySnapshot snapshot{.dp_rank = dp_rank};
+  snapshot.partitions.reserve(partitions_.size());
+  for (const auto& [id, entry] : partitions_) {
+    const BlockManager& leaf = *entry.leaf;
+    std::optional<size_t> shared_units;
+    if (shared_block_pool_ &&
+        leaf.options().shared_block_pool() == shared_block_pool_) {
+      shared_units = shared_block_pool_->slots_per_block(leaf.block_type());
+    }
+    snapshot.partitions.emplace_back(CachePartitionCapacity{
+        .partition_id = id,
+        .retention = leaf.cache_retention(),
+        .token_stride = leaf.block_size(),
+        .participates_in_admission = entry.participates_in_admission,
+        .blocks = leaf.capacity_snapshot(),
+        .shared_units_per_block = shared_units});
+  }
+  if (shared_block_pool_) {
+    snapshot.shared_pool = SharedCacheCapacity{
+        .unit = shared_block_pool_->uses_slabs() ? SharedCacheUnit::BYTES
+                                                 : SharedCacheUnit::SLOTS,
+        .total_units = shared_block_pool_->num_total_slots(),
+        .free_units = shared_block_pool_->num_free_slots(),
+        .used_units = shared_block_pool_->num_used_slots()};
+  }
+  return snapshot;
+}
+
 size_t CompositeBlockManager::num_free_blocks() const {
   if (shared_block_pool_) {
     return shared_block_pool_->num_free_slots();

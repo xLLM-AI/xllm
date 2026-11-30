@@ -408,6 +408,33 @@ size_t VmmKVBlockManager::admission_capacity() const {
   return capacity;
 }
 
+CacheBlockCapacity VmmKVBlockManager::capacity_snapshot() const {
+  CacheBlockCapacity snapshot;
+  snapshot.configured_blocks = num_total_blocks() - 1;
+  snapshot.uses_virtual_memory = true;
+  size_t occupied_blocks = 0;
+  size_t resident_blocks = 0;
+  {
+    std::lock_guard<std::mutex> lock(mtx_);
+    const size_t padding = padding_block_.has_value() ? 1 : 0;
+    occupied_blocks = get_num_allocated_blocks() - padding;
+    snapshot.used_blocks = occupied_blocks - inactive_blocks_.size();
+    // Cache-only aliases require eviction and do not count as free handles.
+    snapshot.free_blocks = num_avail_blocks_.load() + reserved_blocks_.size();
+    resident_blocks = occupied_blocks + snapshot.free_blocks;
+  }
+  const size_t growth = unallocated_block_capacity();
+  const size_t logical_headroom =
+      snapshot.configured_blocks -
+      std::min(snapshot.configured_blocks, occupied_blocks);
+  snapshot.free_blocks =
+      std::min(logical_headroom, snapshot.free_blocks + growth);
+  snapshot.admission_blocks =
+      std::min(snapshot.configured_blocks, resident_blocks + growth);
+  snapshot.prefix_cached_blocks = num_blocks_in_prefix_cache();
+  return snapshot;
+}
+
 size_t VmmKVBlockManager::unallocated_block_capacity() const {
   // An empty elastic pool can grow within its live execution budget. The
   // snapshot is advisory: alloc_internal commits mappings and rolls back the

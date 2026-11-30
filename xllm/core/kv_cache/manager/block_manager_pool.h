@@ -77,6 +77,13 @@ class BlockManagerPool : public KVCacheManager {
 
   float average_cache_utilization() const override;
 
+  std::optional<CacheGrowthRequirements> cache_growth_requirements(
+      const Sequence& sequence,
+      size_t num_tokens,
+      int32_t dp_rank) const override;
+  std::optional<CacheCapacitySnapshot> capacity_snapshot(
+      int32_t dp_rank) const override;
+
   uint32_t num_blocks() const override;
   size_t block_resource_units(BlockType type, size_t count) const override;
   size_t admission_capacity(int32_t dp_rank) const override;

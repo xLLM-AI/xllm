@@ -85,6 +85,24 @@ BlockManagerImpl::BlockManagerImpl(const Options& options)
   CHECK_EQ(padding_block_.id(), 0) << "Padding block id should be 0";
 }
 
+CacheBlockCapacity BlockManagerImpl::capacity_snapshot() const {
+  const auto& shared_pool = options_.shared_block_pool();
+  if (!shared_pool) {
+    return BlockManager::capacity_snapshot();
+  }
+  // Legacy num_used/total_blocks report weighted slots or bytes in shared
+  // mode. The partition snapshot always counts logical handles.
+  const size_t configured = shared_pool->num_slots() - 1;
+  return {.configured_blocks = configured,
+          .free_blocks = num_free_blocks(),
+          .used_blocks = num_used_blocks_.load(std::memory_order_relaxed),
+          .prefix_cached_blocks = num_blocks_in_prefix_cache(),
+          .admission_blocks =
+              std::min(configured,
+                       shared_pool->num_total_slots() /
+                           shared_pool->slots_per_block(block_type()))};
+}
+
 std::vector<Block> BlockManagerImpl::allocate(size_t num_blocks) {
   return allocate_with_placement(num_blocks, nullptr);
 }

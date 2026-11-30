@@ -34,6 +34,11 @@ class SlidingWindowBlockManager : public BlockManagerImpl {
   explicit SlidingWindowBlockManager(Options options);
   ~SlidingWindowBlockManager() override = default;
 
+  CacheBlockGrowthRequirements cache_growth_requirements(
+      const Sequence& sequence,
+      const KVCacheState& kv_state,
+      size_t num_tokens) const override;
+
   std::optional<CacheGrowthReservation> reserve_for_sequence(
       Sequence* seq,
       const KVCacheState& kv_state,
@@ -61,6 +66,9 @@ class SlidingWindowBlockManager : public BlockManagerImpl {
   uint32_t swa_blocks_per_seq() const { return options_.swa_blocks_per_seq(); }
 
  private:
+  size_t growth_begin_block(const Sequence& sequence,
+                            const KVCacheState& kv_state,
+                            size_t num_tokens) const;
   void release_out_of_window(KVCacheState& kv_state, size_t cached_tokens);
 
   SlidingWindowRetention retention_;

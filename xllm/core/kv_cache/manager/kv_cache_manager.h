@@ -16,11 +16,14 @@ limitations under the License.
 #pragma once
 
 #include <functional>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "common/macros.h"
+#include "core/kv_cache/layout/cache_capacity_snapshot.h"
+#include "core/kv_cache/layout/cache_growth_requirements.h"
 #include "framework/batch/batch_group.h"
 #include "framework/request/request.h"
 #include "framework/request/sequence.h"
@@ -132,6 +135,21 @@ class KVCacheManager {
   // by in-batch prefix cache to publish admitted prefill blocks before they are
   // deallocated, so later requests in the same batch can share them.
   virtual void publish_prefix(Sequence* sequence, size_t num_tokens) = 0;
+
+  // Device-cache observations. Callers select a rank explicitly; queries do
+  // not select DP, bind partitions, match prefixes, evict, or reserve
+  // resources. Unknown implementations return no snapshot rather than a
+  // synthetic bound.
+  virtual std::optional<CacheGrowthRequirements> cache_growth_requirements(
+      const Sequence& /*sequence*/,
+      size_t /*num_tokens*/,
+      int32_t /*dp_rank*/) const {
+    return std::nullopt;
+  }
+  virtual std::optional<CacheCapacitySnapshot> capacity_snapshot(
+      int32_t /*dp_rank*/) const {
+    return std::nullopt;
+  }
 
   virtual uint32_t num_blocks() const = 0;
   // Scheduler counters use the same resource units as free/used capacity.

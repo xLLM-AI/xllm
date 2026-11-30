@@ -530,6 +530,25 @@ float BlockManagerPool::average_cache_utilization() const {
 
 uint32_t BlockManagerPool::num_blocks() const { return options_.num_blocks(); }
 
+std::optional<CacheGrowthRequirements>
+BlockManagerPool::cache_growth_requirements(const Sequence& sequence,
+                                            size_t num_tokens,
+                                            int32_t dp_rank) const {
+  CHECK_GE(dp_rank, 0);
+  CHECK_LT(static_cast<size_t>(dp_rank), block_managers_.size());
+  CHECK(sequence.dp_rank() < 0 || sequence.dp_rank() == dp_rank)
+      << "cache growth requirements must use the sequence's assigned rank";
+  return block_managers_[dp_rank]->cache_growth_requirements(
+      sequence, num_tokens, dp_rank);
+}
+
+std::optional<CacheCapacitySnapshot> BlockManagerPool::capacity_snapshot(
+    int32_t dp_rank) const {
+  CHECK_GE(dp_rank, 0);
+  CHECK_LT(static_cast<size_t>(dp_rank), block_managers_.size());
+  return block_managers_[dp_rank]->capacity_snapshot(dp_rank);
+}
+
 size_t BlockManagerPool::block_resource_units(BlockType type,
                                               size_t count) const {
   if (!options_.enable_shared_kv_cache()) {

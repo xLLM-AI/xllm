@@ -74,6 +74,7 @@ cc_library(
     :block_utils
     :shared_slab_allocator
     :history_growth_plan
+    :cache_allocation_snapshots
     :recurrent_state_growth_plan
     :cache_restore
     :sliding_window_retention

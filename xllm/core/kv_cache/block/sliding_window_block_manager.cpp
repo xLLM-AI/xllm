@@ -40,6 +40,36 @@ SlidingWindowBlockManager::SlidingWindowBlockManager(Options options)
   }
 }
 
+size_t SlidingWindowBlockManager::growth_begin_block(
+    const Sequence& sequence,
+    const KVCacheState& kv_state,
+    size_t num_tokens) const {
+  const size_t held = kv_state.num_blocks(partition_id());
+  const size_t restore_tokens = sequence.kv_cache_tokens_num();
+  if (restore_tokens > kv_state.kv_cache_tokens_num()) {
+    CHECK_LE(restore_tokens, num_tokens);
+    return std::max(held, retention_.restore_begin_block(restore_tokens));
+  }
+  if (options_.instance_is_decode() && held == 0) {
+    return retention_.restore_begin_block(num_tokens);
+  }
+  return held;
+}
+
+CacheBlockGrowthRequirements
+SlidingWindowBlockManager::cache_growth_requirements(
+    const Sequence& sequence,
+    const KVCacheState& kv_state,
+    size_t num_tokens) const {
+  const HistoryGrowthPlan growth = plan_history_growth(kv_state, num_tokens);
+  if (growth.additional_blocks() == 0) {
+    return {};
+  }
+  return {.additional_blocks =
+              growth.required_blocks() -
+              growth_begin_block(sequence, kv_state, num_tokens)};
+}
+
 std::optional<CacheGrowthReservation>
 SlidingWindowBlockManager::reserve_for_sequence(Sequence* seq,
                                                 const KVCacheState& kv_state,
@@ -53,13 +83,7 @@ SlidingWindowBlockManager::reserve_for_sequence(Sequence* seq,
   }
   const size_t held = kv_state.num_blocks(partition_id());
   const size_t restore_tokens = seq->kv_cache_tokens_num();
-  size_t live_begin = held;
-  if (restore_tokens > kv_state.kv_cache_tokens_num()) {
-    CHECK_LE(restore_tokens, num_tokens);
-    live_begin = std::max(held, retention_.restore_begin_block(restore_tokens));
-  } else if (options_.instance_is_decode() && held == 0) {
-    live_begin = retention_.restore_begin_block(num_tokens);
-  }
+  const size_t live_begin = growth_begin_block(*seq, kv_state, num_tokens);
   const size_t active_blocks = growth.required_blocks() - live_begin;
   const Slice<Block> existing = kv_state.blocks(partition_id());
   const size_t release_end =
