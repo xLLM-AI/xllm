@@ -32,6 +32,22 @@ std::optional<std::vector<Block>> BlockManager::allocate_for_sequence(
   return std::move(*reserved).take_blocks();
 }
 
+CacheBlockGrowthRequirements BlockManager::cache_growth_requirements(
+    const Sequence& /*sequence*/,
+    const KVCacheState& kv_state,
+    size_t num_tokens) const {
+  const HistoryGrowthPlan plan = plan_history_growth(kv_state, num_tokens);
+  return {.additional_blocks = plan.additional_blocks()};
+}
+
+CacheBlockCapacity BlockManager::capacity_snapshot() const {
+  return {.configured_blocks = num_total_blocks(),
+          .free_blocks = num_free_blocks(),
+          .used_blocks = num_used_blocks(),
+          .prefix_cached_blocks = num_blocks_in_prefix_cache(),
+          .admission_blocks = admission_capacity()};
+}
+
 HistoryGrowthPlan BlockManager::plan_history_growth(
     const KVCacheState& kv_state,
     size_t num_tokens) const {

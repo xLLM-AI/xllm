@@ -167,6 +167,20 @@ void ConcurrentBlockManagerImpl::set_prefix_dependency(
   inner_->set_prefix_dependency(hash, dependency);
 }
 
+CacheBlockGrowthRequirements
+ConcurrentBlockManagerImpl::cache_growth_requirements(
+    const Sequence& sequence,
+    const KVCacheState& kv_state,
+    size_t num_tokens) const {
+  std::lock_guard<std::recursive_mutex> lock(mutex_);
+  return inner_->cache_growth_requirements(sequence, kv_state, num_tokens);
+}
+
+CacheBlockCapacity ConcurrentBlockManagerImpl::capacity_snapshot() const {
+  std::lock_guard<std::recursive_mutex> lock(mutex_);
+  return inner_->capacity_snapshot();
+}
+
 size_t ConcurrentBlockManagerImpl::num_blocks_in_prefix_cache() const {
   std::lock_guard<std::recursive_mutex> lock(mutex_);
   return inner_->num_blocks_in_prefix_cache();

@@ -128,6 +128,11 @@ class CompositeBlockManager final {
   // Route accounting to the owner carried by each block, without copying refs.
   void deallocate(const Slice<Block>& blocks);
 
+  CacheGrowthRequirements cache_growth_requirements(const Sequence& sequence,
+                                                    size_t num_tokens,
+                                                    int32_t dp_rank) const;
+  CacheCapacitySnapshot capacity_snapshot(int32_t dp_rank) const;
+
   // Stats use the shared pool when enabled, otherwise the capacity leaf.
   size_t num_blocks_in_prefix_cache() const;
   size_t num_free_blocks() const;

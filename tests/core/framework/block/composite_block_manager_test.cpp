@@ -4487,4 +4487,325 @@ TEST(CompositeBlockManagerTest, RejectsDuplicateFlatPartitionIdentities) {
       "distinct model-scoped identities");
 }
 
+namespace {
+
+const CachePartitionGrowthRequirements& requirements_for(
+    const CacheGrowthRequirements& requirements,
+    const CachePartitionId& id) {
+  const auto it = std::find_if(
+      requirements.partitions.begin(),
+      requirements.partitions.end(),
+      [&id](const auto& partition) { return partition.partition_id == id; });
+  CHECK(it != requirements.partitions.end());
+  return *it;
+}
+
+const CachePartitionCapacity& capacity_for(
+    const CacheCapacitySnapshot& snapshot,
+    const CachePartitionId& id) {
+  const auto it = std::find_if(
+      snapshot.partitions.begin(),
+      snapshot.partitions.end(),
+      [&id](const auto& partition) { return partition.partition_id == id; });
+  CHECK(it != snapshot.partitions.end());
+  return *it;
+}
+
+}  // namespace
+
+TEST(CompositeBlockManagerTest, CacheSnapshotsAreReadOnlyAndRankLocal) {
+  BlockManagerPool::Options options;
+  options.num_blocks(8).block_size(4).enable_prefix_cache(true).model_id(
+      "snapshot-rank");
+  BlockManagerPool pool(options, /*dp_size=*/2);
+  const KVCacheManager& cache = pool;
+  Sequence sequence = MakeTestSequence(0, std::vector<int32_t>(32, 7));
+  const CachePartitionId id{"snapshot-rank", 0};
+  const auto before = cache.capacity_snapshot(/*dp_rank=*/1);
+  ASSERT_TRUE(before.has_value());
+  ASSERT_EQ(before->partitions.size(), 1u);
+  EXPECT_EQ(before->dp_rank, 1);
+  EXPECT_EQ(before->partitions[0].blocks.configured_blocks, 7u);
+  EXPECT_FALSE(before->shared_pool.has_value());
+  const auto initial = cache.cache_growth_requirements(sequence,
+                                                       /*num_tokens=*/9,
+                                                       /*dp_rank=*/1);
+  ASSERT_TRUE(initial.has_value());
+  EXPECT_EQ(initial->dp_rank, 1);
+  EXPECT_EQ(initial->target_tokens, 9u);
+  EXPECT_EQ(requirements_for(*initial, id).growth.additional_blocks, 3u);
+  EXPECT_FALSE(sequence.has_any_blocks());
+  EXPECT_FALSE(sequence.kv_state().prefix_cache_matched());
+  EXPECT_EQ(sequence.dp_rank(), -1);
+  EXPECT_TRUE(sequence.block_hashes().empty());
+
+  sequence.set_dp_rank(1);
+  ASSERT_TRUE(pool.allocate(&sequence, /*num_tokens=*/5));
+  const auto occupied = cache.capacity_snapshot(/*dp_rank=*/1);
+  const auto growth = cache.cache_growth_requirements(sequence,
+                                                      /*num_tokens=*/9,
+                                                      /*dp_rank=*/1);
+  ASSERT_TRUE(occupied.has_value());
+  ASSERT_TRUE(growth.has_value());
+  EXPECT_EQ(requirements_for(*growth, id).current.resident_blocks, 2u);
+  EXPECT_EQ(requirements_for(*growth, id).growth.additional_blocks, 1u);
+  EXPECT_EQ(occupied->partitions[0].blocks.used_blocks, 2u);
+  EXPECT_EQ(occupied->partitions[0].blocks.free_blocks, 5u);
+  EXPECT_FALSE(sequence.kv_state().blocks(id).back().is_shared());
+  EXPECT_EQ(
+      cache.capacity_snapshot(/*dp_rank=*/0)->partitions[0].blocks.free_blocks,
+      7u);
+  pool.deallocate_without_cache(&sequence);
+  EXPECT_EQ(
+      cache.capacity_snapshot(/*dp_rank=*/1)->partitions[0].blocks.free_blocks,
+      7u);
+  // Saved observations own values, never aliases that keep blocks allocated.
+  EXPECT_EQ(occupied->partitions[0].blocks.used_blocks, 2u);
+  EXPECT_EQ(before->partitions[0].blocks.used_blocks, 0u);
+}
+
+TEST(CompositeBlockManagerTest, CacheSnapshotsPreserveEveryPartitionIdentity) {
+  const CachePartitionId fine{"snapshot-model", 4};
+  const CachePartitionId coarse{"snapshot-model", 9};
+  const std::vector<CacheComponent> components = {
+      {CacheComponentRole::KEY, CacheScalarType::BFLOAT16, {0}}};
+  BlockManagerPool::Options options;
+  options.num_blocks(16)
+      .block_size(4)
+      .enable_prefix_cache(false)
+      .grouped_partitions({PagedCachePartition(coarse, 8, false, components),
+                           PagedCachePartition(fine, 4, false, components)});
+  BlockManagerPool pool(options);
+  const KVCacheManager& cache = pool;
+  Sequence sequence = MakeTestSequence(0, std::vector<int32_t>(64, 7));
+  const auto initial = cache.cache_growth_requirements(sequence,
+                                                       /*num_tokens=*/9,
+                                                       /*dp_rank=*/0);
+  ASSERT_TRUE(initial.has_value());
+  ASSERT_EQ(initial->partitions.size(), 2u);
+  EXPECT_EQ(requirements_for(*initial, fine).growth.additional_blocks, 3u);
+  EXPECT_EQ(requirements_for(*initial, coarse).growth.additional_blocks, 2u);
+  ASSERT_TRUE(pool.allocate(&sequence, /*num_tokens=*/9));
+  const auto growth = cache.cache_growth_requirements(sequence,
+                                                      /*num_tokens=*/17,
+                                                      /*dp_rank=*/0);
+  const auto snapshot = cache.capacity_snapshot(/*dp_rank=*/0);
+  ASSERT_TRUE(growth.has_value());
+  ASSERT_TRUE(snapshot.has_value());
+  EXPECT_EQ(requirements_for(*growth, fine).growth.additional_blocks, 2u);
+  EXPECT_EQ(requirements_for(*growth, coarse).growth.additional_blocks, 1u);
+  EXPECT_EQ(capacity_for(*snapshot, fine).token_stride, 4u);
+  EXPECT_EQ(capacity_for(*snapshot, coarse).token_stride, 8u);
+  EXPECT_EQ(capacity_for(*snapshot, fine).blocks.used_blocks, 3u);
+  EXPECT_EQ(capacity_for(*snapshot, coarse).blocks.used_blocks, 2u);
+  pool.deallocate_without_cache(&sequence);
+}
+
+TEST(CompositeBlockManagerTest,
+     WindowGrowthRequirementsExcludeSparseRestoreHoles) {
+  const CachePartitionId id{"snapshot-window", 3};
+  const std::vector<CacheComponent> components = {
+      {CacheComponentRole::KEY, CacheScalarType::BFLOAT16, {0}}};
+  BlockManager::Options options;
+  options.num_blocks(64)
+      .swa_num_blocks(64)
+      .swa_blocks_per_seq(2)
+      .enable_prefix_cache(false)
+      .instance_is_decode(true)
+      .grouped_partitions(
+          {PagedCachePartition(id, 4, false, components, 1, 8)});
+  CompositeBlockManager manager(build_composite_partitions(options), options);
+  Sequence sequence = MakeTestSequence(0, std::vector<int32_t>(32, 7));
+  const CacheGrowthRequirements before =
+      manager.cache_growth_requirements(sequence,
+                                        /*num_tokens=*/32,
+                                        /*dp_rank=*/0);
+  EXPECT_EQ(requirements_for(before, id).retention, CacheRetention::WINDOW);
+  EXPECT_EQ(requirements_for(before, id).growth.additional_blocks, 2u);
+  ASSERT_TRUE(manager.allocate_sequence(&sequence, /*num_tokens=*/32));
+  EXPECT_EQ(sequence.kv_state().view(id).logical_blocks, 8u);
+  EXPECT_EQ(sequence.kv_state().view(id).resident_blocks, 2u);
+  const CacheGrowthRequirements after =
+      manager.cache_growth_requirements(sequence,
+                                        /*num_tokens=*/36,
+                                        /*dp_rank=*/0);
+  EXPECT_EQ(requirements_for(after, id).current.logical_blocks, 8u);
+  EXPECT_EQ(requirements_for(after, id).current.resident_blocks, 2u);
+  EXPECT_EQ(requirements_for(after, id).growth.additional_blocks, 1u);
+  manager.deallocate_for_sequence(&sequence, /*cache_prefix=*/false);
+}
+
+TEST(CompositeBlockManagerTest,
+     RecurrentGrowthRequirementsSeparateOptionalCheckpoint) {
+  for (const bool concurrent : {false, true}) {
+    BlockManager::Options options;
+    options.num_blocks(32)
+        .block_size(2)
+        .enable_prefix_cache(true)
+        .enable_disagg_pd(concurrent)
+        .enable_linear_state(true)
+        .linear_state_chunk_stride(4)
+        .linear_state_num_slots(8);
+    CompositeBlockManager manager(build_composite_leaves(options), options);
+    const CachePartitionId& id =
+        manager.leaf_of(BlockType::LINEAR)->partition_id();
+    Sequence sequence = MakeTestSequence(0, std::vector<int32_t>(32, 7));
+    const CacheGrowthRequirements initial = manager.cache_growth_requirements(
+        sequence, /*num_tokens=*/4, /*dp_rank=*/0);
+    EXPECT_EQ(requirements_for(initial, id).growth.additional_blocks, 1u);
+    EXPECT_EQ(requirements_for(initial, id).growth.optional_blocks, 0u);
+    ASSERT_TRUE(manager.allocate_sequence(&sequence, /*num_tokens=*/4));
+    sequence.kv_state().set_kv_cache_tokens_num(4);
+    const CacheGrowthRequirements checkpoint =
+        manager.cache_growth_requirements(
+            sequence, /*num_tokens=*/8, /*dp_rank=*/0);
+    EXPECT_EQ(requirements_for(checkpoint, id).growth.additional_blocks, 0u);
+    EXPECT_EQ(requirements_for(checkpoint, id).growth.optional_blocks, 1u);
+    EXPECT_TRUE(sequence.linear_state_hashes().empty());
+    EXPECT_EQ(sequence.kv_state().num_cached_blocks(id), 0u);
+    // A retained restore source requires a private output before prefill.
+    Block retained = sequence.kv_state().blocks(id).back();
+    const CacheGrowthRequirements shared = manager.cache_growth_requirements(
+        sequence, /*num_tokens=*/8, /*dp_rank=*/0);
+    EXPECT_EQ(requirements_for(shared, id).growth.additional_blocks, 1u);
+    EXPECT_EQ(requirements_for(shared, id).growth.optional_blocks, 0u);
+    retained = Block();
+    manager.deallocate_for_sequence(&sequence, /*cache_prefix=*/false);
+  }
+}
+
+TEST(CompositeBlockManagerTest, CacheSnapshotsIncludeSequenceResources) {
+  BlockManagerPool::Options options;
+  options.num_blocks(16)
+      .block_size(4)
+      .enable_prefix_cache(false)
+      .num_speculative_tokens(2)
+      .num_embedding_blocks(3)
+      .max_seqs_per_batch(2);
+  BlockManagerPool pool(options);
+  Sequence sequence = MakeTestSequence(0, std::vector<int32_t>(32, 7));
+  const auto requirements = pool.cache_growth_requirements(sequence,
+                                                           /*num_tokens=*/16,
+                                                           /*dp_rank=*/0);
+  const auto capacity = pool.capacity_snapshot(/*dp_rank=*/0);
+  ASSERT_TRUE(requirements.has_value());
+  ASSERT_TRUE(capacity.has_value());
+  const CachePartitionId& id = legacy_cache_partition_id(BlockType::EMBEDDING);
+  EXPECT_EQ(requirements_for(*requirements, id).retention,
+            CacheRetention::SEQUENCE);
+  EXPECT_EQ(requirements_for(*requirements, id).growth.additional_blocks, 1u);
+  EXPECT_FALSE(capacity_for(*capacity, id).participates_in_admission);
+  ASSERT_TRUE(pool.allocate(&sequence, /*num_tokens=*/16));
+  const auto held = pool.cache_growth_requirements(sequence,
+                                                   /*num_tokens=*/20,
+                                                   /*dp_rank=*/0);
+  ASSERT_TRUE(held.has_value());
+  EXPECT_EQ(requirements_for(*held, id).growth.additional_blocks, 0u);
+  pool.deallocate_without_cache(&sequence);
+}
+
+TEST(CompositeBlockManagerTest, VirtualSnapshotSeparatesLogicalAndLiveBounds) {
+  TestVmmKVPageAllocator allocator(/*dp_size=*/2, /*max_pages_per_dp=*/3);
+  BlockManagerPool::Options options;
+  options.num_blocks(8)
+      .block_size(4)
+      .enable_vmm_kvcache(true)
+      .num_layers(2)
+      .slot_size(36)
+      .virtual_block_bytes(16)
+      .model_id("snapshot-virtual");
+  BlockManagerPool pool(options, /*dp_size=*/2, &allocator);
+  const KVCacheManager& cache = pool;
+  const auto before = cache.capacity_snapshot(/*dp_rank=*/0);
+  ASSERT_TRUE(before.has_value());
+  EXPECT_EQ(before->partitions[0].blocks.configured_blocks, 7u);
+  EXPECT_EQ(before->partitions[0].blocks.admission_blocks, 0u);
+  EXPECT_TRUE(before->partitions[0].blocks.uses_virtual_memory);
+  allocator.set_admission_page_limit(/*dp_rank=*/0, 1);
+  const auto backed = cache.capacity_snapshot(/*dp_rank=*/0);
+  ASSERT_TRUE(backed.has_value());
+  EXPECT_EQ(backed->partitions[0].blocks.configured_blocks, 7u);
+  EXPECT_EQ(backed->partitions[0].blocks.admission_blocks, 4u);
+  EXPECT_EQ(cache.capacity_snapshot(/*dp_rank=*/1)
+                ->partitions[0]
+                .blocks.admission_blocks,
+            0u);
+  EXPECT_TRUE(allocator.allocation_requests.empty());
+
+  allocator.set_admission_page_limit(/*dp_rank=*/1, 1);
+  pool.reserve_virtual_memory_padding_blocks();
+  Sequence producer = MakeTestSequence(0, std::vector<int32_t>(9, 7));
+  producer.set_dp_rank(0);
+  ASSERT_TRUE(pool.allocate(&producer, /*num_tokens=*/8));
+  const auto active = cache.capacity_snapshot(/*dp_rank=*/0);
+  ASSERT_TRUE(active.has_value());
+  EXPECT_EQ(active->partitions[0].blocks.used_blocks, 2u);
+  EXPECT_EQ(active->partitions[0].blocks.free_blocks, 1u);
+  EXPECT_EQ(active->partitions[0].blocks.admission_blocks, 3u);
+  producer.kv_state().set_kv_cache_tokens_num(8);
+  pool.publish_prefix(&producer);
+  pool.deallocate(&producer);
+  const size_t mapping_calls = allocator.allocation_requests.size();
+  const auto cached = cache.capacity_snapshot(/*dp_rank=*/0);
+  ASSERT_TRUE(cached.has_value());
+  EXPECT_EQ(cached->partitions[0].blocks.used_blocks, 0u);
+  EXPECT_EQ(cached->partitions[0].blocks.free_blocks, 1u);
+  EXPECT_EQ(cached->partitions[0].blocks.prefix_cached_blocks, 2u);
+  EXPECT_EQ(cached->partitions[0].blocks.admission_blocks, 3u);
+  EXPECT_EQ(allocator.allocation_requests.size(), mapping_calls);
+  EXPECT_EQ(pool.num_blocks_in_prefix_cache()[0], 2u);
+}
+
+TEST_F(SharedKVCacheBlockTest, SnapshotSeparatesSharedSlotsFromLogicalHandles) {
+  BlockManager::Options options = shared_options(/*num_slots=*/17);
+  options.shared_linear_state_slots(3);
+  CompositeBlockManager manager(build_composite_leaves(options), options);
+  Sequence sequence = MakeTestSequence(0, std::vector<int32_t>(32, 7));
+  ASSERT_TRUE(manager.allocate_sequence(&sequence, /*num_tokens=*/4));
+  const CacheCapacitySnapshot snapshot =
+      manager.capacity_snapshot(/*dp_rank=*/0);
+  ASSERT_TRUE(snapshot.shared_pool.has_value());
+  EXPECT_EQ(snapshot.shared_pool->unit, SharedCacheUnit::SLOTS);
+  EXPECT_EQ(snapshot.shared_pool->total_units, 16u);
+  EXPECT_EQ(snapshot.shared_pool->used_units, 5u);
+  EXPECT_EQ(snapshot.shared_pool->free_units, 11u);
+  const CachePartitionCapacity& state = capacity_for(
+      snapshot, manager.leaf_of(BlockType::LINEAR)->partition_id());
+  EXPECT_EQ(state.blocks.used_blocks, 1u);
+  EXPECT_EQ(state.shared_units_per_block, std::optional<size_t>(3));
+  EXPECT_EQ(state.blocks.admission_blocks, 5u);
+  manager.deallocate_for_sequence(&sequence, /*cache_prefix=*/false);
+  EXPECT_EQ(manager.capacity_snapshot(/*dp_rank=*/0).shared_pool->used_units,
+            0u);
+}
+
+TEST_F(SharedSlabKVCacheBlockTest, SnapshotSeparatesBytesFromLogicalHandles) {
+  const BlockManager::Options options =
+      slab_options(/*num_allocatable_slabs=*/8);
+  CompositeBlockManager manager(build_composite_leaves(options), options);
+  Sequence sequence = MakeTestSequence(0, std::vector<int32_t>(32, 7));
+  ASSERT_TRUE(manager.allocate_sequence(&sequence, /*num_tokens=*/4));
+  const CacheCapacitySnapshot snapshot =
+      manager.capacity_snapshot(/*dp_rank=*/0);
+  ASSERT_TRUE(snapshot.shared_pool.has_value());
+  EXPECT_EQ(snapshot.shared_pool->unit, SharedCacheUnit::BYTES);
+  EXPECT_EQ(snapshot.shared_pool->total_units, 1024u);
+  EXPECT_EQ(snapshot.shared_pool->used_units, 272u);
+  const CachePartitionCapacity& full =
+      capacity_for(snapshot, manager.leaf_of(BlockType::KV)->partition_id());
+  const CachePartitionCapacity& state = capacity_for(
+      snapshot, manager.leaf_of(BlockType::LINEAR)->partition_id());
+  EXPECT_EQ(full.blocks.used_blocks, 2u);
+  EXPECT_EQ(state.blocks.used_blocks, 1u);
+  EXPECT_EQ(full.shared_units_per_block, std::optional<size_t>(64));
+  EXPECT_EQ(state.shared_units_per_block, std::optional<size_t>(144));
+  EXPECT_EQ(full.blocks.admission_blocks, 16u);
+  EXPECT_EQ(state.blocks.admission_blocks, 7u);
+  EXPECT_EQ(full.blocks.configured_blocks, 63u);
+  EXPECT_EQ(state.blocks.configured_blocks, 63u);
+  manager.deallocate_for_sequence(&sequence, /*cache_prefix=*/false);
+  EXPECT_EQ(manager.capacity_snapshot(/*dp_rank=*/0).shared_pool->used_units,
+            0u);
+}
+
 }  // namespace xllm

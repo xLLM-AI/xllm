@@ -22,6 +22,7 @@ cc_library(
     kv_cache_manager.h
   DEPS
     :batch
+    :cache_allocation_snapshots
     :request
 )
 

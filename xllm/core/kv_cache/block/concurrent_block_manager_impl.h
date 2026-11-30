@@ -56,6 +56,12 @@ class ConcurrentBlockManagerImpl : public BlockManager {
              const Slice<XXH3Key>& block_hashes = {}) override;
   void cache(const std::vector<Block>& blocks) override;
 
+  CacheBlockGrowthRequirements cache_growth_requirements(
+      const Sequence& sequence,
+      const KVCacheState& kv_state,
+      size_t num_tokens) const override;
+  CacheBlockCapacity capacity_snapshot() const override;
+
   // Sequence-level growth forwards under the lock (touches the inner leaf's
   // free list / pool).
   std::optional<CacheGrowthReservation> reserve_for_sequence(

@@ -73,6 +73,8 @@ class BlockManagerImpl : public BlockManager {
     return 0;
   }
 
+  CacheBlockCapacity capacity_snapshot() const override;
+
   // free blocks num
   size_t num_free_blocks() const override {
     return options_.shared_block_pool()

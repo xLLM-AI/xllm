@@ -363,6 +363,7 @@ class Sequence final {
   int32_t dp_rank() const { return dp_rank_; }
 
   KVCacheState& kv_state() { return kv_state_; }
+  const KVCacheState& kv_state() const { return kv_state_; }
 
   bool has_any_blocks() const {
     return kv_state_.has_any_blocks() || host_kv_state_.has_any_blocks();

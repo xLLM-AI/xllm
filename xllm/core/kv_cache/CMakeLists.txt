@@ -1,5 +1,16 @@
 include(cc_library)
 
+# Read-only planning and resource observations have no allocator dependency.
+cc_library(
+  NAME
+    cache_allocation_snapshots
+  HDRS
+    layout/cache_growth_requirements.h
+    layout/cache_capacity_snapshot.h
+  DEPS
+    :paged_cache_partition
+)
+
 cc_library(
   NAME
     cache_restore

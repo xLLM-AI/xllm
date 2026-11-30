@@ -36,6 +36,11 @@ class EmbeddingBlockManager final : public BlockManagerImpl {
                         std::string exhaustion_message = "");
   ~EmbeddingBlockManager() override = default;
 
+  CacheBlockGrowthRequirements cache_growth_requirements(
+      const Sequence& sequence,
+      const KVCacheState& kv_state,
+      size_t num_tokens) const override;
+
   // One block per sequence: empty when already held, else a single block (or
   // std::nullopt when the pool is exhausted). Does not insert into the sequence
   // -- the composite commits the returned block under BlockType::EMBEDDING.

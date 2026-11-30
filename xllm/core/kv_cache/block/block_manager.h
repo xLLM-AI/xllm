@@ -37,6 +37,8 @@ limitations under the License.
 #include "core/kv_cache/block/cache_growth_reservation.h"
 #include "core/kv_cache/block/cache_partition_binding.h"
 #include "core/kv_cache/events/kv_cache_event_journal.h"
+#include "core/kv_cache/layout/cache_capacity_snapshot.h"
+#include "core/kv_cache/layout/cache_growth_requirements.h"
 #include "core/kv_cache/layout/history_growth_plan.h"
 #include "core/kv_cache/layout/paged_cache_partition.h"
 #include "core/kv_cache/prefix/block_hasher.h"
@@ -203,6 +205,12 @@ class BlockManager {
   virtual size_t num_total_blocks() const = 0;
   // Physical KV keeps its static capacity; VmmKV supplies a live budget.
   virtual size_t admission_capacity() const { return num_total_blocks(); }
+
+  virtual CacheBlockGrowthRequirements cache_growth_requirements(
+      const Sequence& sequence,
+      const KVCacheState& kv_state,
+      size_t num_tokens) const;
+  virtual CacheBlockCapacity capacity_snapshot() const;
 
   // Read logical demand without reserving, evicting or changing sequence state.
   // Window leaves use this only for their flat append and logical coverage;

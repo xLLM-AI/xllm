@@ -23,7 +23,6 @@ limitations under the License.
 
 #include "core/framework/request/sequence.h"
 #include "core/kv_cache/layout/cache_restore.h"
-#include "core/kv_cache/layout/recurrent_state_growth_plan.h"
 
 namespace xllm {
 
@@ -35,6 +34,40 @@ LinearStateBlockManager::LinearStateBlockManager(BlockManager::Options options)
       << "linear-state leaf needs at least one usable slot (plus padding)";
 }
 
+RecurrentStateGrowthPlan LinearStateBlockManager::plan_state_growth(
+    const Sequence& sequence,
+    const KVCacheState& kv_state) const {
+  const Slice<Block> blocks = kv_state.blocks(partition_id());
+  CHECK(blocks.empty() || blocks.back().is_valid());
+  RecurrentLiveSlot live_slot = RecurrentLiveSlot::ABSENT;
+  if (!blocks.empty()) {
+    live_slot = blocks.back().is_shared() ? RecurrentLiveSlot::SHARED
+                                          : RecurrentLiveSlot::PRIVATE;
+  }
+  return RecurrentStateGrowthPlan(
+      block_size(),
+      options_.enable_prefix_cache(),
+      RecurrentStateProgress{.live_slot = live_slot,
+                             .cached_tokens = kv_state.kv_cache_tokens_num(),
+                             .published_checkpoint_index =
+                                 kv_state.num_cached_blocks(partition_id()),
+                             .decode_step = options_.instance_is_decode() ||
+                                            !sequence.is_prefill_stage(),
+                             .graph_warmup = sequence.is_graph_warmup()});
+}
+
+CacheBlockGrowthRequirements LinearStateBlockManager::cache_growth_requirements(
+    const Sequence& sequence,
+    const KVCacheState& kv_state,
+    size_t /*num_tokens*/) const {
+  const RecurrentStateGrowthPlan plan = plan_state_growth(sequence, kv_state);
+  const size_t required = plan.can_advance_with(/*allocated_slots=*/0) ? 0 : 1;
+  // Do not perform a hash lookup just to report a checkpoint's upper bound.
+  return {.additional_blocks = required,
+          .optional_blocks =
+              plan.additional_slots(/*checkpoint_cached=*/false) - required};
+}
+
 std::optional<CacheGrowthReservation>
 LinearStateBlockManager::reserve_for_sequence(Sequence* seq,
                                               const KVCacheState& kv_state,
@@ -43,22 +76,7 @@ LinearStateBlockManager::reserve_for_sequence(Sequence* seq,
     return std::nullopt;
   }
   const Slice<Block> blocks = kv_state.blocks(partition_id());
-  CHECK(blocks.empty() || blocks.back().is_valid());
-  RecurrentLiveSlot live_slot = RecurrentLiveSlot::ABSENT;
-  if (!blocks.empty()) {
-    live_slot = blocks.back().is_shared() ? RecurrentLiveSlot::SHARED
-                                          : RecurrentLiveSlot::PRIVATE;
-  }
-  const RecurrentStateGrowthPlan plan(
-      block_size(),
-      options_.enable_prefix_cache(),
-      RecurrentStateProgress{.live_slot = live_slot,
-                             .cached_tokens = kv_state.kv_cache_tokens_num(),
-                             .published_checkpoint_index =
-                                 kv_state.num_cached_blocks(partition_id()),
-                             .decode_step = options_.instance_is_decode() ||
-                                            !seq->is_prefill_stage(),
-                             .graph_warmup = seq->is_graph_warmup()});
+  const RecurrentStateGrowthPlan plan = plan_state_growth(*seq, kv_state);
   const std::optional<size_t> checkpoint_index = plan.checkpoint_index();
   std::optional<RecurrentCheckpointCommit> checkpoint;
   bool checkpoint_cached = false;
