@@ -35,6 +35,7 @@ limitations under the License.
 #include "core/distributed_runtime/model_residency_coordinator.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/kv_cache_config.h"
+#include "core/framework/config/kv_cache_store_config.h"
 #include "core/framework/config/load_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/parallel_config.h"
@@ -385,6 +386,8 @@ VLMMaster::VLMMaster(const Options& options)
       .enable_profile_step_time(options_.enable_profile_step_time())
       .enable_profile_token_budget(options_.enable_profile_token_budget())
       .enable_latency_aware_schedule(options_.enable_latency_aware_schedule())
+      .enable_control_h2d_block_num(
+          KVCacheStoreConfig::get_instance().enable_control_h2d_block_num())
       .profile_max_prompt_length(options_.profile_max_prompt_length())
       .enable_profile_kv_blocks(options_.enable_profile_kv_blocks())
       .disable_ttft_profiling(options_.disable_ttft_profiling())

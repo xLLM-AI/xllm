@@ -157,6 +157,11 @@ struct SchedulerOptions {
   PROPERTY(bool, enable_profile_token_budget) = false;
 
   PROPERTY(bool, enable_latency_aware_schedule) = false;
+
+  // Limit Host restore copies using the latency model when scheduling by
+  // latency.
+  PROPERTY(bool, enable_control_h2d_block_num) = false;
+
   // the max prompt length for profile
   PROPERTY(int32_t, profile_max_prompt_length) = 2048;
   // true if generate kv cache for profile

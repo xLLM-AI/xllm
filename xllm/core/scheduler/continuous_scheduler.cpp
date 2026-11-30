@@ -34,7 +34,6 @@ limitations under the License.
 #include "core/distributed_runtime/engine.h"
 #include "core/distributed_runtime/model_residency_coordinator.h"
 #include "core/framework/batch/batch_factory.h"
-#include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/request/priority_comparator.h"
@@ -154,7 +153,7 @@ ContinuousSchedulerBase::ContinuousSchedulerBase(
         [this](xllm_service::proto::HeartbeatRequest& request) {
           populate_heartbeat_request(request, !options_.enable_disagg_pd());
         });
-    if (::xllm::KVCacheConfig::get_instance().enable_vmm_kvcache() &&
+    if (kv_cache_manager_->uses_virtual_memory() &&
         !options_.enable_disagg_pd()) {
       CHECK(distributed_worker_manager_ != nullptr);
       distributed_worker_manager_->get_cache_info(instance_info_.cluster_ids,
@@ -206,7 +205,7 @@ void ContinuousSchedulerBase::populate_heartbeat_request(
   }
 
   if (include_virtual_memory_info && model_residency_coordinator_ != nullptr &&
-      ::xllm::KVCacheConfig::get_instance().enable_vmm_kvcache()) {
+      kv_cache_manager_->uses_virtual_memory()) {
     std::vector<size_t> worker_free_phy_pages;
     std::unordered_map<std::string, std::vector<WeightSegment>>
         model_weight_segments;
@@ -428,8 +427,7 @@ SchedulerState ContinuousSchedulerBase::make_state() {
             release_failed_request(request);
           },
       .has_pending_vmm_batch =
-          KVCacheConfig::get_instance().enable_vmm_kvcache() &&
-          pending_step_.has_value(),
+          kv_cache_manager_->uses_virtual_memory() && pending_step_.has_value(),
   };
 }
 

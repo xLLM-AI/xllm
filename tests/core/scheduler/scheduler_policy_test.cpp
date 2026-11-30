@@ -216,6 +216,30 @@ class TrackingBlockManagerPool final : public BlockManagerPool {
   int32_t allocate_shared_calls_ = 0;
 };
 
+class HostRestoreBlockManagerPool final : public BlockManagerPool {
+ public:
+  explicit HostRestoreBlockManagerPool(const Options& options)
+      : BlockManagerPool(options, /*dp_size=*/1) {}
+
+  bool supports_host_cache_restore() const override { return true; }
+
+  void allocate_shared(Sequence* sequence) override {
+    sequence->kv_state().set_prefix_cache_matched();
+    sequence->set_host_cache_match(/*restore_tokens=*/2 * block_size(),
+                                   /*copy_units=*/2);
+  }
+
+  HostCacheRestorePoint select_host_cache_restore(
+      Sequence* /*sequence*/,
+      size_t max_copy_units) override {
+    const size_t copy_units = std::min<size_t>(max_copy_units, 2);
+    return HostCacheRestorePoint{
+        .restore_target_tokens = copy_units * block_size(),
+        .copy_units = copy_units,
+    };
+  }
+};
+
 class RetryRestoreBlockManagerPool final : public BlockManagerPool {
  public:
   RetryRestoreBlockManagerPool()
@@ -1431,6 +1455,63 @@ TEST(SchedulerPolicyTest, KvlessCompositeReprobesAfterPartialAllocation) {
   policy.allocate_shared_blocks_for_test(sequence, state);
 
   EXPECT_EQ(block_manager_pool.allocate_shared_calls(), 1);
+}
+
+TEST(SchedulerPolicyTest, UnifiedHostCopyBudgetUsesInstanceOptions) {
+  for (const bool latency_aware : {false, true}) {
+    SCOPED_TRACE(latency_aware);
+    for (const bool control_h2d : {false, true}) {
+      SCOPED_TRACE(control_h2d);
+      ScopedConfigValue<bool> global_control_h2d(
+          KVCacheStoreConfig::get_instance().enable_control_h2d_block_num(),
+          !control_h2d);
+      SchedulerOptions options = create_scheduler_options(
+          /*max_tokens_per_batch=*/512,
+          /*max_seqs_per_batch=*/4,
+          /*num_speculative_tokens=*/0,
+          /*max_tokens_per_chunk_for_prefill=*/512,
+          /*dp_size=*/1,
+          /*priority_strategy=*/"multi_slo_and_prio");
+      options.model_id("Qwen2-7B")
+          .instance_role(InstanceRole::DECODE)
+          .enable_mix_batch(true)
+          .enable_prefix_cache(true)
+          .enable_in_batch_prefix_cache(false)
+          .enable_latency_aware_schedule(latency_aware)
+          .enable_control_h2d_block_num(control_h2d);
+      BlockManagerPool::Options cache_options;
+      cache_options.num_blocks(16)
+          .block_size(128)
+          .max_seqs_per_batch(4)
+          .enable_prefix_cache(true);
+      FakeEngine engine(
+          std::make_unique<HostRestoreBlockManagerPool>(cache_options));
+      TestableContinuousScheduler scheduler(&engine, options);
+      auto request = generate_request({512},
+                                      {4},
+                                      std::nullopt,
+                                      std::nullopt,
+                                      /*max_context_len=*/1024)
+                         .front();
+      ASSERT_TRUE(scheduler.add_request(request));
+
+      // Without compute samples, compute latency is zero. A positive copy
+      // cost therefore favors recomputation when H2D control is enabled.
+      BatchGroup batch = scheduler.prepare_batch_test();
+
+      ASSERT_EQ(batch.size(), 1u);
+      ASSERT_EQ(batch.front().size(), 1u);
+      Sequence* sequence = request->sequences().front().get();
+      EXPECT_EQ(batch.front()[0], sequence);
+      const bool limit_copies = latency_aware && control_h2d;
+      const size_t restored_tokens = limit_copies ? 0 : 256;
+      EXPECT_EQ(sequence->host_cache_copy_units(), limit_copies ? 0u : 2u);
+      EXPECT_EQ(sequence->kv_cache_tokens_num(), restored_tokens);
+      EXPECT_EQ(scheduler.get_running_sequences_budgets(),
+                (std::vector<size_t>{512 - restored_tokens}));
+      EXPECT_EQ(scheduler.get_waiting_requests_num(), 0u);
+    }
+  }
 }
 
 TEST(SchedulerPolicyTest, UnifiedRetryRefreshesHostRestoreBeforeChunkSizing) {
