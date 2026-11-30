@@ -73,6 +73,8 @@ struct SchedulerOptions {
   // Service admission limit used to bound decode graph warmup; 0 is unlimited.
   PROPERTY(int32_t, max_concurrent_requests) = 200;
 
+  PROPERTY(int32_t, num_response_handling_threads) = 4;
+
   // the capacity of the request queue; requests arriving while it is full
   // are rejected at admission.
   PROPERTY(int32_t, request_queue_size) = 100000;

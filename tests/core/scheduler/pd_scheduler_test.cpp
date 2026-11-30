@@ -2582,6 +2582,7 @@ TEST(PDSchedulerTest, PrefillEmitsNoSuccessfulOutputInEitherProtocol) {
       finish_prefill(request->sequences()[0].get());
       OutputTokenizer tokenizer;
       RequestOutputDispatcher dispatcher(&tokenizer,
+                                         /*num_response_handling_threads=*/4,
                                          /*enable_service_routing=*/true,
                                          /*disable_log_stats=*/true,
                                          [](std::shared_ptr<Request>) {});
@@ -2604,6 +2605,7 @@ TEST(PDSchedulerTest,
     std::vector<std::string> cancelled;
     RequestOutputDispatcher dispatcher(
         &tokenizer,
+        /*num_response_handling_threads=*/4,
         /*enable_service_routing=*/true,
         /*disable_log_stats=*/true,
         [&cancelled](std::shared_ptr<Request> request) {
@@ -2882,6 +2884,7 @@ TEST(RequestOutputDispatcherTest, StreamingUsageCountsPreparedPromptTokens) {
           };
       OutputTokenizer tokenizer;
       RequestOutputDispatcher dispatcher(&tokenizer,
+                                         /*num_response_handling_threads=*/4,
                                          batch_response,
                                          /*disable_log_stats=*/true,
                                          [](std::shared_ptr<Request>) {});
