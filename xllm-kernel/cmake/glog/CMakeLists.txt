@@ -1,0 +1,26 @@
+# Copyright 2026 The xLLM Authors. Licensed under Apache-2.0.
+
+cmake_minimum_required(VERSION 3.26)
+project(xllm_kernel_glog LANGUAGES CXX)
+
+include(FetchContent)
+
+set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
+set(CMAKE_INSTALL_LIBDIR lib CACHE STRING "" FORCE)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+set(CMAKE_CXX_VISIBILITY_PRESET hidden)
+set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
+set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
+set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
+set(WITH_GFLAGS OFF CACHE BOOL "" FORCE)
+set(WITH_GTEST OFF CACHE BOOL "" FORCE)
+set(WITH_GMOCK OFF CACHE BOOL "" FORCE)
+set(WITH_UNWIND OFF CACHE BOOL "" FORCE)
+set(WITH_PKGCONFIG OFF CACHE BOOL "" FORCE)
+
+FetchContent_Declare(glog
+  URL https://github.com/google/glog/archive/refs/tags/v0.6.0.tar.gz
+  URL_HASH SHA256=8a83bf982f37bb70825df71a9709fa90ea9f4447fb3c099e1d720a439d88bad6
+)
+FetchContent_MakeAvailable(glog)
