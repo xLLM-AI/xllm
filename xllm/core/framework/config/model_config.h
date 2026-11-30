@@ -66,6 +66,7 @@ class ModelConfig final {
          "tool_call_parser",
          "enable_qwen3_reranker",
          "enable_return_mm_full_embeddings",
+         "mm_allowed_media_origins",
          "mm_download_headers",
          "flashinfer_workspace_buffer_size",
          "use_audio_in_video",
@@ -105,6 +106,7 @@ class ModelConfig final {
 
   PROPERTY(bool, enable_return_mm_full_embeddings) = false;
 
+  PROPERTY(std::string, mm_allowed_media_origins) = "{}";
   PROPERTY(std::string, mm_download_headers) = "";
 
   PROPERTY(int32_t, flashinfer_workspace_buffer_size) = 128 * 1024 * 1024;

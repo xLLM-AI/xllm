@@ -15,10 +15,20 @@ limitations under the License.
 
 #include "core/framework/multimodal/download_headers.h"
 
+#include <nlohmann/json.hpp>
+
 #include "core/framework/config/model_config.h"
 #include "core/util/http_downloader.h"
 
 namespace xllm {
+
+const MediaOriginHeaders& online_media_origins() {
+  static const auto origins =
+      nlohmann::json::parse(
+          ModelConfig::get_instance().mm_allowed_media_origins())
+          .get<MediaOriginHeaders>();
+  return origins;
+}
 
 const std::unordered_map<std::string, std::string>&
 multimodal_download_headers() {

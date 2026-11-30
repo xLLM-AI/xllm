@@ -31,6 +31,7 @@ xllm --model=/path/to/Qwen3-VL-8B-Instruct \
   --enable_prefix_cache=false \
   --enable_chunked_prefill=false \
   --enable_schedule_overlap=false \
+  --mm_allowed_media_origins='{"http://127.0.0.1:18003":{}}' \
   --enable_shm=false
 ```
 
@@ -38,7 +39,7 @@ Run this as a separate deployment from the text-generation example. If servers r
 
 ## Use an image URL
 
-Use a direct HTTP image URL accessible from the xLLM server. The current downloader does not configure HTTPS/TLS or follow redirects. For an HTTPS-only source, download the image on the client and use the Base64 example below. The downloader connects directly, so a URL reachable only through your shell's HTTP proxy may still fail.
+The server fetches HTTP and HTTPS images from origins listed in `--mm_allowed_media_origins`. The launch command allows the loopback image server used below. For another image server, configure its scheme, host and port and use its final image URL. The downloader connects directly and does not follow redirects. Base64 input needs no origin configuration.
 
 For a reproducible local example, run the following in another terminal on the same host (and in the same container, if applicable) as xLLM. Leave this image server running while you send requests:
 

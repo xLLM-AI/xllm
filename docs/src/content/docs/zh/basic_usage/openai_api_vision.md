@@ -31,6 +31,7 @@ xllm --model=/path/to/Qwen3-VL-8B-Instruct \
   --enable_prefix_cache=false \
   --enable_chunked_prefill=false \
   --enable_schedule_overlap=false \
+  --mm_allowed_media_origins='{"http://127.0.0.1:18003":{}}' \
   --enable_shm=false
 ```
 
@@ -38,7 +39,7 @@ xllm --model=/path/to/Qwen3-VL-8B-Instruct \
 
 ## 使用图像 URL
 
-使用 xLLM 服务端可直接访问的 HTTP 图像地址。当前下载器未配置 HTTPS/TLS，也不跟随重定向。对于仅提供 HTTPS 的图像源，请先在客户端下载，再使用下方的 Base64 示例。 下载器采用直连方式，因此仅通过终端 HTTP 代理可访问的 URL 仍可能失败。
+服务可以从 `--mm_allowed_media_origins` 配置的来源下载 HTTP 和 HTTPS 图像。上面的启动命令已允许下例使用的本机图像服务。更换图像服务时，请配置相应的协议、主机和端口，并使用图像的最终地址。下载器直连目标，不跟随重定向。使用 Base64 输入无需配置远程来源。
 
 为便于本地复现，在 xLLM 所在主机（使用容器时应在同一容器）的另一个终端运行以下命令，并在发送请求期间保持图片服务运行：
 

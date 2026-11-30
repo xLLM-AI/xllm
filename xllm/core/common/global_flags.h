@@ -53,6 +53,7 @@ DECLARE_bool(enable_return_embedding_modality_tags);
 
 DECLARE_int32(limit_image_per_prompt);
 
+DECLARE_string(mm_allowed_media_origins);
 DECLARE_string(mm_download_headers);
 
 // --- kvcache config ---

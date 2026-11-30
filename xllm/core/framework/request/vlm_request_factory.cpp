@@ -129,6 +129,8 @@ VLMRequestFactory::VLMRequestFactory(MultimodalProcessorBase* processor,
   CHECK(model_args_ != nullptr);
   CHECK(options_ != nullptr);
   CHECK(rate_limiter_ != nullptr);
+  mm_input_transfer_ =
+      std::make_unique<MMInputTransfer>(options_->enable_offline_inference());
   if (options_->enable_service_routing()) {
     CHECK(rpc_response_handler != nullptr);
     batch_callback_ = [handler = std::move(rpc_response_handler)](
@@ -541,9 +543,8 @@ VLMRequestFactory::prepare_chat_prompt(std::vector<Message> messages,
                                        bool use_prompt_as_is,
                                        const OutputCallback& callback) {
   if (mm_inputs.empty()) {
-    static MMInputTransfer mm_input_transfer;
     Timer load_timer;
-    const MMErrCode code = mm_input_transfer.trans(messages, mm_inputs);
+    const MMErrCode code = mm_input_transfer_->trans(messages, mm_inputs);
     HISTOGRAM_OBSERVE(mm_input_loading_latency_milliseconds,
                       static_cast<int64_t>(load_timer.elapsed_milliseconds()));
     if (code != MMErrCode::SUCCESS) {

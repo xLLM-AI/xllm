@@ -184,7 +184,7 @@ class MMHandlerSet;
 class ThreadPool;
 class MMInputTransfer {
  public:
-  MMInputTransfer();
+  explicit MMInputTransfer(bool offline);
   ~MMInputTransfer();
 
   MMErrCode trans(const std::vector<Message>& messages, MMInput& inputs);

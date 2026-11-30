@@ -18,7 +18,11 @@ limitations under the License.
 #include <string>
 #include <unordered_map>
 
+#include "core/util/http_downloader.h"
+
 namespace xllm {
+
+const MediaOriginHeaders& online_media_origins();
 
 const std::unordered_map<std::string, std::string>&
 multimodal_download_headers();

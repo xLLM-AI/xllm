@@ -1,4 +1,5 @@
 include(cc_library)
+find_package(CURL REQUIRED)
 
 cc_library(
   NAME
@@ -54,6 +55,7 @@ cc_library(
     uuid.cpp
     verbose_trace_logger.cpp
   DEPS
+    CURL::libcurl
     Folly::folly
     torch
     brpc

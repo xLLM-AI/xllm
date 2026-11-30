@@ -30,7 +30,7 @@ struct MMInput;
 
 class MMHandlerBase {
  public:
-  MMHandlerBase() = default;
+  explicit MMHandlerBase(bool offline = false) : offline_(offline) {}
   virtual ~MMHandlerBase() = default;
 
   MMErrCode process(const MMContent& content,
@@ -56,12 +56,13 @@ class MMHandlerBase {
       const std::unordered_map<std::string, std::string>& headers = {});
 
  protected:
+  const bool offline_;
   std::string httpurl_prefix_{"http"};
 };
 
 class ImageHandler : public MMHandlerBase {
  public:
-  ImageHandler() = default;
+  using MMHandlerBase::MMHandlerBase;
   ~ImageHandler() = default;
 
   MMErrCode load(const MMContent& content,
@@ -75,7 +76,7 @@ class ImageHandler : public MMHandlerBase {
 
 class VideoHandler : public MMHandlerBase {
  public:
-  VideoHandler() = default;
+  using MMHandlerBase::MMHandlerBase;
   ~VideoHandler() = default;
 
   MMErrCode load(const MMContent& content,
@@ -89,7 +90,7 @@ class VideoHandler : public MMHandlerBase {
 
 class AudioHandler : public MMHandlerBase {
  public:
-  AudioHandler() = default;
+  using MMHandlerBase::MMHandlerBase;
   ~AudioHandler() = default;
 
   MMErrCode load(const MMContent& content,
@@ -103,7 +104,7 @@ class AudioHandler : public MMHandlerBase {
 
 class MMHandlerSet {
  public:
-  MMHandlerSet();
+  explicit MMHandlerSet(bool offline);
   ~MMHandlerSet();
 
   MMErrCode process(const std::string& type,
