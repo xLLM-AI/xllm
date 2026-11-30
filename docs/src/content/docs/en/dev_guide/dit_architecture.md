@@ -119,7 +119,7 @@ the image/video capabilities in the table.
 ### MiniMax-H3 boundaries
 
 The current H3 pipeline requires batch size 1 and one video per prompt. Its
-conditioning contract is documented in the [H3 recipe](/en/cookbook/diffusion_models/minimax_h3/minimax_h3/).
+conditioning contract is documented in the [H3 recipe](/en/cookbook/diffusion_models/minimax/minimax_h3/).
 `prepare_conditioning()` projects/refines supplied features and prepares rotary
 data once before denoising; it does not tokenize or encode a raw prompt.
 
