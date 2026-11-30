@@ -6,7 +6,8 @@ cc_binary(
   SRCS 
     rpc_hello_client.cpp
   DEPS
-    :xllm_rpc_service
+    proto::proto_rpc_service
+    brpc-static
     gflags::gflags
     glog::glog
 )
