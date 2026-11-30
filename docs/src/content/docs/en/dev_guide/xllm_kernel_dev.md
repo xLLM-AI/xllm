@@ -151,10 +151,10 @@ Discover definitions → Import/register required implementations → Freeze the
                      → Select implementations → Publish bindings
 ```
 
-- Declare the process's complete required operator set in one `operations` argument;
-  omitting it prepares the entire catalog. Implementations are filtered by contract,
-  device, and execution mode, then selected by descending priority and lexicographic
-  name order.
+- Declare the process's complete required operator set in one `operations` argument.
+  Omitting it prepares the catalog's default operators. Name opt-in operators explicitly.
+  Implementations are filtered by contract, device, and execution mode, then selected
+  by descending priority and lexicographic name order.
 - Use `overrides` or `XLLM_KERNEL_OVERRIDE_<OPERATION>` to select a full implementation
   name or solution; environment variables take precedence.
 - The same configuration reuses its bindings, without selection during forward/replay.

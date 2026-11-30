@@ -119,6 +119,8 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
       config.dit_laser_attention_enabled();
   if (minimax_h3 && config.dit_h3_task_type() == "ref2va") {
     pipeline_args["task_type"] = config.dit_h3_task_type();
+    pipeline_args["rainfusion_enabled"] =
+        config.dit_minimax_h3_rainfusion_enabled();
 #if defined(USE_NPU)
     const ModelContext vae_context = context.get_model_context("vae");
     const auto& patch_size =

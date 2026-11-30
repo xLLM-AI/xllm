@@ -853,6 +853,9 @@ std::unique_ptr<DiTModel> create_dit_model(const DiTModelContext& context) {
           task_type == "fl2va" && (world_size == 4 || world_size == 8);
       const bool a3_ref2va =
           task_type == "ref2va" && world_size == 16 && Platform::is_ascend_a3();
+      CHECK(!config.dit_minimax_h3_rainfusion_enabled() || a3_ref2va)
+          << "dit_minimax_h3_rainfusion_enabled requires A3 Ref2VA with TP2, "
+             "SP8 and VAE16";
       CHECK((fl2va || a3_ref2va) && parallel.tp_size() == 2 &&
             parallel.sp_size() == world_size / 2 &&
             parallel.vae_size() == world_size && parallel.cfg_size() == 1 &&
