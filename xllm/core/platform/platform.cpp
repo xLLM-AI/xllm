@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "core/platform/platform.h"
 
+#include <cctype>
 #include <mutex>
 
 #if defined(USE_NPU)
@@ -79,6 +80,23 @@ bool Platform::is_ascend950() {
   const char* soc_name = aclrtGetSocName();
   return soc_name != nullptr &&
          std::string(soc_name).find("Ascend950") != std::string::npos;
+#else
+  return false;
+#endif
+}
+
+bool Platform::is_ascend_a3() {
+#if defined(USE_NPU)
+  const char* soc_name = aclrtGetSocName();
+  if (soc_name == nullptr) {
+    return false;
+  }
+  std::string upper_soc_name(soc_name);
+  for (char& ch : upper_soc_name) {
+    ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+  }
+  return upper_soc_name.find("ASCEND910_93") != std::string::npos ||
+         upper_soc_name.find("910C") != std::string::npos;
 #else
   return false;
 #endif

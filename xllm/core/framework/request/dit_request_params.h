@@ -19,6 +19,11 @@
 #include "video_generation.pb.h"
 namespace xllm {
 
+const char* minimax_h3_generation_reject_reason(
+    const DiTGenerationParams& generation_params);
+const char* minimax_h3_media_reject_reason(const DiTMediaSources& media_sources,
+                                           bool is_ref2va);
+
 struct DiTRequestParams {
   DiTRequestParams() = default;
   DiTRequestParams(const proto::ImageGenerationRequest& request,

@@ -19,7 +19,9 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <iostream>
+#include <string>
 #include <unordered_set>
 #include <utility>
 
@@ -838,24 +840,32 @@ std::unique_ptr<DiTModel> create_dit_model(const DiTModelContext& context) {
             Platform::type_torch()) {
       const auto& config = DiTConfig::get_instance();
       const auto& parallel = context.get_parallel_args();
-      CHECK_EQ(config.dit_h3_task_type(), "fl2va")
-          << "Python MiniMax-H3 supports T2VA with fl2va weights";
+      const std::string& task_type = config.dit_h3_task_type();
+      CHECK(task_type != "ref2va" || !config.dit_laser_attention_enabled())
+          << "Python MiniMax-H3 Ref2VA requires "
+             "dit_laser_attention_enabled=false";
       CHECK(!config.dit_sparse_attention_enabled() &&
             !ExecutionConfig::get_instance().enable_graph() &&
             !LoadConfig::get_instance().enable_rolling_load())
           << "Python MiniMax-H3 requires dense eager execution";
-      CHECK((parallel.world_size() == 4 || parallel.world_size() == 8) &&
-            parallel.tp_size() == 2 &&
-            parallel.sp_size() == parallel.world_size() / 2 &&
-            parallel.vae_size() == parallel.world_size() &&
-            parallel.cfg_size() == 1 && parallel.dp_size() == 1 &&
-            parallel.dit_tp_group_ != nullptr &&
+      const int32_t world_size = parallel.world_size();
+      const bool fl2va =
+          task_type == "fl2va" && (world_size == 4 || world_size == 8);
+      const bool a3_ref2va =
+          task_type == "ref2va" && world_size == 16 && Platform::is_ascend_a3();
+      CHECK((fl2va || a3_ref2va) && parallel.tp_size() == 2 &&
+            parallel.sp_size() == world_size / 2 &&
+            parallel.vae_size() == world_size && parallel.cfg_size() == 1 &&
+            parallel.dp_size() == 1 && parallel.dit_tp_group_ != nullptr &&
             parallel.dit_sp_group_ != nullptr &&
             parallel.dit_vae_group_ != nullptr)
-          << "Python MiniMax-H3 requires 4 or 8 ranks, TP2, TP*SP=world, "
-             "VAE=world, CFG1 and DP1";
+          << "Python MiniMax-H3 requires FL2VA on 4 or 8 ranks or Ref2VA on "
+             "16 A3 ranks, with TP2, TP*SP=world, VAE=world, CFG1 and DP1";
       CHECK_EQ(config.max_requests_per_batch(), 1);
-      CHECK(context.get_quant_args("transformer").quant_method().empty())
+      const char* transformer_component =
+          task_type == "ref2va" ? "transformer_ref" : "transformer";
+      CHECK(
+          context.get_quant_args(transformer_component).quant_method().empty())
           << "Python MiniMax-H3 requires dense floating point weights";
       return std::make_unique<PyDiTModel>(context);
     }

@@ -22,6 +22,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/common/options.h"
+#include "core/framework/config/dit_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/model_loader/hf_model_config.h"
 #include "core/framework/request/dit_request_params.h"
@@ -81,23 +82,17 @@ const char* validate_wan_i2v_request(const DiTRequestParams& params) {
   return nullptr;
 }
 
-const char* validate_minimax_h3_t2va_request(const DiTRequestParams& params) {
-  const auto& generation = params.generation_params;
-  if (params.request_kind != DiTRequestKind::kVideo ||
-      !params.input_params.media_sources.entries().empty() ||
-      generation.num_videos_per_prompt != 1) {
-    return "Python MiniMax-H3 supports T2VA with one video per request";
+const char* validate_python_minimax_h3_generation(
+    const DiTGenerationParams& generation) {
+  if (generation.audio_sampling_rate != 32000) {
+    return "Python MiniMax-H3 requires 32 kHz audio";
   }
-  if (generation.audio_sampling_rate != 32000 || generation.num_frames <= 0 ||
-      !std::isfinite(generation.video_fps) || generation.video_fps <= 0.0) {
-    return "Python MiniMax-H3 requires 32 kHz audio, positive frames and fps";
-  }
-  // The serving checkpoint uses 17-frame clips and rounds up by at most 16.
-  const double frames = static_cast<double>(generation.num_frames);
-  if (frames / generation.video_fps < 5.0 ||
-      (frames + 16.0) / generation.video_fps > 15.0) {
-    return "Python MiniMax-H3 duration must be between 5 and 15 seconds";
-  }
+  // The model policy also applies when the served model ID is an alias.
+  return minimax_h3_generation_reject_reason(generation);
+}
+
+const char* validate_minimax_h3_prompt_embed(const DiTRequestParams& params,
+                                             bool ref2va) {
   const auto source =
       params.input_params.tensor_sources.get_named_tensor("prompt_embed");
   if (!source.has_value()) {
@@ -110,13 +105,87 @@ const char* validate_minimax_h3_t2va_request(const DiTRequestParams& params) {
   }
   const auto* tags = get_tensor_parameter<std::vector<int64_t>>(
       source->get().parameters, "prompt_token_tags");
-  if (tags == nullptr ||
-      tags->size() != static_cast<size_t>(embedding.size(0)) ||
+  const bool tag_count_matches =
+      tags != nullptr && tags->size() == static_cast<size_t>(embedding.size(0));
+  if (ref2va) {
+    if (!tag_count_matches ||
+        !std::all_of(tags->begin(), tags->end(), [](int64_t tag) {
+          return tag == 0 || tag == 1;
+        })) {
+      return "Python MiniMax-H3 Ref2VA requires L prompt_token_tags with only "
+             "video/text tags";
+    }
+    return nullptr;
+  }
+  if (!tag_count_matches ||
       !std::all_of(
           tags->begin(), tags->end(), [](int64_t tag) { return tag == 1; })) {
     return "Python MiniMax-H3 T2VA requires L text-only prompt_token_tags";
   }
   return nullptr;
+}
+
+const char* validate_minimax_h3_t2va_request(const DiTRequestParams& params) {
+  if (params.request_kind != DiTRequestKind::kVideo ||
+      !params.input_params.media_sources.entries().empty()) {
+    return "Python MiniMax-H3 supports T2VA with one video per request";
+  }
+  if (const char* error =
+          validate_python_minimax_h3_generation(params.generation_params)) {
+    return error;
+  }
+  return validate_minimax_h3_prompt_embed(params, /*ref2va=*/false);
+}
+
+const char* validate_minimax_h3_ref2va_request(const DiTRequestParams& params) {
+  if (params.request_kind != DiTRequestKind::kVideo) {
+    return "Python MiniMax-H3 supports Ref2VA with one video per request";
+  }
+  if (const char* error =
+          validate_python_minimax_h3_generation(params.generation_params)) {
+    return error;
+  }
+  if (params.generation_params.enable_cache_dit) {
+    return "The optional Cache-DiT backend supports Python MiniMax-H3 T2VA "
+           "and Wan2.1 I2V";
+  }
+  if (const char* error = minimax_h3_media_reject_reason(
+          params.input_params.media_sources, /*is_ref2va=*/true)) {
+    return error;
+  }
+  for (const MediaNamedTensor& source :
+       params.input_params.media_sources.entries()) {
+    if (source.modality != "image" && source.modality != "video") {
+      continue;
+    }
+    // Before batching, decoders supply images as [C,H,W] and videos as
+    // [T,C,H,W].
+    const torch::Tensor& tensor = source.tensor;
+    const int64_t expected_dims = source.modality == "image" ? 3 : 4;
+    if (!tensor.defined() || tensor.dim() != expected_dims) {
+      return "Python MiniMax-H3 Ref2VA requires CHW images and TCHW videos";
+    }
+    const int64_t height = tensor.size(-2);
+    const int64_t width = tensor.size(-1);
+    if (height <= 0 || width <= 0) {
+      return "Python MiniMax-H3 Ref2VA reference images and videos must have "
+             "positive dimensions";
+    }
+    const double aspect_ratio = static_cast<double>(width) / height;
+    if (aspect_ratio < 0.25 || aspect_ratio > 4.0) {
+      return "Python MiniMax-H3 Ref2VA reference images and videos must have "
+             "an aspect ratio between 1:4 and 4:1";
+    }
+    if (source.modality == "video") {
+      const double* fps =
+          get_tensor_parameter<double>(source.parameters, "prompt_video_fps");
+      if (fps == nullptr || !std::isfinite(*fps) || *fps <= 0.0) {
+        return "Python MiniMax-H3 Ref2VA requires finite positive reference "
+               "video fps";
+      }
+    }
+  }
+  return validate_minimax_h3_prompt_embed(params, /*ref2va=*/true);
 }
 
 }  // namespace
@@ -137,6 +206,10 @@ DiTRequestPolicy resolve_dit_request_policy(const Options& options,
       get_model_type(options.model_path(), options.backend()),
       options.model_id());
   if (model_type == "MiniMaxH3ModularPipeline") {
+    if (DiTConfig::get_instance().dit_h3_task_type() == "ref2va") {
+      return {.validator = validate_minimax_h3_ref2va_request,
+              .required_batch_size = 1};
+    }
     return {.validator = validate_minimax_h3_t2va_request,
             .required_batch_size = 1};
   }
