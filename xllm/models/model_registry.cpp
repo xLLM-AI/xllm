@@ -844,8 +844,9 @@ std::unique_ptr<CausalVLM> create_vlm_model(const ModelContext& context) {
 std::unique_ptr<DiTModel> create_dit_model(const DiTModelContext& context) {
   if (DiTConfig::get_instance().enable_cache_dit()) {
     CHECK(ModelConfig::is_python_model_impl(context.model_impl()) &&
-          context.model_type() == "MiniMaxH3ModularPipeline")
-        << "Cache-DiT currently supports Python MiniMax-H3 T2VA only";
+          (context.model_type() == "MiniMaxH3ModularPipeline" ||
+           context.model_type() == "WanImageToVideoPipeline"))
+        << "Cache-DiT supports Python MiniMax-H3 T2VA and Wan2.1 I2V";
   }
   if (ModelConfig::is_python_model_impl(context.model_impl())) {
     if (context.model_type() == "WanImageToVideoPipeline" &&

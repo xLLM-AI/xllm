@@ -115,6 +115,7 @@ def _finish_first_block(
 
 class WanI2VTransformer(WanTransformer3DModel):
     _sp: SequenceParallel
+    cache_stacks: dict[str, torch.nn.Module] | None = None
 
     def prepare_rotary(self, latents: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         # The rotary frequencies depend only on the latent grid, which is fixed
@@ -163,6 +164,7 @@ class WanI2VTransformer(WanTransformer3DModel):
         else:
             negative_text = self.condition_embedder.text_embedder(negative_encoder_hidden_states)
             negative_context = torch.cat((image, negative_text), dim=1)
+            block_inputs = states
             first = self.blocks[0]
             first.attn1.processor.live_rows = live_rows
             shift, scale, gate, ffn_shift, ffn_scale, ffn_gate = (
@@ -174,8 +176,9 @@ class WanI2VTransformer(WanTransformer3DModel):
             states = (states.float() + attention * gate).type_as(states)
             del normalized, attention
             modulation = (ffn_shift, ffn_scale, ffn_gate)
+            shared_first_block = (states, modulation)
             positive = self._run_blocks(
-                _finish_first_block(first, states, context, modulation),
+                block_inputs,
                 context,
                 temb,
                 timestep_proj,
@@ -183,9 +186,10 @@ class WanI2VTransformer(WanTransformer3DModel):
                 live_rows,
                 grid,
                 start=1,
+                shared_first_block=shared_first_block,
             )
             unconditional = self._run_blocks(
-                _finish_first_block(first, states, negative_context, modulation),
+                block_inputs,
                 negative_context,
                 temb,
                 timestep_proj,
@@ -193,6 +197,8 @@ class WanI2VTransformer(WanTransformer3DModel):
                 live_rows,
                 grid,
                 start=1,
+                branch="negative",
+                shared_first_block=shared_first_block,
             )
             output = unconditional + guidance_scale * (positive - unconditional)
         return Transformer2DModelOutput(sample=output) if return_dict else (output,)
@@ -208,11 +214,26 @@ class WanI2VTransformer(WanTransformer3DModel):
         grid: tuple[int, int, int],
         *,
         start: int = 0,
+        branch: str = "positive",
+        shared_first_block: tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] | None = None,
     ) -> torch.Tensor:
-        for index in range(start, len(self.blocks)):
-            block = self.blocks[index]
-            block.attn1.processor.live_rows = live_rows
-            states = block(states, context, timestep_proj, rotary)
+        if self.cache_stacks:
+            states = self.cache_stacks[branch](
+                states,
+                context,
+                timestep_proj=timestep_proj,
+                rotary=rotary,
+                live_rows=live_rows,
+                shared_first_block=shared_first_block,
+            )
+        else:
+            if shared_first_block is not None:
+                states, modulation = shared_first_block
+                states = _finish_first_block(self.blocks[0], states, context, modulation)
+            for index in range(start, len(self.blocks)):
+                block = self.blocks[index]
+                block.attn1.processor.live_rows = live_rows
+                states = block(states, context, timestep_proj, rotary)
 
         shift, scale = (self.scale_shift_table + temb.unsqueeze(1)).chunk(2, dim=1)
         states = (self.norm_out(states.float()) * (1 + scale) + shift).to(states.dtype)

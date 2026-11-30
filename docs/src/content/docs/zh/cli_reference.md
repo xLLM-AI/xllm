@@ -260,7 +260,7 @@ xLLM 使用 gflags 管理服务启动参数。`--model <PATH>` 是唯一必填�
 |:---------|:-----|:-------|:---------|
 | `max_requests_per_batch` | `int32` | `1` | 每个 batch 的最大 request 数。 |
 | `dit_cache_policy` | `string` | `"TaylorSeer"` | DiT cache 策略，例如 `None`、`FBCache`、`TaylorSeer`、`FBCacheTaylorSeer`、`ResidualCache`。 |
-| `enable_cache_dit` | `bool` | `false` | 为 Python MiniMax-H3 eager T2VA 启用可选 Cache-DiT，需要常驻权重和 `dit_cache_policy=None`。 |
+| `enable_cache_dit` | `bool` | `false` | 为 Python MiniMax-H3 T2VA 和 Wan2.1 I2V eager 执行启用可选 Cache-DiT，需要常驻权重和 `dit_cache_policy=None`。 |
 | `cache_dit_config` | `string` | `""` | Cache-DiT 参数覆盖的 JSON 文件路径，请求中的显式字段优先。 |
 | `dit_cache_warmup_steps` | `int64` | `0` | warmup step 数量。 |
 | `dit_cache_n_derivatives` | `int64` | `3` | TaylorSeer 使用的 derivative 数量。 |

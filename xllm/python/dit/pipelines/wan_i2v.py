@@ -81,6 +81,12 @@ class WanI2VPipeline:
         self._tp = TensorParallel(tp_rank, tp_size, tp_reduce, tp_gather)
         self._sp = SequenceParallel(sp_rank, sp_size, sp_gather, sp_exchange)
         self._components: dict[str, Any] = {}
+        self._cache_reduce_mean: Callable[[torch.Tensor], torch.Tensor] | None = None
+        self._cache_runtimes: dict[str, Any] = {}
+        self._cache_stacks: dict[str, torch.nn.Module] = {}
+
+    def set_cache_reduce_mean(self, callback: Callable[[torch.Tensor], torch.Tensor]) -> None:
+        self._cache_reduce_mean = callback
 
     def checkpoint_components(self) -> tuple[ComponentLoad, ...]:
         return (
@@ -187,6 +193,7 @@ class WanI2VPipeline:
         rotary_emb = pipeline.transformer.prepare_rotary(latents)
         transformer_dtype = pipeline.transformer.dtype
         condition = condition.to(transformer_dtype)
+        self._begin_cache_request(generation, len(scheduler.timesteps), do_cfg)
         for timestep in scheduler.timesteps:
             model_input = torch.cat((latents.to(transformer_dtype), condition), dim=1)
             noise = pipeline.transformer(
@@ -201,6 +208,10 @@ class WanI2VPipeline:
             )[0]
             latents = scheduler.step(noise, timestep, latents, return_dict=False)[0]
 
+        if generation["enable_cache_dit"]:
+            for branch in pipeline.transformer.cache_stacks:
+                self._cache_runtimes[branch].end_request()
+
         if not self._is_driver:
             return [], [], []
         mean = latents.new_tensor(pipeline.vae.config.latents_mean).view(1, -1, 1, 1, 1)
@@ -209,3 +220,33 @@ class WanI2VPipeline:
         video = video.float().mul_(0.5).add_(0.5).clamp_(0, 1).mul_(255).to(torch.uint8)
         # The native video encoder consumes B,F,C,H,W RGB8 tensors.
         return [video.permute(0, 2, 1, 3, 4).contiguous()], [], []
+
+    def _begin_cache_request(self, generation: Mapping[str, Any], steps: int, do_cfg: bool) -> None:
+        transformer = self._pipeline.transformer
+        transformer.cache_stacks = {}
+        if not generation["enable_cache_dit"]:
+            for runtime in self._cache_runtimes.values():
+                runtime.disable()
+            return
+
+        from xllm.python.dit.cache_dit.adapters.wan_i2v import WanI2VCacheStack
+        from xllm.python.dit.cache_dit.runtime import CacheDiTRuntime
+
+        if self._cache_reduce_mean is None:
+            raise RuntimeError("Cache-DiT requires the xLLM TPxSP statistics callback")
+        # Separate stacks share weights, but each CFG branch owns its residuals
+        # and TaylorSeer derivatives and advances once per scheduler timestep.
+        for branch in ("positive", "negative") if do_cfg else ("positive",):
+            if branch not in self._cache_runtimes:
+                self._cache_stacks[branch] = WanI2VCacheStack(transformer.blocks)
+                self._cache_runtimes[branch] = CacheDiTRuntime(
+                    self._cache_reduce_mean,
+                    self._sp.rank * self._tp.size + self._tp.rank,
+                    self._tp.size * self._sp.size,
+                    forward_pattern="Pattern_2",
+                    branch=branch,
+                )
+            self._cache_runtimes[branch].begin_request(
+                self._cache_stacks[branch], generation["cache_dit_params"], steps
+            )
+            transformer.cache_stacks[branch] = self._cache_stacks[branch]

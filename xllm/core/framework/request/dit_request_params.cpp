@@ -553,11 +553,10 @@ DiTRequestParams::DiTRequestParams(const proto::VideoGenerationRequest& request,
            ModelConfig::get_instance().model_impl()) ||
        ExecutionConfig::get_instance().enable_graph() ||
        LoadConfig::get_instance().enable_rolling_load() ||
-       cache_config.dit_cache_policy() != "None" ||
-       cache_config.dit_h3_task_type() != "fl2va")) {
+       cache_config.dit_cache_policy() != "None")) {
     request_parse_status =
         Status(StatusCode::INVALID_ARGUMENT,
-               "Cache-DiT requires Python MiniMax-H3 T2VA, eager resident "
+               "Cache-DiT requires Python DiT, eager resident "
                "execution and dit_cache_policy=None");
     return;
   }

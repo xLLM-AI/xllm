@@ -27,10 +27,20 @@ from xllm.python.dit.cache_dit.parallel import bind_parallel_similarity
 class CacheDiTRuntime:
     """Own the optional library attachment and one request's cache history."""
 
-    def __init__(self, reduce_mean: Callable[[torch.Tensor], torch.Tensor], rank: int, parallel_size: int) -> None:
+    def __init__(
+        self,
+        reduce_mean: Callable[[torch.Tensor], torch.Tensor],
+        rank: int,
+        parallel_size: int,
+        *,
+        forward_pattern: str = "Pattern_3",
+        branch: str = "transformer",
+    ) -> None:
         self._reduce_mean = reduce_mean
         self._rank = rank
         self._parallel_size = parallel_size
+        self._forward_pattern = forward_pattern
+        self._branch = branch
         self._library: ModuleType | None = None
         self._stack: nn.Module | None = None
         self._adapter: Any = None
@@ -71,7 +81,7 @@ class CacheDiTRuntime:
                 transformer=stack,
                 blocks=stack.blocks,
                 blocks_name="blocks",
-                forward_pattern=library.ForwardPattern.Pattern_3,
+                forward_pattern=library.ForwardPattern[self._forward_pattern],
                 has_separate_cfg=False,
             )
             cache_fields = {
@@ -147,6 +157,7 @@ class CacheDiTRuntime:
         fn, bn = config["Fn_compute_blocks"], config["Bn_compute_blocks"]
         stats = {
             "rank": self._rank,
+            "branch": self._branch,
             "parallel_size": self._parallel_size,
             "steps": self._steps,
             "stack_calls": context.get_accumulated_transformer_executed_steps(),
