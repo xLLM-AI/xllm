@@ -73,7 +73,6 @@ from xllm.python.models.deepseek_v41_engram import (
     EngramEmbedding,
     EngramLayout,
     build_compressed_token_map_from_texts,
-    build_engram_hash_state,
     load_quarot_gate_unrotate,
     normalize_token_text,
 )
@@ -196,13 +195,13 @@ _DSV41_FORWARD_CONFIG = {
 
 
 @pytest.fixture(scope="module", autouse=True)
-def _engram_sidecar(tmp_path_factory: pytest.TempPathFactory) -> None:
+def _engram_tokenizer(tmp_path_factory: pytest.TempPathFactory) -> None:
+    from tokenizers import Tokenizer, models
+
     model_path = tmp_path_factory.mktemp("engram")
-    state = _tiny_engram_hash_state()
-    torch.save(
-        {"token_map": state.token_map, "multipliers": state.multipliers},
-        model_path / "engram_hash_state.bin",
-    )
+    tokens = [f"{prefix}{i}" for prefix in ("word", "Word", "WORD", "wOrd") for i in range(16)]
+    vocab = {token: i for i, token in enumerate(tokens)}
+    Tokenizer(models.WordLevel(vocab)).save(str(model_path / "tokenizer.json"))
     for config in (_ENGRAM_TINY_OVERRIDE, _DSV41_TINY_CONFIG, _DSV41_FORWARD_CONFIG):
         config["model_path"] = str(model_path)
 
@@ -1773,24 +1772,26 @@ def test_engram_token_map_normalization_chain() -> None:
     assert normalize_token_text(" ") == " "
 
 
-def test_engram_initializes_from_checkpoint_tokenizer(tmp_path: Path) -> None:
+@pytest.mark.parametrize("has_legacy_file", [False, True])
+def test_engram_initializes_from_checkpoint_tokenizer(tmp_path: Path, has_legacy_file: bool) -> None:
     from tokenizers import Tokenizer, models
 
     vocab = {f"word{i}": i for i in range(16)}
     vocab["WORD0"] = 16
     Tokenizer(models.WordLevel(vocab)).save(str(tmp_path / "tokenizer.json"))
+    legacy_file = tmp_path / "engram_hash_state.bin"
+    if has_legacy_file:
+        legacy_file.write_bytes(b"obsolete")
     config = {**_DSV41_TINY_CONFIG, "vocab_size": len(vocab), "model_path": str(tmp_path)}
-    (tmp_path / "config.json").write_text(json.dumps({"text_config": config}), encoding="utf-8")
 
     model = DeepseekV41Model(DeepseekV41Config.from_dict(config), torch.float32, torch.device("cpu"), config=config)
     state = model.engram_hash
     assert state is not None
     assert state.token_map.tolist() == [*range(16), 0]
-    assert not (tmp_path / "engram_hash_state.bin").exists()
-
-    saved = torch.load(build_engram_hash_state(str(tmp_path)), weights_only=True)
-    assert torch.equal(state.token_map, saved["token_map"])
-    assert torch.equal(state.multipliers, saved["multipliers"])
+    if has_legacy_file:
+        assert legacy_file.read_bytes() == b"obsolete"
+    else:
+        assert not legacy_file.exists()
 
 
 def test_engram_embedding_tp_sharding_nondivisible() -> None:

@@ -202,10 +202,7 @@ def compute_hash_multipliers(
     except ImportError as exc:
         raise RuntimeError(
             "Building DeepSeek-V4.1 engram hash multipliers requires numpy (the "
-            "reference RNG is numpy PCG64 and must be reproduced bit-exactly). "
-            "Install numpy, or pre-generate an 'engram_hash_state.bin' sidecar "
-            "with build_engram_hash_state() and place it next to "
-            "the checkpoint."
+            "reference RNG is numpy PCG64 and must be reproduced bit-exactly)."
         ) from exc
     max_long = np.iinfo(np.int64).max
     multiplier_bound = max(1, (max_long // compressed_vocab_size) // 2)
@@ -254,83 +251,6 @@ def build_compressed_token_map_from_texts(
     return lookup, len(key_to_new)
 
 
-def _load_engram_hash_state_sidecar(model_path: str) -> dict[str, torch.Tensor] | None:
-    sidecar = os.path.join(model_path, "engram_hash_state.bin")
-    if not os.path.isfile(sidecar):
-        return None
-    try:
-        return torch.load(sidecar, map_location="cpu", weights_only=True)
-    except Exception as exc:
-        raise RuntimeError(f"failed to load engram hash-state sidecar {sidecar}: {exc}") from exc
-
-
-def build_engram_hash_state(
-    model_path: str,
-    tokenizer_path: str | None = None,
-    output_path: str | None = None,
-) -> str:
-    model_dir = os.path.abspath(model_path)
-    if not os.path.isdir(model_dir):
-        model_dir = os.path.dirname(model_dir)
-    config_path = os.path.join(model_dir, "config.json")
-    if not os.path.isfile(config_path):
-        raise FileNotFoundError(f"config.json not found at {config_path}")
-    with open(config_path, encoding="utf-8") as handle:
-        top = json.load(handle)
-    config = {**top, **top.get("text_config", {})}
-
-    layer_ids = config.get("engram_layer_ids") or []
-    if not layer_ids:
-        raise ValueError("config.json has no engram_layer_ids; this model does not use engram")
-    vocab_size = int(config["vocab_size"])
-    max_ngram_size = int(config["engram_max_ngram_size"])
-    compressed_vocab = int(config["engram_compressed_vocab_size"])
-    pad_token_id = int(config["engram_pad_token_id"])
-    if not 0 <= pad_token_id < vocab_size:
-        raise ValueError(f"engram_pad_token_id {pad_token_id} is out of vocab range {vocab_size}")
-
-    tokenizer_file = tokenizer_path or os.path.join(model_dir, "tokenizer.json")
-    token_map, multipliers = _build_engram_hash_tensors(
-        tokenizer_file, vocab_size, layer_ids, max_ngram_size, compressed_vocab
-    )
-    output = output_path or os.path.join(model_dir, "engram_hash_state.bin")
-    torch.save({"token_map": token_map, "multipliers": multipliers}, output)
-    return output
-
-
-def _build_engram_hash_tensors(
-    tokenizer_file: str,
-    vocab_size: int,
-    layer_ids: Sequence[int],
-    max_ngram_size: int,
-    compressed_vocab: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    try:
-        from tokenizers import Tokenizer
-    except ImportError as exc:
-        raise RuntimeError(
-            "building the engram token map requires the 'tokenizers' package (pip install tokenizers)"
-        ) from exc
-    if not os.path.isfile(tokenizer_file):
-        raise FileNotFoundError(f"tokenizer.json not found at {tokenizer_file}")
-    tokenizer = Tokenizer.from_file(str(tokenizer_file))
-    tokenizer_vocab = tokenizer.get_vocab_size(with_added_tokens=True)
-    if tokenizer_vocab != vocab_size:
-        raise ValueError(f"tokenizer vocab size {tokenizer_vocab} does not match config vocab_size {vocab_size}")
-
-    # Decode individually so model initialization does not start a tokenizer thread pool on every rank.
-    token_texts = [tokenizer.decode([token_id], skip_special_tokens=False) for token_id in range(vocab_size)]
-    lookup, compressed = build_compressed_token_map_from_texts(token_texts, id_to_token=tokenizer.id_to_token)
-    if compressed != compressed_vocab:
-        raise ValueError(
-            f"the tokenizer folds to {compressed} compressed ids but the config declares "
-            f"engram_compressed_vocab_size={compressed_vocab}; every hash multiplier derives from this count"
-        )
-
-    multipliers = compute_hash_multipliers(layer_ids, max_ngram_size, compressed_vocab)
-    return torch.tensor(lookup, dtype=torch.int32, device="cpu"), multipliers
-
-
 class EngramHashState(nn.Module):
     def __init__(
         self,
@@ -354,38 +274,28 @@ class EngramHashState(nn.Module):
 
     @classmethod
     def from_config(cls, layout: EngramLayout, config: dict) -> EngramHashState:
-        model_dir = str(config.get("model_path") or "")
-        sidecar = _load_engram_hash_state_sidecar(model_dir)
-        if sidecar is None:
-            token_map, multipliers = _build_engram_hash_tensors(
-                os.path.join(model_dir, "tokenizer.json"),
-                config["vocab_size"],
-                layout.layer_ids,
-                layout.max_ngram_size,
-                layout.compressed_vocab_size,
-            )
-            return cls(layout, token_map, multipliers)
-        token_map = sidecar["token_map"]
-        multipliers = sidecar["multipliers"]
-        expected_shape = (len(layout.layer_ids), layout.max_ngram_size)
-        if multipliers.shape != expected_shape:
+        from tokenizers import Tokenizer
+
+        tokenizer_file = os.path.join(str(config.get("model_path") or ""), "tokenizer.json")
+        if not os.path.isfile(tokenizer_file):
+            raise FileNotFoundError(f"tokenizer.json not found at {tokenizer_file}")
+        tokenizer = Tokenizer.from_file(tokenizer_file)
+        vocab_size = tokenizer.get_vocab_size(with_added_tokens=True)
+        if vocab_size != config["vocab_size"]:
             raise ValueError(
-                f"engram hash multipliers have shape {tuple(multipliers.shape)} but config expects {expected_shape}"
+                f"tokenizer vocab size {vocab_size} does not match config vocab_size {config['vocab_size']}"
             )
-        # Validate against the tokenizer vocabulary, not the separate Engram bucket count.
-        expected_vocab = int(config.get("vocab_size") or token_map.numel())
-        if token_map.numel() != expected_vocab:
-            raise ValueError(
-                f"engram token map covers {token_map.numel()} ids but model vocab_size is {expected_vocab}"
-            )
-        compressed = int(token_map.max().item()) + 1
+
+        # Decode individually to avoid starting a tokenizer thread pool on each worker.
+        texts = [tokenizer.decode([token_id], skip_special_tokens=False) for token_id in range(vocab_size)]
+        lookup, compressed = build_compressed_token_map_from_texts(texts, id_to_token=tokenizer.id_to_token)
         if compressed != layout.compressed_vocab_size:
             raise ValueError(
-                f"engram token map compresses to {compressed} ids but config expects "
-                f"{layout.compressed_vocab_size}; every hash multiplier derives from "
-                "it, so the engram tables would be silently rehashed"
+                f"the tokenizer folds to {compressed} compressed ids but the config declares "
+                f"engram_compressed_vocab_size={layout.compressed_vocab_size}"
             )
-        return cls(layout, token_map, multipliers)
+        multipliers = compute_hash_multipliers(layout.layer_ids, layout.max_ngram_size, compressed)
+        return cls(layout, torch.tensor(lookup, dtype=torch.int64, device="cpu"), multipliers)
 
     def ensure_cache(self, swa_cache: torch.Tensor | None) -> bool:
         if swa_cache is None or swa_cache.numel() == 0:

@@ -20,7 +20,7 @@ python setup.py install --device npu
 
 下载完整的 W8A8 权重，包含配套的 tokenizer 和内置 DSpark 参数。Target 和 draft 从同一个目录加载。[ModelScope 权重下载](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4.1-Flash-1017-w8a8)
 
-模型初始化时，xLLM 会加载已有的 `engram_hash_state.bin`。如果文件缺失，xLLM 会用权重目录中的 `tokenizer.json` 和模型配置在内存中构建 Engram 哈希状态。
+模型初始化时，xLLM 会读取权重目录中的 `tokenizer.json`，校验压缩词表大小，并在内存中构建 Engram 哈希状态。
 
 ```bash
 export MODEL_DIR="/path/to/DeepSeek-V4.1-Flash-1017-w8a8"

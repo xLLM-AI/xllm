@@ -20,7 +20,7 @@ python setup.py install --device npu
 
 Download the complete W8A8 checkpoint, including its tokenizer and embedded DSpark parameters. The target and draft both load from the same directory. [ModelScope weights](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4.1-Flash-1017-w8a8)
 
-During model initialization, xLLM loads `engram_hash_state.bin` if present. Otherwise, it builds the Engram hash state in memory from the checkpoint’s `tokenizer.json` and model configuration.
+At model initialization, xLLM reads the checkpoint’s `tokenizer.json`, checks the compressed vocabulary size against the model configuration, and builds the Engram hash state in memory.
 
 ```bash
 export MODEL_DIR="/path/to/DeepSeek-V4.1-Flash-1017-w8a8"
