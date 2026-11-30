@@ -22,7 +22,7 @@ limitations under the License.
 #include <memory>
 #include <string>
 
-#include "xllm_rpc_service.pb.h"
+#include "rpc_service.pb.h"
 
 DEFINE_string(server_address, "localhost:9999", "Grpc server address.");
 DEFINE_string(protocol,

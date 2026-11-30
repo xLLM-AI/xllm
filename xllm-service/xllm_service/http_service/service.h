@@ -26,9 +26,9 @@ limitations under the License.
 #include "common/threadpool.h"
 #include "common/types.h"
 #include "completion.pb.h"
+#include "http_service.pb.h"
 #include "request/request.h"
 #include "request_tracer.h"
-#include "xllm_http_service.pb.h"
 
 namespace xllm_service {
 

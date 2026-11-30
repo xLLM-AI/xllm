@@ -24,7 +24,7 @@ limitations under the License.
 #include "common/xllm/output.h"
 #include "common/xllm/status.h"
 #include "completion.pb.h"
-#include "xllm_rpc_service.pb.h"
+#include "rpc_service.pb.h"
 
 namespace xllm_service {
 

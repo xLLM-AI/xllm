@@ -32,8 +32,8 @@ limitations under the License.
 #include "common/time_predictor.h"
 #include "common/types.h"
 #include "request/request.h"
+#include "rpc_service.pb.h"
 #include "scheduler/etcd_client/etcd_client.h"
-#include "xllm_rpc_service.pb.h"
 
 namespace xllm_service {
 class Scheduler;

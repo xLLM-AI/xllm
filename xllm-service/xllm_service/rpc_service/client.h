@@ -22,7 +22,7 @@ limitations under the License.
 #include <thread>
 
 #include "common/types.h"
-#include "xllm_rpc_service.pb.h"
+#include "rpc_service.pb.h"
 
 namespace xllm_service {
 

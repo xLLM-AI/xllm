@@ -107,13 +107,6 @@ For deployment and configuration, see the [xLLM Service guide](https://docs.xllm
 
 If you encounter any issues along the way, you are welcomed to submit reproducible steps and log snippets in the project's Issues area, or contact the xLLM Core team directly via your internal Slack.
 
-Welcome to contact us:
-
-<div align="center">
-  <img src="assets/wechat_qrcode1.png" alt="qrcode1" width="30%" />
-  <img src="assets/wechat_qrcode2.png" alt="qrcode2" width="30%" />
-</div>
-
 ---
 ## 7. About the Contributors
 

@@ -9,14 +9,14 @@ proto_library(
   NAME
     proto_rpc_service
   SRCS
-    xllm_rpc_service.proto
+    rpc_service.proto
 )
 
 proto_library(
   NAME
     proto_http_service
   SRCS
-    xllm_http_service.proto
+    http_service.proto
 )
 
 proto_library(

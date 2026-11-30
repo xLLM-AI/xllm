@@ -98,13 +98,6 @@ cmake --build build --target xllm_master_serving --parallel 8
 如果你在xLLM的开发或使用过程中遇到任何问题，欢迎在项目的Issue区域提交可复现的步骤或日志片段。
 如果您有企业内部Slack，请直接联系xLLM Core团队。
 
-欢迎沟通和联系我们:
-
-<div align="center">
-  <img src="assets/wechat_qrcode1.png" alt="qrcode1" width="30%" />
-  <img src="assets/wechat_qrcode2.png" alt="qrcode2" width="30%" />
-</div>
-
 ## 7. 致谢
 
 感谢以下为xLLM-Servic作出贡献的[开发者](https://github.com/jd-opensource/xllm-service/graphs/contributors)
