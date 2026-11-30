@@ -28,7 +28,6 @@ limitations under the License.
 #include <limits>
 #include <map>
 #include <memory>
-#include <optional>
 #include <utility>
 
 #include "common/metrics.h"
@@ -38,6 +37,7 @@ limitations under the License.
 #include "core/common/types.h"
 #include "core/distributed_runtime/distributed_vmm_coordinator.h"
 #include "core/distributed_runtime/kv_capacity_planner.h"
+#include "core/distributed_runtime/worker_step_dispatch.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/load_config.h"
@@ -54,7 +54,6 @@ limitations under the License.
 #include "core/kv_cache/prefix/block_hasher.h"
 #include "core/kv_cache/storage/host_cache_layout.h"
 #include "core/platform/platform.h"
-#include "core/runtime/forward_input_encoding.h"
 #include "core/util/tensor_helper.h"
 #include "core/util/tensor_options.h"
 #include "framework/model/model_args.h"
@@ -122,7 +121,7 @@ LLMEngine::LLMEngine(
                   KVCacheConfig::get_instance().enable_shared_kv_cache(),
           });
   worker_clients_num_ = worker_clients_.size();
-  dp_local_size_ = worker_clients_num_ / dp_size_;
+  dp_local_size_ = get_workers_per_dp_rank(worker_clients_num_, dp_size_);
   // MLU and NPU model-side CP both use orthogonal CP x attention-TP, so the
   // DP-local TP width is divided by CP.
   dp_local_tp_size_ = dp_local_size_ / cp_size;
@@ -517,35 +516,16 @@ ForwardOutput LLMEngine::step(BatchGroup& batch) {
       << "The processed forward inputs size " << forward_inputs.size()
       << " is not equal to dp size " << dp_size_ << ".";
 
-  std::vector<folly::SemiFuture<std::optional<RawForwardOutput>>> futures;
-  futures.reserve(worker_clients_num_);
-  std::vector<std::shared_ptr<ForwardInputEncoding>> encodings;
-  encodings.reserve(forward_inputs.size());
-  for (size_t dp_rank = 0; dp_rank < forward_inputs.size(); ++dp_rank) {
-    encodings.emplace_back(dp_local_size_ > 1
-                               ? std::make_shared<ForwardInputEncoding>()
-                               : nullptr);
-  }
+  auto results =
+      dispatch_worker_step(worker_clients_, forward_inputs, dp_local_size_);
 
-  // Engine sends full global tokens; model-side CP shards inside the worker.
-  for (auto worker_rank = 0; worker_rank < worker_clients_num_; ++worker_rank) {
-    const int32_t dp_rank = worker_rank / dp_local_size_;
-    futures.emplace_back(worker_clients_[worker_rank]->step_remote_async(
-        forward_inputs[dp_rank], encodings[dp_rank]));
-  }
-
-  // wait for the all future to complete
-  auto results = folly::collectAll(futures).get();
-
-  DCHECK_EQ(dp_size_, worker_clients_num_ / dp_local_size_);
   // Every worker must have produced a value before EPLB consumes all results
   // and before promotions are committed to the shared prefix cache below; a
   // failed worker must not reach those non-reversible steps.
   for (uint32_t worker_rank = 0; worker_rank < worker_clients_num_;
        ++worker_rank) {
-    if (!results[worker_rank].hasValue() || !results[worker_rank].value()) {
-      LOG(FATAL) << "Failed to execute model, result has no value";
-    }
+    CHECK(results[worker_rank].value().has_value())
+        << "Failed to execute model, result has no value";
   }
 
   forward_input_factory_->acknowledge_shared_kv_cache();
@@ -575,8 +555,6 @@ std::vector<RawForwardOutput> LLMEngine::collect_step_outputs(
     const BatchGroup& batch) {
   CHECK_EQ(batch.size(), dp_size_);
   const bool is_graph_warmup = contains_graph_warmup(batch);
-  std::vector<folly::SemiFuture<std::optional<RawForwardOutput>>> futures;
-  futures.reserve(worker_clients_num_);
   std::vector<RawForwardOutput> raw_forward_outputs;
   raw_forward_outputs.reserve(dp_size_);
 
@@ -599,17 +577,8 @@ std::vector<RawForwardOutput> LLMEngine::collect_step_outputs(
     stride = 1;
   }
 
-  for (auto worker_rank = 0; worker_rank < worker_clients_num_;
-       worker_rank += stride) {
-    futures.emplace_back(
-        worker_clients_[worker_rank]->get_last_llm_step_result_async());
-  }
-  // wait for the all future to complete
-  auto last_step_results = folly::collectAll(futures).get();
-  for (const auto& result : last_step_results) {
-    CHECK(result.hasValue() && result.value().has_value())
-        << "Failed to get last step results, result has no value";
-  }
+  auto last_step_results = collect_worker_step_results(
+      worker_clients_, stride, &WorkerClient::get_last_llm_step_result_async);
 
   if (eplb_controller_ != nullptr) {
     eplb_controller_->on_step_completed(last_step_results, is_graph_warmup);
