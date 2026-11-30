@@ -11,7 +11,6 @@
 #
 # type must be 0 (DEFAULT): with a single instance and no decode peer, the
 # scheduler only admits DEFAULT-type instances.
-# (A vLLM sidecar will later do this automatically instead of writing etcd by hand.)
 # =============================================================================
 set -euo pipefail
 

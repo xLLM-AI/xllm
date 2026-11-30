@@ -13,24 +13,22 @@ OpenAI client
 xllm-service master
     │  HTTP forwarding for backend_type=vllm
     ▼
-vLLM backend (:18000)  ◀── vLLM sidecar registers it in etcd
+vLLM backend (:18000)
 ```
 
 vLLM instances are discovered through etcd keys such as
-`XLLM:DEFAULT:127.0.0.1:18000` with `backend_type="vllm"`. The demo uses
-`vllm_sidecar` to create and keep this registration under an etcd
-lease; if the sidecar exits, the lease expires and the instance is removed.
+`XLLM:DEFAULT:127.0.0.1:18000` with `backend_type="vllm"`. The demo registers the instance with `etcdctl`; the stop script removes its registration.
 
 ## Prerequisites
 
-- etcd reachable at `ETCD` (default `127.0.0.1:2379`)
+- `etcdctl` on PATH and etcd reachable at `ETCD` (default `127.0.0.1:2379`)
 - a built xllm-service binary at `build/xllm_service/xllm_master_serving`
 - a vLLM virtual environment at `VLLM_VENV` if this script should start vLLM
 - a local model path passed via `MODEL_DIR`
 
 ## Start
 
-From the repository root:
+From the `xllm-service/` directory:
 
 ```bash
 MODEL_DIR=/path/to/model \
@@ -74,11 +72,3 @@ bash xllm_service/examples/vllm_backend/stop_demo.sh
 ```
 
 Set `STOP_VLLM=0` to leave an externally managed vLLM process running.
-
-## Scope
-
-This demo covers the minimal vLLM backend path: OpenAI-compatible request
-forwarding, model listing, streaming/non-streaming responses, sidecar-based
-etcd lease registration, and optional vLLM metrics heartbeat reporting. Cache-aware
-routing, disaggregated PD, and mixed-backend clusters are out of scope for this
-demo.

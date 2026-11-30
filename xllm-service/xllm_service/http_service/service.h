@@ -76,13 +76,6 @@ class XllmHttpServiceImpl : public proto::XllmHttpService {
                proto::HttpResponse* response,
                ::google::protobuf::Closure* done) override;
 
-  // Internal heartbeat from non-brpc backends (vLLM sidecar): JSON body of
-  // proto::HeartbeatRequest carrying LoadMetrics/LatencyMetrics.
-  void Heartbeat(::google::protobuf::RpcController* controller,
-                 const proto::HttpRequest* request,
-                 proto::HttpResponse* response,
-                 ::google::protobuf::Closure* done) override;
-
   void KVCacheQuery(::google::protobuf::RpcController* controller,
                     const proto::HttpRequest* request,
                     proto::HttpResponse* response,

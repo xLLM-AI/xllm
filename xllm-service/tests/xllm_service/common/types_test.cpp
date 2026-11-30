@@ -97,8 +97,6 @@ TEST(InstanceMetaInfoTest, ParseDefaultsKvSplitSizeWhenAbsent) {
   EXPECT_EQ(info.kv_split_size, 1);
 }
 
-// Minimal payloads (e.g. from a vLLM sidecar) carry neither profiling block;
-// parsing must tolerate their absence instead of throwing.
 TEST(InstanceMetaInfoTest, ParseToleratesMissingProfilingData) {
   const std::string json_str = R"({"name":"i1","rpc_address":"addr","type":0})";
 

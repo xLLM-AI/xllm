@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # =============================================================================
 # xllm-service ↔ vLLM local demo.
-# Starts vLLM, xllm-service master, and a vLLM sidecar if needed.
+# Starts vLLM and the xllm-service master if needed.
 # Override paths/ports with environment variables for your environment.
 # =============================================================================
 set -uo pipefail
@@ -16,8 +16,6 @@ VLLM_LOG=${VLLM_LOG:-$LOG_DIR/vllm.log}
 VLLM_PID=${VLLM_PID:-$LOG_DIR/vllm.pid}
 MASTER_LOG=${MASTER_LOG:-$LOG_DIR/xllm-master.log}
 MASTER_PID=${MASTER_PID:-$LOG_DIR/xllm-master.pid}
-SIDECAR_LOG=${SIDECAR_LOG:-$LOG_DIR/xllm-sidecar.log}
-SIDECAR_PID=${SIDECAR_PID:-$LOG_DIR/xllm-sidecar.pid}
 
 ETCD=${ETCD:-127.0.0.1:2379}
 VLLM_PORT=${VLLM_PORT:-18000}
@@ -85,22 +83,7 @@ else
 fi
 
 say "3/4 registering vLLM instance ($INSTANCE_ADDR)"
-if [ -d "$ROOT/vllm_sidecar" ]; then
-  if [ -f "$SIDECAR_PID" ] && ps -p "$(cat "$SIDECAR_PID")" >/dev/null 2>&1; then
-    ok "sidecar is already running (pid=$(cat "$SIDECAR_PID"))"
-  else
-    nohup env PYTHONPATH="$ROOT" python3 -m vllm_sidecar.sidecar \
-      --etcd-endpoints "$ETCD" \
-      --vllm-url "http://127.0.0.1:$VLLM_PORT" \
-      --register-addr "$INSTANCE_ADDR" \
-      --xllm-service-url "http://127.0.0.1:$HTTP_PORT" \
-      > "$SIDECAR_LOG" 2>&1 &
-    echo $! > "$SIDECAR_PID"
-    ok "sidecar started (pid=$(cat "$SIDECAR_PID"))"
-  fi
-else
-  bash "$ROOT/xllm_service/examples/vllm_backend/register_vllm.sh" "$INSTANCE_ADDR"
-fi
+ETCD="$ETCD" bash "$ROOT/xllm_service/examples/vllm_backend/register_vllm.sh" "$INSTANCE_ADDR" || die "etcd registration failed"
 
 sleep 2
 for _ in $(seq 1 10); do
@@ -115,7 +98,7 @@ say "4/4 environment ready"
 cat <<EOF
   bash $ROOT/xllm_service/examples/vllm_backend/show.sh     # step-by-step connectivity demo
   bash $ROOT/xllm_service/examples/vllm_backend/compare.sh  # direct vLLM vs xllm-service forwarding
-  bash $ROOT/xllm_service/examples/vllm_backend/stop_demo.sh     # stop master/sidecar and optional vLLM
+  bash $ROOT/xllm_service/examples/vllm_backend/stop_demo.sh     # stop master and optional vLLM
 
   xllm-service: http://127.0.0.1:$HTTP_PORT
   vLLM backend: http://127.0.0.1:$VLLM_PORT

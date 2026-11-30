@@ -162,6 +162,4 @@ DEFINE_int32(vllm_http_timeout_ms,
 
 DEFINE_string(internal_api_token,
               "",
-              "Shared token guarding the internal Heartbeat endpoint via the "
-              "X-Internal-Token header. Empty value disables the check "
-              "(backwards compatible).");
+              "Token checked against X-Internal-Token on KV cache queries.");

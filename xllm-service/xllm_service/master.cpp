@@ -75,7 +75,6 @@ bool Master::setup_http_server() {
                               "/v1/embeddings => Embeddings,"
                               "/v1/models => Models,"
                               "/metrics => Metrics,"
-                              "/v1/internal/heartbeat => Heartbeat,"
                               "/v1/internal/kv-cache/query => KVCacheQuery,") !=
       0) {
     LOG(FATAL) << "Fail to add http service";
