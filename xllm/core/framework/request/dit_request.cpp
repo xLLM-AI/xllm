@@ -215,10 +215,11 @@ std::vector<DiTGenerationOutput> DiTRequest::generate_video_outputs() const {
     }
     tensor = tensor.contiguous();
     CHECK_EQ(tensor.dim(), 4);
+    const bool packed_rgb = FFmpegVideoEncoder::is_packed_rgb24(tensor);
     DiTGenerationOutput output;
     fill_output_identity(output, index, params);
-    output.height = static_cast<int32_t>(tensor.size(2));
-    output.width = static_cast<int32_t>(tensor.size(3));
+    output.height = static_cast<int32_t>(tensor.size(packed_rgb ? 1 : 2));
+    output.width = static_cast<int32_t>(tensor.size(packed_rgb ? 2 : 3));
     output.num_frames = static_cast<int32_t>(tensor.size(0));
     output.video_fps = params.video_fps;
     FFmpegVideoEncoder encoder;
