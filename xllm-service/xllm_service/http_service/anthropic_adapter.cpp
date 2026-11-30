@@ -185,10 +185,11 @@ AnthropicAdaptResult add_tool_result(
     const std::unordered_set<std::string>& skipped_tool_use_ids,
     ChatMessages* messages,
     Message::MMContentVec* content_parts) {
-  if (!block.has_id()) {
+  if (!block.has_tool_use_id()) {
     return error_result("Anthropic tool_result tool_use_id is required.");
   }
-  if (skipped_tool_use_ids.find(block.id()) != skipped_tool_use_ids.end()) {
+  if (skipped_tool_use_ids.find(block.tool_use_id()) !=
+      skipped_tool_use_ids.end()) {
     return ok_result();
   }
 
@@ -200,7 +201,7 @@ AnthropicAdaptResult add_tool_result(
 
   if (role == "user") {
     Message message("tool", result_text);
-    message.tool_call_id = block.id();
+    message.tool_call_id = block.tool_use_id();
     messages->emplace_back(std::move(message));
     return ok_result();
   }
