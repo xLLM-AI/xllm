@@ -2004,8 +2004,12 @@ TEST(CompositeBlockManagerTest,
 
   Sequence fits = MakeTestSequence(0, std::vector<int32_t>(49152, 1));
   Sequence exceeds_c128 = MakeTestSequence(1, std::vector<int32_t>(49153, 1));
-  EXPECT_FALSE(pool.exceeds_total_capacity(&fits, 49152));
-  EXPECT_TRUE(pool.exceeds_total_capacity(&exceeds_c128, 49153));
+  EXPECT_EQ(pool.check_cache_capacity({{&fits, 49152}},
+                                      CacheCapacityCheck::TOTAL_CAPACITY),
+            CacheCapacityStatus::CAN_ATTEMPT);
+  EXPECT_EQ(pool.check_cache_capacity({{&exceeds_c128, 49153}},
+                                      CacheCapacityCheck::TOTAL_CAPACITY),
+            CacheCapacityStatus::EXCEEDS_CAPACITY);
 }
 
 TEST(CompositeBlockManagerTest,
@@ -2022,8 +2026,166 @@ TEST(CompositeBlockManagerTest,
 
   Sequence fits = MakeTestSequence(0, std::vector<int32_t>(28, 1));
   Sequence exceeds = MakeTestSequence(1, std::vector<int32_t>(32, 1));
-  EXPECT_FALSE(pool.exceeds_total_capacity(&fits, 28));
-  EXPECT_TRUE(pool.exceeds_total_capacity(&exceeds, 32));
+  EXPECT_EQ(pool.check_cache_capacity({{&fits, 28}},
+                                      CacheCapacityCheck::TOTAL_CAPACITY),
+            CacheCapacityStatus::CAN_ATTEMPT);
+  EXPECT_EQ(pool.check_cache_capacity({{&exceeds, 32}},
+                                      CacheCapacityCheck::TOTAL_CAPACITY),
+            CacheCapacityStatus::EXCEEDS_CAPACITY);
+}
+
+TEST(CompositeBlockManagerTest,
+     CacheCapacityCheckSeparatesCapacityFromCurrentHeadroom) {
+  BlockManagerPool::Options options;
+  options.num_blocks(8).block_size(4).enable_prefix_cache(false);
+  BlockManagerPool pool(options);
+  Sequence occupant = MakeTestSequence(0, std::vector<int32_t>(12, 1));
+  Sequence candidate = MakeTestSequence(1, std::vector<int32_t>(28, 1));
+  candidate.set_dp_rank(0);
+
+  ASSERT_TRUE(pool.allocate(&occupant, /*num_tokens=*/12));
+  EXPECT_EQ(pool.check_cache_capacity({{&candidate, 28}},
+                                      CacheCapacityCheck::TOTAL_CAPACITY),
+            CacheCapacityStatus::CAN_ATTEMPT);
+  EXPECT_EQ(pool.check_cache_capacity({{&candidate, 28}},
+                                      CacheCapacityCheck::AVAILABLE_CAPACITY),
+            CacheCapacityStatus::WAIT_FOR_CAPACITY);
+  EXPECT_EQ(pool.check_cache_capacity({{&candidate, 32}},
+                                      CacheCapacityCheck::TOTAL_CAPACITY),
+            CacheCapacityStatus::EXCEEDS_CAPACITY);
+
+  pool.deallocate_without_cache(&occupant);
+  EXPECT_EQ(pool.check_cache_capacity({{&candidate, 28}},
+                                      CacheCapacityCheck::AVAILABLE_CAPACITY),
+            CacheCapacityStatus::CAN_ATTEMPT);
+}
+
+TEST(CompositeBlockManagerTest,
+     CacheCapacityCheckPreservesDecodeHeadroomPerResourcePool) {
+  BlockManagerPool::Options options;
+  options.num_blocks(16).block_size(1).enable_prefix_cache(false);
+  BlockManagerPool pool(options);
+  Sequence decode = MakeTestSequence(0, std::vector<int32_t>(10, 1));
+  Sequence candidate = MakeTestSequence(1, std::vector<int32_t>(5, 1));
+  candidate.set_dp_rank(0);
+
+  ASSERT_TRUE(pool.allocate(&decode, /*num_tokens=*/10));
+  EXPECT_EQ(pool.check_cache_capacity({{&candidate, 5}},
+                                      CacheCapacityCheck::AVAILABLE_CAPACITY),
+            CacheCapacityStatus::CAN_ATTEMPT);
+  EXPECT_EQ(
+      pool.check_cache_capacity({{&candidate, 5}},
+                                CacheCapacityCheck::PRESERVE_DECODE_HEADROOM),
+      CacheCapacityStatus::WAIT_FOR_CAPACITY);
+
+  pool.deallocate_without_cache(&decode);
+}
+
+TEST(CompositeBlockManagerTest, CacheCapacityCheckKeepsReservationsRankLocal) {
+  BlockManagerPool::Options options;
+  options.num_blocks(8).block_size(4).enable_prefix_cache(false);
+  BlockManagerPool pool(options, /*dp_size=*/2);
+  Sequence admitted = MakeTestSequence(0, std::vector<int32_t>(16, 1));
+  Sequence candidate = MakeTestSequence(1, std::vector<int32_t>(16, 1));
+  admitted.set_dp_rank(0);
+  candidate.set_dp_rank(1);
+  ASSERT_TRUE(pool.allocate(&admitted, /*num_tokens=*/4));
+  const std::vector<KVCacheManager::KVCacheReservation> reservations = {
+      {&admitted, 16}, {&candidate, 16}};
+  EXPECT_EQ(pool.check_cache_capacity(reservations,
+                                      CacheCapacityCheck::AVAILABLE_CAPACITY),
+            CacheCapacityStatus::CAN_ATTEMPT);
+
+  candidate.set_dp_rank(0);
+  EXPECT_EQ(pool.check_cache_capacity(reservations,
+                                      CacheCapacityCheck::AVAILABLE_CAPACITY),
+            CacheCapacityStatus::WAIT_FOR_CAPACITY);
+  EXPECT_FALSE(candidate.has_any_blocks());
+  EXPECT_FALSE(candidate.kv_state().prefix_cache_matched());
+  EXPECT_EQ(admitted.kv_state().num_blocks(BlockType::KV), 1u);
+  EXPECT_EQ(pool.num_free_blocks(), (std::vector<size_t>{6, 7}));
+  pool.deallocate_without_cache(&admitted);
+}
+
+TEST(CompositeBlockManagerTest,
+     CacheCapacityCheckWaitsForRequiredRecurrentState) {
+  BlockManagerPool::Options options;
+  options.num_blocks(16)
+      .block_size(4)
+      .enable_prefix_cache(false)
+      .enable_linear_state(true)
+      .linear_state_num_slots(2);
+  BlockManagerPool pool(options);
+  Sequence occupant = MakeTestSequence(0, std::vector<int32_t>(8, 1));
+  Sequence candidate = MakeTestSequence(1, std::vector<int32_t>(8, 2));
+  candidate.set_dp_rank(0);
+  ASSERT_TRUE(pool.allocate(&occupant, /*num_tokens=*/4));
+  EXPECT_EQ(pool.check_cache_capacity({{&candidate, 8}},
+                                      CacheCapacityCheck::AVAILABLE_CAPACITY),
+            CacheCapacityStatus::WAIT_FOR_CAPACITY);
+  EXPECT_FALSE(pool.allocate(&candidate, /*num_tokens=*/8));
+  pool.deallocate_without_cache(&occupant);
+  EXPECT_EQ(pool.check_cache_capacity({{&candidate, 8}},
+                                      CacheCapacityCheck::AVAILABLE_CAPACITY),
+            CacheCapacityStatus::CAN_ATTEMPT);
+  ASSERT_TRUE(pool.allocate(&candidate, /*num_tokens=*/8));
+  pool.deallocate_without_cache(&candidate);
+}
+
+TEST(CompositeBlockManagerTest,
+     CacheCapacityCheckDoesNotRequireOptionalRecurrentCheckpoint) {
+  BlockManagerPool::Options options;
+  options.num_blocks(16)
+      .block_size(4)
+      .enable_prefix_cache(true)
+      .enable_linear_state(true)
+      .linear_state_chunk_stride(4)
+      .linear_state_num_slots(2);
+  BlockManagerPool pool(options);
+  Sequence sequence = MakeTestSequence(0, std::vector<int32_t>(12, 1));
+  ASSERT_TRUE(pool.allocate(&sequence, /*num_tokens=*/4));
+  sequence.kv_state().set_kv_cache_tokens_num(4);
+  const auto requirements =
+      pool.cache_growth_requirements(sequence, /*num_tokens=*/8, /*dp_rank=*/0);
+  ASSERT_TRUE(requirements.has_value());
+  const auto state =
+      std::find_if(requirements->partitions.begin(),
+                   requirements->partitions.end(),
+                   [](const CachePartitionGrowthRequirements& partition) {
+                     return partition.retention == CacheRetention::RECURRENT;
+                   });
+  ASSERT_NE(state, requirements->partitions.end());
+  EXPECT_EQ(state->growth.additional_blocks, 0u);
+  EXPECT_EQ(state->growth.optional_blocks, 1u);
+  EXPECT_EQ(pool.check_cache_capacity({{&sequence, 8}},
+                                      CacheCapacityCheck::AVAILABLE_CAPACITY),
+            CacheCapacityStatus::CAN_ATTEMPT);
+  ASSERT_TRUE(pool.allocate(&sequence, /*num_tokens=*/8));
+  pool.deallocate_without_cache(&sequence);
+}
+
+TEST(CompositeBlockManagerTest,
+     CacheCapacityCheckDoesNotReserveWindowHistoryAcrossChunks) {
+  const std::vector<CacheComponent> components = {
+      {CacheComponentRole::KEY, CacheScalarType::BFLOAT16, {0}}};
+  BlockManagerPool::Options options;
+  options.num_blocks(32)
+      .block_size(4)
+      .swa_num_blocks(3)
+      .swa_blocks_per_seq(2)
+      .enable_prefix_cache(false)
+      .grouped_partitions({PagedCachePartition(
+          {"window-admission", 0}, 4, false, components, 1, 4)});
+  BlockManagerPool pool(options);
+  Sequence sequence = MakeTestSequence(0, std::vector<int32_t>(64, 1));
+  sequence.set_dp_rank(0);
+  EXPECT_EQ(pool.check_cache_capacity({{&sequence, 64}},
+                                      CacheCapacityCheck::AVAILABLE_CAPACITY),
+            CacheCapacityStatus::CAN_ATTEMPT);
+  ASSERT_TRUE(pool.allocate(&sequence, /*num_tokens=*/4));
+  sequence.kv_state().set_kv_cache_tokens_num(4);
+  ASSERT_TRUE(pool.allocate(&sequence, /*num_tokens=*/8));
+  pool.deallocate_without_cache(&sequence);
 }
 
 TEST(CompositeBlockManagerTest,
@@ -3313,8 +3475,12 @@ TEST_F(SharedKVCacheBlockTest, AdmissionReservesTheLiveLinearSlot) {
       .enable_prefix_cache(false);
   BlockManagerPool pool(options);
   Sequence sequence = MakeTestSequence(/*index=*/0, {1, 2, 3, 4, 5});
-  EXPECT_FALSE(pool.exceeds_total_capacity(&sequence, /*num_tokens=*/4));
-  EXPECT_TRUE(pool.exceeds_total_capacity(&sequence, /*num_tokens=*/5));
+  EXPECT_EQ(pool.check_cache_capacity({{&sequence, 4}},
+                                      CacheCapacityCheck::TOTAL_CAPACITY),
+            CacheCapacityStatus::CAN_ATTEMPT);
+  EXPECT_EQ(pool.check_cache_capacity({{&sequence, 5}},
+                                      CacheCapacityCheck::TOTAL_CAPACITY),
+            CacheCapacityStatus::EXCEEDS_CAPACITY);
 }
 
 TEST_F(SharedKVCacheBlockTest, AggregateAdmissionCountsEveryLinearSlot) {
@@ -3331,7 +3497,44 @@ TEST_F(SharedKVCacheBlockTest, AggregateAdmissionCountsEveryLinearSlot) {
   Sequence second = MakeTestSequence(/*index=*/1, {1, 2, 3, 4});
   const std::vector<KVCacheManager::KVCacheReservation> reservations = {
       {&first, 4}, {&second, 4}};
-  EXPECT_TRUE(pool.exceeds_total_capacity(reservations));
+  EXPECT_EQ(pool.check_cache_capacity(reservations,
+                                      CacheCapacityCheck::TOTAL_CAPACITY),
+            CacheCapacityStatus::EXCEEDS_CAPACITY);
+}
+
+TEST_F(SharedKVCacheBlockTest,
+       CacheCapacityCheckCountsStateAndRemainingPromptInSharedPool) {
+  for (const uint32_t state_slots : {1u, 4u}) {
+    SCOPED_TRACE(state_slots);
+    BlockManagerPool::Options options;
+    options.num_blocks(2 * (4 + state_slots))
+        .block_size(2)
+        .enable_linear_state(true)
+        .linear_state_num_slots(options.num_blocks())
+        .enable_shared_kv_cache(true)
+        .shared_linear_state_slots(state_slots)
+        .enable_prefix_cache(false);
+    BlockManagerPool pool(options);
+    Sequence first = MakeTestSequence(0, std::vector<int32_t>(8, 1));
+    Sequence second = MakeTestSequence(1, std::vector<int32_t>(8, 2));
+    first.set_dp_rank(0);
+    second.set_dp_rank(0);
+    ASSERT_TRUE(pool.allocate(&first, /*num_tokens=*/2));
+    EXPECT_EQ(pool.check_cache_capacity({{&first, 8}},
+                                        CacheCapacityCheck::AVAILABLE_CAPACITY),
+              CacheCapacityStatus::CAN_ATTEMPT);
+    EXPECT_EQ(pool.check_cache_capacity({{&first, 8}, {&second, 8}},
+                                        CacheCapacityCheck::AVAILABLE_CAPACITY),
+              CacheCapacityStatus::WAIT_FOR_CAPACITY);
+    ASSERT_TRUE(pool.allocate(&first, /*num_tokens=*/8));
+    EXPECT_FALSE(pool.allocate(&second, /*num_tokens=*/8));
+    pool.deallocate_without_cache(&first);
+    EXPECT_EQ(pool.check_cache_capacity({{&second, 8}},
+                                        CacheCapacityCheck::AVAILABLE_CAPACITY),
+              CacheCapacityStatus::CAN_ATTEMPT);
+    ASSERT_TRUE(pool.allocate(&second, /*num_tokens=*/8));
+    pool.deallocate_without_cache(&second);
+  }
 }
 
 TEST_F(SharedKVCacheBlockTest, ConcurrentGroupsCannotAllocateTheSameSlot) {
@@ -3513,14 +3716,18 @@ TEST_F(SharedKVCacheBlockTest, AdmissionCountsSlotsPerBlockType) {
   BlockManagerPool pool(options);
   Sequence first = MakeTestSequence(/*index=*/0, {1, 2, 3, 4});
   Sequence second = MakeTestSequence(/*index=*/1, {1, 2, 3, 4});
-  EXPECT_FALSE(pool.exceeds_total_capacity(&first, /*num_tokens=*/28));
-  EXPECT_TRUE(pool.exceeds_total_capacity(&first, /*num_tokens=*/29));
-  EXPECT_FALSE(pool.exceeds_total_capacity(
-      std::vector<KVCacheManager::KVCacheReservation>{{&first, 12},
-                                                      {&second, 12}}));
-  EXPECT_TRUE(pool.exceeds_total_capacity(
-      std::vector<KVCacheManager::KVCacheReservation>{{&first, 13},
-                                                      {&second, 13}}));
+  EXPECT_EQ(pool.check_cache_capacity({{&first, 28}},
+                                      CacheCapacityCheck::TOTAL_CAPACITY),
+            CacheCapacityStatus::CAN_ATTEMPT);
+  EXPECT_EQ(pool.check_cache_capacity({{&first, 29}},
+                                      CacheCapacityCheck::TOTAL_CAPACITY),
+            CacheCapacityStatus::EXCEEDS_CAPACITY);
+  EXPECT_EQ(pool.check_cache_capacity({{&first, 12}, {&second, 12}},
+                                      CacheCapacityCheck::TOTAL_CAPACITY),
+            CacheCapacityStatus::CAN_ATTEMPT);
+  EXPECT_EQ(pool.check_cache_capacity({{&first, 13}, {&second, 13}},
+                                      CacheCapacityCheck::TOTAL_CAPACITY),
+            CacheCapacityStatus::EXCEEDS_CAPACITY);
 }
 
 TEST_F(SharedKVCacheBlockTest, ConcurrentGroupSlotsNeverOverlap) {
@@ -4149,10 +4356,10 @@ TEST(CompositeBlockManagerTest,
   EXPECT_EQ(seq.kv_state().view(wide).logical_blocks, 6u);
   EXPECT_EQ(seq.kv_state().view(wide).resident_blocks, 2u);
   Block::release(seq.kv_state().take_blocks(narrow));
-  EXPECT_EQ(manager.leaf_of(narrow)->num_used_blocks(), 0u);
-  EXPECT_EQ(manager.leaf_of(wide)->num_used_blocks(), 2u);
+  EXPECT_EQ(manager.partition_entries().at(narrow).leaf->num_used_blocks(), 0u);
+  EXPECT_EQ(manager.partition_entries().at(wide).leaf->num_used_blocks(), 2u);
   manager.deallocate_for_sequence(&seq, false);
-  EXPECT_EQ(manager.leaf_of(wide)->num_used_blocks(), 0u);
+  EXPECT_EQ(manager.partition_entries().at(wide).leaf->num_used_blocks(), 0u);
 }
 
 TEST(CompositeBlockManagerTest, PartitionShortageReleasesOnlyStagedGrowth) {
@@ -4172,9 +4379,9 @@ TEST(CompositeBlockManagerTest, PartitionShortageReleasesOnlyStagedGrowth) {
   EXPECT_EQ(seq.kv_state().num_blocks(coarse), 1u);
   EXPECT_EQ(seq.kv_state().num_blocks(fine), 2u);
   EXPECT_EQ(seq.kv_state().blocks(coarse)[0].id(), coarse_id);
-  EXPECT_EQ(manager.leaf_of(coarse)->num_used_blocks(), 1u);
-  EXPECT_EQ(manager.leaf_of(coarse)->num_free_blocks(), 3u);
-  EXPECT_EQ(manager.leaf_of(fine)->num_used_blocks(), 2u);
+  EXPECT_EQ(manager.partition_entries().at(coarse).leaf->num_used_blocks(), 1u);
+  EXPECT_EQ(manager.partition_entries().at(coarse).leaf->num_free_blocks(), 3u);
+  EXPECT_EQ(manager.partition_entries().at(fine).leaf->num_used_blocks(), 2u);
   ASSERT_TRUE(manager.allocate_sequence(&seq, 16));
   manager.deallocate_for_sequence(&seq, false);
 }
@@ -4524,11 +4731,22 @@ TEST(CompositeBlockManagerTest, VirtualSnapshotSeparatesLogicalAndLiveBounds) {
   EXPECT_EQ(before->partitions[0].blocks.configured_blocks, 7u);
   EXPECT_EQ(before->partitions[0].blocks.admission_blocks, 0u);
   EXPECT_TRUE(before->partitions[0].blocks.uses_virtual_memory);
+  Sequence candidate = MakeTestSequence(0, std::vector<int32_t>(8, 1));
+  candidate.set_dp_rank(0);
+  EXPECT_EQ(cache.check_cache_capacity({{&candidate, 8}},
+                                       CacheCapacityCheck::TOTAL_CAPACITY),
+            CacheCapacityStatus::CAN_ATTEMPT);
+  EXPECT_EQ(cache.check_cache_capacity({{&candidate, 8}},
+                                       CacheCapacityCheck::AVAILABLE_CAPACITY),
+            CacheCapacityStatus::WAIT_FOR_CAPACITY);
   allocator.set_admission_page_limit(/*dp_rank=*/0, 1);
   const auto backed = cache.capacity_snapshot(/*dp_rank=*/0);
   ASSERT_TRUE(backed.has_value());
   EXPECT_EQ(backed->partitions[0].blocks.configured_blocks, 7u);
   EXPECT_EQ(backed->partitions[0].blocks.admission_blocks, 4u);
+  EXPECT_EQ(cache.check_cache_capacity({{&candidate, 8}},
+                                       CacheCapacityCheck::AVAILABLE_CAPACITY),
+            CacheCapacityStatus::CAN_ATTEMPT);
   EXPECT_EQ(cache.capacity_snapshot(/*dp_rank=*/1)
                 ->partitions[0]
                 .blocks.admission_blocks,

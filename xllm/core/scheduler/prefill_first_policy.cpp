@@ -131,13 +131,21 @@ void PrefillFirstPolicy::schedule(
 
   // Schedule chunked prefill continuations first (they already have partial
   // KV).
-  std::vector<size_t> reserved_full_footprint(
-      static_cast<size_t>(state.options.dp_size()), 0);
-  schedule_prefill_from_queue(
-      &state.chunk_queue, state, budget, finished, reserved_full_footprint);
+  std::vector<KVCacheManager::KVCacheReservation>
+      reserved_full_prompt_reservations;
+  schedule_prefill_from_queue(&state.chunk_queue,
+                              state,
+                              budget,
+                              finished,
+                              reserved_full_prompt_reservations,
+                              CacheCapacityCheck::AVAILABLE_CAPACITY);
   // Then new prefill requests.
-  schedule_prefill_from_queue(
-      &state.prefill_queue, state, budget, finished, reserved_full_footprint);
+  schedule_prefill_from_queue(&state.prefill_queue,
+                              state,
+                              budget,
+                              finished,
+                              reserved_full_prompt_reservations,
+                              CacheCapacityCheck::AVAILABLE_CAPACITY);
 
   if (!state.running_sequences.empty()) {
     state.last_step_prefill = true;

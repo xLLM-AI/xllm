@@ -799,13 +799,18 @@ TEST_F(BlockManagerPoolTest, SharedFactoryAccountsForTypedSlabFragmentation) {
       /*transfer_coordinator=*/nullptr);
   auto first = make_sequence(0, {1, 2, 3, 4, 5, 6, 7, 8});
   auto second = make_sequence(1, {9, 10, 11, 12, 13, 14, 15, 16});
-  EXPECT_FALSE(result.manager->exceeds_total_capacity(&first, 8));
+  EXPECT_EQ(result.manager->check_cache_capacity(
+                {{&first, 8}}, CacheCapacityCheck::TOTAL_CAPACITY),
+            CacheCapacityStatus::CAN_ATTEMPT);
   // Two Full blocks plus one state cost 148 B, below the 192 B budget,
   // but require two KV groups and one group for each recurrent role.
-  EXPECT_TRUE(result.manager->exceeds_total_capacity(&first, 16));
-  EXPECT_TRUE(result.manager->exceeds_total_capacity(
-      std::vector<KVCacheManager::KVCacheReservation>{{&first, 8},
-                                                      {&second, 8}}));
+  EXPECT_EQ(result.manager->check_cache_capacity(
+                {{&first, 16}}, CacheCapacityCheck::TOTAL_CAPACITY),
+            CacheCapacityStatus::EXCEEDS_CAPACITY);
+  EXPECT_EQ(
+      result.manager->check_cache_capacity({{&first, 8}, {&second, 8}},
+                                           CacheCapacityCheck::TOTAL_CAPACITY),
+      CacheCapacityStatus::EXCEEDS_CAPACITY);
   ASSERT_TRUE(result.manager->allocate(&first));
   EXPECT_FALSE(result.manager->allocate(&second));
   result.manager->deallocate(&first);

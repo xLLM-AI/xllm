@@ -168,7 +168,9 @@ class SchedulerPolicy {
       SchedulerState& state,
       ScheduleBudget& budget,
       std::vector<std::shared_ptr<Request>>& finished,
-      std::vector<size_t>& reserved_full_footprint);
+      std::vector<KVCacheManager::KVCacheReservation>&
+          reserved_full_prompt_reservations,
+      CacheCapacityCheck capacity_check);
   int32_t select_prefill_dp_rank(const Sequence* sequence,
                                  const SchedulerState& state) const;
   bool should_limit_prefill_requests(const SchedulerState& state) const;
@@ -239,10 +241,12 @@ class SchedulerPolicy {
       SchedulerState& state,
       ScheduleBudget& budget,
       std::vector<std::shared_ptr<Request>>& finished,
-      std::vector<size_t>& reserved_full_footprint,
+      std::vector<KVCacheManager::KVCacheReservation>&
+          reserved_full_prompt_reservations,
+      CacheCapacityCheck capacity_check,
       std::vector<Sequence*>& prefill_sequences,
       std::vector<size_t>& prefill_sequences_budget,
-      std::vector<KVCacheManager::KVCacheReservation>& reservations);
+      std::vector<KVCacheManager::KVCacheReservation>& admission_reservations);
 
   bool collect_terminal(std::shared_ptr<Request>& request,
                         SchedulerState& state,

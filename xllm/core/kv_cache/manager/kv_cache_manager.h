@@ -15,6 +15,7 @@ limitations under the License.
 
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <optional>
 #include <string>
@@ -29,6 +30,21 @@ limitations under the License.
 #include "framework/request/sequence.h"
 
 namespace xllm {
+
+// The cache capacity check result. CAN_ATTEMPT is advisory: allocation
+// may still fail because observations are sampled and resources can race.
+enum class CacheCapacityStatus : int8_t {
+  CAN_ATTEMPT,
+  WAIT_FOR_CAPACITY,
+  EXCEEDS_CAPACITY,
+};
+
+// Chunked prefill can preserve extra headroom for active decode work.
+enum class CacheCapacityCheck : int8_t {
+  TOTAL_CAPACITY,
+  AVAILABLE_CAPACITY,
+  PRESERVE_DECODE_HEADROOM,
+};
 
 struct HostCacheRestorePoint {
   size_t restore_target_tokens = 0;
@@ -49,21 +65,14 @@ class KVCacheManager {
   virtual bool allocate(Sequence* sequence) = 0;
   virtual bool allocate(std::vector<Sequence*>& sequences) = 0;
   virtual bool allocate(Sequence* sequence, size_t num_tokens) = 0;
-  // Return true only when the requested token footprint cannot fit even if
-  // every block in the selected pool were available. Unknown layouts return
-  // false so callers can preserve the request for a later allocation retry.
-  virtual bool exceeds_total_capacity(Sequence* sequence,
-                                      size_t num_tokens) const {
-    return false;
-  }
-  virtual bool exceeds_total_capacity(
-      const std::vector<KVCacheReservation>& reservations) const {
-    for (const auto& [sequence, num_tokens] : reservations) {
-      if (exceeds_total_capacity(sequence, num_tokens)) {
-        return true;
-      }
-    }
-    return false;
+  // TOTAL_CAPACITY checks one request for a proven permanent bound. Live checks
+  // judge the full targets selected in this scheduling round, across requests,
+  // and return CAN_ATTEMPT or WAIT_FOR_CAPACITY. They never reserve resources,
+  // bind DP ranks, match prefixes or guarantee a successful allocation.
+  virtual CacheCapacityStatus check_cache_capacity(
+      const std::vector<KVCacheReservation>& /*reservations*/,
+      CacheCapacityCheck /*check*/) const {
+    return CacheCapacityStatus::CAN_ATTEMPT;
   }
   virtual bool try_allocate(Sequence* sequence) = 0;
 

@@ -284,7 +284,9 @@ void SchedulerPolicy::schedule_prefill_from_queue(
     SchedulerState& state,
     ScheduleBudget& budget,
     std::vector<std::shared_ptr<Request>>& finished,
-    std::vector<size_t>& reserved_full_footprint) {
+    std::vector<KVCacheManager::KVCacheReservation>&
+        reserved_full_prompt_reservations,
+    CacheCapacityCheck capacity_check) {
   if (budget.kv_allocation_deferred || queue == nullptr || queue->empty()) {
     return;
   }
@@ -300,7 +302,7 @@ void SchedulerPolicy::schedule_prefill_from_queue(
   // Reuse scratch capacity across requests within this scheduling round.
   std::vector<Sequence*> prefill_sequences;
   std::vector<size_t> prefill_sequences_budget;
-  std::vector<KVCacheManager::KVCacheReservation> reservations;
+  std::vector<KVCacheManager::KVCacheReservation> admission_reservations;
   auto has_schedule_budget = [&]() {
     return !budget.kv_allocation_deferred && !queue->empty() &&
            budget.remaining_seq_budget > 0 &&
@@ -332,10 +334,11 @@ void SchedulerPolicy::schedule_prefill_from_queue(
                                      state,
                                      budget,
                                      finished,
-                                     reserved_full_footprint,
+                                     reserved_full_prompt_reservations,
+                                     capacity_check,
                                      prefill_sequences,
                                      prefill_sequences_budget,
-                                     reservations);
+                                     admission_reservations);
     if (result == PrefillScheduleResult::DEFERRED) {
       return;
     }
@@ -365,10 +368,12 @@ SchedulerPolicy::schedule_one_prefill_request(
     SchedulerState& state,
     ScheduleBudget& budget,
     std::vector<std::shared_ptr<Request>>& finished,
-    std::vector<size_t>& reserved_full_footprint,
+    std::vector<KVCacheManager::KVCacheReservation>&
+        reserved_full_prompt_reservations,
+    CacheCapacityCheck capacity_check,
     std::vector<Sequence*>& prefill_sequences,
     std::vector<size_t>& prefill_sequences_budget,
-    std::vector<KVCacheManager::KVCacheReservation>& reservations) {
+    std::vector<KVCacheManager::KVCacheReservation>& admission_reservations) {
   std::shared_ptr<Request> request(queue->top());
   if (collect_terminal(request, state, finished)) {
     queue->pop_top();
@@ -383,14 +388,17 @@ SchedulerPolicy::schedule_one_prefill_request(
   }
 
   // A request that exceeds the configured capacity cannot recover by waiting.
-  reservations.clear();
-  reservations.reserve(num_sequences);
+  admission_reservations.clear();
+  admission_reservations.reserve(num_sequences);
   for (const auto& sequence : request->sequences()) {
     if (!sequence->finished()) {
-      reservations.emplace_back(sequence.get(), sequence->num_tokens());
+      admission_reservations.emplace_back(sequence.get(),
+                                          sequence->num_tokens());
     }
   }
-  if (state.kv_cache_manager->exceeds_total_capacity(reservations)) {
+  if (state.kv_cache_manager->check_cache_capacity(
+          admission_reservations, CacheCapacityCheck::TOTAL_CAPACITY) ==
+      CacheCapacityStatus::EXCEEDS_CAPACITY) {
     queue->pop_top();
     if (state.release_failed_request) {
       state.release_failed_request(request);
@@ -414,30 +422,6 @@ SchedulerPolicy::schedule_one_prefill_request(
     return PrefillScheduleResult::BLOCKS_EXHAUSTED;
   }
 
-  bool reserve_full_prompt = false;
-  // Full-footprint admission (fresh requests only): check that the system has
-  // enough capacity for this request's full KV and all prior reservations.
-  if (batch_mode_.enable_chunked_prefill &&
-      request->sequences()[0]->kv_state().kv_cache_tokens_num() == 0) {
-    const size_t full_footprint =
-        state.kv_cache_manager->sequence_resource_units(
-            request->sequences()[0]->num_tokens());
-    // Predict and pre-assign the target DP rank so admission and allocation use
-    // the same rank selection.
-    const int32_t dp_rank = state.kv_cache_manager->select_dp_rank();
-    request->sequences()[0]->set_dp_rank(dp_rank);
-    const size_t total_blocks =
-        state.kv_cache_manager->admission_capacity(dp_rank);
-    if (reserved_full_footprint[dp_rank] + full_footprint > total_blocks) {
-      if (!state.running_sequences.empty() || !state.decode_queue.empty()) {
-        return PrefillScheduleResult::BLOCKS_EXHAUSTED;
-      }
-      // An idle elastic cache may report stale capacity. Let the real
-      // allocation confirm the complete prompt after budget checks.
-      reserve_full_prompt = true;
-    }
-  }
-
   size_t allocated_tokens = 0;
   size_t allocated_seqs = 0;
   double allocated_estimate_latency = 0;
@@ -447,6 +431,8 @@ SchedulerPolicy::schedule_one_prefill_request(
   prefill_sequences_budget.clear();
   prefill_sequences.reserve(request->sequences().size());
   prefill_sequences_budget.reserve(request->sequences().size());
+  admission_reservations = reserved_full_prompt_reservations;
+  admission_reservations.reserve(admission_reservations.size() + num_sequences);
 
   for (auto& prefill_sequence : request->sequences()) {
     if (prefill_sequence->finished()) {
@@ -465,10 +451,10 @@ SchedulerPolicy::schedule_one_prefill_request(
         break;
       }
       prefill_sequence->set_dp_rank(dp_rank);
-    } else if (!budget.dp_group_token_caps.empty() &&
+    } else if ((batch_mode_.enable_chunked_prefill ||
+                !budget.dp_group_token_caps.empty()) &&
                prefill_sequence->dp_rank() < 0) {
-      // Non-chunked requests need a rank before allocation so the fair budget
-      // is charged to the same DP that will allocate their blocks.
+      // Admission and the fair token budget use the allocation's actual rank.
       prefill_sequence->set_dp_rank(state.kv_cache_manager->select_dp_rank());
     }
 
@@ -508,6 +494,30 @@ SchedulerPolicy::schedule_one_prefill_request(
         result = PrefillScheduleResult::BUDGET_EXHAUSTED;
         break;
       }
+    }
+
+    bool reserve_full_prompt = false;
+    if (batch_mode_.enable_chunked_prefill &&
+        prefill_sequence->kv_state().kv_cache_tokens_num() == 0) {
+      admission_reservations.emplace_back(prefill_sequence.get(),
+                                          prefill_sequence->num_tokens());
+      const CacheCapacityStatus capacity_status =
+          state.kv_cache_manager->check_cache_capacity(admission_reservations,
+                                                       capacity_check);
+      if (capacity_status == CacheCapacityStatus::WAIT_FOR_CAPACITY) {
+        if (!state.running_sequences.empty() || !state.decode_queue.empty() ||
+            !prefill_sequences.empty()) {
+          result = PrefillScheduleResult::BLOCKS_EXHAUSTED;
+          break;
+        }
+        // An idle elastic cache may report stale capacity. Confirm the full
+        // prompt with real allocation while preserving the chunk's token
+        // budget.
+        reserve_full_prompt = true;
+      }
+    } else if (batch_mode_.enable_chunked_prefill) {
+      admission_reservations.emplace_back(prefill_sequence.get(),
+                                          prefill_sequence->num_tokens());
     }
 
     size_t actual_tokens = 0;
@@ -564,14 +574,8 @@ SchedulerPolicy::schedule_one_prefill_request(
 
   if (batch_mode_.enable_chunked_prefill) {
     for (Sequence* sequence : prefill_sequences) {
-      const int32_t dp_rank = sequence->dp_rank();
-      CHECK(dp_rank >= 0 &&
-            dp_rank < static_cast<int32_t>(reserved_full_footprint.size()))
-          << "seq dp_rank=" << dp_rank << " out of range [0,"
-          << reserved_full_footprint.size() << ")";
-      reserved_full_footprint[dp_rank] +=
-          state.kv_cache_manager->sequence_resource_units(
-              sequence->num_tokens());
+      reserved_full_prompt_reservations.emplace_back(sequence,
+                                                     sequence->num_tokens());
     }
   }
   return result == PrefillScheduleResult::SCHEDULED
@@ -992,7 +996,9 @@ void SchedulerPolicy::handle_abnormal_decode_request(
                       state.min_speculative_tokens_required;
         reservations.emplace_back(sequence.get(), target_tokens);
       }
-      if (!state.kv_cache_manager->exceeds_total_capacity(reservations)) {
+      if (state.kv_cache_manager->check_cache_capacity(
+              reservations, CacheCapacityCheck::TOTAL_CAPACITY) !=
+          CacheCapacityStatus::EXCEEDS_CAPACITY) {
         return;
       }
     }

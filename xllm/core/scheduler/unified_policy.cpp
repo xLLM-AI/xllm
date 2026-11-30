@@ -142,8 +142,11 @@ void UnifiedPolicy::schedule_from_unified_queue(
         candidate->is_prefill_stage()
             ? candidate->num_tokens()
             : candidate->num_tokens() + state.min_speculative_tokens_required;
-    if (state.kv_cache_manager->exceeds_total_capacity(candidate,
-                                                       total_target_tokens)) {
+    const std::vector<KVCacheManager::KVCacheReservation> admission = {
+        {candidate, total_target_tokens}};
+    if (state.kv_cache_manager->check_cache_capacity(
+            admission, CacheCapacityCheck::TOTAL_CAPACITY) ==
+        CacheCapacityStatus::EXCEEDS_CAPACITY) {
       unified.pop_front();
       clear_mtp_bootstrap(request.get(), state);
       state.kv_cache_manager->deallocate(request.get());

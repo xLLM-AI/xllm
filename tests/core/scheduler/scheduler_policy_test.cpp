@@ -102,7 +102,12 @@ class FakeEngine : public Engine {
   explicit FakeEngine(std::unique_ptr<BlockManagerPool> block_manager)
       : fake_tokenizer_(std::make_unique<FakeTokenizer>()),
         fake_block_manager_(std::move(block_manager)) {
-    if (fake_block_manager_->options().enable_linear_state()) {
+    const auto snapshot = fake_block_manager_->capacity_snapshot(/*dp_rank=*/0);
+    if (snapshot &&
+        std::ranges::any_of(
+            snapshot->partitions, [](const CachePartitionCapacity& partition) {
+              return partition.retention == CacheRetention::RECURRENT;
+            })) {
       model_args_.layer_types({"linear_attention"});
     }
   }
@@ -134,6 +139,20 @@ class StaleCapacityBlockManagerPool final : public BlockManagerPool {
 
   size_t admission_capacity(int32_t /*dp_rank*/) const override {
     return advisory_capacity_;
+  }
+
+  std::optional<CacheCapacitySnapshot> capacity_snapshot(
+      int32_t dp_rank) const override {
+    std::optional<CacheCapacitySnapshot> snapshot =
+        BlockManagerPool::capacity_snapshot(dp_rank);
+    if (snapshot.has_value()) {
+      for (CachePartitionCapacity& partition : snapshot->partitions) {
+        if (partition.participates_in_admission) {
+          partition.blocks.admission_blocks = advisory_capacity_;
+        }
+      }
+    }
+    return snapshot;
   }
 
   bool allocate(Sequence* sequence, size_t num_tokens) override {

@@ -16,6 +16,7 @@ limitations under the License.
 #include "core/kv_cache/manager/block_manager_pool.h"
 
 #include <algorithm>
+#include <iterator>
 #include <limits>
 
 #include "core/framework/block/embedding_block_manager.h"
@@ -32,6 +33,19 @@ limitations under the License.
 namespace xllm {
 
 namespace {
+
+size_t saturated_add(size_t lhs, size_t rhs) {
+  return rhs > std::numeric_limits<size_t>::max() - lhs
+             ? std::numeric_limits<size_t>::max()
+             : lhs + rhs;
+}
+
+size_t saturated_multiply(size_t lhs, size_t rhs) {
+  if (lhs != 0 && rhs > std::numeric_limits<size_t>::max() / lhs) {
+    return std::numeric_limits<size_t>::max();
+  }
+  return lhs * rhs;
+}
 
 size_t total_admission_blocks(const BlockManager& manager) {
   size_t total_blocks = manager.num_total_blocks();
@@ -430,6 +444,130 @@ bool BlockManagerPool::exceeds_total_capacity(
     unassigned_sequences -= std::min(unassigned_sequences, slots);
   }
   return unassigned_sequences > 0;
+}
+
+CacheCapacityStatus BlockManagerPool::check_cache_capacity(
+    const std::vector<KVCacheReservation>& reservations,
+    CacheCapacityCheck check) const {
+  if (reservations.empty()) {
+    return CacheCapacityStatus::CAN_ATTEMPT;
+  }
+  if (check == CacheCapacityCheck::TOTAL_CAPACITY) {
+    return exceeds_total_capacity(reservations)
+               ? CacheCapacityStatus::EXCEEDS_CAPACITY
+               : CacheCapacityStatus::CAN_ATTEMPT;
+  }
+
+  struct PartitionDemand {
+    size_t required_blocks = 0;
+    size_t held_blocks = 0;
+    const CachePartitionCapacity* capacity = nullptr;
+  };
+  struct RankDemand {
+    std::vector<PartitionDemand> partitions;
+    size_t required_shared_units = 0;
+    size_t held_shared_units = 0;
+    const SharedCacheCapacity* shared_capacity = nullptr;
+  };
+
+  std::vector<std::optional<CacheCapacitySnapshot>> snapshots(
+      block_managers_.size());
+  std::vector<RankDemand> rank_demands(block_managers_.size());
+  for (const auto& [sequence, num_tokens] : reservations) {
+    if (sequence == nullptr || sequence->dp_rank() < 0 ||
+        static_cast<size_t>(sequence->dp_rank()) >= block_managers_.size()) {
+      // An unassigned or invalid rank has no usable live observation.
+      return CacheCapacityStatus::CAN_ATTEMPT;
+    }
+    const size_t rank = static_cast<size_t>(sequence->dp_rank());
+    if (!snapshots[rank].has_value()) {
+      snapshots[rank] = capacity_snapshot(static_cast<int32_t>(rank));
+      if (!snapshots[rank].has_value()) {
+        return CacheCapacityStatus::CAN_ATTEMPT;
+      }
+      rank_demands[rank].partitions.resize(snapshots[rank]->partitions.size());
+    }
+
+    const std::optional<CacheGrowthRequirements> requirements =
+        cache_growth_requirements(
+            *sequence, num_tokens, static_cast<int32_t>(rank));
+    if (!requirements.has_value()) {
+      return CacheCapacityStatus::CAN_ATTEMPT;
+    }
+
+    RankDemand& demand = rank_demands[rank];
+    for (const CachePartitionGrowthRequirements& partition_growth :
+         requirements->partitions) {
+      const auto capacity = std::find_if(
+          snapshots[rank]->partitions.begin(),
+          snapshots[rank]->partitions.end(),
+          [&partition_growth](const CachePartitionCapacity& candidate) {
+            return candidate.partition_id == partition_growth.partition_id;
+          });
+      if (capacity == snapshots[rank]->partitions.end()) {
+        return CacheCapacityStatus::CAN_ATTEMPT;
+      }
+      // A full prompt's window growth precedes recycling and is not a retained
+      // footprint across chunks. The chunk allocator confirms rolling capacity.
+      if (capacity->retention == CacheRetention::WINDOW) {
+        continue;
+      }
+      const size_t held_blocks = partition_growth.current.resident_blocks;
+      // Only future mandatory growth is added to sampled usage. Held blocks
+      // are already counted once by their pool, even when sequences share them.
+      const size_t required_blocks = partition_growth.growth.additional_blocks;
+      if (snapshots[rank]->shared_pool.has_value() &&
+          capacity->shared_units_per_block.has_value()) {
+        demand.required_shared_units = saturated_add(
+            demand.required_shared_units,
+            saturated_multiply(required_blocks,
+                               *capacity->shared_units_per_block));
+        demand.held_shared_units = saturated_add(
+            demand.held_shared_units,
+            saturated_multiply(held_blocks, *capacity->shared_units_per_block));
+        demand.shared_capacity = &*snapshots[rank]->shared_pool;
+      }
+
+      const size_t partition_index = static_cast<size_t>(
+          std::distance(snapshots[rank]->partitions.begin(), capacity));
+      PartitionDemand& partition = demand.partitions[partition_index];
+      partition.required_blocks =
+          saturated_add(partition.required_blocks, required_blocks);
+      partition.held_blocks = saturated_add(partition.held_blocks, held_blocks);
+      partition.capacity = &*capacity;
+    }
+  }
+
+  const bool protect_decode =
+      check == CacheCapacityCheck::PRESERVE_DECODE_HEADROOM;
+  for (const RankDemand& demand : rank_demands) {
+    if (demand.shared_capacity != nullptr) {
+      const size_t used = demand.shared_capacity->used_units;
+      const size_t other_used =
+          used > demand.held_shared_units ? used - demand.held_shared_units : 0;
+      const size_t reserved_units =
+          protect_decode ? saturated_add(used, other_used / 10) : used;
+      if (saturated_add(demand.required_shared_units, reserved_units) >
+          demand.shared_capacity->total_units) {
+        return CacheCapacityStatus::WAIT_FOR_CAPACITY;
+      }
+    }
+    for (const PartitionDemand& partition : demand.partitions) {
+      if (partition.capacity == nullptr) {
+        continue;
+      }
+      const size_t used = partition.capacity->blocks.used_blocks;
+      const size_t other_used =
+          used > partition.held_blocks ? used - partition.held_blocks : 0;
+      const size_t reserved_blocks =
+          protect_decode ? saturated_add(used, other_used / 10) : used;
+      if (saturated_add(partition.required_blocks, reserved_blocks) >
+          partition.capacity->blocks.admission_blocks) {
+        return CacheCapacityStatus::WAIT_FOR_CAPACITY;
+      }
+    }
+  }
+  return CacheCapacityStatus::CAN_ATTEMPT;
 }
 
 bool BlockManagerPool::try_allocate(Sequence* sequence) {
