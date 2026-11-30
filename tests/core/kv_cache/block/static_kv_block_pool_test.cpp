@@ -21,6 +21,7 @@ limitations under the License.
 #include <cstdint>
 #include <vector>
 
+#include "core/kv_cache/block/shared_slab_allocator.h"
 #include "core/kv_cache/layout/static_kv_layout.h"
 
 namespace xllm {
@@ -29,7 +30,7 @@ class StaticKVBlockPoolTestPeer final {
  public:
   static size_t num_request_placements(const StaticKVBlockPool& pool) {
     std::lock_guard<std::mutex> lock(pool.mutex_);
-    return pool.request_placements_.size();
+    return pool.slab_allocator_->request_placements_.size();
   }
 };
 
@@ -62,6 +63,42 @@ size_t full_block_slab(const StaticKVBlockPool& pool,
   std::vector<int32_t> rows;
   pool.append_full_block_rows(block_id, &rows);
   return rows.front() * layout.full_row_bytes() / layout.slice_bytes();
+}
+
+TEST(StaticKVBlockPoolTest,
+     LogicalExhaustionPreservesSharedOccupancyAndOtherBlockTypes) {
+  const StaticKVLayout layout(make_spec());
+  StaticKVBlockPool pool(/*logical_capacity=*/3, layout);
+  const int32_t request = 1;
+  const auto full = pool.allocate(/*num_blocks=*/2, BlockType::KV, &request);
+  ASSERT_EQ(full.size(), 2u);
+  std::vector<int32_t> original_rows;
+  std::vector<uint64_t> original_epochs;
+  pool.append_full_block_rows(full[0], &original_rows, &original_epochs);
+  pool.mark_inactive(full[0], BlockType::KV);
+  const size_t free_bytes = pool.num_free_slots();
+  const size_t active_bytes = pool.num_used_slots();
+  const size_t linear_capacity = pool.num_free_blocks(BlockType::LINEAR);
+  EXPECT_EQ(pool.num_free_blocks(BlockType::KV), 0u);
+  EXPECT_TRUE(pool.allocate(/*num_blocks=*/1, BlockType::KV, &request).empty());
+  EXPECT_EQ(pool.num_free_slots(), free_bytes);
+  EXPECT_EQ(pool.num_used_slots(), active_bytes);
+  EXPECT_EQ(pool.num_free_blocks(BlockType::LINEAR), linear_capacity);
+  const auto linear =
+      pool.allocate(/*num_blocks=*/1, BlockType::LINEAR, &request);
+  ASSERT_EQ(linear.size(), 1u);
+  pool.release(full[1], BlockType::KV);
+  pool.release(linear[0], BlockType::LINEAR);
+  EXPECT_EQ(StaticKVBlockPoolTestPeer::num_request_placements(pool), 1u);
+  std::vector<int32_t> cached_rows;
+  std::vector<uint64_t> cached_epochs;
+  pool.append_full_block_rows(full[0], &cached_rows, &cached_epochs);
+  EXPECT_EQ(cached_rows, original_rows);
+  EXPECT_EQ(cached_epochs, original_epochs);
+  EXPECT_EQ(pool.num_used_slots(), 0u);
+  pool.release(full[0], BlockType::KV);
+  EXPECT_EQ(StaticKVBlockPoolTestPeer::num_request_placements(pool), 0u);
+  EXPECT_EQ(pool.num_free_slots(), pool.num_total_slots());
 }
 
 TEST(StaticKVBlockPoolTest,

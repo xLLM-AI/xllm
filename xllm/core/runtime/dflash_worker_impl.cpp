@@ -228,8 +228,8 @@ bool DFlashWorkerImpl::init_model(const std::string& model_weights_path,
                             algorithm, draft_args.model_type())
                             .value(),
          .causal = false},
-        .block_size = draft_options.block_size(),
-        .mask_token_id = mask_token_id};
+        draft_options.block_size(),
+        mask_token_id};
     draft_needs_dummy_tokens_ =
         SpeculativeConfig::is_dspark_algorithm(algorithm) &&
         decode_options_.per_request &&
