@@ -490,8 +490,8 @@ void WorkerImpl::allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
       .window_size(std::max(args.sliding_window(), /*b=*/1))
       .compress_ratios(args.compress_ratios())
       .kv_source_layer_ids(args.kv_source_layer_ids());
-  if (args.model_type() == "deepseek_v41" &&
-      KVCacheConfig::get_instance().enable_swa_bounded_replay()) {
+  if (KVCacheConfig::get_instance().uses_swa_bounded_replay(
+          args.model_type())) {
     const auto& sources = args.kv_source_layer_ids();
     CHECK(!sources.empty());
     create_options.decoder_swa_start_layer(

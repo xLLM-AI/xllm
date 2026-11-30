@@ -118,10 +118,10 @@ ForwardInputBuilder::ForwardInputBuilder(
       thread_pool_(thread_pool),
       batch_id_(data.batch_id),
       shared_kv_mapping_tracker_(mapping_tracker) {
-  build_swa_prefix_replay_ =
-      options_.build_execution_batch && args_ != nullptr &&
-      args_->model_type() == "deepseek_v41" && !data.forward_type.is_decode() &&
-      KVCacheConfig::get_instance().enable_swa_bounded_replay();
+  build_swa_replay_ = options_.build_execution_batch && args_ != nullptr &&
+                      !data.forward_type.is_decode() &&
+                      KVCacheConfig::get_instance().uses_swa_bounded_replay(
+                          args_->model_type());
   // Reserve space for better performance
   const size_t reserve_size = 1024;
   size_t token_reserve = 0;
@@ -555,12 +555,14 @@ void ForwardInputBuilder::process_sequences_multithreaded() {
       state_.is_prefilling.insert(state_.is_prefilling.end(),
                                   state.is_prefilling.begin(),
                                   state.is_prefilling.end());
-      auto& replay = state_.swa_prefix_replay;
-      auto& shard = state.swa_prefix_replay;
-      replay.starts.insert(
-          replay.starts.end(), shard.starts.begin(), shard.starts.end());
-      replay.ends.insert(
-          replay.ends.end(), shard.ends.begin(), shard.ends.end());
+      auto& replay = state_.swa_replay;
+      auto& shard = state.swa_replay;
+      replay.encoder_starts.insert(replay.encoder_starts.end(),
+                                   shard.encoder_starts.begin(),
+                                   shard.encoder_starts.end());
+      replay.encoder_ends.insert(replay.encoder_ends.end(),
+                                 shard.encoder_ends.begin(),
+                                 shard.encoder_ends.end());
       replay.engram_history.insert(replay.engram_history.end(),
                                    shard.engram_history.begin(),
                                    shard.engram_history.end());
@@ -700,20 +702,20 @@ void ForwardInputBuilder::process_single_sequence(int32_t seq_index,
   }
   state.seq_lens.emplace_back(seq_len);
   state.q_seq_lens.emplace_back(padded_q_seq_len);
-  if (build_swa_prefix_replay_) {
+  if (build_swa_replay_) {
     const KVCacheState& kv = sequence->kv_state();
     const auto start = kv.swa_replay_start();
     const bool replay =
         start.has_value() && n_kv_cache_tokens < kv.shared_tokens_num();
-    auto& input = state.swa_prefix_replay;
+    auto& input = state.swa_replay;
     const uint32_t window = static_cast<uint32_t>(args_->window_size());
     input.decoder_starts.push_back(
         sequence->is_prefill_stage()
             ? static_cast<int32_t>(n_tokens - std::min(n_tokens, window))
             : -1);
-    input.starts.push_back(replay ? static_cast<int32_t>(*start) : -1);
-    input.ends.push_back(replay ? static_cast<int32_t>(kv.shared_tokens_num())
-                                : 0);
+    input.encoder_starts.push_back(replay ? static_cast<int32_t>(*start) : -1);
+    input.encoder_ends.push_back(
+        replay ? static_cast<int32_t>(kv.shared_tokens_num()) : 0);
     if (!args_->engram_layer_ids().empty()) {
       const int32_t width = args_->engram_max_ngram_size() - 1;
       for (int32_t shift = width; shift > 0; --shift) {
@@ -1133,15 +1135,15 @@ Input ForwardInputBuilder::build_forward_input() {
     CHECK_EQ(execution_batch.num_computed_tokens.size(),
              static_cast<size_t>(num_reqs));
     execution_batch.is_prefilling = std::move(state_.is_prefilling);
-    auto& replay = state_.swa_prefix_replay;
-    if (std::none_of(replay.starts.begin(),
-                     replay.starts.end(),
+    auto& replay = state_.swa_replay;
+    if (std::none_of(replay.encoder_starts.begin(),
+                     replay.encoder_starts.end(),
                      [](int32_t start) { return start >= 0; })) {
-      replay.starts.clear();
-      replay.ends.clear();
+      replay.encoder_starts.clear();
+      replay.encoder_ends.clear();
       replay.engram_history.clear();
     }
-    execution_batch.swa_prefix_replay = std::move(replay);
+    execution_batch.swa_replay = std::move(replay);
     CHECK_EQ(execution_batch.is_prefilling.size(),
              static_cast<size_t>(num_reqs));
   }

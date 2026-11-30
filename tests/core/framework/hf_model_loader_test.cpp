@@ -590,6 +590,7 @@ TEST(HFModelLoaderTest, DeepseekV41ModelArgsFromConfig) {
       "model_type": "deepseek_v41",
       "text_config": {
         "num_hidden_layers": 6,
+        "num_nextn_predict_layers": 2,
         "sliding_window": 128,
         "compress_ratios": [0, 0, 2, 2, 1, 1, 0, 0],
         "kv_source_layer_ids": [4, 2, 4]
@@ -603,6 +604,8 @@ TEST(HFModelLoaderTest, DeepseekV41ModelArgsFromConfig) {
   EXPECT_EQ(args.compress_ratios(),
             std::vector<int32_t>({0, 0, 2, 2, 1, 1, 0, 0}));
   EXPECT_EQ(args.kv_source_layer_ids(), std::vector<int32_t>({2, 4}));
+  EXPECT_EQ(args.n_layers(), 6);
+  EXPECT_EQ(args.num_nextn_predict_layers(), 2);
 }
 
 TEST(HFModelLoaderDeathTest, DeepseekV41RejectsMismatchedSwaWindow) {

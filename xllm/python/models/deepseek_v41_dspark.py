@@ -41,20 +41,18 @@ from xllm.python.models.dspark import DSparkForCausalLMBase
 
 @dataclass
 class DeepseekV41DSparkConfig(DeepseekV41Config):
-    dspark_num_layers: int = 3
     markov_rank: int = 256
 
     @classmethod
     def from_dict(cls, config: dict[str, Any]) -> DeepseekV41DSparkConfig:
         cfg = super().from_dict(config)
-        count = int(config.get("dspark_num_layers", config.get("num_nextn_predict_layers", 3)))
+        count = int(config.get("num_nextn_predict_layers", config.get("dspark_num_layers", 3)))
         if count <= 0:
             raise ValueError("DeepSeek-V4.1 DSpark requires at least one draft layer")
         return replace(
             cfg,
             model_type="deepseek_v41_dspark",
             n_layers=count,
-            dspark_num_layers=count,
             markov_rank=int(config.get("markov_rank", config.get("dspark_markov_rank", 256))),
             compress_ratios=[0] * count,
             kv_source_layer_ids=[],
@@ -73,7 +71,7 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
     ) -> None:
         super().__init__(cfg, dtype, device, V41_QUANT_ASCEND, config)
         self.main_proj = nn.Linear(
-            cfg.hidden_size * cfg.dspark_num_layers, cfg.hidden_size, bias=False, dtype=dtype, device=device
+            cfg.hidden_size * cfg.n_layers, cfg.hidden_size, bias=False, dtype=dtype, device=device
         )
         self.main_norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype, device)
         self.register_buffer("_context_wkv_weight", None, persistent=False)

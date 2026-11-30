@@ -371,8 +371,8 @@ py::dict PyCausalLM::build_config_dict(const ModelContext& context) const {
   d["requires_kpool_tail_cache"] =
       uses_compressed_kpool_tail_cache(model_args_);
   d["enable_swa_bounded_replay"] =
-      model_args_.model_type() == "deepseek_v41" &&
-      KVCacheConfig::get_instance().enable_swa_bounded_replay();
+      KVCacheConfig::get_instance().uses_swa_bounded_replay(
+          model_args_.model_type());
   // cp_size is a reflected ParallelArgs PROPERTY (already in d), but cp_rank is
   // a derived member function, so pass it explicitly for the Python executor.
   d["cp_rank"] = cp_rank_;

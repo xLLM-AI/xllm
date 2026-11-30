@@ -288,13 +288,14 @@ class BlockTransferInfo final {
   }
 };
 
-struct SwaPrefixReplayInput {
-  // Per request: -1 marks a row with regular attention history.
-  std::vector<int32_t> starts;
-  std::vector<int32_t> ends;
+struct SwaReplayInput {
+  // Per-request [start, end) in the shared prefix to rebuild encoder SWA.
+  // A start of -1 means the request uses its regular attention history.
+  std::vector<int32_t> encoder_starts;
+  std::vector<int32_t> encoder_ends;
   // Right-aligned tokens immediately before each query, with -1 padding.
   std::vector<int32_t> engram_history;
-  // Position of the first decoder query in each prefill request.
+  // First position in each prompt's decoder tail, including cold prefill.
   // A negative entry denotes a decode request in a mixed batch.
   std::vector<int32_t> decoder_starts;
 };
@@ -306,7 +307,7 @@ struct ExecutionBatchMetadata {
   std::vector<int32_t> num_computed_tokens;
   std::vector<int32_t> query_start_loc;
   std::vector<uint8_t> is_prefilling;
-  SwaPrefixReplayInput swa_prefix_replay;
+  SwaReplayInput swa_replay;
 };
 
 inline void fill_request_layout(

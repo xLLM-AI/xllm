@@ -34,13 +34,16 @@ limitations under the License.
 namespace xllm {
 namespace {
 
+// Compute the decoder tail sizes from the scheduled batch before forward.
+// All DP ranks can then skip the decoder together or join its MoE collectives
+// without gathering row counts from the device.
 template <typename Input>
 std::vector<int32_t> decoder_replay_dp_token_counts(
     const std::vector<Input>& inputs,
     const std::vector<int32_t>& dp_token_counts) {
   if (inputs.size() == 1 ||
       std::none_of(inputs.begin(), inputs.end(), [](const Input& input) {
-        return !input.input_params.meta.execution_batch.swa_prefix_replay
+        return !input.input_params.meta.execution_batch.swa_replay
                     .decoder_starts.empty();
       })) {
     return {};
@@ -49,7 +52,7 @@ std::vector<int32_t> decoder_replay_dp_token_counts(
   std::vector<int32_t> counts = dp_token_counts;
   for (size_t rank = 0; rank < inputs.size(); ++rank) {
     const auto& batch = inputs[rank].input_params.meta.execution_batch;
-    const auto& starts = batch.swa_prefix_replay.decoder_starts;
+    const auto& starts = batch.swa_replay.decoder_starts;
     if (starts.empty()) {
       // Decode-only ranks retain all their query rows. Idle ranks retain none.
       continue;

@@ -224,11 +224,13 @@ def test_dspark_swa_context_graph_preserves_padding_and_matches_eager(
         {
             **_DSV41_FORWARD_CONFIG,
             "model_path": str(tmp_path),
-            "dspark_num_layers": 2,
+            "num_nextn_predict_layers": 2,
             "device": str(device),
             "dtype": "bfloat16",
         }
     )
+    assert len(model.model.layers) == 2
+    assert model.model.main_proj.in_features == 2 * model.cfg.hidden_size
     model.model.pack_context_wkv()
     shape = (1, 128, model.cfg.head_dim)
     caches = [

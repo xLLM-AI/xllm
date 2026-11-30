@@ -18,6 +18,7 @@ limitations under the License.
 #include <cstdint>
 #include <nlohmann/json_fwd.hpp>
 #include <string>
+#include <string_view>
 #include <utility>
 
 #include "core/common/macros.h"
@@ -41,6 +42,10 @@ class KVCacheConfig final {
   void append_config_json(nlohmann::ordered_json& config_json) const;
   void initialize();
   void validate();
+
+  bool uses_swa_bounded_replay(std::string_view model_type) const {
+    return enable_swa_bounded_replay() && model_type == "deepseek_v41";
+  }
 
   [[nodiscard]] static const OptionCategory& option_category() {
     static const OptionCategory kOptionCategory = {

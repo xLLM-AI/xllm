@@ -281,7 +281,7 @@ PyAttentionMetadataView::PyAttentionMetadataView(
   shared_full_slot_mapping_ = params.attention.device.shared_full_slot_mapping;
   shared_full_read_padding_page_ =
       params.attention.host.shared_full_read_padding_page;
-  swa_prefix_replay_ = params.meta.execution_batch.swa_prefix_replay;
+  swa_replay_ = params.meta.execution_batch.swa_replay;
   linear_state_indices_ = params.embedding.linear_state_indices;
   num_accepted_tokens_ = params.num_accepted_tokens;
   num_accepted_tokens_host_values_ = params.num_accepted_tokens_host;
@@ -593,14 +593,14 @@ PyAttentionMetadataView::num_accepted_tokens_host_values() const {
 }
 
 pybind11::tuple PyAttentionMetadataView::swa_prefix_replay() const {
-  return pybind11::make_tuple(swa_prefix_replay_.starts,
-                              swa_prefix_replay_.ends,
-                              swa_prefix_replay_.engram_history);
+  return pybind11::make_tuple(swa_replay_.encoder_starts,
+                              swa_replay_.encoder_ends,
+                              swa_replay_.engram_history);
 }
 
 const std::vector<int32_t>& PyAttentionMetadataView::decoder_replay_starts()
     const {
-  return swa_prefix_replay_.decoder_starts;
+  return swa_replay_.decoder_starts;
 }
 
 const std::vector<int32_t>&

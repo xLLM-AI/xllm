@@ -285,7 +285,7 @@ std::optional<bool> PyExecutorImpl::write_context_kv(
   torch::Tensor context_positions = positions;
   torch::Tensor context_slots = slots;
   const auto& replay_starts =
-      params.meta.execution_batch.swa_prefix_replay.decoder_starts;
+      params.meta.execution_batch.swa_replay.decoder_starts;
   if (args_.model_type() == kDeepseekV41DSparkModelType &&
       !replay_starts.empty() && !params.meta.batch_forward_type.is_decode()) {
     const auto& query_lengths = params.attention.host.q_seq_lens;

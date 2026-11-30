@@ -383,8 +383,8 @@ bool LLMEngine::allocate_kv_cache(
     options.linear_state_num_slots(
         static_cast<int32_t>(kv_cache_cap.num_linear_state_blocks()));
   }
-  if (args_.model_type() == "deepseek_v41" && !options_.is_draft_engine() &&
-      kv_cache_config.enable_swa_bounded_replay()) {
+  if (!options_.is_draft_engine() &&
+      kv_cache_config.uses_swa_bounded_replay(args_.model_type())) {
     CHECK(ModelConfig::is_python_model_impl(
         ModelConfig::get_instance().model_impl()))
         << "DeepSeek-V4.1 SWA bounded replay requires the Python model.";

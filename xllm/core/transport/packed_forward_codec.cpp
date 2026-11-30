@@ -2279,9 +2279,9 @@ inline void deserialize_forward_input_payload(
   read_vector(context, input_params.meta.execution_batch.num_computed_tokens);
   read_vector(context, input_params.meta.execution_batch.query_start_loc);
   read_vector(context, input_params.meta.execution_batch.is_prefilling);
-  auto& swa_replay = input_params.meta.execution_batch.swa_prefix_replay;
-  read_vector(context, swa_replay.starts);
-  read_vector(context, swa_replay.ends);
+  auto& swa_replay = input_params.meta.execution_batch.swa_replay;
+  read_vector(context, swa_replay.encoder_starts);
+  read_vector(context, swa_replay.encoder_ends);
   read_vector(context, swa_replay.engram_history);
   read_vector(context, swa_replay.decoder_starts);
   read_tensor_and_vector(context,
@@ -2639,9 +2639,9 @@ inline void serialize_forward_input_sections(
                input_params.meta.execution_batch.query_start_loc);
   write_vector(context.descriptor,
                input_params.meta.execution_batch.is_prefilling);
-  const auto& swa_replay = input_params.meta.execution_batch.swa_prefix_replay;
-  write_vector(context.descriptor, swa_replay.starts);
-  write_vector(context.descriptor, swa_replay.ends);
+  const auto& swa_replay = input_params.meta.execution_batch.swa_replay;
+  write_vector(context.descriptor, swa_replay.encoder_starts);
+  write_vector(context.descriptor, swa_replay.encoder_ends);
   write_vector(context.descriptor, swa_replay.engram_history);
   write_vector(context.descriptor, swa_replay.decoder_starts);
 

@@ -241,7 +241,8 @@ inline bool load_deepseek_v41_model_args(const JsonReader& json,
   LOAD_ARG_OR(image_token_id, "image_token_id", -1);
 
   LOAD_ARG_OR(markov_rank, "text_config.dspark_markov_rank", 0);
-  LOAD_ARG_OR(dspark_num_layers, "text_config.num_nextn_predict_layers", 0);
+  LOAD_ARG_OR(
+      num_nextn_predict_layers, "text_config.num_nextn_predict_layers", 0);
 
   process_deepseek_v41_args(args);
   validate_deepseek_v41_args(*args);

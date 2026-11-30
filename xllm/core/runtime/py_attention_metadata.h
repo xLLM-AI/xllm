@@ -159,7 +159,7 @@ class PyAttentionMetadataView final {
   std::vector<int32_t> dp_global_sequence_nums_;
   std::vector<int32_t> dp_global_kv_max_seq_lens_;
   std::vector<int32_t> dp_is_decode_;
-  SwaPrefixReplayInput swa_prefix_replay_;
+  SwaReplayInput swa_replay_;
   std::shared_ptr<void> prepared_attention_holder_;
   std::shared_ptr<void> dsa_metadata_holder_;
   torch::Tensor dsa_positions_;
