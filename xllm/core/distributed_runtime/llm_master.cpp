@@ -181,6 +181,7 @@ LLMMaster::LLMMaster(const Options& options)
       .enable_service_routing(options_.enable_service_routing())
       .server_idx(options_.server_idx())
       .enable_graph(options_.enable_graph())
+      .enable_fia_decode(ExecutionConfig::get_instance().enable_fia_decode())
       .enable_graph_vmm_pool(
           ExecutionConfig::get_instance().enable_graph_vmm_pool())
       .enable_graph_mm_encoder(
@@ -280,7 +281,7 @@ LLMMaster::LLMMaster(const Options& options)
       .model_impl(engine_options.model_impl())
       .enable_graph(options_.enable_graph())
       .disable_graph_warmup(options_.disable_graph_warmup())
-      .enable_fia_decode(ExecutionConfig::get_instance().enable_fia_decode())
+      .enable_fia_decode(engine_options.enable_fia_decode())
       .enable_prefix_cache(options_.enable_prefix_cache())
       .enable_in_batch_prefix_cache(
           KVCacheConfig::get_instance().enable_in_batch_prefix_cache())

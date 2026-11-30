@@ -170,24 +170,26 @@ TEST(Qwen35FiaRoutingTest, UsesExactModelTypeWhitelist) {
   }
 }
 
-TEST(Qwen35FiaRoutingTest, RequiresExplicitEnableFlag) {
+TEST(Qwen35FiaRoutingTest, UsesExplicitOptionDespiteConflictingGlobalConfig) {
   ExecutionConfig& execution_config = ExecutionConfig::get_instance();
   const bool original_enable_fia_decode = execution_config.enable_fia_decode();
-
-  execution_config.enable_fia_decode(false);
-  EXPECT_FALSE(layer::should_enable_qwen3_5_fia_decode("qwen3_5_text"));
-  EXPECT_FALSE(layer::should_enable_qwen3_5_fia_decode("qwen3_5_moe_text"));
-  EXPECT_FALSE(layer::should_enable_qwen3_5_fia_decode("qwen3_5_mtp"));
-  EXPECT_FALSE(layer::should_enable_qwen3_5_fia_decode("qwen3_5_moe_mtp"));
-
-  execution_config.enable_fia_decode(true);
-  EXPECT_TRUE(layer::should_enable_qwen3_5_fia_decode("qwen3_5_text"));
-  EXPECT_TRUE(layer::should_enable_qwen3_5_fia_decode("qwen3_5_moe_text"));
-  EXPECT_TRUE(layer::should_enable_qwen3_5_fia_decode("qwen3_5_mtp"));
-  EXPECT_TRUE(layer::should_enable_qwen3_5_fia_decode("qwen3_5_moe_mtp"));
-  EXPECT_FALSE(layer::should_enable_qwen3_5_fia_decode("qwen3_next"));
-
-  execution_config.enable_fia_decode(original_enable_fia_decode);
+  ScopeGuard restore_config([&]() {
+    execution_config.enable_fia_decode(original_enable_fia_decode);
+  });
+  for (const bool enabled : {false, true}) {
+    SCOPED_TRACE(enabled);
+    execution_config.enable_fia_decode(!enabled);
+    for (const std::string model_type : {"qwen3_5_text",
+                                         "qwen3_5_moe_text",
+                                         "qwen3_5_mtp",
+                                         "qwen3_5_moe_mtp"}) {
+      EXPECT_EQ(layer::should_enable_qwen3_5_fia_decode(model_type, enabled),
+                enabled)
+          << model_type;
+    }
+    EXPECT_FALSE(
+        layer::should_enable_qwen3_5_fia_decode("qwen3_next", enabled));
+  }
 }
 
 namespace {

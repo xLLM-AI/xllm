@@ -48,6 +48,7 @@ limitations under the License.
 #include "core/runtime/acl_graph_executor_impl.h"
 #include "core/runtime/base_executor_impl.h"
 #include "core/runtime/options.h"
+#include "core/util/scope_guard.h"
 #include "tests/npu_test_environment.h"
 
 #if defined(__GNUC__)
@@ -1076,108 +1077,124 @@ TEST_F(AclGraphTaskUpdateTest, CaptureReplayVsEagerSpecVerifyBranch) {
       << "Spec-verify branch: eager vs graph mismatch";
 }
 
-TEST_F(AclGraphTaskUpdateTest, StaticMtpPrepareReplaysFiaSpecVerifyWidths) {
+TEST_F(AclGraphTaskUpdateTest, SpecVerifyPrepareUsesInstanceFiaOption) {
   options_.enable_graph_mode_decode_no_padding(true);
+  ModelArgs graph_args = model_args_;
+  graph_args.model_type("qwen3_5_text");
 
-  for (const int32_t spec_width : std::vector<int32_t>{4, 5, 6}) {
-    SCOPED_TRACE("spec_width=" + std::to_string(spec_width));
-    reset_sequences();
-    auto fia_model =
-        std::make_unique<HybridConv1dMockLM>(model_args_, *device_);
-    auto batch = create_decode_batch(/*batch_size=*/1);
-    ASSERT_FALSE(batch->empty());
+  auto& execution_config = ExecutionConfig::get_instance();
+  const bool original_enable_fia_decode = execution_config.enable_fia_decode();
+  ScopeGuard restore_config([&]() {
+    execution_config.enable_fia_decode(original_enable_fia_decode);
+  });
+  for (const bool enable_fia_decode : {false, true}) {
+    SCOPED_TRACE(enable_fia_decode);
+    options_.enable_fia_decode(enable_fia_decode);
+    execution_config.enable_fia_decode(!enable_fia_decode);
+    for (const int32_t spec_width : std::vector<int32_t>{4, 5, 6}) {
+      SCOPED_TRACE("spec_width=" + std::to_string(spec_width));
+      reset_sequences();
+      auto fia_model =
+          std::make_unique<HybridConv1dMockLM>(graph_args, *device_);
+      auto batch = create_decode_batch(/*batch_size=*/1);
+      ASSERT_FALSE(batch->empty());
 
-    auto forward_input = batch->prepare_forward_input(model_args_, nullptr);
-    forward_input = forward_input.to(*device_, kDtype);
-    setup_spec_verify_input(forward_input, /*num_sequences=*/1, spec_width);
-    forward_input.input_params.graph.input_tokens_override =
-        forward_input.token_ids;
-    forward_input.input_params.graph.spec_verify_source_addresses_stable = true;
-    forward_input.input_params.meta.is_graph_warmup = true;
-
-    auto kv_graph = create_hybrid_kv_caches();
-    auto graph_exec = std::make_unique<npu::AclGraphExecutorImpl>(
-        fia_model.get(), model_args_, *device_, options_);
-    graph_exec->run(forward_input.token_ids,
-                    forward_input.positions,
-                    kv_graph,
-                    ModelParamsView(forward_input.input_params));
-    ASSERT_TRUE(fia_model->saw_causal_conv_and_fia_graph_tasks());
-    const torch::Tensor& captured_block_tables =
-        fia_model->captured_spec_verify_block_tables();
-    ASSERT_TRUE(captured_block_tables.defined());
-    ASSERT_TRUE(captured_block_tables.is_contiguous());
-    EXPECT_EQ(captured_block_tables.sizes(),
-              forward_input.input_params.graph.expanded_block_tables.sizes());
-    const void* captured_block_table_storage = captured_block_tables.data_ptr();
-
-    forward_input.input_params.meta.is_graph_warmup = false;
-    const auto& expanded_kv_seq_lens =
-        forward_input.input_params.graph.expanded_kv_seq_lens_vec;
-    ASSERT_EQ(expanded_kv_seq_lens.size(), static_cast<size_t>(spec_width));
-    const SpecVerifyGraphTaskSignal signal{
-        .linear_state_id =
-            forward_input.input_params.embedding.linear_state_ids.front(),
-        .num_accepted_tokens =
-            forward_input.input_params.num_accepted_tokens_host.front(),
-        .spec_width = spec_width,
-        .block_table_width =
-            forward_input.input_params.attention.device.block_tables.size(1),
-        .base_kv_seq_len = expanded_kv_seq_lens.front(),
-        .max_kv_seq_len = expanded_kv_seq_lens.back(),
-    };
-
-    Stream signal_stream(*device_);
-    if (spec_width == 5) {
-      SpecVerifyGraphTaskSignal mismatched_signal = signal;
-      ++mismatched_signal.num_accepted_tokens;
-      EXPECT_FALSE(graph_exec->prepare_static_mtp_graph_tasks(mismatched_signal,
-                                                              signal_stream));
-
-      mismatched_signal = signal;
-      ++mismatched_signal.max_kv_seq_len;
-      EXPECT_FALSE(graph_exec->prepare_static_mtp_graph_tasks(mismatched_signal,
-                                                              signal_stream));
-    }
-
-    for (int32_t replay_index = 0; replay_index < 2; ++replay_index) {
-      SCOPED_TRACE("replay_index=" + std::to_string(replay_index));
-      if (replay_index > 0) {
-        forward_input.token_ids.add_(1);
-      }
-      auto kv_eager = clone_kv_caches(kv_graph);
-      ASSERT_TRUE(
-          graph_exec->prepare_static_mtp_graph_tasks(signal, signal_stream));
-      forward_input.input_params.graph.spec_verify_static_graph_tasks_prepared =
+      auto forward_input = batch->prepare_forward_input(model_args_, nullptr);
+      forward_input = forward_input.to(*device_, kDtype);
+      setup_spec_verify_input(forward_input, /*num_sequences=*/1, spec_width);
+      forward_input.input_params.graph.input_tokens_override =
+          forward_input.token_ids;
+      forward_input.input_params.graph.spec_verify_source_addresses_stable =
           true;
-      auto graph_out =
-          graph_exec->run(forward_input.token_ids,
-                          forward_input.positions,
-                          kv_graph,
-                          ModelParamsView(forward_input.input_params));
-      auto eager_out =
-          fia_model->forward(forward_input.token_ids,
-                             forward_input.positions,
-                             kv_eager,
-                             ModelParamsView(forward_input.input_params));
+      forward_input.input_params.meta.is_graph_warmup = true;
 
-      EXPECT_TRUE(captured_block_tables.is_contiguous());
-      EXPECT_EQ(captured_block_tables.data_ptr(), captured_block_table_storage);
-      EXPECT_TRUE(
-          torch::equal(captured_block_tables,
-                       forward_input.input_params.graph.expanded_block_tables));
-      EXPECT_EQ(eager_out.hidden_states.sizes(),
-                graph_out.hidden_states.sizes());
-      EXPECT_TRUE(torch::allclose(eager_out.hidden_states.to(torch::kFloat32),
-                                  graph_out.hidden_states.to(torch::kFloat32),
-                                  /*rtol=*/1e-2,
-                                  /*atol=*/1e-2))
-          << "Static MTP FIA prepare must match eager replay, max_abs_diff="
-          << (eager_out.hidden_states.to(torch::kFloat32) -
-              graph_out.hidden_states.to(torch::kFloat32))
-                 .abs()
-                 .max()
-                 .item<float>();
+      auto kv_graph = create_hybrid_kv_caches();
+      auto graph_exec = std::make_unique<npu::AclGraphExecutorImpl>(
+          fia_model.get(), graph_args, *device_, options_);
+      graph_exec->run(forward_input.token_ids,
+                      forward_input.positions,
+                      kv_graph,
+                      ModelParamsView(forward_input.input_params));
+      ASSERT_TRUE(fia_model->saw_causal_conv_and_fia_graph_tasks());
+      const torch::Tensor& captured_block_tables =
+          fia_model->captured_spec_verify_block_tables();
+      ASSERT_TRUE(captured_block_tables.defined());
+      ASSERT_TRUE(captured_block_tables.is_contiguous());
+      EXPECT_EQ(captured_block_tables.sizes(),
+                forward_input.input_params.graph.expanded_block_tables.sizes());
+      const void* captured_block_table_storage =
+          captured_block_tables.data_ptr();
+
+      forward_input.input_params.meta.is_graph_warmup = false;
+      const auto& expanded_kv_seq_lens =
+          forward_input.input_params.graph.expanded_kv_seq_lens_vec;
+      ASSERT_EQ(expanded_kv_seq_lens.size(), static_cast<size_t>(spec_width));
+      const SpecVerifyGraphTaskSignal signal{
+          .linear_state_id =
+              forward_input.input_params.embedding.linear_state_ids.front(),
+          .num_accepted_tokens =
+              forward_input.input_params.num_accepted_tokens_host.front(),
+          .spec_width = spec_width,
+          .block_table_width =
+              forward_input.input_params.attention.device.block_tables.size(1),
+          .base_kv_seq_len = expanded_kv_seq_lens.front(),
+          .max_kv_seq_len = expanded_kv_seq_lens.back(),
+      };
+
+      Stream signal_stream(*device_);
+      if (spec_width == 5) {
+        SpecVerifyGraphTaskSignal mismatched_signal = signal;
+        ++mismatched_signal.num_accepted_tokens;
+        EXPECT_FALSE(graph_exec->prepare_static_mtp_graph_tasks(
+            mismatched_signal, signal_stream));
+
+        mismatched_signal = signal;
+        ++mismatched_signal.max_kv_seq_len;
+        EXPECT_FALSE(graph_exec->prepare_static_mtp_graph_tasks(
+            mismatched_signal, signal_stream));
+      }
+
+      for (int32_t replay_index = 0; replay_index < 2; ++replay_index) {
+        SCOPED_TRACE("replay_index=" + std::to_string(replay_index));
+        if (replay_index > 0) {
+          forward_input.token_ids.add_(1);
+        }
+        auto kv_eager = clone_kv_caches(kv_graph);
+        const bool prepared =
+            graph_exec->prepare_static_mtp_graph_tasks(signal, signal_stream);
+        EXPECT_EQ(prepared, !enable_fia_decode);
+        forward_input.input_params.graph
+            .spec_verify_static_graph_tasks_prepared = prepared;
+        auto graph_out =
+            graph_exec->run(forward_input.token_ids,
+                            forward_input.positions,
+                            kv_graph,
+                            ModelParamsView(forward_input.input_params));
+        auto eager_out =
+            fia_model->forward(forward_input.token_ids,
+                               forward_input.positions,
+                               kv_eager,
+                               ModelParamsView(forward_input.input_params));
+
+        EXPECT_TRUE(captured_block_tables.is_contiguous());
+        EXPECT_EQ(captured_block_tables.data_ptr(),
+                  captured_block_table_storage);
+        EXPECT_TRUE(torch::equal(
+            captured_block_tables,
+            forward_input.input_params.graph.expanded_block_tables));
+        EXPECT_EQ(eager_out.hidden_states.sizes(),
+                  graph_out.hidden_states.sizes());
+        EXPECT_TRUE(torch::allclose(eager_out.hidden_states.to(torch::kFloat32),
+                                    graph_out.hidden_states.to(torch::kFloat32),
+                                    /*rtol=*/1e-2,
+                                    /*atol=*/1e-2))
+            << "Speculative graph replay must match eager, max_abs_diff="
+            << (eager_out.hidden_states.to(torch::kFloat32) -
+                graph_out.hidden_states.to(torch::kFloat32))
+                   .abs()
+                   .max()
+                   .item<float>();
+      }
     }
   }
 }

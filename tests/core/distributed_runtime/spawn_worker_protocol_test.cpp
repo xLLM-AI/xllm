@@ -533,6 +533,52 @@ TEST(SpawnWorkerProtocolTest, RejectsMalformedOrPartialTopologyPair) {
   EXPECT_FALSE(parse_topology_config(argc, argv.data()).has_value());
 }
 
+TEST(SpawnWorkerProtocolTest, DefaultsFiaDecodeForLegacyLaunchers) {
+  for (int32_t argc = kMinimumArgumentCount;
+       argc <= kEnableFiaDecodeArgumentIndex;
+       ++argc) {
+    std::vector<std::string> arguments(argc, "unused");
+    std::vector<char*> argv = mutable_argv(&arguments);
+    const auto parsed = parse_fia_decode(argc, argv.data());
+    ASSERT_TRUE(parsed.has_value());
+    EXPECT_FALSE(parsed.value());
+  }
+}
+
+TEST(SpawnWorkerProtocolTest, PreservesFiaDecodeWithTrailingArguments) {
+  for (const bool enabled : {false, true}) {
+    for (const int32_t trailing : {0, 1}) {
+      std::vector<std::string> arguments(
+          kEnableFiaDecodeArgumentIndex + 1 + trailing, "unused");
+      arguments[kEnableFiaDecodeArgumentIndex] = enabled ? "1" : "0";
+      std::vector<char*> argv = mutable_argv(&arguments);
+      const auto parsed =
+          parse_fia_decode(static_cast<int32_t>(argv.size()), argv.data());
+      ASSERT_TRUE(parsed.has_value());
+      EXPECT_EQ(parsed.value(), enabled);
+    }
+  }
+}
+
+TEST(SpawnWorkerProtocolTest, RejectsMalformedFiaDecode) {
+  std::vector<std::string> arguments(kEnableFiaDecodeArgumentIndex + 1,
+                                     "unused");
+  for (const char* invalid : {"", "true", "false", "2", "-1", " 1", "1x"}) {
+    arguments[kEnableFiaDecodeArgumentIndex] = invalid;
+    std::vector<char*> argv = mutable_argv(&arguments);
+    EXPECT_FALSE(
+        parse_fia_decode(static_cast<int32_t>(argv.size()), argv.data())
+            .has_value());
+  }
+  std::vector<char*> argv = mutable_argv(&arguments);
+  const int32_t argc = static_cast<int32_t>(argv.size());
+  EXPECT_FALSE(parse_fia_decode(argc, nullptr).has_value());
+  EXPECT_FALSE(
+      parse_fia_decode(kMinimumArgumentCount - 1, argv.data()).has_value());
+  argv[kEnableFiaDecodeArgumentIndex] = nullptr;
+  EXPECT_FALSE(parse_fia_decode(argc, argv.data()).has_value());
+}
+
 TEST(SpawnWorkerProtocolTest, DefaultsGraphVmmPoolForLegacyLaunchers) {
   for (int32_t argc = kMinimumArgumentCount;
        argc <= kEnableGraphVmmPoolArgumentIndex;

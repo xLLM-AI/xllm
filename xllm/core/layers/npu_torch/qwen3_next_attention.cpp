@@ -22,7 +22,6 @@ limitations under the License.
 #include <vector>
 
 #include "common/flash_comm1_context.h"
-#include "core/framework/config/execution_config.h"
 #include "core/platform/platform.h"
 
 namespace xllm {
@@ -34,17 +33,17 @@ bool is_qwen3_5_model_type(const std::string& model_type) {
          model_type == "qwen3_5_mtp" || model_type == "qwen3_5_moe_mtp";
 }
 
-bool should_enable_qwen3_5_fia_decode(const std::string& model_type) {
-  return ExecutionConfig::get_instance().enable_fia_decode() &&
-         is_qwen3_5_model_type(model_type);
+bool should_enable_qwen3_5_fia_decode(const std::string& model_type,
+                                      bool enable_fia_decode) {
+  return enable_fia_decode && is_qwen3_5_model_type(model_type);
 }
 
-Qwen3NextAttentionImpl::Qwen3NextAttentionImpl(
-    const ModelArgs& args,
-    const QuantArgs& quant_args,
-    const ParallelArgs& parallel_args,
-    const torch::TensorOptions& options,
-    int32_t layer_id) {
+Qwen3NextAttentionImpl::Qwen3NextAttentionImpl(const ModelContext& context,
+                                               int32_t layer_id) {
+  const auto& args = context.get_model_args();
+  const auto& quant_args = context.get_quant_args();
+  const auto& parallel_args = context.get_parallel_args();
+  const auto& options = context.get_tensor_options();
   const int64_t tp_size = parallel_args.tp_group_->world_size();
   const int64_t total_num_heads = args.n_heads();
   const int64_t total_num_kv_heads = args.n_kv_heads().value_or(args.n_heads());
@@ -134,7 +133,8 @@ Qwen3NextAttentionImpl::Qwen3NextAttentionImpl(
                 num_kv_heads_,
                 args.sliding_window(),
                 /*enable_fia_decode=*/
-                should_enable_qwen3_5_fia_decode(args.model_type()),
+                should_enable_qwen3_5_fia_decode(args.model_type(),
+                                                 context.enable_fia_decode()),
                 /*dcp_group=*/parallel_args.dcp_group_));
 
   // 7. Fused split_qkv_rmsnorm_mrope kernel setup

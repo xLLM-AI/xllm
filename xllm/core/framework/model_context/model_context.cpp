@@ -27,10 +27,12 @@ ModelContext::ModelContext(const ParallelArgs& input_parallel_args,
                            const torch::TensorOptions& tensor_options,
                            int32_t num_speculative_tokens,
                            bool enable_chunked_prefill,
-                           ModelBatchLimits batch_limits)
+                           ModelBatchLimits batch_limits,
+                           bool enable_fia_decode)
     : model_args_(model_args),
       num_speculative_tokens_(num_speculative_tokens),
       enable_chunked_prefill_(enable_chunked_prefill),
+      enable_fia_decode_(enable_fia_decode),
       batch_limits_(batch_limits),
       quant_args_(quant_args),
       parallel_args_(input_parallel_args),

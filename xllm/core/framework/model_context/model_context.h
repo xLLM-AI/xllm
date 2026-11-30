@@ -64,7 +64,8 @@ class ModelContext {
                const torch::TensorOptions& tensor_options,
                int32_t num_speculative_tokens = 0,
                bool enable_chunked_prefill = true,
-               ModelBatchLimits batch_limits = {});
+               ModelBatchLimits batch_limits = {},
+               bool enable_fia_decode = false);
 
   const ModelArgs& get_model_args() const { return model_args_; }
 
@@ -95,6 +96,8 @@ class ModelContext {
   int32_t num_speculative_tokens() const { return num_speculative_tokens_; }
 
   bool enable_chunked_prefill() const { return enable_chunked_prefill_; }
+
+  bool enable_fia_decode() const { return enable_fia_decode_; }
 
   const ModelBatchLimits& batch_limits() const { return batch_limits_; }
 
@@ -131,6 +134,7 @@ class ModelContext {
   ModelArgs model_args_;
   int32_t num_speculative_tokens_ = 0;
   bool enable_chunked_prefill_ = true;
+  bool enable_fia_decode_ = false;
   ModelBatchLimits batch_limits_;
   QuantArgs quant_args_;
   ParallelArgs parallel_args_;
