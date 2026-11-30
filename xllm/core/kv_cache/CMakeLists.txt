@@ -111,7 +111,8 @@ cc_library(
     kv_cache_memory_interfaces
   HDRS
     storage/vmm_kv_page_allocator.h
-    storage/kv_cache_page_backend.h
+    storage/kv_cache_page_budget.h
+    storage/kv_cache_page_mapper.h
     storage/kv_tensor_allocator.h
     layout/kv_cache_tensor_role.h
     layout/virtual_kv_offsets.h
@@ -122,7 +123,7 @@ cc_library(
     torch
 )
 
-# KV page queues and preallocation policy use an injected mapping backend.
+# KV page queues and preallocation policy use separate capacity and mapping ports.
 cc_library(
   NAME
     vmm_kv_page_allocator_impl

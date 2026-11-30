@@ -15,29 +15,21 @@ limitations under the License.
 
 #pragma once
 
-#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
 
 namespace xllm {
 
-// Provides physical capacity and mappings for KV pages. Reservations also
-// account for other users of the same memory pool. Methods are synchronous;
-// implementations must not call back into the KV page allocator while holding
-// their budget lock. Mapping offsets are bytes within each layer's K/V region.
-class KVCachePageBackend {
+// Executes synchronous KV page mappings for the selected model and DP group.
+// Offsets are bytes within each layer's KV regions. Calls do not change the
+// capacity reservation; the caller reserves physical pages before mapping.
+class KVCachePageMapper {
  public:
-  virtual ~KVCachePageBackend() = default;
+  virtual ~KVCachePageMapper() = default;
 
-  virtual bool try_reserve_pages(const std::string& model_id,
-                                 int32_t dp_rank,
-                                 size_t physical_pages) = 0;
-  virtual void release_pages(const std::string& model_id,
-                             int32_t dp_rank,
-                             size_t physical_pages) = 0;
-  virtual size_t available_pages(const std::string& model_id,
-                                 int32_t dp_rank) const = 0;
+  // Success confirms every target is mapped. Failure confirms any new mappings
+  // were rolled back on every participating worker before returning false.
   virtual bool map_pages(const std::string& model_id,
                          int32_t dp_rank,
                          const std::vector<int64_t>& byte_offsets) = 0;

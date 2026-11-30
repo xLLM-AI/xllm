@@ -99,7 +99,7 @@ DistributedVmmCoordinator::DistributedVmmCoordinator() {
   // These singletons must outlive the coordinator and its RPC shutdown.
   WorkerMemoryResources::get_instance();
   ServerRegistry::get_instance();
-  kv_cache_pages_ = std::make_unique<VmmKVPageAllocatorImpl>(*this);
+  kv_cache_pages_ = std::make_unique<VmmKVPageAllocatorImpl>(*this, *this);
 }
 
 DistributedVmmCoordinator::~DistributedVmmCoordinator() { destroy(); }
@@ -735,7 +735,7 @@ void DistributedVmmCoordinator::init_page_budget(size_t total_pages,
     tp_size_ = worker_count / dp_size;
     page_budget_.reset(total_pages, worker_count);
   }
-  // The KV allocator can enter the backend while holding its own lock.
+  // The KV allocator can enter the page budget while holding its own lock.
   const bool elastic = KVCacheConfig::get_instance().vmm_elastic();
   kv_cache_pages_->init(total_pages,
                         page_size,
