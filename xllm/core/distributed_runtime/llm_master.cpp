@@ -33,8 +33,8 @@ limitations under the License.
 #include "core/distributed_runtime/engine_dispatch.h"
 #include "core/distributed_runtime/kv_transfer_coordinator.h"
 #include "core/distributed_runtime/model_residency_coordinator.h"
+#include "core/distributed_runtime/runtime_options_creator.h"
 #include "core/framework/config/eplb_config.h"
-#include "core/framework/config/execution_config.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/kv_cache_store_config.h"
 #include "core/framework/config/load_config.h"
@@ -128,88 +128,12 @@ LLMMaster::LLMMaster(const Options& options)
       eplb_config.eplb_prepare_timeout_seconds();
   controller_config.policy.eplb_policy_kind = eplb_config.eplb_policy_kind();
 
-  runtime::Options engine_options;
+  runtime::Options engine_options = create_runtime_options(options_, devices_);
   engine_options.eplb_worker_config(EplbWorkerConfig{
       .enabled = controller_config.enabled,
       .redundant_experts_num = controller_config.policy.redundant_experts_num,
       .use_decode_only_load = eplb_config.eplb_use_decode_only_load()});
   engine_options.eplb_controller_config(std::move(controller_config));
-  engine_options.model_path(options_.model_path())
-      .model_id(options_.model_id())
-      .model_impl(ModelConfig::get_instance().model_impl())
-      .extension_impl(options_.extension_impl())
-      .devices(devices_)
-      .backend(options_.backend())
-      .max_memory_utilization(options_.max_memory_utilization())
-      .enable_prefix_cache(options_.enable_prefix_cache())
-      .indexer_cache_dtype(KVCacheConfig::get_instance().indexer_cache_dtype())
-      .task_type(options_.task_type())
-      .npu_kernel_backend(options_.npu_kernel_backend())
-      .master_node_addr(options_.master_node_addr())
-      .nnodes(options_.nnodes())
-      .node_rank(options_.node_rank())
-      .dp_size(options_.dp_size())
-      .ep_size(options_.ep_size())
-      .cp_size(options_.cp_size())
-      .kv_split_size(ParallelConfig::get_instance().kv_split_size())
-      .layerwise_split_size(
-          ParallelConfig::get_instance().layerwise_split_size())
-      .enable_mm_encoder_dp(
-          ParallelConfig::get_instance().enable_mm_encoder_dp())
-      .enable_schedule_overlap(options_.enable_schedule_overlap())
-      .enable_chunked_prefill(options_.enable_chunked_prefill())
-      .enable_dp_fair_token_budget(enable_dp_fair_token_budget)
-      .enable_offline_inference(options_.enable_offline_inference())
-      .disable_log_stats(options_.disable_log_stats())
-      .spawn_worker_path(options_.spawn_worker_path())
-      .enable_shm(options_.enable_shm())
-      .input_shm_size(options_.input_shm_size() * 1024 * 1024)
-      .output_shm_size(options_.output_shm_size() * 1024 * 1024)
-      .is_local(options_.is_local())
-      .block_size(options_.block_size())
-      .max_cache_size(options_.max_cache_size())
-      .max_linear_state_cache_slots(options_.max_linear_state_cache_slots())
-      .enable_mla(options_.enable_mla())
-      .enable_flashcomm1(options_.enable_flashcomm1())
-      .flashcomm1_min_prefill_tokens(options_.flashcomm1_min_prefill_tokens())
-      .enable_mmrs_fusion(options_.enable_mmrs_fusion())
-      .mmrs_comm_mode(options_.mmrs_comm_mode())
-      .instance_role(options_.instance_role())
-      .enable_disagg_pd(options_.enable_disagg_pd())
-      .kv_cache_transfer_mode(options_.kv_cache_transfer_mode())
-      .transfer_listen_port(options_.transfer_listen_port())
-      .enable_service_routing(options_.enable_service_routing())
-      .server_idx(options_.server_idx())
-      .enable_graph(options_.enable_graph())
-      .enable_fia_decode(ExecutionConfig::get_instance().enable_fia_decode())
-      .enable_graph_vmm_pool(
-          ExecutionConfig::get_instance().enable_graph_vmm_pool())
-      .enable_graph_mm_encoder(
-          ExecutionConfig::get_instance().enable_graph_mm_encoder())
-      .mm_encoder_graph_capture_shapes(
-          ExecutionConfig::get_instance().mm_encoder_graph_capture_shapes())
-      .enable_graph_double_buffer(options_.enable_graph_double_buffer())
-      .acl_graph_decode_batch_size_limit(
-          options_.acl_graph_decode_batch_size_limit())
-      .enable_graph_mode_decode_no_padding(
-          options_.enable_graph_mode_decode_no_padding())
-      .enable_prefill_piecewise_graph(options_.enable_prefill_piecewise_graph())
-      .max_tokens_for_graph_mode(options_.max_tokens_for_graph_mode())
-      .max_seqs_per_batch(options_.max_seqs_per_batch())
-      .max_tokens_per_batch(options_.max_tokens_per_batch())
-      .max_tokens_per_chunk_for_prefill(
-          options_.max_tokens_per_chunk_for_prefill())
-      .host_blocks_factor(options_.host_blocks_factor())
-      .enable_kvcache_store(options_.enable_kvcache_store())
-      .store_protocol(options_.store_protocol())
-      .store_rdma_devices(options_.store_rdma_devices())
-      .store_master_server_address(options_.store_master_server_address())
-      .store_metadata_server(options_.store_metadata_server())
-      .store_local_hostname(options_.store_local_hostname())
-      .prefetch_batch_size(options_.prefetch_batch_size())
-      .prefetch_timeout(options_.prefetch_timeout())
-      .layers_wise_copy_batchs(options_.layers_wise_copy_batchs())
-      .kv_cache_dtype(options_.kv_cache_dtype());
 
   if (!use_ssm_engine) {
     llm_engine_ = std::make_unique<LLMEngine>(engine_options);

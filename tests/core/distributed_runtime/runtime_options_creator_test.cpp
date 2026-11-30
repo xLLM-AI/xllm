@@ -1,0 +1,173 @@
+/* Copyright 2026 The xLLM Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#include "core/distributed_runtime/runtime_options_creator.h"
+
+#include <gtest/gtest.h>
+
+#include <string>
+#include <vector>
+
+#include "core/framework/config/execution_config.h"
+#include "core/framework/config/kv_cache_config.h"
+#include "core/framework/config/model_config.h"
+#include "core/framework/config/parallel_config.h"
+#include "core/framework/config/scheduler_config.h"
+
+namespace xllm {
+namespace {
+
+class RuntimeOptionsCreatorTest : public ::testing::TestWithParam<std::string> {
+ protected:
+  void SetUp() override { options_.backend(GetParam()); }
+
+  void TearDown() override {
+    ExecutionConfig::get_instance() = execution_config_;
+    KVCacheConfig::get_instance() = kv_cache_config_;
+    ModelConfig::get_instance() = model_config_;
+    ParallelConfig::get_instance() = parallel_config_;
+    SchedulerConfig::get_instance() = scheduler_config_;
+  }
+
+  Options options_;
+
+ private:
+  const ExecutionConfig execution_config_ = ExecutionConfig::get_instance();
+  const KVCacheConfig kv_cache_config_ = KVCacheConfig::get_instance();
+  const ModelConfig model_config_ = ModelConfig::get_instance();
+  const ParallelConfig parallel_config_ = ParallelConfig::get_instance();
+  const SchedulerConfig scheduler_config_ = SchedulerConfig::get_instance();
+};
+
+TEST_P(RuntimeOptionsCreatorTest,
+       OrdinaryGenerationPreservesRoutingAndTransferEndpoint) {
+  options_.transfer_listen_port(27123).enable_service_routing(true).server_idx(
+      37);
+
+  const runtime::Options actual = create_runtime_options(options_, {});
+
+  EXPECT_EQ(actual.backend(), GetParam());
+  EXPECT_EQ(actual.transfer_listen_port(), 27123);
+  EXPECT_TRUE(actual.enable_service_routing());
+  EXPECT_EQ(actual.server_idx(), 37);
+  EXPECT_FALSE(actual.enable_disagg_pd());
+}
+
+TEST_P(RuntimeOptionsCreatorTest, PreservesDisaggregatedPdIdentity) {
+  options_.model_path("/models/qwen")
+      .model_id("qwen-instance")
+      .enable_disagg_pd(true)
+      .instance_role(InstanceRole::DECODE)
+      .kv_cache_transfer_mode("PUSH")
+      .transfer_listen_port(28123)
+      .enable_service_routing(true)
+      .server_idx(42);
+
+  const runtime::Options actual = create_runtime_options(options_, {});
+
+  EXPECT_EQ(actual.model_path(), "/models/qwen");
+  EXPECT_EQ(actual.model_id(), "qwen-instance");
+  EXPECT_TRUE(actual.enable_disagg_pd());
+  EXPECT_EQ(actual.instance_role(), InstanceRole::DECODE);
+  EXPECT_EQ(actual.kv_cache_transfer_mode(), "PUSH");
+  EXPECT_EQ(actual.transfer_listen_port(), 28123);
+  EXPECT_TRUE(actual.enable_service_routing());
+  EXPECT_EQ(actual.server_idx(), 42);
+}
+
+TEST_P(RuntimeOptionsCreatorTest, UsesResolvedConfigAtConstruction) {
+  ModelConfig::get_instance().model_impl("python");
+  KVCacheConfig::get_instance().indexer_cache_dtype("int8");
+  ParallelConfig::get_instance()
+      .kv_split_size(2)
+      .layerwise_split_size(4)
+      .enable_mm_encoder_dp(true);
+  ExecutionConfig::get_instance()
+      .enable_fia_decode(false)
+      .enable_graph_vmm_pool(true)
+      .enable_graph_mm_encoder(true)
+      .mm_encoder_graph_capture_shapes(12);
+  SchedulerConfig::get_instance().enable_dp_fair_token_budget(false);
+
+  const runtime::Options actual = create_runtime_options(options_, {});
+  ModelConfig::get_instance().model_impl("");
+
+  EXPECT_EQ(actual.model_impl(), "python");
+  EXPECT_EQ(actual.indexer_cache_dtype(), "int8");
+  EXPECT_EQ(actual.kv_split_size(), 2);
+  EXPECT_EQ(actual.layerwise_split_size(), 4);
+  EXPECT_TRUE(actual.enable_mm_encoder_dp());
+  EXPECT_FALSE(actual.enable_fia_decode());
+  EXPECT_TRUE(actual.enable_graph_vmm_pool());
+  EXPECT_TRUE(actual.enable_graph_mm_encoder());
+  EXPECT_EQ(actual.mm_encoder_graph_capture_shapes(), 12);
+  EXPECT_FALSE(actual.enable_dp_fair_token_budget());
+}
+
+TEST_P(RuntimeOptionsCreatorTest, OwnsDevicesAndConvertsShmMegabytesToBytes) {
+  options_.input_shm_size(3).output_shm_size(5).enable_shm(true);
+  std::vector<torch::Device> devices = {torch::Device(torch::kCPU)};
+
+  const runtime::Options actual = create_runtime_options(options_, devices);
+  devices.clear();
+  options_.input_shm_size(7);
+
+  ASSERT_EQ(actual.devices().size(), 1);
+  EXPECT_EQ(actual.devices().front(), torch::Device(torch::kCPU));
+  EXPECT_TRUE(actual.enable_shm());
+  EXPECT_EQ(actual.input_shm_size(), 3 * 1024 * 1024);
+  EXPECT_EQ(actual.output_shm_size(), 5 * 1024 * 1024);
+}
+
+TEST_P(RuntimeOptionsCreatorTest, PreservesCacheAndSchedulingLimits) {
+  options_.enable_prefix_cache(false)
+      .max_cache_size(4096)
+      .max_linear_state_cache_slots(23)
+      .host_blocks_factor(1.5)
+      .enable_schedule_overlap(false)
+      .enable_chunked_prefill(true)
+      .max_tokens_per_batch(1024)
+      .max_tokens_per_chunk_for_prefill(256)
+      .max_seqs_per_batch(7)
+      .enable_graph(true)
+      .enable_graph_double_buffer(false)
+      .enable_graph_mode_decode_no_padding(true)
+      .acl_graph_decode_batch_size_limit(7)
+      .max_tokens_for_graph_mode(14);
+
+  const runtime::Options actual = create_runtime_options(options_, {});
+
+  EXPECT_FALSE(actual.enable_prefix_cache());
+  EXPECT_EQ(actual.max_cache_size(), 4096);
+  EXPECT_EQ(actual.max_linear_state_cache_slots(), 23);
+  EXPECT_DOUBLE_EQ(actual.host_blocks_factor(), 1.5);
+  EXPECT_FALSE(actual.enable_schedule_overlap());
+  EXPECT_TRUE(actual.enable_chunked_prefill());
+  EXPECT_EQ(actual.max_tokens_per_batch(), 1024);
+  EXPECT_EQ(actual.max_tokens_per_chunk_for_prefill(), 256);
+  EXPECT_EQ(actual.max_seqs_per_batch(), 7);
+  EXPECT_TRUE(actual.enable_graph());
+  EXPECT_FALSE(actual.enable_graph_double_buffer());
+  EXPECT_TRUE(actual.enable_graph_mode_decode_no_padding());
+  EXPECT_EQ(actual.acl_graph_decode_batch_size_limit(), 7);
+  EXPECT_EQ(actual.max_tokens_for_graph_mode(), 14);
+}
+
+INSTANTIATE_TEST_SUITE_P(GenerationBackends,
+                         RuntimeOptionsCreatorTest,
+                         ::testing::Values("llm", "vlm"));
+
+}  // namespace
+}  // namespace xllm
