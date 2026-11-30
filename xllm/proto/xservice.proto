@@ -18,13 +18,9 @@ syntax = "proto3";
 package xllm_service.proto;
 option cc_generic_services = true;
 
+import "common.proto";
+import "model_memory_dist.proto";
 import "disagg_pd.proto";
-
-message Empty {}
-
-message Status {
-  bool ok = 1;
-}
 
 message StatusCode {
   int32 status_code = 1;
@@ -73,18 +69,7 @@ message VirtualMemoryHeartbeatInfo {
   repeated uint64 worker_free_phy_pages = 1;
   // Model weight segments in GlobalVirtualMemoryRegion (key: model_id)
   // Ordered segments that concatenate to form the full model weights
-  map<string, WeightSegmentList> model_weight_segments = 3;
-}
-
-// A single weight segment in GlobalVirtualMemoryRegion
-message WeightSegmentInfo {
-  uint64 offset = 1;  // Byte offset from GlobalVirtualMemoryRegion base
-  uint64 size = 2;    // Segment size in bytes
-}
-
-// List of weight segments for a model
-message WeightSegmentList {
-  repeated WeightSegmentInfo segments = 1;
+  map<string, xllm.proto.WeightSegmentList> model_weight_segments = 3;
 }
 
 message HeartbeatRequest {
@@ -107,7 +92,7 @@ message InstanceIDs {
 service XllmRpcService {
   rpc RegisterInstance(InstanceMetaInfo) returns (StatusCode) {}
   rpc GetInstanceInfo(InstanceID) returns (InstanceMetaInfo) {}
-  rpc Heartbeat(HeartbeatRequest) returns (Status) {}
+  rpc Heartbeat(HeartbeatRequest) returns (xllm.proto.Status) {}
   rpc GetStaticDecodeList(InstanceID) returns (InstanceIDs) {}
   // xllm service receive response from decode instance directly in disagg pd mode.
   // This can eliminate the cost brought by forwarding through prefill.

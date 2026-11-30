@@ -15,7 +15,6 @@ limitations under the License.
 
 syntax = "proto3";
 
-option go_package = "jd.com/jd-infer/xllm;xllm";
 package xllm.proto;
 option cc_enable_arenas = true;
 option cc_generic_services = true;
@@ -33,6 +32,7 @@ import "rerank.proto";
 import "models.proto";
 import "anthropic.proto";
 import "common.proto";
+import "model_memory_dist.proto";
 
 message HttpRequest {
 };
@@ -49,18 +49,7 @@ message MasterInfos {
   int32 nnodes = 6;
   int32 dp_size = 7;
   // Per-remote-addr weight segments (index matches remote_addrs)
-  repeated MasterWeightSegmentList src_weight_segments = 8;
-}
-
-// A single weight segment for master wakeup
-message MasterWeightSegment {
-  uint64 offset = 1;
-  uint64 size = 2;
-}
-
-// List of weight segments for one remote source
-message MasterWeightSegmentList {
-  repeated MasterWeightSegment segments = 1;
+  repeated WeightSegmentList src_weight_segments = 8;
 }
 
 message P2PLinkRequest {

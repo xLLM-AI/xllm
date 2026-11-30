@@ -24,7 +24,6 @@ limitations under the License.
 #include <vector>
 
 #include "butil/base64.h"
-#include "common.pb.h"
 #include "core/common/message.h"
 #include "core/common/types.h"
 #include "multimodal.pb.h"

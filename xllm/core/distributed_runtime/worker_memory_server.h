@@ -24,7 +24,7 @@ limitations under the License.
 #include <thread>
 
 #include "core/common/macros.h"
-#include "model_memory_dist.pb.h"
+#include "worker.pb.h"
 
 namespace xllm {
 

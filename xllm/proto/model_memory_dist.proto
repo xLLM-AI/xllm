@@ -15,12 +15,23 @@ limitations under the License.
 
 syntax = "proto3";
 
-option go_package = "jd.com/jd-infer/xllm;xllm";
 package xllm.proto;
 option cc_enable_arenas = true;
 option cc_generic_services = true;
 
 import "common.proto";
+import "kv_cache.proto";
+
+// Byte range relative to a GlobalVirtualMemoryRegion base for weight transfer.
+message WeightSegment {
+  uint64 offset = 1;
+  uint64 size = 2;
+}
+
+// Ordered weight segments supplied by one source or belonging to one model.
+message WeightSegmentList {
+  repeated WeightSegment segments = 1;
+}
 
 // Request for KV tensor mapping with model_id and offsets
 message KvTensorRequest {
@@ -89,18 +100,10 @@ message GetVirtualKVCacheOffsetsRequest {
   uint64 block_size_bytes = 3 [deprecated = true];
 }
 
-// Per-layer cache role byte offsets in GlobalVirtualMemoryRegion's physical-page pool mapping.
-message VirtualKVCacheLayerGlobalOffsetsProto {
-  repeated uint64 k_offsets = 1;
-  repeated uint64 v_offsets = 2;
-  // Empty for layers that do not own an INDEX cache.
-  repeated uint64 index_offsets = 3;
-}
-
 // Response with byte offsets in the shared physical-page pool mapping.
 message GetVirtualKVCacheOffsetsResponse {
   // Per-layer offsets: layer_offsets[layer_id] contains cache role offsets for all blocks
-  repeated VirtualKVCacheLayerGlobalOffsetsProto layer_offsets = 1;
+  repeated VirtualKVCacheLayerGlobalOffsets layer_offsets = 1;
 }
 
 // Coordinates worker KV cache mappings and model weight page allocations.

@@ -21,7 +21,6 @@ limitations under the License.
 #include <string>
 #include <vector>
 
-#include "common.pb.h"
 #include "multimodal.pb.h"
 
 namespace xllm::mm_service_utils {
