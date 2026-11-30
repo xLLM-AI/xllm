@@ -27,6 +27,8 @@ bool DiTGenerationParams::to_proto(
     return false;
   }
   proto_params->Clear();
+  proto_params->set_enable_cache_dit(enable_cache_dit);
+  cache_dit_params.to_proto(proto_params->mutable_cache_dit_params());
   proto_params->set_width(width);
   proto_params->set_height(height);
   proto_params->set_num_inference_steps(num_inference_steps);
@@ -69,6 +71,9 @@ bool DiTGenerationParams::to_proto(
 bool DiTGenerationParams::from_proto(
     const proto::DiTGenerationParams& proto_params) {
   DiTGenerationParams decoded_params;
+  decoded_params.enable_cache_dit = proto_params.enable_cache_dit();
+  decoded_params.cache_dit_params.merge_from_proto(
+      proto_params.cache_dit_params());
   decoded_params.width = proto_params.width();
   decoded_params.height = proto_params.height();
   decoded_params.num_inference_steps = proto_params.num_inference_steps();

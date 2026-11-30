@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "core/framework/request/dit_request_params.h"
 
+#include <google/protobuf/util/json_util.h>
 #include <gtest/gtest.h>
 
 #include <cstdint>
@@ -24,6 +25,7 @@ limitations under the License.
 
 #include "audio_generation.pb.h"
 #include "butil/base64.h"
+#include "core/framework/config/dit_config.h"
 #include "core/util/binary_payload.h"
 #include "image_generation.pb.h"
 #include "text_generation.pb.h"
@@ -884,4 +886,78 @@ TEST(DiTRequestParamsVerifyTest, NonMiniMaxVideoRequestSkipsH3Validation) {
 }
 
 }  // namespace
+
+TEST(CacheDiTRequestTest, OverridesPreserveFalseZeroAndMinusOne) {
+  auto& config = DiTConfig::get_instance();
+  const DiTConfig saved = config;
+  config.enable_cache_dit(true);
+  CacheDiTConfig defaults;
+  defaults.fn_compute_blocks = 2;
+  defaults.enable_taylorseer = true;
+  config.cache_dit_params(defaults);
+  proto::VideoGenerationRequest request;
+  request.set_model("MiniMax-H3");
+  const auto status = google::protobuf::util::JsonStringToMessage(
+      R"({"enable_cache_dit":false,"cache_dit_params":{"Fn_compute_blocks":0,"Bn_compute_blocks":0,"max_warmup_steps":0,"residual_diff_threshold":0,"max_continuous_cached_steps":-1,"enable_taylorseer":false}})",
+      request.mutable_parameters());
+  EXPECT_TRUE(status.ok());
+  const DiTRequestParams parsed(request, "", "");
+  config = saved;
+  EXPECT_TRUE(parsed.request_parse_status.ok());
+  EXPECT_FALSE(parsed.generation_params.enable_cache_dit);
+  const auto& effective = parsed.generation_params.cache_dit_params;
+  EXPECT_EQ(effective.fn_compute_blocks, 0);
+  EXPECT_EQ(effective.bn_compute_blocks, 0);
+  EXPECT_EQ(effective.max_warmup_steps, 0);
+  EXPECT_DOUBLE_EQ(effective.residual_diff_threshold, 0);
+  EXPECT_EQ(effective.max_continuous_cached_steps, -1);
+  EXPECT_FALSE(effective.enable_taylorseer);
+  EXPECT_EQ(effective.taylorseer_order, 1);
+}
+
+TEST(CacheDiTRequestTest, RejectsUnknownAndNonfiniteParameters) {
+  proto::VideoParameters params;
+  EXPECT_FALSE(
+      google::protobuf::util::JsonStringToMessage(
+          R"({"cache_dit_params":{"num_inference_steps":10}})", &params)
+          .ok());
+  proto::VideoGenerationRequest request;
+  request.mutable_parameters()
+      ->mutable_cache_dit_params()
+      ->set_residual_diff_threshold(std::numeric_limits<double>::infinity());
+  const DiTRequestParams parsed(request, "", "");
+  EXPECT_FALSE(parsed.request_parse_status.ok());
+}
+
+TEST(CacheDiTRequestTest, MissingFieldsInheritServiceValues) {
+  auto& config = DiTConfig::get_instance();
+  const DiTConfig saved = config;
+  CacheDiTConfig defaults;
+  defaults.fn_compute_blocks = 2;
+  defaults.taylorseer_order = 2;
+  config.cache_dit_params(defaults);
+  proto::VideoGenerationRequest request;
+  request.mutable_parameters()
+      ->mutable_cache_dit_params()
+      ->set_bn_compute_blocks(1);
+  const DiTRequestParams parsed(request, "", "");
+  config = saved;
+  EXPECT_TRUE(parsed.request_parse_status.ok());
+  EXPECT_EQ(parsed.generation_params.cache_dit_params.fn_compute_blocks, 2);
+  EXPECT_EQ(parsed.generation_params.cache_dit_params.bn_compute_blocks, 1);
+  EXPECT_EQ(parsed.generation_params.cache_dit_params.taylorseer_order, 2);
+}
+
+TEST(CacheDiTRequestTest, RejectsZeroFnWhenEnabled) {
+  proto::VideoGenerationRequest request;
+  request.mutable_parameters()->set_enable_cache_dit(true);
+  request.mutable_parameters()
+      ->mutable_cache_dit_params()
+      ->set_fn_compute_blocks(0);
+  const DiTRequestParams parsed(request, "", "");
+  EXPECT_FALSE(parsed.request_parse_status.ok());
+  EXPECT_NE(parsed.request_parse_status.message().find("Fn_compute_blocks"),
+            std::string::npos);
+}
+
 }  // namespace xllm

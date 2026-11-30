@@ -248,3 +248,47 @@ set `--enable_rolling_load=false`; all resident weights and inference workspace
 must then fit on one device. Disabling rolling does not guarantee that TP=1
 fits. Use the multi-device layouts above when memory is insufficient. H3 supports
 only `None`, `TaylorSeer`, and `FBCache`; `FBCacheTaylorSeer` is unsupported.
+
+## Python eager Cache-DiT
+
+With `--model_impl=python`, four NPUs with TP2/SP2/VAE4 or eight NPUs with
+TP2/SP4/VAE8 support optional Cache-DiT 1.5.1. The dependency is installed
+when building the A2/A3 Docker images; its version is controlled by the
+`CACHE_DIT_VERSION` build argument.
+
+Keep `--enable_graph=false --enable_rolling_load=false --dit_cache_policy=None`.
+Cache-DiT is approximate: skipped middle blocks use cached residuals or Taylor
+forecasts. Video/audio output quality must be evaluated separately from latency.
+ACLGraph, Ref2VA and other DiT models are outside this integration.
+
+Add `--enable_cache_dit=true --cache_dit_config=/path/to/cache_dit.json` to the
+Python service command. The JSON file contains any of the following fields;
+this example aligns with the explicit H3 comparison recipe:
+
+```json
+{
+  "Fn_compute_blocks": 2,
+  "Bn_compute_blocks": 1,
+  "max_warmup_steps": 4,
+  "residual_diff_threshold": 0.4,
+  "max_continuous_cached_steps": 4,
+  "enable_taylorseer": true,
+  "taylorseer_order": 2
+}
+```
+
+Without a file, defaults are Fn=1, Bn=0, warmup=4, threshold=0.24,
+continuous limit=3, TaylorSeer=false and order=1. Each request may set
+`parameters.enable_cache_dit` and partially override `parameters.cache_dit_params`
+with these same seven keys. Explicit `false` disables caching even when the
+service enables it; `0` and `-1` are preserved. A continuous limit of `0` disables
+cache hits, and `-1` removes this limit. Unknown fields are rejected. Cache-DiT 1.5.1 requires Fn >= 1 and Bn >= 0 when enabled; their sum must
+not exceed the number of Transformer blocks.
+
+Each request starts with empty residuals, derivatives and step counters. The
+actual scheduler layouts determine the cache step count, including joint
+video/audio timesteps. Cache statistics in each rank's log report the effective
+configuration, computed/cached steps, residual differences and actual block
+calls. TP/SP decisions use the existing xLLM C++ process groups.
+
+Server and workers must use the same build; this integration uses packed input schema 14.

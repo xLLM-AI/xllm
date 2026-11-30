@@ -4,6 +4,7 @@ proto_library(
   NAME
     xllm_proto
   SRCS
+    cache_dit.proto
     tensor.proto
     common.proto
     completion.proto

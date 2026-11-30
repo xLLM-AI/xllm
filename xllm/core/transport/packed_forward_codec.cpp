@@ -99,7 +99,7 @@ constexpr PackedInputDomain packed_input_domain() {
   return PackedInputDomain::LLM;
 }
 constexpr uint64_t kPackedInputMagic = 0x584c4c4d494e5032;
-constexpr uint16_t kPackedInputSchemaVersion = 13;
+constexpr uint16_t kPackedInputSchemaVersion = 14;
 constexpr uint32_t kPackedInputHeaderBytes = 40;
 
 struct RawInputLayoutHeader final {
@@ -853,6 +853,16 @@ inline void write_dit_generation_params(RawInputSerializeContext& context,
   write_data(context.descriptor, params.audio_steps);
   write_string(context.descriptor, params.audio_guidance_method);
   write_data(context.descriptor, params.audio_sampling_rate);
+  write_data(context.descriptor, params.enable_cache_dit);
+  write_data(context.descriptor, params.cache_dit_params.fn_compute_blocks);
+  write_data(context.descriptor, params.cache_dit_params.bn_compute_blocks);
+  write_data(context.descriptor, params.cache_dit_params.max_warmup_steps);
+  write_data(context.descriptor,
+             params.cache_dit_params.residual_diff_threshold);
+  write_data(context.descriptor,
+             params.cache_dit_params.max_continuous_cached_steps);
+  write_data(context.descriptor, params.cache_dit_params.enable_taylorseer);
+  write_data(context.descriptor, params.cache_dit_params.taylorseer_order);
 }
 
 inline void write_dit_forward_input(RawInputSerializeContext& context,
@@ -1785,6 +1795,14 @@ inline void read_dit_generation_params(ReadContext& context,
   read_data(context, params.audio_steps);
   read_string(context, params.audio_guidance_method);
   read_data(context, params.audio_sampling_rate);
+  read_data(context, params.enable_cache_dit);
+  read_data(context, params.cache_dit_params.fn_compute_blocks);
+  read_data(context, params.cache_dit_params.bn_compute_blocks);
+  read_data(context, params.cache_dit_params.max_warmup_steps);
+  read_data(context, params.cache_dit_params.residual_diff_threshold);
+  read_data(context, params.cache_dit_params.max_continuous_cached_steps);
+  read_data(context, params.cache_dit_params.enable_taylorseer);
+  read_data(context, params.cache_dit_params.taylorseer_order);
 }
 
 inline void clone_tensor_if_defined(torch::Tensor& tensor) {
@@ -1948,7 +1966,10 @@ class DiTDescriptorValidator final {
                                               sizeof(uint32_t) + sizeof(double);
     return skip(before_cfg_renorm_bytes) && skip_bool() &&
            skip(before_seed_is_set_bytes) && skip_bool() &&
-           skip(2 * sizeof(int32_t)) && skip_string() && skip(sizeof(int32_t));
+           skip(2 * sizeof(int32_t)) && skip_string() &&
+           skip(sizeof(int32_t)) && skip_bool() &&
+           skip(3 * sizeof(int32_t) + sizeof(double) + sizeof(int32_t)) &&
+           skip_bool() && skip(sizeof(int32_t));
   }
 
   bool skip_named_tensors(bool has_modality) {

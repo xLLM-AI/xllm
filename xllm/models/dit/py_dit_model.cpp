@@ -47,6 +47,18 @@ int32_t group_size(const ProcessGroup* group) {
 
 py::dict build_generation_params(const DiTGenerationParams& params) {
   py::dict result;
+  result["enable_cache_dit"] = params.enable_cache_dit;
+  py::dict cache;
+  cache["Fn_compute_blocks"] = params.cache_dit_params.fn_compute_blocks;
+  cache["Bn_compute_blocks"] = params.cache_dit_params.bn_compute_blocks;
+  cache["max_warmup_steps"] = params.cache_dit_params.max_warmup_steps;
+  cache["residual_diff_threshold"] =
+      params.cache_dit_params.residual_diff_threshold;
+  cache["max_continuous_cached_steps"] =
+      params.cache_dit_params.max_continuous_cached_steps;
+  cache["enable_taylorseer"] = params.cache_dit_params.enable_taylorseer;
+  cache["taylorseer_order"] = params.cache_dit_params.taylorseer_order;
+  result["cache_dit_params"] = std::move(cache);
   result["width"] = params.width;
   result["height"] = params.height;
   result["num_inference_steps"] = params.num_inference_steps;
@@ -130,6 +142,17 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
       }),
       py::arg("laser_attention_enabled") =
           DiTConfig::get_instance().dit_laser_attention_enabled());
+  if (context.model_type() == "MiniMaxH3ModularPipeline") {
+    CHECK_EQ(parallel.cfg_size(), 1);
+    CHECK_EQ(parallel.dp_size(), 1);
+    pipeline_.attr("set_cache_reduce_mean")(
+        py::cpp_function([tp, sp](torch::Tensor stats) {
+          py::gil_scoped_release release;
+          stats = parallel_state::reduce(stats, tp);
+          stats = parallel_state::reduce(stats, sp);
+          return stats.div_(group_size(tp) * group_size(sp));
+        }));
+  }
 }
 
 PyDiTModel::~PyDiTModel() { clear_python_object(pipeline_); }

@@ -120,6 +120,30 @@ def _dense_attention(
     return attn.to_out[0](attended.flatten(-2))
 
 
+def _forward_block(
+    block: nn.Module,
+    hidden: torch.Tensor,
+    *,
+    temb: torch.Tensor,
+    modulation_indices: torch.Tensor,
+    rotary: tuple[torch.Tensor, torch.Tensor],
+    sp: SequenceParallel,
+    live_rows: int,
+    laser: _LaserAttention | None,
+) -> torch.Tensor:
+    shift_attn, scale_attn, gate_attn, shift_ff, scale_ff, gate_ff = block.adaln_proj(temb)
+    attn_scale = scale_attn.index_select(0, modulation_indices)
+    attn_shift = shift_attn.index_select(0, modulation_indices)
+    attn_input = block.norm1(hidden) * (1 + attn_scale) + attn_shift
+    attended = _dense_attention(block.attn, attn_input, rotary, sp, live_rows, laser)
+    hidden = hidden + gate_attn.index_select(0, modulation_indices) * attended
+    ff_scale = scale_ff.index_select(0, modulation_indices)
+    ff_shift = shift_ff.index_select(0, modulation_indices)
+    ff_input = block.norm2(hidden) * (1 + ff_scale) + ff_shift
+    hidden = hidden + gate_ff.index_select(0, modulation_indices) * block.ff(ff_input)
+    return hidden
+
+
 class _RefinerAttention:
     def __init__(self, laser: _LaserAttention | None) -> None:
         self._laser = laser
@@ -193,6 +217,7 @@ class MiniMaxH3Denoiser(nn.Module):
         # The non-persistent frequency buffer is initialized on CPU, then moved.
         model.rope = MiniMaxH3RotaryPosEmbed(cfg.rope_freq_dim, cfg.rope_theta).to(device)
         self.model = model
+        self.cache_stack: nn.Module | None = None
 
     def prepare_conditioning(self, prompt_embed: torch.Tensor, layout: PackedLayout) -> PackedConditioning:
         text = self.model.token_refiner(self.model.context_embedder(prompt_embed.to(torch.bfloat16)))
@@ -233,19 +258,17 @@ class MiniMaxH3Denoiser(nn.Module):
         padding = conditioning.padded_rows - layout.tags.numel()
         modulation_indices = F.pad(timestep_indices * 3 + layout.tags, (0, padding))
         modulation_indices = modulation_indices.narrow(0, conditioning.local_start, conditioning.local_rows)
-        for block in model.transformer_blocks:
-            shift_attn, scale_attn, gate_attn, shift_ff, scale_ff, gate_ff = block.adaln_proj(temb)
-            attn_scale = scale_attn.index_select(0, modulation_indices)
-            attn_shift = shift_attn.index_select(0, modulation_indices)
-            attn_input = block.norm1(hidden) * (1 + attn_scale) + attn_shift
-            attended = _dense_attention(
-                block.attn, attn_input, conditioning.rotary, self._sp, layout.tags.numel(), self._laser
-            )
-            hidden = hidden + gate_attn.index_select(0, modulation_indices) * attended
-            ff_scale = scale_ff.index_select(0, modulation_indices)
-            ff_shift = shift_ff.index_select(0, modulation_indices)
-            ff_input = block.norm2(hidden) * (1 + ff_scale) + ff_shift
-            hidden = hidden + gate_ff.index_select(0, modulation_indices) * block.ff(ff_input)
+        block_kwargs = dict(
+            temb=temb,
+            modulation_indices=modulation_indices,
+            rotary=conditioning.rotary,
+            live_rows=layout.tags.numel(),
+        )
+        if self.cache_stack is not None:
+            hidden = self.cache_stack(hidden, **block_kwargs)
+        else:
+            for block in model.transformer_blocks:
+                hidden = _forward_block(block, hidden, sp=self._sp, laser=self._laser, **block_kwargs)
 
         hidden = self._sp.gather(hidden.contiguous())[:, : layout.tags.numel()]
         hidden = model.norm_out(hidden, temb, timestep_indices).float()

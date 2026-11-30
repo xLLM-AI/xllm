@@ -22,6 +22,7 @@ option cc_generic_services = true;
 
 import "common.proto";
 import "tensor.proto";
+import "cache_dit.proto";
 import "disagg_pd.proto";
 
 // NPU: HcclRootInfo
@@ -360,6 +361,8 @@ message DiTGenerationParams {
   optional int32 audio_steps = 28;
   optional string audio_guidance_method = 29;
   optional int32 audio_sampling_rate = 30;
+  bool enable_cache_dit = 31;
+  CacheDiTParams cache_dit_params = 32;
 }
 
 message PackedForwardInput {
