@@ -20,7 +20,7 @@ python setup.py install --device npu
 
 Download the complete W8A8 checkpoint, including its tokenizer and embedded DSpark parameters. The target and draft both load from the same directory. [ModelScope weights](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4.1-Flash-1017-w8a8)
 
-The reference deployment used a 32,768-token context limit. The commands below create a separate serving directory with that limit and link the original weight shards. If the checkpoint lacks `engram_hash_state.bin`, xLLM’s helper generates it in the serving directory from the matching tokenizer and config. Keep both directories available while the service runs.
+The reference deployment used a 32,768-token context limit. The commands below create a separate serving directory with that limit and link the original weight shards. During model initialization, xLLM loads `engram_hash_state.bin` if available. Otherwise it builds the Engram hash state in memory from the checkpoint’s `tokenizer.json` and model configuration. Keep both directories available while the service runs.
 
 ```bash
 export CHECKPOINT_DIR="/path/to/DeepSeek-V4.1-Flash-1017-w8a8"
@@ -40,15 +40,6 @@ config["text_config"]["max_position_embeddings"] = 32768
 for entry in checkpoint.iterdir():
     if entry.name != "config.json" and not entry.name.startswith("."):
         (model / entry.name).symlink_to(entry)
-
-if not (model / "engram_hash_state.bin").is_file():
-    from xllm import xllm_export
-    from xllm.python import initialize_runtime
-
-    initialize_runtime("deepseek_v41")
-    from xllm.python.models.deepseek_v41_engram import build_engram_hash_state
-
-    build_engram_hash_state(str(model))
 PYTHON
 ```
 

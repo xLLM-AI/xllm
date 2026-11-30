@@ -218,7 +218,7 @@ def compute_hash_multipliers(
             size=(max_ngram_size,),
             dtype=np.int64,
         )
-        rows.append(torch.tensor(values * 2 + 1, dtype=torch.int64))
+        rows.append(torch.tensor(values * 2 + 1, dtype=torch.int64, device="cpu"))
     return torch.stack(rows)
 
 
@@ -289,13 +289,28 @@ def build_engram_hash_state(
     if not 0 <= pad_token_id < vocab_size:
         raise ValueError(f"engram_pad_token_id {pad_token_id} is out of vocab range {vocab_size}")
 
+    tokenizer_file = tokenizer_path or os.path.join(model_dir, "tokenizer.json")
+    token_map, multipliers = _build_engram_hash_tensors(
+        tokenizer_file, vocab_size, layer_ids, max_ngram_size, compressed_vocab
+    )
+    output = output_path or os.path.join(model_dir, "engram_hash_state.bin")
+    torch.save({"token_map": token_map, "multipliers": multipliers}, output)
+    return output
+
+
+def _build_engram_hash_tensors(
+    tokenizer_file: str,
+    vocab_size: int,
+    layer_ids: Sequence[int],
+    max_ngram_size: int,
+    compressed_vocab: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
     try:
         from tokenizers import Tokenizer
     except ImportError as exc:
         raise RuntimeError(
             "building the engram token map requires the 'tokenizers' package (pip install tokenizers)"
         ) from exc
-    tokenizer_file = tokenizer_path or os.path.join(model_dir, "tokenizer.json")
     if not os.path.isfile(tokenizer_file):
         raise FileNotFoundError(f"tokenizer.json not found at {tokenizer_file}")
     tokenizer = Tokenizer.from_file(str(tokenizer_file))
@@ -303,26 +318,17 @@ def build_engram_hash_state(
     if tokenizer_vocab != vocab_size:
         raise ValueError(f"tokenizer vocab size {tokenizer_vocab} does not match config vocab_size {vocab_size}")
 
-    token_texts = tokenizer.decode_batch([[token_id] for token_id in range(vocab_size)], skip_special_tokens=False)
+    # Decode individually so model initialization does not start a tokenizer thread pool on every rank.
+    token_texts = [tokenizer.decode([token_id], skip_special_tokens=False) for token_id in range(vocab_size)]
     lookup, compressed = build_compressed_token_map_from_texts(token_texts, id_to_token=tokenizer.id_to_token)
     if compressed != compressed_vocab:
         raise ValueError(
             f"the tokenizer folds to {compressed} compressed ids but the config declares "
-            f"engram_compressed_vocab_size={compressed_vocab}; every hash multiplier derives "
-            "from this count, so the engram tables would be silently rehashed -- refusing to "
-            "write the sidecar"
+            f"engram_compressed_vocab_size={compressed_vocab}; every hash multiplier derives from this count"
         )
 
     multipliers = compute_hash_multipliers(layer_ids, max_ngram_size, compressed_vocab)
-    output = output_path or os.path.join(model_dir, "engram_hash_state.bin")
-    torch.save(
-        {
-            "token_map": torch.tensor(lookup, dtype=torch.int32),
-            "multipliers": multipliers,
-        },
-        output,
-    )
-    return output
+    return torch.tensor(lookup, dtype=torch.int32, device="cpu"), multipliers
 
 
 class EngramHashState(nn.Module):
@@ -348,13 +354,17 @@ class EngramHashState(nn.Module):
 
     @classmethod
     def from_config(cls, layout: EngramLayout, config: dict) -> EngramHashState:
-        sidecar = _load_engram_hash_state_sidecar(str(config.get("model_path") or ""))
+        model_dir = str(config.get("model_path") or "")
+        sidecar = _load_engram_hash_state_sidecar(model_dir)
         if sidecar is None:
-            raise RuntimeError(
-                "DeepSeek-V4.1 engram requires the tokenizer-derived hash state. "
-                "Call build_engram_hash_state(model_path) against the "
-                "checkpoint's tokenizer to write 'engram_hash_state.bin'."
+            token_map, multipliers = _build_engram_hash_tensors(
+                os.path.join(model_dir, "tokenizer.json"),
+                config["vocab_size"],
+                layout.layer_ids,
+                layout.max_ngram_size,
+                layout.compressed_vocab_size,
             )
+            return cls(layout, token_map, multipliers)
         token_map = sidecar["token_map"]
         multipliers = sidecar["multipliers"]
         expected_shape = (len(layout.layer_ids), layout.max_ngram_size)
