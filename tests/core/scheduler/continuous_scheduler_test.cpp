@@ -67,6 +67,10 @@ class ControllableBlockManagerPool final : public BlockManagerPool {
     pending_async_release_.store(pending);
   }
 
+  bool uses_virtual_memory() const override { return uses_virtual_memory_; }
+
+  void set_uses_virtual_memory(bool enabled) { uses_virtual_memory_ = enabled; }
+
   bool has_storage_prefetch() const override {
     return enable_storage_prefetch_;
   }
@@ -116,6 +120,7 @@ class ControllableBlockManagerPool final : public BlockManagerPool {
 
  private:
   std::atomic<bool> pending_async_release_{false};
+  bool uses_virtual_memory_ = false;
   bool enable_storage_prefetch_ = true;
   bool prefetch_ready_ = true;
   size_t prefetch_calls_ = 0;
@@ -264,6 +269,10 @@ class FakeEngine : public Engine {
 
   void set_pending_async_release(bool pending) {
     fake_block_manager_->set_pending_async_release(pending);
+  }
+
+  void set_uses_virtual_memory(bool enabled) {
+    fake_block_manager_->set_uses_virtual_memory(enabled);
   }
 
   void set_storage_prefetch_enabled(bool enabled) {
@@ -1559,6 +1568,47 @@ TEST(ContinuousSchedulerTest, ResourceBlockedQueueRespectsSchedulingTimeout) {
     ASSERT_EQ(batch.size(), 1u);
     EXPECT_TRUE(batch.front().empty());
     EXPECT_EQ(scheduler.get_waiting_requests_num(), 1u);
+  }
+}
+
+TEST(ContinuousSchedulerTest, DecodeRestoreUsesCacheManagerVirtualMemoryMode) {
+  for (const bool uses_virtual_memory : {false, true}) {
+    SCOPED_TRACE(uses_virtual_memory);
+    ScopedConfigValue<bool> global_vmm(
+        KVCacheConfig::get_instance().enable_vmm_kvcache(),
+        !uses_virtual_memory);
+    SchedulerOptions options = create_scheduler_options(
+        /*max_tokens_per_batch=*/64,
+        /*max_seqs_per_batch=*/4,
+        /*num_speculative_tokens=*/0,
+        /*max_tokens_per_chunk_for_prefill=*/64,
+        /*dp_size=*/1);
+    options.instance_role(InstanceRole::DECODE)
+        .enable_prefix_cache(false)
+        .enable_in_batch_prefix_cache(false);
+    FakeEngine engine(/*num_blocks=*/64, /*block_size=*/32);
+    engine.set_uses_virtual_memory(uses_virtual_memory);
+    TestableContinuousScheduler scheduler(&engine, options);
+    auto pending = generate_request_with_prompt_tokens(
+        {3, 4}, /*max_tokens=*/4, /*max_context_len=*/32);
+    scheduler.seed_pending_batch(pending);
+    auto waiting = generate_request_with_prompt_tokens(
+        {1, 2}, /*max_tokens=*/4, /*max_context_len=*/32);
+    scheduler.enqueue_decode_restore(waiting);
+
+    BatchGroup batch = scheduler.prepare_batch();
+
+    ASSERT_EQ(batch.size(), 1u);
+    if (uses_virtual_memory) {
+      EXPECT_TRUE(batch.front().empty());
+      EXPECT_EQ(scheduler.get_waiting_requests_num(), 1u);
+    } else {
+      ASSERT_EQ(batch.front().size(), 1u);
+      EXPECT_EQ(batch.front()[0], waiting->sequences().front().get());
+      EXPECT_EQ(scheduler.get_waiting_requests_num(), 0u);
+      EXPECT_EQ(scheduler.get_running_sequences_budgets(),
+                (std::vector<size_t>{2}));
+    }
   }
 }
 
