@@ -122,6 +122,7 @@ message MMChatMessage {
 
   repeated ToolCall tool_calls = 3;
   optional string tool_call_id = 4;
+  optional string reasoning_content = 5;
 }
 
 // Next Id: 51

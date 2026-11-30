@@ -142,6 +142,10 @@ bool build_messages(const google::protobuf::RepeatedPtrField<
     out_messages.emplace_back(req_message.role(), std::move(contents));
     auto& msg = out_messages.back();
 
+    if (req_message.has_reasoning_content()) {
+      msg.reasoning_content = req_message.reasoning_content();
+    }
+
     if (req_message.has_tool_call_id()) {
       msg.tool_call_id = req_message.tool_call_id();
     }
