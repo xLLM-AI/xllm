@@ -28,6 +28,7 @@ limitations under the License.
 #include "core/framework/batch/batch_group.h"
 #include "core/framework/batch/shared_kv_mapping_tracker.h"
 #include "core/framework/config/execution_config.h"
+#include "core/framework/config/parallel_config.h"
 #include "core/framework/config/service_config.h"
 #include "core/framework/constrained/json_object_grammar.h"
 #include "core/framework/model/model_args.h"
@@ -39,6 +40,7 @@ limitations under the License.
 #include "core/kv_cache/layout/static_kv_layout.h"
 #include "core/kv_cache/manager/block_manager_pool.h"
 #include "core/kv_cache/manager/composite_block_manager.h"
+#include "core/util/scope_guard.h"
 #include "core/util/tensor_helper.h"
 #include "worker.pb.h"
 
@@ -313,6 +315,92 @@ class SharedMappingFactoryTest : public ::testing::Test {
 using SharedMappingFactories =
     ::testing::Types<LlmInputFactory, VlmInputFactory>;
 TYPED_TEST_SUITE(SharedMappingFactoryTest, SharedMappingFactories);
+
+TYPED_TEST(SharedMappingFactoryTest,
+           KvTransferUsesInstanceShardWidthForFlatAndGroupedCaches) {
+  using Factory = TypeParam;
+  using Input = typename TestFixture::Input;
+  ParallelConfig& global_config = ParallelConfig::get_instance();
+  const int32_t previous_cp_size = global_config.cp_size();
+  const int32_t previous_kv_split_size = global_config.kv_split_size();
+  ScopeGuard restore_config([&] {
+    global_config.cp_size(previous_cp_size)
+        .kv_split_size(previous_kv_split_size);
+  });
+
+  for (const BlockType block_type : {BlockType::KV, BlockType::C4}) {
+    SCOPED_TRACE(static_cast<int32_t>(block_type));
+    for (const int32_t kv_split_size : {0, 1, 2}) {
+      SCOPED_TRACE(kv_split_size);
+      for (const bool rank_local_mapping : {false, true}) {
+        SCOPED_TRACE(rank_local_mapping);
+        global_config.cp_size(4).kv_split_size(0);
+        ForwardInputFactoryOptions factory_options;
+        factory_options.cp_size = 2;
+        factory_options.kv_split_size = kv_split_size;
+        Factory factory(factory_options);
+        global_config.cp_size(3).kv_split_size(3);
+
+        BlockManager::Options block_options;
+        block_options.num_blocks(8).block_size(4).enable_prefix_cache(false);
+        BlockManagerImpl manager(block_options);
+        Sequence sequence = make_sequence({1, 2, 3, 4, 5, 6, 7, 8}, "transfer");
+        sequence.add_blocks(block_type, manager.allocate(2));
+        EXPECT_EQ(sequence.kv_state().has_multi_block_export(),
+                  block_type == BlockType::C4);
+        TransferKVInfo transfer_info;
+        transfer_info.request_id = sequence.request_id();
+        transfer_info.rank_local_mapping = rank_local_mapping;
+        KVTransferMapping mapping;
+        mapping.group_id = cache_group_id(block_type);
+        mapping.remote_ids = {100, 101, 102, 103, 104, 105, 106, 107};
+        transfer_info.mappings.emplace_back(std::move(mapping));
+        sequence.kv_state().set_transfer_kv_info(std::move(transfer_info));
+
+        const bool split_remote_blocks =
+            !rank_local_mapping && kv_split_size != 1;
+        const std::vector<uint64_t> first_remote_ids =
+            split_remote_blocks ? std::vector<uint64_t>{100, 101}
+                                : std::vector<uint64_t>{100};
+        const std::vector<uint64_t> second_remote_ids =
+            split_remote_blocks ? std::vector<uint64_t>{102, 103}
+                                : std::vector<uint64_t>{101};
+        const auto local_blocks = sequence.kv_state().blocks(block_type);
+        std::vector<Input> inputs;
+        BatchGroup first_chunk(1);
+        first_chunk[0].add(&sequence, /*allowed_max_token=*/4);
+        factory.create_inputs(first_chunk, ModelArgs(), inputs);
+        ASSERT_EQ(inputs.size(), 1u);
+        ASSERT_EQ(inputs[0].transfer_kv_infos.size(), 1u);
+        ASSERT_EQ(inputs[0].transfer_kv_infos[0].mappings.size(), 1u);
+        const auto& first_mapping = inputs[0].transfer_kv_infos[0].mappings[0];
+        EXPECT_EQ(
+            first_mapping.local_ids,
+            std::vector<uint64_t>{static_cast<uint64_t>(local_blocks[0].id())});
+        EXPECT_EQ(first_mapping.remote_ids, first_remote_ids);
+
+        global_config.cp_size(1).kv_split_size(4);
+        BatchGroup second_chunk(1);
+        second_chunk[0].add(&sequence, /*allowed_max_token=*/4);
+        factory.create_inputs(second_chunk, ModelArgs(), inputs);
+        ASSERT_EQ(inputs.size(), 1u);
+        ASSERT_EQ(inputs[0].transfer_kv_infos.size(), 1u);
+        ASSERT_EQ(inputs[0].transfer_kv_infos[0].mappings.size(), 1u);
+        const auto& second_mapping = inputs[0].transfer_kv_infos[0].mappings[0];
+        EXPECT_EQ(
+            second_mapping.local_ids,
+            std::vector<uint64_t>{static_cast<uint64_t>(local_blocks[1].id())});
+        EXPECT_EQ(second_mapping.remote_ids, second_remote_ids);
+      }
+    }
+  }
+}
+
+TEST(ForwardInputFactoryTest, RejectsNegativeKvSplitBeforePreparingInputs) {
+  ForwardInputFactoryOptions options;
+  options.kv_split_size = -1;
+  EXPECT_DEATH({ LlmInputFactory factory(options); }, "kv_split_size");
+}
 
 TYPED_TEST(SharedMappingFactoryTest,
            SharedMappingsRequireAcknowledgmentAndResetWithWorkerStorage) {

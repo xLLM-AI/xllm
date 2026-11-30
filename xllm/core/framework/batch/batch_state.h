@@ -75,7 +75,8 @@ class BatchState final {
                             const ModelArgs& args,
                             ThreadPool* thread_pool,
                             int32_t cp_size,
-                            SharedKVMappingTracker* mapping_tracker = nullptr);
+                            SharedKVMappingTracker* mapping_tracker = nullptr,
+                            int32_t kv_split_size = 1);
 
  private:
   void retain_host_restore_blocks(Sequence& sequence);

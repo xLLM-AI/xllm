@@ -111,6 +111,7 @@ LLMEngine::LLMEngine(
           ForwardInputFactoryOptions{
               .dp_size = dp_size_,
               .cp_size = cp_size,
+              .kv_split_size = options_.kv_split_size(),
               .max_tokens_per_batch =
                   static_cast<int64_t>(options_.max_tokens_per_batch()),
               .enable_graph = options_.enable_graph(),

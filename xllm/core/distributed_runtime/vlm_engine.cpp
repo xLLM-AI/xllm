@@ -143,6 +143,8 @@ VLMEngine::VLMEngine(
       std::make_unique<ForwardInputFactory<VlmForwardInput>>(
           ForwardInputFactoryOptions{
               .dp_size = dp_size_,
+              .cp_size = static_cast<uint32_t>(options_.cp_size()),
+              .kv_split_size = options_.kv_split_size(),
               .enable_graph = options_.enable_graph(),
               .enable_dp_global_json_object_active =
                   dp_size_ > 1 && !options_.is_draft_engine() &&

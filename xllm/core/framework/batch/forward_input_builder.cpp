@@ -47,7 +47,6 @@ limitations under the License.
 #include "layers/common/attention_metadata.h"
 #endif
 #include "core/common/types.h"
-#include "core/framework/config/parallel_config.h"
 #include "core/framework/model/seq_lens.h"
 #include "core/framework/multimodal/mposition.h"
 #include "core/platform/platform.h"
@@ -112,7 +111,8 @@ ForwardInputBuilder::ForwardInputBuilder(
     const ModelArgs* args,
     int32_t cp_size,
     ThreadPool* thread_pool,
-    SharedKVMappingTracker* mapping_tracker)
+    SharedKVMappingTracker* mapping_tracker,
+    int32_t kv_split_size)
     : sequences_(data.sequences),
       allowed_max_tokens_(data.allowed_max_tokens),
       input_embeddings_vec_(data.input_embeddings),
@@ -122,6 +122,7 @@ ForwardInputBuilder::ForwardInputBuilder(
           ServiceConfig::get_instance().enable_json_object_output()),
       num_sequences_(data.sequences.size()),
       cp_size_(cp_size),
+      kv_split_size_(kv_split_size),
       thread_pool_(thread_pool),
       batch_id_(data.batch_id),
       shared_kv_mapping_tracker_(mapping_tracker) {
@@ -978,12 +979,11 @@ void ForwardInputBuilder::setup_kv_cache_info(Sequence* sequence,
     const std::optional<TransferKVInfo>& transfer_kv_info =
         sequence->kv_state().transfer_kv_info();
     if (transfer_kv_info.has_value()) {
-      TransferKVInfo step_info = build_step_transfer_info(
-          transfer_kv_info.value(),
-          sequence,
-          seq_len,
-          static_cast<uint32_t>(
-              ParallelConfig::get_instance().kv_split_size_effective()));
+      TransferKVInfo step_info =
+          build_step_transfer_info(transfer_kv_info.value(),
+                                   sequence,
+                                   seq_len,
+                                   static_cast<uint32_t>(kv_split_size_));
       const bool has_transfer =
           std::any_of(step_info.mappings.begin(),
                       step_info.mappings.end(),
@@ -1049,8 +1049,7 @@ void ForwardInputBuilder::setup_kv_cache_info(Sequence* sequence,
         transfer_kv_info.value(),
         sequence,
         seq_len,
-        static_cast<uint32_t>(
-            ParallelConfig::get_instance().kv_split_size_effective()));
+        static_cast<uint32_t>(kv_split_size_));
     const bool has_transfer = std::any_of(step_info.mappings.begin(),
                                           step_info.mappings.end(),
                                           [](const KVTransferMapping& mapping) {

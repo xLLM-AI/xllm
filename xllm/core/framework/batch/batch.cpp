@@ -71,23 +71,26 @@ template <typename Input>
 Input Batch::prepare_forward_input(const ModelArgs& args,
                                    ThreadPool* thread_pool,
                                    int32_t cp_size,
-                                   SharedKVMappingTracker* mapping_tracker) {
+                                   SharedKVMappingTracker* mapping_tracker,
+                                   int32_t kv_split_size) {
   const auto data = state_.prepare_batch_input();
   output_handler_.prepare(data);
   return state_.build_forward_input<Input>(
-      data, args, thread_pool, cp_size, mapping_tracker);
+      data, args, thread_pool, cp_size, mapping_tracker, kv_split_size);
 }
 
 template LlmForwardInput Batch::prepare_forward_input<LlmForwardInput>(
     const ModelArgs&,
     ThreadPool*,
     int32_t,
-    SharedKVMappingTracker*);
+    SharedKVMappingTracker*,
+    int32_t);
 template VlmForwardInput Batch::prepare_forward_input<VlmForwardInput>(
     const ModelArgs&,
     ThreadPool*,
     int32_t,
-    SharedKVMappingTracker*);
+    SharedKVMappingTracker*,
+    int32_t);
 
 void Batch::process_sample_output(const RawForwardOutput& output,
                                   BatchOutputAction action) {
