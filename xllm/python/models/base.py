@@ -25,7 +25,7 @@ PyCausalLM no longer calls model.forward() directly.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import torch
 import torch.nn as nn
@@ -55,7 +55,9 @@ class PyModelBase(nn.Module):
     """
 
     model: nn.Module
-    lm_head: nn.Module
+    lm_head: nn.Module | None
+    hidden_rotation: torch.Tensor | None = None
+    _lm_head_rotation: torch.Tensor | None = None
 
     @staticmethod
     def resolve_dtype(dtype: object) -> torch.dtype:
@@ -71,7 +73,14 @@ class PyModelBase(nn.Module):
     def compute_logits(self, hidden: torch.Tensor, selected_idxes: torch.Tensor | None) -> torch.Tensor:
         if selected_idxes is not None and selected_idxes.numel() > 0:
             hidden = hidden.index_select(0, selected_idxes)
-        return self.lm_head(hidden)
+        head = cast("nn.Module", self.lm_head)
+        rotation = self._lm_head_rotation
+        if rotation is None:
+            return cast("torch.Tensor", head(hidden))
+        head_dtype = cast("torch.Tensor", head.weight).dtype
+        rotated = (hidden.to(rotation.dtype) @ rotation).to(head_dtype)
+        logits = cast("torch.Tensor", head(rotated))
+        return logits.to(hidden.dtype)
 
     # -- weight loading -------------------------------------------------------
     def load_weights(
@@ -88,9 +97,27 @@ class PyModelBase(nn.Module):
         """
         raise NotImplementedError
 
-    def adapt_weights_for_reference_model(
-        self,
-        reference_model_path: str,
-    ) -> None:
-        """Adapt loaded draft weights to the reference model's runtime basis."""
-        del reference_model_path
+    def rotate_context_projection(self, target: PyModelBase) -> None:
+        rotation = target.hidden_rotation
+        if rotation is None:
+            return
+        projection = cast("torch.Tensor | None", getattr(self.model, "context_projection_weight", None))
+        if projection is not None:
+            with torch.no_grad():
+                blocks = projection.float().reshape(-1, rotation.size(0))
+                frame = rotation.to(device=projection.device, dtype=torch.float32)
+                projection.copy_((blocks @ frame).reshape_as(projection))
+
+    def share_lm_head(self, target: PyModelBase) -> None:
+        if self.lm_head is None:
+            self.lm_head = target.lm_head
+            rotation = target.hidden_rotation
+            if rotation is not None and getattr(self.model, "context_projection_weight", None) is not None:
+                self._lm_head_rotation = rotation
+
+    def share_embed_tokens(self, target: PyModelBase) -> None:
+        if cast("nn.Module | None", self.model.embed_tokens) is None:
+            self.model.embed_tokens = target.model.embed_tokens
+            rotation = target.hidden_rotation
+            if rotation is not None and getattr(self.model, "context_projection_weight", None) is not None:
+                self.model.embedding_rotation = rotation

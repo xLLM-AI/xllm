@@ -191,15 +191,13 @@ bool SpeculativeWorkerImpl<TargetInput>::init_model(
   // Base class only loads the target model.
   bool result = true;
   if (impl_->get_status() == WorkerImpl::Status::UNINITIALIZED) {
-    auto loader = ModelLoader::create(model_weights_path);
+    auto loader =
+        ModelLoader::create(model_weights_path, impl_->options().backend());
     auto args = loader->model_args();
     apply_target_model_overrides(args);
     auto tokenizer = loader->tokenizer();
-    auto context =
-        impl_->load_model_config(std::move(args),
-                                 loader->quant_args(),
-                                 impl_->options().num_speculative_tokens(),
-                                 tokenizer.get());
+    auto context = impl_->load_model_config(
+        std::move(args), loader->quant_args(), tokenizer.get());
     result = impl_->init_model(std::move(loader),
                                std::move(context),
                                std::move(tokenizer),

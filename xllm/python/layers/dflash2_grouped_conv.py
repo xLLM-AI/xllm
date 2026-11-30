@@ -26,7 +26,7 @@ class DFlash2GroupedConv(nn.Module):
         hidden_size: int,
         taps: int,
         group_size: int,
-        num_speculative_tokens: int,
+        num_decode_tokens_per_req: int,
         dtype: torch.dtype,
         device: torch.device,
     ) -> None:
@@ -36,7 +36,7 @@ class DFlash2GroupedConv(nn.Module):
         if hidden_size % group_size:
             raise ValueError("DFlash2 conv_group_size must divide hidden_size")
 
-        self.num_speculative_tokens = num_speculative_tokens
+        self.num_decode_tokens_per_req = num_decode_tokens_per_req
         self.taps = taps
         self.group_size = group_size
         self.num_groups = hidden_size // group_size
@@ -76,16 +76,17 @@ class DFlash2GroupedConv(nn.Module):
         num_tokens = hidden_states.size(0)
         if delta.shape != (num_tokens, self.taps, self.num_groups):
             raise ValueError("DFlash2 convolution coefficient shape mismatch")
-        num_decoding_tokens = self.num_speculative_tokens + 1
-        if num_tokens % num_decoding_tokens:
+        if num_tokens % self.num_decode_tokens_per_req:
             raise ValueError("DFlash2 convolution rows must contain complete sequence blocks")
 
         blocks = hidden_states.view(num_tokens, self.num_groups, self.group_size)
         coefficients = self.base_kernel[side].view(1, self.taps, self.num_groups, self.group_size) + delta.unsqueeze(-1)
         output = coefficients[:, 0] * blocks
-        positions = torch.arange(num_tokens, dtype=torch.long, device=hidden_states.device) % num_decoding_tokens
+        positions = (
+            torch.arange(num_tokens, dtype=torch.long, device=hidden_states.device) % self.num_decode_tokens_per_req
+        )
 
-        for tap in range(1, min(self.taps, num_decoding_tokens, num_tokens)):
+        for tap in range(1, min(self.taps, self.num_decode_tokens_per_req, num_tokens)):
             valid = positions[tap:].ge(tap).view(num_tokens - tap, 1, 1).to(hidden_states.dtype)
             output[tap:].add_(coefficients[tap:, tap] * blocks[:-tap] * valid)
         return output.flatten(start_dim=1)

@@ -74,7 +74,7 @@ class EplbInitWorker final : public LLMWorkerImpl {
  public:
   using LLMWorkerImpl::LLMWorkerImpl;
 
-  bool initialize_model(int32_t num_speculative_tokens) {
+  bool initialize_model() {
     constexpr const char* kModelType = "eplb_worker_load_test";
     static const bool registered = ModelRegistry::register_causallm_factory(
         kModelType, "native", [](const ModelContext& context) {
@@ -83,11 +83,11 @@ class EplbInitWorker final : public LLMWorkerImpl {
     if (!registered) {
       return false;
     }
-    context_ = make_context(num_speculative_tokens);
+    context_ = make_context();
     return init_model(context_);
   }
 
-  ModelContext make_context(int32_t num_speculative_tokens) {
+  ModelContext make_context() {
     ModelArgs args;
     args.model_type("eplb_worker_load_test")
         .dtype("float32")
@@ -96,7 +96,6 @@ class EplbInitWorker final : public LLMWorkerImpl {
         .n_routed_experts(4);
     return load_model_config(std::move(args),
                              QuantArgs{},
-                             num_speculative_tokens,
                              /*tokenizer=*/nullptr);
   }
 
@@ -174,10 +173,8 @@ TEST_F(EplbWorkerOptionsTest,
     draft_options.eplb_worker_config(EplbWorkerConfig{});
     parallel_args.eplb_worker_config(EplbWorkerConfig{});
 
-    ModelContext target_context =
-        target.make_context(/*num_speculative_tokens=*/4);
-    ModelContext draft_context =
-        draft.make_context(/*num_speculative_tokens=*/0);
+    ModelContext target_context = target.make_context();
+    ModelContext draft_context = draft.make_context();
     const ModelContext copied_context = target_context;
     const ModelContext quantized_context =
         draft_context.with_quant_args(QuantArgs{});
@@ -197,10 +194,6 @@ TEST_F(EplbWorkerOptionsTest,
     EXPECT_TRUE(draft.options().is_draft_engine());
     EXPECT_EQ(target.options().num_speculative_tokens(), 4);
     EXPECT_EQ(draft.options().num_speculative_tokens(), 4);
-    EXPECT_EQ(target_context.num_speculative_tokens(), 4);
-    EXPECT_EQ(draft_context.num_speculative_tokens(), 0);
-    EXPECT_EQ(copied_context.num_speculative_tokens(), 4);
-    EXPECT_EQ(quantized_context.num_speculative_tokens(), 0);
   }
 }
 
@@ -238,10 +231,8 @@ TEST_F(EplbWorkerOptionsTest,
   target_options.max_tokens_per_batch(99).max_seqs_per_batch(99);
   draft_options.max_tokens_per_batch(99).max_seqs_per_batch(99);
 
-  const ModelContext target_context =
-      target.make_context(/*num_speculative_tokens=*/4);
-  const ModelContext draft_context =
-      draft.make_context(/*num_speculative_tokens=*/0);
+  const ModelContext target_context = target.make_context();
+  const ModelContext draft_context = draft.make_context();
   scheduler_config.max_tokens_per_batch(2).max_seqs_per_batch(2);
   const ModelContext parallel_context =
       target_context.with_parallel_args(parallel_args);
@@ -254,8 +245,8 @@ TEST_F(EplbWorkerOptionsTest,
   EXPECT_EQ(draft_context.batch_limits().max_seqs_per_batch, 3);
   EXPECT_EQ(quant_context.batch_limits().max_tokens_per_batch, 9);
   EXPECT_EQ(quant_context.batch_limits().max_seqs_per_batch, 3);
-  EXPECT_EQ(target_context.num_speculative_tokens(), 4);
-  EXPECT_EQ(draft_context.num_speculative_tokens(), 0);
+  EXPECT_EQ(target_context.num_decode_tokens_per_req(), 5);
+  EXPECT_EQ(draft_context.num_decode_tokens_per_req(), 1);
 
   // Capture more rows than the conflicting singleton permits.
   ModelArgs capture_args;
@@ -300,10 +291,8 @@ TEST_F(EplbWorkerOptionsTest,
     target_options.enable_fia_decode(!enable_fia_decode);
     draft_options.enable_fia_decode(enable_fia_decode);
 
-    const ModelContext target_context =
-        target.make_context(/*num_speculative_tokens=*/4);
-    const ModelContext draft_context =
-        draft.make_context(/*num_speculative_tokens=*/0);
+    const ModelContext target_context = target.make_context();
+    const ModelContext draft_context = draft.make_context();
     execution_config.enable_fia_decode(enable_fia_decode);
     const ModelContext parallel_context =
         target_context.with_parallel_args(parallel_args);
@@ -313,8 +302,6 @@ TEST_F(EplbWorkerOptionsTest,
     EXPECT_EQ(parallel_context.enable_fia_decode(), enable_fia_decode);
     EXPECT_EQ(draft_context.enable_fia_decode(), !enable_fia_decode);
     EXPECT_EQ(quant_context.enable_fia_decode(), !enable_fia_decode);
-    EXPECT_EQ(target_context.num_speculative_tokens(), 4);
-    EXPECT_EQ(draft_context.num_speculative_tokens(), 0);
   }
 }
 
@@ -339,10 +326,8 @@ TEST_F(EplbWorkerOptionsTest, ModelImplementationFollowsTargetAndDraftOptions) {
     target_options.model_impl("other");
     draft_options.model_impl("other");
 
-    const ModelContext target_context =
-        target.make_context(/*num_speculative_tokens=*/4);
-    const ModelContext draft_context =
-        draft.make_context(/*num_speculative_tokens=*/0);
+    const ModelContext target_context = target.make_context();
+    const ModelContext draft_context = draft.make_context();
     EXPECT_EQ(target_context.get_model_impl(), implementation);
     EXPECT_EQ(draft_context.get_model_impl(), implementation);
     const ModelContext derived_context =
@@ -410,8 +395,8 @@ TEST_F(EplbWorkerOptionsTest,
     target_options.eplb_worker_config(EplbWorkerConfig{});
     draft_options.eplb_worker_config(EplbWorkerConfig{});
 
-    ASSERT_TRUE(target.initialize_model(/*num_speculative_tokens=*/4));
-    ASSERT_TRUE(draft.initialize_model(/*num_speculative_tokens=*/0));
+    ASSERT_TRUE(target.initialize_model());
+    ASSERT_TRUE(draft.initialize_model());
     EXPECT_EQ(target.has_eplb_executor(), enabled);
     EXPECT_FALSE(draft.has_eplb_executor());
     EXPECT_EQ(target.expert_load_data().defined(), enabled);

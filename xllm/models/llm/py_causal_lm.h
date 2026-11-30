@@ -40,14 +40,10 @@ class MegaMoeCommResource;
 #endif
 
 namespace detail {
-int64_t python_mega_moe_max_num_tokens_per_rank(int64_t max_seqs_per_batch,
-                                                int64_t num_speculative_tokens,
-                                                int64_t dp_size);
-
-int64_t python_qwen3_5_mega_moe_max_num_tokens_per_rank(
-    int64_t max_tokens_per_batch,
+int64_t python_mega_moe_max_num_tokens_per_rank(
     int64_t max_seqs_per_batch,
-    int64_t num_speculative_tokens);
+    int64_t num_decode_tokens_per_req,
+    int64_t dp_size);
 }  // namespace detail
 
 // Inherits CausalVLM so that ``--backend vlm --model_impl python`` can route a
@@ -111,6 +107,8 @@ class __attribute__((visibility("hidden"))) PyCausalLM : public CausalVLM {
   void update_expert_weight(int32_t layer_id) override;
   bool last_prepare_expert_weight_ok(int32_t layer_id) const override;
 
+  bool has_own_lm_head() const override;
+  void rotate_context_projection(CausalLM& target) override;
   void share_lm_head(CausalLM& target) override;
   void share_embed_tokens(CausalLM& target) override;
 
@@ -137,6 +135,8 @@ class __attribute__((visibility("hidden"))) PyCausalLM : public CausalVLM {
 
  private:
   pybind11::dict build_config_dict(const ModelContext& context) const;
+
+  void call_draft_method(const char* method, CausalLM& target);
 
   ModelArgs model_args_;
   std::string python_model_name_;

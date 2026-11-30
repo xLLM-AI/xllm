@@ -14,11 +14,6 @@
 
 """Public interfaces for Python model weight loading."""
 
-from .draft_weight_loader import (
-    load_draft_embedding_if_present,
-    load_draft_lm_head_if_present,
-    load_missing_draft_vocab_from_quarot_target,
-)
 from .model_weight_loader import ModelWeightLoader
 from .module_loaders import (
     load_causal_lm_weights,
@@ -51,8 +46,5 @@ __all__ = [
     "gqa_qkv_shards",
     "load_causal_lm_weights",
     "load_gqa_fused_attention",
-    "load_draft_lm_head_if_present",
-    "load_missing_draft_vocab_from_quarot_target",
-    "load_draft_embedding_if_present",
     "shard_tensor",
 ]

@@ -1161,20 +1161,13 @@ folly::SemiFuture<bool> WorkerImpl::init_model_async(
   return future;
 }
 
-std::unique_ptr<ModelLoader> WorkerImpl::create_model_loader(
-    const std::string& model_weights_path) const {
-  if (options_.backend() == "vlm") {
-    return ModelLoader::create(model_weights_path, options_.backend());
-  }
-  return ModelLoader::create(model_weights_path);
-}
-
 bool WorkerImpl::virtual_memory_sleep(MasterStatus master_status) {
   // The memory for kvcache and model weights from hbm is released by the
   // virtual memory manager;
   if (master_status == MasterStatus::LIGHT_SLEEP) {
     // only load model weights to host memory.
-    auto model_loader = create_model_loader(model_weights_path_);
+    auto model_loader =
+        ModelLoader::create(model_weights_path_, options_.backend());
     model_->lazy_load_model(std::move(model_loader));
   } else if (master_status == MasterStatus::DEEP_SLEEP) {
     // only release model weights from host memory.
@@ -1297,7 +1290,7 @@ bool WorkerImpl::wakeup(const WakeupOptions& options) {
     if (options.master_status == MasterStatus::LIGHT_SLEEP) {
       model_->reload_model_weights();
     } else if (options.master_status == MasterStatus::DEEP_SLEEP) {
-      load_model(create_model_loader(model_weights_path_));
+      load_model(ModelLoader::create(model_weights_path_, options_.backend()));
     }
     return true;
   });
@@ -1367,12 +1360,11 @@ bool WorkerImpl::init_model(const std::string& model_weights_path,
       master_status, [this, &model_weights_path, random_seed, master_status]() {
         ::xllm::ExecutionConfig::get_instance().random_seed(random_seed);
         device_.set_seed(random_seed);
-        auto loader = create_model_loader(model_weights_path);
+        auto loader =
+            ModelLoader::create(model_weights_path, options_.backend());
         auto tokenizer = loader->tokenizer();
-        auto context = load_model_config(loader->model_args(),
-                                         loader->quant_args(),
-                                         options_.num_speculative_tokens(),
-                                         tokenizer.get());
+        auto context = load_model_config(
+            loader->model_args(), loader->quant_args(), tokenizer.get());
         return init_model_impl(std::move(loader),
                                std::move(context),
                                std::move(tokenizer),
@@ -1397,7 +1389,6 @@ bool WorkerImpl::init_model(std::unique_ptr<ModelLoader> loader,
 
 ModelContext WorkerImpl::load_model_config(ModelArgs args,
                                            const QuantArgs& quant_args,
-                                           int32_t num_speculative_tokens,
                                            Tokenizer* tokenizer) {
   validate_shared_kv_cache_config(args, options_, parallel_args_);
   const bool embedding_mode = options_.task_type() == "embed";
@@ -1428,11 +1419,13 @@ ModelContext WorkerImpl::load_model_config(ModelArgs args,
       args,
       quant_args,
       tensor_options,
-      num_speculative_tokens,
+      options_.num_speculative_tokens(),
       options_.enable_chunked_prefill(),
       ModelBatchLimits{.max_tokens_per_batch = options_.max_tokens_per_batch(),
                        .max_seqs_per_batch = options_.max_seqs_per_batch()},
-      options_.enable_fia_decode());
+      options_.enable_fia_decode(),
+      options_.is_draft_engine(),
+      options_.speculative_algorithm());
   context.set_model_impl(options_.model_impl());
   context.set_extension_impl(options_.extension_impl());
   context.set_model_id(options_.model_id());

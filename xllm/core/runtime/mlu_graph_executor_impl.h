@@ -37,8 +37,7 @@ class GraphPersistentParam final {
  public:
   GraphPersistentParam(const ModelArgs& args,
                        const torch::Device& device,
-                       const runtime::Options& options,
-                       const MtpModelCapabilities& capabilities);
+                       const runtime::Options& options);
 
   ~GraphPersistentParam() = default;
 
@@ -141,7 +140,6 @@ class MluGraphExecutorImpl final : public ExecutorImpl {
                         const torch::Tensor& positions,
                         std::vector<KVCache>& kv_caches,
                         const ModelParamsView& params);
-  void init_param_once();
   void log_memory_after_capture();
 
   CausalLM* model_;  // not owned
@@ -158,7 +156,7 @@ class MluGraphExecutorImpl final : public ExecutorImpl {
   std::unique_ptr<MluGraphPlanner> planner_;
   ProcessGroup* dp_group_ = nullptr;
   GraphActionWorkspace graph_action_workspace_;
-  MtpModelCapabilities mtp_capabilities_;
+  GraphContextPolicy graph_context_policy_;
 
   std::unordered_map<GraphKey, std::unique_ptr<MluGraph>, GraphKeyHash> graphs_;
   std::unique_ptr<GraphPersistentParam> persistent_param_;

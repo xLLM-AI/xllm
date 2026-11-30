@@ -56,47 +56,28 @@ class _DSparkQuantAwareLinear(QLinear):
 class DeepseekV4DSparkConfig(DeepseekV4Config):
     """DeepSeek-V4 target configuration narrowed to its DSpark draft."""
 
-    dspark_num_layers: int = 0
-    dspark_target_layer_ids: tuple[int, ...] = ()
-    dspark_noise_token_id: int = 0
+    draft_vocab_size: int = 0
     markov_rank: int = 0
-    enable_confidence_head: bool = False
-    confidence_head_with_markov: bool = True
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> DeepseekV4DSparkConfig:
-        base = DeepseekV4Config.from_dict(d)
-        target_layer_ids = tuple(int(layer_id) for layer_id in d.get("dspark_target_layer_ids", ()))
-        num_layers = int(d.get("dspark_num_layers", len(target_layer_ids)))
-        values = dict(base.__dict__)
-        values.update(
-            model_type="deepseek_v4_dspark",
-            n_layers=num_layers,
-            n_hash_layers=0,
-            compress_ratios=[1] * num_layers,
-            dspark_num_layers=num_layers,
-            dspark_target_layer_ids=target_layer_ids,
-            dspark_noise_token_id=int(d.get("dspark_noise_token_id", 0)),
-            markov_rank=int(d.get("markov_rank", d.get("dspark_markov_rank", 0))),
-            enable_confidence_head=bool(d.get("enable_confidence_head", False)),
-            # DeepSeek-V4 DSpark checkpoints always carry a markov (no-bias)
-            # confidence head: the C++ side initializes it with
-            # with_markov=true unconditionally (deepseek_v4_dspark.h). The
-            # reflected confidence_head_with_markov key is NOT consulted —
-            # ModelArgs defaults it to false and no worker sets it, so a
-            # plumb-through would build a [1, hidden] module for a
-            # [1, hidden + markov_rank] checkpoint.
-            confidence_head_with_markov=True,
-        )
-        return cls(**values)
-
-    def validate(self) -> None:
-        if self.dspark_num_layers <= 0:
-            raise ValueError("DeepSeek-V4 DSpark requires dspark_num_layers > 0")
-        if self.dspark_target_layer_ids and len(self.dspark_target_layer_ids) != self.dspark_num_layers:
-            raise ValueError("DeepSeek-V4 DSpark target layer count must match dspark_num_layers")
-        if self.markov_rank <= 0:
+        config = super().from_dict(d)
+        target_layer_ids = d.get("dspark_target_layer_ids")
+        if target_layer_ids is not None:
+            config.n_layers = len(target_layer_ids)
+        else:
+            draft_layers = d.get("n_layers", 0) if config.model_type == "deepseek_v4_dspark" else 0
+            config.n_layers = int(d.get("dspark_num_layers", draft_layers))
+        config.model_type = "deepseek_v4_dspark"
+        config.n_hash_layers = 0
+        config.compress_ratios = [1] * config.n_layers
+        config.draft_vocab_size = int(d.get("draft_vocab_size", config.vocab_size))
+        config.markov_rank = int(d.get("markov_rank", d.get("dspark_markov_rank", 0)))
+        if config.n_layers <= 0:
+            raise ValueError("DeepSeek-V4 DSpark requires at least one draft layer")
+        if config.markov_rank <= 0:
             raise ValueError("DeepSeek-V4 DSpark requires dspark_markov_rank > 0")
+        return config
 
 
 class DeepseekV4DSparkModel(DeepseekV4Model):
@@ -110,7 +91,7 @@ class DeepseekV4DSparkModel(DeepseekV4Model):
     ) -> None:
         super().__init__(cfg, dtype, device)
         self.main_proj = _DSparkQuantAwareLinear(
-            cfg.hidden_size * cfg.dspark_num_layers,
+            cfg.hidden_size * cfg.n_layers,
             cfg.hidden_size,
             dtype=dtype,
             device=device,
@@ -135,11 +116,9 @@ class DeepseekV4DSparkModel(DeepseekV4Model):
     ) -> torch.Tensor | None:
         if len(kv_caches) != len(self.layers):
             raise ValueError("DeepSeek-V4 DSpark cache/layer count mismatch")
-        expected_width = self.cfg.hidden_size * self.cfg.dspark_num_layers
+        expected_width = self.main_proj.in_features
         if target_hidden.size(-1) != expected_width:
-            raise ValueError(
-                f"DeepSeek-V4 DSpark target hidden width must equal dspark_num_layers * hidden_size ({expected_width})"
-            )
+            raise ValueError(f"DeepSeek-V4 DSpark target hidden width must be {expected_width}")
 
         projected = self.main_norm(self.main_proj(target_hidden))
         positions = positions.to(torch.int64).contiguous()
@@ -168,26 +147,23 @@ class DeepseekV4DSparkForCausalLM(
 
     def __init__(self, config: dict[str, Any]) -> None:
         cfg = DeepseekV4DSparkConfig.from_dict(config)
-        cfg.validate()
+        if cfg.draft_vocab_size <= 0 or cfg.draft_vocab_size % cfg.tp_size:
+            raise ValueError("draft_vocab_size must be positive and divisible by tp_size")
         dtype = self.resolve_dtype(config.get("dtype") or config.get("torch_dtype"))
         device = torch.device(config.get("device", "npu:0"))
         DSparkForCausalLMBase.__init__(
             self,
             vocab_size=cfg.vocab_size,
-            draft_vocab_size=cfg.vocab_size,
+            draft_vocab_size=cfg.draft_vocab_size,
             markov_rank=cfg.markov_rank,
-            hidden_size=cfg.hidden_size,
-            enable_confidence_head=cfg.enable_confidence_head,
-            confidence_head_with_markov=cfg.confidence_head_with_markov,
             dtype=dtype,
             device=device,
-            confidence_head_bias=False,
         )
         self.cfg = cfg
         self.model = DeepseekV4DSparkModel(cfg, dtype, device)
         self.lm_head = _DSparkQuantAwareLinear(
             cfg.hidden_size,
-            cfg.vocab_size // cfg.tp_size,
+            cfg.draft_vocab_size // cfg.tp_size,
             dtype=dtype,
             device=device,
             kind="dynamic",
@@ -335,15 +311,6 @@ class DeepseekV4DSparkForCausalLM(
                     loader,
                     last_prefix + "markov_head." + name,
                     f"DeepSeek-V4 DSpark Markov {name}",
-                ),
-            )
-        if self.confidence_head is not None:
-            loader.copy_in(
-                "confidence_head.proj.weight",
-                _require_tensor(
-                    loader,
-                    last_prefix + "confidence_head.proj.weight",
-                    "DeepSeek-V4 DSpark confidence projection",
                 ),
             )
 

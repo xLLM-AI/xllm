@@ -94,7 +94,6 @@ def test_config_from_dict_reads_dsv4_fields() -> None:
     assert cfg.index_topk == 512
     assert cfg.rope_scaling_factor == 16.0
     assert cfg.layers_to_capture == ()
-    assert cfg.num_speculative_tokens == 0
 
 
 def test_config_prefers_dsv4_model_args_over_zero_legacy_rope_fields() -> None:
@@ -129,19 +128,6 @@ def test_config_prefers_dsv4_model_args_over_zero_legacy_rope_fields() -> None:
 def test_config_accepts_native_and_legacy_hash_layer_fields(fields: dict, expected: int) -> None:
     cfg = DeepseekV4Config.from_dict({**_DSV4_CONFIG, **fields})
     assert cfg.n_hash_layers == expected
-
-
-def test_config_reads_target_hidden_capture_fields() -> None:
-    cfg = DeepseekV4Config.from_dict(
-        {
-            **_DSV4_CONFIG,
-            "layers_to_capture": [7, 3],
-            "num_speculative_tokens": 4,
-        }
-    )
-
-    assert cfg.layers_to_capture == (7, 3)
-    assert cfg.num_speculative_tokens == 4
 
 
 def test_rotary_cache_matches_cpp_cpu_float32_construction() -> None:
@@ -409,7 +395,7 @@ def _capture_test_model(
     monkeypatch: pytest.MonkeyPatch,
     *,
     layers_to_capture: tuple[int, ...],
-    num_speculative_tokens: int,
+    capture_pre_hc_head: bool = False,
     cp_size: int = 1,
     cp_rank: int = 0,
 ) -> DeepseekV4Model:
@@ -464,7 +450,7 @@ def _capture_test_model(
         hc_mult=2,
         compress_ratios=(1,),
         layers_to_capture=layers_to_capture,
-        num_speculative_tokens=num_speculative_tokens,
+        capture_pre_hc_head=capture_pre_hc_head,
     )
     model.embed_tokens = Embedding()
     model.layers = torch.nn.ModuleList([Layer()])
@@ -481,24 +467,31 @@ def _capture_test_model(
     return model
 
 
-def test_model_returns_pre_hc_hidden_for_mtp_target(
+@pytest.mark.parametrize("capture_pre_hc_head", [False, True])
+def test_model_returns_pre_hc_hidden_when_enabled(
     monkeypatch: pytest.MonkeyPatch,
+    capture_pre_hc_head: bool,
 ) -> None:
     model = _capture_test_model(
         monkeypatch,
         layers_to_capture=(),
-        num_speculative_tokens=1,
+        capture_pre_hc_head=capture_pre_hc_head,
     )
     input_ids = torch.tensor([1, 2])
     embedded = model.embed_tokens(input_ids)
 
     output = model(input_ids, torch.tensor([0, 1]))
 
-    assert isinstance(output, tuple)
-    hidden, target_hidden = output
     expected_streams = embedded.unsqueeze(1).expand(-1, 2, -1) + 1.0
-    torch.testing.assert_close(target_hidden, expected_streams.flatten(1))
-    torch.testing.assert_close(hidden, expected_streams.mean(dim=1) + 5.0)
+    expected_hidden = expected_streams.mean(dim=1) + 5.0
+    if not capture_pre_hc_head:
+        assert isinstance(output, torch.Tensor)
+        torch.testing.assert_close(output, expected_hidden)
+    else:
+        assert isinstance(output, tuple)
+        hidden, target_hidden = output
+        torch.testing.assert_close(hidden, expected_hidden)
+        torch.testing.assert_close(target_hidden, expected_streams.flatten(1))
 
 
 def test_layer_capture_takes_precedence_over_mtp_target_hidden(
@@ -507,7 +500,7 @@ def test_layer_capture_takes_precedence_over_mtp_target_hidden(
     model = _capture_test_model(
         monkeypatch,
         layers_to_capture=(0,),
-        num_speculative_tokens=1,
+        capture_pre_hc_head=True,
     )
     input_ids = torch.tensor([1, 2])
     embedded = model.embed_tokens(input_ids)
@@ -534,7 +527,6 @@ def test_layer_capture_restores_global_rows_with_context_parallelism(
     model = _capture_test_model(
         monkeypatch,
         layers_to_capture=(0,),
-        num_speculative_tokens=1,
         cp_size=2,
         cp_rank=cp_rank,
     )

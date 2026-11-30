@@ -44,12 +44,11 @@ def test_dspark_context_kv_writes_real_decoder_layer_cache(
             "max_position_embeddings": 8,
             "moe_intermediate_size": 4,
             "first_k_dense_replace": 2,
-            "dspark_num_layers": 1,
-            "dspark_target_layer_ids": [7],
+            "model_type": "deepseek_v4_dspark",
+            "n_layers": 1,
             "dspark_markov_rank": 4,
         }
     )
-    config.validate()
     model = DeepseekV4DSparkModel(config, torch.float32, torch.device("cpu"))
     model.main_proj = torch.nn.Linear(4, 4, bias=False)
     model.main_proj.weight.data.copy_(torch.eye(4))

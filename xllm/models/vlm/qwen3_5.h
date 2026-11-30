@@ -55,7 +55,7 @@ class Qwen3_5ModelImpl final
  public:
   Qwen3_5ModelImpl(const ModelContext& context)
       : LlmModelImplBase<layer::Qwen3_5DecoderLayer>(context.get_model_args()) {
-    auto model_args = context.get_model_args();
+    const auto& model_args = context.get_model_args();
     auto options = context.get_tensor_options();
     auto parallel_args = context.get_parallel_args();
     dp_size_ = parallel_args.dp_size();

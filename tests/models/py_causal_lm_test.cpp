@@ -79,17 +79,17 @@ class BridgeTestModel:
 TEST(PyCausalLMMegaMoeCapacityTest, DecodeCoversGraphAndEagerFallbackLayouts) {
   EXPECT_EQ(python_mega_moe_max_num_tokens_per_rank(
                 /*max_seqs_per_batch=*/16,
-                /*num_speculative_tokens=*/0,
+                /*num_decode_tokens_per_req=*/1,
                 /*dp_size=*/1),
             16);
   EXPECT_EQ(python_mega_moe_max_num_tokens_per_rank(
                 /*max_seqs_per_batch=*/16,
-                /*num_speculative_tokens=*/0,
+                /*num_decode_tokens_per_req=*/1,
                 /*dp_size=*/16),
             31);
   EXPECT_EQ(python_mega_moe_max_num_tokens_per_rank(
                 /*max_seqs_per_batch=*/17,
-                /*num_speculative_tokens=*/0,
+                /*num_decode_tokens_per_req=*/1,
                 /*dp_size=*/16),
             32);
 }
@@ -97,28 +97,14 @@ TEST(PyCausalLMMegaMoeCapacityTest, DecodeCoversGraphAndEagerFallbackLayouts) {
 TEST(PyCausalLMMegaMoeCapacityTest, SpeculativeDecodeScalesRowsBySpecWidth) {
   EXPECT_EQ(python_mega_moe_max_num_tokens_per_rank(
                 /*max_seqs_per_batch=*/16,
-                /*num_speculative_tokens=*/3,
+                /*num_decode_tokens_per_req=*/4,
                 /*dp_size=*/16),
             79);
   EXPECT_EQ(python_mega_moe_max_num_tokens_per_rank(
                 /*max_seqs_per_batch=*/17,
-                /*num_speculative_tokens=*/3,
+                /*num_decode_tokens_per_req=*/4,
                 /*dp_size=*/16),
             128);
-}
-
-TEST(PyCausalLMMegaMoeCapacityTest,
-     Qwen35CoversPrefillAndSpeculativeDecodeWithoutDpGather) {
-  EXPECT_EQ(python_qwen3_5_mega_moe_max_num_tokens_per_rank(
-                /*max_tokens_per_batch=*/4096,
-                /*max_seqs_per_batch=*/256,
-                /*num_speculative_tokens=*/3),
-            4096);
-  EXPECT_EQ(python_qwen3_5_mega_moe_max_num_tokens_per_rank(
-                /*max_tokens_per_batch=*/1024,
-                /*max_seqs_per_batch=*/512,
-                /*num_speculative_tokens=*/4),
-            2560);
 }
 
 // Shared scaffolding for tests that construct a PyCausalLM: registers the
@@ -128,7 +114,9 @@ TEST(PyCausalLMMegaMoeCapacityTest,
 ModelContext make_bridge_model_context(const char* model_type,
                                        ModelArgs model_args = {},
                                        EplbWorkerConfig eplb_config = {},
-                                       int32_t num_speculative_tokens = 0) {
+                                       int32_t num_speculative_tokens = 0,
+                                       std::string speculative_algorithm = {},
+                                       bool is_draft_engine = false) {
   {
     py::gil_scoped_acquire gil;
     // Idempotent, but run the py::exec/registry writes only once across the
@@ -162,7 +150,12 @@ ModelContext make_bridge_model_context(const char* model_type,
       model_args,
       QuantArgs(),
       torch::TensorOptions().device(torch::kCPU).dtype(torch::kFloat32),
-      num_speculative_tokens);
+      num_speculative_tokens,
+      /*enable_chunked_prefill=*/true,
+      ModelBatchLimits{},
+      /*enable_fia_decode=*/false,
+      is_draft_engine,
+      std::move(speculative_algorithm));
 }
 
 TEST(PyCausalLMConfigBridgeTest,
@@ -342,7 +335,9 @@ TEST(PyCausalLMConfigBridgeTest, PreservesBlockDraftWindowEnablement) {
         make_bridge_model_context(model_type,
                                   std::move(args),
                                   {},
-                                  /*num_speculative_tokens=*/3);
+                                  /*num_speculative_tokens=*/3,
+                                  draft_type,
+                                  /*is_draft_engine=*/true);
     PyCausalLM model(context, kBridgeTestModelType);
     py::gil_scoped_acquire gil;
     const char* module = is_dflash2 ? "xllm.python.models.qwen3_dflash2"

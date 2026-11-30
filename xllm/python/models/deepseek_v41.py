@@ -931,6 +931,8 @@ class DeepseekV41ForCausalLM(PyModelBase):
         dtype = self.resolve_dtype(config.get("dtype") or config.get("torch_dtype"))
         device = torch.device(config.get("device", "npu:0"))
         self.model = DeepseekV41Model(self.cfg, dtype, device, self.quant_mode, config)
+        if self.model.engram_gate_unrotate is not None:
+            self.hidden_rotation = self.model.engram_gate_unrotate.T
         tp = self.cfg.tp_size
         self.lm_head = ColumnParallelLinear(
             self.cfg.hidden_size,

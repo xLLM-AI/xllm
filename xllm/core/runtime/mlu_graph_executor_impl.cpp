@@ -26,15 +26,18 @@ limitations under the License.
 #include <iomanip>
 #include <sstream>
 #include <string>
+#include <string_view>
 
 #include "common/global_flags.h"
 #include "common/metrics.h"
 #include "compiler/triton/include/jit_kernel.h"
 #include "core/common/constants.h"
+#include "core/framework/model/model_type.h"
 #include "core/framework/model/seq_lens.h"
 #include "core/framework/parallel_state/process_group.h"
 #include "core/runtime/graph_execution_input.h"
 #include "core/util/tensor_options.h"
+#include "models/model_registry.h"
 #include "runtime/decode_graph_bucket.h"
 #include "util/utils.h"
 
@@ -217,17 +220,27 @@ void log_eager_reason(xllm::mlu::EagerReason reason) {
 }  // namespace
 
 namespace xllm::mlu {
+namespace {
 
-GraphPersistentParam::GraphPersistentParam(
-    const ModelArgs& args,
-    const torch::Device& device,
-    const runtime::Options& options,
-    const MtpModelCapabilities& capabilities) {
-  const int64_t graph_tokens_capacity =
-      get_graph_token_capacity(options, capabilities);
+GraphContextPolicy get_graph_context_policy(std::string_view model_type) {
+  if (is_glm5_next_family(model_type)) {
+    return GraphContextPolicy::KPOOL_FIXED;
+  }
+  return is_qwen3_5_target_model_type(model_type) ||
+                 is_qwen3_5_mtp_model_type(model_type)
+             ? GraphContextPolicy::QWEN_FULL_ATTENTION
+             : GraphContextPolicy::MAX_CONTEXT;
+}
+
+}  // namespace
+
+GraphPersistentParam::GraphPersistentParam(const ModelArgs& args,
+                                           const torch::Device& device,
+                                           const runtime::Options& options) {
+  const int64_t graph_tokens_capacity = get_graph_token_capacity(
+      options, get_graph_context_policy(args.model_type()));
   const int64_t max_tokens =
       std::max<int64_t>(options.max_tokens_per_batch(), graph_tokens_capacity);
-  const int64_t max_seq_lens = graph_tokens_capacity;
   const int64_t max_seq_len = args.max_position_embeddings();
   const uint32_t block_size = options.block_size();
   const int64_t max_num_blocks_per_req =
@@ -251,12 +264,12 @@ GraphPersistentParam::GraphPersistentParam(
   new_cache_slots_ = torch::zeros({max_tokens}, int_tensor_options);
   block_table_ = torch::zeros({graph_tokens_capacity, max_num_blocks_per_req},
                               int_tensor_options);
-  q_seq_lens_ = torch::zeros({max_seq_lens}, int_tensor_options);
-  kv_seq_lens_ = torch::zeros({max_seq_lens}, int_tensor_options);
+  q_seq_lens_ = torch::zeros({graph_tokens_capacity}, int_tensor_options);
+  kv_seq_lens_ = torch::zeros({graph_tokens_capacity}, int_tensor_options);
   // Padding decode rows can still execute stateful graph kernels. Point them
   // at the reserved padding slot so they cannot update a live request state.
-  linear_state_indices_ =
-      torch::full({max_seq_lens}, kPaddingLinearStateId, int_tensor_options);
+  linear_state_indices_ = torch::full(
+      {graph_tokens_capacity}, kPaddingLinearStateId, int_tensor_options);
 }
 
 void GraphPersistentParam::bind_buffers(ModelParamsView& graph_params,
@@ -585,14 +598,9 @@ MluGraphExecutorImpl::MluGraphExecutorImpl(CausalLM* model,
       args_(args),
       device_(device),
       options_(options),
-      graph_pool_(torch_mlu::graph_pool_handle()) {
-  std::string model_name;
-  std::string resolve_error;
-  if (!resolve_model_registration_name(
-          args_.model_type(), &model_name, &resolve_error)) {
-    model_name = args_.model_type();
-  }
-  mtp_capabilities_ = ModelRegistry::get_mtp_capabilities(model_name);
+      graph_pool_(torch_mlu::graph_pool_handle()),
+      graph_context_policy_(get_graph_context_policy(args.model_type())) {
+  const auto& model_type = args_.model_type();
   int64_t history_capacity = 0;
   if (args_.max_position_embeddings() > 0) {
     history_capacity = (get_block_capacity(args_.max_position_embeddings(),
@@ -600,26 +608,20 @@ MluGraphExecutorImpl::MluGraphExecutorImpl(CausalLM* model,
                         1) *
                        options_.block_size();
   }
-  if (mtp_capabilities_.graph_context_policy ==
-      GraphContextPolicy::KPOOL_FIXED) {
+  if (graph_context_policy_ == GraphContextPolicy::KPOOL_FIXED) {
     history_capacity = ModelRegistry::get_graph_kv_capacity(
-        model_name, args_, history_capacity);
-  } else if (mtp_capabilities_.graph_context_policy ==
-             GraphContextPolicy::QWEN_FULL_ATTENTION) {
+        canonical_model_registration_name(model_type), args_, history_capacity);
+  } else if (graph_context_policy_ == GraphContextPolicy::QWEN_FULL_ATTENTION) {
     CHECK_GT(args_.max_position_embeddings(), 0)
         << "Qwen3.5 graph capture requires positive max_position_embeddings";
     history_capacity = args_.max_position_embeddings();
   }
   GraphPlannerConfig planner_config;
   planner_config.options = options_;
-  planner_config.capabilities = mtp_capabilities_;
+  planner_config.context_policy_ = graph_context_policy_;
   planner_config.state_required =
       model_ != nullptr && model_->requires_graph_forward_metadata();
   planner_config.history_capacity = history_capacity;
-  planner_config.max_tokens =
-      std::min<int64_t>(std::max<int64_t>(options_.max_tokens_for_graph_mode(),
-                                          options_.max_seqs_per_batch()),
-                        get_graph_token_capacity(options_, mtp_capabilities_));
   planner_ = std::make_unique<MluGraphPlanner>(std::move(planner_config));
 }
 
@@ -640,13 +642,6 @@ ModelOutput MluGraphExecutorImpl::run_eager(const torch::Tensor& tokens,
                         options_.enable_graph_aux_hidden_states());
   output.mtp_topk_state = std::move(result.mtp_topk_state);
   return output;
-}
-
-void MluGraphExecutorImpl::init_param_once() {
-  if (persistent_param_ == nullptr) {
-    persistent_param_ = std::make_unique<GraphPersistentParam>(
-        args_, device_, options_, mtp_capabilities_);
-  }
 }
 
 void MluGraphExecutorImpl::log_memory_after_capture() {
@@ -736,30 +731,30 @@ ModelOutput MluGraphExecutorImpl::run(const torch::Tensor& tokens,
     }
     return run_eager(tokens, positions, kv_caches, params);
   }
-  if (action == GraphAction::CAPTURE &&
-      params.embedding.input_embedding.defined()) {
-    CHECK(params.embedding.input_embedding.device() == device_)
-        << "input_embedding graph input device changed";
-  }
-  init_param_once();
   ModelOutput result;
-  if (action == GraphAction::REPLAY && existing != nullptr) {
+  if (action == GraphAction::REPLAY) {
     existing->update_input_buffer(model_, tokens, positions, params);
     result = existing->replay();
   } else {
+    if (params.embedding.input_embedding.defined()) {
+      CHECK(params.embedding.input_embedding.device() == device_)
+          << "input_embedding graph input device changed";
+    }
+    if (persistent_param_ == nullptr) {
+      persistent_param_ =
+          std::make_unique<GraphPersistentParam>(args_, device_, options_);
+    }
     auto graph_input =
         prepare_graph_input(params, plan->layout.padded_num_tokens);
-    const bool is_target_verify = !options_.is_draft_engine() &&
-                                  params.meta.batch_forward_type.is_decode() &&
-                                  params.meta.q_max_seq_len > 1;
-    if (mtp_capabilities_.model_family == MtpModelFamily::GLM5 ||
-        mtp_capabilities_.model_family == MtpModelFamily::QWEN35) {
-      if (!is_target_verify && (params.num_accepted_tokens.defined() ||
-                                !params.num_accepted_tokens_host.empty())) {
-        auto& graph_params = graph_input.mutable_params();
-        graph_params.num_accepted_tokens = torch::Tensor();
-        graph_params.num_accepted_tokens_host.clear();
-      }
+    const bool is_target_verify =
+        !options_.is_draft_engine() && params.meta.q_max_seq_len > 1;
+    if (graph_context_policy_ != GraphContextPolicy::MAX_CONTEXT &&
+        !is_target_verify &&
+        (params.num_accepted_tokens.defined() ||
+         !params.num_accepted_tokens_host.empty())) {
+      auto& graph_params = graph_input.mutable_params();
+      graph_params.num_accepted_tokens = torch::Tensor();
+      graph_params.num_accepted_tokens_host.clear();
     }
 
     auto graph = std::make_unique<MluGraph>(persistent_param_.get(), *plan);

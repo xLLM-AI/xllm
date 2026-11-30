@@ -85,7 +85,8 @@ class DeepseekV4ModelImpl final
   explicit DeepseekV4ModelImpl(const ModelContext& context)
       : LlmModelImplBase<layer::DeepseekV4DecoderLayer>(
             context.get_model_args()),
-        is_aux_hidden_capture_enabled_(context.num_speculative_tokens() > 0) {
+        is_aux_hidden_capture_enabled_(!context.is_draft_engine() &&
+                                       context.num_speculative_tokens() > 0) {
     const ModelArgs& model_args = context.get_model_args();
     const torch::TensorOptions options = context.get_tensor_options();
     const ParallelArgs& parallel_args = context.get_parallel_args();

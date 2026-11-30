@@ -116,8 +116,6 @@ def _checkpoint_tensors() -> dict[str, torch.Tensor]:
         "norm.weight": torch.ones(4),
         "markov_head.markov_w1.weight": torch.full((8, 2), 8.0),
         "markov_head.markov_w2.weight": torch.full((8, 2), 9.0),
-        "confidence_head.proj.weight": torch.full((1, 6), 10.0),
-        "confidence_head.proj.bias": torch.full((1,), 11.0),
     }
 
 
@@ -128,12 +126,7 @@ def test_checkpoint_loads_dspark_heads(monkeypatch: pytest.MonkeyPatch) -> None:
         lambda weight: (weight, False),
         raising=False,
     )
-    model = Qwen3DSparkForCausalLM(
-        _config_dict(
-            enable_confidence_head=True,
-            confidence_head_with_markov=True,
-        )
-    )
+    model = Qwen3DSparkForCausalLM(_config_dict())
     tensors = _checkpoint_tensors()
 
     model.load_weights([_StateDict(tensors)], tp_rank=0, tp_size=1)
@@ -145,13 +138,4 @@ def test_checkpoint_loads_dspark_heads(monkeypatch: pytest.MonkeyPatch) -> None:
     torch.testing.assert_close(
         model.markov_head.markov_w2.weight,
         tensors["markov_head.markov_w2.weight"],
-    )
-    assert model.confidence_head is not None
-    torch.testing.assert_close(
-        model.confidence_head.proj.weight,
-        tensors["confidence_head.proj.weight"],
-    )
-    torch.testing.assert_close(
-        model.confidence_head.proj.bias,
-        tensors["confidence_head.proj.bias"],
     )

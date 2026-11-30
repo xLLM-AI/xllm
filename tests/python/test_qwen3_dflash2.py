@@ -40,7 +40,7 @@ def _config_dict(**overrides) -> dict:
         "sliding_window": 8,
         "vocab_size": 8,
         "draft_vocab_size": 8,
-        "num_speculative_tokens": 3,
+        "num_decode_tokens_per_req": 4,
         "dflash2_conv_group_size": 2,
         "dflash2_conv_kernel_size": 2,
         "dflash2_selector_rank": 2,
@@ -116,7 +116,7 @@ def test_config_accepts_nested_and_reflected_dflash_geometry() -> None:
 @pytest.mark.parametrize(
     ("overrides", "message"),
     [
-        ({"num_speculative_tokens": 0}, "geometry values"),
+        ({"num_decode_tokens_per_req": 1}, "geometry values"),
         ({"dflash2_conv_group_size": 3}, "must divide hidden_size"),
         ({"sliding_window": 0}, "positive sliding_window"),
         ({"dflash2_selector_top_k": 9}, "must not exceed vocab_size"),
@@ -135,7 +135,7 @@ def test_grouped_convolution_resets_history_at_block_boundaries() -> None:
         hidden_size=4,
         taps=2,
         group_size=2,
-        num_speculative_tokens=3,
+        num_decode_tokens_per_req=4,
         dtype=torch.float32,
         device=torch.device("cpu"),
     )
