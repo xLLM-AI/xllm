@@ -7,6 +7,10 @@ title: "Overview"
 
 ## Components and request flow
 
+![xLLM Service architecture](../../assets/service_arch.png)
+
+The original architecture diagram shows the responsibilities of scheduling, instance management and the event plane. The table below lists the components involved in a deployed request.
+
 | Component | Responsibility |
 | --- | --- |
 | HTTP service | Receives client requests, including `/v1/chat/completions` and `/v1/completions` |

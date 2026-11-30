@@ -36,8 +36,8 @@ xLLM-Service致力于为每一位用户和开发者提供开放的XX，因此无
     + 计划实现的功能
 
 ## 2. 配置开发环境
-+ 在开发之前，可以参考我们的 **[文档](http://xxx/docs/)**
-+ 关于环境配置，参见 **[Readme file](/README.md)**
++ 在开发之前，可以参考我们的 **[文档](https://docs.xllm-ai.com/zh/xllm_service/overview/)**
++ 关于环境配置，参见 **[Readme file](./README_zh.md)**
 
 ## 3. 项目构建和运行
 + 您可以运行如下样例：

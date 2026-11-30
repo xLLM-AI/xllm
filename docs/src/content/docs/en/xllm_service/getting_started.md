@@ -17,14 +17,21 @@ cd xllm
 git submodule update --init third_party/brpc third_party/cpprestsdk third_party/etcd_cpp_apiv3 \
     third_party/minja third_party/sentencepiece third_party/smhasher third_party/xxHash
 cd xllm-service
-mkdir -p build
-cd build
-cmake ..
-make -j8
-cd ..
+cmake -S . -B build
+cmake --build build --target xllm_master_serving --parallel 8
 ```
 
 If Boost locale/interprocess headers are missing when reusing a vcpkg installation, repair those packages with the triplet matching your architecture (`arm64-linux` or `x64-linux`) and rerun CMake. Avoid copying a vcpkg build from a different architecture or ABI.
+
+## Run the service tests
+
+From `xllm-service/`, configure a Ninja build with tests enabled. The `tests/all` target builds the service's test binaries.
+
+```bash
+cmake -S . -B build-tests -G Ninja -DBUILD_TESTING=ON
+cmake --build build-tests --target tests/all --parallel 8
+ctest --test-dir build-tests/tests --output-on-failure
+```
 
 ## Start etcd
 
@@ -118,5 +125,7 @@ Use the served model name.
 | `http_server_idle_timeout_s` / `rpc_server_idle_timeout_s` | -1 / -1 | Idle connection timeout; -1 disables it |
 | `etcd_namespace` | empty | Isolates registration and coordination keys |
 | `load_balance_policy` | RR | Scheduling policy |
+
+Set `ENABLE_XLLM_DEBUG_LOG=1` when starting service to enable its debug logs.
 
 For optional cache-aware routing, continue with [KV events and CAR](/en/xllm_service/kv_events/).

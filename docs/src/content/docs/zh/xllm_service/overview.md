@@ -7,6 +7,10 @@ title: "概述"
 
 ## 组件与请求链路
 
+![xLLM Service 整体架构](../../assets/service_arch.png)
+
+原始架构图展示了调度、实例管理与事件平面的职责。下表列出了实际部署中处理请求的组件。
+
 | 组件 | 职责 |
 | --- | --- |
 | HTTP 服务 | 接收客户端请求，包括 `/v1/chat/completions` 和 `/v1/completions` |

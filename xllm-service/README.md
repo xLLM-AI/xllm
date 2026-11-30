@@ -15,7 +15,7 @@ limitations under the License. -->
 [English](./README.md) | [中文](./README_zh.md)
 
 <p align="center">
-    <img src="docs/assets/xllm_service_title.png" alt="xLLM" style="width:50%; height:auto;">
+    <img src="assets/xllm_service_title.png" alt="xLLM" style="width:50%; height:auto;">
 </p>
 
 
@@ -76,8 +76,8 @@ cd xllm-service
 #### Compilation
 compile xllm-service: 
 ```bash
-mkdir -p build && cd build
-cmake .. && make -j 8
+cmake -S . -B build
+cmake --build build --target xllm_master_serving --parallel 8
 ```
 
 --- 
@@ -99,7 +99,7 @@ There are several ways you can contribute to xLLM:
     + Send your pull request
 
 We appreciate all kinds of contributions! 🎉🎉🎉
-If you have problems about development, please check our document: * **[Document](./docs/docs/readme.md)**
+For deployment and configuration, see the [xLLM Service guide](https://docs.xllm-ai.com/en/xllm_service/getting_started/).
 
 ---
 
@@ -110,8 +110,8 @@ If you encounter any issues along the way, you are welcomed to submit reproducib
 Welcome to contact us:
 
 <div align="center">
-  <img src="docs/assets/wechat_qrcode1.png" alt="qrcode1" width="30%" />
-  <img src="docs/assets/wechat_qrcode2.png" alt="qrcode2" width="30%" />
+  <img src="assets/wechat_qrcode1.png" alt="qrcode1" width="30%" />
+  <img src="assets/wechat_qrcode2.png" alt="qrcode2" width="30%" />
 </div>
 
 ---

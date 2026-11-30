@@ -24,7 +24,7 @@ Host events require local Host offload to be enabled in the engine and the copy 
 
 Engines must enable service routing and register with the same etcd address and namespace. Start them manually or through your own scripts or infrastructure. Discovery and subscription do not imply that service launches engines.
 
-Save the following as `/path/to/kv_events_discovery_config.json`:
+The [example discovery configuration](https://github.com/xLLM-AI/xllm/blob/main/xllm-service/xllm_service/examples/kv_events_discovery_config.json) contains the following settings. Save a copy as `/path/to/kv_events_discovery_config.json`.
 
 ```json
 {
@@ -175,3 +175,5 @@ ctest --output-on-failure -R '^(KV(Index|EventDecoder|Directory|CacheQuery)|Cach
 ```
 
 These protocol regressions use TCP XPUB/ROUTER publishers and require no model, NPU or etcd. They cover discovery, tier replicas, contiguous prefixes, DP isolation, snapshot/delta merging, disconnects, process replacement, capacity limits and internal-query validation.
+
+See the [two-prefill, two-decode validation and protocol comparison](/en/xllm_service/kv_events_validation/).

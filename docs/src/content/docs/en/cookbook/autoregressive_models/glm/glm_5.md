@@ -359,11 +359,8 @@ mv /tmp/etcd-download-test/etcd /path/to/your/etcd
 ##### Build xLLM Service
 
 ```bash
-mkdir -p build
-cd build
-cmake ..
-make -j 8
-cd ..
+cmake -S . -B build
+cmake --build build --target xllm_master_serving --parallel 8
 ```
 
 :::caution[Possible Errors]

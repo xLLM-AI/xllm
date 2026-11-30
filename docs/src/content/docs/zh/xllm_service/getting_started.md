@@ -17,14 +17,21 @@ cd xllm
 git submodule update --init third_party/brpc third_party/cpprestsdk third_party/etcd_cpp_apiv3 \
     third_party/minja third_party/sentencepiece third_party/smhasher third_party/xxHash
 cd xllm-service
-mkdir -p build
-cd build
-cmake ..
-make -j8
-cd ..
+cmake -S . -B build
+cmake --build build --target xllm_master_serving --parallel 8
 ```
 
 复用 vcpkg 时若缺少 Boost locale/interprocess 头文件，使用与架构对应的 triplet（`arm64-linux` 或 `x64-linux`）修复相关包，再执行 CMake。不要复用不同架构或 ABI 的 vcpkg 构建产物。
+
+## 运行 service 测试
+
+在 `xllm-service/` 下使用 Ninja 配置独立的测试构建目录。`tests/all` 目标构建 service 自身的测试程序。
+
+```bash
+cmake -S . -B build-tests -G Ninja -DBUILD_TESTING=ON
+cmake --build build-tests --target tests/all --parallel 8
+ctest --test-dir build-tests/tests --output-on-failure
+```
 
 ## 启动 etcd
 
@@ -120,3 +127,5 @@ curl -sS http://127.0.0.1:8888/v1/chat/completions \
 | `load_balance_policy` | RR | 调度策略 |
 
 缓存感知路由的配置参见 [KV events 与 CAR](/zh/xllm_service/kv_events/)。
+
+启动 service 时设置 `ENABLE_XLLM_DEBUG_LOG=1` 可启用调试日志。

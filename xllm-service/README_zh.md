@@ -16,7 +16,7 @@ limitations under the License. -->
 
 
 <p align="center">
-    <img src="docs/assets/xllm_service_title.png" alt="xLLM" style="width:50%; height:auto;">
+    <img src="assets/xllm_service_title.png" alt="xLLM" style="width:50%; height:auto;">
 </p>
 
 ## 1. 简介
@@ -68,8 +68,8 @@ cd xllm-service
 #### 编译
 编译执行
 ```bash
-mkdir -p build && cd build
-cmake .. && make -j 8
+cmake -S . -B build
+cmake --build build --target xllm_master_serving --parallel 8
 ```
 
 ---
@@ -89,7 +89,7 @@ cmake .. && make -j 8
     + 提出pull request
 
 感谢您的贡献！ 🎉🎉🎉
-如果您在开发中遇到问题，请参阅**[xLLM-Service中文指南](./docs/docs_zh/readme.md)**
+部署和配置请参阅 [xLLM Service 中文指南](https://docs.xllm-ai.com/zh/xllm_service/getting_started/)。
 
 ---
 
@@ -101,8 +101,8 @@ cmake .. && make -j 8
 欢迎沟通和联系我们:
 
 <div align="center">
-  <img src="docs/assets/wechat_qrcode1.png" alt="qrcode1" width="30%" />
-  <img src="docs/assets/wechat_qrcode2.png" alt="qrcode2" width="30%" />
+  <img src="assets/wechat_qrcode1.png" alt="qrcode1" width="30%" />
+  <img src="assets/wechat_qrcode2.png" alt="qrcode2" width="30%" />
 </div>
 
 ## 7. 致谢

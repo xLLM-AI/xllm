@@ -352,11 +352,8 @@ mv /tmp/etcd-download-test/etcd /path/to/your/etcd
 ##### xLLM Service编译
 
 ```bash
-mkdir -p build
-cd build
-cmake ..
-make -j 8
-cd ..
+cmake -S . -B build
+cmake --build build --target xllm_master_serving --parallel 8
 ```
 
 !!! warning "可能的错误"

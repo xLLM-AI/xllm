@@ -52,7 +52,7 @@ PD 模式先订阅 P；当前引擎的 D 侧预留块尚不能直接视为可用
 引擎按现有方式开启 service routing 并注册到同一 etcd namespace；可以由脚本、
 Docker 或 K8s 启动。自动订阅与 service 是否负责拉起引擎相互独立。
 
-参考 `xllm_service/examples/kv_events_discovery_config.json`，设置端口规则和事件参数。
+参考 [发现配置示例](https://github.com/xLLM-AI/xllm/blob/main/xllm-service/xllm_service/examples/kv_events_discovery_config.json)，设置端口规则和事件参数。
 在原有 service 启动命令中增加：
 
 ```bash
@@ -258,3 +258,5 @@ PUB 通道自身发送的 `AllBlocksCleared + Stored` 全量 batch 也能恢复�
 没有新增 KV 事件本身不等于实例断线。网络接收和恢复均不占用请求处理线程。
 全量快照按 xLLM 的父块在先顺序处理：父块在两层都已淘汰的孤立后缀不计入命中，
 也不会阻止其他独立前缀进入索引；增量中缺失父链则触发快照恢复。
+
+更多实测数据和协议差异见[两个 Prefill 与两个 Decode 实例的验证及协议对照](/zh/xllm_service/kv_events_validation/)。

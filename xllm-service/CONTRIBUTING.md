@@ -33,8 +33,8 @@ For developers who want to contribute to our code, here is the guidance:
     + A function in plan
 
 ## 2. Install environment for development
-+ We strongly suggest you to read our **[Document](http://xxx/docs/)** before developing
-+ For setting environment, please check our  **[Readme file](/README.md)**
++ We strongly suggest you to read our **[Document](https://docs.xllm-ai.com/en/xllm_service/overview/)** before developing
++ For setting environment, please check our  **[Readme file](./README.md)**
 
 ## 3. Build our project
 + You could run our demo to check whether the requirements are successfully installed:
