@@ -3,7 +3,7 @@ title: "概述"
 ---
 <!-- Copyright 2026 The xLLM Authors. Licensed under the Apache License, Version 2.0. -->
 
-[xLLM Service](https://github.com/xLLM-AI/xllm-service) 是 xLLM 的集群服务层，负责接收推理请求、发现已注册的引擎、跟踪实例健康与负载，并调度请求。每个 service 集群部署同一个模型，并保持引擎配置兼容。
+[xLLM Service](https://github.com/xLLM-AI/xllm/tree/main/xllm-service) 是 xLLM 的集群服务层，负责接收推理请求、发现已注册的引擎、跟踪实例健康与负载，并调度请求。每个 service 集群部署同一个模型，并保持引擎配置兼容。
 
 ## 组件与请求链路
 

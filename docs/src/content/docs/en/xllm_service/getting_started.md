@@ -7,14 +7,16 @@ title: "Build and run"
 
 Build service in a Linux development environment with CMake 3.26 or later, a compiler supporting C++20, Rust/Cargo, Python with PyTorch, Git and the native build tools required by its dependencies. Most service targets use C++17; the DeepSeek V4 chat-template target requires C++20. For Ascend engines, prepare the compatible xLLM/CANN environment using [Quick start](/en/getting_started/quick_start/). Install the etcd server separately using the [official releases](https://github.com/etcd-io/etcd/releases).
 
-Service uses vcpkg for dependencies including Boost, gRPC, Protobuf, OpenSSL and ZeroMQ. CMake detects PyTorch's C++ ABI; use a consistent build environment. `prepare.sh` patches cpprestsdk for the etcd C++ client's static-library requirement.
+Service uses vcpkg for dependencies including Boost, gRPC, Protobuf, OpenSSL and ZeroMQ. CMake detects PyTorch's C++ ABI; use a consistent build environment.
 
 ## Build service
 
 ```bash
-git clone --recurse-submodules https://github.com/xLLM-AI/xllm-service.git
+git clone https://github.com/xLLM-AI/xllm.git
+cd xllm
+git submodule update --init third_party/brpc third_party/cpprestsdk third_party/etcd_cpp_apiv3 \
+    third_party/minja third_party/sentencepiece third_party/smhasher third_party/xxHash
 cd xllm-service
-bash prepare.sh
 mkdir -p build
 cd build
 cmake ..
@@ -39,7 +41,7 @@ Run the following in a separate terminal. The loopback addresses below describe 
 
 ## Start service
 
-From the service repository, start the combined HTTP/RPC entry point:
+From the `xllm-service/` directory, start the combined HTTP/RPC entry point:
 
 ```bash
 ./build/xllm_service/xllm_master_serving \

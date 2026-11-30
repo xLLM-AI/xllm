@@ -351,7 +351,7 @@ The scheduler supports both `PUSH` and `PULL` through `kv_cache_transfer_mode`. 
 ### Prerequisites
 
 - Build and install [xLLM](/en/getting_started/quick_start/).
-- Install [xLLM Service](https://github.com/xLLM-AI/xllm-service) when service routing or disaggregated PD is required.
+- Install [xLLM Service](/en/xllm_service/getting_started/) when service routing or disaggregated PD is required.
 - Build or install the Mooncake Store `mooncake_master` and `mooncake_client` binaries.
 - Reserve enough Host memory. Mooncake Store requires `--enable_prefix_cache=true` and `--host_blocks_factor > 1`.
 

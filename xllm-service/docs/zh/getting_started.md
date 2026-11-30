@@ -12,22 +12,17 @@ sudo docker run -it --ipc=host -u 0 --privileged --name mydocker --network=host 
 
 ## 编译
 ```bash
-git clone https://github.com/jd-opensource/xllm-service
-cd xllm_service
-git submodule init
-git submodule update
+git clone https://github.com/xLLM-AI/xllm.git
+cd xllm
+git submodule update --init third_party/brpc third_party/cpprestsdk third_party/etcd_cpp_apiv3 \
+    third_party/minja third_party/sentencepiece third_party/smhasher third_party/xxHash
+cd xllm-service
 ```
 
 ### etcd安装
 使用etcd官方提供的[安装脚本](https://github.com/etcd-io/etcd/releases)进行安装，其脚本提供的默认安装路径是`/tmp/etcd-download-test/etcd`，我们可以手动修改其脚本中的安装路径，也可以运行完脚本之后手动迁移：
 ```bash
 mv /tmp/etcd-download-test/etcd /path/to/your/etcd
-```
-
-### 添加补丁
-etcd_cpp_apiv3 依赖 cpprest 静态库，但 cpprest 编译产生的是动态库，因此需要给 cpprest 的 CMakeLists.txt 加一个补丁：
-```bash
-bash prepare.sh
 ```
 
 ### xLLM Service编译

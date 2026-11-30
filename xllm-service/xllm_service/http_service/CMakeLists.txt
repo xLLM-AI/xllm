@@ -32,12 +32,14 @@ cc_library(
     anthropic_adapter.h
   SRCS
     anthropic_adapter.cpp
-    ${CMAKE_SOURCE_DIR}/third_party/xllm/xllm/api_service/chat_json_parser.cpp
-    ${CMAKE_SOURCE_DIR}/third_party/xllm/xllm/api_service/anthropic_stream_utils.cpp
+    ${XLLM_ROOT}/xllm/api_service/chat_json_parser.cpp
+    ${XLLM_ROOT}/xllm/api_service/json_fast_path.cpp
+    ${XLLM_ROOT}/xllm/api_service/json_scan.cpp
+    ${XLLM_ROOT}/xllm/api_service/anthropic_stream_utils.cpp
   INCLUDES
-    ${CMAKE_SOURCE_DIR}/third_party/xllm
-    ${CMAKE_SOURCE_DIR}/third_party/xllm/xllm
-    ${CMAKE_SOURCE_DIR}/third_party/xllm/xllm/core
+    ${XLLM_ROOT}
+    ${XLLM_ROOT}/xllm
+    ${XLLM_ROOT}/xllm/core
   DEPS
     :chat_template
     :message_projection
@@ -57,9 +59,9 @@ cc_library(
   SRCS
     anthropic_stream_encoder.cpp
   INCLUDES
-    ${CMAKE_SOURCE_DIR}/third_party/xllm
-    ${CMAKE_SOURCE_DIR}/third_party/xllm/xllm
-    ${CMAKE_SOURCE_DIR}/third_party/xllm/xllm/core
+    ${XLLM_ROOT}
+    ${XLLM_ROOT}/xllm
+    ${XLLM_ROOT}/xllm/core
   DEPS
     :anthropic_adapter
     :common

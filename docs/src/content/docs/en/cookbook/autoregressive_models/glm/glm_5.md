@@ -338,16 +338,14 @@ msmodelslim quant \
 
 #### PD Disaggregated Deployment
 
-`xllm` supports PD disaggregated deployment. This must be used together with another open-source library, [xllm service](https://github.com/xLLM-AI/xllm-service).
+`xllm` supports PD disaggregated deployment. It uses [xLLM Service](/en/xllm_service/overview/) to route requests.
 
 ##### xLLM Service Dependencies
 
-First, download and install `xllm service`, similar to installing and building `xllm`:
+From the xLLM checkout prepared above, enter the service directory.
 
 ```bash
-git clone https://github.com/xLLM-AI/xllm-service.git
 cd xllm-service
-git submodule update --init --recursive
 ```
 
 ##### Install etcd
@@ -359,14 +357,6 @@ mv /tmp/etcd-download-test/etcd /path/to/your/etcd
 ```
 
 ##### Build xLLM Service
-
-Apply the patch first:
-
-```bash
-sh prepare.sh
-```
-
-Then build:
 
 ```bash
 mkdir -p build
@@ -404,13 +394,13 @@ For cross-machine configuration, refer to the following etcd command:
 Start xllm service:
 
 ```bash
-./xllm_master_serving --etcd_addr="127.0.0.1:12389" --http_server_port 28888 --rpc_server_port 28889 --tokenizer_path=/export/home/models/GLM-5-W8A8/
+./build/xllm_service/xllm_master_serving --etcd_addr="127.0.0.1:12389" --http_server_port 28888 --rpc_server_port 28889 --tokenizer_path=/export/home/models/GLM-5-W8A8/
 ```
 
 For cross-machine configuration, start xllm service with:
 
 ```bash
-../xllm-service/build/xllm_service/xllm_master_serving --etcd_addr="11.87.191.82:3389" --http_server_port 38888 --rpc_server_port 38889 --tokenizer_path=/export/home/models/GLM-5-W8A8/
+./build/xllm_service/xllm_master_serving --etcd_addr="11.87.191.82:3389" --http_server_port 38888 --rpc_server_port 38889 --tokenizer_path=/export/home/models/GLM-5-W8A8/
 ```
 
 - Start the Prefill instance

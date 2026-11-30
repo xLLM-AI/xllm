@@ -114,6 +114,9 @@ endif()
 
 project("xllm_service" LANGUAGES C CXX)
 
+get_filename_component(XLLM_ROOT "${PROJECT_SOURCE_DIR}/.." ABSOLUTE)
+set(XLLM_THIRD_PARTY_DIR "${XLLM_ROOT}/third_party")
+
 list(APPEND CMAKE_MODULE_PATH ${PROJECT_SOURCE_DIR}/cmake)
 enable_language(Rust)
 find_package(Rust REQUIRED)
@@ -155,8 +158,8 @@ message(STATUS "CMAKE_CXX_FLAGS_DEBUG: ${CMAKE_CXX_FLAGS_DEBUG}")
 list(APPEND COMMON_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR})
 list(APPEND COMMON_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/xllm_service)
 list(APPEND COMMON_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/xllm_service/include)
-list(APPEND COMMON_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
-list(APPEND COMMON_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/third_party/etcd_cpp_apiv3)
+list(APPEND COMMON_INCLUDE_DIRS ${XLLM_THIRD_PARTY_DIR})
+list(APPEND COMMON_INCLUDE_DIRS ${XLLM_THIRD_PARTY_DIR}/etcd_cpp_apiv3)
 
 set(VCPKG_ARCH x64)
 if(CMAKE_SYSTEM_PROCESSOR STREQUAL "aarch64")
@@ -172,12 +175,10 @@ if (DEFINED ENV{VCPKG_ROOT} AND USE_ASCEND)
 endif()
 set(CPPREST_EXCLUDE_WEBSOCKETS ON CACHE BOOL "Exclude websockets functionality." FORCE)
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-format-truncation")
-set(CPPREST_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/cpprestsdk/Release/include)
-set(CPPREST_LIB ${CMAKE_BINARY_DIR}/third_party/cpprestsdk/Release/Binaries)
 
 # etcd client v3
 set(ETCD_CLIENT_OUTPUT_DIR ${CMAKE_BINARY_DIR}/third_party/etcd_cpp_apiv3)
-include_directories(${CMAKE_CURRENT_SOURCE_DIR}/third_party/cpprestsdk)
+include_directories(${XLLM_THIRD_PARTY_DIR}/cpprestsdk)
 link_directories(${ETCD_CLIENT_OUTPUT_DIR}/src)
 
 # brpc

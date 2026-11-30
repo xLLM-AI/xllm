@@ -12,22 +12,17 @@ sudo docker run -it --ipc=host -u 0 --privileged --name mydocker --network=host 
 
 ## Compilation
 ```bash
-git clone https://github.com/jd-opensource/xllm-service
-cd xllm_service
-git submodule init
-git submodule update
+git clone https://github.com/xLLM-AI/xllm.git
+cd xllm
+git submodule update --init third_party/brpc third_party/cpprestsdk third_party/etcd_cpp_apiv3 \
+    third_party/minja third_party/sentencepiece third_party/smhasher third_party/xxHash
+cd xllm-service
 ```
 
 ### etcd Installation
 Use the installation script provided by etcd official:
 ```bash
 mv /tmp/etcd-download-test/etcd /path/to/your/etcd
-```
-
-### Adding a Patch
-`etcd_cpp_apiv3` depends on the cpprest static library, but cpprest is built as a dynamic library by default. Therefore, you need to add a patch to the CMakeLists.txt of cpprest:
-```bash
-bash prepare.sh
 ```
 
 ### xLLM Service Compilation

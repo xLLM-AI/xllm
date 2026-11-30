@@ -59,15 +59,15 @@ xLLM-service 通过对计算资源池的动态管理、请求的智能调度与�
 ## 4. 快速开始
 #### 安装
 ```bash
-git clone git@coding.jd.com:xllm-ai/xllm_service.git
-cd xllm_service
-git submodule init
-git submodule update
+git clone https://github.com/xLLM-AI/xllm.git
+cd xllm
+git submodule update --init third_party/brpc third_party/cpprestsdk third_party/etcd_cpp_apiv3 \
+    third_party/minja third_party/sentencepiece third_party/smhasher third_party/xxHash
+cd xllm-service
 ```
 #### 编译
 编译执行
 ```bash
-sh prepare.sh # 应用patch
 mkdir -p build && cd build
 cmake .. && make -j 8
 ```

@@ -1,9 +1,7 @@
 include(grpc_proto_library)
 include(proto_library)
 
-# A paired engine checkout can supply updated public schemas before its changes
-# are committed to the xLLM submodule.
-set(XLLM_PROTO_DIR "${CMAKE_SOURCE_DIR}/third_party/xllm/xllm/proto"
+set(XLLM_PROTO_DIR "${XLLM_ROOT}/xllm/proto"
     CACHE PATH "Directory containing the paired xLLM public protobuf schemas")
 set(Protobuf_IMPORT_DIRS ${XLLM_PROTO_DIR})
 
@@ -31,7 +29,6 @@ proto_library(
     ${XLLM_PROTO_DIR}/completion.proto
     ${XLLM_PROTO_DIR}/sample.proto
     ${XLLM_PROTO_DIR}/text_generation.proto
-    ${XLLM_PROTO_DIR}/rec.proto
     ${XLLM_PROTO_DIR}/disagg_pd.proto
     ${XLLM_PROTO_DIR}/xllm_service.proto
     ${XLLM_PROTO_DIR}/embedding.proto
@@ -40,6 +37,8 @@ proto_library(
     ${XLLM_PROTO_DIR}/multimodal.proto
     ${XLLM_PROTO_DIR}/image_generation.proto
     ${XLLM_PROTO_DIR}/audio_generation.proto
+    ${XLLM_PROTO_DIR}/audio_transcription.proto
+    ${XLLM_PROTO_DIR}/cache_dit.proto
     ${XLLM_PROTO_DIR}/video_generation.proto
     ${XLLM_PROTO_DIR}/rerank.proto
     ${XLLM_PROTO_DIR}/models.proto

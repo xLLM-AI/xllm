@@ -38,9 +38,9 @@ cc_library (
     message_projection.cpp
     mm_content_text.cpp
   INCLUDES
-    ${CMAKE_SOURCE_DIR}/third_party/xllm
-    ${CMAKE_SOURCE_DIR}/third_party/xllm/xllm
-    ${CMAKE_SOURCE_DIR}/third_party/xllm/xllm/core
+    ${XLLM_ROOT}
+    ${XLLM_ROOT}/xllm
+    ${XLLM_ROOT}/xllm/core
   DEPS
     :chat_template
     glog::glog
@@ -71,11 +71,11 @@ cc_library (
     deepseek_v4_cpp_chat_template.h
   SRCS
     deepseek_v4_cpp_chat_template.cpp
-    ${CMAKE_SOURCE_DIR}/third_party/xllm/xllm/core/framework/chat_template/deepseek_v4_cpp_template.cpp
+    ${XLLM_ROOT}/xllm/core/framework/chat_template/deepseek_v4_cpp_template.cpp
   INCLUDES
-    ${CMAKE_SOURCE_DIR}/third_party/xllm
-    ${CMAKE_SOURCE_DIR}/third_party/xllm/xllm
-    ${CMAKE_SOURCE_DIR}/third_party/xllm/xllm/core
+    ${XLLM_ROOT}
+    ${XLLM_ROOT}/xllm
+    ${XLLM_ROOT}/xllm/core
   DEPS
     :chat_template
     :message_projection

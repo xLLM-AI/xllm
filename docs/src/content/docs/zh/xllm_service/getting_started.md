@@ -7,14 +7,16 @@ title: "编译与运行"
 
 使用 Linux 开发环境，准备 CMake 3.26 或更新版本、支持 C++20 的编译器、Rust/Cargo、安装了 PyTorch 的 Python、Git 及依赖所需的原生构建工具。service 大部分目标使用 C++17，DeepSeek V4 chat template 目标需要 C++20。Ascend 引擎环境参考[快速开始](/zh/getting_started/quick_start/)准备兼容的 xLLM/CANN 环境。etcd 服务端需从[官方发行版](https://github.com/etcd-io/etcd/releases)单独安装。
 
-service 通过 vcpkg 管理 Boost、gRPC、Protobuf、OpenSSL 和 ZeroMQ。CMake 会检测 PyTorch 的 C++ ABI，构建时需要保持环境一致。`prepare.sh` 为 cpprestsdk 添加补丁，以满足 etcd C++ 客户端对静态库的要求。
+service 通过 vcpkg 管理 Boost、gRPC、Protobuf、OpenSSL 和 ZeroMQ。CMake 会检测 PyTorch 的 C++ ABI，构建时需要保持环境一致。
 
 ## 编译 service
 
 ```bash
-git clone --recurse-submodules https://github.com/xLLM-AI/xllm-service.git
+git clone https://github.com/xLLM-AI/xllm.git
+cd xllm
+git submodule update --init third_party/brpc third_party/cpprestsdk third_party/etcd_cpp_apiv3 \
+    third_party/minja third_party/sentencepiece third_party/smhasher third_party/xxHash
 cd xllm-service
-bash prepare.sh
 mkdir -p build
 cd build
 cmake ..
@@ -39,7 +41,7 @@ cd ..
 
 ## 启动 service
 
-在 service 仓库运行 HTTP/RPC 合一入口：
+在 `xllm-service/` 目录运行 HTTP/RPC 合一入口：
 
 ```bash
 ./build/xllm_service/xllm_master_serving \
