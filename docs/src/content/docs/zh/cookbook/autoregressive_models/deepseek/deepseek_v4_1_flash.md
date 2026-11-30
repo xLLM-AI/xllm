@@ -20,27 +20,10 @@ python setup.py install --device npu
 
 下载完整的 W8A8 权重，包含配套的 tokenizer 和内置 DSpark 参数。Target 和 draft 从同一个目录加载。[ModelScope 权重下载](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4.1-Flash-1017-w8a8)
 
-参考部署的上下文上限为 32,768 token。下面的命令新建服务目录，在其中设置该上限，并通过符号链接复用原始权重分片。模型初始化时会复用已有的 `engram_hash_state.bin`。如果文件缺失，xLLM 会用配套的 `tokenizer.json` 和模型配置在内存中构建 Engram 哈希状态。服务运行期间需保留这两个目录。
+模型初始化时，xLLM 会加载已有的 `engram_hash_state.bin`。如果文件缺失，xLLM 会用权重目录中的 `tokenizer.json` 和模型配置在内存中构建 Engram 哈希状态。
 
 ```bash
-export CHECKPOINT_DIR="/path/to/DeepSeek-V4.1-Flash-1017-w8a8"
-export MODEL_DIR="$(mktemp -d)"
-
-python - <<'PYTHON'
-import json
-import os
-from pathlib import Path
-
-checkpoint = Path(os.environ["CHECKPOINT_DIR"]).resolve(strict=True)
-model = Path(os.environ["MODEL_DIR"])
-config = json.loads((checkpoint / "config.json").read_text())
-config["text_config"]["max_position_embeddings"] = 32768
-(model / "config.json").write_text(json.dumps(config))
-
-for entry in checkpoint.iterdir():
-    if entry.name != "config.json" and not entry.name.startswith("."):
-        (model / entry.name).symlink_to(entry)
-PYTHON
+export MODEL_DIR="/path/to/DeepSeek-V4.1-Flash-1017-w8a8"
 ```
 
 ## 3. 启动服务
@@ -72,7 +55,7 @@ xllm serve "$MODEL_DIR" \
   --enable_prefix_cache=true --enable_swa_bounded_replay=true
 ```
 
-示例将 KV cache 上限设为 2 GiB，上下文长度上限单独设为 32K。能同时达到该长度的请求数取决于请求长度和共享前缀命中情况。如果主机有多块网卡，启动前将 `HCCL_SOCKET_IFNAME` 和 `GLOO_SOCKET_IFNAME` 设为通信网卡名称。
+服务从模型配置读取上下文长度上限。示例将 KV cache 上限设为 2 GiB，在此预算下可容纳的请求长度和并发数取决于前缀复用情况。如果主机有多块网卡，启动前将 `HCCL_SOCKET_IFNAME` 和 `GLOO_SOCKET_IFNAME` 设为通信网卡名称。
 
 ## 4. 验证服务
 

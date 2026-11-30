@@ -20,27 +20,10 @@ python setup.py install --device npu
 
 Download the complete W8A8 checkpoint, including its tokenizer and embedded DSpark parameters. The target and draft both load from the same directory. [ModelScope weights](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4.1-Flash-1017-w8a8)
 
-The reference deployment used a 32,768-token context limit. The commands below create a separate serving directory with that limit and link the original weight shards. During model initialization, xLLM loads `engram_hash_state.bin` if available. Otherwise it builds the Engram hash state in memory from the checkpoint’s `tokenizer.json` and model configuration. Keep both directories available while the service runs.
+During model initialization, xLLM loads `engram_hash_state.bin` if present. Otherwise, it builds the Engram hash state in memory from the checkpoint’s `tokenizer.json` and model configuration.
 
 ```bash
-export CHECKPOINT_DIR="/path/to/DeepSeek-V4.1-Flash-1017-w8a8"
-export MODEL_DIR="$(mktemp -d)"
-
-python - <<'PYTHON'
-import json
-import os
-from pathlib import Path
-
-checkpoint = Path(os.environ["CHECKPOINT_DIR"]).resolve(strict=True)
-model = Path(os.environ["MODEL_DIR"])
-config = json.loads((checkpoint / "config.json").read_text())
-config["text_config"]["max_position_embeddings"] = 32768
-(model / "config.json").write_text(json.dumps(config))
-
-for entry in checkpoint.iterdir():
-    if entry.name != "config.json" and not entry.name.startswith("."):
-        (model / entry.name).symlink_to(entry)
-PYTHON
+export MODEL_DIR="/path/to/DeepSeek-V4.1-Flash-1017-w8a8"
 ```
 
 ## 3. Start the service
@@ -72,7 +55,7 @@ xllm serve "$MODEL_DIR" \
   --enable_prefix_cache=true --enable_swa_bounded_replay=true
 ```
 
-The 2 GiB KV cache cap and the 32K context limit are separate settings. The number of concurrent requests that can reach the context limit depends on their lengths and shared prefix hits. If the host has several network interfaces, set `HCCL_SOCKET_IFNAME` and `GLOO_SOCKET_IFNAME` to the interface used for communication before launching.
+The service reads the context length limit from the checkpoint configuration. The example caps the KV cache at 2 GiB. The request lengths and concurrency that fit in this budget depend on how much of the prefix is shared. If the host has several network interfaces, set `HCCL_SOCKET_IFNAME` and `GLOO_SOCKET_IFNAME` to the interface used for communication before launching.
 
 ## 4. Verify the service
 
