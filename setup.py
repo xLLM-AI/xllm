@@ -63,6 +63,19 @@ from scripts.logger import logger
 BUILD_EXPORT: bool = True
 
 
+def _stage_native_sdk(cmake_cmd: str, cmake_dir: str, extdir: str, env: dict[str, str]) -> None:
+    """Install the extension SDK into the wheel without runtime dependencies."""
+    # Remove headers from previous builds so renamed or deleted APIs do not ship.
+    for relative_path in ("include/xllm", "lib/cmake/XLLMNative"):
+        destination = os.path.join(extdir, relative_path)
+        if os.path.isdir(destination):
+            shutil.rmtree(destination)
+    subprocess.check_call(
+        [cmake_cmd, "--install", cmake_dir, "--prefix", extdir, "--component", "native_sdk"],
+        env=env,
+    )
+
+
 def _maybe_compile_tilelang_kernels(device: str, jobs: int | str | None = None) -> None:
     if device != "npu":
         return
@@ -358,8 +371,8 @@ class ExtBuild(build_ext):
         if match is None:
             raise RuntimeError(f"Failed to parse CMake version from: {out!r}")
         cmake_major, cmake_minor = int(match.group("major")), int(match.group("minor"))
-        if (cmake_major, cmake_minor) < (3, 18):
-            raise RuntimeError("CMake >= 3.18.0 is required")
+        if (cmake_major, cmake_minor) < (3, 27):
+            raise RuntimeError("CMake >= 3.27.0 is required")
 
         try:
             # build extensions
@@ -405,6 +418,8 @@ class ExtBuild(build_ext):
             f"-DCMAKE_MAKE_PROGRAM={ninja_dir}",
             f"-DCMAKE_LIBRARY_OUTPUT_DIRECTORY={extdir}",
             f"-DCMAKE_RUNTIME_OUTPUT_DIRECTORY={extdir}",
+            "-DCMAKE_INSTALL_INCLUDEDIR=include",
+            "-DCMAKE_INSTALL_LIBDIR=lib",
             "-DUSE_CCACHE=ON",
             f"-DPython_EXECUTABLE:FILEPATH={sys.executable}",
             f"-DCMAKE_BUILD_TYPE={build_type}",
@@ -572,6 +587,7 @@ class ExtBuild(build_ext):
             build_targets.append("export_module")
         build_cmd = [cmake_cmd, "--build", ".", "--verbose"] + build_args + ["--target"]
         subprocess.check_call(build_cmd + build_targets, cwd=cmake_dir, env=env)
+        _stage_native_sdk(cmake_cmd, cmake_dir, extdir, env)
 
         server_output_dir = os.path.join(os.path.dirname(cmake_dir), "xllm/core/server/")
         os.makedirs(server_output_dir, exist_ok=True)

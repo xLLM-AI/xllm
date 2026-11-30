@@ -11,15 +11,29 @@ the SDK installed alongside the exact xLLM build that will load it.
 
 ## Build the SDK
 
+Building xLLM and its extensions requires CMake 3.27 or newer.
 The normal xLLM installation includes C++ headers and the CMake package
 `XLLMNative`. Build and install xLLM with the same device, Torch, compiler, and
 C++ ABI settings used by the extension:
 
 ```sh
-cmake -S . -B build -DUSE_NPU=ON -DUSE_CXX11_ABI=OFF
-cmake --build build --target xllm
-cmake --install build --prefix /opt/xllm
+python setup.py install --dev
 ```
+
+The wheel contains the runtime, headers (including generated headers) under
+`xllm/include/`, and CMake configuration under `xllm/lib/cmake/XLLMNative/`.
+`--dev` compiles with `-O1`; omit it for a release build, which also includes the
+SDK. After installation, add the Python package directory to the extension's
+`CMAKE_PREFIX_PATH`:
+
+```sh
+XLLM_PREFIX=$(python -I -c 'import importlib.util; print(next(iter(importlib.util.find_spec("xllm").submodule_search_locations)))')
+cmake -S /path/to/extension -B /path/to/extension/build -DCMAKE_PREFIX_PATH="$XLLM_PREFIX"
+```
+
+The extension's build environment must still provide Torch, glog, gflags, Folly,
+Boost, Protobuf, Abseil, and nlohmann_json. With a direct CMake build, use
+`cmake --install <build-directory> --prefix /opt/xllm` to install the same SDK.
 
 Release builds made from a source archive should pass the exact source revision
 used to build the extension, for example
@@ -44,6 +58,7 @@ definitions. Include the descriptor macro once in the DSO and use the same
 static registration macros as built-in implementations:
 
 ```cmake
+cmake_minimum_required(VERSION 3.27)
 find_package(XLLMNative CONFIG REQUIRED)
 add_library(example_executor SHARED example_executor.cpp)
 target_link_libraries(example_executor PRIVATE XLLM::native_extension)
