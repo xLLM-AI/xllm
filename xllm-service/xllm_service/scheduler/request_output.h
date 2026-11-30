@@ -48,13 +48,8 @@ inline std::optional<bool> deliver_request_output(
     return std::nullopt;
   }
   const bool status_error = output.status.has_value() && !output.status->ok();
-  if (request.awaiting_chat_admission) {
-    request.awaiting_chat_admission = false;
-    if (!status_error) {
-      std::static_pointer_cast<ChatCallData>(request.call_data)->start_stream();
-    }
-  }
   const bool callback_ok = request.output_callback(output);
+  request.awaiting_chat_admission = false;
   if (!callback_ok || status_error || output.finished) {
     request.output_finished = true;
     return !callback_ok || status_error;

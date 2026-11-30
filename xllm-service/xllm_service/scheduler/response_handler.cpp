@@ -84,6 +84,8 @@ bool ResponseHandler::send_delta_to_client(
     call_data->finish_with_error(error);
     return false;
   }
+  // A valid generation can arrive before the admission RPC completes.
+  call_data->start_stream();
   for (const auto& frame : *output.chat_frames) {
     if (!call_data->write(frame)) {
       return false;
