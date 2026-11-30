@@ -16,19 +16,14 @@ limitations under the License.
 
 #pragma once
 
-#include <glog/logging.h>
-
-#include <atomic>
 #include <cstdint>
 #include <memory>
-#include <string>
-#include <string_view>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
-#include "common/macros.h"
-#include "common/types.h"
 #include "core/framework/multimodal/mm_data.h"
 #include "core/kv_cache/block/block.h"
 #include "core/kv_cache/events/kv_cache_event_journal.h"
@@ -44,24 +39,13 @@ namespace xllm {
 // gap-tolerant walk for SWA / LINEAR leaves.
 class PrefixCache {
  public:
-  struct Options {
-    PROPERTY(int32_t, block_size) = 128;
-    PROPERTY(BlockHasherType, hasher_type) = BlockHasherType::TEXT;
-    // Picks the concrete cache in create_prefix_cache: LINEAR / SWA build
-    // LinearStatePrefixCache (gap-tolerant), everything else this base class.
-    // A prefix cache indexes on a single stride (block_size above): KV block
-    // size for KV, prefill chunk stride for LINEAR, SWA base block for SWA.
-    PROPERTY(BlockType, block_type) = BlockType::KV;
-  };
-
   PrefixCache(const PrefixCache&) = delete;
   PrefixCache(PrefixCache&&) = delete;
   PrefixCache& operator=(const PrefixCache&) = delete;
   PrefixCache& operator=(PrefixCache&&) = delete;
 
-  explicit PrefixCache(uint32_t block_size,
-                       BlockHasherType hasher_type = BlockHasherType::TEXT)
-      : block_size_(block_size), hasher_type_(hasher_type), num_blocks_(0) {}
+  explicit PrefixCache(uint32_t block_size, size_t num_lookahead_tokens = 0)
+      : block_size_(block_size), num_lookahead_tokens_(num_lookahead_tokens) {}
 
   virtual ~PrefixCache() {
     if (event_journal_) {
@@ -74,8 +58,6 @@ class PrefixCache {
 
   void set_event_sink(std::shared_ptr<KVCacheEventJournal> journal,
                       KVCacheEventScope scope) {
-    CHECK_EQ(num_blocks_, 0);
-    CHECK(hasher_type_ == BlockHasherType::TEXT);
     event_journal_ = std::move(journal);
     event_scope_ = std::move(scope);
   }
@@ -104,13 +86,8 @@ class PrefixCache {
                         const Slice<XXH3Key>& block_hashes = {});
 
   // Insert already-hashed blocks (hash stamped by the caller).
-  virtual size_t insert(Slice<Block>& blocks);
-  virtual size_t insert(const std::vector<Block>& blocks);
+  size_t insert(Slice<Block> blocks);
 
-  // Point-lookup by chained hash key. `find` hits refresh LRU recency and
-  // return the block; `contains` is LRU-neutral. Both return an invalid
-  // Block / false on miss.
-  Block find(const XXH3Key& hash);
   bool contains(const XXH3Key& hash) const;
 
   // Physical ownership is independent of a handle's hash: transfer aliases
@@ -118,7 +95,7 @@ class PrefixCache {
   bool owns(const Block& block) const;
 
   // Evict up to `n_blocks` LRU-oldest entries. Returns the number evicted.
-  virtual size_t evict(size_t n_blocks);
+  size_t evict(size_t n_blocks);
 
   std::vector<PrefixCacheEntry> entries() const;
   bool evict_block(const XXH3Key& hash);
@@ -127,24 +104,16 @@ class PrefixCache {
   bool evict_for_reuse(const Block& block);
   void set_dependency(const XXH3Key& hash, const XXH3Key& dependency);
 
-  virtual size_t num_blocks() const {
-    CHECK(num_blocks_ == cached_blocks_.size()) << "check block num failed";
-    return num_blocks_;
-  }
-
-  float block_match_rate() {
-    if (total_blocks_.load() == 0) {
-      return 0;
-    } else {
-      return static_cast<float>(matched_blocks_.load()) / total_blocks_.load();
-    }
-  }
-
-  static uint32_t compute_hash_keys(const Slice<int32_t>& token_ids,
-                                    std::vector<Block>& blocks,
-                                    const size_t cached_blocks = 0);
+  size_t num_blocks() const { return cached_blocks_.size(); }
 
  protected:
+  template <bool allow_sparse_hits>
+  std::vector<Block> match_prefix_blocks(
+      const Slice<int32_t>& token_ids,
+      const Slice<Block>& existed_shared_blocks,
+      const MMData& mm_data,
+      const Slice<XXH3Key>& block_hashes);
+
   std::shared_ptr<KVCacheEventJournal> event_journal_;
   KVCacheEventScope event_scope_;
   struct Node {
@@ -158,7 +127,8 @@ class PrefixCache {
     Node* next = nullptr;
   };
 
-  struct DNodeList {
+  class DNodeList final {
+   public:
     DNodeList() {
       lst_front.next = &lst_back;
       lst_back.prev = &lst_front;
@@ -173,16 +143,12 @@ class PrefixCache {
       }
     }
 
-    bool is_empty() { return lst_front.next == &lst_back; }
-
-    Node* remove_node(Node* node) {
+    static Node* remove_node(Node* node) {
       Node* next_node = node->next;
       node->prev->next = next_node;
       next_node->prev = node->prev;
       return next_node;
     }
-
-    bool is_last(Node* node) { return node == &lst_back; }
 
     void push_front(Node* node) {
       node->next = lst_front.next;
@@ -191,28 +157,23 @@ class PrefixCache {
       lst_front.next = node;
     }
 
-    Node* get_first() { return lst_front.next; }
-
-    Node* pop_front() {
-      if (lst_front.next == &lst_back) {
-        return nullptr;
-      }
-      Node* node = lst_front.next;
-      lst_front.next = node->next;
-      node->next->prev = &lst_front;
-      return node;
-    }
-
-    void push_back(Node* node) {
-      node->prev = lst_back.prev;
-      node->next = &lst_back;
-      lst_back.prev->next = node;
-      lst_back.prev = node;
-    }
-
-    void move_back(Node* node) {
+    void splice_front(Node* node) {
       remove_node(node);
-      push_back(node);
+      push_front(node);
+    }
+
+    void splice_to_back(DNodeList& source) {
+      Node* first = source.lst_front.next;
+      if (first == &source.lst_back) {
+        return;
+      }
+      Node* last = source.lst_back.prev;
+      lst_back.prev->next = first;
+      first->prev = lst_back.prev;
+      last->next = &lst_back;
+      lst_back.prev = last;
+      source.lst_front.next = &source.lst_back;
+      source.lst_back.prev = &source.lst_front;
     }
 
     Node lst_front;
@@ -221,14 +182,11 @@ class PrefixCache {
 
   DNodeList lru_lst_;
   uint32_t block_size_;
-  BlockHasherType hasher_type_;
-  size_t num_blocks_ = 0;
+  size_t num_lookahead_tokens_;
   std::unordered_map<XXH3Key, Node*, FixedStringKeyHash, FixedStringKeyEqual>
       cached_blocks_;
 
   std::unordered_set<int32_t> cached_block_ids_;
-
-  std::atomic<uint64_t> total_blocks_{0}, matched_blocks_{0};
 
  private:
   Node* evict_node(Node* node);

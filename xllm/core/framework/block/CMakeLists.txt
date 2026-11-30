@@ -19,6 +19,7 @@ cc_library(
     :config
     :common
     :request
+    absl::span
     glog::glog
     Folly::folly
     torch

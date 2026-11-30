@@ -124,7 +124,12 @@ SpawnWorkerServer::SpawnWorkerServer(
       prefill_config.max_chunk_tokens,
       prefill_config.enable_chunked_prefill,
       prefill_config.enable_dp_fair_token_budget);
-  runner_options.block_size(block_size)
+  auto& kv_cache_config = KVCacheConfig::get_instance();
+  kv_cache_config.enable_prefix_cache(enable_prefix_cache)
+      .block_size(block_size)
+      .indexer_cache_dtype(indexer_cache_dtype);
+  kv_cache_config.validate();
+  runner_options.block_size(kv_cache_config.block_size())
       .indexer_cache_dtype(indexer_cache_dtype)
       .backend(backend)
       .model_impl(model_impl)
@@ -197,11 +202,6 @@ SpawnWorkerServer::SpawnWorkerServer(
       .text_encoder_tp_size(effective_text_encoder_tp_size)
       .communication_backend(communication_backend);
   DistributedConfig::get_instance().master_node_addr(master_node_addr);
-  KVCacheConfig::get_instance()
-      .enable_prefix_cache(enable_prefix_cache)
-      .block_size(block_size)
-      .indexer_cache_dtype(indexer_cache_dtype);
-  KVCacheConfig::get_instance().validate();
   EPLBConfig::get_instance().rank_tablefile(rank_tablefile);
 
   xllm::Device device{device_idx};

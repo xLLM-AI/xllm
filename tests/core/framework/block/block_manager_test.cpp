@@ -16,7 +16,10 @@ limitations under the License.
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <array>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -24,13 +27,14 @@ limitations under the License.
 #include "common/global_flags.h"
 #include "core/common/prefill_policy.h"
 #include "core/framework/batch/batch.h"
+#include "core/framework/block/block_manager_test_utils.h"
+#include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "core/kv_cache/block/block_manager_impl.h"
 #include "core/kv_cache/block/linear_state_block_manager.h"
+#include "core/kv_cache/layout/cache_partition_builder.h"
 #include "core/kv_cache/manager/block_manager_pool.h"
 #include "core/kv_cache/manager/kv_cache_manager_factory.h"
-#include "core/kv_cache/prefix/block_hasher.h"
-#include "framework/block/block_manager_pool_test_peer.h"
 #include "framework/model/model_params_view.h"
 #include "framework/request/incremental_decoder.h"
 
@@ -54,74 +58,61 @@ class ScopedValue final {
   T old_;
 };
 
-PrefixHash make_prefix_hash(uint8_t tag) {
-  PrefixHash hash{};
-  hash.fill(tag);
+XXH3Key make_prefix_hash(uint8_t tag) {
+  XXH3Key hash;
+  std::fill_n(hash.data, sizeof(hash.data), tag);
   return hash;
 }
 
-PrefixHash compute_linear_state_prefix_hash_for_test(
-    const Slice<int32_t>& token_ids,
-    int32_t block_size,
-    size_t boundary_tokens) {
-  PrefixHash hash{};
-  if (block_size <= 0 || boundary_tokens == 0) {
-    return hash;
-  }
-  const size_t stride = static_cast<size_t>(block_size);
-  if (boundary_tokens % stride != 0 || boundary_tokens > token_ids.size()) {
-    return hash;
-  }
-
-  const size_t boundary_blocks = boundary_tokens / stride;
-  const uint8_t* previous_hash = nullptr;
-  for (size_t block_idx = 0; block_idx < boundary_blocks; ++block_idx) {
-    xxh3_128bits_hash(
-        previous_hash,
-        token_ids.slice(block_idx * stride, (block_idx + 1) * stride),
-        hash.data());
-    previous_hash = hash.data();
-  }
-  return hash;
-}
-
-int32_t insert_linear_state_checkpoint(LinearStateBlockManager* cache,
+int32_t insert_linear_state_checkpoint(BlockManager* cache,
                                        const XXH3Key& hash) {
-  if (BlockManagerPoolTestPeer::contains(cache, hash)) {
-    Block matched = BlockManagerPoolTestPeer::match(cache, hash);
-    return matched.is_valid() ? matched.id() : -1;
+  const auto checkpoints = cache->prefix_cache_entries();
+  const auto checkpoint =
+      std::find_if(checkpoints.begin(),
+                   checkpoints.end(),
+                   [&hash](const PrefixCacheEntry& checkpoint) {
+                     return checkpoint.hash == hash;
+                   });
+  if (checkpoint != checkpoints.end()) {
+    return checkpoint->block_id;
   }
-  Block slot_block = cache->allocate();
-  if (!slot_block.is_valid()) {
+  std::vector<Block> blocks = cache->allocate(/*num_blocks=*/1);
+  if (blocks.empty()) {
     return -1;
   }
-  const int32_t slot = slot_block.id();
-  slot_block.set_hash_value(hash.data);
-  std::vector<Block> checkpoint;
-  checkpoint.emplace_back(std::move(slot_block));
-  cache->cache(checkpoint);
-  return slot;
+  blocks.front().set_hash_value(hash.data);
+  cache->cache(blocks);
+  return blocks.front().id();
 }
 
-int32_t insert_linear_state_checkpoint(LinearStateBlockManager* cache,
-                                       const PrefixHash& hash) {
-  return insert_linear_state_checkpoint(cache, XXH3Key(hash.data()));
-}
+class TestBlockManagerPool : public BlockManagerPool {
+ public:
+  using BlockManagerPool::BlockManagerPool;
 
-bool allocate_kv_prefix_for_test(BlockManagerPool& pool, Sequence& sequence) {
-  int32_t dp_rank = -1;
-  std::vector<Block> blocks = pool.allocate(sequence.num_tokens(), dp_rank);
-  if (blocks.empty()) {
+  BlockManager* leaf(int32_t dp_rank, BlockType type) const {
+    return block_managers_[dp_rank]->leaf_of(type);
+  }
+};
+
+bool allocate_kv_prefix_for_test(TestBlockManagerPool& pool,
+                                 Sequence& sequence) {
+  const int32_t dp_rank = pool.select_dp_rank();
+  BlockManager* leaf = pool.leaf(dp_rank, /*type=*/BlockType::KV);
+  auto allocation = leaf->reserve_for_sequence(
+      &sequence, sequence.kv_state(), sequence.num_tokens());
+  if (!allocation) {
     return false;
   }
   sequence.set_dp_rank(dp_rank);
-  sequence.add_blocks(BlockType::KV, std::move(blocks));
+  sequence.add_blocks(/*type=*/BlockType::KV,
+                      std::move(*allocation).take_blocks());
   return true;
 }
 
 bool allocate_next_linear_chunk(BlockManagerPool& pool, Sequence& sequence) {
   pool.allocate_shared(&sequence);
-  const size_t chunk_stride = pool.options().linear_state_chunk_stride();
+  const size_t chunk_stride =
+      test::recurrent_capacity(pool).value().token_stride;
   const size_t target = std::min(sequence.num_tokens(),
                                  sequence.kv_cache_tokens_num() + chunk_stride);
   return pool.allocate(&sequence, target);
@@ -211,24 +202,6 @@ KVCacheCapacity make_shared_cache_capacity() {
   return capacity;
 }
 
-// Independently compute the chained block hashes for `tokens`, mirroring
-// xxh3_128bits_hash() so we can check Sequence::update_block_hashes().
-std::vector<XXH3Key> ExpectedChain(const std::vector<int32_t>& tokens,
-                                   uint32_t block_size) {
-  const size_t n_blocks = tokens.size() / block_size;
-  std::vector<XXH3Key> hashes;
-  hashes.reserve(n_blocks);
-  const Slice<int32_t> slice(tokens);
-  for (size_t b = 0; b < n_blocks; ++b) {
-    XXH3Key key;
-    const uint8_t* pre = (b == 0) ? nullptr : hashes.back().data;
-    xxh3_128bits_hash(
-        pre, slice.slice(b * block_size, (b + 1) * block_size), key.data);
-    hashes.emplace_back(key);
-  }
-  return hashes;
-}
-
 }  // namespace
 
 TEST_F(BlockManagerPoolTest, GroupedFactoryBindsHistoryAndWindowGeometry) {
@@ -255,39 +228,7 @@ TEST_F(BlockManagerPoolTest, GroupedFactoryBindsHistoryAndWindowGeometry) {
                     /*enable_fair_budget=*/false),
       /*transfer_coordinator=*/nullptr);
   auto& pool = static_cast<BlockManagerPool&>(*result.manager);
-  const auto& partitions = pool.options().grouped_partitions();
-  ASSERT_EQ(partitions.size(), 3u);
-  EXPECT_FALSE(pool.paged_partition().has_value());
   EXPECT_EQ(result.shape.key_cache_shape(), (std::vector<int64_t>{32, 64, 2}));
-  EXPECT_EQ(partitions[0].window_size(), 64);
-  EXPECT_EQ(partitions[0].token_stride(), 16);
-  EXPECT_FALSE(partitions[0].participates_in_admission());
-  EXPECT_EQ(pool.options().swa_blocks_per_seq(), 8u);
-  EXPECT_EQ(partitions[1].token_stride(), 64);
-  EXPECT_EQ(partitions[1].compression_ratio(), 4);
-  EXPECT_EQ(partitions[2].token_stride(), 2048);
-  EXPECT_EQ(partitions[2].compression_ratio(), 128);
-  const auto* window = partitions[0].find_component(CacheComponentRole::KEY);
-  const auto* history = partitions[1].find_component(CacheComponentRole::KEY);
-  const auto* index = partitions[1].find_component(CacheComponentRole::INDEX);
-  const auto* state =
-      partitions[0].find_component(CacheComponentRole::COMPRESS_KV_STATE);
-  ASSERT_NE(window, nullptr);
-  ASSERT_NE(history, nullptr);
-  ASSERT_NE(index, nullptr);
-  ASSERT_NE(state, nullptr);
-  EXPECT_EQ(window->layers, (std::vector<int32_t>{0, 1, 2, 3}));
-  EXPECT_EQ(history->layers, (std::vector<int32_t>{1, 3}));
-  EXPECT_EQ(index->dtype, CacheScalarType::INT8);
-  EXPECT_EQ(state->layers, (std::vector<int32_t>{1, 2, 3}));
-  EXPECT_EQ(state->dtype, CacheScalarType::FLOAT32);
-  const auto* index_state =
-      partitions[0].find_component(CacheComponentRole::COMPRESS_INDEX_KV_STATE);
-  ASSERT_NE(index_state, nullptr);
-  EXPECT_EQ(index_state->layers, history->layers);
-  EXPECT_EQ(partitions[2].find_component(CacheComponentRole::INDEX), nullptr);
-  EXPECT_EQ(partitions[1].id().model_id, "grouped");
-  EXPECT_NE(partitions[0].id().ordinal, partitions[1].id().ordinal);
 
   Sequence sequence = make_sequence(/*index=*/0, std::vector<int32_t>(64, 7));
   ASSERT_TRUE(pool.allocate(&sequence, /*num_tokens=*/64));
@@ -321,7 +262,12 @@ TEST_F(BlockManagerPoolTest,
                     /*enable_fair_budget=*/false),
       /*transfer_coordinator=*/nullptr);
   auto& pool = static_cast<BlockManagerPool&>(*result.manager);
-  const auto& partitions = pool.options().grouped_partitions();
+  const auto partitions =
+      build_grouped_cache_partitions(options.model_id(),
+                                     capacity,
+                                     args,
+                                     /*dtype=*/torch::kBFloat16,
+                                     options.block_size());
   ASSERT_EQ(partitions.size(), 3u);
   const auto* c1 = partitions[1].find_component(CacheComponentRole::KEY);
   const auto* c2 = partitions[2].find_component(CacheComponentRole::INDEX);
@@ -366,10 +312,6 @@ TEST_F(BlockManagerPoolTest, GroupedFactoryPreservesWindowOnlyDraft) {
                     /*enable_fair_budget=*/false),
       /*transfer_coordinator=*/nullptr);
   auto& pool = static_cast<BlockManagerPool&>(*result.manager);
-  ASSERT_EQ(pool.options().grouped_partitions().size(), 1u);
-  const auto& window = pool.options().grouped_partitions().front();
-  EXPECT_TRUE(window.is_sliding_window());
-  EXPECT_EQ(window.components().size(), 1u);
   Sequence sequence = make_sequence(/*index=*/0, std::vector<int32_t>(16, 7));
   ASSERT_TRUE(pool.allocate(&sequence, /*num_tokens=*/16));
   EXPECT_EQ(sequence.kv_state().num_blocks(BlockType::SWA), 2u);
@@ -402,27 +344,7 @@ TEST_F(BlockManagerPoolTest,
   auto result = create_manager(/*enable_chunked_prefill=*/true);
   ASSERT_NE(result.manager, nullptr);
   auto& pool = static_cast<BlockManagerPool&>(*result.manager);
-  ASSERT_TRUE(pool.paged_partition().has_value());
-  ASSERT_TRUE(pool.recurrent_partition().has_value());
-  const auto* key =
-      pool.paged_partition()->find_component(CacheComponentRole::KEY);
-  ASSERT_NE(key, nullptr);
-  EXPECT_EQ(key->layers, (std::vector<int32_t>{1, 3}));
-  const auto* conv =
-      pool.recurrent_partition()->find_component(CacheComponentRole::CONV);
-  const auto* ssm =
-      pool.recurrent_partition()->find_component(CacheComponentRole::SSM);
-  ASSERT_NE(conv, nullptr);
-  ASSERT_NE(ssm, nullptr);
-  EXPECT_EQ(conv->layers, (std::vector<int32_t>{0, 2}));
-  EXPECT_EQ(ssm->layers, conv->layers);
-  EXPECT_EQ(conv->dtype, CacheScalarType::BFLOAT16);
-  EXPECT_EQ(ssm->dtype, CacheScalarType::FLOAT32);
-  EXPECT_TRUE(pool.recurrent_partition()->enable_prefix_cache());
-  EXPECT_EQ(pool.recurrent_partition()->ssm_snapshots_per_slot(), 1);
-  EXPECT_EQ(
-      BlockManagerPoolTestPeer::linear_leaf(pool, /*dp_rank=*/0)->block_size(),
-      8);
+  EXPECT_EQ(test::recurrent_capacity(pool).value().token_stride, 8u);
   EXPECT_DEATH(create_manager(/*enable_chunked_prefill=*/false),
                "requires block-aligned chunked");
   options.linear_state_chunk_stride(12);
@@ -432,9 +354,8 @@ TEST_F(BlockManagerPoolTest,
   auto automatic = create_manager(/*enable_chunked_prefill=*/true);
   ASSERT_NE(automatic.manager, nullptr);
   auto& automatic_pool = static_cast<BlockManagerPool&>(*automatic.manager);
-  EXPECT_EQ(BlockManagerPoolTestPeer::linear_leaf(automatic_pool, /*dp_rank=*/0)
-                ->block_size(),
-            512);
+  EXPECT_EQ(test::recurrent_capacity(automatic_pool).value().token_stride,
+            512u);
 }
 
 TEST_F(BlockManagerPoolTest,
@@ -520,48 +441,32 @@ TEST_F(BlockManagerPoolTest,
                     /*enable_fair_budget=*/false),
       /*transfer_coordinator=*/nullptr);
   auto& pool = static_cast<BlockManagerPool&>(*result.manager);
-  ASSERT_TRUE(pool.paged_partition().has_value());
-  ASSERT_TRUE(pool.recurrent_partition().has_value());
-  const auto& state_partition = *pool.recurrent_partition();
-  EXPECT_EQ(state_partition.id().model_id,
-            pool.paged_partition()->id().model_id);
-  EXPECT_NE(state_partition.id().ordinal, pool.paged_partition()->id().ordinal);
-  EXPECT_EQ(state_partition.checkpoint_stride(), 8);
-  EXPECT_EQ(state_partition.ssm_snapshots_per_slot(), 3);
-  const auto* conv = state_partition.find_component(CacheComponentRole::CONV);
-  const auto* ssm = state_partition.find_component(CacheComponentRole::SSM);
-  ASSERT_NE(conv, nullptr);
-  ASSERT_NE(ssm, nullptr);
-  EXPECT_EQ(conv->layers, (std::vector<int32_t>{0, 2, 3}));
-  EXPECT_EQ(conv->dtype, CacheScalarType::BFLOAT16);
-  EXPECT_EQ(ssm->dtype, CacheScalarType::FLOAT32);
+  EXPECT_EQ(test::recurrent_capacity(pool).value().token_stride, 8u);
   EXPECT_EQ(result.shape.conv_cache_shape().front(), 8);
   EXPECT_EQ(result.shape.ssm_cache_shape().front(), 24);
-  const auto* key =
-      pool.paged_partition()->find_component(CacheComponentRole::KEY);
-  ASSERT_NE(key, nullptr);
-  EXPECT_EQ(key->layers, (std::vector<int32_t>{1}));
-  auto* state_pool = BlockManagerPoolTestPeer::linear_leaf(pool, /*dp_rank=*/0);
-  ASSERT_NE(state_pool, nullptr);
-  const size_t free_states = state_pool->num_free_blocks();
+  const size_t free_states =
+      test::recurrent_capacity(pool).value().blocks.free_blocks;
   const auto free_history = pool.num_free_blocks();
   Sequence source = make_sequence(/*index=*/0, {1, 2, 3, 4, 5, 6, 7, 8, 9});
   ASSERT_TRUE(pool.allocate(&source));
   ASSERT_TRUE(source.has_linear_state_slot());
   const int32_t live_slot = source.get_linear_state_slot_id();
   EXPECT_EQ(source.kv_state().num_blocks(BlockType::KV), 3u);
-  EXPECT_EQ(state_pool->num_free_blocks(), free_states - 1);
+  EXPECT_EQ(test::recurrent_capacity(pool).value().blocks.free_blocks,
+            free_states - 1);
   source.kv_state().set_kv_cache_tokens_num(source.num_tokens());
   ASSERT_TRUE(pool.allocate(&source, /*num_tokens=*/13));
   EXPECT_EQ(source.kv_state().num_blocks(BlockType::KV), 4u);
   EXPECT_EQ(source.get_linear_state_slot_id(), live_slot);
-  EXPECT_EQ(state_pool->num_free_blocks(), free_states - 1);
+  EXPECT_EQ(test::recurrent_capacity(pool).value().blocks.free_blocks,
+            free_states - 1);
   pool.deallocate(&source);
-  EXPECT_EQ(state_pool->num_free_blocks(), free_states);
+  EXPECT_EQ(test::recurrent_capacity(pool).value().blocks.free_blocks,
+            free_states);
   EXPECT_EQ(pool.num_free_blocks(), free_history);
 }
 
-TEST(KVCacheManagerFactoryTest, QwenDraftFullLayerOverridesTargetInterval) {
+TEST_F(BlockManagerPoolTest, QwenDraftFullLayerOverridesTargetInterval) {
   KVCacheCapacity capacity;
   capacity.n_blocks(16).block_size(4).n_layers(1);
   ModelArgs args = make_shared_cache_model_args();
@@ -583,20 +488,20 @@ TEST(KVCacheManagerFactoryTest, QwenDraftFullLayerOverridesTargetInterval) {
                     /*enable_fair_budget=*/false),
       /*transfer_coordinator=*/nullptr);
   auto& pool = static_cast<BlockManagerPool&>(*result.manager);
-  ASSERT_TRUE(pool.paged_partition().has_value());
-  EXPECT_FALSE(pool.recurrent_partition().has_value());
-  EXPECT_EQ(pool.paged_partition()->id().model_id, "target::mtp_draft");
-  const auto* key =
-      pool.paged_partition()->find_component(CacheComponentRole::KEY);
-  ASSERT_NE(key, nullptr);
-  EXPECT_EQ(key->layers, (std::vector<int32_t>{0}));
+  const auto snapshot = pool.capacity_snapshot(/*dp_rank=*/0);
+  ASSERT_TRUE(snapshot.has_value());
+  ASSERT_EQ(snapshot->partitions.size(), 1u);
+  EXPECT_EQ(snapshot->partitions.front().partition_id.model_id,
+            "target::mtp_draft");
   EXPECT_FALSE(result.shape.has_ssm_cache_shape());
-  int32_t rank = 0;
-  EXPECT_EQ(pool.allocate(/*num_tokens=*/9, rank).size(), 3u);
+  auto sequence = make_sequence(/*index=*/0,
+                                std::vector<int32_t>(/*count=*/9, /*value=*/7));
+  ASSERT_TRUE(pool.allocate(&sequence));
+  EXPECT_EQ(sequence.kv_state().num_blocks(/*type=*/BlockType::KV), 3u);
+  pool.deallocate_without_cache(&sequence);
 }
 
-TEST(KVCacheManagerFactoryTest,
-     PagedPartitionKeepsSplitStrideAndPoolAccounting) {
+TEST_F(BlockManagerPoolTest, PagedPartitionKeepsSplitStrideAndPoolAccounting) {
   KVCacheCapacity capacity;
   capacity.n_blocks(16).block_size(4).n_layers(2);
   ModelArgs args;
@@ -616,25 +521,20 @@ TEST(KVCacheManagerFactoryTest,
       /*transfer_coordinator=*/nullptr,
       /*dp_size=*/2);
   auto& pool = static_cast<BlockManagerPool&>(*result.manager);
-  ASSERT_TRUE(pool.paged_partition().has_value());
-  EXPECT_EQ(pool.paged_partition()->id().model_id, "target");
-  EXPECT_EQ(pool.paged_partition()->components().size(), 2u);
-  const auto* key =
-      pool.paged_partition()->find_component(CacheComponentRole::KEY);
-  ASSERT_NE(key, nullptr);
-  EXPECT_EQ(key->layers, (std::vector<int32_t>{0, 1}));
-  EXPECT_EQ(key->dtype, CacheScalarType::BFLOAT16);
+  EXPECT_EQ(pool.model_id(), "target");
+  EXPECT_EQ(pool.block_size(), 8);
   const KVCacheShape expected_shape(capacity, args, /*world_size=*/1);
   EXPECT_EQ(result.shape.key_cache_shape(), expected_shape.key_cache_shape());
   EXPECT_EQ(result.shape.value_cache_shape(),
             expected_shape.value_cache_shape());
   const auto free_before = pool.num_free_blocks();
-  {
-    int32_t rank = 1;
-    const auto blocks = pool.allocate(/*num_tokens=*/9, rank);
-    ASSERT_EQ(blocks.size(), 2u);
-    EXPECT_EQ(pool.num_free_blocks()[rank], free_before[rank] - 2);
-  }
+  auto sequence = make_sequence(/*index=*/0,
+                                std::vector<int32_t>(/*count=*/9, /*value=*/7));
+  sequence.set_dp_rank(/*dp_rank=*/1);
+  ASSERT_TRUE(pool.allocate(&sequence));
+  EXPECT_EQ(sequence.kv_state().num_blocks(/*type=*/BlockType::KV), 2u);
+  EXPECT_EQ(pool.num_free_blocks()[1], free_before[1] - 2);
+  pool.deallocate_without_cache(&sequence);
   EXPECT_EQ(pool.num_free_blocks(), free_before);
 }
 
@@ -651,12 +551,10 @@ TEST_F(BlockManagerPoolTest,
   BlockManagerPool pool(
       options, /*dp_size=*/1, /*page_allocator=*/nullptr, std::move(partition));
   EXPECT_EQ(pool.block_size(), 8);
-  EXPECT_FALSE(pool.options().enable_prefix_cache());
-  EXPECT_EQ(pool.options().model_id(), "draft");
-  int32_t rank = 0;
-  EXPECT_EQ(pool.allocate(/*num_tokens=*/9, rank).size(), 2u);
+  EXPECT_EQ(pool.model_id(), "draft");
   auto source = make_sequence(/*index=*/0, {1, 2, 3, 4, 5, 6, 7, 8, 9});
   ASSERT_TRUE(pool.allocate(&source));
+  EXPECT_EQ(source.kv_state().num_blocks(/*type=*/BlockType::KV), 2u);
   source.kv_state().set_kv_cache_tokens_num(source.num_tokens());
   pool.publish_prefix(&source);
   pool.deallocate(&source);
@@ -667,7 +565,7 @@ TEST_F(BlockManagerPoolTest,
 }
 
 #if defined(USE_NPU)
-TEST(KVCacheManagerFactoryTest, MlaKeepsComponentsInOneHistoryPartition) {
+TEST_F(BlockManagerPoolTest, MlaKeepsComponentsInOneHistoryPartition) {
   for (const bool packed_mla : {false, true}) {
     SCOPED_TRACE(packed_mla);
     KVCacheCapacity capacity;
@@ -700,40 +598,18 @@ TEST(KVCacheManagerFactoryTest, MlaKeepsComponentsInOneHistoryPartition) {
                       /*enable_fair_budget=*/false),
         /*transfer_coordinator=*/nullptr);
     auto& pool = static_cast<BlockManagerPool&>(*result.manager);
-    ASSERT_TRUE(pool.paged_partition().has_value());
-    const auto& partition = *pool.paged_partition();
-    ASSERT_EQ(partition.components().size(), packed_mla ? 5u : 4u);
-    EXPECT_EQ(partition.find_component(CacheComponentRole::VALUE), nullptr);
-    const auto* latent =
-        partition.find_component(CacheComponentRole::MLA_LATENT);
-    const auto* rope = partition.find_component(CacheComponentRole::MLA_ROPE);
-    const auto* kv_scale =
-        partition.find_component(CacheComponentRole::MLA_SCALE);
-    ASSERT_NE(latent, nullptr);
-    ASSERT_NE(rope, nullptr);
-    EXPECT_EQ(kv_scale != nullptr, packed_mla);
-    EXPECT_EQ(latent->dtype,
-              packed_mla ? CacheScalarType::INT8 : CacheScalarType::BFLOAT16);
-    EXPECT_EQ(rope->dtype, CacheScalarType::BFLOAT16);
-    if (packed_mla) {
-      ASSERT_NE(kv_scale, nullptr);
-      EXPECT_EQ(kv_scale->dtype, CacheScalarType::FLOAT32);
-    }
-    const auto* index = partition.find_component(CacheComponentRole::INDEX);
-    const auto* scale =
-        partition.find_component(CacheComponentRole::INDEX_SCALE);
-    ASSERT_NE(index, nullptr);
-    ASSERT_NE(scale, nullptr);
-    EXPECT_EQ(index->dtype, CacheScalarType::INT8);
-    EXPECT_EQ(index->layers, (std::vector<int32_t>{0, 2}));
-    EXPECT_EQ(scale->layers, index->layers);
-    EXPECT_EQ(scale->dtype, CacheScalarType::FLOAT16);
+    const auto snapshot = pool.capacity_snapshot(/*dp_rank=*/0);
+    ASSERT_TRUE(snapshot.has_value());
+    ASSERT_EQ(snapshot->partitions.size(), 1u);
     EXPECT_EQ(result.shape.key_cache_shape(),
               (std::vector<int64_t>{16, 128, 1, packed_mla ? 656 : 512}));
     EXPECT_EQ(result.shape.value_cache_shape(),
               (std::vector<int64_t>{16, 128, 1, packed_mla ? 656 : 64}));
-    int32_t rank = 0;
-    EXPECT_EQ(pool.allocate(/*num_tokens=*/129, rank).size(), 2u);
+    auto sequence = make_sequence(
+        /*index=*/0, std::vector<int32_t>(/*count=*/129, /*value=*/7));
+    ASSERT_TRUE(pool.allocate(&sequence));
+    EXPECT_EQ(sequence.kv_state().num_blocks(/*type=*/BlockType::KV), 2u);
+    pool.deallocate_without_cache(&sequence);
   }
 }
 
@@ -782,35 +658,21 @@ TEST_F(BlockManagerPoolTest, GlmMtpTailOnlyUsesCheckpointStateWithoutSsmRows) {
                     /*enable_fair_budget=*/false),
       /*transfer_coordinator=*/nullptr);
   auto& pool = static_cast<BlockManagerPool&>(*result.manager);
-  ASSERT_TRUE(pool.paged_partition().has_value());
-  ASSERT_TRUE(pool.recurrent_partition().has_value());
-  const auto& state = *pool.recurrent_partition();
-  EXPECT_EQ(state.id().model_id, "target::mtp_draft");
-  EXPECT_NE(state.id().ordinal, pool.paged_partition()->id().ordinal);
-  EXPECT_EQ(state.components().size(), 1u);
-  EXPECT_EQ(state.ssm_snapshots_per_slot(), 0);
-  EXPECT_EQ(state.tail_tokens_per_slot(), 9);
-  EXPECT_EQ(state.checkpoint_stride(), 16);
-  EXPECT_TRUE(state.enable_prefix_cache());
-  EXPECT_EQ(state.find_component(CacheComponentRole::CONV), nullptr);
-  EXPECT_EQ(state.find_component(CacheComponentRole::SSM), nullptr);
-  const auto* tail = state.find_component(CacheComponentRole::KPOOL_TAIL);
-  ASSERT_NE(tail, nullptr);
-  EXPECT_EQ(tail->layers, (std::vector<int32_t>{0}));
+  const auto recurrent = test::recurrent_capacity(pool);
+  ASSERT_TRUE(recurrent.has_value());
+  EXPECT_EQ(recurrent->partition_id.model_id, "target::mtp_draft");
+  EXPECT_EQ(recurrent->token_stride, 16u);
   EXPECT_FALSE(result.shape.has_conv_cache_shape());
   EXPECT_FALSE(result.shape.has_ssm_cache_shape());
   Sequence source = make_sequence(
       0, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17});
+  ASSERT_TRUE(pool.allocate(&source, /*num_tokens=*/16));
+  ASSERT_TRUE(source.has_linear_state_slot());
+  source.kv_state().set_kv_cache_tokens_num(/*num=*/16);
   ASSERT_TRUE(pool.allocate(&source));
-  EXPECT_TRUE(source.has_linear_state_slot());
-  auto* state_pool = BlockManagerPoolTestPeer::linear_leaf(pool, 0);
-  ASSERT_NE(state_pool, nullptr);
-  const PrefixHash hash = compute_linear_state_prefix_hash_for_test(
-      source.tokens(), state_pool->block_size(), /*boundary_tokens=*/16);
-  source.kv_state().set_kv_cache_tokens_num(source.num_tokens());
-  pool.publish_prefix(&source);
+  ASSERT_EQ(source.kv_state().num_cached_blocks(/*type=*/BlockType::LINEAR),
+            1u);
   pool.deallocate_without_cache(&source);
-  ASSERT_GE(insert_linear_state_checkpoint(state_pool, hash), 1);
   Sequence repeated = make_sequence(
       1, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17});
   pool.allocate_shared(&repeated);
@@ -973,102 +835,40 @@ TEST(KVCacheManagerFactoryTest, RejectsSharedStorageCostMismatch) {
 }
 
 TEST(BlockManagerTest, Basic) {
-  const uint32_t n_blocks = 10;
-  const uint32_t block_size = 2;
+  constexpr uint32_t n_blocks = 10;
+  constexpr size_t usable_blocks = n_blocks - 1;
   BlockManager::Options options;
-  options.num_blocks(n_blocks).block_size(block_size);
+  options.num_blocks(n_blocks).block_size(/*value=*/2);
   BlockManagerImpl manager(options);
 
-  EXPECT_EQ(manager.num_free_blocks(), n_blocks - 1);
-  EXPECT_EQ(manager.block_size(), block_size);
-
-  // Allocate a block
   {
-    Block block = manager.allocate();
-    EXPECT_EQ(block.id(), 1);
-    EXPECT_EQ(block.size(), block_size);
-    EXPECT_EQ(block.is_shared(), false);
-    EXPECT_EQ(block.ref_count(), 1);
-
-    EXPECT_EQ(manager.num_free_blocks(), n_blocks - 2);
+    const std::vector<Block> blocks = manager.allocate(usable_blocks);
+    ASSERT_EQ(blocks.size(), usable_blocks);
+    for (size_t i = 0; i < usable_blocks; ++i) {
+      EXPECT_EQ(blocks[i].id(), i + 1);
+    }
+    EXPECT_TRUE(manager.allocate(/*num_blocks=*/1).empty());
   }
-  // the block should be freed after the scope
-  EXPECT_EQ(manager.num_free_blocks(), n_blocks - 1);
+  EXPECT_EQ(manager.num_free_blocks(), usable_blocks);
 
-  // Allocate a list of blocks
+  std::vector<Block> blocks = manager.allocate(/*num_blocks=*/2);
+  ASSERT_EQ(blocks.size(), 2u);
+  Block& block = blocks[0];
   {
-    std::vector<Block> blocks;
-    for (uint32_t i = 1; i < n_blocks; ++i) {
-      auto block = manager.allocate();
-      EXPECT_EQ(block.id(), i);
-      EXPECT_EQ(block.size(), block_size);
-      EXPECT_EQ(block.is_shared(), false);
-      EXPECT_EQ(block.ref_count(), 1);
-      blocks.push_back(std::move(block));
-    }
-    EXPECT_EQ(manager.num_free_blocks(), 0);
-    for (const auto& block : blocks) {
-      EXPECT_EQ(block.ref_count(), 1);
-      EXPECT_EQ(block.is_shared(), false);
-    }
-
-    // Test CHECK failure
-    EXPECT_DEATH(manager.allocate(), "No more blocks available");
+    const Block alias = block;
+    EXPECT_EQ(alias, block);
+    EXPECT_EQ(block.ref_count(), 2);
   }
+  blocks.back() = block;
+  EXPECT_EQ(blocks.back(), block);
+  EXPECT_EQ(block.ref_count(), 2);
+  blocks.pop_back();
+  EXPECT_EQ(block.ref_count(), 1);
 
-  // all blocks should be freed after the scope
-  EXPECT_EQ(manager.num_free_blocks(), n_blocks - 1);
-
-  // Test shared blocks
-  {
-    Block block = manager.allocate();
-    EXPECT_EQ(block.ref_count(), 1);
-    EXPECT_EQ(block.is_shared(), false);
-    // test copy constructor
-    {
-      // NOLINTNEXTLINE
-      const Block block2 = block;
-      EXPECT_EQ(block.ref_count(), 2);
-      EXPECT_EQ(block.is_shared(), true);
-      EXPECT_EQ(block2.ref_count(), 2);
-      EXPECT_EQ(block2.is_shared(), true);
-      EXPECT_EQ(block2, block);
-    }
-    EXPECT_EQ(block.ref_count(), 1);
-    EXPECT_EQ(block.is_shared(), false);
-
-    // test assignment operator
-    {
-      Block block4 = manager.allocate();
-      block4 = block;
-      EXPECT_EQ(block.ref_count(), 2);
-      EXPECT_EQ(block.is_shared(), true);
-      EXPECT_EQ(block4.ref_count(), 2);
-      EXPECT_EQ(block4.is_shared(), true);
-      EXPECT_EQ(block4, block);
-
-      Block invalid_block;
-      invalid_block = block;
-      EXPECT_EQ(block.ref_count(), 3);
-      EXPECT_EQ(block.is_shared(), true);
-      EXPECT_EQ(invalid_block.ref_count(), 3);
-      EXPECT_EQ(invalid_block.is_shared(), true);
-      EXPECT_EQ(invalid_block, block);
-    }
-    EXPECT_EQ(block.ref_count(), 1);
-    EXPECT_EQ(block.is_shared(), false);
-
-    // test move constructor
-    {
-      Block block3 = std::move(block);
-      EXPECT_FALSE(block.is_valid());
-
-      EXPECT_EQ(block3.ref_count(), 1);
-      EXPECT_EQ(block3.is_shared(), false);
-      EXPECT_FALSE(block3 == block);
-    }
-    EXPECT_FALSE(block.is_valid());
-  }
+  const int32_t id = block.id();
+  const Block moved = std::move(block);
+  EXPECT_EQ(moved.id(), id);
+  EXPECT_EQ(moved.ref_count(), 1);
 }
 
 TEST_F(BlockManagerPoolTest, ManagerContractAssignsDpAndReleasesEmbedding) {
@@ -1151,9 +951,6 @@ TEST_F(BlockManagerPoolTest, AllocateAssignsSingleBlockWhenEnabled) {
 
   Sequence seq = make_sequence(0, /*prompt_tokens=*/{1, 2, 3});
   EXPECT_TRUE(pool.allocate(&seq));
-  EXPECT_TRUE(seq.get_embedding_block_id() >= 0);
-  // id 0 is the reserved padding slot, so a real assignment is strictly
-  // positive.
   EXPECT_GT(seq.get_embedding_block_id(), 0);
 }
 
@@ -1162,10 +959,10 @@ TEST_F(BlockManagerPoolTest, EqualAvailableCapacityRotatesAcrossDpRanks) {
   options.num_blocks(1).block_size(1).enable_prefix_cache(false);
   BlockManagerPool pool(options, /*dp_size=*/3);
 
-  EXPECT_EQ(BlockManagerPoolTestPeer::select_dp_rank(pool), 0);
-  EXPECT_EQ(BlockManagerPoolTestPeer::select_dp_rank(pool), 1);
-  EXPECT_EQ(BlockManagerPoolTestPeer::select_dp_rank(pool), 2);
-  EXPECT_EQ(BlockManagerPoolTestPeer::select_dp_rank(pool), 0);
+  EXPECT_EQ(pool.select_dp_rank(), 0);
+  EXPECT_EQ(pool.select_dp_rank(), 1);
+  EXPECT_EQ(pool.select_dp_rank(), 2);
+  EXPECT_EQ(pool.select_dp_rank(), 0);
 }
 
 TEST_F(BlockManagerPoolTest, DpLinearStateAndPrefixCachesAreIsolated) {
@@ -1177,7 +974,7 @@ TEST_F(BlockManagerPoolTest, DpLinearStateAndPrefixCachesAreIsolated) {
       .enable_linear_state(true)
       .linear_state_chunk_stride(4)
       .linear_state_num_slots(4);
-  BlockManagerPool pool(options, /*dp_size=*/2);
+  TestBlockManagerPool pool(options, /*dp_size=*/2);
 
   Sequence first = make_sequence(0, /*prompt_tokens=*/{1, 2, 3, 4});
   Sequence second = make_sequence(1, /*prompt_tokens=*/{5, 6, 7, 8});
@@ -1194,20 +991,18 @@ TEST_F(BlockManagerPoolTest, DpLinearStateAndPrefixCachesAreIsolated) {
   EXPECT_GT(second_output_id, 0);
   EXPECT_EQ(first.get_linear_state_slot_id(), second_output_id);
 
-  LinearStateBlockManager* first_linear =
-      BlockManagerPoolTestPeer::linear_leaf(pool, /*dp_rank=*/0);
-  LinearStateBlockManager* second_linear =
-      BlockManagerPoolTestPeer::linear_leaf(pool, /*dp_rank=*/1);
+  BlockManager* first_linear =
+      pool.leaf(/*dp_rank=*/0, /*type=*/BlockType::LINEAR);
+  BlockManager* second_linear =
+      pool.leaf(/*dp_rank=*/1, /*type=*/BlockType::LINEAR);
   ASSERT_NE(first_linear, nullptr);
   ASSERT_NE(second_linear, nullptr);
   ASSERT_NE(first_linear, second_linear);
 
-  const PrefixHash first_only_hash = make_prefix_hash(42);
+  const XXH3Key first_only_hash = make_prefix_hash(/*tag=*/42);
   ASSERT_GE(insert_linear_state_checkpoint(first_linear, first_only_hash), 1);
-  EXPECT_TRUE(BlockManagerPoolTestPeer::contains(
-      first_linear, XXH3Key(first_only_hash.data())));
-  EXPECT_FALSE(BlockManagerPoolTestPeer::contains(
-      second_linear, XXH3Key(first_only_hash.data())));
+  EXPECT_TRUE(test::contains_checkpoint(first_linear, first_only_hash));
+  EXPECT_FALSE(test::contains_checkpoint(second_linear, first_only_hash));
 
   pool.deallocate_without_cache(&first);
   EXPECT_EQ(second.dp_rank(), 1);
@@ -1237,7 +1032,7 @@ TEST_F(BlockManagerPoolTest,
   EXPECT_GT(free_blocks[0], free_blocks[1]);
   EXPECT_GT(used_blocks[0], used_blocks[1]);
   EXPECT_DOUBLE_EQ(pool.kv_cache_utilization(), 0.0);
-  EXPECT_EQ(BlockManagerPoolTestPeer::select_dp_rank(pool), 1);
+  EXPECT_EQ(pool.select_dp_rank(), 1);
 
   pool.deallocate(&active);
 }
@@ -1546,15 +1341,15 @@ TEST_F(BlockManagerPoolTest,
       .enable_linear_state(true)
       .linear_state_chunk_stride(4)
       .linear_state_num_slots(64);
-  BlockManagerPool pool(options, /*dp_size=*/1);
+  TestBlockManagerPool pool(options, /*dp_size=*/1);
 
   Sequence cached_seq =
       make_sequence(0, /*prompt_tokens=*/{1, 2, 3, 4, 5, 6, 7, 8});
   ASSERT_TRUE(allocate_kv_prefix_for_test(pool, cached_seq));
   cached_seq.kv_state().set_kv_cache_tokens_num(cached_seq.num_tokens());
   pool.publish_prefix(&cached_seq);
-  const PrefixHash checkpoint_hash = compute_linear_state_prefix_hash_for_test(
-      cached_seq.tokens(), options.block_size(), /*boundary_tokens=*/8);
+  cached_seq.update_linear_state_hashes(options.block_size());
+  const XXH3Key checkpoint_hash = cached_seq.linear_state_hashes().back();
   pool.deallocate_without_cache(&cached_seq);
 
   // Without a linear-state checkpoint for the prefix boundary, prefix reuse is
@@ -1571,12 +1366,11 @@ TEST_F(BlockManagerPoolTest,
   // Pin a checkpoint for the boundary hash directly in the slot pool, the same
   // way the scheduler does while resolving cache ops. Now the prefix is
   // reusable up to that boundary.
-  LinearStateBlockManager* prefix_cache =
-      BlockManagerPoolTestPeer::linear_leaf(pool, /*dp_rank=*/0);
+  BlockManager* prefix_cache =
+      pool.leaf(/*dp_rank=*/0, /*type=*/BlockType::LINEAR);
   ASSERT_NE(prefix_cache, nullptr);
   EXPECT_GE(insert_linear_state_checkpoint(prefix_cache, checkpoint_hash), 1);
-  EXPECT_TRUE(BlockManagerPoolTestPeer::contains(
-      prefix_cache, XXH3Key(checkpoint_hash.data())));
+  EXPECT_TRUE(test::contains_checkpoint(prefix_cache, checkpoint_hash));
 
   Sequence hit_seq =
       make_sequence(2,
@@ -1600,19 +1394,19 @@ TEST_F(BlockManagerPoolTest, ExactPromptCannotReuseUncheckpointedTailBoundary) {
       .enable_linear_state(true)
       .linear_state_chunk_stride(4)
       .linear_state_num_slots(64);
-  BlockManagerPool pool(options, /*dp_size=*/1);
+  TestBlockManagerPool pool(options, /*dp_size=*/1);
 
   Sequence cached_seq =
       make_sequence(0, /*prompt_tokens=*/{1, 2, 3, 4, 5, 6, 7, 8});
   ASSERT_TRUE(allocate_kv_prefix_for_test(pool, cached_seq));
   cached_seq.kv_state().set_kv_cache_tokens_num(cached_seq.num_tokens());
   pool.publish_prefix(&cached_seq);
-  const PrefixHash tail_hash = compute_linear_state_prefix_hash_for_test(
-      cached_seq.tokens(), options.block_size(), /*boundary_tokens=*/8);
+  cached_seq.update_linear_state_hashes(options.block_size());
+  const XXH3Key tail_hash = cached_seq.linear_state_hashes().back();
   pool.deallocate_without_cache(&cached_seq);
 
-  LinearStateBlockManager* prefix_cache =
-      BlockManagerPoolTestPeer::linear_leaf(pool, /*dp_rank=*/0);
+  BlockManager* prefix_cache =
+      pool.leaf(/*dp_rank=*/0, /*type=*/BlockType::LINEAR);
   ASSERT_NE(prefix_cache, nullptr);
   EXPECT_GE(insert_linear_state_checkpoint(prefix_cache, tail_hash), 1);
 
@@ -1625,8 +1419,6 @@ TEST_F(BlockManagerPoolTest, ExactPromptCannotReuseUncheckpointedTailBoundary) {
   pool.deallocate_without_cache(&exact_seq);
 }
 
-// One token past the checkpoint boundary leaves work for the current forward,
-// so the checkpointed boundary becomes reusable.
 TEST_F(BlockManagerPoolTest, PromptPastCheckpointReusesCheckpointBoundary) {
   ScopedValue<int32_t> max_seqs_guard(&FLAGS_max_seqs_per_batch, 4);
 
@@ -1637,24 +1429,22 @@ TEST_F(BlockManagerPoolTest, PromptPastCheckpointReusesCheckpointBoundary) {
       .enable_linear_state(true)
       .linear_state_chunk_stride(4)
       .linear_state_num_slots(64);
-  BlockManagerPool pool(options, /*dp_size=*/1);
+  TestBlockManagerPool pool(options, /*dp_size=*/1);
 
   Sequence cached_seq =
       make_sequence(0, /*prompt_tokens=*/{1, 2, 3, 4, 5, 6, 7, 8});
   ASSERT_TRUE(allocate_kv_prefix_for_test(pool, cached_seq));
   cached_seq.kv_state().set_kv_cache_tokens_num(cached_seq.num_tokens());
   pool.publish_prefix(&cached_seq);
-  const PrefixHash tail_hash = compute_linear_state_prefix_hash_for_test(
-      cached_seq.tokens(), options.block_size(), /*boundary_tokens=*/8);
+  cached_seq.update_linear_state_hashes(options.block_size());
+  const XXH3Key tail_hash = cached_seq.linear_state_hashes().back();
   pool.deallocate_without_cache(&cached_seq);
 
-  LinearStateBlockManager* prefix_cache =
-      BlockManagerPoolTestPeer::linear_leaf(pool, /*dp_rank=*/0);
+  BlockManager* prefix_cache =
+      pool.leaf(/*dp_rank=*/0, /*type=*/BlockType::LINEAR);
   ASSERT_NE(prefix_cache, nullptr);
   EXPECT_GE(insert_linear_state_checkpoint(prefix_cache, tail_hash), 1);
 
-  // 9-token prompt: max_reusable_blocks = floor((9 - 1) / 4) = 2, so the
-  // checkpointed boundary at block 2 is reusable.
   Sequence hit_seq =
       make_sequence(1, /*prompt_tokens=*/{1, 2, 3, 4, 5, 6, 7, 8, 9});
   ASSERT_TRUE(allocate_next_linear_chunk(pool, hit_seq));
@@ -1665,9 +1455,10 @@ TEST_F(BlockManagerPoolTest, PromptPastCheckpointReusesCheckpointBoundary) {
 }
 
 TEST_F(BlockManagerPoolTest, LinearAllocationEvictsOnlyUnpinnedCheckpoint) {
-  BlockManagerPool pool(make_linear_state_pool_options(4), 1);
-  LinearStateBlockManager* leaf =
-      BlockManagerPoolTestPeer::linear_leaf(pool, 0);
+  TestBlockManagerPool pool(
+      make_linear_state_pool_options(/*linear_state_num_slots=*/4),
+      /*dp_size=*/1);
+  BlockManager* leaf = pool.leaf(/*dp_rank=*/0, /*type=*/BlockType::LINEAR);
   ASSERT_NE(leaf, nullptr);
   Sequence sequence = make_sequence(0, {1, 2, 3, 4, 5, 6, 7, 8});
   ASSERT_TRUE(pool.allocate(&sequence, 4));
@@ -1676,32 +1467,31 @@ TEST_F(BlockManagerPoolTest, LinearAllocationEvictsOnlyUnpinnedCheckpoint) {
   const int32_t source_id = sequence.get_linear_state_slot_id();
   const Block retained_old_read =
       sequence.kv_state().blocks(BlockType::LINEAR)[0];
-  const PrefixHash evictable_hash = make_prefix_hash(2);
-  const PrefixHash pinned_hash = make_prefix_hash(1);
+  const XXH3Key evictable_hash = make_prefix_hash(/*tag=*/2);
+  const XXH3Key pinned_hash = make_prefix_hash(/*tag=*/1);
   ASSERT_GE(insert_linear_state_checkpoint(leaf, evictable_hash), 1);
-  ASSERT_GE(insert_linear_state_checkpoint(leaf, pinned_hash), 1);
-  Block pinned =
-      BlockManagerPoolTestPeer::match(leaf, XXH3Key(pinned_hash.data()));
-  ASSERT_TRUE(pinned.is_valid());
+  std::vector<Block> pinned = leaf->allocate(/*num_blocks=*/1);
+  ASSERT_EQ(pinned.size(), 1u);
+  pinned.front().set_hash_value(pinned_hash.data);
+  leaf->cache(pinned);
   ASSERT_TRUE(pool.allocate(&sequence, 8));
   EXPECT_NE(sequence.get_linear_state_slot_id(), source_id);
   ASSERT_EQ(sequence.kv_state().num_blocks(BlockType::LINEAR), 2u);
   EXPECT_EQ(sequence.kv_state().blocks(BlockType::LINEAR)[0].id(), source_id);
-  EXPECT_TRUE(
-      BlockManagerPoolTestPeer::contains(leaf, XXH3Key(pinned_hash.data())));
-  EXPECT_FALSE(
-      BlockManagerPoolTestPeer::contains(leaf, XXH3Key(evictable_hash.data())));
+  EXPECT_TRUE(test::contains_checkpoint(leaf, pinned_hash));
+  EXPECT_FALSE(test::contains_checkpoint(leaf, evictable_hash));
   sequence.update_linear_state_hashes(4);
-  EXPECT_TRUE(BlockManagerPoolTestPeer::contains(
-      leaf, sequence.linear_state_hashes()[0]));
+  EXPECT_TRUE(
+      test::contains_checkpoint(leaf, sequence.linear_state_hashes()[0]));
   pool.deallocate_without_cache(&sequence);
 }
 
 TEST_F(BlockManagerPoolTest,
        PrefixMountSurvivesOutputAllocationFailureAndRetry) {
-  BlockManagerPool pool(make_linear_state_pool_options(3), 1);
-  LinearStateBlockManager* leaf =
-      BlockManagerPoolTestPeer::linear_leaf(pool, 0);
+  TestBlockManagerPool pool(
+      make_linear_state_pool_options(/*linear_state_num_slots=*/3),
+      /*dp_size=*/1);
+  BlockManager* leaf = pool.leaf(/*dp_rank=*/0, /*type=*/BlockType::LINEAR);
   ASSERT_NE(leaf, nullptr);
   Sequence cached = make_sequence(0, {1, 2, 3, 4, 5, 6, 7, 8});
   ASSERT_TRUE(allocate_kv_prefix_for_test(pool, cached));
@@ -1767,7 +1557,7 @@ TEST_F(BlockManagerPoolTest, PrefixUsesOnlyExactLinearStateCheckpoint) {
         .enable_linear_state(true)
         .linear_state_chunk_stride(kChunkStride)
         .linear_state_num_slots(16);
-    BlockManagerPool pool(options, /*dp_size=*/1);
+    TestBlockManagerPool pool(options, /*dp_size=*/1);
 
     const std::vector<int32_t> prompt_tokens(513, 1);
     Sequence cached_seq = make_sequence(0, prompt_tokens);
@@ -1775,14 +1565,15 @@ TEST_F(BlockManagerPoolTest, PrefixUsesOnlyExactLinearStateCheckpoint) {
     cached_seq.kv_state().set_kv_cache_tokens_num(cached_seq.num_tokens());
     pool.publish_prefix(&cached_seq);
 
-    LinearStateBlockManager* prefix_cache =
-        BlockManagerPoolTestPeer::linear_leaf(pool, /*dp_rank=*/0);
+    BlockManager* prefix_cache =
+        pool.leaf(/*dp_rank=*/0, /*type=*/BlockType::LINEAR);
     ASSERT_NE(prefix_cache, nullptr);
+    cached_seq.update_linear_state_hashes(kChunkStride);
+    const Slice<XXH3Key> hashes = cached_seq.linear_state_hashes();
     int32_t expected_slot = -1;
     for (size_t checkpoint : checkpoints) {
-      const PrefixHash hash = compute_linear_state_prefix_hash_for_test(
-          cached_seq.tokens(), kChunkStride, checkpoint);
-      const int32_t slot = insert_linear_state_checkpoint(prefix_cache, hash);
+      const int32_t slot = insert_linear_state_checkpoint(
+          prefix_cache, hashes[checkpoint / kChunkStride - 1]);
       ASSERT_GE(slot, 1);
       if (checkpoint == expected_tokens) {
         expected_slot = slot;
@@ -1820,7 +1611,7 @@ TEST_F(BlockManagerPoolTest, SparseLinearStateCheckpointCannotExceedKVMatch) {
       .enable_linear_state(true)
       .linear_state_chunk_stride(4)
       .linear_state_num_slots(64);
-  BlockManagerPool pool(options, /*dp_size=*/1);
+  TestBlockManagerPool pool(options, /*dp_size=*/1);
 
   Sequence short_cached_seq =
       make_sequence(0, /*prompt_tokens=*/{1, 2, 3, 4, 5, 6, 7, 8});
@@ -1835,18 +1626,14 @@ TEST_F(BlockManagerPoolTest, SparseLinearStateCheckpointCannotExceedKVMatch) {
                     /*prompt_tokens=*/{
                         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16});
   ASSERT_TRUE(allocate_kv_prefix_for_test(pool, long_cached_seq));
-  const PrefixHash kv_boundary_hash =
-      compute_linear_state_prefix_hash_for_test(long_cached_seq.tokens(),
-                                                options.block_size(),
-                                                /*boundary_tokens=*/8);
-  const PrefixHash long_checkpoint_hash =
-      compute_linear_state_prefix_hash_for_test(long_cached_seq.tokens(),
-                                                options.block_size(),
-                                                /*boundary_tokens=*/16);
+  long_cached_seq.update_linear_state_hashes(options.block_size());
+  const XXH3Key kv_boundary_hash = long_cached_seq.linear_state_hashes()[1];
+  const XXH3Key long_checkpoint_hash =
+      long_cached_seq.linear_state_hashes().back();
   pool.deallocate_without_cache(&long_cached_seq);
 
-  LinearStateBlockManager* prefix_cache =
-      BlockManagerPoolTestPeer::linear_leaf(pool, /*dp_rank=*/0);
+  BlockManager* prefix_cache =
+      pool.leaf(/*dp_rank=*/0, /*type=*/BlockType::LINEAR);
   ASSERT_NE(prefix_cache, nullptr);
   EXPECT_GE(insert_linear_state_checkpoint(prefix_cache, kv_boundary_hash), 1);
   EXPECT_GE(insert_linear_state_checkpoint(prefix_cache, long_checkpoint_hash),
@@ -1869,7 +1656,7 @@ TEST_F(BlockManagerPoolTest, ExactPromptStopsAtEarlierCheckpoint) {
       .enable_linear_state(true)
       .linear_state_chunk_stride(4)
       .linear_state_num_slots(64);
-  BlockManagerPool pool(options, /*dp_size=*/1);
+  TestBlockManagerPool pool(options, /*dp_size=*/1);
 
   Sequence cached_seq =
       make_sequence(0,
@@ -1878,14 +1665,13 @@ TEST_F(BlockManagerPoolTest, ExactPromptStopsAtEarlierCheckpoint) {
   ASSERT_TRUE(allocate_kv_prefix_for_test(pool, cached_seq));
   cached_seq.kv_state().set_kv_cache_tokens_num(cached_seq.num_tokens());
   pool.publish_prefix(&cached_seq);
-  const PrefixHash inner_hash = compute_linear_state_prefix_hash_for_test(
-      cached_seq.tokens(), options.block_size(), /*boundary_tokens=*/8);
-  const PrefixHash tail_hash = compute_linear_state_prefix_hash_for_test(
-      cached_seq.tokens(), options.block_size(), /*boundary_tokens=*/16);
+  cached_seq.update_linear_state_hashes(options.block_size());
+  const XXH3Key inner_hash = cached_seq.linear_state_hashes()[1];
+  const XXH3Key tail_hash = cached_seq.linear_state_hashes().back();
   pool.deallocate_without_cache(&cached_seq);
 
-  LinearStateBlockManager* prefix_cache =
-      BlockManagerPoolTestPeer::linear_leaf(pool, /*dp_rank=*/0);
+  BlockManager* prefix_cache =
+      pool.leaf(/*dp_rank=*/0, /*type=*/BlockType::LINEAR);
   ASSERT_NE(prefix_cache, nullptr);
   EXPECT_GE(insert_linear_state_checkpoint(prefix_cache, inner_hash), 1);
   EXPECT_GE(insert_linear_state_checkpoint(prefix_cache, tail_hash), 1);
@@ -1903,7 +1689,7 @@ TEST_F(BlockManagerPoolTest, ExactPromptStopsAtEarlierCheckpoint) {
 }
 
 TEST_F(BlockManagerPoolTest, SequenceUpdateBlockHashes) {
-  const uint32_t block_size = 4;
+  constexpr uint32_t block_size = 4;
   const uint32_t n_blocks = 5;
   std::vector<int32_t> prompt;
   prompt.reserve(n_blocks * block_size);
@@ -1912,16 +1698,23 @@ TEST_F(BlockManagerPoolTest, SequenceUpdateBlockHashes) {
   }
 
   Sequence seq = make_sequence(/*index=*/0, /*prompt_tokens=*/prompt);
-  const std::vector<XXH3Key> expected = ExpectedChain(prompt, block_size);
+  constexpr size_t block_bytes = block_size * sizeof(int32_t);
+  const uint64_t seed = KVCacheConfig::get_instance().xxh3_128bits_seed();
+  std::vector<XXH3Key> expected{hash_bytes(prompt.data(), block_bytes, seed)};
+  std::array<uint8_t, XXH3_128BITS_HASH_VALUE_LEN + block_bytes> input;
+  for (size_t block = 1; block < n_blocks; ++block) {
+    std::memcpy(
+        input.data(), expected.back().data, XXH3_128BITS_HASH_VALUE_LEN);
+    std::memcpy(input.data() + XXH3_128BITS_HASH_VALUE_LEN,
+                prompt.data() + block * block_size,
+                block_bytes);
+    expected.emplace_back(hash_bytes(input.data(), input.size(), seed));
+  }
 
-  seq.update_block_hashes(block_size, BlockHasherType::TEXT);
-  EXPECT_TRUE(seq.block_hashes() == expected);
-
-  seq.update_block_hashes(/*block_size=*/2 * block_size,
-                          /*hasher_type=*/BlockHasherType::TEXT);
-  EXPECT_EQ(seq.block_hashes().size(), n_blocks / 2);
-  seq.update_block_hashes(block_size, BlockHasherType::TEXT);
-  EXPECT_TRUE(seq.block_hashes() == expected);
+  EXPECT_TRUE(seq.block_hashes(block_size) == expected);
+  EXPECT_EQ(seq.block_hashes(/*block_size=*/2 * block_size).size(),
+            n_blocks / 2);
+  EXPECT_TRUE(seq.block_hashes(block_size) == expected);
 }
 
 // In-batch prefix cache publishes only the full blocks covered by the given

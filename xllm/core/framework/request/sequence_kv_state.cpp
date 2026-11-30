@@ -331,25 +331,26 @@ void KVCacheState::add_shared_blocks(BlockType type,
     return;
   }
   remember_block_size(id, shared_blocks);
-  const size_t matched_blocks = shared_blocks.size();
+  const size_t num_hit_blocks = shared_blocks.size();
   std::vector<Block>& bs = composite_blocks_[id];
   uint32_t& shared = num_owned_shared_blocks_[id];
   // The number of matched blocks may be fewer than the number of blocks held by
   // the sequence itself. In this case, try to replace the blocks computed by
   // the sequence with blocks from the prefix_cache and release the computed
   // blocks to save kv_cache as much as possible.
-  if (shared_blocks.size() <= bs.size()) {
+  if (num_hit_blocks <= bs.size()) {
     try_replace_unique_blocks(std::move(shared_blocks), &shared, &bs);
-    num_cached_blocks_[id] = std::max(num_cached_blocks(type), matched_blocks);
+    num_cached_blocks_[id] = std::max(num_cached_blocks(type), num_hit_blocks);
     return;
   }
 
   bs.clear();
-  shared = shared_blocks.size();
+  shared = num_hit_blocks;
   bs = std::move(shared_blocks);
 
   // update the kv cache position
-  size_t num_shared_tokens = bs.size() * bs[0].size();
+  const size_t block_size = bs.front().size();
+  size_t num_shared_tokens = num_hit_blocks * block_size;
   // It is possible that num_shared_tokens == current_total_num_tokens,
   // indicating that the exact same prompt has been received again. In this
   // case, it becomes necessary to adjust the kv cache position to the
@@ -357,10 +358,9 @@ void KVCacheState::add_shared_blocks(BlockType type,
   // should be immutable ideally, but it remains safe to regenerate the kv
   // cache in this context, given the utiliztion of the exact same token.
   if (num_shared_tokens == current_total_num_tokens) {
-    size_t block_size = bs[0].size();
-    CHECK_GT(block_size, 0);
-    num_shared_tokens = DenseCacheRestore(block_size)
-                            .prefix_tokens(bs.size(), current_total_num_tokens);
+    num_shared_tokens =
+        DenseCacheRestore(block_size)
+            .prefix_tokens(num_hit_blocks, current_total_num_tokens);
     if (shared > 0) {
       shared--;
       Block& released = bs.back();

@@ -30,7 +30,7 @@ class BlockManagerImpl : public BlockManager {
     if (options_.shared_block_pool()) {
       CHECK_EQ(num_used_blocks_, 0u) << "Not all blocks have been freed";
     } else {
-      CHECK_EQ(num_free_blocks_, free_blocks_.size() - 1)
+      CHECK_EQ(num_free_blocks_, free_blocks_.size())
           << "Not all blocks have been freed";
     }
   };
@@ -104,17 +104,11 @@ class BlockManagerImpl : public BlockManager {
   // call BlockManager to free block used by Block.
   void free(int32_t block_id) override;
 
-  // allocate a list of blocks
-  // std::vector<Block> allocate(uint32_t n_blocks) override;
-
-  // allocate a block
-  Block allocate() override;
-
   // total blocks num
   size_t num_total_blocks() const override {
     return options_.shared_block_pool()
                ? options_.shared_block_pool()->num_total_slots()
-               : free_blocks_.size() - 1;
+               : free_blocks_.size();
   }
 
  protected:
@@ -129,45 +123,27 @@ class BlockManagerImpl : public BlockManager {
   std::vector<Block> allocate_with_placement(size_t num_blocks,
                                              const void* placement_hint);
 
-  // Flip a block's entry in `usage_ids` from 0 to 1. Returns true if the flip
-  // happened; false if the entry was already 1 (i.e. block was already marked
-  // used). Shared with subclasses (e.g. SlidingWindowBlockManager) that need
-  // to reproduce the base allocate_shared refcount bookkeeping over their own
-  // custom probe path. Static-friendly signature keeps callers free of `this`.
-  static bool mark_used(std::vector<uint8_t>& usage_ids, int32_t block_id);
-  bool allocate_prefetch_range(Sequence* seq,
-                               size_t num_tokens,
-                               size_t required_begin_block);
+  void activate_cached_blocks(const Slice<Block>& blocks);
   bool allocate_missing_blocks(const std::vector<size_t>& missing,
                                const Slice<XXH3Key>& hashes,
-                               std::vector<Block>& blocks);
+                               std::vector<Block>& blocks,
+                               const Sequence* placement_hint = nullptr);
 
- private:
-  // check if has enough slots, if not, try to evict some blocks
-  // from the prefix cache
-  bool has_enough_blocks(uint32_t num_blocks);
-
- protected:
   // prefix cache
   std::unique_ptr<PrefixCache> prefix_cache_;
-
-  // reserved block id for padding
-  Block padding_block_;
-
-  // number of used blocks
-  std::atomic<size_t> num_used_blocks_{0};
 
   // free block count
   std::atomic<size_t> num_free_blocks_{0};
 
-  // block size
-  size_t block_size_ = 0;
-
   // free block list
   std::vector<int32_t> free_blocks_;
 
-  // Whether a block is already counted in num_used_blocks_.
-  std::vector<uint8_t> usage_accounted_ids_;
+ private:
+  bool try_activate_block(int32_t block_id);
+  bool deactivate_block(int32_t block_id);
+
+  std::atomic<size_t> num_used_blocks_{0};
+  std::vector<uint8_t> block_active_;
 };
 
 }  // namespace xllm

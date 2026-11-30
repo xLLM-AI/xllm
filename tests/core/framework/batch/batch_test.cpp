@@ -2401,7 +2401,7 @@ TEST(BatchTest, SharedArenaPublishesLinearGroupSlotsForReadAndWriteStates) {
       .enable_shared_kv_cache(true)
       .shared_linear_state_slots(2)
       .enable_prefix_cache(false);
-  CompositeBlockManager manager(build_composite_leaves(options), options);
+  CompositeBlockManager manager(build_composite_partitions(options), options);
 
   RequestSamplingParam sampling_param;
   StoppingChecker stopping_checker;
@@ -2419,12 +2419,15 @@ TEST(BatchTest, SharedArenaPublishesLinearGroupSlotsForReadAndWriteStates) {
                mm_data,
                std::move(decoder),
                seq_params);
-  seq.add_blocks(BlockType::KV, manager.allocate_blocks(BlockType::KV, 1));
+  seq.add_blocks(
+      /*type=*/BlockType::KV,
+      manager.leaf_of(/*type=*/BlockType::KV)->allocate(/*num_blocks=*/1));
   seq.kv_state().incr_kv_cache_tokens_num(/*size=*/3);
   seq.append_token(Token(/*id=*/4));
   // Slot 1 holds the KV block. The read state takes slots {2, 3} and the
   // write state takes slots {4, 5}.
-  std::vector<Block> linear = manager.allocate_blocks(BlockType::LINEAR, 2);
+  std::vector<Block> linear =
+      manager.leaf_of(/*type=*/BlockType::LINEAR)->allocate(/*num_blocks=*/2);
   ASSERT_EQ(linear.size(), 2u);
   seq.add_blocks(BlockType::LINEAR, linear);
 
@@ -2472,20 +2475,27 @@ TEST(BatchTest, ThreadedSharedSlabBuilderKeepsFullLeaseRowsAligned) {
       .enable_shared_kv_cache(true)
       .shared_layout(std::make_shared<StaticKVLayout>(spec))
       .enable_prefix_cache(false);
-  CompositeBlockManager manager(build_composite_leaves(options), options);
+  CompositeBlockManager manager(build_composite_partitions(options), options);
   // Releasing a warmup allocation advances only this logical ID's lease.
-  auto warmup = manager.allocate_blocks(BlockType::KV, 1);
+  auto warmup =
+      manager.leaf_of(/*type=*/BlockType::KV)->allocate(/*num_blocks=*/1);
   ASSERT_EQ(warmup.size(), 1u);
   warmup.clear();
   Sequence first = make_basic_sequence(std::vector<int32_t>(kQueryTokens, 1));
   Sequence second =
       make_basic_sequence(std::vector<int32_t>(2 * kQueryTokens, 2));
-  first.add_blocks(BlockType::KV, manager.allocate_blocks(BlockType::KV, 1));
-  second.add_blocks(BlockType::KV, manager.allocate_blocks(BlockType::KV, 2));
-  first.add_blocks(BlockType::LINEAR,
-                   manager.allocate_blocks(BlockType::LINEAR, 2));
-  second.add_blocks(BlockType::LINEAR,
-                    manager.allocate_blocks(BlockType::LINEAR, 1));
+  first.add_blocks(
+      /*type=*/BlockType::KV,
+      manager.leaf_of(/*type=*/BlockType::KV)->allocate(/*num_blocks=*/1));
+  second.add_blocks(
+      /*type=*/BlockType::KV,
+      manager.leaf_of(/*type=*/BlockType::KV)->allocate(/*num_blocks=*/2));
+  first.add_blocks(
+      /*type=*/BlockType::LINEAR,
+      manager.leaf_of(/*type=*/BlockType::LINEAR)->allocate(/*num_blocks=*/2));
+  second.add_blocks(
+      /*type=*/BlockType::LINEAR,
+      manager.leaf_of(/*type=*/BlockType::LINEAR)->allocate(/*num_blocks=*/1));
   const int32_t read_id = first.kv_state().blocks(BlockType::LINEAR)[0].id();
   const int32_t write_id = first.kv_state().blocks(BlockType::LINEAR)[1].id();
   ASSERT_NE(read_id, write_id);
@@ -2537,7 +2547,8 @@ TEST(BatchTest, ThreadedSharedSlabBuilderKeepsFullLeaseRowsAligned) {
   // Replacing only the write state preserves the published read mapping and
   // republishes its recycled logical ID even when the context is unchanged.
   first.kv_state().mutable_blocks(BlockType::LINEAR)->pop_back();
-  auto replacement = manager.allocate_blocks(BlockType::LINEAR, 1);
+  auto replacement =
+      manager.leaf_of(/*type=*/BlockType::LINEAR)->allocate(/*num_blocks=*/1);
   ASSERT_EQ(replacement.size(), 1u);
   ASSERT_EQ(replacement[0].id(), write_id);
   first.add_blocks(BlockType::LINEAR, replacement);
@@ -2895,7 +2906,7 @@ TEST(BatchTest, OverlapRawAcceptanceKeepsSingleLinearSlot) {
       .linear_state_num_slots(2)
       .num_speculative_tokens(3)
       .enable_prefix_cache(false);
-  CompositeBlockManager manager(build_composite_leaves(options), options);
+  CompositeBlockManager manager(build_composite_partitions(options), options);
   RequestSamplingParam sampling;
   StoppingChecker stopping;
   stopping.set_max_generated_tokens(32);
@@ -3033,7 +3044,8 @@ TEST(BatchTest, OverlapDecodeReusesPrefillTailBeforeAndAfterResults) {
           .linear_state_num_slots(8)
           .num_speculative_tokens(3)
           .enable_prefix_cache(prefix_cache);
-      CompositeBlockManager manager(build_composite_leaves(options), options);
+      CompositeBlockManager manager(build_composite_partitions(options),
+                                    options);
       const size_t prompt_tokens = intermediate_chunks * 2048 + 2046;
       Sequence sequence = make_overlap_sequence(
           std::vector<int32_t>(prompt_tokens, 7), 8192, &sampling, &stopping);
@@ -4233,7 +4245,7 @@ TEST(BatchTest, OverlapMTPReplacementKeepsCompositeKvBlocks) {
       .max_seqs_per_batch(max_seqs_per_batch)
       .grouped_partitions(
           test::grouped_cache_partitions(base_block_size, window_size));
-  CompositeBlockManager manager(build_composite_leaves(options), options);
+  CompositeBlockManager manager(build_composite_partitions(options), options);
 
   RequestSamplingParam sampling_param;
   StoppingChecker stopping_checker;

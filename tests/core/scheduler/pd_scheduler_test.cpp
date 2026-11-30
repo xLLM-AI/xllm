@@ -1381,11 +1381,6 @@ TEST(PDSchedulerTest, PreservesPrefillCachedTokensOnDecodeRequest) {
   EXPECT_EQ(queued->num_prefix_cache_tokens(), 2u);
 }
 
-TEST(PDSchedulerTest, PromptAtDecodeBlockCapacityIsNotPermanent) {
-  EXPECT_FALSE(exceeds_decode_capacity(
-      /*num_prompt_tokens=*/6, /*block_size=*/2, /*num_blocks=*/4));
-}
-
 TEST(PDSchedulerTest, InvalidMetadataAndOversizedResponsesAreTerminal) {
   EXPECT_FALSE(is_permanent_rejection(/*status_code=*/404));
   EXPECT_TRUE(is_permanent_rejection(kDecodeAddNewInvalidRequestStatusCode));
@@ -1753,11 +1748,6 @@ TEST(PDSchedulerTest, KeepsExpandedGroupedCacheMappings) {
   response.add_groups()->set_group_id(cache_group_id(BlockType::C4));
 
   EXPECT_FALSE(has_rank_preserving_kv_groups(response));
-}
-
-TEST(PDSchedulerTest, PromptBeyondDecodeBlockCapacityIsPermanent) {
-  EXPECT_TRUE(exceeds_decode_capacity(
-      /*num_prompt_tokens=*/7, /*block_size=*/2, /*num_blocks=*/4));
 }
 
 TEST(PDSchedulerTest, TemporaryDecodeBlockPressureIsNotPermanent) {

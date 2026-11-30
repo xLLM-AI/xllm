@@ -34,14 +34,13 @@ class VmmKVPageAllocator;
 class BlockManagerPool : public KVCacheManager {
  public:
   using Options = KVCacheManagerOptions;
-  using HostBlockCounts = Options::HostBlockCounts;
 
   explicit BlockManagerPool(
       const Options& options,
       int32_t dp_size = 1,
       VmmKVPageAllocator* page_allocator = nullptr,
-      std::optional<PagedCachePartition> paged_partition = std::nullopt,
-      std::optional<RecurrentCachePartition> recurrent_partition =
+      const std::optional<PagedCachePartition>& paged_partition = std::nullopt,
+      const std::optional<RecurrentCachePartition>& recurrent_partition =
           std::nullopt);
 
   ~BlockManagerPool() override = default;
@@ -53,10 +52,6 @@ class BlockManagerPool : public KVCacheManager {
                               size_t num_tokens) const override;
   bool exceeds_total_capacity(
       const std::vector<KVCacheReservation>& reservations) const override;
-  // Try to allocate blocks with num_tokens,
-  // return {} if not enough blocks
-  std::vector<Block> allocate(size_t num_tokens, int32_t& dp_rank) override;
-
   bool try_allocate(Sequence* sequence) override;
 
   void deallocate(Request* request) override;
@@ -95,37 +90,17 @@ class BlockManagerPool : public KVCacheManager {
 
   int32_t select_dp_rank() const override;
 
-  // The paged partition is bound to the KV leaf in every DP pool.
-  const std::optional<PagedCachePartition>& paged_partition() const {
-    return paged_partition_;
-  }
-
-  const std::optional<RecurrentCachePartition>& recurrent_partition() const {
-    return recurrent_partition_;
-  }
-
-  // get the options for the block manager
-  const Options& options() const { return options_; }
-
   // Reserve VirtualMemory padding blocks for each DP manager.
   // Should be called after KV tensors are created.
   void reserve_virtual_memory_padding_blocks() override;
 
  protected:
-  // Select the DP rank with the most effective headroom. Prefix-cache-only
-  // blocks count as available because they can be evicted during allocation;
-  // equal candidates are selected round-robin.
-  int32_t get_manager_with_max_available_blocks() const;
   int32_t get_dp_rank(Sequence* sequence) const;
 
  private:
-  friend class BlockManagerPoolTestPeer;
-
   // Non-owning optional dependency, required for virtual-memory cache leaves.
   // The runtime retains it until this pool and its blocks have been destroyed.
   VmmKVPageAllocator* page_allocator_;
-  std::optional<PagedCachePartition> paged_partition_;
-  std::optional<RecurrentCachePartition> recurrent_partition_;
   mutable std::atomic<size_t> dp_selection_cursor_{0};
 
  protected:

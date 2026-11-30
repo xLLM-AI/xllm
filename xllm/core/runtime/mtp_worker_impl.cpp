@@ -298,7 +298,6 @@ bool MTPWorkerImpl<TargetInput>::should_use_explicit_spec_verify_replay_update(
       !target_options.enable_graph_mode_decode_no_padding() ||
       ModelConfig::is_python_model_impl(context_.get_model_impl()) ||
       target_verify_mode_ != TargetSpecVerifyMode::EXPANDED_VERIFY ||
-      options_.block_size() <= 0 ||
       !has_speculative_verify_block_table_layout(
           block_tables, input.input_params.multi_block_tables, num_sequences)) {
     return false;

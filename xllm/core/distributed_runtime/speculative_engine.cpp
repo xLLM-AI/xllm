@@ -300,11 +300,9 @@ int64_t SpeculativeEngineBase<TargetEngine>::calculate_kv_cache(
       << "no memory for target kv cache";
   CHECK_GT(draft_kv_cache_cap.cache_size_in_bytes(), 0)
       << "no memory for draft kv cache";
-  CHECK_EQ(target_kv_cache_cap.block_size(), draft_kv_cache_cap.block_size())
-      << "target and draft kv cache block size must be the same";
-
   const int64_t block_size = target_kv_cache_cap.block_size();
-  CHECK_GT(block_size, 0) << "kv cache block size must be greater than 0";
+  CHECK_EQ(block_size, draft_kv_cache_cap.block_size())
+      << "target and draft kv cache block size must be the same";
 
   const int64_t cache_size_in_bytes =
       std::min(target_kv_cache_cap.cache_size_in_bytes(),

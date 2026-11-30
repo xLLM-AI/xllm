@@ -25,7 +25,7 @@ limitations under the License.
 #include "core/kv_cache/block/block_manager_impl.h"
 #include "core/kv_cache/block/concurrent_block_manager_impl.h"
 #include "core/kv_cache/manager/composite_block_manager.h"
-#include "core/kv_cache/prefix/prefix_cache.h"
+#include "core/kv_cache/prefix/block_hasher.h"
 
 namespace xllm {
 namespace {
@@ -49,38 +49,34 @@ TEST(ConcurrentBlockManagerTest, ContinuesPrefixCacheFromExistingBlocks) {
   std::vector<int32_t> token_ids = {11, 12, 13, 14};
   std::vector<Block> seed_blocks = manager.allocate(/*num_blocks=*/2);
   ASSERT_EQ(seed_blocks.size(), 2);
-  PrefixCache::compute_hash_keys(token_ids, seed_blocks);
+  std::vector<XXH3Key> hashes;
+  extend_prefix_hashes(MMData(), token_ids, block_size, hashes);
+  seed_blocks[0].set_hash_value(hashes[0].data);
+  seed_blocks[1].set_hash_value(hashes[1].data);
 
-  const int32_t first_block_id = seed_blocks[0].id();
-  const int32_t second_block_id = seed_blocks[1].id();
-
-  std::vector<Block> existed_blocks;
-  existed_blocks.reserve(1);
-  existed_blocks.emplace_back(std::move(seed_blocks[0]));
-
-  std::vector<Block> tail_blocks;
-  tail_blocks.reserve(1);
-  tail_blocks.emplace_back(std::move(seed_blocks[1]));
-  manager.cache(tail_blocks);
-  manager.deallocate(tail_blocks);
-  tail_blocks.clear();
-  seed_blocks.clear();
+  const int32_t second_block_id = seed_blocks.back().id();
+  {
+    const std::vector<Block> tail_blocks{seed_blocks.back()};
+    seed_blocks.pop_back();
+    manager.cache(tail_blocks);
+    manager.deallocate(tail_blocks);
+  }
 
   ASSERT_EQ(manager.num_blocks_in_prefix_cache(), 1);
 
   std::vector<Block> matched_blocks =
-      manager.allocate_shared(token_ids, existed_blocks);
+      manager.allocate_shared(token_ids, seed_blocks);
 
   EXPECT_EQ(matched_blocks.size(), 2);
   if (matched_blocks.size() == 2) {
-    EXPECT_EQ(matched_blocks[0].id(), first_block_id);
-    EXPECT_EQ(matched_blocks[1].id(), second_block_id);
+    EXPECT_EQ(matched_blocks.front().id(), seed_blocks.front().id());
+    EXPECT_EQ(matched_blocks.back().id(), second_block_id);
   }
 
   manager.deallocate(matched_blocks);
-  manager.deallocate(existed_blocks);
+  manager.deallocate(seed_blocks);
   matched_blocks.clear();
-  existed_blocks.clear();
+  seed_blocks.clear();
   release_prefix_cache(&manager);
 
   EXPECT_EQ(manager.num_blocks_in_prefix_cache(), 0);
@@ -272,8 +268,8 @@ TEST_P(LinearConcurrentAllocationTest, KeepsLiveSlotsUniqueUntilFinalRelease) {
       .enable_disagg_pd(GetParam() == 0)
       .enable_kvcache_store(GetParam() == 1)
       .enable_host_offload(GetParam() == 2);
-  auto leaves = build_composite_leaves(options);
-  BlockManager* manager = leaves.at(BlockType::LINEAR).leaf.get();
+  CompositeBlockManager composite(build_composite_partitions(options), options);
+  BlockManager* manager = composite.leaf_of(/*type=*/BlockType::LINEAR);
   std::vector<std::atomic<int32_t>> live_ids(kNumSlots + 1);
   for (auto& live : live_ids) {
     live.store(0, std::memory_order_relaxed);
@@ -430,8 +426,7 @@ TEST(ConcurrentBlockManagerTest, PrefixCacheSharedBlockLifecycleLeak) {
   std::vector<int32_t> token_ids = {11, 12, 13, 14, 15, 16, 17, 18};
   std::vector<Block> seed = manager->allocate(/*num_blocks=*/4);
   ASSERT_EQ(seed.size(), 4u);
-  PrefixCache::compute_hash_keys(token_ids, seed);
-  manager->cache(seed);
+  manager->cache(token_ids, seed);
   manager->deallocate(seed);
   seed.clear();
   ASSERT_EQ(manager->num_blocks_in_prefix_cache(), 4u);

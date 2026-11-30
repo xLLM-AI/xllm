@@ -66,7 +66,7 @@ TEST(SharedSlabAllocatorTest, ReclaimabilityRequiresEveryObjectInTheSlab) {
   const StaticKVLayout layout = make_layout(/*num_slabs=*/4);
   SharedSlabAllocator allocator(layout);
   const auto objects = allocator.allocate(
-      /*num_blocks=*/3, BlockType::KV, /*placement_hint=*/nullptr);
+      /*num_blocks=*/3, /*type=*/BlockType::KV, /*placement_hint=*/nullptr);
   ASSERT_EQ(objects.size(), 3u);
   std::vector<int32_t> first(allocator.rows_per_block(BlockType::KV));
   std::vector<int32_t> second(first.size());
@@ -84,11 +84,14 @@ TEST(SharedSlabAllocatorTest, ReclaimabilityRequiresEveryObjectInTheSlab) {
   EXPECT_EQ(allocator.num_free_bytes(),
             allocator.bytes_per_block(BlockType::KV));
   EXPECT_EQ(allocator.num_free_blocks(BlockType::LINEAR, /*limit=*/64), 0u);
-  allocator.release(BlockType::KV, first.data(), /*placement_hint=*/nullptr);
+  allocator.release(
+      /*type=*/BlockType::KV, first.data(), /*placement_hint=*/nullptr);
   EXPECT_EQ(allocator.reclaimable_slab_count(BlockType::KV, {second.data()}),
             1u);
-  allocator.release(BlockType::KV, second.data(), /*placement_hint=*/nullptr);
-  allocator.release(BlockType::KV, third.data(), /*placement_hint=*/nullptr);
+  allocator.release(
+      /*type=*/BlockType::KV, second.data(), /*placement_hint=*/nullptr);
+  allocator.release(
+      /*type=*/BlockType::KV, third.data(), /*placement_hint=*/nullptr);
   EXPECT_EQ(allocator.num_free_bytes(), allocator.num_total_bytes());
   EXPECT_EQ(allocator.num_free_blocks(BlockType::LINEAR, /*limit=*/64), 1u);
 }

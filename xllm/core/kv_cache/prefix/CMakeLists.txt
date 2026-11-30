@@ -11,6 +11,8 @@ cc_library(
   DEPS
     :config
     :multimodal
+    util
+    absl::inlined_vector
     glog::glog
     torch
     xxHash

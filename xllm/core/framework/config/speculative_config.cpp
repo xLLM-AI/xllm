@@ -74,6 +74,17 @@ int32_t SpeculativeConfig::num_decode_tokens_per_req(
   return num_speculative_tokens + 1;
 }
 
+std::size_t SpeculativeConfig::num_lookahead_tokens(
+    int32_t num_speculative_tokens,
+    std::string_view algorithm,
+    bool is_draft_engine) {
+  if (!is_draft_engine && num_speculative_tokens > 0 &&
+      is_eagle_family(algorithm)) {
+    return 1;
+  }
+  return 0;
+}
+
 std::optional<bool> SpeculativeConfig::chunked_block_diffusion(
     std::string_view algorithm,
     std::string_view model_type) {

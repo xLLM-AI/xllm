@@ -604,58 +604,32 @@ void Sequence::reset() {
   volatile_num_prompt_tokens_ = num_tokens_;
 }
 
-Slice<XXH3Key> Sequence::block_hashes() const {
-  const auto it = block_hashes_by_stride_.find(hash_block_size_);
-  if (it == block_hashes_by_stride_.end()) {
-    return {};
-  }
-  return it->second;
-}
-
-Slice<int32_t> Sequence::hash_tokens(BlockHasherType hasher_type) const {
-  if (block_hash_lookahead(hasher_type) == 0 ||
-      !sequence_params_.enable_schedule_overlap) {
+Slice<int32_t> Sequence::hash_tokens(size_t num_lookahead_tokens) const {
+  if (!num_lookahead_tokens || !sequence_params_.enable_schedule_overlap) {
     return tokens();
   }
   return tokens().slice(
       0, std::min(num_tokens_, static_cast<size_t>(cur_generated_token_idx_)));
 }
 
-void Sequence::update_block_hashes(uint32_t block_size,
-                                   BlockHasherType hasher_type) {
-  if (block_size == 0) {
-    return;
-  }
-  if (hash_type_ != hasher_type) {
-    block_hashes_by_stride_.clear();
-    hash_type_ = hasher_type;
-  }
-  // DSV4 admission probes SWA / C4 / C128 back-to-back with different strides
-  // (base / 4*base / 128*base). Each stride keeps its own chain in
-  // `block_hashes_by_stride_`, so switching strides extends that stride's chain
-  // incrementally instead of discarding and rebuilding the whole prompt chain
-  // every probe. Select this stride as the one block_hashes() returns.
-  hash_block_size_ = block_size;
-  const Slice<int32_t> tokens = hash_tokens(hasher_type);
-  extend_prefix_hashes(hasher_type,
-                       mm_data_,
-                       tokens,
+Slice<XXH3Key> Sequence::block_hashes(uint32_t block_size,
+                                      size_t num_lookahead_tokens) {
+  auto& hashes = block_hashes_[{block_size, num_lookahead_tokens}];
+  extend_prefix_hashes(mm_data_,
+                       hash_tokens(num_lookahead_tokens),
                        block_size,
-                       num_hash_blocks(hasher_type, tokens.size(), block_size),
-                       block_hashes_by_stride_[block_size]);
+                       hashes,
+                       num_lookahead_tokens);
+  return hashes;
 }
 
 void Sequence::invalidate_block_hashes_from(size_t token_index) {
-  const size_t lookahead = block_hash_lookahead(hash_type_);
-  const size_t stale_token =
-      token_index > lookahead ? token_index - lookahead : 0;
-  // Truncate every stride's chain at the first block the rewrite touched; each
-  // stride recomputes lazily on its next update_block_hashes().
-  for (auto& [block_size, hashes] : block_hashes_by_stride_) {
-    if (hashes.empty()) {
-      continue;
-    }
-    const size_t first_stale_block = stale_token / block_size;
+  for (auto& [hash_chain_key, hashes] : block_hashes_) {
+    const auto [block_size, num_lookahead_tokens] = hash_chain_key;
+    const size_t first_stale_block =
+        token_index > num_lookahead_tokens
+            ? (token_index - num_lookahead_tokens) / block_size
+            : 0;
     if (first_stale_block < hashes.size()) {
       hashes.resize(first_stale_block);
     }
@@ -663,27 +637,9 @@ void Sequence::invalidate_block_hashes_from(size_t token_index) {
 }
 
 void Sequence::update_linear_state_hashes(uint32_t chunk_stride) {
-  if (chunk_stride == 0) {
-    return;
-  }
   linear_hash_stride_ = chunk_stride;
-  // Cover only whole chunks; the trailing partial chunk carries no checkpoint.
-  // Fold multimodal content into the chunk digest whenever this sequence
-  // carries it, so a linear-state checkpoint keyed on a chunk that spans image
-  // tokens cannot collide with a text-only chunk (or a different image) at the
-  // same token boundary. The digest is chosen from mm_data_ rather than an
-  // engine-bound type because the linear hash is only ever computed here, in
-  // the sequence's own context, where mm_data_ is in hand -- and with an empty
-  // mm_data_ the MM hasher is byte-identical to TEXT, so text-only sequences
-  // are unaffected.
-  const BlockHasherType hasher_type =
-      mm_data_.valid() ? BlockHasherType::MM : BlockHasherType::TEXT;
-  extend_prefix_hashes(hasher_type,
-                       mm_data_,
-                       this->tokens(),
-                       chunk_stride,
-                       /*boundary_blocks=*/num_tokens_ / chunk_stride,
-                       linear_state_hashes_);
+  extend_prefix_hashes(
+      mm_data_, this->tokens(), chunk_stride, linear_state_hashes_);
 }
 
 void Sequence::invalidate_linear_state_hashes_from(size_t token_index) {

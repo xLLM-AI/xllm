@@ -23,7 +23,7 @@ limitations under the License.
 #include "core/framework/config/config_utils.h"
 
 DEFINE_int32(block_size,
-             128,
+             xllm::KVCacheConfig::kDefaultBlockSize,
              "Number of slots per kv cache block. Default is 128.");
 
 DEFINE_int64(max_cache_size,
@@ -193,7 +193,10 @@ void KVCacheConfig::initialize() {
   validate();
 }
 
-void KVCacheConfig::validate() const {
+void KVCacheConfig::validate() {
+  if (block_size_ <= 0) {
+    block_size_ = kDefaultBlockSize;
+  }
   CHECK(!enable_shared_kv_cache_ || !enable_vmm_kvcache_)
       << "Static shared KV cache and VMM addressing are separate modes.";
   CHECK_GE(vmm_memory_reserve_bytes_, 0);

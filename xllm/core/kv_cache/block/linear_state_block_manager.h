@@ -59,9 +59,6 @@ class LinearStateBlockManager final : public BlockManagerImpl {
                            KVCacheState& kv_state,
                            const CacheGrowthReservation& reserved) override;
 
-  using BlockManagerImpl::allocate;
-  Block allocate() override;
-
   std::vector<Block> allocate_shared(
       const Slice<int32_t>& token_ids,
       const Slice<Block>& existed_shared_blocks = {},
@@ -81,13 +78,6 @@ class LinearStateBlockManager final : public BlockManagerImpl {
   RecurrentStateGrowthPlan plan_state_growth(
       const Sequence& sequence,
       const KVCacheState& kv_state) const;
-
-  // Grants the test peer access to the inherited prefix_cache_ so unit tests
-  // can assert by-hash checkpoint presence/lookup directly, mirroring how KV
-  // unit tests assert against PrefixCache::find / contains. Production never
-  // probes by hash here -- the composite mounts restore sources through
-  // allocate_shared -- so no by-hash probe method is exposed on this leaf.
-  friend class BlockManagerPoolTestPeer;
 };
 
 class HostLinearStateBlockManager final : public BlockManagerImpl {

@@ -55,6 +55,8 @@ KVCacheManagerFactoryResult KVCacheManagerFactory::create(
     options.linear_state_chunk_stride(
         static_cast<int32_t>(prefill_policy.chunk_tokens()));
   }
+  KVCacheShape shape(kv_cache_capacity, model_args, world_size);
+  const int64_t physical_block_size = kv_cache_capacity.block_size();
   if (options.enable_linear_state() && options.enable_prefix_cache() &&
       !options.instance_is_decode()) {
     CHECK(prefill_policy.enable_chunked_prefill())
@@ -64,16 +66,13 @@ KVCacheManagerFactoryResult KVCacheManagerFactory::create(
     const int64_t chunk_tokens = prefill_policy.chunk_tokens();
     // KV split expands the manager's logical block size. Check checkpoint
     // alignment against the original cache block size from the capacity.
-    const int64_t block_size = kv_cache_capacity.block_size();
-    CHECK_GT(block_size, 0) << "state prefix cache block_size must be positive";
-    CHECK_EQ(chunk_tokens % block_size, 0)
+    CHECK_EQ(chunk_tokens % physical_block_size, 0)
         << "state-cache prefix cache saves checkpoints at chunk-end "
            "boundaries, "
            "so max_tokens_per_chunk_for_prefill ("
-        << chunk_tokens << ") must be a multiple of block_size (" << block_size
-        << ").";
+        << chunk_tokens << ") must be a multiple of block_size ("
+        << physical_block_size << ").";
   }
-  KVCacheShape shape(kv_cache_capacity, model_args, world_size);
   CHECK(shape.has_key_cache_shape())
       << "KV cache shape must contain a key cache shape";
   const std::vector<int64_t>& key_cache_shape = shape.key_cache_shape();
@@ -85,16 +84,13 @@ KVCacheManagerFactoryResult KVCacheManagerFactory::create(
       << "KV cache embedding block count exceeds uint32_t range";
   options.num_embedding_blocks(static_cast<uint32_t>(key_cache_shape.front()));
 
+  const std::string& model_id = options.model_id();
   if (shape.has_grouped_cache_layout()) {
-    options.grouped_partitions(
-        build_grouped_cache_partitions(options.model_id(),
-                                       kv_cache_capacity,
-                                       model_args,
-                                       dtype,
-                                       options.block_size()));
+    options.grouped_partitions(build_grouped_cache_partitions(
+        model_id, kv_cache_capacity, model_args, dtype, options.block_size()));
     const auto& window = options.grouped_partitions().front();
-    options.swa_blocks_per_seq(static_cast<uint32_t>(get_swa_blocks_per_seq(
-        window.window_size(), kv_cache_capacity.block_size())));
+    options.swa_blocks_per_seq(static_cast<uint32_t>(
+        get_swa_blocks_per_seq(window.window_size(), physical_block_size)));
     CHECK_LE(kv_cache_capacity.swa_count(),
              static_cast<int64_t>(std::numeric_limits<uint32_t>::max()));
     options.swa_num_blocks(
@@ -169,7 +165,7 @@ KVCacheManagerFactoryResult KVCacheManagerFactory::create(
   std::optional<RecurrentCachePartition> recurrent_partition;
   if (options.grouped_partitions().empty()) {
     paged_partition =
-        build_paged_cache_partition(CachePartitionId{options.model_id(), 0},
+        build_paged_cache_partition(CachePartitionId{model_id, 0},
                                     kv_cache_capacity,
                                     model_args,
                                     shape,
@@ -178,7 +174,7 @@ KVCacheManagerFactoryResult KVCacheManagerFactory::create(
                                     options.enable_prefix_cache());
     if (options.enable_linear_state()) {
       recurrent_partition = build_recurrent_cache_partition(
-          CachePartitionId{options.model_id(), 1},
+          CachePartitionId{model_id, 1},
           kv_cache_capacity,
           model_args,
           shape,
@@ -199,29 +195,26 @@ KVCacheManagerFactoryResult KVCacheManagerFactory::create(
         shared_vmm_layout == nullptr ? *component_layout : *shared_vmm_layout;
     auto& allocator =
         DistributedVmmCoordinator::get_instance().vmm_kv_page_allocator();
+    const size_t page_size = allocator.page_size();
     if (options.enable_disagg_pd()) {
-      tensors.validate_pd_page_size(allocator.page_size());
+      tensors.validate_pd_page_size(page_size);
     }
-    const VirtualKVPageLayout layout =
-        tensors.page_layout(allocator.page_size());
-    const size_t physical_pages = tensors.physical_pages(allocator.page_size());
+    const VirtualKVPageLayout layout = tensors.page_layout(page_size);
+    const size_t physical_pages = tensors.physical_pages(page_size);
+    const size_t blocks_per_page = layout.blocks_per_page();
     // Leave the tensor shape unchanged, but expose only complete page groups
     // to the scheduler. This prevents mapping past a short final tensor page.
     const size_t virtual_pages =
-        static_cast<size_t>(kv_cache_capacity.n_blocks()) /
-        layout.blocks_per_page();
+        static_cast<size_t>(kv_cache_capacity.n_blocks()) / blocks_per_page;
     CHECK_GT(virtual_pages, 0)
         << "KV cache must fit one complete VM page group";
-    CHECK(allocator.register_model(options.model_id(),
-                                   options.num_layers(),
-                                   physical_pages,
-                                   virtual_pages));
-    const size_t usable_pages =
-        allocator.get_num_total_virt_pages(options.model_id());
+    CHECK(allocator.register_model(
+        model_id, model_args.n_layers(), physical_pages, virtual_pages));
+    const size_t usable_pages = allocator.get_num_total_virt_pages(model_id);
     CHECK_GT(usable_pages, 0) << "Physical pool cannot fit one VM page group";
-    const size_t usable_blocks = usable_pages * layout.blocks_per_page();
+    const size_t usable_blocks = usable_pages * blocks_per_page;
     LOG(INFO) << "Virtual KV cache: blocks=" << usable_blocks
-              << ", blocks_per_page=" << layout.blocks_per_page()
+              << ", blocks_per_page=" << blocks_per_page
               << ", physical_pages_per_group=" << physical_pages;
     options.virtual_block_bytes(layout.block_bytes())
         .num_blocks(static_cast<uint32_t>(usable_blocks));
@@ -240,12 +233,8 @@ KVCacheManagerFactoryResult KVCacheManagerFactory::create(
         std::move(paged_partition),
         std::move(recurrent_partition));
   } else {
-    manager =
-        std::make_unique<BlockManagerPool>(options,
-                                           dp_size,
-                                           page_allocator,
-                                           std::move(paged_partition),
-                                           std::move(recurrent_partition));
+    manager = std::make_unique<BlockManagerPool>(
+        options, dp_size, page_allocator, paged_partition, recurrent_partition);
   }
 
   return KVCacheManagerFactoryResult{std::move(manager), std::move(shape)};

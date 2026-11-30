@@ -33,11 +33,10 @@ namespace xllm {
 
 namespace {
 
-size_t total_admission_blocks(const BlockManager& manager,
-                              BlockType type,
-                              bool enable_vmm_kvcache) {
+size_t total_admission_blocks(const BlockManager& manager) {
   size_t total_blocks = manager.num_total_blocks();
-  if (type == BlockType::KV && enable_vmm_kvcache && total_blocks > 0) {
+  if (manager.block_type() == BlockType::KV &&
+      manager.options().enable_vmm_kvcache() && total_blocks > 0) {
     // VMM includes the padding block in its configured total. Ordinary
     // BlockManagerImpl leaves already exclude that block.
     --total_blocks;
@@ -51,35 +50,35 @@ BlockManagerPool::BlockManagerPool(
     const Options& options,
     int32_t dp_size,
     VmmKVPageAllocator* page_allocator,
-    std::optional<PagedCachePartition> paged_partition,
-    std::optional<RecurrentCachePartition> recurrent_partition)
-    : page_allocator_(page_allocator),
-      paged_partition_(std::move(paged_partition)),
-      recurrent_partition_(std::move(recurrent_partition)),
-      options_(options) {
+    const std::optional<PagedCachePartition>& paged_partition,
+    const std::optional<RecurrentCachePartition>& recurrent_partition)
+    : page_allocator_(page_allocator), options_(options) {
   CHECK(dp_size > 0) << "dp_size must be greater than 0";
-  if (paged_partition_.has_value()) {
+  if (paged_partition || recurrent_partition) {
     CHECK(options_.grouped_partitions().empty());
+  }
+  if (paged_partition) {
     // The manager construction adapter is the only partition-to-legacy-options
     // bridge. Remove it when all leaf constructors accept their own cache
     // descriptions.
-    options_.block_size(paged_partition_->token_stride())
-        .enable_prefix_cache(paged_partition_->enable_prefix_cache())
-        .model_id(paged_partition_->id().model_id);
+    options_.block_size(paged_partition->token_stride())
+        .enable_prefix_cache(paged_partition->enable_prefix_cache())
+        .model_id(paged_partition->id().model_id);
   }
-  if (recurrent_partition_.has_value()) {
-    CHECK(options_.grouped_partitions().empty());
-    CHECK_EQ(recurrent_partition_->enable_prefix_cache(),
+  if (recurrent_partition) {
+    CHECK_EQ(recurrent_partition->enable_prefix_cache(),
              options_.enable_prefix_cache() && !options_.instance_is_decode());
-    if (paged_partition_.has_value()) {
-      CHECK_EQ(recurrent_partition_->id().model_id,
-               paged_partition_->id().model_id);
+    if (paged_partition.has_value()) {
+      CHECK_EQ(recurrent_partition->id().model_id,
+               paged_partition->id().model_id);
     }
     options_.enable_linear_state(true)
-        .linear_state_chunk_stride(recurrent_partition_->checkpoint_stride())
-        .model_id(recurrent_partition_->id().model_id);
+        .linear_state_chunk_stride(recurrent_partition->checkpoint_stride())
+        .model_id(recurrent_partition->id().model_id);
   }
   block_managers_.reserve(dp_size);
+  const std::string& model_id = options_.model_id();
+  const size_t num_lookahead_tokens = options_.num_lookahead_tokens();
   const std::string& event_config = options_.kv_events_config();
   if (!event_config.empty() || options_.event_journal()) {
     // Prefill publishes the same computed prefix and confirmed Host copies as
@@ -89,30 +88,29 @@ BlockManagerPool::BlockManagerPool(
         << "KV events in disaggregated PD require a PREFILL instance";
     CHECK(options_.enable_prefix_cache() && !options_.enable_vmm_kvcache() &&
           !options_.enable_linear_state() &&
-          options_.grouped_partitions().empty() &&
-          options_.hasher_type() == BlockHasherType::TEXT &&
+          options_.grouped_partitions().empty() && num_lookahead_tokens == 0 &&
           !options_.enable_kvcache_store())
-        << "KV events currently support text, flat KV prefix caches with local "
-           "Host offload; composite/MM/virtual-memory/external stores "
-           "need logical residency observers";
+        << "KV events require a flat prefix cache with zero lookahead and "
+           "no virtual memory or external KV store";
     if (!event_config.empty()) {
       options_.event_journal(KVCacheEventJournal::get_instance());
       event_publisher_ = std::make_unique<KVCacheEventPublisher>(
           options_.event_journal(),
           nlohmann::json::parse(event_config),
-          options_.model_id(),
+          model_id,
           dp_size);
     }
   }
 
+  const uint32_t num_speculative_tokens = options_.num_speculative_tokens();
   BlockManager::Options block_options;
   block_options.num_blocks(options_.num_blocks())
       .block_size(options_.block_size())
-      .partition_id(paged_partition_.has_value()
-                        ? std::optional(paged_partition_->id())
+      .partition_id(paged_partition.has_value()
+                        ? std::optional(paged_partition->id())
                         : std::nullopt)
-      .linear_partition_id(recurrent_partition_.has_value()
-                               ? std::optional(recurrent_partition_->id())
+      .linear_partition_id(recurrent_partition.has_value()
+                               ? std::optional(recurrent_partition->id())
                                : std::nullopt)
       .enable_prefix_cache(options_.enable_prefix_cache())
       .enable_disagg_pd(options_.enable_disagg_pd())
@@ -123,25 +121,23 @@ BlockManagerPool::BlockManagerPool(
       .max_tokens_per_batch(options_.max_tokens_per_batch())
       .grouped_partitions(options_.grouped_partitions())
       .max_seqs_per_batch(options_.max_seqs_per_batch())
-      .hasher_type(options_.hasher_type())
+      .num_lookahead_tokens(num_lookahead_tokens)
       .enable_vmm_kvcache(options_.enable_vmm_kvcache())
       .enable_shared_kv_cache(options_.enable_shared_kv_cache())
       .shared_linear_state_slots(options_.shared_linear_state_slots())
       .shared_layout(options_.shared_layout())
-      .num_layers(options_.num_layers())
-      .slot_size(options_.slot_size())
       .virtual_block_bytes(options_.virtual_block_bytes())
-      .model_id(options_.model_id())
+      .model_id(model_id)
       .enable_linear_state(options_.enable_linear_state())
       .linear_state_num_slots(options_.linear_state_num_slots())
       .linear_state_chunk_stride(options_.linear_state_chunk_stride())
-      .num_speculative_tokens(options_.num_speculative_tokens())
+      .num_speculative_tokens(num_speculative_tokens)
       .instance_is_decode(options_.instance_is_decode());
 
   for (int32_t i = 0; i < dp_size; ++i) {
-    if (options_.event_journal()) {
-      block_options.event_journal(options_.event_journal())
-          .event_scope(KVCacheEventScope{options_.model_id(), i, "gpu"});
+    if (const auto& event_journal = options_.event_journal()) {
+      block_options.event_journal(event_journal)
+          .event_scope(KVCacheEventScope{model_id, i, "gpu"});
     }
     // The pool always holds a CompositeBlockManager. Its KV leaf is a flat
     // BlockManagerImpl, or a VmmKVBlockManager when
@@ -152,16 +148,14 @@ BlockManagerPool::BlockManagerPool(
     // routed by its partition identity.
     auto leaves = build_composite_partitions(
         block_options, /*dp_rank=*/i, page_allocator_);
-    if (options_.num_speculative_tokens() > 0) {
+    if (num_speculative_tokens > 0) {
       // EMBEDDING leaf needs the same concurrency wrapper as the other leaves
       // when sequence-level entry points run off the scheduler thread (disagg
       // PD / kvcache store prefill threadpools call try_allocate concurrently,
       // and the host-offload D2H callback frees blocks off-thread).
       std::unique_ptr<BlockManager> embedding_leaf =
           std::make_unique<EmbeddingBlockManager>(
-              /*num_blocks=*/options_.num_embedding_blocks(),
-              /*resource_name=*/"embedding block",
-              /*exhaustion_message=*/"No more embedding-block ids available");
+              options_.num_embedding_blocks());
       if (options_.enable_disagg_pd() || options_.enable_kvcache_store() ||
           options_.enable_host_offload()) {
         embedding_leaf = std::make_unique<ConcurrentBlockManagerImpl>(
@@ -172,7 +166,6 @@ BlockManagerPool::BlockManagerPool(
           embedding_id,
           CompositeBlockManager::LeafEntry{std::move(embedding_leaf),
                                            /*participates_in_admission=*/false,
-                                           /*supports_prefix_cache=*/false,
                                            BlockType::EMBEDDING});
     }
     block_managers_.emplace_back(std::make_unique<CompositeBlockManager>(
@@ -180,8 +173,9 @@ BlockManagerPool::BlockManagerPool(
   }
 }
 
-int32_t BlockManagerPool::get_manager_with_max_available_blocks() const {
-  if (block_managers_.empty()) {
+int32_t BlockManagerPool::select_dp_rank() const {
+  const size_t num_dp_ranks = block_managers_.size();
+  if (num_dp_ranks <= 1) {
     return 0;
   }
 
@@ -190,15 +184,15 @@ int32_t BlockManagerPool::get_manager_with_max_available_blocks() const {
   // an empty virtual arena without live physical headroom is not preferred.
   size_t max_available = 0;
   std::vector<size_t> candidate_indices;
-  candidate_indices.reserve(block_managers_.size());
-  for (size_t i = 0; i < block_managers_.size(); ++i) {
+  candidate_indices.reserve(num_dp_ranks);
+  for (size_t i = 0; i < num_dp_ranks; ++i) {
     const size_t total_blocks = block_managers_[i]->admission_capacity();
     const size_t used_blocks = block_managers_[i]->num_used_blocks();
     // Capacity and usage are advisory snapshots from separate calls. A
     // concurrent allocation can consume headroom between the two reads.
     const size_t available_blocks =
         total_blocks > used_blocks ? total_blocks - used_blocks : 0;
-    if (candidate_indices.empty() || available_blocks > max_available) {
+    if (available_blocks > max_available) {
       max_available = available_blocks;
       candidate_indices.clear();
       candidate_indices.emplace_back(i);
@@ -218,16 +212,10 @@ int32_t BlockManagerPool::get_manager_with_max_available_blocks() const {
   return static_cast<int32_t>(candidate_indices[candidate_offset]);
 }
 
-int32_t BlockManagerPool::select_dp_rank() const {
-  return get_manager_with_max_available_blocks();
-}
-
 int32_t BlockManagerPool::get_dp_rank(Sequence* sequence) const {
-  int32_t dp_rank;
-  if (sequence->dp_rank() >= 0) {
-    dp_rank = sequence->dp_rank();
-  } else {
-    dp_rank = get_manager_with_max_available_blocks();
+  int32_t dp_rank = sequence->dp_rank();
+  if (dp_rank < 0) {
+    dp_rank = select_dp_rank();
     sequence->set_dp_rank(dp_rank);
   }
   return dp_rank;
@@ -322,16 +310,12 @@ bool BlockManagerPool::exceeds_total_capacity(Sequence* sequence,
     }
     bool fits_rank = true;
     for (const auto& [id, entry] : composite->partition_entries()) {
-      if (!entry.participates_in_admission || entry.leaf->block_size() == 0) {
+      if (!entry.participates_in_admission) {
         continue;
       }
       const size_t block_size = entry.leaf->block_size();
-      const size_t required_blocks =
-          num_tokens / block_size + (num_tokens % block_size != 0);
-      if (required_blocks >
-          total_admission_blocks(*entry.leaf,
-                                 entry.leaf->block_type(),
-                                 options_.enable_vmm_kvcache())) {
+      if (util::ceil_div(num_tokens, block_size) >
+          total_admission_blocks(*entry.leaf)) {
         fits_rank = false;
         break;
       }
@@ -418,16 +402,11 @@ bool BlockManagerPool::exceeds_total_capacity(
         continue;
       }
       const size_t block_size = entry.leaf->block_size();
-      if (block_size == 0) {
-        return false;
-      }
-      const size_t required_blocks =
-          num_tokens / block_size + (num_tokens % block_size != 0);
+      const size_t required_blocks = util::ceil_div(num_tokens, block_size);
       if (required_blocks == 0) {
         continue;
       }
-      const size_t capacity = total_admission_blocks(
-          *entry.leaf, entry.leaf->block_type(), options_.enable_vmm_kvcache());
+      const size_t capacity = total_admission_blocks(*entry.leaf);
       remaining_slots[dp_rank] =
           std::min(remaining_slots[dp_rank], capacity / required_blocks);
     }
@@ -451,17 +430,6 @@ bool BlockManagerPool::exceeds_total_capacity(
     unassigned_sequences -= std::min(unassigned_sequences, slots);
   }
   return unassigned_sequences > 0;
-}
-
-std::vector<Block> BlockManagerPool::allocate(size_t num_tokens,
-                                              int32_t& dp_rank) {
-  dp_rank = get_manager_with_max_available_blocks();
-  const size_t block_size = options_.block_size();
-  const size_t num_blocks_needed = (num_tokens + block_size - 1) / block_size;
-  // This raw-block helper seeds or evicts a flat KV prefix cache. Grouped
-  // caches without a KV leaf must use sequence-level allocation instead.
-  auto* composite = block_managers_[dp_rank].get();
-  return composite->allocate_blocks(BlockType::KV, num_blocks_needed);
 }
 
 bool BlockManagerPool::try_allocate(Sequence* sequence) {
@@ -634,28 +602,18 @@ bool BlockManagerPool::allocate_for_profiling(Sequence* sequence,
   return BlockManagerPool::allocate(sequence, num_tokens);
 }
 
-bool exceeds_decode_capacity(size_t num_prompt_tokens,
-                             size_t block_size,
-                             size_t num_blocks) {
-  if (block_size == 0) {
-    return true;
-  }
-  const size_t needed_blocks = util::ceil_div(num_prompt_tokens, block_size);
-  const size_t usable_blocks = num_blocks == 0 ? 0 : num_blocks - 1;
-  return needed_blocks > usable_blocks;
-}
-
 bool BlockManagerPool::exceeds_decode_capacity(Sequence* sequence) const {
   CHECK(sequence != nullptr);
   if (options_.enable_vmm_kvcache() || !options_.grouped_partitions().empty() ||
       (options_.enable_host_offload() && !options_.instance_is_decode())) {
     return false;
   }
+  const size_t num_prompt_tokens = sequence->num_prompt_tokens();
   if (options_.enable_shared_kv_cache()) {
-    return exceeds_total_capacity(sequence, sequence->num_prompt_tokens());
+    return exceeds_total_capacity(sequence, num_prompt_tokens);
   }
-  return ::xllm::exceeds_decode_capacity(
-      sequence->num_prompt_tokens(), block_size(), num_blocks());
+  const uint64_t usable_blocks = num_blocks() - 1;
+  return num_prompt_tokens > usable_blocks * block_size();
 }
 
 void BlockManagerPool::deallocate_without_cache(Sequence* sequence) {

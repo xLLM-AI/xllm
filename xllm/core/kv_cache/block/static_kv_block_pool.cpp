@@ -61,7 +61,7 @@ StaticKVBlockPool::StaticKVBlockPool(uint32_t logical_capacity,
     const size_t row_width = slab_allocator_->rows_per_block(type);
     CHECK_LE(logical_capacity_, std::numeric_limits<size_t>::max() / row_width);
     logical_states_[index].assign(logical_capacity_, 0);
-    placement_hints_[index].assign(logical_capacity_, nullptr);
+    placement_hints_[index].assign(logical_capacity_, /*value=*/nullptr);
     physical_rows_[index].assign(logical_capacity_ * row_width, 0);
     free_ids_[index].reserve(logical_capacity_ - 1);
     for (uint32_t id = logical_capacity_ - 1; id > 0; --id) {

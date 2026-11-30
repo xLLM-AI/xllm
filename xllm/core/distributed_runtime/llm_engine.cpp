@@ -51,7 +51,6 @@ limitations under the License.
 #include "core/kv_cache/layout/kv_cache_capacity.h"
 #include "core/kv_cache/layout/kv_cache_shape.h"
 #include "core/kv_cache/manager/kv_cache_manager_factory.h"
-#include "core/kv_cache/prefix/block_hasher.h"
 #include "core/kv_cache/storage/host_cache_layout.h"
 #include "core/platform/platform.h"
 #include "core/util/tensor_helper.h"
@@ -337,36 +336,41 @@ bool LLMEngine::allocate_kv_cache(
 
   CHECK_GT(kv_cache_cap.n_blocks(), 0) << "no memory for kv cache";
   const int32_t block_size = static_cast<int32_t>(kv_cache_cap.block_size());
+  const double host_blocks_factor = options_.host_blocks_factor();
+  const std::string& model_type = args_.model_type();
+  const InstanceRole instance_role = options_.instance_role();
 
   // Validate host offload before constructing block managers or asking workers
   // to allocate potentially large pinned host tensors. The factory fills the
   // shape-dependent validation fields.
   HostCacheValidationOptions host_cache_validation_options{
-      .host_blocks_factor = options_.host_blocks_factor(),
+      .host_blocks_factor = host_blocks_factor,
       .device_block_count = kv_cache_cap.n_blocks(),
       .supports_host_kv_offload = Platform::supports_host_kv_offload(),
       .enable_prefix_cache = options_.enable_prefix_cache(),
       .enable_disagg_pd = options_.enable_disagg_pd(),
       .enable_kvcache_store = options_.enable_kvcache_store(),
-      .instance_role = options_.instance_role(),
+      .instance_role = instance_role,
       .supports_grouped_cache_offload =
-          is_deepseek_v4_family(args_.model_type()) &&
-          args_.model_type() != "deepseek_v41",
+          is_deepseek_v4_family(model_type) && model_type != "deepseek_v41",
       .kv_cache_dtype = options_.kv_cache_dtype(),
       .indexer_cache_dtype = options_.indexer_cache_dtype(),
-      .model_type = args_.model_type(),
+      .model_type = model_type,
   };
   // initialize block manager
   // Logical block_size *= kv_split_size.
   const int32_t kv_split_size_eff = kv_cache_cap.kv_split_size();
+  const int32_t max_tokens_per_batch = options_.max_tokens_per_batch();
+  const bool is_draft_engine = options_.is_draft_engine();
+  const int32_t num_speculative_tokens = options_.num_speculative_tokens();
   KVCacheManagerOptions options;
   options.num_blocks(kv_cache_cap.n_blocks())
-      .kv_events_config(options_.is_draft_engine()
-                            ? std::string()
-                            : kv_cache_config.kv_events_config())
-      .hasher_type(mtp_hasher_type(BlockHasherType::TEXT,
-                                   options_.num_speculative_tokens(),
-                                   options_.speculative_algorithm()))
+      .kv_events_config(is_draft_engine ? std::string()
+                                        : kv_cache_config.kv_events_config())
+      .num_lookahead_tokens(SpeculativeConfig::num_lookahead_tokens(
+          num_speculative_tokens,
+          options_.speculative_algorithm(),
+          is_draft_engine))
       .block_size(kv_split_size_eff > 1 ? block_size * kv_split_size_eff
                                         : block_size)
       .enable_linear_state(enable_state_cache)
@@ -374,16 +378,14 @@ bool LLMEngine::allocate_kv_cache(
       .enable_disagg_pd(options_.enable_disagg_pd())
       .enable_kvcache_store(options_.enable_kvcache_store())
       .enable_vmm_kvcache(kv_cache_config.enable_vmm_kvcache())
-      .max_tokens_per_batch(options_.max_tokens_per_batch())
-      .num_layers(args_.n_layers())
-      .slot_size(kv_cache_cap.slot_size())
+      .max_tokens_per_batch(max_tokens_per_batch)
       .model_id(options_.model_id())
       .max_seqs_per_batch(options_.max_seqs_per_batch())
-      .num_speculative_tokens(options_.num_speculative_tokens())
+      .num_speculative_tokens(num_speculative_tokens)
       // DECODE-side prefix cache participation is per-leaf and gated by the
       // predicate in composite_block_manager.cpp. P and MIX are treated
       // identically (both admit prefix cache on every leaf).
-      .instance_is_decode(options_.instance_role() == InstanceRole::DECODE);
+      .instance_is_decode(instance_role == InstanceRole::DECODE);
   if (enable_state_cache) {
     // The unified state slot pool spans all physical slots [0, N); it can
     // contain GDN state and KPool tail state.
@@ -392,42 +394,38 @@ bool LLMEngine::allocate_kv_cache(
   }
 
   if (options_.enable_kvcache_store()) {
-    CHECK_GT(options_.host_blocks_factor(), 1.0)
+    CHECK_GT(host_blocks_factor, 1.0)
         << "KV cache Store requires Host cache blocks.";
   }
 
-  const bool is_mtp_draft_engine =
-      options_.is_draft_engine() &&
-      SpeculativeConfig::is_mtp_algorithm(options_.speculative_algorithm());
-  if (is_mtp_draft_engine) {
+  if (is_draft_engine &&
+      SpeculativeConfig::is_mtp_algorithm(options_.speculative_algorithm())) {
     // The speculative scheduler owns only the target engine BlockManager.
     // Keep the draft engine's placeholder manager non-caching so a Draft
     // model with only SWA tensors does not pretend to own logical prefixes.
     options.enable_prefix_cache(false).enable_vmm_kvcache(false);
-  }
-
-  if (options_.host_blocks_factor() > 1.0 && !is_mtp_draft_engine) {
+  } else if (host_blocks_factor > 1.0) {
     // Translate a composite cache capacity into typed Host pools. The
     // hierarchy layer consumes only this BlockType map and does not need to
     // identify the model that produced the layout.
-    if (is_deepseek_v4_family(args_.model_type()) || enable_state_cache) {
+    if (is_deepseek_v4_family(model_type) || enable_state_cache) {
       std::map<BlockType, uint32_t> host_capacities;
-      if (!is_deepseek_v4_family(args_.model_type())) {
+      if (!is_deepseek_v4_family(model_type)) {
         host_capacities.emplace(
             BlockType::KV,
             static_cast<uint32_t>(scale_host_block_count(
-                kv_cache_cap.n_blocks(), options_.host_blocks_factor())));
+                kv_cache_cap.n_blocks(), host_blocks_factor)));
       }
       if (enable_state_cache) {
-        host_capacities.emplace(BlockType::LINEAR,
-                                static_cast<uint32_t>(scale_host_block_count(
-                                    kv_cache_cap.num_linear_state_blocks(),
-                                    options_.host_blocks_factor())));
+        host_capacities.emplace(
+            /*key=*/BlockType::LINEAR,
+            static_cast<uint32_t>(scale_host_block_count(
+                kv_cache_cap.num_linear_state_blocks(), host_blocks_factor)));
       }
       uint32_t host_c128_blocks = 0;
       if (kv_cache_cap.c128_count() > 0) {
         host_c128_blocks = static_cast<uint32_t>(scale_host_block_count(
-            kv_cache_cap.c128_count(), options_.host_blocks_factor()));
+            kv_cache_cap.c128_count(), host_blocks_factor));
         host_capacities.emplace(BlockType::C128, host_c128_blocks);
       }
       if (kv_cache_cap.swa_count() > 0) {
@@ -439,18 +437,18 @@ bool LLMEngine::allocate_kv_cache(
         host_capacities.emplace(
             BlockType::C4,
             static_cast<uint32_t>(scale_host_block_count(
-                kv_cache_cap.c4_count(), options_.host_blocks_factor())));
+                kv_cache_cap.c4_count(), host_blocks_factor)));
       }
       options.host_num_blocks_by_type(std::move(host_capacities));
     } else {
-      options.host_num_blocks(static_cast<uint32_t>(scale_host_block_count(
-          kv_cache_cap.n_blocks(), options_.host_blocks_factor())));
+      options.host_num_blocks(static_cast<uint32_t>(
+          scale_host_block_count(kv_cache_cap.n_blocks(), host_blocks_factor)));
     }
     options.enable_host_offload(true);
   }
 
   const PrefillPolicy prefill_policy(
-      options_.max_tokens_per_batch(),
+      max_tokens_per_batch,
       options_.max_tokens_per_chunk_for_prefill(),
       options_.enable_chunked_prefill(),
       options_.enable_dp_fair_token_budget());
@@ -472,7 +470,7 @@ bool LLMEngine::allocate_kv_cache(
   // init kv cache for each worker in parallel
   std::vector<folly::SemiFuture<bool>> futures;
   futures.reserve(worker_clients_num_);
-  if (options_.instance_role() == InstanceRole::DEFAULT) {
+  if (instance_role == InstanceRole::DEFAULT) {
     for (auto& worker : worker_clients_) {
       futures.push_back(worker->allocate_kv_cache_async(kv_cache_shape));
     }

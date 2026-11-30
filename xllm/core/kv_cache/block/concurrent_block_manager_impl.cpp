@@ -23,9 +23,7 @@ namespace xllm {
 
 ConcurrentBlockManagerImpl::ConcurrentBlockManagerImpl(
     std::unique_ptr<BlockManager> inner)
-    : BlockManager(inner->options()), inner_(std::move(inner)) {
-  CHECK(inner_ != nullptr) << "ConcurrentBlockManagerImpl needs an inner leaf";
-}
+    : BlockManager(inner->options()), inner_(std::move(inner)) {}
 
 std::vector<Block> ConcurrentBlockManagerImpl::allocate(size_t num_blocks) {
   std::lock_guard<std::recursive_mutex> lock(mutex_);
@@ -37,13 +35,6 @@ std::vector<Block> ConcurrentBlockManagerImpl::allocate(size_t num_blocks) {
     block.set_manager(this);
   }
   return blocks;
-}
-
-Block ConcurrentBlockManagerImpl::allocate() {
-  std::lock_guard<std::recursive_mutex> lock(mutex_);
-  Block block = inner_->allocate();
-  block.set_manager(this);
-  return block;
 }
 
 void ConcurrentBlockManagerImpl::deallocate(const Slice<Block>& blocks) {
@@ -116,7 +107,7 @@ bool ConcurrentBlockManagerImpl::allocate_for_prefetch(Sequence* seq,
   const bool complete = inner_->allocate_for_prefetch(seq, num_tokens);
   if (seq != nullptr) {
     std::vector<Block>* blocks =
-        seq->host_kv_state().mutable_blocks(block_type());
+        seq->host_kv_state().mutable_blocks(partition_id());
     for (Block& block : *blocks) {
       if (block.is_valid()) {
         block.set_manager(this);
@@ -130,7 +121,8 @@ void ConcurrentBlockManagerImpl::trim_prefetch_blocks(Sequence& seq,
                                                       size_t max_hit_tokens) {
   std::lock_guard<std::recursive_mutex> lock(mutex_);
   inner_->trim_prefetch_blocks(seq, max_hit_tokens);
-  std::vector<Block>* blocks = seq.host_kv_state().mutable_blocks(block_type());
+  std::vector<Block>* blocks =
+      seq.host_kv_state().mutable_blocks(partition_id());
   for (Block& block : *blocks) {
     if (block.is_valid()) {
       block.set_manager(this);
