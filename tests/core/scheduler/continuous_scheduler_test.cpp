@@ -805,6 +805,8 @@ TEST(ContinuousSchedulerTest, ResponseWorkersUseInstanceThreadCount) {
     SCOPED_TRACE(thread_count);
     auto gate = std::make_shared<ResponseGate>();
     FakeEngine engine(/*num_blocks=*/32, /*block_size=*/4);
+    // These requests are already finished and must reach the output workers.
+    engine.set_storage_prefetch_enabled(false);
     SchedulerOptions options = create_scheduler_options(
         /*max_tokens_per_batch=*/64,
         /*max_seqs_per_batch=*/4,
