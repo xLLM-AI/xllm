@@ -114,6 +114,8 @@ curl -sS http://127.0.0.1:8888/v1/chat/completions \
 
 `model` 填写实际服务的模型名称。
 
+网关和直连 xLLM 使用相同的推理文本字段。非流式响应使用 `message.reasoning`，流式响应使用 `delta.reasoning`。下一轮请求可以把返回的 assistant 消息直接加入 `messages`。
+
 ## 常用 service 参数
 
 | 参数 | 默认值 | 作用 |

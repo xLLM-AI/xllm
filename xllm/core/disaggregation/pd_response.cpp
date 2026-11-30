@@ -96,6 +96,10 @@ std::shared_ptr<ServiceOutputFormatter> make_output_formatter(
                 auto* parsed_frame = chat_output->add_frames();
                 *parsed_frame = frame;
                 const auto& options = request.stream_options();
+                if (api_service::include_openai_fingerprint(
+                        frame, stream, options.include_usage())) {
+                  parsed_frame->set_system_fingerprint(system_fingerprint);
+                }
                 if (stream && options.include_usage() &&
                     options.continuous_usage_stats() && !frame.has_usage()) {
                   *parsed_frame->mutable_usage() = usage;

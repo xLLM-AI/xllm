@@ -114,6 +114,8 @@ curl -sS http://127.0.0.1:8888/v1/chat/completions \
 
 Use the served model name.
 
+The gateway returns parsed reasoning in `message.reasoning` or, when streaming, `delta.reasoning`, just like the direct xLLM endpoint. You can include the returned assistant message in the next request’s `messages`.
+
 ## Useful service flags
 
 | Flag | Default | Purpose |

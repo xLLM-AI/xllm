@@ -24,6 +24,7 @@ cc_library(
   SRCS
     anthropic_tracer.cpp
     call_data.cpp
+    ${XLLM_ROOT}/xllm/api_service/openai_generation_json.cpp
     global_gflags.cpp
     json_reader.cpp
     threadpool.cpp
@@ -42,4 +43,5 @@ cc_library(
     proto_xllm
     xxHash
 )
+target_include_directories(common PRIVATE ${XLLM_ROOT}/xllm)
 add_dependencies(common brpc-static)

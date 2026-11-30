@@ -131,6 +131,12 @@ ChatJsonResult normalize_chat_json(std::string json_str) {
       if (!message.is_object()) {
         return json_error("Message in 'messages' array must be an object.");
       }
+      const auto reasoning = message.find("reasoning");
+      if (reasoning != message.end() && !reasoning->is_null()) {
+        message["reasoning_content"] = std::move(*reasoning);
+        message.erase(reasoning);
+        modified = true;
+      }
       if (!message.contains("content") || !message["content"].is_array()) {
         continue;
       }

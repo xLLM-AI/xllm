@@ -53,6 +53,19 @@ TEST(ChatJsonParserTest, StringContentPassesThrough) {
   EXPECT_EQ(result.request, parse(input));
 }
 
+TEST(ChatJsonParserTest, ReusesAssistantResponseAsHistory) {
+  const auto result = normalize_chat_json(R"({
+    "temperature": 0,
+    "messages": [
+      {"role":"assistant","content":"42","reasoning":"six times seven"},
+      {"role":"user","content":"And doubled?"}
+    ]})");
+  ASSERT_TRUE(result.ok) << result.error;
+  const auto& history = result.request.at("messages")[0];
+  EXPECT_EQ(history.at("reasoning_content"), "six times seven");
+  EXPECT_EQ(parse(result.json).at("messages")[0], history);
+}
+
 TEST(ChatJsonParserTest, DefaultsMissingTemperatureToOne) {
   std::string input = R"({
     "model": "test",

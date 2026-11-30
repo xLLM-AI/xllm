@@ -251,13 +251,6 @@ class StreamCallData : public CallData {
   ::google::protobuf::Closure* done() { return done_; }
   bool finished() { return finished_; }
 
- protected:
-  bool serialize_response(const Response& response,
-                          std::string* json,
-                          std::string* error) {
-    return json2pb::ProtoMessageToJson(response, json, json_options_, error);
-  }
-
  private:
   brpc::Controller* controller_;
   ::google::protobuf::Closure* done_;

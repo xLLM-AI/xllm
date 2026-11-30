@@ -983,7 +983,8 @@ TEST(PDNativeResponseTest, BuffersMarkersAndParsesReasoningOnEngine) {
   request.set_source_xservice_addr("127.0.0.1:1");
   request.set_stream(true);
   request.mutable_stream_options()->set_include_usage(true);
-  auto formatter = make_decode_output_formatter(request, "", "qwen3", "");
+  auto formatter =
+      make_decode_output_formatter(request, "", "qwen3", "engine-test");
   ASSERT_TRUE(formatter);
   std::optional<ServiceGenerationOutput> formatted;
   ASSERT_TRUE((*formatter)(output(""), /*http=*/false, &formatted));
@@ -991,6 +992,7 @@ TEST(PDNativeResponseTest, BuffersMarkersAndParsesReasoningOnEngine) {
   ASSERT_TRUE(formatted->chat_output);
   EXPECT_EQ(formatted->chat_output->frames(0).choices(0).delta().role(),
             "assistant");
+  EXPECT_FALSE(formatted->chat_output->frames(0).has_system_fingerprint());
   ASSERT_TRUE((*formatter)(output("<thin"), /*http=*/false, &formatted));
   ASSERT_TRUE(formatted.has_value());
   ASSERT_TRUE(formatted->chat_output);
@@ -1003,11 +1005,14 @@ TEST(PDNativeResponseTest, BuffersMarkersAndParsesReasoningOnEngine) {
   std::string reasoning;
   std::string text;
   for (const auto& frame : formatted->chat_output->frames()) {
+    EXPECT_EQ(frame.has_system_fingerprint(), frame.choices().empty());
     for (const auto& choice : frame.choices()) {
       reasoning += choice.delta().reasoning_content();
       text += choice.delta().content();
     }
   }
+  EXPECT_EQ(formatted->chat_output->frames().rbegin()->system_fingerprint(),
+            "engine-test");
   EXPECT_EQ(reasoning, "why");
   EXPECT_EQ(text, "answer");
   EXPECT_TRUE(formatted->payload.empty());
