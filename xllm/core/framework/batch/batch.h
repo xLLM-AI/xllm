@@ -82,11 +82,11 @@ class Batch final {
   Sequence* operator[](size_t index) const;
 
   template <typename Input = LlmForwardInput>
-  Input prepare_forward_input(
-      const ModelArgs& args,
-      ThreadPool* thread_pool = nullptr,
-      int32_t cp_size = 1,
-      SharedKVMappingTracker* mapping_tracker = nullptr);
+  Input prepare_forward_input(const ModelArgs& args,
+                              ThreadPool* thread_pool = nullptr,
+                              int32_t cp_size = 1,
+                              SharedKVMappingTracker* mapping_tracker = nullptr,
+                              int32_t kv_split_size = 1);
 
   // Apply sampled tokens or reserve/commit a pending overlap result.
   void process_sample_output(const SampleOutput& sample_output,
