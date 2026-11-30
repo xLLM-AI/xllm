@@ -707,6 +707,8 @@ void PDScheduler::prefill_send_first_generation() {
       auto gen = gens.mutable_multi_gens()->Add();
       gen->set_req_id(request->request_id());
       gen->set_reservation_id(request->state().pd_reservation_id);
+      gen->set_mrope_position_delta(
+          request->sequences().front()->get_mrope_position_delta());
       gen->set_x_request_id(request->x_request_id());
       gen->set_x_request_time(request->x_request_time());
       const size_t num_cached_tokens = request->num_prefix_cache_tokens();
@@ -1027,7 +1029,8 @@ bool PDScheduler::decode_recv_first_generation(
     int32_t src_dp_size,
     int32_t src_dp_rank,
     torch::Tensor mtp_bootstrap_embedding,
-    int32_t num_cached_tokens) {
+    int32_t num_cached_tokens,
+    int32_t mrope_position_delta) {
   Timer receive_timer;
   // push to request_queue_, and will be executed by engine.
   std::shared_ptr<Request> request = nullptr;
@@ -1088,6 +1091,7 @@ bool PDScheduler::decode_recv_first_generation(
     sequence->update_mtp_bootstrap_embedding(mtp_bootstrap_embedding);
   }
 
+  sequence->set_mrope_position_delta(mrope_position_delta);
   Token first_token(token_id);
   if (has_logprob) {
     first_token.logprob = logprob;

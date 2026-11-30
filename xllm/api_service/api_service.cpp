@@ -498,6 +498,24 @@ void chat_completions_http_impl(std::unique_ptr<Service>& service,
                                          resp_pb,
                                          /*use_arena=*/arena != nullptr,
                                          /*is_http_request=*/true);
+  if constexpr (std::is_same_v<ChatCall, MMChatCall>) {
+    if (req_pb->has_routing() || req_pb->has_source_xservice_addr() ||
+        req_pb->has_service_request_id()) {
+      if (ctrl->request_protocol() != brpc::PROTOCOL_BAIDU_STD) {
+        call->finish_with_error(StatusCode::INVALID_ARGUMENT,
+                                "P/D routing fields require a service RPC.");
+        return;
+      }
+      if (req_pb->routing().decode_name().empty() ||
+          req_pb->source_xservice_addr().empty() ||
+          req_pb->service_request_id().empty()) {
+        call->finish_with_error(StatusCode::INVALID_ARGUMENT,
+                                "P/D routing requires a Decode instance, "
+                                "a callback address and a service request ID.");
+        return;
+      }
+    }
+  }
   call->set_system_fingerprint(system_fingerprint);
   service->process_async(call);
 }

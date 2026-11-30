@@ -103,6 +103,11 @@ std::shared_ptr<Request> PDServiceImpl::generate_request(
     return nullptr;
   }
 
+  auto media = make_pd_media_data(req);
+  if (!media) {
+    LOG(ERROR) << "Invalid media spans in P/D request " << req.req_id();
+    return nullptr;
+  }
   std::string prompt = req.prompt();
   std::vector<int32_t> prompt_tokens(req.prompt_tokens().begin(),
                                      req.prompt_tokens().end());
@@ -159,6 +164,7 @@ std::shared_ptr<Request> PDServiceImpl::generate_request(
                          scheduler_->enable_schedule_overlap(),
                          output_callback,
                          batch_output_callback);
+  req_state.mm_data = std::move(*media);
   req_state.include_stop_str_in_output = req.include_stop_str_in_output();
 
   if (json_object) {
@@ -374,7 +380,8 @@ void PDServiceImpl::decode_recv_first_generation(
         gen.dp_size(),
         gen.dp_rank(),
         std::move(mtp_bootstrap_embedding),
-        gen.num_cached_tokens());
+        gen.num_cached_tokens(),
+        gen.mrope_position_delta());
     if (!success) {
       response->set_ok(false);
       return;

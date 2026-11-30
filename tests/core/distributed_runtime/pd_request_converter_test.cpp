@@ -21,11 +21,57 @@ limitations under the License.
 #include <cstdint>
 #include <limits>
 #include <string>
+#include <utility>
 #include <variant>
 #include <vector>
 
+#include "core/framework/request/request.h"
+#include "core/kv_cache/prefix/block_hasher.h"
+
 namespace xllm {
 namespace {
+
+TEST(PDRequestConverterTest, DecodeMatchesPrefillImagePrefixHashes) {
+  RequestState state;
+  state.prompt_tokens = {1, 2, 3, 4, 5, 6};
+  state.seq_capacity = 16;
+  state.n = state.best_of = 1;
+  state.logprobs = false;
+  auto& image = state.mm_data.add(MMType::IMAGE).mutable_state();
+  image.mutable_token_pos() = {2, 3};
+  image.mutable_schedule_data().key = hash_string("first image", 0);
+  Request prefill("request", "", "", std::move(state));
+
+  proto::DisaggRequest wire;
+  fill_pd_request(prefill, &wire);
+  auto decode_media = make_pd_media_data(wire);
+  ASSERT_TRUE(decode_media.has_value());
+  auto hashes = [&](const MMData& media) {
+    std::vector<XXH3Key> result;
+    extend_prefix_hashes(BlockHasherType::MM,
+                         media,
+                         prefill.state().prompt_tokens,
+                         /*block_size=*/2,
+                         /*boundary_blocks=*/3,
+                         result);
+    return result;
+  };
+  const auto expected = hashes(prefill.state().mm_data);
+  EXPECT_EQ(hashes(*decode_media), expected);
+  ASSERT_EQ(wire.media_spans_size(), 1);
+  wire.mutable_media_spans(0)->set_cache_key(
+      std::string(XXH3_128BITS_HASH_VALUE_LEN, 'b'));
+  decode_media = make_pd_media_data(wire);
+  ASSERT_TRUE(decode_media.has_value());
+  const auto other_image = hashes(*decode_media);
+  ASSERT_EQ(other_image.size(), 3u);
+  ASSERT_EQ(expected.size(), 3u);
+  EXPECT_EQ(other_image[0], expected[0]);
+  EXPECT_FALSE(other_image[1] == expected[1]);
+
+  wire.mutable_media_spans(0)->set_length(wire.prompt_tokens_size());
+  EXPECT_FALSE(make_pd_media_data(wire).has_value());
+}
 
 TEST(PDRequestConverterTest, PreservesSamplingValuesAndTokenOrder) {
   proto::DisaggRequest req;

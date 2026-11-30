@@ -109,6 +109,15 @@ message DisaggRequest {
   google.protobuf.Struct chat_template_kwargs = 56;
   StreamOptions stream_options = 57;
   CompletionResponseType response_type = 58;
+
+  // Decode hashes the same media spans as Prefill without loading the images.
+  message MediaSpan {
+    uint32 modality = 1;
+    int32 offset = 2;
+    int32 length = 3;
+    bytes cache_key = 4;
+  }
+  repeated MediaSpan media_spans = 59;
 }
 
 // response for DisaggRequests from decode instance.
@@ -277,6 +286,8 @@ message DisaggGenerationsRequest {
   // Cumulative end-to-end latency measured by the source at handoff.
   optional double upstream_elapsed_seconds = 21;
   string reservation_id = 22;
+  // Relative to the token index, computed from the image grid during Prefill.
+  int32 mrope_position_delta = 23;
 }
 
 message DisaggGenerationsRequests {

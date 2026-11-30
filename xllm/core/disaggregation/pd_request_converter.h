@@ -15,6 +15,9 @@ limitations under the License.
 
 #pragma once
 
+#include <optional>
+
+#include "core/framework/multimodal/mm_data.h"
 #include "core/framework/request/request_state.h"
 #include "core/framework/request/stopping_checker.h"
 #include "core/framework/sampling/sampling_params.h"
@@ -25,6 +28,8 @@ namespace xllm {
 class Request;
 
 void fill_pd_request(Request& request, proto::DisaggRequest* req);
+
+std::optional<MMData> make_pd_media_data(const proto::DisaggRequest& req);
 
 RequestSamplingParam make_pd_sampling_param(const proto::DisaggRequest& req);
 
