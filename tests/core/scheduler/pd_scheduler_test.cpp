@@ -66,6 +66,12 @@ namespace xllm {
 
 class XServiceClientTestPeer final {
  public:
+  static std::unique_ptr<XServiceClient> with_gateway(std::string address) {
+    auto client = std::unique_ptr<XServiceClient>(new XServiceClient());
+    client->master_xservice_addr_ = std::move(address);
+    return client;
+  }
+
   static bool set_initialized(bool initialized) {
     XServiceClient* client = XServiceClient::get_instance();
     const bool previous = client->initialize_done_;
@@ -375,6 +381,12 @@ class TestPDScheduler final : public PDScheduler {
     });
   }
 
+  void configure_dispatch_peer(XServiceClient* client) {
+    xservice_client_ = client;
+    instance_info_.cluster_ids = {1};
+    instance_info_.dp_size = 1;
+  }
+
   void start_idle_runtime() {
     server_name_ = "PDShutdownTest";
     auto server = ServerRegistry::get_instance().register_server(server_name_);
@@ -592,6 +604,20 @@ class ReservationService final : public proto::DisaggPDService {
   Failure failure = Failure::NONE;
   std::atomic<int32_t> calls{0};
   std::atomic<int32_t> released{0};
+
+  void AddNewRequests(google::protobuf::RpcController*,
+                      const proto::DisaggRequests* request,
+                      proto::DisaggResponses* response,
+                      google::protobuf::Closure* done) override {
+    brpc::ClosureGuard guard(done);
+    ASSERT_EQ(request->reqs_size(), 1);
+    const auto& req = request->reqs(0);
+    EXPECT_EQ(req.media_spans_size(), 1);
+    auto* reply = response->add_resps();
+    reply->set_req_id(req.req_id());
+    reply->set_status_code(
+        200);  // The older wire format has no capability bit.
+  }
 
   void ReleaseReservation(google::protobuf::RpcController* controller,
                           const proto::ReleaseReservationRequest* request,
@@ -2185,6 +2211,69 @@ class ReservationTest : public ::testing::Test {
   }
 };
 }  // namespace
+
+TEST_F(ReservationTest, ImageHandoffReleasesReservationOnLegacyDecodeReply) {
+  class Gateway final : public xllm_service::proto::XllmRpcService {
+   public:
+    std::string decode_address;
+    void GetInstanceInfo(google::protobuf::RpcController*,
+                         const xllm_service::proto::InstanceID* request,
+                         xllm_service::proto::InstanceMetaInfo* response,
+                         google::protobuf::Closure* done) override {
+      brpc::ClosureGuard guard(done);
+      response->set_name(request->name());
+      response->set_type(xllm_service::proto::InstanceType::DECODE);
+      response->set_rpc_address(decode_address);
+      response->set_dp_size(1);
+      response->add_cluster_ids(2);
+    }
+  } gateway;
+  gateway.decode_address =
+      butil::endpoint2str(server_.listen_address()).c_str();
+  brpc::Server registry;
+  ASSERT_EQ(registry.AddService(&gateway, brpc::SERVER_DOESNT_OWN_SERVICE), 0);
+  ASSERT_EQ(registry.Start("127.0.0.1:0", nullptr), 0);
+  auto client = XServiceClientTestPeer::with_gateway(
+      butil::endpoint2str(registry.listen_address()).c_str());
+
+  FakeEngine engine(8, 2);
+  TestPDScheduler prefill(&engine, make_options());
+  prefill.configure_dispatch_peer(client.get());
+  const auto reserved = reserve();
+  auto request = make_request(reserved->state().prompt_tokens,
+                              reserved->request_id(),
+                              false,
+                              false,
+                              false,
+                              4,
+                              "service-req",
+                              "gateway");
+  request->state().pd_reservation_id = reserved->state().pd_reservation_id;
+  request->state().decode_address = "legacy-decode";
+  request->state()
+      .mm_data.add(MMType::IMAGE)
+      .mutable_state()
+      .mutable_token_pos() = {1, 2};
+  std::promise<Status> error;
+  auto status = error.get_future();
+  request->state().output_func = [&](const RequestOutput& output) {
+    error.set_value(output.status.value());
+    return true;
+  };
+  ASSERT_TRUE(prefill.add_request(request));
+  std::thread dispatcher([&] { prefill.dispatch_requests(); });
+  ScopeGuard stop([&] {
+    prefill.stop_dispatch_for_test();
+    dispatcher.join();
+  });
+  ASSERT_EQ(prefill.wait_for_ready(status, std::chrono::seconds(5), &decode_),
+            std::future_status::ready);
+  EXPECT_EQ(status.get().code(), StatusCode::UNAVAILABLE);
+  prefill.wait_notifications(&decode_);
+  EXPECT_EQ(service_.released, 1);
+  EXPECT_TRUE(decode_.reservations_empty());
+  EXPECT_FALSE(prefill.has_channel(request->request_id()));
+}
 
 TEST_F(ReservationTest, LostConfirmationRetriesWithoutDoubleFree) {
   auto request = reserve();
