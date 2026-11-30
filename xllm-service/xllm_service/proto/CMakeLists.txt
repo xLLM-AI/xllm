@@ -30,9 +30,10 @@ proto_library(
     ${XLLM_PROTO_DIR}/sample.proto
     ${XLLM_PROTO_DIR}/text_generation.proto
     ${XLLM_PROTO_DIR}/disagg_pd.proto
+    ${XLLM_PROTO_DIR}/kv_cache.proto
+    ${XLLM_PROTO_DIR}/model_memory_dist.proto
     ${XLLM_PROTO_DIR}/xllm_service.proto
     ${XLLM_PROTO_DIR}/embedding.proto
-    ${XLLM_PROTO_DIR}/embedding_data.proto
     ${XLLM_PROTO_DIR}/tensor.proto
     ${XLLM_PROTO_DIR}/multimodal.proto
     ${XLLM_PROTO_DIR}/image_generation.proto
