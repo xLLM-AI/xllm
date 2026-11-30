@@ -714,6 +714,20 @@ void SchedulerPolicy::schedule_decode_restore(SchedulerState& state,
   Sequence* sequence = request->sequences().front().get();
   CHECK(sequence != nullptr);
 
+  const bool remote_media = sequence->mm_data().spans_only();
+  if (remote_media) {
+    allocate_shared_blocks_for(sequence, state);
+    // The Decode worker has no pixels or grid for replaying the image prompt.
+    if (sequence->kv_cache_tokens_num() < sequence->num_prompt_tokens()) {
+      state.kv_cache_manager->deallocate(request.get());
+      state.output_dispatcher->process_failed_request(
+          request,
+          {StatusCode::RESOURCE_EXHAUSTED,
+           "Decode cannot restore the image prompt KV cache."});
+      state.decode_restore_waiting.pop_front();
+      return;
+    }
+  }
   const size_t num_tokens =
       compute_prefill_tokens(sequence, budget.remaining_token_budget, state);
   if (num_tokens == 0 || num_tokens > budget.remaining_token_budget ||
@@ -722,7 +736,11 @@ void SchedulerPolicy::schedule_decode_restore(SchedulerState& state,
   }
 
   size_t actual_tokens = 0;
-  if (!allocate_for_prefill(sequence, num_tokens, &actual_tokens, state)) {
+  if (!allocate_for_prefill(sequence,
+                            num_tokens,
+                            &actual_tokens,
+                            state,
+                            /*skip_shared=*/remote_media)) {
     budget.kv_allocation_deferred = true;
     return;
   }
@@ -881,10 +899,15 @@ void SchedulerPolicy::schedule_decode_from_queue(
     if (!has_enough_blocks && !state.chunk_queue.empty()) {
       std::shared_ptr<Request> request_to_preempt = state.chunk_queue.back();
       ++budget.num_preempted_requests;
-      state.kv_cache_manager->deallocate(request_to_preempt.get());
       state.chunk_queue.pop_back();
-      request_to_preempt->set_preempted();
-      state.prefill_queue.push(request_to_preempt);
+      if (request_to_preempt->state().mm_data.spans_only() &&
+          request_to_preempt->sequences().size() == 1) {
+        enqueue_decode_restore(request_to_preempt, state);
+      } else {
+        state.kv_cache_manager->deallocate(request_to_preempt.get());
+        request_to_preempt->set_preempted();
+        state.prefill_queue.push(request_to_preempt);
+      }
       if (has_pending_block_release(state)) {
         return;
       }
@@ -944,7 +967,8 @@ void SchedulerPolicy::enqueue_decode_restore(
   }
   state.kv_cache_manager->deallocate(request.get());
   request->set_preempted();
-  if (should_wait) {
+  if (should_wait || (request->state().mm_data.spans_only() &&
+                      request->sequences().size() == 1)) {
     state.decode_restore_waiting.emplace_back(
         DecodeRestoreEntry{request, absl::Now()});
     return;

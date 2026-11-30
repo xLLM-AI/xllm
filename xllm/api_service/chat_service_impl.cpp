@@ -421,7 +421,7 @@ void MMChatServiceImpl::process_async_impl(std::shared_ptr<MMChatCall> call) {
 
   if (rpc_request.has_routing() &&
       (!master_->options().enable_disagg_pd() ||
-       master_->options().instance_role() != InstanceRole::PREFILL)) {
+       !master_->options().instance_role().can_serve_prefill())) {
     call->finish_with_error(StatusCode::INVALID_ARGUMENT,
                             "A routed image chat requires a Prefill instance.");
     return;

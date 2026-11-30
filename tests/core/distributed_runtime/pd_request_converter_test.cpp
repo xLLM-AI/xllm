@@ -46,6 +46,7 @@ TEST(PDRequestConverterTest, DecodeMatchesPrefillImagePrefixHashes) {
   fill_pd_request(prefill, &wire);
   auto decode_media = make_pd_media_data(wire);
   ASSERT_TRUE(decode_media.has_value());
+  EXPECT_TRUE(decode_media->spans_only());
   auto hashes = [&](const MMData& media) {
     std::vector<XXH3Key> result;
     extend_prefix_hashes(BlockHasherType::MM,

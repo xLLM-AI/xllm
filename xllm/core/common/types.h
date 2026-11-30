@@ -152,6 +152,7 @@ class InstanceRole {
   }
 
   InstanceRole(RoleType role) : role_(role) {}
+  bool can_serve_prefill() const { return role_ == PREFILL || role_ == MIX; }
   operator RoleType() const { return role_; }
   explicit operator bool() const = delete;
 

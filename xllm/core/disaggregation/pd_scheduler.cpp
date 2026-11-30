@@ -552,6 +552,19 @@ void PDScheduler::dispatch_requests() {
       linked_instance_.emplace(selected_instance);
     }
     const proto::DisaggResponse& resp = resps.resps(0);
+    if (resp.status_code() == 200 && !reqs.reqs(0).media_spans().empty() &&
+        !resp.supports_media_handoff()) {
+      request->state().decode_rpc_address =
+          cntl.remote_side().port > 0
+              ? butil::endpoint2str(cntl.remote_side()).c_str()
+              : remote_info.rpc_address;
+      release_failed_request(request);
+      output_dispatcher_->process_failed_request(
+          request,
+          {StatusCode::UNAVAILABLE,
+           "The Decode instance does not support image handoff."});
+      continue;
+    }
     if (resp.status_code() != 200) {
       if (is_permanent_rejection(resp.status_code())) {
         LOG(ERROR) << "Decode permanently rejected request, status_code="

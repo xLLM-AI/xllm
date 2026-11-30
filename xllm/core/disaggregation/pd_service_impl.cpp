@@ -258,7 +258,8 @@ void PDServiceImpl::decode_recv_new_requests(
     resp->set_req_id(req.req_id());
 
     if (response_options_.enable_response_formatting &&
-        (req.source_xservice_addr().empty() || req.service_req_id().empty() ||
+        (!xservice_client_->is_registered_service(req.source_xservice_addr()) ||
+         req.service_req_id().empty() ||
          (req.response_type() != proto::CHAT_COMPLETION &&
           req.response_type() != proto::TEXT_COMPLETION))) {
       LOG(ERROR) << "Invalid PD service response metadata, request_id="
@@ -318,6 +319,7 @@ void PDServiceImpl::decode_recv_new_requests(
       resp->set_status_code(500);
       continue;
     }
+    resp->set_supports_media_handoff(true);
     resp->set_status_code(200);
   }
 }

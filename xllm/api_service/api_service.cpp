@@ -45,6 +45,7 @@ limitations under the License.
 #include "core/common/constants.h"
 #include "core/common/metrics.h"
 #include "core/common/types.h"
+#include "core/distributed_runtime/xservice_client.h"
 #include "core/framework/config/distributed_config.h"
 #include "core/util/closure_guard.h"
 #include "embedding.pb.h"
@@ -441,16 +442,10 @@ void chat_completions_http_impl(std::unique_ptr<Service>& service,
                                 xllm::ClosureGuard& guard,
                                 brpc::Controller* ctrl,
                                 const proto::HttpRequest* request,
-                                proto::HttpResponse* response,
+                                proto::HttpResponse* /*response*/,
                                 const ChatJsonParser& chat_json_parser,
                                 const std::string& default_model,
                                 const std::string& system_fingerprint) {
-  auto arena = GetArenaWithCheck<ChatCall>(response);
-  auto req_pb =
-      google::protobuf::Arena::CreateMessage<typename ChatCall::ReqType>(arena);
-  auto resp_pb =
-      google::protobuf::Arena::CreateMessage<typename ChatCall::ResType>(arena);
-
   auto [body_status, attachment] = api_service::openai_request_body(
       *ctrl, /*binary_input=*/std::is_same_v<ChatCall, MMChatCall>);
   if (!body_status.ok()) {
@@ -485,6 +480,8 @@ void chat_completions_http_impl(std::unique_ptr<Service>& service,
     return;
   }
 
+  auto request_owner = std::make_unique<typename ChatCall::ReqType>();
+  auto* req_pb = request_owner.get();
   const Status status = decode_chat_request(std::move(processed_json), req_pb);
   if (!status.ok()) {
     api_service::write_openai_error(ctrl, status.code(), status.message());
@@ -492,28 +489,32 @@ void chat_completions_http_impl(std::unique_ptr<Service>& service,
     return;
   }
 
+  auto response_owner = std::make_unique<typename ChatCall::ResType>();
   auto call = std::make_shared<ChatCall>(ctrl,
                                          guard.release(),
-                                         req_pb,
-                                         resp_pb,
-                                         /*use_arena=*/arena != nullptr,
+                                         request_owner.get(),
+                                         response_owner.get(),
+                                         /*use_arena=*/false,
                                          /*is_http_request=*/true);
-  if constexpr (std::is_same_v<ChatCall, MMChatCall>) {
-    if (req_pb->has_routing() || req_pb->has_source_xservice_addr() ||
-        req_pb->has_service_request_id()) {
+  request_owner.release();
+  response_owner.release();
+  if (req_pb->has_routing() || req_pb->has_source_xservice_addr() ||
+      req_pb->has_service_request_id()) {
+    if constexpr (std::is_same_v<ChatCall, MMChatCall>) {
       if (ctrl->request_protocol() != brpc::PROTOCOL_BAIDU_STD) {
         call->finish_with_error(StatusCode::INVALID_ARGUMENT,
                                 "P/D routing fields require a service RPC.");
         return;
       }
-      if (req_pb->routing().decode_name().empty() ||
-          req_pb->source_xservice_addr().empty() ||
-          req_pb->service_request_id().empty()) {
-        call->finish_with_error(StatusCode::INVALID_ARGUMENT,
-                                "P/D routing requires a Decode instance, "
-                                "a callback address and a service request ID.");
-        return;
-      }
+    }
+    if (req_pb->routing().decode_name().empty() ||
+        !XServiceClient::get_instance()->is_registered_service(
+            req_pb->source_xservice_addr()) ||
+        req_pb->service_request_id().empty()) {
+      call->finish_with_error(StatusCode::INVALID_ARGUMENT,
+                              "P/D routing requires a Decode instance, a "
+                              "registered gateway and a service request ID.");
+      return;
     }
   }
   call->set_system_fingerprint(system_fingerprint);
@@ -575,6 +576,11 @@ void APIService::ChatCompletions(::google::protobuf::RpcController* controller,
   auto ctrl = reinterpret_cast<brpc::Controller*>(controller);
   // Maybe need double check later
 
+  if (!XServiceClient::get_instance()->is_registered_service(
+          request->source_xservice_addr())) {
+    ctrl->SetFailed("A service chat request requires a registered gateway.");
+    return;
+  }
   chat_service_impl_->process_async_rpc_impl(request);
 }
 

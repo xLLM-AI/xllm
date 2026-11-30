@@ -132,6 +132,9 @@ std::optional<MMData> make_pd_media_data(const proto::DisaggRequest& req) {
         reinterpret_cast<const uint8_t*>(span.cache_key().data()));
     next_offset = span.offset() + span.length();
   }
+  if (!req.media_spans().empty()) {
+    data.mark_spans_only();
+  }
   return data;
 }
 

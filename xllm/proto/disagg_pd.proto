@@ -20,6 +20,7 @@ option cc_generic_services = true;
 
 import "common.proto";
 import "chat.proto";
+import "multimodal.proto";
 import "google/protobuf/struct.proto";
 import "tensor.proto";
 import public "kv_cache.proto";
@@ -110,13 +111,6 @@ message DisaggRequest {
   StreamOptions stream_options = 57;
   CompletionResponseType response_type = 58;
 
-  // Decode hashes the same media spans as Prefill without loading the images.
-  message MediaSpan {
-    uint32 modality = 1;
-    int32 offset = 2;
-    int32 length = 3;
-    bytes cache_key = 4;
-  }
   repeated MediaSpan media_spans = 59;
 }
 
@@ -141,6 +135,7 @@ message DisaggResponse {
   // Group-aware block allocation. group_id is defined by the cache layout and
   // is opaque to the PD protocol.
   repeated KVTransferGroup groups = 20;
+  bool supports_media_handoff = 22;
 }
 
 message KVTransferGroup {

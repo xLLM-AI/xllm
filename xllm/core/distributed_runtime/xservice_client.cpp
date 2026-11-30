@@ -261,9 +261,14 @@ bool XServiceClient::init(const std::string& etcd_addr,
   if (etcd_client_->get_all_xservices(ETCD_XSERVICES_KEY_PREFIX,
                                       &all_services)) {
     for (const auto& service_addr : all_services) {
-      if (service_addr != master_xservice_addr_ &&
-          check_instance_name(service_addr)) {
-        connect_to_xservice(service_addr);
+      if (check_instance_name(service_addr)) {
+        {
+          std::unique_lock lock(mutex_);
+          discovered_services_.insert(service_addr);
+        }
+        if (service_addr != master_xservice_addr_) {
+          connect_to_xservice(service_addr);
+        }
       }
     }
   }
@@ -619,6 +624,12 @@ std::vector<std::string> XServiceClient::get_static_decode_list() {
     return {};
   }
   return std::vector<std::string>(resp.names().begin(), resp.names().end());
+}
+
+bool XServiceClient::is_registered_service(const std::string& address) {
+  std::shared_lock lock(mutex_);
+  return !address.empty() && (address == master_xservice_addr_ ||
+                              discovered_services_.contains(address));
 }
 
 std::vector<std::string> XServiceClient::get_all_xservice_addrs() {
@@ -1226,6 +1237,7 @@ void XServiceClient::disconnect_xservice(const std::string& xservice_addr) {
   http_callback_channels_.erase(xservice_addr);
   std::unique_lock<std::shared_mutex> lock(mutex_);
 
+  discovered_services_.erase(xservice_addr);
   if (xservice_stubs_.erase(xservice_addr) > 0) {
     xservice_channels_.erase(
         service_channel_key(xservice_addr, /*http=*/false));
@@ -1322,7 +1334,8 @@ void XServiceClient::handle_xservices_watch(const etcd::Response& response,
     if (event.event_type() == etcd::Event::EventType::PUT) {
       std::string master_xservice_addr;
       {
-        std::shared_lock<std::shared_mutex> lock(mutex_);
+        std::unique_lock lock(mutex_);
+        discovered_services_.insert(service_addr);
         master_xservice_addr = master_xservice_addr_;
       }
 
