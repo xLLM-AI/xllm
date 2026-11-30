@@ -286,24 +286,19 @@ torch::Tensor DeepseekV2AttentionImpl::prefill_mha(
 
   torch::Tensor cu_seqlens =
       attn_metadata.q_cu_seq_lens.to(torch::kInt32).contiguous();
-  std::vector<torch::Tensor> result = flash_attention_varlen_forward(
+  torch::Tensor result = flash_attention_varlen_forward(
       query,
       key,
       value,
-      /*num_heads=*/tp_heads_,
-      /*num_kv_heads=*/tp_heads_,
       cu_seqlens,
       cu_seqlens,
       /*max_seqlen_q=*/attn_metadata.max_query_len,
       /*max_seqlen_k=*/attn_metadata.max_query_len,
       /*softmax_scale=*/softmax_scale_,
-      /*is_causal=*/attn_metadata.is_causal,
-      /*window_size_left=*/-1,
-      /*window_size_right=*/attn_metadata.is_causal ? 0 : -1,
-      /*is_bf16_output=*/query.scalar_type() == torch::kBFloat16);
+      attn_metadata.is_causal);
 
-  CHECK(!result.empty()) << "DeepSeek MHA prefill returned no output.";
-  torch::Tensor proj_input = result[0].flatten(1, 2).contiguous();
+  torch::Tensor proj_input =
+      result.flatten(/*start_dim=*/1, /*end_dim=*/2).contiguous();
   return o_proj_->forward(proj_input);
 }
 
@@ -349,25 +344,19 @@ torch::Tensor DeepseekV2AttentionImpl::prefill_mha_with_full_context(
       attn_metadata.q_cu_seq_lens.to(torch::kInt32).contiguous();
   torch::Tensor kv_cu_seqlens =
       attn_metadata.kv_cu_seq_lens.to(torch::kInt32).contiguous();
-  std::vector<torch::Tensor> result = flash_attention_varlen_forward(
+  torch::Tensor result = flash_attention_varlen_forward(
       query,
       key,
       value,
-      /*num_heads=*/tp_heads_,
-      /*num_kv_heads=*/tp_heads_,
       q_cu_seqlens,
       kv_cu_seqlens,
       /*max_seqlen_q=*/attn_metadata.max_query_len,
       /*max_seqlen_k=*/attn_metadata.max_seq_len,
       /*softmax_scale=*/softmax_scale_,
-      /*is_causal=*/attn_metadata.is_causal,
-      /*window_size_left=*/-1,
-      /*window_size_right=*/attn_metadata.is_causal ? 0 : -1,
-      /*is_bf16_output=*/query.scalar_type() == torch::kBFloat16);
+      attn_metadata.is_causal);
 
-  CHECK(!result.empty())
-      << "DeepSeek full-context MHA prefill returned no output.";
-  torch::Tensor proj_input = result[0].flatten(1, 2).contiguous();
+  torch::Tensor proj_input =
+      result.flatten(/*start_dim=*/1, /*end_dim=*/2).contiguous();
   return o_proj_->forward(proj_input);
 }
 

@@ -33,11 +33,7 @@ AttentionImpl::AttentionImpl(int64_t num_heads,
       use_fused_mla_qkv_(false),
       enable_lighting_indexer_(false),
       enable_mla_(false),
-      sliding_window_(sliding_window) {
-  if (sliding_window_ > -1) {
-    sliding_window_ = sliding_window_ - 1;
-  }
-}
+      sliding_window_(sliding_window) {}
 
 AttentionImpl::AttentionImpl(int64_t num_heads,
                              int64_t head_size,
@@ -56,11 +52,7 @@ AttentionImpl::AttentionImpl(int64_t num_heads,
       use_fused_mla_qkv_(use_fused_mla_qkv),
       enable_lighting_indexer_(enable_lighting_indexer),
       enable_mla_(enable_mla),
-      sliding_window_(sliding_window) {
-  if (sliding_window_ > -1) {
-    sliding_window_ = sliding_window_ - 1;
-  }
-}
+      sliding_window_(sliding_window) {}
 
 std::tuple<torch::Tensor, std::optional<torch::Tensor>> AttentionImpl::forward(
     const AttentionMetadata& attn_metadata,
@@ -248,7 +240,6 @@ void AttentionImpl::prefill_forward(
                                    scale_,
                                    /*is_causal=*/true,
                                    sliding_window_,
-                                   /*window_size_right=*/-1,
                                    /*compute_dtype=*/"float",
                                    return_lse);
 }
@@ -313,7 +304,6 @@ void AttentionImpl::decoder_forward(
                                   attn_metadata.compute_dtype,
                                   attn_metadata.max_seq_len,
                                   sliding_window_,
-                                  /*window_size_right=*/-1,
                                   scale_,
                                   return_lse,
                                   kv_cache_quant_bit_size);

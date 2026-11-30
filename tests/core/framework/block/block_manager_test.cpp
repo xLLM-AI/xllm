@@ -209,7 +209,7 @@ TEST_F(BlockManagerPoolTest, GroupedFactoryBindsHistoryAndWindowGeometry) {
   ModelArgs args;
   args.model_type("deepseek_v4")
       .n_layers(4)
-      .window_size(128)
+      .sliding_window(/*value=*/128)
       .max_seq_len(64)
       .compress_ratios({1, 4, 128, 4});
   KVCacheCapacity capacity;
@@ -244,7 +244,7 @@ TEST_F(BlockManagerPoolTest,
   ModelArgs args;
   args.model_type("deepseek_v41")
       .n_layers(4)
-      .window_size(16)
+      .sliding_window(/*value=*/16)
       .compress_ratios({1, 2, 1, 2})
       .kv_source_layer_ids({1, 2});
   KVCacheCapacity capacity;
@@ -295,7 +295,7 @@ TEST_F(BlockManagerPoolTest, GroupedFactoryPreservesWindowOnlyDraft) {
   ModelArgs args;
   args.model_type("deepseek_v4_mtp")
       .n_layers(1)
-      .window_size(16)
+      .sliding_window(/*value=*/16)
       .compress_ratios({1});
   KVCacheCapacity capacity;
   capacity.n_blocks(1).block_size(8).swa_count(16);

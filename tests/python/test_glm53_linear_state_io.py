@@ -596,7 +596,7 @@ def test_checkpoint_indices_follow_forward_lifetime(
         num_kv_heads=1,
         head_dim=2,
         scale=1.0,
-        sliding_window=-1,
+        sliding_window=0,
         is_mla=False,
         device=torch.device("cpu"),
         dtype=torch.bfloat16,

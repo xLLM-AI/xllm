@@ -79,8 +79,8 @@ def test_serial_fia_buffers_match_private_graphs(no_padding: bool, monkeypatch: 
             query = input_embedding.view(rows, heads, dimension)
             metadata = get_forward_context().metadata
             # Consume the first layer before the second can reuse its allocation.
-            first = self.backend._decode(query, key, value, metadata, rows) * 0.25
-            return first + self.backend._decode(query * -0.5, key, value, metadata, rows)
+            first = self.backend._decode(query, key, value, metadata) * 0.25
+            return first + self.backend._decode(query * -0.5, key, value, metadata)
 
     runners = []
     for shared in (False, True):
@@ -1175,17 +1175,16 @@ def test_ordinary_draft_graph_reads_growing_kv_prefix(
         torch.testing.assert_close(actual.cpu().float(), expected, rtol=1e-2, atol=2e-3)
 
 
-@pytest.mark.parametrize("policy", ["dspark", "dspark_causal", "dflash2"])
+@pytest.mark.parametrize("causal", [False, True])
 @pytest.mark.parametrize("kv_heads,dimension", [(4, 64), (1, 128)])
 @pytest.mark.parametrize("graph", [False, True])
 @pytest.mark.parametrize("qk_scale", [0.1, 1.0])
 @torch.inference_mode()
 def test_windowed_draft_attention_matches_global_reference_across_long_contexts(
-    policy: str, kv_heads: int, dimension: int, graph: bool, qk_scale: float
+    causal: bool, kv_heads: int, dimension: int, graph: bool, qk_scale: float
 ) -> None:
     from xllm.python.attention.backend import LayerCache
     from xllm.python.attention.npu_paged_attention import NpuPagedAttentionBackend
-    from xllm.python.layers.attention import Attention
 
     device = torch.device("npu:0")
     batch, width, heads, page_size, source_pages = 2, 8, 4, 128, 514
@@ -1204,49 +1203,23 @@ def test_windowed_draft_attention_matches_global_reference_across_long_contexts(
         logical_values = torch.sin((global_positions + row * 47) / 512.0) + head_bias + channel_bias
         value_host.index_copy_(0, table_host[row].to(torch.int64), logical_values.to(torch.bfloat16))
     key, value, query = key_host.to(device), value_host.to(device), query_host.to(device)
-    backend = NpuPagedAttentionBackend(heads, kv_heads, dimension, dimension**-0.5, 2048, False, device, torch.bfloat16)
-    backend.bind_kv_caches([LayerCache(key=key, value=value)])
-    layer = Attention(
+    backend = NpuPagedAttentionBackend(
         heads,
         kv_heads,
         dimension,
         dimension**-0.5,
         2048,
-        0,
-        causal=policy == "dspark_causal",
-        fia_sparse_mode=4 if policy == "dflash2" else 0,
+        False,
+        device,
+        torch.bfloat16,
+        causal=causal,
     )
+    backend.bind_kv_caches([LayerCache(key=key, value=value)])
     slots = []
 
     def forward(metadata: SimpleNamespace) -> torch.Tensor:
         backend.prepare(metadata)
-        return backend._prefill(query, query, query, key, value, metadata, batch * width, layer)
-
-    def original_forward(metadata: SimpleNamespace) -> torch.Tensor:
-        # Match the pre-windowing BNSD path on the same physical KV cache.
-        # The independent CPU oracle below checks both implementations.
-        backend.prepare(metadata)
-        mask = backend._block_attention_mask(metadata.prepared_attention_state, layer)
-        q = query.view(batch, width, heads, dimension).transpose(1, 2).contiguous()
-        output, _ = torch.ops.npu.npu_fused_infer_attention_score(
-            q,
-            key.view(key.shape[0], page_size, -1),
-            value.view(value.shape[0], page_size, -1),
-            atten_mask=mask,
-            block_table=metadata.block_table,
-            actual_seq_lengths=[width] * batch,
-            actual_seq_lengths_kv=[source_pages * page_size] * batch,
-            num_heads=heads,
-            num_key_value_heads=kv_heads,
-            scale=dimension**-0.5,
-            input_layout="BNSD",
-            block_size=page_size,
-            sparse_mode=0,
-            pre_tokens=2147483647,
-            next_tokens=2147483647,
-            softmax_lse_flag=False,
-        )
-        return output.transpose(1, 2).reshape(batch * width, heads * dimension)
+        return backend._prefill(query, query, query, key, value, metadata)
 
     pool = torch.npu.graph_pool_handle() if graph else None
     for _ in range(2):
@@ -1264,23 +1237,17 @@ def test_windowed_draft_attention_matches_global_reference_across_long_contexts(
         metadata.prepared_attention_state = backend.prepare_metadata(metadata, device_kv_lengths=True)
         captured = None
         output = None
-        original_graph = None
-        original_output = None
         if graph:
             forward(metadata)
-            original_forward(metadata)
             torch.npu.synchronize()
             captured = torch.npu.NPUGraph()
             with torch.npu.graph(captured, pool=pool):
                 output = forward(metadata)
-            original_graph = torch.npu.NPUGraph()
-            with torch.npu.graph(original_graph, pool=pool):
-                original_output = original_forward(metadata)
             torch.npu.synchronize()
-        slots.append((metadata, captured, output, original_graph, original_output))
+        slots.append((metadata, captured, output))
 
     for length in (8, 127, 129, 4095, 4097, 16383, 16385, 32767, 32769, 65535, 65537, 137):
-        for slot, (metadata, captured, output, original_graph, original_output) in enumerate(slots):
+        for slot, (metadata, captured, output) in enumerate(slots):
             lengths = [length, max(width, length - 127)]
             # The second Slot has a different logical-to-physical mapping.
             # Replacing table contents must not require another capture.
@@ -1293,22 +1260,11 @@ def test_windowed_draft_attention_matches_global_reference_across_long_contexts(
                 captured.replay()
                 actual = output
             actual_host = actual.float().cpu().view(batch, width, heads, dimension)
-            if original_graph is None:
-                original = original_forward(metadata)
-            else:
-                original_graph.replay()
-                original = original_output
-            original_host = original.float().cpu().view(batch, width, heads, dimension)
-            torch.testing.assert_close(actual_host, original_host, rtol=_OUTPUT_RTOL, atol=_OUTPUT_ATOL)
             for row, kv_length in enumerate(lengths):
-                anchor = kv_length - width
                 for column in range(width):
-                    if policy == "dflash2":
-                        lower = max(0, anchor + column - 2047)
-                        upper = min(kv_length, anchor + column + width)
-                    else:
-                        lower = max(0, anchor - 2048)
-                        upper = anchor + column + 1 if policy == "dspark_causal" else kv_length
+                    query_position = kv_length - width + column
+                    lower = max(0, query_position - 2047)
+                    upper = query_position + 1 if causal else kv_length
                     positions = torch.arange(lower, upper, dtype=torch.int64)
                     physical_pages = table[row, positions // page_size].to(torch.int64)
                     offsets = positions % page_size
@@ -1318,9 +1274,6 @@ def test_windowed_draft_attention_matches_global_reference_across_long_contexts(
                     scores = torch.bmm(keys.transpose(0, 1), q.unsqueeze(-1)).squeeze(-1) * dimension**-0.5
                     expected = torch.einsum("ht,thd->hd", scores.softmax(-1), values)
                     torch.testing.assert_close(actual_host[row, column], expected, rtol=_OUTPUT_RTOL, atol=_OUTPUT_ATOL)
-                    torch.testing.assert_close(
-                        original_host[row, column], expected, rtol=_OUTPUT_RTOL, atol=_OUTPUT_ATOL
-                    )
     torch.npu.synchronize()
 
 
@@ -1366,7 +1319,7 @@ def test_live_device_attention_excludes_rejected_kv_tail(graph: bool) -> None:
     backend.prepare(metadata)
 
     def decode() -> torch.Tensor:
-        return backend._decode(query, key, value, metadata, 2)
+        return backend._decode(query, key, value, metadata)
 
     captured = None
     graph_output = None
@@ -1441,7 +1394,9 @@ def test_refreshed_attention_hidden_matches_reexecuted_first_body(draft_width: i
         + torch.arange(batch, device=device, dtype=torch.int32).repeat_interleave(width) * 128
     )
 
-    def backend_for(count: int, table: list[int], lengths: torch.Tensor) -> NpuPagedAttentionBackend:
+    def backend_for(
+        count: int, table: list[int], lengths: torch.Tensor
+    ) -> tuple[NpuPagedAttentionBackend, SimpleNamespace]:
         backend = NpuPagedAttentionBackend(
             num_heads=heads,
             num_kv_heads=1,
@@ -1466,16 +1421,16 @@ def test_refreshed_attention_hidden_matches_reexecuted_first_body(draft_width: i
         )
         metadata.prepared_attention_state = backend.prepare_metadata(metadata, device_kv_lengths=True)
         backend.prepare(metadata)
-        return backend
+        return backend, metadata
 
     refresh_lengths = torch.arange(prefix + 1, prefix + width + 1, device=device, dtype=torch.int32).repeat(batch)
-    refresh_backend = backend_for(rows, [0] * width + [1] * width, refresh_lengths)
+    refresh_backend, refresh_metadata = backend_for(rows, [0] * width + [1] * width, refresh_lengths)
     first_lengths = torch.ones(2 * batch, device=device, dtype=torch.int32)
-    first_backend = backend_for(2 * batch, [0, 0, 1, 1], first_lengths)
+    first_backend, first_metadata = backend_for(2 * batch, [0, 0, 1, 1], first_lengths)
 
     def refresh() -> torch.Tensor:
         reshape_paged_cache(slots, key_rows, value_rows, key, value)
-        output = refresh_backend._decode(query, key, value, refresh_backend._metadata, rows)
+        output = refresh_backend._decode(query, key, value, refresh_metadata)
         selected.copy_(row_starts + accepted.to(torch.int64) - 1)
         owned.copy_(output.view(rows, hidden_size).index_select(0, selected))
         return output
@@ -1547,7 +1502,7 @@ def test_refreshed_attention_hidden_matches_reexecuted_first_body(draft_width: i
             value,
         )
         repeated = (
-            first_backend._decode(query.index_select(0, gather), key, value, first_backend._metadata, 2 * batch)
+            first_backend._decode(query.index_select(0, gather), key, value, first_metadata)
             .view(batch, 2, hidden_size)[:, 1]
             .contiguous()
         )
@@ -1583,7 +1538,7 @@ def test_non_causal_decode_matches_live_prefix_without_prefill_flags(width: int,
     value = torch.zeros_like(key)
     value[1:].copy_(values.expand(2, page_size, 1, dimension).contiguous().to(device=device, dtype=key.dtype))
     caches = [LayerCache(key, value)]
-    backend = NpuPagedAttentionBackend(heads, 1, dimension, 0.125, 0, False, device, key.dtype)
+    backend = NpuPagedAttentionBackend(heads, 1, dimension, 0.125, 0, False, device, key.dtype, causal=False)
     backend.bind_kv_caches(caches)
     attention = Attention(heads, 1, dimension, 0.125, 0, 0, causal=False)
     query = torch.zeros(2 * width, heads * dimension, device=device, dtype=key.dtype)

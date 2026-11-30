@@ -81,18 +81,13 @@ def test_windowed_dspark_keeps_checkpoint_block_visibility(non_causal: bool | No
     attention = model.model.layers[0].self_attn.attn
     assert attention.causal == (not non_causal)
     assert attention.sliding_window == 2048
-    assert attention.fia_sparse_mode == 0
 
 
-@pytest.mark.parametrize("window", [None, 0, -1])
-def test_dspark_without_window_keeps_non_causal_block_visibility(window: int | None) -> None:
-    model = Qwen3DSparkForCausalLM(_config_dict(sliding_window=window, sliding_window_non_causal=False))
-    assert not model.model.layers[0].self_attn.attn.causal
-
-
-@pytest.mark.parametrize("window", [None, 0, -1, 2048])
-def test_disabled_window_keeps_dspark_full_block_visibility(window: int | None) -> None:
-    model = Qwen3DSparkForCausalLM(_config_dict(sliding_window=window, use_sliding_window=False))
+@pytest.mark.parametrize(("window", "use_window"), [(None, True), (0, True), (-1, True), (2048, False)])
+def test_disabled_window_keeps_dspark_full_block_visibility(window: int | None, use_window: bool) -> None:
+    model = Qwen3DSparkForCausalLM(
+        _config_dict(sliding_window=window, use_sliding_window=use_window, sliding_window_non_causal=False)
+    )
     attention = model.model.layers[0].self_attn.attn
     assert attention.sliding_window == 0
     assert not attention.causal

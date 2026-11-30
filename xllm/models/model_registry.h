@@ -460,4 +460,10 @@ std::unique_ptr<DiTModel> create_dit_model(const DiTModelContext& context);
 
 #define SET_ARG(arg_name, value) [&] { args->arg_name() = value; }()
 
+#define LOAD_SLIDING_WINDOW(default_value)                                   \
+  SET_ARG(sliding_window,                                                    \
+          json.value_or<bool>("use_sliding_window", /*default_value=*/false) \
+              ? json.value_or<int32_t>("sliding_window", default_value)      \
+              : 0)
+
 }  // namespace xllm

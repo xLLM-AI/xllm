@@ -89,7 +89,7 @@ class DeepseekV4AttentionImpl final : public torch::nn::Module {
   int64_t o_groups_ = 0;
   int64_t o_lora_rank_ = 0;
   int64_t n_local_groups_ = 0;
-  int64_t window_size_ = 0;
+  int64_t sliding_window_ = 0;
   int64_t compress_ratio_ = 1;
   int64_t index_n_heads_ = 0;
   int64_t index_head_dim_ = 0;

@@ -86,7 +86,7 @@ KVCacheCreateOptions make_create_options(const torch::Device& device,
       .block_size(kBlockSize)
       .head_dim(model_args.head_dim())
       .index_head_dim(std::max<int64_t>(model_args.index_head_dim(), 1))
-      .window_size(std::max<int64_t>(model_args.window_size(), 1))
+      .window_size(std::max<int64_t>(model_args.sliding_window(), /*b=*/1))
       .compress_ratios(model_args.compress_ratios());
   return create_options;
 }
@@ -727,12 +727,12 @@ TEST_F(MTPHostOffloadTest, Dsv4DraftSkipsUnsupportedCompressedBlockTypes) {
   ModelArgs target_model_args =
       make_model_args("deepseek_v4", /*layer_count=*/3, /*head_dim=*/8);
   target_model_args.index_head_dim(4)
-      .window_size(kBlockSize)
+      .sliding_window(kBlockSize)
       .compress_ratios({1, 4, 128});
   ModelArgs draft_model_args =
       make_model_args("deepseek_v4_mtp", /*layer_count=*/1, /*head_dim=*/8);
   draft_model_args.index_head_dim(4)
-      .window_size(kBlockSize)
+      .sliding_window(kBlockSize)
       .compress_ratios({1});
   const KVCacheShape target_shape = make_dsv4_cache_shape(
       target_model_args, /*c4_count=*/kBlockCount, /*c128_count=*/kBlockCount);

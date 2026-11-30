@@ -153,10 +153,10 @@ torch::Tensor fa3_decode_scheduler_metadata(const torch::Device& device,
                                             int32_t head_dim_vo,
                                             int32_t max_seqlen_q,
                                             int32_t max_seqlen_k,
-                                            int32_t window_size_left,
-                                            int32_t window_size_right,
+                                            int32_t sliding_window,
                                             const torch::Tensor& cu_seqlens_q,
                                             const torch::Tensor& seqused_k) {
+  const int64_t window_left = sliding_window - 1;
   CHECK_GT(batch_size, 0);
   CHECK_GT(num_heads_kv, 0);
   CHECK_EQ(num_heads_q % num_heads_kv, 0);
@@ -168,13 +168,6 @@ torch::Tensor fa3_decode_scheduler_metadata(const torch::Device& device,
       torch::empty({static_cast<int64_t>(batch_size) * 4}, options);
 
   TvmffiStreamGuard stream_guard(device);
-
-  const int64_t b = batch_size;
-  auto num_splits_dynamic = metadata.slice(/*dim=*/0, /*start=*/0, /*end=*/b);
-  auto batch_table = metadata.slice(/*dim=*/0, /*start=*/b, /*end=*/2 * b);
-  auto num_m_blocks = metadata.slice(/*dim=*/0, /*start=*/2 * b, /*end=*/3 * b);
-  auto num_nheads_in_l2 =
-      metadata.slice(/*dim=*/0, /*start=*/3 * b, /*end=*/4 * b);
 
   const int64_t gqa_ratio = num_heads_q / num_heads_kv;
   const std::string uri = fa3_metadata_uri(gqa_ratio);
@@ -197,8 +190,8 @@ torch::Tensor fa3_decode_scheduler_metadata(const torch::Device& device,
         none_tensor(),
         to_ffi_tensor(seqused_k),
         none_tensor(),
-        static_cast<int64_t>(window_size_left),
-        static_cast<int64_t>(window_size_right),
+        window_left,
+        /*window_right=*/int64_t{0},
         none_tensor(),
         to_ffi_tensor(metadata),
         // FA3 decode policy: let Mate choose the split count
@@ -210,6 +203,13 @@ torch::Tensor fa3_decode_scheduler_metadata(const torch::Device& device,
         /*mp_margin=*/static_cast<int64_t>(0));
     return metadata;
   }
+
+  const int64_t b = batch_size;
+  auto num_splits_dynamic = metadata.slice(/*dim=*/0, /*start=*/0, /*end=*/b);
+  auto batch_table = metadata.slice(/*dim=*/0, /*start=*/b, /*end=*/2 * b);
+  auto num_m_blocks = metadata.slice(/*dim=*/0, /*start=*/2 * b, /*end=*/3 * b);
+  auto num_nheads_in_l2 =
+      metadata.slice(/*dim=*/0, /*start=*/3 * b, /*end=*/4 * b);
 
   get_function(uri, uri)(
       static_cast<int64_t>(batch_size),
@@ -225,8 +225,8 @@ torch::Tensor fa3_decode_scheduler_metadata(const torch::Device& device,
       ffi::Optional<ffi::Tensor>(),
       to_ffi_tensor(seqused_k),
       ffi::Optional<ffi::Tensor>(),
-      static_cast<int64_t>(window_size_left),
-      static_cast<int64_t>(window_size_right),
+      window_left,
+      /*window_right=*/int64_t{0},
       ffi::Optional<ffi::Tensor>(),
       to_ffi_tensor(num_splits_dynamic),
       to_ffi_tensor(batch_table),
@@ -251,11 +251,11 @@ void fa3_decode(const torch::Tensor& query,
                 const torch::Tensor& page_table,
                 const torch::Tensor& scheduler_metadata,
                 int64_t max_seqlen_q,
-                int64_t window_left,
-                int64_t window_right,
+                int64_t sliding_window,
                 double sm_scale,
                 torch::Tensor& output,
                 torch::Tensor& output_lse) {
+  const int64_t window_left = sliding_window - 1;
   CHECK(scheduler_metadata.defined())
       << "fa3_decode: scheduler_metadata must be precomputed";
   CHECK(cu_seqlens_q.defined() && cu_seqlens_q.scalar_type() == torch::kInt32);
@@ -303,7 +303,7 @@ void fa3_decode(const torch::Tensor& query,
                                sm_scale,
                                /*is_causal=*/true,
                                window_left,
-                               window_right,
+                               /*window_right=*/int64_t{0},
                                /*attention_chunk=*/static_cast<int64_t>(0),
                                /*softcap=*/0.0,
                                /*mp_margin=*/static_cast<int64_t>(0),
@@ -359,7 +359,7 @@ void fa3_decode(const torch::Tensor& query,
                              sm_scale,
                              /*is_causal=*/true,
                              window_left,
-                             window_right,
+                             /*window_right=*/int64_t{0},
                              /*attention_chunk=*/static_cast<int64_t>(0),
                              /*softcap=*/0.0,
                              /*mp_margin=*/static_cast<int64_t>(0),
@@ -391,8 +391,6 @@ void fa3_prefill(const torch::Tensor& query,
                  const torch::Tensor& cu_seqlens_k,
                  int64_t max_seqlen_q,
                  int64_t max_seqlen_k,
-                 int64_t window_left,
-                 int64_t window_right,
                  double sm_scale,
                  torch::Tensor& output,
                  torch::Tensor& output_lse) {
@@ -426,9 +424,6 @@ void fa3_prefill(const torch::Tensor& query,
   CHECK_GT(key.size(-2), 0);
   CHECK_EQ(query.size(-2) % key.size(-2), 0);
   const int64_t gqa_ratio = query.size(-2) / key.size(-2);
-  CHECK(gqa_ratio == 6 || gqa_ratio == 8)
-      << "fa3_prefill: requires GQA ratio 6 or 8 (nq=" << query.size(-2)
-      << ", nkv=" << key.size(-2) << ")";
   CHECK_EQ(output.sizes(), query.sizes())
       << "fa3_prefill: output shape must match query";
   CHECK_EQ(output_lse.dim(), 2)
@@ -469,8 +464,8 @@ void fa3_prefill(const torch::Tensor& query,
                          none_tensor(),  // v_descale
                          sm_scale,
                          /*is_causal=*/true,
-                         window_left,
-                         window_right,
+                         /*window_left=*/int64_t{-1},
+                         /*window_right=*/int64_t{-1},
                          /*attention_chunk=*/static_cast<int64_t>(0),
                          /*softcap=*/0.0,
                          /*mp_margin=*/static_cast<int64_t>(0),
@@ -493,11 +488,11 @@ torch::Tensor fa3_prefill_scheduler_metadata(
     int32_t head_dim_vo,
     int32_t max_seqlen_q,
     int32_t max_seqlen_k,
-    int32_t window_size_left,
-    int32_t window_size_right,
+    int32_t sliding_window,
     const torch::Tensor& cu_seqlens_q,
     const torch::Tensor& cu_seqlens_k_new,
     const torch::Tensor& seqused_k) {
+  const int64_t window_left = sliding_window - 1;
   CHECK_GT(batch_size, 0);
   CHECK_GT(num_heads_kv, 0);
   CHECK_EQ(num_heads_q % num_heads_kv, 0);
@@ -512,9 +507,6 @@ torch::Tensor fa3_prefill_scheduler_metadata(
   CHECK_GT(max_seqlen_k, 0);
 
   const int64_t gqa_ratio = num_heads_q / num_heads_kv;
-  CHECK(gqa_ratio == 6 || gqa_ratio == 8)
-      << "MUSA FA3 prefill metadata supports GQA ratios 6 and 8, got "
-      << gqa_ratio;
   auto options = torch::TensorOptions().dtype(torch::kInt32).device(device);
   torch::Tensor metadata =
       torch::empty({static_cast<int64_t>(batch_size) * 4}, options);
@@ -537,8 +529,8 @@ torch::Tensor fa3_prefill_scheduler_metadata(
                            to_ffi_tensor(cu_seqlens_k_new),
                            to_ffi_tensor(seqused_k),
                            none_tensor(),
-                           static_cast<int64_t>(window_size_left),
-                           static_cast<int64_t>(window_size_right),
+                           window_left,
+                           /*window_right=*/int64_t{0},
                            none_tensor(),
                            to_ffi_tensor(metadata),
                            /*num_splits=*/static_cast<int64_t>(1),
@@ -567,8 +559,8 @@ torch::Tensor fa3_prefill_scheduler_metadata(
                          to_ffi_tensor(cu_seqlens_k_new),
                          to_ffi_tensor(seqused_k),
                          none_tensor(),
-                         static_cast<int64_t>(window_size_left),
-                         static_cast<int64_t>(window_size_right),
+                         window_left,
+                         /*window_right=*/int64_t{0},
                          none_tensor(),
                          to_ffi_tensor(num_splits_dynamic),
                          to_ffi_tensor(batch_table),
@@ -590,8 +582,7 @@ void fa3_prefill_paged(const torch::Tensor& query,
                        const torch::Tensor& page_table,
                        const torch::Tensor& scheduler_metadata,
                        int64_t max_seqlen_q,
-                       int64_t window_left,
-                       int64_t window_right,
+                       int64_t sliding_window,
                        double sm_scale,
                        torch::Tensor& output,
                        torch::Tensor& output_lse) {
@@ -629,11 +620,8 @@ void fa3_prefill_paged(const torch::Tensor& query,
   CHECK_EQ(scheduler_metadata.scalar_type(), torch::kInt32);
   CHECK_EQ(query.size(-1), 256);
   CHECK_EQ(k_cache.size(-1), 256);
-  CHECK_EQ(v_cache.size(-1), 256);
   CHECK_EQ(query.size(-2) % k_cache.size(-2), 0);
   const int64_t gqa_ratio = query.size(-2) / k_cache.size(-2);
-  CHECK(gqa_ratio == 6 || gqa_ratio == 8)
-      << "fa3_prefill_paged: requires GQA ratio 6 or 8, got " << gqa_ratio;
   CHECK_EQ(page_table.size(0), seqused_k.numel());
   CHECK_EQ(scheduler_metadata.numel(), seqused_k.numel() * 4);
   CHECK_GT(max_seqlen_q, 0);
@@ -670,8 +658,8 @@ void fa3_prefill_paged(const torch::Tensor& query,
       none_tensor(),  // v_descale
       sm_scale,
       /*is_causal=*/true,
-      window_left,
-      window_right,
+      /*window_left=*/sliding_window - 1,
+      /*window_right=*/int64_t{0},
       /*attention_chunk=*/static_cast<int64_t>(0),
       /*softcap=*/0.0,
       /*mp_margin=*/static_cast<int64_t>(0),
@@ -695,53 +683,40 @@ void batch_decode(const std::string& uri,
                   ffi::Array<int64_t> plan_info,
                   torch::Tensor float_workspace_buffer,
                   torch::Tensor int_workspace_buffer,
-                  torch::Tensor page_locked_int_workspace_buffer,
                   torch::Tensor query,
                   torch::Tensor k_cache,
                   torch::Tensor v_cache,
                   torch::Tensor paged_kv_indptr,
                   torch::Tensor paged_kv_indices,
                   torch::Tensor paged_kv_last_page_len,
-                  int64_t window_left,
+                  int64_t sliding_window,
                   double sm_scale,
                   torch::Tensor output,
-                  std::optional<torch::Tensor>& output_lse,
-                  bool use_tensor_core,
-                  std::optional<torch::Tensor> qo_indptr,
-                  const torch::Tensor& paged_kv_indptr_host,
-                  const torch::Tensor& paged_kv_indices_host,
-                  const torch::Tensor& paged_kv_last_page_len_host) {
-  (void)use_tensor_core;
-  {
-    VLOG(kGraphExecutorLogVerboseLevel) << "plan_info: " << plan_info;
+                  std::optional<torch::Tensor>& output_lse) {
+  VLOG(kGraphExecutorLogVerboseLevel) << "plan_info: " << plan_info;
 
-    (void)paged_kv_indptr_host;
-    (void)paged_kv_indices_host;
-    (void)paged_kv_last_page_len_host;
-
-    TvmffiStreamGuard stream_guard(query.device());
-    get_function(uri, "run")(
-        to_ffi_tensor(float_workspace_buffer),
-        to_ffi_tensor(int_workspace_buffer),
-        plan_info,
-        to_ffi_tensor(query),
-        to_ffi_tensor(k_cache),
-        to_ffi_tensor(v_cache),
-        to_ffi_tensor(paged_kv_indptr),
-        to_ffi_tensor(paged_kv_indices),
-        to_ffi_tensor(paged_kv_last_page_len),
-        to_ffi_tensor(output),
-        output_lse.has_value() ? to_ffi_tensor(output_lse.value())
-                               : ffi::Optional<ffi::Tensor>(),
-        /*kv_layout_code=*/0,
-        window_left,
-        support_pdl(),
-        /*maybe_alibi_slopes=*/ffi::Optional<ffi::Tensor>(),
-        /*logits_soft_cap=*/0.0,
-        sm_scale,
-        /*rope_rcp_scale=*/1.0,
-        /*rope_rcp_theta=*/1.0 / 10000.0);
-  }
+  TvmffiStreamGuard stream_guard(query.device());
+  get_function(uri, /*func_name=*/"run")(
+      to_ffi_tensor(float_workspace_buffer),
+      to_ffi_tensor(int_workspace_buffer),
+      plan_info,
+      to_ffi_tensor(query),
+      to_ffi_tensor(k_cache),
+      to_ffi_tensor(v_cache),
+      to_ffi_tensor(paged_kv_indptr),
+      to_ffi_tensor(paged_kv_indices),
+      to_ffi_tensor(paged_kv_last_page_len),
+      to_ffi_tensor(output),
+      output_lse.has_value() ? to_ffi_tensor(output_lse.value())
+                             : ffi::Optional<ffi::Tensor>(),
+      /*kv_layout_code=*/0,
+      sliding_window - 1,
+      support_pdl(),
+      /*maybe_alibi_slopes=*/ffi::Optional<ffi::Tensor>(),
+      /*logits_soft_cap=*/0.0,
+      sm_scale,
+      /*rope_rcp_scale=*/1.0,
+      /*rope_rcp_theta=*/1.0 / 10000.0);
 }
 
 }  // namespace xllm::kernel::musa

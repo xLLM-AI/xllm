@@ -60,7 +60,7 @@ std::pair<torch::Tensor, torch::Tensor> packed_local_attention(
                       /*head_size=*/576,
                       /*num_kv_heads=*/1,
                       /*v_head_dim=*/512,
-                      /*sliding_window=*/-1,
+                      /*sliding_window=*/0,
                       /*scale=*/0.0625f,
                       /*use_fused_mla_qkv=*/true,
                       /*enable_lighting_indexer=*/true,

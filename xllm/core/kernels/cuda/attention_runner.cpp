@@ -26,40 +26,29 @@ namespace xllm {
 namespace kernel {
 namespace cuda {
 
-void AttentionRunner::run_capture(
-    const std::string& uri,
-    ffi::Array<int64_t> plan_info,
-    torch::Tensor float_workspace_buffer,
-    torch::Tensor int_workspace_buffer,
-    torch::Tensor page_locked_int_workspace_buffer,
-    torch::Tensor query,
-    torch::Tensor key,
-    torch::Tensor value,
-    torch::Tensor q_cu_seq_lens,
-    torch::Tensor kv_cu_seq_lens,
-    int64_t window_left,
-    double sm_scale,
-    torch::Tensor output,
-    std::optional<torch::Tensor>& output_lse,
-    uint32_t padded_num_tokens) {
+void AttentionRunner::run_capture(const std::string& uri,
+                                  torch::Tensor float_workspace_buffer,
+                                  torch::Tensor int_workspace_buffer,
+                                  torch::Tensor query,
+                                  torch::Tensor key,
+                                  torch::Tensor value,
+                                  int64_t sliding_window,
+                                  double sm_scale,
+                                  torch::Tensor output) {
   // Temporarily end graph capture
   ::xllm::runtime::cuda::GlobalCaptureInstance::get_instance()
       .temporarily_end_graph();
 
-  // Save uri for replay
   uri_ = uri;
 
-  // Save all necessary tensors and parameters
   float_workspace_buffer_ = float_workspace_buffer;
   int_workspace_buffer_ = int_workspace_buffer;
-  page_locked_int_workspace_buffer_ = page_locked_int_workspace_buffer;
   query_ = query;
   key_ = key;
   value_ = value;
   output_ = output;
-  window_size_left_ = window_left;
+  sliding_window_ = sliding_window;
   scale_ = sm_scale;
-  padded_num_tokens_ = padded_num_tokens;
 
   // During piecewise graph capture, we don't execute attention here.
   // The attention will be executed in the replay phase together with the
@@ -81,20 +70,18 @@ void AttentionRunner::run_replay(const AttentionReplayParams& params) {
   torch::Tensor output_slice =
       output_.slice(/*dim=*/0, /*start=*/0, /*end=*/params.actual_num_tokens);
 
-  // Execute attention with sliced tensors
   // TODO: support output_lse for replay
   std::optional<torch::Tensor> output_lse = std::nullopt;
   batch_prefill(uri_,  // Use captured uri
                 params.plan_info,
                 float_workspace_buffer_,
                 int_workspace_buffer_,
-                page_locked_int_workspace_buffer_,
                 query_slice,
                 key_slice,
                 value_slice,
                 params.q_cu_seq_lens,
                 params.kv_cu_seq_lens,
-                window_size_left_,
+                sliding_window_,
                 scale_,
                 output_slice,
                 output_lse);
@@ -105,17 +92,15 @@ void batch_prefill_with_optional_piecewise_capture(
     ffi::Array<int64_t> plan_info,
     torch::Tensor float_workspace_buffer,
     torch::Tensor int_workspace_buffer,
-    torch::Tensor page_locked_int_workspace_buffer,
     torch::Tensor query,
     torch::Tensor key,
     torch::Tensor value,
     torch::Tensor q_cu_seq_lens,
     torch::Tensor kv_cu_seq_lens,
-    int64_t window_left,
+    int64_t sliding_window,
     double sm_scale,
     torch::Tensor output,
     std::optional<torch::Tensor>& output_lse) {
-  // This function is only called for prefill, so is_prefill is always true
   if (::xllm::ExecutionConfig::get_instance().enable_graph() &&
       ::xllm::ExecutionConfig::get_instance()
           .enable_prefill_piecewise_graph() &&
@@ -124,25 +109,15 @@ void batch_prefill_with_optional_piecewise_capture(
     // Create temporary runner
     AttentionRunner runner;
 
-    // Get padded_num_tokens from query tensor shape (query is already padded)
-    uint32_t padded_num_tokens = static_cast<uint32_t>(query.size(0));
-
-    // Run capture
     runner.run_capture(uri,
-                       plan_info,
                        float_workspace_buffer,
                        int_workspace_buffer,
-                       page_locked_int_workspace_buffer,
                        query,
                        key,
                        value,
-                       q_cu_seq_lens,
-                       kv_cu_seq_lens,
-                       window_left,
+                       sliding_window,
                        sm_scale,
-                       output,
-                       output_lse,
-                       padded_num_tokens);
+                       output);
 
     // Register to GlobalCaptureInstance
     ::xllm::runtime::cuda::GlobalCaptureInstance::get_instance()
@@ -154,13 +129,12 @@ void batch_prefill_with_optional_piecewise_capture(
                 plan_info,
                 float_workspace_buffer,
                 int_workspace_buffer,
-                page_locked_int_workspace_buffer,
                 query,
                 key,
                 value,
                 q_cu_seq_lens,
                 kv_cu_seq_lens,
-                window_left,
+                sliding_window,
                 sm_scale,
                 output,
                 output_lse);

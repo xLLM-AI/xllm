@@ -319,7 +319,7 @@ class DeepseekV4Config:
     o_groups: int = 8
     compress_ratios: list[int] = field(default_factory=list)
     compress_rope_theta: float = 160000.0
-    window_size: int = 128
+    sliding_window: int = 128
     n_activated_experts: int = 6
     n_hash_layers: int = 3
     hc_mult: int = 4
@@ -354,6 +354,10 @@ class DeepseekV4Config:
     dp_rank: int = 0
     layers_to_capture: tuple[int, ...] = ()
     capture_pre_hc_head: bool = False
+
+    def __post_init__(self) -> None:
+        if self.sliding_window <= 0:
+            raise ValueError("DeepSeek V4 requires a positive sliding_window")
 
     @classmethod
     def from_dict(cls: type[_ConfigT], d: dict[str, Any]) -> _ConfigT:
@@ -410,9 +414,7 @@ class DeepseekV4Config:
             o_groups=int(_pick(d, "o_groups", default=8)),
             compress_ratios=compress_ratios,
             compress_rope_theta=float(_pick(d, "compress_rope_theta", default=160000.0)),
-            window_size=(
-                int(v) if (v := _pick(d, "window_size", "sliding_window", default=128)) not in (None, -1, 0) else 128
-            ),
+            sliding_window=max(int(_pick(d, "window_size", "sliding_window", default=0) or 0), 0) or cls.sliding_window,
             n_activated_experts=int(_pick(d, "n_activated_experts", "num_experts_per_tok", default=6)),
             # PyCausalLM reflects the native ModelArgs field as n_hash_layers;
             # direct Hugging Face config dictionaries use num_hash_layers.
@@ -673,7 +675,7 @@ class DeepseekV4Attention(Attention):
             num_kv_heads=1,
             head_dim=head_dim,
             scale=scale,
-            sliding_window=cfg.window_size,
+            sliding_window=cfg.sliding_window,
             layer_id=layer_id,
         )
         self.cfg = cfg
@@ -1715,24 +1717,23 @@ def _build_rotary_tables(
 
 
 class _DeepseekV4ForwardSetup:
-    def _prepare_dsa_forward(self, backend: Any, metadata: Any, positions: torch.Tensor, model_name: str) -> None:
+    rotary: DeepseekV4RotaryEmbedding
+    compress_rotary_c4: DeepseekV4RotaryEmbedding
+    compress_rotary_c128: DeepseekV4RotaryEmbedding
+
+    def _prepare_dsa_forward(self, backend: Any, metadata: Any, positions: torch.Tensor) -> None:
         graph_mode = bool(getattr(metadata, "dsa_graph_mode", False))
         if graph_mode and getattr(metadata, "dsa_metadata", None) is not None:
             return
-        if backend is None or not hasattr(backend, "attach_rope_tables"):
-            raise RuntimeError(f"{model_name} requires a CSA backend with attach_rope_tables")
-        backend.reset_forward(metadata)
-        metadata.dsa_graph_mode = graph_mode
-        backend.attach_rope_tables(
-            positions,
-            self.rotary.cos_sin_cache,
-            csa_cos_sin=self.compress_rotary_c4.cos_sin_cache,
-            hca_cos_sin=self.compress_rotary_c128.cos_sin_cache,
-            metadata=metadata,
-        )
         prepare_dsa = getattr(backend, "prepare_dsa_metadata_for_forward", None)
         if prepare_dsa is None:
-            raise RuntimeError(f"{model_name} requires prepare_dsa_metadata_for_forward")
+            raise RuntimeError(f"{type(self).__name__} requires a CSA backend")
+        backend.reset_forward(metadata)
+        metadata.dsa_graph_mode = graph_mode
+        metadata.dsa_positions = positions
+        metadata.dsa_cos_sin = self.rotary.cos_sin_cache
+        metadata.dsa_c4_cos_sin = self.compress_rotary_c4.cos_sin_cache
+        metadata.dsa_c128_cos_sin = self.compress_rotary_c128.cos_sin_cache
         prepare_dsa(metadata)
 
     def _build_cp_context(self, backend: Any, metadata: Any, positions: torch.Tensor) -> DeepseekV4CpContext | None:
@@ -1819,7 +1820,7 @@ class DeepseekV4Model(_DeepseekV4ForwardSetup, nn.Module):
         context = get_forward_context()
         backend = context.attention_backend
         metadata = context.metadata
-        self._prepare_dsa_forward(backend, metadata, positions, "DeepSeek-V4")
+        self._prepare_dsa_forward(backend, metadata, positions)
         cp_ctx = self._build_cp_context(backend, metadata, positions)
         # Expand hidden into hc_mult parallel residual streams for the
         # HyperConnection decoder layers (C++ flat_hc does this reshape).

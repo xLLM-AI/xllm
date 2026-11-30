@@ -107,7 +107,7 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
         << "[DeepseekV4Mtp] n_heads must be divisible by local tp "
            "size. n_heads="
         << num_heads << ", local_tp_size=" << dp_local_tp_size_;
-    window_size_ = model_args_.window_size();
+    sliding_window_ = model_args_.sliding_window();
 
     const int64_t rope_head_dim = model_args_.rope_head_dim();
     const int64_t max_pos = model_args_.max_position_embeddings();
@@ -429,12 +429,12 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
     // TODO: Remove this hardcoded DSV4 group_infos once the draft can
     // share editable model args with the target through a standard path.
     constexpr int32_t kBaseBlockSize = 128;
-    const int32_t window_size = static_cast<int32_t>(window_size_);
+    const int32_t sliding_window = static_cast<int32_t>(sliding_window_);
     if (group_infos_.size() >= 3) {
       return;
     }
 
-    group_infos_ = {{DSACacheType::SLIDING_WINDOW, 1, window_size},
+    group_infos_ = {{DSACacheType::SLIDING_WINDOW, 1, sliding_window},
                     {DSACacheType::TOKEN, 4, kBaseBlockSize},
                     {DSACacheType::TOKEN, 128, kBaseBlockSize}};
     caches_info_.assign(static_cast<size_t>(model_args_.n_layers()), {});
@@ -447,21 +447,21 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
         caches_info_[static_cast<size_t>(layer_id)] = {
             {1, DSACacheType::TOKEN, 4, kBaseBlockSize},
             {1, DSACacheType::TOKEN, 4, kBaseBlockSize},
-            {0, DSACacheType::SLIDING_WINDOW, 1, window_size},
-            {0, DSACacheType::SLIDING_WINDOW, 1, window_size},
-            {0, DSACacheType::SLIDING_WINDOW, 1, window_size},
-            {0, DSACacheType::SLIDING_WINDOW, 1, window_size},
-            {0, DSACacheType::SLIDING_WINDOW, 1, window_size},
+            {0, DSACacheType::SLIDING_WINDOW, 1, sliding_window},
+            {0, DSACacheType::SLIDING_WINDOW, 1, sliding_window},
+            {0, DSACacheType::SLIDING_WINDOW, 1, sliding_window},
+            {0, DSACacheType::SLIDING_WINDOW, 1, sliding_window},
+            {0, DSACacheType::SLIDING_WINDOW, 1, sliding_window},
             {1, DSACacheType::TOKEN, 4, kBaseBlockSize}};
       } else if (cr == 128) {
         caches_info_[static_cast<size_t>(layer_id)] = {
             {2, DSACacheType::TOKEN, 128, kBaseBlockSize},
-            {0, DSACacheType::SLIDING_WINDOW, 1, window_size},
-            {0, DSACacheType::SLIDING_WINDOW, 1, window_size},
-            {0, DSACacheType::SLIDING_WINDOW, 1, window_size}};
+            {0, DSACacheType::SLIDING_WINDOW, 1, sliding_window},
+            {0, DSACacheType::SLIDING_WINDOW, 1, sliding_window},
+            {0, DSACacheType::SLIDING_WINDOW, 1, sliding_window}};
       } else {
         caches_info_[static_cast<size_t>(layer_id)] = {
-            {0, DSACacheType::SLIDING_WINDOW, 1, window_size}};
+            {0, DSACacheType::SLIDING_WINDOW, 1, sliding_window}};
       }
     }
   }
@@ -742,7 +742,7 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
   // Prefill CP geometry. cp_size_ == 1 means CP is off everywhere below.
   int64_t cp_size_ = 1;
   ProcessGroup* cp_group_ = nullptr;
-  int64_t window_size_ = 128;
+  int64_t sliding_window_ = 128;
 
   ModelArgs model_args_;
   torch::Device device_{torch::kCPU};

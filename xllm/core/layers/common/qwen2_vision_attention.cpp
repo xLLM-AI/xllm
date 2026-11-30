@@ -291,8 +291,7 @@ torch::Tensor Qwen2VisionAttentionImpl::forward(
                                    max_seqlen,
                                    scale_,
                                    /*is_causal=*/false,
-                                   /*window_size_left=*/-1,
-                                   /*window_size_right=*/-1,
+                                   /*sliding_window=*/0,
                                    /*compute_dtype=*/"half",
                                    /*return_lse=*/false);
 #elif defined(USE_CUDA) || defined(USE_DCU)

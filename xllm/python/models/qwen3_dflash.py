@@ -63,9 +63,6 @@ class DFlashQwen3Config(Qwen3Config):
                 "beta_slow": d["rope_scaling_beta_slow"],
                 "attention_factor": d["rope_scaling_attn_factor"],
             }
-        if normalized_config.get("sliding_window") is None or d.get("use_sliding_window") is False:
-            normalized_config["sliding_window"] = 0
-
         base = Qwen3Config.from_dict(normalized_config)
         draft_vocab_size = int(d.get("draft_vocab_size", base.vocab_size))
         return cls(
@@ -160,11 +157,6 @@ class DFlashQwen3Model(Qwen3Model):
         self.cfg = cfg
         self.dtype = dtype
         self.device = device
-        for layer in self.layers:
-            # Standard block drafts use an explicit mask. Specialized draft
-            # layers retain their own FIA policy, such as DFlash2's band mode.
-            if layer.self_attn.attn.fia_sparse_mode is None:
-                layer.self_attn.attn.fia_sparse_mode = 0
         self.fc = DFlashContextProjection(
             cfg.hidden_size,
             cfg.tp_size,

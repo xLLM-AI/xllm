@@ -80,6 +80,9 @@ class Qwen3Config:
     mrope_section: Sequence[int] = ()
     rope_scaling: dict[str, Any] = field(default_factory=dict)
 
+    def __post_init__(self) -> None:
+        self.sliding_window = max(self.sliding_window, 0)
+
     @classmethod
     def from_dict(cls, d: dict) -> Qwen3Config:
         def pick(*keys: str, default: Any = None) -> Any:
@@ -109,7 +112,7 @@ class Qwen3Config:
             max_position_embeddings=int(pick("max_position_embeddings", default=40960)),
             vocab_size=int(pick("vocab_size", default=151936)),
             tie_word_embeddings=bool(pick("tie_word_embeddings", default=True)),
-            sliding_window=int(pick("sliding_window", default=0)),
+            sliding_window=0 if d.get("use_sliding_window") is False else int(pick("sliding_window", default=0)),
             attention_bias=bool(pick("attention_bias", default=False)),
             tp_size=int(pick("tp_size", default=1)),
             tp_rank=int(pick("tp_rank", default=0)),

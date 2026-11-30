@@ -50,7 +50,6 @@ MiniMaxM2AttentionImpl::MiniMaxM2AttentionImpl(const ModelContext& context) {
   CHECK_EQ(num_heads_ % num_kv_heads_, 0)
       << "MiniMax local attention heads must be divisible by local kv heads";
   scaling_ = std::sqrt(1.0f / head_dim_);
-  sliding_window_ = args.sliding_window();
 
   qkv_proj_ = register_module("qkv_proj",
                               layer::QKVParallelLinear(args.hidden_size(),
@@ -102,12 +101,9 @@ MiniMaxM2AttentionImpl::MiniMaxM2AttentionImpl(const ModelContext& context) {
                                                inv_freq,
                                                /*interleaved=*/false,
                                                options));
-  attn_ = register_module("attn",
-                          layer::Attention(num_heads_,
-                                           head_dim_,
-                                           scaling_,
-                                           num_kv_heads_,
-                                           args.sliding_window()));
+  attn_ = register_module(
+      /*name=*/"attn",
+      layer::Attention(num_heads_, head_dim_, scaling_, num_kv_heads_));
 }
 
 torch::Tensor MiniMaxM2AttentionImpl::forward(

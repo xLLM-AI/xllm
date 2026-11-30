@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -43,6 +43,9 @@ from xllm.python.models.deepseek_v41 import (
     fp4_act_qdq_e4m3_scale,
     fp4_act_qdq_e8m0,
 )
+
+if TYPE_CHECKING:
+    from xllm.python.attention.backend import AttentionMetadata
 
 # Softmax-scale exponent base of the sparse kernel's running-max floor.
 _NEG_INF_FLOOR = -1e30
@@ -204,7 +207,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
     def __init__(
         self,
         compress_ratios: list[int],
-        window_size: int,
+        sliding_window: int,
         n_layers: int,
         num_heads: int,
         attn_head_dim: int,
@@ -226,7 +229,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         self.caches_info, self.group_infos = build_deepseek_v41_cache_config(
             compress_ratios,
             kv_source_layer_ids,
-            window_size,
+            sliding_window,
             n_layers,
         )
         self._builder = DsaMetadataBuilder(
@@ -235,7 +238,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             read_table_layout=READ_TABLE_LAYOUT_RING,
             preserve_query_padding=True,
         )
-        self.window_size = window_size
+        self.sliding_window = sliding_window
         self.index_topk = index_topk
         self.index_n_heads = index_n_heads
         self.index_head_dim = index_head_dim
@@ -292,7 +295,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         self._metadata: Any | None = None
         self._v41_shared: CSA2SharedRuntime | None = None
 
-    def reset_forward(self, metadata: Any | None = None) -> None:
+    def reset_forward(self, metadata: AttentionMetadata) -> None:
         super().reset_forward(metadata)
         self._v41_shared = None
 
@@ -311,21 +314,8 @@ class Csa2AttentionBackend(DsaAttentionBackend):
                     slots.fill_(-1)
         return dsa
 
-    def _build_precomputed_metadata(
-        self,
-        compressed_metadata: DsaMetadata,
-        metadata: Any = None,
-        cu_seqlens_ori_kv_override: torch.Tensor | None = None,
-        max_query_len_override: int | None = None,
-        max_seq_len_override: int | None = None,
-    ) -> None:
-        del (
-            compressed_metadata,
-            metadata,
-            cu_seqlens_ori_kv_override,
-            max_query_len_override,
-            max_seq_len_override,
-        )
+    def _build_precomputed_metadata(self, compressed_metadata: DsaMetadata, metadata: AttentionMetadata) -> None:
+        pass
 
     def _resolve_cache_mapping(self, layer_id: int, compress_ratio: int) -> _CompressedAttentionCacheMapping:
         mapping = _CompressedAttentionCacheMapping()
@@ -610,7 +600,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             # [window_kv ; compress_kv] tensor. The window is a fixed-capacity
             # [ring candidates ; chunk] block, so the compressed region starts
             # at a constant column and no ctx-length term remains.
-            offset = self.window_size + q_len
+            offset = self.sliding_window + q_len
             row_tiles: list[torch.Tensor] = []
             pool_tiles: list[torch.Tensor] = []
             for tile_start in range(0, q_len, _INDEXER_QUERY_TILE):
@@ -675,7 +665,6 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         mode = layer.mode
         layer_id = layer.layer_id
         ratio = mode.compress_ratio
-        win = self.window_size
         head_dim = q.size(-1)
         # An absent sink must add zero to the normalizer, not exp(0).
         sinks = layer.attn_sink.to(torch.float32) if getattr(layer, "attn_sink_loaded", False) else None
@@ -683,7 +672,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         mapping = self._resolve_cache_mapping(layer_id, ratio)
         swa_flat = layer_cache.swa.view(-1, head_dim) if layer_cache.swa is not None else None
         swa_bt = _get_layer_cache_tensor(dsa.block_tables, layer_id, mapping.ori_cache_idx)
-        swa_bs = layer_cache.swa.size(1) if layer_cache.swa is not None else win
+        swa_bs = layer_cache.swa.size(1) if layer_cache.swa is not None else self.sliding_window
 
         capacity = 0
         if q_lens and ratio > 0 and topk is not None and shared.key_cache is not None:
@@ -697,11 +686,11 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             prev_ctx = ctx_len - q_len
             q_seq = q[token_offset : token_offset + q_len]
             kv_seq = kv[token_offset : token_offset + q_len]
-            ring_pos = (prev_ctx - win) + torch.arange(win, device=q.device)
+            ring_pos = (prev_ctx - self.sliding_window) + torch.arange(self.sliding_window, device=q.device)
             if swa_flat is not None and swa_bt is not None:
                 ring_rows = self._gather_swa_positions(swa_flat, swa_bt, seq, ring_pos.clamp_min(0), swa_bs)
             else:
-                ring_rows = q.new_zeros((win, kv_seq.size(-1)))
+                ring_rows = q.new_zeros((self.sliding_window, kv_seq.size(-1)))
             # Unwritten rows can contain NaN/Inf. Score masking alone still
             # lets zero probabilities multiply those values in the reduction.
             # The gather owns this storage; masking does not change the cache.
@@ -711,7 +700,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             positions_seq = prev_ctx + torch.arange(q_len, device=q.device)
             col_pos = torch.cat((ring_pos, positions_seq), dim=0)
             cols = torch.arange(n_w, device=q.device)
-            window_idxs = _window_visible_idxs(positions_seq, col_pos, cols, win)
+            window_idxs = _window_visible_idxs(positions_seq, col_pos, cols, self.sliding_window)
 
             compress_kv = None
             if capacity > 0:
@@ -815,7 +804,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
     ) -> torch.Tensor:
         block_table = _get_layer_cache_tensor(dsa.block_tables, layer_id, swa_cache_idx)
         swa = self._kv_caches[layer_id].swa
-        block_size = swa.size(1) if swa is not None else self.window_size
+        block_size = swa.size(1) if swa is not None else self.sliding_window
         if block_table is None:
             return positions % block_size
         return _cache_slots(block_table, seq, positions, block_size)

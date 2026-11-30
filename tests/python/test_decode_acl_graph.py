@@ -24,9 +24,10 @@ import pytest
 import torch
 import torch.nn as nn
 
-from xllm.python.attention.backend import LayerCache, detect_shared_kv_cache_layout
+from xllm.python.attention.backend import AttentionBackend, LayerCache, detect_shared_kv_cache_layout
 from xllm.python.attention.csa_attention import DsaAttentionBackend
 from xllm.python.attention.dsa_metadata import DsaMetadataBuilder, build_cache_specs
+from xllm.python.attention.npu_paged_attention import NpuPagedAttentionBackend
 from xllm.python.attention.paged_kv_metadata import build_row_aligned_paged_kv_metadata
 from xllm.python.model_executor.runners.acl_graph import AclGraphEntry, AclGraphRunner, StaticGraphAttentionMetadata
 from xllm.python.model_executor.runners.decode_acl_graph import (
@@ -646,14 +647,12 @@ def test_dspark_graph_capacity_does_not_use_model_maximum() -> None:
     assert entry.static_metadata.kv_seq_lens_host_values == [4096]
 
 
-@pytest.mark.parametrize("sparse_mode", [0, 4], ids=["dspark", "dflash2"])
-def test_windowed_block_draft_reuses_one_source_capacity_across_contexts(sparse_mode: int) -> None:
-    from xllm.python.layers.attention import Attention
-
-    model = nn.ModuleList([Attention(4, 1, 64, 0.125, 2048, 0, fia_sparse_mode=sparse_mode)])
-    backend = _FakeNonCausalAttentionBackend()
-    backend.logical_page_size = 128
-    runner = DecodeAclGraphRunner(model, backend, torch.device("cpu"), max_batch=2, max_model_len=65537)
+def test_windowed_block_draft_reuses_one_source_capacity_across_contexts() -> None:
+    backend = Mock(spec=NpuPagedAttentionBackend, logical_page_size=128, is_mla=False, sliding_window=2048)
+    backend.prepare_metadata.side_effect = _FakeNonCausalAttentionBackend.prepare_metadata
+    runner = DecodeAclGraphRunner(
+        nn.Identity(), cast("AttentionBackend", backend), torch.device("cpu"), max_batch=2, max_model_len=65537
+    )
     tokens = torch.arange(2, dtype=torch.int32)
 
     def prepare_entry(

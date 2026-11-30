@@ -106,7 +106,7 @@ class DsaAttentionBackend(AttentionBackend):
     def __init__(
         self,
         compress_ratios: list[int],
-        window_size: int,
+        sliding_window: int,
         n_layers: int,
         num_heads: int,
         attn_head_dim: int,
@@ -118,9 +118,9 @@ class DsaAttentionBackend(AttentionBackend):
         dtype: torch.dtype,
         num_speculative_tokens: int = 0,
     ) -> None:
-        self.caches_info, self.group_infos = build_cache_specs(compress_ratios, window_size, n_layers)
+        self.caches_info, self.group_infos = build_cache_specs(compress_ratios, sliding_window, n_layers)
         self._builder = DsaMetadataBuilder(self.caches_info, self.group_infos)
-        self.window_size = window_size
+        self.sliding_window = sliding_window
         self.index_topk = index_topk
         self.index_n_heads = index_n_heads
         self.index_head_dim = index_head_dim
@@ -178,18 +178,18 @@ class DsaAttentionBackend(AttentionBackend):
 
     def prepare_graph_replay(self, metadata: AttentionMetadata) -> None:
         self.prepare(metadata, graph_mode=True)
-        self.refresh_dsa_metadata_for_graph_replay(metadata)
+        persistent = cast("DsaMetadata | None", metadata.dsa_metadata)
+        if persistent is None:
+            raise RuntimeError("ACL graph DSA metadata must be captured before replay")
+        self._copy_graph_dsa_metadata(persistent, self._build_dsa_metadata_for_forward(metadata))
 
-    def reset_forward(self, metadata: AttentionMetadata | None = None) -> None:
+    def reset_forward(self, metadata: AttentionMetadata) -> None:
         """Drop request-owned DSA state before attaching the next request.
 
         The model calls this immediately before attaching its current RoPE
         tables.  Keeping reset separate from :meth:`prepare` preserves the
         required attach-then-build ordering for compressed positions.
         """
-        metadata = self._metadata if metadata is None else metadata
-        if metadata is None:
-            return
         metadata.dsa_metadata = None
         metadata.dsa_positions = None
         metadata.dsa_cos_sin = None
@@ -207,15 +207,8 @@ class DsaAttentionBackend(AttentionBackend):
             if hasattr(self, name):
                 delattr(self, name)
 
-    def prepare_dsa_metadata_for_forward(
-        self,
-        metadata: AttentionMetadata | None = None,
-    ) -> None:
-        """Build compressed-attention metadata in the current model forward."""
-        metadata = self._metadata if metadata is None else metadata
-        assert metadata is not None
-        compressed_metadata = self._build_dsa_metadata_for_forward(metadata)
-        metadata.dsa_metadata = compressed_metadata
+    def prepare_dsa_metadata_for_forward(self, metadata: AttentionMetadata) -> None:
+        metadata.dsa_metadata = self._build_dsa_metadata_for_forward(metadata)
 
     def _build_dsa_metadata_for_forward(
         self,
@@ -259,7 +252,7 @@ class DsaAttentionBackend(AttentionBackend):
                 int(positions.numel()),
                 1,
             )
-            dummy_kv_len = max(self.index_topk, self.window_size, 1)
+            dummy_kv_len = max(self.index_topk, self.sliding_window, 1)
             kv_seq_lens = [dummy_kv_len] * row_count
             q_seq_lens = [1] * row_count
             host_device = kv_seq_lens_host.device if kv_seq_lens_host is not None else torch.device("cpu")
@@ -346,18 +339,6 @@ class DsaAttentionBackend(AttentionBackend):
                 )
             )
         return normalized
-
-    def refresh_dsa_metadata_for_graph_replay(
-        self,
-        metadata: AttentionMetadata | None = None,
-    ) -> None:
-        """Refresh dynamic DSA values while preserving graph-captured storage."""
-        metadata = self._metadata if metadata is None else metadata
-        if metadata is None or metadata.dsa_metadata is None:
-            raise RuntimeError("ACL graph DSA metadata must be captured before replay")
-        persistent = metadata.dsa_metadata
-        refreshed = self._build_dsa_metadata_for_forward(metadata)
-        self._copy_graph_dsa_metadata(persistent, refreshed)
 
     @classmethod
     def _copy_graph_dsa_metadata(
@@ -518,11 +499,10 @@ class DsaAttentionBackend(AttentionBackend):
         self,
         layer_id: int,
         cos_sin_cache: torch.Tensor,
-        metadata: AttentionMetadata | None = None,
+        metadata: AttentionMetadata,
     ) -> None:
         """Select request-shaped layer RoPE; clear missing ratios to avoid stale tables."""
-        metadata = self._metadata if metadata is None else metadata
-        if metadata is None or metadata.dsa_metadata is None:
+        if metadata.dsa_metadata is None:
             raise RuntimeError("compressed-attention metadata must be prepared before selecting layer RoPE")
         compressed_metadata = metadata.dsa_metadata
         compress_ratio = self._layer_compress_ratio(layer_id)
@@ -538,10 +518,9 @@ class DsaAttentionBackend(AttentionBackend):
     def _populate_compressed_attention_rope(
         self,
         compressed_metadata: DsaMetadata,
-        metadata: AttentionMetadata | None = None,
+        metadata: AttentionMetadata,
     ) -> None:
         """Build request-shaped RoPE tensors for the current forward."""
-        metadata = self._metadata if metadata is None else metadata
         css = getattr(metadata, "dsa_cos_sin", None)
         if compressed_metadata.cos_table is None and css is not None and css.numel() > 0:
             compressed_metadata.cos_table, compressed_metadata.sin_table = self._slice_cos_sin_cache(css)
@@ -664,7 +643,7 @@ class DsaAttentionBackend(AttentionBackend):
                 k,
                 cp_ctx.global_q_cu_seq_lens if cp_enabled else compressed_metadata.actual_seq_lengths_query,
                 ori_block_table,
-                self.window_size,
+                self.sliding_window,
                 cp_ctx.local_kv_cu_seq_lens if cp_enabled else None,
             )
         else:
@@ -757,7 +736,7 @@ class DsaAttentionBackend(AttentionBackend):
             cmp_ratio=compress_ratio,
             ori_mask_mode=_MASK_MODE_COMPRESS,
             cmp_mask_mode=_MASK_MODE_RIGHT_DOWN_CAUSAL,
-            ori_win_left=max(self.window_size - 1, 0),
+            ori_win_left=self.sliding_window - 1,
             ori_win_right=0,
             layout_q="TND",
             layout_kv="PA_ND",
@@ -813,27 +792,7 @@ class DsaAttentionBackend(AttentionBackend):
     def page_size(self) -> int:
         if self._kv_caches and self._kv_caches[0].swa is not None and self._kv_caches[0].swa.dim() > 1:
             return self._kv_caches[0].swa.size(1)
-        return self.window_size
-
-    # -- model-attached state ----------------------------------------------
-    # The DeepseekV4 model owns the RoPE tables, Hadamard matrix, and the
-    # compressor/indexer callables. It attaches them to the backend before the
-    # first forward so the backend can stage them into the runtime DsaMetadata.
-
-    def attach_rope_tables(
-        self,
-        positions: torch.Tensor,
-        base_cos_sin: torch.Tensor | None,
-        csa_cos_sin: torch.Tensor | None = None,
-        hca_cos_sin: torch.Tensor | None = None,
-        metadata: AttentionMetadata | None = None,
-    ) -> None:
-        metadata = self._metadata if metadata is None else metadata
-        if metadata is not None:
-            metadata.dsa_positions = positions
-            metadata.dsa_cos_sin = base_cos_sin
-            metadata.dsa_c4_cos_sin = csa_cos_sin
-            metadata.dsa_c128_cos_sin = hca_cos_sin
+        return self.sliding_window
 
     def attach_compressor(self, fn) -> None:
         """Attach the CSA/HCA KV compressor callback."""
@@ -915,8 +874,8 @@ class DsaAttentionBackend(AttentionBackend):
                 compressed_metadata.block_tables[0][0],
                 max_kv,
                 self.num_heads,
-                page_size=self.window_size,
-                visible_window=self.window_size + self._num_speculative_tokens,
+                page_size=self.sliding_window,
+                visible_window=self.sliding_window + self._num_speculative_tokens,
             )
             return
         empty_int32 = torch.empty(0, dtype=torch.int32, device=self.device)
@@ -952,7 +911,7 @@ class DsaAttentionBackend(AttentionBackend):
                 cmp_ratio=ratio,
                 ori_mask_mode=_MASK_MODE_COMPRESS,
                 cmp_mask_mode=_MASK_MODE_RIGHT_DOWN_CAUSAL,
-                ori_win_left=max(self.window_size - 1, 0),
+                ori_win_left=self.sliding_window - 1,
                 ori_win_right=0,
                 layout_q="TND",
                 layout_kv="PA_ND",

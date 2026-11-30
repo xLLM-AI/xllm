@@ -99,14 +99,11 @@ FlashInferAttentionImpl::FlashInferAttentionImpl(int64_t num_heads,
                         head_size,
                         scale,
                         num_kv_heads,
-                        sliding_window - 1) {
+                        sliding_window) {
   float_workspace_buffer_ = flashinfer::FlashinferWorkspace::get_instance()
                                 .get_float_workspace_buffer();
   int_workspace_buffer_ = flashinfer::FlashinferWorkspace::get_instance()
                               .get_int_workspace_buffer();
-  page_locked_int_workspace_buffer_ =
-      flashinfer::FlashinferWorkspace::get_instance()
-          .get_page_locked_int_workspace_buffer();
 }
 
 std::tuple<torch::Tensor, std::optional<torch::Tensor>>
@@ -211,7 +208,6 @@ void FlashInferAttentionImpl::prefill_forward(
       attn_metadata.plan_info->plan_info,
       float_workspace_buffer_,
       int_workspace_buffer_,
-      page_locked_int_workspace_buffer_,
       query,
       key,
       value,
@@ -268,7 +264,6 @@ void FlashInferAttentionImpl::chunked_prefill_forward(
       attn_metadata.plan_info->plan_info,
       float_workspace_buffer_,
       int_workspace_buffer_,
-      page_locked_int_workspace_buffer_,
       query,
       k_cache,
       v_cache,
@@ -326,7 +321,6 @@ void FlashInferAttentionImpl::decoder_forward(
                                    attn_metadata.plan_info->plan_info,
                                    float_workspace_buffer_,
                                    int_workspace_buffer_,
-                                   page_locked_int_workspace_buffer_,
                                    query,
                                    k_cache,
                                    v_cache,
