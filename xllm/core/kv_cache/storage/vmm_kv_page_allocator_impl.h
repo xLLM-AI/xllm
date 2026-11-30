@@ -28,7 +28,8 @@ limitations under the License.
 #include <unordered_set>
 #include <vector>
 
-#include "core/kv_cache/storage/kv_cache_page_backend.h"
+#include "core/kv_cache/storage/kv_cache_page_budget.h"
+#include "core/kv_cache/storage/kv_cache_page_mapper.h"
 #include "core/kv_cache/storage/vmm_kv_page_allocator.h"
 
 namespace xllm {
@@ -42,11 +43,13 @@ struct KVCacheMappingPlan {
 };
 
 // Owns KV page queues and preallocation policy. Physical page capacity and
-// mapping operations are supplied by a backend whose lifetime exceeds this
-// allocator's. Model lifecycle and weight policy belong to the caller.
+// mapping execution are separate, borrowed capabilities. Both must outlive the
+// allocator, including its preallocation thread. Model lifecycle and weight
+// policy belong to the caller.
 class VmmKVPageAllocatorImpl final : public VmmKVPageAllocator {
  public:
-  explicit VmmKVPageAllocatorImpl(KVCachePageBackend& backend);
+  VmmKVPageAllocatorImpl(KVCachePageBudget& page_budget,
+                         KVCachePageMapper& page_mapper);
   ~VmmKVPageAllocatorImpl() override;
   VmmKVPageAllocatorImpl(const VmmKVPageAllocatorImpl&) = delete;
   VmmKVPageAllocatorImpl& operator=(const VmmKVPageAllocatorImpl&) = delete;
@@ -67,8 +70,9 @@ class VmmKVPageAllocatorImpl final : public VmmKVPageAllocator {
   // first. Refuses live allocations or an unfinished residency transition.
   // Drains preallocation, releases resident reserves, then forgets the model.
   bool unregister_model(const std::string& model_id);
-  // Stops and joins background allocation before backend resources disappear.
-  // No caller may start further allocator operations after shutdown begins.
+  // Stops and joins background allocation before budget and mapping resources
+  // disappear. No caller may start further allocator operations after shutdown
+  // begins.
   void shutdown();
   void start_prealloc_thread(const std::string& model_id) override;
 
@@ -178,7 +182,8 @@ class VmmKVPageAllocatorImpl final : public VmmKVPageAllocator {
   void prealloc_worker();
   void trigger_preallocation();
 
-  KVCachePageBackend& backend_;
+  KVCachePageBudget& page_budget_;
+  KVCachePageMapper& page_mapper_;
   bool initialized_ = false;
   bool shutting_down_ = false;
   size_t total_pages_ = 0;

@@ -60,24 +60,8 @@ WakeupOptions make_wakeup_options(MasterStatus status) {
   return options;
 }
 
-class ResumePageBackend final : public KVCachePageBackend {
+class ResumePageMapper final : public KVCachePageMapper {
  public:
-  bool try_reserve_pages(const std::string& model_id,
-                         int32_t dp_rank,
-                         size_t physical_pages) override {
-    return DistributedVmmCoordinator::get_instance().try_reserve_pages(
-        model_id, dp_rank, physical_pages);
-  }
-  void release_pages(const std::string& model_id,
-                     int32_t dp_rank,
-                     size_t physical_pages) override {
-    DistributedVmmCoordinator::get_instance().release_pages(
-        model_id, dp_rank, physical_pages);
-  }
-  size_t available_pages(const std::string& /*model_id*/,
-                         int32_t /*dp_rank*/) const override {
-    return 8;
-  }
   bool map_pages(const std::string& /*model_id*/,
                  int32_t /*dp_rank*/,
                  const std::vector<int64_t>& /*offsets*/) override {
@@ -102,11 +86,12 @@ class ResumePageBackend final : public KVCachePageBackend {
 // Keep unrelated singleton models intact while injecting physical failures.
 class ScopedResumePageAllocator final {
  public:
-  explicit ScopedResumePageAllocator(ResumePageBackend& backend) {
+  explicit ScopedResumePageAllocator(ResumePageMapper& mapper) {
     auto& coordinator = DistributedVmmCoordinator::get_instance();
     previous_world_size_ = DistributedVmmCoordinatorTestPeer::set_world_size(
         coordinator, /*world_size=*/2);
-    auto replacement = std::make_unique<VmmKVPageAllocatorImpl>(backend);
+    auto replacement =
+        std::make_unique<VmmKVPageAllocatorImpl>(coordinator, mapper);
     replacement->init(
         /*total_pages=*/8,
         KVCacheConfig::get_instance().phy_page_granularity_size(),
@@ -315,8 +300,8 @@ class ModelResidencyCoordinatorTest : public ::testing::Test {
   }
 
   void expect_resume_failure(bool map_failure) {
-    ResumePageBackend backend;
-    ScopedResumePageAllocator injected_pages(backend);
+    ResumePageMapper mapper;
+    ScopedResumePageAllocator injected_pages(mapper);
     auto& memory = DistributedVmmCoordinator::get_instance();
     auto& pages = memory.vmm_kv_page_allocator();
     ASSERT_TRUE(pages.register_model(model_id_, /*num_layers=*/2));
@@ -330,20 +315,20 @@ class ModelResidencyCoordinatorTest : public ::testing::Test {
     ASSERT_EQ(memory.get_worker_free_page_counts(),
               std::vector<size_t>({8, 8}));
     memory.set_weight_page_count(model_id_, /*num_pages=*/3);
-    backend.map_result_ = !map_failure;
+    mapper.map_result_ = !map_failure;
 
     for (int32_t attempt = 0; attempt < 2; ++attempt) {
       EXPECT_FALSE(
           coordinator.wakeup(make_wakeup_options(MasterStatus::DEEP_SLEEP)));
       EXPECT_TRUE(pages.is_suspended(model_id_));
-      EXPECT_FALSE(backend.mapped_);
+      EXPECT_FALSE(mapper.mapped_);
       EXPECT_EQ(memory.get_worker_free_page_counts(),
                 std::vector<size_t>({8, 8}));
       EXPECT_EQ(memory.get_weight_page_count(model_id_), 3);
       EXPECT_EQ(first->wakeup_calls_, 0);
       EXPECT_EQ(second->wakeup_calls_, 0);
     }
-    EXPECT_EQ(backend.unmap_calls_, map_failure ? 1 : 3);
+    EXPECT_EQ(mapper.unmap_calls_, map_failure ? 1 : 3);
   }
 
   std::string model_id_;
@@ -369,8 +354,8 @@ TEST_F(ModelResidencyCoordinatorTest,
 TEST_F(ModelResidencyCoordinatorTest,
        ElasticRemoteWakeupRejectsBeforeRestoringModelResources) {
   KVCacheConfig::get_instance().enable_vmm_kvcache(true).vmm_elastic(true);
-  ResumePageBackend backend;
-  ScopedResumePageAllocator injected_pages(backend);
+  ResumePageMapper mapper;
+  ScopedResumePageAllocator injected_pages(mapper);
   auto& memory = DistributedVmmCoordinator::get_instance();
   auto& pages = memory.vmm_kv_page_allocator();
   ASSERT_TRUE(pages.register_model(model_id_, /*num_layers=*/2));
@@ -383,8 +368,8 @@ TEST_F(ModelResidencyCoordinatorTest,
   ASSERT_TRUE(coordinator.sleep(MasterStatus::DEEP_SLEEP));
   memory.set_weight_page_count(model_id_, /*num_pages=*/3);
   const auto free_pages = memory.get_worker_free_page_counts();
-  const int32_t map_calls = backend.map_calls_;
-  const int32_t unmap_calls = backend.unmap_calls_;
+  const int32_t map_calls = mapper.map_calls_;
+  const int32_t unmap_calls = mapper.unmap_calls_;
   WakeupOptions options;
   options.master_status = MasterStatus::DEEP_SLEEP;
   options.remote_addrs = {"remote-weight-source"};
@@ -393,9 +378,9 @@ TEST_F(ModelResidencyCoordinatorTest,
   EXPECT_TRUE(pages.is_suspended(model_id_));
   EXPECT_EQ(memory.get_worker_free_page_counts(), free_pages);
   EXPECT_EQ(memory.get_weight_page_count(model_id_), 3);
-  EXPECT_EQ(backend.map_calls_, map_calls);
-  EXPECT_EQ(backend.unmap_calls_, unmap_calls);
-  EXPECT_FALSE(backend.mapped_);
+  EXPECT_EQ(mapper.map_calls_, map_calls);
+  EXPECT_EQ(mapper.unmap_calls_, unmap_calls);
+  EXPECT_FALSE(mapper.mapped_);
   EXPECT_EQ(first->wakeup_calls_, 0);
   EXPECT_EQ(second->wakeup_calls_, 0);
 }
@@ -765,8 +750,8 @@ TEST_F(ModelResidencyCoordinatorTest, InvalidSleepModeLeavesModelAwake) {
 }
 
 TEST_F(ModelResidencyCoordinatorTest, WrongWakeupModePreservesSuspendedPages) {
-  ResumePageBackend backend;
-  ScopedResumePageAllocator injected_pages(backend);
+  ResumePageMapper mapper;
+  ScopedResumePageAllocator injected_pages(mapper);
   auto& memory = DistributedVmmCoordinator::get_instance();
   auto& pages = memory.vmm_kv_page_allocator();
   ASSERT_TRUE(pages.register_model(model_id_, /*num_layers=*/2));
@@ -778,16 +763,16 @@ TEST_F(ModelResidencyCoordinatorTest, WrongWakeupModePreservesSuspendedPages) {
   auto coordinator =
       make_coordinator(/*enabled=*/true, make_manager({first, second}));
   ASSERT_FALSE(coordinator.sleep(MasterStatus::LIGHT_SLEEP));
-  const int32_t map_calls = backend.map_calls_;
-  const int32_t unmap_calls = backend.unmap_calls_;
+  const int32_t map_calls = mapper.map_calls_;
+  const int32_t unmap_calls = mapper.unmap_calls_;
 
   for (const MasterStatus status :
        {MasterStatus::WAKEUP, MasterStatus::DEEP_SLEEP}) {
     EXPECT_FALSE(coordinator.wakeup(make_wakeup_options(status)));
     EXPECT_TRUE(coordinator.is_suspended());
-    EXPECT_FALSE(backend.mapped_);
-    EXPECT_EQ(backend.map_calls_, map_calls);
-    EXPECT_EQ(backend.unmap_calls_, unmap_calls);
+    EXPECT_FALSE(mapper.mapped_);
+    EXPECT_EQ(mapper.map_calls_, map_calls);
+    EXPECT_EQ(mapper.unmap_calls_, unmap_calls);
     EXPECT_EQ(memory.get_worker_free_page_counts(),
               std::vector<size_t>({8, 8}));
     EXPECT_EQ(first->sleep_calls_, 1);
@@ -800,7 +785,7 @@ TEST_F(ModelResidencyCoordinatorTest, WrongWakeupModePreservesSuspendedPages) {
   EXPECT_TRUE(
       coordinator.wakeup(make_wakeup_options(MasterStatus::LIGHT_SLEEP)));
   EXPECT_FALSE(coordinator.is_suspended());
-  EXPECT_TRUE(backend.mapped_);
+  EXPECT_TRUE(mapper.mapped_);
   ASSERT_TRUE(coordinator.sleep(MasterStatus::DEEP_SLEEP));
   EXPECT_EQ(memory.get_worker_free_page_counts(), std::vector<size_t>({8, 8}));
 }
@@ -825,8 +810,8 @@ TEST_F(ModelResidencyCoordinatorTest, NewSleepAdvancesTransitionGeneration) {
 }
 
 TEST_F(ModelResidencyCoordinatorTest, WakeupCompletesPendingSleepBeforeMap) {
-  ResumePageBackend backend;
-  ScopedResumePageAllocator injected_pages(backend);
+  ResumePageMapper mapper;
+  ScopedResumePageAllocator injected_pages(mapper);
   auto& memory = DistributedVmmCoordinator::get_instance();
   auto& pages = memory.vmm_kv_page_allocator();
   ASSERT_TRUE(pages.register_model(model_id_, /*num_layers=*/2));
@@ -838,15 +823,15 @@ TEST_F(ModelResidencyCoordinatorTest, WakeupCompletesPendingSleepBeforeMap) {
   auto coordinator =
       make_coordinator(/*enabled=*/true, make_manager({first, second}));
   EXPECT_FALSE(coordinator.sleep(MasterStatus::LIGHT_SLEEP));
-  const int32_t map_calls = backend.map_calls_;
-  const int32_t unmap_calls = backend.unmap_calls_;
+  const int32_t map_calls = mapper.map_calls_;
+  const int32_t unmap_calls = mapper.unmap_calls_;
 
   EXPECT_FALSE(
       coordinator.wakeup(make_wakeup_options(MasterStatus::LIGHT_SLEEP)));
   EXPECT_TRUE(coordinator.is_suspended());
-  EXPECT_FALSE(backend.mapped_);
-  EXPECT_EQ(backend.map_calls_, map_calls);
-  EXPECT_EQ(backend.unmap_calls_, unmap_calls);
+  EXPECT_FALSE(mapper.mapped_);
+  EXPECT_EQ(mapper.map_calls_, map_calls);
+  EXPECT_EQ(mapper.unmap_calls_, unmap_calls);
   EXPECT_EQ(memory.get_worker_free_page_counts(), std::vector<size_t>({8, 8}));
   EXPECT_EQ(first->sleep_calls_, 2);
   EXPECT_EQ(second->sleep_calls_, 1);
@@ -857,12 +842,12 @@ TEST_F(ModelResidencyCoordinatorTest, WakeupCompletesPendingSleepBeforeMap) {
   EXPECT_TRUE(
       coordinator.wakeup(make_wakeup_options(MasterStatus::LIGHT_SLEEP)));
   EXPECT_FALSE(coordinator.is_suspended());
-  EXPECT_TRUE(backend.mapped_);
+  EXPECT_TRUE(mapper.mapped_);
   EXPECT_EQ(first->sleep_calls_, 3);
   EXPECT_EQ(second->sleep_calls_, 1);
   EXPECT_EQ(first->wakeup_calls_, 1);
   EXPECT_EQ(second->wakeup_calls_, 1);
-  EXPECT_EQ(backend.map_calls_, map_calls + 1);
+  EXPECT_EQ(mapper.map_calls_, map_calls + 1);
   EXPECT_EQ(first->sleep_transition_id_, 1);
   EXPECT_EQ(second->sleep_transition_id_, 1);
   EXPECT_EQ(first->wakeup_options_.transition_id, 1);
@@ -964,8 +949,8 @@ TEST_F(ModelResidencyCoordinatorTest,
 }
 
 TEST_F(ModelResidencyCoordinatorTest, WakeupRetryRetainsMappedPagesAndBudget) {
-  ResumePageBackend backend;
-  ScopedResumePageAllocator injected_pages(backend);
+  ResumePageMapper mapper;
+  ScopedResumePageAllocator injected_pages(mapper);
   auto& memory = DistributedVmmCoordinator::get_instance();
   auto& pages = memory.vmm_kv_page_allocator();
   ASSERT_TRUE(pages.register_model(model_id_, /*num_layers=*/2));
@@ -977,15 +962,15 @@ TEST_F(ModelResidencyCoordinatorTest, WakeupRetryRetainsMappedPagesAndBudget) {
       make_coordinator(/*enabled=*/true, make_manager({first, second}));
   ASSERT_TRUE(coordinator.sleep(MasterStatus::DEEP_SLEEP));
   first->wakeup_result_ = false;
-  const int32_t map_calls = backend.map_calls_;
-  const int32_t unmap_calls = backend.unmap_calls_;
+  const int32_t map_calls = mapper.map_calls_;
+  const int32_t unmap_calls = mapper.unmap_calls_;
 
   EXPECT_FALSE(
       coordinator.wakeup(make_wakeup_options(MasterStatus::DEEP_SLEEP)));
   EXPECT_TRUE(coordinator.is_suspended());
-  EXPECT_TRUE(backend.mapped_);
-  EXPECT_EQ(backend.map_calls_, map_calls + 1);
-  EXPECT_EQ(backend.unmap_calls_, unmap_calls);
+  EXPECT_TRUE(mapper.mapped_);
+  EXPECT_EQ(mapper.map_calls_, map_calls + 1);
+  EXPECT_EQ(mapper.unmap_calls_, unmap_calls);
   const auto reserved_free_pages = memory.get_worker_free_page_counts();
   EXPECT_EQ(reserved_free_pages, std::vector<size_t>({4, 4}));
   // A conflicting transition must reject instead of waiting on RESUMING.
@@ -995,9 +980,9 @@ TEST_F(ModelResidencyCoordinatorTest, WakeupRetryRetainsMappedPagesAndBudget) {
   EXPECT_TRUE(
       coordinator.wakeup(make_wakeup_options(MasterStatus::DEEP_SLEEP)));
   EXPECT_FALSE(coordinator.is_suspended());
-  EXPECT_TRUE(backend.mapped_);
-  EXPECT_EQ(backend.map_calls_, map_calls + 1);
-  EXPECT_EQ(backend.unmap_calls_, unmap_calls);
+  EXPECT_TRUE(mapper.mapped_);
+  EXPECT_EQ(mapper.map_calls_, map_calls + 1);
+  EXPECT_EQ(mapper.unmap_calls_, unmap_calls);
   EXPECT_EQ(memory.get_worker_free_page_counts(), reserved_free_pages);
   EXPECT_EQ(first->wakeup_calls_, 2);
   EXPECT_EQ(second->wakeup_calls_, 1);
