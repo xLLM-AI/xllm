@@ -32,8 +32,6 @@ limitations under the License.
 #include "core/distributed_runtime/distributed_vmm_coordinator.h"
 #include "core/distributed_runtime/kv_transfer_coordinator.h"
 #include "core/framework/config/disagg_pd_config.h"
-#include "core/framework/config/kv_cache_config.h"
-#include "core/framework/config/scheduler_config.h"
 #include "core/framework/config/service_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/kv_cache/manager/kv_cache_manager.h"
@@ -250,7 +248,7 @@ void PDScheduler::register_instance_info(const std::string& server_name) {
 
   // Get total physical pages per worker (for etcd registration)
 #if defined(USE_NPU)
-  if (::xllm::KVCacheConfig::get_instance().enable_vmm_kvcache()) {
+  if (kv_cache_manager_->uses_virtual_memory()) {
     auto& memory_coordinator = DistributedVmmCoordinator::get_instance();
     if (memory_coordinator.is_initialized()) {
       instance_info_.total_phy_pages =
@@ -792,7 +790,7 @@ void PDScheduler::prefill_send_first_generation() {
       }
       if (options_.num_speculative_tokens() > 0 &&
           SpeculativeConfig::requires_bootstrap_hidden(
-              SpeculativeConfig::get_instance().speculative_algorithm())) {
+              options_.speculative_algorithm())) {
         torch::Tensor embedding =
             request->sequences()[0]->get_mtp_bootstrap_embedding();
         if (!embedding.defined()) {
@@ -1069,7 +1067,7 @@ bool PDScheduler::decode_recv_first_generation(
   const bool requires_bootstrap_hidden =
       options_.num_speculative_tokens() > 0 &&
       SpeculativeConfig::requires_bootstrap_hidden(
-          SpeculativeConfig::get_instance().speculative_algorithm());
+          options_.speculative_algorithm());
   if (requires_bootstrap_hidden) {
     const int32_t slot_id = sequence->get_embedding_block_id();
     if (slot_id < 0) {
@@ -1243,8 +1241,7 @@ bool PDScheduler::try_allocate(Sequence* sequence) {
   // When the KV Cache usage reaches the threshold, prefill requests will no
   // longer be scheduled to avoid frequent preemption.
   return kv_cache_manager_->kv_cache_utilization() <
-             ::xllm::SchedulerConfig::get_instance()
-                 .prefill_scheduling_memory_usage_threshold() &&
+             options_.prefill_scheduling_memory_usage_threshold() &&
          kv_cache_manager_->try_allocate(sequence);
 }
 
