@@ -158,7 +158,7 @@ DeepSeekV4KVCacheImpl::DeepSeekV4KVCacheImpl(
                                            tensors.compress_index_score_state)),
 #endif
       compressed_block_type_(tensors.compressed_block_type),
-      swa_block_type_(tensors.swa_block_type) {
+      export_swa_for_transfer_(tensors.export_swa_for_transfer) {
 }
 
 DeepSeekV4KVCacheImpl::DeepSeekV4KVCacheImpl(
@@ -303,16 +303,19 @@ torch::Tensor DeepSeekV4KVCacheImpl::get_compress_index_state() const {
 std::vector<KVCacheTensor> DeepSeekV4KVCacheImpl::get_cache_tensors() const {
   std::vector<KVCacheTensor> tensors;
   tensors.reserve(8);
-  auto add_tensor = [&tensors](KVCacheTensorRole role,
-                               const torch::Tensor& tensor,
-                               BlockType block_type) {
+  auto add_tensor = [this, &tensors](KVCacheTensorRole role,
+                                     const torch::Tensor& tensor,
+                                     BlockType block_type) {
+    if (block_type == BlockType::SWA && !export_swa_for_transfer_) {
+      return;
+    }
     if (tensor.defined() && tensor.numel() > 0) {
       tensors.emplace_back(
           KVCacheTensor{role, tensor, cache_group_id(block_type)});
     }
   };
 
-  add_tensor(KVCacheTensorRole::WINDOW, swa_cache_, swa_block_type_);
+  add_tensor(KVCacheTensorRole::WINDOW, swa_cache_, BlockType::SWA);
   add_tensor(KVCacheTensorRole::KEY, key_cache_, compressed_block_type_);
   add_tensor(KVCacheTensorRole::INDEX, index_cache_, compressed_block_type_);
   add_tensor(KVCacheTensorRole::INDEX_SCALE,
@@ -321,21 +324,21 @@ std::vector<KVCacheTensor> DeepSeekV4KVCacheImpl::get_cache_tensors() const {
   if (Platform::is_mlu()) {
     add_tensor(KVCacheTensorRole::COMPRESS_STATE,
                compress_state_.packed(),
-               swa_block_type_);
+               BlockType::SWA);
     add_tensor(KVCacheTensorRole::COMPRESS_INDEX_STATE,
                index_state_.packed(),
-               swa_block_type_);
+               BlockType::SWA);
   } else {
     add_tensor(
-        KVCacheTensorRole::KV_STATE, compress_state_.kv(), swa_block_type_);
+        KVCacheTensorRole::KV_STATE, compress_state_.kv(), BlockType::SWA);
     add_tensor(KVCacheTensorRole::SCORE_STATE,
                compress_state_.score(),
-               swa_block_type_);
+               BlockType::SWA);
     add_tensor(
-        KVCacheTensorRole::INDEX_KV_STATE, index_state_.kv(), swa_block_type_);
+        KVCacheTensorRole::INDEX_KV_STATE, index_state_.kv(), BlockType::SWA);
     add_tensor(KVCacheTensorRole::INDEX_SCORE_STATE,
                index_state_.score(),
-               swa_block_type_);
+               BlockType::SWA);
   }
   return tensors;
 }
@@ -345,8 +348,7 @@ BlockTypeTensorMap DeepSeekV4KVCacheImpl::get_block_type_tensors(
   BlockTypeTensorMap tensor_map;
   switch (type) {
     case BlockType::SWA:
-    case BlockType::DECODER_SWA:
-      if (type == swa_block_type_ && swa_cache_.defined() &&
+      if (export_swa_for_transfer_ && swa_cache_.defined() &&
           swa_cache_.numel() > 0) {
         tensor_map.emplace(KVCacheTensorRole::SWA, swa_cache_);
       }
@@ -461,7 +463,7 @@ DeepSeekV4KVCacheTensors create_dsv4_cache_tensors(
     DeepSeekV4KVCacheTensors tensors;
     const int64_t decoder_start = create_options.decoder_swa_start_layer();
     if (decoder_start >= 0 && layer_idx >= decoder_start) {
-      tensors.swa_block_type = BlockType::DECODER_SWA;
+      tensors.export_swa_for_transfer = false;
     }
     const bool is_c1_source = is_kv_source_layer && compress_ratio == 1;
     const bool is_c2_source = is_kv_source_layer && compress_ratio == 2;

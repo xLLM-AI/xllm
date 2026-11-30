@@ -61,7 +61,11 @@ const CachePartitionId& KVCacheState::writable_partition_id(BlockType type) {
 
 void KVCacheState::bind_partition(const CachePartitionId& id,
                                   CacheRetention retention,
-                                  std::optional<BlockType> legacy_type) {
+                                  std::optional<BlockType> legacy_type,
+                                  bool request_local_window) {
+  if (request_local_window) {
+    request_local_window_ = id;
+  }
   if (legacy_type.has_value()) {
     const CachePartitionId previous = partition_id(*legacy_type);
     if (!(previous == id)) {
@@ -448,23 +452,32 @@ size_t KVCacheState::current_max_tokens_capacity() const {
   return capacity;
 }
 
-std::vector<std::pair<BlockType, const std::vector<Block>*>>
+std::vector<KVCacheState::WorkerBlockTable>
 KVCacheState::multi_block_export_view() const {
-  std::vector<std::pair<BlockType, const std::vector<Block>*>> result;
-  result.reserve(kMultiBlockExportOrder.size());
-  for (const BlockType type : kMultiBlockExportOrder) {
-    const auto it = composite_blocks_.find(partition_id(type));
-    if (it != composite_blocks_.end() && !it->second.empty()) {
-      result.emplace_back(type, &it->second);
+  std::vector<WorkerBlockTable> result;
+  result.reserve(kMultiBlockExportOrder.size() +
+                 request_local_window_.has_value());
+  auto append = [&](const CachePartitionId& id,
+                    std::optional<BlockType> transfer_type) {
+    const auto pages = blocks(id);
+    if (!pages.empty()) {
+      result.push_back({transfer_type, pages});
     }
+  };
+  for (const BlockType type : kMultiBlockExportOrder) {
+    append(partition_id(type), type);
+  }
+  if (request_local_window_) {
+    append(*request_local_window_, std::nullopt);
   }
   return result;
 }
 
 bool KVCacheState::has_multi_block_export() const {
-  return std::ranges::any_of(kMultiBlockExportOrder, [this](BlockType type) {
-    return num_blocks(type) != 0;
-  });
+  return (request_local_window_ && num_blocks(*request_local_window_) != 0) ||
+         std::ranges::any_of(kMultiBlockExportOrder, [this](BlockType type) {
+           return num_blocks(type) != 0;
+         });
 }
 
 int32_t KVCacheState::get_embedding_block_id() const {
@@ -524,6 +537,7 @@ void KVCacheState::reset() {
   next_group_transfer_block_idxes_.clear();
   exact_shared_tokens_.reset();
   swa_replay_start_.reset();
+  request_local_window_.reset();
 }
 
 Slice<Block> KVCacheState::blocks(BlockType type) const {

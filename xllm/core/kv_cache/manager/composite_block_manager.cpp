@@ -392,7 +392,7 @@ CompositeBlockManager::PartitionMap build_composite_partitions(
         const CachePartitionId decoder_id{
             partition.id().model_id,
             static_cast<uint32_t>(options.grouped_partitions().size())};
-        decoder_opts.block_type(BlockType::DECODER_SWA)
+        decoder_opts.request_local_window(true)
             .partition_id(decoder_id)
             .enable_prefix_cache(false);
         CHECK(leaves
@@ -401,7 +401,7 @@ CompositeBlockManager::PartitionMap build_composite_partitions(
                                std::make_unique<SlidingWindowBlockManager>(
                                    decoder_opts),
                                /*participates_in_admission=*/false,
-                               BlockType::DECODER_SWA})
+                               /*legacy_type=*/std::nullopt})
                   .second);
       }
       leaf = std::make_unique<SlidingWindowBlockManager>(opts);
@@ -514,7 +514,10 @@ BlockManager* CompositeBlockManager::leaf_of(BlockType type) const {
 
 void CompositeBlockManager::bind_sequence_state(KVCacheState& state) const {
   for (const auto& [id, entry] : partitions_) {
-    state.bind_partition(id, entry.leaf->cache_retention(), entry.legacy_type);
+    state.bind_partition(id,
+                         entry.leaf->cache_retention(),
+                         entry.legacy_type,
+                         entry.leaf->options().request_local_window());
   }
 }
 

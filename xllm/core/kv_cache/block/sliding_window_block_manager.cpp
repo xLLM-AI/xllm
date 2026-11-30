@@ -38,8 +38,7 @@ size_t SlidingWindowBlockManager::growth_begin_block(
     size_t num_tokens) const {
   const size_t held = kv_state.num_blocks(partition_id());
   const size_t restore_tokens = sequence.kv_cache_tokens_num();
-  if (held == 0 && block_type() == BlockType::DECODER_SWA &&
-      restore_tokens > 0) {
+  if (held == 0 && options_.request_local_window() && restore_tokens > 0) {
     CHECK_LE(restore_tokens, num_tokens);
     return restore_tokens / options_.block_size();
   }

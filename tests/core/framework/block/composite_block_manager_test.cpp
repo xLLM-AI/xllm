@@ -1457,6 +1457,62 @@ TEST(CompositeBlockManagerTest,
 // previously seeded. C4 / C128 continue to hit because the role predicate
 // only masks SWA / LINEAR / EMBEDDING on the DECODE side. This is the mirror of
 // Dsv4PrefixCacheHitOnRepeatedPrefix under the DECODE role.
+TEST(CompositeBlockManagerTest, RestoredPrefixKeepsDecoderWindowRequestLocal) {
+  auto opts = MakeCompositeOptions(128, kBaseBlockSize, 128, 4);
+  opts.grouped_partitions(test::grouped_cache_partitions(
+                              kBaseBlockSize, 128, {{1, true}, {2, true}}))
+      .enable_prefix_cache(true)
+      .enable_swa_bounded_replay(true)
+      .num_speculative_tokens(5);
+  CompositeBlockManager manager(build_composite_partitions(opts), opts);
+
+  std::vector<int32_t> prompt(769, 7);
+  Sequence a = MakeTestSequence(0, prompt);
+  ASSERT_TRUE(manager.allocate_sequence(&a, prompt.size()));
+  a.kv_state().set_kv_cache_tokens_num(prompt.size());
+  manager.publish_prefix(&a);
+
+  prompt.back() = 8;
+  Sequence b = MakeTestSequence(1, prompt);
+  manager.allocate_shared_for_sequence(&b);
+  ASSERT_EQ(b.kv_cache_tokens_num(), 512u);
+  ASSERT_FALSE(b.kv_state().swa_replay_start().has_value());
+  ASSERT_TRUE(manager.allocate_sequence(&b, 640));
+  const auto a_tables = a.kv_state().multi_block_export_view();
+  const auto b_tables = b.kv_state().multi_block_export_view();
+  ASSERT_EQ(a_tables.size(), 4u);
+  ASSERT_EQ(b_tables.size(), 4u);
+  EXPECT_EQ(b_tables[0].transfer_type, BlockType::SWA);
+  EXPECT_EQ(b_tables[1].transfer_type, BlockType::C1);
+  EXPECT_EQ(b_tables[2].transfer_type, BlockType::C2);
+  EXPECT_FALSE(b_tables[3].transfer_type.has_value());
+  ASSERT_TRUE(b_tables[0].blocks[3].is_valid());
+  EXPECT_EQ(b_tables[0].blocks[3].id(), a_tables[0].blocks[3].id());
+
+  // The private table skips restored history and starts allocating at token
+  // 512.
+  const auto decoder = b_tables[3].blocks;
+  ASSERT_EQ(decoder.size(), 5u);
+  for (size_t i = 0; i < 4; ++i) {
+    EXPECT_FALSE(decoder[i].is_valid());
+  }
+  ASSERT_TRUE(decoder[4].is_valid());
+  const int32_t b_page = decoder[4].id();
+  for (const Block& block : a_tables[3].blocks) {
+    EXPECT_NE(block.id(), b_page);
+  }
+  const BlockManager* decoder_pool = decoder[4].manager();
+  const size_t free_before = decoder_pool->num_free_blocks();
+  const size_t a_pages =
+      a.kv_state().view(decoder_pool->partition_id()).resident_blocks;
+  ASSERT_GT(a_pages, 0u);
+  manager.deallocate_for_sequence(&a);
+  EXPECT_EQ(decoder_pool->num_free_blocks(), free_before + a_pages);
+  b.kv_state().set_kv_cache_tokens_num(640);
+  ASSERT_TRUE(manager.allocate_sequence(&b, prompt.size()));
+  EXPECT_EQ(b.kv_state().blocks(decoder_pool->partition_id())[4].id(), b_page);
+}
+
 TEST(CompositeBlockManagerTest, DecodeRoleSkipsSwaPrefixCache) {
   const uint32_t base_num_blocks = 4096;
   const uint32_t window_size = 4 * kBaseBlockSize;

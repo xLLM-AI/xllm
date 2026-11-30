@@ -999,7 +999,7 @@ void ForwardInputBuilder::setup_kv_cache_info(Sequence* sequence,
         << state.multi_block_tables.size()
         << ", current_manager_num=" << export_view.size();
     for (size_t m = 0; m < export_view.size(); ++m) {
-      const auto& composite_block = *export_view[m].second;
+      const auto& composite_block = export_view[m].blocks;
       std::vector<int32_t> block_ids;
       block_ids.reserve(composite_block.size());
       for (const auto& block : composite_block) {

@@ -58,7 +58,8 @@ class KVCacheState {
   // optional and exists only for worker/export callers still using BlockType.
   void bind_partition(const CachePartitionId& id,
                       CacheRetention retention,
-                      std::optional<BlockType> legacy_type = std::nullopt);
+                      std::optional<BlockType> legacy_type = std::nullopt,
+                      bool request_local_window = false);
   SequenceCacheView view(const CachePartitionId& id) const;
   Slice<Block> blocks(const CachePartitionId& id) const;
   size_t num_blocks(const CachePartitionId& id) const;
@@ -172,11 +173,13 @@ class KVCacheState {
 
   size_t current_max_tokens_capacity() const;
 
-  // Groups exported to the worker's multi_block_tables, in the fixed
-  // kMultiBlockExportOrder. Each pair is (type, &blocks); only types currently
-  // present in the map are returned. Empty for the flat KV path.
-  std::vector<std::pair<BlockType, const std::vector<Block>*>>
-  multi_block_export_view() const;
+  struct WorkerBlockTable {
+    // Local partitions have no group on the PD wire.
+    std::optional<BlockType> transfer_type;
+    Slice<Block> blocks;
+  };
+  // Legacy groups in worker order, followed by the request-local window.
+  std::vector<WorkerBlockTable> multi_block_export_view() const;
   // True when this sequence holds any multi_block_tables-exported group
   // (SWA / C4 / C128).
   bool has_multi_block_export() const;
@@ -225,6 +228,7 @@ class KVCacheState {
 
   // Compatibility bindings do not own resources and are copied on fork.
   std::map<BlockType, CachePartitionId> legacy_bindings_;
+  std::optional<CachePartitionId> request_local_window_;
   std::map<CachePartitionId, CacheRetention> retentions_;
 
   // Sorted identities keep allocation/release traversal deterministic. Worker

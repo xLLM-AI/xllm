@@ -157,10 +157,10 @@ TEST(KVCacheStateTest, LegacyExportsKeepWorkerOrderAcrossPartitionIdentities) {
   state.add_blocks(swa, {Block(), Block(1, nullptr)});
   const auto exported = state.multi_block_export_view();
   ASSERT_EQ(exported.size(), 3u);
-  EXPECT_EQ(exported[0].first, BlockType::SWA);
-  EXPECT_EQ(exported[1].first, BlockType::C4);
-  EXPECT_EQ(exported[2].first, BlockType::C128);
-  EXPECT_FALSE((*exported[0].second)[0].is_valid());
+  EXPECT_EQ(exported[0].transfer_type, BlockType::SWA);
+  EXPECT_EQ(exported[1].transfer_type, BlockType::C4);
+  EXPECT_EQ(exported[2].transfer_type, BlockType::C128);
+  EXPECT_FALSE(exported[0].blocks[0].is_valid());
   EXPECT_EQ(state.view(swa).logical_blocks, 2u);
   EXPECT_EQ(state.view(swa).resident_blocks, 1u);
   state.reset();

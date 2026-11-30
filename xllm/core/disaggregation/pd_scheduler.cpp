@@ -771,11 +771,14 @@ void PDScheduler::prefill_send_first_generation() {
         if (sequence->kv_state().has_multi_block_export()) {
           const auto export_view =
               sequence->kv_state().multi_block_export_view();
-          for (const auto& [block_type, blocks_ptr] : export_view) {
+          for (const auto& [transfer_type, blocks] : export_view) {
+            if (!transfer_type) {
+              continue;
+            }
             proto::KVTransferGroup* group = gen->add_source_groups();
-            group->set_group_id(cache_group_id(block_type));
-            group->mutable_ids()->Reserve(blocks_ptr->size());
-            for (const Block& block : *blocks_ptr) {
+            group->set_group_id(cache_group_id(*transfer_type));
+            group->mutable_ids()->Reserve(blocks.size());
+            for (const Block& block : blocks) {
               if (block.is_valid()) {
                 group->add_ids(static_cast<uint64_t>(block.id()));
               }
