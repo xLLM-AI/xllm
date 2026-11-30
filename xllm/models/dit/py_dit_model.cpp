@@ -172,6 +172,18 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
           }
           return tensor;
         });
+    if (config.dit_minimax_h3_vae_decoder_partition()) {
+      CHECK_EQ(group_rank(tp), group_rank(vae) % 2)
+          << "MiniMax-H3 video VAE decoder partition requires each TP2 pair to "
+             "own adjacent VAE ranks";
+      pipeline_args["vae_decoder_partition"] = true;
+      pipeline_args["vae_barrier"] = py::cpp_function([vae]() {
+        py::gil_scoped_release release;
+        if (vae != nullptr) {
+          vae->barrier();
+        }
+      });
+    }
     if (config.dit_sp_communication_overlap()) {
       pipeline_args["sp_exchange_async"] = py::cpp_function(
           [sp](const torch::Tensor& input, bool scatter_heads) {

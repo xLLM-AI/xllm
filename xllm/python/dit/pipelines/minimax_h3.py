@@ -217,6 +217,8 @@ class MiniMaxH3Pipeline:
         *,
         laser_attention_enabled: bool = False,
         rainfusion_enabled: bool = False,
+        vae_decoder_partition: bool = False,
+        vae_barrier: Callable[[], None] | None = None,
         sp_exchange_async: Callable[[torch.Tensor, bool], Callable[[], torch.Tensor]] | None = None,
         prepare_reference_media: Callable[[torch.Tensor, float | None, float, int], torch.Tensor] | None = None,
         prepare_reference_audio: Callable[[torch.Tensor, int, float], tuple[torch.Tensor, int]] | None = None,
@@ -237,7 +239,8 @@ class MiniMaxH3Pipeline:
         self._rainfusion_enabled = rainfusion_enabled
         self._tp = TensorParallel(tp_rank, tp_size, tp_reduce, tp_gather, tp_broadcast)
         self._sp = MiniMaxH3SequenceParallel(sp_rank, sp_size, sp_gather, sp_exchange, sp_exchange_async)
-        self._tiles = TileParallel(vae_rank, vae_size, vae_gather)
+        self._tiles = TileParallel(vae_rank, vae_size, vae_gather, vae_barrier)
+        self._vae_decoder_partition = vae_decoder_partition
         self._scheduler_shifts = {"scheduler": 12.0, "audio_scheduler": 3.0}
         self._packed_layout = lru_cache(maxsize=1)(_build_layout)
         self._initial_noise = lru_cache(maxsize=1)(_prepare_noise)
@@ -275,6 +278,7 @@ class MiniMaxH3Pipeline:
                 self._device,
                 self._tiles,
                 with_encoder=self._task_type == "ref2va",
+                partition=self._tp if self._vae_decoder_partition else None,
             )
         elif name == "audio_vae":
             self._audio_geometry = load_audio_geometry(path)
