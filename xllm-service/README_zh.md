@@ -1,5 +1,4 @@
-<!-- Copyright 2022 JD Co.
-
+<!--
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this project except in compliance with the License.
 You may obtain a copy of the License at
@@ -71,43 +70,16 @@ cmake -S . -B build
 cmake --build build --target xllm_master_serving --parallel 8
 ```
 
----
-## 5. 成为贡献者
-您可以通过以下方法为 xLLM-Service 作出贡献:
-
-1. 在Issue中报告问题
-2. 提供改进建议
-3. 补充文档
-    + Fork仓库
-    + 修改文档
-    + 提出pull request
-4. 修改代码
-    + Fork仓库
-    + 创建新分支
-    + 加入您的修改
-    + 提出pull request
-
-感谢您的贡献！ 🎉🎉🎉
 部署和配置请参阅 [xLLM Service 中文指南](https://docs.xllm-ai.com/zh/xllm_service/getting_started/)。
 
 ---
 
-## 6. 社区支持
+## 5. 社区支持
 
 如果你在xLLM的开发或使用过程中遇到任何问题，欢迎在项目的Issue区域提交可复现的步骤或日志片段。
 如果您有企业内部Slack，请直接联系xLLM Core团队。
 
-## 7. 致谢
-
-感谢以下为xLLM-Servic作出贡献的[开发者](https://github.com/jd-opensource/xllm-service/graphs/contributors)
-<a href="https://github.com/jd-opensource/xllm-service/graphs/contributors">
-  <img src="https://contrib.rocks/image?repo=jd-opensource/xllm-service" />
-</a>
-
 ---
 
-## 8. 许可证
-[Apache License](LICENSE)
-
-#### xLLM-Service 由 JD.com 提供 
-#### 感谢您对xLLM的关心与贡献!
+## 6. 许可证
+[Apache License](../LICENSE)
