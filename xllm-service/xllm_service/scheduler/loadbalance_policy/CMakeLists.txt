@@ -1,0 +1,22 @@
+include(cc_binary)
+include(cc_library)
+include(cc_test)
+
+cc_library(
+  NAME
+    loadbalance_policy
+  HDRS
+    loadbalance_policy.h
+    round_robin.h
+    cache_aware_routing.h
+    slo_aware_policy.h
+  SRCS
+    round_robin.cpp
+    cache_aware_routing.cpp
+    slo_aware_policy.cpp
+  DEPS
+    :chat_template
+    :common
+    :managers
+    :kv_directory
+)
