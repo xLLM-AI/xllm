@@ -50,15 +50,14 @@ With management of computing resource pools, intelligent scheduling and preempti
 ## 3. Core Architecture
 
 ```
-├── xllm-service/
-|   : main source folder
-│   ├── chat_template/               # 
-│   ├── common/                      # 
-│   ├── examples/                    # 
-│   ├── http_service/                # 
-│   ├── rpc_service/                 # 
-|   ├── tokenizers/                  #
-|   └── master.cpp                   # 
+xllm-service/
+└── xllm_service/
+    ├── chat_template/
+    ├── common/
+    ├── http_service/
+    ├── rpc_service/
+    ├── tokenizer/
+    └── master.cpp
 ```
 
 ---

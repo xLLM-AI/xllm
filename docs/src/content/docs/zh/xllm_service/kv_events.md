@@ -52,8 +52,7 @@ PD 模式先订阅 P；当前引擎的 D 侧预留块尚不能直接视为可用
 引擎按现有方式开启 service routing 并注册到同一 etcd namespace；可以由脚本、
 Docker 或 K8s 启动。自动订阅与 service 是否负责拉起引擎相互独立。
 
-参考 [发现配置示例](https://github.com/xLLM-AI/xllm/blob/main/xllm-service/xllm_service/examples/kv_events_discovery_config.json)，设置端口规则和事件参数。
-在原有 service 启动命令中增加：
+将下方「自动发现配置」中的 JSON 保存为 `/path/to/kv_events_discovery_config.json`，并在 `xllm_master_serving` 的启动命令中增加以下参数。
 
 ```bash
 --kv_events_config_file=/path/to/kv_events_discovery_config.json
@@ -61,7 +60,6 @@ Docker 或 K8s 启动。自动订阅与 service 是否负责拉起引擎相互�
 
 service 的 `kv_events_config_file` 是 JSON **文件路径**；引擎的 `kv_events_config`
 是 JSON **字符串**。空文件路径关闭索引；此时 CAR 在启动日志中提示，并将 P 的命中比置零。
-该参数用于 `xllm_master_serving` 入口，独立的示例 HTTP/RPC serving 程序不读取此配置。
 
 ## 自动发现配置
 
@@ -122,7 +120,7 @@ DECODE 实例和其他后端不纳入目录。沿用现有实例状态机：租�
 
 ## 静态配置
 
-显式端点的 `streams` 配置仍供协议回归使用，由测试代码构造，examples 不再额外提供一份。
+协议回归测试使用显式指定端点的 `streams` 配置。
 静态清单中的事件端口和恢复端口须与引擎实际启动参数一致。
 `discovery` 与非空 `streams` 互斥，避免两种来源重复管理同一订阅。
 

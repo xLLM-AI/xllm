@@ -24,7 +24,7 @@ Host events require local Host offload to be enabled in the engine and the copy 
 
 Engines must enable service routing and register with the same etcd address and namespace. Start them manually or through your own scripts or infrastructure. Discovery and subscription do not imply that service launches engines.
 
-The [example discovery configuration](https://github.com/xLLM-AI/xllm/blob/main/xllm-service/xllm_service/examples/kv_events_discovery_config.json) contains the following settings. Save a copy as `/path/to/kv_events_discovery_config.json`.
+Save the following discovery configuration as `/path/to/kv_events_discovery_config.json`.
 
 ```json
 {
@@ -48,7 +48,7 @@ Add these flags to the service command from [Build and run](/en/xllm_service/get
 --kv_events_config_file=/path/to/kv_events_discovery_config.json
 ```
 
-Service's `kv_events_config_file` takes a JSON **file path**; the engine's `kv_events_config` takes a JSON **string**. An empty file path disables the directory; CAR logs a warning and uses zero prefill hit ratios. This integration is in `xllm_master_serving`, not the standalone example HTTP/RPC programs. Configuration is validated at startup; restart service after editing it.
+Service's `kv_events_config_file` takes a JSON **file path**; the engine's `kv_events_config` takes a JSON **string**. An empty file path disables the directory; CAR logs a warning and uses zero prefill hit ratios. Configuration is validated at startup; restart service after editing it.
 
 ## Automatic discovery
 

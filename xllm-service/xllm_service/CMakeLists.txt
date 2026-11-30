@@ -23,5 +23,3 @@ cc_binary(
     :xllm_http_service
     :xllm_rpc_service
 )
-
-add_subdirectory(examples)

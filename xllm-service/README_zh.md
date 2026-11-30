@@ -43,15 +43,14 @@ xLLM-service 通过对计算资源池的动态管理、请求的智能调度与�
 ## 3. 代码结构
 
 ```
-├── xllm-service/
-|   : 主代码目录
-│   ├── chat_template/               # 
-│   ├── common/                      # 
-│   ├── examples/                    # 
-│   ├── http_service/                # 
-│   ├── rpc_service/                 # 
-|   ├── tokenizers/                  #
-|   └── master.cpp                   # 
+xllm-service/
+└── xllm_service/
+    ├── chat_template/
+    ├── common/
+    ├── http_service/
+    ├── rpc_service/
+    ├── tokenizer/
+    └── master.cpp
 ```
 ---
 
