@@ -40,6 +40,19 @@ cc_library(
 
 cc_library(
   NAME
+    shared_slab_allocator
+  HDRS
+    shared_slab_allocator.h
+  SRCS
+    shared_slab_allocator.cpp
+  DEPS
+    :kv_cache_block_types
+    :static_kv_layout
+    glog::glog
+)
+
+cc_library(
+  NAME
     kv_cache_block
   HDRS
     static_kv_block_pool.h
@@ -59,6 +72,7 @@ cc_library(
   DEPS
     :kv_cache_block_types
     :block_utils
+    :shared_slab_allocator
     :history_growth_plan
     :recurrent_state_growth_plan
     :cache_restore

@@ -2,6 +2,17 @@ include(cc_test)
 
 cc_test(
   NAME
+    shared_slab_allocator_test
+  CPU_ONLY
+  SRCS
+    shared_slab_allocator_test.cpp
+  DEPS
+    :shared_slab_allocator
+    GTest::gtest_main
+)
+
+cc_test(
+  NAME
     static_kv_block_pool_test
   CPU_ONLY
   SRCS
