@@ -150,18 +150,14 @@ class InstanceMgr final {
                               const InstanceMetaInfo& info);
   // Release internal resources for an instance
   void remove_instance_resources(const std::string& name);
-  // Build LinkInstance RPC list; caller must hold cluster_mutex_.
+  // Directed Decode-to-Prefill pairs for linking and unlinking under
+  // cluster_mutex_.
   bool gather_link_operations(
       const InstanceMetaInfo& info,
       std::vector<std::pair<std::string, InstanceMetaInfo>>* out_ops);
   // Run LinkInstance calls without holding cluster_mutex_.
   bool run_link_operations(
       const std::vector<std::pair<std::string, InstanceMetaInfo>>& ops);
-  // Build UnlinkInstance RPC list; caller must hold cluster_mutex_.
-  void gather_unlink_operations(
-      const std::string& name,
-      const InstanceMetaInfo& info,
-      std::vector<std::pair<std::string, InstanceMetaInfo>>* out_ops);
   // Add instance to prefill or decode index according to its type
   void add_instance_to_index(const std::string& name, InstanceMetaInfo& info);
   // Remove instance from prefill or decode index

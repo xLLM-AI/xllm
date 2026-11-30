@@ -1186,7 +1186,7 @@ void InstanceMgr::deregister_instance(
 
     info = it->second;
     clear_suspect_instance(name, info.incarnation_id);
-    gather_unlink_operations(name, info, &unlink_ops);
+    gather_link_operations(info, &unlink_ops);
   }
 
   for (const auto& op : unlink_ops) {
@@ -1247,36 +1247,31 @@ bool InstanceMgr::gather_link_operations(
     const InstanceMetaInfo& info,
     std::vector<std::pair<std::string, InstanceMetaInfo>>* out_ops) {
   out_ops->clear();
-  if (info.backend_type == "vllm") {
+  if (info.backend_type == "vllm" || info.type == InstanceType::DEFAULT) {
     return true;
   }
-  switch (info.type) {
-    case InstanceType::DEFAULT:
-      break;
-    case InstanceType::PREFILL: {
-      for (auto& d_name : decode_index_) {
-        out_ops->emplace_back(instances_[d_name].rpc_address, info);
-      }
-      break;
+  if (info.type != InstanceType::PREFILL && info.type != InstanceType::DECODE &&
+      info.type != InstanceType::MIX) {
+    LOG(WARNING) << "Unknown InstanceType: " << int(info.type);
+    return false;
+  }
+
+  // Decode negotiates the transfer with Prefill. Two MIX workers may exchange
+  // roles after registration, so negotiate both directions for that pair.
+  for (const auto& [name, peer] : instances_) {
+    if (name == info.name || peer.backend_type == "vllm") {
+      continue;
     }
-    case InstanceType::DECODE: {
-      for (auto& p_name : prefill_index_) {
-        out_ops->emplace_back(info.rpc_address, instances_[p_name]);
-      }
-      break;
+    if ((info.type == InstanceType::DECODE || info.type == InstanceType::MIX) &&
+        (peer.type == InstanceType::PREFILL || peer.type == InstanceType::MIX ||
+         peer.type == InstanceType::DEFAULT)) {
+      out_ops->emplace_back(info.rpc_address, peer);
     }
-    case InstanceType::MIX: {
-      for (const auto& [peer_name, peer_info] : instances_) {
-        if (peer_name == info.name) {
-          continue;
-        }
-        out_ops->emplace_back(info.rpc_address, peer_info);
-      }
-      break;
+    if ((info.type == InstanceType::PREFILL ||
+         info.type == InstanceType::MIX) &&
+        (peer.type == InstanceType::DECODE || peer.type == InstanceType::MIX)) {
+      out_ops->emplace_back(peer.rpc_address, info);
     }
-    default:
-      LOG(WARNING) << "Unknown InstanceType: " << int(info.type);
-      return false;
   }
   return true;
 }
@@ -1293,29 +1288,6 @@ bool InstanceMgr::run_link_operations(
     }
   }
   return true;
-}
-
-void InstanceMgr::gather_unlink_operations(
-    const std::string& name,
-    const InstanceMetaInfo& info,
-    std::vector<std::pair<std::string, InstanceMetaInfo>>* out_ops) {
-  out_ops->clear();
-  if (info.type == InstanceType::PREFILL) {
-    for (auto& d_name : decode_index_) {
-      out_ops->emplace_back(instances_[d_name].rpc_address, info);
-    }
-  } else if (info.type == InstanceType::DECODE) {
-    for (auto& p_name : prefill_index_) {
-      out_ops->emplace_back(instances_[p_name].rpc_address, info);
-    }
-  } else if (info.type == InstanceType::MIX) {
-    for (const auto& [peer_name, peer_info] : instances_) {
-      if (peer_name == name) {
-        continue;
-      }
-      out_ops->emplace_back(peer_info.rpc_address, info);
-    }
-  }
 }
 
 void InstanceMgr::add_instance_to_index(const std::string& name,

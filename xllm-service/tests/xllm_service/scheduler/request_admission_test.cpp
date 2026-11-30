@@ -46,11 +46,13 @@ class SchedulerTestPeer final {
   static void add_instance(Scheduler& scheduler,
                            const std::string& name,
                            const std::string& incarnation_id,
-                           InstanceType type) {
+                           InstanceType type,
+                           std::string rpc_address = {}) {
     auto& manager = *scheduler.instance_mgr_;
     std::unique_lock<std::shared_mutex> lock(manager.cluster_mutex_);
     InstanceMetaInfo info;
     info.name = name;
+    info.rpc_address = std::move(rpc_address);
     info.incarnation_id = incarnation_id;
     info.type = type;
     info.dp_size = 1;
@@ -59,6 +61,20 @@ class SchedulerTestPeer final {
     manager.instances_.emplace(name, std::move(info));
     std::unique_lock<std::shared_mutex> metrics_lock(manager.metrics_mutex_);
     manager.request_metrics_.emplace(name, RequestMetrics{});
+  }
+
+  static std::vector<std::pair<std::string, std::string>> link_pairs(
+      Scheduler& scheduler,
+      const std::string& name) {
+    auto& manager = *scheduler.instance_mgr_;
+    std::vector<std::pair<std::string, InstanceMetaInfo>> operations;
+    manager.gather_link_operations(manager.get_instance_info(name),
+                                   &operations);
+    std::vector<std::pair<std::string, std::string>> pairs;
+    for (const auto& [destination, source] : operations) {
+      pairs.emplace_back(destination, source.name);
+    }
+    return pairs;
   }
 
   static bool bind(Scheduler& scheduler,
@@ -154,6 +170,23 @@ TEST(InstanceReadinessTest, MixedWorkerCanFillEitherSideOfDedicatedPair) {
     SchedulerTestPeer::add_instance(
         *scheduler, "mix", "second", InstanceType::MIX);
     EXPECT_TRUE(scheduler->has_available_instances());
+  }
+}
+
+TEST(InstanceReadinessTest,
+     DecodeNegotiatesWithMixedPrefillInEitherRegistrationOrder) {
+  for (const auto dedicated : {InstanceType::PREFILL, InstanceType::DECODE}) {
+    auto scheduler = SchedulerTestPeer::create();
+    SchedulerTestPeer::add_instance(
+        *scheduler, "dedicated", "first", dedicated, "dedicated");
+    SchedulerTestPeer::add_instance(
+        *scheduler, "mix", "second", InstanceType::MIX, "mix");
+    const bool mix_is_prefill = dedicated == InstanceType::DECODE;
+    const std::vector<std::pair<std::string, std::string>> expected{
+        {mix_is_prefill ? "dedicated" : "mix",
+         mix_is_prefill ? "mix" : "dedicated"}};
+    EXPECT_EQ(SchedulerTestPeer::link_pairs(*scheduler, "mix"), expected);
+    EXPECT_EQ(SchedulerTestPeer::link_pairs(*scheduler, "dedicated"), expected);
   }
 }
 
