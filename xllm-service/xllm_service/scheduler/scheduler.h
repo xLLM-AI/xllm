@@ -77,6 +77,9 @@ class Scheduler final {
                                          InstanceType type);
 
   // handle generations from prefill/decode instance
+  void handle_chat_admission(const std::string& service_request_id,
+                             int32_t status,
+                             std::string body);
   bool handle_generation(llm::RequestOutput request_output);
 
   // Returns true only for the first successful output completing Prefill.

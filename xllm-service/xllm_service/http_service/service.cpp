@@ -175,25 +175,35 @@ void handle_non_stream_response(brpc::Controller* cntl,
   call_data->write_and_finish(cntl->response_attachment().to_string());
 }
 
-// fire and forget
-template <typename T>
 void handle_first_send_request(brpc::Controller* cntl,
-                               std::shared_ptr<T> call_data,
                                Scheduler* scheduler,
-                               std::string service_request_id,
-                               bool expects_chat_ack) {
+                               std::string service_request_id) {
   std::unique_ptr<brpc::Controller> cntl_guard(cntl);
   if (cntl->Failed()) {
-    LOG(ERROR) << "Fail to send stream generation, " << cntl->ErrorText();
-    call_data->finish_with_error(cntl->ErrorText());
-    scheduler->finish_request(service_request_id, /*error*/ true);
-    return;
+    llm::RequestOutput output;
+    output.service_request_id = std::move(service_request_id);
+    output.status =
+        llm::Status(llm::StatusCode::UNAVAILABLE, cntl->ErrorText());
+    scheduler->handle_generation(std::move(output));
   }
-  if (!expects_chat_ack) {
+}
+
+void handle_chat_admission_reply(brpc::Controller* cntl,
+                                 Scheduler* scheduler,
+                                 std::string service_request_id) {
+  std::unique_ptr<brpc::Controller> cntl_guard(cntl);
+  if (cntl->Failed()) {
+    scheduler->handle_chat_admission(
+        service_request_id,
+        503,
+        serialize_http_error(
+            llm::Status(llm::StatusCode::UNAVAILABLE, cntl->ErrorText()), false)
+            .second);
     return;
   }
   const std::string body = cntl->response_attachment().to_string();
   if (body == "{\"accepted\":true}") {
+    scheduler->handle_chat_admission(service_request_id, 0, {});
     return;
   }
   const auto response = nlohmann::json::parse(body, nullptr, false);
@@ -203,13 +213,17 @@ void handle_first_send_request(brpc::Controller* cntl,
     status = response["error"]["code"].get<int32_t>();
   }
   if (status >= 400 && status < 600) {
-    call_data->finish_with_http_error(status, body);
+    scheduler->handle_chat_admission(service_request_id, status, body);
   } else {
-    call_data->finish_with_error(
-        llm::Status(llm::StatusCode::UNAVAILABLE,
-                    "Prefill did not acknowledge the chat request."));
+    scheduler->handle_chat_admission(
+        service_request_id,
+        503,
+        serialize_http_error(
+            llm::Status(llm::StatusCode::UNAVAILABLE,
+                        "Prefill did not acknowledge the chat request."),
+            false)
+            .second);
   }
-  scheduler->finish_request(service_request_id, /*error=*/true);
 }
 
 template <typename T>
@@ -369,13 +383,12 @@ void XllmHttpServiceImpl::handle(std::shared_ptr<T> call_data,
   xllm::proto::XllmAPIService_Stub stub(channel_ptr);
   // xllm::proto::Status* resp_pb = new xllm::proto::Status();
   brpc::Controller* redirect_cntl = new brpc::Controller();
-  google::protobuf::Closure* done =
-      brpc::NewCallback(&handle_first_send_request<T>,
+  auto* done =
+      brpc::NewCallback(chat_body.empty() ? handle_first_send_request
+                                          : handle_chat_admission_reply,
                         redirect_cntl,
-                        call_data,
                         scheduler_,
-                        request->service_request_id,
-                        !chat_body.empty());
+                        request->service_request_id);
 
   if constexpr (std::is_same_v<T, CompletionCallData>) {
     stub.Completions(redirect_cntl, &req_pb, nullptr, done);
@@ -599,12 +612,8 @@ void XllmHttpServiceImpl::ChatCompletions(
     return;
   }
 
-  auto arena = response->GetArena();
-  auto req_pb =
-      google::protobuf::Arena::CreateMessage<::xllm::proto::ChatRequest>(arena);
-  auto resp_pb =
-      google::protobuf::Arena::CreateMessage<::xllm::proto::ChatResponse>(
-          arena);
+  auto req_pb = std::make_unique<::xllm::proto::ChatRequest>();
+  auto resp_pb = std::make_unique<::xllm::proto::ChatResponse>();
 
   auto content_len = GetJsonContentLength(cntl);
   if (content_len == (size_t)-1L) {
@@ -624,14 +633,14 @@ void XllmHttpServiceImpl::ChatCompletions(
   google::protobuf::util::JsonParseOptions options;
   options.ignore_unknown_fields = true;
   auto status = google::protobuf::util::JsonStringToMessage(
-      chat_json.json, req_pb, options);
+      chat_json.json, req_pb.get(), options);
   if (!status.ok()) {
     cntl->SetFailed(status.ToString());
     LOG(ERROR) << "parse json to proto failed: " << status.ToString();
     return;
   }
 
-  auto service_request = generate_request(req_pb, "/v1/chat/completions");
+  auto service_request = generate_request(req_pb.get(), "/v1/chat/completions");
 
   const bool image_chat = chat_json.has_image;
   if (req_pb->messages_size() > 0) {
@@ -685,14 +694,18 @@ void XllmHttpServiceImpl::ChatCompletions(
   // vLLM backend: relay the raw client JSON over HTTP, skip xllm-only fields.
   if (scheduler_->get_instance_info(service_request->routing.prefill_name)
           .backend_type == "vllm") {
-    auto call_data = std::make_shared<ChatCallData>(
-        cntl, service_request->stream, done_guard.release(), req_pb, resp_pb);
+    const std::string original_body = cntl->request_attachment().to_string();
+    auto call_data = std::make_shared<ChatCallData>(cntl,
+                                                    service_request->stream,
+                                                    done_guard.release(),
+                                                    std::move(req_pb),
+                                                    std::move(resp_pb));
     handle_vllm(call_data,
                 scheduler_,
                 service_request->routing.prefill_name,
                 "/v1/chat/completions",
                 /*is_post=*/true,
-                cntl->request_attachment().to_string(),
+                original_body,
                 service_request->stream);
     return;
   }
@@ -702,8 +715,7 @@ void XllmHttpServiceImpl::ChatCompletions(
     cntl->SetFailed("The image chat request requires a P/D route.");
     return;
   }
-  if (disagg_pd) {
-    // Prefill selects the HTTP chat decoder for its own LLM or VLM backend.
+  if (image_chat) {
     auto& body = chat_json.request;
     body.erase("serviceRequestId");
     body.erase("sourceXserviceAddr");
@@ -712,13 +724,14 @@ void XllmHttpServiceImpl::ChatCompletions(
     body["service_request_id"] = service_request->service_request_id;
     body["source_xservice_addr"] = options_.service_name();
     body["routing"] = service_request->routing.serialize_to_json();
-    if (!image_chat) {
-      // The LLM decoder consumes gateway-tokenized text. The VLM decoder
-      // derives the prompt from the original messages.
-      body["token_ids"] = service_request->token_ids;
-    }
-    auto call_data = std::make_shared<ChatCallData>(
-        cntl, service_request->stream, done_guard.release(), req_pb, resp_pb);
+    service_request->awaiting_chat_admission = true;
+    auto call_data =
+        std::make_shared<ChatCallData>(cntl,
+                                       service_request->stream,
+                                       done_guard.release(),
+                                       std::move(req_pb),
+                                       std::move(resp_pb),
+                                       /*defer_stream_start=*/true);
     handle(call_data, service_request, body.dump());
     return;
   }
@@ -733,8 +746,11 @@ void XllmHttpServiceImpl::ChatCompletions(
   req_pb->mutable_routing()->set_decode_name(
       service_request->routing.decode_name);
 
-  auto call_data = std::make_shared<ChatCallData>(
-      cntl, service_request->stream, done_guard.release(), req_pb, resp_pb);
+  auto call_data = std::make_shared<ChatCallData>(cntl,
+                                                  service_request->stream,
+                                                  done_guard.release(),
+                                                  std::move(req_pb),
+                                                  std::move(resp_pb));
   handle(call_data, service_request);
 }
 

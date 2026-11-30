@@ -543,6 +543,23 @@ void Scheduler::clear_requests_on_failed_instance(
   }
 }
 
+void Scheduler::handle_chat_admission(const std::string& id,
+                                      int32_t status,
+                                      std::string body) {
+  std::lock_guard<std::mutex> guard(request_mutex_);
+  const auto it = requests_.find(id);
+  if (it == requests_.end()) {
+    return;
+  }
+  const auto index = remote_requests_output_thread_map_.at(id);
+  output_threadpools_[index].schedule(
+      [this, request = it->second, status, body = std::move(body)] {
+        if (deliver_chat_admission(*request, status, body)) {
+          finish_request(request->service_request_id, /*error=*/true);
+        }
+      });
+}
+
 bool Scheduler::handle_generation(llm::RequestOutput request_output) {
   const bool finished_on_prefill_instance =
       request_output.finished_on_prefill_instance;
@@ -552,41 +569,38 @@ bool Scheduler::handle_generation(llm::RequestOutput request_output) {
 
   std::shared_ptr<Request> request;
   size_t req_thread_idx = 0;
-  {
-    std::lock_guard<std::mutex> guard(request_mutex_);
-    auto it = requests_.find(service_request_id);
-    if (it == requests_.end()) {
-      LOG(ERROR) << "Can not found the callback for the received request "
-                    "output, request id is: "
-                 << service_request_id;
-      return false;
-    }
-    request = it->second;
-
-    // check client connection
-    if (request->call_data->is_disconnected()) {
-      LOG(INFO) << "Client has disconnected and the request will be cancelled, "
-                   "request id: "
-                << service_request_id;
-      requests_.erase(it);
-      instance_mgr_->update_request_metrics(request, RequestAction::CANCEL);
-      remote_requests_output_thread_map_.erase(service_request_id);
-      return false;
-    } else if (!status_error) {
-      const bool first_token =
-          update_request_metrics(request, finished_on_prefill_instance);
-      update_token_latency_metrics(request, first_token);
-    }
-    auto thread_it =
-        remote_requests_output_thread_map_.find(service_request_id);
-    if (thread_it == remote_requests_output_thread_map_.end()) {
-      LOG(ERROR) << "Can not found the thread for the received request output, "
-                    "request id is: "
-                 << service_request_id;
-      return false;
-    }
-    req_thread_idx = thread_it->second;
+  std::lock_guard<std::mutex> guard(request_mutex_);
+  auto it = requests_.find(service_request_id);
+  if (it == requests_.end()) {
+    LOG(ERROR) << "Can not found the callback for the received request "
+                  "output, request id is: "
+               << service_request_id;
+    return false;
   }
+  request = it->second;
+
+  // check client connection
+  if (request->call_data->is_disconnected()) {
+    LOG(INFO) << "Client has disconnected and the request will be cancelled, "
+                 "request id: "
+              << service_request_id;
+    requests_.erase(it);
+    instance_mgr_->update_request_metrics(request, RequestAction::CANCEL);
+    remote_requests_output_thread_map_.erase(service_request_id);
+    return false;
+  } else if (!status_error) {
+    const bool first_token =
+        update_request_metrics(request, finished_on_prefill_instance);
+    update_token_latency_metrics(request, first_token);
+  }
+  auto thread_it = remote_requests_output_thread_map_.find(service_request_id);
+  if (thread_it == remote_requests_output_thread_map_.end()) {
+    LOG(ERROR) << "Can not found the thread for the received request output, "
+                  "request id is: "
+               << service_request_id;
+    return false;
+  }
+  req_thread_idx = thread_it->second;
 
   output_threadpools_[req_thread_idx].schedule(
       [this,

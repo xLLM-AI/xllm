@@ -43,14 +43,18 @@ nlohmann::json envelope(const std::string& id,
 }
 
 template <typename LogProb>
-nlohmann::json chat_logprob(const LogProb& value) {
+nlohmann::json chat_logprob(const LogProb& value, bool include_token_ids) {
   nlohmann::json bytes = nlohmann::json::array();
   for (unsigned char byte : value.token()) {
     bytes.push_back(byte);
   }
-  return {{"token", value.token()},
-          {"logprob", std::max(-9999.0f, value.logprob())},
-          {"bytes", std::move(bytes)}};
+  nlohmann::json result = {{"token", value.token()},
+                           {"logprob", std::max(-9999.0f, value.logprob())},
+                           {"bytes", std::move(bytes)}};
+  if (include_token_ids && value.has_token_id()) {
+    result["token_id"] = value.token_id();
+  }
+  return result;
 }
 
 nlohmann::json chat_message(const proto::ChatMessage& message,
@@ -128,7 +132,8 @@ nlohmann::json openai_usage_json(const proto::Usage& usage, bool stream) {
 
 nlohmann::json openai_response_json(const proto::ChatResponse& response,
                                     bool named_tool_choice,
-                                    bool required_tool_choice) {
+                                    bool required_tool_choice,
+                                    bool include_token_ids) {
   auto json = envelope(
       response.id(), response.object(), response.created(), response.model());
   const bool stream = response.object() == "chat.completion.chunk";
@@ -169,10 +174,10 @@ nlohmann::json openai_response_json(const proto::ChatResponse& response,
     if (choice.has_logprobs()) {
       auto content = nlohmann::json::array();
       for (const auto& logprob : choice.logprobs().content()) {
-        auto entry = chat_logprob(logprob);
+        auto entry = chat_logprob(logprob, include_token_ids);
         entry["top_logprobs"] = nlohmann::json::array();
         for (const auto& top : logprob.top_logprobs()) {
-          entry["top_logprobs"].push_back(chat_logprob(top));
+          entry["top_logprobs"].push_back(chat_logprob(top, include_token_ids));
         }
         content.push_back(std::move(entry));
       }

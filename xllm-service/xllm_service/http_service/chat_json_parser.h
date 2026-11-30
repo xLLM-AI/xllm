@@ -29,7 +29,8 @@ struct ChatJsonResult {
 };
 
 // Apply OpenAI defaults and retain the request for Prefill. For image chat,
-// omit messages from the JSON used for gateway protobuf parsing.
+// decode only the fields needed for routing and response encoding at the
+// gateway.
 ChatJsonResult normalize_chat_json(std::string json_str);
 
 }  // namespace xllm_service

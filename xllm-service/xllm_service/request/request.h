@@ -77,6 +77,7 @@ struct Request {
 
   // Accessed only by this request's output thread.
   bool output_finished = false;
+  bool awaiting_chat_admission = false;
 
   std::shared_ptr<CallData> call_data;
 

@@ -27,7 +27,8 @@ namespace xllm::api_service {
 
 nlohmann::json openai_response_json(const proto::ChatResponse& response,
                                     bool named_tool_choice = false,
-                                    bool required_tool_choice = false);
+                                    bool required_tool_choice = false,
+                                    bool include_token_ids = false);
 nlohmann::json openai_response_json(const proto::CompletionResponse& response,
                                     bool stream = false);
 nlohmann::json openai_usage_json(const proto::Usage& usage, bool stream = true);
@@ -55,13 +56,15 @@ std::string serialize_openai_response(const Request& request,
                                       const Response& response,
                                       const proto::Usage& stream_usage,
                                       const std::string& fingerprint,
-                                      bool delta) {
+                                      bool delta,
+                                      bool include_token_ids = false) {
   nlohmann::json json;
   if constexpr (std::is_same_v<Response, proto::ChatResponse>) {
     const std::string& choice = request.tool_choice();
     const bool named = !choice.empty() && choice != "none" &&
                        choice != "auto" && choice != "required";
-    json = openai_response_json(response, named, choice == "required");
+    json = openai_response_json(
+        response, named, choice == "required", include_token_ids);
   } else {
     static_assert(std::is_same_v<Response, proto::CompletionResponse>);
     json = openai_response_json(response, request.stream());

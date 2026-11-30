@@ -75,7 +75,8 @@ bool ChatCallData::write_and_finish(
       response,
       response.usage(),
       response.system_fingerprint(),
-      /*delta=*/false));
+      /*delta=*/false,
+      /*include_token_ids=*/true));
 }
 
 bool ChatCallData::write(const ::xllm::proto::ChatResponse& response) {
@@ -84,7 +85,8 @@ bool ChatCallData::write(const ::xllm::proto::ChatResponse& response) {
       response,
       response.usage(),
       response.system_fingerprint(),
-      /*delta=*/true);
+      /*delta=*/true,
+      /*include_token_ids=*/true);
   return Base::write("data: " + json + "\n\n");
 }
 

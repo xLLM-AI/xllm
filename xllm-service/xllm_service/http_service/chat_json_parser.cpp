@@ -150,11 +150,19 @@ ChatJsonResult normalize_chat_json(std::string json_str) {
     }
 
     if (has_image) {
-      nlohmann::json messages = std::move(json["messages"]);
-      json.erase("messages");
-      std::string envelope = json.dump();
-      json["messages"] = std::move(messages);
-      return {true, std::move(envelope), "", std::move(json), true};
+      nlohmann::json envelope = nlohmann::json::object();
+      for (const char* key :
+           {"model", "stream", "stream_options", "streamOptions"}) {
+        if (const auto field = json.find(key); field != json.end()) {
+          envelope[key] = *field;
+        }
+      }
+      // The gateway also needs the selected tool mode to encode finish_reason.
+      if (const auto choice = json.find("tool_choice"); choice != json.end()) {
+        envelope["tool_choice"] =
+            choice->is_object() ? nlohmann::json(choice->dump()) : *choice;
+      }
+      return {true, envelope.dump(), "", std::move(json), true};
     }
     for (auto& [content, text] : text_messages) {
       *content = std::move(text);

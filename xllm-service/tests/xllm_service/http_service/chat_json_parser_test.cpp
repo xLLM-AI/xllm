@@ -257,6 +257,8 @@ TEST(ChatJsonParserTest, PreservesImageChatForPrefill) {
   const std::string input = R"({
     "model": "test",
     "stream": true,
+    "tool_choice": {"type":"function","function":{"name":"identify"}},
+    "stop": "END",
     "messages": [
       {"role": "system", "content": "Describe images."},
       {"role": "user", "content": [
@@ -272,6 +274,10 @@ TEST(ChatJsonParserTest, PreservesImageChatForPrefill) {
   EXPECT_EQ(envelope["stream"], true);
   EXPECT_FALSE(envelope.contains("messages"));
   EXPECT_TRUE(result.has_image);
+  EXPECT_TRUE(envelope["tool_choice"].is_string());
+  EXPECT_FALSE(envelope.contains("stop"));
+  EXPECT_EQ(result.request["tool_choice"], parse(input)["tool_choice"]);
+  EXPECT_EQ(result.request["stop"], "END");
   EXPECT_EQ(result.request["messages"], parse(input)["messages"]);
   EXPECT_EQ(result.request["temperature"], 1.0);
 }

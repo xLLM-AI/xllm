@@ -28,6 +28,44 @@ llm::RequestOutput cancellation() {
   return output;
 }
 
+TEST(RequestOutputTest, StreamRejectedBeforeAdmissionRetainsHttpStatus) {
+  brpc::Controller controller;
+  xllm::proto::ChatRequest rpc_request;
+  xllm::proto::ChatResponse response;
+  Request request;
+  request.awaiting_chat_admission = true;
+  request.call_data = std::make_shared<ChatCallData>(&controller,
+                                                     true,
+                                                     brpc::DoNothing(),
+                                                     &rpc_request,
+                                                     &response,
+                                                     nullptr,
+                                                     true);
+  const std::string body = R"({"error":{"code":429}})";
+  EXPECT_TRUE(deliver_chat_admission(request, 429, body));
+  EXPECT_FALSE(
+      deliver_request_output(request, llm::RequestOutput{}).has_value());
+  EXPECT_FALSE(deliver_chat_admission(request, 0, {}));
+  EXPECT_EQ(controller.http_response().status_code(), 429);
+  EXPECT_EQ(controller.response_attachment().to_string(), body);
+}
+
+TEST(RequestOutputTest, FirstGenerationConfirmsAdmissionBeforeLateRpcFailure) {
+  brpc::Controller controller;
+  xllm::proto::ChatRequest rpc_request;
+  xllm::proto::ChatResponse response;
+  Request request;
+  request.awaiting_chat_admission = true;
+  request.call_data = std::make_shared<ChatCallData>(
+      &controller, false, brpc::DoNothing(), &rpc_request, &response);
+  request.output_callback = [](const llm::RequestOutput&) { return true; };
+  EXPECT_FALSE(
+      deliver_request_output(request, llm::RequestOutput{}).has_value());
+  EXPECT_FALSE(deliver_chat_admission(request, 503, "late transport error"));
+  EXPECT_FALSE(request.output_finished);
+  EXPECT_TRUE(controller.response_attachment().empty());
+}
+
 TEST(RequestOutputTest, ErrorTerminatesExactlyOnce) {
   Request request;
   int32_t callbacks = 0;
