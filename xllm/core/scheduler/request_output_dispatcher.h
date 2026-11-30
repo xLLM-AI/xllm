@@ -31,6 +31,7 @@ class RequestOutputDispatcher final {
  public:
   RequestOutputDispatcher(
       const Tokenizer* tokenizer,
+      int32_t num_response_handling_threads,
       bool enable_service_routing,
       bool disable_log_stats,
       std::function<void(std::shared_ptr<Request>)> cancel_request);

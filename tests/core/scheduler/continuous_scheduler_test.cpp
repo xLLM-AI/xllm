@@ -30,6 +30,7 @@
 #include "core/framework/config/service_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/kv_cache/manager/block_manager_pool.h"
+#include "core/scheduler/dit_scheduler.h"
 #include "core/scheduler/request_output_dispatcher.h"
 #include "core/scheduler/scheduler_notifier_test_peer.h"
 #include "core/util/tensor_helper.h"
@@ -150,19 +151,20 @@ class FakeTokenizer : public Tokenizer {
   }
 };
 
-class ResponseDecodeGate final {
+class ResponseGate final {
  public:
   void wait_until_released() {
     std::unique_lock<std::mutex> lock(mutex_);
-    entered_ = true;
+    ++entered_;
     condition_.notify_all();
     condition_.wait(lock, [this]() { return released_; });
   }
 
-  bool wait_for_decode() {
+  bool wait_for_entries(size_t count = 1) {
     std::unique_lock<std::mutex> lock(mutex_);
-    return condition_.wait_for(
-        lock, std::chrono::seconds(10), [this]() { return entered_; });
+    return condition_.wait_for(lock, std::chrono::seconds(10), [this, count]() {
+      return entered_ >= count;
+    });
   }
 
   void release() {
@@ -174,13 +176,13 @@ class ResponseDecodeGate final {
  private:
   std::mutex mutex_;
   std::condition_variable condition_;
-  bool entered_ = false;
+  size_t entered_ = 0;
   bool released_ = false;
 };
 
 class GatedResponseTokenizer final : public Tokenizer {
  public:
-  explicit GatedResponseTokenizer(std::shared_ptr<ResponseDecodeGate> gate)
+  explicit GatedResponseTokenizer(std::shared_ptr<ResponseGate> gate)
       : gate_(std::move(gate)) {}
 
   std::string decode(const Slice<int32_t>& ids,
@@ -194,7 +196,7 @@ class GatedResponseTokenizer final : public Tokenizer {
   }
 
  private:
-  std::shared_ptr<ResponseDecodeGate> gate_;
+  std::shared_ptr<ResponseGate> gate_;
 };
 
 class SpeculativeStatsLogCapture final : public google::LogSink {
@@ -721,10 +723,11 @@ TEST(RequestOutputDispatcherTest,
                                               SpeculativeTokenStats{0, 0, 1},
                                               SpeculativeTokenStats{0, 0, 0}}) {
       SCOPED_TRACE(stats.verified_rounds);
-      auto gate = std::make_shared<ResponseDecodeGate>();
+      auto gate = std::make_shared<ResponseGate>();
       GatedResponseTokenizer tokenizer(gate);
       RequestOutputDispatcher dispatcher(
           &tokenizer,
+          /*num_response_handling_threads=*/4,
           /*enable_service_routing=*/batch_response,
           /*disable_log_stats=*/false,
           [](std::shared_ptr<Request> /*request*/) {});
@@ -751,7 +754,7 @@ TEST(RequestOutputDispatcherTest,
       SpeculativeStatsLogCapture logs;
       std::vector<std::shared_ptr<Request>> requests{request};
       dispatcher.process_completed_requests(requests);
-      const bool decode_started = gate->wait_for_decode();
+      const bool decode_started = gate->wait_for_entries();
       // The response is already running but has not logged its statistics.
       // Retire an unused overlapped tail exactly in this interval.
       request->sequences()[0]->record_speculative_token_stats({11, 15, 1});
@@ -793,6 +796,77 @@ TEST(RequestOutputDispatcherTest,
       }
     }
   }
+}
+
+TEST(ContinuousSchedulerTest, ResponseWorkersUseInstanceThreadCount) {
+  ScopedConfigValue<int32_t> global_response_threads(
+      ServiceConfig::get_instance().num_response_handling_threads(), 1);
+  for (int32_t thread_count : {2, 3}) {
+    SCOPED_TRACE(thread_count);
+    auto gate = std::make_shared<ResponseGate>();
+    FakeEngine engine(/*num_blocks=*/32, /*block_size=*/4);
+    SchedulerOptions options = create_scheduler_options(
+        /*max_tokens_per_batch=*/64,
+        /*max_seqs_per_batch=*/4,
+        /*num_speculative_tokens=*/0,
+        /*max_tokens_per_chunk_for_prefill=*/64,
+        /*dp_size=*/1);
+    options.instance_role(InstanceRole::DECODE)
+        .num_response_handling_threads(thread_count)
+        .disable_log_stats(true)
+        .enable_prefix_cache(false)
+        .enable_in_batch_prefix_cache(false);
+    TestableContinuousScheduler scheduler(&engine, options);
+    for (int32_t i = 0; i < thread_count; ++i) {
+      auto request = generate_request_with_prompt_tokens(
+          {1, 2}, /*max_tokens=*/1, /*max_context_len=*/32);
+      make_request_decode_ready(request);
+      ASSERT_TRUE(request->finished());
+      request->state().output_func = [gate](const RequestOutput& output) {
+        EXPECT_TRUE(output.finished);
+        gate->wait_until_released();
+        return true;
+      };
+      ASSERT_TRUE(scheduler.add_request(request));
+    }
+
+    scheduler.prepare_batch();
+    const bool all_responses_started =
+        gate->wait_for_entries(static_cast<size_t>(thread_count));
+    gate->release();
+    scheduler.wait_for_responses();
+    EXPECT_TRUE(all_responses_started);
+  }
+}
+
+TEST(DiTAsyncResponseProcessorTest, ResponseWorkersUseExplicitThreadCount) {
+  ScopedConfigValue<int32_t> global_response_threads(
+      ServiceConfig::get_instance().num_response_handling_threads(), 1);
+  auto gate = std::make_shared<ResponseGate>();
+  DiTAsyncResponseProcessor processor(/*num_response_handling_threads=*/2,
+                                      /*disable_log_stats=*/true);
+  for (int32_t i = 0; i < 2; ++i) {
+    DiTRequestState state(
+        DiTInputParams{},
+        DiTGenerationParams{},
+        [gate](const DiTRequestOutput& /*output*/) {
+          gate->wait_until_released();
+          return true;
+        },
+        DiTRequestKind::kText);
+    auto request = std::make_shared<DiTRequest>(std::to_string(i),
+                                                /*x_request_id=*/"",
+                                                /*x_request_time=*/"",
+                                                std::move(state));
+    processor.process_failed_request(
+        std::move(request),
+        Status(StatusCode::INVALID_ARGUMENT, "invalid request"));
+  }
+
+  const bool all_responses_started = gate->wait_for_entries(/*count=*/2);
+  gate->release();
+  processor.wait_completion();
+  EXPECT_TRUE(all_responses_started);
 }
 
 TEST(EnginePrefixCacheTest, FullAttentionDecodeStillReusesKvPrefixes) {

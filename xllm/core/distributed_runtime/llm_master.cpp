@@ -288,6 +288,8 @@ LLMMaster::LLMMaster(const Options& options)
       .max_seqs_per_batch(options_.max_seqs_per_batch())
       .max_concurrent_requests(
           ServiceConfig::get_instance().max_concurrent_requests())
+      .num_response_handling_threads(
+          ServiceConfig::get_instance().num_response_handling_threads())
       .request_queue_size(options_.request_queue_size())
       .max_tokens_per_chunk_for_prefill(
           options_.max_tokens_per_chunk_for_prefill())

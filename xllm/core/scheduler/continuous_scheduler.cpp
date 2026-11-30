@@ -134,6 +134,7 @@ ContinuousSchedulerBase::ContinuousSchedulerBase(
   cancel_request_queue_ = std::make_shared<CancelRequestQueue>();
   output_dispatcher_ = std::make_unique<RequestOutputDispatcher>(
       resource_engine_->tokenizer(),
+      options_.num_response_handling_threads(),
       options_.enable_service_routing(),
       options_.disable_log_stats(),
       [cancel_request_queue = cancel_request_queue_,

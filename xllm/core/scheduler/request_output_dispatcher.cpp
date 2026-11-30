@@ -21,7 +21,6 @@ limitations under the License.
 #include <memory>
 
 #include "common/metrics.h"
-#include "core/framework/config/service_config.h"
 #include "framework/request/request.h"
 #include "framework/request/sequence.h"
 #include "util/blocking_counter.h"
@@ -62,13 +61,13 @@ StreamOutputWork prepare_stream_output(Request& request) {
 
 RequestOutputDispatcher::RequestOutputDispatcher(
     const Tokenizer* tokenizer,
+    int32_t num_response_handling_threads,
     bool enable_service_routing,
     bool disable_log_stats,
     std::function<void(std::shared_ptr<Request>)> cancel_request)
     : tokenizer_(tokenizer->clone()),
       response_threadpool_(
-          /*num_threads=*/::xllm::ServiceConfig::get_instance()
-              .num_response_handling_threads(),
+          num_response_handling_threads,
           [response_tokenizer = tokenizer_.get()]() {
             response_tokenizer->warmup();
           },
