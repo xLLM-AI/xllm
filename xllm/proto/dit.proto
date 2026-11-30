@@ -1,0 +1,107 @@
+/* Copyright 2026 The xLLM Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+syntax = "proto3";
+
+package xllm.proto;
+option cc_enable_arenas = true;
+
+import "cache_dit.proto";
+import "tensor.proto";
+
+message NamedTensor {
+  string name = 1;
+  Tensor tensor = 2;
+}
+
+message MediaNamedTensor {
+  string name = 1;
+  string modality = 2;
+  Tensor tensor = 3;
+}
+
+message DiTForwardInput {
+  int32 batch_size = 1;
+
+  // Primary input text description for image generation
+  repeated string prompts = 2;
+
+  // Secondary prompt for additional details (e.g., color, lighting)
+  repeated string prompts_2 = 3;
+
+  // Negative prompt to exclude low-quality features
+  repeated string negative_prompts = 4;
+
+  // Secondary negative prompt to exclude additional unwanted features
+  repeated string negative_prompts_2 = 5;
+
+  reserved 6, 7, 8, 9, 10, 11, 12, 13, 14, 15;
+  // generation params
+  DiTGenerationParams generation_params = 16;
+
+  reserved 17;
+
+  reserved 18, 19;
+  optional string audio_prompt_text = 20;
+
+  repeated MediaNamedTensor media_sources = 21;
+  repeated NamedTensor tensor_sources = 22;
+}
+
+message DiTForwardOutput {
+  TensorList tensors = 1;
+  repeated string text_output = 2;
+  TensorList audio_tensors = 3;
+}
+
+message DiTGenerationParams {
+  int32 width = 1;
+  int32 height = 2;
+  int32 num_inference_steps = 3;
+  float true_cfg_scale = 4;
+  float guidance_scale = 5;
+  uint32 num_images_per_prompt = 6;
+  // Use optional so has_seed() can distinguish "not set" (stochastic for Cola-DLM)
+  // from "seed=0" (deterministic with base_seed=0).
+  optional int64 seed = 7;
+  int32 max_sequence_length = 8;
+  float strength = 9;
+  bool enable_cfg_renorm = 10;
+  float cfg_renorm_min = 11;
+  int32 num_frames = 12;
+  reserved 13;
+  double video_fps = 14;
+  float guidance_scale_2 = 15;
+  int32 seconds = 16;
+  float boundary_ratio = 17;
+  float flow_shift = 18;
+  uint32 num_videos_per_prompt = 19;
+  // Text diffusion parameters (Cola-DLM)
+  optional int32 max_new_tokens = 20;
+  optional int32 diffusion_steps = 21;
+  optional float temperature = 22;
+  optional int32 top_k = 23;
+  optional float top_p = 24;
+  optional float repetition_penalty = 25;
+  // Explicit flag: true when the client set seed (including seed=0).
+  bool seed_is_set = 26;
+  // Audio generation parameters (LongCat-AudioDiT).
+  optional int32 audio_duration_frames = 27;
+  optional int32 audio_steps = 28;
+  optional string audio_guidance_method = 29;
+  optional int32 audio_sampling_rate = 30;
+  bool enable_cache_dit = 31;
+  CacheDiTParams cache_dit_params = 32;
+}

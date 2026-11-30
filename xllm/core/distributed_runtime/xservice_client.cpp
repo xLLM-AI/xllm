@@ -574,7 +574,7 @@ void XServiceClient::heartbeat() {
 
     heartbeat_callback_registry_.invoke(req);
 
-    xllm_service::proto::Status resp;
+    proto::Status resp;
     std::string master_addr;
     if (!with_master_stub(
             [&](xllm_service::proto::XllmRpcService_Stub* master_stub) {

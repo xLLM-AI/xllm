@@ -15,15 +15,19 @@ limitations under the License.
 
 syntax = "proto3";
 
-option go_package = "jd.com/jd-infer/xllm;xllm";
 package xllm.proto;
 option cc_enable_arenas = true;
 option cc_generic_services = true;
 
 import "common.proto";
-import "tensor.proto";
-import "cache_dit.proto";
-import "disagg_pd.proto";
+import "model_memory_dist.proto";
+
+// Re-export extracted types for callers that import worker.proto.
+import public "dit.proto";
+import public "kv_cache.proto";
+import public "model_execution.proto";
+import public "multimodal.proto";
+import public "tensor.proto";
 
 // NPU: HcclRootInfo
 message CommInfo {
@@ -41,27 +45,6 @@ message DeviceMemory {
   int64 total_memory = 2;
 }
 
-message KVCacheShape {
-  repeated int64 key_cache_shape = 1;
-  repeated int64 value_cache_shape = 2;
-  repeated int64 index_cache_shape = 3;
-  repeated int64 conv_cache_shape = 4;
-  repeated int64 ssm_cache_shape = 5;
-  repeated int64 index_cache_scale_shape = 6;
-  // Capability metadata used by workers to validate transfer/backend support.
-  bool grouped_cache_layout = 7;
-  int32 kpool_layout = 8;
-  repeated int64 kpool_tail_shape = 9;
-  // Physical arena slabs are independent of logical cache ID capacity.
-  int64 shared_slab_count = 10;
-  // Full-only draft layers backed by the target's static shared arena.
-  int64 shared_draft_layers = 11;
-}
-
-message AllocateKVCacheRequest {
-  KVCacheShape kv_cache_shape = 1;
-}
-
 message SleepRequest {
   MasterStatus master_status = 1;
   // Sleep/wakeup retries use the same model-local generation.
@@ -73,386 +56,22 @@ message WakeupRequest {
   repeated string remote_addrs = 2;
   // Per-remote-addr weight segments (index matches remote_addrs)
   // Each entry contains ordered segments to pull from that remote source
-  repeated WakeupWeightSegmentList src_weight_segments = 3;
+  repeated WeightSegmentList src_weight_segments = 3;
   uint64 transition_id = 4;
 }
 
-// A single weight segment for P2P transfer
-message WakeupWeightSegment {
-  uint64 offset = 1;  // Byte offset from source GlobalVirtualMemoryRegion base
-  uint64 size = 2;    // Segment size in bytes
+message AddressInfo {
+  // the ip address of worker process.
+  string address = 1;
+  int32 global_rank = 2;
 }
 
-// List of weight segments for one remote source
-message WakeupWeightSegmentList {
-  repeated WakeupWeightSegment segments = 1;
+message CommUniqueId {
+  bytes comm_unique_id = 1;
 }
 
-message P2PLinkWorkerRequest {
-  string remote_addr = 1; 
-}
-
-message PullKVCacheRequest {
-  reserved 4, 5, 7 to 11;
-
-  uint64 cluster_id = 1;
-  string addr = 6;
-  repeated KVTransferMapping mappings = 12;
-}
-
-enum TransferType {
-  G2H = 0;
-  H2D = 1;
-  D2G = 2;
-  G2D = 3;
-  D2H2G = 4;
-}
-
-// Mirrors xllm::BlockType (core/kv_cache/block/block.h). Numeric values are
-// pinned for RPC compatibility. Enumerator 4 was historically named SINGLE;
-// it is now EMBEDDING to
-// match the C++ enum, with the value pinned at 4 for wire compatibility.
-enum BlockType {
-  KV = 0;
-  SWA = 1;
-  C1 = 6;
-  C2 = 7;
-  C4 = 2;
-  C128 = 3;
-  EMBEDDING = 4;
-  LINEAR = 5;
-}
-
-message BlockTransferInfo {
-  int32 src_block_id = 1;
-  int32 dst_block_id = 2;
-  bytes hash_key = 3;
-  BlockType block_type = 4;
-}
-
-message BlockTransferInfos {
-  uint64 batch_id = 1;
-  TransferType transfer_type = 2;
-  repeated BlockTransferInfo transfer_infos = 3;
-}
-
-message PrefetchUnit {
-  repeated BlockTransferInfo gated_blocks = 1;
-  repeated BlockTransferInfo non_gated_blocks = 2;
-  bool has_non_gated = 3;
-}
-
-message PrefetchRequest {
-  // Keep legacy tags so mixed versions reject unsupported layouts before
-  // opening a stream instead of interpreting incompatible result frames.
-  repeated BlockTransferInfo transfer_infos = 1;
-  repeated uint32 unit_end_offsets = 2;
-  repeated uint32 batch_end_unit_offsets = 3;
-  repeated PrefetchUnit units = 4;
-  uint32 batch_size = 5;
-}
-
-message TransferStatus {
-  uint32 success_cnt = 1;
-}
-
-message WaitForKVBlocksTransferRequest {
-  uint64 batch_id = 1;
-}
-
-message CacheInfo {
-  uint64 cluster_id = 1;
-  uint32 listen_port = 2;
-  string addr = 4;
-}
-
-message ClusterInfo {
-  repeated uint64 cluster_ids = 1;
-  repeated uint32 ports = 3;
-  repeated string addrs = 4;
-}
-
-message InstanceInfo {
-  string name = 1;
-  string rpc_address = 2;
-  string type = 3;
-  repeated uint64 cluster_ids = 4;
-  repeated string addrs = 8;
-  int32 dp_size = 7;
-}
-
-message TransferKVInfo {
-  reserved 2, 3, 7, 8;
-
-  string request_id = 1;
-  int32 dp_rank = 4;
-  InstanceInfo remote_instance_info = 5;
-  // Destination byte offsets in the D-node's GlobalVirtualMemoryRegion (per-layer).
-  // Each layer contains K/V offsets and optional INDEX offsets for all blocks.
-  repeated VirtualKVCacheLayerGlobalOffsets dst_virtual_kv_cache_layer_global_offsets = 6;
-  repeated KVTransferMapping mappings = 22;
-}
-
-message KVTransferMapping {
-  int32 group_id = 1;
-  reserved 2;
-  repeated uint64 local_ids = 3;
-  repeated uint64 remote_ids = 4;
-}
-
-message EplbInfo {
-  int32 prepare_layer_id = 1;
-  repeated int32 expert_ids = 2;
-  int32 update_layer_id = 3;
-  int64 prepare_token = 4;
-};
-
-message RequestSamplingParam {
-  float frequency_penalty = 1;
-  float presence_penalty = 2;
-  float repetition_penalty = 3;
-  float temperature = 4;
-  float top_p = 5;
-  int64 top_k = 6;
-  bool logprobs = 7;
-  int64 top_logprobs = 8;
-  reserved 9;
-  bool is_embeddings = 10;
-  reserved 11, 12;
-  float min_p = 13;
-}
-
-message UniqueTokenIds {
-  repeated int64 unique_token_ids = 1;
-}
-
-message UniqueTokenCounts {
-  repeated int32 unique_token_counts = 1;
-}
-
-message BlockTables {
-  repeated int32 block_tables = 1;
-}
-
-message BlockPair {
-  int32 device_block_id = 1;
-  int32 host_block_id = 2;
-}
-
-message TensorList {
-  repeated Tensor tensors = 1;
-}
-
-message MMValue {
-  oneof value {
-    Tensor single_tensor = 1;
-    TensorList tensor_list = 2;
-  }
-}
-
-message MMItemState {
-  uint32 token_pos_offset = 1;
-  uint32 token_pos_length = 2;
-  Tensor mm_token_mask = 3;
-  bytes schedule_data_key = 4;
-  int32 schedule_data_start_pos = 5;
-  int32 schedule_data_end_pos = 6;
-}
-
-message MMDataItem {
-  uint32 type = 1;
-  map<string, MMValue> dict = 2;
-  MMItemState state = 3;
-  int32 seq_index = 4;
-}
-
-// Preserve the original per-request MMData item vector over brpc/proto.
-message MMDataEntry {
-  uint32 type = 1;
-  bool is_item_vec = 2;
-  repeated MMDataItem items = 3;
-  map<string, MMValue> dict = 4;
-}
-
-message MMData {
-  uint32 type = 1;
-  map<string, MMValue> dict = 2;
-  repeated MMDataEntry entries = 3;
-}
-
-message NamedTensor {
-  string name = 1;
-  Tensor tensor = 2;
-}
-
-message MediaNamedTensor {
-  string name = 1;
-  string modality = 2;
-  Tensor tensor = 3;
-}
-
-message DiTForwardInput {
-  int32 batch_size = 1;
-
-  // Primary input text description for image generation
-  repeated string prompts = 2;
-
-  // Secondary prompt for additional details (e.g., color, lighting)
-  repeated string prompts_2 = 3;
-
-  // Negative prompt to exclude low-quality features
-  repeated string negative_prompts = 4;
-
-  // Secondary negative prompt to exclude additional unwanted features
-  repeated string negative_prompts_2 = 5;
-
-  reserved 6, 7, 8, 9, 10, 11, 12, 13, 14, 15;
-  // generation params
-  DiTGenerationParams generation_params = 16;
-
-  reserved 17;
-
-  reserved 18, 19;
-  optional string audio_prompt_text = 20;
-
-  repeated MediaNamedTensor media_sources = 21;
-  repeated NamedTensor tensor_sources = 22;
-}
-
-message DiTForwardOutput {
-  TensorList tensors = 1;
-  repeated string text_output = 2;
-  TensorList audio_tensors = 3;
-}
-
-message DiTGenerationParams {
-  int32 width = 1;
-  int32 height = 2;
-  int32 num_inference_steps = 3;
-  float true_cfg_scale = 4;
-  float guidance_scale = 5;
-  uint32 num_images_per_prompt = 6;
-  // Use optional so has_seed() can distinguish "not set" (stochastic for Cola-DLM)
-  // from "seed=0" (deterministic with base_seed=0).
-  optional int64 seed = 7;
-  int32 max_sequence_length = 8;
-  float strength = 9;
-  bool enable_cfg_renorm = 10;
-  float cfg_renorm_min = 11;
-  int32 num_frames = 12;
-  reserved 13;
-  double video_fps = 14;
-  float guidance_scale_2 = 15;
-  int32 seconds = 16;
-  float boundary_ratio = 17;
-  float flow_shift = 18;
-  uint32 num_videos_per_prompt = 19;
-  // Text diffusion parameters (Cola-DLM)
-  optional int32 max_new_tokens = 20;
-  optional int32 diffusion_steps = 21;
-  optional float temperature = 22;
-  optional int32 top_k = 23;
-  optional float top_p = 24;
-  optional float repetition_penalty = 25;
-  // Explicit flag: true when the client set seed (including seed=0).
-  bool seed_is_set = 26;
-  // Audio generation parameters (LongCat-AudioDiT).
-  optional int32 audio_duration_frames = 27;
-  optional int32 audio_steps = 28;
-  optional string audio_guidance_method = 29;
-  optional int32 audio_sampling_rate = 30;
-  bool enable_cache_dit = 31;
-  CacheDiTParams cache_dit_params = 32;
-}
-
-message PackedForwardInput {
-  // Versioned raw payload: [magic:uint64][version:uint16][domain:uint8]
-  // [flags:uint8][header_bytes:uint32][descriptor_bytes:uint64]
-  // [tensor_arena_offset:uint64][tensor_arena_bytes:uint64][descriptor][arena].
-  // The arena is 16-byte aligned. Domain 1 is LLM, 2 is VLM, and 4 is DiT.
-  // Workers must use the same runtime schema version. Readers
-  // reject unversioned payloads and unsupported versions before materializing
-  // tensors.
-  // LLM/VLM BRPC calls carry these bytes in request_attachment instead.
-  // An empty payload selects attachment transport; both must not be populated.
-  bytes payload = 1;
-  // Optional token-domain overlap hint, checked against the sampling row
-  // count (SamplingParameters::num_sample_seqs) during worker preparation.
-  // Missing values retain the legacy lazy-unpack path.
-  optional int32 sample_count = 2;
-}
-
-message LLMForwardRequest {
-  PackedForwardInput packed_input = 1;
-}
-
-message VLMForwardRequest {
-  PackedForwardInput packed_input = 1;
-}
-
-message DITForwardRequest {
-  PackedForwardInput packed_input = 1;
-}
-
-message Embeddings {
-  repeated float vals = 1;
-  // FP32 values in the BRPC response attachment; exclusive with vals.
-  message AttachmentSlice {
-    uint64 offset = 1;
-    uint64 count = 2;
-  }
-  AttachmentSlice attachment_slice = 2;
-}
-
-message Token {
-  int64 id = 1;
-  oneof lp {
-    bool empty = 2;
-    float logprob = 3;
-  }
-  repeated int64 top_tokens = 4;
-  repeated float top_logprobs = 5;
-  Embeddings embeddings = 6;
-};
-
-message SpeculativeTokenStats {
-  int64 accepted_tokens = 1;
-  int64 proposed_tokens = 2;
-  int64 verified_rounds = 3;
-}
-
-message SquenceOutput {
-  repeated Token tokens = 1;
-  TensorList mm_embeddings = 2;
-  SpeculativeTokenStats speculative_token_stats = 3;
-}
-
-message JsonObjectOutputError {
-  string sample_sequence_id = 1;
-  string message = 2;
-}
-
-message LLMForwardResponse {
-  repeated SquenceOutput outputs = 2;
-  repeated int64 expert_load_data = 3;
-  int64 prepared_token = 4;
-  reserved 5, 6, 7;
-  repeated JsonObjectOutputError json_object_errors = 9;
-  reserved 10, 11;
-  repeated string failed_request_ids = 12;
-}
-
-message VLMForwardResponse {
-  repeated SquenceOutput outputs = 2;
-  repeated int64 expert_load_data = 3;
-  int64 prepared_token = 4;
-  reserved 5, 6, 7;
-  repeated JsonObjectOutputError json_object_errors = 9;
-  repeated string failed_request_ids = 10;
-}
-
-message DITForwardResponse {
-  DiTForwardOutput dit_forward_output = 1;
+message CommUniqueIdList {
+  repeated CommUniqueId comm_unique_ids = 1;
 }
 
 // master create Collective service

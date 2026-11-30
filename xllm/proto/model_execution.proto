@@ -1,0 +1,142 @@
+/* Copyright 2026 The xLLM Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+syntax = "proto3";
+
+package xllm.proto;
+option cc_enable_arenas = true;
+
+import "dit.proto";
+import "tensor.proto";
+
+message EplbInfo {
+  int32 prepare_layer_id = 1;
+  repeated int32 expert_ids = 2;
+  int32 update_layer_id = 3;
+  int64 prepare_token = 4;
+};
+
+message RequestSamplingParam {
+  float frequency_penalty = 1;
+  float presence_penalty = 2;
+  float repetition_penalty = 3;
+  float temperature = 4;
+  float top_p = 5;
+  int64 top_k = 6;
+  bool logprobs = 7;
+  int64 top_logprobs = 8;
+  reserved 9;
+  bool is_embeddings = 10;
+  reserved 11, 12;
+  float min_p = 13;
+}
+
+message UniqueTokenIds {
+  repeated int64 unique_token_ids = 1;
+}
+
+message UniqueTokenCounts {
+  repeated int32 unique_token_counts = 1;
+}
+
+message PackedForwardInput {
+  // Versioned raw payload: [magic:uint64][version:uint16][domain:uint8]
+  // [flags:uint8][header_bytes:uint32][descriptor_bytes:uint64]
+  // [tensor_arena_offset:uint64][tensor_arena_bytes:uint64][descriptor][arena].
+  // The arena is 16-byte aligned. Domain 1 is LLM, 2 is VLM, and 4 is DiT.
+  // Workers must use the same runtime schema version. Readers
+  // reject unversioned payloads and unsupported versions before materializing
+  // tensors.
+  // LLM/VLM BRPC calls carry these bytes in request_attachment instead.
+  // An empty payload selects attachment transport; both must not be populated.
+  bytes payload = 1;
+  // Optional token-domain overlap hint, checked against the sampling row
+  // count (SamplingParameters::num_sample_seqs) during worker preparation.
+  // Missing values retain the legacy lazy-unpack path.
+  optional int32 sample_count = 2;
+}
+
+message LLMForwardRequest {
+  PackedForwardInput packed_input = 1;
+}
+
+message VLMForwardRequest {
+  PackedForwardInput packed_input = 1;
+}
+
+message DITForwardRequest {
+  PackedForwardInput packed_input = 1;
+}
+
+message Embeddings {
+  repeated float vals = 1;
+  // FP32 values in the BRPC response attachment; exclusive with vals.
+  message AttachmentSlice {
+    uint64 offset = 1;
+    uint64 count = 2;
+  }
+  AttachmentSlice attachment_slice = 2;
+}
+
+message Token {
+  int64 id = 1;
+  oneof lp {
+    bool empty = 2;
+    float logprob = 3;
+  }
+  repeated int64 top_tokens = 4;
+  repeated float top_logprobs = 5;
+  Embeddings embeddings = 6;
+};
+
+message SpeculativeTokenStats {
+  int64 accepted_tokens = 1;
+  int64 proposed_tokens = 2;
+  int64 verified_rounds = 3;
+}
+
+message SquenceOutput {
+  repeated Token tokens = 1;
+  TensorList mm_embeddings = 2;
+  SpeculativeTokenStats speculative_token_stats = 3;
+}
+
+message JsonObjectOutputError {
+  string sample_sequence_id = 1;
+  string message = 2;
+}
+
+message LLMForwardResponse {
+  repeated SquenceOutput outputs = 2;
+  repeated int64 expert_load_data = 3;
+  int64 prepared_token = 4;
+  reserved 5, 6, 7;
+  repeated JsonObjectOutputError json_object_errors = 9;
+  reserved 10, 11;
+  repeated string failed_request_ids = 12;
+}
+
+message VLMForwardResponse {
+  repeated SquenceOutput outputs = 2;
+  repeated int64 expert_load_data = 3;
+  int64 prepared_token = 4;
+  reserved 5, 6, 7;
+  repeated JsonObjectOutputError json_object_errors = 9;
+  repeated string failed_request_ids = 10;
+}
+
+message DITForwardResponse {
+  DiTForwardOutput dit_forward_output = 1;
+}

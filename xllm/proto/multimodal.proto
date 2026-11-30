@@ -15,14 +15,77 @@ limitations under the License.
 
 syntax = "proto3";
 
-option go_package = "jd.com/jd-infer/xllm;xllm";
 package xllm.proto;
 
 import "common.proto";
 import "chat.proto";
 import "google/protobuf/struct.proto";
 import "tensor.proto";
-import "embedding_data.proto";
+import "embedding.proto";
+
+// References binary bytes appended after the JSON request body.
+message BinaryRef {
+  // Byte offset relative to the start of the binary attachment.
+  uint64 offset = 1;
+
+  // Number of bytes in the referenced payload.
+  uint64 length = 2;
+}
+
+message MediaSource {
+  // Transport encoding: "base64" or "binary".
+  string type = 1;
+
+  // Optional semantic name, such as "prompt_audio", "audio", or "video".
+  optional string name = 2;
+
+  // Base64-encoded media container bytes.
+  string base64 = 3;
+
+  // Media container bytes in the binary attachment.
+  optional BinaryRef binary = 4;
+
+  // Media modality. Supported values are "image", "video", and "audio".
+  // An empty value defaults to "image" for backward compatibility.
+  string modality = 5;
+}
+
+message MMValue {
+  oneof value {
+    Tensor single_tensor = 1;
+    TensorList tensor_list = 2;
+  }
+}
+
+message MMItemState {
+  uint32 token_pos_offset = 1;
+  uint32 token_pos_length = 2;
+  Tensor mm_token_mask = 3;
+  bytes schedule_data_key = 4;
+  int32 schedule_data_start_pos = 5;
+  int32 schedule_data_end_pos = 6;
+}
+
+message MMDataItem {
+  uint32 type = 1;
+  map<string, MMValue> dict = 2;
+  MMItemState state = 3;
+  int32 seq_index = 4;
+}
+
+// Preserve the original per-request MMData item vector over brpc/proto.
+message MMDataEntry {
+  uint32 type = 1;
+  bool is_item_vec = 2;
+  repeated MMDataItem items = 3;
+  map<string, MMValue> dict = 4;
+}
+
+message MMData {
+  uint32 type = 1;
+  map<string, MMValue> dict = 2;
+  repeated MMDataEntry entries = 3;
+}
 
 message ImageURL {
   string url = 1;
@@ -190,4 +253,23 @@ message MMChatRequest {
   repeated int32 allowed_token_ids = 48;
   repeated string bad_words = 49;
   optional ResponseFormat response_format = 50;
+}
+
+message MMEmbeddingRequest {
+  // ID of the model to use. You can use the ListModels endpoint to list available models.
+  string model = 1;
+
+  repeated MMChatMessage messages = 3;
+
+  // The number of dimensions the resulting output embeddings should have. Only supported in text-embedding-3 and later models.
+  optional int32 dimensions = 6;
+
+  // The format to return the embeddings in. Can be either float or base64.
+  // [default = "float"]
+  optional string encoding_format = 7;
+
+  // A unique identifier representing your end-user, which can help OpenAI to monitor and detect abuse.
+  optional string user = 8;
+
+  optional string service_request_id = 9;
 }

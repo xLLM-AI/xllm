@@ -15,10 +15,9 @@ limitations under the License.
 
 syntax = "proto3";
 
-option go_package = "jd.com/jd-infer/xllm;xllm";
 package xllm.proto;
 
-import "common.proto";
+import "multimodal.proto";
 import "tensor.proto";
 import "cache_dit.proto";
 

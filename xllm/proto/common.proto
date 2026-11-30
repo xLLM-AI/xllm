@@ -15,33 +15,7 @@ limitations under the License.
 
 syntax = "proto3";
 
-option go_package = "jd.com/jd-infer/xllm;xllm";
 package xllm.proto;
-
-import "google/protobuf/struct.proto";
-
-message Function {
-  string name = 1;
-  string description = 2;
-  google.protobuf.Struct parameters = 3;
-}
-
-message Tool {
-  string type = 1;  // "function"
-  Function function = 2;
-}
-
-message ToolCall {
-  optional uint32 index = 1;
-  optional string id = 2;
-  string type = 3;  // "function"
-  FunctionCall function = 4;
-}
-
-message FunctionCall {
-  string name = 1;
-  string arguments = 2;  // JSON string
-}
 
 enum Priority {
   DEFAULT = 0;
@@ -52,7 +26,6 @@ enum Priority {
 
   LOW = 3;
 }
-
 
 message Usage {
   // the number of tokens in the prompt.
@@ -113,47 +86,6 @@ message Routing {
 }
 
 message Empty {}
-
-// References binary bytes appended after the JSON request body.
-message BinaryRef {
-  // Byte offset relative to the start of the binary attachment.
-  uint64 offset = 1;
-
-  // Number of bytes in the referenced payload.
-  uint64 length = 2;
-}
-
-message MediaSource {
-  // Transport encoding: "base64" or "binary".
-  string type = 1;
-
-  // Optional semantic name, such as "prompt_audio", "audio", or "video".
-  optional string name = 2;
-
-  // Base64-encoded media container bytes.
-  string base64 = 3;
-
-  // Media container bytes in the binary attachment.
-  optional BinaryRef binary = 4;
-
-  // Media modality. Supported values are "image", "video", and "audio".
-  // An empty value defaults to "image" for backward compatibility.
-  string modality = 5;
-}
-
-message AddressInfo {
-  // the ip address of worker process.
-  string address = 1;
-  int32 global_rank = 2;
-}
-
-message CommUniqueId {
-  bytes comm_unique_id = 1;
-}
-
-message CommUniqueIdList {
-  repeated CommUniqueId comm_unique_ids = 1;
-}
 
 enum MasterStatus {
   WAKEUP = 0;

@@ -15,7 +15,6 @@ limitations under the License.
 
 syntax = "proto3";
 
-option go_package = "jd.com/jd-infer/xllm;xllm";
 package xllm.proto;
 
 message Parameter
@@ -47,4 +46,8 @@ message Tensor {
   repeated int64 shape = 3;
   TensorContents contents = 4;           
   map<string, Parameter> parameters = 5;
+}
+
+message TensorList {
+  repeated Tensor tensors = 1;
 }

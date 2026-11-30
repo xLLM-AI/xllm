@@ -15,10 +15,10 @@ limitations under the License.
 
 syntax = "proto3";
 
-option go_package = "jd.com/jd-infer/xllm;xllm";
 package xllm.proto;
 
 import "common.proto";
+import "multimodal.proto";
 
 // Duration usage returned by /v1/audio/transcriptions (OpenAI shape).
 message AudioUsage {
