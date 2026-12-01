@@ -202,15 +202,22 @@ class Block final {
   uint8_t hash_value_[XXH3_128BITS_HASH_VALUE_LEN];
 };
 
-// Pin transfer aliases beyond their sequence owner's lifetime. Managers must
-// outlive the lease, as they do for ordinary Block aliases.
+// Pin cache aliases through transfer or forward completion. A forward lease
+// can share transfer leases whose callbacks may finish independently.
+// Managers must outlive the lease, as they do for ordinary Block aliases.
 class KVCacheBlockLease final {
  public:
-  explicit KVCacheBlockLease(std::vector<Block> blocks);
+  explicit KVCacheBlockLease(
+      std::vector<Block> blocks,
+      std::vector<std::shared_ptr<KVCacheBlockLease>> transfer_leases = {});
   ~KVCacheBlockLease();
+
+  KVCacheBlockLease(const KVCacheBlockLease&) = delete;
+  KVCacheBlockLease& operator=(const KVCacheBlockLease&) = delete;
 
  private:
   std::vector<Block> blocks_;
+  std::vector<std::shared_ptr<KVCacheBlockLease>> transfer_leases_;
 };
 
 // equal operator, mainly used for testing
