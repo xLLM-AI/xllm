@@ -63,7 +63,7 @@ class DisaggPDConnector final : public PDConnector, private KVConnector {
                                const InstanceInfo& prefill,
                                const std::string& transfer_mode,
                                bool include_linear,
-                               bool requires_bootstrap_hidden) override;
+                               bool requires_eagle_draft_input) override;
   bool complete_receive(Request& request,
                         Sequence& sequence,
                         const std::string& transfer_mode,

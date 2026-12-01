@@ -62,7 +62,7 @@ class PDConnector {
                                        const InstanceInfo& prefill,
                                        const std::string& transfer_mode,
                                        bool include_linear,
-                                       bool requires_bootstrap_hidden) = 0;
+                                       bool requires_eagle_draft_input) = 0;
   virtual bool complete_receive(Request& request,
                                 Sequence& sequence,
                                 const std::string& transfer_mode,

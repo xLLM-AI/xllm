@@ -407,11 +407,6 @@ std::shared_ptr<Request> ProfileManager::try_generate_single_decode_request(
       generated_token == eos_token_id ? generated_token + 1 : generated_token;
   sequence->append_token(Token(generated_token));
 
-  // Synthetic decode requests must carry the same bootstrap geometry as real
-  // requests, including the concatenated Target layers consumed by block
-  // drafts.
-  prepare_warmup_decode_sequence(sequence, model_args, num_speculative_tokens);
-
   CHECK_EQ(sequence->num_generated_tokens(), 1)
       << "Decode profiling request should start with one generated token.";
 

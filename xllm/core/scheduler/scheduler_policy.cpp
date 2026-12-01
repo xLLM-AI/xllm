@@ -193,7 +193,6 @@ bool SchedulerPolicy::collect_terminal(
     state.release_failed_request(request);
   }
   clear_kv_allocation_failures(request.get());
-  clear_mtp_bootstrap(*request, state.options);
   state.kv_cache_manager->deallocate(request.get());
   finished.emplace_back(std::move(request));
   return true;
@@ -395,7 +394,6 @@ SchedulerPolicy::schedule_one_prefill_request(
       state.release_failed_request(request);
     }
     clear_kv_allocation_failures(request.get());
-    clear_mtp_bootstrap(*request, state.options);
     state.kv_cache_manager->deallocate(request.get());
     state.output_dispatcher->process_failed_request(
         request,
@@ -958,7 +956,6 @@ void SchedulerPolicy::enqueue_decode_restore(
       (options.num_speculative_tokens() == 0 ||
        SpeculativeConfig::is_mtp_algorithm(options.speculative_algorithm()));
   if (should_wait) {
-    clear_mtp_bootstrap(*request, state.options);
   }
   state.kv_cache_manager->deallocate(request.get());
   request->set_preempted();
@@ -1025,7 +1022,6 @@ void SchedulerPolicy::handle_abnormal_decode_request(
     // Reject only a permanent token-budget or static-capacity limit.
     queue->pop_top();
     clear_kv_allocation_failures(request.get());
-    clear_mtp_bootstrap(*request, state.options);
     state.kv_cache_manager->deallocate(request.get());
     if (budget_exhausted) {
       state.output_dispatcher->process_failed_request(
@@ -1058,7 +1054,6 @@ void SchedulerPolicy::handle_unschedulable_head(
       state.release_failed_request(request);
     }
     clear_kv_allocation_failures(request.get());
-    clear_mtp_bootstrap(*request, state.options);
     state.kv_cache_manager->deallocate(request.get());
     if (blocks_exhausted) {
       LOG(ERROR) << "Request prompt is too long, no enough memory to schedule "
@@ -1145,16 +1140,6 @@ void SchedulerPolicy::cache_in_batch_prefix(
     const size_t max_handle_num_tokens =
         sequence->kv_state().kv_cache_tokens_num() + token_budgets[i];
     state.kv_cache_manager->publish_prefix(sequence, max_handle_num_tokens);
-  }
-}
-
-void clear_mtp_bootstrap(Request& request, const SchedulerOptions& options) {
-  if (!options.enable_disagg_pd() || options.num_speculative_tokens() <= 0 ||
-      request.sequences().empty()) {
-    return;
-  }
-  if (Sequence* sequence = request.sequences().front().get()) {
-    sequence->clear_mtp_bootstrap_embedding();
   }
 }
 

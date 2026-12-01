@@ -69,22 +69,14 @@ class EmbeddingCache final {
 
   DISALLOW_COPY_AND_ASSIGN(EmbeddingCache);
 
-  // Seed target context from prefill output or PD handoff. The embeddings
-  // contain one selected hidden row per sequence; draft output is excluded.
+  // Seed target context from prefill output. The embeddings contain one
+  // selected hidden row per sequence; draft output is excluded.
   void write_prefill_target_context(const std::vector<int32_t>& embedding_ids,
                                     const std::vector<std::string>& request_ids,
                                     Slice<int64_t> next_tokens,
                                     const torch::Tensor& embeddings,
                                     const torch::Tensor& logits_indices,
                                     const torch::Tensor& target_positions);
-
-  // Seeds PD handoff context without replacing an active request tail.
-  void write_mtp_bootstrap_context(int32_t embedding_id,
-                                   const std::string& request_id,
-                                   int32_t token_id,
-                                   const torch::Tensor& embedding,
-                                   const torch::Tensor& target_position);
-
   // Writes target validate output after rejection sampling. accepted_tokens is
   // a contiguous accepted prefix padded by -1; target_hidden_states keeps the
   // corresponding target hidden states for the next draft extend input.

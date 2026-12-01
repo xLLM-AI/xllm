@@ -547,7 +547,7 @@ bool PDScheduler::decode_recv_first_generation(
     std::vector<KVTransferMapping> source_mappings,
     int32_t src_dp_size,
     int32_t src_dp_rank,
-    torch::Tensor mtp_bootstrap_embedding,
+    EagleDraftInput eagle_draft_input,
     int32_t num_cached_tokens,
     int32_t mrope_position_delta) {
   Timer receive_timer;
@@ -581,20 +581,27 @@ bool PDScheduler::decode_recv_first_generation(
   }
   request->record_num_prefix_cache_tokens(
       static_cast<size_t>(num_cached_tokens));
-  if (options_.num_speculative_tokens() > 0 &&
-      SpeculativeConfig::is_eagle_family(options_.speculative_algorithm())) {
+  const bool requires_eagle_draft_input =
+      options_.num_speculative_tokens() > 0 &&
+      SpeculativeConfig::is_eagle_family(options_.speculative_algorithm());
+  if (requires_eagle_draft_input) {
     if (sequence->get_embedding_block_id() < 0) {
-      LOG(ERROR) << "Invalid MTP bootstrap slot, request_id: " << req_id;
+      LOG(ERROR) << "Invalid Eagle draft slot, request_id: " << req_id;
       return false;
     }
-    if (!mtp_bootstrap_embedding.defined()) {
-      LOG(ERROR) << "Missing MTP bootstrap embedding, request_id: " << req_id;
+    if (!eagle_draft_input.defined() ||
+        eagle_draft_input.draft_logits_.defined() !=
+            options_.enable_probabilistic_draft() ||
+        eagle_draft_input.draft_token_ids_.item<int32_t>() < 0) {
+      LOG(ERROR) << "Missing or invalid Eagle draft input, request_id: "
+                 << req_id;
       return false;
     }
-
-    sequence->update_mtp_bootstrap_embedding(mtp_bootstrap_embedding);
   }
 
+  if (requires_eagle_draft_input) {
+    sequence->set_eagle_draft_input(std::move(eagle_draft_input));
+  }
   sequence->set_mrope_position_delta(mrope_position_delta);
   restore_disaggregated_latency(request.get(),
                                 time_to_first_token_latency_seconds,

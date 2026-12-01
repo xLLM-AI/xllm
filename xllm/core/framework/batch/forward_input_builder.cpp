@@ -119,8 +119,6 @@ ForwardInputBuilder::ForwardInputBuilder(
   }
   state_.seq_lens.reserve(data.sequences.size());
   state_.q_seq_lens.reserve(data.sequences.size());
-  state_.mtp_bootstrap_embeddings.reserve(data.sequences.size());
-  state_.mtp_bootstrap_row_idxes.reserve(data.sequences.size());
   state_.batch_forward_type = data.forward_type;
 }
 
@@ -280,10 +278,10 @@ void ForwardInputBuilder::process_sequences_multithreaded() {
     append(state_.request_ids, state.request_ids);
     append(state_.extra_token_ids, state.extra_token_ids);
     append(state_.eplb_decode_token_mask, state.eplb_decode_token_mask);
-    for (int32_t row_idx : state.mtp_bootstrap_row_idxes) {
-      state_.mtp_bootstrap_row_idxes.emplace_back(row_offset + row_idx);
+    for (auto& context : state.scheduled_eagle_draft_inputs_) {
+      context.batch_index_ += row_offset;
+      state_.scheduled_eagle_draft_inputs_.emplace_back(std::move(context));
     }
-    append(state_.mtp_bootstrap_embeddings, state.mtp_bootstrap_embeddings);
     append(state_.scheduled_mm_data_vec, state.scheduled_mm_data_vec);
 
     int32_t paged_kv_indptr_offset = state_.paged_kv_indptr.back();
@@ -453,24 +451,16 @@ void ForwardInputBuilder::extract_tokens_and_positions(Sequence* sequence,
     state.extra_token_ids.emplace_back(-1);
     state.embedding_ids.emplace_back(sequence->get_embedding_block_id());
     state.request_ids.emplace_back(sequence->request_id());
-    torch::Tensor mtp_bootstrap = sequence->get_mtp_bootstrap_embedding();
-    if (state.batch_forward_type.is_decode() && mtp_bootstrap.defined()) {
-      const int32_t token_id = token_ids[n_kv_cache_tokens];
-      const bool is_fake_token = token_id < 0;
-      if (is_fake_token) {
+    if (state.batch_forward_type.is_decode() &&
+        sequence->eagle_draft_input().defined()) {
+      if (token_ids[n_kv_cache_tokens] < 0) {
         CHECK(sequence->enable_schedule_overlap())
-            << "MTP bootstrap fake token is only allowed with schedule "
-            << "overlap";
+            << "Eagle draft input with a fake token requires schedule overlap.";
       } else {
-        if (mtp_bootstrap.dim() == 1) {
-          mtp_bootstrap = mtp_bootstrap.unsqueeze(/*dim=*/0);
-        } else {
-          CHECK(mtp_bootstrap.dim() == 2 && mtp_bootstrap.size(0) == 1)
-              << "MTP bootstrap embedding should be [hidden] or [1, hidden]";
-        }
-        state.mtp_bootstrap_row_idxes.emplace_back(state.embedding_ids.size() -
-                                                   1);
-        state.mtp_bootstrap_embeddings.emplace_back(std::move(mtp_bootstrap));
+        state.scheduled_eagle_draft_inputs_.emplace_back(
+            ScheduledEagleDraftInput{
+                static_cast<int32_t>(state.embedding_ids.size() - 1),
+                sequence});
       }
     }
   } else {
@@ -797,14 +787,30 @@ ForwardInput ForwardInputBuilder::build_forward_input() {
   input_params.embedding.full_block_lease_epochs =
       std::move(state_.full_block_lease_epochs);
   input_params.embedding.extra_token_ids = std::move(state_.extra_token_ids);
-  if (!state_.mtp_bootstrap_embeddings.empty()) {
-    input_params.embedding.mtp_bootstrap_row_idxes =
-        std::move(state_.mtp_bootstrap_row_idxes);
-    input_params.embedding.mtp_bootstrap_embeddings =
-        torch::cat(state_.mtp_bootstrap_embeddings, /*dim=*/0);
-    for (Sequence* sequence : sequences_) {
-      sequence->clear_mtp_bootstrap_embedding();
+  const auto& scheduled_eagle_draft_inputs =
+      state_.scheduled_eagle_draft_inputs_;
+  auto& embedding = input_params.embedding;
+  if (scheduled_eagle_draft_inputs.size() == 1) {
+    const auto& [batch_index, sequence] = scheduled_eagle_draft_inputs.front();
+    embedding.eagle_draft_input_indices_.emplace_back(batch_index);
+    embedding.eagle_draft_input_ = sequence->take_eagle_draft_input();
+  } else if (!scheduled_eagle_draft_inputs.empty()) {
+    std::vector<torch::Tensor> draft_token_ids, draft_hidden_states,
+        draft_logits;
+    for (const auto& [batch_index, sequence] : scheduled_eagle_draft_inputs) {
+      embedding.eagle_draft_input_indices_.emplace_back(batch_index);
+      auto draft_input = sequence->take_eagle_draft_input();
+      draft_token_ids.emplace_back(std::move(draft_input.draft_token_ids_));
+      draft_hidden_states.emplace_back(
+          std::move(draft_input.draft_hidden_states_));
+      if (draft_input.draft_logits_.defined()) {
+        draft_logits.emplace_back(std::move(draft_input.draft_logits_));
+      }
     }
+    embedding.eagle_draft_input_ = {
+        torch::cat(draft_token_ids),
+        torch::cat(draft_hidden_states),
+        draft_logits.empty() ? torch::Tensor() : torch::cat(draft_logits)};
   }
   input_params.meta.batch_id = batch_id_;
   if (options_.build_eplb_decode_token_mask) {

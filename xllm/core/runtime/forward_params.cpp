@@ -225,8 +225,12 @@ bool materialize_contiguous_input(const ForwardInput& source,
                 target_embedding.input_embedding) ||
       !plan.add(source_embedding.linear_state_indices,
                 target_embedding.linear_state_indices) ||
-      !plan.add(source_embedding.mtp_bootstrap_embeddings,
-                target_embedding.mtp_bootstrap_embeddings) ||
+      !plan.add(source_embedding.eagle_draft_input_.draft_token_ids_,
+                target_embedding.eagle_draft_input_.draft_token_ids_) ||
+      !plan.add(source_embedding.eagle_draft_input_.draft_hidden_states_,
+                target_embedding.eagle_draft_input_.draft_hidden_states_) ||
+      !plan.add(source_embedding.eagle_draft_input_.draft_logits_,
+                target_embedding.eagle_draft_input_.draft_logits_) ||
       !plan.add(source_params.graph.attn_mask, target_params.graph.attn_mask) ||
       !plan.add(source_params.graph.tiling_data,
                 target_params.graph.tiling_data) ||
@@ -244,7 +248,7 @@ bool materialize_contiguous_input(const ForwardInput& source,
   target.sampling_params = source.sampling_params;
   target_embedding.input_embedding = torch::Tensor();
   target_embedding.linear_state_indices = torch::Tensor();
-  target_embedding.mtp_bootstrap_embeddings = torch::Tensor();
+  target_embedding.eagle_draft_input_ = {};
   target_params.graph.attn_mask = torch::Tensor();
   target_params.graph.tiling_data = torch::Tensor();
 

@@ -31,6 +31,7 @@ limitations under the License.
 #include "core/common/types.h"
 #include "core/framework/eplb/eplb_info.h"
 #include "core/framework/model/seq_lens.h"
+#include "core/framework/speculative/eagle_draft_input.h"
 #include "core/kv_cache/block/block.h"
 #include "core/platform/layer_synchronizer.h"
 #if defined(USE_NPU)
@@ -314,9 +315,8 @@ class EmbeddingInput final {
   // extra token ids for each sequence, and -1 for last chunk
   std::vector<int32_t> extra_token_ids;
 
-  // Pending PD handoff bootstrap rows for the first MTP decode step.
-  std::vector<int32_t> mtp_bootstrap_row_idxes;
-  torch::Tensor mtp_bootstrap_embeddings;
+  std::vector<int32_t> eagle_draft_input_indices_;
+  EagleDraftInput eagle_draft_input_;
 
   EmbeddingInput to(const torch::Device& device) const {
     EmbeddingInput out;
@@ -332,9 +332,8 @@ class EmbeddingInput final {
     out.full_block_lease_epochs = full_block_lease_epochs;
     out.request_ids = request_ids;
     out.extra_token_ids = extra_token_ids;
-    out.mtp_bootstrap_row_idxes = mtp_bootstrap_row_idxes;
-    out.mtp_bootstrap_embeddings =
-        safe_to(mtp_bootstrap_embeddings, device, true);
+    out.eagle_draft_input_indices_ = eagle_draft_input_indices_;
+    out.eagle_draft_input_ = eagle_draft_input_.to(device);
     return out;
   }
 };

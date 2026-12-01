@@ -53,7 +53,6 @@ void update_sequence_embedding(Sequence* seq, const torch::Tensor& embedding) {
   }
   torch::Tensor cur_seq_embed = safe_to(embedding, torch::kFloat32);
   seq->update_embeddings(cur_seq_embed);
-  seq->update_mtp_bootstrap_embedding(cur_seq_embed);
 }
 
 void fail_requests(const std::vector<Sequence*>& sequences,
@@ -170,10 +169,8 @@ void BatchOutputHandler::process_sample_output(
       continue;
     }
 
-    const bool missing_output = output_idx >= raw_output.outputs.size();
-    const bool empty_output =
-        !missing_output && raw_output.outputs[output_idx].tokens.empty();
-    if (missing_output || empty_output) {
+    if (output_idx >= raw_output.outputs.size() ||
+        raw_output.outputs[output_idx].tokens.empty()) {
       if (target.from_sample_slot) {
         append_token_for_sequence(
             seq, make_empty_logprob_placeholder(*seq), 0, replace_fake_token);
@@ -194,7 +191,9 @@ void BatchOutputHandler::process_sample_output(
       if (!raw_token.embeddings.empty()) {
         torch::Tensor embeddings = torch::tensor(raw_token.embeddings);
         seq->update_embeddings(embeddings);
-        seq->update_mtp_bootstrap_embedding(embeddings);
+      }
+      if (token_idx == 0 && raw_sample_output.eagle_draft_input_.defined()) {
+        seq->set_eagle_draft_input(raw_sample_output.eagle_draft_input_);
       }
       // Speculative decoding may append an EOS token at the beginning,
       // followed by bonus tokens, causing the sequence stopping check to fail.
@@ -306,9 +305,12 @@ void BatchOutputHandler::process_sample_output(
 
     const Token token =
         sample_output.token_at(static_cast<int64_t>(output_idx));
-
-    // always append a token, maybe true or fake token
     append_token_for_sequence(seq, token, 0, replace_fake_token);
+    if (sample_output.eagle_draft_input_.defined() &&
+        !seq->error_status().has_value()) {
+      seq->set_eagle_draft_input(
+          sample_output.eagle_draft_input_.select(output_idx));
+    }
   }
   finish_sample_output(action);
 }
