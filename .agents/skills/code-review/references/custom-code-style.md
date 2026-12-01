@@ -48,3 +48,41 @@ try {
   return forward_eager(model, params);
 }
 ```
+
+## 3. Contracts and Reuse
+
+- **Boundary validation and invariants.** Validate inputs at the owning
+  boundary. Omit redundant checks and assertions for invariants already
+  guaranteed by the type or validated input. Verify the invariant on every
+  supported path, including after intervening state changes.
+- **Boolean simplification.** Remove redundant predicates whose truth value is
+  implied by another term in the condition or by preceding control flow.
+  Preserve required side effects and short-circuit behavior.
+- **Minimal interfaces.** Pass only independent inputs. Do not pass or accept
+  parameters that the callee can derive from its arguments or owned state.
+  Derive those values inside the function. Keep distinct inputs, such as a
+  valid length that a padded view does not carry.
+- **API reuse.** Reuse existing xLLM APIs and extension points, standard
+  library facilities, and APIs from existing dependencies. Verify ownership,
+  failure semantics, and execution cost when substituting an implementation.
+
+## 4. Naming
+
+Use established domain terminology. Keep terms consistent across layers while
+the meaning and unit stay the same.
+
+For example, prefer `batch`, `request`, `token`, `block`, `page`, or `slot`
+rather than `row`. Prefer `layout` rather than `plan` for shape, strides, or
+storage mapping. Prefer `metadata` rather than `spec` for descriptive data
+passed to an operation.
+
+## 5. Comments and Tests
+
+- Skip comments and tests for straightforward logic. Document non-obvious
+  constraints.
+- **Regression coverage.** Add focused tests for observable behavior or
+  regressions that existing coverage would miss. Verify the intended execution
+  path when a fallback could also pass.
+- **Test scaffolding.** Exercise production entry points. Keep fixtures, stubs,
+  and helpers used only by tests in test targets. Check registries and other
+  indirect callers before classifying production code as test-only.
