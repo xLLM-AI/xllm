@@ -170,6 +170,7 @@ class MiniMaxH3Denoiser(nn.Module):
         laser_attention_enabled: bool = False,
     ) -> None:
         super().__init__()
+        self._tp = tp
         self._sp = sp
         self._laser: _LaserAttention | None = None
         if laser_attention_enabled:
@@ -208,6 +209,8 @@ class MiniMaxH3Denoiser(nn.Module):
         model.time_embedder.linear_1 = ParallelLinear(model.time_embedder.linear_1, tp)
         model.time_embedder.linear_2 = ParallelLinear(model.time_embedder.linear_2, tp, row=True)
         model.norm_out.linear = ParallelLinear(model.norm_out.linear, tp, gather=True)
+        model.proj_out = ParallelLinear(model.proj_out, tp)
+        model.audio_proj_out = ParallelLinear(model.audio_proj_out, tp)
 
         def weight_dtype(name: str) -> torch.dtype:
             fp32 = ("proj_in", "audio_proj_in", "proj_out", "audio_proj_out", "time_embedder")
@@ -270,9 +273,30 @@ class MiniMaxH3Denoiser(nn.Module):
             for block in model.transformer_blocks:
                 hidden = _forward_block(block, hidden, sp=self._sp, laser=self._laser, **block_kwargs)
 
-        hidden = self._sp.gather(hidden.contiguous())[:, : layout.tags.numel()]
-        hidden = model.norm_out(hidden, temb, timestep_indices).float()
+        return self._project_output(hidden, temb, timestep_indices, conditioning)
+
+    def _project_output(
+        self,
+        hidden: torch.Tensor,
+        temb: torch.Tensor,
+        timestep_indices: torch.Tensor,
+        conditioning: PackedConditioning,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        model = self.model
+        layout = conditioning.layout
+        padding = conditioning.padded_rows - layout.tags.numel()
+        local_timesteps = F.pad(timestep_indices, (0, padding)).narrow(
+            0, conditioning.local_start, conditioning.local_rows
+        )
+        hidden = model.norm_out(hidden, temb, local_timesteps).float()
+        video = model.proj_out(hidden)
+        audio = model.audio_proj_out(hidden)
+        # Equal-length SP shards retain packed row order, including text and
+        # padding. Gather only TP-local predictions, then discard unused rows
+        # before gathering the output columns across TP ranks.
+        predictions = self._sp.gather(torch.cat((video, audio), dim=-1))
+        video, audio = predictions.split((video.size(-1), audio.size(-1)), dim=-1)
         return (
-            model.proj_out(hidden.index_select(1, layout.video_indices)),
-            model.audio_proj_out(hidden.index_select(1, layout.audio_indices)),
+            self._tp.gather(video.index_select(1, layout.video_indices).contiguous()),
+            self._tp.gather(audio.index_select(1, layout.audio_indices).contiguous()),
         )
