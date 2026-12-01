@@ -35,16 +35,22 @@ target_include_directories(native_extension INTERFACE
   $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/xllm/core>
   $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/xllm/proto>
 )
+# Torch bundles an older Protobuf; generated xLLM headers need the selected one.
+target_include_directories(native_extension SYSTEM BEFORE INTERFACE
+  $<TARGET_PROPERTY:protobuf::libprotobuf,INTERFACE_INCLUDE_DIRECTORIES>
+)
 target_link_libraries(native_extension INTERFACE
   torch
-  glog::glog
-  gflags::gflags
-  Folly::folly
-  Boost::boost
-  protobuf::libprotobuf
-  absl::flat_hash_map
-  absl::strings
-  nlohmann_json::nlohmann_json
+  # These dependencies provide headers and compiler settings. Their runtime
+  # state belongs to the host; linking static copies duplicates global flags.
+  $<COMPILE_ONLY:glog::glog>
+  $<COMPILE_ONLY:gflags::gflags>
+  $<COMPILE_ONLY:Folly::folly>
+  $<COMPILE_ONLY:Boost::boost>
+  $<COMPILE_ONLY:protobuf::libprotobuf>
+  $<COMPILE_ONLY:absl::flat_hash_map>
+  $<COMPILE_ONLY:absl::strings>
+  $<COMPILE_ONLY:nlohmann_json::nlohmann_json>
 )
 separate_arguments(_xllm_native_torch_options NATIVE_COMMAND "${TORCH_CXX_FLAGS}")
 target_compile_options(native_extension INTERFACE ${_xllm_native_torch_options})
@@ -90,25 +96,25 @@ if(USE_CUDA OR USE_MUSA)
   target_compile_definitions(native_extension INTERFACE TORCH_CUDA=1)
 endif()
 
-install(TARGETS native_extension EXPORT XLLMNativeTargets)
+install(TARGETS native_extension EXPORT XLLMNativeTargets COMPONENT native_sdk)
 install(EXPORT XLLMNativeTargets NAMESPACE XLLM::
-  DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/XLLMNative)
+  DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/XLLMNative COMPONENT native_sdk)
 install(DIRECTORY ${PROJECT_SOURCE_DIR}/xllm/
-  DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/xllm
+  DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/xllm COMPONENT native_sdk
   FILES_MATCHING PATTERN "*.h" PATTERN "*.inc")
 install(FILES
   ${PROJECT_BINARY_DIR}/xllm/core/common/native_library_build_info.h
   ${PROJECT_BINARY_DIR}/xllm/core/common/xllm_build_info.h
-  DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/xllm/core/common)
+  DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/xllm/core/common COMPONENT native_sdk)
 install(DIRECTORY ${PROJECT_BINARY_DIR}/xllm/proto/
-  DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/xllm/proto
+  DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/xllm/proto COMPONENT native_sdk
   FILES_MATCHING PATTERN "*.pb.h")
 install(DIRECTORY ${PROJECT_SOURCE_DIR}/third_party/xxHash/
-  DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/xllm/xxHash
+  DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/xllm/xxHash COMPONENT native_sdk
   FILES_MATCHING PATTERN "*.h")
 if(USE_NPU)
   install(DIRECTORY ${PROJECT_SOURCE_DIR}/third_party/torch_npu_ops/
-    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/xllm/torch_npu_ops
+    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/xllm/torch_npu_ops COMPONENT native_sdk
     FILES_MATCHING PATTERN "*.h" PATTERN "*.inc")
 endif()
 configure_package_config_file(
@@ -116,7 +122,7 @@ configure_package_config_file(
   ${PROJECT_BINARY_DIR}/XLLMNativeConfig.cmake
   INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/XLLMNative)
 install(FILES ${PROJECT_BINARY_DIR}/XLLMNativeConfig.cmake
-  DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/XLLMNative)
+  DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/XLLMNative COMPONENT native_sdk)
 
 function(xllm_export_native_host target)
   get_target_property(_type ${target} TYPE)
