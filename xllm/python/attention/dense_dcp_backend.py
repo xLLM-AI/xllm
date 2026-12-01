@@ -81,6 +81,11 @@ class DenseDcpAttentionBackend(NpuPagedAttentionBackend):
     ) -> None:
         self._fia.prepare(metadata, graph_mode=graph_mode)
 
+    @property
+    def prepares_graph_step(self) -> bool:
+        # The DCP FIA keeps its own replay lengths, refreshed by its metadata builder.
+        return False
+
     def execute(
         self,
         q: torch.Tensor,
