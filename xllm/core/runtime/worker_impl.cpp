@@ -537,15 +537,13 @@ void WorkerImpl::process_group_test() {
 bool WorkerImpl::can_prepare_npu_graph_decode_input(
     const BatchInputMeta& meta) const {
   return can_prepare_without_compute_stream_wait() &&
-         enable_schedule_overlap() &&
          (meta.batch_forward_type.is_mixed() ||
           (meta.batch_forward_type.is_decode() && meta.q_max_seq_len <= 1));
 }
 
 bool WorkerImpl::can_prepare_without_compute_stream_wait() const {
 #if defined(USE_NPU)
-  return options_.enable_graph() && options_.enable_graph_double_buffer() &&
-         (options_.backend() == "llm" || options_.backend() == "vlm");
+  return options_.prepares_graph_input();
 #else
   return false;
 #endif

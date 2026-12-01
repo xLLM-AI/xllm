@@ -294,6 +294,14 @@ class Options {
   PROPERTY(int32_t, mm_encoder_graph_capture_shapes) = 8;
   // alternate NPU graph slots so input preparation can overlap replay
   PROPERTY(bool, enable_graph_double_buffer) = true;
+
+  // Whether the worker fills the next decode step's graph input during the
+  // current replay. Without schedule overlap there is no thread to fill it on.
+  bool prepares_graph_input() const {
+    return enable_graph() && enable_graph_double_buffer() &&
+           enable_schedule_overlap() &&
+           (backend() == "llm" || backend() == "vlm");
+  }
   // enable graph-mode decode without padding
   PROPERTY(bool, enable_graph_mode_decode_no_padding) = false;
   // enable piecewise graph for prefill

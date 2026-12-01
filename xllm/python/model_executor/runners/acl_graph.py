@@ -54,6 +54,21 @@ def _get_graph_pool() -> tuple[int, int]:
     return _GRAPH_POOL
 
 
+def device_capture_lock(device: torch.device) -> object:
+    """Hold the worker's per-device capture lock for the duration of a capture.
+
+    The worker takes this lock around the H2D copies that prepare the next
+    batch, because they break an ACL graph capture even when the streams
+    differ and the capture mode is thread-local. A build without the native
+    bridge, such as a standalone test, has nothing to serialise against.
+    """
+    try:
+        import xllm_runtime
+    except ImportError:
+        return nullcontext()
+    return xllm_runtime.DeviceCaptureLock(device_index=device.index or 0)
+
+
 @dataclass(slots=True)
 class StaticGraphAttentionMetadata:
     slot_mapping: torch.Tensor
@@ -120,6 +135,7 @@ class AclGraphEntry:
 
     __slots__ = (
         "batch_size",
+        "slot",
         "mega_moe_token_counts",
         "graph",
         "static_output",
@@ -142,6 +158,8 @@ class AclGraphEntry:
     def __init__(self) -> None:
         self.graph = None
         self.replay_logged = False
+        # Index of the runner slot whose static input storage this entry reads.
+        self.slot = 0
         self.eplb: EplbRuntimeState | None = None
         self.is_padding: torch.Tensor | None = None
         self.layer_shared_cache: dict[object, object] = {}
