@@ -47,6 +47,7 @@ from xllm.python.attention.backend import (
     AttentionMetadata,
     LayerCache,
 )
+from xllm.python.attention.dsa_metadata import DSA_CACHE_SLIDING_WINDOW
 from xllm.python.attention.expanded_decode_metadata import (
     ExpandedDecodeMetadata,
     resolve_expanded_decode_metadata,
@@ -235,6 +236,8 @@ class DecodeAclGraphRunner(AclGraphRunner):
 
     def bind_layer_caches(self, layer_caches: list[LayerCache]) -> None:
         super().bind_layer_caches(layer_caches)
+        # Quantized MoE selects its collective when expert weights are loaded, after runner construction.
+        self._max_capture_tokens = getattr(self.model, "graph_capture_token_limit", None)
         self._has_index_cache = any(cache.index is not None for cache in layer_caches)
         self._has_linear_cache = any(cache.conv is not None or cache.ssm is not None for cache in layer_caches)
         self._model_owns_linear_spec_verify = any(
@@ -518,7 +521,12 @@ class DecodeAclGraphRunner(AclGraphRunner):
             if not source_tables or len(source_tables) < len(group_infos):
                 return None
         granularity = int(getattr(self.attention_backend, "graph_token_capacity_granularity", 0) or 0)
-        if granularity:
+        if getattr(self.attention_backend, "uses_full_kv_graph_tables", False):
+            # The engine enforces the serving context limit. The native grouped
+            # tables carry the locally allocated pages, including speculative rows.
+            if self.dp_size > 1 and max(metadata.dp_global_kv_max_seq_lens or (), default=0) > self.max_model_len:
+                return None
+        elif granularity:
             bucket = self._token_capacity_bucket(metadata, decode_metadata)
             if bucket <= 0:
                 return None
@@ -913,7 +921,11 @@ class DecodeAclGraphRunner(AclGraphRunner):
             mtp_topk_indices,
             kpool_query_lens=kpool_query_lens,
             expanded_query_lens=expanded_query_lens,
-            token_capacity_bucket=self._token_capacity_bucket(metadata, decode_metadata),
+            token_capacity_bucket=(
+                0
+                if getattr(self.attention_backend, "uses_full_kv_graph_tables", False)
+                else self._token_capacity_bucket(metadata, decode_metadata)
+            ),
         )
         if self._kv_capacity_graphs:
             if not kv_capacity_pages:
@@ -1308,10 +1320,12 @@ class DecodeAclGraphRunner(AclGraphRunner):
                     **({"kv_capacity_pages": cast("int", graph_key[-1])} if capacity_graph else {}),
                     **decode_kwargs,
                 )
-                # Replay must keep the gather capacity used at capture.
-                entry.static_metadata.dsa_graph_token_capacity = self._token_capacity_bucket(
-                    metadata, decode_metadata
-                ) * int(getattr(self.attention_backend, "graph_token_capacity_granularity", 0) or 0)
+                if getattr(self.attention_backend, "uses_full_kv_graph_tables", False):
+                    entry.static_metadata.dsa_graph_token_capacity = self.max_model_len
+                else:
+                    entry.static_metadata.dsa_graph_token_capacity = self._token_capacity_bucket(
+                        metadata, decode_metadata
+                    ) * int(getattr(self.attention_backend, "graph_token_capacity_granularity", 0) or 0)
 
         self._prepare_graph_eplb_state(entry, eplb, metadata)
 
@@ -1673,7 +1687,9 @@ class DecodeAclGraphRunner(AclGraphRunner):
         entry.static_metadata.multi_block_tables = self.attention_backend.create_graph_block_tables(
             padded_batch_size,
             self.max_model_len,
-            self._max_blocks_per_sequence,
+            (self.max_model_len + self._logical_page_size - 1) // self._logical_page_size
+            if getattr(self.attention_backend, "uses_full_kv_graph_tables", False)
+            else self._max_blocks_per_sequence,
         )
         if entry.static_metadata.multi_block_tables:
             entry.static_metadata.new_cache_slots_host_values = []
@@ -1994,9 +2010,18 @@ class DecodeAclGraphRunner(AclGraphRunner):
         # MTP draft layers consume a prefix of the target's cache managers.
         source_tables = source_tables[: len(static_tables)]
 
+        full_tables = getattr(self.attention_backend, "uses_full_kv_graph_tables", False)
+        live_capacity = 0
+        if full_tables:
+            # C1 stores one token per position. Its allocated pages cover the
+            # local verify rows even when the shared DP length still names the anchor.
+            c1 = source_tables[1]
+            if c1 is None:
+                raise RuntimeError("device-length graph replay requires the C1 page table")
+            live_capacity = c1.size(1) * self.attention_backend.group_infos[1].block_size
         for manager_id, (target, source) in enumerate(zip(static_tables, source_tables, strict=True)):
-            target.zero_()
             if source is None:
+                target.zero_()
                 continue
             if source.dim() != 2:
                 raise RuntimeError(f"ACL graph DSA manager {manager_id} block table must be two-dimensional")
@@ -2012,25 +2037,27 @@ class DecodeAclGraphRunner(AclGraphRunner):
                         f"{source_rows} does not match batch size {batch_size}"
                     )
                 source = source.repeat_interleave(batch_size // source_rows, dim=0)
-            if source.shape[1] > target.shape[1]:
-                raise RuntimeError(
-                    f"ACL graph DSA manager {manager_id} requires {source.shape[1]} "
-                    f"columns, capacity is {target.shape[1]}"
-                )
             if (
-                manager_id == 0
-                and getattr(self.attention_backend, "supports_prepared_metadata", False)
+                getattr(self.attention_backend, "supports_prepared_metadata", False)
+                and self.attention_backend.group_infos[manager_id].cache_type == DSA_CACHE_SLIDING_WINDOW
                 and source.size(1) > 0
             ):
-                columns = (
-                    static_metadata.dsa_graph_token_capacity + self._logical_page_size - 1
-                ) // self._logical_page_size
-                # Native batches report physical SWA ring pages. Sparse MLA
-                # takes the logical table up to the captured context bound.
+                capacity = live_capacity if full_tables else static_metadata.dsa_graph_token_capacity
+                columns = min(target.size(1), (capacity + self._logical_page_size - 1) // self._logical_page_size)
                 ring = torch.arange(columns, device=source.device).remainder_(source.size(1))
-                target[:batch_size, :columns].copy_(source.index_select(1, ring))
+                source = source.index_select(1, ring)
+            elif source.size(1) > target.size(1):
+                raise RuntimeError(
+                    f"ACL graph DSA manager {manager_id} requires {source.size(1)} "
+                    f"columns, capacity is {target.size(1)}"
+                )
+            if full_tables and source.size(1) > 0:
+                # Inactive rows gather column zero and then expose zero Device length.
+                # Active rows can only address the current request's populated prefix.
+                target[batch_size:, :1].zero_()
             else:
-                target[:batch_size, : source.shape[1]].copy_(source[:batch_size])
+                target.zero_()
+            target[:batch_size, : source.size(1)].copy_(source)
 
     def _fill_graph_dsa_positions(
         self,
@@ -2194,6 +2221,8 @@ class DecodeAclGraphRunner(AclGraphRunner):
             if group_tokens > self.max_batch:
                 return None
             padded_sequences = min(_decode_bucket(group_tokens // query_width), self.max_batch // query_width)
+        if self._max_capture_tokens is not None and padded_sequences * query_width > self._max_capture_tokens:
+            return None
         page_table_capacity = self._windowed_page_capacity()
         if page_table_capacity is None:
             page_table_capacity = self._request_decode_page_capacity(query_width, max(map(int, host_kv_lens)))

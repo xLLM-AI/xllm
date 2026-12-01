@@ -284,6 +284,8 @@ def _projection_quant_mode(
     quant_type = quant_description.get(weight_key)
     if quant_type is None:
         return default_mode
+    if isinstance(quant_type, str):
+        quant_type = quant_type.upper()
     if quant_type == "FLOAT":
         return V41_QUANT_NONE
     if quant_type == "W8A8_DYNAMIC":
@@ -1560,6 +1562,7 @@ class DeepseekV41ForCausalLM(PyModelBase):
         norm_key: str = "norm.weight",
     ) -> None:
         cfg = self.cfg
+        self.model.graph_capture_token_limit = None
         loader = W8A8WeightLoader(self, state_dicts, cfg.tp_size, cfg.tp_rank)
 
         def _load_projection(ckpt_prefix: str, param_prefix: str, shard_dim: int | None = None) -> None:
@@ -1621,6 +1624,9 @@ class DeepseekV41ForCausalLM(PyModelBase):
                 source_prefix = _resolve_dsv4_moe_prefix(loader, ck, f"DeepSeek-V4.1 layer {i}")
                 DeepseekV4ForCausalLM._load_dsv4_moe(mlp, loader, ck, pm, i, source_prefix)
                 mlp.process_weights_after_loading()
+                if mlp.mc2_dispatch_row_limit is not None:
+                    # The attention-TP group shards the padded graph rows before MC2.
+                    self.model.graph_capture_token_limit = mlp.mc2_dispatch_row_limit * cfg.tp_size
             elif isinstance(mlp, DeepseekV3MLP):
                 DeepseekV4ForCausalLM._load_dsv4_dense_mlp(loader, ck, pm, mlp)
             eng = self.model.layers[i].engram

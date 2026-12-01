@@ -7,7 +7,7 @@ description: "在单机 Ascend A3 上使用固定步数 DSpark 和 Python ACL Gr
 
 ## 1. 准备 Ascend 环境
 
-参照 [Ascend NPU 环境配置](/zh/hardware/ascend_npu/) 启动带 CANN 9 的 A3 ARM64 开发容器，挂载全部 16 个设备和权重目录。在容器内运行 `npu-smi info` 检查设备。开启 Engram 主存卸载后，同机 DP rank 通过 `/dev/shm` 共享 INT8 权重表。参考部署为共享内存提供了 256 GiB，可用 `df -h /dev/shm` 查看剩余空间。
+参照 [Ascend NPU 环境配置](/zh/hardware/ascend_npu/) 启动带 CANN 9 的 A3 ARM64 开发容器，挂载全部 16 个设备和权重目录。在容器内运行 `npu-smi info` 检查设备。本部署支持单机。开启 Engram 主存卸载时，共享 INT8 权重表的 DP rank 必须挂载同一个 `/dev/shm`，同一台服务器上的多个容器也需满足此条件。参考部署为共享内存提供了 256 GiB，可用 `df -h /dev/shm` 查看剩余空间。
 
 安装包含 V4.1-Flash-1017 支持的 NPU wheel。如果从源码安装，请在包含该模型支持的仓库根目录运行以下命令。
 
@@ -31,6 +31,8 @@ export MODEL_DIR="/path/to/DeepSeek-V4.1-Flash-1017-w8a8"
 ## 3. 启动服务
 
 在同一个终端执行以下命令。启动器在本机拉起 16 个 rank，使用 8000–8015 端口。DP4 下每组有 4 个张量并行 rank，EP 跨全部 16 个 rank。
+
+Fused MC2 模式 1 使用独立的 HCCL 通信缓冲区分发和汇总专家计算结果。使用下例的 `HCCL_BUFFSIZE=512` 时，每张 NPU 需为这块缓冲区额外预留约 1 GiB HBM。
 
 ```bash
 export HCCL_OP_EXPANSION_MODE=AIV

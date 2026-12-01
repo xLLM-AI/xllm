@@ -427,6 +427,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
 
         self._kv_caches: list[LayerCache] = []
         self.uses_device_length_indexer = False
+        self.uses_full_kv_graph_tables = False
         self._private_swa_window = private_swa_window
         self.dp_rank = dp_rank
         self._metadata: Any | None = None
@@ -447,6 +448,20 @@ class Csa2AttentionBackend(DsaAttentionBackend):
                 raise ValueError("DeepSeek-V4.1 INT8 index cache requires compatible A3 indexer geometry")
         super().bind_kv_caches(kv_caches)
         self.uses_device_length_indexer = bool(quantized)
+        # Only the native QLI + sparse MLA path bounds work by Device lengths.
+        # Its C1 table covers every live token, including pending verify rows.
+        self.uses_full_kv_graph_tables = (
+            self.uses_device_length_indexer
+            and self.native_mla_full_topk
+            and self.head_dim == 512
+            and self.window_size == 128
+            and self.dtype in (torch.bfloat16, torch.float16)
+            and all(cache.swa is not None and cache.swa.dtype == self.dtype for cache in kv_caches)
+            and all(cache.key is not None and cache.key.dtype == self.dtype for cache in indexed)
+            and self.group_infos[1].cache_type == DSA_CACHE_TOKEN
+            and self.group_infos[1].ratio == 1
+            and all(group.ratio in (1, 2) for group in self.group_infos)
+        )
 
     def reset_forward(self, metadata: AttentionMetadata, *, preserve_dsa_metadata: bool = False) -> None:
         if not preserve_dsa_metadata:

@@ -7,7 +7,7 @@ This recipe runs DeepSeek-V4.1-Flash-1017 W8A8 on one Ascend A3 host with 16 vis
 
 ## 1. Prepare the Ascend environment
 
-Follow the [Ascend NPU setup guide](/en/hardware/ascend_npu/) to start an A3 ARM64 development container with CANN 9, all 16 devices and the checkpoint directory mounted. Run `npu-smi info` inside the container to check device visibility. With Engram host offload enabled, the local DP ranks share the INT8 tables through `/dev/shm`. The reference deployment provided a 256 GiB shared-memory mount. Check the available space with `df -h /dev/shm`.
+Follow the [Ascend NPU setup guide](/en/hardware/ascend_npu/) to start an A3 ARM64 development container with CANN 9, all 16 devices and the checkpoint directory mounted. Run `npu-smi info` inside the container to check device visibility. This deployment supports a single host. With Engram host offload enabled, all DP ranks sharing INT8 tables must use the same `/dev/shm` mount, including ranks in separate containers. The reference deployment provided a 256 GiB shared-memory mount. Check the available space with `df -h /dev/shm`.
 
 Install an NPU wheel that includes V4.1-Flash-1017 support. For a source installation, run the following commands from the root of a checkout that includes the model.
 
@@ -31,6 +31,8 @@ export MODEL_DIR="/path/to/DeepSeek-V4.1-Flash-1017-w8a8"
 ## 3. Start the service
 
 Run the following in the same shell. The launcher starts 16 local ranks and assigns ports 8000–8015. DP4 gives each group four tensor-parallel ranks. EP spans all 16 ranks.
+
+Fused MC2 mode 1 reserves its own HCCL communication buffer for expert dispatch and combine. With `HCCL_BUFFSIZE=512` as shown below, budget about 1 GiB of additional HBM per NPU for this buffer.
 
 ```bash
 export HCCL_OP_EXPANSION_MODE=AIV

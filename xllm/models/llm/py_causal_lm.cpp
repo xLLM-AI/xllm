@@ -188,16 +188,17 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
       execution_config.resolved_python_graph_backend(
           Platform::is_npu(), execution_config.enable_graph()) == "aclgraph";
 #if defined(USE_NPU)
-  const auto& quant_args = context.get_quant_args();
-  const bool needs_engram_tp =
-      model_args_.model_type() == "deepseek_v41" && tp_size_ > 1 &&
-      !model_args_.engram_layer_ids().empty() &&
-      (quant_args.quant_method() == kQuantMethodAscendInt4 ||
-       quant_args.quant_method() == kQuantMethodAscendInt8) &&
+  const auto& quant_method = context.get_quant_args().quant_method();
+  const bool enable_engram_host_offload =
+      model_args_.model_type() == "deepseek_v41" &&
+      device_.is_privateuseone() && !model_args_.engram_layer_ids().empty() &&
+      (quant_method == "ascend" || quant_method == kQuantMethodAscendInt4 ||
+       quant_method == kQuantMethodAscendInt8) &&
       ModelConfig::get_instance().enable_engram_host_offload();
 #else
-  constexpr bool needs_engram_tp = false;
+  constexpr bool enable_engram_host_offload = false;
 #endif
+  const bool needs_engram_tp = tp_size_ > 1 && enable_engram_host_offload;
   const bool needs_python_process_group =
       !is_deepseek_v4 || needs_decode_tp_group || dp_size_ > 1 ||
       cp_size_ > 1 || needs_engram_tp;
@@ -329,6 +330,7 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
   py::module_ registry = py::module_::import("xllm.python.registry");
   py::object model_cls = registry.attr("get_model_class")(py::str(module_name));
   config_dict_ = build_config_dict(context);
+  config_dict_["enable_engram_host_offload"] = enable_engram_host_offload;
   py_model_ = model_cls(config_dict_);
   py_model_.attr("eval")();
 }
@@ -360,7 +362,6 @@ py::dict PyCausalLM::build_config_dict(const ModelContext& context) const {
   d["eplb_use_decode_only_load"] = eplb_config.use_decode_only_load;
   const auto& model_config = ModelConfig::get_instance();
   d["use_ctc"] = model_config.use_ctc();
-  d["enable_engram_host_offload"] = model_config.enable_engram_host_offload();
   // Checkpoint directory: python models use it to discover side-car files
   // shipped with the weights (e.g. optional/quarot.safetensors).
   d["model_path"] = model_config.model();

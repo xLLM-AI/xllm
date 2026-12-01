@@ -22,10 +22,12 @@ limitations under the License.
 #include <cerrno>
 #include <cstdlib>
 #include <limits>
+#include <string_view>
 #include <torch_npu/csrc/distributed/ProcessGroupHCCL.hpp>
 
 #include "core/framework/config/dit_config.h"
 #include "core/framework/config/eplb_config.h"
+#include "core/framework/config/kernel_config.h"
 #include "core/util/env_var.h"
 #include "npu_rank_table_env.h"
 #include "platform/device.h"
@@ -111,6 +113,7 @@ uint32_t get_hccl_buffer_size_mib() {
 }
 
 void configure_hccl_buffer_size(
+    const std::string& group_name,
     const c10::intrusive_ptr<c10d_npu::ProcessGroupHCCL::Options>& options) {
   options->hccl_config["hccl_buffer_size"] = get_hccl_buffer_size_mib();
   const char* configured_name = std::getenv("XLLM_HCCL_BUFFER_NAME");
@@ -122,9 +125,19 @@ void configure_hccl_buffer_size(
                     buffer_name.end(),
                     [](unsigned char c) { return c < 0x80; }))
       << "XLLM_HCCL_BUFFER_NAME must contain ASCII characters.";
-  if (buffer_name.size() > kHcclBufferNameMaxLength) {
-    buffer_name.resize(kHcclBufferNameMaxLength);
+  // DispatchFFNCombine keeps peer counts and synchronization words in the
+  // final 2 MiB of its window across launches. Other collectives can write
+  // this region when they share the same HCCL buffer name.
+  const std::string_view suffix =
+      group_name == "mc2_group" &&
+              xllm::KernelConfig::get_instance().enable_fused_mc2() == 1
+          ? "_dispatch_ffn_combine"
+          : "";
+  const size_t max_prefix_length = kHcclBufferNameMaxLength - suffix.size();
+  if (buffer_name.size() > max_prefix_length) {
+    buffer_name.resize(max_prefix_length);
   }
+  buffer_name.append(suffix);
   options->hccl_config["hccl_buffer_name"] = std::move(buffer_name);
 }
 
@@ -183,7 +196,7 @@ ProcessGroupImpl::ProcessGroupImpl(int32_t global_rank,
   const int32_t store_port = rank_size == 1 ? 0 : port;
   auto store = create_tcp_store(
       resolve_tcp_store_host(host, rank_size), store_port, rank);
-  configure_hccl_buffer_size(hccl_pg_options);
+  configure_hccl_buffer_size(group_name, hccl_pg_options);
   configure_hccl_aiv_expansion(group_name, rank_size, hccl_pg_options);
   pg_ = std::make_unique<c10d_npu::ProcessGroupHCCL>(
       store, rank, rank_size, hccl_pg_options);
@@ -233,7 +246,7 @@ ProcessGroupImpl::ProcessGroupImpl(int32_t global_rank,
   const int32_t store_port = rank_size == 1 ? 0 : port;
   auto store = create_tcp_store(
       resolve_tcp_store_host(host, rank_size), store_port, local_rank);
-  configure_hccl_buffer_size(hccl_pg_options);
+  configure_hccl_buffer_size(group_name, hccl_pg_options);
   configure_hccl_aiv_expansion(group_name, rank_size, hccl_pg_options);
   pg_ = std::make_unique<c10d_npu::ProcessGroupHCCL>(
       store, local_rank, rank_size, hccl_pg_options);

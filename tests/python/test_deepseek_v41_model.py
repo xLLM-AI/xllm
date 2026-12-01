@@ -626,6 +626,22 @@ def _make_ascend_lm(
     return lm
 
 
+def test_ascend_projection_labels_and_checkpoint_method(tmp_path: Path) -> None:
+    config = {**_DSV41_ASCEND_CONFIG, "device": "cpu", "dtype": "float32", "model_path": str(tmp_path)}
+    (tmp_path / "config.json").write_text(json.dumps({"quantization_config": {"quant_method": "ascend"}}))
+    assert DeepseekV41ForCausalLM(config).quant_mode == V41_QUANT_ASCEND
+    labels = {"layers.0.attn.wq_a.weight": "w8a8_dynamic", "layers.0.attn.wkv.weight": "float"}
+    sidecar = tmp_path / "quant_model_description.json"
+    sidecar.write_text(json.dumps(labels))
+    attention = DeepseekV41ForCausalLM(config).model.layers[0].self_attn
+    assert isinstance(attention.q_a_proj, dq.W8A8DynamicLinear)
+    assert isinstance(attention.kv_proj, torch.nn.Linear)
+    labels["layers.0.attn.wkv.weight"] = "unknown"
+    sidecar.write_text(json.dumps(labels))
+    with pytest.raises(ValueError, match="layers.0.attn.wkv.weight"):
+        DeepseekV41ForCausalLM(config)
+
+
 def _ascend_tensors(omit_attn_offsets: bool = False, *, config: dict | None = None) -> dict[str, torch.Tensor]:
     cfg = _DSV41_ASCEND_CONFIG if config is None else config
     hidden = cfg["hidden_size"]
@@ -2455,6 +2471,83 @@ def test_graph_tables_preserve_logical_swa_and_token_capacity(max_model_len: int
     for table, group in zip(tables[1:], backend.group_infos[1:], strict=True):
         tokens_per_block = group.ratio * group.block_size
         assert table.shape == (2, (max_model_len + tokens_per_block - 1) // tokens_per_block)
+
+
+def test_native_target_graph_reuses_tables_across_kv_lengths() -> None:
+    # Use the production A3 cache layout with CPU metadata so this also runs in CI.
+    backend = Csa2AttentionBackend(
+        compress_ratios=[1, 2, 0],
+        window_size=128,
+        n_layers=3,
+        num_heads=32,
+        attn_head_dim=512,
+        index_topk=512,
+        index_n_heads=32,
+        index_head_dim=128,
+        rope_head_dim=64,
+        device=torch.device("cpu"),
+        dtype=torch.bfloat16,
+        kv_source_layer_ids=[0, 1],
+        index_source_layer_ids=[0, 1],
+        candidate_source_layer_id=-1,
+        candidate_topk_blocks=0,
+        candidate_block_size=8,
+        decoder_swa_start_layer=2,
+        max_model_len=32767,
+    )
+    backend.uses_a3_cache_precision = True
+    swa = torch.empty((1, 128, 512), dtype=torch.bfloat16)
+    index = torch.empty((1, 128, 128), dtype=torch.int8)
+    scale = torch.empty(index.shape[:-1], dtype=torch.float16)
+    backend.bind_kv_caches(
+        [LayerCache(swa, None, index=index, indexer_scale=scale, swa=swa)] * 2 + [LayerCache(None, None, swa=swa)]
+    )
+    assert backend.uses_full_kv_graph_tables
+    runner = DecodeAclGraphRunner(
+        torch.nn.Identity(),
+        backend,
+        torch.device("cpu"),
+        max_batch=32,
+        max_model_len=32767,
+        dp_size=4,
+        num_speculative_tokens=5,
+        fixed_dp_graph_layout=True,
+    )
+    inputs = torch.arange(6)
+    tables = backend.create_graph_block_tables(8, runner.max_model_len, 256)
+    static = SimpleNamespace(
+        multi_block_tables=tables,
+        dsa_graph_token_capacity=runner.max_model_len,
+        dsa_positions=torch.zeros(8, dtype=torch.int64),
+        kv_seq_lens=torch.ones(8, dtype=torch.int32),
+    )
+    prepared = backend.prepare_metadata(static)
+    keys = []
+    for anchor in (2047, 30161, 127):
+        positions = inputs + anchor
+        pages = (anchor + 6 + 127) // 128
+        ring = torch.tensor([[11, 12, 13]], dtype=torch.int32)
+        c1 = torch.arange(40, 40 + pages, dtype=torch.int32).unsqueeze(0)
+        metadata = SimpleNamespace(
+            multi_block_tables=(ring, c1, c1[:, : (pages + 1) // 2], ring + 10),
+            dp_global_kv_max_seq_lens=(0, anchor, 0, 0),
+        )
+        key, _, _ = runner._resolve_graph_key(inputs, metadata, 8, None, None, None)
+        keys.append(key)
+        runner._fill_dsa_block_tables(static, metadata, inputs.numel())
+        static.dsa_positions[:6].copy_(positions)
+        static.kv_seq_lens[:6].copy_(positions + 1)
+        dsa = backend._build_prepared_graph_metadata(static, prepared)
+        assert dsa.seq_lens.tolist() == [*(positions + 1).tolist(), 0, 0]
+        for layer, first_page in ((0, 11), (2, 21)):
+            slots = dsa.slot_mappings[layer][backend._resolve_cache_mapping(layer, 0).ori_cache_idx]
+            expected = (first_page + positions // 128 % 3) * 128 + positions % 128
+            assert slots.tolist() == [*expected.tolist(), -1, -1]
+        assert dsa.block_tables[0][0].data_ptr() == tables[1].data_ptr()
+    assert keys[0] == keys[1] == keys[2]
+    metadata.multi_block_tables = tuple(table[:1, :0] for table in tables)
+    runner._fill_dsa_block_tables(static, metadata, inputs.numel())
+    assert backend._build_prepared_graph_metadata(static, prepared).seq_lens.tolist() == [0] * 8
 
 
 @pytest.mark.parametrize("decoder_swa_start_layer", [None, 4])

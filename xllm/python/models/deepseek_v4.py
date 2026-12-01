@@ -1238,6 +1238,28 @@ def _rotate_hadamard(x: torch.Tensor, hadamard: torch.Tensor, scale: float) -> t
 # ---------------------------------------------------------------------------
 
 
+def _dispatch_ffn_combine_row_limit(hidden_size: int, topk: int) -> int:
+    """Maximum W8A8 rows per EP source admitted by the A3 tiler and its HCCL window."""
+    configured = os.environ.get("HCCL_BUFFSIZE")
+    mib = 1024 * 1024
+    # xLLM creates a 512 MiB communicator by default. The kernel's host
+    # tiler independently defaults to 200 MiB and reads a uint16 MiB value.
+    comm_mib = int(configured) if configured else 512
+    tiling_mib = comm_mib if configured and comm_mib <= 65535 else 200
+    row_bytes = topk * hidden_size
+    window = comm_mib * mib
+    dispatch_bytes = ((window // 3 + 511) // 512) * 512
+    limit = min(
+        (tiling_mib - 10) * mib // (3 * row_bytes),
+        dispatch_bytes // row_bytes,
+        (window - dispatch_bytes - 3 * mib) // (2 * row_bytes),
+        mib // (topk * 4),
+    )
+    if limit <= 0:
+        raise ValueError("The HCCL window cannot fit one DispatchFFNCombine input row")
+    return limit
+
+
 class DeepseekV4MoE(nn.Module):
     """DeepSeek-V4 MoE with hash routing.
 
@@ -1309,7 +1331,7 @@ class DeepseekV4MoE(nn.Module):
             and torch.npu.get_device_name(device).startswith("Ascend910_93")
             else ""
         )
-        self._prefill_dispatch_limit: int | None = None
+        self.mc2_dispatch_row_limit: int | None = None
         self._dispatch_scales: tuple[torch.Tensor, torch.Tensor] | None = None
 
         # Gate weight [n_total_experts, hidden] float32 (replicated, not sharded).
@@ -1372,6 +1394,7 @@ class DeepseekV4MoE(nn.Module):
 
     def process_weights_after_loading(self) -> None:
         self._dispatch_scales = None
+        self.mc2_dispatch_row_limit = None
         if self.w4a8_dynamic:
             # Match FusedMoEImpl::preprocess_w4a8_dynamic_weights.  Ascend
             # stores each W4 output pair in one int8 row; after transpose the
@@ -1422,19 +1445,7 @@ class DeepseekV4MoE(nn.Module):
     def _prepare_fused_mc2(self) -> None:
         if not torch.ops.xllm_ops.has_dispatch_ffn_combine():
             raise RuntimeError("Fused MC2 requires the DispatchFFNCombine NPU operator")
-        # DispatchFFNCombine places INT8 dispatch rows in the first third of
-        # the HCCL window, followed by a scale area and BF16 combine rows.
-        mib = 1024 * 1024
-        window = int(os.environ.get("HCCL_BUFFSIZE") or 512) * mib
-        dispatch_bytes = ((window // 3 + 511) // 512) * 512
-        row_bytes = self.topk * self.cfg.hidden_size
-        self._prefill_dispatch_limit = min(
-            dispatch_bytes // row_bytes,
-            (window - dispatch_bytes - 3 * mib) // (2 * row_bytes),
-            mib // (self.topk * 4),
-        )
-        if self._prefill_dispatch_limit <= 0:
-            raise ValueError("The HCCL window cannot fit one DispatchFFNCombine input row")
+        self.mc2_dispatch_row_limit = _dispatch_ffn_combine_row_limit(self.cfg.hidden_size, self.topk)
         # GroupedMatmul and DispatchFFNCombine consume the same logical weight
         # layout in NZ format. Keep only one expert bank for prefill and decode.
         self.experts_w13.data = torch_npu.npu_format_cast(self.experts_w13, 29)
@@ -1493,8 +1504,8 @@ class DeepseekV4MoE(nn.Module):
         tile_rows = layout.dispatch_tokens
         input_rows = layout.dispatch_tokens * self.cfg.ep_size
         if not graph:
-            assert self._prefill_dispatch_limit is not None
-            tile_rows = min(tile_rows, self._prefill_dispatch_limit)
+            assert self.mc2_dispatch_row_limit is not None
+            tile_rows = min(tile_rows, self.mc2_dispatch_row_limit)
             input_rows = sum(ctx.metadata.dp_execution_token_counts) if self.dp_size > 1 else hidden.size(0)
         if tile_rows == layout.dispatch_tokens:
             routed = self._dispatch_experts(dispatch_input, expert_ids, expert_weights, active_mask, scales, input_rows)

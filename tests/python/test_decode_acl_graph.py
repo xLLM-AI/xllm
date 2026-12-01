@@ -2009,6 +2009,19 @@ def test_capture_token_limit_bounds_graph_admission() -> None:
             assert (runner.prepare_execution(torch.arange(rows), metadata) is not None) is expected
 
 
+def test_loaded_mc2_window_bounds_request_graph_on_all_dp_ranks() -> None:
+    # At width five the larger DP group's five requests round up to eight (40 token rows).
+    runner = _non_causal_runner(max_sequences=64, dp_size=2)
+    small_rank = _non_causal_metadata(torch.ones(1, 2, dtype=torch.int32), query_width=5)
+    small_rank.dp_is_decode = [True, True]
+    small_rank.dp_execution_token_counts = [5, 25]
+    tokens = torch.arange(5)
+    for limit, admitted in ((40, True), (39, False)):
+        runner.model.graph_capture_token_limit = limit
+        runner.bind_layer_caches([])
+        assert (runner.prepare_execution(tokens, small_rank) is not None) is admitted
+
+
 def test_decode_rejects_mismatched_linear_state_indices_without_cache_probe() -> None:
     runner = _runner()
     metadata = _metadata(torch.arange(4, dtype=torch.int32))
