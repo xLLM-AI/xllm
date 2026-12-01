@@ -86,6 +86,7 @@ class TestModel:
 
 class TestExecutor:
     requires_input_batch_metadata = False
+    prepares_graph_input = False
     def __init__(self, model, config, parallel_config):
         self.supports_layerwise_kv_load = layerwise
         executor_configs.append(config)

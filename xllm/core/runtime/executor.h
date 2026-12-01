@@ -52,7 +52,7 @@ class Executor final {
   void prepare_graph_input(const torch::Tensor& tokens,
                            const torch::Tensor& positions,
                            std::vector<KVCache>& kv_caches,
-                           const ModelParams& params);
+                           ModelParams& params);
 
   void prepare_decode_graph_tasks(const DecodeGraphTaskSignal& signal,
                                   const Stream& signal_stream);

@@ -37,6 +37,7 @@ class PyAttentionMetadataView final {
   PyAttentionMetadataView(std::shared_ptr<layer::AttentionMetadata> metadata,
                           ModelParams& params);
 
+  int64_t batch_id() const;
   const torch::Tensor& slot_mapping() const;
   pybind11::object local_slot_mapping() const;
   int32_t kv_split_size() const;
@@ -102,6 +103,7 @@ class PyAttentionMetadataView final {
 
   std::shared_ptr<layer::AttentionMetadata> metadata_;
   int32_t num_requests_;
+  int64_t batch_id_ = -1;
   torch::Tensor kv_seq_lens_host_;
   torch::Tensor q_seq_lens_host_;
   bool mixed_ = false;
