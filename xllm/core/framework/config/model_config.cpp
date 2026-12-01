@@ -98,10 +98,11 @@ DEFINE_bool(enable_return_mm_full_embeddings,
             false,
             "return vit and sequence embeddings for vlm models");
 
-DEFINE_string(mm_allowed_media_origins,
-              "{}",
-              "Online media download origins mapped to their HTTP headers "
-              "(JSON object).");
+DEFINE_string(
+    mm_allowed_media_origins,
+    "{}",
+    "Allowed HTTP origins for online media, mapped to their request headers "
+    "(JSON object).");
 DEFINE_string(mm_download_headers,
               "",
               "Offline default HTTP headers for multimodal downloads, "

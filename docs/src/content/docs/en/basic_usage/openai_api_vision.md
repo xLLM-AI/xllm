@@ -39,7 +39,7 @@ Run this as a separate deployment from the text-generation example. If servers r
 
 ## Use an image URL
 
-The server fetches HTTP and HTTPS images from origins listed in `--mm_allowed_media_origins`. The launch command allows the loopback image server used below. For another image server, configure its scheme, host and port and use its final image URL. The downloader connects directly and does not follow redirects. Base64 input needs no origin configuration.
+The server downloads images over HTTP from origins listed in `--mm_allowed_media_origins`. The launch command allows the loopback image server used below. To use another HTTP server, add its origin (for example, `http://media.example.org:8080`) and provide the final image URL. The downloader connects directly and does not follow redirects. Base64 input needs no origin configuration.
 
 For a reproducible local example, run the following in another terminal on the same host (and in the same container, if applicable) as xLLM. Leave this image server running while you send requests:
 

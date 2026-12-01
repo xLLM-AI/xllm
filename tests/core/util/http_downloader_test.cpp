@@ -16,7 +16,10 @@ limitations under the License.
 #include "core/util/http_downloader.h"
 
 #include <brpc/server.h>
+#include <butil/endpoint.h>
+#include <butil/fd_guard.h>
 #include <gtest/gtest.h>
+#include <poll.h>
 
 namespace xllm {
 
@@ -85,8 +88,27 @@ TEST(MediaDownloadTest, FetchesOnlyFromTheConfiguredOrigin) {
       download_media(url, data, {{"accept", "text/plain"}}, &allowed, {}));
   EXPECT_FALSE(download_media(url, data, {{"X-Extra", "value"}}, &allowed, {}));
 
-  const MediaOriginHeaders other = {{"https://media.example.org", {}}};
+  const MediaOriginHeaders other = {{"http://media.example.org", {}}};
   EXPECT_FALSE(download_media(url, data, {}, &other, {}));
+}
+
+TEST(MediaDownloadTest, RejectsHttpsBeforeConnecting) {
+  butil::EndPoint endpoint;
+  ASSERT_EQ(butil::str2endpoint("127.0.0.1:0", &endpoint), 0);
+  butil::fd_guard listener(butil::tcp_listen(endpoint));
+  ASSERT_GE(listener, 0);
+  ASSERT_EQ(butil::get_local_side(listener, &endpoint), 0);
+
+  const std::string origin =
+      "https://" + std::string(butil::endpoint2str(endpoint).c_str());
+  const MediaOriginHeaders allowed = {{origin, {}}};
+  const std::string url = origin + "/image.png";
+  std::string data;
+  EXPECT_FALSE(download_media(url, data, {}, &allowed, {}));
+  EXPECT_FALSE(download_media(url, data, {}, /*allowed_origins=*/nullptr, {}));
+
+  pollfd pending{listener, POLLIN, 0};
+  EXPECT_EQ(poll(&pending, 1, /*timeout=*/0), 0);
 }
 
 }  // namespace xllm

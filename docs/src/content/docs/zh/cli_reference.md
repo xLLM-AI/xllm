@@ -47,7 +47,7 @@ xLLM 使用 gflags 管理服务启动参数。`--model <PATH>` 是唯一必填�
 | `enable_qwen3_reranker` | `bool` | `false` | 是否启用 Qwen3 reranker。 |
 | `flashinfer_workspace_buffer_size` | `int32` | `134217728` | FlashInfer split-k attention 中用于保存中间 attention 结果的预留 workspace 大小，默认 128 MiB。 |
 | `enable_return_mm_full_embeddings` | `bool` | `false` | VLM 模型是否返回 ViT embedding 与序列 embedding。 |
-| `mm_allowed_media_origins` | `string` | `"{}"` | 在线媒体下载允许的来源及各来源的请求头，例如 `{"https://media.example.org":{}}`。默认支持内联媒体，离线推理可读取本地文件。 在线请求可以覆盖为该来源配置的标头；其他请求标头会被拒绝。 |
+| `mm_allowed_media_origins` | `string` | `"{}"` | 在线媒体下载允许的 HTTP 来源及各来源的请求头，例如 `{"http://media.example.org":{}}`。默认支持内联媒体。离线推理可读取本地文件。在线请求只能覆盖对应来源已配置的请求头。 |
 | `mm_download_headers` | `string` | `""` | 离线媒体下载的默认请求头。在线请求头按来源在 `mm_allowed_media_origins` 中配置。 |
 | `use_audio_in_video` | `bool` | `false` | 输入为视频时，是否同时解码音频和视频。 |
 | `audio_max_upload_file_mb` | `int32` | `25` | 语音转文本音频上传大小上限，单位 MiB，必须为正数。 |

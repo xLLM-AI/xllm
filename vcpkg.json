@@ -105,8 +105,7 @@
         {
           "name": "curl",
           "version>=": "8.5.0",
-          "default-features": false,
-          "features": ["openssl"]
+          "default-features": false
         },
         {
           "name": "pybind11",

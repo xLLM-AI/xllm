@@ -47,7 +47,7 @@ xLLM uses gflags to manage service startup parameters. `--model <PATH>` is the o
 | `enable_qwen3_reranker` | `bool` | `false` | Whether to enable the Qwen3 reranker. |
 | `flashinfer_workspace_buffer_size` | `int32` | `134217728` | Reserved FlashInfer workspace buffer for intermediate attention results in split-k attention. Default is 128 MiB. |
 | `enable_return_mm_full_embeddings` | `bool` | `false` | Whether VLM models return ViT embeddings and sequence embeddings. |
-| `mm_allowed_media_origins` | `string` | `"{}"` | Exact online media origins mapped to request headers, e.g. `{"https://media.example.org":{}}`. Inline media works with the default. Local files are available in offline inference. Online requests can override headers configured for their origin. Other request headers are rejected. |
+| `mm_allowed_media_origins` | `string` | `"{}"` | Allowed HTTP origins for online media and the request headers for each origin, e.g. `{"http://media.example.org":{}}`. Inline media works with the default. Local files are available in offline inference. Online requests can override headers configured for their origin. Other request headers are rejected. |
 | `mm_download_headers` | `string` | `""` | Default download headers for offline media. Configure online headers per origin with `mm_allowed_media_origins`. |
 | `use_audio_in_video` | `bool` | `false` | Whether to decode both audio and video when the input is a video. |
 | `audio_max_upload_file_mb` | `int32` | `25` | Maximum speech-to-text audio upload size in MiB. Must be positive. |

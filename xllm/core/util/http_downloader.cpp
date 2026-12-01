@@ -73,8 +73,7 @@ bool download_media(const std::string& url,
     return false;
   }
   const std::string scheme = url_part(parsed.get(), CURLUPART_SCHEME);
-  if ((scheme != "http" && scheme != "https") ||
-      !url_part(parsed.get(), CURLUPART_ZONEID).empty()) {
+  if (scheme != "http" || !url_part(parsed.get(), CURLUPART_ZONEID).empty()) {
     return false;
   }
   std::string origin = scheme + "://" + url_part(parsed.get(), CURLUPART_HOST);
