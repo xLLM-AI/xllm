@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "core/kv_cache/transfer/kv_cache_store.h"
 
+#include <glog/logging.h>
 #include <gtest/gtest.h>
 
 #include <array>
@@ -27,6 +28,10 @@ limitations under the License.
 #include <vector>
 
 #include "core/kv_cache/transfer/mooncake_store_backend.h"
+#if defined(USE_YUANRONG)
+#include "core/kv_cache/transfer/yuanrong_store_backend.h"
+#include "core/util/uuid.h"
+#endif
 
 namespace xllm {
 
@@ -657,6 +662,74 @@ TEST(MooncakeStoreBackendTest, ValidatesRegistrationRangesBeforeSetup) {
                    {{reinterpret_cast<void*>(UINTPTR_MAX - 7), 8}})
                    .has_value());
 }
+
+TEST(KVCacheStoreTest, RejectsInvalidBackendBeforeRegisteringHostCaches) {
+  KVCacheStoreInitConfig config = make_store_config();
+  KVCacheStore store;
+  config.backend = "unknown";
+  EXPECT_FALSE(store.init(config, {}));
+  config.backend = "yuanrong";
+  for (const char* address : {"",
+                              ":31501",
+                              "localhost",
+                              "localhost:",
+                              "localhost:-1",
+                              "localhost:0",
+                              "localhost:65536",
+                              "localhost:123x",
+                              "[::1:31501"}) {
+    config.yuanrong_server_address = address;
+    EXPECT_FALSE(store.init(config, {}));
+  }
+}
+
+#if defined(USE_YUANRONG)
+// Integration test for a local Worker listening on its default port.
+TEST(YuanRongStoreBackendTest, DISABLED_ColdBatchReturnsMissesWithoutErrors) {
+  KVCache cache = make_attention_cache(/*host_blocks=*/2, /*width=*/8);
+  HostCacheStoreIndex index;
+  index[BlockType::KV].emplace_back(HostCacheStoreEntry{0, "main", &cache});
+  auto config = make_store_config("xllm-test-cold-reads");
+  config.backend = "yuanrong";
+  config.yuanrong_server_address = "127.0.0.1:31501";
+  KVCacheStore store;
+  ASSERT_TRUE(store.init(config, std::move(index)));
+  std::vector<BlockTransferInfo> blocks{
+      make_block_info(1),
+      make_block_info(2, BlockType::KV, /*destination_block_id=*/1)};
+  Slice<BlockTransferInfo> slice(blocks);
+  const int64_t errors = google::LogMessage::num_messages(google::GLOG_ERROR);
+  EXPECT_EQ(store.batch_get_with_status(slice), (std::vector<uint8_t>{0, 0}));
+  EXPECT_EQ(google::LogMessage::num_messages(google::GLOG_ERROR), errors);
+}
+
+TEST(YuanRongStoreBackendTest,
+     DISABLED_BatchPutPreservesRangesAndExistingKeys) {
+  YuanRongStoreBackend backend;
+  ASSERT_TRUE(backend.init("127.0.0.1", /*port=*/31501));
+  const std::string prefix = ShortUUID().random();
+  const std::vector<std::string> keys{prefix + "a", prefix + "b", prefix + "c"};
+  std::array<uint8_t, 3> k{1, 2, 3};
+  std::array<uint8_t, 3> v{4, 5, 6};
+  std::vector<StoreBuffer> blocks;
+  blocks.reserve(keys.size());
+  for (size_t i = 0; i < keys.size(); ++i) {
+    blocks.push_back({{&k[i], &v[i]}, {1, 1}});
+  }
+  ASSERT_EQ(backend.batch_put({keys.front()}, {blocks.front()}),
+            (std::vector<uint8_t>{1}));
+  k.front() = 9;
+  v.front() = 9;
+  const std::vector<uint8_t> successes(keys.size(), 1);
+  ASSERT_EQ(backend.batch_put(keys, blocks), successes);
+  k.fill(0);
+  v.fill(0);
+  ASSERT_EQ(backend.batch_put(keys, blocks), successes);
+  ASSERT_EQ(backend.batch_get(keys, blocks), successes);
+  EXPECT_EQ(k, (std::array<uint8_t, 3>{1, 2, 3}));
+  EXPECT_EQ(v, (std::array<uint8_t, 3>{4, 5, 6}));
+}
+#endif
 
 }  // namespace
 }  // namespace xllm
