@@ -16,6 +16,8 @@ git submodule update --init --recursive
 python setup.py install --device npu
 ```
 
+Use the TileLang-Ascend and Triton-Ascend versions supplied by the A3 image for the installed CANN release. During model initialization xLLM prepares the TileLang kernels for eager execution and ACL Graph replay.
+
 ## 2. Prepare the checkpoint
 
 Download the complete W8A8 checkpoint, including its tokenizer and embedded DSpark parameters. The target and draft both load from the same directory. [ModelScope weights](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4.1-Flash-1017-w8a8)

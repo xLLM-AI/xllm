@@ -65,7 +65,7 @@ from xllm.python.models.deepseek_v41 import (
     DeepseekV41MoE,
     fp4_act_qdq_e8m0,
 )
-from xllm.python.models.deepseek_v41_dspark import DeepseekV41DSparkForCausalLM
+from xllm.python.models.deepseek_v41_dspark import DeepseekV41DSparkConfig, DeepseekV41DSparkForCausalLM
 from xllm.python.models.deepseek_v41_engram import (
     ENGRAM_IMAGE_SENTINEL_BASE_ID,
     ENGRAM_STORAGE_INT8,
@@ -238,7 +238,7 @@ def test_dspark_swa_context_graph_preserves_padding_and_matches_eager(
         for _ in model.model.layers
     ]
     reference_caches = [LayerCache(None, None, swa=cache.swa.clone()) for cache in caches]
-    backend = SimpleNamespace(page_size=128, draft_query_width=3)
+    backend = SimpleNamespace(page_size=128)
     runner = DecodeAclGraphRunner(
         model.model,
         backend,
@@ -246,6 +246,7 @@ def test_dspark_swa_context_graph_preserves_padding_and_matches_eager(
         max_batch=4,
         max_model_len=128,
         num_speculative_tokens=3,
+        private_swa_window=True,
         is_spec_draft=True,
         speculative_algorithm="dspark",
     )
@@ -955,6 +956,7 @@ def _make_csa2_backend(
     graph_backend: str = "off",
     max_model_len: int = 0,
     decoder_swa_start_layer: int | None = None,
+    private_swa_window: bool = False,
 ) -> Csa2AttentionBackend:
     return Csa2AttentionBackend(
         compress_ratios=list(cfg.compress_ratios),
@@ -977,7 +979,25 @@ def _make_csa2_backend(
         graph_backend=graph_backend,
         max_model_len=max_model_len,
         decoder_swa_start_layer=decoder_swa_start_layer,
+        private_swa_window=private_swa_window,
     )
+
+
+@pytest.mark.parametrize("width", [1, 3, 5])
+def test_csa2_prepares_private_and_committed_queries_of_the_same_width(width: int) -> None:
+    cfg = DeepseekV41DSparkConfig.from_dict(_DSV41_FORWARD_CONFIG)
+    private = _make_csa2_backend(cfg, private_swa_window=True)
+    committed = _make_csa2_backend(cfg)
+    # Private rows are per request. Target verification already expanded its page tables per query.
+    request_table = torch.tensor([[1, 2], [3, 4]], dtype=torch.int32)
+    token_table = request_table.repeat_interleave(width, dim=0)
+    metadata = SimpleNamespace(block_table=request_table, multi_block_tables=(token_table,), decode_query_width=width)
+    request_shape = private.prepare_metadata(metadata)
+    token_shape = committed.prepare_metadata(metadata)
+    assert request_shape.device_block_tables[0] is request_table
+    assert token_shape.device_block_tables[0] is token_table
+    assert private._graph_query(request_shape).offsets.tolist() == [0, width, 2 * width]
+    assert committed._graph_query(token_shape).offsets.tolist() == list(range(2 * width + 1))
 
 
 def test_csa2_acl_graph_capacity_is_checked_at_construction(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -20,6 +20,8 @@ limitations under the License.
 #include "common/global_flags.h"
 #include "core/common/types.h"
 #include "core/framework/batch/decode_input_builder.h"
+#include "core/framework/config/execution_config.h"
+#include "core/framework/config/model_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/constrained/json_object_grammar.h"
 #include "core/framework/eplb/eplb_utils.h"
@@ -27,6 +29,7 @@ limitations under the License.
 #include "core/framework/model/model_type.h"
 #include "core/framework/speculative/verify_layout.h"
 #include "core/kv_cache/layout/kv_cache_shape.h"
+#include "core/platform/platform.h"
 #include "core/util/tensor_helper.h"
 #include "framework/model_loader/model_loader.h"
 #include "runtime/decode_graph_bucket.h"
@@ -36,9 +39,10 @@ limitations under the License.
 namespace xllm {
 
 template <typename Input>
-void prepare_dummy_input(Input& input, const WorkerImpl& worker) {
+void prepare_dummy_input(Input& input,
+                         const ModelContext& context,
+                         BatchForwardType multi_query_phase) {
   auto& params = input.input_params;
-  const auto& context = worker.context_;
   const auto& parallel = context.get_parallel_args();
   if (params.meta.num_sequences != 0 ||
       params.meta.batch_forward_type.is_empty() ||
@@ -46,37 +50,19 @@ void prepare_dummy_input(Input& input, const WorkerImpl& worker) {
        parallel.mapping_data().empty())) {
     return;
   }
-  const auto& options = worker.options();
-  const int32_t num_speculative_tokens = options.num_speculative_tokens();
-  int32_t query_width = num_speculative_tokens + 1;
-  if (options.is_draft_engine()) {
-    const auto& algorithm = options.speculative_algorithm();
-    if (SpeculativeConfig::is_dspark_algorithm(algorithm)) {
-      query_width = num_speculative_tokens;
-    } else if (SpeculativeConfig::is_eagle_family(algorithm)) {
-      query_width = 1;
-    }
-  }
+  const int32_t query_width = context.num_decode_tokens_per_req();
   if (query_width == 1 && input.token_ids.defined() &&
       input.token_ids.numel() != 0) {
     return;
   }
   build_dummy_forward_input(input, query_width, context);
-  if (!options.is_draft_engine() && query_width > 1 &&
-      params.meta.batch_forward_type.is_decode() &&
-      is_deepseek_v41_family(context.get_model_args().model_type()) &&
-      options.enable_graph()) {
-    // The empty V4.1 target rank must join the same verification graph
-    // as ranks with requests. Preserve the decode phase and dummy marker.
-    return;
-  }
-  if (query_width > 1) {
+  if (query_width > 1 && multi_query_phase.is_chunked_prefill()) {
     if (has_linear_attention_layers(context.get_model_args())) {
       params.num_accepted_tokens_host = {1};
       params.num_accepted_tokens =
           torch::ones({1}, input.token_ids.options().dtype(torch::kInt32));
     }
-    params.meta.batch_forward_type = BatchForwardType::CHUNKED_PREFILL;
+    params.meta.batch_forward_type = multi_query_phase;
     params.meta.q_max_seq_len = query_width;
     params.meta.kv_max_seq_len = query_width;
     params.embedding.input_embedding = torch::Tensor();
@@ -100,7 +86,9 @@ void scale_decode_parallel_token_counts(Params& params, int32_t query_width) {
       params.expert.eplb_decode_token_mask, query_width);
 }
 
-template void prepare_dummy_input(LlmForwardInput&, const WorkerImpl&);
+template void prepare_dummy_input(LlmForwardInput&,
+                                  const ModelContext&,
+                                  BatchForwardType);
 template void scale_decode_parallel_token_counts(LlmModelParams&, int32_t);
 template void scale_decode_parallel_token_counts(VlmModelParams&, int32_t);
 
@@ -118,7 +106,11 @@ SpeculativeWorkerImpl<TargetInput>::SpeculativeWorkerImpl(
     : WorkerImpl(parallel_args, device, options, parallel_args.dp_size() > 1) {
   target_options.enable_schedule_overlap(/*enable_schedule_overlap=*/false);
   auto prepare_input = [this](TargetInput& input) {
-    ::xllm::prepare_dummy_input(input, *impl_);
+    const BatchForwardType multi_query_phase =
+        input.input_params.meta.batch_forward_type.is_decode()
+            ? target_verify_phase_
+            : BatchForwardType(BatchForwardType::CHUNKED_PREFILL);
+    ::xllm::prepare_dummy_input(input, impl_->context_, multi_query_phase);
 #if defined(USE_NPU)
     if (!impl_->uses_npu_dp_ep_padding()) {
       return;
@@ -129,7 +121,8 @@ SpeculativeWorkerImpl<TargetInput>::SpeculativeWorkerImpl(
     const auto& target_options = impl_->options();
     const bool graph_decode =
         params.meta.batch_forward_type.is_decode() &&
-        params.meta.q_max_seq_len <= 1 && target_options.enable_graph() &&
+        params.meta.q_max_seq_len <= 1 &&
+        (target_options.enable_graph() || target_verify_phase_.is_decode()) &&
         tokens.size() > 1 &&
         params.parallel.dp_is_decode.size() == tokens.size() &&
         std::all_of(params.parallel.dp_is_decode.begin(),
@@ -215,6 +208,14 @@ bool SpeculativeWorkerImpl<TargetInput>::init_model(
                                master_status);
     if (result) {
       dtype_ = impl_->dtype();
+      const auto& model_context = impl_->context_;
+      if (ModelConfig::is_python_model_impl(model_context.get_model_impl()) &&
+          is_deepseek_v41_family(model_context.get_model_args().model_type()) &&
+          Platform::is_npu() &&
+          ExecutionConfig::get_instance().resolved_python_graph_backend(
+              /*is_npu=*/true, impl_->options().enable_graph()) == "aclgraph") {
+        target_verify_phase_ = BatchForwardType::DECODE;
+      }
     }
   }
   return result;

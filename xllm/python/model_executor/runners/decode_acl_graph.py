@@ -191,6 +191,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
         enable_graph_mode_decode_no_padding: bool = False,
         kv_capacity_mode: Literal["host", "device"] | None = None,
         fixed_dp_graph_layout: bool = False,
+        private_swa_window: bool = False,
     ) -> None:
         super().__init__(model, attention_backend, device)
         self.dp_size = dp_size
@@ -198,8 +199,8 @@ class DecodeAclGraphRunner(AclGraphRunner):
         self.max_batch = (max_batch + dp_size - 1) // dp_size
         self.max_model_len = max_model_len
         self.num_speculative_tokens = num_speculative_tokens
-        self._swa_draft = is_spec_draft and getattr(attention_backend, "draft_query_width", 0) > 0
-        self._fixed_dp_graph_layout = fixed_dp_graph_layout or self._swa_draft
+        self._private_swa_window = private_swa_window
+        self._fixed_dp_graph_layout = fixed_dp_graph_layout or self._private_swa_window
         self._is_spec_draft = is_spec_draft
         self.captures_kv_writes = is_spec_draft and speculative_algorithm.lower() in ("dflash", "dflash2", "dspark")
         self._max_capture_tokens: int | None = getattr(model, "graph_capture_token_limit", None)
@@ -243,7 +244,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
         # of rescanning every layer cache on each decode step.
         self._uses_compressed_kpool_tail = any(is_compact_kpool_tail(cache.kpool_tail) for cache in layer_caches)
         if self.captures_kv_writes:
-            self.captures_kv_writes = self._swa_draft or all(
+            self.captures_kv_writes = self._private_swa_window or all(
                 cache.key is not None and cache.value is not None and cache.swa is None for cache in layer_caches
             )
 
@@ -259,7 +260,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
         write_context_kv = cast("Callable[..., torch.Tensor]", self.model.write_context_kv)
 
         def write(entry: AclGraphEntry) -> torch.Tensor:
-            if self._swa_draft:
+            if self._private_swa_window:
                 return write_context_kv(*entry.static_tensor_inputs, self.layer_caches, None, graph_mode=True)
             return write_context_kv(*entry.static_tensor_inputs, self.layer_caches, None)
 
@@ -380,7 +381,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
         if is_graph_warmup and self.captures_kv_writes:
             self._capture_kv_write_variants(metadata)
         if getattr(metadata, "decode_kv_per_request", False):
-            if self._swa_draft:
+            if self._private_swa_window:
                 metadata = self._normalize_dsa_metadata(metadata)
             return self._prepare_request_execution(input_ids, metadata, input_embedding, mtp_topk_indices)
         metadata = self._normalize_dsa_metadata(metadata)
@@ -537,7 +538,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
         """Normalize busy and dummy DSA batches alike so every DP rank selects the same runner."""
         if isinstance(metadata, _DsaGraphMetadataView):
             return metadata
-        if self._swa_draft:
+        if self._private_swa_window:
             tables = getattr(metadata, "multi_block_tables", ())
             if tables:
                 return cast(
@@ -2143,7 +2144,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
         if (
             query_width is None
             or query_width <= 0
-            or (self._swa_draft and query_width != self.attention_backend.draft_query_width)
+            or (self._private_swa_window and query_width != self.num_speculative_tokens)
         ):
             return None
         sequence_count = q_seq_lens.numel()
@@ -2160,7 +2161,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
             return None
         if block_table.dim() != 2 or block_table.shape[0] != sequence_count:
             return None
-        if not self._swa_draft and (
+        if not self._private_swa_window and (
             slot_mapping is None or slot_mapping.dim() != 1 or slot_mapping.numel() != token_count
         ):
             return None
@@ -2203,7 +2204,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
 
     def _windowed_page_capacity(self) -> int | None:
         backend = self.attention_backend
-        if self._swa_draft or (isinstance(backend, NpuPagedAttentionBackend) and not backend.is_mla and backend.sliding_window > 0):
+        if self._private_swa_window or (isinstance(backend, NpuPagedAttentionBackend) and not backend.is_mla and backend.sliding_window > 0):
             page_size = self._logical_page_size
             return max(1, (self.max_model_len + page_size - 1) // page_size)
         return None
@@ -2366,7 +2367,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
             kv_seq_lens=static_kv_lens,
             decode_kv_per_request=True,
             decode_query_width=query_width,
-            dsa_graph_mode=self._swa_draft,
+            dsa_graph_mode=self._private_swa_window,
             num_speculative_tokens=getattr(metadata, "num_speculative_tokens", 0),
             dp_execution_token_counts=(token_count,) * self.dp_size if self.dp_size > 1 else (),
             dp_is_decode=(1,) * self.dp_size if self.dp_size > 1 else (),
@@ -2412,7 +2413,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
             or not self._valid_query_ends(metadata, sequence_count, query_width)
         ):
             raise ValueError("Request-row decode ACL graph query layout changed within a graph bucket")
-        if self._swa_draft:
+        if self._private_swa_window:
             entry.static_input_ids[:token_count].copy_(input_ids)
             entry.static_positions[:token_count].copy_(positions.to(torch.int32))
             entry.static_input_ids[token_count:].zero_()

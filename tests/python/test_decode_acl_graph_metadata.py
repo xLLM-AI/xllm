@@ -638,7 +638,6 @@ def test_executor_reuses_non_causal_graph_with_fresh_preparation_and_rejects_cha
     runner: DecodeAclGraphRunner, executor: ModelExecutor, dp_rank: int, query_width: int
 ) -> None:
     backend = SimpleNamespace(
-        draft_query_width=0,
         page_size=4,
         is_mla=False,
         prepare_metadata=lambda metadata, **_kwargs: SimpleNamespace(

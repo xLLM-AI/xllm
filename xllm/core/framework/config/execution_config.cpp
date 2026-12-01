@@ -15,6 +15,8 @@ limitations under the License.
 
 #include "core/framework/config/execution_config.h"
 
+#include <boost/algorithm/string/case_conv.hpp>
+
 #include "core/common/global_flags.h"
 #include "core/framework/config/config_utils.h"
 
@@ -225,6 +227,18 @@ void ExecutionConfig::append_config_json(
       config_json, default_config, enable_dsa_multi_stream);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, enable_attn_dp_weight_sharding);
+}
+
+std::string ExecutionConfig::resolved_python_graph_backend(
+    bool is_npu,
+    bool graph_enabled) const {
+  std::string backend = python_graph_backend();
+  boost::algorithm::to_lower(backend);
+  if (backend.empty() || backend == "off" || backend == "none" ||
+      backend == "0") {
+    return is_npu && graph_enabled ? "aclgraph" : "off";
+  }
+  return backend;
 }
 
 ExecutionConfig& ExecutionConfig::get_instance() {

@@ -99,24 +99,24 @@ TRITON_OPERATIONS = tuple(
         ),
     )
     for name, mutates in (
-        ("v41_draft_swa_metadata", ()),
-        ("v41_pack_draft_swa", ("cache",)),
+        ("v41_private_swa_metadata", ()),
+        ("v41_pack_private_swa", ("cache",)),
         ("v41_split_packed_projection", ()),
         ("v41_pack_prefill_swa", ()),
     )
 )
-(_DRAFT_SWA_METADATA, _PACK_DRAFT_SWA, _SPLIT_PACKED_PROJECTION, _PACK_PREFILL_SWA) = TRITON_OPERATIONS
+(_PRIVATE_SWA_METADATA, _PACK_PRIVATE_SWA, _SPLIT_PACKED_PROJECTION, _PACK_PREFILL_SWA) = TRITON_OPERATIONS
 OPERATIONS = TILELANG_OPERATIONS + TRITON_OPERATIONS
 
 
-def draft_swa_metadata(
+def private_swa_metadata(
     seq_lens: torch.Tensor, table: torch.Tensor, width: int, window: int, block: int
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    return _DRAFT_SWA_METADATA.get_prepared().function(seq_lens, table, width, window, block)
+    return _PRIVATE_SWA_METADATA.get_prepared().function(seq_lens, table, width, window, block)
 
 
-def pack_draft_swa(ring: torch.Tensor, kv: torch.Tensor, slots: torch.Tensor, cache: torch.Tensor) -> None:
-    return _PACK_DRAFT_SWA.get_prepared().function(ring, kv, slots, cache)
+def pack_private_swa(ring: torch.Tensor, kv: torch.Tensor, slots: torch.Tensor, cache: torch.Tensor) -> None:
+    return _PACK_PRIVATE_SWA.get_prepared().function(ring, kv, slots, cache)
 
 
 def split_packed_projection(packed: torch.Tensor, query_width: int) -> tuple[torch.Tensor, torch.Tensor]:

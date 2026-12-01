@@ -16,6 +16,8 @@ git submodule update --init --recursive
 python setup.py install --device npu
 ```
 
+使用 A3 镜像中与 CANN 匹配的 TileLang-Ascend 和 Triton-Ascend。xLLM 在模型初始化时准备 TileLang 算子，供 eager 前向和 ACL Graph 回放复用。
+
 ## 2. 准备模型权重
 
 下载完整的 W8A8 权重，包含配套的 tokenizer 和内置 DSpark 参数。Target 和 draft 从同一个目录加载。[ModelScope 权重下载](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4.1-Flash-1017-w8a8)

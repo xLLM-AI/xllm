@@ -27,6 +27,7 @@ limitations under the License.
 #include <vector>
 
 #include "common/metrics.h"
+#include "core/framework/config/execution_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/encoder_cache/encoder_cache.h"
 #include "core/framework/model/model_type.h"
@@ -240,9 +241,11 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
   if (Platform::is_npu() && options_.is_draft_engine() &&
       SpeculativeConfig::is_block_diffusion_algorithm(speculative_algorithm)) {
     executor_config["enable_graph"] = options_.enable_graph();
-    if (options_.enable_graph()) {
-      executor_config["python_graph_backend"] = "aclgraph";
-    }
+    executor_config["python_graph_backend"] =
+        options_.enable_graph()
+            ? "aclgraph"
+            : ExecutionConfig::get_instance().resolved_python_graph_backend(
+                  /*is_npu=*/true, /*graph_enabled=*/false);
   }
   py_executor_ = executor_module.attr("ModelExecutor")(
       py_causal_lm_->python_model(),

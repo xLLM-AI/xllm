@@ -109,6 +109,7 @@ def _create_attention_backend(
     config: dict[str, Any],
     max_num_reqs: int = 1,
     graph_backend: str = "off",
+    private_swa_window: bool = False,
 ) -> AttentionBackend:
     model_type = config.get("model_type", "")
     is_npu = current_platform.is_npu()
@@ -146,9 +147,7 @@ def _create_attention_backend(
                 max_model_len=serving_len,
                 quant_mode=cast("DeepseekV41Attention", first_attention).quant_mode,
                 graph_backend=graph_backend,
-                num_speculative_tokens=(
-                    int(config["num_speculative_tokens"]) if model_type == "deepseek_v41_dspark" else 0
-                ),
+                private_swa_window=private_swa_window,
                 dp_rank=int(config.get("dp_rank", 0)),
                 decoder_swa_start_layer=max(kv_sources) if config.get("enable_swa_bounded_replay") else None,
             )
@@ -355,6 +354,8 @@ class ModelExecutor:
 
         first_parameter = next(model.parameters())
         device = first_parameter.device
+        # Block queries attend to temporary KV. Accepted context is committed separately.
+        private_swa_window = model_type == "deepseek_v41_dspark" and num_speculative_tokens > 0
         self.attention_backend = _create_attention_backend(
             first_attention,
             device,
@@ -362,6 +363,7 @@ class ModelExecutor:
             config,
             max(max_seqs_per_batch, 1) * max_num_decode_tokens_per_req,
             graph_backend=graph_backend,
+            private_swa_window=private_swa_window,
         )
 
         self.eager_runner = EagerRunner(execution_model, self.attention_backend, device)
@@ -445,6 +447,7 @@ class ModelExecutor:
                 speculative_algorithm=speculative_algorithm,
                 enable_mega_moe_token_mask=bool(config.get("enable_mega_moe", False)),
                 enable_graph_mode_decode_no_padding=bool(config.get("enable_graph_mode_decode_no_padding", False)),
+                private_swa_window=private_swa_window,
                 kv_capacity_mode=kv_capacity_mode,
                 fixed_dp_graph_layout=(
                     dp_size > 1

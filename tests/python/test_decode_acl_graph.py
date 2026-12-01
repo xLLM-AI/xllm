@@ -347,7 +347,6 @@ def test_failed_decode_startup_capture_does_not_admit_shape() -> None:
 
 
 class _FakeNonCausalAttentionBackend:
-    draft_query_width = 0
     page_size = 4
     logical_page_size = 4
     is_mla = False
@@ -422,13 +421,14 @@ def test_non_causal_graph_rejects_prefill_and_target_verify(phase: str) -> None:
 @pytest.mark.parametrize("width", [3, 5])
 def test_fixed_draft_graph_uses_configured_width_without_reading_query_lengths(width: int) -> None:
     backend = _FakeNonCausalAttentionBackend()
-    backend.draft_query_width = width
     runner = DecodeAclGraphRunner(
         nn.Identity(),
         backend,
         torch.device("cpu"),
         max_batch=2 * width,
         max_model_len=16,
+        num_speculative_tokens=width,
+        private_swa_window=True,
         is_spec_draft=True,
         speculative_algorithm="dspark",
     )

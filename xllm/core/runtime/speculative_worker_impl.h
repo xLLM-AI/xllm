@@ -35,7 +35,9 @@ namespace xllm {
 class JsonObjectGrammarState;
 
 template <typename Input>
-void prepare_dummy_input(Input& input, const WorkerImpl& worker);
+void prepare_dummy_input(Input& input,
+                         const ModelContext& context,
+                         BatchForwardType multi_query_phase);
 
 template <typename Params>
 void scale_decode_parallel_token_counts(Params& params, int32_t query_width);
@@ -168,5 +170,9 @@ class SpeculativeWorkerImpl : public WorkerImpl {
  protected:
   // Target model worker
   std::unique_ptr<WorkerImpl> impl_;
+
+ private:
+  // Idle shards must present the same verify layout as the active target ranks.
+  BatchForwardType target_verify_phase_ = BatchForwardType::CHUNKED_PREFILL;
 };
 }  // namespace xllm

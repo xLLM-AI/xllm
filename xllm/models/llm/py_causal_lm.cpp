@@ -38,6 +38,7 @@ limitations under the License.
 #include "core/framework/state_dict/state_dict.h"
 #include "core/kernels/ops_api.h"
 #include "core/kv_cache/layout/kpool_cache_policy.h"
+#include "core/platform/platform.h"
 #include "core/util/pybind_helper.h"
 #include "core/util/utils.h"
 #include "models/py_model_helper.h"
@@ -180,9 +181,12 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
                               is_deepseek_v41_family(model_args_.model_type());
   // V4.1 decode capture creates its stream-local HCCL communicator from the
   // Python TP group. Other V4 execution paths use the native TP communicator.
-  const bool v41_graph_tp = is_deepseek_v41_family(model_args_.model_type()) &&
-                            tp_size_ == 4 && device_.is_privateuseone() &&
-                            ExecutionConfig::get_instance().enable_graph();
+  const auto& execution_config = ExecutionConfig::get_instance();
+  const bool needs_decode_tp_group =
+      is_deepseek_v41_family(model_args_.model_type()) && tp_size_ == 4 &&
+      device_.is_privateuseone() &&
+      execution_config.resolved_python_graph_backend(
+          Platform::is_npu(), execution_config.enable_graph()) == "aclgraph";
 #if defined(USE_NPU)
   const auto& quant_args = context.get_quant_args();
   const bool needs_engram_tp =
@@ -194,9 +198,9 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
 #else
   constexpr bool needs_engram_tp = false;
 #endif
-  const bool needs_python_process_group = !is_deepseek_v4 || v41_graph_tp ||
-                                          dp_size_ > 1 || cp_size_ > 1 ||
-                                          needs_engram_tp;
+  const bool needs_python_process_group =
+      !is_deepseek_v4 || needs_decode_tp_group || dp_size_ > 1 ||
+      cp_size_ > 1 || needs_engram_tp;
   if (needs_python_process_group) {
     py::object init_process_group =
         py::module_::import("xllm.python.distributed")
@@ -205,7 +209,7 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
     CHECK_GT(parallel_args.python_rendezvous_port_, 0);
     const int32_t global_rank = parallel_args.rank();
     const int32_t global_world_size = parallel_args.world_size();
-    if ((!is_deepseek_v4 && tp_size_ > 1) || v41_graph_tp) {
+    if ((!is_deepseek_v4 && tp_size_ > 1) || needs_decode_tp_group) {
       init_process_group("tp",
                          parallel_args.python_rendezvous_host_,
                          parallel_args.python_rendezvous_port_,
@@ -387,7 +391,8 @@ py::dict PyCausalLM::build_config_dict(const ModelContext& context) const {
       << "--enable_attn_dp_weight_sharding only supports Python GLM MLA models";
   d["enable_attn_dp_weight_sharding"] = enable_attn_dp_weight_sharding;
   d["enable_graph"] = execution_config.enable_graph();
-  d["python_graph_backend"] = execution_config.python_graph_backend();
+  d["python_graph_backend"] = execution_config.resolved_python_graph_backend(
+      Platform::is_npu(), execution_config.enable_graph());
 #if defined(USE_NPU)
   const auto& flash_comm1_options = context.get_flash_comm1_options();
   d["enable_flashcomm1"] = flash_comm1_options.enable_flashcomm1;

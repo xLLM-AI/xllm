@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""Prepare private sliding-window KV pages for V4.1 block draft attention."""
+"""Prepare private sliding-window KV pages for a block of queries without updating the committed ring."""
 
 import torch
 import triton
@@ -20,7 +20,7 @@ import triton.language as tl
 
 
 @triton.jit
-def _draft_swa_metadata_kernel(
+def _private_swa_metadata_kernel(
     seq_lens,
     table,
     slots,
@@ -60,7 +60,7 @@ def _draft_swa_metadata_kernel(
     tl.store(lengths + row, span - start)
 
 
-def draft_swa_metadata(
+def private_swa_metadata(
     seq_lens: torch.Tensor, table: torch.Tensor, width: int, window: int, block: int
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     batch = seq_lens.numel()
@@ -71,7 +71,7 @@ def draft_swa_metadata(
     lengths = positions.new_empty((batch * width, 1))
     seq_lengths = positions.new_empty((batch,))
     private_pages = positions.new_empty((batch, pages))
-    _draft_swa_metadata_kernel[(batch, width)](
+    _private_swa_metadata_kernel[(batch, width)](
         seq_lens,
         table,
         slots,
@@ -92,7 +92,7 @@ def draft_swa_metadata(
 
 
 @triton.jit
-def _draft_swa_pack_kernel(
+def _private_swa_pack_kernel(
     ring,
     kv,
     slots,
@@ -120,11 +120,11 @@ def _draft_swa_pack_kernel(
     tl.store(cache + (owner * CAPACITY + row[:, None]) * DIM + col[None, :], value, (row < WINDOW + WIDTH)[:, None])
 
 
-def pack_draft_swa(ring: torch.Tensor, kv: torch.Tensor, slots: torch.Tensor, cache: torch.Tensor) -> None:
+def pack_private_swa(ring: torch.Tensor, kv: torch.Tensor, slots: torch.Tensor, cache: torch.Tensor) -> None:
     batch, window = slots.shape
     current = kv.view(batch, -1, cache.size(-1))
     width = current.size(1)
-    _draft_swa_pack_kernel[(batch, triton.cdiv(window + width, 8))](
+    _private_swa_pack_kernel[(batch, triton.cdiv(window + width, 8))](
         ring.view(-1, cache.size(-1)),
         current,
         slots,

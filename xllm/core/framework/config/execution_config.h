@@ -47,6 +47,10 @@ class ExecutionConfig final {
   void append_config_json(nlohmann::ordered_json& config_json) const;
   void initialize();
 
+  [[nodiscard]] std::string resolved_python_graph_backend(
+      bool is_npu,
+      bool graph_enabled) const;
+
   [[nodiscard]] static const OptionCategory& option_category() {
     static const OptionCategory kOptionCategory = {
         "EXECUTION OPTIONS",
