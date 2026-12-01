@@ -24,7 +24,6 @@ limitations under the License.
 #include "core/common/macros.h"
 #include "core/kv_cache/block/block.h"
 #include "core/kv_cache/layout/paged_cache_partition.h"
-#include "core/kv_cache/prefix/block_hasher.h"
 
 namespace xllm {
 
@@ -61,10 +60,6 @@ class KVCacheManagerOptions final {
   PROPERTY(bool, enable_shared_kv_cache) = false;
   PROPERTY(uint32_t, shared_linear_state_slots) = 1;
   PROPERTY(std::shared_ptr<const StaticKVLayout>, shared_layout);
-  PROPERTY(int64_t,
-           num_layers) = 0;  // Required when enable_vmm_kvcache is true
-  PROPERTY(int64_t,
-           slot_size) = 0;  // Memory size per slot (for virtual memory)
   PROPERTY(size_t, virtual_block_bytes) = 0;
   PROPERTY(std::string, model_id);  // Model ID for multi-model support
   // Base SWA/cache-state block rows retained per sequence.
@@ -77,8 +72,7 @@ class KVCacheManagerOptions final {
   // For CompositeBlockManager.
   PROPERTY(std::vector<PagedCachePartition>, grouped_partitions) = {};
   PROPERTY(uint32_t, max_seqs_per_batch) = 0;
-  // Hasher type bound to the engine (TEXT for LLM, MM for VLM).
-  PROPERTY(BlockHasherType, hasher_type) = BlockHasherType::TEXT;
+  PROPERTY(size_t, num_lookahead_tokens) = 0;
   PROPERTY(uint32_t, num_embedding_blocks) = 0;
   PROPERTY(uint32_t, num_speculative_tokens) = 0;
   PROPERTY(bool, instance_is_decode) = false;

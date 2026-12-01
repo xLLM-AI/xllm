@@ -42,11 +42,11 @@ limitations under the License.
 #include "core/framework/config/load_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/service_config.h"
+#include "core/framework/config/speculative_config.h"
 #include "core/framework/model_loader/model_loader.h"
 #include "core/kv_cache/layout/kv_cache_capacity.h"
 #include "core/kv_cache/layout/kv_cache_shape.h"
 #include "core/kv_cache/manager/kv_cache_manager_factory.h"
-#include "core/kv_cache/prefix/block_hasher.h"
 #include "core/kv_cache/storage/host_cache_layout.h"
 #include "core/util/tensor_helper.h"
 #include "core/util/tensor_options.h"
@@ -331,61 +331,63 @@ bool VLMEngine::allocate_kv_cache(
             << ", kv_cache_dtype: " << options_.kv_cache_dtype();
 
   const int32_t block_size = static_cast<int32_t>(kv_cache_cap.block_size());
+  const double host_blocks_factor = options_.host_blocks_factor();
+  const InstanceRole instance_role = options_.instance_role();
   HostCacheValidationOptions host_cache_validation_options{
-      .host_blocks_factor = options_.host_blocks_factor(),
+      .host_blocks_factor = host_blocks_factor,
       .device_block_count = kv_cache_cap.n_blocks(),
       .supports_host_kv_offload = Platform::supports_host_kv_offload(),
       .enable_prefix_cache = options_.enable_prefix_cache(),
       .enable_disagg_pd = options_.enable_disagg_pd(),
       .enable_kvcache_store = options_.enable_kvcache_store(),
-      .instance_role = options_.instance_role(),
+      .instance_role = instance_role,
       .kv_cache_dtype = options_.kv_cache_dtype(),
       .indexer_cache_dtype = options_.indexer_cache_dtype(),
       .model_type = args_.model_type(),
   };
 
-  // initialize block manager
+  const KVCacheConfig& kv_cache_config = KVCacheConfig::get_instance();
+  const bool is_draft_engine = options_.is_draft_engine();
+  CHECK(is_draft_engine || kv_cache_config.kv_events_config().empty())
+      << "KV events do not support multimodal inputs";
+
+  const int32_t num_speculative_tokens = options_.num_speculative_tokens();
   KVCacheManagerOptions options;
   options.num_blocks(kv_cache_cap.n_blocks())
-      .kv_events_config(options_.is_draft_engine()
-                            ? std::string()
-                            : KVCacheConfig::get_instance().kv_events_config())
       .host_num_blocks(0)
       .block_size(block_size)
       .enable_linear_state(enable_state_cache)
       .enable_prefix_cache(options_.enable_prefix_cache())
       .enable_disagg_pd(options_.enable_disagg_pd())
       .enable_kvcache_store(options_.enable_kvcache_store())
-      .enable_vmm_kvcache(KVCacheConfig::get_instance().enable_vmm_kvcache())
-      .num_layers(args_.n_layers())
-      .slot_size(kv_cache_cap.slot_size())
+      .enable_vmm_kvcache(kv_cache_config.enable_vmm_kvcache())
       .model_id(options_.model_id())
-      .hasher_type(mtp_hasher_type(BlockHasherType::MM,
-                                   options_.num_speculative_tokens(),
-                                   options_.speculative_algorithm()))
+      .num_lookahead_tokens(SpeculativeConfig::num_lookahead_tokens(
+          num_speculative_tokens,
+          options_.speculative_algorithm(),
+          is_draft_engine))
       .max_seqs_per_batch(options_.max_seqs_per_batch())
-      .num_speculative_tokens(options_.num_speculative_tokens())
+      .num_speculative_tokens(num_speculative_tokens)
       // DECODE-side prefix cache participation is per-leaf and gated by the
       // predicate in composite_block_manager.cpp; mirror llm_engine so a
       // linear-attention VLM decode instance disables the LINEAR prefix cache.
-      .instance_is_decode(options_.instance_role() == InstanceRole::DECODE);
+      .instance_is_decode(instance_role == InstanceRole::DECODE);
   if (enable_state_cache) {
     // The unified state slot pool spans all physical slots [0, N); it can
     // contain GDN state and KPool tail state.
     options.linear_state_num_slots(
         static_cast<int32_t>(kv_cache_cap.num_linear_state_blocks()));
   }
-  if (options_.host_blocks_factor() > 1.0) {
-    const uint32_t host_kv_blocks =
-        static_cast<uint32_t>(scale_host_block_count(
-            kv_cache_cap.n_blocks(), options_.host_blocks_factor()));
+  if (host_blocks_factor > 1.0) {
+    const uint32_t host_kv_blocks = static_cast<uint32_t>(
+        scale_host_block_count(kv_cache_cap.n_blocks(), host_blocks_factor));
     if (enable_state_cache) {
       std::map<BlockType, uint32_t> host_capacities;
       host_capacities.emplace(BlockType::KV, host_kv_blocks);
-      host_capacities.emplace(BlockType::LINEAR,
-                              static_cast<uint32_t>(scale_host_block_count(
-                                  kv_cache_cap.num_linear_state_blocks(),
-                                  options_.host_blocks_factor())));
+      host_capacities.emplace(
+          /*key=*/BlockType::LINEAR,
+          static_cast<uint32_t>(scale_host_block_count(
+              kv_cache_cap.num_linear_state_blocks(), host_blocks_factor)));
       options.host_num_blocks_by_type(std::move(host_capacities));
     } else {
       options.host_num_blocks(host_kv_blocks);
@@ -417,7 +419,7 @@ bool VLMEngine::allocate_kv_cache(
   futures.reserve(worker_clients_.size());
   for (auto& worker : worker_clients_) {
     futures.emplace_back(
-        options_.instance_role() == InstanceRole::DEFAULT
+        instance_role == InstanceRole::DEFAULT
             ? worker->allocate_kv_cache_async(kv_cache_shape)
             : worker->allocate_kv_cache_with_transfer_async(kv_cache_shape));
   }

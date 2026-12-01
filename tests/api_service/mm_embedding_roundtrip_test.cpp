@@ -188,11 +188,9 @@ TEST_F(MMEmbeddingRoundtripTest, RoundTripsPreserveImageKeysAndPrefixHashes) {
   ASSERT_EQ(output.mm_embeddings->size(), keys.size());
   const std::vector<int32_t> tokens = make_tokens(keys.size());
   std::vector<XXH3Key> expected_hashes;
-  extend_prefix_hashes(BlockHasherType::MM,
-                       make_mm_data(keys),
+  extend_prefix_hashes(make_mm_data(keys),
                        tokens,
                        /*block_size=*/4,
-                       tokens.size() / 4,
                        expected_hashes);
   ModelArgs args;
   args.vision_start_token_id(kVisionStart)
@@ -231,11 +229,9 @@ TEST_F(MMEmbeddingRoundtripTest, RoundTripsPreserveImageKeysAndPrefixHashes) {
     ASSERT_TRUE(processor.process_multimodal(inputs, received));
     ASSERT_TRUE(prompt_processor.find_mm_spans(tokens, received));
     std::vector<XXH3Key> actual_hashes;
-    extend_prefix_hashes(BlockHasherType::MM,
-                         received,
+    extend_prefix_hashes(received,
                          tokens,
                          /*block_size=*/4,
-                         tokens.size() / 4,
                          actual_hashes);
     EXPECT_EQ(actual_hashes, expected_hashes);
   }
@@ -349,17 +345,13 @@ TEST_F(MMEmbeddingRoundtripTest,
   ASSERT_TRUE(prompt_processor.find_mm_spans(tokens, data));
   std::vector<XXH3Key> first_hashes;
   std::vector<XXH3Key> repeated_hashes;
-  extend_prefix_hashes(BlockHasherType::MM,
-                       data,
+  extend_prefix_hashes(data,
                        tokens,
                        /*block_size=*/4,
-                       tokens.size() / 4,
                        first_hashes);
-  extend_prefix_hashes(BlockHasherType::MM,
-                       data,
+  extend_prefix_hashes(data,
                        tokens,
                        /*block_size=*/4,
-                       tokens.size() / 4,
                        repeated_hashes);
   EXPECT_EQ(first_hashes.size(), tokens.size() / 4);
   EXPECT_EQ(first_hashes, repeated_hashes);

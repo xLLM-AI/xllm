@@ -419,8 +419,6 @@ BlockManagerPool::Options make_vmm_host_offload_options() {
       .host_num_blocks(32)
       .block_size(4)
       .enable_vmm_kvcache(true)
-      .num_layers(2)
-      .slot_size(4)
       .virtual_block_bytes(16)
       .model_id("host-offload");
   return options;
@@ -560,7 +558,7 @@ TEST_F(HierarchyBlockManagerPoolTest,
   for (size_t hbm_prefix_tokens : {0u, 32u}) {
     SCOPED_TRACE(hbm_prefix_tokens);
     auto options = make_flat_kv_options();
-    options.block_size(16).hasher_type(BlockHasherType::MTP_TEXT);
+    options.block_size(/*value=*/16).num_lookahead_tokens(/*value=*/1);
     HierarchyBlockManagerPool pool(
         options, /*transfer_coordinator=*/nullptr, /*dp_size=*/1);
 
@@ -680,7 +678,7 @@ TEST_F(HierarchyBlockManagerPoolTest,
     SCOPED_TRACE(submitted);
     SCOPED_TRACE(cancel_first);
     auto options = make_flat_kv_options();
-    options.block_size(16).hasher_type(BlockHasherType::MTP_TEXT);
+    options.block_size(/*value=*/16).num_lookahead_tokens(/*value=*/1);
     HierarchyBlockManagerPool pool(
         options, /*transfer_coordinator=*/nullptr, /*dp_size=*/1);
     const std::vector<int32_t> tokens(33, 41);
@@ -1639,7 +1637,7 @@ TEST_F(HierarchyBlockManagerPoolTest, HbmAllocationFailureDoesNotQueueH2d) {
 
   CompositeBlockManager* device = HierarchyPoolTestPeer::device_composite(pool);
   std::vector<Block> exhausted_c128 =
-      device->allocate_blocks(BlockType::C128, 31);
+      device->leaf_of(/*type=*/BlockType::C128)->allocate(/*num_blocks=*/31);
   ASSERT_EQ(exhausted_c128.size(), 31u);
 
   Sequence sequence = make_test_sequence(/*index=*/0, tokens);
@@ -1652,8 +1650,7 @@ TEST_F(HierarchyBlockManagerPoolTest, HbmAllocationFailureDoesNotQueueH2d) {
   EXPECT_FALSE(sequence.kv_state().has_any_blocks());
   EXPECT_TRUE(HierarchyPoolTestPeer::pending_load_infos(pool).empty());
 
-  device->deallocate(exhausted_c128);
-  exhausted_c128.clear();
+  Block::release(std::move(exhausted_c128));
 }
 
 TEST_F(HierarchyBlockManagerPoolTest,
@@ -1715,7 +1712,7 @@ TEST_F(HierarchyBlockManagerPoolTest,
   for (const size_t completed_tokens : {0u, 15u, 16u, 17u, 48u, 63u, 64u}) {
     SCOPED_TRACE(completed_tokens);
     auto options = make_flat_kv_options();
-    options.block_size(kBlockSize).hasher_type(BlockHasherType::MTP_TEXT);
+    options.block_size(kBlockSize).num_lookahead_tokens(/*value=*/1);
     HierarchyBlockManagerPool pool(options, nullptr, 1);
     const std::vector<int32_t> tokens(kRestoreTokens + 1, 83);
     auto request = make_test_request(tokens);
@@ -1736,7 +1733,7 @@ TEST_F(HierarchyBlockManagerPoolTest,
 
 TEST_F(HierarchyBlockManagerPoolTest, D2hUsesSequenceDpRank) {
   auto options = make_flat_kv_options();
-  options.block_size(16).hasher_type(BlockHasherType::MTP_TEXT);
+  options.block_size(/*value=*/16).num_lookahead_tokens(/*value=*/1);
   HierarchyBlockManagerPool pool(options, nullptr, 2);
   const std::vector<int32_t> tokens(49, 89);
   auto request = make_test_request(tokens);
@@ -1964,7 +1961,7 @@ TEST_F(HierarchyBlockManagerPoolTest,
   for (size_t initial_hbm_tokens : {0u, 16u, 17u, 32u, 48u, 64u}) {
     SCOPED_TRACE(initial_hbm_tokens);
     auto options = make_flat_kv_options();
-    options.block_size(kBlockSize).hasher_type(BlockHasherType::MTP_TEXT);
+    options.block_size(kBlockSize).num_lookahead_tokens(/*value=*/1);
     HierarchyBlockManagerPool pool(
         options, std::make_shared<RecordingHostRestoreCoordinator>(), 1);
     const std::vector<int32_t> tokens(kPromptTokens, 41);
@@ -2029,7 +2026,7 @@ TEST_F(HierarchyBlockManagerPoolTest, H2dUsesSequenceDpRank) {
   constexpr size_t kPromptTokens = 65;
   constexpr size_t kPrefixBlocks = 4;
   auto options = make_flat_kv_options();
-  options.block_size(16).hasher_type(BlockHasherType::MTP_TEXT);
+  options.block_size(/*value=*/16).num_lookahead_tokens(/*value=*/1);
   HierarchyBlockManagerPool pool(options, nullptr, 2);
   const std::vector<int32_t> tokens(kPromptTokens, 43);
   const auto& host_leaves = HierarchyPoolTestPeer::host_leaves(pool, 1);

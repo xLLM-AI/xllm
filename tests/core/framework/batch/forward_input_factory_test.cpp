@@ -408,11 +408,14 @@ TYPED_TEST(SharedMappingFactoryTest,
   using Input = typename TestFixture::Input;
   using FactoryOptions = typename TestFixture::FactoryOptions;
   const auto options = make_publication_block_options();
-  CompositeBlockManager manager(build_composite_leaves(options), options);
+  CompositeBlockManager manager(build_composite_partitions(options), options);
   Sequence sequence = make_sequence({1, 2, 3}, "shared");
-  sequence.add_blocks(BlockType::KV, manager.allocate_blocks(BlockType::KV, 1));
-  sequence.add_blocks(BlockType::LINEAR,
-                      manager.allocate_blocks(BlockType::LINEAR, 1));
+  sequence.add_blocks(
+      /*type=*/BlockType::KV,
+      manager.leaf_of(/*type=*/BlockType::KV)->allocate(/*num_blocks=*/1));
+  sequence.add_blocks(
+      /*type=*/BlockType::LINEAR,
+      manager.leaf_of(/*type=*/BlockType::LINEAR)->allocate(/*num_blocks=*/1));
   ModelArgs args;
   args.layer_types({"full_attention",
                     "linear_attention",
@@ -507,19 +510,24 @@ TYPED_TEST(SharedMappingFactoryTest,
   using Input = typename TestFixture::Input;
   using FactoryOptions = typename TestFixture::FactoryOptions;
   const auto options = make_publication_block_options();
-  CompositeBlockManager first_manager(build_composite_leaves(options), options);
-  CompositeBlockManager second_manager(build_composite_leaves(options),
+  CompositeBlockManager first_manager(build_composite_partitions(options),
+                                      options);
+  CompositeBlockManager second_manager(build_composite_partitions(options),
                                        options);
   Sequence first = make_sequence({1, 2, 3}, "first");
   Sequence second = make_sequence({4, 5, 6}, "second");
   first.add_blocks(BlockType::KV,
-                   first_manager.allocate_blocks(BlockType::KV, 1));
+                   first_manager.leaf_of(/*type=*/BlockType::KV)
+                       ->allocate(/*num_blocks=*/1));
   first.add_blocks(BlockType::LINEAR,
-                   first_manager.allocate_blocks(BlockType::LINEAR, 1));
+                   first_manager.leaf_of(/*type=*/BlockType::LINEAR)
+                       ->allocate(/*num_blocks=*/1));
   second.add_blocks(BlockType::KV,
-                    second_manager.allocate_blocks(BlockType::KV, 1));
+                    second_manager.leaf_of(/*type=*/BlockType::KV)
+                        ->allocate(/*num_blocks=*/1));
   second.add_blocks(BlockType::LINEAR,
-                    second_manager.allocate_blocks(BlockType::LINEAR, 1));
+                    second_manager.leaf_of(/*type=*/BlockType::LINEAR)
+                        ->allocate(/*num_blocks=*/1));
   ModelArgs args;
   args.layer_types({"full_attention",
                     "linear_attention",

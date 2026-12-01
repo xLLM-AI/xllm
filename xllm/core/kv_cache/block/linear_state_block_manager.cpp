@@ -28,7 +28,7 @@ namespace xllm {
 
 LinearStateBlockManager::LinearStateBlockManager(BlockManager::Options options)
     : BlockManagerImpl(options.block_type(BlockType::LINEAR)
-                           .hasher_type(BlockHasherType::TEXT)
+                           .num_lookahead_tokens(/*value=*/0)
                            .cache_retention(CacheRetention::RECURRENT)) {
   CHECK_GT(options.num_blocks(), 1u)
       << "linear-state leaf needs at least one usable slot (plus padding)";
@@ -132,14 +132,6 @@ void LinearStateBlockManager::commit_for_sequence(
   kv_state.set_num_cached_blocks(partition_id(), checkpoint->index);
 }
 
-Block LinearStateBlockManager::allocate() {
-  std::vector<Block> blocks = BlockManagerImpl::allocate(1);
-  if (blocks.empty()) {
-    return Block();
-  }
-  return std::move(blocks[0]);
-}
-
 std::vector<Block> LinearStateBlockManager::allocate_shared(
     const Slice<int32_t>& token_ids,
     const Slice<Block>& /*existed_shared_blocks*/,
@@ -178,7 +170,7 @@ void LinearStateBlockManager::cache(const Slice<int32_t>& token_ids,
 HostLinearStateBlockManager::HostLinearStateBlockManager(
     BlockManager::Options options)
     : BlockManagerImpl(options.block_type(BlockType::LINEAR)
-                           .hasher_type(BlockHasherType::TEXT)
+                           .num_lookahead_tokens(/*value=*/0)
                            .cache_retention(CacheRetention::RECURRENT)) {}
 
 bool HostLinearStateBlockManager::allocate_for_prefetch(Sequence* seq,
@@ -263,20 +255,23 @@ bool HostLinearStateBlockManager::allocate_for_prefetch(Sequence* seq,
 void HostLinearStateBlockManager::trim_prefetch_blocks(Sequence& seq,
                                                        size_t max_hit_tokens) {
   KVCacheState& host_state = seq.host_kv_state();
+  const CachePartitionId& partition_id = this->partition_id();
+  const BlockType block_type = this->block_type();
   host_state.bind_partition(
-      partition_id(), legacy_cache_retention(block_type()), block_type());
-  std::vector<Block> blocks = host_state.take_blocks(partition_id());
+      partition_id, legacy_cache_retention(block_type), block_type);
+  const size_t block_size = this->block_size();
+  std::vector<Block> blocks = host_state.take_blocks(partition_id);
 
   // A Linear checkpoint vector is a logical index space. Keep only the
   // deepest valid checkpoint in the accepted gate range; all other physical
   // aliases, including valid blocks after the range, are temporary Store
   // state and must be released by this leaf.
   const size_t source_tokens =
-      RecurrentCacheRestore(block_size())
+      RecurrentCacheRestore(block_size)
           .select_tokens(max_hit_tokens, blocks.size(), [&](size_t index) {
             return blocks[index].is_valid();
           });
-  const size_t source_count = source_tokens / block_size();
+  const size_t source_count = source_tokens / block_size;
 
   Block source;
   if (source_count > 0) {
@@ -285,7 +280,7 @@ void HostLinearStateBlockManager::trim_prefetch_blocks(Sequence& seq,
   deallocate(blocks);
   blocks.clear();
   if (!source.is_valid()) {
-    host_state.erase_blocks(partition_id());
+    host_state.erase_blocks(partition_id);
     return;
   }
   const size_t source_index = source_count - 1;
@@ -293,17 +288,17 @@ void HostLinearStateBlockManager::trim_prefetch_blocks(Sequence& seq,
   blocks[source_index] = std::move(source);
 
   // Host restore selection addresses checkpoints by their absolute index.
-  seq.update_linear_state_hashes(static_cast<uint32_t>(block_size()));
+  seq.update_linear_state_hashes(static_cast<uint32_t>(block_size));
   const Slice<XXH3Key> hashes = seq.linear_state_hashes();
   CHECK_GT(hashes.size(), source_index);
-  BlockManagerImpl::cache(seq.hash_tokens(options_.hasher_type()),
+  BlockManagerImpl::cache(seq.tokens(),
                           blocks,
                           /*existed_shared_blocks_num=*/0,
                           seq.mm_data(),
                           hashes);
 
   host_state.replace_composite_blocks(
-      partition_id(), std::move(blocks), source_index + 1, source_index + 1);
+      partition_id, std::move(blocks), source_index + 1, source_index + 1);
 }
 
 }  // namespace xllm

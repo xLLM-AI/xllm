@@ -41,7 +41,6 @@ limitations under the License.
 #include "core/kv_cache/layout/cache_growth_requirements.h"
 #include "core/kv_cache/layout/history_growth_plan.h"
 #include "core/kv_cache/layout/paged_cache_partition.h"
-#include "core/kv_cache/prefix/block_hasher.h"
 #include "core/kv_cache/prefix/prefix_cache_entry.h"
 #include "util/timer.h"
 
@@ -54,7 +53,8 @@ class StaticKVLayout;
 
 class BlockManager {
  public:
-  struct Options {
+  class Options final {
+   public:
     PROPERTY(uint32_t, num_blocks) = 0;
     PROPERTY(int32_t, block_size) = 0;
     PROPERTY(bool, enable_prefix_cache) = true;
@@ -70,8 +70,7 @@ class BlockManager {
     // For CompositeBlockManager (passed from upstream).
     PROPERTY(std::vector<PagedCachePartition>, grouped_partitions) = {};
     PROPERTY(uint32_t, max_seqs_per_batch) = 0;
-    // Hasher type bound to the engine (TEXT for LLM, MM for VLM).
-    PROPERTY(BlockHasherType, hasher_type) = BlockHasherType::TEXT;
+    PROPERTY(size_t, num_lookahead_tokens) = 0;
     // Physical pool/protocol category; never the runtime partition identity.
     PROPERTY(BlockType, block_type) = BlockType::KV;
     PROPERTY(std::optional<CachePartitionId>, partition_id);
@@ -94,16 +93,10 @@ class BlockManager {
     PROPERTY(uint32_t, shared_linear_state_slots) = 1;
     PROPERTY(std::shared_ptr<const StaticKVLayout>, shared_layout);
     PROPERTY(std::shared_ptr<StaticKVBlockPool>, shared_block_pool);
-    PROPERTY(int64_t, num_layers) = 0;
-    PROPERTY(int64_t, slot_size) = 0;
     PROPERTY(size_t, virtual_block_bytes) = 0;
     PROPERTY(std::string, model_id);
     PROPERTY(std::shared_ptr<KVCacheEventJournal>, event_journal);
     PROPERTY(KVCacheEventScope, event_scope);
-    // Linear-state (Qwen3.5 GDN) resource leaf. When enable_linear_state is
-    // set, build_composite_leaves appends a LINEAR leaf on top of the KV
-    // family. linear_state_num_slots is the total physical slot count [0, N)
-    // for the unified slot pool. Both are ignored unless linear state is on.
     PROPERTY(bool, enable_linear_state) = false;
     PROPERTY(int32_t, linear_state_num_slots) = 0;
     // Effective prefill chunk size used as the state checkpoint interval.
@@ -195,12 +188,6 @@ class BlockManager {
   // call BlockManager to free block used by Block.
   virtual void free(int32_t block_id) = 0;
 
-  // allocate a list of blocks, used for unit test
-  // virtual std::vector<Block> allocate(uint32_t n_blocks) = 0;
-
-  // allocate a block, used for unit test
-  virtual Block allocate() = 0;
-
   // get number of total blocks
   virtual size_t num_total_blocks() const = 0;
   // Physical KV keeps its static capacity; VmmKV supplies a live budget.
@@ -231,13 +218,6 @@ class BlockManager {
                                    KVCacheState& /*kv_state*/,
                                    const CacheGrowthReservation& /*reserved*/) {
   }
-
-  // Immediate-use adapter for standalone callers. Returned blocks remain owned
-  // by the caller, which mounts them in its chosen KVCacheState.
-  std::optional<std::vector<Block>> allocate_for_sequence(
-      Sequence* seq,
-      KVCacheState& kv_state,
-      size_t num_tokens);
 
   virtual bool allocate_for_prefetch(Sequence* /*seq*/, size_t /*num_tokens*/) {
     return false;

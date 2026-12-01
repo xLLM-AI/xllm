@@ -101,12 +101,6 @@ std::shared_ptr<Request> MakeRequest(
       "cached-tokens-test", "", "", std::move(state));
 }
 
-void EvictPrefixCache(BlockManagerPool& pool,
-                      const BlockManagerPool::Options& options) {
-  int32_t dp_rank = 0;
-  pool.allocate((options.num_blocks() - 1) * options.block_size(), dp_rank);
-}
-
 TEST(RequestCachedTokensTest, RecordsCachedTokensFromPrefixCache) {
   ScopedValue<int32_t> max_seqs_guard(
       &SchedulerConfig::get_instance().max_seqs_per_batch(), 2);
@@ -135,8 +129,6 @@ TEST(RequestCachedTokensTest, RecordsCachedTokensFromPrefixCache) {
     request->record_num_prefix_cache_tokens();
     EXPECT_EQ(request->num_prefix_cache_tokens(), 8u);
   }
-
-  EvictPrefixCache(pool, options);
 }
 
 TEST(RequestCachedTokensTest, CachedTokensSurvivesKVBlockRelease) {
@@ -171,8 +163,6 @@ TEST(RequestCachedTokensTest, CachedTokensSurvivesKVBlockRelease) {
     // The recorded value on Request must survive the release.
     EXPECT_EQ(request->num_prefix_cache_tokens(), 8u);
   }
-
-  EvictPrefixCache(pool, options);
 }
 
 TEST(RequestCachedTokensTest, ZeroWhenPrefixCacheDisabled) {
@@ -222,8 +212,6 @@ TEST(RequestCachedTokensTest, RecordIsIdempotentWithMaxSemantics) {
     request->record_num_prefix_cache_tokens();
     EXPECT_EQ(request->num_prefix_cache_tokens(), 8u);
   }
-
-  EvictPrefixCache(pool, options);
 }
 
 TEST(RequestCachedTokensTest, AdmissionRecordsFinalMaximumOnlyOnce) {

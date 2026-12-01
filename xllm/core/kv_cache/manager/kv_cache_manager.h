@@ -35,12 +35,6 @@ struct HostCacheRestorePoint {
   size_t copy_units = 0;
 };
 
-// Flat KV reserves block 0 for padding. This legacy PD bound is independent
-// of transient pressure and excludes that block from usable capacity.
-bool exceeds_decode_capacity(size_t num_prompt_tokens,
-                             size_t block_size,
-                             size_t num_blocks);
-
 // Request-cache coordination. Implementations own DP selection and translate
 // framework sequence operations into partition allocation and cache transfers.
 class KVCacheManager {
@@ -105,7 +99,6 @@ class KVCacheManager {
   // Apply completed prefetches on the scheduler thread before cache admission.
   virtual void drain_prefetch_completions() {}
 
-  virtual std::vector<Block> allocate(size_t num_tokens, int32_t& dp_rank) = 0;
   virtual void deallocate(Request* request) = 0;
   virtual void deallocate(std::vector<Sequence*>& sequences) = 0;
   virtual void deallocate(Sequence* sequence) = 0;
@@ -164,18 +157,6 @@ class KVCacheManager {
         num_tokens / tokens_per_block + (num_tokens % tokens_per_block != 0);
     return block_resource_units(BlockType::KV, full_blocks) +
            block_resource_units(BlockType::LINEAR, 1);
-  }
-  size_t additional_resource_units(Sequence* sequence,
-                                   size_t num_tokens) const {
-    const size_t tokens_per_block = block_size();
-    const size_t full_blocks =
-        num_tokens / tokens_per_block + (num_tokens % tokens_per_block != 0);
-    const size_t held = sequence->kv_state().num_blocks(BlockType::KV);
-    const size_t additional = full_blocks > held ? full_blocks - held : 0;
-    return block_resource_units(BlockType::KV, additional) +
-           block_resource_units(
-               BlockType::LINEAR,
-               sequence->kv_state().num_blocks(BlockType::LINEAR) == 0);
   }
   // Advisory total capacity, including held blocks. Elastic caches may return
   // a stale physical-budget snapshot; a low value alone cannot prove that an

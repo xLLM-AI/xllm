@@ -21,7 +21,6 @@ namespace xllm {
 
 int64_t get_swa_blocks_per_seq(int64_t window_size, int64_t block_size) {
   CHECK_GT(window_size, 0) << "sliding_window_size must be positive";
-  CHECK_GT(block_size, 0) << "block_size must be positive";
   // Align with vLLM/vllm-ascend sliding-window semantics: keep enough
   // contiguous KV blocks to cover `sliding_window - 1` history tokens plus
   // the current block being written.

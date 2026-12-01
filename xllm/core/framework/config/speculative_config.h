@@ -16,6 +16,7 @@ limitations under the License.
 #pragma once
 
 #include <boost/algorithm/string/predicate.hpp>
+#include <cstddef>
 #include <cstdint>
 #include <nlohmann/json_fwd.hpp>
 #include <optional>
@@ -84,6 +85,10 @@ class SpeculativeConfig final {
   static int32_t num_decode_tokens_per_req(int32_t num_speculative_tokens,
                                            std::string_view algorithm = {},
                                            bool is_draft_engine = false);
+
+  static std::size_t num_lookahead_tokens(int32_t num_speculative_tokens,
+                                          std::string_view algorithm,
+                                          bool is_draft_engine);
 
   static std::optional<bool> chunked_block_diffusion(
       std::string_view algorithm,

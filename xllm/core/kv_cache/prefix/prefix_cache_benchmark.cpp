@@ -47,24 +47,6 @@ namespace {
 using HitMap = std::
     unordered_map<XXH3Key, int32_t, FixedStringKeyHash, FixedStringKeyEqual>;
 
-// Build the chained block hashes for `tokens`, identical to the chain produced
-// by xxh3_128bits_hash() in prefix_cache.cpp.
-std::vector<XXH3Key> build_chained_hashes(const std::vector<int32_t>& tokens,
-                                          uint32_t block_size) {
-  const size_t n_blocks = tokens.size() / block_size;
-  std::vector<XXH3Key> hashes;
-  hashes.reserve(n_blocks);
-  const Slice<int32_t> slice(tokens);
-  for (size_t b = 0; b < n_blocks; ++b) {
-    XXH3Key key;
-    const uint8_t* pre = (b == 0) ? nullptr : hashes.back().data;
-    xxh3_128bits_hash(
-        pre, slice.slice(b * block_size, (b + 1) * block_size), key.data);
-    hashes.emplace_back(key);
-  }
-  return hashes;
-}
-
 // Populate a cache that holds the first `hit_len` blocks of the chain. This
 // models the prefix-closed invariant guaranteed by the LRU (suffix-first)
 // eviction: if block i is cached, every block < i is cached too.
@@ -216,8 +198,6 @@ static void BM_XXH3_128bits_withSeed(benchmark::State& state) {
 }
 
 // --------------- Chain-hash: simulate prefix-cache usage ---------------
-// Hash block_size tokens one block at a time, chaining the previous hash
-// result as a prefix (same pattern as xxh3_128bits_hash() in prefix_cache.cpp).
 // state.range(0) = number of int32_t tokens per block (block_size)
 // state.range(1) = total number of blocks to hash
 
@@ -351,7 +331,7 @@ ProbeFixture make_probe_fixture(size_t n_blocks, int64_t hit_percent) {
   std::generate(fixture.tokens.begin(), fixture.tokens.end(), [&]() {
     return dist(gen);
   });
-  fixture.hashes = build_chained_hashes(fixture.tokens, kBlockSize);
+  extend_prefix_hashes(MMData(), fixture.tokens, kBlockSize, fixture.hashes);
   fixture.cache = make_cache(fixture.hashes, hit_len);
   return fixture;
 }

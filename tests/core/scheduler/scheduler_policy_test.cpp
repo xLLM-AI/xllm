@@ -1940,11 +1940,15 @@ TEST_P(PendingVmmBatchPolicyTest, RetainsRequestsUntilBatchReleasesBlocks) {
   block_options.max_seqs_per_batch_ = 16;
   block_options.enable_prefix_cache_ = false;
   BlockManagerPool block_manager_pool(block_options, /*dp_size=*/1);
-  const size_t free_blocks = block_manager_pool.num_free_blocks().front();
-  int32_t dp_rank = 0;
-  std::vector<Block> pending_blocks =
-      block_manager_pool.allocate(free_blocks * 128, dp_rank);
-  ASSERT_EQ(pending_blocks.size(), free_blocks);
+  const int32_t pending_tokens = block_manager_pool.num_free_blocks().front() *
+                                 block_manager_pool.block_size();
+  const auto pending = generate_request({pending_tokens},
+                                        /*max_tokens=*/{1},
+                                        std::nullopt,
+                                        std::nullopt,
+                                        /*max_context_len=*/1024);
+  Sequence* pending_sequence = pending.front()->sequences().front().get();
+  ASSERT_TRUE(block_manager_pool.allocate(pending_sequence));
   ASSERT_EQ(block_manager_pool.num_free_blocks().front(), 0u);
 
   FakeEngine profile_engine(256, 128);
@@ -2021,7 +2025,7 @@ TEST_P(PendingVmmBatchPolicyTest, RetainsRequestsUntilBatchReleasesBlocks) {
     EXPECT_FALSE(request->preempted());
   }
 
-  pending_blocks.clear();
+  block_manager_pool.deallocate_without_cache(pending_sequence);
   state.has_pending_vmm_batch = false;
   budget = initial_budget;
   policy->schedule(state, budget, finished);

@@ -32,8 +32,7 @@ namespace xllm {
 // machinery as the base; only match() differs.
 class LinearStatePrefixCache final : public PrefixCache {
  public:
-  LinearStatePrefixCache(uint32_t block_size, BlockHasherType hasher_type)
-      : PrefixCache(block_size, hasher_type) {}
+  using PrefixCache::PrefixCache;
 
   // Walks the chain per block position: hit -> emplace + LRU-promote; miss
   // -> emplace invalid placeholder. Trims trailing misses. Reach in tokens

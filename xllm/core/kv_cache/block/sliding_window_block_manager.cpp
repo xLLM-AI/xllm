@@ -30,14 +30,6 @@ SlidingWindowBlockManager::SlidingWindowBlockManager(Options options)
                  options.num_speculative_tokens()) {
   CHECK_GT(options_.swa_blocks_per_seq(), 0u)
       << "swa_blocks_per_seq must be positive";
-  if (options_.enable_prefix_cache()) {
-    // SWA prefix cache uses Sequence::block_hashes_ (TEXT chain). VLM MM
-    // hasher is not compatible; fail loud instead of silently corrupting hits.
-    CHECK(options_.hasher_type() == BlockHasherType::TEXT ||
-          options_.hasher_type() == BlockHasherType::MTP_TEXT)
-        << "SWA prefix cache does not yet support VLM (MM hasher). "
-           "Disable prefix cache for VLM DSV4 or wait for VLM support.";
-  }
 }
 
 size_t SlidingWindowBlockManager::growth_begin_block(
@@ -126,12 +118,14 @@ bool SlidingWindowBlockManager::allocate_for_prefetch(Sequence* seq,
       std::min<size_t>(options_.swa_blocks_per_seq(), c128_span_blocks);
 
   KVCacheState& host_state = seq->host_kv_state();
+  const CachePartitionId& partition_id = this->partition_id();
+  const BlockType block_type = this->block_type();
   host_state.bind_partition(
-      partition_id(), legacy_cache_retention(block_type()), block_type());
+      partition_id, legacy_cache_retention(block_type), block_type);
   const size_t cached_cursor =
-      std::min(host_state.num_cached_blocks(partition_id()), target_blocks);
-  const size_t shared_blocks = host_state.shared_blocks_num(partition_id());
-  std::vector<Block> old = host_state.take_blocks(partition_id());
+      std::min(host_state.num_cached_blocks(partition_id), target_blocks);
+  const size_t shared_blocks = host_state.shared_blocks_num(partition_id);
+  std::vector<Block> old = host_state.take_blocks(partition_id);
   old.resize(target_blocks);
 
   std::vector<Block> blocks(target_blocks);
@@ -143,9 +137,8 @@ bool SlidingWindowBlockManager::allocate_for_prefetch(Sequence* seq,
   deallocate(old);
   old.clear();
 
-  seq->update_block_hashes(static_cast<uint32_t>(block_size),
-                           options_.hasher_type());
-  const Slice<XXH3Key> hashes = seq->block_hashes();
+  const Slice<XXH3Key> hashes = seq->block_hashes(
+      static_cast<uint32_t>(block_size), options_.num_lookahead_tokens());
   CHECK_GE(hashes.size(), target_blocks);
   std::vector<size_t> missing;
   for (size_t index = cached_cursor; index < target_blocks; ++index) {
@@ -157,7 +150,7 @@ bool SlidingWindowBlockManager::allocate_for_prefetch(Sequence* seq,
 
   const bool complete = allocate_missing_blocks(missing, hashes, blocks);
   if (!blocks.empty()) {
-    host_state.replace_composite_blocks(partition_id(),
+    host_state.replace_composite_blocks(partition_id,
                                         std::move(blocks),
                                         std::min(shared_blocks, target_blocks),
                                         target_blocks);
@@ -168,10 +161,13 @@ bool SlidingWindowBlockManager::allocate_for_prefetch(Sequence* seq,
 void SlidingWindowBlockManager::trim_prefetch_blocks(Sequence& seq,
                                                      size_t max_hit_tokens) {
   KVCacheState& host_state = seq.host_kv_state();
+  const CachePartitionId& partition_id = this->partition_id();
+  const BlockType block_type = this->block_type();
   host_state.bind_partition(
-      partition_id(), legacy_cache_retention(block_type()), block_type());
-  std::vector<Block> blocks = host_state.take_blocks(partition_id());
-  const size_t keep = std::min(max_hit_tokens / block_size(), blocks.size());
+      partition_id, legacy_cache_retention(block_type), block_type);
+  std::vector<Block> blocks = host_state.take_blocks(partition_id);
+  const size_t block_size = this->block_size();
+  const size_t keep = std::min(max_hit_tokens / block_size, blocks.size());
   size_t window_end = 0;
   for (size_t index = keep; index > 0; --index) {
     if (blocks[index - 1].is_valid()) {
@@ -190,9 +186,8 @@ void SlidingWindowBlockManager::trim_prefetch_blocks(Sequence& seq,
     return;
   }
 
-  seq.update_block_hashes(static_cast<uint32_t>(block_size()),
-                          options_.hasher_type());
-  const Slice<XXH3Key> hashes = seq.block_hashes();
+  const Slice<XXH3Key> hashes = seq.block_hashes(
+      static_cast<uint32_t>(block_size), options_.num_lookahead_tokens());
   CHECK_GE(hashes.size(), window_end);
   for (size_t i = 0; i < window.size(); ++i) {
     window[i].set_hash_value(hashes[window_begin + i].data);
@@ -202,7 +197,7 @@ void SlidingWindowBlockManager::trim_prefetch_blocks(Sequence& seq,
   blocks.resize(window_end);
   std::move(window.begin(), window.end(), blocks.begin() + window_begin);
   host_state.replace_composite_blocks(
-      partition_id(), std::move(blocks), window_end, window_end);
+      partition_id, std::move(blocks), window_end, window_end);
 }
 
 void SlidingWindowBlockManager::release_out_of_window(Sequence* seq,
@@ -236,20 +231,7 @@ std::vector<Block> SlidingWindowBlockManager::allocate_shared(
                                                    /*existed_shared_blocks=*/{},
                                                    mm_data,
                                                    block_hashes);
-  if (result.empty()) {
-    return {};
-  }
-
-  // Bookkeeping: mark_used only for valid positions. mark_used is idempotent
-  // per block id, so blocks shared across sequences are only counted once.
-  size_t added = 0;
-  for (const auto& b : result) {
-    if (b.is_valid() && mark_used(usage_accounted_ids_, b.id())) {
-      ++added;
-    }
-  }
-  num_used_blocks_.fetch_add(added, std::memory_order_relaxed);
-
+  activate_cached_blocks(result);
   return result;
 }
 

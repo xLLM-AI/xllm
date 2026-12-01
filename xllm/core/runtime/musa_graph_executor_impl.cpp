@@ -959,12 +959,8 @@ std::optional<ModelParamsView> MusaGraphPersistentParam::update(
 
     if (!attn_metadata->is_prefill && !attn_metadata->is_chunked_prefill) {
       // Regular decode uses the paged batch-decode plan.
-      const int32_t max_kv_blocks_per_seq_for_capture =
-          block_size > 0
-              ? static_cast<int32_t>(
-                    (args_.max_position_embeddings() + block_size - 1) /
-                    block_size)
-              : 0;
+      const int32_t max_kv_blocks_per_seq_for_capture = static_cast<int32_t>(
+          (args_.max_position_embeddings() + block_size - 1) / block_size);
       layer::musa::flashinfer::update_decode_plan_info(
           attn_metadata->plan_info,
           /*backend=*/"fa2",  // flashinfer paged fa3 is slow, use fa2 instead
@@ -1166,8 +1162,7 @@ bool MusaGraph::capture(CausalLM* model,
   {
     const int64_t block_size = options.block_size();
     const int64_t max_pos = args.max_position_embeddings();
-    const int64_t max_blocks_per_seq =
-        block_size > 0 ? (max_pos + block_size - 1) / block_size : 0;
+    const int64_t max_blocks_per_seq = (max_pos + block_size - 1) / block_size;
     const int64_t max_seqs = static_cast<int64_t>(bucket_num_tokens);
     paged_kv_indptr_host_max_numel_ = max_seqs + 1;
     paged_kv_indices_host_max_numel_ = max_seqs * max_blocks_per_seq;

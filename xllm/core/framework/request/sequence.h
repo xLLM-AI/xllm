@@ -260,23 +260,10 @@ class Sequence final {
 
   void add_blocks(BlockType type, const std::vector<Block>& blocks);
 
-  // Precomputed chained block hashes used by the prefix cache. Covers all full
-  // blocks with available token dependencies; reused by match()/insert() so the
-  // hash is computed once per sequence instead of recomputed on every call.
-  // Returns the chain for the stride set by the most recent
-  // update_block_hashes() call.
-  Slice<XXH3Key> block_hashes() const;
+  Slice<int32_t> hash_tokens(size_t num_lookahead_tokens) const;
 
-  // MTP identity must never include overlap placeholders or unverified tokens.
-  Slice<int32_t> hash_tokens(BlockHasherType hasher_type) const;
-
-  // Extend the per-stride chain for `block_size` to cover any newly completed
-  // full blocks, and select it as the one block_hashes() returns. Cheap (no-op)
-  // when no new full block is available, so it is safe to call before every
-  // match()/cache(). DSV4 admission probes SWA / C4 / C128 back-to-back with
-  // different strides (base / 4*base / 128*base); each stride keeps its own
-  // chain so switching strides no longer discards and rebuilds the whole chain.
-  void update_block_hashes(uint32_t block_size, BlockHasherType hasher_type);
+  Slice<XXH3Key> block_hashes(uint32_t block_size,
+                              size_t num_lookahead_tokens = 0);
 
   // Precomputed chained per-chunk hashes for the linear-state checkpoint index.
   // Separate hash domain from the KV block-hash chains: the stride is one
@@ -404,10 +391,6 @@ class Sequence final {
 
   double estimated_latency() const { return estimated_latency_; }
 
-  // set sequence id
-  void set_seq_id(int32_t seq_id) { seq_id_ = seq_id; }
-
-  // get sequence id
   int32_t seq_id() const { return seq_id_; }
 
   void set_cancel() { cancelled_.store(true, std::memory_order_relaxed); }
@@ -528,19 +511,7 @@ class Sequence final {
   // the length of the prompt tokens
   size_t num_prompt_tokens_ = 0;
 
-  // Precomputed chained block hashes covering dependency-complete blocks,
-  // keyed by block-size stride. DSV4 admission probes multiple strides (base /
-  // 4*base / 128*base) per tick; each keeps its own chain so a stride switch
-  // extends incrementally instead of discarding and rebuilding. Extended
-  // incrementally; consumed by the prefix cache. std::map node storage is
-  // pointer-stable, so a Slice handed out by block_hashes() survives inserts of
-  // other strides.
-  std::map<uint32_t, std::vector<XXH3Key>> block_hashes_by_stride_;
-
-  // Stride selected by the most recent update_block_hashes() call; keys
-  // block_hashes() into `block_hashes_by_stride_` (0 until first computed).
-  uint32_t hash_block_size_ = 0;
-  BlockHasherType hash_type_ = BlockHasherType::TEXT;
+  std::map<std::pair<uint32_t, size_t>, std::vector<XXH3Key>> block_hashes_;
 
   // Precomputed chained per-chunk hashes for the linear-state checkpoint index
   // (own hash domain, chunk-strided). Extended incrementally, invalidated on

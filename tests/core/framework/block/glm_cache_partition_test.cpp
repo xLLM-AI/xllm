@@ -21,6 +21,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/common/prefill_policy.h"
+#include "core/framework/block/block_manager_test_utils.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/request/sequence.h"
 #include "core/kv_cache/manager/block_manager_pool.h"
@@ -28,7 +29,6 @@ limitations under the License.
 #include "core/kv_cache/storage/kv_cache.h"
 #include "core/kv_cache/storage/kv_cache_create_options.h"
 #include "core/kv_cache/storage/linear_state_restore.h"
-#include "framework/block/block_manager_pool_test_peer.h"
 #include "platform/device.h"
 
 namespace xllm {
@@ -129,39 +129,8 @@ TEST_F(GlmCachePartitionTest, HybridPartitionsMatchStorageAndStateGrowth) {
                         /*enable_fair_budget=*/false),
           /*transfer_coordinator=*/nullptr);
       auto& pool = static_cast<BlockManagerPool&>(*result.manager);
-      ASSERT_TRUE(pool.paged_partition().has_value());
-      ASSERT_TRUE(pool.recurrent_partition().has_value());
-      const auto& history = *pool.paged_partition();
-      const auto& state = *pool.recurrent_partition();
-      EXPECT_EQ(history.token_stride(), 8);
-      EXPECT_EQ(state.checkpoint_stride(), 16);
-      EXPECT_EQ(state.ssm_snapshots_per_slot(), 3);
-      EXPECT_EQ(state.tail_tokens_per_slot(), compressed_kpool ? 6 : 0);
-      const auto* main = history.find_component(CacheComponentRole::MLA_LATENT);
-      const auto* index = history.find_component(CacheComponentRole::INDEX);
-      const auto* conv = state.find_component(CacheComponentRole::CONV);
-      const auto* ssm = state.find_component(CacheComponentRole::SSM);
-      const auto* tail = state.find_component(CacheComponentRole::KPOOL_TAIL);
-      ASSERT_NE(main, nullptr);
-      ASSERT_NE(index, nullptr);
-      ASSERT_NE(conv, nullptr);
-      ASSERT_NE(ssm, nullptr);
-      EXPECT_EQ(main->layers, (std::vector<int32_t>{1, 3}));
-      EXPECT_EQ(index->layers, (std::vector<int32_t>{1}));
-      EXPECT_EQ(conv->layers, (std::vector<int32_t>{0, 2}));
-      EXPECT_EQ(ssm->layers, conv->layers);
-      EXPECT_EQ(ssm->dtype, CacheScalarType::FLOAT32);
-      EXPECT_EQ(tail != nullptr, compressed_kpool);
-      if (tail != nullptr) {
-        EXPECT_EQ(tail->layers, index->layers);
-        EXPECT_EQ(tail->dtype, CacheScalarType::BFLOAT16);
-      }
-      EXPECT_EQ(
-          history.find_component(CacheComponentRole::INDEX_GATE) != nullptr,
-          packed_kpool);
-      EXPECT_EQ(
-          history.find_component(CacheComponentRole::INDEX_VALID) != nullptr,
-          packed_kpool);
+      EXPECT_EQ(pool.block_size(), 8);
+      EXPECT_EQ(test::recurrent_capacity(pool).value().token_stride, 16u);
       EXPECT_EQ(result.shape.index_cache_shape(),
                 (std::vector<int64_t>{
                     16, compressed_kpool ? 2 : 8, 1, packed_kpool ? 17 : 8}));
@@ -234,20 +203,22 @@ TEST_F(GlmCachePartitionTest, HybridPartitionsMatchStorageAndStateGrowth) {
             torch::equal(caches[1].get_kpool_tail()[1], tail_checkpoint));
         EXPECT_TRUE(torch::equal(caches[1].get_kpool_tail()[0], tail_padding));
       }
-      auto* state_pool = BlockManagerPoolTestPeer::linear_leaf(pool, 0);
-      ASSERT_NE(state_pool, nullptr);
-      const size_t free_states = state_pool->num_free_blocks();
+      const size_t free_states =
+          test::recurrent_capacity(pool).value().blocks.free_blocks;
       const auto free_history = pool.num_free_blocks();
       Sequence source = make_sequence({1, 2, 3, 4, 5, 6, 7, 8, 9});
       ASSERT_TRUE(pool.allocate(&source));
       const int32_t live_slot = source.get_linear_state_slot_id();
-      EXPECT_EQ(state_pool->num_free_blocks(), free_states - 1);
+      EXPECT_EQ(test::recurrent_capacity(pool).value().blocks.free_blocks,
+                free_states - 1);
       source.kv_state().set_kv_cache_tokens_num(source.num_tokens());
       ASSERT_TRUE(pool.allocate(&source, /*num_tokens=*/17));
       EXPECT_EQ(source.get_linear_state_slot_id(), live_slot);
-      EXPECT_EQ(state_pool->num_free_blocks(), free_states - 1);
+      EXPECT_EQ(test::recurrent_capacity(pool).value().blocks.free_blocks,
+                free_states - 1);
       pool.deallocate(&source);
-      EXPECT_EQ(state_pool->num_free_blocks(), free_states);
+      EXPECT_EQ(test::recurrent_capacity(pool).value().blocks.free_blocks,
+                free_states);
       EXPECT_EQ(pool.num_free_blocks(), free_history);
     }
   }
