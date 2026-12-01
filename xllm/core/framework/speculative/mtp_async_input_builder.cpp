@@ -54,6 +54,7 @@ torch::Tensor build_shared_cache_slots(const torch::Tensor& shared_block_tables,
   return torch::where(
       logical_cache_slots >= block_size, slots, torch::full_like(slots, -1));
 }
+
 }  // namespace
 
 void prepare_draft_prefix_from_target(LlmForwardInput& draft_input,
@@ -160,7 +161,8 @@ void prepare_next_draft_from_accepted_state(
     const torch::Tensor& base_positions,
     const torch::Tensor& base_kv_seq_lens,
     bool rebuild_expanded_decode_metadata,
-    int32_t block_size) {
+    int32_t block_size,
+    int32_t draft_position_offset) {
 #if defined(USE_NPU)
   if (block_table_source.input_params.multi_block_tables.empty()) {
     const auto output = kernel::npu::try_mtp_prepare_next_draft(
@@ -172,7 +174,8 @@ void prepare_next_draft_from_accepted_state(
         block_table_source.input_params.attention.device.block_tables,
         block_size,
         block_table_source.input_params.attention.device
-            .shared_full_block_table);
+            .shared_full_block_table,
+        draft_position_offset);
     if (output.has_value()) {
       auto& attention = draft_input.input_params.attention.device;
       draft_input.token_ids = output->token_ids;
@@ -205,6 +208,10 @@ void prepare_next_draft_from_accepted_state(
                                              embedding_placeholder,
                                              base_positions,
                                              base_kv_seq_lens);
+  if (draft_position_offset != 0) {
+    state.base_positions = state.base_positions + draft_position_offset;
+    state.base_kv_seq_lens = state.base_kv_seq_lens + draft_position_offset;
+  }
   // Generate offsets on device to avoid a synchronizing host-to-device copy.
   torch::Tensor extend_offsets = torch::arange(
                                      /*start=*/-1,
@@ -224,13 +231,13 @@ void prepare_next_draft_from_accepted_state(
 
   // On rejection, redirect the shape-stabilizing repair row to a future
   // scratch position so it cannot overwrite valid draft KV state.
+  const torch::Tensor current_cache_positions = state.base_kv_seq_lens - 1;
   const torch::Tensor previous_cache_positions =
       torch::where(state.all_draft_accepted,
-                   state.base_positions - 1,
-                   state.base_positions + 1);
-  torch::Tensor cache_positions =
-      torch::stack({previous_cache_positions, state.base_positions},
-                   /*dim=*/1);
+                   current_cache_positions - 1,
+                   current_cache_positions + 1);
+  torch::Tensor cache_positions = torch::stack(
+      {previous_cache_positions, current_cache_positions}, /*dim=*/1);
   draft_input.input_params.attention.device.new_cache_slots =
       build_device_cache_slots(block_table_source, cache_positions, block_size);
   const torch::Tensor& shared_block_tables =
@@ -269,6 +276,7 @@ template void prepare_next_draft_from_accepted_state(LlmForwardInput&,
                                                      const torch::Tensor&,
                                                      const torch::Tensor&,
                                                      bool,
+                                                     int32_t,
                                                      int32_t);
 template void prepare_next_draft_from_accepted_state(LlmForwardInput&,
                                                      const VlmForwardInput&,
@@ -278,6 +286,7 @@ template void prepare_next_draft_from_accepted_state(LlmForwardInput&,
                                                      const torch::Tensor&,
                                                      const torch::Tensor&,
                                                      bool,
+                                                     int32_t,
                                                      int32_t);
 
 }  // namespace xllm::mtp_async

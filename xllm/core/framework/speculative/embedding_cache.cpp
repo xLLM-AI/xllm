@@ -104,40 +104,6 @@ void EmbeddingCache::write_prefill_target_context(
   }
 }
 
-void EmbeddingCache::write_mtp_bootstrap_context(
-    int32_t embedding_id,
-    const std::string& request_id,
-    int32_t token_id,
-    const torch::Tensor& embedding,
-    const torch::Tensor& target_position) {
-  CHECK(embedding.defined()) << "MTP bootstrap embedding is undefined";
-  CHECK_GE(token_id, 0) << "MTP bootstrap token should be valid";
-  auto& tail = decode_tails_[embedding_slot_index(embedding_id)];
-  const auto& [cached_request_id, cached_state] = tail;
-  if (cached_state.valid && !request_id.empty() &&
-      cached_request_id == request_id) {
-    return;
-  }
-  DecodeState state;
-  state.valid = true;
-  state.token_id = token_id;
-  state.embedding = clone_contiguous_detached_tensor(embedding);
-  if (retention_ == Retention::REPLAY) {
-    state.replay_token_ids = {state.token_id};
-    state.replay_embeddings = state.embedding.unsqueeze(0);
-    if (target_position.defined() && target_position.dim() == 1 &&
-        target_position.numel() == 3) {
-      state.replay_mrope_positions =
-          clone_contiguous_detached_tensor(target_position
-                                               .to(torch::TensorOptions()
-                                                       .dtype(torch::kInt32)
-                                                       .device(torch::kCPU))
-                                               .reshape({3, 1}));
-    }
-  }
-  tail = {request_id, std::move(state)};
-}
-
 void EmbeddingCache::write_target_context(
     const std::vector<int32_t>& ids,
     const std::vector<std::string>& request_ids,

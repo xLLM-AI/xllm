@@ -31,6 +31,7 @@ limitations under the License.
 #include "core/common/types.h"
 #include "core/framework/eplb/eplb_info.h"
 #include "core/framework/model/seq_lens.h"
+#include "core/framework/speculative/eagle_draft_input.h"
 #include "core/kv_cache/block/block.h"
 #include "core/platform/layer_synchronizer.h"
 #if defined(USE_NPU)
@@ -332,7 +333,7 @@ class BatchInputMeta {
   bool is_graph_warmup = false;
 };
 
-class LlmEmbeddingInput final {
+class ModelEmbeddingInput final {
  public:
   // input embedding
   mutable torch::Tensor input_embedding;
@@ -366,12 +367,11 @@ class LlmEmbeddingInput final {
   // extra token ids for each sequence, and -1 for last chunk
   std::vector<int32_t> extra_token_ids;
 
-  // Pending PD handoff bootstrap rows for the first MTP decode step.
-  std::vector<int32_t> mtp_bootstrap_row_idxes;
-  torch::Tensor mtp_bootstrap_embeddings;
+  std::vector<int32_t> eagle_draft_input_indices_;
+  EagleDraftInput eagle_draft_input_;
 
-  LlmEmbeddingInput to(const torch::Device& device) const {
-    LlmEmbeddingInput out;
+  ModelEmbeddingInput to(const torch::Device& device) const {
+    ModelEmbeddingInput out;
     out.input_embedding = safe_to(input_embedding, device);
     out.embedding_ids = embedding_ids;
     out.linear_state_ids = linear_state_ids;
@@ -384,12 +384,13 @@ class LlmEmbeddingInput final {
     out.full_block_lease_epochs = full_block_lease_epochs;
     out.request_ids = request_ids;
     out.extra_token_ids = extra_token_ids;
-    out.mtp_bootstrap_row_idxes = mtp_bootstrap_row_idxes;
-    out.mtp_bootstrap_embeddings =
-        safe_to(mtp_bootstrap_embeddings, device, true);
+    out.eagle_draft_input_indices_ = eagle_draft_input_indices_;
+    out.eagle_draft_input_ = eagle_draft_input_.to(device);
     return out;
   }
 };
+
+using LlmEmbeddingInput = ModelEmbeddingInput;
 
 class VlmVisionInput final {
  public:
@@ -555,64 +556,7 @@ class LlmGraphInput final {
   }
 };
 
-class VlmEmbeddingInput final {
- public:
-  // input embedding
-  mutable torch::Tensor input_embedding;
-
-  // embedding ids of each sequence
-  std::vector<int32_t> embedding_ids;
-
-  // linear state ids of each sequence
-  std::vector<int32_t> linear_state_ids;
-
-  // IntTensor: [n_seq]
-  torch::Tensor linear_state_indices;
-
-  std::vector<int32_t> linear_state_read_ids;
-  torch::Tensor linear_state_read_indices;
-
-  // Shared static storage only: [state id, Linear group slots...] for each
-  // recurrent state this batch reads or writes.
-  std::vector<int32_t> linear_state_slot_rows;
-
-  // Shared slab storage: [logical Full block id, physical row per Full layer].
-  std::vector<int32_t> full_block_slot_rows;
-
-  // One allocation epoch per Full mapping row, including retained prefixes.
-  std::vector<uint64_t> full_block_lease_epochs;
-
-  // request ids of each sequence, used by suffix decoding request identity
-  std::vector<std::string> request_ids;
-
-  // chunked prefill case of speculative decoding
-  // extra token ids for each sequence, and -1 for last chunk
-  std::vector<int32_t> extra_token_ids;
-
-  // Pending PD handoff bootstrap rows for the first MTP decode step.
-  std::vector<int32_t> mtp_bootstrap_row_idxes;
-  torch::Tensor mtp_bootstrap_embeddings;
-
-  VlmEmbeddingInput to(const torch::Device& device) const {
-    VlmEmbeddingInput out;
-    out.input_embedding = safe_to(input_embedding, device);
-    out.embedding_ids = embedding_ids;
-    out.linear_state_ids = linear_state_ids;
-    out.linear_state_indices = safe_to(linear_state_indices, device, true);
-    out.linear_state_read_ids = linear_state_read_ids;
-    out.linear_state_read_indices =
-        safe_to(linear_state_read_indices, device, true);
-    out.linear_state_slot_rows = linear_state_slot_rows;
-    out.full_block_slot_rows = full_block_slot_rows;
-    out.full_block_lease_epochs = full_block_lease_epochs;
-    out.request_ids = request_ids;
-    out.extra_token_ids = extra_token_ids;
-    out.mtp_bootstrap_row_idxes = mtp_bootstrap_row_idxes;
-    out.mtp_bootstrap_embeddings =
-        safe_to(mtp_bootstrap_embeddings, device, true);
-    return out;
-  }
-};
+using VlmEmbeddingInput = ModelEmbeddingInput;
 
 class VlmGraphInput final {
  public:

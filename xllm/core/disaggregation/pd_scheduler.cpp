@@ -34,10 +34,10 @@ limitations under the License.
 #include "core/framework/config/disagg_pd_config.h"
 #include "core/framework/config/service_config.h"
 #include "core/framework/config/speculative_config.h"
+#include "core/framework/speculative/eagle_draft_input_codec.h"
 #include "core/kv_cache/manager/kv_cache_manager.h"
 #include "core/kv_cache/transfer/pd_topology_guard.h"
 #include "core/util/scope_guard.h"
-#include "core/util/tensor_codec.h"
 #include "disagg_pd.pb.h"
 #include "distributed_runtime/engine.h"
 #include "distributed_runtime/xservice_client.h"
@@ -144,24 +144,6 @@ void send_reservation_release(const std::string& req_id,
 }
 
 }  // namespace
-
-bool is_permanent_rejection(int32_t status_code) {
-  return status_code == kDecodeAddNewInvalidRequestStatusCode ||
-         status_code == kDecodeAddNewPromptTooLongStatusCode;
-}
-
-bool has_rank_preserving_kv_groups(const proto::DisaggResponse& response) {
-  return std::all_of(
-      response.groups().begin(),
-      response.groups().end(),
-      [](const proto::KVTransferGroup& group) {
-        const std::optional<BlockType> block_type =
-            block_type_from_cache_group_id(group.group_id());
-        return block_type.has_value() &&
-               (block_type.value() == BlockType::KV ||
-                !is_kv_split_cache_block_type(block_type.value()));
-      });
-}
 
 PDScheduler::~PDScheduler() {
   if (xservice_client_ != nullptr) {
@@ -565,15 +547,16 @@ void PDScheduler::dispatch_requests() {
            "The Decode instance does not support image handoff."});
       continue;
     }
-    if (resp.status_code() != 200) {
-      if (is_permanent_rejection(resp.status_code())) {
+    const int32_t status_code = resp.status_code();
+    if (status_code != 200) {
+      if (status_code == kDecodeAddNewInvalidRequestStatusCode ||
+          status_code == kDecodeAddNewPromptTooLongStatusCode) {
         LOG(ERROR) << "Decode permanently rejected request, status_code="
-                   << resp.status_code()
-                   << ", request_id=" << request->request_id()
+                   << status_code << ", request_id=" << request->request_id()
                    << ", prompt_tokens="
                    << request->state().prompt_tokens.size()
                    << ", selected_instance=" << selected_instance;
-        do_permanent_rejection(request, resp.status_code());
+        do_permanent_rejection(request, status_code);
       } else {
         // Keep created_time order: retry from the local pending queue instead
         // of the MPMC queue, which is not FIFO across HTTP threads.
@@ -584,11 +567,18 @@ void PDScheduler::dispatch_requests() {
         absl::SleepFor(absl::Milliseconds(kDecodeAllocationRetryBackoffMs));
       }
     } else {
+      const bool rank_local_mapping =
+          instance_info_.kv_split_size > 1 &&
+          std::ranges::all_of(resp.groups(), [](const auto& group) {
+            const auto block_type =
+                block_type_from_cache_group_id(group.group_id());
+            return block_type && (*block_type == BlockType::KV ||
+                                  !is_kv_split_cache_block_type(*block_type));
+          });
       for (auto& sequence : request->sequences()) {
         TransferKVInfo info;
         info.request_id = request->request_id();
-        info.rank_local_mapping = instance_info_.kv_split_size > 1 &&
-                                  has_rank_preserving_kv_groups(resp);
+        info.rank_local_mapping = rank_local_mapping;
         info.mappings.reserve(resp.groups_size());
         for (const proto::KVTransferGroup& proto_group : resp.groups()) {
           KVTransferMapping mapping;
@@ -677,6 +667,9 @@ void PDScheduler::prefill_send_first_generation() {
       output_dispatcher_->wait_completion();
       release_request_blocks(request, /*cache_prefix=*/true);
     };
+    const bool requires_eagle_draft_input =
+        options_.num_speculative_tokens() > 0 &&
+        SpeculativeConfig::is_eagle_family(options_.speculative_algorithm());
     for (auto& request : requests) {
       const auto source_operation =
           request->sequences().front()->kv_state().pd_transfer();
@@ -690,15 +683,28 @@ void PDScheduler::prefill_send_first_generation() {
             {StatusCode::CANCELLED, "Request cancelled before decode handoff"});
         continue;
       }
+      auto& sequence = *request->sequences().front();
+      const auto& first_token = sequence.first_token();
+      if (!first_token) {
+        fail_request(request,
+                     /*status=*/{StatusCode::UNKNOWN, "Missing first token"});
+        continue;
+      }
+      const EagleDraftInput& eagle_draft_input = sequence.eagle_draft_input();
+      if (requires_eagle_draft_input &&
+          !eagle_draft_input.has_sequences(/*num_sequences=*/1)) {
+        fail_request(request,
+                     /*status=*/{StatusCode::UNKNOWN,
+                                 "Missing or invalid Eagle draft input"});
+        continue;
+      }
       Timer first_generation_timer;
-      // TODO: support batch request later
       proto::DisaggGenerationsRequests gens;
       brpc::Controller cntl;
       auto gen = gens.mutable_multi_gens()->Add();
       gen->set_req_id(request->request_id());
       gen->set_reservation_id(request->state().pd_reservation_id);
-      gen->set_mrope_position_delta(
-          request->sequences().front()->get_mrope_position_delta());
+      gen->set_mrope_position_delta(sequence.get_mrope_position_delta());
       gen->set_x_request_id(request->x_request_id());
       gen->set_x_request_time(request->x_request_time());
       const size_t num_cached_tokens = request->num_prefix_cache_tokens();
@@ -712,31 +718,18 @@ void PDScheduler::prefill_send_first_generation() {
       } else {
         gen->set_num_cached_tokens(static_cast<int32_t>(num_cached_tokens));
       }
-      if (request->sequences()[0]->first_token().has_value()) {
-        auto token = gen->mutable_tokens()->Add();
-        token->set_token_id(
-            request->sequences()[0]->first_token().value().token_id);
-        token->set_time_to_first_token_latency_seconds(
-            request->sequences()[0]->time_to_first_token_latency_seconds());
-        if (request->sequences()[0]
-                ->first_token()
-                .value()
-                .token_logprob.has_value()) {
-          token->set_logprob(request->sequences()[0]
-                                 ->first_token()
-                                 .value()
-                                 .token_logprob.value());
-          token->set_has_logprob(true);
-        } else {
-          token->set_has_logprob(false);
-        }
-        ADD_VECTOR_TO_PROTO(
-            token->mutable_top_tokens(),
-            request->sequences()[0]->first_token().value().token_top_tokens);
-        ADD_VECTOR_TO_PROTO(
-            token->mutable_top_logprobs(),
-            request->sequences()[0]->first_token().value().token_top_logprobs);
+      auto* token = gen->add_tokens();
+      token->set_token_id(first_token->token_id);
+      token->set_time_to_first_token_latency_seconds(
+          sequence.time_to_first_token_latency_seconds());
+      if (first_token->token_logprob) {
+        token->set_logprob(*first_token->token_logprob);
+        token->set_has_logprob(/*value=*/true);
       }
+      ADD_VECTOR_TO_PROTO(token->mutable_top_tokens(),
+                          first_token->token_top_tokens);
+      ADD_VECTOR_TO_PROTO(token->mutable_top_logprobs(),
+                          first_token->token_top_logprobs);
       gen->set_kv_cache_transfer_mode(options_.kv_cache_transfer_mode());
       // PUSH is completed before FirstGeneration. Only native PULL needs
       // source cache metadata in this request.
@@ -744,10 +737,9 @@ void PDScheduler::prefill_send_first_generation() {
         ADD_VECTOR_TO_PROTO(gen->mutable_cluster_ids(),
                             instance_info_.cluster_ids);
         ADD_VECTOR_TO_PROTO(gen->mutable_addrs(), instance_info_.addrs);
-        Sequence* sequence = request->sequences()[0].get();
-        if (sequence->kv_state().has_multi_block_export()) {
+        if (sequence.kv_state().has_multi_block_export()) {
           const auto export_view =
-              sequence->kv_state().multi_block_export_view();
+              sequence.kv_state().multi_block_export_view();
           for (const auto& [block_type, blocks_ptr] : export_view) {
             proto::KVTransferGroup* group = gen->add_source_groups();
             group->set_group_id(cache_group_id(block_type));
@@ -760,7 +752,7 @@ void PDScheduler::prefill_send_first_generation() {
           }
         } else {
           const Slice<Block> blocks =
-              sequence->kv_state().blocks(BlockType::KV);
+              sequence.kv_state().blocks(/*type=*/BlockType::KV);
           proto::KVTransferGroup* group = gen->add_source_groups();
           group->set_group_id(cache_group_id(BlockType::KV));
           group->mutable_ids()->Reserve(blocks.size());
@@ -770,7 +762,7 @@ void PDScheduler::prefill_send_first_generation() {
           }
         }
         if (has_linear_attention_layers(engine_->model_args())) {
-          const int32_t linear_state_id = sequence->get_linear_state_slot_id();
+          const int32_t linear_state_id = sequence.get_linear_state_slot_id();
           CHECK_GE(linear_state_id, 0)
               << "Prefill did not allocate a linear-state slot.";
           proto::KVTransferGroup* group = gen->add_source_groups();
@@ -778,43 +770,18 @@ void PDScheduler::prefill_send_first_generation() {
           group->add_ids(static_cast<uint64_t>(linear_state_id));
         }
         gen->set_dp_size(instance_info_.dp_size);
-        gen->set_dp_rank(sequence->dp_rank());
+        gen->set_dp_rank(sequence.dp_rank());
       }
-      if (options_.num_speculative_tokens() > 0 &&
-          SpeculativeConfig::requires_bootstrap_hidden(
-              options_.speculative_algorithm())) {
-        torch::Tensor embedding =
-            request->sequences()[0]->get_mtp_bootstrap_embedding();
-        if (!embedding.defined()) {
-          LOG(ERROR) << "Missing MTP bootstrap embedding, request_id: "
-                     << request->request_id();
-          fail_request(
-              request,
-              {StatusCode::UNKNOWN, "Missing MTP bootstrap embedding"});
-          continue;
-        }
-        torch::Tensor embedding_cpu = safe_to(embedding, torch::kCPU);
-        // Match the large-output attachment threshold; keep small bootstrap
-        // vectors inline to avoid extra IOBuf segments.
-        constexpr size_t kAttachmentThreshold = 64 * 1024;
-        auto* encoded_embedding = gen->mutable_mtp_bootstrap_embedding();
-        const bool use_attachment =
-            embedding_cpu.nbytes() >= kAttachmentThreshold;
-        const bool encoded =
-            use_attachment
-                ? util::torch_to_proto(embedding_cpu,
-                                       encoded_embedding,
-                                       cntl.request_attachment())
-                : util::torch_to_proto(embedding_cpu, encoded_embedding);
-        if (!encoded) {
-          LOG(ERROR) << "Failed to serialize MTP bootstrap embedding, "
-                     << "request_id: " << request->request_id();
+      if (requires_eagle_draft_input) {
+        if (!encode_eagle_draft_input(eagle_draft_input,
+                                      gen->mutable_eagle_draft_input(),
+                                      &cntl.request_attachment())) {
           fail_request(request,
-                       {StatusCode::UNKNOWN,
-                        "Failed to serialize MTP bootstrap embedding"});
+                       /*status=*/{StatusCode::UNKNOWN,
+                                   "Failed to serialize Eagle draft input"});
           continue;
         }
-        request->sequences()[0]->clear_mtp_bootstrap_embedding();
+        sequence.set_eagle_draft_input({});
       }
       const double prepare_seconds = first_generation_timer.elapsed_seconds();
 
@@ -899,13 +866,9 @@ void PDScheduler::release_failed_request(
 }
 
 std::shared_ptr<Request> PDScheduler::take_waiting_request(
-    const std::string& req_id) {
-  auto it = received_request_map_.find(req_id);
-  if (it == received_request_map_.end()) {
-    return nullptr;
-  }
-  auto request = std::move(it->second);
-  received_request_map_.erase(it);
+    ReceivedRequestMap::iterator it) {
+  auto request = received_request_map_.extract(it);
+  const std::string& req_id = request.key();
   auto inst_it = request_to_instance_map_.find(req_id);
   if (inst_it != request_to_instance_map_.end()) {
     auto reverse_it = instance_to_received_requests_map_.find(inst_it->second);
@@ -917,7 +880,7 @@ std::shared_ptr<Request> PDScheduler::take_waiting_request(
     }
     request_to_instance_map_.erase(inst_it);
   }
-  return request;
+  return std::move(request.mapped());
 }
 
 std::future<void> PDScheduler::enqueue_request_block_release(
@@ -971,7 +934,7 @@ bool PDScheduler::release_reservation(const std::string& req_id,
         it->second->state().pd_reservation_id != reservation_id) {
       return false;
     }
-    request = take_waiting_request(req_id);
+    request = take_waiting_request(it);
   }
   release_request_blocks(std::move(request), /*cache_prefix=*/false);
   return true;
@@ -980,9 +943,6 @@ bool PDScheduler::release_reservation(const std::string& req_id,
 // request is received from prefill
 bool PDScheduler::decode_schedule(std::shared_ptr<Request>& request,
                                   const std::string& prefill_instance_name) {
-  CHECK(request != nullptr);
-  CHECK(!request->sequences().empty());
-
   {
     std::unique_lock<std::mutex> lock(received_request_map_mutex_);
     const bool released = cancelled_reservations_.contains(
@@ -1021,12 +981,11 @@ bool PDScheduler::decode_recv_first_generation(
     std::vector<KVTransferMapping> source_mappings,
     int32_t src_dp_size,
     int32_t src_dp_rank,
-    torch::Tensor mtp_bootstrap_embedding,
+    EagleDraftInput eagle_draft_input,
     int32_t num_cached_tokens,
     int32_t mrope_position_delta) {
   Timer receive_timer;
-  // push to request_queue_, and will be executed by engine.
-  std::shared_ptr<Request> request = nullptr;
+  std::shared_ptr<Request> request;
   {
     std::lock_guard<std::mutex> lock(received_request_map_mutex_);
     auto it = received_request_map_.find(req_id);
@@ -1038,7 +997,7 @@ bool PDScheduler::decode_recv_first_generation(
       LOG(WARNING) << "Ignoring stale first generation, request_id: " << req_id;
       return false;
     }
-    request = take_waiting_request(req_id);
+    request = take_waiting_request(it);
   }
   auto& sequences = request->sequences();
   bool kv_restored = false;
@@ -1063,30 +1022,34 @@ bool PDScheduler::decode_recv_first_generation(
   }
   request->record_num_prefix_cache_tokens(
       static_cast<size_t>(num_cached_tokens));
-  const bool requires_bootstrap_hidden =
+  const bool requires_eagle_draft_input =
       options_.num_speculative_tokens() > 0 &&
-      SpeculativeConfig::requires_bootstrap_hidden(
-          options_.speculative_algorithm());
-  if (requires_bootstrap_hidden) {
-    const int32_t slot_id = sequence->get_embedding_block_id();
-    if (slot_id < 0) {
-      LOG(ERROR) << "Invalid MTP bootstrap slot, request_id: " << req_id;
+      SpeculativeConfig::is_eagle_family(options_.speculative_algorithm());
+  if (requires_eagle_draft_input) {
+    if (sequence->get_embedding_block_id() < 0) {
+      LOG(ERROR) << "Invalid Eagle draft slot, request_id: " << req_id;
       return false;
     }
     if (token_id < 0 ||
         token_id > static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
-      LOG(ERROR) << "Invalid MTP bootstrap token, request_id: " << req_id
+      LOG(ERROR) << "Invalid first target token, request_id: " << req_id
                  << ", token_id: " << token_id;
       return false;
     }
-    if (!mtp_bootstrap_embedding.defined()) {
-      LOG(ERROR) << "Missing MTP bootstrap embedding, request_id: " << req_id;
+
+    if (!eagle_draft_input.defined() ||
+        eagle_draft_input.draft_logits_.defined() !=
+            options_.enable_probabilistic_draft() ||
+        eagle_draft_input.draft_token_ids_.item<int32_t>() < 0) {
+      LOG(ERROR) << "Missing or invalid Eagle draft input, request_id: "
+                 << req_id;
       return false;
     }
-
-    sequence->update_mtp_bootstrap_embedding(mtp_bootstrap_embedding);
   }
 
+  if (requires_eagle_draft_input) {
+    sequence->set_eagle_draft_input(std::move(eagle_draft_input));
+  }
   sequence->set_mrope_position_delta(mrope_position_delta);
   Token first_token(token_id);
   if (has_logprob) {

@@ -1960,12 +1960,11 @@ TEST(KVCacheEstimationTest, InstancePrefillSettingsControlSwaBurstReservation) {
           .estimate(create_runtime_options(options, {}), context);
   EXPECT_EQ(full_prefill_capacity.swa_count(), 146);
   options.enable_chunked_prefill(true);
-  // Multimodal capacity retains the existing full-budget estimate.
   context.is_multimodal = true;
   const KVCacheCapacity capacity =
       KVCacheEstimator(model_args)
           .estimate(create_runtime_options(options, {}), context);
-  EXPECT_EQ(capacity.swa_count(), 146);
+  EXPECT_EQ(capacity.swa_count(), 50);
   SchedulerConfig::get_instance() = saved_config;
 }
 

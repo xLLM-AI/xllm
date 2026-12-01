@@ -17,14 +17,10 @@ limitations under the License.
 
 #include <absl/strings/str_cat.h>
 #include <glog/logging.h>
-#include <torch/torch.h>
 
 #include <atomic>
 #include <iomanip>
 #include <sstream>
-
-#include "core/framework/model/model_args.h"
-#include "framework/request/sequence.h"
 
 namespace xllm {
 namespace {
@@ -78,26 +74,6 @@ std::string next_warmup_request_id() {
   static std::atomic<int64_t> counter{0};
   const int64_t id = counter.fetch_add(1, std::memory_order_relaxed);
   return absl::StrCat("warmup_", id);
-}
-
-void prepare_warmup_decode_sequence(Sequence* sequence,
-                                    const ModelArgs& model_args,
-                                    int32_t num_speculative_tokens) {
-  CHECK(sequence != nullptr);
-  if (num_speculative_tokens <= 0) {
-    return;
-  }
-
-  const int64_t embedding_width =
-      model_args.layers_to_capture().empty()
-          ? mtp_hidden_state_width(model_args)
-          : model_args.hidden_size() *
-                static_cast<int64_t>(model_args.layers_to_capture().size());
-  CHECK_GT(embedding_width, 0);
-  // Placeholder bootstrap hidden states; the worker converts dtype/device and
-  // only the [1, embedding_width] shape matters for the batch input builder.
-  sequence->update_mtp_bootstrap_embedding(
-      torch::zeros({1, embedding_width}, /*options=*/torch::kFloat));
 }
 
 }  // namespace xllm

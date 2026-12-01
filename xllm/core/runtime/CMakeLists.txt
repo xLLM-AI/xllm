@@ -89,6 +89,7 @@ cc_library(
     embed_vlm_worker_impl.cpp
     mm_embed_vlm_worker_impl.cpp
     worker_client.cpp
+    forward_params.cpp
     dit_forward_params.cpp
     vlm_forward_params.cpp
     draft_model_spec_worker_impl.cpp

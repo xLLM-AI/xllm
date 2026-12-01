@@ -650,9 +650,9 @@ TYPED_TEST(ScheduleOverlapTest, MixedConstrainedSequencesAdvancePriorRow) {
 
 TYPED_TEST(ScheduleOverlapTest,
            SamplingHistoryFollowsReorderedSequenceRowsAfterForward) {
+  const torch::Device worker_device(torch::kPrivateUse1, /*index=*/0);
   for (const torch::Device& device :
-       {torch::Device(torch::kCPU),
-        torch::Device(torch::kPrivateUse1, /*index=*/0)}) {
+       {torch::Device(/*type=*/torch::kCPU), worker_device}) {
     SCOPED_TRACE(device.str());
     ForwardOutput prior_output;
     prior_output.sample_output.next_tokens =
@@ -692,7 +692,7 @@ TYPED_TEST(ScheduleOverlapTest,
     worker.set_sampling_logits(torch::tensor({{4.0F, 0.0F, 0.0F, 10.0F},
                                               {4.0F, 0.0F, 0.0F, 10.0F},
                                               {4.0F, 0.0F, 0.0F, 10.0F}})
-                                   .to(device));
+                                   .to(worker_device));
 
     auto second = worker.step_async(input);
     const auto output = std::move(second).get();

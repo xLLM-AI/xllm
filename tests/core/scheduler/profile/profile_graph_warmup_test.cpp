@@ -170,7 +170,6 @@ class RecordingProfileEngine final : public Engine {
     observed_batches_.reserve(options.max_seqs_per_batch());
     observed_token_lengths_.reserve(options.max_seqs_per_batch());
     observed_kv_capacities_.reserve(options.max_seqs_per_batch());
-    observed_bootstrap_embeddings_.reserve(options.max_seqs_per_batch());
     model_args_.vocab_size(128)
         .eos_token_id(2)
         .max_position_embeddings(16)
@@ -195,8 +194,6 @@ class RecordingProfileEngine final : public Engine {
         observed_token_lengths_.emplace_back(sequence->num_tokens());
         observed_kv_capacities_.emplace_back(
             sequence->kv_state().current_max_tokens_capacity());
-        observed_bootstrap_embeddings_.emplace_back(
-            sequence->get_mtp_bootstrap_embedding().defined());
         if (linear_attention_) {
           EXPECT_GE(sequence->get_linear_state_slot_id(), 0);
         }
@@ -252,9 +249,6 @@ class RecordingProfileEngine final : public Engine {
   const std::vector<size_t>& observed_kv_capacities() const {
     return observed_kv_capacities_;
   }
-  const std::vector<bool>& observed_bootstrap_embeddings() const {
-    return observed_bootstrap_embeddings_;
-  }
   const std::vector<std::vector<int32_t>>& prefill_batches() const {
     return prefill_batches_;
   }
@@ -272,7 +266,6 @@ class RecordingProfileEngine final : public Engine {
   std::vector<int32_t> observed_batches_;
   std::vector<size_t> observed_token_lengths_;
   std::vector<size_t> observed_kv_capacities_;
-  std::vector<bool> observed_bootstrap_embeddings_;
   std::vector<std::vector<int32_t>> prefill_batches_;
   int32_t decode_sequences_ = 0;
 };
@@ -774,38 +767,6 @@ TEST(GraphWarmupTest, FormatsCompletedWarmupProgress) {
             "token_bucket=64, latency=100.00 ms");
 }
 
-TEST(GraphWarmupTest, InjectsBootstrapEmbeddingWhenSpeculativeEnabled) {
-  Sequence sequence = make_sequence(/*index=*/0, /*tokens=*/{1, 2, 3});
-
-  ModelArgs model_args;
-  model_args.hidden_size(128);
-  prepare_warmup_decode_sequence(&sequence,
-                                 model_args,
-                                 /*num_speculative_tokens=*/3);
-
-  const torch::Tensor embedding = sequence.get_mtp_bootstrap_embedding();
-  ASSERT_TRUE(embedding.defined());
-  EXPECT_EQ(embedding.dim(), 2);
-  EXPECT_EQ(embedding.size(0), 1);
-  EXPECT_EQ(embedding.size(1), 128);
-}
-
-TEST(GraphWarmupTest, BlockDraftBootstrapIncludesEveryCapturedTargetLayer) {
-  Sequence sequence = make_sequence(/*index=*/0, /*tokens=*/{1, 2, 3});
-  ModelArgs model_args;
-  model_args.hidden_size(6144).layers_to_capture({5, 19, 33, 47, 61, 75});
-
-  prepare_warmup_decode_sequence(&sequence,
-                                 model_args,
-                                 /*num_speculative_tokens=*/7);
-
-  const torch::Tensor embedding = sequence.get_mtp_bootstrap_embedding();
-  ASSERT_TRUE(embedding.defined());
-  EXPECT_TRUE(embedding.device().is_cpu());
-  EXPECT_EQ(embedding.sizes(), (torch::IntArrayRef{1, 36864}));
-  EXPECT_EQ(embedding.count_nonzero().item<int64_t>(), 0);
-}
-
 TEST(GraphWarmupTest, DeepseekV4MtpUsesFlattenedHyperConnectionWidth) {
   ModelArgs model_args;
   model_args.model_type() = "deepseek_v4_mtp";
@@ -822,18 +783,6 @@ TEST(GraphWarmupTest, OtherMtpModelsUseDenseHiddenWidth) {
   model_args.hc_mult() = 4;
 
   EXPECT_EQ(mtp_hidden_state_width(model_args), 128);
-}
-
-TEST(GraphWarmupTest, SkipsBootstrapEmbeddingWhenSpeculativeDisabled) {
-  Sequence sequence = make_sequence(/*index=*/0, /*tokens=*/{1, 2, 3});
-
-  ModelArgs model_args;
-  model_args.hidden_size(128);
-  prepare_warmup_decode_sequence(&sequence,
-                                 model_args,
-                                 /*num_speculative_tokens=*/0);
-
-  EXPECT_FALSE(sequence.get_mtp_bootstrap_embedding().defined());
 }
 
 TEST(GraphWarmupTest, ProducesUniqueWarmupRequestIds) {
@@ -896,8 +845,6 @@ TEST(GraphWarmupTest, DecodeProfileUsesConfiguredSpeculativeGeometry) {
 
   // Five context tokens plus four decode tokens need three four-token blocks.
   EXPECT_EQ(engine.observed_kv_capacities(), (std::vector<size_t>{12, 12, 12}));
-  EXPECT_EQ(engine.observed_bootstrap_embeddings(),
-            (std::vector<bool>{true, true, true}));
 }
 
 TEST(GraphWarmupTest, StartupWarmupUsesInstanceModeAndRole) {

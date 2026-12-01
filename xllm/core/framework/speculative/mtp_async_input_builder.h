@@ -53,7 +53,8 @@ void prepare_next_draft_from_accepted_state(
     const torch::Tensor& base_positions,
     const torch::Tensor& base_kv_seq_lens,
     bool rebuild_expanded_decode_metadata,
-    int32_t block_size);
+    int32_t block_size,
+    int32_t draft_position_offset);
 
 }  // namespace mtp_async
 }  // namespace xllm

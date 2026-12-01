@@ -146,8 +146,10 @@ torch::Tensor ScheduleOverlap::prepare_sampling_impl(WorkerImpl& worker,
   }
 
   auto stream_guard = worker.compute_stream_->set_stream_guard();
-  const auto& prior_tokens = state_.prior_output().sample_output.next_tokens;
-  const bool async_copy = !prior_tokens.device().is_cpu();
+  const torch::Device device = input.token_ids.device();
+  const torch::Tensor prior_tokens =
+      state_.prior_output().sample_output.next_tokens.to(device);
+  const bool async_copy = !device.is_cpu();
   const torch::Tensor host_rows = torch::empty(
       {static_cast<int64_t>(input.sample_prior_output_rows.size())},
       torch::TensorOptions()
@@ -157,10 +159,9 @@ torch::Tensor ScheduleOverlap::prepare_sampling_impl(WorkerImpl& worker,
   std::copy(input.sample_prior_output_rows.begin(),
             input.sample_prior_output_rows.end(),
             host_rows.data_ptr<int64_t>());
-  advance_sampling_history(
-      input.sampling_params,
-      prior_tokens,
-      host_rows.to(prior_tokens.device(), /*non_blocking=*/async_copy));
+  advance_sampling_history(input.sampling_params,
+                           prior_tokens,
+                           host_rows.to(device, /*non_blocking=*/async_copy));
   return async_copy ? host_rows : torch::Tensor{};
 }
 

@@ -111,7 +111,8 @@ std::optional<MtpPrepareNextDraftOutput> try_mtp_prepare_next_draft(
     const torch::Tensor& base_kv_seq_lens,
     const torch::Tensor& block_tables,
     int64_t block_size,
-    const torch::Tensor& shared_block_tables) {
+    const torch::Tensor& shared_block_tables,
+    int32_t draft_position_offset) {
   if (!is_supported_mtp_prepare_input(accepted_tokens,
                                       accepted_embeddings,
                                       embedding_placeholder,
@@ -194,6 +195,7 @@ std::optional<MtpPrepareNextDraftOutput> try_mtp_prepare_next_draft(
             static_cast<int32_t>(block_size),
             static_cast<int32_t>(std::min(num_draft_tokens, int64_t{32})),
             static_cast<int32_t>(use_shared_table),
+            draft_position_offset,
             stream);
   return output;
 }
@@ -288,6 +290,7 @@ std::optional<MtpPrepareDraftPrefixOutput> try_mtp_prepare_draft_prefix(
             static_cast<int32_t>(block_size),
             /*copy_cores=*/1,
             static_cast<int32_t>(use_shared_table),
+            /*draft_position_offset=*/0,
             stream);
   return output;
 }

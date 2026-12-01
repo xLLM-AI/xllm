@@ -969,7 +969,6 @@ TEST_F(AclGraphTaskUpdateTest,
                               /*atol=*/1e-2))
       << "Run 1: graph vs eager mismatch";
 
-  reset_sequences();
   std::vector<std::vector<int32_t>> prompts_run2 = {
       {10, 20, 30, 40, 50, 60, 70, 80}, {11, 22}};
   auto batch2 =

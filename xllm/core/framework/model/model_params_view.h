@@ -16,6 +16,7 @@ limitations under the License.
 
 #pragma once
 #include <memory>
+#include <type_traits>
 #include <utility>
 
 #include "core/framework/model/llm_model_params.h"
@@ -23,18 +24,15 @@ limitations under the License.
 namespace xllm {
 class EmbeddingInputView final {
  public:
-  template <typename Common, typename Spec>
-  EmbeddingInputView(Common& common, Spec& spec)
-      : input_embedding(common.input_embedding),
-        embedding_ids(common.embedding_ids),
-        linear_state_ids(common.linear_state_ids),
-        linear_state_indices(common.linear_state_indices),
-        linear_state_read_ids(common.linear_state_read_ids),
-        linear_state_read_indices(common.linear_state_read_indices),
-        request_ids(common.request_ids),
-        extra_token_ids(spec.extra_token_ids),
-        mtp_bootstrap_row_idxes(spec.mtp_bootstrap_row_idxes),
-        mtp_bootstrap_embeddings(spec.mtp_bootstrap_embeddings) {}
+  explicit EmbeddingInputView(ModelEmbeddingInput& embedding)
+      : input_embedding(embedding.input_embedding),
+        embedding_ids(embedding.embedding_ids),
+        linear_state_ids(embedding.linear_state_ids),
+        linear_state_indices(embedding.linear_state_indices),
+        linear_state_read_ids(embedding.linear_state_read_ids),
+        linear_state_read_indices(embedding.linear_state_read_indices),
+        request_ids(embedding.request_ids),
+        extra_token_ids(embedding.extra_token_ids) {}
   torch::Tensor& input_embedding;
   std::vector<int32_t>& embedding_ids;
   std::vector<int32_t>& linear_state_ids;
@@ -43,31 +41,29 @@ class EmbeddingInputView final {
   torch::Tensor& linear_state_read_indices;
   std::vector<std::string>& request_ids;
   std::vector<int32_t>& extra_token_ids;
-  std::vector<int32_t>& mtp_bootstrap_row_idxes;
-  torch::Tensor& mtp_bootstrap_embeddings;
 };
 
 class GraphInputView final {
  public:
-  template <typename Common, typename Spec>
-  GraphInputView(Common& common, Spec& spec)
-      : attn_mask(common.attn_mask),
-        tiling_data(common.tiling_data),
-        expanded_kv_seq_lens(spec.expanded_kv_seq_lens),
-        expanded_block_tables(spec.expanded_block_tables),
-        expanded_paged_kv_indptr(spec.expanded_paged_kv_indptr),
-        expanded_paged_kv_indices(spec.expanded_paged_kv_indices),
-        expanded_paged_kv_last_page_len(spec.expanded_paged_kv_last_page_len),
-        expanded_tiling_data(spec.expanded_tiling_data),
-        expanded_kv_seq_lens_vec(spec.expanded_kv_seq_lens_vec),
-        input_tokens_override(spec.input_tokens_override)
+  template <typename Graph>
+  explicit GraphInputView(Graph& graph)
+      : attn_mask(graph.attn_mask),
+        tiling_data(graph.tiling_data),
+        expanded_kv_seq_lens(graph.expanded_kv_seq_lens),
+        expanded_block_tables(graph.expanded_block_tables),
+        expanded_paged_kv_indptr(graph.expanded_paged_kv_indptr),
+        expanded_paged_kv_indices(graph.expanded_paged_kv_indices),
+        expanded_paged_kv_last_page_len(graph.expanded_paged_kv_last_page_len),
+        expanded_tiling_data(graph.expanded_tiling_data),
+        expanded_kv_seq_lens_vec(graph.expanded_kv_seq_lens_vec),
+        input_tokens_override(graph.input_tokens_override)
 #if defined(USE_DCU)
         ,
-        use_dense_flash_attention(common.use_dense_flash_attention)
+        use_dense_flash_attention(graph.use_dense_flash_attention)
 #endif
 #if defined(USE_NPU)
         ,
-        acl_graph_task_update_context(common.acl_graph_task_update_context)
+        acl_graph_task_update_context(graph.acl_graph_task_update_context)
 #endif
   {
   }
@@ -130,11 +126,30 @@ class ModelParamsView final {
   VlmVisionInput* multimodal_ = nullptr;
 
  public:
-  explicit ModelParamsView(LlmModelParams& owner)
-      : ModelParamsView(owner, owner, Domain::LLM) {}
-  explicit ModelParamsView(VlmModelParams& owner)
-      : ModelParamsView(owner, owner, Domain::VLM) {
-    multimodal_ = &owner.multimodal;
+  template <typename Owner>
+    requires(std::is_same_v<Owner, LlmModelParams> ||
+             std::is_same_v<Owner, VlmModelParams>)
+  explicit ModelParamsView(Owner& owner)
+      : native_owner_(&owner),
+        domain_(std::is_same_v<Owner, LlmModelParams> ? Domain::LLM
+                                                      : Domain::VLM),
+        meta(owner.meta),
+        attention(owner.attention),
+        embedding(owner.embedding),
+        parallel(owner.parallel),
+        expert(owner.expert),
+        graph(owner.graph),
+        linear_state_validity_mask(owner.linear_state_validity_mask),
+        multi_block_tables(owner.multi_block_tables),
+        prefill_without_cache(owner.prefill_without_cache),
+        num_accepted_tokens(owner.num_accepted_tokens),
+        mtp_topk_state(owner.mtp_topk_state),
+        num_accepted_tokens_host(owner.num_accepted_tokens_host),
+        attn_metadata(owner.attn_metadata),
+        enable_graph(owner.enable_graph) {
+    if constexpr (std::is_same_v<Owner, VlmModelParams>) {
+      multimodal_ = &owner.multimodal;
+    }
   }
   ModelParamsView(const ModelParamsView&) = default;
   ModelParamsView(ModelParamsView&&) = default;
@@ -185,24 +200,6 @@ class ModelParamsView final {
 
  private:
   friend class ModelInputSnapshot;
-  template <typename Owner, typename Spec>
-  ModelParamsView(Owner& owner, Spec& spec, Domain domain)
-      : native_owner_(&owner),
-        domain_(domain),
-        meta(owner.meta),
-        attention(owner.attention),
-        embedding(owner.embedding, spec.embedding),
-        parallel(owner.parallel),
-        expert(owner.expert),
-        graph(owner.graph, spec.graph),
-        linear_state_validity_mask(owner.linear_state_validity_mask),
-        multi_block_tables(spec.multi_block_tables),
-        prefill_without_cache(spec.prefill_without_cache),
-        num_accepted_tokens(spec.num_accepted_tokens),
-        mtp_topk_state(spec.mtp_topk_state),
-        num_accepted_tokens_host(spec.num_accepted_tokens_host),
-        attn_metadata(owner.attn_metadata),
-        enable_graph(owner.enable_graph) {}
 };
 template <typename NativeParams>
 class NativeModelInputSnapshotOwner final : public ModelInputSnapshotOwner {

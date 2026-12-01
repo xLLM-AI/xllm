@@ -22,6 +22,7 @@ limitations under the License.
 #include "core/common/metrics.h"
 #include "core/common/types.h"
 #include "core/distributed_runtime/worker_model_codec.h"
+#include "core/framework/speculative/eagle_draft_input_codec.h"
 #include "core/runtime/forward_params.h"
 #include "core/util/tensor_codec.h"
 #include "core/util/tensor_helper.h"
@@ -144,6 +145,15 @@ bool decode_token_output(const Response& response,
                          const char* model_name,
                          const BinaryPayload* attachment) {
   Timer timer;
+  EagleDraftInput draft_input;
+  if (response.has_eagle_draft_input() &&
+      !decode_eagle_draft_input(response.eagle_draft_input(),
+                                attachment,
+                                response.outputs_size(),
+                                draft_input)) {
+    LOG(ERROR) << "Invalid " << model_name << " Eagle draft input";
+    return false;
+  }
   RawForwardOutput decoded_output;
   decoded_output.expert_load_data.assign(response.expert_load_data().begin(),
                                          response.expert_load_data().end());
@@ -160,6 +170,10 @@ bool decode_token_output(const Response& response,
   decoded_output.outputs.reserve(response.outputs_size());
   for (const proto::SquenceOutput& sequence : response.outputs()) {
     RawSampleOutput sample;
+    if (draft_input.defined()) {
+      sample.eagle_draft_input_ =
+          draft_input.select(decoded_output.outputs.size());
+    }
     sample.tokens.reserve(sequence.tokens_size());
     for (const proto::Token& token : sequence.tokens()) {
       if (token.top_tokens_size() != token.top_logprobs_size()) {
@@ -374,6 +388,15 @@ bool encode_token_output(
     }
   }
 
+  const auto& draft_input = output.sample_output.eagle_draft_input_;
+  if (draft_input.defined() &&
+      !encode_eagle_draft_input(
+          draft_input,
+          pb_forward_output->mutable_eagle_draft_input(),
+          attachment == nullptr ? nullptr : &encoded_attachment)) {
+    LOG(ERROR) << "Failed to serialize " << model_name << " Eagle draft input";
+    return false;
+  }
   pb_forward_output->set_prepared_token(output.prepared_token);
   if (output.expert_load_data.defined()) {
     Slice<int64_t> expert_load_data_flattened_slice =

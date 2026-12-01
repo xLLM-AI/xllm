@@ -33,6 +33,7 @@ limitations under the License.
 #include "core/disaggregation/cancelled_pd_reservations.h"
 #include "core/disaggregation/pd_service.h"
 #include "core/distributed_runtime/distributed_worker_manager.h"
+#include "core/framework/speculative/eagle_draft_input.h"
 #include "disagg_pd.pb.h"
 #include "distributed_runtime/xservice_client.h"
 #include "framework/request/request.h"
@@ -47,10 +48,6 @@ class KVTransferCoordinator;
 
 inline constexpr int32_t kDecodeAddNewInvalidRequestStatusCode = 400;
 inline constexpr int32_t kDecodeAddNewPromptTooLongStatusCode = 413;
-
-bool is_permanent_rejection(int32_t status_code);
-
-bool has_rank_preserving_kv_groups(const proto::DisaggResponse& response);
 
 class PDScheduler : public ContinuousScheduler<> {
  public:
@@ -133,7 +130,7 @@ class PDScheduler : public ContinuousScheduler<> {
       std::vector<KVTransferMapping> source_mappings,
       int32_t src_dp_size,
       int32_t src_dp_rank,
-      torch::Tensor mtp_bootstrap_embedding = torch::Tensor(),
+      EagleDraftInput eagle_draft_input = {},
       int32_t num_cached_tokens = 0,
       int32_t mrope_position_delta = 0);
 
@@ -212,8 +209,12 @@ class PDScheduler : public ContinuousScheduler<> {
       bool cache_prefix);
   void drain_request_releases() override;
 
+  using ReceivedRequestMap =
+      std::unordered_map<std::string, std::shared_ptr<Request>>;
+
   // Caller holds received_request_map_mutex_. Deallocation stays outside it.
-  std::shared_ptr<Request> take_waiting_request(const std::string& req_id);
+  std::shared_ptr<Request> take_waiting_request(
+      ReceivedRequestMap::iterator it);
 
   void do_permanent_rejection(const std::shared_ptr<Request>& request,
                               int32_t status_code);
@@ -297,8 +298,7 @@ class PDScheduler : public ContinuousScheduler<> {
 
   // for decode
   // request_id -> Request object
-  std::unordered_map<std::string, std::shared_ptr<Request>>
-      received_request_map_;
+  ReceivedRequestMap received_request_map_;
   // prefill_instance_name -> set of request_ids.
   // Used for bulk cleanup when a prefill instance is unlinked.
   std::unordered_map<std::string, std::unordered_set<std::string>>

@@ -178,8 +178,8 @@ TYPED_TEST(EplbControllerTest, ActivatesOnlyAfterAllWorkersPrepare) {
     results.reserve(2);
     for (int32_t rank = 0; rank < 2; ++rank) {
       RawForwardOutput output;
-      output.expert_load_data = rank == 0 ? std::vector<int64_t>{100, 100}
-                                          : std::vector<int64_t>{1, 1};
+      output.expert_load_data = rank == 0 ? std::vector<int64_t>{100, 200}
+                                          : std::vector<int64_t>{1, 2};
       output.prepared_token = rank == 0 ? first_token : second_token;
       results.emplace_back(std::optional<RawForwardOutput>(std::move(output)));
     }
