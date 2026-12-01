@@ -1,0 +1,95 @@
+---
+// Copyright 2026 The xLLM Authors. Licensed under the Apache License, Version 2.0.
+
+// Starlight renders the same sidebar on desktop and inside the mobile menu, so
+// scoping it to the active tab keeps both views on the current section. The tab
+// switcher is only rendered in the mobile menu because the header tabs are
+// hidden below the `md` breakpoint.
+import SidebarPersister from '@astrojs/starlight/components/SidebarPersister.astro';
+import SidebarSublist from '@astrojs/starlight/components/SidebarSublist.astro';
+import MobileMenuFooter from 'virtual:starlight/components/MobileMenuFooter';
+import { getActiveSection, getHomePathname, getSidebarTabs, getTabsLabel } from '../lib/sidebarSections';
+
+const { sidebar, locale } = Astro.locals.starlightRoute;
+const homePathname = getHomePathname(locale);
+const activeSection = getActiveSection(sidebar, Astro.url.pathname, homePathname);
+const tabs = getSidebarTabs(sidebar, activeSection, homePathname);
+// The home page renders without a sidebar, so this fallback only covers pages
+// that belong to no tab and share no path with one.
+const sectionEntries = !activeSection
+	? sidebar
+	: activeSection.type === 'group'
+		? activeSection.entries
+		: [activeSection];
+---
+
+<SidebarPersister>
+	<nav class="section-tabs md:sl-hidden" aria-label={getTabsLabel(locale)}>
+		{
+			tabs.map((tab) => (
+				<a href={tab.href} aria-current={tab.isCurrent ? 'true' : undefined}>
+					{tab.label}
+				</a>
+			))
+		}
+	</nav>
+	{activeSection?.type === 'group' && <p class="section-label">{activeSection.label}</p>}
+	<SidebarSublist sublist={sectionEntries} nested={Boolean(activeSection)} />
+</SidebarPersister>
+
+<div class="md:sl-hidden">
+	<MobileMenuFooter />
+</div>
+
+<style>
+	@layer starlight.core {
+		.section-tabs {
+			border-block-end: 1px solid var(--sl-color-hairline);
+			display: flex;
+			flex-wrap: wrap;
+			gap: 0.4rem;
+			padding-block-end: 0.9rem;
+		}
+
+		.section-tabs a {
+			background-color: color-mix(in srgb, var(--sl-color-accent) 5%, transparent);
+			border: 1px solid var(--sl-color-hairline);
+			border-radius: 0.625rem;
+			color: var(--sl-color-gray-2);
+			font-size: var(--sl-text-sm);
+			font-weight: 500;
+			line-height: 1;
+			padding: 0.55rem 0.75rem;
+			text-decoration: none;
+			white-space: nowrap;
+		}
+
+		.section-tabs a:is(:hover, :focus-visible) {
+			background-color: color-mix(in srgb, var(--sl-color-accent) 8%, transparent);
+			border-color: color-mix(in srgb, var(--sl-color-accent) 26%, transparent);
+			color: var(--sl-color-text-accent);
+			outline: none;
+		}
+
+		.section-tabs a[aria-current='true'] {
+			background-color: color-mix(in srgb, var(--sl-color-accent) 12%, transparent);
+			border-color: color-mix(in srgb, var(--sl-color-accent) 26%, transparent);
+			color: var(--sl-color-text-accent);
+		}
+
+		.section-label {
+			color: var(--sl-color-white);
+			font-size: var(--sl-text-lg);
+			font-weight: 600;
+			line-height: 1.4;
+			margin: 0;
+			padding: 0.2em 0.5rem;
+		}
+
+		@media (min-width: 50rem) {
+			.section-label {
+				font-size: var(--sl-text-base);
+			}
+		}
+	}
+</style>

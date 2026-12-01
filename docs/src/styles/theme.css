@@ -39,6 +39,15 @@
 	--sl-rapide-ui-border-color: color-mix(in srgb, var(--docs-red) 20%, var(--sl-color-gray-6));
 }
 
+/*
+ * Landing pages such as the docs home have no sidebars, so their content is
+ * centered at every width. Starlight only centers `.sl-container` from the
+ * `72rem` breakpoint up.
+ */
+html:not([data-has-sidebar]) .sl-container {
+	margin-inline: auto;
+}
+
 .sidebar-pane a.online-service-child {
 	padding-inline-start: 1.5rem;
 }

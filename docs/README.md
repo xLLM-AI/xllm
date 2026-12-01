@@ -12,6 +12,15 @@ copying documentation content as Markdown, and a floating `Report issue`
 button in the bottom-right corner that opens a prefilled GitHub issue for the
 current page.
 
+Each top-level `sidebar` entry becomes a tab in the header, and the left
+sidebar only lists the pages of the active tab. The tabs are repeated at the
+top of the mobile menu because the header tabs are hidden on small screens.
+The User Guide, CookBook, and Developer Guide tabs start with an `Overview`
+page that introduces the section and links to its pages.
+The docs home page is a landing page: it belongs to no tab and uses Starlight's
+`splash` template injected for it in `src/content.config.ts`, so it renders
+without a sidebar or table of contents and its content is centered.
+
 ## Documentation Structure
 
 The documentation is maintained in two parallel language trees:
@@ -85,7 +94,8 @@ loader supplies homepage metadata, and a Markdown plugin adapts links and images
   languages.
 - Store shared documentation images in `src/content/docs/assets`.
 - Update the `sidebar` section in `astro.config.mjs` when adding new sections
-  that should appear in navigation.
+  that should appear in navigation. Top-level entries are tabs; a page missing
+  from the sidebar still joins the tab sharing the longest URL prefix with it.
 - Run `npm run build` before submitting changes to catch broken routes,
   frontmatter errors, and Starlight content issues.
 
