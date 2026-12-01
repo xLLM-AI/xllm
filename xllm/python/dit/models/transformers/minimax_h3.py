@@ -65,6 +65,17 @@ def _apply_rotary(states: torch.Tensor, rotary: tuple[torch.Tensor, torch.Tensor
     return torch.cat((position, states[..., rotary_dims:]), dim=-1)
 
 
+def _merge_qkv_projections(attn: MiniMaxH3Attention) -> None:
+    # Load the original checkpoint keys and shard Q, K and V independently
+    # before packing this rank's projections. Sharding a global packed matrix
+    # would give a rank the wrong Q/K/V segments.
+    weight = torch.cat((attn.to_q.weight, attn.to_k.weight, attn.to_v.weight), dim=0)
+    projection = nn.Linear(weight.size(1), weight.size(0), bias=False, device="meta", dtype=weight.dtype)
+    projection.weight = nn.Parameter(weight, requires_grad=False)
+    attn.to_qkv = projection.eval()
+    attn.to_q = attn.to_k = attn.to_v = None
+
+
 def _dense_attention(
     attn: MiniMaxH3Attention,
     states: torch.Tensor,
@@ -73,9 +84,13 @@ def _dense_attention(
     live_rows: int | None = None,
     laser: _LaserAttention | None = None,
 ) -> torch.Tensor:
-    query = attn.norm_q(attn.to_q(states).unflatten(-1, (-1, attn.head_dim)))
-    key = attn.norm_k(attn.to_k(states).unflatten(-1, (-1, attn.head_dim)))
-    value = attn.to_v(states).unflatten(-1, (-1, attn.head_dim))
+    if getattr(attn, "to_qkv", None) is not None:
+        query, key, value = attn.to_qkv(states).chunk(3, dim=-1)
+    else:
+        query, key, value = attn.to_q(states), attn.to_k(states), attn.to_v(states)
+    query = attn.norm_q(query.unflatten(-1, (-1, attn.head_dim)))
+    key = attn.norm_k(key.unflatten(-1, (-1, attn.head_dim)))
+    value = value.unflatten(-1, (-1, attn.head_dim))
     if rotary is not None:
         query = _apply_rotary(query, rotary)
         key = _apply_rotary(key, rotary)
@@ -217,6 +232,8 @@ class MiniMaxH3Denoiser(nn.Module):
             return torch.float32 if name.split(".", 1)[0] in fp32 else torch.bfloat16
 
         load_component_weights(model, shards, device, weight_dtype)
+        for block in [*model.transformer_blocks, *model.token_refiner.refiner_blocks]:
+            _merge_qkv_projections(block.attn)
         # The non-persistent frequency buffer is initialized on CPU, then moved.
         model.rope = MiniMaxH3RotaryPosEmbed(cfg.rope_freq_dim, cfg.rope_theta).to(device)
         self.model = model
