@@ -33,6 +33,12 @@ enum class BatchInputType : int8_t {
   SEQUENCE,
 };
 
+struct ForwardInputOptions {
+  // The factory resolves zero to its CP width before passing this to builders.
+  int32_t kv_split_size = 1;
+  bool build_execution_batch = false;
+};
+
 // Non-owning per-forward view. Its sequence plan, owning batch and requests
 // must outlive the builder. Builders may advance sequence execution state.
 struct BatchInputData {

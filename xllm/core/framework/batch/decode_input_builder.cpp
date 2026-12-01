@@ -21,7 +21,6 @@ limitations under the License.
 #include <numeric>
 
 #include "core/common/constants.h"
-#include "core/framework/config/model_config.h"
 #include "core/framework/model/model_input_types.h"
 #include "core/framework/model/seq_lens.h"
 #include "core/runtime/forward_params.h"
@@ -34,8 +33,9 @@ template <typename Input>
 DecodeBatchContext make_decode_batch_context(const Input& input) {
   DecodeBatchContext ctx;
   ctx.num_requests = input.input_params.meta.num_sequences;
-  ctx.build_execution_batch = ModelConfig::is_python_model_impl(
-      ModelConfig::get_instance().model_impl());
+  // A built execution batch keeps {0} even when it contains no requests.
+  ctx.build_execution_batch =
+      !input.input_params.meta.execution_batch.query_start_loc.empty();
 
   if (input.token_ids_host.defined()) {
     ctx.token_ids = tensor_slice(input.token_ids_host);

@@ -165,11 +165,10 @@ template <typename Input>
 Input BatchState::build_forward_input(const BatchInputData& data,
                                       const ModelArgs& args,
                                       ThreadPool* thread_pool,
-                                      int32_t cp_size,
-                                      SharedKVMappingTracker* mapping_tracker,
-                                      int32_t kv_split_size) {
+                                      ForwardInputOptions options,
+                                      SharedKVMappingTracker* mapping_tracker) {
   ForwardInputBuilder builder(
-      data, &args, cp_size, thread_pool, mapping_tracker, kv_split_size);
+      data, &args, options, thread_pool, mapping_tracker);
   auto input = builder.build_forward_input<Input>();
 
   input.input_params.meta.requires_host_restore =
@@ -181,15 +180,13 @@ template LlmForwardInput BatchState::build_forward_input<LlmForwardInput>(
     const BatchInputData&,
     const ModelArgs&,
     ThreadPool*,
-    int32_t,
-    SharedKVMappingTracker*,
-    int32_t);
+    ForwardInputOptions,
+    SharedKVMappingTracker*);
 template VlmForwardInput BatchState::build_forward_input<VlmForwardInput>(
     const BatchInputData&,
     const ModelArgs&,
     ThreadPool*,
-    int32_t,
-    SharedKVMappingTracker*,
-    int32_t);
+    ForwardInputOptions,
+    SharedKVMappingTracker*);
 
 }  // namespace xllm

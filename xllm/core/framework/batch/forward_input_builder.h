@@ -41,13 +41,11 @@ class SharedKVMappingTracker;
 
 class ForwardInputBuilder final {
  public:
-  // kv_split_size is the positive transfer width resolved by the input factory.
   ForwardInputBuilder(const BatchInputData& data,
                       const ModelArgs* args,
-                      int32_t cp_size = 1,
+                      ForwardInputOptions options = {},
                       ThreadPool* thread_pool = nullptr,
-                      SharedKVMappingTracker* mapping_tracker = nullptr,
-                      int32_t kv_split_size = 1);
+                      SharedKVMappingTracker* mapping_tracker = nullptr);
 
   template <typename Input = LlmForwardInput>
   Input build_forward_input();
@@ -161,11 +159,8 @@ class ForwardInputBuilder final {
   uint32_t num_sequences_ = 0;
   bool need_unique_tokens_ = true;
   bool build_eplb_decode_token_mask_ = false;
-  bool build_execution_batch_ = false;
   bool is_graph_warmup_ = false;
-  int32_t cp_size_ = 1;
-  // Effective transfer shard width, independent of model-side CP.
-  int32_t kv_split_size_ = 1;
+  ForwardInputOptions options_;
 
   // thread pool for multithreaded processing, not owned
   ThreadPool* thread_pool_ = nullptr;

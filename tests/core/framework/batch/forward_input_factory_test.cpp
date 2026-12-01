@@ -28,6 +28,7 @@ limitations under the License.
 #include "core/framework/batch/batch_group.h"
 #include "core/framework/batch/shared_kv_mapping_tracker.h"
 #include "core/framework/config/execution_config.h"
+#include "core/framework/config/model_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/service_config.h"
 #include "core/framework/constrained/json_object_grammar.h"
@@ -282,7 +283,7 @@ TEST(SharedKVMappingTrackerTest,
 }
 
 template <typename Factory>
-class SharedMappingFactoryTest : public ::testing::Test {
+class ForwardInputFactoryTypedTest : public ::testing::Test {
  protected:
   using Input = std::conditional_t<std::is_same_v<Factory, LlmInputFactory>,
                                    LlmForwardInput,
@@ -312,11 +313,64 @@ class SharedMappingFactoryTest : public ::testing::Test {
   }
 };
 
-using SharedMappingFactories =
-    ::testing::Types<LlmInputFactory, VlmInputFactory>;
-TYPED_TEST_SUITE(SharedMappingFactoryTest, SharedMappingFactories);
+using InputFactories = ::testing::Types<LlmInputFactory, VlmInputFactory>;
+TYPED_TEST_SUITE(ForwardInputFactoryTypedTest, InputFactories);
 
-TYPED_TEST(SharedMappingFactoryTest,
+TYPED_TEST(ForwardInputFactoryTypedTest,
+           ExecutionBatchFollowsInstancePolicyDespiteGlobalModelChanges) {
+  using Factory = TypeParam;
+  using Input = typename TestFixture::Input;
+  ModelConfig& model_config = ModelConfig::get_instance();
+  const std::string previous_model_impl = model_config.model_impl();
+  ScopeGuard restore_model_impl(
+      [&] { model_config.model_impl(previous_model_impl); });
+  ForwardInputFactoryOptions python_options;
+  python_options.dp_size = 2;
+  python_options.input_options.build_execution_batch = true;
+  Factory python_factory(python_options);
+  ForwardInputFactoryOptions native_options;
+  native_options.dp_size = 2;
+  Factory native_factory(native_options);
+
+  for (const std::string model_impl : {"cpp", "python"}) {
+    SCOPED_TRACE(model_impl);
+    model_config.model_impl(model_impl);
+    for (const bool build_execution_batch : {false, true}) {
+      SCOPED_TRACE(build_execution_batch);
+      BlockManager::Options block_options;
+      block_options.num_blocks(8).block_size(4).enable_prefix_cache(false);
+      BlockManagerImpl manager(block_options);
+      Sequence sequence = make_sequence({1, 2, 3}, "decode");
+      sequence.add_blocks(BlockType::KV, manager.allocate(/*num_blocks=*/1));
+      sequence.kv_state().set_kv_cache_tokens_num(3);
+      sequence.append_token(Token(/*id=*/4));
+      BatchGroup batches(2);
+      batches[0].add(&sequence);
+      Factory& factory =
+          build_execution_batch ? python_factory : native_factory;
+      std::vector<Input> inputs;
+      factory.create_inputs(batches, ModelArgs(), inputs);
+      ASSERT_EQ(inputs.size(), 2u);
+      const auto& batch = inputs[0].input_params.meta.execution_batch;
+      EXPECT_EQ(batch.query_start_loc,
+                (build_execution_batch ? std::vector<int32_t>{0, 1}
+                                       : std::vector<int32_t>{}));
+      EXPECT_EQ(batch.num_scheduled_tokens,
+                build_execution_batch ? std::vector<int32_t>{1}
+                                      : std::vector<int32_t>{});
+      EXPECT_EQ(batch.num_computed_tokens,
+                build_execution_batch ? std::vector<int32_t>{3}
+                                      : std::vector<int32_t>{});
+      EXPECT_EQ(batch.is_prefilling,
+                build_execution_batch ? std::vector<uint8_t>{0}
+                                      : std::vector<uint8_t>{});
+      EXPECT_EQ(batch.num_reqs, build_execution_batch ? 1 : 0);
+      EXPECT_EQ(batch.num_tokens, build_execution_batch ? 1 : 0);
+    }
+  }
+}
+
+TYPED_TEST(ForwardInputFactoryTypedTest,
            KvTransferUsesInstanceShardWidthForFlatAndGroupedCaches) {
   using Factory = TypeParam;
   using Input = typename TestFixture::Input;
@@ -337,7 +391,7 @@ TYPED_TEST(SharedMappingFactoryTest,
         global_config.cp_size(4).kv_split_size(0);
         ForwardInputFactoryOptions factory_options;
         factory_options.cp_size = 2;
-        factory_options.kv_split_size = kv_split_size;
+        factory_options.input_options.kv_split_size = kv_split_size;
         Factory factory(factory_options);
         global_config.cp_size(3).kv_split_size(3);
 
@@ -398,11 +452,11 @@ TYPED_TEST(SharedMappingFactoryTest,
 
 TEST(ForwardInputFactoryTest, RejectsNegativeKvSplitBeforePreparingInputs) {
   ForwardInputFactoryOptions options;
-  options.kv_split_size = -1;
+  options.input_options.kv_split_size = -1;
   EXPECT_DEATH({ LlmInputFactory factory(options); }, "kv_split_size");
 }
 
-TYPED_TEST(SharedMappingFactoryTest,
+TYPED_TEST(ForwardInputFactoryTypedTest,
            SharedMappingsRequireAcknowledgmentAndResetWithWorkerStorage) {
   using Factory = TypeParam;
   using Input = typename TestFixture::Input;
@@ -503,7 +557,7 @@ TYPED_TEST(SharedMappingFactoryTest,
             linear_rows);
 }
 
-TYPED_TEST(SharedMappingFactoryTest,
+TYPED_TEST(ForwardInputFactoryTypedTest,
            SharedMappingAcknowledgmentKeepsDpAndEmptyRankCursorsIndependent) {
   ScopedGraphMode graph_mode(true);
   using Factory = TypeParam;

@@ -21,6 +21,7 @@ limitations under the License.
 #include <type_traits>
 #include <vector>
 
+#include "core/framework/batch/batch_input_data.h"
 #include "core/runtime/forward_params.h"
 #include "core/runtime/vlm_forward_params.h"
 
@@ -35,8 +36,7 @@ class SharedKVMappingTracker;
 struct ForwardInputFactoryOptions {
   uint32_t dp_size = 1;
   uint32_t cp_size = 1;
-  // Zero inherits CP width; positive values select the KV transfer shard width.
-  int32_t kv_split_size = 1;
+  ForwardInputOptions input_options;
   int64_t max_tokens_per_batch = 0;
   bool enable_graph = false;
   bool enable_dp_global_json_object_active = false;
