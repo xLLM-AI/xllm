@@ -65,29 +65,23 @@ void DecodeFirstPolicy::schedule(
     if (!has_decode) {
       budget.latency_budget = std::numeric_limits<int32_t>::max();
     }
-    // reserved_full_footprint is the full-footprint admission budget shared
-    // across schedule_prefill_from_queue calls. It gates fresh prefill
-    // requests only (in-flight chunked prefills always continue). Each DP
-    // rank keeps its own bucket; starts with that DP's currently used blocks
-    // × 1.1 margin to reduce decode preemption, then accumulates full
-    // footprints of newly admitted prefill requests into its own bucket.
-    constexpr double kDecodeReserveMargin = 1.1;
-    std::vector<size_t> reserved_full_footprint(
-        static_cast<size_t>(state.options.dp_size()), 0);
-    if (has_decode) {
-      const std::vector<size_t> used_blocks =
-          state.kv_cache_manager->num_used_blocks();
-      for (size_t i = 0;
-           i < reserved_full_footprint.size() && i < used_blocks.size();
-           ++i) {
-        reserved_full_footprint[i] =
-            static_cast<size_t>(used_blocks[i] * kDecodeReserveMargin);
-      }
-    }
-    schedule_prefill_from_queue(
-        &state.chunk_queue, state, budget, finished, reserved_full_footprint);
-    schedule_prefill_from_queue(
-        &state.prefill_queue, state, budget, finished, reserved_full_footprint);
+    std::vector<KVCacheManager::KVCacheReservation>
+        reserved_full_prompt_reservations;
+    const CacheCapacityCheck capacity_check =
+        has_decode ? CacheCapacityCheck::PRESERVE_DECODE_HEADROOM
+                   : CacheCapacityCheck::AVAILABLE_CAPACITY;
+    schedule_prefill_from_queue(&state.chunk_queue,
+                                state,
+                                budget,
+                                finished,
+                                reserved_full_prompt_reservations,
+                                capacity_check);
+    schedule_prefill_from_queue(&state.prefill_queue,
+                                state,
+                                budget,
+                                finished,
+                                reserved_full_prompt_reservations,
+                                capacity_check);
   }
 
   // Step 3: redistribute remaining budget to prefill sequences.

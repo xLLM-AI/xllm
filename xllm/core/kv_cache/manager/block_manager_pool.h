@@ -48,10 +48,9 @@ class BlockManagerPool : public KVCacheManager {
   bool allocate(Sequence* sequence) override;
   bool allocate(std::vector<Sequence*>& sequences) override;
   bool allocate(Sequence* sequence, size_t num_tokens) override;
-  bool exceeds_total_capacity(Sequence* sequence,
-                              size_t num_tokens) const override;
-  bool exceeds_total_capacity(
-      const std::vector<KVCacheReservation>& reservations) const override;
+  CacheCapacityStatus check_cache_capacity(
+      const std::vector<KVCacheReservation>& reservations,
+      CacheCapacityCheck check) const override;
   bool try_allocate(Sequence* sequence) override;
 
   void deallocate(Request* request) override;
@@ -98,6 +97,10 @@ class BlockManagerPool : public KVCacheManager {
   int32_t get_dp_rank(Sequence* sequence) const;
 
  private:
+  bool exceeds_total_capacity(Sequence* sequence, size_t num_tokens) const;
+  bool exceeds_total_capacity(
+      const std::vector<KVCacheReservation>& reservations) const;
+
   // Non-owning optional dependency, required for virtual-memory cache leaves.
   // The runtime retains it until this pool and its blocks have been destroyed.
   VmmKVPageAllocator* page_allocator_;
