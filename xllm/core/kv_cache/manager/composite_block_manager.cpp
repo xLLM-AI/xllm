@@ -279,16 +279,12 @@ CompositeBlockManager::PartitionMap build_composite_partitions(
   bool prefix_cache_on = options.enable_prefix_cache();
   const bool is_decode = options.instance_is_decode();
   // A window alone cannot restore a complete grouped prefix.
-  bool grouped_anchor_participates = false;
-  bool has_token_group = false;
-  for (const auto& partition : options.grouped_partitions()) {
-    if (!partition.participates_in_admission()) {
-      continue;
-    }
-    has_token_group = true;
-    grouped_anchor_participates |= partition.enable_prefix_cache();
-  }
-  if (prefix_cache_on && has_token_group && !grouped_anchor_participates) {
+  const auto& partitions = options.grouped_partitions();
+  if (prefix_cache_on && !partitions.empty() &&
+      std::ranges::none_of(partitions, [](const auto& partition) {
+        return partition.participates_in_admission() &&
+               partition.enable_prefix_cache();
+      })) {
     LOG(WARNING) << "grouped cache has no prefix-cache-capable group; "
                     "disabling prefix cache for this instance";
     prefix_cache_on = false;

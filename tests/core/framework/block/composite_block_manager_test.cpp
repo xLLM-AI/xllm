@@ -1452,6 +1452,30 @@ TEST(CompositeBlockManagerTest,
   manager.deallocate_for_sequence(&sequence);
 }
 
+TEST(CompositeBlockManagerTest, WindowOnlyDraftKeepsRequestLocalPages) {
+  auto opts = MakeCompositeOptions(128, kBaseBlockSize, 128, 4);
+  opts.grouped_partitions(
+          test::grouped_cache_partitions(kBaseBlockSize, 128, {}))
+      .enable_prefix_cache(true);
+  CompositeBlockManager manager(build_composite_partitions(opts), opts);
+
+  const std::vector<int32_t> prompt(257, 7);
+  Sequence first = MakeTestSequence(0, prompt);
+  ASSERT_TRUE(manager.allocate_sequence(&first, prompt.size()));
+  first.kv_state().set_kv_cache_tokens_num(prompt.size());
+  manager.publish_prefix(&first);
+
+  Sequence second = MakeTestSequence(1, prompt);
+  manager.allocate_shared_for_sequence(&second);
+  EXPECT_EQ(second.kv_cache_tokens_num(), 0u);
+  ASSERT_TRUE(manager.allocate_sequence(&second, prompt.size()));
+  const auto first_window = first.kv_state().blocks(BlockType::SWA);
+  const auto second_window = second.kv_state().blocks(BlockType::SWA);
+  ASSERT_EQ(first_window.size(), 3u);
+  ASSERT_EQ(second_window.size(), 3u);
+  EXPECT_NE(first_window[2].id(), second_window[2].id());
+}
+
 // DSV4 D-side (instance_is_decode=true) should skip the SWA leaf's prefix
 // cache entirely: no shared blocks on SWA even when the same prompt was
 // previously seeded. C4 / C128 continue to hit because the role predicate
