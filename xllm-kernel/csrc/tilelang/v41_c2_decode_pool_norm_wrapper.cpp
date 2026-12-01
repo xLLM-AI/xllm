@@ -14,23 +14,26 @@ limitations under the License.
 ==============================================================================*/
 
 #include <glog/logging.h>
+#include <torch/library.h>
+#include <torch/types.h>
 #include <torch_npu/csrc/core/npu/NPUStream.h>
 
 #include <cstdint>
 
 #include "core/kernels/npu/tilelang/dispatch_registry.h"
-#include "core/kernels/npu/tilelang/tilelang_ops_api.h"
 
-namespace xllm::kernel::npu::tilelang {
+namespace xllm_kernel {
 namespace {
+
+using xllm::kernel::npu::tilelang::find_kernel_entry;
+using xllm::kernel::npu::tilelang::function_type_t;
+using xllm::kernel::npu::tilelang::KernelEntry;
 
 constexpr int32_t kHeadDim = 512;
 constexpr int64_t kMaxGroups = 65536;
 constexpr int64_t kMaxStateRows = 1 << 21;
 
 #include XLLM_TL_V41_C2_DECODE_POOL_NORM_REGISTRY_INC
-
-}  // namespace
 
 torch::Tensor v41_c2_decode_pool_norm(const torch::Tensor& kv,
                                       const torch::Tensor& scores,
@@ -86,4 +89,16 @@ torch::Tensor v41_c2_decode_pool_norm(const torch::Tensor& kv,
   return output;
 }
 
-}  // namespace xllm::kernel::npu::tilelang
+TORCH_LIBRARY_FRAGMENT(xllm_kernel, m) {
+  m.def(
+      "v41_c2_decode_pool_norm(Tensor kv, Tensor scores, Tensor state_kv, "
+      "Tensor state_scores, Tensor previous_rows, Tensor weight, float eps) "
+      "-> Tensor");
+}
+
+TORCH_LIBRARY_IMPL(xllm_kernel, PrivateUse1, m) {
+  m.impl("v41_c2_decode_pool_norm", TORCH_FN(v41_c2_decode_pool_norm));
+}
+
+}  // namespace
+}  // namespace xllm_kernel

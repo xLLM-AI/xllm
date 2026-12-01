@@ -1,17 +1,45 @@
 # Copyright 2026 The xLLM Authors. Licensed under Apache-2.0.
 """Build Python kernels and the optional NPU device binding."""
 
+import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 from importlib.util import find_spec
 from pathlib import Path
 
 from setuptools import setup
+from setuptools.command.sdist import sdist
+
+package_root = Path(__file__).resolve().parent
+# A checkout shares the compiler with xLLM. The standalone sdist carries the
+# same build-time sources, including the type-safe native dispatch header.
+tool_root = package_root / "_build_tools"
+if not tool_root.is_dir():
+    tool_root = package_root.parent
+
+
+class KernelSourceDistribution(sdist):
+    def make_release_tree(self, base_dir, files):
+        super().make_release_tree(base_dir, files)
+        compiler = Path("xllm/compiler/tilelang")
+        inputs = [
+            Path("scripts/logger.py"),
+            Path("xllm/core/kernels/npu/tilelang/dispatch_registry.h"),
+            compiler / "targets/ascend/aot/utils.py",
+        ]
+        for directory in (compiler / "common", compiler / "targets/ascend"):
+            inputs.extend(path.relative_to(tool_root) for path in (tool_root / directory).glob("*.py"))
+        for source in inputs:
+            destination = Path(base_dir) / "_build_tools" / source
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(tool_root / source, destination)
+
 
 extensions = []
-commands = {}
+commands = {"sdist": KernelSourceDistribution}
 if (npu_spec := find_spec("torch_npu")) is not None:
     from torch.utils.cpp_extension import BuildExtension, CppExtension
 
@@ -19,6 +47,14 @@ if (npu_spec := find_spec("torch_npu")) is not None:
     ascend_root = Path(os.environ.get("NPU_HOME_PATH") or os.environ["ASCEND_HOME_PATH"])
     atb_root = Path(os.environ["ATB_HOME_PATH"])
     ascendc_vendor = Path("xllm_kernel/ascendc_opp/xllm_kernel")
+
+    def ascend_compute_unit() -> str:
+        if compute_unit := os.environ.get("ASCEND_COMPUTE_UNIT"):
+            return compute_unit
+        from torch_npu import _C
+
+        soc_version = _C._npu_get_soc_version()
+        return "ascend910b" if soc_version < 250 else "ascend950" if soc_version == 260 else "ascend910_93"
 
     class NpuBuildExtension(BuildExtension):
         def build_extensions(self) -> None:
@@ -40,6 +76,29 @@ if (npu_spec := find_spec("torch_npu")) is not None:
             )
             jobs = os.environ.get("MAX_JOBS") or os.environ.get("OPS_CPU_NUMBER") or "8"
             subprocess.run(["cmake", "--build", str(build), "--target", "install", "--parallel", jobs], check=True)
+            tilelang_build = Path(self.build_temp).resolve() / "tilelang"
+            device = {"ascend910b": "a2", "ascend910_93": "a3", "ascend950": "a5"}[ascend_compute_unit()]
+            # Keep TVM and the CANN compiler in different Python processes.
+            python_path = os.pathsep.join(
+                map(str, (tool_root / "xllm", tool_root, package_root / "python", package_root))
+            )
+            subprocess.run(
+                [sys.executable, str(package_root / "build_aot.py"), str(tilelang_build), device],
+                env={
+                    **os.environ,
+                    "PYTHONPATH": os.pathsep.join(filter(None, (python_path, os.environ.get("PYTHONPATH")))),
+                },
+                check=True,
+            )
+            for path in json.loads((tilelang_build / "manifests.json").read_text()):
+                manifest = json.loads(Path(path).read_text())
+                extension = self.extensions[0]
+                extension.define_macros.append(
+                    (f"XLLM_TL_{manifest['kernel_name'].upper()}_REGISTRY_INC", f'"{manifest["registry_inc"]}"')
+                )
+                objects = [variant["compiled_binary"] for variant in manifest["variants"]]
+                extension.extra_objects.extend(objects)
+                extension.depends.extend([manifest["registry_inc"], *objects])
             for extension in self.extensions:
                 extension.include_dirs.insert(0, str(prefix / "include"))
                 # Keep Torch headers from replacing glog's LOG/CHECK macros.
@@ -52,15 +111,6 @@ if (npu_spec := find_spec("torch_npu")) is not None:
         def run(self) -> None:
             super().run()
 
-            compute_unit = os.environ.get("ASCEND_COMPUTE_UNIT")
-            if not compute_unit:
-                from torch_npu import _C
-
-                soc_version = _C._npu_get_soc_version()
-                compute_unit = (
-                    "ascend910b" if soc_version < 250 else "ascend950" if soc_version == 260 else "ascend910_93"
-                )
-
             source = Path(__file__).resolve().parent / "csrc" / "ascendc"
             build = Path(self.build_temp).resolve() / "ascendc"
             subprocess.run(
@@ -72,7 +122,7 @@ if (npu_spec := find_spec("torch_npu")) is not None:
                     str(build),
                     "-DCMAKE_BUILD_TYPE=Release",
                     f"-DASCEND_CANN_PACKAGE_PATH={ascend_root}",
-                    f"-DASCEND_COMPUTE_UNIT={compute_unit}",
+                    f"-DASCEND_COMPUTE_UNIT={ascend_compute_unit()}",
                 ],
                 check=True,
             )
@@ -153,6 +203,7 @@ if (npu_spec := find_spec("torch_npu")) is not None:
         CppExtension(
             "xllm_kernel._atb",
             sources=[
+                *[str(path) for path in sorted(Path("csrc/tilelang").glob("*_wrapper.cpp"))],
                 "csrc/atb/matmul_ein_sum.cpp",
                 "csrc/atb/reshape_paged_cache.cpp",
                 "csrc/npu/collectives.cpp",
@@ -181,14 +232,26 @@ if (npu_spec := find_spec("torch_npu")) is not None:
                 "csrc/npu/sampling_bindings.cpp",
             ],
             include_dirs=[
-                str(Path(__file__).resolve().parent),
+                str(package_root),
+                str(tool_root / "xllm"),
                 str(npu_root / "include"),
                 str(npu_root / "include" / "third_party" / "op-plugin"),
                 str(ascend_root / "include"),
                 str(atb_root / "include"),
             ],
             library_dirs=[str(npu_root / "lib"), str(ascend_root / "lib64"), str(atb_root / "lib")],
-            libraries=["torch_npu", "atb", "hccl", "hcomm", "opapi", "dl"],
+            libraries=[
+                "torch_npu",
+                "atb",
+                "hccl",
+                "hcomm",
+                "opapi",
+                "dl",
+                "runtime",
+                "ascendcl",
+                "tiling_api",
+                "platform",
+            ],
             extra_compile_args=["-O2", "-fvisibility=hidden", "-fvisibility-inlines-hidden"],
         )
     )

@@ -15,22 +15,25 @@ limitations under the License.
 
 #include <acl/acl.h>
 #include <glog/logging.h>
+#include <torch/library.h>
+#include <torch/types.h>
 #include <torch_npu/csrc/core/npu/NPUStream.h>
 
 #include <cstdint>
 
 #include "core/kernels/npu/tilelang/dispatch_registry.h"
-#include "core/kernels/npu/tilelang/tilelang_ops_api.h"
 
-namespace xllm::kernel::npu::tilelang {
+namespace xllm_kernel {
 namespace {
+
+using xllm::kernel::npu::tilelang::find_kernel_entry;
+using xllm::kernel::npu::tilelang::function_type_t;
+using xllm::kernel::npu::tilelang::KernelEntry;
 
 constexpr int32_t kHeadDim = 128;
 constexpr int64_t kMaxRows = 4096;
 
 #include XLLM_TL_V41_INDEX_QUERY_QUANT_REGISTRY_INC
-
-}  // namespace
 
 std::tuple<torch::Tensor, torch::Tensor> v41_index_query_quant(
     const torch::Tensor& query) {
@@ -62,4 +65,13 @@ std::tuple<torch::Tensor, torch::Tensor> v41_index_query_quant(
   return {codes, scales};
 }
 
-}  // namespace xllm::kernel::npu::tilelang
+TORCH_LIBRARY_FRAGMENT(xllm_kernel, m) {
+  m.def("v41_index_query_quant(Tensor query) -> (Tensor, Tensor)");
+}
+
+TORCH_LIBRARY_IMPL(xllm_kernel, PrivateUse1, m) {
+  m.impl("v41_index_query_quant", TORCH_FN(v41_index_query_quant));
+}
+
+}  // namespace
+}  // namespace xllm_kernel

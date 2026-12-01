@@ -24,6 +24,7 @@ from itertools import accumulate
 from typing import TYPE_CHECKING, Any
 
 import torch
+from xllm_kernel.ops.attention import dsv41
 
 from scripts.logger import logger
 from xllm.python import kernels
@@ -696,13 +697,11 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         inverse: bool,
     ) -> torch.Tensor:
         if value.size(0) <= _PARTIAL_ROPE_MAX_TOKENS:
-            torch.ops.xllm_ops.v41_partial_rope_(value, cos, sin, offsets, inverse)
+            dsv41.v41_partial_rope_(value, cos, sin, offsets, inverse)
         else:
             for start in range(0, value.size(0), _PARTIAL_ROPE_MAX_TOKENS):
                 token_slice = slice(start, start + _PARTIAL_ROPE_MAX_TOKENS)
-                torch.ops.xllm_ops.v41_partial_rope_(
-                    value[token_slice], cos[token_slice], sin[token_slice], offsets, inverse
-                )
+                dsv41.v41_partial_rope_(value[token_slice], cos[token_slice], sin[token_slice], offsets, inverse)
         return value
 
     def _rope_arguments(
@@ -778,7 +777,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             ):
                 # Prepared single-token rows have distinct write slots. Publish
                 # them before attention reads the current and earlier query rows.
-                torch.ops.xllm_ops.v41_swa_rope_cache_(value, *arguments, slots.reshape(-1), cache.view(-1, 512))
+                dsv41.v41_swa_rope_cache_(value, *arguments, slots.reshape(-1), cache.view(-1, 512))
                 return value, True
 
         return self._rotate_in_place(value, *arguments, False), False
@@ -1421,7 +1420,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             and kv.size(0) <= 65536
             and kv_state.size(0) <= 1 << 21
         ):
-            output = torch.ops.xllm_ops.v41_c2_decode_pool_norm(
+            output = dsv41.v41_c2_decode_pool_norm(
                 kv, scores, kv_state, score_state, decode.previous_sources, layer.cmp_norm.weight, layer.cmp_norm.eps
             )
         else:
@@ -1453,7 +1452,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             and ctx.x.dtype == torch.bfloat16
             and members.size(0) <= 65536
         ):
-            return torch.ops.xllm_ops.v41_c2_pool_norm(members, scores, layer.cmp_norm.weight, layer.cmp_norm.eps)
+            return dsv41.v41_c2_pool_norm(members, scores, layer.cmp_norm.weight, layer.cmp_norm.eps)
         pooled = (members * scores.softmax(dim=1)).sum(dim=1)
         return layer.compress_rmsnorm(pooled.to(ctx.x.dtype))
 
@@ -1755,10 +1754,10 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             and query.size(2) == 128
         ):
             if query.size(0) <= 4096:
-                query_codes, query_scale = torch.ops.xllm_ops.v41_index_query_quant(query)
+                query_codes, query_scale = dsv41.v41_index_query_quant(query)
             else:
                 # The kernel addresses at most 4096 token rows per launch.
-                quantized = [torch.ops.xllm_ops.v41_index_query_quant(part) for part in query.split(4096)]
+                quantized = [dsv41.v41_index_query_quant(part) for part in query.split(4096)]
                 query_codes = torch.cat([codes for codes, _ in quantized])
                 query_scale = torch.cat([scales for _, scales in quantized])
         else:

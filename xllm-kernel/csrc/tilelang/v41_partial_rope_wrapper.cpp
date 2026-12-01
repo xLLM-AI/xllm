@@ -14,15 +14,20 @@ limitations under the License.
 ==============================================================================*/
 
 #include <glog/logging.h>
+#include <torch/library.h>
+#include <torch/types.h>
 #include <torch_npu/csrc/core/npu/NPUStream.h>
 
 #include <cstdint>
 
 #include "core/kernels/npu/tilelang/dispatch_registry.h"
-#include "core/kernels/npu/tilelang/tilelang_ops_api.h"
 
-namespace xllm::kernel::npu::tilelang {
+namespace xllm_kernel {
 namespace {
+
+using xllm::kernel::npu::tilelang::find_kernel_entry;
+using xllm::kernel::npu::tilelang::function_type_t;
+using xllm::kernel::npu::tilelang::KernelEntry;
 
 constexpr int64_t kRopeWidth = 64;
 constexpr int64_t kMaxTokens = 4096;
@@ -30,8 +35,6 @@ constexpr int64_t kMaxHeads = 128;
 constexpr int32_t kTileHeads = 8;
 
 #include XLLM_TL_V41_PARTIAL_ROPE_REGISTRY_INC
-
-}  // namespace
 
 void v41_partial_rope_(torch::Tensor& value,
                        const torch::Tensor& cos,
@@ -80,4 +83,15 @@ void v41_partial_rope_(torch::Tensor& value,
             stream);
 }
 
-}  // namespace xllm::kernel::npu::tilelang
+TORCH_LIBRARY_FRAGMENT(xllm_kernel, m) {
+  m.def(
+      "v41_partial_rope_(Tensor(a!) value, Tensor cos, Tensor signed_sin, "
+      "Tensor swap_offsets, bool inverse) -> ()");
+}
+
+TORCH_LIBRARY_IMPL(xllm_kernel, PrivateUse1, m) {
+  m.impl("v41_partial_rope_", TORCH_FN(v41_partial_rope_));
+}
+
+}  // namespace
+}  // namespace xllm_kernel

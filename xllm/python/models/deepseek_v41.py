@@ -25,7 +25,9 @@ from typing import TYPE_CHECKING, Any, Sequence
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from xllm_kernel.ops.attention import dsv41
 from xllm_kernel.ops.gemm import matmul_ein_sum
+from xllm_kernel.ops.hyper_connection import has_hc_pre_delayed, hc_pre_delayed
 
 from scripts.logger import logger
 from xllm.python import distributed as _distributed
@@ -329,9 +331,7 @@ def _hc_split_sinkhorn(
 class DeepseekV41HyperConnection(_DeepseekHyperConnection):
     def __init__(self, cfg: DeepseekV41Config, device: torch.device) -> None:
         super().__init__(cfg, device)
-        self._use_fused_pre = (
-            device.type in ("npu", "privateuseone") and self.hc_mult == 4 and torch.ops.xllm_ops.supports_fused_hc_pre()
-        )
+        self._use_fused_pre = device.type in ("npu", "privateuseone") and self.hc_mult == 4 and has_hc_pre_delayed()
 
     def hc_pre_delayed(
         self,
@@ -342,7 +342,7 @@ class DeepseekV41HyperConnection(_DeepseekHyperConnection):
         pre_mix: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         if self._use_fused_pre and x.dtype == torch.bfloat16 and x.numel():
-            return torch.ops.xllm_ops.hc_pre_delayed(
+            return hc_pre_delayed(
                 x, hc_fn, hc_scale, hc_base, pre_mix, self.hc_mult, self.sinkhorn_iters, self.norm_eps, self.hc_eps
             )
 
@@ -723,7 +723,7 @@ class DeepseekV41Attention(Attention):
         k = self.indexer.wk(latent)
         norm = self.indexer.k_norm
         if cos_sin is not None:
-            return torch.ops.xllm_ops.v41_index_key_transform(k, norm.weight, cos_sin, norm.eps)
+            return dsv41.v41_index_key_transform(k, norm.weight, cos_sin, norm.eps)
         return norm(k)
 
     def indexer_query(

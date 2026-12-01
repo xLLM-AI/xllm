@@ -73,6 +73,7 @@ _BUILTINS = (
     "xllm_kernel.ops.attention.mla",
     "xllm_kernel.ops.attention.dsa.indexer",
     "xllm_kernel.ops.attention.dsv4",
+    "xllm_kernel.ops.attention.dsv41",
     "xllm_kernel.ops.attention.dsa",
     "xllm_kernel.ops.positional_encoding",
 )

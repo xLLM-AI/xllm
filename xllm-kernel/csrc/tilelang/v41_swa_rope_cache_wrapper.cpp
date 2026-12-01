@@ -14,15 +14,20 @@ limitations under the License.
 ==============================================================================*/
 
 #include <glog/logging.h>
+#include <torch/library.h>
+#include <torch/types.h>
 #include <torch_npu/csrc/core/npu/NPUStream.h>
 
 #include <cstdint>
 
 #include "core/kernels/npu/tilelang/dispatch_registry.h"
-#include "core/kernels/npu/tilelang/tilelang_ops_api.h"
 
-namespace xllm::kernel::npu::tilelang {
+namespace xllm_kernel {
 namespace {
+
+using xllm::kernel::npu::tilelang::find_kernel_entry;
+using xllm::kernel::npu::tilelang::function_type_t;
+using xllm::kernel::npu::tilelang::KernelEntry;
 
 constexpr int32_t kHeadDim = 512;
 constexpr int64_t kRopeWidth = 64;
@@ -30,8 +35,6 @@ constexpr int64_t kMaxTokens = 4096;
 constexpr int64_t kMaxCacheRows = 1 << 21;
 
 #include XLLM_TL_V41_SWA_ROPE_CACHE_REGISTRY_INC
-
-}  // namespace
 
 void v41_swa_rope_cache_(torch::Tensor& value,
                          const torch::Tensor& cos,
@@ -85,4 +88,15 @@ void v41_swa_rope_cache_(torch::Tensor& value,
             stream);
 }
 
-}  // namespace xllm::kernel::npu::tilelang
+TORCH_LIBRARY_FRAGMENT(xllm_kernel, m) {
+  m.def(
+      "v41_swa_rope_cache_(Tensor(a!) value, Tensor cos, Tensor signed_sin, "
+      "Tensor swap_offsets, Tensor slots, Tensor(b!) cache) -> ()");
+}
+
+TORCH_LIBRARY_IMPL(xllm_kernel, PrivateUse1, m) {
+  m.impl("v41_swa_rope_cache_", TORCH_FN(v41_swa_rope_cache_));
+}
+
+}  // namespace
+}  // namespace xllm_kernel

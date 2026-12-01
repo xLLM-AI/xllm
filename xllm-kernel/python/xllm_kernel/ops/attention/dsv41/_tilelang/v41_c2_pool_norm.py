@@ -18,7 +18,7 @@ from typing import Any
 
 import tilelang.language as T
 
-from xllm.python.kernels_npu.tilelang.utils import DEFAULT_ASCEND_PASS_CONFIGS
+from xllm_kernel._tilelang_config import DEFAULT_ASCEND_PASS_CONFIGS
 
 C2_HEAD_DIM = 512
 C2_MAX_GROUPS = 65536

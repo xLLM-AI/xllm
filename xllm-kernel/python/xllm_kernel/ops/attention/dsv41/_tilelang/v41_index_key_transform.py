@@ -16,7 +16,7 @@
 
 import tilelang.language as T
 
-from xllm.python.kernels_npu.tilelang.utils import DEFAULT_ASCEND_PASS_CONFIGS
+from xllm_kernel._tilelang_config import DEFAULT_ASCEND_PASS_CONFIGS
 
 INDEX_KEY_DIM = 128
 INDEX_ROPE_DIM = 64

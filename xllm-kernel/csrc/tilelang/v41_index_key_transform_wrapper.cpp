@@ -15,23 +15,26 @@ limitations under the License.
 
 #include <acl/acl.h>
 #include <glog/logging.h>
+#include <torch/library.h>
+#include <torch/types.h>
 #include <torch_npu/csrc/core/npu/NPUStream.h>
 
 #include <cstdint>
 
 #include "core/kernels/npu/tilelang/dispatch_registry.h"
-#include "core/kernels/npu/tilelang/tilelang_ops_api.h"
 
-namespace xllm::kernel::npu::tilelang {
+namespace xllm_kernel {
 namespace {
+
+using xllm::kernel::npu::tilelang::find_kernel_entry;
+using xllm::kernel::npu::tilelang::function_type_t;
+using xllm::kernel::npu::tilelang::KernelEntry;
 
 constexpr int64_t kIndexHeadDim = 128;
 constexpr int64_t kRopeDim = 64;
 constexpr int64_t kMaxRows = 65536;
 
 #include XLLM_TL_V41_INDEX_KEY_TRANSFORM_REGISTRY_INC
-
-}  // namespace
 
 torch::Tensor v41_index_key_transform(const torch::Tensor& key,
                                       const torch::Tensor& weight,
@@ -72,4 +75,15 @@ torch::Tensor v41_index_key_transform(const torch::Tensor& key,
   return output;
 }
 
-}  // namespace xllm::kernel::npu::tilelang
+TORCH_LIBRARY_FRAGMENT(xllm_kernel, m) {
+  m.def(
+      "v41_index_key_transform(Tensor key, Tensor weight, Tensor cos_sin, "
+      "float eps) -> Tensor");
+}
+
+TORCH_LIBRARY_IMPL(xllm_kernel, PrivateUse1, m) {
+  m.impl("v41_index_key_transform", TORCH_FN(v41_index_key_transform));
+}
+
+}  // namespace
+}  // namespace xllm_kernel

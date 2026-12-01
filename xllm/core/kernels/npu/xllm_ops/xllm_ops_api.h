@@ -281,19 +281,6 @@ torch::Tensor sparse_flash_mla(
     const std::optional<torch::Tensor>& ori_sparse_indices = std::nullopt,
     const std::optional<torch::Tensor>& ori_topk_length = std::nullopt);
 
-bool supports_fused_hc_pre();
-
-std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
-hc_pre_delayed(const torch::Tensor& x,
-               const torch::Tensor& hc_fn,
-               const torch::Tensor& hc_scale,
-               const torch::Tensor& hc_base,
-               const torch::Tensor& pre_mix,
-               int64_t hc_mult,
-               int64_t hc_sinkhorn_iters,
-               double norm_eps,
-               double hc_eps);
-
 std::tuple<at::Tensor, at::Tensor, at::Tensor> hc_pre(
     const at::Tensor& x,
     const at::Tensor& hc_fn,

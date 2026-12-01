@@ -724,29 +724,6 @@ TORCH_LIBRARY(xllm_ops, m) {
       "Tensor? ori_sparse_indices=None, Tensor? ori_topk_length=None) -> "
       "Tensor");
   m.def(
-      "v41_partial_rope_(Tensor(a!) value, Tensor cos, Tensor signed_sin, "
-      "Tensor swap_offsets, bool inverse) -> ()");
-  m.def(
-      "v41_swa_rope_cache_(Tensor(a!) value, Tensor cos, Tensor signed_sin, "
-      "Tensor swap_offsets, Tensor slots, Tensor(b!) cache) -> ()");
-  m.def(
-      "v41_index_key_transform(Tensor key, Tensor weight, Tensor cos_sin, "
-      "float eps) -> Tensor");
-  m.def("v41_index_query_quant(Tensor query) -> (Tensor, Tensor)");
-  m.def(
-      "v41_c2_decode_pool_norm(Tensor kv, Tensor scores, Tensor state_kv, "
-      "Tensor state_scores, Tensor previous_rows, Tensor weight, float eps) "
-      "-> Tensor");
-  m.def(
-      "v41_c2_pool_norm(Tensor kv, Tensor scores, Tensor weight, float eps) "
-      "-> Tensor");
-  m.def("supports_fused_hc_pre() -> bool",
-        TORCH_FN(xllm::kernel::npu::supports_fused_hc_pre));
-  m.def(
-      "hc_pre_delayed(Tensor x, Tensor hc_fn, Tensor hc_scale, Tensor hc_base, "
-      "Tensor pre_mix, int hc_mult, int hc_sinkhorn_iters, float norm_eps, "
-      "float hc_eps) -> (Tensor, Tensor, Tensor, Tensor)");
-  m.def(
       "dispatch_ffn_combine(Tensor x, Tensor weight1, Tensor weight2, "
       "Tensor expert_ids, Tensor scale1, Tensor scale2, Tensor probs, "
       "Tensor x_active_mask, str group, int max_output_size, float "
@@ -1045,19 +1022,6 @@ TORCH_LIBRARY_IMPL(xllm_ops, PrivateUse1, m) {
   m.impl("sparse_flash_mla_metadata",
          TORCH_FN(xllm::kernel::npu::sparse_flash_mla_metadata));
   m.impl("sparse_flash_mla", TORCH_FN(xllm::kernel::npu::sparse_flash_mla));
-  m.impl("v41_partial_rope_",
-         TORCH_FN(xllm::kernel::npu::tilelang::v41_partial_rope_));
-  m.impl("v41_swa_rope_cache_",
-         TORCH_FN(xllm::kernel::npu::tilelang::v41_swa_rope_cache_));
-  m.impl("v41_index_key_transform",
-         TORCH_FN(xllm::kernel::npu::tilelang::v41_index_key_transform));
-  m.impl("v41_index_query_quant",
-         TORCH_FN(xllm::kernel::npu::tilelang::v41_index_query_quant));
-  m.impl("v41_c2_decode_pool_norm",
-         TORCH_FN(xllm::kernel::npu::tilelang::v41_c2_decode_pool_norm));
-  m.impl("v41_c2_pool_norm",
-         TORCH_FN(xllm::kernel::npu::tilelang::v41_c2_pool_norm));
-  m.impl("hc_pre_delayed", TORCH_FN(xllm::kernel::npu::hc_pre_delayed));
   m.impl("dispatch_ffn_combine", TORCH_FN(xllm::dispatch_ffn_combine_npu));
   m.impl(
       "shared_linear_state_indices_out",

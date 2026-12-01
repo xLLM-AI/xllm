@@ -40,16 +40,16 @@ def _iter_kernel_module_names() -> list[str]:
 
 
 def _resolve_registered_kernel_class(
-    module_name: str,
-) -> tuple[ModuleType, type[TilelangKernel] | None]:
-    module = _load_kernel_module(module_name)
+    module: ModuleType,
+) -> type[TilelangKernel] | None:
+    module_name = module.__name__
     kernel_classes = [
         obj
         for obj in vars(module).values()
         if isinstance(obj, type) and obj.__module__ == module.__name__ and is_registered_kernel_class(obj)
     ]
     if not kernel_classes:
-        return module, None
+        return None
     if len(kernel_classes) > 1:
         kernel_names = ", ".join(sorted(cls.__name__ for cls in kernel_classes))
         raise TypeError(
@@ -60,13 +60,12 @@ def _resolve_registered_kernel_class(
     kernel_cls = kernel_classes[0]
     if not issubclass(kernel_cls, TilelangKernel):
         raise TypeError(f"registered kernel class '{kernel_cls.__name__}' must inherit TilelangKernel")
-    return module, kernel_cls
+    return kernel_cls
 
 
-def _load_registered_kernel_family(
-    module_name: str,
-) -> RegisteredKernelFamily | None:
-    module, kernel_cls = _resolve_registered_kernel_class(module_name)
+def kernel_family_from_module(module: ModuleType) -> RegisteredKernelFamily | None:
+    module_name = module.__name__.rsplit(".", 1)[-1]
+    kernel_cls = _resolve_registered_kernel_class(module)
     if kernel_cls is None:
         return None
 
@@ -168,7 +167,7 @@ def _load_registered_kernel_family(
 def registered_families() -> dict[str, RegisteredKernelFamily]:
     families: dict[str, RegisteredKernelFamily] = {}
     for module_name in _iter_kernel_module_names():
-        family = _load_registered_kernel_family(module_name)
+        family = kernel_family_from_module(_load_kernel_module(module_name))
         if family is None:
             continue
         if family.kernel_name in families:

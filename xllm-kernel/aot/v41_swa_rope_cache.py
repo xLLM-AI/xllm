@@ -13,10 +13,9 @@
 # limitations under the License.
 
 import tilelang
-
-from xllm.python.kernels_npu.tilelang import utils, v41_partial_rope
-
-from ....common.spec import DispatchField, TilelangKernel, register_kernel
+from compiler.tilelang.common.spec import DispatchField, TilelangKernel, register_kernel
+from xllm_kernel import _tilelang_config as utils
+from xllm_kernel.ops.attention.dsv41._tilelang import v41_partial_rope
 
 DEPENDENCY_MODULES = (v41_partial_rope, utils)
 

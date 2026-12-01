@@ -37,7 +37,13 @@ python -m pip install --no-build-isolation --no-deps -e ./xllm-kernel
 
 For NPU builds and execution, activate the matching Torch/torch_npu, CANN and ATB
 environment first. Disabling build isolation lets the native extension use those
-installed headers and libraries.
+installed headers and libraries. NPU source builds also use the matching
+TileLang-Ascend compiler and CANN `bisheng` to compile the DeepSeek V4.1
+kernels ahead of time. The build locates an installed TileLang-Ascend package
+automatically. For a source installation, set `TL_ROOT` to the TileLang-Ascend
+root containing `3rdparty/` and activate its build environment. A built NPU
+wheel includes the compiled V4.1 variants in `xllm_kernel/_atb.so` and loads
+them directly for eager execution and ACL Graph replay.
 
 ### Use xllm-kernel with the xLLM wheel
 

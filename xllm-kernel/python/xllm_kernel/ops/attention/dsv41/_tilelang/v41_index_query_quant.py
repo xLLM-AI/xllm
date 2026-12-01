@@ -18,7 +18,7 @@ from typing import Any
 
 import tilelang.language as T
 
-from xllm.python.kernels_npu.tilelang.utils import DEFAULT_ASCEND_PASS_CONFIGS
+from xllm_kernel._tilelang_config import DEFAULT_ASCEND_PASS_CONFIGS
 
 INDEX_QUERY_DIM = 128
 MAX_QUERY_HEADS = 4096 * 64

@@ -60,10 +60,12 @@ def initialize_runtime(model_type: str = "") -> None:
     elif current_platform.is_npu():
         xllm_kernel = _load_kernel_package()
 
+        from xllm_kernel.ops.attention.dsv41 import OPERATIONS as V41_ATTENTION_OPERATIONS
         from xllm_kernel.ops.attention.gdn.mega import has_mega_gdn_mtp_decode_varlen
         from xllm_kernel.ops.attention.mla import has_mla_preprocess_v2
         from xllm_kernel.ops.collectives import HCCL_OPERATIONS, has_matmul_reduce_scatter
         from xllm_kernel.ops.gemm import has_grouped_matmul_out
+        from xllm_kernel.ops.hyper_connection import has_hc_pre_delayed
         from xllm_kernel.ops.moe import (
             FUSED_MOE_GMM1_OPERATIONS,
             MOE_DISTRIBUTE_OPERATIONS,
@@ -74,6 +76,8 @@ def initialize_runtime(model_type: str = "") -> None:
 
         from scripts.logger import logger
 
+        v41 = model_type in ("deepseek_v41", "deepseek_v41_dspark")
+        prepare_v41 = v41 or not model_type
         prepared = xllm_kernel.initialize(
             device="npu",
             operations=(
@@ -86,6 +90,8 @@ def initialize_runtime(model_type: str = "") -> None:
                 "rms_norm_dynamic_quant",
                 "hc_pre",
                 "hc_post",
+                *(("hc_pre_delayed",) if prepare_v41 and has_hc_pre_delayed() else ()),
+                *(op.contract.operation for op in V41_ATTENTION_OPERATIONS if prepare_v41),
                 "l2_norm",
                 "matmul_ein_sum",
                 "matmul_ein_sum_out",
@@ -152,7 +158,7 @@ def initialize_runtime(model_type: str = "") -> None:
                     )
                     # V4.1 uses ahead-of-time kernels. Importing the JIT loads a TVM
                     # that conflicts with the CANN compiler during W8A8 weight packing.
-                    if model_type not in ("deepseek_v41", "deepseek_v41_dspark") and find_spec("tilelang") is not None
+                    if not v41 and find_spec("tilelang") is not None
                     else ()
                 ),
                 "fused_attention",

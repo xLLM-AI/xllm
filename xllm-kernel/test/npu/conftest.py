@@ -9,10 +9,12 @@ import pytest
 torch_npu = pytest.importorskip("torch_npu", reason="NPU integration tests require torch_npu")
 
 from xllm_kernel import initialize
+from xllm_kernel.ops.attention.dsv41 import OPERATIONS as V41_ATTENTION_OPERATIONS
 from xllm_kernel.ops.attention.gdn.mega import has_mega_gdn_mtp_decode_varlen
 from xllm_kernel.ops.attention.mla import has_mla_preprocess_v2
 from xllm_kernel.ops.collectives import HCCL_OPERATIONS, has_matmul_reduce_scatter
 from xllm_kernel.ops.gemm import has_grouped_matmul_out
+from xllm_kernel.ops.hyper_connection import has_hc_pre_delayed
 from xllm_kernel.ops.moe import FUSED_MOE_GMM1_OPERATIONS, has_fused_moe_gmm1
 
 
@@ -43,6 +45,8 @@ def _prepare_kernels() -> None:
             "rms_norm_dynamic_quant",
             "hc_pre",
             "hc_post",
+            *(("hc_pre_delayed",) if has_hc_pre_delayed() else ()),
+            *(op.contract.operation for op in V41_ATTENTION_OPERATIONS),
             "fused_recurrent_gated_delta_rule",
             "fused_sigmoid_gating_delta_rule_update",
             "fused_qkvzba_split_reshape_cat",
