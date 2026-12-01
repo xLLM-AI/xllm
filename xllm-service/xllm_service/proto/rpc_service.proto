@@ -58,7 +58,7 @@ message InstanceMetaInfo {
   string incarnation_id = 11;
   uint64 register_ts_ms = 12;
   int32 kv_split_size = 13;
-  optional string backend_type = 14;
+  reserved 14;
 }
 
 message KvCacheEvent {

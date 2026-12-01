@@ -472,28 +472,14 @@ bool InstanceMgr::record_instance_heartbeat(const std::string& instance_name,
 
 bool InstanceMgr::init_brpc_channel(
     const std::string& instance_name,
-    const InstanceMetaInfo& info,
     std::shared_ptr<brpc::Channel>* out_channel) {
   auto channel = std::make_shared<brpc::Channel>();
   brpc::ChannelOptions options;
-  if (info.backend_type == "vllm") {
-    // Pass the bare host:port to Init: brpc treats any "scheme://" prefix as a
-    // naming service, and "http" is not one, so a "http://" target fails with
-    // "Unknown naming service". options.protocol selects HTTP instead.
-    options.protocol = "http";
-    options.timeout_ms = options_.vllm_http_timeout_ms();
-    options.max_retry = 0;
-    options.connect_timeout_ms = options_.connect_timeout_ms();
-  } else {
-    options.timeout_ms = options_.timeout_ms();
-    options.max_retry = 3;
-    options.connect_timeout_ms = options_.connect_timeout_ms();
-  }
-  std::string load_balancer = "";
-  if (channel->Init(instance_name.c_str(), load_balancer.c_str(), &options) !=
-      0) {
-    LOG(ERROR) << "Fail to initialize channel for " << instance_name
-               << " (backend=" << info.backend_type << ")";
+  options.timeout_ms = options_.timeout_ms();
+  options.max_retry = 3;
+  options.connect_timeout_ms = options_.connect_timeout_ms();
+  if (channel->Init(instance_name.c_str(), "", &options) != 0) {
+    LOG(ERROR) << "Fail to initialize channel for " << instance_name;
     return false;
   }
   *out_channel = std::move(channel);
@@ -1121,7 +1107,7 @@ bool InstanceMgr::register_instance(const std::string& name,
   }
 
   std::shared_ptr<brpc::Channel> channel;
-  if (!init_brpc_channel(name, info, &channel)) {
+  if (!init_brpc_channel(name, &channel)) {
     LOG(ERROR) << "create channel fail: " << name;
     return false;
   }
@@ -1247,7 +1233,7 @@ bool InstanceMgr::gather_link_operations(
     const InstanceMetaInfo& info,
     std::vector<std::pair<std::string, InstanceMetaInfo>>* out_ops) {
   out_ops->clear();
-  if (info.backend_type == "vllm" || info.type == InstanceType::DEFAULT) {
+  if (info.type == InstanceType::DEFAULT) {
     return true;
   }
   if (info.type != InstanceType::PREFILL && info.type != InstanceType::DECODE &&
@@ -1259,7 +1245,7 @@ bool InstanceMgr::gather_link_operations(
   // Decode negotiates the transfer with Prefill. Two MIX workers may exchange
   // roles after registration, so negotiate both directions for that pair.
   for (const auto& [name, peer] : instances_) {
-    if (name == info.name || peer.backend_type == "vllm") {
+    if (name == info.name) {
       continue;
     }
     if ((info.type == InstanceType::DECODE || info.type == InstanceType::MIX) &&

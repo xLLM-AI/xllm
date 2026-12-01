@@ -18,13 +18,11 @@ limitations under the License.
 #include <absl/time/clock.h>
 #include <absl/time/time.h>
 #include <brpc/controller.h>
-#include <brpc/progressive_reader.h>
 #include <glog/logging.h>
 #include <google/protobuf/util/json_util.h>
 #include <json2pb/json_to_pb.h>
 #include <json2pb/pb_to_json.h>
 
-#include <functional>
 #include <limits>
 #include <nlohmann/json.hpp>
 
@@ -163,18 +161,6 @@ void XllmHttpServiceImpl::Hello(::google::protobuf::RpcController* controller,
 }
 
 namespace {
-template <typename T>
-void handle_non_stream_response(brpc::Controller* cntl,
-                                std::shared_ptr<T> call_data) {
-  std::unique_ptr<brpc::Controller> cntl_guard(cntl);
-  if (cntl->Failed()) {
-    call_data->finish_with_error(cntl->ErrorText());
-    LOG(ERROR) << "Fail to send stream generation, " << cntl->ErrorText();
-    return;
-  }
-  call_data->write_and_finish(cntl->response_attachment().to_string());
-}
-
 void handle_first_send_request(brpc::Controller* cntl,
                                Scheduler* scheduler,
                                std::string service_request_id) {
@@ -225,110 +211,6 @@ void handle_chat_admission_reply(brpc::Controller* cntl,
             .second);
   }
 }
-
-template <typename T>
-class CustomProgressiveReader : public brpc::ProgressiveReader {
- public:
-  explicit CustomProgressiveReader(brpc::Controller* redirect_cntl,
-                                   std::shared_ptr<T> call_data)
-      : redirect_cntl_(redirect_cntl), call_data_(call_data) {}
-
-  virtual ~CustomProgressiveReader() { delete redirect_cntl_; }
-
-  // Called when one part was read.
-  // Error returned is treated as *permanent* and the socket where the
-  // data was read will be closed.
-  // A temporary error may be handled by blocking this function, which
-  // may block the HTTP parsing on the socket.
-  virtual butil::Status OnReadOnePart(const void* data, size_t length) {
-    call_data_->write(std::string(static_cast<const char*>(data), length));
-    return butil::Status::OK();
-  }
-
-  // Called when there's nothing to read anymore. The `status' is a hint for
-  // why this method is called.
-  // - status.ok(): the message is complete and successfully consumed.
-  // - otherwise: socket was broken or OnReadOnePart() failed.
-  // This method will be called once and only once. No other methods will
-  // be called after. User can release the memory of this object inside.
-  virtual void OnEndOfMessage(const butil::Status& status) { delete this; }
-
- private:
-  brpc::Controller* redirect_cntl_ = nullptr;
-  std::shared_ptr<T> call_data_;
-};
-
-// Done callback for a streaming vLLM forward: once the response header has
-// arrived, attach a progressive reader that relays the SSE body straight to
-// the client. The reader takes ownership of redirect_cntl. `channel` is held
-// only to keep the shared_ptr alive until the asynchronous call completes.
-template <typename T>
-void handle_vllm_stream_done(brpc::Controller* redirect_cntl,
-                             std::shared_ptr<T> call_data,
-                             std::shared_ptr<brpc::Channel> channel) {
-  if (redirect_cntl->Failed()) {
-    LOG(ERROR) << "Fail to forward to vLLM (stream): "
-               << redirect_cntl->ErrorText();
-    call_data->finish_with_error(redirect_cntl->ErrorText());
-    delete redirect_cntl;
-    return;
-  }
-  redirect_cntl->ReadProgressiveAttachmentBy(
-      new CustomProgressiveReader<T>(redirect_cntl, call_data));
-}
-
-// Done callback for a non-streaming vLLM forward. Delegates to the shared
-// non-stream handler; `channel` is held only to keep the shared_ptr alive
-// until the asynchronous call completes.
-template <typename T>
-void handle_vllm_non_stream_done(brpc::Controller* redirect_cntl,
-                                 std::shared_ptr<T> call_data,
-                                 std::shared_ptr<brpc::Channel> channel) {
-  handle_non_stream_response(redirect_cntl, call_data);
-}
-
-// Forward an OpenAI HTTP request to a vLLM backend, transparently relaying the
-// raw client body (no proto re-serialization). Reuses
-// handle_non_stream_response (non-stream) and CustomProgressiveReader (stream);
-// the vLLM SSE format passes through unchanged.
-template <typename T>
-void handle_vllm(std::shared_ptr<T> call_data,
-                 Scheduler* scheduler,
-                 const std::string& target_name,
-                 const std::string& path,
-                 bool is_post,
-                 const std::string& body,
-                 bool stream) {
-  auto channel = scheduler->get_channel(target_name);
-  if (channel == nullptr) {
-    LOG(ERROR) << "No channel for vLLM instance: " << target_name;
-    call_data->finish_with_error("vLLM backend instance is not available.");
-    return;
-  }
-
-  brpc::Controller* redirect_cntl = new brpc::Controller();
-  redirect_cntl->http_request().uri() = "http://" + target_name + path;
-  redirect_cntl->http_request().set_method(is_post ? brpc::HTTP_METHOD_POST
-                                                   : brpc::HTTP_METHOD_GET);
-  if (is_post) {
-    redirect_cntl->http_request().SetHeader("Content-Type", "application/json");
-    redirect_cntl->request_attachment().append(body);
-  }
-
-  if (stream) {
-    redirect_cntl->response_will_be_read_progressively();
-    google::protobuf::Closure* done = brpc::NewCallback(
-        &handle_vllm_stream_done<T>, redirect_cntl, call_data, channel);
-    channel->CallMethod(nullptr, redirect_cntl, nullptr, nullptr, done);
-  } else {
-    google::protobuf::Closure* done = brpc::NewCallback(
-        &handle_vllm_non_stream_done<T>, redirect_cntl, call_data, channel);
-    channel->CallMethod(nullptr, redirect_cntl, nullptr, nullptr, done);
-  }
-}
-}  // namespace
-
-namespace {
 
 constexpr char kInferContentLength[] = "Infer-Content-Length";
 constexpr char kContentLength[] = "Content-Length";
@@ -495,19 +377,6 @@ void XllmHttpServiceImpl::get_serving_models(
     return;
   }
 
-  // vLLM backend: relay GET /v1/models straight through.
-  if (scheduler_->get_instance_info(service_request->routing.prefill_name)
-          .backend_type == "vllm") {
-    handle_vllm(call_data,
-                scheduler_,
-                service_request->routing.prefill_name,
-                "/v1/models",
-                /*is_post=*/false,
-                /*body=*/"",
-                /*stream=*/false);
-    return;
-  }
-
   brpc::Channel* channel_ptr =
       scheduler_->get_channel(service_request->routing.prefill_name).get();
 
@@ -542,9 +411,9 @@ void XllmHttpServiceImpl::Completions(
       google::protobuf::Arena::CreateMessage<::xllm::proto::CompletionResponse>(
           arena);
 
-  std::string attachment = std::move(cntl->request_attachment().to_string());
   std::string error;
-  auto st = json2pb::JsonToProtoMessage(attachment, req_pb, &error);
+  auto st = json2pb::JsonToProtoMessage(
+      cntl->request_attachment().to_string(), req_pb, &error);
   if (!st) {
     cntl->SetFailed(error);
     LOG(ERROR) << "parse json to proto failed: " << error;
@@ -564,21 +433,6 @@ void XllmHttpServiceImpl::Completions(
   } else {
     cntl->SetFailed("Prompt is empty!");
     LOG(ERROR) << "Prompt is empty!";
-    return;
-  }
-
-  // vLLM backend: relay the raw client JSON over HTTP, skip xllm-only fields.
-  if (scheduler_->get_instance_info(service_request->routing.prefill_name)
-          .backend_type == "vllm") {
-    auto call_data = std::make_shared<CompletionCallData>(
-        cntl, service_request->stream, done_guard.release(), req_pb, resp_pb);
-    handle_vllm(call_data,
-                scheduler_,
-                service_request->routing.prefill_name,
-                "/v1/completions",
-                /*is_post=*/true,
-                attachment,
-                service_request->stream);
     return;
   }
 
@@ -688,25 +542,6 @@ void XllmHttpServiceImpl::ChatCompletions(
                             /*prefill_tokenizes=*/image_chat)) {
     cntl->SetFailed("Schedule request failed!");
     LOG(ERROR) << "Schedule request failed!";
-    return;
-  }
-
-  // vLLM backend: relay the raw client JSON over HTTP, skip xllm-only fields.
-  if (scheduler_->get_instance_info(service_request->routing.prefill_name)
-          .backend_type == "vllm") {
-    const std::string original_body = cntl->request_attachment().to_string();
-    auto call_data = std::make_shared<ChatCallData>(cntl,
-                                                    service_request->stream,
-                                                    done_guard.release(),
-                                                    std::move(req_pb),
-                                                    std::move(resp_pb));
-    handle_vllm(call_data,
-                scheduler_,
-                service_request->routing.prefill_name,
-                "/v1/chat/completions",
-                /*is_post=*/true,
-                original_body,
-                service_request->stream);
     return;
   }
 

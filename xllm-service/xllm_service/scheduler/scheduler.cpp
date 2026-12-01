@@ -50,33 +50,26 @@ Scheduler::Scheduler(const Options& options) : options_(options) {
         << error;
     kv_directory_ = std::make_unique<KVDirectory>(std::move(config));
   }
-  std::optional<std::string> model_type;
+  CHECK_GT(options_.num_threads(), 0);
+  tokenizer_pool_ = std::make_unique<TokenizerPool>(
+      TokenizerFactory::create_tokenizer(options_.tokenizer_path(),
+                                         &tokenizer_args_),
+      static_cast<size_t>(options_.num_threads()));
 
-  // vLLM-backend clusters forward the raw client JSON to vLLM, which does its
-  // own tokenization / chat templating. Skip building the local tokenizer and
-  // chat template so the master does not require a tokenizer.model / template.
-  if (options_.default_backend_type() != "vllm") {
-    CHECK_GT(options_.num_threads(), 0);
-    tokenizer_pool_ = std::make_unique<TokenizerPool>(
-        TokenizerFactory::create_tokenizer(options_.tokenizer_path(),
-                                           &tokenizer_args_),
-        static_cast<size_t>(options_.num_threads()));
-
-    // Select the chat template by config.json model_type (jinja by default).
-    model_type = load_model_type(options_.tokenizer_path());
-    switch (select_chat_template_kind(model_type)) {
-      case ChatTemplateKind::kDeepseekV4Cpp:
-        chat_template_ =
-            std::make_unique<DeepseekV4CppChatTemplate>(tokenizer_args_);
-        LOG(INFO) << "Selected DeepseekV4CppChatTemplate (model_type="
-                  << model_type.value_or("") << ").";
-        break;
-      case ChatTemplateKind::kJinja:
-        chat_template_ = std::make_unique<JinjaChatTemplate>(tokenizer_args_);
-        LOG(INFO) << "Selected JinjaChatTemplate (model_type="
-                  << model_type.value_or("") << ").";
-        break;
-    }
+  // Select the chat template by config.json model_type (jinja by default).
+  const auto model_type = load_model_type(options_.tokenizer_path());
+  switch (select_chat_template_kind(model_type)) {
+    case ChatTemplateKind::kDeepseekV4Cpp:
+      chat_template_ =
+          std::make_unique<DeepseekV4CppChatTemplate>(tokenizer_args_);
+      LOG(INFO) << "Selected DeepseekV4CppChatTemplate (model_type="
+                << model_type.value_or("") << ").";
+      break;
+    case ChatTemplateKind::kJinja:
+      chat_template_ = std::make_unique<JinjaChatTemplate>(tokenizer_args_);
+      LOG(INFO) << "Selected JinjaChatTemplate (model_type="
+                << model_type.value_or("") << ").";
+      break;
   }
 
   const std::string etcd_username =
@@ -164,8 +157,7 @@ void Scheduler::start_kv_event_discovery() {
     std::vector<KVEventInstance> result;
     result.reserve(snapshot.size());
     for (const auto& instance : snapshot) {
-      if (instance.backend_type != "xllm" ||
-          instance.runtime_state == InstanceRuntimeState::SUSPECT ||
+      if (instance.runtime_state == InstanceRuntimeState::SUSPECT ||
           instance.type == InstanceType::DECODE ||
           (instance.type == InstanceType::MIX &&
            instance.current_type != InstanceType::PREFILL)) {
@@ -182,14 +174,8 @@ void Scheduler::start_kv_event_discovery() {
 
 bool Scheduler::schedule(std::shared_ptr<Request> request,
                          bool prefill_tokenizes) {
-  // For vLLM backend clusters we forward the client's raw OpenAI JSON straight
-  // through to vLLM, which applies its own chat template and tokenization. So
-  // skip the local chat-template + tokenize steps entirely (leaving token_ids
-  // empty) and only run instance selection. See default_backend_type option.
-  const bool is_vllm = (options_.default_backend_type() == "vllm");
-
   // apply chat template
-  if (!is_vllm && request->messages.size() > 0) {
+  if (!request->messages.empty()) {
     if (chat_template_ == nullptr) {
       LOG(ERROR) << "Chat template has not configured.";
       return false;
@@ -208,7 +194,7 @@ bool Scheduler::schedule(std::shared_ptr<Request> request,
   }
 
   // encode prompt
-  if (!is_vllm && request->prompt.size() != 0) {
+  if (!request->prompt.empty()) {
     if (chat_template_ == nullptr) {
       LOG(ERROR) << "Chat template has not configured.";
       return false;
@@ -234,9 +220,8 @@ bool Scheduler::schedule(std::shared_ptr<Request> request,
   DLOG(INFO) << request->routing.debug_string();
 
   // Account for P/D requests even when Prefill determines the token count.
-  if (!is_vllm &&
-      (!request->prompt.empty() ||
-       (prefill_tokenizes && !request->routing.decode_name.empty()))) {
+  if (!request->prompt.empty() ||
+      (prefill_tokenizes && !request->routing.decode_name.empty())) {
     instance_mgr_->update_request_metrics(request, RequestAction::SCHEDULE);
   }
 

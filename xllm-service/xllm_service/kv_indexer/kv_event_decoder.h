@@ -21,7 +21,7 @@ limitations under the License.
 
 namespace xllm_service {
 
-// Decodes the current xLLM vLLM-style map events, with an array batch envelope.
+// Decodes xLLM KV events encoded as maps, with an array batch envelope.
 // Unknown event kinds and media invalidate the stream instead of inventing
 // hits.
 bool decode_kv_batch(const std::string& sequence,

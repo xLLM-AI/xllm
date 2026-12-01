@@ -39,7 +39,6 @@ InstanceMetaInfo make_full_instance() {
   info.ports = {1000, 1001};
   info.ttft_profiling_data = {{10, 1.5}};
   info.tpot_profiling_data = {{20, 30, 2.5}};
-  info.backend_type = "vllm";
   return info;
 }
 
@@ -61,32 +60,15 @@ TEST(InstanceMetaInfoTest, SerializeParseRoundtripPreservesFields) {
   EXPECT_EQ(dst.ports, src.ports);
   EXPECT_EQ(dst.ttft_profiling_data, src.ttft_profiling_data);
   EXPECT_EQ(dst.tpot_profiling_data, src.tpot_profiling_data);
-  EXPECT_EQ(dst.backend_type, src.backend_type);
 }
 
-TEST(InstanceMetaInfoTest, SerializeIncludesBackendType) {
-  InstanceMetaInfo info = make_full_instance();
-
-  nlohmann::json json_val = info.serialize_to_json();
-  ASSERT_TRUE(json_val.contains("backend_type"));
-  EXPECT_EQ(json_val["backend_type"].get<std::string>(), "vllm");
-}
-
-TEST(InstanceMetaInfoTest, ParseDefaultsBackendTypeToXllmWhenAbsent) {
-  const std::string json_str = R"({"name":"i1","rpc_address":"addr","type":0})";
-
+TEST(InstanceMetaInfoTest, OnlyAcceptsXllmFromLegacyRegistrations) {
+  auto registration = make_full_instance().serialize_to_json();
   InstanceMetaInfo info;
-  ASSERT_TRUE(info.parse_from_json(json_str));
-  EXPECT_EQ(info.backend_type, "xllm");
-}
-
-TEST(InstanceMetaInfoTest, ParseAcceptsVllmBackendType) {
-  const std::string json_str =
-      R"({"name":"i1","rpc_address":"addr","type":0,"backend_type":"vllm"})";
-
-  InstanceMetaInfo info;
-  ASSERT_TRUE(info.parse_from_json(json_str));
-  EXPECT_EQ(info.backend_type, "vllm");
+  registration["backend_type"] = "xllm";
+  EXPECT_TRUE(info.parse_from_json(registration.dump()));
+  registration["backend_type"] = "other";
+  EXPECT_FALSE(info.parse_from_json(registration.dump()));
 }
 
 TEST(InstanceMetaInfoTest, ParseDefaultsKvSplitSizeWhenAbsent) {

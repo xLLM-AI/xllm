@@ -237,8 +237,6 @@ int main(int argc, char* argv[]) {
       .block_size(FLAGS_block_size)
       .kv_events_config_file(FLAGS_kv_events_config_file)
       .tokenizer_path(FLAGS_tokenizer_path)
-      .default_backend_type(FLAGS_default_backend_type)
-      .vllm_http_timeout_ms(FLAGS_vllm_http_timeout_ms)
       .internal_api_token(FLAGS_internal_api_token);
 
   xllm_service::Master master(options);

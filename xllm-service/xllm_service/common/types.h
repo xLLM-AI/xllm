@@ -212,8 +212,6 @@ struct InstanceMetaInfo {
   // only used when the SLO Aware scheduling policy is enabled.
   InstanceType current_type = InstanceType::PREFILL;
 
-  std::string backend_type = "xllm";
-
   nlohmann::json serialize_to_json() const {
     nlohmann::json json_val;
     json_val["name"] = name;
@@ -228,7 +226,6 @@ struct InstanceMetaInfo {
     json_val["ports"] = ports;
     json_val["ttft_profiling_data"] = ttft_profiling_data;
     json_val["tpot_profiling_data"] = tpot_profiling_data;
-    json_val["backend_type"] = backend_type;
     return json_val;
   }
 
@@ -237,6 +234,11 @@ struct InstanceMetaInfo {
   bool parse_from_json(const std::string& json_str) {
     try {
       nlohmann::json json_value = nlohmann::json::parse(json_str);
+      // Older registrations may explicitly name the engine they serve.
+      auto backend = json_value.find("backend_type");
+      if (backend != json_value.end() && *backend != "xllm") {
+        return false;
+      }
       name = json_value.at("name").get<std::string>();
       rpc_address = json_value.at("rpc_address").get<std::string>();
       incarnation_id = json_value.value("incarnation_id", std::string());
@@ -270,8 +272,6 @@ struct InstanceMetaInfo {
           }
         }
       }
-
-      backend_type = json_value.value("backend_type", std::string("xllm"));
 
       runtime_state = InstanceRuntimeState::ACTIVE;
       set_init_timestamp();
