@@ -21,7 +21,6 @@ limitations under the License.
 #include "core/common/types.h"
 #include "core/framework/batch/decode_input_builder.h"
 #include "core/framework/config/execution_config.h"
-#include "core/framework/config/model_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/constrained/json_object_grammar.h"
 #include "core/framework/eplb/eplb_utils.h"
@@ -209,11 +208,11 @@ bool SpeculativeWorkerImpl<TargetInput>::init_model(
     if (result) {
       dtype_ = impl_->dtype();
       const auto& model_context = impl_->context_;
-      if (ModelConfig::is_python_model_impl(model_context.get_model_impl()) &&
-          is_deepseek_v41_family(model_context.get_model_args().model_type()) &&
-          Platform::is_npu() &&
-          ExecutionConfig::get_instance().resolved_python_graph_backend(
-              /*is_npu=*/true, impl_->options().enable_graph()) == "aclgraph") {
+      if (is_deepseek_v41_family(model_context.get_model_args().model_type()) &&
+          ExecutionConfig::get_instance().uses_python_acl_graph(
+              model_context.get_model_impl(),
+              Platform::is_npu(),
+              impl_->options().enable_graph())) {
         target_verify_phase_ = BatchForwardType::DECODE;
       }
     }

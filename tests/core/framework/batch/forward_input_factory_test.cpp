@@ -909,6 +909,38 @@ TEST(ForwardInputFactoryTest, EmptyRanksUseInstanceGraphDecodeOption) {
   }
 }
 
+TEST(ForwardInputFactoryTest,
+     ExplicitPythonAclGraphIncludesThreeIdleDecodeRanks) {
+  BlockManager::Options manager_options;
+  manager_options.num_blocks(8).block_size(4);
+  BlockManagerImpl manager(manager_options);
+  Sequence sequence = make_sequence({1, 2}, "request");
+  add_kv_block(&sequence, &manager);
+  sequence.kv_state().set_kv_cache_tokens_num(2);
+  sequence.append_token(Token(3));
+  BatchGroup batches(4);
+  batches[0] = make_batch(&sequence);
+
+  ExecutionConfig config;
+  config.python_graph_backend("aclgraph");
+  ForwardInputFactoryOptions options;
+  options.dp_size = 4;
+  options.enable_graph = config.uses_python_acl_graph(
+      "python", /*is_npu=*/true, /*graph_enabled=*/false);
+  LlmInputFactory factory(options);
+  std::vector<LlmForwardInput> inputs;
+  factory.create_inputs(batches, ModelArgs(), inputs);
+
+  ASSERT_EQ(inputs.size(), 4u);
+  for (const auto& input : inputs) {
+    EXPECT_TRUE(input.input_params.meta.batch_forward_type.is_decode());
+    EXPECT_EQ(input.input_params.parallel.dp_is_decode,
+              (std::vector<int32_t>{1, 1, 1, 1}));
+    EXPECT_EQ(input.input_params.parallel.dp_global_token_nums,
+              (std::vector<int32_t>{1, 0, 0, 0}));
+  }
+}
+
 TEST(ForwardInputFactoryTest, PropagatesGraphWarmupAndHandlesAllEmptyGroup) {
   BlockManager::Options manager_options;
   manager_options.num_blocks(8).block_size(4);

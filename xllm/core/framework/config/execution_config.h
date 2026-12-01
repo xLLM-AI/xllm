@@ -18,6 +18,7 @@ limitations under the License.
 #include <cstdint>
 #include <nlohmann/json_fwd.hpp>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "core/common/macros.h"
@@ -50,6 +51,10 @@ class ExecutionConfig final {
   [[nodiscard]] std::string resolved_python_graph_backend(
       bool is_npu,
       bool graph_enabled) const;
+
+  [[nodiscard]] bool uses_python_acl_graph(std::string_view model_impl,
+                                           bool is_npu,
+                                           bool graph_enabled) const;
 
   [[nodiscard]] static const OptionCategory& option_category() {
     static const OptionCategory kOptionCategory = {

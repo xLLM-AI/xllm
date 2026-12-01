@@ -19,6 +19,7 @@ limitations under the License.
 
 #include "core/common/global_flags.h"
 #include "core/framework/config/config_utils.h"
+#include "core/framework/config/model_config.h"
 
 DEFINE_string(extension_impl,
               "",
@@ -239,6 +240,13 @@ std::string ExecutionConfig::resolved_python_graph_backend(
     return is_npu && graph_enabled ? "aclgraph" : "off";
   }
   return backend;
+}
+
+bool ExecutionConfig::uses_python_acl_graph(std::string_view model_impl,
+                                            bool is_npu,
+                                            bool graph_enabled) const {
+  return is_npu && ModelConfig::is_python_model_impl(model_impl) &&
+         resolved_python_graph_backend(is_npu, graph_enabled) == "aclgraph";
 }
 
 ExecutionConfig& ExecutionConfig::get_instance() {
