@@ -6,6 +6,17 @@ endif()
 
 cc_library(
   NAME
+    runtime_options_creator
+  HDRS
+    runtime_options_creator.h
+  DEPS
+    :common
+    :config
+    torch
+)
+
+cc_library(
+  NAME
     worker_model_codec
   HDRS
     worker_model_codec.h
@@ -139,6 +150,7 @@ cc_library(
     vlm_master.cpp
     dit_master.cpp
   DEPS
+    :runtime_options_creator
     :api_response
     :common
     :distributed_runtime

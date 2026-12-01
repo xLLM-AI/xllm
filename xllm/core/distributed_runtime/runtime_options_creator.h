@@ -1,0 +1,119 @@
+/* Copyright 2026 The xLLM Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#pragma once
+
+#include <torch/types.h>
+
+#include <utility>
+#include <vector>
+
+#include "core/common/options.h"
+#include "core/framework/config/execution_config.h"
+#include "core/framework/config/kv_cache_config.h"
+#include "core/framework/config/model_config.h"
+#include "core/framework/config/parallel_config.h"
+#include "core/framework/config/scheduler_config.h"
+#include "core/runtime/options.h"
+
+namespace xllm {
+
+// Build shared generation settings after the master resolves model options.
+// Engine-specific capabilities remain with their owning master.
+inline runtime::Options create_runtime_options(
+    const Options& options,
+    std::vector<torch::Device> devices) {
+  runtime::Options engine_options;
+  engine_options.model_path(options.model_path())
+      .model_id(options.model_id())
+      .model_impl(ModelConfig::get_instance().model_impl())
+      .extension_impl(options.extension_impl())
+      .devices(std::move(devices))
+      .backend(options.backend())
+      .max_memory_utilization(options.max_memory_utilization())
+      .enable_prefix_cache(options.enable_prefix_cache())
+      .indexer_cache_dtype(KVCacheConfig::get_instance().indexer_cache_dtype())
+      .task_type(options.task_type())
+      .npu_kernel_backend(options.npu_kernel_backend())
+      .master_node_addr(options.master_node_addr())
+      .nnodes(options.nnodes())
+      .node_rank(options.node_rank())
+      .dp_size(options.dp_size())
+      .ep_size(options.ep_size())
+      .cp_size(options.cp_size())
+      .kv_split_size(ParallelConfig::get_instance().kv_split_size())
+      .layerwise_split_size(
+          ParallelConfig::get_instance().layerwise_split_size())
+      .enable_mm_encoder_dp(
+          ParallelConfig::get_instance().enable_mm_encoder_dp())
+      .enable_schedule_overlap(options.enable_schedule_overlap())
+      .enable_chunked_prefill(options.enable_chunked_prefill())
+      .enable_dp_fair_token_budget(
+          SchedulerConfig::get_instance().enable_dp_fair_token_budget())
+      .enable_offline_inference(options.enable_offline_inference())
+      .disable_log_stats(options.disable_log_stats())
+      .spawn_worker_path(options.spawn_worker_path())
+      .enable_shm(options.enable_shm())
+      .input_shm_size(options.input_shm_size() * 1024 * 1024)
+      .output_shm_size(options.output_shm_size() * 1024 * 1024)
+      .is_local(options.is_local())
+      .block_size(options.block_size())
+      .max_cache_size(options.max_cache_size())
+      .max_linear_state_cache_slots(options.max_linear_state_cache_slots())
+      .enable_mla(options.enable_mla())
+      .enable_flashcomm1(options.enable_flashcomm1())
+      .flashcomm1_min_prefill_tokens(options.flashcomm1_min_prefill_tokens())
+      .enable_mmrs_fusion(options.enable_mmrs_fusion())
+      .mmrs_comm_mode(options.mmrs_comm_mode())
+      .instance_role(options.instance_role())
+      .enable_disagg_pd(options.enable_disagg_pd())
+      .kv_cache_transfer_mode(options.kv_cache_transfer_mode())
+      .transfer_listen_port(options.transfer_listen_port())
+      .enable_service_routing(options.enable_service_routing())
+      .server_idx(options.server_idx())
+      .enable_graph(options.enable_graph())
+      .enable_fia_decode(ExecutionConfig::get_instance().enable_fia_decode())
+      .enable_graph_vmm_pool(
+          ExecutionConfig::get_instance().enable_graph_vmm_pool())
+      .enable_graph_mm_encoder(
+          ExecutionConfig::get_instance().enable_graph_mm_encoder())
+      .mm_encoder_graph_capture_shapes(
+          ExecutionConfig::get_instance().mm_encoder_graph_capture_shapes())
+      .enable_graph_double_buffer(options.enable_graph_double_buffer())
+      .acl_graph_decode_batch_size_limit(
+          options.acl_graph_decode_batch_size_limit())
+      .enable_graph_mode_decode_no_padding(
+          options.enable_graph_mode_decode_no_padding())
+      .enable_prefill_piecewise_graph(options.enable_prefill_piecewise_graph())
+      .max_tokens_for_graph_mode(options.max_tokens_for_graph_mode())
+      .max_seqs_per_batch(options.max_seqs_per_batch())
+      .max_tokens_per_batch(options.max_tokens_per_batch())
+      .max_tokens_per_chunk_for_prefill(
+          options.max_tokens_per_chunk_for_prefill())
+      .host_blocks_factor(options.host_blocks_factor())
+      .enable_kvcache_store(options.enable_kvcache_store())
+      .store_protocol(options.store_protocol())
+      .store_rdma_devices(options.store_rdma_devices())
+      .store_master_server_address(options.store_master_server_address())
+      .store_metadata_server(options.store_metadata_server())
+      .store_local_hostname(options.store_local_hostname())
+      .prefetch_batch_size(options.prefetch_batch_size())
+      .prefetch_timeout(options.prefetch_timeout())
+      .layers_wise_copy_batchs(options.layers_wise_copy_batchs())
+      .kv_cache_dtype(options.kv_cache_dtype());
+  return engine_options;
+}
+
+}  // namespace xllm
