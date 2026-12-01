@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import tilelang
+import torch_npu  # noqa: F401  # Registers the NPU device for TileLang disk-cache deserialization.
 from tilelang.cache import get_cache_dir
 
 from xllm_kernel.ops.attention.dsv41._tilelang import (
