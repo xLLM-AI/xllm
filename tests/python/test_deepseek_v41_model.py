@@ -50,6 +50,7 @@ from xllm.python.model_executor.executor import ModelExecutor
 from xllm.python.model_executor.forward_context import AclGraphCaptureContext, ForwardContext, forward_context
 from xllm.python.model_executor.runners.decode_acl_graph import DecodeAclGraphRunner
 from xllm.python.models import deepseek_v41 as dq
+from xllm.python.models.base import PyModelBase
 from xllm.python.models.deepseek_v41 import (
     CSA2_MODE_FULL,
     CSA2_MODE_REINDEX,
@@ -231,6 +232,11 @@ def test_dspark_swa_context_graph_preserves_padding_and_matches_eager(
     )
     assert len(model.model.layers) == 2
     assert model.model.main_proj.in_features == 2 * model.cfg.hidden_size
+    target = PyModelBase()
+    target.hidden_rotation = -torch.eye(model.cfg.hidden_size, device=device)
+    projection = model.model.main_proj.weight.detach().clone()
+    model.rotate_context_projection(target)
+    assert torch.equal(model.model.main_proj.weight, projection)
     model.model.pack_context_wkv()
     shape = (1, 128, model.cfg.head_dim)
     caches = [

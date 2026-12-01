@@ -29,6 +29,7 @@ from xllm.python.layers.layernorm import RMSNorm
 from xllm.python.layers.linear import ColumnParallelLinear
 from xllm.python.model_executor.forward_context import LayerSynchronizer
 from xllm.python.model_loader import W8A8WeightLoader
+from xllm.python.models.base import PyModelBase
 from xllm.python.models.deepseek_v41 import (
     V41_QUANT_ASCEND,
     DeepseekV41Config,
@@ -151,6 +152,9 @@ class DeepseekV41DSparkForCausalLM(DeepseekV41ForCausalLM, DSparkForCausalLMBase
         self.lm_head = ColumnParallelLinear(
             cfg.hidden_size, cfg.vocab_size // cfg.tp_size, cfg.tp_size, gather_output=True, dtype=dtype, device=device
         )
+
+    def rotate_context_projection(self, target: PyModelBase) -> None:
+        """The embedded mtp.0.main_proj already consumes the checkpoint's target residuals."""
 
     def compute_logits(self, hidden: torch.Tensor, selected_idxes: torch.Tensor | None) -> torch.Tensor:
         return super().compute_logits(self.model.norm(hidden), selected_idxes)
