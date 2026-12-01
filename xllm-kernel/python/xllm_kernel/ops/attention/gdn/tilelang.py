@@ -4,7 +4,6 @@
 from functools import cache
 from typing import TYPE_CHECKING
 
-import tilelang
 import torch
 
 from xllm_kernel.platform import PlatformEnum, current_platform
@@ -16,14 +15,16 @@ if TYPE_CHECKING:
 if current_platform.is_npu():
     from xllm_kernel.ops._tilelang import VECTOR_CORES
     from xllm_kernel.ops.attention.gdn import CAUSAL_CONV1D_DECODE_CONTRACT, FUSED_GDN_GATING_CONTRACT
-    from xllm_kernel.ops.attention.gdn._tilelang._causal_conv1d_decode import DIM_PER_CORE, _build_decode_kernel_jit
-    from xllm_kernel.ops.attention.gdn._tilelang._fused_gdn_gating import (
-        GDN_GATING_PASS_CONFIGS,
-        build_fused_gdn_gating_kernel,
-    )
 
     @cache
     def _prepare_gdn_gating(num_batches: int, num_heads: int) -> "JITKernel":
+        import tilelang
+
+        from xllm_kernel.ops.attention.gdn._tilelang._fused_gdn_gating import (
+            GDN_GATING_PASS_CONFIGS,
+            build_fused_gdn_gating_kernel,
+        )
+
         return tilelang.compile(
             build_fused_gdn_gating_kernel(
                 batch_size=num_batches,
@@ -64,6 +65,18 @@ if current_platform.is_npu():
             )
         return g_out, beta_out
 
+    @cache
+    def _prepare_causal_conv1d_decode(width: int, dim: int, dtype: torch.dtype) -> "JITKernel":
+        from xllm_kernel.ops.attention.gdn._tilelang._causal_conv1d_decode import DIM_PER_CORE, _build_decode_kernel_jit
+
+        return _build_decode_kernel_jit(
+            width=width,
+            dim_chunks=(dim + DIM_PER_CORE - 1) // DIM_PER_CORE,
+            dim_per_core=DIM_PER_CORE,
+            dtype_str=str(dtype).removeprefix("torch."),
+            has_silu=True,
+        )
+
     @register_kernel(
         name="npu.tilelang.causal_conv1d_decode",
         platform=PlatformEnum.NPU,
@@ -80,16 +93,9 @@ if current_platform.is_npu():
         state_indices: torch.Tensor,
         bias: torch.Tensor | None,
     ) -> torch.Tensor:
-        _, dim = value.shape
-        dim_chunks = (dim + DIM_PER_CORE - 1) // DIM_PER_CORE
+        dim = value.shape[1]
         with torch.npu.device(value.device):
-            kernel = _build_decode_kernel_jit(
-                width=weight.size(0),
-                dim_chunks=dim_chunks,
-                dim_per_core=DIM_PER_CORE,
-                dtype_str=str(value.dtype).removeprefix("torch."),
-                has_silu=True,
-            )
+            kernel = _prepare_causal_conv1d_decode(weight.size(0), dim, value.dtype)
             indices = state_indices.to(dtype=torch.int32).contiguous()
             initial_state_mode = torch.ones_like(indices)
             if bias is None:

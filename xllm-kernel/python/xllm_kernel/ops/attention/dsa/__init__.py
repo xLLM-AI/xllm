@@ -53,6 +53,14 @@ def has_sfa_dcp_remap_out() -> bool:
     return SFA_DCP_REMAP_OUT_OPERATION.prepared is not None
 
 
+def prepare_sfa_dcp_remap_out() -> None:
+    """Compile the fixed top-k remap when the backend binds sharded cache pages."""
+    if has_sfa_dcp_remap_out():
+        from xllm_kernel.ops.attention.dsa.tilelang import prepare_sfa_dcp_remap
+
+        prepare_sfa_dcp_remap()
+
+
 def sparse_flash_attention_lse(
     query: torch.Tensor,
     key: torch.Tensor,

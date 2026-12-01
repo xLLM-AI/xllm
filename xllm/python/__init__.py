@@ -45,7 +45,7 @@ def _load_kernel_package() -> ModuleType:
     return importlib.import_module("xllm_kernel")
 
 
-def initialize_runtime(model_type: str = "") -> None:
+def initialize_runtime() -> None:
     """Initialize and publish the active platform's Python kernel package."""
 
     global _runtime_kernels
@@ -76,8 +76,6 @@ def initialize_runtime(model_type: str = "") -> None:
 
         from scripts.logger import logger
 
-        v41 = model_type in ("deepseek_v41", "deepseek_v41_dspark")
-        prepare_v41 = v41 or not model_type
         prepared = xllm_kernel.initialize(
             device="npu",
             operations=(
@@ -90,8 +88,8 @@ def initialize_runtime(model_type: str = "") -> None:
                 "rms_norm_dynamic_quant",
                 "hc_pre",
                 "hc_post",
-                *(("hc_pre_delayed",) if prepare_v41 and has_hc_pre_delayed() else ()),
-                *(op.contract.operation for op in V41_ATTENTION_OPERATIONS if prepare_v41),
+                *(("hc_pre_delayed",) if has_hc_pre_delayed() else ()),
+                *(op.contract.operation for op in V41_ATTENTION_OPERATIONS),
                 "l2_norm",
                 "matmul_ein_sum",
                 "matmul_ein_sum_out",
@@ -156,9 +154,7 @@ def initialize_runtime(model_type: str = "") -> None:
                         "fused_gdn_gating",
                         "causal_conv1d_decode",
                     )
-                    # V4.1 uses ahead-of-time kernels. Importing the JIT loads a TVM
-                    # that conflicts with the CANN compiler during W8A8 weight packing.
-                    if not v41 and find_spec("tilelang") is not None
+                    if find_spec("tilelang") is not None
                     else ()
                 ),
                 "fused_attention",

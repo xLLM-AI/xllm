@@ -24,6 +24,7 @@ RESHAPE_PAGED_CACHE_OPERATION = Operation(
         ),
     ),
 )
+SHARED_FULL_INDICES_TILE = 128
 SHARED_FULL_INDICES_OUT_CONTRACT = OpContract(
     "shared_full_indices_out", 1, ("out_tables", "out_slots"), False, "paged_indices"
 )
@@ -75,6 +76,14 @@ OPERATIONS = (
 def has_shared_full_indices_out() -> bool:
     """Return whether the worker prepared the fused Full page and slot mapping."""
     return SHARED_FULL_INDICES_OUT_OPERATION.prepared is not None
+
+
+def prepare_shared_full_indices_out() -> None:
+    """Compile the fixed shared-page mapping when a backend binds per-layer slabs."""
+    if has_shared_full_indices_out():
+        from xllm_kernel.ops.kv_cache.tilelang import prepare_shared_full_indices
+
+        prepare_shared_full_indices()
 
 
 def reshape_paged_cache(

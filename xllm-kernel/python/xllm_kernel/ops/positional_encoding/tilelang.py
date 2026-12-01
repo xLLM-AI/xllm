@@ -4,7 +4,6 @@
 from functools import cache
 from typing import TYPE_CHECKING
 
-import tilelang
 import torch
 
 from xllm_kernel.platform import PlatformEnum, current_platform
@@ -17,13 +16,16 @@ if current_platform.is_npu():
     from xllm_kernel.ops._tilelang import VECTOR_CORES
     from xllm_kernel.ops.positional_encoding import SPLIT_QKV_RMSNORM_MROPE_CONTRACT
     from xllm_kernel.ops.positional_encoding._tilelang._mrope_geometry import COMPILE_MAX_TOKENS
-    from xllm_kernel.ops.positional_encoding._tilelang._mrope_tilelang import (
-        KERNEL_PASS_CONFIGS,
-        build_split_qkv_rmsnorm_mrope_kernel,
-    )
 
     @cache
     def prepare_mrope(num_q_heads: int, num_kv_heads: int, head_size: int) -> "JITKernel":
+        import tilelang
+
+        from xllm_kernel.ops.positional_encoding._tilelang._mrope_tilelang import (
+            KERNEL_PASS_CONFIGS,
+            build_split_qkv_rmsnorm_mrope_kernel,
+        )
+
         return tilelang.compile(
             build_split_qkv_rmsnorm_mrope_kernel(
                 head_size=head_size,

@@ -76,7 +76,7 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
       options_(context.get_tensor_options()),
       device_(context.get_tensor_options().device()),
       enable_mla_(context.get_model_args().enable_mla()) {
-  ensure_python_interpreter(model_args_.model_type());
+  ensure_python_interpreter();
 
   const ParallelArgs& parallel_args = context.get_parallel_args();
   tp_group_ = parallel_args.tp_group_;

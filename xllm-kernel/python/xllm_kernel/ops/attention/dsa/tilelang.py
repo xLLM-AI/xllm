@@ -1,11 +1,16 @@
 # Copyright 2026 The xLLM Authors. Licensed under Apache-2.0.
 """Launch the DCP remap with the package-owned TileLang kernel."""
 
-import tilelang
+from functools import cache
+from typing import TYPE_CHECKING
+
 import torch
 
 from xllm_kernel.platform import PlatformEnum, current_platform
 from xllm_kernel.registry import register_kernel
+
+if TYPE_CHECKING:
+    from tilelang.jit import JITKernel
 
 if current_platform.is_npu():
     from xllm_kernel.ops._tilelang import VECTOR_CORES
@@ -14,12 +19,17 @@ if current_platform.is_npu():
         SFA_DCP_REMAP_OUT_CONTRACT,
         SFA_DCP_REMAP_TOPK,
     )
-    from xllm_kernel.ops.attention.dsa._sfa_dcp_remap import REMAP_PASS_CONFIGS, build_remap_topk_kernel
 
-    _KERNEL = tilelang.compile(
-        build_remap_topk_kernel(vec_core_num=VECTOR_CORES, topk=SFA_DCP_REMAP_TOPK),
-        pass_configs=REMAP_PASS_CONFIGS,
-    )
+    @cache
+    def prepare_sfa_dcp_remap() -> "JITKernel":
+        import tilelang
+
+        from xllm_kernel.ops.attention.dsa._sfa_dcp_remap import REMAP_PASS_CONFIGS, build_remap_topk_kernel
+
+        return tilelang.compile(
+            build_remap_topk_kernel(vec_core_num=VECTOR_CORES, topk=SFA_DCP_REMAP_TOPK),
+            pass_configs=REMAP_PASS_CONFIGS,
+        )
 
     @register_kernel(
         name="npu.tilelang.sfa_dcp_remap_out",
@@ -56,7 +66,8 @@ if current_platform.is_npu():
 
         scratch = idx_scratch.view(-1)
         with torch.npu.device(device):
-            _KERNEL(
+            kernel = prepare_sfa_dcp_remap()
+            kernel(
                 topk_indices.view(-1),
                 out.view(-1),
                 scratch,

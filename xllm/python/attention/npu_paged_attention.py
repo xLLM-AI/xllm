@@ -26,7 +26,12 @@ from typing import TYPE_CHECKING, cast
 
 import torch
 from xllm_kernel.ops.attention.fia import get_fused_attention
-from xllm_kernel.ops.kv_cache import has_shared_full_indices_out, reshape_paged_cache, shared_full_indices_out
+from xllm_kernel.ops.kv_cache import (
+    has_shared_full_indices_out,
+    prepare_shared_full_indices_out,
+    reshape_paged_cache,
+    shared_full_indices_out,
+)
 
 from xllm.python import distributed, kernels
 from xllm.python.attention.backend import (
@@ -412,6 +417,8 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             if self._shared_kv_layout.page_size_tokens != self._page_size:
                 raise RuntimeError("shared KV layout page size does not match Full cache views")
             self._kda_checkpoint_stride = self._shared_kv_layout.checkpoint_stride
+            if self.device.type == "npu" and self._shared_kv_layout.num_slabs and not self._shared_kv_layout.bank_bytes:
+                prepare_shared_full_indices_out()
         else:
             checkpoint_strides: set[int] = set()
             for cache in kv_caches:

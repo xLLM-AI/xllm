@@ -1,24 +1,35 @@
 # Copyright 2026 The xLLM Authors. Licensed under Apache-2.0.
 """Launch the shared Full page and slot mapping on the caller's stream."""
 
-import tilelang
+from functools import cache
+from typing import TYPE_CHECKING
+
 import torch
 
 from xllm_kernel.platform import PlatformEnum, current_platform
 from xllm_kernel.registry import register_kernel
 
+if TYPE_CHECKING:
+    from tilelang.jit import JITKernel
+
 if current_platform.is_npu():
     from xllm_kernel.ops._tilelang import VECTOR_CORES
-    from xllm_kernel.ops.kv_cache import SHARED_FULL_INDICES_OUT_CONTRACT
-    from xllm_kernel.ops.kv_cache._shared_full_indices import (
-        SHARED_FULL_INDICES_PASS_CONFIGS,
-        SHARED_FULL_INDICES_TILE,
-        build_shared_full_indices_kernel,
-    )
+    from xllm_kernel.ops.kv_cache import SHARED_FULL_INDICES_OUT_CONTRACT, SHARED_FULL_INDICES_TILE
 
     _MAX_OFFSET = torch.iinfo(torch.int32).max
-    _TILE = SHARED_FULL_INDICES_TILE
-    _KERNEL = tilelang.compile(build_shared_full_indices_kernel(_TILE), pass_configs=SHARED_FULL_INDICES_PASS_CONFIGS)
+
+    @cache
+    def prepare_shared_full_indices() -> "JITKernel":
+        import tilelang
+
+        from xllm_kernel.ops.kv_cache._shared_full_indices import (
+            SHARED_FULL_INDICES_PASS_CONFIGS,
+            build_shared_full_indices_kernel,
+        )
+
+        return tilelang.compile(
+            build_shared_full_indices_kernel(SHARED_FULL_INDICES_TILE), pass_configs=SHARED_FULL_INDICES_PASS_CONFIGS
+        )
 
     @register_kernel(
         name="npu.tilelang.shared_full_indices_out",
@@ -61,15 +72,16 @@ if current_platform.is_npu():
 
         table_elements = block_table.numel()
         slot_elements = slots.numel()
-        table_tiles = (table_elements + _TILE - 1) // _TILE
-        slot_tiles = (slot_elements + _TILE - 1) // _TILE
+        table_tiles = (table_elements + SHARED_FULL_INDICES_TILE - 1) // SHARED_FULL_INDICES_TILE
+        slot_tiles = (slot_elements + SHARED_FULL_INDICES_TILE - 1) // SHARED_FULL_INDICES_TILE
         tile_count = layers * (table_tiles + slot_tiles)
         if tile_count == 0:
             return
 
         launch_cores = min((tile_count + 1) // 2, VECTOR_CORES // 2)
         with torch.npu.device(device):
-            _KERNEL(
+            kernel = prepare_shared_full_indices()
+            kernel(
                 block_table.view(-1),
                 slots,
                 rows.as_strided((row_span,), (1,)),

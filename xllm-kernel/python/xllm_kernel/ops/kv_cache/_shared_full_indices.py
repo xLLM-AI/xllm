@@ -17,7 +17,8 @@
 import tilelang.language as T
 from tilelang import tvm
 
-SHARED_FULL_INDICES_TILE = 128
+from xllm_kernel.ops.kv_cache import SHARED_FULL_INDICES_TILE
+
 SHARED_FULL_INDICES_PASS_CONFIGS = {
     "tl.disable_safe_memory_legalize": True,
     "tl.ascend_auto_sync": False,
