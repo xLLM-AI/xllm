@@ -1081,6 +1081,28 @@ TEST(BatchTest, DecodeForwardInputConsumesMtpBootstrap) {
   EXPECT_FALSE(sequence.get_mtp_bootstrap_embedding().defined());
 }
 
+TEST(BatchTest, MtpBootstrapPlaceholderUsesSequenceOverlapOption) {
+  ScopedScheduleOverlap global_overlap(/*enabled=*/false);
+  BlockManager::Options options;
+  options.num_blocks(8).block_size(4);
+  BlockManagerImpl manager(options);
+  RequestSamplingParam sampling_param;
+  StoppingChecker stopping_checker;
+  stopping_checker.set_max_generated_tokens(4);
+  Sequence sequence = make_overlap_sequence(
+      {1, 2, 3}, /*seq_capacity=*/16, &sampling_param, &stopping_checker);
+  sequence.add_blocks(BlockType::KV, manager.allocate(/*num_blocks=*/1));
+  sequence.kv_state().set_kv_cache_tokens_num(sequence.num_prompt_tokens());
+  sequence.append_token(Token(/*id=*/-1));
+  sequence.update_mtp_bootstrap_embedding(torch::tensor({3.0f, 4.0f}));
+
+  Batch batch(&sequence);
+  const LlmForwardInput input = batch.prepare_forward_input(ModelArgs());
+
+  EXPECT_TRUE(input.input_params.embedding.mtp_bootstrap_row_idxes.empty());
+  EXPECT_FALSE(input.input_params.embedding.mtp_bootstrap_embeddings.defined());
+}
+
 TEST(BatchTest, DecodeForwardInputMapsSparseMtpBootstrapRows) {
   BlockManagerPool::Options options;
   options.num_blocks(8).block_size(4).enable_disagg_pd(true);
