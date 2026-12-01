@@ -228,6 +228,10 @@ H3 仅支持 `None`、`TaylorSeer` 和 `FBCache`，不支持 `FBCacheTaylorSeer`
 
 ## Python eager Cache-DiT
 
+TP 大于 1 且关闭 Cache-DiT 时，权重驻留的 Python eager 路径先计算各层本地 AdaLN 投影，
+再在每次 denoiser 调用中合并为一次 gather，保持 FP32 SiLU 和 BF16 调制的运算顺序。
+开启 Cache-DiT 时仍逐层计算 AdaLN，跳过的 block 不会被额外预计算。
+
 `--model_impl=python` 支持四卡 TP2/SP2/VAE4 或八卡 TP2/SP4/VAE8 下的可选 Cache-DiT 1.5.1，
 此依赖随 A2/A3 Docker 镜像构建安装，版本由 Dockerfile 中的
 `CACHE_DIT_VERSION` 构建参数控制。

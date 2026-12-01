@@ -1,0 +1,221 @@
+# Copyright 2026 The xLLM Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Run with four or eight idle NPUs using torchrun and XLLM_TEST_NPU=1."""
+
+import os
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+import torch
+import torch.distributed as dist
+from diffusers import MiniMaxH3Transformer3DModel
+
+from scripts.logger import logger
+from xllm.python.dit.models.transformers.minimax_h3 import (
+    MiniMaxH3Denoiser,
+    PackedLayout,
+    _forward_block,
+)
+from xllm.python.dit.parallel import SequenceParallel, TensorParallel
+
+pytestmark = pytest.mark.skipif(
+    os.environ.get("XLLM_TEST_NPU") != "1" or os.environ.get("WORLD_SIZE") not in {"4", "8"},
+    reason="requires torchrun with four or eight idle NPUs",
+)
+
+
+class _TensorShard:
+    def __init__(self, tensors: dict[str, torch.Tensor]) -> None:
+        self._tensors = tensors
+
+    def keys(self) -> list[str]:
+        return list(self._tensors)
+
+    def get_tensor(self, name: str) -> torch.Tensor:
+        return self._tensors[name]
+
+
+def _gather(tensor: torch.Tensor, group: dist.ProcessGroup, axis: int) -> torch.Tensor:
+    parts = [torch.empty_like(tensor) for _ in range(dist.get_world_size(group))]
+    dist.all_gather(parts, tensor.contiguous(), group=group)
+    return torch.cat(parts, dim=axis)
+
+
+@pytest.fixture(scope="module")
+def parallel_groups() -> Iterator[tuple[dist.ProcessGroup, dist.ProcessGroup]]:
+    import torch_npu  # noqa: F401
+
+    torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
+    dist.init_process_group("hccl")
+    rank, world = dist.get_rank(), dist.get_world_size()
+    for start in range(0, world, 2):
+        ranks = [start, start + 1]
+        group = dist.new_group(ranks)
+        if rank in ranks:
+            tp_group = group
+    for offset in range(2):
+        ranks = list(range(offset, world, 2))
+        group = dist.new_group(ranks)
+        if rank in ranks:
+            sp_group = group
+    yield tp_group, sp_group
+    dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("dual_timestep", [False, True])
+def test_batched_adaln_preserves_modulation_blocks_and_predictions(
+    parallel_groups: tuple[dist.ProcessGroup, dist.ProcessGroup],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    dual_timestep: bool,
+) -> None:
+    tp_group, sp_group = parallel_groups
+    device = torch.device("npu", int(os.environ["LOCAL_RANK"]))
+    gathers: list[tuple[int, ...]] = []
+
+    def tp_gather(tensor: torch.Tensor) -> torch.Tensor:
+        gathers.append(tuple(tensor.shape))
+        return _gather(tensor, tp_group, -1)
+
+    def reduce(tensor: torch.Tensor) -> torch.Tensor:
+        dist.all_reduce(tensor, group=tp_group)
+        return tensor
+
+    def sp_gather(tensor: torch.Tensor) -> torch.Tensor:
+        return _gather(tensor, sp_group, 1)
+
+    def exchange(tensor: torch.Tensor, scatter_heads: bool) -> torch.Tensor:
+        scatter_axis, gather_axis = (2, 1) if scatter_heads else (1, 2)
+        size = dist.get_world_size(sp_group)
+        packed = torch.stack([part.contiguous() for part in tensor.chunk(size, dim=scatter_axis)])
+        received = torch.empty_like(packed)
+        dist.all_to_all_single(received, packed, group=sp_group)
+        return torch.cat(list(received.unbind(0)), dim=gather_axis).contiguous()
+
+    tp = TensorParallel(dist.get_rank(tp_group), 2, reduce, tp_gather)
+    sp = SequenceParallel(dist.get_rank(sp_group), dist.get_world_size(sp_group), sp_gather, exchange)
+    torch.manual_seed(41)
+    reference = MiniMaxH3Transformer3DModel(
+        num_attention_heads=8,
+        attention_head_dim=32,
+        hidden_size=256,
+        num_layers=4,
+        num_refiner_layers=0,
+        ffn_dim=512,
+        in_channels=4,
+        audio_in_channels=8,
+        patch_size=(1, 2, 2),
+        freq_dim=32,
+        time_embed_hidden_dim=128,
+        time_embed_dim=64,
+        rope_freq_dim=4,
+    ).eval()
+    reference.save_config(tmp_path)
+    denoiser = MiniMaxH3Denoiser(str(tmp_path), [_TensorShard(reference.state_dict())], device, tp, sp).eval()
+    del reference
+    rows = 113
+    indices = torch.arange(rows, device=device)
+    tags = indices % 3
+    timesteps = indices // 7 % (2 if dual_timestep else 1)
+    layout = PackedLayout(
+        torch.stack((indices, indices % 7, indices % 11), dim=-1).float(),
+        tags,
+        indices[tags == 0],
+        indices[tags == 2],
+        indices[tags == 1],
+        (timesteps, timesteps, timesteps),
+    )
+    prompt = torch.randn(1, layout.text_indices.numel(), 5120, device=device)
+    video = torch.randn(1, layout.video_indices.numel(), 16, device=device)
+    audio = torch.randn(1, layout.audio_indices.numel(), 8, device=device)
+    times = torch.tensor([0.7319, 0.1827] if dual_timestep else [0.7319], device=device)
+    with torch.no_grad():
+        conditioning = denoiser.prepare_conditioning(prompt, layout)
+        temb = denoiser.model.time_embedder(denoiser.model.time_proj(times))
+        assert temb.dtype == torch.float32
+        expected = tuple(block.adaln_proj(temb) for block in denoiser.model.transformer_blocks)
+        gathers.clear()
+        actual = denoiser._batch_block_adaln(temb)
+        assert gathers == [(4, times.numel(), 2304)]
+        for layer, (params, target) in enumerate(zip(actual, expected)):
+            for component, (value, expected_value) in enumerate(zip(params, target)):
+                torch.testing.assert_close(value, expected_value, rtol=0, atol=0)
+                assert value.dtype == torch.bfloat16
+                logger.info(f"rank={dist.get_rank()} layer={layer} modulation={component} max_abs=0")
+
+        hidden = torch.randn(1, conditioning.local_rows, 256, device=device, dtype=torch.bfloat16)
+        modulation_indices = torch.nn.functional.pad(timesteps * 3 + tags, (0, conditioning.padded_rows - rows))
+        kwargs = dict(
+            temb=temb,
+            modulation_indices=modulation_indices.narrow(0, conditioning.local_start, conditioning.local_rows),
+            rotary=conditioning.rotary,
+            sp=sp,
+            live_rows=rows,
+            laser=None,
+        )
+        eager, batched = hidden, hidden
+        for layer, block in enumerate(denoiser.model.transformer_blocks):
+            eager = _forward_block(block, eager, **kwargs)
+            batched = _forward_block(block, batched, adaln_params=actual[layer], **kwargs)
+            torch.testing.assert_close(batched, eager, rtol=0, atol=0)
+
+        # Select the original block path while keeping all actual projections,
+        # attention, communication and output heads in the comparison.
+        with monkeypatch.context() as patch:
+            patch.setattr(denoiser, "_batch_block_adaln", lambda temb: None)
+            gathers.clear()
+            eager_predictions = denoiser(video, audio, times, timesteps, conditioning)
+            assert gathers.count((times.numel(), 2304)) == 4
+        gathers.clear()
+        predictions = denoiser(video, audio, times, timesteps, conditioning)
+        assert gathers.count((4, times.numel(), 2304)) == 1
+        assert (times.numel(), 2304) not in gathers
+        for value, target in zip(predictions, eager_predictions):
+            torch.testing.assert_close(value, target, rtol=0, atol=0)
+
+        from xllm.python.dit.cache_dit.adapters.minimax_h3 import MiniMaxH3CacheStack
+        from xllm.python.dit.cache_dit.runtime import CacheDiTRuntime
+
+        def reduce_mean(tensor: torch.Tensor) -> torch.Tensor:
+            dist.all_reduce(tensor)
+            return tensor / dist.get_world_size()
+
+        stack = MiniMaxH3CacheStack(denoiser.model.transformer_blocks, sp, None)
+        runtime = CacheDiTRuntime(reduce_mean, dist.get_rank(), dist.get_world_size())
+        config = dict(
+            Fn_compute_blocks=1,
+            Bn_compute_blocks=1,
+            max_warmup_steps=0,
+            residual_diff_threshold=10.0,
+            max_continuous_cached_steps=-1,
+            enable_taylorseer=False,
+            taylorseer_order=1,
+        )
+        runtime.begin_request(stack, config, 5)
+        denoiser.cache_stack = stack
+        gathers.clear()
+        for _ in range(5):
+            denoiser(video, audio, times, timesteps, conditioning)
+        stats = runtime.end_request()
+        assert stats["cached_steps"]
+        assert stats["block_calls"][1] < stats["block_calls"][0]
+        assert gathers.count((times.numel(), 2304)) == sum(stats["block_calls"])
+        assert (4, times.numel(), 2304) not in gathers
+        runtime.disable()
+        denoiser.cache_stack = None
+        resumed = denoiser(video, audio, times, timesteps, conditioning)
+        for value, target in zip(resumed, predictions):
+            torch.testing.assert_close(value, target, rtol=0, atol=0)

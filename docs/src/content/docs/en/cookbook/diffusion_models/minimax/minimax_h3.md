@@ -251,6 +251,11 @@ only `None`, `TaylorSeer`, and `FBCache`; `FBCacheTaylorSeer` is unsupported.
 
 ## Python eager Cache-DiT
 
+With TP greater than one and Cache-DiT disabled, the resident Python eager
+pipeline computes each block's local AdaLN projection and gathers them together
+once per denoiser call. The FP32 SiLU and BF16 modulation order are preserved.
+Cache-DiT keeps per-block AdaLN so skipped blocks do not perform extra projections.
+
 With `--model_impl=python`, four NPUs with TP2/SP2/VAE4 or eight NPUs with
 TP2/SP4/VAE8 support optional Cache-DiT 1.5.1. The dependency is installed
 when building the A2/A3 Docker images; its version is controlled by the

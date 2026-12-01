@@ -130,8 +130,11 @@ def _forward_block(
     sp: SequenceParallel,
     live_rows: int,
     laser: _LaserAttention | None,
+    adaln_params: tuple[torch.Tensor, ...] | None = None,
 ) -> torch.Tensor:
-    shift_attn, scale_attn, gate_attn, shift_ff, scale_ff, gate_ff = block.adaln_proj(temb)
+    if adaln_params is None:
+        adaln_params = block.adaln_proj(temb)
+    shift_attn, scale_attn, gate_attn, shift_ff, scale_ff, gate_ff = adaln_params
     attn_scale = scale_attn.index_select(0, modulation_indices)
     attn_shift = shift_attn.index_select(0, modulation_indices)
     attn_input = block.norm1(hidden) * (1 + attn_scale) + attn_shift
@@ -222,6 +225,20 @@ class MiniMaxH3Denoiser(nn.Module):
         self.model = model
         self.cache_stack: nn.Module | None = None
 
+    def _batch_block_adaln(self, temb: torch.Tensor) -> tuple[tuple[torch.Tensor, ...], ...]:
+        # Activate in the timestep embedding's FP32 precision before casting to
+        # each BF16 projection, matching diffusers' per-block AdaLN order.
+        activated = F.silu(temb)
+        local_outputs = []
+        for block in self.model.transformer_blocks:
+            linear = block.adaln_proj.linear
+            local_outputs.append(F.linear(activated.to(linear.weight.dtype), linear.weight, linear.bias))
+        outputs = self._tp.gather(torch.stack(local_outputs))
+        return tuple(
+            output.view(-1, 6 * block.adaln_proj.hidden_size).chunk(6, dim=-1)
+            for block, output in zip(self.model.transformer_blocks, outputs)
+        )
+
     def prepare_conditioning(self, prompt_embed: torch.Tensor, layout: PackedLayout) -> PackedConditioning:
         text = self.model.token_refiner(self.model.context_embedder(prompt_embed.to(torch.bfloat16)))
         alignment = lcm(64, self._sp.size)
@@ -270,8 +287,20 @@ class MiniMaxH3Denoiser(nn.Module):
         if self.cache_stack is not None:
             hidden = self.cache_stack(hidden, **block_kwargs)
         else:
-            for block in model.transformer_blocks:
-                hidden = _forward_block(block, hidden, sp=self._sp, laser=self._laser, **block_kwargs)
+            # The pipeline requires resident eager weights. Keep precomputation
+            # outside the cache path so skipped blocks do no extra projection.
+            adaln_params = (
+                self._batch_block_adaln(temb) if self._tp.size > 1 and not torch.compiler.is_compiling() else None
+            )
+            for index, block in enumerate(model.transformer_blocks):
+                hidden = _forward_block(
+                    block,
+                    hidden,
+                    sp=self._sp,
+                    laser=self._laser,
+                    adaln_params=adaln_params[index] if adaln_params is not None else None,
+                    **block_kwargs,
+                )
 
         return self._project_output(hidden, temb, timestep_indices, conditioning)
 
