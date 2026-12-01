@@ -27,7 +27,9 @@ from xllm_kernel.ops.attention.dsv41._tilelang import (
 def _compile(directory: Path, cores: int) -> None:
     def emit(name: str, program: Any, configs: dict[str, bool]) -> None:
         kernel = tilelang.compile(program, pass_configs=configs)
-        shutil.copyfile(kernel.adapter.libpath, directory / f"{name}.so")
+        # The Ascend adapter loads a CDLL on both cache hits and misses.
+        # Its transient compiler output path is unset on a disk-cache hit.
+        shutil.copyfile(kernel.adapter.lib._name, directory / f"{name}.so")
 
     # TP/DP workers share TileLang's disk cache. Serialize cache publication.
     with (Path(get_cache_dir()) / "xllm-dsv41.lock").open("a") as lock:
