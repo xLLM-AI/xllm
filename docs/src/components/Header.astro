@@ -5,9 +5,12 @@ import Search from 'virtual:starlight/components/Search';
 import SiteTitle from 'virtual:starlight/components/SiteTitle';
 import SocialIcons from 'virtual:starlight/components/SocialIcons';
 import ThemeSelect from 'virtual:starlight/components/ThemeSelect';
-import type { StarlightRouteData } from '@astrojs/starlight/route-data';
-
-type SidebarEntry = StarlightRouteData['sidebar'][number];
+import {
+	getActiveSection,
+	getHomePathname,
+	getSidebarTabs,
+	getTabsLabel,
+} from '../lib/sidebarSections';
 
 const { sidebar } = Astro.locals.starlightRoute;
 const currentLocale = Astro.locals.starlightRoute.locale;
@@ -18,37 +21,12 @@ const previewLabel = currentLocale?.startsWith('zh') ? 'PR 预览' : 'PR preview
 const shouldRenderSearch =
 	config.pagefind || config.components.Search !== '@astrojs/starlight/components/Search.astro';
 
-const getFirstHref = (entry: SidebarEntry): string | undefined => {
-	if (entry.type === 'link') return entry.href;
-
-	for (const child of entry.entries) {
-		const href = getFirstHref(child);
-		if (href) return href;
-	}
-};
-
-const isCurrentEntry = (entry: SidebarEntry): boolean => {
-	if (entry.type === 'link') return entry.isCurrent;
-
-	return entry.entries.some(isCurrentEntry);
-};
-
-const isHomeHref = (href: string): boolean => {
-	const url = new URL(href, Astro.url);
-	const normalizedPathname = url.pathname.replace(/\/+$/, '');
-	const currentLocalePath = currentLocale ? `/${currentLocale}` : '';
-
-	return normalizedPathname === '' || normalizedPathname === currentLocalePath;
-};
-
-const navItems = sidebar
-	.map((entry, index) => ({
-		label: entry.label,
-		href: getFirstHref(entry),
-		isCurrent: isCurrentEntry(entry),
-		translations: config.sidebar?.[index]?.translations,
-	}))
-	.filter((entry) => entry.href && !isHomeHref(entry.href));
+const homePathname = getHomePathname(currentLocale);
+const activeSection = getActiveSection(sidebar, Astro.url.pathname, homePathname);
+const navItems = getSidebarTabs(sidebar, activeSection, homePathname).map((tab) => ({
+	...tab,
+	translations: config.sidebar?.[sidebar.indexOf(tab.entry)]?.translations,
+}));
 
 const localeEntries = Object.entries(config.locales ?? {}).map(([code, locale]) => ({
 	code,
@@ -87,7 +65,7 @@ const notFoundLocales = isNotFound ? Object.fromEntries(
 			label: options?.label ?? locale,
 			nav: navItems.map((item) => ({
 				label: item.translations?.[lang] ?? item.label,
-				href: item.href?.replace(/^\/(?:en|zh)(?=\/|$)/, `/${locale}`),
+				href: item.href.replace(/^\/(?:en|zh)(?=\/|$)/, `/${locale}`),
 			})),
 			ui,
 		}];
@@ -100,10 +78,10 @@ const notFoundLocales = isNotFound ? Object.fromEntries(
 		<SiteTitle />
 		{isNetlifyPreview && <span class="preview-badge" title="This documentation is a Netlify PR preview">{previewLabel}</span>}
 	</div>
-	<nav class="top-tabs print:hidden" aria-label="主导航">
+	<nav class="top-tabs print:hidden" aria-label={getTabsLabel(currentLocale)}>
 		{
 			navItems.map((item) => (
-				<a href={item.href} aria-current={item.isCurrent ? 'page' : undefined}>
+				<a href={item.href} aria-current={item.isCurrent ? 'true' : undefined}>
 					{item.label}
 				</a>
 			))
@@ -319,7 +297,7 @@ const notFoundLocales = isNotFound ? Object.fromEntries(
 			transform: scale(1.045);
 		}
 
-		.top-tabs a[aria-current='page'] {
+		.top-tabs a[aria-current='true'] {
 			background-color: color-mix(in srgb, var(--sl-color-accent) 12%, transparent);
 			border-color: color-mix(in srgb, var(--sl-color-accent) 26%, transparent);
 			color: var(--sl-color-text-accent);
