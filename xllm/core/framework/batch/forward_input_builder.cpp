@@ -33,7 +33,6 @@ limitations under the License.
 #include "core/common/metrics.h"
 #include "core/framework/batch/shared_kv_mapping_tracker.h"
 #include "core/framework/config/eplb_config.h"
-#include "core/framework/config/model_config.h"
 #include "core/framework/config/service_config.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/model/model_params_view.h"
@@ -108,10 +107,9 @@ void append_virtual_kv_cache_global_offsets(
 ForwardInputBuilder::ForwardInputBuilder(
     const BatchInputData& data,
     const ModelArgs* args,
-    int32_t cp_size,
+    ForwardInputOptions options,
     ThreadPool* thread_pool,
-    SharedKVMappingTracker* mapping_tracker,
-    int32_t kv_split_size)
+    SharedKVMappingTracker* mapping_tracker)
     : sequences_(data.sequences),
       allowed_max_tokens_(data.allowed_max_tokens),
       input_embeddings_vec_(data.input_embeddings),
@@ -120,14 +118,10 @@ ForwardInputBuilder::ForwardInputBuilder(
       enable_json_object_output_(
           ServiceConfig::get_instance().enable_json_object_output()),
       num_sequences_(data.sequences.size()),
-      cp_size_(cp_size),
-      kv_split_size_(kv_split_size),
+      options_(options),
       thread_pool_(thread_pool),
       batch_id_(data.batch_id),
       shared_kv_mapping_tracker_(mapping_tracker) {
-  build_execution_batch_ = ModelConfig::is_python_model_impl(
-      ModelConfig::get_instance().model_impl());
-  CHECK_GT(cp_size_, 0);
   // Reserve space for better performance
   const size_t reserve_size = 1024;
   size_t token_reserve = 0;
@@ -150,7 +144,7 @@ ForwardInputBuilder::ForwardInputBuilder(
   state_.shared_full_slot_mapping.reserve(token_reserve);
   state_.new_token_slot_ids.reserve(token_reserve);
   state_.kv_cache_tokens_nums.reserve(data.sequences.size());
-  if (build_execution_batch_) {
+  if (options_.build_execution_batch) {
     state_.num_scheduled_tokens.reserve(data.sequences.size());
     state_.num_computed_tokens.reserve(data.sequences.size());
     state_.is_prefilling.reserve(data.sequences.size());
@@ -410,7 +404,7 @@ void ForwardInputBuilder::process_sequences_multithreaded() {
     thread_state.shared_full_slot_mapping.reserve(thread_token_reserve);
     thread_state.new_token_slot_ids.reserve(thread_token_reserve);
     thread_state.kv_cache_tokens_nums.reserve(sequences_per_thread);
-    if (build_execution_batch_) {
+    if (options_.build_execution_batch) {
       thread_state.num_scheduled_tokens.reserve(sequences_per_thread);
       thread_state.num_computed_tokens.reserve(sequences_per_thread);
       thread_state.is_prefilling.reserve(sequences_per_thread);
@@ -495,7 +489,7 @@ void ForwardInputBuilder::process_sequences_multithreaded() {
   state_.shared_full_slot_mapping.reserve(total_slots);
   state_.new_token_slot_ids.reserve(total_slots);
   state_.kv_cache_tokens_nums.reserve(total_seqs);
-  if (build_execution_batch_) {
+  if (options_.build_execution_batch) {
     state_.num_scheduled_tokens.reserve(total_seqs);
     state_.num_computed_tokens.reserve(total_seqs);
     state_.is_prefilling.reserve(total_seqs);
@@ -553,7 +547,7 @@ void ForwardInputBuilder::process_sequences_multithreaded() {
     state_.kv_cache_tokens_nums.insert(state_.kv_cache_tokens_nums.end(),
                                        state.kv_cache_tokens_nums.begin(),
                                        state.kv_cache_tokens_nums.end());
-    if (build_execution_batch_) {
+    if (options_.build_execution_batch) {
       state_.num_scheduled_tokens.insert(state_.num_scheduled_tokens.end(),
                                          state.num_scheduled_tokens.begin(),
                                          state.num_scheduled_tokens.end());
@@ -687,7 +681,7 @@ void ForwardInputBuilder::process_single_sequence(int32_t seq_index,
   state.max_seq_len = std::max(state.max_seq_len, seq_len);
   state.q_max_seq_len = std::max(state.q_max_seq_len, padded_q_seq_len);
   state.kv_cache_tokens_nums.emplace_back(n_kv_cache_tokens);
-  if (build_execution_batch_) {
+  if (options_.build_execution_batch) {
     state.num_scheduled_tokens.emplace_back(static_cast<int32_t>(q_seq_len));
     state.num_computed_tokens.emplace_back(
         static_cast<int32_t>(n_kv_cache_tokens));
@@ -976,11 +970,11 @@ void ForwardInputBuilder::setup_kv_cache_info(Sequence* sequence,
     const std::optional<TransferKVInfo>& transfer_kv_info =
         sequence->kv_state().transfer_kv_info();
     if (transfer_kv_info.has_value()) {
-      TransferKVInfo step_info =
-          build_step_transfer_info(transfer_kv_info.value(),
-                                   sequence,
-                                   seq_len,
-                                   static_cast<uint32_t>(kv_split_size_));
+      TransferKVInfo step_info = build_step_transfer_info(
+          transfer_kv_info.value(),
+          sequence,
+          seq_len,
+          static_cast<uint32_t>(options_.kv_split_size));
       const bool has_transfer =
           std::any_of(step_info.mappings.begin(),
                       step_info.mappings.end(),
@@ -1046,7 +1040,7 @@ void ForwardInputBuilder::setup_kv_cache_info(Sequence* sequence,
         transfer_kv_info.value(),
         sequence,
         seq_len,
-        static_cast<uint32_t>(kv_split_size_));
+        static_cast<uint32_t>(options_.kv_split_size));
     const bool has_transfer = std::any_of(step_info.mappings.begin(),
                                           step_info.mappings.end(),
                                           [](const KVTransferMapping& mapping) {
@@ -1087,7 +1081,7 @@ Input ForwardInputBuilder::build_forward_input() {
   input_params.meta.q_max_seq_len = state_.q_max_seq_len;
   input_params.meta.is_graph_warmup = is_graph_warmup_;
   const int32_t num_reqs = static_cast<int32_t>(num_sequences_);
-  if (build_execution_batch_) {
+  if (options_.build_execution_batch) {
     auto& execution_batch = input_params.meta.execution_batch;
     execution_batch.num_reqs = num_reqs;
     execution_batch.num_scheduled_tokens =

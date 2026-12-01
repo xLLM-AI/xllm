@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <gtest/gtest.h>
 
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -105,15 +106,21 @@ TEST(DecodeInputBuilderTest, AppendDecodeRowBuildsSlotsAndKvGeometry) {
 }
 
 TEST(DecodeInputBuilderTest, PreservesRequestGroupsAndAbsoluteHistory) {
-  auto& model_config = ModelConfig::get_instance();
-  const auto model_impl = model_config.model_impl();
+  ModelConfig& model_config = ModelConfig::get_instance();
+  const std::string model_impl = model_config.model_impl();
   ScopeGuard restore_model_impl([&] { model_config.model_impl(model_impl); });
-  model_config.model_impl("python");
+  model_config.model_impl("cpp");
   LlmForwardInput input =
       make_forward_input(torch::Tensor(),
                          torch::tensor({40, 80}, torch::kInt),
                          torch::tensor({{0, 1, 2}, {3, 4, 5}}, torch::kInt),
                          {5, 9});
+  input.input_params.meta.execution_batch.num_reqs = 2;
+  input.input_params.meta.execution_batch.num_tokens = 2;
+  input.input_params.meta.execution_batch.num_scheduled_tokens = {1, 1};
+  input.input_params.meta.execution_batch.num_computed_tokens = {40, 80};
+  input.input_params.meta.execution_batch.query_start_loc = {0, 1, 2};
+  input.input_params.meta.execution_batch.is_prefilling = {0, 0};
   const DecodeBatchContext context = make_decode_batch_context(input);
 
   DecodeBuildBuffers buffers;
@@ -138,6 +145,23 @@ TEST(DecodeInputBuilderTest, PreservesRequestGroupsAndAbsoluteHistory) {
   EXPECT_EQ(batch.num_tokens, 3);
   EXPECT_EQ(batch.num_scheduled_tokens, std::vector<int32_t>({2, 1}));
   EXPECT_EQ(batch.query_start_loc, std::vector<int32_t>({0, 2, 3}));
+}
+
+TEST(DecodeInputBuilderTest,
+     NativeInputOmitsExecutionBatchDespitePythonGlobal) {
+  ModelConfig& model_config = ModelConfig::get_instance();
+  const std::string previous_model_impl = model_config.model_impl();
+  ScopeGuard restore_model_impl(
+      [&] { model_config.model_impl(previous_model_impl); });
+  model_config.model_impl("python");
+  auto [input, context] = make_two_request_ctx();
+  const DecodeExpansionOptions options{{.query_width = 2}, 4};
+  DecodeBuildBuffers buffers = expand_decode_inputs(context, options);
+  LlmModelParams params;
+  build_decode_metadata(params, buffers, options);
+  EXPECT_EQ(params.meta.num_sequences, 4);
+  EXPECT_TRUE(params.meta.execution_batch.query_start_loc.empty());
+  EXPECT_TRUE(params.meta.execution_batch.num_scheduled_tokens.empty());
 }
 
 TEST(DecodeInputBuilderTest,
@@ -400,6 +424,7 @@ TEST(DecodeInputBuilderTest,
   EXPECT_EQ(input.input_params.meta.execution_batch.query_start_loc,
             (std::vector<int32_t>{0}));
   EXPECT_EQ(input.input_params.meta.execution_batch.num_tokens, 3);
+  EXPECT_TRUE(make_decode_batch_context(input).build_execution_batch);
 }
 
 TEST(DecodeInputBuilderTest, RejectsNonPositiveQueryWidthBeforeExpansion) {

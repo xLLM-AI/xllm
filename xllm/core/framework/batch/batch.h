@@ -25,6 +25,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "core/framework/batch/batch_input_data.h"
 #include "core/framework/batch/batch_output_action.h"
 #include "core/framework/batch/batch_output_handler.h"
 #include "core/framework/batch/batch_state.h"
@@ -82,11 +83,11 @@ class Batch final {
   Sequence* operator[](size_t index) const;
 
   template <typename Input = LlmForwardInput>
-  Input prepare_forward_input(const ModelArgs& args,
-                              ThreadPool* thread_pool = nullptr,
-                              int32_t cp_size = 1,
-                              SharedKVMappingTracker* mapping_tracker = nullptr,
-                              int32_t kv_split_size = 1);
+  Input prepare_forward_input(
+      const ModelArgs& args,
+      ThreadPool* thread_pool = nullptr,
+      ForwardInputOptions options = {},
+      SharedKVMappingTracker* mapping_tracker = nullptr);
 
   // Apply sampled tokens or reserve/commit a pending overlap result.
   void process_sample_output(const SampleOutput& sample_output,

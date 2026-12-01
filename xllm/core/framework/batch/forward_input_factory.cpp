@@ -38,9 +38,10 @@ ForwardInputFactory<Input>::ForwardInputFactory(
   CHECK_GT(options_.dp_size, 0);
   CHECK_GT(options_.cp_size, 0);
   CHECK_LE(options_.cp_size, std::numeric_limits<int32_t>::max());
-  CHECK_GE(options_.kv_split_size, 0);
-  if (options_.kv_split_size == 0) {
-    options_.kv_split_size = static_cast<int32_t>(options_.cp_size);
+  CHECK_GE(options_.input_options.kv_split_size, 0);
+  if (options_.input_options.kv_split_size == 0) {
+    options_.input_options.kv_split_size =
+        static_cast<int32_t>(options_.cp_size);
   }
   if (options_.enable_shared_kv_cache_deltas) {
     dp_shared_kv_mapping_trackers_.reserve(options_.dp_size);
@@ -133,15 +134,11 @@ void ForwardInputFactory<Input>::prepare_rank_inputs(
       empty_input.input_params.meta.batch_id = UNINITIALIZED_BATCH_ID;
       state.inputs.emplace_back(std::move(empty_input));
     } else {
-      const int32_t cp_size = std::is_same_v<Input, LlmForwardInput>
-                                  ? static_cast<int32_t>(options_.cp_size)
-                                  : 1;
-      state.inputs.emplace_back(batches[dp_rank].prepare_forward_input<Input>(
-          model_args,
-          threadpool_.get(),
-          cp_size,
-          mapping_tracker,
-          options_.kv_split_size));
+      state.inputs.emplace_back(
+          batches[dp_rank].prepare_forward_input<Input>(model_args,
+                                                        threadpool_.get(),
+                                                        options_.input_options,
+                                                        mapping_tracker));
     }
     const auto& input = state.inputs[dp_rank];
     const auto& meta = input.input_params.meta;
