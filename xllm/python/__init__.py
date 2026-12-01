@@ -60,10 +60,12 @@ def initialize_runtime() -> None:
     elif current_platform.is_npu():
         xllm_kernel = _load_kernel_package()
 
-        from xllm_kernel.ops.attention.dsv41 import OPERATIONS as V41_ATTENTION_OPERATIONS
+        from xllm_kernel.ops.attention.dsv41 import TILELANG_OPERATIONS as V41_TILELANG_OPERATIONS
+        from xllm_kernel.ops.attention.dsv41 import TRITON_OPERATIONS as V41_TRITON_OPERATIONS
         from xllm_kernel.ops.attention.gdn.mega import has_mega_gdn_mtp_decode_varlen
         from xllm_kernel.ops.attention.mla import has_mla_preprocess_v2
         from xllm_kernel.ops.collectives import HCCL_OPERATIONS, has_matmul_reduce_scatter
+        from xllm_kernel.ops.engram import OPERATIONS as ENGRAM_OPERATIONS
         from xllm_kernel.ops.gemm import has_grouped_matmul_out
         from xllm_kernel.ops.hyper_connection import has_hc_pre_delayed
         from xllm_kernel.ops.moe import (
@@ -88,8 +90,8 @@ def initialize_runtime() -> None:
                 "rms_norm_dynamic_quant",
                 "hc_pre",
                 "hc_post",
+                *(op.contract.operation for op in (*V41_TRITON_OPERATIONS, *ENGRAM_OPERATIONS)),
                 *(("hc_pre_delayed",) if has_hc_pre_delayed() else ()),
-                *(op.contract.operation for op in V41_ATTENTION_OPERATIONS),
                 "l2_norm",
                 "matmul_ein_sum",
                 "matmul_ein_sum_out",
@@ -149,6 +151,7 @@ def initialize_runtime() -> None:
                 *(
                     (
                         "shared_full_indices_out",
+                        *(op.contract.operation for op in V41_TILELANG_OPERATIONS),
                         "sfa_dcp_remap_out",
                         "split_qkv_rmsnorm_mrope",
                         "fused_gdn_gating",

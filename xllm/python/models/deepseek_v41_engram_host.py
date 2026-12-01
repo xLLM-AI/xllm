@@ -25,9 +25,9 @@ from datetime import timedelta
 from functools import cache
 
 import torch
+from xllm_kernel.ops.engram import lookup_int8
 
 from xllm.python.distributed.collectives import node_local_group_store
-from xllm.python.kernels_npu.triton.engram import lookup_int8
 from xllm.python.models.deepseek_v41_engram import _validate_ue8m0_scale_bytes
 
 _ACL_HOST_REG_MAPPED_PINNED = 0x10000002

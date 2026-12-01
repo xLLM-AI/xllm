@@ -595,7 +595,7 @@ class DeepseekV41Attention(Attention):
         return torch.einsum("tgd,grd->tgr", out, wo_a.view(self.n_local_groups, self.o_lora_rank, -1))
 
     def _project_packed_q_a_kv(self, hidden: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        from xllm.python.kernels_npu.triton.packed_projection import split_packed_projection
+        from xllm_kernel.ops.attention.dsv41 import split_packed_projection
 
         projected = F.linear(hidden, self._packed_q_a_kv_weight)
         return split_packed_projection(projected, self.cfg.q_lora_rank)

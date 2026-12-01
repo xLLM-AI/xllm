@@ -19,5 +19,3 @@ recursive-include third_party/flash-linear-attention-npu/common/include/tiling_b
 include third_party/flash-linear-attention-npu/LICENSE
 include third_party/flash-linear-attention-npu/NOTICE
 include third_party/flash-linear-attention-npu/LICENSES/CANN-Open-Software-License-Agreement-Version-2.0.txt
-include build_aot.py
-recursive-include aot *.py

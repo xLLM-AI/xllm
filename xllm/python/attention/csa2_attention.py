@@ -372,6 +372,9 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         ).startswith("Ascend910_93")
         self._rope_swap_offsets = None
         if self.uses_a3_cache_precision and dtype == torch.bfloat16 and rope_head_dim == 64:
+            from xllm_kernel.ops.attention.dsv41.tilelang import prepare_v41_kernels
+
+            prepare_v41_kernels()
             self._rope_swap_offsets = torch.tensor(
                 [(lane ^ 1) * 4 for lane in range(8 * 64)], dtype=torch.int32, device=device
             )
@@ -1049,7 +1052,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         mapping: _CompressedAttentionCacheMapping,
         shared: CSA2SharedRuntime,
     ) -> torch.Tensor:
-        from xllm.python.kernels_npu.triton.draft_swa import draft_swa_metadata, pack_draft_swa
+        from xllm_kernel.ops.attention.dsv41 import draft_swa_metadata, pack_draft_swa
 
         width = self.draft_query_width
         window = self.window_size
@@ -1181,7 +1184,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         block_size = cache.size(1)
         use_fused_pack = kv.device.type in ("npu", "privateuseone") and self.head_dim == 512 and cache.is_contiguous()
         if use_fused_pack:
-            from xllm.python.kernels_npu.triton.prefill_swa import pack_prefill_swa
+            from xllm_kernel.ops.attention.dsv41 import pack_prefill_swa
 
             shared = self._shared_runtime()
             pages = shared.prefill_swa_pages.get(block_size)

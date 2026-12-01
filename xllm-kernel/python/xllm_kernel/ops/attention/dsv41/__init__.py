@@ -1,5 +1,5 @@
 # Copyright 2026 The xLLM Authors. Licensed under Apache-2.0.
-"""Ahead-of-time kernels for DeepSeek V4.1 compressed and sliding-window attention."""
+"""Ascend kernels for DeepSeek V4.1 compressed and sliding-window attention."""
 
 from __future__ import annotations
 
@@ -13,14 +13,14 @@ if TYPE_CHECKING:
     import torch
 
 
-OPERATIONS = tuple(
+TILELANG_OPERATIONS = tuple(
     Operation(
         OpContract(name, 1, mutates, False, name.rstrip("_")),
         (
             BackendModule(
-                module="xllm_kernel.ops.attention.dsv41.tilelang_aot",
+                module="xllm_kernel.ops.attention.dsv41.tilelang",
                 platform=PlatformEnum.NPU,
-                requires=("torch_npu",),
+                requires=("torch_npu", "tilelang", "triton"),
                 implementations=(f"npu.tilelang.{name}",),
             ),
         ),
@@ -35,7 +35,7 @@ OPERATIONS = tuple(
     )
 )
 (_PARTIAL_ROPE, _SWA_ROPE_CACHE, _INDEX_KEY_TRANSFORM, _INDEX_QUERY_QUANT, _C2_POOL_NORM, _C2_DECODE_POOL_NORM) = (
-    OPERATIONS
+    TILELANG_OPERATIONS
 )
 
 
@@ -84,3 +84,46 @@ def v41_c2_decode_pool_norm(
 ) -> torch.Tensor:
     """Pool current and previous C2 members selected by decode row indices."""
     return _C2_DECODE_POOL_NORM.get_prepared().function(kv, scores, state_kv, state_scores, previous_rows, weight, eps)
+
+
+TRITON_OPERATIONS = tuple(
+    Operation(
+        OpContract(name, 1, mutates, False, name),
+        (
+            BackendModule(
+                module="xllm_kernel.ops.attention.dsv41.triton",
+                platform=PlatformEnum.NPU,
+                requires=("torch_npu", "triton"),
+                implementations=(f"npu.triton.{name}",),
+            ),
+        ),
+    )
+    for name, mutates in (
+        ("v41_draft_swa_metadata", ()),
+        ("v41_pack_draft_swa", ("cache",)),
+        ("v41_split_packed_projection", ()),
+        ("v41_pack_prefill_swa", ()),
+    )
+)
+(_DRAFT_SWA_METADATA, _PACK_DRAFT_SWA, _SPLIT_PACKED_PROJECTION, _PACK_PREFILL_SWA) = TRITON_OPERATIONS
+OPERATIONS = TILELANG_OPERATIONS + TRITON_OPERATIONS
+
+
+def draft_swa_metadata(
+    seq_lens: torch.Tensor, table: torch.Tensor, width: int, window: int, block: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    return _DRAFT_SWA_METADATA.get_prepared().function(seq_lens, table, width, window, block)
+
+
+def pack_draft_swa(ring: torch.Tensor, kv: torch.Tensor, slots: torch.Tensor, cache: torch.Tensor) -> None:
+    return _PACK_DRAFT_SWA.get_prepared().function(ring, kv, slots, cache)
+
+
+def split_packed_projection(packed: torch.Tensor, query_width: int) -> tuple[torch.Tensor, torch.Tensor]:
+    return _SPLIT_PACKED_PROJECTION.get_prepared().function(packed, query_width)
+
+
+def pack_prefill_swa(
+    kv: torch.Tensor, ring: torch.Tensor, table: torch.Tensor, descriptors: torch.Tensor
+) -> torch.Tensor:
+    return _PACK_PREFILL_SWA.get_prepared().function(kv, ring, table, descriptors)

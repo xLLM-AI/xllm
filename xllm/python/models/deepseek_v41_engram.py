@@ -341,7 +341,7 @@ class EngramHashState(nn.Module):
             and replay_history is None
         )
         if prepared_decode:
-            from xllm.python.kernels_npu.triton.engram import prepare_unit_query_hash
+            from xllm_kernel.ops.engram import prepare_unit_query_hash
 
             req = unit_query_rows.contiguous()
             pos = pos.contiguous()
@@ -388,7 +388,7 @@ class EngramHashState(nn.Module):
             mapped_history = torch.where(replay_valid, mapped_history, ENGRAM_DEAD_ID)
             request_floors = positions.new_tensor(replay_requests)
         if on_npu:
-            from xllm.python.kernels_npu.triton.engram import hash_rows
+            from xllm_kernel.ops.engram import hash_rows
 
             output = hash_rows(
                 comp,
@@ -407,7 +407,7 @@ class EngramHashState(nn.Module):
             )
             if cache is not None and slot_mapping is not None:
                 if prepared_decode and in_acl_graph():
-                    from xllm.python.kernels_npu.triton.engram import write_unit_query_history
+                    from xllm_kernel.ops.engram import write_unit_query_history
 
                     write_unit_query_history(cache, comp, slot_mapping)
                 else:
@@ -605,7 +605,7 @@ class EngramEmbedding(nn.Module):
                 self.quant_block,
             )
         if self.storage == ENGRAM_STORAGE_INT8 and indices.device.type in ("npu", "privateuseone"):
-            from xllm.python.kernels_npu.triton.engram import lookup_int8
+            from xllm_kernel.ops.engram import lookup_int8
 
             return lookup_int8(
                 indices,
@@ -771,7 +771,7 @@ class Engram(nn.Module):
             and token_mask is not None
             and token_mask.is_contiguous()
         ):
-            from xllm.python.kernels_npu.triton.engram import engram_gate
+            from xllm_kernel.ops.engram import engram_gate
 
             return engram_gate(
                 hidden_states, gate_hidden, kv, self.q_weight, self.k_weight, token_mask, self.eps, _ENGRAM_GATE_CLAMP

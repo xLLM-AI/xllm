@@ -1,5 +1,5 @@
 # Copyright 2026 The xLLM Authors. Licensed under Apache-2.0.
-"""Check the packaged AOT entries against independent CPU tensor operations."""
+"""Check the runtime-compiled kernels against independent CPU tensor operations."""
 
 import pytest
 import torch
@@ -81,3 +81,19 @@ def test_c2_decode_uses_cache_and_previous_batch_rows():
     )
     torch.testing.assert_close(prefill.cpu(), expected, atol=0.032, rtol=0.012)
     torch.testing.assert_close(decode.cpu(), prefill.cpu(), atol=0, rtol=0)
+
+
+def test_index_query_replays_with_new_values_on_capture_stream() -> None:
+    from xllm_kernel.ops.attention.dsv41.tilelang import prepare_v41_kernels
+
+    prepare_v41_kernels()
+    query = torch.zeros((3, 32, 128), dtype=torch.bfloat16, device="npu")
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph, stream=torch.npu.Stream()):
+        codes, scales = dsv41.v41_index_query_quant(query)
+
+    for value in (127.0, -254.0):
+        query.fill_(value)
+        graph.replay()
+        assert torch.all(codes.cpu() == (127 if value > 0 else -127))
+        assert torch.all(scales.cpu() == abs(value) / 127)
