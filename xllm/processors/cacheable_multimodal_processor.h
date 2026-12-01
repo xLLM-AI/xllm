@@ -40,6 +40,11 @@ class CacheableMultimodalProcessor final : public MultimodalProcessorBase {
                       bool add_special_tokens = true) override;
   bool process_prompt_tokens(MMData& mm_data,
                              std::vector<int32_t>& token_ids) override;
+  std::vector<bool> process_prompts(
+      std::vector<std::string>& prompts,
+      std::vector<MMData>& mm_data,
+      std::vector<std::vector<int32_t>>& token_ids,
+      bool add_special_tokens = true) override;
   bool process_multimodal(const MMInput& inputs, MMData& data) const override;
 
  private:

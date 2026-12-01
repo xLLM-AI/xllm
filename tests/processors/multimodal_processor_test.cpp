@@ -15,17 +15,24 @@ limitations under the License.
 
 #include <gtest/gtest.h>
 
+#include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <optional>
 #include <string>
+#include <system_error>
+#include <utility>
 #include <vector>
 
+#include "core/framework/tokenizer/fast_tokenizer.h"
 #include "core/framework/tokenizer/tokenizer.h"
 #include "core/util/hash_util.h"
 #include "processors/cacheable_multimodal_processor.h"
 #include "processors/multimodal_processor_pipeline.h"
 #include "processors/qwen3_vl_prompt_processor.h"
 #include "processors/text_prompt_processor.h"
+#include "util/scope_guard.h"
 
 namespace xllm {
 namespace {
@@ -215,6 +222,96 @@ TEST(MultimodalProcessorTest, CacheRestoresMixedHitsAndMissesInInputOrder) {
                    first.decode_image));
   ASSERT_TRUE(processor.process_multimodal(MMInput({first, second}), output));
   EXPECT_EQ(CountingImageProcessor::processed_images, 2u);
+}
+
+class RewritingPromptProcessor final : public PromptProcessor {
+ public:
+  explicit RewritingPromptProcessor(const ModelArgs& /*model_args*/) {}
+  bool process(std::string& prompt, const MMData& /*mm_data*/) override {
+    if (prompt == "reject") {
+      return false;
+    }
+    prompt.insert(0, "changed:");
+    return true;
+  }
+  bool find_mm_spans(const std::vector<int32_t>& /*tokens*/,
+                     MMData& data) override {
+    data.set(MMType::IMAGE, MMItemVec{MMDataItem(MMType::IMAGE)});
+    return true;
+  }
+};
+
+TEST(MultimodalProcessorTest, BatchPreservesPreparationPaddingAndSpanResults) {
+  TokenizerArgs args;
+  args.pad_token("<pad>");
+  MultimodalProcessor<RewritingPromptProcessor> processor(
+      ModelArgs{}, std::make_shared<FixedTokenizer>(), args, 4);
+  std::vector<std::string> prompts = {"a", "reject", "b"};
+  std::vector<MMData> data(prompts.size());
+  std::vector<std::vector<int32_t>> tokens;
+  const auto processed = processor.process_prompts(prompts, data, tokens);
+  EXPECT_EQ(processed, (std::vector<bool>{true, false, true}));
+  EXPECT_EQ(prompts,
+            (std::vector<std::string>{"changed:a", "reject", "changed:b"}));
+  EXPECT_EQ(
+      tokens,
+      (std::vector<std::vector<int32_t>>{{0, 0, 17, 18}, {}, {0, 0, 17, 18}}));
+  EXPECT_TRUE(data[0].has(MMType::IMAGE));
+  EXPECT_TRUE(data[1].empty());
+  EXPECT_TRUE(data[2].has(MMType::IMAGE));
+}
+
+TEST(MultimodalProcessorTest, BatchMatchesRealFastTokenizerSingleProcessing) {
+  const auto directory =
+      std::filesystem::temp_directory_path() /
+      ("xllm-vlm-batch-" +
+       std::to_string(
+           std::chrono::steady_clock::now().time_since_epoch().count()));
+  std::filesystem::create_directories(directory);
+  ScopeGuard cleanup([&directory] {
+    std::error_code error;
+    std::filesystem::remove_all(directory, error);
+  });
+  const auto file = directory / "tokenizer.json";
+  {
+    std::ofstream output(file);
+    output << R"({"version":"1.0","truncation":null,"padding":null,
+      "added_tokens":[],"normalizer":null,
+      "pre_tokenizer":{"type":"WhitespaceSplit"},"post_processor":null,"decoder":null,
+      "model":{"type":"WordLevel","vocab":{"<pad>":0,"<unk>":1,"<s>":2,"</s>":3,"hello":4,"world":5,"中文":6},"unk_token":"<unk>"}})";
+    ASSERT_TRUE(output.good());
+  }
+  TokenizerArgs args;
+  args.vocab_file(file.string())
+      .add_bos_token(true)
+      .bos_token("<s>")
+      .add_eos_token(true)
+      .eos_token("</s>")
+      .pad_token("<pad>");
+  auto tokenizer = std::make_shared<FastTokenizer>(args);
+  MultimodalProcessor<TextPromptProcessor> processor(
+      ModelArgs{}, tokenizer, args, 6);
+  const std::vector<std::string> inputs = {
+      "hello", "hello world", "中文 world"};
+  for (const bool add_special_tokens : {false, true}) {
+    std::vector<std::vector<int32_t>> expected;
+    expected.reserve(inputs.size());
+    for (std::string prompt : inputs) {
+      MMData data;
+      std::vector<int32_t> tokens;
+      ASSERT_TRUE(
+          processor.process_prompt(prompt, data, tokens, add_special_tokens));
+      expected.emplace_back(std::move(tokens));
+    }
+    auto prompts = inputs;
+    std::vector<MMData> data(prompts.size());
+    std::vector<std::vector<int32_t>> actual;
+    EXPECT_EQ(
+        processor.process_prompts(prompts, data, actual, add_special_tokens),
+        (std::vector<bool>{true, true, true}));
+    EXPECT_EQ(actual, expected);
+    EXPECT_EQ(prompts, inputs);
+  }
 }
 
 }  // namespace

@@ -150,6 +150,16 @@ class VLMMaster : public Master {
   const std::string& model_type() const { return model_args_.model_type(); }
 
  private:
+  struct CompletionBatchInputs {
+    std::vector<std::string> prompts;
+    std::vector<MMData> mm_data;
+  };
+
+  template <typename Input>
+  void schedule_batch_request(Input inputs,
+                              std::vector<RequestParams> params,
+                              BatchOutputCallback callback);
+
   void schedule_completion(std::string prompt,
                            std::optional<std::vector<int32_t>> prompt_tokens,
                            MMData mm_data,

@@ -35,6 +35,13 @@ class MultimodalProcessorBase {
                               MMData& mm_data,
                               std::vector<int32_t>& token_ids,
                               bool add_special_tokens = true) = 0;
+  // Results retain input indices; a rejected prompt does not discard or retry
+  // the other inputs. Each item follows the same processing as process_prompt.
+  virtual std::vector<bool> process_prompts(
+      std::vector<std::string>& prompts,
+      std::vector<MMData>& mm_data,
+      std::vector<std::vector<int32_t>>& token_ids,
+      bool add_special_tokens = true);
   // Supplied tokens are authoritative; only model padding and multimodal
   // span preparation are applied, without running the tokenizer again.
   virtual bool process_prompt_tokens(MMData& mm_data,

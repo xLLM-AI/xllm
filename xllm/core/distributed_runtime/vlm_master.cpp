@@ -17,12 +17,14 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <future>
 #include <memory>
 #include <stdexcept>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -576,6 +578,109 @@ void VLMMaster::handle_request(
   });
 }
 
+template <typename Input>
+void VLMMaster::schedule_batch_request(Input inputs,
+                                       std::vector<RequestParams> params,
+                                       BatchOutputCallback callback) {
+  constexpr bool kIsCompletionBatch =
+      std::is_same_v<Input, CompletionBatchInputs>;
+  const size_t num_requests = [&] {
+    if constexpr (kIsCompletionBatch) {
+      return inputs.prompts.size();
+    } else {
+      return inputs.size();
+    }
+  }();
+  CHECK(num_requests == params.size() || params.size() == 1)
+      << "Number of inputs and sampling parameters should be the same";
+  if constexpr (kIsCompletionBatch) {
+    CHECK_EQ(num_requests, inputs.mm_data.size())
+        << "Number of prompts and multimodal payloads should be the same";
+  }
+  if (num_requests == 0) {
+    return;
+  }
+  const bool text_only = [&] {
+    if constexpr (kIsCompletionBatch) {
+      return std::all_of(inputs.mm_data.begin(),
+                         inputs.mm_data.end(),
+                         [](const MMData& data) { return data.empty(); });
+    } else {
+      return std::all_of(
+          inputs.begin(), inputs.end(), [](const auto& messages) {
+            return std::all_of(
+                messages.begin(), messages.end(), [](const Message& message) {
+                  return !message.has_mm_content();
+                });
+          });
+    }
+  }();
+  if (num_requests == 1 || !text_only ||
+      !tokenizer_->parallel_batch_encode_enabled()) {
+    for (size_t i = 0; i < num_requests; ++i) {
+      auto indexed_callback = [i, callback](const RequestOutput& output) {
+        output.log_request_status();
+        return callback(i, output);
+      };
+      RequestParams sp = params.size() == 1 ? params[0] : std::move(params[i]);
+      if constexpr (kIsCompletionBatch) {
+        handle_request(std::move(inputs.prompts[i]),
+                       std::move(inputs.mm_data[i]),
+                       std::move(sp),
+                       std::move(indexed_callback));
+      } else {
+        handle_request(std::move(inputs[i]),
+                       std::move(sp),
+                       MMInput{},
+                       std::move(indexed_callback));
+      }
+    }
+    return;
+  }
+
+  VLOG(1) << "Batch text preprocessing: count=" << num_requests;
+  scheduler_->incr_pending_requests(num_requests);
+  const auto arrival_time = std::chrono::steady_clock::now();
+  threadpool_->schedule([this,
+                         inputs = std::move(inputs),
+                         params = std::move(params),
+                         callback = std::move(callback),
+                         num_requests,
+                         arrival_time]() mutable {
+    AutoCounter handling_latency(
+        kIsCompletionBatch ? COUNTER_request_handling_latency_seconds_completion
+                           : COUNTER_request_handling_latency_seconds_chat);
+    SCOPE_GUARD([this, num_requests] {
+      for (size_t i = 0; i < num_requests; ++i) {
+        scheduler_->decr_pending_requests();
+      }
+    });
+    std::vector<std::shared_ptr<Request>> requests;
+    if constexpr (kIsCompletionBatch) {
+      requests = request_factory_->create_batch(std::move(inputs.prompts),
+                                                std::move(inputs.mm_data),
+                                                params,
+                                                callback,
+                                                arrival_time);
+    } else {
+      requests = request_factory_->create_batch(
+          std::move(inputs), params, callback, arrival_time);
+    }
+    for (auto& request : requests) {
+      if (request == nullptr) {
+        continue;
+      }
+      if (!scheduler_->add_request(request)) {
+        request->state().output_func(
+            RequestOutput{Status{StatusCode::RESOURCE_EXHAUSTED,
+                                 "No available resources to schedule request"},
+                          request->service_request_id(),
+                          request->source_xservice_addr()});
+      }
+    }
+  });
+}
+
 void VLMMaster::handle_batch_request(std::vector<std::string> prompts,
                                      std::vector<RequestParams> params,
                                      BatchOutputCallback callback) {
@@ -590,22 +695,10 @@ void VLMMaster::handle_batch_request(std::vector<std::string> prompts,
                                      std::vector<MMData> mm_datas,
                                      std::vector<RequestParams> sps,
                                      BatchOutputCallback callback) {
-  CHECK_EQ(prompts.size(), mm_datas.size())
-      << "Number of prompts and multimodal payloads should be the same";
-  CHECK(prompts.size() == sps.size() || sps.size() == 1)
-      << "Number of prompts and sampling parameters should be the same";
-
-  const size_t num_requests = prompts.size();
-  for (size_t i = 0; i < num_requests; ++i) {
-    handle_request(std::move(prompts[i]),
-                   std::move(mm_datas[i]),
-                   // the sampling parameter may be shared
-                   sps.size() == 1 ? sps[0] : std::move(sps[i]),
-                   [i, callback](const RequestOutput& output) {
-                     output.log_request_status();
-                     return callback(i, output);
-                   });
-  }
+  schedule_batch_request(
+      CompletionBatchInputs{std::move(prompts), std::move(mm_datas)},
+      std::move(sps),
+      std::move(callback));
 }
 
 // Offline batch entry aligned with the vllm-ascend offline behavior: each
@@ -622,6 +715,14 @@ void VLMMaster::handle_batch_request_with_image_urls(
       << "Number of prompts and image urls should be the same";
   CHECK(prompts.size() == sps.size() || sps.size() == 1)
       << "Number of prompts and sampling parameters should be the same";
+
+  if (std::all_of(image_urls.begin(), image_urls.end(), [](const auto& urls) {
+        return urls.empty();
+      })) {
+    handle_batch_request(
+        std::move(prompts), std::move(sps), std::move(callback));
+    return;
+  }
 
   const size_t num_requests = prompts.size();
   std::vector<std::vector<Message>> conversations;
@@ -653,20 +754,8 @@ void VLMMaster::handle_batch_request(
     std::vector<std::vector<Message>> conversations,
     std::vector<RequestParams> sps,
     BatchOutputCallback callback) {
-  CHECK(conversations.size() == sps.size() || sps.size() == 1)
-      << "Number of conversations and sampling parameters should be the same";
-
-  const size_t num_requests = conversations.size();
-  for (size_t i = 0; i < num_requests; ++i) {
-    handle_request(std::move(conversations[i]),
-                   // the sampling parameter may be shared
-                   sps.size() == 1 ? sps[0] : std::move(sps[i]),
-                   MMInput{},
-                   [i, callback](const RequestOutput& output) {
-                     output.log_request_status();
-                     return callback(i, output);
-                   });
-  }
+  schedule_batch_request(
+      std::move(conversations), std::move(sps), std::move(callback));
 }
 
 void VLMMaster::count_chat_tokens(

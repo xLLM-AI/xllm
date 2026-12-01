@@ -16,6 +16,7 @@ limitations under the License.
 #pragma once
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -115,12 +116,36 @@ class VLMRequestFactory final {
                            MMInput mm_input,
                            int32_t& token_count);
 
+  std::vector<std::shared_ptr<Request>> create_batch(
+      std::vector<std::string> prompts,
+      std::vector<MMData> mm_data,
+      const std::vector<RequestParams>& params,
+      const BatchOutputCallback& callback,
+      std::chrono::steady_clock::time_point arrival_time =
+          std::chrono::steady_clock::now());
+
+  std::vector<std::shared_ptr<Request>> create_batch(
+      std::vector<std::vector<Message>> conversations,
+      const std::vector<RequestParams>& params,
+      const BatchOutputCallback& callback,
+      std::chrono::steady_clock::time_point arrival_time =
+          std::chrono::steady_clock::now());
+
  private:
   struct PreparedPrompt {
     std::string text;
     MMData mm_data;
     std::optional<ChatTemplateGenerationMode> generation_mode;
   };
+
+  std::vector<std::shared_ptr<Request>> create_batch(
+      size_t num_requests,
+      const std::vector<RequestParams>& params,
+      const BatchOutputCallback& callback,
+      const std::function<std::optional<PreparedPrompt>(size_t,
+                                                        const OutputCallback&)>&
+          prepare_prompt,
+      std::chrono::steady_clock::time_point arrival_time);
 
   std::optional<PreparedPrompt> prepare_chat_prompt(
       std::vector<Message> messages,
