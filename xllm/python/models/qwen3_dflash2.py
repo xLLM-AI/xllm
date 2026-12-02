@@ -147,7 +147,6 @@ class DFlash2Qwen3DecoderLayer(Qwen3DecoderLayer):
         causal: bool = False,
     ) -> None:
         super().__init__(cfg, layer_id, dtype, device, causal=causal)
-        self.self_attn.attn.fia_sparse_mode = 4
         self.attention_conv = DFlash2GroupedConv(
             cfg.hidden_size,
             cfg.conv_kernel_size,

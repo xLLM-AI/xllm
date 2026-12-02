@@ -38,7 +38,7 @@ class DSAMetadataBuilderMlu final {
       const torch::Tensor& positions,
       const std::vector<std::vector<DSACacheInfo>>& caches_info,
       const std::vector<DSAGroupInfo>& group_infos,
-      int64_t window_size);
+      int64_t sliding_window);
 
  private:
   // Build DSA-specific fields into dsa_metadata.
@@ -48,7 +48,7 @@ class DSAMetadataBuilderMlu final {
       const torch::Tensor& positions,
       const std::vector<std::vector<DSACacheInfo>>& caches_info,
       const std::vector<DSAGroupInfo>& group_infos,
-      int64_t window_size,
+      int64_t sliding_window,
       DSAMetadata& dsa_metadata);
 
   // Step 1: expand block_table to slot array for one manager.
@@ -101,15 +101,6 @@ class DSAMetadataBuilderMlu final {
                                 DSAMetadata& dsa_metadata,
                                 std::vector<int32_t>& q_lens_vec,
                                 std::vector<int32_t>& kv_lens_vec);
-
-  static void build_swa_plan(DSAMetadata& dsa_metadata,
-                             const std::vector<int32_t>& q_lens_vec,
-                             int64_t window_size);
-
-  // Build input_positions, c4_pad_positions, c128_pad_positions.
-  static void build_positions(const ModelParamsView& params,
-                              int32_t batch_size,
-                              DSAMetadata& dsa_metadata);
 };
 }  // namespace layer
 }  // namespace xllm

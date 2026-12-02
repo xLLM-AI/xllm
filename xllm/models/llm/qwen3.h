@@ -212,7 +212,7 @@ REGISTER_MODEL_ARGS(qwen3, [&] {
   // For qwen3/2.5 model < 7B,  tie_word_embeddings = true
   LOAD_ARG_OR(tie_word_embeddings, "tie_word_embeddings", false);
 
-  LOAD_ARG_OR(sliding_window, "sliding_window", -1);
+  LOAD_ARG_OR(sliding_window, "sliding_window", 0);
   LOAD_ARG_OR(sliding_window_non_causal, "sliding_window_non_causal", false);
   LOAD_ARG_OR(max_window_layers, "max_window_layers", 28);
 
@@ -242,16 +242,17 @@ REGISTER_MODEL_ARGS(qwen3, [&] {
         0);
   });
 
-  LOAD_ARG_OR_FUNC(use_sliding_window, /*json_name=*/"use_sliding_window", [&] {
-    return args->sliding_window() > 0 &&
-           (args->markov_rank() > 0 || args->dflash2_conv_group_size() > 0 ||
-            json.value_or<int64_t>(
-                std::vector<std::string>{"dflash_config.block_size",
-                                         "block_size",
-                                         "dflash2_block_size",
-                                         "dspark_block_size"},
-                /*default_value=*/0) > 0);
-  });
+  const bool block_draft =
+      args->markov_rank() > 0 || args->dflash2_conv_group_size() > 0 ||
+      json.value_or<int64_t>(
+          std::vector<std::string>{"dflash_config.block_size",
+                                   "block_size",
+                                   "dflash2_block_size",
+                                   "dspark_block_size"},
+          /*default_value=*/0) > 0;
+  if (!json.value_or<bool>("use_sliding_window", block_draft)) {
+    SET_ARG(sliding_window, /*value=*/0);
+  }
 
   LOAD_ARG_OR_FUNC(head_dim, "head_dim", [&] {
     return args->hidden_size() / args->n_heads();

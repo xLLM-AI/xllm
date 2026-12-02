@@ -87,7 +87,7 @@ def test_config_from_dict_reads_dsv4_fields() -> None:
     assert cfg.model_type == "deepseek_v4"
     assert cfg.n_layers == 4
     assert cfg.compress_ratios == [1, 4, 128, 4]
-    assert cfg.window_size == 128
+    assert cfg.sliding_window == 128
     assert cfg.o_lora_rank == 1024
     assert cfg.o_groups == 8
     assert cfg.hc_mult == 4
@@ -423,7 +423,6 @@ def _capture_test_model(
 
     backend = SimpleNamespace(
         reset_forward=MagicMock(),
-        attach_rope_tables=MagicMock(),
         prepare_dsa_metadata_for_forward=MagicMock(),
         select_dsa_layer_rope=MagicMock(),
         localize_dsa_metadata_for_cp=MagicMock(),

@@ -106,10 +106,7 @@ REGISTER_MODEL_ARGS(qwen2, [&] {
   // For Qwen2/2.5 model < 7B,  tie_word_embeddings = true
   LOAD_ARG_OR(tie_word_embeddings, "tie_word_embeddings", false);
 
-  LOAD_ARG_OR(use_sliding_window, "use_sliding_window", false);
-  LOAD_ARG_OR_FUNC(sliding_window, "sliding_window", [&] {
-    return args->max_position_embeddings();
-  });
+  LOAD_SLIDING_WINDOW(args->max_position_embeddings());
   LOAD_ARG_OR(max_window_layers, "max_window_layers", 28);
 
   LOAD_ARG_OR_FUNC(head_dim, "head_dim", [&] {

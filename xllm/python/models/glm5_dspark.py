@@ -64,7 +64,6 @@ class Glm5DSparkConfig(Qwen3DSparkConfig):
         values.update({key: value for key, value in config.items() if value is not None})
         values["head_dim"] = int(values.get("qk_nope_head_dim", 192)) + int(values.get("qk_rope_head_dim", 64))
         values["n_kv_heads"] = 1
-        values["sliding_window"] = max(int(values.get("sliding_window") or 0), 0)
         values.setdefault("tie_word_embeddings", False)
         base = Qwen3DSparkConfig.from_dict(values)
         return cls(

@@ -176,7 +176,7 @@ void update_chunked_prefill_plan_info(std::shared_ptr<PlanInfo> plan_info,
                                       int32_t num_qo_heads,
                                       int32_t num_kv_heads,
                                       int32_t block_size,
-                                      int32_t window_size_left,
+                                      int32_t sliding_window,
                                       bool enable_cuda_graph,
                                       bool causal) {
   CHECK(plan_info->layer_id != -1) << "Need to set layer_id to PlanInfo.";
@@ -239,7 +239,7 @@ void update_chunked_prefill_plan_info(std::shared_ptr<PlanInfo> plan_info,
                                            head_dim_qk,  // head_dim_qk
                                            head_dim_vo,  // head_dim_vo
                                            causal,
-                                           window_size_left,
+                                           sliding_window - 1,
                                            /*fixed_split_size=*/-1,
                                            /*disable_split_kv=*/false,
                                            /*num_colocated_ctas=*/0)
@@ -257,7 +257,7 @@ void update_decode_plan_info(std::shared_ptr<PlanInfo> plan_info,
                              int32_t num_qo_heads,
                              int32_t num_kv_heads,
                              int32_t block_size,
-                             int32_t window_size_left,
+                             int32_t sliding_window,
                              bool enable_cuda_graph,
                              bool use_tensor_core) {
   CHECK(plan_info->layer_id != -1) << "Need to set layer_id to PlanInfo.";
@@ -275,7 +275,7 @@ void update_decode_plan_info(std::shared_ptr<PlanInfo> plan_info,
                                      num_qo_heads,
                                      num_kv_heads,
                                      block_size,
-                                     window_size_left,
+                                     sliding_window,
                                      enable_cuda_graph,
                                      /*causal=*/false);
   } else {
@@ -326,7 +326,7 @@ void update_decode_plan_info(std::shared_ptr<PlanInfo> plan_info,
                                 num_kv_heads,
                                 block_size,
                                 enable_cuda_graph,
-                                window_size_left,
+                                sliding_window - 1,
                                 /*logits_soft_cap=*/0.0,
                                 head_dim_qk,
                                 head_dim_vo,

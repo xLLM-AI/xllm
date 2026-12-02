@@ -72,7 +72,6 @@ class FlashInferAttentionImpl : public BaseAttentionImpl {
  private:
   torch::Tensor float_workspace_buffer_;
   torch::Tensor int_workspace_buffer_;
-  torch::Tensor page_locked_int_workspace_buffer_;
 };
 
 }  // namespace layer

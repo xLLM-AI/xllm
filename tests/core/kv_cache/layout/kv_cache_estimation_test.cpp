@@ -1621,7 +1621,7 @@ TEST(KVCacheEstimationTest, EstimatesDeepSeekV4Pools) {
       .n_layers(3)
       .head_dim(16)
       .index_head_dim(8)
-      .window_size(257)
+      .sliding_window(/*value=*/257)
       .compress_ratios({1, 4, 128});
 
   KVCacheEstimateOptions options;
@@ -1653,7 +1653,7 @@ TEST(KVCacheEstimationTest, DeepSeekV4RejectsBudgetWithoutCompressedCacheUnit) {
       .n_layers(3)
       .head_dim(16)
       .index_head_dim(8)
-      .window_size(128)
+      .sliding_window(/*value=*/128)
       .compress_ratios({1, 4, 128});
 
   constexpr int64_t kSwaCount = 7;
@@ -1683,7 +1683,7 @@ TEST(KVCacheEstimationTest, DeepSeekV4PdPrefillUsesBatchTokenCapacity) {
       .n_layers(3)
       .head_dim(16)
       .index_head_dim(8)
-      .window_size(257)
+      .sliding_window(/*value=*/257)
       .compress_ratios({1, 4, 128});
 
   KVCacheEstimateOptions options;
@@ -1711,7 +1711,7 @@ TEST(KVCacheEstimationTest, DeepSeekV4MixUsesBatchTokenCapacity) {
       .n_layers(3)
       .head_dim(16)
       .index_head_dim(8)
-      .window_size(257)
+      .sliding_window(/*value=*/257)
       .compress_ratios({1, 4, 128});
 
   KVCacheEstimateOptions options;
@@ -1737,7 +1737,7 @@ TEST(KVCacheEstimationTest,
       .n_layers(3)
       .head_dim(16)
       .index_head_dim(8)
-      .window_size(257)
+      .sliding_window(/*value=*/257)
       .compress_ratios({1, 4, 128});
 
   KVCacheEstimateOptions options;
@@ -1765,7 +1765,7 @@ TEST(KVCacheEstimationTest, DeepSeekV4PdDecodeUsesBatchTokenCapacity) {
       .n_layers(3)
       .head_dim(16)
       .index_head_dim(8)
-      .window_size(257)
+      .sliding_window(/*value=*/257)
       .compress_ratios({1, 4, 128});
 
   KVCacheEstimateOptions options;
@@ -1790,7 +1790,7 @@ TEST(KVCacheEstimationTest,
       .n_layers(3)
       .head_dim(16)
       .index_head_dim(8)
-      .window_size(128)
+      .sliding_window(/*value=*/128)
       .compress_ratios({1, 4, 128});
 
   KVCacheEstimateOptions options;
@@ -1821,7 +1821,7 @@ TEST(KVCacheEstimationTest, DeepSeekV4PrefixCacheKeepsOperationalSwaPool) {
       .n_layers(3)
       .head_dim(16)
       .index_head_dim(8)
-      .window_size(257)
+      .sliding_window(/*value=*/257)
       .compress_ratios({1, 4, 128});
 
   KVCacheEstimateOptions options;
@@ -1857,7 +1857,7 @@ TEST(KVCacheEstimationTest,
       .n_layers(43)
       .head_dim(512)
       .index_head_dim(128)
-      .window_size(128)
+      .sliding_window(/*value=*/128)
       .max_seq_len(1048576)
       .compress_ratios(std::move(compress_ratios));
 
@@ -1888,7 +1888,7 @@ TEST(KVCacheEstimationTest,
       .n_layers(3)
       .head_dim(16)
       .index_head_dim(8)
-      .window_size(257)
+      .sliding_window(/*value=*/257)
       .compress_ratios({1, 4, 128});
 
   KVCacheEstimateOptions options;
@@ -1924,7 +1924,7 @@ TEST(KVCacheEstimationTest, InstancePrefillSettingsControlSwaBurstReservation) {
       .n_layers(3)
       .head_dim(16)
       .index_head_dim(8)
-      .window_size(257)
+      .sliding_window(/*value=*/257)
       .compress_ratios({1, 4, 128});
   Options options;
   options.block_size(128)
@@ -1975,7 +1975,7 @@ TEST(KVCacheEstimationTest, DeepSeekV4DecodeKeepsOperationalSwaPool) {
       .n_layers(3)
       .head_dim(16)
       .index_head_dim(8)
-      .window_size(257)
+      .sliding_window(/*value=*/257)
       .compress_ratios({1, 4, 128});
 
   KVCacheEstimateOptions options;
@@ -2002,7 +2002,7 @@ TEST(KVCacheEstimationTest, DeepSeekV4SwaOnlyPrefixKeepsOperationalSwaPool) {
       .n_layers(3)
       .head_dim(16)
       .index_head_dim(8)
-      .window_size(257)
+      .sliding_window(/*value=*/257)
       .compress_ratios({1, 1, 1});
 
   constexpr int64_t kSwaBytesPerBlock = 3 * 128 * 16 * 4;
@@ -2032,7 +2032,7 @@ TEST(KVCacheEstimationTest, EstimatesDeepSeekV4DSparkSwaPool) {
       .n_layers(3)
       .head_dim(16)
       .index_head_dim(8)
-      .window_size(257)
+      .sliding_window(/*value=*/257)
       .compress_ratios({1, 1, 1});
 
   KVCacheEstimateOptions options;
@@ -2059,14 +2059,14 @@ TEST(KVCacheEstimationTest,
       .n_layers(3)
       .head_dim(16)
       .index_head_dim(8)
-      .window_size(257)
+      .sliding_window(/*value=*/257)
       .compress_ratios({1, 4, 128});
   ModelArgs draft_args;
   draft_args.model_type("deepseek_v4_dspark")
       .n_layers(3)
       .head_dim(16)
       .index_head_dim(8)
-      .window_size(257)
+      .sliding_window(/*value=*/257)
       .compress_ratios({1, 1, 1});
 
   KVCacheEstimateOptions target_options;
@@ -2206,7 +2206,7 @@ TEST(KVCacheEstimationTest, EstimatesDeepSeekV41Pools) {
       .n_layers(6)
       .head_dim(16)
       .index_head_dim(8)
-      .window_size(128)
+      .sliding_window(/*value=*/128)
       .compress_ratios({0, 0, 2, 2, 1, 1})
       .kv_source_layer_ids({2, 4});
 
@@ -2235,7 +2235,7 @@ TEST(KVCacheEstimationTest, DeepSeekV41CountsOnlyKvSourceLayersForTokenGroups) {
       .n_layers(6)
       .head_dim(16)
       .index_head_dim(8)
-      .window_size(128)
+      .sliding_window(/*value=*/128)
       .compress_ratios({0, 0, 2, 2, 1, 1})
       .kv_source_layer_ids({2});
 

@@ -60,7 +60,7 @@ class Phi3Config(Phi3CheckpointConfig):
     rms_norm_eps: float = 1e-5
     rope_theta: float = 10000.0
     max_position_embeddings: int = 4096
-    sliding_window: int = -1
+    sliding_window: int = 0
     tp_size: int = 1
     tp_rank: int = 0
     dp_size: int = 1
@@ -86,8 +86,7 @@ class Phi3Config(Phi3CheckpointConfig):
                 raise ValueError(f"{name} must be a finite positive number")
         if isinstance(self.sliding_window, bool) or not isinstance(self.sliding_window, int):
             raise ValueError("sliding_window must be an integer")
-        if self.sliding_window == 0 or self.sliding_window < -1:
-            raise ValueError("sliding_window must be positive, or -1 to disable it")
+        object.__setattr__(self, "sliding_window", max(self.sliding_window, 0))
 
     @classmethod
     def from_dict(cls, config: dict) -> Phi3Config:
@@ -117,6 +116,12 @@ class Phi3Config(Phi3CheckpointConfig):
                 if config.get(field.name) is not None and field.name not in kwargs
             }
         )
+        sliding_window = kwargs.get("sliding_window")
+        # The Phi-3 checkpoint counts history; the backend includes the query token.
+        if config.get("use_sliding_window") is False:
+            kwargs["sliding_window"] = 0
+        elif type(sliding_window) is int and sliding_window > 0:
+            kwargs["sliding_window"] = sliding_window + 1
         cfg = cls(**kwargs)
         world_size = config.get("world_size", cfg.tp_size * cfg.dp_size)
         if isinstance(world_size, bool) or not isinstance(world_size, int) or world_size != cfg.tp_size * cfg.dp_size:
@@ -180,8 +185,7 @@ class Phi3Attention(nn.Module):
             num_kv_heads=self.num_kv_heads,
             head_dim=self.head_dim,
             scale=self.head_dim**-0.5,
-            # The HF mask counts preceding tokens; xLLM counts the current token too.
-            sliding_window=cfg.sliding_window + 1 if cfg.sliding_window > 0 else -1,
+            sliding_window=cfg.sliding_window,
             layer_id=layer_id,
         )
 

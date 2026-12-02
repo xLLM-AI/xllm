@@ -127,7 +127,7 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module,
            "size. n_heads="
         << n_heads << ", local_tp_size=" << dp_local_tp_size;
     hc_mult_ = model_args_.hc_mult();
-    window_size_ = model_args_.window_size_;
+    sliding_window_ = model_args_.sliding_window();
 
     init_rope(model_args_, options);
     init_hadamard(model_args_, options);
@@ -196,7 +196,7 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module,
     auto modified_input_params = input_params.clone().view();
     if (is_empty_dp_rank) {
       layer::fill_dsv4_empty_dp_params(
-          modified_input_params, group_infos_, window_size_);
+          modified_input_params, group_infos_, sliding_window_);
     }
 
     torch::Tensor previous_hidden_states =
@@ -229,7 +229,7 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module,
                                                   positions,
                                                   caches_info_,
                                                   group_infos_,
-                                                  window_size_));
+                                                  sliding_window_));
     }
     layer::AttentionMetadata& attn_metadata =
         *(modified_input_params.attn_metadata);

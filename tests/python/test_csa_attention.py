@@ -37,7 +37,7 @@ def _make_backend(**overrides: object) -> DsaAttentionBackend:
     compress_ratios = [0, 4, 128]
     kwargs = dict(
         compress_ratios=compress_ratios,
-        window_size=128,
+        sliding_window=128,
         n_layers=3,
         num_heads=8,
         attn_head_dim=512,
@@ -153,13 +153,13 @@ def test_prepare_binds_compressed_metadata_to_current_forward(monkeypatch) -> No
 
     prefill = make_metadata(84, True)
     backend.prepare(prefill)
-    backend.prepare_dsa_metadata_for_forward()
+    backend.prepare_dsa_metadata_for_forward(prefill)
     prefill_compressed_metadata = prefill.dsa_metadata
     assert prefill_compressed_metadata.max_query_len == 84
 
     decode = make_metadata(85, False)
     backend.prepare(decode)
-    backend.prepare_dsa_metadata_for_forward()
+    backend.prepare_dsa_metadata_for_forward(decode)
     assert decode.dsa_metadata is not prefill_compressed_metadata
     assert decode.dsa_metadata.max_query_len == 1
     assert prefill.dsa_metadata is prefill_compressed_metadata
@@ -169,7 +169,7 @@ def test_prepare_clamps_target_block_tables_to_draft_groups(monkeypatch) -> None
     """An MTP draft backend consumes only its registered SWA manager table."""
     backend = DsaAttentionBackend(
         compress_ratios=[1],
-        window_size=128,
+        sliding_window=128,
         n_layers=1,
         num_heads=8,
         attn_head_dim=512,
@@ -514,6 +514,8 @@ def test_forward_rope_state_is_owned_by_each_metadata(monkeypatch) -> None:
         lambda compressed_metadata, metadata=None: None,
     )
 
+    rope_cache = torch.arange(256 * 8, dtype=torch.float32).view(256, 8)
+
     def make_metadata(kv_len: int, q_len: int) -> SimpleNamespace:
         return SimpleNamespace(
             multi_block_tables=[],
@@ -522,35 +524,18 @@ def test_forward_rope_state_is_owned_by_each_metadata(monkeypatch) -> None:
             is_prefill=q_len > 1,
             is_chunked_prefill=False,
             dsa_metadata=None,
-            dsa_positions=None,
-            dsa_cos_sin=None,
-            dsa_c4_cos_sin=None,
-            dsa_c128_cos_sin=None,
+            dsa_positions=torch.arange(kv_len - q_len, kv_len),
+            dsa_cos_sin=rope_cache,
+            dsa_c4_cos_sin=rope_cache,
+            dsa_c128_cos_sin=rope_cache,
             dsa_graph_block_table_cols=0,
             dsa_graph_mode=False,
         )
 
-    rope_cache = torch.arange(256 * 8, dtype=torch.float32).view(256, 8)
     prefill = make_metadata(84, 84)
     backend.prepare(prefill)
-    backend.attach_rope_tables(
-        torch.arange(84),
-        rope_cache,
-        csa_cos_sin=rope_cache,
-        hca_cos_sin=rope_cache,
-        metadata=prefill,
-    )
-
     decode = make_metadata(85, 1)
     backend.prepare(decode)
-    backend.attach_rope_tables(
-        torch.tensor([84]),
-        rope_cache,
-        csa_cos_sin=rope_cache,
-        hca_cos_sin=rope_cache,
-        metadata=decode,
-    )
-
     backend.prepare_dsa_metadata_for_forward(prefill)
 
     assert prefill.dsa_metadata.input_positions.numel() == 84

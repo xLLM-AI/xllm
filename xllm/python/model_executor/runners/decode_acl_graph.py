@@ -47,12 +47,12 @@ from xllm.python.attention.backend import (
     AttentionMetadata,
     LayerCache,
 )
-from xllm.python.attention.block_draft_window import block_draft_model_window_context
 from xllm.python.attention.expanded_decode_metadata import (
     ExpandedDecodeMetadata,
     resolve_expanded_decode_metadata,
 )
 from xllm.python.attention.mla_index_context import is_compact_kpool_tail
+from xllm.python.attention.npu_paged_attention import NpuPagedAttentionBackend
 from xllm.python.attention.paged_kv_metadata import (
     build_row_aligned_paged_kv_metadata,
     is_row_aligned_paged_kv,
@@ -199,9 +199,6 @@ class DecodeAclGraphRunner(AclGraphRunner):
         self.num_speculative_tokens = num_speculative_tokens
         self._is_spec_draft = is_spec_draft
         self.captures_kv_writes = is_spec_draft and speculative_algorithm.lower() in ("dflash", "dflash2", "dspark")
-        self._windowed_decode = (
-            not getattr(attention_backend, "is_mla", False) and block_draft_model_window_context(model) is not None
-        )
         self._max_capture_tokens: int | None = getattr(model, "graph_capture_token_limit", None)
         self._enable_decode_no_padding = enable_graph_mode_decode_no_padding
         # New exact shapes can arrive while native input preparation copies
@@ -2119,7 +2116,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
             return None
         if not self._valid_paged_metadata(metadata, sequence_count):
             return None
-        if self._query_ends(metadata, sequence_count, query_width) is None:
+        if not self._valid_query_ends(metadata, sequence_count, query_width):
             return None
         if block_table.shape[1] <= 0:
             return None
@@ -2139,36 +2136,40 @@ class DecodeAclGraphRunner(AclGraphRunner):
             if group_tokens > self.max_batch:
                 return None
             padded_sequences = min(_decode_bucket(group_tokens // query_width), self.max_batch // query_width)
-        page_size = self._logical_page_size
-        if page_size <= 0:
-            raise ValueError("Request-row decode ACL graph page size must be positive")
-        if self._windowed_decode:
-            # Only the logical source table spans the model.
-            page_table_capacity = max(1, (self.max_model_len + page_size - 1) // page_size)
-        else:
-            # Reuse the startup FIA workspace for smaller requests.
-            warmup_context_len = min(self.max_model_len, page_size * REQUEST_DECODE_WARMUP_CONTEXT_PAGES)
-            max_kv_len = max(max(map(int, host_kv_lens)), warmup_context_len + query_width)
-            required_pages = (max_kv_len + page_size - 1) // page_size
-            page_table_capacity = 1 << (required_pages - 1).bit_length()
+        page_table_capacity = self._windowed_page_capacity()
+        if page_table_capacity is None:
+            page_table_capacity = self._request_decode_page_capacity(query_width, max(map(int, host_kv_lens)))
         layout = RequestDecodeGraphLayout(query_width, padded_sequences, page_table_capacity)
         return DecodeAclGraphPreparation(
             metadata=metadata, padded_batch_size=layout.padded_token_count, request_layout=layout
         )
 
+    def _windowed_page_capacity(self) -> int | None:
+        backend = self.attention_backend
+        if isinstance(backend, NpuPagedAttentionBackend) and not backend.is_mla and backend.sliding_window > 0:
+            page_size = self._logical_page_size
+            return max(1, (self.max_model_len + page_size - 1) // page_size)
+        return None
+
+    def _request_decode_page_capacity(self, query_width: int, kv_length: int) -> int:
+        page_size = self._logical_page_size
+        warmup_length = min(self.max_model_len, page_size * REQUEST_DECODE_WARMUP_CONTEXT_PAGES)
+        required_pages = (max(kv_length, warmup_length + query_width) + page_size - 1) // page_size
+        return 1 << (required_pages - 1).bit_length()
+
     @staticmethod
-    def _query_ends(metadata: AttentionMetadata, sequence_count: int, query_width: int) -> range | None:
+    def _valid_query_ends(metadata: AttentionMetadata, sequence_count: int, query_width: int) -> bool:
         host_ends = getattr(metadata, "q_cu_seq_lens_host_values", None)
         if host_ends is None:
-            return None
+            return False
         values = iter(host_ends)
         if len(host_ends) == sequence_count + 1:
             if next(values) != 0:
-                return None
+                return False
         elif len(host_ends) != sequence_count:
-            return None
+            return False
         ends = range(query_width, (sequence_count + 1) * query_width, query_width)
-        return ends if all(map(eq, values, ends)) else None
+        return all(map(eq, values, ends))
 
     @staticmethod
     def _valid_paged_metadata(metadata: AttentionMetadata, sequence_count: int) -> bool:
@@ -2221,22 +2222,11 @@ class DecodeAclGraphRunner(AclGraphRunner):
         local_key = self._request_graph_key(input_ids, layout)
         local_pages = local_key[2]
         tiers: tuple[int, ...] = ()
-        if is_graph_warmup and not self._windowed_decode:
-            page_size = self._logical_page_size
-            # Request-level KV tables use power-of-two capacities. Include
-            # the short-model lookahead so startup and runtime select the same keys.
-            model_pages = (self.max_model_len + page_size - 1) // page_size
-            warmup_length = min(self.max_model_len, page_size * REQUEST_DECODE_WARMUP_CONTEXT_PAGES)
-            warmup_pages = (warmup_length + query_width + page_size - 1) // page_size
-            max_pages = 1 << (max(model_pages, warmup_pages) - 1).bit_length()
-            tiers = request_decode_kv_capacity_buckets(
-                page_size,
-                max_pages,
-                query_width,
-            )
-            # Model-wide tiers have the same order/count on every DP rank.
-            # Keep the current local capacity as a separate final step: a
-            # rank-local union would mismatch collectives for unequal shards.
+        if is_graph_warmup and self._windowed_page_capacity() is None:
+            max_pages = self._request_decode_page_capacity(query_width, self.max_model_len)
+            tiers = request_decode_kv_capacity_buckets(self._logical_page_size, max_pages, query_width)
+            # Keep model-wide tiers and the local capacity separate so DP ranks
+            # warm up the same number of variants in the same order.
         for pages in (*tiers, local_pages):
             capacity_key = (*local_key[:2], pages, *local_key[3:])
             # Peer variants belong to the complete capacity-specific key.
@@ -2277,8 +2267,6 @@ class DecodeAclGraphRunner(AclGraphRunner):
         token_count = sequence_count * query_width
         device = input_ids.device
         page_size = self._logical_page_size
-        if page_size <= 0:
-            raise ValueError("Request-row decode ACL graph page size must be positive")
         kv_capacity = page_table_capacity * page_size
         query_ends = [query_width * (index + 1) for index in range(sequence_count)]
         static_block_table = torch.zeros(
@@ -2358,7 +2346,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
             or positions.shape != input_ids.shape
             or metadata.slot_mapping.shape != input_ids.shape
             or metadata.kv_seq_lens.shape != (sequence_count,)
-            or self._query_ends(metadata, sequence_count, query_width) is None
+            or not self._valid_query_ends(metadata, sequence_count, query_width)
         ):
             raise ValueError("Request-row decode ACL graph query layout changed within a graph bucket")
         if not self._valid_paged_metadata(metadata, sequence_count):
@@ -2367,7 +2355,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
         if kv_host is None or len(kv_host) != sequence_count:
             raise ValueError("Request-row decode ACL graph requires one Host KV length per sequence")
         page_size = self._logical_page_size
-        if page_size <= 0 or min(kv_host) <= 0:
+        if min(kv_host) <= 0:
             raise ValueError("Request-row decode ACL graph Host KV lengths must be positive")
         page_counts = [(length + page_size - 1) // page_size for length in kv_host]
         live_pages = max(page_counts)

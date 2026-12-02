@@ -317,7 +317,7 @@ int64_t dsv4_swa_block_count(const ModelArgs& model_args,
                              const KVCacheEstimateOptions& options) {
   const int64_t block_size = options.block_size;
   const int64_t swa_blocks_per_seq =
-      get_swa_blocks_per_seq(model_args.window_size(), block_size);
+      get_swa_blocks_per_seq(model_args.sliding_window(), block_size);
   const int64_t max_seqs =
       std::max(options.max_seqs_per_batch, static_cast<int64_t>(1));
   int64_t burst_budget =

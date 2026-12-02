@@ -553,8 +553,8 @@ void build_deepseek_v4_sparse_metadata(DSAMetadata& dsa,
             dsa.block_tables.front().front(),
             max_seqlen_kv,
             tp_num_heads,
-            /*page_size=*/args.window_size(),
-            /*visible_window=*/args.window_size() +
+            /*page_size=*/args.sliding_window(),
+            /*visible_window=*/args.sliding_window() +
                 params.meta.num_speculative_tokens);
     return;
   }
@@ -584,7 +584,7 @@ void build_deepseek_v4_sparse_metadata(DSAMetadata& dsa,
       .max_seqlen_kv = max_seqlen_kv,
       .ori_mask_mode = 4,
       .cmp_mask_mode = 3,
-      .ori_win_left = std::max<int64_t>(args.window_size() - 1, /*b=*/0),
+      .ori_win_left = std::max<int64_t>(args.sliding_window() - 1, /*b=*/0),
       .layout_q = "TND",
       .layout_kv = "PA_ND",
       .has_ori_kv = true,
@@ -652,7 +652,7 @@ DSAttentionImpl::DSAttentionImpl(const ModelContext& context,
   index_n_heads_ = args.index_n_heads();
   index_head_dim_ = args.index_head_dim();
   index_topk_ = args.index_topk();
-  ori_win_left_ = std::max<int64_t>(args.window_size() - 1, /*b=*/0);
+  ori_win_left_ = std::max<int64_t>(args.sliding_window() - 1, /*b=*/0);
   const auto& compress_ratios = args.compress_ratios();
   CHECK_GE(layer_id, 0) << "DSAttention requires valid layer_id, got "
                         << layer_id;

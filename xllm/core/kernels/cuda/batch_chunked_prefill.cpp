@@ -27,14 +27,13 @@ void batch_chunked_prefill(const std::string& uri,
                            ffi::Array<int64_t> plan_info,
                            torch::Tensor float_workspace_buffer,
                            torch::Tensor int_workspace_buffer,
-                           torch::Tensor page_locked_int_workspace_buffer,
                            torch::Tensor query,
                            torch::Tensor k_cache,
                            torch::Tensor v_cache,
                            torch::Tensor paged_kv_indptr,
                            torch::Tensor paged_kv_indices,
                            torch::Tensor paged_kv_last_page_len,
-                           int64_t window_left,
+                           int64_t sliding_window,
                            double sm_scale,
                            torch::Tensor output,
                            std::optional<torch::Tensor>& output_lse,
@@ -57,9 +56,6 @@ void batch_chunked_prefill(const std::string& uri,
     qo_indptr_to_use = qo_indptr_host.to(torch::kCUDA);
   }
 
-  torch::Tensor v_scale = torch::Tensor();
-  auto [scale_v_tensor, scale_v_scalar] = split_scale_param(v_scale);
-
   get_function(uri, "paged_run")(
       to_ffi_tensor(float_workspace_buffer),
       to_ffi_tensor(int_workspace_buffer),
@@ -76,7 +72,7 @@ void batch_chunked_prefill(const std::string& uri,
                              : ffi::Optional<ffi::Tensor>(),
       /*mask_mode_code=*/causal ? 1 : 0,  // CAUSAL or NON_CAUSAL
       /*kv_layout_code=*/0,               // NHD layout
-      window_left,
+      sliding_window - 1,
       support_pdl(),
       /*maybe_custom_mask=*/ffi::Optional<ffi::Tensor>(),
       /*maybe_mask_indptr=*/ffi::Optional<ffi::Tensor>(),

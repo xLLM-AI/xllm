@@ -37,21 +37,20 @@ namespace {
 constexpr int64_t kIndexC4Ratio = 4;
 constexpr int64_t kC128Ratio = 128;
 
-void build_compressed_pad_positions(const torch::Tensor& input_positions,
-                                    int64_t ratio,
-                                    int32_t batch_size,
-                                    int64_t num_tokens,
-                                    torch::Tensor& out) {
+torch::Tensor build_compressed_pad_positions(
+    const torch::Tensor& input_positions,
+    int64_t ratio,
+    int32_t batch_size) {
   torch::Tensor mask = ((input_positions + 1) % ratio).eq(0);
   torch::Tensor cmp_pos = input_positions.index({mask});
   cmp_pos = (cmp_pos + 1) - ratio;
+  const int64_t num_tokens = input_positions.size(/*dim=*/0);
   const int64_t target = std::min(num_tokens, num_tokens / ratio + batch_size);
   const int64_t pad_right = target - cmp_pos.size(0);
   if (pad_right > 0) {
-    out = torch::cat({cmp_pos, torch::zeros({pad_right}, cmp_pos.options())});
-  } else {
-    out = cmp_pos.slice(0, 0, target);
+    return torch::cat({cmp_pos, torch::zeros({pad_right}, cmp_pos.options())});
   }
+  return cmp_pos.slice(/*dim=*/0, /*start=*/0, target);
 }
 
 std::vector<int32_t> seq_lens_to_vec(const torch::Tensor& tensor,
@@ -78,16 +77,12 @@ torch::Tensor sanitize_swa_table(const torch::Tensor& table,
                                  int32_t block_size,
                                  const std::vector<int32_t>& ctx_lens,
                                  const std::vector<int32_t>& q_lens,
-                                 int32_t batch_size,
-                                 int64_t window_size) {
+                                 int64_t sliding_window) {
   if (!table.defined()) {
     return table;
   }
   CHECK_GT(block_size, 0) << "SWA block_size must be positive.";
-  CHECK_EQ(static_cast<int32_t>(ctx_lens.size()), batch_size)
-      << "SWA ctx_lens size must match batch_size.";
-  CHECK_EQ(static_cast<int32_t>(q_lens.size()), batch_size)
-      << "SWA q_lens size must match batch_size.";
+  const int64_t batch_size = ctx_lens.size();
   CHECK_EQ(table.dim(), 2) << "SWA block table must be 2D.";
   CHECK_GE(table.size(0), batch_size)
       << "SWA block table rows must cover the active batch.";
@@ -95,11 +90,8 @@ torch::Tensor sanitize_swa_table(const torch::Tensor& table,
   torch::Tensor contig_table = table.contiguous();
   auto table_acc = contig_table.accessor<int32_t, 2>();
   const int64_t cols = contig_table.size(1);
-  const int64_t block_size_i64 = static_cast<int64_t>(block_size);
-  const int64_t window_left =
-      window_size > 0 ? std::max<int64_t>(window_size - 1, 0) : 0;
 
-  for (int32_t seq = 0; seq < batch_size; ++seq) {
+  for (int64_t seq = 0; seq < batch_size; ++seq) {
     const int64_t ctx_len = static_cast<int64_t>(ctx_lens[seq]);
     if (ctx_len <= 0) {
       continue;
@@ -110,10 +102,10 @@ torch::Tensor sanitize_swa_table(const torch::Tensor& table,
       continue;
     }
     const int64_t q_start = ctx_len - q_len;
-    const int64_t live_token_begin =
-        std::max<int64_t>(0, q_start - window_left);
-    const int64_t live_col_begin = live_token_begin / block_size_i64;
-    const int64_t live_col_end = (ctx_len - 1) / block_size_i64;
+    const int64_t live_token_begin = std::max<int64_t>(
+        q_start - (std::max<int64_t>(sliding_window, /*b=*/1) - 1), /*b=*/0);
+    const int64_t live_col_begin = live_token_begin / block_size;
+    const int64_t live_col_end = (ctx_len - 1) / block_size;
 
     CHECK_LT(live_col_end, cols)
         << "SWA absolute block table is too short for the live window. seq="
@@ -182,7 +174,7 @@ AttentionMetadata DSAMetadataBuilderMlu::build(
     const torch::Tensor& positions,
     const std::vector<std::vector<DSACacheInfo>>& caches_info,
     const std::vector<DSAGroupInfo>& group_infos,
-    int64_t window_size) {
+    int64_t sliding_window) {
   // 1. Build base AttentionMetadata (q_cu_seq_lens, block_table, etc.)
   AttentionMetadata attn_metadata =
       AttentionMetadataBuilder::build(params, /*enable_mla=*/true);
@@ -200,7 +192,7 @@ AttentionMetadata DSAMetadataBuilderMlu::build(
                    positions,
                    caches_info,
                    group_infos,
-                   window_size,
+                   sliding_window,
                    *dsa_metadata);
 
   // 4. Sync canonical DSA sequence metadata to AttentionMetadata.
@@ -218,7 +210,7 @@ void DSAMetadataBuilderMlu::build_dsa_fields(
     const torch::Tensor& positions,
     const std::vector<std::vector<DSACacheInfo>>& caches_info,
     const std::vector<DSAGroupInfo>& group_infos,
-    int64_t window_size,
+    int64_t sliding_window,
     DSAMetadata& dsa) {
   const bool is_decode = params.meta.batch_forward_type.is_decode();
   const int32_t batch_size = params.meta.num_sequences;
@@ -231,7 +223,10 @@ void DSAMetadataBuilderMlu::build_dsa_fields(
   build_seq_lengths(attn_metadata, batch_size, dsa, q_lens_vec, kv_lens_vec);
 
   if (positions.defined() && !is_decode) {
-    build_positions(params, batch_size, dsa);
+    dsa.c4_pad_positions =
+        build_compressed_pad_positions(positions, kIndexC4Ratio, batch_size);
+    dsa.c128_pad_positions =
+        build_compressed_pad_positions(positions, kC128Ratio, batch_size);
   }
 
   // --- Block tables / slots expansion ---
@@ -287,8 +282,7 @@ void DSAMetadataBuilderMlu::build_dsa_fields(
                                         group_infos[m].block_size,
                                         ctx_lens,
                                         q_lens_vec,
-                                        batch_size,
-                                        window_size);
+                                        sliding_window);
       } else {
         proc_bt[m] = sanitize_block_table(proc_bt[m]);
       }
@@ -714,31 +708,6 @@ void DSAMetadataBuilderMlu::build_seq_lengths(
         static_cast<int64_t>(kv_lens_vec[static_cast<size_t>(i)]) -
         q_lens_vec[static_cast<size_t>(i)];
   }
-}
-
-void DSAMetadataBuilderMlu::build_positions(const ModelParamsView& params,
-                                            int32_t batch_size,
-                                            DSAMetadata& dsa_metadata) {
-  (void)params;
-  if (!dsa_metadata.input_positions.defined()) {
-    return;
-  }
-
-  const torch::Tensor input_positions = dsa_metadata.input_positions;
-  const int64_t num_tokens = input_positions.size(0);
-
-  // C4 / C128 compressed positions share the same construction; only the
-  // compression ratio differs.
-  build_compressed_pad_positions(input_positions,
-                                 /*ratio=*/kIndexC4Ratio,
-                                 batch_size,
-                                 num_tokens,
-                                 dsa_metadata.c4_pad_positions);
-  build_compressed_pad_positions(input_positions,
-                                 /*ratio=*/kC128Ratio,
-                                 batch_size,
-                                 num_tokens,
-                                 dsa_metadata.c128_pad_positions);
 }
 
 }  // namespace xllm::layer

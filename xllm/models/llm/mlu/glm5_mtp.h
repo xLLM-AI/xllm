@@ -38,8 +38,7 @@ REGISTER_MODEL_ARGS(
         return std::vector<int>{154820, 154827, 154829};
       });
       LOAD_ARG_OR(bos_token_id, "bos_token_id", 0);
-      LOAD_ARG_OR(use_sliding_window, "use_sliding_window", false);
-      LOAD_ARG_OR(sliding_window, "sliding_window", 4096);
+      LOAD_SLIDING_WINDOW(/*default_value=*/4096);
       LOAD_ARG_OR(max_window_layers, "max_window_layers", 78);
 
       // MoE parameters

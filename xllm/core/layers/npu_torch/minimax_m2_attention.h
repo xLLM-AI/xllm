@@ -46,7 +46,6 @@ class MiniMaxM2AttentionImpl : public torch::nn::Module {
   int64_t head_dim_ = 0;
   int64_t q_size_ = 0;
   int64_t kv_size_ = 0;
-  int64_t sliding_window_ = -1;
   float scaling_ = 1.0f;
   layer::QKVParallelLinear qkv_proj_{nullptr};
   layer::RowParallelLinear o_proj_{nullptr};

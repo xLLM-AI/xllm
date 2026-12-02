@@ -64,6 +64,9 @@ class Qwen2Config:
     dp_size: int = 1
     dp_rank: int = 0
 
+    def __post_init__(self) -> None:
+        self.sliding_window = max(self.sliding_window, 0)
+
     @classmethod
     def from_dict(cls, d: dict) -> Qwen2Config:
         kwargs = {field.name: d[field.name] for field in fields(cls) if d.get(field.name) is not None}
@@ -74,6 +77,8 @@ class Qwen2Config:
         ):
             if field not in kwargs and d.get(key) is not None:
                 kwargs[field] = d[key]
+        if d.get("use_sliding_window") is False:
+            kwargs["sliding_window"] = 0
         cfg = cls(**kwargs)
         # HF fallbacks: absent kv heads means MHA, absent head_dim is derived.
         if "n_kv_heads" not in kwargs:

@@ -146,74 +146,40 @@ def _normalize_compress_ratio(ratio: int) -> int:
     return 1 if ratio <= 1 else ratio
 
 
-def _register_dsa_group(
-    group_infos: list[DSAGroupInfo],
-    group_key_map: dict[tuple[int, int, int], int],
-    cache_type: int,
-    ratio: int,
-    block_size: int,
-) -> int:
-    key = (ratio, cache_type, block_size)
-    gid = group_key_map.get(key)
-    if gid is not None:
-        return gid
-    gid = len(group_infos)
-    group_key_map[key] = gid
-    group_infos.append(DSAGroupInfo(cache_type, ratio, block_size))
-    return gid
-
-
 def build_cache_specs(
     compress_ratios: Sequence[int],
-    window_size: int,
+    sliding_window: int,
     n_layers: int,
 ) -> tuple[list[list[DSACacheInfo]], list[DSAGroupInfo]]:
     """Register SWA first, followed by token groups in first-use order."""
     base_block_size = 128
-    group_infos: list[DSAGroupInfo] = []
-    group_key_map: dict[tuple[int, int, int], int] = {}
-
-    _register_dsa_group(group_infos, group_key_map, DSA_CACHE_SLIDING_WINDOW, 1, window_size)
+    swa = (DSA_CACHE_SLIDING_WINDOW, 1, sliding_window)
+    groups: dict[tuple[int, int, int], int] = {swa: 0}
     for ratio in compress_ratios:
         cr = _normalize_compress_ratio(ratio)
         if cr in (4, 128):
-            _register_dsa_group(group_infos, group_key_map, DSA_CACHE_TOKEN, cr, base_block_size)
+            groups.setdefault((DSA_CACHE_TOKEN, cr, base_block_size), len(groups))
 
-    caches_info: list[list[DSACacheInfo]] = [[] for _ in range(n_layers)]
+    caches_info: list[list[DSACacheInfo]] = []
     for layer_id in range(n_layers):
         cr = compress_ratios[layer_id] if layer_id < len(compress_ratios) else 1
         cr = _normalize_compress_ratio(cr)
 
         if cr == 1:
-            entries = [(DSA_CACHE_SLIDING_WINDOW, 1, window_size)]
+            entries = [swa]
         elif cr == 4:
             # cmp_kv, cmp_index, swa, kv_state, score_state, idx_kv,
             # idx_score, indexer_scale.
-            entries = [
-                (DSA_CACHE_TOKEN, 4, base_block_size),
-                (DSA_CACHE_TOKEN, 4, base_block_size),
-                (DSA_CACHE_SLIDING_WINDOW, 1, window_size),
-                (DSA_CACHE_SLIDING_WINDOW, 1, window_size),
-                (DSA_CACHE_SLIDING_WINDOW, 1, window_size),
-                (DSA_CACHE_SLIDING_WINDOW, 1, window_size),
-                (DSA_CACHE_SLIDING_WINDOW, 1, window_size),
-                (DSA_CACHE_TOKEN, 4, base_block_size),
-            ]
+            token = (DSA_CACHE_TOKEN, 4, base_block_size)
+            entries = [token, token, *([swa] * 5), token]
         elif cr == 128:
-            entries = [
-                (DSA_CACHE_TOKEN, 128, base_block_size),
-                (DSA_CACHE_SLIDING_WINDOW, 1, window_size),
-                (DSA_CACHE_SLIDING_WINDOW, 1, window_size),
-                (DSA_CACHE_SLIDING_WINDOW, 1, window_size),
-            ]
+            entries = [(DSA_CACHE_TOKEN, 128, base_block_size), swa, swa, swa]
         else:
             entries = []
 
-        for cache_type, ratio, block_size in entries:
-            gid = _register_dsa_group(group_infos, group_key_map, cache_type, ratio, block_size)
-            caches_info[layer_id].append(DSACacheInfo(gid, cache_type, ratio, block_size))
+        caches_info.append([DSACacheInfo(groups[group_key], *group_key) for group_key in entries])
 
-    return caches_info, group_infos
+    return caches_info, [DSAGroupInfo(*group_key) for group_key in groups]
 
 
 def last_ring_writes(
@@ -240,45 +206,34 @@ def last_ring_writes(
 def build_deepseek_v41_cache_config(
     compress_ratios: Sequence[int],
     kv_source_layer_ids: Sequence[int],
-    window_size: int,
+    sliding_window: int,
     n_layers: int,
 ) -> tuple[list[list[DSACacheInfo]], list[DSAGroupInfo]]:
     base_block_size = 128
-    group_infos: list[DSAGroupInfo] = []
-    group_key_map: dict[tuple[int, int, int], int] = {}
-
-    _register_dsa_group(group_infos, group_key_map, DSA_CACHE_SLIDING_WINDOW, 1, window_size)
-    kv_sources = {int(source) for source in kv_source_layer_ids}
-    token_ratios: set[int] = set()
-    for source in kv_sources:
+    swa = (DSA_CACHE_SLIDING_WINDOW, 1, sliding_window)
+    groups: dict[tuple[int, int, int], int] = {swa: 0}
+    source_ratios: dict[int, int] = {}
+    for source in set(map(int, kv_source_layer_ids)):
         if not 0 <= source < n_layers:
             raise ValueError(f"kv source layer {source} is outside the model's {n_layers} layers")
         ratio = int(compress_ratios[source]) if source < len(compress_ratios) else 0
         if ratio <= 0:
             raise ValueError(f"kv source layer {source} must have a positive compress ratio")
-        token_ratios.add(ratio)
-    for ratio in sorted(token_ratios):
-        _register_dsa_group(group_infos, group_key_map, DSA_CACHE_TOKEN, ratio, base_block_size)
+        source_ratios[source] = ratio
+    for ratio in sorted(set(source_ratios.values())):
+        groups[(DSA_CACHE_TOKEN, ratio, base_block_size)] = len(groups)
 
-    caches_info: list[list[DSACacheInfo]] = [[] for _ in range(n_layers)]
+    caches_info: list[list[DSACacheInfo]] = []
     for layer_id in range(n_layers):
-        ratio = int(compress_ratios[layer_id]) if layer_id < len(compress_ratios) else 0
-        entries: list[tuple[int, int, int]]
-        if layer_id in kv_sources and ratio > 0:
-            entries = [
-                (DSA_CACHE_TOKEN, ratio, base_block_size),
-                (DSA_CACHE_TOKEN, ratio, base_block_size),
-                (DSA_CACHE_SLIDING_WINDOW, 1, window_size),
-            ]
-            if ratio > 1:
-                entries.append((DSA_CACHE_SLIDING_WINDOW, 1, window_size))
-                entries.append((DSA_CACHE_SLIDING_WINDOW, 1, window_size))
+        if source_ratio := source_ratios.get(layer_id):
+            token = (DSA_CACHE_TOKEN, source_ratio, base_block_size)
+            entries = [token, token, swa]
+            if source_ratio > 1:
+                entries.extend((swa, swa))
         else:
-            entries = [(DSA_CACHE_SLIDING_WINDOW, 1, window_size)]
-        for cache_type, entry_ratio, block_size in entries:
-            gid = _register_dsa_group(group_infos, group_key_map, cache_type, entry_ratio, block_size)
-            caches_info[layer_id].append(DSACacheInfo(gid, cache_type, entry_ratio, block_size))
-    return caches_info, group_infos
+            entries = [swa]
+        caches_info.append([DSACacheInfo(groups[group_key], *group_key) for group_key in entries])
+    return caches_info, [DSAGroupInfo(*group_key) for group_key in groups]
 
 
 class DsaMetadataBuilder:

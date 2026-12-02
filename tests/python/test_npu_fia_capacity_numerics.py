@@ -103,7 +103,9 @@ def _assert_fia_capacity_graphs(
     value = values_host.to(device)
     graph_rows = 4 if padded else rows
     query = torch.zeros(graph_rows, heads, dimension, device=device, dtype=torch.bfloat16)
-    backend = NpuPagedAttentionBackend(heads, 1, dimension, dimension**-0.5, 0, False, device, torch.bfloat16)
+    backend = NpuPagedAttentionBackend(
+        heads, 1, dimension, dimension**-0.5, 0, False, device, torch.bfloat16, causal=not prefill
+    )
     cache = LayerCache(key=key, value=value)
     backend.bind_kv_caches([cache])
     captured_owners: list[tuple[weakref.ReferenceType[torch.Tensor], ...]] = []
@@ -128,9 +130,8 @@ def _assert_fia_capacity_graphs(
         def forward(self, tokens: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
             metadata = get_forward_context().metadata
             if prefill:
-                layer = SimpleNamespace(causal=False, fia_sparse_mode=0, sliding_window=0)
-                return backend._prefill(query, query, query, key, value, metadata, tokens.numel(), layer)
-            return backend._decode(query, key, value, metadata, tokens.numel())
+                return backend._prefill(query, query, query, key, value, metadata)
+            return backend._decode(query, key, value, metadata)
 
     tokens = torch.zeros(rows, device=device, dtype=torch.int32)
     positions = torch.zeros_like(tokens)

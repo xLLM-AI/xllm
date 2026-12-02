@@ -106,8 +106,7 @@ inline void load_model_args(const JsonReader& json,
   LOAD_ARG_OR(eos_token_id, "eos_token_id", 151643);
   LOAD_ARG_OR(rope_theta, "rope_theta", 640000.0f);
   LOAD_ARG_OR(tie_word_embeddings, "tie_word_embeddings", false);
-  LOAD_ARG_OR(use_sliding_window, "use_sliding_window", false);
-  LOAD_ARG_OR(sliding_window, "sliding_window", 32768);
+  LOAD_SLIDING_WINDOW(/*default_value=*/32768);
   LOAD_ARG_OR(max_window_layers, "max_window_layers", 32);
 
   // MiMo supports num_nextn_predict_layers for MTP (Multi-Token Prediction)

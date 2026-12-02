@@ -44,8 +44,6 @@ REGISTER_MODEL_ARGS(glm5_dspark, [&] {
   SET_ARG(rotary_dim, args->qk_rope_head_dim());
   SET_ARG(index_topk, 0);
   SET_ARG(num_nextn_predict_layers, 0);
-  SET_ARG(use_sliding_window, false);
-  SET_ARG(sliding_window, -1);
   SET_ARG(tie_word_embeddings, false);
   LOAD_ARG_OR(markov_rank, "markov_rank", 256);
 });
