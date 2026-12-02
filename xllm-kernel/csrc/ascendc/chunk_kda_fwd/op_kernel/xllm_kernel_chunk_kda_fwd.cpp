@@ -1,6 +1,5 @@
 // Copyright 2026 The xLLM Authors.
-// Adapted from flash-linear-attention-npu; see kda_common/LICENSE.txt and
-// SOURCE.txt.
+// Adapted from flash-linear-attention-npu; see kda_common/LICENSE.txt.
 
 #include "csrc/ascendc/chunk_kda_fwd/op_kernel/chunk_kda_fwd_common.h"
 #include "kernel_operator.h"

@@ -1,5 +1,0 @@
-Source: https://github.com/flashserve/flash-linear-attention-npu
-Revision: 36e67d2decea70745554f7aebf9a6a29e9168a91
-Path: fla/ops/ascendc/kda/chunk_kda_fwd_prepare
-Adaptation: package-owned operator/ACLNN names, local includes, forward-only template selection and build integration.
-Original file notices are retained. See kda_common/LICENSE.txt and CANN_LICENSE.txt.

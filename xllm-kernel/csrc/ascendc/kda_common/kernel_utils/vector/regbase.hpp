@@ -1,6 +1,5 @@
 // Copyright 2026 The xLLM Authors.
-// Adapted from flash-linear-attention-npu; see kda_common/LICENSE.txt and
-// SOURCE.txt.
+// Adapted from flash-linear-attention-npu; see kda_common/LICENSE.txt.
 
 using namespace AscendC::MicroAPI;
 

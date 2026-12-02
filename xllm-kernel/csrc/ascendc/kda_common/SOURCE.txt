@@ -1,4 +1,0 @@
-Source: https://github.com/flashserve/flash-linear-attention-npu
-Revision: 36e67d2decea70745554f7aebf9a6a29e9168a91
-Paths: common/include/tiling_base, fla/ops/ascendc/common/kernel_utils, gdn/chunk_gdn_fwd/chunk_gated_delta_rule_fwd_h/op_kernel
-Adaptation: local includes, isolated tiling namespace, unused debug includes removed. Original notices retained.

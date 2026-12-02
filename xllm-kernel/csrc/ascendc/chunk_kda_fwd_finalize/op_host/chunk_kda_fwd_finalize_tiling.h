@@ -1,6 +1,5 @@
 // Copyright 2026 The xLLM Authors.
-// Adapted from flash-linear-attention-npu; see kda_common/LICENSE.txt and
-// SOURCE.txt.
+// Adapted from flash-linear-attention-npu; see kda_common/LICENSE.txt.
 
 #ifndef CHUNK_KDA_FWD_FINALIZE_TILING_H
 #define CHUNK_KDA_FWD_FINALIZE_TILING_H

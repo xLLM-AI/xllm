@@ -132,8 +132,6 @@ if (npu_spec := find_spec("torch_npu")) is not None:
                 kda = source / "kda_common"
                 shutil.copy2(kda / "LICENSE.txt", vendor / "KDA_LICENSE.txt")
                 shutil.copy2(kda / "CANN_LICENSE.txt", vendor / "KDA_CANN_LICENSE.txt")
-                for provenance in sorted(source.glob("*/SOURCE.txt")):
-                    shutil.copy2(provenance, vendor / f"{provenance.parent.name}_SOURCE.txt")
                 paths = [Path(self.build_lib)]
                 if self.inplace:
                     paths.append(Path("python"))
