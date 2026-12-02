@@ -158,6 +158,11 @@ class SpeculativeWorkerImpl : public WorkerImpl {
   virtual std::optional<ForwardOutput> step_empty(
       const TargetInput& inputs) = 0;
 
+  std::optional<ForwardOutput> finalize_step_output(
+      ForwardOutput output,
+      std::optional<SampleOutput> verify_output = std::nullopt,
+      const std::vector<JsonObjectGrammarState>& json_object_states = {}) const;
+
   ForwardOutput run_target_forward(const TargetInput& input);
 
   void prepare_validate_inputs(const TargetInput& inputs,

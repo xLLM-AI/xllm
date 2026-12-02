@@ -32,18 +32,21 @@ limitations under the License.
 #include "core/framework/sampling/sampling_params.h"
 #include "core/util/tensor_helper.h"
 #include "runtime/llm_worker_impl.h"
+#include "runtime/vlm_forward_params.h"
 #include "util/timer.h"
 #include "util/utils.h"
 
 namespace xllm {
 
-DSparkWorkerImpl::DSparkWorkerImpl(const ParallelArgs& parallel_args,
+template <typename TargetInput>
+DSparkWorkerImpl<TargetInput>::DSparkWorkerImpl(const ParallelArgs& parallel_args,
                                    const torch::Device& device,
                                    const runtime::Options& options)
-    : DFlashWorkerImpl(parallel_args, device, options) {}
+    : DFlashWorkerImpl<TargetInput>(parallel_args, device, options) {}
 
-bool DSparkWorkerImpl::prepare_draft_padding_tokens(
-    LlmForwardInput& query_input) {
+template <typename TargetInput>
+bool DSparkWorkerImpl<TargetInput>::prepare_draft_padding_tokens(
+    TargetInput& query_input) {
   if (!ModelConfig::is_python_model_impl(options_.model_impl())) {
     return false;
   }
@@ -87,20 +90,22 @@ bool DSparkWorkerImpl::prepare_draft_padding_tokens(
   return true;
 }
 
-torch::Tensor DSparkWorkerImpl::build_draft_logits_indices(
+template <typename TargetInput>
+torch::Tensor DSparkWorkerImpl<TargetInput>::build_draft_logits_indices(
     int32_t num_reqs) const {
   const int64_t num_logits =
       static_cast<int64_t>(num_reqs) * options_.num_speculative_tokens();
   return arange_indices(num_logits, device_);
 }
 
-std::pair<torch::Tensor, torch::Tensor> DSparkWorkerImpl::run_decode_draft(
-    const LlmForwardInput& input,
-    LlmForwardInput& validate_input,
-    LlmForwardInput& draft_forward_input) {
+template <typename TargetInput>
+std::pair<torch::Tensor, torch::Tensor> DSparkWorkerImpl<TargetInput>::run_decode_draft(
+    const TargetInput& input,
+    TargetInput& validate_input,
+    TargetInput& draft_forward_input) {
   Timer draft_timer;
 
-  auto query_input = input.clone();
+  auto query_input = make_draft_input(input);
   query_input.skip_sampling_for_logits_only = true;
   prepare_query_inputs(query_input);
 
@@ -169,5 +174,8 @@ std::pair<torch::Tensor, torch::Tensor> DSparkWorkerImpl::run_decode_draft(
               draft_timer.elapsed_seconds());
   return {std::move(token_ids), std::move(draft_logits)};
 }
+
+template class DSparkWorkerImpl<LlmForwardInput>;
+template class DSparkWorkerImpl<VlmForwardInput>;
 
 }  // namespace xllm

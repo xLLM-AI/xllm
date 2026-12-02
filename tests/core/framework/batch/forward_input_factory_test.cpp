@@ -608,7 +608,7 @@ TYPED_TEST(ForwardInputFactoryTypedTest,
   EXPECT_TRUE(torch::equal(
       inputs[0].input_params.attention.host.shared_full_slot_mapping,
       final_slots));
-  const LlmForwardInput draft = make_llm_draft_input(inputs[0]);
+  const Input draft = make_draft_input(inputs[0]);
   EXPECT_FALSE(
       draft.input_params.attention.host.shared_full_block_table.defined());
   EXPECT_FALSE(
@@ -619,8 +619,8 @@ TYPED_TEST(ForwardInputFactoryTypedTest,
       draft.input_params.attention.device.shared_full_slot_mapping.defined());
   EXPECT_TRUE(torch::equal(draft.input_params.attention.host.block_tables,
                            inputs[0].input_params.attention.host.block_tables));
-  const LlmForwardInput shared_draft =
-      make_llm_draft_input(inputs[0], /*shared_full_cache=*/true);
+  const Input shared_draft =
+      make_draft_input(inputs[0], /*shared_full_cache=*/true);
   EXPECT_TRUE(torch::equal(
       shared_draft.input_params.attention.host.shared_full_block_table,
       final_table));

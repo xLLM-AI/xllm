@@ -166,9 +166,6 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
   const auto& sampling_params = input.sampling_params;
   const bool has_logits_indices = sampling_params.num_sample_seqs() > 0;
   ModelOutput model_output;
-  torch::Tensor logits;
-  torch::Tensor lm_head_input_indices;
-  torch::Tensor selected_hidden_from_lm_head;
   if (eplb_executor_ != nullptr) {
     eplb_executor_->start_eplb_step(input.input_params.expert.eplb_info);
   }
@@ -176,28 +173,26 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
     ModelParamsView params(input.input_params);
     model_output = model_executor_->forward(
         input.token_ids, input.positions, kv_caches_, params);
-    if (has_logits_indices) {
-      lm_head_input_indices =
-          remap_logits_indices(sampling_params.logits_indices(),
-                               params.parallel,
-                               model_output.hidden_states);
-    }
   }
 
   if (eplb_executor_ != nullptr) {
     eplb_executor_->finish_eplb_step();
   }
 
-  if (has_logits_indices) {
-    if (options_.enable_speculative_decode()) {
-      logits = model_->logits(model_output.hidden_states,
-                              lm_head_input_indices,
-                              selected_hidden_from_lm_head);
-    } else {
-      logits =
-          model_->logits(model_output.hidden_states, lm_head_input_indices);
-    }
+  if (!model_output.hidden_states.defined()) {
+    return make_transfer_failure_output(wait_kv_push());
   }
+  ForwardOutput output;
+  output.mtp_topk_state = std::move(model_output.mtp_topk_state);
+  torch::Tensor lm_head_input_indices;
+  torch::Tensor selected_hidden;
+  torch::Tensor logits = compute_logits(
+      model_output.hidden_states,
+      sampling_params,
+      input.input_params.parallel,
+      input.return_selected_hidden || options_.enable_speculative_decode(),
+      lm_head_input_indices,
+      selected_hidden);
 
   COUNTER_ADD(execution_latency_seconds_model, timer.elapsed_seconds());
 
@@ -211,12 +206,12 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
     return make_transfer_failure_output(wait_kv_push());
   }
 
-  ForwardOutput output;
   if (eplb_executor_ != nullptr) {
     output.expert_load_data = expert_load_data_;
     output.prepared_token = eplb_executor_->consume_ready_prepare_token();
   }
   if (has_logits_indices && return_model_output) {
+    output.selected_hidden = selected_hidden;
     output.logprobs = sampling_params.logprobs();
     output.max_top_logprobs = sampling_params.max_top_logprobs();
     if (!input.skip_sampling_for_logits_only) {
@@ -235,7 +230,7 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
     output_spec_hidden_states(output.sample_output,
                               model_output,
                               lm_head_input_indices,
-                              selected_hidden_from_lm_head,
+                              selected_hidden,
                               input.input_params.meta,
                               options_.is_draft_engine(),
                               /*cp_enabled=*/options_.cp_size() > 1);

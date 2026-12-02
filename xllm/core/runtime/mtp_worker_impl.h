@@ -83,7 +83,7 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl<TargetInput> {
 
   struct ForwardInputs {
     TargetInput target_forward_input;
-    std::vector<LlmForwardInput> draft_forward_inputs;
+    std::vector<TargetInput> draft_forward_inputs;
   };
 
   void finalize_forward(ForwardOutput& output, ForwardInputs forward_inputs);
@@ -104,7 +104,7 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl<TargetInput> {
 
   // prepare inputs for draft model at Prefill phase.
   void prepare_prefill_inputs(const TargetInput& inputs,
-                              LlmForwardInput& prefill_inputs);
+                              TargetInput& prefill_inputs);
   std::optional<int64_t> verify_replay_block_table_width(
       const TargetInput& input) const;
   EmbeddingCache::Retention embedding_retention() const override;
@@ -116,14 +116,14 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl<TargetInput> {
 
   // prepare inputs for draft model at Decode phase.
   void prepare_draft_inputs(const TargetInput& inputs,
-                            LlmForwardInput& draft_inputs,
+                            TargetInput& draft_inputs,
                             int32_t position_offset);
 
   // Build draft-side input from cached target context at decode step start.
   void prepare_draft_extend_inputs(
       const TargetInput& base_input,
       const std::vector<EmbeddingCache::DecodeState>& last_states,
-      LlmForwardInput& extend_input,
+      TargetInput& extend_input,
       bool force_two_rows = false,
       bool wait_for_compute_stream = true);
 
@@ -152,7 +152,7 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl<TargetInput> {
     std::vector<int32_t> raw_dp_global_token_nums;
     std::vector<uint64_t> dp_global_batch_generations;
     std::optional<ForwardOutput> output;
-    LlmForwardInput prepared_input;
+    TargetInput prepared_input;
   };
 
   torch::Tensor acquire_accepted_tokens_host_buffer(
@@ -162,17 +162,17 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl<TargetInput> {
   bool can_use_combined_first_draft() const;
   bool can_prelaunch_next_first_draft(const TargetInput& input) const;
   void prepare_first_draft_template(TargetInput& metadata_template,
-                                    LlmForwardInput& combined_input,
+                                    TargetInput& combined_input,
                                     bool wait_for_compute_stream);
   void submit_pending_first_draft(const TargetInput& batch_identity_input,
-                                  LlmForwardInput draft_input);
+                                  TargetInput draft_input);
   bool pending_draft_context_matches(const TargetInput& input) const;
 
   bool uses_verifier_conditioned_draft_prefix() const;
   void prepare_draft_prefix(
       const TargetInput& input,
       const std::vector<EmbeddingCache::DecodeState>& bootstrap_states,
-      LlmForwardInput& draft_input);
+      TargetInput& draft_input);
   void retain_draft_prefix(const TargetInput& input,
                            const torch::Tensor& accepted_tokens,
                            const torch::Tensor& target_hidden_states,

@@ -119,20 +119,6 @@ bool LLMWorkerImpl::init_model(ModelContext& context) {
   return true;
 }
 
-bool LLMWorkerImpl::write_context_kv(const torch::Tensor& target_hidden,
-                                     const torch::Tensor& positions,
-                                     const torch::Tensor& slots,
-                                     const ModelParamsView& params) {
-  if (const auto written = model_executor_->write_context_kv(
-          target_hidden, positions, slots, kv_caches_, params);
-      written.has_value()) {
-    return *written;
-  }
-  return model_
-      ->write_context_kv(target_hidden, positions, slots, kv_caches_, params)
-      .hidden_states.defined();
-}
-
 #if defined(USE_NPU)
 void LLMWorkerImpl::prepare_static_mtp_graph_tasks(
     const SpecVerifyGraphTaskSignal& signal,
@@ -229,42 +215,14 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
     return make_transfer_failure_output(wait_kv_push());
   }
 
-  torch::Tensor logits;
   torch::Tensor lm_head_input_indices;
   torch::Tensor selected_hidden;
-  if (sampling_params.num_sample_seqs() > 0) {
-    torch::Tensor logits_indices =
-        remap_logits_indices(sampling_params.logits_indices(),
-                             execution_params.parallel,
-                             model_output.hidden_states);
-    if (logits_indices.device() != model_output.hidden_states.device()) {
-      logits_indices = logits_indices
-                           .to(model_output.hidden_states.device(),
-                               /*non_blocking=*/false)
-                           .contiguous();
-    }
-    lm_head_input_indices = logits_indices;
-    const bool need_selected_hidden =
-        input.return_selected_hidden ||
-        (options_.cp_size() > 1 && options_.enable_speculative_decode());
-    if (need_selected_hidden) {
-      // Emit both selected hidden and logits from a single lm_head pass so the
-      // ConfidenceHead and CP speculative paths can consume hidden without a
-      // second projection.
-      logits = model_->logits(
-          model_output.hidden_states, logits_indices, selected_hidden);
-      if (!selected_hidden.defined()) {
-        // Models with only the two-argument logits overload leave this unset.
-        // Gather in logits order: equal row counts do not imply an identity
-        // permutation of the selected indices.
-        selected_hidden = model_output.hidden_states.index_select(
-            /*dim=*/0, logits_indices.to(torch::kLong));
-      }
-    } else {
-      logits = model_->logits(model_output.hidden_states, logits_indices);
-    }
-  }
-
+  torch::Tensor logits = compute_logits(model_output.hidden_states,
+                                        sampling_params,
+                                        execution_params.parallel,
+                                        input.return_selected_hidden,
+                                        lm_head_input_indices,
+                                        selected_hidden);
   ForwardOutput output;
   output.mtp_topk_state = std::move(model_output.mtp_topk_state);
   if (eplb_executor_ != nullptr) {

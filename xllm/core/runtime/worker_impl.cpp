@@ -1504,6 +1504,64 @@ bool WorkerImpl::init_model_impl(std::unique_ptr<ModelLoader> model_loader,
   return true;
 }
 
+bool WorkerImpl::write_context_kv(const torch::Tensor& target_hidden,
+                                  const torch::Tensor& positions,
+                                  const torch::Tensor& slots,
+                                  const ModelParamsView& params) {
+  if (const auto written = model_executor_->write_context_kv(
+          target_hidden, positions, slots, kv_caches_, params);
+      written.has_value()) {
+    return *written;
+  }
+  return model_
+      ->write_context_kv(target_hidden, positions, slots, kv_caches_, params)
+      .hidden_states.defined();
+}
+
+#if defined(USE_NPU)
+bool WorkerImpl::prepare_static_mtp_graph_tasks(
+    const SpecVerifyGraphTaskSignal& signal,
+    const Stream& signal_stream) {
+  if (model_executor_ == nullptr) {
+    return false;
+  }
+  return model_executor_->prepare_static_mtp_graph_tasks(signal, signal_stream);
+}
+#endif
+
+torch::Tensor WorkerImpl::compute_logits(
+    const torch::Tensor& hidden_states,
+    const SamplingParameters& sampling_params,
+    const ParallelInput& parallel,
+    bool return_selected_hidden,
+    torch::Tensor& indices,
+    torch::Tensor& selected_hidden) {
+  if (sampling_params.num_sample_seqs() == 0) {
+    return {};
+  }
+  indices = remap_logits_indices(
+      sampling_params.logits_indices(), parallel, hidden_states);
+  if (indices.device() != hidden_states.device()) {
+    indices =
+        indices.to(hidden_states.device(), /*non_blocking=*/false).contiguous();
+  }
+  const bool need_selected_hidden =
+      return_selected_hidden ||
+      (options_.cp_size() > 1 && options_.enable_speculative_decode());
+  if (need_selected_hidden) {
+    torch::Tensor logits =
+        model_->logits(hidden_states, indices, selected_hidden);
+    if (!selected_hidden.defined()) {
+      // The model may implement only the two-argument logits overload.
+      // Gather in selection order, including permutations with equal counts.
+      selected_hidden = hidden_states.index_select(
+          /*dim=*/0, indices.to(torch::kLong));
+    }
+    return logits;
+  }
+  return model_->logits(hidden_states, indices);
+}
+
 torch::Tensor WorkerImpl::select_hidden_states_for_embedding(
     const ModelOutput& model_output) const {
   if (context_.get_model_args().layers_to_capture().empty()) {
