@@ -33,11 +33,7 @@ AttentionImpl::AttentionImpl(int64_t num_heads,
       use_fused_mla_qkv_(false),
       enable_lighting_indexer_(false),
       enable_mla_(false),
-      sliding_window_(sliding_window) {
-  if (sliding_window_ > -1) {
-    sliding_window_ = sliding_window_ - 1;
-  }
-}
+      sliding_window_(sliding_window) {}
 
 AttentionImpl::AttentionImpl(int64_t num_heads,
                              int64_t head_size,
@@ -56,11 +52,7 @@ AttentionImpl::AttentionImpl(int64_t num_heads,
       use_fused_mla_qkv_(use_fused_mla_qkv),
       enable_lighting_indexer_(enable_lighting_indexer),
       enable_mla_(enable_mla),
-      sliding_window_(sliding_window) {
-  if (sliding_window_ > -1) {
-    sliding_window_ = sliding_window_ - 1;
-  }
-}
+      sliding_window_(sliding_window) {}
 
 std::tuple<torch::Tensor, std::optional<torch::Tensor>> AttentionImpl::forward(
     const AttentionMetadata& attn_metadata,
@@ -105,7 +97,7 @@ std::tuple<torch::Tensor, std::optional<torch::Tensor>> AttentionImpl::forward(
   if (enable_lighting_indexer_ || !only_prefill) {
     decoder_forward(query, output, k_cache, v_cache, attn_metadata);
   } else {
-    prefill_forward(query, key, value, output, k_cache, v_cache, attn_metadata);
+    prefill_forward(query, output, k_cache, v_cache, attn_metadata);
   }
 
   int64_t head_size = enable_mla_ ? v_head_dim_ : head_size_;
@@ -114,39 +106,25 @@ std::tuple<torch::Tensor, std::optional<torch::Tensor>> AttentionImpl::forward(
 }
 
 void AttentionImpl::prefill_forward(torch::Tensor& query,
-                                    torch::Tensor& key,
-                                    torch::Tensor& value,
                                     torch::Tensor& output,
                                     const torch::Tensor& k_cache,
                                     const std::optional<torch::Tensor>& v_cache,
                                     const AttentionMetadata& attn_metadata) {
-  int64_t head_size_v = enable_mla_ ? v_head_dim_ : head_size_;
-  std::optional<torch::Tensor> output_lse = std::nullopt;
+  const int64_t head_size_v = enable_mla_ ? v_head_dim_ : head_size_;
   query = query.view({-1, num_heads_, head_size_});
   output = output.view({-1, num_heads_, head_size_v});
-  // torch::Tensor k_cache_ = k_cache;
-  // torch::Tensor v_cache_ = v_cache.value();
   xllm::kernel::ilu::batch_prefill(query,
                                    k_cache,
                                    v_cache,
                                    output,
-                                   output_lse,
                                    attn_metadata.q_cu_seq_lens,
                                    attn_metadata.kv_cu_seq_lens,
-                                   /*alibi_slope=*/std::nullopt,
-                                   /*attn_bias=*/std::nullopt,
-                                   /*q_quant_scale=*/std::nullopt,
-                                   /*k_quant_scale=*/std::nullopt,
-                                   /*v_quant_scale=*/std::nullopt,
                                    attn_metadata.block_table,
                                    attn_metadata.max_query_len,
                                    attn_metadata.max_seq_len,
                                    scale_,
                                    attn_metadata.is_causal,
-                                   sliding_window_,
-                                   /*window_size_right=*/-1,
-                                   attn_metadata.compute_dtype,
-                                   /*return_lse=*/false);
+                                   sliding_window_);
 }
 
 void AttentionImpl::decoder_forward(torch::Tensor& query,
@@ -154,35 +132,18 @@ void AttentionImpl::decoder_forward(torch::Tensor& query,
                                     const torch::Tensor& k_cache,
                                     const std::optional<torch::Tensor>& v_cache,
                                     const AttentionMetadata& attn_metadata) {
-  int64_t head_size_v = enable_mla_ ? v_head_dim_ : head_size_;
-  query = query.view({-1, 1, num_heads_, head_size_});
-  output = output.view({-1, 1, num_heads_, head_size_v});
-  std::optional<torch::Tensor> output_lse = std::nullopt;
-
-  int64_t block_aligned_max_seq_len =
-      attn_metadata.block_table.size(-1) * k_cache.size(2);
-
+  const int64_t head_size_v = enable_mla_ ? v_head_dim_ : head_size_;
+  query = query.view({-1, num_heads_, head_size_}).contiguous();
+  output = output.view({-1, num_heads_, head_size_v}).contiguous();
   xllm::kernel::ilu::batch_decode(query,
                                   k_cache,
                                   output,
                                   attn_metadata.block_table,
                                   attn_metadata.kv_seq_lens,
                                   v_cache,
-                                  output_lse,
-                                  /*q_quant_scale=*/std::nullopt,
-                                  /*k_quant_scale=*/std::nullopt,
-                                  /*v_quant_scale=*/std::nullopt,
-                                  /*out_quant_scale=*/std::nullopt,
-                                  /*alibi_slope=*/std::nullopt,
-                                  attn_metadata.attn_mask,
-                                  attn_metadata.compute_dtype,
-                                  block_aligned_max_seq_len,
-                                  sliding_window_,
-                                  /*window_size_right=*/-1,
                                   scale_,
-                                  /*return_lse=*/false,
                                   attn_metadata.is_causal,
-                                  /*kv_cache_quant_bit_size=*/-1);
+                                  sliding_window_);
 }
 
 }  // namespace layer

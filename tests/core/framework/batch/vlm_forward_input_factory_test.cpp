@@ -23,6 +23,7 @@ limitations under the License.
 #include "core/framework/batch/batch_group.h"
 #include "core/framework/batch/forward_input_factory.h"
 #include "core/framework/config/execution_config.h"
+#include "core/framework/eplb/eplb_controller.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/request/sequence.h"
 #include "core/framework/request/stopping_checker.h"
@@ -115,7 +116,16 @@ TEST_F(VlmForwardInputFactoryTest, PreservesMixedRankTypesAndDpMetadata) {
   ForwardInputFactoryOptions options;
   options.dp_size = 2;
   options.enable_dp_global_json_object_active = true;
+  options.input_options.build_eplb_decode_token_mask = true;
+  ModelArgs model_args;
+  model_args.n_layers(1).n_routed_experts(4);
+  auto controller =
+      EplbController::create(model_args,
+                             /*worker_num=*/2,
+                             /*ep_size=*/2,
+                             EplbControllerConfig{.enabled = true});
   VlmInputFactory factory(options);
+  factory.set_eplb_controller(controller.get());
   std::vector<VlmForwardInput> inputs;
   factory.create_inputs(batches, ModelArgs(), inputs);
 
@@ -127,6 +137,11 @@ TEST_F(VlmForwardInputFactoryTest, PreservesMixedRankTypesAndDpMetadata) {
   EXPECT_TRUE(torch::equal(inputs[1].host_token_ids(),
                            torch::tensor({6}, torch::kInt32)));
   for (const auto& input : inputs) {
+    EXPECT_TRUE(
+        torch::equal(input.input_params.expert.eplb_decode_token_mask,
+                     torch::tensor({false, false, false, true}, torch::kBool)));
+    EXPECT_EQ(input.input_params.expert.eplb_info.prepare_token, -1);
+    EXPECT_EQ(input.input_params.expert.eplb_info.activation_token, -1);
     const auto& parallel = input.input_params.parallel;
     EXPECT_EQ(parallel.dp_global_token_nums, (std::vector<int32_t>{3, 1}));
     EXPECT_EQ(parallel.raw_dp_global_token_nums, (std::vector<int32_t>{3, 1}));

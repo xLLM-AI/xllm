@@ -324,7 +324,9 @@ TEST(PyCausalLMConfigBridgeTest, PreservesBlockDraftWindowEnablement) {
     ASSERT_TRUE(load_hf_model_args(model_path, /*backend=*/"llm", &args));
     const bool expected_enabled = test.enabled.value_or(
         !draft_type.empty() && test.window.value_or(0) > 0);
-    EXPECT_EQ(args.use_sliding_window(), expected_enabled);
+    const int32_t expected_window =
+        expected_enabled ? test.window.value_or(0) : 0;
+    EXPECT_EQ(args.sliding_window(), expected_window);
     if (draft_type.empty()) {
       continue;
     }
@@ -347,8 +349,6 @@ TEST(PyCausalLMConfigBridgeTest, PreservesBlockDraftWindowEnablement) {
     py::object python_config = py::module_::import(module)
                                    .attr(config_class)
                                    .attr("from_dict")(model.config_dict());
-    const int32_t expected_window =
-        expected_enabled ? test.window.value_or(0) : 0;
     EXPECT_EQ(python_config.attr("sliding_window").cast<int32_t>(),
               expected_window);
     if (is_dflash2 && expected_window == 0) {

@@ -109,9 +109,33 @@ if (npu_spec := find_spec("torch_npu")) is not None:
                     if generated_header.exists():
                         header = source / component / "op_host/op_api" / f"aclnn_xllm_kernel_{component}.h"
                         shutil.copy2(header, headers)
+                kda_source = build / "kda/csrc/ascendc"
+                for component in (
+                    "chunk_kda_fwd",
+                    "recurrent_kda",
+                    "chunk_kda_fwd_prepare",
+                    "chunk_kda_fwd_finalize",
+                    "chunk_fwd_h",
+                ):
+                    header = kda_source / component / "op_host/op_api" / f"aclnn_{component}.h"
+                    contents = header.read_text().replace(
+                        "csrc/ascendc/gamma_add_rms_norm/op_host/op_api/aclnn_util.h", "aclnn_util.h"
+                    )
+                    (headers / f"aclnn_xllm_kernel_{component}.h").write_text(contents)
+                chunk_v2 = kda_source / "chunk_kda_fwd/op_host/op_api/aclnn_chunk_kda_fwd_v2.h"
+                (headers / "aclnn_xllm_kernel_chunk_kda_fwd_v2.h").write_text(
+                    chunk_v2.read_text().replace(
+                        "csrc/ascendc/gamma_add_rms_norm/op_host/op_api/aclnn_util.h", "aclnn_util.h"
+                    )
+                )
                 shutil.copy2(gamma / "CANN_LICENSE.txt", vendor)
-                for provenance in sorted(source.glob("*/SOURCE.txt")):
-                    shutil.copy2(provenance, vendor / f"{provenance.parent.name}_SOURCE.txt")
+                kda = Path(__file__).resolve().parent / "third_party/flash-linear-attention-npu"
+                shutil.copy2(kda / "LICENSE", vendor / "KDA_LICENSE.txt")
+                shutil.copy2(kda / "NOTICE", vendor / "KDA_NOTICE.txt")
+                shutil.copy2(
+                    kda / "LICENSES/CANN-Open-Software-License-Agreement-Version-2.0.txt",
+                    vendor / "KDA_CANN_LICENSE.txt",
+                )
                 paths = [Path(self.build_lib)]
                 if self.inplace:
                     paths.append(Path("python"))
@@ -136,6 +160,7 @@ if (npu_spec := find_spec("torch_npu")) is not None:
                 "csrc/npu/decode_graph_metadata.cpp",
                 "csrc/npu/gamma_add_rms_norm.cpp",
                 "csrc/npu/gdn.cpp",
+                "csrc/npu/kda.cpp",
                 "csrc/npu/grouped_matmul.cpp",
                 "csrc/npu/hyper_connection.cpp",
                 "csrc/npu/inplace_partial_rotary_mul.cpp",

@@ -22,6 +22,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/kv_cache/block/block_manager.h"
+#include "core/kv_cache/prefix/prefix_cache_producer.h"
 
 namespace xllm {
 
@@ -87,9 +88,15 @@ class CompositeBlockManager final {
   void release_out_of_window_for_sequence(Sequence* seq);
   void deallocate_for_sequence(Sequence* seq, bool cache_prefix = true);
   void allocate_shared_for_sequence(Sequence* seq);
+  std::shared_ptr<KVCacheBlockLease> begin_prefix_batch();
   void publish_prefix(Sequence* seq);
   void publish_prefix(Sequence* seq, size_t num_tokens);
-  void publish_completed_prefix(Sequence* seq, size_t token_limit);
+  // A null producer is reserved for externally confirmed contents, such as a
+  // completed Host restore. Ordinary publication passes the sequence producer.
+  void publish_prefix_up_to(
+      Sequence* seq,
+      size_t token_limit,
+      const std::shared_ptr<PrefixCacheProducer>& producer = {});
   void trim_prefetch_blocks(Sequence& seq, size_t max_hit_tokens);
 
   // Probe every prefix-capable leaf without mounting the returned aliases.
@@ -133,6 +140,8 @@ class CompositeBlockManager final {
   bool reclaim_shared_prefix();
   void record_shared_checkpoint(Sequence& seq, size_t checkpoint_index);
 
+  const uint64_t prefix_execution_domain_ = PrefixCacheProducer::new_domain();
+  uint64_t prefix_step_ = 0;
   BlockManager::Options options_;
   std::shared_ptr<StaticKVBlockPool> shared_block_pool_;
   PartitionMap partitions_;

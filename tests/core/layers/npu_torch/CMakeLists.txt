@@ -2,6 +2,25 @@ include(cc_test)
 
 cc_test(
   NAME
+    qwen3_5_shared_state_test
+  SRCS
+    qwen3_5_shared_state_test.cpp
+  DEPS
+    :npu_torch_layers
+    :kv_cache
+    :static_kv_tensor_allocator
+    :state_dict
+    GTest::gtest_main
+)
+target_link_libraries(qwen3_5_shared_state_test PRIVATE
+                      ascendcl hccl c_sec nnopbase atb)
+target_link_options(qwen3_5_shared_state_test PRIVATE
+  "-Wl,--whole-archive"
+  "${CMAKE_BINARY_DIR}/third_party/spdlog/libspdlog.a"
+  "-Wl,--no-whole-archive")
+
+cc_test(
+  NAME
     qwen3_5_gated_delta_net_indices_test
   CPU_ONLY
   SRCS

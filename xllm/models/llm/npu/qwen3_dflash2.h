@@ -421,7 +421,7 @@ class DFlash2Qwen3ModelImpl final
   int64_t head_dim_ = 0;
   int64_t local_kv_heads_ = 0;
   double rms_norm_eps_ = 1e-6;
-  int32_t sliding_window_ = -1;
+  int32_t sliding_window_ = 0;
   int32_t fia_next_tokens_ = 0;
 };
 TORCH_MODULE(DFlash2Qwen3Model);

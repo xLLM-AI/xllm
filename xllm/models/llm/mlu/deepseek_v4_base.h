@@ -206,7 +206,7 @@ class DeepseekV4Base {
   torch::Tensor dsa_hadamard_;
 
   int64_t hc_mult_ = 1;
-  int64_t window_size_ = 128;
+  int64_t sliding_window_ = 128;
   int64_t max_position_embeddings_ = 0;
 
   std::vector<std::vector<DSACacheInfo>> caches_info_;

@@ -805,13 +805,7 @@ std::optional<ModelParamsView> MusaGraphPersistentParam::update(
           : 1;
   const int64_t block_size = options_.block_size();
 
-  // ModelArgs stores the window length, while the attention kernels consume
-  // the inclusive left-window offset. Preserve -1 as the disabled sentinel.
-  const int32_t model_sliding_window = args_.sliding_window();
-  const int32_t sliding_window =
-      args_.use_sliding_window() && model_sliding_window > 0
-          ? model_sliding_window - 1
-          : -1;
+  const int32_t sliding_window = args_.sliding_window();
 
   // Get dtype from k_cache
   const auto dtype = k_cache.scalar_type();
@@ -973,7 +967,7 @@ std::optional<ModelParamsView> MusaGraphPersistentParam::update(
           static_cast<int32_t>(n_heads),     // num_qo_heads
           static_cast<int32_t>(n_kv_heads),  // num_kv_heads
           static_cast<int32_t>(block_size),  // block_size
-          sliding_window,                    // window_size_left
+          sliding_window,
           /*enable_cuda_graph=*/true,
           use_tensor_core,
           max_kv_blocks_per_seq_for_capture);
@@ -1020,7 +1014,6 @@ std::optional<ModelParamsView> MusaGraphPersistentParam::update(
               std::max<int32_t>(attn_metadata->max_query_len, 1),
               std::max<int32_t>(attn_metadata->max_seq_len, 1),
               sliding_window,
-              /*window_size_right=*/0,
               cu_seqlens_q,
               attn_metadata->kv_seq_lens);
     }

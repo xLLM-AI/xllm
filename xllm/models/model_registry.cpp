@@ -635,8 +635,6 @@ std::unique_ptr<MultimodalProcessorBase> create_multimodal_processor(
   MultimodalProcessorFactory multimodal_processor_factory =
       ModelRegistry::get_multimodal_processor_factory(resolved_name);
   if (multimodal_processor_factory == nullptr &&
-      ModelConfig::is_python_model_impl(
-          ModelConfig::get_instance().model_impl()) &&
       ModelRegistry::get_model_backend(resolved_name) == "llm") {
     return std::make_unique<MultimodalProcessor<TextPromptProcessor>>(
         model_args,

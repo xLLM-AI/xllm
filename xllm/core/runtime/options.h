@@ -171,6 +171,8 @@ struct Options {
   // the max sequences limit of a batch.
   PROPERTY(int32_t, max_seqs_per_batch) = 256;
 
+  PROPERTY(int32_t, max_concurrent_requests) = 200;
+
   // the max tokens per chunk for request in prefill stage.
   PROPERTY(int32_t, max_tokens_per_chunk_for_prefill) = -1;
 

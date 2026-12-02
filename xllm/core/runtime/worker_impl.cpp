@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "worker_impl.h"
+#include "core/runtime/worker_impl.h"
 
 #include <ATen/Parallel.h>
 #include <folly/Unit.h>
@@ -53,6 +53,7 @@ limitations under the License.
 #include "core/framework/config/profile_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/config/speculative_config.h"
+#include "core/framework/eplb/eplb_utils.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/model/seq_lens.h"
 #include "core/kv_cache/layout/kv_cache_estimation.h"
@@ -274,6 +275,36 @@ WorkerImpl::~WorkerImpl() {
   }
 }
 
+void WorkerImpl::initialize_eplb(const ModelContext& context) {
+  if (options_.eplb_worker_config().enabled) {
+    const auto& args = context.get_model_args();
+    const auto& parallel_args = context.get_parallel_args();
+    const int32_t num_layers = args.n_layers() - args.first_k_dense_replace();
+    const int32_t eplb_device_num = eplb::effective_device_num(
+        parallel_args.world_size(), parallel_args.ep_size());
+    const int32_t num_device_experts = eplb::local_physical_experts_num(
+        args.n_routed_experts(),
+        eplb_device_num,
+        options_.eplb_worker_config().redundant_experts_num);
+    // TODO: support virtual memory.
+    expert_load_data_ = torch::zeros(
+        {num_layers, num_device_experts},
+        torch::TensorOptions().dtype(torch::kInt64).device(device_));
+    // MTP draft MoE layers still write to their own load buffer, but only
+    // the target reports loads and consumes EPLB prepare/update commands.
+    if (!options_.is_draft_engine()) {
+      eplb_executor_ = std::make_unique<EplbExecutor>(*model_, device_);
+    }
+  }
+}
+
+void WorkerImpl::prepare_expert_input(ExpertInput& input) const {
+  if (expert_load_data_.defined()) {
+    // Python/TORCH models also record loads without NPU mapping metadata.
+    input.expert_load_data = expert_load_data_;
+  }
+}
+
 void WorkerImpl::begin_shutdown() { schedule_overlap_.shutdown(); }
 
 void WorkerImpl::drain_pending_execution() {
@@ -400,10 +431,6 @@ void WorkerImpl::allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
     }
 #endif
     // Check for unsupported scenarios
-    if (options_.backend() == "vlm") {
-      LOG(FATAL) << "KV Cache quantization is not supported for VLM "
-                    "(Vision-Language Model) backend.";
-    }
     if (options_.enable_disagg_pd()) {
       LOG(FATAL) << "KV Cache quantization is not supported in PD "
                     "disaggregation mode.";
@@ -458,7 +485,7 @@ void WorkerImpl::allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
       .block_size(options_.block_size())
       .head_dim(args.head_dim())
       .index_head_dim(std::max(args.index_head_dim(), 1))
-      .window_size(std::max(args.window_size(), 1))
+      .window_size(std::max(args.sliding_window(), /*b=*/1))
       .compress_ratios(args.compress_ratios())
       .kv_source_layer_ids(args.kv_source_layer_ids());
 #if defined(USE_NPU)

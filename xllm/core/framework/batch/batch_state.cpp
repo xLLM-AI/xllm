@@ -49,8 +49,8 @@ void BatchState::add(Sequence* sequence, uint32_t allowed_max_token) {
 void BatchState::retain_host_restore_blocks(Sequence& sequence) {
   auto retained = sequence.take_host_restore_blocks();
   if (retained != nullptr) {
-    host_restore_leases_.reserve(host_restore_leases_.size() + 1);
-    host_restore_leases_.emplace_back(std::move(retained));
+    pending_cache_leases_.reserve(pending_cache_leases_.size() + 1);
+    pending_cache_leases_.emplace_back(std::move(retained));
   }
 }
 
@@ -93,7 +93,7 @@ void BatchState::reserve(size_t sequence_count,
                          size_t group_count,
                          size_t input_embedding_count) {
   sequence_plan_.reserve(sequence_count);
-  host_restore_leases_.reserve(sequence_count);
+  pending_cache_leases_.reserve(sequence_count);
   input_embeddings_vec_.reserve(input_embedding_count);
   sequence_groups_.reserve(group_count);
 }
@@ -131,7 +131,34 @@ std::vector<Sequence*> BatchState::group_sequences() const {
   return sequences;
 }
 
+void BatchState::submit_forward() {
+  if (forward_cache_lease_) {
+    forward_cache_lease_->submit_forward();
+  }
+  for (const auto& lease : pending_cache_leases_) {
+    lease->submit_forward();
+  }
+}
+
+void BatchState::complete_forward() {
+  if (forward_cache_lease_) {
+    forward_cache_lease_->complete_forward();
+  }
+  for (const auto& lease : pending_cache_leases_) {
+    lease->complete_forward();
+  }
+  forward_cache_lease_.reset();
+  pending_cache_leases_.clear();
+  prefix_producer_.reset();
+}
+
 BatchInputData BatchState::input_data(const BatchSequencePlan& plan) {
+  if (prefix_producer_) {
+    for (Sequence* sequence : plan.sequences()) {
+      sequence->kv_state().set_prefix_producer(prefix_producer_);
+      sequence->kv_state().set_prefix_consumer(nullptr);
+    }
+  }
   if (forward_cache_lease_ == nullptr) {
     const auto needs_execution_lease = [](Slice<Block> blocks) {
       const auto block = std::find_if(
@@ -160,9 +187,9 @@ BatchInputData BatchState::input_data(const BatchSequencePlan& plan) {
       retained_blocks.insert(
           retained_blocks.end(), blocks.begin(), blocks.end());
     }
-    if (!retained_blocks.empty() || !host_restore_leases_.empty()) {
+    if (!retained_blocks.empty() || !pending_cache_leases_.empty()) {
       forward_cache_lease_ = std::make_shared<KVCacheBlockLease>(
-          std::move(retained_blocks), std::move(host_restore_leases_));
+          std::move(retained_blocks), std::move(pending_cache_leases_));
     }
   }
   return {plan.sequences(),

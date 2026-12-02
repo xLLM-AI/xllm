@@ -30,7 +30,6 @@ limitations under the License.
 #include "core/common/prefill_policy.h"
 #include "core/common/types.h"
 #include "core/framework/config/kv_cache_config.h"
-#include "core/framework/config/service_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/model/model_type.h"
 #include "core/kv_cache/block/block_utils.h"
@@ -318,7 +317,7 @@ int64_t dsv4_swa_block_count(const ModelArgs& model_args,
                              const KVCacheEstimateOptions& options) {
   const int64_t block_size = options.block_size;
   const int64_t swa_blocks_per_seq =
-      get_swa_blocks_per_seq(model_args.window_size(), block_size);
+      get_swa_blocks_per_seq(model_args.sliding_window(), block_size);
   const int64_t max_seqs =
       std::max(options.max_seqs_per_batch, static_cast<int64_t>(1));
   int64_t burst_budget =
@@ -1015,8 +1014,7 @@ KVCacheCapacity KVCacheEstimator::estimate(
   estimate_options.world_size = context.world_size;
   estimate_options.max_seqs_per_batch =
       static_cast<int64_t>(options.max_seqs_per_batch());
-  estimate_options.max_concurrent_requests = static_cast<int64_t>(
-      ::xllm::ServiceConfig::get_instance().max_concurrent_requests());
+  estimate_options.max_concurrent_requests = options.max_concurrent_requests();
   estimate_options.max_tokens_per_batch =
       static_cast<int64_t>(options.max_tokens_per_batch());
   estimate_options.max_tokens_per_chunk_for_prefill =
@@ -1035,10 +1033,10 @@ KVCacheCapacity KVCacheEstimator::estimate(
   estimate_options.enable_disagg_pd = options.enable_disagg_pd();
   estimate_options.instance_role = options.instance_role();
   estimate_options.num_speculative_tokens = options.num_speculative_tokens();
+  estimate_options.dp_size = options.dp_size();
+  estimate_options.enable_dp_fair_token_budget =
+      options.enable_dp_fair_token_budget();
   if (!context.is_multimodal) {
-    estimate_options.dp_size = options.dp_size();
-    estimate_options.enable_dp_fair_token_budget =
-        options.enable_dp_fair_token_budget();
     if (options.enable_mtp_draft_body_tp1() && options.is_draft_engine()) {
       estimate_options.world_size = 1;
     }

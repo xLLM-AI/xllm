@@ -61,7 +61,8 @@ class SlidingWindowBlockManager : public BlockManagerImpl {
       const Slice<int32_t>& token_ids,
       const Slice<Block>& existed_shared_blocks = {},
       const MMData& mm_data = MMData(),
-      const Slice<XXH3Key>& block_hashes = {}) override;
+      const Slice<XXH3Key>& block_hashes = {},
+      const std::shared_ptr<PrefixCacheProducer>& consumer = {}) override;
 
   uint32_t swa_blocks_per_seq() const { return options_.swa_blocks_per_seq(); }
 

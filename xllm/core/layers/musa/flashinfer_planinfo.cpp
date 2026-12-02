@@ -197,7 +197,7 @@ void update_chunked_prefill_plan_info(
     int32_t num_qo_heads,
     int32_t num_kv_heads,
     int32_t block_size,
-    int32_t window_size_left,
+    int32_t sliding_window,
     bool enable_cuda_graph,
     bool causal,
     int32_t max_kv_blocks_per_seq) {
@@ -269,8 +269,7 @@ void update_chunked_prefill_plan_info(
       << " layer_id=" << plan_info->layer_id << " causal=" << causal
       << " enable_cuda_graph=" << enable_cuda_graph
       << " total_num_rows=" << total_num_rows << " batch_size=" << batch_size
-      << " block_size=" << block_size
-      << " window_size_left=" << window_size_left;
+      << " block_size=" << block_size << " sliding_window=" << sliding_window;
   ffi::Array<int64_t> chunked_plan_result;
   try {
     chunked_plan_result = get_function(plan_info->uri, "plan")(
@@ -289,7 +288,7 @@ void update_chunked_prefill_plan_info(
                               head_dim_qk,  // head_dim_qk
                               head_dim_vo,  // head_dim_vo
                               causal,
-                              window_size_left,
+                              sliding_window - 1,
                               /*fixed_split_size=*/-1,
                               /*disable_split_kv=*/false,
                               /*num_colocated_ctas=*/0)
@@ -316,7 +315,7 @@ void update_decode_plan_info(std::shared_ptr<PlanInfo> plan_info,
                              int32_t num_qo_heads,
                              int32_t num_kv_heads,
                              int32_t block_size,
-                             int32_t window_size_left,
+                             int32_t sliding_window,
                              bool enable_cuda_graph,
                              bool use_tensor_core,
                              int32_t max_kv_blocks_per_seq) {
@@ -337,7 +336,7 @@ void update_decode_plan_info(std::shared_ptr<PlanInfo> plan_info,
                                      num_qo_heads,
                                      num_kv_heads,
                                      block_size,
-                                     window_size_left,
+                                     sliding_window,
                                      enable_cuda_graph,
                                      /*causal=*/false,
                                      max_kv_blocks_per_seq);
@@ -404,7 +403,7 @@ void update_decode_plan_info(std::shared_ptr<PlanInfo> plan_info,
         << " layer_id=" << plan_info->layer_id
         << " enable_cuda_graph=" << enable_cuda_graph
         << " batch_size=" << batch_size << " block_size=" << block_size
-        << " window_size_left=" << window_size_left;
+        << " sliding_window=" << sliding_window;
     ffi::Array<int64_t> decode_plan_result;
     try {
       decode_plan_result = get_function(plan_info->uri, "plan")(
@@ -416,7 +415,7 @@ void update_decode_plan_info(std::shared_ptr<PlanInfo> plan_info,
                                num_kv_heads,
                                block_size,
                                enable_cuda_graph,
-                               window_size_left,
+                               sliding_window - 1,
                                /*logits_soft_cap=*/0.0,
                                head_dim_qk,
                                head_dim_vo,

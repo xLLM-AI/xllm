@@ -169,24 +169,6 @@ bool configure_bundled_npu_ops() {
 void init_npu_python_runtime(int32_t device_index) {
   CHECK_GE(device_index, 0);
 
-  // Register fla_npu's embedded AscendC opapi (libcust_opapi) + OPP vendor
-  // dir before aclInit. The KDA forward op (aclnnChunkKdaFwd) and its kernels
-  // live in fla_npu's embedded OPP; without this registration the opapi cannot
-  // locate the kernel binary and aclnnChunkKdaFwdGetWorkspaceSize returns
-  // ACLNN_ERR_INNER_NULLPTR (561103), breaking GLM-5.3-Flash's KDA layers.
-  // Guarded so non-KDA builds without fla_npu stay unaffected.
-  {
-    py::gil_scoped_acquire gil;
-    py::exec(
-        "try:\n"
-        "    import fla_npu\n"
-        "except ModuleNotFoundError as error:\n"
-        "    if error.name != 'fla_npu':\n"
-        "        raise\n"
-        "else:\n"
-        "    fla_npu.load_ascendc_opapi_libraries()\n");
-  }
-
   const aclError acl_ret = aclInit(nullptr);
   CHECK(acl_ret == ACL_SUCCESS || acl_ret == ACL_ERROR_INTERNAL_ERROR)
       << "aclInit failed with error " << acl_ret;

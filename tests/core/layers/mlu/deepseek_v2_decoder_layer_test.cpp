@@ -225,7 +225,6 @@ class DeepseekV2DecoderLayerTest : public ::testing::Test {
     model_args_.rope_scaling_attn_factor() = 1.0f;
 
     // Sliding window
-    model_args_.use_sliding_window() = false;
     model_args_.sliding_window() = 512;
     model_args_.max_window_layers() = 8;
 

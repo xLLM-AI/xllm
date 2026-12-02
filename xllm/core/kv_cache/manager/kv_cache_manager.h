@@ -112,6 +112,13 @@ class KVCacheManager {
   virtual void deallocate(std::vector<Sequence*>& sequences) = 0;
   virtual void deallocate(Sequence* sequence) = 0;
 
+  // One scheduler owns this manager's ordered worker queues. Planning opens a
+  // rank-local scope; binding transfers its cancellation/completion ownership.
+  virtual void begin_prefix_batch() {}
+  // Scheduler-only: an unrelated admission/RPC must not inherit this scope.
+  virtual void prepare_prefix_consumer(Sequence* /*sequence*/) {}
+  virtual void bind_prefix_batch(BatchGroup& /*batches*/) {}
+
   virtual void allocate_shared(Sequence* sequence) = 0;
   // Whether shared matching is needed before sizing the next prefill chunk.
   virtual bool needs_shared_reprobe(Sequence* sequence) const {

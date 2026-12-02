@@ -427,8 +427,20 @@ class MiniMaxH3PipelineImpl final : public torch::nn::Module {
         audio_processor_->samples_for_video(num_frames, video_fps);
     audio = audio.slice(2, 0, requested_samples);
 
+    // Match the host encoder's FP32 scaling and clipping before conversion.
+    video.mul_(255.0).clamp_(0.0, 255.0);
+    const torch::Tensor interleaved = video.permute({0, 1, 3, 4, 2});
+    torch::Tensor rgb24 =
+        torch::empty(interleaved.sizes(), video.options().dtype(torch::kUInt8));
+    // Bound the contiguous FP32 temporary used by the NPU strided copy.
+    constexpr int64_t kPackFrames = 4;
+    for (int64_t start = 0; start < video.size(1); start += kPackFrames) {
+      const int64_t end = std::min(start + kPackFrames, video.size(1));
+      rgb24.slice(1, start, end).copy_(interleaved.slice(1, start, end));
+    }
+
     DiTForwardOutput output;
-    output.tensors = {video};
+    output.tensors.emplace_back(std::move(rgb24));
     output.audio_tensors = {audio};
     return output;
   }

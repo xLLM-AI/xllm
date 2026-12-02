@@ -35,20 +35,14 @@ AttentionImpl::AttentionImpl(int64_t num_heads,
                              int64_t head_size,
                              float scale,
                              int64_t num_kv_heads,
-                             int64_t sliding_window,
                              bool enable_fia_decode,
                              ProcessGroup* dcp_group)
     : num_heads_(num_heads),
       head_size_(head_size),
       num_kv_heads_(num_kv_heads),
-      sliding_window_(sliding_window),
       scale_(scale),
       enable_fia_decode_(enable_fia_decode),
-      dcp_group_(dcp_group) {
-  if (sliding_window_ > -1) {
-    sliding_window_ = sliding_window_ - 1;
-  }
-}
+      dcp_group_(dcp_group) {}
 
 std::tuple<torch::Tensor, std::optional<torch::Tensor>> AttentionImpl::forward(
     const AttentionMetadata& attn_metadata,

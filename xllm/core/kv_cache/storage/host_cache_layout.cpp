@@ -22,6 +22,7 @@ limitations under the License.
 #include <limits>
 #include <sstream>
 
+#include "core/kv_cache/layout/kv_cache_capacity.h"
 #include "core/kv_cache/layout/kv_cache_layout_policy.h"
 
 namespace xllm {
@@ -40,6 +41,34 @@ int64_t scale_host_block_count(int64_t block_count, double host_blocks_factor) {
       << "scaled host block count exceeds the int64 limit.";
   return std::max<int64_t>(block_count,
                            static_cast<int64_t>(scaled_block_count));
+}
+
+std::map<BlockType, uint32_t> build_host_cache_block_counts(
+    const KVCacheCapacity& capacity,
+    double host_blocks_factor) {
+  std::map<BlockType, uint32_t> counts;
+  const bool grouped = capacity.c128_count() > 0 || capacity.swa_count() > 0 ||
+                       capacity.c4_count() > 0;
+  auto add_capacity = [&](BlockType type, int64_t blocks) {
+    if (blocks > 0) {
+      const int64_t host_blocks =
+          scale_host_block_count(blocks, host_blocks_factor);
+      CHECK_LE(host_blocks, std::numeric_limits<uint32_t>::max());
+      counts.emplace(type, static_cast<uint32_t>(host_blocks));
+    }
+  };
+  if (!grouped) {
+    add_capacity(BlockType::KV, capacity.n_blocks());
+  }
+  add_capacity(BlockType::LINEAR, capacity.num_linear_state_blocks());
+  add_capacity(BlockType::C128, capacity.c128_count());
+  if (capacity.swa_count() > 0) {
+    // Host SWA snapshots are paired with C128 checkpoints, not device pages.
+    CHECK_GT(capacity.c128_count(), 0);
+    counts.emplace(BlockType::SWA, counts.at(BlockType::C128));
+  }
+  add_capacity(BlockType::C4, capacity.c4_count());
+  return counts;
 }
 
 std::optional<std::string> validate_host_cache_options(

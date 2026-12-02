@@ -119,7 +119,7 @@ def _create_attention_backend(
     if is_npu and is_deepseek_v4_model(model_type):
         dsa_kwargs: dict[str, Any] = dict(
             compress_ratios=list(config.get("compress_ratios", [])),
-            window_size=int(config.get("window_size", 128)),
+            sliding_window=first_attention.sliding_window,
             n_layers=int(config.get("n_layers", config.get("num_hidden_layers", 0))),
             num_heads=first_attention.num_heads,
             attn_head_dim=first_attention.head_dim,
@@ -236,6 +236,7 @@ def _create_attention_backend(
             is_mla=bool(config.get("enable_mla", False)),
             device=device,
             dtype=dtype,
+            causal=first_attention.causal,
         )
     if current_platform.is_cuda():
         from xllm.python.attention.flashinfer import FlashInferBackend
@@ -248,6 +249,7 @@ def _create_attention_backend(
             sliding_window=first_attention.sliding_window,
             device=device,
             dtype=dtype,
+            causal=first_attention.causal,
             kv_cache_storage_head_dim=int(config.get("kv_cache_storage_head_dim", 0)),
         )
     raise NotImplementedError(f"No attention backend available for device type '{device.type}'")
@@ -454,7 +456,7 @@ class ModelExecutor:
     @staticmethod
     def _attention_config(
         layer: Attention,
-    ) -> tuple[int, int, int, float, int, bool, int | None]:
+    ) -> tuple[int, int, int, float, int, bool]:
         return (
             layer.num_heads,
             layer.num_kv_heads,
@@ -462,7 +464,6 @@ class ModelExecutor:
             layer.scale,
             layer.sliding_window,
             layer.causal,
-            layer.fia_sparse_mode,
         )
 
     def bind_kv_caches(self, kv_caches: Sequence[LayerCacheInput]) -> None:

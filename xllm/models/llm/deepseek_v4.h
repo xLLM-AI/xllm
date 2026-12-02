@@ -346,7 +346,7 @@ inline void build_deepseek_v4_cache_config(
     std::vector<std::vector<DSACacheInfo>>& caches_info,
     std::vector<DSAGroupInfo>& group_infos) {
   const auto& compress_ratios = model_args.compress_ratios();
-  const int32_t window_size = model_args.window_size();
+  const int32_t sliding_window = model_args.sliding_window();
   const int32_t base_block_size = 128;
   CHECK_EQ(KVCacheConfig::get_instance().block_size(), base_block_size)
       << "DeepSeek V4 currently only supports block_size=128.";
@@ -365,7 +365,8 @@ inline void build_deepseek_v4_cache_config(
     return gid;
   };
 
-  register_group(DSACacheType::SLIDING_WINDOW, 1, window_size);
+  register_group(
+      /*type=*/DSACacheType::SLIDING_WINDOW, /*ratio=*/1, sliding_window);
   for (const int32_t ratio : compress_ratios) {
     const int32_t cr = deepseek_v4_normalize_compress_ratio(ratio);
     if (cr == 4 || cr == 128) {
@@ -388,21 +389,21 @@ inline void build_deepseek_v4_cache_config(
     std::vector<CacheEntry> layer_caches;
 
     if (cr == 1) {
-      layer_caches.push_back({DSACacheType::SLIDING_WINDOW, 1, window_size});
+      layer_caches.push_back({DSACacheType::SLIDING_WINDOW, 1, sliding_window});
     } else if (cr == 4) {
       layer_caches.push_back({DSACacheType::TOKEN, 4, base_block_size});
       layer_caches.push_back({DSACacheType::TOKEN, 4, base_block_size});
-      layer_caches.push_back({DSACacheType::SLIDING_WINDOW, 1, window_size});
-      layer_caches.push_back({DSACacheType::SLIDING_WINDOW, 1, window_size});
-      layer_caches.push_back({DSACacheType::SLIDING_WINDOW, 1, window_size});
-      layer_caches.push_back({DSACacheType::SLIDING_WINDOW, 1, window_size});
-      layer_caches.push_back({DSACacheType::SLIDING_WINDOW, 1, window_size});
+      layer_caches.push_back({DSACacheType::SLIDING_WINDOW, 1, sliding_window});
+      layer_caches.push_back({DSACacheType::SLIDING_WINDOW, 1, sliding_window});
+      layer_caches.push_back({DSACacheType::SLIDING_WINDOW, 1, sliding_window});
+      layer_caches.push_back({DSACacheType::SLIDING_WINDOW, 1, sliding_window});
+      layer_caches.push_back({DSACacheType::SLIDING_WINDOW, 1, sliding_window});
       layer_caches.push_back({DSACacheType::TOKEN, 4, base_block_size});
     } else if (cr == 128) {
       layer_caches.push_back({DSACacheType::TOKEN, 128, base_block_size});
-      layer_caches.push_back({DSACacheType::SLIDING_WINDOW, 1, window_size});
-      layer_caches.push_back({DSACacheType::SLIDING_WINDOW, 1, window_size});
-      layer_caches.push_back({DSACacheType::SLIDING_WINDOW, 1, window_size});
+      layer_caches.push_back({DSACacheType::SLIDING_WINDOW, 1, sliding_window});
+      layer_caches.push_back({DSACacheType::SLIDING_WINDOW, 1, sliding_window});
+      layer_caches.push_back({DSACacheType::SLIDING_WINDOW, 1, sliding_window});
     }
 
     for (const auto& ce : layer_caches) {
@@ -563,7 +564,7 @@ class DeepseekV4ModelImpl
         << num_heads << ", attn_tp_size=" << dp_local_tp_size_
         << ", world_size=" << parallel_args.world_size()
         << ", dp_size=" << parallel_args.dp_size() << ", cp_size=" << cp_size_;
-    window_size_ = model_args.window_size();
+    sliding_window_ = model_args.sliding_window();
     index_topk_ = model_args.index_topk();
 
     const int64_t hc_dim = hc_mult_ * model_args.hidden_size();
@@ -709,7 +710,7 @@ class DeepseekV4ModelImpl
             modified_input_params,
             static_cast<int32_t>(group_infos_.size()),
             static_cast<int32_t>(
-                std::max<int64_t>({index_topk_, window_size_, 1})));
+                std::max<int64_t>({index_topk_, sliding_window_, 1})));
       } else {
         fill_empty_dp_rank_input_params(modified_input_params);
       }
@@ -1209,8 +1210,8 @@ class DeepseekV4ModelImpl
     // exceed the kv length, which the SparseAttnSharedkvMetadata /
     // QuantLightningIndexer AICPU kernels reject as invalid parameters. Pad the
     // dummy kv length so it can hold the configured sparse top-k and window.
-    const int32_t dummy_kv_len =
-        static_cast<int32_t>(std::max<int64_t>({index_topk_, window_size_, 1}));
+    const int32_t dummy_kv_len = static_cast<int32_t>(
+        std::max<int64_t>({index_topk_, sliding_window_, 1}));
     params.meta.num_sequences = 1;
     params.meta.actual_num_sequences = 1;
     params.meta.kv_max_seq_len =
@@ -1473,7 +1474,7 @@ class DeepseekV4ModelImpl
   // Prefill CP geometry. cp_size_ == 1 means CP is off everywhere below.
   int64_t cp_size_ = 1;
   ProcessGroup* cp_group_ = nullptr;
-  int64_t window_size_ = 128;
+  int64_t sliding_window_ = 128;
   int64_t index_topk_ = 512;
   torch::Device device_{torch::kCPU};
 
@@ -1599,7 +1600,9 @@ inline void load_deepseek_v4_model_args(const JsonReader& json,
   // KV compression / windowing
   LOAD_ARG(compress_ratios, "compress_ratios");
   LOAD_ARG_OR(compress_rope_theta, "compress_rope_theta", 160000.0f);
-  LOAD_ARG_OR(window_size, "window_size", 128);
+  LOAD_ARG_OR_FUNC(sliding_window, /*json_name=*/"window_size", [&] {
+    return json.value_or<int32_t>("sliding_window", 128);
+  });
 
   // MoE routing (DeepSeek V4)
   LOAD_ARG_OR(n_routed_experts, "n_routed_experts", 256);
@@ -1717,9 +1720,9 @@ inline void validate_deepseek_v4_args(const ModelArgs& args,
         << "deepseek_v4 config compress_ratios[" << i
         << "] must be in supported_compress_ratios, got " << ratio;
   }
-  CHECK_GT(args.window_size(), 0)
+  CHECK_GT(args.sliding_window(), 0)
       << "deepseek_v4 config window_size must be > 0, got "
-      << args.window_size();
+      << args.sliding_window();
   CHECK_GT(args.n_routed_experts(), 0)
       << "deepseek_v4 config n_routed_experts must be > 0, got "
       << args.n_routed_experts();

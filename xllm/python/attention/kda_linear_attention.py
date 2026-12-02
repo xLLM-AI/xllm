@@ -20,7 +20,7 @@ from itertools import accumulate
 from typing import TYPE_CHECKING, Any
 
 import torch
-from xllm_kernel.ops.attention.kda import causal_conv1d, causal_conv1d_update_v2
+from xllm_kernel.ops.attention.kda import causal_conv1d, causal_conv1d_update_v2, chunk_kda_fwd, recurrent_kda
 from xllm_kernel.ops.normalization import l2_norm
 
 from xllm.python.attention.backend import resolve_linear_state_io_indices
@@ -98,8 +98,6 @@ class KdaLinearAttentionMixin:
         verify uses framework checkpoints with a materialized safe-gate from
         ``KdaForgetGate.gate_from_raw``.
         """
-        from fla_npu.ops.ascendc import chunk_kda_fwd, recurrent_kda
-
         metadata = self._metadata
         assert metadata is not None, "execute_linear called before prepare()"
         layer_cache = self._kv_caches[layer_id]
@@ -351,14 +349,14 @@ class KdaLinearAttentionMixin:
         # (num_seqs, seq_len, nh) assumes a uniform per-seq length == the
         # flattened total and crashes on multi-sequence decode batches
         # (e.g. 2 concurrent requests: view [2, 2, 4] on 8 elements).
-        # fla_npu KDA ops require fp32 gate/beta (the pure-torch reference also
+        # KDA ops require fp32 gate/beta (the pure-torch reference also
         # upcasts them); the model hands them in bf16.
         b = beta.to(torch.float32)
         fuse_gate = gate_lb is not None and -5.0 <= gate_lb < 0.0
         g = (raw_gate_proj if fuse_gate else forget_gate.gate_from_raw(raw_gate_proj)).view(hidden_shape).float()
         _gate_kwargs = (
             {
-                "A_log": forget_gate.A_log.contiguous(),
+                "a_log": forget_gate.A_log.contiguous(),
                 "dt_bias": forget_gate.dt_bias.contiguous(),
                 "use_gate_in_kernel": True,
                 "safe_gate": True,
@@ -402,9 +400,7 @@ class KdaLinearAttentionMixin:
                 b_tnd,
                 initial_state=ssm_state,
                 cu_seqlens=cu_seqlens,
-                layout="TND",
                 scale=scale,
-                output_final_state=True,
                 inplace_final_state=False,
                 use_qk_l2norm_in_kernel=True,
                 use_beta_sigmoid_in_kernel=False,
@@ -422,12 +418,7 @@ class KdaLinearAttentionMixin:
             q_in = l2_norm(query)
             k_in = l2_norm(key)
             v_in = value.to(torch.bfloat16).contiguous()
-            cu_seqlens = (
-                q_cu.to(torch.int32)
-                if num_seqs != batch_size
-                else torch.tensor([0, seq_len], dtype=torch.int32, device=device)
-            )
-            if cu_seqlens.numel() > 2:
+            if num_seqs != batch_size and num_seqs > 1:
                 # Seq-wise prefill: one single-sequence chunk_kda_fwd per
                 # sequence. A merged multi-sequence prefill (engine batches the
                 # concurrent requests' prefills) leaves per-seq conv/ssm state
@@ -449,12 +440,8 @@ class KdaLinearAttentionMixin:
                         g[:, sel].contiguous(),
                         b[:, sel].contiguous(),
                         scale,
-                        chunk_size=64,
-                        layout="BSND",
                         initial_state=ssm_state[s : s + 1],
-                        output_final_state=True,
-                        cu_seqlens=torch.tensor([0, int(t1 - t0)], dtype=torch.int32, device=device),
-                        return_intermediate_states=False,
+                        cu_seqlens=[0, int(t1 - t0)],
                         state_v_first=True,
                         **_gate_kwargs,
                     )
@@ -478,12 +465,8 @@ class KdaLinearAttentionMixin:
                     g,
                     b,
                     scale,
-                    chunk_size=64,
-                    layout="BSND",
                     initial_state=ssm_state,
-                    output_final_state=True,
-                    cu_seqlens=cu_seqlens,
-                    return_intermediate_states=False,
+                    cu_seqlens=q_cu_list if num_seqs != batch_size else [0, seq_len],
                     state_v_first=True,
                     **_gate_kwargs,
                 )
@@ -612,7 +595,7 @@ class KdaLinearAttentionMixin:
         gate_arg = gate.reshape(-1, nh, head_dim).float().contiguous()
         beta_flat = beta.reshape(-1, nh).float().contiguous()
 
-        ret = recurrent_kda(
+        core_out, _ = recurrent_kda(
             q,
             k,
             v,
@@ -622,14 +605,11 @@ class KdaLinearAttentionMixin:
             cu_seqlens=qsl_buf,
             ssm_state_indices=ssm_state_indices,
             num_accepted_tokens=num_accepted_tokens,
-            layout="TND",
             scale=scale,
-            output_final_state=True,
             inplace_final_state=True,
             use_qk_l2norm_in_kernel=True,
             use_beta_sigmoid_in_kernel=False,
             use_gate_in_kernel=False,
             state_v_first=True,
         )
-        core_out = ret[0] if isinstance(ret, tuple) else ret
         return core_out.view(1, num_seqs * rows_per_seq, nh, head_dim)

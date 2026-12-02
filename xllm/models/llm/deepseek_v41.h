@@ -75,9 +75,9 @@ inline void validate_deepseek_v41_args(const ModelArgs& args) {
   CHECK_EQ(block_size, 128)
       << "DeepSeek V4.1 currently only supports block_size=128, got "
       << block_size;
-  CHECK_EQ(args.window_size(), block_size)
+  CHECK_EQ(args.sliding_window(), block_size)
       << "DeepSeek V4.1 window_size must match block_size, got "
-      << args.window_size() << " vs " << block_size;
+      << args.sliding_window() << " vs " << block_size;
   CHECK_GT(args.n_routed_experts(), 0)
       << "deepseek_v41 config n_routed_experts must be > 0, got "
       << args.n_routed_experts();
@@ -189,9 +189,10 @@ inline bool load_deepseek_v41_model_args(const JsonReader& json,
   LOAD_ARG(compress_ratios, "text_config.compress_ratios");
   LOAD_ARG_OR(
       compress_rope_theta, "text_config.compress_rope_theta", 160000.0f);
-  LOAD_ARG_OR_FUNC(window_size, "text_config.window_size", [&] {
-    return json.value_or<int32_t>("text_config.sliding_window", 128);
-  });
+  LOAD_ARG_OR_FUNC(
+      sliding_window, /*json_name=*/"text_config.window_size", [&] {
+        return json.value_or<int32_t>("text_config.sliding_window", 128);
+      });
 
   LOAD_ARG_OR(index_head_dim, "text_config.index_head_dim", 128);
   LOAD_ARG_OR(index_n_heads, "text_config.index_n_heads", 32);

@@ -28,7 +28,7 @@ namespace layer {
 
 void fill_dsv4_empty_dp_params(ModelParamsView& params,
                                const std::vector<DSAGroupInfo>& group_infos,
-                               int64_t window_size);
+                               int64_t sliding_window);
 
 }  // namespace layer
 }  // namespace xllm

@@ -513,14 +513,7 @@ std::optional<Params> CudaGraphPersistentParam::update(
           : 1;
   const int64_t block_size = options_.block_size();
 
-  // Get sliding_window from ModelArgs (default to -1 if not available)
-  // Note: sliding_window in ModelArgs is the actual window size, but in
-  // attention it's used as window_size_left which is typically sliding_window
-  // - 1. This matches the behavior in attention.cpp where sliding_window_ is
-  // initialized as sliding_window - 1 regardless of the value.
-  int32_t sliding_window = args_.sliding_window();
-  sliding_window =
-      sliding_window - 1;  // Convert to window_size_left (always subtract 1)
+  const int32_t sliding_window = args_.sliding_window();
 
   // Get dtype from k_cache
   const auto dtype = k_cache.scalar_type();
@@ -682,7 +675,7 @@ std::optional<Params> CudaGraphPersistentParam::update(
           static_cast<int32_t>(n_heads),     // num_qo_heads
           static_cast<int32_t>(n_kv_heads),  // num_kv_heads
           static_cast<int32_t>(block_size),  // block_size
-          sliding_window,                    // window_size_left
+          sliding_window,
           /*enable_cuda_graph=*/true);
     } else {
       layer::flashinfer::update_decode_plan_info(
@@ -697,7 +690,7 @@ std::optional<Params> CudaGraphPersistentParam::update(
           static_cast<int32_t>(n_heads),     // num_qo_heads
           static_cast<int32_t>(n_kv_heads),  // num_kv_heads
           static_cast<int32_t>(block_size),  // block_size
-          sliding_window,                    // window_size_left
+          sliding_window,
           /*enable_cuda_graph=*/true,
           use_tensor_core);
     }

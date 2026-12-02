@@ -62,8 +62,8 @@ std::vector<torch::Tensor> hg_prefix_prefill_varlen_fwd(
     const float softmax_scale,
     const bool zero_tensors,
     const bool is_causal,
-    int32_t window_size_left,
-    int32_t window_size_right,
+    int32_t window_left,
+    int32_t window_right,
     const float softcap,
     const bool return_softmax,
     const int32_t layout,
@@ -92,8 +92,8 @@ std::vector<torch::Tensor> hg_prefix_decode_varlen_fwd(
     const float softmax_scale,
     const bool zero_tensors,
     const bool is_causal,
-    int32_t window_size_left,
-    int32_t window_size_right,
+    int32_t window_left,
+    int32_t window_right,
     const float softcap,
     const bool return_softmax,
     const int32_t layout,
@@ -122,8 +122,8 @@ std::vector<torch::Tensor> varlen_fwd(
     const float softmax_scale,
     const bool zero_tensors,
     const bool is_causal,
-    int32_t window_size_left,
-    int32_t window_size_right,
+    int32_t window_left,
+    int32_t window_right,
     const float softcap,
     const bool return_softmax,
     std::optional<at::Generator> gen_,
@@ -136,58 +136,47 @@ std::vector<torch::Tensor> varlen_fwd(
 namespace xllm {
 namespace layer {
 
-std::vector<torch::Tensor> flash_attention_varlen_forward(
-    const torch::Tensor& query,
-    const torch::Tensor& key,
-    const torch::Tensor& value,
-    int64_t num_heads,
-    int64_t num_kv_heads,
-    const torch::Tensor& cu_seqlens_q,
-    const torch::Tensor& cu_seqlens_k,
-    int64_t max_seqlen_q,
-    int64_t max_seqlen_k,
-    float softmax_scale,
-    bool is_causal,
-    int64_t window_size_left,
-    int64_t window_size_right,
-    bool is_bf16_output,
-    std::optional<torch::Tensor> output,
-    std::optional<torch::Tensor> seqused_k,
-    std::optional<torch::Tensor> alibi_slopes,
-    std::optional<torch::Tensor> q_descale,
-    std::optional<torch::Tensor> k_descale,
-    std::optional<torch::Tensor> v_descale) {
-  CHECK_GT(num_heads, 0) << "num_heads must be positive.";
-  CHECK_GT(num_kv_heads, 0) << "num_kv_heads must be positive.";
+torch::Tensor flash_attention_varlen_forward(const torch::Tensor& query,
+                                             const torch::Tensor& key,
+                                             const torch::Tensor& value,
+                                             const torch::Tensor& cu_seqlens_q,
+                                             const torch::Tensor& cu_seqlens_k,
+                                             int64_t max_seqlen_q,
+                                             int64_t max_seqlen_k,
+                                             float softmax_scale,
+                                             bool is_causal) {
   CHECK_GT(max_seqlen_q, 0) << "max_seqlen_q must be positive.";
   CHECK_GT(max_seqlen_k, 0) << "max_seqlen_k must be positive.";
   std::optional<at::Generator> generator = std::nullopt;
-  return varlen_fwd(query,
-                    key,
-                    value,
-                    static_cast<int32_t>(num_heads),
-                    static_cast<int32_t>(num_kv_heads),
-                    output,
-                    cu_seqlens_q,
-                    cu_seqlens_k,
-                    seqused_k,
-                    alibi_slopes,
-                    static_cast<int32_t>(max_seqlen_q),
-                    static_cast<int32_t>(max_seqlen_k),
-                    /*p_dropout=*/0.0f,
-                    softmax_scale,
-                    /*zero_tensors=*/false,
-                    is_causal,
-                    static_cast<int32_t>(window_size_left),
-                    static_cast<int32_t>(window_size_right),
-                    /*softcap=*/0.0f,
-                    /*return_softmax=*/false,
-                    generator,
-                    /*layout=*/1,
-                    q_descale,
-                    k_descale,
-                    v_descale,
-                    is_bf16_output);
+  auto result =
+      varlen_fwd(query,
+                 key,
+                 value,
+                 static_cast<int32_t>(query.size(/*dim=*/1)),
+                 static_cast<int32_t>(key.size(/*dim=*/1)),
+                 /*out_=*/std::nullopt,
+                 cu_seqlens_q,
+                 cu_seqlens_k,
+                 /*seqused_k=*/std::nullopt,
+                 /*alibi_slopes_=*/std::nullopt,
+                 static_cast<int32_t>(max_seqlen_q),
+                 static_cast<int32_t>(max_seqlen_k),
+                 /*p_dropout=*/0.0f,
+                 softmax_scale,
+                 /*zero_tensors=*/false,
+                 is_causal,
+                 /*window_left=*/-1,
+                 /*window_right=*/is_causal ? 0 : -1,
+                 /*softcap=*/0.0f,
+                 /*return_softmax=*/false,
+                 generator,
+                 /*layout=*/1,
+                 /*q_descale_=*/std::nullopt,
+                 /*k_descale_=*/std::nullopt,
+                 /*v_descale_=*/std::nullopt,
+                 /*is_bf16_output=*/query.scalar_type() == torch::kBFloat16);
+  CHECK(!result.empty()) << "DCU flash attention returned no output.";
+  return std::move(result.front());
 }
 
 namespace {
@@ -360,8 +349,8 @@ torch::Tensor dense_varlen_flash_attention(torch::Tensor query,
                  /*softmax_scale=*/static_cast<float>(softmax_scale),
                  /*zero_tensors=*/false,
                  /*is_causal=*/is_causal,
-                 /*window_size_left=*/-1,
-                 /*window_size_right=*/is_causal ? 0 : -1,
+                 /*window_left=*/-1,
+                 /*window_right=*/is_causal ? 0 : -1,
                  /*softcap=*/0.0f,
                  /*return_softmax=*/false,
                  gen_opt,
@@ -434,8 +423,9 @@ void FlashAttentionImpl::prefill_forward(const AttentionMetadata& attn_metadata,
       /*softmax_scale=*/scale_,
       /*zero_tensors=*/false,
       /*is_causal=*/attn_metadata.is_causal,
-      /*window_size_left=*/sliding_window_,
-      /*window_size_right=*/-1,
+      /*window_left=*/
+      static_cast<int32_t>(sliding_window_ > 0 ? sliding_window_ : -1),
+      /*window_right=*/-1,
       /*softcap=*/0.0f,
       /*return_softmax=*/false,
       /*layout=*/1);
@@ -474,20 +464,13 @@ void FlashAttentionImpl::paged_forward(const AttentionMetadata& attn_metadata,
     max_q_len = 1;
   }
 
-  // For hg_prefix_decode_varlen_fwd, the window semantics are:
-  //   - window_left = -1 means infinite lookback (converted to seqlen_k
-  //   internally)
-  //   - window_left >= 0 enables a sliding window of that size
-  //   - window_right = 0 with window_left < 0 produces is_causal = true
-  // The "both negative" special case (line 3621 of flash_api.cpp) skips causal
-  // entirely, so we must ensure window_right is not negative for causal decode.
-  int64_t window_left = sliding_window_ > 0 ? sliding_window_ : -1;
-  int64_t window_right = attn_metadata.is_causal ? 0 : -1;
-
   std::optional<torch::Tensor> out_opt = std::nullopt;
   std::optional<torch::Tensor> cu_seqlens_k_opt = std::nullopt;
   std::optional<torch::Tensor> alibi_opt = std::nullopt;
 
+  const int32_t window_left =
+      static_cast<int32_t>(sliding_window_ > 0 ? sliding_window_ : -1);
+  const int32_t window_right = attn_metadata.is_causal ? 0 : -1;
   constexpr int64_t kHgPrefixDecodeMaxQueryLen = 16;
   const bool use_prefill_kernel =
       is_chunked_prefill && max_q_len > kHgPrefixDecodeMaxQueryLen;
@@ -511,8 +494,8 @@ void FlashAttentionImpl::paged_forward(const AttentionMetadata& attn_metadata,
         /*softmax_scale=*/scale_,
         /*zero_tensors=*/false,
         /*is_causal=*/attn_metadata.is_causal,
-        /*window_size_left=*/static_cast<int32_t>(window_left),
-        /*window_size_right=*/static_cast<int32_t>(window_right),
+        /*window_left=*/window_left,
+        /*window_right=*/window_right,
         /*softcap=*/0.0f,
         /*return_softmax=*/false,
         /*layout=*/1);
@@ -533,8 +516,8 @@ void FlashAttentionImpl::paged_forward(const AttentionMetadata& attn_metadata,
         /*softmax_scale=*/scale_,
         /*zero_tensors=*/false,
         /*is_causal=*/attn_metadata.is_causal,
-        /*window_size_left=*/static_cast<int32_t>(window_left),
-        /*window_size_right=*/static_cast<int32_t>(window_right),
+        /*window_left=*/window_left,
+        /*window_right=*/window_right,
         /*softcap=*/0.0f,
         /*return_softmax=*/false,
         /*layout=*/1);

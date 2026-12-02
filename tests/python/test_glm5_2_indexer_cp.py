@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -97,7 +98,7 @@ def _indexer() -> glm5_2.Glm52Indexer:
 def _backend_and_metadata(
     quantized: bool, num_blocks: int = 2
 ) -> tuple[NpuPagedAttentionBackend, SimpleNamespace, LayerCache]:
-    backend = NpuPagedAttentionBackend(1, 1, 2, 1.0, -1, True, torch.device("cpu"), torch.float32)
+    backend = NpuPagedAttentionBackend(1, 1, 2, 1.0, 0, True, torch.device("cpu"), torch.float32)
     cache = LayerCache(
         key=torch.zeros(num_blocks, 2, 1, 2),
         value=torch.zeros(num_blocks, 2, 1, 2),
@@ -212,7 +213,7 @@ def test_empty_query_rank_still_populates_index_cache(quantized: bool) -> None:
     assert cache.index.view(4, 2)[0].tolist() == ([8, -1] if quantized else [5.0, 7.0])
     assert cache.index.view(4, 2)[1:].tolist() == [[-9, -9]] * 3
     if quantized:
-        assert cache.index_scale.view(-1).tolist() == [1.0, -9.0, -9.0, -9.0]
+        assert cast("torch.Tensor", cache.indexer_scale).view(-1).tolist() == [1.0, -9.0, -9.0, -9.0]
 
 
 @pytest.mark.parametrize(
@@ -343,7 +344,7 @@ def test_cp_indexer_preserves_query_segments_and_cache_order(packed: bool, rank:
     if quantized:
         expected_scale = torch.full((expected_cache.shape[0],), -9.0, dtype=torch.float16)
         expected_scale[slots] = 1.0
-        torch.testing.assert_close(cache.index_scale.view(-1), expected_scale)
+        torch.testing.assert_close(cast("torch.Tensor", cache.indexer_scale).view(-1), expected_scale)
 
 
 def test_indexer_fuses_k_and_weight_projections_after_loading() -> None:

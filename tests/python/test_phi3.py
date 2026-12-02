@@ -99,11 +99,6 @@ def test_rejects_unsupported_configuration(changes: dict[str, object], message: 
         Phi3Config.from_dict({**_CONFIG, **changes})
 
 
-def test_window_includes_current_token() -> None:
-    model = Phi3ForCausalLM(_CONFIG)
-    assert model.model.layers[0].self_attn.attn.sliding_window == 8
-
-
 @pytest.mark.parametrize("rank", [0, 1])
 def test_production_loader_shards_each_fused_group_and_endpoints(rank: int) -> None:
     tensors = _checkpoint()
@@ -172,10 +167,9 @@ def test_loader_rejects_bad_checkpoint_before_modifying_parameters(failure: str)
         assert torch.all(parameter == 42)
 
 
-@pytest.mark.parametrize("window", [None, -1])
-def test_null_or_disabled_window_matches_reference(window: int | None) -> None:
-    cfg = Phi3Config.from_dict({**_CONFIG, "sliding_window": window})
-    assert cfg.sliding_window == -1
+@pytest.mark.parametrize(("window", "expected"), [(None, 0), (0, 0), (-1, 0), (7, 8)])
+def test_normalizes_checkpoint_sliding_window(window: int | None, expected: int) -> None:
+    assert Phi3Config.from_dict({**_CONFIG, "sliding_window": window}).sliding_window == expected
 
 
 @pytest.mark.parametrize("field", ["rms_norm_eps", "rope_theta"])

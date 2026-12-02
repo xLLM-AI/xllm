@@ -184,7 +184,7 @@ class VLMRequestFactoryTest : public ::testing::Test {
   std::unique_ptr<FakeTokenizer> tokenizer_;
   ModelArgs model_args_;
   Options options_;
-  RateLimiter rate_limiter_;
+  RateLimiter rate_limiter_{/*max_concurrent_requests=*/0};
 
  private:
   const bool previous_json_object_output_ =
@@ -714,7 +714,7 @@ TEST_P(VLMChatTemplateTest, GenerationAndCountingUseSelectedTemplate) {
   MultimodalProcessor<TextPromptProcessor> processor(
       model_args, tokenizer, tokenizer_args);
   Options options;
-  RateLimiter rate_limiter;
+  RateLimiter rate_limiter(/*max_concurrent_requests=*/0);
   ASSERT_TRUE(rate_limiter.acquire().ok());
   VLMRequestFactory factory(&processor,
                             chat_template.get(),
@@ -849,7 +849,7 @@ class VLMTextBatchTest : public ::testing::Test {
   std::unique_ptr<ChatTemplate> chat_template_;
   ModelArgs model_args_;
   Options options_;
-  RateLimiter rate_limiter_;
+  RateLimiter rate_limiter_{/*max_concurrent_requests=*/0};
   std::vector<std::optional<RequestOutput>> outputs_;
   std::vector<int32_t> calls_;
 };

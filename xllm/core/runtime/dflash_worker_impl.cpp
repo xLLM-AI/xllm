@@ -133,12 +133,6 @@ bool DFlashWorkerImpl::init_model(const std::string& model_weights_path,
   CHECK(options_.enable_chunked_prefill())
       << "Block-diffusion speculative decoding requires "
          "--enable_chunked_prefill=true.";
-  // Draft config's use_sliding_window / sliding_window is intentionally
-  // ignored: xLLM NPU FIA hard-codes pre_tokens=INT_MAX, next_tokens=0
-  // and never plumbs sliding_window into the aclnn call. Attended kv_len
-  // on the draft path is bounded by the target sequence length, not by
-  // block_size, so enforcing a block_size-vs-window relationship here
-  // would compare the wrong quantities.
   const bool result = DraftModelSpecWorkerImpl<LlmForwardInput>::init_model(
       model_weights_path, random_seed, master_status);
 

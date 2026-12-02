@@ -20,6 +20,7 @@ from unittest.mock import patch
 import pytest
 import torch
 
+from xllm.python import kernels
 from xllm.python.attention import npu_paged_attention
 from xllm.python.attention.backend import LayerCache
 from xllm.python.attention.npu_paged_attention import (  # noqa: E402
@@ -320,6 +321,7 @@ def test_materialization_rejects_incomplete_owner_distribution() -> None:
 
 def test_mla_nope_cp_uses_global_rows_and_skips_rope_cache() -> None:
     backend = object.__new__(NpuPagedAttentionBackend)
+    backend.scale = 1.0
     backend._metadata = SimpleNamespace(
         has_kv_shard=False,
         kv_split_size=1,
@@ -344,7 +346,7 @@ def test_mla_nope_cp_uses_global_rows_and_skips_rope_cache() -> None:
             return_value=SimpleNamespace(cp_context=cp_context),
         ),
         patch.object(npu_paged_attention, "reshape_paged_cache") as reshape,
-        patch.object(backend, "_mla_sparse", return_value=torch.ones_like(q_latent)) as sparse,
+        patch.object(kernels, "sparse_flash_attention_out", return_value=torch.ones_like(q_latent)) as sparse,
     ):
         output = backend.execute_mla(q_latent, None, k_latent, None, layer, topk)
 
@@ -356,11 +358,11 @@ def test_mla_nope_cp_uses_global_rows_and_skips_rope_cache() -> None:
         nope_cache,
     )
     sparse_args = sparse.call_args.args
-    assert sparse_args[1] is None
-    assert sparse_args[3] is None
-    assert sparse_args[5] is backend._block_table_i32
-    assert sparse_args[6] is actual_seq_q
-    assert sparse_args[7] is actual_seq_kv
+    assert sparse_args[7] is None
+    assert sparse_args[8] is None
+    assert sparse_args[4] is backend._block_table_i32
+    assert sparse_args[5] is actual_seq_q
+    assert sparse_args[6] is actual_seq_kv
     torch.testing.assert_close(output, torch.ones_like(q_latent))
 
 
@@ -369,6 +371,7 @@ def test_mla_cp_uses_one_paged_sequence_per_zigzag_segment_and_reuses_lengths(
     has_kv_shard: bool,
 ) -> None:
     backend = object.__new__(NpuPagedAttentionBackend)
+    backend.scale = 1.0
     backend._metadata = SimpleNamespace(
         has_kv_shard=has_kv_shard,
         kv_split_size=1,
@@ -412,8 +415,8 @@ def test_mla_cp_uses_one_paged_sequence_per_zigzag_segment_and_reuses_lengths(
         ),
         patch.object(npu_paged_attention, "reshape_paged_cache"),
         patch.object(
-            backend,
-            "_mla_sparse",
+            kernels,
+            "sparse_flash_attention_out",
             side_effect=lambda query, *_args: torch.ones_like(query),
         ) as sparse,
     ):
@@ -439,14 +442,12 @@ def test_mla_cp_uses_one_paged_sequence_per_zigzag_segment_and_reuses_lengths(
     assert sparse.call_count == 2
     sparse_args = sparse.call_args_list[0].args
     torch.testing.assert_close(
-        sparse_args[5],
+        sparse_args[4],
         torch.tensor([[0, 1], [0, 1], [2, 3]], dtype=torch.int32),
     )
     for call in sparse.call_args_list:
-        assert call.args[6] is q_cu_seqlens_tensor
-        assert call.args[7] is segment_kv_seq_lens_tensor
-        assert call.args[6].data_ptr() == q_cu_seqlens_tensor.data_ptr()
-        assert call.args[7].data_ptr() == segment_kv_seq_lens_tensor.data_ptr()
+        assert call.args[5] is q_cu_seqlens_tensor
+        assert call.args[6] is segment_kv_seq_lens_tensor
     for output in outputs:
         torch.testing.assert_close(output[cp_context.query_index], torch.ones(5, 1, 2))
         torch.testing.assert_close(output[2], torch.zeros(1, 2))

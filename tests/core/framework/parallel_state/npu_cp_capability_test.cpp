@@ -25,10 +25,87 @@ limitations under the License.
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/parallel_config_validation.h"
 #include "core/framework/config/scheduler_config.h"
+#include "core/platform/platform.h"
 #include "core/util/scope_guard.h"
 
 namespace xllm {
 namespace {
+
+TEST(NpuCpCapabilityTest, VlmTextDecoderRetainsLlmCpCapabilityChecks) {
+  ModelConfig& model_config = ModelConfig::get_instance();
+  ParallelConfig& parallel_config = ParallelConfig::get_instance();
+  ExecutionConfig& execution_config = ExecutionConfig::get_instance();
+  const std::string original_impl = model_config.model_impl();
+  const int32_t original_split = parallel_config.kv_split_size();
+  const std::string original_graph = execution_config.python_graph_backend();
+  ScopeGuard restore([&] {
+    model_config.model_impl(original_impl);
+    parallel_config.kv_split_size(original_split);
+    execution_config.python_graph_backend(original_graph);
+  });
+  model_config.model_impl("python");
+  parallel_config.kv_split_size(1);
+  execution_config.python_graph_backend("off");
+  Options options;
+  options.task_type("generate").cp_size(2).dp_size(1).ep_size(1);
+  EXPECT_FALSE(validate_context_parallel_config(
+                   options, EngineType::VLM, "qwen3", /*global_world_size=*/4)
+                   .has_value());
+  options.dp_size(2);
+  EXPECT_TRUE(validate_context_parallel_config(
+                  options, EngineType::VLM, "qwen3", /*global_world_size=*/4)
+                  .has_value());
+  options.dp_size(1);
+  EXPECT_TRUE(validate_context_parallel_config(
+                  options, EngineType::VLM, "qwen3_5", /*global_world_size=*/4)
+                  .has_value());
+}
+
+TEST(NpuCpCapabilityTest, VlmNativeDcpUsesTextDecoderLimits) {
+  ModelConfig& model_config = ModelConfig::get_instance();
+  ParallelConfig& parallel_config = ParallelConfig::get_instance();
+  ExecutionConfig& execution_config = ExecutionConfig::get_instance();
+  const std::string original_impl = model_config.model_impl();
+  const int32_t original_split = parallel_config.kv_split_size();
+  const bool original_fia = execution_config.enable_fia_decode();
+  ScopeGuard restore([&] {
+    model_config.model_impl(original_impl);
+    parallel_config.kv_split_size(original_split);
+    execution_config.enable_fia_decode(original_fia);
+  });
+  model_config.model_impl("native");
+  parallel_config.kv_split_size(2);
+  execution_config.enable_fia_decode(true);
+  Options options;
+  options.task_type("generate")
+      .cp_size(1)
+      .dp_size(1)
+      .ep_size(1)
+      .is_local(true)
+      .npu_kernel_backend("TORCH")
+      .enable_eplb(false)
+      .expert_parallel_degree(1)
+      .host_blocks_factor(0.0);
+  EXPECT_EQ(
+      validate_context_parallel_config(
+          options, EngineType::VLM, "qwen3_5_text", /*global_world_size=*/8),
+      validate_context_parallel_config(
+          options, EngineType::LLM, "qwen3_5_text", /*global_world_size=*/8));
+  EXPECT_EQ(
+      validate_context_parallel_config(
+          options, EngineType::VLM, "qwen3_5_text", /*global_world_size=*/8)
+          .has_value(),
+      Platform::is_ascend950());
+  EXPECT_EQ(validate_context_parallel_config(
+                options, EngineType::VLM, "qwen3_5", /*global_world_size=*/8)
+                .has_value(),
+            Platform::is_ascend950());
+  options.enable_disagg_pd(true);
+  EXPECT_TRUE(
+      validate_context_parallel_config(
+          options, EngineType::VLM, "qwen3_5_text", /*global_world_size=*/8)
+          .has_value());
+}
 
 TEST(NpuCpCapabilityTest, PythonDcpRejectsCrossDpGroupsBeforePcpEarlyReturn) {
   ModelConfig& model_config = ModelConfig::get_instance();

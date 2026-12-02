@@ -241,7 +241,6 @@ def test_mtp_forward_uses_dummy_flag_from_graph_metadata() -> None:
     )
     backend = SimpleNamespace(
         reset_forward=lambda _metadata: None,
-        attach_rope_tables=lambda *_args, **_kwargs: None,
         prepare_dsa_metadata_for_forward=lambda _metadata: None,
         select_dsa_layer_rope=lambda *_args: None,
     )

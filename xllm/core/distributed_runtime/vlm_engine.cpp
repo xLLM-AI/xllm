@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "vlm_engine.h"
+#include "core/distributed_runtime/vlm_engine.h"
 
 #include <absl/strings/str_format.h>
 #include <absl/time/clock.h>
@@ -25,7 +25,6 @@ limitations under the License.
 #include <boost/algorithm/string.hpp>
 #include <chrono>
 #include <cstdlib>
-#include <map>
 #include <memory>
 #include <utility>
 
@@ -43,6 +42,7 @@ limitations under the License.
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/service_config.h"
 #include "core/framework/config/speculative_config.h"
+#include "core/framework/model/model_type.h"
 #include "core/framework/model_loader/model_loader.h"
 #include "core/kv_cache/layout/kv_cache_capacity.h"
 #include "core/kv_cache/layout/kv_cache_shape.h"
@@ -134,7 +134,8 @@ VLMEngine::VLMEngine(
 
   dp_size_ = options_.dp_size();
   worker_clients_num_ = worker_clients_.size();
-  dp_local_tp_size_ = get_workers_per_dp_rank(worker_clients_num_, dp_size_);
+  dp_local_size_ = get_workers_per_dp_rank(worker_clients_num_, dp_size_);
+  dp_local_tp_size_ = dp_local_size_ / options_.cp_size();
 
   process_group_test();
 
@@ -151,6 +152,8 @@ VLMEngine::VLMEngine(
                                     options_.enable_json_object_output(),
                                 .build_eplb_decode_token_mask =
                                     options_.eplb_worker_config().enabled},
+              .max_tokens_per_batch =
+                  static_cast<int64_t>(options_.max_tokens_per_batch()),
               .enable_graph = options_.enable_graph(),
               .enable_dp_global_json_object_active =
                   dp_size_ > 1 && !options_.is_draft_engine() &&
@@ -203,6 +206,13 @@ bool VLMEngine::init(
     LOG(ERROR) << "Failed to init model from: " << options_.model_path();
     return false;
   }
+
+  eplb_controller_ =
+      EplbController::create(args_,
+                             static_cast<int32_t>(worker_clients_num_),
+                             options_.ep_size(),
+                             options_.eplb_controller_config());
+  forward_input_factory_->set_eplb_controller(eplb_controller_.get());
 
   auto kv_cache_cap = estimate_kv_cache_capacity();
 
@@ -348,6 +358,9 @@ bool VLMEngine::allocate_kv_cache(
       .enable_disagg_pd = options_.enable_disagg_pd(),
       .enable_kvcache_store = options_.enable_kvcache_store(),
       .instance_role = instance_role,
+      .supports_grouped_cache_offload =
+          is_deepseek_v4_family(args_.model_type()) &&
+          args_.model_type() != "deepseek_v41",
       .kv_cache_dtype = options_.kv_cache_dtype(),
       .indexer_cache_dtype = options_.indexer_cache_dtype(),
       .model_type = args_.model_type(),
@@ -355,14 +368,14 @@ bool VLMEngine::allocate_kv_cache(
 
   const KVCacheConfig& kv_cache_config = KVCacheConfig::get_instance();
   const bool is_draft_engine = options_.is_draft_engine();
-  CHECK(is_draft_engine || kv_cache_config.kv_events_config().empty())
-      << "KV events do not support multimodal inputs";
 
   const int32_t num_speculative_tokens = options_.num_speculative_tokens();
   KVCacheManagerOptions options;
   options.num_blocks(kv_cache_cap.n_blocks())
-      .host_num_blocks(0)
-      .block_size(block_size)
+      .kv_events_config(is_draft_engine ? std::string()
+                                        : kv_cache_config.kv_events_config())
+      .max_tokens_per_batch(options_.max_tokens_per_batch())
+      .block_size(block_size * kv_cache_cap.kv_split_size())
       .enable_linear_state(enable_state_cache)
       .enable_prefix_cache(options_.enable_prefix_cache())
       .enable_disagg_pd(options_.enable_disagg_pd())
@@ -386,19 +399,8 @@ bool VLMEngine::allocate_kv_cache(
         static_cast<int32_t>(kv_cache_cap.num_linear_state_blocks()));
   }
   if (host_blocks_factor > 1.0) {
-    const uint32_t host_kv_blocks = static_cast<uint32_t>(
-        scale_host_block_count(kv_cache_cap.n_blocks(), host_blocks_factor));
-    if (enable_state_cache) {
-      std::map<BlockType, uint32_t> host_capacities;
-      host_capacities.emplace(BlockType::KV, host_kv_blocks);
-      host_capacities.emplace(
-          /*key=*/BlockType::LINEAR,
-          static_cast<uint32_t>(scale_host_block_count(
-              kv_cache_cap.num_linear_state_blocks(), host_blocks_factor)));
-      options.host_num_blocks_by_type(std::move(host_capacities));
-    } else {
-      options.host_num_blocks(host_kv_blocks);
-    }
+    options.host_num_blocks_by_type(
+        build_host_cache_block_counts(kv_cache_cap, host_blocks_factor));
     options.enable_host_offload(true);
   }
   const PrefillPolicy prefill_policy(
@@ -453,20 +455,29 @@ ForwardOutput VLMEngine::step(BatchGroup& batch) {
       << " and actual batch size as " << batch.size() << ".";
 
   std::vector<VlmForwardInput> forward_inputs;
-  forward_input_factory_->create_inputs(batch, args_, forward_inputs);
+  const bool is_graph_warmup =
+      forward_input_factory_->create_inputs(batch, args_, forward_inputs);
+  if (eplb_controller_ != nullptr) {
+    eplb_controller_->on_step_dispatched(forward_inputs, is_graph_warmup);
+  }
 
   DCHECK(dp_size_ == forward_inputs.size())
       << "The processed forward inputs size " << forward_inputs.size()
       << " is not equal to dp size " << dp_size_ << ".";
 
   auto results =
-      dispatch_worker_step(worker_clients_, forward_inputs, dp_local_tp_size_);
+      dispatch_worker_step(worker_clients_, forward_inputs, dp_local_size_);
+
+  if (eplb_controller_ != nullptr && !options_.enable_schedule_overlap() &&
+      !is_graph_warmup) {
+    eplb_controller_->on_step_completed(results, is_graph_warmup);
+  }
 
   std::vector<RawForwardOutput> outputs;
   outputs.reserve(dp_size_);
   size_t dp_rank = 0;
   for (int32_t worker_rank = 0; worker_rank < worker_clients_num_;
-       worker_rank += dp_local_tp_size_) {
+       worker_rank += dp_local_size_) {
     const bool empty_shard = batch[dp_rank].size() == 0 &&
                              (!forward_inputs[dp_rank].token_ids.defined() ||
                               forward_inputs[dp_rank].token_ids.numel() == 0);
@@ -498,6 +509,7 @@ ForwardOutput VLMEngine::step(BatchGroup& batch) {
 std::vector<RawForwardOutput> VLMEngine::collect_step_outputs(
     const BatchGroup& batch) {
   CHECK_EQ(batch.size(), dp_size_);
+  const bool is_graph_warmup = batch.contains_graph_warmup();
   std::vector<RawForwardOutput> raw_forward_outputs;
   raw_forward_outputs.reserve(dp_size_);
 
@@ -505,12 +517,16 @@ std::vector<RawForwardOutput> VLMEngine::collect_step_outputs(
   // cause the output on other workers is the same as that on driver.
   // Under data parallelism (DP), we need to get dp_size outputs.
   // The `stride` means the workers num we can skip.
-  const uint32_t stride = dp_local_tp_size_;
+  const uint32_t stride = eplb_controller_ ? 1 : dp_local_size_;
   auto last_step_results = collect_worker_step_results(
       worker_clients_, stride, &WorkerClient::get_last_vlm_step_result_async);
 
+  if (eplb_controller_ != nullptr) {
+    eplb_controller_->on_step_completed(last_step_results, is_graph_warmup);
+  }
+
   for (int32_t worker_rank = 0; worker_rank < worker_clients_num_;
-       worker_rank += dp_local_tp_size_) {
+       worker_rank += dp_local_size_) {
     auto& result = last_step_results[worker_rank / stride].value();
     raw_forward_outputs.emplace_back(std::move(result.value()));
   }
