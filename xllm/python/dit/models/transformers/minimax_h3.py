@@ -13,6 +13,8 @@
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from functools import cache
+from importlib.util import find_spec
 from math import lcm
 
 import torch
@@ -65,6 +67,18 @@ def _apply_rotary(states: torch.Tensor, rotary: tuple[torch.Tensor, torch.Tensor
     return torch.cat((position, states[..., rotary_dims:]), dim=-1)
 
 
+@cache
+def _supports_fused_block(device: torch.device) -> bool:
+    if not torch.npu.get_device_name(device).startswith("Ascend910B") or find_spec("triton") is None:
+        return False
+    from triton.backends import backends
+
+    if "ascend" not in backends:
+        return False
+    _load_kernel_package()
+    return True
+
+
 def _dense_attention(
     attn: MiniMaxH3Attention,
     states: torch.Tensor,
@@ -72,13 +86,22 @@ def _dense_attention(
     sp: SequenceParallel | None = None,
     live_rows: int | None = None,
     laser: _LaserAttention | None = None,
+    *,
+    fuse_qk: bool = False,
 ) -> torch.Tensor:
-    query = attn.norm_q(attn.to_q(states).unflatten(-1, (-1, attn.head_dim)))
-    key = attn.norm_k(attn.to_k(states).unflatten(-1, (-1, attn.head_dim)))
+    query = attn.to_q(states).unflatten(-1, (-1, attn.head_dim))
+    key = attn.to_k(states).unflatten(-1, (-1, attn.head_dim))
+    if fuse_qk and rotary is not None and attn.head_dim == 128 and rotary[0].size(-1) == 96:
+        from xllm_kernel.ops.minimax_h3 import rms_norm_rotary
+
+        query = rms_norm_rotary(query, attn.norm_q.weight, attn.norm_q.eps, rotary)
+        key = rms_norm_rotary(key, attn.norm_k.weight, attn.norm_k.eps, rotary)
+    else:
+        query, key = attn.norm_q(query), attn.norm_k(key)
+        if rotary is not None:
+            query = _apply_rotary(query, rotary)
+            key = _apply_rotary(key, rotary)
     value = attn.to_v(states).unflatten(-1, (-1, attn.head_dim))
-    if rotary is not None:
-        query = _apply_rotary(query, rotary)
-        key = _apply_rotary(key, rotary)
     if sp is not None:
         query = sp.exchange(query, True)
         key = sp.exchange(key, True)
@@ -135,6 +158,36 @@ def _forward_block(
     if adaln_params is None:
         adaln_params = block.adaln_proj(temb)
     shift_attn, scale_attn, gate_attn, shift_ff, scale_ff, gate_ff = adaln_params
+    if (
+        hidden.device.type == "npu"
+        and hidden.dtype == torch.bfloat16
+        and hidden.size(0) == 1
+        and hidden.size(-1) == 5376
+        and not torch.is_grad_enabled()
+        and not torch.compiler.is_compiling()
+        and _supports_fused_block(hidden.device)
+    ):
+        from xllm_kernel.ops.minimax_h3 import indexed_adaln, indexed_gated_residual, swiglu
+
+        hidden, attn_input = indexed_adaln(
+            hidden, modulation_indices, shift_attn, scale_attn, block.norm1.weight, block.norm1.eps
+        )
+        attended = _dense_attention(block.attn, attn_input, rotary, sp, live_rows, laser, fuse_qk=True)
+        hidden, ff_input = indexed_adaln(
+            hidden,
+            modulation_indices,
+            shift_ff,
+            scale_ff,
+            block.norm2.weight,
+            block.norm2.eps,
+            gate=gate_attn,
+            branch=attended,
+        )
+        activation, dropout, projection = block.ff.net
+        activated = swiglu(activation.proj(ff_input))
+        ff_output = projection(dropout(activated))
+        return indexed_gated_residual(hidden, modulation_indices, gate_ff, ff_output)
+
     attn_scale = scale_attn.index_select(0, modulation_indices)
     attn_shift = shift_attn.index_select(0, modulation_indices)
     attn_input = block.norm1(hidden) * (1 + attn_scale) + attn_shift
