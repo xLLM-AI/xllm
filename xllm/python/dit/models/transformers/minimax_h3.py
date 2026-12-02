@@ -13,6 +13,7 @@
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from functools import cache
 from math import lcm
 
 import torch
@@ -65,6 +66,11 @@ def _apply_rotary(states: torch.Tensor, rotary: tuple[torch.Tensor, torch.Tensor
     return torch.cat((position, states[..., rotary_dims:]), dim=-1)
 
 
+@cache
+def _is_ascend_910b(device: torch.device) -> bool:
+    return device.type == "npu" and torch.npu.get_device_name(device).startswith("Ascend910B")
+
+
 def _dense_attention(
     attn: MiniMaxH3Attention,
     states: torch.Tensor,
@@ -99,21 +105,47 @@ def _dense_attention(
             attended = F.pad(attended, (0, 0, 0, 0, 0, rows - live_rows))
         attended = attended.contiguous()
     else:
-        # Padding is a separate document in the packed dense NPU attention.
+        # Each group folds disjoint heads into independent TND documents.
         sequence_ends = [live_rows] if live_rows == rows else [live_rows, rows]
+        groups = 1
+        if (
+            sp is not None
+            and sp.size == 2
+            and heads == 14
+            and head_dim == 128
+            and query.dtype == torch.bfloat16
+            and 24576 <= live_rows <= rows <= 114688
+            and _is_ascend_910b(query.device)
+        ):
+            # Independent head tiling helps long sequences. At larger lengths,
+            # two heads per document recover some layout and scheduling cost.
+            if rows >= 81920:
+                groups = heads // 2
+            elif rows >= 45056:
+                groups = heads
+            else:
+                groups = 2
+        group_heads = heads // groups
+        qkv = (query[0], key[0], value[0])
+        if groups > 1:
+            qkv = tuple(
+                tensor.unflatten(1, (groups, group_heads)).transpose(0, 1).reshape(groups * rows, group_heads, head_dim)
+                for tensor in qkv
+            )
+            sequence_ends = [group * rows + end for group in range(groups) for end in sequence_ends]
         attended, _ = torch.ops.npu.npu_fused_infer_attention_score(
-            query[0].contiguous(),
-            key[0].contiguous(),
-            value[0].contiguous(),
+            *(tensor.contiguous() for tensor in qkv),
             actual_seq_lengths=sequence_ends,
             actual_seq_lengths_kv=sequence_ends,
-            num_heads=heads,
-            num_key_value_heads=heads,
+            num_heads=group_heads,
+            num_key_value_heads=group_heads,
             scale=head_dim**-0.5,
             pre_tokens=2147483647,
             next_tokens=2147483647,
             input_layout="TND",
         )
+        if groups > 1:
+            attended = attended.unflatten(0, (groups, rows)).transpose(0, 1).reshape(rows, heads, head_dim)
         attended = attended.unsqueeze(0)
     if sp is not None:
         attended = sp.exchange(attended, False)
