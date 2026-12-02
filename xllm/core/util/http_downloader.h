@@ -15,58 +15,20 @@ limitations under the License.
 
 #pragma once
 
-#include <brpc/channel.h>
-#include <brpc/controller.h>
-#include <bthread/rwlock.h>
-
-#include <memory>
 #include <string>
 #include <unordered_map>
-#include <utility>
 
 namespace xllm {
 
-class HttpDownloader {
- public:
-  HttpDownloader() = default;
-  virtual ~HttpDownloader() = default;
+using MediaHeaders = std::unordered_map<std::string, std::string>;
+using MediaOriginHeaders = std::unordered_map<std::string, MediaHeaders>;
 
-  bool fetch_data(
-      const std::string& url,
-      std::string& data,
-      const std::unordered_map<std::string, std::string>& headers = {});
-
- protected:
-  bool parse_url(const std::string& url, std::string& host);
-  virtual bool download(
-      const std::string& host,
-      const std::string& url,
-      std::string& data,
-      const std::unordered_map<std::string, std::string>& headers = {}) = 0;
-};
-
-class BRpcDownloader final : public HttpDownloader {
- public:
-  explicit BRpcDownloader(
-      std::unordered_map<std::string, std::string> default_headers = {})
-      : default_headers_(std::move(default_headers)) {}
-  ~BRpcDownloader() override = default;
-
-  bool download(const std::string& host,
-                const std::string& url,
-                std::string& data,
-                const std::unordered_map<std::string, std::string>& headers =
-                    {}) override;
-
- private:
-  std::shared_ptr<brpc::Channel> get_channel(const std::string& host);
-
- private:
-  const std::unordered_map<std::string, std::string> default_headers_;
-  inline static bthread::RWLock rw_lock_;
-  inline static std::unordered_map<std::string, std::shared_ptr<brpc::Channel>>
-      channels_;
-};
+// A null origin policy is reserved for offline callers.
+bool download_media(const std::string& url,
+                    std::string& data,
+                    const MediaHeaders& request_headers,
+                    const MediaOriginHeaders* allowed_origins,
+                    const MediaHeaders& offline_headers);
 
 // Parse a JSON string of headers into a key-value map.
 // Returns empty map on empty input or parse failure.

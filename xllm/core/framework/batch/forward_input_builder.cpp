@@ -900,6 +900,15 @@ torch::Tensor ForwardInputBuilder::get_mrope_positions(Sequence* sequence,
                torch::kInt32)
         .expand({3, -1});
   } else {
+    if (sequence->mm_data().spans_only()) {
+      // Cache recovery may replay generated text after the restored prompt.
+      CHECK_GE(start, sequence->num_prompt_tokens());
+      const int32_t delta = sequence->get_mrope_position_delta();
+      return torch::arange(static_cast<int64_t>(start) + delta,
+                           static_cast<int64_t>(end) + delta,
+                           torch::kInt32)
+          .expand({3, -1});
+    }
     if (!sequence->has_mrope_positions()) {
       std::unique_ptr<MPositionGenerator> generator =
           MPositionGeneratorFactory::get_instance().create_mposition_generator(

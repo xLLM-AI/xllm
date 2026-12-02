@@ -101,11 +101,7 @@ class InstanceMgr final {
 
   void set_as_master();
 
-  // Returns true if at least one valid instance group is available:
-  // - a single DEFAULT instance, or
-  // - a PREFILL + DECODE pair, or
-  // - two MIX instances with complementary current_type (one PREFILL, one
-  // DECODE)
+  // A schedulable DEFAULT can serve alone. P/D needs a worker in each pool.
   bool has_available_instances() const;
 
  private:
@@ -122,7 +118,6 @@ class InstanceMgr final {
 
   // brpc::Channel::Init only; must NOT be called while holding cluster_mutex_.
   bool init_brpc_channel(const std::string& target_uri,
-                         const InstanceMetaInfo& info,
                          std::shared_ptr<brpc::Channel>* out_channel);
   bool probe_instance_health(const std::string& instance_name);
   void reconcile_instance_states();
@@ -154,18 +149,14 @@ class InstanceMgr final {
                               const InstanceMetaInfo& info);
   // Release internal resources for an instance
   void remove_instance_resources(const std::string& name);
-  // Build LinkInstance RPC list; caller must hold cluster_mutex_.
+  // Directed Decode-to-Prefill pairs for linking and unlinking under
+  // cluster_mutex_.
   bool gather_link_operations(
       const InstanceMetaInfo& info,
       std::vector<std::pair<std::string, InstanceMetaInfo>>* out_ops);
   // Run LinkInstance calls without holding cluster_mutex_.
   bool run_link_operations(
       const std::vector<std::pair<std::string, InstanceMetaInfo>>& ops);
-  // Build UnlinkInstance RPC list; caller must hold cluster_mutex_.
-  void gather_unlink_operations(
-      const std::string& name,
-      const InstanceMetaInfo& info,
-      std::vector<std::pair<std::string, InstanceMetaInfo>>* out_ops);
   // Add instance to prefill or decode index according to its type
   void add_instance_to_index(const std::string& name, InstanceMetaInfo& info);
   // Remove instance from prefill or decode index

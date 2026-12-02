@@ -805,6 +805,8 @@ TEST(ContinuousSchedulerTest, ResponseWorkersUseInstanceThreadCount) {
     SCOPED_TRACE(thread_count);
     auto gate = std::make_shared<ResponseGate>();
     FakeEngine engine(/*num_blocks=*/32, /*block_size=*/4);
+    // These requests are already finished and must reach the output workers.
+    engine.set_storage_prefetch_enabled(false);
     SchedulerOptions options = create_scheduler_options(
         /*max_tokens_per_batch=*/64,
         /*max_seqs_per_batch=*/4,
@@ -1618,6 +1620,57 @@ TEST(ContinuousSchedulerTest,
   ASSERT_EQ(batch.size(), 1u);
   ASSERT_EQ(batch.front().size(), 1u);
   EXPECT_EQ(batch.front()[0], request->sequences().front().get());
+}
+
+TEST(ContinuousSchedulerTest,
+     DecodeReportsMissingImageCacheBeforeLocalPrefill) {
+  SchedulerOptions options = create_scheduler_options(64, 4, 0, 64, 1);
+  FakeEngine engine(/*num_blocks=*/64, /*block_size=*/32);
+  TestableContinuousScheduler scheduler(&engine, options);
+  auto request = generate_request_with_prompt_tokens({1, 2, 3, 4}, 4, 30000);
+  request->sequences().front()->mutable_mm_data().mark_spans_only();
+  std::optional<Status> failure;
+  request->state().output_func = [&](const RequestOutput& output) {
+    failure = output.status;
+    return true;
+  };
+  scheduler.enqueue_decode_restore(request);
+  auto batch = scheduler.schedule_request(absl::ZeroDuration());
+  scheduler.wait_for_responses();
+  ASSERT_EQ(batch.size(), 1u);
+  EXPECT_TRUE(batch.front().empty());
+  ASSERT_TRUE(failure.has_value());
+  EXPECT_EQ(failure->code(), StatusCode::RESOURCE_EXHAUSTED);
+  EXPECT_NE(failure->message().find("image prompt KV"), std::string::npos);
+  EXPECT_EQ(scheduler.get_waiting_requests_num(), 0u);
+}
+
+TEST(ContinuousSchedulerTest, DecodeResumesAfterRestoringImagePromptCache) {
+  ScopedConfigValue<bool> vmm(
+      KVCacheConfig::get_instance().enable_vmm_kvcache(), false);
+  FakeEngine engine(32, 4, true, false, InstanceRole::DECODE);
+  auto options = create_scheduler_options(64, 4, 0, 64, 1);
+  options.instance_role(InstanceRole::DECODE)
+      .enable_disagg_pd(true)
+      .enable_prefix_cache(true);
+  TestableContinuousScheduler scheduler(&engine, options);
+  auto request = generate_request_with_prompt_tokens({1, 2, 3, 4}, 4, 32);
+  Sequence* sequence = request->sequences().front().get();
+  sequence->mutable_mm_data().mark_spans_only();
+  auto* pool = engine.kv_cache_manager();
+  ASSERT_TRUE(pool->try_allocate(sequence));
+  sequence->append_token(Token(42));
+  pool->deallocate(sequence);
+  ASSERT_EQ(sequence->kv_cache_tokens_num(), 0u);
+
+  scheduler.enqueue_decode_restore(request);
+  const auto batch = scheduler.schedule_request(absl::ZeroDuration());
+  ASSERT_EQ(batch.size(), 1u);
+  ASSERT_EQ(batch.front().size(), 1u);
+  EXPECT_EQ(batch.front()[0], sequence);
+  EXPECT_EQ(sequence->kv_cache_tokens_num(), sequence->num_prompt_tokens());
+  EXPECT_EQ(scheduler.get_running_sequences_budgets(),
+            (std::vector<size_t>{1}));
 }
 
 TEST(ContinuousSchedulerTest, ResourceBlockedQueueRespectsSchedulingTimeout) {

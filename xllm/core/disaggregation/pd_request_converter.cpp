@@ -35,6 +35,17 @@ void fill_pd_request(Request& request, proto::DisaggRequest* req) {
   req->set_source_xservice_addr(request.source_xservice_addr());
   req->set_tokens_num(state.prompt_tokens.size());
   req->set_prompt(state.prompt);
+  if (state.mm_data.valid()) {
+    for (const auto& item : state.mm_data.items<MMItemVec>()) {
+      const auto& position = item.state().token_pos();
+      const auto& key = item.state().schedule_data().key;
+      auto* span = req->add_media_spans();
+      span->set_modality(item.type());
+      span->set_offset(position.offset);
+      span->set_length(position.length);
+      span->set_cache_key(key.data, sizeof(key.data));
+    }
+  }
   req->set_response_type(state.response_type);
   req->set_model(state.response_model);
   req->mutable_tools()->Assign(state.response_tools.begin(),
@@ -99,6 +110,32 @@ void fill_pd_request(Request& request, proto::DisaggRequest* req) {
   req->set_include_stop_str_in_output(state.include_stop_str_in_output);
   req->set_json_object(state.sampling_param.json_object);
   req->set_json_reasoning_enabled(state.json_reasoning_enabled);
+}
+
+std::optional<MMData> make_pd_media_data(const proto::DisaggRequest& req) {
+  MMData data;
+  auto& items = data.items<MMItemVec>();
+  items.reserve(req.media_spans_size());
+  int32_t next_offset = 0;
+  for (const auto& span : req.media_spans()) {
+    const auto modality = static_cast<MMType::Value>(span.modality());
+    if ((modality != MMType::IMAGE && modality != MMType::VIDEO &&
+         modality != MMType::AUDIO && modality != MMType::EMBEDDING) ||
+        span.offset() < next_offset || span.length() <= 0 ||
+        span.length() > req.prompt_tokens_size() - span.offset() ||
+        span.cache_key().size() != XXH3_128BITS_HASH_VALUE_LEN) {
+      return std::nullopt;
+    }
+    auto& state = data.add(modality).mutable_state();
+    state.mutable_token_pos() = {span.offset(), span.length()};
+    state.mutable_schedule_data().key.set(
+        reinterpret_cast<const uint8_t*>(span.cache_key().data()));
+    next_offset = span.offset() + span.length();
+  }
+  if (!req.media_spans().empty()) {
+    data.mark_spans_only();
+  }
+  return data;
 }
 
 RequestSamplingParam make_pd_sampling_param(const proto::DisaggRequest& req) {

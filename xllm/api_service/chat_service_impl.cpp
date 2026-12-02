@@ -112,6 +112,22 @@ bool send_result_to_client_brpc(const std::shared_ptr<ChatCall>& call,
   return call->write_and_finish(call->response());
 }
 
+OutputCallback make_service_chat_callback(
+    const std::string& service_request_id,
+    const std::string& target_xservice_addr,
+    bool stream) {
+  return [service_request_id, target_xservice_addr, stream](
+             RequestOutput output) {
+    // Validation failures may contain only a Status. Bind their owner here too.
+    output.service_request_id = service_request_id;
+    output.target_xservice_addr = target_xservice_addr;
+    output.log_request_status();
+    output.stream = stream;
+    const auto results = XServiceClient::get_instance()->generations({output});
+    return results.size() == 1 && results.front();
+  };
+}
+
 Master* check_master(Master* master) {
   CHECK(master != nullptr);
   return master;
@@ -147,18 +163,8 @@ void ChatServiceImpl::process_request_from_service(
     const std::string& x_request_time) {
   const auto& service_request_id = rpc_request.service_request_id();
   const auto& target_xservice_addr = rpc_request.source_xservice_addr();
-  OutputCallback callback = [service_request_id,
-                             target_xservice_addr,
-                             stream =
-                                 rpc_request.stream()](RequestOutput output) {
-    // Validation failures may contain only a Status. Bind their owner here too.
-    output.service_request_id = service_request_id;
-    output.target_xservice_addr = target_xservice_addr;
-    output.log_request_status();
-    output.stream = stream;
-    const auto results = XServiceClient::get_instance()->generations({output});
-    return results.size() == 1 && results.front();
-  };
+  auto callback = make_service_chat_callback(
+      service_request_id, target_xservice_addr, rpc_request.stream());
   const auto& model = rpc_request.model();
   auto master = get_model_master(model);
   if (unlikely(!master)) {
@@ -413,6 +419,13 @@ void MMChatServiceImpl::process_async_impl(std::shared_ptr<MMChatCall> call) {
     return;
   }
 
+  if (rpc_request.has_routing() &&
+      (!master_->options().enable_disagg_pd() ||
+       !master_->options().instance_role().can_serve_prefill())) {
+    call->finish_with_error(StatusCode::INVALID_ARGUMENT,
+                            "A routed image chat requires a Prefill instance.");
+    return;
+  }
   const Status admission = master_->get_rate_limiter()->acquire();
   if (!admission.ok()) {
     call->finish_with_error(admission.code(), admission.message());
@@ -429,6 +442,26 @@ void MMChatServiceImpl::process_async_impl(std::shared_ptr<MMChatCall> call) {
     return;
   }
 
+  MMInput mm_input(call->take_request_payload());
+  if (rpc_request.has_routing()) {
+    request_params.decode_address = rpc_request.routing().decode_name();
+    auto callback =
+        make_service_chat_callback(rpc_request.service_request_id(),
+                                   rpc_request.source_xservice_addr(),
+                                   rpc_request.stream());
+    if (!tool_call_parser_format_.empty() && !request_params.tools.empty()) {
+      request_params.skip_special_tokens = false;
+    }
+    // The service RPC ends at admission. Its Call cannot own this request.
+    master_->handle_request(std::move(messages),
+                            /*prompt_tokens=*/std::nullopt,
+                            std::move(request_params),
+                            std::move(mm_input),
+                            /*call=*/std::nullopt,
+                            std::move(callback));
+    call->accept_async();
+    return;
+  }
   bool include_usage = false;
   if (rpc_request.has_stream_options()) {
     include_usage = rpc_request.stream_options().include_usage();
@@ -450,8 +483,6 @@ void MMChatServiceImpl::process_async_impl(std::shared_ptr<MMChatCall> call) {
   auto saved_streaming = request_params.streaming;
   auto saved_request_id = request_params.request_id;
   auto saved_tools = request_params.tools;
-
-  MMInput mm_input(call->take_request_payload());
 
   // schedule the request
   master_->handle_request(

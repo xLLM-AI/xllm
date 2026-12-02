@@ -174,6 +174,14 @@ RequestOutput make_output(std::string request_id, std::string target) {
   return output;
 }
 
+TEST(XServiceClientTest, CallbackDestinationMustBeRegistered) {
+  auto client =
+      XServiceClientTestPeer::registration_client("gateway.test:9000");
+  EXPECT_TRUE(client->is_registered_service("gateway.test:9000"));
+  EXPECT_FALSE(client->is_registered_service("other.test:9000"));
+  EXPECT_FALSE(client->is_registered_service(""));
+}
+
 TEST(XServiceClientTest, DirectRegistrationRecoversFromTransientFailure) {
   GenerationTestServer server;
   server.service().registration_failures = 1;

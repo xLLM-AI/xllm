@@ -21,7 +21,9 @@ limitations under the License.
 #include <glog/logging.h>
 #include <json2pb/pb_to_json.h>
 
+#include <atomic>
 #include <functional>
+#include <memory>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -83,7 +85,8 @@ class StreamCallData : public CallData {
       ::google::protobuf::Closure* done,
       Request* request,
       Response* response,
-      std::function<void(const std::string&)> trace_callback = nullptr)
+      std::function<void(const std::string&)> trace_callback = nullptr,
+      bool defer_stream_start = false)
       : controller_(controller),
         done_(done),
         request_(request),
@@ -93,19 +96,10 @@ class StreamCallData : public CallData {
     get_x_request_id(x_request_id, controller_);
     get_x_request_time(x_request_time, controller_);
 
-    if (stream_) {
-      pa_ = controller_->CreateProgressiveAttachment();
-
-      controller_->http_response().set_content_type("text/event-stream");
-      controller_->http_response().set_status_code(200);
-      controller_->http_response().SetHeader("Connection", "keep-alive");
-      controller_->http_response().SetHeader("Cache-Control", "no-cache");
-      // Done Run first for steam response
-      done_->Run();
-
-    } else {
-      controller_->http_response().SetHeader("Content-Type",
-                                             "application/json; charset=utf-8");
+    controller_->http_response().set_content_type(
+        "application/json; charset=utf-8");
+    if (!defer_stream_start) {
+      start_stream();
     }
 
     json_options_.bytes_to_base64 = false;
@@ -113,10 +107,22 @@ class StreamCallData : public CallData {
   }
 
   ~StreamCallData() {
-    // For non stream response, call brpc done Run
-    if (!stream_) {
+    if (done_) {
       done_->Run();
     }
+  }
+
+  void start_stream() {
+    if (!stream_ || pa_) {
+      return;
+    }
+    pa_ = controller_->CreateProgressiveAttachment();
+
+    controller_->http_response().set_content_type("text/event-stream");
+    controller_->http_response().set_status_code(200);
+    controller_->http_response().SetHeader("Connection", "keep-alive");
+    controller_->http_response().SetHeader("Cache-Control", "no-cache");
+    std::exchange(done_, nullptr)->Run();
   }
 
   bool proceed(bool rpc_ok) override { return true; }
@@ -154,7 +160,7 @@ class StreamCallData : public CallData {
 
   // For non stream response
   bool finish_with_error(const std::string& error_message) {
-    if (!stream_) {
+    if (!pa_) {
       controller_->SetFailed(error_message);
     } else {
       io_buf_.clear();
@@ -169,16 +175,22 @@ class StreamCallData : public CallData {
     constexpr bool kAnthropic =
         std::is_same_v<Response, ::xllm::proto::AnthropicMessagesResponse>;
     const auto [http_status, body] = serialize_http_error(status, kAnthropic);
-    if (!stream_) {
-      controller_->http_response().set_status_code(http_status);
-      controller_->http_response().set_content_type("application/json");
-      return write_and_finish(body);
-    }
     if constexpr (kAnthropic) {
-      finished_ = true;
-      return write("event: error\ndata: " + body + "\n\n");
+      if (stream_) {
+        finished_ = true;
+        return write("event: error\ndata: " + body + "\n\n");
+      }
     }
-    return write("data: " + body + "\n\n") && finish();
+    return finish_with_http_error(http_status, body);
+  }
+
+  bool finish_with_http_error(int32_t http_status, const std::string& body) {
+    if (pa_) {
+      return write("data: " + body + "\n\n") && finish();
+    }
+    controller_->http_response().set_status_code(http_status);
+    controller_->http_response().set_content_type("application/json");
+    return write_and_finish(body);
   }
 
   // For stream response
@@ -245,13 +257,6 @@ class StreamCallData : public CallData {
   ::google::protobuf::Closure* done() { return done_; }
   bool finished() { return finished_; }
 
- protected:
-  bool serialize_response(const Response& response,
-                          std::string* json,
-                          std::string* error) {
-    return json2pb::ProtoMessageToJson(response, json, json_options_, error);
-  }
-
  private:
   brpc::Controller* controller_;
   ::google::protobuf::Closure* done_;
@@ -267,7 +272,7 @@ class StreamCallData : public CallData {
   json2pb::Pb2JsonOptions json_options_;
   std::function<void(const std::string&)> trace_callback_;
 
-  int connection_status_ = 0;
+  std::atomic<int> connection_status_{0};
 };
 
 using CompletionCallData = StreamCallData<::xllm::proto::CompletionRequest,
@@ -283,8 +288,28 @@ class ChatCallData final : public StreamCallData<::xllm::proto::ChatRequest,
   using Base::write;
   using Base::write_and_finish;
 
+  ChatCallData(brpc::Controller* controller,
+               bool stream,
+               ::google::protobuf::Closure* done,
+               std::unique_ptr<::xllm::proto::ChatRequest> request,
+               std::unique_ptr<::xllm::proto::ChatResponse> response,
+               bool defer_stream_start = false)
+      : Base(controller,
+             stream,
+             done,
+             request.get(),
+             response.get(),
+             nullptr,
+             defer_stream_start),
+        owned_request_(std::move(request)),
+        owned_response_(std::move(response)) {}
+
   bool write_and_finish(const ::xllm::proto::ChatResponse& response);
   bool write(const ::xllm::proto::ChatResponse& response);
+
+ private:
+  std::unique_ptr<::xllm::proto::ChatRequest> owned_request_;
+  std::unique_ptr<::xllm::proto::ChatResponse> owned_response_;
 };
 
 class AnthropicCallData

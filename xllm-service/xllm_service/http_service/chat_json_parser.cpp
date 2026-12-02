@@ -17,7 +17,8 @@ limitations under the License.
 
 #include <glog/logging.h>
 
-#include <nlohmann/json.hpp>
+#include <utility>
+#include <vector>
 
 namespace xllm_service {
 namespace {
@@ -31,27 +32,41 @@ ChatJsonResult json_error(const std::string& error) {
 ChatJsonResult normalized_json_result(nlohmann::json&& json,
                                       std::string&& original,
                                       bool modified) {
-  if (!modified) {
-    return ChatJsonResult{true, std::move(original), ""};
-  }
-  return ChatJsonResult{true, json.dump(), ""};
+  return {
+      true, modified ? json.dump() : std::move(original), "", std::move(json)};
 }
 
 std::pair<bool, std::string> text_content(const nlohmann::json& content,
-                                          std::string* text) {
+                                          std::string* text,
+                                          bool* has_image) {
   size_t total_size = 0;
+  bool image_in_message = false;
   for (const auto& item : content) {
     if (!item.is_object()) {
       return {false, "Content array item must be an object."};
     }
-    if (!item.contains("type") || item["type"] != "text") {
-      return {false,
-              "Only text content arrays are supported by this chat endpoint."};
+    const auto type = item.find("type");
+    if (type == item.end() || (*type != "text" && *type != "image_url")) {
+      return {false, "Content array item type must be 'text' or 'image_url'."};
+    }
+    if (*type == "image_url") {
+      const auto image = item.find("image_url");
+      if (image == item.end() || !image->is_object() ||
+          !image->contains("url") || !(*image)["url"].is_string() ||
+          (*image)["url"] == "") {
+        return {false, "Missing or invalid 'image_url.url' in content item."};
+      }
+      image_in_message = true;
+      continue;
     }
     if (!item.contains("text") || !item["text"].is_string()) {
       return {false, "Missing or invalid 'text' field in content item."};
     }
     total_size += item["text"].get_ref<const std::string&>().size();
+  }
+  if (image_in_message) {
+    *has_image = true;
+    return {true, ""};
   }
 
   if (!content.empty()) {
@@ -109,20 +124,48 @@ ChatJsonResult normalize_chat_json(std::string json_str) {
           std::move(json), std::move(json_str), modified);
     }
 
+    bool has_image = false;
+    std::vector<std::pair<nlohmann::json*, std::string>> text_messages;
+    text_messages.reserve(json["messages"].size());
     for (auto& message : json["messages"]) {
       if (!message.is_object()) {
         return json_error("Message in 'messages' array must be an object.");
+      }
+      const auto reasoning = message.find("reasoning");
+      if (reasoning != message.end() && !reasoning->is_null()) {
+        message["reasoning_content"] = std::move(*reasoning);
+        message.erase(reasoning);
+        modified = true;
       }
       if (!message.contains("content") || !message["content"].is_array()) {
         continue;
       }
 
       std::string text;
-      auto [ok, error] = text_content(message["content"], &text);
+      auto [ok, error] = text_content(message["content"], &text, &has_image);
       if (!ok) {
         return json_error(error);
       }
-      message["content"] = std::move(text);
+      text_messages.emplace_back(&message["content"], std::move(text));
+    }
+
+    if (has_image) {
+      nlohmann::json envelope = nlohmann::json::object();
+      for (const char* key :
+           {"model", "stream", "stream_options", "streamOptions"}) {
+        if (const auto field = json.find(key); field != json.end()) {
+          envelope[key] = *field;
+        }
+      }
+      // The gateway also needs the selected tool mode to encode finish_reason.
+      if (const auto choice = json.find("tool_choice"); choice != json.end()) {
+        envelope["tool_choice"] =
+            choice->is_object() ? nlohmann::json(choice->dump()) : *choice;
+      }
+      return {true, envelope.dump(), "", std::move(json), true};
+    }
+    for (auto& [content, text] : text_messages) {
+      *content = std::move(text);
       modified = true;
     }
 

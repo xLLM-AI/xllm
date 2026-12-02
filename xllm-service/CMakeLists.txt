@@ -195,6 +195,6 @@ include_directories(${BRPC_OUTPUT_DIR}/include)
 link_directories(${BRPC_OUTPUT_DIR}/lib)
 
 # add subdirectories
-add_subdirectory(third_party)
+add_subdirectory(third_party EXCLUDE_FROM_ALL)
 add_subdirectory(xllm_service)
 add_subdirectory(tests)

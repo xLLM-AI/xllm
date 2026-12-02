@@ -15,56 +15,12 @@ limitations under the License.
 
 #include "common/call_data.h"
 
-#include <exception>
 #include <nlohmann/json.hpp>
 #include <string>
 
+#include "api_service/openai_generation_json.h"
+
 namespace xllm_service {
-namespace {
-
-bool omit_empty_tool_calls(std::string* response_json, std::string* error) {
-  if (response_json->find("\"tool_calls\":[]") == std::string::npos) {
-    return true;
-  }
-
-  try {
-    nlohmann::ordered_json response =
-        nlohmann::ordered_json::parse(*response_json);
-    auto choices = response.find("choices");
-    if (choices == response.end() || !choices->is_array()) {
-      return true;
-    }
-
-    for (auto& choice : *choices) {
-      if (!choice.is_object()) {
-        continue;
-      }
-      for (const char* message_key : {"message", "delta"}) {
-        auto message = choice.find(message_key);
-        if (message == choice.end() || !message->is_object()) {
-          continue;
-        }
-        auto tool_calls = message->find("tool_calls");
-        if (tool_calls != message->end() && tool_calls->is_array() &&
-            tool_calls->empty()) {
-          message->erase(tool_calls);
-        }
-      }
-    }
-
-    *response_json = response.dump();
-    return true;
-  } catch (const nlohmann::json::exception& e) {
-    *error = "Failed to remove empty tool calls: " + std::string(e.what());
-    return false;
-  } catch (const std::exception& e) {
-    *error = "Failed to remove empty tool calls: " + std::string(e.what());
-    return false;
-  }
-}
-
-}  // namespace
-
 std::pair<int32_t, std::string> serialize_http_error(const llm::Status& status,
                                                      bool anthropic) {
   CHECK(!status.ok());
@@ -114,24 +70,24 @@ std::pair<int32_t, std::string> serialize_http_error(const llm::Status& status,
 
 bool ChatCallData::write_and_finish(
     const ::xllm::proto::ChatResponse& response) {
-  std::string response_json;
-  std::string error;
-  if (!serialize_response(response, &response_json, &error) ||
-      !omit_empty_tool_calls(&response_json, &error)) {
-    return finish_with_error(error);
-  }
-  return Base::write_and_finish(response_json);
+  return Base::write_and_finish(xllm::api_service::serialize_openai_response(
+      request(),
+      response,
+      response.usage(),
+      response.system_fingerprint(),
+      /*delta=*/false,
+      /*include_token_ids=*/true));
 }
 
 bool ChatCallData::write(const ::xllm::proto::ChatResponse& response) {
-  std::string response_json;
-  std::string error;
-  if (!serialize_response(response, &response_json, &error) ||
-      !omit_empty_tool_calls(&response_json, &error)) {
-    LOG(ERROR) << error;
-    return false;
-  }
-  return Base::write("data: " + response_json + "\n\n");
+  const std::string json = xllm::api_service::serialize_openai_response(
+      request(),
+      response,
+      response.usage(),
+      response.system_fingerprint(),
+      /*delta=*/true,
+      /*include_token_ids=*/true);
+  return Base::write("data: " + json + "\n\n");
 }
 
 }  // namespace xllm_service

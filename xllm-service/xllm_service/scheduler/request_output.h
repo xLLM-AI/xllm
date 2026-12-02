@@ -21,6 +21,24 @@ limitations under the License.
 
 namespace xllm_service {
 
+// Both admission and generation events run on the same request output thread.
+inline bool deliver_chat_admission(Request& request,
+                                   int32_t status,
+                                   const std::string& body) {
+  if (!request.awaiting_chat_admission || request.output_finished) {
+    return false;
+  }
+  request.awaiting_chat_admission = false;
+  auto call = std::static_pointer_cast<ChatCallData>(request.call_data);
+  if (status == 0) {
+    call->start_stream();
+    return false;
+  }
+  request.output_finished = true;
+  call->finish_with_http_error(status, body);
+  return true;
+}
+
 // Runs on the request's output thread, including instance-failure cancellation.
 // A value requests one final cleanup; true denotes an error termination.
 inline std::optional<bool> deliver_request_output(
@@ -31,6 +49,7 @@ inline std::optional<bool> deliver_request_output(
   }
   const bool status_error = output.status.has_value() && !output.status->ok();
   const bool callback_ok = request.output_callback(output);
+  request.awaiting_chat_admission = false;
   if (!callback_ok || status_error || output.finished) {
     request.output_finished = true;
     return !callback_ok || status_error;

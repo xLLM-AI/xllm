@@ -151,15 +151,6 @@ DEFINE_int32(readiness_check_interval_s,
 
 BRPC_VALIDATE_GFLAG(readiness_check_interval_s, brpc::PositiveInteger);
 
-DEFINE_string(default_backend_type,
-              "xllm",
-              "Backend type this cluster serves: 'xllm' or 'vllm'. "
-              "Mixed-backend clusters are P1.");
-
-DEFINE_int32(vllm_http_timeout_ms,
-             60000,
-             "HTTP timeout (ms) when forwarding to vLLM backend.");
-
 DEFINE_string(internal_api_token,
               "",
               "Token checked against X-Internal-Token on KV cache queries.");

@@ -211,13 +211,17 @@ TEST(MMServiceUtilsTest, BuildsValidMessages) {
   proto::MMInputData* content = message->add_content();
   content->set_type("text");
   content->set_text("hello");
+  auto* assistant = request.add_messages();
+  assistant->set_role("assistant");
+  assistant->set_reasoning_content("previous thought");
   auto call = std::make_shared<FakeCall>();
   std::vector<Message> messages;
 
   ASSERT_TRUE(
       build_messages(request.messages(), messages, call, /*image_limit=*/1));
-  ASSERT_EQ(messages.size(), 1u);
+  ASSERT_EQ(messages.size(), 2u);
   EXPECT_EQ(messages.front().role, "user");
+  EXPECT_EQ(messages.back().reasoning_content, "previous thought");
   EXPECT_EQ(call->code(), StatusCode::OK);
   EXPECT_TRUE(call->error_message().empty());
 }

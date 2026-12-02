@@ -48,8 +48,7 @@ title: "KV 路由验证与协议对照"
 但该版本实时接收循环直接消费 payload，并没有与本版相同的持续序号断档检查。
 llm-d 当前区分历史 replay 与独立 snapshot 端点：snapshot 使用 REQ 发送
 `snapshot`，接收水位、publisher identity 和事件批次；历史 replay 解析带 topic 的事件帧。
-因此不能仅凭实时事件采用 vLLM 风格，就认为当前 xLLM 的恢复端点也能直接接入
-任意版本 llm-d。本版明确消费当前 xLLM 的全量快照恢复协议。
+本版使用 xLLM 的全量快照恢复协议。对接 llm-d 时需要单独适配恢复端点。
 
 参考源码：
 

@@ -40,6 +40,8 @@ llm::RequestOutput chat_output() {
   auto* choice = frame.add_choices();
   choice->set_index(0);
   choice->set_finish_reason("tool_calls");
+  choice->mutable_stop_reason()->set_token_id(42);
+  frame.set_system_fingerprint("engine-test");
   auto* message = choice->mutable_message();
   message->set_role("assistant");
   message->set_content("answer");
@@ -74,7 +76,10 @@ TEST(ResponseHandlerTest, ForwardsEngineChatFieldsWithoutReparsing) {
   auto json =
       nlohmann::json::parse(controller.response_attachment().to_string());
   EXPECT_EQ(json["choices"][0]["message"]["content"], "answer");
-  EXPECT_EQ(json["choices"][0]["message"]["reasoning_content"], "reason");
+  EXPECT_EQ(json["choices"][0]["message"]["reasoning"], "reason");
+  EXPECT_FALSE(json["choices"][0]["message"].contains("reasoning_content"));
+  EXPECT_EQ(json["choices"][0]["stop_reason"], 42);
+  EXPECT_EQ(json["system_fingerprint"], "engine-test");
   EXPECT_EQ(json["choices"][0]["message"]["tool_calls"][0]["id"],
             "call_engine");
   EXPECT_EQ(json["choices"][0]["finish_reason"], "tool_calls");

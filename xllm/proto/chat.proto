@@ -275,4 +275,7 @@ message ChatResponse {
 
   // usage statistics for the completion request.
   Usage usage = 6;
+
+  // Included on frames for which the engine reports its fingerprint over HTTP.
+  optional string system_fingerprint = 7;
 }

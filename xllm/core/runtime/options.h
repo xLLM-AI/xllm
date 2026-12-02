@@ -186,9 +186,7 @@ struct Options {
   PROPERTY(std::string, kv_cache_transfer_mode) = "PUSH";
 
   bool kv_push_enabled() const {
-    return enable_disagg_pd() &&
-           (instance_role() == InstanceRole::PREFILL ||
-            instance_role() == InstanceRole::MIX) &&
+    return enable_disagg_pd() && instance_role().can_serve_prefill() &&
            kv_cache_transfer_mode() == "PUSH";
   }
 

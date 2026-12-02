@@ -76,7 +76,7 @@ MMPayload slice_payload(const MMContent& item, MMPayload& payload) {
   }
 
   // Only binary data urls (e.g. "data:image/jpeg;binary,1024") consume bytes
-  // from the shared payload. http(s), base64 data urls, and local/file://
+  // from the shared payload. HTTP URLs, base64 data URLs, and local/file://
   // paths are loaded by the per-modality handler later, so leave them alone.
   if (!is_binary_data_url(url)) {
     return {};
@@ -105,8 +105,8 @@ bool MMInput::foreach (MMInputItem::IVisitor& v) const {
   return true;
 }
 
-MMInputTransfer::MMInputTransfer() {
-  mm_handlers_ = std::make_unique<MMHandlerSet>();
+MMInputTransfer::MMInputTransfer(bool offline) {
+  mm_handlers_ = std::make_unique<MMHandlerSet>(offline);
   threadpool_ = std::make_unique<ThreadPool>(/*num_threads=*/16,
                                              /*cpu_binding=*/false,
                                              /*name=*/"MMInputTransfer");

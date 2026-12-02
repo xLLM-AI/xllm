@@ -150,6 +150,27 @@ TEST(CallDataTest, NativeAnthropicErrorUsesMessagesEnvelope) {
   EXPECT_TRUE(done.ran);
 }
 
+TEST(CallDataTest, PreservesSampledAndAlternativeTokenIds) {
+  for (const char* object : {"chat.completion", "chat.completion.chunk"}) {
+    brpc::Controller controller;
+    xllm::proto::ChatRequest request;
+    xllm::proto::ChatResponse response;
+    TestClosure done;
+    ChatCallData call(&controller, false, &done, &request, &response);
+    response.set_object(object);
+    auto* token = response.add_choices()->mutable_logprobs()->add_content();
+    token->set_token_id(0);
+    token->add_top_logprobs()->set_token_id(42);
+    ASSERT_TRUE(call.write_and_finish(response));
+    const auto json =
+        nlohmann::json::parse(controller.response_attachment().to_string());
+    const auto& result =
+        json.at("choices").at(0).at("logprobs").at("content").at(0);
+    EXPECT_EQ(result.at("token_id"), 0);
+    EXPECT_EQ(result.at("top_logprobs").at(0).at("token_id"), 42);
+  }
+}
+
 TEST(CallDataTest, ChatResponseOmitsEmptyToolCalls) {
   brpc::Controller controller;
   xllm::proto::ChatRequest request;

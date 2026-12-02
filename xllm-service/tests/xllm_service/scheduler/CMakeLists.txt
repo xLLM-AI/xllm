@@ -7,6 +7,7 @@ cc_test(
     request_output_test.cpp
   DEPS
     :request
+    :response_handler
     GTest::gtest_main
 )
 

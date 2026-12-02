@@ -284,27 +284,27 @@ TEST(ChatCompletionResponseTest,
   EXPECT_EQ(fingerprint, openai_system_fingerprint("model=a;tp=16"));
   EXPECT_NE(fingerprint, openai_system_fingerprint("model=a;tp=8"));
   EXPECT_NE(fingerprint, openai_system_fingerprint("model=b;tp=16"));
+  proto::ChatRequest request;
+  proto::ChatResponse response;
+  auto encode = [&] {
+    return nlohmann::json::parse(serialize_openai_response(
+        request, response, response.usage(), fingerprint, request.stream()));
+  };
+  request.set_stream(true);
+  response.set_object("chat.completion.chunk");
   for (const bool include_usage : {false, true}) {
-    for (const bool terminal : {false, true}) {
-      nlohmann::json chunk = {
-          {"choices",
-           {{{"finish_reason",
-              terminal ? nlohmann::json("stop") : nlohmann::json(nullptr)}}}}};
-      set_openai_system_fingerprint(
-          chunk, fingerprint, /*stream=*/true, include_usage);
-      EXPECT_EQ(chunk.contains("system_fingerprint"),
-                terminal && !include_usage);
-    }
-    nlohmann::json usage = {{"choices", nlohmann::json::array()},
-                            {"usage", {{"total_tokens", 3}}}};
-    set_openai_system_fingerprint(
-        usage, fingerprint, /*stream=*/true, include_usage);
-    EXPECT_EQ(usage.contains("system_fingerprint"), include_usage);
+    request.mutable_stream_options()->set_include_usage(include_usage);
+    auto* choice = response.add_choices();
+    EXPECT_FALSE(encode().contains("system_fingerprint"));
+    choice->set_finish_reason("stop");
+    EXPECT_EQ(encode().contains("system_fingerprint"), !include_usage);
+    response.clear_choices();
+    response.mutable_usage()->set_total_tokens(3);
+    EXPECT_EQ(encode().contains("system_fingerprint"), include_usage);
   }
-  nlohmann::json full = {{"choices", nlohmann::json::array()}};
-  set_openai_system_fingerprint(
-      full, fingerprint, /*stream=*/false, /*include_usage=*/false);
-  EXPECT_EQ(full["system_fingerprint"], fingerprint);
+  request.set_stream(false);
+  response.set_object("chat.completion");
+  EXPECT_EQ(encode()["system_fingerprint"], fingerprint);
 }
 
 TEST(ChatCompletionResponseTest, ChatFinishAndUsageChunksKeepRequiredFields) {

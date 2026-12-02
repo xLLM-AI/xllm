@@ -28,6 +28,7 @@ limitations under the License.
 #include "common/options.h"
 #include "common/rate_limiter.h"
 #include "core/framework/multimodal/mm_data.h"
+#include "core/framework/multimodal/mm_input.h"
 #include "framework/chat_template/chat_template.h"
 #include "framework/model/model_args.h"
 #include "framework/request/request.h"
@@ -154,6 +155,7 @@ class VLMRequestFactory final {
       std::optional<ChatTemplateGenerationMode> generation_mode,
       const OutputCallback& callback);
 
+  std::unique_ptr<MMInputTransfer> mm_input_transfer_;
   MultimodalProcessorBase* processor_ = nullptr;
   ChatTemplate* chat_template_ = nullptr;
   const Tokenizer* tokenizer_ = nullptr;

@@ -9,11 +9,13 @@ cc_library(
   HDRS
     chat_response_builder.h
     completion_response_builder.h
+    openai_generation_json.h
     openai_json.h
     stream_output_parser.h
     response_usage.h
     tool_call_response.h
   SRCS
+    openai_generation_json.cpp
     openai_json.cpp
     stream_output_parser.cpp
     tool_call_response.cpp

@@ -68,6 +68,8 @@ class MMData {
 
   bool has(const MMKey& key) const;
   bool valid() const { return type_ != MMType::NONE; }
+  bool spans_only() const { return spans_only_; }
+  void mark_spans_only() { spans_only_ = true; }
   bool empty() const { return size() == 0; }
 
   uint32_t type() const { return type_; }
@@ -185,6 +187,7 @@ class MMData {
  private:
   uint32_t type_ = MMType::NONE;
   MMItems items_;
+  bool spans_only_ = false;
 };
 
 }  // namespace xllm

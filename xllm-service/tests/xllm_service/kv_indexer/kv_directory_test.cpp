@@ -573,11 +573,7 @@ TEST(KVDirectoryTest, DiscoversEligibleRegisteredInstances) {
   InstanceMetaInfo decode = prefill;
   decode.name = "127.0.0.1:1001";
   decode.type = InstanceType::DECODE;
-  InstanceMetaInfo other_engine = decode;
-  other_engine.name = "127.0.0.1:1002";
-  other_engine.type = InstanceType::DEFAULT;
-  other_engine.backend_type = "vllm";
-  SchedulerTestPeer::instances(*scheduler, {prefill, decode, other_engine});
+  SchedulerTestPeer::instances(*scheduler, {prefill, decode});
   ASSERT_TRUE(eventually([&] {
     const auto matches = directory.match({1, 2});
     return matches.size() == 1 && matches[0].prefix.host_only_hit_tokens == 2;

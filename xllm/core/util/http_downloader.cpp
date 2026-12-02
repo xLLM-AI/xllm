@@ -15,8 +15,12 @@ limitations under the License.
 
 #include "core/util/http_downloader.h"
 
+#include <curl/curl.h>
 #include <glog/logging.h>
+#include <strings.h>
 
+#include <algorithm>
+#include <memory>
 #include <nlohmann/json.hpp>
 
 namespace xllm {
@@ -39,101 +43,113 @@ std::unordered_map<std::string, std::string> parse_headers_json(
   return result;
 }
 
-bool HttpDownloader::fetch_data(
-    const std::string& url,
-    std::string& data,
-    const std::unordered_map<std::string, std::string>& headers) {
-  std::string host;
-  if (!parse_url(url, host)) {
-    return false;
+namespace {
+std::string url_part(CURLU* url, CURLUPart part, uint32_t flags = 0) {
+  char* value = nullptr;
+  if (curl_url_get(url, part, &value, flags) != CURLUE_OK) {
+    return {};
   }
-
-  return download(host, url, data, headers);
+  std::unique_ptr<char, decltype(&curl_free)> owner(value, curl_free);
+  return owner.get();
 }
 
-bool HttpDownloader::parse_url(const std::string& url, std::string& host) {
-  size_t pos = url.find("://");
-  if (pos == std::string::npos) {
-    LOG(ERROR) << " Invalid URL, missing protocol, url is" << url;
-    return false;
-  }
-
-  size_t host_start = pos + 3;
-  pos = url.find('/', host_start);
-  if (pos == std::string::npos) {
-    LOG(ERROR) << "Invalid URL, no path is found, url is" << url;
-    return false;
-  }
-
-  host = url.substr(host_start, pos - host_start);
-  return true;
+size_t append_media(char* data, size_t size, size_t count, void* output) {
+  static_cast<std::string*>(output)->append(data, size * count);
+  return size * count;
 }
+}  // namespace
 
-std::shared_ptr<brpc::Channel> BRpcDownloader::get_channel(
-    const std::string& host) {
-  {
-    bthread::RWLockRdGuard rd_guard(rw_lock_);
-    auto it = channels_.find(host);
-    if (it != channels_.end()) {
-      return it->second;
+bool download_media(const std::string& url,
+                    std::string& data,
+                    const MediaHeaders& request_headers,
+                    const MediaOriginHeaders* allowed_origins,
+                    const MediaHeaders& offline_headers) {
+  std::unique_ptr<CURLU, decltype(&curl_url_cleanup)> parsed(curl_url(),
+                                                             curl_url_cleanup);
+  if (!parsed || url.find('\0') != std::string::npos ||
+      curl_url_set(
+          parsed.get(), CURLUPART_URL, url.c_str(), CURLU_DISALLOW_USER) !=
+          CURLUE_OK) {
+    return false;
+  }
+  const std::string scheme = url_part(parsed.get(), CURLUPART_SCHEME);
+  if (scheme != "http" || !url_part(parsed.get(), CURLUPART_ZONEID).empty()) {
+    return false;
+  }
+  std::string origin = scheme + "://" + url_part(parsed.get(), CURLUPART_HOST);
+  const std::string port =
+      url_part(parsed.get(), CURLUPART_PORT, CURLU_NO_DEFAULT_PORT);
+  if (!port.empty()) {
+    origin += ":" + port;
+  }
+  const MediaHeaders* defaults = &offline_headers;
+  if (allowed_origins) {
+    const auto found = allowed_origins->find(origin);
+    if (found == allowed_origins->end()) {
+      return false;
+    }
+    defaults = &found->second;
+  }
+  MediaHeaders headers = *defaults;
+  for (const auto& [name, value] : request_headers) {
+    // Online callers can override only headers approved for this origin.
+    if (allowed_origins) {
+      const auto match = std::find_if(
+          headers.begin(), headers.end(), [&](const auto& configured) {
+            return configured.first.size() == name.size() &&
+                   strcasecmp(configured.first.c_str(), name.c_str()) == 0;
+          });
+      if (match == headers.end()) {
+        return false;
+      }
+      match->second = value;
+    } else {
+      headers[name] = value;
     }
   }
-
-  bthread::RWLockWrGuard wr_guard(rw_lock_);
-  auto it = channels_.find(host);
-  if (it != channels_.end()) {
-    return it->second;
+  std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> list(
+      nullptr, curl_slist_free_all);
+  for (const auto& [name, value] : headers) {
+    if (name.empty() ||
+        name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTU"
+                               "VWXYZ0123456789-_") != std::string::npos ||
+        value.find_first_of("\r\n\0", 0, 3) != std::string::npos ||
+        strcasecmp(name.c_str(), "Host") == 0) {
+      return false;
+    }
+    auto* next = curl_slist_append(list.get(), (name + ": " + value).c_str());
+    if (!next) {
+      return false;
+    }
+    list.release();
+    list.reset(next);
   }
-
-  brpc::ChannelOptions option;
-  option.protocol = brpc::PROTOCOL_HTTP;
-  option.connection_type = brpc::CONNECTION_TYPE_POOLED;
-  option.max_retry = 3;
-
-  auto channel = std::make_shared<brpc::Channel>();
-  if (channel->Init(host.c_str(), &option) != 0) {
-    LOG(ERROR) << "fail to init channel for " << host;
-    return nullptr;
-  }
-
-  channels_[host] = channel;
-  return channel;
-}
-
-bool BRpcDownloader::download(
-    const std::string& host,
-    const std::string& url,
-    std::string& data,
-    const std::unordered_map<std::string, std::string>& headers) {
-  brpc::Controller cntl;
-  cntl.http_request().uri() = url;
-  // Per-request headers override the injected defaults.
-  for (const auto& [k, v] : default_headers_) {
-    cntl.http_request().SetHeader(k, v);
-  }
-  for (const auto& [k, v] : headers) {
-    cntl.http_request().SetHeader(k, v);
-  }
-  cntl.set_timeout_ms(2000);
-  auto channel = get_channel(host);
-  if (!channel) {
-    LOG(ERROR) << "Channel is null";
+  std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> client(curl_easy_init(),
+                                                             curl_easy_cleanup);
+  if (!client) {
     return false;
   }
-
-  channel->CallMethod(nullptr, &cntl, nullptr, nullptr, nullptr);
-  if (cntl.Failed()) {
-    LOG(ERROR) << "Request failed: " << cntl.ErrorText();
+  std::string result;
+  if (curl_easy_setopt(client.get(), CURLOPT_CURLU, parsed.get()) != CURLE_OK ||
+      curl_easy_setopt(client.get(), CURLOPT_PROXY, "") != CURLE_OK ||
+      curl_easy_setopt(client.get(), CURLOPT_FOLLOWLOCATION, 0L) != CURLE_OK ||
+      curl_easy_setopt(client.get(), CURLOPT_NOSIGNAL, 1L) != CURLE_OK ||
+      curl_easy_setopt(client.get(), CURLOPT_TIMEOUT_MS, 2000L) != CURLE_OK ||
+      curl_easy_setopt(client.get(), CURLOPT_HTTPHEADER, list.get()) !=
+          CURLE_OK ||
+      curl_easy_setopt(client.get(), CURLOPT_WRITEFUNCTION, append_media) !=
+          CURLE_OK ||
+      curl_easy_setopt(client.get(), CURLOPT_WRITEDATA, &result) != CURLE_OK) {
     return false;
   }
-
-  if (cntl.http_response().status_code() != 200) {
-    LOG(ERROR) << "HTTP error: " << cntl.http_response().status_code();
+  long status = 0;
+  if (curl_easy_perform(client.get()) != CURLE_OK ||
+      curl_easy_getinfo(client.get(), CURLINFO_RESPONSE_CODE, &status) !=
+          CURLE_OK ||
+      status != 200) {
     return false;
   }
-
-  const butil::IOBuf& io = cntl.response_attachment();
-  data = io.to_string();
+  data = std::move(result);
   return true;
 }
 

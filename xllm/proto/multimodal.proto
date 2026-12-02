@@ -23,6 +23,14 @@ import "google/protobuf/struct.proto";
 import "tensor.proto";
 import "embedding.proto";
 
+// Decode hashes the same media spans as Prefill without loading the images.
+message MediaSpan {
+  uint32 modality = 1;
+  int32 offset = 2;
+  int32 length = 3;
+  bytes cache_key = 4;
+}
+
 // References binary bytes appended after the JSON request body.
 message BinaryRef {
   // Byte offset relative to the start of the binary attachment.
@@ -122,6 +130,7 @@ message MMChatMessage {
 
   repeated ToolCall tool_calls = 3;
   optional string tool_call_id = 4;
+  optional string reasoning_content = 5;
 }
 
 // Next Id: 51

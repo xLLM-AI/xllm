@@ -15,7 +15,11 @@ limitations under the License.
 
 #include "core/util/http_downloader.h"
 
+#include <brpc/server.h>
+#include <butil/endpoint.h>
+#include <butil/fd_guard.h>
 #include <gtest/gtest.h>
+#include <poll.h>
 
 namespace xllm {
 
@@ -68,67 +72,43 @@ TEST(ParseHeadersJsonTest, MultipleCustomHeaders) {
   EXPECT_EQ("val3", result["X-Key-3"]);
 }
 
-// ============================================================
-// Header merge order: global < request
-// ============================================================
+TEST(MediaDownloadTest, FetchesOnlyFromTheConfiguredOrigin) {
+  brpc::Server server;
+  server.set_version("media response");
+  ASSERT_EQ(server.Start("127.0.0.1:0", nullptr), 0);
+  const std::string origin =
+      "http://" +
+      std::string(butil::endpoint2str(server.listen_address()).c_str());
+  const std::string url = origin + "/version";
+  const MediaOriginHeaders allowed = {{origin, {{"Accept", "text/plain"}}}};
+  std::string data;
+  ASSERT_TRUE(download_media(url, data, {}, &allowed, {}));
+  EXPECT_EQ(data, "media response");
+  EXPECT_TRUE(
+      download_media(url, data, {{"accept", "text/plain"}}, &allowed, {}));
+  EXPECT_FALSE(download_media(url, data, {{"X-Extra", "value"}}, &allowed, {}));
 
-TEST(HeaderMergeTest, RequestHeadersOverrideGlobal) {
-  // Simulate the merge order used in BRpcDownloader::download():
-  // 1) global defaults first
-  // 2) per-request headers second (SetHeader overrides)
-
-  std::unordered_map<std::string, std::string> global;
-  global["Authorization"] = "Bearer global";
-  global["Referer"] = "https://global-ref.com";
-
-  std::unordered_map<std::string, std::string> request;
-  request["Authorization"] = "Bearer specific";  // overrides global
-  request["X-Custom"] = "custom-value";          // request-only
-
-  // Merge: global first, then request
-  std::unordered_map<std::string, std::string> merged;
-  for (const auto& [k, v] : global) {
-    merged[k] = v;
-  }
-  for (const auto& [k, v] : request) {
-    merged[k] = v;  // request overrides
-  }
-
-  // Request value wins for shared key
-  EXPECT_EQ("Bearer specific", merged["Authorization"]);
-  // Global value preserved for non-overlapping key
-  EXPECT_EQ("https://global-ref.com", merged["Referer"]);
-  // Request-only key present
-  EXPECT_EQ("custom-value", merged["X-Custom"]);
-  EXPECT_EQ(3, merged.size());
+  const MediaOriginHeaders other = {{"http://media.example.org", {}}};
+  EXPECT_FALSE(download_media(url, data, {}, &other, {}));
 }
 
-TEST(HeaderMergeTest, EmptyRequestHeadersKeepsGlobal) {
-  std::unordered_map<std::string, std::string> global;
-  global["Authorization"] = "Bearer global";
+TEST(MediaDownloadTest, RejectsHttpsBeforeConnecting) {
+  butil::EndPoint endpoint;
+  ASSERT_EQ(butil::str2endpoint("127.0.0.1:0", &endpoint), 0);
+  butil::fd_guard listener(butil::tcp_listen(endpoint));
+  ASSERT_GE(listener, 0);
+  ASSERT_EQ(butil::get_local_side(listener, &endpoint), 0);
 
-  std::unordered_map<std::string, std::string> request;  // empty
+  const std::string origin =
+      "https://" + std::string(butil::endpoint2str(endpoint).c_str());
+  const MediaOriginHeaders allowed = {{origin, {}}};
+  const std::string url = origin + "/image.png";
+  std::string data;
+  EXPECT_FALSE(download_media(url, data, {}, &allowed, {}));
+  EXPECT_FALSE(download_media(url, data, {}, /*allowed_origins=*/nullptr, {}));
 
-  std::unordered_map<std::string, std::string> merged;
-  for (const auto& [k, v] : global) merged[k] = v;
-  for (const auto& [k, v] : request) merged[k] = v;
-
-  EXPECT_EQ(1, merged.size());
-  EXPECT_EQ("Bearer global", merged["Authorization"]);
-}
-
-TEST(HeaderMergeTest, EmptyGlobalHeadersKeepsRequest) {
-  std::unordered_map<std::string, std::string> global;  // empty
-
-  std::unordered_map<std::string, std::string> request;
-  request["Authorization"] = "Bearer request";
-
-  std::unordered_map<std::string, std::string> merged;
-  for (const auto& [k, v] : global) merged[k] = v;
-  for (const auto& [k, v] : request) merged[k] = v;
-
-  EXPECT_EQ(1, merged.size());
-  EXPECT_EQ("Bearer request", merged["Authorization"]);
+  pollfd pending{listener, POLLIN, 0};
+  EXPECT_EQ(poll(&pending, 1, /*timeout=*/0), 0);
 }
 
 }  // namespace xllm

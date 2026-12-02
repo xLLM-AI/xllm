@@ -472,28 +472,14 @@ bool InstanceMgr::record_instance_heartbeat(const std::string& instance_name,
 
 bool InstanceMgr::init_brpc_channel(
     const std::string& instance_name,
-    const InstanceMetaInfo& info,
     std::shared_ptr<brpc::Channel>* out_channel) {
   auto channel = std::make_shared<brpc::Channel>();
   brpc::ChannelOptions options;
-  if (info.backend_type == "vllm") {
-    // Pass the bare host:port to Init: brpc treats any "scheme://" prefix as a
-    // naming service, and "http" is not one, so a "http://" target fails with
-    // "Unknown naming service". options.protocol selects HTTP instead.
-    options.protocol = "http";
-    options.timeout_ms = options_.vllm_http_timeout_ms();
-    options.max_retry = 0;
-    options.connect_timeout_ms = options_.connect_timeout_ms();
-  } else {
-    options.timeout_ms = options_.timeout_ms();
-    options.max_retry = 3;
-    options.connect_timeout_ms = options_.connect_timeout_ms();
-  }
-  std::string load_balancer = "";
-  if (channel->Init(instance_name.c_str(), load_balancer.c_str(), &options) !=
-      0) {
-    LOG(ERROR) << "Fail to initialize channel for " << instance_name
-               << " (backend=" << info.backend_type << ")";
+  options.timeout_ms = options_.timeout_ms();
+  options.max_retry = 3;
+  options.connect_timeout_ms = options_.connect_timeout_ms();
+  if (channel->Init(instance_name.c_str(), "", &options) != 0) {
+    LOG(ERROR) << "Fail to initialize channel for " << instance_name;
     return false;
   }
   *out_channel = std::move(channel);
@@ -1121,7 +1107,7 @@ bool InstanceMgr::register_instance(const std::string& name,
   }
 
   std::shared_ptr<brpc::Channel> channel;
-  if (!init_brpc_channel(name, info, &channel)) {
+  if (!init_brpc_channel(name, &channel)) {
     LOG(ERROR) << "create channel fail: " << name;
     return false;
   }
@@ -1186,7 +1172,7 @@ void InstanceMgr::deregister_instance(
 
     info = it->second;
     clear_suspect_instance(name, info.incarnation_id);
-    gather_unlink_operations(name, info, &unlink_ops);
+    gather_link_operations(info, &unlink_ops);
   }
 
   for (const auto& op : unlink_ops) {
@@ -1247,36 +1233,31 @@ bool InstanceMgr::gather_link_operations(
     const InstanceMetaInfo& info,
     std::vector<std::pair<std::string, InstanceMetaInfo>>* out_ops) {
   out_ops->clear();
-  if (info.backend_type == "vllm") {
+  if (info.type == InstanceType::DEFAULT) {
     return true;
   }
-  switch (info.type) {
-    case InstanceType::DEFAULT:
-      break;
-    case InstanceType::PREFILL: {
-      for (auto& d_name : decode_index_) {
-        out_ops->emplace_back(instances_[d_name].rpc_address, info);
-      }
-      break;
+  if (info.type != InstanceType::PREFILL && info.type != InstanceType::DECODE &&
+      info.type != InstanceType::MIX) {
+    LOG(WARNING) << "Unknown InstanceType: " << int(info.type);
+    return false;
+  }
+
+  // Decode negotiates the transfer with Prefill. Two MIX workers may exchange
+  // roles after registration, so negotiate both directions for that pair.
+  for (const auto& [name, peer] : instances_) {
+    if (name == info.name) {
+      continue;
     }
-    case InstanceType::DECODE: {
-      for (auto& p_name : prefill_index_) {
-        out_ops->emplace_back(info.rpc_address, instances_[p_name]);
-      }
-      break;
+    if ((info.type == InstanceType::DECODE || info.type == InstanceType::MIX) &&
+        (peer.type == InstanceType::PREFILL || peer.type == InstanceType::MIX ||
+         peer.type == InstanceType::DEFAULT)) {
+      out_ops->emplace_back(info.rpc_address, peer);
     }
-    case InstanceType::MIX: {
-      for (const auto& [peer_name, peer_info] : instances_) {
-        if (peer_name == info.name) {
-          continue;
-        }
-        out_ops->emplace_back(info.rpc_address, peer_info);
-      }
-      break;
+    if ((info.type == InstanceType::PREFILL ||
+         info.type == InstanceType::MIX) &&
+        (peer.type == InstanceType::DECODE || peer.type == InstanceType::MIX)) {
+      out_ops->emplace_back(peer.rpc_address, info);
     }
-    default:
-      LOG(WARNING) << "Unknown InstanceType: " << int(info.type);
-      return false;
   }
   return true;
 }
@@ -1293,29 +1274,6 @@ bool InstanceMgr::run_link_operations(
     }
   }
   return true;
-}
-
-void InstanceMgr::gather_unlink_operations(
-    const std::string& name,
-    const InstanceMetaInfo& info,
-    std::vector<std::pair<std::string, InstanceMetaInfo>>* out_ops) {
-  out_ops->clear();
-  if (info.type == InstanceType::PREFILL) {
-    for (auto& d_name : decode_index_) {
-      out_ops->emplace_back(instances_[d_name].rpc_address, info);
-    }
-  } else if (info.type == InstanceType::DECODE) {
-    for (auto& p_name : prefill_index_) {
-      out_ops->emplace_back(instances_[p_name].rpc_address, info);
-    }
-  } else if (info.type == InstanceType::MIX) {
-    for (const auto& [peer_name, peer_info] : instances_) {
-      if (peer_name == name) {
-        continue;
-      }
-      out_ops->emplace_back(peer_info.rpc_address, info);
-    }
-  }
 }
 
 void InstanceMgr::add_instance_to_index(const std::string& name,
@@ -1390,45 +1348,16 @@ void InstanceMgr::remove_instance_from_index(const std::string& name,
 bool InstanceMgr::has_available_instances() const {
   std::shared_lock<std::shared_mutex> lock(cluster_mutex_);
 
-  bool has_default = false;
-  bool has_prefill = false;
-  bool has_decode = false;
-  bool has_mix_as_prefill = false;
-  bool has_mix_as_decode = false;
-
-  for (const auto& [name, info] : instances_) {
-    if (!is_instance_schedulable(info)) continue;
-
-    switch (info.type) {
-      case InstanceType::DEFAULT:
-        has_default = true;
-        break;
-      case InstanceType::PREFILL:
-        has_prefill = true;
-        break;
-      case InstanceType::DECODE:
-        has_decode = true;
-        break;
-      case InstanceType::MIX:
-        if (info.current_type == InstanceType::PREFILL) {
-          has_mix_as_prefill = true;
-        } else if (info.current_type == InstanceType::DECODE) {
-          has_mix_as_decode = true;
-        }
-        break;
-      default:
-        break;
-    }
-
-    // Early exit: any satisfied condition is enough
-    if (has_default || (has_prefill && has_decode) ||
-        (has_mix_as_prefill && has_mix_as_decode)) {
+  const bool has_decode =
+      count_schedulable_instances(instances_, decode_index_) > 0;
+  for (const auto& name : prefill_index_) {
+    const auto& info = instances_.at(name);
+    if (is_instance_schedulable(info) &&
+        (has_decode || info.type == InstanceType::DEFAULT)) {
       return true;
     }
   }
-
-  return has_default || (has_prefill && has_decode) ||
-         (has_mix_as_prefill && has_mix_as_decode);
+  return false;
 }
 
 }  // namespace xllm_service

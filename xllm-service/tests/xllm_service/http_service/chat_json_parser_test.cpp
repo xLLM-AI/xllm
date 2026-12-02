@@ -42,9 +42,28 @@ TEST(ChatJsonParserTest, StringContentPassesThrough) {
   std::string input = R"({
     "model": "test",
     "temperature": 0.5,
+    "min_tokens": 300,
+    "seed": 0,
     "messages": [{"role": "user", "content": "hello"}]
   })";
-  expect_json(input, input);
+  auto result = normalize_chat_json(input);
+  ASSERT_TRUE(result.ok) << result.error;
+  EXPECT_FALSE(result.has_image);
+  EXPECT_EQ(parse(result.json), parse(input));
+  EXPECT_EQ(result.request, parse(input));
+}
+
+TEST(ChatJsonParserTest, ReusesAssistantResponseAsHistory) {
+  const auto result = normalize_chat_json(R"({
+    "temperature": 0,
+    "messages": [
+      {"role":"assistant","content":"42","reasoning":"six times seven"},
+      {"role":"user","content":"And doubled?"}
+    ]})");
+  ASSERT_TRUE(result.ok) << result.error;
+  const auto& history = result.request.at("messages")[0];
+  EXPECT_EQ(history.at("reasoning_content"), "six times seven");
+  EXPECT_EQ(parse(result.json).at("messages")[0], history);
 }
 
 TEST(ChatJsonParserTest, DefaultsMissingTemperatureToOne) {
@@ -231,13 +250,42 @@ TEST(ChatJsonParserTest, NonObjectItemReturnsError) {
 
 TEST(ChatJsonParserTest, MissingTypeReturnsError) {
   expect_error(R"({"messages": [{"content": [{"text": "hello"}]}]})",
-               "Only text content arrays");
+               "Content array item type");
 }
 
-TEST(ChatJsonParserTest, NonTextTypeReturnsError) {
+TEST(ChatJsonParserTest, PreservesImageChatForPrefill) {
+  const std::string input = R"({
+    "model": "test",
+    "stream": true,
+    "tool_choice": {"type":"function","function":{"name":"identify"}},
+    "stop": "END",
+    "messages": [
+      {"role": "system", "content": "Describe images."},
+      {"role": "user", "content": [
+        {"type": "text", "text": "What color is this?"},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}
+      ]}
+    ]
+  })";
+  const auto result = normalize_chat_json(input);
+  ASSERT_TRUE(result.ok) << result.error;
+  const auto envelope = parse(result.json);
+  EXPECT_EQ(envelope["model"], "test");
+  EXPECT_EQ(envelope["stream"], true);
+  EXPECT_FALSE(envelope.contains("messages"));
+  EXPECT_TRUE(result.has_image);
+  EXPECT_TRUE(envelope["tool_choice"].is_string());
+  EXPECT_FALSE(envelope.contains("stop"));
+  EXPECT_EQ(result.request["tool_choice"], parse(input)["tool_choice"]);
+  EXPECT_EQ(result.request["stop"], "END");
+  EXPECT_EQ(result.request["messages"], parse(input)["messages"]);
+  EXPECT_EQ(result.request["temperature"], 1.0);
+}
+
+TEST(ChatJsonParserTest, MissingImageUrlReturnsError) {
   expect_error(
-      R"({"messages": [{"content": [{"type": "image_url", "image_url": {"url": "x"}}]}]})",
-      "Only text content arrays");
+      R"({"messages": [{"content": [{"type": "image_url", "image_url": {}}]}]})",
+      "Missing or invalid 'image_url.url'");
 }
 
 TEST(ChatJsonParserTest, MissingTextReturnsError) {

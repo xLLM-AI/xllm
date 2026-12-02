@@ -29,6 +29,7 @@ limitations under the License.
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "common/etcd_client.h"
@@ -68,6 +69,7 @@ class XServiceClient {
 
   // get all xllm_service addrs
   std::vector<std::string> get_all_xservice_addrs();
+  bool is_registered_service(const std::string& address);
 
   // response generation tokens to xllm service
   bool generation(const RequestOutput& output);
@@ -138,6 +140,9 @@ class XServiceClient {
   bool http_service_protocol_ = false;
 
   std::string master_xservice_addr_;
+  // Populated only by discovery. Outbound connection caches are not
+  // authoritative.
+  std::unordered_set<std::string> discovered_services_;
   // Keyed by protocol and address. In-flight calls retain their channel even
   // when service discovery removes its cached connection.
   std::unordered_map<std::string, std::shared_ptr<brpc::Channel>>

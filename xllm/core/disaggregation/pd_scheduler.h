@@ -134,7 +134,8 @@ class PDScheduler : public ContinuousScheduler<> {
       int32_t src_dp_size,
       int32_t src_dp_rank,
       torch::Tensor mtp_bootstrap_embedding = torch::Tensor(),
-      int32_t num_cached_tokens = 0);
+      int32_t num_cached_tokens = 0,
+      int32_t mrope_position_delta = 0);
 
   // Only consumes a matching waiting reservation, never a running request.
   bool release_reservation(const std::string& req_id,

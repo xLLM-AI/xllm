@@ -88,6 +88,9 @@ MMErrCode MMHandlerBase::load_from_dataurl(const std::string& url,
 
 MMErrCode MMHandlerBase::load_from_local(const std::string& url,
                                          std::string& data) {
+  if (!offline_) {
+    return MMErrCode::INVALID_URL_ERR;
+  }
   std::string path = url;
   const std::string prefix = "file://";
   if (path.compare(0, prefix.size(), prefix) == 0) {
@@ -109,8 +112,14 @@ MMErrCode MMHandlerBase::load_from_http(
     const std::string& url,
     std::string& data,
     const std::unordered_map<std::string, std::string>& headers) {
-  static BRpcDownloader downloader(multimodal_download_headers());
-  if (!downloader.fetch_data(url, data, headers)) {
+  const MediaOriginHeaders* allowed =
+      offline_ ? nullptr : &online_media_origins();
+  if (!download_media(
+          url,
+          data,
+          headers,
+          allowed,
+          offline_ ? multimodal_download_headers() : MediaHeaders{})) {
     return MMErrCode::LOAD_HTTP_ERR;
   }
   return MMErrCode::SUCCESS;
@@ -238,10 +247,10 @@ MMErrCode AudioHandler::decode(const MMContent& content, MMInputItem& input) {
   return MMErrCode::SUCCESS;
 }
 
-MMHandlerSet::MMHandlerSet() {
-  handlers_["image_url"] = std::make_unique<ImageHandler>();
-  handlers_["video_url"] = std::make_unique<VideoHandler>();
-  handlers_["audio_url"] = std::make_unique<AudioHandler>();
+MMHandlerSet::MMHandlerSet(bool offline) {
+  handlers_["image_url"] = std::make_unique<ImageHandler>(offline);
+  handlers_["video_url"] = std::make_unique<VideoHandler>(offline);
+  handlers_["audio_url"] = std::make_unique<AudioHandler>(offline);
   handlers_["image_embedding"] =
       std::make_unique<MMEmbeddingHandler>(MMType::IMAGE);
   handlers_["video_embedding"] =
