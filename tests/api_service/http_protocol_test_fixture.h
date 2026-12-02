@@ -104,7 +104,7 @@ class AdmissionTestService : public proto::XllmAPIService {
   }
 
  private:
-  RateLimiter rate_limiter_;
+  RateLimiter rate_limiter_{/*max_concurrent_requests=*/1};
   std::mutex mutex_;
   std::condition_variable changed_;
   std::shared_ptr<xllm::Request> held_request_;
@@ -130,7 +130,6 @@ class HttpProtocolTestFixture : public testing::Test {
   AdmissionTestService* service_ = nullptr;
   brpc::Server server_;
   brpc::Channel channel_;
-  int32_t previous_limit_ = 0;
 };
 
 }  // namespace xllm::api_service

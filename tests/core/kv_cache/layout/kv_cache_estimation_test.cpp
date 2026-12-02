@@ -27,6 +27,7 @@ limitations under the License.
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/scheduler_config.h"
+#include "core/framework/config/service_config.h"
 #include "core/kv_cache/layout/deepseek_v4_cache_policy.h"
 #include "core/kv_cache/layout/kv_cache_shape.h"
 #include "core/kv_cache/layout/static_kv_layout.h"
@@ -1403,6 +1404,30 @@ TEST(KVCacheEstimationTest, LinearStateCapacityVariants) {
     EXPECT_GT(capacity.n_blocks(), 0);
     EXPECT_LE(capacity.linear_cache_size_in_bytes(),
               test_case.cache_size_in_bytes);
+  }
+}
+
+TEST(KVCacheEstimationTest, InstanceConcurrencyLimitBoundsLinearStateCapacity) {
+  ModelArgs model_args = make_linear_attention_args();
+  Options options;
+  options.block_size(16).max_seqs_per_batch(8).enable_prefix_cache(false);
+  KVCacheEstimateContext context;
+  context.dtype = torch::kFloat16;
+  context.virtual_memory_cache_size = 1024 * 1024;
+
+  auto& config = ServiceConfig::get_instance();
+  const int32_t previous_limit = config.max_concurrent_requests();
+  ScopeGuard restore([&] { config.max_concurrent_requests(previous_limit); });
+  config.max_concurrent_requests(1);
+  for (const int32_t limit : {0, 4, 16}) {
+    SCOPED_TRACE(limit);
+    options.max_concurrent_requests(limit);
+    const KVCacheCapacity capacity =
+        KVCacheEstimator(model_args)
+            .estimate(create_runtime_options(options, {}), context);
+
+    EXPECT_EQ(capacity.num_linear_state_blocks(), limit == 4 ? 6 : 10);
+    EXPECT_GT(capacity.n_blocks(), 0);
   }
 }
 

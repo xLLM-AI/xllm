@@ -113,6 +113,8 @@ class Options {
   // thread num to handle requests
   PROPERTY(size_t, num_request_handling_threads) = 4;
 
+  PROPERTY(int32_t, max_concurrent_requests) = 200;
+
   PROPERTY(bool, enable_json_object_output) = true;
 
   PROPERTY(std::optional<bool>, enable_eplb);

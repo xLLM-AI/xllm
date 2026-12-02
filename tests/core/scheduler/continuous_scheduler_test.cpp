@@ -2159,9 +2159,7 @@ TEST(ContinuousSchedulerTest, PDDecodeBestOfOneSkipsExpansionAndShares) {
 }
 
 TEST(ContinuousSchedulerTest, RejectedStreamCancelsAtSchedulingBoundary) {
-  ScopedConfigValue<int32_t> limit(
-      ServiceConfig::get_instance().max_concurrent_requests(), 1);
-  RateLimiter rate_limiter;
+  RateLimiter rate_limiter(/*max_concurrent_requests=*/1);
   ASSERT_TRUE(rate_limiter.acquire().ok());
   SchedulerOptions opt = create_scheduler_options(1024, 16, 0, 1024, 1);
   opt.enable_schedule_overlap() = false;
@@ -2215,9 +2213,7 @@ TEST(ContinuousSchedulerTest, RejectedStreamCancelsAtSchedulingBoundary) {
 }
 
 TEST(ContinuousSchedulerTest, FailedStreamReturnsStatusExactlyOnce) {
-  ScopedConfigValue<int32_t> limit(
-      ServiceConfig::get_instance().max_concurrent_requests(), 1);
-  RateLimiter rate_limiter;
+  RateLimiter rate_limiter(/*max_concurrent_requests=*/1);
   ASSERT_TRUE(rate_limiter.acquire().ok());
   SchedulerOptions opt = create_scheduler_options(1024, 16, 0, 1024, 1);
   opt.enable_schedule_overlap() = false;

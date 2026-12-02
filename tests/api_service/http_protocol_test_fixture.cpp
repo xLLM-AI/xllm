@@ -23,8 +23,6 @@ limitations under the License.
 
 #include <chrono>
 
-#include "core/framework/config/service_config.h"
-
 extern char** environ;
 
 namespace xllm::api_service {
@@ -74,8 +72,6 @@ bool AdmissionTestService::observe_disconnect() {
 void HttpProtocolTestFixture::start_service(AdmissionTestService& service,
                                             const char* routes) {
   service_ = &service;
-  previous_limit_ = ServiceConfig::get_instance().max_concurrent_requests();
-  ServiceConfig::get_instance().max_concurrent_requests(1);
   ASSERT_EQ(
       server_.AddService(service_, brpc::SERVER_DOESNT_OWN_SERVICE, routes), 0);
   ASSERT_EQ(server_.Start(/*port=*/0, /*options=*/nullptr), 0);
@@ -91,7 +87,6 @@ void HttpProtocolTestFixture::TearDown() {
   server_.Stop(/*timeout_ms=*/0);
   server_.Join();
   EXPECT_EQ(service_->rate_limiter().get_num_concurrent_requests(), 0);
-  ServiceConfig::get_instance().max_concurrent_requests(previous_limit_);
 }
 
 void HttpProtocolTestFixture::post(const char* path,

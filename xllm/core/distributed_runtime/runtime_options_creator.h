@@ -98,6 +98,7 @@ inline runtime::Options create_runtime_options(
       .enable_prefill_piecewise_graph(options.enable_prefill_piecewise_graph())
       .max_tokens_for_graph_mode(options.max_tokens_for_graph_mode())
       .max_seqs_per_batch(options.max_seqs_per_batch())
+      .max_concurrent_requests(options.max_concurrent_requests())
       .max_tokens_per_batch(options.max_tokens_per_batch())
       .max_tokens_per_chunk_for_prefill(
           options.max_tokens_per_chunk_for_prefill())
