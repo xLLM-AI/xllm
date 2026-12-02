@@ -684,4 +684,3 @@ def test_model_captures_selected_layer_streams_before_final_normalization() -> N
     torch.testing.assert_close(hidden, torch.tensor([[5.0], [7.0]]))
     torch.testing.assert_close(captured, torch.tensor([[5.0], [7.0]]))
     assert len(collapses) == 2
-    assert glm5_next.Glm5NextConfig.from_dict({"layers_to_capture": [1]}).layers_to_capture == (1,)

@@ -459,10 +459,10 @@ Keep three choices separate when tracing configuration:
   path. Start at `core/runtime/executor.cpp` and
   [`model_config.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/framework/config/model_config.cpp).
 - **Hardware and execution mode** determine which device operators and eager
-  or graph executors can be used. For Python, inspect `ModelExecutor` and
-  [`runners/`](https://github.com/xLLM-AI/xllm/tree/main/xllm/python/model_executor/runners)
-  for `python_graph_backend` handling. Supported combinations depend on the
-  model and platform; graph mode does not imply every batch uses a graph.
+  or graph executors can be used. For Python, `--enable_graph=true` selects
+  ACL Graph on NPU or CUDA Graph on CUDA. To use `torch.compile` with Inductor,
+  set `"enable_torch_compile": true` in the JSON configuration and keep
+  `enable_graph` disabled. Both options default to `false` for eager execution.
 
 `xllm/pybind/` is the Python-facing inference API, used by examples such as
 [`examples/generate.py`](https://github.com/xLLM-AI/xllm/blob/main/examples/generate.py).

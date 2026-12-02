@@ -65,10 +65,10 @@ std::tuple<torch::Tensor, std::optional<torch::Tensor>> AttentionImpl::forward(
   if (!attn_metadata.enable_cuda_graph) {
     VLOG(1)
         << "AttentionImpl::forward"
-        << " is_prefill=" << attn_metadata.is_prefill
+        << " is_prefill=" << attn_metadata.is_prefill()
         << " batch_size=" << (attn_metadata.kv_cu_seq_lens.size(0) - 1)
         << " max_seq_len=" << attn_metadata.max_seq_len
-        << " max_query_len=" << attn_metadata.max_query_len
+        << " max_query_len=" << attn_metadata.max_query_len()
         << " q_shape=" << query.sizes() << " k_shape=" << key.sizes()
         << " v_shape=" << value.sizes() << " output_shape=" << output.sizes()
         << " kv_cache k_cache=" << kv_cache.get_k_cache().sizes()
@@ -88,12 +88,12 @@ std::tuple<torch::Tensor, std::optional<torch::Tensor>> AttentionImpl::forward(
     VLOG(1) << "AttentionImpl::forward [CUDA graph mode]"
             << " kv_cache k_cache=" << kv_cache.get_k_cache().sizes()
             << " kv_cache v_cache=" << kv_cache.get_v_cache().sizes()
-            << " is_prefill=" << attn_metadata.is_prefill
+            << " is_prefill=" << attn_metadata.is_prefill()
             << " max_seq_len=" << attn_metadata.max_seq_len
-            << " max_query_len=" << attn_metadata.max_query_len
+            << " max_query_len=" << attn_metadata.max_query_len()
             << " total_kv_len=" << attn_metadata.total_kv_len
             << " is_causal=" << attn_metadata.is_causal
-            << " is_chunked_prefill=" << attn_metadata.is_chunked_prefill
+            << " is_chunked_prefill=" << attn_metadata.is_chunked_prefill()
             << " is_dummy=" << attn_metadata.is_dummy
             << " compute_dtype=" << attn_metadata.compute_dtype
             << " enable_cuda_graph=" << attn_metadata.enable_cuda_graph;

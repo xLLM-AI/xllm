@@ -84,9 +84,9 @@ std::tuple<torch::Tensor, std::optional<torch::Tensor>> AttentionImpl::forward(
   }
 
   const bool use_prefill_kernel =
-      attn_metadata.is_prefill ||
-      (attn_metadata.is_chunked_prefill &&
-       (attn_metadata.max_query_len != 1 || dcp_group_ != nullptr ||
+      attn_metadata.is_prefill() ||
+      (attn_metadata.is_chunked_prefill() &&
+       (attn_metadata.max_query_len() != 1 || dcp_group_ != nullptr ||
         attn_metadata.sliding_window > 0));
   if (!attn_metadata.expanded_decode.block_table.defined() &&
       use_prefill_kernel) {
@@ -118,7 +118,7 @@ void AttentionImpl::prefill_forward(torch::Tensor& query,
   query = query.view({-1, num_heads_, head_size_});
   output = output.view({-1, num_heads_, head_size_});
 
-  if (attn_metadata.is_chunked_prefill && dcp_group_ != nullptr) {
+  if (attn_metadata.is_chunked_prefill() && dcp_group_ != nullptr) {
     CHECK(v_cache.defined()) << "DCP chunked prefill requires a value cache";
     const int64_t num_tokens = query.size(/*dim=*/0);
     dcp_chunked_prefill(query,
@@ -133,7 +133,7 @@ void AttentionImpl::prefill_forward(torch::Tensor& query,
     return;
   }
 
-  if (attn_metadata.is_prefill) {
+  if (attn_metadata.is_prefill()) {
     key = key.view({-1, num_kv_heads_, head_size_});
     value = value.view({-1, num_kv_heads_, head_size_});
 
@@ -209,7 +209,7 @@ void AttentionImpl::decoder_forward(torch::Tensor& query,
                    : attn_metadata.paged_attention_tiling_data;
   const bool has_tiling = tiling_data.defined();
   if (!enable_fia_decode_ ||
-      (has_tiling && !has_token_kv && attn_metadata.max_query_len > 1)) {
+      (has_tiling && !has_token_kv && attn_metadata.max_query_len() > 1)) {
     const torch::Tensor& host_lengths = has_token_kv
                                             ? token_kv.kv_seq_lens_host
                                             : attn_metadata.kv_seq_lens_host;

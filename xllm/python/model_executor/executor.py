@@ -42,8 +42,7 @@ from xllm.python.model_executor.runners.base import ModelExecutionOutput
 from xllm.python.model_executor.runners.decode_cuda_graph import DecodeCudaGraphRunner
 from xllm.python.model_executor.runners.eager import EagerRunner
 from xllm.python.model_platform_support import is_deepseek_v4_model
-from xllm.python.platform import current_platform
-from xllm.python.registry import GLM5_NEXT_TARGET_FAMILY
+from xllm.python.platform import PlatformEnum, current_platform
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -52,46 +51,9 @@ if TYPE_CHECKING:
     from xllm.python.model_executor.runners.decode_acl_graph import DecodeAclGraphRunner
     from xllm.python.models.deepseek_v41 import DeepseekV41Attention
 
-# Backend strings that mean "no graph execution" (matched case-insensitively).
-_DISABLED_GRAPH_BACKENDS = ("", "off", "none", "0")
 
-
-def _validate_npu_cp_model_config(config: dict[str, Any]) -> None:
-    """Mirror model-side CP admission for callers without the C++ master."""
-    model_type = config.get("model_type", "")
-    is_glm5_next = model_type in GLM5_NEXT_TARGET_FAMILY
-    if model_type not in ("qwen3", "glm_moe_dsa", "glm_moe_dsa_mtp", "deepseek_v4") and not is_glm5_next:
-        raise NotImplementedError(
-            f"Python model-side CP does not support model_type={model_type!r}; "
-            "supported models are qwen3, glm_moe_dsa, deepseek_v4, "
-            "glm5_next, glm5_3_flash, glm5_next_text and "
-            "glm_moe_dsa_mtp"
-        )
-    if config.get("task_type", "generate") != "generate":
-        raise NotImplementedError("Python model-side CP supports only the generate task")
-    role = config.get("instance_role", "DEFAULT")
-    if role not in ("DEFAULT", "PREFILL"):
-        raise NotImplementedError("Python model-side CP supports only DEFAULT or PREFILL roles")
-    kv_split = int(config.get("kv_split_size", 0)) or int(config["cp_size"])
-    # Only the dense target requires replicated KV under Python CP.
-    if model_type == "deepseek_v4" and kv_split != 1:
-        raise NotImplementedError("Python DeepSeek-V4 CP requires replicated KV caches; use kv_split_size=1")
-    if is_glm5_next:
-        if int(config.get("num_decode_tokens_per_req", 1)) > 1:
-            raise NotImplementedError(
-                "Python GLM-5 Next CP does not support target-side speculative verification; "
-                "run speculation on a cp_size=1 Decode instance"
-            )
-        if kv_split != 1:
-            raise NotImplementedError("Python GLM-5 Next CP initially requires kv_split_size == 1")
-        if bool(config.get("enable_disagg_pd", False)):
-            raise NotImplementedError("Python GLM-5 Next CP does not support disaggregated PD")
-        if bool(config.get("enable_chunked_prefill", False)):
-            raise NotImplementedError("Python GLM-5 Next CP initially requires enable_chunked_prefill=false")
-        if bool(config.get("enable_prefix_cache", False)):
-            raise NotImplementedError("Python GLM-5 Next CP initially requires enable_prefix_cache=false")
-        if bool(config.get("enable_schedule_overlap", False)):
-            raise NotImplementedError("Python GLM-5 Next CP initially requires enable_schedule_overlap=false")
+def _decode_batch_width(config: dict[str, Any]) -> int:
+    return int(config.get("decode_batch_width", config.get("num_decode_tokens_per_req", 1)))
 
 
 def _create_attention_backend(
@@ -99,8 +61,7 @@ def _create_attention_backend(
     device: torch.device,
     dtype: torch.dtype,
     config: dict[str, Any],
-    max_num_reqs: int = 1,
-    graph_backend: str = "off",
+    parallel_config: dict[str, Any],
 ) -> AttentionBackend:
     model_type = config.get("model_type", "")
     is_npu = current_platform.is_npu()
@@ -134,7 +95,7 @@ def _create_attention_backend(
                 candidate_block_size=int(config.get("candidate_block_size", 8)),
                 max_model_len=serving_len,
                 quant_mode=cast("DeepseekV41Attention", first_attention).quant_mode,
-                graph_backend=graph_backend,
+                enable_graph=bool(config.get("enable_graph", False)),
             )
         from xllm.python.attention.dsa_attention import DsaAttentionBackend
 
@@ -147,7 +108,7 @@ def _create_attention_backend(
         if (
             dcp_group is not None
             and dcp_group.size() > 1
-            and (int(config.get("cp_size", 1)) == 1 or model_type in ("glm_moe_dsa", "glm_moe_dsa_mtp"))
+            and (int(parallel_config.get("cp_size", 1)) == 1 or model_type in ("glm_moe_dsa", "glm_moe_dsa_mtp"))
         ):
             if model_type in ("qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text"):
                 if first_attention.sliding_window:
@@ -160,7 +121,7 @@ def _create_attention_backend(
                         "its TND attention fallback does not return softmax LSE"
                     )
                 dcp_size = dcp_group.size()
-                tp_size = int(config.get("tp_size", 1))
+                tp_size = int(parallel_config.get("tp_size", 1))
                 if dcp_size > tp_size or tp_size % dcp_size:
                     raise ValueError(f"Qwen3.5 DCP size must divide TP size: dcp_size={dcp_size}, tp_size={tp_size}")
                 num_kv_heads_value = config.get("n_kv_heads")
@@ -213,7 +174,7 @@ def _create_attention_backend(
                 dtype=dtype,
                 dcp_group=dcp_group,
                 index_topk=index_topk,
-                max_num_reqs=max_num_reqs,
+                max_num_reqs=max(int(config.get("max_seqs_per_batch", 1)), 1) * _decode_batch_width(config),
             )
         from xllm.python.attention.npu_paged_attention import (
             NpuPagedAttentionBackend,
@@ -233,8 +194,6 @@ def _create_attention_backend(
     if current_platform.is_cuda():
         cache_dtype = config.get("kv_cache_dtype", "auto")
         if cache_dtype == "fp8_e4m3":
-            if graph_backend not in (*_DISABLED_GRAPH_BACKENDS, "cudagraphs"):
-                raise ValueError("Native FP8 KV supports eager execution and decode CUDA graphs")
             from xllm.python.attention.flashinfer_fp8_kv import FlashInferFp8KVBackend
             from xllm.python.model_loader.quantized_weight_loader import load_kv_cache_scales
 
@@ -272,60 +231,25 @@ class ModelExecutor:
         self,
         model: nn.Module,
         config: dict[str, Any],
-        max_seqs_per_batch: int,
-        acl_graph_decode_batch_size_limit: int | None = None,
+        parallel_config: dict[str, Any],
     ) -> None:
+        enable_graph = bool(config.get("enable_graph", False))
+        enable_torch_compile = bool(config.get("enable_torch_compile", False))
+        if enable_torch_compile:
+            if enable_graph:
+                raise ValueError("enable_graph and enable_torch_compile cannot be enabled together")
+            if config.get("kv_cache_dtype") == "fp8_e4m3":
+                raise ValueError("Native FP8 KV does not support torch.compile")
         self.model = model
-        is_npu = current_platform.is_npu()
-        model_type = config.get("model_type", "")
-        num_decode_tokens_per_req = int(config.get("num_decode_tokens_per_req", 1))
-        execution_model = self.execution_model = cast("nn.Module", model.model)
-        self._layer_caches: list[LayerCache] = []
-        self.supports_layerwise_kv_load = bool(getattr(execution_model, "supports_layerwise_kv_load", False))
-        cp_size = int(config.get("cp_size", 1))
-        cp_rank = int(config.get("cp_rank", 0))
-        dp_size = int(config.get("dp_size", 1))
-        if cp_size < 1:
-            raise ValueError("cp_size must be greater than or equal to 1")
-        if dp_size < 1:
-            raise ValueError("dp_size must be greater than or equal to 1")
-        if not 0 <= cp_rank < cp_size:
-            raise ValueError(f"cp_rank must be in [0, {cp_size}), got {cp_rank}")
-        if cp_size > 1 and dp_size > 1 and model_type not in GLM5_NEXT_TARGET_FAMILY:
-            # GLM-5.3-Flash CP restores DP-local rows before routed MoE and
-            # supports the dp * cp * tp rank layout.
-            raise NotImplementedError("Python CP requires dp_size == 1")
-        kv_split_size = int(config.get("kv_split_size", 0))
-        effective_kv_split = kv_split_size or cp_size
-        if is_npu:
-            if kv_split_size < 0:
-                raise ValueError("kv_split_size must be nonnegative; 0 follows cp_size")
-            if cp_size > 1 and cp_size % effective_kv_split != 0:
-                raise ValueError("Python CP requires effective kv_split_size to be a positive divisor of cp_size")
-            if cp_size == 1 and effective_kv_split > 1 and dp_size > 1:
-                raise NotImplementedError("Python DCP requires dp_size == 1 until DP-local KV groups are implemented")
-        graph_backend = str(config.get("python_graph_backend", "off")).lower()
-        if graph_backend in _DISABLED_GRAPH_BACKENDS and config.get("enable_graph", False) and is_npu:
-            graph_backend = "aclgraph"
-        if dp_size > 1 and graph_backend not in (*_DISABLED_GRAPH_BACKENDS, "cudagraphs", "aclgraph"):
-            raise NotImplementedError("Python data parallel graph execution supports cudagraphs and aclgraph only")
-        if is_npu and model_type == "glm_moe_dsa_mtp" and graph_backend not in (*_DISABLED_GRAPH_BACKENDS, "aclgraph"):
-            # Cross-draft top-k and repair rows require the ACL runner's
-            # persistent inputs. Other graph runners cannot retain that state.
-            raise NotImplementedError(f"Python NPU GLM MTP requires graph_backend=off/aclgraph; got '{graph_backend}'")
-        if cp_size > 1:
-            if graph_backend not in (*_DISABLED_GRAPH_BACKENDS, "aclgraph"):
-                raise NotImplementedError(
-                    f"Context-Parallel requires eager Prefill with graph_backend=off/aclgraph; got '{graph_backend}'"
-                )
-            if is_npu:
-                _validate_npu_cp_model_config(config)
-
-        self.layerwise_split_size = int(config.get("layerwise_split_size", 1))
         configure_runtime = getattr(model, "configure_runtime", None)
         if configure_runtime is not None:
             configure_runtime(config)
-
+        execution_model = self.execution_model = cast("nn.Module", model.model)
+        self._layer_caches: list[LayerCache] = []
+        self.supports_layerwise_kv_load = bool(getattr(execution_model, "supports_layerwise_kv_load", False))
+        cp_size = int(parallel_config.get("cp_size", 1))
+        cp_rank = int(parallel_config.get("cp_rank", 0))
+        dp_size = int(parallel_config.get("dp_size", 1))
         self._requires_kpool_tail_cache = bool(config.get("requires_kpool_tail_cache", False))
 
         attention_layers = [module for module in model.modules() if isinstance(module, Attention)]
@@ -349,17 +273,15 @@ class ModelExecutor:
                 if self._attention_config(layer) != expected_config:
                     raise ValueError("Attention backend requires identical attention configuration across all layers")
 
+        max_seqs_per_batch = int(config["max_seqs_per_batch"])
         first_parameter = next(model.parameters())
         device = first_parameter.device
-        max_decode_seqs = max(max_seqs_per_batch, 1)
-        max_decode_tokens = int(config.get("max_decode_tokens", max_decode_seqs * num_decode_tokens_per_req))
         self.attention_backend = _create_attention_backend(
             first_attention,
             device,
             first_parameter.dtype,
             config,
-            max_decode_tokens,
-            graph_backend=graph_backend,
+            parallel_config,
         )
 
         self.eager_runner = EagerRunner(execution_model, self.attention_backend, device)
@@ -367,14 +289,18 @@ class ModelExecutor:
         # stays on the non-CP path (CP is prefill-only, eager-only in v1).
         self.eager_runner.cp_size = cp_size
         self.eager_runner.cp_rank = cp_rank
+        self.layerwise_split_size = int(parallel_config.get("layerwise_split_size", 1))
         self.decode_graph_runner: DecodeCudaGraphRunner | DecodeAclGraphRunner | None = None
         self._serving_acl_graph_logged = False
         self.inductor_runner = None
 
-        dp_rank = int(config.get("dp_rank", 0))
-        if graph_backend in _DISABLED_GRAPH_BACKENDS:
-            pass
-        elif graph_backend == "cudagraphs":
+        dp_rank = int(parallel_config.get("dp_rank", 0))
+        platform = current_platform.enum()
+        if enable_torch_compile:
+            from xllm.python.model_executor.runners.inductor import InductorRunner
+
+            self.inductor_runner = InductorRunner(execution_model, self.attention_backend, device)
+        elif enable_graph and platform == PlatformEnum.CUDA:
             self.decode_graph_runner = DecodeCudaGraphRunner(
                 execution_model,
                 self.attention_backend,
@@ -384,32 +310,28 @@ class ModelExecutor:
                 dp_size,
                 dp_rank,
             )
-        elif graph_backend == "aclgraph":
+        elif enable_graph and platform == PlatformEnum.NPU:
             from xllm.python.model_executor.runners.decode_acl_graph import (
                 DecodeAclGraphRunner,
             )
 
             max_local_seqs = (max_seqs_per_batch + dp_size - 1) // dp_size
-            if acl_graph_decode_batch_size_limit is not None:
-                max_local_seqs = min(max_local_seqs, max(1, acl_graph_decode_batch_size_limit))
-            decode_batch_width = max_decode_tokens // max_decode_seqs
+            batch_size_limit = config.get("acl_graph_decode_batch_size_limit")
+            if batch_size_limit is not None:
+                max_local_seqs = min(max_local_seqs, max(1, int(batch_size_limit)))
             self.decode_graph_runner = DecodeAclGraphRunner(
                 execution_model,
                 self.attention_backend,
                 device,
-                max_local_seqs * decode_batch_width * dp_size,
+                max_local_seqs * _decode_batch_width(config) * dp_size,
                 int(config["max_position_embeddings"]),
                 dp_size,
                 dp_rank,
-                num_decode_tokens_per_req=num_decode_tokens_per_req,
+                num_decode_tokens_per_req=int(config.get("num_decode_tokens_per_req", 1)),
                 enable_mega_moe_token_mask=bool(config.get("enable_mega_moe", False)),
                 enable_graph_mode_decode_no_padding=bool(config.get("enable_graph_mode_decode_no_padding", False)),
                 kv_capacity_mode=config.get("kv_capacity_mode"),
             )
-        else:
-            from xllm.python.model_executor.runners.inductor import InductorRunner
-
-            self.inductor_runner = InductorRunner(execution_model, self.attention_backend, device, graph_backend)
         self.requires_input_batch_metadata = any(
             runner is not None and runner.execution_metadata_builders
             for runner in (

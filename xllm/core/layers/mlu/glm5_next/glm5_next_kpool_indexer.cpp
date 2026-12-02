@@ -179,11 +179,12 @@ std::shared_ptr<KPoolBatchMetadata> make_kpool_batch_metadata(
   const bool graph = metadata.enable_cuda_graph;
   batch->q_seq_lens = metadata.kpool_query_lens;
   if (batch->q_seq_lens.empty()) {
-    if (graph && metadata.q_seq_lens_vec.empty()) {
+    if (graph && metadata.q_seq_lens_vec().empty()) {
       batch->q_seq_lens.assign(graph_rows.numel(), 1);
     } else {
-      batch->q_seq_lens = resolve_seq_lens(
-          metadata.q_seq_lens_vec, metadata.q_seq_lens, "KPool q lengths");
+      batch->q_seq_lens = resolve_seq_lens(metadata.q_seq_lens_vec(),
+                                           metadata.q_seq_lens,
+                                           /*what=*/"KPool q lengths");
     }
   }
   const int64_t requests = static_cast<int64_t>(batch->q_seq_lens.size());
@@ -610,8 +611,8 @@ torch::Tensor Glm5NextKPoolIndexerImpl::project_query(
     rotary_emb_->forward(q_pe,
                          torch::clamp_min(positions, 0),
                          attn_metadata.q_cu_seq_lens,
-                         attn_metadata.max_query_len,
-                         attn_metadata.is_prefill);
+                         attn_metadata.max_query_len(),
+                         attn_metadata.is_prefill());
   }
   q = q.to(torch::kBFloat16).to(torch::kFloat32);
   return util::hadamard_transform(q, hadamard_matrix_).to(torch::kBFloat16);
@@ -629,8 +630,8 @@ torch::Tensor Glm5NextKPoolIndexerImpl::project_raw_k(
     rotary_emb_->forward(k_pe,
                          positions,
                          attn_metadata.q_cu_seq_lens,
-                         attn_metadata.max_query_len,
-                         attn_metadata.is_prefill);
+                         attn_metadata.max_query_len(),
+                         attn_metadata.is_prefill());
   }
   return k.to(torch::kBFloat16);
 }
@@ -750,7 +751,7 @@ std::tuple<torch::Tensor, torch::Tensor> Glm5NextKPoolIndexerImpl::forward(
   CHECK_EQ(execution.batch->row_batch.numel(), positions.numel());
   CHECK(execution.batch->tail_indices.defined());
   if (attn_metadata.batch_forward_type.is_decode() &&
-      attn_metadata.max_query_len > 1) {
+      attn_metadata.max_query_len() > 1) {
     CHECK_LE(util::max_len(execution.batch->q_seq_lens),
              tail_cache.size(2) - index_kpool_)
         << "KPool tail capacity does not cover the speculative write window.";

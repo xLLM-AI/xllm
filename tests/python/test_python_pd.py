@@ -34,7 +34,6 @@ from xllm.python.model_executor.forward_context import (
     forward_context,
 )
 from xllm.python.models.aux_hidden_capture import AuxHiddenCapture
-from xllm.python.models.deepseek_v32 import DeepseekV3Model
 from xllm.python.models.glm5_next import Glm5NextConfig, Glm5NextIndexer, Glm5NextModel
 from xllm.python.models.glm5_next_kpool import update_compressed_kpool
 from xllm.python.models.glm5_next_mtp import Glm5NextMtpModel
@@ -82,7 +81,7 @@ def test_pd_kpool_decode_uses_transferred_history(prompt_length: int, graph_mode
     )
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(29)
-        indexer = Glm5NextIndexer(cfg, 0, torch.bfloat16, torch.device("cpu")).to(torch.bfloat16)
+        indexer = Glm5NextIndexer(cfg, 0, torch.device("cpu")).to(torch.bfloat16)
         # Linear/LayerNorm constructors initialize their weights and APE is
         # zero-filled. The compression gate is the only empty Parameter.
         nn.init.normal_(indexer.index_kpool_compress_gate)
@@ -199,17 +198,3 @@ def test_model_records_each_event_after_its_layer(model_type: str, monkeypatch: 
     with forward_context(context):
         model(torch.tensor([1, 2]), torch.tensor([0, 1]))
     assert trace == [(action, i) for i in range(layer_count) for action in ("compute", "event")]
-
-
-def test_deepseek_records_transfer_event() -> None:
-    trace: list[tuple[str, int]] = []
-    context = ForwardContext(
-        attention_backend=MagicMock(),
-        device=torch.device("cpu"),
-        metadata=MagicMock(spec=AttentionMetadata),
-        layer_caches=[],
-        layer_synchronizer=_RecordingSynchronizer(trace),
-    )
-    with forward_context(context):
-        DeepseekV3Model._record_layer_event(None, 2)
-    assert trace == [("event", 2)]

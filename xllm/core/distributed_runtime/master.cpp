@@ -115,6 +115,7 @@ void validate_rank_tablefile_backend() {
 
 Master::Master(const Options& options)
     : options_(options), rate_limiter_(options.max_concurrent_requests()) {
+  options_.validate();
   options_.resolve_prefill_options();
   // Multi-process serving runs one worker per process. Select one runtime
   // logical device from the process-visible devices while keeping node_rank as

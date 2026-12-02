@@ -41,76 +41,21 @@ Data flow:
 from __future__ import annotations
 
 import os
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Optional
+from typing import Any, Optional, cast
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 from xllm.python.layers import ColumnParallelLinear, RowParallelLinear
-from xllm.python.model_loader import ModelWeightLoader
-from xllm.python.models.base import MultimodalEmbeddings
+from xllm.python.model_loader import ModelWeightLoader, StateDictLike
+from xllm.python.models.base import MultimodalEmbeddings, vision_grid_dimensions, vision_spatial_position_ids
 from xllm.python.models.glm5_next import (
     Glm5NextForCausalLM,
     Glm5NextModel,
 )
-
-# ---------------------------------------------------------------------------
-# Position helpers (mirror transformers.vision_utils, pure-tensor, no dep)
-# ---------------------------------------------------------------------------
-
-
-def get_vision_cu_seqlens(grid_thw: torch.Tensor) -> torch.Tensor:
-    """Cumulative sequence lengths per image from ``grid_thw``.
-
-    ``grid_thw`` is ``(num_images, 3)`` (T, H, W). Returns ``(total_patches+1,)``
-    int32 with a leading 0, matching varlen attention layouts.
-    """
-    cu_seqlens = torch.repeat_interleave(grid_thw[:, 1] * grid_thw[:, 2], grid_thw[:, 0]).cumsum(
-        dim=0, dtype=torch.int32
-    )
-    return F.pad(cu_seqlens, (1, 0), value=0)
-
-
-def get_vision_position_ids(grid_thw: torch.Tensor, spatial_merge_size: int) -> torch.Tensor:
-    """(row, col) position ids for the vision RoPE.
-
-    Returns ``(total_tokens, 2)`` long. Each image contributes
-    ``T * H * W`` tokens (before spatial merge); the rotary embedding is
-    applied per-patch, and the spatial merge happens later via the Conv2d
-    downsample + merger.
-    """
-    device = grid_thw.device
-    position_ids: list[torch.Tensor] = []
-    for t, h, w in grid_thw.tolist():
-        t, h, w = int(t), int(h), int(w)
-        hpos_ids = torch.arange(h, device=device).unsqueeze(1).expand(-1, w)
-        hpos_ids = (
-            hpos_ids.reshape(
-                h // spatial_merge_size,
-                spatial_merge_size,
-                w // spatial_merge_size,
-                spatial_merge_size,
-            )
-            .transpose(1, 2)
-            .flatten()
-        )
-
-        wpos_ids = torch.arange(w, device=device).unsqueeze(0).expand(h, -1)
-        wpos_ids = (
-            wpos_ids.reshape(
-                h // spatial_merge_size,
-                spatial_merge_size,
-                w // spatial_merge_size,
-                spatial_merge_size,
-            )
-            .transpose(1, 2)
-            .flatten()
-        )
-        position_ids.append(torch.stack([hpos_ids, wpos_ids], dim=-1).repeat(t, 1))
-    return torch.cat(position_ids, dim=0)
-
 
 # ---------------------------------------------------------------------------
 # Vision config
@@ -135,17 +80,14 @@ class Glm5NextVisionConfig:
     hidden_size: int = 1024
     hidden_act: str = "silu"
     attention_bias: bool = True
-    attention_dropout: float = 0.0
     num_heads: int = 16
     in_channels: int = 3
-    image_size: int = 336
     patch_size: int = 14
     rms_norm_eps: float = 1e-5
     spatial_merge_size: int = 2
     temporal_patch_size: int = 2
     out_hidden_size: int = 1536
     intermediate_size: int = 4096
-    initializer_range: float = 0.02
     # GLM-5.3-Flash override: merger context dim. None = fall back to
     # out_hidden_size * in_channels (base GlmOcr / GLM-OCR behavior).
     projection_intermediate_size: Optional[int] = None
@@ -157,11 +99,12 @@ class Glm5NextVisionConfig:
     tp_rank: int = 0
 
     @classmethod
-    def from_dict(cls, d: dict) -> Glm5NextVisionConfig:
-        def pick(*keys, default=None):
+    def from_dict(cls, d: dict[str, Any], parallel_config: dict[str, Any]) -> Glm5NextVisionConfig:
+        def pick(*keys: str, default: Any = None) -> Any:
             for k in keys:
-                if k in d and d[k] is not None and d[k] != -1 and d[k] != "":
-                    return d[k]
+                value = d.get(k)
+                if value not in (None, -1, ""):
+                    return value
             return default
 
         # The C++ ModelArgs default (``PROPERTY(float, swiglu_limit) = 0.0f``,
@@ -185,17 +128,14 @@ class Glm5NextVisionConfig:
             # bias (qkv/proj/mlp) even though the checkpoint ships them —
             # shape checks can't catch a missing bias.
             attention_bias=bool(pick("mm_attention_bias", default=True)),
-            attention_dropout=float(pick("mm_dropout", "attention_dropout", default=0.0)),
             num_heads=int(pick("mm_num_attention_heads", "num_heads", default=16)),
             in_channels=int(pick("mm_num_channels", "in_channels", "in_chans", default=3)),
-            image_size=int(pick("mm_image_size", "image_size", default=336)),
             patch_size=int(pick("mm_patch_size", "patch_size", default=14)),
             rms_norm_eps=float(pick("mm_layer_norm_eps", "rms_norm_eps", default=1e-5)),
             spatial_merge_size=int(pick("mm_spatial_merge_size", "spatial_merge_size", default=2)),
             temporal_patch_size=int(pick("mm_temporal_patch_size", "temporal_patch_size", default=2)),
             out_hidden_size=int(pick("mm_projection_dim", "out_hidden_size", default=1536)),
             intermediate_size=int(pick("mm_intermediate_size", "intermediate_size", default=4096)),
-            initializer_range=float(pick("mm_initializer_range", "initializer_range", default=0.02)),
             projection_intermediate_size=pick(
                 "projection_intermediate_size",
                 "context_size",
@@ -208,19 +148,9 @@ class Glm5NextVisionConfig:
                 default=10240,
             ),
             swiglu_limit=swiglu_limit,
-            tp_size=int(pick("tp_size", default=1)),
-            tp_rank=int(pick("tp_rank", default=0)),
+            tp_size=int(parallel_config.get("tp_size", 1)),
+            tp_rank=int(parallel_config.get("tp_rank", 0)),
         )
-
-    def merger_context_dim(self) -> int:
-        """Resolve the merger context_dim.
-
-        - GLM-5.3-Flash (SGLang override): ``projection_intermediate_size``.
-        - GLM-OCR (base): ``out_hidden_size * in_channels``.
-        """
-        if self.projection_intermediate_size is not None:
-            return int(self.projection_intermediate_size)
-        return self.out_hidden_size * self.in_channels
 
 
 # ---------------------------------------------------------------------------
@@ -249,29 +179,13 @@ class VisionPatchEmbed(nn.Module):
 
     def __init__(self, cfg: Glm5NextVisionConfig) -> None:
         super().__init__()
-        self.patch_size = cfg.patch_size
-        self.temporal_patch_size = cfg.temporal_patch_size
-        self.in_channels = cfg.in_channels
-        self.embed_dim = cfg.hidden_size
-        kernel_size = [self.temporal_patch_size, self.patch_size, self.patch_size]
-        self.proj = nn.Conv3d(
-            self.in_channels,
-            self.embed_dim,
-            kernel_size=kernel_size,
-            stride=kernel_size,
-        )
+        kernel_size = (cfg.temporal_patch_size, cfg.patch_size, cfg.patch_size)
+        self.proj = nn.Conv3d(cfg.in_channels, cfg.hidden_size, kernel_size=kernel_size, stride=kernel_size)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        target_dtype = self.proj.weight.dtype
-        hidden_states = hidden_states.view(
-            -1,
-            self.in_channels,
-            self.temporal_patch_size,
-            self.patch_size,
-            self.patch_size,
-        )
-        hidden_states = self.proj(hidden_states.to(dtype=target_dtype)).view(-1, self.embed_dim)
-        return hidden_states
+        hidden_states = hidden_states.to(dtype=self.proj.weight.dtype)
+        patches = hidden_states.view(-1, self.proj.in_channels, *self.proj.kernel_size)
+        return cast("torch.Tensor", self.proj(patches)).view(-1, self.proj.out_channels)
 
 
 class VisionRotaryEmbedding(nn.Module):
@@ -279,8 +193,6 @@ class VisionRotaryEmbedding(nn.Module):
 
     def __init__(self, dim: int, theta: float = 10000.0) -> None:
         super().__init__()
-        self.dim = dim
-        self.theta = theta
         inv_freq = 1.0 / (theta ** (torch.arange(0, dim, 2, dtype=torch.float) / dim))
         self.register_buffer("inv_freq", inv_freq, persistent=False)
 
@@ -333,21 +245,14 @@ class VisionAttention(nn.Module):
 
     def __init__(self, cfg: Glm5NextVisionConfig) -> None:
         super().__init__()
-        self.dim = cfg.hidden_size
-        self.num_heads = cfg.num_heads
-        self.head_dim = self.dim // self.num_heads
-        assert self.num_heads % cfg.tp_size == 0, (
-            f"vision num_heads {self.num_heads} not divisible by tp_size {cfg.tp_size}"
+        self.head_dim = cfg.hidden_size // cfg.num_heads
+        assert cfg.num_heads % cfg.tp_size == 0, (
+            f"vision num_heads {cfg.num_heads} not divisible by tp_size {cfg.tp_size}"
         )
-        # Local (per-rank) head count: each rank computes its head-subset's
-        # q/k/v and attends only those heads. The qkv ColumnParallelLinear owns
-        # 3*num_heads_local*head_dim output channels (q/k/v each contribute
-        # num_heads_local heads). At tp==1 this equals num_heads (no-op).
-        self.num_heads_local = self.num_heads // cfg.tp_size
-        self.tp_size = cfg.tp_size
+        self.num_heads_local = cfg.num_heads // cfg.tp_size
         qkv_out_local = 3 * self.num_heads_local * self.head_dim
         self.qkv = ColumnParallelLinear(
-            self.dim,
+            cfg.hidden_size,
             qkv_out_local,
             cfg.tp_size,
             gather_output=False,
@@ -355,19 +260,17 @@ class VisionAttention(nn.Module):
         )
         self.proj = RowParallelLinear(
             self.num_heads_local * self.head_dim,
-            self.dim,
+            cfg.hidden_size,
             cfg.tp_size,
             bias=cfg.attention_bias,
         )
-        self.scaling = self.head_dim**-0.5
-        self.attention_dropout = 0.0
         self.q_norm = VisionRMSNorm(self.head_dim, eps=cfg.rms_norm_eps)
         self.k_norm = VisionRMSNorm(self.head_dim, eps=cfg.rms_norm_eps)
 
     def forward(
         self,
         hidden_states: torch.Tensor,
-        cu_seqlens: torch.Tensor,
+        split_sizes: list[int],
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
     ) -> torch.Tensor:
         seq_length = hidden_states.shape[0]
@@ -390,23 +293,13 @@ class VisionAttention(nn.Module):
         key_states = key_states.transpose(0, 1).unsqueeze(0)
         value_states = value_states.transpose(0, 1).unsqueeze(0)
 
-        lengths = cu_seqlens[1:] - cu_seqlens[:-1]
-        split_sizes = lengths.tolist()
         q_chunks = torch.split(query_states, split_sizes, dim=2)
         k_chunks = torch.split(key_states, split_sizes, dim=2)
         v_chunks = torch.split(value_states, split_sizes, dim=2)
 
-        attn_outputs = []
+        attn_outputs: list[torch.Tensor] = []
         for q, k, v in zip(q_chunks, k_chunks, v_chunks):
-            attn_out = F.scaled_dot_product_attention(
-                q,
-                k,
-                v,
-                attn_mask=None,
-                dropout_p=0.0 if not self.training else self.attention_dropout,
-                is_causal=False,
-            )
-            attn_outputs.append(attn_out.transpose(1, 2))
+            attn_outputs.append(F.scaled_dot_product_attention(q, k, v).transpose(1, 2))
         attn_output = torch.cat(attn_outputs, dim=1)
 
         attn_output = attn_output.reshape(seq_length, -1).contiguous()
@@ -482,12 +375,12 @@ class VisionBlock(nn.Module):
     def forward(
         self,
         hidden_states: torch.Tensor,
-        cu_seqlens: torch.Tensor,
+        split_sizes: list[int],
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
     ) -> torch.Tensor:
         hidden_states = hidden_states + self.attn(
             self.norm1(hidden_states),
-            cu_seqlens=cu_seqlens,
+            split_sizes=split_sizes,
             position_embeddings=position_embeddings,
         )
         hidden_states = hidden_states + self.mlp(self.norm2(hidden_states))
@@ -551,65 +444,26 @@ class VisionPatchMerger(nn.Module):
 
 
 # ---------------------------------------------------------------------------
-# Output container
-# ---------------------------------------------------------------------------
-
-
-@dataclass
-class VisionModelOutput:
-    """Mirror of HF ``BaseModelOutputWithPooling`` (used fields only).
-
-    - ``last_hidden_state``: post-downsample hidden states ``(total_tokens, out_hidden_size)``.
-    - ``pooler_output``: post-merger tokens ``(total_tokens, out_hidden_size)``.
-    """
-
-    last_hidden_state: torch.Tensor
-    pooler_output: torch.Tensor
-
-
-# ---------------------------------------------------------------------------
 # Full vision model
 # ---------------------------------------------------------------------------
 
 
 class Glm5NextVisionModel(nn.Module):
-    """GLM-5.3-Flash-VL vision tower (GlmOcr-based), checkpoint-compatible with HF.
+    """GLM-5.3-Flash-VL vision tower (GlmOcr-based), checkpoint-compatible with HF."""
 
-    Forward contract matches the GLM-5.3-Flash-VL ``self.visual`` usage:
-    ``self.visual(pixel_values, grid_thw=image_grid_thw)`` returns an object with
-    ``.pooler_output`` and ``.last_hidden_state``.
-
-    The merger uses ``projection_intermediate_size`` as context_dim (SGLang
-    adaptation), overriding the base GlmOcr default of
-    ``out_hidden_size * in_channels``.
-    """
-
-    def __init__(
-        self,
-        cfg: Glm5NextVisionConfig,
-        dtype: torch.dtype,
-        device: torch.device,
-    ) -> None:
+    def __init__(self, cfg: Glm5NextVisionConfig) -> None:
         super().__init__()
         self.cfg = cfg
-        self.dtype = dtype
-        self.device = device
-
-        self.spatial_merge_size = cfg.spatial_merge_size
-        self.patch_size = cfg.patch_size
         self.patch_embed = VisionPatchEmbed(cfg)
 
         head_dim = cfg.hidden_size // cfg.num_heads
         self.rotary_pos_emb = VisionRotaryEmbedding(head_dim // 2)
 
         self.blocks = nn.ModuleList([VisionBlock(cfg) for _ in range(cfg.depth)])
-        # GLM-5.3-Flash merger: context_dim from projection_intermediate_size if
-        # set, else fall back to GlmOcr base (out_hidden_size * in_channels).
-        # bias=False matches the SGLang adaptation. Pass tp_size so the
-        # gate/up/down projections shard per the vLLM Qwen2VisionPatchMerger map.
+        projection_size = cfg.projection_intermediate_size
         self.merger = VisionPatchMerger(
             dim=cfg.out_hidden_size,
-            context_dim=cfg.merger_context_dim(),
+            context_dim=int(projection_size) if projection_size is not None else cfg.out_hidden_size * cfg.in_channels,
             hidden_act=cfg.hidden_act,
             bias=False,
             tp_size=cfg.tp_size,
@@ -623,15 +477,13 @@ class Glm5NextVisionModel(nn.Module):
         )
         self.post_layernorm = VisionRMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
 
-        self.to(dtype=dtype, device=device)
-
     # -- forward -----------------------------------------------------------
 
     def forward(
         self,
         hidden_states: torch.Tensor,
         grid_thw: torch.Tensor,
-    ) -> VisionModelOutput:
+    ) -> torch.Tensor:
         """Run the vision tower.
 
         Args:
@@ -640,49 +492,45 @@ class Glm5NextVisionModel(nn.Module):
                 patch_size * patch_size)``.
             grid_thw: ``(num_images, 3)`` T/H/W per image.
         """
-        position_ids = get_vision_position_ids(grid_thw, self.spatial_merge_size)
-        cu_seqlens = get_vision_cu_seqlens(grid_thw)
+        position_ids: list[torch.Tensor] = []
+        split_sizes: list[int] = []
+        merge = self.cfg.spatial_merge_size
+        for frames, height, width in vision_grid_dimensions(grid_thw):
+            ids = vision_spatial_position_ids(height, width, merge, grid_thw.device)
+            position_ids.append(ids if frames == 1 else ids.repeat(frames, 1))
+            split_sizes.extend([height * width] * frames)
 
         hidden_states = self.patch_embed(hidden_states)
-        rotary_emb = self.rotary_pos_emb(position_ids)
+        rotary_emb = self.rotary_pos_emb(torch.cat(position_ids, dim=0))
         emb = torch.cat((rotary_emb, rotary_emb), dim=-1)
         position_embeddings = (emb.cos(), emb.sin())
 
         for blk in self.blocks:
             hidden_states = blk(
                 hidden_states,
-                cu_seqlens=cu_seqlens,
+                split_sizes=split_sizes,
                 position_embeddings=position_embeddings,
             )
 
         hidden_states = self.post_layernorm(hidden_states)
 
         # Spatial merge via Conv2d downsample.
-        hidden_states = hidden_states.view(
-            -1, self.spatial_merge_size, self.spatial_merge_size, hidden_states.shape[-1]
-        )
+        hidden_states = hidden_states.view(-1, merge, merge, hidden_states.shape[-1])
         hidden_states = hidden_states.permute(0, 3, 1, 2)
         hidden_states = self.downsample(hidden_states).view(-1, self.cfg.out_hidden_size)
 
-        merged_hidden_states = self.merger(hidden_states)
-
-        return VisionModelOutput(
-            last_hidden_state=hidden_states,
-            pooler_output=merged_hidden_states,
-        )
-
-    # -- image preprocessing (via xllm pybind / HF AutoImageProcessor) -----
+        return cast("torch.Tensor", self.merger(hidden_states))
 
     # -- weight loading ----------------------------------------------------
 
-    def load_weights(self, state_dicts: list, prefix: str = "model.visual.") -> None:
+    def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
         """Load vision weights through the shared checkpoint loader."""
         loader = ModelWeightLoader(
             self,
             state_dicts,
             self.cfg.tp_size,
             self.cfg.tp_rank,
-            src_prefixes=(prefix,),
+            src_prefixes=("model.visual.",),
         )
 
         for name in (
@@ -753,81 +601,32 @@ class Glm5NextVLModel(Glm5NextForCausalLM):
     before the runner executes the decoder.
     """
 
-    def __init__(self, config: dict) -> None:
-        # PyCausalLM hands us a FLAT ModelArgs dict (built by build_config_dict
-        # via visit_properties): text fields are top-level (hidden_size,
-        # n_layers, n_heads, tie_word_embeddings, tp_size, ...), vision fields
-        # are "mm_"-prefixed. Both Glm5NextTextConfig.from_dict and
-        # Glm5NextVisionConfig.from_dict read this flat layout directly.
+    def __init__(self, config: dict[str, Any], parallel_config: dict[str, Any], device: torch.device) -> None:
         # Fall back to nested vision_config/text_config for standalone tests.
         vision_cfg_dict = config.get("vision_config", config)
         text_cfg_dict = config.get("text_config", config)
 
-        vcfg = Glm5NextVisionConfig.from_dict(vision_cfg_dict)
-        vcfg.tp_size = int(config.get("tp_size", 1))
-        vcfg.tp_rank = int(config.get("tp_rank", 0))
+        vcfg = Glm5NextVisionConfig.from_dict(vision_cfg_dict, parallel_config)
 
-        text_config = {
-            **text_cfg_dict,
-            "tp_size": vcfg.tp_size,
-            "tp_rank": vcfg.tp_rank,
-            "dtype": (
-                config.get("dtype")
-                or config.get("torch_dtype")
-                or text_cfg_dict.get("dtype")
-                or text_cfg_dict.get("torch_dtype")
-            ),
-            "torch_dtype": None,
-            "device": config.get("device", "cuda"),
-        }
-        for key in (
-            "dp_size",
-            "dp_rank",
-            "ep_size",
-            "ep_rank",
-            "moe_tp_size",
-            "moe_tp_rank",
-            "expert_parallel_degree",
-            "enable_mega_moe",
-            "enable_fused_mc2",
-        ):
-            if key in config:
-                text_config[key] = config[key]
-        super().__init__(text_config, build_model=False)
+        text_config = config
+        if text_cfg_dict is not config:
+            text_config = {
+                **text_cfg_dict,
+                **{key: config[key] for key in ("enable_mega_moe", "enable_fused_mc2") if key in config},
+                "dtype": (
+                    config.get("dtype")
+                    or config.get("torch_dtype")
+                    or text_cfg_dict.get("dtype")
+                    or text_cfg_dict.get("torch_dtype")
+                ),
+            }
+        super().__init__(text_config, parallel_config, device)
         tcfg = self.cfg
-        dtype = self.dtype
-        device = self.device
+        dtype = tcfg.dtype
 
         # Token IDs (flat or nested)
         self.image_token_id = int(config.get("image_token_id", text_cfg_dict.get("image_token_id", 154854)))
-        self.vision_start_token_id = int(config.get("image_start_token_id", 154830))
-        self.vision_end_token_id = int(config.get("image_end_token_id", 154831))
-        # Video uses its own placeholder + boundary tokens (distinct from
-        # image): video_token_id is the per-frame feature placeholder that
-        # get_input_embeddings scatters video embeddings into.
-        self.video_token_id = int(config.get("video_token_id", text_cfg_dict.get("video_token_id", 154855)))
-        self.video_start_token_id = int(config.get("video_start_token_id", 154832))
-        self.video_end_token_id = int(config.get("video_end_token_id", 154833))
-
-        # --- Vision tower ---
-        self.vision_cfg = vcfg
-        self.vision_model = Glm5NextVisionModel(vcfg, dtype=dtype, device=device)
-
-        # --- Language model ---
-        self.text_cfg = tcfg
-        # Register under ``self.model`` FIRST (the primary name). The weight
-        # loader builds its param table from ``named_parameters()``, and PyTorch
-        # de-duplicates a module bound to two attribute names — the prefix of
-        # the FIRST binding is the one kept. Glm5NextForCausalLM.load_weights
-        # (delegated below) looks up params as ``model.<...>``, so ``self.model``
-        # must be registered before the ``self.language_model`` alias.
-        self.model = Glm5NextModel(tcfg, dtype=dtype, device=device)
-        self.language_model = self.model
-
-        # Cast the whole graph (vision + LM + lm_head) to the target dtype/device
-        # — mirrors Glm5NextForCausalLM.__init__ so KDA conv1d / indexer params
-        # (which default to float32 inside Glm5NextModel) are bf16 like the rest.
-        self.to(device=device, dtype=dtype)
+        self.vision_model = Glm5NextVisionModel(vcfg).to(device=device, dtype=dtype)
 
         # Rotation-quantized checkpoints (QuaRot-style) fold a hidden-space
         # orthogonal transform T into every LLM weight (embed/lm_head/linear
@@ -869,22 +668,7 @@ class Glm5NextVLModel(Glm5NextForCausalLM):
             ``image_embeds`` of shape ``(total_image_tokens, out_hidden_size)``
             where ``total_image_tokens = sum(grid_thw.prod(-1) // merge**2)``.
         """
-        pixel_values = pixel_values.type(self.vision_model.dtype)
-        out = self.vision_model(pixel_values, grid_thw)
-        return out.pooler_output
-
-    def get_placeholder_mask(
-        self,
-        input_ids: torch.Tensor,
-        image_token_id: int,
-    ) -> torch.Tensor:
-        """Build a boolean mask locating image-token positions.
-
-        Returns ``(seq_len,)`` bool tensor: ``True`` where ``input_ids ==
-        image_token_id``. The caller expands it to ``(seq_len, hidden_size)``
-        for ``masked_scatter``.
-        """
-        return input_ids == image_token_id
+        return cast("torch.Tensor", self.vision_model(pixel_values, grid_thw))
 
     def get_input_embeddings(
         self,
@@ -907,17 +691,15 @@ class Glm5NextVLModel(Glm5NextForCausalLM):
         """
         # The runner owns packed token rows; the decoder adds its batch axis.
         input_ids = input_ids.reshape(-1)
-        inputs_embeds = self.language_model.embed_tokens(input_ids)
+        model = cast("Glm5NextModel", self.model)
+        inputs_embeds = cast("torch.Tensor", model.embed_tokens(input_ids))
 
-        embeds_list: list[torch.Tensor] = []
-        if image_embeds is not None:
-            embeds_list.append(image_embeds)
+        combined = image_embeds
         if video_embeds is not None:
-            embeds_list.append(video_embeds)
+            combined = video_embeds if combined is None else torch.cat((combined, video_embeds), dim=0)
 
-        if embeds_list:
-            combined = torch.cat(embeds_list, dim=0)
-            mask = self.get_placeholder_mask(input_ids, self.image_token_id)
+        if combined is not None:
+            mask = input_ids == self.image_token_id
             n_mm_tokens = mask.sum().item()
             expected = combined.shape[0]
             if n_mm_tokens != expected:
@@ -930,8 +712,7 @@ class Glm5NextVLModel(Glm5NextForCausalLM):
                 # Map the (unrotated) ViT output into the rotation-quantized
                 # LLM's hidden basis — see __init__ for the full rationale.
                 combined = combined @ self.hidden_rotation
-            mask = mask.unsqueeze(-1).expand_as(inputs_embeds)
-            inputs_embeds = inputs_embeds.masked_scatter(mask, combined.to(inputs_embeds.dtype))
+            inputs_embeds = inputs_embeds.masked_scatter(mask.unsqueeze(-1), combined.to(inputs_embeds.dtype))
 
         return MultimodalEmbeddings(inputs_embeds)
 
@@ -939,28 +720,14 @@ class Glm5NextVLModel(Glm5NextForCausalLM):
     # Weight loading
     # ------------------------------------------------------------------
 
-    def load_weights(
-        self,
-        state_dicts: list,
-        tp_rank: int,
-        tp_size: int,
-    ) -> None:
+    def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
         """Load ViT + LLM + lm_head weights from checkpoint.
 
         Checkpoint key layout (GLM-5.3-Flash-VL):
           - ``model.visual.*``      → vision_model
-          - ``model.language_model.*`` → language_model (Side A aliases
+          - ``model.language_model.*`` → model (aliases
             ``model.`` ↔ ``model.language_model.`` so both prefixes load)
           - ``lm_head.*``           → lm_head (or tied to embed_tokens)
         """
-        # 1. Vision tower — TP-sharded per rank (reads self.cfg.tp_size /
-        #    tp_rank set in __init__ from the flat ModelArgs). Conv + norms +
-        #    merger.proj stay replicated; qkv/proj/gate/up/down shard per the
-        #    vLLM Qwen2-VL ViT map (see Glm5NextVisionModel.load_weights).
-        self.vision_model.load_weights(state_dicts, prefix="model.visual.")
-
-        # 2. LLM + lm_head: delegate to the full Glm5NextForCausalLM loader
-        #    (handles MoE expert stacking, absorbed-MLA W_UK/W_UV split, mHC,
-        #    TP sharding, and the model.↔model.language_model. checkpoint alias).
-        self.cfg = self.text_cfg
-        Glm5NextForCausalLM.load_weights(self, state_dicts, tp_rank, tp_size)
+        self.vision_model.load_weights(state_dicts)
+        super().load_weights(state_dicts)

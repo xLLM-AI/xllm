@@ -146,7 +146,7 @@ torch::Tensor DeepseekV4IndexerImpl::preprocess_q(
     const torch::Tensor& compressed_sin_table,
     const torch::Tensor& compressed_cos_table) {
   const DSAMetadata& dsa = *attn_metadata.dsa_metadata;
-  if (!attn_metadata.is_prefill && !attn_metadata.is_chunked_prefill) {
+  if (!attn_metadata.is_prefill() && !attn_metadata.is_chunked_prefill()) {
     torch::Tensor output =
         torch::empty({qr.size(0), n_heads_, head_dim_}, qr.options());
     torch::Tensor weight =
@@ -226,7 +226,7 @@ std::tuple<torch::Tensor, torch::Tensor> DeepseekV4IndexerImpl::select_topk(
   std::optional<torch::Tensor> k_cache_block_table = std::nullopt;
   bool select_prefill = is_prefill;
   if (is_prefill) {
-    if (attn_metadata.is_chunked_prefill) {
+    if (attn_metadata.is_chunked_prefill()) {
       k_source = gather_c4_cache(index_cache,
                                  cache_refs.index_block_table,
                                  dsa.index_c4_seq_lens,

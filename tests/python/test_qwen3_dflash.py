@@ -19,11 +19,11 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from tests.python.model_config_test_utils import split_parallel_config
 from xllm.python import distributed, kernels
 from xllm.python.attention.backend import LayerCache
 from xllm.python.layers import HiddenParallelEmbedding
 from xllm.python.models import qwen3_dflash
-from xllm.python.models.qwen3 import Qwen3Model
 from xllm.python.models.qwen3_dflash import (
     DFlashContextProjection,
     DFlashQwen3Config,
@@ -50,14 +50,13 @@ def _config_dict(**overrides) -> dict:
         "dp_size": 1,
         "dp_rank": 0,
         "dtype": "float32",
-        "device": "cpu",
     }
     values.update(overrides)
     return values
 
 
 def _config(**overrides) -> DFlashQwen3Config:
-    config = DFlashQwen3Config.from_dict(_config_dict(**overrides))
+    config = DFlashQwen3Config.from_dict(*split_parallel_config(_config_dict(**overrides)))
     config.validate()
     return config
 
@@ -85,15 +84,23 @@ def test_top_level_and_nested_rope_config_formats_are_supported() -> None:
     assert nested_rope.rope_theta == 1e7
 
 
+def test_windowed_dflash_preserves_non_causal_block_visibility() -> None:
+    config = _config(sliding_window=2048)
+    model = DFlashQwen3Model(config, torch.device("cpu"))
+    attention = model.layers[0].self_attn.attn
+    assert (attention.sliding_window, attention.causal) == (2048, False)
+
+
 @pytest.mark.parametrize(
     ("overrides", "message"),
     [
         ({"dp_size": 2, "world_size": 1}, "world_size must equal"),
         ({"dp_size": 2, "dp_rank": 2, "world_size": 2}, "dp_rank must be"),
         ({"tp_rank": 1}, "tp_rank must be"),
+        ({"layers_to_capture": [0]}, "does not support layers_to_capture"),
     ],
 )
-def test_config_rejects_invalid_parallel_settings(
+def test_config_rejects_invalid_draft_settings(
     overrides: dict,
     message: str,
 ) -> None:
@@ -104,19 +111,6 @@ def test_config_rejects_invalid_parallel_settings(
 def test_config_rejects_reduced_draft_vocabulary() -> None:
     with pytest.raises(ValueError, match="reduced-vocabulary"):
         _config(draft_vocab_size=4)
-
-
-def test_config_rejects_aux_hidden_capture() -> None:
-    with pytest.raises(ValueError, match="does not support layers_to_capture"):
-        _config(layers_to_capture=[0])
-
-
-def test_draft_attention_is_non_causal() -> None:
-    model = DFlashQwen3Model(_config(), torch.float32, torch.device("cpu"))
-
-    assert isinstance(model, Qwen3Model)
-    assert model.embed_tokens is None
-    assert not model.layers[0].self_attn.attn.causal
 
 
 def test_context_projection_uses_tensor_parallel_output_shard(
@@ -154,7 +148,7 @@ def test_context_projection_uses_tensor_parallel_output_shard(
 
 def test_context_projection_writes_each_layer_cache(monkeypatch: pytest.MonkeyPatch) -> None:
     config = _config(hidden_size=2, head_dim=2, num_hidden_layers=2)
-    model = DFlashQwen3Model(config, torch.float32, torch.device("cpu"))
+    model = DFlashQwen3Model(config, torch.device("cpu"))
     key_weights = torch.tensor([[[1.0, 0.0], [0.0, 2.0]], [[0.0, 1.0], [3.0, 0.0]]])
     with torch.no_grad():
         model.fc.load_weight(torch.eye(2), tp_rank=0)
@@ -214,7 +208,7 @@ def test_checkpoint_weight_names_load_into_fused_modules(
         lambda weight: (weight, False),
         raising=False,
     )
-    model = DFlashQwen3ForCausalLM(_config_dict())
+    model = DFlashQwen3ForCausalLM(*split_parallel_config(_config_dict()), torch.device("cpu"))
     tensors = {
         "fc.weight": torch.ones(4, 8),
         "hidden_norm.weight": torch.ones(4),
@@ -232,7 +226,7 @@ def test_checkpoint_weight_names_load_into_fused_modules(
         "norm.weight": torch.ones(4),
     }
 
-    model.load_weights([_StateDict(tensors)], tp_rank=0, tp_size=1)
+    model.load_weights([_StateDict(tensors)])
 
     qkv_weight = model.model.layers[0].self_attn.qkv_proj.weight
     torch.testing.assert_close(
@@ -254,11 +248,12 @@ def test_checkpoint_weight_names_load_into_fused_modules(
 
 
 def test_quarot_draft_shares_target_vocab_in_the_draft_basis() -> None:
-    target = DFlashQwen3ForCausalLM(_config_dict(dtype="float64"))
-    draft = DFlashQwen3ForCausalLM(_config_dict())
-    embedding = HiddenParallelEmbedding(8, 4, 1, dtype=target.dtype, device=target.device)
+    target = DFlashQwen3ForCausalLM(*split_parallel_config(_config_dict(dtype="float64")), torch.device("cpu"))
+    draft = DFlashQwen3ForCausalLM(*split_parallel_config(_config_dict()), torch.device("cpu"))
+    target_weight = target.model.fc.weight
+    embedding = HiddenParallelEmbedding(8, 4, 1, dtype=target_weight.dtype, device=target_weight.device)
     torch.nn.init.uniform_(embedding.weight)
-    head = torch.nn.Linear(4, 8, bias=False, dtype=target.dtype)
+    head = torch.nn.Linear(4, 8, bias=False, dtype=target_weight.dtype)
     target.model.embed_tokens = embedding
     target.lm_head = head
     rotation = torch.eye(4).roll(1, dims=1)
@@ -275,6 +270,6 @@ def test_quarot_draft_shares_target_vocab_in_the_draft_basis() -> None:
 
     assert draft.model.embed_tokens is embedding
     assert draft.lm_head is head
-    hidden = torch.rand(2, 4, dtype=draft.dtype)
-    expected_logits = head((hidden @ rotation).to(target.dtype))
-    torch.testing.assert_close(draft.compute_logits(hidden, None), expected_logits.to(draft.dtype))
+    hidden = torch.rand(2, 4, dtype=draft.model.fc.weight.dtype)
+    expected_logits = head((hidden @ rotation).to(target_weight.dtype))
+    torch.testing.assert_close(draft.compute_logits(hidden, None), expected_logits.to(hidden.dtype))

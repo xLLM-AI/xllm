@@ -189,11 +189,13 @@ AttentionMetadata make_metadata(const Pages& pages,
       torch::full({pages.batch()}, pages.history() + pages.query(), ints);
   metadata.block_table = pages.table().to(device);
   metadata.slot_mapping = pages.new_slots().to(device);
-  metadata.max_query_len = pages.query();
+  metadata.set_query_lengths(
+      std::vector<int32_t>(pages.batch(), pages.query()));
   metadata.max_seq_len = pages.history() + pages.query();
   metadata.total_kv_len = pages.batch() * metadata.max_seq_len;
-  metadata.is_prefill = true;
-  metadata.is_chunked_prefill = pages.history() > 0;
+  metadata.batch_forward_type = pages.history() > 0
+                                    ? BatchForwardType::CHUNKED_PREFILL
+                                    : BatchForwardType::PREFILL;
   metadata.compute_dtype = "bfloat16";
   return metadata;
 }
@@ -715,14 +717,9 @@ void run_case(int32_t rank,
   auto indexer = make_indexer(parallel, options);
   auto metadata = make_metadata(pages, device);
   auto context = v32_cp::build_deepseek_v32_cp_context(
-      kCp,
       metadata,
-      history > 0 ? BatchForwardType::CHUNKED_PREFILL
-                  : BatchForwardType::PREFILL,
       torch::arange(kTokens, options.dtype(torch::kInt32)),
-      parallel.cp_group_,
-      shard,
-      kCp,
+      *parallel.cp_group_,
       layout);
   CHECK(context.has_value());
   auto x = torch::randn({kTokens, kHidden}, torch::kFloat32)
@@ -769,11 +766,8 @@ void run_case(int32_t rank,
   selector.kv_cu_seq_lens = causal.q_cu_seq_lens;
   selector.kv_seq_lens = causal.local_context_lens;
   selector.block_table = causal.block_table;
-  selector.max_query_len = 1;
   selector.max_seq_len = kTopk;
   selector.total_kv_len = 0;
-  selector.is_prefill = false;
-  selector.is_chunked_prefill = false;
   std::vector<int32_t> expected_counts;
   expected_counts.reserve(kTokens);
   for (int32_t row = 0; row < kTokens; ++row) {
@@ -944,16 +938,14 @@ void run_edges(int32_t rank,
   const auto ints = options.dtype(torch::kInt32);
   AttentionMetadata prefill{};
   prefill.slot_mapping = torch::full({rows}, /*fill_value=*/-1, ints);
-  prefill.is_prefill = true;
+  prefill.batch_forward_type = BatchForwardType::PREFILL;
   AttentionMetadata selector{};
   selector.q_cu_seq_lens = torch::arange(rows + 1, ints);
   selector.kv_cu_seq_lens = selector.q_cu_seq_lens;
   selector.kv_seq_lens = torch::tensor(counts, torch::kInt32).to(device);
   selector.block_table =
       table.to(device).unsqueeze(/*dim=*/0).repeat({rows, 1});
-  selector.max_query_len = 1;
   selector.max_seq_len = kTopk;
-  selector.is_prefill = false;
   auto actual =
       indexer->forward_dcp_local_prefill_from_cp(pre, cache, prefill, selector);
   CHECK(torch::equal(initial, cache));

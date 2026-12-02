@@ -109,7 +109,8 @@ SpawnWorkerServer::SpawnWorkerServer(
     bool enable_graph_vmm_pool,
     bool enable_prefix_cache,
     bool enable_fia_decode,
-    spawn_worker_protocol::ProfilingOptions profiling_options) {
+    spawn_worker_protocol::ProfilingOptions profiling_options,
+    bool enable_torch_compile) {
   // TODO: pass whole xllm::runtime::Options here from main process.
   xllm::runtime::Options runner_options;
   const std::string backend = get_backend_from_worker_type(worker_type);
@@ -170,6 +171,7 @@ SpawnWorkerServer::SpawnWorkerServer(
       .is_local(is_local)
       .npu_kernel_backend(npu_kernel_backend)
       .enable_graph(enable_graph)
+      .enable_torch_compile(enable_torch_compile)
       .enable_fia_decode(enable_fia_decode)
       .enable_graph_vmm_pool(enable_graph_vmm_pool)
       .enable_graph_double_buffer(enable_graph_double_buffer)

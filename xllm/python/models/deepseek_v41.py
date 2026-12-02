@@ -38,16 +38,16 @@ from xllm.python.model_executor.forward_context import (
     get_forward_context,
     record_layer_event,
 )
-from xllm.python.model_loader import W8A8WeightLoader
+from xllm.python.model_loader import StateDictLike, W8A8WeightLoader
 from xllm.python.model_loader.module_loaders import load_w8a8_dynamic_projection
 from xllm.python.models.base import PyModelBase
+from xllm.python.models.base import pick_config_value as _pick
 from xllm.python.models.deepseek_v4 import (
     DeepseekV4Config,
     DeepseekV4ForCausalLM,
     DeepseekV4MoE,
     DeepseekV4RotaryEmbedding,
     _DeepseekHyperConnection,
-    _pick,
     _require_checkpoint_key,
     _resolve_dsv4_moe_prefix,
 )
@@ -67,8 +67,6 @@ from xllm.python.models.deepseek_v41_engram import (
 )
 
 if TYPE_CHECKING:
-    from xllm_weight_loader import StateDict
-
     from xllm.python.attention.csa2_attention import Csa2LayerContext
 
 
@@ -160,7 +158,7 @@ class CSA2LayerPlan:
         return cls(modes)
 
 
-def _int_list(d: dict, key: str) -> list[int]:
+def _int_list(d: dict[str, Any], key: str) -> list[int]:
     return [int(item) for item in _pick(d, key, default=[])]
 
 
@@ -199,9 +197,10 @@ class DeepseekV41Config(DeepseekV4Config):
     engram_compressed_vocab_size: int = 99092
     engram_pad_token_id: int = -1
     image_token_id: int = -1
+    model_path: str = ""
 
     @property
-    def dense_intermediate_size(self) -> int:
+    def intermediate_size(self) -> int:
         if self.dense_ffn_intermediate_size > 0:
             return self.dense_ffn_intermediate_size
         if self.moe_intermediate_size > 0:
@@ -209,10 +208,11 @@ class DeepseekV41Config(DeepseekV4Config):
         return max(self.hidden_size * 4, 0)
 
     @classmethod
-    def from_dict(cls, d: dict) -> DeepseekV41Config:
-        cfg = super().from_dict(d)
+    def from_dict(cls, d: dict[str, Any], parallel_config: dict[str, Any]) -> DeepseekV41Config:
+        cfg = super().from_dict(d, parallel_config)
         return replace(
             cfg,
+            model_path=str(d.get("model_path") or ""),
             dense_ffn_intermediate_size=int(_pick(d, "intermediate_size", default=cfg.dense_ffn_intermediate_size)),
             # Re-parse: V4's from_dict normalized "ratio <= 1 -> 1".
             compress_ratios=_parse_v41_compress_ratios(list(d.get("compress_ratios") or []), cfg.n_layers),
@@ -243,8 +243,7 @@ V41_QUANT_ASCEND = "ascend"
 V41_QUANT_NONE = "none"
 
 
-def _detect_v41_quant_mode(config: dict) -> str:
-    model_path = config.get("model_path")
+def _detect_v41_quant_mode(model_path: str) -> str:
     if not model_path:
         logger.warning("DeepSeek-V4.1 quant mode detection: model_path missing; defaulting to bf16 (V41_QUANT_NONE)")
         return V41_QUANT_NONE
@@ -355,11 +354,11 @@ class DeepseekV41Indexer(nn.Module):
     def __init__(
         self,
         cfg: DeepseekV41Config,
-        dtype: torch.dtype,
         device: torch.device,
         quant_mode: str,
         owns_k: bool,
     ) -> None:
+        dtype = cfg.dtype
         super().__init__()
         self.owns_k = owns_k
         self.n_heads = cfg.index_n_heads
@@ -386,11 +385,11 @@ class DeepseekV41Attention(Attention):
         self,
         cfg: DeepseekV41Config,
         layer_id: int,
-        dtype: torch.dtype,
         device: torch.device,
         mode: CSA2LayerMode,
         quant_mode: str = V41_QUANT_NONE,
     ) -> None:
+        dtype = cfg.dtype
         tp = cfg.tp_size
         num_heads = cfg.n_heads // tp
         head_dim = cfg.head_dim
@@ -464,7 +463,7 @@ class DeepseekV41Attention(Attention):
                 self.cmp_wgate = nn.Linear(cfg.hidden_size, head_dim, bias=False, dtype=torch.float32, device=device)
             self.cmp_norm = RMSNorm(head_dim, cfg.rms_norm_eps, dtype, device)
         self.indexer: DeepseekV41Indexer | None = (
-            DeepseekV41Indexer(cfg, dtype, device, quant_mode, owns_k=mode.is_full)
+            DeepseekV41Indexer(cfg, device, quant_mode, owns_k=mode.is_full)
             if mode.is_full or mode.is_reindex
             else None
         )
@@ -540,12 +539,12 @@ class DeepseekV41TorchMLP(nn.Module):
     def __init__(
         self,
         cfg: DeepseekV41Config,
-        dtype: torch.dtype,
         device: torch.device,
     ) -> None:
+        dtype = cfg.dtype
         super().__init__()
         self.swiglu_limit = cfg.swiglu_limit
-        inter = cfg.dense_intermediate_size
+        inter = cfg.intermediate_size
         self.w1 = nn.Linear(cfg.hidden_size, inter, bias=False, dtype=dtype, device=device)
         self.w3 = nn.Linear(cfg.hidden_size, inter, bias=False, dtype=dtype, device=device)
         self.w2 = nn.Linear(inter, cfg.hidden_size, bias=False, dtype=dtype, device=device)
@@ -574,9 +573,9 @@ class DeepseekV41MoE(nn.Module):
     def __init__(
         self,
         cfg: DeepseekV41Config,
-        dtype: torch.dtype,
         device: torch.device,
     ) -> None:
+        dtype = cfg.dtype
         super().__init__()
         self.cfg = cfg
         self.topk = cfg.n_activated_experts
@@ -669,19 +668,18 @@ class DeepseekV41DecoderLayer(nn.Module):
         self,
         cfg: DeepseekV41Config,
         layer_id: int,
-        dtype: torch.dtype,
         device: torch.device,
         mode: CSA2LayerMode,
         quant_mode: str = V41_QUANT_NONE,
         engram_layout: EngramLayout | None = None,
-        engram_storage: str = ENGRAM_STORAGE_FP8,
         engram_gate_unrotate: torch.Tensor | None = None,
     ) -> None:
+        dtype = cfg.dtype
         super().__init__()
         self.mode = mode
         self.hc = DeepseekV41HyperConnection(cfg, device)
         self.input_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype, device)
-        self.self_attn = DeepseekV41Attention(cfg, layer_id, dtype, device, mode, quant_mode)
+        self.self_attn = DeepseekV41Attention(cfg, layer_id, device, mode, quant_mode)
         self.post_attention_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype, device)
         self.engram: Engram | None = None
         if engram_layout is not None and layer_id in engram_layout.layer_ids:
@@ -695,7 +693,7 @@ class DeepseekV41DecoderLayer(nn.Module):
                 cfg.tp_rank,
                 dtype,
                 device,
-                storage=engram_storage,
+                storage=ENGRAM_STORAGE_INT8 if quant_mode == V41_QUANT_ASCEND else ENGRAM_STORAGE_FP8,
                 gate_unrotate=engram_gate_unrotate,
             )
         is_dense = (layer_id < cfg.first_k_dense_replace) or (
@@ -703,19 +701,13 @@ class DeepseekV41DecoderLayer(nn.Module):
         )
         if is_dense:
             if quant_mode == V41_QUANT_ASCEND:
-                self.mlp: nn.Module = DeepseekV3MLP(
-                    cfg,
-                    cfg.dense_intermediate_size,
-                    dtype,
-                    device,
-                    swiglu_limit=cfg.swiglu_limit,
-                )
+                self.mlp: nn.Module = DeepseekV3MLP(cfg, device)
             else:
-                self.mlp = DeepseekV41TorchMLP(cfg, dtype, device)
+                self.mlp = DeepseekV41TorchMLP(cfg, device)
         elif quant_mode == V41_QUANT_ASCEND:
-            self.mlp = DeepseekV4MoE(cfg, layer_id, dtype, device)
+            self.mlp = DeepseekV4MoE(cfg, layer_id, device)
         else:
-            self.mlp = DeepseekV41MoE(cfg, dtype, device)
+            self.mlp = DeepseekV41MoE(cfg, device)
 
     def forward(
         self,
@@ -762,11 +754,10 @@ class DeepseekV41Model(nn.Module):
     def __init__(
         self,
         cfg: DeepseekV41Config,
-        dtype: torch.dtype,
         device: torch.device,
         quant_mode: str = V41_QUANT_NONE,
-        config: dict | None = None,
     ) -> None:
+        dtype = cfg.dtype
         super().__init__()
         if cfg.cp_size > 1:
             raise NotImplementedError(
@@ -781,6 +772,7 @@ class DeepseekV41Model(nn.Module):
         )
         self.engram_layout: EngramLayout | None = None
         self.engram_hash: EngramHashState | None = None
+        self.engram_gate_unrotate = None
         if cfg.engram_layer_ids:
             if cfg.engram_pad_token_id < 0:
                 raise ValueError(
@@ -797,18 +789,12 @@ class DeepseekV41Model(nn.Module):
                 cfg.engram_compressed_vocab_size,
                 cfg.engram_pad_token_id,
             )
-            self.engram_hash = EngramHashState.from_config(
-                self.engram_layout,
-                {**(config or {}), "vocab_size": cfg.vocab_size},
-            ).to(device)
-        # Engram runtime format per checkpoint family: the ascend (W8A8)
-        # export stores the tables as symmetric int8 + fp32 group scales and
-        # rotates the residual stream (QuaRot), so the gate dot needs the
-        # un-rotated stream; the official FP8/bf16 releases need neither.
-        self.engram_storage = ENGRAM_STORAGE_INT8 if quant_mode == V41_QUANT_ASCEND else ENGRAM_STORAGE_FP8
-        self.engram_gate_unrotate = None
-        if cfg.engram_layer_ids and quant_mode == V41_QUANT_ASCEND:
-            self.engram_gate_unrotate = load_quarot_gate_unrotate(str((config or {}).get("model_path") or ""), device)
+            self.engram_hash = EngramHashState.from_checkpoint(self.engram_layout, cfg.vocab_size, cfg.model_path).to(
+                device
+            )
+            if quant_mode == V41_QUANT_ASCEND:
+                # QuaRot exports need the unrotated residual stream for the Engram gate.
+                self.engram_gate_unrotate = load_quarot_gate_unrotate(cfg.model_path, device)
         tp = cfg.tp_size
         self.embed_tokens = HiddenParallelEmbedding(
             cfg.vocab_size, cfg.hidden_size // tp, tp, dtype=dtype, device=device
@@ -818,12 +804,10 @@ class DeepseekV41Model(nn.Module):
                 DeepseekV41DecoderLayer(
                     cfg,
                     i,
-                    dtype,
                     device,
                     self.csa2_plan.mode(i),
                     quant_mode,
                     self.engram_layout,
-                    engram_storage=self.engram_storage,
                     engram_gate_unrotate=self.engram_gate_unrotate,
                 )
                 for i in range(cfg.n_layers)
@@ -924,13 +908,11 @@ class DeepseekV41Model(nn.Module):
 
 
 class DeepseekV41ForCausalLM(PyModelBase):
-    def __init__(self, config: dict) -> None:
+    def __init__(self, config: dict[str, Any], parallel_config: dict[str, Any], device: torch.device) -> None:
         super().__init__()
-        self.cfg = DeepseekV41Config.from_dict(config)
-        self.quant_mode = _detect_v41_quant_mode(config)
-        dtype = self.resolve_dtype(config.get("dtype") or config.get("torch_dtype"))
-        device = torch.device(config.get("device", "npu:0"))
-        self.model = DeepseekV41Model(self.cfg, dtype, device, self.quant_mode, config)
+        self.cfg = DeepseekV41Config.from_dict(config, parallel_config)
+        self.quant_mode = _detect_v41_quant_mode(self.cfg.model_path)
+        self.model = DeepseekV41Model(self.cfg, device, self.quant_mode)
         if self.model.engram_gate_unrotate is not None:
             self.hidden_rotation = self.model.engram_gate_unrotate.T
         tp = self.cfg.tp_size
@@ -939,17 +921,17 @@ class DeepseekV41ForCausalLM(PyModelBase):
             self.cfg.vocab_size // tp,
             tp,
             gather_output=True,
-            dtype=dtype,
+            dtype=self.cfg.dtype,
             device=device,
         )
 
-    def load_weights(self, state_dicts: list[StateDict], tp_rank: int, tp_size: int) -> None:
+    def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
         if self.quant_mode == V41_QUANT_ASCEND:
             self._load_weights_ascend(state_dicts)
         else:
             self._load_weights_torch(state_dicts)
 
-    def _load_weights_torch(self, state_dicts: list[StateDict]) -> None:
+    def _load_weights_torch(self, state_dicts: Sequence[StateDictLike]) -> None:
         cfg = self.cfg
         loader = W8A8WeightLoader(self, state_dicts, cfg.tp_size, cfg.tp_rank)
         is_fp8 = self.quant_mode == V41_QUANT_FP8
@@ -990,7 +972,7 @@ class DeepseekV41ForCausalLM(PyModelBase):
             self._load_attention_extras(loader, ck, pm, attn, _linear)
             mlp = self.model.layers[i].mlp
             if isinstance(mlp, DeepseekV41MoE):
-                self._load_torch_moe(loader, ck, pm, i, is_fp8)
+                self._load_torch_moe(loader, ck, pm, mlp)
             elif isinstance(mlp, DeepseekV41TorchMLP):
                 for name in ("w1", "w2", "w3"):
                     _linear(ck + f"ffn.{name}", pm + f"mlp.{name}")
@@ -1005,10 +987,9 @@ class DeepseekV41ForCausalLM(PyModelBase):
         loader: W8A8WeightLoader,
         ck: str,
         pm: str,
-        layer_id: int,
-        is_fp8: bool,
+        mlp: DeepseekV41MoE,
     ) -> None:
-        mlp = self.model.layers[layer_id].mlp
+        is_fp8 = self.quant_mode == V41_QUANT_FP8
         loader.copy_in(pm + "mlp.gate.weight", loader.get_tensor(ck + "ffn.gate.weight"))
         loader.copy_in(
             pm + "mlp.e_score_correction_bias",
@@ -1082,7 +1063,7 @@ class DeepseekV41ForCausalLM(PyModelBase):
         loader.copy_in(pm + "engram.q_weight", loader.get_tensor(ck + "engram.q_weight"))
         loader.copy_in(pm + "engram.k_weight", loader.get_tensor(ck + "engram.k_weight"))
 
-    def _load_weights_ascend(self, state_dicts: list[StateDict]) -> None:
+    def _load_weights_ascend(self, state_dicts: Sequence[StateDictLike]) -> None:
         cfg = self.cfg
         loader = W8A8WeightLoader(self, state_dicts, cfg.tp_size, cfg.tp_rank)
 
@@ -1170,7 +1151,15 @@ class DeepseekV41ForCausalLM(PyModelBase):
                 sink = loader.shard(sink, dim=0)
             loader.copy_in(pm + "self_attn.attn_sink", sink)
             attn.attn_sink_loaded = True
-        self._load_common_layer_norms(loader, ck, pm)
+        for source, target in (
+            ("attn_norm.weight", "input_layernorm.weight"),
+            ("ffn_norm.weight", "post_attention_layernorm.weight"),
+        ):
+            loader.copy_in(pm + target, loader.get_tensor(ck + source))
+        for part in ("attn", "ffn"):
+            for suffix in ("fn", "scale", "base"):
+                name = f"hc_{part}_{suffix}"
+                loader.copy_in(pm + "hc." + name, loader.get_tensor(ck + name))
         if attn.mode.is_full:
             loader.copy_in(
                 pm + "self_attn.cmp_wkv.weight",
@@ -1236,25 +1225,6 @@ class DeepseekV41ForCausalLM(PyModelBase):
         loader.copy_in(pm + "engram.wkv.weight", loader.get_tensor(ck + "engram.wkv.weight"))
         loader.copy_in(pm + "engram.q_weight", loader.get_tensor(ck + "engram.q_weight"))
         loader.copy_in(pm + "engram.k_weight", loader.get_tensor(ck + "engram.k_weight"))
-
-    def _load_common_layer_norms(
-        self,
-        loader: W8A8WeightLoader,
-        ck: str,
-        pm: str,
-    ) -> None:
-        loader.copy_in(
-            pm + "input_layernorm.weight",
-            loader.get_tensor(ck + "attn_norm.weight"),
-        )
-        loader.copy_in(
-            pm + "post_attention_layernorm.weight",
-            loader.get_tensor(ck + "ffn_norm.weight"),
-        )
-        for part in ("attn", "ffn"):
-            for suffix in ("fn", "scale", "base"):
-                name = f"hc_{part}_{suffix}"
-                loader.copy_in(pm + "hc." + name, loader.get_tensor(ck + name))
 
     def _load_lm_head(self, loader: W8A8WeightLoader) -> None:
         lm_head_key = _require_checkpoint_key(

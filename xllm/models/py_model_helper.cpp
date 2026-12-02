@@ -13,11 +13,6 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-// Infrastructure for the embedded Python model executor:
-// - Interpreter lifecycle (ensure_python_interpreter)
-// - Weight loading (PyStateDict Python binding)
-// - Config serialization (dtype_to_string, PyDictVisitor)
-
 #include "models/py_model_helper.h"
 
 #include <Python.h>
@@ -95,25 +90,6 @@ py::list build_python_kv_caches(const std::vector<KVCache>& kv_caches) {
             : py::none()));
   }
   return python_caches;
-}
-
-// ---------------------------------------------------------------------------
-// dtype_to_string
-// ---------------------------------------------------------------------------
-
-std::string dtype_to_string(const torch::TensorOptions& options) {
-  switch (c10::typeMetaToScalarType(options.dtype())) {
-    case torch::kBFloat16:
-      return "bfloat16";
-    case torch::kFloat16:
-      return "float16";
-    case torch::kFloat32:
-      return "float32";
-    case torch::kFloat64:
-      return "float64";
-    default:
-      return "bfloat16";
-  }
 }
 
 // ---------------------------------------------------------------------------

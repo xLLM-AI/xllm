@@ -160,12 +160,12 @@ class IndexerTest : public ::testing::Test {
     metadata.slot_mapping =
         torch::arange(1, batch_size * max_query_len + 1, int_option_);
 
-    metadata.max_query_len = max_query_len;
+    metadata.set_query_lengths(std::vector<int32_t>(batch_size, max_query_len));
     metadata.max_seq_len = max_seq_len;
     metadata.total_kv_len = batch_size * max_query_len;
     metadata.compute_dtype = "bfloat16";
-    metadata.is_prefill = is_prefill;
-    metadata.is_chunked_prefill = false;
+    metadata.batch_forward_type =
+        is_prefill ? BatchForwardType::PREFILL : BatchForwardType::DECODE;
   }
 
   void populate_chunked_attention_metadata(AttentionMetadata& metadata,
@@ -215,12 +215,11 @@ class IndexerTest : public ::testing::Test {
     }
     metadata.slot_mapping = torch::tensor(slot_mapping, int_option_);
 
-    metadata.max_query_len = current_len;
+    metadata.set_query_lengths(std::vector<int32_t>(batch_size, current_len));
     metadata.max_seq_len = total_len;
     metadata.total_kv_len = batch_size * total_len;
     metadata.compute_dtype = "bfloat16";
-    metadata.is_prefill = true;
-    metadata.is_chunked_prefill = true;
+    metadata.batch_forward_type = BatchForwardType::CHUNKED_PREFILL;
   }
 
   struct TestConfig {
@@ -390,11 +389,8 @@ class IndexerTest : public ::testing::Test {
     selector_metadata.kv_cu_seq_lens = causal_selector.q_cu_seq_lens;
     selector_metadata.kv_seq_lens = causal_selector.local_context_lens;
     selector_metadata.block_table = causal_selector.block_table;
-    selector_metadata.max_query_len = 1;
     selector_metadata.max_seq_len = test_config_.index_topk;
     selector_metadata.total_kv_len = 0;
-    selector_metadata.is_prefill = false;
-    selector_metadata.is_chunked_prefill = false;
 
     Indexer indexer = create_indexer(inputs, /*enable_fused_qk=*/true);
     const DcpIndexerLocalCandidates candidates =
@@ -464,8 +460,8 @@ class IndexerTest : public ::testing::Test {
       int64_t token_num) const {
     const int32_t token_num_i32 = static_cast<int32_t>(token_num);
     const int32_t context_len = static_cast<int32_t>(
-        inputs.metadata.is_chunked_prefill ? inputs.metadata.total_kv_len
-                                           : token_num);
+        inputs.metadata.is_chunked_prefill() ? inputs.metadata.total_kv_len
+                                             : token_num);
     v32_cp::DeepseekV32CPSegment segment;
     segment.req_idx = 0;
     segment.rank = 0;
@@ -480,9 +476,6 @@ class IndexerTest : public ::testing::Test {
         torch::tensor({0, context_len}, int_option_).view({1, 2});
     v32_cp::DeepseekV32CPContext cp_ctx;
     cp_ctx.local_attn_metadata = inputs.metadata;
-    cp_ctx.batch_forward_type = inputs.metadata.is_chunked_prefill
-                                    ? BatchForwardType::CHUNKED_PREFILL
-                                    : BatchForwardType::PREFILL;
     cp_ctx.local_segments = {segment};
     cp_ctx.seg_q_starts_cpu = {0};
     cp_ctx.req_q_offsets_cpu = {0};
@@ -710,9 +703,6 @@ class DcpIndexerScoreTest : public IndexerTest {
       selector.kv_cu_seq_lens = causal.q_cu_seq_lens;
       selector.kv_seq_lens = causal.local_context_lens;
       selector.block_table = causal.block_table;
-      selector.max_query_len = 1;
-      selector.is_prefill = false;
-      selector.is_chunked_prefill = false;
       inputs.metadata.slot_mapping =
           localize_kv_shard_slots(inputs.metadata.slot_mapping, layout);
       candidates = indexer->forward_dcp_local_prefill(inputs.x,
@@ -858,7 +848,6 @@ TEST_F(DcpIndexerScoreTest, GenericCpPreservesInt8Scales) {
     // Score resident history without overwriting it during the CP cache write.
     prefill.slot_mapping = torch::full({2}, -1, int_option_);
     AttentionMetadata selector;
-    selector.is_prefill = false;
     selector.q_cu_seq_lens = torch::arange(3, int_option_);
     selector.kv_cu_seq_lens = selector.q_cu_seq_lens;
     selector.kv_seq_lens = torch::full({2}, 3, int_option_);

@@ -442,9 +442,10 @@ void WorkerServer::create_spawn_server(int32_t local_rank,
                         options.enable_fia_decode() ? "1" : "0",
                         options.profile_backend().c_str(),
                         options.profile_dir().c_str(),
+                        options.enable_torch_compile() ? "1" : "0",
                         nullptr};
   static_assert(std::size(argv) ==
-                spawn_worker_protocol::kProfileDirectoryArgumentIndex + 2);
+                spawn_worker_protocol::kEnableTorchCompileArgumentIndex + 2);
   pid_t pid;
   int status = posix_spawnp(
       &pid, argv[0], nullptr, nullptr, const_cast<char**>(argv), environ);

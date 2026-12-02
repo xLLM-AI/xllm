@@ -18,7 +18,6 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include "core/framework/model/aux_hidden_capture.h"
-#include "core/framework/speculative/draft_config.h"
 #include "runtime/llm_worker_impl.h"
 
 namespace xllm {
@@ -55,26 +54,13 @@ Eagle3WorkerImpl<TargetInput>::~Eagle3WorkerImpl() {
   this->drain_pending_execution();
 }
 
-#if defined(USE_NPU)
-template <typename TargetInput>
-void Eagle3WorkerImpl<TargetInput>::apply_target_model_overrides(
-    ModelArgs& args) const {
-  if (!args.layers_to_capture().empty()) {
-    return;
-  }
-  auto layers =
-      read_capture_layer_ids(this->options_.draft_model_path().value());
-  if (layers.empty()) {
-    layers = AuxHiddenCapture::legacy_default_capture_layer_ids(
-        static_cast<int32_t>(args.n_layers()));
-  }
-  args.layers_to_capture(std::move(layers));
-}
-#endif
-
 template <typename TargetInput>
 int64_t Eagle3WorkerImpl<TargetInput>::get_embedding_placeholder_size() const {
-  return AuxHiddenCapture::aux_hidden_dim(context_.get_model_args());
+  const auto& args = context_.get_model_args();
+  constexpr int64_t kDefaultCaptureLayers = 3;
+  return args.layers_to_capture().empty()
+             ? kDefaultCaptureLayers * args.hidden_size()
+             : AuxHiddenCapture::aux_hidden_dim(args);
 }
 
 template <typename TargetInput>

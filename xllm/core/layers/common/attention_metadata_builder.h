@@ -29,13 +29,13 @@ class ModelParamsView;
 
 namespace layer {
 
-struct AttentionMetadata;
+class AttentionMetadata;
 
 struct AttentionMetadataBuildOptions {
   bool materialize_linear_state_validity = true;
+  bool materialize_fia_attn_mask_ = true;
   bool skip_cu_seq_lens = false;
   std::optional<KVShardLayout> kv_shard_layout;
-  bool is_draft_engine = false;
 };
 
 // Builder class for AttentionMetadata to avoid circular dependency.

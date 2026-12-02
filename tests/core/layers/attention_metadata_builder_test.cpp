@@ -34,6 +34,7 @@ ModelParamsView make_params() {
   params.meta.num_sequences = 3;
   params.meta.q_max_seq_len = 1;
   params.meta.kv_max_seq_len = 8;
+  params.attention.host.q_seq_lens = {1, 1, 1};
   const torch::TensorOptions options =
       torch::TensorOptions().dtype(torch::kInt32).device(torch::kCPU);
   params.attention.device.q_seq_lens = torch::tensor({1, 1, 1}, options);
@@ -51,8 +52,8 @@ TEST(AttentionMetadataBuilderTest, LinearPrefillSchedulesRespectChunkSize) {
   for (const int32_t block_size : {16, 64}) {
     for (const bool chunked : {false, true}) {
       AttentionMetadata metadata;
-      metadata.is_prefill = !chunked;
-      metadata.is_chunked_prefill = chunked;
+      metadata.batch_forward_type = chunked ? BatchForwardType::CHUNKED_PREFILL
+                                            : BatchForwardType::PREFILL;
       metadata.q_cu_seq_lens =
           torch::tensor({0, block_size, 2 * block_size + 1}, torch::kInt32);
       AttentionMetadataBuilder::build_linear_prefill(metadata, block_size);
@@ -73,8 +74,7 @@ TEST(AttentionMetadataBuilderTest, LinearPrefillSchedulesRespectChunkSize) {
 
 TEST(AttentionMetadataBuilderTest, LinearDecodeDoesNotRequirePrefillLengths) {
   AttentionMetadata metadata;
-  metadata.is_prefill = false;
-  metadata.is_chunked_prefill = false;
+  metadata.batch_forward_type = BatchForwardType::DECODE;
   AttentionMetadataBuilder::build_linear_prefill(metadata, /*block_size=*/64);
   EXPECT_FALSE(metadata.batch.defined());
   EXPECT_FALSE(metadata.chunk_indices.defined());
@@ -114,6 +114,12 @@ TEST(AttentionMetadataBuilderTest, PreservesExpandedSharedFullFinalAddresses) {
   ModelParamsView params = make_params();
   params.meta.batch_forward_type = BatchForwardType::DECODE;
   params.meta.q_max_seq_len = 2;
+  params.meta.num_sequences = 2;
+  params.attention.host.q_seq_lens = {2, 2};
+  params.attention.device.q_seq_lens = torch::tensor(
+      params.attention.host.q_seq_lens, /*options=*/torch::kInt32);
+  params.attention.device.q_cu_seq_lens =
+      torch::tensor(/*data=*/{2, 4}, /*options=*/torch::kInt32);
   params.attention.device.shared_full_block_table = torch::tensor(
       {{120, 60}, {120, 60}, {122, 124}, {122, 124}}, torch::kInt32);
   params.attention.device.shared_full_slot_mapping =
@@ -129,6 +135,7 @@ TEST(AttentionMetadataBuilderTest, PreservesExpandedSharedFullFinalAddresses) {
   const AttentionMetadata metadata =
       AttentionMetadataBuilder::build(params, /*enable_mla=*/false);
 
+  EXPECT_EQ(metadata.max_query_len(), 2);
   EXPECT_EQ(metadata.shared_full_block_table.sizes(),
             metadata.expanded_decode.block_table.sizes());
   EXPECT_EQ(metadata.shared_full_block_table.data_ptr(),
@@ -178,15 +185,18 @@ TEST(AttentionMetadataBuilderTest, MaterializesChunkedPrefillMask) {
                            torch::tensor({false, true, false}, torch::kBool)));
 }
 
-TEST(AttentionMetadataBuilderTest, SkipsInitialStateMaterializationOnRequest) {
+TEST(AttentionMetadataBuilderTest, SkipsNativeMasksOnRequest) {
   ModelParamsView params = make_params();
-  AttentionMetadataBuildOptions build_options;
-  build_options.materialize_linear_state_validity = false;
+  const AttentionMetadataBuildOptions build_options{
+      .materialize_linear_state_validity = false,
+      .materialize_fia_attn_mask_ = false};
 
   AttentionMetadata metadata = AttentionMetadataBuilder::build(
       params, /*enable_mla=*/false, {}, std::nullopt, build_options);
-
   EXPECT_FALSE(metadata.has_initial_states.defined());
+#if defined(USE_NPU)
+  EXPECT_FALSE(metadata.fia_attn_mask.defined());
+#endif
   EXPECT_EQ(params.linear_state_validity_mask, std::vector<int64_t>({0, 1, 0}));
   EXPECT_EQ(params.embedding.linear_state_ids, std::vector<int32_t>({4, 2, 9}));
 }
@@ -228,8 +238,9 @@ TEST(AttentionMetadataBuilderTest, MaterializesColdMaskForDummyShard) {
                                       torch::Device(torch::kCPU));
 
   ASSERT_TRUE(metadata.is_dummy);
-  EXPECT_EQ(metadata.q_seq_lens_vec, std::vector<int32_t>({1}));
-  EXPECT_EQ(metadata.kv_seq_lens_vec, std::vector<int32_t>({1}));
+  EXPECT_EQ(metadata.slot_mapping.item<int32_t>(), -1);
+  EXPECT_EQ(metadata.q_seq_lens_vec(), std::vector<int32_t>(/*init=*/{1}));
+  EXPECT_EQ(metadata.kv_seq_lens_vec, std::vector<int32_t>(/*init=*/{1}));
   EXPECT_TRUE(
       torch::equal(metadata.q_seq_lens, torch::tensor({1}, torch::kInt32)));
   EXPECT_TRUE(

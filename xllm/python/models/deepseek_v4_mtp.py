@@ -16,16 +16,21 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import replace
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 import torch.nn as nn
+
+if TYPE_CHECKING:
+    from xllm.python.attention.csa_attention import DsaAttentionBackend
 
 from xllm.python.layers.embedding import HiddenParallelEmbedding
 from xllm.python.layers.layernorm import RMSNorm
 from xllm.python.layers.linear import ColumnParallelLinear
 from xllm.python.model_executor.forward_context import get_forward_context, record_layer_event
-from xllm.python.model_loader import W8A8WeightLoader
+from xllm.python.model_loader import StateDictLike, W8A8WeightLoader
 from xllm.python.models.base import PyModelBase
 from xllm.python.models.deepseek_v4 import (
     DeepseekV4Config,
@@ -47,10 +52,10 @@ class DeepseekV4MtpLayer(DeepseekV4DecoderLayer):
         self,
         cfg: DeepseekV4Config,
         layer_id: int,
-        dtype: torch.dtype,
         device: torch.device,
     ) -> None:
-        super().__init__(cfg, layer_id, dtype, device)
+        dtype = cfg.dtype
+        super().__init__(cfg, layer_id, device)
         self.cfg = cfg
         self.enorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
         self.hnorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
@@ -105,20 +110,15 @@ class DeepseekV4MtpLayer(DeepseekV4DecoderLayer):
         input_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         hidden = self._fuse_hidden_states(inputs_embeds, previous_hidden_states)
-        hidden, _ = super().forward(
-            hidden,
-            None,
-            positions,
-            cos_sin_cache,
-            input_ids,
-        )
+        hidden = super().forward(hidden, positions, cos_sin_cache, input_ids)
         return self._merge_hc_hidden(hidden), hidden
 
 
 class DeepseekV4MtpModel(_DeepseekV4ForwardSetup, nn.Module):
     """DeepSeek-V4 MTP body with checkpoint-owned or target-shared endpoints."""
 
-    def __init__(self, cfg: DeepseekV4Config, dtype: torch.dtype, device: torch.device) -> None:
+    def __init__(self, cfg: DeepseekV4Config, device: torch.device) -> None:
+        dtype = cfg.dtype
         super().__init__()
         self.cfg = cfg
         tp = cfg.tp_size
@@ -129,11 +129,9 @@ class DeepseekV4MtpModel(_DeepseekV4ForwardSetup, nn.Module):
             dtype=dtype,
             device=device,
         )
-        self.layers = nn.ModuleList(
-            [DeepseekV4MtpLayer(cfg, layer_id, dtype, device) for layer_id in range(cfg.n_layers)]
-        )
+        self.layers = nn.ModuleList([DeepseekV4MtpLayer(cfg, layer_id, device) for layer_id in range(cfg.n_layers)])
         self.norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
-        self.rotary, self.compress_rotary_c4, self.compress_rotary_c128 = _build_rotary_tables(cfg, dtype, device)
+        self.rotary, self.compress_rotary = _build_rotary_tables(cfg, device)
 
     def make_dummy_input_embedding(self, input_ids: torch.Tensor) -> torch.Tensor:
         """Return a zero target-hidden row for an empty DP MTP shard."""
@@ -156,7 +154,7 @@ class DeepseekV4MtpModel(_DeepseekV4ForwardSetup, nn.Module):
         hidden = hidden.masked_fill(position_zero.unsqueeze(-1), 0)
 
         context = get_forward_context()
-        backend = context.attention_backend
+        backend = cast("DsaAttentionBackend", context.attention_backend)
         metadata = context.metadata
         is_dummy = bool(getattr(metadata, "is_dummy", False))
         if is_dummy and input_embedding is None:
@@ -176,16 +174,11 @@ class DeepseekV4MtpModel(_DeepseekV4ForwardSetup, nn.Module):
         aux_hidden = torch.empty(0, dtype=hidden.dtype, device=hidden.device)
         for layer_id, layer in enumerate(self.layers):
             compress_ratio = self.cfg.compress_ratios[layer_id]
-            if compress_ratio == 4:
-                layer_cos_sin_cache = self.compress_rotary_c4.cos_sin_cache
-            elif compress_ratio == 128:
-                layer_cos_sin_cache = self.compress_rotary_c128.cos_sin_cache
+            if compress_ratio in (4, 128):
+                layer_cos_sin_cache = self.compress_rotary.cos_sin_cache
             else:
                 layer_cos_sin_cache = self.rotary.cos_sin_cache
-            select_layer_rope = getattr(backend, "select_dsa_layer_rope", None)
-            if select_layer_rope is None:
-                raise RuntimeError("DeepSeek-V4 MTP requires select_dsa_layer_rope")
-            select_layer_rope(layer_id, layer_cos_sin_cache, metadata)
+            backend.select_dsa_layer_rope(layer_id, layer_cos_sin_cache, metadata)
             if cp_ctx is not None and cp_ctx.enabled():
                 kv_cos, kv_sin = cp_ctx.global_rope(compress_ratio)
                 dsa = getattr(metadata, "dsa_metadata", None)
@@ -210,9 +203,9 @@ class DeepseekV4MtpModel(_DeepseekV4ForwardSetup, nn.Module):
 
 
 class DeepseekV4MtpForCausalLM(DeepseekV4ForCausalLM):
-    def __init__(self, config: dict) -> None:
+    def __init__(self, config: dict[str, Any], parallel_config: dict[str, Any], device: torch.device) -> None:
         PyModelBase.__init__(self)
-        target_cfg = DeepseekV4Config.from_dict(config)
+        target_cfg = DeepseekV4Config.from_dict(config, parallel_config)
         mtp_layers = max(int(config.get("num_nextn_predict_layers", 1)), 1)
         self.cfg = replace(
             target_cfg,
@@ -220,22 +213,18 @@ class DeepseekV4MtpForCausalLM(DeepseekV4ForCausalLM):
             n_layers=mtp_layers,
             n_hash_layers=0,
             compress_ratios=(target_cfg.compress_ratios + [1] * mtp_layers)[:mtp_layers],
-            layers_to_capture=(),
         )
-        dtype = self.resolve_dtype(config.get("dtype") or config.get("torch_dtype"))
-        device = torch.device(config.get("device", "npu:0"))
-        self.model = DeepseekV4MtpModel(self.cfg, dtype, device)
+        self.model = DeepseekV4MtpModel(self.cfg, device)
         self.lm_head = ColumnParallelLinear(
             self.cfg.hidden_size,
             self.cfg.vocab_size // self.cfg.tp_size,
             self.cfg.tp_size,
             gather_output=True,
-            dtype=dtype,
+            dtype=self.cfg.dtype,
             device=device,
         )
 
-    def load_weights(self, state_dicts: list, tp_rank: int, tp_size: int) -> None:
-        del tp_rank, tp_size
+    def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
         loader = W8A8WeightLoader(
             self,
             state_dicts,

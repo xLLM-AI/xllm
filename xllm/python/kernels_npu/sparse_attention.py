@@ -494,7 +494,7 @@ def write_mla_c8_kv_cache(
     )
     scatter_nd_update(
         packed_cache.view(-1, cache_head_dim),
-        slot_mapping.clamp_min(0).reshape(-1, 1).to(torch.int32),
+        slot_mapping.reshape(-1, 1).to(torch.int32),
         packed,
     )
 

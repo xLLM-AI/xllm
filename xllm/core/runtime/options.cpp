@@ -1,0 +1,82 @@
+/* Copyright 2026 The xLLM Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#include "core/runtime/options.h"
+
+#include <glog/logging.h>
+
+#include "core/framework/config/execution_config.h"
+#include "core/framework/config/model_config.h"
+#include "core/framework/config/speculative_config.h"
+#include "core/framework/model/model_type.h"
+#if defined(USE_NPU)
+#include "core/framework/config/kernel_config.h"
+#endif
+#include "core/framework/parallel_state/parallel_args.h"
+
+namespace xllm::runtime {
+
+void Options::validate(std::string_view model_type,
+                       const ParallelArgs& parallel_args) const {
+  if (!ModelConfig::is_python_model_impl(model_impl())) {
+    return;
+  }
+  const ExecutionConfig& execution_config = ExecutionConfig::get_instance();
+  const int32_t layerwise_split_size = parallel_args.layerwise_split_size();
+  ExecutionConfig::validate_python_graph_model(
+      model_type, layerwise_split_size, enable_graph(), enable_torch_compile());
+  ExecutionConfig::validate_python_graph_dp(parallel_args.dp_size(),
+                                            enable_torch_compile());
+  if (layerwise_split_size > 1) {
+    CHECK_EQ(parallel_args.tp_size() % layerwise_split_size, 0)
+        << "layerwise_split_size must divide Python attention TP size";
+  }
+#if defined(USE_NPU)
+  if (KernelConfig::get_instance().enable_mega_moe() &&
+      is_qwen3_5_moe_family(model_type)) {
+    CHECK_GT(parallel_args.tp_size(), 1)
+        << "Qwen3.5 MegaMoE requires attention TP > 1.";
+    CHECK_GT(parallel_args.dp_size(), 1) << "Qwen3.5 MegaMoE requires DP > 1.";
+    CHECK_EQ(parallel_args.cp_size(), 1) << "Qwen3.5 MegaMoE requires CP == 1.";
+    CHECK_EQ(parallel_args.ep_size(), parallel_args.world_size())
+        << "Qwen3.5 MegaMoE requires EP == world size.";
+    CHECK_GT(max_tokens_per_batch(), 0);
+    CHECK_GT(max_seqs_per_batch(), 0);
+  }
+#endif
+
+  if (!is_draft_engine()) {
+    return;
+  }
+  CHECK(!execution_config.enable_attn_dp_weight_sharding() ||
+        is_glm5_2_family(model_type))
+      << "--enable_attn_dp_weight_sharding only supports Python GLM MLA models";
+
+#if defined(USE_NPU)
+  if (parallel_args.cp_size() > 1) {
+    CHECK(is_npu_python_cp_model_type(model_type) ||
+          (model_type == "glm_moe_dsa_mtp" &&
+           SpeculativeConfig::is_mtp_algorithm(speculative_algorithm())))
+        << "Python model-side CP does not support draft model_type="
+        << model_type;
+    CHECK(model_type != "deepseek_v4" ||
+          parallel_args.kv_split_size_effective() == 1)
+        << "Python DeepSeek-V4 CP requires replicated KV caches; use "
+           "kv_split_size=1";
+  }
+#endif
+}
+
+}  // namespace xllm::runtime

@@ -91,15 +91,6 @@ class WorkerImpl {
                           int32_t random_seed,
                           MasterStatus master_status);
 
-  bool init_model(std::unique_ptr<ModelLoader> loader,
-                  ModelContext context,
-                  std::unique_ptr<Tokenizer> tokenizer,
-                  int32_t random_seed,
-                  MasterStatus master_status);
-  ModelContext load_model_config(ModelArgs args,
-                                 const QuantArgs& quant_args,
-                                 Tokenizer* tokenizer);
-
   virtual void load_model(std::unique_ptr<ModelLoader> loader);
 
   virtual void lazy_load_model(std::unique_ptr<ModelLoader> loader);
@@ -389,9 +380,8 @@ class WorkerImpl {
  private:
   friend class ScheduleOverlap;
 
-  bool init_model_impl(std::unique_ptr<ModelLoader> model_loader,
-                       ModelContext context,
-                       std::unique_ptr<Tokenizer> tokenizer,
+  bool init_model_impl(const std::string& model_weights_path,
+                       int32_t random_seed,
                        MasterStatus master_status);
 
   WorkerResidencyState residency_state_;
@@ -482,8 +472,6 @@ class WorkerImpl {
 #endif
 
   Status status_ = Status::UNINITIALIZED;
-
-  std::string model_weights_path_;
 };
 
 }  // namespace xllm

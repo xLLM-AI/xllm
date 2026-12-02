@@ -247,11 +247,6 @@ def test_glm_quant_indexer_without_cp_uses_materialized_scale() -> None:
             create=True,
         ),
         patch.object(
-            indexer,
-            "_pad_q_heads_to_kernel_gsize",
-            side_effect=lambda q, q_scale, weights, _required_heads: (q, q_scale, weights),
-        ),
-        patch.object(
             glm5_2.kernels,
             "quant_lightning_indexer",
             return_value=topk,

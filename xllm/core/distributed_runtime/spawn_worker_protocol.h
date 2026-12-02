@@ -61,6 +61,8 @@ inline constexpr int32_t kProfileBackendArgumentIndex =
     kEnableFiaDecodeArgumentIndex + 1;
 inline constexpr int32_t kProfileDirectoryArgumentIndex =
     kProfileBackendArgumentIndex + 1;
+inline constexpr int32_t kEnableTorchCompileArgumentIndex =
+    kProfileDirectoryArgumentIndex + 1;
 inline constexpr char kDefaultIndexerCacheDtype[] = "auto";
 
 struct ProfilingOptions {

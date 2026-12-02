@@ -23,6 +23,7 @@ import pytest
 import torch
 import torch.nn as nn
 
+from tests.python.model_config_test_utils import split_parallel_config
 from xllm.python import registry
 from xllm.python.attention.backend import LayerCache
 from xllm.python.model_loader.module_loaders import load_w8a8_dynamic_projection
@@ -81,7 +82,6 @@ _DSPARK_CONFIG = {
     "moe_tp_rank": 0,
     "ep_size": 1,
     "ep_rank": 0,
-    "device": "cpu",
     "dtype": "float32",
 }
 
@@ -129,7 +129,7 @@ def test_registry_resolves_deepseek_v4_dspark(monkeypatch: pytest.MonkeyPatch) -
 
 
 def test_dspark_config_builds_only_draft_layers() -> None:
-    model = DeepseekV4DSparkForCausalLM(_DSPARK_CONFIG)
+    model = DeepseekV4DSparkForCausalLM(*split_parallel_config(_DSPARK_CONFIG), torch.device("cpu"))
 
     assert model.cfg.n_hash_layers == 0
     assert model.cfg.compress_ratios == [1, 1, 1]
@@ -141,18 +141,24 @@ def test_dspark_requires_draft_layers_and_markov_rank() -> None:
     config = {**_DSPARK_CONFIG, "n_layers": 43}
     del config["dspark_target_layer_ids"]
     with pytest.raises(ValueError, match="at least one draft layer"):
-        DeepseekV4DSparkForCausalLM(config)
+        DeepseekV4DSparkForCausalLM(*split_parallel_config(config), torch.device("cpu"))
     with pytest.raises(ValueError, match="dspark_markov_rank > 0"):
         DeepseekV4DSparkForCausalLM(
-            {
-                **_DSPARK_CONFIG,
-                "dspark_markov_rank": 0,
-            }
+            *split_parallel_config(
+                {
+                    **_DSPARK_CONFIG,
+                    "dspark_markov_rank": 0,
+                }
+            ),
+            torch.device("cpu"),
         )
 
 
 def test_dspark_writes_projected_context_to_every_layer(monkeypatch: pytest.MonkeyPatch) -> None:
-    model = cast("DeepseekV4DSparkModel", DeepseekV4DSparkForCausalLM(_DSPARK_CONFIG).model)
+    model = cast(
+        "DeepseekV4DSparkModel",
+        DeepseekV4DSparkForCausalLM(*split_parallel_config(_DSPARK_CONFIG), torch.device("cpu")).model,
+    )
     layers = nn.ModuleList([_ContextLayer() for _ in range(3)])
     model.layers = layers
     monkeypatch.setattr(model, "main_norm", nn.Identity())
@@ -190,7 +196,10 @@ def test_dspark_writes_projected_context_to_every_layer(monkeypatch: pytest.Monk
 
 
 def test_dspark_stops_context_write_when_event_recording_fails(monkeypatch: pytest.MonkeyPatch) -> None:
-    model = cast("DeepseekV4DSparkModel", DeepseekV4DSparkForCausalLM(_DSPARK_CONFIG).model)
+    model = cast(
+        "DeepseekV4DSparkModel",
+        DeepseekV4DSparkForCausalLM(*split_parallel_config(_DSPARK_CONFIG), torch.device("cpu")).model,
+    )
     layers = nn.ModuleList([_ContextLayer() for _ in range(3)])
     model.layers = layers
     monkeypatch.setattr(model, "main_norm", nn.Identity())
@@ -215,10 +224,13 @@ def test_dspark_stops_context_write_when_event_recording_fails(monkeypatch: pyte
 
 def test_dspark_loads_dedicated_vocab_and_heads(monkeypatch: pytest.MonkeyPatch) -> None:
     model = DeepseekV4DSparkForCausalLM(
-        {
-            **_DSPARK_CONFIG,
-            "enable_confidence_head": True,
-        }
+        *split_parallel_config(
+            {
+                **_DSPARK_CONFIG,
+                "enable_confidence_head": True,
+            }
+        ),
+        torch.device("cpu"),
     )
     monkeypatch.setattr(
         DeepseekV4DSparkForCausalLM,
@@ -246,7 +258,7 @@ def test_dspark_loads_dedicated_vocab_and_heads(monkeypatch: pytest.MonkeyPatch)
         }
     )
 
-    model.load_weights([_StateDict(tensors)], tp_rank=0, tp_size=1)
+    model.load_weights([_StateDict(tensors)])
 
     torch.testing.assert_close(model.model.main_proj.weight, tensors["model.mtp.0.main_proj.weight"])
     torch.testing.assert_close(model.model.main_norm.weight, tensors["model.mtp.0.main_norm.weight"])
@@ -261,7 +273,7 @@ def test_dspark_loads_dedicated_vocab_and_heads(monkeypatch: pytest.MonkeyPatch)
 
 
 def test_dspark_loads_quantized_main_projection_and_head(monkeypatch: pytest.MonkeyPatch) -> None:
-    model = DeepseekV4DSparkForCausalLM(_DSPARK_CONFIG)
+    model = DeepseekV4DSparkForCausalLM(*split_parallel_config(_DSPARK_CONFIG), torch.device("cpu"))
     monkeypatch.setattr(
         DeepseekV4DSparkForCausalLM,
         "_load_dsv4_decoder_layer",
@@ -290,7 +302,7 @@ def test_dspark_loads_quantized_main_projection_and_head(monkeypatch: pytest.Mon
     for layer_id in range(3):
         tensors[f"model.mtp.{layer_id}.attn.wq_a.weight"] = torch.ones(1)
 
-    model.load_weights([_StateDict(tensors)], tp_rank=0, tp_size=1)
+    model.load_weights([_StateDict(tensors)])
 
     assert model.model.main_proj.use_w8a8 is True
     assert model.model.main_proj.weight is None
@@ -313,7 +325,7 @@ def test_dspark_loads_quantized_main_projection_and_head(monkeypatch: pytest.Mon
 
 
 def test_dspark_attention_loader_requires_weight_scale() -> None:
-    model = DeepseekV4DSparkForCausalLM(_DSPARK_CONFIG)
+    model = DeepseekV4DSparkForCausalLM(*split_parallel_config(_DSPARK_CONFIG), torch.device("cpu"))
     tensors = {
         "model.mtp.0.attn.wq_a.weight": torch.ones(4, 8, dtype=torch.int8),
     }
@@ -345,7 +357,7 @@ def test_dspark_attention_loader_requires_weight_scale() -> None:
 def test_dspark_moe_loader_receives_explicit_checkpoint_prefix(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    model = DeepseekV4DSparkForCausalLM(_DSPARK_CONFIG)
+    model = DeepseekV4DSparkForCausalLM(*split_parallel_config(_DSPARK_CONFIG), torch.device("cpu"))
     loader = _StateDict({"mtp.0.ffn.experts.0.w1.weight": torch.ones(1)})
     attention = model.model.layers[0].self_attn
     mlp = model.model.layers[0].mlp
@@ -393,7 +405,7 @@ def test_dspark_loads_moe_from_mlp_checkpoint_prefix(
     up_name: str,
     down_name: str,
 ) -> None:
-    model = DeepseekV4DSparkForCausalLM(_DSPARK_CONFIG)
+    model = DeepseekV4DSparkForCausalLM(*split_parallel_config(_DSPARK_CONFIG), torch.device("cpu"))
     source_prefix = "mtp.0.mlp."
     tensors = {
         source_prefix + "gate.weight": torch.arange(16, dtype=torch.float32).reshape(2, 8),

@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -31,6 +32,7 @@ from xllm.python.model_loader import (
     ParallelLoadContext,
     ScopedWeightLoader,
     StateDictLike,
+    gqa_head_split,
     load_causal_lm_weights,
     shard_tensor,
 )
@@ -38,6 +40,8 @@ from xllm.python.models.base import PyModelBase
 from xllm.python.models.qwen3 import Qwen3Config, Qwen3DecoderLayer, Qwen3Model
 
 if TYPE_CHECKING:
+    from typing_extensions import Self
+
     from xllm.python.attention.backend import LayerCache
 
 
@@ -50,7 +54,7 @@ class DFlashQwen3Config(Qwen3Config):
     causal: bool = False
 
     @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> DFlashQwen3Config:
+    def from_dict(cls, d: dict[str, Any], parallel_config: dict[str, Any]) -> Self:
         normalized_config = dict(d)
         if normalized_config.get("causal") is None:
             normalized_config["causal"] = cls.causal
@@ -66,13 +70,10 @@ class DFlashQwen3Config(Qwen3Config):
                 "beta_slow": d["rope_scaling_beta_slow"],
                 "attention_factor": d["rope_scaling_attn_factor"],
             }
-        base = Qwen3Config.from_dict(normalized_config)
-        draft_vocab_size = int(d.get("draft_vocab_size", base.vocab_size))
-        return cls(
-            **base.__dict__,
-            draft_vocab_size=draft_vocab_size,
-            world_size=int(d.get("world_size", base.tp_size * base.dp_size)),
-        )
+        cfg = super().from_dict(normalized_config, parallel_config)
+        cfg.draft_vocab_size = int(d.get("draft_vocab_size", cfg.vocab_size))
+        cfg.world_size = int(parallel_config.get("world_size", cfg.tp_size * cfg.dp_size))
+        return cfg
 
     def validate(self) -> None:
         if self.hidden_size <= 0 or self.n_layers <= 0 or self.n_heads <= 0:
@@ -96,7 +97,27 @@ class DFlashQwen3Config(Qwen3Config):
                 raise ValueError("reduced draft_vocab_size must be positive and divisible by tp_size")
         if self.layers_to_capture:
             raise ValueError("DFlash draft model does not support layers_to_capture")
-        self.head_split()
+        gqa_head_split(self.n_heads, self.n_kv_heads, self.tp_size)
+
+
+def load_draft_lm_head(
+    weights: ScopedWeightLoader,
+    cfg: DFlashQwen3Config,
+    final_norm_weight: torch.Tensor,
+) -> ColumnParallelLinear | None:
+    if not weights.has("lm_head.weight"):
+        return None
+
+    head = ColumnParallelLinear(
+        final_norm_weight.numel(),
+        cfg.draft_vocab_size // cfg.tp_size,
+        cfg.tp_size,
+        gather_output=True,
+        dtype=final_norm_weight.dtype,
+        device=final_norm_weight.device,
+    )
+    weights.load_tensor(head.weight, "lm_head.weight", dim=0, rank=cfg.tp_rank, world_size=cfg.tp_size)
+    return head
 
 
 class DFlashContextProjection(nn.Module):
@@ -143,31 +164,27 @@ class DFlashQwen3Model(Qwen3Model):
     def __init__(
         self,
         cfg: DFlashQwen3Config,
-        dtype: torch.dtype,
         device: torch.device,
         *,
         decoder_layer_type: type[Qwen3DecoderLayer] = Qwen3DecoderLayer,
     ) -> None:
         super().__init__(
             cfg,
-            dtype,
             device,
             create_embedding=False,
             decoder_layer_type=decoder_layer_type,
         )
         self.cfg = cfg
-        self.dtype = dtype
-        self.device = device
         self.fc = DFlashContextProjection(
             cfg.hidden_size,
             cfg.tp_size,
-            dtype,
+            cfg.dtype,
             device,
         )
         self.hidden_norm = RMSNorm(
             cfg.hidden_size,
             cfg.rms_norm_eps,
-            dtype=dtype,
+            dtype=cfg.dtype,
             device=device,
         )
         self.register_buffer("_fused_kv_weight", None, persistent=False)
@@ -250,15 +267,16 @@ class DFlashQwen3Model(Qwen3Model):
                 return None
         return projected_hidden
 
-    def load_weights(self, weights: ScopedWeightLoader, context: ParallelLoadContext) -> None:
+    def load_weights(self, weights: ScopedWeightLoader) -> None:
+        context = ParallelLoadContext(self.cfg.tp_rank, self.cfg.tp_size)
         load_causal_lm_weights(self, None, weights, context, tie_word_embeddings=False, load_embedding=False)
         if weights.has("embed_tokens.weight"):
             embedding = HiddenParallelEmbedding(
                 self.cfg.vocab_size,
                 self.cfg.hidden_size // context.tp_size,
                 context.tp_size,
-                dtype=self.dtype,
-                device=self.device,
+                dtype=self.fc.weight.dtype,
+                device=self.fc.weight.device,
             )
             weights.load_tensor(
                 embedding.weight, "embed_tokens.weight", dim=1, rank=context.tp_rank, world_size=context.tp_size
@@ -274,26 +292,16 @@ class DFlashQwen3ForCausalLM(PyModelBase):
     config_cls: type[DFlashQwen3Config] = DFlashQwen3Config
     model_cls: type[DFlashQwen3Model] = DFlashQwen3Model
 
-    def __init__(self, config: dict) -> None:
+    def __init__(self, config: dict[str, Any], parallel_config: dict[str, Any], device: torch.device) -> None:
         super().__init__()
-        self.cfg = self.config_cls.from_dict(config)
+        self.cfg = self.config_cls.from_dict(config, parallel_config)
         self.cfg.validate()
-        self.dtype = self.resolve_dtype(config.get("dtype") or config.get("torch_dtype"))
-        self.device = torch.device(config.get("device", "npu"))
-        self.model = self.model_cls(self.cfg, self.dtype, self.device)  # pyright: ignore[reportIncompatibleVariableOverride]
+        self.model = self.model_cls(self.cfg, device)  # pyright: ignore[reportIncompatibleVariableOverride]
         self.lm_head = None
 
-    def load_weights(self, state_dicts: list[StateDictLike], tp_rank: int, tp_size: int) -> None:
+    def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
         weights = ScopedWeightLoader(state_dicts, src_prefixes=("", "model."))
-        self.model.load_weights(weights, ParallelLoadContext(tp_rank, tp_size))
-        if weights.has("lm_head.weight"):
-            head = ColumnParallelLinear(
-                self.cfg.hidden_size,
-                self.cfg.draft_vocab_size // tp_size,
-                tp_size,
-                gather_output=True,
-                dtype=self.dtype,
-                device=self.device,
-            )
-            weights.load_tensor(head.weight, "lm_head.weight", dim=0, rank=tp_rank, world_size=tp_size)
+        self.model.load_weights(weights)
+        head = load_draft_lm_head(weights, self.cfg, self.model.norm.weight)
+        if head is not None:
             self.lm_head = head

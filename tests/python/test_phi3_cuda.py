@@ -22,6 +22,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from tests.python.model_config_test_utils import split_parallel_config
 from xllm.python.platform import current_platform
 
 if not current_platform.is_cuda() or not torch.cuda.is_available():
@@ -45,7 +46,6 @@ _CONFIG = {
     "max_position_embeddings": 128,
     "sliding_window": 15,
     "dtype": "bfloat16",
-    "device": "cuda",
 }
 _BLOCK_SIZE = 16
 _BLOCKS_PER_REQUEST = 8
@@ -94,7 +94,7 @@ class _PagedRunner:
     def __init__(self, *, graph: bool = False, max_requests: int = 2) -> None:
         self.device = torch.device("cuda", torch.cuda.current_device())
         self.max_requests = max_requests
-        self.model = Phi3ForCausalLM(_CONFIG).eval()
+        self.model = Phi3ForCausalLM(*split_parallel_config(_CONFIG), torch.device("cuda")).eval()
         generator = torch.Generator().manual_seed(2026)
         self.weights = {
             name: (
@@ -104,7 +104,7 @@ class _PagedRunner:
             ).to(self.device, torch.bfloat16)
             for name, parameter in self.model.named_parameters()
         }
-        self.model.load_weights([_StateDict(self.weights)], 0, 1)
+        self.model.load_weights([_StateDict(self.weights)])
         self.caches = [
             LayerCache(
                 torch.full(
@@ -125,9 +125,11 @@ class _PagedRunner:
         config = {
             **_CONFIG,
             "kv_cache_storage_head_dim": 128,
-            "python_graph_backend": "cudagraphs" if graph else "off",
+            "enable_graph": graph,
         }
-        self.executor = ModelExecutor(self.model, config, max_seqs_per_batch=max_requests)
+        self.executor = ModelExecutor(
+            self.model, *split_parallel_config({**config, "max_seqs_per_batch": max_requests})
+        )
         self.executor.bind_kv_caches(self.caches)
         self.decode_graph = self.executor.decode_graph_runner
         self.history: list[torch.Tensor] = []
@@ -203,8 +205,8 @@ class _PagedRunner:
 @torch.inference_mode()
 def test_executor_captures_cuda_graphs_before_serving_decode() -> None:
     runner = _PagedRunner()
-    config = {**_CONFIG, "kv_cache_storage_head_dim": 128, "python_graph_backend": "cudagraphs"}
-    executor = ModelExecutor(runner.model, config, max_seqs_per_batch=2)
+    config = {**_CONFIG, "kv_cache_storage_head_dim": 128, "enable_graph": True}
+    executor = ModelExecutor(runner.model, *split_parallel_config({**config, "max_seqs_per_batch": 2}))
     executor.bind_kv_caches(runner.caches)
     metadata = SimpleNamespace(is_prefill=False, is_chunked_prefill=False)
     tokens = torch.tensor([7, 11], dtype=torch.int32, device=runner.device)
@@ -214,8 +216,8 @@ def test_executor_captures_cuda_graphs_before_serving_decode() -> None:
 @torch.inference_mode()
 def test_cuda_graph_capture_failure_prevents_executor_use(monkeypatch: pytest.MonkeyPatch) -> None:
     runner = _PagedRunner()
-    config = {**_CONFIG, "kv_cache_storage_head_dim": 128, "python_graph_backend": "cudagraphs"}
-    executor = ModelExecutor(runner.model, config, max_seqs_per_batch=2)
+    config = {**_CONFIG, "kv_cache_storage_head_dim": 128, "enable_graph": True}
+    executor = ModelExecutor(runner.model, *split_parallel_config({**config, "max_seqs_per_batch": 2}))
 
     def _fail_capture(_entry: object) -> None:
         raise RuntimeError("injected CUDA capture failure")
@@ -326,7 +328,14 @@ def test_prefill_mixed_append_and_decode_match_independent_full_history(lengths:
 @torch.inference_mode()
 def test_padding_geometry_is_checked_before_cache_execution() -> None:
     backend = FlashInferBackend(
-        4, 4, 96, 96**-0.5, 16, torch.device("cuda"), torch.bfloat16, kv_cache_storage_head_dim=128
+        4,
+        4,
+        96,
+        96**-0.5,
+        sliding_window=16,
+        device=torch.device("cuda"),
+        dtype=torch.bfloat16,
+        kv_cache_storage_head_dim=128,
     )
     malformed = torch.empty(2, 16, 4, 96, device="cuda", dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="physical head_dim=128"):
@@ -345,7 +354,9 @@ def test_window_boundary_excludes_an_attention_sink(window: int) -> None:
         torch.zeros(shape, device=device, dtype=torch.bfloat16),
         torch.zeros(shape, device=device, dtype=torch.bfloat16),
     )
-    backend = FlashInferBackend(4, 4, 96, 96**-0.5, window, device, torch.bfloat16, kv_cache_storage_head_dim=128)
+    backend = FlashInferBackend(
+        4, 4, 96, 96**-0.5, sliding_window=window, device=device, dtype=torch.bfloat16, kv_cache_storage_head_dim=128
+    )
     backend.bind_kv_caches([cache])
     layer = SimpleNamespace(layer_id=0, num_heads=4, num_kv_heads=4, head_dim=96)
 

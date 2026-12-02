@@ -21,6 +21,7 @@ from typing import Any
 
 import torch
 
+from tests.python.model_config_test_utils import split_parallel_config
 from xllm.python.attention.backend import LayerCache
 from xllm.python.model_executor.forward_context import ForwardContext
 from xllm.python.models.qwen3_5 import Qwen3_5Config
@@ -65,7 +66,7 @@ def make_config(**overrides: Any) -> Qwen3_5Config:
         "ep_rank": 0,
     }
     values.update(overrides)
-    return Qwen3_5Config.from_dict(values)
+    return Qwen3_5Config.from_dict(*split_parallel_config(values))
 
 
 class StateDict:

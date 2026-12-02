@@ -31,7 +31,7 @@ namespace xllm {
 
 class ModelArgs;
 namespace runtime {
-struct Options;
+class Options;
 }
 
 struct KVCacheMemorySnapshot {

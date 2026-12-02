@@ -31,6 +31,7 @@ import pytest
 import torch
 import torch.nn as nn
 
+from tests.python.model_config_test_utils import split_parallel_config
 from xllm.python.attention.backend import (  # noqa: E402
     AttentionBackend,
     AttentionMetadata,
@@ -43,7 +44,6 @@ from xllm.python.layers.attention import Attention  # noqa: E402
 from xllm.python.model_executor.executor import (  # noqa: E402
     ModelExecutor,
     _create_attention_backend,
-    _validate_npu_cp_model_config,
 )
 from xllm.python.model_executor.forward_context import (  # noqa: E402
     ForwardContext,
@@ -61,6 +61,7 @@ from xllm.python.model_executor.runners.decode_cuda_graph import (  # noqa: E402
     _decode_graph_buckets,
 )
 from xllm.python.model_executor.runners.eager import EagerRunner  # noqa: E402
+from xllm.python.platform import PlatformEnum  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -110,7 +111,6 @@ def _make_attention_layer(
     num_kv_heads=2,
     head_dim=64,
     scale=0.125,
-    sliding_window=0,
     layer_id=0,
 ) -> Attention:
     return Attention(
@@ -118,7 +118,7 @@ def _make_attention_layer(
         num_kv_heads=num_kv_heads,
         head_dim=head_dim,
         scale=scale,
-        sliding_window=sliding_window,
+        sliding_window=0,
         layer_id=layer_id,
     )
 
@@ -185,7 +185,7 @@ class TestCreateAttentionBackend:
             "qk_rope_head_dim": 64,
         }
         with patch.dict(sys.modules, {module.__name__: module}):
-            backend = _create_attention_backend(attn, device, torch.bfloat16, config)
+            backend = _create_attention_backend(attn, device, torch.bfloat16, *split_parallel_config(config))
 
         assert isinstance(backend, StubAttentionBackend)
         assert backend.init_kwargs["device"] is device
@@ -213,7 +213,7 @@ class TestCreateAttentionBackend:
                 attn,
                 device,
                 torch.float16,
-                {"enable_mla": False},
+                *split_parallel_config({"enable_mla": False}),
             )
         assert isinstance(backend, StubAttentionBackend)
         assert backend.init_kwargs["device"] is device
@@ -249,7 +249,7 @@ class TestCreateAttentionBackend:
                 attn,
                 device,
                 torch.float16,
-                {"cp_size": 4, "enable_mla": True, "model_type": model_type},
+                *split_parallel_config({"cp_size": 4, "enable_mla": True, "model_type": model_type}),
             )
 
         if model_type == "qwen3":
@@ -283,13 +283,15 @@ class TestCreateAttentionBackend:
                 attn,
                 torch.device("npu"),
                 torch.bfloat16,
-                {
-                    "model_type": "qwen3_5_moe_text",
-                    "cp_size": 1,
-                    "enable_mla": False,
-                    "tp_size": 8,
-                    "n_kv_heads": 2,
-                },
+                *split_parallel_config(
+                    {
+                        "model_type": "qwen3_5_moe_text",
+                        "cp_size": 1,
+                        "enable_mla": False,
+                        "tp_size": 8,
+                        "n_kv_heads": 2,
+                    }
+                ),
             )
 
         assert isinstance(backend, StubAttentionBackend)
@@ -318,13 +320,15 @@ class TestCreateAttentionBackend:
                 attn,
                 torch.device("npu"),
                 torch.bfloat16,
-                {
-                    "model_type": "qwen3_5_moe_text",
-                    "cp_size": 1,
-                    "enable_mla": False,
-                    "tp_size": 8,
-                    "n_kv_heads": 4,
-                },
+                *split_parallel_config(
+                    {
+                        "model_type": "qwen3_5_moe_text",
+                        "cp_size": 1,
+                        "enable_mla": False,
+                        "tp_size": 8,
+                        "n_kv_heads": 4,
+                    }
+                ),
             )
 
     @patch(
@@ -347,13 +351,15 @@ class TestCreateAttentionBackend:
                 attn,
                 torch.device("npu"),
                 torch.bfloat16,
-                {
-                    "model_type": "qwen3_5_moe_text",
-                    "cp_size": 1,
-                    "tp_size": 8,
-                    "n_kv_heads": 2,
-                    "enable_disagg_pd": True,
-                },
+                *split_parallel_config(
+                    {
+                        "model_type": "qwen3_5_moe_text",
+                        "cp_size": 1,
+                        "tp_size": 8,
+                        "n_kv_heads": 2,
+                        "enable_disagg_pd": True,
+                    }
+                ),
             )
 
     @patch(
@@ -380,8 +386,7 @@ class TestCreateAttentionBackend:
                 attn,
                 device,
                 torch.float16,
-                {"cp_size": 1, "enable_mla": True},
-                max_num_reqs=3,
+                *split_parallel_config({"enable_mla": True, "max_seqs_per_batch": 3}),
             )
 
         assert isinstance(backend, StubAttentionBackend)
@@ -403,7 +408,7 @@ class TestCreateAttentionBackend:
         module = types.ModuleType("xllm.python.attention.flashinfer")
         module.FlashInferBackend = StubAttentionBackend
         with patch.dict(sys.modules, {module.__name__: module}):
-            backend = _create_attention_backend(attn, torch.device("cuda"), torch.float16, {})
+            backend = _create_attention_backend(attn, torch.device("cuda"), torch.float16, {}, {})
         assert isinstance(backend, StubAttentionBackend)
 
 
@@ -422,7 +427,7 @@ class TestModelExecutorConstruction:
             is_glm_next_mla = True
 
         class _FakeGlmNext(nn.Module):
-            def __init__(self):
+            def __init__(self) -> None:
                 super().__init__()
                 self.model = nn.Linear(1, 1)
                 self.kda = _make_attention_layer(num_heads=16, num_kv_heads=16, head_dim=64, scale=0.125, layer_id=0)
@@ -436,38 +441,32 @@ class TestModelExecutorConstruction:
                 )
                 self._param = nn.Parameter(torch.zeros(1))
 
-        ModelExecutor(_FakeGlmNext(), {"python_graph_backend": "off"}, max_seqs_per_batch=4)
+        ModelExecutor(_FakeGlmNext(), {"max_seqs_per_batch": 4}, {})
         first_attention = mock_backend.call_args.args[0]
         assert first_attention.num_heads == 8
         assert first_attention.num_kv_heads == 1
         assert first_attention.head_dim == 512
 
-    @patch(
-        "xllm.python.model_executor.executor._create_attention_backend",
-        return_value=StubAttentionBackend(),
-    )
-    def test_graph_backend_off_variants(self, _mock_backend):
-        for off_value in ("off", "", "none", "0"):
-            model = _FakeModel(num_layers=1)
-            executor = ModelExecutor(model, {"python_graph_backend": off_value}, max_seqs_per_batch=4)
-            assert executor.decode_graph_runner is None
-            assert executor.inductor_runner is None
-
+    @patch("xllm.python.model_executor.executor.current_platform.enum", return_value=PlatformEnum.CUDA)
     @patch("xllm.python.model_executor.executor.DecodeCudaGraphRunner")
     @patch("xllm.python.model_executor.executor._create_attention_backend")
-    def test_data_parallel_cuda_graph_is_supported(self, mock_create, mock_graph_runner):
+    def test_data_parallel_cuda_graph_is_supported(
+        self, mock_create: MagicMock, mock_graph_runner: MagicMock, _mock_platform: MagicMock
+    ) -> None:
         mock_create.return_value = StubAttentionBackend()
         model = _FakeModel(num_layers=1)
 
         ModelExecutor(
             model,
-            {
-                "dp_size": 2,
-                "dp_rank": 1,
-                "max_position_embeddings": 128,
-                "python_graph_backend": "cudagraphs",
-            },
-            max_seqs_per_batch=4,
+            *split_parallel_config(
+                {
+                    "max_seqs_per_batch": 4,
+                    "dp_size": 2,
+                    "dp_rank": 1,
+                    "max_position_embeddings": 128,
+                    "enable_graph": True,
+                }
+            ),
         )
 
         mock_graph_runner.assert_called_once_with(
@@ -479,22 +478,6 @@ class TestModelExecutorConstruction:
             2,
             1,
         )
-
-    @patch("xllm.python.model_executor.executor._create_attention_backend")
-    def test_data_parallel_rejects_unsupported_graph_backend(self, mock_create):
-        mock_create.return_value = StubAttentionBackend()
-        model = _FakeModel(num_layers=1)
-
-        with pytest.raises(NotImplementedError, match="supports cudagraphs and aclgraph only"):
-            ModelExecutor(
-                model,
-                {
-                    "dp_size": 2,
-                    "max_position_embeddings": 128,
-                    "python_graph_backend": "inductor",
-                },
-                max_seqs_per_batch=4,
-            )
 
 
 class TestDecodeCudaGraphDataParallelKeys:
@@ -1008,14 +991,14 @@ class TestNormalizeLayerCaches:
             assert getattr(cache, field) is expected, field
 
 
+@patch("xllm.python.model_executor.executor.current_platform.enum", return_value=PlatformEnum.NPU)
 @patch("xllm.python.model_executor.executor._create_attention_backend")
-def test_runners_share_bound_layer_caches(mock_create: MagicMock) -> None:
+def test_runners_share_bound_layer_caches(mock_create: MagicMock, _mock_platform: MagicMock) -> None:
     backend = StubAttentionBackend()
     mock_create.return_value = backend
     executor = ModelExecutor(
         _FakeModel(num_layers=2),
-        {"python_graph_backend": "aclgraph", "max_position_embeddings": 128},
-        max_seqs_per_batch=4,
+        *split_parallel_config({"max_seqs_per_batch": 4, "enable_graph": True, "max_position_embeddings": 128}),
     )
     caches = [LayerCache(torch.ones(1), torch.full((1,), 2.0)) for _ in range(2)]
     with pytest.raises(ValueError, match="layer count does not match"):
@@ -1031,36 +1014,6 @@ def test_runners_share_bound_layer_caches(mock_create: MagicMock) -> None:
 # ---------------------------------------------------------------------------
 # Tests: ModelExecutor.execute routing
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("model_type", ["glm_moe_dsa", "glm_moe_dsa_mtp", "deepseek_v4"])
-@pytest.mark.parametrize("kv_split", [0, 1, 2])
-def test_cp_admission_preserves_model_specific_kv_support(model_type: str, kv_split: int) -> None:
-    config = {
-        "model_type": model_type,
-        "cp_size": 2,
-        "kv_split_size": kv_split,
-        "instance_role": "PREFILL",
-        "enable_disagg_pd": True,
-    }
-    if model_type != "deepseek_v4" or kv_split == 1:
-        _validate_npu_cp_model_config(config)
-    else:
-        with pytest.raises(NotImplementedError, match="requires replicated KV caches"):
-            _validate_npu_cp_model_config(config)
-
-
-@pytest.mark.parametrize("model_type", ["glm5_next", "glm5_3_flash", "glm5_next_text"])
-def test_glm5_next_cp_admission_matches_runtime_constraints(model_type: str) -> None:
-    config = {
-        "model_type": model_type,
-        "cp_size": 2,
-        "kv_split_size": 1,
-    }
-    _validate_npu_cp_model_config(config)
-
-    with pytest.raises(NotImplementedError, match="disaggregated PD"):
-        _validate_npu_cp_model_config({**config, "enable_disagg_pd": True})
 
 
 def _mtp_graph_metadata(lengths: list[int], expanded: bool, device: torch.device) -> SimpleNamespace:
@@ -1362,8 +1315,8 @@ class TestExecuteRouting:
         model = _FakeModel(num_layers=1)
         executor = ModelExecutor(
             model,
-            {"enable_graph": False, "python_graph_backend": "off", "dp_size": dp_size},
-            max_seqs_per_batch=4,
+            {"max_seqs_per_batch": 4},
+            {"dp_size": dp_size},
         )
         assert executor.decode_graph_runner is None
 
@@ -1386,24 +1339,19 @@ class TestExecuteRouting:
         assert grad_enabled is False
         assert torch.equal(result, torch.ones(5))
 
-    @patch(
-        "xllm.python.model_executor.executor._create_attention_backend",
-    )
-    def test_inductor_runner_takes_priority_over_eager(self, mock_create):
-        mock_create.return_value = StubAttentionBackend()
+    @patch("xllm.python.model_executor.executor._create_attention_backend", return_value=StubAttentionBackend())
+    @patch("torch.compile")
+    def test_compile_with_device_graph_disabled(self, compile_model: MagicMock, _attention_backend: MagicMock) -> None:
         model = _FakeModel(num_layers=1)
-        executor = ModelExecutor(model, {}, max_seqs_per_batch=4)
+        executor = ModelExecutor(
+            model, {"max_seqs_per_batch": 4, "enable_graph": False, "enable_torch_compile": True}, {}
+        )
+        executor.bind_kv_caches([(torch.zeros(1), torch.zeros(1))])
+        compile_model.return_value.return_value = torch.ones(3)
 
-        kv = (torch.zeros(1), torch.zeros(1))
-        executor.bind_kv_caches([kv])
-
-        executor.inductor_runner = MagicMock()
-        executor.inductor_runner.execute.return_value = torch.ones(3)
-
-        metadata = MagicMock(spec=AttentionMetadata)
-        result = executor.execute(torch.zeros(1), torch.zeros(1), metadata)
-        executor.inductor_runner.execute.assert_called_once()
-        assert torch.equal(result, torch.ones(3))
+        result = executor.execute(torch.zeros(1), torch.zeros(1), MagicMock(spec=AttentionMetadata))
+        compile_model.assert_called_once_with(model.model, backend="inductor")
+        torch.testing.assert_close(result, torch.ones(3))
 
     @patch(
         "xllm.python.model_executor.executor._create_attention_backend",
@@ -1411,7 +1359,7 @@ class TestExecuteRouting:
     def test_mtp_topk_state_routes_to_eager(self, mock_create):
         mock_create.return_value = StubAttentionBackend()
         model = _FakeModel(num_layers=1)
-        executor = ModelExecutor(model, {}, max_seqs_per_batch=4)
+        executor = ModelExecutor(model, {"max_seqs_per_batch": 4}, {})
         executor.bind_kv_caches([(torch.zeros(1), torch.zeros(1))])
         executor.inductor_runner = MagicMock()
         executor.eager_runner = MagicMock()
@@ -1439,7 +1387,7 @@ class TestExecuteRouting:
     def test_acl_graph_warmup_uses_scheduler_inputs(self, mock_create):
         mock_create.return_value = StubAttentionBackend()
         model = _FakeModel(num_layers=1)
-        executor = ModelExecutor(model, {}, max_seqs_per_batch=4)
+        executor = ModelExecutor(model, {"max_seqs_per_batch": 4}, {})
 
         kv = (torch.zeros(1), torch.zeros(1))
         executor.bind_kv_caches([kv])
@@ -1497,7 +1445,7 @@ def test_explicit_deepstack_inputs_reach_eager_decoder_without_stale_state() -> 
     model.model = VisualDecoder()
     backend = StubAttentionBackend()
     with patch("xllm.python.model_executor.executor._create_attention_backend", return_value=backend):
-        executor = ModelExecutor(model, {"python_graph_backend": "off"}, max_seqs_per_batch=4)
+        executor = ModelExecutor(model, {"max_seqs_per_batch": 4}, {})
     executor.bind_kv_caches([(torch.zeros(1), torch.zeros(1))])
     executor.decode_graph_runner = create_autospec(DecodeAclGraphRunner, instance=True)
     executor.inductor_runner = MagicMock()
@@ -1519,7 +1467,7 @@ def test_executor_admits_startup_graphs_and_runs_larger_serving_batches_eagerly(
     backend = _PagedStubAttentionBackend()
     model = _FakeModel(num_layers=1)
     with patch("xllm.python.model_executor.executor._create_attention_backend", return_value=backend):
-        executor = ModelExecutor(model, {"python_graph_backend": "off"}, max_seqs_per_batch=4)
+        executor = ModelExecutor(model, {"max_seqs_per_batch": 4}, {})
     executor.bind_kv_caches([(torch.zeros(1), torch.zeros(1))])
     executor.eager_runner = EagerRunner(model, backend, torch.device("cpu"))
     runner = DecodeAclGraphRunner(
@@ -1571,20 +1519,10 @@ def test_executor_admits_startup_graphs_and_runs_larger_serving_batches_eagerly(
         assert replay.call_count == 2
 
 
-@patch("xllm.python.model_executor.executor._create_attention_backend", return_value=StubAttentionBackend())
-def test_context_parallel_rejects_data_parallel_combination(_mock_create):
-    with pytest.raises(NotImplementedError, match="Python CP requires dp_size == 1"):
-        ModelExecutor(
-            _FakeModel(num_layers=1),
-            {"cp_size": 2, "dp_size": 2, "python_graph_backend": "off"},
-            max_seqs_per_batch=4,
-        )
-
-
 @patch("xllm.python.model_executor.executor._create_attention_backend")
 def test_mtp_topk_routes_to_acl_graph(mock_create):
     mock_create.return_value = StubAttentionBackend()
-    executor = ModelExecutor(_FakeModel(num_layers=1), {}, max_seqs_per_batch=4)
+    executor = ModelExecutor(_FakeModel(num_layers=1), {"max_seqs_per_batch": 4}, {})
     executor.bind_kv_caches([(torch.zeros(1), torch.zeros(1))])
     graph_runner = create_autospec(DecodeAclGraphRunner, instance=True)
     executor.decode_graph_runner = graph_runner
@@ -1612,21 +1550,26 @@ def test_mtp_topk_routes_to_acl_graph(mock_create):
 
 
 @pytest.mark.parametrize(("backend", "expected_tiers"), [("llm", (4, 32, 129)), ("vlm", (129,))])
-def test_qwen_mtp_capacity_buckets_keep_vlm_on_host_lengths(backend: str, expected_tiers: tuple[int, ...]) -> None:
+@patch("xllm.python.model_executor.executor.current_platform.enum", return_value=PlatformEnum.NPU)
+def test_qwen_mtp_capacity_buckets_keep_vlm_on_host_lengths(
+    _mock_platform: MagicMock, backend: str, expected_tiers: tuple[int, ...]
+) -> None:
     with patch(
         "xllm.python.model_executor.executor._create_attention_backend",
         return_value=_PagedStubAttentionBackend(),
     ):
         executor = ModelExecutor(
             _FakeModel(),
-            {
-                "model_type": "qwen3_5",
-                "kv_capacity_mode": "host" if backend == "vlm" else "device",
-                "num_decode_tokens_per_req": 4,
-                "python_graph_backend": "aclgraph",
-                "max_position_embeddings": 512,
-            },
-            max_seqs_per_batch=2,
+            *split_parallel_config(
+                {
+                    "max_seqs_per_batch": 2,
+                    "model_type": "qwen3_5",
+                    "kv_capacity_mode": "host" if backend == "vlm" else "device",
+                    "num_decode_tokens_per_req": 4,
+                    "enable_graph": True,
+                    "max_position_embeddings": 512,
+                }
+            ),
         )
     runner = executor.decode_graph_runner
     assert isinstance(runner, DecodeAclGraphRunner)
@@ -1640,7 +1583,7 @@ def test_kv_transfer_uses_eager_and_preserves_step_inputs(is_mtp: bool) -> None:
     }
     backend = StubAttentionBackend()
     with patch("xllm.python.model_executor.executor._create_attention_backend", return_value=backend):
-        executor = ModelExecutor(_FakeModel(), config, max_seqs_per_batch=2)
+        executor = ModelExecutor(_FakeModel(), *split_parallel_config({**config, "max_seqs_per_batch": 2}))
     cache = torch.empty(2, 4, 1, 64)
     executor.bind_kv_caches([LayerCache(cache, cache), LayerCache(cache, cache)])
     metadata = SimpleNamespace(q_cu_seq_lens_host_values=[1, 2])
@@ -1671,7 +1614,7 @@ def test_layerwise_load_rejects_incompatible_execution_before_running(invalid: s
     model.model.supports_layerwise_kv_load = invalid != "unsupported"
     model.model.layers = nn.ModuleList([nn.Identity(), nn.Identity()])
     with patch("xllm.python.model_executor.executor._create_attention_backend", return_value=StubAttentionBackend()):
-        executor = ModelExecutor(model, {}, max_seqs_per_batch=2)
+        executor = ModelExecutor(model, {"max_seqs_per_batch": 2}, {})
     executor.bind_kv_caches([LayerCache(None, None), LayerCache(None, None)])
     executor.eager_runner = MagicMock()
     metadata = SimpleNamespace(
@@ -1689,32 +1632,37 @@ def test_layerwise_load_rejects_incompatible_execution_before_running(invalid: s
 
 
 @pytest.mark.parametrize(("dp_size", "local_capacity"), [(1, 16), (2, 12)])
-def test_acl_graph_capacity_preserves_complete_decode_requests(dp_size: int, local_capacity: int) -> None:
-    with patch(
-        "xllm.python.model_executor.executor._create_attention_backend", return_value=StubAttentionBackend()
-    ) as create:
+@patch("xllm.python.model_executor.executor.current_platform.enum", return_value=PlatformEnum.NPU)
+def test_acl_graph_capacity_preserves_complete_decode_requests(
+    _mock_platform: MagicMock, dp_size: int, local_capacity: int
+) -> None:
+    with patch("xllm.python.model_executor.executor._create_attention_backend", return_value=StubAttentionBackend()):
         executor = ModelExecutor(
             _FakeModel(),
-            {
-                "dp_size": dp_size,
-                "num_decode_tokens_per_req": 4,
-                "python_graph_backend": "aclgraph",
-                "max_position_embeddings": 128,
-            },
-            max_seqs_per_batch=5,
-            acl_graph_decode_batch_size_limit=4,
+            *split_parallel_config(
+                {
+                    "max_seqs_per_batch": 5,
+                    "acl_graph_decode_batch_size_limit": 4,
+                    "dp_size": dp_size,
+                    "num_decode_tokens_per_req": 4,
+                    "enable_graph": True,
+                    "max_position_embeddings": 128,
+                }
+            ),
         )
-    assert create.call_args.args[4] == 20
     runner = executor.decode_graph_runner
     assert isinstance(runner, DecodeAclGraphRunner)
     assert runner.max_batch == local_capacity
 
 
 @pytest.mark.parametrize("layer_synchronized", [False, True])
-def test_context_kv_eager_fallback_keeps_cache_and_synchronizer(layer_synchronized: bool) -> None:
+@patch("xllm.python.model_executor.executor.current_platform.enum", return_value=PlatformEnum.NPU)
+def test_context_kv_eager_fallback_keeps_cache_and_synchronizer(
+    _mock_platform: MagicMock, layer_synchronized: bool
+) -> None:
     config = {
         "num_decode_tokens_per_req": 3,
-        "python_graph_backend": "aclgraph",
+        "enable_graph": True,
         "max_position_embeddings": 128,
     }
     model = _FakeModel()
@@ -1723,7 +1671,7 @@ def test_context_kv_eager_fallback_keeps_cache_and_synchronizer(layer_synchroniz
     model.model.context_projection_weight = hidden
     model.model.write_context_kv = MagicMock(return_value=hidden if expected_success else None)
     with patch("xllm.python.model_executor.executor._create_attention_backend", return_value=StubAttentionBackend()):
-        executor = ModelExecutor(model, config, max_seqs_per_batch=2)
+        executor = ModelExecutor(model, *split_parallel_config({**config, "max_seqs_per_batch": 2}))
     cache = torch.empty(2, 4, 2, 64)
     caches = [LayerCache(cache, cache), LayerCache(cache, cache)]
     executor.bind_kv_caches(caches)
@@ -1792,19 +1740,18 @@ class TestDecodeAclGraphWidthKeying:
 def test_block_diffusion_draft_replays_acl_graph(query_width: int) -> None:
     config = {
         "num_decode_tokens_per_req": 3,
-        "max_decode_tokens": 2 * query_width,
+        "decode_batch_width": query_width,
         "max_position_embeddings": 128,
         "enable_graph": True,
-        "python_graph_backend": "aclgraph",
     }
     with (
-        patch("xllm.python.model_executor.executor.current_platform.is_npu", return_value=True),
+        patch("xllm.python.model_executor.executor.current_platform.enum", return_value=PlatformEnum.NPU),
         patch("xllm.python.model_executor.executor.distributed.dcp_group", return_value=None),
         patch(
             "xllm.python.model_executor.executor._create_attention_backend", return_value=_PagedStubAttentionBackend()
         ),
     ):
-        executor = ModelExecutor(_FakeModel(), config, max_seqs_per_batch=2)
+        executor = ModelExecutor(_FakeModel(), *split_parallel_config({**config, "max_seqs_per_batch": 2}))
     runner = executor.decode_graph_runner
     assert isinstance(runner, DecodeAclGraphRunner)
     cache = torch.empty(2, 4, 2, 64)

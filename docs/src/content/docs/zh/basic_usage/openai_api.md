@@ -28,7 +28,6 @@ xllm --model=/path/to/Qwen3-8B \
   --model_impl=python \
   --npu_kernel_backend=TORCH \
   --enable_graph=true \
-  --python_graph_backend=aclgraph \
   --host=127.0.0.1 \
   --port=18000 \
   --master_node_addr=127.0.0.1:9748 \

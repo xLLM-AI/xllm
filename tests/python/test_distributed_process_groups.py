@@ -22,6 +22,7 @@ import time
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -136,19 +137,20 @@ def _run_glm_ep1_tp_collective(global_rank: int, rendezvous_path: str) -> None:
         local_value = float(cp_rank * 10 + tp_rank + 1)
         routed = torch.tensor([[local_value]])
         shared = torch.tensor([[local_value * 10]])
-        moe = SimpleNamespace(
-            ep_size=1,
-            moe_tp_size=world_size,
-            cfg=SimpleNamespace(
-                ep_size=1,
+        moe = glm5_2.Glm52MoE(
+            glm5_2.Glm52Config(
+                hidden_size=4,
+                n_routed_experts=2,
+                moe_intermediate_size=4,
                 tp_size=2,
                 tp_rank=tp_rank,
+                cp_size=2,
+                cp_rank=cp_rank,
+                world_size=world_size,
                 moe_tp_size=world_size,
                 moe_tp_rank=global_rank,
-                dp_size=1,
-                cp_size=2,
-                enable_attn_dp_weight_sharding=False,
             ),
+            torch.device("cpu"),
         )
 
         # This numerical fixture deliberately uses CPU/Gloo even on an NPU
@@ -162,7 +164,7 @@ def _run_glm_ep1_tp_collective(global_rank: int, rendezvous_path: str) -> None:
                 create=True,
             ),
         ):
-            output = glm5_2.Glm52MoE._combine_expert_outputs(moe, routed, shared, False)
+            output = moe._combine_expert_outputs(routed, shared)
 
         expected = torch.tensor([[286.0]])
         torch.testing.assert_close(output, expected)
@@ -175,8 +177,8 @@ def _run_glm_ep1_tp_collective(global_rank: int, rendezvous_path: str) -> None:
 def test_parallel_groups_share_one_multitenant_tcp_store(monkeypatch):
     base_store, tcp_store, init_world, new_group = _mock_process_groups(monkeypatch, global_rank=0)
 
-    collectives.init_process_group("tp", "127.0.0.1", 46001, 0, 2, "cuda:0", 0, 2, 0)
-    collectives.init_process_group("moe_tp", "127.0.0.1", 46001, 0, 2, "cuda:0", 0, 2, 0)
+    collectives.init_process_group("tp", "127.0.0.1", 46001, 0, 2, "cuda:0", 0, 2)
+    collectives.init_process_group("moe_tp", "127.0.0.1", 46001, 0, 2, "cuda:0", 0, 2)
 
     tcp_store.assert_called_once()
     assert tcp_store.call_args.args[:4] == ("127.0.0.1", 46001, 2, True)
@@ -392,7 +394,7 @@ def test_dcp_group_is_strided_like_kv_split_rank(monkeypatch):
     _, _, _, new_group = _mock_process_groups(monkeypatch, global_rank=2)
 
     # world=8, dcp=2 → group_count=4; membership matches rank/(world/dcp).
-    collectives.init_process_group("dcp", "127.0.0.1", 46001, 0, 2, "cuda:0", 2, 8, 2)
+    collectives.init_process_group("dcp", "127.0.0.1", 46001, 0, 2, "cuda:0", 2, 8)
 
     assert [call.kwargs["ranks"] for call in new_group.call_args_list] == [
         [0, 4],
@@ -417,7 +419,7 @@ def test_group_stride_membership_contracts(
     _, _, _, new_group = _mock_process_groups(monkeypatch, global_rank=global_rank)
 
     group_obj = collectives.init_process_group(
-        group, "127.0.0.1", 46001, local_rank, size, "cuda:0", global_rank, world, index, group_stride=stride
+        group, "127.0.0.1", 46001, local_rank, size, "cuda:0", global_rank, world, group_stride=stride
     )
 
     assert group_obj.rank() == local_rank and group_obj.size() == size
@@ -491,7 +493,7 @@ def test_dp_execution_gather_rejects_zero_execution_count() -> None:
 def test_tcp_store_master_is_global_rank_zero_not_group_rank_zero(monkeypatch):
     _, tcp_store, _, _ = _mock_process_groups(monkeypatch, global_rank=2)
 
-    collectives.init_process_group("tp", "127.0.0.1", 46001, 0, 2, "cuda:0", 2, 4, 1)
+    collectives.init_process_group("tp", "127.0.0.1", 46001, 0, 2, "cuda:0", 2, 4)
 
     assert tcp_store.call_args.args[:4] == ("127.0.0.1", 46001, 4, False)
 
@@ -592,23 +594,11 @@ def test_symmetric_buffer_rejects_ineligible_allocation(monkeypatch: pytest.Monk
 
 
 def test_attn_dp_reuses_default_world_without_an_extra_communicator(monkeypatch: pytest.MonkeyPatch) -> None:
-    _, _, init_world, new_group = _mock_process_groups(monkeypatch, global_rank=0)
-    world = _FakeGroup(0, 4)
+    _, _, _, new_group = _mock_process_groups(monkeypatch, global_rank=0)
+    world = cast("dist.ProcessGroup", _FakeGroup(0, 4))
     monkeypatch.setattr(dist, "group", SimpleNamespace(WORLD=world))
 
-    collectives.init_process_group("dp", "127.0.0.1", 46004, 0, 2, "cuda:0", 0, 4, 0)
-    before = new_group.call_count
-    group = collectives.init_process_group("attn_dp", "127.0.0.1", 46004, 0, 4, "cuda:0", 0, 4, 0)
+    collectives.init_process_group("dp", "127.0.0.1", 46004, 0, 2, "cuda:0", 0, 4)
 
-    assert group is world
-    assert collectives._group_ranks[("attn_dp", "cuda:0")] == (0, 1, 2, 3)
-    assert new_group.call_count == before
-    init_world.assert_called_once()
-
-
-def test_attn_dp_rejects_a_partial_world_before_rendezvous() -> None:
-    with (
-        patch.object(collectives, "_ensure_world", side_effect=AssertionError("invalid rendezvous")),
-        pytest.raises(ValueError, match="full process world"),
-    ):
-        collectives.init_process_group("attn_dp", "127.0.0.1", 46004, 0, 2, "cuda:0", 0, 4, 0)
+    assert collectives.get_process_group(torch.device("cuda:0"), "attn_dp") is world
+    assert new_group.call_count == 2

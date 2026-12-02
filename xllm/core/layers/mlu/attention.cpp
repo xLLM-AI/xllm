@@ -75,7 +75,7 @@ std::tuple<torch::Tensor, std::optional<torch::Tensor>> AttentionImpl::forward(
   }
 
   bool only_prefill =
-      attn_metadata.is_prefill || attn_metadata.is_chunked_prefill;
+      attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill();
   int64_t num_kv_heads = (enable_mla && !only_prefill) ? 1 : num_kv_heads_;
   torch::Tensor k_cache = kv_cache.get_k_cache();
   std::optional<torch::Tensor> v_cache;
@@ -156,10 +156,10 @@ void AttentionImpl::prefill_forward(
   output = output.view({-1, num_heads_, head_size_v});
 
   std::optional<torch::Tensor> block_tables = std::nullopt;
-  if (attn_metadata.is_prefill) {
+  if (attn_metadata.is_prefill()) {
     key = key.view({-1, num_kv_heads_, head_size_});
     value = value.view({-1, num_kv_heads_, head_size_v});
-  } else if (attn_metadata.is_chunked_prefill) {
+  } else if (attn_metadata.is_chunked_prefill()) {
     // For chunked prefill with quantized KV cache, we need to dequantize first
     if (k_cache_scale.has_value() && k_cache_scale->defined() &&
         k_cache_scale->numel() > 0) {
@@ -235,7 +235,7 @@ void AttentionImpl::prefill_forward(
                                    /*v_quant_scale=*/std::nullopt,
                                    /*out_quant_scale=*/std::nullopt,
                                    block_tables,
-                                   attn_metadata.max_query_len,
+                                   attn_metadata.max_query_len(),
                                    attn_metadata.max_seq_len,
                                    scale_,
                                    /*is_causal=*/true,

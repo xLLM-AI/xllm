@@ -58,7 +58,6 @@ AttentionMetadata build_expanded_decode_metadata(
   decode_meta.kv_seq_lens = expanded.kv_seq_lens;
   decode_meta.qo_indptr =
       torch::arange(0, expanded_batch + 1, expanded_int_options);
-  decode_meta.max_query_len = 1;
   // Host mirrors live under fa3_metadata after the common metadata move.
   decode_meta.fa3_metadata.paged_kv_indptr_host = torch::Tensor();
   decode_meta.fa3_metadata.paged_kv_indices_host = torch::Tensor();
@@ -176,8 +175,8 @@ FlashInferAttentionImpl::forward(const AttentionMetadata& attn_metadata,
         << attn_metadata.slot_mapping.sizes() << ", key=" << key.sizes()
         << ", value=" << value.sizes() << ", k_cache=" << k_cache.sizes()
         << ", v_cache=" << v_cache.sizes()
-        << ", is_prefill=" << attn_metadata.is_prefill
-        << ", is_chunked_prefill=" << attn_metadata.is_chunked_prefill;
+        << ", is_prefill=" << attn_metadata.is_prefill()
+        << ", is_chunked_prefill=" << attn_metadata.is_chunked_prefill();
     xllm::kernel::ReshapePagedCacheParams reshape_paged_cache_params;
     reshape_paged_cache_params.key = key;
     reshape_paged_cache_params.value = value;
@@ -187,13 +186,12 @@ FlashInferAttentionImpl::forward(const AttentionMetadata& attn_metadata,
     xllm::kernel::reshape_paged_cache(reshape_paged_cache_params);
   }
 
-  if (attn_metadata.is_prefill) {
+  if (attn_metadata.is_prefill()) {
     prefill_forward(
         attn_metadata, query, key, value, output, output_lse, k_cache, v_cache);
-  } else if (attn_metadata.is_chunked_prefill &&
+  } else if ((attn_metadata.batch_forward_type.is_chunked_prefill() ||
+              attn_metadata.batch_forward_type.is_mixed()) &&
              !attn_metadata.expanded_decode.block_table.defined() &&
-             !(attn_metadata.batch_forward_type.is_decode() &&
-               attn_metadata.max_query_len > 1) &&
              (!attn_metadata.plan_info ||
               attn_metadata.plan_info->uri.find(/*s=*/"batch_decode") ==
                   std::string::npos)) {
@@ -251,7 +249,7 @@ void FlashInferAttentionImpl::prefill_forward(
         << "XLLM_USE_FA3=1 requires q_cu_seq_lens";
     CHECK(attn_metadata.kv_cu_seq_lens.defined())
         << "XLLM_USE_FA3=1 requires kv_cu_seq_lens";
-    CHECK_GT(attn_metadata.max_query_len, 0)
+    CHECK_GT(attn_metadata.max_query_len(), 0)
         << "XLLM_USE_FA3=1 requires max_query_len > 0";
     CHECK_GT(attn_metadata.max_seq_len, 0)
         << "XLLM_USE_FA3=1 requires max_seq_len > 0";
@@ -271,14 +269,13 @@ void FlashInferAttentionImpl::prefill_forward(
     // flash_attn_with_kvcache is reserved for an actual cached prefix (or a
     // later chunk). Merely having a block table is not evidence of a prefix --
     // xLLM allocates one for every request before the first forward.
+    const auto& query_lengths = attn_metadata.q_seq_lens_vec();
     bool has_cached_prefix = true;
-    if (attn_metadata.q_seq_lens_vec.size() ==
-            attn_metadata.kv_seq_lens_vec.size() &&
-        !attn_metadata.q_seq_lens_vec.empty()) {
+    if (!query_lengths.empty() &&
+        query_lengths.size() == attn_metadata.kv_seq_lens_vec.size()) {
       has_cached_prefix = false;
-      for (size_t i = 0; i < attn_metadata.q_seq_lens_vec.size(); ++i) {
-        if (attn_metadata.kv_seq_lens_vec[i] >
-            attn_metadata.q_seq_lens_vec[i]) {
+      for (size_t i = 0; i < query_lengths.size(); ++i) {
+        if (attn_metadata.kv_seq_lens_vec[i] > query_lengths[i]) {
           has_cached_prefix = true;
           break;
         }
@@ -329,7 +326,7 @@ void FlashInferAttentionImpl::prefill_forward(
             static_cast<int32_t>(num_kv_heads_),
             static_cast<int32_t>(head_size_),
             static_cast<int32_t>(head_size_),
-            static_cast<int32_t>(attn_metadata.max_query_len),
+            static_cast<int32_t>(attn_metadata.max_query_len()),
             static_cast<int32_t>(attn_metadata.max_seq_len),
             static_cast<int32_t>(sliding_window_),
             cu_seqlens_q,
@@ -370,7 +367,7 @@ void FlashInferAttentionImpl::prefill_forward(
           seqused_k,
           attn_metadata.block_table,
           scheduler_metadata,
-          /*max_seqlen_q=*/attn_metadata.max_query_len,
+          /*max_seqlen_q=*/attn_metadata.max_query_len(),
           /*sliding_window=*/sliding_window_,
           scale_,
           output,
@@ -412,7 +409,7 @@ void FlashInferAttentionImpl::prefill_forward(
         value_contiguous,
         q_cu_seq_lens,
         kv_cu_seq_lens,
-        /*max_seqlen_q=*/attn_metadata.max_query_len,
+        /*max_seqlen_q=*/attn_metadata.max_query_len(),
         /*max_seqlen_k=*/attn_metadata.max_seq_len,
         scale_,
         output,
@@ -587,7 +584,9 @@ void FlashInferAttentionImpl::decoder_forward(
       const int32_t max_seqlen_k =
           static_cast<int32_t>(decode_attn.max_seq_len);
       const int32_t max_seqlen_q =
-          static_cast<int32_t>(std::max<int64_t>(decode_attn.max_query_len, 1));
+          expanded_decode_meta
+              ? 1
+              : std::max<int64_t>(attn_metadata.max_query_len(), /*b=*/1);
       CHECK_GT(max_seqlen_k, 0)
           << "FA3 decode requires attn_metadata.max_seq_len > 0";
 

@@ -43,6 +43,7 @@ limitations under the License.
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/model/model_type.h"
 #include "core/framework/model_loader/model_loader.h"
+#include "core/framework/speculative/draft_config.h"
 #include "core/kv_cache/layout/kv_cache_capacity.h"
 #include "core/kv_cache/layout/kv_cache_shape.h"
 #include "core/kv_cache/manager/kv_cache_manager_factory.h"
@@ -228,7 +229,13 @@ bool VLMEngine::init(
 bool VLMEngine::init_model(MasterStatus master_status,
                            const ModelInitCallback& prepare_model) {
   const std::string& model_path = options_.model_path();
-  auto model_loader = ModelLoader::create(model_path, options_.backend());
+  auto model_loader = ModelLoader::create(
+      model_path,
+      options_.backend(),
+      options_.num_speculative_tokens() > 0
+          ? build_target_model_args_adapter(options_.speculative_algorithm(),
+                                            options_.draft_model_path())
+          : ModelArgsAdapter{});
   LOG(INFO) << "Initializing model from: " << model_path;
 
   tokenizer_ = model_loader->tokenizer();

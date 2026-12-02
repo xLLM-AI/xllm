@@ -131,7 +131,7 @@ def test_load_weights_routes_compressor_aliases_through_loader(
     model.model = SimpleNamespace(layers=[layer])
     monkeypatch.setattr(model, "_load_dsv4_dense_mlp", lambda *_args: None)
 
-    model.load_weights({}, tp_rank=0, tp_size=1)
+    model.load_weights([])
 
     torch.testing.assert_close(
         loader.loaded["model.layers.0.self_attn.cmp_wkv.weight"],

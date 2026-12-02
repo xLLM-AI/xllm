@@ -165,7 +165,7 @@ void MRotaryEmbeddingImpl::forward(torch::Tensor& q,
     rotary_params.interleaved = interleaved_;
     rotary_params.discrete = false;
     rotary_params.max_query_len =
-        std::max<int64_t>(attn_metadata.max_query_len, 1);
+        std::max<int64_t>(attn_metadata.max_query_len(), /*b=*/1);
     xllm::kernel::apply_rotary(rotary_params);
 
     q = (q.dim() == 2) ? rotary_params.q.squeeze(1) : rotary_params.q;
@@ -174,7 +174,7 @@ void MRotaryEmbeddingImpl::forward(torch::Tensor& q,
   }
 
   bool only_prefill =
-      (attn_metadata.is_prefill || attn_metadata.is_chunked_prefill);
+      (attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill());
   if (!only_prefill || mrope_section_.empty()) {
     torch::Tensor position_ids = positions;
     if (positions.dim() == 2) {
@@ -184,8 +184,8 @@ void MRotaryEmbeddingImpl::forward(torch::Tensor& q,
                                         k,
                                         position_ids,
                                         attn_metadata.q_cu_seq_lens,
-                                        attn_metadata.max_query_len,
-                                        attn_metadata.is_prefill);
+                                        attn_metadata.max_query_len(),
+                                        attn_metadata.is_prefill());
   }
 
   int64_t num_tokens = positions.size(-1);

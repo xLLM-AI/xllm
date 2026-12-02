@@ -84,9 +84,14 @@ def _make_vlm(kind: str, device: torch.device) -> DeepseekOCRForCausalLM | Glm5N
         nn.Module.__init__(model)
         model.model = DeepseekOCRModel(
             DeepseekOCRConfig(
-                hidden_size=4, n_layers=0, n_heads=1, head_dim=4, vocab_size=16, max_position_embeddings=16
+                hidden_size=4,
+                n_layers=0,
+                n_heads=1,
+                head_dim=4,
+                vocab_size=16,
+                max_position_embeddings=16,
+                dtype=torch.float32,
             ),
-            dtype=torch.float32,
             device=device,
         )
         # OCR's final fused norm requires the first layer's residual stream.
@@ -95,12 +100,9 @@ def _make_vlm(kind: str, device: torch.device) -> DeepseekOCRForCausalLM | Glm5N
         model = Glm5NextVLModel.__new__(Glm5NextVLModel)
         nn.Module.__init__(model)
         model.model = Glm5NextModel(
-            Glm5NextConfig(hidden_size=4, n_layers=0, n_heads=1, vocab_size=16),
-            dtype=torch.float32,
+            Glm5NextConfig(hidden_size=4, n_layers=0, n_heads=1, vocab_size=16, dtype=torch.float32),
             device=device,
         )
-        model.language_model = model.model
-        model._hidden_rot = None
     model.image_token_id = 3
     with torch.no_grad():
         model.model.embed_tokens.weight.copy_(torch.arange(64, dtype=torch.float32, device=device).view(16, 4) + 1)

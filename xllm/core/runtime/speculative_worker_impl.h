@@ -148,8 +148,6 @@ class SpeculativeWorkerImpl : public WorkerImpl {
     return false;
   }
 
-  virtual void apply_target_model_overrides(ModelArgs&) const;
-
   // Algorithm-specific virtual methods for subclasses to implement
   virtual std::optional<ForwardOutput> step_prefill(
       const TargetInput& input) = 0;

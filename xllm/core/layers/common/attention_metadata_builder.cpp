@@ -158,28 +158,24 @@ void materialize_linear_state_validity(
     const std::optional<torch::Device>& device,
     const AttentionMetadataBuildOptions& build_options,
     AttentionMetadata& attn_metadata) {
-  const bool needs_initial_states =
-      (build_options.is_draft_engine ||
-       !attn_metadata.batch_forward_type.is_decode()) &&
-      (attn_metadata.is_prefill || attn_metadata.is_chunked_prefill);
-  if (!needs_initial_states) {
+  const auto forward_type = attn_metadata.batch_forward_type;
+  if (!forward_type.no_decode() && !forward_type.is_mixed()) {
     return;
   }
 
   const int64_t mask_rows =
       static_cast<int64_t>(params.linear_state_validity_mask.size());
-  // Dense batches retain -1 linear-state rows; only real slots require a mask.
-  const bool has_linear_state_rows =
-      std::any_of(params.embedding.linear_state_ids.begin(),
-                  params.embedding.linear_state_ids.end(),
-                  [](int32_t linear_state_id) { return linear_state_id >= 0; });
-  if (!attn_metadata.is_dummy && mask_rows == 0) {
-    CHECK(!has_linear_state_rows)
+  if (mask_rows == 0 && !attn_metadata.is_dummy) {
+    // Dense batches use -1 for rows without linear state.
+    CHECK(std::none_of(
+        params.embedding.linear_state_ids.begin(),
+        params.embedding.linear_state_ids.end(),
+        [](int32_t linear_state_id) { return linear_state_id >= 0; }))
         << "linear-state metadata requires a canonical validity mask";
     return;
   }
 
-  if (!(attn_metadata.is_dummy && mask_rows == 0)) {
+  if (mask_rows != 0) {
     int64_t metadata_rows = mask_rows;
     if (!params.embedding.linear_state_ids.empty()) {
       metadata_rows =
@@ -208,7 +204,7 @@ void materialize_linear_state_validity(
   }
   options = options.dtype(torch::kBool);
   attn_metadata.has_initial_states =
-      attn_metadata.is_dummy && mask_rows == 0
+      mask_rows == 0
           ? torch::zeros({1}, options)
           : torch::tensor(params.linear_state_validity_mask, options);
 }
@@ -224,10 +220,7 @@ AttentionMetadata build_common_attention_metadata(
   const auto forward_type = params.meta.batch_forward_type;
   attn_metadata.batch_forward_type = forward_type;
   attn_metadata.is_causal = params.attention.host.is_causal_;
-  attn_metadata.is_prefill = forward_type.is_prefill();
-  attn_metadata.is_chunked_prefill =
-      forward_type.is_mixed() || forward_type.is_chunked_prefill() ||
-      (forward_type.is_decode() && params.meta.q_max_seq_len > 1);
+  attn_metadata.is_dummy = params.meta.q_max_seq_len == 0;
 #if defined(USE_MUSA)
   if (params.attn_metadata != nullptr) {
     attn_metadata.fa3_metadata = params.attn_metadata->fa3_metadata;
@@ -241,7 +234,6 @@ AttentionMetadata build_common_attention_metadata(
     attn_metadata.kv_cu_seq_lens =
         util::make_query_start_loc(params.attention.device.kv_seq_lens);
   }
-  attn_metadata.max_query_len = params.meta.q_max_seq_len;
   attn_metadata.max_seq_len = params.meta.kv_max_seq_len;
   if (!params.attention.host.kv_seq_lens.empty()) {
     attn_metadata.total_kv_len =
@@ -250,7 +242,7 @@ AttentionMetadata build_common_attention_metadata(
                         int64_t{0});
   }
   attn_metadata.kv_seq_lens_vec = params.attention.host.kv_seq_lens;
-  attn_metadata.q_seq_lens_vec = params.attention.host.q_seq_lens;
+  attn_metadata.set_query_lengths(params.attention.host.q_seq_lens);
   attn_metadata.slot_mapping = params.attention.device.new_cache_slots;
   attn_metadata.shared_full_block_table =
       params.attention.device.shared_full_block_table;
@@ -297,10 +289,6 @@ AttentionMetadata build_common_attention_metadata(
     // ACL graph mode: use CustomPagedAttention with tiling_data on device
     attn_metadata.paged_attention_tiling_data = params.graph.tiling_data;
   }
-  if (!params.attention.host.q_seq_lens.empty()) {
-    attn_metadata.q_seq_lens_host =
-        torch::tensor(params.attention.host.q_seq_lens, torch::kInt);
-  }
   if (!params.attention.host.kv_seq_lens.empty()) {
     attn_metadata.kv_seq_lens_host =
         torch::tensor(params.attention.host.kv_seq_lens, torch::kInt);
@@ -319,11 +307,9 @@ AttentionMetadata build_common_attention_metadata(
     attn_metadata.kv_cu_seq_lens_host_vec =
         util::cu_num_tokens<int64_t>(params.attention.host.kv_seq_lens);
   }
-  const bool needs_fia_mask =
-      (attn_metadata.is_prefill || attn_metadata.is_chunked_prefill) &&
-      params.graph.expanded_kv_seq_lens_vec.empty() &&
-      !(forward_type.is_decode() && build_options.is_draft_engine);
-  if (needs_fia_mask) {
+  if (build_options.materialize_fia_attn_mask_ &&
+      (attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill()) &&
+      params.graph.expanded_kv_seq_lens_vec.empty()) {
     constexpr int64_t kFiaSplitFuseMaskSize = 2048;
     torch::Device mask_device = torch::kCPU;
     if (params.attention.device.q_seq_lens.defined()) {
@@ -344,7 +330,7 @@ AttentionMetadata build_common_attention_metadata(
   attn_metadata.prefill_without_cache = params.prefill_without_cache;
 
   // MLA-family MLU paths require per-sequence q/kv lengths during prefill.
-  if (!attn_metadata.is_prefill || enable_mla) {
+  if (!attn_metadata.is_prefill() || enable_mla) {
     attn_metadata.block_table = params.attention.device.block_tables;
 #if !defined(USE_NPU) && !defined(USE_CUDA) && !defined(USE_MUSA)
     attn_metadata.kv_seq_lens = params.attention.device.kv_seq_lens;
@@ -375,7 +361,6 @@ AttentionMetadata build_common_attention_metadata(
   }
 #endif
 
-  attn_metadata.is_dummy = (params.meta.q_max_seq_len == 0);
   if (attn_metadata.is_dummy) {
     torch::TensorOptions options =
         int32_options_like(params.attention.device.new_cache_slots,
@@ -387,18 +372,18 @@ AttentionMetadata build_common_attention_metadata(
              "undefined";
       options = options.device(device.value());
     }
-    attn_metadata.slot_mapping = torch::zeros({1}, options);
     attn_metadata.q_cu_seq_lens = torch::arange(2, options);
     attn_metadata.kv_cu_seq_lens = torch::arange(2, options);
     attn_metadata.q_seq_lens = torch::ones({1}, options);
+    attn_metadata.slot_mapping =
+        torch::full_like(attn_metadata.q_seq_lens, kPadSlotId);
     attn_metadata.kv_seq_lens = torch::ones({1}, options);
-    attn_metadata.q_seq_lens_vec = {1};
+    attn_metadata.set_query_lengths(/*lengths=*/{1});
     attn_metadata.kv_seq_lens_vec = {1};
     attn_metadata.paged_kv_indptr = torch::arange(2, options);
     attn_metadata.paged_kv_indices = torch::zeros({1}, options);
     attn_metadata.paged_kv_last_page_len = torch::ones({1}, options);
     attn_metadata.block_table = torch::zeros({1, 1}, options);
-    attn_metadata.max_query_len = 1;
     attn_metadata.max_seq_len = std::max<int64_t>(attn_metadata.max_seq_len, 1);
     attn_metadata.total_kv_len = 1;
   }
@@ -415,7 +400,7 @@ AttentionMetadata build_common_attention_metadata(
 #endif
 
 #if defined(USE_CUDA) || defined(USE_MUSA)
-  if ((attn_metadata.is_prefill || attn_metadata.is_chunked_prefill) &&
+  if ((attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill()) &&
       !attn_metadata.enable_cuda_graph) {
 #if defined(USE_CUDA)
     attn_metadata.qo_indptr =
@@ -443,6 +428,37 @@ AttentionMetadata build_common_attention_metadata(
 }
 
 }  // namespace
+
+AttentionMetadata::HostQueryLengths::HostQueryLengths(
+    std::vector<int32_t> lengths)
+    : values_(std::move(lengths)), maximum_(util::max_len(values_)) {}
+
+void AttentionMetadata::set_query_lengths(std::vector<int32_t> lengths) {
+  if (lengths.empty()) {
+    host_query_lengths_.reset();
+    return;
+  }
+  host_query_lengths_ = std::make_shared<HostQueryLengths>(std::move(lengths));
+}
+
+torch::Tensor AttentionMetadata::query_lengths_host_tensor() const {
+  if (!host_query_lengths_) {
+    return {};
+  }
+  auto& lengths = host_query_lengths_->values_;
+  return torch::from_blob(
+      lengths.data(),
+      {static_cast<int64_t>(lengths.size())},
+      [owner = host_query_lengths_](void*) mutable { owner.reset(); },
+      torch::TensorOptions()
+          .dtype(/*dtype=*/torch::kInt32)
+          .device(/*device=*/torch::kCPU));
+}
+
+void AttentionMetadata::use_query_layout(const AttentionMetadata& source) {
+  q_cu_seq_lens = source.q_cu_seq_lens;
+  host_query_lengths_ = source.host_query_lengths_;
+}
 
 AttentionMetadata AttentionMetadataBuilder::build(
     const ModelParamsView& params,
@@ -494,8 +510,8 @@ torch::Tensor AttentionMetadataBuilder::build_chunk_indices(
 bool AttentionMetadataBuilder::build_linear_prefill(
     AttentionMetadata& attn_metadata,
     int64_t block_size) {
-  if (attn_metadata.batch_forward_type.is_decode() ||
-      (!attn_metadata.is_prefill && !attn_metadata.is_chunked_prefill)) {
+  const auto forward_type = attn_metadata.batch_forward_type;
+  if (!forward_type.no_decode() && !forward_type.is_mixed()) {
     return false;
   }
 

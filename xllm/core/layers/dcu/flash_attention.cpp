@@ -48,7 +48,7 @@ void FlashAttentionImpl::paged_forward(const AttentionMetadata& attn_metadata,
                                        torch::Tensor& output,
                                        const torch::Tensor& k_cache,
                                        const torch::Tensor& v_cache) {
-  const bool is_prefill = attn_metadata.is_prefill;
+  const bool is_prefill = attn_metadata.is_prefill();
 
   auto kv_seq_lens = (is_prefill && !attn_metadata.kv_seq_lens.defined()
                           ? torch::diff(attn_metadata.kv_cu_seq_lens)
@@ -80,7 +80,7 @@ void FlashAttentionImpl::paged_forward(const AttentionMetadata& attn_metadata,
                                  ? attn_metadata.qo_indptr
                                  : attn_metadata.q_cu_seq_lens;
   const int32_t max_query_len = static_cast<int32_t>(
-      std::max<int64_t>(/*a=*/1, attn_metadata.max_query_len));
+      std::max<int64_t>(/*a=*/1, attn_metadata.max_query_len()));
   output.copy_(kernel::dcu::flash_attention_paged_forward(
       query,
       k_cache,
@@ -111,7 +111,7 @@ FlashAttentionImpl::forward(const AttentionMetadata& attn_metadata,
   }
 
   const bool use_dense = attn_metadata.use_dense_flash_attention;
-  CHECK(!use_dense || attn_metadata.is_prefill)
+  CHECK(!use_dense || attn_metadata.is_prefill())
       << "dense flash-attn C API is only supported for prefill";
 
   // Reshape inputs
@@ -129,7 +129,7 @@ FlashAttentionImpl::forward(const AttentionMetadata& attn_metadata,
             .contiguous(),
         attn_metadata.kv_cu_seq_lens.to(query.device(), /*dtype=*/torch::kInt32)
             .contiguous(),
-        attn_metadata.max_query_len,
+        attn_metadata.max_query_len(),
         attn_metadata.max_seq_len,
         scale_,
         attn_metadata.is_causal));
@@ -152,7 +152,7 @@ FlashAttentionImpl::forward(const AttentionMetadata& attn_metadata,
   reshape_paged_cache_params.slot_mapping = attn_metadata.slot_mapping;
   xllm::kernel::reshape_paged_cache(reshape_paged_cache_params);
 
-  if (attn_metadata.is_prefill) {
+  if (attn_metadata.is_prefill()) {
     return kernel::dcu::prefill_with_optional_piecewise_capture(
         [this, attn_metadata, query, output, k_cache, v_cache](
             const kernel::dcu::AttentionReplayParams& params) mutable {

@@ -218,15 +218,8 @@ void scatter_by_slot(torch::Tensor& cache,
   auto value_slice =
       value_2d.slice(/*dim=*/0, /*start=*/0, /*end=*/update_rows);
 
-  CHECK_GT(cache_2d.size(/*dim=*/0), 0)
-      << "scatter_by_slot requires cache rows > 0, cache " << cache.sizes();
-
-  auto safe_slots = slots_slice.clamp_min(/*min=*/0);
-  auto valid_mask = slots_slice.ge(/*other=*/0).unsqueeze(/*dim=*/1);
-  auto old_values = cache_2d.index_select(/*dim=*/0, safe_slots);
-  auto safe_values = torch::where(valid_mask, value_slice, old_values);
   xllm::kernel::npu::scatter_nd_update(
-      cache_2d, safe_slots.reshape(/*shape=*/{-1, 1}), safe_values);
+      cache_2d, slots_slice.reshape(/*shape=*/{-1, 1}), value_slice);
 }
 
 // Pack prefill TND KV [total_tokens, n, d] into temporary PA_ND blocks

@@ -24,7 +24,7 @@ limitations under the License.
 #include <tuple>
 
 namespace xllm::layer {
-struct AttentionMetadata;
+class AttentionMetadata;
 }
 
 namespace xllm::kernel::dcu {
