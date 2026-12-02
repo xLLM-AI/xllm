@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 
 from collections.abc import Callable, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from math import prod
 
@@ -35,6 +36,7 @@ def _fp32(_name: str) -> torch.dtype:
 
 class MiniMaxH3VideoDecoder(AutoencoderKLMiniMaxH3):
     _tile_parallel: TileParallel
+    _decode_fp16: bool
 
     def _decode_clip(self, latent: torch.Tensor) -> torch.Tensor:
         ratio = self.spatial_compression_ratio
@@ -69,20 +71,26 @@ class MiniMaxH3VideoDecoder(AutoencoderKLMiniMaxH3):
     def decode_pixels(self, latents: torch.Tensor) -> torch.Tensor:
         mean = latents.new_tensor(self.config.latents_mean).view(1, -1, 1, 1, 1)
         std = latents.new_tensor(self.config.latents_std).view(1, -1, 1, 1, 1)
-        decoded = self.decode(latents * std + mean, return_dict=False)[0]
+        latents = latents * std + mean
+        autocast = (
+            torch.autocast(device_type=latents.device.type, dtype=torch.float16) if self._decode_fp16 else nullcontext()
+        )
+        with autocast:
+            decoded = self.decode(latents, return_dict=False)[0]
         pixel_mean = decoded.new_tensor((0.485, 0.456, 0.406)).view(1, 3, 1, 1, 1)
         pixel_std = decoded.new_tensor((0.229, 0.224, 0.225)).view(1, 3, 1, 1, 1)
         return decoded.mul_(pixel_std).add_(pixel_mean).clamp_(0, 1).permute(0, 2, 1, 3, 4).contiguous()
 
 
 def load_video_decoder(
-    path: str, shards: Sequence[StateDictShard], device: torch.device, group: TileParallel
+    path: str, shards: Sequence[StateDictShard], device: torch.device, group: TileParallel, *, decode_fp16: bool = False
 ) -> MiniMaxH3VideoDecoder:
     config = MiniMaxH3VideoDecoder.load_config(path)
     with torch.device("meta"):
         model = MiniMaxH3VideoDecoder.from_config(config)
     del model.encoder, model.quant_conv
     model._tile_parallel = group
+    model._decode_fp16 = decode_fp16
     load_component_weights(model, shards, device, _fp32)
     head_dim = int(model.config.decoder_attention_head_dim * model.config.decoder_rope_dim_ratio)
     model.decoder.rope = MiniMaxH3VideoRotaryPosEmbed(head_dim, theta=model.config.decoder_rope_theta).to(device)

@@ -142,6 +142,12 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
       }),
       py::arg("laser_attention_enabled") =
           DiTConfig::get_instance().dit_laser_attention_enabled());
+#if defined(USE_NPU)
+  if (context.model_type() == "MiniMaxH3ModularPipeline" &&
+      DiTConfig::get_instance().dit_h3_video_vae_fp16()) {
+    pipeline_.attr("enable_video_vae_fp16")();
+  }
+#endif
   if (context.model_type() == "MiniMaxH3ModularPipeline" ||
       context.model_type() == "WanImageToVideoPipeline") {
     CHECK_EQ(parallel.cfg_size(), 1);

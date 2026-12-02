@@ -196,6 +196,7 @@ class MiniMaxH3Pipeline:
         self._cache_reduce_mean = None
         self._device = torch.device(device)
         self._laser_attention_enabled = laser_attention_enabled
+        self._video_vae_fp16 = False
         self._is_driver = is_driver
         self._tp = TensorParallel(tp_rank, tp_size, tp_reduce, tp_gather)
         self._sp = SequenceParallel(sp_rank, sp_size, sp_gather, sp_exchange)
@@ -207,6 +208,9 @@ class MiniMaxH3Pipeline:
 
     def set_cache_reduce_mean(self, callback: Callable[[torch.Tensor], torch.Tensor]) -> None:
         self._cache_reduce_mean = callback
+
+    def enable_video_vae_fp16(self) -> None:
+        self._video_vae_fp16 = True
 
     def checkpoint_components(self) -> tuple[ComponentLoad, ...]:
         return (
@@ -223,7 +227,9 @@ class MiniMaxH3Pipeline:
                 path, shards, self._device, self._tp, self._sp, laser_attention_enabled=self._laser_attention_enabled
             )
         elif name == "vae":
-            self._video_decoder = load_video_decoder(path, shards, self._device, self._tiles)
+            self._video_decoder = load_video_decoder(
+                path, shards, self._device, self._tiles, decode_fp16=self._video_vae_fp16
+            )
         elif name == "audio_vae":
             self._audio_geometry = load_audio_geometry(path)
             if self._is_driver:
