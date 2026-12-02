@@ -50,7 +50,6 @@ limitations under the License.
 #include "framework/model_loader/model_loader.h"
 #include "models/model_registry.h"
 #include "runtime/llm_worker_impl.h"
-#include "runtime/vlm_worker_impl.h"
 #include "runtime/worker_memory_resources.h"
 #include "util/hash_util.h"
 #include "util/utils.h"
@@ -103,7 +102,7 @@ DraftModelSpecWorkerImpl<TargetInput>::build_draft_kv_cache_layout(
 #if defined(USE_NPU)
 template <typename TargetInput>
 void DraftModelSpecWorkerImpl<TargetInput>::prepare_draft_padding(
-    typename SpeculativeWorkerImpl<TargetInput>::TargetModelParams& params,
+    LlmModelParams& params,
     bool acquire_graph_capture_lock) {
   if (!draft_impl_->uses_npu_dp_ep_padding()) {
     return;
@@ -226,19 +225,15 @@ DraftModelSpecWorkerImpl<TargetInput>::DraftModelSpecWorkerImpl(
           }(),
           worker_type),
       draft_impl_([&] {
-        auto prepare_input = [this](TargetInput& input) {
+        auto prepare_input = [this](LlmForwardInput& input) {
           ::xllm::prepare_dummy_input(input, *draft_impl_);
 #if defined(USE_NPU)
           prepare_draft_padding(input.input_params);
 #endif
         };
-        using DraftWorker =
-            std::conditional_t<std::is_same_v<TargetInput, VlmForwardInput>,
-                               VLMWorkerImpl,
-                               LLMWorkerImpl>;
         return std::make_unique<
-            SpeculativeModelWorkerImpl<DraftWorker,
-                                       TargetInput,
+            SpeculativeModelWorkerImpl<LLMWorkerImpl,
+                                       LlmForwardInput,
                                        decltype(prepare_input)>>(
             std::move(prepare_input),
             draft_parallel_args,
@@ -623,8 +618,8 @@ DraftModelSpecWorkerImpl<TargetInput>::step_no_sync(
 template <typename TargetInput>
 std::optional<ForwardOutput>
 DraftModelSpecWorkerImpl<TargetInput>::run_draft_forward(
-    const TargetInput& input,
-    TargetInput& draft_forward_input,
+    const LlmForwardInput& input,
+    LlmForwardInput& draft_forward_input,
     Stream* prepare_stream) {
   return step_no_sync(*draft_impl_, input, draft_forward_input, prepare_stream);
 }
@@ -762,6 +757,12 @@ void DraftModelSpecWorkerImpl<TargetInput>::update_decode_step_input(
 
 template std::optional<ForwardOutput> DraftModelSpecWorkerImpl<
     LlmForwardInput>::step_no_sync(WorkerImpl&,
+                                   const LlmForwardInput&,
+                                   LlmForwardInput&,
+                                   Stream*,
+                                   WorkerImpl::ForwardCompletion);
+template std::optional<ForwardOutput> DraftModelSpecWorkerImpl<
+    VlmForwardInput>::step_no_sync(WorkerImpl&,
                                    const LlmForwardInput&,
                                    LlmForwardInput&,
                                    Stream*,

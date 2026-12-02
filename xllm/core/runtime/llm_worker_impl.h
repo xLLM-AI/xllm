@@ -57,6 +57,11 @@ class LLMWorkerImpl : public WorkerImpl {
       ForwardCompletion completion = ForwardCompletion::CALLER_MANAGED,
       const std::function<void()>& prepare_sampling = {});
 
+  bool write_context_kv(const torch::Tensor& target_hidden,
+                        const torch::Tensor& positions,
+                        const torch::Tensor& slots,
+                        const ModelParamsView& params);
+
  protected:
   std::optional<ForwardOutput> step_for_schedule_overlap(
       const LlmForwardInput& input,

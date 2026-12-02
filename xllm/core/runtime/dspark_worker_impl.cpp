@@ -39,14 +39,15 @@ limitations under the License.
 namespace xllm {
 
 template <typename TargetInput>
-DSparkWorkerImpl<TargetInput>::DSparkWorkerImpl(const ParallelArgs& parallel_args,
-                                   const torch::Device& device,
-                                   const runtime::Options& options)
+DSparkWorkerImpl<TargetInput>::DSparkWorkerImpl(
+    const ParallelArgs& parallel_args,
+    const torch::Device& device,
+    const runtime::Options& options)
     : DFlashWorkerImpl<TargetInput>(parallel_args, device, options) {}
 
 template <typename TargetInput>
 bool DSparkWorkerImpl<TargetInput>::prepare_draft_padding_tokens(
-    TargetInput& query_input) {
+    LlmForwardInput& query_input) {
   if (!ModelConfig::is_python_model_impl(options_.model_impl())) {
     return false;
   }
@@ -99,13 +100,14 @@ torch::Tensor DSparkWorkerImpl<TargetInput>::build_draft_logits_indices(
 }
 
 template <typename TargetInput>
-std::pair<torch::Tensor, torch::Tensor> DSparkWorkerImpl<TargetInput>::run_decode_draft(
+std::pair<torch::Tensor, torch::Tensor>
+DSparkWorkerImpl<TargetInput>::run_decode_draft(
     const TargetInput& input,
     TargetInput& validate_input,
-    TargetInput& draft_forward_input) {
+    LlmForwardInput& draft_forward_input) {
   Timer draft_timer;
 
-  auto query_input = make_draft_input(input);
+  auto query_input = make_draft_query_input(input);
   query_input.skip_sampling_for_logits_only = true;
   prepare_query_inputs(query_input);
 

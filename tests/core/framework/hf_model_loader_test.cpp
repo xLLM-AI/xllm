@@ -105,6 +105,58 @@ TEST_F(HFModelLoaderBackendTest, ReadsSpeculatorsCaptureLayerBoundaries) {
                "Embedding capture");
 }
 
+TEST_F(HFModelLoaderBackendTest, EagleTargetCaptureUsesCheckpointBoundaries) {
+  std::ofstream(model_path_ / "config.json")
+      << R"json({"eagle_aux_hidden_state_layer_ids":[2,32,61]})json";
+  for (const char* model_type : {"qwen3_5_text", "qwen3_5"}) {
+    ModelArgs args;
+    args.model_type(model_type).n_layers(64).hidden_size(8);
+    configure_target_capture_layers(
+        args, model_path_.string(), /*algorithm=*/"Eagle3");
+    EXPECT_EQ(args.layers_to_capture(), (std::vector<int32_t>{1, 31, 60}));
+    EXPECT_EQ(AuxHiddenCapture::aux_hidden_dim(args), 24);
+  }
+}
+
+TEST_F(HFModelLoaderBackendTest, EagleTargetCaptureDefaultsAndExplicitLayers) {
+  std::ofstream(model_path_ / "config.json") << "{}";
+  ModelArgs args;
+  args.n_layers(32).hidden_size(8);
+  configure_target_capture_layers(
+      args, model_path_.string(), /*algorithm=*/"Eagle3");
+  EXPECT_EQ(args.layers_to_capture(), (std::vector<int32_t>{1, 15, 28}));
+  EXPECT_EQ(AuxHiddenCapture::aux_hidden_dim(args), 24);
+
+  args.layers_to_capture({2, 7});
+  configure_target_capture_layers(
+      args, model_path_.string(), /*algorithm=*/"Eagle3");
+  EXPECT_EQ(args.layers_to_capture(), (std::vector<int32_t>{2, 7}));
+  EXPECT_EQ(AuxHiddenCapture::aux_hidden_dim(args), 16);
+}
+
+TEST_F(HFModelLoaderBackendTest, BlockTargetCaptureRequiresCheckpointLayers) {
+  std::ofstream(model_path_ / "config.json")
+      << R"json({"target_layer_ids":[5,19,33,47,61]})json";
+  ModelArgs args;
+  args.n_layers(64).hidden_size(8);
+  for (const char* algorithm : {"DFlash", "DFlash2", "DSpark"}) {
+    args.layers_to_capture({0});
+    configure_target_capture_layers(args, model_path_.string(), algorithm);
+    EXPECT_EQ(args.layers_to_capture(),
+              (std::vector<int32_t>{5, 19, 33, 47, 61}));
+    EXPECT_EQ(AuxHiddenCapture::aux_hidden_dim(args), 40);
+  }
+  configure_target_capture_layers(
+      args, /*draft_model_path=*/"", /*algorithm=*/"MTP");
+  EXPECT_EQ(args.layers_to_capture(),
+            (std::vector<int32_t>{5, 19, 33, 47, 61}));
+
+  std::ofstream(model_path_ / "config.json") << "{}";
+  EXPECT_DEATH(configure_target_capture_layers(
+                   args, model_path_.string(), /*algorithm=*/"DFlash2"),
+               "requires.*target_layer_ids");
+}
+
 TEST_F(HFModelLoaderBackendTest, ExplicitVlmAndTextLoadersCanCoexist) {
   auto visual = ModelLoader::create(model_path_.string(), /*backend=*/"vlm");
   auto text = ModelLoader::create(model_path_.string(), /*backend=*/"llm");

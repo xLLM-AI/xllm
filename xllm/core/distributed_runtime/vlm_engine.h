@@ -80,10 +80,10 @@ class VLMEngine : public Engine {
                   const ModelInitCallback& prepare_model = {});
   KVCacheCapacity estimate_kv_cache_capacity(
       bool initialize_virtual_memory = true);
-  bool allocate_kv_cache(
-      const KVCacheCapacity& kv_cache_cap,
-      std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator = nullptr,
-      const VmmKVLayout* shared_vmm_layout = nullptr);
+  bool allocate_kv_cache(const KVCacheCapacity& kv_cache_cap,
+                         const VmmKVLayout* shared_vmm_layout = nullptr,
+                         std::shared_ptr<KVTransferCoordinatorBase>
+                             transfer_coordinator = nullptr);
   void setup_workers(const runtime::Options& options);
   void process_group_test();
   bool profile_workers(bool is_start);

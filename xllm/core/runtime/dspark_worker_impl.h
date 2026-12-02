@@ -29,7 +29,7 @@ class DSparkWorkerImpl final : public DFlashWorkerImpl<TargetInput> {
                    const runtime::Options& options);
 
  protected:
-  bool prepare_draft_padding_tokens(TargetInput& query_input) override;
+  bool prepare_draft_padding_tokens(LlmForwardInput& query_input) override;
   torch::Tensor build_draft_logits_indices(int32_t num_requests) const override;
 
   using DFlashWorkerImpl<TargetInput>::draft_impl_;
@@ -38,6 +38,7 @@ class DSparkWorkerImpl final : public DFlashWorkerImpl<TargetInput> {
   using DFlashWorkerImpl<TargetInput>::prepare_stream_;
   using DFlashWorkerImpl<TargetInput>::anchor_token_ids;
   using DFlashWorkerImpl<TargetInput>::maybe_broadcast_spec_tokens;
+  using DFlashWorkerImpl<TargetInput>::make_draft_query_input;
   using DFlashWorkerImpl<TargetInput>::prepare_query_inputs;
   using DFlashWorkerImpl<TargetInput>::prepare_validate_inputs;
   using DFlashWorkerImpl<TargetInput>::run_draft_forward;
@@ -47,7 +48,7 @@ class DSparkWorkerImpl final : public DFlashWorkerImpl<TargetInput> {
   std::pair<torch::Tensor, torch::Tensor> run_decode_draft(
       const TargetInput& input,
       TargetInput& validate_input,
-      TargetInput& draft_forward_input) override;
+      LlmForwardInput& draft_forward_input) override;
 };
 
 }  // namespace xllm

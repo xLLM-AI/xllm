@@ -29,6 +29,7 @@ limitations under the License.
 #include "core/framework/sampling/sampling_params.h"
 #include "core/framework/speculative/rejection_sampler.h"
 #include "core/util/tensor_helper.h"
+#include "runtime/llm_worker_impl.h"
 #include "runtime/vlm_forward_params.h"
 #include "util/timer.h"
 
@@ -61,14 +62,14 @@ template <typename TargetInput>
 std::optional<ForwardOutput>
 DFlash2WorkerImpl<TargetInput>::run_draft_and_verify(const TargetInput& input) {
   TargetInput validate_input;
-  TargetInput draft_forward_input;
+  LlmForwardInput draft_forward_input;
   torch::Tensor draft_token_ids;
   torch::Tensor draft_logprobs;
   torch::Tensor draft_token_logprobs;
   torch::Tensor candidate_ids;
   {
     Timer draft_timer;
-    auto query_input = make_draft_input(input);
+    auto query_input = make_draft_query_input(input);
     query_input.skip_sampling_for_logits_only = true;
     prepare_query_inputs(query_input);
 

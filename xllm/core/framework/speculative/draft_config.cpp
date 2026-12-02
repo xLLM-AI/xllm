@@ -25,6 +25,7 @@ limitations under the License.
 
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/speculative_config.h"
+#include "core/framework/model/aux_hidden_capture.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/model/model_type.h"
 #if defined(USE_CUDA)
@@ -250,6 +251,28 @@ std::vector<int32_t> read_capture_layer_ids(
   return reader.parse(model_weights_path + "/config.json")
              ? capture_layers_from_config(reader)
              : std::vector<int32_t>{};
+}
+
+void configure_target_capture_layers(ModelArgs& args,
+                                     const std::string& draft_model_path,
+                                     std::string_view algorithm) {
+  if (!SpeculativeConfig::requires_aux_hidden_capture(algorithm)) {
+    return;
+  }
+  const bool is_eagle3 = SpeculativeConfig::is_eagle3_algorithm(algorithm);
+  if (is_eagle3 && !args.layers_to_capture().empty()) {
+    return;
+  }
+  auto layers = read_capture_layer_ids(draft_model_path);
+  CHECK(is_eagle3 || !layers.empty())
+      << "Block-diffusion draft config requires target_layer_ids or auxiliary "
+         "capture layer metadata: "
+      << draft_model_path;
+  if (layers.empty()) {
+    layers = AuxHiddenCapture::legacy_default_capture_layer_ids(
+        static_cast<int32_t>(args.n_layers()));
+  }
+  args.layers_to_capture(std::move(layers));
 }
 
 }  // namespace xllm
