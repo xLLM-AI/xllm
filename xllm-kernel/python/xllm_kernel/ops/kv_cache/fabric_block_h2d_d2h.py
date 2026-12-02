@@ -52,10 +52,6 @@ class FabricDevicePool:
     Accepts typed tensors, including BF16; ``tensor`` is their UINT8 block
     view. block_num is derived from the tensor's byte size. The pool retains
     the storage independently of the original tensor object's lifetime.
-
-    For group transfers, exchange ``descriptor()`` values in rank order,
-    then ``attach(descriptors, rank=rank)``.
-    Registration maps the existing allocation; it allocates no output payload.
     """
 
     def __init__(self, tensor, *, block_bytes):
@@ -74,28 +70,8 @@ class FabricDevicePool:
     def device(self):
         return self._context.device()
 
-    def descriptor(self):
-        """Export the backing allocation as a CPU UINT8 IPC descriptor.
-
-        Perform registration outside graph capture. The descriptor includes
-        this tensor's offset within its allocator segment.
-        """
-        return self._context.descriptor()
-
-    def attach(self, descriptors, *, rank):
-        """Map peers and prepare their local device address table outside capture."""
-        self._context.attach(descriptors, rank)
-
     def memory_info(self):
         return dict(self._context.memory_info())
-
-    def close(self):
-        """Release peer registration after every rank finishes using it.
-
-        Caller-owned local tensors remain valid. Their storage is released by
-        PyTorch when its final owner disappears.
-        """
-        self._context.close()
 
 
 class FabricBlockTransfer:

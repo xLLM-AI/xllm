@@ -12,6 +12,4 @@ struct Pair {
 };
 constexpr uint32_t kHeaderBytes = 32;
 constexpr uint32_t kPairsPerTile = 32;
-// One 32-byte completion signal per (source rank, lane).
-constexpr uint32_t kSignalBytes = 32;
 }  // namespace xllm_kernel::fabric_transfer

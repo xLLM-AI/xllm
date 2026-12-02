@@ -14,23 +14,34 @@
 #include <unordered_set>
 #include <vector>
 
-#include "fabric_transfer/device_pool.h"
-#include "fabric_transfer/launch.h"
-#include "fabric_transfer/layout.h"
-#include "fabric_transfer/memory.h"
+#include "csrc/ascendc/fabric_block_copy/launch.h"
+#include "csrc/ascendc/fabric_block_copy/layout.h"
 #include "torch_npu/csrc/core/npu/NPUFormat.h"
 #include "torch_npu/csrc/core/npu/NPUStream.h"
 
 namespace xllm_kernel::fabric_h2d {
 namespace {
-using xllm_kernel::fabric::check;
-using xllm_kernel::fabric::check_block_bytes;
 using xllm_kernel::fabric_transfer::CopyLaunch;
 using xllm_kernel::fabric_transfer::kA3Lanes;
 using xllm_kernel::fabric_transfer::kHeaderBytes;
 using xllm_kernel::fabric_transfer::Pair;
 
 constexpr int64_t kMaxPairs = 16 * 1024;
+
+// Decimal 4 GB leaves room for the largest chunk in UINT32 ceiling division.
+constexpr int64_t kMaxBlockBytes = 4'000'000'000;
+
+inline void check_block_bytes(int64_t block_bytes) {
+  TORCH_CHECK(
+      block_bytes > 0 && block_bytes % 32 == 0 && block_bytes <= kMaxBlockBytes,
+      "block_bytes must be a positive 32-byte multiple, at most 4 GB "
+      "(4000000000 bytes)");
+}
+
+inline void check(aclError status, const char* operation) {
+  TORCH_CHECK(
+      status == ACL_SUCCESS, operation, " failed with ACL status ", status);
+}
 
 enum class HostAllocation { Sdk, HugeTlb };
 
@@ -225,6 +236,59 @@ CopyLaunch copy_launch(uint32_t lanes,
   return args;
 }
 }  // namespace
+
+class DevicePool : public torch::CustomClassHolder {
+ public:
+  DevicePool(const at::Tensor& tensor, int64_t block_bytes);
+  at::Tensor tensor() const;
+  int64_t block_bytes() const { return block_bytes_; }
+  int64_t block_num() const { return block_num_; }
+  int64_t bytes() const { return block_num_ * block_bytes_; }
+  int64_t device() const { return buffer_.device().index(); }
+  void* base() const { return buffer_.data_ptr(); }
+
+  c10::Dict<std::string, int64_t> memory_info() const;
+
+ private:
+  at::Tensor buffer_;
+  int64_t block_bytes_, block_num_;
+};
+
+DevicePool::DevicePool(const at::Tensor& tensor, int64_t block_bytes)
+    : block_bytes_(block_bytes) {
+  check_block_bytes(block_bytes);
+  TORCH_CHECK(tensor.device().type() == c10::DeviceType::PrivateUse1 &&
+                  tensor.is_contiguous() && tensor.numel() > 0 &&
+                  !tensor.requires_grad(),
+              "device pool requires a nonempty contiguous NPU tensor without "
+              "gradients");
+  TORCH_CHECK(at_npu::native::get_npu_format(tensor) == ACL_FORMAT_ND,
+              "device pool tensor must use ND storage");
+  TORCH_CHECK(tensor.numel() <=
+                  std::numeric_limits<int64_t>::max() / tensor.element_size(),
+              "device pool bytes must fit int64");
+  const int64_t bytes = tensor.numel() * tensor.element_size();
+  TORCH_CHECK(bytes % block_bytes == 0,
+              "device tensor bytes must contain whole blocks");
+  // A separate TensorImpl retains storage even if the caller changes metadata.
+  buffer_ = tensor.detach().view(at::kByte).reshape(
+      {bytes / block_bytes, block_bytes});
+  block_num_ = bytes / block_bytes;
+}
+
+at::Tensor DevicePool::tensor() const {
+  return buffer_.view({block_num_, block_bytes_});
+}
+
+c10::Dict<std::string, int64_t> DevicePool::memory_info() const {
+  c10::Dict<std::string, int64_t> info;
+  info.insert("bytes", bytes());
+  info.insert("block_bytes", block_bytes_);
+  info.insert("block_num", block_num_);
+  info.insert("device", device());
+  info.insert("address", reinterpret_cast<int64_t>(base()));
+  return info;
+}
 
 class HostPool : public torch::CustomClassHolder {
  public:
@@ -497,10 +561,6 @@ void submit_d2h(const at::Tensor& buffer,
 
 }  // namespace xllm_kernel::fabric_h2d
 
-namespace xllm_kernel::fabric_transfer {
-void register_allgather(torch::Library& m);
-}  // namespace xllm_kernel::fabric_transfer
-
 TORCH_LIBRARY_FRAGMENT(xllm_kernel, m) {
   m.class_<xllm_kernel::fabric_h2d::HostPool>("FabricHostPool")
       .def(torch::init<int64_t,
@@ -528,10 +588,7 @@ TORCH_LIBRARY_FRAGMENT(xllm_kernel, m) {
       .def("block_bytes", &xllm_kernel::fabric_h2d::DevicePool::block_bytes)
       .def("block_num", &xllm_kernel::fabric_h2d::DevicePool::block_num)
       .def("device", &xllm_kernel::fabric_h2d::DevicePool::device)
-      .def("descriptor", &xllm_kernel::fabric_h2d::DevicePool::descriptor)
-      .def("attach", &xllm_kernel::fabric_h2d::DevicePool::attach)
-      .def("memory_info", &xllm_kernel::fabric_h2d::DevicePool::memory_info)
-      .def("close", &xllm_kernel::fabric_h2d::DevicePool::close);
+      .def("memory_info", &xllm_kernel::fabric_h2d::DevicePool::memory_info);
   m.class_<xllm_kernel::fabric_h2d::Transfer>("FabricBlockTransfer")
       .def(torch::init<c10::intrusive_ptr<xllm_kernel::fabric_h2d::HostPool>,
                        c10::intrusive_ptr<xllm_kernel::fabric_h2d::DevicePool>,
@@ -550,8 +607,6 @@ TORCH_LIBRARY_FRAGMENT(xllm_kernel, m) {
       "fabric_d2h(Tensor device_buffer, "
       "__torch__.torch.classes.xllm_kernel.FabricBlockTransfer transfer, "
       "int slot=0) -> ()");
-  // Torch resolves the AllGather constructor's DevicePool type at registration.
-  xllm_kernel::fabric_transfer::register_allgather(m);
 }
 TORCH_LIBRARY_IMPL(xllm_kernel, PrivateUse1, m) {
   m.impl("fabric_h2d", &xllm_kernel::fabric_h2d::submit_h2d);

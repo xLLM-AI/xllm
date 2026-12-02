@@ -40,28 +40,7 @@ if (npu_spec := find_spec("torch_npu")) is not None:
             )
             jobs = os.environ.get("MAX_JOBS") or os.environ.get("OPS_CPU_NUMBER") or "8"
             subprocess.run(["cmake", "--build", str(build), "--target", "install", "--parallel", jobs], check=True)
-            if self.build_fabric:
-                fabric = Path(self.build_temp).resolve() / "fabric"
-                subprocess.run(
-                    [
-                        "cmake", "-S", str(Path(__file__).resolve().parent / "csrc" / "ascend-c"), "-B", str(fabric),
-                        "-DCMAKE_BUILD_TYPE=Release", f"-DASCEND_CANN_PACKAGE_LINUX_PATH={ascend_root}",
-                    ],
-                    check=True,
-                )
-                subprocess.run(["cmake", "--build", str(fabric), "--parallel", jobs], check=True)
             for extension in self.extensions:
-                if self.build_fabric:
-                    extension.sources.extend(f"csrc/fabric_transfer/{source}.cpp" for source in (
-                        "device_pool", "block_copy_transfer", "allgather_transfer"
-                    ))
-                    extension.include_dirs.append(str(Path(__file__).resolve().parent / "csrc"))
-                    extension.extra_objects.extend([
-                        str(fabric / "libxllm_fabric_kernels.a"),
-                        str(ascend_root / "lib64" / "libascendc_runtime.a"),
-                    ])
-                    extension.library_dirs.extend([str(ascend_root / "devlib"), "/usr/local/Ascend/driver/lib64/driver"])
-                    extension.libraries.extend(["ascend_hal", "ascendcl", "runtime"])
                 extension.include_dirs.insert(0, str(prefix / "include"))
                 # Keep Torch headers from replacing glog's LOG/CHECK macros.
                 extension.define_macros.extend([("GLOG_STATIC_DEFINE", "1"), ("C10_USE_GLOG", "1")])
@@ -80,10 +59,6 @@ if (npu_spec := find_spec("torch_npu")) is not None:
                     "ascend910b" if soc_version < 250 else "ascend950" if soc_version == 260 else "ascend910_93"
                 )
 
-            self.build_fabric = bool(os.environ.get("SHMEM_ROOT")) and bool(
-                {"ascend910b", "ascend910_93"}.intersection(compute_unit.split(";"))
-            )
-            super().run()
             source = Path(__file__).resolve().parent / "csrc" / "ascendc"
             build = Path(self.build_temp).resolve() / "ascendc"
             subprocess.run(
@@ -103,6 +78,16 @@ if (npu_spec := find_spec("torch_npu")) is not None:
             subprocess.run(
                 ["cmake", "--build", str(build), "--target", "binary", "all", "--parallel", jobs], check=True
             )
+
+            if {"ascend910b", "ascend910_93"}.intersection(compute_unit.split(";")):
+                for extension in self.extensions:
+                    extension.sources.append("csrc/npu/fabric_block_transfer.cpp")
+                    extension.extra_objects.extend([
+                        str(build / "libfabric_block_copy.a"),
+                        str(ascend_root / "lib64" / "libascendc_runtime.a"),
+                    ])
+                    extension.libraries.extend(["ascendcl", "runtime"])
+            super().run()
 
             with tempfile.TemporaryDirectory(dir=build) as output:
                 subprocess.run(["cmake", "--install", str(build), "--prefix", output], check=True)

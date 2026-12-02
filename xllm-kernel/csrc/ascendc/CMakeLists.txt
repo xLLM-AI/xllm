@@ -5,6 +5,14 @@ get_filename_component(xllm_kernel_csrc_dir "${CMAKE_CURRENT_SOURCE_DIR}" DIRECT
 get_filename_component(xllm_kernel_root "${xllm_kernel_csrc_dir}" DIRECTORY)
 find_package(ASC REQUIRED HINTS "${ASCEND_CANN_PACKAGE_PATH}/compiler/tikcpp/ascendc_kernel_cmake")
 
+if("ascend910b" IN_LIST ASCEND_COMPUTE_UNIT OR "ascend910_93" IN_LIST ASCEND_COMPUTE_UNIT)
+    # The Torch binding launches these kernels directly on the caller's stream.
+    enable_language(ASC)
+    ascendc_library(fabric_block_copy STATIC fabric_block_copy/fabric_block_copy.asc)
+    target_compile_options(fabric_block_copy PRIVATE --npu-arch=dav-2201)
+    set_target_properties(fabric_block_copy PROPERTIES POSITION_INDEPENDENT_CODE ON)
+endif()
+
 set(vendor xllm_kernel)
 set(CMAKE_SKIP_RPATH ON)
 set(ENABLE_SOURCE_PACKAGE OFF)

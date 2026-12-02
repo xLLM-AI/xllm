@@ -14,7 +14,7 @@ license = {text = "Apache-2.0"}
 # Torch, torch_npu and Triton Ascend come from the matching NPU environment.
 # Do not install a generic Torch wheel over a vendor-specific deployment.
 [tool.setuptools]
-license-files = ["cmake/glog/COPYING", "csrc/fabric_transfer/LICENSE"]
+license-files = ["cmake/glog/COPYING", "csrc/ascendc/fabric_block_copy/LICENSE"]
 
 [tool.setuptools.packages.find]
 where = ["python"]
