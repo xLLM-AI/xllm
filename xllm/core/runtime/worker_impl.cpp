@@ -1462,6 +1462,11 @@ ModelContext WorkerImpl::load_model_config(ModelArgs args,
       options_.is_draft_engine(),
       options_.speculative_algorithm());
   context.set_model_impl(options_.model_impl());
+  if (Platform::is_npu() && options_.enable_graph() &&
+      ModelConfig::is_python_model_impl(options_.model_impl())) {
+    context.set_npu_python_graph_backend(
+        ExecutionConfig::get_instance().python_graph_backend());
+  }
   context.set_extension_impl(options_.extension_impl());
   context.set_model_id(options_.model_id());
   FlashComm1Options flash_comm1_options;

@@ -17,9 +17,6 @@ limitations under the License.
 
 #include <glog/logging.h>
 
-#include <boost/algorithm/string.hpp>
-#include <string_view>
-
 #include "core/common/types.h"
 #include "core/framework/config/eplb_config.h"
 #include "core/framework/config/execution_config.h"
@@ -38,18 +35,6 @@ limitations under the License.
 #include "models/model_registry.h"
 
 namespace xllm {
-namespace {
-
-bool is_python_cp_compatible_graph_backend(std::string_view graph_backend) {
-  std::string normalized_backend(graph_backend);
-  boost::algorithm::to_lower(normalized_backend);
-  return normalized_backend.empty() || normalized_backend == "off" ||
-         normalized_backend == "none" || normalized_backend == "0" ||
-         normalized_backend == "aclgraph";
-}
-
-}  // namespace
-
 void validate_layerwise_split_size_startup_config(const Options& options,
                                                   const std::string& model_type,
                                                   int32_t global_world_size) {
@@ -259,13 +244,12 @@ std::optional<std::string> validate_context_parallel_config(
                "; supported models are qwen3, glm_moe_dsa, deepseek_v4, "
                "glm5_next, glm5_next_text and glm5_3_flash.";
       }
-      // On NPU, the Python executor resolves enable_graph=true with an
-      // off-like backend to ACLGraph. ACLGraph handles Decode only, so Prefill
-      // still runs through EagerRunner and receives cp_context.
-      if (!is_python_cp_compatible_graph_backend(
-              ExecutionConfig::get_instance().python_graph_backend())) {
-        return "Python model-side CP requires Prefill to use EagerRunner; use "
-               "--python_graph_backend=off or decode-only aclgraph";
+      if (options.enable_graph() &&
+          ExecutionConfig::get_instance().python_graph_backend() !=
+              "aclgraph") {
+        return "Python model-side CP requires Prefill to use EagerRunner; "
+               "disable graph execution or use the decode-only aclgraph "
+               "backend";
       }
       if (options.dp_size() != 1 &&
           !is_glm5_next_target_model_type(model_type)) {

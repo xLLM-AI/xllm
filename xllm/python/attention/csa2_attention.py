@@ -341,7 +341,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         candidate_block_size: int,
         max_model_len: int = 0,
         quant_mode: str = V41_QUANT_NONE,
-        graph_backend: str = "off",
+        graph_backend: str | None = None,
         private_swa_window: bool = False,
         dp_rank: int = 0,
         decoder_swa_start_layer: int | None = None,

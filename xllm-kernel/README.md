@@ -37,10 +37,7 @@ python -m pip install --no-build-isolation --no-deps -e ./xllm-kernel
 
 For NPU builds and execution, activate the matching Torch/torch_npu, CANN and ATB
 environment first. Disabling build isolation lets the native extension use those
-installed headers and libraries. DeepSeek V4.1 on Ascend A3 also requires a matching
-TileLang-Ascend installation at runtime. Its attention backend prepares the
-TileLang kernels during model initialization and reuses them for eager
-execution and ACL Graph capture.
+installed headers and libraries.
 
 ### Use xllm-kernel with the xLLM wheel
 

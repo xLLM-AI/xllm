@@ -19,7 +19,6 @@ limitations under the License.
 
 #include "core/common/global_flags.h"
 #include "core/framework/config/config_utils.h"
-#include "core/framework/config/model_config.h"
 
 DEFINE_string(extension_impl,
               "",
@@ -113,12 +112,11 @@ DEFINE_int32(random_seed, -1, "Random seed for random number generator.");
 
 DEFINE_string(
     python_graph_backend,
-    "off",
-    "Graph backend for the Python model executor. "
-    "Defaults to aclgraph on NPU when --enable_graph is enabled. "
-    "Values: off (eager), cudagraphs (CUDA decode graph with eager prefill), "
-    "aclgraph (NPU decode graph with eager prefill), "
-    "or any torch.compile backend name.");
+    xllm::kDefaultPythonGraphBackend,
+    "Python model executor graph backend. On NPU, --enable_graph controls "
+    "graph execution and defaults to the aclgraph decode backend when enabled. "
+    "Other choices include cudagraphs on CUDA and supported torch.compile "
+    "backends.");
 
 DEFINE_bool(
     enable_fia_decode,
@@ -230,25 +228,6 @@ void ExecutionConfig::append_config_json(
       config_json, default_config, enable_attn_dp_weight_sharding);
 }
 
-std::string ExecutionConfig::resolved_python_graph_backend(
-    bool is_npu,
-    bool graph_enabled) const {
-  std::string backend = python_graph_backend();
-  boost::algorithm::to_lower(backend);
-  if (backend.empty() || backend == "off" || backend == "none" ||
-      backend == "0") {
-    return is_npu && graph_enabled ? "aclgraph" : "off";
-  }
-  return backend;
-}
-
-bool ExecutionConfig::uses_python_acl_graph(std::string_view model_impl,
-                                            bool is_npu,
-                                            bool graph_enabled) const {
-  return is_npu && ModelConfig::is_python_model_impl(model_impl) &&
-         resolved_python_graph_backend(is_npu, graph_enabled) == "aclgraph";
-}
-
 ExecutionConfig& ExecutionConfig::get_instance() {
   static ExecutionConfig config;
   return config;
@@ -259,6 +238,7 @@ void ExecutionConfig::initialize() {
   if (const auto& json_config = config::get_parsed_json_config()) {
     from_json(*json_config);
   }
+  boost::algorithm::to_lower(python_graph_backend_);
 }
 
 }  // namespace xllm

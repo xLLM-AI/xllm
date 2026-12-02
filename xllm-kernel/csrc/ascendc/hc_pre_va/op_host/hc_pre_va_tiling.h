@@ -15,8 +15,8 @@
  * \brief
  */
 
-#ifndef HC_PRE_VA_SINKHORN_TILING_H
-#define HC_PRE_VA_SINKHORN_TILING_H
+#ifndef HC_PRE_VA_TILING_H
+#define HC_PRE_VA_TILING_H
 
 #include <iostream>
 #include <vector>
@@ -194,4 +194,4 @@ class HcPreVaTiling {
 };
 
 }  // namespace optiling
-#endif  // HC_PRE_VA_SINKHORN_TILING_H
+#endif  // HC_PRE_VA_TILING_H

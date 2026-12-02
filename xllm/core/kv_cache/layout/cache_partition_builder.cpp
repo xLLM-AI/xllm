@@ -197,7 +197,7 @@ std::vector<PagedCachePartition> build_grouped_cache_partitions(
     torch::ScalarType dtype,
     int32_t token_stride) {
   CHECK(is_deepseek_v4_family(model_args.model_type()));
-  const bool is_v41 = model_args.model_type() == "deepseek_v41";
+  const bool is_deepseek_v41 = model_args.model_type() == "deepseek_v41";
   const auto layers = cache_layers(capacity, model_args, /*linear=*/false);
   const CacheScalarType value_dtype = cache_scalar_type(dtype);
   const auto cache_policy = get_dsv4_cache_policy(dtype);
@@ -211,7 +211,7 @@ std::vector<PagedCachePartition> build_grouped_cache_partitions(
                                       ? ratios[static_cast<size_t>(layer)]
                                       : 1;
       if (layer_ratio != ratio ||
-          (is_v41 &&
+          (is_deepseek_v41 &&
            std::find(source_layers.begin(), source_layers.end(), layer) ==
                source_layers.end())) {
         continue;
@@ -232,9 +232,9 @@ std::vector<PagedCachePartition> build_grouped_cache_partitions(
   const auto c4_layers = history_layers(4);
   const auto c128_layers = history_layers(128);
   for (const int32_t layer : layers) {
-    const auto& owned = is_v41 ? c2_layers : c4_layers;
+    const auto& owned = is_deepseek_v41 ? c2_layers : c4_layers;
     if (!std::binary_search(owned.begin(), owned.end(), layer) &&
-        (is_v41 ||
+        (is_deepseek_v41 ||
          !std::binary_search(c128_layers.begin(), c128_layers.end(), layer))) {
       continue;
     }
@@ -250,7 +250,7 @@ std::vector<PagedCachePartition> build_grouped_cache_partitions(
                        CacheScalarType::FLOAT32,
                        std::move(state_layers)});
   }
-  if (!is_v41 && !c4_layers.empty()) {
+  if (!is_deepseek_v41 && !c4_layers.empty()) {
     window_components.emplace_back(
         CacheComponent{CacheComponentRole::COMPRESS_INDEX_KV_STATE,
                        CacheScalarType::FLOAT32,
@@ -290,7 +290,7 @@ std::vector<PagedCachePartition> build_grouped_cache_partitions(
         CacheComponent{CacheComponentRole::KEY, value_dtype, owned});
     if (ratio != 128) {
       auto index_dtype = cache_scalar_type(cache_policy.index_dtype);
-      if (is_v41) {
+      if (is_deepseek_v41) {
         index_dtype = capacity.enable_indexer_cache_quant()
                           ? CacheScalarType::INT8
                           : value_dtype;
@@ -298,21 +298,22 @@ std::vector<PagedCachePartition> build_grouped_cache_partitions(
       components.emplace_back(
           CacheComponent{CacheComponentRole::INDEX, index_dtype, owned});
     }
-    if ((is_v41 && capacity.enable_indexer_cache_quant() &&
+    if ((is_deepseek_v41 && capacity.enable_indexer_cache_quant() &&
          (ratio == 1 || ratio == 2)) ||
-        (!is_v41 && ratio == 4 && cache_policy.has_indexer_cache_scale)) {
-      components.emplace_back(
-          CacheComponent{CacheComponentRole::INDEX_SCALE,
-                         is_v41 ? CacheScalarType::FLOAT16
-                                : cache_scalar_type(cache_policy.scale_dtype),
-                         std::move(owned)});
+        (!is_deepseek_v41 && ratio == 4 &&
+         cache_policy.has_indexer_cache_scale)) {
+      components.emplace_back(CacheComponent{
+          CacheComponentRole::INDEX_SCALE,
+          is_deepseek_v41 ? CacheScalarType::FLOAT16
+                          : cache_scalar_type(cache_policy.scale_dtype),
+          std::move(owned)});
     }
     const int64_t stride = static_cast<int64_t>(token_stride) * ratio;
     CHECK_LE(stride, std::numeric_limits<int32_t>::max());
     partitions.emplace_back(
         CachePartitionId{model_id, static_cast<uint32_t>(partitions.size())},
         static_cast<int32_t>(stride),
-        /*enable_prefix_cache=*/is_v41 || ratio == 4 || ratio == 128,
+        /*enable_prefix_cache=*/is_deepseek_v41 || ratio == 4 || ratio == 128,
         std::move(components),
         ratio);
   }

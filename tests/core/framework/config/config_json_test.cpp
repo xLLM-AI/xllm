@@ -483,20 +483,6 @@ TEST(ConfigJsonTest, FromJsonUsesParsedOverrides) {
   EXPECT_EQ(kv_cache_config.indexer_cache_dtype(), "auto");
 }
 
-TEST(ExecutionConfigTest, ResolvesPythonGraphBackendForExecutorAndCollectives) {
-  ExecutionConfig config;
-  EXPECT_EQ(config.resolved_python_graph_backend(true, false), "off");
-  EXPECT_EQ(config.resolved_python_graph_backend(true, true), "aclgraph");
-  config.python_graph_backend("ACLGraph");
-  EXPECT_EQ(config.resolved_python_graph_backend(true, false), "aclgraph");
-  EXPECT_FALSE(config.uses_python_acl_graph("python", false, false));
-  EXPECT_FALSE(config.uses_python_acl_graph("native", true, false));
-  config.python_graph_backend("none");
-  EXPECT_EQ(config.resolved_python_graph_backend(false, true), "off");
-  config.python_graph_backend("inductor");
-  EXPECT_EQ(config.resolved_python_graph_backend(true, true), "inductor");
-}
-
 TEST(ExecutionConfigTest, GraphWarmupIsEnabledByDefault) {
   const ExecutionConfig execution_config;
 

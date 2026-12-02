@@ -909,8 +909,7 @@ TEST(ForwardInputFactoryTest, EmptyRanksUseInstanceGraphDecodeOption) {
   }
 }
 
-TEST(ForwardInputFactoryTest,
-     ExplicitPythonAclGraphIncludesThreeIdleDecodeRanks) {
+TEST(ForwardInputFactoryTest, GraphDecodeIncludesThreeIdleRanks) {
   BlockManager::Options manager_options;
   manager_options.num_blocks(8).block_size(4);
   BlockManagerImpl manager(manager_options);
@@ -921,12 +920,9 @@ TEST(ForwardInputFactoryTest,
   BatchGroup batches(4);
   batches[0] = make_batch(&sequence);
 
-  ExecutionConfig config;
-  config.python_graph_backend("aclgraph");
   ForwardInputFactoryOptions options;
   options.dp_size = 4;
-  options.enable_graph = config.uses_python_acl_graph(
-      "python", /*is_npu=*/true, /*graph_enabled=*/false);
+  options.enable_graph = true;
   LlmInputFactory factory(options);
   std::vector<LlmForwardInput> inputs;
   factory.create_inputs(batches, ModelArgs(), inputs);

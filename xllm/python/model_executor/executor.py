@@ -52,9 +52,6 @@ if TYPE_CHECKING:
     from xllm.python.model_executor.runners.decode_acl_graph import DecodeAclGraphRunner
     from xllm.python.models.deepseek_v41 import DeepseekV41Attention
 
-# Backend strings that mean "no graph execution" (matched case-insensitively).
-_DISABLED_GRAPH_BACKENDS = ("", "off", "none", "0")
-
 
 def _validate_npu_cp_model_config(config: dict[str, Any]) -> None:
     """Mirror model-side CP admission for callers without the C++ master."""
@@ -108,7 +105,7 @@ def _create_attention_backend(
     dtype: torch.dtype,
     config: dict[str, Any],
     max_num_reqs: int = 1,
-    graph_backend: str = "off",
+    graph_backend: str | None = None,
     private_swa_window: bool = False,
 ) -> AttentionBackend:
     model_type = config.get("model_type", "")
@@ -305,17 +302,22 @@ class ModelExecutor:
                 raise ValueError("Python CP requires effective kv_split_size to be a positive divisor of cp_size")
             if cp_size == 1 and effective_kv_split > 1 and dp_size > 1:
                 raise NotImplementedError("Python DCP requires dp_size == 1 until DP-local KV groups are implemented")
-        graph_backend = str(config.get("python_graph_backend", "off")).lower()
-        if graph_backend in _DISABLED_GRAPH_BACKENDS and config.get("enable_graph", False) and is_npu:
-            graph_backend = "aclgraph"
-        if is_npu and model_type == "glm_moe_dsa_mtp" and graph_backend not in (*_DISABLED_GRAPH_BACKENDS, "aclgraph"):
+        graph_backend = None
+        if is_npu:
+            if config.get("enable_graph", False):
+                graph_backend = str(config.get("python_graph_backend", "aclgraph")).lower()
+        else:
+            backend = str(config.get("python_graph_backend", "off")).lower()
+            if backend not in ("", "off", "none", "0"):
+                graph_backend = backend
+        if is_npu and model_type == "glm_moe_dsa_mtp" and graph_backend not in (None, "aclgraph"):
             # Cross-draft top-k and repair rows require the ACL runner's
             # persistent inputs. Other graph runners cannot retain that state.
-            raise NotImplementedError(f"Python NPU GLM MTP requires graph_backend=off/aclgraph; got '{graph_backend}'")
+            raise NotImplementedError(f"Python NPU GLM MTP requires eager execution or aclgraph; got '{graph_backend}'")
         if cp_size > 1:
-            if graph_backend not in (*_DISABLED_GRAPH_BACKENDS, "aclgraph"):
+            if graph_backend not in (None, "aclgraph"):
                 raise NotImplementedError(
-                    f"Context-Parallel requires eager Prefill with graph_backend=off/aclgraph; got '{graph_backend}'"
+                    f"Context-Parallel requires eager Prefill with graph execution disabled or the aclgraph backend; got '{graph_backend}'"
                 )
             if is_npu:
                 _validate_npu_cp_model_config(config)
@@ -378,15 +380,15 @@ class ModelExecutor:
         self._serving_acl_graph_logged = False
         self.inductor_runner = None
 
-        if self.layerwise_split_size > 1 and graph_backend not in _DISABLED_GRAPH_BACKENDS:
+        if self.layerwise_split_size > 1 and graph_backend is not None:
             raise NotImplementedError(
                 "Python GLM5.2 layerwise split requires eager execution; "
                 f"graph backend '{graph_backend}' is not supported."
             )
         dp_rank = int(config.get("dp_rank", 0))
-        if dp_size > 1 and graph_backend not in (*_DISABLED_GRAPH_BACKENDS, "cudagraphs", "aclgraph"):
+        if dp_size > 1 and graph_backend not in (None, "cudagraphs", "aclgraph"):
             raise NotImplementedError("Python data parallel graph execution supports cudagraphs and aclgraph only")
-        if graph_backend in _DISABLED_GRAPH_BACKENDS:
+        if graph_backend is None:
             pass
         elif graph_backend == "cudagraphs":
             self.decode_graph_runner = DecodeCudaGraphRunner(

@@ -48,7 +48,7 @@ xllm serve "$MODEL_DIR" \
   --log-dir=./logs/deepseek-v41-flash \
   --dp_size=4 --ep_size=16 --cp_size=1 \
   --model_impl=python --npu_kernel_backend=TORCH --communication_backend=hccl \
-  --enable_graph=true --python_graph_backend=aclgraph --enable_schedule_overlap=true \
+  --enable_graph=true --enable_schedule_overlap=true \
   --speculative_algorithm=dspark --draft_model="$MODEL_DIR" --num_speculative_tokens=5 \
   --enable_fused_mc2=1 --enable_engram_host_offload=true \
   --kv_cache_dtype=auto --indexer_cache_dtype=int8 --block_size=128 \

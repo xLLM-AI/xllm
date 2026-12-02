@@ -1,5 +1,9 @@
 # Copyright 2026 The xLLM Authors. Licensed under Apache-2.0.
-"""Compile the V4.1 programs outside the worker's CANN/TBE address space."""
+"""Prepare V4.1 TileLang launchers in a subprocess at model initialization.
+
+The worker loads the resulting libraries without importing TileLang's TVM
+runtime alongside the CANN compiler used for W8A8 weight loading.
+"""
 
 import fcntl
 import shutil

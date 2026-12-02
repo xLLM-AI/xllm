@@ -20,7 +20,6 @@ limitations under the License.
 #include "common/global_flags.h"
 #include "core/common/types.h"
 #include "core/framework/batch/decode_input_builder.h"
-#include "core/framework/config/execution_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/constrained/json_object_grammar.h"
 #include "core/framework/eplb/eplb_utils.h"
@@ -28,7 +27,6 @@ limitations under the License.
 #include "core/framework/model/model_type.h"
 #include "core/framework/speculative/verify_layout.h"
 #include "core/kv_cache/layout/kv_cache_shape.h"
-#include "core/platform/platform.h"
 #include "core/util/tensor_helper.h"
 #include "framework/model_loader/model_loader.h"
 #include "runtime/decode_graph_bucket.h"
@@ -120,8 +118,7 @@ SpeculativeWorkerImpl<TargetInput>::SpeculativeWorkerImpl(
     const auto& target_options = impl_->options();
     const bool graph_decode =
         params.meta.batch_forward_type.is_decode() &&
-        params.meta.q_max_seq_len <= 1 &&
-        (target_options.enable_graph() || target_verify_phase_.is_decode()) &&
+        params.meta.q_max_seq_len <= 1 && target_options.enable_graph() &&
         tokens.size() > 1 &&
         params.parallel.dp_is_decode.size() == tokens.size() &&
         std::all_of(params.parallel.dp_is_decode.begin(),
@@ -209,10 +206,7 @@ bool SpeculativeWorkerImpl<TargetInput>::init_model(
       dtype_ = impl_->dtype();
       const auto& model_context = impl_->context_;
       if (is_deepseek_v41_family(model_context.get_model_args().model_type()) &&
-          ExecutionConfig::get_instance().uses_python_acl_graph(
-              model_context.get_model_impl(),
-              Platform::is_npu(),
-              impl_->options().enable_graph())) {
+          model_context.npu_python_graph_backend() == "aclgraph") {
         target_verify_phase_ = BatchForwardType::DECODE;
       }
     }

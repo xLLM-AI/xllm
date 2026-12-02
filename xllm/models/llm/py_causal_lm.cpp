@@ -181,12 +181,9 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
                               is_deepseek_v41_family(model_args_.model_type());
   // V4.1 decode capture creates its stream-local HCCL communicator from the
   // Python TP group. Other V4 execution paths use the native TP communicator.
-  const auto& execution_config = ExecutionConfig::get_instance();
   const bool needs_decode_tp_group =
       is_deepseek_v41_family(model_args_.model_type()) && tp_size_ == 4 &&
-      device_.is_privateuseone() &&
-      execution_config.resolved_python_graph_backend(
-          Platform::is_npu(), execution_config.enable_graph()) == "aclgraph";
+      context.npu_python_graph_backend() == "aclgraph";
 #if defined(USE_NPU)
   const auto& quant_method = context.get_quant_args().quant_method();
   const bool enable_engram_host_offload =
@@ -391,9 +388,16 @@ py::dict PyCausalLM::build_config_dict(const ModelContext& context) const {
         model_args_.model_type() == "glm_moe_dsa_mtp")
       << "--enable_attn_dp_weight_sharding only supports Python GLM MLA models";
   d["enable_attn_dp_weight_sharding"] = enable_attn_dp_weight_sharding;
-  d["enable_graph"] = execution_config.enable_graph();
-  d["python_graph_backend"] = execution_config.resolved_python_graph_backend(
-      Platform::is_npu(), execution_config.enable_graph());
+  if (Platform::is_npu()) {
+    const auto& backend = context.npu_python_graph_backend();
+    d["enable_graph"] = backend.has_value();
+    if (backend) {
+      d["python_graph_backend"] = *backend;
+    }
+  } else {
+    d["enable_graph"] = execution_config.enable_graph();
+    d["python_graph_backend"] = execution_config.python_graph_backend();
+  }
 #if defined(USE_NPU)
   const auto& flash_comm1_options = context.get_flash_comm1_options();
   d["enable_flashcomm1"] = flash_comm1_options.enable_flashcomm1;

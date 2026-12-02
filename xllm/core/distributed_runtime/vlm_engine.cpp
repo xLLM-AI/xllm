@@ -154,12 +154,7 @@ VLMEngine::VLMEngine(
                                     options_.eplb_worker_config().enabled},
               .max_tokens_per_batch =
                   static_cast<int64_t>(options_.max_tokens_per_batch()),
-              .enable_graph =
-                  options_.enable_graph() ||
-                  ExecutionConfig::get_instance().uses_python_acl_graph(
-                      options_.model_impl(),
-                      Platform::is_npu(),
-                      options_.enable_graph()),
+              .enable_graph = options_.enable_graph(),
               .enable_dp_global_json_object_active =
                   dp_size_ > 1 && !options_.is_draft_engine() &&
                   options_.num_speculative_tokens() > 0,

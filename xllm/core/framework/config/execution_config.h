@@ -18,7 +18,6 @@ limitations under the License.
 #include <cstdint>
 #include <nlohmann/json_fwd.hpp>
 #include <string>
-#include <string_view>
 #include <vector>
 
 #include "core/common/macros.h"
@@ -27,6 +26,12 @@ limitations under the License.
 namespace xllm {
 
 class JsonReader;
+
+#if defined(USE_NPU)
+inline constexpr char kDefaultPythonGraphBackend[] = "aclgraph";
+#else
+inline constexpr char kDefaultPythonGraphBackend[] = "off";
+#endif
 
 // Resolved decode geometry shared by scheduler profiling and graph warmup.
 struct DecodeGraphWarmupConfig {
@@ -47,14 +52,6 @@ class ExecutionConfig final {
   void from_json(const JsonReader& json);
   void append_config_json(nlohmann::ordered_json& config_json) const;
   void initialize();
-
-  [[nodiscard]] std::string resolved_python_graph_backend(
-      bool is_npu,
-      bool graph_enabled) const;
-
-  [[nodiscard]] bool uses_python_acl_graph(std::string_view model_impl,
-                                           bool is_npu,
-                                           bool graph_enabled) const;
 
   [[nodiscard]] static const OptionCategory& option_category() {
     static const OptionCategory kOptionCategory = {
@@ -117,7 +114,7 @@ class ExecutionConfig final {
 
   PROPERTY(int32_t, random_seed) = -1;
 
-  PROPERTY(std::string, python_graph_backend) = "off";
+  PROPERTY(std::string, python_graph_backend) = kDefaultPythonGraphBackend;
 
   PROPERTY(bool, enable_fia_decode) = false;
 

@@ -27,7 +27,6 @@ limitations under the License.
 #include <vector>
 
 #include "common/metrics.h"
-#include "core/framework/config/execution_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/encoder_cache/encoder_cache.h"
 #include "core/framework/model/model_type.h"
@@ -38,7 +37,6 @@ limitations under the License.
 #include "core/framework/multimodal/multimodal_utils.h"
 #include "core/layers/common/attention_metadata.h"
 #include "core/layers/common/attention_metadata_builder.h"
-#include "core/platform/platform.h"
 #include "core/runtime/graph_execution_input.h"
 #include "core/runtime/py_attention_metadata.h"
 #include "core/util/pybind_helper.h"
@@ -238,15 +236,6 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
       !options_.enable_offline_inference();
   executor_config["mm_encoder_graph_capture_shapes"] =
       options_.mm_encoder_graph_capture_shapes();
-  if (Platform::is_npu() && options_.is_draft_engine() &&
-      SpeculativeConfig::is_block_diffusion_algorithm(speculative_algorithm)) {
-    executor_config["enable_graph"] = options_.enable_graph();
-    executor_config["python_graph_backend"] =
-        options_.enable_graph()
-            ? "aclgraph"
-            : ExecutionConfig::get_instance().resolved_python_graph_backend(
-                  /*is_npu=*/true, /*graph_enabled=*/false);
-  }
   py_executor_ = executor_module.attr("ModelExecutor")(
       py_causal_lm_->python_model(),
       executor_config,

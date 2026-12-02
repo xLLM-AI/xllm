@@ -167,7 +167,7 @@ TEST(NpuCpCapabilityTest, PythonCpAllowsAclGraphAndRejectsCompileBackends) {
     model_config.model_impl(original_model_impl);
     execution_config.python_graph_backend(original_python_graph_backend);
   });
-  execution_config.python_graph_backend("off");
+  execution_config.python_graph_backend("aclgraph");
   model_config.model_impl("python");
   parallel_config.kv_split_size(1);
 
@@ -185,14 +185,14 @@ TEST(NpuCpCapabilityTest, PythonCpAllowsAclGraphAndRejectsCompileBackends) {
                    .has_value());
 
   options.enable_graph(false);
-  execution_config.python_graph_backend("aclgraph");
+  execution_config.python_graph_backend("inductor");
   EXPECT_FALSE(validate_context_parallel_config(options,
                                                 EngineType::LLM,
                                                 "glm_moe_dsa",
                                                 /*global_world_size=*/16)
                    .has_value());
 
-  execution_config.python_graph_backend("inductor");
+  options.enable_graph(true);
   EXPECT_NE(validate_context_parallel_config(options,
                                              EngineType::LLM,
                                              "glm_moe_dsa",
@@ -201,7 +201,7 @@ TEST(NpuCpCapabilityTest, PythonCpAllowsAclGraphAndRejectsCompileBackends) {
                 .find("EagerRunner"),
             std::string::npos);
 
-  execution_config.python_graph_backend("off");
+  execution_config.python_graph_backend("aclgraph");
   EXPECT_FALSE(validate_context_parallel_config(options,
                                                 EngineType::LLM,
                                                 "glm_moe_dsa",
@@ -222,7 +222,7 @@ TEST(NpuCpCapabilityTest, PythonCpPreservesQwenAndRestrictsGlm) {
     model_config.model_impl(original_model_impl);
     execution_config.python_graph_backend(original_python_graph_backend);
   });
-  execution_config.python_graph_backend("off");
+  execution_config.python_graph_backend("aclgraph");
   model_config.model_impl("python");
   parallel_config.kv_split_size(1);
 
@@ -336,7 +336,7 @@ TEST(NpuCpCapabilityTest, PythonGlm5NextCapabilityGate) {
     execution_config.python_graph_backend(original_python_graph_backend);
   });
   model_config.model_impl("python");
-  execution_config.python_graph_backend("off");
+  execution_config.python_graph_backend("aclgraph");
   parallel_config.kv_split_size(1);
   scheduler_config.enable_chunked_prefill(false);
   scheduler_config.enable_mix_batch(false);
@@ -380,6 +380,7 @@ TEST(NpuCpCapabilityTest, PythonGlm5NextCapabilityGate) {
             std::string::npos);
 
   execution_config.python_graph_backend("inductor");
+  options.enable_graph(true);
   EXPECT_NE(validate_context_parallel_config(options,
                                              EngineType::LLM,
                                              "glm5_next",
@@ -388,7 +389,7 @@ TEST(NpuCpCapabilityTest, PythonGlm5NextCapabilityGate) {
                 .find("EagerRunner"),
             std::string::npos);
 
-  execution_config.python_graph_backend("off");
+  execution_config.python_graph_backend("aclgraph");
   for (int32_t dp_size : {1, 2}) {
     for (int32_t ep_size : {1, 2, 8}) {
       options.dp_size(dp_size).ep_size(ep_size);
