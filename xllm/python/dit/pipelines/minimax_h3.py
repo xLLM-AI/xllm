@@ -21,6 +21,7 @@ from typing import Any
 import torch
 from diffusers import MiniMaxH3Scheduler
 
+from xllm.python.device_stream import get_device_stream
 from xllm.python.dit import ComponentLoad
 from xllm.python.dit.models.transformers.minimax_h3 import (
     MiniMaxH3Denoiser,
@@ -227,6 +228,7 @@ class MiniMaxH3Pipeline:
         elif name == "audio_vae":
             self._audio_geometry = load_audio_geometry(path)
             if self._is_driver:
+                self._audio_stream = get_device_stream(self._device, "minimax_h3_audio_decode")
                 self._audio_decoder = load_audio_decoder(path, shards, self._device)
                 config = self._audio_decoder.config
                 self._audio_mean = torch.tensor(config.latents_mean, dtype=torch.float32, device=self._device).view(
@@ -307,14 +309,23 @@ class MiniMaxH3Pipeline:
         conditioning = self._denoiser.prepare_conditioning(prompt_embed, layout)
         video, audio = self._denoise(video, audio, conditioning, steps, cache_parameters)
 
-        frames_out = self._video_decoder.decode_pixels(geometry.unpatchify(video))
-        if not self._is_driver:
+        video_latents = geometry.unpatchify(video)
+        audio_stream = self._audio_stream if self._is_driver else None
+        if audio_stream is not None:
+            audio_stream.wait_for_current()
+            with audio_stream.activate():
+                audio_stream.record_on_current(audio)
+                audio = audio.reshape(_AUDIO_CHANNELS, audio_latents, -1).transpose(1, 2)
+                waveform = self._audio_decoder.decode(audio * self._audio_std + self._audio_mean, return_dict=False)[0]
+                waveform = waveform.transpose(0, 1)[..., : floor(duration * sampling_rate + 0.5)].contiguous()
+        frames_out = self._video_decoder.decode_pixels(video_latents)
+        del video_latents
+        if audio_stream is None:
             return None
-        audio = audio.reshape(_AUDIO_CHANNELS, audio_latents, -1).transpose(1, 2)
-        waveform = self._audio_decoder.decode(audio * self._audio_std + self._audio_mean, return_dict=False)[0]
-        waveform = waveform.transpose(0, 1)[..., : floor(duration * sampling_rate + 0.5)].contiguous()
         # The VAE clamps pixels to [0, 1]. Match the MP4 encoder's RGB8 truncation.
         video_bytes = frames_out.mul_(255.0).to(torch.uint8)
+        audio_stream.join()
+        audio_stream.record_on_current(waveform)
         return video_bytes, waveform
 
     def _denoise(
