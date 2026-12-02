@@ -26,6 +26,7 @@ limitations under the License.
 #include "core/framework/model/model_args.h"
 #include "core/framework/speculative/verify_layout.h"
 #include "core/kv_cache/layout/kv_cache_shape.h"
+#include "core/util/tensor_helper.h"
 #include "framework/model_loader/model_loader.h"
 #include "runtime/decode_graph_bucket.h"
 #include "runtime/llm_worker_impl.h"
@@ -274,6 +275,12 @@ std::optional<ForwardOutput> SpeculativeWorkerImpl<TargetInput>::step(
   return step_prefill(input);
 }
 
+template <typename TargetInput>
+ForwardOutput SpeculativeWorkerImpl<TargetInput>::run_target_forward(
+    const TargetInput& input) {
+  return impl_->step_async(input).get().value();
+}
+
 ForwardOutput finalize_verify_output(
     ForwardOutput target_output,
     SampleOutput val_output,
@@ -290,9 +297,6 @@ ForwardOutput finalize_verify_output(
     target_output.is_verify_stats_deferred = true;
     target_output.constrained_mask = std::move(constrained_mask);
   }
-  // The verify output replaces sample_output wholesale, so only its own
-  // embeddings need clearing.
-  val_output.embeddings = torch::Tensor();
   target_output.sample_output = std::move(val_output);
   return target_output;
 }
@@ -301,46 +305,48 @@ template <typename TargetInput>
 void SpeculativeWorkerImpl<TargetInput>::prepare_validate_inputs(
     const TargetInput& input,
     TargetInput& validate_input,
-    bool expand_decode_metadata_per_token) {
-  // Clear the transform fields on the host copy first so .to() skips them;
-  // expand_sampling_params_for_verify later installs the validate-row idxes.
-  // The JSON grammar states are not consumed by the logits-only validate
-  // forward (the verify layouts are built from the original input), so they
-  // are moved aside instead of deep-copied through clone() and .to().
+    bool expand_decode_metadata_per_token,
+    std::span<const int32_t> host_draft_tokens) {
   TargetInput host_input = input.clone();
+  host_input.runtime.metadata_ready_event.reset();
   std::vector<JsonObjectGrammarState> json_states =
       std::move(host_input.json_object_states);
   std::vector<JsonObjectGrammarSnapshot> json_snapshots =
       std::move(host_input.json_object_state_snapshots);
   clear_all_sampling_fields(host_input.sampling_params);
   validate_input = host_input.to(device_, dtype_);
+  if (!host_input.runtime.device_tensors_ready &&
+      host_input.runtime.input_host_buffer_has_layout) {
+    clear_all_sampling_fields(validate_input.sampling_params);
+  }
   validate_input.json_object_states = std::move(json_states);
   validate_input.json_object_state_snapshots = std::move(json_snapshots);
   validate_input.skip_sampling_for_logits_only = true;
-  validate_input.runtime.device_tensors_ready = false;
   auto& input_params = validate_input.input_params;
-  const int32_t num_speculative_tokens = options_.num_speculative_tokens();
-  const int32_t num_sequences = input_params.meta.num_sequences;
-  const int32_t num_val_tokens = num_speculative_tokens + 1;
-  const int32_t total_num_val_tokens = num_sequences * num_val_tokens;
-  const int32_t block_size = options_.block_size();
-  DecodeBatchContext batch_ctx = make_decode_batch_context(input);
+  const int32_t num_val_tokens = options_.num_speculative_tokens() + 1;
+  const auto batch_ctx = make_decode_batch_context(input);
 
   const DecodeExpansionOptions decode_options{
       {.query_width = num_val_tokens,
        .per_request = !expand_decode_metadata_per_token},
-      block_size};
+      options_.block_size()};
   DecodeBuildBuffers buf = expand_decode_inputs(batch_ctx, decode_options);
-
+  if (!host_draft_tokens.empty()) {
+    const int32_t num_draft_tokens = num_val_tokens - 1;
+    for (int32_t sequence_index = 0; sequence_index < batch_ctx.num_requests;
+         ++sequence_index) {
+      std::copy_n(
+          host_draft_tokens.begin() + sequence_index * num_draft_tokens,
+          num_draft_tokens,
+          buf.out_token_ids.begin() + sequence_index * num_val_tokens + 1);
+    }
+  }
   build_decode_input(validate_input, buf, decode_options, device_);
 
-  expand_sampling_params_for_verify(validate_input.sampling_params,
-                                    num_speculative_tokens,
-                                    total_num_val_tokens,
-                                    device_);
+  validate_input.sampling_params.logits_indices() =
+      arange_indices(validate_input.token_ids.numel(), device_);
 
   scale_decode_parallel_token_counts(input_params, decode_options.query_width);
-  validate_input.runtime.device_tensors_ready = true;
 }
 
 template class SpeculativeWorkerImpl<LlmForwardInput>;

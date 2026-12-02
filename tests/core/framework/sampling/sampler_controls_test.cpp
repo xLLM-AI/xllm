@@ -103,7 +103,10 @@ TEST(SamplerControlsTest, OverlapAdvancesBadWordSuffixAndSeedByAcceptedTokens) {
   params.seeds() = torch::tensor({42, -1}, torch::kLong);
   params.seed_offsets() = torch::tensor({7, 10}, torch::kLong);
   advance_sampling_history(
-      params, torch::tensor({{1, 2, -1}, {2, -1, -1}}, torch::kLong), {1, 0});
+      params,
+      torch::tensor(/*values=*/{{1, 2, -1}, {2, -1, -1}},
+                    /*options=*/torch::kLong),
+      torch::tensor(/*values=*/{1, 0}, /*options=*/torch::kLong));
   torch::Tensor logits =
       torch::tensor({{0.F, 0.F, 0.F, 100.F}, {0.F, 0.F, 0.F, 100.F}});
   const auto result = sample(logits, params);
@@ -117,7 +120,10 @@ TEST(SamplerControlsTest, OverlapLeavesNewRequestsUnchanged) {
   auto params = make_sampling_params(2, false);
   params.bad_words() = torch::tensor({{{2, 3}}, {{2, 3}}}, torch::kLong);
   params.bad_word_suffix() = torch::full({2, 1}, -1, torch::kLong);
-  advance_sampling_history(params, torch::tensor({2}, torch::kLong), {-1, 0});
+  advance_sampling_history(
+      params,
+      torch::tensor(/*values=*/{2}, /*options=*/torch::kLong),
+      torch::tensor(/*values=*/{-1, 0}, /*options=*/torch::kLong));
   torch::Tensor logits =
       torch::tensor({{0.F, 0.F, 0.F, 100.F}, {0.F, 0.F, 0.F, 100.F}});
   const auto result = sample(logits, params);
@@ -175,10 +181,6 @@ TEST(RejectionSamplerControlsTest, SeededVerifyMatchesOrdinaryTokenOffsets) {
                                torch::tensor(expected, torch::kLong)
                                    .unsqueeze(0)
                                    .narrow(1, 0, num_draft_tokens + 1)));
-      EXPECT_EQ(result.num_accepted_tokens.scalar_type(), torch::kInt32);
-      EXPECT_TRUE(
-          torch::equal(result.num_accepted_tokens,
-                       torch::full({1, 1}, num_draft_tokens, torch::kInt32)));
     }
   }
 }
@@ -243,7 +245,6 @@ TEST(RejectionSamplerControlsTest, MinimumLengthIncludesBonusRow) {
   for (const auto mode :
        {SamplingMode::GREEDY, SamplingMode::RANDOM, SamplingMode::MIXED}) {
     auto params = testutil::make_sampling_params(7, mode);
-    params.min_token_positions() = torch::full({7}, 100, torch::kLong);
     params.min_tokens_remaining() = remaining.clone();
     params.min_token_ids() = stop_ids.clone();
     if (mode != SamplingMode::GREEDY) {

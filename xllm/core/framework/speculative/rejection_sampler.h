@@ -17,15 +17,37 @@ limitations under the License.
 #pragma once
 #include <torch/types.h>
 
+#include <tuple>
+#include <utility>
+
 #include "core/framework/sampling/sampling_params.h"
 
 namespace xllm {
 
-// The single sampling owner for speculative verification; the
-// general-purpose sample() never runs for verify steps.
 SampleOutput rejection_sample(const SamplingParameters& params,
                               const torch::Tensor& draft_token_ids,
                               const torch::Tensor& draft_logits,
                               torch::Tensor target_logits);
+
+std::pair<torch::Tensor, torch::Tensor> prepare_target_logits(
+    const SamplingParameters& params,
+    const torch::Tensor& draft_token_ids,
+    torch::Tensor& target_logits);
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+prepare_resample_inputs(const torch::Tensor& draft_token_ids,
+                        const torch::Tensor& target_logits,
+                        const torch::Tensor& draft_logits,
+                        const torch::Tensor& draft_token_logprobs);
+
+SampleOutput finalize_rejection_sample(const SamplingParameters& params,
+                                       const torch::Tensor& draft_token_ids,
+                                       const torch::Tensor& grouped_logits,
+                                       const torch::Tensor& raw_logprobs,
+                                       const torch::Tensor& first_reject,
+                                       const torch::Tensor& final_logits);
+
+void compute_residual_log_weights(torch::Tensor& target_logprobs,
+                                  torch::Tensor draft_logprobs);
 
 }  // namespace xllm

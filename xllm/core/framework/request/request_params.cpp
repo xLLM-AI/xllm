@@ -876,13 +876,18 @@ std::optional<std::string> RequestParams::prepare_sampling_constraints(
     if (!std::all_of(prefixed.begin(), prefixed.end(), valid_token)) {
       return "bad_words contains a token outside the model vocabulary";
     }
-    const bool add_prefixed = !prefixed.empty() &&
-                              prefixed.size() == tokens.size() &&
-                              prefixed.front() != tokens.front();
+    const bool add_prefixed =
+        prefixed.size() == tokens.size() && prefixed.front() != tokens.front();
     sampling_param.bad_words_token_ids.emplace_back(std::move(tokens));
     if (add_prefixed) {
       sampling_param.bad_words_token_ids.emplace_back(std::move(prefixed));
     }
+  }
+  if (sampling_param.logprobs && vocab_size > 0 &&
+      sampling_param.top_logprobs > vocab_size) {
+    return "top_logprobs (" + std::to_string(sampling_param.top_logprobs) +
+           ") must not exceed the model vocabulary size (" +
+           std::to_string(vocab_size) + ")";
   }
   return std::nullopt;
 }

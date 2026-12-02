@@ -17,7 +17,6 @@ limitations under the License.
 
 #include <utility>
 
-#include "core/framework/sampling/sampling_params.h"
 #include "runtime/dflash_worker_impl.h"
 
 namespace xllm {
@@ -31,12 +30,6 @@ class DSparkWorkerImpl final : public DFlashWorkerImpl {
       const LlmForwardInput& input,
       LlmForwardInput& validate_input,
       LlmForwardInput& draft_forward_input) override;
-
- private:
-  std::pair<torch::Tensor, torch::Tensor> sample_markov_block(
-      const torch::Tensor& base_logits,
-      const torch::Tensor& anchors,
-      const SamplingParameters& sampling);
 };
 
 }  // namespace xllm

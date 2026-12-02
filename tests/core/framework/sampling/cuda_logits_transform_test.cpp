@@ -456,9 +456,6 @@ TEST(CudaLogitsTransformTest, MatchesNativeSamplingAndGlobalRngConsumption) {
       const auto expected = reference_transform(input.clone(), params);
       auto generator = torch::globalContext().defaultGenerator(input.device());
       const auto initial = generator.get_state();
-      // forward()'s MIXED leg runs gumbel_noise + gumbel_argmax, which
-      // consumes the same global-generator stream as gumbel_sample and
-      // produces identical tokens.
       const auto random = gumbel_sample(expected);
       const auto tokens =
           torch::where(params.do_sample(), random, expected.argmax(-1));

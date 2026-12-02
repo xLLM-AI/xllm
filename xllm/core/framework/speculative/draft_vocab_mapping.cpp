@@ -21,8 +21,6 @@ limitations under the License.
 #include <tuple>
 #include <utility>
 
-#include "core/framework/sampling/sampling_params.h"
-
 namespace xllm {
 
 DraftVocabMapping::DraftVocabMapping(
@@ -54,39 +52,30 @@ DraftVocabMapping::DraftVocabMapping(
   draft_to_target_ids_ = mapped_ids.to(device);
 }
 
-int64_t DraftVocabMapping::mapped_vocab_size(int64_t draft_vocab_size) const {
-  return draft_to_target_ids_.defined() ? target_vocab_size_ : draft_vocab_size;
-}
-
-torch::Tensor DraftVocabMapping::draft_logits_view(
-    const torch::Tensor& target_logits) const {
-  return draft_to_target_ids_.defined() ? torch::Tensor() : target_logits;
-}
-
-void DraftVocabMapping::remap(SampleOutput& sample_output,
-                              torch::Tensor target_logits) const {
-  if (!draft_to_target_ids_.defined() || !sample_output.next_tokens.defined() ||
-      sample_output.next_tokens.numel() == 0) {
+void DraftVocabMapping::draft_id_to_target_id(
+    torch::Tensor& draft_token_ids,
+    torch::Tensor* draft_logits,
+    torch::Tensor target_logits) const {
+  if (!draft_to_target_ids_.defined() || !draft_token_ids.defined() ||
+      draft_token_ids.numel() == 0) {
     return;
   }
-  if (sample_output.draft_logits.defined()) {
-    const int64_t rows = sample_output.draft_logits.size(0);
-    if (target_logits.defined()) {
-      target_logits.fill_(-std::numeric_limits<float>::infinity());
-    } else {
-      target_logits = torch::full({rows, target_vocab_size_},
-                                  -std::numeric_limits<float>::infinity(),
-                                  sample_output.draft_logits.options());
+  if (draft_logits != nullptr && draft_logits->defined()) {
+    if (!target_logits.defined()) {
+      target_logits =
+          torch::full({draft_logits->size(/*dim=*/0), target_vocab_size_},
+                      -std::numeric_limits<float>::infinity(),
+                      draft_logits->options());
     }
     target_logits.scatter_(
         /*dim=*/1,
         draft_to_target_ids_.view({1, -1}).expand(
-            {rows, draft_to_target_ids_.size(0)}),
-        sample_output.draft_logits);
-    sample_output.draft_logits = std::move(target_logits);
+            {draft_logits->size(/*dim=*/0), -1}),
+        *draft_logits);
+    *draft_logits = std::move(target_logits);
   }
-  sample_output.next_tokens = draft_to_target_ids_.index_select(
-      0, sample_output.next_tokens.to(torch::kInt64));
+  draft_token_ids = draft_to_target_ids_.index_select(
+      /*dim=*/0, draft_token_ids.to(/*dtype=*/torch::kInt64));
 }
 
 }  // namespace xllm

@@ -23,32 +23,32 @@ limitations under the License.
 #include <vector>
 
 #include "core/framework/constrained/json_object_grammar.h"
+#include "core/util/tensor_helper.h"
 
 namespace xllm::detail {
 
-// One state per verify position, in [seq][verify_position] layout.
+// Draft IDs are [seq, step], with one state per [seq, verify_position].
 inline std::vector<JsonObjectGrammarState> replay_draft_states(
     const std::vector<JsonObjectGrammarState>& initial_states,
-    const std::vector<std::vector<int32_t>>& draft_token_ids) {
+    const torch::Tensor& draft_token_ids) {
+  const auto cpu_tokens =
+      to_cpu_contiguous(draft_token_ids, /*dtype=*/torch::kInt32);
+  const auto tokens = cpu_tokens.accessor<int32_t, 2>();
   const size_t num_sequences = initial_states.size();
-  const size_t num_speculative_tokens = draft_token_ids.size();
-  for (const auto& step_ids : draft_token_ids) {
-    CHECK_EQ(step_ids.size(), num_sequences)
-        << "JSON draft token ids must match grammar state rows";
-  }
+  const size_t num_speculative_tokens = tokens.size(/*dim=*/1);
+  CHECK_EQ(tokens.size(/*dim=*/0), static_cast<int64_t>(num_sequences))
+      << "JSON draft token ids must match grammar state rows";
 
   std::vector<JsonObjectGrammarState> validation_states;
   validation_states.reserve(num_sequences * (num_speculative_tokens + 1));
   for (size_t seq_idx = 0; seq_idx < num_sequences; ++seq_idx) {
     JsonObjectGrammarState state = initial_states[seq_idx].clone_state();
     validation_states.push_back(state);
-    // Once a sequence mismatches, later draft positions stay at the last valid
-    // prefix; skip the per-token checkpointing they would otherwise pay for.
-    bool halted = false;
+    bool replaying = state.initialized();
     for (size_t draft_idx = 0; draft_idx < num_speculative_tokens;
          ++draft_idx) {
-      if (!halted && state.initialized()) {
-        halted = !state.accept_token(draft_token_ids[draft_idx][seq_idx]);
+      if (replaying) {
+        replaying = state.accept_token(tokens[seq_idx][draft_idx]);
       }
       validation_states.push_back(state);
     }
@@ -58,13 +58,14 @@ inline std::vector<JsonObjectGrammarState> replay_draft_states(
 
 inline std::vector<JsonTokenMismatch> find_json_token_mismatches(
     const std::vector<JsonObjectGrammarState>& initial_states,
-    const int64_t* accepted_tokens,
-    size_t num_rows,
-    size_t row_width) {
+    const torch::Tensor& accepted_tokens) {
+  const auto cpu_tokens =
+      to_cpu_contiguous(accepted_tokens, /*dtype=*/torch::kInt64);
+  const auto tokens = cpu_tokens.accessor<int64_t, 2>();
+  const auto num_rows = static_cast<size_t>(tokens.size(/*dim=*/0));
+  const auto row_width = static_cast<size_t>(tokens.size(/*dim=*/1));
   CHECK_EQ(initial_states.size(), num_rows)
       << "JSON accepted output rows must match grammar state rows";
-  CHECK(accepted_tokens != nullptr || num_rows * row_width == 0)
-      << "JSON accepted output token buffer must be defined";
 
   std::vector<JsonTokenMismatch> mismatches;
   mismatches.reserve(num_rows);
@@ -74,10 +75,9 @@ inline std::vector<JsonTokenMismatch> find_json_token_mismatches(
       continue;
     }
     if (std::optional<JsonTokenMismatch> mismatch =
-            state.clone_state().advance_tokens(
-                state.num_accepted_tokens(),
-                row_width,
-                accepted_tokens + sequence_index * row_width)) {
+            state.clone_state().advance_tokens(state.num_accepted_tokens(),
+                                               row_width,
+                                               tokens[sequence_index].data())) {
       mismatch->sequence_index = sequence_index;
       mismatches.push_back(*mismatch);
     }

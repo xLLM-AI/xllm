@@ -26,7 +26,6 @@ limitations under the License.
 #include "core/framework/sampling/sampling_params.h"
 #include "core/framework/speculative/embedding_cache.h"
 #include "core/framework/speculative/mtp_async_state.h"
-#include "core/framework/speculative/mtp_json_object_state.h"
 #include "core/util/tensor_helper.h"
 #include "runtime/draft_model_spec_worker_impl.h"
 
@@ -82,12 +81,10 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl<TargetInput> {
   std::optional<ForwardOutput> step_decode(const TargetInput& inputs) override;
   std::optional<ForwardOutput> step_empty(const TargetInput& inputs) override;
 
-  void fill_validate_input_from_draft_outputs(
+  torch::Tensor fill_validate_input_from_draft_outputs(
       const TargetInput& input,
       const std::vector<ForwardOutput>& draft_outputs,
-      TargetInput& validate_input,
-      int32_t num_speculative_tokens,
-      Stream& compute_stream);
+      TargetInput& validate_input);
   struct ForwardInputs {
     TargetInput target_forward_input;
     std::vector<LlmForwardInput> draft_forward_inputs;
@@ -101,35 +98,24 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl<TargetInput> {
       TargetInput& validate_input,
       ForwardInputs forward_inputs);
 
-  SampleOutput validate(const SamplingParameters& sampling_params,
-                        const std::vector<ForwardOutput>& draft_outputs,
-                        const ForwardOutput& target_output);
-
   virtual void check_draft_input_embedding(const torch::Tensor& /*embedding*/,
                                            const std::string& /*phase*/) const {
   }
 
-  // PD separation: placeholder size for empty embedding slot. Default: 1x
-  // hidden_size. Eagle3 overrides to 3 * target_hidden_size.
-  int64_t get_embedding_placeholder_size() const override;
+  virtual int64_t get_embedding_placeholder_size() const;
   KVCacheShape draft_kv_cache_shape(
       const KVCacheShape& target_kv_cache_shape) const override;
 
   // prepare inputs for draft model at Prefill phase.
   void prepare_prefill_inputs(const TargetInput& inputs,
                               LlmForwardInput& prefill_inputs);
-  bool should_use_explicit_spec_verify_replay_update(
+  std::optional<int64_t> verify_replay_block_table_width(
       const TargetInput& input) const;
-  int64_t spec_verify_block_table_width(
-      const torch::Tensor& block_tables) const;
-  void ensure_spec_verify_control_block_table(TargetModelParams& input_params,
-                                              int64_t num_sequences);
-  bool requires_full_target_replay() const override;
+  EmbeddingCache::Retention embedding_retention() const override;
   // Prepare target validate input from cached target context.
   void prepare_validate_inputs(const TargetInput& inputs,
                                TargetInput& validate_inputs,
-                               bool static_graph_tasks_prepared = false,
-                               bool record_ready_event = true);
+                               bool static_graph_tasks_prepared);
   bool prepare_static_mtp_graph_tasks_before_final_draft(
       const TargetInput& input);
 
@@ -156,7 +142,7 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl<TargetInput> {
     // changes and the host cache fallback is required.
     torch::Tensor accepted_tokens;
     torch::Tensor accepted_tokens_host;
-    torch::Tensor accepted_embeddings;
+    torch::Tensor target_hidden_states_;
     torch::Tensor base_positions;
     torch::Tensor base_kv_seq_lens;
     std::vector<size_t> failed_rows;
@@ -193,7 +179,8 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl<TargetInput> {
       const std::vector<EmbeddingCache::DecodeState>& bootstrap_states,
       LlmForwardInput& draft_input);
   void retain_draft_prefix(const TargetInput& input,
-                           const SampleOutput& validate_output,
+                           const torch::Tensor& accepted_tokens,
+                           const torch::Tensor& target_hidden_states,
                            const torch::Tensor& base_positions,
                            const torch::Tensor& base_kv_seq_lens);
 
@@ -260,5 +247,8 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl<TargetInput> {
   // topology, and are rebuilt only when that width changes.
   CachedDeviceIndices mtp_validate_greedy_indices_;
 #endif
+
+ private:
+  torch::Tensor embedding_placeholder_;
 };
 }  // namespace xllm

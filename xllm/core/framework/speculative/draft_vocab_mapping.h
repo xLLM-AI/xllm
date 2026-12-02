@@ -21,8 +21,6 @@ limitations under the License.
 
 namespace xllm {
 
-class SampleOutput;
-
 // Checkpoint d2t stores offsets: draft_to_target_ids[draft_id] = draft_id +
 // d2t[draft_id]. An undefined mapping keeps the shared vocabulary unchanged.
 class DraftVocabMapping final {
@@ -33,12 +31,11 @@ class DraftVocabMapping final {
                     const torch::Device& device);
   DraftVocabMapping() = default;
 
-  int64_t mapped_vocab_size(int64_t draft_vocab_size) const;
+  int64_t target_vocab_size() const { return target_vocab_size_; }
 
-  torch::Tensor draft_logits_view(const torch::Tensor& target_logits) const;
-
-  void remap(SampleOutput& sample_output,
-             torch::Tensor target_logits = torch::Tensor()) const;
+  void draft_id_to_target_id(torch::Tensor& draft_token_ids,
+                             torch::Tensor* draft_logits = nullptr,
+                             torch::Tensor target_logits = {}) const;
 
  private:
   torch::Tensor draft_to_target_ids_;

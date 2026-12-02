@@ -16,13 +16,10 @@ limitations under the License.
 
 #pragma once
 
-#include <glog/logging.h>
 #include <torch/types.h>
 
-#include <array>
 #include <cstdint>
 #include <optional>
-#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -58,23 +55,6 @@ struct RequestSamplingParam {
   int64_t top_logprobs = 0;
   bool is_embeddings = false;
   bool json_object = false;
-  // Whenever logprobs are on, the sampler runs topk(top_logprobs) over the
-  // vocabulary, and torch::topk throws for k > vocab. The batch uses
-  // max(top_logprobs) across its requests, so a single oversized request would
-  // take down every request in the batch. RequestParams::verify_params only
-  // knows the model-agnostic 2000 cap; this is the model-aware check for the
-  // factories, which know the vocabulary. Returns an error message when the
-  // effective top-k exceeds it, std::nullopt when it fits or the vocabulary is
-  // unknown (vocab_size <= 0).
-  std::optional<std::string> top_logprobs_vocab_error(
-      int64_t vocab_size) const {
-    if (!logprobs || vocab_size <= 0 || top_logprobs <= vocab_size) {
-      return std::nullopt;
-    }
-    std::string error = "top_logprobs (" + std::to_string(top_logprobs) + ")";
-    return error + " must not exceed the model vocabulary size (" +
-           std::to_string(vocab_size) + ")";
-  }
 };
 
 class SamplingSelection final {
@@ -84,10 +64,7 @@ class SamplingSelection final {
   // IntTensor
   PROPERTY(torch::Tensor, logits_indices);
 
-  // whether to sample for each sequence.
   // [num_seqs] BoolTensor
-  // Defined only for mixed batches (see init); use require_do_sample() for
-  // per-row dispatch. Per-sequence row domain.
   PROPERTY(torch::Tensor, do_sample);
 
   // How this batch's sequences are sampled (see SamplingMode).
@@ -137,9 +114,6 @@ class SamplingConstraints final {
   // Compact allowed-token bitmask [num_tokens, ceil(vocab/32)] int32.
   PROPERTY(torch::Tensor, filter_bitmask);
 
-  // Per-selected-row additive logits bias.
-  PROPERTY(torch::Tensor, logits_bias);
-
   // Compact task minimum-length constraints. Limits are absolute logical
   // input positions; remaining counts are refreshed before target sampling.
   PROPERTY(torch::Tensor, min_token_positions);
@@ -180,9 +154,8 @@ class SamplingParameters final {
  public:
   void init(const std::vector<const RequestSamplingParam*>& req_sampling_params,
             const std::vector<int32_t>& logits_indices,
-            const std::vector<std::vector<int64_t>>& unique_token_ids_vec,
-            const std::vector<std::vector<int32_t>>& unique_token_counts_vec,
-            const std::vector<int32_t>& unique_token_lens_vec);
+            std::vector<std::vector<int64_t>> token_ids,
+            std::vector<std::vector<int32_t>> token_counts);
 
   SamplingParameters to(const torch::Device& device,
                         torch::ScalarType dtype) const;
@@ -208,13 +181,13 @@ class SamplingParameters final {
 
   PROPERTY(SamplingConstraints, constraints);
   FORWARD_PROPERTY(torch::Tensor, filter_bitmask, constraints);
-
-  FORWARD_PROPERTY(torch::Tensor, logits_bias, constraints);
   FORWARD_PROPERTY(torch::Tensor, min_token_positions, constraints);
   FORWARD_PROPERTY(torch::Tensor, min_tokens_remaining, constraints);
   FORWARD_PROPERTY(torch::Tensor, min_token_ids, constraints);
   FORWARD_PROPERTY(torch::Tensor, bad_words, constraints);
   FORWARD_PROPERTY(torch::Tensor, bad_word_suffix, constraints);
+
+  PROPERTY(torch::Tensor, logits_bias);
 
   PROPERTY(SamplingRandom, random);
   FORWARD_PROPERTY(torch::Tensor, seeds, random);
@@ -238,171 +211,31 @@ class SamplingParameters final {
   bool is_all_greedy() const {
     return sampling_mode() == SamplingMode::GREEDY && !logprobs();
   }
-
-  // Fails fast unless the batch is mixed (see do_sample()).
-  const torch::Tensor& require_do_sample() const {
-    CHECK(do_sample().defined())
-        << "mixed sampling requires do_sample to be defined";
-    return do_sample();
-  }
 };
-
-inline torch::Tensor greedy_mask(const SamplingParameters& params,
-                                 const torch::Device& device) {
-  return params.require_do_sample().to(device).logical_not().unsqueeze(
-      /*dim=*/-1);
-}
-
-// Tensor access for registries through the forwarded sampling properties.
-// Both overloads retain the source object's constness and return borrowed
-// views.
-class SamplingTensorAccessor final {
- public:
-  using MutableGetter = torch::Tensor& (SamplingParameters::*)() & noexcept;
-  using ConstGetter =
-      const torch::Tensor& (SamplingParameters::*)() const& noexcept;
-
-  constexpr SamplingTensorAccessor(MutableGetter mutable_getter,
-                                   ConstGetter const_getter)
-      : mutable_getter_(mutable_getter), const_getter_(const_getter) {}
-
-  torch::Tensor& operator()(SamplingParameters& params) const {
-    return (params.*mutable_getter_)();
-  }
-
-  const torch::Tensor& operator()(const SamplingParameters& params) const {
-    return (params.*const_getter_)();
-  }
-
- private:
-  MutableGetter mutable_getter_;
-  ConstGetter const_getter_;
-};
-
-// Registry of the per-token sampling fields. Roles: per_request (the seeds
-// — never expand to verify width) and is_greedy (dead on a greedy batch).
-// logits_indices/do_sample are handled by
-// their call sites.
-struct SamplingFieldDesc {
-  SamplingTensorAccessor member;
-  bool per_request = false;
-  bool is_greedy = false;
-};
-
-// Omitted flags default to false; a plain token-indexed field is a bare
-// {.member=...}.
-inline constexpr std::array<SamplingFieldDesc, 20> kSamplingFields = {
-    {{.member =
-          SamplingTensorAccessor{&SamplingParameters::frequency_penalties,
-                                 &SamplingParameters::frequency_penalties}},
-     {.member =
-          SamplingTensorAccessor{&SamplingParameters::presence_penalties,
-                                 &SamplingParameters::presence_penalties}},
-     {.member =
-          SamplingTensorAccessor{&SamplingParameters::repetition_penalties,
-                                 &SamplingParameters::repetition_penalties}},
-     {.member = SamplingTensorAccessor{&SamplingParameters::temperatures,
-                                       &SamplingParameters::temperatures},
-      .is_greedy = true},
-     {.member = SamplingTensorAccessor{&SamplingParameters::top_p,
-                                       &SamplingParameters::top_p},
-      .is_greedy = true},
-     {.member = SamplingTensorAccessor{&SamplingParameters::min_p,
-                                       &SamplingParameters::min_p},
-      .is_greedy = true},
-     {.member = SamplingTensorAccessor{&SamplingParameters::logits_bias,
-                                       &SamplingParameters::logits_bias}},
-     {.member =
-          SamplingTensorAccessor{&SamplingParameters::min_token_positions,
-                                 &SamplingParameters::min_token_positions},
-      .is_greedy = true},
-     {.member =
-          SamplingTensorAccessor{&SamplingParameters::min_tokens_remaining,
-                                 &SamplingParameters::min_tokens_remaining},
-      .is_greedy = true},
-     {.member = SamplingTensorAccessor{&SamplingParameters::min_token_ids,
-                                       &SamplingParameters::min_token_ids},
-      .is_greedy = true},
-     {.member = SamplingTensorAccessor{&SamplingParameters::top_k,
-                                       &SamplingParameters::top_k},
-      .is_greedy = true},
-     {.member = SamplingTensorAccessor{&SamplingParameters::unique_token_ids,
-                                       &SamplingParameters::unique_token_ids}},
-     {.member =
-          SamplingTensorAccessor{&SamplingParameters::unique_token_counts,
-                                 &SamplingParameters::unique_token_counts}},
-     {.member =
-          SamplingTensorAccessor{&SamplingParameters::unique_token_ids_lens,
-                                 &SamplingParameters::unique_token_ids_lens}},
-     {.member = SamplingTensorAccessor{&SamplingParameters::filter_bitmask,
-                                       &SamplingParameters::filter_bitmask}},
-     {.member = SamplingTensorAccessor{&SamplingParameters::seeds,
-                                       &SamplingParameters::seeds},
-      .per_request = true,
-      .is_greedy = true},
-     {.member = SamplingTensorAccessor{&SamplingParameters::seed_offsets,
-                                       &SamplingParameters::seed_offsets},
-      .per_request = true,
-      .is_greedy = true},
-     {.member = SamplingTensorAccessor{&SamplingParameters::bad_words,
-                                       &SamplingParameters::bad_words}},
-     {.member = SamplingTensorAccessor{&SamplingParameters::bad_word_suffix,
-                                       &SamplingParameters::bad_word_suffix}},
-     {.member = SamplingTensorAccessor{&SamplingParameters::prefix_tokens,
-                                       &SamplingParameters::prefix_tokens}}}};
-
-// Clears the per-token transform and seed fields that are dead on a greedy
-// draft leg (see is_greedy above).
-inline void clear_sampling_transforms(SamplingParameters& sampling_params) {
-  for (const auto& field : kSamplingFields) {
-    if (field.is_greedy) {
-      field.member(sampling_params) = torch::Tensor();
-    }
-  }
-}
 
 inline void prepare_draft_sampling(bool is_probabilistic_draft,
                                    SamplingParameters& sampling_params) {
   sampling_params.logprobs() = false;
   sampling_params.max_top_logprobs() = 0;
-  sampling_params.min_token_positions() = torch::Tensor();
-  sampling_params.min_tokens_remaining() = torch::Tensor();
-  sampling_params.min_token_ids() = torch::Tensor();
-  sampling_params.bad_words() = torch::Tensor();
-  sampling_params.bad_word_suffix() = torch::Tensor();
+  sampling_params.constraints() = SamplingConstraints{};
   sampling_params.prefix_tokens() = torch::Tensor();
-  sampling_params.seeds() = torch::Tensor();
-  sampling_params.seed_offsets() = torch::Tensor();
-  // Drafts no longer advance a JSON grammar per step, so no mask is inherited.
-  sampling_params.filter_bitmask() = torch::Tensor();
+  sampling_params.random() = SamplingRandom{};
   if (!is_probabilistic_draft) {
     sampling_params.sampling_mode() = SamplingMode::GREEDY;
     sampling_params.do_sample() = torch::Tensor();
-    clear_sampling_transforms(sampling_params);
+    sampling_params.distribution() = SamplingDistribution{};
   }
 }
 
-// Clears every sampling field for a logits-only forward; the rejection sampler
-// applies the transforms itself from the per-sequence source.
 inline void clear_all_sampling_fields(SamplingParameters& sampling_params) {
-  for (const auto& field : kSamplingFields) {
-    field.member(sampling_params) = torch::Tensor();
-  }
-}
-
-// Params for a logits-only validate forward (see clear_all_sampling_fields).
-inline void expand_sampling_params_for_verify(
-    SamplingParameters& sampling_params,
-    int64_t num_speculative_tokens,
-    int64_t total_num_val_tokens,
-    const torch::Device& device,
-    torch::Tensor cached_indices = torch::Tensor()) {
-  clear_all_sampling_fields(sampling_params);
-  sampling_params.logits_indices() =
-      cached_indices.defined() ? std::move(cached_indices)
-                               : arange_indices(total_num_val_tokens, device);
-  repeat_interleave_if_defined(sampling_params.do_sample(),
-                               num_speculative_tokens + 1);
+  sampling_params.logits_indices() = torch::Tensor();
+  sampling_params.do_sample() = torch::Tensor();
+  sampling_params.distribution() = SamplingDistribution{};
+  sampling_params.penalties() = SamplingPenalties{};
+  sampling_params.constraints() = SamplingConstraints{};
+  sampling_params.logits_bias() = torch::Tensor();
+  sampling_params.random() = SamplingRandom{};
+  sampling_params.prefix_tokens() = torch::Tensor();
 }
 
 // Advance the compact generated suffix with a padded accepted-token prefix.
@@ -410,9 +243,6 @@ torch::Tensor append_token_suffix(const torch::Tensor& suffix,
                                   const torch::Tensor& tokens);
 
 // Repair state staged before the previous overlap output was committed.
-void advance_sampling_history(SamplingParameters& params,
-                              const torch::Tensor& prior_tokens,
-                              const std::vector<int32_t>& output_rows);
 // Int64 row indices on prior_tokens' device. Asynchronous callers retain their
 // own H2D staging until the copy completes.
 void advance_sampling_history(SamplingParameters& params,
@@ -442,8 +272,6 @@ class SampleOutput final {
   // [num_seq, ...] LongTensor
   torch::Tensor next_tokens;
 
-  torch::Tensor draft_logits;
-
   // [num_seq, ...] FloatTensor
   torch::Tensor logprobs;
 
@@ -461,10 +289,6 @@ class SampleOutput final {
   // `embeddings` holds only the local shard, whose rows cannot be re-indexed
   // per-sequence by the all-gather-space `logits_indices`.
   torch::Tensor selected_embeddings;
-
-  // Speculative verify only: accepted drafts per sequence [num_seq] int32,
-  // excluding the bonus token, from the verify kernel itself.
-  torch::Tensor num_accepted_tokens;
 
   std::vector<std::vector<torch::Tensor>> mm_embeddings;
 };

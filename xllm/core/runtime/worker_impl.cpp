@@ -659,61 +659,60 @@ torch::Tensor WorkerImpl::remap_logits_indices(
     const torch::Tensor& logits_indices,
     const ParallelInput& parallel_input,
     const torch::Tensor& hidden_states) const {
-  const auto& mapping = context_.get_parallel_args().mapping_data();
-  const int64_t hidden_num_rows = hidden_states.size(0);
-  if (!logits_indices.defined() || logits_indices.numel() == 0 ||
-      mapping.empty() || !mapping.contains("attnDp") ||
-      !mapping["attnDp"].contains("rank") ||
-      parallel_input.dp_global_token_nums.size() <= 1 || hidden_num_rows <= 0) {
+  const auto& dp_token_counts = parallel_input.dp_global_token_nums;
+  const int64_t hidden_num_rows = hidden_states.size(/*dim=*/0);
+  if (dp_token_counts.size() <= 1 || hidden_num_rows == 0) {
     return logits_indices;
   }
 
-  const int64_t dp_rank = mapping["attnDp"]["rank"].get<int64_t>();
+  const auto& mapping = context_.get_parallel_args().mapping_data();
+  const auto attn_dp = mapping.find(/*key=*/"attnDp");
+  if (attn_dp == mapping.end()) {
+    return logits_indices;
+  }
+  const auto rank = attn_dp->find(/*key=*/"rank");
+  if (rank == attn_dp->end()) {
+    return logits_indices;
+  }
+
+  const int64_t dp_rank = rank->get<int64_t>();
   CHECK_GE(dp_rank, 0) << "invalid attnDp rank";
-  CHECK_LT(dp_rank,
-           static_cast<int64_t>(parallel_input.dp_global_token_nums.size()))
+  CHECK_LT(dp_rank, static_cast<int64_t>(dp_token_counts.size()))
       << "attnDp rank exceeds dp_global_token_nums";
 
   const int64_t local_selected_rows = logits_indices.numel();
-  const int64_t local_token_count =
-      parallel_input.dp_global_token_nums.at(dp_rank);
+  const int64_t local_token_count = dp_token_counts[dp_rank];
   if (hidden_num_rows == local_token_count ||
       hidden_num_rows == local_selected_rows) {
     return logits_indices;
   }
 
-  int64_t dp_offset = 0;
-  for (int64_t i = 0; i < dp_rank; ++i) {
-    dp_offset += parallel_input.dp_global_token_nums[i];
-  }
-
-  torch::Tensor selected_cpu =
-      logits_indices.to(torch::dtype(torch::kLong).device(torch::kCPU));
-  torch::Tensor logical_selected_cpu = selected_cpu + dp_offset;
+  const int64_t dp_offset = std::accumulate(
+      dp_token_counts.begin(), dp_token_counts.begin() + dp_rank, int64_t{0});
 
   const auto& padding_idx =
       parallel_input.dp_ep_padding_data.lm_head_skip_padding_token_indices();
-  if (padding_idx.defined() && padding_idx.numel() > 0 &&
-      hidden_num_rows > padding_idx.numel()) {
-    torch::Tensor padding_cpu =
-        padding_idx.to(torch::dtype(torch::kLong).device(torch::kCPU));
-    const int64_t max_logical_selected =
-        logical_selected_cpu.max().item<int64_t>();
-    if (max_logical_selected < padding_cpu.numel()) {
-      return padding_cpu.index_select(/*dim=*/0, logical_selected_cpu)
-          .to(torch::dtype(logits_indices.scalar_type())
-                  .device(hidden_states.device()),
-              /*non_blocking=*/false)
-          .contiguous();
-    }
-  }
-
-  if (dp_offset == 0) {
+  const int64_t padding_size = padding_idx.defined() ? padding_idx.numel() : 0;
+  const bool remap_padding = padding_size > 0 && hidden_num_rows > padding_size;
+  if (dp_offset == 0 && !remap_padding) {
     return logits_indices;
   }
 
-  const int64_t max_selected_idx = selected_cpu.max().item<int64_t>();
-  if (max_selected_idx + dp_offset >= hidden_num_rows) {
+  const auto cpu_index_options =
+      torch::dtype(/*dtype=*/torch::kLong).device(/*device=*/torch::kCPU);
+  const auto selected_cpu = logits_indices.to(cpu_index_options);
+  const int64_t max_logical_selected =
+      selected_cpu.max().item<int64_t>() + dp_offset;
+  if (remap_padding && max_logical_selected < padding_size) {
+    return padding_idx.to(cpu_index_options)
+        .index_select(/*dim=*/0, selected_cpu + dp_offset)
+        .to(torch::dtype(logits_indices.scalar_type())
+                .device(hidden_states.device()),
+            /*non_blocking=*/false)
+        .contiguous();
+  }
+
+  if (dp_offset == 0 || max_logical_selected >= hidden_num_rows) {
     return logits_indices;
   }
 

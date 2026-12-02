@@ -26,10 +26,10 @@ using testutil::make_sampling_params;
 TEST(GumbelSamplingTest, MasksGreedyRowsInMixedBatch) {
   torch::manual_seed(2026);
 
-  torch::Tensor noise = gumbel_noise(
-      make_sampling_params(torch::tensor({false, true}, torch::kBool)),
-      {2, 3, 4},
-      torch::Device(torch::kCPU));
+  const auto params =
+      make_sampling_params(torch::tensor(/*tensor_data=*/{false, true}));
+  const auto noise =
+      gumbel_noise(params, /*sizes=*/{2, 3, 4}, /*device=*/torch::kCPU);
 
   EXPECT_TRUE(noise.select(/*dim=*/0, /*index=*/0).eq(0).all().item<bool>());
   EXPECT_TRUE(torch::isfinite(noise).all().item<bool>());

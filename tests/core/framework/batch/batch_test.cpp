@@ -1493,17 +1493,6 @@ TEST(BatchTest, Basic) {
   // seq4 has no sampling parameters
   EXPECT_TRUE(equal(sampling_params.unique_token_ids(), unique_ids));
 
-  // const std::vector<int32_t> unique_counts = {
-  //   /*seq1*/  1,  1,  1,  2,  2,  2,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  
-  //   /*seq2*/  1,  1,  2,  2,  2,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  
-  //   /*seq3*/  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1
-  // };
-  // // seq4 has no sampling parameters
-  // EXPECT_TRUE(equal(sampling_params.unique_token_counts(), unique_counts));
-
-  const std::vector<int32_t> token_ids_lens = {6, 5, 16};
-  EXPECT_TRUE(equal(sampling_params.unique_token_ids_lens(), token_ids_lens));
-
   const std::vector<int32_t> expected_logits_indices = {8,9,10};
   // seq4 has no sampling parameters
   EXPECT_EQ(sampling_params.logits_indices().size(0), batch.size()-1);
@@ -3471,8 +3460,8 @@ TEST(BatchTest, SharedMemoryRoundTripPreservesLinearStateIds) {
       torch::tensor(std::vector<int32_t>({0, 0}), int_options);
   forward_input.input_params.attention.device.new_cache_slots =
       torch::tensor(std::vector<int32_t>({0, 0}), int_options);
-  forward_input.input_params.attention.device.block_tables = create_2d_tensor(
-      std::vector<std::vector<int32_t>>{{0}, {0}}, torch::kInt);
+  forward_input.input_params.attention.device.block_tables =
+      create_2d_tensor(std::vector<std::vector<int32_t>>{{0}, {0}});
   forward_input.input_params.attention.host.block_tables =
       forward_input.input_params.attention.device.block_tables;
   forward_input.input_params.embedding.linear_state_ids = {4, 6};

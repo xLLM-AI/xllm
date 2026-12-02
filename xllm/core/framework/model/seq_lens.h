@@ -38,7 +38,7 @@ inline std::vector<torch::Tensor> gather_block_tables(
   out.reserve(tables.size());
   for (auto& manager_tables : tables) {
     pad_2d_vector(manager_tables, -1);
-    out.emplace_back(create_2d_tensor(manager_tables, torch::kInt));
+    out.emplace_back(create_2d_tensor(manager_tables));
   }
   return out;
 }

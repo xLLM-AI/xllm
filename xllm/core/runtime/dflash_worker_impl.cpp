@@ -30,7 +30,7 @@ limitations under the License.
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/sampling/sampling_params.h"
-#include "core/framework/speculative/spec_verify.h"
+#include "core/framework/speculative/rejection_sampler.h"
 #if defined(USE_NPU) || defined(USE_MLU)
 #include "core/kv_cache/transfer/mooncake_kv_transfer.h"
 #endif
@@ -54,56 +54,11 @@ limitations under the License.
 
 namespace xllm {
 
-namespace {
-
-std::vector<int64_t> build_accepted_context_rows(
-    const LlmForwardInput& input,
-    const torch::Tensor& accepted_tokens_cpu,
-    int32_t block_size,
-    DecodeBuildBuffers& buf) {
-  const int32_t batch_size = static_cast<int32_t>(accepted_tokens_cpu.size(0));
-  const int32_t token_width = static_cast<int32_t>(accepted_tokens_cpu.size(1));
-  CHECK_EQ(input.input_params.meta.num_sequences, batch_size)
-      << "DFlash accepted token batch mismatch.";
-
-  DecodeBatchContext batch_ctx = make_decode_batch_context(input);
-  std::vector<int64_t> accepted_idxes;
-  accepted_idxes.reserve(static_cast<size_t>(accepted_tokens_cpu.numel()));
-  prepare_decode_buffers(buf,
-                         batch_ctx,
-                         static_cast<size_t>(accepted_tokens_cpu.numel()),
-                         /*emit_kv_len=*/false,
-                         /*emit_block_tables=*/false,
-                         /*emit_token=*/false);
-
-  const int64_t* accepted_tokens_data =
-      accepted_tokens_cpu.const_data_ptr<int64_t>();
-  for (int32_t seq_id = 0; seq_id < batch_size; ++seq_id) {
-    const int64_t row_offset = static_cast<int64_t>(seq_id) * token_width;
-    for (int32_t token_idx = 0; token_idx < token_width; ++token_idx) {
-      if (accepted_tokens_data[row_offset + token_idx] < 0) {
-        break;
-      }
-
-      DecodeTokenInput token_input;
-      token_input.req_id = seq_id;
-      token_input.position_offset = token_idx;
-      token_input.append_token = false;
-      append_decode_token(batch_ctx, token_input, block_size, buf);
-      accepted_idxes.emplace_back(row_offset + token_idx);
-    }
-  }
-
-  CHECK(!accepted_idxes.empty())
-      << "DFlash accepted context must not be empty.";
-  return accepted_idxes;
-}
-
-}  // namespace
-
-bool DFlashWorkerImpl::prepare_parallel_draft_metadata(
-    LlmForwardInput& query_input) {
+bool DFlashWorkerImpl::prepare_draft_metadata(LlmForwardInput& query_input) {
   auto& params = query_input.input_params;
+  // DeepSeek-V4 caches model-specific DSA layout in the attention metadata.
+  params.attn_metadata.reset();
+  params.clear_linear_attention_state();
   scale_decode_parallel_token_counts(params, decode_options_.query_width);
   if (!draft_needs_dummy_tokens_) {
     return false;
@@ -237,12 +192,8 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_empty(
     const LlmForwardInput& input) {
   if (!input.input_params.meta.batch_forward_type.is_decode()) {
     LlmForwardInput target_forward_input;
-    std::optional<ForwardOutput> output =
-        run_worker_no_sync_impl(*impl_,
-                                input,
-                                target_forward_input,
-                                *prepare_stream_,
-                                *compute_stream_);
+    std::optional<ForwardOutput> output = step_no_sync(
+        *impl_, input, target_forward_input, prepare_stream_.get());
     // Active prefill ranks write the draft context KV without a draft forward.
     // Keep idle ranks symmetric: a draft MoE forward here would enter EP
     // collectives that active ranks never join and deadlock the whole group.
@@ -255,9 +206,8 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_empty(
   }
 
   LlmForwardInput query_input = input.clone();
-  dflash_detail::invalidate_draft_model_geometry(query_input.input_params);
   const int32_t num_sequences = query_input.input_params.meta.num_sequences;
-  if (!prepare_parallel_draft_metadata(query_input)) {
+  if (!prepare_draft_metadata(query_input)) {
     const int32_t rows_per_sequence =
         decode_options_.per_request ? 1 : decode_options_.query_width;
     update_decode_batch_metadata(query_input.input_params,
@@ -265,22 +215,16 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_empty(
                                  num_sequences * rows_per_sequence);
   }
   LlmForwardInput draft_forward_input;
-  run_worker_no_sync_impl(*draft_impl_,
-                          query_input,
-                          draft_forward_input,
-                          *prepare_stream_,
-                          *compute_stream_);
+  run_draft_forward(query_input, draft_forward_input, prepare_stream_.get());
 
   LlmForwardInput validate_input = input.clone();
   scale_decode_parallel_token_counts(validate_input.input_params,
                                      options_.num_speculative_tokens() + 1);
   LlmForwardInput target_forward_input;
-  ForwardOutput output = run_worker_no_sync_impl(*impl_,
-                                                 validate_input,
-                                                 target_forward_input,
-                                                 *prepare_stream_,
-                                                 *compute_stream_)
-                             .value();
+  auto output =
+      step_no_sync(
+          *impl_, validate_input, target_forward_input, prepare_stream_.get())
+          .value();
   compute_stream_->synchronize();
   clear_all_output_embeddings(output);
   return output;
@@ -292,12 +236,11 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_prefill(
   ForwardOutput output;
   {
     AUTO_COUNTER(speculative_execution_latency_seconds_target);
-    output = run_worker_no_sync_impl(*impl_,
-                                     input,
-                                     target_forward_input,
-                                     *prepare_stream_,
-                                     *compute_stream_,
-                                     ForwardCompletion::CALLER_MANAGED)
+    output = step_no_sync(*impl_,
+                          input,
+                          target_forward_input,
+                          prepare_stream_.get(),
+                          /*completion=*/ForwardCompletion::CALLER_MANAGED)
                  .value();
   }
 
@@ -343,7 +286,6 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_prefill(
 std::optional<ForwardOutput> DFlashWorkerImpl::step_decode(
     const LlmForwardInput& raw_input) {
   LlmForwardInput input = raw_input.clone();
-  LlmForwardInput validate_input;
 
   CHECK(embedding_cache_ != nullptr)
       << "DFlash embedding cache is not allocated";
@@ -353,10 +295,25 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_decode(
           input.input_params.embedding.embedding_ids,
           input.input_params.embedding.request_ids);
   update_decode_step_input(input, last_states);
+  c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();
+  return run_draft_and_verify(input);
+}
+
+std::optional<ForwardOutput> DFlashWorkerImpl::run_draft_and_verify(
+    const LlmForwardInput& input) {
+  LlmForwardInput validate_input;
   LlmForwardInput draft_forward_input;
-  auto [draft_token_ids, draft_logits] =
+  const auto [draft_token_ids, draft_logits] =
       run_decode_draft(input, validate_input, draft_forward_input);
-  return run_validate(input, draft_token_ids, draft_logits, validate_input);
+  LlmForwardInput target_forward_input;
+  auto target =
+      run_target_forward(draft_token_ids, validate_input, target_forward_input);
+  Timer validation_timer;
+  auto sample = xllm::rejection_sample(
+      input.sampling_params, draft_token_ids, draft_logits, target.logits);
+  COUNTER_ADD(speculative_execution_latency_seconds_validation,
+              validation_timer.elapsed_seconds());
+  return finalize_verify(input, std::move(target), std::move(sample));
 }
 
 std::pair<torch::Tensor, torch::Tensor> DFlashWorkerImpl::run_decode_draft(
@@ -365,17 +322,13 @@ std::pair<torch::Tensor, torch::Tensor> DFlashWorkerImpl::run_decode_draft(
     LlmForwardInput& draft_forward_input) {
   Timer draft_timer;
 
-  LlmForwardInput query_input;
-  prepare_query_inputs(input, query_input);
+  auto query_input = input.clone();
+  prepare_query_inputs(query_input);
 
-  ForwardOutput draft_output = run_worker_no_sync_impl(*draft_impl_,
-                                                       query_input,
-                                                       draft_forward_input,
-                                                       *prepare_stream_,
-                                                       *compute_stream_)
-                                   .value();
+  ForwardOutput draft_output =
+      run_draft_forward(query_input, draft_forward_input, prepare_stream_.get())
+          .value();
   prepare_validate_inputs(input, validate_input);
-  // Keep draft tokens consistent across tensor-parallel ranks.
   maybe_broadcast_spec_tokens(draft_output.sample_output.next_tokens,
                               input.sampling_params.sampling_mode());
   COUNTER_ADD(speculative_execution_latency_seconds_draft,
@@ -383,70 +336,94 @@ std::pair<torch::Tensor, torch::Tensor> DFlashWorkerImpl::run_decode_draft(
 
   return {draft_output.sample_output.next_tokens.view(
               {-1, options_.num_speculative_tokens()}),
-          torch::Tensor()};
+          {}};
 }
 
-std::optional<ForwardOutput> DFlashWorkerImpl::run_validate(
-    const LlmForwardInput& input,
+ForwardOutput DFlashWorkerImpl::run_target_forward(
     const torch::Tensor& draft_token_ids,
-    const torch::Tensor& draft_logits,
-    LlmForwardInput& validate_input) {
+    LlmForwardInput& validate_input,
+    LlmForwardInput& target_forward_input) {
   Timer target_timer;
-  {
-    const int32_t num_speculative_tokens = options_.num_speculative_tokens();
-    const int32_t num_val_tokens = num_speculative_tokens + 1;
+  CHECK(
+      compute_stream_->wait_event(validate_input.runtime.metadata_ready_event))
+      << "failed to wait DFlash metadata ready event";
+  prepare_verify_token_ids(validate_input, draft_token_ids);
+  validate_input.runtime.metadata_ready_event =
+      compute_stream_->record_event_or_sync();
 
-    const int64_t total_num_val_tokens = validate_input.token_ids.numel();
-    const int64_t num_sequences = total_num_val_tokens / num_val_tokens;
-    const torch::TensorOptions token_options =
-        validate_input.token_ids.options();
-    c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();
-    CHECK(compute_stream_->wait_event(
-        validate_input.runtime.metadata_ready_event))
-        << "failed to wait DFlash metadata ready event";
-    torch::Tensor validate_token_rows =
-        validate_input.token_ids.view({num_sequences, num_val_tokens});
-
-    validate_input.runtime.device_tensors_ready = false;
-    torch::Tensor draft_tokens = safe_to(
-        draft_token_ids.contiguous(), token_options, /*non_blocking=*/true);
-    validate_token_rows.slice(/*dim=*/1, /*start=*/1, /*end=*/num_val_tokens)
-        .copy_(draft_tokens, /*non_blocking=*/true);
-    validate_input.runtime.device_tensors_ready = true;
-    // Graph staging on the prepare stream waits for this token update.
-    validate_input.runtime.metadata_ready_event =
-        compute_stream_->record_event_or_sync();
-  }
-
-  LlmForwardInput target_forward_input;
-  ForwardOutput target_output = run_worker_no_sync_impl(*impl_,
-                                                        validate_input,
-                                                        target_forward_input,
-                                                        *prepare_stream_,
-                                                        *compute_stream_)
-                                    .value();
+  auto target_output =
+      DraftModelSpecWorkerImpl<LlmForwardInput>::run_target_forward(
+          validate_input, target_forward_input, prepare_stream_.get());
   COUNTER_ADD(speculative_execution_latency_seconds_target,
               target_timer.elapsed_seconds());
 
-  Timer validation_timer;
-  SampleOutput val_output =
-      run_rejection_sampling(input.sampling_params,
-                             draft_token_ids,
-                             draft_logits,
-                             target_output.logits,
-                             target_output.sample_output.embeddings);
-  COUNTER_ADD(speculative_execution_latency_seconds_validation,
-              validation_timer.elapsed_seconds());
+  return target_output;
+}
 
-  // target forward and validate()'s reads share compute_stream_, so they
-  // serialize without a cross-stream wait; the sync below only makes the
-  // accepted tokens host-visible for the D2H copy and context-cache write.
+std::optional<ForwardOutput> DFlashWorkerImpl::finalize_verify(
+    const LlmForwardInput& input,
+    ForwardOutput target_output,
+    SampleOutput val_output) {
   maybe_broadcast_spec_tokens(val_output.next_tokens,
                               input.sampling_params.sampling_mode());
-  compute_stream_->synchronize();
-  val_output.next_tokens = to_cpu_contiguous(val_output.next_tokens);
-  append_failed_request_ids(target_output,
-                            write_target_context_to_cache(input, val_output));
+  val_output.next_tokens =
+      to_cpu_contiguous(val_output.next_tokens, /*dtype=*/torch::kInt64);
+  const auto& accepted_tokens = val_output.next_tokens;
+  const auto& embeddings = target_output.sample_output.embeddings;
+  const auto& embedding = input.input_params.embedding;
+
+  const DecodeBatchContext batch_ctx = make_decode_batch_context(input);
+  const int32_t block_size = options_.block_size();
+  const int32_t token_width = accepted_tokens.size(/*dim=*/1);
+  const size_t capacity = accepted_tokens.numel();
+  DecodeBuildBuffers buf;
+  prepare_decode_buffers(buf,
+                         batch_ctx,
+                         capacity,
+                         /*emit_kv_len=*/false,
+                         /*emit_block_tables=*/false,
+                         /*emit_token=*/false);
+  std::vector<int64_t> accepted_idxes;
+  accepted_idxes.reserve(capacity);
+  const int64_t* tokens = accepted_tokens.const_data_ptr<int64_t>();
+  for (int32_t seq_id = 0; seq_id < batch_ctx.num_requests; ++seq_id) {
+    const int64_t row_offset = static_cast<int64_t>(seq_id) * token_width;
+    for (int32_t token_idx = 0; token_idx < token_width; ++token_idx) {
+      if (tokens[row_offset + token_idx] < 0) {
+        break;
+      }
+      DecodeTokenInput token_input;
+      token_input.req_id = seq_id;
+      token_input.position_offset = token_idx;
+      token_input.append_token = false;
+      append_decode_token(batch_ctx, token_input, block_size, buf);
+      accepted_idxes.emplace_back(row_offset + token_idx);
+    }
+  }
+  {
+    c10::StreamGuard stream_guard = prepare_stream_->set_stream_guard();
+    torch::Tensor accepted_index =
+        async_h2d_tensor(accepted_idxes, embeddings.device());
+    torch::Tensor context_hidden =
+        embeddings.flatten(/*start_dim=*/0, /*end_dim=*/1)
+            .index_select(/*dim=*/0, accepted_index);
+    torch::Tensor positions_device =
+        async_h2d_tensor(buf.out_positions, device_.unwrap());
+    torch::Tensor new_cache_slots_device =
+        async_h2d_tensor(buf.out_new_cache_slots, device_.unwrap());
+    const auto context_hidden_ready_event =
+        prepare_stream_->record_event_or_sync();
+    CHECK(compute_stream_->wait_event(context_hidden_ready_event))
+        << "failed to wait DFlash context hidden ready event";
+    append_failed_request_ids(
+        target_output,
+        write_context_kv(
+            input, context_hidden, positions_device, new_cache_slots_device));
+  }
+  embedding_cache_->write_target_context(embedding.embedding_ids,
+                                         embedding.request_ids,
+                                         accepted_tokens,
+                                         embeddings);
 
   return finalize_step_output(std::move(target_output),
                               std::move(val_output),
@@ -468,19 +445,13 @@ void DFlashWorkerImpl::prepare_validate_inputs(
     const LlmForwardInput& input,
     LlmForwardInput& validate_input) {
   c10::StreamGuard stream_guard = prepare_stream_->set_stream_guard();
-  LlmForwardInput prepared_input = input.clone();
-  prepared_input.runtime.metadata_ready_event.reset();
-  const bool use_linear_spec_verify = target_is_hybrid_recurrent_;
   SpeculativeWorkerImpl<LlmForwardInput>::prepare_validate_inputs(
-      prepared_input, validate_input, !use_linear_spec_verify);
+      input, validate_input, !target_is_hybrid_recurrent_);
   validate_input.input_params.embedding.input_embedding = torch::Tensor();
-  if (use_linear_spec_verify) {
+  if (target_is_hybrid_recurrent_) {
     LlmModelParams& input_params = validate_input.input_params;
-    const std::vector<int32_t> accepted_prefix_lengths = num_accepted_tokens(
-        embedding_cache_.get(),
-        static_cast<size_t>(input.input_params.meta.num_sequences),
-        input.input_params.embedding.embedding_ids,
-        input.input_params.embedding.request_ids);
+    const auto accepted_prefix_lengths =
+        read_accepted_prefix_lengths(input.input_params);
     input_params.num_accepted_tokens_host.assign(
         accepted_prefix_lengths.begin(), accepted_prefix_lengths.end());
     input_params.num_accepted_tokens =
@@ -499,27 +470,25 @@ void DFlashWorkerImpl::prepare_validate_inputs(
       prepare_stream_->record_event_or_sync();
 }
 
-void DFlashWorkerImpl::prepare_query_inputs(const LlmForwardInput& input,
-                                            LlmForwardInput& query_input) {
+void DFlashWorkerImpl::prepare_query_inputs(LlmForwardInput& query_input) {
   c10::StreamGuard stream_guard = prepare_stream_->set_stream_guard();
-  query_input = input.clone();
+  auto& sampling = query_input.sampling_params;
   query_input.runtime.device_tensors_ready = false;
   LlmModelParams& input_params = query_input.input_params;
   input_params.embedding.input_embedding = torch::Tensor();
-  dflash_detail::invalidate_draft_model_geometry(input_params);
 
-  const bool idle_rank = prepare_parallel_draft_metadata(query_input);
+  const int32_t num_speculative_tokens = options_.num_speculative_tokens();
+  const bool idle_rank = prepare_draft_metadata(query_input);
   if (idle_rank) {
-    query_input.sampling_params.logits_indices() = torch::Tensor();
+    sampling.logits_indices() = torch::Tensor();
   } else {
-    DecodeBatchContext batch_ctx = make_decode_batch_context(input);
+    DecodeBatchContext batch_ctx = make_decode_batch_context(query_input);
     DecodeBuildBuffers buf = expand_decode_inputs(batch_ctx, decode_options_);
     const int32_t query_width = decode_options_.query_width;
-    const int32_t num_logits_per_request = options_.num_speculative_tokens();
-    const int32_t num_logits = batch_ctx.num_requests * num_logits_per_request;
+    const int32_t num_logits = batch_ctx.num_requests * num_speculative_tokens;
     const torch::Tensor& draft_query_indices =
         draft_logits_indices_.get(num_logits, [&]() {
-          if (query_width == num_logits_per_request) {
+          if (query_width == num_speculative_tokens) {
             return arange_indices(num_logits, device_);
           }
           return arange_indices(
@@ -527,18 +496,31 @@ void DFlashWorkerImpl::prepare_query_inputs(const LlmForwardInput& input,
                      device_)
               .view({batch_ctx.num_requests, query_width})
               .narrow(/*dim=*/1,
-                      query_width - num_logits_per_request,
-                      num_logits_per_request)
+                      query_width - num_speculative_tokens,
+                      num_speculative_tokens)
               .reshape({-1});
         });
     build_decode_input(query_input, buf, decode_options_, device_);
-    query_input.sampling_params.logits_indices() = draft_query_indices;
+    sampling.logits_indices() = draft_query_indices;
   }
-  prepare_draft_sampling(/*probabilistic=*/false, query_input.sampling_params);
-  for (const auto& field : kSamplingFields) {
-    if (!field.per_request) {
-      repeat_interleave_if_defined(field.member(query_input.sampling_params),
-                                   options_.num_speculative_tokens());
+  if (query_input.skip_sampling_for_logits_only) {
+    SamplingParameters logits_only;
+    logits_only.logits_indices() = std::move(sampling.logits_indices());
+    logits_only.is_embeddings() = sampling.is_embeddings();
+    sampling = std::move(logits_only);
+  } else {
+    prepare_draft_sampling(/*probabilistic=*/false, sampling);
+    for (auto* field : {&sampling.frequency_penalties(),
+                        &sampling.presence_penalties(),
+                        &sampling.repetition_penalties(),
+                        &sampling.logits_bias(),
+                        &sampling.unique_token_ids(),
+                        &sampling.unique_token_counts(),
+                        &sampling.unique_token_ids_lens()}) {
+      if (field->defined() &&
+          (num_speculative_tokens != 1 || !field->is_contiguous())) {
+        *field = field->repeat_interleave(num_speculative_tokens, /*dim=*/0);
+      }
     }
   }
   query_input.runtime.device_tensors_ready = true;
@@ -557,9 +539,6 @@ std::vector<std::string> DFlashWorkerImpl::write_context_kv(
   CHECK(context_hidden.device() == device_.unwrap())
       << "DFlash context hidden must already be on the compute device.";
 
-  // Both the target forward that produced context_hidden and this pass run
-  // on compute_stream_, so no explicit event dance is needed — the stream
-  // orders them. Model methods below use torch ops on the same stream.
   c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();
   CHECK(input.input_params.synchronize_draft_layer())
       << "Failed to wait for Draft Host KV load completion.";
@@ -613,69 +592,6 @@ std::vector<std::string> DFlashWorkerImpl::write_context_kv(
 #else
   return {};
 #endif
-}
-
-std::vector<std::string> DFlashWorkerImpl::write_target_context_to_cache(
-    const LlmForwardInput& input,
-    const SampleOutput& validate_output) {
-  const torch::Tensor& accepted_embeddings = validate_output.embeddings;
-  CHECK(accepted_embeddings.defined())
-      << "DFlash validate target embeddings are undefined.";
-  CHECK_EQ(accepted_embeddings.dim(), 3)
-      << "DFlash validate target embeddings must be [batch,width,hidden].";
-
-  CHECK(validate_output.next_tokens.defined())
-      << "DFlash accepted tokens are undefined.";
-  const torch::Tensor accepted_tokens =
-      to_cpu_contiguous(validate_output.next_tokens, torch::kInt64);
-
-  CHECK_EQ(accepted_tokens.dim(), 2)
-      << "DFlash accepted tokens must be [batch,width].";
-  const int64_t batch_size = accepted_tokens.size(0);
-  const int64_t token_width = accepted_tokens.size(1);
-  CHECK_EQ(accepted_embeddings.size(0), batch_size)
-      << "DFlash accepted token/embedding batch mismatch.";
-  CHECK_EQ(accepted_embeddings.size(1), token_width)
-      << "DFlash accepted token/embedding width mismatch.";
-
-  DecodeBuildBuffers buf;
-  std::vector<int64_t> accepted_idxes = build_accepted_context_rows(
-      input, accepted_tokens, options_.block_size(), buf);
-  c10::StreamGuard stream_guard = prepare_stream_->set_stream_guard();
-  torch::Tensor accepted_index =
-      async_h2d_tensor(accepted_idxes, accepted_embeddings.device());
-  torch::Tensor flat_embeddings = accepted_embeddings.reshape(
-      {batch_size * token_width, accepted_embeddings.size(/*dim=*/2)});
-  torch::Tensor context_hidden =
-      flat_embeddings.index_select(/*dim=*/0, accepted_index);
-  torch::Tensor positions_device =
-      async_h2d_tensor(buf.out_positions, device_.unwrap());
-  torch::Tensor new_cache_slots_device =
-      async_h2d_tensor(buf.out_new_cache_slots, device_.unwrap());
-  // Publish the prepare_stream_ work (index_select producing context_hidden +
-  // pinned H2D copies for positions/slots) so compute_stream_ waits for it
-  // before the model reads these tensors. Without this, torch does not
-  // enforce cross-stream ordering: the write_context_kv scatter could launch
-  // before index_select finishes, producing corrupt KV cache. The prefill
-  // caller runs its producer on compute_stream_, so no event is needed there.
-  StreamEventPtr context_hidden_ready_event =
-      prepare_stream_->record_event_or_sync();
-  if (context_hidden_ready_event != nullptr) {
-    CHECK(compute_stream_->wait_event(context_hidden_ready_event))
-        << "failed to wait DFlash context hidden ready event";
-  }
-  std::vector<std::string> failed_request_ids = write_context_kv(
-      input, context_hidden, positions_device, new_cache_slots_device);
-  CHECK(!input.input_params.embedding.embedding_ids.empty())
-      << "DFlash target context cache write requires embedding ids";
-  embedding_cache_->write_target_context(
-      input.input_params.embedding.embedding_ids,
-      input.input_params.embedding.request_ids,
-      accepted_tokens,
-      validate_output.embeddings,
-      options_.num_speculative_tokens(),
-      /*retain_previous_embedding=*/false);
-  return failed_request_ids;
 }
 
 }  // namespace xllm

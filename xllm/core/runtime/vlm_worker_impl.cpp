@@ -135,6 +135,7 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
   };
 
   const auto& sampling_params = input.sampling_params;
+  const bool has_logits_indices = sampling_params.num_sample_seqs() > 0;
   ModelOutput model_output;
   torch::Tensor logits;
   torch::Tensor lm_head_input_indices;
@@ -143,7 +144,7 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
     ModelParamsView params(input.input_params);
     model_output = model_executor_->forward(
         input.token_ids, input.positions, kv_caches_, params);
-    if (sampling_params.num_sample_seqs() > 0) {
+    if (has_logits_indices) {
       lm_head_input_indices =
           remap_logits_indices(sampling_params.logits_indices(),
                                params.parallel,
@@ -151,7 +152,7 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
     }
   }
 
-  if (sampling_params.num_sample_seqs() > 0) {
+  if (has_logits_indices) {
     if (options_.enable_speculative_decode()) {
       logits = model_->logits(model_output.hidden_states,
                               lm_head_input_indices,
@@ -174,7 +175,7 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
   }
 
   ForwardOutput output;
-  if (sampling_params.num_sample_seqs() > 0) {
+  if (has_logits_indices) {
     output.logprobs = sampling_params.logprobs();
     output.max_top_logprobs = sampling_params.max_top_logprobs();
     if (!input.skip_sampling_for_logits_only) {

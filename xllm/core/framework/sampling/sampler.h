@@ -23,23 +23,13 @@ namespace xllm {
 
 SampleOutput sample(torch::Tensor& logits, const SamplingParameters& params);
 
-// Gumbel primitives: argmax(logits + g), g ~ Gumbel(0, 1), samples exactly
-// categorical(softmax(logits)) without materializing probs. Noise buffers
-// carry log(Exp(1)) draws; greedy rows carry the 0.0 sentinel (log(0) = -inf,
-// so the raw buffer stays zero-free).
-
+torch::Tensor gumbel_sample(const SamplingParameters& params,
+                            const torch::Tensor& logits);
 torch::Tensor gumbel_sample(const torch::Tensor& logits);
 
 // The 0.0 greedy-row sentinel is already placed on mixed batches.
 torch::Tensor gumbel_noise(const SamplingParameters& params,
                            torch::IntArrayRef sizes,
                            const torch::Device& device);
-
-// Zero-noise argmax over the last dim; accepts -inf masks.
-torch::Tensor greedy_sample(const torch::Tensor& logits);
-
-// Argmax over pre-materialized noise, consuming the buffer as scratch.
-torch::Tensor gumbel_argmax(const torch::Tensor& logits,
-                            torch::Tensor gumbel_noise);
 
 }  // namespace xllm

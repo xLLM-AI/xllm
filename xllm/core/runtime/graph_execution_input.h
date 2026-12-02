@@ -119,4 +119,8 @@ inline std::shared_ptr<layer::AttentionMetadata> build_graph_attention_metadata(
   return attn_metadata;
 }
 
+torch::Tensor materialize_graph_speculative_verify_tokens(
+    const torch::Tensor& tokens,
+    const GraphInputView& graph_input);
+
 }  // namespace xllm

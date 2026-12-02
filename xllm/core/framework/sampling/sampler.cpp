@@ -22,6 +22,7 @@ limitations under the License.
 #include <algorithm>
 #include <limits>
 #include <mutex>
+#include <optional>
 
 #if defined(USE_NPU)
 #include <torch_npu/csrc/aten/NPUGeneratorImpl.h>
@@ -30,6 +31,7 @@ limitations under the License.
 #include "core/framework/config/model_config.h"
 #include "core/framework/sampling/logits_processor.h"
 #include "core/framework/sampling/sampling_params.h"
+#include "core/util/tensor_helper.h"
 
 namespace xllm {
 namespace {
@@ -54,132 +56,115 @@ torch::Generator make_sampling_generator(const torch::Device& device) {
   return generator.clone();
 }
 
+torch::Tensor gumbel_noise_impl(const SamplingParameters* params,
+                                torch::IntArrayRef sizes,
+                                const torch::Device& device) {
+  torch::Tensor noise = torch::empty(
+      sizes, torch::TensorOptions().dtype(torch::kFloat32).device(device));
+  const bool mixed = params && params->sampling_mode() == SamplingMode::MIXED;
+  if (params && params->seeds().defined()) {
+    CHECK(sizes.size() == 2 || sizes.size() == 3);
+    const auto seeds = params->seeds().to(/*device=*/torch::kCPU);
+    const auto offsets = params->seed_offsets().to(/*device=*/torch::kCPU);
+    const auto random_rows =
+        mixed ? params->do_sample().to(/*device=*/torch::kCPU)
+              : torch::Tensor();
+    const auto seed_values = seeds.accessor<const int64_t, 1>();
+    const auto offset_values = offsets.accessor<const int64_t, 1>();
+    const auto do_sample =
+        mixed ? std::make_optional(random_rows.accessor<const bool, 1>())
+              : std::nullopt;
+    const int64_t num_reqs = sizes.front();
+    CHECK_GE(seed_values.size(/*dim=*/0), num_reqs);
+    CHECK_GE(offset_values.size(/*dim=*/0), num_reqs);
+    CHECK(!do_sample || do_sample->size(/*dim=*/0) == num_reqs);
+    const auto grouped_noise =
+        noise.dim() == 3 ? noise : noise.unsqueeze(/*dim=*/1);
+    const int64_t columns = grouped_noise.size(/*dim=*/1);
+    torch::Generator generator = make_sampling_generator(device);
+    for (int64_t req = 0; req < num_reqs; ++req) {
+      const auto request_noise = grouped_noise[req];
+      if (do_sample && !(*do_sample)[req]) {
+        request_noise.fill_(/*value=*/1.0);
+        continue;
+      }
+      const int64_t seed = seed_values[req];
+      const auto row_generator =
+          seed == -1 ? std::nullopt : std::optional{generator};
+      const int64_t offset = row_generator ? offset_values[req] : 0;
+      for (int64_t column = 0; column < columns; ++column) {
+        if (row_generator) {
+          generator.set_current_seed(sampling_seed(seed, offset + column));
+        }
+        request_noise[column].exponential_(/*lambd=*/1.0, row_generator);
+      }
+    }
+  } else {
+    noise.exponential_(/*lambd=*/1.0);
+    if (mixed) {
+      noise.masked_fill_(
+          params->do_sample()
+              .to(device, /*non_blocking=*/true)
+              .logical_not()
+              .view(batch_broadcast_shape(noise.size(/*dim=*/0), noise.dim())),
+          /*value=*/1.0);
+    }
+  }
+  return noise.clamp_min_(std::numeric_limits<float>::min()).log_();
+}
+
 }  // namespace
 
 torch::Tensor gumbel_noise(const SamplingParameters& params,
                            torch::IntArrayRef sizes,
                            const torch::Device& device) {
-  torch::Tensor noise = torch::empty(
-      sizes, torch::TensorOptions().dtype(torch::kFloat32).device(device));
-  if (params.seeds().defined()) {
-    CHECK(sizes.size() == 2 || sizes.size() == 3);
-    const torch::Tensor seeds = params.seeds().to(torch::kCPU);
-    const torch::Tensor offsets = params.seed_offsets().to(torch::kCPU);
-    const torch::Tensor seeded = seeds.ne(-1);
-    const torch::Tensor random_rows =
-        params.sampling_mode() == SamplingMode::MIXED
-            ? params.require_do_sample().to(torch::kCPU)
-            : torch::ones({sizes[0]}, torch::kBool);
-    torch::Generator generator = make_sampling_generator(device);
-    for (int64_t row = 0; row < sizes[0]; ++row) {
-      if (!random_rows[row].item<bool>()) {
-        noise[row].fill_(1.0);
-        continue;
-      }
-      const int64_t columns = sizes.size() == 3 ? sizes[1] : 1;
-      for (int64_t column = 0; column < columns; ++column) {
-        std::optional<torch::Generator> row_generator;
-        if (seeded[row].item<bool>()) {
-          generator.set_current_seed(
-              sampling_seed(seeds[row].item<int64_t>(),
-                            offsets[row].item<int64_t>() + column));
-          row_generator = generator;
-        }
-        torch::Tensor values =
-            sizes.size() == 3 ? noise[row][column] : noise[row];
-        values.exponential_(/*lambd=*/1.0, row_generator);
-      }
-    }
-  } else {
-    noise.exponential_(/*lambd=*/1.0);
-  }
-  noise.clamp_min_(std::numeric_limits<float>::min()).log_();
-  // Fill after the log_: masking first would turn the sentinel into
-  // log(0) = -inf.
-  if (params.sampling_mode() == SamplingMode::MIXED) {
-    noise.masked_fill_(
-        greedy_mask(params, device)
-            .view(batch_broadcast_shape(noise.size(0), noise.dim())),
-        0.0);
-  }
-  return noise;
+  return gumbel_noise_impl(&params, sizes, device);
+}
+
+torch::Tensor gumbel_sample(const SamplingParameters& params,
+                            const torch::Tensor& logits) {
+  auto noise = gumbel_noise(params, logits.sizes(), logits.device());
+  return torch::sub_out(noise, logits, noise).argmax(/*dim=*/-1);
 }
 
 torch::Tensor gumbel_sample(const torch::Tensor& logits) {
-  // clamp_min_ before log_: an exact 0.0 Exp draw would become -inf noise.
-  return gumbel_argmax(
-      logits,
-      torch::empty(
-          logits.sizes(),
-          torch::TensorOptions().dtype(torch::kFloat32).device(logits.device()))
-          .exponential_(/*lambd=*/1.0)
-          .clamp_min_(std::numeric_limits<float>::min())
-          .log_());
-}
-
-torch::Tensor gumbel_argmax(const torch::Tensor& logits,
-                            torch::Tensor gumbel_noise) {
-  CHECK(gumbel_noise.defined())
-      << "gumbel_argmax requires noise; greedy callers use greedy_sample";
-  CHECK_EQ(gumbel_noise.sizes(), logits.sizes());
-  // Elementwise, so the noise buffer doubles as the output.
-  torch::sub_out(gumbel_noise, logits, gumbel_noise);
-  return gumbel_noise.argmax(/*dim=*/-1);
+  auto noise =
+      gumbel_noise_impl(/*params=*/nullptr, logits.sizes(), logits.device());
+  return torch::sub_out(noise, logits, noise).argmax(/*dim=*/-1);
 }
 
 SampleOutput sample(torch::Tensor& logits, const SamplingParameters& params) {
   SampleOutput output;
-  // vLLM reports probabilities from the unmodified model distribution.
+  const bool return_logprobs = params.logprobs();
+  const bool reranker =
+      return_logprobs && ModelConfig::get_instance().enable_qwen3_reranker();
   const torch::Tensor raw_logprobs =
-      params.logprobs()
+      return_logprobs && !reranker
           ? torch::log_softmax(logits, /*dim=*/-1, torch::kFloat32)
           : torch::Tensor();
 
   process_logits(logits, params);
 
-  if (params.sampling_mode() == SamplingMode::MIXED) {
-    const torch::Tensor& do_sample = params.require_do_sample();
-    CHECK_EQ(do_sample.dim(), 1)
-        << "params.do_sample() must be 1D [num_seqs], got "
-        << do_sample.sizes();
-    CHECK_EQ(logits.size(0), do_sample.size(0));
-  }
+  const auto mode = params.sampling_mode();
+  output.next_tokens = mode == SamplingMode::GREEDY
+                           ? logits.argmax(/*dim=*/-1)
+                           : gumbel_sample(params, logits);
 
-  torch::Tensor samples;
-  if (params.seeds().defined() &&
-      params.sampling_mode() != SamplingMode::GREEDY) {
-    samples = gumbel_argmax(
-        logits, gumbel_noise(params, logits.sizes(), logits.device()));
-  } else if (params.sampling_mode() == SamplingMode::RANDOM) {
-    samples = gumbel_sample(logits);
-  } else if (params.sampling_mode() == SamplingMode::GREEDY) {
-    samples = greedy_sample(logits);
-  } else {
-    torch::Tensor noise = gumbel_noise(params, logits.sizes(), logits.device());
-    samples = gumbel_argmax(logits, noise);
-  }
-  output.next_tokens = samples;
-
-  if (params.logprobs()) {
-    if (::xllm::ModelConfig::get_instance().enable_qwen3_reranker()) {
-      int32_t false_id = 2152;  // "no"
-      int32_t true_id = 9693;   // "yes"
-      auto indices =
-          torch::tensor({false_id, true_id}, torch::kLong).to(samples.device());
-      logits = logits.index_select(/*dim=*/1, indices);
-      auto logprobs =
-          torch::log_softmax(logits, /*dim=*/1, /*dtype=*/torch::kFloat32);
-      logprobs = logprobs.index({torch::indexing::Slice(), 1});
-      output.logprobs = logprobs.view({-1}).exp();
+  if (return_logprobs) {
+    if (reranker) {
+      constexpr int64_t kNoTokenId = 2152;
+      constexpr int64_t kYesTokenId = 9693;
+      logits = torch::stack({logits.select(/*dim=*/1, kNoTokenId),
+                             logits.select(/*dim=*/1, kYesTokenId)},
+                            /*dim=*/1);
+      output.logprobs =
+          torch::log_softmax(logits, /*dim=*/1, /*dtype=*/torch::kFloat32)
+              .select(/*dim=*/1, /*index=*/1)
+              .exp();
       return output;
     }
-    // log_softmax is equivalent to log(softmax) but more numerically stable
-    const torch::Tensor logprobs =
-        raw_logprobs.defined()
-            ? raw_logprobs
-            : torch::log_softmax(logits, /*dim=*/-1, torch::kFloat32);
-    auto selected_logprobs = logprobs.gather(/*dim=*/-1, samples.view({-1, 1}));
-    output.logprobs = selected_logprobs.view({-1});
+    output.logprobs =
+        index_select_2d(raw_logprobs, /*dim=*/-1, output.next_tokens);
 
     if (params.max_top_logprobs() > 0) {
       // max_top_logprobs is the batch-wide max, so one request asking for
@@ -187,18 +172,14 @@ SampleOutput sample(torch::Tensor& logits, const SamplingParameters& params) {
       // factories reject this up front; clamp as a last line of defense —
       // every consumer sizes by the returned row width.
       const int64_t k =
-          std::min<int64_t>(params.max_top_logprobs(), logprobs.size(-1));
-      auto [values, indices] = logprobs.topk(k, /*dim=*/-1);
+          std::min(params.max_top_logprobs(), raw_logprobs.size(/*dim=*/-1));
+      auto [values, indices] = raw_logprobs.topk(k, /*dim=*/-1);
       output.top_logprobs = values;
       output.top_tokens = indices;
     }
   }
 
   return output;
-}
-
-torch::Tensor greedy_sample(const torch::Tensor& logits) {
-  return logits.argmax(/*dim=*/-1);
 }
 
 }  // namespace xllm

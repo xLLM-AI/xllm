@@ -1476,8 +1476,8 @@ TEST(PDSchedulerTest, DecodeBuildsMinimumLengthLogitsBias) {
     EXPECT_EQ(request->state().sampling_param.min_tokens, minimum);
 
     SamplingInputBuilder builder;
-    builder.append(&request->state().sampling_param, /*token_index=*/0);
-    const SamplingParameters input = builder.build();
+    builder.append(*request->sequences().front(), /*token_index=*/0);
+    const SamplingParameters input = std::move(builder).build();
     EXPECT_FALSE(input.min_token_ids().defined());
     EXPECT_FALSE(input.min_tokens_remaining().defined());
     EXPECT_EQ(input.logits_bias().defined(), minimum > 0);

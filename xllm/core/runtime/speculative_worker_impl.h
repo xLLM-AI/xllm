@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -25,7 +26,6 @@ limitations under the License.
 
 #include "common/macros.h"
 #include "core/framework/model/model_input_types.h"
-#include "core/framework/speculative/spec_verify.h"
 #include "framework/sampling/sampling_params.h"
 #include "runtime/options.h"
 #include "runtime/worker_impl.h"
@@ -40,9 +40,6 @@ void prepare_dummy_input(Input& input, const WorkerImpl& worker);
 template <typename Params>
 void scale_decode_parallel_token_counts(Params& params, int32_t query_width);
 
-// Shared tail of run_validate: marks the output as a speculative decode
-// verify result, attaches the row metadata, clears embeddings, and installs
-// the validation sample output.
 ForwardOutput finalize_verify_output(
     ForwardOutput target_output,
     SampleOutput val_output,
@@ -161,9 +158,12 @@ class SpeculativeWorkerImpl : public WorkerImpl {
   virtual std::optional<ForwardOutput> step_empty(
       const TargetInput& inputs) = 0;
 
+  ForwardOutput run_target_forward(const TargetInput& input);
+
   void prepare_validate_inputs(const TargetInput& inputs,
                                TargetInput& validate_inputs,
-                               bool expand_decode_metadata_per_token);
+                               bool expand_decode_metadata_per_token,
+                               std::span<const int32_t> host_draft_tokens = {});
 
  protected:
   // Target model worker

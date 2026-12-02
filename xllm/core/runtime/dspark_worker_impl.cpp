@@ -15,14 +15,11 @@ limitations under the License.
 
 #include "runtime/dspark_worker_impl.h"
 
-#include <c10/core/StreamGuard.h>
 #include <glog/logging.h>
 
 #include <cstdint>
-#include <optional>
-#include <string>
+#include <limits>
 #include <utility>
-#include <vector>
 
 #include "common/metrics.h"
 #include "core/common/types.h"
@@ -40,87 +37,73 @@ std::pair<torch::Tensor, torch::Tensor> DSparkWorkerImpl::run_decode_draft(
     LlmForwardInput& draft_forward_input) {
   Timer draft_timer;
 
-  LlmForwardInput query_input;
-  prepare_query_inputs(input, query_input);
+  auto query_input = input.clone();
+  query_input.skip_sampling_for_logits_only = true;
+  prepare_query_inputs(query_input);
 
-  const int32_t batch_size = input.input_params.meta.num_sequences;
   const torch::Tensor anchors = anchor_token_ids(input);
   const int32_t num_speculative_tokens = options_.num_speculative_tokens();
 
-  query_input.skip_sampling_for_logits_only = true;
-  std::optional<ForwardOutput> draft_output =
-      run_worker_no_sync_impl(*draft_impl_,
-                              query_input,
-                              draft_forward_input,
-                              *prepare_stream_,
-                              *compute_stream_);
-  CHECK(draft_output.has_value())
-      << "DSpark draft forward must return an output.";
-  CHECK(draft_output->logits.defined())
-      << "DSpark draft forward must return logits.";
+  const ForwardOutput draft_output =
+      run_draft_forward(query_input, draft_forward_input, prepare_stream_.get())
+          .value();
   prepare_validate_inputs(input, validate_input);
 
-  torch::Tensor base_logits = draft_output->logits.view(
-      {batch_size, num_speculative_tokens, draft_output->logits.size(-1)});
-  c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();
-  SamplingParameters draft_sampling_params = input.sampling_params;
-  prepare_draft_sampling(options_.enable_probabilistic_draft(),
-                         draft_sampling_params);
-  auto draft_proposal =
-      sample_markov_block(base_logits,
-                          anchors,
-                          draft_sampling_params.to(base_logits.device(),
-                                                   base_logits.scalar_type()));
+  const auto base_logits = draft_output.logits.view(
+      {-1, num_speculative_tokens, draft_output.logits.size(/*dim=*/-1)});
+  const bool probabilistic = options_.enable_probabilistic_draft();
+  auto sampling = input.sampling_params;
+  prepare_draft_sampling(probabilistic, sampling);
+  sampling = sampling.to(base_logits.device(), base_logits.scalar_type());
 
-  COUNTER_ADD(speculative_execution_latency_seconds_draft,
-              draft_timer.elapsed_seconds());
-  return draft_proposal;
-}
-
-std::pair<torch::Tensor, torch::Tensor> DSparkWorkerImpl::sample_markov_block(
-    const torch::Tensor& base_logits,
-    const torch::Tensor& anchors,
-    const SamplingParameters& sampling) {
-  const int64_t rows = base_logits.size(0);
-  const int64_t steps = base_logits.size(1);
-  const int64_t draft_model_vocab = base_logits.size(2);
-  torch::Tensor token_ids = torch::empty({rows, steps}, anchors.options());
-  const auto logits_options = options_.enable_probabilistic_draft()
+  const int64_t num_reqs = base_logits.size(/*dim=*/0);
+  const int64_t draft_vocab_size = base_logits.size(/*dim=*/-1);
+  auto token_ids =
+      torch::empty({num_reqs, num_speculative_tokens}, anchors.options());
+  const auto logits_options = probabilistic
                                   ? base_logits.options().dtype(torch::kFloat32)
                                   : base_logits.options();
-  torch::Tensor draft_logits;
-  if (sampling.sampling_mode() != SamplingMode::GREEDY) {
-    draft_logits = torch::empty(
-        {rows, steps, draft_vocab_.mapped_vocab_size(draft_model_vocab)},
-        logits_options);
+  const bool retain_draft_logits =
+      sampling.sampling_mode() != SamplingMode::GREEDY &&
+      !input.sampling_params.seeds().defined();
+  const int64_t target_vocab_size = draft_vocab_.target_vocab_size();
+  const bool remap_draft_logits =
+      retain_draft_logits && draft_vocab_size != target_vocab_size;
+  auto draft_logits =
+      retain_draft_logits
+          ? torch::empty({num_reqs, num_speculative_tokens, target_vocab_size},
+                         logits_options)
+          : torch::Tensor();
+  if (remap_draft_logits) {
+    draft_logits.fill_(-std::numeric_limits<float>::infinity());
   }
-  const torch::Tensor writable_draft_logits =
-      draft_vocab_.draft_logits_view(draft_logits);
-  const torch::Tensor workspace =
-      writable_draft_logits.defined()
-          ? torch::Tensor()
-          : torch::empty({rows, draft_model_vocab}, logits_options);
+  const auto workspace =
+      !retain_draft_logits || remap_draft_logits
+          ? torch::empty({num_reqs, draft_vocab_size}, logits_options)
+          : torch::Tensor();
   auto previous = anchors;
-  for (int64_t step = 0; step < steps; ++step) {
+  for (int64_t step = 0; step < num_speculative_tokens; ++step) {
     auto bias = draft_impl_->get_causal_lm()->dspark_markov_bias(previous);
-    CHECK_EQ(bias.sizes(), torch::IntArrayRef({rows, draft_model_vocab}))
+    CHECK_EQ(bias.sizes(), torch::IntArrayRef({num_reqs, draft_vocab_size}))
         << "DSpark markov bias must be [rows, draft_model_vocab].";
     torch::Tensor step_logits =
-        workspace.defined() ? workspace
-                            : writable_draft_logits.select(/*dim=*/1, step);
+        workspace.defined() ? workspace : draft_logits.select(/*dim=*/1, step);
     torch::add_out(step_logits, base_logits.select(/*dim=*/1, step), bias);
 
     auto sampled = sample(step_logits, sampling);
     maybe_broadcast_spec_tokens(sampled.next_tokens, sampling.sampling_mode());
-    torch::Tensor target_logits;
-    if (draft_logits.defined() && workspace.defined()) {
-      sampled.draft_logits = step_logits;
-      target_logits = draft_logits.select(/*dim=*/1, step);
+    if (remap_draft_logits) {
+      draft_vocab_.draft_id_to_target_id(sampled.next_tokens,
+                                         &step_logits,
+                                         draft_logits.select(/*dim=*/1, step));
+    } else {
+      draft_vocab_.draft_id_to_target_id(sampled.next_tokens);
     }
-    draft_vocab_.remap(sampled, std::move(target_logits));
     token_ids.select(/*dim=*/1, step).copy_(sampled.next_tokens);
     previous = sampled.next_tokens;
   }
+  COUNTER_ADD(speculative_execution_latency_seconds_draft,
+              draft_timer.elapsed_seconds());
   return {std::move(token_ids), std::move(draft_logits)};
 }
 

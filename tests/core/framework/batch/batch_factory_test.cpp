@@ -91,37 +91,17 @@ class ScopedConfigValue final {
 };
 
 TEST(SamplingInputBuilderTest, MergeOffsetsSelectedRows) {
-  RequestSamplingParam params;
+  const auto request = make_request(/*rank=*/0);
+  const auto& sequence = *request->sequences().front();
   SamplingInputBuilder first;
-  first.append(&params, 1);
-  first.append(&params, 3);
+  first.append(sequence, /*token_index=*/1);
+  first.append(sequence, /*token_index=*/3);
   SamplingInputBuilder second;
-  second.append(&params, 0);
+  second.append(sequence, /*token_index=*/0);
   first.merge(std::move(second), /*token_offset=*/4);
-  EXPECT_EQ(first.selected_token_indices(), (std::vector<int32_t>{1, 3, 4}));
-  const auto sampling = first.build();
+  const auto sampling = std::move(first).build();
   EXPECT_TRUE(torch::equal(sampling.logits_indices(),
                            torch::tensor({1, 3, 4}, torch::kInt)));
-}
-
-TEST(SamplingInputBuilderTest, PadsAndMergesAdjustedTokenCounts) {
-  RequestSamplingParam params;
-  params.frequency_penalty = 1.0;
-  SamplingInputBuilder first;
-  const SamplingInputBuilder::TokenCounts counts{{42, 3}};
-  const SamplingInputBuilder::TokenCounts excluded{{42, 1}};
-  first.append(&params, 0, &counts, &excluded);
-  SamplingInputBuilder second;
-  const SamplingInputBuilder::TokenCounts fully_excluded{{42, 3}};
-  second.append(&params, 0, &counts, &fully_excluded);
-  first.merge(std::move(second), /*token_offset=*/1);
-  const auto sampling = first.build();
-  EXPECT_TRUE(torch::equal(sampling.unique_token_ids(),
-                           torch::tensor({{42}, {0}}, torch::kInt64)));
-  EXPECT_TRUE(torch::equal(sampling.unique_token_counts(),
-                           torch::tensor({{2}, {0}}, torch::kInt)));
-  EXPECT_TRUE(torch::equal(sampling.unique_token_ids_lens(),
-                           torch::tensor({1, 0}, torch::kInt)));
 }
 
 TEST(BatchFactoryTest, IndependentFactoriesKeepTheirOwnDpSize) {

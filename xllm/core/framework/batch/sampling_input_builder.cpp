@@ -19,6 +19,7 @@ limitations under the License.
 
 #include <iterator>
 #include <limits>
+#include <utility>
 
 #include "core/framework/request/sequence.h"
 #include "core/util/tensor_helper.h"
@@ -26,45 +27,27 @@ limitations under the License.
 namespace xllm {
 
 void SamplingInputBuilder::reserve(size_t rows) {
-  params_.reserve(rows);
   sequences_.reserve(rows);
   selected_token_indices_.reserve(rows);
   token_ids_.reserve(rows);
   token_counts_.reserve(rows);
-  token_lengths_.reserve(rows);
 }
 
-void SamplingInputBuilder::append(const RequestSamplingParam* params,
-                                  int32_t token_index,
-                                  const TokenCounts* counts,
-                                  const TokenCounts* excluded_counts,
-                                  const Sequence* sequence) {
-  CHECK(params != nullptr);
+void SamplingInputBuilder::append(const Sequence& sequence,
+                                  int32_t token_index) {
   CHECK_GE(token_index, 0);
   CHECK_LT(size(), std::numeric_limits<int32_t>::max());
-  params_.emplace_back(params);
-  sequences_.emplace_back(sequence);
+  sequences_.emplace_back(&sequence);
   selected_token_indices_.emplace_back(token_index);
   auto& ids = token_ids_.emplace_back();
   auto& frequencies = token_counts_.emplace_back();
-  if (counts != nullptr) {
-    ids.reserve(counts->size());
-    frequencies.reserve(counts->size());
-    for (const auto& [token, count] : *counts) {
-      CHECK_GE(count, 0);
-      int32_t excluded = 0;
-      if (excluded_counts != nullptr) {
-        const auto it = excluded_counts->find(token);
-        excluded = it == excluded_counts->end() ? 0 : it->second;
-        if (count <= excluded) {
-          continue;
-        }
-      }
-      ids.emplace_back(token);
-      frequencies.emplace_back(count - excluded);
-    }
+  const auto& counts = sequence.token_to_count_map();
+  ids.reserve(counts.size());
+  frequencies.reserve(counts.size());
+  for (const auto& [token, count] : counts) {
+    ids.emplace_back(token);
+    frequencies.emplace_back(count);
   }
-  token_lengths_.emplace_back(static_cast<int32_t>(ids.size()));
 }
 
 void SamplingInputBuilder::merge(SamplingInputBuilder other,
@@ -76,7 +59,6 @@ void SamplingInputBuilder::merge(SamplingInputBuilder other,
     CHECK_LE(index, std::numeric_limits<int32_t>::max() - token_offset);
     selected_token_indices_.emplace_back(index + token_offset);
   }
-  params_.insert(params_.end(), other.params_.begin(), other.params_.end());
   sequences_.insert(
       sequences_.end(), other.sequences_.begin(), other.sequences_.end());
   token_ids_.insert(token_ids_.end(),
@@ -85,30 +67,23 @@ void SamplingInputBuilder::merge(SamplingInputBuilder other,
   token_counts_.insert(token_counts_.end(),
                        std::make_move_iterator(other.token_counts_.begin()),
                        std::make_move_iterator(other.token_counts_.end()));
-  token_lengths_.insert(token_lengths_.end(),
-                        other.token_lengths_.begin(),
-                        other.token_lengths_.end());
 }
 
-SamplingParameters SamplingInputBuilder::build() {
-  SamplingParameters result;
+SamplingParameters SamplingInputBuilder::build() && {
   if (empty()) {
-    return result;
+    return {};
   }
-  util::pad_2d_vector<int64_t>(token_ids_, /*pad_value=*/0);
-  util::pad_2d_vector(token_counts_, /*pad_value=*/0);
-  result.init(params_,
-              selected_token_indices_,
-              token_ids_,
-              token_counts_,
-              token_lengths_);
+  std::vector<const RequestSamplingParam*> request_params;
+  request_params.reserve(size());
   bool need_constraints = false;
   bool need_seed = false;
   bool need_device_min_tokens = false;
   size_t max_words = 0;
   size_t max_word_length = 0;
   int64_t vocab_size = 0;
-  for (const auto* params : params_) {
+  for (const auto* sequence : sequences_) {
+    const auto* params = sequence->sampling_param();
+    request_params.emplace_back(params);
     need_constraints = need_constraints || !params->logit_bias.empty() ||
                        params->allowed_token_ids.has_value() ||
                        (params->min_tokens > 0 && !params->device_min_tokens);
@@ -122,6 +97,11 @@ SamplingParameters SamplingInputBuilder::build() {
     }
     vocab_size = std::max(vocab_size, params->vocab_size);
   }
+  SamplingParameters result;
+  result.init(request_params,
+              selected_token_indices_,
+              std::move(token_ids_),
+              std::move(token_counts_));
   if (need_constraints) {
     CHECK_GT(vocab_size, 0);
     result.logits_bias() = torch::zeros(
@@ -129,8 +109,7 @@ SamplingParameters SamplingInputBuilder::build() {
     auto rows = result.logits_bias().accessor<float, 2>();
     const float blocked = -std::numeric_limits<float>::infinity();
     for (size_t row = 0; row < size(); ++row) {
-      const auto& params = *params_[row];
-      const Sequence* sequence = sequences_[row];
+      const auto& params = *request_params[row];
       if (params.allowed_token_ids.has_value()) {
         std::fill_n(rows[row].data(), vocab_size, blocked);
         for (int32_t token : *params.allowed_token_ids) {
@@ -140,8 +119,7 @@ SamplingParameters SamplingInputBuilder::build() {
       for (const auto& [token, bias] : params.logit_bias) {
         rows[row][token] += bias;
       }
-      const size_t generated =
-          sequence == nullptr ? 0 : sequence->num_generated_tokens();
+      const size_t generated = sequences_[row]->num_generated_tokens();
       if (!params.device_min_tokens && generated < params.min_tokens) {
         for (int32_t token : params.all_stop_token_ids) {
           if (token >= 0 && token < vocab_size) {
@@ -165,22 +143,19 @@ SamplingParameters SamplingInputBuilder::build() {
     auto words = result.bad_words().accessor<int64_t, 3>();
     auto suffixes = result.bad_word_suffix().accessor<int64_t, 2>();
     for (size_t row = 0; row < size(); ++row) {
-      const auto& bad_words = params_[row]->bad_words_token_ids;
+      const auto& bad_words = request_params[row]->bad_words_token_ids;
       for (size_t index = 0; index < bad_words.size(); ++index) {
         const auto& word = bad_words[index];
         std::copy(word.begin(),
                   word.end(),
                   words[row][index].data() + max_word_length - word.size());
       }
-      const Sequence* sequence = sequences_[row];
-      if (sequence == nullptr) {
-        continue;
-      }
-      const size_t generated = sequence->num_valid_generated_tokens();
+      const auto& sequence = *sequences_[row];
+      const size_t generated = sequence.num_valid_generated_tokens();
       const size_t length = std::min(generated, max_word_length - 1);
-      const auto output = sequence->tokens().slice(
-          sequence->num_prompt_tokens() + generated - length,
-          sequence->num_prompt_tokens() + generated);
+      const auto output = sequence.tokens().slice(
+          sequence.num_prompt_tokens() + generated - length,
+          sequence.num_prompt_tokens() + generated);
       std::copy(output.begin(),
                 output.end(),
                 suffixes[row].data() + max_word_length - 1 - length);
@@ -195,15 +170,12 @@ SamplingParameters SamplingInputBuilder::build() {
     remaining.reserve(size());
     stops.reserve(size());
     for (size_t row = 0; row < size(); ++row) {
-      const auto& params = *params_[row];
-      const Sequence* sequence = sequences_[row];
+      const auto& params = *request_params[row];
+      const auto& sequence = *sequences_[row];
       const int64_t minimum = params.device_min_tokens ? params.min_tokens : 0;
-      const int64_t generated =
-          sequence == nullptr ? 0 : sequence->num_generated_tokens();
+      const int64_t generated = sequence.num_generated_tokens();
       const int64_t prompt_end =
-          sequence == nullptr
-              ? 0
-              : static_cast<int64_t>(sequence->num_prompt_tokens()) - 1;
+          static_cast<int64_t>(sequence.num_prompt_tokens()) - 1;
       limits.emplace_back(minimum == 0 ? 0 : prompt_end + minimum);
       remaining.emplace_back(std::max<int64_t>(0, minimum - generated));
       auto& ids = stops.emplace_back();
@@ -223,7 +195,7 @@ SamplingParameters SamplingInputBuilder::build() {
     util::pad_2d_vector<int64_t>(stops, /*pad_value=*/-1);
     result.min_token_positions() = make_pinned_cpu_tensor(limits);
     result.min_tokens_remaining() = make_pinned_cpu_tensor(remaining);
-    result.min_token_ids() = create_2d_tensor(stops, torch::kInt64);
+    result.min_token_ids() = create_2d_tensor(stops);
   }
   if (need_seed) {
     std::vector<int64_t> seeds;
@@ -231,13 +203,10 @@ SamplingParameters SamplingInputBuilder::build() {
     seeds.reserve(size());
     offsets.reserve(size());
     for (size_t row = 0; row < size(); ++row) {
-      seeds.emplace_back(params_[row]->seed.value_or(-1));
-      const Sequence* sequence = sequences_[row];
-      const uint64_t offset =
-          sequence == nullptr
-              ? 0
-              : (static_cast<uint64_t>(sequence->index()) << 32) +
-                    sequence->num_valid_generated_tokens();
+      seeds.emplace_back(request_params[row]->seed.value_or(-1));
+      const auto& sequence = *sequences_[row];
+      const uint64_t offset = (static_cast<uint64_t>(sequence.index()) << 32) +
+                              sequence.num_valid_generated_tokens();
       offsets.emplace_back(static_cast<int64_t>(offset));
     }
     result.seeds() = make_pinned_cpu_tensor(seeds);

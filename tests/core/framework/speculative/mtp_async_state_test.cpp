@@ -20,9 +20,6 @@ limitations under the License.
 
 #include <utility>
 
-#include "core/framework/model/model_params_view.h"
-#include "core/framework/speculative/spec_verify.h"
-
 namespace xllm::mtp_async {
 namespace {
 
@@ -133,70 +130,6 @@ TEST(MtpAsyncStateTest, ExtractsTargetBaseKvLengthsFromVerifyLayouts) {
                                       /*num_validate_tokens=*/4,
                                       /*use_chunked_prefill=*/false),
       torch::tensor({101, 201}, torch::kInt)));
-}
-
-TEST(MtpAsyncStateTest, ComputesSharedSpecVerifyBlockTableCapacity) {
-  EXPECT_EQ(speculative_verify_block_table_capacity(262144, 128), 2049);
-  EXPECT_EQ(speculative_verify_block_table_capacity(300000, 128), 2345);
-}
-
-TEST(MtpAsyncStateTest, AcceptsPrimaryOrModelManagedBlockTableLayouts) {
-  const torch::Tensor primary = torch::zeros({2, 4}, torch::kInt32);
-  const std::vector<torch::Tensor> model_managed = {
-      torch::zeros({2, 3}, torch::kInt32),
-      torch::zeros({2, 2}, torch::kInt32),
-  };
-
-  EXPECT_TRUE(has_speculative_verify_block_table_layout(
-      primary, /*multi_block_tables=*/{}, /*num_sequences=*/2));
-  EXPECT_TRUE(has_speculative_verify_block_table_layout(
-      torch::Tensor(), model_managed, /*num_sequences=*/2));
-  EXPECT_FALSE(has_speculative_verify_block_table_layout(
-      torch::Tensor(), /*multi_block_tables=*/{}, /*num_sequences=*/2));
-  EXPECT_FALSE(has_speculative_verify_block_table_layout(
-      torch::Tensor(),
-      {torch::zeros({1, 3}, torch::kInt32)},
-      /*num_sequences=*/2));
-  EXPECT_FALSE(has_speculative_verify_block_table_layout(
-      torch::zeros({2, 4}, torch::kInt64),
-      model_managed,
-      /*num_sequences=*/2));
-}
-
-#if defined(USE_NPU)
-TEST(MtpAsyncStateTest, BuildsPinnedZeroFilledSpecVerifyControlBlockTable) {
-  const torch::Tensor control = make_speculative_verify_control_block_table(
-      /*num_sequences=*/3,
-      /*block_table_capacity=*/17);
-
-  EXPECT_TRUE(control.device().is_cpu());
-  EXPECT_TRUE(control.is_pinned());
-  EXPECT_EQ(control.scalar_type(), torch::kInt32);
-  EXPECT_EQ(control.dim(), 2);
-  EXPECT_EQ(control.size(0), 3);
-  EXPECT_EQ(control.size(1), 17);
-  EXPECT_EQ(control.count_nonzero().item<int64_t>(), 0);
-}
-#endif
-
-TEST(MtpAsyncStateTest, SelectsGraphVerifyTokenOverrideForEagerExecution) {
-  const torch::Tensor tokens = torch::tensor({1, 2}, torch::kInt);
-  LlmModelParams native_params;
-  ModelParamsView params(native_params);
-  const auto& graph_input = params.graph;
-  graph_input.input_tokens_override =
-      torch::tensor({10, -1, -1, 20, -1, -1}, torch::kInt);
-  graph_input.spec_verify_draft_token_sources = {
-      torch::tensor({11, 21}, torch::kLong),
-      torch::tensor({12, 22}, torch::kLong)};
-
-  torch::Tensor materialized =
-      materialize_graph_speculative_verify_tokens(tokens, graph_input);
-
-  EXPECT_EQ(materialized.data_ptr(),
-            graph_input.input_tokens_override.data_ptr());
-  EXPECT_TRUE(torch::equal(
-      materialized, torch::tensor({10, 11, 12, 20, 21, 22}, torch::kInt)));
 }
 
 TEST(MtpAsyncStateTest, BuildsMixedAcceptanceStateWithoutHostRoundTrip) {

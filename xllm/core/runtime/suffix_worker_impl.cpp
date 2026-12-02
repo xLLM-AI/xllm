@@ -15,12 +15,14 @@ limitations under the License.
 
 #include "suffix_worker_impl.h"
 
-#include <algorithm>
+#include <c10/core/StreamGuard.h>
+
+#include <utility>
 
 #include "common/metrics.h"
 #include "core/framework/batch/decode_input_builder.h"
 #include "core/framework/sampling/sampling_params.h"
-#include "core/framework/speculative/spec_verify.h"
+#include "core/framework/speculative/rejection_sampler.h"
 #include "core/util/tensor_helper.h"
 #include "util/slice.h"
 #include "util/timer.h"
@@ -45,7 +47,8 @@ bool SuffixWorkerImpl::prepare_model_decode_continuation(
   const int32_t block_size = options_.block_size();
 
   const auto& next_tokens = prior_output.sample_output.next_tokens;
-  const torch::Tensor last_token_ids = to_cpu_contiguous(next_tokens.flatten());
+  const auto last_token_ids =
+      to_cpu_contiguous(next_tokens.flatten(), /*dtype=*/torch::kInt64);
   const Slice<int64_t> last_tokens_ids_slice =
       tensor_slice<int64_t>(last_token_ids);
   const int32_t last_step_decode_num =
@@ -88,8 +91,7 @@ std::optional<ForwardOutput> SuffixWorkerImpl::step_empty(
     scale_decode_parallel_token_counts(new_input.input_params,
                                        options_.num_speculative_tokens() + 1);
 
-    auto future = impl_->step_async(new_input);
-    ForwardOutput output = std::move(future).get().value();
+    auto output = run_target_forward(new_input);
     output.sample_output.embeddings = torch::Tensor();
     return output;
   }
@@ -97,11 +99,10 @@ std::optional<ForwardOutput> SuffixWorkerImpl::step_empty(
 
 std::optional<ForwardOutput> SuffixWorkerImpl::step_prefill(
     const LlmForwardInput& input) {
-  // run the target model to get first token and hidden states
   ForwardOutput output;
   {
     AUTO_COUNTER(speculative_execution_latency_seconds_target);
-    output = impl_->step_async(input).get().value();
+    output = run_target_forward(input);
   }
 
   const auto& input_params = input.input_params;
@@ -109,15 +110,13 @@ std::optional<ForwardOutput> SuffixWorkerImpl::step_prefill(
   const auto& request_ids = input_params.embedding.request_ids;
 
   if (request_ids.size() == static_cast<size_t>(num_sequences)) {
-    const torch::Tensor& token_ids = input.token_ids_host;
-    Slice<int32_t> tokens_ids_slice = tensor_slice(token_ids);
+    const auto token_ids = tensor_slice(input.token_ids_host);
 
     int32_t start_idx = 0;
     for (int32_t seq_id = 0; seq_id < num_sequences; ++seq_id) {
       int32_t q_len =
           input_params.attention.host.q_seq_lens[static_cast<size_t>(seq_id)];
-      Slice<int32_t> seq_tokens =
-          tokens_ids_slice.slice(start_idx, start_idx + q_len);
+      Slice<int32_t> seq_tokens = token_ids.slice(start_idx, start_idx + q_len);
       start_idx += q_len;
 
       const std::string& req_id = request_ids[seq_id];
@@ -174,65 +173,51 @@ std::optional<ForwardOutput> SuffixWorkerImpl::step_decode(
     }
 
     for (const auto& req_id : suffix_active_decode_req_ids_) {
-      if (current_req_ids.find(req_id) == current_req_ids.end()) {
+      if (!current_req_ids.contains(req_id)) {
         suffix_cache_.stop_request(req_id);
       }
     }
     suffix_active_decode_req_ids_ = std::move(current_req_ids);
   }
 
-  const torch::Tensor& input_token_ids = input.token_ids_host;
-  Slice<int32_t> input_tokens_slice = tensor_slice(input_token_ids);
-
+  const auto input_token_ids = tensor_slice(input.token_ids_host);
   Timer draft_timer;
 
   std::vector<int32_t> draft_tokens_flat;
-  draft_tokens_flat.reserve(num_sequences * num_speculative_tokens);
+  draft_tokens_flat.reserve(static_cast<size_t>(num_sequences) *
+                            num_speculative_tokens);
 
   for (int32_t seq_id = 0; seq_id < num_sequences; ++seq_id) {
-    const int32_t fallback_token = input_tokens_slice[seq_id];
-    for (int32_t i = 0; i < num_speculative_tokens; ++i) {
-      draft_tokens_flat.emplace_back(fallback_token);
+    const int32_t fallback_token = input_token_ids[seq_id];
+    if (has_request_ids && !request_ids[seq_id].empty()) {
+      const Draft draft = suffix_cache_.speculate(
+          request_ids[seq_id],
+          std::span<const int32_t>(&fallback_token, /*count=*/1),
+          num_speculative_tokens);
+      draft_tokens_flat.insert(draft_tokens_flat.end(),
+                               draft.token_ids.begin(),
+                               draft.token_ids.end());
     }
-
-    if (!has_request_ids) {
-      continue;
-    }
-
-    const std::string& req_id = request_ids[seq_id];
-    if (req_id.empty()) {
-      continue;
-    }
-
-    const Draft draft =
-        suffix_cache_.speculate(req_id,
-                                std::span<const int32_t>(&fallback_token, 1),
-                                num_speculative_tokens);
-
-    const int32_t fill_count =
-        std::min<int32_t>(num_speculative_tokens, draft.token_ids.size());
-    for (int32_t i = 0; i < fill_count; ++i) {
-      draft_tokens_flat[seq_id * num_speculative_tokens + i] =
-          draft.token_ids[i];
-    }
+    draft_tokens_flat.resize(
+        (static_cast<size_t>(seq_id) + 1) * num_speculative_tokens,
+        fallback_token);
   }
 
   LlmForwardInput validate_input;
-  prepare_validate_inputs(
-      input, validate_input, /*expand_decode_metadata_per_token=*/true);
-  auto& validate_token_ids = validate_input.token_ids;
-  for (int32_t i = 0; i < num_speculative_tokens; ++i) {
-    std::vector<int32_t> draft_col;
-    draft_col.reserve(num_sequences);
-    for (int32_t seq_id = 0; seq_id < num_sequences; ++seq_id) {
-      draft_col.emplace_back(
-          draft_tokens_flat[seq_id * num_speculative_tokens + i]);
-    }
-    auto draft_col_tensor =
-        async_h2d_tensor(draft_col, validate_token_ids.device());
-    auto mask = (validate_token_ids == -1 * (i + 1));
-    validate_token_ids.masked_scatter_(mask, draft_col_tensor);
+  {
+    c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();
+    CHECK(compute_stream_->wait_event(input.runtime.metadata_ready_event))
+        << "failed to wait Suffix input metadata ready event";
+    prepare_validate_inputs(input,
+                            validate_input,
+                            /*expand_decode_metadata_per_token=*/true,
+                            draft_tokens_flat);
+    validate_input.runtime.metadata_ready_event =
+        compute_stream_->record_event_or_sync();
   }
+  const auto draft_token_ids =
+      validate_input.token_ids.view({num_sequences, num_val_tokens})
+          .slice(/*dim=*/1, /*start=*/1);
 
   COUNTER_ADD(speculative_execution_latency_seconds_draft,
               draft_timer.elapsed_seconds());
@@ -240,30 +225,23 @@ std::optional<ForwardOutput> SuffixWorkerImpl::step_decode(
   ForwardOutput target_output;
   {
     AUTO_COUNTER(speculative_execution_latency_seconds_target);
-    target_output = impl_->step_async(validate_input).get().value();
+    target_output = run_target_forward(validate_input);
   }
-
-  torch::Tensor draft_token_ids =
-      torch::tensor(draft_tokens_flat,
-                    torch::TensorOptions().dtype(torch::kLong))
-          .view({num_sequences, num_speculative_tokens})
-          .to(target_output.logits.device());
 
   SampleOutput val_output;
   {
     AUTO_COUNTER(speculative_execution_latency_seconds_validation);
-    val_output = run_rejection_sampling(input.sampling_params,
-                                        draft_token_ids,
-                                        {},
-                                        target_output.logits,
-                                        target_output.sample_output.embeddings);
+    val_output = xllm::rejection_sample(
+        input.sampling_params, draft_token_ids, {}, target_output.logits);
   }
 
+  const bool return_output = enable_schedule_overlap() || driver_ || dp_driver_;
+  if (return_output || has_request_ids) {
+    val_output.next_tokens =
+        to_cpu_contiguous(val_output.next_tokens, /*dtype=*/torch::kInt64);
+  }
   if (has_request_ids) {
-    const torch::Tensor accepted_tokens =
-        to_cpu_contiguous(val_output.next_tokens, torch::kInt);
-    Slice<int32_t> accepted_tokens_slice =
-        tensor_slice<int32_t>(accepted_tokens);
+    const auto accepted_tokens = tensor_slice<int64_t>(val_output.next_tokens);
 
     std::vector<int32_t> accepted;
     accepted.reserve(num_val_tokens);
@@ -275,8 +253,7 @@ std::optional<ForwardOutput> SuffixWorkerImpl::step_decode(
 
       accepted.clear();
       for (int32_t j = 0; j < num_val_tokens; ++j) {
-        const int32_t token =
-            accepted_tokens_slice[seq_id * num_val_tokens + j];
+        const auto token = accepted_tokens[seq_id * num_val_tokens + j];
         if (token < 0) {
           break;
         }
@@ -290,12 +267,9 @@ std::optional<ForwardOutput> SuffixWorkerImpl::step_decode(
     }
   }
 
-  if (!enable_schedule_overlap() && !driver_ && !dp_driver_) {
+  if (!return_output) {
     return std::nullopt;
   }
-  // Land the verify tokens on host once here, matching DFlash, so the metrics
-  // and serialization consumers never issue a second blocking D2H.
-  val_output.next_tokens = to_cpu_contiguous(val_output.next_tokens);
   return finalize_verify_output(std::move(target_output),
                                 std::move(val_output),
                                 input.json_object_states);
