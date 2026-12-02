@@ -105,44 +105,8 @@ class CausalVLMImpl : public CausalVLM {
     model_->load_model(std::move(loader));
   }
 
-  bool supports_eplb() const override {
-    if constexpr (requires { model_->supports_eplb(); }) {
-      return model_->supports_eplb();
-    }
-    return false;
-  }
-
-  void prepare_expert_weight(int32_t layer_id,
-                             const std::vector<int32_t>& expert_ids) override {
-    if constexpr (requires {
-                    model_->prepare_expert_weight(layer_id, expert_ids);
-                  }) {
-      model_->prepare_expert_weight(layer_id, expert_ids);
-    } else {
-      LOG(FATAL) << "Model does not support EPLB expert weight preparation.";
-    }
-  }
-
-  void start_expert_weight_transfer(int32_t layer_id) override {
-    if constexpr (detail::has_start_expert_weight_transfer<ModelType>::value) {
-      model_->start_expert_weight_transfer(layer_id);
-    }
-  }
-
-  void update_expert_weight(int32_t layer_id) override {
-    if constexpr (requires { model_->update_expert_weight(layer_id); }) {
-      model_->update_expert_weight(layer_id);
-    } else {
-      LOG(FATAL) << "Model does not support EPLB expert weight activation.";
-    }
-  }
-
-  bool last_prepare_expert_weight_ok(int32_t layer_id) const override {
-    if constexpr (detail::has_last_prepare_expert_weight_ok<ModelType>::value) {
-      return model_->last_prepare_expert_weight_ok(layer_id);
-    }
-    return CausalLM::last_prepare_expert_weight_ok(layer_id);
-  }
+  void prepare_expert_weight(int32_t, const std::vector<int32_t>&) override {}
+  void update_expert_weight(int32_t) override {}
 
   layer::LmHead get_lm_head() override {
     if constexpr (detail::has_get_lm_head<ModelType>::value) {

@@ -64,7 +64,6 @@ limitations under the License.
 #include "util/utils.h"
 
 namespace xllm {
-namespace {}  // namespace
 
 LLMEngine::LLMEngine(
     const runtime::Options& options,

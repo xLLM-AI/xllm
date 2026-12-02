@@ -1520,14 +1520,6 @@ class DeepseekV4ForCausalLMImpl
         state, positions, input_params);
   }
 
-  bool supports_eplb() const {
-#if defined(USE_NPU)
-    return true;
-#else
-    return false;
-#endif
-  }
-
   void prepare_expert_weight(int32_t layer_id,
                              const std::vector<int32_t>& expert_ids) override {
     this->model_->prepare_expert_weight(layer_id + first_k_dense_replace_,

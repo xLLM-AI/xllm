@@ -360,13 +360,6 @@ class CausalLMImpl : public CausalLM {
     }
   }
 
-  bool supports_eplb() const override {
-    if constexpr (requires { model_->supports_eplb(); }) {
-      return model_->supports_eplb();
-    }
-    return false;
-  }
-
   void prepare_expert_weight(int32_t layer_id,
                              const std::vector<int32_t>& expert_ids) override {
     return model_->prepare_expert_weight(layer_id, expert_ids);
