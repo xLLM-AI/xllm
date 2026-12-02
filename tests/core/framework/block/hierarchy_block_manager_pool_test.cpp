@@ -36,6 +36,7 @@ limitations under the License.
 #include "core/kv_cache/block/sliding_window_block_manager.h"
 #include "core/kv_cache/manager/block_manager_pool.h"
 #include "core/kv_cache/manager/composite_block_manager.h"
+#include "core/kv_cache/manager/host_cache_restore_coordinator.h"
 #include "core/kv_cache/storage/vmm_kv_page_allocator.h"
 #include "core/util/scope_guard.h"
 #include "framework/block/grouped_cache_test_utils.h"
@@ -65,7 +66,8 @@ class HierarchyPoolTestPeer final {
   static std::vector<BlockTransferInfo> pending_load_infos(
       const HierarchyBlockManagerPool& pool) {
     std::vector<BlockTransferInfo> infos;
-    for (const auto& per_dp : pool.load_block_transfer_infos_) {
+    for (const auto& per_dp :
+         pool.host_cache_restore_coordinator_->pending_loads_) {
       for (const auto& pending : per_dp) {
         infos.emplace_back(pending.transfer_info);
       }
@@ -75,7 +77,7 @@ class HierarchyPoolTestPeer final {
 
   static const auto& pending_load_infos(const HierarchyBlockManagerPool& pool,
                                         int32_t dp_rank) {
-    return pool.load_block_transfer_infos_.at(dp_rank);
+    return pool.host_cache_restore_coordinator_->pending_loads_.at(dp_rank);
   }
 
   static CompositeBlockManager* device_composite(
@@ -274,8 +276,10 @@ class RecordingHostRestoreCoordinator final : public KVTransferCoordinatorBase {
     std::vector<folly::SemiFuture<uint32_t>> futures;
     futures.reserve(1);
     if (deferred_) {
-      promise_ = std::make_unique<folly::Promise<uint32_t>>();
-      futures.emplace_back(promise_->getSemiFuture());
+      pending_copies_.reserve(pending_copies_.size() + 1);
+      auto& pending = pending_copies_.emplace_back();
+      pending.count = static_cast<uint32_t>(infos.size());
+      futures.emplace_back(pending.promise.getSemiFuture());
     } else {
       futures.emplace_back(
           folly::makeSemiFuture(static_cast<uint32_t>(infos.size())));
@@ -283,9 +287,9 @@ class RecordingHostRestoreCoordinator final : public KVTransferCoordinatorBase {
     return futures;
   }
 
-  void complete(bool success) {
-    promise_->setValue(success ? static_cast<uint32_t>(dispatched_infos_.size())
-                               : 0);
+  void complete(bool success, size_t copy_index = 0) {
+    auto& pending = pending_copies_.at(copy_index);
+    pending.promise.setValue(success ? pending.count : 0);
   }
 
   void prefetch_from_storage(
@@ -301,8 +305,13 @@ class RecordingHostRestoreCoordinator final : public KVTransferCoordinatorBase {
   }
 
  private:
+  struct PendingCopy {
+    folly::Promise<uint32_t> promise;
+    uint32_t count = 0;
+  };
+
   bool deferred_;
-  std::unique_ptr<folly::Promise<uint32_t>> promise_;
+  std::vector<PendingCopy> pending_copies_;
   std::vector<BlockTransferInfo> dispatched_infos_;
 };
 
@@ -919,6 +928,69 @@ TEST_F(HierarchyBlockManagerPoolTest,
     pressure.clear();
     EXPECT_EQ(allocator.mapped_pages(), 1u);
   }
+}
+
+TEST_F(HierarchyBlockManagerPoolTest,
+       WorkerRestoreCompletionNotifiesWithoutPublishingSequence) {
+  auto coordinator = std::make_shared<RecordingHostRestoreCoordinator>(
+      /*deferred=*/true);
+  HierarchyBlockManagerPool pool(make_flat_kv_options(), coordinator);
+  const std::vector<int32_t> tokens(513, 71);
+  BlockManager* host =
+      HierarchyPoolTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
+  seed_host_prefix(host, tokens);
+  Sequence sequence = make_test_sequence(/*index=*/0, tokens);
+  ASSERT_TRUE(pool.allocate(&sequence, tokens.size()));
+  BatchGroup batches(/*dp_size=*/1);
+  pool.transfer_blocks(batches);
+  ASSERT_EQ(sequence.kv_state().num_cached_blocks(BlockType::KV), 0u);
+
+  std::thread worker([&] { coordinator->complete(/*success=*/true); });
+  worker.join();
+  EXPECT_EQ(sequence.kv_state().num_cached_blocks(BlockType::KV), 0u);
+  // Installing a scheduler wakeup after completion must observe queued work.
+  size_t notifications = 0;
+  pool.set_prefetch_completion_callback([&] { ++notifications; });
+  EXPECT_EQ(notifications, 1u);
+  pool.publish_prefix(&sequence);
+  EXPECT_EQ(sequence.kv_state().num_cached_blocks(BlockType::KV), 0u);
+  pool.drain_prefetch_completions();
+  EXPECT_EQ(sequence.kv_state().num_cached_blocks(BlockType::KV), 4u);
+  pool.deallocate(&sequence);
+}
+
+TEST_F(HierarchyBlockManagerPoolTest,
+       CancelledCopyCannotPublishTheNextRestoreOfTheSameSequence) {
+  auto coordinator = std::make_shared<RecordingHostRestoreCoordinator>(
+      /*deferred=*/true);
+  HierarchyBlockManagerPool pool(make_flat_kv_options(), coordinator);
+  const std::vector<int32_t> tokens(513, 73);
+  BlockManager* host =
+      HierarchyPoolTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
+  seed_host_prefix(host, tokens);
+  Sequence sequence = make_test_sequence(/*index=*/0, tokens);
+  ASSERT_TRUE(pool.allocate(&sequence, tokens.size()));
+  BatchGroup first(/*dp_size=*/1);
+  pool.transfer_blocks(first);
+  const int32_t cancelled_destination =
+      sequence.kv_state().blocks(BlockType::KV).front().id();
+  pool.deallocate_without_cache(&sequence);
+
+  ASSERT_TRUE(pool.allocate(&sequence, tokens.size()));
+  EXPECT_NE(sequence.kv_state().blocks(BlockType::KV).front().id(),
+            cancelled_destination);
+  BatchGroup second(/*dp_size=*/1);
+  pool.transfer_blocks(second);
+  coordinator->complete(/*success=*/true, /*copy_index=*/0);
+  pool.drain_prefetch_completions();
+  pool.publish_prefix(&sequence);
+  EXPECT_EQ(sequence.kv_state().num_cached_blocks(BlockType::KV), 0u);
+  EXPECT_TRUE(pool.has_pending_async_block_release());
+
+  coordinator->complete(/*success=*/true, /*copy_index=*/1);
+  pool.drain_prefetch_completions();
+  EXPECT_EQ(sequence.kv_state().num_cached_blocks(BlockType::KV), 4u);
+  pool.deallocate(&sequence);
 }
 
 TEST_F(HierarchyBlockManagerPoolTest,
