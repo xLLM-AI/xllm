@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "worker_impl.h"
+#include "core/runtime/worker_impl.h"
 
 #include <ATen/Parallel.h>
 #include <folly/Unit.h>
@@ -400,10 +400,6 @@ void WorkerImpl::allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
     }
 #endif
     // Check for unsupported scenarios
-    if (options_.backend() == "vlm") {
-      LOG(FATAL) << "KV Cache quantization is not supported for VLM "
-                    "(Vision-Language Model) backend.";
-    }
     if (options_.enable_disagg_pd()) {
       LOG(FATAL) << "KV Cache quantization is not supported in PD "
                     "disaggregation mode.";

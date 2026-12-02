@@ -21,6 +21,7 @@ limitations under the License.
 
 #include <memory>
 #include <optional>
+#include <string>
 #include <utility>
 
 #include "common/macros.h"
@@ -59,7 +60,16 @@ bool VLMWorkerImpl::init_model(ModelContext& context) {
 
   // initialize model
   context.set_encoder_embedding_mode(false);
-  model_ = create_vlm_model(context);
+  const std::string& model_type = context.get_model_args().model_type();
+  const std::string& implementation = context.get_extension_impl().empty()
+                                          ? context.get_model_impl()
+                                          : context.get_extension_impl();
+  // A model type may register both a text decoder and a vision wrapper.
+  const bool text_model = ModelRegistry::get_causalvlm_factory(
+                              canonical_model_registration_name(model_type),
+                              implementation) == nullptr &&
+                          ModelRegistry::get_model_backend(model_type) == "llm";
+  model_ = text_model ? create_llm_model(context) : create_vlm_model(context);
   CHECK(model_ != nullptr) << "Failed to create model.";
   model_executor_ = std::make_unique<Executor>(model_.get(), context, options_);
   model_executor_->set_dp_process_group(

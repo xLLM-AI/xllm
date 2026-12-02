@@ -1033,10 +1033,10 @@ KVCacheCapacity KVCacheEstimator::estimate(
   estimate_options.enable_disagg_pd = options.enable_disagg_pd();
   estimate_options.instance_role = options.instance_role();
   estimate_options.num_speculative_tokens = options.num_speculative_tokens();
+  estimate_options.dp_size = options.dp_size();
+  estimate_options.enable_dp_fair_token_budget =
+      options.enable_dp_fair_token_budget();
   if (!context.is_multimodal) {
-    estimate_options.dp_size = options.dp_size();
-    estimate_options.enable_dp_fair_token_budget =
-        options.enable_dp_fair_token_budget();
     if (options.enable_mtp_draft_body_tp1() && options.is_draft_engine()) {
       estimate_options.world_size = 1;
     }

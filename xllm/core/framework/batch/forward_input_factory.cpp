@@ -152,8 +152,7 @@ void ForwardInputFactory<Input>::prepare_rank_inputs(
           !input.json_object_states.empty() ||
           !input.json_object_state_snapshots.empty();
     }
-    if (std::is_same_v<Input, LlmForwardInput> &&
-        is_deepseek_v4_family(model_args.model_type())) {
+    if (is_deepseek_v4_family(model_args.model_type())) {
       const int64_t actual_scheduled_tokens =
           static_cast<int64_t>(input.host_token_ids().numel());
       CHECK_LE(actual_scheduled_tokens, options_.max_tokens_per_batch)

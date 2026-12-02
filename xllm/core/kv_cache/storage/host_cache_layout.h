@@ -16,13 +16,21 @@ limitations under the License.
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
 
 #include "core/common/types.h"
+#include "core/kv_cache/block/block.h"
 
 namespace xllm {
+
+class KVCacheCapacity;
+
+std::map<BlockType, uint32_t> build_host_cache_block_counts(
+    const KVCacheCapacity& capacity,
+    double host_blocks_factor);
 
 struct HostCacheValidationOptions {
   double host_blocks_factor = 0.0;

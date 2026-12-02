@@ -9,11 +9,38 @@
 
 #include "core/framework/config/kv_cache_config.h"
 #include "core/kv_cache/block/block_manager_impl.h"
+#include "core/kv_cache/events/kv_cache_event_journal.h"
 #include "core/kv_cache/prefix/block_hasher.h"
 #include "core/kv_cache/prefix/linear_state_prefix_cache.h"
 #include "util/hash_util.h"
 
 namespace xllm {
+
+TEST(PrefixCacheTest, EventsRetainMultimodalHashesAndImageIsolation) {
+  BlockManager::Options options;
+  options.num_blocks(8).block_size(4);
+  BlockManagerImpl allocator(options);
+  auto journal = std::make_shared<KVCacheEventJournal>();
+  PrefixCache cache(/*block_size=*/4);
+  cache.set_event_sink(journal, {"vlm", 0, "gpu"});
+  const std::vector<int32_t> tokens(8, 7);
+  MMData image;
+  auto& item = image.add(MMType::IMAGE);
+  item.mutable_state().mutable_token_pos() = {0, 1};
+  item.mutable_state().mutable_schedule_data().key.data[0] = 1;
+  auto blocks = allocator.allocate(/*num_blocks=*/2);
+  ASSERT_EQ(cache.insert(tokens, blocks, /*existed=*/0, image), 8u);
+  const auto events = journal->read("", 0)["events"];
+  ASSERT_EQ(events.size(), 2u);
+  EXPECT_EQ(
+      events[0]["block_hash"],
+      KVCacheEventJournal::encode_hash(blocks[0].get_immutable_hash_value()));
+  EXPECT_EQ(events[1]["parent_hash"], events[0]["block_hash"]);
+  EXPECT_EQ(cache.match(tokens, {}, image).size(), 2u);
+  EXPECT_TRUE(cache.match(tokens).empty());
+  item.mutable_state().mutable_schedule_data().key.data[0] = 2;
+  EXPECT_TRUE(cache.match(tokens, {}, image).empty());
+}
 
 TEST(PrefixCacheProducerTest, ReuseRequiresTheProducerExecutionOrder) {
   for (const bool sparse : {false, true}) {
