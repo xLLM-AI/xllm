@@ -55,12 +55,14 @@ def _fused_tp_matmul(
     if weight.shape != (5376, expected_input_width):
         return None
 
+    from xllm_kernel.ops.collectives import matmul_all_reduce, matmul_reduce_scatter
+
     matrix = states.reshape(tokens, expected_input_width)
     comm_name = get_comm_name()
     if gather_tokens is None:
-        output = torch.ops.npu.npu_mm_all_reduce_base(matrix, weight.t(), comm_name)
+        output = matmul_all_reduce(matrix, weight.t(), comm_name)
     else:
-        shard = torch.ops.npu.npu_mm_reduce_scatter_base(matrix, weight.t(), comm_name, 2)
+        shard = matmul_reduce_scatter(matrix, weight.t(), comm_name, 2, comm_mode=None)
         output = gather_tokens(shard)
     return output.view(*states.shape[:-1], weight.size(0))
 
@@ -206,10 +208,12 @@ class MiniMaxH3Denoiser(nn.Module):
         self._tp = tp
         self._sp = sp
         self._laser: _LaserAttention | None = None
+        operations = ("laser_attention",) if laser_attention_enabled else ()
+        if tp_collectives is not None:
+            operations += ("matmul_all_reduce", "matmul_reduce_scatter")
+        if operations:
+            _load_kernel_package().initialize(device=device.type, execution_mode="eager", operations=operations)
         if laser_attention_enabled:
-            _load_kernel_package().initialize(
-                device=device.type, execution_mode="eager", operations=("laser_attention",)
-            )
             from xllm_kernel.ops.attention.laser import laser_attention
 
             self._laser = laser_attention
