@@ -465,17 +465,17 @@ TEST(KVCacheBlockLeaseTest, BatchRetirementDuringOwnerReleaseClearsUsage) {
   EXPECT_EQ(manager.num_used_blocks(), initial_used);
 }
 
-TEST(BatchStateTest, PendingVmmInputKeepsKvBlocksUntilBatchRetires) {
+TEST(BatchStateTest, ExecutionLeaseUsesOwningPoolInsteadOfGlobalVmmFlag) {
   KVCacheConfig& config = KVCacheConfig::get_instance();
   const bool original_vmm = config.enable_vmm_kvcache();
   ScopeGuard restore_config([&] { config.enable_vmm_kvcache(original_vmm); });
   for (const bool enable_vmm : {false, true}) {
     SCOPED_TRACE(enable_vmm);
-    config.enable_vmm_kvcache(enable_vmm);
+    config.enable_vmm_kvcache(!enable_vmm);
     BlockManager::Options options;
     options.num_blocks(8).block_size(4).enable_prefix_cache(false);
-    BlockManagerImpl kv_manager(options);
-    BlockManagerImpl linear_manager(options);
+    BlockManagerImpl kv_manager(options.enable_vmm_kvcache(enable_vmm));
+    BlockManagerImpl linear_manager(options.enable_vmm_kvcache(false));
     const size_t initial_kv_free = kv_manager.num_free_blocks();
     const size_t initial_linear_free = linear_manager.num_free_blocks();
     Sequence first = make_basic_sequence({1, 2, 3, 4});
@@ -506,6 +506,116 @@ TEST(BatchStateTest, PendingVmmInputKeepsKvBlocksUntilBatchRetires) {
       EXPECT_EQ(linear_manager.num_free_blocks(), initial_linear_free);
     }
     EXPECT_EQ(kv_manager.num_free_blocks(), initial_kv_free);
+  }
+}
+
+template <typename Input>
+class ForwardCacheLeaseTest : public ::testing::Test {};
+
+using CacheLeaseInputs = ::testing::Types<LlmForwardInput, VlmForwardInput>;
+TYPED_TEST_SUITE(ForwardCacheLeaseTest, CacheLeaseInputs);
+
+TYPED_TEST(ForwardCacheLeaseTest,
+           PreparedInputOutlivesBatchAndCancelledSequence) {
+  BlockManager::Options options;
+  options.num_blocks(4).block_size(4).enable_prefix_cache(false);
+  BlockManagerImpl device_manager(options);
+  BlockManagerImpl host_manager(options);
+  const size_t initial_free = device_manager.num_free_blocks();
+  Sequence sequence = make_basic_sequence({1, 2, 3, 4});
+  sequence.add_blocks(BlockType::KV, device_manager.allocate(1));
+  sequence.host_kv_state().add_blocks(BlockType::KV, host_manager.allocate(1));
+  sequence.retain_host_restore_blocks(
+      {sequence.kv_state().blocks(BlockType::KV)[0],
+       sequence.host_kv_state().blocks(BlockType::KV)[0]});
+  TypeParam prepared;
+  {
+    Batch batch(&sequence);
+    prepared = batch.template prepare_forward_input<TypeParam>(ModelArgs());
+    ASSERT_NE(prepared.runtime.cache_lease, nullptr);
+    sequence.reset();
+  }
+  EXPECT_EQ(device_manager.num_free_blocks(), initial_free - 1);
+  EXPECT_EQ(host_manager.num_free_blocks(), initial_free - 1);
+
+  auto cloned = prepared.clone();
+  auto device_input = prepared.to(torch::Device(torch::kCPU), torch::kFloat32);
+  EXPECT_EQ(cloned.runtime.cache_lease, prepared.runtime.cache_lease);
+  EXPECT_EQ(device_input.runtime.cache_lease, prepared.runtime.cache_lease);
+  proto::PackedForwardInput packed;
+  ASSERT_TRUE(prepared.to_packed_proto(&packed));
+  TypeParam transported;
+  ASSERT_TRUE(transported.from_packed_proto(packed));
+  EXPECT_EQ(transported.runtime.cache_lease, nullptr);
+
+  prepared = TypeParam();
+  cloned = TypeParam();
+  EXPECT_EQ(device_manager.num_free_blocks(), initial_free - 1);
+  EXPECT_EQ(host_manager.num_free_blocks(), initial_free - 1);
+  device_input = TypeParam();
+  EXPECT_EQ(device_manager.num_free_blocks(), initial_free);
+  EXPECT_EQ(host_manager.num_free_blocks(), initial_free);
+}
+
+TYPED_TEST(ForwardCacheLeaseTest,
+           RealResultRetiresLeaseBeforeBatchDestruction) {
+  for (const bool overlap : {false, true}) {
+    SCOPED_TRACE(overlap);
+    BlockManager::Options options;
+    options.num_blocks(4).block_size(4).enable_prefix_cache(false);
+    BlockManagerImpl manager(options);
+    const size_t initial_free = manager.num_free_blocks();
+    Sequence sequence = make_basic_sequence({1, 2, 3, 4});
+    sequence.add_blocks(BlockType::KV, manager.allocate(1));
+    sequence.retain_host_restore_blocks(
+        {sequence.kv_state().blocks(BlockType::KV)[0]});
+    Batch batch(&sequence);
+    auto prepared =
+        batch.template prepare_forward_input<TypeParam>(ModelArgs());
+    std::weak_ptr<KVCacheBlockLease> lease = prepared.runtime.cache_lease;
+    prepared = TypeParam();
+    sequence.reset();
+    if (overlap) {
+      batch.process_sample_output(RawForwardOutput(),
+                                  BatchOutputAction::RESERVE_PENDING);
+      EXPECT_FALSE(lease.expired());
+      EXPECT_EQ(manager.num_free_blocks(), initial_free - 1);
+    }
+    batch.process_sample_output(RawForwardOutput(),
+                                overlap ? BatchOutputAction::COMMIT_PENDING
+                                        : BatchOutputAction::IMMEDIATE);
+    EXPECT_TRUE(lease.expired());
+    EXPECT_EQ(manager.num_free_blocks(), initial_free);
+    EXPECT_EQ(batch.size(), 1u);
+  }
+}
+
+TYPED_TEST(ForwardCacheLeaseTest, TransferAndForwardCanCompleteInEitherOrder) {
+  for (const bool transfer_first : {false, true}) {
+    SCOPED_TRACE(transfer_first);
+    BlockManager::Options options;
+    options.num_blocks(4).block_size(4).enable_prefix_cache(false);
+    BlockManagerImpl manager(options);
+    const size_t initial_free = manager.num_free_blocks();
+    Sequence sequence = make_basic_sequence({1, 2, 3, 4});
+    sequence.add_blocks(BlockType::KV, manager.allocate(1));
+    auto transfer = sequence.retain_host_restore_blocks(
+        {sequence.kv_state().blocks(BlockType::KV)[0]});
+    Batch batch(&sequence);
+    auto prepared =
+        batch.template prepare_forward_input<TypeParam>(ModelArgs());
+    prepared = TypeParam();
+    sequence.reset();
+    if (transfer_first) {
+      transfer.reset();
+      EXPECT_EQ(manager.num_free_blocks(), initial_free - 1);
+    }
+    batch.process_sample_output(RawForwardOutput(),
+                                BatchOutputAction::IMMEDIATE);
+    EXPECT_EQ(manager.num_free_blocks(),
+              initial_free - (transfer_first ? 0 : 1));
+    transfer.reset();
+    EXPECT_EQ(manager.num_free_blocks(), initial_free);
   }
 }
 

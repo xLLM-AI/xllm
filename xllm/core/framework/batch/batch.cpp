@@ -92,10 +92,16 @@ template VlmForwardInput Batch::prepare_forward_input<VlmForwardInput>(
 void Batch::process_sample_output(const RawForwardOutput& output,
                                   BatchOutputAction action) {
   output_handler_.process_sample_output(get_sequences(), output, action);
+  if (action != BatchOutputAction::RESERVE_PENDING) {
+    state_.complete_forward();
+  }
 }
 
 void Batch::process_sample_output(const SampleOutput& output,
                                   BatchOutputAction action) {
   output_handler_.process_sample_output(get_sequences(), output, action);
+  if (action != BatchOutputAction::RESERVE_PENDING) {
+    state_.complete_forward();
+  }
 }
 }  // namespace xllm

@@ -25,8 +25,11 @@ limitations under the License.
 #include "core/kv_cache/block/block_manager.h"
 
 namespace xllm {
-KVCacheBlockLease::KVCacheBlockLease(std::vector<Block> blocks)
-    : blocks_(std::move(blocks)) {}
+KVCacheBlockLease::KVCacheBlockLease(
+    std::vector<Block> blocks,
+    std::vector<std::shared_ptr<KVCacheBlockLease>> transfer_leases)
+    : blocks_(std::move(blocks)),
+      transfer_leases_(std::move(transfer_leases)) {}
 
 KVCacheBlockLease::~KVCacheBlockLease() { Block::release(std::move(blocks_)); }
 

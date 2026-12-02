@@ -18,6 +18,7 @@ limitations under the License.
 
 #include <atomic>
 #include <limits>
+#include <memory>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -70,6 +71,11 @@ class BatchState final {
   // Prepare the final sequence view before domain output handlers capture
   // their targets. Build methods may then advance KV state.
   BatchInputData prepare_batch_input();
+  // Called only after a real forward result, never its overlap placeholder.
+  void complete_forward() {
+    forward_cache_lease_.reset();
+    host_restore_leases_.clear();
+  }
   template <typename Input = LlmForwardInput>
   Input build_forward_input(const BatchInputData& data,
                             const ModelArgs& args,
@@ -83,12 +89,12 @@ class BatchState final {
   std::vector<SequencesGroup*> sequence_groups_;
   std::vector<torch::Tensor> input_embeddings_vec_;
   std::vector<MMData> mm_data_vec_;
-  // A cancelled sequence may release its own aliases before its pending
-  // worker result. Pin H2D sources and destinations until this batch retires.
+  // Collect H2D leases before submission, then move them into the input's
+  // execution lease. Transfer completion may hold independent references.
   std::vector<std::shared_ptr<KVCacheBlockLease>> host_restore_leases_;
-  // Sequence reset can precede the result of an overlapped forward. Keep its
-  // VMM pages mapped until the submitted batch retires.
-  std::vector<Block> vmm_kv_blocks_;
+  // Also held by prepared inputs; cancellation or Batch retirement cannot
+  // invalidate storage while a local input is still executing.
+  std::shared_ptr<KVCacheBlockLease> forward_cache_lease_;
   BatchForwardType batch_forward_type_;
   uint64_t batch_id_ = UNINITIALIZED_BATCH_ID;
   bool requires_host_restore_ = false;

@@ -24,9 +24,9 @@ limitations under the License.
 #include <utility>
 
 #include "core/framework/batch/forward_input_builder.h"
-#include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/model/model_args.h"
+#include "core/kv_cache/block/block_manager.h"
 
 namespace xllm {
 
@@ -132,19 +132,38 @@ std::vector<Sequence*> BatchState::group_sequences() const {
 }
 
 BatchInputData BatchState::input_data(const BatchSequencePlan& plan) {
-  if (KVCacheConfig::get_instance().enable_vmm_kvcache()) {
+  if (forward_cache_lease_ == nullptr) {
+    const auto needs_execution_lease = [](Slice<Block> blocks) {
+      const auto block = std::find_if(
+          blocks.begin(), blocks.end(), [](const Block& candidate) {
+            return candidate.is_valid();
+          });
+      return block != blocks.end() && block->manager() != nullptr &&
+             block->manager()->options().enable_vmm_kvcache();
+    };
     std::vector<Block> retained_blocks;
     size_t block_count = 0;
     for (auto* sequence : plan.sequences()) {
-      block_count += sequence->kv_state().num_blocks(BlockType::KV);
+      const auto blocks = sequence->kv_state().blocks(BlockType::KV);
+      if (needs_execution_lease(blocks)) {
+        block_count += blocks.size();
+      }
     }
     retained_blocks.reserve(block_count);
     for (auto* sequence : plan.sequences()) {
       const auto blocks = sequence->kv_state().blocks(BlockType::KV);
+      if (!needs_execution_lease(blocks)) {
+        continue;
+      }
+      // Static aliases affect recurrent copy-on-write and Host offload
+      // eligibility. Only mapped KV needs an extra forward alias.
       retained_blocks.insert(
           retained_blocks.end(), blocks.begin(), blocks.end());
     }
-    vmm_kv_blocks_ = std::move(retained_blocks);
+    if (!retained_blocks.empty() || !host_restore_leases_.empty()) {
+      forward_cache_lease_ = std::make_shared<KVCacheBlockLease>(
+          std::move(retained_blocks), std::move(host_restore_leases_));
+    }
   }
   return {plan.sequences(),
           sequence_groups_,
@@ -173,6 +192,7 @@ Input BatchState::build_forward_input(const BatchInputData& data,
 
   input.input_params.meta.requires_host_restore =
       std::exchange(requires_host_restore_, false);
+  input.runtime.cache_lease = forward_cache_lease_;
   return input;
 }
 

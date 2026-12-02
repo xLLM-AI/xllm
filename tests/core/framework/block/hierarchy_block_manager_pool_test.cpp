@@ -781,6 +781,30 @@ TEST_F(HierarchyBlockManagerPoolTest,
 }
 
 TEST_F(HierarchyBlockManagerPoolTest,
+       ForwardCompletionReleasesVirtualPagesAfterSequenceReset) {
+  HostOffloadPageAllocator allocator(/*max_pages=*/2);
+  BlockManagerPool::Options options = make_vmm_host_offload_options();
+  options.enable_prefix_cache(false).enable_host_offload(false);
+  BlockManagerPool pool(options, /*dp_size=*/1, &allocator);
+  pool.reserve_virtual_memory_padding_blocks();
+  Sequence sequence =
+      make_test_sequence(/*index=*/0, std::vector<int32_t>(25, 7));
+  ASSERT_TRUE(pool.allocate(&sequence, /*num_tokens=*/25));
+  ASSERT_EQ(allocator.mapped_pages(), 2u);
+  BatchState state;
+  state.add(&sequence, /*token_budget=*/25);
+  state.prepare_batch_input();
+  pool.deallocate_without_cache(&sequence);
+  EXPECT_EQ(allocator.mapped_pages(), 2u);
+  EXPECT_EQ(allocator.unmapping_count(), 0u);
+  EXPECT_GT(pool.num_used_blocks().front(), 0u);
+  state.complete_forward();
+  EXPECT_EQ(allocator.mapped_pages(), 1u);
+  EXPECT_EQ(allocator.unmapping_count(), 1u);
+  EXPECT_EQ(pool.num_used_blocks().front(), 0u);
+}
+
+TEST_F(HierarchyBlockManagerPoolTest,
        VmmHostRestoreMapsDestinationPagesAndPinsCancelledLease) {
   HostOffloadPageAllocator allocator(/*max_pages=*/2);
   HierarchyBlockManagerPool pool(

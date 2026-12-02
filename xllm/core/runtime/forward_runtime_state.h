@@ -18,11 +18,14 @@ limitations under the License.
 #include <torch/types.h>
 
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 #include "core/platform/stream_event.h"
 
 namespace xllm {
+
+class KVCacheBlockLease;
 
 // Worker-local KV slot layout for NPU CP (not transported).
 enum class KvSlotLayout : int8_t {
@@ -32,6 +35,10 @@ enum class KvSlotLayout : int8_t {
 
 // Buffer ownership and execution lifetime state shared by forward domains.
 struct ForwardRuntimeState {
+  // Local cache ownership, shared with the submitting Batch until its real
+  // result completes. Never serialize scheduler-owned block/manager handles.
+  std::shared_ptr<KVCacheBlockLease> cache_lease;
+
   // Own packed host staging storage and its corresponding device storage.
   // Model input tensors may reference regions within these buffers.
   torch::Tensor input_host_buffer;

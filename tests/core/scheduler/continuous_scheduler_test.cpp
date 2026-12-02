@@ -254,8 +254,8 @@ class FakeEngine : public Engine {
   }
   virtual ForwardOutput step(BatchGroup& /*batch*/) { return {}; }
   virtual std::vector<RawForwardOutput> collect_step_outputs(
-      const BatchGroup& /*batch*/) {
-    NOT_IMPLEMENTED();
+      const BatchGroup& batch) {
+    return std::vector<RawForwardOutput>(batch.size());
   }
   const Tokenizer* tokenizer() const { return fake_tokenizer_.get(); }
   BlockManagerPool* kv_cache_manager() const override {
@@ -1110,6 +1110,34 @@ TEST(ContinuousSchedulerTest, OverlapRetainsRequestsUntilPendingStepCompletes) {
   EXPECT_TRUE(alive_at_collection);
   EXPECT_TRUE(weak_request.expired());
   EXPECT_EQ(engine.calls, (std::vector<std::string>{"step", "consume"}));
+}
+
+TEST(ContinuousSchedulerTest, ShutdownDrainsForwardBeforeReleasingCacheLease) {
+  SchedulerOptions options = create_scheduler_options(64, 4, 0, 64, 1);
+  options.enable_schedule_overlap(true).disable_log_stats(true);
+  PipelinePhaseEngine engine;
+  auto request = generate_request_with_prompt_tokens({1, 2}, 16, 256);
+  Sequence* sequence = request->sequences().front().get();
+  ASSERT_TRUE(engine.kv_cache_manager()->allocate(sequence));
+  const std::weak_ptr<KVCacheBlockLease> lease =
+      sequence->retain_host_restore_blocks(
+          {sequence->kv_state().blocks(BlockType::KV)[0]});
+  bool alive_at_completion = false;
+  engine.on_collect = [&](const BatchGroup&) {
+    alive_at_completion = !lease.expired();
+  };
+  {
+    TestableContinuousScheduler scheduler(&engine, options);
+    scheduler.schedule_batch_for_test({request});
+    scheduler.step(absl::ZeroDuration());
+    sequence->reset();
+    EXPECT_FALSE(lease.expired());
+    EXPECT_EQ(engine.calls, (std::vector<std::string>{"step"}));
+  }
+  EXPECT_TRUE(alive_at_completion);
+  EXPECT_TRUE(lease.expired());
+  EXPECT_EQ(engine.calls, (std::vector<std::string>{"step", "consume"}));
+  EXPECT_EQ(engine.kv_cache_manager()->num_used_blocks().front(), 0u);
 }
 
 TEST(ContinuousSchedulerTest, CopyProfileUsesSchedulerModelId) {

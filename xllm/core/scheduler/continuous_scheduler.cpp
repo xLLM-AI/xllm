@@ -240,6 +240,12 @@ ContinuousSchedulerBase::~ContinuousSchedulerBase() {
   if (kv_cache_prefetcher_ != nullptr) {
     kv_cache_prefetcher_->shutdown();
   }
+  if (pending_step_.has_value()) {
+    // Worker acceptance precedes device completion under schedule overlap.
+    // Drain the result before releasing the pending batch's cache leases.
+    result_callback_(pending_step_->batches);
+    pending_step_.reset();
+  }
   running_requests_.clear();
 }
 
