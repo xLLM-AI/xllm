@@ -37,10 +37,12 @@ class LinearStatePrefixCache final : public PrefixCache {
   // Walks the chain per block position: hit -> emplace + LRU-promote; miss
   // -> emplace invalid placeholder. Trims trailing misses. Reach in tokens
   // is `returned.size() * block_size_`.
-  std::vector<Block> match(const Slice<int32_t>& token_ids,
-                           const Slice<Block>& existed_shared_blocks = {},
-                           const MMData& mm_data = MMData(),
-                           const Slice<XXH3Key>& block_hashes = {}) override;
+  std::vector<Block> match(
+      const Slice<int32_t>& token_ids,
+      const Slice<Block>& existed_shared_blocks = {},
+      const MMData& mm_data = MMData(),
+      const Slice<XXH3Key>& block_hashes = {},
+      const std::shared_ptr<PrefixCacheProducer>& consumer = {}) override;
 
   // Gap-tolerant insert for SWA slid-out placeholders. Unlike the base, the
   // block vector may contain invalid placeholders (released window blocks), so
@@ -48,11 +50,13 @@ class LinearStatePrefixCache final : public PrefixCache {
   // blocks[existed_shared_blocks_num - 1] (which may itself be a placeholder
   // with an undefined stamped hash). Placeholders advance the chain cursor but
   // are not stamped or emplaced.
-  size_t insert(const Slice<int32_t>& token_ids,
-                std::vector<Block>& blocks,
-                size_t existed_shared_blocks_num = 0,
-                const MMData& mm_data = MMData(),
-                const Slice<XXH3Key>& block_hashes = {}) override;
+  size_t insert(
+      const Slice<int32_t>& token_ids,
+      std::vector<Block>& blocks,
+      size_t existed_shared_blocks_num = 0,
+      const MMData& mm_data = MMData(),
+      const Slice<XXH3Key>& block_hashes = {},
+      const std::shared_ptr<PrefixCacheProducer>& producer = {}) override;
 };
 
 }  // namespace xllm

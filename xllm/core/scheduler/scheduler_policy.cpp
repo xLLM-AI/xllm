@@ -657,6 +657,7 @@ bool SchedulerPolicy::allocate_for_prefill(Sequence* seq,
 
 void SchedulerPolicy::allocate_shared_blocks_for(Sequence* seq,
                                                  SchedulerState& state) {
+  state.kv_cache_manager->prepare_prefix_consumer(seq);
   if (!seq->kv_state().has_any_blocks()) {
     state.kv_cache_manager->allocate_shared(seq);
     return;
@@ -1146,6 +1147,7 @@ void SchedulerPolicy::cache_in_batch_prefix(
     if (sequence == nullptr || !sequence->is_prefill_stage()) {
       continue;
     }
+    state.kv_cache_manager->prepare_prefix_consumer(sequence);
     const size_t max_handle_num_tokens =
         sequence->kv_state().kv_cache_tokens_num() + token_budgets[i];
     state.kv_cache_manager->publish_prefix(sequence, max_handle_num_tokens);

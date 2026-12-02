@@ -20,6 +20,7 @@ limitations under the License.
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <future>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -1545,6 +1546,183 @@ TEST_F(BlockManagerPoolTest,
   pool.deallocate_without_cache(&consumer);
 }
 
+TEST_F(BlockManagerPoolTest, PlannedPrefixFollowsBatchSubmissionAndCompletion) {
+  BlockManagerPool::Options options;
+  options.num_blocks(32).block_size(4).enable_prefix_cache(true);
+  TestBlockManagerPool pool(options, /*dp_size=*/1);
+  Sequence producer = make_sequence(0, {1, 2, 3, 4, 5, 6, 7, 8, 9});
+  Sequence same_batch = make_sequence(1, {1, 2, 3, 4, 5, 6, 7, 8, 10});
+  Sequence outside = make_sequence(2, {1, 2, 3, 4, 5, 6, 7, 8, 11});
+  pool.begin_prefix_batch();
+  ASSERT_TRUE(pool.allocate(&producer, 9));
+  pool.prepare_prefix_consumer(&producer);
+  pool.publish_prefix(&producer, 8);
+  pool.prepare_prefix_consumer(&same_batch);
+  pool.allocate_shared(&same_batch);
+  EXPECT_EQ(same_batch.kv_cache_tokens_num(), 8u);
+  EXPECT_EQ(same_batch.kv_state().blocks(BlockType::KV).front().id(),
+            producer.kv_state().blocks(BlockType::KV).front().id());
+  BatchGroup first(/*dp_size=*/1);
+  first[0].add(&producer);
+  first[0].add(&same_batch);
+  pool.bind_prefix_batch(first);
+  pool.allocate_shared(&outside);
+  EXPECT_EQ(outside.kv_cache_tokens_num(), 0u);
+  first[0].process_sample_output(RawForwardOutput(),
+                                 BatchOutputAction::RESERVE_PENDING);
+  pool.begin_prefix_batch();
+  pool.prepare_prefix_consumer(&outside);
+  pool.allocate_shared(&outside);
+  EXPECT_EQ(outside.kv_cache_tokens_num(), 8u);
+  BatchGroup second(/*dp_size=*/1);
+  second[0].add(&outside);
+  pool.bind_prefix_batch(second);
+  Sequence independent = make_sequence(3, {1, 2, 3, 4, 5, 6, 7, 8, 12});
+  pool.allocate_shared(&independent);
+  EXPECT_EQ(independent.kv_cache_tokens_num(), 0u);
+  first[0].process_sample_output(RawForwardOutput(),
+                                 BatchOutputAction::COMMIT_PENDING);
+  pool.allocate_shared(&independent);
+  EXPECT_EQ(independent.kv_cache_tokens_num(), 8u);
+}
+
+TEST_F(BlockManagerPoolTest, RpcAdmissionCannotInheritTheSchedulerPrefixScope) {
+  BlockManagerPool::Options options;
+  options.num_blocks(32)
+      .block_size(4)
+      .enable_prefix_cache(true)
+      .enable_disagg_pd(true);
+  TestBlockManagerPool pool(options, /*dp_size=*/1);
+  Sequence producer = make_sequence(0, {1, 2, 3, 4, 5, 6, 7, 8, 9});
+  pool.begin_prefix_batch();
+  pool.prepare_prefix_consumer(&producer);
+  ASSERT_TRUE(pool.allocate(&producer, 9));
+  pool.publish_prefix(&producer, 8);
+  Sequence rpc = make_sequence(1, {1, 2, 3, 4, 5, 6, 7, 8, 10});
+  EXPECT_TRUE(std::async(std::launch::async, [&] {
+                return pool.try_allocate(&rpc);
+              }).get());
+  EXPECT_EQ(rpc.kv_state().shared_blocks_num(BlockType::KV), 0u);
+  EXPECT_NE(rpc.kv_state().blocks(BlockType::KV).front().id(),
+            producer.kv_state().blocks(BlockType::KV).front().id());
+  Sequence sibling = make_sequence(2, {1, 2, 3, 4, 5, 6, 7, 8, 11});
+  pool.prepare_prefix_consumer(&sibling);
+  pool.allocate_shared(&sibling);
+  EXPECT_EQ(sibling.kv_cache_tokens_num(), 8u);
+  BatchGroup batch(/*dp_size=*/1);
+  batch[0].add(&producer);
+  batch[0].add(&sibling);
+  pool.bind_prefix_batch(batch);
+}
+
+TEST_F(BlockManagerPoolTest,
+       UnusedConsumerScopePreservesSubmittedCacheProgress) {
+  BlockManagerPool::Options options;
+  options.num_blocks(32).block_size(4).enable_prefix_cache(true);
+  TestBlockManagerPool pool(options, /*dp_size=*/1);
+  Sequence sequence = make_sequence(0, {1, 2, 3, 4, 5, 6, 7, 8, 9});
+  ASSERT_TRUE(pool.allocate(&sequence, 9));
+  auto submitted = std::make_shared<PrefixCacheProducer>(
+      PrefixCacheProducer::new_domain(), 1);
+  submitted->submit();
+  sequence.kv_state().set_prefix_producer(submitted);
+  sequence.kv_state().set_kv_cache_tokens_num(4);
+  const int32_t block_id = sequence.kv_state().blocks(BlockType::KV)[0].id();
+  pool.begin_prefix_batch();
+  pool.prepare_prefix_consumer(&sequence);
+  {
+    BatchGroup empty(/*dp_size=*/1);
+    pool.bind_prefix_batch(empty);
+  }
+  pool.begin_prefix_batch();
+  pool.prepare_prefix_consumer(&sequence);
+  EXPECT_EQ(sequence.kv_cache_tokens_num(), 4u);
+  EXPECT_EQ(sequence.kv_state().blocks(BlockType::KV)[0].id(), block_id);
+  EXPECT_EQ(sequence.kv_state().prefix_producer(), submitted);
+  BatchGroup empty(/*dp_size=*/1);
+  pool.bind_prefix_batch(empty);
+  submitted->complete();
+}
+
+TEST_F(BlockManagerPoolTest, RetryRestampsAnAbandonedPlannedRange) {
+  BlockManagerPool::Options options;
+  options.num_blocks(32).block_size(4).enable_prefix_cache(true);
+  TestBlockManagerPool pool(options, /*dp_size=*/1);
+  Sequence producer = make_sequence(0, {1, 2, 3, 4, 5, 6, 7, 8, 9});
+  pool.begin_prefix_batch();
+  ASSERT_TRUE(pool.allocate(&producer, 9));
+  pool.prepare_prefix_consumer(&producer);
+  pool.publish_prefix(&producer, 8);
+  {
+    BatchGroup abandoned(/*dp_size=*/1);
+    abandoned[0].add(&producer);
+    pool.bind_prefix_batch(abandoned);
+  }
+  EXPECT_EQ(producer.kv_cache_tokens_num(), 0u);
+  EXPECT_EQ(producer.kv_state().num_cached_blocks(BlockType::KV), 2u);
+  pool.begin_prefix_batch();
+  pool.prepare_prefix_consumer(&producer);
+  pool.publish_prefix(&producer, 8);
+  Sequence same_batch = make_sequence(1, {1, 2, 3, 4, 5, 6, 7, 8, 10});
+  pool.prepare_prefix_consumer(&same_batch);
+  pool.allocate_shared(&same_batch);
+  EXPECT_EQ(same_batch.kv_cache_tokens_num(), 8u);
+  BatchGroup retried(/*dp_size=*/1);
+  retried[0].add(&producer);
+  retried[0].add(&same_batch);
+  pool.bind_prefix_batch(retried);
+  retried[0].process_sample_output(RawForwardOutput(),
+                                   BatchOutputAction::IMMEDIATE);
+  Sequence independent = make_sequence(2, {1, 2, 3, 4, 5, 6, 7, 8, 11});
+  pool.allocate_shared(&independent);
+  EXPECT_EQ(independent.kv_cache_tokens_num(), 8u);
+}
+
+TEST_F(BlockManagerPoolTest,
+       DroppedBatchWithdrawsPlannedPrefixAfterCancellation) {
+  BlockManagerPool::Options options;
+  options.num_blocks(32).block_size(4).enable_prefix_cache(true);
+  TestBlockManagerPool pool(options, /*dp_size=*/1);
+  Sequence producer = make_sequence(0, {1, 2, 3, 4, 5, 6, 7, 8, 9});
+  pool.begin_prefix_batch();
+  ASSERT_TRUE(pool.allocate(&producer, 9));
+  pool.prepare_prefix_consumer(&producer);
+  pool.publish_prefix(&producer, 8);
+  Sequence mounted = make_sequence(3, {1, 2, 3, 4, 5, 6, 7, 8, 12});
+  pool.prepare_prefix_consumer(&mounted);
+  pool.allocate_shared(&mounted);
+  ASSERT_EQ(mounted.kv_cache_tokens_num(), 8u);
+  {
+    BatchGroup abandoned(/*dp_size=*/1);
+    abandoned[0].add(&producer);
+    abandoned[0].add(&mounted);
+    pool.bind_prefix_batch(abandoned);
+    pool.deallocate(&producer);
+  }
+  Sequence recomputed = make_sequence(1, {1, 2, 3, 4, 5, 6, 7, 8, 10});
+  pool.begin_prefix_batch();
+  pool.prepare_prefix_consumer(&mounted);
+  EXPECT_EQ(mounted.kv_cache_tokens_num(), 0u);
+  EXPECT_FALSE(mounted.kv_state().has_any_blocks());
+  pool.allocate_shared(&mounted);
+  EXPECT_EQ(mounted.kv_cache_tokens_num(), 0u);
+  pool.allocate_shared(&recomputed);
+  EXPECT_EQ(recomputed.kv_cache_tokens_num(), 0u);
+  ASSERT_TRUE(pool.allocate(&recomputed, 9));
+  pool.prepare_prefix_consumer(&recomputed);
+  pool.publish_prefix(&recomputed, 8);
+  BatchGroup completed(/*dp_size=*/1);
+  completed[0].add(&recomputed);
+  pool.bind_prefix_batch(completed);
+  completed[0].process_sample_output(RawForwardOutput(),
+                                     BatchOutputAction::IMMEDIATE);
+  Sequence reader = make_sequence(2, {1, 2, 3, 4, 5, 6, 7, 8, 11});
+  pool.allocate_shared(&reader);
+  EXPECT_EQ(reader.kv_cache_tokens_num(), 8u);
+  EXPECT_EQ(reader.kv_state().blocks(BlockType::KV).front().id(),
+            recomputed.kv_state().blocks(BlockType::KV).front().id());
+}
+
 TEST_F(BlockManagerPoolTest, PrefixUsesOnlyExactLinearStateCheckpoint) {
   constexpr int32_t kCanonicalBlockSize = 256;
   constexpr int32_t kChunkStride = 128;
@@ -1733,18 +1911,22 @@ TEST_F(BlockManagerPoolTest,
   BlockManagerPool::Options options;
   options.num_blocks(16).host_num_blocks(0).block_size(4).enable_prefix_cache(
       true);
-  // Leak the pool intentionally: with prefix cache enabled, the cached block
-  // stays referenced by the prefix-cache table at teardown, which would trip
-  // the free-list check in ~BlockManagerImpl.
-  auto* pool = new BlockManagerPool(options, /*dp_size=*/1);
+  BlockManagerPool pool(options, /*dp_size=*/1);
 
   Sequence seq = make_sequence(0, /*prompt_tokens=*/{1, 2, 3, 4, 5, 6, 7});
-  ASSERT_TRUE(pool->allocate(&seq));
+  ASSERT_TRUE(pool.allocate(&seq));
+  pool.publish_prefix(&seq, /*num_tokens=*/8);
+  EXPECT_EQ(pool.num_blocks_in_prefix_cache()[0], 0u);
+  pool.begin_prefix_batch();
+  pool.prepare_prefix_consumer(&seq);
 
   // num_tokens (8) is larger than the 7 real tokens. Publication clamps to the
   // sequence tokens, so only the single full block (tokens [0, 4)) is cached.
-  EXPECT_NO_FATAL_FAILURE(pool->publish_prefix(&seq, /*num_tokens=*/8));
-  EXPECT_EQ(pool->num_blocks_in_prefix_cache()[0], 1u);
+  EXPECT_NO_FATAL_FAILURE(pool.publish_prefix(&seq, /*num_tokens=*/8));
+  EXPECT_EQ(pool.num_blocks_in_prefix_cache()[0], 1u);
+  BatchGroup batch(/*dp_size=*/1);
+  batch[0].add(&seq);
+  pool.bind_prefix_batch(batch);
 }
 
 }  // namespace xllm

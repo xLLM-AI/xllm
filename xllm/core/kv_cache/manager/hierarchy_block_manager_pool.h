@@ -69,6 +69,7 @@ class HierarchyBlockManagerPool : public BlockManagerPool {
                        const HostCacheRestorePoint& selected_restore) override;
 
   void deallocate(Sequence* sequence) override;
+  void deallocate_without_cache(Sequence* sequence) override;
   void publish_prefix(Sequence* sequence) override;
   void publish_prefix(Sequence* sequence, size_t num_tokens) override;
 
@@ -85,6 +86,7 @@ class HierarchyBlockManagerPool : public BlockManagerPool {
   void drain_prefetch_completions() override;
 
  private:
+  void deallocate_sequence(Sequence* sequence, bool cache_prefix);
   struct PendingLoadTransfer {
     Sequence* sequence;
     size_t restore_tokens;

@@ -65,6 +65,9 @@ class BlockManagerPool : public KVCacheManager {
   }
   const std::string& model_id() const override { return options_.model_id(); }
 
+  void begin_prefix_batch() override;
+  void prepare_prefix_consumer(Sequence* sequence) override;
+  void bind_prefix_batch(BatchGroup& batches) override;
   void allocate_shared(Sequence* sequence) override;
   void publish_prefix(Sequence* sequence) override;
   void publish_prefix(Sequence* sequence, size_t num_tokens) override;
@@ -105,6 +108,7 @@ class BlockManagerPool : public KVCacheManager {
   // The runtime retains it until this pool and its blocks have been destroyed.
   VmmKVPageAllocator* page_allocator_;
   mutable std::atomic<size_t> dp_selection_cursor_{0};
+  std::vector<std::shared_ptr<KVCacheBlockLease>> prefix_batch_leases_;
 
  protected:
   // the options for the block manager

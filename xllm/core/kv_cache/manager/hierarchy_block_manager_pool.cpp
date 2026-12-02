@@ -494,6 +494,15 @@ void HierarchyBlockManagerPool::release_host_match(Sequence* sequence) {
 }
 
 void HierarchyBlockManagerPool::deallocate(Sequence* sequence) {
+  deallocate_sequence(sequence, /*cache_prefix=*/true);
+}
+
+void HierarchyBlockManagerPool::deallocate_without_cache(Sequence* sequence) {
+  deallocate_sequence(sequence, /*cache_prefix=*/false);
+}
+
+void HierarchyBlockManagerPool::deallocate_sequence(Sequence* sequence,
+                                                    bool cache_prefix) {
   DCHECK(sequence != nullptr);
   const int32_t dp_rank = BlockManagerPool::get_dp_rank(sequence);
   std::vector<PendingLoadTransfer>& pending_loads =
@@ -508,7 +517,7 @@ void HierarchyBlockManagerPool::deallocate(Sequence* sequence) {
       restoring_sequences_.erase(sequence) > 0 || cancelled_pending_restore;
 
   auto* composite = block_managers_[dp_rank].get();
-  if (!cancelled_restore) {
+  if (cache_prefix && !cancelled_restore) {
     composite->publish_prefix(sequence);
     collect_offload_pairs(sequence);
   }
@@ -1252,8 +1261,7 @@ void HierarchyBlockManagerPool::complete_restore(
     restoring_sequences_.erase(active);
     // Input construction can already have advanced the cursor for an
     // unfinished forward while schedule overlap drains this completion.
-    composite->publish_completed_prefix(restore.sequence,
-                                        restore.restore_tokens);
+    composite->publish_prefix_up_to(restore.sequence, restore.restore_tokens);
   }
 }
 

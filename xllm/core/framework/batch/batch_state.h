@@ -71,11 +71,14 @@ class BatchState final {
   // Prepare the final sequence view before domain output handlers capture
   // their targets. Build methods may then advance KV state.
   BatchInputData prepare_batch_input();
-  // Called only after a real forward result, never its overlap placeholder.
-  void complete_forward() {
-    forward_cache_lease_.reset();
-    host_restore_leases_.clear();
+  void retain_prefix_producer(std::shared_ptr<KVCacheBlockLease> lease) {
+    prefix_producer_ = lease->prefix_producer();
+    pending_cache_leases_.reserve(pending_cache_leases_.size() + 1);
+    pending_cache_leases_.emplace_back(std::move(lease));
   }
+  void submit_forward();
+  // Called only after a real forward result, never its overlap placeholder.
+  void complete_forward();
   template <typename Input = LlmForwardInput>
   Input build_forward_input(const BatchInputData& data,
                             const ModelArgs& args,
@@ -89,12 +92,13 @@ class BatchState final {
   std::vector<SequencesGroup*> sequence_groups_;
   std::vector<torch::Tensor> input_embeddings_vec_;
   std::vector<MMData> mm_data_vec_;
-  // Collect H2D leases before submission, then move them into the input's
-  // execution lease. Transfer completion may hold independent references.
-  std::vector<std::shared_ptr<KVCacheBlockLease>> host_restore_leases_;
+  // Compose Host restore and prefix producer leases at input preparation.
+  // Transfer callbacks may retain their own independent references.
+  std::vector<std::shared_ptr<KVCacheBlockLease>> pending_cache_leases_;
   // Also held by prepared inputs; cancellation or Batch retirement cannot
   // invalidate storage while a local input is still executing.
   std::shared_ptr<KVCacheBlockLease> forward_cache_lease_;
+  std::shared_ptr<PrefixCacheProducer> prefix_producer_;
   BatchForwardType batch_forward_type_;
   uint64_t batch_id_ = UNINITIALIZED_BATCH_ID;
   bool requires_host_restore_ = false;

@@ -56,24 +56,31 @@ std::vector<Block> ConcurrentBlockManagerImpl::allocate_shared(
     const Slice<int32_t>& token_ids,
     const Slice<Block>& existed_shared_blocks,
     const MMData& mm_data,
-    const Slice<XXH3Key>& block_hashes) {
+    const Slice<XXH3Key>& block_hashes,
+    const std::shared_ptr<PrefixCacheProducer>& consumer) {
   std::lock_guard<std::recursive_mutex> lock(mutex_);
   std::vector<Block> blocks = inner_->allocate_shared(
-      token_ids, existed_shared_blocks, mm_data, block_hashes);
+      token_ids, existed_shared_blocks, mm_data, block_hashes, consumer);
   for (Block& block : blocks) {
     block.set_manager(this);
   }
   return blocks;
 }
 
-void ConcurrentBlockManagerImpl::cache(const Slice<int32_t>& token_ids,
-                                       std::vector<Block>& blocks,
-                                       size_t existed_shared_blocks_num,
-                                       const MMData& mm_data,
-                                       const Slice<XXH3Key>& block_hashes) {
+void ConcurrentBlockManagerImpl::cache(
+    const Slice<int32_t>& token_ids,
+    std::vector<Block>& blocks,
+    size_t existed_shared_blocks_num,
+    const MMData& mm_data,
+    const Slice<XXH3Key>& block_hashes,
+    const std::shared_ptr<PrefixCacheProducer>& producer) {
   std::lock_guard<std::recursive_mutex> lock(mutex_);
-  inner_->cache(
-      token_ids, blocks, existed_shared_blocks_num, mm_data, block_hashes);
+  inner_->cache(token_ids,
+                blocks,
+                existed_shared_blocks_num,
+                mm_data,
+                block_hashes,
+                producer);
 }
 
 void ConcurrentBlockManagerImpl::cache(const std::vector<Block>& blocks) {

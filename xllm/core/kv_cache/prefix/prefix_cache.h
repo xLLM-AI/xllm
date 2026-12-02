@@ -29,6 +29,7 @@ limitations under the License.
 #include "core/kv_cache/events/kv_cache_event_journal.h"
 #include "core/kv_cache/prefix/block_hasher.h"
 #include "core/kv_cache/prefix/prefix_cache_entry.h"
+#include "core/kv_cache/prefix/prefix_cache_producer.h"
 #include "util/hash_util.h"
 #include "util/slice.h"
 
@@ -62,6 +63,8 @@ class PrefixCache {
     event_scope_ = std::move(scope);
   }
 
+  // Pending entries require the same batch or a submitted producer in the
+  // consumer's ordered execution domain. An absent consumer sees completed KV.
   // Solid-prefix probe: walks the chain per block position, stops on the
   // first miss. Reach in tokens is `returned.size() * block_size_`.
   // When `block_hashes` covers all matchable blocks it is consumed as-is;
@@ -70,7 +73,8 @@ class PrefixCache {
       const Slice<int32_t>& token_ids,
       const Slice<Block>& existed_shared_blocks = {},
       const MMData& mm_data = MMData(),
-      const Slice<XXH3Key>& block_hashes = {});
+      const Slice<XXH3Key>& block_hashes = {},
+      const std::shared_ptr<PrefixCacheProducer>& consumer = {});
 
   // Insert blocks[existed_shared_blocks_num, n_blocks) into the cache and
   // stamp their chain hash. Assumes a solid prefix (no placeholders): the
@@ -79,16 +83,21 @@ class PrefixCache {
   // consumed as-is; otherwise the chain is computed on the fly. Returns the
   // token span of the walked range. LinearStatePrefixCache overrides this to
   // tolerate SWA slid-out placeholders.
-  virtual size_t insert(const Slice<int32_t>& token_ids,
-                        std::vector<Block>& blocks,
-                        size_t existed_shared_blocks_num = 0,
-                        const MMData& mm_data = MMData(),
-                        const Slice<XXH3Key>& block_hashes = {});
+  virtual size_t insert(
+      const Slice<int32_t>& token_ids,
+      std::vector<Block>& blocks,
+      size_t existed_shared_blocks_num = 0,
+      const MMData& mm_data = MMData(),
+      const Slice<XXH3Key>& block_hashes = {},
+      const std::shared_ptr<PrefixCacheProducer>& producer = {});
 
   // Insert already-hashed blocks (hash stamped by the caller).
-  size_t insert(Slice<Block> blocks);
+  size_t insert(Slice<Block> blocks,
+                const std::shared_ptr<PrefixCacheProducer>& producer = {});
 
-  bool contains(const XXH3Key& hash) const;
+  bool contains(
+      const XXH3Key& hash,
+      const std::shared_ptr<PrefixCacheProducer>& consumer = {}) const;
 
   // Physical ownership is independent of a handle's hash: transfer aliases
   // may have been copied before publication stamped the sequence's handles.
@@ -112,12 +121,14 @@ class PrefixCache {
       const Slice<int32_t>& token_ids,
       const Slice<Block>& existed_shared_blocks,
       const MMData& mm_data,
-      const Slice<XXH3Key>& block_hashes);
+      const Slice<XXH3Key>& block_hashes,
+      const std::shared_ptr<PrefixCacheProducer>& consumer);
 
   std::shared_ptr<KVCacheEventJournal> event_journal_;
   KVCacheEventScope event_scope_;
   struct Node {
     Block block;
+    std::shared_ptr<PrefixCacheProducer> producer;
     std::optional<XXH3Key> parent;
     std::optional<XXH3Key> dependency;
     bool chain_known = false;
@@ -188,7 +199,10 @@ class PrefixCache {
 
   std::unordered_set<int32_t> cached_block_ids_;
 
- private:
+  static bool can_evict(const Node& node) {
+    return !node.block.is_shared() &&
+           (!node.producer || node.producer->reclaimable());
+  }
   Node* evict_node(Node* node);
 };
 
