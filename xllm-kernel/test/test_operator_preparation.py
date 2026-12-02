@@ -62,7 +62,7 @@ for operation in (*GDN_OPERATIONS, *KDA_OPERATIONS):
     name = operation.contract.operation
     assert catalog[name] is operation
     assert operation.prepared is None
-    if name in ("causal_conv1d", "causal_conv1d_prefill", "causal_conv1d_qkv_prefill", "chunk_gated_delta_rule"):
+    if name in ("causal_conv1d", "causal_conv1d_prefill", "causal_conv1d_qkv_prefill", "chunk_gated_delta_rule", "chunk_kda_fwd", "recurrent_kda"):
         continue
     if name in ("fused_gdn_gating", "causal_conv1d_decode"):
         assert operation.implementations == ("npu.tilelang." + name,)
@@ -89,6 +89,8 @@ for name, mutates, aliases in (
     ("causal_conv1d_prefill", ("conv_state",), False),
     ("causal_conv1d_qkv_prefill", ("conv_state",), False),
     ("chunk_gated_delta_rule", (), False),
+    ("chunk_kda_fwd", (), False),
+    ("recurrent_kda", ("initial_state",), True),
     ("mega_gdn_prefill", ("conv_state", "ssm_cache"), False),
     ("mega_gdn_decode", ("conv_state", "ssm_state"), False),
     ("mega_gdn_mtp_decode", ("conv_state", "ssm_state"), False),

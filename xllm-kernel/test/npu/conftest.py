@@ -56,6 +56,8 @@ def _prepare_kernels() -> None:
             "causal_conv1d_qkv_prefill",
             "chunk_gated_delta_rule",
             "causal_conv1d_update_v2",
+            "chunk_kda_fwd",
+            "recurrent_kda",
             "matmul_ein_sum",
             "matmul_ein_sum_out",
             "compressor",

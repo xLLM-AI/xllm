@@ -131,6 +131,8 @@ def initialize_runtime() -> None:
                 "causal_conv1d_qkv_prefill",
                 "chunk_gated_delta_rule",
                 "causal_conv1d_update_v2",
+                "chunk_kda_fwd",
+                "recurrent_kda",
                 "partial_rotary_embedding",
                 "inplace_partial_rotary_mul",
                 "apply_rotary_embedding",

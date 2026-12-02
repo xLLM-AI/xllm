@@ -160,6 +160,36 @@ foreach(component IN LISTS native_components)
         list(APPEND native_api "${ASCEND_AUTOGEN_PATH}/aclnn_xllm_kernel_${component}.cpp")
     endif()
 endforeach()
+set(kda_components chunk_kda_fwd recurrent_kda chunk_kda_fwd_prepare chunk_kda_fwd_finalize kda_gate_cumsum chunk_fwd_h)
+foreach(component IN LISTS kda_components)
+    list(APPEND op_definitions "${CMAKE_CURRENT_SOURCE_DIR}/${component}/op_host/${component}_def.cpp")
+endforeach()
+set(kda_tiling
+    "${CMAKE_CURRENT_SOURCE_DIR}/chunk_kda_fwd/op_host/chunk_kda_fwd_tiling.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/recurrent_kda/op_host/recurrent_kda_infershape.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/recurrent_kda/op_host/recurrent_kda_tiling.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/chunk_kda_fwd_prepare/op_host/chunk_kda_fwd_prepare_infershape.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/chunk_kda_fwd_prepare/op_host/chunk_kda_fwd_prepare_tiling.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/chunk_kda_fwd_finalize/op_host/chunk_kda_fwd_finalize_infershape.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/chunk_kda_fwd_finalize/op_host/chunk_kda_fwd_finalize_tiling.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/kda_gate_cumsum/op_host/kda_gate_cumsum_tiling.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/chunk_fwd_h/op_host/chunk_fwd_h_tiling.cpp"
+)
+set(kda_api
+    "${CMAKE_CURRENT_SOURCE_DIR}/chunk_kda_fwd/op_host/op_api/aclnn_chunk_kda_fwd.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/chunk_kda_fwd/op_host/op_api/chunk_kda_fwd.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/chunk_kda_fwd/op_host/op_api/chunk_kda_fwd_v2.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/recurrent_kda/op_host/op_api/aclnn_recurrent_kda.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/recurrent_kda/op_host/op_api/recurrent_kda.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/chunk_kda_fwd_prepare/op_host/op_api/aclnn_chunk_kda_fwd_prepare.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/chunk_kda_fwd_prepare/op_host/op_api/chunk_kda_fwd_prepare.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/chunk_kda_fwd_finalize/op_host/op_api/aclnn_chunk_kda_fwd_finalize.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/chunk_kda_fwd_finalize/op_host/op_api/chunk_kda_fwd_finalize.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/kda_gate_cumsum/op_host/op_api/aclnn_kda_gate_cumsum.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/kda_gate_cumsum/op_host/op_api/kda_gate_cumsum.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/chunk_fwd_h/op_host/op_api/aclnn_chunk_fwd_h.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/chunk_fwd_h/op_host/op_api/chunk_fwd_h.cpp"
+)
 npu_op_code_gen(
     SRC ${op_definitions}
     PACKAGE ${vendor}
@@ -169,6 +199,7 @@ foreach(component IN LISTS sparse_attention_components)
     list(APPEND sparse_attention_api "${ASCEND_AUTOGEN_PATH}/aclnn_xllm_kernel_${component}.cpp")
 endforeach()
 npu_op_library(cust_opapi ACLNN
+    ${kda_api}
     "${gamma_host}/op_api/aclnn_gamma_add_rms_norm.cpp"
     "${gamma_host}/op_api/gamma_add_rms_norm.cpp"
     "${ASCEND_AUTOGEN_PATH}/aclnn_xllm_kernel_layer_norm_fwd.cpp"
@@ -204,6 +235,7 @@ npu_op_library(cust_opapi ACLNN
     ${a2_aclnn_sources}
 )
 target_include_directories(cust_opapi PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/../.."
     "${ASCEND_CANN_PACKAGE_PATH}/include/aclnn"
     "${ASCEND_CANN_PACKAGE_PATH}/pkg_inc/aicpu"
     "${ASCEND_AUTOGEN_PATH}"
@@ -221,6 +253,7 @@ npu_op_library(cust_op_proto GRAPH
     "${sas_metadata}/op_graph/sparse_attn_sharedkv_metadata_proto.cpp"
 )
 npu_op_library(cust_optiling TILING
+    ${kda_tiling}
     ${op_definitions}
     "${gamma_host}/gamma_add_rms_norm_infershape.cpp"
     "${gamma_host}/gamma_add_rms_norm_tiling.cpp"
@@ -280,6 +313,7 @@ foreach(target cust_optiling cust_op_proto)
 endforeach()
 target_include_directories(cust_optiling PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../.."
     "${qli}/op_host"
     "${ASCEND_CANN_PACKAGE_PATH}/pkg_inc"
     "${ASCEND_CANN_PACKAGE_PATH}/include/op_common/op_host"
@@ -471,6 +505,43 @@ if("dispatch_gmm_combine_decode" IN_LIST native_components)
     npu_op_kernel_options(ascendc_kernels XllmKernelDispatchGmmCombineDecodeOp
         OPTIONS --cce-auto-sync=off -Wno-deprecated-declarations -Werror -DASCENDC_DUMP=0
         "-I${mc2_catlass}")
+endif()
+npu_op_kernel_sources(ascendc_kernels OP_TYPE XllmKernelChunkKdaFwd
+    KERNEL_DIR chunk_kda_fwd/op_kernel KERNEL_FILE xllm_kernel_chunk_kda_fwd.cpp)
+npu_op_kernel_options(ascendc_kernels XllmKernelChunkKdaFwd
+    OPTIONS --cce-auto-sync=off -Wno-deprecated-declarations -Wno-error
+    "-I${CMAKE_CURRENT_SOURCE_DIR}/../.." "-I${mc2_catlass}")
+npu_op_kernel_sources(ascendc_kernels OP_TYPE XllmKernelRecurrentKda
+    KERNEL_DIR recurrent_kda/op_kernel KERNEL_FILE xllm_kernel_recurrent_kda.cpp)
+npu_op_kernel_options(ascendc_kernels XllmKernelRecurrentKda
+    OPTIONS --cce-auto-sync=off -Wno-deprecated-declarations -Wno-error
+    "-I${CMAKE_CURRENT_SOURCE_DIR}/../.." "-I${mc2_catlass}")
+npu_op_kernel_sources(ascendc_kernels OP_TYPE XllmKernelChunkKdaFwdPrepare
+    KERNEL_DIR chunk_kda_fwd_prepare/op_kernel KERNEL_FILE xllm_kernel_chunk_kda_fwd_prepare.cpp)
+npu_op_kernel_options(ascendc_kernels XllmKernelChunkKdaFwdPrepare
+    OPTIONS --cce-auto-sync=off -Wno-deprecated-declarations -Wno-error
+    "-I${CMAKE_CURRENT_SOURCE_DIR}/../.." "-I${mc2_catlass}")
+npu_op_kernel_sources(ascendc_kernels OP_TYPE XllmKernelChunkKdaFwdFinalize
+    KERNEL_DIR chunk_kda_fwd_finalize/op_kernel KERNEL_FILE xllm_kernel_chunk_kda_fwd_finalize.cpp)
+npu_op_kernel_options(ascendc_kernels XllmKernelChunkKdaFwdFinalize
+    OPTIONS --cce-auto-sync=off -Wno-deprecated-declarations -Wno-error
+    "-I${CMAKE_CURRENT_SOURCE_DIR}/../.." "-I${mc2_catlass}")
+npu_op_kernel_sources(ascendc_kernels OP_TYPE XllmKernelKdaGateCumsum
+    KERNEL_DIR kda_gate_cumsum/op_kernel KERNEL_FILE xllm_kernel_kda_gate_cumsum.cpp)
+npu_op_kernel_options(ascendc_kernels XllmKernelKdaGateCumsum
+    OPTIONS --cce-auto-sync=off -Wno-deprecated-declarations -Wno-error
+    "-I${CMAKE_CURRENT_SOURCE_DIR}/../.." "-I${mc2_catlass}")
+npu_op_kernel_sources(ascendc_kernels OP_TYPE XllmKernelChunkFwdH
+    KERNEL_DIR chunk_fwd_h/op_kernel KERNEL_FILE xllm_kernel_chunk_fwd_h.cpp)
+npu_op_kernel_options(ascendc_kernels XllmKernelChunkFwdH
+    OPTIONS --cce-auto-sync=off -Wno-deprecated-declarations -Wno-error
+    "-I${CMAKE_CURRENT_SOURCE_DIR}/../.." "-I${mc2_catlass}")
+if("ascend950" IN_LIST ASCEND_COMPUTE_UNIT)
+    foreach(op_type XllmKernelChunkKdaFwd XllmKernelChunkKdaFwdFinalize)
+        npu_op_kernel_options(ascendc_kernels ${op_type} OPTIONS -DENABLE_CV_COMM_VIA_SSBUF=true)
+    endforeach()
+    npu_op_kernel_options(ascendc_kernels XllmKernelRecurrentKda
+        OPTIONS -mllvm -cce-aicore-dcci-before-kernel-end=false)
 endif()
 npu_op_kernel_library(ascendc_kernels SRC_BASE "${CMAKE_CURRENT_SOURCE_DIR}" TILING_LIBRARY cust_optiling)
 

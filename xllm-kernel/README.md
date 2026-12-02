@@ -57,6 +57,34 @@ python -m pip install --force-reinstall --no-deps ./dist/xllm_npu*.whl
 python setup.py install
 ```
 
+## KDA attention
+
+`xllm_kernel.ops.attention.kda` exposes `chunk_kda_fwd` for chunk-64 BSND
+prefill and `recurrent_kda` for packed TND decode and speculative verification.
+Both return `(output, final_state)`. Initialize these operations before model
+execution or ACLGraph capture:
+
+```python
+from xllm_kernel import initialize
+from xllm_kernel.ops.attention.kda import chunk_kda_fwd, recurrent_kda
+
+initialize(device="npu", operations=("chunk_kda_fwd", "recurrent_kda"))
+```
+
+The package owns the AscendC sources, ACLNN APIs, Torch bindings and OPP binaries;
+`flash-linear-attention-npu` is no longer required by these paths. Prefill accepts
+host cumulative lengths to keep device-to-host reads outside graph capture.
+Recurrent execution consumes device cumulative lengths, state slots and accepted
+token counts, which can change between replays. The caller owns state allocation
+and checkpoint scheduling. See the public function docstrings for shapes,
+precision and mutation semantics.
+
+Run the numerical and graph regressions on an idle NPU:
+
+```bash
+python -m pytest -q xllm-kernel/test/npu/test_kda_attention_npu.py
+```
+
 ## Acknowledgment
 
 - [TokenSpeed](https://github.com/lightseekorg/tokenspeed) - xLLM Kernel draws inspiration from TokenSpeed's kernel architecture design.
