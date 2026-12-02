@@ -517,11 +517,7 @@ std::vector<RawForwardOutput> VLMEngine::collect_step_outputs(
   // cause the output on other workers is the same as that on driver.
   // Under data parallelism (DP), we need to get dp_size outputs.
   // The `stride` means the workers num we can skip.
-  const uint32_t stride =
-      eplb_controller_ != nullptr &&
-              eplb_controller_->requires_all_worker_results()
-          ? 1
-          : dp_local_size_;
+  const uint32_t stride = eplb_controller_ ? 1 : dp_local_size_;
   auto last_step_results = collect_worker_step_results(
       worker_clients_, stride, &WorkerClient::get_last_vlm_step_result_async);
 
