@@ -290,7 +290,7 @@ class LLMRequestFactoryTest : public ::testing::Test {
   std::unique_ptr<FakeChatTemplate> chat_template_;
   ModelArgs model_args_;
   Options options_;
-  RateLimiter rate_limiter_;
+  RateLimiter rate_limiter_{/*max_concurrent_requests=*/0};
   bool previous_json_object_output_ = true;
 };
 

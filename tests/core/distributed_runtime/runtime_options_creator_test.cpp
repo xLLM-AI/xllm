@@ -117,6 +117,20 @@ TEST_P(RuntimeOptionsCreatorTest, UsesResolvedConfigAtConstruction) {
   EXPECT_EQ(actual.mm_encoder_graph_capture_shapes(), 12);
 }
 
+TEST_P(RuntimeOptionsCreatorTest, ConcurrencyLimitUsesInstanceOptions) {
+  for (const int32_t limit : {0, 3, 200}) {
+    SCOPED_TRACE(limit);
+    options_.max_concurrent_requests(limit);
+    ServiceConfig::get_instance().max_concurrent_requests(1);
+
+    const runtime::Options actual = create_runtime_options(options_, {});
+    options_.max_concurrent_requests(2);
+    ServiceConfig::get_instance().max_concurrent_requests(2);
+
+    EXPECT_EQ(actual.max_concurrent_requests(), limit);
+  }
+}
+
 TEST_P(RuntimeOptionsCreatorTest, DpFairTokenBudgetUsesInstanceOptions) {
   for (const bool enabled : {false, true}) {
     SCOPED_TRACE(enabled);

@@ -30,7 +30,6 @@ limitations under the License.
 #include "core/common/prefill_policy.h"
 #include "core/common/types.h"
 #include "core/framework/config/kv_cache_config.h"
-#include "core/framework/config/service_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/model/model_type.h"
 #include "core/kv_cache/block/block_utils.h"
@@ -1015,8 +1014,7 @@ KVCacheCapacity KVCacheEstimator::estimate(
   estimate_options.world_size = context.world_size;
   estimate_options.max_seqs_per_batch =
       static_cast<int64_t>(options.max_seqs_per_batch());
-  estimate_options.max_concurrent_requests = static_cast<int64_t>(
-      ::xllm::ServiceConfig::get_instance().max_concurrent_requests());
+  estimate_options.max_concurrent_requests = options.max_concurrent_requests();
   estimate_options.max_tokens_per_batch =
       static_cast<int64_t>(options.max_tokens_per_batch());
   estimate_options.max_tokens_per_chunk_for_prefill =

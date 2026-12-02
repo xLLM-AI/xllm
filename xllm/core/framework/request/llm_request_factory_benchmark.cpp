@@ -157,7 +157,7 @@ class FactoryFixture final {
   FakeChatTemplate chat_template_;
   ModelArgs model_args_;
   Options options_;
-  RateLimiter rate_limiter_;
+  RateLimiter rate_limiter_{/*max_concurrent_requests=*/0};
   std::unique_ptr<LLMRequestFactory> factory_;
 };
 

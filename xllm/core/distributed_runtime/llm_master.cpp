@@ -209,8 +209,7 @@ LLMMaster::LLMMaster(const Options& options)
           KVCacheConfig::get_instance().enable_in_batch_prefix_cache())
       .max_tokens_per_batch(options_.max_tokens_per_batch())
       .max_seqs_per_batch(options_.max_seqs_per_batch())
-      .max_concurrent_requests(
-          ServiceConfig::get_instance().max_concurrent_requests())
+      .max_concurrent_requests(options_.max_concurrent_requests())
       .num_response_handling_threads(
           ServiceConfig::get_instance().num_response_handling_threads())
       .request_queue_size(options_.request_queue_size())
