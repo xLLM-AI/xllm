@@ -37,7 +37,7 @@ _CONFIG = {
     "num_hidden_layers": 2,
     "vocab_size": 16,
     "max_position_embeddings": 32,
-    "sliding_window": 7,
+    "sliding_window": 8,
     "device": "cpu",
     "dtype": "float32",
 }
@@ -165,11 +165,6 @@ def test_loader_rejects_bad_checkpoint_before_modifying_parameters(failure: str)
         model.load_weights(shards, 0, 2 if failure == "topology" else 1)
     for parameter in model.parameters():
         assert torch.all(parameter == 42)
-
-
-@pytest.mark.parametrize(("window", "expected"), [(None, 0), (0, 0), (-1, 0), (7, 8)])
-def test_normalizes_checkpoint_sliding_window(window: int | None, expected: int) -> None:
-    assert Phi3Config.from_dict({**_CONFIG, "sliding_window": window}).sliding_window == expected
 
 
 @pytest.mark.parametrize("field", ["rms_norm_eps", "rope_theta"])

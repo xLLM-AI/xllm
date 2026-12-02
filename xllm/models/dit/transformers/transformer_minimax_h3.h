@@ -37,9 +37,9 @@ limitations under the License.
 #include "core/layers/common/linear.h"
 #include "models/dit/utils/dit_parallel_mixin.h"
 #if defined(USE_NPU)
+#include "core/kernels/npu/npu_ops_api.h"
 #include "core/kernels/npu/xllm_ops/xllm_ops_api.h"
 #include "models/dit/utils/dit_block_weight_manager.h"
-#include "torch_npu/csrc/aten/CustomFunctions.h"
 #endif
 #include "models/dit/utils/timestep_embedding.h"
 #include "models/dit/utils/util.h"
@@ -385,43 +385,13 @@ class H3AttentionImpl final : public torch::nn::Module,
           sequence_ends.emplace_back((batch + 1) * sequence_length);
         }
       }
-      const auto results =
-          at_npu::native::custom_ops::npu_fused_infer_attention_score(
+      out =
+          kernel::npu::npu_packed_bidirectional_attention(
               q.reshape({-1, attention_heads, dim_head_}),
               k.reshape({-1, attention_heads, dim_head_}),
               v.reshape({-1, attention_heads, dim_head_}),
-              /*pse_shift=*/std::nullopt,
-              /*atten_mask=*/std::nullopt,
-              /*actual_seq_lengths=*/c10::SymIntArrayRef(sequence_ends),
-              /*actual_seq_lengths_kv=*/c10::SymIntArrayRef(sequence_ends),
-              /*dequant_scale1=*/std::nullopt,
-              /*quant_scale1=*/std::nullopt,
-              /*dequant_scale2=*/std::nullopt,
-              /*quant_scale2=*/std::nullopt,
-              /*quant_offset2=*/std::nullopt,
-              /*antiquant_scale=*/std::nullopt,
-              /*antiquant_offset=*/std::nullopt,
-              /*key_antiquant_scale=*/std::nullopt,
-              /*key_antiquant_offset=*/std::nullopt,
-              /*value_antiquant_scale=*/std::nullopt,
-              /*value_antiquant_offset=*/std::nullopt,
-              /*block_table=*/std::nullopt,
-              /*query_padding_size=*/std::nullopt,
-              /*kv_padding_size=*/std::nullopt,
-              /*key_shared_prefix=*/std::nullopt,
-              /*value_shared_prefix=*/std::nullopt,
-              /*actual_shared_prefix_len=*/std::nullopt,
-              /*query_rope=*/std::nullopt,
-              /*key_rope=*/std::nullopt,
-              /*key_rope_antiquant_scale=*/std::nullopt,
-              /*num_heads=*/attention_heads,
-              /*scale=*/std::pow(dim_head_, -0.5),
-              /*pre_tokens=*/2147483647,
-              /*next_tokens=*/2147483647,
-              /*input_layout=*/"TND",
-              /*num_key_value_heads=*/attention_heads);
-      out = std::get<0>(results).view(
-          {batch_size, sequence_length, attention_heads, dim_head_});
+              c10::SymIntArrayRef(sequence_ends))
+              .view({batch_size, sequence_length, attention_heads, dim_head_});
     }
 #else
     // SDPA has no packed-segment metadata; exclude SP padding explicitly.

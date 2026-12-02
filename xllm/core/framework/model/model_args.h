@@ -120,14 +120,12 @@ class MlaArgs final {
   PROPERTY(int32_t, kv_lora_rank) = 0;
 };
 
-// Attention implementation selection shared by model attention variants.
-// Runtime execution options remain outside ModelArgs; this flag only records
-// the checkpoint-defined MLA attention type.
 class AttentionArgs final {
  public:
   REFLECT_PROPERTIES(AttentionArgs);
 
   PROPERTY(bool, enable_mla) = false;
+  PROPERTY(bool, causal) = true;
 };
 
 // Linear and recurrent attention geometry and checkpoint-defined state dtype.
@@ -221,7 +219,6 @@ class SlidingWindowArgs final {
   REFLECT_PROPERTIES(SlidingWindowArgs);
 
   PROPERTY(int32_t, sliding_window) = 0;
-  PROPERTY(bool, sliding_window_non_causal) = false;
   PROPERTY(int32_t, max_window_layers) = 0;
 };
 
@@ -1059,7 +1056,6 @@ struct ModelArgs {
   PROPERTY(SlidingWindowArgs, sliding_window_args);
 
   FORWARD_PROPERTY(int32_t, sliding_window, sliding_window_args);
-  FORWARD_PROPERTY(bool, sliding_window_non_causal, sliding_window_args);
   FORWARD_PROPERTY(int32_t, max_window_layers, sliding_window_args);
 
   FORWARD_PROPERTY(int32_t, max_concurrent_prefills_per_dp, speculative_args);

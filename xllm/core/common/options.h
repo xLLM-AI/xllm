@@ -39,6 +39,8 @@ class Options {
   std::string to_string() const;
 
   void validate(std::string_view model_type) const;
+  static void validate(std::string_view model_type,
+                       std::string_view model_impl);
 
   void resolve_prefill_options();
 

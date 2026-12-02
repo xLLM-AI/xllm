@@ -117,16 +117,7 @@ TORCH_MODULE(Qwen3_5ForCausalLM);
   LOAD_ARG_TEXT_OR_ROOT(rms_norm_eps, "rms_norm_eps", 1e-6);                   \
   LOAD_QWEN3_5_ROPE_ARG(rope_theta, 10000000.0f);                              \
   LOAD_ARG_TEXT_OR_ROOT(router_aux_loss_coef, "router_aux_loss_coef", 0.001f); \
-  SET_ARG(sliding_window,                                                      \
-          json.value_or<bool>(                                                 \
-              std::vector<std::string>{"use_sliding_window",                   \
-                                       "text_config.use_sliding_window"},      \
-              /*default_value=*/false)                                         \
-              ? json.value_or<int32_t>(                                        \
-                    std::vector<std::string>{"sliding_window",                 \
-                                             "text_config.sliding_window"},    \
-                    /*default_value=*/4096)                                    \
-              : 0);                                                            \
+  LOAD_SLIDING_WINDOW(/*enabled_default_window=*/4096);                        \
   LOAD_ARG_TEXT_OR_ROOT(tie_word_embeddings, "tie_word_embeddings", false);    \
   LOAD_ARG_TEXT_OR_ROOT(vocab_size, "vocab_size", 151936);                     \
   LOAD_ARG_TEXT_OR_ROOT(                                                       \

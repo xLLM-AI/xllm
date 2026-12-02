@@ -66,17 +66,6 @@ from xllm.python.attention.kda_linear_attention import (
     KdaLinearAttentionMixin,
 )
 
-# Ascend FIA sparse_mode values (see CANN aclnnFusedInferAttentionScore docs).
-# 0: no compressed mask; used for single-query decode where no causal mask is
-#    needed.
-# 3: rightDownCausal; the causal mask is right-aligned to the KV tail, for the
-#    prefix-cache / chunked-prefill case where q_len < kv_len so the new queries
-#    attend the full cached prefix plus their own tokens (mode 2, leftUpCausal,
-#    only aligns when q_len == kv_len and would misalign on a cache hit).
-_SPARSE_MODE_NONE = 0
-SPARSE_MODE_RIGHT_DOWN_CAUSAL = 3
-_FIA_UNBOUNDED_CONTEXT = (1 << 31) - 1
-
 # Scalar row gathers avoid launch overhead for small maps. Larger maps retain
 # the parallel Torch indexing path. Count both outputs across all Full layers,
 # including the captured table's padded capacity rather than its live width.
@@ -989,7 +978,6 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             actual_seq_lengths_kv=workspace_actual_seq_kv,
             num_key_value_heads=self.num_kv_heads,
             num_heads=self.num_heads,
-            sparse_mode=_SPARSE_MODE_NONE,
             scale=self.scale,
             softmax_lse_flag=False,
         )
@@ -1174,19 +1162,14 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             )
 
         if cp_context is None:
-            # NoPE (qk_rope_head_dim==0): skip rope cache write + pass None to SFA.
-            # The rope/value slot may be empty (a 0-dim tensor) or absent (None) in
-            # NoPE models — it is never read, so do not require it.
-            rope_dim = layer.qk_rope_head_dim
-            if rope_dim and rope_dim > 0:
-                # RoPE MLA (DeepSeek-V3/V4, GLM-5.2): latent + rotary.
+            if has_rope_dim(q_pe):
                 if rope_cache is None:
-                    raise RuntimeError(f"MLA rope cache is missing for layer {layer_id} (qk_rope_head_dim={rope_dim})")
+                    raise RuntimeError(f"MLA rope cache is missing for layer {layer_id}")
                 if not cache_is_preprocessed:
                     if k_latent_3d is None or k_pe_3d is None:
                         raise RuntimeError("MLA cache inputs are required")
                     if c8_enabled:
-                        self._write_mla_packed_c8_cache(
+                        kernels.write_mla_c8_kv_cache(
                             metadata.slot_mapping,
                             k_latent_3d,
                             k_pe_3d,
@@ -1219,14 +1202,17 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
                         layer_id,
                     )
                 if c8_enabled:
-                    return self._mla_sparse_c8(
+                    output: torch.Tensor = kernels.kv_quant_sparse_flash_attention(
                         q_latent,
                         q_pe,
                         nope_cache,
                         topk,
                         self._block_table_i32,
+                        self._mla_actual_seq_q,
+                        self._mla_actual_seq_kv,
                         layer.scale,
                     )
+                    return output
                 return self._mla_sparse(
                     q_latent,
                     q_pe,
@@ -1303,53 +1289,6 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         local_output = q_latent.new_zeros(q_latent.shape)
         local_output.index_copy_(0, query_index, output)
         return local_output
-
-    # SFA C8 packed-row tile size. Must stay in sync with the C++
-    # `MlaPackedC8Layout` struct in kv_cache_shape.h.
-    _MLA_PACKED_C8_TILE_SIZE = 128
-
-    def _write_mla_packed_c8_cache(
-        self,
-        slot_mapping: torch.Tensor,
-        k_latent_3d: torch.Tensor,
-        k_pe_3d: torch.Tensor,
-        packed_cache: torch.Tensor,
-    ) -> None:
-        """Write [int8 NoPE | bf16 RoPE | fp32 scales] cache rows."""
-        # The kernel decodes these bytes as bf16; fp16 has the same width but a different representation.
-        if k_pe_3d.dtype != torch.bfloat16:
-            raise RuntimeError(
-                f"SFA C8 packed rope path expects bf16 rope, got dtype={k_pe_3d.dtype} ({k_pe_3d.element_size()} B)."
-            )
-        num_tokens = k_latent_3d.size(0)
-        kv_lora = k_latent_3d.size(-1)
-        rope_dim = k_pe_3d.size(-1)
-        cache_head_dim = packed_cache.size(-1)
-        expected = kv_lora + 2 * rope_dim + 4 * (kv_lora // self._MLA_PACKED_C8_TILE_SIZE)
-        if cache_head_dim != expected:
-            raise RuntimeError(
-                f"SFA C8 packed cache trailing dim mismatch: cache has "
-                f"{cache_head_dim} bytes/row, expected {expected} "
-                f"(kv_lora={kv_lora}, rope_dim={rope_dim}, "
-                f"tile={self._MLA_PACKED_C8_TILE_SIZE}). Python and C++ "
-                f"MlaPackedC8Layout must stay in lockstep."
-            )
-        nope_view = k_latent_3d.contiguous().view(-1, 1, kv_lora)
-        k_nope_i8, k_scale_fp32 = kernels.dynamic_block_quant(
-            nope_view,
-            dst_type=torch.int8,
-            row_block_size=1,
-            col_block_size=self._MLA_PACKED_C8_TILE_SIZE,
-        )
-        # Preserve RoPE and scale bytes in the packed int8 row.
-        k_nope_i8 = k_nope_i8.reshape(num_tokens, kv_lora)
-        k_rope_i8 = k_pe_3d.reshape(num_tokens, rope_dim).view(torch.int8)
-        k_scale_i8 = k_scale_fp32.reshape(num_tokens, -1).view(torch.int8)
-        packed = torch.cat([k_nope_i8, k_rope_i8, k_scale_i8], dim=-1)
-        packed_flat = packed_cache.view(-1, packed_cache.size(-1))
-        # Padding writes belong to the allocator-reserved block 0.
-        indices = slot_mapping.clamp_min(PADDING_BLOCK_ID).reshape(-1, 1).to(torch.int32)
-        kernels.scatter_nd_update(packed_flat, indices, packed)
 
     def mla_preprocess_context(
         self,
@@ -1450,14 +1389,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         block_table: torch.Tensor,
         cp_context: CpContext,
     ) -> torch.Tensor:
-        """Return the cached block-table rows for this CP segment layout."""
-        # Keep this helper usable by lightweight test doubles that bypass
-        # ``__init__`` while retaining the normal per-forward cache on the
-        # production backend.
-        cache = getattr(self, "_mla_cp_block_tables", None)
-        if cache is None:
-            cache = {}
-            self._mla_cp_block_tables = cache
+        cache = self._mla_cp_block_tables
         cache_key = (id(cp_context), id(block_table))
         segmented = cache.get(cache_key)
         if segmented is None:
@@ -1716,7 +1648,6 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             actual_seq_q = self._mla_actual_seq_q
         if actual_seq_kv is None:
             actual_seq_kv = self._mla_actual_seq_kv
-        out = torch.empty_like(q_latent)
         return kernels.sparse_flash_attention_out(
             q_latent,
             nope_cache,
@@ -1731,40 +1662,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             1,
             "TND",
             "PA_BSND",
-            3,
-            out,
-        )  # [T, H, kv_lora]
-
-    def _mla_sparse_c8(
-        self,
-        q_latent: torch.Tensor,
-        q_pe: torch.Tensor,
-        packed_cache: torch.Tensor,
-        topk: torch.Tensor,
-        block_table: torch.Tensor,
-        scale: float,
-    ) -> torch.Tensor:
-        """Sparse MLA with embedded per-tile scales and the caller's softmax scale."""
-        query = torch.cat([q_latent, q_pe], dim=-1)
-        return kernels.kv_quant_sparse_flash_attention(
-            query=query,
-            key=packed_cache,
-            value=packed_cache,
-            sparse_indices=topk,
-            block_table=block_table,
-            actual_seq_lengths_query=self._mla_actual_seq_q,
-            actual_seq_lengths_kv=self._mla_actual_seq_kv,
-            scale_value=scale,
-            sparse_block_size=1,
-            layout_query="TND",
-            layout_kv="PA_BSND",
-            sparse_mode=3,
-            attention_mode=2,
-            quant_scale_repo_mode=1,
-            tile_size=self._MLA_PACKED_C8_TILE_SIZE,
-            key_quant_mode=2,
-            value_quant_mode=2,
-            rope_head_dim=q_pe.shape[-1],
+            torch.empty_like(q_latent),
         )  # [T, H, kv_lora]
 
     def _mla_block_fia_v2(
@@ -1812,7 +1710,6 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             num_key_value_heads=1,
             scale=layer.scale,
             input_layout="TND",
-            sparse_mode=_SPARSE_MODE_NONE,
             block_size=nope_cache.shape[1],
             softmax_lse_flag=False,
         )
@@ -1854,7 +1751,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             "num_key_value_heads": 1,
             "scale": self.scale,
             "input_layout": "TND",
-            "sparse_mode": (SPARSE_MODE_RIGHT_DOWN_CAUSAL if is_prefill else _SPARSE_MODE_NONE),
+            "causal": is_prefill,
             "block_size": block_size,
             "softmax_lse_flag": False,
         }
@@ -1909,7 +1806,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
                 query_positions = lengths - width + rows
                 mask = keys > query_positions if causal_block else keys >= lengths
                 if self.sliding_window > 0:
-                    mask = mask | (keys < query_positions - (self.sliding_window - 1))
+                    mask = mask | (keys <= query_positions - self.sliding_window)
             else:
                 mask = keys >= lengths
             mask = mask.expand(-1, 1, width, -1).contiguous()
@@ -1926,9 +1823,9 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             lengths = cast("torch.Tensor", prepared.device_kv_lengths)
             width = cast("list[int]", prepared.query_lengths)[0]
             page_size = self.page_size
-            left_context = self.sliding_window - 1
-            pages = min((left_context + width + 2 * (page_size - 1)) // page_size, source.shape[1])
-            first_page = (lengths - width - left_context).clamp_min(0) // page_size
+            window_tokens = self.sliding_window + width - 1
+            pages = min((window_tokens + 2 * (page_size - 1)) // page_size, source.shape[1])
+            first_page = (lengths - window_tokens).clamp_min(0) // page_size
             columns = first_page[:, None] + torch.arange(pages, device=source.device, dtype=first_page.dtype)
             valid = (columns * page_size < lengths[:, None]) & (columns < source.shape[1])
             indices = columns.clamp_max(source.shape[1] - 1).to(torch.int64)
@@ -1976,9 +1873,6 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
                 scale=self.scale,
                 input_layout="BNSD",
                 block_size=block_size,
-                sparse_mode=_SPARSE_MODE_NONE,
-                pre_tokens=_FIA_UNBOUNDED_CONTEXT,
-                next_tokens=_FIA_UNBOUNDED_CONTEXT,
                 softmax_lse_flag=False,
             )
 
@@ -2038,9 +1932,6 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             "scale": self.scale,
             "input_layout": "BNSD",
             "block_size": block_size,
-            "sparse_mode": _SPARSE_MODE_NONE,
-            "pre_tokens": _FIA_UNBOUNDED_CONTEXT,
-            "next_tokens": _FIA_UNBOUNDED_CONTEXT,
             "softmax_lse_flag": False,
             "workspace": state.workspace,
             "out": [captured_output, state.lse],
@@ -2120,9 +2011,6 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
                     scale=self.scale,
                     input_layout="BNSD",
                     block_size=block_size,
-                    sparse_mode=_SPARSE_MODE_NONE,
-                    pre_tokens=_FIA_UNBOUNDED_CONTEXT,
-                    next_tokens=_FIA_UNBOUNDED_CONTEXT,
                     softmax_lse_flag=False,
                 )
                 return output.transpose(1, 2).reshape(num_tokens, self.num_heads * self.head_dim)
@@ -2135,17 +2023,13 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             kv_lengths = None
 
         actual_seq = self._actual_seq_lens if self._actual_seq_lens is not None else [num_tokens]
-        if self.sliding_window > 0:
-            sparse_mode = 4
-            pre_tokens = self.sliding_window - 1
-        else:
-            sparse_mode = SPARSE_MODE_RIGHT_DOWN_CAUSAL if self.causal else _SPARSE_MODE_NONE
-            pre_tokens = _FIA_UNBOUNDED_CONTEXT
         output, _ = self._fused_attention(
             q_3d,
             k_3d,
             v_3d,
-            atten_mask=self._get_causal_mask() if sparse_mode != _SPARSE_MODE_NONE else None,
+            sliding_window=self.sliding_window,
+            causal=self.causal,
+            atten_mask=self._get_causal_mask() if self.sliding_window > 0 or self.causal else None,
             block_table=block_table,
             actual_seq_lengths=actual_seq,
             actual_seq_lengths_kv=actual_seq if kv_lengths is None else kv_lengths,
@@ -2154,9 +2038,6 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             input_layout="TND",
             num_key_value_heads=self.num_kv_heads,
             block_size=block_size,
-            sparse_mode=sparse_mode,
-            pre_tokens=pre_tokens,
-            next_tokens=0 if self.causal else _FIA_UNBOUNDED_CONTEXT,
             softmax_lse_flag=False,
         )
         return output.reshape(num_tokens, self.num_heads * self.head_dim)
@@ -2184,11 +2065,6 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         rank's real queries. Each owned (sequence, half) segment is a packed
         sub-sequence: its ``real_count`` queries attend the causal prefix
         ``[0, segment_start + real_count)`` selected by ``kv_gather_index``.
-        With ``sparse_mode=3`` (right-aligned causal) query row ``i`` of a
-        segment attends KV ``[0, segment_start + i]`` — its exact global causal
-        range. Segments are independent sub-sequences delimited by
-        ``q_cu_seqlens`` / ``kv_cu_seqlens``, so both owned chunks resolve in a
-        single call.
         """
         local_tokens = q_3d.shape[0]
 
@@ -2232,7 +2108,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             scale=self.scale,
             input_layout="TND",
             num_key_value_heads=self.num_kv_heads,
-            sparse_mode=3,
+            causal=True,
             softmax_lse_flag=False,
         )
         output = output.reshape(-1, self.num_heads * self.head_dim)
@@ -2305,9 +2181,6 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
                 scale=self.scale,
                 input_layout="BNSD",
                 block_size=block_size,
-                sparse_mode=_SPARSE_MODE_NONE,
-                pre_tokens=_FIA_UNBOUNDED_CONTEXT,
-                next_tokens=_FIA_UNBOUNDED_CONTEXT,
                 softmax_lse_flag=False,
             )
             return output.transpose(1, 2).reshape(num_tokens, self.num_heads * self.head_dim)
@@ -2321,7 +2194,6 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             "scale": self.scale,
             "input_layout": "TND",
             "num_key_value_heads": self.num_kv_heads,
-            "sparse_mode": _SPARSE_MODE_NONE,
             "block_size": block_size,
             "softmax_lse_flag": False,
         }

@@ -20,6 +20,7 @@ limitations under the License.
 #include <pybind11/stl.h>
 #include <torch/python.h>
 
+#include <algorithm>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -28,6 +29,7 @@ limitations under the License.
 #include "common/metrics.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/encoder_cache/encoder_cache.h"
+#include "core/framework/model/model_type.h"
 #include "core/framework/model/mtp_topk_state.h"
 #include "core/framework/multimodal/mm_batch_data.h"
 #include "core/framework/multimodal/mm_data.h"
@@ -205,27 +207,60 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
   ensure_xllm_runtime_module();
   py::module_ executor_module =
       py::module_::import("xllm.python.model_executor.executor");
-  // These values belong to the executor, not the checkpoint. In particular,
-  // the MTP draft has different speculative options from its target.
   py::dict executor_config = py_causal_lm_->config_dict().attr("copy")();
   executor_config["enable_disagg_pd"] = options_.enable_disagg_pd();
   executor_config["instance_role"] = options_.instance_role().to_string();
   executor_config["task_type"] = options_.task_type();
   executor_config["max_encoder_cache_size"] = options_.max_encoder_cache_size();
-  executor_config["num_speculative_tokens"] = options_.num_speculative_tokens();
   const auto& speculative_algorithm = options_.speculative_algorithm();
-  executor_config["speculative_algorithm"] = speculative_algorithm;
-  executor_config["engine_type"] = SpeculativeConfig::uses_ssm_engine(
-                                       options_.draft_model_path().value_or(""),
-                                       speculative_algorithm,
-                                       options_.num_speculative_tokens())
-                                       ? "SSM"
-                                       : "LLM";
+  const bool is_draft = options_.is_draft_engine();
+  const int32_t num_speculative_tokens = options_.num_speculative_tokens();
+  const int32_t num_decode_tokens_per_req =
+      SpeculativeConfig::num_decode_tokens_per_req(num_speculative_tokens,
+                                                   speculative_algorithm);
+  executor_config["num_decode_tokens_per_req"] = num_decode_tokens_per_req;
+
+  const auto& model_type = args_.model_type();
+  const bool is_mtp =
+      SpeculativeConfig::is_mtp_algorithm(speculative_algorithm);
+  const int32_t dp_size = executor_config["dp_size"].cast<int32_t>();
+  int32_t decode_batch_width = num_decode_tokens_per_req;
+  if (is_draft) {
+    if (is_mtp) {
+      decode_batch_width =
+          is_qwen3_5_mtp_model_type(model_type) ? num_decode_tokens_per_req : 2;
+    } else {
+      decode_batch_width = SpeculativeConfig::num_decode_tokens_per_req(
+          num_speculative_tokens, speculative_algorithm, is_draft);
+    }
+    if (SpeculativeConfig::is_dspark_algorithm(speculative_algorithm) &&
+        is_deepseek_v4_family(model_type)) {
+      executor_config["max_swa_kv_len"] =
+          args_.sliding_window() + decode_batch_width;
+    }
+  }
+  if (decode_batch_width != num_decode_tokens_per_req) {
+    executor_config["max_decode_tokens"] =
+        std::max<int64_t>(options_.max_seqs_per_batch(), /*b=*/1) *
+        decode_batch_width;
+  }
+  if (is_mtp && num_speculative_tokens > 0 && dp_size == 1 &&
+      py_causal_lm_->cp_size() == 1 && py_causal_lm_->kv_split_size() == 1 &&
+      options_.layerwise_split_size() == 1 &&
+      options_.task_type() == "generate" &&
+      (model_type == "qwen3_5" || model_type == "qwen3_5_text" ||
+       model_type == "qwen3_5_mtp") &&
+      args_.n_routed_experts() == 0) {
+    executor_config["kv_capacity_mode"] =
+        py::hasattr(py_causal_lm_->python_model(), /*name=*/"vision_model")
+            ? "host"
+        : is_draft ? "fixed_device"
+                   : "device";
+  }
   executor_config["enable_chunked_prefill"] = options_.enable_chunked_prefill();
   executor_config["enable_prefix_cache"] = options_.enable_prefix_cache();
   executor_config["enable_schedule_overlap"] =
       options_.enable_schedule_overlap();
-  executor_config["is_draft_engine"] = options_.is_draft_engine();
   executor_config["enable_graph_mode_decode_no_padding"] =
       options_.enable_graph_mode_decode_no_padding();
   // Offline vision graph capture remains unsupported. Keep this policy local
@@ -235,7 +270,7 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
       !options_.enable_offline_inference();
   executor_config["mm_encoder_graph_capture_shapes"] =
       options_.mm_encoder_graph_capture_shapes();
-  if (Platform::is_npu() && options_.is_draft_engine() &&
+  if (Platform::is_npu() && is_draft &&
       SpeculativeConfig::is_block_diffusion_algorithm(speculative_algorithm)) {
     executor_config["enable_graph"] = options_.enable_graph();
     if (options_.enable_graph()) {

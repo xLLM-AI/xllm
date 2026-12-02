@@ -182,10 +182,10 @@ sparse_flash_mla_swa_metadata(const torch::Tensor& cu_seqlens_q,
                               int64_t max_kv_len,
                               int64_t num_heads,
                               int64_t page_size,
-                              int64_t visible_window) {
+                              int64_t max_swa_kv_len) {
   const torch::DeviceGuard guard(kv_seq_lens.device());
   constexpr int64_t kIndexAlignment = 128;
-  const int64_t ori_topk = util::align_up(visible_window, kIndexAlignment);
+  const int64_t ori_topk = util::align_up(max_swa_kv_len, kIndexAlignment);
   auto kv_ends = kv_seq_lens.unsqueeze(/*dim=*/1);
   const auto no_query =
       cu_seqlens_q.slice(/*dim=*/0, /*start=*/1) <=
@@ -201,7 +201,7 @@ sparse_flash_mla_swa_metadata(const torch::Tensor& cu_seqlens_q,
       page_size;
   auto ori_topk_length =
       (kv_ends - first_live)
-          .clamp(/*min=*/0, visible_window)
+          .clamp(/*min=*/0, max_swa_kv_len)
           .masked_fill(no_query.unsqueeze(/*dim=*/1), /*value=*/0);
   auto offsets = torch::arange(ori_topk, kv_seq_lens.options());
   auto ori_sparse_indices = (kv_ends - ori_topk_length + offsets)

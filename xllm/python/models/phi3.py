@@ -84,9 +84,6 @@ class Phi3Config(Phi3CheckpointConfig):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(value) or value <= 0:
                 raise ValueError(f"{name} must be a finite positive number")
-        if isinstance(self.sliding_window, bool) or not isinstance(self.sliding_window, int):
-            raise ValueError("sliding_window must be an integer")
-        object.__setattr__(self, "sliding_window", max(self.sliding_window, 0))
 
     @classmethod
     def from_dict(cls, config: dict) -> Phi3Config:
@@ -116,12 +113,6 @@ class Phi3Config(Phi3CheckpointConfig):
                 if config.get(field.name) is not None and field.name not in kwargs
             }
         )
-        sliding_window = kwargs.get("sliding_window")
-        # The Phi-3 checkpoint counts history; the backend includes the query token.
-        if config.get("use_sliding_window") is False:
-            kwargs["sliding_window"] = 0
-        elif type(sliding_window) is int and sliding_window > 0:
-            kwargs["sliding_window"] = sliding_window + 1
         cfg = cls(**kwargs)
         world_size = config.get("world_size", cfg.tp_size * cfg.dp_size)
         if isinstance(world_size, bool) or not isinstance(world_size, int) or world_size != cfg.tp_size * cfg.dp_size:

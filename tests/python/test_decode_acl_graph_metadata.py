@@ -101,7 +101,7 @@ def test_linear_verify_bucketing_preserves_complete_requests(
     runner.max_batch = 32 * width
     runner._model_owns_linear_spec_verify = True
     runner._enable_decode_no_padding = no_padding
-    metadata = SimpleNamespace(decode_query_width=width, num_speculative_tokens=0, is_target_verify=True)
+    metadata = SimpleNamespace(decode_query_width=width, is_target_verify=True)
 
     bucket = runner._padded_batch_size(requests * width, metadata)
 
@@ -113,7 +113,7 @@ def test_no_padding_retains_mtp_width_and_capacity_validation(runner: DecodeAclG
     runner.max_batch = 160
     runner._model_owns_linear_spec_verify = True
     runner._enable_decode_no_padding = True
-    metadata = SimpleNamespace(decode_query_width=5, num_speculative_tokens=0, is_target_verify=True)
+    metadata = SimpleNamespace(decode_query_width=5, is_target_verify=True)
 
     with pytest.raises(ValueError, match="complete fixed-width requests"):
         runner._padded_batch_size(119, metadata)
@@ -129,9 +129,7 @@ def test_no_padding_keeps_dp_ranks_on_a_shared_token_shape(
     runner.max_batch = 160
     runner._model_owns_linear_spec_verify = True
     runner._enable_decode_no_padding = no_padding
-    metadata = SimpleNamespace(
-        decode_query_width=5, num_speculative_tokens=0, is_target_verify=True, dp_execution_token_counts=(115, 120)
-    )
+    metadata = SimpleNamespace(decode_query_width=5, is_target_verify=True, dp_execution_token_counts=(115, 120))
 
     assert runner._padded_batch_size(115, metadata) == expected
     assert runner._padded_batch_size(120, metadata) == expected
@@ -618,7 +616,7 @@ def test_linear_verify_bucketing_requires_a_fixed_producer_width(
     runner: DecodeAclGraphRunner, width: int | None
 ) -> None:
     runner._model_owns_linear_spec_verify = True
-    metadata = SimpleNamespace(decode_query_width=width, num_speculative_tokens=4, is_target_verify=True)
+    metadata = SimpleNamespace(decode_query_width=width, is_target_verify=True)
     with pytest.raises(ValueError, match="complete fixed-width requests"):
         runner._padded_batch_size(10, metadata)
 
@@ -713,8 +711,7 @@ def test_causal_preparation_failure_does_not_publish_graph(runner: DecodeAclGrap
 def test_one_runner_keeps_token_and_request_kv_layouts_and_output_lifetimes_separate(
     runner: DecodeAclGraphRunner, executor: ModelExecutor, width: int
 ) -> None:
-    runner.num_speculative_tokens = 3
-    runner._is_spec_draft = True
+    runner.num_decode_tokens_per_req = 4
     runner.attention_backend.prepare_metadata = lambda metadata, **_kwargs: SimpleNamespace(
         actual_seq_q=list(metadata.q_cu_seq_lens_host_values),
         actual_seq_kv=list(metadata.kv_seq_lens_host_values),

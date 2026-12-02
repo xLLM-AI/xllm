@@ -42,7 +42,7 @@ def _runner(
     max_batch: int = 8,
     max_model_len: int = 8,
     dp_size: int = 1,
-    num_speculative_tokens: int = 0,
+    num_decode_tokens_per_req: int = 1,
     enable_graph_mode_decode_no_padding: bool = False,
     enable_mega_moe_token_mask: bool = False,
     kv_capacity_mode: Literal["host", "device"] | None = None,
@@ -58,7 +58,7 @@ def _runner(
         max_batch=max_batch,
         max_model_len=max_model_len,
         dp_size=dp_size,
-        num_speculative_tokens=num_speculative_tokens,
+        num_decode_tokens_per_req=num_decode_tokens_per_req,
         enable_graph_mode_decode_no_padding=enable_graph_mode_decode_no_padding,
         enable_mega_moe_token_mask=enable_mega_moe_token_mask,
         kv_capacity_mode=kv_capacity_mode,
@@ -99,7 +99,6 @@ def _capacity_metadata(rows: int, kv_length: int = 1, query_width: int = 1, page
     )
     if query_width > 1:
         metadata.decode_query_width = query_width
-        metadata.num_speculative_tokens = query_width - 1
         metadata.is_target_verify = True
         metadata.q_seq_lens_host = torch.full((rows // query_width,), query_width, dtype=torch.int32)
         metadata.q_cu_seq_lens = torch.arange(0, rows + 1, query_width, dtype=torch.int32)
@@ -118,7 +117,7 @@ def _capacity_metadata(rows: int, kv_length: int = 1, query_width: int = 1, page
 
 
 def test_shared_gdn_verify_admission_uses_bound_model_capability() -> None:
-    runner = _runner(num_speculative_tokens=1)
+    runner = _runner(num_decode_tokens_per_req=2)
     builder = SimpleNamespace(supports_linear_spec_verify_graph=False)
 
     def bind(_caches: list[LayerCache]) -> None:
@@ -136,7 +135,7 @@ def test_shared_gdn_verify_admission_uses_bound_model_capability() -> None:
 
 
 def test_shared_kda_verify_still_requires_role_specific_graph_support() -> None:
-    runner = _runner(num_speculative_tokens=1)
+    runner = _runner(num_decode_tokens_per_req=2)
     runner.attention_backend.shared_kv_layout = object()
     runner.attention_backend.supports_linear_spec_verify_graph = False
 
@@ -224,7 +223,7 @@ def test_capacity_warmup_bounds_long_synthetic_lengths_without_mutating_source(
 def test_decode_startup_tracks_sparse_prefix_rows_and_expanded_verify_separately() -> None:
     runner = _runner(
         max_batch=160,
-        num_speculative_tokens=4,
+        num_decode_tokens_per_req=5,
         enable_graph_mode_decode_no_padding=True,
         kv_capacity_mode="device",
     )
@@ -935,11 +934,9 @@ def test_dspark_graph_validation_preserves_static_inputs(
     assert static.kv_seq_lens_host_values == old_host_lengths
 
 
-@pytest.mark.parametrize("candidate_count", [0, 2, 7])
-def test_non_causal_execute_uses_shared_replay_and_preserves_output_ownership(candidate_count: int) -> None:
+def test_non_causal_execute_uses_shared_replay_and_preserves_output_ownership() -> None:
     runner = _non_causal_runner()
-    runner.num_speculative_tokens = candidate_count
-    runner._is_spec_draft = True
+    runner.num_decode_tokens_per_req = 3
     runner._stream = Mock()
     caller = Mock()
     metadata = _non_causal_metadata(torch.tensor([[10, 11, 12]], dtype=torch.int32))
@@ -1319,7 +1316,7 @@ def test_capture_preserves_live_state_until_first_replay(
     runner = _runner(
         max_batch=max(8, 2 * width),
         max_model_len=max(8, 2 * width),
-        num_speculative_tokens=width - 1,
+        num_decode_tokens_per_req=width,
         enable_graph_mode_decode_no_padding=no_padding,
     )
     runner.attention_backend.is_mla = is_mla
@@ -1342,7 +1339,6 @@ def test_capture_preserves_live_state_until_first_replay(
     metadata.num_accepted_tokens_host_values = (width, 1) if width > 1 else ()
     if width > 1:
         metadata.decode_query_width = width
-        metadata.num_speculative_tokens = width - 1
         metadata.is_target_verify = True
         metadata.q_seq_lens_host = torch.full((slots.numel(),), width, dtype=torch.int32)
         metadata.q_cu_seq_lens = torch.arange(slots.numel() + 1, dtype=torch.int32) * width
@@ -1432,7 +1428,6 @@ def test_untyped_verify_reuses_row_aligned_paging_metadata() -> None:
     metadata = _metadata(torch.arange(4, dtype=torch.int32))
     metadata.linear_state_indices = None
     metadata.decode_query_width = 2
-    metadata.num_speculative_tokens = 1
     metadata.is_target_verify = True
 
     expanded = runner._expanded_verify_view(metadata)
@@ -1955,7 +1950,7 @@ def test_mla_speculative_decode_ignores_unused_linear_state_rows(speculative_tok
         max_batch=dp_size * rows,
         max_model_len=32,
         dp_size=dp_size,
-        num_speculative_tokens=rows - 1,
+        num_decode_tokens_per_req=rows,
     )
     runner.bind_layer_caches([LayerCache(torch.zeros(1), torch.zeros(1), index=torch.zeros(1))])
     metadata = _metadata(torch.arange(rows, dtype=torch.int32))
@@ -1997,16 +1992,7 @@ def test_block_draft_graph_rejects_layout_disagreeing_with_query_rows(width: int
     runner = _non_causal_runner()
     metadata = _non_causal_metadata(torch.zeros((1, 2), dtype=torch.int32))
     metadata.decode_query_width = width
-    metadata.num_speculative_tokens = 1
     assert runner.prepare_execution(torch.arange(2, dtype=torch.int32), metadata) is None
-
-
-@pytest.mark.parametrize("candidate_count", [0, 2, 7])
-def test_block_draft_graph_uses_query_layout_independently_of_candidate_count(candidate_count: int) -> None:
-    runner = _non_causal_runner()
-    metadata = _non_causal_metadata(torch.zeros((1, 2), dtype=torch.int32))
-    metadata.num_speculative_tokens = candidate_count
-    assert runner.prepare_execution(torch.arange(2, dtype=torch.int32), metadata) is not None
 
 
 def test_non_causal_graph_variants_preserve_request_rows_at_equal_token_counts() -> None:
@@ -2018,18 +2004,15 @@ def test_non_causal_graph_variants_preserve_request_rows_at_equal_token_counts()
         max_model_len=8,
     )
     tokens = torch.arange(6, dtype=torch.int32)
-    keys = []
     entries = {}
-    for width, candidates in ((1, 7), (2, 0), (3, 2), (1, 0)):
+    for width in (1, 2, 3):
         sequences = 6 // width
         metadata = _non_causal_metadata(torch.full((sequences, 2), 11, dtype=torch.int32), query_width=width)
-        metadata.num_speculative_tokens = candidates
         preparation = runner.prepare_execution(tokens, metadata)
         assert preparation is not None
         assert preparation.padded_batch_size == 6
         assert preparation.request_layout is not None
         key = runner._request_graph_key(tokens, preparation.request_layout)
-        keys.append(key)
         if key not in entries:
             entries[key] = runner._allocate_request_entry(tokens, metadata, preparation.request_layout)
         entry = entries[key]
@@ -2042,7 +2025,6 @@ def test_non_causal_graph_variants_preserve_request_rows_at_equal_token_counts()
         assert static.q_cu_seq_lens.tolist() == list(range(0, 7, width))
         torch.testing.assert_close(entry.static_input_ids, tokens)
     assert len(entries) == 3
-    assert keys[0] == keys[-1]
 
 
 @pytest.mark.parametrize("width", [1, 2, 3, 5])

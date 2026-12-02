@@ -31,8 +31,8 @@ from xllm.python.attention.csa2_attention import (
     Csa2AttentionBackend,
     Csa2LayerContext,
     CSA2SharedRuntime,
+    _cache_slots,
     _indexer_score,
-    _indexer_topk,
     _select_candidate_blocks,
     _window_visible_idxs,
     apply_interleaved_rope,
@@ -107,7 +107,6 @@ _DSV41_CONFIG = {
     "o_groups": 8,
     "compress_ratios": [0, 0] + [2] * 18 + [1] * 20 + [0, 0, 0],
     "compress_rope_theta": 160000.0,
-    "window_size": 128,
     "sliding_window": 128,
     "index_head_dim": 128,
     "index_n_heads": 32,
@@ -181,7 +180,6 @@ _DSV41_FORWARD_CONFIG = {
     "qk_rope_head_dim": 16,
     "index_head_dim": 32,
     "max_position_embeddings": 64,
-    "window_size": 8,
     "sliding_window": 8,
     "index_source_layer_ids": [2, 4, 5],
     "candidate_source_layer_id": 4,
@@ -526,7 +524,6 @@ _DSV41_ASCEND_CONFIG = {
     "candidate_block_size": 0,
     "engram_layer_ids": [],
     "max_position_embeddings": 64,
-    "window_size": 8,
     "sliding_window": 8,
 }
 
@@ -896,7 +893,6 @@ def _make_csa2_backend(
         sliding_window=cfg.sliding_window,
         n_layers=cfg.n_layers,
         num_heads=cfg.n_heads,
-        attn_head_dim=cfg.head_dim,
         index_topk=cfg.index_topk,
         index_n_heads=cfg.index_n_heads,
         index_head_dim=cfg.index_head_dim,
@@ -1229,14 +1225,6 @@ def test_indexer_scoring() -> None:
     scale = layer.indexer.head_dim**-0.5 * layer.indexer.n_heads**-0.5
     assert torch.allclose(layer.indexer_weights(x), layer.indexer.weights_proj(x) * scale)
 
-    score_row = torch.tensor([[3.0, 1.0, 2.0, float("-inf"), float("-inf")]])
-    idxs = _indexer_topk(score_row, torch.tensor([3]), index_topk=4, offset=7)
-    assert idxs.tolist() == [[7, 8, 9, -1]]
-
-    score_pool = torch.tensor([[3.0, float("-inf"), 1.0, 2.0, float("-inf")]])
-    idxs_pool = _indexer_topk(score_pool, torch.tensor([5]), index_topk=4, offset=7)
-    assert idxs_pool.tolist() == [[7, -1, 9, 10]]
-
     score_pool = torch.tensor(
         [[1.0, 2.0, float("-inf"), float("-inf"), 3.0, 4.0, float("-inf"), float("-inf"), float("-inf"), float("-inf")]]
     )
@@ -1323,8 +1311,7 @@ def test_swa_window_lower_bound_is_per_query() -> None:
         ring_pos = (prev_ctx - win) + torch.arange(win, dtype=torch.int64)
         positions_seq = prev_ctx + torch.arange(q_len, dtype=torch.int64)
         col_pos = torch.cat((ring_pos, positions_seq), dim=0)
-        cols = torch.arange(col_pos.numel(), dtype=torch.int64)
-        idxs = _window_visible_idxs(positions_seq, col_pos, cols, win)
+        idxs = _window_visible_idxs(positions_seq, col_pos, win)
         for i in range(q_len):
             p = prev_ctx + i
             picked = idxs[i][idxs[i] >= 0]
@@ -2099,7 +2086,6 @@ def test_graph_tables_preserve_logical_swa_and_token_capacity(max_model_len: int
     backend.bind_kv_caches(_allocate_v41_layer_caches(cfg, n_seqs=2, dtype=torch.float32))
     static = SimpleNamespace(multi_block_tables=tables)
     runner = DecodeAclGraphRunner.__new__(DecodeAclGraphRunner)
-    swa_flat = torch.arange(5 * window).reshape(-1, 1)
     for length in (window - 1, window, window + 1, 2 * window - 1, 2 * window, 2 * window + 1, max_model_len):
         live_begin = max(0, length - window) // window
         page_count = (length + window - 1) // window
@@ -2123,7 +2109,7 @@ def test_graph_tables_preserve_logical_swa_and_token_capacity(max_model_len: int
         )
         positions = torch.arange(max(0, length - window), length)
         for seq in range(2):
-            slots = backend._gather_swa_positions(swa_flat, dsa.block_tables[0][0], seq, positions, window)[:, 0]
+            slots = _cache_slots(dsa.block_tables[0][0], seq, positions, window)
             expected_blocks = source[seq, positions // window].long()
             assert torch.equal(slots, expected_blocks * window + positions % window)
     for table, group in zip(tables[1:], backend.group_infos[1:], strict=True):

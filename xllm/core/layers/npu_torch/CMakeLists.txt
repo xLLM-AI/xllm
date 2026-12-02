@@ -6,7 +6,6 @@ cc_library(
   HDRS
     fused_moe.h
     attention.h
-    fused_infer_attention_utils.h
     fused_infer_attention_graph.h
     dcp_attention.h
     minimax_m2_decode_layer.h

@@ -123,7 +123,6 @@ class PyAttentionMetadataView final {
   std::optional<int32_t> decode_query_width() const {
     return decode_query_width_;
   }
-  int32_t num_speculative_tokens() const;
   bool is_target_verify() const { return is_target_verify_; }
   bool is_dummy() const;
 

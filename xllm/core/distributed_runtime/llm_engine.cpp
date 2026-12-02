@@ -190,6 +190,9 @@ bool LLMEngine::init_model(MasterStatus master_status,
   LOG(INFO) << "Initializing model from: " << model_path;
 
   args_ = model_loader->model_args();
+  if (options_.is_draft_engine()) {
+    Options::validate(args_.model_type(), options_.model_impl());
+  }
   if (!options_.is_draft_engine() &&
       SpeculativeConfig::is_block_diffusion_algorithm(
           options_.speculative_algorithm())) {

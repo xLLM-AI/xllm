@@ -408,9 +408,9 @@ inline void load_deepseek_v4_model_args(const JsonReader& json,
 
   LOAD_ARG(compress_ratios, "compress_ratios");
   LOAD_ARG_OR(compress_rope_theta, "compress_rope_theta", 160000.0f);
-  LOAD_ARG_OR_FUNC(sliding_window, /*json_name=*/"window_size", [&] {
-    return json.value_or<int32_t>("sliding_window", 128);
-  });
+  LOAD_SLIDING_WINDOW(/*enabled_default_window=*/std::nullopt,
+                      /*window_keys=*/{"window_size", "sliding_window"},
+                      /*default_window=*/128);
 
   LOAD_ARG_OR(n_routed_experts, "n_routed_experts", 256);
   LOAD_ARG_OR(n_activated_experts, "n_activated_experts", 6);

@@ -138,24 +138,22 @@ DeepSeekV4KVCacheImpl::DeepSeekV4KVCacheImpl(
       index_cache_(tensors.index_cache),
       indexer_cache_scale_(tensors.indexer_cache_scale),
       swa_cache_(tensors.swa_cache),
-#if defined(USE_MLU)
-      compress_state_(
-          DeepSeekV4StateCache::from_packed(tensors.compress_state,
-                                            tensors.compress_kv_state,
-                                            tensors.compress_score_state)),
-      index_state_(DeepSeekV4StateCache::from_packed(
-          tensors.compress_index_state,
-          tensors.compress_index_kv_state,
-          tensors.compress_index_score_state)),
-#else
-      compress_state_(
-          DeepSeekV4StateCache::from_split(tensors.compress_kv_state,
-                                           tensors.compress_score_state)),
-      index_state_(
-          DeepSeekV4StateCache::from_split(tensors.compress_index_kv_state,
-                                           tensors.compress_index_score_state)),
-#endif
       compressed_block_type_(tensors.compressed_block_type) {
+#if defined(USE_MLU)
+  compress_state_ =
+      DeepSeekV4StateCache::from_packed(tensors.compress_state,
+                                        tensors.compress_kv_state,
+                                        tensors.compress_score_state);
+  index_state_ =
+      DeepSeekV4StateCache::from_packed(tensors.compress_index_state,
+                                        tensors.compress_index_kv_state,
+                                        tensors.compress_index_score_state);
+#else
+  compress_state_ = DeepSeekV4StateCache::from_split(
+      tensors.compress_kv_state, tensors.compress_score_state);
+  index_state_ = DeepSeekV4StateCache::from_split(
+      tensors.compress_index_kv_state, tensors.compress_index_score_state);
+#endif
 }
 
 DeepSeekV4KVCacheImpl::DeepSeekV4KVCacheImpl(
@@ -399,8 +397,6 @@ DeepSeekV4KVCacheTensors create_dsv4_cache_tensors(
       << "DeepSeek V4 block_size must be positive.";
   CHECK_GT(create_options.head_dim(), 0)
       << "DeepSeek V4 head_dim must be positive.";
-  CHECK_GT(create_options.window_size(), 0)
-      << "DeepSeek V4 window_size must be positive.";
 
   const int64_t swa_count = pool_counts[0];
   const int64_t c4_count = pool_counts[1];

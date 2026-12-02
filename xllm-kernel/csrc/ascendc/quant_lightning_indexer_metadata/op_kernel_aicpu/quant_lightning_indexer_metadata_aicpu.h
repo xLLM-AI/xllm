@@ -31,23 +31,11 @@ constexpr int64_t FA_TOLERANCE_RATIO = 2;
 
 enum BlockType : uint32_t { NORMAL_BLOCK = 0, TAIL_BLOCK, BLOCK_MAX_TYPE };
 
-enum class SparseMode : uint8_t {
-  DEFAULT_MASK = 0,
-  ALL_MASK,
-  LEFT_UP_CAUSAL,
-  RIGHT_DOWN_CAUSAL,
-  BAND,
-  SPARSE_BUTT,
-};
-
 enum class ValidSocVersion {
   ASCEND910B = 0,
   ASCEND950,
   RESERVED_VERSION = 99999
 };
-
-template <class T>
-using Range = std::pair<T, T>;
 
 template <class T>
 using BlockCost = std::array<std::array<T, static_cast<size_t>(BLOCK_MAX_TYPE)>,
@@ -166,7 +154,6 @@ struct BatchCache {
   uint32_t bIdx{0U};
   uint32_t s1Size{0U};
   uint32_t s2Size{0U};
-  int64_t preTokenLeftUp{0};
   int64_t nextTokenLeftUp{0};
   BlockCost<int64_t> typeCost{};
 };
@@ -232,10 +219,6 @@ class QuantLightningIndexerMetadataCpuKernel : public CpuKernel {
   uint32_t GetS1SeqSize(uint32_t bIdx);
   uint32_t GetS2SeqSize(uint32_t bIdx);
   uint32_t GetSparseSeqSize(uint32_t bIdx);
-  int64_t CalcPreTokenLeftUp(uint32_t s1Size, uint32_t s2Size);
-  int64_t CalcNextTokenLeftUp(uint32_t s1Size, uint32_t s2Size);
-  Range<int64_t> CalcS2TokenRange(uint32_t s1GIdx,
-                                  const BatchCache& batchCache);
   int64_t CalcCost(uint32_t basicM, uint32_t basicS2);
   BlockCost<int64_t> CalcCostTable(uint32_t s1NormalSize,
                                    uint32_t s2NormalSize,
@@ -313,7 +296,6 @@ class QuantLightningIndexerMetadataCpuKernel : public CpuKernel {
   std::string layoutQuery_ = "BSND";
   std::string layoutKey_ = "BSND";
   int32_t sparseMode_ = 0;
-  uint32_t attentionMode_ = 0;
   ValidSocVersion validSocVersion_ = ValidSocVersion::ASCEND910B;
 
   // SplitParams

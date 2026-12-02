@@ -19,6 +19,7 @@ limitations under the License.
 
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include "kernels/ops_api.h"
@@ -44,37 +45,22 @@ torch::Tensor get_first_defined_tensor(const StateDict& state_dict,
 CompressorImpl::CompressorImpl(int64_t compress_ratio,
                                int64_t head_dim,
                                int64_t rope_head_dim,
-                               int64_t rot_mode,
                                double norm_eps,
                                const torch::TensorOptions& options)
     : compress_ratio_(compress_ratio),
       head_dim_(head_dim),
       rope_head_dim_(rope_head_dim),
-      rot_mode_(rot_mode),
       eps_(norm_eps),
-      options_(options) {
-  enable_compressor_overlap_ = (compress_ratio == 4);
-}
+      options_(options) {}
 
 torch::Tensor CompressorImpl::forward(
     const DSAMetadata& attn_metadata,
-    torch::Tensor& hidden_states,
+    torch::Tensor hidden_states,
     std::tuple<torch::Tensor, torch::Tensor>& kv_states,
     std::tuple<torch::Tensor, torch::Tensor>& block_tables,
-    torch::Tensor& compressed_sin,
-    torch::Tensor& compressed_cos,
+    const torch::Tensor& compressed_sin,
+    const torch::Tensor& compressed_cos,
     torch::Tensor actual_seq_lengths_query) {
-  CHECK(cmp_wkv_loaded_ && cmp_wgate_loaded_ && cmp_norm_loaded_ &&
-        cmp_ape_loaded_)
-      << "Compressor weights are incomplete before forward, prefix="
-      << (last_load_prefix_.empty() ? "<unknown>" : last_load_prefix_)
-      << ", loaded={wkv:" << (cmp_wkv_loaded_ ? "true" : "false")
-      << ", wgate:" << (cmp_wgate_loaded_ ? "true" : "false")
-      << ", norm:" << (cmp_norm_loaded_ ? "true" : "false")
-      << ", ape:" << (cmp_ape_loaded_ ? "true" : "false")
-      << "}. This usually means weights were not found across state_dict "
-         "shards.";
-
   auto [kv_state, score_state] = kv_states;
   auto [kv_block_table, score_block_table] = block_tables;
 
@@ -97,10 +83,8 @@ torch::Tensor CompressorImpl::forward(
   rope_sin = rope_sin.to(hidden_states.options()).contiguous();
   rope_cos = rope_cos.to(hidden_states.options()).contiguous();
 
-  torch::Tensor compressed_kv;
-  // TODO - replace opfunc; cu_seqlens/start_pos need Tensor from DSA metadata
   xllm::kernel::CompressorParams params;
-  params.x = hidden_states;
+  params.x = std::move(hidden_states);
   params.wkv = cmp_wkv_;
   params.wgate = cmp_wgate_;
   params.kv_state = kv_state;
@@ -112,18 +96,14 @@ torch::Tensor CompressorImpl::forward(
   params.kv_block_table = c10::optional<torch::Tensor>(kv_block_table);
   params.score_block_table = c10::optional<torch::Tensor>(score_block_table);
   params.cu_seqlens = c10::optional<torch::Tensor>(actual_seq_lengths_query);
-  params.seqused = c10::nullopt;
   params.start_pos = c10::optional<torch::Tensor>(attn_metadata.start_pos);
   params.rope_head_dim = rope_head_dim_;
   params.cmp_ratio = compress_ratio_;
-  params.coff = enable_compressor_overlap_ ? 2 : 1;
+  params.coff = compress_ratio_ == 4 ? 2 : 1;
   params.norm_eps = eps_;
-  params.rotary_mode = rot_mode_;
-  params.enable_grad = false;
+  params.rotary_mode = 2;
 
-  std::tie(compressed_kv, std::ignore, std::ignore, std::ignore, std::ignore) =
-      xllm::kernel::compressor(params);
-  return compressed_kv;
+  return std::get<0>(xllm::kernel::compressor(params));
 }
 
 void CompressorImpl::load_state_dict(const StateDict& state_dict) {
@@ -167,19 +147,16 @@ void CompressorImpl::load_state_dict(const StateDict& state_dict) {
     return;
   }
 
-  auto coff = enable_compressor_overlap_ ? 2 : 1;
+  auto coff = compress_ratio_ == 4 ? 2 : 1;
 
   if (wkv.defined()) {
     cmp_wkv_ = wkv.to(options_);
-    cmp_wkv_loaded_ = true;
   }
   if (wgate.defined()) {
     cmp_wgate_ = wgate.to(options_);
-    cmp_wgate_loaded_ = true;
   }
   if (norm.defined()) {
     cmp_norm_ = norm.to(options_);
-    cmp_norm_loaded_ = true;
   }
   if (ape.defined()) {
     CHECK_EQ(ape.dim(), 2) << "ape weight dim should be 2, but got "
@@ -191,29 +168,17 @@ void CompressorImpl::load_state_dict(const StateDict& state_dict) {
         << "ape weight size mismatch on dim1, expected " << (coff * head_dim_)
         << " but got " << ape.size(1);
     cmp_ape_ = ape.to(options_.dtype(torch::kFloat32));
-    cmp_ape_loaded_ = true;
   }
+}
 
-  if (cmp_wkv_loaded_) {
-    CHECK_EQ(cmp_wkv_.device(), options_.device())
-        << "cmp_wkv device mismatch, expected: " << options_.device()
-        << ", actual: " << cmp_wkv_.device();
-  }
-  if (cmp_wgate_loaded_) {
-    CHECK_EQ(cmp_wgate_.device(), options_.device())
-        << "cmp_wgate device mismatch, expected: " << options_.device()
-        << ", actual: " << cmp_wgate_.device();
-  }
-  if (cmp_norm_loaded_) {
-    CHECK_EQ(cmp_norm_.device(), options_.device())
-        << "cmp_norm device mismatch, expected: " << options_.device()
-        << ", actual: " << cmp_norm_.device();
-  }
-  if (cmp_ape_loaded_) {
-    CHECK_EQ(cmp_ape_.device(), options_.device())
-        << "cmp_ape device mismatch, expected: " << options_.device()
-        << ", actual: " << cmp_ape_.device();
-  }
+void CompressorImpl::verify_loaded_weights() const {
+  CHECK(cmp_wkv_.defined() && cmp_wgate_.defined() && cmp_norm_.defined() &&
+        cmp_ape_.defined())
+      << "Compressor weights are incomplete, prefix="
+      << (last_load_prefix_.empty() ? "<unknown>" : last_load_prefix_)
+      << ", loaded={wkv:" << cmp_wkv_.defined()
+      << ", wgate:" << cmp_wgate_.defined() << ", norm:" << cmp_norm_.defined()
+      << ", ape:" << cmp_ape_.defined() << "}";
 }
 
 }  // namespace layer

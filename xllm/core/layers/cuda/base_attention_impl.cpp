@@ -15,8 +15,6 @@ limitations under the License.
 
 #include "base_attention_impl.h"
 
-#include "kernels/cuda/utils.h"
-
 namespace xllm {
 namespace layer {
 
@@ -29,11 +27,7 @@ BaseAttentionImpl::BaseAttentionImpl(int64_t num_heads,
       head_size_(head_size),
       scale_(scale),
       num_kv_heads_(num_kv_heads),
-      sliding_window_(sliding_window) {
-  // we only support bf16 kvcache for now
-  decode_use_tensor_core_ = xllm::kernel::cuda::should_use_tensor_core(
-      /*kv_cache_dtype=*/torch::ScalarType::BFloat16, num_heads, num_kv_heads);
-}
+      sliding_window_(sliding_window) {}
 
 }  // namespace layer
 }  // namespace xllm

@@ -14,17 +14,6 @@ cc_library(
 
 cc_library(
   NAME
-    block_utils
-  HDRS
-    block_utils.h
-  SRCS
-    block_utils.cpp
-  DEPS
-    glog::glog
-)
-
-cc_library(
-  NAME
     kv_cache_block_types
   HDRS
     block.h
@@ -71,7 +60,6 @@ cc_library(
     sliding_window_block_manager.cpp
   DEPS
     :kv_cache_block_types
-    :block_utils
     :shared_slab_allocator
     :history_growth_plan
     :cache_allocation_snapshots

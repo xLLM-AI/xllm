@@ -320,6 +320,7 @@ class DeepseekV4Config:
     compress_ratios: list[int] = field(default_factory=list)
     compress_rope_theta: float = 160000.0
     sliding_window: int = 128
+    causal: bool = True
     n_activated_experts: int = 6
     n_hash_layers: int = 3
     hc_mult: int = 4
@@ -354,10 +355,6 @@ class DeepseekV4Config:
     dp_rank: int = 0
     layers_to_capture: tuple[int, ...] = ()
     capture_pre_hc_head: bool = False
-
-    def __post_init__(self) -> None:
-        if self.sliding_window <= 0:
-            raise ValueError("DeepSeek V4 requires a positive sliding_window")
 
     @classmethod
     def from_dict(cls: type[_ConfigT], d: dict[str, Any]) -> _ConfigT:
@@ -414,7 +411,8 @@ class DeepseekV4Config:
             o_groups=int(_pick(d, "o_groups", default=8)),
             compress_ratios=compress_ratios,
             compress_rope_theta=float(_pick(d, "compress_rope_theta", default=160000.0)),
-            sliding_window=max(int(_pick(d, "window_size", "sliding_window", default=0) or 0), 0) or cls.sliding_window,
+            sliding_window=d.get("sliding_window", cls.sliding_window),
+            causal=_pick(d, "causal", default=cls.causal),
             n_activated_experts=int(_pick(d, "n_activated_experts", "num_experts_per_tok", default=6)),
             # PyCausalLM reflects the native ModelArgs field as n_hash_layers;
             # direct Hugging Face config dictionaries use num_hash_layers.
@@ -677,6 +675,7 @@ class DeepseekV4Attention(Attention):
             scale=scale,
             sliding_window=cfg.sliding_window,
             layer_id=layer_id,
+            causal=cfg.causal,
         )
         self.cfg = cfg
         self.layer_id = layer_id

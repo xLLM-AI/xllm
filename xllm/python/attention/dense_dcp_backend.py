@@ -30,7 +30,7 @@ from xllm.python.attention.backend import (
 )
 from xllm.python.attention.dense_dcp_execution import DenseDcpFia
 from xllm.python.attention.dense_dcp_metadata import DenseDcpMetadata
-from xllm.python.attention.npu_paged_attention import SPARSE_MODE_RIGHT_DOWN_CAUSAL, NpuPagedAttentionBackend
+from xllm.python.attention.npu_paged_attention import NpuPagedAttentionBackend
 from xllm.python.distributed import AllGatherContext, finish_all_gather, start_all_gather
 from xllm.python.kernels_npu.triton.dcp_packed_a2a import (
     fused_dcp_lse_combine,
@@ -52,27 +52,22 @@ class DenseDcpAttentionBackend(NpuPagedAttentionBackend):
         num_kv_heads: int,
         head_dim: int,
         scale: float,
-        sliding_window: int,
         device: torch.device,
         dtype: torch.dtype,
         dcp_group: ProcessGroup,
     ) -> None:
-        if dcp_group.size() <= 1:
-            raise ValueError("Dense DCP attention requires a group larger than one rank")
-        if sliding_window:
-            raise NotImplementedError("Dense DCP attention does not support sliding-window attention")
         super().__init__(
             num_heads=num_heads,
             num_kv_heads=num_kv_heads,
             head_dim=head_dim,
             scale=scale,
-            sliding_window=sliding_window,
+            sliding_window=0,
             is_mla=False,
             device=device,
             dtype=dtype,
         )
         self._dcp_group = dcp_group
-        self._fia = DenseDcpFia(num_heads * dcp_group.size(), num_kv_heads, head_dim, scale, dtype)
+        self._fia = DenseDcpFia(num_heads * dcp_group.size(), num_kv_heads, scale, dtype)
 
     def bind_kv_caches(self, kv_caches: list[LayerCache]) -> None:
         super().bind_kv_caches(kv_caches)
@@ -93,8 +88,6 @@ class DenseDcpAttentionBackend(NpuPagedAttentionBackend):
         v: torch.Tensor,
         layer: Attention,
     ) -> torch.Tensor:
-        if not layer.causal:
-            raise NotImplementedError("Dense DCP attention supports only causal attention")
         dcp_metadata = get_execution_context(DenseDcpMetadata)
         if dcp_metadata is None:
             raise RuntimeError("Dense DCP attention requires DenseDcpMetadata from its metadata builder")
@@ -219,6 +212,6 @@ class DenseDcpAttentionBackend(NpuPagedAttentionBackend):
             scale=self.scale,
             input_layout="TND",
             num_key_value_heads=self.num_kv_heads,
-            sparse_mode=SPARSE_MODE_RIGHT_DOWN_CAUSAL,
+            causal=True,
             softmax_lse_flag=metadata.is_chunked_prefill,
         )

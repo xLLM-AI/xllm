@@ -294,10 +294,8 @@ TEST(MtpAsyncInputBuilderTest, RejectsPageCountBeyondBlockTableWidth) {
                "KV length exceeds block-table capacity");
 }
 
-TEST(MtpAsyncInputBuilderTest,
-     PybindViewUsesRequestWidthsInsteadOfCandidateCount) {
+TEST(MtpAsyncInputBuilderTest, PybindViewUsesRequestWidths) {
   auto metadata = std::make_shared<layer::AttentionMetadata>();
-  metadata->num_speculative_tokens = 7;
   metadata->max_query_len = 1;
   for (const bool is_draft : {false, true}) {
     for (const bool per_request : {false, true}) {
@@ -316,7 +314,6 @@ TEST(MtpAsyncInputBuilderTest,
             metadata, ModelParamsView(storage), is_draft);
         ASSERT_TRUE(view.decode_query_width().has_value());
         EXPECT_EQ(*view.decode_query_width(), width);
-        EXPECT_EQ(view.num_speculative_tokens(), 7);
         EXPECT_EQ(view.decode_kv_per_request(), per_request);
         EXPECT_EQ(view.is_target_verify(), !is_draft && width > 1);
         storage.meta.execution_batch.num_scheduled_tokens = {2, 3};

@@ -17,16 +17,15 @@ limitations under the License.
 
 #include <glog/logging.h>
 
-#include <vector>
-
-#include "core/platform/device.h"
+#include "core/common/global_flags.h"
+#include "core/kernels/flashinfer_attention_metadata.h"
 #include "core/platform/platform.h"
-#include "core/util/utils.h"
 #include "kernels/musa/musa_tvmffi_stream.h"
 #include "layers/cuda/flashinfer_workspace.h"
 
 namespace xllm::layer::musa::flashinfer {
 
+using ::xllm::kernel::musa::determine_attention_backend;
 using ::xllm::kernel::musa::get_batch_decode_uri;
 using ::xllm::kernel::musa::get_batch_prefill_uri;
 using ::xllm::kernel::musa::get_cache_buffer;
@@ -35,264 +34,180 @@ using ::xllm::kernel::musa::to_ffi_tensor;
 using ::xllm::kernel::musa::TvmffiStreamGuard;
 using ::xllm::layer::flashinfer::FlashinferWorkspace;
 
-namespace {
-
-ffi::Array<int64_t> deep_copy_plan_info(const ffi::Array<int64_t>& src) {
-  if (!src.defined()) {
-    LOG(FATAL) << "src is not defined";
-    return ffi::Array<int64_t>();
-  }
-
-  size_t src_size = src.size();
-  if (src_size == 0) {
-    return ffi::Array<int64_t>();
-  }
-
-  std::vector<int64_t> temp_vec;
-  temp_vec.reserve(src_size);
-  for (const auto& elem : src) {
-    temp_vec.push_back(elem);
-  }
-
-  return ffi::Array<int64_t>(temp_vec.begin(), temp_vec.end());
-}
-
-torch::Tensor get_kv_len_arr_host(
-    const xllm::layer::AttentionMetadata& attn_meta) {
-  if (attn_meta.kv_seq_lens.defined()) {
-    return attn_meta.kv_seq_lens.to(torch::kCPU);
-  }
-
-  CHECK(attn_meta.kv_cu_seq_lens.defined())
-      << "kv_seq_lens or kv_cu_seq_lens must be defined.";
-  torch::Tensor kv_cu_seq_lens_host = attn_meta.kv_cu_seq_lens.to(torch::kCPU);
-  return kv_cu_seq_lens_host.slice(/*dim=*/0, /*start=*/1) -
-         kv_cu_seq_lens_host.slice(/*dim=*/0, /*start=*/0, /*end=*/-1);
-}
-
-}  // namespace
-
-void update_prefill_plan_info(std::shared_ptr<PlanInfo> plan_info,
-                              const std::string& backend,
-                              const ::xllm::layer::AttentionMetadata& attn_meta,
+void update_prefill_plan_info(const AttentionMetadata& attn_meta,
                               torch::ScalarType query_dtype,
                               torch::ScalarType key_dtype,
                               torch::ScalarType output_dtype,
-                              int32_t head_dim_qk,
-                              int32_t head_dim_vo,
+                              int32_t head_dim,
                               int32_t num_qo_heads,
-                              int32_t num_kv_heads,
-                              bool enable_cuda_graph) {
+                              int32_t num_kv_heads) {
+  const auto& plan_info = attn_meta.plan_info;
   CHECK(plan_info->layer_id != -1) << "Need to set layer_id to PlanInfo.";
   if (plan_info->plan_info.size() > 0) {
     return;
   }
 
-  const auto device =
-      FlashinferWorkspace::get_instance().get_float_workspace_buffer().device();
-  TvmffiStreamGuard stream_guard(device);
+  plan_info->uri = get_batch_prefill_uri(
+      determine_attention_backend(/*pos_encoding_mode=*/0,
+                                  /*use_fp16_qk_reduction=*/false,
+                                  /*use_custom_mask=*/false),
+      query_dtype,
+      key_dtype,
+      output_dtype,
+      attn_meta.q_cu_seq_lens.scalar_type(),
+      head_dim,
+      head_dim,
+      /*pos_encoding_mode=*/0,
+      /*use_sliding_window=*/false,
+      /*use_logits_soft_cap=*/false,
+      /*use_fp16_qk_reduction=*/false);
+
+  auto& workspace = FlashinferWorkspace::get_instance();
+  const torch::Tensor float_workspace = workspace.get_float_workspace_buffer();
+  TvmffiStreamGuard stream_guard(float_workspace.device());
 
   VLOG(kGraphExecutorLogVerboseLevel)
       << "update_prefill_plan_info: layer_id=" << plan_info->layer_id
-      << ", enable_cuda_graph=" << enable_cuda_graph;
+      << ", enable_cuda_graph=" << attn_meta.enable_cuda_graph;
 
-  auto float_workspace_buffer = to_ffi_tensor(
-      FlashinferWorkspace::get_instance().get_float_workspace_buffer());
-  auto int_workspace_buffer = to_ffi_tensor(
-      FlashinferWorkspace::get_instance().get_int_workspace_buffer());
+  auto float_workspace_buffer = to_ffi_tensor(float_workspace);
+  auto int_workspace_buffer =
+      to_ffi_tensor(workspace.get_int_workspace_buffer());
   auto page_locked_int_workspace_buffer =
-      to_ffi_tensor(FlashinferWorkspace::get_instance()
-                        .get_page_locked_int_workspace_buffer());
+      to_ffi_tensor(workspace.get_page_locked_int_workspace_buffer());
 
-  plan_info->uri = get_batch_prefill_uri(backend,
-                                         query_dtype,
-                                         key_dtype,
-                                         output_dtype,
-                                         attn_meta.q_cu_seq_lens.scalar_type(),
-                                         head_dim_qk,
-                                         head_dim_vo,
-                                         /*pos_encoding_mode=*/0,
-                                         /*use_sliding_window=*/false,
-                                         /*use_logits_soft_cap=*/false,
-                                         /*use_fp16_qk_reduction=*/false);
-
-  torch::Tensor qo_indptr_host = attn_meta.q_cu_seq_lens.to(torch::kCPU);
-  torch::Tensor kv_cu_seq_lens_host = attn_meta.kv_cu_seq_lens.to(torch::kCPU);
+  torch::Tensor qo_indptr_host = attn_meta.q_cu_seq_lens.cpu();
+  torch::Tensor kv_cu_seq_lens_host = attn_meta.kv_cu_seq_lens.cpu();
   torch::Tensor kv_len_arr_host =
       kv_cu_seq_lens_host.slice(/*dim=*/0, /*start=*/1) -
       kv_cu_seq_lens_host.slice(/*dim=*/0, /*start=*/0, /*end=*/-1);
   const int64_t total_num_rows = qo_indptr_host[-1].item<int64_t>();
-  const int64_t batch_size = qo_indptr_host.size(0) - 1;
+  const int64_t batch_size = qo_indptr_host.size(/*dim=*/0) - 1;
 
-  auto plan_func = get_function(plan_info->uri, "plan");
+  auto plan_func = get_function(plan_info->uri, /*func_name=*/"plan");
   VLOG(kGraphExecutorLogVerboseLevel)
       << "[FFI-TRACE] prefill plan() uri=" << plan_info->uri
       << " layer_id=" << plan_info->layer_id
       << " sm90a=" << Platform::is_support_sm90a()
-      << " enable_cuda_graph=" << enable_cuda_graph
+      << " enable_cuda_graph=" << attn_meta.enable_cuda_graph
       << " total_num_rows=" << total_num_rows << " batch_size=" << batch_size
       << " num_qo_heads=" << num_qo_heads << " num_kv_heads=" << num_kv_heads
-      << " head_dim_qk=" << head_dim_qk << " head_dim_vo=" << head_dim_vo;
-  ffi::Array<int64_t> plan_result;
+      << " head_dim=" << head_dim;
   try {
-    // For sm90 architecture, the plan function doesn't accept
-    // fixed_split_size / disable_split_kv / num_colocated_ctas
-    plan_result = Platform::is_support_sm90a()
-                      ? plan_func(float_workspace_buffer,
-                                  int_workspace_buffer,
-                                  page_locked_int_workspace_buffer,
-                                  to_ffi_tensor(qo_indptr_host),
-                                  to_ffi_tensor(kv_cu_seq_lens_host),
-                                  to_ffi_tensor(kv_len_arr_host),
-                                  total_num_rows,
-                                  batch_size,
-                                  num_qo_heads,
-                                  num_kv_heads,
-                                  /*page_size=*/1,
-                                  enable_cuda_graph,
-                                  head_dim_qk,
-                                  head_dim_vo,
-                                  /*causal=*/true,
-                                  /*window_size_left=*/-1)
-                            .cast<ffi::Array<int64_t>>()
-                      : plan_func(float_workspace_buffer,
-                                  int_workspace_buffer,
-                                  page_locked_int_workspace_buffer,
-                                  to_ffi_tensor(qo_indptr_host),
-                                  to_ffi_tensor(kv_cu_seq_lens_host),
-                                  to_ffi_tensor(kv_len_arr_host),
-                                  total_num_rows,
-                                  batch_size,
-                                  num_qo_heads,
-                                  num_kv_heads,
-                                  /*page_size=*/1,
-                                  enable_cuda_graph,
-                                  head_dim_qk,
-                                  head_dim_vo,
-                                  /*causal=*/true,
-                                  /*window_size_left=*/-1,
-                                  /*fixed_split_size=*/-1,
-                                  /*disable_split_kv=*/false,
-                                  /*num_colocated_ctas=*/0)
-                            .cast<ffi::Array<int64_t>>();
+    plan_info->plan_info =
+        kernel::plan_flashinfer_prefill(plan_func,
+                                        float_workspace_buffer,
+                                        int_workspace_buffer,
+                                        page_locked_int_workspace_buffer,
+                                        to_ffi_tensor(qo_indptr_host),
+                                        to_ffi_tensor(kv_cu_seq_lens_host),
+                                        to_ffi_tensor(kv_len_arr_host),
+                                        total_num_rows,
+                                        num_qo_heads,
+                                        num_kv_heads,
+                                        /*page_size=*/1,
+                                        attn_meta.enable_cuda_graph,
+                                        head_dim,
+                                        head_dim,
+                                        /*causal=*/true,
+                                        /*sliding_window=*/0,
+                                        /*paged=*/false);
   } catch (const std::exception& e) {
     LOG(FATAL) << "[FFI-TRACE] prefill plan() THREW: " << e.what()
                << " | uri=" << plan_info->uri
                << " layer_id=" << plan_info->layer_id;
   }
   VLOG(kGraphExecutorLogVerboseLevel)
-      << "[FFI-TRACE] prefill plan() OK, result.size=" << plan_result.size();
-  plan_info->plan_info = deep_copy_plan_info(plan_result);
+      << "[FFI-TRACE] prefill plan() OK, result.size="
+      << plan_info->plan_info.size();
 }
 
-void update_chunked_prefill_plan_info(
-    std::shared_ptr<PlanInfo> plan_info,
-    const std::string& backend,
-    const ::xllm::layer::AttentionMetadata& attn_meta,
-    torch::ScalarType query_dtype,
-    torch::ScalarType key_dtype,
-    torch::ScalarType output_dtype,
-    int32_t head_dim_qk,
-    int32_t head_dim_vo,
-    int32_t num_qo_heads,
-    int32_t num_kv_heads,
-    int32_t block_size,
-    int32_t sliding_window,
-    bool enable_cuda_graph,
-    bool causal,
-    int32_t max_kv_blocks_per_seq) {
+void update_chunked_prefill_plan_info(const AttentionMetadata& attn_meta,
+                                      torch::ScalarType query_dtype,
+                                      torch::ScalarType key_dtype,
+                                      torch::ScalarType output_dtype,
+                                      int32_t head_dim,
+                                      int32_t num_qo_heads,
+                                      int32_t num_kv_heads,
+                                      int32_t block_size,
+                                      int32_t sliding_window) {
+  const auto& plan_info = attn_meta.plan_info;
   CHECK(plan_info->layer_id != -1) << "Need to set layer_id to PlanInfo.";
   if (plan_info->plan_info.size() > 0) {
     return;
   }
 
-  const auto device =
-      FlashinferWorkspace::get_instance().get_float_workspace_buffer().device();
-  TvmffiStreamGuard stream_guard(device);
-
-  VLOG(kGraphExecutorLogVerboseLevel)
-      << "update_chunked_prefill_plan_info: layer_id=" << plan_info->layer_id
-      << ", enable_cuda_graph=" << enable_cuda_graph;
-
-  auto float_workspace_buffer = to_ffi_tensor(
-      FlashinferWorkspace::get_instance().get_float_workspace_buffer());
-  auto int_workspace_buffer = to_ffi_tensor(
-      FlashinferWorkspace::get_instance().get_int_workspace_buffer());
-  auto page_locked_int_workspace_buffer =
-      to_ffi_tensor(FlashinferWorkspace::get_instance()
-                        .get_page_locked_int_workspace_buffer());
-
   plan_info->uri =
-      get_batch_prefill_uri(backend,
+      get_batch_prefill_uri(/*backend=*/"fa2",
                             query_dtype,
                             key_dtype,
                             output_dtype,
                             attn_meta.paged_kv_indptr.scalar_type(),
-                            head_dim_qk,
-                            head_dim_vo,
+                            head_dim,
+                            head_dim,
                             /*pos_encoding_mode=*/0,
                             /*use_sliding_window=*/false,
                             /*use_logits_soft_cap=*/false,
                             /*use_fp16_qk_reduction=*/false);
-  const int64_t batch_size = attn_meta.paged_kv_last_page_len.size(0);
-  torch::Tensor qo_indptr_host;
-  if (causal && attn_meta.qo_indptr.has_value() &&
-      attn_meta.qo_indptr->defined()) {
-    qo_indptr_host = attn_meta.qo_indptr.value().to(torch::kCPU);
-  } else {
-    qo_indptr_host = get_cache_buffer(batch_size + 1, torch::kCPU);
-  }
+
+  auto& workspace = FlashinferWorkspace::get_instance();
+  const torch::Tensor float_workspace = workspace.get_float_workspace_buffer();
+  TvmffiStreamGuard stream_guard(float_workspace.device());
+
+  VLOG(kGraphExecutorLogVerboseLevel)
+      << "update_chunked_prefill_plan_info: layer_id=" << plan_info->layer_id
+      << ", enable_cuda_graph=" << attn_meta.enable_cuda_graph;
+
+  auto float_workspace_buffer = to_ffi_tensor(float_workspace);
+  auto int_workspace_buffer =
+      to_ffi_tensor(workspace.get_int_workspace_buffer());
+  auto page_locked_int_workspace_buffer =
+      to_ffi_tensor(workspace.get_page_locked_int_workspace_buffer());
+
+  const int64_t batch_size = attn_meta.paged_kv_last_page_len.size(/*dim=*/0);
+  const bool has_query_offsets =
+      attn_meta.qo_indptr.has_value() && attn_meta.qo_indptr->defined();
+  const torch::Tensor qo_indptr_host =
+      has_query_offsets
+          ? attn_meta.qo_indptr->cpu()
+          : get_cache_buffer(batch_size + 1, /*device=*/torch::kCPU);
 
   const Fa3AttentionMetadata& fa3_metadata = attn_meta.fa3_metadata;
   torch::Tensor paged_kv_indptr_host =
       fa3_metadata.paged_kv_indptr_host.defined()
           ? fa3_metadata.paged_kv_indptr_host
-          : attn_meta.paged_kv_indptr.to(torch::kCPU);
-  torch::Tensor kv_len_arr_host = get_kv_len_arr_host(attn_meta);
+          : attn_meta.paged_kv_indptr.cpu();
+  torch::Tensor kv_len_arr_host = kernel::get_kv_len_arr_host(
+      attn_meta.kv_seq_lens, attn_meta.kv_cu_seq_lens);
 
-  // Capture a plan large enough for future KV block growth.
-  if (enable_cuda_graph && max_kv_blocks_per_seq > 0 && batch_size > 0 &&
-      paged_kv_indptr_host.defined()) {
-    auto opts = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCPU);
-    torch::Tensor synth_indptr_host = torch::empty({batch_size + 1}, opts);
-    auto* p = synth_indptr_host.data_ptr<int32_t>();
-    for (int64_t i = 0; i <= batch_size; ++i) {
-      p[i] = static_cast<int32_t>(i * max_kv_blocks_per_seq);
-    }
-    paged_kv_indptr_host = synth_indptr_host;
-  }
-
-  const int64_t total_num_rows = qo_indptr_host[-1].item<int64_t>();
+  const int64_t total_num_rows =
+      has_query_offsets ? qo_indptr_host[-1].item<int64_t>() : batch_size;
 
   VLOG(kGraphExecutorLogVerboseLevel)
       << "[FFI-TRACE] chunked_prefill plan() uri=" << plan_info->uri
-      << " layer_id=" << plan_info->layer_id << " causal=" << causal
-      << " enable_cuda_graph=" << enable_cuda_graph
+      << " layer_id=" << plan_info->layer_id
+      << " enable_cuda_graph=" << attn_meta.enable_cuda_graph
       << " total_num_rows=" << total_num_rows << " batch_size=" << batch_size
       << " block_size=" << block_size << " sliding_window=" << sliding_window;
-  ffi::Array<int64_t> chunked_plan_result;
   try {
-    chunked_plan_result = get_function(plan_info->uri, "plan")(
-                              float_workspace_buffer,
-                              int_workspace_buffer,
-                              page_locked_int_workspace_buffer,
-                              to_ffi_tensor(qo_indptr_host),
-                              to_ffi_tensor(paged_kv_indptr_host),
-                              to_ffi_tensor(kv_len_arr_host),
-                              causal ? total_num_rows : batch_size,
-                              batch_size,
-                              num_qo_heads,  // num_qo_heads
-                              num_kv_heads,  // num_kv_heads
-                              block_size,    // block_size
-                              enable_cuda_graph,
-                              head_dim_qk,  // head_dim_qk
-                              head_dim_vo,  // head_dim_vo
-                              causal,
-                              sliding_window - 1,
-                              /*fixed_split_size=*/-1,
-                              /*disable_split_kv=*/false,
-                              /*num_colocated_ctas=*/0)
-                              .cast<ffi::Array<int64_t>>();
+    plan_info->plan_info = kernel::plan_flashinfer_prefill(
+        get_function(plan_info->uri, /*func_name=*/"plan"),
+        float_workspace_buffer,
+        int_workspace_buffer,
+        page_locked_int_workspace_buffer,
+        to_ffi_tensor(qo_indptr_host),
+        to_ffi_tensor(paged_kv_indptr_host),
+        to_ffi_tensor(kv_len_arr_host),
+        total_num_rows,
+        num_qo_heads,
+        num_kv_heads,
+        block_size,
+        attn_meta.enable_cuda_graph,
+        head_dim,
+        head_dim,
+        /*causal=*/true,
+        sliding_window,
+        /*paged=*/true);
   } catch (const std::exception& e) {
     LOG(FATAL) << "[FFI-TRACE] chunked_prefill plan() THREW: " << e.what()
                << " | uri=" << plan_info->uri
@@ -300,138 +215,97 @@ void update_chunked_prefill_plan_info(
   }
   VLOG(kGraphExecutorLogVerboseLevel)
       << "[FFI-TRACE] chunked_prefill plan() OK, result.size="
-      << chunked_plan_result.size();
-  plan_info->plan_info = deep_copy_plan_info(chunked_plan_result);
+      << plan_info->plan_info.size();
 }
 
-void update_decode_plan_info(std::shared_ptr<PlanInfo> plan_info,
-                             const std::string& backend,
-                             const ::xllm::layer::AttentionMetadata& attn_meta,
+void update_decode_plan_info(const AttentionMetadata& attn_meta,
                              torch::ScalarType query_dtype,
                              torch::ScalarType key_dtype,
                              torch::ScalarType output_dtype,
-                             int32_t head_dim_qk,
-                             int32_t head_dim_vo,
+                             int32_t head_dim,
                              int32_t num_qo_heads,
                              int32_t num_kv_heads,
                              int32_t block_size,
                              int32_t sliding_window,
-                             bool enable_cuda_graph,
-                             bool use_tensor_core,
                              int32_t max_kv_blocks_per_seq) {
+  const auto& plan_info = attn_meta.plan_info;
   CHECK(plan_info->layer_id != -1) << "Need to set layer_id to PlanInfo.";
   if (plan_info->plan_info.size() > 0) {
     return;
   }
 
-  if (use_tensor_core) {
-    update_chunked_prefill_plan_info(plan_info,
-                                     backend,
-                                     attn_meta,
-                                     query_dtype,
-                                     key_dtype,
-                                     output_dtype,
-                                     head_dim_qk,
-                                     head_dim_vo,
-                                     num_qo_heads,
-                                     num_kv_heads,
-                                     block_size,
-                                     sliding_window,
-                                     enable_cuda_graph,
-                                     /*causal=*/false,
-                                     max_kv_blocks_per_seq);
+  plan_info->uri = get_batch_decode_uri(query_dtype,
+                                        key_dtype,
+                                        output_dtype,
+                                        attn_meta.paged_kv_indptr.scalar_type(),
+                                        head_dim,
+                                        head_dim,
+                                        /*pos_encoding_mode=*/0,
+                                        /*use_sliding_window=*/false,
+                                        /*use_logits_soft_cap=*/false);
+
+  auto& workspace = FlashinferWorkspace::get_instance();
+  const auto& float_workspace = workspace.get_float_workspace_buffer();
+  TvmffiStreamGuard stream_guard(float_workspace.device());
+
+  VLOG(kGraphExecutorLogVerboseLevel)
+      << "update_decode_plan_info: layer_id=" << plan_info->layer_id
+      << ", enable_cuda_graph=" << attn_meta.enable_cuda_graph;
+
+  auto float_workspace_buffer = to_ffi_tensor(float_workspace);
+  auto int_workspace_buffer =
+      to_ffi_tensor(workspace.get_int_workspace_buffer());
+
+  const int64_t batch_size = attn_meta.paged_kv_last_page_len.size(/*dim=*/0);
+  torch::Tensor paged_kv_indptr_host;
+  if (max_kv_blocks_per_seq > 0 && batch_size > 0) {
+    paged_kv_indptr_host = torch::empty({batch_size + 1},
+                                        torch::TensorOptions()
+                                            .dtype(/*dtype=*/torch::kInt32)
+                                            .device(/*device=*/torch::kCPU));
+    auto* indptr = paged_kv_indptr_host.data_ptr<int32_t>();
+    for (int64_t i = 0; i <= batch_size; ++i) {
+      indptr[i] = static_cast<int32_t>(i * max_kv_blocks_per_seq);
+    }
   } else {
-    const auto device = FlashinferWorkspace::get_instance()
-                            .get_float_workspace_buffer()
-                            .device();
-    TvmffiStreamGuard stream_guard(device);
-
-    VLOG(kGraphExecutorLogVerboseLevel)
-        << "update_decode_plan_info: layer_id=" << plan_info->layer_id
-        << ", enable_cuda_graph=" << enable_cuda_graph;
-
-    auto float_workspace_buffer = to_ffi_tensor(
-        FlashinferWorkspace::get_instance().get_float_workspace_buffer());
-    auto int_workspace_buffer = to_ffi_tensor(
-        FlashinferWorkspace::get_instance().get_int_workspace_buffer());
-
-    plan_info->uri =
-        get_batch_decode_uri(query_dtype,
-                             key_dtype,
-                             output_dtype,
-                             attn_meta.paged_kv_indptr.scalar_type(),
-                             head_dim_qk,
-                             head_dim_vo,
-                             /*pos_encoding_mode=*/0,
-                             /*use_sliding_window=*/false,
-                             /*use_logits_soft_cap=*/false);
-
-    const Fa3AttentionMetadata& fa3_metadata = attn_meta.fa3_metadata;
-    torch::Tensor paged_kv_indptr_host =
-        fa3_metadata.paged_kv_indptr_host.defined()
-            ? fa3_metadata.paged_kv_indptr_host
-            : attn_meta.paged_kv_indptr.to(torch::kCPU);
-    const int64_t batch_size = attn_meta.paged_kv_last_page_len.size(0);
-
-    // Capture a plan large enough for future KV block growth.
-    if (enable_cuda_graph && max_kv_blocks_per_seq > 0 && batch_size > 0) {
-      auto opts =
-          torch::TensorOptions().dtype(torch::kInt32).device(torch::kCPU);
-      torch::Tensor synth_indptr_host = torch::empty({batch_size + 1}, opts);
-      auto* p = synth_indptr_host.data_ptr<int32_t>();
-      for (int64_t i = 0; i <= batch_size; ++i) {
-        p[i] = static_cast<int32_t>(i * max_kv_blocks_per_seq);
-      }
-      VLOG(kGraphExecutorLogVerboseLevel)
-          << "[FFI-TRACE] decode plan(): overriding paged_kv_indptr_host with "
-          << "worst-case max-block layout for CUDA graph capture. batch_size="
-          << batch_size << " max_kv_blocks_per_seq=" << max_kv_blocks_per_seq
-          << " original_indptr_host[bs]="
-          << (paged_kv_indptr_host.defined() && paged_kv_indptr_host.numel() > 0
-                  ? paged_kv_indptr_host[batch_size].item<int32_t>()
-                  : -1)
-          << " synth_indptr_host[bs]=" << p[batch_size];
-      paged_kv_indptr_host = synth_indptr_host;
-    }
-    torch::Tensor empty_q_data =
-        torch::empty({0}, torch::TensorOptions().dtype(query_dtype));
-    torch::Tensor empty_kv_data =
-        torch::empty({0}, torch::TensorOptions().dtype(key_dtype));
-
-    VLOG(kGraphExecutorLogVerboseLevel)
-        << "[FFI-TRACE] decode plan() uri=" << plan_info->uri
-        << " layer_id=" << plan_info->layer_id
-        << " enable_cuda_graph=" << enable_cuda_graph
-        << " batch_size=" << batch_size << " block_size=" << block_size
-        << " sliding_window=" << sliding_window;
-    ffi::Array<int64_t> decode_plan_result;
-    try {
-      decode_plan_result = get_function(plan_info->uri, "plan")(
-                               float_workspace_buffer,
-                               int_workspace_buffer,
-                               to_ffi_tensor(paged_kv_indptr_host),
-                               batch_size,
-                               num_qo_heads,
-                               num_kv_heads,
-                               block_size,
-                               enable_cuda_graph,
-                               sliding_window - 1,
-                               /*logits_soft_cap=*/0.0,
-                               head_dim_qk,
-                               head_dim_vo,
-                               to_ffi_tensor(empty_q_data),
-                               to_ffi_tensor(empty_kv_data))
-                               .cast<ffi::Array<int64_t>>();
-    } catch (const std::exception& e) {
-      LOG(FATAL) << "[FFI-TRACE] decode plan() THREW: " << e.what()
-                 << " | uri=" << plan_info->uri
-                 << " layer_id=" << plan_info->layer_id;
-    }
-    VLOG(kGraphExecutorLogVerboseLevel)
-        << "[FFI-TRACE] decode plan() OK, result.size="
-        << decode_plan_result.size();
-    plan_info->plan_info = deep_copy_plan_info(decode_plan_result);
+    const auto& host_indptr = attn_meta.fa3_metadata.paged_kv_indptr_host;
+    paged_kv_indptr_host =
+        host_indptr.defined() ? host_indptr : attn_meta.paged_kv_indptr.cpu();
   }
+  torch::Tensor empty_q_data =
+      torch::empty(/*size=*/{0}, torch::TensorOptions().dtype(query_dtype));
+  torch::Tensor empty_kv_data =
+      torch::empty(/*size=*/{0}, torch::TensorOptions().dtype(key_dtype));
+
+  VLOG(kGraphExecutorLogVerboseLevel)
+      << "[FFI-TRACE] decode plan() uri=" << plan_info->uri
+      << " layer_id=" << plan_info->layer_id
+      << " enable_cuda_graph=" << attn_meta.enable_cuda_graph
+      << " batch_size=" << batch_size << " block_size=" << block_size
+      << " sliding_window=" << sliding_window;
+  try {
+    plan_info->plan_info = kernel::build_flashinfer_decode_metadata(
+        get_function(plan_info->uri, /*func_name=*/"plan"),
+        float_workspace_buffer,
+        int_workspace_buffer,
+        to_ffi_tensor(paged_kv_indptr_host),
+        num_qo_heads,
+        num_kv_heads,
+        block_size,
+        attn_meta.enable_cuda_graph,
+        head_dim,
+        head_dim,
+        sliding_window,
+        to_ffi_tensor(empty_q_data),
+        to_ffi_tensor(empty_kv_data));
+  } catch (const std::exception& e) {
+    LOG(FATAL) << "[FFI-TRACE] decode plan() THREW: " << e.what()
+               << " | uri=" << plan_info->uri
+               << " layer_id=" << plan_info->layer_id;
+  }
+  VLOG(kGraphExecutorLogVerboseLevel)
+      << "[FFI-TRACE] decode plan() OK, result.size="
+      << plan_info->plan_info.size();
 }
 
 }  // namespace xllm::layer::musa::flashinfer

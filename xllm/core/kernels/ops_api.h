@@ -203,8 +203,7 @@ std::pair<torch::Tensor, torch::Tensor> partial_rotary_embedding(
     PartialRotaryEmbeddingParams& params);
 torch::Tensor hc_post(HcPostParams& params);
 
-std::tuple<torch::Tensor, torch::Tensor> quant_lightning_indexer(
-    QuantLightningIndexerParams& params);
+torch::Tensor quant_lightning_indexer(QuantLightningIndexerParams& params);
 
 torch::Tensor hc_pre_inv_rms(HcPreInvRmsParams& params);
 

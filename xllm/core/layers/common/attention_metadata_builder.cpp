@@ -224,7 +224,6 @@ AttentionMetadata build_common_attention_metadata(
   AttentionMetadata attn_metadata;
   const auto forward_type = params.meta.batch_forward_type;
   const bool is_decode = forward_type.is_decode();
-  attn_metadata.num_speculative_tokens = params.meta.num_speculative_tokens;
   attn_metadata.batch_forward_type = forward_type;
   attn_metadata.is_prefill = forward_type.is_prefill();
   attn_metadata.is_chunked_prefill =

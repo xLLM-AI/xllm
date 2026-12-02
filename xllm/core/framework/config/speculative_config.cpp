@@ -17,6 +17,10 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include <algorithm>
+#include <filesystem>
+#include <vector>
+
 #include "core/common/global_flags.h"
 #include "core/framework/config/config_utils.h"
 
@@ -110,7 +114,10 @@ void SpeculativeConfig::from_flags() {
 
 void SpeculativeConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(draft_model);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(num_speculative_tokens);
+  if (num_speculative_tokens() == 0) {
+    num_speculative_tokens(json.value_or<int32_t>(
+        /*key=*/"num_speculative_tokens", /*default_value=*/0));
+  }
   XLLM_CONFIG_ASSIGN_FROM_JSON(speculative_algorithm);
   XLLM_CONFIG_ASSIGN_FROM_JSON(speculative_suffix_cache_max_depth);
   XLLM_CONFIG_ASSIGN_FROM_JSON(speculative_suffix_max_cached_requests);
@@ -147,11 +154,29 @@ void SpeculativeConfig::initialize() {
   if (const auto& json_config = config::get_parsed_json_config()) {
     from_json(*json_config);
   }
+  num_speculative_tokens(std::max<int32_t>(/*a=*/0, num_speculative_tokens()));
+  if (num_speculative_tokens() == 0 && !draft_model().empty() &&
+      is_block_diffusion_algorithm(speculative_algorithm())) {
+    const auto checkpoint = config::load_json_file(
+        (std::filesystem::path(draft_model()) / "config.json").string());
+    const int32_t block_size = checkpoint.value_or<int32_t>(
+        std::vector<std::string>{
+            "dflash_config.block_size",
+            "block_size",
+            "dflash2_block_size",
+            "dspark_block_size",
+            "transformer_layer_config.dflash_config.block_size",
+            "transformer_layer_config.block_size",
+            "transformer_layer_config.dflash2_block_size",
+            "transformer_layer_config.dspark_block_size"},
+        /*default_value=*/0);
+    num_speculative_tokens(std::max<int32_t>(/*a=*/0, block_size));
+  }
   validate();
 }
 
 void SpeculativeConfig::validate() const {
-  if (enable_probabilistic_draft()) {
+  if (num_speculative_tokens() > 0 && enable_probabilistic_draft()) {
     const std::string& algorithm = speculative_algorithm();
     CHECK(is_eagle_family(algorithm) || is_dspark_algorithm(algorithm) ||
           is_dflash2_algorithm(algorithm))

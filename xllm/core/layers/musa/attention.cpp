@@ -32,9 +32,7 @@ BaseAttentionImpl::BaseAttentionImpl(int64_t num_heads,
       head_size_(head_size),
       scale_(scale),
       num_kv_heads_(num_kv_heads),
-      sliding_window_(sliding_window) {
-  decode_use_tensor_core_ = false;
-}
+      sliding_window_(sliding_window) {}
 
 AttentionImpl::AttentionImpl(int64_t num_heads,
                              int64_t head_size,

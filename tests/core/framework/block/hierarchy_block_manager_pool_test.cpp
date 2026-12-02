@@ -32,12 +32,12 @@ limitations under the License.
 #include "common/global_flags.h"
 #include "core/framework/batch/batch_group.h"
 #include "core/kv_cache/block/block_manager_impl.h"
-#include "core/kv_cache/block/block_utils.h"
 #include "core/kv_cache/block/sliding_window_block_manager.h"
 #include "core/kv_cache/manager/block_manager_pool.h"
 #include "core/kv_cache/manager/composite_block_manager.h"
 #include "core/kv_cache/storage/vmm_kv_page_allocator.h"
 #include "core/util/scope_guard.h"
+#include "core/util/utils.h"
 #include "framework/block/grouped_cache_test_utils.h"
 #include "framework/request/request.h"
 #include "framework/request/sequence.h"
@@ -439,7 +439,7 @@ BlockManagerPool::Options make_typed_cache_options() {
   constexpr uint32_t kBaseBlockSize = 128;
   constexpr uint32_t kWindow = 128;
   const uint32_t swa_blocks_per_seq =
-      static_cast<uint32_t>(get_swa_blocks_per_seq(kWindow, kBaseBlockSize));
+      static_cast<uint32_t>(util::ceil_div<int64_t>(kWindow, kBaseBlockSize));
 
   BlockManagerPool::Options opts;
   opts.num_blocks(4096)

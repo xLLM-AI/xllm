@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <unordered_set>
 
 #include "models/model_registry.h"
@@ -40,10 +41,13 @@ REGISTER_MODEL_ARGS_LOADER(phi3, [](const JsonReader& json, ModelArgs* args) {
   LOAD_ARG_OR(max_position_embeddings, "max_position_embeddings", 4096);
   LOAD_ARG_OR(rms_norm_eps, "rms_norm_eps", 1e-5);
   LOAD_ARG_OR(rope_theta, "rope_theta", 10000.0f);
-  SET_ARG(sliding_window,
-          json.value_or<bool>("use_sliding_window", /*default_value=*/true)
-              ? json.value_or<int32_t>("sliding_window", /*default_value=*/0)
-              : 0);
+  const int32_t sliding_window = load_sliding_window(json);
+  // Phi-3 counts only preceding tokens in its checkpoint window.
+  SET_ARG(
+      sliding_window,
+      sliding_window > 0 && sliding_window < std::numeric_limits<int32_t>::max()
+          ? sliding_window + 1
+          : sliding_window);
   LOAD_ARG_OR(attention_bias, "attention_bias", false);
   LOAD_ARG_OR(tie_word_embeddings, "tie_word_embeddings", false);
   LOAD_ARG_OR(bos_token_id, "bos_token_id", 1);

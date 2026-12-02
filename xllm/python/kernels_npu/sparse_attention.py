@@ -45,12 +45,6 @@ def supports_pool_key_indexer(head_dim: int, topk: int, pool_size: int) -> bool:
     )
 
 
-# Sparse mask mode for the fused pool-key indexer: per-batch right-down
-# causal masking over the paged pool blocks (same convention as C++'s
-# rightDownCausal = 3).
-POOL_KEY_INDEXER_MASK_MODE = 3
-
-
 def pool_key_indexer(
     query: torch.Tensor,
     pool_key: torch.Tensor,
@@ -67,7 +61,6 @@ def pool_key_indexer(
     block_table: torch.Tensor | None = None,
     layout_q: str = "BSND",
     layout_k: str = "BSND",
-    mask_mode: int = POOL_KEY_INDEXER_MASK_MODE,
     quant_mode: int = -1,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run CANN's fused pool-key indexer for supported layouts."""
@@ -204,7 +197,7 @@ def pool_key_indexer(
         layout_k=layout_k,
         topk=topk,
         pool_size=pool_size,
-        mask_mode=mask_mode,
+        mask_mode=3,
         quant_mode=quant_mode,
         return_value=return_value,
     )
@@ -304,14 +297,14 @@ def sparse_flash_attention_out(
     sparse_block_size: int,
     layout_query: str,
     layout_kv: str,
-    sparse_mode: int,
     output: torch.Tensor,
 ) -> torch.Tensor:
-    """Attend to selected blocks and write the output into ``output``."""
+    """Apply causal attention to selected blocks and write the output into ``output``."""
     _validate_sparse_attention_output(query, output)
+    sparse_mode = 3
     if (query_rope is None) != (key_rope is None):
         raise ValueError("query_rope and key_rope must both be present or absent")
-    if query_rope is not None and layout_query == "TND" and layout_kv == "PA_BSND" and sparse_mode == 3:
+    if query_rope is not None and layout_query == "TND" and layout_kv == "PA_BSND":
         return _dsa_attention.sparse_flash_attention_lse_out(
             query,
             key,
@@ -477,52 +470,81 @@ def dynamic_block_quant(
     )
 
 
+def write_mla_c8_kv_cache(
+    slot_mapping: torch.Tensor,
+    key_latent: torch.Tensor,
+    key_rope: torch.Tensor,
+    packed_cache: torch.Tensor,
+) -> None:
+    """Pack rows as int8 NoPE, bf16 RoPE, and fp32 scales."""
+    if key_rope.dtype != torch.bfloat16:
+        msg = f"SFA C8 packed rope path expects bf16 rope, got dtype={key_rope.dtype}."
+        raise RuntimeError(msg)
+    num_tokens = key_latent.size(0)
+    kv_lora = key_latent.size(-1)
+    rope_dim = key_rope.size(-1)
+    cache_head_dim = packed_cache.size(-1)
+    expected = kv_lora + 2 * rope_dim + 4 * (kv_lora // 128)
+    if cache_head_dim != expected:
+        msg = f"SFA C8 packed cache has {cache_head_dim} bytes/row, expected {expected}."
+        raise RuntimeError(msg)
+    nope, scales = dynamic_block_quant(
+        key_latent.contiguous().view(-1, 1, kv_lora),
+        dst_type=torch.int8,
+        row_block_size=1,
+        col_block_size=128,
+    )
+    packed = torch.cat(
+        (
+            nope.reshape(num_tokens, kv_lora),
+            key_rope.reshape(num_tokens, rope_dim).view(torch.int8),
+            scales.reshape(num_tokens, -1).view(torch.int8),
+        ),
+        dim=-1,
+    )
+    scatter_nd_update(
+        packed_cache.view(-1, cache_head_dim),
+        slot_mapping.clamp_min(0).reshape(-1, 1).to(torch.int32),
+        packed,
+    )
+
+
 def kv_quant_sparse_flash_attention(
     query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
+    query_rope: torch.Tensor,
+    packed_cache: torch.Tensor,
     sparse_indices: torch.Tensor,
     block_table: torch.Tensor | None,
     actual_seq_lengths_query: torch.Tensor | None,
     actual_seq_lengths_kv: torch.Tensor | None,
     scale_value: float,
-    sparse_block_size: int,
-    layout_query: str,
-    layout_kv: str,
-    sparse_mode: int,
-    attention_mode: int,
-    quant_scale_repo_mode: int,
-    tile_size: int,
-    key_quant_mode: int,
-    value_quant_mode: int,
-    rope_head_dim: int,
 ) -> torch.Tensor:
     """Attend to packed C8 KV rows with embedded RoPE values and scales."""
     return torch.ops.npu.npu_kv_quant_sparse_flash_attention(
-        query,
-        key,
-        value,
+        torch.cat((query, query_rope), dim=-1),
+        packed_cache,
+        packed_cache,
         sparse_indices,
         scale_value,
-        key_quant_mode,
-        value_quant_mode,
+        2,
+        2,
         block_table=block_table,
         actual_seq_lengths_query=actual_seq_lengths_query,
         actual_seq_lengths_kv=actual_seq_lengths_kv,
-        sparse_block_size=sparse_block_size,
-        layout_query=layout_query,
-        layout_kv=layout_kv,
-        sparse_mode=sparse_mode,
-        attention_mode=attention_mode,
-        quant_scale_repo_mode=quant_scale_repo_mode,
-        tile_size=tile_size,
-        rope_head_dim=rope_head_dim,
+        sparse_block_size=1,
+        layout_query="TND",
+        layout_kv="PA_BSND",
+        sparse_mode=3,
+        attention_mode=2,
+        quant_scale_repo_mode=1,
+        tile_size=128,
+        rope_head_dim=query_rope.size(-1),
     )
 
 
 __all__ = [
-    "POOL_KEY_INDEXER_MASK_MODE",
     "dynamic_block_quant",
+    "write_mla_c8_kv_cache",
     "kv_quant_sparse_flash_attention",
     "lightning_indexer",
     "lightning_indexer_out",

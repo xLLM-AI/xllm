@@ -139,7 +139,7 @@ void batch_chunked_prefill(const std::string& uri,
           : paged_kv_last_page_len.to(torch::kCPU);
 
   torch::Tensor qo_indptr_to_use;
-  if (qo_indptr.has_value()) {
+  if (qo_indptr.has_value() && qo_indptr->defined()) {
     qo_indptr_to_use = qo_indptr.value();
     VLOG(kGraphExecutorLogVerboseLevel)
         << "use provided qo_indptr in CUDA graph execution";

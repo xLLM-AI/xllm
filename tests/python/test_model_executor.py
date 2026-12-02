@@ -175,7 +175,7 @@ class TestCreateAttentionBackend:
             "model_type": "deepseek_v4",
             "compress_ratios": [1, 4, 128],
             "num_hidden_layers": 3,
-            "window_size": 128,
+            "sliding_window": 128,
             "index_topk": 512,
             "index_n_heads": 64,
             "index_head_dim": 128,
@@ -186,7 +186,6 @@ class TestCreateAttentionBackend:
 
         assert isinstance(backend, StubAttentionBackend)
         assert backend.init_kwargs["device"] is device
-        assert backend.init_kwargs["attn_head_dim"] == 512
         assert backend.init_kwargs["n_layers"] == 3
         assert backend.init_kwargs["compress_ratios"] == [1, 4, 128]
 
@@ -619,7 +618,6 @@ class TestDecodeAclGraphSpeculativeMetadata:
             q_seq_lens=torch.tensor([2, 2], dtype=torch.int32),
             q_seq_lens_host=torch.tensor([2, 2], dtype=torch.int32),
             decode_query_width=2,
-            num_speculative_tokens=1,
             is_target_verify=True,
             expanded_decode_metadata=SimpleNamespace(
                 enabled=True,
@@ -730,7 +728,7 @@ class TestDecodeAclGraphSpeculativeMetadata:
             torch.device("cpu"),
             max_batch=64,
             max_model_len=8,
-            num_speculative_tokens=3,
+            num_decode_tokens_per_req=4,
         )
         metadata = self._metadata()
         metadata.dp_execution_token_counts = (32, 64)
@@ -914,27 +912,19 @@ class TestDecodeAclGraphSpeculativeMetadata:
 
     @pytest.mark.parametrize("task_updates", [False, True])
     @pytest.mark.parametrize(
-        ("num_speculative_tokens", "is_draft", "with_embedding", "with_topk"),
-        [
-            (0, False, False, False),
-            (3, False, False, False),
-            (0, True, False, False),
-            (0, False, True, False),
-            (0, False, False, True),
-        ],
-        ids=["ordinary", "verify", "draft", "repair", "shared-topk"],
+        ("num_decode_tokens_per_req", "with_embedding", "with_topk"),
+        [(1, False, False), (4, False, False), (1, True, False), (1, False, True)],
+        ids=["ordinary", "speculative", "repair", "shared-topk"],
     )
     def test_replay_output_ownership_and_stream_ordering(
         self,
         task_updates: bool,
-        num_speculative_tokens: int,
-        is_draft: bool,
+        num_decode_tokens_per_req: int,
         with_embedding: bool,
         with_topk: bool,
     ) -> None:
         runner = self._runner()
-        runner.num_speculative_tokens = num_speculative_tokens
-        runner._is_spec_draft = is_draft
+        runner.num_decode_tokens_per_req = num_decode_tokens_per_req
         prepare_replay = MagicMock()
         runner.attention_backend.prepare_graph_replay = prepare_replay
         batch_size = 3
@@ -990,7 +980,7 @@ class TestDecodeAclGraphSpeculativeMetadata:
             )
 
         assert output.shape == (batch_size, 3)
-        detached = num_speculative_tokens > 0 or is_draft or with_embedding or with_topk
+        detached = num_decode_tokens_per_req > 1 or with_embedding or with_topk
         assert (output.data_ptr() != static_output.data_ptr()) == detached
         expected = output.clone()
         static_output.add_(100)
@@ -1146,8 +1136,6 @@ def test_runners_share_bound_layer_caches(mock_create: MagicMock) -> None:
 def test_cp_admission_preserves_model_specific_kv_support(model_type: str, kv_split: int) -> None:
     config = {
         "model_type": model_type,
-        "is_draft_engine": model_type == "glm_moe_dsa_mtp",
-        "speculative_algorithm": "MTP" if model_type == "glm_moe_dsa_mtp" else "",
         "cp_size": 2,
         "kv_split_size": kv_split,
         "instance_role": "PREFILL",
@@ -1158,19 +1146,6 @@ def test_cp_admission_preserves_model_specific_kv_support(model_type: str, kv_sp
     else:
         with pytest.raises(NotImplementedError, match="requires replicated KV caches"):
             _validate_npu_cp_model_config(config)
-
-
-@pytest.mark.parametrize(("is_draft", "algorithm"), [(False, "mtp"), (True, "eagle3")])
-def test_glm_cp_draft_admission_requires_mtp_draft_engine(is_draft: bool, algorithm: str) -> None:
-    config = {
-        "model_type": "glm_moe_dsa_mtp",
-        "is_draft_engine": is_draft,
-        "speculative_algorithm": algorithm,
-        "cp_size": 2,
-        "kv_split_size": 1,
-    }
-    with pytest.raises(NotImplementedError, match="does not support model_type"):
-        _validate_npu_cp_model_config(config)
 
 
 @pytest.mark.parametrize("model_type", ["glm5_next", "glm5_3_flash", "glm5_next_text"])
@@ -1266,7 +1241,7 @@ def test_cp_mtp_decode_acl_replays_persistent_rows_and_detaches_outputs() -> Non
 
     device = torch.device("npu:0")
     runner = DecodeAclGraphRunner(
-        _GraphModel(), _GraphBackend(), device, max_batch=4, max_model_len=16, num_speculative_tokens=3
+        _GraphModel(), _GraphBackend(), device, max_batch=4, max_model_len=16, num_decode_tokens_per_req=4
     )
     bindings: dict[tuple, tuple[int, ...]] = {}
     retained: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = []
@@ -1748,23 +1723,16 @@ def test_mtp_topk_routes_to_acl_graph(mock_create):
 
 @pytest.mark.parametrize(("backend", "expected_tiers"), [("llm", (4, 32, 129)), ("vlm", (129,))])
 def test_qwen_mtp_capacity_buckets_keep_vlm_on_host_lengths(backend: str, expected_tiers: tuple[int, ...]) -> None:
-    model = _FakeModel()
-    if backend == "vlm":
-        model.add_module("vision_model", nn.Identity())
-    with (
-        patch.object(model, "cfg", SimpleNamespace(num_experts=0), create=True),
-        patch("xllm.python.models.qwen3_5.Qwen3_5ForCausalLM", _FakeModel),
-        patch(
-            "xllm.python.model_executor.executor._create_attention_backend",
-            return_value=_PagedStubAttentionBackend(),
-        ),
+    with patch(
+        "xllm.python.model_executor.executor._create_attention_backend",
+        return_value=_PagedStubAttentionBackend(),
     ):
         executor = ModelExecutor(
-            model,
+            _FakeModel(),
             {
                 "model_type": "qwen3_5",
-                "speculative_algorithm": "mtp",
-                "num_speculative_tokens": 3,
+                "kv_capacity_mode": "host" if backend == "vlm" else "device",
+                "num_decode_tokens_per_req": 4,
                 "python_graph_backend": "aclgraph",
                 "max_position_embeddings": 512,
             },
@@ -1779,8 +1747,6 @@ def test_qwen_mtp_capacity_buckets_keep_vlm_on_host_lengths(backend: str, expect
 def test_kv_transfer_uses_eager_and_preserves_step_inputs(is_mtp: bool) -> None:
     config = {
         "model_type": "glm_moe_dsa_mtp" if is_mtp else "glm_moe_dsa",
-        "is_draft_engine": is_mtp,
-        "speculative_algorithm": "MTP" if is_mtp else "",
     }
     backend = StubAttentionBackend()
     with patch("xllm.python.model_executor.executor._create_attention_backend", return_value=backend):
@@ -1842,7 +1808,7 @@ def test_acl_graph_capacity_preserves_complete_decode_requests(dp_size: int, loc
             _FakeModel(),
             {
                 "dp_size": dp_size,
-                "num_speculative_tokens": 3,
+                "num_decode_tokens_per_req": 4,
                 "python_graph_backend": "aclgraph",
                 "max_position_embeddings": 128,
             },
@@ -1858,15 +1824,14 @@ def test_acl_graph_capacity_preserves_complete_decode_requests(dp_size: int, loc
 @pytest.mark.parametrize("layer_synchronized", [False, True])
 def test_context_kv_eager_fallback_keeps_cache_and_synchronizer(layer_synchronized: bool) -> None:
     config = {
-        "is_draft_engine": True,
-        "speculative_algorithm": "DFlash",
-        "num_speculative_tokens": 2,
+        "num_decode_tokens_per_req": 3,
         "python_graph_backend": "aclgraph",
         "max_position_embeddings": 128,
     }
     model = _FakeModel()
     hidden = torch.zeros(1, 4)
     expected_success = not layer_synchronized
+    model.model.context_projection_weight = hidden
     model.model.write_context_kv = MagicMock(return_value=hidden if expected_success else None)
     with patch("xllm.python.model_executor.executor._create_attention_backend", return_value=StubAttentionBackend()):
         executor = ModelExecutor(model, config, max_seqs_per_batch=2)
@@ -1913,7 +1878,7 @@ class TestDecodeAclGraphWidthKeying:
             torch.device("cpu"),
             max_batch=16,
             max_model_len=8,
-            num_speculative_tokens=3,
+            num_decode_tokens_per_req=4,
         )
         runner._has_linear_cache = True
         runner._enable_decode_no_padding = False
@@ -1934,16 +1899,11 @@ class TestDecodeAclGraphWidthKeying:
         )
 
 
-@pytest.mark.parametrize(
-    ("algorithm", "model_type", "query_width"),
-    [("DFlash", "DFlashDraftModel", 3), ("DFlash2", "DFlash2DraftModel", 3), ("DSpark", "DSparkDraftModel", 2)],
-)
-def test_block_diffusion_draft_replays_acl_graph(algorithm: str, model_type: str, query_width: int) -> None:
+@pytest.mark.parametrize("query_width", [2, 3])
+def test_block_diffusion_draft_replays_acl_graph(query_width: int) -> None:
     config = {
-        "model_type": model_type,
-        "is_draft_engine": True,
-        "speculative_algorithm": algorithm,
-        "num_speculative_tokens": 2,
+        "num_decode_tokens_per_req": 3,
+        "max_decode_tokens": 2 * query_width,
         "max_position_embeddings": 128,
         "enable_graph": True,
         "python_graph_backend": "aclgraph",

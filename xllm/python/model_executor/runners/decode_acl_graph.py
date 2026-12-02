@@ -183,22 +183,19 @@ class DecodeAclGraphRunner(AclGraphRunner):
         max_model_len: int,
         dp_size: int = 1,
         dp_rank: int = 0,
-        num_speculative_tokens: int = 0,
+        num_decode_tokens_per_req: int = 1,
         enable_mega_moe_token_mask: bool = False,
         *,
-        is_spec_draft: bool = False,
-        speculative_algorithm: str = "",
         enable_graph_mode_decode_no_padding: bool = False,
-        kv_capacity_mode: Literal["host", "device"] | None = None,
+        kv_capacity_mode: Literal["host", "device", "fixed_device"] | None = None,
     ) -> None:
         super().__init__(model, attention_backend, device)
         self.dp_size = dp_size
         self.dp_rank = dp_rank
         self.max_batch = (max_batch + dp_size - 1) // dp_size
         self.max_model_len = max_model_len
-        self.num_speculative_tokens = num_speculative_tokens
-        self._is_spec_draft = is_spec_draft
-        self.captures_kv_writes = is_spec_draft and speculative_algorithm.lower() in ("dflash", "dflash2", "dspark")
+        self.num_decode_tokens_per_req = num_decode_tokens_per_req
+        self.captures_kv_writes = False
         self._max_capture_tokens: int | None = getattr(model, "graph_capture_token_limit", None)
         self._enable_decode_no_padding = enable_graph_mode_decode_no_padding
         # New exact shapes can arrive while native input preparation copies
@@ -213,7 +210,8 @@ class DecodeAclGraphRunner(AclGraphRunner):
         self._kv_capacity_graphs = kv_capacity_mode is not None
         if self._kv_capacity_graphs and dp_size != 1:
             raise ValueError("KV-capacity ACL graphs require DP size one")
-        self._device_kv_lengths = kv_capacity_mode == "device"
+        self._device_kv_lengths = kv_capacity_mode in ("device", "fixed_device")
+        self._fixed_graph_kv_bound = kv_capacity_mode == "fixed_device"
         self._has_index_cache = False
         self._has_linear_cache = False
         self._model_owns_linear_spec_verify = any(
@@ -239,14 +237,14 @@ class DecodeAclGraphRunner(AclGraphRunner):
         # Compressed-tail signature is fixed after bind; cache it once instead
         # of rescanning every layer cache on each decode step.
         self._uses_compressed_kpool_tail = any(is_compact_kpool_tail(cache.kpool_tail) for cache in layer_caches)
-        if self.captures_kv_writes:
-            self.captures_kv_writes = all(
-                cache.key is not None and cache.value is not None and cache.swa is None for cache in layer_caches
-            )
+        self.captures_kv_writes = (
+            all(cache.key is not None and cache.value is not None and cache.swa is None for cache in layer_caches)
+            and getattr(self.model, "context_projection_weight", None) is not None
+        )
 
     @torch.inference_mode()
     def _capture_kv_write_variants(self, metadata: AttentionMetadata) -> None:
-        max_rows = cast("torch.Tensor", metadata.q_seq_lens).numel() * (self.num_speculative_tokens + 1)
+        max_rows = cast("torch.Tensor", metadata.q_seq_lens).numel() * self.num_decode_tokens_per_req
         missing_rows = [
             1 << power for power in reversed(range((max_rows - 1).bit_length() + 1)) if (1 << power) not in self._graphs
         ]
@@ -555,10 +553,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
         if max_kv_cap <= 0 or page_size <= 0 or max_kv_cap % page_size:
             return False
         if self.dp_size > 1:
-            # Draft iterations advance KV without refreshing the shared host plan.
-            if self._is_spec_draft:
-                return False
-            global_kv_lengths = getattr(metadata, "dp_global_kv_max_seq_lens", None)
+            global_kv_lengths: Sequence[int] | None = getattr(metadata, "dp_global_kv_max_seq_lens", None)
             if global_kv_lengths is None:
                 return False
             if not isinstance(global_kv_lengths, Sequence):
@@ -573,7 +568,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
                 raise RuntimeError("DP index-history lengths must be nonnegative host integers")
             # All ranks, including dummy ranks, decide from the same logical history.
             # Target verify appends rows after the scheduler publishes its plan.
-            max_verify_kv = max(global_kv_lengths) + self.num_speculative_tokens
+            max_verify_kv = max(global_kv_lengths) + self.num_decode_tokens_per_req - 1
             return max_verify_kv <= max_kv_cap
 
         return block_table.shape[1] * self._logical_page_size <= max_kv_cap
@@ -1155,10 +1150,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
                 entry.static_output,
                 batch_size,
                 detach=(
-                    (
-                        entry.execution_state.serial_buffers is not None
-                        and (self.num_speculative_tokens > 0 or self._is_spec_draft)
-                    )
+                    (entry.execution_state.serial_buffers is not None and self.num_decode_tokens_per_req > 1)
                     or input_embedding is not None
                     or mtp_topk_indices is not None
                 ),
@@ -1525,7 +1517,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
                 if kv_capacity_pages and not self._device_kv_lengths
                 else None
             ),
-            fixed_graph_kv_bound=self._device_kv_lengths and self._is_spec_draft,
+            fixed_graph_kv_bound=self._fixed_graph_kv_bound,
             slot_mapping=self._allocate_static_tensor(
                 "slot_mapping",
                 (padded_batch_size,),
@@ -1591,8 +1583,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
             dp_is_decode=(1,) * self.dp_size if self.dp_size > 1 else (),
             is_dummy=bool(getattr(metadata, "is_dummy", False)),
             decode_query_width=getattr(metadata, "decode_query_width", None),
-            num_speculative_tokens=getattr(metadata, "num_speculative_tokens", 0),
-            is_target_verify=is_expanded and not self._is_spec_draft,
+            is_target_verify=is_expanded and bool(getattr(metadata, "is_target_verify", False)),
             kpool_query_lens=kpool_query_lens,
             kpool_query_lens_device=(
                 torch.tensor(kpool_query_lens, dtype=torch.int32, device=device) if kpool_query_lens else None
@@ -2304,7 +2295,6 @@ class DecodeAclGraphRunner(AclGraphRunner):
             kv_seq_lens=static_kv_lens,
             decode_kv_per_request=True,
             decode_query_width=query_width,
-            num_speculative_tokens=getattr(metadata, "num_speculative_tokens", 0),
             dp_execution_token_counts=(token_count,) * self.dp_size if self.dp_size > 1 else (),
             dp_is_decode=(1,) * self.dp_size if self.dp_size > 1 else (),
         )

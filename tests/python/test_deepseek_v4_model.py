@@ -64,7 +64,6 @@ _DSV4_CONFIG = {
     "o_lora_rank": 1024,
     "o_groups": 8,
     "compress_ratios": [0, 4, 128, 4],
-    "window_size": 128,
     "sliding_window": 128,
     "index_head_dim": 128,
     "index_n_heads": 64,

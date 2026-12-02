@@ -74,15 +74,13 @@ LLMMaster::LLMMaster(const Options& options)
       << "Failed to load model args from " << options_.model_path();
   const std::string& model_type = model_args_.model_type();
   options_.validate(model_type);
+  validate_layerwise_split_size_startup_config(options_, model_type);
   options_.enable_mla(model_args_.enable_mla());
-  const bool use_ssm_engine = SpeculativeConfig::uses_ssm_engine(
-      options_.draft_model_path().value_or(""),
-      options_.speculative_algorithm(),
-      options_.num_speculative_tokens());
+  const bool use_ssm_engine = options_.num_speculative_tokens() > 0;
   const EngineType engine_type =
       use_ssm_engine ? EngineType::SSM : EngineType::LLM;
-  const std::optional<std::string> cp_error = validate_context_parallel_config(
-      options_, engine_type, model_type, options_.nnodes());
+  const std::optional<std::string> cp_error =
+      validate_context_parallel_config(options_, engine_type, model_type);
   CHECK(!cp_error.has_value()) << cp_error.value();
   const std::optional<std::string> speculative_error =
       ModelConfig::validate_python_speculative_decode(
@@ -91,8 +89,6 @@ LLMMaster::LLMMaster(const Options& options)
           options_.num_speculative_tokens(),
           options_.speculative_algorithm());
   CHECK(!speculative_error.has_value()) << speculative_error.value();
-  validate_layerwise_split_size_startup_config(
-      options_, model_type, options_.nnodes());
 
   if (options_.host_blocks_factor() > 1.0) {
     const bool supports_host_offload =
