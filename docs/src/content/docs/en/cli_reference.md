@@ -278,7 +278,7 @@ Current support covers ordinary non-PD text inference with prefix caching enable
 | `dit_enable_vae_tiling` | `bool` | `false` | Whether to enable VAE tiling. Currently only supported for `qwen-image-edit-plus`. |
 | `dit_vae_image_size` | `int64` | `1048576` | Qwen-Image-Edit-Plus VAE image size used to calculate dimensions. |
 | `dit_sparse_attention_enabled` | `bool` | `false` | Whether to enable block-wise sparse attention / RainFusion for WAN. |
-| `dit_h3_video_vae_fp16` | `bool` | `false` | Use FP16 autocast for the Python MiniMax-H3 video VAE on NPU. Checkpoint weights and audio VAE precision stay FP32. |
+| `dit_minimax_h3_video_vae_fp16` | `bool` | `false` | Use FP16 autocast for the Python MiniMax-H3 video VAE on NPU. Checkpoint weights and audio VAE precision stay FP32. |
 | `dit_sparse_attention_sparsity` | `double` | `0.5` | Sparse attention sparsity ratio in `[0.0, 1.0)`. `0.0` means dense attention, `0.5` drops 50 percent of blocks. |
 | `dit_sparse_attention_pool_size` | `int64` | `128` | Sparse attention pooling window size for block-wise mask generation. |
 | `dit_sparse_attention_sparse_start_step` | `int64` | `0` | Sparse attention step index to start sparse attention. Steps before this use dense attention. |
