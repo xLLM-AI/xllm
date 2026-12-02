@@ -30,7 +30,7 @@ python -m xllm.launch_server serve --binary-path="$XLLM_BINARY" \
   --nnodes=4 --backend=dit --model="$MODEL_PATH" --model_id=wan21-i2v \
   --model_impl=python --tp_size=2 --sp_size=2 --cfg_size=1 --vae_size=1 \
   --text_encoder_tp_size=1 --max_requests_per_batch=1 \
-  --dit_cache_policy=None --enable_graph=false --enable_rolling_load=false \
+  --enable_graph=false --enable_rolling_load=false \
   --dit_laser_attention_enabled=false --dit_sparse_attention_enabled=false \
   --master_node_addr=127.0.0.1:19885 --host=127.0.0.1 --port=8000 \
   --max_body_size=2147483648 --logtostderr=true
@@ -66,7 +66,7 @@ CFG、DP、VAE 和文本编码器 TP 均设为 1。VAE 使用 FP32 完整空间�
 Python Wan2.1 I2V 的 480P、720P 均支持 Cache-DiT。源码安装需要额外安装
 `cache-dit==1.5.1`，NPU Docker 依赖已包含该版本。
 `python setup.py install` 不会安装依赖。Cache-DiT 默认关闭，要求权重常驻、
-eager 执行和 `dit_cache_policy=None`。
+eager 执行。
 
 使用 `--enable_cache_dit=true` 开启。
 `--cache_dit_config=/path/to/cache.json` 可以设置服务默认参数，例如：

@@ -43,17 +43,8 @@ class DiTConfig final {
     static const OptionCategory kOptionCategory = {
         "DiT MODEL OPTIONS",
         {"max_requests_per_batch",
-         "dit_cache_policy",
          "enable_cache_dit",
          "cache_dit_config",
-         "dit_cache_warmup_steps",
-         "dit_cache_n_derivatives",
-         "dit_cache_skip_interval_steps",
-         "dit_cache_residual_diff_threshold",
-         "dit_cache_start_steps",
-         "dit_cache_end_steps",
-         "dit_cache_start_blocks",
-         "dit_cache_end_blocks",
          "dit_sp_communication_overlap",
          "dit_debug_print",
          "dit_laser_attention_enabled",
@@ -76,24 +67,6 @@ class DiTConfig final {
   PROPERTY(bool, enable_cache_dit) = false;
   PROPERTY(std::string, cache_dit_config);
   PROPERTY(CacheDiTConfig, cache_dit_params);
-
-  PROPERTY(std::string, dit_cache_policy) = "TaylorSeer";
-
-  PROPERTY(int64_t, dit_cache_warmup_steps) = 0;
-
-  PROPERTY(int64_t, dit_cache_n_derivatives) = 3;
-
-  PROPERTY(int64_t, dit_cache_skip_interval_steps) = 3;
-
-  PROPERTY(double, dit_cache_residual_diff_threshold) = 0.09;
-
-  PROPERTY(int64_t, dit_cache_start_steps) = 5;
-
-  PROPERTY(int64_t, dit_cache_end_steps) = 5;
-
-  PROPERTY(int64_t, dit_cache_start_blocks) = 5;
-
-  PROPERTY(int64_t, dit_cache_end_blocks) = 5;
 
   PROPERTY(bool, dit_sp_communication_overlap) = true;
 

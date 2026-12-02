@@ -260,17 +260,8 @@ Current support covers ordinary non-PD text inference with prefix caching enable
 | Parameter | Type | Default | Description |
 |:----------|:-----|:--------|:------------|
 | `max_requests_per_batch` | `int32` | `1` | Maximum number of requests per batch. |
-| `dit_cache_policy` | `string` | `"TaylorSeer"` | DiT cache policy, for example `None`, `FBCache`, `TaylorSeer`, `FBCacheTaylorSeer`, or `ResidualCache`. |
-| `enable_cache_dit` | `bool` | `false` | Enable optional Cache-DiT for Python MiniMax-H3 T2VA and Wan2.1 I2V eager execution. Requires resident weights and `dit_cache_policy=None`. |
+| `enable_cache_dit` | `bool` | `false` | Enable optional Cache-DiT for Python MiniMax-H3 T2VA and Wan2.1 I2V eager execution. Requires resident weights. |
 | `cache_dit_config` | `string` | `""` | JSON file containing Cache-DiT parameter overrides. Request fields override these values. |
-| `dit_cache_warmup_steps` | `int64` | `0` | Number of warmup steps. |
-| `dit_cache_n_derivatives` | `int64` | `3` | Number of derivatives to use in TaylorSeer. |
-| `dit_cache_skip_interval_steps` | `int64` | `3` | Refresh interval for `TaylorSeer` and `ResidualCache`; must be greater than `0`. For `TaylorSeer`, `1` computes every step. Ignored by other policies. |
-| `dit_cache_residual_diff_threshold` | `double` | `0.09` | Residual difference threshold for cache reuse. |
-| `dit_cache_start_steps` | `int64` | `5` | Number of steps to skip at the start. |
-| `dit_cache_end_steps` | `int64` | `5` | Number of steps to skip at the end. |
-| `dit_cache_start_blocks` | `int64` | `5` | Number of blocks to skip at the start. |
-| `dit_cache_end_blocks` | `int64` | `5` | Number of blocks to skip at the end. |
 | `dit_sp_communication_overlap` | `bool` | `true` | Whether to overlap communication and computation for sequence parallelism. |
 | `dit_debug_print` | `bool` | `false` | Whether to print debug information for DiT models. |
 | `dit_generation_image_area_max` | `int64` | `0` | Maximum allowed image area (`width * height`) for image generation requests. `0` means no limit. |

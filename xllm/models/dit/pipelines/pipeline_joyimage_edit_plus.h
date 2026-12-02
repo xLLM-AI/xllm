@@ -28,7 +28,6 @@ limitations under the License.
 
 #include "core/framework/config/dit_config.h"
 #include "core/framework/config/kernel_config.h"
-#include "core/framework/dit_cache/dit_cache.h"
 #include "core/framework/model/dit_model_output.h"
 #include "core/framework/model/dit_model_params.h"
 #include "core/framework/model/model_params_view.h"
@@ -79,7 +78,6 @@ class JoyImageEditPlusPipelineImpl : public torch::nn::Module,
     const ModelArgs& transformer_model_args =
         context.get_model_args("transformer");
     in_channels_ = transformer_model_args.in_channels();
-    num_layers_ = transformer_model_args.num_layers();
     const int64_t hidden_size = transformer_model_args.hidden_size();
     const int64_t num_heads = transformer_model_args.num_attention_heads();
     CHECK_EQ(hidden_size % num_heads, 0)
@@ -387,8 +385,6 @@ class JoyImageEditPlusPipelineImpl : public torch::nn::Module,
     scheduler_->set_timesteps(num_inference_steps, device_);
     scheduler_->set_begin_index(0);
     auto timesteps = scheduler_->timesteps();
-    DiTCache::get_instance().set_context({/*infer_steps=*/num_inference_steps,
-                                          /*num_blocks=*/num_layers_});
 
     TransformerForwardContext prompt_transformer_context =
         prepare_transformer_context(batch_size,
@@ -418,12 +414,8 @@ class JoyImageEditPlusPipelineImpl : public torch::nn::Module,
           const TransformerForwardContext& transformer_context =
               is_positive ? prompt_transformer_context
                           : negative_transformer_context;
-          return transformer_forward(latents,
-                                     t_expand,
-                                     encoder_hidden_states,
-                                     transformer_context,
-                                     /*use_cfg=*/!is_positive,
-                                     /*step_index=*/i + 1);
+          return transformer_forward(
+              latents, t_expand, encoder_hidden_states, transformer_context);
         });
         auto comb = uncond + guidance_scale * (cond - uncond);
         // Norm-rescale (diffusers): comb * (||cond|| / ||comb||) over channel
@@ -435,12 +427,8 @@ class JoyImageEditPlusPipelineImpl : public torch::nn::Module,
         noise_pred = comb * (cond_norm / noise_norm.clamp_min(1e-6));
       } else {
         torch::Tensor t_expand = t.repeat({batch_size});
-        noise_pred = transformer_forward(latents,
-                                         t_expand,
-                                         prompt_embeds,
-                                         prompt_transformer_context,
-                                         /*use_cfg=*/false,
-                                         /*step_index=*/i + 1);
+        noise_pred = transformer_forward(
+            latents, t_expand, prompt_embeds, prompt_transformer_context);
       }
 
       latents = scheduler_->step(noise_pred, t, latents).to(latents.dtype());
@@ -722,17 +710,13 @@ class JoyImageEditPlusPipelineImpl : public torch::nn::Module,
       const torch::Tensor& hidden_states,
       const torch::Tensor& timestep,
       const torch::Tensor& encoder_hidden_states,
-      const TransformerForwardContext& forward_context,
-      bool use_cfg,
-      int64_t step_index) {
+      const TransformerForwardContext& forward_context) {
     return transformer_->forward(hidden_states,
                                  timestep,
                                  encoder_hidden_states,
                                  forward_context.rope_cos,
                                  forward_context.rope_sin,
-                                 forward_context.attention_mask,
-                                 use_cfg,
-                                 step_index);
+                                 forward_context.attention_mask);
   }
 
   TransformerForwardContext prepare_transformer_context(
@@ -913,7 +897,6 @@ class JoyImageEditPlusPipelineImpl : public torch::nn::Module,
   std::vector<KVCache> text_encoder_empty_kv_caches_;
 
   int64_t in_channels_;
-  int64_t num_layers_;
   int64_t head_dim_;
   int64_t theta_;
   int64_t patch_t_, patch_h_, patch_w_;
