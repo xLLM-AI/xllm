@@ -23,6 +23,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "core/distributed_runtime/runtime_options_creator.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/scheduler_config.h"
@@ -1892,7 +1893,7 @@ TEST(KVCacheEstimationTest,
   EXPECT_EQ(no_prefix_capacity.swa_count(), 50);
 }
 
-TEST(KVCacheEstimationTest, RuntimePrefillSettingsControlSwaBurstReservation) {
+TEST(KVCacheEstimationTest, InstancePrefillSettingsControlSwaBurstReservation) {
   ModelArgs model_args;
   model_args.model_type("deepseek_v4")
       .n_layers(3)
@@ -1900,7 +1901,7 @@ TEST(KVCacheEstimationTest, RuntimePrefillSettingsControlSwaBurstReservation) {
       .index_head_dim(8)
       .window_size(257)
       .compress_ratios({1, 4, 128});
-  runtime::Options options;
+  Options options;
   options.block_size(128)
       .max_seqs_per_batch(4)
       .max_tokens_per_batch(16384)
@@ -1919,22 +1920,26 @@ TEST(KVCacheEstimationTest, RuntimePrefillSettingsControlSwaBurstReservation) {
     SchedulerConfig::get_instance().enable_dp_fair_token_budget(!fair);
     options.enable_dp_fair_token_budget(fair);
     const KVCacheCapacity capacity =
-        KVCacheEstimator(model_args).estimate(options, context);
+        KVCacheEstimator(model_args)
+            .estimate(create_runtime_options(options, {}), context);
     EXPECT_EQ(capacity.swa_count(), fair ? 50 : 146);
   }
   options.max_tokens_per_chunk_for_prefill(-1);
   const KVCacheCapacity automatic_capacity =
-      KVCacheEstimator(model_args).estimate(options, context);
+      KVCacheEstimator(model_args)
+          .estimate(create_runtime_options(options, {}), context);
   EXPECT_EQ(automatic_capacity.swa_count(), 146);
   options.max_tokens_per_chunk_for_prefill(4096).enable_chunked_prefill(false);
   const KVCacheCapacity full_prefill_capacity =
-      KVCacheEstimator(model_args).estimate(options, context);
+      KVCacheEstimator(model_args)
+          .estimate(create_runtime_options(options, {}), context);
   EXPECT_EQ(full_prefill_capacity.swa_count(), 146);
   options.enable_chunked_prefill(true);
   // Multimodal capacity retains the existing full-budget estimate.
   context.is_multimodal = true;
   const KVCacheCapacity capacity =
-      KVCacheEstimator(model_args).estimate(options, context);
+      KVCacheEstimator(model_args)
+          .estimate(create_runtime_options(options, {}), context);
   EXPECT_EQ(capacity.swa_count(), 146);
   SchedulerConfig::get_instance() = saved_config;
 }

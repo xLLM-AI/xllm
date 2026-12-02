@@ -102,7 +102,6 @@ TEST_P(RuntimeOptionsCreatorTest, UsesResolvedConfigAtConstruction) {
       .enable_graph_vmm_pool(true)
       .enable_graph_mm_encoder(true)
       .mm_encoder_graph_capture_shapes(12);
-  SchedulerConfig::get_instance().enable_dp_fair_token_budget(false);
 
   const runtime::Options actual = create_runtime_options(options_, {});
   ModelConfig::get_instance().model_impl("");
@@ -116,7 +115,20 @@ TEST_P(RuntimeOptionsCreatorTest, UsesResolvedConfigAtConstruction) {
   EXPECT_TRUE(actual.enable_graph_vmm_pool());
   EXPECT_TRUE(actual.enable_graph_mm_encoder());
   EXPECT_EQ(actual.mm_encoder_graph_capture_shapes(), 12);
-  EXPECT_FALSE(actual.enable_dp_fair_token_budget());
+}
+
+TEST_P(RuntimeOptionsCreatorTest, DpFairTokenBudgetUsesInstanceOptions) {
+  for (const bool enabled : {false, true}) {
+    SCOPED_TRACE(enabled);
+    options_.enable_dp_fair_token_budget(enabled);
+    SchedulerConfig::get_instance().enable_dp_fair_token_budget(!enabled);
+
+    const runtime::Options actual = create_runtime_options(options_, {});
+    options_.enable_dp_fair_token_budget(!enabled);
+    SchedulerConfig::get_instance().enable_dp_fair_token_budget(enabled);
+
+    EXPECT_EQ(actual.enable_dp_fair_token_budget(), enabled);
+  }
 }
 
 TEST_P(RuntimeOptionsCreatorTest, JsonObjectOutputUsesInstanceOptions) {

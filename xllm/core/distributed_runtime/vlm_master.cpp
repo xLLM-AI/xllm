@@ -139,8 +139,6 @@ std::optional<std::string> join_message_texts(
 VLMMaster::VLMMaster(const Options& options)
     : Master(options), master_status_(options.master_status()) {
   const SchedulerConfig& scheduler_config = SchedulerConfig::get_instance();
-  const bool enable_dp_fair_token_budget =
-      scheduler_config.enable_dp_fair_token_budget();
   const std::string model_type =
       get_model_type(options_.model_path(), options_.backend());
   options_.enable_mla(should_enable_mla(model_type, options_.backend()));
@@ -305,7 +303,7 @@ VLMMaster::VLMMaster(const Options& options)
       .starve_threshold(scheduler_config.starve_threshold())
       .enable_disagg_pd(options_.enable_disagg_pd())
       .enable_chunked_prefill(options_.enable_chunked_prefill())
-      .enable_dp_fair_token_budget(enable_dp_fair_token_budget)
+      .enable_dp_fair_token_budget(options_.enable_dp_fair_token_budget())
       .instance_name(options_.instance_name())
       .instance_role(options_.instance_role())
       .kv_cache_transfer_mode(options_.kv_cache_transfer_mode())
