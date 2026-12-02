@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "llm_engine.h"
+#include "core/distributed_runtime/llm_engine.h"
 
 #include <absl/strings/str_format.h>
 #include <absl/time/clock.h>
@@ -26,7 +26,6 @@ limitations under the License.
 #include <chrono>
 #include <cstdint>
 #include <limits>
-#include <map>
 #include <memory>
 #include <utility>
 
@@ -412,45 +411,8 @@ bool LLMEngine::allocate_kv_cache(
     // model with only SWA tensors does not pretend to own logical prefixes.
     options.enable_prefix_cache(false).enable_vmm_kvcache(false);
   } else if (host_blocks_factor > 1.0) {
-    // Translate a composite cache capacity into typed Host pools. The
-    // hierarchy layer consumes only this BlockType map and does not need to
-    // identify the model that produced the layout.
-    if (is_deepseek_v4_family(model_type) || enable_state_cache) {
-      std::map<BlockType, uint32_t> host_capacities;
-      if (!is_deepseek_v4_family(model_type)) {
-        host_capacities.emplace(
-            BlockType::KV,
-            static_cast<uint32_t>(scale_host_block_count(
-                kv_cache_cap.n_blocks(), host_blocks_factor)));
-      }
-      if (enable_state_cache) {
-        host_capacities.emplace(
-            /*key=*/BlockType::LINEAR,
-            static_cast<uint32_t>(scale_host_block_count(
-                kv_cache_cap.num_linear_state_blocks(), host_blocks_factor)));
-      }
-      uint32_t host_c128_blocks = 0;
-      if (kv_cache_cap.c128_count() > 0) {
-        host_c128_blocks = static_cast<uint32_t>(scale_host_block_count(
-            kv_cache_cap.c128_count(), host_blocks_factor));
-        host_capacities.emplace(BlockType::C128, host_c128_blocks);
-      }
-      if (kv_cache_cap.swa_count() > 0) {
-        CHECK_GT(host_c128_blocks, 0u)
-            << "DSV4 Host SWA capacity requires a positive C128 capacity.";
-        host_capacities.emplace(BlockType::SWA, host_c128_blocks);
-      }
-      if (kv_cache_cap.c4_count() > 0) {
-        host_capacities.emplace(
-            BlockType::C4,
-            static_cast<uint32_t>(scale_host_block_count(
-                kv_cache_cap.c4_count(), host_blocks_factor)));
-      }
-      options.host_num_blocks_by_type(std::move(host_capacities));
-    } else {
-      options.host_num_blocks(static_cast<uint32_t>(
-          scale_host_block_count(kv_cache_cap.n_blocks(), host_blocks_factor)));
-    }
+    options.host_num_blocks_by_type(
+        build_host_cache_block_counts(kv_cache_cap, host_blocks_factor));
     options.enable_host_offload(true);
   }
 

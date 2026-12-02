@@ -87,6 +87,13 @@ std::optional<std::string> validate_context_parallel_config(
     return "cp_size must be greater than or equal to 1";
   }
 
+  // Only existing text decoder implementations have CP/DCP contracts. A VLM
+  // worker may execute these decoders without a vision encoder.
+  if (engine_type == EngineType::VLM &&
+      ModelRegistry::get_model_backend(model_type) == "llm") {
+    engine_type = EngineType::LLM;
+  }
+
   const ParallelConfig& parallel_config = ParallelConfig::get_instance();
   if (parallel_config.kv_split_size() < 0) {
     return "kv_split_size must be nonnegative; 0 follows cp_size";
@@ -129,7 +136,8 @@ std::optional<std::string> validate_context_parallel_config(
       }
       const EPLBConfig& eplb_config = EPLBConfig::get_instance();
       const bool supported_runtime =
-          effective_backend == "TORCH" && engine_type == EngineType::LLM &&
+          effective_backend == "TORCH" &&
+          (engine_type == EngineType::LLM || engine_type == EngineType::VLM) &&
           options.task_type() == "generate" && options.ep_size() == 1 &&
           !options.enable_eplb().value_or(eplb_config.enable_eplb()) &&
           options.expert_parallel_degree().value_or(
@@ -149,7 +157,7 @@ std::optional<std::string> validate_context_parallel_config(
           ExecutionConfig::get_instance().enable_fia_decode() &&
           is_npu_model_dcp_capable(resolved_name);
       if (!supported_runtime) {
-        return "Qwen3.5 DCP supports only replicated-GQA local NPU TORCH LLM "
+        return "Qwen3.5 DCP supports only replicated-GQA local NPU TORCH "
                "generation without CP, EP/EPLB, host/KVStore/VirtualMemory "
                "offload, "
                "P/D, or speculative decoding, and requires "

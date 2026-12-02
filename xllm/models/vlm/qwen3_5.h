@@ -44,7 +44,7 @@ limitations under the License.
 #include "core/layers/qwen3_5_decoder_layer.h"
 #include "core/layers/qwen3_vision_layer.h"
 #include "models/llm/llm_model_base.h"
-#include "qwen3_vl.h"
+#include "models/vlm/qwen3_vl.h"
 #endif
 
 namespace xllm {
@@ -281,9 +281,16 @@ TORCH_MODULE(Qwen3_5ForConditionalGeneration);
     return args->mm_hidden_size() / args->mm_num_attention_heads();            \
   })
 
-// qwen3_5/qwen3_5_moe are multimodal entry points. On NPU, text-only serving
-// uses qwen3_5_text/qwen3_5_moe_text from llm/qwen3_5.h because the VLM
-// request protocol currently requires array-form chat content.
+// Multimodal entry points reuse the Qwen3.5 text decoder and retain its
+// DCP attention contract.
+#if defined(USE_NPU)
+const bool kQwen35VlmDcpRegistered = []() {
+  ModelRegistry::register_dcp_capability("qwen3_5");
+  ModelRegistry::register_dcp_capability("qwen3_5_moe");
+  return true;
+}();
+#endif
+
 REGISTER_CAUSAL_VLM_MODEL(qwen3_5, Qwen3_5ForConditionalGeneration);
 REGISTER_MPOSITION_GENERATOR(qwen3_5, Qwen3VLMPositionGenerator);
 using Qwen35MultimodalProcessor = MultimodalProcessor<Qwen3VLPromptProcessor,

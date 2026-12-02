@@ -100,6 +100,7 @@ class VLMEngine : public Engine {
   // common frequently used args
   uint32_t dp_size_;
   uint32_t worker_clients_num_;
+  uint32_t dp_local_size_;
   uint32_t dp_local_tp_size_;
 
   std::shared_ptr<DistributedWorkerManager> distributed_worker_manager_ =

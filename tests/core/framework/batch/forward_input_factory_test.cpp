@@ -379,8 +379,11 @@ TYPED_TEST(ForwardInputFactoryTypedTest,
         const auto& mask = input.input_params.expert.eplb_decode_token_mask;
         EXPECT_EQ(mask.defined(), enable_eplb);
         if (enable_eplb) {
-          EXPECT_TRUE(torch::equal(
-              mask, torch::tensor({false, false, true}, torch::kBool)));
+          EXPECT_TRUE(torch::equal(mask.cpu(),
+                                   torch::tensor({false, false, true},
+                                                 torch::TensorOptions()
+                                                     .dtype(torch::kBool)
+                                                     .device(torch::kCPU))));
         }
         proto::PackedForwardInput packed;
         ASSERT_TRUE(input.to_packed_proto(&packed));
@@ -394,7 +397,7 @@ TYPED_TEST(ForwardInputFactoryTypedTest,
             decoded.input_params.expert.eplb_decode_token_mask;
         EXPECT_EQ(decoded_mask.defined(), enable_eplb);
         if (enable_eplb) {
-          EXPECT_TRUE(torch::equal(decoded_mask, mask));
+          EXPECT_TRUE(torch::equal(decoded_mask.cpu(), mask.cpu()));
         }
       }
     }
@@ -996,7 +999,7 @@ TEST(ForwardInputFactoryTest, TracksEmbeddingGenerationAcrossBatchSteps) {
       first_generation);
 }
 
-TEST(ForwardInputFactoryTest, EnforcesDeepseekV4BatchTokenBudget) {
+TYPED_TEST(ForwardInputFactoryTypedTest, EnforcesDeepseekV4BatchTokenBudget) {
   BlockManager::Options manager_options;
   manager_options.num_blocks(8).block_size(4);
   BlockManagerImpl manager(manager_options);
@@ -1007,10 +1010,12 @@ TEST(ForwardInputFactoryTest, EnforcesDeepseekV4BatchTokenBudget) {
 
   ModelArgs args;
   args.model_type("deepseek_v4");
-  auto factory = make_factory(/*dp_size=*/1,
-                              /*cp_size=*/1,
-                              /*max_tokens_per_batch=*/3);
-  std::vector<LlmForwardInput> inputs;
+  using Factory = TypeParam;
+  using Input = typename TestFixture::Input;
+  ForwardInputFactoryOptions options;
+  options.max_tokens_per_batch = 3;
+  Factory factory(options);
+  std::vector<Input> inputs;
   factory.create_inputs(batches, args, inputs);
   ASSERT_EQ(inputs[0].input_params.parallel.dp_global_token_nums,
             (std::vector<int32_t>{3}));

@@ -289,11 +289,6 @@ torch::Tensor Qwen3_5GatedDeltaNetImpl::forward(
     const AttentionMetadata& attn_metadata,
     KVCache& kv_cache,
     const ModelParamsView& input_params) {
-  if (kv_cache.is_static_shared()) {
-    return Qwen3GatedDeltaNetBaseImpl::forward(
-        hidden_states, attn_metadata, kv_cache, input_params);
-  }
-
   if (attn_metadata.is_dummy) {
     return torch::zeros_like(hidden_states);
   }
@@ -363,11 +358,9 @@ torch::Tensor Qwen3_5GatedDeltaNetImpl::forward(
   CHECK_EQ(b.size(2), local_value_heads);
   CHECK_EQ(a.size(2), local_value_heads);
 
-  const int64_t num_slots = conv_cache.size(0);
+  const int64_t num_slots = kv_cache.linear_state_slot_count();
   CHECK_GT(num_slots, 0) << "GDN cache must contain at least one slot.";
-  CHECK_EQ(ssm_cache.size(0) % num_slots, 0)
-      << "SSM cache rows must be divisible by conv cache slots.";
-  const int64_t checkpoint_stride = ssm_cache.size(0) / num_slots;
+  const int64_t checkpoint_stride = kv_cache.linear_checkpoint_stride();
   const std::vector<int32_t>& live_slots =
       input_params.embedding.linear_state_ids;
   if (use_spec_verify || !is_any_prefill) {
@@ -529,10 +522,14 @@ torch::Tensor Qwen3_5GatedDeltaNetImpl::forward(
     params.conv_state = conv_cache;
     params.a_log = contiguous_a_log;
     params.dt_bias = contiguous_dt_bias;
-    params.conv_state_read_indices = indices.conv_read;
-    params.conv_state_write_indices = indices.conv_write;
-    params.ssm_state_read_indices = indices.ssm_read;
-    params.ssm_state_write_indices = indices.ssm_write;
+    params.conv_state_read_indices = kv_cache.physical_row_indices(
+        indices.conv_read, KVCacheTensorRole::CONV);
+    params.conv_state_write_indices = kv_cache.physical_row_indices(
+        indices.conv_write, KVCacheTensorRole::CONV);
+    params.ssm_state_read_indices =
+        kv_cache.physical_row_indices(indices.ssm_read, KVCacheTensorRole::SSM);
+    params.ssm_state_write_indices = kv_cache.physical_row_indices(
+        indices.ssm_write, KVCacheTensorRole::SSM);
     params.ssm_cache = ssm_cache;
     params.cu_seqlens =
         attn_metadata.q_cu_seq_lens.to(torch::kInt).contiguous();
@@ -589,9 +586,47 @@ torch::Tensor Qwen3_5GatedDeltaNetImpl::forward(
           state_indices.slice(0, start, end).contiguous();
       params.norm_weight = contiguous_norm_weight;
       params.fla_ssm_state_layout = use_fla_ssm_state_layout();
+      if (kv_cache.is_static_shared()) {
+        // MegaGdnDecode uses the same index for Conv and SSM. Shared storage
+        // assigns each role independently, so execute on sequence-local state
+        // and publish each result to its own destination after the operator.
+        const torch::Tensor conv_read = kv_cache.physical_row_indices(
+            params.read_state_indices, KVCacheTensorRole::CONV);
+        const torch::Tensor ssm_read = kv_cache.physical_row_indices(
+            params.read_state_indices, KVCacheTensorRole::SSM);
+        params.conv_state =
+            conv_cache.index_select(0, conv_read.to(torch::kLong));
+        params.ssm_state = ssm_cache.index_select(0, ssm_read.to(torch::kLong));
+        params.read_state_indices =
+            torch::arange(end - start, state_indices.options());
+        params.write_state_indices = params.read_state_indices;
+      }
       torch::Tensor chunk_output;
       std::tie(std::ignore, std::ignore, std::ignore, chunk_output) =
           xllm::kernel::mega_gdn_decode(params);
+      if (kv_cache.is_static_shared()) {
+        const torch::Tensor logical_write = state_indices.slice(0, start, end);
+        std::vector<int64_t> active_positions;
+        active_positions.reserve(end - start);
+        for (int64_t index = start; index < end; ++index) {
+          if (live_slots[index] != kPaddingLinearStateId) {
+            active_positions.emplace_back(index - start);
+          }
+        }
+        const torch::Tensor active =
+            make_cpu_tensor(active_positions).to(device);
+        const torch::Tensor write_ids = logical_write.index_select(0, active);
+        const torch::Tensor conv_write =
+            kv_cache.physical_row_indices(write_ids, KVCacheTensorRole::CONV);
+        const torch::Tensor ssm_write =
+            kv_cache.physical_row_indices(write_ids, KVCacheTensorRole::SSM);
+        conv_cache.index_copy_(0,
+                               conv_write.to(torch::kLong),
+                               params.conv_state.index_select(0, active));
+        ssm_cache.index_copy_(0,
+                              ssm_write.to(torch::kLong),
+                              params.ssm_state.index_select(0, active));
+      }
       chunk_outputs.emplace_back(std::move(chunk_output));
     }
     fused_norm_output = chunk_outputs.size() == 1
