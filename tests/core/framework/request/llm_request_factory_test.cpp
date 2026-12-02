@@ -27,6 +27,7 @@ limitations under the License.
 #include <variant>
 #include <vector>
 
+#include "chat.pb.h"
 #include "common/options.h"
 #include "common/rate_limiter.h"
 #include "core/common/message.h"
@@ -247,7 +248,6 @@ class LLMRequestFactoryTest : public ::testing::Test {
   void SetUp() override {
     previous_json_object_output_ =
         ServiceConfig::get_instance().enable_json_object_output();
-    ServiceConfig::get_instance().enable_json_object_output(true);
     // Simulate the caller (service entry) having acquired a rate-limit slot.
     ASSERT_TRUE(rate_limiter_.acquire().ok());
     ASSERT_EQ(rate_limiter_.get_num_concurrent_requests(), 1);
@@ -742,11 +742,15 @@ TEST_F(LLMRequestFactoryTest, MtpSamplingControlsAreIndependentOfOverlap) {
   }
 }
 
-TEST_F(LLMRequestFactoryTest, JsonObjectReachesGrammarValidation) {
+TEST_F(LLMRequestFactoryTest,
+       InstanceJsonObjectOptionEnablesGrammarValidation) {
+  ServiceConfig::get_instance().enable_json_object_output(false);
+  options_.enable_json_object_output(true);
   auto factory = make_factory();
   CallbackCapture capture;
-  RequestParams sp;
-  sp.response_format = ResponseFormatType::JSON_OBJECT;
+  proto::ChatRequest rpc_request;
+  rpc_request.mutable_response_format()->set_type("json_object");
+  RequestParams sp(rpc_request, "", "");
 
   auto request = factory->create(
       /*prompt=*/"hello world",
@@ -763,6 +767,30 @@ TEST_F(LLMRequestFactoryTest, JsonObjectReachesGrammarValidation) {
       capture.status->message(),
       "JSON object constraint requires a recognizable chat generation mode");
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
+}
+
+TEST_F(LLMRequestFactoryTest,
+       InstanceJsonObjectOptionDisablesGrammarValidation) {
+  ServiceConfig::get_instance().enable_json_object_output(true);
+  options_.enable_json_object_output(false);
+  auto factory = make_factory();
+  CallbackCapture capture;
+  proto::ChatRequest rpc_request;
+  rpc_request.mutable_response_format()->set_type("json_object");
+  RequestParams sp(rpc_request, "", "");
+
+  auto request = factory->create("hello world",
+                                 /*prompt_tokens=*/std::nullopt,
+                                 sp,
+                                 /*call=*/std::nullopt,
+                                 make_capture_callback(&capture),
+                                 ChatTemplateGenerationMode::UNKNOWN);
+
+  ASSERT_NE(request, nullptr);
+  EXPECT_FALSE(capture.called);
+  EXPECT_FALSE(request->state().sampling_param.json_object);
+  EXPECT_EQ(request->state().json_object_grammar, nullptr);
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 1);
 }
 
 // verify_params only knows the model-agnostic 2000 cap; the factory knows the

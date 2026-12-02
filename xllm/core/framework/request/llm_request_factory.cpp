@@ -29,7 +29,6 @@ limitations under the License.
 #include "common/metrics.h"
 #include "core/common/types.h"
 #include "core/framework/config/model_config.h"
-#include "core/framework/config/service_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/model/vocab_validation.h"
 #include "framework/request/request_state.h"
@@ -220,7 +219,7 @@ RequestSamplingParam LLMRequestFactory::build_sampling_param(
   RequestSamplingParam sampling_param = sp.to_sampling_param(best_of);
   sampling_param.device_min_tokens = sp.min_tokens > 0;
   sampling_param.json_object =
-      ServiceConfig::get_instance().enable_json_object_output() &&
+      options_->enable_json_object_output() &&
       sp.response_format == ResponseFormatType::JSON_OBJECT;
   return sampling_param;
 }
