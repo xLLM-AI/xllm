@@ -1,6 +1,8 @@
 # Copyright 2026 The xLLM Authors. Licensed under Apache-2.0.
 cmake_minimum_required(VERSION 3.19)
 project(xllm_kernel_ascendc LANGUAGES CXX)
+get_filename_component(xllm_kernel_csrc_dir "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)
+get_filename_component(xllm_kernel_root "${xllm_kernel_csrc_dir}" DIRECTORY)
 find_package(ASC REQUIRED HINTS "${ASCEND_CANN_PACKAGE_PATH}/compiler/tikcpp/ascendc_kernel_cmake")
 
 set(vendor xllm_kernel)
@@ -58,7 +60,7 @@ foreach(component IN LISTS sparse_attention_components)
     list(APPEND sparse_attention_definitions "${host}/${component}_def.cpp")
     list(APPEND sparse_attention_tiling "${host}/${component}_tiling.cpp")
 endforeach()
-set(pto_include "${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/pto-isa/include")
+set(pto_include "${xllm_kernel_root}/third_party/pto-isa/include")
 if(NOT EXISTS "${pto_include}/pto/pto-inst.hpp")
     message(FATAL_ERROR "MegaChunkGdn needs PTO headers. "
         "In a Git checkout run git submodule update --init xllm-kernel/third_party/pto-isa.")
@@ -110,7 +112,7 @@ endif()
 if("ascend910b" IN_LIST ASCEND_COMPUTE_UNIT OR "ascend910_93" IN_LIST ASCEND_COMPUTE_UNIT)
     set(quant_gemm_host "${CMAKE_CURRENT_SOURCE_DIR}/quant_matmul_nz_decode/op_host")
     set(mla_host "${CMAKE_CURRENT_SOURCE_DIR}/mla_preprocess_v2/op_host")
-    set(catlass_include "${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/catlass/include")
+    set(catlass_include "${xllm_kernel_root}/third_party/catlass/include")
     if(NOT EXISTS "${catlass_include}/catlass/catlass.hpp")
         message(FATAL_ERROR "QuantMatmulNzDecode needs the CATLASS headers. "
             "In a Git checkout run git submodule update --init xllm-kernel/third_party/catlass.")
@@ -160,7 +162,7 @@ foreach(component IN LISTS native_components)
         list(APPEND native_api "${ASCEND_AUTOGEN_PATH}/aclnn_xllm_kernel_${component}.cpp")
     endif()
 endforeach()
-include("${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/kda/sources.cmake")
+include("${xllm_kernel_root}/cmake/kda/sources.cmake")
 npu_op_code_gen(
     SRC ${op_definitions}
     PACKAGE ${vendor}
@@ -207,7 +209,7 @@ npu_op_library(cust_opapi ACLNN
 )
 target_include_directories(cust_opapi PRIVATE
     "${kda_root}"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../.."
+    "${xllm_kernel_root}"
     "${ASCEND_CANN_PACKAGE_PATH}/include/aclnn"
     "${ASCEND_CANN_PACKAGE_PATH}/pkg_inc/aicpu"
     "${ASCEND_AUTOGEN_PATH}"
@@ -286,7 +288,7 @@ endforeach()
 target_include_directories(cust_optiling PRIVATE
     "${kda_root}"
     "${CMAKE_CURRENT_SOURCE_DIR}"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../.."
+    "${xllm_kernel_root}"
     "${qli}/op_host"
     "${ASCEND_CANN_PACKAGE_PATH}/pkg_inc"
     "${ASCEND_CANN_PACKAGE_PATH}/include/op_common/op_host"
@@ -461,7 +463,7 @@ npu_op_kernel_sources(ascendc_kernels OP_TYPE XllmKernelReplaceToken
 npu_op_kernel_options(ascendc_kernels XllmKernelReplaceToken
     OPTIONS --cce-auto-sync=on -Wno-deprecated-declarations -Wno-error)
 
-set(mc2_catlass "${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/catlass/include")
+set(mc2_catlass "${xllm_kernel_root}/third_party/catlass/include")
 if(NOT EXISTS "${mc2_catlass}/catlass/catlass.hpp")
     message(FATAL_ERROR "The MC2 kernels need CATLASS headers. "
         "In a Git checkout run git submodule update --init xllm-kernel/third_party/catlass.")
@@ -485,7 +487,7 @@ foreach(component op_type IN ZIP_LISTS kda_components kda_op_types)
         KERNEL_DIR ${component}/op_kernel KERNEL_FILE xllm_kernel_${component}.cpp)
     npu_op_kernel_options(ascendc_kernels ${op_type}
         OPTIONS --cce-auto-sync=off -Wno-deprecated-declarations -Wno-error
-        "-I${kda_root}" "-I${CMAKE_CURRENT_SOURCE_DIR}/../.." "-I${mc2_catlass}")
+        "-I${kda_root}" "-I${xllm_kernel_root}" "-I${mc2_catlass}")
 endforeach()
 if("ascend950" IN_LIST ASCEND_COMPUTE_UNIT)
     foreach(op_type XllmKernelChunkKdaFwd XllmKernelChunkKdaFwdFinalize)

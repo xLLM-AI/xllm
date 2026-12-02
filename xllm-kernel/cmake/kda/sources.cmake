@@ -1,11 +1,11 @@
 # Copyright 2026 The xLLM Authors. Licensed under Apache-2.0.
 
-set(kda_third_party "${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/flash-linear-attention-npu")
+set(kda_third_party "${xllm_kernel_root}/third_party/flash-linear-attention-npu")
 if(NOT EXISTS "${kda_third_party}/fla/ops/ascendc/kda/chunk_kda_fwd/op_kernel/chunk_kda_fwd.cpp")
     message(FATAL_ERROR "KDA needs the pinned FLA sources. "
         "In a Git checkout run git submodule update --init xllm-kernel/third_party/flash-linear-attention-npu.")
 endif()
-set(kda_adapter "${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/kda")
+set(kda_adapter "${xllm_kernel_root}/cmake/kda")
 set(kda_root "${CMAKE_CURRENT_BINARY_DIR}/kda")
 set(kda_source "${kda_root}/csrc/ascendc")
 # CANN uses one source base for every operator in a package.
