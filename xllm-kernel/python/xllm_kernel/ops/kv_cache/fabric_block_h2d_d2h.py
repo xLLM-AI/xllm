@@ -1,8 +1,17 @@
 # SPDX-License-Identifier: MIT
 """Block pools and one-rank asynchronous Host Fabric transfers."""
+from functools import cache
+from importlib.resources import files
+
 import torch
 
-from xllm_kernel import _npu_binding  # noqa: F401
+
+@cache
+def _load_binding() -> None:
+    import torch_npu  # noqa: F401
+
+    library = files("xllm_kernel") / "ascendc_opp/xllm_kernel/lib/libfabric_block_copy.so"
+    torch.ops.load_library(str(library))
 
 
 class FabricHostPool:
@@ -22,6 +31,7 @@ class FabricHostPool:
 
     def __init__(self, *, device, block_bytes, block_num, numa_node=-1,
                  page_bytes=2 * 1024 * 1024, allocation="hugetlb"):
+        _load_binding()
         self._context = torch.classes.xllm_kernel.FabricHostPool(
             device, block_bytes, block_num, numa_node, page_bytes, allocation)
         self.tensor = self._context.tensor()
@@ -55,6 +65,7 @@ class FabricDevicePool:
     """
 
     def __init__(self, tensor, *, block_bytes):
+        _load_binding()
         self._context = torch.classes.xllm_kernel.FabricDevicePool(tensor, block_bytes)
         self.tensor = self._context.tensor()
 

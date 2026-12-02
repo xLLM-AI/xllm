@@ -13,6 +13,7 @@ from setuptools import setup
 extensions = []
 commands = {}
 if (npu_spec := find_spec("torch_npu")) is not None:
+    from torch.utils import cmake_prefix_path
     from torch.utils.cpp_extension import BuildExtension, CppExtension
 
     npu_root = Path(npu_spec.origin).parent
@@ -50,6 +51,8 @@ if (npu_spec := find_spec("torch_npu")) is not None:
             super().build_extensions()
 
         def run(self) -> None:
+            super().run()
+
             compute_unit = os.environ.get("ASCEND_COMPUTE_UNIT")
             if not compute_unit:
                 from torch_npu import _C
@@ -69,6 +72,8 @@ if (npu_spec := find_spec("torch_npu")) is not None:
                     "-B",
                     str(build),
                     "-DCMAKE_BUILD_TYPE=Release",
+                    f"-DCMAKE_PREFIX_PATH={cmake_prefix_path}",
+                    f"-DTORCH_NPU_ROOT={npu_root}",
                     f"-DASCEND_CANN_PACKAGE_PATH={ascend_root}",
                     f"-DASCEND_COMPUTE_UNIT={compute_unit}",
                 ],
@@ -78,16 +83,6 @@ if (npu_spec := find_spec("torch_npu")) is not None:
             subprocess.run(
                 ["cmake", "--build", str(build), "--target", "binary", "all", "--parallel", jobs], check=True
             )
-
-            if {"ascend910b", "ascend910_93"}.intersection(compute_unit.split(";")):
-                for extension in self.extensions:
-                    extension.sources.append("csrc/npu/fabric_block_transfer.cpp")
-                    extension.extra_objects.extend([
-                        str(build / "libfabric_block_copy.a"),
-                        str(ascend_root / "lib64" / "libascendc_runtime.a"),
-                    ])
-                    extension.libraries.extend(["ascendcl", "runtime"])
-            super().run()
 
             with tempfile.TemporaryDirectory(dir=build) as output:
                 subprocess.run(["cmake", "--install", str(build), "--prefix", output], check=True)
