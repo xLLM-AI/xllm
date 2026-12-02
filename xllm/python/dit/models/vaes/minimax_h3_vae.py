@@ -27,6 +27,7 @@ class TileParallel:
     rank: int
     size: int
     gather: Callable[[torch.Tensor], torch.Tensor]
+    is_driver: bool
 
 
 def _fp32(_name: str) -> torch.dtype:
@@ -36,15 +37,19 @@ def _fp32(_name: str) -> torch.dtype:
 class MiniMaxH3VideoDecoder(AutoencoderKLMiniMaxH3):
     _tile_parallel: TileParallel
 
-    def _decode_clip(self, latent: torch.Tensor) -> torch.Tensor:
+    def _spatial_tiles(
+        self, latent: torch.Tensor
+    ) -> tuple[tuple[list[int], list[int], list[int]], tuple[list[int], list[int], list[int]]]:
         ratio = self.spatial_compression_ratio
         height, width = (size * ratio for size in latent.shape[-2:])
-        y_starts, y_lengths, y_overlaps = self._split_tiles(
-            height, self.tile_sample_min_height, self.tile_sample_min_overlap_height
+        return (
+            self._split_tiles(height, self.tile_sample_min_height, self.tile_sample_min_overlap_height),
+            self._split_tiles(width, self.tile_sample_min_width, self.tile_sample_min_overlap_width),
         )
-        x_starts, x_lengths, x_overlaps = self._split_tiles(
-            width, self.tile_sample_min_width, self.tile_sample_min_overlap_width
-        )
+
+    def _decode_clip(self, latent: torch.Tensor) -> torch.Tensor:
+        ratio = self.spatial_compression_ratio
+        (y_starts, y_lengths, y_overlaps), (x_starts, x_lengths, x_overlaps) = self._spatial_tiles(latent)
         cols = len(x_starts)
         count = len(y_starts) * cols
 
@@ -55,21 +60,34 @@ class MiniMaxH3VideoDecoder(AutoencoderKLMiniMaxH3):
             return self.decoder(self.post_quant_conv(tile.contiguous()))
 
         group = self._tile_parallel
-        if count < group.size:
+        if group.size == 1 or count < group.size:
             decoded = [decode_tile(index) for index in range(count)]
         else:
             local = [decode_tile(index) for index in range(group.rank, count, group.size)]
             slots = (count + group.size - 1) // group.size
             local.extend(torch.zeros_like(local[0]) for _ in range(slots - len(local)))
             gathered = group.gather(torch.stack(local))
+            if not group.is_driver:
+                # Diffusers still walks the temporal chunks on every rank.
+                # Keep the frame dimensions without allocating spatial pixels.
+                tile = local[0]
+                return tile.new_empty((*tile.shape[:-2], 0, 0))
             decoded = [gathered[index % group.size, index // group.size] for index in range(count)]
         rows = [decoded[index : index + cols] for index in range(0, count, cols)]
         return self._stitch_tiles(rows, y_overlaps, x_overlaps)
 
-    def decode_pixels(self, latents: torch.Tensor) -> torch.Tensor:
+    def decode_pixels(self, latents: torch.Tensor) -> torch.Tensor | None:
+        group = self._tile_parallel
+        if not group.is_driver:
+            (y_starts, _, _), (x_starts, _, _) = self._spatial_tiles(latents)
+            if group.size == 1 or len(y_starts) * len(x_starts) < group.size:
+                return None
+
         mean = latents.new_tensor(self.config.latents_mean).view(1, -1, 1, 1, 1)
         std = latents.new_tensor(self.config.latents_std).view(1, -1, 1, 1, 1)
         decoded = self.decode(latents * std + mean, return_dict=False)[0]
+        if not group.is_driver:
+            return None
         pixel_mean = decoded.new_tensor((0.485, 0.456, 0.406)).view(1, 3, 1, 1, 1)
         pixel_std = decoded.new_tensor((0.229, 0.224, 0.225)).view(1, 3, 1, 1, 1)
         return decoded.mul_(pixel_std).add_(pixel_mean).clamp_(0, 1).permute(0, 2, 1, 3, 4).contiguous()

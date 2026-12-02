@@ -199,7 +199,7 @@ class MiniMaxH3Pipeline:
         self._is_driver = is_driver
         self._tp = TensorParallel(tp_rank, tp_size, tp_reduce, tp_gather)
         self._sp = SequenceParallel(sp_rank, sp_size, sp_gather, sp_exchange)
-        self._tiles = TileParallel(vae_rank, vae_size, vae_gather)
+        self._tiles = TileParallel(vae_rank, vae_size, vae_gather, is_driver=is_driver)
         self._scheduler_shifts = {"scheduler": 12.0, "audio_scheduler": 3.0}
         self._packed_layout = lru_cache(maxsize=1)(_build_layout)
         self._initial_noise = lru_cache(maxsize=1)(_prepare_noise)
@@ -308,7 +308,7 @@ class MiniMaxH3Pipeline:
         video, audio = self._denoise(video, audio, conditioning, steps, cache_parameters)
 
         frames_out = self._video_decoder.decode_pixels(geometry.unpatchify(video))
-        if not self._is_driver:
+        if frames_out is None:
             return None
         audio = audio.reshape(_AUDIO_CHANNELS, audio_latents, -1).transpose(1, 2)
         waveform = self._audio_decoder.decode(audio * self._audio_std + self._audio_mean, return_dict=False)[0]
