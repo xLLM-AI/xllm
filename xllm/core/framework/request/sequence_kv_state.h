@@ -228,7 +228,8 @@ class KVCacheState {
 
   // Compatibility bindings do not own resources and are copied on fork.
   std::map<BlockType, CachePartitionId> legacy_bindings_;
-  std::optional<CachePartitionId> request_local_window_;
+  // Exports the request-owned decoder SWA pages in a separate worker table.
+  std::optional<CachePartitionId> request_local_window_partition_id_;
   std::map<CachePartitionId, CacheRetention> retentions_;
 
   // Sorted identities keep allocation/release traversal deterministic. Worker

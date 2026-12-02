@@ -19,6 +19,8 @@ limitations under the License.
 
 #include "core/common/prefill_policy.h"
 #include "core/framework/config/execution_config.h"
+#include "core/framework/config/kv_cache_config.h"
+#include "core/framework/config/model_config.h"
 #include "core/platform/platform.h"
 
 namespace xllm {
@@ -31,6 +33,16 @@ TEST(OptionsTest, SpeculativeTokenCountRemainsNonnegative) {
   EXPECT_EQ(options.num_speculative_tokens(), 4);
   options.num_speculative_tokens(/*value=*/-1);
   EXPECT_EQ(options.num_speculative_tokens(), 0);
+}
+
+TEST(OptionsTest, RejectsNativeV41BoundedReplayAtStartup) {
+  EXPECT_DEATH(
+      {
+        KVCacheConfig::get_instance().enable_swa_bounded_replay(true);
+        ModelConfig::get_instance().model_impl("native");
+        Options{}.validate("deepseek_v41");
+      },
+      "SWA bounded replay requires the Python model");
 }
 
 TEST(OptionsTest, ResolvePrefillAutoAndExplicitChunks) {

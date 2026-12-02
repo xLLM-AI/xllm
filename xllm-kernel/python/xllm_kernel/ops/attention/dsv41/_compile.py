@@ -12,16 +12,16 @@ import torch_npu  # noqa: F401  # Registers the NPU device for TileLang disk-cac
 from tilelang.cache import get_cache_dir
 
 from xllm_kernel.ops.attention.dsv41._tilelang import (
-    v41_c2_pool_norm as c2,
+    c2_pool_norm as c2,
 )
 from xllm_kernel.ops.attention.dsv41._tilelang import (
-    v41_index_key_transform as key,
+    index_key_transform as key,
 )
 from xllm_kernel.ops.attention.dsv41._tilelang import (
-    v41_index_query_quant as query,
+    index_query_quant as query,
 )
 from xllm_kernel.ops.attention.dsv41._tilelang import (
-    v41_partial_rope as rope,
+    partial_rope as rope,
 )
 
 

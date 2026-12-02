@@ -64,7 +64,7 @@ void KVCacheState::bind_partition(const CachePartitionId& id,
                                   std::optional<BlockType> legacy_type,
                                   bool request_local_window) {
   if (request_local_window) {
-    request_local_window_ = id;
+    request_local_window_partition_id_ = id;
   }
   if (legacy_type.has_value()) {
     const CachePartitionId previous = partition_id(*legacy_type);
@@ -456,7 +456,7 @@ std::vector<KVCacheState::WorkerBlockTable>
 KVCacheState::multi_block_export_view() const {
   std::vector<WorkerBlockTable> result;
   result.reserve(kMultiBlockExportOrder.size() +
-                 request_local_window_.has_value());
+                 request_local_window_partition_id_.has_value());
   auto append = [&](const CachePartitionId& id,
                     std::optional<BlockType> transfer_type) {
     const auto pages = blocks(id);
@@ -467,14 +467,15 @@ KVCacheState::multi_block_export_view() const {
   for (const BlockType type : kMultiBlockExportOrder) {
     append(partition_id(type), type);
   }
-  if (request_local_window_) {
-    append(*request_local_window_, std::nullopt);
+  if (request_local_window_partition_id_) {
+    append(*request_local_window_partition_id_, std::nullopt);
   }
   return result;
 }
 
 bool KVCacheState::has_multi_block_export() const {
-  return (request_local_window_ && num_blocks(*request_local_window_) != 0) ||
+  return (request_local_window_partition_id_ &&
+          num_blocks(*request_local_window_partition_id_) != 0) ||
          std::ranges::any_of(kMultiBlockExportOrder, [this](BlockType type) {
            return num_blocks(type) != 0;
          });
@@ -537,7 +538,7 @@ void KVCacheState::reset() {
   next_group_transfer_block_idxes_.clear();
   exact_shared_tokens_.reset();
   swa_replay_start_.reset();
-  request_local_window_.reset();
+  request_local_window_partition_id_.reset();
 }
 
 Slice<Block> KVCacheState::blocks(BlockType type) const {
