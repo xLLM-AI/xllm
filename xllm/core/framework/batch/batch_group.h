@@ -41,6 +41,7 @@ class BatchGroup final {
 
   size_t size() const { return batches_.size(); }
   bool empty() const { return batches_.empty(); }
+  bool contains_graph_warmup() const;
 
   Batch& front() { return batches_.front(); }
   const Batch& front() const { return batches_.front(); }

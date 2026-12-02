@@ -19,20 +19,24 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include <torch/torch.h>
 
+#include <chrono>
 #include <cstdint>
 #include <limits>
 #include <memory>
 #include <optional>
+#include <thread>
 #include <utility>
 #include <vector>
 
 #include "core/framework/config/eplb_config.h"
 #include "core/framework/model/model_args.h"
 #include "core/runtime/options.h"
+#include "core/runtime/vlm_forward_params.h"
 
 namespace xllm {
 namespace {
 
+template <typename Input>
 class EplbControllerTest : public testing::Test {
  protected:
   ~EplbControllerTest() override {
@@ -43,13 +47,16 @@ class EplbControllerTest : public testing::Test {
   const EPLBConfig previous_config_ = EPLBConfig::get_instance();
 };
 
+using EplbInputs = testing::Types<LlmForwardInput, VlmForwardInput>;
+TYPED_TEST_SUITE(EplbControllerTest, EplbInputs);
+
 ModelArgs make_model_args() {
   ModelArgs args;
   args.n_layers(1).n_routed_experts(2);
   return args;
 }
 
-TEST_F(EplbControllerTest, ReturnsNullWhenDisabled) {
+TYPED_TEST(EplbControllerTest, ReturnsNullWhenDisabled) {
   EPLBConfig::get_instance().enable_eplb(true);
   EplbControllerConfig config;
   config.policy.redundant_experts_num = -1;
@@ -66,7 +73,7 @@ TEST_F(EplbControllerTest, ReturnsNullWhenDisabled) {
   EXPECT_TRUE(EPLBConfig::get_instance().enable_eplb());
 }
 
-TEST_F(EplbControllerTest, AnnotatesInputsAndSubmitsWorkerResults) {
+TYPED_TEST(EplbControllerTest, AnnotatesInputsAndSubmitsWorkerResults) {
   EPLBConfig::get_instance().enable_eplb(false);
   std::unique_ptr<EplbController> controller =
       EplbController::create(make_model_args(),
@@ -75,7 +82,7 @@ TEST_F(EplbControllerTest, AnnotatesInputsAndSubmitsWorkerResults) {
                              EplbControllerConfig{.enabled = true});
   ASSERT_NE(controller, nullptr);
 
-  std::vector<LlmForwardInput> inputs;
+  std::vector<TypeParam> inputs;
   inputs.resize(2);
   inputs[0].token_ids_host = torch::tensor({1, 2}, torch::kInt64);
   inputs[1].token_ids_host = torch::tensor({3}, torch::kInt64);
@@ -107,7 +114,7 @@ TEST_F(EplbControllerTest, AnnotatesInputsAndSubmitsWorkerResults) {
   controller->on_step_completed(results, /*is_graph_warmup=*/false);
 }
 
-TEST_F(EplbControllerTest, AnnotatesGlobalMaskAcrossEmptyDpRank) {
+TYPED_TEST(EplbControllerTest, AnnotatesGlobalMaskAcrossEmptyDpRank) {
   EPLBConfig::get_instance().enable_eplb(false);
   std::unique_ptr<EplbController> controller =
       EplbController::create(make_model_args(),
@@ -116,7 +123,7 @@ TEST_F(EplbControllerTest, AnnotatesGlobalMaskAcrossEmptyDpRank) {
                              EplbControllerConfig{.enabled = true});
   ASSERT_NE(controller, nullptr);
 
-  std::vector<LlmForwardInput> inputs(2);
+  std::vector<TypeParam> inputs(2);
   inputs[0].token_ids_host = torch::tensor({1, 2}, torch::kInt64);
   inputs[0].input_params.expert.eplb_decode_token_mask =
       torch::tensor({false, true}, torch::kBool);
@@ -130,7 +137,7 @@ TEST_F(EplbControllerTest, AnnotatesGlobalMaskAcrossEmptyDpRank) {
 
   const torch::Tensor expected_mask =
       torch::tensor({false, true}, torch::kBool);
-  for (const LlmForwardInput& input : inputs) {
+  for (const TypeParam& input : inputs) {
     EXPECT_TRUE(torch::equal(input.input_params.expert.eplb_decode_token_mask,
                              expected_mask));
     // The false eligibility bit must prevent a command from being handed out,
@@ -141,7 +148,94 @@ TEST_F(EplbControllerTest, AnnotatesGlobalMaskAcrossEmptyDpRank) {
   }
 }
 
-TEST_F(EplbControllerTest, InjectedPolicyRemainsStableWhenGlobalsDisagree) {
+TYPED_TEST(EplbControllerTest, ActivatesOnlyAfterAllWorkersPrepare) {
+  ModelArgs args;
+  args.n_layers(1).n_routed_experts(4);
+  EplbControllerConfig config{.enabled = true};
+  config.policy.redundant_experts_num = 0;
+  config.policy.eplb_update_interval = 0;
+  config.policy.eplb_min_peak_load_improvement = 0;
+  config.policy.eplb_prepare_timeout_seconds = 5;
+  auto controller = EplbController::create(
+      args, /*worker_num=*/2, /*ep_size=*/2, std::move(config));
+
+  auto make_inputs = [&](bool allow_command) {
+    std::vector<TypeParam> inputs(2);
+    for (TypeParam& input : inputs) {
+      input.token_ids_host = torch::tensor({1}, torch::kInt32);
+      input.input_params.expert.eplb_decode_token_mask =
+          torch::tensor({true}, torch::kBool);
+    }
+    controller->annotate_inputs(
+        inputs, /*dp_token_counts=*/{1, 1}, allow_command);
+    return inputs;
+  };
+  auto complete = [&](const std::vector<TypeParam>& inputs,
+                      int64_t first_token,
+                      int64_t second_token) {
+    controller->on_step_dispatched(inputs, /*is_graph_warmup=*/false);
+    std::vector<folly::Try<std::optional<RawForwardOutput>>> results;
+    results.reserve(2);
+    for (int32_t rank = 0; rank < 2; ++rank) {
+      RawForwardOutput output;
+      output.expert_load_data = rank == 0 ? std::vector<int64_t>{100, 100}
+                                          : std::vector<int64_t>{1, 1};
+      output.prepared_token = rank == 0 ? first_token : second_token;
+      results.emplace_back(std::optional<RawForwardOutput>(std::move(output)));
+    }
+    controller->on_step_completed(results, /*is_graph_warmup=*/false);
+  };
+  auto wait_for_command = [&](bool activation) {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    auto inputs = make_inputs(/*allow_command=*/true);
+    while (std::chrono::steady_clock::now() < deadline) {
+      const EplbInfo& info = inputs.front().input_params.expert.eplb_info;
+      if ((activation ? info.activation_token : info.prepare_token) > 0) {
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      inputs = make_inputs(/*allow_command=*/true);
+    }
+    return inputs;
+  };
+
+  complete(make_inputs(/*allow_command=*/false), -1, -1);
+  auto prepare = wait_for_command(/*activation=*/false);
+  const EplbInfo prepare_info = prepare.front().input_params.expert.eplb_info;
+  ASSERT_GT(prepare_info.prepare_token, 0);
+  ASSERT_EQ(prepare_info.prepare_layer_id, 0);
+  ASSERT_EQ(prepare_info.expert_ids.size(), 4u);
+  EXPECT_EQ(prepare[1].input_params.expert.eplb_info.prepare_token,
+            prepare_info.prepare_token);
+
+  complete(prepare, prepare_info.prepare_token, -1);
+  const auto partial_deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+  while (std::chrono::steady_clock::now() < partial_deadline) {
+    const auto inputs = make_inputs(/*allow_command=*/true);
+    EXPECT_EQ(inputs.front().input_params.expert.eplb_info.update_layer_id, -1);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+
+  // A worker's acknowledgement can arrive in a later overlap result. The
+  // controller must retain the first worker's acknowledgement across steps.
+  complete(
+      make_inputs(/*allow_command=*/false), -1, prepare_info.prepare_token);
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  const auto prefill = make_inputs(/*allow_command=*/false);
+  EXPECT_EQ(prefill.front().input_params.expert.eplb_info.update_layer_id, -1);
+  auto activation = wait_for_command(/*activation=*/true);
+  ASSERT_GT(activation.front().input_params.expert.eplb_info.activation_token,
+            0);
+  EXPECT_EQ(activation.front().input_params.expert.eplb_info.update_layer_id,
+            0);
+  EXPECT_EQ(activation[1].input_params.expert.eplb_info.activation_token,
+            activation.front().input_params.expert.eplb_info.activation_token);
+  complete(activation, -1, -1);
+}
+
+TYPED_TEST(EplbControllerTest, InjectedPolicyRemainsStableWhenGlobalsDisagree) {
   EPLBConfig& global = EPLBConfig::get_instance();
   global.enable_eplb(false)
       .redundant_experts_num(3)
@@ -164,7 +258,7 @@ TEST_F(EplbControllerTest, InjectedPolicyRemainsStableWhenGlobalsDisagree) {
   ASSERT_NE(controller, nullptr);
   config.policy.redundant_experts_num = 9;
 
-  std::vector<LlmForwardInput> inputs(1);
+  std::vector<TypeParam> inputs(1);
   controller->on_step_dispatched(inputs, /*is_graph_warmup=*/false);
   std::vector<folly::Try<std::optional<RawForwardOutput>>> results;
   results.reserve(2);
@@ -185,7 +279,7 @@ TEST_F(EplbControllerTest, InjectedPolicyRemainsStableWhenGlobalsDisagree) {
   EXPECT_EQ(global.eplb_policy_kind(), "balanced");
 }
 
-TEST_F(EplbControllerTest, RejectsInvalidEnabledTopologyBeforeRuntime) {
+TYPED_TEST(EplbControllerTest, RejectsInvalidEnabledTopologyBeforeRuntime) {
   const EplbControllerConfig config{.enabled = true};
   EXPECT_DEATH(EplbController::create(make_model_args(),
                                       /*worker_num=*/2,
@@ -199,8 +293,8 @@ TEST_F(EplbControllerTest, RejectsInvalidEnabledTopologyBeforeRuntime) {
                "divisible");
 }
 
-TEST_F(EplbControllerTest,
-       RuntimeOptionsCopiesRetainIndependentControllerConfig) {
+TYPED_TEST(EplbControllerTest,
+           RuntimeOptionsCopiesRetainIndependentControllerConfig) {
   EplbControllerConfig config;
   config.enabled = true;
   config.policy.redundant_experts_num = 0;

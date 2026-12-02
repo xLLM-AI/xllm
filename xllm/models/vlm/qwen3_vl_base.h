@@ -220,6 +220,37 @@ class Qwen3VLForConditionalGenerationBase : public torch::nn::Module {
     return false;
   }
 
+  bool supports_eplb() const {
+    if constexpr (requires { language_model_->supports_eplb(); }) {
+      return language_model_->supports_eplb();
+    }
+    return false;
+  }
+
+  void prepare_expert_weight(int32_t layer_id,
+                             const std::vector<int32_t>& expert_ids) {
+    language_model_->prepare_expert_weight(layer_id, expert_ids);
+  }
+
+  void start_expert_weight_transfer(int32_t layer_id) {
+    if constexpr (detail::has_start_expert_weight_transfer<
+                      LanguageModel>::value) {
+      language_model_->start_expert_weight_transfer(layer_id);
+    }
+  }
+
+  void update_expert_weight(int32_t layer_id) {
+    language_model_->update_expert_weight(layer_id);
+  }
+
+  bool last_prepare_expert_weight_ok(int32_t layer_id) const {
+    if constexpr (detail::has_last_prepare_expert_weight_ok<
+                      LanguageModel>::value) {
+      return language_model_->last_prepare_expert_weight_ok(layer_id);
+    }
+    return true;
+  }
+
   layer::LmHead get_lm_head() { return language_model_->get_lm_head(); }
   layer::WordEmbedding get_word_embedding() {
     return language_model_->get_word_embedding();

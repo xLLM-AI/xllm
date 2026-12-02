@@ -136,6 +136,8 @@ class CausalLM : public torch::nn::Module, public Model {
     share_embed_tokens(target);
   }
 
+  virtual bool supports_eplb() const { return false; }
+
   virtual void prepare_expert_weight(
       int32_t layer_id,
       const std::vector<int32_t>& expert_ids) = 0;
@@ -356,6 +358,13 @@ class CausalLMImpl : public CausalLM {
     } else {
       CausalLM::reload_model_weights_from_device();
     }
+  }
+
+  bool supports_eplb() const override {
+    if constexpr (requires { model_->supports_eplb(); }) {
+      return model_->supports_eplb();
+    }
+    return false;
   }
 
   void prepare_expert_weight(int32_t layer_id,
