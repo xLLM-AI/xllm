@@ -19,6 +19,7 @@ limitations under the License.
 
 #include <cstddef>
 #include <limits>
+#include <type_traits>
 #include <utility>
 
 #include "core/framework/batch/batch_group.h"
@@ -112,9 +113,8 @@ void ForwardInputFactory<Input>::reset_shared_kv_mapping_tracker() {
 }
 
 template <typename Input>
-void ForwardInputFactory<Input>::set_eplb_controller(EplbController* controller)
-  requires std::is_same_v<Input, LlmForwardInput>
-{
+void ForwardInputFactory<Input>::set_eplb_controller(
+    EplbController* controller) {
   eplb_controller_ = controller;
 }
 
@@ -239,14 +239,12 @@ void ForwardInputFactory<Input>::finalize_inputs(PreparationState& state) {
 
 template <typename Input>
 void ForwardInputFactory<Input>::annotate_eplb_inputs(PreparationState& state) {
-  if constexpr (std::is_same_v<Input, LlmForwardInput>) {
-    if (eplb_controller_ != nullptr) {
-      eplb_controller_->annotate_inputs(
-          state.inputs,
-          state.dp_token_counts,
-          /*allow_eplb_command=*/state.has_non_empty_batch &&
-              state.all_non_empty_batches_are_decode && !state.is_graph_warmup);
-    }
+  if (eplb_controller_ != nullptr) {
+    eplb_controller_->annotate_inputs(
+        state.inputs,
+        state.dp_token_counts,
+        /*allow_eplb_command=*/state.has_non_empty_batch &&
+            state.all_non_empty_batches_are_decode && !state.is_graph_warmup);
   }
 }
 

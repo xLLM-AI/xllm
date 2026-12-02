@@ -26,6 +26,7 @@ limitations under the License.
 
 #include "common/types.h"
 #include "core/framework/allocator/virtual_memory/mapped_virtual_memory_region.h"
+#include "core/framework/eplb/eplb_executor.h"
 #include "core/kv_cache/layout/kv_cache_shape.h"
 #include "core/kv_cache/transfer/hierarchy_kv_transfer.h"
 #include "core/kv_cache/transfer/kv_cache_store.h"
@@ -297,7 +298,8 @@ class WorkerImpl {
   mutable ModelContext context_;
 
  protected:
-  virtual void prepare_expert_input(ExpertInput& /*input*/) const {}
+  void initialize_eplb(const ModelContext& context);
+  void prepare_expert_input(ExpertInput& input) const;
 
   virtual void prepare_model_input(LlmForwardInput& input) {
     prepare_dummy_input(input);
@@ -456,6 +458,8 @@ class WorkerImpl {
 
   // causal LM model
   std::unique_ptr<CausalLM> model_;
+  torch::Tensor expert_load_data_;
+  std::unique_ptr<EplbExecutor> eplb_executor_;
 
   std::unique_ptr<Tokenizer> tokenizer_;
   std::shared_ptr<const JsonObjectGrammar> json_object_grammar_;

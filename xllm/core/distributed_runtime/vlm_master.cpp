@@ -51,7 +51,6 @@ limitations under the License.
 #include "framework/model/model_args.h"
 #include "framework/request/request.h"
 #if defined(USE_NPU)
-#include "core/framework/config/eplb_config.h"
 #include "models/model_registry.h"
 #endif
 #include "core/common/types.h"
@@ -143,9 +142,6 @@ VLMMaster::VLMMaster(const Options& options)
       get_model_type(options_.model_path(), options_.backend());
   options_.enable_mla(should_enable_mla(model_type, options_.backend()));
 #if defined(USE_NPU)
-  CHECK(!EPLBConfig::get_instance().enable_eplb())
-      << "EPLB does not support VLM engines because VLMEngine has no EPLB "
-         "control plane.";
   resolve_npu_kernel_backend(&options_, /*model_component=*/"causal_vlm");
 #endif
   CHECK(!options_.enable_disagg_pd() ||

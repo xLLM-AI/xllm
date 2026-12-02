@@ -207,6 +207,13 @@ bool VLMEngine::init(
     return false;
   }
 
+  eplb_controller_ =
+      EplbController::create(args_,
+                             static_cast<int32_t>(worker_clients_num_),
+                             options_.ep_size(),
+                             options_.eplb_controller_config());
+  forward_input_factory_->set_eplb_controller(eplb_controller_.get());
+
   auto kv_cache_cap = estimate_kv_cache_capacity();
 
   if (!allocate_kv_cache(kv_cache_cap,
@@ -448,7 +455,11 @@ ForwardOutput VLMEngine::step(BatchGroup& batch) {
       << " and actual batch size as " << batch.size() << ".";
 
   std::vector<VlmForwardInput> forward_inputs;
-  forward_input_factory_->create_inputs(batch, args_, forward_inputs);
+  const bool is_graph_warmup =
+      forward_input_factory_->create_inputs(batch, args_, forward_inputs);
+  if (eplb_controller_ != nullptr) {
+    eplb_controller_->on_step_dispatched(forward_inputs, is_graph_warmup);
+  }
 
   DCHECK(dp_size_ == forward_inputs.size())
       << "The processed forward inputs size " << forward_inputs.size()
@@ -456,6 +467,11 @@ ForwardOutput VLMEngine::step(BatchGroup& batch) {
 
   auto results =
       dispatch_worker_step(worker_clients_, forward_inputs, dp_local_size_);
+
+  if (eplb_controller_ != nullptr && !options_.enable_schedule_overlap() &&
+      !is_graph_warmup) {
+    eplb_controller_->on_step_completed(results, is_graph_warmup);
+  }
 
   std::vector<RawForwardOutput> outputs;
   outputs.reserve(dp_size_);
@@ -493,6 +509,7 @@ ForwardOutput VLMEngine::step(BatchGroup& batch) {
 std::vector<RawForwardOutput> VLMEngine::collect_step_outputs(
     const BatchGroup& batch) {
   CHECK_EQ(batch.size(), dp_size_);
+  const bool is_graph_warmup = batch.contains_graph_warmup();
   std::vector<RawForwardOutput> raw_forward_outputs;
   raw_forward_outputs.reserve(dp_size_);
 
@@ -500,9 +517,13 @@ std::vector<RawForwardOutput> VLMEngine::collect_step_outputs(
   // cause the output on other workers is the same as that on driver.
   // Under data parallelism (DP), we need to get dp_size outputs.
   // The `stride` means the workers num we can skip.
-  const uint32_t stride = dp_local_size_;
+  const uint32_t stride = eplb_controller_ ? 1 : dp_local_size_;
   auto last_step_results = collect_worker_step_results(
       worker_clients_, stride, &WorkerClient::get_last_vlm_step_result_async);
+
+  if (eplb_controller_ != nullptr) {
+    eplb_controller_->on_step_completed(last_step_results, is_graph_warmup);
+  }
 
   for (int32_t worker_rank = 0; worker_rank < worker_clients_num_;
        worker_rank += dp_local_size_) {

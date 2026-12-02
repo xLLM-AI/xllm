@@ -465,6 +465,12 @@ torch::Tensor PyCausalLM::dspark_markov_bias(
       .cast<torch::Tensor>();
 }
 
+bool PyCausalLM::supports_eplb() const {
+  py::gil_scoped_acquire gil;
+  return py::hasattr(py_model_, "prepare_expert_weight") &&
+         py::hasattr(py_model_, "update_expert_weight");
+}
+
 void PyCausalLM::prepare_expert_weight(int32_t layer_id,
                                        const std::vector<int32_t>& expert_ids) {
   torch::NoGradGuard no_grad;

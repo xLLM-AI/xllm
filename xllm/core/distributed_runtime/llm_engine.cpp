@@ -64,21 +64,6 @@ limitations under the License.
 #include "util/utils.h"
 
 namespace xllm {
-namespace {
-
-bool contains_graph_warmup(const BatchGroup& batches) {
-  for (const Batch& batch : batches) {
-    const std::vector<Sequence*> sequences = batch.get_sequences();
-    if (std::any_of(sequences.begin(), sequences.end(), [](Sequence* sequence) {
-          return sequence != nullptr && sequence->is_graph_warmup();
-        })) {
-      return true;
-    }
-  }
-  return false;
-}
-
-}  // namespace
 
 LLMEngine::LLMEngine(
     const runtime::Options& options,
@@ -521,7 +506,7 @@ ForwardOutput LLMEngine::step(BatchGroup& batch) {
 std::vector<RawForwardOutput> LLMEngine::collect_step_outputs(
     const BatchGroup& batch) {
   CHECK_EQ(batch.size(), dp_size_);
-  const bool is_graph_warmup = contains_graph_warmup(batch);
+  const bool is_graph_warmup = batch.contains_graph_warmup();
   std::vector<RawForwardOutput> raw_forward_outputs;
   raw_forward_outputs.reserve(dp_size_);
 
