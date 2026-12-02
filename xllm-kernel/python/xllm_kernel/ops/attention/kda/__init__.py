@@ -1,5 +1,5 @@
 # Copyright 2026 The xLLM Authors. Licensed under Apache-2.0.
-"""SDK-free KDA convolution contract and startup-bound semantic API."""
+"""SDK-free KDA contracts and startup-bound convolution/attention APIs."""
 
 from __future__ import annotations
 
@@ -38,7 +38,32 @@ CAUSAL_CONV1D_OPERATION = Operation(
         ),
     ),
 )
-OPERATIONS = (CAUSAL_CONV1D_UPDATE_V2_OPERATION, CAUSAL_CONV1D_OPERATION)
+CHUNK_KDA_FWD_CONTRACT = OpContract("chunk_kda_fwd", 1, (), False, "fp32_state_chunk_kda")
+RECURRENT_KDA_CONTRACT = OpContract("recurrent_kda", 1, ("initial_state",), True, "fp32_state_recurrent_kda")
+
+
+def _ascendc_operation(contract: OpContract) -> Operation:
+    return Operation(
+        contract,
+        (
+            BackendModule(
+                module="xllm_kernel.ops.attention.kda.ascendc",
+                platform=PlatformEnum.NPU,
+                requires=("torch_npu",),
+                implementations=(f"npu.ascendc.{contract.operation}",),
+            ),
+        ),
+    )
+
+
+CHUNK_KDA_FWD_OPERATION = _ascendc_operation(CHUNK_KDA_FWD_CONTRACT)
+RECURRENT_KDA_OPERATION = _ascendc_operation(RECURRENT_KDA_CONTRACT)
+OPERATIONS = (
+    CAUSAL_CONV1D_UPDATE_V2_OPERATION,
+    CAUSAL_CONV1D_OPERATION,
+    CHUNK_KDA_FWD_OPERATION,
+    RECURRENT_KDA_OPERATION,
+)
 
 
 def causal_conv1d(
@@ -114,4 +139,110 @@ def causal_conv1d_update_v2(
         bias,
         activation,
         pad_slot_id,
+    )
+
+
+def chunk_kda_fwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    scale: float,
+    *,
+    initial_state: torch.Tensor,
+    cu_seqlens: list[int],
+    a_log: torch.Tensor | None = None,
+    dt_bias: torch.Tensor | None = None,
+    use_gate_in_kernel: bool = False,
+    safe_gate: bool = False,
+    lower_bound: float = -5.0,
+    state_v_first: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Run chunk-64 KDA prefill and return fresh output and FP32 final state.
+
+    Q/K/V are BSND FP16/BF16 with equal key/value widths of 64 or 128;
+    Q/K are already L2-normalized. Gate and beta are FP32, with shapes
+    [B,S,H,K] and [B,S,H]. Host cumulative lengths partition the tokens;
+    pass graph-stable lengths for ACLGraph. State is FP32 [sequences,H,V,K]
+    when state_v_first is true, otherwise [sequences,H,K,V], and is read-only.
+    Output is BSND with Q's dtype. Fused gating consumes raw g, a_log [H]
+    and dt_bias [H*K]; otherwise g is the materialized log decay. The chunk
+    implementation and all ACLNN symbols are prepared before execution.
+    """
+    return CHUNK_KDA_FWD_OPERATION.get_prepared().function(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        scale,
+        initial_state,
+        cu_seqlens,
+        a_log,
+        dt_bias,
+        use_gate_in_kernel,
+        safe_gate,
+        lower_bound,
+        state_v_first,
+    )
+
+
+def recurrent_kda(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    *,
+    initial_state: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    ssm_state_indices: torch.Tensor | None = None,
+    num_accepted_tokens: torch.Tensor | None = None,
+    a_log: torch.Tensor | None = None,
+    dt_bias: torch.Tensor | None = None,
+    scale: float | None = None,
+    inplace_final_state: bool = False,
+    use_qk_l2norm_in_kernel: bool = True,
+    use_beta_sigmoid_in_kernel: bool = False,
+    use_gate_in_kernel: bool = False,
+    safe_gate: bool = False,
+    lower_bound: float = -5.0,
+    state_v_first: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Run packed TND BF16 KDA decode or speculative verification.
+
+    Gate [T,H,K] and beta [T,H] are FP32. State uses FP32 [slot,H,V,K]
+    (or [slot,H,K,V] when state_v_first is false). With inplace_final_state,
+    final state aliases and mutates the pool. Otherwise it is fresh and the
+    input pool is unchanged. Output is fresh with V's shape and dtype.
+
+    Int32 device cumulative lengths and optional int32 state slots select
+    sequences. Verification uses a [sequences,checkpoint_capacity] slot
+    table and accepted counts: read accepted-1, then write each token's
+    state to the indexed checkpoints. The caller owns valid, disjoint slots
+    and metadata lifetimes. Device metadata can change between graph replays.
+    Gate fusion follows chunk_kda_fwd. Q/K normalization and beta sigmoid
+    can be fused independently. Eager and ACLGraph use the same prepared op.
+    """
+    return RECURRENT_KDA_OPERATION.get_prepared().function(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        initial_state,
+        cu_seqlens,
+        ssm_state_indices,
+        num_accepted_tokens,
+        a_log,
+        dt_bias,
+        q.shape[-1] ** -0.5 if scale is None else scale,
+        inplace_final_state,
+        use_qk_l2norm_in_kernel,
+        use_beta_sigmoid_in_kernel,
+        use_gate_in_kernel,
+        safe_gate,
+        lower_bound,
+        state_v_first,
     )

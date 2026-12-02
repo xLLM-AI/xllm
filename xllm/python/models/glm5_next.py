@@ -471,7 +471,7 @@ class Glm5NextKdaAttention(Attention):
     slot/cold-start view (``linear_state_indices`` / ``has_initial_state``).
 
     KDA math is dispatched through ``NpuPagedAttentionBackend`` to fused
-    ``fla_npu`` operators.
+    ``xllm_kernel`` operators.
     """
 
     def __init__(self, cfg: Glm5NextConfig, layer_id: int, dtype: torch.dtype, device: torch.device) -> None:
