@@ -57,6 +57,8 @@ inline constexpr int32_t kEnablePrefixCacheArgumentIndex =
     kEnableGraphVmmPoolArgumentIndex + 1;
 inline constexpr int32_t kEnableFiaDecodeArgumentIndex =
     kEnablePrefixCacheArgumentIndex + 1;
+inline constexpr int32_t kEnableTorchCompileArgumentIndex =
+    kEnableFiaDecodeArgumentIndex + 1;
 inline constexpr char kDefaultIndexerCacheDtype[] = "auto";
 
 inline std::optional<bool> parse_fia_decode(int32_t argc, char* const argv[]) {

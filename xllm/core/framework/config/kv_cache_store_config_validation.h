@@ -25,7 +25,7 @@ class KVCacheStoreConfig;
 struct ModelArgs;
 struct ParallelArgs;
 namespace runtime {
-struct Options;
+class Options;
 }
 
 void validate_kv_cache_store_config(const std::string& model_type,

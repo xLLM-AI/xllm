@@ -178,6 +178,13 @@ int main(int argc, char* argv[]) {
     return 1;
   }
 
+  const bool enable_torch_compile =
+      xllm::spawn_worker_protocol::parse_bool_flag(
+          argc,
+          argv,
+          /*index=*/
+          xllm::spawn_worker_protocol::kEnableTorchCompileArgumentIndex);
+
   xllm::load_native_libraries();
   std::string master_node_addr = std::string(argv[1]);
   int32_t local_rank = static_cast<int32_t>(atoi(argv[2]));
@@ -359,7 +366,8 @@ int main(int argc, char* argv[]) {
                                    topology_config.value(),
                                    enable_graph_vmm_pool.value(),
                                    enable_prefix_cache,
-                                   enable_fia_decode.value());
+                                   enable_fia_decode.value(),
+                                   enable_torch_compile);
 
     worker.run();
   }

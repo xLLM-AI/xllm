@@ -110,10 +110,26 @@ struct Fa3AttentionMetadata {
 // for metadata that is identical across layers (e.g., sequence lengths, paged
 // KV cache indices, plan_info). Use
 // AttentionMetadataBuilder to build instances from ModelParamsView.
-struct AttentionMetadata {
+class AttentionMetadata {
+ public:
+  void set_query_lengths(std::vector<int32_t> lengths);
+  const std::vector<int32_t>& q_seq_lens_vec() const {
+    static const std::vector<int32_t> empty;
+    return host_query_lengths_ ? host_query_lengths_->values_ : empty;
+  }
+  torch::Tensor query_lengths_host_tensor() const;
+  int64_t max_query_len() const {
+    return host_query_lengths_ ? host_query_lengths_->maximum_ : 0;
+  }
+  void use_query_layout(const AttentionMetadata& source);
+  bool is_prefill() const { return batch_forward_type.is_prefill(); }
+  bool is_chunked_prefill() const {
+    return batch_forward_type.is_chunked_prefill() ||
+           batch_forward_type.is_mixed() ||
+           (batch_forward_type.is_decode() && !is_dummy && max_query_len() > 1);
+  }
+
   torch::Tensor q_cu_seq_lens;
-  // Optional Host metadata retained for asynchronous attention preparation.
-  torch::Tensor q_seq_lens_host;
   torch::Tensor kv_seq_lens_host;
   // Matches q_cu_seq_lens; consumers account for any leading zero.
   std::vector<int64_t> q_cu_seq_lens_host_vec;
@@ -121,7 +137,7 @@ struct AttentionMetadata {
   torch::Tensor kv_seq_lens;
   torch::Tensor q_seq_lens;
   std::vector<int32_t> kv_seq_lens_vec;
-  std::vector<int32_t> q_seq_lens_vec;
+
   torch::Tensor block_table;
   torch::Tensor slot_mapping;
   // Final bank-relative addresses shared by all static Full-attention layers.
@@ -135,16 +151,13 @@ struct AttentionMetadata {
   std::shared_ptr<const KPoolBatchMetadata> kpool_batch_metadata;
   // Cache-shard derivations are immutable batch data shared by all layers.
   std::shared_ptr<const KVShardBatchMetadata> kv_shard_batch_metadata;
-  int64_t max_query_len;
   int64_t max_seq_len;
   int64_t total_kv_len = 0;
   std::string compute_dtype;
   BatchForwardType batch_forward_type;
-  bool is_prefill;
-  bool is_chunked_prefill;
   // Run prefill attention without writing key/value tensors to paged cache.
   bool prefill_without_cache = false;
-  bool is_dummy;
+  bool is_dummy = false;
   // Whether to apply causal mask. Default: true.
   bool is_causal = true;
 #if defined(USE_DCU)
@@ -232,6 +245,16 @@ struct AttentionMetadata {
   // Non-cumulative per-sequence lengths for chunked_prefill mode.
   std::vector<int64_t> kv_seq_lens_host_vec;
 #endif
+
+ private:
+  class HostQueryLengths final {
+   public:
+    explicit HostQueryLengths(std::vector<int32_t> lengths);
+
+    std::vector<int32_t> values_;
+    int32_t maximum_;
+  };
+  std::shared_ptr<HostQueryLengths> host_query_lengths_;
 };
 
 }  // namespace xllm::layer

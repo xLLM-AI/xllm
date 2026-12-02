@@ -16,6 +16,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <unordered_set>
+#include <utility>
 
 #include "core/util/utils.h"
 #include "models/model_registry.h"
@@ -146,24 +147,22 @@ inline bool load_model_args(const JsonReader& json, ModelArgs* args) {
   // even for a config that omits both fields (all real GLM5.3 checkpoints set
   // both, so this branch is not reached in practice).
   if (args->layer_types().empty()) {
-    std::vector<int32_t> fa = args->full_attn_layers();
-    if (fa.empty()) {
-      fa.reserve(static_cast<size_t>(args->n_layers()));
-      for (int32_t i = 0; i < args->n_layers(); ++i) {
-        if (i % 4 == 3) {
-          fa.push_back(i);
-        }
+    if (args->full_attn_layers().empty()) {
+      std::vector<int32_t> full_attn_layers;
+      full_attn_layers.reserve(static_cast<size_t>(args->n_layers() / 4));
+      for (int32_t i = 3; i < args->n_layers(); i += 4) {
+        full_attn_layers.push_back(i);
       }
-      SET_ARG(full_attn_layers, fa);
+      SET_ARG(full_attn_layers, std::move(full_attn_layers));
     }
     std::vector<std::string> derived(static_cast<size_t>(args->n_layers()),
                                      "linear_attention");
-    for (int32_t idx : fa) {
+    for (int32_t idx : args->full_attn_layers()) {
       if (idx >= 0 && idx < args->n_layers()) {
         derived[static_cast<size_t>(idx)] = "deepseek_sparse_attention";
       }
     }
-    SET_ARG(layer_types, derived);
+    SET_ARG(layer_types, std::move(derived));
   }
 
   // VLM (vision) config + multimodal token ids. Plumbed so that

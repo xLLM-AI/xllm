@@ -275,7 +275,7 @@ void DeepseekV2AttentionImpl::fill_q_input(
     rotary_emb_->forward(q_pe,
                          positions,
                          attn_metadata.q_cu_seq_lens,
-                         attn_metadata.max_query_len,
+                         attn_metadata.max_query_len(),
                          use_prompt_rope);
     q_input.slice(dim, kv_lora_rank_) = q_pe;
   }
@@ -297,7 +297,7 @@ void DeepseekV2AttentionImpl::decode_kv_pre_base(
     rotary_emb_->forward(k_pe,
                          positions,
                          attn_metadata.q_cu_seq_lens,
-                         attn_metadata.max_query_len,
+                         attn_metadata.max_query_len(),
                          use_prompt_rope);
   }
 }
@@ -369,7 +369,7 @@ DeepseekV2AttentionImpl::ForwardResult DeepseekV2AttentionImpl::forward(
     const v32_cp::DeepseekV32CPContext* cp_ctx,
     DsaTopkTransfer* topk_transfer) {
   bool is_prefill_or_chunked_prefill =
-      attn_metadata.is_prefill || attn_metadata.is_chunked_prefill;
+      attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill();
   if (cp_ctx != nullptr && !use_kpool_indexer_ &&
       (has_indexer_ ||
        (topk_transfer != nullptr && topk_transfer->input() != nullptr))) {
@@ -424,7 +424,7 @@ torch::Tensor DeepseekV2AttentionImpl::forward_normal_tp(
   std::optional<torch::Tensor> k_cache_scale = kv_cache.get_k_cache_scale();
   const bool enable_fused_qkv =
       use_fused_mla_qkv_ && !is_prefill_or_chunked_prefill;
-  const bool use_prompt_rope = attn_metadata.is_prefill;
+  const bool use_prompt_rope = attn_metadata.is_prefill();
 
   if (!enable_fused_qkv || q_lora_rank_ <= 0) {
     auto query_prep = prep_query(hidden_states);

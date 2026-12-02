@@ -15,8 +15,11 @@ limitations under the License.
 
 #include "core/framework/config/execution_config.h"
 
+#include <glog/logging.h>
+
 #include "core/common/global_flags.h"
 #include "core/framework/config/config_utils.h"
+#include "core/platform/platform.h"
 
 DEFINE_string(extension_impl,
               "",
@@ -108,15 +111,6 @@ DEFINE_uint64(output_shm_size,
 
 DEFINE_int32(random_seed, -1, "Random seed for random number generator.");
 
-DEFINE_string(
-    python_graph_backend,
-    "off",
-    "Graph backend for the Python model executor. "
-    "Defaults to aclgraph on NPU when --enable_graph is enabled. "
-    "Values: off (eager), cudagraphs (CUDA decode graph with eager prefill), "
-    "aclgraph (NPU decode graph with eager prefill), "
-    "or any torch.compile backend name.");
-
 DEFINE_bool(
     enable_fia_decode,
     false,
@@ -153,7 +147,7 @@ void ExecutionConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(input_shm_size);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(output_shm_size);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(random_seed);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(python_graph_backend);
+  enable_torch_compile(/*value=*/false);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_fia_decode);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_dsa_multi_stream);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_attn_dp_weight_sharding);
@@ -176,7 +170,8 @@ void ExecutionConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(input_shm_size);
   XLLM_CONFIG_ASSIGN_FROM_JSON(output_shm_size);
   XLLM_CONFIG_ASSIGN_FROM_JSON(random_seed);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(python_graph_backend);
+  enable_torch_compile(json.value_or<bool>(/*key=*/"enable_torch_compile",
+                                           enable_torch_compile()));
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_fia_decode);
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_dsa_multi_stream);
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_attn_dp_weight_sharding);
@@ -218,13 +213,34 @@ void ExecutionConfig::append_config_json(
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, random_seed);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
-      config_json, default_config, python_graph_backend);
+      config_json, default_config, enable_torch_compile);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, enable_fia_decode);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, enable_dsa_multi_stream);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, enable_attn_dp_weight_sharding);
+}
+
+void ExecutionConfig::validate_python_graph_dp(int32_t dp_size,
+                                               bool enable_torch_compile) {
+  CHECK(dp_size <= 1 || !enable_torch_compile)
+      << "Python data parallel execution does not support torch.compile";
+}
+
+void ExecutionConfig::validate_python_graph_model(std::string_view model_type,
+                                                  int32_t layerwise_split_size,
+                                                  bool enable_graph,
+                                                  bool enable_torch_compile) {
+  CHECK(!enable_torch_compile || !Platform::is_npu() ||
+        model_type != "glm_moe_dsa_mtp")
+      << "Python NPU GLM MTP does not support torch.compile";
+  if (layerwise_split_size > 1) {
+    CHECK_EQ(model_type, "glm_moe_dsa")
+        << "Python layerwise split is supported only for GLM5.2.";
+    CHECK(!enable_graph && !enable_torch_compile)
+        << "Python GLM5.2 layerwise split requires eager execution.";
+  }
 }
 
 ExecutionConfig& ExecutionConfig::get_instance() {
@@ -237,6 +253,8 @@ void ExecutionConfig::initialize() {
   if (const auto& json_config = config::get_parsed_json_config()) {
     from_json(*json_config);
   }
+  CHECK(!enable_graph() || !enable_torch_compile())
+      << "enable_graph and enable_torch_compile cannot be enabled together";
 }
 
 }  // namespace xllm

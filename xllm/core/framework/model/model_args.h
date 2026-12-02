@@ -1260,13 +1260,8 @@ inline bool has_linear_attention_layers(const ModelArgs& args) {
 // than matched by a "qwen3_5_" prefix, so draft bodies ("qwen3_5_mtp") are not
 // silently promoted onto the target spec-verify path.
 inline bool is_qwen3_5_target_model_type(std::string_view model_type) {
-  return model_type == "qwen3_5" || model_type == "qwen3_5_moe" ||
-         model_type == "qwen3_5_text" || model_type == "qwen3_5_moe_text";
-}
-
-inline bool is_glm5_next_target_model_type(std::string_view model_type) {
-  return model_type == "glm5_3_flash" || model_type == "glm5_next" ||
-         model_type == "glm5_next_text";
+  return model_type == "qwen3_5" || model_type == "qwen3_5_text" ||
+         is_qwen3_5_moe_family(model_type);
 }
 
 // DeepSeek-V4 MTP stashes the pre-hc_head 3D hidden flattened to

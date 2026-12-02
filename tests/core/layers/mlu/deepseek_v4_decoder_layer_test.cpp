@@ -330,14 +330,13 @@ class DeepseekV4DecoderLayerTest : public ::testing::Test {
     dsa->caches_info = &caches_info_;
 
     AttentionMetadata metadata;
-    metadata.is_prefill = true;
-    metadata.is_chunked_prefill = false;
+    metadata.batch_forward_type = BatchForwardType::PREFILL;
     metadata.is_dummy = false;
     metadata.q_cu_seq_lens = dsa->q_cu_seq_lens;
     metadata.kv_cu_seq_lens = dsa->kv_cu_seq_lens;
     metadata.q_seq_lens = dsa->q_seq_lens;
     metadata.kv_seq_lens = dsa->kv_seq_lens;
-    metadata.max_query_len = dsa->q_seq_lens.max().item<int64_t>();
+    metadata.set_query_lengths(std::move(q_seq));
     metadata.max_seq_len = dsa->kv_seq_lens.max().item<int64_t>();
     metadata.total_kv_len = dsa->kv_seq_lens.sum().item<int64_t>();
     metadata.compute_dtype = "float";

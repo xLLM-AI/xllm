@@ -172,13 +172,13 @@ TEST(DSAMetadataBuilderMluTest, PreservesAttentionFlags) {
   AttentionMetadata prefill_metadata =
       build_metadata(prefill, torch::tensor({0}, torch::kInt32));
   ASSERT_NE(prefill_metadata.dsa_metadata, nullptr);
-  EXPECT_TRUE(prefill_metadata.is_prefill);
+  EXPECT_TRUE(prefill_metadata.is_prefill());
   EXPECT_TRUE(prefill_metadata.attn_mask.defined());
 
   ModelParamsView mixed = make_params(BatchForwardType::MIXED, {0, 1}, {0, 4});
   AttentionMetadata mixed_metadata =
       build_metadata(mixed, torch::tensor({3}, torch::kInt32));
-  EXPECT_TRUE(mixed_metadata.is_chunked_prefill);
+  EXPECT_TRUE(mixed_metadata.is_chunked_prefill());
 
   ModelParamsView dummy = make_params(BatchForwardType::DECODE, {0}, {0});
   dummy.meta.q_max_seq_len = 0;

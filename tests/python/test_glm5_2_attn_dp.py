@@ -55,6 +55,7 @@ def _run_attention(global_rank: int, rendezvous: str, tp_size: int, dp_size: int
     from xllm.python import initialize_runtime
 
     initialize_runtime()
+    from xllm.python import kernels
     from xllm.python.distributed import collectives
     from xllm.python.model_executor.forward_context import ForwardContext, forward_context
     from xllm.python.models import glm5_2
@@ -75,26 +76,25 @@ def _run_attention(global_rank: int, rendezvous: str, tp_size: int, dp_size: int
         owner_head_count = 4 // tp_size
         collectives._groups[("dp", "cpu")] = groups[tp_rank]
         collectives._groups[("attn_dp", "cpu")] = dist.group.WORLD
-        cfg = glm5_2.Glm52Config.from_dict(
-            dict(
-                hidden_size=4,
-                n_heads=4,
-                tp_size=tp_size,
-                tp_rank=tp_rank,
-                dp_size=dp_size,
-                dp_rank=dp_rank,
-                world_size=4,
-                enable_attn_dp_weight_sharding=True,
-                q_lora_rank=4,
-                kv_lora_rank=2,
-                qk_nope_head_dim=2,
-                qk_rope_head_dim=2,
-                v_head_dim=2,
-                index_head_dim=4,
-                index_n_heads=1,
-                index_topk=1,
-                n_layers=1,
-            )
+        cfg = glm5_2.Glm52Config(
+            dtype=torch.float32,
+            hidden_size=4,
+            n_heads=4,
+            tp_size=tp_size,
+            tp_rank=tp_rank,
+            dp_size=dp_size,
+            dp_rank=dp_rank,
+            world_size=4,
+            enable_attn_dp_weight_sharding=True,
+            q_lora_rank=4,
+            kv_lora_rank=2,
+            qk_nope_head_dim=2,
+            qk_rope_head_dim=2,
+            v_head_dim=2,
+            index_head_dim=4,
+            index_n_heads=1,
+            index_topk=1,
+            n_layers=1,
         )
         counts, padded = (1, 3, 2, 1)[:dp_size], 3
         global_tokens = dp_size * padded
@@ -137,7 +137,7 @@ def _run_attention(global_rank: int, rendezvous: str, tp_size: int, dp_size: int
             return q_latent + k_latent
 
         for dynamic in (False, True):
-            attention = glm5_2.Glm52MLAAttention(cfg, 0, torch.float32, torch.device("cpu"))
+            attention = glm5_2.Glm52MLAAttention(cfg, 0, torch.device("cpu"))
             attention.q_a_proj = nn.Identity()
             attention.q_a_layernorm = nn.Identity()
             attention.q_b_proj = nn.Linear(4, 4, bias=False)
@@ -163,7 +163,7 @@ def _run_attention(global_rank: int, rendezvous: str, tp_size: int, dp_size: int
                 forward_context(context),
                 patch.object(glm5_2, "matmul_ein_sum", side_effect=lambda a, b: torch.einsum("thd,hdk->thk", a, b)),
                 patch.object(glm5_2.kernels, "dynamic_quant", side_effect=_quantize),
-                patch.object(glm5_2, "_interleave_rope_with", side_effect=lambda q, cos, sin: q),
+                patch.object(kernels, "interleaved_rotary_embedding", side_effect=lambda q, cos, sin: q),
                 patch.object(collectives, "_all_reduce", dist.all_reduce),
             ):
                 result, _ = attention(hidden, *rope, (rope[2], rope[3]), torch.zeros(counts[dp_rank], 1, 1))

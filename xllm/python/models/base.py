@@ -24,14 +24,40 @@ PyCausalLM no longer calls model.forward() directly.
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 import torch.nn as nn
 
 if TYPE_CHECKING:
-    from xllm_weight_loader import StateDict
+    from xllm.python.model_loader import StateDictLike
+
+
+def pick_config_value(config: Mapping[str, Any], *keys: str, default: Any = None) -> Any:
+    for key in keys:
+        value = config.get(key)
+        if value is not None:
+            return value
+    return default
+
+
+def vision_grid_dimensions(grid_thw: torch.Tensor | list[list[int]]) -> list[list[int]]:
+    if isinstance(grid_thw, torch.Tensor):
+        dimensions = cast("list[list[int]]", grid_thw.tolist())  # pyright: ignore[reportUnknownMemberType]
+        return [[int(t), int(h), int(w)] for t, h, w in dimensions]
+    return grid_thw
+
+
+def vision_spatial_position_ids(
+    patch_height: int, patch_width: int, merge_size: int, device: torch.device
+) -> torch.Tensor:
+    vertical = torch.arange(patch_height, device=device).unsqueeze(1).expand(-1, patch_width)
+    horizontal = torch.arange(patch_width, device=device).unsqueeze(0).expand(patch_height, -1)
+    ids = torch.stack((vertical, horizontal), dim=-1)
+    merged_shape = (patch_height // merge_size, merge_size, patch_width // merge_size, merge_size, 2)
+    return ids.reshape(merged_shape).transpose(1, 2).reshape(-1, 2)
 
 
 @dataclass(frozen=True)
@@ -60,12 +86,11 @@ class PyModelBase(nn.Module):
     _lm_head_rotation: torch.Tensor | None = None
 
     @staticmethod
-    def resolve_dtype(dtype: object) -> torch.dtype:
-        """Resolve a torch dtype from a ``torch.dtype`` or its string name."""
+    def resolve_dtype(config: Mapping[str, object]) -> torch.dtype:
+        dtype = config.get("dtype") or config.get("torch_dtype") or torch.bfloat16
         if isinstance(dtype, torch.dtype):
             return dtype
-        name = dtype if dtype else "bfloat16"
-        resolved = getattr(torch, name, None)
+        resolved = getattr(torch, str(dtype), None)
         if not isinstance(resolved, torch.dtype):
             raise ValueError(f"Unknown dtype: {dtype!r}")
         return resolved
@@ -83,12 +108,7 @@ class PyModelBase(nn.Module):
         return logits.to(hidden.dtype)
 
     # -- weight loading -------------------------------------------------------
-    def load_weights(
-        self,
-        state_dicts: list[StateDict],
-        tp_rank: int,
-        tp_size: int,
-    ) -> None:
+    def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
         """Load checkpoint weights into this model's parameters.
 
         Called by the C++ bridge (``PyCausalLM::load_model``).

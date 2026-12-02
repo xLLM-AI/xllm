@@ -504,8 +504,7 @@ TEST_F(Qwen3_5GatedDeltaNetOpsTest, CausalConv1dFnPrefill) {
       torch::arange(0, (batch_size + 1) * seq_len, seq_len, opts_int);
   AttentionMetadata batch_meta;
   batch_meta.q_cu_seq_lens = q_cu_seq_lens;
-  batch_meta.is_prefill = true;
-  batch_meta.is_chunked_prefill = false;
+  batch_meta.batch_forward_type = BatchForwardType::PREFILL;
   AttentionMetadataBuilder::build_linear_prefill(
       batch_meta, kernel::mlu::kCausalConv1dPrefillBlockSize);
 

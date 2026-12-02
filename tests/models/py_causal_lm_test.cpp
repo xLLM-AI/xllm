@@ -54,8 +54,9 @@ void register_bridge_test_model() {
       py::reinterpret_borrow<py::dict>(module.attr("__dict__"));
   const char* script = R"PY(
 class BridgeTestModel:
-    def __init__(self, config):
-        pass
+    def __init__(self, config, parallel_config, device):
+        self.config = config
+        self.parallel_config = parallel_config
 
     def eval(self):
         return self
@@ -74,37 +75,6 @@ class BridgeTestModel:
   support["npu"] = true;
   py::module_::import("xllm.python.model_platform_support")
       .attr("MODEL_PLATFORM_SUPPORT")[kBridgeTestModule] = support;
-}
-
-TEST(PyCausalLMMegaMoeCapacityTest, DecodeCoversGraphAndEagerFallbackLayouts) {
-  EXPECT_EQ(python_mega_moe_max_num_tokens_per_rank(
-                /*max_seqs_per_batch=*/16,
-                /*num_decode_tokens_per_req=*/1,
-                /*dp_size=*/1),
-            16);
-  EXPECT_EQ(python_mega_moe_max_num_tokens_per_rank(
-                /*max_seqs_per_batch=*/16,
-                /*num_decode_tokens_per_req=*/1,
-                /*dp_size=*/16),
-            31);
-  EXPECT_EQ(python_mega_moe_max_num_tokens_per_rank(
-                /*max_seqs_per_batch=*/17,
-                /*num_decode_tokens_per_req=*/1,
-                /*dp_size=*/16),
-            32);
-}
-
-TEST(PyCausalLMMegaMoeCapacityTest, SpeculativeDecodeScalesRowsBySpecWidth) {
-  EXPECT_EQ(python_mega_moe_max_num_tokens_per_rank(
-                /*max_seqs_per_batch=*/16,
-                /*num_decode_tokens_per_req=*/4,
-                /*dp_size=*/16),
-            79);
-  EXPECT_EQ(python_mega_moe_max_num_tokens_per_rank(
-                /*max_seqs_per_batch=*/17,
-                /*num_decode_tokens_per_req=*/4,
-                /*dp_size=*/16),
-            128);
 }
 
 // Shared scaffolding for tests that construct a PyCausalLM: registers the
@@ -162,61 +132,33 @@ TEST(PyCausalLMConfigBridgeTest,
      PreservesIndependentEplbSnapshotsAcrossContextCopies) {
   EPLBConfig& global_config = EPLBConfig::get_instance();
   const bool previous_enabled = global_config.enable_eplb();
-  const int32_t previous_redundancy = global_config.redundant_experts_num();
-  const bool previous_decode_only = global_config.eplb_use_decode_only_load();
-  ScopeGuard restore_config([&] {
-    global_config.enable_eplb(previous_enabled)
-        .redundant_experts_num(previous_redundancy)
-        .eplb_use_decode_only_load(previous_decode_only);
-  });
-  global_config.enable_eplb(false)
-      .redundant_experts_num(99)
-      .eplb_use_decode_only_load(false);
+  ScopeGuard restore_config(
+      [&] { global_config.enable_eplb(previous_enabled); });
+  global_config.enable_eplb(/*value=*/false);
 
   EplbWorkerConfig enabled_config;
   enabled_config.enabled = true;
-  enabled_config.redundant_experts_num = 3;
-  enabled_config.use_decode_only_load = true;
-  ModelContext context = make_bridge_model_context(
+  const ModelContext context = make_bridge_model_context(
       kBridgeTestModelType, ModelArgs{}, enabled_config);
   const ModelContext copied_context = context;
-  ModelContext quantized_context = copied_context.with_quant_args(QuantArgs{});
-  enabled_config.enabled = false;
-  enabled_config.redundant_experts_num = 0;
-  enabled_config.use_decode_only_load = false;
+  PyCausalLM enabled_model(copied_context.with_quant_args(QuantArgs{}),
+                           kBridgeTestModelType);
 
+  enabled_config.enabled = false;
   ParallelArgs disabled_parallel_args = context.get_parallel_args();
   disabled_parallel_args.eplb_worker_config(enabled_config);
   disabled_parallel_args.eplb_group_ = nullptr;
-  ModelContext disabled_context =
-      context.with_parallel_args(disabled_parallel_args);
-  PyCausalLM enabled_model(quantized_context, kBridgeTestModelType);
-
-  global_config.enable_eplb(true)
-      .redundant_experts_num(77)
-      .eplb_use_decode_only_load(true);
-  PyCausalLM disabled_model(disabled_context, kBridgeTestModelType);
-  global_config.enable_eplb(false)
-      .redundant_experts_num(5)
-      .eplb_use_decode_only_load(false);
-  PyCausalLM copied_model(copied_context, kBridgeTestModelType);
+  global_config.enable_eplb(/*value=*/true);
+  PyCausalLM disabled_model(context.with_parallel_args(disabled_parallel_args),
+                            kBridgeTestModelType);
 
   py::gil_scoped_acquire gil;
-  EXPECT_TRUE(enabled_model.config_dict()["enable_eplb"].cast<bool>());
-  EXPECT_EQ(
-      enabled_model.config_dict()["redundant_experts_num"].cast<int32_t>(), 3);
-  EXPECT_TRUE(
-      enabled_model.config_dict()["eplb_use_decode_only_load"].cast<bool>());
-  EXPECT_FALSE(disabled_model.config_dict()["enable_eplb"].cast<bool>());
-  EXPECT_EQ(
-      disabled_model.config_dict()["redundant_experts_num"].cast<int32_t>(), 0);
-  EXPECT_FALSE(
-      disabled_model.config_dict()["eplb_use_decode_only_load"].cast<bool>());
-  EXPECT_TRUE(copied_model.config_dict()["enable_eplb"].cast<bool>());
-  EXPECT_EQ(copied_model.config_dict()["redundant_experts_num"].cast<int32_t>(),
-            3);
-  EXPECT_TRUE(
-      copied_model.config_dict()["eplb_use_decode_only_load"].cast<bool>());
+  EXPECT_TRUE(enabled_model.python_model()
+                  .attr(/*key=*/"config")[/*key=*/"enable_eplb"]
+                  .cast<bool>());
+  EXPECT_FALSE(disabled_model.python_model()
+                   .attr(/*key=*/"config")[/*key=*/"enable_eplb"]
+                   .cast<bool>());
 }
 
 TEST(PyCausalLMPoolingTest,
@@ -344,9 +286,12 @@ TEST(PyCausalLMConfigBridgeTest, PreservesBlockDraftWindowEnablement) {
                                     : "xllm.python.models.qwen3_dspark";
     const char* config_class =
         is_dflash2 ? "DFlash2Qwen3Config" : "Qwen3DSparkConfig";
-    py::object python_config = py::module_::import(module)
-                                   .attr(config_class)
-                                   .attr("from_dict")(model.config_dict());
+    py::object python_config =
+        py::module_::import(module)
+            .attr(config_class)
+            .attr(/*key=*/"from_dict")(
+                model.python_model().attr(/*key=*/"config"),
+                model.python_model().attr(/*key=*/"parallel_config"));
     EXPECT_EQ(python_config.attr("sliding_window").cast<int32_t>(),
               expected_window);
   }

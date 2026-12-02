@@ -475,7 +475,7 @@ std::optional<Params> CudaGraphPersistentParam::update(
       << ", dst slice shape=" << slice_persistent_block_tables.sizes();
   slice_persistent_block_tables.copy_(params.attention.device.block_tables,
                                       /*non_blocking=*/true);
-  if (!attn_metadata->is_prefill || args_.enable_mla()) {
+  if (!attn_metadata->is_prefill() || args_.enable_mla()) {
     attn_metadata->block_table = slice_persistent_block_tables;
   }
 
@@ -625,11 +625,11 @@ std::optional<Params> CudaGraphPersistentParam::update(
 
     VLOG(kGraphExecutorLogVerboseLevel)
         << "CudaGraphPersistentParam::update() calling update_plan_info: "
-        << "is_prefill=" << attn_metadata->is_prefill
-        << ", is_chunked_prefill=" << attn_metadata->is_chunked_prefill
+        << "is_prefill=" << attn_metadata->is_prefill()
+        << ", is_chunked_prefill=" << attn_metadata->is_chunked_prefill()
         << ", enable_cuda_graph=" << attn_metadata->enable_cuda_graph;
 
-    if (attn_metadata->is_prefill) {
+    if (attn_metadata->is_prefill()) {
       layer::flashinfer::update_prefill_plan_info(
           *attn_metadata,
           xllm::kernel::cuda::determine_attention_backend(
@@ -642,7 +642,7 @@ std::optional<Params> CudaGraphPersistentParam::update(
           head_dim,
           static_cast<int32_t>(n_heads),
           static_cast<int32_t>(n_kv_heads));
-    } else if (attn_metadata->is_chunked_prefill) {
+    } else if (attn_metadata->is_chunked_prefill()) {
       layer::flashinfer::update_chunked_prefill_plan_info(
           *attn_metadata,
           dtype,

@@ -394,9 +394,9 @@ POST /v1/chat/completions
   [`model_config.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/framework/config/model_config.cpp)
   开始查看。
 - **硬件与执行模式**决定可用的设备算子和 eager/graph executor。Python 路径中，
-  `python_graph_backend` 的处理见 `ModelExecutor` 与
-  [`runners/`](https://github.com/xLLM-AI/xllm/tree/main/xllm/python/model_executor/runners)。
-  可用组合依赖模型和平台；启用图模式不代表每一种 batch 都会走图执行。
+  `--enable_graph=true` 在 NPU 上选择 ACL Graph，在 CUDA 上选择 CUDA Graph。
+  若使用 Inductor 运行 `torch.compile`，在 JSON 中设置 `"enable_torch_compile": true`，
+  并关闭 `enable_graph`。两个开关默认都为 `false`，使用 eager 执行。
 
 `xllm/pybind/` 提供面向用户的 Python 推理 API，例如
 [`examples/generate.py`](https://github.com/xLLM-AI/xllm/blob/main/examples/generate.py)

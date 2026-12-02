@@ -1012,6 +1012,10 @@ void WorkerImpl::prepare_work_before_execute(const Input& input,
       << "failed to wait input metadata ready event on worker prepare stream";
 
   processed_input = input.to(device_, dtype_);
+  if (options_.is_draft_engine() &&
+      ModelConfig::is_python_model_impl(options_.model_impl())) {
+    processed_input.input_params.parallel.dp_global_kv_max_seq_lens.clear();
+  }
   // Packed RPC/SHM inputs may deserialize JSON snapshots during Input::to.
   if (processed_input.json_object_states.empty() &&
       !processed_input.json_object_state_snapshots.empty()) {
@@ -1176,7 +1180,7 @@ bool WorkerImpl::virtual_memory_sleep(MasterStatus master_status) {
   if (master_status == MasterStatus::LIGHT_SLEEP) {
     // only load model weights to host memory.
     auto model_loader =
-        ModelLoader::create(model_weights_path_, options_.backend());
+        ModelLoader::create(context_.get_model_path(), options_.backend());
     model_->lazy_load_model(std::move(model_loader));
   } else if (master_status == MasterStatus::DEEP_SLEEP) {
     // only release model weights from host memory.
@@ -1299,7 +1303,8 @@ bool WorkerImpl::wakeup(const WakeupOptions& options) {
     if (options.master_status == MasterStatus::LIGHT_SLEEP) {
       model_->reload_model_weights();
     } else if (options.master_status == MasterStatus::DEEP_SLEEP) {
-      load_model(ModelLoader::create(model_weights_path_, options_.backend()));
+      load_model(
+          ModelLoader::create(context_.get_model_path(), options_.backend()));
     }
     return true;
   });
@@ -1397,6 +1402,7 @@ bool WorkerImpl::init_model(std::unique_ptr<ModelLoader> loader,
 ModelContext WorkerImpl::load_model_config(ModelArgs args,
                                            const QuantArgs& quant_args,
                                            Tokenizer* tokenizer) {
+  options_.validate(args.model_type(), parallel_args_);
   validate_shared_kv_cache_config(args, options_, parallel_args_);
   const bool embedding_mode = options_.task_type() == "embed";
   args.embedding_mode(embedding_mode);
@@ -1457,7 +1463,7 @@ bool WorkerImpl::init_model_impl(std::unique_ptr<ModelLoader> model_loader,
                                  ModelContext context,
                                  std::unique_ptr<Tokenizer> tokenizer,
                                  MasterStatus master_status) {
-  model_weights_path_ = model_loader->model_weights_path();
+  context.set_model_path(model_loader->model_weights_path());
   context_ = std::move(context);
   parallel_args_ = context_.get_parallel_args();
   dtype_ = context_.get_tensor_options().dtype().toScalarType();

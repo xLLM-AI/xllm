@@ -482,8 +482,6 @@ class WorkerImpl {
 #endif
 
   Status status_ = Status::UNINITIALIZED;
-
-  std::string model_weights_path_;
 };
 
 }  // namespace xllm

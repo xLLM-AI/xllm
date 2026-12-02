@@ -144,7 +144,7 @@ TorchAttentionImpl::forward(const AttentionMetadata& attn_metadata,
     xllm::kernel::reshape_paged_cache(reshape_paged_cache_params);
   }
 
-  if (attn_metadata.is_prefill) {
+  if (attn_metadata.is_prefill()) {
     AttentionMetadata attn_metadata_copy = attn_metadata;
 
     torch::Tensor query_saved = query;
@@ -261,7 +261,7 @@ TorchAttentionImpl::forward(const AttentionMetadata& attn_metadata,
         full_v = torch::cat(kv_pages_v, /*dim=*/0)
                      .view({-1, num_kv_heads_, head_size_});
       } else {
-        if (attn_metadata.is_chunked_prefill) {
+        if (attn_metadata.is_chunked_prefill()) {
           continue;
         }
         full_k = key.slice(0, q_start, q_end);

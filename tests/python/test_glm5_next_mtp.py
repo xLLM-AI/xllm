@@ -23,6 +23,7 @@ import torch
 
 pytest.importorskip("torch_npu")
 
+from tests.python.model_config_test_utils import split_parallel_config
 from xllm.python.models import glm5_next_mtp
 
 
@@ -158,7 +159,6 @@ def test_real_native_mtp_checkpoint_loads(tp_rank: int, monkeypatch: pytest.Monk
         mlp_layer_types=["sparse"],
         indexer_types=["full"],
         mtp_start_layer_idx=start_layer,
-        device="cpu",
         dtype="bfloat16",
         tp_size=8,
         tp_rank=tp_rank,
@@ -168,8 +168,8 @@ def test_real_native_mtp_checkpoint_loads(tp_rank: int, monkeypatch: pytest.Monk
             _SafeTensorStateDict(stack.enter_context(safe_open(str(path), framework="pt")))
             for path in sorted(model_path.glob("*.safetensors"))
         ]
-        model = glm5_next_mtp.Glm5NextMtpForCausalLM(config)
-        model.load_weights(state_dicts, tp_rank=tp_rank, tp_size=8)
+        model = glm5_next_mtp.Glm5NextMtpForCausalLM(*split_parallel_config(config), torch.device("cpu"))
+        model.load_weights(state_dicts)
         prefix = f"model.language_model.layers.{start_layer}."
         read_keys = set().union(*(source.read_keys for source in state_dicts))
         assert read_keys
@@ -209,7 +209,8 @@ def _make_cfg(**overrides: Any) -> glm5_next_mtp.Glm5NextConfig:
 
 def _instantiate_model(cfg: glm5_next_mtp.Glm5NextConfig) -> None:
     """Trigger fail-fast checks before module construction."""
-    glm5_next_mtp.Glm5NextMtpModel(cfg, torch.float32, torch.device("cpu"))
+    cfg.dtype = torch.float32
+    glm5_next_mtp.Glm5NextMtpModel(cfg, torch.device("cpu"))
 
 
 def test_rejects_non_divisible_hidden_size() -> None:

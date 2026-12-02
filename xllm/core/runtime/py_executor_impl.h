@@ -23,6 +23,7 @@ limitations under the License.
 #include <optional>
 
 #include "common/macros.h"
+#include "core/kv_cache/layout/kv_shard_layout.h"
 #include "core/kv_cache/storage/kv_cache.h"
 #include "executor_impl_factory.h"
 #include "framework/model/causal_lm.h"
@@ -62,10 +63,9 @@ class __attribute__((visibility("hidden"))) PyExecutorImpl final
   void bind_kv_caches(const std::vector<KVCache>& kv_caches);
 
   PyCausalLM* py_causal_lm_;
-  ModelArgs args_;
   torch::Device device_;
-  runtime::Options options_;
   bool enable_mla_ = false;
+  std::optional<KVShardLayout> kv_shard_layout_;
 
   pybind11::object py_executor_;
   bool requires_input_batch_metadata_ = false;

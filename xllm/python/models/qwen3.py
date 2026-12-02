@@ -25,7 +25,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 import torch.nn as nn
@@ -49,12 +49,16 @@ from xllm.python.model_executor.forward_context import (
 from xllm.python.model_loader import (
     ParallelLoadContext,
     ScopedWeightLoader,
+    StateDictLike,
     gqa_head_split,
     load_causal_lm_weights,
     load_gqa_fused_attention,
 )
 from xllm.python.models.aux_hidden_capture import AuxHiddenCapture
-from xllm.python.models.base import PyModelBase
+from xllm.python.models.base import PyModelBase, pick_config_value
+
+if TYPE_CHECKING:
+    from typing_extensions import Self
 
 
 @dataclass
@@ -80,17 +84,12 @@ class Qwen3Config:
     layers_to_capture: tuple[int, ...] = ()
     mrope_section: Sequence[int] = ()
     rope_scaling: dict[str, Any] = field(default_factory=dict)
+    dtype: torch.dtype = torch.bfloat16
 
     @classmethod
-    def from_dict(cls, d: dict) -> Qwen3Config:
-        def pick(*keys: str, default: Any = None) -> Any:
-            for k in keys:
-                if k in d and d[k] is not None:
-                    return d[k]
-            return default
-
-        hidden = int(pick("hidden_size", default=1024))
-        n_heads = int(pick("n_heads", "num_attention_heads", default=16))
+    def from_dict(cls, d: dict[str, Any], parallel_config: dict[str, Any]) -> Self:
+        hidden = int(pick_config_value(d, "hidden_size", default=1024))
+        n_heads = int(pick_config_value(d, "n_heads", "num_attention_heads", default=16))
         rope_scaling = d.get("rope_scaling")
         if not isinstance(rope_scaling, dict):
             # ModelArgs also has an unrelated legacy integer rope_scaling
@@ -100,30 +99,29 @@ class Qwen3Config:
             rope_scaling = {}
         return cls(
             hidden_size=hidden,
-            n_layers=int(pick("n_layers", "num_hidden_layers", default=28)),
+            n_layers=int(pick_config_value(d, "n_layers", "num_hidden_layers", default=28)),
             n_heads=n_heads,
-            n_kv_heads=int(pick("n_kv_heads", "num_key_value_heads", default=n_heads)),
-            head_dim=int(pick("head_dim", default=hidden // n_heads)),
-            intermediate_size=int(pick("intermediate_size", default=3072)),
-            rms_norm_eps=float(pick("rms_norm_eps", default=1e-6)),
-            rope_theta=float(pick("rope_theta", default=1e6)),
-            max_position_embeddings=int(pick("max_position_embeddings", default=40960)),
-            vocab_size=int(pick("vocab_size", default=151936)),
-            tie_word_embeddings=bool(pick("tie_word_embeddings", default=True)),
-            sliding_window=pick("sliding_window", default=0),
-            causal=pick("causal", default=True),
-            attention_bias=bool(pick("attention_bias", default=False)),
-            tp_size=int(pick("tp_size", default=1)),
-            tp_rank=int(pick("tp_rank", default=0)),
-            dp_size=int(pick("dp_size", default=1)),
-            dp_rank=int(pick("dp_rank", default=0)),
-            layers_to_capture=tuple(int(layer_id) for layer_id in pick("layers_to_capture", default=[])),
+            n_kv_heads=int(pick_config_value(d, "n_kv_heads", "num_key_value_heads", default=n_heads)),
+            head_dim=int(pick_config_value(d, "head_dim", default=hidden // n_heads)),
+            intermediate_size=int(pick_config_value(d, "intermediate_size", default=3072)),
+            rms_norm_eps=float(pick_config_value(d, "rms_norm_eps", default=1e-6)),
+            rope_theta=float(pick_config_value(d, "rope_theta", default=1e6)),
+            max_position_embeddings=int(pick_config_value(d, "max_position_embeddings", default=40960)),
+            vocab_size=int(pick_config_value(d, "vocab_size", default=151936)),
+            tie_word_embeddings=bool(pick_config_value(d, "tie_word_embeddings", default=True)),
+            sliding_window=pick_config_value(d, "sliding_window", default=0),
+            causal=pick_config_value(d, "causal", default=True),
+            attention_bias=bool(pick_config_value(d, "attention_bias", default=False)),
+            tp_size=int(pick_config_value(parallel_config, "tp_size", default=1)),
+            tp_rank=int(pick_config_value(parallel_config, "tp_rank", default=0)),
+            dp_size=int(pick_config_value(parallel_config, "dp_size", default=1)),
+            dp_rank=int(pick_config_value(parallel_config, "dp_rank", default=0)),
+            layers_to_capture=tuple(
+                int(layer_id) for layer_id in pick_config_value(d, "layers_to_capture", default=[])
+            ),
             rope_scaling=dict(rope_scaling),
+            dtype=PyModelBase.resolve_dtype(d),
         )
-
-    def head_split(self) -> tuple[int, int]:
-        """Per-rank ``(num_heads, num_kv_heads)``."""
-        return gqa_head_split(self.n_heads, self.n_kv_heads, self.tp_size)
 
 
 class Qwen3Attention(nn.Module):
@@ -136,13 +134,13 @@ class Qwen3Attention(nn.Module):
         self,
         cfg: Qwen3Config,
         layer_id: int,
-        dtype: torch.dtype,
         device: torch.device,
     ) -> None:
         super().__init__()
+        dtype = cfg.dtype
         self.layer_id = layer_id
         self.cfg = cfg
-        num_heads, num_kv_heads = cfg.head_split()
+        num_heads, num_kv_heads = gqa_head_split(cfg.n_heads, cfg.n_kv_heads, cfg.tp_size)
         tp = cfg.tp_size
         self.num_heads = num_heads
         self.num_kv_heads = num_kv_heads
@@ -174,8 +172,8 @@ class Qwen3Attention(nn.Module):
             head_dim=self.head_dim,
             scale=self.head_dim**-0.5,
             sliding_window=cfg.sliding_window,
-            layer_id=layer_id,
             causal=cfg.causal,
+            layer_id=layer_id,
         )
 
     def forward(
@@ -242,13 +240,13 @@ class Qwen3DecoderLayer(nn.Module):
         self,
         cfg: Qwen3Config,
         layer_id: int,
-        dtype: torch.dtype,
         device: torch.device,
     ) -> None:
         super().__init__()
+        dtype = cfg.dtype
         self.layer_id = layer_id
         self.input_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
-        self.self_attn = Qwen3Attention(cfg, layer_id, dtype, device)
+        self.self_attn = Qwen3Attention(cfg, layer_id, device)
         self.post_attention_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
         self.mlp = GatedMLP(
             cfg.hidden_size,
@@ -294,13 +292,13 @@ class Qwen3Model(nn.Module):
     def __init__(
         self,
         cfg: Qwen3Config,
-        dtype: torch.dtype,
         device: torch.device,
         *,
         create_embedding: bool = True,
         decoder_layer_type: type[Qwen3DecoderLayer] = Qwen3DecoderLayer,
     ) -> None:
         super().__init__()
+        dtype = cfg.dtype
         tp = cfg.tp_size
         assert cfg.hidden_size % tp == 0
         self.embed_tokens: HiddenParallelEmbedding | None = None
@@ -322,7 +320,7 @@ class Qwen3Model(nn.Module):
         )
         self.layers = cast(
             Sequence[Qwen3DecoderLayer],
-            nn.ModuleList(decoder_layer_type(cfg, i, dtype, device) for i in range(cfg.n_layers)),
+            nn.ModuleList(decoder_layer_type(cfg, i, device) for i in range(cfg.n_layers)),
         )
         self.norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
         self.aux_hidden_capture = AuxHiddenCapture(cfg.layers_to_capture)
@@ -380,21 +378,17 @@ class Qwen3ForCausalLM(PyModelBase):
     model: Qwen3Model
     lm_head: ColumnParallelLinear | None
 
-    def __init__(self, config: dict) -> None:
+    def __init__(self, config: dict[str, Any], parallel_config: dict[str, Any], device: torch.device) -> None:
         super().__init__()
-        self.cfg = Qwen3Config.from_dict(config)
-        dtype = self.resolve_dtype(config.get("dtype") or config.get("torch_dtype"))
-        device = torch.device(config.get("device", "cuda"))
-        self.dtype = dtype
-        self.device = device
+        self.cfg = Qwen3Config.from_dict(config, parallel_config)
 
         tp = self.cfg.tp_size
         dp = self.cfg.dp_size
-        if tp * dp != int(config.get("world_size", tp * dp)):
+        if tp * dp != int(parallel_config.get("world_size", tp * dp)):
             raise ValueError("world_size must equal tp_size * dp_size")
         if not 0 <= self.cfg.dp_rank < dp:
             raise ValueError("dp_rank must be in [0, dp_size)")
-        self.model = Qwen3Model(self.cfg, dtype, device)  # pyright: ignore[reportIncompatibleVariableOverride]
+        self.model = Qwen3Model(self.cfg, device)  # pyright: ignore[reportIncompatibleVariableOverride]
         self.lm_head = None
         if not config.get("embedding_mode", False):
             assert self.cfg.vocab_size % tp == 0
@@ -403,7 +397,7 @@ class Qwen3ForCausalLM(PyModelBase):
                 self.cfg.vocab_size // tp,
                 tp,
                 gather_output=True,
-                dtype=dtype,
+                dtype=self.cfg.dtype,
                 device=device,
             )
 
@@ -418,14 +412,9 @@ class Qwen3ForCausalLM(PyModelBase):
         return torch.nn.functional.normalize(hidden_states, p=2, dim=1, eps=1e-12)
 
     # -- weight loading ---------------------------------------------------
-    def load_weights(
-        self,
-        state_dicts: list,
-        tp_rank: int,
-        tp_size: int,
-    ) -> None:
+    def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
         all_weights = ScopedWeightLoader(state_dicts, src_prefixes=("model.", ""))
-        ctx = ParallelLoadContext(tp_rank, tp_size)
+        ctx = ParallelLoadContext(self.cfg.tp_rank, self.cfg.tp_size)
         load_causal_lm_weights(
             self.model,
             None if self.lm_head is None else self.lm_head.weight,

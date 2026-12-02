@@ -35,8 +35,8 @@ python MTP scheme (``deepseek_v32_mtp.py``):
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from typing import TYPE_CHECKING
+from collections.abc import Callable, Sequence
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
 import torch.nn as nn
@@ -56,10 +56,11 @@ from xllm.python.models.glm5_next import (
 
 if TYPE_CHECKING:
     from xllm.python.model_loader import StateDictLike
+    from xllm.python.models.glm5_next import Glm5NextModel
 
 
 def _get_mtp_name_aliases(
-    state_dicts: list[StateDictLike], start_layer: int
+    state_dicts: Sequence[StateDictLike], start_layer: int
 ) -> Callable[[str], tuple[str, ...]] | None:
     if start_layer < 0:
         return None
@@ -86,15 +87,16 @@ def _get_mtp_name_aliases(
 class Glm5NextMtpDecoderLayer(nn.Module):
     """One pre-norm decoder layer without mHC (the MTP checkpoint layer shape)."""
 
-    def __init__(self, cfg: Glm5NextConfig, dtype: torch.dtype, device: torch.device) -> None:
+    def __init__(self, cfg: Glm5NextConfig, device: torch.device) -> None:
         super().__init__()
+        dtype = cfg.dtype
         self.layer_id = 0
         self.input_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype, device)
         # Draft schedule: layer 0 is deepseek_sparse_attention (the appended
         # MTP layer carries a full indexer), MoE MLP (first_k_dense_replace=0).
-        self.self_attn = Glm5NextMlaAttention(cfg, 0, dtype, device)
+        self.self_attn = Glm5NextMlaAttention(cfg, 0, device)
         self.post_attention_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype, device)
-        self.mlp = Glm5NextMoE(cfg, dtype, device)
+        self.mlp = Glm5NextMoE(cfg, device)
 
     def forward(
         self,
@@ -119,8 +121,9 @@ class Glm5NextMtpDecoderLayer(nn.Module):
 class Glm5NextMtpModel(nn.Module):
     """MTP draft body: eh_proj fusion + one decoder layer + shared-head norm."""
 
-    def __init__(self, cfg: Glm5NextConfig, dtype: torch.dtype, device: torch.device) -> None:
+    def __init__(self, cfg: Glm5NextConfig, device: torch.device) -> None:
         super().__init__()
+        dtype = cfg.dtype
         self.cfg = cfg
         tp = cfg.tp_size
         for name, val in (("hidden_size", cfg.hidden_size), ("vocab_size", cfg.vocab_size)):
@@ -163,7 +166,7 @@ class Glm5NextMtpModel(nn.Module):
             device=device,
         )
         # Single-layer MTP draft (n_layers guaranteed 1 by the fail-fast above).
-        self.layers = nn.ModuleList([Glm5NextMtpDecoderLayer(cfg, dtype, device)])
+        self.layers = nn.ModuleList([Glm5NextMtpDecoderLayer(cfg, device)])
         # Checkpoint name: model.layers.<n>.shared_head.norm — exported as
         # model.norm.weight by the MTP exporter.
         self.norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype, device)
@@ -209,19 +212,19 @@ class Glm5NextMtpModel(nn.Module):
 class Glm5NextMtpForCausalLM(Glm5NextForCausalLM):
     """GLM-5.3-Flash MTP draft calculator; scheduling stays in the C++ worker."""
 
-    def __init__(self, config: dict) -> None:
-        self._mtp_start_layer_idx = int(config.get("mtp_start_layer_idx", -1))
-        super().__init__(config, build_model=False)
-        self.model = Glm5NextMtpModel(self.cfg, self.dtype, self.device)
-        self.to(device=self.device, dtype=self.dtype)
+    model_cls: ClassVar[type[Glm5NextModel | Glm5NextMtpModel]] = Glm5NextMtpModel
 
-    def load_weights(self, state_dicts: list[StateDictLike], tp_rank: int, tp_size: int) -> None:
+    def __init__(self, config: dict[str, Any], parallel_config: dict[str, Any], device: torch.device) -> None:
+        self._mtp_start_layer_idx = int(config.get("mtp_start_layer_idx", -1))
+        super().__init__(config, parallel_config, device)
+
+    def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
         """Load exported keys or resolve the original appended MTP layer aliases."""
         L = QLinearWeightLoader(
             self,
             state_dicts,
-            tp_size,
-            tp_rank,
+            self.cfg.tp_size,
+            self.cfg.tp_rank,
             name_aliases=_get_mtp_name_aliases(state_dicts, self._mtp_start_layer_idx),
         )
         # embed_tokens: HiddenParallelEmbedding — shard the hidden dim.

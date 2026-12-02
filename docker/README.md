@@ -84,7 +84,7 @@ docker run --rm --privileged --network=host --shm-size=32g \
   -v /home/models:/models:ro \
   xllm-ai/xllm:v0.12.0-a2-arm64 /models/Qwen3.8-27B \
   --nnodes=2 --model_impl=python --backend=vlm \
-  --enable_graph=true --python_graph_backend=aclgraph
+  --enable_graph=true
 ```
 
 The entrypoint initializes CANN/ATB and the PyTorch library paths. Override it

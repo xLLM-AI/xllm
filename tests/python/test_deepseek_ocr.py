@@ -35,7 +35,6 @@ from xllm.python.models.deepseek_ocr import (
     DeepseekOCRConfig,
     DeepseekVisionModel,
     _find_closest_aspect_ratio,
-    _queries,
     preprocess_images,
 )
 
@@ -84,7 +83,7 @@ class TestTokenGridContract:
     def test_grid_formula_matches_encoder_rows_no_crops(self, vision_model: DeepseekVisionModel) -> None:
         pixel_values = torch.randn(2, 3, BASE_SIZE, BASE_SIZE)
         spatial = torch.tensor([[1, 1], [1, 1]])
-        embeds = vision_model.encode(pixel_values, None, spatial, BASE_SIZE, CROP_SIZE)
+        embeds = vision_model.encode(pixel_values, None, spatial)
         per_image = prompt_grid_tokens(BASE_SIZE, CROP_SIZE, 1, 1)
         assert embeds.shape == (2 * per_image, 1280)
 
@@ -93,7 +92,7 @@ class TestTokenGridContract:
         pixel_values = torch.randn(2, 3, BASE_SIZE, BASE_SIZE)
         crops = torch.randn(4, 3, CROP_SIZE, CROP_SIZE)
         spatial = torch.tensor([[2, 2], [1, 1]])
-        embeds = vision_model.encode(pixel_values, crops, spatial, BASE_SIZE, CROP_SIZE)
+        embeds = vision_model.encode(pixel_values, crops, spatial)
         expected = prompt_grid_tokens(BASE_SIZE, CROP_SIZE, 2, 2) + prompt_grid_tokens(BASE_SIZE, CROP_SIZE, 1, 1)
         assert embeds.shape == (expected, 1280)
 
@@ -120,7 +119,7 @@ class TestTokenGridContract:
         pixel_values = torch.zeros(1, 3, BASE_SIZE, BASE_SIZE)
         crops = torch.zeros(2 * 2, 3, CROP_SIZE, CROP_SIZE)
         spatial = torch.tensor([[2, 2]])
-        embeds = model.encode(pixel_values, crops, spatial, BASE_SIZE, CROP_SIZE)
+        embeds = model.encode(pixel_values, crops, spatial)
 
         n_crops_rows = (10 * 2 + 1) * (10 * 2)  # q_crop=10, 2x2 crop grid: 20 rows of 21
         n_global_rows = 16 * 17  # q_base=16: 16 rows of (16 tokens + 1 newline)
@@ -145,34 +144,17 @@ class TestTokenGridContract:
 
 
 class TestCropGridInterleave:
-    def test_crop_rows_interleave_across_tiles(self, vision_model: DeepseekVisionModel) -> None:
-        """``_crop_grid_tokens`` must interleave crop rows across tiles.
-
-        Tiles are emitted row-major (tile index i = crop row i//wc, crop
-        column i%wc). The output stitches every tile's crop-row r side by
-        side: output row r concatenates the r-th crop row of tiles 0..wc-1
-        (crop columns), then row r+q continues with the next crop row. Whole
-        crops back-to-back (row r entirely from one tile) is the bug this
-        guards against. Each output row carries q*wc tokens plus a trailing
-        image_newline embedding, so rows sit q*wc+1 apart.
-        """
-        model = vision_model
-        wc, hc, q, dim = 2, 2, 10, 1280
-        row_width = q * wc + 1  # +1: trailing image_newline position
-        # Unique tag per (tile, crop row): (tile+1)*1000 + crop_row.
-        tiles = torch.zeros(wc * hc, q * q, dim)
-        for tile in range(wc * hc):
-            for crop_row in range(q):
-                tiles[tile, crop_row * q : (crop_row + 1) * q, 0] = (tile + 1) * 1000 + crop_row
-        grid = model._crop_grid_tokens(tiles, wc, hc, q, dim)
-        # Output row 0: crop row 0 of tile 0 (crop col 0) then tile 1 (col 1).
-        assert grid[0, 0].item() == 1000
-        assert grid[q, 0].item() == 2000  # tile 1, crop row 0
-        # Output row q (after the newline): crop row 1 of tiles 0 and 1.
-        assert grid[row_width, 0].item() == 1001
-        assert grid[row_width + q, 0].item() == 2001
-        # The newline embedding ends every output row: it never carries a tag.
-        assert grid[row_width - 1, 0].item() not in (1000, 2000, 1001, 2001)
+    def test_crop_rows_interleave_across_tiles(
+        self, vision_model: DeepseekVisionModel, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        tiles = torch.zeros(4, 4, 1280)
+        tiles[..., 0] = torch.arange(16).reshape(4, 4)
+        monkeypatch.setattr(vision_model, "_refine", lambda views: tiles[: len(views)])
+        embeddings = vision_model.encode(torch.zeros(1, 3, 8, 8), torch.zeros(4, 3, 8, 8), torch.tensor([[2, 2]]))
+        torch.testing.assert_close(
+            embeddings[:20, 0].reshape(4, 5)[:, :4],
+            torch.tensor([[0, 1, 4, 5], [2, 3, 6, 7], [8, 9, 12, 13], [10, 11, 14, 15]], dtype=embeddings.dtype),
+        )
 
 
 class TestDynamicPreprocess:
@@ -213,15 +195,6 @@ class TestDynamicPreprocess:
 
 
 class TestConfig:
-    def test_kv_heads_defaults_to_mha(self) -> None:
-        cfg = DeepseekOCRConfig.from_dict({"hidden_size": 1280, "n_heads": 10})
-        assert cfg.n_kv_heads == 10
-        assert cfg.head_dim == 128
-
-    def test_shared_expert_size_derived(self) -> None:
-        cfg = DeepseekOCRConfig.from_dict({"moe_intermediate_size": 896, "n_shared_experts": 2})
-        assert cfg.shared_expert_intermediate_size == 1792
-
     def test_moe_rejects_unsupported_routing(self) -> None:
         from xllm.python.models.deepseek_ocr import DeepseekMoE
 
@@ -231,16 +204,8 @@ class TestConfig:
                 "moe_intermediate_size": 64,
                 "n_shared_experts": 2,
                 "shared_expert_intermediate_size": 128,
-            }
+            },
+            {},
         )
         with pytest.raises(NotImplementedError):
-            DeepseekMoE(cfg, torch.float32, torch.device("cpu"))
-
-
-class TestQueriesHelper:
-    @pytest.mark.parametrize(
-        "view,expected",
-        [(1024, 16), (640, 10), (1280, 20), (512, 8)],
-    )
-    def test_queries_per_edge(self, view: int, expected: int) -> None:
-        assert _queries(view, PATCH, DOWNSAMPLE) == expected
+            DeepseekMoE(cfg, torch.device("cpu"))

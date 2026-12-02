@@ -84,8 +84,7 @@ void adapt_mtp_args(ModelArgs& args, [[maybe_unused]] bool is_python_model) {
                                               /*value=*/"full_attention"));
     args.full_attention_interval(/*value=*/1);
 #if defined(USE_NPU)
-    const bool is_moe =
-        model_type == "qwen3_5_moe" || model_type == "qwen3_5_moe_text";
+    const bool is_moe = is_qwen3_5_moe_family(model_type);
     args.model_type(is_moe ? "qwen3_5_moe_mtp" : "qwen3_5_mtp");
 #endif
   }
@@ -129,7 +128,8 @@ void adapt_mtp_args(ModelArgs& args, [[maybe_unused]] bool is_python_model) {
       std::min(args.first_k_dense_replace(), num_draft_layers));
 }
 
-void adapt_dspark_args(ModelArgs& args, const JsonReader& config) {
+void adapt_dspark_args(ModelArgs& args,
+                       [[maybe_unused]] const JsonReader& config) {
   if (is_deepseek_v4_family(args.model_type())) {
     args.model_type(/*value=*/"deepseek_v4_dspark");
 #if defined(USE_NPU)
@@ -191,11 +191,18 @@ ModelArgsAdapter build_draft_model_args_adapter(std::string_view algorithm,
   }
 
   return [is_mtp = SpeculativeConfig::is_mtp_algorithm(algorithm),
+          is_eagle3 = SpeculativeConfig::is_eagle3_algorithm(algorithm),
           is_dspark = SpeculativeConfig::is_dspark_algorithm(algorithm),
           is_block_diffusion =
               SpeculativeConfig::is_block_diffusion_algorithm(algorithm),
           is_python_model = ModelConfig::is_python_model_impl(model_impl),
           dflash_model_type](ModelArgs& args, const JsonReader& config) {
+    if (is_eagle3) {
+      args.layers_to_capture(config.value_or<std::vector<int32_t>>(
+          std::vector<std::string>{"eagle_aux_hidden_state_layer_ids",
+                                   "aux_hidden_state_layer_ids"},
+          args.layers_to_capture()));
+    }
     const auto* draft_vocab = config.resolve(/*key=*/"draft_vocab_size");
     args.draft_vocab_size(draft_vocab ? draft_vocab->get<int64_t>()
                                       : args.vocab_size());
@@ -244,12 +251,32 @@ void apply_block_diffusion_target_config(ModelArgs& args,
   args.layers_to_capture(std::move(capture_layer_ids));
 }
 
-std::vector<int32_t> read_capture_layer_ids(
-    const std::string& model_weights_path) {
-  JsonReader reader;
-  return reader.parse(model_weights_path + "/config.json")
-             ? capture_layers_from_config(reader)
-             : std::vector<int32_t>{};
+ModelArgsAdapter build_target_model_args_adapter(
+    [[maybe_unused]] std::string_view algorithm,
+    const std::optional<std::string>& draft_model_path) {
+  if (!draft_model_path || draft_model_path->empty()) {
+    return {};
+  }
+#if defined(USE_NPU)
+  if (SpeculativeConfig::is_eagle3_algorithm(algorithm)) {
+    return [path = *draft_model_path](ModelArgs& args, const JsonReader&) {
+      if (!args.layers_to_capture().empty()) {
+        return;
+      }
+      JsonReader reader;
+      std::vector<int32_t> layers;
+      if (reader.parse(path + "/config.json")) {
+        layers = capture_layers_from_config(reader);
+      }
+      if (layers.empty()) {
+        const int32_t num_layers = static_cast<int32_t>(args.n_layers());
+        layers = {1, num_layers / 2 - 1, num_layers - 4};
+      }
+      args.layers_to_capture(std::move(layers));
+    };
+  }
+#endif
+  return {};
 }
 
 }  // namespace xllm

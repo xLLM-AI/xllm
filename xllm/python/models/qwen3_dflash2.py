@@ -42,8 +42,8 @@ class DFlash2Qwen3Config(DFlashQwen3Config):
     selector_top_k: int = 0
 
     @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> DFlash2Qwen3Config:
-        base = DFlashQwen3Config.from_dict(d)
+    def from_dict(cls, d: dict[str, Any], parallel_config: dict[str, Any]) -> DFlash2Qwen3Config:
+        cfg = super().from_dict(d, parallel_config)
         nested = d.get("dflash_config")
         dflash_config = nested if isinstance(nested, dict) else {}
 
@@ -53,14 +53,12 @@ class DFlash2Qwen3Config(DFlashQwen3Config):
                     return int(source)
             return 0
 
-        return cls(
-            **base.__dict__,
-            num_decode_tokens_per_req=int(d.get("num_decode_tokens_per_req", 1)),
-            conv_group_size=pick("conv_group_size"),
-            conv_kernel_size=pick("conv_kernel_size"),
-            selector_rank=pick("selector_rank"),
-            selector_top_k=pick("selector_top_k"),
-        )
+        cfg.num_decode_tokens_per_req = int(d.get("num_decode_tokens_per_req", 1))
+        cfg.conv_group_size = pick("conv_group_size")
+        cfg.conv_kernel_size = pick("conv_kernel_size")
+        cfg.selector_rank = pick("selector_rank")
+        cfg.selector_top_k = pick("selector_top_k")
+        return cfg
 
     def validate(self) -> None:
         super().validate()
@@ -140,10 +138,10 @@ class DFlash2Qwen3DecoderLayer(Qwen3DecoderLayer):
         self,
         cfg: DFlash2Qwen3Config,
         layer_id: int,
-        dtype: torch.dtype,
         device: torch.device,
     ) -> None:
-        super().__init__(cfg, layer_id, dtype, device)
+        dtype = cfg.dtype
+        super().__init__(cfg, layer_id, device)
         self.attention_conv = DFlash2GroupedConv(
             cfg.hidden_size,
             cfg.conv_kernel_size,
@@ -196,13 +194,9 @@ class DFlash2Qwen3DecoderLayer(Qwen3DecoderLayer):
 
 
 class DFlash2Qwen3Model(DFlashQwen3Model):
-    def __init__(self, cfg: DFlash2Qwen3Config, dtype: torch.dtype, device: torch.device) -> None:
-        super().__init__(
-            cfg,
-            dtype,
-            device,
-            decoder_layer_type=DFlash2Qwen3DecoderLayer,
-        )
+    def __init__(self, cfg: DFlash2Qwen3Config, device: torch.device) -> None:
+        super().__init__(cfg, device, decoder_layer_type=DFlash2Qwen3DecoderLayer)
+        dtype = cfg.dtype
         self.candidate_selector = DFlash2CandidateSelector(
             cfg.hidden_size,
             cfg.vocab_size,
@@ -212,8 +206,8 @@ class DFlash2Qwen3Model(DFlashQwen3Model):
             device,
         )
 
-    def load_weights(self, weights: ScopedWeightLoader, context: ParallelLoadContext) -> None:
-        super().load_weights(weights, context)
+    def load_weights(self, weights: ScopedWeightLoader) -> None:
+        super().load_weights(weights)
         for name in (
             "candidate_selector.hidden_projection.weight",
             "candidate_selector.predecessor_codebook",

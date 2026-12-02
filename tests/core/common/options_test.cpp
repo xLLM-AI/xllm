@@ -182,17 +182,36 @@ TEST(OptionsTest, DecodeWarmupUsesInstanceGeometryAndClampsNpuLimit) {
   }
 }
 
-TEST(OptionsTest, ContextParallelDefaultsToOne) {
+TEST(OptionsTest, ValidatesQwen35PythonSpeculativeDecode) {
+  auto& model_config = ModelConfig::get_instance();
+  const auto original_impl = model_config.model_impl();
+  model_config.model_impl(/*value=*/"py");
   Options options;
+  options.draft_model_path(/*value=*/"draft")
+      .speculative_algorithm(/*value=*/"MTP");
 
-  EXPECT_EQ(options.cp_size(), 1);
-}
-
-TEST(OptionsTest, ContextParallelAcceptsExplicitValues) {
-  Options options;
-  options.cp_size(4);
-
-  EXPECT_EQ(options.cp_size(), 4);
+  options.num_speculative_tokens(/*value=*/16);
+#if defined(USE_NPU)
+  options.validate(/*model_type=*/"qwen3_5_text");
+#else
+  EXPECT_DEATH(options.validate(/*model_type=*/"qwen3_5_text"),
+               "supports dense NPU MTP");
+#endif
+  EXPECT_DEATH(options.validate(/*model_type=*/"qwen3_5_moe_text"),
+               "supports dense NPU MTP");
+  options.num_speculative_tokens(/*value=*/17);
+  EXPECT_DEATH(options.validate(/*model_type=*/"qwen3_5_text"),
+               "1 to 16 speculative tokens");
+#if defined(USE_NPU)
+  options.num_speculative_tokens(/*value=*/7);
+  for (const char* algorithm : {"DFlash2", "DSpark"}) {
+    options.speculative_algorithm(algorithm).validate(
+        /*model_type=*/"qwen3_5_text");
+    EXPECT_DEATH(options.validate(/*model_type=*/"qwen3_5_mtp"),
+                 "supports dense NPU MTP");
+  }
+#endif
+  model_config.model_impl(original_impl);
 }
 
 }  // namespace

@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import torch
 
-from xllm.python.attention.backend import AttentionMetadata
+from xllm.python.attention.backend import AttentionBackend, AttentionMetadata
 from xllm.python.model_executor.forward_context import (
     EplbRuntimeState,
     ForwardContext,
@@ -28,9 +28,9 @@ from xllm.python.model_executor.runners.base import BaseRunner, ModelExecutionOu
 
 
 class InductorRunner(BaseRunner):
-    def __init__(self, model, attention_backend, device, backend: str) -> None:
+    def __init__(self, model: torch.nn.Module, attention_backend: AttentionBackend, device: torch.device) -> None:
         super().__init__(model, attention_backend, device)
-        self.compiled_model = torch.compile(model, backend=backend)
+        self.compiled_model = torch.compile(model, backend="inductor")
 
     def execute(
         self,

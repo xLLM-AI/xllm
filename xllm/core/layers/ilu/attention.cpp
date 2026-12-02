@@ -73,7 +73,7 @@ std::tuple<torch::Tensor, std::optional<torch::Tensor>> AttentionImpl::forward(
   }
 
   bool only_prefill =
-      attn_metadata.is_prefill || attn_metadata.is_chunked_prefill;
+      attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill();
   int64_t num_kv_heads = (enable_mla_ && !only_prefill) ? 1 : num_kv_heads_;
   torch::Tensor k_cache = kv_cache.get_k_cache();
   std::optional<torch::Tensor> v_cache;
@@ -120,7 +120,7 @@ void AttentionImpl::prefill_forward(torch::Tensor& query,
                                    attn_metadata.q_cu_seq_lens,
                                    attn_metadata.kv_cu_seq_lens,
                                    attn_metadata.block_table,
-                                   attn_metadata.max_query_len,
+                                   attn_metadata.max_query_len(),
                                    attn_metadata.max_seq_len,
                                    scale_,
                                    attn_metadata.is_causal,
@@ -143,7 +143,7 @@ void AttentionImpl::decoder_forward(torch::Tensor& query,
       attn_metadata.kv_seq_lens,
       v_cache,
       scale_,
-      attn_metadata.max_query_len > 1 && attn_metadata.is_causal,
+      attn_metadata.max_query_len() > 1 && attn_metadata.is_causal,
       sliding_window_);
 }
 

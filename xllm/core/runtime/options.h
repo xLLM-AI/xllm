@@ -20,6 +20,7 @@ limitations under the License.
 #include <limits>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "common/macros.h"
@@ -27,9 +28,16 @@ limitations under the License.
 #include "core/framework/eplb/eplb_options.h"
 
 namespace xllm {
+
+struct ParallelArgs;
+
 namespace runtime {
 
-struct Options {
+class Options {
+ public:
+  void validate(std::string_view model_type,
+                const ParallelArgs& parallel_args) const;
+
   PROPERTY(std::string, model_path);
 
   PROPERTY(std::string, model_id);
@@ -269,6 +277,8 @@ struct Options {
 
   // enable CUDA graph/ACL graph for performance optimization
   PROPERTY(bool, enable_graph) = false;
+
+  PROPERTY(bool, enable_torch_compile) = false;
   PROPERTY(bool, enable_fia_decode) = false;
   // use VMM-backed memory pools for graph captures across shapes
   PROPERTY(bool, enable_graph_vmm_pool) = true;

@@ -235,14 +235,14 @@ torch::Tensor Qwen3_5GatedDeltaNetImpl::forward(
   const int64_t checkpoint_stride = KVCacheShape::linear_ssm_checkpoint_stride(
       kv_cache.get_conv_cache().size(0), ssm_cache.size(0));
   const bool checkpointed_decode =
-      checkpoint_stride > 1 && attn_metadata.max_query_len > 1 &&
+      checkpoint_stride > 1 && attn_metadata.max_query_len() > 1 &&
       input_params.meta.batch_forward_type.is_decode();
   if (checkpointed_decode) {
-    CHECK_EQ(checkpoint_stride, attn_metadata.max_query_len)
+    CHECK_EQ(checkpoint_stride, attn_metadata.max_query_len())
         << "Qwen3.5 MLU GDN Spec Verify checkpoint_stride must equal "
            "q_max_seq_len";
     const int64_t expected_conv_state_len =
-        (attn_metadata.max_query_len - 1) + (conv_kernel_size_ - 1);
+        (attn_metadata.max_query_len() - 1) + (conv_kernel_size_ - 1);
     CHECK_EQ(conv_cache.size(2), expected_conv_state_len)
         << "Qwen3.5 MLU GDN Spec Verify conv_state_len mismatch";
   }
@@ -270,7 +270,7 @@ torch::Tensor Qwen3_5GatedDeltaNetImpl::forward(
         /*activation=*/true,
         /*pad_slot_id=*/kPaddingLinearStateId,
         attn_metadata.q_cu_seq_lens,
-        static_cast<int32_t>(attn_metadata.max_query_len),
+        static_cast<int32_t>(attn_metadata.max_query_len()),
         accepted_tokens);
 
     auto [q, k, v] = split_mixed_qkv(mixed_qkv,
@@ -278,8 +278,10 @@ torch::Tensor Qwen3_5GatedDeltaNetImpl::forward(
                                      num_v_heads_ / tp_size_,
                                      head_k_dim_,
                                      head_v_dim_);
-    torch::Tensor ssm_state_indices = build_rebased_ssm_state_indices(
-        logical_state_indices, checkpoint_stride, attn_metadata.max_query_len);
+    torch::Tensor ssm_state_indices =
+        build_rebased_ssm_state_indices(logical_state_indices,
+                                        checkpoint_stride,
+                                        attn_metadata.max_query_len());
 
     xllm::kernel::FusedSigmoidGatingDeltaRuleUpdateParams params;
     params.A_log = A_log_;
@@ -300,7 +302,7 @@ torch::Tensor Qwen3_5GatedDeltaNetImpl::forward(
     core_attn_out = xllm::kernel::fused_sigmoid_gating_delta_rule_update(params)
                         .squeeze(/*dim=*/0)
                         .contiguous();
-  } else if (attn_metadata.is_prefill || attn_metadata.is_chunked_prefill) {
+  } else if (attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill()) {
     // [num_tokens, channels] -> [channels, num_tokens]
     mixed_qkv = mixed_qkv.transpose(0, 1);
     int64_t seq_len = mixed_qkv.size(-1);

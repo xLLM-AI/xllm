@@ -48,17 +48,15 @@ def _run_dp_tp_collectives(global_rank: int, rendezvous: str) -> None:
         weight_rank = tp_rank * 2 + dp_rank
         collectives._groups[("dp", "cpu")] = groups[tp_rank]
         collectives._groups[("attn_dp", "cpu")] = dist.group.WORLD
-        topology = AttnDpLayout(4, 8, 3, 3, 6, owner_heads=4)
+        topology = AttnDpLayout(4, 8, 3, 3, 6, dp_size=2)
         counts, padded = (1, 3), 3
         rows = slice(dp_rank * padded, dp_rank * padded + counts[dp_rank])
         weight_heads = slice(weight_rank * 2, (weight_rank + 1) * 2)
         owner_heads = slice(tp_rank * 4, (tp_rank + 1) * 4)
         full_q = torch.arange(6 * 8 * 3, dtype=torch.float32).reshape(6, 8, 3)
-        owner_q = q_head_all_to_all_dp_tp(
-            full_q[:, weight_heads].contiguous(), topology, counts[dp_rank], padded, 2, 2, tp_rank, dp_rank
-        )
+        owner_q = q_head_all_to_all_dp_tp(full_q[:, weight_heads].contiguous(), topology, counts[dp_rank], padded)
         torch.testing.assert_close(owner_q, full_q[rows, owner_heads])
-        latent = attention_latent_all_to_all_dp_tp(owner_q, topology, counts[dp_rank], padded, 2, 2, tp_rank, dp_rank)
+        latent = attention_latent_all_to_all_dp_tp(owner_q, topology, padded)
         expected_latent = full_q[:, weight_heads].clone()
         expected_latent[1:3].zero_()
         torch.testing.assert_close(latent, expected_latent)
@@ -70,12 +68,7 @@ def _run_dp_tp_collectives(global_rank: int, rendezvous: str) -> None:
             full_scale[rows],
             topology,
             2,
-            counts[dp_rank],
             padded,
-            2,
-            2,
-            tp_rank,
-            dp_rank,
         )
         expected_value = full_value[:, weight_heads].clone()
         expected_value[1:3].zero_()
@@ -84,7 +77,7 @@ def _run_dp_tp_collectives(global_rank: int, rendezvous: str) -> None:
         assert torch.equal(value, expected_value)
         assert torch.equal(scale.view(torch.uint8), expected_scale.view(torch.uint8))
         with patch.object(collectives, "_all_reduce", dist.all_reduce):
-            output = o_all_reduce_dp_tp(torch.full((6, 6), float(weight_rank + 1)), topology, padded, 2)
+            output = o_all_reduce_dp_tp(torch.full((6, 6), float(weight_rank + 1)), topology, padded)
         torch.testing.assert_close(output, torch.full((6, 6), 10.0))
 
         if tp_rank == 0:

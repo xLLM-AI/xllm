@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import torch
 import torch.nn as nn
 
@@ -30,15 +32,17 @@ class Qwen3_5MtpModel(Qwen3_5Model):
     # The composite restore handle publishes one event for the entire draft.
     supports_layerwise_kv_load = False
 
-    def __init__(self, cfg: Qwen3_5Config, dtype: torch.dtype, device: torch.device) -> None:
+    def __init__(self, cfg: Qwen3_5Config, device: torch.device) -> None:
         if cfg.num_experts or any(kind != "full_attention" for kind in cfg.layer_types):
             raise ValueError("Qwen3.5 Python MTP requires dense full-attention draft layers")
-        super().__init__(cfg, dtype, device)
+        super().__init__(cfg, device)
         normalization_cls = get_qwen3_5_decoder_layer_class(device).normalization_cls
-        self.pre_fc_norm_embedding = normalization_cls(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
-        self.pre_fc_norm_hidden = normalization_cls(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
+        self.pre_fc_norm_embedding = normalization_cls(
+            cfg.hidden_size, cfg.rms_norm_eps, dtype=cfg.dtype, device=device
+        )
+        self.pre_fc_norm_hidden = normalization_cls(cfg.hidden_size, cfg.rms_norm_eps, dtype=cfg.dtype, device=device)
         # The native fusion projection is replicated, including under TP.
-        self.fc = nn.Linear(2 * cfg.hidden_size, cfg.hidden_size, bias=False, dtype=dtype, device=device)
+        self.fc = nn.Linear(2 * cfg.hidden_size, cfg.hidden_size, bias=False, dtype=cfg.dtype, device=device)
 
     def forward(
         self,
@@ -67,22 +71,30 @@ class Qwen3_5MtpForCausalLM(Qwen3_5ForCausalLM):
     model_cls = Qwen3_5MtpModel
     model: Qwen3_5MtpModel
 
-    def load_weights(self, state_dicts: list[StateDictLike], tp_rank: int, tp_size: int) -> None:
-        context = ParallelLoadContext.from_config(self.cfg, tp_rank, tp_size)
+    def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
+        context = ParallelLoadContext.from_config(self.cfg)
         shared = ScopedWeightLoader(
             state_dicts,
             src_prefixes=("model.language_model.", "language_model.model.", "model.", ""),
         ).bind_source_root("embed_tokens.weight")
         shared.load_tensor(
-            self.model.embed_tokens.weight, "embed_tokens.weight", dim=1, rank=tp_rank, world_size=tp_size
+            self.model.embed_tokens.weight,
+            "embed_tokens.weight",
+            dim=1,
+            rank=context.tp_rank,
+            world_size=context.tp_size,
         )
         if self.cfg.tie_word_embeddings:
-            shared.load_tensor(self.lm_head.weight, "embed_tokens.weight", dim=0, rank=tp_rank, world_size=tp_size)
+            shared.load_tensor(
+                self.lm_head.weight, "embed_tokens.weight", dim=0, rank=context.tp_rank, world_size=context.tp_size
+            )
         else:
             ScopedWeightLoader(
                 state_dicts,
                 src_prefixes=("", "model.", "language_model.", "model.language_model."),
-            ).load_tensor(self.lm_head.weight, "lm_head.weight", dim=0, rank=tp_rank, world_size=tp_size)
+            ).load_tensor(
+                self.lm_head.weight, "lm_head.weight", dim=0, rank=context.tp_rank, world_size=context.tp_size
+            )
         mtp = load_causal_lm_weights(
             self.model,
             None,

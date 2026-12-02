@@ -71,6 +71,7 @@ def _config(*, layers_to_capture: tuple[int, ...]) -> Qwen3Config:
         max_position_embeddings=8,
         vocab_size=4,
         layers_to_capture=layers_to_capture,
+        dtype=torch.float32,
     )
 
 
@@ -80,17 +81,11 @@ def _model(monkeypatch: pytest.MonkeyPatch, layers_to_capture: tuple[int, ...]) 
         "get_forward_context",
         lambda: SimpleNamespace(cp_context=None),
     )
-    model = Qwen3Model(_config(layers_to_capture=layers_to_capture), torch.float32, torch.device("cpu"))
+    model = Qwen3Model(_config(layers_to_capture=layers_to_capture), torch.device("cpu"))
     model.embed_tokens = _Embedding()
     model.layers = nn.ModuleList([_ResidualLayer(1.0), _ResidualLayer(2.0), _ResidualLayer(3.0)])
     model.norm = _FinalNorm()
     return model
-
-
-def test_qwen3_config_reads_capture_layers() -> None:
-    config = Qwen3Config.from_dict({"layers_to_capture": [3, 1]})
-
-    assert config.layers_to_capture == (3, 1)
 
 
 def test_qwen3_model_returns_captured_residual_streams_in_config_order(

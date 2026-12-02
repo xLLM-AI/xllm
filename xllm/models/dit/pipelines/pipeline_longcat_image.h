@@ -57,6 +57,28 @@ constexpr const char* PROMPT_TEMPLATE_ENCODE_PREFIX =
 constexpr const char* PROMPT_TEMPLATE_ENCODE_SUFFIX =
     "<|im_end|>\n<|im_start|>assistant\n";
 
+inline VlmModelParams build_longcat_prefill_params(
+    const torch::Tensor& positions,
+    const torch::Device& device) {
+  VlmModelParams params;
+  const int64_t seq_len = positions.dim() == 1 || positions.dim() == 2
+                              ? positions.size(/*dim=*/-1)
+                              : positions.numel();
+  if (seq_len == 0) {
+    return params;
+  }
+  params.meta.q_max_seq_len = seq_len;
+  params.meta.kv_max_seq_len = seq_len;
+  params.attention.host.q_seq_lens = {static_cast<int32_t>(seq_len)};
+  auto per_seq_lens = torch::tensor(params.attention.host.q_seq_lens,
+                                    /*options=*/torch::kInt)
+                          .to(device);
+  params.attention.device.q_seq_lens = per_seq_lens;
+  params.attention.device.kv_seq_lens = per_seq_lens;
+  params.meta.batch_forward_type = BatchForwardType::PREFILL;
+  return params;
+}
+
 inline float calculate_longcat_shift(int64_t image_seq_len,
                                      int64_t base_seq_len = 256,
                                      int64_t max_seq_len = 4096,
@@ -630,27 +652,8 @@ class LongCatImagePipelineImpl : public torch::nn::Module {
       const torch::Tensor& tokens,
       const torch::Tensor& positions,
       const torch::Tensor& attention_mask) {
-    VlmModelParams params;
-
-    int64_t actual_seq_len;
-    if (positions.dim() == 2) {
-      actual_seq_len = positions.size(1);
-    } else if (positions.dim() == 1) {
-      actual_seq_len = positions.size(0);
-    } else {
-      actual_seq_len = positions.numel();
-    }
-
-    if (actual_seq_len > 0) {
-      params.meta.q_max_seq_len = actual_seq_len;
-      params.meta.kv_max_seq_len = actual_seq_len;
-      auto per_seq_lens =
-          torch::tensor({static_cast<int32_t>(actual_seq_len)}, torch::kInt)
-              .to(tokens.device());
-      params.attention.device.q_seq_lens = per_seq_lens;
-      params.attention.device.kv_seq_lens = per_seq_lens;
-      params.meta.batch_forward_type = BatchForwardType::PREFILL;
-    }
+    VlmModelParams params =
+        build_longcat_prefill_params(positions, tokens.device());
 
     // Let Qwen2_5_VL build multimodal-aware embeddings from tokens and params.
     params.embedding.input_embedding =

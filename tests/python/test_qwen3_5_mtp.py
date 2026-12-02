@@ -23,6 +23,7 @@ import pytest
 import torch
 import torch.nn as nn
 
+from tests.python.model_config_test_utils import split_parallel_config
 from tests.python.qwen3_5_test_utils import StateDict
 from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader
 from xllm.python.models import qwen3_5, qwen3_5_mtp
@@ -46,13 +47,11 @@ class _GemmaNorm(nn.Module):
 class _Decoder(nn.Module):
     normalization_cls = _GemmaNorm
 
-    def __init__(
-        self, cfg: Qwen3_5Config, _layer_id: int, dtype: torch.dtype, device: torch.device, _rotary: nn.Module
-    ) -> None:
+    def __init__(self, cfg: Qwen3_5Config, _layer_id: int, device: torch.device, _rotary: nn.Module) -> None:
         super().__init__()
         self.layer_type = cfg.layer_types[_layer_id]
         self.self_attn = SimpleNamespace(use_fused_qkv=False)
-        self.weight = nn.Parameter(torch.ones(cfg.hidden_size, dtype=dtype, device=device))
+        self.weight = nn.Parameter(torch.ones(cfg.hidden_size, dtype=cfg.dtype, device=device))
 
     def forward(
         self,
@@ -72,25 +71,26 @@ def model(monkeypatch: pytest.MonkeyPatch) -> qwen3_5_mtp.Qwen3_5MtpForCausalLM:
     monkeypatch.setattr(qwen3_5_mtp, "get_qwen3_5_decoder_layer_class", lambda _device: _Decoder)
     monkeypatch.setattr(qwen3_5, "get_qwen3_5_decoder_layer_class", lambda _device: _Decoder)
     return qwen3_5_mtp.Qwen3_5MtpForCausalLM(
-        {
-            "hidden_size": 4,
-            # Native model loading supplies the draft's actual layer geometry.
-            "num_hidden_layers": 1,
-            "layer_types": ["full_attention"],
-            "num_attention_heads": 1,
-            "num_key_value_heads": 1,
-            "head_dim": 4,
-            "intermediate_size": 8,
-            "linear_num_key_heads": 1,
-            "linear_num_value_heads": 1,
-            "linear_key_head_dim": 4,
-            "linear_value_head_dim": 4,
-            "vocab_size": 8,
-            "max_position_embeddings": 16,
-            "partial_rotary_factor": 1,
-            "dtype": "float32",
-            "device": "cpu",
-        }
+        *split_parallel_config(
+            {
+                "hidden_size": 4,
+                "num_hidden_layers": 1,
+                "layer_types": ["full_attention"],
+                "num_attention_heads": 1,
+                "num_key_value_heads": 1,
+                "head_dim": 4,
+                "intermediate_size": 8,
+                "linear_num_key_heads": 1,
+                "linear_num_value_heads": 1,
+                "linear_key_head_dim": 4,
+                "linear_value_head_dim": 4,
+                "vocab_size": 8,
+                "max_position_embeddings": 16,
+                "partial_rotary_factor": 1,
+                "dtype": "float32",
+            }
+        ),
+        torch.device("cpu"),
     )
 
 
@@ -118,7 +118,7 @@ def test_mtp_loads_one_complete_checkpoint_root_and_shared_checkpoint_endpoints(
 ) -> None:
     checkpoint = _checkpoint()
     weights = _weights(checkpoint, prefix)
-    model.load_weights([StateDict(weights)], 0, 1)
+    model.load_weights([StateDict(weights)])
     assert model.cfg.n_layers == 1 and model.cfg.layer_types == ["full_attention"]
     torch.testing.assert_close(model.model.embed_tokens.weight, weights["model.language_model.embed_tokens.weight"])
     torch.testing.assert_close(model.lm_head.weight, weights["lm_head.weight"])
@@ -134,14 +134,14 @@ def test_mtp_rejects_missing_weights_instead_of_mixing_checkpoint_roots(
     weights = _weights({key: value for key, value in checkpoint.items() if key != missing})
     weights["model." + missing] = checkpoint[missing]
     with pytest.raises(KeyError):
-        model.load_weights([StateDict(weights)], 0, 1)
+        model.load_weights([StateDict(weights)])
 
 
 def test_mtp_matches_native_fusion_and_returns_post_norm_recurrent_hidden(
     model: qwen3_5_mtp.Qwen3_5MtpForCausalLM,
 ) -> None:
     checkpoint = _checkpoint()
-    model.load_weights([StateDict(_weights(checkpoint))], 0, 1)
+    model.load_weights([StateDict(_weights(checkpoint))])
     embedding = nn.Embedding(8, 4)
     with torch.no_grad():
         embedding.weight.copy_(torch.arange(32).view(8, 4) / 7 + 0.1)
@@ -174,11 +174,11 @@ def test_mtp_matches_native_fusion_and_returns_post_norm_recurrent_hidden(
 @pytest.mark.parametrize("prefix", ["", "model."])
 def test_mtp_rejects_unscoped_draft_checkpoint_roots(model: qwen3_5_mtp.Qwen3_5MtpForCausalLM, prefix: str) -> None:
     with pytest.raises(KeyError):
-        model.load_weights([StateDict(_weights(_checkpoint(), prefix))], 0, 1)
+        model.load_weights([StateDict(_weights(_checkpoint(), prefix))])
 
 
 def test_mtp_owns_usable_embedding_and_vocabulary_endpoints(model: qwen3_5_mtp.Qwen3_5MtpForCausalLM) -> None:
-    model.load_weights([StateDict(_weights(_checkpoint()))], 0, 1)
+    model.load_weights([StateDict(_weights(_checkpoint()))])
     hidden = model.model(torch.tensor([1]), torch.tensor([0]), torch.ones(1, 4))
     assert hidden.shape == (1, 4)
     assert model.compute_logits(hidden, None).shape == (1, 8)

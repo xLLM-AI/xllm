@@ -177,8 +177,8 @@ torch::Tensor DeepseekV4DecoderLayerImpl::forward(
   attn_input = attention_->forward(dsa,
                                    attn_input,
                                    kv_cache,
-                                   attn_metadata.is_prefill,
-                                   attn_metadata.is_chunked_prefill);
+                                   attn_metadata.is_prefill(),
+                                   attn_metadata.is_chunked_prefill());
   x = hc_post(attn_input, residual_attn, post_attn, comb_attn);
 
   auto residual_ffn = x;
