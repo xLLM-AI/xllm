@@ -24,9 +24,7 @@ namespace xllm {
 template <typename TargetInput>
 class DSparkWorkerImpl final : public DFlashWorkerImpl<TargetInput> {
  public:
-  DSparkWorkerImpl(const ParallelArgs& parallel_args,
-                   const torch::Device& device,
-                   const runtime::Options& options);
+  using DFlashWorkerImpl<TargetInput>::DFlashWorkerImpl;
 
  protected:
   torch::Tensor build_draft_logits_indices(int32_t num_requests) const override;
@@ -41,7 +39,6 @@ class DSparkWorkerImpl final : public DFlashWorkerImpl<TargetInput> {
   using DFlashWorkerImpl<TargetInput>::prepare_query_inputs;
   using DFlashWorkerImpl<TargetInput>::prepare_validate_inputs;
   using DFlashWorkerImpl<TargetInput>::run_draft_forward;
-  using DFlashWorkerImpl<TargetInput>::context_;
   using DFlashWorkerImpl<TargetInput>::device_;
 
   std::pair<torch::Tensor, torch::Tensor> run_decode_draft(

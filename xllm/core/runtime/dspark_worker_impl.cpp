@@ -17,17 +17,12 @@ limitations under the License.
 
 #include <glog/logging.h>
 
-#include <algorithm>
 #include <cstdint>
 #include <limits>
-#include <numeric>
 #include <utility>
 
 #include "common/metrics.h"
-#include "core/common/constants.h"
 #include "core/common/types.h"
-#include "core/framework/batch/decode_input_builder.h"
-#include "core/framework/config/model_config.h"
 #include "core/framework/sampling/sampler.h"
 #include "core/framework/sampling/sampling_params.h"
 #include "core/util/tensor_helper.h"
@@ -37,13 +32,6 @@ limitations under the License.
 #include "util/utils.h"
 
 namespace xllm {
-
-template <typename TargetInput>
-DSparkWorkerImpl<TargetInput>::DSparkWorkerImpl(
-    const ParallelArgs& parallel_args,
-    const torch::Device& device,
-    const runtime::Options& options)
-    : DFlashWorkerImpl<TargetInput>(parallel_args, device, options) {}
 
 template <typename TargetInput>
 torch::Tensor DSparkWorkerImpl<TargetInput>::build_draft_logits_indices(
