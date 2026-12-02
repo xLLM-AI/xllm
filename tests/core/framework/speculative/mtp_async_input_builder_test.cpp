@@ -34,7 +34,6 @@ limitations under the License.
 #include "core/layers/common/expanded_decode_metadata_builder.h"
 #include "core/runtime/forward_params.h"
 #include "core/runtime/py_attention_metadata.h"
-#include "core/runtime/vlm_forward_params.h"
 
 namespace py = pybind11;
 
@@ -120,39 +119,6 @@ TEST(MtpAsyncInputBuilderTest, BuildsExpandedMetadataAcrossBlockBoundary) {
                            torch::tensor({10, 10, 11}, torch::kInt)));
   EXPECT_TRUE(torch::equal(attention.paged_kv_last_page_len,
                            torch::tensor({4, 1}, torch::kInt)));
-}
-
-TEST(MtpAsyncInputBuilderTest, RebuildsDecoderOnlyVlmDraftAcrossBlockBoundary) {
-  VlmForwardInput draft;
-  draft.token_ids = torch::zeros({2}, torch::kInt);
-  draft.positions = torch::zeros({2}, torch::kInt);
-  draft.input_params.embedding.input_embedding = torch::zeros({2, 2});
-  draft.input_params.attention.device.kv_seq_lens =
-      torch::zeros({2}, torch::kInt);
-  VlmForwardInput target;
-  const auto table = torch::tensor({{3, 8, 11}}, torch::kInt);
-  target.input_params.attention.host.block_tables = table;
-  target.input_params.attention.device.block_tables = table;
-  // Force the real Torch preparation path without invoking an NPU kernel.
-  target.input_params.multi_block_tables.emplace_back(table);
-  prepare_next_draft_from_accepted_state(
-      draft,
-      target,
-      torch::tensor({{42, -1}}, torch::kLong),
-      torch::tensor({{{1.0F, 2.0F}, {3.0F, 4.0F}}}),
-      torch::zeros({2}),
-      torch::tensor({3}, torch::kInt),
-      torch::tensor({4}, torch::kInt),
-      /*rebuild_expanded_decode_metadata=*/false,
-      kBlockSize);
-  EXPECT_TRUE(
-      torch::equal(draft.token_ids, torch::tensor({42, 42}, torch::kInt)));
-  EXPECT_TRUE(
-      torch::equal(draft.positions, torch::tensor({3, 4}, torch::kInt)));
-  EXPECT_TRUE(torch::equal(draft.input_params.attention.device.kv_seq_lens,
-                           torch::tensor({4, 5}, torch::kInt)));
-  EXPECT_TRUE(torch::equal(draft.input_params.embedding.input_embedding,
-                           torch::tensor({{0.0F, 0.0F}, {1.0F, 2.0F}})));
 }
 
 TEST(MtpAsyncInputBuilderTest, CanSkipExpandedMetadataRebuild) {

@@ -74,7 +74,7 @@ class DFlashWorkerImpl : public DraftModelSpecWorkerImpl<TargetInput> {
   virtual std::pair<torch::Tensor, torch::Tensor> run_decode_draft(
       const TargetInput& input,
       TargetInput& validate_input,
-      TargetInput& draft_forward_input);
+      LlmForwardInput& draft_forward_input);
 
   ForwardOutput run_target_forward(const torch::Tensor& draft_token_ids,
                                    TargetInput& validate_input,
@@ -83,17 +83,18 @@ class DFlashWorkerImpl : public DraftModelSpecWorkerImpl<TargetInput> {
                                                ForwardOutput target_output,
                                                SampleOutput val_output);
 
-  virtual bool prepare_draft_padding_tokens(TargetInput& query_input);
+  virtual bool prepare_draft_padding_tokens(LlmForwardInput& query_input);
   virtual torch::Tensor build_draft_logits_indices(int32_t num_requests) const;
 
-  void prepare_query_inputs(TargetInput& query_input);
+  LlmForwardInput make_draft_query_input(const TargetInput& input) const;
+  void prepare_query_inputs(LlmForwardInput& query_input);
   void prepare_validate_inputs(const TargetInput& input,
                                TargetInput& validate_input);
 
  private:
   torch::Tensor draft_positions_host(const TargetInput& input) const;
 
-  bool prepare_draft_metadata(TargetInput& query_input);
+  bool prepare_draft_metadata(LlmForwardInput& query_input);
 
   void write_context_kv(const TargetInput& input,
                         const torch::Tensor& context_hidden,

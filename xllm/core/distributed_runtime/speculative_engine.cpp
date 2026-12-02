@@ -55,20 +55,22 @@ SpeculativeEngineBase<TargetEngine>::SpeculativeEngineBase(
 
   if (!SpeculativeConfig::is_suffix_algorithm(
           options.speculative_algorithm())) {
-    // Drafts use the same execution domain as their target, with token/hidden
-    // inputs and no multimodal encoder or tokenizer.
+    // draft engine
+    // In vlm mtp case, we'd like to use llm backend instead of vlm backend for
+    // draft engine.
     runtime::Options draft_engine_options = options_;
     // The draft engine always runs on the target's device list.
     draft_engine_options.model_path(options_.draft_model_path().value())
         .devices(options.devices())
+        .backend("llm")
         .enable_speculative_decode(/*enable_speculative_decode=*/false)
         .enable_graph(/*enable_graph=*/false)
         .is_draft_engine(true);
     if (KVCacheConfig::get_instance().enable_vmm_kvcache()) {
       draft_engine_options.model_id(options_.model_id() + "::mtp_draft");
     }
-    draft_engine_ = std::make_unique<TargetEngine>(draft_engine_options,
-                                                   distributed_worker_manager_);
+    draft_engine_ = std::make_unique<LLMEngine>(draft_engine_options,
+                                                distributed_worker_manager_);
   }
 }
 
@@ -80,7 +82,7 @@ bool SpeculativeEngineBase<TargetEngine>::init(MasterStatus master_status) {
 template <typename TargetEngine>
 bool SpeculativeEngineBase<TargetEngine>::init(
     MasterStatus master_status,
-    const ModelInitCallback& prepare_model,
+    const LLMEngine::ModelInitCallback& prepare_model,
     std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator) {
   if (!init_model(master_status, prepare_model)) {
     return false;
@@ -96,9 +98,15 @@ bool SpeculativeEngineBase<TargetEngine>::init(
 template <typename TargetEngine>
 bool SpeculativeEngineBase<TargetEngine>::init_model(
     MasterStatus master_status,
-    const ModelInitCallback& prepare_model) {
-  if (!engine_->init_model(master_status, prepare_model)) {
-    return false;
+    const LLMEngine::ModelInitCallback& prepare_model) {
+  if constexpr (std::is_same_v<TargetEngine, LLMEngine>) {
+    if (!engine_->init_model(master_status, prepare_model)) {
+      return false;
+    }
+  } else {
+    if (!engine_->init_model(master_status)) {
+      return false;
+    }
   }
 
   model_args_ = engine_->model_args();
@@ -148,13 +156,18 @@ bool SpeculativeEngineBase<TargetEngine>::allocate_kv_cache(
   KVCacheCapacity target_kv_cache_cap =
       engine_->estimate_kv_cache_capacity(!shared_vmm);
   std::optional<VmmKVLayout> shared_vmm_layout;
-  const auto allocate_target_cache =
-      [this, &transfer_coordinator, shared_vmm, &shared_vmm_layout](
-          const KVCacheCapacity& capacity) {
-        const VmmKVLayout* layout = shared_vmm ? &*shared_vmm_layout : nullptr;
-        return engine_->allocate_kv_cache(
-            capacity, transfer_coordinator, layout);
-      };
+  const auto allocate_target_cache = [this,
+                                      &transfer_coordinator,
+                                      shared_vmm,
+                                      &shared_vmm_layout](
+                                         const KVCacheCapacity& capacity) {
+    const VmmKVLayout* layout = shared_vmm ? &*shared_vmm_layout : nullptr;
+    if constexpr (std::is_same_v<TargetEngine, LLMEngine>) {
+      return engine_->allocate_kv_cache(capacity, transfer_coordinator, layout);
+    } else {
+      return engine_->allocate_kv_cache(capacity, layout, transfer_coordinator);
+    }
+  };
 
   if (draft_engine_ == nullptr) {
     return allocate_target_cache(target_kv_cache_cap);

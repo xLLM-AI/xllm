@@ -37,6 +37,7 @@ class DFlash2WorkerImpl final : public DFlashWorkerImpl<TargetInput> {
   using DFlashWorkerImpl<TargetInput>::target_is_hybrid_recurrent_;
   using DFlashWorkerImpl<TargetInput>::anchor_token_ids;
   using DFlashWorkerImpl<TargetInput>::finalize_verify;
+  using DFlashWorkerImpl<TargetInput>::make_draft_query_input;
   using DFlashWorkerImpl<TargetInput>::prepare_query_inputs;
   using DFlashWorkerImpl<TargetInput>::prepare_validate_inputs;
   using DFlashWorkerImpl<TargetInput>::run_draft_forward;

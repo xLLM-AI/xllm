@@ -169,12 +169,6 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
   {
     ModelParamsView params(input.input_params);
     model_output = forward_model(input.token_ids, input.positions, params);
-    if (has_logits_indices) {
-      lm_head_input_indices =
-          remap_logits_indices(sampling_params.logits_indices(),
-                               params.parallel,
-                               model_output.hidden_states);
-    }
   }
 
   if (eplb_executor_ != nullptr) {
