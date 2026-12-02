@@ -29,7 +29,6 @@ class DSparkWorkerImpl final : public DFlashWorkerImpl<TargetInput> {
                    const runtime::Options& options);
 
  protected:
-  bool prepare_draft_padding_tokens(LlmForwardInput& query_input) override;
   torch::Tensor build_draft_logits_indices(int32_t num_requests) const override;
 
   using DFlashWorkerImpl<TargetInput>::draft_impl_;
