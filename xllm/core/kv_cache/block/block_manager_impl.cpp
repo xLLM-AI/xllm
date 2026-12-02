@@ -209,13 +209,14 @@ std::vector<Block> BlockManagerImpl::allocate_shared(
     const Slice<int32_t>& token_ids,
     const Slice<Block>& existed_shared_blocks,
     const MMData& mm_data,
-    const Slice<XXH3Key>& block_hashes) {
+    const Slice<XXH3Key>& block_hashes,
+    const std::shared_ptr<PrefixCacheProducer>& consumer) {
   // only allocate shared blocks for prefix caching prefill sequences
   if (options_.enable_prefix_cache()) {
     AUTO_COUNTER(prefix_cache_latency_seconds_match);
 
     std::vector<Block> shared_blocks = prefix_cache_->match(
-        token_ids, existed_shared_blocks, mm_data, block_hashes);
+        token_ids, existed_shared_blocks, mm_data, block_hashes, consumer);
 
     const size_t prefix_length = shared_blocks.size() * block_size();
     VLOG(1) << "Prefix cache matched " << shared_blocks.size()
@@ -244,16 +245,22 @@ void BlockManagerImpl::activate_cached_blocks(const Slice<Block>& blocks) {
   }
 }
 
-void BlockManagerImpl::cache(const Slice<int32_t>& token_ids,
-                             std::vector<Block>& blocks,
-                             size_t existed_shared_blocks_num,
-                             const MMData& mm_data,
-                             const Slice<XXH3Key>& block_hashes) {
+void BlockManagerImpl::cache(
+    const Slice<int32_t>& token_ids,
+    std::vector<Block>& blocks,
+    size_t existed_shared_blocks_num,
+    const MMData& mm_data,
+    const Slice<XXH3Key>& block_hashes,
+    const std::shared_ptr<PrefixCacheProducer>& producer) {
   if (options_.enable_prefix_cache()) {
     AUTO_COUNTER(prefix_cache_latency_seconds_insert);
     // Add the kv cache to the prefix cache
-    prefix_cache_->insert(
-        token_ids, blocks, existed_shared_blocks_num, mm_data, block_hashes);
+    prefix_cache_->insert(token_ids,
+                          blocks,
+                          existed_shared_blocks_num,
+                          mm_data,
+                          block_hashes,
+                          producer);
   }
 }
 

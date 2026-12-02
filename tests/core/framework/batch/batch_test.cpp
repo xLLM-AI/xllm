@@ -619,6 +619,125 @@ TYPED_TEST(ForwardCacheLeaseTest, TransferAndForwardCanCompleteInEitherOrder) {
   }
 }
 
+TYPED_TEST(ForwardCacheLeaseTest, AbandonedPreparedPrefixConsumerRecomputes) {
+  BlockManagerPool::Options options;
+  options.num_blocks(16).block_size(4).enable_prefix_cache(true);
+  BlockManagerPool pool(options, /*dp_size=*/1);
+  Sequence producer = make_basic_sequence({1, 2, 3, 4, 5, 6, 7, 8, 9});
+  Sequence consumer = make_basic_sequence({1, 2, 3, 4, 5, 6, 7, 8, 10});
+  pool.begin_prefix_batch();
+  pool.prepare_prefix_consumer(&producer);
+  ASSERT_TRUE(pool.allocate(&producer, 9));
+  pool.publish_prefix(&producer, 8);
+  pool.prepare_prefix_consumer(&consumer);
+  pool.allocate_shared(&consumer);
+  ASSERT_EQ(consumer.kv_cache_tokens_num(), 8u);
+  ASSERT_TRUE(pool.allocate(&consumer, 9));
+  {
+    BatchGroup abandoned(/*dp_size=*/1);
+    abandoned[0].add(&producer);
+    abandoned[0].add(&consumer);
+    pool.bind_prefix_batch(abandoned);
+    auto input =
+        abandoned[0].template prepare_forward_input<TypeParam>(ModelArgs());
+    EXPECT_EQ(input.token_ids.numel(), 10);
+    EXPECT_EQ(consumer.kv_cache_tokens_num(), 9u);
+  }
+  pool.deallocate_without_cache(&producer);
+  pool.begin_prefix_batch();
+  pool.prepare_prefix_consumer(&consumer);
+  EXPECT_EQ(consumer.kv_cache_tokens_num(), 0u);
+  EXPECT_FALSE(consumer.kv_state().has_any_blocks());
+  pool.allocate_shared(&consumer);
+  EXPECT_EQ(consumer.kv_cache_tokens_num(), 0u);
+  ASSERT_TRUE(pool.allocate(&consumer, 9));
+  BatchGroup retried(/*dp_size=*/1);
+  retried[0].add(&consumer);
+  pool.bind_prefix_batch(retried);
+  auto input =
+      retried[0].template prepare_forward_input<TypeParam>(ModelArgs());
+  EXPECT_EQ(input.token_ids.numel(), 9);
+}
+
+#if defined(USE_NPU)
+TYPED_TEST(ForwardCacheLeaseTest,
+           PrefixConsumersReadProducerValuesInStreamOrder) {
+  BlockManagerPool::Options options;
+  options.num_blocks(16).block_size(4).enable_prefix_cache(true);
+  BlockManagerPool pool(options, /*dp_size=*/1);
+  Sequence producer = make_basic_sequence({1, 2, 3, 4, 5, 6, 7, 8, 9});
+  Sequence sibling = make_basic_sequence({1, 2, 3, 4, 5, 6, 7, 8, 10});
+  pool.begin_prefix_batch();
+  ASSERT_TRUE(pool.allocate(&producer, 9));
+  pool.prepare_prefix_consumer(&producer);
+  pool.publish_prefix(&producer, 8);
+  pool.prepare_prefix_consumer(&sibling);
+  pool.allocate_shared(&sibling);
+  ASSERT_EQ(sibling.kv_cache_tokens_num(), 8u);
+  ASSERT_TRUE(pool.allocate(&sibling, 9));
+  BatchGroup first(/*dp_size=*/1);
+  first[0].add(&producer);
+  first[0].add(&sibling);
+  pool.bind_prefix_batch(first);
+  auto input = first[0].template prepare_forward_input<TypeParam>(ModelArgs());
+  ASSERT_EQ(input.token_ids.numel(), 10);
+  Device device(torch::Device(torch::kPrivateUse1, /*index=*/0));
+  auto compute = device.get_stream_from_pool();
+  auto stream_guard = compute->set_stream_guard();
+  const auto tensor_options =
+      torch::TensorOptions().dtype(torch::kFloat32).device(device.unwrap());
+  torch::Tensor storage = torch::zeros({64}, tensor_options);
+  storage.index_copy_(
+      /*dim=*/0,
+      input.input_params.attention.device.new_cache_slots.to(device.unwrap(),
+                                                             torch::kInt64),
+      input.token_ids.to(device.unwrap(), torch::kFloat32));
+  first[0].process_sample_output(RawForwardOutput(),
+                                 BatchOutputAction::RESERVE_PENDING);
+  pool.deallocate_without_cache(&producer);
+
+  Sequence consumer = make_basic_sequence({1, 2, 3, 4, 5, 6, 7, 8, 11});
+  pool.begin_prefix_batch();
+  pool.prepare_prefix_consumer(&consumer);
+  pool.allocate_shared(&consumer);
+  ASSERT_EQ(consumer.kv_cache_tokens_num(), 8u);
+  ASSERT_TRUE(pool.allocate(&consumer, 9));
+  BatchGroup second(/*dp_size=*/1);
+  second[0].add(&consumer);
+  pool.bind_prefix_batch(second);
+  auto next = second[0].template prepare_forward_input<TypeParam>(ModelArgs());
+  ASSERT_EQ(next.token_ids.numel(), 1);
+  storage.index_copy_(
+      /*dim=*/0,
+      next.input_params.attention.device.new_cache_slots.to(device.unwrap(),
+                                                            torch::kInt64),
+      next.token_ids.to(device.unwrap(), torch::kFloat32));
+  std::vector<int64_t> slots;
+  slots.reserve(9);
+  for (size_t index = 0; index < 9; ++index) {
+    slots.emplace_back(
+        consumer.kv_state().blocks(BlockType::KV)[index / 4].id() * 4 +
+        index % 4);
+  }
+  torch::Tensor restored = storage.index_select(
+      /*dim=*/0, torch::tensor(slots, torch::kInt64).to(device.unwrap()));
+  // No host wait separates producer writes, the sibling, and the next step.
+  auto done = compute->record_event();
+  ASSERT_NE(done, nullptr);
+  ASSERT_TRUE(done->synchronize());
+  EXPECT_TRUE(torch::equal(
+      restored.to(torch::kCPU),
+      torch::tensor({1, 2, 3, 4, 5, 6, 7, 8, 11}, torch::kFloat32)));
+  first[0].process_sample_output(RawForwardOutput(),
+                                 BatchOutputAction::COMMIT_PENDING);
+  second[0].process_sample_output(RawForwardOutput(),
+                                  BatchOutputAction::IMMEDIATE);
+  Sequence independent = make_basic_sequence({1, 2, 3, 4, 5, 6, 7, 8, 12});
+  pool.allocate_shared(&independent);
+  EXPECT_EQ(independent.kv_cache_tokens_num(), 8u);
+}
+#endif
+
 TEST(BatchTest, RecordsPrefillStageBeforeAdvancingKvCount) {
   ModelConfig& model_config = ModelConfig::get_instance();
   const std::string model_impl = model_config.model_impl();

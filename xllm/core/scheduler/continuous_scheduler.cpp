@@ -356,6 +356,7 @@ BatchGroup ContinuousSchedulerBase::prepare_batch() {
   if (kv_cache_prefetcher_ != nullptr) {
     kv_cache_prefetcher_->drain();
   }
+  kv_cache_manager_->begin_prefix_batch();
   auto state = make_state();
 
   // Common phases (strategy-independent)
@@ -406,6 +407,7 @@ BatchGroup ContinuousSchedulerBase::prepare_batch() {
     kv_cache_manager_->transfer_blocks();
   }
 
+  kv_cache_manager_->bind_prefix_batch(batches);
   policy_->report_metrics(
       state, timer.elapsed_seconds(), budget.num_preempted_requests);
   return batches;

@@ -593,6 +593,42 @@ bool BlockManagerPool::try_allocate(Sequence* sequence) {
   return true;
 }
 
+void BlockManagerPool::begin_prefix_batch() {
+  if (!options_.enable_prefix_cache()) {
+    return;
+  }
+  CHECK(prefix_batch_leases_.empty());
+  prefix_batch_leases_.reserve(block_managers_.size());
+  for (auto& manager : block_managers_) {
+    prefix_batch_leases_.emplace_back(manager->begin_prefix_batch());
+  }
+}
+
+void BlockManagerPool::prepare_prefix_consumer(Sequence* sequence) {
+  if (prefix_batch_leases_.empty()) {
+    return;
+  }
+  const auto& producer = sequence->kv_state().prefix_producer();
+  if (producer && producer->aborted()) {
+    // The old cursor may include an unexecuted shared prefix or prepared input.
+    deallocate_without_cache(sequence);
+  }
+  const int32_t rank = get_dp_rank(sequence);
+  sequence->kv_state().set_prefix_consumer(
+      prefix_batch_leases_[rank]->prefix_producer());
+}
+
+void BlockManagerPool::bind_prefix_batch(BatchGroup& batches) {
+  if (prefix_batch_leases_.empty()) {
+    return;
+  }
+  CHECK_EQ(batches.size(), block_managers_.size());
+  for (size_t rank = 0; rank < batches.size(); ++rank) {
+    batches[rank].retain_prefix_producer(std::move(prefix_batch_leases_[rank]));
+  }
+  prefix_batch_leases_.clear();
+}
+
 void BlockManagerPool::allocate_shared(Sequence* sequence) {
   if (!options_.enable_prefix_cache()) {
     return;

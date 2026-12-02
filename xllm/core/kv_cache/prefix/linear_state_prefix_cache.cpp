@@ -26,16 +26,19 @@ std::vector<Block> LinearStatePrefixCache::match(
     const Slice<int32_t>& token_ids,
     const Slice<Block>& existed_shared_blocks,
     const MMData& mm_data,
-    const Slice<XXH3Key>& block_hashes) {
+    const Slice<XXH3Key>& block_hashes,
+    const std::shared_ptr<PrefixCacheProducer>& consumer) {
   return match_prefix_blocks<true>(
-      token_ids, existed_shared_blocks, mm_data, block_hashes);
+      token_ids, existed_shared_blocks, mm_data, block_hashes, consumer);
 }
 
-size_t LinearStatePrefixCache::insert(const Slice<int32_t>& token_ids,
-                                      std::vector<Block>& blocks,
-                                      size_t existed_shared_blocks_num,
-                                      const MMData& mm_data,
-                                      const Slice<XXH3Key>& block_hashes) {
+size_t LinearStatePrefixCache::insert(
+    const Slice<int32_t>& token_ids,
+    std::vector<Block>& blocks,
+    size_t existed_shared_blocks_num,
+    const MMData& mm_data,
+    const Slice<XXH3Key>& block_hashes,
+    const std::shared_ptr<PrefixCacheProducer>& producer) {
   const size_t n_blocks = std::min(
       num_hash_blocks(num_lookahead_tokens_, token_ids.size(), block_size_),
       blocks.size());
@@ -79,6 +82,11 @@ size_t LinearStatePrefixCache::insert(const Slice<int32_t>& token_ids,
     blocks[block_idx].set_hash_value(token_hash_key.data);
 
     auto iter = cached_blocks_.find(token_hash_key);
+    if (iter != cached_blocks_.end() && iter->second->producer &&
+        iter->second->producer->aborted()) {
+      evict_node(iter->second);
+      iter = cached_blocks_.end();
+    }
     if (iter != cached_blocks_.end()) {
       iter->second->last_access_time = now;
 
@@ -86,6 +94,7 @@ size_t LinearStatePrefixCache::insert(const Slice<int32_t>& token_ids,
     } else {
       Node* new_node = new Node();
 
+      new_node->producer = producer;
       new_node->block = blocks[block_idx];
       cached_block_ids_.insert(new_node->block.id());
       new_node->last_access_time = now;

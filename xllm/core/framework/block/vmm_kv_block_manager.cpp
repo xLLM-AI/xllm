@@ -258,14 +258,15 @@ std::vector<Block> VmmKVBlockManager::allocate_shared(
     const Slice<int32_t>& token_ids,
     const Slice<Block>& existed_shared_blocks,
     const MMData& mm_data,
-    const Slice<XXH3Key>& block_hashes) {
+    const Slice<XXH3Key>& block_hashes,
+    const std::shared_ptr<PrefixCacheProducer>& consumer) {
   if (!prefix_cache_) {
     return {};
   }
   std::lock_guard<std::mutex> cache_lock(prefix_cache_mtx_);
   AUTO_COUNTER(prefix_cache_latency_seconds_match);
   std::vector<Block> blocks = prefix_cache_->match(
-      token_ids, existed_shared_blocks, mm_data, block_hashes);
+      token_ids, existed_shared_blocks, mm_data, block_hashes, consumer);
   std::lock_guard<std::mutex> lock(mtx_);
   for (const Block& block : blocks) {
     inactive_blocks_.erase(block.id());
@@ -273,16 +274,22 @@ std::vector<Block> VmmKVBlockManager::allocate_shared(
   return blocks;
 }
 
-void VmmKVBlockManager::cache(const Slice<int32_t>& token_ids,
-                              std::vector<Block>& blocks,
-                              size_t existed_shared_blocks_num,
-                              const MMData& mm_data,
-                              const Slice<XXH3Key>& block_hashes) {
+void VmmKVBlockManager::cache(
+    const Slice<int32_t>& token_ids,
+    std::vector<Block>& blocks,
+    size_t existed_shared_blocks_num,
+    const MMData& mm_data,
+    const Slice<XXH3Key>& block_hashes,
+    const std::shared_ptr<PrefixCacheProducer>& producer) {
   if (prefix_cache_) {
     std::lock_guard<std::mutex> cache_lock(prefix_cache_mtx_);
     AUTO_COUNTER(prefix_cache_latency_seconds_insert);
-    prefix_cache_->insert(
-        token_ids, blocks, existed_shared_blocks_num, mm_data, block_hashes);
+    prefix_cache_->insert(token_ids,
+                          blocks,
+                          existed_shared_blocks_num,
+                          mm_data,
+                          block_hashes,
+                          producer);
   }
 }
 

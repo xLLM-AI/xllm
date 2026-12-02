@@ -38,8 +38,8 @@ namespace xllm {
 
 namespace {
 
-// KV completion bounds the block contents; confirmed tokens independently
-// provide the hasher's lookahead. The lookahead token needs no completed KV.
+// The logical cursor bounds the scheduled contents; the attached producer
+// independently controls readability. Confirmed tokens provide hash lookahead.
 size_t publishable_tokens(const Sequence& seq, const BlockManager& leaf) {
   const size_t num_lookahead_tokens = leaf.options().num_lookahead_tokens();
   const size_t token_count = seq.hash_tokens(num_lookahead_tokens).size();
@@ -54,7 +54,8 @@ size_t publishable_tokens(const Sequence& seq, const BlockManager& leaf) {
 void publish_blocks(Sequence& seq,
                     BlockManager& leaf,
                     size_t begin,
-                    size_t end) {
+                    size_t end,
+                    const std::shared_ptr<PrefixCacheProducer>& producer) {
   if (end <= begin) {
     return;
   }
@@ -68,8 +69,8 @@ void publish_blocks(Sequence& seq,
       *kv.mutable_blocks(id),
       begin,
       seq.mm_data(),
-      seq.block_hashes(static_cast<uint32_t>(block_size),
-                       num_lookahead_tokens));
+      seq.block_hashes(static_cast<uint32_t>(block_size), num_lookahead_tokens),
+      producer);
   kv.set_num_cached_blocks(id, end);
 }
 
@@ -464,12 +465,25 @@ void CompositeBlockManager::bind_sequence_state(KVCacheState& state) const {
   }
 }
 
-void CompositeBlockManager::publish_prefix(Sequence* seq) {
-  publish_completed_prefix(seq, std::numeric_limits<size_t>::max());
+std::shared_ptr<KVCacheBlockLease> CompositeBlockManager::begin_prefix_batch() {
+  auto producer = std::make_shared<PrefixCacheProducer>(
+      prefix_execution_domain_, ++prefix_step_);
+  return std::make_shared<KVCacheBlockLease>(
+      std::vector<Block>{},
+      std::vector<std::shared_ptr<KVCacheBlockLease>>{},
+      std::move(producer));
 }
 
-void CompositeBlockManager::publish_completed_prefix(Sequence* seq,
-                                                     size_t token_limit) {
+void CompositeBlockManager::publish_prefix(Sequence* seq) {
+  publish_prefix_up_to(seq,
+                       std::numeric_limits<size_t>::max(),
+                       seq ? seq->kv_state().prefix_producer() : nullptr);
+}
+
+void CompositeBlockManager::publish_prefix_up_to(
+    Sequence* seq,
+    size_t token_limit,
+    const std::shared_ptr<PrefixCacheProducer>& producer) {
   if (seq == nullptr || seq->is_graph_warmup() ||
       cache_tier_ == CacheTier::HOST) {
     return;
@@ -547,13 +561,13 @@ void CompositeBlockManager::publish_completed_prefix(Sequence* seq,
         const size_t window_begin =
             unit_end > blocks_per_window ? unit_end - blocks_per_window : 0;
         const size_t publish_begin = std::max(cached, window_begin);
-        publish_blocks(*seq, leaf, publish_begin, unit_end);
+        publish_blocks(*seq, leaf, publish_begin, unit_end, producer);
         cached = unit_end;
       }
       continue;
     }
 
-    publish_blocks(*seq, leaf, cached, end);
+    publish_blocks(*seq, leaf, cached, end, producer);
   }
 }
 
@@ -694,7 +708,8 @@ CompositeBlockManager::probe_prefix_cache(Sequence& seq) const {
                     leaf.allocate_shared(seq.hash_tokens(num_lookahead_tokens),
                                          existed,
                                          seq.mm_data(),
-                                         hashes)});
+                                         hashes,
+                                         seq.kv_state().prefix_consumer())});
   }
   return probes;
 }
@@ -733,6 +748,7 @@ void CompositeBlockManager::allocate_shared_for_sequence(Sequence* seq) {
       return;
     }
   }
+  const size_t previous_tokens = kv_state.kv_cache_tokens_num();
   std::vector<ProbeResult> probes = probe_prefix_cache(*seq);
   switch (combination_) {
     case LeafCombination::FLAT_KV:
@@ -770,6 +786,11 @@ void CompositeBlockManager::allocate_shared_for_sequence(Sequence* seq) {
     }
     case LeafCombination::UNSUPPORTED:
       return;
+  }
+  if (kv_state.kv_cache_tokens_num() > previous_tokens) {
+    // A newly mounted prefix is readable in this consumer's execution scope.
+    // A discarded scope must not leave its advanced cursor usable on retry.
+    kv_state.set_prefix_producer(kv_state.prefix_consumer());
   }
   kv_state.set_prefix_cache_matched();
 }
@@ -817,16 +838,26 @@ void CompositeBlockManager::publish_prefix(Sequence* seq, size_t num_tokens) {
       const size_t num_lookahead_tokens =
           kv_leaf.options().num_lookahead_tokens();
       const Slice<int32_t> tokens = seq->hash_tokens(num_lookahead_tokens);
-      const size_t completed_tokens =
-          num_lookahead_tokens
+      const size_t publish_tokens =
+          num_lookahead_tokens || kv_state.prefix_consumer() == nullptr
               ? std::min(num_tokens, kv_state.kv_cache_tokens_num())
               : num_tokens;
       const size_t publish_end = std::min(
-          {completed_tokens / block_size,
+          {publish_tokens / block_size,
            kv_state.num_blocks(id),
            num_hash_blocks(num_lookahead_tokens, tokens.size(), block_size)});
-      publish_blocks(
-          *seq, kv_leaf, kv_state.num_cached_blocks(id), publish_end);
+      const size_t previous_end =
+          std::min(publish_end, kv_state.kv_cache_tokens_num() / block_size);
+      publish_blocks(*seq,
+                     kv_leaf,
+                     kv_state.num_cached_blocks(id),
+                     previous_end,
+                     kv_state.prefix_producer());
+      publish_blocks(*seq,
+                     kv_leaf,
+                     std::min(kv_state.num_cached_blocks(id), previous_end),
+                     publish_end,
+                     kv_state.prefix_consumer());
       break;
     }
     case LeafCombination::SWA_COMPRESSED:

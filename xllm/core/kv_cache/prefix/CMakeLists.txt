@@ -23,6 +23,7 @@ cc_library(
     prefix_cache
   HDRS
     prefix_cache.h
+    prefix_cache_producer.h
     linear_state_prefix_cache.h
     prefix_cache_factory.h
   SRCS
