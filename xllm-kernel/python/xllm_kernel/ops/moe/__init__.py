@@ -19,6 +19,8 @@ MOE_GROUPED_MATMUL_SWIGLU_QUANT = OpContract(
     "moe_grouped_matmul_swiglu_quant", 1, (), False, "moe_grouped_matmul_swiglu_quant"
 )
 
+DISPATCH_FFN_COMBINE = OpContract("dispatch_ffn_combine", 1, (), False, "w8a8_ep_dispatch_ffn_combine")
+
 ASCENDC_OPERATIONS = tuple(
     Operation(
         contract,
@@ -31,9 +33,15 @@ ASCENDC_OPERATIONS = tuple(
             ),
         ),
     )
-    for contract in (DEQUANT_SWIGLU_QUANT, MOE_GATING_TOP_K_HASH, MOE_INIT_ROUTING_V3, MOE_GROUPED_MATMUL_SWIGLU_QUANT)
+    for contract in (
+        DEQUANT_SWIGLU_QUANT,
+        MOE_GATING_TOP_K_HASH,
+        MOE_INIT_ROUTING_V3,
+        MOE_GROUPED_MATMUL_SWIGLU_QUANT,
+        DISPATCH_FFN_COMBINE,
+    )
 )
-_DEQUANT_SWIGLU, _HASH_GATE, _ROUTING_V3, _GROUPED_SWIGLU = ASCENDC_OPERATIONS
+_DEQUANT_SWIGLU, _HASH_GATE, _ROUTING_V3, _GROUPED_SWIGLU, _DISPATCH_FFN_COMBINE = ASCENDC_OPERATIONS
 MOE_DISTRIBUTE_OPERATIONS = ("moe_distribute_dispatch_v2", "moe_distribute_combine_v2")
 TORCH_OPERATIONS, ACLNN_OPERATIONS = (
     tuple(
@@ -69,6 +77,31 @@ _SOFTMAX_GATE, _GROUPED_GATE, _ROUTING_V2, _UNPERMUTE, _FINALIZE, _DISPATCH_V2, 
 (_MEGA_MOE,) = ACLNN_OPERATIONS
 OPERATIONS = (*ASCENDC_OPERATIONS, *TORCH_OPERATIONS, *ACLNN_OPERATIONS)
 FUSED_MOE_GMM1_OPERATIONS = (MOE_INIT_ROUTING_V3.operation, MOE_GROUPED_MATMUL_SWIGLU_QUANT.operation)
+
+
+def has_dispatch_ffn_combine() -> bool:
+    from xllm_kernel.ops.moe.ascendc import HAS_DISPATCH_FFN_COMBINE
+
+    return HAS_DISPATCH_FFN_COMBINE
+
+
+def dispatch_ffn_combine(
+    x: torch.Tensor,
+    weight1: torch.Tensor,
+    weight2: torch.Tensor,
+    expert_ids: torch.Tensor,
+    scale1: torch.Tensor,
+    scale2: torch.Tensor,
+    probs: torch.Tensor,
+    active_mask: torch.Tensor,
+    group: str,
+    max_output_size: int,
+    swiglu_limit: float,
+) -> torch.Tensor:
+    """Run fused EP dispatch, W8A8 expert projections, and combine with packed NZ expert weights."""
+    return _DISPATCH_FFN_COMBINE.get_prepared().function(
+        x, weight1, weight2, expert_ids, scale1, scale2, probs, active_mask, group, max_output_size, swiglu_limit
+    )
 
 
 def has_fused_moe_gmm1() -> bool:

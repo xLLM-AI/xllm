@@ -18,7 +18,7 @@ if (npu_spec := find_spec("torch_npu")) is not None:
     npu_root = Path(npu_spec.origin).parent
     ascend_root = Path(os.environ.get("NPU_HOME_PATH") or os.environ["ASCEND_HOME_PATH"])
     atb_root = Path(os.environ["ATB_HOME_PATH"])
-    ascendc_vendor = Path("xllm_kernel/ascendc_opp/xllm_kernel")
+    ascendc_opp = Path("xllm_kernel/ascendc_opp")
 
     class NpuBuildExtension(BuildExtension):
         def build_extensions(self) -> None:
@@ -83,7 +83,8 @@ if (npu_spec := find_spec("torch_npu")) is not None:
 
             with tempfile.TemporaryDirectory(dir=build) as output:
                 subprocess.run(["cmake", "--install", str(build), "--prefix", output], check=True)
-                vendor = Path(output) / "packages/vendors/xllm_kernel"
+                vendors = Path(output) / "packages/vendors"
+                vendor = vendors / "xllm_kernel"
                 headers = vendor / "op_api/include"
                 (headers / "aclnn_xllm_kernel_gamma_add_rms_norm.h").unlink(missing_ok=True)
                 gamma = source / "gamma_add_rms_norm"
@@ -129,6 +130,8 @@ if (npu_spec := find_spec("torch_npu")) is not None:
                     )
                 )
                 shutil.copy2(gamma / "CANN_LICENSE.txt", vendor)
+                for provenance in sorted(source.glob("*/SOURCE.txt")):
+                    shutil.copy2(provenance, vendor / f"{provenance.parent.name}_SOURCE.txt")
                 kda = Path(__file__).resolve().parent / "third_party/flash-linear-attention-npu"
                 shutil.copy2(kda / "LICENSE", vendor / "KDA_LICENSE.txt")
                 shutil.copy2(kda / "NOTICE", vendor / "KDA_NOTICE.txt")
@@ -140,14 +143,14 @@ if (npu_spec := find_spec("torch_npu")) is not None:
                 if self.inplace:
                     paths.append(Path("python"))
                 for package in paths:
-                    destination = package / ascendc_vendor
+                    destination = package / ascendc_opp
                     if destination.exists():
                         shutil.rmtree(destination)
-                    shutil.copytree(vendor, destination, symlinks=True)
+                    shutil.copytree(vendors, destination, symlinks=True)
 
         def get_outputs(self) -> list[str]:
-            vendor = Path(self.build_lib) / ascendc_vendor
-            return [*super().get_outputs(), *(str(path) for path in vendor.rglob("*") if path.is_file())]
+            vendors = Path(self.build_lib) / ascendc_opp
+            return [*super().get_outputs(), *(str(path) for path in vendors.rglob("*") if path.is_file())]
 
     extensions.append(
         CppExtension(
@@ -177,6 +180,8 @@ if (npu_spec := find_spec("torch_npu")) is not None:
                 "csrc/npu/reshape_paged_cache.cpp",
                 "csrc/npu/sparse_attention.cpp",
                 "csrc/npu/sparse_indexing.cpp",
+                "csrc/npu/v41_quant_indexer.cpp",
+                "csrc/npu/v41_sparse_mla.cpp",
                 "csrc/npu/top_k_top_p.cpp",
                 "csrc/npu/sampling_bindings.cpp",
             ],

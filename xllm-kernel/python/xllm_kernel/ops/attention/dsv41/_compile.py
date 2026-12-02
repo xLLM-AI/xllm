@@ -17,12 +17,9 @@ from xllm_kernel.ops.attention.dsv41._tilelang import (
 from xllm_kernel.ops.attention.dsv41._tilelang import (
     index_key_transform as key,
 )
-from xllm_kernel.ops.attention.dsv41._tilelang import (
-    index_query_quant as query,
-)
-from xllm_kernel.ops.attention.dsv41._tilelang import (
-    partial_rope as rope,
-)
+from xllm_kernel.ops.kv_cache._tilelang import v41_swa_rope_cache as swa
+from xllm_kernel.ops.positional_encoding._tilelang import v41_partial_rope as rope
+from xllm_kernel.ops.quantization._tilelang import v41_index_query_quant as query
 
 
 def _compile(directory: Path, cores: int) -> None:
@@ -38,15 +35,7 @@ def _compile(directory: Path, cores: int) -> None:
         for dim in (128, 512):
             for heads in (1, 8):
                 emit(f"rope_{dim}_{heads}", rope.build_v41_partial_rope_kernel(dim, heads, cores), rope.PASS_CONFIGS)
-        emit(
-            "swa",
-            rope.build_v41_swa_rope_cache_kernel(512, cores),
-            {
-                **rope.PASS_CONFIGS,
-                "tl.ascend_auto_cross_core_sync": False,
-                "tl.ascend_auto_cv_combine": False,
-            },
-        )
+        emit("swa", swa.build_v41_swa_rope_cache_kernel(512, cores), swa.PASS_CONFIGS)
         emit("key", key.build_index_key_transform_kernel(vec_core_num=cores), key.INDEX_TRANSFORM_PASS_CONFIGS)
         emit("query", query.build_index_query_quant_kernel(vec_core_num=cores), query.INDEX_QUERY_QUANT_PASS_CONFIGS)
         emit("c2", c2.build_c2_pool_norm_kernel(vec_core_num=cores), c2.C2_PASS_CONFIGS)

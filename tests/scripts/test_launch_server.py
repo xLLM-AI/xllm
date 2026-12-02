@@ -360,6 +360,27 @@ class NpuRuntimeTest(unittest.TestCase):
 
         self._assert_bundle_environment(binary.parent)
 
+    def test_registers_optional_aicpu_vendor_beside_selected_binary(self) -> None:
+        binary = self._make_binary(self.root / "wheel/xllm")
+        legacy = binary.parent / "opp/vendors/custom_xllm_math"
+        opp = binary.parent.parent / "xllm_kernel/ascendc_opp"
+        core = opp / "xllm_kernel"
+        math = opp / "xllm_kernel_math"
+        core.mkdir(parents=True)
+
+        configure_npu_runtime(str(binary))
+        self.assertEqual(
+            os.environ["ASCEND_CUSTOM_OPP_PATH"].split(os.pathsep), [str(legacy), str(core), "/external/vendor"]
+        )
+
+        math.mkdir()
+        configure_npu_runtime(str(binary))
+        configure_npu_runtime(str(binary))
+        self.assertEqual(
+            os.environ["ASCEND_CUSTOM_OPP_PATH"].split(os.pathsep),
+            [str(legacy), str(core), str(math), "/external/vendor"],
+        )
+
     def test_existing_duplicates_are_removed_without_dropping_empty_search_entries(self) -> None:
         binary = self._make_binary(self.root / "installed")
         vendor = binary.parent / "opp" / "vendors" / "custom_xllm_math"

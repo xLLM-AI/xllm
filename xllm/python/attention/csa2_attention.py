@@ -25,6 +25,8 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 from xllm_kernel.ops.attention import dsv41
+from xllm_kernel.ops.attention.dsv41.indexer import quant_lightning_indexer_v2, quant_lightning_indexer_v2_metadata
+from xllm_kernel.ops.attention.dsv41.mla import sparse_flash_mla, sparse_flash_mla_metadata
 
 from scripts.logger import logger
 from xllm.python import kernels
@@ -1022,7 +1024,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             max_kv_len = table.size(1) * cache.size(1) if dsa.is_acl_graph else dsa.max_seq_len
         cu_seqlens_q = dsa.actual_seq_lengths_query
         if shared.swa_metadata is None:
-            shared.swa_metadata = torch.ops.xllm_ops.sparse_flash_mla_metadata(
+            shared.swa_metadata = sparse_flash_mla_metadata(
                 cu_seqlens_q,
                 seq_lens,
                 None,
@@ -1037,7 +1039,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
                 window_size=self.window_size,
             )
         sinks = layer.attn_sink.float() if layer.attn_sink_loaded else None
-        output = torch.ops.xllm_ops.sparse_flash_mla(
+        output = sparse_flash_mla(
             q,
             attention_kv,
             attention_table,
@@ -1087,7 +1089,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             # Current queries read their temporary KV alongside the committed ring.
             cache = q.new_empty((batch, block_table.size(1) * block_size, self.head_dim))
             topk_width = positions.size(-1)
-            tiling = torch.ops.xllm_ops.sparse_flash_mla_metadata(
+            tiling = sparse_flash_mla_metadata(
                 dsa.actual_seq_lengths_query,
                 sequence_lengths,
                 None,
@@ -1108,7 +1110,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
 
         pack_private_swa(ring, kv, metadata.history_slots, metadata.cache)
         sinks = layer.attn_sink.float() if layer.attn_sink_loaded else None
-        return torch.ops.xllm_ops.sparse_flash_mla(
+        return sparse_flash_mla(
             q,
             metadata.cache.view(-1, ring.size(1), 1, self.head_dim),
             metadata.block_table,
@@ -1158,7 +1160,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         cu_seqlens_q = dsa.actual_seq_lengths_query
         metadata = shared.compressed_mla_metadata.get(ratio)
         if metadata is None:
-            metadata = torch.ops.xllm_ops.sparse_flash_mla_metadata(
+            metadata = sparse_flash_mla_metadata(
                 cu_seqlens_q,
                 swa_lens,
                 cmp_lens,
@@ -1174,7 +1176,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             )
             shared.compressed_mla_metadata[ratio] = metadata
         sinks = layer.attn_sink.float() if layer.attn_sink_loaded else None
-        return torch.ops.xllm_ops.sparse_flash_mla(
+        return sparse_flash_mla(
             q,
             swa,
             swa_table,
@@ -1752,7 +1754,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             lengths = dsa.seq_lens
             committed = torch.div(lengths, ratio, rounding_mode="floor")
             residual = lengths.remainder(ratio) if ratio != 1 else None
-            tiling = torch.ops.xllm_ops.quant_lightning_indexer_v2_metadata(
+            tiling = quant_lightning_indexer_v2_metadata(
                 query_offsets,
                 committed,
                 residual,
@@ -1787,7 +1789,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         is_consumer = 0 <= self.candidate_source_layer_id < layer_id
         if is_consumer and shared.candidate_blocks is None:
             raise RuntimeError(f"DeepSeek-V4.1 reindex layer {layer_id} requires the graph candidate blocks")
-        selected, candidates = torch.ops.xllm_ops.quant_lightning_indexer_v2(
+        selected, candidates = quant_lightning_indexer_v2(
             query_codes,
             key,
             weights.half(),

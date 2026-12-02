@@ -63,9 +63,13 @@ import torch_npu
 from xllm import xllm_export
 from xllm.python import initialize_runtime
 from xllm_kernel.ops.attention.dsa import has_sfa_dcp_remap_out
+from xllm_kernel.ops.attention.dsv41 import ASCENDC_OPERATIONS
 
 initialize_runtime()
 assert has_sfa_dcp_remap_out()
+if torch.npu.get_device_name().startswith("Ascend910_93"):
+    for operation in ASCENDC_OPERATIONS:
+        assert operation.get_prepared().function is getattr(torch.ops.xllm_kernel, operation.contract.operation).default
 assert "tilelang" not in sys.modules
 weight = torch.arange(32 * 64, dtype=torch.int32).to(torch.int8).reshape(1, 32, 64)
 packed = torch_npu.npu_format_cast(weight.npu(), 29)

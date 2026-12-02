@@ -23,7 +23,6 @@ from xllm_kernel._tilelang_config import DEFAULT_ASCEND_PASS_CONFIGS
 ROPE_WIDTH = 64
 MAX_TOKENS = 4096
 MAX_HEADS = 128
-MAX_CACHE_ROWS = 1 << 21
 PASS_CONFIGS = {**DEFAULT_ASCEND_PASS_CONFIGS, "tl.disable_safe_memory_legalize": True}
 
 
@@ -79,47 +78,3 @@ def build_v41_partial_rope_kernel(head_dim: int, tile_heads: int, vec_cores: int
                     T.copy(elements, value[first : first + tile_heads, head_dim - width :])
 
     return v41_partial_rope
-
-
-def build_v41_swa_rope_cache_kernel(head_dim: int, vec_cores: int) -> Any:
-    width = ROPE_WIDTH
-
-    @T.prim_func
-    def v41_swa_rope_cache(
-        value: T.Tensor((MAX_TOKENS, head_dim), "bfloat16"),
-        cos: T.Tensor((MAX_TOKENS, width), "float32"),
-        signed_sin: T.Tensor((MAX_TOKENS, width), "float32"),
-        swap_offsets: T.Tensor((8, width), "uint32"),
-        slots: T.Tensor((MAX_TOKENS,), "int32"),
-        cache: T.Tensor((MAX_CACHE_ROWS, head_dim), "bfloat16"),
-        tokens: T.int32,
-        cache_rows: T.int32,
-    ):
-        with T.Kernel(vec_cores // 2, is_npu=True) as (cid, vid), T.Scope("V"):
-            kv = T.alloc_ub((1, head_dim), "bfloat16")
-            tail = T.alloc_ub((1, width), "bfloat16")
-            rotated = T.alloc_ub((1, width), "float32")
-            swapped = T.alloc_ub((1, width), "float32")
-            coefficients = T.alloc_ub((1, width), "float32")
-            offsets = T.alloc_ub((1, width), "uint32")
-            T.copy(swap_offsets[0:1, :], offsets)
-            for iteration in T.serial(T.ceildiv(tokens, vec_cores)):
-                row = cid * 2 + vid + iteration * vec_cores
-                if row < tokens:
-                    T.copy(value[row, :], kv[0, :])
-                    T.copy(kv[0, head_dim - width :], tail[0, :])
-                    T.tile.cast(rotated, tail, "CAST_NONE", width)
-                    T.tile.gather(swapped, rotated, offsets, 0)
-                    T.copy(cos[row, :], coefficients[0, :])
-                    T.tile.mul(rotated, rotated, coefficients)
-                    T.copy(signed_sin[row, :], coefficients[0, :])
-                    T.tile.mul(swapped, swapped, coefficients)
-                    T.tile.add(rotated, rotated, swapped)
-                    T.tile.cast(tail, rotated, "CAST_RINT", width)
-                    T.copy(tail[0, :], value[row, head_dim - width :])
-                    slot = slots[row]
-                    if slot >= 0 and slot < cache_rows:
-                        T.copy(tail[0, :], kv[0, head_dim - width :])
-                        T.copy(kv[0, :], cache[slot, :])
-
-    return v41_swa_rope_cache

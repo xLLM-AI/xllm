@@ -1,9 +1,9 @@
 # Copyright 2026 The xLLM Authors. Licensed under Apache-2.0.
-"""Exercise the package-owned LayerNormFwd and RmsNormDynamicQuant kernels."""
+"""Exercise the package-owned normalization kernels."""
 
 import pytest
 import torch
-from xllm_kernel.ops.normalization import rms_norm_dynamic_quant, rms_norm_gated
+from xllm_kernel.ops.normalization import has_rms_norm_cast, rms_norm_cast, rms_norm_dynamic_quant, rms_norm_gated
 
 _EPS = 1e-6
 
@@ -76,3 +76,15 @@ def test_normalization_aclgraph_replays_fresh_inputs() -> None:
         eager_quantized, eager_scale = rms_norm_dynamic_quant(value, weight, _EPS)
         for actual, expected in ((gated, eager_gated), (quantized, eager_quantized), (scale, eager_scale)):
             torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+def test_router_rms_norm_cast_preserves_rounded_bf16_values() -> None:
+    if not has_rms_norm_cast():
+        pytest.skip("RMSNormCast requires an A2/A3 build")
+    generator = torch.Generator().manual_seed(613)
+    value = torch.randn(7, 5120, generator=generator).bfloat16()
+    weight = torch.randn(5120, generator=generator).bfloat16()
+    normalized, router_input = rms_norm_cast(value.npu(), weight.npu(), _EPS)
+    expected = value.float() * torch.rsqrt(value.float().square().mean(-1, keepdim=True) + _EPS)
+    torch.testing.assert_close(normalized.cpu(), (expected * weight.float()).bfloat16(), rtol=0.02, atol=0.02)
+    torch.testing.assert_close(router_input, normalized.float(), rtol=0, atol=0)

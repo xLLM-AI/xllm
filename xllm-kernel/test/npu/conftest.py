@@ -18,6 +18,7 @@ from xllm_kernel.ops.engram import OPERATIONS as ENGRAM_OPERATIONS
 from xllm_kernel.ops.gemm import has_grouped_matmul_out
 from xllm_kernel.ops.hyper_connection import has_hc_pre_delayed
 from xllm_kernel.ops.moe import FUSED_MOE_GMM1_OPERATIONS, has_fused_moe_gmm1
+from xllm_kernel.ops.normalization import has_rms_norm_cast
 
 
 @pytest.fixture
@@ -38,6 +39,7 @@ def _prepare_kernels() -> None:
             "fused_add_gemma_rms_norm",
             "gemma_rms_norm",
             "rms_norm_gated",
+            *(("rms_norm_cast",) if has_rms_norm_cast() else ()),
             "inplace_partial_rotary_mul",
             "apply_rotary_embedding",
             "apply_qk_rotary",

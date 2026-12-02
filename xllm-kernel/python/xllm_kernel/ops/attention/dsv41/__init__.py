@@ -106,7 +106,27 @@ TRITON_OPERATIONS = tuple(
     )
 )
 (_PRIVATE_SWA_METADATA, _PACK_PRIVATE_SWA, _SPLIT_PACKED_PROJECTION, _PACK_PREFILL_SWA) = TRITON_OPERATIONS
-OPERATIONS = TILELANG_OPERATIONS + TRITON_OPERATIONS
+ASCENDC_OPERATIONS = tuple(
+    Operation(
+        OpContract(name, 1, (), False, name),
+        (
+            BackendModule(
+                module="xllm_kernel.ops.attention.dsv41.ascendc",
+                platform=PlatformEnum.NPU,
+                requires=("torch_npu",),
+                implementations=(f"npu.ascendc.{name}",),
+            ),
+        ),
+    )
+    for name in (
+        "quant_lightning_indexer_v2_metadata",
+        "quant_lightning_indexer_v2",
+        "sparse_flash_mla_metadata",
+        "sparse_flash_mla",
+    )
+)
+(_INDEXER_METADATA, _INDEXER, _SPARSE_FLASH_MLA_METADATA, _SPARSE_FLASH_MLA) = ASCENDC_OPERATIONS
+OPERATIONS = TILELANG_OPERATIONS + TRITON_OPERATIONS + ASCENDC_OPERATIONS
 
 
 def private_swa_metadata(

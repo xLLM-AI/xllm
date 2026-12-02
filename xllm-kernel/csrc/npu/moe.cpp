@@ -41,6 +41,8 @@ AscendcApi select_api(const char* package_name, const char* cann_name) {
 
 const auto& moe_apis() {
   static const std::unordered_map<std::string_view, AscendcApi> apis = {
+      {"aclnnXllmKernelDispatchFFNCombine",
+       select_api("aclnnXllmKernelDispatchFFNCombine", nullptr)},
       {"aclnnXllmKernelMoeGatingTopKHash",
        select_api("aclnnXllmKernelMoeGatingTopKHash", nullptr)},
       {"aclnnXllmKernelMoeInitRoutingV3",
@@ -67,6 +69,45 @@ void GetApiFunc(const char* name,
   CHECK(available(api)) << name << " is unavailable";
   launch = api.launch;
   workspace = api.workspace;
+}
+
+bool has_dispatch_ffn_combine() {
+  return available(moe_apis().at("aclnnXllmKernelDispatchFFNCombine"));
+}
+torch::Tensor dispatch_ffn_combine(const torch::Tensor& x,
+                                   const torch::Tensor& weight1,
+                                   const torch::Tensor& weight2,
+                                   const torch::Tensor& expert_ids,
+                                   const torch::Tensor& scale1,
+                                   const torch::Tensor& scale2,
+                                   const torch::Tensor& probs,
+                                   const torch::Tensor& active_mask,
+                                   std::string group,
+                                   int64_t max_output_size,
+                                   double swiglu_limit) {
+  const torch::DeviceGuard guard(x.device());
+  auto output = torch::empty_like(x);
+  auto counts = torch::empty({weight1.size(0)}, expert_ids.options());
+  const torch::TensorList weights1(&weight1, 1);
+  const torch::TensorList weights2(&weight2, 1);
+  const torch::TensorList scales1(&scale1, 1);
+  const torch::TensorList scales2(&scale2, 1);
+  char* group_name = group.data();
+  EXEC_NPU_CMD_EXT(aclnnXllmKernelDispatchFFNCombine,
+                   x,
+                   weights1,
+                   weights2,
+                   expert_ids,
+                   scales1,
+                   scales2,
+                   probs,
+                   active_mask,
+                   group_name,
+                   max_output_size,
+                   swiglu_limit,
+                   output,
+                   counts);
+  return output;
 }
 
 bool prepare_ascendc_moe() {
@@ -316,6 +357,13 @@ std::tuple<Tensor, Tensor> dequant_swiglu_quant(
 }
 
 TORCH_LIBRARY_FRAGMENT(xllm_kernel, m) {
+  m.def("has_dispatch_ffn_combine() -> bool",
+        TORCH_FN(has_dispatch_ffn_combine));
+  m.def(
+      "dispatch_ffn_combine(Tensor x, Tensor weight1, Tensor weight2, Tensor "
+      "expert_ids, Tensor scale1, Tensor scale2, Tensor probs, Tensor "
+      "active_mask, str group, int max_output_size, float swiglu_limit) -> "
+      "Tensor");
   m.def("prepare_ascendc_moe() -> bool", TORCH_FN(prepare_ascendc_moe));
   m.def(
       "moe_gating_top_k_hash(Tensor x, int k, Tensor? bias, Tensor? input_ids, "
@@ -342,6 +390,7 @@ TORCH_LIBRARY_FRAGMENT(xllm_kernel, m) {
 }
 
 TORCH_LIBRARY_IMPL(xllm_kernel, PrivateUse1, m) {
+  m.impl("dispatch_ffn_combine", TORCH_FN(dispatch_ffn_combine));
   m.impl("moe_gating_top_k_hash", TORCH_FN(moe_gating_top_k_hash));
   m.impl("moe_init_routing_v3", TORCH_FN(moe_init_routing_v3));
   m.impl("moe_grouped_matmul_swiglu_quant",

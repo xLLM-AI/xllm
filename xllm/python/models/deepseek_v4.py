@@ -44,7 +44,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 import torch_npu
 from xllm_kernel.ops.gemm import grouped_matmul
-from xllm_kernel.ops.moe import moe_init_routing_v2, moe_token_unpermute
+from xllm_kernel.ops.moe import dispatch_ffn_combine, has_dispatch_ffn_combine, moe_init_routing_v2, moe_token_unpermute
+from xllm_kernel.ops.normalization import has_rms_norm_cast, rms_norm_cast
 
 from xllm.python.attention.backend import LayerCache
 from xllm.python.attention.csa_attention import (
@@ -1290,7 +1291,7 @@ class DeepseekV4MoE(nn.Module):
             and device.type in ("npu", "privateuseone")
             and dtype == torch.bfloat16
             and torch.npu.get_device_name(device).startswith("Ascend910_93")
-            and torch.ops.xllm_ops.supports_rms_norm_cast()
+            and has_rms_norm_cast()
         )
         self.topk = cfg.n_activated_experts
         self.num_total_experts = cfg.n_routed_experts
@@ -1443,7 +1444,7 @@ class DeepseekV4MoE(nn.Module):
         self.shared_experts.down_proj.process_weights_after_loading()
 
     def _prepare_fused_mc2(self) -> None:
-        if not torch.ops.xllm_ops.has_dispatch_ffn_combine():
+        if not has_dispatch_ffn_combine():
             raise RuntimeError("Fused MC2 requires the DispatchFFNCombine NPU operator")
         self.mc2_dispatch_row_limit = _dispatch_ffn_combine_row_limit(self.cfg.hidden_size, self.topk)
         # GroupedMatmul and DispatchFFNCombine consume the same logical weight
@@ -1483,7 +1484,7 @@ class DeepseekV4MoE(nn.Module):
             layout, active_mask = ctx.layer_shared_cache[key]
         local = layout.shard(hidden)
         if input_norm is not None and self._use_router_norm_cast:
-            local, router_input = torch.ops.xllm_ops.rms_norm_cast(local, input_norm.weight, input_norm.eps)
+            local, router_input = rms_norm_cast(local, input_norm.weight, input_norm.eps)
         else:
             local = input_norm(local) if input_norm is not None else local
             router_input = local
@@ -1539,7 +1540,7 @@ class DeepseekV4MoE(nn.Module):
         scales: tuple[torch.Tensor, torch.Tensor],
         input_rows: int,
     ) -> torch.Tensor:
-        return torch.ops.xllm_ops.dispatch_ffn_combine(
+        return dispatch_ffn_combine(
             dispatch_input,
             self.experts_w13,
             self.experts_w2,
