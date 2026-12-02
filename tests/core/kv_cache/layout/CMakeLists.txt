@@ -110,6 +110,7 @@ cc_test(
     kv_cache_estimation_test.cpp
   DEPS
     :kv_cache_estimation
+    :runtime_options_creator
     GTest::gtest_main
 )
 target_link_libraries(kv_cache_estimation_test

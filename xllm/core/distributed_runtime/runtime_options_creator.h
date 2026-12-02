@@ -25,7 +25,6 @@ limitations under the License.
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/parallel_config.h"
-#include "core/framework/config/scheduler_config.h"
 #include "core/runtime/options.h"
 
 namespace xllm {
@@ -61,8 +60,7 @@ inline runtime::Options create_runtime_options(
       .enable_schedule_overlap(options.enable_schedule_overlap())
       .enable_chunked_prefill(options.enable_chunked_prefill())
       .enable_json_object_output(options.enable_json_object_output())
-      .enable_dp_fair_token_budget(
-          SchedulerConfig::get_instance().enable_dp_fair_token_budget())
+      .enable_dp_fair_token_budget(options.enable_dp_fair_token_budget())
       .enable_offline_inference(options.enable_offline_inference())
       .disable_log_stats(options.disable_log_stats())
       .spawn_worker_path(options.spawn_worker_path())

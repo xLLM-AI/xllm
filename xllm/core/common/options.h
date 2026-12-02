@@ -137,6 +137,8 @@ class Options {
 
   PROPERTY(bool, enable_chunked_prefill) = true;
 
+  PROPERTY(bool, enable_dp_fair_token_budget) = true;
+
   // Flash Communication 1 (FC1) sequence-parallel optimization.
   PROPERTY(bool, enable_flashcomm1) = false;
 
