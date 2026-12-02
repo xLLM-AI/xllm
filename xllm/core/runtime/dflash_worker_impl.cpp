@@ -275,8 +275,8 @@ std::optional<ForwardOutput> DFlashWorkerImpl<TargetInput>::step_prefill(
       CHECK_LE(num_reqs, swa_blocks.size(/*dim=*/0));
       CHECK_GE(lengths.q_seq_lens.size(), static_cast<size_t>(num_reqs));
       CHECK_GE(lengths.kv_seq_lens.size(), static_cast<size_t>(num_reqs));
-      const auto host_blocks = to_cpu_contiguous(swa_blocks);
-      const auto* block_ids = host_blocks.data_ptr<int32_t>();
+      const torch::Tensor host_blocks = to_cpu_contiguous(swa_blocks);
+      const int32_t* block_ids = host_blocks.data_ptr<int32_t>();
       const int64_t table_stride = host_blocks.size(/*dim=*/1);
       const int32_t block_size = options_.block_size();
       std::vector<int32_t> grouped_swa_slots;
