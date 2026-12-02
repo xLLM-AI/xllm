@@ -25,6 +25,7 @@ limitations under the License.
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/scheduler_config.h"
+#include "core/framework/config/service_config.h"
 
 namespace xllm {
 namespace {
@@ -39,6 +40,7 @@ class RuntimeOptionsCreatorTest : public ::testing::TestWithParam<std::string> {
     ModelConfig::get_instance() = model_config_;
     ParallelConfig::get_instance() = parallel_config_;
     SchedulerConfig::get_instance() = scheduler_config_;
+    ServiceConfig::get_instance() = service_config_;
   }
 
   Options options_;
@@ -49,6 +51,7 @@ class RuntimeOptionsCreatorTest : public ::testing::TestWithParam<std::string> {
   const ModelConfig model_config_ = ModelConfig::get_instance();
   const ParallelConfig parallel_config_ = ParallelConfig::get_instance();
   const SchedulerConfig scheduler_config_ = SchedulerConfig::get_instance();
+  const ServiceConfig service_config_ = ServiceConfig::get_instance();
 };
 
 TEST_P(RuntimeOptionsCreatorTest,
@@ -100,9 +103,11 @@ TEST_P(RuntimeOptionsCreatorTest, UsesResolvedConfigAtConstruction) {
       .enable_graph_mm_encoder(true)
       .mm_encoder_graph_capture_shapes(12);
   SchedulerConfig::get_instance().enable_dp_fair_token_budget(false);
+  ServiceConfig::get_instance().enable_json_object_output(false);
 
   const runtime::Options actual = create_runtime_options(options_, {});
   ModelConfig::get_instance().model_impl("");
+  ServiceConfig::get_instance().enable_json_object_output(true);
 
   EXPECT_EQ(actual.model_impl(), "python");
   EXPECT_EQ(actual.indexer_cache_dtype(), "int8");
@@ -114,6 +119,7 @@ TEST_P(RuntimeOptionsCreatorTest, UsesResolvedConfigAtConstruction) {
   EXPECT_TRUE(actual.enable_graph_mm_encoder());
   EXPECT_EQ(actual.mm_encoder_graph_capture_shapes(), 12);
   EXPECT_FALSE(actual.enable_dp_fair_token_budget());
+  EXPECT_FALSE(actual.enable_json_object_output());
 }
 
 TEST_P(RuntimeOptionsCreatorTest, OwnsDevicesAndConvertsShmMegabytesToBytes) {

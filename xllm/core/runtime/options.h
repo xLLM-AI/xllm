@@ -154,6 +154,8 @@ struct Options {
   // enable chunked prefill.
   PROPERTY(bool, enable_chunked_prefill) = true;
 
+  PROPERTY(bool, enable_json_object_output) = true;
+
   // Flash Communication 1 (FC1) sequence-parallel optimization.
   PROPERTY(bool, enable_flashcomm1) = false;
 

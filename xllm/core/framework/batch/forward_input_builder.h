@@ -154,11 +154,9 @@ class ForwardInputBuilder final {
   BuilderState state_;
 
   // Configuration
-  bool enable_json_object_output_ = true;
   bool use_mrope_ = false;
   uint32_t num_sequences_ = 0;
   bool need_unique_tokens_ = true;
-  bool build_eplb_decode_token_mask_ = false;
   bool is_graph_warmup_ = false;
   ForwardInputOptions options_;
 

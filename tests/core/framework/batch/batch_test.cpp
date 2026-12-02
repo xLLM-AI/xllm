@@ -1461,7 +1461,7 @@ TEST(BatchTest, SampleRequestInjectsAllMatchedSlots) {
 }
 
 TEST(BatchTest, JsonObjectSampleSequenceIdsFollowSamplingRows) {
-  ScopedJsonObjectOutput enabled(/*enabled=*/true);
+  ScopedJsonObjectOutput disabled_globally(/*enabled=*/false);
   BlockManager::Options options;
   options.num_blocks(8).block_size(4);
   BlockManagerImpl manager(options);
@@ -1535,7 +1535,7 @@ TEST(BatchTest, JsonObjectSampleSequenceIdsFollowSamplingRows) {
 }
 
 TEST(BatchTest, ReorderedMtpAcceptedRowsCommitToOwningSequences) {
-  ScopedJsonObjectOutput enabled(/*enabled=*/true);
+  ScopedJsonObjectOutput disabled_globally(/*enabled=*/false);
   BlockManager::Options options;
   options.num_blocks(8).block_size(16);
   BlockManagerImpl manager(options);
@@ -1683,7 +1683,7 @@ TEST(BatchTest, ReorderedMtpAcceptedRowsCommitToOwningSequences) {
 }
 
 TEST(BatchTest, JsonObjectMetadataIsSkippedWhenDisabled) {
-  ScopedJsonObjectOutput disabled(/*enabled=*/false);
+  ScopedJsonObjectOutput enabled_globally(/*enabled=*/true);
   BlockManager::Options options;
   options.num_blocks(4).block_size(4);
   BlockManagerImpl manager(options);
@@ -1714,8 +1714,8 @@ TEST(BatchTest, JsonObjectMetadataIsSkippedWhenDisabled) {
   sequence.add_blocks(BlockType::KV, manager.allocate(1));
 
   Batch batch({&sequence});
-  LlmForwardInput forward_input =
-      batch.prepare_forward_input(ModelArgs(), nullptr);
+  LlmForwardInput forward_input = batch.prepare_forward_input(
+      ModelArgs(), nullptr, {.enable_json_object_output = false});
 
   EXPECT_TRUE(forward_input.json_object_states.empty());
   EXPECT_TRUE(forward_input.json_object_state_snapshots.empty());
@@ -2808,7 +2808,9 @@ TEST(BatchTest, ThreadedPrefillPreservesChunkSlicesAndFinalSamplingOffset) {
     batch.add(&first_sequence, kQueryTokens);
     batch.add(&second_sequence, kQueryTokens);
     LlmForwardInput forward_input = batch.prepare_forward_input(
-        ModelArgs(), thread_pool, {.build_execution_batch = true});
+        ModelArgs(),
+        thread_pool,
+        {.build_execution_batch = true, .build_eplb_decode_token_mask = true});
     EXPECT_TRUE(torch::equal(forward_input.token_ids,
                              make_cpu_tensor(expected_tokens)));
     EXPECT_TRUE(torch::equal(forward_input.positions,
@@ -2819,6 +2821,8 @@ TEST(BatchTest, ThreadedPrefillPreservesChunkSlicesAndFinalSamplingOffset) {
     EXPECT_EQ(input_params.meta.num_sequences, 2);
     EXPECT_EQ(input_params.meta.q_max_seq_len, 32768);
     EXPECT_EQ(input_params.meta.kv_max_seq_len, 32773);
+    EXPECT_TRUE(torch::equal(input_params.expert.eplb_decode_token_mask,
+                             torch::zeros({65536}, torch::kBool)));
     const auto& execution_batch = input_params.meta.execution_batch;
     EXPECT_EQ(execution_batch.num_reqs, 2);
     EXPECT_EQ(execution_batch.num_tokens, 65536);
