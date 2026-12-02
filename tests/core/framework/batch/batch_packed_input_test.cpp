@@ -1265,7 +1265,12 @@ TEST(BatchPackedInputTest, VlmDraftConversionExcludesTargetOnlyState) {
   target.input_params.embedding.linear_state_read_indices =
       torch::tensor({17}, torch::kInt32);
   target.input_params.linear_state_validity_mask = {0};
-  auto draft = make_llm_draft_input(target);
+  auto draft = make_draft_input(target);
+  EXPECT_FALSE(draft.input_params.multimodal.mm_data.valid());
+  EXPECT_TRUE(draft.input_params.multimodal.deep_stacks.empty());
+  EXPECT_TRUE(draft.input_params.embedding.linear_state_slot_rows.empty());
+  EXPECT_TRUE(draft.input_params.embedding.full_block_slot_rows.empty());
+  EXPECT_TRUE(draft.input_params.embedding.full_block_lease_epochs.empty());
   EXPECT_TRUE(torch::equal(draft.token_ids, target.token_ids));
   EXPECT_TRUE(torch::equal(draft.positions, target.positions));
   EXPECT_TRUE(draft.input_params.embedding.linear_state_ids.empty());
@@ -1292,8 +1297,8 @@ TEST(BatchPackedInputTest, SharedVlmDraftRetainsFinalFullPageMetadata) {
   attention.device.shared_full_block_table = table;
   attention.device.shared_full_slot_mapping = slots;
   attention.host.shared_full_read_padding_page = 17;
-  const LlmForwardInput shared =
-      make_llm_draft_input(target, /*shared_full_cache=*/true);
+  const VlmForwardInput shared =
+      make_draft_input(target, /*shared_full_cache=*/true);
   EXPECT_TRUE(torch::equal(
       shared.input_params.attention.host.shared_full_block_table, table));
   EXPECT_TRUE(torch::equal(
@@ -1304,7 +1309,7 @@ TEST(BatchPackedInputTest, SharedVlmDraftRetainsFinalFullPageMetadata) {
       shared.input_params.attention.device.shared_full_slot_mapping, slots));
   EXPECT_EQ(shared.input_params.attention.host.shared_full_read_padding_page,
             17);
-  const LlmForwardInput independent = make_llm_draft_input(target);
+  const VlmForwardInput independent = make_draft_input(target);
   EXPECT_FALSE(independent.input_params.attention.host.shared_full_block_table
                    .defined());
   EXPECT_FALSE(independent.input_params.attention.device

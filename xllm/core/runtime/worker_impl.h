@@ -112,6 +112,15 @@ class WorkerImpl {
   void allocate_kv_cache(const KVCacheShape& shape,
                          const KVCacheCreateOptions& layout,
                          std::shared_ptr<KVTransfer> transfer = nullptr);
+  bool write_context_kv(const torch::Tensor& target_hidden,
+                        const torch::Tensor& positions,
+                        const torch::Tensor& slots,
+                        const ModelParamsView& params);
+#if defined(USE_NPU)
+  bool prepare_static_mtp_graph_tasks(const SpecVerifyGraphTaskSignal& signal,
+                                      const Stream& signal_stream);
+#endif
+
   CausalLM* get_causal_lm() const { return model_.get(); }
   std::vector<KVCache>& kv_caches() { return kv_caches_; }
 
@@ -291,6 +300,13 @@ class WorkerImpl {
   mutable ModelContext context_;
 
  protected:
+  torch::Tensor compute_logits(const torch::Tensor& hidden_states,
+                               const SamplingParameters& sampling_params,
+                               const ParallelInput& parallel,
+                               bool return_selected_hidden,
+                               torch::Tensor& indices,
+                               torch::Tensor& selected_hidden);
+
   void initialize_eplb(const ModelContext& context);
   void prepare_expert_input(ExpertInput& input) const;
 

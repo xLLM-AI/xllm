@@ -53,7 +53,6 @@ limitations under the License.
 #include "framework/model/model_args.h"
 #include "framework/parallel_state/parallel_state.h"
 #include "platform/platform.h"
-#include "runtime/llm_worker_impl.h"
 #include "runtime/vlm_forward_params.h"
 #include "runtime/worker.h"
 #include "util/env_var.h"
@@ -216,9 +215,7 @@ bool VLMEngine::init(
 
   auto kv_cache_cap = estimate_kv_cache_capacity();
 
-  if (!allocate_kv_cache(kv_cache_cap,
-                         /*shared_vmm_layout=*/nullptr,
-                         std::move(transfer_coordinator))) {
+  if (!allocate_kv_cache(kv_cache_cap, std::move(transfer_coordinator))) {
     LOG(ERROR) << "Failed to allocate kv cache";
     return false;
   }
@@ -238,32 +235,41 @@ bool VLMEngine::init_model(MasterStatus master_status,
           : ModelArgsAdapter{});
   LOG(INFO) << "Initializing model from: " << model_path;
 
-  tokenizer_ = model_loader->tokenizer();
-  CHECK(tokenizer_ != nullptr);
-
   args_ = model_loader->model_args();
-  tokenizer_args_ = model_loader->tokenizer_args();
+  if (!options_.is_draft_engine() &&
+      SpeculativeConfig::is_block_diffusion_algorithm(
+          options_.speculative_algorithm())) {
+    args_.layers_to_capture(
+        read_capture_layer_ids(options_.draft_model_path().value()));
+  }
+  if (!options_.is_draft_engine()) {
+    tokenizer_ = model_loader->tokenizer();
+    CHECK(tokenizer_ != nullptr);
+    tokenizer_args_ = model_loader->tokenizer_args();
+  }
 
   dtype_ = util::parse_dtype(args_.dtype(), options_.devices()[0]);
   LOG(INFO) << "Block info, block_size: " << options_.block_size()
             << ", n_layers: " << args_.n_layers() << ", dtype: " << dtype_;
 
-  const int64_t tokenizer_vocab_size =
-      static_cast<int64_t>(tokenizer_->vocab_size());
-  int64_t model_vocab_size = args_.vocab_size();
-  if (tokenizer_vocab_size != model_vocab_size) {
-    // use tokenizer vocab size if model vocab size is not set
-    if (model_vocab_size <= 0) {
-      LOG(WARNING) << "Model vocab size is not set, using tokenizer vocab "
-                      "size: "
-                   << tokenizer_vocab_size;
-      args_.vocab_size(tokenizer_vocab_size);
-    } else if (tokenizer_vocab_size > model_vocab_size) {
-      LOG(WARNING) << "Unsafe vocab mismatch: tokenizer: "
-                   << tokenizer_vocab_size << ", model: " << model_vocab_size;
-    } else {
-      LOG(INFO) << "Tokenizer/model vocab differ: tokenizer="
-                << tokenizer_vocab_size << ", model=" << model_vocab_size;
+  if (tokenizer_ != nullptr) {
+    const int64_t tokenizer_vocab_size =
+        static_cast<int64_t>(tokenizer_->vocab_size());
+    int64_t model_vocab_size = args_.vocab_size();
+    if (tokenizer_vocab_size != model_vocab_size) {
+      // use tokenizer vocab size if model vocab size is not set
+      if (model_vocab_size <= 0) {
+        LOG(WARNING) << "Model vocab size is not set, using tokenizer vocab "
+                        "size: "
+                     << tokenizer_vocab_size;
+        args_.vocab_size(tokenizer_vocab_size);
+      } else if (tokenizer_vocab_size > model_vocab_size) {
+        LOG(WARNING) << "Unsafe vocab mismatch: tokenizer: "
+                     << tokenizer_vocab_size << ", model: " << model_vocab_size;
+      } else {
+        LOG(INFO) << "Tokenizer/model vocab differ: tokenizer="
+                  << tokenizer_vocab_size << ", model=" << model_vocab_size;
+      }
     }
   }
 
@@ -322,8 +328,8 @@ KVCacheCapacity VLMEngine::estimate_kv_cache_capacity(
 
 bool VLMEngine::allocate_kv_cache(
     const KVCacheCapacity& kv_cache_cap,
-    const VmmKVLayout* shared_vmm_layout,
-    std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator) {
+    std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator,
+    const VmmKVLayout* shared_vmm_layout) {
   const bool enable_state_cache = has_linear_attention_layers(args_) ||
                                   kv_cache_cap.kpool_tail_slot_size() > 0;
 

@@ -33,10 +33,6 @@ namespace xllm {
 
 ParallelArgs configure_draft_parallel_args(ParallelArgs parallel_args);
 
-class LLMWorkerImpl;
-class LlmForwardInput;
-class VlmForwardInput;
-
 // Base for draft-model speculative workers (MTP, DFlash/DSpark); Suffix has no
 // draft model and derives from SpeculativeWorkerImpl directly.
 template <typename TargetInput>
@@ -120,8 +116,8 @@ class DraftModelSpecWorkerImpl : public SpeculativeWorkerImpl<TargetInput> {
           WorkerImpl::ForwardCompletion::CALLER_RETAINS_INPUT);
 
   std::optional<ForwardOutput> run_draft_forward(
-      const LlmForwardInput& input,
-      LlmForwardInput& draft_forward_input,
+      const TargetInput& input,
+      TargetInput& draft_forward_input,
       Stream* prepare_stream = nullptr);
 
   ForwardOutput run_target_forward(const TargetInput& validate_input,
@@ -132,22 +128,18 @@ class DraftModelSpecWorkerImpl : public SpeculativeWorkerImpl<TargetInput> {
       const typename SpeculativeWorkerImpl<TargetInput>::TargetModelParams&
           params) const;
 
-  std::optional<ForwardOutput> finalize_step_output(
-      ForwardOutput output,
-      std::optional<SampleOutput> verify_output = std::nullopt,
-      const std::vector<JsonObjectGrammarState>& json_object_states = {}) const;
-
   void broadcast_spec_tokens(torch::Tensor& tokens) const;
   void maybe_broadcast_spec_tokens(torch::Tensor& tokens,
                                    SamplingMode sampling_mode) const;
 
-  std::unique_ptr<LLMWorkerImpl> draft_impl_;
+  std::unique_ptr<WorkerImpl> draft_impl_;
 
   KVCacheCreateOptions build_draft_kv_cache_layout(
       const KVCacheShape& shape) const;
 #if defined(USE_NPU)
-  void prepare_draft_padding(LlmModelParams& params,
-                             bool acquire_graph_capture_lock = false);
+  void prepare_draft_padding(
+      typename SpeculativeWorkerImpl<TargetInput>::TargetModelParams& params,
+      bool acquire_graph_capture_lock = false);
   DpEpPaddingCache dp_ep_padding_cache_{2};
 #endif
   std::unique_ptr<EmbeddingCache> embedding_cache_;

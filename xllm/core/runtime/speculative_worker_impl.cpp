@@ -85,6 +85,7 @@ void scale_decode_parallel_token_counts(Params& params, int32_t query_width) {
 }
 
 template void prepare_dummy_input(LlmForwardInput&, const WorkerImpl&);
+template void prepare_dummy_input(VlmForwardInput&, const WorkerImpl&);
 template void scale_decode_parallel_token_counts(LlmModelParams&, int32_t);
 template void scale_decode_parallel_token_counts(VlmModelParams&, int32_t);
 
@@ -275,6 +276,23 @@ ForwardOutput finalize_verify_output(
   }
   target_output.sample_output = std::move(val_output);
   return target_output;
+}
+
+template <typename TargetInput>
+std::optional<ForwardOutput>
+SpeculativeWorkerImpl<TargetInput>::finalize_step_output(
+    ForwardOutput output,
+    std::optional<SampleOutput> verify_output,
+    const std::vector<JsonObjectGrammarState>& json_object_states) const {
+  if (!this->enable_schedule_overlap() && !this->is_driver() &&
+      !this->options_.eplb_worker_config().enabled) {
+    return make_transfer_failure_output(std::move(output.failed_request_ids));
+  }
+  if (verify_output) {
+    return finalize_verify_output(
+        std::move(output), std::move(*verify_output), json_object_states);
+  }
+  return output;
 }
 
 template <typename TargetInput>

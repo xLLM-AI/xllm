@@ -30,6 +30,8 @@ namespace xllm {
 template <typename TargetEngine>
 class SpeculativeEngineBase : public Engine {
  public:
+  using ModelInitCallback = typename TargetEngine::ModelInitCallback;
+
   // create an engine with the given devices
   explicit SpeculativeEngineBase(const runtime::Options& options);
 
@@ -38,7 +40,7 @@ class SpeculativeEngineBase : public Engine {
   bool init(MasterStatus master_status) override;
 
   bool init(MasterStatus master_status,
-            const LLMEngine::ModelInitCallback& prepare_model,
+            const ModelInitCallback& prepare_model,
             std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator =
                 nullptr);
 
@@ -74,7 +76,7 @@ class SpeculativeEngineBase : public Engine {
 
  private:
   bool init_model(MasterStatus master_status,
-                  const LLMEngine::ModelInitCallback& prepare_model);
+                  const ModelInitCallback& prepare_model);
 
   bool allocate_kv_cache(
       std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator);
@@ -92,7 +94,7 @@ class SpeculativeEngineBase : public Engine {
   std::unique_ptr<TargetEngine> engine_;
 
   // draft engine
-  std::unique_ptr<LLMEngine> draft_engine_;
+  std::unique_ptr<TargetEngine> draft_engine_;
 
   ModelArgs model_args_;
 

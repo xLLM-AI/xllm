@@ -19,17 +19,31 @@ limitations under the License.
 
 namespace xllm {
 
-class DFlash2WorkerImpl final : public DFlashWorkerImpl {
+template <typename TargetInput>
+class DFlash2WorkerImpl final : public DFlashWorkerImpl<TargetInput> {
  public:
-  using DFlashWorkerImpl::DFlashWorkerImpl;
+  using DFlashWorkerImpl<TargetInput>::DFlashWorkerImpl;
 
   bool init_model(const std::string& model_weights_path,
                   int32_t random_seed,
                   MasterStatus master_status) override;
 
  protected:
+  using DFlashWorkerImpl<TargetInput>::draft_impl_;
+  using DFlashWorkerImpl<TargetInput>::draft_vocab_;
+  using DFlashWorkerImpl<TargetInput>::impl_;
+  using DFlashWorkerImpl<TargetInput>::options_;
+  using DFlashWorkerImpl<TargetInput>::prepare_stream_;
+  using DFlashWorkerImpl<TargetInput>::target_is_hybrid_recurrent_;
+  using DFlashWorkerImpl<TargetInput>::anchor_token_ids;
+  using DFlashWorkerImpl<TargetInput>::finalize_verify;
+  using DFlashWorkerImpl<TargetInput>::prepare_query_inputs;
+  using DFlashWorkerImpl<TargetInput>::prepare_validate_inputs;
+  using DFlashWorkerImpl<TargetInput>::run_draft_forward;
+  using DFlashWorkerImpl<TargetInput>::run_target_forward;
+
   std::optional<ForwardOutput> run_draft_and_verify(
-      const LlmForwardInput& input) override;
+      const TargetInput& input) override;
 };
 
 }  // namespace xllm

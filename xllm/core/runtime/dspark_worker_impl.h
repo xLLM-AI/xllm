@@ -21,20 +21,33 @@ limitations under the License.
 
 namespace xllm {
 
-class DSparkWorkerImpl final : public DFlashWorkerImpl {
+template <typename TargetInput>
+class DSparkWorkerImpl final : public DFlashWorkerImpl<TargetInput> {
  public:
   DSparkWorkerImpl(const ParallelArgs& parallel_args,
                    const torch::Device& device,
                    const runtime::Options& options);
 
  protected:
-  bool prepare_draft_padding_tokens(LlmForwardInput& query_input) override;
+  bool prepare_draft_padding_tokens(TargetInput& query_input) override;
   torch::Tensor build_draft_logits_indices(int32_t num_requests) const override;
 
+  using DFlashWorkerImpl<TargetInput>::draft_impl_;
+  using DFlashWorkerImpl<TargetInput>::draft_vocab_;
+  using DFlashWorkerImpl<TargetInput>::options_;
+  using DFlashWorkerImpl<TargetInput>::prepare_stream_;
+  using DFlashWorkerImpl<TargetInput>::anchor_token_ids;
+  using DFlashWorkerImpl<TargetInput>::maybe_broadcast_spec_tokens;
+  using DFlashWorkerImpl<TargetInput>::prepare_query_inputs;
+  using DFlashWorkerImpl<TargetInput>::prepare_validate_inputs;
+  using DFlashWorkerImpl<TargetInput>::run_draft_forward;
+  using DFlashWorkerImpl<TargetInput>::context_;
+  using DFlashWorkerImpl<TargetInput>::device_;
+
   std::pair<torch::Tensor, torch::Tensor> run_decode_draft(
-      const LlmForwardInput& input,
-      LlmForwardInput& validate_input,
-      LlmForwardInput& draft_forward_input) override;
+      const TargetInput& input,
+      TargetInput& validate_input,
+      TargetInput& draft_forward_input) override;
 };
 
 }  // namespace xllm

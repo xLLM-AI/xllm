@@ -21,8 +21,6 @@ limitations under the License.
 
 namespace xllm {
 
-class LlmForwardInput;
-
 namespace mtp_async {
 
 // Refresh the verifier-conditioned draft prefix and select its last accepted
@@ -31,7 +29,8 @@ namespace mtp_async {
 // KV lengths name the first verifier row, not the next target decode anchor.
 // Negative token suffixes are padding; their writes stay beyond the live
 // prefix and cannot contribute to the selected row's causal attention.
-void prepare_draft_prefix_from_target(LlmForwardInput& draft_input,
+template <typename Input>
+void prepare_draft_prefix_from_target(Input& draft_input,
                                       const torch::Tensor& accepted_tokens,
                                       const torch::Tensor& target_hidden,
                                       const torch::Tensor& base_positions,
@@ -43,9 +42,9 @@ void prepare_draft_prefix_from_target(LlmForwardInput& draft_input,
 // falls back to equivalent Torch tensor operations. Shared storage uses the
 // source's final page table to refresh physical token slots in the same update;
 // the template's speculative positions never remain authoritative for writes.
-template <typename Source>
+template <typename Input, typename Source>
 void prepare_next_draft_from_accepted_state(
-    LlmForwardInput& draft_input,
+    Input& draft_input,
     const Source& block_table_source,
     const torch::Tensor& accepted_tokens,
     const torch::Tensor& accepted_embeddings,

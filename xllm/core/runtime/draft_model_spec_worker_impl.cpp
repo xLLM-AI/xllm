@@ -48,6 +48,7 @@ limitations under the License.
 #include "core/util/tensor_helper.h"
 #include "models/model_registry.h"
 #include "runtime/llm_worker_impl.h"
+#include "runtime/vlm_worker_impl.h"
 #include "runtime/worker_memory_resources.h"
 #include "util/hash_util.h"
 #include "util/utils.h"
@@ -95,7 +96,7 @@ DraftModelSpecWorkerImpl<TargetInput>::build_draft_kv_cache_layout(
 #if defined(USE_NPU)
 template <typename TargetInput>
 void DraftModelSpecWorkerImpl<TargetInput>::prepare_draft_padding(
-    LlmModelParams& params,
+    typename SpeculativeWorkerImpl<TargetInput>::TargetModelParams& params,
     bool acquire_graph_capture_lock) {
   if (!draft_impl_->uses_npu_dp_ep_padding()) {
     return;
@@ -218,15 +219,19 @@ DraftModelSpecWorkerImpl<TargetInput>::DraftModelSpecWorkerImpl(
           }(),
           worker_type),
       draft_impl_([&] {
-        auto prepare_input = [this](LlmForwardInput& input) {
+        auto prepare_input = [this](TargetInput& input) {
           ::xllm::prepare_dummy_input(input, *draft_impl_);
 #if defined(USE_NPU)
           prepare_draft_padding(input.input_params);
 #endif
         };
+        using DraftWorker =
+            std::conditional_t<std::is_same_v<TargetInput, VlmForwardInput>,
+                               VLMWorkerImpl,
+                               LLMWorkerImpl>;
         return std::make_unique<
-            SpeculativeModelWorkerImpl<LLMWorkerImpl,
-                                       LlmForwardInput,
+            SpeculativeModelWorkerImpl<DraftWorker,
+                                       TargetInput,
                                        decltype(prepare_input)>>(
             std::move(prepare_input),
             draft_parallel_args,
@@ -600,8 +605,8 @@ DraftModelSpecWorkerImpl<TargetInput>::step_no_sync(
 template <typename TargetInput>
 std::optional<ForwardOutput>
 DraftModelSpecWorkerImpl<TargetInput>::run_draft_forward(
-    const LlmForwardInput& input,
-    LlmForwardInput& draft_forward_input,
+    const TargetInput& input,
+    TargetInput& draft_forward_input,
     Stream* prepare_stream) {
   return step_no_sync(*draft_impl_, input, draft_forward_input, prepare_stream);
 }
@@ -636,23 +641,6 @@ DraftModelSpecWorkerImpl<TargetInput>::read_accepted_prefix_lengths(
         embedding.embedding_ids, embedding.request_ids);
   }
   return std::vector<int32_t>(params.meta.num_sequences, /*value=*/1);
-}
-
-template <typename TargetInput>
-std::optional<ForwardOutput>
-DraftModelSpecWorkerImpl<TargetInput>::finalize_step_output(
-    ForwardOutput output,
-    std::optional<SampleOutput> verify_output,
-    const std::vector<JsonObjectGrammarState>& json_object_states) const {
-  if (!this->enable_schedule_overlap() && !this->is_driver() &&
-      !this->options_.eplb_worker_config().enabled) {
-    return make_transfer_failure_output(std::move(output.failed_request_ids));
-  }
-  if (verify_output) {
-    return finalize_verify_output(
-        std::move(output), std::move(*verify_output), json_object_states);
-  }
-  return output;
 }
 
 template <typename TargetInput>
@@ -756,12 +744,6 @@ void DraftModelSpecWorkerImpl<TargetInput>::update_decode_step_input(
 
 template std::optional<ForwardOutput> DraftModelSpecWorkerImpl<
     LlmForwardInput>::step_no_sync(WorkerImpl&,
-                                   const LlmForwardInput&,
-                                   LlmForwardInput&,
-                                   Stream*,
-                                   WorkerImpl::ForwardCompletion);
-template std::optional<ForwardOutput> DraftModelSpecWorkerImpl<
-    VlmForwardInput>::step_no_sync(WorkerImpl&,
                                    const LlmForwardInput&,
                                    LlmForwardInput&,
                                    Stream*,
