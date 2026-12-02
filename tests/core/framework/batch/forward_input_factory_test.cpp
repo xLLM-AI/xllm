@@ -27,6 +27,7 @@ limitations under the License.
 
 #include "core/framework/batch/batch_group.h"
 #include "core/framework/batch/shared_kv_mapping_tracker.h"
+#include "core/framework/config/eplb_config.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/parallel_config.h"
@@ -315,6 +316,90 @@ class ForwardInputFactoryTypedTest : public ::testing::Test {
 
 using InputFactories = ::testing::Types<LlmInputFactory, VlmInputFactory>;
 TYPED_TEST_SUITE(ForwardInputFactoryTypedTest, InputFactories);
+
+TYPED_TEST(ForwardInputFactoryTypedTest,
+           OptionalMetadataFollowsIndependentInstancePolicies) {
+  using Factory = TypeParam;
+  using Input = typename TestFixture::Input;
+  EPLBConfig& eplb_config = EPLBConfig::get_instance();
+  ServiceConfig& service_config = ServiceConfig::get_instance();
+  const bool previous_eplb = eplb_config.enable_eplb();
+  const bool previous_json = service_config.enable_json_object_output();
+  ScopeGuard restore_config([&] {
+    eplb_config.enable_eplb(previous_eplb);
+    service_config.enable_json_object_output(previous_json);
+  });
+  auto grammar = std::make_shared<const JsonObjectGrammar>(
+      std::vector<std::string>{"{", "}", ""}, std::unordered_set<int32_t>{2});
+
+  for (const bool enable_json : {false, true}) {
+    for (const bool enable_eplb : {false, true}) {
+      SCOPED_TRACE(enable_json);
+      SCOPED_TRACE(enable_eplb);
+      service_config.enable_json_object_output(!enable_json);
+      eplb_config.enable_eplb(!enable_eplb);
+      ForwardInputFactoryOptions options;
+      options.dp_size = 2;
+      options.input_options.enable_json_object_output = enable_json;
+      options.input_options.build_eplb_decode_token_mask = enable_eplb;
+      options.enable_dp_global_json_object_active = true;
+      Factory factory(options);
+      for (const bool global_enabled : {false, true}) {
+        SCOPED_TRACE(global_enabled);
+        service_config.enable_json_object_output(global_enabled);
+        eplb_config.enable_eplb(global_enabled);
+        BlockManager::Options block_options;
+        block_options.num_blocks(8).block_size(4).enable_prefix_cache(false);
+        BlockManagerImpl manager(block_options);
+        Sequence prefill =
+            make_sequence({10, 11}, "json", /*is_graph_warmup=*/false, grammar);
+        Sequence decode = make_sequence({20, 21}, "plain");
+        add_kv_block(&prefill, &manager);
+        add_kv_block(&decode, &manager);
+        decode.kv_state().set_kv_cache_tokens_num(2);
+        decode.append_token(Token(/*id=*/22));
+        BatchGroup batches(2);
+        batches[0].add(&prefill);
+        batches[0].add(&decode);
+        std::vector<Input> inputs;
+        factory.create_inputs(batches, ModelArgs(), inputs);
+        ASSERT_EQ(inputs.size(), 2u);
+        const Input& input = inputs[0];
+        ASSERT_TRUE(input.input_params.meta.batch_forward_type.is_mixed());
+        EXPECT_EQ(input.sample_sequence_ids,
+                  (std::vector<std::string>{prefill.sample_sequence_id(),
+                                            decode.sample_sequence_id()}));
+        EXPECT_EQ(input.sampling_params.filter_bitmask().defined(),
+                  enable_json);
+        EXPECT_EQ(input.json_object_states.size(), enable_json ? 2u : 0u);
+        EXPECT_EQ(input.json_object_state_snapshots.size(),
+                  enable_json ? 2u : 0u);
+        EXPECT_EQ(input.input_params.parallel.dp_global_json_object_active,
+                  (std::vector<int32_t>{enable_json ? 1 : 0, 0}));
+        const auto& mask = input.input_params.expert.eplb_decode_token_mask;
+        EXPECT_EQ(mask.defined(), enable_eplb);
+        if (enable_eplb) {
+          EXPECT_TRUE(torch::equal(
+              mask, torch::tensor({false, false, true}, torch::kBool)));
+        }
+        proto::PackedForwardInput packed;
+        ASSERT_TRUE(input.to_packed_proto(&packed));
+        Input lazy;
+        ASSERT_TRUE(lazy.from_packed_proto(packed));
+        const Input decoded =
+            lazy.to(torch::Device(torch::kCPU), torch::kFloat32);
+        EXPECT_EQ(decoded.json_object_state_snapshots.size(),
+                  input.json_object_state_snapshots.size());
+        const auto& decoded_mask =
+            decoded.input_params.expert.eplb_decode_token_mask;
+        EXPECT_EQ(decoded_mask.defined(), enable_eplb);
+        if (enable_eplb) {
+          EXPECT_TRUE(torch::equal(decoded_mask, mask));
+        }
+      }
+    }
+  }
+}
 
 TYPED_TEST(ForwardInputFactoryTypedTest,
            ExecutionBatchFollowsInstancePolicyDespiteGlobalModelChanges) {
@@ -674,7 +759,7 @@ TEST(ForwardInputFactoryTest, AggregatesDpMetadataAndMixedForwardTypes) {
 }
 
 TEST(ForwardInputFactoryTest, DpMetadataIsIndependentAcrossRanksAndCalls) {
-  ScopedJsonObjectOutput json_output(/*enabled=*/true);
+  ScopedJsonObjectOutput json_output(/*enabled=*/false);
   ScopedGraphMode graph_mode(/*enabled=*/false);
   BlockManager::Options manager_options;
   manager_options.num_blocks(8).block_size(4);

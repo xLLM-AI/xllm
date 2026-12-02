@@ -146,7 +146,11 @@ VLMEngine::VLMEngine(
               .input_options = {.kv_split_size = options_.kv_split_size(),
                                 .build_execution_batch =
                                     ModelConfig::is_python_model_impl(
-                                        options_.model_impl())},
+                                        options_.model_impl()),
+                                .enable_json_object_output =
+                                    options_.enable_json_object_output(),
+                                .build_eplb_decode_token_mask =
+                                    options_.eplb_worker_config().enabled},
               .enable_graph = options_.enable_graph(),
               .enable_dp_global_json_object_active =
                   dp_size_ > 1 && !options_.is_draft_engine() &&

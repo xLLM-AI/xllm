@@ -29,11 +29,8 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "core/common/global_flags.h"
 #include "core/common/metrics.h"
 #include "core/framework/batch/shared_kv_mapping_tracker.h"
-#include "core/framework/config/eplb_config.h"
-#include "core/framework/config/service_config.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/model/model_params_view.h"
 #include "core/framework/multimodal/mm_visitor.h"
@@ -115,8 +112,6 @@ ForwardInputBuilder::ForwardInputBuilder(
       input_embeddings_vec_(data.input_embeddings),
       mm_data_vec_(data.mm_data),
       args_(args),
-      enable_json_object_output_(
-          ServiceConfig::get_instance().enable_json_object_output()),
       num_sequences_(data.sequences.size()),
       options_(options),
       thread_pool_(thread_pool),
@@ -152,9 +147,7 @@ ForwardInputBuilder::ForwardInputBuilder(
   state_.paged_kv_indices.reserve(block_reserve);
   state_.paged_kv_indptr.reserve(data.sequences.size() + 1);
   state_.paged_kv_last_page_len.reserve(data.sequences.size());
-  const EPLBConfig& eplb_config = EPLBConfig::get_instance();
-  build_eplb_decode_token_mask_ = eplb_config.enable_eplb();
-  if (build_eplb_decode_token_mask_) {
+  if (options_.build_eplb_decode_token_mask) {
     state_.eplb_decode_token_mask.reserve(token_reserve);
   }
   state_.seq_lens.reserve(data.sequences.size());
@@ -425,7 +418,7 @@ void ForwardInputBuilder::process_sequences_multithreaded() {
     thread_state.request_ids.reserve(sequences_per_thread);
     thread_state.extra_token_ids.reserve(sequences_per_thread);
     thread_state.scheduled_mm_data_vec.reserve(sequences_per_thread);
-    if (build_eplb_decode_token_mask_) {
+    if (options_.build_eplb_decode_token_mask) {
       thread_state.eplb_decode_token_mask.reserve(thread_token_reserve);
     }
   }
@@ -524,7 +517,7 @@ void ForwardInputBuilder::process_sequences_multithreaded() {
     const int32_t token_offset = static_cast<int32_t>(
         state_.flatten_tokens_vec.size() - state.flatten_tokens_vec.size());
     state_.sampling.merge(std::move(state.sampling), token_offset);
-    if (enable_json_object_output_) {
+    if (options_.enable_json_object_output) {
       state_.json_object_states.insert(state_.json_object_states.end(),
                                        state.json_object_states.begin(),
                                        state.json_object_states.end());
@@ -696,7 +689,7 @@ void ForwardInputBuilder::process_single_sequence(int32_t seq_index,
   // Process tokens and positions
   extract_tokens_and_positions(
       sequence, n_kv_cache_tokens, logical_seq_len, state_ptr);
-  if (build_eplb_decode_token_mask_) {
+  if (options_.build_eplb_decode_token_mask) {
     state.eplb_decode_token_mask.insert(
         state.eplb_decode_token_mask.end(),
         static_cast<size_t>(padded_q_seq_len),
@@ -876,7 +869,7 @@ void ForwardInputBuilder::handle_sampling_parameters(Sequence* sequence,
   const int32_t sampled_input_token = state.flatten_tokens_vec.back();
   state.sample_prior_output_rows.emplace_back(
       sampled_input_token < 0 ? -sampled_input_token - 1 : -1);
-  if (enable_json_object_output_) {
+  if (options_.enable_json_object_output) {
     const JsonObjectGrammarState* json_state = sequence->json_object_state();
     state.json_object_states.push_back(
         json_state == nullptr ? JsonObjectGrammarState() : *json_state);
@@ -1217,7 +1210,7 @@ Input ForwardInputBuilder::build_forward_input() {
     }
   }
   input_params.meta.batch_id = batch_id_;
-  if (build_eplb_decode_token_mask_) {
+  if (options_.build_eplb_decode_token_mask) {
     CHECK_EQ(state_.eplb_decode_token_mask.size(),
              state_.flatten_tokens_vec.size())
         << "EPLB decode mask must align with flattened tokens.";
@@ -1232,7 +1225,7 @@ Input ForwardInputBuilder::build_forward_input() {
     forward_input.sample_sequence_ids = std::move(state_.sample_sequence_ids);
     forward_input.sample_prior_output_rows =
         std::move(state_.sample_prior_output_rows);
-    if (!enable_json_object_output_) {
+    if (!options_.enable_json_object_output) {
       return forward_input;
     }
     forward_input.json_object_states = std::move(state_.json_object_states);

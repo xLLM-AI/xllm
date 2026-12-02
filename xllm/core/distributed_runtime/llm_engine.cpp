@@ -112,7 +112,11 @@ LLMEngine::LLMEngine(
               .input_options = {.kv_split_size = options_.kv_split_size(),
                                 .build_execution_batch =
                                     ModelConfig::is_python_model_impl(
-                                        options_.model_impl())},
+                                        options_.model_impl()),
+                                .enable_json_object_output =
+                                    options_.enable_json_object_output(),
+                                .build_eplb_decode_token_mask =
+                                    options_.eplb_worker_config().enabled},
               .max_tokens_per_batch =
                   static_cast<int64_t>(options_.max_tokens_per_batch()),
               .enable_graph = options_.enable_graph(),

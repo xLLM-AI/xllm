@@ -37,6 +37,8 @@ struct ForwardInputOptions {
   // The factory resolves zero to its CP width before passing this to builders.
   int32_t kv_split_size = 1;
   bool build_execution_batch = false;
+  bool enable_json_object_output = true;
+  bool build_eplb_decode_token_mask = false;
 };
 
 // Non-owning per-forward view. Its sequence plan, owning batch and requests
