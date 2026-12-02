@@ -98,6 +98,7 @@ std::string Options::to_string() const {
      << speculative_suffix_max_cached_requests()
      << ", enable_mtp_draft_body_tp1: " << enable_mtp_draft_body_tp1()
      << ", num_request_handling_threads: " << num_request_handling_threads()
+     << ", enable_json_object_output: " << enable_json_object_output()
      << ", communication_backend: " << communication_backend().value_or("null")
      << ", rank_tablefile: " << rank_tablefile().value_or("null")
      << ", expert_parallel_degree: " << expert_parallel_degree().value_or(0)

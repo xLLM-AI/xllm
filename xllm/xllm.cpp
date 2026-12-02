@@ -172,6 +172,7 @@ Options create_options(const std::string& instance_name, bool is_local) {
       .enable_mtp_draft_body_tp1(speculative_config.enable_mtp_draft_body_tp1())
       .num_request_handling_threads(
           service_config.num_request_handling_threads())
+      .enable_json_object_output(service_config.enable_json_object_output())
       .communication_backend(parallel_config.communication_backend())
       .enable_eplb(eplb_config.enable_eplb())
       .redundant_experts_num(eplb_config.redundant_experts_num())

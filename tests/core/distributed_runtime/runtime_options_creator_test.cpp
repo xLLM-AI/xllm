@@ -103,11 +103,9 @@ TEST_P(RuntimeOptionsCreatorTest, UsesResolvedConfigAtConstruction) {
       .enable_graph_mm_encoder(true)
       .mm_encoder_graph_capture_shapes(12);
   SchedulerConfig::get_instance().enable_dp_fair_token_budget(false);
-  ServiceConfig::get_instance().enable_json_object_output(false);
 
   const runtime::Options actual = create_runtime_options(options_, {});
   ModelConfig::get_instance().model_impl("");
-  ServiceConfig::get_instance().enable_json_object_output(true);
 
   EXPECT_EQ(actual.model_impl(), "python");
   EXPECT_EQ(actual.indexer_cache_dtype(), "int8");
@@ -119,7 +117,20 @@ TEST_P(RuntimeOptionsCreatorTest, UsesResolvedConfigAtConstruction) {
   EXPECT_TRUE(actual.enable_graph_mm_encoder());
   EXPECT_EQ(actual.mm_encoder_graph_capture_shapes(), 12);
   EXPECT_FALSE(actual.enable_dp_fair_token_budget());
-  EXPECT_FALSE(actual.enable_json_object_output());
+}
+
+TEST_P(RuntimeOptionsCreatorTest, JsonObjectOutputUsesInstanceOptions) {
+  for (const bool enabled : {false, true}) {
+    SCOPED_TRACE(enabled);
+    options_.enable_json_object_output(enabled);
+    ServiceConfig::get_instance().enable_json_object_output(!enabled);
+
+    const runtime::Options actual = create_runtime_options(options_, {});
+    options_.enable_json_object_output(!enabled);
+    ServiceConfig::get_instance().enable_json_object_output(enabled);
+
+    EXPECT_EQ(actual.enable_json_object_output(), enabled);
+  }
 }
 
 TEST_P(RuntimeOptionsCreatorTest, OwnsDevicesAndConvertsShmMegabytesToBytes) {

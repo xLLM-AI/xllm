@@ -113,6 +113,8 @@ class Options {
   // thread num to handle requests
   PROPERTY(size_t, num_request_handling_threads) = 4;
 
+  PROPERTY(bool, enable_json_object_output) = true;
+
   PROPERTY(std::optional<bool>, enable_eplb);
 
   PROPERTY(std::optional<int32_t>, redundant_experts_num);

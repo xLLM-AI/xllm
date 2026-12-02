@@ -32,6 +32,7 @@ limitations under the License.
 #include "core/common/message.h"
 #include "core/common/types.h"
 #include "core/framework/config/model_config.h"
+#include "core/framework/config/service_config.h"
 #include "core/framework/multimodal/mm_data.h"
 #include "core/framework/multimodal/mm_input.h"
 #include "framework/chat_template/chat_template_factory.h"
@@ -39,6 +40,7 @@ limitations under the License.
 #include "framework/model/model_args.h"
 #include "framework/request/request_params.h"
 #include "framework/tokenizer/tokenizer_args.h"
+#include "multimodal.pb.h"
 #include "processors/cacheable_multimodal_processor.h"
 #include "processors/multimodal_processor_pipeline.h"
 #include "processors/text_prompt_processor.h"
@@ -153,6 +155,11 @@ class VLMRequestFactoryTest : public ::testing::Test {
     ASSERT_EQ(rate_limiter_.get_num_concurrent_requests(), 1);
   }
 
+  void TearDown() override {
+    ServiceConfig::get_instance().enable_json_object_output(
+        previous_json_object_output_);
+  }
+
   std::unique_ptr<VLMRequestFactory> make_factory(int32_t vocab_size = 1000,
                                                   int32_t max_position = 2048) {
     processor_ = std::make_unique<FakeProcessor>();
@@ -178,6 +185,10 @@ class VLMRequestFactoryTest : public ::testing::Test {
   ModelArgs model_args_;
   Options options_;
   RateLimiter rate_limiter_;
+
+ private:
+  const bool previous_json_object_output_ =
+      ServiceConfig::get_instance().enable_json_object_output();
 };
 
 TEST_F(VLMRequestFactoryTest,
@@ -270,6 +281,58 @@ TEST_F(VLMRequestFactoryTest,
   EXPECT_FALSE(capture.called);
   // On success the slot stays held; it is later released when the request is
   // completed/destroyed by the scheduler, not by the factory.
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 1);
+}
+
+TEST_F(VLMRequestFactoryTest,
+       InstanceJsonObjectOptionEnablesGrammarValidation) {
+  ServiceConfig::get_instance().enable_json_object_output(false);
+  options_.enable_json_object_output(true);
+  auto factory = make_factory();
+  CallbackCapture capture;
+  proto::MMChatRequest rpc_request;
+  rpc_request.mutable_response_format()->set_type("json_object");
+  RequestParams sp(rpc_request, "", "");
+
+  auto request = factory->create("describe this",
+                                 /*prompt_tokens=*/std::nullopt,
+                                 MMData{},
+                                 sp,
+                                 /*call=*/std::nullopt,
+                                 make_capture_callback(&capture),
+                                 ChatTemplateGenerationMode::UNKNOWN);
+
+  EXPECT_EQ(request, nullptr);
+  ASSERT_TRUE(capture.status.has_value());
+  EXPECT_EQ(capture.status->code(), StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(
+      capture.status->message(),
+      "JSON object constraint requires a recognizable chat generation mode");
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
+}
+
+TEST_F(VLMRequestFactoryTest,
+       InstanceJsonObjectOptionDisablesGrammarValidation) {
+  ServiceConfig::get_instance().enable_json_object_output(true);
+  options_.enable_json_object_output(false);
+  auto factory = make_factory();
+  CallbackCapture capture;
+  proto::MMChatRequest rpc_request;
+  rpc_request.mutable_response_format()->set_type("json_object");
+  RequestParams sp(rpc_request, "", "");
+
+  auto request = factory->create("describe this",
+                                 /*prompt_tokens=*/std::nullopt,
+                                 MMData{},
+                                 sp,
+                                 /*call=*/std::nullopt,
+                                 make_capture_callback(&capture),
+                                 ChatTemplateGenerationMode::UNKNOWN);
+
+  ASSERT_NE(request, nullptr);
+  EXPECT_FALSE(capture.called);
+  EXPECT_FALSE(request->state().sampling_param.json_object);
+  EXPECT_EQ(request->state().json_object_grammar, nullptr);
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 1);
 }
 

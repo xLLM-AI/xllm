@@ -106,15 +106,14 @@ TEST(RequestParamsTest, MultimodalJsonResponseFormatSurvivesWireParsing) {
   EXPECT_TRUE(params.response_format_error.empty());
 }
 
-TEST(RequestParamsTest, MultimodalResponseFormatUsesSameFeatureGateAndErrors) {
+TEST(RequestParamsTest,
+     MultimodalResponseFormatIgnoresGlobalGateAndKeepsErrors) {
   for (const bool enabled : {false, true}) {
     ScopedJsonObjectOutput feature_gate(enabled);
     proto::MMChatRequest request;
     request.mutable_response_format()->set_type("json_object");
     RequestParams params(request, "", "");
-    EXPECT_EQ(
-        params.response_format,
-        enabled ? ResponseFormatType::JSON_OBJECT : ResponseFormatType::NONE);
+    EXPECT_EQ(params.response_format, ResponseFormatType::JSON_OBJECT);
     request.mutable_response_format()->set_type("json_schema");
     RequestParams unsupported(request, "", "");
     std::optional<Status> received_status;
@@ -127,14 +126,14 @@ TEST(RequestParamsTest, MultimodalResponseFormatUsesSameFeatureGateAndErrors) {
   }
 }
 
-TEST(RequestParamsTest, IgnoresJsonObjectResponseFormatWhenDisabled) {
+TEST(RequestParamsTest, PreservesJsonObjectResponseFormatWhenGloballyDisabled) {
   ScopedJsonObjectOutput disabled(/*enabled=*/false);
   proto::ChatRequest request;
   request.mutable_response_format()->set_type("json_object");
 
   RequestParams params(request, "", "");
 
-  EXPECT_EQ(params.response_format, ResponseFormatType::NONE);
+  EXPECT_EQ(params.response_format, ResponseFormatType::JSON_OBJECT);
   EXPECT_TRUE(params.response_format_error.empty());
 }
 

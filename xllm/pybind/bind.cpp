@@ -74,6 +74,8 @@ PYBIND11_MODULE(xllm_export, m) {
       .def_readwrite("speculative_algorithm", &Options::speculative_algorithm_)
       .def_readwrite("num_request_handling_threads",
                      &Options::num_request_handling_threads_)
+      .def_readwrite("enable_json_object_output",
+                     &Options::enable_json_object_output_)
       .def_readwrite("communication_backend", &Options::communication_backend_)
       .def_readwrite("rank_tablefile", &Options::rank_tablefile_)
       .def_readwrite("expert_parallel_degree",
