@@ -3,7 +3,7 @@
 
 import pytest
 import torch
-from xllm_kernel.ops.kv_cache import fabric_block_h2d_d2h as fabric
+from xllm_kernel.ops.kv_cache import fabric_block_copy as fabric
 from xllm_kernel.platform import current_platform
 
 
