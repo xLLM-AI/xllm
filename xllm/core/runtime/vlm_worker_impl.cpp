@@ -71,14 +71,14 @@ bool VLMWorkerImpl::init_model(ModelContext& context) {
                           ModelRegistry::get_model_backend(model_type) == "llm";
   model_ = text_model ? create_llm_model(context) : create_vlm_model(context);
   CHECK(model_ != nullptr) << "Failed to create model.";
-  model_executor_ = std::make_unique<Executor>(model_.get(), context, options_);
-  model_executor_->set_dp_process_group(
-      context.get_parallel_args().dp_local_process_group_);
   if (options_.eplb_worker_config().enabled) {
     CHECK(model_->supports_eplb())
         << "Model does not support EPLB expert weight migration: "
         << model_type;
   }
+  model_executor_ = std::make_unique<Executor>(model_.get(), context, options_);
+  model_executor_->set_dp_process_group(
+      context.get_parallel_args().dp_local_process_group_);
   initialize_eplb(context);
   return true;
 }
@@ -201,8 +201,7 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
 
   COUNTER_ADD(execution_latency_seconds_model, timer.elapsed_seconds());
 
-  const bool return_model_output = enable_schedule_overlap() || driver_ ||
-                                   dp_driver_ ||
+  const bool return_model_output = enable_schedule_overlap() || is_driver() ||
                                    options_.enable_speculative_decode();
   if (!return_model_output && eplb_executor_ == nullptr) {
     if (sync_policy == ForwardSyncPolicy::LEGACY) {
