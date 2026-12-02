@@ -55,6 +55,10 @@ class MultimodalProcessorPipeline : public MultimodalProcessorBase {
                 std::vector<int32_t>& token_ids,
                 bool add_special_tokens) const;
 
+  std::vector<bool> tokenize_batch(const std::vector<std::string>& prompts,
+                                   std::vector<std::vector<int32_t>>& token_ids,
+                                   bool add_special_tokens) const;
+
   void assign_mm_hash_keys(const MMInput& mm_input, MMData& mm_data) const;
 
   void pad_to_max_length(std::vector<int32_t>& token_ids) const;
@@ -105,6 +109,40 @@ class MultimodalProcessor final : public MultimodalProcessorPipeline {
     pad_to_max_length(token_ids);
     return mm_data.empty() ||
            prompt_processor_->find_mm_spans(token_ids, mm_data);
+  }
+
+  std::vector<bool> process_prompts(
+      std::vector<std::string>& prompts,
+      std::vector<MMData>& mm_data,
+      std::vector<std::vector<int32_t>>& token_ids,
+      bool add_special_tokens = true) override {
+    CHECK_EQ(prompts.size(), mm_data.size());
+    token_ids.clear();
+    token_ids.resize(prompts.size());
+    std::vector<bool> processed(prompts.size(), false);
+    std::vector<std::string> texts;
+    std::vector<size_t> indices;
+    texts.reserve(prompts.size());
+    indices.reserve(prompts.size());
+    for (size_t i = 0; i < prompts.size(); ++i) {
+      if (!prompt_processor_->process(prompts[i], mm_data[i])) {
+        continue;
+      }
+      texts.emplace_back(std::move(prompts[i]));
+      indices.emplace_back(i);
+    }
+
+    std::vector<std::vector<int32_t>> tokens;
+    const std::vector<bool> encoded =
+        tokenize_batch(texts, tokens, add_special_tokens);
+    for (size_t j = 0; j < indices.size(); ++j) {
+      const size_t i = indices[j];
+      prompts[i] = std::move(texts[j]);
+      token_ids[i] = std::move(tokens[j]);
+      processed[i] = encoded[j] &&
+                     prompt_processor_->find_mm_spans(token_ids[i], mm_data[i]);
+    }
+    return processed;
   }
 
   bool process_multimodal(const MMInput& inputs, MMData& data) const override {

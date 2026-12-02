@@ -7,6 +7,7 @@ cc_test(
     multimodal_processor_test.cpp
   DEPS
     :processors
+    :tokenizer
     GTest::gtest_main
 )
 

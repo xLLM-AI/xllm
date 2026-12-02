@@ -99,6 +99,15 @@ bool CacheableMultimodalProcessor::process_prompt_tokens(
   return inner_->process_prompt_tokens(mm_data, token_ids);
 }
 
+std::vector<bool> CacheableMultimodalProcessor::process_prompts(
+    std::vector<std::string>& prompts,
+    std::vector<MMData>& mm_data,
+    std::vector<std::vector<int32_t>>& token_ids,
+    bool add_special_tokens) {
+  return inner_->process_prompts(
+      prompts, mm_data, token_ids, add_special_tokens);
+}
+
 bool CacheableMultimodalProcessor::process_multimodal(const MMInput& inputs,
                                                       MMData& data) const {
   ProcessorCacheLookupVisitor cache_lookup_visitor(*cache_, inputs.size());

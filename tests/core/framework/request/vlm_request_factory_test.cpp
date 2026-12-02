@@ -39,6 +39,7 @@ limitations under the License.
 #include "framework/model/model_args.h"
 #include "framework/request/request_params.h"
 #include "framework/tokenizer/tokenizer_args.h"
+#include "processors/cacheable_multimodal_processor.h"
 #include "processors/multimodal_processor_pipeline.h"
 #include "processors/text_prompt_processor.h"
 #include "tests/core/framework/request/request_factory_test_utils.h"
@@ -692,6 +693,345 @@ INSTANTIATE_TEST_SUITE_P(Deepseek,
                                                               "deepseek_v41"),
                                             ::testing::Bool(),
                                             ::testing::Bool()));
+
+class BatchTextTokenizer final : public Tokenizer {
+ public:
+  bool encode(const std::string_view& text,
+              std::vector<int32_t>* ids,
+              bool add_special_tokens = true) const override {
+    attempted_texts_.emplace_back(text);
+    if (!fallback_.encode(text, ids, add_special_tokens)) {
+      return false;
+    }
+    if (add_special_tokens) {
+      ids->insert(ids->begin(), 990);
+      ids->emplace_back(991);
+    }
+    return true;
+  }
+  bool batch_encode(const std::vector<std::string>& texts,
+                    std::vector<std::vector<int32_t>>* ids,
+                    bool add_special_tokens = true) const override {
+    batch_texts_.emplace_back(texts);
+    batch_special_.emplace_back(add_special_tokens);
+    return Tokenizer::batch_encode(texts, ids, add_special_tokens);
+  }
+  size_t vocab_size() const override { return 1000; }
+  std::optional<int32_t> token_to_id(
+      const std::string_view& text) const override {
+    return text == "<pad>" ? std::optional<int32_t>(0) : std::nullopt;
+  }
+  std::string decode_token(int32_t id) const override {
+    return id > 0 && id < 256 ? std::string(1, static_cast<char>(id)) : "";
+  }
+  std::unique_ptr<Tokenizer> clone() const override {
+    return std::make_unique<BatchTextTokenizer>(*this);
+  }
+  void clear_calls() {
+    attempted_texts_.clear();
+    batch_texts_.clear();
+    batch_special_.clear();
+  }
+  const auto& attempted_texts() const { return attempted_texts_; }
+  const auto& batch_texts() const { return batch_texts_; }
+  const auto& batch_special() const { return batch_special_; }
+
+ private:
+  FakeTokenizer fallback_{1000};
+  mutable std::vector<std::string> attempted_texts_;
+  mutable std::vector<std::vector<std::string>> batch_texts_;
+  mutable std::vector<bool> batch_special_;
+};
+
+class VLMTextBatchTest : public ::testing::Test {
+ protected:
+  std::unique_ptr<VLMRequestFactory> make_factory(int32_t max_context = 2048,
+                                                  int32_t pad_length = 0) {
+    model_args_.vocab_size(1000)
+        .max_position_embeddings(max_context)
+        .eos_token_id(-1);
+    TokenizerArgs args;
+    args.pad_token("<pad>").chat_template(
+        "{{ messages[0].content }}"
+        "{% if thinking %}<think>\n{% else %}</think>\n{% endif %}");
+    tokenizer_ = std::make_shared<BatchTextTokenizer>();
+    processor_ = std::make_unique<CacheableMultimodalProcessor>(
+        std::make_unique<MultimodalProcessor<TextPromptProcessor>>(
+            model_args_, tokenizer_, args, pad_length),
+        8);
+    chat_template_ = std::make_unique<JinjaChatTemplate>(args);
+    return std::make_unique<VLMRequestFactory>(processor_.get(),
+                                               chat_template_.get(),
+                                               tokenizer_.get(),
+                                               &model_args_,
+                                               &options_,
+                                               &rate_limiter_);
+  }
+  void acquire_slots(size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+      ASSERT_TRUE(rate_limiter_.acquire().ok());
+    }
+  }
+  BatchOutputCallback capture(size_t size) {
+    outputs_.resize(size);
+    calls_.assign(size, 0);
+    return [this](size_t i, RequestOutput output) {
+      ++calls_.at(i);
+      outputs_.at(i) = std::move(output);
+      return false;
+    };
+  }
+  std::shared_ptr<BatchTextTokenizer> tokenizer_;
+  std::unique_ptr<MultimodalProcessorBase> processor_;
+  std::unique_ptr<ChatTemplate> chat_template_;
+  ModelArgs model_args_;
+  Options options_;
+  RateLimiter rate_limiter_;
+  std::vector<std::optional<RequestOutput>> outputs_;
+  std::vector<int32_t> calls_;
+};
+
+TEST_F(VLMTextBatchTest, BatchMatchesSingleTokensPaddingSamplingAndStops) {
+  auto factory = make_factory(/*max_context=*/2048, /*pad_length=*/8);
+  const std::vector<std::string> prompts = {"a", "bb", "ccc", "dddd"};
+  std::vector<RequestParams> params(prompts.size());
+  std::vector<std::shared_ptr<Request>> references;
+  references.reserve(prompts.size());
+  acquire_slots(prompts.size() * 2);
+  for (size_t i = 0; i < prompts.size(); ++i) {
+    params[i].add_special_tokens = i % 2 == 0;
+    params[i].temperature = 0.3 + static_cast<double>(i) * 0.1;
+    params[i].max_tokens = 11;
+    params[i].ignore_eos = true;
+    params[i].stop = {"x"};
+    references.emplace_back(factory->create(
+        prompts[i], MMData{}, params[i], [](const RequestOutput&) {
+          ADD_FAILURE() << "Single reference unexpectedly failed";
+          return false;
+        }));
+    ASSERT_NE(references.back(), nullptr);
+  }
+  tokenizer_->clear_calls();
+  auto requests = factory->create_batch(prompts,
+                                        std::vector<MMData>(prompts.size()),
+                                        params,
+                                        capture(prompts.size()));
+  ASSERT_EQ(requests.size(), prompts.size());
+  for (size_t i = 0; i < prompts.size(); ++i) {
+    ASSERT_NE(requests[i], nullptr);
+    EXPECT_EQ(requests[i]->state().prompt, prompts[i]);
+    EXPECT_EQ(requests[i]->state().prompt_tokens,
+              references[i]->state().prompt_tokens);
+    EXPECT_EQ(requests[i]->state().prompt_tokens.size(), 8);
+    EXPECT_EQ(requests[i]->state().sampling_param.temperature,
+              references[i]->state().sampling_param.temperature);
+    EXPECT_EQ(requests[i]->state().stopping_checker.get_stop_sequences(),
+              references[i]->state().stopping_checker.get_stop_sequences());
+    EXPECT_EQ(requests[i]->state().stopping_checker.get_max_generated_tokens(),
+              11);
+    EXPECT_TRUE(requests[i]->state().stopping_checker.get_ignore_eos());
+    EXPECT_EQ(calls_[i], 0);
+  }
+  EXPECT_EQ(
+      tokenizer_->batch_texts(),
+      (std::vector<std::vector<std::string>>{{"bb", "dddd"}, {"a", "ccc"}}));
+  EXPECT_EQ(tokenizer_->batch_special(), (std::vector<bool>{false, true}));
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 8);
+  requests.clear();
+  references.clear();
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
+}
+
+TEST_F(VLMTextBatchTest,
+       FailuresKeepIndicesErrorPriorityAndRateLimitOwnership) {
+  auto factory = make_factory(/*max_context=*/8);
+  const std::vector<std::string> prompts = {
+      "", "", "ok", "FAIL-one", "later", "FAIL-two", "tail", "12345678", "end"};
+  std::vector<RequestParams> params(prompts.size());
+  for (size_t i = 0; i < params.size(); ++i) {
+    params[i].add_special_tokens = false;
+    params[i].service_request_id = "request-" + std::to_string(i);
+    params[i].source_xservice_addr = "peer:1";
+  }
+  params[0].temperature = -1;
+  acquire_slots(prompts.size());
+  auto requests = factory->create_batch(prompts,
+                                        std::vector<MMData>(prompts.size()),
+                                        params,
+                                        capture(prompts.size()));
+  for (const size_t i : {0U, 1U, 3U, 5U, 7U}) {
+    EXPECT_EQ(requests[i], nullptr);
+    EXPECT_EQ(calls_[i], 1);
+    ASSERT_TRUE(outputs_[i].has_value());
+    EXPECT_EQ(outputs_[i]->status->code(), StatusCode::INVALID_ARGUMENT);
+    EXPECT_EQ(outputs_[i]->service_request_id, params[i].service_request_id);
+    EXPECT_EQ(outputs_[i]->target_xservice_addr, "peer:1");
+  }
+  EXPECT_EQ(outputs_[0]->status->message(),
+            "temperature must be finite and non-negative");
+  EXPECT_EQ(outputs_[1]->status->message(),
+            "Prompt and multimodal data are both empty.");
+  EXPECT_EQ(outputs_[3]->status->message(), "Failed to process prompt.");
+  EXPECT_EQ(outputs_[5]->status->message(), "Failed to process prompt.");
+  EXPECT_EQ(outputs_[7]->status->message(), "Prompt is too long");
+  for (const size_t i : {2U, 4U, 6U, 8U}) {
+    ASSERT_NE(requests[i], nullptr);
+    EXPECT_EQ(requests[i]->state().prompt, prompts[i]);
+    EXPECT_EQ(calls_[i], 0);
+  }
+  EXPECT_EQ(
+      tokenizer_->attempted_texts(),
+      (std::vector<std::string>{
+          "ok", "FAIL-one", "later", "FAIL-two", "tail", "12345678", "end"}));
+  EXPECT_EQ(tokenizer_->batch_texts().size(), 3);
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 4);
+  requests.clear();
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
+}
+
+TEST_F(VLMTextBatchTest, ChatBatchPreservesGenerationModeAndJsonConstraints) {
+  auto factory = make_factory();
+  const std::vector<std::vector<Message>> conversations = {
+      {Message("user", std::string("left"))},
+      {Message("user", std::string("right"))}};
+  std::vector<RequestParams> params(2);
+  for (size_t i = 0; i < params.size(); ++i) {
+    params[i].response_format = ResponseFormatType::JSON_OBJECT;
+    params[i].chat_template_kwargs = {{"thinking", i == 0}};
+  }
+  acquire_slots(4);
+  std::vector<std::shared_ptr<Request>> references;
+  references.reserve(2);
+  for (size_t i = 0; i < conversations.size(); ++i) {
+    references.emplace_back(factory->create(
+        conversations[i], params[i], MMInput{}, [](const RequestOutput&) {
+          ADD_FAILURE();
+          return false;
+        }));
+    ASSERT_NE(references.back(), nullptr);
+  }
+  tokenizer_->clear_calls();
+  auto requests = factory->create_batch(conversations, params, capture(2));
+  for (size_t i = 0; i < requests.size(); ++i) {
+    ASSERT_NE(requests[i], nullptr);
+    EXPECT_EQ(requests[i]->state().prompt, references[i]->state().prompt);
+    EXPECT_EQ(requests[i]->state().prompt_tokens,
+              references[i]->state().prompt_tokens);
+    EXPECT_EQ(requests[i]->state().json_reasoning_enabled,
+              references[i]->state().json_reasoning_enabled);
+    EXPECT_EQ(requests[i]->state().json_reasoning_enabled, i == 0);
+    EXPECT_NE(requests[i]->state().json_object_grammar, nullptr);
+    EXPECT_EQ(calls_[i], 0);
+  }
+  EXPECT_EQ(tokenizer_->batch_texts().size(), 1);
+  requests.clear();
+  references.clear();
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
+}
+
+TEST_F(VLMTextBatchTest, StopEncodingFailureRejectsOnlyItsRequest) {
+  auto factory = make_factory();
+  acquire_slots(2);
+  std::vector<RequestParams> params(2);
+  params[0].stop = {"FAIL-stop"};
+  auto requests = factory->create_batch(std::vector<std::string>{"one", "two"},
+                                        std::vector<MMData>(2),
+                                        params,
+                                        capture(2));
+  EXPECT_EQ(requests[0], nullptr);
+  EXPECT_EQ(calls_[0], 1);
+  ASSERT_TRUE(outputs_[0].has_value());
+  EXPECT_EQ(outputs_[0]->status->code(), StatusCode::INVALID_ARGUMENT);
+  ASSERT_NE(requests[1], nullptr);
+  EXPECT_EQ(calls_[1], 0);
+  EXPECT_EQ(tokenizer_->batch_texts().size(), 1);
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 1);
+  requests.clear();
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
+}
+
+TEST_F(VLMTextBatchTest, EmptyBatchesDoNotConsumeSlotsOrEncode) {
+  auto factory = make_factory();
+  auto cb = capture(0);
+  EXPECT_TRUE(
+      factory->create_batch(std::vector<std::string>{}, {}, {}, cb).empty());
+  EXPECT_TRUE(factory
+                  ->create_batch(std::vector<std::vector<Message>>{},
+                                 {RequestParams{}},
+                                 cb)
+                  .empty());
+  EXPECT_TRUE(tokenizer_->attempted_texts().empty());
+  EXPECT_TRUE(tokenizer_->batch_texts().empty());
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
+}
+
+TEST_F(VLMRequestFactoryTest,
+       BatchPreservesMultimodalPayloadWithoutBatchingIt) {
+  auto factory = make_factory();
+  ASSERT_TRUE(rate_limiter_.acquire().ok());
+  ASSERT_TRUE(rate_limiter_.acquire().ok());
+  std::vector<MMData> data(3);
+  data[1] = MMData(MMType::IMAGE, MMItemVec{MMDataItem(MMType::IMAGE)});
+  std::vector<int32_t> calls(3, 0);
+  auto requests =
+      factory->create_batch(std::vector<std::string>{"left", "image", "right"},
+                            std::move(data),
+                            {RequestParams{}},
+                            [&calls](size_t i, RequestOutput) {
+                              ++calls[i];
+                              return false;
+                            });
+  ASSERT_EQ(requests.size(), 3);
+  for (const auto& request : requests) {
+    ASSERT_NE(request, nullptr);
+  }
+  EXPECT_TRUE(requests[0]->state().mm_data.empty());
+  EXPECT_TRUE(requests[1]->state().mm_data.has(MMType::IMAGE));
+  EXPECT_TRUE(requests[2]->state().mm_data.empty());
+  EXPECT_EQ(calls, (std::vector<int32_t>{0, 0, 0}));
+  requests.clear();
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
+}
+
+TEST_F(VLMRequestFactoryTest, BatchReportsEachChatRenderingFailureOnce) {
+  auto factory = make_factory();
+  chat_template_->set_succeed(false);
+  ASSERT_TRUE(rate_limiter_.acquire().ok());
+  std::vector<int32_t> calls(2, 0);
+  auto requests = factory->create_batch(
+      std::vector<std::vector<Message>>{
+          {Message("user", std::string("left"))},
+          {Message("user", std::string("right"))}},
+      {RequestParams{}},
+      [&calls](size_t i, RequestOutput output) {
+        ++calls[i];
+        EXPECT_EQ(output.status->message(),
+                  "Failed to construct prompt from messages");
+        return false;
+      });
+  EXPECT_EQ(requests, (std::vector<std::shared_ptr<Request>>(2)));
+  EXPECT_EQ(calls, (std::vector<int32_t>{1, 1}));
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
+}
+
+TEST_F(VLMRequestFactoryTest, BatchRejectsEmptyProcessedTokens) {
+  auto factory = make_factory();
+  processor_->set_prompt_tokens({});
+  ASSERT_TRUE(rate_limiter_.acquire().ok());
+  std::vector<int32_t> calls(2, 0);
+  auto requests = factory->create_batch(
+      std::vector<std::string>{"left", "right"},
+      std::vector<MMData>(2),
+      {RequestParams{}},
+      [&calls](size_t i, RequestOutput output) {
+        ++calls[i];
+        EXPECT_EQ(output.status->message(), "Prompt tokens are empty.");
+        return false;
+      });
+  EXPECT_EQ(requests, (std::vector<std::shared_ptr<Request>>(2)));
+  EXPECT_EQ(calls, (std::vector<int32_t>{1, 1}));
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
+}
 
 }  // namespace
 }  // namespace xllm
