@@ -194,6 +194,7 @@ class MiniMaxH3Pipeline:
         self._cache_runtime = None
         self._cache_stack = None
         self._cache_reduce_mean = None
+        self._tp_collectives: tuple[Callable[[], str], Callable[[torch.Tensor], torch.Tensor]] | None = None
         self._device = torch.device(device)
         self._laser_attention_enabled = laser_attention_enabled
         self._is_driver = is_driver
@@ -208,6 +209,20 @@ class MiniMaxH3Pipeline:
     def set_cache_reduce_mean(self, callback: Callable[[torch.Tensor], torch.Tensor]) -> None:
         self._cache_reduce_mean = callback
 
+    def set_tp_collectives(
+        self,
+        comm_name: Callable[[], str],
+        gather_tokens: Callable[[torch.Tensor], torch.Tensor],
+    ) -> None:
+        if (
+            self._tp.size == 2
+            and self._device.type == "npu"
+            and torch.npu.get_device_name(self._device).startswith("Ascend910B")
+            and hasattr(torch.ops.npu, "npu_mm_all_reduce_base")
+            and hasattr(torch.ops.npu, "npu_mm_reduce_scatter_base")
+        ):
+            self._tp_collectives = comm_name, gather_tokens
+
     def checkpoint_components(self) -> tuple[ComponentLoad, ...]:
         return (
             ComponentLoad("transformer"),
@@ -220,7 +235,13 @@ class MiniMaxH3Pipeline:
     def load_component(self, name: str, path: str, shards: Sequence[StateDictShard]) -> None:
         if name == "transformer":
             self._denoiser = MiniMaxH3Denoiser(
-                path, shards, self._device, self._tp, self._sp, laser_attention_enabled=self._laser_attention_enabled
+                path,
+                shards,
+                self._device,
+                self._tp,
+                self._sp,
+                laser_attention_enabled=self._laser_attention_enabled,
+                tp_collectives=self._tp_collectives,
             )
         elif name == "vae":
             self._video_decoder = load_video_decoder(path, shards, self._device, self._tiles)

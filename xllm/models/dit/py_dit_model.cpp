@@ -142,6 +142,20 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
       }),
       py::arg("laser_attention_enabled") =
           DiTConfig::get_instance().dit_laser_attention_enabled());
+#if defined(USE_NPU)
+  if (context.model_type() == "MiniMaxH3ModularPipeline" &&
+      group_size(tp) == 2 && py::hasattr(pipeline_, "set_tp_collectives")) {
+    pipeline_.attr("set_tp_collectives")(
+        py::cpp_function([tp]() {
+          py::gil_scoped_release release;
+          return tp->hccl_comm_name(/*init_comm=*/true);
+        }),
+        py::cpp_function([tp](const torch::Tensor& input) {
+          py::gil_scoped_release release;
+          return tp->allgather_base_sync(input).flatten(0, 1);
+        }));
+  }
+#endif
   if (context.model_type() == "MiniMaxH3ModularPipeline" ||
       context.model_type() == "WanImageToVideoPipeline") {
     CHECK_EQ(parallel.cfg_size(), 1);

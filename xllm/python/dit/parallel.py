@@ -53,12 +53,14 @@ class ParallelLinear(nn.Module):
         row: bool = False,
         gather: bool = False,
         packed: bool = False,
+        row_matmul: Callable[[torch.Tensor, torch.Tensor], torch.Tensor | None] | None = None,
     ) -> None:
         super().__init__()
         self._group = group
         self._row = row
         self._gather = gather
         self._packed = packed
+        self._row_matmul = row_matmul
         axis = 1 if row else 0
         parts = 2 if packed else 1
         shape = list(base.weight.shape)
@@ -80,7 +82,9 @@ class ParallelLinear(nn.Module):
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         if self._row:
-            result = self._group.reduce(F.linear(hidden_states, self.weight))
+            result = self._row_matmul(hidden_states, self.weight) if self._row_matmul is not None else None
+            if result is None:
+                result = self._group.reduce(F.linear(hidden_states, self.weight))
             return result if self.bias is None else result + self.bias
         result = F.linear(hidden_states, self.weight, self.bias)
         return self._group.gather(result) if self._gather else result
