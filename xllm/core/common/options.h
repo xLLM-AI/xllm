@@ -226,6 +226,13 @@ class Options {
 
   // enable CUDA graph/ACL graph for performance optimization
   PROPERTY(bool, enable_graph) = false;
+  PROPERTY(bool, enable_fia_decode) = false;
+  // use VMM-backed memory pools for graph captures across shapes
+  PROPERTY(bool, enable_graph_vmm_pool) = true;
+  // Python vision encoder graph policy; offline executors retain eager
+  // encoding.
+  PROPERTY(bool, enable_graph_mm_encoder) = false;
+  PROPERTY(int32_t, mm_encoder_graph_capture_shapes) = 8;
   // skip synthetic graph warmup while retaining lazy graph capture
   PROPERTY(bool, disable_graph_warmup) = false;
   // alternate NPU graph slots so input preparation can overlap replay

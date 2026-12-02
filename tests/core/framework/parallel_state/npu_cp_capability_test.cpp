@@ -75,13 +75,14 @@ TEST(NpuCpCapabilityTest, VlmNativeDcpUsesTextDecoderLimits) {
   });
   model_config.model_impl("native");
   parallel_config.kv_split_size(2);
-  execution_config.enable_fia_decode(true);
+  execution_config.enable_fia_decode(false);
   Options options;
   options.task_type("generate")
       .cp_size(1)
       .dp_size(1)
       .ep_size(1)
       .is_local(true)
+      .enable_fia_decode(true)
       .npu_kernel_backend("TORCH")
       .enable_eplb(false)
       .expert_parallel_degree(1)
@@ -100,6 +101,19 @@ TEST(NpuCpCapabilityTest, VlmNativeDcpUsesTextDecoderLimits) {
                 options, EngineType::VLM, "qwen3_5", /*global_world_size=*/8)
                 .has_value(),
             Platform::is_ascend950());
+
+  options.enable_fia_decode(false);
+  execution_config.enable_fia_decode(true);
+  for (const EngineType engine_type : {EngineType::LLM, EngineType::VLM}) {
+    EXPECT_NE(validate_context_parallel_config(options,
+                                               engine_type,
+                                               "qwen3_5_text",
+                                               /*global_world_size=*/8)
+                  .value_or("")
+                  .find("enable_fia_decode=true"),
+              std::string::npos);
+  }
+  options.enable_fia_decode(true);
   options.enable_disagg_pd(true);
   EXPECT_TRUE(
       validate_context_parallel_config(

@@ -154,7 +154,7 @@ std::optional<std::string> validate_context_parallel_config(
           options.instance_role() == InstanceRole::DEFAULT &&
           options.draft_model_path().value_or("").empty() &&
           options.num_speculative_tokens() == 0 &&
-          ExecutionConfig::get_instance().enable_fia_decode() &&
+          options.enable_fia_decode() &&
           is_npu_model_dcp_capable(resolved_name);
       if (!supported_runtime) {
         return "Qwen3.5 DCP supports only replicated-GQA local NPU TORCH "

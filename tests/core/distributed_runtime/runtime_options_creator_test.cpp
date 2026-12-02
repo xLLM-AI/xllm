@@ -126,11 +126,6 @@ TEST_P(RuntimeOptionsCreatorTest, UsesResolvedConfigAtConstruction) {
       .kv_split_size(2)
       .layerwise_split_size(4)
       .enable_mm_encoder_dp(true);
-  ExecutionConfig::get_instance()
-      .enable_fia_decode(false)
-      .enable_graph_vmm_pool(true)
-      .enable_graph_mm_encoder(true)
-      .mm_encoder_graph_capture_shapes(12);
 
   const runtime::Options actual = create_runtime_options(options_, {});
   ModelConfig::get_instance().model_impl("");
@@ -140,10 +135,43 @@ TEST_P(RuntimeOptionsCreatorTest, UsesResolvedConfigAtConstruction) {
   EXPECT_EQ(actual.kv_split_size(), 2);
   EXPECT_EQ(actual.layerwise_split_size(), 4);
   EXPECT_TRUE(actual.enable_mm_encoder_dp());
-  EXPECT_FALSE(actual.enable_fia_decode());
-  EXPECT_TRUE(actual.enable_graph_vmm_pool());
-  EXPECT_TRUE(actual.enable_graph_mm_encoder());
-  EXPECT_EQ(actual.mm_encoder_graph_capture_shapes(), 12);
+}
+
+TEST_P(RuntimeOptionsCreatorTest, ExecutionSettingsUseInstanceOptions) {
+  for (const bool fia : {false, true}) {
+    for (const bool graph_pool : {false, true}) {
+      for (const bool encoder_graph : {false, true}) {
+        SCOPED_TRACE(::testing::Message()
+                     << fia << ", " << graph_pool << ", " << encoder_graph);
+        options_.enable_fia_decode(fia)
+            .enable_graph_vmm_pool(graph_pool)
+            .enable_graph_mm_encoder(encoder_graph)
+            .mm_encoder_graph_capture_shapes(encoder_graph ? 0 : 12);
+        ExecutionConfig::get_instance()
+            .enable_fia_decode(!fia)
+            .enable_graph_vmm_pool(!graph_pool)
+            .enable_graph_mm_encoder(!encoder_graph)
+            .mm_encoder_graph_capture_shapes(4);
+
+        const runtime::Options actual = create_runtime_options(options_, {});
+        options_.enable_fia_decode(!fia)
+            .enable_graph_vmm_pool(!graph_pool)
+            .enable_graph_mm_encoder(!encoder_graph)
+            .mm_encoder_graph_capture_shapes(6);
+        ExecutionConfig::get_instance()
+            .enable_fia_decode(fia)
+            .enable_graph_vmm_pool(graph_pool)
+            .enable_graph_mm_encoder(encoder_graph)
+            .mm_encoder_graph_capture_shapes(8);
+
+        EXPECT_EQ(actual.enable_fia_decode(), fia);
+        EXPECT_EQ(actual.enable_graph_vmm_pool(), graph_pool);
+        EXPECT_EQ(actual.enable_graph_mm_encoder(), encoder_graph);
+        EXPECT_EQ(actual.mm_encoder_graph_capture_shapes(),
+                  encoder_graph ? 0 : 12);
+      }
+    }
+  }
 }
 
 TEST_P(RuntimeOptionsCreatorTest, ConcurrencyLimitUsesInstanceOptions) {

@@ -22,7 +22,6 @@ limitations under the License.
 
 #include "core/common/options.h"
 #include "core/framework/config/eplb_config.h"
-#include "core/framework/config/execution_config.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/parallel_config.h"
@@ -84,13 +83,11 @@ inline runtime::Options create_runtime_options(
       .enable_service_routing(options.enable_service_routing())
       .server_idx(options.server_idx())
       .enable_graph(options.enable_graph())
-      .enable_fia_decode(ExecutionConfig::get_instance().enable_fia_decode())
-      .enable_graph_vmm_pool(
-          ExecutionConfig::get_instance().enable_graph_vmm_pool())
-      .enable_graph_mm_encoder(
-          ExecutionConfig::get_instance().enable_graph_mm_encoder())
+      .enable_fia_decode(options.enable_fia_decode())
+      .enable_graph_vmm_pool(options.enable_graph_vmm_pool())
+      .enable_graph_mm_encoder(options.enable_graph_mm_encoder())
       .mm_encoder_graph_capture_shapes(
-          ExecutionConfig::get_instance().mm_encoder_graph_capture_shapes())
+          options.mm_encoder_graph_capture_shapes())
       .enable_graph_double_buffer(options.enable_graph_double_buffer())
       .acl_graph_decode_batch_size_limit(
           options.acl_graph_decode_batch_size_limit())
