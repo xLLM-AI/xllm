@@ -26,6 +26,7 @@ limitations under the License.
 
 #if defined(USE_NPU)
 #include "acl/acl.h"
+#include "torch_npu/csrc/core/npu/NPUCachingAllocator.h"
 #include "torch_npu/csrc/core/npu/NPUFunctions.h"
 #elif defined(USE_MLU)
 #include <framework/core/caching_allocator.h>
