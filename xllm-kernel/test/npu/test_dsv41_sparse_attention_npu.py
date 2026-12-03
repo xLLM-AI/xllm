@@ -1,6 +1,8 @@
 # Copyright 2026 The xLLM Authors. Licensed under Apache-2.0.
 """Exercise the A3 sparse kernels together with their device-generated metadata."""
 
+import math
+
 import pytest
 import torch
 from xllm_kernel.ops.attention.dsv41.indexer import quant_lightning_indexer_v2, quant_lightning_indexer_v2_metadata
@@ -44,7 +46,8 @@ def test_indexer_uses_supplied_candidate_blocks() -> None:
     torch.testing.assert_close(indices.cpu().flatten().sort().values, torch.arange(512, 1024, dtype=torch.int32))
 
 
-def test_sparse_mla_applies_window_after_page_lookup() -> None:
+@pytest.mark.parametrize(("sink_logit", "expected"), [(None, 2.0), (math.log(128), 1.0)])
+def test_sparse_mla_applies_window_after_page_lookup(sink_logit: float | None, expected: float) -> None:
     heads, head_dim, window = 16, 512, 128
     query = torch.zeros((1, heads, head_dim), dtype=torch.bfloat16, device="npu")
     kv = torch.full((2, window, 1, head_dim), -300, dtype=torch.bfloat16)
@@ -56,6 +59,7 @@ def test_sparse_mla_applies_window_after_page_lookup() -> None:
     offsets = torch.tensor([0, 1], dtype=torch.int32, device="npu")
     lengths = torch.tensor([129], dtype=torch.int32, device="npu")
     metadata = sparse_flash_mla_metadata(offsets, lengths, None, None, heads, head_dim, 1, 256, 0, 0, 0, window)
+    sinks = None if sink_logit is None else torch.full((heads,), sink_logit, dtype=torch.float32, device="npu")
     result = sparse_flash_mla(
         query,
         kv.npu(),
@@ -67,11 +71,11 @@ def test_sparse_mla_applies_window_after_page_lookup() -> None:
         None,
         None,
         None,
-        None,
+        sinks,
         metadata,
         softmax_scale=head_dim**-0.5,
         cmp_ratio=0,
         window_size=window,
     )
-    # A zero query gives uniform attention over the 127 ones and the final value of 129.
-    torch.testing.assert_close(result.cpu(), torch.full(query.shape, 2, dtype=query.dtype), rtol=0, atol=0.016)
+    # Visible values sum to 256. The optional sink doubles the softmax denominator from 128 to 256.
+    torch.testing.assert_close(result.cpu(), torch.full(query.shape, expected, dtype=query.dtype), rtol=0, atol=0.016)
