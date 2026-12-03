@@ -1,7 +1,6 @@
 # Copyright 2026 The xLLM Authors. Licensed under Apache-2.0.
 recursive-include csrc *.cpp *.h
 include csrc/ascendc/fabric_block_copy/*.asc
-include NOTICE
 recursive-include cmake CMakeLists.txt *.cmake *.py *.inc COPYING
 recursive-include csrc/ascendc CMakeLists.txt *.cmake *.txt *.hpp *.inc *.json
 recursive-include third_party/catlass/include *.h *.hpp
