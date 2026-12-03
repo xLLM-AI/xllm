@@ -829,9 +829,12 @@ class DecodeAclGraphRunner(AclGraphRunner):
             and eplb is None
         )
         slot_index, entry = self._claim_slot(metadata, claimable)
-        if entry is not None:
+        prepared_ahead = entry is not None
+        if prepared_ahead:
             # The worker writes the sampled tokens only after its prepare call returns.
             entry.static_input_ids[:batch_size].copy_(input_ids)
+            # A discarded fill never releases its tasks, so the update after that replay still applies.
+            self._release_graph_tasks(torch.npu.current_stream(), entry.graph_tasks)
         else:
             entry = self._prepare_graph_entry(
                 input_ids,
@@ -878,7 +881,13 @@ class DecodeAclGraphRunner(AclGraphRunner):
             )
             entry.replay_logged = True
 
-        if has_task_updates:
+        if has_task_updates and prepared_ahead:
+            # The prepare thread rebound this entry's tasks before its ready event.
+            self._record_replay_done(replay_stream)
+            self._taskless_replay_stream = None
+            self._update_done_caller_stream = None
+            current_stream.wait_stream(replay_stream)
+        elif has_task_updates:
             self._update_after_replay(entry, replay_stream)
             self._taskless_replay_stream = None
             current_stream.wait_stream(replay_stream)
@@ -933,6 +942,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
                 decode_metadata=preparation.decode_metadata,
             )
             self.attention_backend.prepare_graph_step(entry.static_metadata, entry.execution_state)
+            self._rebind_graph_tasks(torch.npu.current_stream(), entry.graph_tasks)
             ready = torch.npu.Event()
             ready.record()
             slot.prepared = _PreparedStep(metadata.batch_id, entry, ready)
@@ -952,6 +962,8 @@ class DecodeAclGraphRunner(AclGraphRunner):
         torch.npu.current_stream().wait_event(prepared.ready)
         if claimable and prepared.batch_id == metadata.batch_id:
             return index, prepared.entry
+        # The next task update waits for this event, so it cannot land before the discarded rebind.
+        self._record_replay_done(torch.npu.current_stream())
         return index, None
 
     def _prepare_graph_entry(
