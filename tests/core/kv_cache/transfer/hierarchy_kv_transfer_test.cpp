@@ -25,7 +25,8 @@ limitations under the License.
 #include "core/framework/request/sequence.h"
 #include "core/kv_cache/layout/kv_cache_capacity.h"
 #include "core/kv_cache/layout/kv_cache_shape.h"
-#include "core/kv_cache/manager/hierarchy_block_manager_pool.h"
+#include "core/kv_cache/manager/block_manager_pool.h"
+#include "core/kv_cache/transfer/kv_transfer_coordinator_base.h"
 #include "framework/model/model_args.h"
 #include "platform/device.h"
 #include "platform/platform.h"
@@ -219,7 +220,12 @@ TEST(HierarchyKVTransferTest,
       .block_size(kBlockSize)
       .enable_prefix_cache(true)
       .enable_host_offload(true);
-  HierarchyBlockManagerPool pool(options, adapter);
+  BlockManagerPool pool(options,
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        adapter);
   RequestSamplingParam sampling;
   StoppingChecker stopping;
   stopping.set_max_generated_tokens(16);

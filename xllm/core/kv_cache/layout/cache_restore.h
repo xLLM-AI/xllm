@@ -22,6 +22,11 @@ limitations under the License.
 
 namespace xllm {
 
+struct HostCacheRestorePoint {
+  size_t restore_target_tokens = 0;
+  size_t copy_units = 0;
+};
+
 // A dense restore needs every preceding history block. Limits and copy budgets
 // are applied in complete token strides, leaving a prompt token for forward.
 class DenseCacheRestore final {

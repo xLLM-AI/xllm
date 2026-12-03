@@ -91,6 +91,13 @@ class ControllableBlockManagerPool final : public BlockManagerPool {
     pending_.emplace_back(std::move(request), std::move(done));
   }
 
+  void shutdown_storage_prefetch() override {
+    for (auto& [request, done] : pending_) {
+      request->set_cancel();
+    }
+    set_prefetch_ready(true);
+  }
+
   bool supports_host_cache_restore() const override { return host_cache_; }
   void set_host_cache_enabled(bool enabled) { host_cache_ = enabled; }
 
@@ -1490,6 +1497,28 @@ TEST(ContinuousSchedulerTest,
       EXPECT_FALSE(request->sequences().front()->has_linear_state_slot());
     }
   }
+}
+
+TEST(ContinuousSchedulerTest,
+     ShutdownRetiresIssuedStorePrefetchBeforeAdmissionOwner) {
+  SchedulerOptions options = create_scheduler_options(64, 4, 0, 64, 1);
+  auto engine = std::make_unique<FakeEngine>(64, 32);
+  engine->set_prefetch_ready(false);
+  auto scheduler =
+      std::make_unique<TestableContinuousScheduler>(engine.get(), options);
+  std::shared_ptr<Request> request =
+      generate_request({8},
+                       {4},
+                       std::nullopt,
+                       std::nullopt,
+                       std::nullopt,
+                       /*max_context_len=*/30000)[0];
+  ASSERT_TRUE(scheduler->add_request(request));
+  BatchGroup batches = scheduler->prepare_batch();
+  ASSERT_EQ(engine->prefetch_calls(), 1u);
+  EXPECT_TRUE(scheduler->has_pending_prefetch());
+  scheduler.reset();
+  EXPECT_TRUE(request->cancelled());
 }
 
 TEST(ContinuousSchedulerTest, PrefetchCompletesBeforeSchedulerQueueAdmission) {
