@@ -41,9 +41,11 @@ def configure_npu_runtime(binary_path: str) -> Path | None:
     current process; changing LD_LIBRARY_PATH only affects future processes.
     """
     binary = Path(binary_path)
-    kernel_vendor = binary.absolute().parent.parent / "xllm_kernel/ascendc_opp/xllm_kernel"
-    if kernel_vendor.is_dir():
-        _prepend_env_path("ASCEND_CUSTOM_OPP_PATH", kernel_vendor)
+    kernel_opp = binary.absolute().parent.parent / "xllm_kernel/ascendc_opp"
+    for name in ("xllm_kernel_math", "xllm_kernel"):
+        vendor = kernel_opp / name
+        if vendor.is_dir():
+            _prepend_env_path("ASCEND_CUSTOM_OPP_PATH", vendor)
 
     opp_root = binary.resolve().parent / "opp"
     if not os.path.lexists(opp_root):
