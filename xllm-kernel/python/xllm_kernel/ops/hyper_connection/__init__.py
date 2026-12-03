@@ -13,6 +13,7 @@ if TYPE_CHECKING:
     import torch
 
 HC_PRE_CONTRACT = OpContract("hc_pre", 1, (), False, "hyper_connection_pre")
+HC_PRE_DELAYED_CONTRACT = OpContract("hc_pre_delayed", 1, (), False, "hyper_connection_delayed_pre")
 HC_POST_CONTRACT = OpContract("hc_post", 1, (), False, "hyper_connection_post")
 
 OPERATIONS = tuple(
@@ -27,9 +28,9 @@ OPERATIONS = tuple(
             ),
         ),
     )
-    for contract in (HC_PRE_CONTRACT, HC_POST_CONTRACT)
+    for contract in (HC_PRE_CONTRACT, HC_POST_CONTRACT, HC_PRE_DELAYED_CONTRACT)
 )
-HC_PRE_OPERATION, HC_POST_OPERATION = OPERATIONS
+HC_PRE_OPERATION, HC_POST_OPERATION, HC_PRE_DELAYED_OPERATION = OPERATIONS
 
 
 def hc_pre(
@@ -51,3 +52,27 @@ def hc_pre(
 def hc_post(x: torch.Tensor, residual: torch.Tensor, post: torch.Tensor, comb: torch.Tensor) -> torch.Tensor:
     """Combine [B, S, D] output and [B, S, HC, D] residual into fresh storage."""
     return HC_POST_OPERATION.get_prepared().function(x, residual, post, comb)
+
+
+def has_hc_pre_delayed() -> bool:
+    """Report whether the loaded vendor supports delayed HC pre on this SoC."""
+    from xllm_kernel.ops.hyper_connection.ascendc import HAS_HC_PRE_DELAYED
+
+    return HAS_HC_PRE_DELAYED
+
+
+def hc_pre_delayed(
+    x: torch.Tensor,
+    hc_fn: torch.Tensor,
+    hc_scale: torch.Tensor,
+    hc_base: torch.Tensor,
+    pre_mix: torch.Tensor,
+    hc_mult: int,
+    sinkhorn_iters: int,
+    norm_eps: float,
+    hc_eps: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Apply the previous pre-mix to x and produce the next pre, post and combination weights."""
+    return HC_PRE_DELAYED_OPERATION.get_prepared().function(
+        x, hc_fn, hc_scale, hc_base, pre_mix, hc_mult, sinkhorn_iters, norm_eps, hc_eps
+    )

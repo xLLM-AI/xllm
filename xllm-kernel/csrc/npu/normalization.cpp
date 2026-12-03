@@ -75,6 +75,40 @@ torch::Tensor rms_norm_gated(const torch::Tensor& input,
 
 }  // namespace gated
 
+namespace cast {
+const AscendcApi& get_api() {
+  static const auto api =
+      find_ascendc_api("aclnnXllmKernelRmsNormCastVa",
+                       "aclnnXllmKernelRmsNormCastVaGetWorkspaceSize");
+  return api;
+}
+
+bool available() {
+  const auto& api = get_api();
+  return api.launch && api.workspace;
+}
+
+void GetApiFunc(const char*, const char*, void*& launch, void*& workspace) {
+  const auto& api = get_api();
+  CHECK(available());
+  launch = api.launch;
+  workspace = api.workspace;
+}
+
+std::tuple<torch::Tensor, torch::Tensor> rms_norm_cast(
+    const torch::Tensor& input,
+    const torch::Tensor& weight,
+    double eps) {
+  const torch::DeviceGuard guard(input.device());
+  auto normed = torch::empty_like(input);
+  auto router_input =
+      torch::empty_like(input, input.options().dtype(torch::kFloat32));
+  EXEC_NPU_CMD_EXT(
+      aclnnXllmKernelRmsNormCastVa, input, weight, eps, normed, router_input);
+  return {normed, router_input};
+}
+}  // namespace cast
+
 namespace quant {
 
 const AscendcApi& get_api() {
@@ -141,6 +175,10 @@ void prepare_ascendc_normalization() {
 }
 
 TORCH_LIBRARY_FRAGMENT(xllm_kernel, m) {
+  m.def("supports_rms_norm_cast() -> bool", TORCH_FN(cast::available));
+  m.def(
+      "rms_norm_cast(Tensor input, Tensor weight, float eps) -> (Tensor, "
+      "Tensor)");
   m.def("prepare_ascendc_normalization() -> ()",
         TORCH_FN(prepare_ascendc_normalization));
   m.def(
@@ -152,6 +190,7 @@ TORCH_LIBRARY_FRAGMENT(xllm_kernel, m) {
 }
 
 TORCH_LIBRARY_IMPL(xllm_kernel, PrivateUse1, m) {
+  m.impl("rms_norm_cast", TORCH_FN(cast::rms_norm_cast));
   m.impl("rms_norm_gated", TORCH_FN(gated::rms_norm_gated));
   m.impl("rms_norm_dynamic_quant", TORCH_FN(quant::rms_norm_dynamic_quant));
 }

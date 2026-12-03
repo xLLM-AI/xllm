@@ -61,6 +61,7 @@ _BUILTINS = (
     "xllm_kernel.ops.gemm",
     "xllm_kernel.ops.quantization",
     "xllm_kernel.ops.hyper_connection",
+    "xllm_kernel.ops.engram",
     "xllm_kernel.ops.kv_cache",
     "xllm_kernel.ops.moe",
     "xllm_kernel.ops.moe.mega",
@@ -76,6 +77,7 @@ _BUILTINS = (
     "xllm_kernel.ops.attention.rainfusion",
     "xllm_kernel.ops.attention.dsa.indexer",
     "xllm_kernel.ops.attention.dsv4",
+    "xllm_kernel.ops.attention.dsv41",
     "xllm_kernel.ops.attention.dsa",
     "xllm_kernel.ops.positional_encoding",
 )
