@@ -6,6 +6,7 @@ from collections.abc import Callable
 import pytest
 import torch
 import torch_npu
+from xllm_kernel.ops.gemm.fractal_nz import pack_fractal_nz
 from xllm_kernel.ops.moe import (
     dequant_swiglu_quant,
     moe_gating_top_k_hash,
@@ -180,7 +181,7 @@ def test_routing_v3_grouped_swiglu_and_graph_replay() -> None:
     weights = torch.randint(-4, 5, (num_experts, width, 2 * width), generator=generator, dtype=torch.int8)
     weight_scale = torch.rand((num_experts, 2 * width), generator=generator).mul_(0.04).add_(0.01)
     torch.npu.config.allow_internal_format = True
-    nz_weight = torch_npu.npu_format_cast(weights.npu(), torch_npu.Format.FRACTAL_NZ)
+    nz_weight = pack_fractal_nz(weights.npu())
     hidden_npu, experts_npu, weight_scale_npu = hidden.npu(), experts.npu(), weight_scale.npu()
 
     def forward() -> tuple[torch.Tensor, ...]:

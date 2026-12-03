@@ -17,10 +17,8 @@
 from __future__ import annotations
 
 import torch
-import torch_npu
 from xllm_kernel.ops.gemm import grouped_matmul
-
-_FRACTAL_NZ_FORMAT = 29
+from xllm_kernel.ops.gemm.fractal_nz import pack_fractal_nz
 
 
 def grouped_linear(hidden: torch.Tensor, weights: list[torch.Tensor]) -> list[torch.Tensor]:
@@ -55,7 +53,7 @@ def prepare_row_parallel_weight(
     if weight.device.type == "cpu":
         return weight, False
     transposed = weight.transpose(0, 1).contiguous()
-    return torch_npu.npu_format_cast(transposed, _FRACTAL_NZ_FORMAT), True
+    return pack_fractal_nz(transposed), True
 
 
 def prepare_quant_weight(
@@ -73,7 +71,7 @@ def prepare_quant_weight(
     transposed = weight.transpose(0, 1).contiguous()
     if weight.device.type == "cpu":
         return transposed
-    return torch_npu.npu_format_cast(transposed, _FRACTAL_NZ_FORMAT)
+    return pack_fractal_nz(transposed)
 
 
 __all__ = [
