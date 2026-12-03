@@ -29,43 +29,34 @@ namespace layer {
 
 class CompressorImpl : public torch::nn::Module {
  public:
-  CompressorImpl() = default;
-  CompressorImpl(
-      int64_t compress_ratio,
-      int64_t head_dim,
-      int64_t rope_head_dim,
-      int64_t rot_mode,
-      double norm_eps,
-      const torch::TensorOptions& options =
-          torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCPU));
+  CompressorImpl(int64_t compress_ratio,
+                 int64_t head_dim,
+                 int64_t rope_head_dim,
+                 double norm_eps,
+                 const torch::TensorOptions& options);
 
   torch::Tensor forward(const DSAMetadata& attn_metadata,
-                        torch::Tensor& hidden_states,
+                        torch::Tensor hidden_states,
                         std::tuple<torch::Tensor, torch::Tensor>& kv_states,
                         std::tuple<torch::Tensor, torch::Tensor>& block_tables,
-                        torch::Tensor& compressed_sin,
-                        torch::Tensor& compressed_cos,
+                        const torch::Tensor& compressed_sin,
+                        const torch::Tensor& compressed_cos,
                         torch::Tensor actual_seq_lengths_query);
 
   void load_state_dict(const StateDict& state_dict);
+  void verify_loaded_weights() const;
 
  private:
   torch::Tensor cmp_wkv_;
   torch::Tensor cmp_wgate_;
   torch::Tensor cmp_norm_;
   torch::Tensor cmp_ape_;
-  bool cmp_wkv_loaded_ = false;
-  bool cmp_wgate_loaded_ = false;
-  bool cmp_norm_loaded_ = false;
-  bool cmp_ape_loaded_ = false;
   std::string last_load_prefix_;
   int64_t rope_head_dim_;
   int64_t head_dim_;
   int64_t compress_ratio_;
-  int64_t rot_mode_;
   double eps_;
   torch::TensorOptions options_;
-  bool enable_compressor_overlap_ = false;
 };
 TORCH_MODULE(Compressor);
 

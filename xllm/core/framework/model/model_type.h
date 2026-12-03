@@ -25,6 +25,10 @@ inline bool is_deepseek_v4_family(std::string_view model_type) {
          model_type == "deepseek_v4_dspark" || model_type == "deepseek_v4_mtp";
 }
 
+inline bool is_glm5_2_family(std::string_view model_type) {
+  return model_type == "glm_moe_dsa" || model_type == "glm_moe_dsa_mtp";
+}
+
 inline bool is_glm5_next_family(std::string_view model_type) {
   return model_type == "glm5_next" || model_type == "glm5_3_flash" ||
          model_type == "glm5_next_mtp";
@@ -61,7 +65,7 @@ namespace xllm::util {
 // SFA C8: packed [int8 nope | bf16 rope | fp32 scale] KV cache. Currently only
 // GLM-5.2 (glm_moe_dsa) drives the packed 656B write/read pipeline.
 inline bool supports_mla_kv_cache_quant(std::string_view model_type) {
-  return model_type == "glm_moe_dsa" || model_type == "glm_moe_dsa_mtp";
+  return is_glm5_2_family(model_type);
 }
 
 // The packed 656B layout is implemented on NPU only. Gating the build here

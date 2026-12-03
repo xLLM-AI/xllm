@@ -110,8 +110,6 @@ def _dense_attention(
             num_heads=heads,
             num_key_value_heads=heads,
             scale=head_dim**-0.5,
-            pre_tokens=2147483647,
-            next_tokens=2147483647,
             input_layout="TND",
         )
         attended = attended.unsqueeze(0)

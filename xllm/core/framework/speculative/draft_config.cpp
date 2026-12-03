@@ -129,9 +129,7 @@ void adapt_mtp_args(ModelArgs& args, [[maybe_unused]] bool is_python_model) {
       std::min(args.first_k_dense_replace(), num_draft_layers));
 }
 
-void adapt_dspark_args(ModelArgs& args,
-                       [[maybe_unused]] const JsonReader& config) {
-  args.layers_to_capture({});
+void adapt_dspark_args(ModelArgs& args, const JsonReader& config) {
   if (is_deepseek_v4_family(args.model_type())) {
     args.model_type(/*value=*/"deepseek_v4_dspark");
 #if defined(USE_NPU)
@@ -165,6 +163,8 @@ ModelArgsAdapter build_draft_model_args_adapter(std::string_view algorithm,
 
   return [is_mtp = SpeculativeConfig::is_mtp_algorithm(algorithm),
           is_dspark = SpeculativeConfig::is_dspark_algorithm(algorithm),
+          is_block_diffusion =
+              SpeculativeConfig::is_block_diffusion_algorithm(algorithm),
           is_python_model = ModelConfig::is_python_model_impl(model_impl),
           dflash_model_type](ModelArgs& args, const JsonReader& config) {
     const auto* draft_vocab = config.resolve(/*key=*/"draft_vocab_size");
@@ -175,12 +175,16 @@ ModelArgsAdapter build_draft_model_args_adapter(std::string_view algorithm,
       configure_flashinfer_kv_cache_layout(args);
     }
 #endif
+    if (is_block_diffusion) {
+      args.layers_to_capture({});
+      args.attention_args().causal(config.value_or<bool>(
+          /*key=*/"causal", /*default_value=*/false));
+    }
     if (is_mtp) {
       adapt_mtp_args(args, is_python_model);
     } else if (is_dspark) {
       adapt_dspark_args(args, config);
     } else if (dflash_model_type) {
-      args.layers_to_capture({});
       args.model_type(dflash_model_type);
     }
   };

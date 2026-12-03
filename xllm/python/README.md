@@ -265,10 +265,10 @@ compiled into native AOT artifacts require rebuilding those artifacts.
 
 ## Decode input layout
 
-`num_speculative_tokens` describes the speculative candidate budget. The input
-builder receives `DecodeInputOptions.query_width`, the actual number of query
-token rows per request. Workers resolve this width before constructing inputs;
-input expansion and parallel token accounting consume the resolved width.
+`num_speculative_tokens` describes the speculative candidate budget. Workers
+resolve each forward's query rows per request as `DecodeInputOptions.query_width`.
+The Python executor receives the target width as `num_decode_tokens_per_req` for
+verification and context KV graph sizing.
 For a candidate budget of `K`, the current producers use:
 
 | Execution role | Query width | Attention semantics | Logits selection |

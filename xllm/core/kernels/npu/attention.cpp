@@ -57,8 +57,8 @@ void ascend950_paged_attention(const torch::Tensor& query,
         v_cache.index_select(0, block_indices)
             .reshape({num_blocks * block_size, num_kv_heads, head_size})
             .narrow(0, 0, seq_len);
-    key = xllm::kernel::npu::expand_kv_heads(key, num_heads, num_kv_heads);
-    value = xllm::kernel::npu::expand_kv_heads(value, num_heads, num_kv_heads);
+    key = xllm::kernel::npu::expand_kv_heads(key, num_heads);
+    value = xllm::kernel::npu::expand_kv_heads(value, num_heads);
 
     const torch::Tensor query_4d = query[batch_index].unsqueeze(0).unsqueeze(2);
     const torch::Tensor key_4d = key.permute({1, 0, 2}).unsqueeze(0);

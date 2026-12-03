@@ -72,7 +72,6 @@ limitations under the License.
 #include "core/framework/allocator/virtual_memory/physical_page_pool.h"
 #include "core/framework/model_loader/model_loader.h"
 #include "core/kv_cache/layout/kv_cache_layout_policy.h"
-#include "core/kv_cache/layout/layerwise_split_layout.h"
 #include "core/kv_cache/storage/kv_cache.h"
 #include "core/kv_cache/storage/linear_state_restore.h"
 #include "core/kv_cache/storage/linear_state_slot_table.h"
@@ -391,19 +390,16 @@ void WorkerImpl::allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
   }
   const bool enable_linear_attention = layout_options.enable_linear_attention();
   const bool enable_lighting_indexer = args.index_n_heads() > 0;
-  // A model may be BOTH linear-attention (KDA layers) AND have a lighting
-  // indexer (DSA layers) — e.g. glm5_next. create_kv_cache_impl dispatches
-  // ONE impl per layer, each reading only its own shape, so coexistence is
-  // harmless. The prior exclusivity CHECK guarded a non-problem.
-
   const int32_t layerwise_split_size = parallel_args_.layerwise_split_size();
   std::vector<bool> layer_cache_owned;
   if (layerwise_split_size > 1) {
-    const LayerwiseSplitLayout layout(
-        /*enabled=*/true,
-        layerwise_split_size,
-        parallel_args_.rank() % layerwise_split_size);
-    layer_cache_owned = build_layer_cache_owned(args, layout, num_layers);
+    const int32_t split_rank = parallel_args_.rank() % layerwise_split_size;
+    layer_cache_owned.reserve(num_layers);
+    for (int64_t layer_id = 0; layer_id < num_layers; ++layer_id) {
+      layer_cache_owned.emplace_back(!is_full_attention_layer(args, layer_id) ||
+                                     layer_id % layerwise_split_size ==
+                                         split_rank);
+    }
   }
   auto indexer_cache_enabled_layers =
       std::move(layout_options).indexer_cache_enabled_layers();
@@ -484,8 +480,7 @@ void WorkerImpl::allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
       .tensor_allocator(std::move(tensor_allocator))
       .block_size(options_.block_size())
       .head_dim(args.head_dim())
-      .index_head_dim(std::max(args.index_head_dim(), 1))
-      .window_size(std::max(args.sliding_window(), /*b=*/1))
+      .index_head_dim(args.index_head_dim())
       .compress_ratios(args.compress_ratios())
       .kv_source_layer_ids(args.kv_source_layer_ids());
 #if defined(USE_NPU)

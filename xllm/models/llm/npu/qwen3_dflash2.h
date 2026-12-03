@@ -210,8 +210,7 @@ class DFlash2Qwen3ModelImpl final
  public:
   explicit DFlash2Qwen3ModelImpl(const ModelContext& context)
       : Base(context.get_model_args()),
-        parallel_args_(context.get_parallel_args()),
-        fia_next_tokens_(context.num_speculative_tokens()) {
+        parallel_args_(context.get_parallel_args()) {
     const ModelArgs& args = context.get_model_args();
     norm_ = register_module(/*name=*/"norm", layer::RMSNorm(context));
     layers_.reserve(args.n_layers());
@@ -222,8 +221,6 @@ class DFlash2Qwen3ModelImpl final
     tensor_options_ = context.get_tensor_options();
     head_dim_ = args.head_dim();
     rms_norm_eps_ = args.rms_norm_eps();
-    sliding_window_ = args.sliding_window();
-    CHECK_GT(sliding_window_, 0);
 
     fc_ = register_module("fc",
                           layer::AddMatmul(args.hidden_size() * args.n_layers(),
@@ -253,9 +250,6 @@ class DFlash2Qwen3ModelImpl final
           layer::AttentionMetadataBuilder::build(local_params,
                                                  model_args_.enable_mla()));
       metadata->is_causal = false;
-      metadata->fia_sparse_mode = 4;
-      metadata->fia_pre_tokens = sliding_window_ - 1;
-      metadata->fia_next_tokens = fia_next_tokens_;
       local_params.attn_metadata = std::move(metadata);
     }
     return forward_impl(tokens, positions, kv_caches, local_params);
@@ -421,8 +415,6 @@ class DFlash2Qwen3ModelImpl final
   int64_t head_dim_ = 0;
   int64_t local_kv_heads_ = 0;
   double rms_norm_eps_ = 1e-6;
-  int32_t sliding_window_ = 0;
-  int32_t fia_next_tokens_ = 0;
 };
 TORCH_MODULE(DFlash2Qwen3Model);
 

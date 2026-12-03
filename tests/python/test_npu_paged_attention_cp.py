@@ -65,13 +65,7 @@ def test_mla_index_context_accepts_decode_graph_static_metadata() -> None:
     backend._block_table_i32 = torch.arange(2, dtype=torch.int32).view(2, 1)
     backend._mla_actual_seq_q = torch.arange(1, 3, dtype=torch.int32)
     backend._mla_actual_seq_kv = torch.arange(1, 3, dtype=torch.int32)
-    backend._kv_caches = [
-        SimpleNamespace(
-            index=torch.zeros(2, 1, 1),
-            index_scale=None,
-            kpool_tail=None,
-        )
-    ]
+    backend._kv_caches = [LayerCache(key=None, value=None, index=torch.zeros(2, 1, 1))]
     backend._kpool_cache_triton_compatible = (False,)
 
     with patch(
@@ -338,7 +332,7 @@ def test_mla_nope_cp_uses_global_rows_and_skips_rope_cache() -> None:
     q_latent = torch.zeros(4, 1, 2)
     k_latent = torch.ones(4, 1, 2)
     topk = torch.arange(4, dtype=torch.int32).view(4, 1)
-    layer = SimpleNamespace(layer_id=0, qk_rope_head_dim=0, supports_cp_nope_prefill=True)
+    layer = SimpleNamespace(layer_id=0, supports_cp_nope_prefill=True)
 
     with (
         patch(
@@ -371,6 +365,7 @@ def test_mla_cp_uses_one_paged_sequence_per_zigzag_segment_and_reuses_lengths(
     has_kv_shard: bool,
 ) -> None:
     backend = object.__new__(NpuPagedAttentionBackend)
+    backend._mla_cp_block_tables = {}
     backend.scale = 1.0
     backend._metadata = SimpleNamespace(
         has_kv_shard=has_kv_shard,

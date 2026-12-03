@@ -19,8 +19,10 @@ limitations under the License.
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cctype>
 #include <cmath>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <tuple>
@@ -38,6 +40,7 @@ limitations under the License.
 #include "core/layers/common/word_embedding.h"
 #include "core/layers/deepseek_v4_decoder_layer.h"
 #include "core/layers/npu_torch/deepseek_sparse_attention.h"
+#include "core/util/linalg.h"
 #include "layers/npu/deepseek_v4_rotary_embedding.h"
 #include "layers/npu_torch/deepseek_v4_cp_context.h"
 #include "models/llm/deepseek_v4.h"
@@ -132,16 +135,16 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
               /*mscale_all_dim=*/1.0f,
               /*original_max_position_embeddings=*/original_max_pos,
               options);
-      dsa_cos_sin_ = dsa_rotary_embedding_->get_cos_sin_cache("default");
     }
 
     if (model_args_.index_head_dim() > 0) {
-      int64_t hadamard_dim_padded =
-          deepseek_v4_next_power_of_two(model_args_.index_head_dim());
+      const auto padded_head_dim = static_cast<int64_t>(
+          std::bit_ceil(static_cast<uint64_t>(model_args_.index_head_dim())));
       dsa_hadamard_ =
-          deepseek_v4_create_hadamard_matrix(hadamard_dim_padded,
-                                             options.dtype().toScalarType(),
-                                             options.device());
+          util::create_hadamard_matrix(padded_head_dim,
+                                       options.dtype().toScalarType(),
+                                       options.device(),
+                                       /*normalize=*/false);
     }
 
     build_deepseek_v4_cache_config(model_args_, caches_info_, group_infos_);
@@ -172,8 +175,7 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
         state_dict.get_dict_with_prefix("layers.0.emb.tok_emb."));
   }
 
-  void verify_loaded_weights(const std::string& prefix) const {
-    UNUSED_PARAMETER(prefix);
+  void verify_loaded_weights() const {
     for (const auto& layer : mtp_layers_) {
       layer->verify_loaded_weights();
     }
@@ -192,6 +194,17 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
     torch::NoGradGuard no_grad;
 
     const bool acl_graph_forward = deepseek_v4_uses_acl_graph(input_params);
+    CHECK_GE(static_cast<int32_t>(kv_caches.size()),
+             static_cast<int32_t>(mtp_layers_.size()))
+        << "deepseek_v4_mtp requires kv_caches size >= mtp layer count";
+    if (acl_graph_forward) {
+      CHECK(input_params.attn_metadata)
+          << "[DeepseekV4Mtp] ACL graph requires prebuilt attention metadata";
+      CHECK(input_params.attention.device.new_cache_slots.defined())
+          << "[DeepseekV4Mtp] ACL graph requires persistent new_cache_slots";
+      CHECK(input_params.attention.device.block_tables.defined())
+          << "[DeepseekV4Mtp] ACL graph requires persistent block_tables";
+    }
     const bool is_graph_empty_dp_rank =
         acl_graph_forward && input_params.meta.actual_num_sequences == 0 &&
         input_params.meta.num_sequences > 0;
@@ -205,15 +218,15 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
           {0}, torch::TensorOptions().dtype(torch::kInt32).device(device_));
     }
 
-    torch::Tensor hidden_states = embed_tokens_(tokens);
     torch::Tensor previous_hidden_states =
         input_params.embedding.input_embedding;
-    if (!previous_hidden_states.defined() && is_empty_dp_rank) {
-      previous_hidden_states = hidden_states;
-    }
-    CHECK(previous_hidden_states.defined())
+    CHECK(previous_hidden_states.defined() || is_empty_dp_rank)
         << "input_params.embedding.input_embedding must be defined for MTP "
            "model";
+    torch::Tensor hidden_states = embed_tokens_(tokens);
+    if (!previous_hidden_states.defined()) {
+      previous_hidden_states = hidden_states;
+    }
 
     const torch::Device runtime_device = hidden_states.device();
 
@@ -228,10 +241,6 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
       CHECK(positions.defined() && positions.device() == runtime_device)
           << "[DeepseekV4Mtp] ACL graph requires positions on the runtime "
              "device";
-      CHECK(modified_input_params.attention.device.new_cache_slots.defined())
-          << "[DeepseekV4Mtp] ACL graph requires persistent new_cache_slots";
-      CHECK(modified_input_params.attention.device.block_tables.defined())
-          << "[DeepseekV4Mtp] ACL graph requires persistent block_tables";
     } else {
       tokens = maybe_to_device(tokens, runtime_device);
       positions = maybe_to_device(positions, runtime_device);
@@ -247,8 +256,6 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
     std::replace(dp_token_nums.begin(), dp_token_nums.end(), 0, 1);
 
     if (!modified_input_params.attn_metadata) {
-      CHECK(!acl_graph_forward)
-          << "[DeepseekV4Mtp] ACL graph requires prebuilt attention metadata";
       modified_input_params.attn_metadata =
           build_attention_metadata_for_forward(positions,
                                                modified_input_params);
@@ -266,9 +273,6 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
       }
     }
 
-    CHECK_GE(static_cast<int32_t>(kv_caches.size()),
-             static_cast<int32_t>(mtp_layers_.size()))
-        << "deepseek_v4_mtp requires kv_caches size >= mtp layer count";
     if (!modified_input_params.synchronize_draft_layer()) {
       return ModelOutput();
     }
@@ -378,8 +382,6 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
   void prepare_graph_forward_metadata(ModelGraphMetadataState* state,
                                       const torch::Tensor& positions,
                                       ModelParamsView& input_params) {
-    CHECK(state != nullptr)
-        << "[DeepseekV4Mtp] graph metadata state must be initialized";
     auto* dsa_state = dynamic_cast<DeepseekV4GraphMetadataState*>(state);
     CHECK(dsa_state != nullptr)
         << "[DeepseekV4Mtp] received incompatible graph metadata state";
@@ -400,28 +402,20 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
     std::replace(dp_token_nums.begin(), dp_token_nums.end(), 0, 1);
 
     auto attn_metadata = std::make_shared<layer::AttentionMetadata>(
-        layer::DSAMetadataBuilder::build(modified_input_params,
-                                         positions,
-                                         dsa_cos_sin_,
-                                         caches_info_,
-                                         group_infos_));
-    if (attn_metadata->dsa_metadata) {
-      auto& dsa = *attn_metadata->dsa_metadata;
-      if (dsa_hadamard_.defined()) {
-        dsa.hadamard = dsa_hadamard_;
-      }
-      DeepseekV4ModelImpl::copy_to_graph_packed_metadata_buffer(
-          dsa, dsa_state->dsa_metadata_persistent, positions.device());
-      prepare_for_forward(*attn_metadata,
-                          positions.device(),
-                          modified_input_params,
-                          /*pack_metadata=*/false,
-                          /*build_rope=*/false);
-    }
-    input_params.attn_metadata =
-        persist_graph_attention_metadata(*dsa_state, std::move(attn_metadata));
-    CHECK(input_params.attn_metadata)
-        << "[DeepseekV4Mtp] ACL graph requires DSA metadata";
+        layer::DSAMetadataBuilder::build(
+            modified_input_params, positions, caches_info_, group_infos_));
+    auto& dsa = *attn_metadata->dsa_metadata;
+    auto& persistent = dsa_state->dsa_metadata_persistent;
+    DeepseekV4ModelImpl::copy_to_graph_packed_metadata_buffer(
+        dsa, persistent, positions.device());
+    prepare_for_forward(*attn_metadata,
+                        positions.device(),
+                        modified_input_params,
+                        /*pack_metadata=*/false,
+                        /*build_rope=*/false);
+    dsa.start_pos = DeepseekV4ModelImpl::copy_to_persistent_tensor(
+        dsa.start_pos, persistent.start_pos);
+    input_params.attn_metadata = std::move(attn_metadata);
   }
 
  private:
@@ -464,22 +458,6 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
             {0, DSACacheType::SLIDING_WINDOW, 1, sliding_window}};
       }
     }
-  }
-
-  std::shared_ptr<layer::AttentionMetadata> persist_graph_attention_metadata(
-      DeepseekV4GraphMetadataState& state,
-      std::shared_ptr<layer::AttentionMetadata> metadata) const {
-    if (!metadata || !metadata->dsa_metadata) {
-      return metadata;
-    }
-
-    auto& dsa = *metadata->dsa_metadata;
-    auto& persistent = state.dsa_metadata_persistent;
-    dsa.attn_mask = DeepseekV4ModelImpl::copy_to_persistent_tensor(
-        dsa.attn_mask, persistent.attn_mask);
-    dsa.start_pos = DeepseekV4ModelImpl::copy_to_persistent_tensor(
-        dsa.start_pos, persistent.start_pos);
-    return metadata;
   }
 
   void fill_empty_dp_rank_input_params(ModelParamsView& params) const {
@@ -529,11 +507,8 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
     std::replace(dp_token_nums.begin(), dp_token_nums.end(), 0, 1);
 
     auto attn_metadata = std::make_shared<layer::AttentionMetadata>(
-        layer::DSAMetadataBuilder::build(modified_input_params,
-                                         positions,
-                                         dsa_cos_sin_,
-                                         caches_info_,
-                                         group_infos_));
+        layer::DSAMetadataBuilder::build(
+            modified_input_params, positions, caches_info_, group_infos_));
     if (attn_metadata->dsa_metadata) {
       prepare_for_forward(
           *attn_metadata, positions.device(), modified_input_params);
@@ -600,78 +575,8 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
   }
 
   void build_dsa_rope_metadata(layer::DSAMetadata& dsa) const {
-    if (!dsa_rotary_embedding_) {
-      return;
-    }
-
-    std::unordered_map<std::string, torch::Tensor> positions_map;
-    dsa.cos = torch::Tensor();
-    dsa.sin = torch::Tensor();
-    dsa.c4_cos = torch::Tensor();
-    dsa.c4_sin = torch::Tensor();
-    dsa.c128_cos = torch::Tensor();
-    dsa.c128_sin = torch::Tensor();
-    dsa.c4_input_cos = torch::Tensor();
-    dsa.c4_input_sin = torch::Tensor();
-    dsa.c128_input_cos = torch::Tensor();
-    dsa.c128_input_sin = torch::Tensor();
-
-    auto append_group_positions = [&positions_map](
-                                      const std::string& group,
-                                      const torch::Tensor& positions) {
-      if (!positions.defined() || positions.numel() == 0) {
-        return;
-      }
-      auto group_positions = positions;
-      if (group_positions.scalar_type() != torch::kInt64) {
-        group_positions = group_positions.to(torch::kInt64);
-      }
-      positions_map[group] = group_positions;
-    };
-
-    append_group_positions("default", dsa.input_positions);
-    append_group_positions("c4", dsa.c4_pad_positions);
-    append_group_positions("c128", dsa.c128_pad_positions);
-
-    if (!positions_map.empty()) {
-      auto group_cos_sin = dsa_rotary_embedding_->build(positions_map);
-
-      auto default_it = group_cos_sin.find("default");
-      if (default_it != group_cos_sin.end()) {
-        dsa.cos = default_it->second.first;
-        dsa.sin = default_it->second.second;
-      }
-
-      auto c4_it = group_cos_sin.find("c4");
-      if (c4_it != group_cos_sin.end()) {
-        dsa.c4_cos = c4_it->second.first;
-        dsa.c4_sin = c4_it->second.second;
-      }
-
-      auto c128_it = group_cos_sin.find("c128");
-      if (c128_it != group_cos_sin.end()) {
-        dsa.c128_cos = c128_it->second.first;
-        dsa.c128_sin = c128_it->second.second;
-      }
-    }
-
-    if (dsa.input_positions.defined() && dsa.input_positions.numel() > 0) {
-      auto input_positions = dsa.input_positions;
-      if (input_positions.scalar_type() != torch::kInt64) {
-        input_positions = input_positions.to(torch::kInt64);
-      }
-      auto input_group_cos_sin = dsa_rotary_embedding_->build(
-          {{"c4", input_positions}, {"c128", input_positions}});
-      auto c4_input_it = input_group_cos_sin.find("c4");
-      if (c4_input_it != input_group_cos_sin.end()) {
-        dsa.c4_input_cos = c4_input_it->second.first;
-        dsa.c4_input_sin = c4_input_it->second.second;
-      }
-      auto c128_input_it = input_group_cos_sin.find("c128");
-      if (c128_input_it != input_group_cos_sin.end()) {
-        dsa.c128_input_cos = c128_input_it->second.first;
-        dsa.c128_input_sin = c128_input_it->second.second;
-      }
+    if (dsa_rotary_embedding_) {
+      xllm::build_dsa_rope_metadata(*dsa_rotary_embedding_, dsa);
     }
   }
 
@@ -679,7 +584,7 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
                                   const ModelParamsView& params) const {
     const bool is_prefill = params.meta.q_max_seq_len > 1;
     layer::build_deepseek_v4_sparse_metadata(
-        dsa, params, model_args_, dp_local_tp_size_, is_prefill);
+        dsa, model_args_, dp_local_tp_size_, is_prefill);
   }
 
   void prepare_for_layer(layer::AttentionMetadata& attn_metadata,
@@ -732,7 +637,6 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
   }
 
   std::shared_ptr<layer::DeepseekV4RotaryEmbedding> dsa_rotary_embedding_;
-  torch::Tensor dsa_cos_sin_;
   torch::Tensor dsa_hadamard_;
 
   std::vector<std::vector<DSACacheInfo>> caches_info_;
@@ -765,7 +669,7 @@ class DeepseekV4MtpForCausalLMImpl final
     for (const auto& state_dict : loader->get_state_dicts()) {
       model_->load_state_dict(state_dict->get_dict_with_prefix(prefix));
     }
-    model_->verify_loaded_weights(prefix);
+    model_->verify_loaded_weights();
   }
 
   void load_lm_head(const StateDict& state_dict,

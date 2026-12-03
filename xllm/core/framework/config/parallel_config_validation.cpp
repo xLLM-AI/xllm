@@ -32,7 +32,6 @@ limitations under the License.
 #include "core/framework/model/model_args.h"
 #include "core/framework/model/model_type.h"
 #include "core/framework/parallel_state/parallel_topology.h"
-#include "core/kv_cache/layout/layerwise_split_layout.h"
 #include "core/platform/platform.h"
 #include "core/util/utils.h"
 #include "models/model_registry.h"
@@ -50,42 +49,54 @@ bool is_python_cp_compatible_graph_backend(std::string_view graph_backend) {
 
 }  // namespace
 
-void validate_layerwise_split_size_startup_config(const Options& options,
-                                                  const std::string& model_type,
-                                                  int32_t global_world_size) {
+void validate_layerwise_split_size_startup_config(
+    const Options& options,
+    const std::string& model_type) {
   const ParallelConfig& parallel_config = ParallelConfig::get_instance();
   const int32_t layerwise_split_size = parallel_config.layerwise_split_size();
-  validate_layerwise_split_size_config(layerwise_split_size);
+  CHECK_GE(layerwise_split_size, 1)
+      << "layerwise_split_size must be >= 1, got " << layerwise_split_size;
   if (layerwise_split_size <= 1) {
     return;
   }
 
-  CHECK_GE(options.dp_size(), 1) << "dp_size must be >= 1.";
-  CHECK_GT(global_world_size, 0) << "world_size must be > 0.";
-  const int32_t dp_cp_size = options.dp_size() * options.cp_size();
-  CHECK_EQ(global_world_size % dp_cp_size, 0)
-      << "world_size (" << global_world_size
-      << ") must be divisible by dp_size * cp_size (" << dp_cp_size << ").";
-  const int32_t attn_tp_size = global_world_size / dp_cp_size;
-  validate_layerwise_split_enablement(
-      layerwise_split_size, attn_tp_size, model_type);
-
-  CHECK_LE(options.host_blocks_factor(), 1.0)
-      << "layerwise_split_size > 1 does not support hierarchy host cache.";
+  CHECK(model_type == "deepseek_v32" || model_type == "glm_moe_dsa")
+      << "layerwise_split_size > 1 is only supported for deepseek_v32 and "
+         "glm_moe_dsa, got "
+      << model_type;
   CHECK_EQ(parallel_config.cp_size(), 1)
       << "layerwise_split_size > 1 does not support context parallelism.";
   CHECK_EQ(parallel_config.kv_split_size_effective(), 1)
       << "layerwise_split_size > 1 does not support KV split.";
+  const int32_t global_world_size = options.nnodes();
+  const int32_t dp_size = options.dp_size();
+  CHECK_GE(dp_size, 1) << "dp_size must be >= 1.";
+  CHECK_GT(global_world_size, 0) << "world_size must be > 0.";
+  CHECK_EQ(global_world_size % dp_size, 0)
+      << "world_size (" << global_world_size
+      << ") must be divisible by dp_size (" << dp_size << ").";
+  const int32_t attn_tp_size = global_world_size / dp_size;
+  CHECK_EQ(attn_tp_size % layerwise_split_size, 0)
+      << "attention tp size (" << attn_tp_size
+      << ") must be divisible by layerwise_split_size (" << layerwise_split_size
+      << ").";
+
+  CHECK_LE(options.host_blocks_factor(), 1.0)
+      << "layerwise_split_size > 1 does not support hierarchy host cache.";
 }
 
 std::optional<std::string> validate_context_parallel_config(
     const Options& options,
     EngineType engine_type,
-    const std::string& model_type,
-    int32_t global_world_size) {
+    const std::string& model_type) {
   if (options.cp_size() < 1) {
     return "cp_size must be greater than or equal to 1";
   }
+  if (options.cp_size() > 1 && options.dp_size() < 1) {
+    return "Context parallelism requires dp_size >= 1";
+  }
+
+  const int32_t global_world_size = options.nnodes();
 
   // Only existing text decoder implementations have CP/DCP contracts. A VLM
   // worker may execute these decoders without a vision encoder.
@@ -152,7 +163,6 @@ std::optional<std::string> validate_context_parallel_config(
           !LoadConfig::get_instance().enable_vmm_weights() &&
           !options.enable_disagg_pd() &&
           options.instance_role() == InstanceRole::DEFAULT &&
-          options.draft_model_path().value_or("").empty() &&
           options.num_speculative_tokens() == 0 &&
           ExecutionConfig::get_instance().enable_fia_decode() &&
           is_npu_model_dcp_capable(resolved_name);
@@ -171,6 +181,8 @@ std::optional<std::string> validate_context_parallel_config(
     return std::nullopt;
   }
 
+  const int64_t parallel_width =
+      static_cast<int64_t>(options.dp_size()) * options.cp_size();
   if (Platform::is_mlu()) {
     if (engine_type != EngineType::LLM && engine_type != EngineType::SSM) {
       return "MLU CP supports only LLM text generation";
@@ -182,7 +194,7 @@ std::optional<std::string> validate_context_parallel_config(
       return "MLU CP does not support model_type=" + model_type;
     }
 
-    if (global_world_size % (options.dp_size() * options.cp_size()) != 0) {
+    if (global_world_size % parallel_width != 0) {
       return "MLU CP requires world_size divisible by dp_size * cp_size "
              "(orthogonal PCP x TP layout)";
     }
@@ -271,13 +283,7 @@ std::optional<std::string> validate_context_parallel_config(
           !is_glm5_next_target_model_type(model_type)) {
         return "Python CP requires dp_size == 1";
       }
-      if (options.dp_size() < 1) {
-        return "Python CP requires dp_size >= 1";
-      }
-      const int64_t parallel_width =
-          static_cast<int64_t>(options.dp_size()) * options.cp_size();
-      if (global_world_size < 1 ||
-          static_cast<int64_t>(global_world_size) % parallel_width != 0) {
+      if (global_world_size < 1 || global_world_size % parallel_width != 0) {
         return "Python CP requires world_size divisible by dp_size * cp_size";
       }
       if (kv_split < 1 || options.cp_size() % kv_split != 0) {
@@ -354,13 +360,11 @@ std::optional<std::string> validate_context_parallel_config(
              "deepseek_v4_mtp, glm_moe_dsa, glm_moe_dsa_mtp are registered as "
              "CP-capable.";
     }
-    if (global_world_size % (options.dp_size() * options.cp_size()) != 0) {
+    if (global_world_size % parallel_width != 0) {
       return "NPU CP requires world_size divisible by dp_size * cp_size "
              "(orthogonal CP x TP layout)";
     }
-    const int32_t attn_tp_size =
-        global_world_size / (options.dp_size() * options.cp_size());
-    if (attn_tp_size < 1) {
+    if (global_world_size < parallel_width) {
       return "NPU CP requires attn_tp_size >= 1";
     }
     if (kv_split < 1 || options.cp_size() % kv_split != 0) {

@@ -263,7 +263,6 @@ def sparse_flash_attention_out(
     sparse_block_size: int,
     layout_query: str,
     layout_kv: str,
-    sparse_mode: int,
     output: torch.Tensor,
 ) -> torch.Tensor:
     """Attend to selected blocks and write the result to ``output``."""
@@ -281,7 +280,6 @@ def sparse_flash_attention_out(
         sparse_block_size,
         layout_query,
         layout_kv,
-        sparse_mode,
         output,
     )
     raise NotImplementedError(

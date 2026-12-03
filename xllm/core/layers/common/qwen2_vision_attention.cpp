@@ -187,12 +187,8 @@ void compute_qwen_vision_attention_fused(
                                                    /*block_table=*/std::nullopt,
                                                    actual_seq_lengths,
                                                    actual_seq_lengths,
-                                                   query.size(1),
-                                                   key.size(1),
                                                    scale,
-                                                   /*block_size=*/0,
-                                                   /*sparse_mode=*/0,
-                                                   "TND",
+                                                   /*is_decode=*/false,
                                                    /*softmax_lse_flag=*/false,
                                                    /*is_causal=*/false);
   output.copy_(std::get<0>(attention_result).view_as(output));

@@ -46,6 +46,9 @@ REGISTER_MODEL_ARGS(glm5_dspark, [&] {
   SET_ARG(num_nextn_predict_layers, 0);
   SET_ARG(tie_word_embeddings, false);
   LOAD_ARG_OR(markov_rank, "markov_rank", 256);
+  LOAD_SLIDING_WINDOW();
+  CHECK_EQ(args->sliding_window(), 0)
+      << "MLA DSpark only supports full attention";
 });
 
 }  // namespace xllm

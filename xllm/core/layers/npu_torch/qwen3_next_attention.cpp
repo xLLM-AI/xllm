@@ -131,6 +131,7 @@ Qwen3NextAttentionImpl::Qwen3NextAttentionImpl(const ModelContext& context,
                 head_dim_,
                 scaling_,
                 num_kv_heads_,
+                /*sliding_window=*/0,
                 /*enable_fia_decode=*/
                 should_enable_qwen3_5_fia_decode(args.model_type(),
                                                  context.enable_fia_decode()),

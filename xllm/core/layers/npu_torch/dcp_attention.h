@@ -17,10 +17,6 @@ limitations under the License.
 
 #include <torch/types.h>
 
-#include <cstdint>
-
-#include "layers/common/dcp_attention_merge.h"
-
 namespace xllm {
 
 class ProcessGroup;
@@ -29,14 +25,6 @@ namespace layer {
 
 struct AttentionMetadata;
 
-namespace detail {
-
-DcpAttentionResult merge_dcp_tnd_attention_shards(
-    const torch::Tensor& partial_outputs,
-    const torch::Tensor& partial_lse);
-
-}  // namespace detail
-
 // Replicated-GQA attention with cache pages striped across the DCP group.
 // The caller validates that group members own the same KV head.
 void dcp_decode(const torch::Tensor& query,
@@ -44,7 +32,6 @@ void dcp_decode(const torch::Tensor& query,
                 const torch::Tensor& key_cache,
                 const torch::Tensor& value_cache,
                 const AttentionMetadata& attention_metadata,
-                int64_t num_kv_heads,
                 double scale,
                 ProcessGroup& dcp_group);
 
@@ -55,7 +42,6 @@ void dcp_chunked_prefill(const torch::Tensor& query,
                          const torch::Tensor& key_cache,
                          const torch::Tensor& value_cache,
                          const AttentionMetadata& attention_metadata,
-                         int64_t num_kv_heads,
                          double scale,
                          ProcessGroup& dcp_group);
 

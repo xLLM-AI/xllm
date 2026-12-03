@@ -71,6 +71,7 @@ class Qwen3Config:
     vocab_size: int = 151936
     tie_word_embeddings: bool = True
     sliding_window: int = 0
+    causal: bool = True
     attention_bias: bool = False
     tp_size: int = 1
     tp_rank: int = 0
@@ -79,9 +80,6 @@ class Qwen3Config:
     layers_to_capture: tuple[int, ...] = ()
     mrope_section: Sequence[int] = ()
     rope_scaling: dict[str, Any] = field(default_factory=dict)
-
-    def __post_init__(self) -> None:
-        self.sliding_window = max(self.sliding_window, 0)
 
     @classmethod
     def from_dict(cls, d: dict) -> Qwen3Config:
@@ -112,7 +110,8 @@ class Qwen3Config:
             max_position_embeddings=int(pick("max_position_embeddings", default=40960)),
             vocab_size=int(pick("vocab_size", default=151936)),
             tie_word_embeddings=bool(pick("tie_word_embeddings", default=True)),
-            sliding_window=0 if d.get("use_sliding_window") is False else int(pick("sliding_window", default=0)),
+            sliding_window=pick("sliding_window", default=0),
+            causal=pick("causal", default=True),
             attention_bias=bool(pick("attention_bias", default=False)),
             tp_size=int(pick("tp_size", default=1)),
             tp_rank=int(pick("tp_rank", default=0)),
@@ -139,7 +138,6 @@ class Qwen3Attention(nn.Module):
         layer_id: int,
         dtype: torch.dtype,
         device: torch.device,
-        causal: bool = True,
     ) -> None:
         super().__init__()
         self.layer_id = layer_id
@@ -177,7 +175,7 @@ class Qwen3Attention(nn.Module):
             scale=self.head_dim**-0.5,
             sliding_window=cfg.sliding_window,
             layer_id=layer_id,
-            causal=causal,
+            causal=cfg.causal,
         )
 
     def forward(
@@ -224,15 +222,11 @@ class Qwen3Attention(nn.Module):
                 qkv,
                 num_heads_q=self.num_heads,
                 num_heads_k=self.num_kv_heads,
-                num_heads_v=self.num_kv_heads,
-                head_dim=self.head_dim,
                 eps=self.q_norm.eps,
                 q_weight=self.q_norm.weight,
                 k_weight=self.k_norm.weight,
                 cos_sin_cache=cos_sin_cache,
                 position_ids=positions,
-                cos=cos,
-                sin=sin,
             )
 
         attn_out = self.attn(q, k, v)
@@ -250,12 +244,11 @@ class Qwen3DecoderLayer(nn.Module):
         layer_id: int,
         dtype: torch.dtype,
         device: torch.device,
-        causal: bool = True,
     ) -> None:
         super().__init__()
         self.layer_id = layer_id
         self.input_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
-        self.self_attn = Qwen3Attention(cfg, layer_id, dtype, device, causal=causal)
+        self.self_attn = Qwen3Attention(cfg, layer_id, dtype, device)
         self.post_attention_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
         self.mlp = GatedMLP(
             cfg.hidden_size,
@@ -304,7 +297,6 @@ class Qwen3Model(nn.Module):
         dtype: torch.dtype,
         device: torch.device,
         *,
-        causal: bool = True,
         create_embedding: bool = True,
         decoder_layer_type: type[Qwen3DecoderLayer] = Qwen3DecoderLayer,
     ) -> None:
@@ -330,7 +322,7 @@ class Qwen3Model(nn.Module):
         )
         self.layers = cast(
             Sequence[Qwen3DecoderLayer],
-            nn.ModuleList(decoder_layer_type(cfg, i, dtype, device, causal=causal) for i in range(cfg.n_layers)),
+            nn.ModuleList(decoder_layer_type(cfg, i, dtype, device) for i in range(cfg.n_layers)),
         )
         self.norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
         self.aux_hidden_capture = AuxHiddenCapture(cfg.layers_to_capture)

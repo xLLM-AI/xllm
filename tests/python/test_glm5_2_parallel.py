@@ -1197,12 +1197,6 @@ def test_shared_moe_mega_moe_resolved_flag_requires_supported_topology(
     assert Glm52MoE._can_enable_mega_moe(cfg, device) is expected
 
 
-def test_shared_moe_mega_moe_ignores_speculative_token_count() -> None:
-    cfg = Glm52Config.from_dict(_config(enable_mega_moe=True, ep_size=4))
-    cfg.num_speculative_tokens = 4
-    assert Glm52MoE._can_enable_mega_moe(cfg, _npu_device()) is True
-
-
 def _patch_mega_moe_kernels(monkeypatch, grouped, mega, *, gate=None, ep_reduce=None) -> None:
     monkeypatch.setattr(deepseek_v32.kernels, "grouped_moe", grouped, raising=False)
     monkeypatch.setattr(deepseek_v32.kernels, "mega_moe", mega, raising=False)

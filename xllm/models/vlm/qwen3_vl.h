@@ -637,13 +637,9 @@ const ModelArgsLoader kQwen3VLModelArgsLoader = [](const JsonReader& json,
   LOAD_ARG_OR(n_kv_heads, "text_config.num_key_value_heads", 4);
   LOAD_ARG_OR(rms_norm_eps, "text_config.rms_norm_eps", 1e-06);
   LOAD_ARG_OR(rope_theta, "text_config.rope_theta", 5000000.0f);
-  SET_ARG(sliding_window,
-          json.value_or<bool>(
-              std::vector<std::string>{"use_sliding_window",
-                                       "text_config.use_sliding_window"},
-              /*default_value=*/false)
-              ? json.value_or<int32_t>("text_config.sliding_window", 32768)
-              : 0);
+  LOAD_SLIDING_WINDOW(
+      /*enabled_default_window=*/32768,
+      /*window_keys=*/{"text_config.sliding_window", "sliding_window"});
   LOAD_ARG_OR(tie_word_embeddings, "text_config.tie_word_embeddings", false);
   LOAD_ARG(rope_scaling_mrope_section,
            "text_config.rope_scaling.mrope_section");

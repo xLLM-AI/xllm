@@ -28,7 +28,6 @@ from xllm_kernel.ops.kv_cache import update_decode_graph_metadata
 _MIN_PAD_HEAD_DIM = 64
 _MAX_PAD_HEAD_DIM = 128
 _FIA_BLOCK_SIZE = 128
-_FIA_FULL_ATTENTION_TOKENS = 2147483647
 
 
 def vision_fusion_attention(
@@ -76,9 +75,6 @@ def vision_fusion_attention(
             num_key_value_heads=k.shape[1],
             num_heads=num_heads,
             scale=scale,
-            sparse_mode=0,
-            pre_tokens=_FIA_FULL_ATTENTION_TOKENS,
-            next_tokens=_FIA_FULL_ATTENTION_TOKENS,
         )
         return output[..., :head_dim]
 

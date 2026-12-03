@@ -72,27 +72,6 @@ def test_config_requires_positive_markov_rank() -> None:
         _config(markov_rank=0)
 
 
-@pytest.mark.parametrize("non_causal", [None, False, True])
-def test_windowed_dspark_keeps_checkpoint_block_visibility(non_causal: bool | None) -> None:
-    config = _config_dict(sliding_window=2048)
-    if non_causal is not None:
-        config["sliding_window_non_causal"] = non_causal
-    model = Qwen3DSparkForCausalLM(config)
-    attention = model.model.layers[0].self_attn.attn
-    assert attention.causal == (not non_causal)
-    assert attention.sliding_window == 2048
-
-
-@pytest.mark.parametrize(("window", "use_window"), [(None, True), (0, True), (-1, True), (2048, False)])
-def test_disabled_window_keeps_dspark_full_block_visibility(window: int | None, use_window: bool) -> None:
-    model = Qwen3DSparkForCausalLM(
-        _config_dict(sliding_window=window, use_sliding_window=use_window, sliding_window_non_causal=False)
-    )
-    attention = model.model.layers[0].self_attn.attn
-    assert attention.sliding_window == 0
-    assert not attention.causal
-
-
 def _checkpoint_tensors() -> dict[str, torch.Tensor]:
     return {
         "fc.weight": torch.eye(4),

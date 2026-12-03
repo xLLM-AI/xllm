@@ -118,10 +118,9 @@ bool SparseAttnSharedkvMetadataCpuKernel::CheckSingleParam() {
     return false;
   }
   // ori_mask_mode 校验
-  if (oriMaskMode_ != static_cast<uint32_t>(SparseMode::DEFAULT_MASK) &&
-      oriMaskMode_ != static_cast<uint32_t>(SparseMode::RIGHT_DOWN_CAUSAL) &&
-      oriMaskMode_ != static_cast<uint32_t>(SparseMode::BAND)) {
-    KERNEL_LOG_ERROR("ori_mask_mode should be 4, but got %d", oriMaskMode_);
+  if (oriMaskMode_ != 0 && oriMaskMode_ != 3 && oriMaskMode_ != 4) {
+    KERNEL_LOG_ERROR(/*format=*/"ori_mask_mode should be 0/3/4, but got %d",
+                     oriMaskMode_);
     return false;
   }
   // ori_win_left 校验
@@ -258,20 +257,6 @@ ValidSocVersion SparseAttnSharedkvMetadataCpuKernel::ProcessSocVersion() {
 
 bool SparseAttnSharedkvMetadataCpuKernel::ParamsInit() {
   batchSize_ = GetQueryBatchSize();
-  auto mode = static_cast<SparseMode>(oriMaskMode_);
-  if (mode == SparseMode::DEFAULT_MASK) {
-    preToken_ = INT64_MAX;
-    nextToken_ = INT64_MAX;
-    attentionMode_ = 0;
-  } else if (mode == SparseMode::RIGHT_DOWN_CAUSAL) {
-    preToken_ = INT64_MAX;
-    nextToken_ = 0;
-    attentionMode_ = 1;
-  } else {  // SparseMode = 4
-    preToken_ = (winLeft_ > -1) ? winLeft_ : INT64_MAX;
-    nextToken_ = 0;
-    attentionMode_ = 1;
-  }
   isS1G_ = (layoutQuery_ == "BSND" || layoutQuery_ == "BSH" ||
             layoutQuery_ == "TND");
   groupSize_ = queryHeadNum_ / kvHeadNum_;
@@ -352,36 +337,6 @@ void SparseAttnSharedkvMetadataCpuKernel::CalcSplitInfo(
   return;
 }
 
-int64_t SparseAttnSharedkvMetadataCpuKernel::CalcPreTokenLeftUp(
-    uint32_t s1Size,
-    uint32_t s2Size) {
-  auto mode = static_cast<SparseMode>(oriMaskMode_);
-  if (mode == SparseMode::BAND) {
-    return static_cast<int64_t>(s1Size) - static_cast<int64_t>(s2Size) +
-           preToken_;
-  }
-  return preToken_;
-}
-
-int64_t SparseAttnSharedkvMetadataCpuKernel::CalcNextTokenLeftUp(
-    uint32_t s1Size,
-    uint32_t s2Size) {
-  auto mode = static_cast<SparseMode>(oriMaskMode_);
-  switch (mode) {
-    case SparseMode::DEFAULT_MASK:
-    case SparseMode::ALL_MASK:
-    case SparseMode::LEFT_UP_CAUSAL:
-      return nextToken_;
-    case SparseMode::RIGHT_DOWN_CAUSAL:
-      return static_cast<int64_t>(s2Size) - static_cast<int64_t>(s1Size);
-    case SparseMode::BAND:
-      return static_cast<int64_t>(s2Size) - static_cast<int64_t>(s1Size) +
-             nextToken_;
-    default:
-      return nextToken_;
-  }
-}
-
 int64_t SparseAttnSharedkvMetadataCpuKernel::WinCalcCost(uint32_t basicM,
                                                          uint32_t basicS2) {
   uint32_t winAlignCoefM = 16U;
@@ -450,8 +405,7 @@ Range<int64_t> SparseAttnSharedkvMetadataCpuKernel::CalcS2TokenRange(
     return std::make_pair(0, 0);
   }
 
-  // no mask
-  if (!attentionMode_) {  // attentionMaskFlag ?
+  if (oriMaskMode_ == 0) {
     return std::make_pair(0, static_cast<int64_t>(batchCache.s2Size) - 1);
   }
 
@@ -490,17 +444,15 @@ Range<int64_t> SparseAttnSharedkvMetadataCpuKernel::CalcS2TokenRange(
 
 void SparseAttnSharedkvMetadataCpuKernel::CalcBatchCache(
     uint32_t bIdx,
-    const SplitContext& splitContext,
     BatchCache& batchCache) {
-  const SplitInfo& splitInfo = splitContext.splitInfo;
-
   batchCache.bIdx = bIdx;
   batchCache.s1Size = GetS1SeqSize(bIdx);
   batchCache.s2Size = GetS2SeqSize(bIdx);
+  const int64_t query_kv_offset =
+      static_cast<int64_t>(batchCache.s1Size) - batchCache.s2Size;
   batchCache.preTokenLeftUp =
-      CalcPreTokenLeftUp(batchCache.s1Size, batchCache.s2Size);
-  batchCache.nextTokenLeftUp =
-      CalcNextTokenLeftUp(batchCache.s1Size, batchCache.s2Size);
+      oriMaskMode_ == 4 ? query_kv_offset + winLeft_ : INT64_MAX;
+  batchCache.nextTokenLeftUp = -query_kv_offset;
 }
 
 void SparseAttnSharedkvMetadataCpuKernel::CalcWinS1GCache(
@@ -703,7 +655,7 @@ void SparseAttnSharedkvMetadataCpuKernel::CalcBatchCost(
 
   BatchCache bCache;
   S1GCache s1GCache;
-  CalcBatchCache(bIdx, splitContext, bCache);
+  CalcBatchCache(bIdx, bCache);
   for (uint32_t s1GIdx = 0; s1GIdx < splitInfo.s1GBaseNum[bIdx]; s1GIdx++) {
     CalcS1GCache(s1GIdx, splitContext, bCache, s1GCache);
     costInfo.bN2CostOfEachBatch[bIdx] += s1GCache.s1GCost;
@@ -765,8 +717,7 @@ void SparseAttnSharedkvMetadataCpuKernel::AssignByBatch(
     // next batch
     if (assignContext.curBN2Idx / kvHeadNum_ != assignContext.curBIdx) {
       assignContext.curBIdx = assignContext.curBN2Idx / kvHeadNum_;
-      CalcBatchCache(
-          assignContext.curBIdx, splitContext, assignContext.batchCache);
+      CalcBatchCache(assignContext.curBIdx, assignContext.batchCache);
     }
 
     assignContext.bN2Cost = costInfo.bN2CostOfEachBatch[assignContext.curBIdx];
@@ -955,8 +906,7 @@ void SparseAttnSharedkvMetadataCpuKernel::UpdateCursor(
 
   // Update Cache
   if (UpdateBatch) {
-    CalcBatchCache(
-        assignContext.curBIdx, splitContext, assignContext.batchCache);
+    CalcBatchCache(assignContext.curBIdx, assignContext.batchCache);
     assignContext.bN2Cost = costInfo.bN2CostOfEachBatch[assignContext.curBIdx];
     assignContext.bN2Block =
         costInfo.bN2BlockOfEachBatch[assignContext.curBIdx];
@@ -1051,7 +1001,7 @@ void SparseAttnSharedkvMetadataCpuKernel::CalcSplitPlan(
   assignContext.unassignedCost = costInfo.totalCost;
   assignContext.bN2Cost = costInfo.bN2CostOfEachBatch[assignContext.curBIdx];
   assignContext.bN2Block = costInfo.bN2BlockOfEachBatch[assignContext.curBIdx];
-  CalcBatchCache(assignContext.curBIdx, splitContext, assignContext.batchCache);
+  CalcBatchCache(assignContext.curBIdx, assignContext.batchCache);
   CalcS1GCache(assignContext.curS1GIdx,
                splitContext,
                assignContext.batchCache,

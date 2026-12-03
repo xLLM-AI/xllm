@@ -189,10 +189,10 @@ inline bool load_deepseek_v41_model_args(const JsonReader& json,
   LOAD_ARG(compress_ratios, "text_config.compress_ratios");
   LOAD_ARG_OR(
       compress_rope_theta, "text_config.compress_rope_theta", 160000.0f);
-  LOAD_ARG_OR_FUNC(
-      sliding_window, /*json_name=*/"text_config.window_size", [&] {
-        return json.value_or<int32_t>("text_config.sliding_window", 128);
-      });
+  LOAD_SLIDING_WINDOW(
+      /*enabled_default_window=*/std::nullopt,
+      /*window_keys=*/{"text_config.window_size", "text_config.sliding_window"},
+      /*default_window=*/128);
 
   LOAD_ARG_OR(index_head_dim, "text_config.index_head_dim", 128);
   LOAD_ARG_OR(index_n_heads, "text_config.index_n_heads", 32);

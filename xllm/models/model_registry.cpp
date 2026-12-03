@@ -18,6 +18,7 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include <algorithm>
 #include <iostream>
 #include <unordered_set>
 #include <utility>
@@ -74,6 +75,31 @@ namespace {
 }  // anonymous namespace
 
 namespace xllm {
+
+int32_t load_sliding_window(const JsonReader& json,
+                            std::optional<int32_t> enabled_default_window,
+                            std::initializer_list<const char*> window_keys,
+                            int32_t default_window) {
+  for (const char* key : {"use_sliding_window",
+                          "text_config.use_sliding_window",
+                          "transformer_layer_config.use_sliding_window"}) {
+    const auto* enabled = json.resolve(key);
+    if (enabled == nullptr || enabled->is_null() || enabled->is_object()) {
+      continue;
+    }
+    if (!enabled->is_boolean() || !enabled->get<bool>()) {
+      return default_window;
+    }
+    default_window = enabled_default_window.value_or(default_window);
+    break;
+  }
+  for (const char* key : window_keys) {
+    if (const auto window = json.value<int32_t>(key)) {
+      return std::max(/*a=*/0, *window);
+    }
+  }
+  return default_window;
+}
 
 namespace {
 

@@ -100,7 +100,6 @@ class StaticGraphAttentionMetadata:
     # KV rows address either individual tokens or complete query requests.
     decode_kv_per_request: bool = False
     decode_query_width: int | None = None
-    num_speculative_tokens: int = 0
     is_target_verify: bool = False
     local_slot_mapping: torch.Tensor | None = None
     kv_split_size: int = 1

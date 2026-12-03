@@ -180,8 +180,6 @@ void register_attention_metadata_views(py::module_& module) {
                              &PyAttentionMetadataView::decode_kv_per_request)
       .def_property_readonly("decode_query_width",
                              &PyAttentionMetadataView::decode_query_width)
-      .def_property_readonly(/*name=*/"num_speculative_tokens",
-                             &PyAttentionMetadataView::num_speculative_tokens)
       .def_property_readonly(/*name=*/"is_target_verify",
                              &PyAttentionMetadataView::is_target_verify)
       .def_property_readonly("is_dummy", &PyAttentionMetadataView::is_dummy);
@@ -258,13 +256,17 @@ PyAttentionMetadataView::PyAttentionMetadataView(
     // A dummy rank has no logical requests, but executes one complete block.
     decode_query_width_ = static_cast<int32_t>(batch.num_tokens);
   }
-  if (params.meta.batch_forward_type.is_decode() && !is_draft_engine) {
-    const int32_t num_requests =
-        batch.num_reqs > 0 ? batch.num_reqs : params.meta.num_sequences;
-    is_target_verify_ =
-        num_requests > 0 && (metadata_->max_query_len > 1 ||
-                             (metadata_->slot_mapping.defined() &&
-                              metadata_->slot_mapping.numel() > num_requests));
+  if (!is_draft_engine) {
+    dp_global_kv_max_seq_lens_ = params.parallel.dp_global_kv_max_seq_lens;
+    if (params.meta.batch_forward_type.is_decode()) {
+      const int32_t num_requests =
+          batch.num_reqs > 0 ? batch.num_reqs : params.meta.num_sequences;
+      is_target_verify_ = metadata_->expanded_decode.enabled ||
+                          (num_requests > 0 &&
+                           (metadata_->max_query_len > 1 ||
+                            (metadata_->slot_mapping.defined() &&
+                             metadata_->slot_mapping.numel() > num_requests)));
+    }
   }
   if (!params.multi_block_tables.empty()) {
     new_cache_slots_host_values_ = params.attention.host.new_cache_slots;
@@ -301,11 +303,10 @@ PyAttentionMetadataView::PyAttentionMetadataView(
   // contribute the model's complete dummy input, which may be a draft block.
   dp_execution_token_counts_ = params.parallel.dp_global_token_nums;
   dp_global_sequence_nums_ = params.parallel.dp_global_sequence_nums;
-  dp_global_kv_max_seq_lens_ = params.parallel.dp_global_kv_max_seq_lens;
   std::replace(dp_execution_token_counts_.begin(),
                dp_execution_token_counts_.end(),
                /*old_value=*/0,
-               metadata_->num_speculative_tokens + 1);
+               params.meta.num_speculative_tokens + 1);
   dp_is_decode_ = params.parallel.dp_is_decode;
   if (params.enable_graph && raw_dp_execution_token_counts_.empty()) {
     // Prepared ordinary decode has one token per actual sequence, before
@@ -580,10 +581,6 @@ py::object PyAttentionMetadataView::num_accepted_tokens() const {
 const std::vector<int64_t>&
 PyAttentionMetadataView::num_accepted_tokens_host_values() const {
   return num_accepted_tokens_host_values_;
-}
-
-int32_t PyAttentionMetadataView::num_speculative_tokens() const {
-  return metadata_->num_speculative_tokens;
 }
 
 bool PyAttentionMetadataView::is_dummy() const { return metadata_->is_dummy; }

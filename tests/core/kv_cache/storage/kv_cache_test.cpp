@@ -638,7 +638,6 @@ TEST(KVCacheTest, DeepSeekV4FourDimCachesUseDeviceLayout) {
       .block_size(kBlockSize)
       .head_dim(kHeadDim)
       .index_head_dim(kIndexHeadDim)
-      .window_size(/*window_size=*/512)
       .compress_ratios({1, 4, 128});
 
   std::vector<KVCache> caches;
@@ -719,7 +718,6 @@ TEST(KVCacheTest, DeepSeekV4DSparkUsesGroupedSwaCaches) {
       .block_size(kBlockSize)
       .head_dim(kHeadDim)
       .index_head_dim(8)
-      .window_size(/*window_size=*/512)
       .compress_ratios({1, 1, 1});
 
   std::vector<KVCache> caches;
@@ -763,7 +761,6 @@ TEST(KVCacheTest, DeepSeekV41TokenGroupsUseModelDtypeIndexCache) {
       .block_size(kBlockSize)
       .head_dim(kHeadDim)
       .index_head_dim(kIndexHeadDim)
-      .window_size(128)
       .compress_ratios({0, 0, 2, 2, 1, 1})
       .kv_source_layer_ids({2, 4});
 
@@ -1097,7 +1094,6 @@ TEST(KVCacheTest, DeepSeekV4UsesInjectedAllocatorForTransferableOwners) {
       .block_size(2)
       .head_dim(8)
       .index_head_dim(4)
-      .window_size(4)
       .compress_ratios({1, 4, 128})
       .tensor_allocator(allocator);
 
@@ -1504,7 +1500,6 @@ TEST_F(HostKVCacheTest, HostKVCacheDeepSeekV4PerBlockType) {
       .block_size(kBlockSize)
       .head_dim(kHeadDim)
       .index_head_dim(kIndexHeadDim)
-      .window_size(/*window_size=*/512)
       .compress_ratios({1, 4, 128})
       .host_blocks_factor(kHostFactor);
 

@@ -760,9 +760,6 @@ class ExecutionMetadataSource(Protocol):
         """Positive uniform query width, or None when no uniform layout exists."""
         ...
 
-    @property
-    def num_speculative_tokens(self) -> int: ...
-
 
 class AttentionMetadata(ExecutionMetadataSource, Protocol):
     prepared_attention_state: object | None

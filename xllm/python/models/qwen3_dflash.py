@@ -47,10 +47,13 @@ class DFlashQwen3Config(Qwen3Config):
 
     draft_vocab_size: int = 0
     world_size: int = 1
+    causal: bool = False
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> DFlashQwen3Config:
         normalized_config = dict(d)
+        if normalized_config.get("causal") is None:
+            normalized_config["causal"] = cls.causal
         rope_parameters = d.get("rope_parameters") or {}
         if normalized_config.get("rope_theta") is None:
             normalized_config["rope_theta"] = rope_parameters.get("rope_theta")
@@ -144,13 +147,11 @@ class DFlashQwen3Model(Qwen3Model):
         device: torch.device,
         *,
         decoder_layer_type: type[Qwen3DecoderLayer] = Qwen3DecoderLayer,
-        causal: bool = False,
     ) -> None:
         super().__init__(
             cfg,
             dtype,
             device,
-            causal=causal,
             create_embedding=False,
             decoder_layer_type=decoder_layer_type,
         )

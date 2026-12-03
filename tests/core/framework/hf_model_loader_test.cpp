@@ -20,9 +20,11 @@ limitations under the License.
 #include <fstream>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 
@@ -435,20 +437,26 @@ TEST_F(HFModelLoaderBackendTest, Glm5DSparkSpeculatorsArgsPreserveMlaGeometry) {
 }
 #endif
 
-TEST_F(HFModelLoaderBackendTest, Qwen3DSparkPreservesSlidingWindowVisibility) {
-  for (const auto& [sliding_window, expected_window] :
-       {std::pair{2048, 2048}, std::pair{-1, 0}}) {
-    std::ofstream(model_path_ / "config.json")
-        << nlohmann::json{{"speculators_model_type", "dspark"},
-                          {"sliding_window_non_causal", true},
-                          {"transformer_layer_config",
-                           {{"model_type", "qwen3"},
-                            {"sliding_window", sliding_window},
-                            {"use_sliding_window", true}}}};
-    ModelArgs args;
-    ASSERT_TRUE(load_hf_model_args(model_path_, /*backend=*/"llm", &args));
-    EXPECT_EQ(args.sliding_window(), expected_window);
-    EXPECT_TRUE(args.sliding_window_non_causal());
+TEST_F(HFModelLoaderBackendTest, Qwen3DSparkLoadsSlidingWindow) {
+  const auto adapt_args =
+      build_draft_model_args_adapter(/*algorithm=*/"dspark", /*model_impl=*/{});
+  using Case = std::tuple<int32_t, std::optional<bool>, int32_t>;
+  for (const auto& [sliding_window, causal, expected_window] :
+       {Case{2048, std::nullopt, 2048}, Case{-1, true, 0}}) {
+    nlohmann::json layer_config{{"model_type", "qwen3"},
+                                {"use_sliding_window", true},
+                                {"sliding_window", sliding_window}};
+    if (causal) {
+      layer_config["causal"] = *causal;
+    }
+    std::ofstream(model_path_ / "config.json") << nlohmann::json{
+        {"speculators_model_type", "dspark"},
+        {"transformer_layer_config", std::move(layer_config)}};
+    auto loader = ModelLoader::create(
+        model_path_.string(), /*backend=*/"llm", adapt_args);
+    EXPECT_EQ(loader->model_args().sliding_window(), expected_window);
+    EXPECT_EQ(loader->model_args().attention_args().causal(),
+              causal.value_or(false));
   }
 }
 
@@ -722,7 +730,7 @@ TEST(HFModelLoaderTest, Phi3Mini4KConfigPreservesLogicalDimensions) {
   EXPECT_EQ(args.max_position_embeddings(), 4096);
   EXPECT_FLOAT_EQ(args.rms_norm_eps(), 1e-5f);
   EXPECT_FLOAT_EQ(args.rope_theta(), 10000.0f);
-  EXPECT_EQ(args.sliding_window(), 2047);
+  EXPECT_EQ(args.sliding_window(), 2048);
   EXPECT_EQ(args.bos_token_id(), 1);
   EXPECT_EQ(args.eos_token_id(), 32000);
   EXPECT_EQ(args.pad_token_id(), 32000);

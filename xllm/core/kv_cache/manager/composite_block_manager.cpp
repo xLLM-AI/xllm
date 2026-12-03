@@ -349,7 +349,7 @@ CompositeBlockManager::PartitionMap build_composite_partitions(
       CHECK_GT(options.swa_num_blocks(), 0u)
           << "swa_num_blocks must be provided by the KV cache estimator";
       opts.num_blocks(options.swa_num_blocks())
-          .sliding_window_size(partition.window_size());
+          .sliding_window_size(partition.sliding_window());
       leaf = std::make_unique<SlidingWindowBlockManager>(opts);
     } else {
       opts.num_blocks(options.num_blocks() / partition.compression_ratio());
