@@ -102,6 +102,7 @@ PYBIND11_MODULE(xllm_export, m) {
       .def_readwrite("enable_disagg_pd", &Options::enable_disagg_pd_)
       .def_readwrite("enable_schedule_overlap",
                      &Options::enable_schedule_overlap_)
+      .def_readwrite("reasoning_parser", &Options::reasoning_parser_)
       .def_readwrite("instance_role", &Options::instance_role_)
       .def_readwrite("kv_cache_transfer_mode",
                      &Options::kv_cache_transfer_mode_)

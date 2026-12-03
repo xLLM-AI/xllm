@@ -194,6 +194,7 @@ class Options {
 
   PROPERTY(std::optional<std::string>, tool_call_parser);
 
+  // Missing or empty parser names leave default reasoning disabled.
   PROPERTY(std::optional<std::string>, reasoning_parser);
 
   PROPERTY(std::string, priority_strategy) = "fcfs";
