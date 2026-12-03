@@ -21,8 +21,10 @@ limitations under the License.
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <future>
 #include <limits>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <unordered_set>
@@ -36,6 +38,7 @@ limitations under the License.
 #include "core/kv_cache/block/sliding_window_block_manager.h"
 #include "core/kv_cache/manager/block_manager_pool.h"
 #include "core/kv_cache/manager/composite_block_manager.h"
+#include "core/kv_cache/manager/host_cache_offload_coordinator.h"
 #include "core/kv_cache/manager/host_cache_restore_coordinator.h"
 #include "core/kv_cache/storage/vmm_kv_page_allocator.h"
 #include "core/util/scope_guard.h"
@@ -91,6 +94,11 @@ class HierarchyPoolTestPeer final {
     pool.drain_prefetch_completions();
   }
 
+  static std::unique_ptr<HostCacheOffloadCoordinator> take_offload_coordinator(
+      HierarchyBlockManagerPool& pool) {
+    return std::move(pool.host_cache_offload_coordinator_);
+  }
+
   static void collect_offload_pairs(HierarchyBlockManagerPool& pool,
                                     Sequence* sequence) {
     pool.collect_offload_pairs(sequence);
@@ -99,7 +107,7 @@ class HierarchyPoolTestPeer final {
   static size_t pending_offload_pair_count(
       const HierarchyBlockManagerPool& pool) {
     size_t count = 0;
-    for (const auto& queue : pool.offload_block_pair_queues_) {
+    for (const auto& queue : pool.host_cache_offload_coordinator_->pending_) {
       count += queue.size_approx();
     }
     return count;
@@ -108,11 +116,12 @@ class HierarchyPoolTestPeer final {
   static size_t pending_offload_pair_count(
       const HierarchyBlockManagerPool& pool,
       int32_t dp_rank) {
-    return pool.offload_block_pair_queues_.at(dp_rank).size_approx();
+    return pool.host_cache_offload_coordinator_->pending_.at(dp_rank)
+        .size_approx();
   }
 
   static void release_pending_offload_pairs(HierarchyBlockManagerPool& pool) {
-    for (auto& queue : pool.offload_block_pair_queues_) {
+    for (auto& queue : pool.host_cache_offload_coordinator_->pending_) {
       std::shared_ptr<OffloadBlockPair> pair;
       while (queue.try_dequeue(pair)) {
         pair.reset();
@@ -124,7 +133,7 @@ class HierarchyPoolTestPeer final {
       HierarchyBlockManagerPool& pool,
       int32_t dp_rank = 0) {
     std::vector<OffloadBlockPair> snapshot;
-    auto& queue = pool.offload_block_pair_queues_.at(dp_rank);
+    auto& queue = pool.host_cache_offload_coordinator_->pending_.at(dp_rank);
     std::shared_ptr<OffloadBlockPair> pair;
     while (queue.try_dequeue(pair)) {
       if (pair != nullptr) {
@@ -247,6 +256,10 @@ class DeferredOffloadCoordinator final : public KVTransferCoordinatorBase {
 
   void finish_worker(size_t index, bool success) {
     promises_.at(index).setValue(success ? count_ : 0u);
+  }
+
+  void fail_worker(size_t index) {
+    promises_.at(index).setException(std::runtime_error("offload RPC failed"));
   }
 
  private:
@@ -772,6 +785,7 @@ TEST_F(HierarchyBlockManagerPoolTest,
     EXPECT_EQ(allocator.unmapping_count(), 0u);
 
     coordinator->finish_worker(0, success);
+    pool.drain_prefetch_completions();
     EXPECT_FALSE(pool.has_pending_async_block_release());
     EXPECT_EQ(host_leaf->num_blocks_in_prefix_cache(), success ? 6u : 0u);
     // Seven usable blocks force eviction across both physical pages. The
@@ -1112,6 +1126,7 @@ TEST_F(HierarchyBlockManagerPoolTest,
     EXPECT_EQ(HierarchyPoolTestPeer::pending_offload_pair_count(pool), 3u);
     pool.transfer_blocks();
     coordinator->finish_worker(0, true);
+    pool.drain_prefetch_completions();
     EXPECT_FALSE(pool.has_pending_async_block_release());
     EXPECT_EQ(HierarchyPoolTestPeer::host_leaves(pool)
                   .at(BlockType::KV)
@@ -1149,6 +1164,8 @@ TEST_F(HierarchyBlockManagerPoolTest,
       pool.transfer_blocks();
       EXPECT_EQ(host_count(), 0);
       coordinator->finish_worker(/*index=*/0, success);
+      EXPECT_EQ(host_count(), 0);
+      pool.drain_prefetch_completions();
       EXPECT_EQ(host_count(), success ? 4 : 0);
       EXPECT_FALSE(pool.has_pending_async_block_release());
       evict_device_prefix_cache(pool);
@@ -1171,6 +1188,7 @@ TEST_F(HierarchyBlockManagerPoolTest,
   sequence.kv_state().set_kv_cache_tokens_num(tokens.size());
   pool.deallocate(&sequence);
   pool.transfer_blocks();
+  pool.drain_prefetch_completions();
   const nlohmann::json state = journal->read("", 0);
   ASSERT_EQ(state["events"].size(), 2);
   for (const auto& event : state["events"]) {
@@ -2444,6 +2462,20 @@ TEST_F(HierarchyBlockManagerPoolTest,
         EXPECT_EQ(entry.leaf->num_blocks_in_prefix_cache(), 0u);
       }
       coordinator->finish_worker(/*index=*/1, /*success=*/true);
+      EXPECT_TRUE(pool.has_pending_async_block_release());
+      for (const auto& [type, entry] : host_leaves) {
+        EXPECT_EQ(entry.leaf->num_blocks_in_prefix_cache(), 0u);
+      }
+      const auto commit_start = std::chrono::steady_clock::now();
+      pool.drain_prefetch_completions();
+      const int64_t commit_us =
+          std::chrono::duration_cast<std::chrono::microseconds>(
+              std::chrono::steady_clock::now() - commit_start)
+              .count();
+      // Record scheduler-thread publication cost separately from physical DMA.
+      RecordProperty(
+          typed ? "grouped_offload_commit_us" : "dense_offload_commit_us",
+          std::to_string(commit_us));
       EXPECT_FALSE(pool.has_pending_async_block_release());
       for (const auto& [type, entry] : host_leaves) {
         EXPECT_EQ(entry.leaf->num_used_blocks(), 0u);
@@ -2460,6 +2492,136 @@ TEST_F(HierarchyBlockManagerPoolTest,
       pool.deallocate(&hit);
     }
   }
+}
+
+TEST_F(HierarchyBlockManagerPoolTest,
+       OffloadWorkerCompletionWaitsForSchedulerPublication) {
+  auto coordinator = std::make_shared<DeferredOffloadCoordinator>();
+  HierarchyBlockManagerPool pool(make_flat_kv_options(), coordinator);
+  BlockManager* host =
+      HierarchyPoolTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
+  const std::vector<int32_t> tokens(257, 79);
+  {
+    Sequence sequence = make_test_sequence(/*index=*/0, tokens);
+    ASSERT_TRUE(pool.allocate(&sequence, tokens.size()));
+    sequence.kv_state().set_kv_cache_tokens_num(256);
+    pool.deallocate(&sequence);
+  }
+  pool.transfer_blocks();
+  std::thread worker([&] { coordinator->finish_worker(0, true); });
+  worker.join();
+  EXPECT_EQ(host->num_blocks_in_prefix_cache(), 0u);
+  EXPECT_EQ(host->num_used_blocks(), 2u);
+  EXPECT_TRUE(pool.has_pending_async_block_release());
+  size_t notifications = 0;
+  pool.set_prefetch_completion_callback([&] { ++notifications; });
+  EXPECT_EQ(notifications, 1u);
+  pool.drain_prefetch_completions();
+  EXPECT_EQ(host->num_blocks_in_prefix_cache(), 2u);
+  EXPECT_EQ(host->num_used_blocks(), 0u);
+  EXPECT_FALSE(pool.has_pending_async_block_release());
+}
+
+TEST_F(HierarchyBlockManagerPoolTest,
+       OffloadLeaseRetiresBeforeTheFinalIndependentAlias) {
+  auto coordinator = std::make_shared<DeferredOffloadCoordinator>();
+  HierarchyBlockManagerPool pool(make_flat_kv_options(), coordinator);
+  Sequence sequence = make_test_sequence(0, std::vector<int32_t>(257, 83));
+  ASSERT_TRUE(pool.allocate(&sequence, /*num_tokens=*/128));
+  sequence.kv_state().set_kv_cache_tokens_num(128);
+  ASSERT_TRUE(pool.allocate(&sequence, /*num_tokens=*/256));
+  std::vector<Block> alias{sequence.kv_state().blocks(BlockType::KV).front()};
+  BlockManager* device =
+      HierarchyPoolTestPeer::device_composite(pool)->leaf_of(BlockType::KV);
+  pool.deallocate_without_cache(&sequence);
+  pool.transfer_blocks();
+  coordinator->finish_worker(0, true);
+  pool.drain_prefetch_completions();
+  EXPECT_FALSE(pool.has_pending_async_block_release());
+  EXPECT_EQ(device->num_used_blocks(), 1u);
+  Block::release(std::move(alias));
+  EXPECT_EQ(device->num_used_blocks(), 0u);
+}
+
+TEST_F(HierarchyBlockManagerPoolTest,
+       OffloadShutdownWaitsAndCommitsCompletedCopies) {
+  for (const bool success : {false, true}) {
+    SCOPED_TRACE(success);
+    auto transfer = std::make_shared<DeferredOffloadCoordinator>();
+    HierarchyBlockManagerPool pool(make_flat_kv_options(), transfer);
+    Sequence sequence = make_test_sequence(0, std::vector<int32_t>(257, 89));
+    ASSERT_TRUE(pool.allocate(&sequence, /*num_tokens=*/256));
+    sequence.kv_state().set_kv_cache_tokens_num(256);
+    pool.deallocate(&sequence);
+    pool.transfer_blocks();
+    BlockManager* host =
+        HierarchyPoolTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
+    BlockManager* device =
+        HierarchyPoolTestPeer::device_composite(pool)->leaf_of(BlockType::KV);
+    auto owner = HierarchyPoolTestPeer::take_offload_coordinator(pool);
+    std::promise<void> started;
+    auto ready = started.get_future();
+    auto shutdown =
+        std::async(std::launch::async,
+                   [coordinator = std::move(owner), &started]() mutable {
+                     started.set_value();
+                     coordinator.reset();
+                   });
+    ready.wait();
+    EXPECT_EQ(shutdown.wait_for(std::chrono::milliseconds(20)),
+              std::future_status::timeout);
+    EXPECT_EQ(host->num_blocks_in_prefix_cache(), 0u);
+    EXPECT_GT(host->num_used_blocks(), 0u);
+    EXPECT_GT(device->num_used_blocks(), 0u);
+    transfer->finish_worker(0, success);
+    shutdown.get();
+    EXPECT_EQ(host->num_blocks_in_prefix_cache(), success ? 2u : 0u);
+    EXPECT_EQ(host->num_used_blocks(), 0u);
+    EXPECT_EQ(device->num_used_blocks(), 0u);
+  }
+}
+
+TEST_F(HierarchyBlockManagerPoolTest,
+       OffloadRpcFailureReleasesBothTiersWithoutPublication) {
+  auto transfer = std::make_shared<DeferredOffloadCoordinator>(
+      /*worker_count=*/2);
+  HierarchyBlockManagerPool pool(make_flat_kv_options(), transfer);
+  Sequence sequence = make_test_sequence(0, std::vector<int32_t>(257, 101));
+  ASSERT_TRUE(pool.allocate(&sequence, /*num_tokens=*/256));
+  sequence.kv_state().set_kv_cache_tokens_num(256);
+  pool.deallocate(&sequence);
+  pool.transfer_blocks();
+  transfer->fail_worker(/*index=*/0);
+  EXPECT_TRUE(pool.has_pending_async_block_release());
+  transfer->finish_worker(/*index=*/1, /*success=*/true);
+  pool.drain_prefetch_completions();
+  const BlockManager* host =
+      HierarchyPoolTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
+  const BlockManager* device =
+      HierarchyPoolTestPeer::device_composite(pool)->leaf_of(BlockType::KV);
+  EXPECT_EQ(host->num_blocks_in_prefix_cache(), 0u);
+  EXPECT_EQ(host->num_used_blocks(), 0u);
+  EXPECT_EQ(device->num_used_blocks(), 0u);
+  EXPECT_FALSE(pool.has_pending_async_block_release());
+}
+
+TEST_F(HierarchyBlockManagerPoolTest,
+       OffloadShutdownDiscardsUndispatchedDestinations) {
+  HierarchyBlockManagerPool pool(make_flat_kv_options(), nullptr);
+  Sequence sequence = make_test_sequence(0, std::vector<int32_t>(257, 97));
+  ASSERT_TRUE(pool.allocate(&sequence, /*num_tokens=*/256));
+  sequence.kv_state().set_kv_cache_tokens_num(256);
+  pool.deallocate(&sequence);
+  BlockManager* host =
+      HierarchyPoolTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
+  BlockManager* device =
+      HierarchyPoolTestPeer::device_composite(pool)->leaf_of(BlockType::KV);
+  auto owner = HierarchyPoolTestPeer::take_offload_coordinator(pool);
+  ASSERT_TRUE(owner->has_pending());
+  owner.reset();
+  EXPECT_EQ(host->num_blocks_in_prefix_cache(), 0u);
+  EXPECT_EQ(host->num_used_blocks(), 0u);
+  EXPECT_EQ(device->num_used_blocks(), 0u);
 }
 
 namespace {

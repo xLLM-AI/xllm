@@ -36,11 +36,13 @@ cc_library(
     composite_block_manager.h
     hierarchy_block_manager_pool.h
     host_cache_restore_coordinator.h
+    host_cache_offload_coordinator.h
   SRCS
     block_manager_pool.cpp
     composite_block_manager.cpp
     hierarchy_block_manager_pool.cpp
     host_cache_restore_coordinator.cpp
+    host_cache_offload_coordinator.cpp
   DEPS
     :kv_cache_manager_interface
     :block
