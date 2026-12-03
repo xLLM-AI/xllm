@@ -26,7 +26,7 @@ Licensed under the Apache License, Version 2.0 (the "License");
 
 ---
 
-## 2. Online Serving Failures and Fallbacks
+## 2. Validation and Error Handling
 
 - **Prefer the let-it-crash principle for unexpected failures in online execution paths.** Model execution, graph capture/replay, device operations, and runtime state updates should normally let unexpected exceptions propagate instead of catching them and continuing the request.
 - **Do not introduce `try/catch` or `try/except` casually in online execution paths.** In particular, do not swallow an exception, retry the operation, fall back to another execution path, or keep serving from state that may already be partially modified.
