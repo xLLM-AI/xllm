@@ -216,7 +216,7 @@ target_include_directories(cust_opapi PRIVATE
     "${ASCEND_AUTOGEN_PATH}"
 )
 target_link_libraries(cust_opapi PRIVATE
-    "${ASCEND_CANN_PACKAGE_PATH}/lib64/libopapi.so"
+    "${ASCEND_CANN_PACKAGE_PATH}/lib64/libopapi_math.so"
     "${ASCEND_CANN_PACKAGE_PATH}/lib64/libnnopbase.so"
 )
 
