@@ -80,6 +80,7 @@ list(APPEND op_definitions
     ${sparse_attention_definitions}
 )
 if("ascend910b" IN_LIST ASCEND_COMPUTE_UNIT OR "ascend910_93" IN_LIST ASCEND_COMPUTE_UNIT)
+    add_subdirectory(fabric_block_copy)
     list(APPEND op_definitions
         "${moe_routing_host}/moe_init_routing_v3_def.cpp"
         "${recurrent_gdn_host}/recurrent_gated_delta_rule_def.cpp"

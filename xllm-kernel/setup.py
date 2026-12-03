@@ -13,6 +13,7 @@ from setuptools import setup
 extensions = []
 commands = {}
 if (npu_spec := find_spec("torch_npu")) is not None:
+    from torch.utils import cmake_prefix_path
     from torch.utils.cpp_extension import BuildExtension, CppExtension
 
     npu_root = Path(npu_spec.origin).parent
@@ -71,6 +72,8 @@ if (npu_spec := find_spec("torch_npu")) is not None:
                     "-B",
                     str(build),
                     "-DCMAKE_BUILD_TYPE=Release",
+                    f"-DCMAKE_PREFIX_PATH={cmake_prefix_path}",
+                    f"-DTORCH_NPU_ROOT={npu_root}",
                     f"-DASCEND_CANN_PACKAGE_PATH={ascend_root}",
                     f"-DASCEND_COMPUTE_UNIT={compute_unit}",
                 ],
