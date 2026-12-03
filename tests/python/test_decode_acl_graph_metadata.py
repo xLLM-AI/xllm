@@ -23,6 +23,7 @@ import torch
 import torch.nn as nn
 
 from xllm.python.attention.backend import LayerCache
+from xllm.python.attention.expanded_decode_metadata import resolve_expanded_decode_metadata
 from xllm.python.attention.paged_kv_metadata import build_row_aligned_paged_kv_metadata
 from xllm.python.model_executor.executor import ModelExecutor
 from xllm.python.model_executor.forward_context import AclGraphExecutionState
@@ -285,6 +286,10 @@ def test_metadata_is_decoded_once_for_new_and_cached_graph_steps(
     positions = torch.tensor([1, 4], dtype=torch.int32)
     metadata = _metadata()
     with (
+        patch(
+            "xllm.python.model_executor.runners.decode_acl_graph.resolve_expanded_decode_metadata",
+            wraps=resolve_expanded_decode_metadata,
+        ) as resolve_expanded,
         patch.object(runner, "_decode_metadata", wraps=runner._decode_metadata) as decode,
         patch(
             "xllm.python.model_executor.runners.decode_acl_graph.build_row_aligned_paged_kv_metadata",
@@ -300,6 +305,7 @@ def test_metadata_is_decoded_once_for_new_and_cached_graph_steps(
 
             assert entry.static_metadata.dsa_graph_token_capacity == (5 + step if granularity else 0)
             assert output.shape == (2, 2)
+            assert resolve_expanded.call_count == step + 1
             assert decode.call_count == step + 1
             assert build_paging.call_count == step + 1
             torch.testing.assert_close(entry.static_metadata.block_table[:, :2], metadata.block_table.to(torch.int32))
@@ -533,7 +539,7 @@ def test_metadata_reuse_preserves_expanded_verify_rows_and_query_groups(
     runner.attention_backend.supports_linear_spec_verify_graph = True
     input_ids = torch.tensor([10, 20, 30, 40], dtype=torch.int32)
     metadata = _metadata()
-    metadata.decode_kv_per_request = True
+    metadata.is_query_seq_flattened = False
     metadata.is_chunked_prefill = True
     metadata.slot_mapping = torch.arange(4, dtype=torch.int32)
     metadata.q_seq_lens_host = torch.tensor([2, 2], dtype=torch.int32)
@@ -561,6 +567,7 @@ def test_metadata_reuse_preserves_expanded_verify_rows_and_query_groups(
             runner.execute(input_ids, input_ids, metadata, graph_key=graph_key, preparation=preparation)
             static_metadata = runner._graphs[graph_key].static_metadata
 
+            assert static_metadata.is_query_seq_flattened
             assert static_metadata.kv_seq_lens_host_values == [1, 2, 4, 5]
             assert static_metadata.q_seq_lens_host.tolist() == [2, 2]
             assert static_metadata.q_cu_seq_lens_host_values == list(range(5))
@@ -650,7 +657,7 @@ def test_executor_reuses_non_causal_graph_with_fresh_preparation_and_rejects_cha
     block_runner._prepare_attention = runner._prepare_attention
     executor.decode_graph_runner = block_runner
     metadata = _metadata()
-    metadata.decode_kv_per_request = True
+    metadata.is_query_seq_flattened = False
     metadata.decode_query_width = query_width
     metadata.q_seq_lens = torch.tensor([query_width, query_width], dtype=torch.int32)
     metadata.q_cu_seq_lens = torch.tensor([0, query_width, 2 * query_width], dtype=torch.int32)
@@ -722,7 +729,7 @@ def test_one_runner_keeps_token_and_request_kv_layouts_and_output_lifetimes_sepa
     token_metadata = _metadata()
     sequences = tokens.numel() // width
     request_metadata = _metadata()
-    request_metadata.decode_kv_per_request = True
+    request_metadata.is_query_seq_flattened = False
     request_metadata.decode_query_width = width
     request_metadata.q_seq_lens = torch.full((sequences,), width, dtype=torch.int32)
     request_metadata.q_cu_seq_lens = torch.arange(sequences + 1, dtype=torch.int32) * width
@@ -747,15 +754,15 @@ def test_one_runner_keeps_token_and_request_kv_layouts_and_output_lifetimes_sepa
         entry = next(
             entry
             for entry in runner._graphs.values()
-            if entry.static_metadata.decode_kv_per_request == getattr(metadata, "decode_kv_per_request", False)
+            if entry.static_metadata.is_query_seq_flattened == getattr(metadata, "is_query_seq_flattened", True)
         )
-        entries[entry.static_metadata.decode_kv_per_request] = entry
+        entries[entry.static_metadata.is_query_seq_flattened] = entry
         owns_request_buffers = metadata is request_metadata
         assert (entry.execution_state.serial_buffers is None) == owns_request_buffers
         assert (output.data_ptr() == entry.static_output.data_ptr()) == owns_request_buffers
     assert runner._capture.call_count == 2
-    token_entry = entries[False]
-    request_entry = entries[True]
+    token_entry = entries[True]
+    request_entry = entries[False]
     assert token_entry.static_input_ids.data_ptr() != request_entry.static_input_ids.data_ptr()
     assert token_entry.static_metadata.block_table.shape[0] == 2
     assert request_entry.static_metadata.block_table.shape[0] == sequences

@@ -124,17 +124,6 @@ class DecodeAclGraphPreparation:
     request_layout: RequestDecodeGraphLayout | None = None
 
 
-def _uses_request_graph(metadata: AttentionMetadata) -> bool:
-    if not getattr(metadata, "decode_kv_per_request", False):
-        return False
-    # A target verify step can carry both the original per-request KV table
-    # and expanded KV rows. Its graph consumes one expanded row per token.
-    if getattr(metadata, "is_target_verify", False):
-        expanded = getattr(metadata, "expanded_decode_metadata", None)
-        return expanded is None or not getattr(expanded, "enabled", True)
-    return True
-
-
 def _same_npu_stream(lhs: object, rhs: object) -> bool:
     """Compare the underlying stream, not just its Python wrapper."""
     if lhs is rhs:
@@ -383,7 +372,9 @@ class DecodeAclGraphRunner(AclGraphRunner):
         """
         if is_graph_warmup and self.captures_kv_writes:
             self._capture_kv_write_variants(metadata)
-        if _uses_request_graph(metadata):
+        is_flattened = getattr(metadata, "is_query_seq_flattened", True)
+        is_target_verify = getattr(metadata, "is_target_verify", False)
+        if not is_flattened and not is_target_verify:
             return self._prepare_request_execution(input_ids, metadata, input_embedding, mtp_topk_indices)
         metadata = self._normalize_dsa_metadata(metadata)
         if not getattr(self.attention_backend, "moe_graph_capturable", True):
@@ -391,7 +382,12 @@ class DecodeAclGraphRunner(AclGraphRunner):
         if input_ids.dim() != 1:
             return None
         try:
-            expanded_view = self._expanded_verify_view(metadata)
+            expanded_view = resolve_expanded_decode_metadata(metadata, block_size=self._logical_page_size)
+            if expanded_view is None and is_target_verify:
+                # Only token-scoped KV lengths can supply a missing verify view.
+                if not is_flattened:
+                    return None
+                expanded_view = self._verify_view_from_token_rows(metadata)
         except RuntimeError:
             return None
         is_expanded_spec_verify = expanded_view is not None
@@ -513,7 +509,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
                 return None
         granularity = int(getattr(self.attention_backend, "graph_token_capacity_granularity", 0) or 0)
         if granularity:
-            bucket = self._token_capacity_bucket(metadata, decode_metadata)
+            bucket = self._token_capacity_bucket(metadata, decode_metadata, expanded_view)
             if bucket <= 0:
                 return None
             if bucket > (self.max_model_len + granularity - 1) // granularity:
@@ -688,13 +684,8 @@ class DecodeAclGraphRunner(AclGraphRunner):
             kv_cu_seq_lens=None if expanded is not None else metadata.kv_cu_seq_lens,
         )
 
-    def _expanded_verify_view(self, metadata: AttentionMetadata) -> ExpandedDecodeMetadata | None:
-        expanded = resolve_expanded_decode_metadata(metadata, block_size=self._logical_page_size)
-        if expanded is not None:
-            return expanded
-        if not getattr(metadata, "is_target_verify", False) or (
-            self.attention_backend.is_mla and not self._has_linear_cache
-        ):
+    def _verify_view_from_token_rows(self, metadata: AttentionMetadata) -> ExpandedDecodeMetadata | None:
+        if self.attention_backend.is_mla and not self._has_linear_cache:
             return None
         kv_rows, block_table_rows = metadata.kv_seq_lens, metadata.block_table
         query_ends = metadata.q_cu_seq_lens
@@ -893,7 +884,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
             mtp_topk_indices,
             kpool_query_lens=kpool_query_lens,
             expanded_query_lens=expanded_query_lens,
-            token_capacity_bucket=self._token_capacity_bucket(metadata, decode_metadata),
+            token_capacity_bucket=self._token_capacity_bucket(metadata, decode_metadata, expanded),
         )
         if self._kv_capacity_graphs:
             if not kv_capacity_pages:
@@ -955,13 +946,13 @@ class DecodeAclGraphRunner(AclGraphRunner):
         is_graph_warmup: bool = False,
         input_batch: InputBatch | None = None,
     ) -> _GraphKey:
-        if preparation is None and _uses_request_graph(metadata):
+        if preparation is None:
             preparation = self.prepare_execution(
                 input_ids, metadata, input_embedding, mtp_topk_indices, is_graph_warmup=is_graph_warmup
             )
             if preparation is None:
-                raise ValueError("Request-row ACL graph requires fixed-width query metadata")
-        if preparation is not None and preparation.request_layout is not None:
+                raise ValueError("Decode step is not eligible for ACL graph execution")
+        if preparation.request_layout is not None:
             return self._warmup_request_layout(
                 input_ids,
                 positions,
@@ -970,14 +961,11 @@ class DecodeAclGraphRunner(AclGraphRunner):
                 is_graph_warmup=is_graph_warmup,
                 input_batch=input_batch,
             )
-        metadata = self._normalize_dsa_metadata(metadata) if preparation is None else preparation.metadata
-        padded_batch_size = (
-            self._padded_batch_size(input_ids.shape[0], metadata)
-            if preparation is None
-            else preparation.padded_batch_size
-        )
-        expanded = self._expanded_verify_view(metadata) if preparation is None else preparation.expanded
-        decode_metadata = None if preparation is None else preparation.decode_metadata
+        metadata = preparation.metadata
+        padded_batch_size = preparation.padded_batch_size
+        expanded = preparation.expanded
+        decode_metadata = preparation.decode_metadata
+        assert decode_metadata is not None
         graph_key, _, _ = self._resolve_graph_key(
             input_ids,
             metadata,
@@ -995,8 +983,6 @@ class DecodeAclGraphRunner(AclGraphRunner):
                     )
                 return graph_key
             capacity_pages = self._capacity_tiers()
-            if decode_metadata is None:
-                decode_metadata = self._decode_metadata(metadata, expanded)
             previous_count = len(self._graphs)
             for pages in capacity_pages:
                 capacity_key, _, _ = self._resolve_graph_key(
@@ -1014,14 +1000,12 @@ class DecodeAclGraphRunner(AclGraphRunner):
                 self._prepare_graph_entry(
                     input_ids,
                     positions,
-                    metadata,
+                    replace(preparation, decode_metadata=self._capacity_warmup_metadata(decode_metadata, pages)),
                     input_embedding,
                     mtp_topk_indices,
                     graph_key=capacity_key,
                     eplb=eplb,
                     input_batch=input_batch,
-                    expanded=expanded,
-                    decode_metadata=self._capacity_warmup_metadata(decode_metadata, pages),
                     allow_capacity_capture=True,
                 )
             if len(self._graphs) != previous_count:
@@ -1042,18 +1026,15 @@ class DecodeAclGraphRunner(AclGraphRunner):
 
         self._graphs.pop(graph_key, None)
 
-        decode_kwargs = {} if decode_metadata is None else {"decode_metadata": decode_metadata}
         self._prepare_graph_entry(
             input_ids,
             positions,
-            metadata,
+            preparation,
             input_embedding,
             mtp_topk_indices,
             graph_key=graph_key,
             eplb=eplb,
             input_batch=input_batch,
-            expanded=expanded,
-            **decode_kwargs,
         )
         return graph_key
 
@@ -1120,34 +1101,25 @@ class DecodeAclGraphRunner(AclGraphRunner):
         preparation: DecodeAclGraphPreparation | None = None,
         input_batch: InputBatch | None = None,
     ) -> ModelExecutionOutput:
-        if preparation is None and _uses_request_graph(metadata):
+        if preparation is None:
             preparation = self.prepare_execution(input_ids, metadata, input_embedding, mtp_topk_indices)
             if preparation is None:
-                raise ValueError("Request-row ACL graph requires fixed-width query metadata")
-        metadata = self._normalize_dsa_metadata(metadata) if preparation is None else preparation.metadata
-        decode_metadata = None if preparation is None else preparation.decode_metadata
+                raise ValueError("Decode step is not eligible for ACL graph execution")
         batch_size = input_ids.shape[0]
         if graph_key is not None and self.dp_size > 1 and dist.is_initialized():
             from xllm.python import distributed
 
             ready = torch.ones(1, dtype=torch.int32, device=input_ids.device)
             distributed.all_reduce_(ready, group_name="dp")
-        prepare_kwargs = {} if decode_metadata is None else {"decode_metadata": decode_metadata}
-        expanded = self._expanded_verify_view(metadata) if preparation is None else preparation.expanded
-        if expanded is not None:
-            prepare_kwargs["expanded"] = expanded
-        if preparation is not None and preparation.request_layout is not None:
-            prepare_kwargs["request_layout"] = preparation.request_layout
         entry = self._prepare_graph_entry(
             input_ids,
             positions,
-            metadata,
+            preparation,
             input_embedding,
             mtp_topk_indices,
             graph_key=graph_key,
             eplb=eplb,
             input_batch=input_batch,
-            **prepare_kwargs,
         )
 
         current_stream = torch.npu.current_stream()
@@ -1195,28 +1167,20 @@ class DecodeAclGraphRunner(AclGraphRunner):
         self,
         input_ids: torch.Tensor,
         positions: torch.Tensor,
-        metadata: AttentionMetadata,
+        preparation: DecodeAclGraphPreparation,
         input_embedding: torch.Tensor | None = None,
         mtp_topk_indices: torch.Tensor | None = None,
         *,
         graph_key: _GraphKey | None = None,
         eplb: EplbRuntimeState | None = None,
-        expanded: ExpandedDecodeMetadata | None = None,
-        decode_metadata: DecodeAclGraphMetadata | None = None,
         allow_capacity_capture: bool = False,
         input_batch: InputBatch | None = None,
-        request_layout: RequestDecodeGraphLayout | None = None,
     ) -> AclGraphEntry:
-        if request_layout is None and _uses_request_graph(metadata):
-            preparation = self._prepare_request_execution(input_ids, metadata, input_embedding, mtp_topk_indices)
-            if preparation is None:
-                raise ValueError("Request-row ACL graph requires fixed-width query metadata")
-            request_layout = preparation.request_layout
+        metadata = preparation.metadata
+        request_layout = preparation.request_layout
+        expanded = preparation.expanded
+        decode_metadata = preparation.decode_metadata
         capacity_graph = request_layout is None and self._kv_capacity_graphs
-        if expanded is None and request_layout is None:
-            expanded = self._expanded_verify_view(metadata)
-        if capacity_graph and decode_metadata is None:
-            decode_metadata = self._decode_metadata(metadata, expanded)
         resolved_spans: tuple[tuple[int, ...], tuple[int, ...]] | None = None
         if graph_key is None:
             if request_layout is not None:
@@ -1227,7 +1191,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
                 graph_key, kpool_spans, expanded_spans = self._resolve_graph_key(
                     input_ids,
                     metadata,
-                    self._padded_batch_size(input_ids.shape[0], metadata),
+                    preparation.padded_batch_size,
                     input_embedding,
                     mtp_topk_indices,
                     expanded,
@@ -1244,7 +1208,6 @@ class DecodeAclGraphRunner(AclGraphRunner):
             request_layout = replace(request_layout, page_table_capacity=cast("int", graph_key[2]))
         entry = self._graphs.get(graph_key)
         first_capture = entry is None
-        decode_kwargs = {} if decode_metadata is None else {"decode_metadata": decode_metadata}
         if entry is None and capacity_graph and not allow_capacity_capture:
             raise RuntimeError("KV capacity graph was not captured during startup warmup")
 
@@ -1278,11 +1241,11 @@ class DecodeAclGraphRunner(AclGraphRunner):
                     kpool_query_lens=None if resolved_spans is None else resolved_spans[0],
                     expanded_query_lens=None if resolved_spans is None else resolved_spans[1],
                     **({"kv_capacity_pages": cast("int", graph_key[-1])} if capacity_graph else {}),
-                    **decode_kwargs,
+                    decode_metadata=decode_metadata,
                 )
                 # Replay must keep the gather capacity used at capture.
                 entry.static_metadata.dsa_graph_token_capacity = self._token_capacity_bucket(
-                    metadata, decode_metadata
+                    metadata, decode_metadata, expanded
                 ) * int(getattr(self.attention_backend, "graph_token_capacity_granularity", 0) or 0)
 
         self._prepare_graph_eplb_state(entry, eplb, metadata)
@@ -1295,7 +1258,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
             input_embedding,
             mtp_topk_indices,
             expanded=expanded,
-            **decode_kwargs,
+            decode_metadata=decode_metadata,
         )
 
         capture_linear_state = first_capture and request_layout is None and self._has_linear_cache
@@ -1312,7 +1275,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
 
         self._bind_graph_input_batch(entry, input_batch)
         self._prepare_attention(
-            entry, entry.static_metadata, replay=not entry.static_metadata.decode_kv_per_request and not first_capture
+            entry, entry.static_metadata, replay=entry.static_metadata.is_query_seq_flattened and not first_capture
         )
         if first_capture:
             self._capture(entry)
@@ -1328,7 +1291,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
                     input_embedding,
                     mtp_topk_indices,
                     expanded=expanded,
-                    **decode_kwargs,
+                    decode_metadata=decode_metadata,
                 )
                 self._bind_graph_input_batch(entry, input_batch)
                 self._prepare_attention(entry, entry.static_metadata, replay=True)
@@ -1373,6 +1336,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
         self,
         metadata: AttentionMetadata,
         decode_metadata: DecodeAclGraphMetadata | None = None,
+        expanded: ExpandedDecodeMetadata | None = None,
     ) -> int:
         granularity = int(getattr(self.attention_backend, "graph_token_capacity_granularity", 0) or 0)
         if not granularity:
@@ -1383,7 +1347,6 @@ class DecodeAclGraphRunner(AclGraphRunner):
             global_lengths = getattr(metadata, "dp_global_kv_max_seq_lens", None)
             max_ctx = max((int(value) for value in global_lengths or ()), default=0)
         else:
-            expanded = resolve_expanded_decode_metadata(metadata)
             host_values = (
                 expanded.kv_seq_lens_host_values
                 if expanded is not None
@@ -1452,8 +1415,6 @@ class DecodeAclGraphRunner(AclGraphRunner):
         kv_capacity_pages: int = 0,
     ) -> AclGraphEntry:
         device = input_ids.device
-        if expanded is None:
-            expanded = self._expanded_verify_view(metadata)
         is_expanded = expanded is not None
         has_linear_verify_state = is_expanded and (self._has_linear_cache or self._model_owns_linear_spec_verify)
         if decode_metadata is None:
@@ -1664,7 +1625,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
         expanded: ExpandedDecodeMetadata | None = None,
         decode_metadata: DecodeAclGraphMetadata | None = None,
     ) -> None:
-        if entry.static_metadata.decode_kv_per_request:
+        if not entry.static_metadata.is_query_seq_flattened:
             self._fill_request_entry(entry, input_ids, positions, metadata)
             return
         batch_size = input_ids.shape[0]
@@ -2078,7 +2039,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
     ) -> DecodeAclGraphPreparation | None:
         if input_ids.dim() != 1:
             return None
-        if metadata.is_prefill or metadata.is_chunked_prefill or getattr(metadata, "is_target_verify", False):
+        if metadata.is_prefill or metadata.is_chunked_prefill:
             return None
         if input_embedding is not None or mtp_topk_indices is not None:
             return None
@@ -2215,7 +2176,6 @@ class DecodeAclGraphRunner(AclGraphRunner):
         is_graph_warmup: bool = False,
         input_batch: InputBatch | None = None,
     ) -> _GraphKey:
-        metadata = preparation.metadata
         if positions.dim() != 1 or positions.numel() != input_ids.numel():
             raise ValueError("Request-row decode ACL graph positions must match input_ids")
         layout = preparation.request_layout
@@ -2238,11 +2198,10 @@ class DecodeAclGraphRunner(AclGraphRunner):
                 self._prepare_graph_entry(
                     input_ids,
                     positions,
-                    metadata,
+                    preparation,
                     graph_key=graph_key,
                     eplb=eplb,
                     input_batch=input_batch,
-                    request_layout=layout,
                 )
         return graph_key
 
@@ -2304,7 +2263,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
             kv_seq_lens_host_values=[kv_capacity] * sequence_count,
             block_table=static_block_table,
             kv_seq_lens=static_kv_lens,
-            decode_kv_per_request=True,
+            is_query_seq_flattened=False,
             decode_query_width=query_width,
             dp_execution_token_counts=(token_count,) * self.dp_size if self.dp_size > 1 else (),
             dp_is_decode=(1,) * self.dp_size if self.dp_size > 1 else (),

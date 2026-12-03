@@ -176,8 +176,8 @@ void register_attention_metadata_views(py::module_& module) {
       .def_property_readonly("is_chunked_prefill",
                              &PyAttentionMetadataView::is_chunked_prefill)
       .def_property_readonly("is_mixed", &PyAttentionMetadataView::is_mixed)
-      .def_property_readonly("decode_kv_per_request",
-                             &PyAttentionMetadataView::decode_kv_per_request)
+      .def_property_readonly("is_query_seq_flattened",
+                             &PyAttentionMetadataView::is_query_seq_flattened)
       .def_property_readonly("decode_query_width",
                              &PyAttentionMetadataView::decode_query_width)
       .def_property_readonly(/*name=*/"is_target_verify",
@@ -236,7 +236,7 @@ PyAttentionMetadataView::PyAttentionMetadataView(
     const ModelParamsView& params,
     bool is_draft_engine)
     : metadata_(std::move(metadata)),
-      decode_kv_per_request_(params.meta.decode_kv_per_request),
+      is_query_seq_flattened_(params.meta.is_query_seq_flattened),
       is_chunked_prefill_(
           metadata_->is_chunked_prefill &&
           !(is_draft_engine && params.meta.batch_forward_type.is_decode())),

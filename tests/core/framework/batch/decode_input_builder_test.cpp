@@ -166,19 +166,20 @@ TEST(DecodeInputBuilderTest,
 
 TEST(DecodeInputBuilderTest,
      VerifyRowsPreserveFinalTargetAndLogicalDraftPages) {
-  for (const bool per_request : {false, true}) {
-    SCOPED_TRACE(per_request);
+  for (const bool is_query_seq_flattened : {false, true}) {
+    SCOPED_TRACE(is_query_seq_flattened);
     LlmForwardInput input = make_shared_forward_input();
     const DecodeBatchContext context = make_decode_batch_context(input);
     const DecodeExpansionOptions options{
-        {.query_width = 2, .per_request = per_request}, 4};
+        {.query_width = 2, .is_query_seq_flattened = is_query_seq_flattened},
+        4};
     DecodeBuildBuffers buffers = expand_decode_inputs(context, options);
     EXPECT_EQ(buffers.out_new_cache_slots,
               std::vector<int32_t>({7, 8, 23, 24}));
 
     build_decode_metadata(input.input_params, buffers, options);
     const torch::Tensor expected_pages =
-        per_request
+        !is_query_seq_flattened
             ? torch::tensor({{120, 122, 124}, {180, 182, 184}}, torch::kInt)
             : torch::tensor({{120, 122, 124},
                              {120, 122, 124},
@@ -314,7 +315,7 @@ TEST(DecodeInputBuilderTest, ChunkedExpansionCommitsPerRequestLengths) {
   auto [input, ctx] = make_two_request_ctx();
 
   const DecodeExpansionOptions decode_options{
-      {.query_width = 3, .per_request = true}, 4};
+      {.query_width = 3, .is_query_seq_flattened = false}, 4};
   DecodeBuildBuffers buf = expand_decode_inputs(ctx, decode_options);
   build_decode_metadata(input.input_params, buf, decode_options);
 
@@ -378,10 +379,14 @@ TEST(DecodeInputBuilderTest,
      ExplicitQueryWidthPreservesRequestAndTokenLayouts) {
   auto [input, context] = make_two_request_ctx();
   context.build_execution_batch = true;
-  for (const bool per_request : {false, true}) {
-    SCOPED_TRACE(per_request);
+  for (const bool is_query_seq_flattened : {false, true}) {
+    SCOPED_TRACE(is_query_seq_flattened);
     const DecodeExpansionOptions options{
-        {.query_width = 3, .per_request = per_request, .causal = false}, 4, 99};
+        {.query_width = 3,
+         .is_query_seq_flattened = is_query_seq_flattened,
+         .causal = false},
+        4,
+        99};
     DecodeBuildBuffers buffers = expand_decode_inputs(context, options);
     EXPECT_EQ(buffers.out_token_ids,
               (std::vector<int32_t>{10, 99, 99, 20, 99, 99}));
@@ -390,7 +395,7 @@ TEST(DecodeInputBuilderTest,
               (std::vector<int32_t>{4, 5, 6, 20, 21, 22}));
     LlmModelParams params;
     build_decode_metadata(params, buffers, options);
-    EXPECT_EQ(params.meta.decode_kv_per_request, per_request);
+    EXPECT_EQ(params.meta.is_query_seq_flattened, is_query_seq_flattened);
     const auto& batch = params.meta.execution_batch;
     EXPECT_EQ(batch.num_reqs, 2);
     EXPECT_EQ(batch.num_tokens, 6);
@@ -398,8 +403,9 @@ TEST(DecodeInputBuilderTest,
     EXPECT_EQ(batch.query_start_loc, (std::vector<int32_t>{0, 3, 6}));
     EXPECT_EQ(batch.num_computed_tokens, (std::vector<int32_t>{4, 8}));
     EXPECT_EQ(params.attention.host.kv_seq_lens,
-              per_request ? std::vector<int32_t>({7, 11})
-                          : std::vector<int32_t>({7, 7, 7, 11, 11, 11}));
+              is_query_seq_flattened
+                  ? std::vector<int32_t>({7, 7, 7, 11, 11, 11})
+                  : std::vector<int32_t>({7, 11}));
   }
 }
 
@@ -407,9 +413,11 @@ TEST(DecodeInputBuilderTest,
      IdleDecodePreservesAWholeQueryBlockWithoutCacheWrites) {
   LlmForwardInput input;
   const DecodeExpansionOptions options{
-      {.query_width = 3, .per_request = true, .causal = false}, 4, 99};
+      {.query_width = 3, .is_query_seq_flattened = false, .causal = false},
+      4,
+      99};
   build_idle_decode_input(input, options);
-  EXPECT_TRUE(input.input_params.meta.decode_kv_per_request);
+  EXPECT_FALSE(input.input_params.meta.is_query_seq_flattened);
   EXPECT_EQ(tensor_to_vector<int32_t>(input.token_ids),
             (std::vector<int32_t>{99, 99, 99}));
   EXPECT_EQ(input.input_params.attention.host.new_cache_slots,

@@ -31,7 +31,7 @@ from xllm.python.attention.npu_paged_attention import NpuPagedAttentionBackend
 from xllm.python.attention.paged_kv_metadata import build_row_aligned_paged_kv_metadata
 from xllm.python.model_executor.runners.acl_graph import AclGraphEntry, AclGraphRunner, StaticGraphAttentionMetadata
 from xllm.python.model_executor.runners.decode_acl_graph import (
-    DecodeAclGraphMetadata,
+    DecodeAclGraphPreparation,
     DecodeAclGraphRunner,
     RequestDecodeGraphLayout,
 )
@@ -70,7 +70,7 @@ def _metadata(linear_state_indices: torch.Tensor, rows: int | None = None) -> Si
     lengths = torch.arange(1, rows + 1, dtype=torch.int32)
     pages = lengths * 10
     return SimpleNamespace(
-        decode_kv_per_request=False,
+        is_query_seq_flattened=True,
         slot_mapping=torch.arange(rows, dtype=torch.int32),
         paged_kv_indptr=torch.arange(rows + 1, dtype=torch.int32),
         paged_kv_indices=pages,
@@ -192,11 +192,15 @@ def test_capacity_warmup_bounds_long_synthetic_lengths_without_mutating_source(
     captured_pages: list[int] = []
 
     def _capture(
+        _tokens: torch.Tensor,
+        _positions: torch.Tensor,
+        preparation: DecodeAclGraphPreparation,
         *_args: object,
         graph_key: tuple[object, ...],
-        decode_metadata: DecodeAclGraphMetadata,
         **_: object,
     ) -> None:
+        decode_metadata = preparation.decode_metadata
+        assert decode_metadata is not None
         kv_capacity_pages = cast("int", graph_key[-1])
         bound = kv_capacity_pages * 128
         assert max(decode_metadata.kv_seq_lens_host_values) <= bound
@@ -346,7 +350,7 @@ def _non_causal_metadata(block_table: torch.Tensor, query_width: int = 2) -> Sim
     return SimpleNamespace(
         is_prefill=False,
         is_chunked_prefill=False,
-        decode_kv_per_request=True,
+        is_query_seq_flattened=False,
         decode_query_width=query_width,
         q_seq_lens=torch.full((sequence_count,), query_width, dtype=torch.int32),
         q_cu_seq_lens=torch.tensor([0, *query_ends], dtype=torch.int32),
@@ -514,13 +518,15 @@ def test_dspark_dp_warmup_recaptures_when_any_rank_is_missing() -> None:
         count.fill_(1)
 
     def prepare(
-        *_args: object,
+        _tokens: torch.Tensor,
+        _positions: torch.Tensor,
+        preparation: DecodeAclGraphPreparation,
+        *,
         graph_key: tuple[object, ...],
         eplb: object | None = None,
         input_batch: object = None,
-        request_layout: RequestDecodeGraphLayout | None = None,
     ) -> None:
-        assert request_layout is not None
+        assert preparation.request_layout is not None
         assert eplb is expected_eplb
         assert input_batch is None
         assert graph_key not in runner._graphs
@@ -659,7 +665,6 @@ def test_windowed_block_draft_reuses_one_source_capacity_across_contexts() -> No
         graph_key: tuple[object, ...],
         eplb: object = None,
         input_batch: object = None,
-        request_layout: RequestDecodeGraphLayout | None = None,
     ) -> None:
         runner._graphs[graph_key] = object()
 
@@ -774,7 +779,9 @@ def test_dspark_graph_is_cached_only_after_successful_capture() -> None:
     input_ids = torch.arange(2, dtype=torch.int32)
     positions = input_ids.clone()
     metadata = _non_causal_metadata(torch.zeros(1, 3, dtype=torch.int32))
-    graph_key = _request_key(runner, input_ids, metadata)
+    preparation = runner.prepare_execution(input_ids, metadata)
+    assert preparation is not None and preparation.request_layout is not None
+    graph_key = runner._request_graph_key(input_ids, preparation.request_layout)
 
     def capture_entry(entry: AclGraphEntry) -> None:
         assert graph_key not in runner._graphs
@@ -784,10 +791,10 @@ def test_dspark_graph_is_cached_only_after_successful_capture() -> None:
         patch.object(runner, "_prepare_attention"),
         patch.object(runner, "_capture", side_effect=capture_entry) as capture,
     ):
-        entry = runner._prepare_graph_entry(input_ids, positions, metadata, graph_key=graph_key)
+        entry = runner._prepare_graph_entry(input_ids, positions, preparation, graph_key=graph_key)
         assert runner._graphs[graph_key] is entry
         assert entry.graph is not None
-        assert runner._prepare_graph_entry(input_ids, positions, metadata, graph_key=graph_key) is entry
+        assert runner._prepare_graph_entry(input_ids, positions, preparation, graph_key=graph_key) is entry
         capture.assert_called_once()
 
 
@@ -798,7 +805,9 @@ def test_dspark_failed_graph_preparation_is_not_cached(failure_stage: str) -> No
     input_ids = torch.arange(2, dtype=torch.int32)
     positions = input_ids.clone()
     metadata = _non_causal_metadata(torch.zeros(1, 3, dtype=torch.int32))
-    graph_key = _request_key(runner, input_ids, metadata)
+    preparation = runner.prepare_execution(input_ids, metadata)
+    assert preparation is not None and preparation.request_layout is not None
+    graph_key = runner._request_graph_key(input_ids, preparation.request_layout)
 
     with (
         patch.object(runner, "_fill_entry", wraps=runner._fill_entry) as fill,
@@ -808,7 +817,7 @@ def test_dspark_failed_graph_preparation_is_not_cached(failure_stage: str) -> No
         steps = {"_fill_entry": fill, "_prepare_attention": prepare, "_capture": capture}
         steps[failure_stage].side_effect = RuntimeError("graph preparation failed")
         with pytest.raises(RuntimeError, match="graph preparation failed"):
-            runner._prepare_graph_entry(input_ids, positions, metadata, graph_key=graph_key)
+            runner._prepare_graph_entry(input_ids, positions, preparation, graph_key=graph_key)
 
     assert graph_key not in runner._graphs
 
@@ -944,7 +953,7 @@ def test_non_causal_execute_uses_shared_replay_and_preserves_output_ownership() 
     graph_key = _request_key(runner, input_ids, metadata)
     entry = SimpleNamespace(
         execution_state=SimpleNamespace(serial_buffers=None),
-        static_metadata=SimpleNamespace(decode_kv_per_request=True),
+        static_metadata=SimpleNamespace(is_query_seq_flattened=False),
         graph_tasks=[],
         graph=Mock(),
         static_output=torch.arange(8, dtype=torch.float32).view(4, 2),
@@ -958,17 +967,11 @@ def test_non_causal_execute_uses_shared_replay_and_preserves_output_ownership() 
     ):
         output = runner.execute(input_ids, input_ids, metadata, graph_key=graph_key)
 
-    prepare.assert_called_once_with(
-        input_ids,
-        input_ids,
-        metadata,
-        None,
-        None,
-        graph_key=graph_key,
-        eplb=None,
-        input_batch=None,
-        request_layout=runner.prepare_execution(input_ids, metadata).request_layout,
-    )
+    prepare.assert_called_once()
+    preparation = prepare.call_args.args[2]
+    assert preparation.metadata is metadata
+    assert preparation.request_layout is not None
+    assert runner._request_graph_key(input_ids, preparation.request_layout) == graph_key
     entry.graph.replay.assert_called_once_with()
     stream_context.assert_called_once_with(caller)
     torch.testing.assert_close(output, entry.static_output[:2])
@@ -988,7 +991,7 @@ def test_taskless_metadata_fill_waits_only_when_stream_changes(same_stream: bool
     entry = SimpleNamespace(static_metadata=metadata, eplb=None)
     runner._graphs[key] = entry
 
-    def fill_entry(*_args: object, expanded: object = None) -> None:
+    def fill_entry(*_args: object, **_kwargs: object) -> None:
         if same_stream:
             current.wait_stream.assert_not_called()
         else:
@@ -999,7 +1002,9 @@ def test_taskless_metadata_fill_waits_only_when_stream_changes(same_stream: bool
         patch.object(runner, "_prepare_attention"),
         patch.object(runner, "_fill_entry", side_effect=fill_entry),
     ):
-        assert runner._prepare_graph_entry(input_ids, input_ids, metadata, None, graph_key=key) is entry
+        preparation = runner.prepare_execution(input_ids, metadata)
+        assert preparation is not None
+        assert runner._prepare_graph_entry(input_ids, input_ids, preparation, graph_key=key) is entry
 
 
 def test_slice_output_preserves_aux_hidden_tuple() -> None:
@@ -1175,11 +1180,12 @@ def test_accepted_counts_refresh_in_stable_graph_buffer() -> None:
     )
     metadata.num_accepted_tokens = torch.tensor([1, 2], dtype=torch.int32)
     metadata.num_accepted_tokens_host_values = (1, 2)
-    entry = runner._allocate_entry(8, input_ids, metadata)
+    preparation = runner.prepare_execution(input_ids, metadata)
+    assert preparation is not None and preparation.expanded is not None
+    expanded = preparation.expanded
+    entry = runner._allocate_entry(8, input_ids, metadata, expanded=expanded)
     counts = entry.static_metadata.num_accepted_tokens
     pointer = counts.data_ptr()
-    expanded = runner._expanded_verify_view(metadata)
-    assert expanded is not None
     with patch(
         "xllm.python.model_executor.runners.decode_acl_graph.kernels.update_decode_graph_metadata",
         create=True,
@@ -1232,7 +1238,7 @@ def test_capture_preserves_gdn_live_checkpoints(
     ):
         failure = pytest.raises(RuntimeError, match="capture failed") if capture_fails else nullcontext()
         with failure:
-            runner._prepare_graph_entry(input_ids, input_ids, metadata, None)
+            runner.warmup(input_ids, input_ids, metadata)
 
     torch.testing.assert_close(conv[1:], original_conv[1:])
     torch.testing.assert_close(ssm[8:], original_ssm[8:])
@@ -1283,7 +1289,7 @@ def test_shared_capture_only_writes_reserved_physical_scratch(capture_fails: boo
     ):
         failure = pytest.raises(RuntimeError, match="capture failed") if capture_fails else nullcontext()
         with failure:
-            runner._prepare_graph_entry(input_ids, input_ids, metadata, None)
+            runner.warmup(input_ids, input_ids, metadata)
 
     torch.testing.assert_close(arena[layout.slot_bytes :], live_pages)
     torch.testing.assert_close(metadata.linear_state_indices, indices)
@@ -1320,6 +1326,7 @@ def test_capture_preserves_live_state_until_first_replay(
         enable_graph_mode_decode_no_padding=no_padding,
     )
     runner.attention_backend.is_mla = is_mla
+    runner.attention_backend.supports_linear_spec_verify_graph = True
     slots = torch.tensor([1, 3], dtype=torch.int32)
     rows = slots.numel() * width
 
@@ -1430,7 +1437,7 @@ def test_untyped_verify_reuses_row_aligned_paging_metadata() -> None:
     metadata.decode_query_width = 2
     metadata.is_target_verify = True
 
-    expanded = runner._expanded_verify_view(metadata)
+    expanded = runner._verify_view_from_token_rows(metadata)
 
     assert expanded is not None
     assert expanded.paged_kv_indptr is metadata.paged_kv_indptr
