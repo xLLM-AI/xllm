@@ -20,16 +20,16 @@ limitations under the License.
 #include <functional>
 #include <memory>
 #include <mutex>
-#include <unordered_map>
 
 #include "core/kv_cache/manager/block_manager_pool.h"
 #include "core/kv_cache/manager/composite_block_manager.h"
 #include "core/kv_cache/transfer/kv_transfer_completion.h"
 #include "core/kv_cache/transfer/kv_transfer_coordinator_base.h"
 #include "util/blockingconcurrentqueue.h"
-#include "util/timer.h"
 
 namespace xllm {
+
+class HostCacheRestoreCoordinator;
 
 // OffloadBlockPair carries the src/dst blocks (device + host) plus the block
 // type so the completion callback can publish success to the correct Host leaf.
@@ -57,9 +57,7 @@ class HierarchyBlockManagerPool : public BlockManagerPool {
   bool allocate(Sequence* sequence, size_t num_tokens) override;
 
   void allocate_shared(Sequence* sequence) override;
-  bool needs_shared_reprobe(Sequence* sequence) const override {
-    return should_probe_prefix_cache(sequence);
-  }
+  bool needs_shared_reprobe(Sequence* sequence) const override;
   bool supports_host_cache_restore() const override { return true; }
   bool has_pending_async_block_release() const override;
   HostCacheRestorePoint select_host_cache_restore(
@@ -87,32 +85,10 @@ class HierarchyBlockManagerPool : public BlockManagerPool {
 
  private:
   void deallocate_sequence(Sequence* sequence, bool cache_prefix);
-  struct PendingLoadTransfer {
-    Sequence* sequence;
-    size_t restore_tokens;
-    BlockTransferInfo transfer_info;
-  };
-
-  struct RestoringSequence {
-    Sequence* sequence;
-    size_t restore_tokens;
-    std::shared_ptr<KVCacheBlockLease> lease;
-  };
-
-  struct RestoreCompletion {
-    int32_t dp_rank;
-    uint64_t batch_id;
-    bool success;
-  };
-
   friend class HierarchyPoolTestPeer;
-  void release_host_match(Sequence* sequence);
   void quarantine_prefetch(Sequence* sequence, int32_t dp_rank);
   void collect_offload_pairs(Sequence* sequence);
-  bool should_probe_prefix_cache(Sequence* sequence) const;
   void transfer_offload_blocks();
-  void transfer_load_blocks(int32_t dp_rank, uint64_t batch_id);
-  void complete_restore(const RestoreCompletion& completion);
 
  private:
   std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator_;
@@ -125,16 +101,6 @@ class HierarchyBlockManagerPool : public BlockManagerPool {
   std::vector<Block> quarantined_prefetch_blocks_;
   std::vector<bool> storage_prefetch_disabled_;
 
-  // Per-DP H2D descriptions waiting to be registered with workers. Blocks stay
-  // pinned by the sequence and then its batch's restore lease. The scheduler
-  // owns restore registration, cancellation and publication; completion threads
-  // only enqueue events under prefetch_completion_mutex_.
-  std::vector<std::vector<PendingLoadTransfer>> load_block_transfer_infos_;
-  std::vector<std::weak_ptr<KVCacheBlockLease>> host_restore_leases_;
-  std::unordered_map<Sequence*, std::weak_ptr<KVCacheBlockLease>>
-      restoring_sequences_;
-  std::vector<std::unordered_map<uint64_t, std::vector<RestoringSequence>>>
-      inflight_restores_;
   std::vector<OffloadBlockPairQueue> offload_block_pair_queues_;
 
   // Guards the destruction-time invariant for asynchronous prefetch callbacks.
@@ -143,12 +109,10 @@ class HierarchyBlockManagerPool : public BlockManagerPool {
   std::mutex prefetch_completion_mutex_;
   PrefetchCompletionCallback prefetch_completion_callback_;
   std::deque<std::function<void()>> prefetch_completions_;
-  std::deque<RestoreCompletion> restore_completions_;
 
-  // Declared last so destruction waits for callbacks before any manager or
-  // block storage captured by those callbacks is released.
+  // Both completion owners retire before the pools or callback targets.
   KVTransferTracker offload_transfers_;
-  KVTransferTracker restore_transfers_;
+  std::unique_ptr<HostCacheRestoreCoordinator> host_cache_restore_coordinator_;
 };
 
 }  // namespace xllm
