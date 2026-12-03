@@ -335,6 +335,12 @@ class AclGraphRunner(BaseRunner):
             self._update_done_event.record(self._update_stream)
         self._replay_done_event.record(stream)
 
+    def _record_replay_done(self, stream: torch.npu.Stream) -> None:
+        """Mark the latest replay, which the next task update must not overtake."""
+        if self._replay_done_event is None:
+            self._replay_done_event = torch.npu.Event()
+        self._replay_done_event.record(stream)
+
     @staticmethod
     def _validate_decode_token_layout(
         input_ids: torch.Tensor,
@@ -461,4 +467,23 @@ class AclGraphRunner(BaseRunner):
             torch.npu.graph_task_update_begin(stream, task.handle)
             task.update()
             torch.npu.graph_task_update_end(stream)
+            task.event.record(stream)
+
+    @staticmethod
+    def _rebind_graph_tasks(
+        stream: torch.npu.Stream,
+        graph_tasks: list[AclGraphTask],
+    ) -> None:
+        """Write new parameters into captured tasks; their replay still waits for `_release_graph_tasks`."""
+        for task in graph_tasks:
+            torch.npu.graph_task_update_begin(stream, task.handle)
+            task.update()
+            torch.npu.graph_task_update_end(stream)
+
+    @staticmethod
+    def _release_graph_tasks(
+        stream: torch.npu.Stream,
+        graph_tasks: list[AclGraphTask],
+    ) -> None:
+        for task in graph_tasks:
             task.event.record(stream)
