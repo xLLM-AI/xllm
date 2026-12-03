@@ -21,7 +21,9 @@ the full text of the License.  */
 using namespace QLIV2VaKernel;
 using namespace optiling::detail;
 
-// 含 candidate_topk_index 输入/输出 (两级TopK)
+// arch22: 含 candidate_topk_index 输入/输出 (两级TopK)
+// candidateBlockLength: 每行有效候选块数（可选；未传时为 nullptr，走全量 S2
+// 扫描）
 #define INVOKE_LI_CANDIDATE_OP_IMPL(templateClass, ...) \
   do {                                                  \
     templateClass<QLIV2VaType<__VA_ARGS__>> op;         \
@@ -39,9 +41,12 @@ using namespace optiling::detail;
             outputIdxOffset,                            \
             metadata,                                   \
             candidateTopkIndex,                         \
+            candidateBlockLength,                       \
+            causalSeqlensKvGlobal,                      \
             sparseIndices,                              \
             sparseValues,                               \
             candidateTopkIndexOut,                      \
+            candidateBlockLengthOut,                    \
             user,                                       \
             tiling_data,                                \
             &tPipe);                                    \
@@ -54,7 +59,7 @@ template <int DT_Q,
           int PAGE_ATTENTION,
           int Q_LAYOUT_T,
           int K_LAYOUT_T>
-__global__ __aicore__ void xllm_kernel_quant_lightning_indexer_v2_va(
+__global__ __aicore__ void xllm_kernel_quant_lightning_indexer_v3_va(
     __gm__ uint8_t* query,
     __gm__ uint8_t* key,
     __gm__ uint8_t* weights,
@@ -69,9 +74,12 @@ __global__ __aicore__ void xllm_kernel_quant_lightning_indexer_v2_va(
     __gm__ uint8_t* outputIdxOffset,
     __gm__ uint8_t* metadata,
     __gm__ uint8_t* candidateTopkIndex,
+    __gm__ uint8_t* candidateBlockLength,
+    __gm__ uint8_t* causalSeqlensKvGlobal,
     __gm__ uint8_t* sparseIndices,
     __gm__ uint8_t* sparseValues,
     __gm__ uint8_t* candidateTopkIndexOut,
+    __gm__ uint8_t* candidateBlockLengthOut,
     __gm__ uint8_t* workspace,
     __gm__ uint8_t* tiling) {
   TPipe tPipe;

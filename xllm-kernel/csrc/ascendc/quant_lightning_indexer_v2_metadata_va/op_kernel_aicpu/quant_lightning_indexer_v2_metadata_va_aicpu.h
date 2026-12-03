@@ -295,9 +295,6 @@ class XllmKernelQuantLightningIndexerV2MetadataVaCpuKernel : public CpuKernel {
   Tensor* metadata_ = nullptr;
   // attributes
   std::string socVersion_ = "";
-  // FD/LD 归约路径（SplitFD/IsNeedRecordFDInfo 等）与 base v2
-  // 对齐保留但未启用： 当前场景不产生 FD 任务，恒为
-  // false，相关分支为休眠代码，勿据此误判为缺陷。
   bool supportFd_ = false;
   uint32_t aicCoreNum_ = optiling::AIC_CORE_MAX_NUM;
   uint32_t aivCoreNum_ = optiling::AIV_CORE_MAX_NUM;
@@ -323,7 +320,6 @@ class XllmKernelQuantLightningIndexerV2MetadataVaCpuKernel : public CpuKernel {
   uint32_t s1BaseSize_ = 4;
   uint32_t s2BaseSize_ = 128;
   bool isS1G_ = true;
-  uint32_t maxS2Size_ = 0;
 
  private:
   enum class ParamId : uint32_t {
