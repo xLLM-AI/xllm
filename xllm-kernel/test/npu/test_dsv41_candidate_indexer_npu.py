@@ -1,17 +1,14 @@
 # Copyright 2026 The xLLM Authors. Licensed under Apache-2.0.
-"""Exercise the A3 sparse kernels together with their device-generated metadata."""
-
-import math
+"""Exercise the A3 candidate indexer with device-generated metadata."""
 
 import pytest
 import torch
 from xllm_kernel.ops.attention.dsv41.indexer import (
-    quant_lightning_indexer_v2,
-    quant_lightning_indexer_v2_metadata,
+    quant_lightning_indexer_v2_metadata_va,
+    quant_lightning_indexer_v2_va,
     quant_lightning_indexer_v3,
     quant_sparse_lightning_indexer_metadata,
 )
-from xllm_kernel.ops.attention.dsv41.mla import sparse_flash_mla, sparse_flash_mla_metadata
 
 pytestmark = pytest.mark.skipif(not torch.npu.get_device_name().startswith("Ascend910_93"), reason="requires Ascend A3")
 
@@ -28,8 +25,8 @@ def test_indexer_uses_supplied_candidate_blocks() -> None:
     lengths = torch.tensor([1024], dtype=torch.int32, device="npu")
     table = torch.arange(8, dtype=torch.int32, device="npu").reshape(1, 8)
     candidates = torch.arange(64, 128, dtype=torch.int32, device="npu").reshape(1, 1, 64)
-    metadata = quant_lightning_indexer_v2_metadata(offsets, lengths, None, heads, 128, topk, 1, 1024, 1)
-    indices, _ = quant_lightning_indexer_v2(
+    metadata = quant_lightning_indexer_v2_metadata_va(offsets, lengths, None, heads, 128, topk, 1, 1024, 1)
+    indices, _ = quant_lightning_indexer_v2_va(
         query,
         keys.npu(),
         weights,
@@ -66,7 +63,7 @@ def test_indexer_source_and_consumer_share_device_counts() -> None:
     table = torch.tensor([list(reversed(range(8)))] * 2, dtype=torch.int32, device="npu")
     common = (query, keys, weights, torch.ones_like(weights), scales, offsets, lengths, None, table)
     args = (topk, 1, 1)
-    metadata = quant_lightning_indexer_v2_metadata(offsets, lengths, None, heads, 128, topk, 1, 1024, 1)
+    metadata = quant_lightning_indexer_v2_metadata_va(offsets, lengths, None, heads, 128, topk, 1, 1024, 1)
     _, candidates, counts = quant_lightning_indexer_v3(*common, metadata, None, None, *args, 1, 64, 8)
     sparse_meta = quant_sparse_lightning_indexer_metadata(offsets, lengths, None, counts, heads, 128, topk, 1, 1024, 1)
     indices, _, _ = quant_lightning_indexer_v3(*common, sparse_meta, candidates, counts, *args, 2, 64, 8)
@@ -125,38 +122,3 @@ def test_indexer_graph_rereads_candidate_lengths() -> None:
         counts.fill_(count)
         graph.replay()
         torch.testing.assert_close(indices.cpu().flatten().sort().values, expected)
-
-
-@pytest.mark.parametrize(("sink_logit", "expected"), [(None, 2.0), (math.log(128), 1.0)])
-def test_sparse_mla_applies_window_after_page_lookup(sink_logit: float | None, expected: float) -> None:
-    heads, head_dim, window = 16, 512, 128
-    query = torch.zeros((1, heads, head_dim), dtype=torch.bfloat16, device="npu")
-    kv = torch.full((2, window, 1, head_dim), -300, dtype=torch.bfloat16)
-    # Logical tokens 0..127 live on page 1. Token 0 must fall out of the window.
-    kv[1].fill_(1)
-    kv[1, 0].fill_(1024)
-    kv[0, 0].fill_(129)
-    table = torch.tensor([[1, 0]], dtype=torch.int32, device="npu")
-    offsets = torch.tensor([0, 1], dtype=torch.int32, device="npu")
-    lengths = torch.tensor([129], dtype=torch.int32, device="npu")
-    metadata = sparse_flash_mla_metadata(offsets, lengths, None, None, heads, head_dim, 1, 256, 0, 0, 0, window)
-    sinks = None if sink_logit is None else torch.full((heads,), sink_logit, dtype=torch.float32, device="npu")
-    result = sparse_flash_mla(
-        query,
-        kv.npu(),
-        table,
-        offsets,
-        lengths,
-        None,
-        None,
-        None,
-        None,
-        None,
-        sinks,
-        metadata,
-        softmax_scale=head_dim**-0.5,
-        cmp_ratio=0,
-        window_size=window,
-    )
-    # Visible values sum to 256. The optional sink doubles the softmax denominator from 128 to 256.
-    torch.testing.assert_close(result.cpu(), torch.full(query.shape, expected, dtype=query.dtype), rtol=0, atol=0.016)

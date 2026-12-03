@@ -119,17 +119,13 @@ ASCENDC_OPERATIONS = tuple(
         ),
     )
     for name in (
-        "quant_lightning_indexer_v2_metadata",
-        "quant_lightning_indexer_v2",
+        "quant_lightning_indexer_v2_metadata_va",
+        "quant_lightning_indexer_v2_va",
         "quant_sparse_lightning_indexer_metadata",
         "quant_lightning_indexer_v3",
-        "sparse_flash_mla_metadata",
-        "sparse_flash_mla",
     )
 )
-(_INDEXER_METADATA, _INDEXER, _SPARSE_INDEXER_METADATA, _INDEXER_V3, _SPARSE_FLASH_MLA_METADATA, _SPARSE_FLASH_MLA) = (
-    ASCENDC_OPERATIONS
-)
+_INDEXER_METADATA, _INDEXER, _SPARSE_INDEXER_METADATA, _INDEXER_V3 = ASCENDC_OPERATIONS
 OPERATIONS = TILELANG_OPERATIONS + TRITON_OPERATIONS + ASCENDC_OPERATIONS
 
 
