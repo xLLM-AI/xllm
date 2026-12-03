@@ -21,10 +21,8 @@ limitations under the License.
 #include <vector>
 
 #include "attention.h"
+#include "core/framework/model_context/model_context.h"
 #include "core/kv_cache/storage/kv_cache.h"
-#include "framework/model/model_args.h"
-#include "framework/parallel_state/parallel_args.h"
-#include "framework/quantization/quant_args.h"
 #include "framework/state_dict/state_dict.h"
 #include "kernels/ops_api.h"
 #include "layers/common/linear.h"
@@ -35,16 +33,13 @@ namespace xllm {
 namespace layer {
 
 bool is_qwen3_5_model_type(const std::string& model_type);
-bool should_enable_qwen3_5_fia_decode(const std::string& model_type);
+bool should_enable_qwen3_5_fia_decode(const std::string& model_type,
+                                      bool enable_fia_decode);
 
 class Qwen3NextAttentionImpl : public torch::nn::Module {
  public:
   Qwen3NextAttentionImpl() = default;
-  Qwen3NextAttentionImpl(const ModelArgs& args,
-                         const QuantArgs& quant_args,
-                         const ParallelArgs& parallel_args,
-                         const torch::TensorOptions& options,
-                         int32_t layer_id);
+  Qwen3NextAttentionImpl(const ModelContext& context, int32_t layer_id);
 
   torch::Tensor forward(const torch::Tensor& positions,
                         const torch::Tensor& hidden_states,

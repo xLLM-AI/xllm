@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "core/framework/block/hierarchy_block_manager_pool.h"
+#include "core/kv_cache/manager/hierarchy_block_manager_pool.h"
 
 #include <folly/futures/Future.h>
 #include <gtest/gtest.h>
@@ -34,10 +34,11 @@ limitations under the License.
 #include "core/kv_cache/block/block_manager_impl.h"
 #include "core/kv_cache/block/block_utils.h"
 #include "core/kv_cache/block/sliding_window_block_manager.h"
+#include "core/kv_cache/manager/block_manager_pool.h"
+#include "core/kv_cache/manager/composite_block_manager.h"
 #include "core/kv_cache/storage/vmm_kv_page_allocator.h"
 #include "core/util/scope_guard.h"
-#include "framework/block/block_manager_pool.h"
-#include "framework/block/composite_block_manager.h"
+#include "framework/block/grouped_cache_test_utils.h"
 #include "framework/request/request.h"
 #include "framework/request/sequence.h"
 #include "framework/request/stopping_checker.h"
@@ -55,7 +56,7 @@ class HierarchyPoolTestPeer final {
     return pool.host_block_managers_;
   }
 
-  static const CompositeBlockManager::LeafMap& host_leaves(
+  static const CompositeBlockManager::LegacyLeafMap& host_leaves(
       const HierarchyBlockManagerPool& pool,
       int32_t dp_rank = 0) {
     return pool.host_block_managers_[dp_rank]->leaf_entries();
@@ -429,7 +430,7 @@ void evict_device_prefix_cache(HierarchyBlockManagerPool& pool) {
   BlockManager* leaf = HierarchyPoolTestPeer::device_composite(pool)
                            ->leaf_entries()
                            .at(BlockType::KV)
-                           .leaf.get();
+                           .leaf;
   const size_t capacity = leaf->num_total_blocks();
   std::vector<Block> blocks = leaf->allocate(capacity);
   ASSERT_EQ(blocks.size(), capacity);
@@ -447,15 +448,12 @@ BlockManagerPool::Options make_typed_cache_options() {
       .block_size(kBaseBlockSize)
       .enable_prefix_cache(true)
       .enable_host_offload(true)
-      .sliding_window_size(kWindow)
       .swa_blocks_per_seq(swa_blocks_per_seq)
       .swa_num_blocks(266)
       .max_tokens_per_batch(32768)
       .max_seqs_per_batch(4)
-      // SlidingWindow + BlockManagerImpl (C4) + BlockManagerImpl (C128).
-      // The 0/4/128 compress_ratios drive the sub-manager block sizes.
-      .manager_types({1u, 0u, 0u})
-      .compress_ratios({0u, 4u, 128u})
+      .grouped_partitions(
+          test::grouped_cache_partitions(kBaseBlockSize, kWindow))
       .host_num_blocks_by_type(
           {{BlockType::SWA, 512}, {BlockType::C4, 128}, {BlockType::C128, 16}});
   return opts;
@@ -568,13 +566,13 @@ TEST_F(HierarchyBlockManagerPoolTest,
 
     std::vector<int32_t> tokens(kPromptTokens, 41);
     auto& host = HierarchyPoolTestPeer::host_leaves(pool);
-    seed_host_prefix(host.at(BlockType::KV).leaf.get(), tokens);
+    seed_host_prefix(host.at(BlockType::KV).leaf, tokens);
     if (hbm_prefix_tokens > 0) {
       CompositeBlockManager* device =
           HierarchyPoolTestPeer::device_composite(pool);
       // MTP needs the next token to prove the second 16-token block.
       seed_host_prefix(
-          device->leaf_entries().at(BlockType::KV).leaf.get(),
+          device->leaf_entries().at(BlockType::KV).leaf,
           std::vector<int32_t>(tokens.begin(), tokens.begin() + 33));
     }
 
@@ -633,6 +631,32 @@ TEST_F(HierarchyBlockManagerPoolTest,
 
 }  // namespace
 
+TEST_F(HierarchyBlockManagerPoolTest,
+       ManagerProfilingUsesDeviceGrowthWithoutHostRestore) {
+  BlockManagerPool::Options options = make_flat_kv_options();
+  options.block_size(4).enable_host_offload(true).instance_is_decode(false);
+  HierarchyBlockManagerPool pool(options,
+                                 /*transfer_coordinator=*/nullptr,
+                                 /*dp_size=*/1);
+  KVCacheManager& manager = pool;
+  BlockManager* host_leaf =
+      HierarchyPoolTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
+  const std::vector<int32_t> tokens(8, 61);
+  seed_host_prefix(host_leaf, tokens);
+  Sequence sequence = make_test_sequence(/*index=*/0, tokens);
+
+  ASSERT_TRUE(manager.allocate_for_profiling(&sequence, tokens.size()));
+  EXPECT_TRUE(sequence.kv_state().has_any_blocks());
+  EXPECT_FALSE(sequence.host_kv_state().has_any_blocks());
+  EXPECT_TRUE(HierarchyPoolTestPeer::pending_load_infos(pool).empty());
+  sequence.kv_state().set_kv_cache_tokens_num(tokens.size());
+  manager.deallocate_without_cache(&sequence);
+  EXPECT_FALSE(sequence.has_any_blocks());
+  EXPECT_EQ(manager.num_blocks_in_prefix_cache(), (std::vector<size_t>{0}));
+  EXPECT_TRUE(HierarchyPoolTestPeer::pending_load_infos(pool).empty());
+  EXPECT_EQ(HierarchyPoolTestPeer::pending_offload_pair_count(pool), 0u);
+}
+
 // A flat KV layout still creates a single KV host leaf. num_total_blocks
 // reports one less than the raw count because block id 0 is reserved as a
 // sentinel by BlockManagerImpl.
@@ -661,11 +685,11 @@ TEST_F(HierarchyBlockManagerPoolTest,
         options, /*transfer_coordinator=*/nullptr, /*dp_size=*/1);
     const std::vector<int32_t> tokens(33, 41);
     auto& host = HierarchyPoolTestPeer::host_leaves(pool);
-    BlockManager* host_leaf = host.at(BlockType::KV).leaf.get();
+    BlockManager* host_leaf = host.at(BlockType::KV).leaf;
     BlockManager* device_leaf = HierarchyPoolTestPeer::device_composite(pool)
                                     ->leaf_entries()
                                     .at(BlockType::KV)
-                                    .leaf.get();
+                                    .leaf;
     seed_host_prefix(host_leaf, tokens);
     const size_t host_used = host_leaf->num_used_blocks();
     const size_t device_used = device_leaf->num_used_blocks();
@@ -717,12 +741,12 @@ TEST_F(HierarchyBlockManagerPoolTest,
     BlockManager* device_leaf = HierarchyPoolTestPeer::device_composite(pool)
                                     ->leaf_entries()
                                     .at(BlockType::KV)
-                                    .leaf.get();
+                                    .leaf;
     EXPECT_EQ(device_leaf->num_used_blocks(), 0u);
     EXPECT_DOUBLE_EQ(device_leaf->kv_cache_utilization(), 0.0);
     EXPECT_DOUBLE_EQ(pool.kv_cache_utilization(), 0.0);
     BlockManager* host_leaf =
-        HierarchyPoolTestPeer::host_leaves(pool).at(BlockType::KV).leaf.get();
+        HierarchyPoolTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
     const std::vector<int32_t> tokens(25, 43);
     Sequence sequence = make_test_sequence(/*index=*/0, tokens);
     ASSERT_TRUE(pool.allocate(&sequence, tokens.size()));
@@ -770,9 +794,9 @@ TEST_F(HierarchyBlockManagerPoolTest,
   BlockManager* device_leaf = HierarchyPoolTestPeer::device_composite(pool)
                                   ->leaf_entries()
                                   .at(BlockType::KV)
-                                  .leaf.get();
+                                  .leaf;
   BlockManager* host_leaf =
-      HierarchyPoolTestPeer::host_leaves(pool).at(BlockType::KV).leaf.get();
+      HierarchyPoolTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
   const std::vector<int32_t> tokens(25, 47);
   seed_host_prefix(host_leaf, tokens);
   const size_t host_used = host_leaf->num_used_blocks();
@@ -831,9 +855,9 @@ TEST_F(HierarchyBlockManagerPoolTest,
     BlockManager* device_leaf = HierarchyPoolTestPeer::device_composite(pool)
                                     ->leaf_entries()
                                     .at(BlockType::KV)
-                                    .leaf.get();
+                                    .leaf;
     BlockManager* host_leaf =
-        HierarchyPoolTestPeer::host_leaves(pool).at(BlockType::KV).leaf.get();
+        HierarchyPoolTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
     const std::vector<int32_t> tokens(25, 61);
     seed_host_prefix(host_leaf, tokens);
     Sequence sequence = make_test_sequence(/*index=*/0, tokens);
@@ -888,9 +912,9 @@ TEST_F(HierarchyBlockManagerPoolTest,
   BlockManager* device_leaf = HierarchyPoolTestPeer::device_composite(pool)
                                   ->leaf_entries()
                                   .at(BlockType::KV)
-                                  .leaf.get();
+                                  .leaf;
   BlockManager* host_leaf =
-      HierarchyPoolTestPeer::host_leaves(pool).at(BlockType::KV).leaf.get();
+      HierarchyPoolTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
   const std::vector<int32_t> tokens(25, 67);
   seed_host_prefix(host_leaf, std::vector<int32_t>(17, 67));
   Sequence sequence = make_test_sequence(/*index=*/0, tokens);
@@ -929,9 +953,9 @@ TEST_F(HierarchyBlockManagerPoolTest,
   BlockManager* device_leaf = HierarchyPoolTestPeer::device_composite(pool)
                                   ->leaf_entries()
                                   .at(BlockType::KV)
-                                  .leaf.get();
+                                  .leaf;
   BlockManager* host_leaf =
-      HierarchyPoolTestPeer::host_leaves(pool).at(BlockType::KV).leaf.get();
+      HierarchyPoolTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
   const std::vector<int32_t> tokens(25, 59);
   seed_host_prefix(host_leaf, tokens);
 
@@ -1143,12 +1167,11 @@ TEST_F(HierarchyBlockManagerPoolTest, DecodeTypedLayoutProbesOnlyDeviceC4C128) {
 
   CompositeBlockManager* device = HierarchyPoolTestPeer::device_composite(pool);
   auto& host = HierarchyPoolTestPeer::host_leaves(pool);
-  seed_host_prefix(device->leaf_entries().at(BlockType::C4).leaf.get(), tokens);
-  seed_host_prefix(device->leaf_entries().at(BlockType::C128).leaf.get(),
-                   tokens);
-  seed_host_prefix(host.at(BlockType::SWA).leaf.get(), tokens);
-  seed_host_prefix(host.at(BlockType::C4).leaf.get(), tokens);
-  seed_host_prefix(host.at(BlockType::C128).leaf.get(), tokens);
+  seed_host_prefix(device->leaf_entries().at(BlockType::C4).leaf, tokens);
+  seed_host_prefix(device->leaf_entries().at(BlockType::C128).leaf, tokens);
+  seed_host_prefix(host.at(BlockType::SWA).leaf, tokens);
+  seed_host_prefix(host.at(BlockType::C4).leaf, tokens);
+  seed_host_prefix(host.at(BlockType::C128).leaf, tokens);
 
   Sequence sequence = make_test_sequence(/*index=*/0, tokens);
   sequence.kv_state().set_kv_cache_tokens_num(kPromptTokens);
@@ -1193,9 +1216,9 @@ TEST_F(HierarchyBlockManagerPoolTest, AllocateSharedMountsMatchesWithoutH2d) {
                                  /*dp_size=*/1);
   std::vector<int32_t> tokens(kPromptTokens, 5);
   auto& host_leaves = HierarchyPoolTestPeer::host_leaves(pool);
-  seed_host_prefix(host_leaves.at(BlockType::SWA).leaf.get(), tokens);
-  seed_host_prefix(host_leaves.at(BlockType::C4).leaf.get(), tokens);
-  seed_host_prefix(host_leaves.at(BlockType::C128).leaf.get(), tokens);
+  seed_host_prefix(host_leaves.at(BlockType::SWA).leaf, tokens);
+  seed_host_prefix(host_leaves.at(BlockType::C4).leaf, tokens);
+  seed_host_prefix(host_leaves.at(BlockType::C128).leaf, tokens);
 
   Sequence sequence = make_test_sequence(/*index=*/0, tokens);
   pool.allocate_shared(&sequence);
@@ -1217,9 +1240,9 @@ TEST_F(HierarchyBlockManagerPoolTest,
       options, /*transfer_coordinator=*/nullptr, /*dp_size=*/1);
   std::vector<int32_t> tokens(kPromptTokens, 6);
   auto& host = HierarchyPoolTestPeer::host_leaves(pool);
-  seed_host_prefix(host.at(BlockType::SWA).leaf.get(), tokens);
-  seed_host_prefix(host.at(BlockType::C4).leaf.get(), tokens);
-  seed_host_prefix(host.at(BlockType::C128).leaf.get(), tokens);
+  seed_host_prefix(host.at(BlockType::SWA).leaf, tokens);
+  seed_host_prefix(host.at(BlockType::C4).leaf, tokens);
+  seed_host_prefix(host.at(BlockType::C128).leaf, tokens);
 
   Sequence sequence = make_test_sequence(/*index=*/0, tokens);
   pool.allocate_shared(&sequence);
@@ -1262,9 +1285,9 @@ TEST_F(HierarchyBlockManagerPoolTest,
   std::vector<int32_t> tokens(kPromptTokens, 7);
 
   auto& host_leaves = HierarchyPoolTestPeer::host_leaves(pool);
-  seed_host_prefix(host_leaves.at(BlockType::SWA).leaf.get(), tokens);
-  seed_host_prefix(host_leaves.at(BlockType::C4).leaf.get(), tokens);
-  seed_host_prefix(host_leaves.at(BlockType::C128).leaf.get(), tokens);
+  seed_host_prefix(host_leaves.at(BlockType::SWA).leaf, tokens);
+  seed_host_prefix(host_leaves.at(BlockType::C4).leaf, tokens);
+  seed_host_prefix(host_leaves.at(BlockType::C128).leaf, tokens);
 
   Sequence sequence = make_test_sequence(/*index=*/0, tokens);
   ASSERT_TRUE(allocate_with_host_cache_budget(
@@ -1331,10 +1354,9 @@ TEST_F(HierarchyBlockManagerPoolTest,
 
   CompositeBlockManager* device = HierarchyPoolTestPeer::device_composite(pool);
   auto& host = HierarchyPoolTestPeer::host_leaves(pool);
-  seed_host_prefix(device->leaf_entries().at(BlockType::C4).leaf.get(), tokens);
-  seed_host_prefix(device->leaf_entries().at(BlockType::C128).leaf.get(),
-                   tokens);
-  seed_host_prefix(host.at(BlockType::SWA).leaf.get(), tokens);
+  seed_host_prefix(device->leaf_entries().at(BlockType::C4).leaf, tokens);
+  seed_host_prefix(device->leaf_entries().at(BlockType::C128).leaf, tokens);
+  seed_host_prefix(host.at(BlockType::SWA).leaf, tokens);
 
   Sequence sequence = make_test_sequence(/*index=*/0, tokens);
   pool.allocate_shared(&sequence);
@@ -1408,7 +1430,7 @@ TEST_F(HierarchyBlockManagerPoolTest, FlatKvRestoreBudgetRemainsBlockLinear) {
       /*dp_size=*/1);
   std::vector<int32_t> tokens(kPromptTokens, 23);
   auto& host = HierarchyPoolTestPeer::host_leaves(pool);
-  seed_host_prefix(host.at(BlockType::KV).leaf.get(), tokens);
+  seed_host_prefix(host.at(BlockType::KV).leaf, tokens);
 
   Sequence sequence = make_test_sequence(/*index=*/0, tokens);
   pool.allocate_shared(&sequence);
@@ -1441,7 +1463,7 @@ TEST_F(HierarchyBlockManagerPoolTest,
                                  /*dp_size=*/1);
   std::vector<int32_t> tokens(kPromptTokens, 67);
   auto& host = HierarchyPoolTestPeer::host_leaves(pool);
-  seed_host_prefix(host.at(BlockType::KV).leaf.get(), tokens);
+  seed_host_prefix(host.at(BlockType::KV).leaf, tokens);
 
   Sequence sequence = make_test_sequence(/*index=*/0, tokens);
   pool.allocate_shared(&sequence);
@@ -1466,7 +1488,7 @@ TEST_F(HierarchyBlockManagerPoolTest,
       options, std::make_shared<RecordingHostRestoreCoordinator>(), 1);
   std::vector<int32_t> tokens(257, 23);
   BlockManager* host_leaf =
-      HierarchyPoolTestPeer::host_leaves(pool).at(BlockType::KV).leaf.get();
+      HierarchyPoolTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
   seed_host_prefix(host_leaf, tokens);
   Sequence sequence = make_test_sequence(0, tokens);
 
@@ -1502,7 +1524,7 @@ TEST_F(HierarchyBlockManagerPoolTest, FailedHbmAllocationDoesNotQueueH2d) {
       options, /*transfer_coordinator=*/nullptr, /*dp_size=*/1);
   std::vector<int32_t> tokens(kPromptTokens, 29);
   auto& host = HierarchyPoolTestPeer::host_leaves(pool);
-  seed_host_prefix(host.at(BlockType::KV).leaf.get(), tokens);
+  seed_host_prefix(host.at(BlockType::KV).leaf, tokens);
 
   Sequence sequence = make_test_sequence(/*index=*/0, tokens);
   pool.allocate_shared(&sequence);
@@ -1528,7 +1550,7 @@ TEST_F(HierarchyBlockManagerPoolTest, ExistingBlocksSkipHostCacheRematch) {
       /*dp_size=*/1);
   std::vector<int32_t> tokens(kPromptTokens, 31);
   auto& host = HierarchyPoolTestPeer::host_leaves(pool);
-  seed_host_prefix(host.at(BlockType::KV).leaf.get(), tokens);
+  seed_host_prefix(host.at(BlockType::KV).leaf, tokens);
 
   Sequence sequence = make_test_sequence(/*index=*/0, tokens);
   pool.allocate_shared(&sequence);
@@ -1562,7 +1584,7 @@ TEST_F(HierarchyBlockManagerPoolTest, ExistingHostBlocksSkipPrefixRematch) {
                                  /*dp_size=*/1);
   std::vector<int32_t> tokens(kPromptTokens, 43);
   auto& host = HierarchyPoolTestPeer::host_leaves(pool);
-  seed_host_prefix(host.at(BlockType::KV).leaf.get(),
+  seed_host_prefix(host.at(BlockType::KV).leaf,
                    std::vector<int32_t>(tokens.begin(),
                                         tokens.begin() + kInitialCachedTokens));
 
@@ -1572,7 +1594,7 @@ TEST_F(HierarchyBlockManagerPoolTest, ExistingHostBlocksSkipPrefixRematch) {
   ASSERT_TRUE(sequence.host_kv_state().has_any_blocks());
   ASSERT_EQ(sequence.kv_cache_tokens_num(), kInitialCachedTokens);
 
-  seed_host_prefix(host.at(BlockType::KV).leaf.get(), tokens);
+  seed_host_prefix(host.at(BlockType::KV).leaf, tokens);
   pool.allocate_shared(&sequence);
   EXPECT_EQ(sequence.kv_cache_tokens_num(), kInitialCachedTokens);
   EXPECT_EQ(sequence.host_kv_state().num_blocks(BlockType::KV), 1u);
@@ -1592,7 +1614,7 @@ TEST_F(HierarchyBlockManagerPoolTest, ExistingBlocksSkipHbmPrefixRematch) {
   sequence.kv_state().incr_kv_cache_tokens_num_up_to(/*new_target=*/768);
 
   CompositeBlockManager* device = HierarchyPoolTestPeer::device_composite(pool);
-  seed_host_prefix(device->leaf_entries().at(BlockType::KV).leaf.get(),
+  seed_host_prefix(device->leaf_entries().at(BlockType::KV).leaf,
                    std::vector<int32_t>(tokens.begin(), tokens.begin() + 1280));
 
   pool.allocate_shared(&sequence);
@@ -1611,9 +1633,9 @@ TEST_F(HierarchyBlockManagerPoolTest, HbmAllocationFailureDoesNotQueueH2d) {
                                  /*dp_size=*/1);
   std::vector<int32_t> tokens(kPromptTokens, 11);
   auto& host_leaves = HierarchyPoolTestPeer::host_leaves(pool);
-  seed_host_prefix(host_leaves.at(BlockType::SWA).leaf.get(), tokens);
-  seed_host_prefix(host_leaves.at(BlockType::C4).leaf.get(), tokens);
-  seed_host_prefix(host_leaves.at(BlockType::C128).leaf.get(), tokens);
+  seed_host_prefix(host_leaves.at(BlockType::SWA).leaf, tokens);
+  seed_host_prefix(host_leaves.at(BlockType::C4).leaf, tokens);
+  seed_host_prefix(host_leaves.at(BlockType::C128).leaf, tokens);
 
   CompositeBlockManager* device = HierarchyPoolTestPeer::device_composite(pool);
   std::vector<Block> exhausted_c128 =
@@ -1818,9 +1840,9 @@ TEST_F(HierarchyBlockManagerPoolTest,
       /*dp_size=*/1);
   std::vector<int32_t> tokens(kPromptTokens, 13);
   auto& host_leaves = HierarchyPoolTestPeer::host_leaves(pool);
-  seed_host_prefix(host_leaves.at(BlockType::SWA).leaf.get(), tokens);
-  seed_host_prefix(host_leaves.at(BlockType::C4).leaf.get(), tokens);
-  seed_host_prefix(host_leaves.at(BlockType::C128).leaf.get(), tokens);
+  seed_host_prefix(host_leaves.at(BlockType::SWA).leaf, tokens);
+  seed_host_prefix(host_leaves.at(BlockType::C4).leaf, tokens);
+  seed_host_prefix(host_leaves.at(BlockType::C128).leaf, tokens);
 
   Sequence restored = make_test_sequence(/*index=*/0, tokens);
   ASSERT_TRUE(allocate_with_host_cache_budget(
@@ -1860,9 +1882,9 @@ TEST_F(HierarchyBlockManagerPoolTest,
       options, /*transfer_coordinator=*/nullptr, /*dp_size=*/1);
   std::vector<int32_t> tokens(kPromptTokens, 47);
   auto& host_leaves = HierarchyPoolTestPeer::host_leaves(pool);
-  seed_host_prefix(host_leaves.at(BlockType::SWA).leaf.get(), tokens);
-  seed_host_prefix(host_leaves.at(BlockType::C4).leaf.get(), tokens);
-  seed_host_prefix(host_leaves.at(BlockType::C128).leaf.get(), tokens);
+  seed_host_prefix(host_leaves.at(BlockType::SWA).leaf, tokens);
+  seed_host_prefix(host_leaves.at(BlockType::C4).leaf, tokens);
+  seed_host_prefix(host_leaves.at(BlockType::C128).leaf, tokens);
 
   Sequence sequence = make_test_sequence(/*index=*/0, tokens);
   pool.allocate_shared(&sequence);
@@ -1874,8 +1896,7 @@ TEST_F(HierarchyBlockManagerPoolTest,
   ASSERT_TRUE(pool.allocate(&sequence, kTargetTokens));
 
   const auto* device = HierarchyPoolTestPeer::device_composite(pool);
-  const BlockManager* swa_leaf =
-      device->leaf_entries().at(BlockType::SWA).leaf.get();
+  const BlockManager* swa_leaf = device->leaf_entries().at(BlockType::SWA).leaf;
   const size_t blocks_per_window = swa_leaf->options().swa_blocks_per_seq();
   const size_t chunk_blocks = kChunkTokens / swa_leaf->block_size();
   EXPECT_EQ(count_valid_blocks(sequence.kv_state().blocks(BlockType::SWA)),
@@ -1921,7 +1942,7 @@ TEST_F(HierarchyBlockManagerPoolTest,
       /*dp_size=*/1);
   std::vector<int32_t> tokens(kPromptTokens, 37);
   auto& host = HierarchyPoolTestPeer::host_leaves(pool);
-  seed_host_prefix(host.at(BlockType::KV).leaf.get(), tokens);
+  seed_host_prefix(host.at(BlockType::KV).leaf, tokens);
 
   Sequence sequence = make_test_sequence(/*index=*/0, tokens);
   pool.allocate_shared(&sequence);
@@ -1949,7 +1970,7 @@ TEST_F(HierarchyBlockManagerPoolTest,
     const std::vector<int32_t> tokens(kPromptTokens, 41);
     const auto& host_leaves = HierarchyPoolTestPeer::host_leaves(pool);
     seed_host_prefix(
-        host_leaves.at(BlockType::KV).leaf.get(),
+        host_leaves.at(BlockType::KV).leaf,
         std::vector<int32_t>(tokens.begin(),
                              tokens.begin() + kHostCachedTokens + 1));
 
@@ -2012,7 +2033,7 @@ TEST_F(HierarchyBlockManagerPoolTest, H2dUsesSequenceDpRank) {
   HierarchyBlockManagerPool pool(options, nullptr, 2);
   const std::vector<int32_t> tokens(kPromptTokens, 43);
   const auto& host_leaves = HierarchyPoolTestPeer::host_leaves(pool, 1);
-  seed_host_prefix(host_leaves.at(BlockType::KV).leaf.get(), tokens);
+  seed_host_prefix(host_leaves.at(BlockType::KV).leaf, tokens);
 
   auto request = make_test_request(tokens);
   Sequence* sequence = request->sequences().front().get();
@@ -2047,9 +2068,9 @@ TEST_F(HierarchyBlockManagerPoolTest,
   std::vector<int32_t> second_tokens = first_tokens;
   second_tokens.back() = 43;
   auto& host_leaves = HierarchyPoolTestPeer::host_leaves(pool);
-  seed_host_prefix(host_leaves.at(BlockType::SWA).leaf.get(), first_tokens);
-  seed_host_prefix(host_leaves.at(BlockType::C4).leaf.get(), first_tokens);
-  seed_host_prefix(host_leaves.at(BlockType::C128).leaf.get(), first_tokens);
+  seed_host_prefix(host_leaves.at(BlockType::SWA).leaf, first_tokens);
+  seed_host_prefix(host_leaves.at(BlockType::C4).leaf, first_tokens);
+  seed_host_prefix(host_leaves.at(BlockType::C128).leaf, first_tokens);
 
   Sequence first = make_test_sequence(/*index=*/0, first_tokens);
   Sequence second = make_test_sequence(/*index=*/1, second_tokens);
@@ -2080,22 +2101,22 @@ TEST_F(HierarchyBlockManagerPoolTest,
   auto& host = HierarchyPoolTestPeer::host_leaves(pool);
 
   seed_host_prefix(
-      device->leaf_entries().at(BlockType::SWA).leaf.get(),
+      device->leaf_entries().at(BlockType::SWA).leaf,
       std::vector<int32_t>(tokens.begin(), tokens.begin() + 16384));
   seed_host_prefix(
-      device->leaf_entries().at(BlockType::C4).leaf.get(),
+      device->leaf_entries().at(BlockType::C4).leaf,
       std::vector<int32_t>(tokens.begin(), tokens.begin() + 31 * 512));
   seed_host_prefix(
-      device->leaf_entries().at(BlockType::C128).leaf.get(),
+      device->leaf_entries().at(BlockType::C128).leaf,
       std::vector<int32_t>(tokens.begin(), tokens.begin() + 16384));
   seed_host_prefix(
-      host.at(BlockType::SWA).leaf.get(),
+      host.at(BlockType::SWA).leaf,
       std::vector<int32_t>(tokens.begin(), tokens.begin() + 16384));
   seed_host_prefix(
-      host.at(BlockType::C4).leaf.get(),
+      host.at(BlockType::C4).leaf,
       std::vector<int32_t>(tokens.begin(), tokens.begin() + 33 * 512));
   seed_host_prefix(
-      host.at(BlockType::C128).leaf.get(),
+      host.at(BlockType::C128).leaf,
       std::vector<int32_t>(tokens.begin(), tokens.begin() + 32768));
 
   Sequence sequence = make_test_sequence(/*index=*/0, tokens);
@@ -2121,22 +2142,22 @@ TEST_F(HierarchyBlockManagerPoolTest,
   auto& host = HierarchyPoolTestPeer::host_leaves(pool);
 
   seed_host_prefix(
-      device->leaf_entries().at(BlockType::SWA).leaf.get(),
+      device->leaf_entries().at(BlockType::SWA).leaf,
       std::vector<int32_t>(tokens.begin(), tokens.begin() + 16384));
   seed_host_prefix(
-      device->leaf_entries().at(BlockType::C4).leaf.get(),
+      device->leaf_entries().at(BlockType::C4).leaf,
       std::vector<int32_t>(tokens.begin(), tokens.begin() + 31 * 512));
   seed_host_prefix(
-      device->leaf_entries().at(BlockType::C128).leaf.get(),
+      device->leaf_entries().at(BlockType::C128).leaf,
       std::vector<int32_t>(tokens.begin(), tokens.begin() + 16384));
   seed_host_prefix(
-      host.at(BlockType::SWA).leaf.get(),
+      host.at(BlockType::SWA).leaf,
       std::vector<int32_t>(tokens.begin(), tokens.begin() + 32768));
   seed_host_prefix(
-      host.at(BlockType::C4).leaf.get(),
+      host.at(BlockType::C4).leaf,
       std::vector<int32_t>(tokens.begin(), tokens.begin() + 65 * 512));
   seed_host_prefix(
-      host.at(BlockType::C128).leaf.get(),
+      host.at(BlockType::C128).leaf,
       std::vector<int32_t>(tokens.begin(), tokens.begin() + 32768));
 
   Sequence sequence = make_test_sequence(/*index=*/0, tokens);
@@ -2173,7 +2194,7 @@ TEST_F(HierarchyBlockManagerPoolTest,
   Sequence sequence = make_test_sequence(/*index=*/0, tokens);
 
   auto& host = HierarchyPoolTestPeer::host_leaves(pool);
-  BlockManager* swa_leaf = host.at(BlockType::SWA).leaf.get();
+  BlockManager* swa_leaf = host.at(BlockType::SWA).leaf;
   const size_t block_size = swa_leaf->block_size();
   const size_t tail_blocks = swa_leaf->options().swa_blocks_per_seq();
   ASSERT_GT(tail_blocks, 0u);
@@ -2201,7 +2222,7 @@ TEST_F(HierarchyBlockManagerPoolTest,
   BlockManager* device_swa = HierarchyPoolTestPeer::device_composite(pool)
                                  ->leaf_entries()
                                  .at(BlockType::SWA)
-                                 .leaf.get();
+                                 .leaf;
   std::vector<Block> device_window = device_swa->allocate(tail_blocks);
   ASSERT_EQ(device_window.size(), tail_blocks);
   const size_t incomplete_boundary = kInitialBudgetBoundary / block_size;
@@ -2221,6 +2242,53 @@ TEST_F(HierarchyBlockManagerPoolTest,
   pool.deallocate(&sequence);
 }
 
+TEST_F(HierarchyBlockManagerPoolTest,
+       GroupedCopyBudgetRetainsDevicePrefixWithoutItsHostWindow) {
+  constexpr size_t kResidentTokens = 16384;
+  constexpr size_t kHostTokens = 3 * kResidentTokens;
+  HierarchyBlockManagerPool pool(make_typed_cache_options(),
+                                 /*transfer_coordinator=*/nullptr,
+                                 /*dp_size=*/1);
+  const std::vector<int32_t> tokens(kHostTokens + 1, 67);
+  auto* device = HierarchyPoolTestPeer::device_composite(pool);
+  const std::vector<int32_t> resident(tokens.begin(),
+                                      tokens.begin() + kResidentTokens + 1);
+  for (const BlockType type :
+       {BlockType::SWA, BlockType::C4, BlockType::C128}) {
+    seed_host_prefix(device->leaf_of(type), resident);
+  }
+  auto& host = HierarchyPoolTestPeer::host_leaves(pool);
+  for (const BlockType type : {BlockType::C4, BlockType::C128}) {
+    seed_host_prefix(host.at(type).leaf, tokens);
+  }
+  BlockManager* swa = host.at(BlockType::SWA).leaf;
+  std::vector<Block> sparse(kHostTokens / swa->block_size());
+  std::vector<Block> checkpoint = swa->allocate(/*num_blocks=*/1);
+  ASSERT_EQ(checkpoint.size(), 1u);
+  sparse.back() = std::move(checkpoint.front());
+  swa->cache(tokens, sparse);
+  swa->deallocate(sparse);
+
+  Sequence sequence = make_test_sequence(/*index=*/0, tokens);
+  pool.allocate_shared(&sequence);
+  ASSERT_EQ(sequence.kv_state().kv_cache_tokens_num(), kResidentTokens);
+  ASSERT_EQ(sequence.host_kv_state().kv_cache_tokens_num(), kHostTokens);
+  const int32_t resident_id =
+      sequence.kv_state().blocks(BlockType::C128)[0].id();
+  for (const size_t budget : {0u, 1u}) {
+    const HostCacheRestorePoint selected =
+        pool.select_host_cache_restore(&sequence, budget);
+    EXPECT_EQ(selected.restore_target_tokens, kResidentTokens);
+    EXPECT_EQ(selected.copy_units, 0u);
+    EXPECT_EQ(sequence.kv_state().blocks(BlockType::C128)[0].id(), resident_id);
+  }
+  const HostCacheRestorePoint selected =
+      pool.select_host_cache_restore(&sequence, /*max_copy_units=*/2);
+  EXPECT_EQ(selected.restore_target_tokens, kHostTokens);
+  EXPECT_EQ(selected.copy_units, 2u);
+  pool.deallocate(&sequence);
+}
+
 TEST_F(HierarchyBlockManagerPoolTest, ExistingHostPrefixSkipsDuplicateD2h) {
   constexpr size_t kCachedTokens = 1024;
   HierarchyBlockManagerPool pool(make_flat_kv_options(),
@@ -2228,7 +2296,7 @@ TEST_F(HierarchyBlockManagerPoolTest, ExistingHostPrefixSkipsDuplicateD2h) {
                                  /*dp_size=*/1);
   std::vector<int32_t> tokens(kCachedTokens + 1, 19);
   auto& host = HierarchyPoolTestPeer::host_leaves(pool);
-  seed_host_prefix(host.at(BlockType::KV).leaf.get(), tokens);
+  seed_host_prefix(host.at(BlockType::KV).leaf, tokens);
 
   Sequence sequence = make_test_sequence(/*index=*/0, tokens);
   sequence.set_dp_rank(0);
@@ -2748,7 +2816,7 @@ TEST_F(HierarchyBlockManagerPoolTest,
   std::shared_ptr<Request> request = make_test_request(tokens);
   Sequence* sequence = request->sequences().front().get();
   BlockManager* host_leaf =
-      HierarchyPoolTestPeer::host_leaves(pool).at(BlockType::KV).leaf.get();
+      HierarchyPoolTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
   const std::vector<int32_t> cached_tokens(tokens.begin(),
                                            tokens.begin() + 512);
   seed_host_prefix(host_leaf, cached_tokens);
@@ -2816,7 +2884,7 @@ TEST_F(HierarchyBlockManagerPoolTest,
   std::shared_ptr<Request> request = make_test_request(tokens);
   Sequence* sequence = request->sequences().front().get();
   BlockManager* host_leaf =
-      HierarchyPoolTestPeer::host_leaves(pool).at(BlockType::KV).leaf.get();
+      HierarchyPoolTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
   bool completed = false;
 
   pool.prefetch_from_storage(
@@ -2979,12 +3047,12 @@ TEST_F(HierarchyBlockManagerPoolTest,
                                  /*dp_size=*/1);
   std::vector<int32_t> tokens(385, 41);
   auto& host = HierarchyPoolTestPeer::host_leaves(pool);
-  seed_host_prefix(host.at(BlockType::KV).leaf.get(), tokens);
+  seed_host_prefix(host.at(BlockType::KV).leaf, tokens);
 
   Sequence probe = make_test_sequence(/*index=*/0, tokens);
   probe.update_linear_state_hashes(/*chunk_stride=*/128);
   ASSERT_EQ(probe.linear_state_hashes().size(), 3u);
-  BlockManager* host_linear = host.at(BlockType::LINEAR).leaf.get();
+  BlockManager* host_linear = host.at(BlockType::LINEAR).leaf;
   {
     std::vector<Block> block = host_linear->allocate(1);
     ASSERT_EQ(block.size(), 1u);
@@ -3016,6 +3084,11 @@ TEST_F(HierarchyBlockManagerPoolTest,
   EXPECT_TRUE(host_linear_blocks[2].is_valid());
   const int32_t host_state_id = host_linear_blocks[2].id();
   ASSERT_EQ(sequence.kv_state().kv_cache_tokens_num(), 128u);
+  const HostCacheRestorePoint limited =
+      pool.select_host_cache_restore(&sequence, /*max_copy_units=*/15);
+  EXPECT_EQ(limited.restore_target_tokens, 128u);
+  EXPECT_EQ(limited.copy_units, 0u);
+  EXPECT_EQ(sequence.get_linear_state_slot_id(), old_state_id);
   const HostCacheRestorePoint selected =
       pool.select_host_cache_restore(&sequence, /*max_copy_units=*/16);
   ASSERT_EQ(selected.restore_target_tokens, 384u);
@@ -3048,8 +3121,8 @@ TEST_F(HierarchyBlockManagerPoolTest,
                                  /*dp_size=*/1);
   std::vector<int32_t> tokens(385, 41);
   auto& host = HierarchyPoolTestPeer::host_leaves(pool);
-  seed_host_prefix(host.at(BlockType::KV).leaf.get(), tokens);
-  seed_host_prefix(host.at(BlockType::LINEAR).leaf.get(), tokens);
+  seed_host_prefix(host.at(BlockType::KV).leaf, tokens);
+  seed_host_prefix(host.at(BlockType::LINEAR).leaf, tokens);
 
   Sequence sequence = make_test_sequence(/*index=*/0, tokens);
   pool.allocate_shared(&sequence);
@@ -3057,6 +3130,15 @@ TEST_F(HierarchyBlockManagerPoolTest,
       pool.select_host_cache_restore(&sequence, /*max_copy_units=*/1);
   EXPECT_EQ(selected.restore_target_tokens, 0u);
   EXPECT_EQ(selected.copy_units, 0u);
+
+  const HostCacheRestorePoint below_checkpoint =
+      pool.select_host_cache_restore(&sequence, /*max_copy_units=*/23);
+  EXPECT_EQ(below_checkpoint.restore_target_tokens, 0u);
+  EXPECT_EQ(below_checkpoint.copy_units, 0u);
+  const HostCacheRestorePoint at_checkpoint =
+      pool.select_host_cache_restore(&sequence, /*max_copy_units=*/24);
+  EXPECT_EQ(at_checkpoint.restore_target_tokens, 384u);
+  EXPECT_EQ(at_checkpoint.copy_units, 24u);
 
   pool.deallocate(&sequence);
 }

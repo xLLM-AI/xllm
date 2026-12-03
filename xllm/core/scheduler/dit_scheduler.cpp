@@ -30,7 +30,6 @@ limitations under the License.
 #include "core/common/metrics.h"
 #include "core/common/types.h"
 #include "core/distributed_runtime/dit_engine.h"
-#include "core/framework/config/service_config.h"
 #include "core/framework/request/dit_request.h"
 #include "core/util/blocking_counter.h"
 #include "core/util/tensor_helper.h"
@@ -88,11 +87,12 @@ bool is_compatible_dit_batch_request(
 
 }  // namespace
 
-DiTAsyncResponseProcessor::DiTAsyncResponseProcessor(bool disable_log_stats)
-    : response_threadpool_(
-          ServiceConfig::get_instance().num_response_handling_threads(),
-          /*cpu_binding=*/false,
-          /*pool_name=*/"DiTAsyncResponseProcessor.response"),
+DiTAsyncResponseProcessor::DiTAsyncResponseProcessor(
+    int32_t num_response_handling_threads,
+    bool disable_log_stats)
+    : response_threadpool_(num_response_handling_threads,
+                           /*cpu_binding=*/false,
+                           /*pool_name=*/"DiTAsyncResponseProcessor.response"),
       disable_log_stats_(disable_log_stats) {}
 
 DiTAsyncResponseProcessor::~DiTAsyncResponseProcessor() { wait_completion(); }
@@ -153,8 +153,8 @@ DiTDynamicBatchScheduler::DiTDynamicBatchScheduler(DiTEngine* engine,
       notifier_(std::make_shared<SchedulerNotifier>()) {
   CHECK(engine_ != nullptr);
 
-  response_handler_ =
-      std::make_unique<DiTAsyncResponseProcessor>(options_.disable_log_stats());
+  response_handler_ = std::make_unique<DiTAsyncResponseProcessor>(
+      options_.num_response_handling_threads(), options_.disable_log_stats());
 }
 
 DiTDynamicBatchScheduler::~DiTDynamicBatchScheduler() {

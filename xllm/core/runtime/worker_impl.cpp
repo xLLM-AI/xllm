@@ -383,7 +383,7 @@ void WorkerImpl::allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
   const bool enable_kv_cache_quant = options_.kv_cache_dtype() == "int8";
 
   const bool enable_indexer_cache_quant =
-      ::xllm::KVCacheConfig::get_instance().indexer_cache_dtype() == "int8";
+      options_.indexer_cache_dtype() == "int8";
   if (enable_lighting_indexer) {
     CHECK_EQ(kv_cache_shape.has_index_cache_scale_shape(),
              enable_indexer_cache_quant)
@@ -625,8 +625,7 @@ bool WorkerImpl::can_prepare_npu_graph_decode_input(
 
 bool WorkerImpl::can_prepare_without_compute_stream_wait() const {
 #if defined(USE_NPU)
-  const auto& config = ExecutionConfig::get_instance();
-  return options_.enable_graph() && config.enable_graph_double_buffer() &&
+  return options_.enable_graph() && options_.enable_graph_double_buffer() &&
          (options_.backend() == "llm" || options_.backend() == "vlm");
 #else
   return false;
@@ -730,8 +729,8 @@ void WorkerImpl::prepare_linear_state_cache(const ModelParamsView& params) {
   bool reads_distinct_state = false;
 #if defined(USE_NPU)
   const ModelArgs& args = context_.get_model_args();
-  const bool is_python_model = ModelConfig::is_python_model_impl(
-      ModelConfig::get_instance().model_impl());
+  const bool is_python_model =
+      ModelConfig::is_python_model_impl(context_.get_model_impl());
   reads_distinct_state =
       (is_python_model && is_glm5_next_target_model_type(args.model_type()) &&
        params.meta.batch_forward_type.no_decode()) ||
@@ -887,26 +886,23 @@ std::optional<ForwardOutput> WorkerImpl::execute_no_sync_on_stream(
 
 template <typename Input>
 void build_dummy_forward_input(Input& input,
-                               int32_t num_speculative_tokens,
-                               const torch::Device& device) {
-  const int32_t num_decoding_tokens = num_speculative_tokens + 1;
+                               int32_t query_width,
+                               const ModelContext& context) {
+  const torch::Device device = context.get_tensor_options().device();
   auto token_options = input.token_ids.defined()
                            ? input.token_ids.options()
                            : torch::TensorOptions().dtype(torch::kInt32);
   auto position_options = input.positions.defined()
                               ? input.positions.options()
                               : torch::TensorOptions().dtype(torch::kInt32);
-  input.token_ids =
-      torch::ones({num_decoding_tokens}, token_options.device(device));
-  input.positions =
-      torch::arange(num_decoding_tokens, position_options.device(device));
+  input.token_ids = torch::ones({query_width}, token_options.device(device));
+  input.positions = torch::arange(query_width, position_options.device(device));
   input.input_params.embedding.linear_state_indices = torch::zeros(
-      {num_decoding_tokens}, token_options.dtype(torch::kInt32).device(device));
-  if (ModelConfig::is_python_model_impl(
-          ModelConfig::get_instance().model_impl())) {
+      {query_width}, token_options.dtype(torch::kInt32).device(device));
+  if (ModelConfig::is_python_model_impl(context.get_model_impl())) {
     auto& execution_batch = input.input_params.meta.execution_batch;
     execution_batch.num_reqs = 0;
-    execution_batch.num_tokens = num_decoding_tokens;
+    execution_batch.num_tokens = query_width;
     execution_batch.num_scheduled_tokens.clear();
     execution_batch.num_computed_tokens.clear();
     execution_batch.is_prefilling.clear();
@@ -922,7 +918,7 @@ void WorkerImpl::prepare_dummy_input(Input& input) {
       !params.meta.batch_forward_type.is_empty() &&
       (parallel_args_.dp_size() > 1 || parallel_args_.ep_size() > 1 ||
        !parallel_args_.mapping_data().empty())) {
-    build_dummy_forward_input(input, /*num_speculative_tokens=*/0, device_);
+    build_dummy_forward_input(input, /*query_width=*/1, context_);
   }
 }
 
@@ -1165,20 +1161,13 @@ folly::SemiFuture<bool> WorkerImpl::init_model_async(
   return future;
 }
 
-std::unique_ptr<ModelLoader> WorkerImpl::create_model_loader(
-    const std::string& model_weights_path) const {
-  if (options_.backend() == "vlm") {
-    return ModelLoader::create(model_weights_path, options_.backend());
-  }
-  return ModelLoader::create(model_weights_path);
-}
-
 bool WorkerImpl::virtual_memory_sleep(MasterStatus master_status) {
   // The memory for kvcache and model weights from hbm is released by the
   // virtual memory manager;
   if (master_status == MasterStatus::LIGHT_SLEEP) {
     // only load model weights to host memory.
-    auto model_loader = create_model_loader(model_weights_path_);
+    auto model_loader =
+        ModelLoader::create(model_weights_path_, options_.backend());
     model_->lazy_load_model(std::move(model_loader));
   } else if (master_status == MasterStatus::DEEP_SLEEP) {
     // only release model weights from host memory.
@@ -1301,7 +1290,7 @@ bool WorkerImpl::wakeup(const WakeupOptions& options) {
     if (options.master_status == MasterStatus::LIGHT_SLEEP) {
       model_->reload_model_weights();
     } else if (options.master_status == MasterStatus::DEEP_SLEEP) {
-      load_model(create_model_loader(model_weights_path_));
+      load_model(ModelLoader::create(model_weights_path_, options_.backend()));
     }
     return true;
   });
@@ -1371,12 +1360,11 @@ bool WorkerImpl::init_model(const std::string& model_weights_path,
       master_status, [this, &model_weights_path, random_seed, master_status]() {
         ::xllm::ExecutionConfig::get_instance().random_seed(random_seed);
         device_.set_seed(random_seed);
-        auto loader = create_model_loader(model_weights_path);
+        auto loader =
+            ModelLoader::create(model_weights_path, options_.backend());
         auto tokenizer = loader->tokenizer();
-        auto context = load_model_config(loader->model_args(),
-                                         loader->quant_args(),
-                                         options_.num_speculative_tokens(),
-                                         tokenizer.get());
+        auto context = load_model_config(
+            loader->model_args(), loader->quant_args(), tokenizer.get());
         return init_model_impl(std::move(loader),
                                std::move(context),
                                std::move(tokenizer),
@@ -1401,7 +1389,6 @@ bool WorkerImpl::init_model(std::unique_ptr<ModelLoader> loader,
 
 ModelContext WorkerImpl::load_model_config(ModelArgs args,
                                            const QuantArgs& quant_args,
-                                           int32_t num_speculative_tokens,
                                            Tokenizer* tokenizer) {
   validate_shared_kv_cache_config(args, options_, parallel_args_);
   const bool embedding_mode = options_.task_type() == "embed";
@@ -1432,11 +1419,14 @@ ModelContext WorkerImpl::load_model_config(ModelArgs args,
       args,
       quant_args,
       tensor_options,
-      num_speculative_tokens,
+      options_.num_speculative_tokens(),
       options_.enable_chunked_prefill(),
       ModelBatchLimits{.max_tokens_per_batch = options_.max_tokens_per_batch(),
-                       .max_seqs_per_batch = options_.max_seqs_per_batch()});
-  context.set_model_impl(ModelConfig::get_instance().model_impl());
+                       .max_seqs_per_batch = options_.max_seqs_per_batch()},
+      options_.enable_fia_decode(),
+      options_.is_draft_engine(),
+      options_.speculative_algorithm());
+  context.set_model_impl(options_.model_impl());
   context.set_extension_impl(options_.extension_impl());
   context.set_model_id(options_.model_id());
   FlashComm1Options flash_comm1_options;
@@ -1866,10 +1856,10 @@ void WorkerImpl::set_hierarchy_layer_synchronizer(
 
 template void build_dummy_forward_input(LlmForwardInput&,
                                         int32_t,
-                                        const torch::Device&);
+                                        const ModelContext&);
 template void build_dummy_forward_input(VlmForwardInput&,
                                         int32_t,
-                                        const torch::Device&);
+                                        const ModelContext&);
 template void WorkerImpl::prepare_schedule_overlap(const LlmForwardInput&);
 template void WorkerImpl::prepare_schedule_overlap(const VlmForwardInput&);
 template void WorkerImpl::finalize_no_sync_output(ForwardOutput&,

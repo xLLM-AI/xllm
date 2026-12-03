@@ -30,25 +30,31 @@ limitations under the License.
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <nlohmann/json.hpp>
 #include <optional>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
 
+#include "api_service/openai_json.h"
 #include "common/metrics.h"
+#include "common/options.h"
 #include "core/disaggregation/pd_service_impl.h"
 #include "core/framework/batch/sampling_input_builder.h"
 #include "core/framework/config/distributed_config.h"
+#include "core/framework/config/scheduler_config.h"
+#include "core/framework/config/speculative_config.h"
 #include "core/kv_cache/block/block_manager_impl.h"
+#include "core/kv_cache/manager/block_manager_pool.h"
 #include "core/kv_cache/transfer/kv_transfer_completion.h"
 #include "core/platform/device.h"
 #include "core/util/scope_guard.h"
 #include "distributed_runtime/distributed_worker_manager.h"
 #include "distributed_runtime/engine.h"
 #include "distributed_runtime/kv_transfer_coordinator.h"
-#include "framework/block/block_manager_pool.h"
 #include "framework/model/model_args.h"
 #include "framework/request/request.h"
 #include "framework/request/request_state.h"
@@ -221,7 +227,7 @@ class FakeEngine final : public Engine {
 
   const Tokenizer* tokenizer() const override { return tokenizer_.get(); }
 
-  BlockManagerPool* block_manager_pool() const override {
+  BlockManagerPool* kv_cache_manager() const override {
     return block_manager_.get();
   }
 
@@ -420,9 +426,9 @@ class TestPDScheduler final : public PDScheduler {
     return future;
   }
 
-  void wait_prefill_completion() {
+  void wait_prefill_completion(TestPDScheduler* other_owner = nullptr) {
     auto future = prefill_completion();
-    while (wait_for_ready(future, std::chrono::seconds(5)) !=
+    while (wait_for_ready(future, std::chrono::seconds(5), other_owner) !=
            std::future_status::ready) {
       ADD_FAILURE() << "Prefill worker did not finish releasing blocks";
     }
@@ -798,7 +804,7 @@ TEST(PDSchedulerTest, QueuedReleaseRetainsRequestUntilOwnerAcknowledges) {
   TestPDScheduler scheduler(&engine, make_decode_options());
   auto request = make_request({1, 2, 3, 4});
   ASSERT_TRUE(
-      engine.block_manager_pool()->allocate(request->sequences()[0].get()));
+      engine.kv_cache_manager()->allocate(request->sequences()[0].get()));
   finish_prefill(request->sequences()[0].get());
   const std::weak_ptr<Request> lifetime = request;
   const std::thread::id owner_thread = std::this_thread::get_id();
@@ -812,7 +818,7 @@ TEST(PDSchedulerTest, QueuedReleaseRetainsRequestUntilOwnerAcknowledges) {
       std::move(request), /*cache_prefix=*/true);
   EXPECT_FALSE(lifetime.expired());
   EXPECT_EQ(releases, 0);
-  EXPECT_EQ(engine.block_manager_pool()->num_used_blocks()[0], 2u);
+  EXPECT_EQ(engine.kv_cache_manager()->num_used_blocks()[0], 2u);
   EXPECT_EQ(completion.wait_for(std::chrono::seconds(0)),
             std::future_status::timeout);
 
@@ -823,8 +829,8 @@ TEST(PDSchedulerTest, QueuedReleaseRetainsRequestUntilOwnerAcknowledges) {
   completion.get();
   EXPECT_EQ(releases, 1);
   EXPECT_TRUE(lifetime.expired());
-  EXPECT_EQ(engine.block_manager_pool()->num_used_blocks()[0], 0u);
-  EXPECT_EQ(first_cache_size(*engine.block_manager_pool()), 2u);
+  EXPECT_EQ(engine.kv_cache_manager()->num_used_blocks()[0], 0u);
+  EXPECT_EQ(first_cache_size(*engine.kv_cache_manager()), 2u);
 }
 
 TEST(PDSchedulerTest, QueuedUncachedReleaseDoesNotPublishCompletedPrefix) {
@@ -832,7 +838,7 @@ TEST(PDSchedulerTest, QueuedUncachedReleaseDoesNotPublishCompletedPrefix) {
   TestPDScheduler scheduler(&engine, make_decode_options());
   auto request = make_request({1, 2, 3, 4});
   Sequence* sequence = request->sequences()[0].get();
-  ASSERT_TRUE(engine.block_manager_pool()->allocate(sequence));
+  ASSERT_TRUE(engine.kv_cache_manager()->allocate(sequence));
   finish_prefill(sequence);
 
   auto completion =
@@ -846,15 +852,15 @@ TEST(PDSchedulerTest, QueuedUncachedReleaseDoesNotPublishCompletedPrefix) {
             std::future_status::ready);
   completion.get();
   EXPECT_FALSE(sequence->has_any_blocks());
-  EXPECT_EQ(engine.block_manager_pool()->num_used_blocks()[0], 0u);
-  EXPECT_EQ(first_cache_size(*engine.block_manager_pool()), 0u);
+  EXPECT_EQ(engine.kv_cache_manager()->num_used_blocks()[0], 0u);
+  EXPECT_EQ(first_cache_size(*engine.kv_cache_manager()), 0u);
 }
 
 TEST(PDSchedulerShutdownTest, DrainsQueuedReleaseBeforeDestroyingOwner) {
   FakeEngine engine(/*num_blocks=*/8, /*block_size=*/2);
   auto request = make_request({1, 2, 3, 4});
   ASSERT_TRUE(
-      engine.block_manager_pool()->allocate(request->sequences()[0].get()));
+      engine.kv_cache_manager()->allocate(request->sequences()[0].get()));
   const std::weak_ptr<Request> lifetime = request;
   std::future<void> completion;
   {
@@ -869,33 +875,33 @@ TEST(PDSchedulerShutdownTest, DrainsQueuedReleaseBeforeDestroyingOwner) {
             std::future_status::ready);
   completion.get();
   EXPECT_TRUE(lifetime.expired());
-  EXPECT_EQ(engine.block_manager_pool()->num_used_blocks()[0], 0u);
+  EXPECT_EQ(engine.kv_cache_manager()->num_used_blocks()[0], 0u);
 }
 
 TEST(PDSchedulerShutdownTest,
      DrainsPrefillProducerWaitingForReleaseAcknowledgement) {
   ::testing::FLAGS_gtest_death_test_style = "threadsafe";
-  ASSERT_EXIT(([] {
-                alarm(5);
-                FakeEngine engine(/*num_blocks=*/8, /*block_size=*/2);
-                auto request = make_request({1, 2, 3, 4});
-                CHECK(engine.block_manager_pool()->allocate(
-                    request->sequences()[0].get()));
-                const std::weak_ptr<Request> lifetime = request;
-                std::future<void> released;
-                {
-                  TestPDScheduler scheduler(&engine, make_options());
-                  released =
-                      scheduler.release_from_prefill_worker(std::move(request));
-                }
-                CHECK(released.wait_for(std::chrono::seconds(0)) ==
-                      std::future_status::ready);
-                CHECK(lifetime.expired());
-                CHECK_EQ(engine.block_manager_pool()->num_used_blocks()[0], 0u);
-                _exit(0);
-              }()),
-              ::testing::ExitedWithCode(0),
-              "");
+  ASSERT_EXIT(
+      ([] {
+        alarm(5);
+        FakeEngine engine(/*num_blocks=*/8, /*block_size=*/2);
+        auto request = make_request({1, 2, 3, 4});
+        CHECK(
+            engine.kv_cache_manager()->allocate(request->sequences()[0].get()));
+        const std::weak_ptr<Request> lifetime = request;
+        std::future<void> released;
+        {
+          TestPDScheduler scheduler(&engine, make_options());
+          released = scheduler.release_from_prefill_worker(std::move(request));
+        }
+        CHECK(released.wait_for(std::chrono::seconds(0)) ==
+              std::future_status::ready);
+        CHECK(lifetime.expired());
+        CHECK_EQ(engine.kv_cache_manager()->num_used_blocks()[0], 0u);
+        _exit(0);
+      }()),
+      ::testing::ExitedWithCode(0),
+      "");
 }
 
 TEST(PDSchedulerTest, AdmissionRetainsCapacityUntilDispatchCompletes) {
@@ -966,7 +972,7 @@ TEST(PDSchedulerTest, AdmissionRetainsCapacityUntilDispatchCompletes) {
 TEST(PDSchedulerTest, CachesPrefillBlocksBeforeRelease) {
   FakeEngine engine(/*num_blocks=*/8, /*block_size=*/2);
   TestPDScheduler scheduler(&engine, make_options());
-  BlockManagerPool* block_manager = engine.block_manager_pool();
+  BlockManagerPool* block_manager = engine.kv_cache_manager();
 
   std::shared_ptr<Request> request = make_request({1, 2, 3, 4});
   Sequence* sequence = request->sequences()[0].get();
@@ -992,7 +998,7 @@ TEST(PDSchedulerTest, CachesPrefillBlocksBeforeRelease) {
 TEST(PDSchedulerTest, CacheSkipsExistingSharedBlocks) {
   FakeEngine engine(/*num_blocks=*/10, /*block_size=*/2);
   TestPDScheduler scheduler(&engine, make_options());
-  BlockManagerPool* block_manager = engine.block_manager_pool();
+  BlockManagerPool* block_manager = engine.kv_cache_manager();
 
   std::shared_ptr<Request> seed_request = make_request({1, 2, 3, 4});
   Sequence* seed_sequence = seed_request->sequences()[0].get();
@@ -1018,19 +1024,32 @@ TEST(PDSchedulerTest, CacheSkipsExistingSharedBlocks) {
   release_prefix_cache(block_manager);
 }
 
-TEST(PDSchedulerTest, MtpFirstGenerationRequiresBootstrapBeforeQueue) {
-  FakeEngine engine(/*num_blocks=*/8,
-                    /*block_size=*/2,
-                    /*num_speculative_tokens=*/1);
-  TestPDScheduler scheduler(&engine, make_mtp_decode_options());
-  std::shared_ptr<Request> request = make_request({1, 2, 3, 4});
-  ASSERT_TRUE(
-      engine.block_manager_pool()->allocate(request->sequences()[0].get()));
-  ASSERT_TRUE(scheduler.decode_schedule(request, "prefill"));
+TEST(PDSchedulerTest, FirstGenerationRequiresInstanceBootstrapBeforeQueue) {
+  auto& config = SpeculativeConfig::get_instance();
+  const std::string original_algorithm = config.speculative_algorithm();
+  ScopeGuard restore_algorithm([&config, original_algorithm] {
+    config.speculative_algorithm(original_algorithm);
+  });
+  config.speculative_algorithm("SUFFIX");
+  for (const std::string algorithm : {"MTP", "EAGLE3"}) {
+    SCOPED_TRACE(algorithm);
+    FakeEngine engine(/*num_blocks=*/8,
+                      /*block_size=*/2,
+                      /*num_speculative_tokens=*/1);
+    auto options = make_mtp_decode_options();
+    options.speculative_algorithm(algorithm);
+    TestPDScheduler scheduler(&engine, options);
+    std::shared_ptr<Request> request = make_request({1, 2, 3, 4});
+    ASSERT_TRUE(
+        engine.kv_cache_manager()->allocate(request->sequences()[0].get()));
+    ASSERT_TRUE(scheduler.decode_schedule(request, "prefill"));
 
-  EXPECT_FALSE(recv_first_generation(&scheduler, torch::Tensor()));
-  std::shared_ptr<Request> queued;
-  EXPECT_FALSE(scheduler.pop_decode_request_for_test(&queued));
+    EXPECT_FALSE(recv_first_generation(&scheduler, torch::Tensor()));
+    std::shared_ptr<Request> queued;
+    EXPECT_FALSE(scheduler.pop_decode_request_for_test(&queued));
+    EXPECT_TRUE(scheduler.reservations_empty());
+    EXPECT_EQ(engine.kv_cache_manager()->num_used_blocks()[0], 0u);
+  }
 }
 
 TEST(PDSchedulerTest, InvalidFirstGenerationSequenceReleasesReservation) {
@@ -1048,7 +1067,7 @@ TEST(PDSchedulerTest, InvalidFirstGenerationSequenceReleasesReservation) {
 
     EXPECT_FALSE(recv_first_generation(&scheduler, torch::Tensor()));
     EXPECT_TRUE(scheduler.reservations_empty());
-    EXPECT_EQ(engine.block_manager_pool()->num_used_blocks()[0], 0u);
+    EXPECT_EQ(engine.kv_cache_manager()->num_used_blocks()[0], 0u);
     std::shared_ptr<Request> queued;
     EXPECT_FALSE(scheduler.pop_decode_request_for_test(&queued));
   }
@@ -1061,7 +1080,7 @@ TEST(PDSchedulerTest, MtpFirstGenerationStoresBootstrapThenQueues) {
   TestPDScheduler scheduler(&engine, make_mtp_decode_options());
   std::shared_ptr<Request> request = make_request({1, 2, 3, 4});
   Sequence* sequence = request->sequences()[0].get();
-  ASSERT_TRUE(engine.block_manager_pool()->allocate(sequence));
+  ASSERT_TRUE(engine.kv_cache_manager()->allocate(sequence));
   sequence->kv_state().set_kv_cache_tokens_num(sequence->num_prompt_tokens());
   ASSERT_GE(sequence->get_embedding_block_id(), 0);
   ASSERT_TRUE(scheduler.decode_schedule(request, "prefill"));
@@ -1077,6 +1096,86 @@ TEST(PDSchedulerTest, MtpFirstGenerationStoresBootstrapThenQueues) {
       queued->sequences()[0]->get_mtp_bootstrap_embedding(), embedding));
 }
 
+TEST(PDSchedulerTest, FirstGenerationHandoffUsesInstanceSpeculativeAlgorithm) {
+  const bool initialized = XServiceClientTestPeer::set_initialized(true);
+  ScopeGuard restore_client(
+      [initialized] { XServiceClientTestPeer::set_initialized(initialized); });
+  auto& config = SpeculativeConfig::get_instance();
+  const std::string original_algorithm = config.speculative_algorithm();
+  ScopeGuard restore_algorithm([&config, original_algorithm] {
+    config.speculative_algorithm(original_algorithm);
+  });
+  for (const std::string algorithm : {"MTP", "EAGLE3", "SUFFIX"}) {
+    SCOPED_TRACE(algorithm);
+    const bool needs_bootstrap = algorithm != "SUFFIX";
+    config.speculative_algorithm(needs_bootstrap ? "SUFFIX" : "MTP");
+    FakeEngine decode_engine(/*num_blocks=*/8,
+                             /*block_size=*/2,
+                             /*num_speculative_tokens=*/1);
+    auto decode_options = make_mtp_decode_options();
+    decode_options.speculative_algorithm(algorithm);
+    TestPDScheduler decode(&decode_engine, decode_options);
+    auto remote = make_request({1, 2, 3, 4});
+    remote->state().pd_reservation_id = "reservation";
+    Sequence* remote_sequence = remote->sequences()[0].get();
+    ASSERT_TRUE(decode.try_allocate(remote_sequence));
+    remote_sequence->kv_state().set_kv_cache_tokens_num(4);
+    ASSERT_TRUE(decode.decode_schedule(remote, "prefill"));
+
+    PDService service(&decode, &decode_engine);
+    brpc::Server server;
+    ASSERT_EQ(server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE), 0);
+    ASSERT_EQ(server.Start("127.0.0.1:0", nullptr), 0);
+    ScopeGuard stop_server([&server] {
+      server.Stop(0);
+      server.Join();
+    });
+    const std::string address =
+        "127.0.0.1:" + std::to_string(server.listen_address().port);
+    brpc::Channel channel;
+    ASSERT_EQ(channel.Init(address.c_str(), nullptr), 0);
+    proto::DisaggPDService_Stub stub(&channel);
+
+    FakeEngine prefill_engine(/*num_blocks=*/8,
+                              /*block_size=*/2,
+                              /*num_speculative_tokens=*/1);
+    auto prefill_options = make_options();
+    prefill_options.num_speculative_tokens(1)
+        .speculative_algorithm(algorithm)
+        .kv_cache_transfer_mode("PUSH")
+        .enable_graph(true)
+        .disable_graph_warmup(true);
+    TestPDScheduler prefill(&prefill_engine, prefill_options);
+    auto local = make_request({1, 2, 3, 4});
+    local->state().pd_reservation_id = "reservation";
+    local->state().output_func = [](const RequestOutput&) { return true; };
+    prefill.admit_prefill(local, &stub);
+    ASSERT_FALSE(prefill.prepare_batch().front().empty());
+    Sequence* local_sequence = local->sequences()[0].get();
+    finish_prefill(local_sequence);
+    local_sequence->first_token() = RemoteToken{.token_id = 999};
+    torch::Tensor embedding = torch::tensor({1.0f, 2.0f});
+    local_sequence->update_mtp_bootstrap_embedding(embedding);
+
+    prefill.prefill_send_first_generation();
+    prefill.wait_prefill_completion(&decode);
+    prefill.drain_request_releases();
+
+    std::shared_ptr<Request> queued;
+    ASSERT_TRUE(decode.pop_decode_request_for_test(&queued));
+    EXPECT_EQ(queued, remote);
+    EXPECT_EQ(remote_sequence->tokens().back(), 999);
+    const torch::Tensor received =
+        remote_sequence->get_mtp_bootstrap_embedding();
+    EXPECT_EQ(received.defined(), needs_bootstrap);
+    if (needs_bootstrap) {
+      EXPECT_TRUE(torch::equal(received, embedding));
+    }
+    EXPECT_FALSE(prefill.has_channel("req"));
+    EXPECT_EQ(prefill_engine.kv_cache_manager()->num_used_blocks()[0], 0u);
+  }
+}
+
 TEST(PDSchedulerTest, GroupedPullAlignsActiveSwaSuffix) {
   FakeEngine engine(/*num_blocks=*/8, /*block_size=*/2);
   auto worker = std::make_shared<RecordingPullWorkerClient>();
@@ -1086,7 +1185,7 @@ TEST(PDSchedulerTest, GroupedPullAlignsActiveSwaSuffix) {
       PDSchedulerTestPeer::make_transfer_coordinator({worker}));
   std::shared_ptr<Request> request = make_request({1, 2, 3, 4});
   Sequence* sequence = request->sequences()[0].get();
-  ASSERT_TRUE(engine.block_manager_pool()->allocate(sequence));
+  ASSERT_TRUE(engine.kv_cache_manager()->allocate(sequence));
   sequence->kv_state().set_kv_cache_tokens_num(sequence->num_prompt_tokens());
 
   BlockManager::Options swa_options;
@@ -1134,7 +1233,7 @@ TEST(PDSchedulerTest, GroupedPullAlignsActiveSwaSuffix) {
 
   std::shared_ptr<Request> queued;
   ASSERT_TRUE(scheduler.pop_decode_request_for_test(&queued));
-  engine.block_manager_pool()->deallocate(queued.get());
+  engine.kv_cache_manager()->deallocate(queued.get());
   queued->sequences()[0]->kv_state().erase_blocks(BlockType::SWA);
 }
 
@@ -1147,7 +1246,7 @@ TEST(PDSchedulerTest, FailedPullReleasesBlocksWithoutEnqueueingDecode) {
                             make_decode_options(),
                             PDSchedulerTestPeer::make_transfer_coordinator(
                                 {failed_worker, healthy_worker}));
-  BlockManagerPool* pool = engine.block_manager_pool();
+  BlockManagerPool* pool = engine.kv_cache_manager();
   const auto free_before = pool->num_free_blocks();
   std::shared_ptr<Request> request = make_request({1, 2, 3, 4});
   Sequence* sequence = request->sequences()[0].get();
@@ -1190,7 +1289,7 @@ TEST(PDSchedulerTest, FirstDecodeTokenLatencyIsNonNegative) {
   TestPDScheduler scheduler(&engine, make_options());
   std::shared_ptr<Request> request = make_request({1, 2, 3, 4});
   Sequence* sequence = request->sequences()[0].get();
-  ASSERT_TRUE(engine.block_manager_pool()->allocate(sequence));
+  ASSERT_TRUE(engine.kv_cache_manager()->allocate(sequence));
   sequence->kv_state().set_kv_cache_tokens_num(sequence->num_prompt_tokens());
   ASSERT_TRUE(scheduler.decode_schedule(request, "prefill"));
 
@@ -1209,7 +1308,7 @@ TEST(PDSchedulerTest, DecodeLatencyIncludesPrefillTtft) {
   TestPDScheduler scheduler(&engine, make_options());
   std::shared_ptr<Request> request = make_request({1, 2, 3, 4});
   Sequence* sequence = request->sequences()[0].get();
-  ASSERT_TRUE(engine.block_manager_pool()->allocate(sequence));
+  ASSERT_TRUE(engine.kv_cache_manager()->allocate(sequence));
   sequence->kv_state().set_kv_cache_tokens_num(sequence->num_prompt_tokens());
   ASSERT_TRUE(scheduler.decode_schedule(request, "prefill"));
 
@@ -1230,7 +1329,7 @@ TEST(PDSchedulerTest, DecodeLatencyUsesCumulativeUpstreamElapsed) {
   TestPDScheduler scheduler(&engine, make_options());
   std::shared_ptr<Request> request = make_request({1, 2, 3, 4});
   Sequence* sequence = request->sequences()[0].get();
-  ASSERT_TRUE(engine.block_manager_pool()->allocate(sequence));
+  ASSERT_TRUE(engine.kv_cache_manager()->allocate(sequence));
   sequence->kv_state().set_kv_cache_tokens_num(sequence->num_prompt_tokens());
   ASSERT_TRUE(scheduler.decode_schedule(request, "prefill"));
 
@@ -1270,7 +1369,7 @@ TEST(PDSchedulerTest, PreservesPrefillCachedTokensOnDecodeRequest) {
   TestPDScheduler scheduler(&engine, make_options());
   std::shared_ptr<Request> request = make_request({1, 2, 3, 4});
   Sequence* sequence = request->sequences()[0].get();
-  ASSERT_TRUE(engine.block_manager_pool()->allocate(sequence));
+  ASSERT_TRUE(engine.kv_cache_manager()->allocate(sequence));
   sequence->kv_state().set_kv_cache_tokens_num(sequence->num_prompt_tokens());
   ASSERT_TRUE(scheduler.decode_schedule(request, "prefill"));
 
@@ -1492,6 +1591,155 @@ TEST(PDSchedulerTest, DecodeRejectsMalformedMetadataBeforeKvAllocation) {
   }
 }
 
+TEST(PDSchedulerTest, LocalInstanceLeavesPdResponseFormattingDisabled) {
+  Options options;
+  options.tool_call_parser("qwen25").reasoning_parser("qwen3");
+  const PDServiceOptions response =
+      make_pd_service_options(options, ModelArgs{});
+  EXPECT_FALSE(response.enable_response_formatting);
+  EXPECT_TRUE(response.tool_parser_format.empty());
+  EXPECT_TRUE(response.reasoning_parser_format.empty());
+  EXPECT_TRUE(response.system_fingerprint.empty());
+}
+
+class PDServiceResponseTest : public ::testing::TestWithParam<
+                                  std::tuple<std::string, bool, std::string>> {
+};
+
+TEST_P(PDServiceResponseTest, DecodeFormatsResponseWithInstanceConfiguration) {
+  const auto& [backend, stream, response_kind] = GetParam();
+  const bool initialized = XServiceClientTestPeer::set_initialized(true);
+  ScopeGuard restore_client(
+      [initialized] { XServiceClientTestPeer::set_initialized(initialized); });
+  FakeEngine engine(/*num_blocks=*/8, /*block_size=*/2);
+  TestPDScheduler scheduler(&engine, make_decode_options());
+  Options options;
+  options.backend(backend)
+      .enable_disagg_pd(true)
+      .tool_call_parser("qwen25")
+      .reasoning_parser("qwen3");
+  TestPDServiceImpl service(
+      &scheduler,
+      &engine,
+      make_pd_service_options(options, engine.model_args()));
+
+  proto::DisaggRequest wire_request;
+  wire_request.set_req_id("decode-response");
+  wire_request.set_service_req_id("service-response");
+  wire_request.set_source_xservice_addr("127.0.0.1:1");
+  wire_request.set_model("model");
+  wire_request.add_prompt_tokens(1);
+  wire_request.set_seq_capacity(16);
+  wire_request.set_n(1);
+  wire_request.set_best_of(1);
+  wire_request.set_max_tokens(8);
+  wire_request.set_max_context_len(16);
+  wire_request.set_vocab_size(8);
+  wire_request.set_repetition_penalty(1.0f);
+  wire_request.set_eos_token_id(7);
+  wire_request.set_stream(stream);
+  wire_request.mutable_stream_options()->set_include_usage(true);
+  wire_request.set_response_type(response_kind == "completion"
+                                     ? proto::TEXT_COMPLETION
+                                     : proto::CHAT_COMPLETION);
+  if (response_kind == "tools") {
+    auto* tool = wire_request.add_tools();
+    tool->set_type("function");
+    tool->mutable_function()->set_name("weather");
+    wire_request.set_tool_choice("auto");
+    (*wire_request.mutable_chat_template_kwargs()
+          ->mutable_fields())["enable_thinking"]
+        .set_bool_value(false);
+  }
+  auto request = service.generate_request(wire_request);
+  ASSERT_NE(request, nullptr);
+  const auto& formatter = request->state().response_formatter;
+  ASSERT_TRUE(formatter);
+
+  RequestOutput output;
+  output.finished = true;
+  output.usage = Usage{1, 1, 2, 0};
+  output.outputs.emplace_back();
+  output.outputs.back().index = 0;
+  output.outputs.back().finish_reason = "stop";
+  if (response_kind == "tools") {
+    output.outputs.back().text =
+        "<tool_call>\n{\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"}}"
+        "\n</tool_call>";
+  } else {
+    output.outputs.back().text =
+        response_kind == "reasoning" ? "<think>why</think>answer" : "answer";
+  }
+  std::optional<ServiceGenerationOutput> formatted;
+  ASSERT_TRUE((*formatter)(output, /*http=*/true, &formatted));
+  ASSERT_TRUE(formatted.has_value());
+  EXPECT_TRUE(formatted->finished);
+  SCOPED_TRACE(formatted->payload);
+
+  std::vector<nlohmann::json> frames;
+  if (stream) {
+    EXPECT_TRUE(formatted->payload.ends_with("data: [DONE]\n\n"));
+    size_t offset = 0;
+    for (size_t end = formatted->payload.find("\n\n", offset);
+         end != std::string::npos;
+         end = formatted->payload.find("\n\n", offset)) {
+      const std::string frame = formatted->payload.substr(offset, end - offset);
+      offset = end + 2;
+      if (frame == "data: [DONE]") {
+        break;
+      }
+      frames.emplace_back(nlohmann::json::parse(frame.substr(6)));
+    }
+  } else {
+    frames.emplace_back(nlohmann::json::parse(formatted->payload));
+  }
+  ASSERT_FALSE(frames.empty());
+  EXPECT_EQ(
+      frames.back()["system_fingerprint"],
+      api_service::openai_system_fingerprint(options, &engine.model_args()));
+  EXPECT_EQ(frames.back()["usage"]["total_tokens"], 2);
+  std::string content;
+  std::string reasoning;
+  std::string function_name;
+  std::string arguments;
+  for (const auto& frame : frames) {
+    for (const auto& choice : frame["choices"]) {
+      if (response_kind == "completion") {
+        content += choice["text"].get<std::string>();
+        continue;
+      }
+      const auto& message = choice[stream ? "delta" : "message"];
+      const auto content_field = message.find("content");
+      if (content_field != message.end() && content_field->is_string()) {
+        content += content_field->get<std::string>();
+      }
+      if (message.contains("reasoning") && message["reasoning"].is_string()) {
+        reasoning += message["reasoning"].get<std::string>();
+      }
+      if (message.contains("tool_calls")) {
+        for (const auto& call : message["tool_calls"]) {
+          function_name += call["function"].value("name", "");
+          arguments += call["function"].value("arguments", "");
+        }
+      }
+    }
+  }
+  if (response_kind == "tools") {
+    EXPECT_EQ(function_name, "weather");
+    EXPECT_EQ(nlohmann::json::parse(arguments)["city"], "Paris");
+  } else {
+    EXPECT_EQ(content, "answer");
+    EXPECT_EQ(reasoning, response_kind == "reasoning" ? "why" : "");
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    GenerationBackends,
+    PDServiceResponseTest,
+    ::testing::Combine(::testing::Values("llm", "vlm"),
+                       ::testing::Bool(),
+                       ::testing::Values("completion", "reasoning", "tools")));
+
 TEST(PDSchedulerTest, DetectsRankPreservingFlatKvGroups) {
   proto::DisaggResponse response;
   response.add_groups()->set_group_id(cache_group_id(BlockType::KV));
@@ -1515,7 +1763,7 @@ TEST(PDSchedulerTest, PromptBeyondDecodeBlockCapacityIsPermanent) {
 TEST(PDSchedulerTest, TemporaryDecodeBlockPressureIsNotPermanent) {
   FakeEngine engine(/*num_blocks=*/4, /*block_size=*/2);
   TestPDScheduler scheduler(&engine, make_options());
-  BlockManagerPool* block_manager = engine.block_manager_pool();
+  BlockManagerPool* block_manager = engine.kv_cache_manager();
   std::shared_ptr<Request> holder = make_request({1, 2, 3, 4, 5, 6});
   ASSERT_TRUE(block_manager->try_allocate(holder->sequences()[0].get()));
   std::shared_ptr<Request> request = make_request({7, 8});
@@ -1527,10 +1775,48 @@ TEST(PDSchedulerTest, TemporaryDecodeBlockPressureIsNotPermanent) {
   block_manager->deallocate(holder.get());
 }
 
+TEST(PDSchedulerTest, DecodeAllocationUsesInstanceMemoryThreshold) {
+  auto& config = SchedulerConfig::get_instance();
+  const double original_threshold =
+      config.prefill_scheduling_memory_usage_threshold();
+  ScopeGuard restore_threshold([&config, original_threshold] {
+    config.prefill_scheduling_memory_usage_threshold(original_threshold);
+  });
+  for (const bool admit : {false, true}) {
+    SCOPED_TRACE(admit);
+    config.prefill_scheduling_memory_usage_threshold(admit ? 0.0 : 1.0);
+    FakeEngine engine(/*num_blocks=*/8, /*block_size=*/2);
+    BlockManagerPool* block_manager = engine.kv_cache_manager();
+    auto holder = make_request({1, 2, 3, 4});
+    ASSERT_TRUE(block_manager->try_allocate(holder->sequences()[0].get()));
+    const double utilization = block_manager->kv_cache_utilization();
+    ASSERT_GT(utilization, 0.0);
+    ASSERT_LT(utilization, 1.0);
+    auto options = make_decode_options();
+    options.prefill_scheduling_memory_usage_threshold(admit ? 1.0
+                                                            : utilization);
+    TestPDScheduler scheduler(&engine, options);
+    auto request = make_request({5, 6});
+    Sequence* sequence = request->sequences()[0].get();
+    const auto used_before = block_manager->num_used_blocks();
+
+    EXPECT_EQ(scheduler.try_allocate(sequence), admit);
+
+    if (admit) {
+      EXPECT_EQ(block_manager->num_used_blocks()[0], used_before[0] + 1);
+    } else {
+      EXPECT_EQ(block_manager->num_used_blocks(), used_before);
+      EXPECT_FALSE(sequence->kv_state().has_any_blocks());
+    }
+    block_manager->deallocate(request.get());
+    block_manager->deallocate(holder.get());
+  }
+}
+
 TEST(PDSchedulerTest, OversizedDecodePromptIsPermanent) {
   FakeEngine engine(/*num_blocks=*/4, /*block_size=*/2);
   TestPDScheduler scheduler(&engine, make_options());
-  BlockManagerPool* block_manager = engine.block_manager_pool();
+  BlockManagerPool* block_manager = engine.kv_cache_manager();
   std::shared_ptr<Request> request = make_request({1, 2, 3, 4, 5, 6, 7});
   Sequence* sequence = request->sequences()[0].get();
 
@@ -1546,7 +1832,7 @@ TEST(PDSchedulerTest, InvalidPrefillCachedTokensFallBackToZero) {
     TestPDScheduler scheduler(&engine, make_options());
     std::shared_ptr<Request> request = make_request({1, 2, 3, 4});
     Sequence* sequence = request->sequences()[0].get();
-    ASSERT_TRUE(engine.block_manager_pool()->allocate(sequence));
+    ASSERT_TRUE(engine.kv_cache_manager()->allocate(sequence));
     sequence->kv_state().set_kv_cache_tokens_num(sequence->num_prompt_tokens());
     ASSERT_TRUE(scheduler.decode_schedule(request, "prefill"));
 
@@ -1666,7 +1952,7 @@ TEST(PDSchedulerTest, LocalFailureReturnsDecodeReservation) {
                            /*num_speculative_tokens=*/1);
   TestPDScheduler decode(&decode_engine, make_mtp_decode_options());
   auto remote = make_request({1, 2, 3, 4, 5, 6, 7, 8});
-  auto* pool = decode_engine.block_manager_pool();
+  auto* pool = decode_engine.kv_cache_manager();
   const auto free_before = pool->num_free_blocks();
   ASSERT_TRUE(decode.try_allocate(remote->sequences()[0].get()));
   remote->state().pd_reservation_id = "reservation";
@@ -1784,7 +2070,7 @@ TEST(PDSchedulerTest, PendingReleaseDoesNotDelayFirstGeneration) {
     decode.pop_decode_request_for_test(&queued);
     EXPECT_EQ(queued, remote_healthy);
     EXPECT_EQ(remote_healthy->sequences()[0]->num_generated_tokens(), 1u);
-    EXPECT_EQ(prefill_engine.block_manager_pool()->num_used_blocks()[0], 0u);
+    EXPECT_EQ(prefill_engine.kv_cache_manager()->num_used_blocks()[0], 0u);
     EXPECT_FALSE(decode.reservations_empty());
   }
 
@@ -1798,7 +2084,7 @@ TEST(PDSchedulerTest, PendingReleaseDoesNotDelayFirstGeneration) {
   if (queued == nullptr) {
     decode.pop_decode_request_for_test(&queued);
   }
-  decode_engine.block_manager_pool()->deallocate_without_cache(
+  decode_engine.kv_cache_manager()->deallocate_without_cache(
       remote_healthy->sequences()[0].get());
   server.Stop(0);
   server.Join();
@@ -1841,7 +2127,7 @@ TEST(PDSchedulerTest, FailedFirstGenerationDoesNotRecordServerTtft) {
   EXPECT_FALSE(request->server_ttft_seconds().has_value());
   EXPECT_EQ(HISTOGRAM_server_time_to_first_token_latency_milliseconds.count(),
             server_ttft_count);
-  EXPECT_EQ(prefill_engine.block_manager_pool()->num_used_blocks()[0], 0u);
+  EXPECT_EQ(prefill_engine.kv_cache_manager()->num_used_blocks()[0], 0u);
   server.Stop(0);
   server.Join();
 }
@@ -1905,7 +2191,7 @@ class ReservationTest : public ::testing::Test {
     EXPECT_EQ(status.get().code(), StatusCode::RESOURCE_EXHAUSTED);
     EXPECT_FALSE(prefill.has_channel(request->request_id()));
     EXPECT_TRUE(request->state().decode_rpc_address.empty());
-    EXPECT_EQ(engine.block_manager_pool()->num_used_blocks()[0], 0u);
+    EXPECT_EQ(engine.kv_cache_manager()->num_used_blocks()[0], 0u);
   }
 };
 }  // namespace
@@ -1922,7 +2208,7 @@ TEST_F(ReservationTest, LostConfirmationRetriesWithoutDoubleFree) {
   EXPECT_EQ(service_.calls, 2);
   EXPECT_EQ(service_.released, 1);
   EXPECT_TRUE(decode_.reservations_empty());
-  EXPECT_EQ(engine_.block_manager_pool()->num_used_blocks(),
+  EXPECT_EQ(engine_.kv_cache_manager()->num_used_blocks(),
             (std::vector<size_t>{0, 0}));
   EXPECT_EQ(embedding->num_used_blocks(), 0u);
   EXPECT_EQ(embedding->num_free_blocks(), 15u);
@@ -2002,7 +2288,7 @@ TEST_F(ReservationTest, ReleaseNeverConsumesAnotherReservation) {
   EXPECT_TRUE(decode_.release_reservation("other", "reservation"));
   EXPECT_TRUE(decode_.release_reservation("req", "replacement"));
   EXPECT_TRUE(decode_.reservations_empty());
-  EXPECT_EQ(engine_.block_manager_pool()->num_used_blocks(),
+  EXPECT_EQ(engine_.kv_cache_manager()->num_used_blocks(),
             (std::vector<size_t>{0, 0}));
 }
 
@@ -2014,7 +2300,7 @@ TEST_F(ReservationTest, ReleasePreventsLateHandoff) {
   EXPECT_FALSE(decode_.decode_schedule(late, "prefill"));
   EXPECT_EQ(late->sequences()[0]->get_embedding_block_id(), -1);
   EXPECT_TRUE(decode_.reservations_empty());
-  EXPECT_EQ(engine_.block_manager_pool()->num_used_blocks(),
+  EXPECT_EQ(engine_.kv_cache_manager()->num_used_blocks(),
             (std::vector<size_t>{0, 0}));
   auto request = reserve();
   EXPECT_TRUE(decode_.release_reservation("req", "reservation"));
@@ -2029,7 +2315,7 @@ TEST_F(ReservationTest, ReleasePreventsLateHandoff) {
   ASSERT_TRUE(decode_.pop_decode_request_for_test(&queued));
   EXPECT_EQ(queued, replacement);
   EXPECT_TRUE(decode_.reservations_empty());
-  engine_.block_manager_pool()->deallocate_without_cache(
+  engine_.kv_cache_manager()->deallocate_without_cache(
       queued->sequences()[0].get());
 }
 
@@ -2043,7 +2329,7 @@ TEST_F(ReservationTest, HandoffPreventsReleaseOfRunningResources) {
   ASSERT_TRUE(decode_.pop_decode_request_for_test(&queued));
   EXPECT_EQ(queued, request);
   EXPECT_TRUE(decode_.reservations_empty());
-  engine_.block_manager_pool()->deallocate_without_cache(
+  engine_.kv_cache_manager()->deallocate_without_cache(
       queued->sequences()[0].get());
 }
 
@@ -2064,15 +2350,15 @@ TEST_F(ReservationTest, ConcurrentHandoffAndReleaseHaveOneOwner) {
   std::shared_ptr<Request> queued;
   EXPECT_EQ(decode_.pop_decode_request_for_test(&queued), handed_off);
   if (handed_off) {
-    engine_.block_manager_pool()->deallocate_without_cache(
+    engine_.kv_cache_manager()->deallocate_without_cache(
         queued->sequences()[0].get());
   }
-  EXPECT_EQ(engine_.block_manager_pool()->num_used_blocks(),
+  EXPECT_EQ(engine_.kv_cache_manager()->num_used_blocks(),
             (std::vector<size_t>{0, 0}));
 }
 
 TEST_F(ReservationTest, ReleasePreservesValidPrefixOnly) {
-  auto* pool = engine_.block_manager_pool();
+  auto* pool = engine_.kv_cache_manager();
   auto seed = make_request({1, 2, 3, 4}, "seed");
   auto* seq = seed->sequences()[0].get();
   ASSERT_TRUE(pool->allocate(seq));
@@ -2100,7 +2386,7 @@ TEST_F(ReservationTest, ReleasePreservesValidPrefixOnly) {
 }
 
 TEST_F(ReservationTest, RejectedAllocationRollsBackWithoutReservation) {
-  auto* pool = engine_.block_manager_pool();
+  auto* pool = engine_.kv_cache_manager();
   const auto free_before = pool->num_free_blocks();
   auto rejected = make_request(std::vector<int32_t>(40, 1));
   EXPECT_FALSE(decode_.try_allocate(rejected->sequences()[0].get()));
@@ -2159,7 +2445,7 @@ TEST_P(ChunkReservationTest,
   step.get();
   auto blocker = make_request(std::vector<int32_t>(12, 99), "blocker");
   ASSERT_TRUE(
-      engine.block_manager_pool()->allocate(blocker->sequences()[0].get()));
+      engine.kv_cache_manager()->allocate(blocker->sequences()[0].get()));
   // Physical pressure is retried before a persistent failure releases the
   // reservation. Exhaust that window without collecting forward outputs.
   constexpr size_t kRetryLimit = 4096;
@@ -2186,9 +2472,9 @@ TEST_P(ChunkReservationTest,
   prefill.wait_notifications(&decode_);
   EXPECT_EQ(service_.released, 1);
   EXPECT_TRUE(decode_.reservations_empty());
-  EXPECT_EQ(engine_.block_manager_pool()->num_used_blocks(),
+  EXPECT_EQ(engine_.kv_cache_manager()->num_used_blocks(),
             (std::vector<size_t>{0, 0}));
-  engine.block_manager_pool()->deallocate_without_cache(
+  engine.kv_cache_manager()->deallocate_without_cache(
       blocker->sequences()[0].get());
 }
 INSTANTIATE_TEST_SUITE_P(OverlapModes, ChunkReservationTest, ::testing::Bool());
@@ -2224,7 +2510,7 @@ TEST_F(ReservationTest, DuplicateAdmissionRollsBackUncomputedResources) {
   EXPECT_FALSE(decode_.decode_schedule(duplicate, "prefill"));
   EXPECT_EQ(duplicate->sequences()[0]->get_embedding_block_id(), -1);
   EXPECT_EQ(embedding->num_used_blocks(), embedding_used - 1);
-  EXPECT_EQ(engine_.block_manager_pool()->num_blocks_in_prefix_cache(),
+  EXPECT_EQ(engine_.kv_cache_manager()->num_blocks_in_prefix_cache(),
             (std::vector<size_t>{0, 0}));
   EXPECT_GE(original->sequences()[0]->get_embedding_block_id(), 0);
   EXPECT_TRUE(decode_.release_reservation("req", "reservation"));
@@ -2240,7 +2526,7 @@ TEST(PDSchedulerTest, MtpExhaustionRollsBackKvReservation) {
   original->state().pd_reservation_id = "reservation";
   ASSERT_TRUE(decode.try_allocate(original->sequences()[0].get()));
   ASSERT_TRUE(decode.decode_schedule(original, "prefill"));
-  auto* pool = engine.block_manager_pool();
+  auto* pool = engine.kv_cache_manager();
   const auto free_before = pool->num_free_blocks();
   auto rejected = make_request({11, 12, 13, 14}, "rejected");
   EXPECT_FALSE(decode.try_allocate(rejected->sequences()[0].get()));
@@ -2296,6 +2582,7 @@ TEST(PDSchedulerTest, PrefillEmitsNoSuccessfulOutputInEitherProtocol) {
       finish_prefill(request->sequences()[0].get());
       OutputTokenizer tokenizer;
       RequestOutputDispatcher dispatcher(&tokenizer,
+                                         /*num_response_handling_threads=*/4,
                                          /*enable_service_routing=*/true,
                                          /*disable_log_stats=*/true,
                                          [](std::shared_ptr<Request>) {});
@@ -2318,6 +2605,7 @@ TEST(PDSchedulerTest,
     std::vector<std::string> cancelled;
     RequestOutputDispatcher dispatcher(
         &tokenizer,
+        /*num_response_handling_threads=*/4,
         /*enable_service_routing=*/true,
         /*disable_log_stats=*/true,
         [&cancelled](std::shared_ptr<Request> request) {
@@ -2432,7 +2720,7 @@ TEST(PDSchedulerTest, DecodeEmitsFirstTokenAsynchronouslyBeforeAnyDecodeStep) {
       scheduler.wait_for_responses();
     });
     Sequence* sequence = request->sequences()[0].get();
-    ASSERT_TRUE(engine.block_manager_pool()->allocate(sequence));
+    ASSERT_TRUE(engine.kv_cache_manager()->allocate(sequence));
     sequence->kv_state().set_kv_cache_tokens_num(sequence->num_prompt_tokens());
     ASSERT_TRUE(scheduler.decode_schedule(request, "prefill"));
     received = std::async(std::launch::async, [&scheduler] {
@@ -2511,7 +2799,7 @@ TEST(PDSchedulerTest, DecodeTerminatesFirstTokenWithoutQueueingDecodeWork) {
       return true;
     };
     Sequence* sequence = request->sequences()[0].get();
-    ASSERT_TRUE(engine.block_manager_pool()->allocate(sequence));
+    ASSERT_TRUE(engine.kv_cache_manager()->allocate(sequence));
     sequence->kv_state().set_kv_cache_tokens_num(sequence->num_prompt_tokens());
     ASSERT_TRUE(scheduler.decode_schedule(request, "prefill"));
     ASSERT_TRUE(recv_first_generation(&scheduler, torch::Tensor()));
@@ -2550,7 +2838,7 @@ TEST(PDSchedulerTest, FullDecodeQueueFailsAfterFirstTokenAndReleasesKv) {
     return true;
   };
   Sequence* sequence = request->sequences()[0].get();
-  ASSERT_TRUE(engine.block_manager_pool()->allocate(sequence));
+  ASSERT_TRUE(engine.kv_cache_manager()->allocate(sequence));
   sequence->kv_state().set_kv_cache_tokens_num(sequence->num_prompt_tokens());
   ASSERT_TRUE(scheduler.decode_schedule(request, "prefill"));
   EXPECT_FALSE(recv_first_generation(&scheduler, torch::Tensor()));
@@ -2596,6 +2884,7 @@ TEST(RequestOutputDispatcherTest, StreamingUsageCountsPreparedPromptTokens) {
           };
       OutputTokenizer tokenizer;
       RequestOutputDispatcher dispatcher(&tokenizer,
+                                         /*num_response_handling_threads=*/4,
                                          batch_response,
                                          /*disable_log_stats=*/true,
                                          [](std::shared_ptr<Request>) {});

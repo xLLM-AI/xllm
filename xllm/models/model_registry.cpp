@@ -18,7 +18,6 @@ limitations under the License.
 
 #include <glog/logging.h>
 
-#include <algorithm>
 #include <iostream>
 #include <unordered_set>
 #include <utility>
@@ -30,8 +29,8 @@ limitations under the License.
 #include "core/framework/config/kernel_config.h"
 #include "core/framework/config/load_config.h"
 #include "core/framework/config/model_config.h"
-#include "core/framework/config/speculative_config.h"
 #include "core/framework/model/model_args.h"
+#include "core/framework/model/model_type.h"
 #include "core/framework/model_loader/dit_model_discovery.h"
 #include "core/framework/model_loader/hf_model_config.h"
 #include "core/platform/platform.h"
@@ -238,8 +237,8 @@ void resolve_npu_kernel_backend(Options* options,
 int64_t get_npu_linear_state_cache_block_limit(const std::string& model_type) {
 #if defined(USE_NPU)
   // Native and Python Qwen3.5 use the same MegaGdn state-slot layout.
-  if (is_qwen3_5_target_model_type(model_type) || model_type == "qwen3_5_mtp" ||
-      model_type == "qwen3_5_moe_mtp") {
+  if (is_qwen3_5_target_model_type(model_type) ||
+      is_qwen3_5_mtp_model_type(model_type)) {
     return 1024;
   }
 #endif
@@ -430,10 +429,6 @@ bool ModelRegistry::supports_dcp(const std::string& name) {
   return it != instance->model_registry_.end() && it->second.supports_dcp;
 }
 
-CausalLMFactory ModelRegistry::get_causallm_factory(const std::string& name) {
-  return get_causallm_factory(name, "native");
-}
-
 CausalLMFactory ModelRegistry::get_causallm_factory(
     const std::string& name,
     const std::string& implementation_key) {
@@ -448,10 +443,6 @@ CausalLMFactory ModelRegistry::get_causallm_factory(
     return nullptr;
   }
   return registration->second.factory;
-}
-
-CausalVLMFactory ModelRegistry::get_causalvlm_factory(const std::string& name) {
-  return get_causalvlm_factory(name, "native");
 }
 
 CausalVLMFactory ModelRegistry::get_causalvlm_factory(
@@ -599,27 +590,6 @@ std::string resolve_dit_pipeline_type(
 
 }  // namespace util
 
-void ModelRegistry::register_mtp_args_adapter(const std::string& name,
-                                              MtpArgsAdapter adapter) {
-  get_instance()->model_registry_[name].mtp_args_adapter = std::move(adapter);
-}
-
-void ModelRegistry::register_mtp_capabilities(
-    const std::string& name,
-    MtpModelCapabilities capabilities) {
-  get_instance()->model_registry_[name].mtp_capabilities = capabilities;
-}
-
-MtpModelCapabilities ModelRegistry::get_mtp_capabilities(
-    const std::string& name) {
-  const auto& models = get_instance()->model_registry_;
-  const auto entry = models.find(name);
-  if (entry == models.end()) {
-    return MtpModelCapabilities();
-  }
-  return entry->second.mtp_capabilities;
-}
-
 void ModelRegistry::register_graph_kv_capacity(const std::string& name,
                                                GraphKVCapacityAdapter adapter) {
   get_instance()->model_registry_[name].graph_kv_capacity_adapter =
@@ -635,37 +605,6 @@ int64_t ModelRegistry::get_graph_kv_capacity(const std::string& name,
     return default_capacity;
   }
   return it->second.graph_kv_capacity_adapter(args);
-}
-
-void ModelRegistry::configure_mtp_args(ModelArgs& args,
-                                       std::string_view algorithm,
-                                       bool is_draft_engine,
-                                       bool is_python_model) {
-  if (!is_draft_engine || !SpeculativeConfig::is_mtp_algorithm(algorithm)) {
-    return;
-  }
-  const int64_t num_layers = args.n_layers();
-  const auto& models = get_instance()->model_registry_;
-  const auto entry =
-      models.find(canonical_model_registration_name(args.model_type()));
-  if (entry != models.end() && entry->second.mtp_args_adapter) {
-    entry->second.mtp_args_adapter(args, is_python_model);
-  }
-  const int32_t num_draft_layers = args.num_nextn_predict_layers();
-  if (num_draft_layers <= 0) {
-    return;
-  }
-  if (args.n_layers() != num_draft_layers) {
-    args.mtp_start_layer_idx(args.n_layers()).n_layers(num_draft_layers);
-  }
-  const auto& index_topk_pattern = args.index_topk_pattern();
-  if (num_draft_layers < num_layers &&
-      index_topk_pattern.size() == static_cast<size_t>(num_layers)) {
-    args.index_topk_pattern(
-        index_topk_pattern.substr(/*pos=*/0, num_draft_layers));
-  }
-  args.first_k_dense_replace(
-      std::min(args.first_k_dense_replace(), num_draft_layers));
 }
 
 std::string ModelRegistry::get_model_backend(const std::string& name) {
@@ -842,7 +781,35 @@ std::unique_ptr<CausalVLM> create_vlm_model(const ModelContext& context) {
 }
 
 std::unique_ptr<DiTModel> create_dit_model(const DiTModelContext& context) {
+  if (DiTConfig::get_instance().enable_cache_dit()) {
+    CHECK(ModelConfig::is_python_model_impl(context.model_impl()) &&
+          (context.model_type() == "MiniMaxH3ModularPipeline" ||
+           context.model_type() == "WanImageToVideoPipeline"))
+        << "Cache-DiT supports Python MiniMax-H3 T2VA and Wan2.1 I2V";
+  }
   if (ModelConfig::is_python_model_impl(context.model_impl())) {
+    if (context.model_type() == "WanImageToVideoPipeline" &&
+        Platform::is_npu() &&
+        context.get_tensor_options().device().type() ==
+            Platform::type_torch()) {
+      const auto& config = DiTConfig::get_instance();
+      const auto& parallel = context.get_parallel_args();
+      CHECK(context.get_dit_config().selected_policy == PolicyType::None)
+          << "Python Wan2.1 I2V requires dit_cache_policy=None";
+      CHECK(!config.dit_laser_attention_enabled() &&
+            !config.dit_sparse_attention_enabled() &&
+            !ExecutionConfig::get_instance().enable_graph() &&
+            !LoadConfig::get_instance().enable_rolling_load())
+          << "Python Wan2.1 I2V requires dense eager execution";
+      CHECK(parallel.cfg_size() == 1 && parallel.dp_size() == 1 &&
+            parallel.vae_size() == 1 && parallel.text_encoder_tp_size() == 1)
+          << "Python Wan2.1 I2V supports TP/SP with CFG1, DP1, VAE1 and text "
+             "encoder TP1";
+      CHECK_EQ(config.max_requests_per_batch(), 1);
+      CHECK(context.get_quant_args("transformer").quant_method().empty())
+          << "Python Wan2.1 I2V requires dense floating point weights";
+      return std::make_unique<PyDiTModel>(context);
+    }
     if (context.model_type() == "MiniMaxH3ModularPipeline" &&
         Platform::is_npu() &&
         context.get_tensor_options().device().type() ==
@@ -857,13 +824,16 @@ std::unique_ptr<DiTModel> create_dit_model(const DiTModelContext& context) {
             !ExecutionConfig::get_instance().enable_graph() &&
             !LoadConfig::get_instance().enable_rolling_load())
           << "Python MiniMax-H3 requires dense eager execution";
-      CHECK(parallel.world_size() == 4 && parallel.tp_size() == 2 &&
-            parallel.sp_size() == 2 && parallel.vae_size() == 4 &&
+      CHECK((parallel.world_size() == 4 || parallel.world_size() == 8) &&
+            parallel.tp_size() == 2 &&
+            parallel.sp_size() == parallel.world_size() / 2 &&
+            parallel.vae_size() == parallel.world_size() &&
             parallel.cfg_size() == 1 && parallel.dp_size() == 1 &&
             parallel.dit_tp_group_ != nullptr &&
             parallel.dit_sp_group_ != nullptr &&
             parallel.dit_vae_group_ != nullptr)
-          << "Python MiniMax-H3 requires TP2, SP2, VAE4, CFG1 and DP1";
+          << "Python MiniMax-H3 requires 4 or 8 ranks, TP2, TP*SP=world, "
+             "VAE=world, CFG1 and DP1";
       CHECK_EQ(config.max_requests_per_batch(), 1);
       CHECK(context.get_quant_args("transformer").quant_method().empty())
           << "Python MiniMax-H3 requires dense floating point weights";

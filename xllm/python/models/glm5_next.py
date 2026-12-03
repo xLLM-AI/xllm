@@ -220,7 +220,6 @@ class Glm5NextConfig:
     moe_tp_rank: Optional[int] = None
     cp_size: int = 1
     cp_rank: int = 0
-    num_speculative_tokens: int = 0
     enable_eplb: bool = False
     expert_parallel_degree: int = 0
     enable_mega_moe: bool = False
@@ -340,7 +339,6 @@ class Glm5NextConfig:
                     default=os.getenv("XLLM_EPLV2_MC2_MAX_TOKENS", "512") if degree == 2 else "512",
                 )
             ),
-            num_speculative_tokens=int(pick("num_speculative_tokens", default=0)),
             enable_eplb=bool(pick("enable_eplb", default=False)),
             expert_parallel_degree=degree,
             enable_mega_moe=bool(pick("enable_mega_moe", default=False)),
@@ -856,15 +854,6 @@ class Glm5NextIndexer(nn.Module):
             return pool_keys, pool_indices, pool_valid
         keep = pool_valid.any(0)
         return pool_keys[:, keep], pool_indices[:, keep], pool_valid[:, keep]
-
-    def get_packed_states(
-        self, hidden_states: torch.Tensor, attention_mask: torch.Tensor, key: torch.Tensor | None = None
-    ) -> torch.Tensor:
-        """Per-token indexer cache row ``[B, S, head_dim*2+1]`` =
-        [k(128), gate(128), valid(1)]. NoPE: no RoPE applied to k."""
-        k, gate_scores = self.get_kpool_states(hidden_states, key)
-        valid_channel = attention_mask.to(k.dtype).unsqueeze(-1)
-        return torch.cat([k, gate_scores, valid_channel], dim=-1)
 
     def get_kpool_states(
         self,

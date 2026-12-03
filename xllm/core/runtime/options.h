@@ -34,6 +34,7 @@ struct Options {
 
   PROPERTY(std::string, model_id);
 
+  // Supplied by the master or spawn boundary; empty selects the native model.
   PROPERTY(std::string, model_impl);
 
   PROPERTY(std::string, extension_impl);
@@ -119,6 +120,13 @@ struct Options {
 
   // Context parallelism size
   PROPERTY(int32_t, cp_size) = 1;
+
+  // Zero inherits CP width through ParallelArgs::kv_split_size_effective().
+  PROPERTY(int32_t, kv_split_size) = 1;
+
+  PROPERTY(int32_t, layerwise_split_size) = 1;
+
+  PROPERTY(bool, enable_mm_encoder_dp) = false;
 
   // tensor parallelism size
   // Default set as 1
@@ -256,12 +264,23 @@ struct Options {
 
   // enable CUDA graph/ACL graph for performance optimization
   PROPERTY(bool, enable_graph) = false;
+  PROPERTY(bool, enable_fia_decode) = false;
+  // use VMM-backed memory pools for graph captures across shapes
+  PROPERTY(bool, enable_graph_vmm_pool) = true;
+  // Python vision encoder graph policy; offline executors retain eager
+  // encoding.
+  PROPERTY(bool, enable_graph_mm_encoder) = false;
+  PROPERTY(int32_t, mm_encoder_graph_capture_shapes) = 8;
+  // alternate NPU graph slots so input preparation can overlap replay
+  PROPERTY(bool, enable_graph_double_buffer) = true;
   // enable graph-mode decode without padding
   PROPERTY(bool, enable_graph_mode_decode_no_padding) = false;
   // enable piecewise graph for prefill
   PROPERTY(bool, enable_prefill_piecewise_graph) = false;
   // maximum number of tokens for graph execution
   PROPERTY(int32_t, max_tokens_for_graph_mode) = 2048;
+  // maximum per-DP-rank decode batch size for NPU graphs
+  PROPERTY(int32_t, acl_graph_decode_batch_size_limit) = 16;
 
   // max tokens per batch
   PROPERTY(int32_t, max_tokens_per_batch) = 4096;
@@ -270,6 +289,9 @@ struct Options {
   // "auto" (default): KV cache dtype aligns with model dtype (no quantization).
   // "int8": Enables INT8 quantization. Only supported on MLU backend.
   PROPERTY(std::string, kv_cache_dtype) = "auto";
+
+  // Indexer keys use the model dtype ("auto") or int8 with per-token scales.
+  PROPERTY(std::string, indexer_cache_dtype) = "auto";
 };
 
 }  // namespace runtime

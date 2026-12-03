@@ -328,6 +328,19 @@ bool PrefixCache::evict_block(const XXH3Key& hash) {
   return true;
 }
 
+bool PrefixCache::evict_for_reuse(const Block& block) {
+  if (block.ref_count() != 2u || !owns(block)) {
+    return false;
+  }
+  const auto it =
+      cached_blocks_.find(XXH3Key(block.get_immutable_hash_value()));
+  if (it == cached_blocks_.end() || it->second->block.id() != block.id()) {
+    return false;
+  }
+  evict_node(it->second);
+  return true;
+}
+
 size_t PrefixCache::evict(size_t n_blocks) {
   if (num_blocks_ == 0 || lru_lst_.is_empty()) {
     return 0;

@@ -1,117 +1,182 @@
-# OPT-01 measured results
+# OPT-01 current measured results
 
-**Historical measurements, pending rebased NPU revalidation.** The PR source is
-rebased onto `2339aba64eaf98b07b77b143875cb72385eee76f`; upstream's reference
-RMSNorm now comes from `xllm_kernel.ops.normalization`. Every NPU result in this document
-belongs to the original baseline below. No fresh NPU execution or full native
-rebuild of the rebased submission is claimed. See `evidence/README.md`.
+**Current NPU measurements and fixed-order precision follow-up are complete.**
+Results apply to the exact measured source and documented configurations below.
 
-Submission checks: Ruff 0.14.0 lint passed repository-wide and all 554 Python
-files passed its format check. Feature-file pre-commit checks passed. A full
-`pre-commit run --all-files` also passed Ruff and codespell, but clang-format
-reported a pre-existing difference in
-`tests/core/framework/config/scheduler_config_input_test.cpp:315`; that unrelated
-formatter edit was reverted and is not part of this change. No current-head
-NPU result is inferred from these static checks.
+## Source and environment
 
-Baseline: `8da1fc5a3937c4314206354bdc98ecd930921735`. Ascend910_9382,
-Python 3.12.16, torch/torch_npu 2.10, CANN 9.2.1 and Triton 3.6.0.
-The original local main at `22e1718` was retained; the development branch was
-created at the exact runtime baseline after inspecting their API differences.
+Measured Python feature: `1a14ec81b61aa651606924391b0aef0a2f9f98ed`, based on upstream
+`0d5231679bd7549b1c6b0e2212773601829407c5`. One physical Ascend 910B2, TP1,
+64 GiB HBM; openEuler 24.03 LTS-SP3 container, Python 3.12.13, PyTorch 2.10.0+cpu,
+torch_npu 2.10.0.post4, CANN 9.1.0, Triton 3.5.0, triton_ascend 3.2.2 and
+TileLang 0.1.4. The container has a 16-CPU limit and 96 GiB host-memory limit.
 
-The production changes were run on NPU. The source checkout itself also passed
-three pytest entrypoints and 18 real-model functional inputs, reusing the native
-build artifact from the same commit. The environment needed a separately tracked
-RTLD_LOCAL loader compatibility change and private ATB dependencies. No fresh
-C++ compilation or portability to other CANN versions is claimed.
+The native core was freshly compiled at `4217f212`. The later Python-only weight
+helper correction was repacked into the wheel; all other member CRCs are identical.
+The xllm-kernel component was reused after source equivalence and file hashes were
+verified; intervening changes only replaced license URLs. xllm_ops uses `8bd2b014`
+and its upstream build script generated the recorded CATLASS macro adaptation.
+The active SDK has no private loader/ELF changes. FLA and ops-transformer were
+not built or evaluated. See `evidence/measured_source_manifest.json`.
 
-## Correctness
+Both A and B use the same corrected ND weight preparation when internal formats
+are disabled. This matches the actual SDK layout, values and matrix products;
+it avoids unnecessary GE/TBE initialization. Twenty real SDK comparisons cover
+both layout settings, FP16/BF16 and five shapes.
 
-- Six eager configurations, six fake/meta configurations and eight graph
-  replays. Both QKV and all three position axes changed at stable addresses.
-- Twelve initialization/dispatch cases.
-- Six deterministic forward cases, including position 0 and 262143, four local
-  head configurations, legal alternate sections `[16,24,24]` and FP16 legacy
-  preprocessing. Current source tests enforce `atol=rtol=0`.
-- Single-image, multi-image, video and mixed-length functional cases at TP1/TP2.
-- Direct comparisons of 2,052 real TP1/TP2 layer calls: Q/K/V and Attention output
-  max absolute error zero. The actual output was preserved before the reference
-  used the same backend workspace, metadata and KV slots.
+A clean Git merge-tree check against December 3 main `acc8952053b30400bed26334b4f792dd9a0b6c8f`
+found no conflicts. That is a separate source-compatibility check, not a runtime
+test on the newer merged tree. The running checkout was kept pinned.
 
-Full-model TP4/TP8, arbitrary partial rotary, FP16 fusion and whole-model prefill
-graph capture are not claimed. The tested service uses decode ACLGraph; the
-three-axis fused operation was separately captured and replayed on NPU.
+## Correctness and model integration
 
-## Uninstrumented end-to-end performance
+Four current installed-wheel pytest entrypoints passed. Numerical tolerances
+remain `atol=rtol=0`.
 
-Actual 2,048 input and 2,048 output tokens, one warmup plus three measured waves,
-same-device serial A/B/A. Prefix, encoder and processor caches disabled.
+| Coverage | Current result |
+|---|---|
+| Six eager comparisons to real unfused NPU operators | Q/K/V maximum absolute error 0 |
+| Six fake/meta cases | Shape, dtype and device checked |
+| Eight ACLGraph input mutations | Both QKV and T/H/W positions changed at stable addresses; maximum error 0 |
+| Twelve initialization/dispatch cases | Supported and existing paths selected before execution |
+| Six boundary/fallback forwards | Position 0/262143, four local-head pairs, alternate sections and FP16 legacy path |
+| Twenty actual ND/NZ SDK comparisons | Layout, values and matrix products identical |
+| Functional run: 1,008 requested layer calls plus 180 startup calls | Q/K/V and Attention maximum error 0; changed elements 0 |
+| Difference-input probe: 2,448 requested layer calls plus 180 startup calls | Q/K/V and Attention maximum error 0; changed elements 0 |
+| Functional A/B, 36 requests per variant | Identical payloads and all output texts identical |
 
-| Input / concurrency | A1 TTFT ms | B TTFT ms | A2 TTFT ms |
+Functional inputs cover single image, larger image, multiple images, video,
+long context and unequal-length mixed batches. Direct Attention checks clone
+the actual result before the reference reuses the backend workspace. Inference
+continues with the saved fused result. Offline hooks are removed for ordinary
+timing runs and the installed source is verified against the measured source.
+
+## Full accuracy evaluations
+
+EvalScope 1.8.1, no sampling limit, temperature 0, top-p 1, seed 42, maximum
+output 2048 and concurrency 32. GSM8K uses the default four-shot test split.
+MMBench includes both complete CN and EN dev splits. Dense Qwen3-8B disables
+thinking consistently. All 11,296 paired input-content hashes match, and all
+22,592 individual evaluation requests completed without a recorded request error.
+
+| Model / dataset | A correct / samples | B correct / samples | A accuracy | B accuracy |
+|---|---:|---:|---:|---:|
+| Qwen3-VL-8B / MMBench CN+EN | 7491 / 8658 | 7501 / 8658 | 86.5211% | 86.6366% |
+| Qwen3-VL-8B / GSM8K | 1245 / 1319 | 1244 / 1319 | 94.3897% | 94.3139% |
+| Qwen3-8B unchanged path / GSM8K | 1229 / 1319 | 1221 / 1319 | 93.1766% | 92.5701% |
+
+Full responses are not identical. In MMBench, CN correct counts are 3730/3728
+and EN counts are 3761/3773 for A/B. Scores differ on 406 MMBench, 13 VL GSM8K
+and 18 dense GSM8K inputs, with changes in both directions. Reaching the output
+limit remains part of the recorded result, not an ignored error. No statistical
+accuracy non-inferiority or quality-improvement claim is made.
+
+The fixed-order follow-up uses all 28 VL and 30 dense GSM answer/score differences
+plus a deterministic balanced subset of 40 MMBench score differences. It repeats
+single-request A/B/A and separately checks actual VL Attention on those inputs.
+All 98 complete responses match across A/B/A, including all three pairwise
+comparisons. The follow-up does not replace the original full scores or cover
+all 590 MMBench answer/score differences. It supports execution variability as
+an explanation, without proving the cause of every batched difference.
+
+The separate real Attention probe checked 68 requested prefills (2448 layer
+calls) and five startup forwards (180 layer calls), all with zero error. The
+initial diagnostic wrapper omitted startup forwards from its expected count;
+the retained raw rows were then strictly matched to startup logs and all 68
+API prompt-token counts. No comparison was excluded or tolerance relaxed.
+See `evidence/precision_control_summary.json` and the fixed case plan.
+
+## Exact 2048-input / 2048-output performance
+
+Same-device serial unfused A / fused B / returning unfused A2. One full-length
+warmup and three measured waves per concurrency. All 792 requests, including
+warmups, passed exact count checks; the measured series contains 594 requests
+in 36 waves. Text and real 448x448 photograph payloads match across variants.
+
+Prefix, encoder and processor caches were disabled; decode ACLGraph enabled,
+block size 128, maximum sequences 32, prefill budget 8192, chunked prefill and
+scheduling overlap disabled. C32 is client concurrency, not necessarily one
+32-request prefill batch. This series has no profiler or numerical hooks.
+
+| Input / concurrency | A TTFT ms | B TTFT ms | A2 TTFT ms |
 |---|---:|---:|---:|
-| Text / 1 | 147.807 | 137.296 | 149.184 |
-| Text / 32 | 2,183.723 | 2,067.405 | 2,247.996 |
-| Single image / 1 | 176.297 | 161.835 | 177.878 |
-| Single image / 32 | 2,487.828 | 2,303.123 | 2,427.137 |
+| Text / 1 | 152.107 | 139.563 | 151.154 |
+| Text / 32 | 2,341.212 | 2,221.609 | 2,466.789 |
+| Image / 1 | 237.737 | 226.965 | 246.832 |
+| Image / 32 | 2,862.641 | 2,723.485 | 2,764.802 |
 
-TTFT was about 5–9% lower than both bracketing baselines in these cases. Long
-decode throughput differences were much smaller; no equivalent decode speedup
-is claimed.
+The observed median TTFT reduction is 1.49-9.94% against the two bracketing
+baselines. C32 image ranges overlap returning A: B 2604.500-2732.599 ms versus
+A2 2720.487-2773.741 ms. This case does not establish a stable improvement.
+All wave ranges, medians and TPOT are retained in `evidence/performance_summary.json`.
 
-The same warmed long-image profile had independent RMSNorm counts 73→1 and
-mRoPE counts 36→0, replaced by 36 fused operations and one shared table prepare.
-AddRmsNorm stayed at 72; InplaceCopy-associated Slice counts fell from 219 to 111.
-Target norm/mRoPE device-task sum was about 13.98 ms before versus about 2.92 ms
-for fused work, preparation and the remaining final norm. These are single-trace
-task sums, not end-to-end durations.
-
-## Additional prefill and memory measurements
-
-Separate instrumented single-image 2,048/2,048 A/B/A, again three measured waves
-at concurrency 1 and 32. NPU events bracket decoder forward, excluding vision,
-LM head and queuing. At concurrency 32, the values below are total decoder event
-time over each 32-request wave, not one request's latency. Instrumentation adds
-synchronization, so this series is kept separate from the TTFT series above.
-
-| Concurrency | A1 decoder prefill ms | B | A2 |
+| Input / concurrency | A output token/s | B | A2 |
 |---|---:|---:|---:|
-| 1 | 140.518 | 129.504 | 139.976 |
-| 32 | 4,062.943 | 3,731.242 | 4,057.503 |
+| Text / 1 | 58.442 | 58.420 | 58.759 |
+| Text / 32 | 928.309 | 934.423 | 919.832 |
+| Image / 1 | 58.422 | 58.485 | 57.507 |
+| Image / 32 | 918.908 | 922.874 | 905.517 |
 
-Decoder prefill decreased about 7.5–8.2% against the bracketing baselines.
+Small long-decode throughput changes do not establish a stable decode speedup.
 
-| Concurrency | A1 peak allocated MiB | B | A2 |
+## Independent decoder prefill and memory
+
+Separate instrumented real-image 2048/2048 A/B/A, three measured waves at C1/C32.
+NPU events bracket decoder forward, excluding vision, LM head, queueing and
+networking. C32 below is summed decoder event time for a 32-request wave, not
+single-request latency. Explicit synchronization affects these measurements;
+they are not merged with uninstrumented TTFT.
+
+| Concurrency | A decoder prefill ms | B | A2 |
 |---|---:|---:|---:|
-| 1 | 55,416.537 | 55,417.038 | 55,416.537 |
-| 32 | 56,283.333 | 56,285.438 | 56,283.333 |
+| 1 | 140.039 | 128.712 | 140.081 |
+| 32 | 4,279.092 | 4,049.217 | 4,269.196 |
 
-The shared table costs approximately 0.501/2.104 MiB of peak allocation at these
-concurrencies. Peak reserved memory was unchanged: 56,444/57,412 MiB. Exact Torch
-peaks cover complete waves including vision and decode; additional device-HBM
-samples at 50 ms intervals are lower-bound peak observations.
+Decoder event sums decreased 5.15-8.12% against the bracketing baselines.
 
-Instrumented output throughput A1/B/A2 was 62.421/61.437/61.401 token/s at C1 and
-961.318/972.164/967.523 token/s at C32. C1 B is slower than A1 and nearly equal to
-A2; no stable throughput improvement or statistical non-inferiority is claimed.
+| Concurrency | A peak allocated MiB | B | A2 |
+|---|---:|---:|---:|
+| 1 | 53,353.750 | 53,354.250 | 53,353.750 |
+| 32 | 54,220.546 | 54,222.547 | 54,220.546 |
 
-## Complete accuracy runs
+Peak allocation increased approximately 0.501 MiB at C1 and 2.001 MiB at C32.
+Peak reserved memory is unchanged at 53814/54554 MiB for C1/C32. Counters were
+reset and acknowledged before each complete wave, so peaks include vision,
+prefill and decode. Separately sampled 50 ms HBM peaks are lower bounds.
 
-EvalScope 1.8.1, no sampling limit, temperature 0, top-p 1, max output 2,048,
-seed 42, concurrency 32. MMBench includes CN+EN. GSM8K uses the default 4-shot
-format; dense Qwen3-8B disables thinking consistently in both variants.
+Instrumented throughput A/B/A2 is 57.939/57.997/57.170 token/s at C1 and
+917.804/913.216/918.879 at C32. C32 B is slightly slower in this series and its
+range overlaps the baselines; no throughput non-inferiority claim is made.
 
-| Model / dataset | Baseline correct | Candidate correct |
+## Real-image profiling
+
+A separate warmed photograph request has 1714 input and one output token.
+A/B payload hashes match. CANN msprof exports are retained with SHA-256 hashes.
+
+| Device task | A | B |
 |---|---:|---:|
-| Qwen3-VL-8B / MMBench | 7,480 / 8,658 | 7,499 / 8,658 |
-| Qwen3-VL-8B / GSM8K | 1,250 / 1,319 | 1,249 / 1,319 |
-| Qwen3-8B unchanged path / GSM8K | 1,233 / 1,319 | 1,224 / 1,319 |
+| Independent RmsNorm | 73 | 1 |
+| RopeWithSinCosCache | 36 | 0 |
+| Ordinary-QKV fused kernel | 0 | 36 |
+| Shared position prepare | 0 | 1 |
+| AddRmsNorm | 72 | 72 |
+| Slice, including unrelated operations | 221 | 113 |
+| Total device task rows | 1476 | 1297 |
 
-Full responses and scores are not all identical. Same-device sequential A/B/A
-on all 21 discrepant VL and 23 discrepant dense GSM inputs produced identical
-full responses across those three runs. This does not replace the original full
-scores or prove a particular cause for every batched-generation difference.
+Independent norm plus mRoPE task durations sum to 10.755 ms in A. Fused work,
+shared preparation and the remaining independent norm sum to 2.265 ms in B.
+These are single-trace task sums, not repeated-run end-to-end durations.
+Vision encoder normalization and rotary work remain.
 
-Full source fingerprints, raw profiler CSVs, per-request records, per-wave
-min/max statistics, direct-tensor logs and complete accuracy evidence are
-retained in the experiment delivery directory. Three waves on one machine do
-not establish a cross-machine guarantee or statistical quality non-inferiority.
+## Scope and limitations
+
+The supported specialization is NPU BF16, full head/rotary dimension 128,
+interleaved sections `[24,20,20]` and four documented local-head pairs. Other
+configurations choose the existing path before execution; failures propagate.
+Current full-model testing is TP1. Full-model TP2/4/8, FP16 fusion, arbitrary
+partial rotary, torch.compile and whole-model prefill graph capture are not
+claimed. The serving backend uses decode ACLGraph; operator capture/replay is
+checked separately. The supplied Qwen3-30B-A3B is outside this VL optimization.
+
+Full batched scores remain separate from the controlled fixed-order checks.
+Historical A3 measurements were archived and are not relabelled as current tests.

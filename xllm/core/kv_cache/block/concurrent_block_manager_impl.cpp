@@ -90,18 +90,24 @@ void ConcurrentBlockManagerImpl::cache(const std::vector<Block>& blocks) {
   inner_->cache(blocks);
 }
 
-std::optional<std::vector<Block>>
-ConcurrentBlockManagerImpl::allocate_for_sequence(Sequence* seq,
-                                                  KVCacheState& kv_state,
-                                                  size_t num_tokens) {
+std::optional<CacheGrowthReservation>
+ConcurrentBlockManagerImpl::reserve_for_sequence(Sequence* seq,
+                                                 const KVCacheState& kv_state,
+                                                 size_t num_tokens) {
   std::lock_guard<std::recursive_mutex> lock(mutex_);
-  auto blocks = inner_->allocate_for_sequence(seq, kv_state, num_tokens);
+  auto blocks = inner_->reserve_for_sequence(seq, kv_state, num_tokens);
   if (blocks.has_value()) {
-    for (Block& block : *blocks) {
-      block.set_manager(this);
-    }
+    blocks->set_block_manager(this);
   }
   return blocks;
+}
+
+void ConcurrentBlockManagerImpl::commit_for_sequence(
+    Sequence* seq,
+    KVCacheState& kv_state,
+    const CacheGrowthReservation& reserved) {
+  std::lock_guard<std::recursive_mutex> lock(mutex_);
+  inner_->commit_for_sequence(seq, kv_state, reserved);
 }
 
 bool ConcurrentBlockManagerImpl::allocate_for_prefetch(Sequence* seq,
@@ -159,6 +165,20 @@ void ConcurrentBlockManagerImpl::set_prefix_dependency(
     const XXH3Key& dependency) {
   std::lock_guard<std::recursive_mutex> lock(mutex_);
   inner_->set_prefix_dependency(hash, dependency);
+}
+
+CacheBlockGrowthRequirements
+ConcurrentBlockManagerImpl::cache_growth_requirements(
+    const Sequence& sequence,
+    const KVCacheState& kv_state,
+    size_t num_tokens) const {
+  std::lock_guard<std::recursive_mutex> lock(mutex_);
+  return inner_->cache_growth_requirements(sequence, kv_state, num_tokens);
+}
+
+CacheBlockCapacity ConcurrentBlockManagerImpl::capacity_snapshot() const {
+  std::lock_guard<std::recursive_mutex> lock(mutex_);
+  return inner_->capacity_snapshot();
 }
 
 size_t ConcurrentBlockManagerImpl::num_blocks_in_prefix_cache() const {

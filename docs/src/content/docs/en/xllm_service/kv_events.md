@@ -24,7 +24,7 @@ Host events require local Host offload to be enabled in the engine and the copy 
 
 Engines must enable service routing and register with the same etcd address and namespace. Start them manually or through your own scripts or infrastructure. Discovery and subscription do not imply that service launches engines.
 
-Save the following as `/path/to/kv_events_discovery_config.json`:
+Save the following discovery configuration as `/path/to/kv_events_discovery_config.json`.
 
 ```json
 {
@@ -48,7 +48,7 @@ Add these flags to the service command from [Build and run](/en/xllm_service/get
 --kv_events_config_file=/path/to/kv_events_discovery_config.json
 ```
 
-Service's `kv_events_config_file` takes a JSON **file path**; the engine's `kv_events_config` takes a JSON **string**. An empty file path disables the directory; CAR logs a warning and uses zero prefill hit ratios. This integration is in `xllm_master_serving`, not the standalone example HTTP/RPC programs. Configuration is validated at startup; restart service after editing it.
+Service's `kv_events_config_file` takes a JSON **file path**; the engine's `kv_events_config` takes a JSON **string**. An empty file path disables the directory; CAR logs a warning and uses zero prefill hit ratios. Configuration is validated at startup; restart service after editing it.
 
 ## Automatic discovery
 
@@ -164,7 +164,7 @@ Recovery buffers bounded live deltas, removes duplicates against the watermark a
 
 ## Optional regression checks
 
-ZeroMQ is managed by service's vcpkg manifest. In a prepared build environment:
+The root vcpkg manifest declares ZeroMQ for the service build. In a prepared build environment:
 
 ```bash
 mkdir -p build
@@ -175,3 +175,5 @@ ctest --output-on-failure -R '^(KV(Index|EventDecoder|Directory|CacheQuery)|Cach
 ```
 
 These protocol regressions use TCP XPUB/ROUTER publishers and require no model, NPU or etcd. They cover discovery, tier replicas, contiguous prefixes, DP isolation, snapshot/delta merging, disconnects, process replacement, capacity limits and internal-query validation.
+
+See the [two-prefill, two-decode validation and protocol comparison](/en/xllm_service/kv_events_validation/).

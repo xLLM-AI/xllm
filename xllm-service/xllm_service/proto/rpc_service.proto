@@ -1,0 +1,180 @@
+/* Copyright 2025-2026 The xLLM Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+syntax = "proto3";
+
+import "chat.proto";
+
+package xllm_service.proto;
+option cc_generic_services = true;
+
+message Empty {}
+
+message Status {
+  bool ok = 1;
+}
+
+message StatusSet {
+  repeated Status all_status = 1;
+}
+
+message StatusCode {
+  int32 status_code = 1;
+}
+
+enum InstanceType {
+  DEFAULT = 0;
+  PREFILL = 1;
+  DECODE = 2;
+  MIX = 3;
+}
+
+message WorkerKVAddr {
+  repeated uint64 layer_addrs = 1;
+}
+
+message InstanceMetaInfo {
+  // http server address currently
+  string name = 1;
+  // rpc server address
+  string rpc_address = 2;
+  optional InstanceType type = 3;
+  repeated uint64 cluster_ids = 4;
+  int32 dp_size = 7;
+  repeated string addrs = 8;
+  repeated uint32 ports = 10;
+  string incarnation_id = 11;
+  uint64 register_ts_ms = 12;
+  int32 kv_split_size = 13;
+  optional string backend_type = 14;
+}
+
+message KvCacheEvent {
+  repeated bytes stored_cache = 1;
+  repeated bytes removed_cache = 2;
+  repeated bytes offload_cache = 3;
+}
+
+message LoadMetrics {
+  uint64 waiting_requests_num = 1;
+  float gpu_cache_usage_perc = 2;
+}
+
+message LatencyMetrics {
+  int64 recent_max_ttft = 1;
+  int64 recent_max_tbt = 2;
+}
+
+message HeartbeatRequest {
+  string name = 1;
+  // Legacy senders may still populate this field; KV indexing uses ZMQ only.
+  KvCacheEvent cache_event = 2 [deprecated = true];
+  LoadMetrics load_metrics = 3;
+  LatencyMetrics latency_metrics = 4;
+  string incarnation_id = 6;
+}
+
+message InstanceID {
+  string name = 1;
+}
+
+message InstanceIDs {
+  repeated string names = 1;
+}
+
+
+message OutputUsage {
+  // the number of tokens in the prompt.
+  int32 num_prompt_tokens = 1;
+  // the number of tokens in the generated completion.
+  int32 num_generated_tokens = 2;
+  // the total number of tokens used in the request (prompt + completion).
+  int32 num_total_tokens = 3;
+  // the number of prompt tokens served from prefix cache.
+  int32 num_cached_tokens = 4;
+}
+
+message LogProbData {
+  // the text of the token
+  string token = 1;
+  // the token id
+  int32 token_id = 2;
+  // the log probability of the token
+  float logprob = 3;
+  // whether the token is finished
+  bool finished_token = 4;
+}
+
+message LogProb {
+  LogProbData log_prob_data = 1;
+  repeated LogProbData top_logprobs = 2;
+}
+
+message SequenceOutput {
+  // the index of the sequence in the request.
+  int32 index = 1;
+  // the generated/delta text.
+  // delta text is the text generated since the last response for streaming.
+  string text = 2;
+  // the token ids of the generated text.
+  repeated int32 token_ids = 3;
+  // the reason the sequence finished.
+  string finish_reason = 4;
+  // log probabilities of the generated tokens.
+  repeated LogProb logprobs = 5;
+}
+
+message GenerationStatus {
+  int32 status_code = 1;
+  string status_msg = 2;
+}
+
+// Presence with an empty list means the engine parser is buffering.
+message StructuredChatOutput {
+  repeated xllm.proto.ChatResponse frames = 1;
+}
+
+// Batched engine outputs sent directly to the owning service.
+message DisaggStreamGeneration {
+  // req id
+  string req_id = 1;
+  // req id which is generated in xllm service.
+  string service_req_id = 2;
+  // the status of the request
+  GenerationStatus gen_status = 3;
+  // maybe multi sequences in the request
+  repeated SequenceOutput outputs = 4;
+  OutputUsage usage = 5;
+  bool finished = 6;
+  bool finished_on_prefill_instance = 7;
+  StructuredChatOutput chat_output = 8;
+}
+
+message DisaggStreamGenerations {
+  repeated DisaggStreamGeneration gens = 1;
+}
+
+service XllmRpcService {
+  rpc Hello(Empty) returns (Status) {}
+  rpc RegisterInstance(InstanceMetaInfo) returns (StatusCode) {}
+  rpc GetInstanceInfo(InstanceID) returns (InstanceMetaInfo) {}
+  rpc Heartbeat(HeartbeatRequest) returns (Status) {}
+  rpc GetStaticDecodeList(InstanceID) returns (InstanceIDs) {}
+  rpc GetStaticPrefillList(InstanceID) returns (InstanceIDs) {}
+
+  // xllm service receive response from decode instance directly in disagg pd mode.
+  // This can eliminate the cost brought by forwarding through prefill.
+  rpc Generations(DisaggStreamGenerations) returns (StatusSet) {}
+}

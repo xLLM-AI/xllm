@@ -309,6 +309,8 @@ class Qwen3DecoderLayer(nn.Module):
 
 
 class Qwen3Model(nn.Module):
+    embedding_rotation: torch.Tensor | None = None
+
     def __init__(
         self,
         cfg: Qwen3Config,
@@ -355,6 +357,9 @@ class Qwen3Model(nn.Module):
         if self.embed_tokens is None:
             raise RuntimeError("input embedding has not been initialized")
         hidden = self.embed_tokens(input_ids)
+        rotation = self.embedding_rotation
+        if rotation is not None:
+            hidden = (hidden.to(rotation.dtype) @ rotation.T).to(self.norm.weight.dtype)
         # The fused QK-norm+RoPE kernel requires int64 position ids, but C++
         # passes them as int32. Cast once here instead of once per layer. In the
         # captured decode graph this single cast is recorded inside the graph

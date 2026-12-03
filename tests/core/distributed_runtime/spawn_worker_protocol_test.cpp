@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "core/distributed_runtime/spawn_worker_server/spawn_worker_protocol.h"
+#include "core/distributed_runtime/spawn_worker_protocol.h"
 
 #include <gtest/gtest.h>
 
@@ -359,6 +359,270 @@ TEST(SpawnWorkerProtocolTest, PreservesEplbConfigWithUnknownTrailingArguments) {
   EXPECT_TRUE(config->enabled);
   EXPECT_EQ(config->redundant_experts_num, 8);
   EXPECT_FALSE(config->use_decode_only_load);
+}
+
+TEST(SpawnWorkerProtocolTest, PreservesExplicitGraphDoubleBufferMode) {
+  for (const bool enabled : {false, true}) {
+    SCOPED_TRACE(enabled);
+    std::vector<std::string> arguments(
+        kEnableGraphDoubleBufferArgumentIndex + 2, "unused");
+    arguments[kEnableGraphDoubleBufferArgumentIndex] = enabled ? "1" : "0";
+    std::vector<char*> argv = mutable_argv(&arguments);
+    const std::optional<bool> parsed = parse_graph_double_buffer(
+        static_cast<int32_t>(argv.size()), argv.data());
+    ASSERT_TRUE(parsed.has_value());
+    EXPECT_EQ(parsed.value(), enabled);
+  }
+}
+
+TEST(SpawnWorkerProtocolTest, DefaultsGraphDoubleBufferForLegacyArguments) {
+  for (int32_t argc = kMinimumArgumentCount;
+       argc <= kEnableGraphDoubleBufferArgumentIndex;
+       ++argc) {
+    SCOPED_TRACE(argc);
+    std::vector<std::string> arguments(argc, "unused");
+    std::vector<char*> argv = mutable_argv(&arguments);
+    const std::optional<bool> parsed =
+        parse_graph_double_buffer(argc, argv.data());
+    ASSERT_TRUE(parsed.has_value());
+    EXPECT_TRUE(parsed.value());
+  }
+}
+
+TEST(SpawnWorkerProtocolTest, RejectsInvalidGraphDoubleBufferMode) {
+  for (const char* invalid : {"", "2", "-1", "true", "1tail", " 1"}) {
+    SCOPED_TRACE(invalid);
+    std::vector<std::string> arguments(
+        kEnableGraphDoubleBufferArgumentIndex + 1, "unused");
+    arguments[kEnableGraphDoubleBufferArgumentIndex] = invalid;
+    std::vector<char*> argv = mutable_argv(&arguments);
+    EXPECT_FALSE(parse_graph_double_buffer(static_cast<int32_t>(argv.size()),
+                                           argv.data())
+                     .has_value());
+  }
+  EXPECT_FALSE(
+      parse_graph_double_buffer(kMinimumArgumentCount, nullptr).has_value());
+  std::vector<std::string> arguments(kEnableGraphDoubleBufferArgumentIndex + 1,
+                                     "unused");
+  std::vector<char*> argv = mutable_argv(&arguments);
+  argv[kEnableGraphDoubleBufferArgumentIndex] = nullptr;
+  EXPECT_FALSE(
+      parse_graph_double_buffer(static_cast<int32_t>(argv.size()), argv.data())
+          .has_value());
+  EXPECT_FALSE(parse_graph_double_buffer(kMinimumArgumentCount - 1, argv.data())
+                   .has_value());
+}
+
+TEST(SpawnWorkerProtocolTest, PreservesGraphDecodeLimitAndTrailingArguments) {
+  for (const int32_t limit : {-1, 0, 1, 20, 2147483647}) {
+    SCOPED_TRACE(limit);
+    for (const int32_t trailing : {0, 1}) {
+      std::vector<std::string> arguments(
+          kAclGraphDecodeBatchSizeLimitArgumentIndex + 1 + trailing, "unused");
+      arguments[kAclGraphDecodeBatchSizeLimitArgumentIndex] =
+          std::to_string(limit);
+      std::vector<char*> argv = mutable_argv(&arguments);
+      const auto parsed = parse_graph_decode_batch_size_limit(
+          static_cast<int32_t>(argv.size()), argv.data());
+      ASSERT_TRUE(parsed.has_value());
+      EXPECT_EQ(parsed.value(), limit);
+    }
+  }
+}
+
+TEST(SpawnWorkerProtocolTest, DefaultsGraphDecodeLimitForLegacyArguments) {
+  for (int32_t argc = kMinimumArgumentCount;
+       argc <= kAclGraphDecodeBatchSizeLimitArgumentIndex;
+       ++argc) {
+    std::vector<std::string> arguments(argc, "unused");
+    std::vector<char*> argv = mutable_argv(&arguments);
+    const auto parsed = parse_graph_decode_batch_size_limit(argc, argv.data());
+    ASSERT_TRUE(parsed.has_value());
+    EXPECT_EQ(parsed.value(), 16);
+  }
+}
+
+TEST(SpawnWorkerProtocolTest, RejectsMalformedGraphDecodeLimit) {
+  for (const char* text :
+       {"", " 1", "1x", "1.0", "2147483648", "-2147483649"}) {
+    std::vector<std::string> arguments(
+        kAclGraphDecodeBatchSizeLimitArgumentIndex + 1, "unused");
+    arguments[kAclGraphDecodeBatchSizeLimitArgumentIndex] = text;
+    std::vector<char*> argv = mutable_argv(&arguments);
+    EXPECT_FALSE(parse_graph_decode_batch_size_limit(
+                     static_cast<int32_t>(argv.size()), argv.data())
+                     .has_value());
+  }
+  EXPECT_FALSE(
+      parse_graph_decode_batch_size_limit(kMinimumArgumentCount, nullptr)
+          .has_value());
+  std::vector<std::string> arguments(
+      kAclGraphDecodeBatchSizeLimitArgumentIndex + 1, "unused");
+  std::vector<char*> argv = mutable_argv(&arguments);
+  argv[kAclGraphDecodeBatchSizeLimitArgumentIndex] = nullptr;
+  EXPECT_FALSE(parse_graph_decode_batch_size_limit(
+                   static_cast<int32_t>(argv.size()), argv.data())
+                   .has_value());
+  EXPECT_FALSE(parse_graph_decode_batch_size_limit(kMinimumArgumentCount - 1,
+                                                   argv.data())
+                   .has_value());
+}
+
+TEST(SpawnWorkerProtocolTest, TopologyDefaultsForLegacyLaunchers) {
+  for (int32_t argc = kMinimumArgumentCount;
+       argc <= kLayerwiseSplitSizeArgumentIndex;
+       ++argc) {
+    std::vector<std::string> arguments(argc, "unused");
+    std::vector<char*> argv = mutable_argv(&arguments);
+    const auto parsed = parse_topology_config(argc, argv.data());
+    ASSERT_TRUE(parsed.has_value());
+    EXPECT_EQ(parsed->layerwise_split_size, 1);
+    EXPECT_FALSE(parsed->enable_mm_encoder_dp);
+  }
+}
+
+TEST(SpawnWorkerProtocolTest, PreservesTopologyPairWithTrailingArguments) {
+  for (const int32_t split : {1, 2, 8}) {
+    for (const bool encoder_dp : {false, true}) {
+      for (const int32_t trailing : {0, 1}) {
+        std::vector<std::string> arguments(
+            kEnableMmEncoderDpArgumentIndex + 1 + trailing, "unused");
+        arguments[kLayerwiseSplitSizeArgumentIndex] = std::to_string(split);
+        arguments[kEnableMmEncoderDpArgumentIndex] = encoder_dp ? "1" : "0";
+        std::vector<char*> argv = mutable_argv(&arguments);
+        const auto parsed = parse_topology_config(
+            static_cast<int32_t>(argv.size()), argv.data());
+        ASSERT_TRUE(parsed.has_value());
+        EXPECT_EQ(parsed->layerwise_split_size, split);
+        EXPECT_EQ(parsed->enable_mm_encoder_dp, encoder_dp);
+      }
+    }
+  }
+}
+
+TEST(SpawnWorkerProtocolTest, RejectsMalformedOrPartialTopologyPair) {
+  std::vector<std::string> arguments(kEnableMmEncoderDpArgumentIndex + 1,
+                                     "unused");
+  arguments[kLayerwiseSplitSizeArgumentIndex] = "2";
+  arguments[kEnableMmEncoderDpArgumentIndex] = "1";
+  std::vector<char*> argv = mutable_argv(&arguments);
+  const int32_t argc = static_cast<int32_t>(argv.size());
+  EXPECT_FALSE(parse_topology_config(argc, nullptr).has_value());
+  EXPECT_FALSE(parse_topology_config(kMinimumArgumentCount - 1, argv.data())
+                   .has_value());
+  EXPECT_FALSE(
+      parse_topology_config(kEnableMmEncoderDpArgumentIndex, argv.data())
+          .has_value());
+  for (const char* invalid : {"", "0", "-1", " 2", "2x", "2147483648"}) {
+    arguments[kLayerwiseSplitSizeArgumentIndex] = invalid;
+    argv = mutable_argv(&arguments);
+    EXPECT_FALSE(parse_topology_config(argc, argv.data()).has_value());
+  }
+  arguments[kLayerwiseSplitSizeArgumentIndex] = "2";
+  for (const char* invalid : {"", "true", "2", "-1"}) {
+    arguments[kEnableMmEncoderDpArgumentIndex] = invalid;
+    argv = mutable_argv(&arguments);
+    EXPECT_FALSE(parse_topology_config(argc, argv.data()).has_value());
+  }
+  arguments[kEnableMmEncoderDpArgumentIndex] = "1";
+  argv = mutable_argv(&arguments);
+  argv[kLayerwiseSplitSizeArgumentIndex] = nullptr;
+  EXPECT_FALSE(parse_topology_config(argc, argv.data()).has_value());
+  argv = mutable_argv(&arguments);
+  argv[kEnableMmEncoderDpArgumentIndex] = nullptr;
+  EXPECT_FALSE(parse_topology_config(argc, argv.data()).has_value());
+}
+
+TEST(SpawnWorkerProtocolTest, DefaultsFiaDecodeForLegacyLaunchers) {
+  for (int32_t argc = kMinimumArgumentCount;
+       argc <= kEnableFiaDecodeArgumentIndex;
+       ++argc) {
+    std::vector<std::string> arguments(argc, "unused");
+    std::vector<char*> argv = mutable_argv(&arguments);
+    const auto parsed = parse_fia_decode(argc, argv.data());
+    ASSERT_TRUE(parsed.has_value());
+    EXPECT_FALSE(parsed.value());
+  }
+}
+
+TEST(SpawnWorkerProtocolTest, PreservesFiaDecodeWithTrailingArguments) {
+  for (const bool enabled : {false, true}) {
+    for (const int32_t trailing : {0, 1}) {
+      std::vector<std::string> arguments(
+          kEnableFiaDecodeArgumentIndex + 1 + trailing, "unused");
+      arguments[kEnableFiaDecodeArgumentIndex] = enabled ? "1" : "0";
+      std::vector<char*> argv = mutable_argv(&arguments);
+      const auto parsed =
+          parse_fia_decode(static_cast<int32_t>(argv.size()), argv.data());
+      ASSERT_TRUE(parsed.has_value());
+      EXPECT_EQ(parsed.value(), enabled);
+    }
+  }
+}
+
+TEST(SpawnWorkerProtocolTest, RejectsMalformedFiaDecode) {
+  std::vector<std::string> arguments(kEnableFiaDecodeArgumentIndex + 1,
+                                     "unused");
+  for (const char* invalid : {"", "true", "false", "2", "-1", " 1", "1x"}) {
+    arguments[kEnableFiaDecodeArgumentIndex] = invalid;
+    std::vector<char*> argv = mutable_argv(&arguments);
+    EXPECT_FALSE(
+        parse_fia_decode(static_cast<int32_t>(argv.size()), argv.data())
+            .has_value());
+  }
+  std::vector<char*> argv = mutable_argv(&arguments);
+  const int32_t argc = static_cast<int32_t>(argv.size());
+  EXPECT_FALSE(parse_fia_decode(argc, nullptr).has_value());
+  EXPECT_FALSE(
+      parse_fia_decode(kMinimumArgumentCount - 1, argv.data()).has_value());
+  argv[kEnableFiaDecodeArgumentIndex] = nullptr;
+  EXPECT_FALSE(parse_fia_decode(argc, argv.data()).has_value());
+}
+
+TEST(SpawnWorkerProtocolTest, DefaultsGraphVmmPoolForLegacyLaunchers) {
+  for (int32_t argc = kMinimumArgumentCount;
+       argc <= kEnableGraphVmmPoolArgumentIndex;
+       ++argc) {
+    std::vector<std::string> arguments(argc, "unused");
+    std::vector<char*> argv = mutable_argv(&arguments);
+    const auto parsed = parse_graph_vmm_pool(argc, argv.data());
+    ASSERT_TRUE(parsed.has_value());
+    EXPECT_TRUE(parsed.value());
+  }
+}
+
+TEST(SpawnWorkerProtocolTest, PreservesGraphVmmPoolWithTrailingArguments) {
+  for (const bool enabled : {false, true}) {
+    for (const int32_t trailing : {0, 1}) {
+      std::vector<std::string> arguments(
+          kEnableGraphVmmPoolArgumentIndex + 1 + trailing, "unused");
+      arguments[kEnableGraphVmmPoolArgumentIndex] = enabled ? "1" : "0";
+      std::vector<char*> argv = mutable_argv(&arguments);
+      const auto parsed =
+          parse_graph_vmm_pool(static_cast<int32_t>(argv.size()), argv.data());
+      ASSERT_TRUE(parsed.has_value());
+      EXPECT_EQ(parsed.value(), enabled);
+    }
+  }
+}
+
+TEST(SpawnWorkerProtocolTest, RejectsMalformedGraphVmmPool) {
+  std::vector<std::string> arguments(kEnableGraphVmmPoolArgumentIndex + 1,
+                                     "unused");
+  for (const char* invalid : {"", "true", "false", "2", "-1", " 1", "1x"}) {
+    arguments[kEnableGraphVmmPoolArgumentIndex] = invalid;
+    std::vector<char*> argv = mutable_argv(&arguments);
+    EXPECT_FALSE(
+        parse_graph_vmm_pool(static_cast<int32_t>(argv.size()), argv.data())
+            .has_value());
+  }
+  std::vector<char*> argv = mutable_argv(&arguments);
+  const int32_t argc = static_cast<int32_t>(argv.size());
+  EXPECT_FALSE(parse_graph_vmm_pool(argc, nullptr).has_value());
+  EXPECT_FALSE(
+      parse_graph_vmm_pool(kMinimumArgumentCount - 1, argv.data()).has_value());
+  argv[kEnableGraphVmmPoolArgumentIndex] = nullptr;
+  EXPECT_FALSE(parse_graph_vmm_pool(argc, argv.data()).has_value());
 }
 
 }  // namespace

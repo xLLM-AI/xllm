@@ -1,29 +1,32 @@
 <!-- Copyright 2026 The xLLM Authors. Licensed under Apache-2.0. -->
 
-# OPT-01 retained measurement summaries
+# OPT-01 current measurement summaries
 
-These are original summaries from the NPU experiment on baseline
-`8da1fc5a3937c4314206354bdc98ecd930921735`. The measured candidate's exact
-source fingerprints are in `measured_source_manifest.json`. The PR is rebased
-onto `2339aba64eaf98b07b77b143875cb72385eee76f`; fresh NPU tests of its migrated
-RMSNorm reference API remain pending. Do not label these records as current-head
-test results.
+These records belong to feature source `1a14ec81b61aa651606924391b0aef0a2f9f98ed`,
+based on upstream `0d5231679bd7549b1c6b0e2212773601829407c5`, on one physical
+Ascend 910B2. They replace the earlier A3 summaries. Original historical records
+remain in the experiment archive and the earlier draft PR history.
 
 | File | Evidence and interpretation |
 |---|---|
-| `performance_summary.json` | Uninstrumented same-device A/B/A; exact 2048/2048 token checks, C1/C32, TTFT, TPOT and output throughput. |
-| `accuracy_summary.json` | Full EvalScope GSM8K and MMBench runs; preserve original scores and counts, including differences. |
-| `extended_summary.json` | Direct Attention comparisons, per-wave decoder NPU-event times, exact allocator peaks and separate HBM samples. C32 prefill values are summed event times per 32-request wave. |
-| `profile_summary.json` | A/B profiler operation counts and task-time summaries for the same warmed image workload. Task sums are not end-to-end durations. |
-| `kernel_checks.json` | Eager/fake and input-mutating ACLGraph checks on the measured source checkout. |
-| `boundary_checks.json` | Actual NPU boundary and supported fallback executions on the measured source checkout. |
-| `measured_source_manifest.json` | Baseline, branch and SHA-256 hashes of the original 13 measured files. |
+| `performance_summary.json` | Uninstrumented A/B/A; actual 2048/2048 tokens, C1/C32, all waves, TTFT, TPOT and throughput. C32 image ranges overlap returning A. |
+| `accuracy_summary.json` | Six full EvalScope runs, exact correct counts and paired answer/score differences. Original scores are preserved. Identical inputs do not imply identical responses. |
+| `extended_summary.json` | Actual Attention checks and separate decoder-event/allocator-peak A/B/A. C32 prefill is the sum over a 32-request wave. Sampled HBM peaks are lower bounds. |
+| `profile_summary.json` | Same warmed photograph, 1714 input and one output token. Exported msprof task counts/durations are separate from 2k/2k timing. |
+| `kernel_checks.json` | Six eager, six fake/meta and eight mutated-input ACLGraph cases against real current unfused operators. |
+| `dispatch_checks.json` | Twelve real initialization/dispatch conditions. |
+| `boundary_checks.json` | Six real boundary and supported fallback executions. |
+| `linear_weight_checks.json` | Twenty real SDK API comparisons: both format settings, FP16/BF16 and five shapes. |
+| `precision_control_summary.json` | All 98 fixed-order A/B/A full responses match; 2448 requested plus 180 startup Attention comparisons have zero error. The original startup-count assertion and subsequent strict audit are retained. |
+| `precision_control_cases.json` | All 58 GSM answer differences and 40 deterministically balanced MMBench score differences, with source input hashes and seed. |
+| `measured_source_manifest.json` | Actual source hashes, environment, incremental-wheel/native-build provenance and separate clean-merge compatibility check. |
 
-Complete raw evaluation responses, profiler exports and tensor logs are retained
-in the experiment archive outside this repository. These small summaries are
-included for reviewer traceability; they are not substitutes for all raw traces.
-No raw benchmark images, model weights, cloud connection details or credentials
-are included.
+Complete response records, per-wave requests, original profiler CSVs and tensor
+logs are retained in the experiment archive. Compact accuracy records retain
+input-content hashes and full generated responses; raw image bytes are not
+duplicated here. Model weights and connection credentials are excluded.
 
-Three measured waves on one environment do not establish statistical precision
-non-inferiority, a portability guarantee, or stable decode-throughput gains.
+Fixed-order precision follow-up remains separate from the original full scores.
+Full-model TP2/4/8, arbitrary partial rotary, FP16 fusion, torch.compile and
+whole-model prefill graph capture are not claimed. Three waves do not establish
+statistical accuracy/throughput non-inferiority or cross-machine portability.

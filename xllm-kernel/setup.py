@@ -21,6 +21,34 @@ if (npu_spec := find_spec("torch_npu")) is not None:
     ascendc_vendor = Path("xllm_kernel/ascendc_opp/xllm_kernel")
 
     class NpuBuildExtension(BuildExtension):
+        def build_extensions(self) -> None:
+            from torch import _C
+
+            build = Path(self.build_temp).resolve() / "glog"
+            prefix = build / "install"
+            subprocess.run(
+                [
+                    "cmake",
+                    "-S",
+                    str(Path(__file__).resolve().parent / "cmake" / "glog"),
+                    "-B",
+                    str(build),
+                    f"-DCMAKE_INSTALL_PREFIX={prefix}",
+                    f"-DCMAKE_CXX_FLAGS=-D_GLIBCXX_USE_CXX11_ABI={int(_C._GLIBCXX_USE_CXX11_ABI)}",
+                ],
+                check=True,
+            )
+            jobs = os.environ.get("MAX_JOBS") or os.environ.get("OPS_CPU_NUMBER") or "8"
+            subprocess.run(["cmake", "--build", str(build), "--target", "install", "--parallel", jobs], check=True)
+            for extension in self.extensions:
+                extension.include_dirs.insert(0, str(prefix / "include"))
+                # Keep Torch headers from replacing glog's LOG/CHECK macros.
+                extension.define_macros.extend([("GLOG_STATIC_DEFINE", "1"), ("C10_USE_GLOG", "1")])
+                extension.extra_objects.append(str(prefix / "lib" / "libglog.a"))
+                # Keep the binding's logging state separate from an embedding host.
+                extension.extra_link_args.append("-Wl,--exclude-libs,libglog.a")
+            super().build_extensions()
+
         def run(self) -> None:
             super().run()
 
@@ -135,7 +163,7 @@ if (npu_spec := find_spec("torch_npu")) is not None:
                 str(atb_root / "include"),
             ],
             library_dirs=[str(npu_root / "lib"), str(ascend_root / "lib64"), str(atb_root / "lib")],
-            libraries=["torch_npu", "atb", "glog", "hccl", "hcomm", "opapi", "dl"],
+            libraries=["torch_npu", "atb", "hccl", "hcomm", "opapi", "dl"],
             extra_compile_args=["-O2", "-fvisibility=hidden", "-fvisibility-inlines-hidden"],
         )
     )

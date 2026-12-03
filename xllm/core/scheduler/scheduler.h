@@ -54,11 +54,26 @@ class CancelRequestQueue final {
 };
 
 struct SchedulerOptions {
+  PROPERTY(std::string, model_id);
+
+  PROPERTY(std::string, model_impl);
+
+  PROPERTY(bool, enable_graph) = false;
+
+  PROPERTY(bool, disable_graph_warmup) = false;
+
+  PROPERTY(bool, enable_fia_decode) = false;
+
   // the maximum number of tokens per batch
   PROPERTY(int32_t, max_tokens_per_batch) = 20000;
 
   // the maximum number of sequences per batch
   PROPERTY(int32_t, max_seqs_per_batch) = 256;
+
+  // Service admission limit used to bound decode graph warmup; 0 is unlimited.
+  PROPERTY(int32_t, max_concurrent_requests) = 200;
+
+  PROPERTY(int32_t, num_response_handling_threads) = 4;
 
   // the capacity of the request queue; requests arriving while it is full
   // are rejected at admission.
@@ -73,6 +88,8 @@ struct SchedulerOptions {
 
   // the number of speculative tokens per step
   PROPERTY(int32_t, num_speculative_tokens) = 0;
+
+  PROPERTY(std::string, speculative_algorithm) = "MTP";
 
   // Effective decode graph geometry for profile warmup. This is a resolved
   // scheduler value, not an Engine capability, because speculative target
@@ -119,6 +136,10 @@ struct SchedulerOptions {
 
   PROPERTY(bool, enable_mix_batch) = true;
 
+  PROPERTY(bool, enable_prefix_cache) = true;
+
+  PROPERTY(bool, enable_in_batch_prefix_cache) = false;
+
   PROPERTY(bool, enable_service_routing) = false;
 
   PROPERTY(bool, disable_log_stats) = false;
@@ -138,6 +159,11 @@ struct SchedulerOptions {
   PROPERTY(bool, enable_profile_token_budget) = false;
 
   PROPERTY(bool, enable_latency_aware_schedule) = false;
+
+  // Limit Host restore copies using the latency model when scheduling by
+  // latency.
+  PROPERTY(bool, enable_control_h2d_block_num) = false;
+
   // the max prompt length for profile
   PROPERTY(int32_t, profile_max_prompt_length) = 2048;
   // true if generate kv cache for profile

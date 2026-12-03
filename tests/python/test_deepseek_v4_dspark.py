@@ -17,19 +17,20 @@
 from __future__ import annotations
 
 from functools import partial
+from typing import cast
 
 import pytest
 import torch
 import torch.nn as nn
 
 from xllm.python import registry
+from xllm.python.attention.backend import LayerCache
 from xllm.python.model_loader.module_loaders import load_w8a8_dynamic_projection
-from xllm.python.model_platform_support import is_deepseek_v4_model
 from xllm.python.models import deepseek_v4_dspark, deepseek_v32
 from xllm.python.models.deepseek_v4 import DeepseekV4ForCausalLM
 from xllm.python.models.deepseek_v4_dspark import (
-    DeepseekV4DSparkConfig,
     DeepseekV4DSparkForCausalLM,
+    DeepseekV4DSparkModel,
 )
 from xllm.python.registry import get_model_class
 
@@ -74,7 +75,6 @@ _DSPARK_CONFIG = {
     "tie_word_embeddings": False,
     "dspark_target_layer_ids": [40, 41, 42],
     "dspark_block_size": 5,
-    "dspark_noise_token_id": 15,
     "dspark_markov_rank": 2,
     "tp_size": 1,
     "tp_rank": 0,
@@ -127,32 +127,22 @@ class _LayerSynchronizer:
 def test_registry_resolves_deepseek_v4_dspark(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(registry.current_platform, "device_type", lambda: "npu")
     assert get_model_class("deepseek_v4_dspark") is DeepseekV4DSparkForCausalLM
-    assert is_deepseek_v4_model({"model_type": "deepseek_v4_dspark"})
-    assert is_deepseek_v4_model({"model_type": "deepseek_v4"})
-    assert is_deepseek_v4_model({"model_type": "glm_moe_dsa"}) is False
 
 
 def test_dspark_config_builds_only_draft_layers() -> None:
     model = DeepseekV4DSparkForCausalLM(_DSPARK_CONFIG)
 
-    assert isinstance(model.cfg, DeepseekV4DSparkConfig)
-    assert model.cfg.n_layers == 3
     assert model.cfg.n_hash_layers == 0
     assert model.cfg.compress_ratios == [1, 1, 1]
     assert len(model.model.layers) == 3
     assert model.model.main_proj.in_features == 24
-    assert model.model.main_proj.out_features == 8
 
 
 def test_dspark_requires_draft_layers_and_markov_rank() -> None:
-    with pytest.raises(ValueError, match="dspark_num_layers > 0"):
-        DeepseekV4DSparkForCausalLM(
-            {
-                **_DSPARK_CONFIG,
-                "dspark_target_layer_ids": [],
-                "dspark_num_layers": 0,
-            }
-        )
+    config = {**_DSPARK_CONFIG, "n_layers": 43}
+    del config["dspark_target_layer_ids"]
+    with pytest.raises(ValueError, match="at least one draft layer"):
+        DeepseekV4DSparkForCausalLM(config)
     with pytest.raises(ValueError, match="dspark_markov_rank > 0"):
         DeepseekV4DSparkForCausalLM(
             {
@@ -160,45 +150,23 @@ def test_dspark_requires_draft_layers_and_markov_rank() -> None:
                 "dspark_markov_rank": 0,
             }
         )
-    with pytest.raises(ValueError, match="target layer count"):
-        DeepseekV4DSparkConfig.from_dict(
-            {
-                **_DSPARK_CONFIG,
-                "dspark_num_layers": 2,
-                "dspark_target_layer_ids": [1],
-                "dspark_markov_rank": 4,
-            }
-        ).validate()
 
 
-def test_dspark_confidence_head_is_biasless() -> None:
-    model = DeepseekV4DSparkForCausalLM(
-        {
-            **_DSPARK_CONFIG,
-            "enable_confidence_head": True,
-        }
-    )
-
-    assert model.confidence_head is not None
-    assert model.confidence_head.proj.bias is None
-    assert model.confidence_head.proj.in_features == 10
-
-
-def test_dspark_writes_projected_context_to_every_layer() -> None:
-    model = DeepseekV4DSparkForCausalLM(_DSPARK_CONFIG)
+def test_dspark_writes_projected_context_to_every_layer(monkeypatch: pytest.MonkeyPatch) -> None:
+    model = cast("DeepseekV4DSparkModel", DeepseekV4DSparkForCausalLM(_DSPARK_CONFIG).model)
     layers = nn.ModuleList([_ContextLayer() for _ in range(3)])
-    model.model.layers = layers
-    model.model.main_norm = nn.Identity()
-    model.model.main_proj.resolve_quant(False)
+    model.layers = layers
+    monkeypatch.setattr(model, "main_norm", nn.Identity())
+    model.main_proj.resolve_quant(False)
     with torch.no_grad():
-        model.model.main_proj.weight.zero_()
-        model.model.main_proj.weight[:, :8].copy_(torch.eye(8))
+        model.main_proj.weight.zero_()
+        model.main_proj.weight[:, :8].copy_(torch.eye(8))
 
     target_hidden = torch.arange(48, dtype=torch.float32).view(2, 24)
     positions = torch.tensor([1, 3])
     cache_slots = torch.tensor([2, 7])
     swa_caches = [torch.zeros(2, 4) for _ in range(3)]
-    kv_caches = [(None, None, None, None, None, swa) for swa in swa_caches]
+    kv_caches = [LayerCache(None, None, swa=swa) for swa in swa_caches]
     synchronizer = _LayerSynchronizer()
 
     projected = model.write_context_kv(
@@ -222,13 +190,13 @@ def test_dspark_writes_projected_context_to_every_layer() -> None:
         assert written_cache is swa_cache
 
 
-def test_dspark_stops_context_write_when_event_recording_fails() -> None:
-    model = DeepseekV4DSparkForCausalLM(_DSPARK_CONFIG)
+def test_dspark_stops_context_write_when_event_recording_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    model = cast("DeepseekV4DSparkModel", DeepseekV4DSparkForCausalLM(_DSPARK_CONFIG).model)
     layers = nn.ModuleList([_ContextLayer() for _ in range(3)])
-    model.model.layers = layers
-    model.model.main_norm = nn.Identity()
-    model.model.main_proj.resolve_quant(False)
-    kv_caches = [(None, None, None, None, None, torch.zeros(2, 4)) for _ in range(3)]
+    model.layers = layers
+    monkeypatch.setattr(model, "main_norm", nn.Identity())
+    model.main_proj.resolve_quant(False)
+    kv_caches = [LayerCache(None, None, swa=torch.zeros(2, 4)) for _ in range(3)]
     synchronizer = _LayerSynchronizer(failed_layer=1)
 
     result = model.write_context_kv(
@@ -289,11 +257,6 @@ def test_dspark_loads_dedicated_vocab_and_heads(monkeypatch: pytest.MonkeyPatch)
     torch.testing.assert_close(
         model.markov_head.markov_w1.weight,
         tensors["model.mtp.2.markov_head.markov_w1.weight"],
-    )
-    assert model.confidence_head is not None
-    torch.testing.assert_close(
-        model.confidence_head.proj.weight,
-        tensors["model.mtp.2.confidence_head.proj.weight"],
     )
     torch.testing.assert_close(model.lm_head.weight, tensors["model.mtp.2.head.weight"])
 

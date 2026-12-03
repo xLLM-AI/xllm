@@ -23,6 +23,9 @@ limitations under the License.
 #include "core/common/macros.h"
 #include "core/common/types.h"
 #include "core/framework/config/dit_config.h"
+#include "core/framework/config/execution_config.h"
+#include "core/framework/config/load_config.h"
+#include "core/framework/config/model_config.h"
 #include "core/framework/multimodal/mm_codec.h"
 #include "core/framework/request/dit_source_decoder.h"
 #include "core/util/tensor_codec.h"
@@ -524,6 +527,39 @@ DiTRequestParams::DiTRequestParams(const proto::VideoGenerationRequest& request,
   x_request_time = x_rtime;
   model = request.model();
   generation_params.audio_sampling_rate = 32000;
+  const auto& cache_config = DiTConfig::get_instance();
+  const auto& cache_overrides = request.parameters();
+  generation_params.enable_cache_dit = cache_overrides.has_enable_cache_dit()
+                                           ? cache_overrides.enable_cache_dit()
+                                           : cache_config.enable_cache_dit();
+  generation_params.cache_dit_params = cache_config.cache_dit_params();
+  generation_params.cache_dit_params.merge_from_proto(
+      cache_overrides.cache_dit_params());
+  const std::string cache_error =
+      generation_params.cache_dit_params.validation_error();
+  if (!cache_error.empty()) {
+    request_parse_status = Status(StatusCode::INVALID_ARGUMENT, cache_error);
+    return;
+  }
+  if (generation_params.enable_cache_dit &&
+      generation_params.cache_dit_params.fn_compute_blocks == 0) {
+    request_parse_status =
+        Status(StatusCode::INVALID_ARGUMENT,
+               "Cache-DiT 1.5.1 requires Fn_compute_blocks >= 1");
+    return;
+  }
+  if (generation_params.enable_cache_dit &&
+      (!ModelConfig::is_python_model_impl(
+           ModelConfig::get_instance().model_impl()) ||
+       ExecutionConfig::get_instance().enable_graph() ||
+       LoadConfig::get_instance().enable_rolling_load() ||
+       cache_config.dit_cache_policy() != "None")) {
+    request_parse_status =
+        Status(StatusCode::INVALID_ARGUMENT,
+               "Cache-DiT requires Python DiT, eager resident "
+               "execution and dit_cache_policy=None");
+    return;
+  }
   if (request.has_parameters() && request.parameters().has_sampling_rate()) {
     generation_params.audio_sampling_rate =
         request.parameters().sampling_rate();

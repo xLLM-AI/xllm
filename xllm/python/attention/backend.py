@@ -758,6 +758,14 @@ class ExecutionMetadataSource(Protocol):
     def is_target_verify(self) -> bool: ...
 
     @property
+    def decode_kv_per_request(self) -> bool: ...
+
+    @property
+    def decode_query_width(self) -> int | None:
+        """Positive uniform query width, or None when no uniform layout exists."""
+        ...
+
+    @property
     def num_speculative_tokens(self) -> int: ...
 
 

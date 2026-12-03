@@ -82,34 +82,7 @@ struct CausalVLMRegistration {
   int32_t priority = 0;
 };
 
-// Rewrites a target model's args into the registered MTP draft form. The
-// registry owns dispatch so engines never name a concrete MTP model.
-using MtpArgsAdapter =
-    std::function<void(ModelArgs& args, bool is_python_model)>;
-
 using GraphKVCapacityAdapter = std::function<int64_t(const ModelArgs&)>;
-
-enum class MtpModelFamily : int8_t {
-  NONE,
-  GLM5,
-  QWEN35,
-};
-
-enum class GraphContextPolicy : int8_t {
-  MAX_CONTEXT,
-  QWEN_FULL_ATTENTION,
-  KPOOL_FIXED,
-};
-
-struct MtpModelCapabilities {
-  bool native_draft_requires_accepted_span_replay = false;
-  bool allow_tail_fallback = false;
-  MtpModelFamily model_family = MtpModelFamily::NONE;
-  bool supports_causal_replay = false;
-  bool supports_expanded_replay = false;
-  bool supports_grouped_graph = false;
-  GraphContextPolicy graph_context_policy = GraphContextPolicy::MAX_CONTEXT;
-};
 
 // TODO: add default args loader.
 struct ModelMeta {
@@ -121,8 +94,6 @@ struct ModelMeta {
   ModelArgsLoader model_args_loader;
   TokenizerArgsLoader tokenizer_args_loader;
   bool supports_dcp = false;
-  MtpModelCapabilities mtp_capabilities;
-  MtpArgsAdapter mtp_args_adapter;
   GraphKVCapacityAdapter graph_kv_capacity_adapter;
 };
 
@@ -193,14 +164,6 @@ class ModelRegistry {
   static void register_dcp_capability(const std::string& name);
   static bool supports_dcp(const std::string& name);
 
-  static void register_mtp_args_adapter(const std::string& name,
-                                        MtpArgsAdapter adapter);
-
-  static void register_mtp_capabilities(const std::string& name,
-                                        MtpModelCapabilities capabilities);
-
-  static MtpModelCapabilities get_mtp_capabilities(const std::string& name);
-
   static void register_graph_kv_capacity(const std::string& name,
                                          GraphKVCapacityAdapter adapter);
 
@@ -208,18 +171,9 @@ class ModelRegistry {
                                        const ModelArgs& args,
                                        int64_t default_capacity);
 
-  static void configure_mtp_args(ModelArgs& args,
-                                 std::string_view algorithm,
-                                 bool is_draft_engine,
-                                 bool is_python_model);
-
-  static CausalLMFactory get_causallm_factory(const std::string& name);
-
   static CausalLMFactory get_causallm_factory(
       const std::string& name,
       const std::string& implementation);
-
-  static CausalVLMFactory get_causalvlm_factory(const std::string& name);
 
   static CausalVLMFactory get_causalvlm_factory(
       const std::string& name,

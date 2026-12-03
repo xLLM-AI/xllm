@@ -26,6 +26,7 @@ limitations under the License.
 #include <string>
 #include <vector>
 
+#include "chat.pb.h"
 #include "common.pb.h"
 #include "core/framework/constrained/json_object_grammar.h"
 #include "core/framework/multimodal/mm_data.h"

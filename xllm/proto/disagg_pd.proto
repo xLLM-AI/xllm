@@ -15,7 +15,6 @@ limitations under the License.
 
 syntax = "proto3";
 
-option go_package = "jd.com/jd-infer/xllm;xllm";
 package xllm.proto;
 option cc_generic_services = true;
 
@@ -23,6 +22,7 @@ import "common.proto";
 import "chat.proto";
 import "google/protobuf/struct.proto";
 import "tensor.proto";
+import public "kv_cache.proto";
 
 message ClusterInfos {
   repeated uint64 cluster_ids = 1;
@@ -132,17 +132,6 @@ message DisaggResponse {
   // Group-aware block allocation. group_id is defined by the cache layout and
   // is opaque to the PD protocol.
   repeated KVTransferGroup groups = 20;
-}
-
-// KV cache byte offsets in GlobalVirtualMemoryRegion's physical-page pool mapping.
-// Vectors contain one offset per transferred block within this layer.
-message VirtualKVCacheLayerGlobalOffsets {
-  // K cache offsets for each block in GlobalVirtualMemoryRegion
-  repeated uint64 k_offsets = 1;
-  // V cache offsets for each block in GlobalVirtualMemoryRegion
-  repeated uint64 v_offsets = 2;
-  // Empty for layers that do not own an INDEX cache.
-  repeated uint64 index_offsets = 3;
 }
 
 message KVTransferGroup {

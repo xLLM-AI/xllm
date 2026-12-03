@@ -13,7 +13,46 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-// Intentionally empty. BlockManager is now a pure interface; its former
-// default allocate_for_sequence (flat-KV growth) moved to BlockManagerImpl.
-// This file is no longer part of the build (removed from CMakeLists SRCS) and
-// can be deleted once tooling permits.
+#include "core/kv_cache/block/block_manager.h"
+
+#include "core/framework/request/sequence_kv_state.h"
+
+namespace xllm {
+
+std::optional<std::vector<Block>> BlockManager::allocate_for_sequence(
+    Sequence* seq,
+    KVCacheState& kv_state,
+    size_t num_tokens) {
+  auto reserved = reserve_for_sequence(seq, kv_state, num_tokens);
+  if (!reserved.has_value()) {
+    return std::nullopt;
+  }
+  commit_for_sequence(seq, kv_state, *reserved);
+  release_out_of_window(seq, kv_state);
+  return std::move(*reserved).take_blocks();
+}
+
+CacheBlockGrowthRequirements BlockManager::cache_growth_requirements(
+    const Sequence& /*sequence*/,
+    const KVCacheState& kv_state,
+    size_t num_tokens) const {
+  const HistoryGrowthPlan plan = plan_history_growth(kv_state, num_tokens);
+  return {.additional_blocks = plan.additional_blocks()};
+}
+
+CacheBlockCapacity BlockManager::capacity_snapshot() const {
+  return {.configured_blocks = num_total_blocks(),
+          .free_blocks = num_free_blocks(),
+          .used_blocks = num_used_blocks(),
+          .prefix_cached_blocks = num_blocks_in_prefix_cache(),
+          .admission_blocks = admission_capacity()};
+}
+
+HistoryGrowthPlan BlockManager::plan_history_growth(
+    const KVCacheState& kv_state,
+    size_t num_tokens) const {
+  return HistoryGrowthPlan(
+      block_size(), kv_state.num_blocks(partition_id()), num_tokens);
+}
+
+}  // namespace xllm

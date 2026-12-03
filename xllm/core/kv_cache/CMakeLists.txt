@@ -1,11 +1,59 @@
 include(cc_library)
 
+# Read-only planning and resource observations have no allocator dependency.
+cc_library(
+  NAME
+    cache_allocation_snapshots
+  HDRS
+    layout/cache_growth_requirements.h
+    layout/cache_capacity_snapshot.h
+  DEPS
+    :paged_cache_partition
+)
+
+cc_library(
+  NAME
+    cache_restore
+  HDRS
+    layout/cache_restore.h
+  DEPS
+    glog::glog
+)
+
+cc_library(
+  NAME
+    recurrent_state_growth_plan
+  HDRS
+    layout/recurrent_state_growth_plan.h
+  DEPS
+    glog::glog
+)
+
+cc_library(
+  NAME
+    sliding_window_retention
+  HDRS
+    layout/sliding_window_retention.h
+  DEPS
+    glog::glog
+)
+
+cc_library(
+  NAME
+    history_growth_plan
+  HDRS
+    layout/history_growth_plan.h
+  DEPS
+    glog::glog
+)
+
 # Semantic cache partitions have no Torch, Request or allocator dependency.
 cc_library(
   NAME
     paged_cache_partition
   HDRS
     layout/cache_partition.h
+    layout/sequence_cache_view.h
     layout/paged_cache_partition.h
   SRCS
     layout/paged_cache_partition.cpp
@@ -54,6 +102,7 @@ cc_library(
 )
 
 add_subdirectory(block)
+add_subdirectory(manager)
 add_subdirectory(events)
 add_subdirectory(prefix)
 add_subdirectory(transfer)
@@ -73,7 +122,8 @@ cc_library(
     kv_cache_memory_interfaces
   HDRS
     storage/vmm_kv_page_allocator.h
-    storage/kv_cache_page_backend.h
+    storage/kv_cache_page_budget.h
+    storage/kv_cache_page_mapper.h
     storage/kv_tensor_allocator.h
     layout/kv_cache_tensor_role.h
     layout/virtual_kv_offsets.h
@@ -84,7 +134,7 @@ cc_library(
     torch
 )
 
-# KV page queues and preallocation policy use an injected mapping backend.
+# KV page queues and preallocation policy use separate capacity and mapping ports.
 cc_library(
   NAME
     vmm_kv_page_allocator_impl

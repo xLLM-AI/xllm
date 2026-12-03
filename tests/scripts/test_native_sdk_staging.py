@@ -1,0 +1,140 @@
+# Copyright 2026 The xLLM Authors.
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Install the real SDK component without building device dependencies."""
+
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from scripts.build_support.utils import load_setup_module as _load_setup_module
+
+
+@unittest.skipUnless(shutil.which("cmake"), "CMake is required")
+class NativeSdkStagingTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.setup = _load_setup_module()
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name)
+        self.source = self.root / "source"
+        self.build = self.root / "build"
+        self.package = self.root / "wheel" / "xllm"
+        repo = Path(__file__).resolve().parents[2]
+        fixtures = {
+            "xllm/core/common/native_library.h": "#pragma once\n",
+            "xllm/ignored.cpp": "not a header\n",
+            "third_party/xxHash/xxhash.h": "#pragma once\n",
+            "third_party/torch_npu_ops/ops.h": "#pragma once\n",
+            "runtime.txt": "not part of the SDK\n",
+            "cmake/XLLMNativeConfig.cmake.in": (repo / "cmake/XLLMNativeConfig.cmake.in").read_text(),
+            "sdk_fixture.cpp": """#include <cstdint>
+
+#ifndef XLLM_SDK_LOGGING_HEADERS
+#error Logging compile requirements must reach the extension.
+#endif
+
+extern "C" int32_t sdk_fixture() {
+  return 1;
+}
+""",
+            "CMakeLists.txt": f"""cmake_minimum_required(VERSION 3.27)
+project(sdk_fixture LANGUAGES CXX)
+set(USE_CXX11_ABI 1)
+foreach(dependency torch glog::glog gflags::gflags Folly::folly Boost::boost
+    protobuf::libprotobuf absl::flat_hash_map absl::strings nlohmann_json::nlohmann_json)
+  add_library(${{dependency}} INTERFACE IMPORTED)
+endforeach()
+target_compile_definitions(glog::glog INTERFACE XLLM_SDK_LOGGING_HEADERS)
+target_link_options(glog::glog INTERFACE -Wl,--xllm-sdk-must-not-link-host-dependencies)
+include("{repo}/cmake/native_extension.cmake")
+add_library(sdk_fixture SHARED sdk_fixture.cpp)
+target_link_libraries(sdk_fixture PRIVATE XLLM::native_extension)
+install(FILES runtime.txt DESTINATION bin)
+""",
+        }
+        for name, contents in fixtures.items():
+            path = self.source / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(contents, encoding="utf-8")
+        for name in (
+            "core/common/native_library_build_info.h",
+            "core/common/xllm_build_info.h",
+            "proto/example.pb.h",
+        ):
+            path = self.build / "xllm" / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("#pragma once\n", encoding="utf-8")
+
+    def _configure(self, npu: bool = False) -> None:
+        subprocess.check_call(
+            [
+                "cmake",
+                "-S",
+                str(self.source),
+                "-B",
+                str(self.build),
+                "-DCMAKE_INSTALL_LIBDIR=lib",
+                f"-DUSE_NPU={'ON' if npu else 'OFF'}",
+            ]
+        )
+
+    def _stage(self) -> None:
+        self.setup._stage_native_sdk("cmake", str(self.build), str(self.package), os.environ.copy())
+
+    def test_installs_headers_and_relocatable_cmake_package_only(self) -> None:
+        for npu in (False, True):
+            with self.subTest(npu=npu):
+                self._configure(npu=npu)
+                self._stage()
+                expected = [
+                    "include/xllm/core/common/native_library.h",
+                    "include/xllm/core/common/native_library_build_info.h",
+                    "include/xllm/core/common/xllm_build_info.h",
+                    "include/xllm/proto/example.pb.h",
+                    "include/xllm/xxHash/xxhash.h",
+                    "lib/cmake/XLLMNative/XLLMNativeConfig.cmake",
+                    "lib/cmake/XLLMNative/XLLMNativeTargets.cmake",
+                ]
+                for name in expected:
+                    self.assertTrue((self.package / name).is_file(), name)
+                self.assertEqual((self.package / "include/xllm/torch_npu_ops/ops.h").is_file(), npu)
+                self.assertFalse((self.package / "include/xllm/ignored.cpp").exists())
+                self.assertFalse((self.package / "bin").exists())
+                for path in (self.package / "lib/cmake/XLLMNative").glob("*.cmake"):
+                    contents = path.read_text(encoding="utf-8")
+                    self.assertNotIn(str(self.source), contents)
+                    self.assertNotIn(str(self.build), contents)
+
+        (self.source / "xllm/core/common/native_library.h").unlink()
+        self._configure()
+        self._stage()
+        self.assertFalse((self.package / "include/xllm/core/common/native_library.h").exists())
+        self.assertFalse((self.package / "include/xllm/torch_npu_ops/ops.h").exists())
+
+    def test_missing_generated_header_fails_packaging(self) -> None:
+        self._configure()
+        (self.build / "xllm/core/common/native_library_build_info.h").unlink()
+        with self.assertRaises(subprocess.CalledProcessError):
+            self._stage()
+
+    def test_propagates_compile_requirements_without_linking_host_dependencies(self) -> None:
+        self._configure()
+        subprocess.check_call(["cmake", "--build", str(self.build)])
+
+
+if __name__ == "__main__":
+    unittest.main()

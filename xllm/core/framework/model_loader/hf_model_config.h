@@ -19,6 +19,7 @@ limitations under the License.
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <string_view>
 
 namespace xllm {
 
@@ -41,10 +42,6 @@ std::string get_model_type(const std::filesystem::path& model_path,
 // every other checkpoint is mapped through ModelRegistry from its model type.
 std::string get_model_backend(const std::filesystem::path& model_path);
 
-// Whether MLA attention is enabled for the checkpoint. DiT backends never use
-// MLA. When `backend` is empty it is resolved through get_model_backend.
-bool should_enable_mla(
-    const std::filesystem::path& model_path,
-    const std::optional<std::string>& backend = std::nullopt);
+bool should_enable_mla(std::string_view model_type, std::string_view backend);
 
 }  // namespace xllm

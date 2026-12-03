@@ -20,14 +20,9 @@ from dataclasses import dataclass
 from typing import ClassVar
 
 import torch
-import torch.nn as nn
 
-from xllm.python.model_executor.forward_context import LayerSynchronizer
-from xllm.python.model_loader import (
-    ParallelLoadContext,
-    load_draft_lm_head_if_present,
-    load_missing_draft_vocab_from_quarot_target,
-)
+from xllm.python.layers import ColumnParallelLinear
+from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader, StateDictLike
 from xllm.python.models.dspark import DSparkForCausalLMBase
 from xllm.python.models.qwen3_dflash import (
     DFlashQwen3Config,
@@ -40,8 +35,6 @@ class Qwen3DSparkConfig(DFlashQwen3Config):
     supports_reduced_draft_vocab: ClassVar[bool] = True
 
     markov_rank: int = 0
-    enable_confidence_head: bool = False
-    confidence_head_with_markov: bool = False
 
     @classmethod
     def from_dict(cls, d: dict) -> Qwen3DSparkConfig:
@@ -49,8 +42,6 @@ class Qwen3DSparkConfig(DFlashQwen3Config):
         return cls(
             **base.__dict__,
             markov_rank=int(d.get("markov_rank", 0)),
-            enable_confidence_head=bool(d.get("enable_confidence_head", False)),
-            confidence_head_with_markov=bool(d.get("confidence_head_with_markov", False)),
         )
 
     def validate(self) -> None:
@@ -76,9 +67,6 @@ class Qwen3DSparkForCausalLM(DSparkForCausalLMBase):
             vocab_size=cfg.vocab_size,
             draft_vocab_size=cfg.draft_vocab_size,
             markov_rank=cfg.markov_rank,
-            hidden_size=cfg.hidden_size,
-            enable_confidence_head=cfg.enable_confidence_head,
-            confidence_head_with_markov=cfg.confidence_head_with_markov,
             dtype=dtype,
             device=device,
         )
@@ -86,41 +74,21 @@ class Qwen3DSparkForCausalLM(DSparkForCausalLMBase):
         self.dtype = dtype
         self.device = device
         self.model = Qwen3DSparkModel(cfg, dtype, device, causal=causal)  # pyright: ignore[reportIncompatibleVariableOverride]
-        self.lm_head: nn.Module | None = None  # pyright: ignore[reportIncompatibleVariableOverride]
+        self.lm_head = None
 
-    def load_weights(self, state_dicts: list, tp_rank: int, tp_size: int) -> None:
-        all_weights = self.model.load_weights(state_dicts, tp_rank, tp_size)
-        load_draft_lm_head_if_present(
-            self,
-            all_weights,
-            context=ParallelLoadContext(tp_rank, tp_size),
-        )
-        all_weights.load_tensor(self.markov_head.markov_w1.weight, "markov_head.markov_w1.weight")
-        all_weights.load_tensor(self.markov_head.markov_w2.weight, "markov_head.markov_w2.weight")
-        if self.confidence_head is not None:
-            all_weights.load_tensor(self.confidence_head.proj.weight, "confidence_head.proj.weight")
-            all_weights.load_tensor(self.confidence_head.proj.bias, "confidence_head.proj.bias")
-
-    def adapt_weights_for_reference_model(
-        self,
-        reference_model_path: str,
-    ) -> None:
-        rotation = self.model.adapt_weights_for_reference_model(reference_model_path)
-        if rotation is not None:
-            load_missing_draft_vocab_from_quarot_target(self, reference_model_path, rotation)
-
-    def write_context_kv(
-        self,
-        target_hidden: torch.Tensor,
-        positions: torch.Tensor,
-        cache_slots: torch.Tensor,
-        kv_caches: list[tuple[torch.Tensor | None, ...]],
-        layer_synchronizer: LayerSynchronizer | None,
-    ) -> torch.Tensor | None:
-        return self.model.write_context_kv(
-            target_hidden,
-            positions,
-            cache_slots,
-            kv_caches,
-            layer_synchronizer,
-        )
+    def load_weights(self, state_dicts: list[StateDictLike], tp_rank: int, tp_size: int) -> None:
+        weights = ScopedWeightLoader(state_dicts, src_prefixes=("", "model."))
+        self.model.load_weights(weights, ParallelLoadContext(tp_rank, tp_size))
+        if weights.has("lm_head.weight"):
+            head = ColumnParallelLinear(
+                self.cfg.hidden_size,
+                self.cfg.draft_vocab_size // tp_size,
+                tp_size,
+                gather_output=True,
+                dtype=self.dtype,
+                device=self.device,
+            )
+            weights.load_tensor(head.weight, "lm_head.weight", dim=0, rank=tp_rank, world_size=tp_size)
+            self.lm_head = head
+        weights.load_tensor(self.markov_head.markov_w1.weight, "markov_head.markov_w1.weight")
+        weights.load_tensor(self.markov_head.markov_w2.weight, "markov_head.markov_w2.weight")

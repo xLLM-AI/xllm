@@ -16,11 +16,14 @@ limitations under the License.
 #pragma once
 
 #include "core/kv_cache/block/block_manager_impl.h"
+#include "core/kv_cache/layout/sliding_window_retention.h"
 
 namespace xllm {
 
 // Sliding-window leaf of CompositeBlockManager. Reuses BlockManagerImpl's
-// physical pool and flat-append growth. SWA-specific behavior:
+// physical pool and flat-append growth. Rolling retention boundaries come from
+// SlidingWindowRetention; this leaf applies them to sequence-owned resources.
+// SWA-specific behavior:
 //   - release_out_of_window() drops leading slid-out blocks; released
 //     positions stay as invalid placeholders so DSA modulo indexing
 //     (`(pos/block_size) % semantic_cols`) remains stable.
@@ -28,13 +31,21 @@ namespace xllm {
 //     tail-continuity check lives on the composite. TEXT hasher only.
 class SlidingWindowBlockManager : public BlockManagerImpl {
  public:
-  explicit SlidingWindowBlockManager(const Options& options);
+  explicit SlidingWindowBlockManager(Options options);
   ~SlidingWindowBlockManager() override = default;
 
-  std::optional<std::vector<Block>> allocate_for_sequence(
+  CacheBlockGrowthRequirements cache_growth_requirements(
+      const Sequence& sequence,
+      const KVCacheState& kv_state,
+      size_t num_tokens) const override;
+
+  std::optional<CacheGrowthReservation> reserve_for_sequence(
       Sequence* seq,
-      KVCacheState& kv_state,
+      const KVCacheState& kv_state,
       size_t num_tokens) override;
+  void commit_for_sequence(Sequence* seq,
+                           KVCacheState& kv_state,
+                           const CacheGrowthReservation& reserved) override;
   bool allocate_for_prefetch(Sequence* seq, size_t num_tokens) override;
   void trim_prefetch_blocks(Sequence& seq, size_t max_hit_tokens) override;
 
@@ -55,13 +66,12 @@ class SlidingWindowBlockManager : public BlockManagerImpl {
   uint32_t swa_blocks_per_seq() const { return options_.swa_blocks_per_seq(); }
 
  private:
-  size_t num_out_of_window_blocks(const KVCacheState& kv_state,
-                                  size_t cached_tokens) const;
-  size_t num_reclaimable_out_of_window_blocks(const KVCacheState& kv_state,
-                                              size_t cached_tokens) const;
-  void release_out_of_window(Sequence* seq,
-                             KVCacheState& kv_state,
-                             size_t cached_tokens);
+  size_t growth_begin_block(const Sequence& sequence,
+                            const KVCacheState& kv_state,
+                            size_t num_tokens) const;
+  void release_out_of_window(KVCacheState& kv_state, size_t cached_tokens);
+
+  SlidingWindowRetention retention_;
 };
 
 }  // namespace xllm

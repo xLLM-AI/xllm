@@ -32,17 +32,15 @@ limitations under the License.
 #include "core/distributed_runtime/distributed_vmm_coordinator.h"
 #include "core/distributed_runtime/kv_transfer_coordinator.h"
 #include "core/framework/config/disagg_pd_config.h"
-#include "core/framework/config/kv_cache_config.h"
-#include "core/framework/config/scheduler_config.h"
 #include "core/framework/config/service_config.h"
 #include "core/framework/config/speculative_config.h"
+#include "core/kv_cache/manager/kv_cache_manager.h"
 #include "core/kv_cache/transfer/pd_topology_guard.h"
 #include "core/util/scope_guard.h"
 #include "core/util/tensor_codec.h"
 #include "disagg_pd.pb.h"
 #include "distributed_runtime/engine.h"
 #include "distributed_runtime/xservice_client.h"
-#include "framework/block/block_manager_pool.h"
 #include "framework/request/request.h"
 #include "framework/request/request_state.h"
 #include "framework/request/sequence.h"
@@ -152,17 +150,6 @@ bool is_permanent_rejection(int32_t status_code) {
          status_code == kDecodeAddNewPromptTooLongStatusCode;
 }
 
-bool exceeds_decode_capacity(size_t num_prompt_tokens,
-                             size_t block_size,
-                             size_t num_blocks) {
-  if (block_size == 0) {
-    return true;
-  }
-  const size_t needed_blocks = util::ceil_div(num_prompt_tokens, block_size);
-  const size_t usable_blocks = num_blocks == 0 ? 0 : num_blocks - 1;
-  return needed_blocks > usable_blocks;
-}
-
 bool has_rank_preserving_kv_groups(const proto::DisaggResponse& response) {
   return std::all_of(
       response.groups().begin(),
@@ -261,7 +248,7 @@ void PDScheduler::register_instance_info(const std::string& server_name) {
 
   // Get total physical pages per worker (for etcd registration)
 #if defined(USE_NPU)
-  if (::xllm::KVCacheConfig::get_instance().enable_vmm_kvcache()) {
+  if (kv_cache_manager_->uses_virtual_memory()) {
     auto& memory_coordinator = DistributedVmmCoordinator::get_instance();
     if (memory_coordinator.is_initialized()) {
       instance_info_.total_phy_pages =
@@ -803,7 +790,7 @@ void PDScheduler::prefill_send_first_generation() {
       }
       if (options_.num_speculative_tokens() > 0 &&
           SpeculativeConfig::requires_bootstrap_hidden(
-              SpeculativeConfig::get_instance().speculative_algorithm())) {
+              options_.speculative_algorithm())) {
         torch::Tensor embedding =
             request->sequences()[0]->get_mtp_bootstrap_embedding();
         if (!embedding.defined()) {
@@ -962,7 +949,7 @@ void PDScheduler::complete_request_block_release(RequestBlockRelease& release) {
       if (sequence == nullptr) {
         continue;
       }
-      engine_->block_manager_pool()->deallocate_without_cache(sequence.get());
+      kv_cache_manager_->deallocate_without_cache(sequence.get());
     }
   }
   release.completion.set_value();
@@ -1080,7 +1067,7 @@ bool PDScheduler::decode_recv_first_generation(
   const bool requires_bootstrap_hidden =
       options_.num_speculative_tokens() > 0 &&
       SpeculativeConfig::requires_bootstrap_hidden(
-          SpeculativeConfig::get_instance().speculative_algorithm());
+          options_.speculative_algorithm());
   if (requires_bootstrap_hidden) {
     const int32_t slot_id = sequence->get_embedding_block_id();
     if (slot_id < 0) {
@@ -1254,30 +1241,12 @@ bool PDScheduler::try_allocate(Sequence* sequence) {
   // When the KV Cache usage reaches the threshold, prefill requests will no
   // longer be scheduled to avoid frequent preemption.
   return kv_cache_manager_->kv_cache_utilization() <
-             ::xllm::SchedulerConfig::get_instance()
-                 .prefill_scheduling_memory_usage_threshold() &&
+             options_.prefill_scheduling_memory_usage_threshold() &&
          kv_cache_manager_->try_allocate(sequence);
 }
 
 bool PDScheduler::exceeds_decode_capacity(Sequence* sequence) const {
-  CHECK(sequence != nullptr);
-  const BlockManagerPool* block_manager = engine_->block_manager_pool();
-  CHECK(block_manager != nullptr);
-  const BlockManagerPool::Options& block_options = block_manager->options();
-  if (block_options.enable_vmm_kvcache() ||
-      !block_options.manager_types().empty() ||
-      (block_options.enable_host_offload() &&
-       options_.instance_role() != InstanceRole::DECODE)) {
-    return false;
-  }
-  if (block_options.enable_shared_kv_cache()) {
-    return block_manager->exceeds_total_capacity(sequence,
-                                                 sequence->num_prompt_tokens());
-  }
-  return ::xllm::exceeds_decode_capacity(
-      sequence->num_prompt_tokens(),
-      static_cast<size_t>(block_manager->block_size()),
-      static_cast<size_t>(block_manager->num_blocks()));
+  return kv_cache_manager_->exceeds_decode_capacity(sequence);
 }
 
 void PDScheduler::do_permanent_rejection(

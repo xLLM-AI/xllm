@@ -39,11 +39,14 @@ if(@USE_NPU@)
     HINTS ENV ATB_HOME_PATH PATH_SUFFIXES include REQUIRED)
   find_path(XLLMNative_TORCH_NPU_INCLUDE_DIR torch_npu/torch_npu.h
     HINTS ENV PYTORCH_NPU_INSTALL_PATH PATH_SUFFIXES include REQUIRED)
+  find_path(XLLMNative_TORCH_DISTRIBUTED_INCLUDE_DIR c10d/ProcessGroup.hpp
+    HINTS ${TORCH_INCLUDE_DIRS} PATH_SUFFIXES torch/csrc/distributed REQUIRED)
   set_property(TARGET XLLM::native_extension APPEND PROPERTY
     INTERFACE_INCLUDE_DIRECTORIES
       "${XLLMNative_CANN_INCLUDE_DIR}"
       "${XLLMNative_ATB_INCLUDE_DIR}"
-      "${XLLMNative_TORCH_NPU_INCLUDE_DIR}")
+      "${XLLMNative_TORCH_NPU_INCLUDE_DIR}"
+      "${XLLMNative_TORCH_DISTRIBUTED_INCLUDE_DIR}")
 endif()
 if(@USE_MLU@)
   find_path(XLLMNative_NEUWARE_INCLUDE_DIR cn_api.h

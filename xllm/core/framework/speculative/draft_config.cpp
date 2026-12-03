@@ -18,24 +18,172 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include <algorithm>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "core/framework/config/model_config.h"
+#include "core/framework/config/speculative_config.h"
+#include "core/framework/model/model_args.h"
+#include "core/framework/model/model_type.h"
+#if defined(USE_CUDA)
+#include "core/kv_cache/layout/flashinfer_cache_layout.h"
+#endif
 #include "core/util/json_reader.h"
 
 namespace xllm {
+namespace {
 
-std::vector<int32_t> boundary_to_post_layer_ids(
-    std::vector<int32_t> boundary_ids) {
-  for (int32_t& boundary_id : boundary_ids) {
-    CHECK_GE(boundary_id, 1)
-        << "Embedding capture (eagle_aux_hidden_state_layer_ids boundary "
-           "index 0) is not supported; use a decoder-layer boundary index "
-           "in [1, num_layers]";
-    --boundary_id;
+void adapt_mtp_args(ModelArgs& args, [[maybe_unused]] bool is_python_model) {
+  const int64_t num_layers = args.n_layers();
+  const std::string& model_type = args.model_type();
+#if defined(USE_NPU) || defined(USE_MLU)
+  if (is_glm5_next_family(model_type)) {
+#if defined(USE_MLU)
+    if (!is_python_model) {
+      args.index_share_for_mtp_iteration(/*value=*/false);
+    }
+#endif
+    if (model_type != "glm5_next_mtp") {
+      CHECK_EQ(args.num_nextn_predict_layers(), 1)
+          << "GLM MTP requires exactly one appended prediction layer.";
+      CHECK_GT(args.n_layers(), 0);
+      args.mtp_start_layer_idx(args.n_layers());
+      args.model_type(/*value=*/"glm5_next_mtp");
+      args.n_layers(/*value=*/1);
+      args.first_k_dense_replace(/*value=*/0);
+      args.layer_types(/*value=*/{"deepseek_sparse_attention"});
+      args.full_attn_layers(/*value=*/{0});
+      args.mlp_layer_types(/*value=*/{"sparse"});
+      args.indexer_types(/*value=*/{"full"});
+      if (args.index_share_for_mtp_iteration()) {
+        args.index_topk_freq(std::max(args.index_topk_freq(), /*b=*/2));
+        args.index_skip_topk_offset(/*value=*/0);
+        args.index_topk_pattern(/*value=*/"S");
+      }
+    }
   }
-  return boundary_ids;
+
+#if defined(USE_MLU)
+  const bool normalize_qwen_draft =
+      !is_python_model && (is_qwen3_5_target_model_type(model_type) ||
+                           is_qwen3_5_mtp_model_type(model_type));
+#else
+  const bool normalize_qwen_draft = is_qwen3_5_target_model_type(model_type) &&
+                                    args.num_nextn_predict_layers() > 0;
+#endif
+  if (normalize_qwen_draft) {
+    int32_t mtp_layers = args.num_nextn_predict_layers();
+#if defined(USE_MLU)
+    mtp_layers = std::max(mtp_layers, /*b=*/1);
+    args.num_nextn_predict_layers(mtp_layers);
+#endif
+    args.n_layers(mtp_layers);
+    args.layer_types(std::vector<std::string>(mtp_layers,
+                                              /*value=*/"full_attention"));
+    args.full_attention_interval(/*value=*/1);
+#if defined(USE_NPU)
+    const bool is_moe =
+        model_type == "qwen3_5_moe" || model_type == "qwen3_5_moe_text";
+    args.model_type(is_moe ? "qwen3_5_moe_mtp" : "qwen3_5_mtp");
+#endif
+  }
+#endif
+#if !defined(USE_NPU)
+  constexpr std::pair<std::string_view, const char*> kDraftTypes[] = {
+      {"deepseek_v3", "deepseek_v3_mtp"},
+      {"deepseek_v32", "deepseek_v32_mtp"},
+      {"deepseek_v4", "deepseek_v4_mtp"},
+      {"glm_moe_dsa", "glm_moe_dsa_mtp"},
+      {"joyai_llm_flash", "joyai_llm_flash_mtp"},
+      {"mimo", "mimo_mtp"},
+      {"qwen3_5", "qwen3_5_mtp"},
+      {"qwen3_5_moe", "qwen3_5_moe_mtp"},
+      {"qwen3_5_text", "qwen3_5_mtp"},
+      {"qwen3_5_moe_text", "qwen3_5_moe_mtp"},
+  };
+  if (args.num_nextn_predict_layers() != 0) {
+    for (const auto& [target_type, draft_type] : kDraftTypes) {
+      if (model_type == target_type) {
+        args.model_type(draft_type);
+        break;
+      }
+    }
+  }
+#endif
+  const int32_t num_draft_layers = args.num_nextn_predict_layers();
+  if (num_draft_layers <= 0) {
+    return;
+  }
+  if (args.n_layers() != num_draft_layers) {
+    args.mtp_start_layer_idx(args.n_layers()).n_layers(num_draft_layers);
+  }
+  const auto& index_topk_pattern = args.index_topk_pattern();
+  if (num_draft_layers < num_layers &&
+      index_topk_pattern.size() == static_cast<size_t>(num_layers)) {
+    args.index_topk_pattern(
+        index_topk_pattern.substr(/*pos=*/0, num_draft_layers));
+  }
+  args.first_k_dense_replace(
+      std::min(args.first_k_dense_replace(), num_draft_layers));
+}
+
+void adapt_dspark_args(ModelArgs& args,
+                       [[maybe_unused]] const JsonReader& config) {
+  args.layers_to_capture({});
+  if (is_deepseek_v4_family(args.model_type())) {
+    args.model_type(/*value=*/"deepseek_v4_dspark");
+#if defined(USE_NPU)
+    const auto draft_layers = config.value_or<std::vector<int32_t>>(
+        /*key=*/"dspark_target_layer_ids", std::vector<int32_t>{});
+    CHECK(!draft_layers.empty())
+        << "DeepSeek-V4 DSpark requires at least one draft layer.";
+    args.n_layers(static_cast<int64_t>(draft_layers.size()));
+    args.n_hash_layers(/*value=*/0);
+    args.compress_ratios(std::vector<int32_t>(args.n_layers(), /*value=*/1));
+#endif
+  } else if (args.model_type() != "glm5_dspark") {
+    args.model_type(/*value=*/"DSparkDraftModel");
+  }
+}
+
+}  // namespace
+
+ModelArgsAdapter build_draft_model_args_adapter(std::string_view algorithm,
+                                                std::string_view model_impl) {
+  if (algorithm.empty()) {
+    return {};
+  }
+
+  const char* dflash_model_type = nullptr;
+  if (SpeculativeConfig::is_dflash2_algorithm(algorithm)) {
+    dflash_model_type = "DFlash2DraftModel";
+  } else if (SpeculativeConfig::is_dflash_algorithm(algorithm)) {
+    dflash_model_type = "DFlashDraftModel";
+  }
+
+  return [is_mtp = SpeculativeConfig::is_mtp_algorithm(algorithm),
+          is_dspark = SpeculativeConfig::is_dspark_algorithm(algorithm),
+          is_python_model = ModelConfig::is_python_model_impl(model_impl),
+          dflash_model_type](ModelArgs& args, const JsonReader& config) {
+    const auto* draft_vocab = config.resolve(/*key=*/"draft_vocab_size");
+    args.draft_vocab_size(draft_vocab ? draft_vocab->get<int64_t>()
+                                      : args.vocab_size());
+#if defined(USE_CUDA)
+    if (is_python_model) {
+      configure_flashinfer_kv_cache_layout(args);
+    }
+#endif
+    if (is_mtp) {
+      adapt_mtp_args(args, is_python_model);
+    } else if (is_dspark) {
+      adapt_dspark_args(args, config);
+    } else if (dflash_model_type) {
+      args.layers_to_capture({});
+      args.model_type(dflash_model_type);
+    }
+  };
 }
 
 std::vector<int32_t> read_capture_layer_ids(
@@ -66,7 +214,13 @@ std::vector<int32_t> read_capture_layer_ids(
       std::vector<std::string>{"aux_hidden_state_layer_ids",
                                "eagle_aux_hidden_state_layer_ids"},
       std::vector<int32_t>{});
-  capture_layer_ids = boundary_to_post_layer_ids(std::move(capture_layer_ids));
+  for (int32_t& boundary_id : capture_layer_ids) {
+    CHECK_GE(boundary_id, 1)
+        << "Embedding capture (eagle_aux_hidden_state_layer_ids boundary "
+           "index 0) is not supported; use a decoder-layer boundary index "
+           "in [1, num_layers]";
+    --boundary_id;
+  }
   CHECK(!required || !capture_layer_ids.empty())
       << "Block-diffusion draft config requires dspark_target_layer_ids, "
          "target_layer_ids, dflash_config.target_layer_ids, or "

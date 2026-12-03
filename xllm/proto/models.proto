@@ -15,7 +15,6 @@ limitations under the License.
 
 syntax = "proto3";
 
-option go_package = "jd.com/jd-infer/xllm;xllm";
 package xllm.proto;
 
 message ModelCard {

@@ -122,6 +122,9 @@ class PrefixCache {
 
   std::vector<PrefixCacheEntry> entries() const;
   bool evict_block(const XXH3Key& hash);
+  // Remove the cache alias of a recyclable sequence block. Any additional
+  // owner (another sequence or an in-flight read) prevents reuse.
+  bool evict_for_reuse(const Block& block);
   void set_dependency(const XXH3Key& hash, const XXH3Key& dependency);
 
   virtual size_t num_blocks() const {

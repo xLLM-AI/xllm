@@ -31,6 +31,9 @@ Repository = "https://github.com/xLLM-AI/xllm"
 [project.scripts]
 xllm = "xllm.launch_server:main"
 
+[tool.setuptools]
+license-files = ["LICENSE", "xllm-kernel/cmake/glog/COPYING"]
+
 [tool.setuptools.dynamic]
 readme = { file = ["README.md"], content-type = "text/markdown" }
 version = { file = ["version.txt"] }

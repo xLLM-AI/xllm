@@ -64,9 +64,10 @@ class AllocationRejectionLogSink final : public google::LogSink {
   size_t warning_count_ = 0;
 };
 
-class FakeKVCachePageBackend final : public KVCachePageBackend {
+class FakeKVCachePageResources final : public KVCachePageBudget,
+                                       public KVCachePageMapper {
  public:
-  FakeKVCachePageBackend(size_t total_pages, int32_t dp_size)
+  FakeKVCachePageResources(size_t total_pages, int32_t dp_size)
       : total_pages_(total_pages), free_pages_(dp_size, total_pages) {}
 
   bool try_reserve_pages(const std::string& /*model_id*/,
@@ -207,7 +208,7 @@ class FakeKVCachePageBackend final : public KVCachePageBackend {
 
 // Emulate the residency coordinator's completed lifecycle budget transaction.
 void complete_suspend(VmmKVPageAllocatorImpl& allocator,
-                      FakeKVCachePageBackend& backend,
+                      FakeKVCachePageResources& backend,
                       const std::string& model_id,
                       const KVCacheMappingPlan& plan) {
   allocator.unmap_pages(model_id, plan);
@@ -245,9 +246,74 @@ bool wait_until_unavailable(const VmmKVPageAllocatorImpl& allocator,
 }
 
 TEST(VmmKVPageAllocatorImplTest,
+     IndependentBudgetAndMapperRollbackWithoutConsumingVirtualIds) {
+  FakeKVCachePageResources budget(/*total_pages=*/8, /*dp_size=*/2);
+  FakeKVCachePageResources mapper(/*total_pages=*/8, /*dp_size=*/2);
+  VmmKVPageAllocatorImpl allocator(budget, mapper);
+  allocator.init(/*total_pages=*/8,
+                 /*page_size=*/64,
+                 /*dp_size=*/2,
+                 /*enable_prealloc=*/false,
+                 /*max_reserved_pages=*/0);
+  ASSERT_TRUE(allocator.register_model("model", /*num_layers=*/2));
+  mapper.fail_map_call(/*call=*/1);
+  EXPECT_EQ(allocator.alloc_kv_cache_page("model", /*dp_rank=*/1), nullptr);
+  EXPECT_EQ(budget.available_pages("model", /*dp_rank=*/1), 8u);
+  EXPECT_EQ(allocator.get_num_inuse_virt_pages("model", /*dp_rank=*/1), 0u);
+  auto page = allocator.alloc_kv_cache_page("model", /*dp_rank=*/1);
+  ASSERT_NE(page, nullptr);
+  EXPECT_EQ(page->page_id(), 0);
+  EXPECT_EQ(budget.available_pages("model", /*dp_rank=*/1), 4u);
+  EXPECT_EQ(budget.available_pages("model", /*dp_rank=*/0), 8u);
+  EXPECT_EQ(mapper.available_pages("model", /*dp_rank=*/1), 8u);
+  EXPECT_TRUE(budget.mapped_offsets().empty());
+  EXPECT_EQ(mapper.map_dp_ranks(), (std::vector<int32_t>{1, 1}));
+  EXPECT_EQ(mapper.mapped_offsets(), (std::vector<int64_t>{0, 0}));
+  allocator.free_kv_cache_pages("model", /*dp_rank=*/1, {page->page_id()});
+  EXPECT_EQ(mapper.unmap_dp_ranks(), (std::vector<int32_t>{1}));
+  EXPECT_EQ(budget.available_pages("model", /*dp_rank=*/1), 8u);
+  ASSERT_TRUE(
+      budget.try_reserve_pages("weights", /*dp_rank=*/1, /*physical_pages=*/8));
+  EXPECT_EQ(allocator.get_num_available_virt_pages("model", /*dp_rank=*/1), 0u);
+  EXPECT_EQ(allocator.alloc_kv_cache_page("model", /*dp_rank=*/1), nullptr);
+  EXPECT_EQ(mapper.map_dp_ranks().size(), 2u);
+  budget.release_pages("weights", /*dp_rank=*/1, /*physical_pages=*/8);
+}
+
+TEST(VmmKVPageAllocatorImplTest,
+     IndependentMappingPlanRollsBackWithoutChangingTheCallersBudget) {
+  FakeKVCachePageResources budget(/*total_pages=*/16, /*dp_size=*/2);
+  FakeKVCachePageResources mapper(/*total_pages=*/16, /*dp_size=*/2);
+  VmmKVPageAllocatorImpl allocator(budget, mapper);
+  allocator.init(/*total_pages=*/16,
+                 /*page_size=*/64,
+                 /*dp_size=*/2,
+                 /*enable_prealloc=*/false);
+  ASSERT_TRUE(allocator.register_model("model", /*num_layers=*/2));
+  ASSERT_TRUE(
+      budget.try_reserve_pages("model", /*dp_rank=*/0, /*physical_pages=*/8));
+  ASSERT_TRUE(
+      budget.try_reserve_pages("model", /*dp_rank=*/1, /*physical_pages=*/4));
+  const KVCacheMappingPlan plan{4, {{0, 1}, {2}}};
+  mapper.fail_map_call(/*call=*/2);
+  EXPECT_FALSE(allocator.map_pages("model", plan));
+  EXPECT_EQ(mapper.unmap_dp_ranks(), (std::vector<int32_t>{0}));
+  EXPECT_EQ(mapper.unmapped_offsets(), (std::vector<int64_t>{0, 64}));
+  EXPECT_EQ(budget.available_pages("model", /*dp_rank=*/0), 8u);
+  EXPECT_EQ(budget.available_pages("model", /*dp_rank=*/1), 12u);
+  EXPECT_TRUE(budget.mapped_offsets().empty());
+  EXPECT_TRUE(allocator.map_pages("model", plan));
+  allocator.unmap_pages("model", plan);
+  EXPECT_EQ(budget.available_pages("model", /*dp_rank=*/0), 8u);
+  EXPECT_EQ(budget.available_pages("model", /*dp_rank=*/1), 12u);
+  budget.release_pages("model", /*dp_rank=*/0, /*physical_pages=*/8);
+  budget.release_pages("model", /*dp_rank=*/1, /*physical_pages=*/4);
+}
+
+TEST(VmmKVPageAllocatorImplTest,
      VirtualPageExhaustionReturnsNullWithoutChangingCounts) {
-  FakeKVCachePageBackend backend(/*total_pages=*/8, /*dp_size=*/1);
-  VmmKVPageAllocatorImpl allocator(backend);
+  FakeKVCachePageResources backend(/*total_pages=*/8, /*dp_size=*/1);
+  VmmKVPageAllocatorImpl allocator(backend, backend);
   allocator.init(/*total_pages=*/8,
                  /*page_size=*/64,
                  /*dp_size=*/1,
@@ -276,8 +342,8 @@ TEST(VmmKVPageAllocatorImplTest,
 TEST(VmmKVPageAllocatorImplTest,
      LargeVirtualBudgetRegistersWithoutMaterializingEveryPageId) {
   constexpr size_t kVirtualPages = size_t{1} << 40;
-  FakeKVCachePageBackend backend(/*total_pages=*/8, /*dp_size=*/1);
-  VmmKVPageAllocatorImpl allocator(backend);
+  FakeKVCachePageResources backend(/*total_pages=*/8, /*dp_size=*/1);
+  VmmKVPageAllocatorImpl allocator(backend, backend);
   allocator.init(kVirtualPages * 2,
                  /*page_size=*/64,
                  /*dp_size=*/1,
@@ -300,8 +366,8 @@ TEST(VmmKVPageAllocatorImplTest,
 TEST(VmmKVPageAllocatorImplTest,
      PhysicalBudgetRejectionsLimitWarningsAndRecover) {
   const std::string model_id = "budget-log-rate-limit";
-  FakeKVCachePageBackend backend(/*total_pages=*/8, /*dp_size=*/1);
-  VmmKVPageAllocatorImpl allocator(backend);
+  FakeKVCachePageResources backend(/*total_pages=*/8, /*dp_size=*/1);
+  VmmKVPageAllocatorImpl allocator(backend, backend);
   allocator.init(/*total_pages=*/8,
                  /*page_size=*/64,
                  /*dp_size=*/1,
@@ -331,8 +397,8 @@ TEST(VmmKVPageAllocatorImplTest,
 
 TEST(VmmKVPageAllocatorImplTest,
      FreshVirtualIdsPrecedeRecycledIdsAndThenRecycleInFifoOrder) {
-  FakeKVCachePageBackend backend(/*total_pages=*/8, /*dp_size=*/1);
-  VmmKVPageAllocatorImpl allocator(backend);
+  FakeKVCachePageResources backend(/*total_pages=*/8, /*dp_size=*/1);
+  VmmKVPageAllocatorImpl allocator(backend, backend);
   allocator.init(/*total_pages=*/8,
                  /*page_size=*/64,
                  /*dp_size=*/1,
@@ -376,8 +442,8 @@ TEST(VmmKVPageAllocatorImplTest,
 
 TEST(VmmKVPageAllocatorImplTest,
      TrimmedVirtualIdsFollowFreshIdsWithoutIncreasingLogicalCapacity) {
-  FakeKVCachePageBackend backend(/*total_pages=*/6, /*dp_size=*/1);
-  VmmKVPageAllocatorImpl allocator(backend);
+  FakeKVCachePageResources backend(/*total_pages=*/6, /*dp_size=*/1);
+  VmmKVPageAllocatorImpl allocator(backend, backend);
   allocator.init(/*total_pages=*/6,
                  /*page_size=*/64,
                  /*dp_size=*/1,
@@ -411,8 +477,8 @@ TEST(VmmKVPageAllocatorImplTest,
 
 TEST(VmmKVPageAllocatorImplTest,
      FailedMappingRestoresVirtualIdAndPhysicalBudgetForRetry) {
-  FakeKVCachePageBackend backend(/*total_pages=*/8, /*dp_size=*/1);
-  VmmKVPageAllocatorImpl allocator(backend);
+  FakeKVCachePageResources backend(/*total_pages=*/8, /*dp_size=*/1);
+  VmmKVPageAllocatorImpl allocator(backend, backend);
   allocator.init(/*total_pages=*/8,
                  /*page_size=*/64,
                  /*dp_size=*/1,
@@ -439,8 +505,8 @@ TEST(VmmKVPageAllocatorImplTest,
 
 TEST(VmmKVPageAllocatorImplTest,
      FailedPreallocationRestoresBudgetWithoutPublishingReservedPages) {
-  FakeKVCachePageBackend backend(/*total_pages=*/16, /*dp_size=*/1);
-  VmmKVPageAllocatorImpl allocator(backend);
+  FakeKVCachePageResources backend(/*total_pages=*/16, /*dp_size=*/1);
+  VmmKVPageAllocatorImpl allocator(backend, backend);
   allocator.init(/*total_pages=*/16,
                  /*page_size=*/64,
                  /*dp_size=*/1,
@@ -469,8 +535,8 @@ TEST(VmmKVPageAllocatorImplTest,
 
 TEST(VmmKVPageAllocatorImplTest,
      FailedMixedPreallocationRetriesWholeBatchBeforeRemainingRecycledIds) {
-  FakeKVCachePageBackend backend(/*total_pages=*/20, /*dp_size=*/1);
-  VmmKVPageAllocatorImpl allocator(backend);
+  FakeKVCachePageResources backend(/*total_pages=*/20, /*dp_size=*/1);
+  VmmKVPageAllocatorImpl allocator(backend, backend);
   allocator.init(/*total_pages=*/20,
                  /*page_size=*/64,
                  /*dp_size=*/1,
@@ -517,8 +583,8 @@ TEST(VmmKVPageAllocatorImplTest,
 
 TEST(VmmKVPageAllocatorImplTest,
      FailedResumeMappingRollsBackEarlierDpGroupsBeforeBudgetRelease) {
-  FakeKVCachePageBackend backend(/*total_pages=*/8, /*dp_size=*/3);
-  VmmKVPageAllocatorImpl allocator(backend);
+  FakeKVCachePageResources backend(/*total_pages=*/8, /*dp_size=*/3);
+  VmmKVPageAllocatorImpl allocator(backend, backend);
   allocator.init(/*total_pages=*/8,
                  /*page_size=*/64,
                  /*dp_size=*/3,
@@ -567,8 +633,8 @@ TEST(VmmKVPageAllocatorImplTest,
 
 TEST(VmmKVPageAllocatorImplTest,
      AvailablePagesFollowLiveBudgetAndResidentReserve) {
-  FakeKVCachePageBackend backend(/*total_pages=*/12, /*dp_size=*/1);
-  VmmKVPageAllocatorImpl allocator(backend);
+  FakeKVCachePageResources backend(/*total_pages=*/12, /*dp_size=*/1);
+  VmmKVPageAllocatorImpl allocator(backend, backend);
   allocator.init(/*total_pages=*/12,
                  /*page_size=*/64,
                  /*dp_size=*/1,
@@ -603,8 +669,8 @@ TEST(VmmKVPageAllocatorImplTest,
 }
 
 TEST(VmmKVPageAllocatorImplTest, ZeroReserveUnmapsAndReleasesEveryFreedPage) {
-  FakeKVCachePageBackend backend(/*total_pages=*/4, /*dp_size=*/1);
-  VmmKVPageAllocatorImpl allocator(backend);
+  FakeKVCachePageResources backend(/*total_pages=*/4, /*dp_size=*/1);
+  VmmKVPageAllocatorImpl allocator(backend, backend);
   allocator.init(/*total_pages=*/4,
                  /*page_size=*/64,
                  /*dp_size=*/1,
@@ -628,8 +694,8 @@ TEST(VmmKVPageAllocatorImplTest, ZeroReserveUnmapsAndReleasesEveryFreedPage) {
 
 TEST(VmmKVPageAllocatorImplTest,
      PhysicalPageExhaustionPreservesFreeVirtualPages) {
-  FakeKVCachePageBackend backend(/*total_pages=*/8, /*dp_size=*/1);
-  VmmKVPageAllocatorImpl allocator(backend);
+  FakeKVCachePageResources backend(/*total_pages=*/8, /*dp_size=*/1);
+  VmmKVPageAllocatorImpl allocator(backend, backend);
   allocator.init(/*total_pages=*/8,
                  /*page_size=*/64,
                  /*dp_size=*/1,
@@ -645,8 +711,8 @@ TEST(VmmKVPageAllocatorImplTest,
 }
 
 TEST(VmmKVPageAllocatorImplTest, DpGroupsReserveIndependentBackendCapacity) {
-  FakeKVCachePageBackend backend(/*total_pages=*/8, /*dp_size=*/2);
-  VmmKVPageAllocatorImpl allocator(backend);
+  FakeKVCachePageResources backend(/*total_pages=*/8, /*dp_size=*/2);
+  VmmKVPageAllocatorImpl allocator(backend, backend);
   allocator.init(/*total_pages=*/8,
                  /*page_size=*/64,
                  /*dp_size=*/2,
@@ -667,8 +733,8 @@ TEST(VmmKVPageAllocatorImplTest, DpGroupsReserveIndependentBackendCapacity) {
 
 TEST(VmmKVPageAllocatorImplTest,
      ExcessFreedPagesReleaseBackendCapacityAfterUnmapping) {
-  FakeKVCachePageBackend backend(/*total_pages=*/80, /*dp_size=*/1);
-  VmmKVPageAllocatorImpl allocator(backend);
+  FakeKVCachePageResources backend(/*total_pages=*/80, /*dp_size=*/1);
+  VmmKVPageAllocatorImpl allocator(backend, backend);
   allocator.init(/*total_pages=*/80,
                  /*page_size=*/64,
                  /*dp_size=*/1,
@@ -693,8 +759,8 @@ TEST(VmmKVPageAllocatorImplTest,
 
 TEST(VmmKVPageAllocatorImplTest,
      FreeSuspendedPageDoesNotReleaseAnotherModelsPages) {
-  FakeKVCachePageBackend backend(/*total_pages=*/8, /*dp_size=*/1);
-  VmmKVPageAllocatorImpl allocator(backend);
+  FakeKVCachePageResources backend(/*total_pages=*/8, /*dp_size=*/1);
+  VmmKVPageAllocatorImpl allocator(backend, backend);
   allocator.init(/*total_pages=*/8,
                  /*page_size=*/64,
                  /*dp_size=*/1,
@@ -723,8 +789,8 @@ TEST(VmmKVPageAllocatorImplTest,
 }
 
 TEST(VmmKVPageAllocatorImplTest, ResumeWaitsForSuspendToDrainPendingMappings) {
-  FakeKVCachePageBackend backend(/*total_pages=*/8, /*dp_size=*/1);
-  VmmKVPageAllocatorImpl allocator(backend);
+  FakeKVCachePageResources backend(/*total_pages=*/8, /*dp_size=*/1);
+  VmmKVPageAllocatorImpl allocator(backend, backend);
   allocator.init(/*total_pages=*/8,
                  /*page_size=*/64,
                  /*dp_size=*/1,
@@ -771,8 +837,8 @@ TEST(VmmKVPageAllocatorImplTest, ResumeWaitsForSuspendToDrainPendingMappings) {
 }
 
 TEST(VmmKVPageAllocatorImplTest, FreeWaitsForResumeBeforeRecyclingMappedPage) {
-  FakeKVCachePageBackend backend(/*total_pages=*/8, /*dp_size=*/1);
-  VmmKVPageAllocatorImpl allocator(backend);
+  FakeKVCachePageResources backend(/*total_pages=*/8, /*dp_size=*/1);
+  VmmKVPageAllocatorImpl allocator(backend, backend);
   allocator.init(/*total_pages=*/8,
                  /*page_size=*/64,
                  /*dp_size=*/1,
@@ -811,8 +877,8 @@ TEST(VmmKVPageAllocatorImplTest, FreeWaitsForResumeBeforeRecyclingMappedPage) {
 }
 
 TEST(VmmKVPageAllocatorImplTest, TrimWaitsForSuspendBeforeReleasingVirtualIds) {
-  FakeKVCachePageBackend backend(/*total_pages=*/8, /*dp_size=*/1);
-  VmmKVPageAllocatorImpl allocator(backend);
+  FakeKVCachePageResources backend(/*total_pages=*/8, /*dp_size=*/1);
+  VmmKVPageAllocatorImpl allocator(backend, backend);
   allocator.init(/*total_pages=*/8,
                  /*page_size=*/64,
                  /*dp_size=*/1,
@@ -840,8 +906,8 @@ TEST(VmmKVPageAllocatorImplTest, TrimWaitsForSuspendBeforeReleasingVirtualIds) {
 }
 
 TEST(VmmKVPageAllocatorImplTest, FailedResumeKeepsPageIdsSuspendedForRetry) {
-  FakeKVCachePageBackend backend(/*total_pages=*/8, /*dp_size=*/1);
-  VmmKVPageAllocatorImpl allocator(backend);
+  FakeKVCachePageResources backend(/*total_pages=*/8, /*dp_size=*/1);
+  VmmKVPageAllocatorImpl allocator(backend, backend);
   allocator.init(/*total_pages=*/8,
                  /*page_size=*/64,
                  /*dp_size=*/1,
@@ -869,8 +935,8 @@ TEST(VmmKVPageAllocatorImplTest, FailedResumeKeepsPageIdsSuspendedForRetry) {
 
 TEST(VmmKVPageAllocatorImplTest,
      SuspendDrainsReservedPreallocationBatchesBeforeReturningPlan) {
-  FakeKVCachePageBackend backend(/*total_pages=*/16, /*dp_size=*/2);
-  VmmKVPageAllocatorImpl allocator(backend);
+  FakeKVCachePageResources backend(/*total_pages=*/16, /*dp_size=*/2);
+  VmmKVPageAllocatorImpl allocator(backend, backend);
   allocator.init(/*total_pages=*/16,
                  /*page_size=*/64,
                  /*dp_size=*/2,
@@ -900,8 +966,8 @@ TEST(VmmKVPageAllocatorImplTest,
 
 TEST(VmmKVPageAllocatorImplTest,
      UnregisterDrainsExecutingAndQueuedPreallocationBeforeReregister) {
-  FakeKVCachePageBackend backend(/*total_pages=*/32, /*dp_size=*/2);
-  VmmKVPageAllocatorImpl allocator(backend);
+  FakeKVCachePageResources backend(/*total_pages=*/32, /*dp_size=*/2);
+  VmmKVPageAllocatorImpl allocator(backend, backend);
   allocator.init(/*total_pages=*/32,
                  /*page_size=*/64,
                  /*dp_size=*/2,
@@ -945,8 +1011,8 @@ TEST(VmmKVPageAllocatorImplTest,
 
 TEST(VmmKVPageAllocatorImplTest,
      UnregisterRejectsLiveAllocationsAndUnfinishedTransitions) {
-  FakeKVCachePageBackend backend(/*total_pages=*/8, /*dp_size=*/1);
-  VmmKVPageAllocatorImpl allocator(backend);
+  FakeKVCachePageResources backend(/*total_pages=*/8, /*dp_size=*/1);
+  VmmKVPageAllocatorImpl allocator(backend, backend);
   allocator.init(/*total_pages=*/8,
                  /*page_size=*/64,
                  /*dp_size=*/1,
@@ -973,8 +1039,8 @@ TEST(VmmKVPageAllocatorImplTest,
 
 TEST(VmmKVPageAllocatorImplTest,
      UnregisterSuspendedModelDoesNotReleaseItsBudgetTwice) {
-  FakeKVCachePageBackend backend(/*total_pages=*/8, /*dp_size=*/1);
-  VmmKVPageAllocatorImpl allocator(backend);
+  FakeKVCachePageResources backend(/*total_pages=*/8, /*dp_size=*/1);
+  VmmKVPageAllocatorImpl allocator(backend, backend);
   allocator.init(/*total_pages=*/8,
                  /*page_size=*/64,
                  /*dp_size=*/1,
@@ -999,8 +1065,8 @@ TEST(VmmKVPageAllocatorImplTest,
 
 TEST(VmmKVPageAllocatorImplTest,
      ShutdownDrainsExecutingAndQueuedPreallocationBeforeBackendTeardown) {
-  FakeKVCachePageBackend backend(/*total_pages=*/32, /*dp_size=*/2);
-  VmmKVPageAllocatorImpl allocator(backend);
+  FakeKVCachePageResources backend(/*total_pages=*/32, /*dp_size=*/2);
+  VmmKVPageAllocatorImpl allocator(backend, backend);
   allocator.init(/*total_pages=*/32,
                  /*page_size=*/64,
                  /*dp_size=*/2,
@@ -1030,8 +1096,8 @@ TEST(VmmKVPageAllocatorImplTest,
 }
 
 TEST(VmmKVPageAllocatorImplTest, UsesInjectedPageGeometry) {
-  FakeKVCachePageBackend backend(/*total_pages=*/24, /*dp_size=*/1);
-  VmmKVPageAllocatorImpl allocator(backend);
+  FakeKVCachePageResources backend(/*total_pages=*/24, /*dp_size=*/1);
+  VmmKVPageAllocatorImpl allocator(backend, backend);
   allocator.init(/*total_pages=*/24,
                  /*page_size=*/128,
                  /*dp_size=*/1,
@@ -1046,8 +1112,8 @@ TEST(VmmKVPageAllocatorImplTest, UsesInjectedPageGeometry) {
 }
 
 TEST(VmmKVPageAllocatorImplTest, PreallocationWaitsForEachModelsWorkerRegions) {
-  FakeKVCachePageBackend backend(/*total_pages=*/64, /*dp_size=*/1);
-  VmmKVPageAllocatorImpl allocator(backend);
+  FakeKVCachePageResources backend(/*total_pages=*/64, /*dp_size=*/1);
+  VmmKVPageAllocatorImpl allocator(backend, backend);
   allocator.init(/*total_pages=*/64,
                  /*page_size=*/64,
                  /*dp_size=*/1,
@@ -1082,8 +1148,8 @@ TEST(VmmKVPageAllocatorImplTest, PreallocationWaitsForEachModelsWorkerRegions) {
 }
 
 TEST(VmmKVPageAllocatorImplTest, MlaBudgetSurvivesTrimAndSleepWakeup) {
-  FakeKVCachePageBackend backend(/*total_pages=*/36, /*dp_size=*/1);
-  VmmKVPageAllocatorImpl allocator(backend);
+  FakeKVCachePageResources backend(/*total_pages=*/36, /*dp_size=*/1);
+  VmmKVPageAllocatorImpl allocator(backend, backend);
   allocator.init(/*total_pages=*/36,
                  /*page_size=*/2 * 1024 * 1024,
                  /*dp_size=*/1,
@@ -1122,8 +1188,8 @@ TEST(VmmKVPageAllocatorImplTest, MlaBudgetSurvivesTrimAndSleepWakeup) {
 }
 
 TEST(VmmKVPageAllocatorImplTest, MlaShortagePreservesPhysicalBudget) {
-  FakeKVCachePageBackend backend(/*total_pages=*/36, /*dp_size=*/1);
-  VmmKVPageAllocatorImpl allocator(backend);
+  FakeKVCachePageResources backend(/*total_pages=*/36, /*dp_size=*/1);
+  VmmKVPageAllocatorImpl allocator(backend, backend);
   allocator.init(/*total_pages=*/36,
                  /*page_size=*/64,
                  /*dp_size=*/1,
@@ -1142,8 +1208,8 @@ TEST(VmmKVPageAllocatorImplTest, MlaShortagePreservesPhysicalBudget) {
 
 TEST(VmmKVPageAllocatorImplTest, TensorCapacityLimitsVirtualPageIds) {
   for (size_t blocks : {size_t{128}, size_t{129}, size_t{200}, size_t{256}}) {
-    FakeKVCachePageBackend backend(/*total_pages=*/360, /*dp_size=*/1);
-    VmmKVPageAllocatorImpl allocator(backend);
+    FakeKVCachePageResources backend(/*total_pages=*/360, /*dp_size=*/1);
+    VmmKVPageAllocatorImpl allocator(backend, backend);
     allocator.init(/*total_pages=*/360,
                    /*page_size=*/2 * 1024 * 1024,
                    /*dp_size=*/1,
@@ -1165,8 +1231,8 @@ TEST(VmmKVPageAllocatorImplTest, TensorCapacityLimitsVirtualPageIds) {
 }
 
 TEST(VmmKVPageAllocatorImplTest, MlaPreallocationKeepsPhysicalPageBudget) {
-  FakeKVCachePageBackend backend(/*total_pages=*/180, /*dp_size=*/1);
-  VmmKVPageAllocatorImpl allocator(backend);
+  FakeKVCachePageResources backend(/*total_pages=*/180, /*dp_size=*/1);
+  VmmKVPageAllocatorImpl allocator(backend, backend);
   allocator.init(/*total_pages=*/180,
                  /*page_size=*/64,
                  /*dp_size=*/1,
@@ -1185,8 +1251,8 @@ TEST(VmmKVPageAllocatorImplTest, MlaPreallocationKeepsPhysicalPageBudget) {
 }
 
 TEST(VmmKVPageAllocatorImplTest, MlaRetainedPagesKeepPhysicalPageBudget) {
-  FakeKVCachePageBackend backend(/*total_pages=*/180, /*dp_size=*/1);
-  VmmKVPageAllocatorImpl allocator(backend);
+  FakeKVCachePageResources backend(/*total_pages=*/180, /*dp_size=*/1);
+  VmmKVPageAllocatorImpl allocator(backend, backend);
   allocator.init(/*total_pages=*/180,
                  /*page_size=*/64,
                  /*dp_size=*/1,
@@ -1213,9 +1279,9 @@ TEST(VmmKVPageAllocatorImplTest,
   const VirtualKVPageLayout layout({128 * 1024, 16 * 1024, 32 * 1024},
                                    /*page_size=*/2 * 1024 * 1024);
   const size_t physical_pages = layout.physical_pages({78, 78, 21});
-  FakeKVCachePageBackend backend(/*total_pages=*/2 * physical_pages,
-                                 /*dp_size=*/1);
-  VmmKVPageAllocatorImpl allocator(backend);
+  FakeKVCachePageResources backend(/*total_pages=*/2 * physical_pages,
+                                   /*dp_size=*/1);
+  VmmKVPageAllocatorImpl allocator(backend, backend);
   allocator.init(/*total_pages=*/2 * physical_pages,
                  /*page_size=*/2 * 1024 * 1024,
                  /*dp_size=*/1,
@@ -1259,8 +1325,8 @@ TEST(VmmKVPageAllocatorImplTest,
 
 TEST(VmmKVPageAllocatorImplDeathTest,
      FailedFreeUnmapTerminatesBeforeReleasingBudget) {
-  FakeKVCachePageBackend backend(/*total_pages=*/4, /*dp_size=*/1);
-  VmmKVPageAllocatorImpl allocator(backend);
+  FakeKVCachePageResources backend(/*total_pages=*/4, /*dp_size=*/1);
+  VmmKVPageAllocatorImpl allocator(backend, backend);
   allocator.init(/*total_pages=*/4,
                  /*page_size=*/64,
                  /*dp_size=*/1,
@@ -1279,8 +1345,8 @@ TEST(VmmKVPageAllocatorImplDeathTest,
 
 TEST(VmmKVPageAllocatorImplDeathTest,
      FailedTrimUnmapTerminatesBeforeReleasingBudget) {
-  FakeKVCachePageBackend backend(/*total_pages=*/4, /*dp_size=*/1);
-  VmmKVPageAllocatorImpl allocator(backend);
+  FakeKVCachePageResources backend(/*total_pages=*/4, /*dp_size=*/1);
+  VmmKVPageAllocatorImpl allocator(backend, backend);
   allocator.init(/*total_pages=*/4,
                  /*page_size=*/64,
                  /*dp_size=*/1,
@@ -1298,8 +1364,8 @@ TEST(VmmKVPageAllocatorImplDeathTest,
 
 TEST(VmmKVPageAllocatorImplDeathTest,
      PartialSuspendUnmapTerminatesBeforeReleasingAnyDpBudget) {
-  FakeKVCachePageBackend backend(/*total_pages=*/4, /*dp_size=*/2);
-  VmmKVPageAllocatorImpl allocator(backend);
+  FakeKVCachePageResources backend(/*total_pages=*/4, /*dp_size=*/2);
+  VmmKVPageAllocatorImpl allocator(backend, backend);
   allocator.init(/*total_pages=*/4,
                  /*page_size=*/64,
                  /*dp_size=*/2,
@@ -1319,8 +1385,8 @@ TEST(VmmKVPageAllocatorImplDeathTest,
 
 TEST(VmmKVPageAllocatorImplDeathTest,
      FailedResumeRollbackUnmapTerminatesBeforeReturningFailure) {
-  FakeKVCachePageBackend backend(/*total_pages=*/4, /*dp_size=*/2);
-  VmmKVPageAllocatorImpl allocator(backend);
+  FakeKVCachePageResources backend(/*total_pages=*/4, /*dp_size=*/2);
+  VmmKVPageAllocatorImpl allocator(backend, backend);
   allocator.init(/*total_pages=*/4,
                  /*page_size=*/64,
                  /*dp_size=*/2,

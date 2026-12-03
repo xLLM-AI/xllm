@@ -5,24 +5,33 @@ title: "Build and run"
 
 ## Prepare dependencies
 
-Build service in a Linux development environment with CMake 3.26 or later, a compiler supporting C++20, Rust/Cargo, Python with PyTorch, Git and the native build tools required by its dependencies. Most service targets use C++17; the DeepSeek V4 chat-template target requires C++20. For Ascend engines, prepare the compatible xLLM/CANN environment using [Quick start](/en/getting_started/quick_start/). Install the etcd server separately using the [official releases](https://github.com/etcd-io/etcd/releases).
+Build service in a Linux development environment with CMake 3.26 or later, a compiler supporting C++20, Rust/Cargo, Python with PyTorch, Git and the native build tools required by its dependencies. For Ascend engines, prepare the compatible xLLM/CANN environment using [Quick start](/en/getting_started/quick_start/). Install the etcd server separately using the [official releases](https://github.com/etcd-io/etcd/releases).
 
-Service uses vcpkg for dependencies including Boost, gRPC, Protobuf, OpenSSL and ZeroMQ. CMake detects PyTorch's C++ ABI; use a consistent build environment. `prepare.sh` patches cpprestsdk for the etcd C++ client's static-library requirement.
+Service uses vcpkg for dependencies including Boost, gRPC, Protobuf, OpenSSL and ZeroMQ. CMake detects PyTorch's C++ ABI; use a consistent build environment.
 
 ## Build service
 
 ```bash
-git clone --recurse-submodules https://github.com/xLLM-AI/xllm-service.git
+git clone https://github.com/xLLM-AI/xllm.git
+cd xllm
+git submodule update --init third_party/brpc third_party/cpprestsdk third_party/etcd_cpp_apiv3 \
+    third_party/minja third_party/sentencepiece third_party/smhasher third_party/xxHash
 cd xllm-service
-bash prepare.sh
-mkdir -p build
-cd build
-cmake ..
-make -j8
-cd ..
+cmake -S . -B build
+cmake --build build --target xllm_master_serving --parallel 8
 ```
 
 If Boost locale/interprocess headers are missing when reusing a vcpkg installation, repair those packages with the triplet matching your architecture (`arm64-linux` or `x64-linux`) and rerun CMake. Avoid copying a vcpkg build from a different architecture or ABI.
+
+## Run the service tests
+
+From `xllm-service/`, configure a Ninja build with tests enabled. The `tests/all` target builds the service's test binaries.
+
+```bash
+cmake -S . -B build-tests -G Ninja -DBUILD_TESTING=ON
+cmake --build build-tests --target tests/all --parallel 8
+ctest --test-dir build-tests/tests --output-on-failure
+```
 
 ## Start etcd
 
@@ -39,7 +48,7 @@ Run the following in a separate terminal. The loopback addresses below describe 
 
 ## Start service
 
-From the service repository, start the combined HTTP/RPC entry point:
+From the `xllm-service/` directory, start the combined HTTP/RPC entry point:
 
 ```bash
 ./build/xllm_service/xllm_master_serving \
@@ -116,5 +125,7 @@ Use the served model name.
 | `http_server_idle_timeout_s` / `rpc_server_idle_timeout_s` | -1 / -1 | Idle connection timeout; -1 disables it |
 | `etcd_namespace` | empty | Isolates registration and coordination keys |
 | `load_balance_policy` | RR | Scheduling policy |
+
+Set `ENABLE_XLLM_DEBUG_LOG=1` when starting service to enable its debug logs.
 
 For optional cache-aware routing, continue with [KV events and CAR](/en/xllm_service/kv_events/).

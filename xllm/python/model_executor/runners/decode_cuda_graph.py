@@ -127,15 +127,12 @@ class DecodeCudaGraphRunner(BaseRunner):
             and graph_key in self._graphs
         )
 
-    def warmup(
-        self,
-        device: torch.device,
-        _dtype: torch.dtype,
-        _input_embedding: torch.Tensor | None = None,
-    ) -> None:
+    @torch.inference_mode()
+    def warmup(self) -> None:
         if self._warmed_up:
             return
 
+        device = self.device
         if self._stream is None:
             self._stream = torch.cuda.Stream(device=device)
         self._stream.wait_stream(torch.cuda.current_stream())

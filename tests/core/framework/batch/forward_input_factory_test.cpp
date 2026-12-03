@@ -20,15 +20,15 @@ limitations under the License.
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <type_traits>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "core/framework/batch/batch_group.h"
 #include "core/framework/batch/shared_kv_mapping_tracker.h"
-#include "core/framework/block/block_manager_pool.h"
-#include "core/framework/block/composite_block_manager.h"
 #include "core/framework/config/execution_config.h"
+#include "core/framework/config/parallel_config.h"
 #include "core/framework/config/service_config.h"
 #include "core/framework/constrained/json_object_grammar.h"
 #include "core/framework/model/model_args.h"
@@ -38,10 +38,17 @@ limitations under the License.
 #include "core/kv_cache/block/block_manager_impl.h"
 #include "core/kv_cache/block/static_kv_block_pool.h"
 #include "core/kv_cache/layout/static_kv_layout.h"
+#include "core/kv_cache/manager/block_manager_pool.h"
+#include "core/kv_cache/manager/composite_block_manager.h"
+#include "core/util/scope_guard.h"
 #include "core/util/tensor_helper.h"
+#include "worker.pb.h"
 
 namespace xllm {
 namespace {
+
+using LlmInputFactory = ForwardInputFactory<LlmForwardInput>;
+using VlmInputFactory = ForwardInputFactory<VlmForwardInput>;
 
 RequestSamplingParam& test_sampling_params() {
   static RequestSamplingParam params;
@@ -96,18 +103,17 @@ Batch make_batch(Sequence* sequence) {
   return batch;
 }
 
-ForwardInputFactory make_factory(
-    uint32_t dp_size,
-    uint32_t cp_size = 1,
-    int64_t max_tokens_per_batch = 0,
-    bool enable_dp_global_json_object_active = false) {
+LlmInputFactory make_factory(uint32_t dp_size,
+                             uint32_t cp_size = 1,
+                             int64_t max_tokens_per_batch = 0,
+                             bool enable_dp_global_json_object_active = false) {
   ForwardInputFactoryOptions options;
   options.dp_size = dp_size;
   options.cp_size = cp_size;
   options.max_tokens_per_batch = max_tokens_per_batch;
   options.enable_dp_global_json_object_active =
       enable_dp_global_json_object_active;
-  return ForwardInputFactory(options);
+  return LlmInputFactory(options);
 }
 
 class ScopedGraphMode final {
@@ -275,8 +281,132 @@ TEST(SharedKVMappingTrackerTest,
   EXPECT_EQ(reused_full_rows.size(), 3u);
 }
 
-TEST(ForwardInputFactoryTest,
-     SharedMappingsRequireAcknowledgmentAndResetWithWorkerStorage) {
+template <typename Factory>
+class SharedMappingFactoryTest : public ::testing::Test {
+ protected:
+  using Input = std::conditional_t<std::is_same_v<Factory, LlmInputFactory>,
+                                   LlmForwardInput,
+                                   VlmForwardInput>;
+  using FactoryOptions = ForwardInputFactoryOptions;
+
+  void create_inputs(Factory& factory,
+                     BatchGroup& batches,
+                     const ModelArgs& args,
+                     std::vector<Input>& inputs) {
+    factory.create_inputs(batches, args, inputs);
+    ASSERT_EQ(inputs.size(), batches.size());
+    for (const auto& input : inputs) {
+      proto::PackedForwardInput packed;
+      ASSERT_TRUE(input.to_packed_proto(&packed));
+      Input lazy;
+      ASSERT_TRUE(lazy.from_packed_proto(packed));
+      const Input decoded =
+          lazy.to(torch::Device(torch::kCPU), torch::kFloat32);
+      EXPECT_EQ(decoded.input_params.embedding.full_block_slot_rows,
+                input.input_params.embedding.full_block_slot_rows);
+      EXPECT_EQ(decoded.input_params.embedding.full_block_lease_epochs,
+                input.input_params.embedding.full_block_lease_epochs);
+      EXPECT_EQ(decoded.input_params.embedding.linear_state_slot_rows,
+                input.input_params.embedding.linear_state_slot_rows);
+    }
+  }
+};
+
+using SharedMappingFactories =
+    ::testing::Types<LlmInputFactory, VlmInputFactory>;
+TYPED_TEST_SUITE(SharedMappingFactoryTest, SharedMappingFactories);
+
+TYPED_TEST(SharedMappingFactoryTest,
+           KvTransferUsesInstanceShardWidthForFlatAndGroupedCaches) {
+  using Factory = TypeParam;
+  using Input = typename TestFixture::Input;
+  ParallelConfig& global_config = ParallelConfig::get_instance();
+  const int32_t previous_cp_size = global_config.cp_size();
+  const int32_t previous_kv_split_size = global_config.kv_split_size();
+  ScopeGuard restore_config([&] {
+    global_config.cp_size(previous_cp_size)
+        .kv_split_size(previous_kv_split_size);
+  });
+
+  for (const BlockType block_type : {BlockType::KV, BlockType::C4}) {
+    SCOPED_TRACE(static_cast<int32_t>(block_type));
+    for (const int32_t kv_split_size : {0, 1, 2}) {
+      SCOPED_TRACE(kv_split_size);
+      for (const bool rank_local_mapping : {false, true}) {
+        SCOPED_TRACE(rank_local_mapping);
+        global_config.cp_size(4).kv_split_size(0);
+        ForwardInputFactoryOptions factory_options;
+        factory_options.cp_size = 2;
+        factory_options.kv_split_size = kv_split_size;
+        Factory factory(factory_options);
+        global_config.cp_size(3).kv_split_size(3);
+
+        BlockManager::Options block_options;
+        block_options.num_blocks(8).block_size(4).enable_prefix_cache(false);
+        BlockManagerImpl manager(block_options);
+        Sequence sequence = make_sequence({1, 2, 3, 4, 5, 6, 7, 8}, "transfer");
+        sequence.add_blocks(block_type, manager.allocate(2));
+        EXPECT_EQ(sequence.kv_state().has_multi_block_export(),
+                  block_type == BlockType::C4);
+        TransferKVInfo transfer_info;
+        transfer_info.request_id = sequence.request_id();
+        transfer_info.rank_local_mapping = rank_local_mapping;
+        KVTransferMapping mapping;
+        mapping.group_id = cache_group_id(block_type);
+        mapping.remote_ids = {100, 101, 102, 103, 104, 105, 106, 107};
+        transfer_info.mappings.emplace_back(std::move(mapping));
+        sequence.kv_state().set_transfer_kv_info(std::move(transfer_info));
+
+        const bool split_remote_blocks =
+            !rank_local_mapping && kv_split_size != 1;
+        const std::vector<uint64_t> first_remote_ids =
+            split_remote_blocks ? std::vector<uint64_t>{100, 101}
+                                : std::vector<uint64_t>{100};
+        const std::vector<uint64_t> second_remote_ids =
+            split_remote_blocks ? std::vector<uint64_t>{102, 103}
+                                : std::vector<uint64_t>{101};
+        const auto local_blocks = sequence.kv_state().blocks(block_type);
+        std::vector<Input> inputs;
+        BatchGroup first_chunk(1);
+        first_chunk[0].add(&sequence, /*allowed_max_token=*/4);
+        factory.create_inputs(first_chunk, ModelArgs(), inputs);
+        ASSERT_EQ(inputs.size(), 1u);
+        ASSERT_EQ(inputs[0].transfer_kv_infos.size(), 1u);
+        ASSERT_EQ(inputs[0].transfer_kv_infos[0].mappings.size(), 1u);
+        const auto& first_mapping = inputs[0].transfer_kv_infos[0].mappings[0];
+        EXPECT_EQ(
+            first_mapping.local_ids,
+            std::vector<uint64_t>{static_cast<uint64_t>(local_blocks[0].id())});
+        EXPECT_EQ(first_mapping.remote_ids, first_remote_ids);
+
+        global_config.cp_size(1).kv_split_size(4);
+        BatchGroup second_chunk(1);
+        second_chunk[0].add(&sequence, /*allowed_max_token=*/4);
+        factory.create_inputs(second_chunk, ModelArgs(), inputs);
+        ASSERT_EQ(inputs.size(), 1u);
+        ASSERT_EQ(inputs[0].transfer_kv_infos.size(), 1u);
+        ASSERT_EQ(inputs[0].transfer_kv_infos[0].mappings.size(), 1u);
+        const auto& second_mapping = inputs[0].transfer_kv_infos[0].mappings[0];
+        EXPECT_EQ(
+            second_mapping.local_ids,
+            std::vector<uint64_t>{static_cast<uint64_t>(local_blocks[1].id())});
+        EXPECT_EQ(second_mapping.remote_ids, second_remote_ids);
+      }
+    }
+  }
+}
+
+TEST(ForwardInputFactoryTest, RejectsNegativeKvSplitBeforePreparingInputs) {
+  ForwardInputFactoryOptions options;
+  options.kv_split_size = -1;
+  EXPECT_DEATH({ LlmInputFactory factory(options); }, "kv_split_size");
+}
+
+TYPED_TEST(SharedMappingFactoryTest,
+           SharedMappingsRequireAcknowledgmentAndResetWithWorkerStorage) {
+  using Factory = TypeParam;
+  using Input = typename TestFixture::Input;
+  using FactoryOptions = typename TestFixture::FactoryOptions;
   const auto options = make_publication_block_options();
   CompositeBlockManager manager(build_composite_leaves(options), options);
   Sequence sequence = make_sequence({1, 2, 3}, "shared");
@@ -288,16 +418,15 @@ TEST(ForwardInputFactoryTest,
                     "linear_attention",
                     "linear_attention",
                     "full_attention"});
-  ForwardInputFactoryOptions factory_options;
+  FactoryOptions factory_options;
   factory_options.enable_shared_kv_cache_deltas = true;
-  ForwardInputFactory factory(factory_options);
-  std::vector<LlmForwardInput> inputs;
-  bool is_graph_warmup = false;
-  auto prepare = [&](ForwardInputFactory& selected_factory) {
+  Factory factory(factory_options);
+  std::vector<Input> inputs;
+  auto prepare = [&](Factory& selected_factory) {
     sequence.kv_state().set_kv_cache_tokens_num(0);
     BatchGroup batches(1);
     batches[0].add(&sequence);
-    selected_factory.create_inputs(batches, args, inputs, is_graph_warmup);
+    this->create_inputs(selected_factory, batches, args, inputs);
   };
   prepare(factory);
   ASSERT_EQ(inputs.size(), 1u);
@@ -308,8 +437,8 @@ TEST(ForwardInputFactoryTest,
   ASSERT_EQ(linear_rows.size(), 5u);
   const auto& attention = inputs[0].input_params.attention;
   ASSERT_TRUE(attention.host.shared_full_block_table.defined());
-  EXPECT_EQ(attention.host.block_tables.item<int32_t>(), full_rows[0]);
-  EXPECT_EQ(attention.host.shared_full_block_table.item<int32_t>(),
+  EXPECT_EQ(attention.host.block_tables.template item<int32_t>(), full_rows[0]);
+  EXPECT_EQ(attention.host.shared_full_block_table.template item<int32_t>(),
             full_rows[1]);
   EXPECT_EQ(
       tensor_to_vector<int32_t>(attention.host.shared_full_slot_mapping),
@@ -361,7 +490,7 @@ TEST(ForwardInputFactoryTest,
   EXPECT_EQ(inputs[0].input_params.embedding.linear_state_slot_rows,
             linear_rows);
 
-  ForwardInputFactory snapshot_factory(ForwardInputFactoryOptions{});
+  Factory snapshot_factory(FactoryOptions{});
   prepare(snapshot_factory);
   EXPECT_EQ(inputs[0].input_params.embedding.full_block_slot_rows, full_rows);
   snapshot_factory.acknowledge_shared_kv_cache();
@@ -371,9 +500,12 @@ TEST(ForwardInputFactoryTest,
             linear_rows);
 }
 
-TEST(ForwardInputFactoryTest,
-     SharedMappingAcknowledgmentKeepsDpAndEmptyRankCursorsIndependent) {
+TYPED_TEST(SharedMappingFactoryTest,
+           SharedMappingAcknowledgmentKeepsDpAndEmptyRankCursorsIndependent) {
   ScopedGraphMode graph_mode(true);
+  using Factory = TypeParam;
+  using Input = typename TestFixture::Input;
+  using FactoryOptions = typename TestFixture::FactoryOptions;
   const auto options = make_publication_block_options();
   CompositeBlockManager first_manager(build_composite_leaves(options), options);
   CompositeBlockManager second_manager(build_composite_leaves(options),
@@ -393,13 +525,14 @@ TEST(ForwardInputFactoryTest,
                     "linear_attention",
                     "linear_attention",
                     "full_attention"});
-  ForwardInputFactoryOptions factory_options;
+  FactoryOptions factory_options;
   factory_options.dp_size = 2;
-  factory_options.cp_size = 2;
+  if constexpr (std::is_same_v<Factory, LlmInputFactory>) {
+    factory_options.cp_size = 2;
+  }
   factory_options.enable_shared_kv_cache_deltas = true;
-  ForwardInputFactory factory(factory_options);
-  std::vector<LlmForwardInput> inputs;
-  bool is_graph_warmup = false;
+  Factory factory(factory_options);
+  std::vector<Input> inputs;
   auto prepare = [&](bool include_first, bool include_second) {
     first.kv_state().set_kv_cache_tokens_num(0);
     second.kv_state().set_kv_cache_tokens_num(0);
@@ -410,7 +543,7 @@ TEST(ForwardInputFactoryTest,
     if (include_second) {
       batches[1].add(&second);
     }
-    factory.create_inputs(batches, args, inputs, is_graph_warmup);
+    this->create_inputs(factory, batches, args, inputs);
   };
   prepare(/*include_first=*/true, /*include_second=*/true);
   ASSERT_EQ(inputs.size(), 2u);
@@ -459,8 +592,7 @@ TEST(ForwardInputFactoryTest, AggregatesDpMetadataAndMixedForwardTypes) {
       /*max_tokens_per_batch=*/0,
       /*enable_dp_global_json_object_active=*/true);
   std::vector<LlmForwardInput> inputs;
-  bool is_graph_warmup = false;
-  factory.create_inputs(batches, ModelArgs(), inputs, is_graph_warmup);
+  factory.create_inputs(batches, ModelArgs(), inputs);
 
   ASSERT_EQ(inputs.size(), 2u);
   EXPECT_EQ(inputs[0].input_params.parallel.dp_global_token_nums,
@@ -507,8 +639,7 @@ TEST(ForwardInputFactoryTest, DpMetadataIsIndependentAcrossRanksAndCalls) {
       /*max_tokens_per_batch=*/0,
       /*enable_dp_global_json_object_active=*/true);
   std::vector<LlmForwardInput> inputs;
-  bool is_graph_warmup = false;
-  factory.create_inputs(batches, ModelArgs(), inputs, is_graph_warmup);
+  factory.create_inputs(batches, ModelArgs(), inputs);
 
   ASSERT_EQ(inputs.size(), 3u);
   const std::vector<int32_t> token_counts = {2, 3, 0};
@@ -562,8 +693,7 @@ TEST(ForwardInputFactoryTest, DpMetadataIsIndependentAcrossRanksAndCalls) {
 
   BatchGroup empty_batches(3);
   std::vector<LlmForwardInput> next_inputs;
-  factory.create_inputs(
-      empty_batches, ModelArgs(), next_inputs, is_graph_warmup);
+  factory.create_inputs(empty_batches, ModelArgs(), next_inputs);
   ASSERT_EQ(next_inputs.size(), 3u);
   for (const auto& input : next_inputs) {
     const auto& parallel = input.input_params.parallel;
@@ -610,11 +740,10 @@ TEST(ForwardInputFactoryTest, EmptyRanksUseInstanceGraphDecodeOption) {
       ForwardInputFactoryOptions options;
       options.dp_size = 2;
       options.enable_graph = enable_graph;
-      ForwardInputFactory factory(options);
+      LlmInputFactory factory(options);
       options.enable_graph = !enable_graph;
       std::vector<LlmForwardInput> inputs;
-      bool is_graph_warmup = false;
-      factory.create_inputs(batches, ModelArgs(), inputs, is_graph_warmup);
+      factory.create_inputs(batches, ModelArgs(), inputs);
 
       ASSERT_EQ(inputs.size(), 2u);
       for (const auto& input : inputs) {
@@ -641,9 +770,8 @@ TEST(ForwardInputFactoryTest, PropagatesGraphWarmupAndHandlesAllEmptyGroup) {
   warmup_batches[0] = make_batch(&warmup);
   auto factory = make_factory(/*dp_size=*/2);
   std::vector<LlmForwardInput> warmup_inputs;
-  bool warmup_is_graph_warmup = false;
-  factory.create_inputs(
-      warmup_batches, ModelArgs(), warmup_inputs, warmup_is_graph_warmup);
+  const bool warmup_is_graph_warmup =
+      factory.create_inputs(warmup_batches, ModelArgs(), warmup_inputs);
   EXPECT_TRUE(warmup_is_graph_warmup);
   for (const auto& input : warmup_inputs) {
     EXPECT_TRUE(input.input_params.meta.is_graph_warmup);
@@ -651,9 +779,8 @@ TEST(ForwardInputFactoryTest, PropagatesGraphWarmupAndHandlesAllEmptyGroup) {
 
   BatchGroup empty_batches(2);
   std::vector<LlmForwardInput> empty_inputs;
-  bool empty_is_graph_warmup = true;
-  factory.create_inputs(
-      empty_batches, ModelArgs(), empty_inputs, empty_is_graph_warmup);
+  const bool empty_is_graph_warmup =
+      factory.create_inputs(empty_batches, ModelArgs(), empty_inputs);
   EXPECT_FALSE(empty_is_graph_warmup);
   EXPECT_EQ(empty_inputs[0].input_params.parallel.dp_global_token_nums,
             (std::vector<int32_t>{0, 0}));
@@ -680,8 +807,7 @@ TEST(ForwardInputFactoryTest, KeepsOneInputPerDpRankForContextParallelism) {
   batches[1] = make_batch(&second);
   auto factory = make_factory(/*dp_size=*/2, /*cp_size=*/3);
   std::vector<LlmForwardInput> inputs;
-  bool is_graph_warmup = false;
-  factory.create_inputs(batches, ModelArgs(), inputs, is_graph_warmup);
+  factory.create_inputs(batches, ModelArgs(), inputs);
 
   ASSERT_EQ(inputs.size(), 2u);
   EXPECT_EQ(inputs[0].input_params.meta.num_sequences, 1);
@@ -706,9 +832,7 @@ TEST(ForwardInputFactoryTest, TracksEmbeddingGenerationAcrossBatchSteps) {
   BatchGroup first_batches(1);
   first_batches[0] = make_batch(&first);
   std::vector<LlmForwardInput> first_inputs;
-  bool first_is_graph_warmup = false;
-  factory.create_inputs(
-      first_batches, ModelArgs(), first_inputs, first_is_graph_warmup);
+  factory.create_inputs(first_batches, ModelArgs(), first_inputs);
   ASSERT_EQ(
       first_inputs[0].input_params.parallel.dp_global_batch_generations.size(),
       1u);
@@ -719,9 +843,7 @@ TEST(ForwardInputFactoryTest, TracksEmbeddingGenerationAcrossBatchSteps) {
   BatchGroup second_batches(1);
   second_batches[0] = make_batch(&second);
   std::vector<LlmForwardInput> second_inputs;
-  bool second_is_graph_warmup = false;
-  factory.create_inputs(
-      second_batches, ModelArgs(), second_inputs, second_is_graph_warmup);
+  factory.create_inputs(second_batches, ModelArgs(), second_inputs);
   EXPECT_GT(
       second_inputs[0].input_params.parallel.dp_global_batch_generations[0],
       first_generation);
@@ -742,8 +864,7 @@ TEST(ForwardInputFactoryTest, EnforcesDeepseekV4BatchTokenBudget) {
                               /*cp_size=*/1,
                               /*max_tokens_per_batch=*/3);
   std::vector<LlmForwardInput> inputs;
-  bool is_graph_warmup = false;
-  factory.create_inputs(batches, args, inputs, is_graph_warmup);
+  factory.create_inputs(batches, args, inputs);
   ASSERT_EQ(inputs[0].input_params.parallel.dp_global_token_nums,
             (std::vector<int32_t>{3}));
   EXPECT_EQ(inputs[0].host_token_ids().numel(), 3);
@@ -761,8 +882,7 @@ TEST(ForwardInputFactoryTest, PreparationAdvancesSequenceKvCursor) {
   batches[0] = make_batch(&sequence);
   auto factory = make_factory(/*dp_size=*/1);
   std::vector<LlmForwardInput> inputs;
-  bool is_graph_warmup = false;
-  factory.create_inputs(batches, ModelArgs(), inputs, is_graph_warmup);
+  factory.create_inputs(batches, ModelArgs(), inputs);
   EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 3u);
 }
 

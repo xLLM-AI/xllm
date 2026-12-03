@@ -840,7 +840,6 @@ class Glm5NextVLModel(Glm5NextForCausalLM):
         # (optional/quarot.safetensors, key "global_rotation"): its presence
         # declares the checkpoint rotation-quantized. Unrotated checkpoints
         # (bf16) have no such file and skip this.
-        self._hidden_rot = None
         _model_dir = config.get("model_path")
         _rot_path = os.path.join(_model_dir, "optional", "quarot.safetensors") if _model_dir else None
         if _rot_path and os.path.exists(_rot_path):
@@ -849,7 +848,7 @@ class Glm5NextVLModel(Glm5NextForCausalLM):
             _sd = _load_sf(_rot_path)
             if "global_rotation" not in _sd:
                 raise RuntimeError(f"{_rot_path} has no 'global_rotation' key")
-            self._hidden_rot = _sd["global_rotation"].to(device=device, dtype=dtype)
+            self.hidden_rotation = _sd["global_rotation"].to(device=device, dtype=dtype)
 
     # ------------------------------------------------------------------
     # Connection logic: ViT → LLM
@@ -903,7 +902,7 @@ class Glm5NextVLModel(Glm5NextForCausalLM):
         ``image_token_id`` positions, concatenated in prompt order (images
         then videos) to match how the placeholders appear left-to-right in
         ``input_ids``. Both ViT outputs are mapped through the QuaRot hidden
-        rotation (``_hidden_rot``) before scattering so they land in the
+        rotation before scattering so they land in the
         rotation-quantized LLM's hidden basis.
         """
         # The runner owns packed token rows; the decoder adds its batch axis.
@@ -927,10 +926,10 @@ class Glm5NextVLModel(Glm5NextForCausalLM):
                     f"token_id={self.image_token_id}, tokens={n_mm_tokens}, "
                     f"features={expected}"
                 )
-            if self._hidden_rot is not None:
+            if self.hidden_rotation is not None:
                 # Map the (unrotated) ViT output into the rotation-quantized
                 # LLM's hidden basis — see __init__ for the full rationale.
-                combined = combined @ self._hidden_rot
+                combined = combined @ self.hidden_rotation
             mask = mask.unsqueeze(-1).expand_as(inputs_embeds)
             inputs_embeds = inputs_embeds.masked_scatter(mask, combined.to(inputs_embeds.dtype))
 

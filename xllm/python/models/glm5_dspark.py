@@ -17,26 +17,36 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING, cast
 
 import torch
 import torch.nn as nn
 from xllm_kernel.ops.kv_cache import reshape_paged_cache
 
-from xllm.python.layers import Attention, GatedMLP, RMSNorm, RotaryEmbedding, RowParallelLinear
+from xllm.python.layers import (
+    Attention,
+    ColumnParallelLinear,
+    GatedMLP,
+    HiddenParallelEmbedding,
+    RMSNorm,
+    RotaryEmbedding,
+    RowParallelLinear,
+)
 from xllm.python.layers.rotary_embedding import apply_rotary_half, gather_half_rope_cos_sin
 from xllm.python.model_executor.forward_context import LayerSynchronizer, get_forward_context, record_layer_event
 from xllm.python.model_loader import (
     ParallelLoadContext,
     ScopedWeightLoader,
+    StateDictLike,
     load_causal_lm_weights,
-    load_draft_embedding_if_present,
-    load_draft_lm_head_if_present,
-    load_missing_draft_vocab_from_quarot_target,
     mla_head_split,
 )
 from xllm.python.models.dspark import DSparkForCausalLMBase
-from xllm.python.models.qwen3_dflash import DFlashContextProjection, _load_reference_quarot_rotation
+from xllm.python.models.qwen3_dflash import DFlashContextProjection
 from xllm.python.models.qwen3_dspark import Qwen3DSparkConfig
+
+if TYPE_CHECKING:
+    from xllm.python.attention.backend import LayerCache
 
 
 @dataclass
@@ -173,10 +183,12 @@ class Glm5DSparkDecoderLayer(nn.Module):
 
 
 class Glm5DSparkModel(nn.Module):
+    embedding_rotation: torch.Tensor | None = None
+
     def __init__(self, cfg: Glm5DSparkConfig, dtype: torch.dtype, device: torch.device) -> None:
         super().__init__()
         self.cfg, self.dtype, self.device = cfg, dtype, device
-        self.embed_tokens = None
+        self.embed_tokens: HiddenParallelEmbedding | None = None
         self.context_proj = DFlashContextProjection(cfg.hidden_size, cfg.tp_size, dtype, device)
         self.context_norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
         self.rotary = RotaryEmbedding(cfg.qk_rope_head_dim, cfg.max_position_embeddings, cfg.rope_theta, dtype, device)
@@ -191,6 +203,9 @@ class Glm5DSparkModel(nn.Module):
         if self.embed_tokens is None:
             raise RuntimeError("MLA DSpark embedding weights are not loaded")
         hidden = self.embed_tokens(input_ids)
+        rotation = self.embedding_rotation
+        if rotation is not None:
+            hidden = (hidden.to(rotation.dtype) @ rotation.T).to(self.dtype)
         cos, sin = gather_half_rope_cos_sin(self.rotary.cos_sin_cache, positions.to(torch.long))
         for layer in self.layers:
             hidden = layer(hidden, cos, sin)
@@ -202,34 +217,38 @@ class Glm5DSparkModel(nn.Module):
         target_hidden: torch.Tensor,
         positions: torch.Tensor,
         cache_slots: torch.Tensor,
-        kv_caches: list[tuple[torch.Tensor | None, ...]],
+        kv_caches: list[LayerCache],
         layer_synchronizer: LayerSynchronizer | None,
     ) -> torch.Tensor | None:
-        if (
-            len(kv_caches) != self.cfg.n_layers
-            or positions.numel() != target_hidden.shape[0]
-            or cache_slots.shape != positions.shape
-        ):
-            raise ValueError("MLA context hidden, positions, slots and cache layers must agree")
+        if len(kv_caches) != len(self.layers):
+            raise ValueError("MLA draft KV cache layer count mismatch")
         hidden = self.context_norm(self.context_proj(target_hidden))
         cos, sin = gather_half_rope_cos_sin(self.rotary.cos_sin_cache, positions.to(torch.long))
         for layer, cache in zip(self.layers, kv_caches):
-            if cache[0] is None or cache[1] is None:
+            if cache.key is None or cache.value is None:
                 raise RuntimeError(f"MLA draft KV cache is missing for layer {layer.layer_id}")
             latent, rope = layer.self_attn.project_context(hidden, cos, sin)
-            reshape_paged_cache(cache_slots, latent, rope, cache[0], cache[1])
+            reshape_paged_cache(cache_slots, latent, rope, cache.key, cache.value)
             if layer_synchronizer is not None and layer_synchronizer.record_event(layer.layer_id) is False:
                 return None
         return hidden
 
-    def load_weights(self, state_dicts: list, tp_rank: int, tp_size: int) -> ScopedWeightLoader:
-        weights = ScopedWeightLoader(state_dicts, src_prefixes=("", "model."))
-        context = ParallelLoadContext(tp_rank, tp_size)
+    def load_weights(self, weights: ScopedWeightLoader, context: ParallelLoadContext) -> None:
         backbone = load_causal_lm_weights(self, None, weights, context, tie_word_embeddings=False, load_embedding=False)
-        self.context_proj.load_weight(backbone.get_tensor("context_proj.weight"), tp_rank)
+        self.context_proj.load_weight(backbone.get_tensor("context_proj.weight"), context.tp_rank)
         backbone.load_tensor(self.context_norm.weight, "context_norm.weight")
-        load_draft_embedding_if_present(self, weights, context=context)
-        return weights
+        if weights.has("embed_tokens.weight"):
+            embedding = HiddenParallelEmbedding(
+                self.cfg.vocab_size,
+                self.cfg.hidden_size // context.tp_size,
+                context.tp_size,
+                dtype=self.dtype,
+                device=self.device,
+            )
+            weights.load_tensor(
+                embedding.weight, "embed_tokens.weight", dim=1, rank=context.tp_rank, world_size=context.tp_size
+            )
+            self.embed_tokens = embedding
 
 
 class Glm5DSparkForCausalLM(DSparkForCausalLMBase):
@@ -246,9 +265,6 @@ class Glm5DSparkForCausalLM(DSparkForCausalLMBase):
             vocab_size=cfg.vocab_size,
             draft_vocab_size=cfg.draft_vocab_size,
             markov_rank=cfg.markov_rank,
-            hidden_size=cfg.hidden_size,
-            enable_confidence_head=cfg.enable_confidence_head,
-            confidence_head_with_markov=cfg.confidence_head_with_markov,
             dtype=dtype,
             device=device,
         )
@@ -256,27 +272,20 @@ class Glm5DSparkForCausalLM(DSparkForCausalLMBase):
         self.model = Glm5DSparkModel(cfg, dtype, device)
         self.lm_head = None
 
-    def load_weights(self, state_dicts: list, tp_rank: int, tp_size: int) -> None:
-        weights = self.model.load_weights(state_dicts, tp_rank, tp_size)
-        load_draft_lm_head_if_present(self, weights, context=ParallelLoadContext(tp_rank, tp_size))
+    def load_weights(self, state_dicts: list[StateDictLike], tp_rank: int, tp_size: int) -> None:
+        weights = ScopedWeightLoader(state_dicts, src_prefixes=("", "model."))
+        model = cast("Glm5DSparkModel", self.model)
+        model.load_weights(weights, ParallelLoadContext(tp_rank, tp_size))
+        if weights.has("lm_head.weight"):
+            head = ColumnParallelLinear(
+                self.cfg.hidden_size,
+                self.cfg.draft_vocab_size // tp_size,
+                tp_size,
+                gather_output=True,
+                dtype=self.dtype,
+                device=self.device,
+            )
+            weights.load_tensor(head.weight, "lm_head.weight", dim=0, rank=tp_rank, world_size=tp_size)
+            self.lm_head = head
         for name in ("markov_w1", "markov_w2"):
             weights.load_tensor(getattr(self.markov_head, name).weight, f"markov_head.{name}.weight")
-        if self.confidence_head is not None:
-            weights.load_tensor(self.confidence_head.proj.weight, "confidence_head.proj.weight")
-            weights.load_tensor(self.confidence_head.proj.bias, "confidence_head.proj.bias")
-
-    def adapt_weights_for_reference_model(self, reference_model_path: str) -> None:
-        rotation = _load_reference_quarot_rotation(reference_model_path)
-        if rotation is not None:
-            self.model.context_proj.apply_input_rotation(rotation)
-            load_missing_draft_vocab_from_quarot_target(self, reference_model_path, rotation)
-
-    def write_context_kv(
-        self,
-        target_hidden: torch.Tensor,
-        positions: torch.Tensor,
-        cache_slots: torch.Tensor,
-        kv_caches: list[tuple[torch.Tensor | None, ...]],
-        layer_synchronizer: LayerSynchronizer | None,
-    ) -> torch.Tensor | None:
-        return self.model.write_context_kv(target_hidden, positions, cache_slots, kv_caches, layer_synchronizer)

@@ -22,6 +22,7 @@ limitations under the License.
 #include <string>
 #include <utility>
 
+#include "core/framework/config/cache_dit_config.h"
 #include "dit_input_sources.h"
 #include "dit_request_output.h"
 
@@ -71,12 +72,17 @@ class DiTGenerationParams final {
            diffusion_steps == other.diffusion_steps &&
            temperature == other.temperature && top_k == other.top_k &&
            top_p == other.top_p &&
-           repetition_penalty == other.repetition_penalty;
+           repetition_penalty == other.repetition_penalty &&
+           enable_cache_dit == other.enable_cache_dit &&
+           cache_dit_params == other.cache_dit_params;
   }
 
   bool operator!=(const DiTGenerationParams& other) const {
     return !(*this == other);
   }
+
+  bool enable_cache_dit = false;
+  CacheDiTConfig cache_dit_params;
 
   int32_t width = 512;
 

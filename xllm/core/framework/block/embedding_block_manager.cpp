@@ -34,7 +34,8 @@ BlockManager::Options make_embedding_block_options(uint32_t num_blocks) {
   options.block_size(/*unused, one id == one block=*/1);
   options.enable_prefix_cache(false);
   options.enable_disagg_pd(false);
-  options.block_type(BlockType::EMBEDDING);
+  options.block_type(BlockType::EMBEDDING)
+      .cache_retention(CacheRetention::SEQUENCE);
   return options;
 }
 
@@ -47,16 +48,24 @@ EmbeddingBlockManager::EmbeddingBlockManager(uint32_t num_blocks,
       resource_name_(std::move(resource_name)),
       exhaustion_message_(std::move(exhaustion_message)) {}
 
-std::optional<std::vector<Block>> EmbeddingBlockManager::allocate_for_sequence(
-    Sequence* seq,
-    KVCacheState& kv_state,
-    size_t /*num_tokens*/) {
+CacheBlockGrowthRequirements EmbeddingBlockManager::cache_growth_requirements(
+    const Sequence& /*sequence*/,
+    const KVCacheState& kv_state,
+    size_t /*num_tokens*/) const {
+  return {.additional_blocks =
+              kv_state.num_blocks(partition_id()) == 0 ? 1u : 0u};
+}
+
+std::optional<CacheGrowthReservation>
+EmbeddingBlockManager::reserve_for_sequence(Sequence* seq,
+                                            const KVCacheState& kv_state,
+                                            size_t /*num_tokens*/) {
   if (seq == nullptr) {
     return std::nullopt;
   }
   // One block per sequence, reused for its lifetime.
-  if (kv_state.num_blocks(block_type()) > 0) {
-    return std::vector<Block>{};
+  if (kv_state.num_blocks(partition_id()) > 0) {
+    return CacheGrowthReservation();
   }
   std::vector<Block> blocks = allocate(1);
   if (blocks.empty()) {
@@ -68,7 +77,7 @@ std::optional<std::vector<Block>> EmbeddingBlockManager::allocate_for_sequence(
                << exhaustion_message_;
     return std::nullopt;
   }
-  return blocks;
+  return CacheGrowthReservation(std::move(blocks));
 }
 
 Block EmbeddingBlockManager::allocate() {

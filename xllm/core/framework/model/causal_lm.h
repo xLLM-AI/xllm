@@ -125,8 +125,16 @@ class CausalLM : public torch::nn::Module, public Model {
 
   const torch::Tensor& d2t() const { return d2t_; }
 
+  virtual bool has_own_lm_head() const { return false; }
+
+  virtual void rotate_context_projection(CausalLM&) {}
   virtual void share_lm_head(CausalLM&) {}
   virtual void share_embed_tokens(CausalLM&) {}
+
+  void share_target_embed_and_head(CausalLM& target) {
+    share_lm_head(target);
+    share_embed_tokens(target);
+  }
 
   virtual void prepare_expert_weight(
       int32_t layer_id,
@@ -387,6 +395,13 @@ class CausalLMImpl : public CausalLM {
     } else {
       return CausalLM::get_word_embedding();
     }
+  }
+
+  bool has_own_lm_head() const override {
+    if constexpr (detail::has_own_lm_head<ModelType>::value) {
+      return model_->has_own_lm_head();
+    }
+    return false;
   }
 
   void share_lm_head(CausalLM& target_model) override {

@@ -137,14 +137,14 @@ class DFlash2Qwen3DecoderLayerImpl final : public layer::Qwen3DecoderLayerImpl {
         layer::DFlash2GroupedConv(args.hidden_size(),
                                   args.dflash2_conv_kernel_size(),
                                   args.dflash2_conv_group_size(),
-                                  context.num_speculative_tokens(),
+                                  context.num_decode_tokens_per_req(),
                                   options));
     mlp_conv_ = register_module(
         /*name=*/"mlp_conv",
         layer::DFlash2GroupedConv(args.hidden_size(),
                                   args.dflash2_conv_kernel_size(),
                                   args.dflash2_conv_group_size(),
-                                  context.num_speculative_tokens(),
+                                  context.num_decode_tokens_per_req(),
                                   options));
   }
 
@@ -211,7 +211,7 @@ class DFlash2Qwen3ModelImpl final
   explicit DFlash2Qwen3ModelImpl(const ModelContext& context)
       : Base(context.get_model_args()),
         parallel_args_(context.get_parallel_args()),
-        num_speculative_tokens_(context.num_speculative_tokens()) {
+        fia_next_tokens_(context.num_speculative_tokens()) {
     const ModelArgs& args = context.get_model_args();
     norm_ = register_module(/*name=*/"norm", layer::RMSNorm(context));
     layers_.reserve(args.n_layers());
@@ -255,7 +255,7 @@ class DFlash2Qwen3ModelImpl final
       metadata->is_causal = false;
       metadata->fia_sparse_mode = 4;
       metadata->fia_pre_tokens = sliding_window_ - 1;
-      metadata->fia_next_tokens = num_speculative_tokens_;
+      metadata->fia_next_tokens = fia_next_tokens_;
       local_params.attn_metadata = std::move(metadata);
     }
     return forward_impl(tokens, positions, kv_caches, local_params);
@@ -422,7 +422,7 @@ class DFlash2Qwen3ModelImpl final
   int64_t local_kv_heads_ = 0;
   double rms_norm_eps_ = 1e-6;
   int32_t sliding_window_ = -1;
-  int32_t num_speculative_tokens_ = 0;
+  int32_t fia_next_tokens_ = 0;
 };
 TORCH_MODULE(DFlash2Qwen3Model);
 

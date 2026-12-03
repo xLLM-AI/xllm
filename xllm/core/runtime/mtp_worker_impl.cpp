@@ -37,6 +37,7 @@ limitations under the License.
 #include "core/framework/config/model_config.h"
 #include "core/framework/eplb/eplb_utils.h"
 #include "core/framework/model/model_args.h"
+#include "core/framework/model/model_type.h"
 #include "core/framework/multimodal/mm_data.h"
 #include "core/kv_cache/block/block_utils.h"
 #include "core/kv_cache/layout/kv_cache_estimation.h"
@@ -54,7 +55,6 @@ limitations under the License.
 #include "core/layers/common/expanded_decode_metadata_builder.h"
 #include "core/platform/platform.h"
 #include "core/util/tensor_helper.h"
-#include "models/model_registry.h"
 #include "runtime/llm_worker_impl.h"
 #include "util/pretty_print.h"
 #include "util/slice.h"
@@ -145,41 +145,6 @@ void check_mtp_decode_states(
 }  // namespace
 
 template <typename TargetInput>
-void MTPWorkerImpl<TargetInput>::apply_draft_model_overrides(ModelArgs& args) {
-  ModelRegistry::configure_mtp_args(
-      args,
-      /*algorithm=*/"MTP",
-      /*is_draft_engine=*/true,
-      ModelConfig::is_python_model_impl(
-          ModelConfig::get_instance().model_impl()));
-
-#if !defined(USE_NPU)
-  if (args.num_nextn_predict_layers() != 0) {
-    static const std::unordered_map<std::string, std::string>
-        kModelTypeToMtpType = {
-            {"deepseek_v3", "deepseek_v3_mtp"},
-            {"deepseek_v32", "deepseek_v32_mtp"},
-            {"deepseek_v4", "deepseek_v4_mtp"},
-            {"glm_moe_dsa", "glm_moe_dsa_mtp"},
-            {"joyai_llm_flash", "joyai_llm_flash_mtp"},
-            {"mimo", "mimo_mtp"},
-            {"qwen3_5", "qwen3_5_mtp"},
-            {"qwen3_5_moe", "qwen3_5_moe_mtp"},
-            {"qwen3_5_text", "qwen3_5_mtp"},
-            {"qwen3_5_moe_text", "qwen3_5_moe_mtp"},
-        };
-    const std::string& current_type = args.model_type();
-    auto it = kModelTypeToMtpType.find(current_type);
-    if (it != kModelTypeToMtpType.end()) {
-      LOG(INFO) << "Overriding draft model_type from " << current_type << " to "
-                << it->second << " for speculative decoding";
-      args.model_type(it->second);
-    }
-  }
-#endif
-}
-
-template <typename TargetInput>
 runtime::Options MTPWorkerImpl<TargetInput>::draft_options(
     const runtime::Options& options) {
   runtime::Options draft_options = options;
@@ -264,53 +229,29 @@ bool MTPWorkerImpl<TargetInput>::init_model(
         draft_impl_->context_.get_model_args().model_type();
     combined_draft_execution_path_ =
         mtp_async::classify_combined_draft_execution_path(draft_model_type);
-    std::string resolved_draft_model_name;
-    std::string error_message;
-    CHECK(resolve_model_registration_name(
-        draft_model_type, &resolved_draft_model_name, &error_message))
-        << error_message;
-    const MtpModelCapabilities draft_capabilities =
-        ModelRegistry::get_mtp_capabilities(resolved_draft_model_name);
-    const bool is_python_draft = ModelConfig::is_python_model_impl(
-        draft_impl_->context_.get_model_impl());
-    const bool is_python_target =
-        ModelConfig::is_python_model_impl(context_.get_model_impl());
-    const bool legacy_tail = draft_capabilities.allow_tail_fallback &&
-                             (is_python_target || is_python_draft);
-    const bool full_target_replay =
-        draft_capabilities.native_draft_requires_accepted_span_replay &&
-        !legacy_tail;
-    if (full_target_replay) {
-      std::string resolved_target_model_name;
-      CHECK(resolve_model_registration_name(
-          context_.get_model_args().model_type(),
-          &resolved_target_model_name,
-          &error_message))
-          << error_message;
-      const MtpModelCapabilities target_capabilities =
-          ModelRegistry::get_mtp_capabilities(resolved_target_model_name);
-      const bool target_capable =
-          target_verify_mode_ == TargetSpecVerifyMode::CAUSAL_CHUNKED_PREFILL
-              ? target_capabilities.supports_causal_replay
-              : target_capabilities.supports_expanded_replay;
-      const bool replay_pair =
-          target_capable &&
-          target_capabilities.model_family != MtpModelFamily::NONE &&
-          target_capabilities.model_family == draft_capabilities.model_family;
-      CHECK(replay_pair && !is_python_target && !is_python_draft &&
-            (target_verify_mode_ ==
-                 TargetSpecVerifyMode::CAUSAL_CHUNKED_PREFILL ||
-             target_verify_mode_ == TargetSpecVerifyMode::EXPANDED_VERIFY))
-          << "Incompatible draft context update: target="
-          << context_.get_model_args().model_type()
+#if defined(USE_NPU) || defined(USE_MLU)
+    const bool native_models =
+        !ModelConfig::is_python_model_impl(context_.get_model_impl()) &&
+        !ModelConfig::is_python_model_impl(
+            draft_impl_->context_.get_model_impl());
+    const bool glm5_replay = is_glm5_next_family(draft_model_type);
+    full_target_replay_ = glm5_replay;
+#if defined(USE_MLU)
+    full_target_replay_ =
+        full_target_replay_ ||
+        (native_models && is_qwen3_5_mtp_model_type(draft_model_type));
+#endif
+    if (full_target_replay_) {
+      const auto& target_type = context_.get_model_args().model_type();
+      const bool compatible_target =
+          glm5_replay ? is_glm5_next_target_model_type(target_type)
+                      : is_qwen3_5_target_model_type(target_type);
+      CHECK(native_models && compatible_target)
+          << "Incompatible draft context update: target=" << target_type
           << ", draft=" << draft_model_type
           << ", verify_mode=" << static_cast<int32_t>(target_verify_mode_);
     }
-    draft_context_replay_policy_ = DraftContextReplayPolicy{
-        /*full_target_replay=*/full_target_replay,
-        /*num_speculative_tokens=*/
-        full_target_replay ? options_.num_speculative_tokens() : 1,
-        /*draft_position_offset=*/full_target_replay ? -1 : 0};
+#endif
     draft_prefix_policy_ = mtp_async::classify_draft_prefix_policy(
         target_verify_mode_, combined_draft_execution_path_);
   }
@@ -342,9 +283,7 @@ KVCacheShape MTPWorkerImpl<TargetInput>::draft_kv_cache_shape(
 
 template <typename TargetInput>
 bool MTPWorkerImpl<TargetInput>::requires_full_target_replay() const {
-  CHECK(draft_context_replay_policy_.has_value())
-      << "Draft context replay policy is not initialized.";
-  return draft_context_replay_policy_->full_target_replay;
+  return full_target_replay_;
 }
 
 template <typename TargetInput>
@@ -428,11 +367,6 @@ void MTPWorkerImpl<TargetInput>::ensure_spec_verify_control_block_table(
 }
 
 template <typename TargetInput>
-bool MTPWorkerImpl<TargetInput>::owns_npu_parallel_input_prepare() const {
-  return false;
-}
-
-template <typename TargetInput>
 void MTPWorkerImpl<TargetInput>::finalize_forward(
     ForwardOutput& output,
     ForwardInputs forward_inputs) {
@@ -490,14 +424,14 @@ std::optional<ForwardOutput> MTPWorkerImpl<TargetInput>::step_empty(
     finalize_forward(*output, std::move(forward_inputs));
     return output;
   } else {
+    const int32_t num_speculative_tokens = options_.num_speculative_tokens();
+    const int32_t replay_width =
+        full_target_replay_ ? num_speculative_tokens + 1 : 2;
     ForwardInputs forward_inputs;
-    forward_inputs.draft_forward_inputs.resize(
-        options_.num_speculative_tokens());
+    forward_inputs.draft_forward_inputs.resize(num_speculative_tokens);
     std::vector<ForwardOutput> draft_outputs;
-    draft_outputs.reserve(options_.num_speculative_tokens());
+    draft_outputs.reserve(num_speculative_tokens);
 
-    CHECK(draft_context_replay_policy_.has_value())
-        << "Draft context replay policy is not initialized.";
     if (use_prelaunched_first_draft) {
       draft_outputs.emplace_back(
           std::move(pending_draft_context_.output.value()));
@@ -507,9 +441,8 @@ std::optional<ForwardOutput> MTPWorkerImpl<TargetInput>::step_empty(
     } else {
       LlmForwardInput draft_extend_input = make_llm_draft_input(
           input, draft_impl_->uses_shared_static_kv_cache());
-      scale_speculative_parallel_token_counts(
-          draft_extend_input.input_params,
-          draft_context_replay_policy_->num_speculative_tokens);
+      scale_decode_parallel_token_counts(draft_extend_input.input_params,
+                                         replay_width);
       draft_outputs.emplace_back(
           run_worker_no_sync_impl(*draft_impl_,
                                   draft_extend_input,
@@ -519,7 +452,7 @@ std::optional<ForwardOutput> MTPWorkerImpl<TargetInput>::step_empty(
               .value());
     }
 
-    for (int32_t i = 1; i < options_.num_speculative_tokens(); ++i) {
+    for (int32_t i = 1; i < num_speculative_tokens; ++i) {
       LlmForwardInput draft_input = make_llm_draft_input(
           input, draft_impl_->uses_shared_static_kv_cache());
       draft_outputs.emplace_back(
@@ -532,8 +465,8 @@ std::optional<ForwardOutput> MTPWorkerImpl<TargetInput>::step_empty(
     }
 
     TargetInput new_input = input.clone();
-    scale_speculative_parallel_token_counts(new_input.input_params,
-                                            options_.num_speculative_tokens());
+    scale_decode_parallel_token_counts(new_input.input_params,
+                                       num_speculative_tokens + 1);
     ForwardOutput output =
         run_worker_no_sync_impl(*impl_,
                                 new_input,
@@ -550,9 +483,8 @@ std::optional<ForwardOutput> MTPWorkerImpl<TargetInput>::step_empty(
     if (can_prelaunch_next_first_draft(input)) {
       LlmForwardInput next_first_draft_input = make_llm_draft_input(
           input, draft_impl_->uses_shared_static_kv_cache());
-      scale_parallel_token_counts(
-          next_first_draft_input.input_params.parallel,
-          draft_context_replay_policy_->num_speculative_tokens + 1);
+      scale_parallel_token_counts(next_first_draft_input.input_params.parallel,
+                                  replay_width);
       submit_pending_first_draft(input, std::move(next_first_draft_input));
     }
     return output;
@@ -979,7 +911,7 @@ std::optional<ForwardOutput> MTPWorkerImpl<TargetInput>::step_decode(
                                   draft_sampling_params.sampling_mode());
       this->draft_vocab_.remap(draft_sample);
     }
-    if (draft_idx == num_speculative_tokens - 1) {
+    if (is_final_draft) {
       continue;
     }
 
@@ -1514,8 +1446,7 @@ bool MTPWorkerImpl<TargetInput>::uses_verifier_conditioned_draft_prefix()
 #if defined(USE_NPU)
   return draft_prefix_policy_ ==
              mtp_async::DraftPrefixPolicy::VERIFIER_CONDITIONED_FIRST_PASS &&
-         ModelConfig::is_python_model_impl(
-             ModelConfig::get_instance().model_impl()) &&
+         ModelConfig::is_python_model_impl(context_.get_model_impl()) &&
          KernelConfig::get_instance().npu_kernel_backend() == "TORCH" &&
          parallel_args_.dp_size() == 1 && parallel_args_.cp_size() == 1 &&
          parallel_args_.kv_split_size_effective() == 1 &&
@@ -1879,8 +1810,7 @@ void MTPWorkerImpl<TargetInput>::prepare_validate_inputs(
   const bool chunked_verify =
       target_verify_mode_ != TargetSpecVerifyMode::GENERIC;
   const DecodeExpansionOptions decode_options{
-      {.num_speculative_tokens = options_.num_speculative_tokens(),
-       .per_request = chunked_verify},
+      {.query_width = num_val_tokens, .per_request = chunked_verify},
       logical_block_size};
   DecodeBuildBuffers buf = expand_decode_inputs(batch_ctx, decode_options);
 
@@ -1917,8 +1847,7 @@ void MTPWorkerImpl<TargetInput>::prepare_validate_inputs(
                                     device_,
                                     stable_indices);
 
-  scale_speculative_parallel_token_counts(
-      input_params, decode_options.num_speculative_tokens);
+  scale_decode_parallel_token_counts(input_params, decode_options.query_width);
 
   std::vector<int32_t> accepted_prefix_lengths;
   if (chunked_verify) {
@@ -2185,9 +2114,8 @@ void MTPWorkerImpl<TargetInput>::prepare_draft_extend_inputs(
                          extend_input.sampling_params);
   extend_input.runtime.metadata_ready_event.reset();
   extend_input.runtime.device_tensors_ready = false;
-  if (requires_full_target_replay()) {
-    const int32_t uniform_width =
-        draft_context_replay_policy_->num_speculative_tokens + 1;
+  if (full_target_replay_) {
+    const int32_t uniform_width = options_.num_speculative_tokens() + 1;
     auto& input_params = extend_input.input_params;
     DecodeBatchContext batch_ctx = make_decode_batch_context(base_input);
     const torch::Tensor placeholder = embedding_cache_->embedding_placeholder();
@@ -2495,11 +2423,11 @@ void MTPWorkerImpl<TargetInput>::prepare_draft_inputs(
   c10::StreamGuard stream_guard = prepare_stream_->set_stream_guard();
   draft_input =
       make_llm_draft_input(input, draft_impl_->uses_shared_static_kv_cache());
-  if (requires_full_target_replay()) {
+  if (full_target_replay_) {
     // The first replay proposal consumed the target hidden at
     // current_position - 1; recursive proposals advance from that draft
     // position, while target validation keeps the unshifted template.
-    position_offset += draft_context_replay_policy_->draft_position_offset;
+    --position_offset;
     draft_input.input_params.attn_metadata.reset();
   }
   prepare_draft_sampling(options_.enable_probabilistic_draft(),

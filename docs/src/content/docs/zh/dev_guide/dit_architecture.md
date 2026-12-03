@@ -113,7 +113,7 @@ loader；张量分布复用并行线性层和 collective。复用 mixin 前，�
 ### MiniMax-H3 的具体边界
 
 当前 H3 pipeline 要求 batch size 为 1，每个 prompt 生成一个视频。条件输入契约见
-[H3 使用文档](/zh/cookbook/diffusion_models/minimax_h3/minimax_h3/)。
+[H3 使用文档](/zh/cookbook/diffusion_models/minimax/minimax_h3/)。
 `prepare_conditioning()` 在去噪前完成已有特征的投影/refiner 和 rotary 数据准备，
 不会对原始 prompt 执行分词或文本编码。
 

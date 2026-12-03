@@ -40,14 +40,10 @@ class MegaMoeCommResource;
 #endif
 
 namespace detail {
-int64_t python_mega_moe_max_num_tokens_per_rank(int64_t max_seqs_per_batch,
-                                                int64_t num_speculative_tokens,
-                                                int64_t dp_size);
-
-int64_t python_qwen3_5_mega_moe_max_num_tokens_per_rank(
-    int64_t max_tokens_per_batch,
+int64_t python_mega_moe_max_num_tokens_per_rank(
     int64_t max_seqs_per_batch,
-    int64_t num_speculative_tokens);
+    int64_t num_decode_tokens_per_req,
+    int64_t dp_size);
 }  // namespace detail
 
 // Inherits CausalVLM so that ``--backend vlm --model_impl python`` can route a
@@ -92,12 +88,6 @@ class __attribute__((visibility("hidden"))) PyCausalLM : public CausalVLM {
                        const torch::Tensor& seleted_idxes,
                        torch::Tensor& out_hidden) override;
 
-  ModelOutput write_context_kv(const torch::Tensor& target_hidden,
-                               const torch::Tensor& positions,
-                               const torch::Tensor& device_cache_slots,
-                               std::vector<KVCache>& kv_caches,
-                               const ModelParamsView& input_params) override;
-
   DFlash2CandidateOutput dflash2_candidates(
       const torch::Tensor& hidden_states,
       const torch::Tensor& unary_logits,
@@ -117,6 +107,8 @@ class __attribute__((visibility("hidden"))) PyCausalLM : public CausalVLM {
   void update_expert_weight(int32_t layer_id) override;
   bool last_prepare_expert_weight_ok(int32_t layer_id) const override;
 
+  bool has_own_lm_head() const override;
+  void rotate_context_projection(CausalLM& target) override;
   void share_lm_head(CausalLM& target) override;
   void share_embed_tokens(CausalLM& target) override;
 
@@ -137,17 +129,14 @@ class __attribute__((visibility("hidden"))) PyCausalLM : public CausalVLM {
 
   pybind11::object& python_model() { return py_model_; }
   const pybind11::object& config_dict() const { return config_dict_; }
-  void set_context_kv_graph_runner(pybind11::object runner) {
-    context_kv_graph_runner_ = std::move(runner);
-  }
   int64_t cp_size() const { return cp_size_; }
   int64_t kv_split_size() const { return kv_split_size_; }
   int64_t kv_split_rank() const { return kv_split_rank_; }
 
  private:
   pybind11::dict build_config_dict(const ModelContext& context) const;
-  const pybind11::object& get_or_build_python_kv_caches(
-      std::vector<KVCache>& kv_caches);
+
+  void call_draft_method(const char* method, CausalLM& target);
 
   ModelArgs model_args_;
   std::string python_model_name_;
@@ -180,8 +169,6 @@ class __attribute__((visibility("hidden"))) PyCausalLM : public CausalVLM {
 
   pybind11::object py_model_;
   pybind11::object config_dict_;
-  pybind11::object python_kv_caches_;
-  pybind11::object context_kv_graph_runner_;
   std::unordered_map<int32_t, bool> last_prepare_expert_weight_ok_;
   c10::intrusive_ptr<c10d::Work> eplb_p2p_work_;
 

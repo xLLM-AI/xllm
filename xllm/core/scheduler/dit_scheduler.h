@@ -41,7 +41,8 @@ namespace xllm {
 
 class DiTAsyncResponseProcessor final {
  public:
-  explicit DiTAsyncResponseProcessor(bool disable_log_stats = false);
+  DiTAsyncResponseProcessor(int32_t num_response_handling_threads,
+                            bool disable_log_stats);
   ~DiTAsyncResponseProcessor();
 
   void process_completed_request(std::shared_ptr<DiTRequest> request);
@@ -67,6 +68,7 @@ class DiTScheduler : public SchedulerBase {
   struct Options {
     // the request per batch
     PROPERTY(int32_t, max_request_per_batch) = 4;
+    PROPERTY(int32_t, num_response_handling_threads) = 4;
     PROPERTY(bool, disable_log_stats) = false;
   };
 

@@ -165,6 +165,7 @@ export default defineConfig({
 								'xllm_service/overview',
 								'xllm_service/getting_started',
 								'xllm_service/kv_events',
+								'xllm_service/kv_events_validation',
 							],
 						},
 					],
@@ -331,6 +332,18 @@ export default defineConfig({
 											label: 'Qwen-Image',
 											translations: { 'zh-CN': 'Qwen-Image' },
 											slug: 'cookbook/diffusion_models/qwen_image/qwen_image',
+										},
+									],
+								},
+								{
+									label: 'MiniMax',
+									translations: { 'zh-CN': 'MiniMax' },
+									collapsed: true,
+									items: [
+										{
+											label: 'MiniMax-H3',
+											translations: { 'zh-CN': 'MiniMax-H3' },
+											slug: 'cookbook/diffusion_models/minimax/minimax_h3',
 										},
 									],
 								},

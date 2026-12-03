@@ -20,6 +20,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/kv_cache/block/block_manager_impl.h"
+#include "core/kv_cache/layout/recurrent_state_growth_plan.h"
 #include "util/hash_util.h"
 
 namespace xllm {
@@ -44,10 +45,19 @@ class LinearStateBlockManager final : public BlockManagerImpl {
   explicit LinearStateBlockManager(BlockManager::Options options);
   ~LinearStateBlockManager() override = default;
 
-  std::optional<std::vector<Block>> allocate_for_sequence(
+  CacheBlockGrowthRequirements cache_growth_requirements(
+      const Sequence& sequence,
+      const KVCacheState& kv_state,
+      size_t num_tokens) const override;
+
+  std::optional<CacheGrowthReservation> reserve_for_sequence(
       Sequence* seq,
-      KVCacheState& kv_state,
+      const KVCacheState& kv_state,
       size_t num_tokens) override;
+
+  void commit_for_sequence(Sequence* seq,
+                           KVCacheState& kv_state,
+                           const CacheGrowthReservation& reserved) override;
 
   using BlockManagerImpl::allocate;
   Block allocate() override;
@@ -68,6 +78,10 @@ class LinearStateBlockManager final : public BlockManagerImpl {
   using BlockManagerImpl::cache;
 
  private:
+  RecurrentStateGrowthPlan plan_state_growth(
+      const Sequence& sequence,
+      const KVCacheState& kv_state) const;
+
   // Grants the test peer access to the inherited prefix_cache_ so unit tests
   // can assert by-hash checkpoint presence/lookup directly, mirroring how KV
   // unit tests assert against PrefixCache::find / contains. Production never

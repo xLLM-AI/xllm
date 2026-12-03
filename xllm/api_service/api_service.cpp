@@ -26,6 +26,7 @@ limitations under the License.
 
 #include <charconv>
 #include <limits>
+#include <type_traits>
 #include <utility>
 
 #include "api_service/anthropic_request_utils.h"
@@ -398,8 +399,22 @@ void media_generation_http_impl(std::unique_ptr<Service>& service,
   google::protobuf::io::LimitingInputStream json_stream(
       &attachment_stream, static_cast<int64_t>(json_content_length));
   std::string error;
-  json2pb::Json2PbOptions options;
-  if (!json2pb::JsonToProtoMessage(&json_stream, req_pb, options, &error)) {
+  bool parsed = false;
+  if constexpr (std::is_same_v<typename CallT::ReqType,
+                               proto::VideoGenerationRequest>) {
+    // ProtoJSON honors explicit field names and rejects misspelled cache
+    // options.
+    std::string body;
+    attachment.copy_to(&body, json_content_length);
+    const auto status =
+        google::protobuf::util::JsonStringToMessage(body, req_pb);
+    parsed = status.ok();
+    error = status.ToString();
+  } else {
+    json2pb::Json2PbOptions options;
+    parsed = json2pb::JsonToProtoMessage(&json_stream, req_pb, options, &error);
+  }
+  if (!parsed) {
     ctrl->SetFailed(error);
     LOG(ERROR) << "parse json to proto failed: " << error;
     return;

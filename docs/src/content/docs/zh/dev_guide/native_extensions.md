@@ -10,14 +10,26 @@ xLLM 构建一同安装的 SDK 进行构建，且二者的构建版本必须完�
 
 ## 构建 SDK
 
+构建 xLLM 和扩展需要 CMake 3.27 或更新版本。
 xLLM 的标准安装包含 C++ 头文件和 CMake 包 `XLLMNative`。构建并安装 xLLM 时，
 设备、Torch、编译器和 C++ ABI 设置必须与扩展保持一致：
 
 ```sh
-cmake -S . -B build -DUSE_NPU=ON -DUSE_CXX11_ABI=OFF
-cmake --build build --target xllm
-cmake --install build --prefix /opt/xllm
+python setup.py install --dev
 ```
+
+生成的 wheel 同时包含运行程序、`xllm/include/` 下的头文件（包括生成头文件）和
+`xllm/lib/cmake/XLLMNative/` 下的 CMake 配置。`--dev` 使用 `-O1` 编译；发布构建可省略
+该参数，同样会包含 SDK。安装后，将 Python 包目录加入扩展项目的 `CMAKE_PREFIX_PATH`：
+
+```sh
+XLLM_PREFIX=$(python -I -c 'import importlib.util; print(next(iter(importlib.util.find_spec("xllm").submodule_search_locations)))')
+cmake -S /path/to/extension -B /path/to/extension/build -DCMAKE_PREFIX_PATH="$XLLM_PREFIX"
+```
+
+Torch、glog、gflags、Folly、Boost、Protobuf、Abseil 和 nlohmann_json 仍需由扩展的构建环境提供。
+直接使用 CMake 构建时，
+也可以运行 `cmake --install <构建目录> --prefix /opt/xllm` 安装相同的 SDK。
 
 从源码归档构建发布版本时，应传入构建扩展时使用的确切源码修订版本，例如
 `-DNATIVE_LIBRARY_BUILD_REVISION=0123456789abcdef`。构建发布包时，不能将此值保留为
@@ -38,6 +50,7 @@ Neuware SDK 和 torch_mlu 包路径。对于 MUSA 构建，需要将 `MUSA_HOME`
 中使用一次描述符宏，并使用与内置实现相同的静态注册宏：
 
 ```cmake
+cmake_minimum_required(VERSION 3.27)
 find_package(XLLMNative CONFIG REQUIRED)
 add_library(example_executor SHARED example_executor.cpp)
 target_link_libraries(example_executor PRIVATE XLLM::native_extension)

@@ -2,6 +2,50 @@ include(cc_test)
 
 cc_test(
   NAME
+    cache_restore_test
+  CPU_ONLY
+  SRCS
+    cache_restore_test.cpp
+  DEPS
+    :cache_restore
+    GTest::gtest_main
+)
+
+cc_test(
+  NAME
+    recurrent_state_growth_plan_test
+  CPU_ONLY
+  SRCS
+    recurrent_state_growth_plan_test.cpp
+  DEPS
+    :recurrent_state_growth_plan
+    GTest::gtest_main
+)
+
+cc_test(
+  NAME
+    sliding_window_retention_test
+  CPU_ONLY
+  SRCS
+    sliding_window_retention_test.cpp
+  DEPS
+    :sliding_window_retention
+    GTest::gtest_main
+)
+
+cc_test(
+  NAME
+    history_growth_plan_test
+  CPU_ONLY
+  SRCS
+    history_growth_plan_test.cpp
+  DEPS
+    :history_growth_plan
+    GTest::gtest_main
+)
+
+cc_test(
+  NAME
     recurrent_cache_partition_test
   CPU_ONLY
   SRCS
@@ -66,7 +110,6 @@ cc_test(
     kv_cache_estimation_test.cpp
   DEPS
     :kv_cache_estimation
-    $<$<BOOL:${USE_NPU}>:models>
     GTest::gtest_main
 )
 target_link_libraries(kv_cache_estimation_test

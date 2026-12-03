@@ -35,11 +35,10 @@ limitations under the License.
 #include <utility>
 
 #include "common/metrics.h"
-#include "core/distributed_runtime/spawn_worker_server/spawn_worker_protocol.h"
+#include "core/distributed_runtime/spawn_worker_protocol.h"
 #include "core/framework/config/eplb_config.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/kernel_config.h"
-#include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/service_config.h"
@@ -90,14 +89,7 @@ void WorkerServer::create_server(const runtime::Options& options,
             options.enable_graph_mode_decode_no_padding())
         .enable_prefill_piecewise_graph(
             options.enable_prefill_piecewise_graph())
-        .max_tokens_for_graph_mode(options.max_tokens_for_graph_mode())
-        // Offline workers receive graph settings through runtime::Options, and
-        // the multimodal encoder graph has no slot there or in the spawn
-        // protocol. Leaving the gflags in force here would capture on a
-        // setting the offline caller can neither reach nor size, so the
-        // encoder stays eager on this path. Every offline worker evaluates
-        // this branch, so all ranks agree.
-        .enable_graph_mm_encoder(/*enable_graph_mm_encoder=*/false);
+        .max_tokens_for_graph_mode(options.max_tokens_for_graph_mode());
   }
 #if defined(USE_NPU)
   KernelConfig::get_instance().npu_kernel_backend(options.npu_kernel_backend());
@@ -182,13 +174,18 @@ void WorkerServer::create_server(const runtime::Options& options,
         options.text_encoder_tp_size());
     comm = std::move(dit_comm);
   } else {
-    auto common_comm =
-        std::make_unique<CollectiveCommunicator>(worker_global_rank,
-                                                 world_size,
-                                                 dp_size,
-                                                 ep_size,
-                                                 cp_size,
-                                                 options.eplb_worker_config());
+    auto common_comm = std::make_unique<CollectiveCommunicator>(
+        worker_global_rank,
+        world_size,
+        dp_size,
+        ep_size,
+        cp_size,
+        options.eplb_worker_config(),
+        CollectiveTopologyOptions{
+            .kv_split_size = options.kv_split_size(),
+            .layerwise_split_size = options.layerwise_split_size(),
+            .enable_mm_encoder_dp = options.enable_mm_encoder_dp(),
+            .model_impl = options.model_impl()});
     comm = std::move(common_comm);
   }
 
@@ -288,6 +285,10 @@ void WorkerServer::create_spawn_server(int32_t local_rank,
   const char* num_speculative_tokens_ptr = num_speculative_tokens_str.c_str();
   std::string speculative_algorithm_str = options.speculative_algorithm();
   const char* speculative_algorithm_ptr = speculative_algorithm_str.c_str();
+  const char* enable_graph_double_buffer_ptr =
+      options.enable_graph_double_buffer() ? "1" : "0";
+  const std::string graph_decode_batch_size_limit_str =
+      std::to_string(options.acl_graph_decode_batch_size_limit());
   std::string enable_graph_str = std::to_string(options.enable_graph());
   const char* enable_graph_ptr = enable_graph_str.c_str();
   std::string enable_graph_mode_decode_no_padding_str =
@@ -317,9 +318,12 @@ void WorkerServer::create_spawn_server(int32_t local_rank,
   const char* ep_size_ptr = ep_size_str.c_str();
   std::string cp_size_str = std::to_string(options.cp_size());
   const char* cp_size_ptr = cp_size_str.c_str();
-  std::string kv_split_size_str =
-      std::to_string(::xllm::ParallelConfig::get_instance().kv_split_size());
+  std::string kv_split_size_str = std::to_string(options.kv_split_size());
   const char* kv_split_size_ptr = kv_split_size_str.c_str();
+  const std::string layerwise_split_size_str =
+      std::to_string(options.layerwise_split_size());
+  const char* enable_mm_encoder_dp_ptr =
+      options.enable_mm_encoder_dp() ? "1" : "0";
   std::string tp_size_str = std::to_string(options.tp_size());
   const char* tp_size_ptr = tp_size_str.c_str();
   std::string sp_size_str = std::to_string(options.sp_size());
@@ -329,8 +333,7 @@ void WorkerServer::create_spawn_server(int32_t local_rank,
   std::string text_encoder_tp_size_str =
       std::to_string(options.text_encoder_tp_size());
   const char* text_encoder_tp_size_ptr = text_encoder_tp_size_str.c_str();
-  const std::string& indexer_cache_dtype =
-      KVCacheConfig::get_instance().indexer_cache_dtype();
+  const std::string& indexer_cache_dtype = options.indexer_cache_dtype();
   const char* indexer_cache_dtype_ptr = indexer_cache_dtype.c_str();
   std::string enable_mtp_draft_body_tp1_str =
       std::to_string(options.enable_mtp_draft_body_tp1());
@@ -351,11 +354,12 @@ void WorkerServer::create_spawn_server(int32_t local_rank,
   const char* dp_fair_token_budget_ptr =
       options.enable_dp_fair_token_budget() ? "1" : "0";
   const std::string vae_size_str = std::to_string(options.vae_size());
+  // A null entry here would truncate the graph arguments that follow.
   const char* vae_size_ptr =
       worker_type == WorkerType::DIT &&
               ModelConfig::is_python_model_impl(options.model_impl())
           ? vae_size_str.c_str()
-          : nullptr;
+          : "1";
   const char* worker_type_ptr = worker_type.to_string();
   std::string spawn_worker_bin_path =
       options.spawn_worker_path() + "/spawn_worker";
@@ -417,9 +421,16 @@ void WorkerServer::create_spawn_server(int32_t local_rank,
                         chunked_prefill_ptr,
                         dp_fair_token_budget_ptr,
                         vae_size_ptr,
+                        enable_graph_double_buffer_ptr,
+                        graph_decode_batch_size_limit_str.c_str(),
+                        layerwise_split_size_str.c_str(),
+                        enable_mm_encoder_dp_ptr,
+                        options.enable_graph_vmm_pool() ? "1" : "0",
+                        options.enable_prefix_cache() ? "1" : "0",
+                        options.enable_fia_decode() ? "1" : "0",
                         nullptr};
   static_assert(std::size(argv) ==
-                spawn_worker_protocol::kVaeSizeArgumentIndex + 2);
+                spawn_worker_protocol::kEnableFiaDecodeArgumentIndex + 2);
   pid_t pid;
   int status = posix_spawnp(
       &pid, argv[0], nullptr, nullptr, const_cast<char**>(argv), environ);

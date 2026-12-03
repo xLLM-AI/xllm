@@ -20,6 +20,7 @@ limitations under the License.
 #include <string>
 
 #include "core/common/macros.h"
+#include "core/framework/config/cache_dit_config.h"
 #include "core/framework/config/option_category.h"
 
 namespace xllm {
@@ -43,6 +44,8 @@ class DiTConfig final {
         "DiT MODEL OPTIONS",
         {"max_requests_per_batch",
          "dit_cache_policy",
+         "enable_cache_dit",
+         "cache_dit_config",
          "dit_cache_warmup_steps",
          "dit_cache_n_derivatives",
          "dit_cache_skip_interval_steps",
@@ -69,6 +72,10 @@ class DiTConfig final {
   }
 
   PROPERTY(int32_t, max_requests_per_batch) = 1;
+
+  PROPERTY(bool, enable_cache_dit) = false;
+  PROPERTY(std::string, cache_dit_config);
+  PROPERTY(CacheDiTConfig, cache_dit_params);
 
   PROPERTY(std::string, dit_cache_policy) = "TaylorSeer";
 

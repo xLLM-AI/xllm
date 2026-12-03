@@ -29,7 +29,6 @@ limitations under the License.
 #include <utility>
 
 #include "common/metrics.h"
-#include "core/framework/config/execution_config.h"
 #include "core/framework/model/causal_lm.h"
 #include "core/framework/model/model_type.h"
 #include "core/framework/sampling/logits_processor.h"
@@ -50,7 +49,6 @@ std::pair<torch::Tensor, torch::Tensor> sample_dflash2_path(
     torch::Tensor gumbel_noise,
     int64_t vocab_size) {
   CHECK_EQ(candidates.candidate_ids.dim(), 3);
-  CHECK_EQ(candidates.edge_logits.dim(), 4);
   const int64_t batch_size = candidates.candidate_ids.size(0);
   const int64_t num_steps = candidates.candidate_ids.size(1);
   const int64_t top_k = candidates.candidate_ids.size(2);
@@ -88,8 +86,10 @@ std::pair<torch::Tensor, torch::Tensor> sample_dflash2_path(
 
   torch::Tensor greedy_rows;
   torch::Tensor zero_log_probs;
-  if (is_probabilistic_draft &&
-      sampling_params.sampling_mode() == SamplingMode::MIXED) {
+  const bool use_mixed_sampling =
+      is_probabilistic_draft &&
+      sampling_params.sampling_mode() == SamplingMode::MIXED;
+  if (use_mixed_sampling) {
     greedy_rows = greedy_mask(sampling_params, device);
     zero_log_probs = torch::zeros({batch_size, 1}, float_options);
   }
@@ -115,7 +115,7 @@ std::pair<torch::Tensor, torch::Tensor> sample_dflash2_path(
         index_select_2d(step_candidates, /*dim=*/1, sampled_indices);
     if (is_probabilistic_draft) {
       torch::Tensor step_log_probs = row_log_probs;
-      if (sampling_params.sampling_mode() == SamplingMode::MIXED) {
+      if (use_mixed_sampling) {
         // Greedy rows embed a log-space one-hot (q = 1).
         torch::Tensor one_hot =
             torch::full({batch_size, top_k},
@@ -137,19 +137,13 @@ std::pair<torch::Tensor, torch::Tensor> sample_dflash2_path(
 
 }  // namespace
 
-void DFlash2WorkerImpl::apply_draft_model_overrides(ModelArgs& args) {
-  args.layers_to_capture({});
-  args.model_type(/*value=*/"DFlash2DraftModel");
-}
-
 bool DFlash2WorkerImpl::init_model(const std::string& model_weights_path,
                                    int32_t random_seed,
                                    MasterStatus master_status) {
   const bool result = DFlashWorkerImpl::init_model(
       model_weights_path, random_seed, master_status);
   if (result && draft_impl_->get_status() == WorkerImpl::Status::LOADED) {
-    CHECK(!target_is_hybrid_recurrent_ ||
-          ::xllm::ExecutionConfig::get_instance().enable_graph())
+    CHECK(!target_is_hybrid_recurrent_ || impl_->options().enable_graph())
         << "DFlash2 with a hybrid recurrent target requires ACL Graph: the "
            "expanded spec-verify replay path preserves the accepted GDN "
            "checkpoint, while eager validation is not lossless.";

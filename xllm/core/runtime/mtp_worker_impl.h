@@ -47,7 +47,6 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl<TargetInput> {
 
  protected:
   static runtime::Options draft_options(const runtime::Options& options);
-  void apply_draft_model_overrides(ModelArgs& args) override;
 
   MTPWorkerImpl(const ParallelArgs& parallel_args,
                 const torch::Device& device,
@@ -78,9 +77,6 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl<TargetInput> {
   using DraftModelSpecWorkerImpl<TargetInput>::maybe_broadcast_spec_tokens;
   using DraftModelSpecWorkerImpl<TargetInput>::logical_block_size;
   using DraftModelSpecWorkerImpl<TargetInput>::update_decode_step_input;
-
-  // MTP composite: leaves own model-specific NPU input preparation.
-  bool owns_npu_parallel_input_prepare() const override;
 
   std::optional<ForwardOutput> step_prefill(const TargetInput& input) override;
   std::optional<ForwardOutput> step_decode(const TargetInput& inputs) override;
@@ -245,12 +241,7 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl<TargetInput> {
       mtp_async::CombinedDraftExecutionPath::UNSUPPORTED;
   mtp_async::DraftPrefixPolicy draft_prefix_policy_ =
       mtp_async::DraftPrefixPolicy::TAIL_REPAIR;
-  struct DraftContextReplayPolicy {
-    bool full_target_replay;
-    int32_t num_speculative_tokens;
-    int32_t draft_position_offset;
-  };
-  std::optional<DraftContextReplayPolicy> draft_context_replay_policy_;
+  bool full_target_replay_ = false;
 
   CachedDeviceIndices logits_indices_;
 

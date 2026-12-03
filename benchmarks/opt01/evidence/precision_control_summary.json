@@ -1,0 +1,84 @@
+{
+  "source": "1a14ec81b61aa651606924391b0aef0a2f9f98ed",
+  "scope": "All 28 VL and 30 dense GSM answer/score differences; 40 deterministic balanced MMBench score differences (10 per CN/EN and A-win/B-win cell). Does not replace full scores or establish every batched difference cause.",
+  "groups": {
+    "vl": {
+      "0_vs_1": {
+        "samples": 68,
+        "equal_full_responses": 68,
+        "different_keys": []
+      },
+      "0_vs_2": {
+        "samples": 68,
+        "equal_full_responses": 68,
+        "different_keys": []
+      },
+      "1_vs_2": {
+        "samples": 68,
+        "equal_full_responses": 68,
+        "different_keys": []
+      }
+    },
+    "dense": {
+      "0_vs_1": {
+        "samples": 30,
+        "equal_full_responses": 30,
+        "different_keys": []
+      },
+      "0_vs_2": {
+        "samples": 30,
+        "equal_full_responses": 30,
+        "different_keys": []
+      },
+      "1_vs_2": {
+        "samples": 30,
+        "equal_full_responses": 30,
+        "different_keys": []
+      }
+    }
+  },
+  "direct_attention": {
+    "prefill_requests": 68,
+    "startup_prefills": 5,
+    "startup_token_counts_from_log": [
+      256,
+      210,
+      798,
+      2366,
+      2366
+    ],
+    "layer_calls": 2628,
+    "requested_layer_calls": 2448,
+    "startup_layer_calls": 180,
+    "max_abs_q_k_v_attention": [
+      0,
+      0,
+      0,
+      0
+    ],
+    "changed_elements": [
+      0,
+      0,
+      0,
+      0
+    ],
+    "requested_token_sequence_matches_all_API_inputs": true,
+    "graph": false,
+    "installed_source_restored": true,
+    "installed_source_sha256": "1767cd98458849b2b198abe8e94632f1e8ff94bd586aa39cecda39869aa32855",
+    "original_controller_exit": 1,
+    "original_failure": "diagnostic incorrectly assumed no startup prefill forwards",
+    "tolerance_unchanged": "atol=rtol=0; no request or tensor comparison excluded"
+  },
+  "all_sequential_full_responses_equal": true,
+  "original_full_scores_preserved": true,
+  "case_plan": "precision_control_cases.json",
+  "raw_archive_sha256": "719519e86a72afcd3c8d74ae29a870617cd8a33bfa5dffb8c9a512192337e062",
+  "sampling": {
+    "seed": 91003,
+    "VL_GSM_all_answer_differences": 28,
+    "dense_GSM_all_answer_differences": 30,
+    "MMBench_balanced_score_difference_subset": 40,
+    "does_not_cover_all_MMBench_differences": true
+  }
+}

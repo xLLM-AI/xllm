@@ -36,10 +36,8 @@ Qwen3HybridDecoderLayerImplBase::Qwen3HybridDecoderLayerImplBase(
 
   // Initialize attention layers
   if (use_full_attention) {
-    attention_ = register_module(
-        "self_attn",
-        Qwen3NextAttention(
-            model_args, quant_args, parallel_args, options, layer_id));
+    attention_ =
+        register_module("self_attn", Qwen3NextAttention(context, layer_id));
   } else {
     linear_attention_ =
         register_module("linear_attn", std::move(linear_attention_module));

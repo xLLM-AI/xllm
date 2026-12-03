@@ -25,8 +25,9 @@ limitations under the License.
 #include <vector>
 
 #include "common/metrics.h"
-#include "core/framework/config/execution_config.h"
 #include "core/framework/config/kernel_config.h"
+#include "core/framework/config/model_config.h"
+#include "core/framework/config/speculative_config.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/sampling/sampling_params.h"
 #include "core/framework/speculative/spec_verify.h"
@@ -101,23 +102,21 @@ std::vector<int64_t> build_accepted_context_rows(
 }  // namespace
 
 bool DFlashWorkerImpl::prepare_parallel_draft_metadata(
-    LlmForwardInput& query_input,
-    const DecodeExpansionOptions& decode_options) {
+    LlmForwardInput& query_input) {
   auto& params = query_input.input_params;
-  scale_speculative_parallel_token_counts(
-      params, decode_options.num_speculative_tokens);
+  scale_decode_parallel_token_counts(params, decode_options_.query_width);
   if (!draft_needs_dummy_tokens_) {
     return false;
   }
   std::replace(params.parallel.dp_global_token_nums.begin(),
                params.parallel.dp_global_token_nums.end(),
                0,
-               decode_options.num_speculative_tokens + 1);
+               decode_options_.query_width);
   if (params.meta.num_sequences != 0) {
     return false;
   }
 
-  build_idle_decode_input(query_input, decode_options);
+  build_idle_decode_input(query_input, decode_options_);
   params.meta.actual_num_sequences = 0;
   query_input.runtime.input_host_buffer_has_layout = false;
   c10::StreamGuard stream_guard = prepare_stream_->set_stream_guard();
@@ -159,11 +158,6 @@ void DFlashWorkerImpl::apply_target_model_overrides(ModelArgs& args) const {
       read_capture_layer_ids(options_.draft_model_path().value()));
 }
 
-void DFlashWorkerImpl::apply_draft_model_overrides(ModelArgs& args) {
-  args.layers_to_capture({});
-  args.model_type(/*model_type=*/"DFlashDraftModel");
-}
-
 DFlashWorkerImpl::~DFlashWorkerImpl() {
   // Keep launch-thread-owned context alive until queued execution completes.
   drain_pending_execution();
@@ -203,19 +197,36 @@ bool DFlashWorkerImpl::init_model(const std::string& model_weights_path,
     const std::string config_path = model_weights_path + "/config.json";
     CHECK(reader.parse(config_path))
         << "Failed to parse block-diffusion draft config: " << config_path;
-    mask_token_id_ = reader.value_or<int32_t>({"dflash_config.mask_token_id",
-                                               "mask_token_id",
-                                               "dspark_noise_token_id"},
-                                              /*default=*/-1);
-    CHECK_GE(mask_token_id_, 0)
+    const int32_t mask_token_id =
+        reader.value_or<int32_t>({"dflash_config.mask_token_id",
+                                  "mask_token_id",
+                                  "dspark_noise_token_id"},
+                                 /*default=*/-1);
+    CHECK_GE(mask_token_id, 0)
         << "Block-diffusion draft config requires mask_token_id, "
            "dflash_config.mask_token_id, or dspark_noise_token_id.";
 
     const ModelArgs& target_args = impl_->context_.get_model_args();
-    CHECK_LT(mask_token_id_, target_args.vocab_size())
-        << "Block-diffusion mask_token_id (" << mask_token_id_
+    CHECK_LT(mask_token_id, target_args.vocab_size())
+        << "Block-diffusion mask_token_id (" << mask_token_id
         << ") must be < target vocab_size (" << target_args.vocab_size()
         << ").";
+    const auto& draft_options = draft_impl_->options();
+    const auto& algorithm = draft_options.speculative_algorithm();
+    const auto& draft_context = draft_impl_->context_;
+    const auto& draft_args = draft_context.get_model_args();
+    decode_options_ = {
+        {.query_width = draft_context.num_decode_tokens_per_req(),
+         .per_request = SpeculativeConfig::chunked_block_diffusion(
+                            algorithm, draft_args.model_type())
+                            .value(),
+         .causal = false},
+        draft_options.block_size(),
+        mask_token_id};
+    draft_needs_dummy_tokens_ =
+        SpeculativeConfig::is_dspark_algorithm(algorithm) &&
+        decode_options_.per_request &&
+        ModelConfig::is_python_model_impl(context_.get_model_impl());
     expected_context_hidden_size_ =
         AuxHiddenCapture::aux_hidden_dim(target_args);
   }
@@ -243,16 +254,14 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_empty(
     return output;
   }
 
-  const DecodeExpansionOptions decode_options = prepare_for_draft();
   LlmForwardInput query_input = input.clone();
   dflash_detail::invalidate_draft_model_geometry(query_input.input_params);
   const int32_t num_sequences = query_input.input_params.meta.num_sequences;
-  if (!prepare_parallel_draft_metadata(query_input, decode_options)) {
+  if (!prepare_parallel_draft_metadata(query_input)) {
     const int32_t rows_per_sequence =
-        decode_options.per_request ? 1
-                                   : decode_options.num_speculative_tokens + 1;
+        decode_options_.per_request ? 1 : decode_options_.query_width;
     update_decode_batch_metadata(query_input.input_params,
-                                 decode_options,
+                                 decode_options_,
                                  num_sequences * rows_per_sequence);
   }
   LlmForwardInput draft_forward_input;
@@ -263,8 +272,8 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_empty(
                           *compute_stream_);
 
   LlmForwardInput validate_input = input.clone();
-  scale_speculative_parallel_token_counts(validate_input.input_params,
-                                          options_.num_speculative_tokens());
+  scale_decode_parallel_token_counts(validate_input.input_params,
+                                     options_.num_speculative_tokens() + 1);
   LlmForwardInput target_forward_input;
   ForwardOutput output = run_worker_no_sync_impl(*impl_,
                                                  validate_input,
@@ -454,15 +463,6 @@ torch::Tensor DFlashWorkerImpl::anchor_token_ids(
   return input.token_ids_host.slice(/*dim=*/0, /*start=*/0, /*end=*/batch_size)
       .to(draft_impl_->device(), torch::kLong);
 }
-DecodeExpansionOptions DFlashWorkerImpl::prepare_for_draft() const {
-  DecodeExpansionOptions decode_options;
-  decode_options.num_speculative_tokens = options_.num_speculative_tokens();
-  decode_options.block_size = options_.block_size();
-  decode_options.per_request = draft_input_per_request_;
-  decode_options.causal = false;
-  decode_options.mask_token_id = mask_token_id_;
-  return decode_options;
-}
 
 void DFlashWorkerImpl::prepare_validate_inputs(
     const LlmForwardInput& input,
@@ -487,7 +487,7 @@ void DFlashWorkerImpl::prepare_validate_inputs(
         torch::tensor(accepted_prefix_lengths,
                       validate_input.token_ids.options().dtype(torch::kInt32));
 #if defined(USE_NPU)
-    if (::xllm::ExecutionConfig::get_instance().enable_graph()) {
+    if (impl_->options().enable_graph()) {
       layer::ExpandedDecodeMetadataBuilder::update_expanded_decode_metadata(
           ModelParamsView(input_params),
           device_.unwrap(),
@@ -508,15 +508,13 @@ void DFlashWorkerImpl::prepare_query_inputs(const LlmForwardInput& input,
   input_params.embedding.input_embedding = torch::Tensor();
   dflash_detail::invalidate_draft_model_geometry(input_params);
 
-  const DecodeExpansionOptions decode_options = prepare_for_draft();
-  const bool idle_rank =
-      prepare_parallel_draft_metadata(query_input, decode_options);
+  const bool idle_rank = prepare_parallel_draft_metadata(query_input);
   if (idle_rank) {
     query_input.sampling_params.logits_indices() = torch::Tensor();
   } else {
     DecodeBatchContext batch_ctx = make_decode_batch_context(input);
-    DecodeBuildBuffers buf = expand_decode_inputs(batch_ctx, decode_options);
-    const int32_t query_width = decode_options.num_speculative_tokens + 1;
+    DecodeBuildBuffers buf = expand_decode_inputs(batch_ctx, decode_options_);
+    const int32_t query_width = decode_options_.query_width;
     const int32_t num_logits_per_request = options_.num_speculative_tokens();
     const int32_t num_logits = batch_ctx.num_requests * num_logits_per_request;
     const torch::Tensor& draft_query_indices =
@@ -533,7 +531,7 @@ void DFlashWorkerImpl::prepare_query_inputs(const LlmForwardInput& input,
                       num_logits_per_request)
               .reshape({-1});
         });
-    build_decode_input(query_input, buf, decode_options, device_);
+    build_decode_input(query_input, buf, decode_options_, device_);
     query_input.sampling_params.logits_indices() = draft_query_indices;
   }
   prepare_draft_sampling(/*probabilistic=*/false, query_input.sampling_params);
@@ -551,7 +549,6 @@ std::vector<std::string> DFlashWorkerImpl::write_context_kv(
     const torch::Tensor& context_hidden,
     const torch::Tensor& positions_device,
     const torch::Tensor& new_cache_slots_device) {
-  CHECK(context_hidden.defined()) << "DFlash context hidden is undefined.";
   CHECK_EQ(context_hidden.dim(), 2) << "DFlash context hidden must be 2D.";
   CHECK_EQ(context_hidden.size(1), expected_context_hidden_size_)
       << "DFlash context hidden size must be hidden_size * "
@@ -593,19 +590,10 @@ std::vector<std::string> DFlashWorkerImpl::write_context_kv(
   }();
 #endif
 
-  ModelParamsView execution_params(input.input_params);
-  ModelOutput scatter_output =
-      draft_impl_->get_causal_lm()->write_context_kv(context_hidden,
-                                                     positions_device,
-                                                     new_cache_slots_device,
-                                                     draft_impl_->kv_caches(),
-                                                     execution_params);
-  // Model returns an empty ModelOutput (hidden_states undefined) when the
-  // per-layer NPULayerSynchronizer::record_event fails mid-scatter under
-  // PD-PUSH transfer. Fail fast instead of silently continuing: subsequent
-  // layers won't have been scattered and the PD transfer side would block
-  // forever waiting on the missing per-layer event.
-  CHECK(scatter_output.hidden_states.defined())
+  CHECK(draft_impl_->write_context_kv(context_hidden,
+                                      positions_device,
+                                      new_cache_slots_device,
+                                      ModelParamsView(input.input_params)))
       << "DFlash context-KV scatter failed (layer_synchronizer record_event "
          "returned false); PD-PUSH transfer would deadlock.";
 

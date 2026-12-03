@@ -27,7 +27,6 @@ limitations under the License.
 #include <cstdlib>
 #include <map>
 #include <memory>
-#include <optional>
 #include <utility>
 
 #include "common/metrics.h"
@@ -37,6 +36,7 @@ limitations under the License.
 #include "core/common/types.h"
 #include "core/distributed_runtime/distributed_vmm_coordinator.h"
 #include "core/distributed_runtime/kv_capacity_planner.h"
+#include "core/distributed_runtime/worker_step_dispatch.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/load_config.h"
@@ -45,12 +45,11 @@ limitations under the License.
 #include "core/framework/model_loader/model_loader.h"
 #include "core/kv_cache/layout/kv_cache_capacity.h"
 #include "core/kv_cache/layout/kv_cache_shape.h"
+#include "core/kv_cache/manager/kv_cache_manager_factory.h"
 #include "core/kv_cache/prefix/block_hasher.h"
 #include "core/kv_cache/storage/host_cache_layout.h"
-#include "core/runtime/forward_input_encoding.h"
 #include "core/util/tensor_helper.h"
 #include "core/util/tensor_options.h"
-#include "framework/block/kv_cache_manager_factory.h"
 #include "framework/model/model_args.h"
 #include "framework/parallel_state/parallel_state.h"
 #include "platform/platform.h"
@@ -135,17 +134,22 @@ VLMEngine::VLMEngine(
 
   dp_size_ = options_.dp_size();
   worker_clients_num_ = worker_clients_.size();
-  dp_local_tp_size_ = worker_clients_num_ / dp_size_;
+  dp_local_tp_size_ = get_workers_per_dp_rank(worker_clients_num_, dp_size_);
 
   process_group_test();
 
   forward_input_factory_ =
-      std::make_unique<VlmForwardInputFactory>(VlmForwardInputFactoryOptions{
-          .dp_size = dp_size_,
-          .enable_graph = options_.enable_graph(),
-          .enable_dp_global_json_object_active =
-              dp_size_ > 1 && !options_.is_draft_engine() &&
-              options_.num_speculative_tokens() > 0});
+      std::make_unique<ForwardInputFactory<VlmForwardInput>>(
+          ForwardInputFactoryOptions{
+              .dp_size = dp_size_,
+              .cp_size = static_cast<uint32_t>(options_.cp_size()),
+              .kv_split_size = options_.kv_split_size(),
+              .enable_graph = options_.enable_graph(),
+              .enable_dp_global_json_object_active =
+                  dp_size_ > 1 && !options_.is_draft_engine() &&
+                  options_.num_speculative_tokens() > 0,
+              .enable_shared_kv_cache_deltas =
+                  KVCacheConfig::get_instance().enable_shared_kv_cache()});
 }
 
 void VLMEngine::process_group_test() {
@@ -336,13 +340,12 @@ bool VLMEngine::allocate_kv_cache(
       .enable_kvcache_store = options_.enable_kvcache_store(),
       .instance_role = options_.instance_role(),
       .kv_cache_dtype = options_.kv_cache_dtype(),
-      .indexer_cache_dtype =
-          KVCacheConfig::get_instance().indexer_cache_dtype(),
+      .indexer_cache_dtype = options_.indexer_cache_dtype(),
       .model_type = args_.model_type(),
   };
 
   // initialize block manager
-  BlockManagerPool::Options options;
+  KVCacheManagerOptions options;
   options.num_blocks(kv_cache_cap.n_blocks())
       .kv_events_config(options_.is_draft_engine()
                             ? std::string()
@@ -425,6 +428,7 @@ bool VLMEngine::allocate_kv_cache(
       return false;
     }
   }
+  forward_input_factory_->reset_shared_kv_mapping_tracker();
   kv_cache_manager_->reserve_virtual_memory_padding_blocks();
   return true;
 }
@@ -446,33 +450,9 @@ ForwardOutput VLMEngine::step(BatchGroup& batch) {
       << "The processed forward inputs size " << forward_inputs.size()
       << " is not equal to dp size " << dp_size_ << ".";
 
-  std::vector<folly::SemiFuture<std::optional<RawForwardOutput>>> futures;
-  futures.reserve(worker_clients_num_);
-  std::vector<std::shared_ptr<ForwardInputEncoding>> encodings;
-  encodings.reserve(forward_inputs.size());
-  for (size_t dp_rank = 0; dp_rank < forward_inputs.size(); ++dp_rank) {
-    encodings.emplace_back(dp_local_tp_size_ > 1
-                               ? std::make_shared<ForwardInputEncoding>()
-                               : nullptr);
-  }
+  auto results =
+      dispatch_worker_step(worker_clients_, forward_inputs, dp_local_tp_size_);
 
-  // update dp related global parameters and then execute model
-  for (int32_t worker_rank = 0; worker_rank < worker_clients_num_;
-       ++worker_rank) {
-    int32_t dp_rank = worker_rank / dp_local_tp_size_;
-    futures.emplace_back(worker_clients_[worker_rank]->step_remote_async(
-        forward_inputs[dp_rank], encodings[dp_rank]));
-  }
-
-  // wait for the all future to complete
-  auto results = folly::collectAll(futures).get();
-
-  assert(dp_size_ == worker_clients_num_ / dp_local_tp_size_);
-  for (int32_t worker_rank = 0; worker_rank < worker_clients_num_;
-       worker_rank += dp_local_tp_size_) {
-    CHECK(results[worker_rank].hasValue())
-        << "Failed to execute model, worker RPC failed";
-  }
   std::vector<RawForwardOutput> outputs;
   outputs.reserve(dp_size_);
   size_t dp_rank = 0;
@@ -496,6 +476,7 @@ ForwardOutput VLMEngine::step(BatchGroup& batch) {
     outputs.emplace_back(std::move(result.value()));
     ++dp_rank;
   }
+  forward_input_factory_->acknowledge_shared_kv_cache();
   batch.apply_outputs(outputs,
                       options_.enable_schedule_overlap()
                           ? BatchOutputAction::RESERVE_PENDING
@@ -508,8 +489,6 @@ ForwardOutput VLMEngine::step(BatchGroup& batch) {
 std::vector<RawForwardOutput> VLMEngine::collect_step_outputs(
     const BatchGroup& batch) {
   CHECK_EQ(batch.size(), dp_size_);
-  std::vector<folly::SemiFuture<std::optional<RawForwardOutput>>> futures;
-  futures.reserve(worker_clients_num_);
   std::vector<RawForwardOutput> raw_forward_outputs;
   raw_forward_outputs.reserve(dp_size_);
 
@@ -517,19 +496,9 @@ std::vector<RawForwardOutput> VLMEngine::collect_step_outputs(
   // cause the output on other workers is the same as that on driver.
   // Under data parallelism (DP), we need to get dp_size outputs.
   // The `stride` means the workers num we can skip.
-  int32_t stride = dp_local_tp_size_;
-  for (int32_t worker_rank = 0; worker_rank < worker_clients_num_;
-       worker_rank += stride) {
-    futures.emplace_back(
-        worker_clients_[worker_rank]->get_last_vlm_step_result_async());
-  }
-  // wait for the all future to complete
-  auto last_step_results = folly::collectAll(futures).get();
-
-  for (const auto& result : last_step_results) {
-    CHECK(result.hasValue() && result.value().has_value())
-        << "Failed to get last step results, result has no value";
-  }
+  const uint32_t stride = dp_local_tp_size_;
+  auto last_step_results = collect_worker_step_results(
+      worker_clients_, stride, &WorkerClient::get_last_vlm_step_result_async);
 
   for (int32_t worker_rank = 0; worker_rank < worker_clients_num_;
        worker_rank += dp_local_tp_size_) {

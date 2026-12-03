@@ -20,6 +20,8 @@ import pytest
 import torch
 
 from xllm.python import distributed, kernels
+from xllm.python.attention.backend import LayerCache
+from xllm.python.layers import HiddenParallelEmbedding
 from xllm.python.models import qwen3_dflash
 from xllm.python.models.qwen3 import Qwen3Model
 from xllm.python.models.qwen3_dflash import (
@@ -195,7 +197,7 @@ def test_context_projection_writes_each_layer_cache(monkeypatch: pytest.MonkeyPa
     synchronizer = Mock(record_event=Mock(side_effect=_record_event))
     hidden = torch.tensor([[2.0, 2.0], [2.0, -2.0]])
     positions, slots = torch.tensor([1, 2]), torch.tensor([3, 1], dtype=torch.int32)
-    projected = model.write_context_kv(hidden, positions, slots, caches, synchronizer)
+    projected = model.write_context_kv(hidden, positions, slots, [LayerCache(*cache) for cache in caches], synchronizer)
 
     expected_hidden = hidden / (4.0 + config.rms_norm_eps) ** 0.5
     torch.testing.assert_close(projected, expected_hidden)
@@ -258,3 +260,30 @@ def test_checkpoint_weight_names_load_into_fused_modules(
     assert model.model.fc.weight.shape == (4, 8)
     assert model.model.embed_tokens is None
     assert model.lm_head is None
+
+
+def test_quarot_draft_shares_target_vocab_in_the_draft_basis() -> None:
+    target = DFlashQwen3ForCausalLM(_config_dict(dtype="float64"))
+    draft = DFlashQwen3ForCausalLM(_config_dict())
+    embedding = HiddenParallelEmbedding(8, 4, 1, dtype=target.dtype, device=target.device)
+    torch.nn.init.uniform_(embedding.weight)
+    head = torch.nn.Linear(4, 8, bias=False, dtype=target.dtype)
+    target.model.embed_tokens = embedding
+    target.lm_head = head
+    rotation = torch.eye(4).roll(1, dims=1)
+    target.hidden_rotation = rotation
+    projection = draft.model.context_projection_weight
+    torch.nn.init.uniform_(projection)
+    rotated_projection = (projection.reshape(-1, 4) @ rotation).reshape_as(projection)
+
+    draft.rotate_context_projection(target)
+    draft.share_lm_head(target)
+    draft.share_embed_tokens(target)
+
+    torch.testing.assert_close(projection, rotated_projection)
+
+    assert draft.model.embed_tokens is embedding
+    assert draft.lm_head is head
+    hidden = torch.rand(2, 4, dtype=draft.dtype)
+    expected_logits = head((hidden @ rotation).to(target.dtype))
+    torch.testing.assert_close(draft.compute_logits(hidden, None), expected_logits.to(draft.dtype))

@@ -68,6 +68,7 @@ class BuildCommandsTest(unittest.TestCase):
             with self.subTest(export=export), ExitStack() as stack:
                 stack.enter_context(mock.patch.object(self.setup, "BUILD_EXPORT", export))
                 for stage in (
+                    "_stage_native_sdk",
                     "_stage_triton_npu_runtime_binaries",
                     "_stage_npu_ops_vendor",
                     "_stage_mooncake_runtime_binaries",
@@ -82,6 +83,9 @@ class BuildCommandsTest(unittest.TestCase):
 
                 self.setup._stage_npu_ops_vendor.assert_called_once_with(
                     str(self.root), str(self.extdir), "npu", self.env
+                )
+                self.setup._stage_native_sdk.assert_called_once_with(
+                    "cmake", str(self.cmake_dir), str(self.extdir), self.env
                 )
 
                 configure, build = call.call_args_list
@@ -291,7 +295,7 @@ class BuildCommandsTest(unittest.TestCase):
                 self.assertEqual(getattr(command, key), value)
 
         with (
-            mock.patch.object(self.setup.subprocess, "check_output", return_value=b"cmake version 3.26.0"),
+            mock.patch.object(self.setup.subprocess, "check_output", return_value=b"cmake version 3.27.0"),
             mock.patch.object(self.setup.ExtBuild, "build_extension", autospec=True, side_effect=record_build),
         ):
             distribution.run_commands()

@@ -16,6 +16,8 @@ limitations under the License.
 
 #include "core/kv_cache/block/block_manager_impl.h"
 
+#include <algorithm>
+#include <iterator>
 #include <unordered_set>
 
 #include "core/framework/request/sequence.h"
@@ -81,6 +83,24 @@ BlockManagerImpl::BlockManagerImpl(const Options& options)
   // reserve block 0 for padding
   padding_block_ = allocate();
   CHECK_EQ(padding_block_.id(), 0) << "Padding block id should be 0";
+}
+
+CacheBlockCapacity BlockManagerImpl::capacity_snapshot() const {
+  const auto& shared_pool = options_.shared_block_pool();
+  if (!shared_pool) {
+    return BlockManager::capacity_snapshot();
+  }
+  // Legacy num_used/total_blocks report weighted slots or bytes in shared
+  // mode. The partition snapshot always counts logical handles.
+  const size_t configured = shared_pool->num_slots() - 1;
+  return {.configured_blocks = configured,
+          .free_blocks = num_free_blocks(),
+          .used_blocks = num_used_blocks_.load(std::memory_order_relaxed),
+          .prefix_cached_blocks = num_blocks_in_prefix_cache(),
+          .admission_blocks =
+              std::min(configured,
+                       shared_pool->num_total_slots() /
+                           shared_pool->slots_per_block(block_type()))};
 }
 
 std::vector<Block> BlockManagerImpl::allocate(size_t num_blocks) {
@@ -307,24 +327,62 @@ void BlockManagerImpl::free(int32_t block_id) {
   }
 }
 
-// Flat incremental growth (the default sequence-level policy). Reads how many
-// blocks the sequence already holds for this manager's block_type(), allocates
-// the delta to cover num_tokens, and returns it (does not insert into the
-// sequence -- the CompositeBlockManager commits the returned blocks). Returns
-// std::nullopt on post-eviction shortage. SlidingWindow / Single override.
-std::optional<std::vector<Block>> BlockManagerImpl::allocate_for_sequence(
+std::vector<Block> BlockManagerImpl::reserve_growth_blocks(
+    size_t count,
     Sequence* seq,
-    KVCacheState& kv_state,
+    const Slice<Block>& recyclable,
+    std::vector<size_t>* recycled_positions) {
+  const auto& pool = options_.shared_block_pool();
+  const auto allocate_growth = [&](size_t size) {
+    return pool && pool->uses_slabs() ? allocate_with_placement(size, seq)
+                                      : allocate(size);
+  };
+  std::vector<Block> blocks = allocate_growth(count);
+  if (blocks.size() == count) {
+    return blocks;
+  }
+  Block::release(std::move(blocks));
+  blocks.clear();
+  blocks.reserve(count);
+  recycled_positions->reserve(std::min(count, recyclable.size()));
+  for (size_t index = 0; index < recyclable.size(); ++index) {
+    const Block& block = recyclable[index];
+    if (blocks.size() == count) {
+      break;
+    }
+    if (!block.is_valid()) {
+      continue;
+    }
+    if (block.ref_count() == 1u ||
+        (prefix_cache_ && prefix_cache_->evict_for_reuse(block))) {
+      blocks.emplace_back(block);
+      recycled_positions->emplace_back(index);
+    }
+  }
+  const size_t remaining = count - blocks.size();
+  std::vector<Block> allocated = allocate_growth(remaining);
+  if (allocated.size() != remaining) {
+    Block::release(std::move(allocated));
+    Block::release(std::move(blocks));
+    recycled_positions->clear();
+    return {};
+  }
+  std::move(allocated.begin(), allocated.end(), std::back_inserter(blocks));
+  return blocks;
+}
+
+std::optional<CacheGrowthReservation> BlockManagerImpl::reserve_for_sequence(
+    Sequence* seq,
+    const KVCacheState& kv_state,
     size_t num_tokens) {
   if (seq == nullptr) {
     return std::nullopt;
   }
-  const size_t held = kv_state.num_blocks(block_type());
-  const size_t num_blocks_needed = (num_tokens + block_size_ - 1) / block_size_;
-  if (num_blocks_needed <= held) {
-    return std::vector<Block>{};
+  const HistoryGrowthPlan plan = plan_history_growth(kv_state, num_tokens);
+  const size_t num_additional = plan.additional_blocks();
+  if (num_additional == 0) {
+    return CacheGrowthReservation();
   }
-  const size_t num_additional = num_blocks_needed - held;
   const auto& pool = options_.shared_block_pool();
   std::vector<Block> blocks = pool && pool->uses_slabs()
                                   ? allocate_with_placement(num_additional, seq)
@@ -332,7 +390,7 @@ std::optional<std::vector<Block>> BlockManagerImpl::allocate_for_sequence(
   if (blocks.size() != num_additional) {
     return std::nullopt;
   }
-  return blocks;
+  return CacheGrowthReservation(std::move(blocks));
 }
 
 bool BlockManagerImpl::allocate_for_prefetch(Sequence* seq, size_t num_tokens) {
@@ -347,11 +405,13 @@ bool BlockManagerImpl::allocate_prefetch_range(Sequence* seq,
   }
 
   KVCacheState& host_state = seq->host_kv_state();
+  host_state.bind_partition(
+      partition_id(), legacy_cache_retention(block_type()), block_type());
   const size_t target_blocks = num_tokens / block_size_;
   required_begin_block = std::min(required_begin_block, target_blocks);
-  const size_t shared_blocks = host_state.shared_blocks_num(block_type());
-  const size_t cached_blocks = host_state.num_cached_blocks(block_type());
-  std::vector<Block> blocks = host_state.take_blocks(block_type());
+  const size_t shared_blocks = host_state.shared_blocks_num(partition_id());
+  const size_t cached_blocks = host_state.num_cached_blocks(partition_id());
+  std::vector<Block> blocks = host_state.take_blocks(partition_id());
   blocks.resize(target_blocks);
 
   std::vector<size_t> missing;
@@ -386,7 +446,7 @@ bool BlockManagerImpl::allocate_prefetch_range(Sequence* seq,
   const bool complete = allocated.size() == missing.size();
 
   if (!blocks.empty()) {
-    host_state.replace_composite_blocks(block_type(),
+    host_state.replace_composite_blocks(partition_id(),
                                         std::move(blocks),
                                         std::min(shared_blocks, target_blocks),
                                         std::min(cached_blocks, target_blocks));
@@ -416,18 +476,20 @@ bool BlockManagerImpl::allocate_missing_blocks(
 void BlockManagerImpl::trim_prefetch_blocks(Sequence& seq,
                                             size_t max_hit_tokens) {
   KVCacheState& host_state = seq.host_kv_state();
+  host_state.bind_partition(
+      partition_id(), legacy_cache_retention(block_type()), block_type());
   const size_t keep = std::min(max_hit_tokens / block_size_,
-                               host_state.num_blocks(block_type()));
+                               host_state.num_blocks(partition_id()));
   const size_t cached =
-      std::min(host_state.num_cached_blocks(block_type()), keep);
-  std::vector<Block> blocks = host_state.take_blocks(block_type());
+      std::min(host_state.num_cached_blocks(partition_id()), keep);
+  std::vector<Block> blocks = host_state.take_blocks(partition_id());
   if (blocks.size() > keep) {
     deallocate(Slice<Block>(blocks).slice(keep, blocks.size()));
     blocks.resize(keep);
   }
 
   if (blocks.empty()) {
-    host_state.erase_blocks(block_type());
+    host_state.erase_blocks(partition_id());
     return;
   }
 
@@ -442,7 +504,7 @@ void BlockManagerImpl::trim_prefetch_blocks(Sequence& seq,
         seq.mm_data(),
         seq.block_hashes());
   host_state.replace_composite_blocks(
-      block_type(), std::move(blocks), keep, keep);
+      partition_id(), std::move(blocks), keep, keep);
 }
 
 }  // namespace xllm

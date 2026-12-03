@@ -165,6 +165,7 @@ TEST_P(HierarchyIndexerTransferTest,
   KVCacheCapacity capacity;
   capacity.n_blocks(kBlockCount)
       .block_size(kBlockSize)
+      .kv_split_size(effective_kv_split_size())
       .enable_indexer_cache_quant(true);
   const KVCacheShape cache_shape(capacity, model_args, /*world_size=*/1);
   ASSERT_TRUE(cache_shape.has_index_cache_shape());

@@ -27,6 +27,7 @@ limitations under the License.
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/kernel_config.h"
 #include "core/framework/config/model_config.h"
+#include "core/framework/config/speculative_config.h"
 #include "core/framework/model/model_output.h"
 #include "core/framework/model_loader/model_loader.h"
 #include "core/framework/parallel_state/parallel_state.h"
@@ -41,56 +42,26 @@ limitations under the License.
 
 #if defined(USE_NPU)
 #include "core/framework/parallel_state/mega_moe_comm_resource.h"
-#include "platform/npu/npu_layer_synchronizer.h"
 #endif
 
 namespace py = pybind11;
 
 namespace xllm {
 
-namespace {
-
-PyCausalLM* get_py_causal_lm(CausalLM& target, const char* module_name) {
-  auto* target_model = dynamic_cast<PyCausalLM*>(&target);
-  if (target_model == nullptr) {
-    LOG(WARNING) << "Cannot share " << module_name
-                 << ": target model is not a PyCausalLM; draft will keep its "
-                    "own weights.";
-    return nullptr;
-  }
-  return target_model;
-}
-
-}  // namespace
-
 namespace detail {
 
-int64_t python_mega_moe_max_num_tokens_per_rank(int64_t max_seqs_per_batch,
-                                                int64_t num_speculative_tokens,
-                                                int64_t dp_size) {
+int64_t python_mega_moe_max_num_tokens_per_rank(
+    int64_t max_seqs_per_batch,
+    int64_t num_decode_tokens_per_req,
+    int64_t dp_size) {
   CHECK_GT(max_seqs_per_batch, 0);
   CHECK_GT(dp_size, 0);
 
-  const int64_t speculative_width = num_speculative_tokens + 1;
   // Graph pads sequences before expanding speculative rows; eager also keeps
   // one dummy row on each empty DP rank. The fixed buffer must cover both.
   return std::max(
-      util::align_up(max_seqs_per_batch, dp_size) * speculative_width,
-      max_seqs_per_batch * speculative_width + dp_size - 1);
-}
-
-int64_t python_qwen3_5_mega_moe_max_num_tokens_per_rank(
-    int64_t max_tokens_per_batch,
-    int64_t max_seqs_per_batch,
-    int64_t num_speculative_tokens) {
-  CHECK_GT(max_tokens_per_batch, 0);
-  CHECK_GT(max_seqs_per_batch, 0);
-
-  const int64_t speculative_width = num_speculative_tokens + 1;
-  const int64_t max_decode_tokens = max_seqs_per_batch * speculative_width;
-  // Qwen3.5 uses MegaMoe for both prefill and token-owner decode. It does not
-  // gather DP tokens before dispatch, so no empty-rank dummy rows are added.
-  return std::max(max_tokens_per_batch, max_decode_tokens);
+      util::align_up(max_seqs_per_batch, dp_size) * num_decode_tokens_per_req,
+      max_seqs_per_batch * num_decode_tokens_per_req + dp_size - 1);
 }
 
 }  // namespace detail
@@ -129,10 +100,10 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
   if (ep_size_ > 1) {
     CHECK(parallel_args.moe_ep_group_ != nullptr);
     moe_ep_group_ = parallel_args.moe_ep_group_;
+    ep_rank_ = moe_ep_group_->rank();
   }
-  moe_tp_size_ = (moe_tp_group_ != nullptr) ? moe_tp_group_->world_size() : 1;
-  moe_tp_rank_ = (moe_tp_group_ != nullptr) ? moe_tp_group_->rank() : 0;
-  ep_rank_ = (moe_ep_group_ != nullptr) ? moe_ep_group_->rank() : 0;
+  moe_tp_size_ = moe_tp_group_->world_size();
+  moe_tp_rank_ = moe_tp_group_->rank();
   const EplbWorkerConfig& eplb_config = parallel_args.eplb_worker_config();
   if (eplb_config.enabled) {
     CHECK(parallel_args.eplb_group_ != nullptr)
@@ -178,17 +149,20 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
     comm_spec.ep_world_size = moe_ep_group_->world_size();
     comm_spec.device_index = device_.index();
     const ModelBatchLimits& batch_limits = context.batch_limits();
+    const int32_t num_decode_tokens_per_req =
+        context.num_decode_tokens_per_req();
     if (enable_qwen3_5_mega_moe) {
-      comm_spec.max_num_tokens_per_rank =
-          detail::python_qwen3_5_mega_moe_max_num_tokens_per_rank(
-              static_cast<int64_t>(batch_limits.max_tokens_per_batch),
-              static_cast<int64_t>(batch_limits.max_seqs_per_batch),
-              static_cast<int64_t>(context.num_speculative_tokens()));
+      CHECK_GT(batch_limits.max_tokens_per_batch, 0);
+      CHECK_GT(batch_limits.max_seqs_per_batch, 0);
+      comm_spec.max_num_tokens_per_rank = std::max<int64_t>(
+          batch_limits.max_tokens_per_batch,
+          static_cast<int64_t>(batch_limits.max_seqs_per_batch) *
+              num_decode_tokens_per_req);
     } else {
       comm_spec.max_num_tokens_per_rank =
           detail::python_mega_moe_max_num_tokens_per_rank(
               static_cast<int64_t>(batch_limits.max_seqs_per_batch),
-              static_cast<int64_t>(context.num_speculative_tokens()),
+              num_decode_tokens_per_req,
               dp_size_);
     }
     mega_moe_comm_resource_ =
@@ -325,18 +299,8 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
 }
 
 PyCausalLM::~PyCausalLM() {
-  clear_python_object(context_kv_graph_runner_);
-  clear_python_object(python_kv_caches_);
   clear_python_object(py_model_);
   clear_python_object(config_dict_);
-}
-
-const py::object& PyCausalLM::get_or_build_python_kv_caches(
-    std::vector<KVCache>& kv_caches) {
-  if (!python_kv_caches_) {
-    python_kv_caches_ = build_python_kv_caches(kv_caches);
-  }
-  return python_kv_caches_;
 }
 
 py::dict PyCausalLM::build_config_dict(const ModelContext& context) const {
@@ -344,7 +308,14 @@ py::dict PyCausalLM::build_config_dict(const ModelContext& context) const {
   py::dict d;
   PyDictVisitor visitor(d);
   visit_properties(model_args_, visitor);
-  d["num_speculative_tokens"] = context.num_speculative_tokens();
+  const bool is_draft_engine = context.is_draft_engine();
+  if (is_draft_engine && SpeculativeConfig::is_dflash2_algorithm(
+                             context.speculative_algorithm())) {
+    d["num_decode_tokens_per_req"] = context.num_decode_tokens_per_req();
+  }
+  d["capture_pre_hc_head"] =
+      !is_draft_engine && context.num_speculative_tokens() > 0;
+  d["is_draft_engine"] = is_draft_engine;
   visit_properties(parallel_args, visitor);
   d["dtype"] = dtype_to_string(options_);
   d["device"] = c10::str(device_);
@@ -370,25 +341,17 @@ py::dict PyCausalLM::build_config_dict(const ModelContext& context) const {
   // a derived member function, so pass it explicitly for the Python executor.
   d["cp_rank"] = cp_rank_;
   d["layerwise_split_rank"] = layerwise_split_rank_;
-  d["enable_dsa_multi_stream"] =
-      ExecutionConfig::get_instance().enable_dsa_multi_stream();
+  const ExecutionConfig& execution_config = ExecutionConfig::get_instance();
+  d["enable_dsa_multi_stream"] = execution_config.enable_dsa_multi_stream();
   const bool enable_attn_dp_weight_sharding =
-      ExecutionConfig::get_instance().enable_attn_dp_weight_sharding();
+      execution_config.enable_attn_dp_weight_sharding();
   CHECK(!enable_attn_dp_weight_sharding ||
         model_args_.model_type() == "glm_moe_dsa" ||
         model_args_.model_type() == "glm_moe_dsa_mtp")
       << "--enable_attn_dp_weight_sharding only supports Python GLM MLA models";
   d["enable_attn_dp_weight_sharding"] = enable_attn_dp_weight_sharding;
-  const bool requires_eager_execution =
-      model_args_.model_type() == "DFlashDraftModel" ||
-      model_args_.model_type() == "DFlash2DraftModel";
-  d["enable_graph"] = requires_eager_execution
-                          ? false
-                          : ExecutionConfig::get_instance().enable_graph();
-  d["python_graph_backend"] =
-      requires_eager_execution
-          ? std::string("off")
-          : ExecutionConfig::get_instance().python_graph_backend();
+  d["enable_graph"] = execution_config.enable_graph();
+  d["python_graph_backend"] = execution_config.python_graph_backend();
 #if defined(USE_NPU)
   const auto& flash_comm1_options = context.get_flash_comm1_options();
   d["enable_flashcomm1"] = flash_comm1_options.enable_flashcomm1;
@@ -426,14 +389,6 @@ void PyCausalLM::load_model(std::unique_ptr<ModelLoader> loader) {
   py_model_.attr("load_weights")(py_state_dicts,
                                  static_cast<int32_t>(tp_rank_),
                                  static_cast<int32_t>(tp_size_));
-  const std::string& reference_model_path =
-      loader->reference_model_weights_path();
-  if (!reference_model_path.empty()) {
-    // Quantized reference models (e.g. QuaRot) transform the residual basis the
-    // draft trained against; fuse that transform into the draft's weights.
-    py_model_.attr("adapt_weights_for_reference_model")(
-        py::str(reference_model_path));
-  }
 }
 
 ModelOutput PyCausalLM::forward(const torch::Tensor& tokens,
@@ -480,40 +435,6 @@ torch::Tensor PyCausalLM::logits(const torch::Tensor& hidden_states,
   }
   out_hidden = hidden_states;
   return logits(hidden_states, seleted_idxes);
-}
-
-ModelOutput PyCausalLM::write_context_kv(
-    const torch::Tensor& target_hidden,
-    const torch::Tensor& positions,
-    const torch::Tensor& device_cache_slots,
-    std::vector<KVCache>& kv_caches,
-    const ModelParamsView& input_params) {
-  torch::NoGradGuard no_grad;
-  py::gil_scoped_acquire gil;
-  py::object layer_synchronizer = py::none();
-#if defined(USE_NPU)
-  if (input_params.parallel.layer_synchronizer != nullptr) {
-    layer_synchronizer = py::cast(input_params.parallel.layer_synchronizer);
-  }
-#endif
-  const py::object& python_kv_caches = get_or_build_python_kv_caches(kv_caches);
-  set_active_instance(this);
-  if (context_kv_graph_runner_ && !context_kv_graph_runner_.is_none() &&
-      input_params.meta.batch_forward_type.is_decode() &&
-      layer_synchronizer.is_none()) {
-    py::object output = context_kv_graph_runner_.attr("execute")(
-        target_hidden, positions, device_cache_slots);
-    return ModelOutput(output.cast<torch::Tensor>());
-  }
-  py::object output = py_model_.attr("write_context_kv")(target_hidden,
-                                                         positions,
-                                                         device_cache_slots,
-                                                         python_kv_caches,
-                                                         layer_synchronizer);
-  if (output.is_none()) {
-    return ModelOutput();
-  }
-  return ModelOutput(output.cast<torch::Tensor>());
 }
 
 DFlash2CandidateOutput PyCausalLM::dflash2_candidates(
@@ -684,28 +605,31 @@ void PyCausalLM::eplb_wait_batch_isend_irecv() {
 #endif
 }
 
-void PyCausalLM::share_lm_head(CausalLM& target) {
-  auto* target_model = get_py_causal_lm(target, "lm_head");
-  if (target_model == nullptr) {
-    return;
-  }
+bool PyCausalLM::has_own_lm_head() const {
   py::gil_scoped_acquire gil;
-  if (py_model_.attr("lm_head").is_none()) {
-    py_model_.attr("lm_head") = target_model->py_model_.attr("lm_head");
-  }
+  return !py_model_.attr(/*key=*/"lm_head").is_none();
+}
+
+void PyCausalLM::rotate_context_projection(CausalLM& target) {
+  call_draft_method(/*method=*/"rotate_context_projection", target);
+}
+
+void PyCausalLM::share_lm_head(CausalLM& target) {
+  call_draft_method(/*method=*/"share_lm_head", target);
 }
 
 void PyCausalLM::share_embed_tokens(CausalLM& target) {
-  auto* target_model = get_py_causal_lm(target, "embed_tokens");
+  call_draft_method(/*method=*/"share_embed_tokens", target);
+}
+
+void PyCausalLM::call_draft_method(const char* method, CausalLM& target) {
+  auto* target_model = dynamic_cast<PyCausalLM*>(&target);
   if (target_model == nullptr) {
+    LOG(WARNING) << "Cannot " << method << " with a native target.";
     return;
   }
   py::gil_scoped_acquire gil;
-  py::object draft_model = py_model_.attr("model");
-  if (draft_model.attr("embed_tokens").is_none()) {
-    draft_model.attr("embed_tokens") =
-        target_model->py_model_.attr("model").attr("embed_tokens");
-  }
+  py_model_.attr(method)(target_model->py_model_);
 }
 
 }  // namespace xllm

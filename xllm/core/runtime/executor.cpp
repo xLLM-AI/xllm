@@ -25,10 +25,9 @@ namespace xllm {
 Executor::Executor(CausalLM* model,
                    const ModelContext& context,
                    const runtime::Options& options) {
-  const auto& model_config = ModelConfig::get_instance();
   std::string executor_type = model->executor_type();
   if (executor_type.empty()) {
-    if (ModelConfig::is_python_model_impl(model_config.model_impl())) {
+    if (ModelConfig::is_python_model_impl(context.get_model_impl())) {
       executor_type = "python";
     } else if (options.backend() != "vlm" && options.enable_graph()) {
       executor_type = Platform::type_str();
@@ -55,6 +54,25 @@ ModelOutput Executor::forward(const torch::Tensor& tokens,
                               std::vector<KVCache>& kv_caches,
                               const ModelParamsView& params) {
   return impl_->run(tokens, positions, kv_caches, params);
+}
+
+std::optional<bool> ExecutorImpl::write_context_kv(
+    const torch::Tensor& /*target_hidden*/,
+    const torch::Tensor& /*positions*/,
+    const torch::Tensor& /*slots*/,
+    std::vector<KVCache>& /*kv_caches*/,
+    const ModelParamsView& /*params*/) {
+  return std::nullopt;
+}
+
+std::optional<bool> Executor::write_context_kv(
+    const torch::Tensor& target_hidden,
+    const torch::Tensor& positions,
+    const torch::Tensor& slots,
+    std::vector<KVCache>& kv_caches,
+    const ModelParamsView& params) {
+  return impl_->write_context_kv(
+      target_hidden, positions, slots, kv_caches, params);
 }
 
 void Executor::prepare_graph_input(const torch::Tensor& tokens,

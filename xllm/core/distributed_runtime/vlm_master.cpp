@@ -19,7 +19,6 @@ limitations under the License.
 
 #include <atomic>
 #include <chrono>
-#include <filesystem>
 #include <future>
 #include <memory>
 #include <stdexcept>
@@ -29,16 +28,19 @@ limitations under the License.
 
 #include "common/metrics.h"
 #include "core/common/message.h"
+#include "core/disaggregation/pd_service_impl.h"
 #include "core/distributed_runtime/engine_dispatch.h"
 #include "core/distributed_runtime/kv_transfer_coordinator.h"
 #include "core/distributed_runtime/model_residency_coordinator.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/kv_cache_config.h"
+#include "core/framework/config/kv_cache_store_config.h"
 #include "core/framework/config/load_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/parallel_config_validation.h"
 #include "core/framework/config/scheduler_config.h"
+#include "core/framework/config/service_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/model_loader/hf_model_config.h"
 #include "core/framework/multimodal/mm_codec.h"
@@ -137,8 +139,9 @@ VLMMaster::VLMMaster(const Options& options)
   const SchedulerConfig& scheduler_config = SchedulerConfig::get_instance();
   const bool enable_dp_fair_token_budget =
       scheduler_config.enable_dp_fair_token_budget();
-  options_.enable_mla(should_enable_mla(
-      std::filesystem::path(options_.model_path()), options_.backend()));
+  const std::string model_type =
+      get_model_type(options_.model_path(), options_.backend());
+  options_.enable_mla(should_enable_mla(model_type, options_.backend()));
 #if defined(USE_NPU)
   CHECK(!EPLBConfig::get_instance().enable_eplb())
       << "EPLB does not support VLM engines because VLMEngine has no EPLB "
@@ -152,8 +155,6 @@ VLMMaster::VLMMaster(const Options& options)
   const bool use_speculative_engine =
       draft_model_path && !draft_model_path->empty() &&
       !SpeculativeConfig::is_suffix_algorithm(options_.speculative_algorithm());
-  const std::string model_type =
-      get_model_type(options_.model_path(), options_.backend());
   options_.validate(model_type);
   const std::optional<std::string> cp_error = validate_context_parallel_config(
       options_,
@@ -185,6 +186,7 @@ VLMMaster::VLMMaster(const Options& options)
       .backend(options_.backend())
       .max_memory_utilization(options_.max_memory_utilization())
       .enable_prefix_cache(options_.enable_prefix_cache())
+      .indexer_cache_dtype(KVCacheConfig::get_instance().indexer_cache_dtype())
       .task_type(options_.task_type())
       .npu_kernel_backend(options_.npu_kernel_backend())
       .master_node_addr(options_.master_node_addr())
@@ -193,6 +195,11 @@ VLMMaster::VLMMaster(const Options& options)
       .dp_size(options_.dp_size())
       .ep_size(options_.ep_size())
       .cp_size(options_.cp_size())
+      .kv_split_size(ParallelConfig::get_instance().kv_split_size())
+      .layerwise_split_size(
+          ParallelConfig::get_instance().layerwise_split_size())
+      .enable_mm_encoder_dp(
+          ParallelConfig::get_instance().enable_mm_encoder_dp())
       .enable_schedule_overlap(options_.enable_schedule_overlap())
       .enable_chunked_prefill(options_.enable_chunked_prefill())
       .enable_dp_fair_token_budget(enable_dp_fair_token_budget)
@@ -230,6 +237,16 @@ VLMMaster::VLMMaster(const Options& options)
       .max_tokens_per_batch(options_.max_tokens_per_batch())
       .max_seqs_per_batch(options_.max_seqs_per_batch())
       .enable_graph(options_.enable_graph())
+      .enable_fia_decode(ExecutionConfig::get_instance().enable_fia_decode())
+      .enable_graph_vmm_pool(
+          ExecutionConfig::get_instance().enable_graph_vmm_pool())
+      .enable_graph_mm_encoder(
+          ExecutionConfig::get_instance().enable_graph_mm_encoder())
+      .mm_encoder_graph_capture_shapes(
+          ExecutionConfig::get_instance().mm_encoder_graph_capture_shapes())
+      .enable_graph_double_buffer(options_.enable_graph_double_buffer())
+      .acl_graph_decode_batch_size_limit(
+          options_.acl_graph_decode_batch_size_limit())
       .enable_graph_mode_decode_no_padding(
           options_.enable_graph_mode_decode_no_padding())
       .enable_prefill_piecewise_graph(options_.enable_prefill_piecewise_graph())
@@ -327,17 +344,26 @@ VLMMaster::VLMMaster(const Options& options)
   }
 
   SchedulerOptions scheduler_options;
-  scheduler_options.max_tokens_per_batch(options_.max_tokens_per_batch())
+  scheduler_options.model_id(engine_options.model_id())
+      .model_impl(engine_options.model_impl())
+      .enable_graph(options_.enable_graph())
+      .disable_graph_warmup(options_.disable_graph_warmup())
+      .enable_fia_decode(engine_options.enable_fia_decode())
+      .enable_prefix_cache(options_.enable_prefix_cache())
+      .enable_in_batch_prefix_cache(
+          KVCacheConfig::get_instance().enable_in_batch_prefix_cache())
+      .max_tokens_per_batch(options_.max_tokens_per_batch())
       .max_seqs_per_batch(options_.max_seqs_per_batch())
+      .max_concurrent_requests(
+          ServiceConfig::get_instance().max_concurrent_requests())
+      .num_response_handling_threads(
+          ServiceConfig::get_instance().num_response_handling_threads())
       .request_queue_size(options_.request_queue_size())
       .max_tokens_per_chunk_for_prefill(
           options_.max_tokens_per_chunk_for_prefill())
       .num_speculative_tokens(options_.num_speculative_tokens())
-      .decode_graph_warmup_config(
-          ExecutionConfig::get_instance().decode_graph_warmup_config(
-              options_.num_speculative_tokens(),
-              options_.enable_graph_mode_decode_no_padding(),
-              options_.speculative_algorithm()))
+      .speculative_algorithm(options_.speculative_algorithm())
+      .decode_graph_warmup_config(options_.decode_graph_warmup_config())
       .nnodes(options_.nnodes())
       .dp_size(options_.dp_size())
       .cp_size(options_.cp_size())
@@ -361,6 +387,8 @@ VLMMaster::VLMMaster(const Options& options)
       .enable_profile_step_time(options_.enable_profile_step_time())
       .enable_profile_token_budget(options_.enable_profile_token_budget())
       .enable_latency_aware_schedule(options_.enable_latency_aware_schedule())
+      .enable_control_h2d_block_num(
+          KVCacheStoreConfig::get_instance().enable_control_h2d_block_num())
       .profile_max_prompt_length(options_.profile_max_prompt_length())
       .enable_profile_kv_blocks(options_.enable_profile_kv_blocks())
       .disable_ttft_profiling(options_.disable_ttft_profiling())
@@ -370,11 +398,13 @@ VLMMaster::VLMMaster(const Options& options)
       .server_idx(options_.server_idx());
   dispatch_engine(
       [&](auto* engine) {
-        scheduler_ = create_continuous_scheduler(engine,
-                                                 scheduler_options,
-                                                 distributed_worker_manager_,
-                                                 model_residency_coordinator_,
-                                                 kv_transfer_coordinator_);
+        scheduler_ = create_continuous_scheduler(
+            engine,
+            scheduler_options,
+            distributed_worker_manager_,
+            model_residency_coordinator_,
+            kv_transfer_coordinator_,
+            make_pd_service_options(options_, model_args_));
       },
       vlm_engine_.get(),
       speculative_engine_.get());
@@ -803,8 +833,7 @@ void VLMMaster::run() {
 
   if (!is_sleeping() && !requires_wakeup() &&
       !options_.enable_offline_inference() && !options_.enable_disagg_pd() &&
-      !ExecutionConfig::get_instance().disable_graph_warmup() &&
-      model_args_.image_token_id() != 0) {
+      !options_.disable_graph_warmup() && model_args_.image_token_id() != 0) {
     warmup_multimodal();
   }
 }

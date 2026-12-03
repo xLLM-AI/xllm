@@ -23,6 +23,7 @@ limitations under the License.
 #include "api_service/non_stream_call.h"
 #include "core/distributed_runtime/vlm_master.h"
 #include "embedding.pb.h"
+#include "multimodal.pb.h"
 
 namespace xllm {
 

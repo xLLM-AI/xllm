@@ -4,6 +4,7 @@ proto_library(
   NAME
     xllm_proto
   SRCS
+    cache_dit.proto
     tensor.proto
     common.proto
     completion.proto
@@ -14,6 +15,9 @@ proto_library(
     rerank.proto
     models.proto
     worker.proto
+    kv_cache.proto
+    model_execution.proto
+    dit.proto
     disagg_pd.proto
     xllm_service.proto
     xservice.proto
@@ -23,7 +27,6 @@ proto_library(
     text_generation.proto
     video_generation.proto
     mooncake_transfer_engine.proto
-    embedding_data.proto
     anthropic.proto
     model_memory_dist.proto
 )

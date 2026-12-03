@@ -329,33 +329,6 @@ void lift_speculators_config(nlohmann::json& config) {
 
 }  // namespace
 
-void normalize_config_torch_dtype(JsonReader& reader) {
-  nlohmann::json& config = reader.mutable_data();
-  if (!config.contains("torch_dtype") && config.contains("dtype")) {
-    config["torch_dtype"] = config["dtype"];
-  }
-  lift_speculators_config(config);
-}
-
-void normalize_speculators_config(nlohmann::json* config) {
-  const auto spec_type_it = config->find("speculators_model_type");
-  if (spec_type_it == config->end() || !spec_type_it->is_string() ||
-      spec_type_it->get<std::string>() != "eagle3") {
-    return;
-  }
-  const auto layer_it = config->find("transformer_layer_config");
-  CHECK(layer_it != config->end() && layer_it->is_object())
-      << "speculators eagle3 draft config requires a "
-         "transformer_layer_config object";
-  const std::string layer_model_type = layer_it->value("model_type", "");
-  const bool layer_use_qk_norm =
-      layer_it->value("use_qk_norm", layer_model_type == "qwen3");
-  (*config)["model_type"] = "qwen3_eagle3";
-  if (!config->contains("use_qk_norm")) {
-    (*config)["use_qk_norm"] = layer_use_qk_norm;
-  }
-}
-
 bool load_quant_cfg(const JsonReader& reader, QuantArgs& quant_args) {
   if (!reader.contains("quantization_config") &&
       !reader.contains("compression_config")) {
@@ -416,8 +389,10 @@ bool load_quant_cfg(const JsonReader& reader, QuantArgs& quant_args) {
 
 bool load_hf_model_args(const std::filesystem::path& model_weights_path,
                         const std::string& backend,
-                        ModelArgs* args) {
-  JsonReader reader;
+                        ModelArgs* args,
+                        JsonReader* checkpoint_config) {
+  JsonReader local_reader;
+  JsonReader& reader = checkpoint_config ? *checkpoint_config : local_reader;
   const std::filesystem::path args_file_path =
       model_weights_path / "config.json";
   if (!reader.parse(args_file_path.string())) {
@@ -425,7 +400,22 @@ bool load_hf_model_args(const std::filesystem::path& model_weights_path,
     return false;
   }
 
-  normalize_speculators_config(&reader.mutable_data());
+  auto& config = reader.mutable_data();
+  if (const auto type = config.find(/*key=*/"speculators_model_type");
+      type != config.end() && *type == "eagle3") {
+    const auto layer_it = config.find(/*key=*/"transformer_layer_config");
+    CHECK(layer_it != config.end() && layer_it->is_object())
+        << "speculators eagle3 draft config requires a "
+           "transformer_layer_config object";
+    const std::string layer_model_type =
+        layer_it->value(/*key=*/"model_type", /*default_value=*/"");
+    const bool layer_use_qk_norm =
+        layer_it->value(/*key=*/"use_qk_norm", layer_model_type == "qwen3");
+    config["model_type"] = "qwen3_eagle3";
+    if (!config.contains(/*key=*/"use_qk_norm")) {
+      config["use_qk_norm"] = layer_use_qk_norm;
+    }
+  }
 
   const std::string model_type =
       get_model_type(reader, model_weights_path, backend);
@@ -445,33 +435,24 @@ bool load_hf_model_args(const std::filesystem::path& model_weights_path,
                << resolved_model_type;
     return false;
   }
-  normalize_config_torch_dtype(reader);
+  if (!config.contains(/*key=*/"torch_dtype") &&
+      config.contains(/*key=*/"dtype")) {
+    config["torch_dtype"] = config["dtype"];
+  }
+  lift_speculators_config(config);
   if (!model_args_loader(reader, args)) {
     LOG(ERROR) << "Failed to load model args for model type "
                << resolved_model_type;
     return false;
   }
-  args->enable_mla(should_enable_mla(model_weights_path, backend));
+  args->enable_mla(should_enable_mla(model_type, backend));
 
   return true;
 }
 
-bool load_hf_audio_preprocessor_args(
-    const std::filesystem::path& model_weights_path,
-    ModelArgs& args) {
-  JsonReader reader;
-  std::filesystem::path config_path =
-      model_weights_path / "audio_preprocessor_config.json";
-  if (!reader.parse(config_path.string())) {
-    config_path = model_weights_path / "preprocessor_config.json";
-    // The shared file may describe an image/video processor instead.
-    if (!reader.parse(config_path.string()) ||
-        !reader.contains("sampling_rate")) {
-      return true;
-    }
-  }
-  LOG(INFO) << "Success to parse audio preprocess args file: "
-            << config_path.string();
+namespace {
+
+bool load_audio_preprocessor_args(const JsonReader& reader, ModelArgs& args) {
   args.mm_audio_num_mel_bins() = reader.value_or<int64_t>(
       std::vector<std::string>{"num_mel_bins", "feature_size"}, 80);
   args.mm_audio_max_frames() = reader.value_or<int64_t>("max_length", 3000);
@@ -511,198 +492,132 @@ bool load_hf_audio_preprocessor_args(
   return true;
 }
 
-bool load_hf_image_preprocessor_args(
-    const std::filesystem::path& model_weights_path,
-    ModelArgs& args) {
-  // image preprocessor args
-  JsonReader image_reader;
-  const std::filesystem::path flat_file_path =
-      model_weights_path / "preprocessor_config.json";
-  const std::filesystem::path nested_file_path =
-      model_weights_path / "processor_config.json";
-  bool parsed = false;
-  std::string used_file_path;
-  if (image_reader.parse(flat_file_path.string())) {
-    parsed = true;
-    used_file_path = flat_file_path.string();
-  } else if (image_reader.parse(nested_file_path.string())) {
-    // GLM-5.3-Flash ships a single ``processor_config.json`` whose image
-    // fields live under the ``image_processor`` sub-object. Resolve every key
-    // as ``image_processor.<key>`` first, then the flat top-level form, so
-    // legacy flat ``preprocessor_config.json`` files keep working.
-    parsed = true;
-    used_file_path = nested_file_path.string();
-  }
-  if (parsed) {
-    LOG(INFO) << "Success to parse image preprocess args file: "
-              << used_file_path;
-    const nlohmann::json root = image_reader.data();
-    // Resolve a key against the nested ``image_processor`` sub-object first,
-    // then the flat top-level layout; returns nullptr if neither exists.
-    auto resolve_field = [&](const std::string& key) -> const nlohmann::json* {
-      if (auto* ptr =
-              JsonReader::resolve_path(root, "image_processor." + key)) {
-        return ptr;
+void load_vision_preprocessor_args(const JsonReader& reader,
+                                   bool is_video,
+                                   ModelArgs& args) {
+  const auto* processor =
+      reader.resolve(is_video ? "video_processor" : "image_processor");
+  const auto resolve_field = [&](const std::string& key) {
+    if (processor != nullptr) {
+      if (const auto* value = JsonReader::resolve_path(*processor, key)) {
+        return value;
       }
-      return JsonReader::resolve_path(root, key);
-    };
-    auto field_int = [&](const std::string& key, int default_value) -> int {
-      const auto* ptr = resolve_field(key);
-      if (ptr != nullptr && !ptr->is_null() && !ptr->is_object()) {
-        return ptr->get<int>();
-      }
-      return default_value;
-    };
-    auto field_bool = [&](const std::string& key, bool default_value) -> bool {
-      const auto* ptr = resolve_field(key);
-      if (ptr != nullptr && !ptr->is_null() && !ptr->is_object()) {
-        return ptr->get<bool>();
-      }
-      return default_value;
-    };
-    auto field_double = [&](const std::string& key,
-                            double default_value) -> double {
-      const auto* ptr = resolve_field(key);
-      if (ptr != nullptr && !ptr->is_null() && !ptr->is_object()) {
-        return ptr->get<double>();
-      }
-      return default_value;
-    };
-    auto field_double_vec =
-        [&](const std::string& key) -> std::optional<std::vector<double>> {
-      const auto* ptr = resolve_field(key);
-      if (ptr != nullptr && ptr->is_array()) {
-        return ptr->get<std::vector<double>>();
-      }
-      return std::nullopt;
-    };
-
-    args.mm_image_do_center_crop() = field_bool("do_center_crop", false);
-    args.mm_image_crop_height_size() = field_int("crop_size.height", 335);
-    args.mm_image_crop_width_size() = field_int("crop_size.width", 335);
-
-    args.mm_image_do_resize() = field_bool("do_resize", false);
-    args.mm_image_resize_shortest_edge() = field_int("size.shortest_edge", 335);
-    args.mm_image_resample() = field_int("resample", 335);
-
-    args.mm_image_do_rescale() = field_bool("do_rescale", false);
-    args.mm_image_rescale_factor() = field_double("rescale_factor", 0);
-
-    args.mm_image_do_normalize() = field_bool("do_normalize", false);
-
-    if (auto v = field_double_vec("image_mean")) {
-      args.mm_image_normalize_mean() = std::move(*v);
     }
-    if (auto v = field_double_vec("image_std")) {
-      args.mm_image_normalize_std() = std::move(*v);
+    return reader.resolve(key);
+  };
+  const auto field = [&](const std::string& key, auto default_value) {
+    if (const auto* value = resolve_field(key);
+        value != nullptr && !value->is_null() && !value->is_object()) {
+      return value->get<decltype(default_value)>();
     }
-    if (auto v = field_double_vec("norm_mean")) {
-      args.mm_image_normalize_mean() = std::move(*v);
+    return default_value;
+  };
+  const auto load_array = [&](const std::string& key,
+                              std::vector<double>& result) {
+    if (const auto* value = resolve_field(key);
+        value != nullptr && value->is_array()) {
+      result = value->get<std::vector<double>>();
     }
-    if (auto v = field_double_vec("norm_std")) {
-      args.mm_image_normalize_std() = std::move(*v);
-    }
+  };
 
-    args.mm_image_shortest_edge() = field_int("size.shortest_edge", 0);
-    args.mm_image_longest_edge() = field_int("size.longest_edge", 0);
-
-    args.mm_image_min_pixels() = field_int("min_pixels", 0);
-    args.mm_image_max_pixels() = field_int("max_pixels", 0);
-
-    // per-token resize budget (token units; multiplied by pixels_per_token
-    // inside the image processor). When both are > 0 the token-budget
-    // smart_resize is used, matching HF Glm5NextImageProcessor.
-    args.mm_image_min_tokens() = field_int("min_image_tokens", 0);
-    args.mm_image_max_tokens() = field_int("max_image_tokens", 0);
-
-    args.mm_image_patch_size() = field_int("patch_size", 0);
-    args.mm_image_temporal_patch_size() = field_int("temporal_patch_size", 0);
-    args.mm_image_merge_size() = field_int("merge_size", 0);
-
-    args.mm_image_feature_size() = field_int("image_feature_size", 0);
-    args.mm_scale_resolution() = field_int("scale_resolution", 0);
-    args.mm_slice_mode() = field_bool("slice_mode", false);
-    args.mm_use_image_id() = field_bool("use_image_id", false);
+  if (is_video) {
+    args.mm_video_shortest_edge() =
+        field(/*key=*/"size.shortest_edge", /*default_value=*/0);
+    args.mm_video_longest_edge() =
+        field(/*key=*/"size.longest_edge", /*default_value=*/0);
+    load_array(/*key=*/"image_mean", args.mm_video_normalize_mean());
+    load_array(/*key=*/"image_std", args.mm_video_normalize_std());
+    args.mm_video_patch_size() =
+        field(/*key=*/"patch_size", /*default_value=*/0);
+    args.mm_video_temporal_patch_size() =
+        field(/*key=*/"temporal_patch_size", /*default_value=*/0);
+    args.mm_video_merge_size() =
+        field(/*key=*/"merge_size", /*default_value=*/0);
+    args.mm_video_do_rescale() =
+        field(/*key=*/"do_rescale", /*default_value=*/false);
+    args.mm_video_min_tokens() =
+        field(/*key=*/"min_image_tokens", /*default_value=*/0);
+    args.mm_video_max_tokens() =
+        field(/*key=*/"max_image_tokens", /*default_value=*/0);
+    return;
   }
 
-  return true;
+  args.mm_image_do_center_crop() =
+      field(/*key=*/"do_center_crop", /*default_value=*/false);
+  args.mm_image_crop_height_size() =
+      field(/*key=*/"crop_size.height", /*default_value=*/335);
+  args.mm_image_crop_width_size() =
+      field(/*key=*/"crop_size.width", /*default_value=*/335);
+  args.mm_image_do_resize() =
+      field(/*key=*/"do_resize", /*default_value=*/false);
+  args.mm_image_resize_shortest_edge() =
+      field(/*key=*/"size.shortest_edge", /*default_value=*/335);
+  args.mm_image_resample() = field(/*key=*/"resample", /*default_value=*/335);
+  args.mm_image_do_rescale() =
+      field(/*key=*/"do_rescale", /*default_value=*/false);
+  args.mm_image_rescale_factor() =
+      field(/*key=*/"rescale_factor", /*default_value=*/0.0);
+  args.mm_image_do_normalize() =
+      field(/*key=*/"do_normalize", /*default_value=*/false);
+  load_array(/*key=*/"image_mean", args.mm_image_normalize_mean());
+  load_array(/*key=*/"image_std", args.mm_image_normalize_std());
+  load_array(/*key=*/"norm_mean", args.mm_image_normalize_mean());
+  load_array(/*key=*/"norm_std", args.mm_image_normalize_std());
+  args.mm_image_shortest_edge() =
+      field(/*key=*/"size.shortest_edge", /*default_value=*/0);
+  args.mm_image_longest_edge() =
+      field(/*key=*/"size.longest_edge", /*default_value=*/0);
+  args.mm_image_min_pixels() = field(/*key=*/"min_pixels", /*default_value=*/0);
+  args.mm_image_max_pixels() = field(/*key=*/"max_pixels", /*default_value=*/0);
+  args.mm_image_min_tokens() =
+      field(/*key=*/"min_image_tokens", /*default_value=*/0);
+  args.mm_image_max_tokens() =
+      field(/*key=*/"max_image_tokens", /*default_value=*/0);
+  args.mm_image_patch_size() = field(/*key=*/"patch_size", /*default_value=*/0);
+  args.mm_image_temporal_patch_size() =
+      field(/*key=*/"temporal_patch_size", /*default_value=*/0);
+  args.mm_image_merge_size() = field(/*key=*/"merge_size", /*default_value=*/0);
+  args.mm_image_feature_size() =
+      field(/*key=*/"image_feature_size", /*default_value=*/0);
+  args.mm_scale_resolution() =
+      field(/*key=*/"scale_resolution", /*default_value=*/0);
+  args.mm_slice_mode() = field(/*key=*/"slice_mode", /*default_value=*/false);
+  args.mm_use_image_id() =
+      field(/*key=*/"use_image_id", /*default_value=*/false);
 }
 
-bool load_hf_video_preprocessor_args(
-    const std::filesystem::path& model_weights_path,
-    ModelArgs& args) {
-  // video preprocessor args
-  JsonReader video_reader;
-  const std::filesystem::path flat_file_path =
-      model_weights_path / "video_preprocessor_config.json";
-  const std::filesystem::path nested_file_path =
-      model_weights_path / "processor_config.json";
-  bool parsed = false;
-  std::string used_file_path;
-  if (video_reader.parse(flat_file_path.string())) {
-    parsed = true;
-    used_file_path = flat_file_path.string();
-  } else if (video_reader.parse(nested_file_path.string())) {
-    // GLM-5.3-Flash nests video fields under ``video_processor``.
-    parsed = true;
-    used_file_path = nested_file_path.string();
+}  // namespace
+
+bool load_hf_preprocessor_args(const std::filesystem::path& model_weights_path,
+                               ModelArgs& args) {
+  JsonReader image;
+  JsonReader video;
+  JsonReader shared;
+  const bool has_image =
+      image.parse((model_weights_path / "preprocessor_config.json").string());
+  const bool has_video = video.parse(
+      (model_weights_path / "video_preprocessor_config.json").string());
+  const bool has_shared =
+      (!has_image || !has_video) &&
+      shared.parse((model_weights_path / "processor_config.json").string());
+  if (has_image || has_shared) {
+    load_vision_preprocessor_args(has_image ? image : shared,
+                                  /*is_video=*/false,
+                                  args);
   }
-  if (parsed) {
-    LOG(INFO) << "Success to parse video preprocess args file: "
-              << used_file_path;
-    const nlohmann::json root = video_reader.data();
-    auto resolve_field = [&](const std::string& key) -> const nlohmann::json* {
-      if (auto* ptr =
-              JsonReader::resolve_path(root, "video_processor." + key)) {
-        return ptr;
-      }
-      return JsonReader::resolve_path(root, key);
-    };
-    auto field_int = [&](const std::string& key, int default_value) -> int {
-      const auto* ptr = resolve_field(key);
-      if (ptr != nullptr && !ptr->is_null() && !ptr->is_object()) {
-        return ptr->get<int>();
-      }
-      return default_value;
-    };
-    auto field_bool = [&](const std::string& key, bool default_value) -> bool {
-      const auto* ptr = resolve_field(key);
-      if (ptr != nullptr && !ptr->is_null() && !ptr->is_object()) {
-        return ptr->get<bool>();
-      }
-      return default_value;
-    };
-    auto field_double_vec =
-        [&](const std::string& key) -> std::optional<std::vector<double>> {
-      const auto* ptr = resolve_field(key);
-      if (ptr != nullptr && ptr->is_array()) {
-        return ptr->get<std::vector<double>>();
-      }
-      return std::nullopt;
-    };
-
-    args.mm_video_shortest_edge() = field_int("size.shortest_edge", 0);
-    args.mm_video_longest_edge() = field_int("size.longest_edge", 0);
-
-    if (auto v = field_double_vec("image_mean")) {
-      args.mm_video_normalize_mean() = std::move(*v);
-    }
-    if (auto v = field_double_vec("image_std")) {
-      args.mm_video_normalize_std() = std::move(*v);
-    }
-
-    args.mm_video_patch_size() = field_int("patch_size", 0);
-    args.mm_video_temporal_patch_size() = field_int("temporal_patch_size", 0);
-    args.mm_video_merge_size() = field_int("merge_size", 0);
-    args.mm_video_do_rescale() = field_bool("do_rescale", false);
-
-    // per-token resize budget for video (token units). When both are > 0
-    // the token-budget smart_resize is used.
-    args.mm_video_min_tokens() = field_int("min_image_tokens", 0);
-    args.mm_video_max_tokens() = field_int("max_image_tokens", 0);
+  if (has_video || has_shared) {
+    load_vision_preprocessor_args(has_video ? video : shared,
+                                  /*is_video=*/true,
+                                  args);
   }
 
-  return true;
+  JsonReader audio;
+  if (audio.parse(
+          (model_weights_path / "audio_preprocessor_config.json").string())) {
+    return load_audio_preprocessor_args(audio, args);
+  }
+  return !has_image || !image.contains(/*key=*/"sampling_rate") ||
+         load_audio_preprocessor_args(image, args);
 }
 
 }  // namespace xllm

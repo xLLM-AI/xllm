@@ -28,11 +28,13 @@ limitations under the License.
 
 namespace xllm {
 
-class BlockManagerPool;
+class KVCacheManager;
 class Engine;
 class Request;
 class Sequence;
 class PDScheduler;
+class Options;
+class ModelArgs;
 
 // Immutable response configuration supplied when the PD RPC service starts.
 struct PDServiceOptions {
@@ -41,6 +43,9 @@ struct PDServiceOptions {
   std::string reasoning_parser_format;
   std::string system_fingerprint;
 };
+
+PDServiceOptions make_pd_service_options(const Options& options,
+                                         const ModelArgs& model_args);
 
 class PDServiceImpl {
  public:
@@ -87,8 +92,9 @@ class PDServiceImpl {
                                  const std::vector<int32_t>& block_ids,
                                  proto::DisaggResponse* response);
 
-  // Not owned. The initialized engine and its pool outlive this service.
-  const BlockManagerPool* const block_manager_;
+  // Not owned. The initialized engine and its cache manager outlive this
+  // service.
+  const KVCacheManager* const kv_cache_manager_;
 };
 
 }  // namespace xllm

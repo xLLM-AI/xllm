@@ -2,10 +2,10 @@
 
 ## Submission validation scope
 
-The submission is rebased onto upstream
-`2339aba64eaf98b07b77b143875cb72385eee76f`. Upstream migrated the
-unfused RMSNorm API to `xllm_kernel.ops.normalization.rms_norm`; the reference tests and
-offline validation hooks use that same current API.
+Current NPU measurements use feature source
+`1a14ec81b61aa651606924391b0aef0a2f9f98ed`, based on upstream
+`0d5231679bd7549b1c6b0e2212773601829407c5`. The reference tests and offline hooks
+use the current `xllm_kernel.ops.normalization.rms_norm` interface.
 
 The current baseline also returns a `MultimodalEmbeddings` object from the
 multimodal embedding interface. This change preserves that upstream interface;
@@ -14,12 +14,17 @@ native artifacts built from the current source, as well as the updated Python
 files. The legacy RMSNorm registration still exists; its continued availability
 does not establish compatibility of an older native build with this interface.
 
-The measured NPU results below were collected on the earlier
-`8da1fc5a3937c4314206354bdc98ecd930921735` baseline. They are historical
-experiment evidence, **not a completed NPU validation of the rebased code**.
-The updated reference API needs fresh NPU numerical, graph and full-model
-validation before this draft is ready for review. Tolerances remain zero;
-they have not been relaxed to accommodate the migration.
+The installed current wheel passed four NPU pytest entrypoints, actual Attention
+comparisons, multimodal functional requests, complete EvalScope datasets and
+serial A/B/A timing. Full accuracy responses and scores differ between variants.
+All 98 selected fixed-order follow-up responses match across A/B/A, and actual
+Attention checks on the selected VL inputs have zero error. This does not replace
+the full scores or prove statistical non-inferiority. Tolerances remain zero.
+See [RESULTS.md](RESULTS.md) for results and scope.
+
+Git merge-tree checked compatibility with December 3 upstream `acc8952053b30400bed26334b4f792dd9a0b6c8f`
+without conflicts. This source check is separate from runtime measurements on
+the pinned source above. No newer-base full runtime result is inferred from it.
 
 Machine-readable measurement summaries and the original source fingerprints
 are included in `evidence/`. They contain no SSH credentials or model weights.
@@ -29,8 +34,7 @@ separately in every decoder layer. This change fuses those operations with
 ordinary packed-QKV splitting. A model-level operation gathers the shared
 position table once per forward; each layer retains its own QKV and norm weights.
 
-The reference model source is xLLM commit
-`8da1fc5a3937c4314206354bdc98ecd930921735`. The implementation is opt-in through
+The measured implementation is opt-in through
 `XLLM_OPT01_FUSED_MROPE=1` on the server process. Use `0` for the baseline.
 
 ## Supported path
@@ -70,9 +74,18 @@ Use a working NPU xLLM build containing the patched Python files and Triton.
 Source the CANN/ATB environment required by that build. The server and validation
 scripts must import the same xLLM installation.
 
-The evaluated image uses Python 3.12, PyTorch/torch_npu 2.10, CANN 9.2.1 and
-Triton 3.6.0. The experiment's private binary-loader compatibility changes are
-recorded separately from this optimization.
+The current measured environment is one Ascend 910B2 (TP1), Python 3.12.13,
+PyTorch 2.10.0+cpu with torch_npu 2.10.0.post4, CANN 9.1.0, Triton 3.5.0,
+triton_ascend 3.2.2 and TileLang 0.1.4. The active SDK is unmodified. The linear
+weight preparation helper preserves a fresh ND copy when internal formats are
+disabled; its layout, values and matrix products were compared with the original
+SDK API under both format settings. No private TVM loader patch is required.
+
+Native core compilation used `4217f212`; the subsequent Python-only weight helper
+update was repacked into the wheel with all other member CRCs unchanged.
+`evidence/measured_source_manifest.json` records component reuse and source
+equivalence. Current full-model validation is TP1; TP2/4/8 local-head shapes are
+covered as operators, without claiming a current multi-device model run.
 
 Install evaluation tools into an isolated environment. The tested combination is
 EvalScope 1.8.1, NumPy 1.26.4 and PyArrow 19.0.1. Fixture generation also requires
@@ -143,7 +156,8 @@ section/head configurations valid.
 
 ```bash
 python -m pytest -q tests/python/test_opt01_mrope_kernel.py \
-  tests/python/test_opt01_mrope_dispatch.py tests/python/test_opt01_mrope_boundaries.py
+  tests/python/test_opt01_mrope_dispatch.py tests/python/test_opt01_mrope_boundaries.py \
+  tests/python/test_npu_linear_weight_preparation.py
 ```
 
 ## Additional offline Attention and memory instrumentation
@@ -224,10 +238,36 @@ model ID, then add `--model Qwen3-8B` to the evaluator. This runner supplies
 
 ## Fixed 2k input + 2k output performance
 
+The current real-image measurements use the public Qwen model-card photograph,
+rendered once and reused byte-for-byte across A/B/A. Prepare it with Pillow:
+
+```bash
+mkdir -p results
+python - <<'PY'
+import io
+from urllib.request import urlopen
+from PIL import Image, ImageOps
+
+url = "https://qianwen-res.oss-cn-beijing.aliyuncs.com/Qwen-VL/assets/demo.jpeg"
+with urlopen(url) as response:
+    image = ImageOps.exif_transpose(Image.open(io.BytesIO(response.read()))).convert("RGB")
+image = ImageOps.pad(image, (448, 448), method=Image.Resampling.LANCZOS, color=(128, 128, 128))
+image.save("results/demo_448.jpg", quality=95)
+with Image.open("results/demo_448.jpg") as decoded:
+    decoded.save("results/demo_448.png")
+PY
+```
+
+The recorded PNG SHA-256 is
+`79b4a6670356417327a92204bb826fac19d671683abd5fce7497a44d8162473a`.
+JPEG encoder versions can change the rendered bytes; record the artifact hash
+and keep the same artifact throughout each comparison. Synthetic circle fixtures
+remain useful for functional tests and are distinct from these measurements.
+
 ```bash
 python benchmarks/opt01/bench_2k2k.py --rounds 3 --output results/perf_a_text.jsonl
 python benchmarks/opt01/bench_2k2k.py --rounds 3 \
-  --image benchmarks/opt01/fixtures/red_448.png --output results/perf_a_image.jsonl
+  --image results/demo_448.png --output results/perf_a_image.jsonl
 ```
 
 Each run covers concurrency 1 and 32. Calibration queries use the server's

@@ -39,10 +39,10 @@ limitations under the License.
 #include "core/distributed_runtime/xservice_client.h"
 #include "core/framework/batch/batch_factory.h"
 #include "core/framework/batch/batch_group.h"
-#include "core/framework/block/kv_cache_manager.h"
 #include "core/framework/request/priority_comparator.h"
 #include "core/framework/request/request.h"
 #include "core/framework/request/sequence.h"
+#include "core/kv_cache/manager/kv_cache_manager.h"
 #include "core/scheduler/kv_cache_prefetcher.h"
 #include "core/scheduler/profile/profile_manager.h"
 #include "core/scheduler/request_output_dispatcher.h"
@@ -215,9 +215,6 @@ class ContinuousSchedulerBase : public Scheduler {
 
   std::unique_ptr<ProfileManager> profile_manager_;
   std::unique_ptr<SchedulerMetrics> scheduler_metrics_;
-
-  bool enable_prefix_cache_ = false;
-  bool enable_in_batch_prefix_cache_ = false;
 
   // the number of requests that are waiting to be scheduled
   std::atomic<size_t> pending_requests_{0};

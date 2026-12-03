@@ -31,9 +31,13 @@ class DcpIndexerConfigTest : public ::testing::TestWithParam<int32_t> {
 
   void TearDown() override { ParallelConfig::get_instance() = saved_config_; }
 
+  int32_t effective_kv_split_size() const {
+    return GetParam() == 0 ? 4 : GetParam();
+  }
+
   int64_t expected_factor() const {
 #if defined(USE_NPU)
-    return GetParam() == 0 ? 4 : GetParam();
+    return effective_kv_split_size();
 #else
     return 1;
 #endif

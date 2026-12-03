@@ -28,7 +28,6 @@ limitations under the License.
 #include <limits>
 #include <map>
 #include <memory>
-#include <optional>
 #include <utility>
 
 #include "common/metrics.h"
@@ -38,29 +37,26 @@ limitations under the License.
 #include "core/common/types.h"
 #include "core/distributed_runtime/distributed_vmm_coordinator.h"
 #include "core/distributed_runtime/kv_capacity_planner.h"
+#include "core/distributed_runtime/worker_step_dispatch.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/load_config.h"
 #include "core/framework/config/model_config.h"
-#include "core/framework/config/parallel_config.h"
 #include "core/framework/config/service_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/eplb/eplb_controller.h"
 #include "core/framework/model/model_type.h"
 #include "core/framework/model_loader/model_loader.h"
 #include "core/framework/speculative/draft_config.h"
-#include "core/kv_cache/block/block_utils.h"
 #include "core/kv_cache/layout/kv_cache_capacity.h"
 #include "core/kv_cache/layout/kv_cache_shape.h"
+#include "core/kv_cache/manager/kv_cache_manager_factory.h"
 #include "core/kv_cache/prefix/block_hasher.h"
 #include "core/kv_cache/storage/host_cache_layout.h"
 #include "core/platform/platform.h"
-#include "core/runtime/forward_input_encoding.h"
 #include "core/util/tensor_helper.h"
 #include "core/util/tensor_options.h"
-#include "framework/block/kv_cache_manager_factory.h"
 #include "framework/model/model_args.h"
-#include "models/model_registry.h"
 #include "runtime/decode_graph_bucket.h"
 #include "runtime/llm_worker_impl.h"
 #include "runtime/worker.h"
@@ -110,20 +106,22 @@ LLMEngine::LLMEngine(
   dp_size_ = options_.dp_size();
   const uint32_t cp_size = options_.cp_size();
   forward_input_factory_ =
-      std::make_unique<ForwardInputFactory>(ForwardInputFactoryOptions{
-          .dp_size = dp_size_,
-          .cp_size = cp_size,
-          .max_tokens_per_batch =
-              static_cast<int64_t>(options_.max_tokens_per_batch()),
-          .enable_graph = options_.enable_graph(),
-          .enable_dp_global_json_object_active =
-              dp_size_ > 1 && !options_.is_draft_engine() &&
-              options_.num_speculative_tokens() > 0,
-          .enable_shared_kv_cache_deltas =
-              KVCacheConfig::get_instance().enable_shared_kv_cache(),
-      });
+      std::make_unique<ForwardInputFactory<LlmForwardInput>>(
+          ForwardInputFactoryOptions{
+              .dp_size = dp_size_,
+              .cp_size = cp_size,
+              .kv_split_size = options_.kv_split_size(),
+              .max_tokens_per_batch =
+                  static_cast<int64_t>(options_.max_tokens_per_batch()),
+              .enable_graph = options_.enable_graph(),
+              .enable_dp_global_json_object_active =
+                  dp_size_ > 1 && !options_.is_draft_engine() &&
+                  options_.num_speculative_tokens() > 0,
+              .enable_shared_kv_cache_deltas =
+                  KVCacheConfig::get_instance().enable_shared_kv_cache(),
+          });
   worker_clients_num_ = worker_clients_.size();
-  dp_local_size_ = worker_clients_num_ / dp_size_;
+  dp_local_size_ = get_workers_per_dp_rank(worker_clients_num_, dp_size_);
   // MLU and NPU model-side CP both use orthogonal CP x attention-TP, so the
   // DP-local TP width is divided by CP.
   dp_local_tp_size_ = dp_local_size_ / cp_size;
@@ -192,16 +190,16 @@ bool LLMEngine::init(
 bool LLMEngine::init_model(MasterStatus master_status,
                            const ModelInitCallback& prepare_model) {
   const std::string& model_path = options_.model_path();
-  auto model_loader = ModelLoader::create(model_path);
+  auto model_loader = ModelLoader::create(
+      model_path,
+      options_.backend(),
+      options_.is_draft_engine()
+          ? build_draft_model_args_adapter(options_.speculative_algorithm(),
+                                           options_.model_impl())
+          : ModelArgsAdapter{});
   LOG(INFO) << "Initializing model from: " << model_path;
 
   args_ = model_loader->model_args();
-  ModelRegistry::configure_mtp_args(
-      args_,
-      options_.speculative_algorithm(),
-      options_.is_draft_engine(),
-      ModelConfig::is_python_model_impl(
-          ModelConfig::get_instance().model_impl()));
   if (!options_.is_draft_engine() &&
       SpeculativeConfig::is_block_diffusion_algorithm(
           options_.speculative_algorithm())) {
@@ -355,14 +353,13 @@ bool LLMEngine::allocate_kv_cache(
           is_deepseek_v4_family(args_.model_type()) &&
           args_.model_type() != "deepseek_v41",
       .kv_cache_dtype = options_.kv_cache_dtype(),
-      .indexer_cache_dtype = kv_cache_config.indexer_cache_dtype(),
+      .indexer_cache_dtype = options_.indexer_cache_dtype(),
       .model_type = args_.model_type(),
   };
   // initialize block manager
   // Logical block_size *= kv_split_size.
-  const int32_t kv_split_size_eff =
-      ::xllm::ParallelConfig::get_instance().kv_split_size_effective();
-  BlockManagerPool::Options options;
+  const int32_t kv_split_size_eff = kv_cache_cap.kv_split_size();
+  KVCacheManagerOptions options;
   options.num_blocks(kv_cache_cap.n_blocks())
       .kv_events_config(options_.is_draft_engine()
                             ? std::string()
@@ -377,6 +374,7 @@ bool LLMEngine::allocate_kv_cache(
       .enable_disagg_pd(options_.enable_disagg_pd())
       .enable_kvcache_store(options_.enable_kvcache_store())
       .enable_vmm_kvcache(kv_cache_config.enable_vmm_kvcache())
+      .max_tokens_per_batch(options_.max_tokens_per_batch())
       .num_layers(args_.n_layers())
       .slot_size(kv_cache_cap.slot_size())
       .model_id(options_.model_id())
@@ -391,46 +389,6 @@ bool LLMEngine::allocate_kv_cache(
     // contain GDN state and KPool tail state.
     options.linear_state_num_slots(
         static_cast<int32_t>(kv_cache_cap.num_linear_state_blocks()));
-  }
-  if (is_deepseek_v4_family(args_.model_type())) {
-    constexpr uint32_t kManagerTypeBlockManagerImpl = 0;
-    constexpr uint32_t kManagerTypeSlidingWindowBlockManager = 1;
-
-    std::vector<uint32_t> manager_types{kManagerTypeSlidingWindowBlockManager};
-    std::vector<uint32_t> manager_compress_ratios{0};
-    manager_types.reserve(5);
-    manager_compress_ratios.reserve(5);
-    const std::pair<uint32_t, int64_t> token_pools[] = {
-        {1, kv_cache_cap.c1_count()},
-        {2, kv_cache_cap.c2_count()},
-        {4, kv_cache_cap.c4_count()},
-        {128, kv_cache_cap.c128_count()}};
-    for (const auto& [ratio, count] : token_pools) {
-      if (count == 0) {
-        continue;
-      }
-      manager_types.push_back(kManagerTypeBlockManagerImpl);
-      manager_compress_ratios.push_back(ratio);
-    }
-
-    const int64_t semantic_window = std::max(args_.window_size(), 1);
-    const int64_t max_model_len = args_.max_seq_len();
-    const int64_t effective_window =
-        max_model_len > 0 ? std::min<int64_t>(semantic_window, max_model_len)
-                          : semantic_window;
-    const uint32_t swa_blocks_per_seq = static_cast<uint32_t>(
-        get_swa_blocks_per_seq(effective_window, block_size));
-    CHECK_LE(kv_cache_cap.swa_count(),
-             static_cast<int64_t>(std::numeric_limits<uint32_t>::max()))
-        << "DSV4 swa_count exceeds uint32_t range: "
-        << kv_cache_cap.swa_count();
-
-    options.sliding_window_size(static_cast<uint32_t>(effective_window))
-        .swa_blocks_per_seq(swa_blocks_per_seq)
-        .swa_num_blocks(static_cast<uint32_t>(kv_cache_cap.swa_count()))
-        .max_tokens_per_batch(options_.max_tokens_per_batch())
-        .manager_types(std::move(manager_types))
-        .compress_ratios(std::move(manager_compress_ratios));
   }
 
   if (options_.enable_kvcache_store()) {
@@ -452,9 +410,9 @@ bool LLMEngine::allocate_kv_cache(
     // Translate a composite cache capacity into typed Host pools. The
     // hierarchy layer consumes only this BlockType map and does not need to
     // identify the model that produced the layout.
-    if (!options.manager_types().empty() || enable_state_cache) {
+    if (is_deepseek_v4_family(args_.model_type()) || enable_state_cache) {
       std::map<BlockType, uint32_t> host_capacities;
-      if (options.manager_types().empty()) {
+      if (!is_deepseek_v4_family(args_.model_type())) {
         host_capacities.emplace(
             BlockType::KV,
             static_cast<uint32_t>(scale_host_block_count(
@@ -549,9 +507,8 @@ ForwardOutput LLMEngine::step(BatchGroup& batch) {
       << " and actual batch size as " << batch.size() << ".";
 
   std::vector<LlmForwardInput> forward_inputs;
-  bool is_graph_warmup = false;
-  forward_input_factory_->create_inputs(
-      batch, args_, forward_inputs, is_graph_warmup);
+  const bool is_graph_warmup =
+      forward_input_factory_->create_inputs(batch, args_, forward_inputs);
   if (eplb_controller_ != nullptr) {
     eplb_controller_->on_step_dispatched(forward_inputs, is_graph_warmup);
   }
@@ -559,35 +516,16 @@ ForwardOutput LLMEngine::step(BatchGroup& batch) {
       << "The processed forward inputs size " << forward_inputs.size()
       << " is not equal to dp size " << dp_size_ << ".";
 
-  std::vector<folly::SemiFuture<std::optional<RawForwardOutput>>> futures;
-  futures.reserve(worker_clients_num_);
-  std::vector<std::shared_ptr<ForwardInputEncoding>> encodings;
-  encodings.reserve(forward_inputs.size());
-  for (size_t dp_rank = 0; dp_rank < forward_inputs.size(); ++dp_rank) {
-    encodings.emplace_back(dp_local_size_ > 1
-                               ? std::make_shared<ForwardInputEncoding>()
-                               : nullptr);
-  }
+  auto results =
+      dispatch_worker_step(worker_clients_, forward_inputs, dp_local_size_);
 
-  // Engine sends full global tokens; model-side CP shards inside the worker.
-  for (auto worker_rank = 0; worker_rank < worker_clients_num_; ++worker_rank) {
-    const int32_t dp_rank = worker_rank / dp_local_size_;
-    futures.emplace_back(worker_clients_[worker_rank]->step_remote_async(
-        forward_inputs[dp_rank], encodings[dp_rank]));
-  }
-
-  // wait for the all future to complete
-  auto results = folly::collectAll(futures).get();
-
-  DCHECK_EQ(dp_size_, worker_clients_num_ / dp_local_size_);
   // Every worker must have produced a value before EPLB consumes all results
   // and before promotions are committed to the shared prefix cache below; a
   // failed worker must not reach those non-reversible steps.
   for (uint32_t worker_rank = 0; worker_rank < worker_clients_num_;
        ++worker_rank) {
-    if (!results[worker_rank].hasValue() || !results[worker_rank].value()) {
-      LOG(FATAL) << "Failed to execute model, result has no value";
-    }
+    CHECK(results[worker_rank].value().has_value())
+        << "Failed to execute model, result has no value";
   }
 
   forward_input_factory_->acknowledge_shared_kv_cache();
@@ -617,8 +555,6 @@ std::vector<RawForwardOutput> LLMEngine::collect_step_outputs(
     const BatchGroup& batch) {
   CHECK_EQ(batch.size(), dp_size_);
   const bool is_graph_warmup = contains_graph_warmup(batch);
-  std::vector<folly::SemiFuture<std::optional<RawForwardOutput>>> futures;
-  futures.reserve(worker_clients_num_);
   std::vector<RawForwardOutput> raw_forward_outputs;
   raw_forward_outputs.reserve(dp_size_);
 
@@ -641,17 +577,8 @@ std::vector<RawForwardOutput> LLMEngine::collect_step_outputs(
     stride = 1;
   }
 
-  for (auto worker_rank = 0; worker_rank < worker_clients_num_;
-       worker_rank += stride) {
-    futures.emplace_back(
-        worker_clients_[worker_rank]->get_last_llm_step_result_async());
-  }
-  // wait for the all future to complete
-  auto last_step_results = folly::collectAll(futures).get();
-  for (const auto& result : last_step_results) {
-    CHECK(result.hasValue() && result.value().has_value())
-        << "Failed to get last step results, result has no value";
-  }
+  auto last_step_results = collect_worker_step_results(
+      worker_clients_, stride, &WorkerClient::get_last_llm_step_result_async);
 
   if (eplb_controller_ != nullptr) {
     eplb_controller_->on_step_completed(last_step_results, is_graph_warmup);

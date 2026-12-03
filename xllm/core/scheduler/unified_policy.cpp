@@ -21,7 +21,6 @@ limitations under the License.
 #include <utility>
 
 #include "common/metrics.h"
-#include "core/framework/config/kv_cache_store_config.h"
 #include "core/scheduler/request_output_dispatcher.h"
 #include "framework/request/priority_comparator.h"
 #include "scheduler/scheduler_policy.h"
@@ -98,8 +97,7 @@ void UnifiedPolicy::schedule_from_unified_queue(
 
   size_t remaining_copy_units_budget =
       (options_.enable_latency_aware_schedule() &&
-       ::xllm::KVCacheStoreConfig::get_instance()
-           .enable_control_h2d_block_num())
+       options_.enable_control_h2d_block_num())
           ? get_max_copy_block_num(unified, budget, state)
           : std::numeric_limits<int32_t>::max();
 

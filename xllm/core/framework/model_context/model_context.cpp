@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <torch/torch.h>
 
+#include "core/framework/config/speculative_config.h"
 #include "core/platform/model_stream_registry.h"
 #include "platform/platform.h"
 namespace xllm {
@@ -27,10 +28,16 @@ ModelContext::ModelContext(const ParallelArgs& input_parallel_args,
                            const torch::TensorOptions& tensor_options,
                            int32_t num_speculative_tokens,
                            bool enable_chunked_prefill,
-                           ModelBatchLimits batch_limits)
+                           ModelBatchLimits batch_limits,
+                           bool enable_fia_decode,
+                           bool is_draft_engine,
+                           std::string speculative_algorithm)
     : model_args_(model_args),
       num_speculative_tokens_(num_speculative_tokens),
+      speculative_algorithm_(std::move(speculative_algorithm)),
+      is_draft_engine_(is_draft_engine),
       enable_chunked_prefill_(enable_chunked_prefill),
+      enable_fia_decode_(enable_fia_decode),
       batch_limits_(batch_limits),
       quant_args_(quant_args),
       parallel_args_(input_parallel_args),
@@ -38,6 +45,11 @@ ModelContext::ModelContext(const ParallelArgs& input_parallel_args,
       stream_registry_(
           std::make_shared<ModelStreamRegistry>(tensor_options.device())) {
   derive_optimization_config();
+}
+
+int32_t ModelContext::num_decode_tokens_per_req() const {
+  return SpeculativeConfig::num_decode_tokens_per_req(
+      num_speculative_tokens_, speculative_algorithm_, is_draft_engine_);
 }
 
 ModelContext ModelContext::with_parallel_args(

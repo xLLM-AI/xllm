@@ -23,10 +23,10 @@ limitations under the License.
 #include <string_view>
 #include <vector>
 
-#include "common.pb.h"
 #include "core/common/types.h"
 #include "core/util/binary_payload.h"
 #include "framework/request/dit_input_sources.h"
+#include "multimodal.pb.h"
 
 namespace xllm {
 

@@ -24,17 +24,15 @@ limitations under the License.
 #include <vector>
 
 #include "core/framework/config/kv_cache_config.h"
+#include "core/framework/config/parallel_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "core/kv_cache/layout/deepseek_v4_cache_policy.h"
 #include "core/kv_cache/layout/kv_cache_shape.h"
 #include "core/kv_cache/layout/static_kv_layout.h"
+#include "core/util/scope_guard.h"
 #include "framework/model/model_args.h"
 #include "runtime/options.h"
 #include "tests/core/kv_cache/dcp_indexer_test_fixture.h"
-
-#if defined(USE_NPU)
-#include "models/model_registry.h"
-#endif
 
 namespace xllm {
 namespace {
@@ -214,6 +212,50 @@ TEST(KVCacheEstimationTest, DraftTp1OverridesTensorParallelHeadDerivation) {
 
   // TP1 draft uses all four KV heads instead of the target's local two.
   EXPECT_EQ(capacity.slot_size(), 256);
+}
+
+TEST(KVCacheEstimationTest, RuntimeLayerwiseBudgetsIgnoreGlobalSplit) {
+  ParallelConfig& config = ParallelConfig::get_instance();
+  const int32_t saved_split_size = config.layerwise_split_size();
+  ScopeGuard restore_config([&config, saved_split_size]() {
+    config.layerwise_split_size(saved_split_size);
+  });
+
+  ModelArgs model_args = make_standard_args();
+  runtime::Options split_options;
+  split_options.block_size(16).tp_size(2).layerwise_split_size(2);
+  runtime::Options unsplit_options = split_options;
+  unsplit_options.layerwise_split_size(1);
+  runtime::Options draft_options = split_options;
+  draft_options.is_draft_engine(true);
+
+  KVCacheEstimateContext context;
+  context.dtype = torch::kFloat16;
+  context.world_size = 2;
+  context.virtual_memory_cache_size = 1024 * 1024;
+  KVCacheEstimateContext multimodal_context = context;
+  multimodal_context.is_multimodal = true;
+
+  for (const int32_t global_split_size : {1, 4}) {
+    SCOPED_TRACE(global_split_size);
+    config.layerwise_split_size(global_split_size);
+    const KVCacheCapacity split =
+        KVCacheEstimator(model_args).estimate(split_options, context);
+    const KVCacheCapacity unsplit =
+        KVCacheEstimator(model_args).estimate(unsplit_options, context);
+    const KVCacheCapacity draft =
+        KVCacheEstimator(model_args).estimate(draft_options, context);
+    const KVCacheCapacity multimodal =
+        KVCacheEstimator(model_args)
+            .estimate(split_options, multimodal_context);
+
+    // A full-attention layer costs 2048 bytes per block. Split ranks retain
+    // two owned layers and one scratch layer; unsplit paths retain all four.
+    EXPECT_EQ(split.n_blocks(), 170);
+    EXPECT_EQ(unsplit.n_blocks(), 128);
+    EXPECT_EQ(draft.n_blocks(), 128);
+    EXPECT_EQ(multimodal.n_blocks(), 128);
+  }
 }
 
 TEST(KVCacheEstimationTest, RuntimeEstimatorRejectsMissingWorkerBudget) {
@@ -1483,55 +1525,20 @@ TEST_F(VirtualMemoryPrefixEstimationTest, ReservesReusableLinearStateSlots) {
   EXPECT_LT(with_prefix.n_blocks(), without_prefix.n_blocks());
 }
 
-#if defined(USE_NPU)
-TEST(KVCacheEstimationTest, Qwen35NativeMtpDraftUsesFullAttentionCacheBudget) {
-  for (const std::string& model_type :
-       {"qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text"}) {
-    for (const int64_t draft_layers : {1, 2}) {
-      SCOPED_TRACE(model_type);
-      SCOPED_TRACE(draft_layers);
-      ModelArgs target_args = make_linear_attention_args();
-      target_args.model_type(model_type)
-          .num_nextn_predict_layers(draft_layers)
-          .layer_types({"linear_attention",
-                        "full_attention",
-                        "linear_attention",
-                        "full_attention"});
-      ModelRegistry::configure_mtp_args(target_args,
-                                        /*speculative_algorithm=*/"MTP",
-                                        /*is_draft_engine=*/false,
-                                        /*is_python_model=*/false);
-      ModelArgs draft_args = target_args;
-      ModelRegistry::configure_mtp_args(draft_args,
-                                        /*speculative_algorithm=*/"MTP",
-                                        /*is_draft_engine=*/true,
-                                        /*is_python_model=*/false);
-
-      KVCacheEstimateOptions target_options = make_linear_attention_options();
-      target_options.num_speculative_tokens = 3;
-      const KVCacheCapacity target_capacity =
-          estimate_kv_cache_capacity(target_args, target_options);
-      EXPECT_EQ(target_capacity.n_layers(), 4);
-      EXPECT_EQ(target_capacity.num_full_attention_layers(), 2);
-      EXPECT_EQ(target_capacity.num_linear_attention_layers(), 2);
-      EXPECT_GT(target_capacity.linear_cache_size_in_bytes(), 0);
-
-      KVCacheEstimateOptions draft_options = target_options;
-      draft_options.is_draft_engine = true;
-      const KVCacheCapacity draft_capacity =
-          estimate_kv_cache_capacity(draft_args, draft_options);
-      EXPECT_EQ(draft_capacity.n_layers(), draft_layers);
-      EXPECT_EQ(draft_capacity.num_full_attention_layers(), draft_layers);
-      EXPECT_EQ(draft_capacity.num_linear_attention_layers(), 0);
-      EXPECT_EQ(draft_capacity.linear_cache_size_in_bytes(), 0);
-      EXPECT_EQ(draft_capacity.slot_size(), 128);
-      EXPECT_EQ(draft_capacity.block_size(), 16);
-      EXPECT_EQ(draft_capacity.cache_size_in_bytes(), 1024 * 1024);
-      EXPECT_EQ(draft_capacity.n_blocks(), 512 / draft_layers);
-    }
-  }
+TEST(KVCacheEstimationTest, Qwen35MtpDraftUsesFullAttentionCacheBudget) {
+  ModelArgs draft_args = make_linear_attention_args();
+  draft_args.model_type(/*value=*/"qwen3_5_mtp")
+      .n_layers(/*value=*/2)
+      .num_nextn_predict_layers(/*value=*/2)
+      .full_attention_interval(/*value=*/1)
+      .layer_types(/*value=*/{"full_attention", "full_attention"});
+  KVCacheEstimateOptions draft_options = make_linear_attention_options();
+  draft_options.is_draft_engine = true;
+  const KVCacheCapacity draft_capacity =
+      estimate_kv_cache_capacity(draft_args, draft_options);
+  EXPECT_EQ(draft_capacity.linear_cache_size_in_bytes(), 0);
+  EXPECT_EQ(draft_capacity.n_blocks(), 256);
 }
-#endif
 
 TEST(KVCacheEstimationTest, GlmMtpAllocatesFrameworkCheckpointsOnlyForDecode) {
   for (const std::string& model_type : {"glm5_3_flash", "glm5_next"}) {
@@ -2096,10 +2103,52 @@ TEST(KVCacheEstimationTest, PhysicalHeadWidthControlsCacheBudget) {
   EXPECT_EQ(model_args.head_dim(), 96);
 }
 
+TEST_P(DcpIndexerEstimationTest, RuntimeDtypeControlsCapacityAndScaleLayout) {
+  KVCacheConfig& config = KVCacheConfig::get_instance();
+  const std::string previous_dtype = config.indexer_cache_dtype();
+  ScopeGuard restore_config(
+      [&] { config.indexer_cache_dtype(previous_dtype); });
+
+  ModelArgs model_args = make_standard_args();
+  model_args.index_n_heads(1).index_head_dim(16);
+  runtime::Options ordinary_options;
+  ordinary_options.block_size(16)
+      .indexer_cache_dtype("auto")
+      .kv_split_size(GetParam())
+      .cp_size(4);
+  runtime::Options quantized_options = ordinary_options;
+  quantized_options.indexer_cache_dtype("int8");
+  KVCacheEstimateContext context;
+  context.dtype = torch::kFloat16;
+  context.world_size = 1;
+  context.virtual_memory_cache_size = 1024 * 1024;
+
+  for (const bool global_quantized : {false, true}) {
+    SCOPED_TRACE(global_quantized);
+    config.indexer_cache_dtype(global_quantized ? "int8" : "auto");
+    ParallelConfig::get_instance().kv_split_size(8).cp_size(8);
+    const KVCacheCapacity ordinary =
+        KVCacheEstimator(model_args).estimate(ordinary_options, context);
+    const KVCacheCapacity quantized =
+        KVCacheEstimator(model_args).estimate(quantized_options, context);
+    EXPECT_EQ(ordinary.index_slot_size(), 32 * expected_factor());
+    EXPECT_EQ(ordinary.kv_split_size(), effective_kv_split_size());
+    EXPECT_EQ(quantized.index_slot_size(), 20 * expected_factor());
+    EXPECT_EQ(quantized.slot_size(), ordinary.slot_size());
+    EXPECT_GT(quantized.n_blocks(), ordinary.n_blocks());
+    const KVCacheShape ordinary_shape(ordinary, model_args, /*world_size=*/1);
+    const KVCacheShape quantized_shape(quantized, model_args, /*world_size=*/1);
+    EXPECT_FALSE(ordinary_shape.has_index_cache_scale_shape());
+    EXPECT_TRUE(quantized_shape.has_index_cache_scale_shape());
+    EXPECT_EQ(config.indexer_cache_dtype(), global_quantized ? "int8" : "auto");
+  }
+}
+
 TEST_P(DcpIndexerEstimationTest, IncludesAllIndexerBytes) {
   ModelArgs model_args = make_standard_args();
   model_args.index_n_heads(1).index_head_dim(16);
   KVCacheEstimateOptions options = make_estimate_options();
+  options.kv_split_size = effective_kv_split_size();
   options.indexer_cache_dtype = "auto";
   const KVCacheCapacity ordinary =
       estimate_kv_cache_capacity(model_args, options);

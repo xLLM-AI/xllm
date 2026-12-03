@@ -353,10 +353,10 @@ class DeepseekV4Config:
     dp_size: int = 1
     dp_rank: int = 0
     layers_to_capture: tuple[int, ...] = ()
-    num_speculative_tokens: int = 0
+    capture_pre_hc_head: bool = False
 
     @classmethod
-    def from_dict(cls: type[_ConfigT], d: dict) -> _ConfigT:
+    def from_dict(cls: type[_ConfigT], d: dict[str, Any]) -> _ConfigT:
         rs_raw = d.get("rope_scaling")
         rs = rs_raw if isinstance(rs_raw, dict) else {}
 
@@ -448,7 +448,7 @@ class DeepseekV4Config:
             dp_size=int(d.get("dp_size", 1)),
             dp_rank=int(d.get("dp_rank", 0)),
             layers_to_capture=tuple(int(layer_id) for layer_id in d.get("layers_to_capture", [])),
-            num_speculative_tokens=int(d.get("num_speculative_tokens", 0)),
+            capture_pre_hc_head=bool(d.get("capture_pre_hc_head", False)),
         )
 
     def head_split(self) -> tuple[int, int]:
@@ -1858,7 +1858,7 @@ class DeepseekV4Model(_DeepseekV4ForwardSetup, nn.Module):
             hidden = cp_ctx.gather_restore(hidden)
             if aux_hidden_buffer is not None:
                 aux_hidden_buffer = cp_ctx.gather_restore(aux_hidden_buffer)
-        if aux_hidden_buffer is None and self.cfg.num_speculative_tokens > 0:
+        if aux_hidden_buffer is None and self.cfg.capture_pre_hc_head:
             aux_hidden_buffer = hidden.flatten(1)
         # hc_head: merge the hc_mult streams back into a single hidden vector.
         merged = self._hc_head(residual if residual is not None else hidden)

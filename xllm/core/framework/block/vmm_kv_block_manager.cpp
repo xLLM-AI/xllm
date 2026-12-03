@@ -184,28 +184,27 @@ std::vector<Block> VmmKVBlockManager::allocate(size_t num_blocks) {
   return blocks;
 }
 
-std::optional<std::vector<Block>> VmmKVBlockManager::allocate_for_sequence(
+std::optional<CacheGrowthReservation> VmmKVBlockManager::reserve_for_sequence(
     Sequence* seq,
-    KVCacheState& kv_state,
+    const KVCacheState& kv_state,
     size_t num_tokens) {
   if (seq == nullptr) {
     return std::nullopt;
   }
   const size_t block_size = options_.block_size();
   if (block_size == 0) {
-    return std::vector<Block>{};
+    return CacheGrowthReservation();
   }
-  const size_t held = kv_state.num_blocks(block_type());
-  const size_t num_blocks_needed = (num_tokens + block_size - 1) / block_size;
-  if (num_blocks_needed <= held) {
-    return std::vector<Block>{};
+  const HistoryGrowthPlan plan = plan_history_growth(kv_state, num_tokens);
+  const size_t num_additional = plan.additional_blocks();
+  if (num_additional == 0) {
+    return CacheGrowthReservation();
   }
-  const size_t num_additional = num_blocks_needed - held;
   std::vector<Block> blocks = allocate(num_additional);  // VMM page alloc
   if (blocks.size() != num_additional) {
     return std::nullopt;
   }
-  return blocks;
+  return CacheGrowthReservation(std::move(blocks));
 }
 
 Block VmmKVBlockManager::allocate() {
@@ -407,6 +406,33 @@ size_t VmmKVBlockManager::admission_capacity() const {
     --capacity;
   }
   return capacity;
+}
+
+CacheBlockCapacity VmmKVBlockManager::capacity_snapshot() const {
+  CacheBlockCapacity snapshot;
+  snapshot.configured_blocks = num_total_blocks() - 1;
+  snapshot.uses_virtual_memory = true;
+  size_t occupied_blocks = 0;
+  size_t resident_blocks = 0;
+  {
+    std::lock_guard<std::mutex> lock(mtx_);
+    const size_t padding = padding_block_.has_value() ? 1 : 0;
+    occupied_blocks = get_num_allocated_blocks() - padding;
+    snapshot.used_blocks = occupied_blocks - inactive_blocks_.size();
+    // Cache-only aliases require eviction and do not count as free handles.
+    snapshot.free_blocks = num_avail_blocks_.load() + reserved_blocks_.size();
+    resident_blocks = occupied_blocks + snapshot.free_blocks;
+  }
+  const size_t growth = unallocated_block_capacity();
+  const size_t logical_headroom =
+      snapshot.configured_blocks -
+      std::min(snapshot.configured_blocks, occupied_blocks);
+  snapshot.free_blocks =
+      std::min(logical_headroom, snapshot.free_blocks + growth);
+  snapshot.admission_blocks =
+      std::min(snapshot.configured_blocks, resident_blocks + growth);
+  snapshot.prefix_cached_blocks = num_blocks_in_prefix_cache();
+  return snapshot;
 }
 
 size_t VmmKVBlockManager::unallocated_block_capacity() const {

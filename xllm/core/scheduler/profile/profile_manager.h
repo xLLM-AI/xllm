@@ -19,6 +19,7 @@ limitations under the License.
 #include <functional>
 #include <memory>
 #include <optional>
+#include <string>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -28,25 +29,15 @@ limitations under the License.
 #include "core/common/types.h"
 #include "core/distributed_runtime/engine.h"
 #include "core/framework/batch/batch_factory.h"
-#include "core/framework/block/block_manager_pool.h"
+#include "core/framework/config/execution_config.h"
 #include "core/framework/request/request.h"
 #include "core/framework/request/sequence.h"
+#include "core/kv_cache/manager/kv_cache_manager.h"
 #include "core/runtime/options.h"
-#include "core/scheduler/profile/decode_graph_warmup_plan.h"
 #include "core/scheduler/profile/time_predictor.h"
 
 namespace xllm {
 class DistributedWorkerManager;
-class SpeculativeConfig;
-
-std::vector<int32_t> build_step_time_profile_batch_sizes(
-    int32_t max_seqs_per_batch);
-
-// Returns the decode sequence length bound used to measure graph-mode decode
-// capacity during warmup. FIA decode replays refresh dynamic host parameters,
-// so the FIA path measures with the larger FIA warmup bound instead of the
-// default 16 to keep measured memory aligned with real captures.
-int32_t warmup_decode_seq_len(bool fia_enabled, int32_t max_context_len);
 
 class ProfileManager {
  private:
@@ -55,6 +46,16 @@ class ProfileManager {
 
  public:
   struct Options {
+    PROPERTY(std::string, model_id);
+
+    PROPERTY(std::string, model_impl);
+
+    PROPERTY(bool, enable_graph) = false;
+
+    PROPERTY(bool, disable_graph_warmup) = false;
+
+    PROPERTY(bool, enable_fia_decode) = false;
+
     PROPERTY(bool, enable_schedule_overlap) = false;
 
     PROPERTY(int32_t, dp_size) = 1;
@@ -81,20 +82,17 @@ class ProfileManager {
 
     PROPERTY(int32_t, max_seqs_per_batch) = 1024;
 
+    PROPERTY(int32_t, max_concurrent_requests) = 200;
+
     PROPERTY(int32_t, max_global_ttft_ms) = std::numeric_limits<int32_t>::max();
 
     PROPERTY(int32_t, max_global_tpot_ms) = std::numeric_limits<int32_t>::max();
 
     PROPERTY(InstanceRole, instance_role) = InstanceRole::DEFAULT;
+
+    PROPERTY(bool, enable_disagg_pd) = false;
   };
 
-  struct CopyBlockProfile {
-    std::string model_name;
-    int block_size;
-    double slope;      // milliseconds per block
-    double intercept;  // milliseconds constant overhead
-    std::string note;
-  };
   template <typename TargetEngine>
     requires requires(TargetEngine* engine, BatchGroup& batch) {
       static_cast<Engine*>(engine);
@@ -133,23 +131,11 @@ class ProfileManager {
   double predict_step_time(Sequence* sequence,
                            bool if_need_add_constant_term = true,
                            bool force_use_prefill_predictor = false);
-  // for single batch or sequences
-  double predict_step_time(int32_t length,
-                           int32_t prefix_length,
-                           int32_t batch_size);
-
-  double predict_step_time(const std::vector<int32_t>& length_vec,
-                           const std::vector<int32_t>& prefix_length_vec);
   // Generate a request of token_length and prefix_length, finally
   // executing and returning the inference time.
   double run_request(int32_t token_length,
                      int32_t prefix_length,
-                     int32_t batch_size = 1,
-                     int32_t extra_token_length = 0,
-                     bool is_graph_warmup = true);
-  double run_request(const std::vector<int32_t>& token_length_vec,
-                     const std::vector<int32_t>& prefix_length_vec);
-
+                     int32_t batch_size = 1);
   // Generate a batch of decode requests in DECODE stage and execute one decode
   // step, then return the step latency.
   double profile_decode_step_time(int32_t token_length,
@@ -158,51 +144,27 @@ class ProfileManager {
                                   int32_t max_context_len);
 
   void train_prefill_time_predictor(
-      std::vector<std::tuple<int32_t, int32_t, double>> time_profiling_data);
-
-  void train_decode_time_predictor(
-      std::vector<std::tuple<int32_t, int32_t, double>> time_profiling_data);
+      const std::vector<std::tuple<int32_t, int32_t, double>>&
+          time_profiling_data);
 
   void train_prefill_time_predictor(
-      std::vector<std::pair<int32_t, double>> time_profiling_data);
+      const std::vector<std::pair<int32_t, double>>& time_profiling_data);
 
   double get_constant_overhead();
 
-  int32_t get_quadratic_root(Sequence* sequence, double budget);
-
-  std::vector<double> get_coefficients(bool is_prefill = true);
-
-  void profile_step_time(bool if_dump_to_file);
-
  private:
-  void dump_step_time_profile_to_file(
-      const std::vector<std::pair<int32_t, double>>& time_profiling_data,
-      bool is_prefill);
-
-  void dump_step_time_profile_to_file(
-      const std::vector<std::tuple<int32_t, int32_t, double>>&
-          time_profiling_data,
-      bool is_prefill);
+  void profile_step_time();
 
   std::shared_ptr<Request> generate_single_request(int32_t token_length,
-                                                   int32_t prefix_length,
-                                                   bool is_graph_warmup = true);
+                                                   int32_t prefix_length);
   std::shared_ptr<Request> generate_single_decode_request(
       int32_t total_length,
-      std::optional<int32_t> dp_rank = std::nullopt,
-      bool is_graph_warmup = true);
+      std::optional<int32_t> dp_rank = std::nullopt);
   std::shared_ptr<Request> try_generate_single_decode_request(
       int32_t total_length,
-      std::optional<int32_t> dp_rank = std::nullopt,
-      bool is_graph_warmup = true);
+      std::optional<int32_t> dp_rank = std::nullopt);
   int32_t measure_graph_decode_capacity(int32_t configured_max_seqs,
                                         int32_t total_length);
-
-  std::string generate_filename(const std::string& file_suffix);
-
-  void eval_sequence_latency_prediction();
-
-  void eval_batch_latency_prediction(const std::string mode);
 
   void profile_token_budget();
 
@@ -218,12 +180,6 @@ class ProfileManager {
 
   void warmup_unified_for_graph();
 
-  bool check_if_satisfy_slo(int32_t num_tokens, int32_t tpot_slo_ms);
-
-  int32_t binary_search_max_tokens(int32_t tpot_slo_ms,
-                                   int32_t lower_bound,
-                                   int32_t upper_bound);
-
   // Generate a batch of random decode requests with an average total sequence
   // length of token_length.
   void generate_random_decode_batch(int32_t total_length,
@@ -232,16 +188,11 @@ class ProfileManager {
                                     int32_t max_context_len,
                                     std::vector<int32_t>& token_length_vec);
 
-  double run_decode_request(const std::vector<int32_t>& total_length_vec);
+  double run_profile_batch(
+      const std::vector<std::shared_ptr<Request>>& requests,
+      size_t max_tokens_per_sequence);
 
-  double run_graph_decode_request(const std::vector<int32_t>& total_length_vec);
-
-  static const std::vector<ProfileManager::CopyBlockProfile>&
-  get_copy_block_profile();
-
-  const ProfileManager::CopyBlockProfile* find_profile(
-      const std::string& model_name,
-      int block_size) const;
+  std::pair<double, double> copy_block_coefficients() const;
 
  private:
   friend class ContinuousSchedulerBase;
@@ -265,9 +216,7 @@ class ProfileManager {
   ResultCallback result_callback_;
   BatchFactory batch_factory_;
 
-  DecodeGraphWarmupPlan decode_graph_warmup_plan_;
-
-  BlockManagerPool* block_manager_pool_;
+  KVCacheManager* kv_cache_manager_;
 
   int32_t profile_length_step_ = 256;
 

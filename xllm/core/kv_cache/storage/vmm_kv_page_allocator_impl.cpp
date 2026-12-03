@@ -23,8 +23,9 @@ limitations under the License.
 
 namespace xllm {
 
-VmmKVPageAllocatorImpl::VmmKVPageAllocatorImpl(KVCachePageBackend& backend)
-    : backend_(backend) {}
+VmmKVPageAllocatorImpl::VmmKVPageAllocatorImpl(KVCachePageBudget& page_budget,
+                                               KVCachePageMapper& page_mapper)
+    : page_budget_(page_budget), page_mapper_(page_mapper) {}
 
 VmmKVPageAllocatorImpl::~VmmKVPageAllocatorImpl() { shutdown(); }
 
@@ -198,10 +199,10 @@ bool VmmKVPageAllocatorImpl::unregister_model(const std::string& model_id) {
   if (mapped) {
     unmap_pages(model_id, plan);
     for (int32_t dp_rank = 0; dp_rank < dp_size_; ++dp_rank) {
-      backend_.release_pages(model_id,
-                             dp_rank,
-                             plan.dp_group_page_ids[dp_rank].size() *
-                                 plan.physical_pages_per_virtual_page);
+      page_budget_.release_pages(model_id,
+                                 dp_rank,
+                                 plan.dp_group_page_ids[dp_rank].size() *
+                                     plan.physical_pages_per_virtual_page);
     }
   }
   lock.lock();
@@ -267,7 +268,7 @@ std::unique_ptr<VirtualKVPageState> VmmKVPageAllocatorImpl::alloc_kv_cache_page(
         << " unmapped_virtual_pages=" << unmapped_virt_pages;
     return nullptr;
   }
-  if (!backend_.try_reserve_pages(
+  if (!page_budget_.try_reserve_pages(
           model_id, dp_rank, state.phy_pages_per_virt_page)) {
     LOG_EVERY_N(WARNING, 1000)
         << "VMM KV page allocation failed: "
@@ -289,11 +290,12 @@ std::unique_ptr<VirtualKVPageState> VmmKVPageAllocatorImpl::alloc_kv_cache_page(
       model_id, dp_rank, {page_id}, MappingSource::ALLOCATION);
   lock.lock();
   if (!mapped) {
-    // The backend confirms rollback on every participating worker before the
+    // The mapper confirms rollback on every participating worker before the
     // virtual ID and shared budget can become available to another request.
     pages.restore_free_virt_pages({page_id});
     ++pages.num_free_virt_pages;
-    backend_.release_pages(model_id, dp_rank, state.phy_pages_per_virt_page);
+    page_budget_.release_pages(
+        model_id, dp_rank, state.phy_pages_per_virt_page);
     --state.pending_map_ops;
     cond_.notify_all();
     return nullptr;
@@ -342,7 +344,7 @@ void VmmKVPageAllocatorImpl::free_kv_cache_pages(
   unmap_virtual_pages(model_id, dp_rank, pages_to_unmap);
   lock.lock();
   pages.recycle_free_virt_pages(pages_to_unmap);
-  backend_.release_pages(
+  page_budget_.release_pages(
       model_id, dp_rank, pages_to_unmap.size() * state.phy_pages_per_virt_page);
   --state.pending_map_ops;
   cond_.notify_all();
@@ -370,7 +372,7 @@ void VmmKVPageAllocatorImpl::trim_kv_cache(const std::string& model_id,
   unmap_virtual_pages(model_id, dp_rank, pages_to_unmap);
   lock.lock();
   pages.recycle_free_virt_pages(pages_to_unmap);
-  backend_.release_pages(
+  page_budget_.release_pages(
       model_id, dp_rank, pages_to_unmap.size() * state.phy_pages_per_virt_page);
   --state.pending_map_ops;
   cond_.notify_all();
@@ -476,7 +478,7 @@ size_t VmmKVPageAllocatorImpl::get_num_available_virt_pages(
   const auto& pages = state.dp_group_pages[dp_rank];
   const size_t growth =
       std::min(pages.num_unmapped_virt_pages(state.num_total_virt_pages),
-               backend_.available_pages(model_id, dp_rank) /
+               page_budget_.available_pages(model_id, dp_rank) /
                    state.phy_pages_per_virt_page);
   return pages.reserved_virt_page_list.size() + growth;
 }
@@ -615,7 +617,7 @@ bool VmmKVPageAllocatorImpl::map_virtual_pages(
   for (int64_t page_id : virtual_page_ids) {
     offsets.emplace_back(get_offset(page_id));
   }
-  const bool mapped = backend_.map_pages(model_id, dp_rank, offsets);
+  const bool mapped = page_mapper_.map_pages(model_id, dp_rank, offsets);
   if (!mapped) {
     LOG(WARNING) << "VMM KV page mapping failed: "
                     "reason=backend_mapping_failure"
@@ -651,7 +653,7 @@ void VmmKVPageAllocatorImpl::unmap_virtual_pages(
   for (int64_t page_id : virtual_page_ids) {
     offsets.emplace_back(get_offset(page_id));
   }
-  CHECK(backend_.unmap_pages(model_id, dp_rank, offsets))
+  CHECK(page_mapper_.unmap_pages(model_id, dp_rank, offsets))
       << "Failed to unmap KV pages for model=" << model_id
       << " dp_rank=" << dp_rank << "; mapping state is uncertain";
 }
@@ -691,11 +693,12 @@ void VmmKVPageAllocatorImpl::prealloc_worker() {
           to_reserve = std::min(
               to_reserve,
               pages.num_unmapped_virt_pages(state.num_total_virt_pages));
-          to_reserve = std::min(to_reserve,
-                                backend_.available_pages(model_id, dp_rank) /
-                                    state.phy_pages_per_virt_page);
+          to_reserve =
+              std::min(to_reserve,
+                       page_budget_.available_pages(model_id, dp_rank) /
+                           state.phy_pages_per_virt_page);
           if (to_reserve == 0 ||
-              !backend_.try_reserve_pages(
+              !page_budget_.try_reserve_pages(
                   model_id,
                   dp_rank,
                   to_reserve * state.phy_pages_per_virt_page)) {
@@ -722,7 +725,7 @@ void VmmKVPageAllocatorImpl::prealloc_worker() {
         if (state.unregistering || state.suspended || !prealloc_running_) {
           auto& pages = state.dp_group_pages[batch.dp_rank];
           pages.restore_free_virt_pages(batch.virtual_page_ids);
-          backend_.release_pages(
+          page_budget_.release_pages(
               batch.model_id,
               batch.dp_rank,
               batch.virtual_page_ids.size() * state.phy_pages_per_virt_page);
@@ -746,7 +749,7 @@ void VmmKVPageAllocatorImpl::prealloc_worker() {
               batch.virtual_page_ids.end());
         } else {
           pages.restore_free_virt_pages(batch.virtual_page_ids);
-          backend_.release_pages(
+          page_budget_.release_pages(
               batch.model_id,
               batch.dp_rank,
               batch.virtual_page_ids.size() * state.phy_pages_per_virt_page);

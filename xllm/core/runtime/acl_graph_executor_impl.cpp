@@ -25,8 +25,6 @@ limitations under the License.
 #include <algorithm>
 #include <type_traits>
 
-#include "core/common/global_flags.h"
-#include "core/framework/config/execution_config.h"
 #include "core/framework/config/speculative_config.h"
 #ifdef TORCH_HIGHER_THAN_PTA6
 #include <torch_npu/csrc/framework/OpCommand.h>
@@ -111,15 +109,15 @@ bool is_qwen3_5_dp_graph_step_supported(const ModelArgs& args,
 
 bool uses_static_mtp_graph_task_variant(const ModelParamsView& params,
                                         uint32_t bucket_num_tokens,
-                                        int64_t block_size) {
+                                        const runtime::Options& options) {
   const int64_t batch_size = params.meta.num_sequences;
   const int64_t spec_width = params.meta.q_max_seq_len;
   return params.meta.batch_forward_type.is_decode() && spec_width > 1 &&
-         !ExecutionConfig::get_instance().enable_fia_decode() &&
+         !options.enable_fia_decode() &&
          !params.graph.expanded_kv_seq_lens_vec.empty() &&
          params.graph.spec_verify_source_addresses_stable &&
          kernel::npu::tilelang::has_spec_verify_graph_update_specialization(
-             spec_width, block_size) &&
+             spec_width, options.block_size()) &&
          batch_size == 1 && bucket_num_tokens == batch_size * spec_width &&
          params.parallel.query_start_loc.size() ==
              static_cast<size_t>(batch_size + 1) &&
@@ -354,11 +352,8 @@ bool AclGraph::capture(CausalLM* model,
                        c10_npu::MempoolId_t graph_pool) {
   // Save bucket num_tokens for this graph instance
   num_tokens_ = bucket_num_tokens;
-  const bool capture_static_graph_tasks = uses_static_mtp_graph_task_variant(
-      params, bucket_num_tokens, options.block_size());
-
-  // Get actual num_tokens from tokens tensor
-  // const uint32_t actual_num_tokens = tokens.size(0);
+  const bool capture_static_graph_tasks =
+      uses_static_mtp_graph_task_variant(params, bucket_num_tokens, options);
 
   auto& tensor_options = model->options();
 
@@ -889,8 +884,7 @@ ModelOutput AclGraph::replay(CausalLM* model,
     // update_graph_tasks() below.
     graph_params.emplace(params.clone().view());
   } else if (can_use_prepared_inputs) {
-    persistent_param_.update_tokens(
-        tokens, params, actual_num_tokens, num_tokens_);
+    persistent_param_.update_tokens(tokens, params, num_tokens_);
   } else {
     auto [k_cache, v_cache] = find_attention_plan_kv_cache(kv_cache);
     auto updated_graph_params =
@@ -1023,25 +1017,24 @@ AclGraphExecutorImpl::AclGraphExecutorImpl(CausalLM* model,
                                            const ModelArgs& args,
                                            const torch::Device& device,
                                            const runtime::Options& options)
-    : model_(model), args_(args), device_(device), options_(options) {
-  initialize(model->is_hybrid_linear_attention(),
-             model->is_hybrid_linear_attention(),
-             model->supports_mla_graph_kv_bucketing());
-}
-
-void AclGraphExecutorImpl::initialize(bool need_update_attn_mask,
-                                      bool is_hybrid_linear_attention,
-                                      bool supports_mla_graph_kv_bucketing) {
-  graph_slot_count_ =
-      ::xllm::ExecutionConfig::get_instance().enable_graph_double_buffer() ? 2
-                                                                           : 1;
+    : model_(model),
+      args_(args),
+      device_(device),
+      options_(options),
+      num_decode_tokens_per_req_(SpeculativeConfig::num_decode_tokens_per_req(
+          options.num_speculative_tokens(),
+          options.speculative_algorithm(),
+          options.is_draft_engine())) {
+  const bool is_hybrid_linear_attention = model->is_hybrid_linear_attention();
+  const bool supports_mla_graph_kv_bucketing =
+      model->supports_mla_graph_kv_bucketing();
+  graph_slot_count_ = options_.enable_graph_double_buffer() ? 2 : 1;
   for (int32_t slot_idx = 0; slot_idx < graph_slot_count_; ++slot_idx) {
     GraphSlot& slot = graph_slots_[slot_idx];
     slot.persistent_param =
         std::make_unique<GraphPersistentParam>(args_,
                                                device_,
                                                options_,
-                                               need_update_attn_mask,
                                                is_hybrid_linear_attention,
                                                supports_mla_graph_kv_bucketing);
     slot.graph_pool = c10_npu::graph_pool_handle();
@@ -1159,22 +1152,16 @@ ModelOutput AclGraphExecutorImpl::run(const torch::Tensor& tokens,
   const uint32_t n_tokens = tokens.size(/*dim=*/0);
   const uint32_t max_local_num_tokens =
       dp_token_nums.size() > 1 ? util::max(dp_token_nums) : n_tokens;
-  const int32_t num_decoding_tokens =
-      acl_graph_decode_tokens_per_sequence(options_.num_speculative_tokens(),
-                                           options_.speculative_algorithm(),
-                                           options_.is_draft_engine());
-  const uint32_t local_batch_size = n_tokens / num_decoding_tokens;
+  const uint32_t local_batch_size = n_tokens / num_decode_tokens_per_req_;
   const uint32_t max_local_batch_size =
-      max_local_num_tokens / num_decoding_tokens;
+      max_local_num_tokens / num_decode_tokens_per_req_;
 
   // Large decode batches create too many/too large ACL graphs and may OOM.
   // Fall back to eager mode when batch size exceeds the safety threshold.
   // Use max_local_batch_size so all DP ranks make the same decision and stay
   // in sync on HCCL collectives.
   const uint32_t decode_batch_size_limit = static_cast<uint32_t>(
-      std::max<int32_t>(1,
-                        ::xllm::ExecutionConfig::get_instance()
-                            .acl_graph_decode_batch_size_limit()));
+      std::max<int32_t>(1, options_.acl_graph_decode_batch_size_limit()));
   if (max_local_batch_size > decode_batch_size_limit) {
     LOG_FIRST_N(WARNING, 1)
         << "Falling back to eager mode because decode local batch_size (max="
@@ -1229,7 +1216,7 @@ ModelOutput AclGraphExecutorImpl::run(const torch::Tensor& tokens,
       auto [k_cache, v_cache] = find_attention_plan_kv_cache(kv_caches);
       auto descriptor =
           active_persistent_param.classify_spec_verify_paged_attention_plan(
-              tokens, k_cache, v_cache, params);
+              n_tokens, k_cache, v_cache, params);
       if (!descriptor.has_value()) {
         LOG_FIRST_N(ERROR, 1)
             << "Falling back to eager speculative verification because the "
@@ -1307,9 +1294,7 @@ ModelOutput AclGraphExecutorImpl::run(const torch::Tensor& tokens,
                                              max_graph_batch_size,
                                              dp_size,
                                              params.meta.is_graph_warmup,
-                                             options_.num_speculative_tokens(),
-                                             options_.speculative_algorithm(),
-                                             options_.is_draft_engine())) {
+                                             num_decode_tokens_per_req_)) {
       LOG_FIRST_N(WARNING, 1)
           << "Falling back to eager mode because no ACL graph was prewarmed "
              "for no-padding decode batch_size="
@@ -1352,8 +1337,8 @@ ModelOutput AclGraphExecutorImpl::run(const torch::Tensor& tokens,
             << bucket_num_tokens << " (actual num_tokens: " << n_tokens
             << ") done";
 
-  const bool static_mtp_variant = uses_static_mtp_graph_task_variant(
-      params, bucket_num_tokens, options_.block_size());
+  const bool static_mtp_variant =
+      uses_static_mtp_graph_task_variant(params, bucket_num_tokens, options_);
   {
     std::lock_guard<std::mutex> lock(graph_slots_mutex_);
     if (static_mtp_variant) {
@@ -1473,7 +1458,7 @@ bool AclGraphExecutorImpl::prepare_static_mtp_graph_tasks(
   // uses_static_mtp_graph_task_variant), so stored graphs never carry a
   // signature-wrapped key and the lookup below is a guaranteed miss. Mirror
   // the same contract explicitly and skip the pointless computation.
-  if (::xllm::ExecutionConfig::get_instance().enable_fia_decode()) {
+  if (options_.enable_fia_decode()) {
     return false;
   }
   if (!model_->is_hybrid_linear_attention() || graph_slot_count_ != 1 ||
@@ -1563,12 +1548,12 @@ uint64_t AclGraphExecutorImpl::get_graph_key(
              "class";
       // FIA refreshes host params on replay; PA-only plan classes do not apply.
       const uint64_t base_key =
-          ::xllm::ExecutionConfig::get_instance().enable_fia_decode() &&
+          options_.enable_fia_decode() &&
                   is_qwen3_5_target_model_type(args_.model_type())
               ? packed_key
               : mix_graph_key(packed_key, attention_plan_class);
       if (uses_static_mtp_graph_task_variant(
-              params, bucket_num_tokens, options_.block_size())) {
+              params, bucket_num_tokens, options_)) {
         const auto signature = make_static_graph_task_signature(params);
         CHECK(signature.has_value());
         return static_mtp_graph_task_key(base_key, signature.value());

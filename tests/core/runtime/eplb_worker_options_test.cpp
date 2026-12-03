@@ -74,7 +74,7 @@ class EplbInitWorker final : public LLMWorkerImpl {
  public:
   using LLMWorkerImpl::LLMWorkerImpl;
 
-  bool initialize_model(int32_t num_speculative_tokens) {
+  bool initialize_model() {
     constexpr const char* kModelType = "eplb_worker_load_test";
     static const bool registered = ModelRegistry::register_causallm_factory(
         kModelType, "native", [](const ModelContext& context) {
@@ -83,11 +83,11 @@ class EplbInitWorker final : public LLMWorkerImpl {
     if (!registered) {
       return false;
     }
-    context_ = make_context(num_speculative_tokens);
+    context_ = make_context();
     return init_model(context_);
   }
 
-  ModelContext make_context(int32_t num_speculative_tokens) {
+  ModelContext make_context() {
     ModelArgs args;
     args.model_type("eplb_worker_load_test")
         .dtype("float32")
@@ -96,7 +96,6 @@ class EplbInitWorker final : public LLMWorkerImpl {
         .n_routed_experts(4);
     return load_model_config(std::move(args),
                              QuantArgs{},
-                             num_speculative_tokens,
                              /*tokenizer=*/nullptr);
   }
 
@@ -174,10 +173,8 @@ TEST_F(EplbWorkerOptionsTest,
     draft_options.eplb_worker_config(EplbWorkerConfig{});
     parallel_args.eplb_worker_config(EplbWorkerConfig{});
 
-    ModelContext target_context =
-        target.make_context(/*num_speculative_tokens=*/4);
-    ModelContext draft_context =
-        draft.make_context(/*num_speculative_tokens=*/0);
+    ModelContext target_context = target.make_context();
+    ModelContext draft_context = draft.make_context();
     const ModelContext copied_context = target_context;
     const ModelContext quantized_context =
         draft_context.with_quant_args(QuantArgs{});
@@ -197,10 +194,6 @@ TEST_F(EplbWorkerOptionsTest,
     EXPECT_TRUE(draft.options().is_draft_engine());
     EXPECT_EQ(target.options().num_speculative_tokens(), 4);
     EXPECT_EQ(draft.options().num_speculative_tokens(), 4);
-    EXPECT_EQ(target_context.num_speculative_tokens(), 4);
-    EXPECT_EQ(draft_context.num_speculative_tokens(), 0);
-    EXPECT_EQ(copied_context.num_speculative_tokens(), 4);
-    EXPECT_EQ(quantized_context.num_speculative_tokens(), 0);
   }
 }
 
@@ -238,10 +231,8 @@ TEST_F(EplbWorkerOptionsTest,
   target_options.max_tokens_per_batch(99).max_seqs_per_batch(99);
   draft_options.max_tokens_per_batch(99).max_seqs_per_batch(99);
 
-  const ModelContext target_context =
-      target.make_context(/*num_speculative_tokens=*/4);
-  const ModelContext draft_context =
-      draft.make_context(/*num_speculative_tokens=*/0);
+  const ModelContext target_context = target.make_context();
+  const ModelContext draft_context = draft.make_context();
   scheduler_config.max_tokens_per_batch(2).max_seqs_per_batch(2);
   const ModelContext parallel_context =
       target_context.with_parallel_args(parallel_args);
@@ -254,8 +245,8 @@ TEST_F(EplbWorkerOptionsTest,
   EXPECT_EQ(draft_context.batch_limits().max_seqs_per_batch, 3);
   EXPECT_EQ(quant_context.batch_limits().max_tokens_per_batch, 9);
   EXPECT_EQ(quant_context.batch_limits().max_seqs_per_batch, 3);
-  EXPECT_EQ(target_context.num_speculative_tokens(), 4);
-  EXPECT_EQ(draft_context.num_speculative_tokens(), 0);
+  EXPECT_EQ(target_context.num_decode_tokens_per_req(), 5);
+  EXPECT_EQ(draft_context.num_decode_tokens_per_req(), 1);
 
   // Capture more rows than the conflicting singleton permits.
   ModelArgs capture_args;
@@ -272,6 +263,103 @@ TEST_F(EplbWorkerOptionsTest,
     ASSERT_TRUE(output.aux_hidden_states.defined());
     EXPECT_EQ(output.aux_hidden_states.sizes(), hidden.sizes());
     EXPECT_TRUE(torch::equal(output.aux_hidden_states, hidden));
+  }
+}
+
+TEST_F(EplbWorkerOptionsTest,
+       FiaDecodeFollowsIndependentTargetAndDraftOptions) {
+  if (Platform::device_count() < 1) {
+    GTEST_SKIP() << "An accelerator is required for worker construction.";
+  }
+  ExecutionConfig& execution_config = ExecutionConfig::get_instance();
+  const bool previous_fia_decode = execution_config.enable_fia_decode();
+  ScopeGuard restore_config(
+      [&]() { execution_config.enable_fia_decode(previous_fia_decode); });
+  const torch::Device device(Platform::type_torch(), /*index=*/0);
+  const ParallelArgs parallel_args(/*rank=*/0,
+                                   /*world_size=*/1,
+                                   /*process_group=*/nullptr);
+  for (const bool enable_fia_decode : {false, true}) {
+    SCOPED_TRACE(enable_fia_decode);
+    execution_config.enable_fia_decode(!enable_fia_decode);
+    runtime::Options target_options;
+    target_options.backend("llm").enable_fia_decode(enable_fia_decode);
+    runtime::Options draft_options = target_options;
+    draft_options.is_draft_engine(true).enable_fia_decode(!enable_fia_decode);
+    EplbInitWorker target(parallel_args, device, target_options);
+    EplbInitWorker draft(parallel_args, device, draft_options);
+    target_options.enable_fia_decode(!enable_fia_decode);
+    draft_options.enable_fia_decode(enable_fia_decode);
+
+    const ModelContext target_context = target.make_context();
+    const ModelContext draft_context = draft.make_context();
+    execution_config.enable_fia_decode(enable_fia_decode);
+    const ModelContext parallel_context =
+        target_context.with_parallel_args(parallel_args);
+    const ModelContext quant_context =
+        draft_context.with_quant_args(QuantArgs{});
+    EXPECT_EQ(target_context.enable_fia_decode(), enable_fia_decode);
+    EXPECT_EQ(parallel_context.enable_fia_decode(), enable_fia_decode);
+    EXPECT_EQ(draft_context.enable_fia_decode(), !enable_fia_decode);
+    EXPECT_EQ(quant_context.enable_fia_decode(), !enable_fia_decode);
+  }
+}
+
+TEST_F(EplbWorkerOptionsTest, ModelImplementationFollowsTargetAndDraftOptions) {
+  if (Platform::device_count() < 1) {
+    GTEST_SKIP() << "An accelerator is required for worker construction.";
+  }
+  const torch::Device device(Platform::type_torch(), /*index=*/0);
+  const ParallelArgs parallel_args(/*rank=*/0,
+                                   /*world_size=*/1,
+                                   /*process_group=*/nullptr);
+  for (const std::string implementation : {"native", "python", "py", ""}) {
+    SCOPED_TRACE(implementation);
+    const bool is_python = ModelConfig::is_python_model_impl(implementation);
+    ModelConfig::get_instance().model_impl(is_python ? "native" : "python");
+    runtime::Options target_options;
+    target_options.backend("llm").model_impl(implementation);
+    runtime::Options draft_options = target_options;
+    draft_options.is_draft_engine(true);
+    EplbInitWorker target(parallel_args, device, target_options);
+    EplbInitWorker draft(parallel_args, device, draft_options);
+    target_options.model_impl("other");
+    draft_options.model_impl("other");
+
+    const ModelContext target_context = target.make_context();
+    const ModelContext draft_context = draft.make_context();
+    EXPECT_EQ(target_context.get_model_impl(), implementation);
+    EXPECT_EQ(draft_context.get_model_impl(), implementation);
+    const ModelContext derived_context =
+        draft_context.with_quant_args(QuantArgs{});
+    ModelConfig::get_instance().model_impl("changed_after_context_creation");
+    EXPECT_EQ(derived_context.get_model_impl(), implementation);
+
+    auto verify_dummy_input = [&]<typename Input>(const ModelContext& context) {
+      Input input;
+      auto& batch = input.input_params.meta.execution_batch;
+      batch.num_reqs = 2;
+      batch.num_tokens = 2;
+      batch.num_scheduled_tokens = {1, 1};
+      batch.num_computed_tokens = {5, 6};
+      batch.is_prefilling = {false, false};
+      batch.query_start_loc = {0, 1, 2};
+      build_dummy_forward_input(input, /*query_width=*/3, context);
+      EXPECT_EQ(input.token_ids.numel(), 3);
+      EXPECT_EQ(input.token_ids.device(), device);
+      EXPECT_EQ(input.positions.numel(), 3);
+      EXPECT_EQ(input.input_params.embedding.linear_state_indices.numel(), 3);
+      EXPECT_EQ(batch.num_reqs, is_python ? 0 : 2);
+      EXPECT_EQ(batch.num_tokens, is_python ? 3 : 2);
+      EXPECT_EQ(batch.num_scheduled_tokens.empty(), is_python);
+      EXPECT_EQ(batch.num_computed_tokens.empty(), is_python);
+      EXPECT_EQ(batch.is_prefilling.empty(), is_python);
+      const std::vector<int32_t> expected_starts =
+          is_python ? std::vector<int32_t>{0} : std::vector<int32_t>{0, 1, 2};
+      EXPECT_EQ(batch.query_start_loc, expected_starts);
+    };
+    verify_dummy_input.template operator()<LlmForwardInput>(target_context);
+    verify_dummy_input.template operator()<VlmForwardInput>(derived_context);
   }
 }
 
@@ -307,8 +395,8 @@ TEST_F(EplbWorkerOptionsTest,
     target_options.eplb_worker_config(EplbWorkerConfig{});
     draft_options.eplb_worker_config(EplbWorkerConfig{});
 
-    ASSERT_TRUE(target.initialize_model(/*num_speculative_tokens=*/4));
-    ASSERT_TRUE(draft.initialize_model(/*num_speculative_tokens=*/0));
+    ASSERT_TRUE(target.initialize_model());
+    ASSERT_TRUE(draft.initialize_model());
     EXPECT_EQ(target.has_eplb_executor(), enabled);
     EXPECT_FALSE(draft.has_eplb_executor());
     EXPECT_EQ(target.expert_load_data().defined(), enabled);

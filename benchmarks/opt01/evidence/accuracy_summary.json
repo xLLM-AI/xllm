@@ -1,237 +1,250 @@
 {
-  "runs": {
-    "vl_a_mm_bench": {
-      "report": "accuracy/a_retry/mm_bench/reports/Qwen3-VL-8B-Instruct/mm_bench.json",
-      "samples": 8658,
-      "score": 0.8639,
-      "correct": 7480.0,
-      "exact_accuracy_from_reviews": 0.8639408639408639,
-      "metrics": [
+  "measured_source": "1a14ec81b61aa651606924391b0aef0a2f9f98ed",
+  "evalscope": "1.8.1",
+  "full_evaluations": [
+    {
+      "label": "accuracy_a_gsm8k",
+      "variant": "current_a",
+      "dataset": "gsm8k",
+      "model": "Qwen3-VL-8B-Instruct",
+      "num": 1319,
+      "correct": 1245.0,
+      "accuracy": 0.9438968915845337,
+      "evalscope_report_score": 0.9439,
+      "prediction_errors": 0,
+      "stop_reasons": {
+        "stop": 1297,
+        "max_tokens": 22
+      },
+      "subsets": [
         {
-          "name": "mean_acc",
-          "num": 8658,
-          "score": 0.8639,
-          "macro_score": 0.8639,
-          "categories": [
-            {
-              "name": [
-                "default"
-              ],
-              "num": 8658,
-              "score": 0.8639,
-              "macro_score": 0.8639,
-              "subsets": [
-                {
-                  "name": "cn",
-                  "score": 0.8586,
-                  "num": 4329,
-                  "is_aggregate": false
-                },
-                {
-                  "name": "en",
-                  "score": 0.8693,
-                  "num": 4329,
-                  "is_aggregate": false
-                }
-              ]
-            }
-          ]
-        }
-      ]
-    },
-    "vl_b_mm_bench": {
-      "report": "accuracy/b/mm_bench/reports/Qwen3-VL-8B-Instruct/mm_bench.json",
-      "samples": 8658,
-      "score": 0.8661,
-      "correct": 7499.0,
-      "exact_accuracy_from_reviews": 0.8661353661353661,
-      "metrics": [
-        {
-          "name": "mean_acc",
-          "num": 8658,
-          "score": 0.8661,
-          "macro_score": 0.8661,
-          "categories": [
-            {
-              "name": [
-                "default"
-              ],
-              "num": 8658,
-              "score": 0.8661,
-              "macro_score": 0.8661,
-              "subsets": [
-                {
-                  "name": "cn",
-                  "score": 0.8619,
-                  "num": 4329,
-                  "is_aggregate": false
-                },
-                {
-                  "name": "en",
-                  "score": 0.8704,
-                  "num": 4329,
-                  "is_aggregate": false
-                }
-              ]
-            }
-          ]
-        }
-      ]
-    },
-    "vl_a_gsm8k": {
-      "report": "accuracy/a_retry/gsm8k/reports/Qwen3-VL-8B-Instruct/gsm8k.json",
-      "samples": 1319,
-      "score": 0.9477,
-      "correct": 1250.0,
-      "exact_accuracy_from_reviews": 0.9476876421531463,
-      "metrics": [
-        {
-          "name": "mean_acc",
+          "name": "gsm8k_main",
           "num": 1319,
-          "score": 0.9477,
-          "macro_score": 0.9477,
-          "categories": [
-            {
-              "name": [
-                "default"
-              ],
-              "num": 1319,
-              "score": 0.9477,
-              "macro_score": 0.9477,
-              "subsets": [
-                {
-                  "name": "main",
-                  "score": 0.9477,
-                  "num": 1319,
-                  "is_aggregate": false
-                }
-              ]
-            }
-          ]
+          "correct": 1245.0,
+          "raw_review_sha256": "20ac90c2a29c5950964a662626a37257833fc6bf839693f60926dc9e7c93e132"
         }
-      ]
-    },
-    "vl_b_gsm8k": {
-      "report": "accuracy/b/gsm8k/reports/Qwen3-VL-8B-Instruct/gsm8k.json",
-      "samples": 1319,
-      "score": 0.9469,
-      "correct": 1249.0,
-      "exact_accuracy_from_reviews": 0.9469294920394238,
-      "metrics": [
+      ],
+      "raw_predictions": [
         {
-          "name": "mean_acc",
-          "num": 1319,
-          "score": 0.9469,
-          "macro_score": 0.9469,
-          "categories": [
-            {
-              "name": [
-                "default"
-              ],
-              "num": 1319,
-              "score": 0.9469,
-              "macro_score": 0.9469,
-              "subsets": [
-                {
-                  "name": "main",
-                  "score": 0.9469,
-                  "num": 1319,
-                  "is_aggregate": false
-                }
-              ]
-            }
-          ]
+          "path": "accuracy/current_a/gsm8k/predictions/Qwen3-VL-8B-Instruct/gsm8k_main.jsonl",
+          "sha256": "240efe350033bb31daf52fa01a99dbeefead8b6aaf8b7736d12d8641f257552a"
         }
-      ]
+      ],
+      "raw_report_sha256": "d2c4a6e44274956ae402016b217f541e7126929fd8e49f142fdecb0d0ac775cd",
+      "source": "1a14ec81b61aa651606924391b0aef0a2f9f98ed"
     },
-    "dense_a_gsm8k": {
-      "report": "accuracy/dense_a/gsm8k/reports/Qwen3-8B/gsm8k.json",
-      "samples": 1319,
-      "score": 0.9348,
-      "correct": 1233.0,
-      "exact_accuracy_from_reviews": 0.9347990902198635,
-      "metrics": [
+    {
+      "label": "accuracy_a_mm_bench",
+      "variant": "current_a",
+      "dataset": "mm_bench",
+      "model": "Qwen3-VL-8B-Instruct",
+      "num": 8658,
+      "correct": 7491.0,
+      "accuracy": 0.8652113652113652,
+      "evalscope_report_score": 0.8652,
+      "prediction_errors": 0,
+      "stop_reasons": {
+        "stop": 8400,
+        "max_tokens": 258
+      },
+      "subsets": [
         {
-          "name": "mean_acc",
-          "num": 1319,
-          "score": 0.9348,
-          "macro_score": 0.9348,
-          "categories": [
-            {
-              "name": [
-                "default"
-              ],
-              "num": 1319,
-              "score": 0.9348,
-              "macro_score": 0.9348,
-              "subsets": [
-                {
-                  "name": "main",
-                  "score": 0.9348,
-                  "num": 1319,
-                  "is_aggregate": false
-                }
-              ]
-            }
-          ]
+          "name": "mm_bench_cn",
+          "num": 4329,
+          "correct": 3730.0,
+          "raw_review_sha256": "57ece9d2a18e1a136b0963843d4537958ca73b0b2cca475170340d46beedeb19"
+        },
+        {
+          "name": "mm_bench_en",
+          "num": 4329,
+          "correct": 3761.0,
+          "raw_review_sha256": "5449727eed9f7d56d6a5c0c04c09b224653191b475ab2d8ce8f425dc6e45be26"
         }
-      ]
+      ],
+      "raw_predictions": [
+        {
+          "path": "accuracy/current_a/mm_bench/predictions/Qwen3-VL-8B-Instruct/mm_bench_cn.jsonl",
+          "sha256": "d5b5a99cf81069bcb7212a8faef698e6c7c69028930d23ec8894e7cae0c8557f"
+        },
+        {
+          "path": "accuracy/current_a/mm_bench/predictions/Qwen3-VL-8B-Instruct/mm_bench_en.jsonl",
+          "sha256": "e5cad76844e6bdddfa4ed2425be1491f2575718d22de9cde8dfc0e7b432000e2"
+        }
+      ],
+      "raw_report_sha256": "c648eb3a025bfa5f1548c4239639c486293c32087cdd0c08d9c2f2baf81d20ec",
+      "source": "1a14ec81b61aa651606924391b0aef0a2f9f98ed"
     },
-    "dense_b_gsm8k": {
-      "report": "accuracy/dense_b/gsm8k/reports/Qwen3-8B/gsm8k.json",
-      "samples": 1319,
-      "score": 0.928,
-      "correct": 1224.0,
-      "exact_accuracy_from_reviews": 0.9279757391963609,
-      "metrics": [
+    {
+      "label": "accuracy_b_gsm8k",
+      "variant": "current_b",
+      "dataset": "gsm8k",
+      "model": "Qwen3-VL-8B-Instruct",
+      "num": 1319,
+      "correct": 1244.0,
+      "accuracy": 0.9431387414708112,
+      "evalscope_report_score": 0.9431,
+      "prediction_errors": 0,
+      "stop_reasons": {
+        "stop": 1296,
+        "max_tokens": 23
+      },
+      "subsets": [
         {
-          "name": "mean_acc",
+          "name": "gsm8k_main",
           "num": 1319,
-          "score": 0.928,
-          "macro_score": 0.928,
-          "categories": [
-            {
-              "name": [
-                "default"
-              ],
-              "num": 1319,
-              "score": 0.928,
-              "macro_score": 0.928,
-              "subsets": [
-                {
-                  "name": "main",
-                  "score": 0.928,
-                  "num": 1319,
-                  "is_aggregate": false
-                }
-              ]
-            }
-          ]
+          "correct": 1244.0,
+          "raw_review_sha256": "0841ce4dbf34d4907c997d850e41caa6d90ac63a1c2ed0e55a3249cc0e22db18"
         }
-      ]
+      ],
+      "raw_predictions": [
+        {
+          "path": "accuracy/current_b/gsm8k/predictions/Qwen3-VL-8B-Instruct/gsm8k_main.jsonl",
+          "sha256": "af2be1d32721612c4fffc4dd7aa04b079ef0d7ba95dc7f8de5f20fac3359c071"
+        }
+      ],
+      "raw_report_sha256": "a7fbe91051e10ac7c7b6625b8f37f08ccb3a4a5d4385fcad7320dc311655d885",
+      "source": "1a14ec81b61aa651606924391b0aef0a2f9f98ed"
+    },
+    {
+      "label": "accuracy_b_mm_bench",
+      "variant": "current_b",
+      "dataset": "mm_bench",
+      "model": "Qwen3-VL-8B-Instruct",
+      "num": 8658,
+      "correct": 7501.0,
+      "accuracy": 0.8663663663663663,
+      "evalscope_report_score": 0.8664,
+      "prediction_errors": 0,
+      "stop_reasons": {
+        "stop": 8396,
+        "max_tokens": 262
+      },
+      "subsets": [
+        {
+          "name": "mm_bench_cn",
+          "num": 4329,
+          "correct": 3728.0,
+          "raw_review_sha256": "fbcbe7d0639e8438e210da0d7645517fe1d899c94009c2bfd2e8e9d85e1d10fb"
+        },
+        {
+          "name": "mm_bench_en",
+          "num": 4329,
+          "correct": 3773.0,
+          "raw_review_sha256": "bfa6ab76df721af051ceb491533ef54eb28d3a48600b71de8bdfd03bf72d16da"
+        }
+      ],
+      "raw_predictions": [
+        {
+          "path": "accuracy/current_b/mm_bench/predictions/Qwen3-VL-8B-Instruct/mm_bench_cn.jsonl",
+          "sha256": "ccc2b3dc5eae7b8e6bf095e22e5ec716bfe5978dac44fa1a36d9b29783df0c40"
+        },
+        {
+          "path": "accuracy/current_b/mm_bench/predictions/Qwen3-VL-8B-Instruct/mm_bench_en.jsonl",
+          "sha256": "93347d1c052ec1f2e7d2df58b682b4393f1cbfa914fa9056f5b3c08e4b92eb41"
+        }
+      ],
+      "raw_report_sha256": "ad5772d2806bbe5b3d7e7f5c756842293d8e21003f851acefe1e32c4810efaec",
+      "source": "1a14ec81b61aa651606924391b0aef0a2f9f98ed"
+    },
+    {
+      "label": "dense_a_gsm8k",
+      "variant": "current_dense_a",
+      "dataset": "gsm8k",
+      "model": "Qwen3-8B",
+      "num": 1319,
+      "correct": 1229.0,
+      "accuracy": 0.9317664897649734,
+      "evalscope_report_score": 0.9318,
+      "prediction_errors": 0,
+      "stop_reasons": {
+        "stop": 1318,
+        "max_tokens": 1
+      },
+      "subsets": [
+        {
+          "name": "gsm8k_main",
+          "num": 1319,
+          "correct": 1229.0,
+          "raw_review_sha256": "1d4ef49498200da21466dd79c263e357ae97c27bb1ba3886029846b0e48e4417"
+        }
+      ],
+      "raw_predictions": [
+        {
+          "path": "accuracy/current_dense_a/gsm8k/predictions/Qwen3-8B/gsm8k_main.jsonl",
+          "sha256": "9e56d8df41991fcf08cbb074de077c45f29890521ad86df7919587de6041c342"
+        }
+      ],
+      "raw_report_sha256": "6e7b33ef172dc796d50bcbe7c55ee487117422c94a495e0ef278302cf5593d88",
+      "source": "1a14ec81b61aa651606924391b0aef0a2f9f98ed"
+    },
+    {
+      "label": "dense_b_gsm8k",
+      "variant": "current_dense_b",
+      "dataset": "gsm8k",
+      "model": "Qwen3-8B",
+      "num": 1319,
+      "correct": 1221.0,
+      "accuracy": 0.9257012888551933,
+      "evalscope_report_score": 0.9257,
+      "prediction_errors": 0,
+      "stop_reasons": {
+        "stop": 1319
+      },
+      "subsets": [
+        {
+          "name": "gsm8k_main",
+          "num": 1319,
+          "correct": 1221.0,
+          "raw_review_sha256": "01423124ad341fdd1bb68e8dc3fd1060d54257de61a79d6e451b3841bbf2c6d8"
+        }
+      ],
+      "raw_predictions": [
+        {
+          "path": "accuracy/current_dense_b/gsm8k/predictions/Qwen3-8B/gsm8k_main.jsonl",
+          "sha256": "865994c191018a31f5163e34d3694404efe96220b0b32af13dc9b67ef91aaeaa"
+        }
+      ],
+      "raw_report_sha256": "9ad13f724fd2db3a8cb3feb206d09b8f32af2cd5444e0f001b1ee39d425a4286",
+      "source": "1a14ec81b61aa651606924391b0aef0a2f9f98ed"
     }
+  ],
+  "paired_comparison": [
+    {
+      "name": "vl_mm_bench",
+      "num": 8658,
+      "a_correct": 7491.0,
+      "b_correct": 7501.0,
+      "identical_input_count": 8658,
+      "full_response_differences": 6921,
+      "score_differences": 406,
+      "answer_or_score_differences": 590
+    },
+    {
+      "name": "vl_gsm8k",
+      "num": 1319,
+      "a_correct": 1245.0,
+      "b_correct": 1244.0,
+      "identical_input_count": 1319,
+      "full_response_differences": 493,
+      "score_differences": 13,
+      "answer_or_score_differences": 28
+    },
+    {
+      "name": "dense_gsm8k",
+      "num": 1319,
+      "a_correct": 1229.0,
+      "b_correct": 1221.0,
+      "identical_input_count": 1319,
+      "full_response_differences": 617,
+      "score_differences": 18,
+      "answer_or_score_differences": 30
+    }
+  ],
+  "controlled_followup": {
+    "status": "completed_all98_full_responses_equal_ABA",
+    "summary": "precision_control_summary.json",
+    "original_full_scores_preserved": true,
+    "statistical_non_inferiority_not_claimed": true
   },
-  "paired_comparisons": {
-    "vl_a_vs_vl_b_mm_bench": {
-      "samples": 8658,
-      "same_extracted_answers": 8058,
-      "baseline_correct_candidate_wrong": 196,
-      "baseline_wrong_candidate_correct": 215,
-      "score_delta_percentage_points": 0.21945021945022347
-    },
-    "vl_a_vs_vl_b_gsm8k": {
-      "samples": 1319,
-      "same_extracted_answers": 1298,
-      "baseline_correct_candidate_wrong": 8,
-      "baseline_wrong_candidate_correct": 7,
-      "score_delta_percentage_points": -0.07581501137224889
-    },
-    "dense_a_vs_dense_b_gsm8k": {
-      "samples": 1319,
-      "same_extracted_answers": 1296,
-      "baseline_correct_candidate_wrong": 13,
-      "baseline_wrong_candidate_correct": 4,
-      "score_delta_percentage_points": -0.6823351023502622
-    }
-  }
+  "detailed_difference_archive_sha256": "6afbef1784b66f2ce7c65c91aa671b553238dcdb9ddc1aefa7f2c829024a9366"
 }
