@@ -24,7 +24,7 @@ import sys
 import types
 from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import ANY, MagicMock, create_autospec, patch
+from unittest.mock import MagicMock, create_autospec, patch
 
 import pytest
 import torch
@@ -739,39 +739,9 @@ class TestDecodeAclGraphSpeculativeMetadata:
         with pytest.raises(ValueError, match="decode batch exceeds ACL graph capacity"):
             runner._padded_batch_size(65, metadata)
 
-    def test_warmup_captures_with_scheduler_metadata_once(self) -> None:
+    def test_warmup_restores_live_state_indices_after_capture(self) -> None:
         runner = self._runner()
-        input_ids = torch.arange(4, dtype=torch.int32)
-        positions = torch.arange(4, dtype=torch.int32)
-        metadata = self._metadata()
-        graph_key = runner._graph_key(
-            padded_batch_size=4,
-            is_expanded=True,
-            input_embedding=None,
-            expanded_query_lens=(2, 2),
-        )
-
-        with patch.object(runner, "_prepare_graph_entry") as prepare:
-            runner.warmup(input_ids, positions, metadata)
-            prepare.assert_called_once_with(
-                input_ids,
-                positions,
-                ANY,
-                None,
-                None,
-                graph_key=graph_key,
-                eplb=None,
-                input_batch=None,
-            )
-            expanded = prepare.call_args.args[2].expanded
-            assert expanded is not None
-            torch.testing.assert_close(expanded.block_table, metadata.expanded_decode_metadata.block_table)
-
-            runner._graphs[graph_key] = object()
-            runner.warmup(input_ids, positions, metadata)
-            prepare.assert_called_once()
-
-        runner._graphs.clear()
+        input_ids = torch.zeros(1, dtype=torch.int32)
         conv = torch.arange(4, dtype=torch.float32)
         ssm = torch.arange(4, dtype=torch.float32) + 10
         runner.bind_layer_caches([LayerCache(None, None, conv=conv, ssm=ssm)])
@@ -794,7 +764,7 @@ class TestDecodeAclGraphSpeculativeMetadata:
             patch.object(runner, "_prepare_attention"),
             patch("xllm.python.model_executor.runners.decode_acl_graph.kernels.update_decode_graph_metadata"),
         ):
-            runner.warmup(input_ids[:1], positions[:1], metadata)
+            runner.warmup(input_ids, input_ids, metadata)
 
         assert conv.tolist() == [10, 1, 2, 3]
         assert ssm.tolist() == [20, 11, 12, 13]

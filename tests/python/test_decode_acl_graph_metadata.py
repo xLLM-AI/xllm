@@ -528,7 +528,7 @@ def test_metadata_reuse_preserves_kpool_span_graph_variants(runner: DecodeAclGra
 
 @pytest.mark.parametrize("query_ends", ([0, 1, 2, 3, 4], [1, 2, 3, 4], [0, 2, 4], [2, 4], None))
 def test_metadata_reuse_preserves_expanded_verify_rows_and_query_groups(
-    runner: DecodeAclGraphRunner, query_ends: list[int] | None
+    runner: DecodeAclGraphRunner, executor: ModelExecutor, query_ends: list[int] | None
 ) -> None:
     runner.attention_backend.supports_linear_spec_verify_graph = True
     input_ids = torch.tensor([10, 20, 30, 40], dtype=torch.int32)
@@ -553,25 +553,22 @@ def test_metadata_reuse_preserves_expanded_verify_rows_and_query_groups(
         paged_attention_tiling_data=None,
     )
 
+    graph_key = runner.warmup(input_ids, input_ids, metadata)
+    entry = runner._graphs[graph_key]
     with patch.object(runner, "_decode_metadata", wraps=runner._decode_metadata) as decode:
         for _ in range(2):
-            preparation = runner.prepare_execution(input_ids, metadata)
-            assert preparation is not None and preparation.expanded is not None
-            graph_key = runner.warmup(input_ids, input_ids, metadata, preparation=preparation)
-            runner.execute(input_ids, input_ids, metadata, graph_key=graph_key, preparation=preparation)
-            static_metadata = runner._graphs[graph_key].static_metadata
-
-            assert static_metadata.is_query_seq_flattened
-            assert static_metadata.kv_seq_lens_host_values == [1, 2, 4, 5]
-            assert static_metadata.q_seq_lens_host.tolist() == [2, 2]
-            assert static_metadata.q_cu_seq_lens_host_values == list(range(5))
-            torch.testing.assert_close(static_metadata.q_cu_seq_lens, torch.arange(5, dtype=torch.int32))
-            torch.testing.assert_close(
-                static_metadata.block_table[:, :2], metadata.expanded_decode_metadata.block_table
-            )
+            executor.execute(input_ids, input_ids, metadata)
 
     assert decode.call_count == 2
     runner._capture.assert_called_once()
+    assert entry.graph.replay.call_count == 2
+    static_metadata = entry.static_metadata
+    assert static_metadata.is_query_seq_flattened
+    assert static_metadata.kv_seq_lens_host_values == [1, 2, 4, 5]
+    assert static_metadata.q_seq_lens_host.tolist() == [2, 2]
+    assert static_metadata.q_cu_seq_lens_host_values == list(range(5))
+    torch.testing.assert_close(static_metadata.q_cu_seq_lens, torch.arange(5, dtype=torch.int32))
+    torch.testing.assert_close(static_metadata.block_table[:, :2], metadata.expanded_decode_metadata.block_table)
 
 
 def test_expanded_query_row_offsets_survive_padding_and_bucket_reuse(runner: DecodeAclGraphRunner) -> None:
