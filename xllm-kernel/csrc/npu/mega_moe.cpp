@@ -338,7 +338,10 @@ std::tuple<torch::Tensor, torch::Tensor> apply_npu_mega_moe(
   auto* acl_bias2 = bias2 ? ConvertType(*bias2) : nullptr;
   InitExecCommonCtx();
   const auto stream = GetAclStream();
-  SetExecConfig();
+  at_npu::native::ApplyDeterministicLevel(
+      static_cast<int64_t>(c10_npu::GetDeterministicLevel()),
+      torch::globalContext().deterministicAlgorithms(),
+      /*isOpapi=*/true);
   uint64_t workspace_size = 0;
   auto* workspace_size_ptr = &workspace_size;
   aclOpExecutor* executor = nullptr;

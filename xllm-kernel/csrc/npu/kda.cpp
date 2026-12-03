@@ -242,30 +242,33 @@ std::tuple<Tensor, Tensor> recurrent_kda(
                                 output,
                                 final_state);
   const aclrtStream stream = GetAclStream();
-  const CacheParams config = GetCacheParams();
+  const uint32_t deterministic_level = c10_npu::GetDeterministicLevel();
   const AscendcApi api = recurrent_kda_api();
-  RunAclCall(
-      "aclnnXllmKernelRecurrentKda", [parameters, stream, config, api]() {
-        InitExecSubTheadCtx(stream);
-        SetExecConfigV2(config);
-        InitExecCommonCtx();
-        uint64_t workspace_size = 0;
-        uint64_t* workspace_size_address = &workspace_size;
-        aclOpExecutor* executor = nullptr;
-        aclOpExecutor** executor_address = &executor;
-        auto converted = ConvertTypesV2(
-            parameters, workspace_size_address, executor_address);
-        const int32_t workspace_status =
-            call(ConvertToOpApiFunc(converted, api.workspace), converted);
-        CHECK_EQ(workspace_status, ACL_SUCCESS)
-            << "KDA workspace query failed: " << aclGetRecentErrMsg();
-        const int32_t result =
-            ExecuteApiFuncV2(api.launch, stream, workspace_size, executor);
-        ReleaseConvertTypes(converted);
-        ReleaseExecCommonCtx();
-        UnInitExecCommonCtx();
-        return result;
-      });
+  RunAclCall("aclnnXllmKernelRecurrentKda",
+             [parameters, stream, deterministic_level, api]() {
+               InitExecSubTheadCtx(stream);
+               at_npu::native::ApplyDeterministicLevel(
+                   static_cast<int64_t>(deterministic_level),
+                   torch::globalContext().deterministicAlgorithms(),
+                   /*isOpapi=*/true);
+               InitExecCommonCtx();
+               uint64_t workspace_size = 0;
+               uint64_t* workspace_size_address = &workspace_size;
+               aclOpExecutor* executor = nullptr;
+               aclOpExecutor** executor_address = &executor;
+               auto converted = ConvertTypesV2(
+                   parameters, workspace_size_address, executor_address);
+               const int32_t workspace_status = call(
+                   ConvertToOpApiFunc(converted, api.workspace), converted);
+               CHECK_EQ(workspace_status, ACL_SUCCESS)
+                   << "KDA workspace query failed: " << aclGetRecentErrMsg();
+               const int32_t result = ExecuteApiFuncV2(
+                   api.launch, stream, workspace_size, executor);
+               ReleaseConvertTypes(converted);
+               ReleaseExecCommonCtx();
+               UnInitExecCommonCtx();
+               return result;
+             });
   return {output, final_state};
 }
 
