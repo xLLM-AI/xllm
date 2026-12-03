@@ -33,6 +33,8 @@ limitations under the License.
 #include "core/common/message.h"
 #include "core/common/metrics.h"
 #include "core/common/types.h"
+#include "core/framework/config/model_config.h"
+#include "core/util/scope_guard.h"
 #include "framework/chat_template/chat_template.h"
 #include "framework/config/service_config.h"
 #include "framework/model/model_args.h"
@@ -680,6 +682,95 @@ TEST_F(LLMRequestFactoryTest, MtpCreatesJsonObjectChatRequest) {
   EXPECT_NE(request->state().json_object_grammar, nullptr);
   EXPECT_FALSE(request->state().json_reasoning_enabled);
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 1);
+}
+
+TEST_F(LLMRequestFactoryTest, JsonReasoningUsesInstanceAndRequestSettings) {
+  auto& config = ModelConfig::get_instance();
+  const std::string previous_parser = config.reasoning_parser();
+  ScopeGuard restore([&] { config.reasoning_parser(previous_parser); });
+  auto factory = make_factory();
+  rate_limiter_.decrease_one_request();
+
+  struct TestCase {
+    std::optional<std::string> parser;
+    nlohmann::json kwargs;
+    std::optional<ChatTemplateGenerationMode> mode;
+    bool reasoning_enabled;
+  };
+  const std::vector<TestCase> cases = {
+      {std::nullopt, nlohmann::json::object(), std::nullopt, false},
+      {"", nlohmann::json::object(), std::nullopt, false},
+      {"deepseek_r1", nlohmann::json::object(), std::nullopt, true},
+      {"deepseek_r1", {{"reasoning_effort", "low"}}, std::nullopt, true},
+      {"deepseek_r1", {{"enable_thinking", false}}, std::nullopt, false},
+      {"deepseek_r1", {{"thinking", false}}, std::nullopt, false},
+      {std::nullopt, {{"enable_thinking", true}}, std::nullopt, true},
+      {std::nullopt, {{"thinking", true}}, std::nullopt, true},
+      {std::nullopt,
+       {{"enable_thinking", false}, {"thinking", true}},
+       std::nullopt,
+       true},
+      {std::nullopt,
+       {{"enable_thinking", true}, {"thinking", false}},
+       std::nullopt,
+       true},
+      {"deepseek_r1", {{"enable_thinking", "true"}}, std::nullopt, false},
+      {"deepseek_r1",
+       {{"thinking", true}},
+       ChatTemplateGenerationMode::CHAT,
+       false},
+      {std::nullopt,
+       {{"thinking", false}},
+       ChatTemplateGenerationMode::REASONING,
+       true},
+  };
+
+  for (const std::string global_parser : {"", "deepseek_r1"}) {
+    config.reasoning_parser(global_parser);
+    for (const TestCase& test_case : cases) {
+      SCOPED_TRACE(::testing::Message()
+                   << "global=" << global_parser
+                   << ", instance=" << test_case.parser.value_or("unset")
+                   << ", kwargs=" << test_case.kwargs.dump());
+      options_.reasoning_parser(test_case.parser);
+      ASSERT_TRUE(rate_limiter_.acquire().ok());
+      RequestParams params;
+      params.response_format = ResponseFormatType::JSON_OBJECT;
+      params.chat_template_kwargs = test_case.kwargs;
+      CallbackCapture capture;
+
+      auto request = factory->create("hello",
+                                     /*prompt_tokens=*/std::nullopt,
+                                     params,
+                                     /*call=*/std::nullopt,
+                                     make_capture_callback(&capture),
+                                     test_case.mode);
+
+      ASSERT_NE(request, nullptr);
+      EXPECT_FALSE(capture.called);
+      EXPECT_EQ(request->state().json_reasoning_enabled,
+                test_case.reasoning_enabled);
+      ASSERT_NE(request->state().json_object_grammar, nullptr);
+      ASSERT_EQ(request->sequences().size(), 1U);
+      const JsonObjectGrammarState* grammar_state =
+          request->sequences().front()->json_object_state();
+      ASSERT_NE(grammar_state, nullptr);
+      EXPECT_EQ(grammar_state->snapshot().reasoning_enabled,
+                test_case.reasoning_enabled);
+      if (test_case.reasoning_enabled) {
+        JsonObjectGrammarState after_reasoning = grammar_state->clone_state();
+        std::vector<int32_t> end_tokens;
+        ASSERT_TRUE(tokenizer_->encode("</think>",
+                                       &end_tokens,
+                                       /*add_special_tokens=*/false));
+        for (const int32_t token : end_tokens) {
+          ASSERT_TRUE(after_reasoning.accept_token(token));
+        }
+        EXPECT_FALSE(after_reasoning.in_reasoning());
+      }
+    }
+  }
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
 }
 
 TEST_F(LLMRequestFactoryTest, MtpMinimumLengthIsIndependentOfOverlap) {
