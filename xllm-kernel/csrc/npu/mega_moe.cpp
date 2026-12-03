@@ -40,7 +40,7 @@ const MegaMoeApi& mega_moe_api() {
   // Resolve the CANN runtime directly rather than a vendor's API with the
   // same symbol names and potentially different argument types.
   static const MegaMoeApi api = [] {
-    void* library = dlopen("libopapi.so", RTLD_LAZY | RTLD_LOCAL);
+    void* library = dlopen("libopapi_transformer.so", RTLD_LAZY | RTLD_LOCAL);
     if (library == nullptr) {
       return MegaMoeApi{};
     }
@@ -154,7 +154,8 @@ std::tuple<torch::Tensor, torch::Tensor> apply_npu_mega_moe(
     int64_t dispatch_quant_out_dtype,
     int64_t topo_type,
     int64_t rank_num_per_server) {
-  CHECK(has_mega_moe()) << "aclnnMegaMoe is not available in libopapi.";
+  CHECK(has_mega_moe())
+      << "aclnnMegaMoe is not available in libopapi_transformer.";
   CHECK(context.defined()) << "MegaMoe expects a defined context tensor.";
   CHECK(context.dim() == 1) << "MegaMoe expects 1D context.";
   CHECK(context.scalar_type() == torch::kInt)
