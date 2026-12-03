@@ -124,6 +124,17 @@ class DecodeAclGraphPreparation:
     request_layout: RequestDecodeGraphLayout | None = None
 
 
+def _uses_request_graph(metadata: AttentionMetadata) -> bool:
+    if not getattr(metadata, "decode_kv_per_request", False):
+        return False
+    # A target verify step can carry both the original per-request KV table
+    # and expanded KV rows. Its graph consumes one expanded row per token.
+    if getattr(metadata, "is_target_verify", False):
+        expanded = getattr(metadata, "expanded_decode_metadata", None)
+        return expanded is None or not getattr(expanded, "enabled", True)
+    return True
+
+
 def _same_npu_stream(lhs: object, rhs: object) -> bool:
     """Compare the underlying stream, not just its Python wrapper."""
     if lhs is rhs:
@@ -372,7 +383,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
         """
         if is_graph_warmup and self.captures_kv_writes:
             self._capture_kv_write_variants(metadata)
-        if getattr(metadata, "decode_kv_per_request", False):
+        if _uses_request_graph(metadata):
             return self._prepare_request_execution(input_ids, metadata, input_embedding, mtp_topk_indices)
         metadata = self._normalize_dsa_metadata(metadata)
         if not getattr(self.attention_backend, "moe_graph_capturable", True):
@@ -944,7 +955,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
         is_graph_warmup: bool = False,
         input_batch: InputBatch | None = None,
     ) -> _GraphKey:
-        if preparation is None and getattr(metadata, "decode_kv_per_request", False):
+        if preparation is None and _uses_request_graph(metadata):
             preparation = self.prepare_execution(
                 input_ids, metadata, input_embedding, mtp_topk_indices, is_graph_warmup=is_graph_warmup
             )
@@ -1109,7 +1120,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
         preparation: DecodeAclGraphPreparation | None = None,
         input_batch: InputBatch | None = None,
     ) -> ModelExecutionOutput:
-        if preparation is None and getattr(metadata, "decode_kv_per_request", False):
+        if preparation is None and _uses_request_graph(metadata):
             preparation = self.prepare_execution(input_ids, metadata, input_embedding, mtp_topk_indices)
             if preparation is None:
                 raise ValueError("Request-row ACL graph requires fixed-width query metadata")
@@ -1196,7 +1207,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
         input_batch: InputBatch | None = None,
         request_layout: RequestDecodeGraphLayout | None = None,
     ) -> AclGraphEntry:
-        if request_layout is None and getattr(metadata, "decode_kv_per_request", False):
+        if request_layout is None and _uses_request_graph(metadata):
             preparation = self._prepare_request_execution(input_ids, metadata, input_embedding, mtp_topk_indices)
             if preparation is None:
                 raise ValueError("Request-row ACL graph requires fixed-width query metadata")

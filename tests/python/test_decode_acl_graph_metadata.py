@@ -533,6 +533,7 @@ def test_metadata_reuse_preserves_expanded_verify_rows_and_query_groups(
     runner.attention_backend.supports_linear_spec_verify_graph = True
     input_ids = torch.tensor([10, 20, 30, 40], dtype=torch.int32)
     metadata = _metadata()
+    metadata.decode_kv_per_request = True
     metadata.is_chunked_prefill = True
     metadata.slot_mapping = torch.arange(4, dtype=torch.int32)
     metadata.q_seq_lens_host = torch.tensor([2, 2], dtype=torch.int32)
@@ -555,7 +556,7 @@ def test_metadata_reuse_preserves_expanded_verify_rows_and_query_groups(
     with patch.object(runner, "_decode_metadata", wraps=runner._decode_metadata) as decode:
         for _ in range(2):
             preparation = runner.prepare_execution(input_ids, metadata)
-            assert preparation is not None
+            assert preparation is not None and preparation.expanded is not None
             graph_key = runner.warmup(input_ids, input_ids, metadata, preparation=preparation)
             runner.execute(input_ids, input_ids, metadata, graph_key=graph_key, preparation=preparation)
             static_metadata = runner._graphs[graph_key].static_metadata
