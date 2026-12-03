@@ -17,8 +17,8 @@
 ## @see https://www.hiascend.com/developer/ascendhub/detail/17da20d1c2b6493cb38765adeba85884
 ###################################################################################################
 
-ARG CANN_IMAGE_TAG="9.1.0-a3-openeuler24.03-py3.12"
-FROM swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:${CANN_IMAGE_TAG} AS runtime-cann
+ARG CANN_IMAGE_TAG="9.3.0_20261201230000-a3-openeuler24.03-py3.12"
+FROM swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:${CANN_IMAGE_TAG} AS runtime-cann
 
 # Build with the repository root as context:
 # docker build --network=host -f docker/Dockerfile.a3 .
@@ -50,7 +50,7 @@ RUN pip3 install --no-cache-dir --progress-bar off \
     --index-url "${TORCH_INDEX_URL}"
 
 ARG PROTOBUF_VERSION="7.36.2"
-ARG TORCH_NPU_VERSION="2.10.0.post4"
+ARG TORCH_NPU_VERSION="2.10.0.post7"
 ARG SAFETENSORS_VERSION="0.8.0"
 ARG TQDM_VERSION="4.70.1"
 ARG TRANSFORMERS_VERSION="5.23.0"
