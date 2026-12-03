@@ -11,7 +11,7 @@ if TYPE_CHECKING:
     import torch
 
 
-def quant_lightning_indexer_v2_metadata(
+def quant_lightning_indexer_v2_metadata_va(
     query_offsets: torch.Tensor,
     committed_lengths: torch.Tensor,
     residual_lengths: torch.Tensor | None,
@@ -35,7 +35,7 @@ def quant_lightning_indexer_v2_metadata(
     )
 
 
-def quant_lightning_indexer_v2(
+def quant_lightning_indexer_v2_va(
     query: torch.Tensor,
     key: torch.Tensor,
     weights: torch.Tensor,

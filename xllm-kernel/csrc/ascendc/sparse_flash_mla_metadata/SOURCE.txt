@@ -1,5 +1,0 @@
-Source: https://gitcode.com/cann/ops-transformer, commit 814116886e54f04053f8870a400dfd31c46bf53c
-Directory: attention/sparse_flash_mla_metadata
-License: CANN Open Software License Agreement Version 2.0 (see CANN_LICENSE.txt).
-The xllm-kernel package builds the Ascend A3 implementation with a distinct
-operator name. The metadata protocol and kernel inputs follow the upstream ABI.

@@ -64,7 +64,7 @@ constexpr int64_t kNoReturnValue = 0;
 constexpr int64_t kRightDownCausal = 3;
 constexpr int64_t kCandidateSource = 1;
 
-torch::Tensor quant_lightning_indexer_v2_metadata(
+torch::Tensor quant_lightning_indexer_v2_metadata_va(
     const torch::Tensor& query_offsets,
     const torch::Tensor& committed_lengths,
     const std::optional<torch::Tensor>& residual_lengths,
@@ -152,7 +152,7 @@ torch::Tensor quant_sparse_lightning_indexer_metadata(
   return metadata;
 }
 
-std::tuple<torch::Tensor, torch::Tensor> quant_lightning_indexer_v2(
+std::tuple<torch::Tensor, torch::Tensor> quant_lightning_indexer_v2_va(
     const torch::Tensor& query,
     const torch::Tensor& key,
     const torch::Tensor& weights,
@@ -310,13 +310,13 @@ quant_lightning_indexer_v3(
 TORCH_LIBRARY_FRAGMENT(xllm_kernel, m) {
   m.def("prepare_ascendc_v41_indexer() -> ()", &prepare_ascendc_v41_indexer);
   m.def(
-      "quant_lightning_indexer_v2_metadata(Tensor query_offsets, Tensor "
+      "quant_lightning_indexer_v2_metadata_va(Tensor query_offsets, Tensor "
       "committed_lengths, "
       "Tensor? residual_lengths, int query_heads, int head_dim, int topk, "
       "int max_query_len, int max_committed_len, int compression_ratio) -> "
       "Tensor");
   m.def(
-      "quant_lightning_indexer_v2(Tensor query, Tensor key, Tensor weights, "
+      "quant_lightning_indexer_v2_va(Tensor query, Tensor key, Tensor weights, "
       "Tensor query_scale, Tensor key_scale, Tensor query_offsets, "
       "Tensor committed_lengths, Tensor? residual_lengths, Tensor block_table, "
       "Tensor metadata, Tensor? candidate_blocks, int topk, int max_query_len, "
@@ -340,9 +340,10 @@ TORCH_LIBRARY_IMPL(xllm_kernel, PrivateUse1, m) {
   m.impl("quant_sparse_lightning_indexer_metadata",
          TORCH_FN(quant_sparse_lightning_indexer_metadata));
   m.impl("quant_lightning_indexer_v3", TORCH_FN(quant_lightning_indexer_v3));
-  m.impl("quant_lightning_indexer_v2_metadata",
-         TORCH_FN(quant_lightning_indexer_v2_metadata));
-  m.impl("quant_lightning_indexer_v2", TORCH_FN(quant_lightning_indexer_v2));
+  m.impl("quant_lightning_indexer_v2_metadata_va",
+         TORCH_FN(quant_lightning_indexer_v2_metadata_va));
+  m.impl("quant_lightning_indexer_v2_va",
+         TORCH_FN(quant_lightning_indexer_v2_va));
 }
 }  // namespace
 }  // namespace xllm_kernel
