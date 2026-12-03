@@ -53,8 +53,9 @@ def initialize(
     Environment overrides take precedence over the mapping. Repeating the same
     effective configuration returns the same read-only mapping. A policy change
     requires a new worker, and forward execution never reselects or falls back.
-    By default all catalog operations are required. Models and standalone tools
-    can declare a subset so unused collectives do not require a process group.
+    With no explicit operation set, prepare the default catalog operations.
+    Opt-in operations require an explicit name. Models and standalone tools can
+    declare a subset so unused collectives do not require a process group.
     """
     global _prepared, _configuration
     platform = Platform.enum() if device is None else PlatformEnum(device)
@@ -65,7 +66,9 @@ def initialize(
         catalog = load_operations()
         names = tuple(op.contract.operation for op in catalog)
         choices = resolve_overrides(names, overrides)
-        requested = names if operations is None else operations
+        requested = operations
+        if requested is None:
+            requested = tuple(op.contract.operation for op in catalog if op.include_by_default)
         if not requested or len(set(requested)) != len(requested) or set(requested) - set(names):
             raise ValueError(f"invalid kernel operation set: {requested!r}")
         if set(overrides or {}) - set(requested):

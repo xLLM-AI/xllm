@@ -212,15 +212,14 @@ pipeline computes each block's local AdaLN projection and gathers them together
 once per denoiser call. The FP32 SiLU and BF16 modulation order are preserved.
 Cache-DiT keeps per-block AdaLN so skipped blocks do not perform extra projections.
 
-With `--model_impl=python`, four NPUs with TP2/SP2/VAE4 or eight NPUs with
-TP2/SP4/VAE8 support optional Cache-DiT 1.5.1. The dependency is installed
-when building the A2/A3 Docker images; its version is controlled by the
-`CACHE_DIT_VERSION` build argument.
+With `--model_impl=python`, optional Cache-DiT 1.5.1 supports T2VA on four or
+eight NPUs and Ref2VA on four, eight, or 16 Ascend A3 NPUs. Use TP2 with SP2/VAE4,
+SP4/VAE8, or SP8/VAE16, respectively. The A2/A3 Docker images install the
+dependency using the `CACHE_DIT_VERSION` build argument.
 
 Keep `--enable_graph=false --enable_rolling_load=false`.
 Cache-DiT is approximate: skipped middle blocks use cached residuals or Taylor
 forecasts. Video/audio output quality must be evaluated separately from latency.
-ACLGraph, Ref2VA and other DiT models are outside this integration.
 
 Add `--enable_cache_dit=true --cache_dit_config=/path/to/cache_dit.json` to the
 Python service command. The JSON file contains any of the following fields;
