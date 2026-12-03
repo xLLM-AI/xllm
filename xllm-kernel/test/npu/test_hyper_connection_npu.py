@@ -3,7 +3,7 @@
 
 import pytest
 import torch
-from xllm_kernel.ops.hyper_connection import hc_post, hc_pre
+from xllm_kernel.ops.hyper_connection import has_hc_pre_delayed, hc_post, hc_pre, hc_pre_delayed
 
 _HC_MULT = 4
 _SINKHORN_ITERS = 6
@@ -124,3 +124,22 @@ def test_hyper_connection_aclgraph_replays_fresh_inputs(weight_dtype: torch.dtyp
         torch.npu.synchronize()
         for actual, expected in zip(captured, eager, strict=True):
             torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+def test_delayed_pre_uses_input_mix_and_returns_next_mix() -> None:
+    if not has_hc_pre_delayed():
+        pytest.skip("Delayed HC pre requires Ascend A3")
+    rng = torch.Generator().manual_seed(121)
+    x = torch.randn((5, _HC_MULT, 4096), generator=rng).bfloat16()
+    weight, scale, base = _parameters(4096, torch.float32, rng)
+    weight.zero_()
+    previous = torch.rand((5, _HC_MULT), generator=rng)
+    expected_output = (x.float() * previous.unsqueeze(-1)).sum(dim=-2).bfloat16()
+    _, expected_post, expected_comb = _pre_reference(x, weight, scale, base, fused=True)
+    expected_pre = (base[:_HC_MULT].sigmoid() + _EPS).expand_as(previous)
+    output, post, comb, pre = hc_pre_delayed(
+        x.npu(), weight.npu(), scale.npu(), base.npu(), previous.npu(), _HC_MULT, _SINKHORN_ITERS, _EPS, _EPS
+    )
+    torch.testing.assert_close(output.cpu(), expected_output, atol=0.02, rtol=0.012)
+    for actual, expected in ((post, expected_post), (comb, expected_comb), (pre, expected_pre)):
+        torch.testing.assert_close(actual.cpu(), expected, atol=0.003, rtol=0.003)
