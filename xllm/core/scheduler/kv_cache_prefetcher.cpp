@@ -128,6 +128,7 @@ void KVCachePrefetcher::shutdown() {
         pending_requests_.fetch_sub(unissued, std::memory_order_acq_rel);
     CHECK_GE(previous, unissued);
   }
+  manager_.shutdown_storage_prefetch();
   drain();
   CHECK_EQ(pending_requests_.load(std::memory_order_acquire), 0u)
       << "KVCachePrefetcher shut down with pending prefetch callbacks";

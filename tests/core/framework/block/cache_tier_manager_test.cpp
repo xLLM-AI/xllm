@@ -13,17 +13,17 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "core/kv_cache/manager/hierarchy_block_manager_pool.h"
-
 #include <folly/futures/Future.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <future>
 #include <limits>
 #include <memory>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -34,12 +34,12 @@ limitations under the License.
 #include "common/global_flags.h"
 #include "core/framework/batch/batch_group.h"
 #include "core/kv_cache/block/block_manager_impl.h"
+#include "core/kv_cache/block/composite_block_manager.h"
 #include "core/kv_cache/block/sliding_window_block_manager.h"
 #include "core/kv_cache/manager/block_manager_pool.h"
-#include "core/kv_cache/manager/composite_block_manager.h"
-#include "core/kv_cache/manager/host_cache_offload_coordinator.h"
-#include "core/kv_cache/manager/host_cache_restore_coordinator.h"
+#include "core/kv_cache/prefix/host_prefix_cache.h"
 #include "core/kv_cache/storage/vmm_kv_page_allocator.h"
+#include "core/kv_cache/transfer/kv_transfer_coordinator_base.h"
 #include "core/util/scope_guard.h"
 #include "core/util/utils.h"
 #include "framework/block/grouped_cache_test_utils.h"
@@ -50,27 +50,26 @@ limitations under the License.
 
 namespace xllm {
 
-// Peer that reaches inside HierarchyBlockManagerPool for verification of host
+// Peer that reaches inside BlockManagerPool for verification of host
 // leaf construction. Layout tests do not dispatch transfers, so they can omit
 // the transfer coordinator.
-class HierarchyPoolTestPeer final {
+class CacheTierTestPeer final {
  public:
   static const std::vector<std::unique_ptr<CompositeBlockManager>>&
-  host_block_managers(const HierarchyBlockManagerPool& pool) {
-    return pool.host_block_managers_;
+  host_block_managers(const BlockManagerPool& pool) {
+    return pool.host_prefix_cache_->host_managers_;
   }
 
   static const CompositeBlockManager::LegacyLeafMap& host_leaves(
-      const HierarchyBlockManagerPool& pool,
+      const BlockManagerPool& pool,
       int32_t dp_rank = 0) {
-    return pool.host_block_managers_[dp_rank]->leaf_entries();
+    return pool.host_prefix_cache_->host_managers_[dp_rank]->leaf_entries();
   }
 
   static std::vector<BlockTransferInfo> pending_load_infos(
-      const HierarchyBlockManagerPool& pool) {
+      const BlockManagerPool& pool) {
     std::vector<BlockTransferInfo> infos;
-    for (const auto& per_dp :
-         pool.host_cache_restore_coordinator_->pending_loads_) {
+    for (const auto& per_dp : pool.host_prefix_cache_->pending_loads_) {
       for (const auto& pending : per_dp) {
         infos.emplace_back(pending.transfer_info);
       }
@@ -78,63 +77,58 @@ class HierarchyPoolTestPeer final {
     return infos;
   }
 
-  static const auto& pending_load_infos(const HierarchyBlockManagerPool& pool,
+  static const auto& pending_load_infos(const BlockManagerPool& pool,
                                         int32_t dp_rank) {
-    return pool.host_cache_restore_coordinator_->pending_loads_.at(dp_rank);
+    return pool.host_prefix_cache_->pending_loads_.at(dp_rank);
   }
 
-  static CompositeBlockManager* device_composite(
-      HierarchyBlockManagerPool& pool) {
+  static CompositeBlockManager* device_composite(BlockManagerPool& pool) {
     return pool.block_managers_.front().get();
   }
 
-  static void dispatch_pending_h2d(HierarchyBlockManagerPool& pool) {
+  static void dispatch_pending_h2d(BlockManagerPool& pool) {
     BatchGroup batches(/*dp_size=*/1);
     pool.transfer_blocks(batches);
     pool.drain_prefetch_completions();
   }
 
-  static std::unique_ptr<HostCacheOffloadCoordinator> take_offload_coordinator(
-      HierarchyBlockManagerPool& pool) {
-    return std::move(pool.host_cache_offload_coordinator_);
+  static std::unique_ptr<HostPrefixCache> take_host_prefix_cache(
+      BlockManagerPool& pool) {
+    return std::move(pool.host_prefix_cache_);
   }
 
-  static void collect_offload_pairs(HierarchyBlockManagerPool& pool,
+  static void collect_offload_pairs(BlockManagerPool& pool,
                                     Sequence* sequence) {
-    pool.collect_offload_pairs(sequence);
+    pool.host_prefix_cache_->save(sequence);
   }
 
-  static size_t pending_offload_pair_count(
-      const HierarchyBlockManagerPool& pool) {
+  static size_t pending_offload_pair_count(const BlockManagerPool& pool) {
     size_t count = 0;
-    for (const auto& queue : pool.host_cache_offload_coordinator_->pending_) {
+    for (const auto& queue : pool.host_prefix_cache_->pending_writes_) {
       count += queue.size_approx();
     }
     return count;
   }
 
-  static size_t pending_offload_pair_count(
-      const HierarchyBlockManagerPool& pool,
-      int32_t dp_rank) {
-    return pool.host_cache_offload_coordinator_->pending_.at(dp_rank)
-        .size_approx();
+  static size_t pending_offload_pair_count(const BlockManagerPool& pool,
+                                           int32_t dp_rank) {
+    return pool.host_prefix_cache_->pending_writes_.at(dp_rank).size_approx();
   }
 
-  static void release_pending_offload_pairs(HierarchyBlockManagerPool& pool) {
-    for (auto& queue : pool.host_cache_offload_coordinator_->pending_) {
-      std::shared_ptr<OffloadBlockPair> pair;
+  static void release_pending_offload_pairs(BlockManagerPool& pool) {
+    for (auto& queue : pool.host_prefix_cache_->pending_writes_) {
+      std::shared_ptr<HostPrefixWrite> pair;
       while (queue.try_dequeue(pair)) {
         pair.reset();
       }
     }
   }
 
-  static std::vector<OffloadBlockPair> take_offload_pairs(
-      HierarchyBlockManagerPool& pool,
-      int32_t dp_rank = 0) {
-    std::vector<OffloadBlockPair> snapshot;
-    auto& queue = pool.host_cache_offload_coordinator_->pending_.at(dp_rank);
-    std::shared_ptr<OffloadBlockPair> pair;
+  static std::vector<HostPrefixWrite> take_offload_pairs(BlockManagerPool& pool,
+                                                         int32_t dp_rank = 0) {
+    std::vector<HostPrefixWrite> snapshot;
+    auto& queue = pool.host_prefix_cache_->pending_writes_.at(dp_rank);
+    std::shared_ptr<HostPrefixWrite> pair;
     while (queue.try_dequeue(pair)) {
       if (pair != nullptr) {
         snapshot.emplace_back(*pair);
@@ -328,6 +322,46 @@ class RecordingHostRestoreCoordinator final : public KVTransferCoordinatorBase {
   std::vector<BlockTransferInfo> dispatched_infos_;
 };
 
+class PrefixCopyRecorder final : public KVTransferCoordinatorBase {
+ public:
+  std::vector<folly::SemiFuture<uint32_t>> transfer_kv_blocks(
+      uint32_t /*dp_rank*/,
+      const std::vector<BlockTransferInfo>& infos) override {
+    writes_ = infos;
+    return completed(infos.size());
+  }
+
+  std::vector<folly::SemiFuture<uint32_t>> transfer_kv_blocks(
+      uint32_t /*dp_rank*/,
+      uint64_t /*batch_id*/,
+      const std::vector<BlockTransferInfo>& infos) override {
+    loads_ = infos;
+    return completed(infos.size());
+  }
+
+  void prefetch_from_storage(
+      uint32_t /*dp_rank*/,
+      std::shared_ptr<const StoragePrefetchRequest> /*request*/,
+      PrefetchResult::StopPredicate /*stop_requested*/,
+      PrefetchResult::DoneCallback /*done*/) override {
+    ADD_FAILURE() << "Host prefix reuse must not read remote storage.";
+  }
+
+  const std::vector<BlockTransferInfo>& writes() const { return writes_; }
+  const std::vector<BlockTransferInfo>& loads() const { return loads_; }
+
+ private:
+  static std::vector<folly::SemiFuture<uint32_t>> completed(size_t count) {
+    std::vector<folly::SemiFuture<uint32_t>> results;
+    results.reserve(1);
+    results.emplace_back(folly::makeSemiFuture(static_cast<uint32_t>(count)));
+    return results;
+  }
+
+  std::vector<BlockTransferInfo> writes_;
+  std::vector<BlockTransferInfo> loads_;
+};
+
 class FakePrefetchCoordinator final : public KVTransferCoordinatorBase {
  public:
   explicit FakePrefetchCoordinator(size_t worker_count,
@@ -446,8 +480,8 @@ BlockManagerPool::Options make_vmm_host_offload_options() {
   return options;
 }
 
-void evict_device_prefix_cache(HierarchyBlockManagerPool& pool) {
-  BlockManager* leaf = HierarchyPoolTestPeer::device_composite(pool)
+void evict_device_prefix_cache(BlockManagerPool& pool) {
+  BlockManager* leaf = CacheTierTestPeer::device_composite(pool)
                            ->leaf_entries()
                            .at(BlockType::KV)
                            .leaf;
@@ -479,11 +513,9 @@ BlockManagerPool::Options make_typed_cache_options() {
   return opts;
 }
 
-class HierarchyBlockManagerPoolTest : public ::testing::Test {
+class CacheTierManagerTest : public ::testing::Test {
  protected:
-  HierarchyBlockManagerPoolTest() {
-    stopping_checker_.set_max_generated_tokens(16);
-  }
+  CacheTierManagerTest() { stopping_checker_.set_max_generated_tokens(16); }
 
   Sequence make_test_sequence(size_t index,
                               const std::vector<int32_t>& prompt_token_ids) {
@@ -515,7 +547,8 @@ class HierarchyBlockManagerPoolTest : public ::testing::Test {
 };
 
 std::shared_ptr<Request> make_test_request(
-    const std::vector<int32_t>& prompt_token_ids) {
+    const std::vector<int32_t>& prompt_token_ids,
+    int32_t sequence_count = 1) {
   RequestSamplingParam sampling_param;
   SchedulerParam scheduler_param;
   StoppingChecker stopping_checker;
@@ -529,8 +562,8 @@ std::shared_ptr<Request> make_test_request(
                              scheduler_param,
                              stopping_checker,
                              prompt_token_ids.size() + 16,
-                             /*n=*/1,
-                             /*best_of=*/1,
+                             /*n=*/sequence_count,
+                             /*best_of=*/sequence_count,
                              /*logprobs=*/false,
                              /*stream=*/false,
                              /*echo=*/false,
@@ -562,7 +595,7 @@ size_t count_valid_blocks(const Slice<Block>& blocks) {
       }));
 }
 
-bool allocate_with_host_cache_budget(HierarchyBlockManagerPool* pool,
+bool allocate_with_host_cache_budget(BlockManagerPool* pool,
                                      Sequence* sequence,
                                      size_t num_tokens,
                                      size_t max_copy_units) {
@@ -573,23 +606,25 @@ bool allocate_with_host_cache_budget(HierarchyBlockManagerPool* pool,
   return pool->allocate(sequence, num_tokens);
 }
 
-TEST_F(HierarchyBlockManagerPoolTest,
-       SharedHostPrefixCopiesEveryPrivateDestination) {
+TEST_F(CacheTierManagerTest, SharedHostPrefixCopiesEveryPrivateDestination) {
   constexpr size_t kPromptTokens = 65;
   constexpr size_t kPrefixBlocks = 4;
   for (size_t hbm_prefix_tokens : {0u, 32u}) {
     SCOPED_TRACE(hbm_prefix_tokens);
     auto options = make_flat_kv_options();
     options.block_size(/*value=*/16).num_lookahead_tokens(/*value=*/1);
-    HierarchyBlockManagerPool pool(
-        options, /*transfer_coordinator=*/nullptr, /*dp_size=*/1);
+    BlockManagerPool pool(options,
+                          /*dp_size=*/1,
+                          /*page_allocator=*/nullptr,
+                          std::nullopt,
+                          std::nullopt,
+                          /*transfer_coordinator=*/nullptr);
 
     std::vector<int32_t> tokens(kPromptTokens, 41);
-    auto& host = HierarchyPoolTestPeer::host_leaves(pool);
+    auto& host = CacheTierTestPeer::host_leaves(pool);
     seed_host_prefix(host.at(BlockType::KV).leaf, tokens);
     if (hbm_prefix_tokens > 0) {
-      CompositeBlockManager* device =
-          HierarchyPoolTestPeer::device_composite(pool);
+      CompositeBlockManager* device = CacheTierTestPeer::device_composite(pool);
       // MTP needs the next token to prove the second 16-token block.
       seed_host_prefix(
           device->leaf_entries().at(BlockType::KV).leaf,
@@ -609,7 +644,7 @@ TEST_F(HierarchyBlockManagerPoolTest,
     ASSERT_TRUE(pool.allocate(&first, kPromptTokens));
     ASSERT_TRUE(pool.allocate(&second, kPromptTokens));
 
-    const auto transfers = HierarchyPoolTestPeer::pending_load_infos(pool);
+    const auto transfers = CacheTierTestPeer::pending_load_infos(pool);
     const size_t expected_transfers = hbm_prefix_tokens == 0 ? 8 : 4;
     EXPECT_EQ(transfers.size(), expected_transfers);
     for (Sequence* sequence : {&first, &second}) {
@@ -641,7 +676,7 @@ TEST_F(HierarchyBlockManagerPoolTest,
 
     ASSERT_TRUE(pool.allocate(&first, kPromptTokens));
     ASSERT_TRUE(pool.allocate(&second, kPromptTokens));
-    EXPECT_EQ(HierarchyPoolTestPeer::pending_load_infos(pool).size(),
+    EXPECT_EQ(CacheTierTestPeer::pending_load_infos(pool).size(),
               expected_transfers);
 
     pool.deallocate(&first);
@@ -651,16 +686,19 @@ TEST_F(HierarchyBlockManagerPoolTest,
 
 }  // namespace
 
-TEST_F(HierarchyBlockManagerPoolTest,
+TEST_F(CacheTierManagerTest,
        ManagerProfilingUsesDeviceGrowthWithoutHostRestore) {
   BlockManagerPool::Options options = make_flat_kv_options();
   options.block_size(4).enable_host_offload(true).instance_is_decode(false);
-  HierarchyBlockManagerPool pool(options,
-                                 /*transfer_coordinator=*/nullptr,
-                                 /*dp_size=*/1);
+  BlockManagerPool pool(options,
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        /*transfer_coordinator=*/nullptr);
   KVCacheManager& manager = pool;
   BlockManager* host_leaf =
-      HierarchyPoolTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
+      CacheTierTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
   const std::vector<int32_t> tokens(8, 61);
   seed_host_prefix(host_leaf, tokens);
   Sequence sequence = make_test_sequence(/*index=*/0, tokens);
@@ -668,23 +706,26 @@ TEST_F(HierarchyBlockManagerPoolTest,
   ASSERT_TRUE(manager.allocate_for_profiling(&sequence, tokens.size()));
   EXPECT_TRUE(sequence.kv_state().has_any_blocks());
   EXPECT_FALSE(sequence.host_kv_state().has_any_blocks());
-  EXPECT_TRUE(HierarchyPoolTestPeer::pending_load_infos(pool).empty());
+  EXPECT_TRUE(CacheTierTestPeer::pending_load_infos(pool).empty());
   sequence.kv_state().set_kv_cache_tokens_num(tokens.size());
   manager.deallocate_without_cache(&sequence);
   EXPECT_FALSE(sequence.has_any_blocks());
   EXPECT_EQ(manager.num_blocks_in_prefix_cache(), (std::vector<size_t>{0}));
-  EXPECT_TRUE(HierarchyPoolTestPeer::pending_load_infos(pool).empty());
-  EXPECT_EQ(HierarchyPoolTestPeer::pending_offload_pair_count(pool), 0u);
+  EXPECT_TRUE(CacheTierTestPeer::pending_load_infos(pool).empty());
+  EXPECT_EQ(CacheTierTestPeer::pending_offload_pair_count(pool), 0u);
 }
 
 // A flat KV layout still creates a single KV host leaf. num_total_blocks
 // reports one less than the raw count because block id 0 is reserved as a
 // sentinel by BlockManagerImpl.
-TEST_F(HierarchyBlockManagerPoolTest, FlatKvHasSingleHostKvLeaf) {
-  HierarchyBlockManagerPool pool(make_flat_kv_options(),
-                                 /*transfer_coordinator=*/nullptr,
-                                 /*dp_size=*/1);
-  const auto& per_dp = HierarchyPoolTestPeer::host_block_managers(pool);
+TEST_F(CacheTierManagerTest, FlatKvHasSingleHostKvLeaf) {
+  BlockManagerPool pool(make_flat_kv_options(),
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        /*transfer_coordinator=*/nullptr);
+  const auto& per_dp = CacheTierTestPeer::host_block_managers(pool);
   ASSERT_EQ(per_dp.size(), 1u);
   const auto& per_type = per_dp.front()->leaf_entries();
   ASSERT_EQ(per_type.size(), 1u);
@@ -693,20 +734,23 @@ TEST_F(HierarchyBlockManagerPoolTest, FlatKvHasSingleHostKvLeaf) {
   EXPECT_EQ(per_type.at(BlockType::KV).leaf->num_total_blocks(), 127u);
 }
 
-TEST_F(HierarchyBlockManagerPoolTest,
-       HostRestoreLeaseRetainsUsageUntilFinalRelease) {
+TEST_F(CacheTierManagerTest, HostRestoreLeaseRetainsUsageUntilFinalRelease) {
   for (const auto [submitted, cancel_first] :
        {std::pair{false, true}, {true, true}, {true, false}}) {
     SCOPED_TRACE(submitted);
     SCOPED_TRACE(cancel_first);
     auto options = make_flat_kv_options();
     options.block_size(/*value=*/16).num_lookahead_tokens(/*value=*/1);
-    HierarchyBlockManagerPool pool(
-        options, /*transfer_coordinator=*/nullptr, /*dp_size=*/1);
+    BlockManagerPool pool(options,
+                          /*dp_size=*/1,
+                          /*page_allocator=*/nullptr,
+                          std::nullopt,
+                          std::nullopt,
+                          /*transfer_coordinator=*/nullptr);
     const std::vector<int32_t> tokens(33, 41);
-    auto& host = HierarchyPoolTestPeer::host_leaves(pool);
+    auto& host = CacheTierTestPeer::host_leaves(pool);
     BlockManager* host_leaf = host.at(BlockType::KV).leaf;
-    BlockManager* device_leaf = HierarchyPoolTestPeer::device_composite(pool)
+    BlockManager* device_leaf = CacheTierTestPeer::device_composite(pool)
                                     ->leaf_entries()
                                     .at(BlockType::KV)
                                     .leaf;
@@ -746,19 +790,20 @@ TEST_F(HierarchyBlockManagerPoolTest,
   }
 }
 
-TEST_F(HierarchyBlockManagerPoolTest,
-       VmmOffloadPinsSourcePagesUntilCopyCompletes) {
+TEST_F(CacheTierManagerTest, VmmOffloadPinsSourcePagesUntilCopyCompletes) {
   for (const bool success : {false, true}) {
     SCOPED_TRACE(success);
     HostOffloadPageAllocator allocator(/*max_pages=*/2);
     auto coordinator = std::make_shared<DeferredOffloadCoordinator>();
-    HierarchyBlockManagerPool pool(make_vmm_host_offload_options(),
-                                   coordinator,
-                                   /*dp_size=*/1,
-                                   &allocator);
+    BlockManagerPool pool(make_vmm_host_offload_options(),
+                          /*dp_size=*/1,
+                          &allocator,
+                          std::nullopt,
+                          std::nullopt,
+                          coordinator);
     pool.reserve_virtual_memory_padding_blocks();
     EXPECT_EQ(pool.admission_capacity(/*dp_rank=*/0), 7u);
-    BlockManager* device_leaf = HierarchyPoolTestPeer::device_composite(pool)
+    BlockManager* device_leaf = CacheTierTestPeer::device_composite(pool)
                                     ->leaf_entries()
                                     .at(BlockType::KV)
                                     .leaf;
@@ -766,13 +811,13 @@ TEST_F(HierarchyBlockManagerPoolTest,
     EXPECT_DOUBLE_EQ(device_leaf->kv_cache_utilization(), 0.0);
     EXPECT_DOUBLE_EQ(pool.kv_cache_utilization(), 0.0);
     BlockManager* host_leaf =
-        HierarchyPoolTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
+        CacheTierTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
     const std::vector<int32_t> tokens(25, 43);
     Sequence sequence = make_test_sequence(/*index=*/0, tokens);
     ASSERT_TRUE(pool.allocate(&sequence, tokens.size()));
     sequence.kv_state().set_kv_cache_tokens_num(24);
     pool.deallocate(&sequence);
-    ASSERT_EQ(HierarchyPoolTestPeer::pending_offload_pair_count(pool), 6u);
+    ASSERT_EQ(CacheTierTestPeer::pending_offload_pair_count(pool), 6u);
     EXPECT_EQ(host_leaf->num_blocks_in_prefix_cache(), 0u);
     EXPECT_TRUE(device_leaf->allocate(/*num_blocks=*/2).empty());
     EXPECT_EQ(allocator.mapped_pages(), 2u);
@@ -803,7 +848,7 @@ TEST_F(HierarchyBlockManagerPoolTest,
   }
 }
 
-TEST_F(HierarchyBlockManagerPoolTest,
+TEST_F(CacheTierManagerTest,
        ForwardCompletionReleasesVirtualPagesAfterSequenceReset) {
   HostOffloadPageAllocator allocator(/*max_pages=*/2);
   BlockManagerPool::Options options = make_vmm_host_offload_options();
@@ -827,21 +872,22 @@ TEST_F(HierarchyBlockManagerPoolTest,
   EXPECT_EQ(pool.num_used_blocks().front(), 0u);
 }
 
-TEST_F(HierarchyBlockManagerPoolTest,
+TEST_F(CacheTierManagerTest,
        VmmHostRestoreMapsDestinationPagesAndPinsCancelledLease) {
   HostOffloadPageAllocator allocator(/*max_pages=*/2);
-  HierarchyBlockManagerPool pool(
-      make_vmm_host_offload_options(),
-      std::make_shared<RecordingHostRestoreCoordinator>(),
-      /*dp_size=*/1,
-      &allocator);
+  BlockManagerPool pool(make_vmm_host_offload_options(),
+                        /*dp_size=*/1,
+                        &allocator,
+                        std::nullopt,
+                        std::nullopt,
+                        std::make_shared<RecordingHostRestoreCoordinator>());
   pool.reserve_virtual_memory_padding_blocks();
-  BlockManager* device_leaf = HierarchyPoolTestPeer::device_composite(pool)
+  BlockManager* device_leaf = CacheTierTestPeer::device_composite(pool)
                                   ->leaf_entries()
                                   .at(BlockType::KV)
                                   .leaf;
   BlockManager* host_leaf =
-      HierarchyPoolTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
+      CacheTierTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
   const std::vector<int32_t> tokens(25, 47);
   seed_host_prefix(host_leaf, tokens);
   const size_t host_used = host_leaf->num_used_blocks();
@@ -854,7 +900,7 @@ TEST_F(HierarchyBlockManagerPoolTest,
   EXPECT_EQ(allocator.mapping_count(), 2u);
   EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 24u);
   const std::vector<BlockTransferInfo> infos =
-      HierarchyPoolTestPeer::pending_load_infos(pool);
+      CacheTierTestPeer::pending_load_infos(pool);
   ASSERT_EQ(infos.size(), 6u);
   for (size_t index = 0; index < infos.size(); ++index) {
     EXPECT_EQ(infos[index].src_block_id,
@@ -865,7 +911,7 @@ TEST_F(HierarchyBlockManagerPoolTest,
 
   auto lease = sequence.take_host_restore_blocks();
   ASSERT_NE(lease, nullptr);
-  HierarchyPoolTestPeer::dispatch_pending_h2d(pool);
+  CacheTierTestPeer::dispatch_pending_h2d(pool);
   pool.deallocate(&sequence);
   EXPECT_TRUE(pool.has_pending_async_block_release());
   EXPECT_TRUE(device_leaf->allocate(/*num_blocks=*/2).empty());
@@ -885,24 +931,26 @@ TEST_F(HierarchyBlockManagerPoolTest,
   EXPECT_EQ(host_leaf->num_used_blocks(), host_used);
 }
 
-TEST_F(HierarchyBlockManagerPoolTest,
+TEST_F(CacheTierManagerTest,
        VmmRestoreCompletionOwnsPagesAndControlsPublication) {
   for (const bool cancel : {false, true}) {
     SCOPED_TRACE(cancel);
     HostOffloadPageAllocator allocator(/*max_pages=*/2);
     auto coordinator = std::make_shared<RecordingHostRestoreCoordinator>(
         /*deferred=*/true);
-    HierarchyBlockManagerPool pool(make_vmm_host_offload_options(),
-                                   coordinator,
-                                   /*dp_size=*/1,
-                                   &allocator);
+    BlockManagerPool pool(make_vmm_host_offload_options(),
+                          /*dp_size=*/1,
+                          &allocator,
+                          std::nullopt,
+                          std::nullopt,
+                          coordinator);
     pool.reserve_virtual_memory_padding_blocks();
-    BlockManager* device_leaf = HierarchyPoolTestPeer::device_composite(pool)
+    BlockManager* device_leaf = CacheTierTestPeer::device_composite(pool)
                                     ->leaf_entries()
                                     .at(BlockType::KV)
                                     .leaf;
     BlockManager* host_leaf =
-        HierarchyPoolTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
+        CacheTierTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
     const std::vector<int32_t> tokens(25, 61);
     seed_host_prefix(host_leaf, tokens);
     Sequence sequence = make_test_sequence(/*index=*/0, tokens);
@@ -923,7 +971,7 @@ TEST_F(HierarchyBlockManagerPoolTest,
       EXPECT_FALSE(sequence.kv_state().has_any_blocks());
     }
     EXPECT_EQ(device_leaf->num_blocks_in_prefix_cache(), 0u);
-    EXPECT_EQ(HierarchyPoolTestPeer::pending_offload_pair_count(pool), 0u);
+    EXPECT_EQ(CacheTierTestPeer::pending_offload_pair_count(pool), 0u);
     EXPECT_TRUE(device_leaf->allocate(/*num_blocks=*/2).empty());
     EXPECT_EQ(allocator.unmapping_count(), 0u);
 
@@ -935,7 +983,7 @@ TEST_F(HierarchyBlockManagerPoolTest,
     if (!cancel) {
       pool.deallocate(&sequence);
     }
-    EXPECT_EQ(HierarchyPoolTestPeer::pending_offload_pair_count(pool), 0u);
+    EXPECT_EQ(CacheTierTestPeer::pending_offload_pair_count(pool), 0u);
     std::vector<Block> pressure = device_leaf->allocate(/*num_blocks=*/7);
     ASSERT_EQ(pressure.size(), 7u);
     device_leaf->deallocate(pressure);
@@ -944,14 +992,19 @@ TEST_F(HierarchyBlockManagerPoolTest,
   }
 }
 
-TEST_F(HierarchyBlockManagerPoolTest,
+TEST_F(CacheTierManagerTest,
        WorkerRestoreCompletionNotifiesWithoutPublishingSequence) {
   auto coordinator = std::make_shared<RecordingHostRestoreCoordinator>(
       /*deferred=*/true);
-  HierarchyBlockManagerPool pool(make_flat_kv_options(), coordinator);
+  BlockManagerPool pool(make_flat_kv_options(),
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        coordinator);
   const std::vector<int32_t> tokens(513, 71);
   BlockManager* host =
-      HierarchyPoolTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
+      CacheTierTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
   seed_host_prefix(host, tokens);
   Sequence sequence = make_test_sequence(/*index=*/0, tokens);
   ASSERT_TRUE(pool.allocate(&sequence, tokens.size()));
@@ -973,14 +1026,19 @@ TEST_F(HierarchyBlockManagerPoolTest,
   pool.deallocate(&sequence);
 }
 
-TEST_F(HierarchyBlockManagerPoolTest,
+TEST_F(CacheTierManagerTest,
        CancelledCopyCannotPublishTheNextRestoreOfTheSameSequence) {
   auto coordinator = std::make_shared<RecordingHostRestoreCoordinator>(
       /*deferred=*/true);
-  HierarchyBlockManagerPool pool(make_flat_kv_options(), coordinator);
+  BlockManagerPool pool(make_flat_kv_options(),
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        coordinator);
   const std::vector<int32_t> tokens(513, 73);
   BlockManager* host =
-      HierarchyPoolTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
+      CacheTierTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
   seed_host_prefix(host, tokens);
   Sequence sequence = make_test_sequence(/*index=*/0, tokens);
   ASSERT_TRUE(pool.allocate(&sequence, tokens.size()));
@@ -1007,22 +1065,23 @@ TEST_F(HierarchyBlockManagerPoolTest,
   pool.deallocate(&sequence);
 }
 
-TEST_F(HierarchyBlockManagerPoolTest,
-       VmmRestoreCompletionPublishesOnlyRestoredTokens) {
+TEST_F(CacheTierManagerTest, VmmRestoreCompletionPublishesOnlyRestoredTokens) {
   HostOffloadPageAllocator allocator(/*max_pages=*/2);
   auto coordinator = std::make_shared<RecordingHostRestoreCoordinator>(
       /*deferred=*/true);
-  HierarchyBlockManagerPool pool(make_vmm_host_offload_options(),
-                                 coordinator,
-                                 /*dp_size=*/1,
-                                 &allocator);
+  BlockManagerPool pool(make_vmm_host_offload_options(),
+                        /*dp_size=*/1,
+                        &allocator,
+                        std::nullopt,
+                        std::nullopt,
+                        coordinator);
   pool.reserve_virtual_memory_padding_blocks();
-  BlockManager* device_leaf = HierarchyPoolTestPeer::device_composite(pool)
+  BlockManager* device_leaf = CacheTierTestPeer::device_composite(pool)
                                   ->leaf_entries()
                                   .at(BlockType::KV)
                                   .leaf;
   BlockManager* host_leaf =
-      HierarchyPoolTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
+      CacheTierTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
   const std::vector<int32_t> tokens(25, 67);
   seed_host_prefix(host_leaf, std::vector<int32_t>(17, 67));
   Sequence sequence = make_test_sequence(/*index=*/0, tokens);
@@ -1047,23 +1106,25 @@ TEST_F(HierarchyBlockManagerPoolTest,
   pool.deallocate(&sequence);
 }
 
-TEST_F(HierarchyBlockManagerPoolTest,
+TEST_F(CacheTierManagerTest,
        VmmCancelledUndispatchedRestoreIsNotCachedOrTransferred) {
   HostOffloadPageAllocator allocator(/*max_pages=*/4);
   auto coordinator = std::make_shared<RecordingHostRestoreCoordinator>();
   BlockManagerPool::Options options = make_vmm_host_offload_options();
   options.num_blocks(16).model_id("cancelled-host-restore");
-  HierarchyBlockManagerPool pool(options,
-                                 coordinator,
-                                 /*dp_size=*/1,
-                                 &allocator);
+  BlockManagerPool pool(options,
+                        /*dp_size=*/1,
+                        &allocator,
+                        std::nullopt,
+                        std::nullopt,
+                        coordinator);
   pool.reserve_virtual_memory_padding_blocks();
-  BlockManager* device_leaf = HierarchyPoolTestPeer::device_composite(pool)
+  BlockManager* device_leaf = CacheTierTestPeer::device_composite(pool)
                                   ->leaf_entries()
                                   .at(BlockType::KV)
                                   .leaf;
   BlockManager* host_leaf =
-      HierarchyPoolTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
+      CacheTierTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
   const std::vector<int32_t> tokens(25, 59);
   seed_host_prefix(host_leaf, tokens);
 
@@ -1079,13 +1140,13 @@ TEST_F(HierarchyBlockManagerPoolTest,
   for (const Block& block : scheduled.kv_state().blocks(BlockType::KV)) {
     scheduled_destination_ids.insert(block.id());
   }
-  ASSERT_EQ(HierarchyPoolTestPeer::pending_load_infos(pool).size(), 12u);
+  ASSERT_EQ(CacheTierTestPeer::pending_load_infos(pool).size(), 12u);
 
   pool.deallocate(&cancelled);
   EXPECT_EQ(device_leaf->num_blocks_in_prefix_cache(), 0u);
-  EXPECT_EQ(HierarchyPoolTestPeer::pending_offload_pair_count(pool), 0u);
+  EXPECT_EQ(CacheTierTestPeer::pending_offload_pair_count(pool), 0u);
   const std::vector<BlockTransferInfo> pending =
-      HierarchyPoolTestPeer::pending_load_infos(pool);
+      CacheTierTestPeer::pending_load_infos(pool);
   ASSERT_EQ(pending.size(), 6u);
   for (const BlockTransferInfo& info : pending) {
     EXPECT_TRUE(scheduled_destination_ids.contains(info.dst_block_id));
@@ -1101,34 +1162,35 @@ TEST_F(HierarchyBlockManagerPoolTest,
   pool.deallocate(&scheduled);
 }
 
-TEST_F(HierarchyBlockManagerPoolTest,
-       VmmChunkGrowthOffloadsEachCompletedBlockOnce) {
+TEST_F(CacheTierManagerTest, VmmChunkGrowthOffloadsEachCompletedBlockOnce) {
   HostOffloadPageAllocator allocator(/*max_pages=*/2);
   {
     auto coordinator = std::make_shared<DeferredOffloadCoordinator>();
-    HierarchyBlockManagerPool pool(make_vmm_host_offload_options(),
-                                   coordinator,
-                                   /*dp_size=*/1,
-                                   &allocator);
+    BlockManagerPool pool(make_vmm_host_offload_options(),
+                          /*dp_size=*/1,
+                          &allocator,
+                          std::nullopt,
+                          std::nullopt,
+                          coordinator);
     pool.reserve_virtual_memory_padding_blocks();
     const std::vector<int32_t> tokens(13, 53);
     Sequence sequence = make_test_sequence(/*index=*/0, tokens);
     ASSERT_TRUE(pool.allocate(&sequence, /*num_tokens=*/4));
-    EXPECT_EQ(HierarchyPoolTestPeer::pending_offload_pair_count(pool), 0u);
+    EXPECT_EQ(CacheTierTestPeer::pending_offload_pair_count(pool), 0u);
     for (size_t completed_tokens : {4u, 8u, 12u}) {
       sequence.kv_state().set_kv_cache_tokens_num(completed_tokens);
       ASSERT_TRUE(pool.allocate(&sequence,
                                 std::min(tokens.size(), completed_tokens + 4)));
-      EXPECT_EQ(HierarchyPoolTestPeer::pending_offload_pair_count(pool),
+      EXPECT_EQ(CacheTierTestPeer::pending_offload_pair_count(pool),
                 completed_tokens / 4);
     }
     pool.deallocate(&sequence);
-    EXPECT_EQ(HierarchyPoolTestPeer::pending_offload_pair_count(pool), 3u);
+    EXPECT_EQ(CacheTierTestPeer::pending_offload_pair_count(pool), 3u);
     pool.transfer_blocks();
     coordinator->finish_worker(0, true);
     pool.drain_prefetch_completions();
     EXPECT_FALSE(pool.has_pending_async_block_release());
-    EXPECT_EQ(HierarchyPoolTestPeer::host_leaves(pool)
+    EXPECT_EQ(CacheTierTestPeer::host_leaves(pool)
                   .at(BlockType::KV)
                   .leaf->num_blocks_in_prefix_cache(),
               3u);
@@ -1137,8 +1199,7 @@ TEST_F(HierarchyBlockManagerPoolTest,
   EXPECT_EQ(allocator.mapping_count(), allocator.unmapping_count());
 }
 
-TEST_F(HierarchyBlockManagerPoolTest,
-       KvEventsPublishHostOnlyAfterSuccessfulCopy) {
+TEST_F(CacheTierManagerTest, KvEventsPublishHostOnlyAfterSuccessfulCopy) {
   for (bool disagg_pd : {false, true}) {
     SCOPED_TRACE(disagg_pd);
     for (bool success : {false, true}) {
@@ -1146,7 +1207,12 @@ TEST_F(HierarchyBlockManagerPoolTest,
       auto coordinator = std::make_shared<DeferredOffloadCoordinator>();
       BlockManagerPool::Options options = make_flat_kv_options();
       options.event_journal(journal).enable_disagg_pd(disagg_pd);
-      HierarchyBlockManagerPool pool(options, coordinator, /*dp_size=*/1);
+      BlockManagerPool pool(options,
+                            /*dp_size=*/1,
+                            /*page_allocator=*/nullptr,
+                            std::nullopt,
+                            std::nullopt,
+                            coordinator);
       std::vector<int32_t> tokens(512, 17);
       Sequence sequence = make_test_sequence(/*index=*/0, tokens);
       ASSERT_TRUE(pool.allocate(&sequence, tokens.size()));
@@ -1174,14 +1240,18 @@ TEST_F(HierarchyBlockManagerPoolTest,
   }
 }
 
-TEST_F(HierarchyBlockManagerPoolTest,
-       EmptyCopyResultsDoNotAdvertiseHostResidency) {
+TEST_F(CacheTierManagerTest, EmptyCopyResultsDoNotAdvertiseHostResidency) {
   auto journal = std::make_shared<KVCacheEventJournal>();
   auto coordinator = std::make_shared<DeferredOffloadCoordinator>(
       /*worker_count=*/1, /*empty_results=*/true);
   BlockManagerPool::Options options = make_flat_kv_options();
   options.event_journal(journal);
-  HierarchyBlockManagerPool pool(options, coordinator, /*dp_size=*/1);
+  BlockManagerPool pool(options,
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        coordinator);
   std::vector<int32_t> tokens(256, 23);
   Sequence sequence = make_test_sequence(/*index=*/0, tokens);
   ASSERT_TRUE(pool.allocate(&sequence, tokens.size()));
@@ -1203,11 +1273,14 @@ TEST_F(HierarchyBlockManagerPoolTest,
 // block_size and count. num_total_blocks() reports one less than the raw
 // count because block id 0 is reserved as a sentinel by BlockManagerImpl and
 // SlidingWindowBlockManager (a subclass).
-TEST_F(HierarchyBlockManagerPoolTest, TypedLayoutHasSwaC4C128HostLeaves) {
-  HierarchyBlockManagerPool pool(make_typed_cache_options(),
-                                 /*transfer_coordinator=*/nullptr,
-                                 /*dp_size=*/1);
-  const auto& per_dp = HierarchyPoolTestPeer::host_block_managers(pool);
+TEST_F(CacheTierManagerTest, TypedLayoutHasSwaC4C128HostLeaves) {
+  BlockManagerPool pool(make_typed_cache_options(),
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        /*transfer_coordinator=*/nullptr);
+  const auto& per_dp = CacheTierTestPeer::host_block_managers(pool);
   ASSERT_EQ(per_dp.size(), 1u);
   const auto& per_type = per_dp.front()->leaf_entries();
   ASSERT_EQ(per_type.size(), 3u);
@@ -1230,12 +1303,15 @@ TEST_F(HierarchyBlockManagerPoolTest, TypedLayoutHasSwaC4C128HostLeaves) {
 
 // Multi-DP: each DP rank owns its own host leaf triplet with fresh block-id
 // spaces.
-TEST_F(HierarchyBlockManagerPoolTest, TypedLayoutHasPerDpRankLeaves) {
+TEST_F(CacheTierManagerTest, TypedLayoutHasPerDpRankLeaves) {
   constexpr int32_t kDpSize = 2;
-  HierarchyBlockManagerPool pool(make_typed_cache_options(),
-                                 /*transfer_coordinator=*/nullptr,
-                                 /*dp_size=*/kDpSize);
-  const auto& per_dp = HierarchyPoolTestPeer::host_block_managers(pool);
+  BlockManagerPool pool(make_typed_cache_options(),
+                        /*dp_size=*/kDpSize,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        /*transfer_coordinator=*/nullptr);
+  const auto& per_dp = CacheTierTestPeer::host_block_managers(pool);
   ASSERT_EQ(per_dp.size(), static_cast<size_t>(kDpSize));
   for (const auto& composite : per_dp) {
     const auto& per_type = composite->leaf_entries();
@@ -1246,15 +1322,17 @@ TEST_F(HierarchyBlockManagerPoolTest, TypedLayoutHasPerDpRankLeaves) {
   }
 }
 
-TEST_F(HierarchyBlockManagerPoolTest,
-       DecodeTypedLayoutKeepsSwaHostLeafForOffloadOnly) {
+TEST_F(CacheTierManagerTest, DecodeTypedLayoutKeepsSwaHostLeafForOffloadOnly) {
   BlockManagerPool::Options options = make_typed_cache_options();
   options.instance_is_decode(true).enable_disagg_pd(true);
-  HierarchyBlockManagerPool pool(options,
-                                 /*transfer_coordinator=*/nullptr,
-                                 /*dp_size=*/1);
+  BlockManagerPool pool(options,
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        /*transfer_coordinator=*/nullptr);
 
-  const auto& per_type = HierarchyPoolTestPeer::host_leaves(pool);
+  const auto& per_type = CacheTierTestPeer::host_leaves(pool);
   ASSERT_EQ(per_type.size(), 3u);
   ASSERT_TRUE(per_type.count(BlockType::SWA) == 1);
   ASSERT_TRUE(per_type.count(BlockType::C4) == 1);
@@ -1268,17 +1346,20 @@ TEST_F(HierarchyBlockManagerPoolTest,
   EXPECT_TRUE(per_type.at(BlockType::C128).supports_prefix_cache);
 }
 
-TEST_F(HierarchyBlockManagerPoolTest, DecodeTypedLayoutProbesOnlyDeviceC4C128) {
+TEST_F(CacheTierManagerTest, DecodeTypedLayoutProbesOnlyDeviceC4C128) {
   constexpr size_t kPromptTokens = 20001;
   BlockManagerPool::Options options = make_typed_cache_options();
   options.instance_is_decode(true).enable_disagg_pd(true);
-  HierarchyBlockManagerPool pool(options,
-                                 /*transfer_coordinator=*/nullptr,
-                                 /*dp_size=*/1);
+  BlockManagerPool pool(options,
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        /*transfer_coordinator=*/nullptr);
   std::vector<int32_t> tokens(kPromptTokens, 83);
 
-  CompositeBlockManager* device = HierarchyPoolTestPeer::device_composite(pool);
-  auto& host = HierarchyPoolTestPeer::host_leaves(pool);
+  CompositeBlockManager* device = CacheTierTestPeer::device_composite(pool);
+  auto& host = CacheTierTestPeer::host_leaves(pool);
   seed_host_prefix(device->leaf_entries().at(BlockType::C4).leaf, tokens);
   seed_host_prefix(device->leaf_entries().at(BlockType::C128).leaf, tokens);
   seed_host_prefix(host.at(BlockType::SWA).leaf, tokens);
@@ -1296,17 +1377,20 @@ TEST_F(HierarchyBlockManagerPoolTest, DecodeTypedLayoutProbesOnlyDeviceC4C128) {
   EXPECT_EQ(sequence.kv_state().num_blocks(BlockType::C128), 1u);
   EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 16384u);
   EXPECT_FALSE(sequence.host_kv_state().has_any_blocks());
-  EXPECT_TRUE(HierarchyPoolTestPeer::pending_load_infos(pool).empty());
+  EXPECT_TRUE(CacheTierTestPeer::pending_load_infos(pool).empty());
 }
 
-TEST_F(HierarchyBlockManagerPoolTest,
+TEST_F(CacheTierManagerTest,
        DecodeTypedLayoutOffloadsNonPrefixSwaAndCompressedLeaves) {
   constexpr size_t kPromptTokens = 20001;
   BlockManagerPool::Options options = make_typed_cache_options();
   options.instance_is_decode(true).enable_disagg_pd(true);
-  HierarchyBlockManagerPool pool(options,
-                                 /*transfer_coordinator=*/nullptr,
-                                 /*dp_size=*/1);
+  BlockManagerPool pool(options,
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        /*transfer_coordinator=*/nullptr);
   std::vector<int32_t> tokens(kPromptTokens, 89);
   Sequence sequence = make_test_sequence(/*index=*/0, tokens);
 
@@ -1318,16 +1402,19 @@ TEST_F(HierarchyBlockManagerPoolTest,
   // The active SWA window crosses the previous complete block and the partial
   // tail block. Offload the complete SWA block together with the complete C128
   // cache unit (32 C4 blocks plus one C128 checkpoint).
-  EXPECT_EQ(HierarchyPoolTestPeer::pending_offload_pair_count(pool), 34u);
+  EXPECT_EQ(CacheTierTestPeer::pending_offload_pair_count(pool), 34u);
 }
 
-TEST_F(HierarchyBlockManagerPoolTest, AllocateSharedMountsMatchesWithoutH2d) {
+TEST_F(CacheTierManagerTest, AllocateSharedMountsMatchesWithoutH2d) {
   constexpr size_t kPromptTokens = 20001;
-  HierarchyBlockManagerPool pool(make_typed_cache_options(),
-                                 /*transfer_coordinator=*/nullptr,
-                                 /*dp_size=*/1);
+  BlockManagerPool pool(make_typed_cache_options(),
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        /*transfer_coordinator=*/nullptr);
   std::vector<int32_t> tokens(kPromptTokens, 5);
-  auto& host_leaves = HierarchyPoolTestPeer::host_leaves(pool);
+  auto& host_leaves = CacheTierTestPeer::host_leaves(pool);
   seed_host_prefix(host_leaves.at(BlockType::SWA).leaf, tokens);
   seed_host_prefix(host_leaves.at(BlockType::C4).leaf, tokens);
   seed_host_prefix(host_leaves.at(BlockType::C128).leaf, tokens);
@@ -1339,19 +1426,22 @@ TEST_F(HierarchyBlockManagerPoolTest, AllocateSharedMountsMatchesWithoutH2d) {
   EXPECT_EQ(sequence.host_cache_copy_units(), 1u);
   EXPECT_FALSE(sequence.kv_state().has_any_blocks());
   EXPECT_TRUE(sequence.host_kv_state().has_any_blocks());
-  EXPECT_TRUE(HierarchyPoolTestPeer::pending_load_infos(pool).empty());
+  EXPECT_TRUE(CacheTierTestPeer::pending_load_infos(pool).empty());
 }
 
-TEST_F(HierarchyBlockManagerPoolTest,
-       AllocateSharedAdvertisesC128AlignedCopyUnits) {
+TEST_F(CacheTierManagerTest, AllocateSharedAdvertisesC128AlignedCopyUnits) {
   constexpr size_t kPromptTokens = 65537;
   BlockManagerPool::Options options = make_typed_cache_options();
   options.host_num_blocks_by_type(
       {{BlockType::SWA, 640}, {BlockType::C4, 160}, {BlockType::C128, 8}});
-  HierarchyBlockManagerPool pool(
-      options, /*transfer_coordinator=*/nullptr, /*dp_size=*/1);
+  BlockManagerPool pool(options,
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        /*transfer_coordinator=*/nullptr);
   std::vector<int32_t> tokens(kPromptTokens, 6);
-  auto& host = HierarchyPoolTestPeer::host_leaves(pool);
+  auto& host = CacheTierTestPeer::host_leaves(pool);
   seed_host_prefix(host.at(BlockType::SWA).leaf, tokens);
   seed_host_prefix(host.at(BlockType::C4).leaf, tokens);
   seed_host_prefix(host.at(BlockType::C128).leaf, tokens);
@@ -1371,7 +1461,7 @@ TEST_F(HierarchyBlockManagerPoolTest,
       pool.select_host_cache_restore(&sequence, /*max_copy_units=*/3);
   EXPECT_EQ(selected.restore_target_tokens, 49152u);
   EXPECT_EQ(selected.copy_units, 3u);
-  EXPECT_TRUE(HierarchyPoolTestPeer::pending_load_infos(pool).empty());
+  EXPECT_TRUE(CacheTierTestPeer::pending_load_infos(pool).empty());
 
   pool.trim_host_cache(&sequence, selected);
   EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 0u);
@@ -1387,16 +1477,18 @@ TEST_F(HierarchyBlockManagerPoolTest,
   pool.deallocate(&sequence);
 }
 
-TEST_F(HierarchyBlockManagerPoolTest,
-       SuccessfulAllocateBuildsTypedC128AlignedH2dPlan) {
+TEST_F(CacheTierManagerTest, SuccessfulAllocateBuildsTypedC128AlignedH2dPlan) {
   constexpr size_t kPromptTokens = 20001;
   constexpr size_t kSafeHitTokens = 16384;
-  HierarchyBlockManagerPool pool(make_typed_cache_options(),
-                                 /*transfer_coordinator=*/nullptr,
-                                 /*dp_size=*/1);
+  BlockManagerPool pool(make_typed_cache_options(),
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        /*transfer_coordinator=*/nullptr);
   std::vector<int32_t> tokens(kPromptTokens, 7);
 
-  auto& host_leaves = HierarchyPoolTestPeer::host_leaves(pool);
+  auto& host_leaves = CacheTierTestPeer::host_leaves(pool);
   seed_host_prefix(host_leaves.at(BlockType::SWA).leaf, tokens);
   seed_host_prefix(host_leaves.at(BlockType::C4).leaf, tokens);
   seed_host_prefix(host_leaves.at(BlockType::C128).leaf, tokens);
@@ -1414,7 +1506,7 @@ TEST_F(HierarchyBlockManagerPoolTest,
   EXPECT_EQ(sequence.host_kv_state().shared_blocks_num(BlockType::C128), 1u);
 
   const std::vector<BlockTransferInfo> infos =
-      HierarchyPoolTestPeer::pending_load_infos(pool);
+      CacheTierTestPeer::pending_load_infos(pool);
   size_t swa_count = 0;
   size_t c4_count = 0;
   size_t c128_count = 0;
@@ -1456,16 +1548,18 @@ TEST_F(HierarchyBlockManagerPoolTest,
   EXPECT_EQ(c128_count, 1u);
 }
 
-TEST_F(HierarchyBlockManagerPoolTest,
-       IncompleteTiersDoNotCombineIntoHostRestore) {
+TEST_F(CacheTierManagerTest, IncompleteTiersDoNotCombineIntoHostRestore) {
   constexpr size_t kPromptTokens = 20001;
-  HierarchyBlockManagerPool pool(make_typed_cache_options(),
-                                 /*transfer_coordinator=*/nullptr,
-                                 /*dp_size=*/1);
+  BlockManagerPool pool(make_typed_cache_options(),
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        /*transfer_coordinator=*/nullptr);
   std::vector<int32_t> tokens(kPromptTokens, 17);
 
-  CompositeBlockManager* device = HierarchyPoolTestPeer::device_composite(pool);
-  auto& host = HierarchyPoolTestPeer::host_leaves(pool);
+  CompositeBlockManager* device = CacheTierTestPeer::device_composite(pool);
+  auto& host = CacheTierTestPeer::host_leaves(pool);
   seed_host_prefix(device->leaf_entries().at(BlockType::C4).leaf, tokens);
   seed_host_prefix(device->leaf_entries().at(BlockType::C128).leaf, tokens);
   seed_host_prefix(host.at(BlockType::SWA).leaf, tokens);
@@ -1489,20 +1583,23 @@ TEST_F(HierarchyBlockManagerPoolTest,
   EXPECT_GE(sequence.host_kv_state().current_max_tokens_capacity(),
             kPromptTokens);
   const std::vector<BlockTransferInfo> infos =
-      HierarchyPoolTestPeer::pending_load_infos(pool);
+      CacheTierTestPeer::pending_load_infos(pool);
   EXPECT_TRUE(infos.empty());
   pool.deallocate(&sequence);
 }
 
-TEST_F(HierarchyBlockManagerPoolTest,
+TEST_F(CacheTierManagerTest,
        PartialDsv4PrefillDoesNotReprobeAnUnmatchedHostTier) {
   constexpr size_t kPromptTokens = 20001;
   constexpr size_t kSharedTokens = 16384;
-  HierarchyBlockManagerPool pool(make_typed_cache_options(),
-                                 /*transfer_coordinator=*/nullptr,
-                                 /*dp_size=*/1);
+  BlockManagerPool pool(make_typed_cache_options(),
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        /*transfer_coordinator=*/nullptr);
   std::vector<int32_t> tokens(kPromptTokens, 41);
-  CompositeBlockManager* device = HierarchyPoolTestPeer::device_composite(pool);
+  CompositeBlockManager* device = CacheTierTestPeer::device_composite(pool);
   Sequence sequence = make_test_sequence(/*index=*/0, tokens);
 
   // Model an HBM prefix retained after a failed allocation, while the released
@@ -1534,14 +1631,16 @@ TEST_F(HierarchyBlockManagerPoolTest,
   pool.deallocate(&sequence);
 }
 
-TEST_F(HierarchyBlockManagerPoolTest, FlatKvRestoreBudgetRemainsBlockLinear) {
+TEST_F(CacheTierManagerTest, FlatKvRestoreBudgetRemainsBlockLinear) {
   constexpr size_t kPromptTokens = 1025;
-  HierarchyBlockManagerPool pool(
-      make_flat_kv_options(),
-      std::make_shared<RecordingHostRestoreCoordinator>(),
-      /*dp_size=*/1);
+  BlockManagerPool pool(make_flat_kv_options(),
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        std::make_shared<RecordingHostRestoreCoordinator>());
   std::vector<int32_t> tokens(kPromptTokens, 23);
-  auto& host = HierarchyPoolTestPeer::host_leaves(pool);
+  auto& host = CacheTierTestPeer::host_leaves(pool);
   seed_host_prefix(host.at(BlockType::KV).leaf, tokens);
 
   Sequence sequence = make_test_sequence(/*index=*/0, tokens);
@@ -1553,28 +1652,30 @@ TEST_F(HierarchyBlockManagerPoolTest, FlatKvRestoreBudgetRemainsBlockLinear) {
       &pool, &sequence, /*num_tokens=*/kPromptTokens, /*max_copy_units=*/4));
   EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 512u);
   const std::vector<BlockTransferInfo> infos =
-      HierarchyPoolTestPeer::pending_load_infos(pool);
+      CacheTierTestPeer::pending_load_infos(pool);
   ASSERT_EQ(infos.size(), 4u);
   for (const BlockTransferInfo& info : infos) {
     EXPECT_EQ(info.transfer_type, TransferType::H2D);
     EXPECT_EQ(info.block_type, BlockType::KV);
   }
 
-  HierarchyPoolTestPeer::dispatch_pending_h2d(pool);
+  CacheTierTestPeer::dispatch_pending_h2d(pool);
   ASSERT_TRUE(pool.allocate(&sequence, /*num_tokens=*/kPromptTokens));
-  EXPECT_TRUE(HierarchyPoolTestPeer::pending_load_infos(pool).empty());
+  EXPECT_TRUE(CacheTierTestPeer::pending_load_infos(pool).empty());
 
   pool.deallocate(&sequence);
 }
 
-TEST_F(HierarchyBlockManagerPoolTest,
-       ZeroCopyRestoreTargetDoesNotReprobeHostCache) {
+TEST_F(CacheTierManagerTest, ZeroCopyRestoreTargetDoesNotReprobeHostCache) {
   constexpr size_t kPromptTokens = 1025;
-  HierarchyBlockManagerPool pool(make_flat_kv_options(),
-                                 /*transfer_coordinator=*/nullptr,
-                                 /*dp_size=*/1);
+  BlockManagerPool pool(make_flat_kv_options(),
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        /*transfer_coordinator=*/nullptr);
   std::vector<int32_t> tokens(kPromptTokens, 67);
-  auto& host = HierarchyPoolTestPeer::host_leaves(pool);
+  auto& host = CacheTierTestPeer::host_leaves(pool);
   seed_host_prefix(host.at(BlockType::KV).leaf, tokens);
 
   Sequence sequence = make_test_sequence(/*index=*/0, tokens);
@@ -1587,20 +1688,23 @@ TEST_F(HierarchyBlockManagerPoolTest,
   pool.trim_host_cache(&sequence, selected);
   ASSERT_TRUE(pool.allocate(&sequence, /*num_tokens=*/1));
   EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 0u);
-  EXPECT_TRUE(HierarchyPoolTestPeer::pending_load_infos(pool).empty());
+  EXPECT_TRUE(CacheTierTestPeer::pending_load_infos(pool).empty());
 
   pool.deallocate(&sequence);
 }
 
-TEST_F(HierarchyBlockManagerPoolTest,
-       FailedHostGrowthStillRestoresExistingPrefix) {
+TEST_F(CacheTierManagerTest, FailedHostGrowthStillRestoresExistingPrefix) {
   BlockManagerPool::Options options = make_flat_kv_options();
   options.host_num_blocks(3);
-  HierarchyBlockManagerPool pool(
-      options, std::make_shared<RecordingHostRestoreCoordinator>(), 1);
+  BlockManagerPool pool(options,
+                        1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        std::make_shared<RecordingHostRestoreCoordinator>());
   std::vector<int32_t> tokens(257, 23);
   BlockManager* host_leaf =
-      HierarchyPoolTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
+      CacheTierTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
   seed_host_prefix(host_leaf, tokens);
   Sequence sequence = make_test_sequence(0, tokens);
 
@@ -1608,39 +1712,47 @@ TEST_F(HierarchyBlockManagerPoolTest,
   EXPECT_EQ(sequence.kv_state().num_blocks(BlockType::KV), 3u);
   EXPECT_EQ(sequence.host_kv_state().num_blocks(BlockType::KV), 2u);
   EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 256u);
-  EXPECT_EQ(HierarchyPoolTestPeer::pending_load_infos(pool).size(), 2u);
-  EXPECT_EQ(HierarchyPoolTestPeer::pending_offload_pair_count(pool), 0u);
-  HierarchyPoolTestPeer::dispatch_pending_h2d(pool);
+  EXPECT_EQ(CacheTierTestPeer::pending_load_infos(pool).size(), 2u);
+  EXPECT_EQ(CacheTierTestPeer::pending_offload_pair_count(pool), 0u);
+  CacheTierTestPeer::dispatch_pending_h2d(pool);
   pool.deallocate(&sequence);
 }
 
-TEST_F(HierarchyBlockManagerPoolTest,
-       EmptyHostConfigurationKeepsDeviceAllocation) {
+TEST_F(CacheTierManagerTest, EmptyHostConfigurationKeepsDeviceAllocation) {
   BlockManagerPool::Options options = make_flat_kv_options();
   options.host_num_blocks(0).host_num_blocks_by_type({});
-  HierarchyBlockManagerPool pool(options, nullptr, 1);
-  EXPECT_EQ(HierarchyPoolTestPeer::host_block_managers(pool).front(), nullptr);
+  BlockManagerPool pool(options,
+                        1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        nullptr);
+  EXPECT_EQ(CacheTierTestPeer::host_block_managers(pool).front(), nullptr);
   Sequence sequence = make_test_sequence(0, std::vector<int32_t>(257, 23));
   ASSERT_TRUE(pool.allocate(&sequence, 257));
   EXPECT_EQ(sequence.kv_state().num_blocks(BlockType::KV), 3u);
   EXPECT_FALSE(sequence.host_kv_state().has_any_blocks());
-  EXPECT_TRUE(HierarchyPoolTestPeer::pending_load_infos(pool).empty());
+  EXPECT_TRUE(CacheTierTestPeer::pending_load_infos(pool).empty());
   pool.deallocate(&sequence);
 }
 
-TEST_F(HierarchyBlockManagerPoolTest, FailedHbmAllocationDoesNotQueueH2d) {
+TEST_F(CacheTierManagerTest, FailedHbmAllocationDoesNotQueueH2d) {
   constexpr size_t kPromptTokens = 1025;
   BlockManagerPool::Options options = make_flat_kv_options();
   options.num_blocks(8);
-  HierarchyBlockManagerPool pool(
-      options, /*transfer_coordinator=*/nullptr, /*dp_size=*/1);
+  BlockManagerPool pool(options,
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        /*transfer_coordinator=*/nullptr);
   std::vector<int32_t> tokens(kPromptTokens, 29);
-  auto& host = HierarchyPoolTestPeer::host_leaves(pool);
+  auto& host = CacheTierTestPeer::host_leaves(pool);
   seed_host_prefix(host.at(BlockType::KV).leaf, tokens);
 
   Sequence sequence = make_test_sequence(/*index=*/0, tokens);
   pool.allocate_shared(&sequence);
-  EXPECT_TRUE(HierarchyPoolTestPeer::pending_load_infos(pool).empty());
+  EXPECT_TRUE(CacheTierTestPeer::pending_load_infos(pool).empty());
   EXPECT_TRUE(sequence.host_kv_state().has_any_blocks());
   const std::vector<size_t> used_before = pool.num_used_blocks();
 
@@ -1650,18 +1762,20 @@ TEST_F(HierarchyBlockManagerPoolTest, FailedHbmAllocationDoesNotQueueH2d) {
   EXPECT_FALSE(sequence.host_kv_state().has_any_blocks());
   EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 0u);
   EXPECT_EQ(sequence.host_kv_state().kv_cache_tokens_num(), 0u);
-  EXPECT_TRUE(HierarchyPoolTestPeer::pending_load_infos(pool).empty());
+  EXPECT_TRUE(CacheTierTestPeer::pending_load_infos(pool).empty());
   EXPECT_EQ(pool.num_used_blocks(), used_before);
 }
 
-TEST_F(HierarchyBlockManagerPoolTest, ExistingBlocksSkipHostCacheRematch) {
+TEST_F(CacheTierManagerTest, ExistingBlocksSkipHostCacheRematch) {
   constexpr size_t kPromptTokens = 4097;
-  HierarchyBlockManagerPool pool(
-      make_flat_kv_options(),
-      std::make_shared<RecordingHostRestoreCoordinator>(),
-      /*dp_size=*/1);
+  BlockManagerPool pool(make_flat_kv_options(),
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        std::make_shared<RecordingHostRestoreCoordinator>());
   std::vector<int32_t> tokens(kPromptTokens, 31);
-  auto& host = HierarchyPoolTestPeer::host_leaves(pool);
+  auto& host = CacheTierTestPeer::host_leaves(pool);
   seed_host_prefix(host.at(BlockType::KV).leaf, tokens);
 
   Sequence sequence = make_test_sequence(/*index=*/0, tokens);
@@ -1670,7 +1784,7 @@ TEST_F(HierarchyBlockManagerPoolTest, ExistingBlocksSkipHostCacheRematch) {
       &pool, &sequence, /*num_tokens=*/1024, /*max_copy_units=*/4));
   EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 512u);
   sequence.kv_state().incr_kv_cache_tokens_num_up_to(/*new_target=*/1024);
-  HierarchyPoolTestPeer::dispatch_pending_h2d(pool);
+  CacheTierTestPeer::dispatch_pending_h2d(pool);
   pool.publish_prefix(&sequence);
 
   pool.allocate_shared(&sequence);
@@ -1683,19 +1797,22 @@ TEST_F(HierarchyBlockManagerPoolTest, ExistingBlocksSkipHostCacheRematch) {
   ASSERT_TRUE(pool.allocate(&sequence, /*num_tokens=*/2304));
   EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 1024u);
   EXPECT_GE(sequence.kv_state().current_max_tokens_capacity(), 2304u);
-  EXPECT_TRUE(HierarchyPoolTestPeer::pending_load_infos(pool).empty());
+  EXPECT_TRUE(CacheTierTestPeer::pending_load_infos(pool).empty());
 
   pool.deallocate(&sequence);
 }
 
-TEST_F(HierarchyBlockManagerPoolTest, ExistingHostBlocksSkipPrefixRematch) {
+TEST_F(CacheTierManagerTest, ExistingHostBlocksSkipPrefixRematch) {
   constexpr size_t kPromptTokens = 1025;
   constexpr size_t kInitialCachedTokens = 128;
-  HierarchyBlockManagerPool pool(make_flat_kv_options(),
-                                 /*transfer_coordinator=*/nullptr,
-                                 /*dp_size=*/1);
+  BlockManagerPool pool(make_flat_kv_options(),
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        /*transfer_coordinator=*/nullptr);
   std::vector<int32_t> tokens(kPromptTokens, 43);
-  auto& host = HierarchyPoolTestPeer::host_leaves(pool);
+  auto& host = CacheTierTestPeer::host_leaves(pool);
   seed_host_prefix(host.at(BlockType::KV).leaf,
                    std::vector<int32_t>(tokens.begin(),
                                         tokens.begin() + kInitialCachedTokens));
@@ -1714,18 +1831,21 @@ TEST_F(HierarchyBlockManagerPoolTest, ExistingHostBlocksSkipPrefixRematch) {
   pool.deallocate(&sequence);
 }
 
-TEST_F(HierarchyBlockManagerPoolTest, ExistingBlocksSkipHbmPrefixRematch) {
+TEST_F(CacheTierManagerTest, ExistingBlocksSkipHbmPrefixRematch) {
   constexpr size_t kPromptTokens = 2305;
-  HierarchyBlockManagerPool pool(make_flat_kv_options(),
-                                 /*transfer_coordinator=*/nullptr,
-                                 /*dp_size=*/1);
+  BlockManagerPool pool(make_flat_kv_options(),
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        /*transfer_coordinator=*/nullptr);
   std::vector<int32_t> tokens(kPromptTokens, 47);
   Sequence sequence = make_test_sequence(/*index=*/0, tokens);
 
   ASSERT_TRUE(pool.allocate(&sequence, /*num_tokens=*/1024));
   sequence.kv_state().incr_kv_cache_tokens_num_up_to(/*new_target=*/768);
 
-  CompositeBlockManager* device = HierarchyPoolTestPeer::device_composite(pool);
+  CompositeBlockManager* device = CacheTierTestPeer::device_composite(pool);
   seed_host_prefix(device->leaf_entries().at(BlockType::KV).leaf,
                    std::vector<int32_t>(tokens.begin(), tokens.begin() + 1280));
 
@@ -1738,18 +1858,21 @@ TEST_F(HierarchyBlockManagerPoolTest, ExistingBlocksSkipHbmPrefixRematch) {
   pool.deallocate(&sequence);
 }
 
-TEST_F(HierarchyBlockManagerPoolTest, HbmAllocationFailureDoesNotQueueH2d) {
+TEST_F(CacheTierManagerTest, HbmAllocationFailureDoesNotQueueH2d) {
   constexpr size_t kPromptTokens = 20001;
-  HierarchyBlockManagerPool pool(make_typed_cache_options(),
-                                 /*transfer_coordinator=*/nullptr,
-                                 /*dp_size=*/1);
+  BlockManagerPool pool(make_typed_cache_options(),
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        /*transfer_coordinator=*/nullptr);
   std::vector<int32_t> tokens(kPromptTokens, 11);
-  auto& host_leaves = HierarchyPoolTestPeer::host_leaves(pool);
+  auto& host_leaves = CacheTierTestPeer::host_leaves(pool);
   seed_host_prefix(host_leaves.at(BlockType::SWA).leaf, tokens);
   seed_host_prefix(host_leaves.at(BlockType::C4).leaf, tokens);
   seed_host_prefix(host_leaves.at(BlockType::C128).leaf, tokens);
 
-  CompositeBlockManager* device = HierarchyPoolTestPeer::device_composite(pool);
+  CompositeBlockManager* device = CacheTierTestPeer::device_composite(pool);
   std::vector<Block> exhausted_c128 =
       device->leaf_of(/*type=*/BlockType::C128)->allocate(/*num_blocks=*/31);
   ASSERT_EQ(exhausted_c128.size(), 31u);
@@ -1762,19 +1885,22 @@ TEST_F(HierarchyBlockManagerPoolTest, HbmAllocationFailureDoesNotQueueH2d) {
       /*max_copy_units=*/std::numeric_limits<size_t>::max()));
   EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 0u);
   EXPECT_FALSE(sequence.kv_state().has_any_blocks());
-  EXPECT_TRUE(HierarchyPoolTestPeer::pending_load_infos(pool).empty());
+  EXPECT_TRUE(CacheTierTestPeer::pending_load_infos(pool).empty());
 
   Block::release(std::move(exhausted_c128));
 }
 
-TEST_F(HierarchyBlockManagerPoolTest,
-       HostAllocationFailureDoesNotRejectHbmAllocation) {
+TEST_F(CacheTierManagerTest, HostAllocationFailureDoesNotRejectHbmAllocation) {
   BlockManagerPool::Options options = make_flat_kv_options();
   // BlockManagerImpl reserves block id 0, leaving only one usable Host block.
   // HBM has enough capacity for both blocks requested below.
   options.host_num_blocks(2);
-  HierarchyBlockManagerPool pool(
-      options, /*transfer_coordinator=*/nullptr, /*dp_size=*/1);
+  BlockManagerPool pool(options,
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        /*transfer_coordinator=*/nullptr);
 
   std::vector<int32_t> tokens(257, 71);
   Sequence sequence = make_test_sequence(/*index=*/0, tokens);
@@ -1783,51 +1909,58 @@ TEST_F(HierarchyBlockManagerPoolTest,
   EXPECT_EQ(sequence.kv_state().num_blocks(BlockType::KV), 2u);
   EXPECT_GE(sequence.kv_state().current_max_tokens_capacity(), 256u);
   EXPECT_FALSE(sequence.host_kv_state().has_any_blocks());
-  EXPECT_TRUE(HierarchyPoolTestPeer::pending_load_infos(pool).empty());
-  EXPECT_EQ(HierarchyPoolTestPeer::pending_offload_pair_count(pool), 0u);
+  EXPECT_TRUE(CacheTierTestPeer::pending_load_infos(pool).empty());
+  EXPECT_EQ(CacheTierTestPeer::pending_offload_pair_count(pool), 0u);
 
   sequence.kv_state().set_kv_cache_tokens_num(128);
   ASSERT_TRUE(pool.allocate(&sequence, /*num_tokens=*/256));
-  EXPECT_EQ(HierarchyPoolTestPeer::pending_offload_pair_count(pool), 0u);
+  EXPECT_EQ(CacheTierTestPeer::pending_offload_pair_count(pool), 0u);
 
   pool.deallocate(&sequence);
 }
 
-TEST_F(HierarchyBlockManagerPoolTest,
+TEST_F(CacheTierManagerTest,
        FlatKvChunkGrowthOffloadsCompletedBlocksIncrementally) {
-  HierarchyBlockManagerPool pool(make_flat_kv_options(),
-                                 /*transfer_coordinator=*/nullptr,
-                                 /*dp_size=*/1);
+  BlockManagerPool pool(make_flat_kv_options(),
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        /*transfer_coordinator=*/nullptr);
   std::vector<int32_t> tokens(385, 73);
   Sequence sequence = make_test_sequence(/*index=*/0, tokens);
 
   ASSERT_TRUE(pool.allocate(&sequence, /*num_tokens=*/128));
-  EXPECT_EQ(HierarchyPoolTestPeer::pending_offload_pair_count(pool), 0u);
+  EXPECT_EQ(CacheTierTestPeer::pending_offload_pair_count(pool), 0u);
 
   sequence.kv_state().set_kv_cache_tokens_num(128);
   ASSERT_TRUE(pool.allocate(&sequence, /*num_tokens=*/256));
-  EXPECT_EQ(HierarchyPoolTestPeer::pending_offload_pair_count(pool), 1u);
+  EXPECT_EQ(CacheTierTestPeer::pending_offload_pair_count(pool), 1u);
   EXPECT_TRUE(sequence.kv_state().blocks(BlockType::KV)[0].is_valid());
   EXPECT_FALSE(sequence.host_kv_state().blocks(BlockType::KV)[0].is_valid());
 
   sequence.kv_state().set_kv_cache_tokens_num(256);
   ASSERT_TRUE(pool.allocate(&sequence, /*num_tokens=*/384));
-  EXPECT_EQ(HierarchyPoolTestPeer::pending_offload_pair_count(pool), 2u);
+  EXPECT_EQ(CacheTierTestPeer::pending_offload_pair_count(pool), 2u);
   EXPECT_FALSE(sequence.host_kv_state().blocks(BlockType::KV)[1].is_valid());
 
   pool.deallocate(&sequence);
-  EXPECT_EQ(HierarchyPoolTestPeer::pending_offload_pair_count(pool), 2u);
+  EXPECT_EQ(CacheTierTestPeer::pending_offload_pair_count(pool), 2u);
 }
 
-TEST_F(HierarchyBlockManagerPoolTest,
-       D2hUsesHbmProgressInsteadOfRestoreTarget) {
+TEST_F(CacheTierManagerTest, D2hUsesHbmProgressInsteadOfRestoreTarget) {
   constexpr size_t kBlockSize = 16;
   constexpr size_t kRestoreTokens = 64;
   for (const size_t completed_tokens : {0u, 15u, 16u, 17u, 48u, 63u, 64u}) {
     SCOPED_TRACE(completed_tokens);
     auto options = make_flat_kv_options();
     options.block_size(kBlockSize).num_lookahead_tokens(/*value=*/1);
-    HierarchyBlockManagerPool pool(options, nullptr, 1);
+    BlockManagerPool pool(options,
+                          1,
+                          /*page_allocator=*/nullptr,
+                          std::nullopt,
+                          std::nullopt,
+                          nullptr);
     const std::vector<int32_t> tokens(kRestoreTokens + 1, 83);
     auto request = make_test_request(tokens);
     Sequence* sequence = request->sequences().front().get();
@@ -1835,58 +1968,65 @@ TEST_F(HierarchyBlockManagerPoolTest,
     sequence->kv_state().set_kv_cache_tokens_num(completed_tokens);
     sequence->set_host_cache_match(kRestoreTokens, kRestoreTokens / kBlockSize);
     ASSERT_EQ(sequence->kv_cache_tokens_num(), kRestoreTokens);
-    ASSERT_EQ(HierarchyPoolTestPeer::pending_offload_pair_count(pool), 0u);
+    ASSERT_EQ(CacheTierTestPeer::pending_offload_pair_count(pool), 0u);
 
     pool.deallocate(sequence);
 
-    EXPECT_EQ(HierarchyPoolTestPeer::pending_offload_pair_count(pool),
+    EXPECT_EQ(CacheTierTestPeer::pending_offload_pair_count(pool),
               completed_tokens / kBlockSize);
     EXPECT_FALSE(sequence->has_any_blocks());
   }
 }
 
-TEST_F(HierarchyBlockManagerPoolTest, D2hUsesSequenceDpRank) {
+TEST_F(CacheTierManagerTest, D2hUsesSequenceDpRank) {
   auto options = make_flat_kv_options();
   options.block_size(/*value=*/16).num_lookahead_tokens(/*value=*/1);
-  HierarchyBlockManagerPool pool(options, nullptr, 2);
+  BlockManagerPool pool(options,
+                        2,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        nullptr);
   const std::vector<int32_t> tokens(49, 89);
   auto request = make_test_request(tokens);
   Sequence* sequence = request->sequences().front().get();
   sequence->set_dp_rank(1);
   ASSERT_TRUE(pool.allocate(sequence, 32));
-  EXPECT_EQ(HierarchyPoolTestPeer::pending_offload_pair_count(pool), 0u);
+  EXPECT_EQ(CacheTierTestPeer::pending_offload_pair_count(pool), 0u);
 
   sequence->kv_state().set_kv_cache_tokens_num(17);
   ASSERT_TRUE(pool.allocate(sequence, tokens.size()));
-  EXPECT_EQ(HierarchyPoolTestPeer::pending_offload_pair_count(pool, 0), 0u);
-  EXPECT_EQ(HierarchyPoolTestPeer::pending_offload_pair_count(pool, 1), 1u);
+  EXPECT_EQ(CacheTierTestPeer::pending_offload_pair_count(pool, 0), 0u);
+  EXPECT_EQ(CacheTierTestPeer::pending_offload_pair_count(pool, 1), 1u);
   EXPECT_FALSE(sequence->host_kv_state().blocks(BlockType::KV)[0].is_valid());
   EXPECT_TRUE(sequence->host_kv_state().blocks(BlockType::KV)[1].is_valid());
-  EXPECT_TRUE(HierarchyPoolTestPeer::pending_load_infos(pool).empty());
+  EXPECT_TRUE(CacheTierTestPeer::pending_load_infos(pool).empty());
 
   sequence->kv_state().set_kv_cache_tokens_num(32);
   pool.deallocate(sequence);
-  EXPECT_EQ(HierarchyPoolTestPeer::pending_offload_pair_count(pool, 0), 0u);
-  EXPECT_EQ(HierarchyPoolTestPeer::pending_offload_pair_count(pool, 1), 2u);
+  EXPECT_EQ(CacheTierTestPeer::pending_offload_pair_count(pool, 0), 0u);
+  EXPECT_EQ(CacheTierTestPeer::pending_offload_pair_count(pool, 1), 2u);
   EXPECT_FALSE(sequence->has_any_blocks());
 }
 
-TEST_F(HierarchyBlockManagerPoolTest,
-       Dsv4ChunkGrowthOffloadsAllCompletedCacheGroups) {
+TEST_F(CacheTierManagerTest, Dsv4ChunkGrowthOffloadsAllCompletedCacheGroups) {
   constexpr size_t kFirstChunkTokens = 16384;
   constexpr size_t kPromptTokens = 20001;
-  HierarchyBlockManagerPool pool(make_typed_cache_options(),
-                                 /*transfer_coordinator=*/nullptr,
-                                 /*dp_size=*/1);
+  BlockManagerPool pool(make_typed_cache_options(),
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        /*transfer_coordinator=*/nullptr);
   std::vector<int32_t> tokens(kPromptTokens, 79);
   Sequence sequence = make_test_sequence(/*index=*/0, tokens);
 
   ASSERT_TRUE(pool.allocate(&sequence, kFirstChunkTokens));
-  EXPECT_EQ(HierarchyPoolTestPeer::pending_offload_pair_count(pool), 0u);
+  EXPECT_EQ(CacheTierTestPeer::pending_offload_pair_count(pool), 0u);
 
   sequence.kv_state().set_kv_cache_tokens_num(kFirstChunkTokens);
   ASSERT_TRUE(pool.allocate(&sequence, kPromptTokens));
-  EXPECT_EQ(HierarchyPoolTestPeer::pending_offload_pair_count(pool), 34u);
+  EXPECT_EQ(CacheTierTestPeer::pending_offload_pair_count(pool), 34u);
 
   const size_t swa_checkpoint = kFirstChunkTokens / 128 - 1;
   EXPECT_FALSE(sequence.host_kv_state()
@@ -1898,7 +2038,7 @@ TEST_F(HierarchyBlockManagerPoolTest,
   EXPECT_TRUE(sequence.host_kv_state().blocks(BlockType::C128)[1].is_valid());
 }
 
-TEST_F(HierarchyBlockManagerPoolTest,
+TEST_F(CacheTierManagerTest,
        Dsv4OneMillionTokensReuseHostBlocksWithSmallChunks) {
   constexpr size_t kChunkTokens = 4096;
   constexpr size_t kUnitTokens = 16384;
@@ -1912,8 +2052,12 @@ TEST_F(HierarchyBlockManagerPoolTest,
       .max_seqs_per_batch(1)
       .host_num_blocks_by_type(
           {{BlockType::SWA, 144}, {BlockType::C4, 64}, {BlockType::C128, 4}});
-  HierarchyBlockManagerPool pool(
-      options, /*transfer_coordinator=*/nullptr, /*dp_size=*/1);
+  BlockManagerPool pool(options,
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        /*transfer_coordinator=*/nullptr);
   std::vector<int32_t> tokens(kFinalTokens + 1, 83);
   Sequence sequence = make_test_sequence(/*index=*/0, tokens);
   size_t offloaded_units = 0;
@@ -1923,11 +2067,11 @@ TEST_F(HierarchyBlockManagerPoolTest,
     ASSERT_TRUE(pool.allocate(&sequence, target_tokens)) << target_tokens;
     const size_t completed_tokens = sequence.kv_state().kv_cache_tokens_num();
     if (completed_tokens > 0 && completed_tokens % kUnitTokens == 0) {
-      EXPECT_EQ(HierarchyPoolTestPeer::pending_offload_pair_count(pool), 34u);
-      HierarchyPoolTestPeer::release_pending_offload_pairs(pool);
+      EXPECT_EQ(CacheTierTestPeer::pending_offload_pair_count(pool), 34u);
+      CacheTierTestPeer::release_pending_offload_pairs(pool);
       ++offloaded_units;
     } else {
-      EXPECT_EQ(HierarchyPoolTestPeer::pending_offload_pair_count(pool), 0u);
+      EXPECT_EQ(CacheTierTestPeer::pending_offload_pair_count(pool), 0u);
     }
     sequence.kv_state().set_kv_cache_tokens_num(target_tokens);
   }
@@ -1942,15 +2086,16 @@ TEST_F(HierarchyBlockManagerPoolTest,
   pool.deallocate(&sequence);
 }
 
-TEST_F(HierarchyBlockManagerPoolTest,
-       H2dRestoreIsPublishedOnlyAfterCopyCompletion) {
+TEST_F(CacheTierManagerTest, H2dRestoreIsPublishedOnlyAfterCopyCompletion) {
   constexpr size_t kPromptTokens = 20001;
-  HierarchyBlockManagerPool pool(
-      make_typed_cache_options(),
-      std::make_shared<RecordingHostRestoreCoordinator>(),
-      /*dp_size=*/1);
+  BlockManagerPool pool(make_typed_cache_options(),
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        std::make_shared<RecordingHostRestoreCoordinator>());
   std::vector<int32_t> tokens(kPromptTokens, 13);
-  auto& host_leaves = HierarchyPoolTestPeer::host_leaves(pool);
+  auto& host_leaves = CacheTierTestPeer::host_leaves(pool);
   seed_host_prefix(host_leaves.at(BlockType::SWA).leaf, tokens);
   seed_host_prefix(host_leaves.at(BlockType::C4).leaf, tokens);
   seed_host_prefix(host_leaves.at(BlockType::C128).leaf, tokens);
@@ -1961,8 +2106,8 @@ TEST_F(HierarchyBlockManagerPoolTest,
       &restored,
       /*num_tokens=*/kPromptTokens,
       /*max_copy_units=*/std::numeric_limits<size_t>::max()));
-  ASSERT_FALSE(HierarchyPoolTestPeer::pending_load_infos(pool).empty());
-  HierarchyPoolTestPeer::dispatch_pending_h2d(pool);
+  ASSERT_FALSE(CacheTierTestPeer::pending_load_infos(pool).empty());
+  CacheTierTestPeer::dispatch_pending_h2d(pool);
 
   Sequence replay = make_test_sequence(/*index=*/1, tokens);
   ASSERT_TRUE(allocate_with_host_cache_budget(
@@ -1971,10 +2116,10 @@ TEST_F(HierarchyBlockManagerPoolTest,
       /*num_tokens=*/kPromptTokens,
       /*max_copy_units=*/std::numeric_limits<size_t>::max()));
   EXPECT_EQ(replay.kv_state().kv_cache_tokens_num(), 16384u);
-  EXPECT_TRUE(HierarchyPoolTestPeer::pending_load_infos(pool).empty());
+  EXPECT_TRUE(CacheTierTestPeer::pending_load_infos(pool).empty());
 }
 
-TEST_F(HierarchyBlockManagerPoolTest,
+TEST_F(CacheTierManagerTest,
        Dsv4HostRestoreAllocatesOnlySwaTailWindowAndCurrentChunk) {
   constexpr size_t kRestoreTokens = 65536;
   constexpr size_t kChunkTokens = 16384;
@@ -1989,10 +2134,14 @@ TEST_F(HierarchyBlockManagerPoolTest,
       .host_num_blocks_by_type({{BlockType::SWA, 1024},
                                 {BlockType::C4, 256},
                                 {BlockType::C128, 16}});
-  HierarchyBlockManagerPool pool(
-      options, /*transfer_coordinator=*/nullptr, /*dp_size=*/1);
+  BlockManagerPool pool(options,
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        /*transfer_coordinator=*/nullptr);
   std::vector<int32_t> tokens(kPromptTokens, 47);
-  auto& host_leaves = HierarchyPoolTestPeer::host_leaves(pool);
+  auto& host_leaves = CacheTierTestPeer::host_leaves(pool);
   seed_host_prefix(host_leaves.at(BlockType::SWA).leaf, tokens);
   seed_host_prefix(host_leaves.at(BlockType::C4).leaf, tokens);
   seed_host_prefix(host_leaves.at(BlockType::C128).leaf, tokens);
@@ -2006,7 +2155,7 @@ TEST_F(HierarchyBlockManagerPoolTest,
 
   ASSERT_TRUE(pool.allocate(&sequence, kTargetTokens));
 
-  const auto* device = HierarchyPoolTestPeer::device_composite(pool);
+  const auto* device = CacheTierTestPeer::device_composite(pool);
   const BlockManager* swa_leaf = device->leaf_entries().at(BlockType::SWA).leaf;
   const size_t blocks_per_window = swa_leaf->options().swa_blocks_per_seq();
   const size_t chunk_blocks = kChunkTokens / swa_leaf->block_size();
@@ -2022,7 +2171,7 @@ TEST_F(HierarchyBlockManagerPoolTest,
   size_t c4_h2d_blocks = 0;
   size_t c128_h2d_blocks = 0;
   for (const BlockTransferInfo& info :
-       HierarchyPoolTestPeer::pending_load_infos(pool)) {
+       CacheTierTestPeer::pending_load_infos(pool)) {
     switch (info.block_type) {
       case BlockType::SWA:
         ++swa_h2d_blocks;
@@ -2044,31 +2193,32 @@ TEST_F(HierarchyBlockManagerPoolTest,
   pool.deallocate(&sequence);
 }
 
-TEST_F(HierarchyBlockManagerPoolTest,
+TEST_F(CacheTierManagerTest,
        H2dRestoreDescriptionsRemainOwnedByPoolUntilDispatch) {
   constexpr size_t kPromptTokens = 1025;
-  HierarchyBlockManagerPool pool(
-      make_flat_kv_options(),
-      std::make_shared<RecordingHostRestoreCoordinator>(),
-      /*dp_size=*/1);
+  BlockManagerPool pool(make_flat_kv_options(),
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        std::make_shared<RecordingHostRestoreCoordinator>());
   std::vector<int32_t> tokens(kPromptTokens, 37);
-  auto& host = HierarchyPoolTestPeer::host_leaves(pool);
+  auto& host = CacheTierTestPeer::host_leaves(pool);
   seed_host_prefix(host.at(BlockType::KV).leaf, tokens);
 
   Sequence sequence = make_test_sequence(/*index=*/0, tokens);
   pool.allocate_shared(&sequence);
   ASSERT_TRUE(allocate_with_host_cache_budget(
       &pool, &sequence, /*num_tokens=*/kPromptTokens, /*max_copy_units=*/4));
-  ASSERT_EQ(HierarchyPoolTestPeer::pending_load_infos(pool).size(), 4u);
+  ASSERT_EQ(CacheTierTestPeer::pending_load_infos(pool).size(), 4u);
   EXPECT_EQ(sequence.kv_state().num_cached_blocks(BlockType::KV), 0u);
 
-  HierarchyPoolTestPeer::dispatch_pending_h2d(pool);
-  EXPECT_TRUE(HierarchyPoolTestPeer::pending_load_infos(pool).empty());
+  CacheTierTestPeer::dispatch_pending_h2d(pool);
+  EXPECT_TRUE(CacheTierTestPeer::pending_load_infos(pool).empty());
   EXPECT_EQ(sequence.kv_state().num_cached_blocks(BlockType::KV), 4u);
 }
 
-TEST_F(HierarchyBlockManagerPoolTest,
-       H2dPreservesPublishedPrefixUntilCopyCompletion) {
+TEST_F(CacheTierManagerTest, H2dPreservesPublishedPrefixUntilCopyCompletion) {
   constexpr size_t kBlockSize = 16;
   constexpr size_t kHostCachedTokens = 48;
   constexpr size_t kPromptTokens = 65;
@@ -2076,10 +2226,14 @@ TEST_F(HierarchyBlockManagerPoolTest,
     SCOPED_TRACE(initial_hbm_tokens);
     auto options = make_flat_kv_options();
     options.block_size(kBlockSize).num_lookahead_tokens(/*value=*/1);
-    HierarchyBlockManagerPool pool(
-        options, std::make_shared<RecordingHostRestoreCoordinator>(), 1);
+    BlockManagerPool pool(options,
+                          1,
+                          /*page_allocator=*/nullptr,
+                          std::nullopt,
+                          std::nullopt,
+                          std::make_shared<RecordingHostRestoreCoordinator>());
     const std::vector<int32_t> tokens(kPromptTokens, 41);
-    const auto& host_leaves = HierarchyPoolTestPeer::host_leaves(pool);
+    const auto& host_leaves = CacheTierTestPeer::host_leaves(pool);
     seed_host_prefix(
         host_leaves.at(BlockType::KV).leaf,
         std::vector<int32_t>(tokens.begin(),
@@ -2088,8 +2242,7 @@ TEST_F(HierarchyBlockManagerPoolTest,
     auto request = make_test_request(tokens);
     Sequence* sequence = request->sequences().front().get();
     sequence->set_dp_rank(0);
-    CompositeBlockManager* device =
-        HierarchyPoolTestPeer::device_composite(pool);
+    CompositeBlockManager* device = CacheTierTestPeer::device_composite(pool);
     ASSERT_TRUE(device->allocate_sequence(sequence, initial_hbm_tokens));
     KVCacheState& hbm_state = sequence->kv_state();
     hbm_state.set_kv_cache_tokens_num(initial_hbm_tokens);
@@ -2098,7 +2251,7 @@ TEST_F(HierarchyBlockManagerPoolTest,
 
     KVCacheState& host_state = sequence->host_kv_state();
     CompositeBlockManager* host_manager =
-        HierarchyPoolTestPeer::host_block_managers(pool).front().get();
+        CacheTierTestPeer::host_block_managers(pool).front().get();
     host_manager->allocate_shared_for_sequence(sequence);
     ASSERT_EQ(host_state.kv_cache_tokens_num(), kHostCachedTokens);
     ASSERT_TRUE(pool.allocate(sequence, kPromptTokens));
@@ -2106,7 +2259,7 @@ TEST_F(HierarchyBlockManagerPoolTest,
     const size_t host_blocks = kHostCachedTokens / kBlockSize;
     const size_t begin_block =
         std::min(initial_hbm_tokens / kBlockSize, host_blocks);
-    const auto transfers = HierarchyPoolTestPeer::pending_load_infos(pool);
+    const auto transfers = CacheTierTestPeer::pending_load_infos(pool);
     ASSERT_EQ(transfers.size(), host_blocks - begin_block);
     for (size_t block_index = begin_block; block_index < host_blocks;
          ++block_index) {
@@ -2125,10 +2278,10 @@ TEST_F(HierarchyBlockManagerPoolTest,
               (kPromptTokens + kBlockSize - 1) / kBlockSize);
     EXPECT_EQ(host_state.kv_cache_tokens_num(), kHostCachedTokens);
     ASSERT_TRUE(pool.allocate(sequence, kPromptTokens));
-    EXPECT_EQ(HierarchyPoolTestPeer::pending_load_infos(pool).size(),
+    EXPECT_EQ(CacheTierTestPeer::pending_load_infos(pool).size(),
               transfers.size());
     if (!transfers.empty()) {
-      HierarchyPoolTestPeer::dispatch_pending_h2d(pool);
+      CacheTierTestPeer::dispatch_pending_h2d(pool);
     }
     EXPECT_EQ(hbm_state.num_cached_blocks(BlockType::KV),
               restore_tokens / kBlockSize);
@@ -2136,22 +2289,27 @@ TEST_F(HierarchyBlockManagerPoolTest,
   }
 }
 
-TEST_F(HierarchyBlockManagerPoolTest, H2dUsesSequenceDpRank) {
+TEST_F(CacheTierManagerTest, H2dUsesSequenceDpRank) {
   constexpr size_t kPromptTokens = 65;
   constexpr size_t kPrefixBlocks = 4;
   auto options = make_flat_kv_options();
   options.block_size(/*value=*/16).num_lookahead_tokens(/*value=*/1);
-  HierarchyBlockManagerPool pool(options, nullptr, 2);
+  BlockManagerPool pool(options,
+                        2,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        nullptr);
   const std::vector<int32_t> tokens(kPromptTokens, 43);
-  const auto& host_leaves = HierarchyPoolTestPeer::host_leaves(pool, 1);
+  const auto& host_leaves = CacheTierTestPeer::host_leaves(pool, 1);
   seed_host_prefix(host_leaves.at(BlockType::KV).leaf, tokens);
 
   auto request = make_test_request(tokens);
   Sequence* sequence = request->sequences().front().get();
   sequence->set_dp_rank(1);
   ASSERT_TRUE(pool.allocate(sequence, kPromptTokens));
-  EXPECT_TRUE(HierarchyPoolTestPeer::pending_load_infos(pool, 0).empty());
-  const auto& transfers = HierarchyPoolTestPeer::pending_load_infos(pool, 1);
+  EXPECT_TRUE(CacheTierTestPeer::pending_load_infos(pool, 0).empty());
+  const auto& transfers = CacheTierTestPeer::pending_load_infos(pool, 1);
   ASSERT_EQ(transfers.size(), kPrefixBlocks);
   for (size_t block_index = 0; block_index < kPrefixBlocks; ++block_index) {
     const BlockTransferInfo& transfer = transfers[block_index].transfer_info;
@@ -2166,19 +2324,22 @@ TEST_F(HierarchyBlockManagerPoolTest, H2dUsesSequenceDpRank) {
   pool.deallocate(sequence);
 }
 
-TEST_F(HierarchyBlockManagerPoolTest,
+TEST_F(CacheTierManagerTest,
        SharedHostPrefixRestoresAndGrowsEveryInBatchSequence) {
   constexpr size_t kPromptTokens = 20017;
   constexpr size_t kStepTargetTokens = 17447;
   constexpr size_t kCopyUnits = 257;
-  HierarchyBlockManagerPool pool(make_typed_cache_options(),
-                                 /*transfer_coordinator=*/nullptr,
-                                 /*dp_size=*/1);
+  BlockManagerPool pool(make_typed_cache_options(),
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        /*transfer_coordinator=*/nullptr);
 
   std::vector<int32_t> first_tokens(kPromptTokens, 41);
   std::vector<int32_t> second_tokens = first_tokens;
   second_tokens.back() = 43;
-  auto& host_leaves = HierarchyPoolTestPeer::host_leaves(pool);
+  auto& host_leaves = CacheTierTestPeer::host_leaves(pool);
   seed_host_prefix(host_leaves.at(BlockType::SWA).leaf, first_tokens);
   seed_host_prefix(host_leaves.at(BlockType::C4).leaf, first_tokens);
   seed_host_prefix(host_leaves.at(BlockType::C128).leaf, first_tokens);
@@ -2201,15 +2362,17 @@ TEST_F(HierarchyBlockManagerPoolTest,
   pool.deallocate(&second);
 }
 
-TEST_F(HierarchyBlockManagerPoolTest,
-       IncompleteDevicePrefixRequiresFullHostCopyUnit) {
+TEST_F(CacheTierManagerTest, IncompleteDevicePrefixRequiresFullHostCopyUnit) {
   constexpr size_t kPromptTokens = 32769;
-  HierarchyBlockManagerPool pool(make_typed_cache_options(),
-                                 /*transfer_coordinator=*/nullptr,
-                                 /*dp_size=*/1);
+  BlockManagerPool pool(make_typed_cache_options(),
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        /*transfer_coordinator=*/nullptr);
   std::vector<int32_t> tokens(kPromptTokens, 53);
-  CompositeBlockManager* device = HierarchyPoolTestPeer::device_composite(pool);
-  auto& host = HierarchyPoolTestPeer::host_leaves(pool);
+  CompositeBlockManager* device = CacheTierTestPeer::device_composite(pool);
+  auto& host = CacheTierTestPeer::host_leaves(pool);
 
   seed_host_prefix(
       device->leaf_entries().at(BlockType::SWA).leaf,
@@ -2239,18 +2402,21 @@ TEST_F(HierarchyBlockManagerPoolTest,
   EXPECT_EQ(sequence.host_kv_state().num_blocks(BlockType::C128), 1u);
   EXPECT_EQ(sequence.kv_cache_tokens_num(), 16384u);
   EXPECT_EQ(sequence.host_cache_copy_units(), 1u);
-  EXPECT_TRUE(HierarchyPoolTestPeer::pending_load_infos(pool).empty());
+  EXPECT_TRUE(CacheTierTestPeer::pending_load_infos(pool).empty());
 }
 
-TEST_F(HierarchyBlockManagerPoolTest,
+TEST_F(CacheTierManagerTest,
        CompleteHostPrefixDoesNotDiscountIncompleteDeviceUnits) {
   constexpr size_t kPromptTokens = 33793;
-  HierarchyBlockManagerPool pool(make_typed_cache_options(),
-                                 /*transfer_coordinator=*/nullptr,
-                                 /*dp_size=*/1);
+  BlockManagerPool pool(make_typed_cache_options(),
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        /*transfer_coordinator=*/nullptr);
   std::vector<int32_t> tokens(kPromptTokens, 59);
-  CompositeBlockManager* device = HierarchyPoolTestPeer::device_composite(pool);
-  auto& host = HierarchyPoolTestPeer::host_leaves(pool);
+  CompositeBlockManager* device = CacheTierTestPeer::device_composite(pool);
+  auto& host = CacheTierTestPeer::host_leaves(pool);
 
   seed_host_prefix(
       device->leaf_entries().at(BlockType::SWA).leaf,
@@ -2290,21 +2456,24 @@ TEST_F(HierarchyBlockManagerPoolTest,
       pool.select_host_cache_restore(&sequence, /*max_copy_units=*/0);
   EXPECT_EQ(zero_budget.restore_target_tokens, 0u);
   EXPECT_EQ(zero_budget.copy_units, 0u);
-  EXPECT_TRUE(HierarchyPoolTestPeer::pending_load_infos(pool).empty());
+  EXPECT_TRUE(CacheTierTestPeer::pending_load_infos(pool).empty());
 }
 
-TEST_F(HierarchyBlockManagerPoolTest,
+TEST_F(CacheTierManagerTest,
        CopyBudgetDoesNotUseDeviceToFillMissingHostWindow) {
   constexpr size_t kRestoreTokens = 65536;
   constexpr size_t kInitialBudgetBoundary = 49152;
   constexpr size_t kExpectedBoundary = 32768;
-  HierarchyBlockManagerPool pool(make_typed_cache_options(),
-                                 /*transfer_coordinator=*/nullptr,
-                                 /*dp_size=*/1);
+  BlockManagerPool pool(make_typed_cache_options(),
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        /*transfer_coordinator=*/nullptr);
   std::vector<int32_t> tokens(kRestoreTokens + 1, 61);
   Sequence sequence = make_test_sequence(/*index=*/0, tokens);
 
-  auto& host = HierarchyPoolTestPeer::host_leaves(pool);
+  auto& host = CacheTierTestPeer::host_leaves(pool);
   BlockManager* swa_leaf = host.at(BlockType::SWA).leaf;
   const size_t block_size = swa_leaf->block_size();
   const size_t tail_blocks = swa_leaf->options().swa_blocks_per_seq();
@@ -2330,7 +2499,7 @@ TEST_F(HierarchyBlockManagerPoolTest,
       /*num_cached_blocks=*/restore_end);
   sequence.set_host_cache_match(kRestoreTokens, /*copy_units=*/4);
 
-  BlockManager* device_swa = HierarchyPoolTestPeer::device_composite(pool)
+  BlockManager* device_swa = CacheTierTestPeer::device_composite(pool)
                                  ->leaf_entries()
                                  .at(BlockType::SWA)
                                  .leaf;
@@ -2353,22 +2522,25 @@ TEST_F(HierarchyBlockManagerPoolTest,
   pool.deallocate(&sequence);
 }
 
-TEST_F(HierarchyBlockManagerPoolTest,
+TEST_F(CacheTierManagerTest,
        GroupedCopyBudgetRetainsDevicePrefixWithoutItsHostWindow) {
   constexpr size_t kResidentTokens = 16384;
   constexpr size_t kHostTokens = 3 * kResidentTokens;
-  HierarchyBlockManagerPool pool(make_typed_cache_options(),
-                                 /*transfer_coordinator=*/nullptr,
-                                 /*dp_size=*/1);
+  BlockManagerPool pool(make_typed_cache_options(),
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        /*transfer_coordinator=*/nullptr);
   const std::vector<int32_t> tokens(kHostTokens + 1, 67);
-  auto* device = HierarchyPoolTestPeer::device_composite(pool);
+  auto* device = CacheTierTestPeer::device_composite(pool);
   const std::vector<int32_t> resident(tokens.begin(),
                                       tokens.begin() + kResidentTokens + 1);
   for (const BlockType type :
        {BlockType::SWA, BlockType::C4, BlockType::C128}) {
     seed_host_prefix(device->leaf_of(type), resident);
   }
-  auto& host = HierarchyPoolTestPeer::host_leaves(pool);
+  auto& host = CacheTierTestPeer::host_leaves(pool);
   for (const BlockType type : {BlockType::C4, BlockType::C128}) {
     seed_host_prefix(host.at(type).leaf, tokens);
   }
@@ -2400,30 +2572,33 @@ TEST_F(HierarchyBlockManagerPoolTest,
   pool.deallocate(&sequence);
 }
 
-TEST_F(HierarchyBlockManagerPoolTest, ExistingHostPrefixSkipsDuplicateD2h) {
+TEST_F(CacheTierManagerTest, ExistingHostPrefixSkipsDuplicateD2h) {
   constexpr size_t kCachedTokens = 1024;
-  HierarchyBlockManagerPool pool(make_flat_kv_options(),
-                                 /*transfer_coordinator=*/nullptr,
-                                 /*dp_size=*/1);
+  BlockManagerPool pool(make_flat_kv_options(),
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        /*transfer_coordinator=*/nullptr);
   std::vector<int32_t> tokens(kCachedTokens + 1, 19);
-  auto& host = HierarchyPoolTestPeer::host_leaves(pool);
+  auto& host = CacheTierTestPeer::host_leaves(pool);
   seed_host_prefix(host.at(BlockType::KV).leaf, tokens);
 
   Sequence sequence = make_test_sequence(/*index=*/0, tokens);
   sequence.set_dp_rank(0);
-  CompositeBlockManager* device = HierarchyPoolTestPeer::device_composite(pool);
+  CompositeBlockManager* device = CacheTierTestPeer::device_composite(pool);
   ASSERT_TRUE(device->allocate_sequence(&sequence, kCachedTokens));
   sequence.kv_state().set_kv_cache_tokens_num(kCachedTokens);
   device->publish_prefix(&sequence);
 
-  HierarchyPoolTestPeer::collect_offload_pairs(pool, &sequence);
-  EXPECT_EQ(HierarchyPoolTestPeer::pending_offload_pair_count(pool), 0u);
+  CacheTierTestPeer::collect_offload_pairs(pool, &sequence);
+  EXPECT_EQ(CacheTierTestPeer::pending_offload_pair_count(pool), 0u);
 
   device->deallocate_for_sequence(&sequence);
   sequence.reset();
 }
 
-TEST_F(HierarchyBlockManagerPoolTest,
+TEST_F(CacheTierManagerTest,
        OffloadCompletionOwnsBlocksAndPublishesOnlyAfterAllWorkersSucceed) {
   for (const bool typed : {false, true}) {
     for (const bool copy_ok : {false, true}) {
@@ -2433,12 +2608,17 @@ TEST_F(HierarchyBlockManagerPoolTest,
           /*worker_count=*/2);
       const auto options =
           typed ? make_typed_cache_options() : make_flat_kv_options();
-      HierarchyBlockManagerPool pool(options, coordinator, /*dp_size=*/1);
+      BlockManagerPool pool(options,
+                            /*dp_size=*/1,
+                            /*page_allocator=*/nullptr,
+                            std::nullopt,
+                            std::nullopt,
+                            coordinator);
       const size_t completed_tokens = typed ? 16384 : 256;
       const std::vector<int32_t> tokens(completed_tokens + 1, 19);
-      const auto& host_leaves = HierarchyPoolTestPeer::host_leaves(pool);
+      const auto& host_leaves = CacheTierTestPeer::host_leaves(pool);
       const auto& device_leaves =
-          HierarchyPoolTestPeer::device_composite(pool)->leaf_entries();
+          CacheTierTestPeer::device_composite(pool)->leaf_entries();
       {
         Sequence sequence = make_test_sequence(0, tokens);
         ASSERT_TRUE(pool.allocate(&sequence, completed_tokens));
@@ -2447,7 +2627,7 @@ TEST_F(HierarchyBlockManagerPoolTest,
         EXPECT_FALSE(sequence.has_any_blocks());
       }
       const size_t transfer_count =
-          HierarchyPoolTestPeer::pending_offload_pair_count(pool);
+          CacheTierTestPeer::pending_offload_pair_count(pool);
       EXPECT_EQ(transfer_count, typed ? 34u : 2u);
       for (const auto& [type, entry] : host_leaves) {
         EXPECT_EQ(entry.leaf->num_blocks_in_prefix_cache(), 0u);
@@ -2494,12 +2674,17 @@ TEST_F(HierarchyBlockManagerPoolTest,
   }
 }
 
-TEST_F(HierarchyBlockManagerPoolTest,
+TEST_F(CacheTierManagerTest,
        OffloadWorkerCompletionWaitsForSchedulerPublication) {
   auto coordinator = std::make_shared<DeferredOffloadCoordinator>();
-  HierarchyBlockManagerPool pool(make_flat_kv_options(), coordinator);
+  BlockManagerPool pool(make_flat_kv_options(),
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        coordinator);
   BlockManager* host =
-      HierarchyPoolTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
+      CacheTierTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
   const std::vector<int32_t> tokens(257, 79);
   {
     Sequence sequence = make_test_sequence(/*index=*/0, tokens);
@@ -2522,17 +2707,22 @@ TEST_F(HierarchyBlockManagerPoolTest,
   EXPECT_FALSE(pool.has_pending_async_block_release());
 }
 
-TEST_F(HierarchyBlockManagerPoolTest,
+TEST_F(CacheTierManagerTest,
        OffloadLeaseRetiresBeforeTheFinalIndependentAlias) {
   auto coordinator = std::make_shared<DeferredOffloadCoordinator>();
-  HierarchyBlockManagerPool pool(make_flat_kv_options(), coordinator);
+  BlockManagerPool pool(make_flat_kv_options(),
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        coordinator);
   Sequence sequence = make_test_sequence(0, std::vector<int32_t>(257, 83));
   ASSERT_TRUE(pool.allocate(&sequence, /*num_tokens=*/128));
   sequence.kv_state().set_kv_cache_tokens_num(128);
   ASSERT_TRUE(pool.allocate(&sequence, /*num_tokens=*/256));
   std::vector<Block> alias{sequence.kv_state().blocks(BlockType::KV).front()};
   BlockManager* device =
-      HierarchyPoolTestPeer::device_composite(pool)->leaf_of(BlockType::KV);
+      CacheTierTestPeer::device_composite(pool)->leaf_of(BlockType::KV);
   pool.deallocate_without_cache(&sequence);
   pool.transfer_blocks();
   coordinator->finish_worker(0, true);
@@ -2543,22 +2733,131 @@ TEST_F(HierarchyBlockManagerPoolTest,
   EXPECT_EQ(device->num_used_blocks(), 0u);
 }
 
-TEST_F(HierarchyBlockManagerPoolTest,
-       OffloadShutdownWaitsAndCommitsCompletedCopies) {
+TEST_F(CacheTierManagerTest, HostPrefixCacheSavesAndLoadsAcrossDeviceReuse) {
+  auto transfer = std::make_shared<PrefixCopyRecorder>();
+  BlockManagerPool pool(make_flat_kv_options(),
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        transfer);
+  BlockManager* host =
+      CacheTierTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
+  BlockManager* device =
+      CacheTierTestPeer::device_composite(pool)->leaf_of(BlockType::KV);
+  const std::vector<int32_t> tokens(257, 89);
+  Sequence source = make_test_sequence(/*index=*/0, tokens);
+  ASSERT_TRUE(pool.allocate(&source, /*num_tokens=*/256));
+  EXPECT_EQ(source.kv_state().num_blocks(BlockType::KV), 2u);
+  EXPECT_EQ(source.host_kv_state().num_blocks(BlockType::KV), 2u);
+  EXPECT_TRUE(CacheTierTestPeer::pending_load_infos(pool).empty());
+  EXPECT_TRUE(transfer->loads().empty());
+  source.kv_state().set_kv_cache_tokens_num(256);
+  pool.deallocate(&source);
+  pool.transfer_blocks();
+  ASSERT_EQ(transfer->writes().size(), 2u);
+  EXPECT_EQ(host->num_blocks_in_prefix_cache(), 0u);
+  pool.drain_prefetch_completions();
+  EXPECT_EQ(host->num_blocks_in_prefix_cache(), 2u);
+
+  evict_device_prefix_cache(pool);
+  ASSERT_EQ(device->num_blocks_in_prefix_cache(), 0u);
+  Sequence consumer = make_test_sequence(/*index=*/1, tokens);
+  pool.allocate_shared(&consumer);
+  EXPECT_EQ(consumer.kv_state().kv_cache_tokens_num(), 0u);
+  EXPECT_EQ(consumer.host_kv_state().kv_cache_tokens_num(), 256u);
+  ASSERT_TRUE(pool.allocate(&consumer, tokens.size()));
+  EXPECT_EQ(CacheTierTestPeer::pending_offload_pair_count(pool), 0u);
+  BatchGroup batches(/*dp_size=*/1);
+  pool.transfer_blocks(batches);
+  ASSERT_EQ(transfer->loads().size(), 2u);
+  for (size_t index = 0; index < transfer->loads().size(); ++index) {
+    EXPECT_EQ(transfer->loads()[index].src_block_id,
+              transfer->writes()[index].dst_block_id);
+  }
+  EXPECT_EQ(device->num_blocks_in_prefix_cache(), 0u);
+  pool.drain_prefetch_completions();
+  EXPECT_EQ(device->num_blocks_in_prefix_cache(), 2u);
+  EXPECT_EQ(host->num_blocks_in_prefix_cache(), 2u);
+  pool.deallocate(&consumer);
+  EXPECT_EQ(CacheTierTestPeer::pending_offload_pair_count(pool), 0u);
+}
+
+TEST_F(CacheTierManagerTest,
+       HostPrefixCacheShutdownDiscardsLateLoadsForRetiredSequences) {
+  auto transfer = std::make_shared<RecordingHostRestoreCoordinator>(
+      /*deferred=*/true);
+  BlockManagerPool pool(make_flat_kv_options(),
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        transfer);
+  BlockManager* device =
+      CacheTierTestPeer::device_composite(pool)->leaf_of(BlockType::KV);
+  BlockManager* host =
+      CacheTierTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
+  const std::vector<int32_t> tokens(257, 103);
+  seed_host_prefix(host, std::vector<int32_t>(256, 103));
+
+  alignas(Sequence) std::byte storage[sizeof(Sequence)];
+  Sequence* sequence = new (storage) Sequence(make_test_sequence(0, tokens));
+  SCOPE_GUARD([&] { std::destroy_at(sequence); });
+  ASSERT_TRUE(pool.allocate(sequence, tokens.size()));
+  {
+    BatchGroup batches(/*dp_size=*/1);
+    pool.transfer_blocks(batches);
+  }
+  EXPECT_EQ(transfer->dispatched_infos().size(), 2u);
+  auto owner = CacheTierTestPeer::take_host_prefix_cache(pool);
+  std::destroy_at(sequence);
+
+  // Reusing the retired request's address makes stale publication observable
+  // without depending on an allocator or sanitizer catching a dangling read.
+  sequence = new (storage)
+      Sequence(make_test_sequence(1, std::vector<int32_t>(257, 107)));
+  EXPECT_TRUE(pool.allocate(sequence, /*num_tokens=*/256));
+  sequence->kv_state().set_kv_cache_tokens_num(256);
+  EXPECT_EQ(device->num_blocks_in_prefix_cache(), 0u);
+
+  std::promise<void> started;
+  auto ready = started.get_future();
+  auto shutdown = std::async(std::launch::async,
+                             [cache = std::move(owner), &started]() mutable {
+                               started.set_value();
+                               cache.reset();
+                             });
+  ready.wait();
+  EXPECT_EQ(shutdown.wait_for(std::chrono::milliseconds(20)),
+            std::future_status::timeout);
+  transfer->complete(/*success=*/true);
+  shutdown.get();
+
+  EXPECT_EQ(device->num_blocks_in_prefix_cache(), 0u);
+  pool.deallocate_without_cache(sequence);
+  EXPECT_EQ(device->num_used_blocks(), 0u);
+}
+
+TEST_F(CacheTierManagerTest, HostPrefixCacheShutdownWaitsForSubmittedWrites) {
   for (const bool success : {false, true}) {
     SCOPED_TRACE(success);
     auto transfer = std::make_shared<DeferredOffloadCoordinator>();
-    HierarchyBlockManagerPool pool(make_flat_kv_options(), transfer);
+    BlockManagerPool pool(make_flat_kv_options(),
+                          /*dp_size=*/1,
+                          /*page_allocator=*/nullptr,
+                          std::nullopt,
+                          std::nullopt,
+                          transfer);
     Sequence sequence = make_test_sequence(0, std::vector<int32_t>(257, 89));
     ASSERT_TRUE(pool.allocate(&sequence, /*num_tokens=*/256));
     sequence.kv_state().set_kv_cache_tokens_num(256);
     pool.deallocate(&sequence);
     pool.transfer_blocks();
     BlockManager* host =
-        HierarchyPoolTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
+        CacheTierTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
     BlockManager* device =
-        HierarchyPoolTestPeer::device_composite(pool)->leaf_of(BlockType::KV);
-    auto owner = HierarchyPoolTestPeer::take_offload_coordinator(pool);
+        CacheTierTestPeer::device_composite(pool)->leaf_of(BlockType::KV);
+    auto owner = CacheTierTestPeer::take_host_prefix_cache(pool);
     std::promise<void> started;
     auto ready = started.get_future();
     auto shutdown =
@@ -2575,17 +2874,20 @@ TEST_F(HierarchyBlockManagerPoolTest,
     EXPECT_GT(device->num_used_blocks(), 0u);
     transfer->finish_worker(0, success);
     shutdown.get();
-    EXPECT_EQ(host->num_blocks_in_prefix_cache(), success ? 2u : 0u);
-    EXPECT_EQ(host->num_used_blocks(), 0u);
     EXPECT_EQ(device->num_used_blocks(), 0u);
   }
 }
 
-TEST_F(HierarchyBlockManagerPoolTest,
+TEST_F(CacheTierManagerTest,
        OffloadRpcFailureReleasesBothTiersWithoutPublication) {
   auto transfer = std::make_shared<DeferredOffloadCoordinator>(
       /*worker_count=*/2);
-  HierarchyBlockManagerPool pool(make_flat_kv_options(), transfer);
+  BlockManagerPool pool(make_flat_kv_options(),
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        transfer);
   Sequence sequence = make_test_sequence(0, std::vector<int32_t>(257, 101));
   ASSERT_TRUE(pool.allocate(&sequence, /*num_tokens=*/256));
   sequence.kv_state().set_kv_cache_tokens_num(256);
@@ -2596,31 +2898,31 @@ TEST_F(HierarchyBlockManagerPoolTest,
   transfer->finish_worker(/*index=*/1, /*success=*/true);
   pool.drain_prefetch_completions();
   const BlockManager* host =
-      HierarchyPoolTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
+      CacheTierTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
   const BlockManager* device =
-      HierarchyPoolTestPeer::device_composite(pool)->leaf_of(BlockType::KV);
+      CacheTierTestPeer::device_composite(pool)->leaf_of(BlockType::KV);
   EXPECT_EQ(host->num_blocks_in_prefix_cache(), 0u);
   EXPECT_EQ(host->num_used_blocks(), 0u);
   EXPECT_EQ(device->num_used_blocks(), 0u);
   EXPECT_FALSE(pool.has_pending_async_block_release());
 }
 
-TEST_F(HierarchyBlockManagerPoolTest,
-       OffloadShutdownDiscardsUndispatchedDestinations) {
-  HierarchyBlockManagerPool pool(make_flat_kv_options(), nullptr);
+TEST_F(CacheTierManagerTest, HostPrefixCacheShutdownDiscardsUnsubmittedWrites) {
+  BlockManagerPool pool(make_flat_kv_options(),
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        nullptr);
   Sequence sequence = make_test_sequence(0, std::vector<int32_t>(257, 97));
   ASSERT_TRUE(pool.allocate(&sequence, /*num_tokens=*/256));
   sequence.kv_state().set_kv_cache_tokens_num(256);
   pool.deallocate(&sequence);
-  BlockManager* host =
-      HierarchyPoolTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
   BlockManager* device =
-      HierarchyPoolTestPeer::device_composite(pool)->leaf_of(BlockType::KV);
-  auto owner = HierarchyPoolTestPeer::take_offload_coordinator(pool);
+      CacheTierTestPeer::device_composite(pool)->leaf_of(BlockType::KV);
+  auto owner = CacheTierTestPeer::take_host_prefix_cache(pool);
   ASSERT_TRUE(owner->has_pending());
   owner.reset();
-  EXPECT_EQ(host->num_blocks_in_prefix_cache(), 0u);
-  EXPECT_EQ(host->num_used_blocks(), 0u);
   EXPECT_EQ(device->num_used_blocks(), 0u);
 }
 
@@ -2958,13 +3260,171 @@ TEST(PrefetchResultTest, StopsAfterCancellationOrTimeout) {
   EXPECT_EQ(*control, PrefetchControl::STOP);
 }
 
-TEST_F(HierarchyBlockManagerPoolTest,
-       StoragePrefetchTimeoutWaitsForWorkersToEnd) {
+TEST_F(CacheTierManagerTest, DeviceOnlyManagerAdmitsWithoutStoreOrHostWork) {
+  BlockManagerPool::Options options = make_flat_kv_options();
+  options.enable_host_offload(false);
+  BlockManagerPool pool(options);
+  EXPECT_FALSE(pool.supports_host_cache_restore());
+  EXPECT_FALSE(pool.has_storage_prefetch());
+  const std::vector<int32_t> tokens(257, 37);
+  auto request = make_test_request(tokens);
+  bool admitted = false;
+  pool.prefetch_from_storage(request, [&](std::shared_ptr<Request> ready) {
+    EXPECT_EQ(ready, request);
+    admitted = true;
+  });
+  EXPECT_TRUE(admitted);
+  Sequence* sequence = request->sequences().front().get();
+  EXPECT_EQ(sequence->dp_rank(), -1);
+  EXPECT_TRUE(pool.allocate(sequence));
+  EXPECT_FALSE(sequence->host_kv_state().has_any_blocks());
+  pool.deallocate(sequence);
+}
+
+TEST_F(CacheTierManagerTest, StoreLocalHitQueuesCompletionWithoutTransfer) {
+  BlockManagerPool::Options options = make_flat_kv_options();
+  options.enable_kvcache_store(true);
+  BlockManagerPool pool(options);
+  const std::vector<int32_t> tokens(257, 71);
+  BlockManager* host =
+      CacheTierTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
+  seed_host_prefix(host,
+                   std::vector<int32_t>(tokens.begin(), tokens.end() - 1));
+  auto request = make_test_request(tokens);
+  Sequence* sequence = request->sequences().front().get();
+  size_t admissions = 0;
+  pool.prefetch_from_storage(request, [&](std::shared_ptr<Request> ready) {
+    EXPECT_EQ(ready, request);
+    ++admissions;
+  });
+  EXPECT_EQ(admissions, 0u);
+  EXPECT_FALSE(sequence->host_kv_state().prefix_cache_matched());
+  size_t notifications = 0;
+  pool.set_prefetch_completion_callback([&] { ++notifications; });
+  EXPECT_EQ(notifications, 1u);
+  pool.drain_prefetch_completions();
+  EXPECT_EQ(admissions, 1u);
+  EXPECT_TRUE(sequence->host_kv_state().prefix_cache_matched());
+  EXPECT_EQ(sequence->kv_cache_tokens_num(), 256u);
+  pool.deallocate(sequence);
+}
+
+TEST_F(CacheTierManagerTest, StoreDuplicateWorkerEndAdmitsRequestOnce) {
+  BlockManagerPool::Options options = make_flat_kv_options();
+  options.enable_kvcache_store(true);
+  auto coordinator =
+      std::make_shared<FakePrefetchCoordinator>(/*worker_count=*/2);
+  BlockManagerPool pool(options,
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        coordinator);
+  auto request = make_test_request(std::vector<int32_t>(257, 73));
+  size_t admissions = 0;
+  pool.prefetch_from_storage(request,
+                             [&](std::shared_ptr<Request>) { ++admissions; });
+  coordinator->finish_worker(/*worker_index=*/0, /*hit_units=*/2);
+  coordinator->result()->mark_worker_ended(
+      /*worker_index=*/0, /*worker_ok=*/true, /*worker_quiescent=*/true);
+  pool.drain_prefetch_completions();
+  EXPECT_EQ(admissions, 0u);
+  coordinator->finish_worker(/*worker_index=*/1, /*hit_units=*/2);
+  coordinator->result()->mark_worker_ended(
+      /*worker_index=*/1, /*worker_ok=*/true, /*worker_quiescent=*/true);
+  pool.drain_prefetch_completions();
+  EXPECT_EQ(admissions, 1u);
+  coordinator->result()->mark_worker_ended(
+      /*worker_index=*/1, /*worker_ok=*/true, /*worker_quiescent=*/true);
+  pool.drain_prefetch_completions();
+  EXPECT_EQ(admissions, 1u);
+  pool.deallocate(request->sequences().front().get());
+}
+
+TEST_F(CacheTierManagerTest, StoreMultiSequenceRequestWaitsForEveryRank) {
+  BlockManagerPool::Options options = make_flat_kv_options();
+  options.enable_kvcache_store(true);
+  auto coordinator =
+      std::make_shared<FakePrefetchCoordinator>(/*worker_count=*/1);
+  BlockManagerPool pool(options,
+                        /*dp_size=*/2,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        coordinator);
+  auto request = make_test_request(std::vector<int32_t>(257, 79), 2);
+  ASSERT_TRUE(request->expand_sequences(/*share_prefix=*/false));
+  ASSERT_EQ(request->sequences().size(), 2u);
+  request->sequences()[0]->set_dp_rank(0);
+  request->sequences()[1]->set_dp_rank(1);
+  // DP 0 completes locally; DP 1 still needs a Store read.
+  BlockManager* host =
+      CacheTierTestPeer::host_leaves(pool, 0).at(BlockType::KV).leaf;
+  seed_host_prefix(host, std::vector<int32_t>(256, 79));
+  size_t admissions = 0;
+  pool.prefetch_from_storage(request, [&](std::shared_ptr<Request> ready) {
+    EXPECT_EQ(ready, request);
+    ++admissions;
+  });
+  EXPECT_EQ(coordinator->dp_rank(), 1u);
+  pool.drain_prefetch_completions();
+  EXPECT_EQ(admissions, 0u);
+  EXPECT_TRUE(request->sequences()[0]->host_kv_state().prefix_cache_matched());
+  coordinator->finish_worker(/*worker_index=*/0, /*hit_units=*/2);
+  pool.drain_prefetch_completions();
+  EXPECT_EQ(admissions, 1u);
+  EXPECT_TRUE(request->sequences()[1]->host_kv_state().prefix_cache_matched());
+  pool.deallocate(request.get());
+}
+
+TEST_F(CacheTierManagerTest, StoreShutdownWaitsForWritesAndDrainsCancellation) {
+  BlockManagerPool::Options options = make_flat_kv_options();
+  options.enable_kvcache_store(true);
+  auto coordinator =
+      std::make_shared<FakePrefetchCoordinator>(/*worker_count=*/2);
+  BlockManagerPool pool(options,
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        coordinator);
+  BlockManager* host =
+      CacheTierTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
+  const size_t free_before = host->num_free_blocks();
+  auto request = make_test_request(std::vector<int32_t>(257, 83));
+  size_t admissions = 0;
+  pool.prefetch_from_storage(request,
+                             [&](std::shared_ptr<Request>) { ++admissions; });
+  request->set_cancel();
+  std::promise<void> destroying;
+  auto teardown = std::async(std::launch::async, [&] {
+    destroying.set_value();
+    pool.shutdown_storage_prefetch();
+  });
+  destroying.get_future().wait();
+  EXPECT_EQ(teardown.wait_for(std::chrono::milliseconds(10)),
+            std::future_status::timeout);
+  EXPECT_LT(host->num_free_blocks(), free_before);
+  coordinator->finish_worker(/*worker_index=*/0, /*hit_units=*/2);
+  coordinator->finish_worker(/*worker_index=*/1, /*hit_units=*/2);
+  teardown.get();
+  EXPECT_EQ(admissions, 1u);
+  EXPECT_EQ(host->num_free_blocks(), free_before);
+  EXPECT_EQ(host->num_blocks_in_prefix_cache(), 0u);
+  EXPECT_FALSE(request->sequences().front()->host_kv_state().has_any_blocks());
+}
+
+TEST_F(CacheTierManagerTest, StoragePrefetchTimeoutWaitsForWorkersToEnd) {
   BlockManagerPool::Options options = make_flat_kv_options();
   options.enable_kvcache_store(true);
   auto coordinator = std::make_shared<FakePrefetchCoordinator>(
       /*worker_count=*/2, /*timeout_ms=*/1);
-  HierarchyBlockManagerPool pool(options, coordinator, /*dp_size=*/1);
+  BlockManagerPool pool(options,
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        coordinator);
   std::vector<int32_t> tokens(1025, 83);
   std::shared_ptr<Request> request = make_test_request(tokens);
   Sequence* sequence = request->sequences().front().get();
@@ -3012,13 +3472,17 @@ TEST_F(HierarchyBlockManagerPoolTest,
   pool.deallocate(sequence);
 }
 
-TEST_F(HierarchyBlockManagerPoolTest,
-       StoragePrefetchPublishesOnlyAfterAllTpWorkersEnd) {
+TEST_F(CacheTierManagerTest, StoragePrefetchPublishesOnlyAfterAllTpWorkersEnd) {
   BlockManagerPool::Options options = make_flat_kv_options();
   options.enable_kvcache_store(true);
   auto coordinator =
       std::make_shared<FakePrefetchCoordinator>(/*worker_count=*/2);
-  HierarchyBlockManagerPool pool(options, coordinator, /*dp_size=*/1);
+  BlockManagerPool pool(options,
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        coordinator);
   std::vector<int32_t> tokens(1025, 73);
   std::shared_ptr<Request> request = make_test_request(tokens);
   Sequence* sequence = request->sequences().front().get();
@@ -3057,13 +3521,17 @@ TEST_F(HierarchyBlockManagerPoolTest,
   pool.deallocate(sequence);
 }
 
-TEST_F(HierarchyBlockManagerPoolTest,
-       CancelledStoragePrefetchReleasesReservedBlocks) {
+TEST_F(CacheTierManagerTest, CancelledStoragePrefetchReleasesReservedBlocks) {
   BlockManagerPool::Options options = make_flat_kv_options();
   options.enable_kvcache_store(true);
   auto coordinator =
       std::make_shared<FakePrefetchCoordinator>(/*worker_count=*/2);
-  HierarchyBlockManagerPool pool(options, coordinator, /*dp_size=*/1);
+  BlockManagerPool pool(options,
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        coordinator);
   std::vector<int32_t> tokens(1025);
   for (size_t i = 0; i < tokens.size(); ++i) {
     tokens[i] = static_cast<int32_t>(i / 128);
@@ -3071,7 +3539,7 @@ TEST_F(HierarchyBlockManagerPoolTest,
   std::shared_ptr<Request> request = make_test_request(tokens);
   Sequence* sequence = request->sequences().front().get();
   BlockManager* host_leaf =
-      HierarchyPoolTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
+      CacheTierTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
   const std::vector<int32_t> cached_tokens(tokens.begin(),
                                            tokens.begin() + 512);
   seed_host_prefix(host_leaf, cached_tokens);
@@ -3129,17 +3597,21 @@ TEST_F(HierarchyBlockManagerPoolTest,
   EXPECT_EQ(host_leaf->num_free_blocks(), free_blocks_during_write);
 }
 
-TEST_F(HierarchyBlockManagerPoolTest,
-       FailedStoragePrefetchDoesNotPublishHostPrefix) {
+TEST_F(CacheTierManagerTest, FailedStoragePrefetchDoesNotPublishHostPrefix) {
   BlockManagerPool::Options options = make_flat_kv_options();
   options.enable_kvcache_store(true);
   auto engine = std::make_shared<FakePrefetchCoordinator>(/*worker_count=*/1);
-  HierarchyBlockManagerPool pool(options, engine, /*dp_size=*/1);
+  BlockManagerPool pool(options,
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        engine);
   std::vector<int32_t> tokens(1025, 41);
   std::shared_ptr<Request> request = make_test_request(tokens);
   Sequence* sequence = request->sequences().front().get();
   BlockManager* host_leaf =
-      HierarchyPoolTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
+      CacheTierTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
   bool completed = false;
 
   pool.prefetch_from_storage(
@@ -3158,7 +3630,7 @@ TEST_F(HierarchyBlockManagerPoolTest,
   EXPECT_FALSE(sequence->host_kv_state().prefix_cache_matched());
 }
 
-TEST_F(HierarchyBlockManagerPoolTest,
+TEST_F(CacheTierManagerTest,
        TypedStoragePrefetchRetainsLongestPrefixWithinHostCapacity) {
   constexpr size_t kPromptTokens = 32769;
   BlockManagerPool::Options options = make_typed_cache_options();
@@ -3166,7 +3638,12 @@ TEST_F(HierarchyBlockManagerPoolTest,
       {{BlockType::SWA, 129}, {BlockType::C4, 33}, {BlockType::C128, 2}});
   auto coordinator =
       std::make_shared<FakePrefetchCoordinator>(/*worker_count=*/2);
-  HierarchyBlockManagerPool pool(options, coordinator, /*dp_size=*/1);
+  BlockManagerPool pool(options,
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        coordinator);
   std::vector<int32_t> tokens(kPromptTokens, 79);
   std::shared_ptr<Request> request = make_test_request(tokens);
   Sequence* sequence = request->sequences().front().get();
@@ -3200,14 +3677,18 @@ TEST_F(HierarchyBlockManagerPoolTest,
   pool.deallocate(sequence);
 }
 
-TEST_F(HierarchyBlockManagerPoolTest,
-       TypedStoragePrefetchStopsAtFirstIncompleteUnit) {
+TEST_F(CacheTierManagerTest, TypedStoragePrefetchStopsAtFirstIncompleteUnit) {
   constexpr size_t kPromptTokens = 32769;
   BlockManagerPool::Options options = make_typed_cache_options();
   options.enable_kvcache_store(true);
   auto coordinator =
       std::make_shared<FakePrefetchCoordinator>(/*worker_count=*/2);
-  HierarchyBlockManagerPool pool(options, coordinator, /*dp_size=*/1);
+  BlockManagerPool pool(options,
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        coordinator);
   std::vector<int32_t> tokens(kPromptTokens, 79);
   std::shared_ptr<Request> request = make_test_request(tokens);
   Sequence* sequence = request->sequences().front().get();
@@ -3232,21 +3713,26 @@ TEST_F(HierarchyBlockManagerPoolTest,
   EXPECT_EQ(sequence->kv_cache_tokens_num(), 0u);
 }
 
-TEST_F(HierarchyBlockManagerPoolTest, TypedLayoutSupportsStoragePrefetch) {
+TEST_F(CacheTierManagerTest, TypedLayoutSupportsStoragePrefetch) {
   BlockManagerPool::Options options = make_typed_cache_options();
   options.enable_kvcache_store(true);
-  HierarchyBlockManagerPool pool(options,
-                                 /*transfer_coordinator=*/nullptr,
-                                 /*dp_size=*/1);
-  EXPECT_EQ(HierarchyPoolTestPeer::host_leaves(pool).size(), 3u);
+  BlockManagerPool pool(options,
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        /*transfer_coordinator=*/nullptr);
+  EXPECT_EQ(CacheTierTestPeer::host_leaves(pool).size(), 3u);
 }
 
-TEST_F(HierarchyBlockManagerPoolTest,
-       FlatKvLinearLayoutBuildsKvAndLinearHostLeaves) {
-  HierarchyBlockManagerPool pool(make_flat_kv_linear_options(),
-                                 /*transfer_coordinator=*/nullptr,
-                                 /*dp_size=*/1);
-  const auto& per_type = HierarchyPoolTestPeer::host_leaves(pool);
+TEST_F(CacheTierManagerTest, FlatKvLinearLayoutBuildsKvAndLinearHostLeaves) {
+  BlockManagerPool pool(make_flat_kv_linear_options(),
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        /*transfer_coordinator=*/nullptr);
+  const auto& per_type = CacheTierTestPeer::host_leaves(pool);
   ASSERT_EQ(per_type.size(), 2u);
   ASSERT_TRUE(per_type.count(BlockType::KV) == 1);
   ASSERT_TRUE(per_type.count(BlockType::LINEAR) == 1);
@@ -3255,17 +3741,20 @@ TEST_F(HierarchyBlockManagerPoolTest,
   EXPECT_TRUE(per_type.at(BlockType::KV).supports_prefix_cache);
 }
 
-TEST_F(HierarchyBlockManagerPoolTest,
+TEST_F(CacheTierManagerTest,
        LinearOffloadUsesCheckpointOrdinalAndImmutableHash) {
-  HierarchyBlockManagerPool pool(make_flat_kv_linear_options(),
-                                 /*transfer_coordinator=*/nullptr,
-                                 /*dp_size=*/1);
+  BlockManagerPool pool(make_flat_kv_linear_options(),
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        /*transfer_coordinator=*/nullptr);
   std::vector<int32_t> tokens(384, 41);
   Sequence sequence = make_test_sequence(/*index=*/0, tokens);
   ASSERT_TRUE(pool.allocate(&sequence, /*num_tokens=*/128));
   sequence.kv_state().set_kv_cache_tokens_num(128);
   ASSERT_TRUE(pool.allocate(&sequence, /*num_tokens=*/256));
-  const auto first_pairs = HierarchyPoolTestPeer::take_offload_pairs(pool);
+  const auto first_pairs = CacheTierTestPeer::take_offload_pairs(pool);
   ASSERT_FALSE(first_pairs.empty());
   const int32_t next_host_destination_id =
       sequence.host_kv_state().blocks(BlockType::LINEAR)[1].id();
@@ -3279,10 +3768,10 @@ TEST_F(HierarchyBlockManagerPoolTest,
   EXPECT_EQ(XXH3Key(hbm_linear.front().get_immutable_hash_value()),
             XXH3Key(sequence.linear_state_hashes()[1]));
 
-  const std::vector<OffloadBlockPair> pairs =
-      HierarchyPoolTestPeer::take_offload_pairs(pool);
-  const auto linear_it = std::find_if(
-      pairs.begin(), pairs.end(), [](const OffloadBlockPair& pair) {
+  const std::vector<HostPrefixWrite> pairs =
+      CacheTierTestPeer::take_offload_pairs(pool);
+  const auto linear_it =
+      std::find_if(pairs.begin(), pairs.end(), [](const HostPrefixWrite& pair) {
         return pair.block_type == BlockType::LINEAR;
       });
   ASSERT_NE(linear_it, pairs.end());
@@ -3295,13 +3784,15 @@ TEST_F(HierarchyBlockManagerPoolTest,
   pool.deallocate(&sequence);
 }
 
-TEST_F(HierarchyBlockManagerPoolTest,
-       SparseHostCheckpointReplacesOlderDeviceState) {
-  HierarchyBlockManagerPool pool(make_flat_kv_linear_options(),
-                                 /*transfer_coordinator=*/nullptr,
-                                 /*dp_size=*/1);
+TEST_F(CacheTierManagerTest, SparseHostCheckpointReplacesOlderDeviceState) {
+  BlockManagerPool pool(make_flat_kv_linear_options(),
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        /*transfer_coordinator=*/nullptr);
   std::vector<int32_t> tokens(385, 41);
-  auto& host = HierarchyPoolTestPeer::host_leaves(pool);
+  auto& host = CacheTierTestPeer::host_leaves(pool);
   seed_host_prefix(host.at(BlockType::KV).leaf, tokens);
 
   Sequence probe = make_test_sequence(/*index=*/0, tokens);
@@ -3315,7 +3806,7 @@ TEST_F(HierarchyBlockManagerPoolTest,
     host_linear->cache(block);
     host_linear->deallocate(block);
   }
-  auto* device = HierarchyPoolTestPeer::device_composite(pool);
+  auto* device = CacheTierTestPeer::device_composite(pool);
   seed_host_prefix(device->leaf_of(BlockType::KV),
                    std::vector<int32_t>(tokens.begin(), tokens.begin() + 129));
   BlockManager* device_linear = device->leaf_of(BlockType::LINEAR);
@@ -3352,7 +3843,7 @@ TEST_F(HierarchyBlockManagerPoolTest,
   const Slice<Block> restored = sequence.kv_state().blocks(BlockType::LINEAR);
   ASSERT_EQ(restored.size(), 1u);
   EXPECT_NE(restored[0].id(), old_state_id);
-  const auto transfers = HierarchyPoolTestPeer::pending_load_infos(pool);
+  const auto transfers = CacheTierTestPeer::pending_load_infos(pool);
   const auto linear = std::find_if(
       transfers.begin(), transfers.end(), [](const BlockTransferInfo& info) {
         return info.block_type == BlockType::LINEAR;
@@ -3369,13 +3860,16 @@ TEST_F(HierarchyBlockManagerPoolTest,
   pool.deallocate(&sequence);
 }
 
-TEST_F(HierarchyBlockManagerPoolTest,
+TEST_F(CacheTierManagerTest,
        LinearRestoreBudgetAlignsToExactCheckpointBoundary) {
-  HierarchyBlockManagerPool pool(make_flat_kv_linear_options(),
-                                 /*transfer_coordinator=*/nullptr,
-                                 /*dp_size=*/1);
+  BlockManagerPool pool(make_flat_kv_linear_options(),
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        /*transfer_coordinator=*/nullptr);
   std::vector<int32_t> tokens(385, 41);
-  auto& host = HierarchyPoolTestPeer::host_leaves(pool);
+  auto& host = CacheTierTestPeer::host_leaves(pool);
   seed_host_prefix(host.at(BlockType::KV).leaf, tokens);
   seed_host_prefix(host.at(BlockType::LINEAR).leaf, tokens);
 
@@ -3398,7 +3892,7 @@ TEST_F(HierarchyBlockManagerPoolTest,
   pool.deallocate(&sequence);
 }
 
-TEST_F(HierarchyBlockManagerPoolTest,
+TEST_F(CacheTierManagerTest,
        LinearOptionalStoreMissLeavesSparseHostCheckpoint) {
   BlockManagerPool::Options options = make_flat_kv_options();
   options.enable_linear_state(true)
@@ -3410,7 +3904,12 @@ TEST_F(HierarchyBlockManagerPoolTest,
   auto engine = std::make_shared<FakePrefetchCoordinator>(/*worker_count=*/1,
                                                           /*timeout_ms=*/-1,
                                                           /*batch_size=*/4);
-  HierarchyBlockManagerPool pool(options, engine, /*dp_size=*/1);
+  BlockManagerPool pool(options,
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        engine);
   std::vector<int32_t> tokens(513, 97);
   std::shared_ptr<Request> request = make_test_request(tokens);
   Sequence* sequence = request->sequences().front().get();

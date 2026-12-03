@@ -8,7 +8,7 @@ cc_test(
   SRCS
     mtp_prefix_cache_test.cpp
     composite_block_manager_test.cpp
-    hierarchy_block_manager_pool_test.cpp
+    cache_tier_manager_test.cpp
   DEPS
     :batch
     :block

@@ -79,3 +79,23 @@ cc_library(
     torch
 )
 target_link_libraries(kv_cache_block PRIVATE Folly::folly)
+
+# Partition allocation composes resource leaves without request admission or
+# cross-tier prefix operations.
+cc_library(
+  NAME
+    composite_block_manager
+  HDRS
+    composite_block_manager.h
+  SRCS
+    composite_block_manager.cpp
+  DEPS
+    :block
+    :kv_cache_block
+    :cache_allocation_snapshots
+    :cache_restore
+    :static_kv_layout
+    :request
+    glog::glog
+    torch
+)

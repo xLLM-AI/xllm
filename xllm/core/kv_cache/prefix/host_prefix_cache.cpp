@@ -13,18 +13,16 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "core/kv_cache/manager/host_cache_restore_coordinator.h"
+#include "core/kv_cache/prefix/host_prefix_cache.h"
 
 #include <folly/executors/InlineExecutor.h>
 
 #include <algorithm>
-#include <map>
 #include <unordered_set>
 #include <utility>
 
 #include "core/framework/batch/batch_group.h"
 #include "core/framework/request/sequence.h"
-#include "core/kv_cache/layout/cache_restore.h"
 
 namespace xllm {
 
@@ -155,28 +153,131 @@ PrefixMatch trim_shared_probes(
   return match;
 }
 
+void finalize_host_blocks(bool publish,
+                          std::vector<Block> host_blocks,
+                          const std::vector<BlockType>& block_types,
+                          const CompositeBlockManager& host_manager) {
+  CHECK_EQ(host_blocks.size(), block_types.size());
+  std::unordered_map<BlockType, std::vector<Block>> blocks_by_type;
+  for (size_t i = 0; i < host_blocks.size(); ++i) {
+    blocks_by_type[block_types[i]].emplace_back(std::move(host_blocks[i]));
+  }
+
+  for (auto& [type, blocks] : blocks_by_type) {
+    BlockManager* leaf = host_manager.leaf_of(type);
+    if (leaf == nullptr) {
+      LOG(ERROR) << "Missing Host block manager for block type "
+                 << static_cast<int32_t>(type);
+      continue;
+    }
+    if (publish) {
+      leaf->cache(blocks);
+    }
+    Block::release(std::move(blocks));
+  }
+}
+
 }  // namespace
 
-HostCacheRestoreCoordinator::HostCacheRestoreCoordinator(
+HostPrefixCache::HostPrefixCache(
     const std::vector<std::unique_ptr<CompositeBlockManager>>& device_managers,
-    const std::vector<std::unique_ptr<CompositeBlockManager>>& host_managers,
+    std::vector<std::unique_ptr<CompositeBlockManager>> host_managers,
     std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator)
     : device_managers_(device_managers),
-      host_managers_(host_managers),
+      host_managers_(std::move(host_managers)),
       transfer_coordinator_(std::move(transfer_coordinator)),
       pending_loads_(device_managers.size()),
-      inflight_restores_(device_managers.size()) {}
+      inflight_loads_(device_managers.size()),
+      pending_writes_(device_managers.size()) {}
 
-void HostCacheRestoreCoordinator::release_host_match(Sequence* sequence) {
+HostPrefixCache::~HostPrefixCache() {
+  // The scheduler may already have released the requests. Retire late loads
+  // without publishing through their borrowed Sequence pointers.
+  loading_sequences_.clear();
+  transfers_.wait();
+  drain_completions();
+  for (auto& queue : pending_writes_) {
+    std::shared_ptr<HostPrefixWrite> pair;
+    while (queue.try_dequeue(pair)) {
+      std::vector<Block> abandoned;
+      abandoned.reserve(2);
+      abandoned.emplace_back(std::move(pair->src));
+      abandoned.emplace_back(std::move(pair->dst));
+      Block::release(std::move(abandoned));
+      pair.reset();
+    }
+  }
+}
+
+void HostPrefixCache::reserve_write(Sequence* sequence, size_t num_tokens) {
+  auto* host_manager = host_managers_[sequence->dp_rank()].get();
+  if (host_manager != nullptr &&
+      !host_manager->allocate_sequence(sequence, num_tokens)) {
+    host_manager->release_out_of_window_for_sequence(sequence);
+  }
+}
+
+bool HostPrefixCache::has_pending() const {
+  if (transfers_.has_pending() ||
+      std::any_of(host_restore_leases_.begin(),
+                  host_restore_leases_.end(),
+                  [](const auto& lease) { return !lease.expired(); })) {
+    return true;
+  }
+  {
+    std::lock_guard<std::mutex> lock(completion_mutex_);
+    if (!completed_loads_.empty() || !completed_writes_.empty()) {
+      return true;
+    }
+  }
+  return std::any_of(pending_writes_.begin(),
+                     pending_writes_.end(),
+                     [](const auto& queue) { return queue.size_approx() > 0; });
+}
+
+void HostPrefixCache::set_completion_callback(CompletionCallback callback) {
+  CompletionCallback notify;
+  {
+    std::lock_guard<std::mutex> lock(completion_mutex_);
+    completion_callback_ = std::move(callback);
+    if (!completed_loads_.empty() || !completed_writes_.empty()) {
+      notify = completion_callback_;
+    }
+  }
+  if (notify) {
+    notify();
+  }
+}
+
+void HostPrefixCache::drain_completions() {
+  std::deque<LoadCompletion> loads;
+  std::deque<WriteCompletion> writes;
+  {
+    std::lock_guard<std::mutex> lock(completion_mutex_);
+    loads.swap(completed_loads_);
+    writes.swap(completed_writes_);
+  }
+  for (const LoadCompletion& completion : loads) {
+    complete_load(completion);
+  }
+  for (WriteCompletion& result : writes) {
+    finalize_host_blocks(result.success,
+                         std::move(result.host_blocks),
+                         result.block_types,
+                         *host_managers_[result.dp_rank]);
+    result.lease.reset();
+  }
+}
+
+void HostPrefixCache::release_match(Sequence* sequence) {
   CHECK(sequence != nullptr);
   KVCacheState& host_state = sequence->host_kv_state();
   host_state.reset();
   sequence->clear_host_cache_match();
 }
 
-void HostCacheRestoreCoordinator::trim(
-    Sequence* sequence,
-    const HostCacheRestorePoint& selected_restore) {
+void HostPrefixCache::trim(Sequence* sequence,
+                           const HostCacheRestorePoint& selected_restore) {
   CHECK(sequence != nullptr);
   const int32_t dp_rank = sequence->dp_rank();
   const size_t restore_tokens = selected_restore.restore_target_tokens;
@@ -217,37 +318,15 @@ void HostCacheRestoreCoordinator::trim(
   sequence->set_host_cache_restore(restore_tokens, selected_restore.copy_units);
 }
 
-bool HostCacheRestoreCoordinator::allocate(Sequence* sequence,
-                                           size_t num_tokens) {
-  CHECK(sequence != nullptr);
+void HostPrefixCache::prepare_load(
+    Sequence* sequence,
+    size_t restore_tokens,
+    const std::map<BlockType, size_t>& previous_device_cached_blocks) {
   const int32_t dp_rank = sequence->dp_rank();
-  if (needs_probe(sequence)) {
-    allocate_shared(sequence);
-  }
-
-  const size_t restore_tokens = sequence->kv_cache_tokens_num();
   KVCacheState& hbm_state = sequence->kv_state();
-  CHECK_LE(hbm_state.kv_cache_tokens_num(), restore_tokens);
-  CHECK_LE(restore_tokens, num_tokens);
-  const std::map<BlockType, size_t> previous_hbm_cached_blocks =
-      hbm_state.num_cached_blocks();
-
-  auto* composite = device_managers_[dp_rank].get();
-  const bool already_restoring = restoring_sequences_.contains(sequence);
-  const bool cache_prefix =
-      !already_restoring && restore_tokens == hbm_state.kv_cache_tokens_num();
-  if (!composite->allocate_sequence(sequence, num_tokens, cache_prefix)) {
-    release_host_match(sequence);
-    return false;
-  }
-
   KVCacheState& host_state = sequence->host_kv_state();
-  auto* host_manager = host_managers_[dp_rank].get();
-  if (host_manager != nullptr &&
-      !host_manager->allocate_sequence(sequence, num_tokens)) {
-    host_manager->release_out_of_window_for_sequence(sequence);
-  }
-
+  const auto* host_manager = host_managers_[dp_rank].get();
+  const bool already_restoring = is_loading(sequence);
   std::vector<Block> restore_blocks;
   if (host_manager != nullptr && !already_restoring) {
     const size_t host_cached_tokens = host_state.kv_cache_tokens_num();
@@ -302,9 +381,9 @@ bool HostCacheRestoreCoordinator::allocate(Sequence* sequence,
         const size_t block_size = entry.leaf->block_size();
         std::vector<Block>* host_blocks = host_state.mutable_blocks(type);
         std::vector<Block>* hbm_blocks = hbm_state.mutable_blocks(type);
-        const auto hbm_matched_it = previous_hbm_cached_blocks.find(type);
+        const auto hbm_matched_it = previous_device_cached_blocks.find(type);
         const size_t begin_block =
-            hbm_matched_it == previous_hbm_cached_blocks.end()
+            hbm_matched_it == previous_device_cached_blocks.end()
                 ? 0
                 : hbm_matched_it->second;
         const size_t host_matched_blocks = host_state.num_cached_blocks(type);
@@ -334,7 +413,7 @@ bool HostCacheRestoreCoordinator::allocate(Sequence* sequence,
   }
   auto lease = sequence->retain_host_restore_blocks(std::move(restore_blocks));
   if (lease != nullptr) {
-    restoring_sequences_.emplace(sequence, lease);
+    loading_sequences_.emplace(sequence, lease);
     std::erase_if(host_restore_leases_,
                   [](const auto& prior) { return prior.expired(); });
     host_restore_leases_.reserve(host_restore_leases_.size() + 1);
@@ -343,12 +422,11 @@ bool HostCacheRestoreCoordinator::allocate(Sequence* sequence,
   CHECK_GE(hbm_state.current_max_tokens_capacity(), restore_tokens);
   hbm_state.set_kv_cache_tokens_num(restore_tokens);
   sequence->clear_host_cache_match();
-  return true;
 }
 
-void HostCacheRestoreCoordinator::allocate_shared(Sequence* sequence) {
+void HostPrefixCache::match(Sequence* sequence) {
   CHECK(sequence != nullptr);
-  if (!needs_probe(sequence)) {
+  if (!needs_match(sequence)) {
     return;
   }
 
@@ -450,7 +528,7 @@ void HostCacheRestoreCoordinator::allocate_shared(Sequence* sequence) {
   }
 }
 
-HostCacheRestorePoint HostCacheRestoreCoordinator::select_restore(
+HostCacheRestorePoint HostPrefixCache::select_load(
     Sequence* sequence,
     size_t max_copy_units) const {
   CHECK(sequence != nullptr);
@@ -524,7 +602,7 @@ HostCacheRestorePoint HostCacheRestoreCoordinator::select_restore(
                                /*copy_units=*/selected_copy_units};
 }
 
-bool HostCacheRestoreCoordinator::needs_probe(Sequence* sequence) const {
+bool HostPrefixCache::needs_match(Sequence* sequence) const {
   if (!device_managers_.front()->options().enable_prefix_cache() ||
       sequence == nullptr) {
     return false;
@@ -549,51 +627,50 @@ bool HostCacheRestoreCoordinator::needs_probe(Sequence* sequence) const {
   return !sequence->host_kv_state().prefix_cache_matched();
 }
 
-void HostCacheRestoreCoordinator::complete_restore(
-    const RestoreCompletion& completion) {
+void HostPrefixCache::complete_load(const LoadCompletion& completion) {
   CHECK(completion.success)
       << "Host KV restore failed: dp_rank=" << completion.dp_rank
       << ", batch_id=" << completion.batch_id;
-  auto& per_dp = inflight_restores_[completion.dp_rank];
+  auto& per_dp = inflight_loads_[completion.dp_rank];
   auto batch = per_dp.find(completion.batch_id);
   CHECK(batch != per_dp.end());
-  std::vector<RestoringSequence> restored = std::move(batch->second);
+  std::vector<LoadingSequence> restored = std::move(batch->second);
   per_dp.erase(batch);
   auto* composite = device_managers_[completion.dp_rank].get();
-  for (const RestoringSequence& restore : restored) {
-    auto active = restoring_sequences_.find(restore.sequence);
-    if (active == restoring_sequences_.end() ||
+  for (const LoadingSequence& restore : restored) {
+    auto active = loading_sequences_.find(restore.sequence);
+    if (active == loading_sequences_.end() ||
         active->second.lock() != restore.lease) {
       continue;
     }
-    restoring_sequences_.erase(active);
+    loading_sequences_.erase(active);
     // Input construction can already have advanced the cursor for an
     // unfinished forward while schedule overlap drains this completion.
     composite->publish_prefix_up_to(restore.sequence, restore.restore_tokens);
   }
 }
 
-void HostCacheRestoreCoordinator::dispatch(int32_t dp_rank, uint64_t batch_id) {
+void HostPrefixCache::submit_loads(int32_t dp_rank, uint64_t batch_id) {
   auto& pending_loads = pending_loads_[dp_rank];
   CHECK(!pending_loads.empty());
   CHECK(transfer_coordinator_ != nullptr);
-  auto [batch, inserted] = inflight_restores_[dp_rank].try_emplace(batch_id);
+  auto [batch, inserted] = inflight_loads_[dp_rank].try_emplace(batch_id);
   CHECK(inserted) << "Duplicate Host restore batch id " << batch_id;
-  std::vector<RestoringSequence>& restoring = batch->second;
-  restoring.reserve(restoring_sequences_.size());
+  std::vector<LoadingSequence>& restoring = batch->second;
+  restoring.reserve(loading_sequences_.size());
   std::unordered_set<Sequence*> retained_sequences;
-  retained_sequences.reserve(restoring_sequences_.size());
+  retained_sequences.reserve(loading_sequences_.size());
   std::vector<BlockTransferInfo> transfer_infos;
   transfer_infos.reserve(pending_loads.size());
   for (PendingLoadTransfer& pending : pending_loads) {
     // Each sequence contributes several blocks, but its lease is retained
     // once per dispatched batch and survives cancellation or batch retirement.
     if (retained_sequences.insert(pending.sequence).second) {
-      auto active = restoring_sequences_.find(pending.sequence);
-      CHECK(active != restoring_sequences_.end());
+      auto active = loading_sequences_.find(pending.sequence);
+      CHECK(active != loading_sequences_.end());
       auto lease = active->second.lock();
       CHECK(lease != nullptr);
-      restoring.emplace_back(RestoringSequence{
+      restoring.emplace_back(LoadingSequence{
           pending.sequence, pending.restore_tokens, std::move(lease)});
     }
     transfer_infos.emplace_back(std::move(pending.transfer_info));
@@ -617,11 +694,11 @@ void HostCacheRestoreCoordinator::dispatch(int32_t dp_rank, uint64_t batch_id) {
                         });
         CHECK(success) << "Host KV restore failed: dp_rank=" << dp_rank
                        << ", batch_id=" << batch_id;
-        KVCacheManager::PrefetchCompletionCallback notify;
+        CompletionCallback notify;
         {
           std::lock_guard<std::mutex> lock(completion_mutex_);
-          completions_.emplace_back(
-              RestoreCompletion{dp_rank, batch_id, success});
+          completed_loads_.emplace_back(
+              LoadCompletion{dp_rank, batch_id, success});
           notify = completion_callback_;
         }
         if (notify) {
@@ -631,27 +708,20 @@ void HostCacheRestoreCoordinator::dispatch(int32_t dp_rank, uint64_t batch_id) {
       .ensure([tracked = std::move(tracked)]() mutable { tracked.reset(); });
 }
 
-bool HostCacheRestoreCoordinator::is_restoring(Sequence* sequence) const {
-  return restoring_sequences_.contains(sequence);
+bool HostPrefixCache::is_loading(Sequence* sequence) const {
+  return loading_sequences_.contains(sequence);
 }
 
-bool HostCacheRestoreCoordinator::cancel(Sequence* sequence) {
+bool HostPrefixCache::cancel_load(Sequence* sequence) {
   auto& pending = pending_loads_[sequence->dp_rank()];
   const size_t count = pending.size();
   std::erase_if(pending, [sequence](const PendingLoadTransfer& load) {
     return load.sequence == sequence;
   });
-  return restoring_sequences_.erase(sequence) > 0 || pending.size() != count;
+  return loading_sequences_.erase(sequence) > 0 || pending.size() != count;
 }
 
-bool HostCacheRestoreCoordinator::has_pending() const {
-  return transfers_.has_pending() ||
-         std::any_of(host_restore_leases_.begin(),
-                     host_restore_leases_.end(),
-                     [](const auto& lease) { return !lease.expired(); });
-}
-
-void HostCacheRestoreCoordinator::dispatch(BatchGroup& batches) {
+void HostPrefixCache::submit_loads(BatchGroup& batches) {
   for (size_t rank = 0; rank < pending_loads_.size(); ++rank) {
     if (pending_loads_[rank].empty()) {
       continue;
@@ -659,33 +729,169 @@ void HostCacheRestoreCoordinator::dispatch(BatchGroup& batches) {
     CHECK_LT(rank, batches.size())
         << "Missing batch for pending H2D transfer at dp_rank=" << rank;
     batches[rank].set_batch_id();
-    dispatch(static_cast<int32_t>(rank), batches[rank].batch_id());
+    submit_loads(static_cast<int32_t>(rank), batches[rank].batch_id());
   }
 }
 
-void HostCacheRestoreCoordinator::set_completion_callback(
-    KVCacheManager::PrefetchCompletionCallback callback) {
-  KVCacheManager::PrefetchCompletionCallback notify;
-  {
-    std::lock_guard<std::mutex> lock(completion_mutex_);
-    completion_callback_ = std::move(callback);
-    if (!completions_.empty()) {
-      notify = completion_callback_;
+void HostPrefixCache::save(Sequence* sequence) {
+  if (is_loading(sequence)) {
+    return;
+  }
+  const int32_t dp_rank = sequence->dp_rank();
+  const auto* host_manager = host_managers_[dp_rank].get();
+  if (host_manager == nullptr ||
+      !host_manager->options().enable_prefix_cache()) {
+    return;
+  }
+
+  KVCacheState& hbm_state = sequence->kv_state();
+  const size_t completed_tokens = hbm_state.kv_cache_tokens_num();
+  KVCacheState& host_state = sequence->host_kv_state();
+  for (const auto& [type, entry] : host_manager->leaf_entries()) {
+    std::vector<Block>* hbm_blocks = hbm_state.mutable_blocks(type);
+    std::vector<Block>* host_blocks = host_state.mutable_blocks(type);
+    const size_t block_size = entry.leaf->block_size();
+    if (type == BlockType::LINEAR) {
+      if (!sequence->is_prefill_stage() || hbm_blocks->size() < 2) {
+        continue;
+      }
+      const size_t checkpoint_count =
+          hbm_state.num_cached_blocks(BlockType::LINEAR);
+      if (checkpoint_count == 0 || checkpoint_count > host_blocks->size()) {
+        continue;
+      }
+      const Block& hbm_block = hbm_blocks->front();
+      Block& host_destination = (*host_blocks)[checkpoint_count - 1];
+      if (!hbm_block.is_valid() || !host_destination.is_valid() ||
+          host_destination.is_shared()) {
+        continue;
+      }
+      host_destination.set_hash_value(hbm_block.get_immutable_hash_value());
+      auto pair = std::make_shared<HostPrefixWrite>(
+          HostPrefixWrite{/*src=*/hbm_block,
+                          /*dst=*/std::move(host_destination),
+                          /*block_type=*/BlockType::LINEAR});
+      pending_writes_[dp_rank].enqueue(std::move(pair));
+      continue;
+    }
+
+    size_t completed_blocks = completed_tokens / block_size;
+    const size_t num_lookahead_tokens =
+        entry.leaf->options().num_lookahead_tokens();
+    const bool needs_sequence_hash = !entry.supports_prefix_cache;
+    Slice<XXH3Key> hashes;
+    if (needs_sequence_hash) {
+      hashes = sequence->block_hashes(static_cast<uint32_t>(block_size),
+                                      num_lookahead_tokens);
+      completed_blocks = std::min(completed_blocks, hashes.size());
+    } else if (num_lookahead_tokens) {
+      completed_blocks = std::min(
+          completed_blocks,
+          num_hash_blocks(num_lookahead_tokens,
+                          sequence->hash_tokens(num_lookahead_tokens).size(),
+                          block_size));
+    }
+    const size_t comparable_blocks =
+        std::min({hbm_blocks->size(), host_blocks->size(), completed_blocks});
+    // Cached HBM blocks have an extra prefix-cache reference.
+    const uint32_t expected_hbm_refs = needs_sequence_hash ? 1 : 2;
+    for (size_t i = 0; i < comparable_blocks; ++i) {
+      Block& hbm_block = (*hbm_blocks)[i];
+      Block& host_block = (*host_blocks)[i];
+      if (hbm_block.ref_count() != expected_hbm_refs ||
+          host_block.ref_count() != 1) {
+        continue;
+      }
+      // Prefix-capable leaves already carry the hasher's identity stamp.
+      // Decode SWA has no device stamp, so derive its Host/Store key from
+      // the sequence for both ordinary and MTP hashers.
+      host_block.set_hash_value(needs_sequence_hash
+                                    ? hashes[i].data
+                                    : hbm_block.get_immutable_hash_value());
+      auto pair = std::make_shared<HostPrefixWrite>(
+          HostPrefixWrite{/*src=*/hbm_block,
+                          /*dst=*/std::move(host_block),
+                          /*block_type=*/type});
+      pending_writes_[dp_rank].enqueue(std::move(pair));
     }
   }
-  if (notify) {
-    notify();
-  }
 }
 
-void HostCacheRestoreCoordinator::drain_completions() {
-  std::deque<RestoreCompletion> completed;
-  {
-    std::lock_guard<std::mutex> lock(completion_mutex_);
-    completed.swap(completions_);
-  }
-  for (const RestoreCompletion& completion : completed) {
-    complete_restore(completion);
+void HostPrefixCache::submit_writes() {
+  for (size_t rank = 0; rank < pending_writes_.size(); ++rank) {
+    const size_t queued = pending_writes_[rank].size_approx();
+    std::vector<BlockTransferInfo> transfer_infos;
+    std::vector<Block> retained_blocks;
+    std::vector<Block> host_blocks;
+    std::vector<BlockType> block_types;
+    transfer_infos.reserve(queued);
+    retained_blocks.reserve(queued * 2);
+    host_blocks.reserve(queued);
+    block_types.reserve(queued);
+    std::shared_ptr<HostPrefixWrite> pair;
+    while (pending_writes_[rank].try_dequeue(pair)) {
+      transfer_infos.emplace_back(pair->src.id(),
+                                  pair->dst.id(),
+                                  pair->dst.get_immutable_hash_value(),
+                                  TransferType::D2H2G,
+                                  pair->block_type);
+      block_types.emplace_back(pair->block_type);
+      retained_blocks.emplace_back(std::move(pair->src));
+      retained_blocks.emplace_back(pair->dst);
+      host_blocks.emplace_back(std::move(pair->dst));
+      pair.reset();
+    }
+    if (transfer_infos.empty()) {
+      continue;
+    }
+
+    auto lease =
+        std::make_shared<KVCacheBlockLease>(std::move(retained_blocks));
+    auto tracked = transfers_.track();
+    const size_t expected_count = transfer_infos.size();
+    CHECK(transfer_coordinator_ != nullptr);
+    folly::collectAll(transfer_coordinator_->transfer_kv_blocks(
+                          static_cast<uint32_t>(rank), transfer_infos))
+        .via(&folly::InlineExecutor::instance())
+        .thenValue([this,
+                    rank,
+                    expected_count,
+                    host_blocks = std::move(host_blocks),
+                    block_types = std::move(block_types),
+                    lease = std::move(lease)](
+                       std::vector<folly::Try<uint32_t>>&& results) mutable {
+          bool success = !results.empty();
+          if (results.empty()) {
+            LOG(ERROR) << "Offload copy returned no worker acknowledgements";
+          }
+          for (const auto& result : results) {
+            if (result.hasException()) {
+              LOG(ERROR) << "Offload RPC failed: " << result.exception().what();
+              success = false;
+              continue;
+            }
+            if (result.value() != expected_count) {
+              LOG(ERROR) << "Offload copy fail, expected " << expected_count
+                         << ", got " << result.value();
+              success = false;
+            }
+          }
+          CompletionCallback notify;
+          {
+            std::lock_guard<std::mutex> lock(completion_mutex_);
+            completed_writes_.emplace_back(
+                WriteCompletion{static_cast<int32_t>(rank),
+                                success,
+                                std::move(host_blocks),
+                                std::move(block_types),
+                                std::move(lease)});
+            notify = completion_callback_;
+          }
+          if (notify) {
+            notify();
+          }
+        })
+        .ensure([tracked = std::move(tracked)]() mutable { tracked.reset(); });
   }
 }
 

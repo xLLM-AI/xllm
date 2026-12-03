@@ -50,8 +50,9 @@ class KVCacheState {
   // when `new_target <= kv_cache_tokens_num_`. CHECK-fails when `new_target`
   // exceeds current_max_tokens_capacity() -- callers must clamp before calling.
   // CHECK-fails when the counter is already past capacity (drift detection).
-  // Used by the host-cache H2D restore path in HierarchyBlockManagerPool where
-  // the "up to" semantics naturally arise from mismatched host/device counters.
+  // Used by the host-cache H2D restore path in HostPrefixCache
+  // where the "up to" semantics naturally arise from mismatched host/device
+  // counters.
   void incr_kv_cache_tokens_num_up_to(size_t new_target);
 
   // Register layout identity before mounting resources. A legacy binding is

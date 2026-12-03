@@ -24,8 +24,8 @@ limitations under the License.
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/request/request.h"
 #include "core/framework/request/sequence.h"
-#include "core/kv_cache/manager/composite_block_manager.h"
-#include "core/kv_cache/manager/hierarchy_block_manager_pool.h"
+#include "core/kv_cache/block/composite_block_manager.h"
+#include "core/kv_cache/manager/block_manager_pool.h"
 #include "core/kv_cache/transfer/kv_transfer_coordinator_base.h"
 #include "core/util/hash_util.h"
 #include "framework/block/grouped_cache_test_utils.h"
@@ -365,7 +365,12 @@ TEST(HierarchyMtpPrefixCacheTest, KeepsCoordinatorAliveForPoolLifetime) {
   auto coordinator = std::make_shared<CacheTransferCoordinator>();
   std::weak_ptr<KVTransferCoordinatorBase> weak_coordinator = coordinator;
   {
-    HierarchyBlockManagerPool pool(hierarchy_mtp_options(), coordinator);
+    BlockManagerPool pool(hierarchy_mtp_options(),
+                          /*dp_size=*/1,
+                          /*page_allocator=*/nullptr,
+                          std::nullopt,
+                          std::nullopt,
+                          coordinator);
     coordinator.reset();
     EXPECT_FALSE(weak_coordinator.expired());
   }
@@ -374,7 +379,12 @@ TEST(HierarchyMtpPrefixCacheTest, KeepsCoordinatorAliveForPoolLifetime) {
 
 TEST(HierarchyMtpPrefixCacheTest, RestoresEveryBlockProvenByStoreHash) {
   auto coordinator = std::make_shared<CacheTransferCoordinator>();
-  HierarchyBlockManagerPool pool(hierarchy_mtp_options(), coordinator);
+  BlockManagerPool pool(hierarchy_mtp_options(),
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        coordinator);
   const std::vector<int32_t> tokens(33, 7);
   auto request = make_mtp_request(tokens);
   Sequence* sequence = request->sequences().front().get();
@@ -403,7 +413,12 @@ TEST(HierarchyMtpPrefixCacheTest, RestoresEveryBlockProvenByStoreHash) {
 
 TEST(HierarchyMtpPrefixCacheTest, StoreDoesNotQueryWithoutNextToken) {
   auto coordinator = std::make_shared<CacheTransferCoordinator>();
-  HierarchyBlockManagerPool pool(hierarchy_mtp_options(), coordinator);
+  BlockManagerPool pool(hierarchy_mtp_options(),
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        coordinator);
   auto request = make_mtp_request(std::vector<int32_t>(16, 7));
   bool request_done = false;
   pool.prefetch_from_storage(request, [&](std::shared_ptr<Request> completed) {
@@ -457,7 +472,12 @@ TEST(TypedMtpPrefixCacheTest, DecodeOffloadWaitsForCompletedLookahead) {
   auto coordinator = std::make_shared<CacheTransferCoordinator>();
   BlockManagerPool::Options options = typed_hierarchy_options();
   options.instance_is_decode(true);
-  HierarchyBlockManagerPool pool(options, coordinator);
+  BlockManagerPool pool(options,
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        coordinator);
   Sequence sequence = make_mtp_sequence(std::vector<int32_t>(16, 7));
   sequence.kv_state().set_kv_cache_tokens_num(16);
   ASSERT_TRUE(pool.allocate(&sequence, /*num_tokens=*/16));
@@ -471,7 +491,12 @@ TEST(TypedMtpPrefixCacheTest, DecodeOffloadUsesConfirmedMtpIdentity) {
   auto coordinator = std::make_shared<CacheTransferCoordinator>();
   BlockManagerPool::Options options = typed_hierarchy_options();
   options.instance_is_decode(true);
-  HierarchyBlockManagerPool pool(options, coordinator);
+  BlockManagerPool pool(options,
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        coordinator);
   Sequence sequence = make_mtp_sequence(std::vector<int32_t>(16, 7));
   sequence.kv_state().set_kv_cache_tokens_num(16);
   ASSERT_TRUE(pool.allocate(&sequence, /*num_tokens=*/16));
@@ -499,7 +524,12 @@ TEST(TypedPrefixCacheTest, DecodeOffloadUsesContentIdentityWithoutDeviceStamp) {
   BlockManagerPool::Options options = typed_hierarchy_options();
   options.instance_is_decode(/*value=*/true);
   options.num_lookahead_tokens(/*value=*/0);
-  HierarchyBlockManagerPool pool(options, coordinator);
+  BlockManagerPool pool(options,
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        coordinator);
   const PrefixHash unstamped_hash{};
   XXH3Key previous_hash(unstamped_hash.data());
   for (int32_t token : {7, 8}) {
@@ -533,7 +563,12 @@ TEST(TypedPrefixCacheTest, DecodeOffloadUsesContentIdentityWithoutDeviceStamp) {
 TEST(HierarchyMtpPrefixCacheTest,
      OffloadPreservesDeviceStampAndCompletedBoundary) {
   auto coordinator = std::make_shared<CacheTransferCoordinator>();
-  HierarchyBlockManagerPool pool(hierarchy_mtp_options(), coordinator);
+  BlockManagerPool pool(hierarchy_mtp_options(),
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        coordinator);
   Sequence sequence = make_mtp_sequence(std::vector<int32_t>(16, 7));
   ASSERT_TRUE(pool.allocate(&sequence, /*num_tokens=*/16));
   sequence.kv_state().set_kv_cache_tokens_num(16);
@@ -560,7 +595,12 @@ TEST(HierarchyMtpPrefixCacheTest,
 
 TEST(HierarchyMtpPrefixCacheTest, HostMatchRejectsDifferentNextToken) {
   auto coordinator = std::make_shared<CacheTransferCoordinator>();
-  HierarchyBlockManagerPool pool(hierarchy_mtp_options(), coordinator);
+  BlockManagerPool pool(hierarchy_mtp_options(),
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        coordinator);
   const std::vector<int32_t> tokens(33, 7);
   auto source = make_mtp_request(tokens);
   bool source_done = false;
@@ -592,7 +632,12 @@ TEST(HierarchyMtpPrefixCacheTest, HostMatchRejectsDifferentNextToken) {
 
 TEST(TypedMtpPrefixCacheTest, StoreQueriesOnlyCompleteDependencyUnits) {
   auto coordinator = std::make_shared<CacheTransferCoordinator>();
-  HierarchyBlockManagerPool pool(typed_hierarchy_options(), coordinator);
+  BlockManagerPool pool(typed_hierarchy_options(),
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        coordinator);
   auto exact = make_mtp_request(std::vector<int32_t>(2048, 7));
   bool exact_done = false;
   pool.prefetch_from_storage(exact, [&](std::shared_ptr<Request> completed) {
