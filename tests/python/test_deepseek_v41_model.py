@@ -1193,7 +1193,7 @@ def test_decoder_bounded_replay_keeps_full_source_rows_and_sample_addresses(enab
     backend = _make_csa2_backend(lm.cfg, device, decoder_swa_start_layer=4 if enabled else None)
     caches = _allocate_v41_layer_caches(lm.cfg, 2, torch.float32, device, reserve_token_sink=True)
     backend.bind_kv_caches(caches)
-    full = lm.cfg.window_size + extra_rows
+    full = lm.cfg.sliding_window + extra_rows
     lengths = [full, 2]
     layer_rows: list[int] = []
     source_kv_rows: list[int] = []
@@ -2477,7 +2477,7 @@ def test_native_target_graph_reuses_tables_across_kv_lengths() -> None:
     # Use the production A3 cache layout with CPU metadata so this also runs in CI.
     backend = Csa2AttentionBackend(
         compress_ratios=[1, 2, 0],
-        window_size=128,
+        sliding_window=128,
         n_layers=3,
         num_heads=32,
         attn_head_dim=512,
@@ -2554,7 +2554,7 @@ def test_native_target_graph_reuses_tables_across_kv_lengths() -> None:
 def test_csa2_graph_metadata_reuses_tables_with_live_positions_and_lengths(decoder_swa_start_layer: int | None) -> None:
     cfg = DeepseekV41Config.from_dict(_DSV41_FORWARD_CONFIG)
     backend = _make_csa2_backend(cfg, decoder_swa_start_layer=decoder_swa_start_layer)
-    page = cfg.window_size
+    page = cfg.sliding_window
     tables = backend.create_graph_block_tables(2, 2 * page, 2)
     tables[0][0] = torch.tensor([3, 4], dtype=torch.int32)
     for table in tables[1:]:

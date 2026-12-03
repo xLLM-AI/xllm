@@ -708,7 +708,7 @@ void ForwardInputBuilder::process_single_sequence(int32_t seq_index,
     const bool replay =
         start.has_value() && n_kv_cache_tokens < kv.shared_tokens_num();
     auto& input = state.swa_replay;
-    const uint32_t window = static_cast<uint32_t>(args_->window_size());
+    const uint32_t window = static_cast<uint32_t>(args_->sliding_window());
     input.decoder_starts.push_back(
         sequence->is_prefill_stage()
             ? static_cast<int32_t>(n_tokens - std::min(n_tokens, window))

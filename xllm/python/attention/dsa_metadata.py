@@ -246,7 +246,11 @@ def build_deepseek_v41_cache_config(
                 entries.extend((swa, swa))
         else:
             entries = [swa]
-        swa_group = decoder_swa_group if decoder_swa_start_layer is not None and layer_id >= decoder_swa_start_layer else groups[swa]
+        swa_group = (
+            decoder_swa_group
+            if decoder_swa_start_layer is not None and layer_id >= decoder_swa_start_layer
+            else groups[swa]
+        )
         caches_info.append([DSACacheInfo(swa_group if key == swa else groups[key], *key) for key in entries])
     return caches_info, group_infos
 

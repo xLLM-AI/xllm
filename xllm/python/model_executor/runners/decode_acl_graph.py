@@ -2233,7 +2233,9 @@ class DecodeAclGraphRunner(AclGraphRunner):
 
     def _windowed_page_capacity(self) -> int | None:
         backend = self.attention_backend
-        if self._private_swa_window or (isinstance(backend, NpuPagedAttentionBackend) and not backend.is_mla and backend.sliding_window > 0):
+        if self._private_swa_window or (
+            isinstance(backend, NpuPagedAttentionBackend) and not backend.is_mla and backend.sliding_window > 0
+        ):
             page_size = self._logical_page_size
             return max(1, (self.max_model_len + page_size - 1) // page_size)
         return None

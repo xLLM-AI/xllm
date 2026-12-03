@@ -1184,7 +1184,7 @@ class DeepseekV41Model(nn.Module):
         if not starts:
             # Synthetic profiler batches have no request prompt boundaries.
             starts = (
-                [max(0, end - self.cfg.window_size) for end in dsa.seq_lens_kv_host]
+                [max(0, end - self.cfg.sliding_window) for end in dsa.seq_lens_kv_host]
                 if metadata.is_prefill or metadata.is_chunked_prefill
                 else [-1] * len(dsa.seq_lens_q_host)
             )

@@ -456,7 +456,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             self.uses_device_length_indexer
             and self.native_mla_full_topk
             and self.head_dim == 512
-            and self.window_size == 128
+            and self.sliding_window == 128
             and self.dtype in (torch.bfloat16, torch.float16)
             and all(cache.swa is not None and cache.swa.dtype == self.dtype for cache in kv_caches)
             and all(cache.key is not None and cache.key.dtype == self.dtype for cache in indexed)
@@ -606,7 +606,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
                 max_seqlen_kv=query.empty,
                 max_seqlen_q=query.max_length,
                 max_query_len=prepared.query_width,
-                max_seq_len=self.window_size + prepared.query_width,
+                max_seq_len=self.sliding_window + prepared.query_width,
                 input_positions=metadata.dsa_positions,
                 c4_pad_positions=query.empty,
                 c128_pad_positions=query.empty,
@@ -778,7 +778,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             dsa is not None
             and dsa.is_acl_graph
             and dsa.query_aligned_token_slots
-            and self.window_size == 128
+            and self.sliding_window == 128
             and value.ndim == 2
             and value.size(1) == 512
         ):
@@ -849,7 +849,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             self.uses_a3_cache_precision
             and mode.compress_ratio == 0
             and self.head_dim == 512
-            and self.window_size == 128
+            and self.sliding_window == 128
             and q.dtype in (torch.bfloat16, torch.float16)
         ):
             return self._fused_swa(q, kv, layer, dsa, mapping, shared, cache_written=ctx.swa_cache_written)
@@ -880,7 +880,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             and cmp_indices.numel()
             and self.uses_a3_cache_precision
             and q.size(-1) == 512
-            and self.window_size == 128
+            and self.sliding_window == 128
             and q.dtype in (torch.bfloat16, torch.float16)
             and layer_cache.swa.dtype == q.dtype
             and shared.key_cache is not None
@@ -1036,7 +1036,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
                 max_seqlen_cmp_kv=0,
                 cmp_topk=0,
                 cmp_ratio=0,
-                window_size=self.window_size,
+                window_size=self.sliding_window,
             )
         sinks = layer.attn_sink.float() if layer.attn_sink_loaded else None
         output = sparse_flash_mla(
@@ -1054,7 +1054,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             metadata=shared.swa_metadata,
             softmax_scale=self.scale,
             cmp_ratio=0,
-            window_size=self.window_size,
+            window_size=self.sliding_window,
         )
         if packed_prefill:
             slots, kv = shared.last_swa_writes(slots, kv, cache.numel() // self.head_dim)
@@ -1076,7 +1076,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         if not batch or not q.size(0) or q.size(0) % batch:
             raise ValueError("private SWA windows require equally sized query blocks")
         width = q.size(0) // batch
-        window = self.window_size
+        window = self.sliding_window
         span = window + width
         ring = self._kv_caches[layer.layer_id].swa
         metadata = shared.private_swa
@@ -1172,7 +1172,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
                 self._committed_capacity(dsa, ratio, dsa.seq_lens),
                 cmp_indices.size(-1),
                 ratio,
-                self.window_size,
+                self.sliding_window,
             )
             shared.compressed_mla_metadata[ratio] = metadata
         sinks = layer.attn_sink.float() if layer.attn_sink_loaded else None
@@ -1191,7 +1191,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             metadata,
             self.scale,
             ratio,
-            self.window_size,
+            self.sliding_window,
         )
 
     def _pack_swa_prefill(
@@ -1215,7 +1215,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         history_ends = [max(0, length - query_len) for length, query_len in zip(dsa.seq_lens_kv_host, q_lens)]
         floors = dsa.swa_history_floors or (0,) * len(q_lens)
         history_lens = [
-            min(max(0, end - floor), self.window_size - 1) for end, floor in zip(history_ends, floors, strict=True)
+            min(max(0, end - floor), self.sliding_window - 1) for end, floor in zip(history_ends, floors, strict=True)
         ]
         kv_lens = [
             past + min(query_len, length) for past, query_len, length in zip(history_lens, q_lens, dsa.seq_lens_kv_host)
@@ -1249,7 +1249,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         else:
             packed = cache.new_zeros((block_start, block_size, 1, self.head_dim))
             flat_cache = cache.view(-1, self.head_dim)
-            history_offsets = torch.arange(self.window_size - 1, device=cache.device)
+            history_offsets = torch.arange(self.sliding_window - 1, device=cache.device)
             token_start = 0
             for seq, (query_len, past, end, length, blocks) in enumerate(
                 zip(q_lens, history_lens, history_ends, kv_lens, block_counts)
@@ -1816,10 +1816,10 @@ class Csa2AttentionBackend(DsaAttentionBackend):
 
     def _reference_topk_indices(self, selected: torch.Tensor, q_lens: list[int]) -> torch.Tensor:
         if max(q_lens) == 1:
-            return torch.where(selected >= 0, selected + self.window_size + 1, -1)
+            return torch.where(selected >= 0, selected + self.sliding_window + 1, -1)
         indices_per_request = selected.squeeze(1).split(q_lens)
         picks = [
-            torch.where(indices >= 0, indices + self.window_size + q_len, -1)
+            torch.where(indices >= 0, indices + self.sliding_window + q_len, -1)
             for indices, q_len in zip(indices_per_request, q_lens, strict=True)
         ]
         return torch.nn.utils.rnn.pad_sequence(picks, batch_first=True, padding_value=-1)
@@ -1947,17 +1947,17 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         lengths = ctx_lens.reshape(-1, 1)
         # The current query occupies one position of the causal SWA window.
         # Its oldest cached row is outside the window and need not be gathered.
-        ring_pos = lengths - 1 + torch.arange(1 - self.window_size, 0, device=q.device)
+        ring_pos = lengths - 1 + torch.arange(1 - self.sliding_window, 0, device=q.device)
         live_ring = ring_pos >= 0
         if swa_cache is None or swa_table is None:
-            ring = kv.new_zeros((batch, self.window_size - 1, head_dim))
+            ring = kv.new_zeros((batch, self.sliding_window - 1, head_dim))
         else:
             slots = _cache_slots(swa_table, owners, ring_pos.clamp_min(0), swa_cache.size(1))
             ring = swa_cache.view(-1, head_dim).index_select(0, slots.flatten()).view(batch, -1, head_dim)
 
         # The indexer returns distinct compressed rows after the SWA span in
         # the reference layout (window + query). Invalid rows use a safe slot.
-        selected = topk.to(torch.int64) - (self.window_size + 1)
+        selected = topk.to(torch.int64) - (self.sliding_window + 1)
         committed = torch.div(lengths, ratio, rounding_mode="floor")
         live_keys = (selected >= 0) & (selected < capacity) & (selected < committed)
         positions = torch.where(live_keys, selected, 0)
