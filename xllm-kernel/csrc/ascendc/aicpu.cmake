@@ -8,10 +8,12 @@ find_library(aicpu_context NAMES libaicpu_context.a
     HINTS "${cann}/lib64" "${cann}/ops_base/lib64" NO_DEFAULT_PATH REQUIRED)
 find_library(aicpu_protobuf NAMES libbase_ascend_protobuf.a
     HINTS "${cann}/lib64" "${cann}/ops_base/lib64" NO_DEFAULT_PATH REQUIRED)
-set(aicpu_library "${CMAKE_CURRENT_BINARY_DIR}/libxllm_kernel_aicpu.so")
+# CANN 9 selects the custom AICPU library from the vendor suffix.
+set(aicpu_library "${CMAKE_CURRENT_BINARY_DIR}/libmath_aicpu_kernels.so")
 set(aicpu_config "${CMAKE_CURRENT_BINARY_DIR}/cust_aicpu_kernel.json")
 set(aicpu_json "{}")
-foreach(component quant_lightning_indexer_metadata sparse_attn_sharedkv_metadata)
+set(aicpu_components quant_lightning_indexer_metadata sparse_attn_sharedkv_metadata ${v41_aicpu_components})
+foreach(component IN LISTS aicpu_components)
     set(directory "${CMAKE_CURRENT_LIST_DIR}/${component}/op_kernel_aicpu")
     list(APPEND aicpu_sources "${directory}/${component}_aicpu.cpp")
     list(APPEND aicpu_headers "${directory}/${component}_aicpu.h")
@@ -40,6 +42,7 @@ add_custom_command(
     DEPENDS
         ${aicpu_sources}
         ${aicpu_headers}
+        ${v41_aicpu_headers}
         "${qli_metadata}/op_kernel_aicpu/cpu_context_util.h"
         "${CMAKE_CURRENT_LIST_DIR}/sparse_attn_sharedkv/op_kernel/sparse_attn_sharedkv_metadata.h"
         "${qli}/op_kernel/quant_lightning_indexer_metadata.h"
@@ -47,6 +50,6 @@ add_custom_command(
     VERBATIM
 )
 add_custom_target(xllm_kernel_aicpu ALL DEPENDS "${aicpu_library}")
-set(cpu_destination "packages/vendors/${vendor}/op_impl/cpu")
+set(cpu_destination "packages/vendors/${vendor}_math/op_impl/cpu")
 install(FILES "${aicpu_library}" DESTINATION "${cpu_destination}/aicpu_kernel/impl")
 install(FILES "${aicpu_config}" DESTINATION "${cpu_destination}/config")

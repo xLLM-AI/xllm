@@ -42,8 +42,8 @@ constexpr int64_t BLOCK_SIZE = 32;
 constexpr int64_t REPEAT_SIZE = 256;
 constexpr int64_t UB_RESEVED_SIZE = 8192;
 constexpr int64_t DOUBLE_BUFFER = 2;
-constexpr int64_t MAX_VECTOR_REPEAT = 255;
 constexpr uint64_t M_L1_MAX_SIZE = 256;
+constexpr uint64_t CV_LOOP_K_SIZE = 1024;
 constexpr uint64_t K_MULIT_CORE_SPLIT_BASE_SIZE = 256;
 constexpr uint64_t A_L1_SIZE = 128 * 256;
 constexpr uint64_t K_L1_MAX_SIZE = 1024;
@@ -53,6 +53,16 @@ constexpr int64_t ITER_TIMES_ATTR_IDX = 1;
 constexpr int64_t HC_EPS_ATTR_IDX = 2;
 constexpr int64_t NORM_EPS_ATTR_IDX = 3;
 constexpr int64_t DEFAULT_ITER_TIMES = 20;
+constexpr int64_t SUPPORTED_HC_MULT = 4;
+constexpr int64_t SQUARE_SUM_SIZE = 16;
+constexpr int64_t MASK_PATTERN_DIM_SIZE = 16;
+constexpr int64_t PRE_POST_ROW_WORK_SCALE = 3;
+constexpr int64_t SINKHORN_ROW_WORK_SCALE = 64;
+constexpr int64_t SINKHORN_SETUP_ITER_EQUIVALENT = 4;
+constexpr int64_t SMALL_BS_THRESHOLD = 32;
+constexpr uint64_t MPMD_TILING_KEY = 0;
+constexpr uint64_t ORIGINAL_TILING_KEY = 1;
+constexpr uint64_t PREMIX_TILING_KEY = 2;
 }  // namespace
 
 ge::graphStatus HcPreVaTiling::GetPlatformInfo() {
@@ -63,7 +73,6 @@ ge::graphStatus HcPreVaTiling::GetPlatformInfo() {
                OPS_LOG_E(context_, "compile info is null"),
                return ge::GRAPH_FAILED);
     aivCoreNum_ = compileInfoPtr->coreNum;
-    aicCoreNum_ = compileInfoPtr->aicCoreNum;
     ubSize_ = compileInfoPtr->ubSize;
   } else {
     auto ascendcPlatform = platform_ascendc::PlatformAscendC(platformInfo);
@@ -73,12 +82,8 @@ ge::graphStatus HcPreVaTiling::GetPlatformInfo() {
     ascendcPlatform.GetCoreMemSize(platform_ascendc::CoreMemType::UB,
                                    ubSizePlatForm);
     ubSize_ = ubSizePlatForm;
+    socVersion_ = ascendcPlatform.GetSocVersion();
   }
-  OPS_ERR_IF(
-      aivCoreNum_ == 0 || aicCoreNum_ == 0 || ubSize_ == 0,
-      OPS_LOG_E(context_->GetNodeName(),
-                "AIV core count, AIC core count and UB size must be positive"),
-      return ge::GRAPH_FAILED);
   return ge::GRAPH_SUCCESS;
 }
 
@@ -87,67 +92,56 @@ ge::graphStatus HcPreVaTiling::GetAttr() {
   OPS_LOG_E_IF_NULL(context_, attrs, return ge::GRAPH_FAILED);
 
   auto hcMultAttr = attrs->GetAttrPointer<int64_t>(HC_MULT_ATTR_IDX);
-  const int64_t hc_mult_attribute = hcMultAttr == nullptr ? 4 : *hcMultAttr;
-  OPS_ERR_IF(hcMult_ != 4 || hc_mult_attribute != hcMult_,
-             OPS_LOG_E(context_->GetNodeName(),
-                       "x streams and hc_mult must both equal 4"),
-             return ge::GRAPH_FAILED);
+  hcMult_ = hcMultAttr == nullptr ? 4 : *hcMultAttr;
 
   auto iterTimesAttr = attrs->GetAttrPointer<int64_t>(ITER_TIMES_ATTR_IDX);
   iterTimes_ = iterTimesAttr == nullptr ? DEFAULT_ITER_TIMES : *iterTimesAttr;
-  OPS_ERR_IF(
-      iterTimes_ <= 0,
-      OPS_LOG_E(context_->GetNodeName(), "hc_sinkhorn_iters must be positive"),
-      return ge::GRAPH_FAILED);
 
   auto hcEpsAttr = attrs->GetAttrPointer<float>(HC_EPS_ATTR_IDX);
   hcEps_ = hcEpsAttr == nullptr ? 1e-6 : *hcEpsAttr;
 
   auto normEpsAttr = attrs->GetAttrPointer<float>(NORM_EPS_ATTR_IDX);
   normEps_ = normEpsAttr == nullptr ? 1e-6 : *normEpsAttr;
-  OPS_ERR_IF(!std::isfinite(hcEps_) || hcEps_ <= 0 ||
-                 !std::isfinite(normEps_) || normEps_ <= 0,
-             OPS_LOG_E(context_->GetNodeName(),
-                       "hc_eps and norm_eps must be finite and positive"),
-             return ge::GRAPH_FAILED);
   return ge::GRAPH_SUCCESS;
 }
 
 ge::graphStatus HcPreVaTiling::GetShapeAttrsInfoInner() {
+  OPS_ERR_IF(GetAttr() != ge::GRAPH_SUCCESS,
+             OPS_LOG_E(context_->GetNodeName(), "get attr failed."),
+             return ge::GRAPH_FAILED);
+
   // (b, s, hc_mult, d) or (bs, hc_mult, d)
   auto xShape = context_->GetInputShape(0);
   OPS_LOG_E_IF_NULL(context_, xShape, return ge::GRAPH_FAILED);
   size_t xDimNum = xShape->GetStorageShape().GetDimNum();
-  OPS_ERR_IF(xDimNum != 3 && xDimNum != 4,
-             OPS_LOG_E(context_->GetNodeName(), "x rank must be 3 or 4"),
-             return ge::GRAPH_FAILED);
-  for (size_t dimension = 0; dimension < xDimNum; ++dimension) {
-    OPS_ERR_IF(
-        xShape->GetStorageShape().GetDim(dimension) <= 0,
-        OPS_LOG_E(context_->GetNodeName(), "x dimensions must be positive"),
-        return ge::GRAPH_FAILED);
-  }
+  int64_t shapeHcMult = 0;
   if (xDimNum == 3) {
     bs_ = xShape->GetStorageShape().GetDim(0);
-    hcMult_ = xShape->GetStorageShape().GetDim(1);
+    shapeHcMult = xShape->GetStorageShape().GetDim(1);
     d_ = xShape->GetStorageShape().GetDim(2);
   } else if (xDimNum == 4) {
     int64_t b = xShape->GetStorageShape().GetDim(0);
     int64_t s = xShape->GetStorageShape().GetDim(1);
     bs_ = b * s;
-    hcMult_ = xShape->GetStorageShape().GetDim(2);
+    shapeHcMult = xShape->GetStorageShape().GetDim(2);
     d_ = xShape->GetStorageShape().GetDim(3);
   }
+  OPS_ERR_IF(shapeHcMult != hcMult_,
+             OPS_LOG_E(context_->GetNodeName(),
+                       "hc_mult attr %ld should match x hc_mult dimension %ld",
+                       hcMult_,
+                       shapeHcMult),
+             return ge::GRAPH_FAILED);
+  OPS_ERR_IF(
+      hcMult_ != SUPPORTED_HC_MULT,
+      OPS_LOG_E(context_->GetNodeName(),
+                "XllmKernelHcPreVa only supports hc_mult=%ld, but got %ld",
+                SUPPORTED_HC_MULT,
+                hcMult_),
+      return ge::GRAPH_FAILED);
 
   auto shapeHcFn = context_->GetInputShape(1);
-  OPS_LOG_E_IF_NULL(context_, shapeHcFn, return ge::GRAPH_FAILED);
-  OPS_ERR_IF(shapeHcFn->GetStorageShape().GetDimNum() != 2,
-             OPS_LOG_E(context_->GetNodeName(), "hc_fn must have rank 2"),
-             return ge::GRAPH_FAILED);
   hcMix_ = shapeHcFn->GetStorageShape().GetDim(0);
-  OPS_ERR_IF(hcMix_ != 24,
-             OPS_LOG_E(context_->GetNodeName(), "hc_fn must have 24 rows"),
-             return ge::GRAPH_FAILED);
   OPS_ERR_IF(
       shapeHcFn->GetStorageShape().GetDim(1) != d_ * hcMult_,
       OPS_LOG_E(context_->GetNodeName(),
@@ -157,10 +151,6 @@ ge::graphStatus HcPreVaTiling::GetShapeAttrsInfoInner() {
       return ge::GRAPH_FAILED);
 
   auto shapeHcScale = context_->GetInputShape(2);
-  OPS_LOG_E_IF_NULL(context_, shapeHcScale, return ge::GRAPH_FAILED);
-  OPS_ERR_IF(shapeHcScale->GetStorageShape().GetDimNum() != 1,
-             OPS_LOG_E(context_->GetNodeName(), "hc_scale must have rank 1"),
-             return ge::GRAPH_FAILED);
   int64_t scaleFirstDim = shapeHcScale->GetStorageShape().GetDim(0);
   OPS_ERR_IF(scaleFirstDim != 3,
              OPS_LOG_E(context_->GetNodeName(),
@@ -169,10 +159,6 @@ ge::graphStatus HcPreVaTiling::GetShapeAttrsInfoInner() {
              return ge::GRAPH_FAILED);
 
   auto shapeHcBase = context_->GetInputShape(3);
-  OPS_LOG_E_IF_NULL(context_, shapeHcBase, return ge::GRAPH_FAILED);
-  OPS_ERR_IF(shapeHcBase->GetStorageShape().GetDimNum() != 1,
-             OPS_LOG_E(context_->GetNodeName(), "hc_base must have rank 1"),
-             return ge::GRAPH_FAILED);
   int64_t baseFirstDim = shapeHcBase->GetStorageShape().GetDim(0);
   OPS_ERR_IF(baseFirstDim != hcMix_,
              OPS_LOG_E(context_->GetNodeName(),
@@ -180,99 +166,143 @@ ge::graphStatus HcPreVaTiling::GetShapeAttrsInfoInner() {
                        baseFirstDim),
              return ge::GRAPH_FAILED);
 
-  // 可选输入 pre_mix: [bs, hc_mult] fp32
-  tilingData_.set_hasPreMix(context_->GetInputShape(4) != nullptr ? 1 : 0);
-  auto pre_mix_shape = context_->GetInputShape(4);
-  if (pre_mix_shape != nullptr) {
-    OPS_ERR_IF(pre_mix_shape->GetStorageShape().GetDimNum() != xDimNum - 1,
-               OPS_LOG_E(context_->GetNodeName(),
-                         "pre_mix rank must equal x rank minus one"),
-               return ge::GRAPH_FAILED);
-    for (size_t dimension = 0; dimension + 1 < xDimNum; ++dimension) {
-      OPS_ERR_IF(pre_mix_shape->GetStorageShape().GetDim(dimension) !=
-                     xShape->GetStorageShape().GetDim(dimension),
-                 OPS_LOG_E(context_->GetNodeName(),
-                           "pre_mix shape must equal x shape without D"),
-                 return ge::GRAPH_FAILED);
-    }
-  }
-  // 可选输出 pre: 内部计算的 pre 结果拷出
-  tilingData_.set_hasPreOut(context_->GetOutputShape(3) != nullptr ? 1 : 0);
-
-  OPS_ERR_IF(GetAttr() != ge::GRAPH_SUCCESS,
-             OPS_LOG_E(context_->GetNodeName(), "get attr failed."),
-             return ge::GRAPH_FAILED);
+  // 可选输入 pre_mix: [bs, hc_mult] fp32;
+  // gen_placeholder模式下GetInputShape恒非空, 必须用GetOptionalInputTensor判空
+  tilingData_.set_hasPreMix(context_->GetOptionalInputTensor(4) != nullptr ? 1
+                                                                           : 0);
+  // 可选输出 pre: 无GetOptionalOutputTensor对应API,
+  // 用shape内容判别(占位shape无有效首维)
+  auto preOutShape = context_->GetOutputShape(3);
+  bool hasPreOut = preOutShape != nullptr &&
+                   preOutShape->GetStorageShape().GetDimNum() > 0 &&
+                   preOutShape->GetStorageShape().GetDim(0) > 0;
+  tilingData_.set_hasPreOut(hasPreOut ? 1 : 0);
 
   return ge::GRAPH_SUCCESS;
 }
 
+void HcPreVaTiling::CalcVectorCoreNum() {
+  int64_t totalCoreNum = static_cast<int64_t>(aivCoreNum_);
+  int64_t effectiveIterTimes = std::max(iterTimes_, static_cast<int64_t>(1));
+
+  // Estimate the work per row and test each core split with rounded row counts.
+  uint64_t prePostRowWork = static_cast<uint64_t>(PRE_POST_ROW_WORK_SCALE) * d_;
+  uint64_t sinkhornRowWork =
+      static_cast<uint64_t>(SINKHORN_ROW_WORK_SCALE) * hcMult_ *
+      (effectiveIterTimes + SINKHORN_SETUP_ITER_EQUIVALENT);
+  uint64_t bestLatency = 0;
+  uint64_t bestImbalance = 0;
+  bool hasCandidate = false;
+
+  for (int64_t candidatePrePostCoreNum = 1;
+       candidatePrePostCoreNum < totalCoreNum;
+       candidatePrePostCoreNum++) {
+    int64_t candidateSinkhornCoreNum = totalCoreNum - candidatePrePostCoreNum;
+    uint64_t prePostLatency =
+        static_cast<uint64_t>(CeilDiv(bs_, candidatePrePostCoreNum)) *
+        prePostRowWork;
+    uint64_t sinkhornLatency =
+        static_cast<uint64_t>(CeilDiv(bs_, candidateSinkhornCoreNum)) *
+        sinkhornRowWork;
+    uint64_t latency = std::max(prePostLatency, sinkhornLatency);
+    uint64_t imbalance = prePostLatency > sinkhornLatency
+                             ? prePostLatency - sinkhornLatency
+                             : sinkhornLatency - prePostLatency;
+    if (!hasCandidate || latency < bestLatency ||
+        (latency == bestLatency && imbalance < bestImbalance)) {
+      hasCandidate = true;
+      bestLatency = latency;
+      bestImbalance = imbalance;
+      prePostCoreNum_ = candidatePrePostCoreNum;
+      sinkhornCoreNum_ = candidateSinkhornCoreNum;
+    }
+  }
+}
+
 ge::graphStatus HcPreVaTiling::CalcMKSplitCoreMembasePart2Tiling() {
-  rowOfFormerBlock_ = CeilDiv(bs_, static_cast<int64_t>(aivCoreNum_));
-  usedAivCoreNums_ = std::min(CeilDiv(bs_, rowOfFormerBlock_),
-                              static_cast<int64_t>(aivCoreNum_));
+  // 外部 pre_mix 复用该统一下标 tiling(与旧实现一致), 仅由 kernel 切换
+  // y 的权重来源; va 的 premix 专用 tiling/kernel 路径在 A3 上不可用.
+  bool useOriginal = bs_ <= SMALL_BS_THRESHOLD;
+  if (useOriginal) {
+    tilingKey_ = ORIGINAL_TILING_KEY;
+    rowOfFormerBlock_ = CeilDiv(bs_, static_cast<int64_t>(aivCoreNum_));
+  } else {
+    tilingKey_ = MPMD_TILING_KEY;
+    OPS_ERR_IF(aivCoreNum_ < 2,
+               OPS_LOG_E(context_->GetNodeName(),
+                         "XllmKernelHcPreVa MPMD requires at least two vector "
+                         "cores, but got %lu",
+                         aivCoreNum_),
+               return ge::GRAPH_FAILED);
+    CalcVectorCoreNum();
+    rowOfFormerBlock_ = CeilDiv(bs_, prePostCoreNum_);
+  }
+
+  int64_t stage2CoreNum =
+      useOriginal ? static_cast<int64_t>(aivCoreNum_) : prePostCoreNum_;
+  usedAivCoreNums_ = std::min(CeilDiv(bs_, rowOfFormerBlock_), stage2CoreNum);
   rowOfTailBlock_ = bs_ - (usedAivCoreNums_ - 1) * rowOfFormerBlock_;
 
   int64_t minRowPerCore = 1;
   int64_t rowOnceLoop = std::min(rowOfFormerBlock_, minRowPerCore);
   int64_t kBlockNum = tilingData_.get_cubeBlockDimK();
-  const int64_t available_ub_size =
-      static_cast<int64_t>(ubSize_) - UB_RESEVED_SIZE;
 
   hcMultAlign_ = RoundUp(hcMult_, BLOCK_SIZE / sizeof(float));
   int64_t mix0OriginSize =
       kBlockNum * rowOnceLoop * hcMultAlign_ * sizeof(float) * DOUBLE_BUFFER;
   int64_t mix1OriginSize =
       kBlockNum * rowOnceLoop * hcMultAlign_ * sizeof(float) * DOUBLE_BUFFER;
-  int64_t mix2OriginSize = kBlockNum * rowOnceLoop * hcMult_ * hcMultAlign_ *
-                           sizeof(float) * DOUBLE_BUFFER;
   int64_t mix0Size = rowOnceLoop * hcMultAlign_ * sizeof(float);
   int64_t mix1Size = rowOnceLoop * hcMultAlign_ * sizeof(float);
-  int64_t mix2Size = rowOnceLoop * hcMult_ * hcMultAlign_ * sizeof(float);
   int64_t squareSumSize =
       kBlockNum * RoundUp(rowOnceLoop * 16, 16) * sizeof(float) * DOUBLE_BUFFER;
-  int64_t rsqrtSize = RoundUp(rowOnceLoop, BLOCK_SIZE / sizeof(float)) *
-                      sizeof(float) * DOUBLE_BUFFER;
+  int64_t squareReduceSize = rowOnceLoop * SQUARE_SUM_SIZE * sizeof(float);
+  int64_t rsqrtSize =
+      RoundUp(rowOnceLoop, BLOCK_SIZE / sizeof(float)) * sizeof(float);
   int64_t xSize = rowOnceLoop * hcMult_ * RoundUp(d_, 16) * 2 *
                   DOUBLE_BUFFER;  // x是bfloat16_t 类型
   int64_t ySize = rowOnceLoop * RoundUp(d_, 16) * 2 * DOUBLE_BUFFER;
   int64_t postSize = rowOnceLoop * hcMultAlign_ * sizeof(float) * DOUBLE_BUFFER;
-  int64_t combFragSize =
-      rowOnceLoop * hcMult_ * hcMultAlign_ * sizeof(float) * DOUBLE_BUFFER;
   int64_t base0Size = hcMultAlign_ * sizeof(float);
   int64_t base1Size = hcMultAlign_ * sizeof(float);
-  int64_t base2Size = hcMult_ * hcMultAlign_ * sizeof(float);
-  int64_t xCastSize = rowOnceLoop * hcMult_ * RoundUp(d_, 16) * sizeof(float);
-  int64_t yCastSize = rowOnceLoop * RoundUp(d_, 16) * sizeof(float);
+  int64_t xCastSize = rowOnceLoop * hcMult_ * RoundUp(d_, 8) * sizeof(float);
+  int64_t yCastSize = rowOnceLoop * RoundUp(d_, 8) * sizeof(float);
   int64_t rowBrcb0Size = RoundUp(rowOnceLoop, 8) * BLOCK_SIZE;
   int64_t hcBrcb1Size = RoundUp(rowOnceLoop * hcMultAlign_, 8) * BLOCK_SIZE;
-  int64_t reduceBufSize = rowOnceLoop * hcMultAlign_ * sizeof(float);
-  int64_t maskPatternSize = BLOCK_SIZE * (rowOnceLoop + 15);
-  int64_t squareReduceSize = rowOnceLoop * 16 * sizeof(float);
-  int64_t preMixSize = rowOnceLoop * hcMultAlign_ * sizeof(float);
+  int64_t maskPatternSize =
+      (rowOnceLoop + MASK_PATTERN_DIM_SIZE - 1) * BLOCK_SIZE;
+  auto calcOriginalExtraSize = [&](int64_t rowFactor) {
+    if (!useOriginal) {
+      return static_cast<int64_t>(0);
+    }
+    int64_t mix2OriginSize = kBlockNum * rowFactor * hcMult_ * hcMultAlign_ *
+                             sizeof(float) * DOUBLE_BUFFER;
+    int64_t combFragSize =
+        rowFactor * hcMult_ * hcMultAlign_ * sizeof(float) * DOUBLE_BUFFER;
+    int64_t base2Size = hcMult_ * hcMultAlign_ * sizeof(float);
+    int64_t reduceBufSize = rowFactor * hcMultAlign_ * sizeof(float);
+    int64_t mix2Size = rowFactor * hcMult_ * hcMultAlign_ * sizeof(float);
+    return mix2OriginSize + combFragSize + base2Size + reduceBufSize + mix2Size;
+  };
+  int64_t originalExtraSize = calcOriginalExtraSize(rowOnceLoop);
 
-  int64_t totalSize = mix0OriginSize + mix1OriginSize + mix2OriginSize +
-                      mix0Size + mix1Size + mix2Size + squareSumSize +
-                      rsqrtSize + xSize + ySize + postSize + combFragSize +
-                      base0Size + base1Size + base2Size + xCastSize +
-                      yCastSize + rowBrcb0Size + hcBrcb1Size + reduceBufSize +
-                      maskPatternSize + squareReduceSize + preMixSize;
+  int64_t totalSize = mix0OriginSize + mix1OriginSize + mix0Size + mix1Size +
+                      squareSumSize + squareReduceSize + rsqrtSize + xSize +
+                      ySize + postSize + base0Size + base1Size + xCastSize +
+                      yCastSize + rowBrcb0Size + hcBrcb1Size + maskPatternSize +
+                      originalExtraSize;
   rowFactor_ = rowOnceLoop;
-  if (totalSize <= available_ub_size) {
+  if (totalSize <= ubSize_) {
     // row和d均可以在ub内全载
     dLoop_ = 1;
     dFactor_ = d_;
     tailDFactor_ = dFactor_;
   } else {
-    int64_t usedUbSize =
-        mix0OriginSize + mix1OriginSize + mix2OriginSize + mix0Size + mix1Size +
-        mix2Size + squareSumSize + rsqrtSize + postSize + combFragSize +
-        base0Size + base1Size + base2Size + rowBrcb0Size + hcBrcb1Size +
-        reduceBufSize + maskPatternSize + squareReduceSize + preMixSize;
-    int64_t ubRemain = available_ub_size - usedUbSize;
-    OPS_ERR_IF(ubRemain <= 0,
-               OPS_LOG_E(context_->GetNodeName(),
-                         "stage 2 buffers exceed available UB"),
-               return ge::GRAPH_FAILED);
+    int64_t usedUbSize = mix0OriginSize + mix1OriginSize + mix0Size + mix1Size +
+                         squareSumSize + squareReduceSize + rsqrtSize +
+                         postSize + base0Size + base1Size + rowBrcb0Size +
+                         hcBrcb1Size + maskPatternSize + originalExtraSize;
+    int64_t ubRemain = ubSize_ - usedUbSize;
     dFactor_ = d_;
     int64_t base = 2;
     while (1) {
@@ -280,16 +310,12 @@ ge::graphStatus HcPreVaTiling::CalcMKSplitCoreMembasePart2Tiling() {
       xSize = rowOnceLoop * hcMult_ * RoundUp(dFactor_, 16) * 2 *
               DOUBLE_BUFFER;  // x是bfloat16_t 类型
       ySize = rowOnceLoop * RoundUp(dFactor_, 16) * 2 * DOUBLE_BUFFER;
-      xCastSize = rowOnceLoop * hcMult_ * RoundUp(dFactor_, 16) * sizeof(float);
-      yCastSize = rowOnceLoop * RoundUp(dFactor_, 16) * sizeof(float);
+      xCastSize = rowOnceLoop * hcMult_ * RoundUp(dFactor_, 8) * sizeof(float);
+      yCastSize = rowOnceLoop * RoundUp(dFactor_, 8) * sizeof(float);
       int64_t targetSize = xSize + ySize + xCastSize + yCastSize;
       if (targetSize <= ubRemain) {
         break;
       }
-      OPS_ERR_IF(dFactor_ == 1,
-                 OPS_LOG_E(context_->GetNodeName(),
-                           "a single hidden column does not fit in UB"),
-                 return ge::GRAPH_FAILED);
       base++;
     }
     if (dFactor_ > 32) {
@@ -299,53 +325,100 @@ ge::graphStatus HcPreVaTiling::CalcMKSplitCoreMembasePart2Tiling() {
     tailDFactor_ = d_ % dFactor_ == 0 ? dFactor_ : d_ % dFactor_;
   }
 
-  // Softmax reduces hcMult rows per token; vector repeats are limited to 255.
-  const int64_t maxRowFactor =
-      std::min(rowOfFormerBlock_, MAX_VECTOR_REPEAT / hcMult_);
   // d全载,尝试搬入更多的bs
   if (dFactor_ == d_) {
-    while (rowFactor_ <= maxRowFactor) {
+    while (rowFactor_ <= rowOfFormerBlock_) {
       mix0OriginSize =
           kBlockNum * rowFactor_ * hcMultAlign_ * sizeof(float) * DOUBLE_BUFFER;
       mix1OriginSize =
           kBlockNum * rowFactor_ * hcMultAlign_ * sizeof(float) * DOUBLE_BUFFER;
-      mix2OriginSize = kBlockNum * rowFactor_ * hcMult_ * hcMultAlign_ *
-                       sizeof(float) * DOUBLE_BUFFER;
       mix0Size = rowFactor_ * hcMultAlign_ * sizeof(float);
       mix1Size = rowFactor_ * hcMultAlign_ * sizeof(float);
-      mix2Size = rowFactor_ * hcMult_ * hcMultAlign_ * sizeof(float);
       squareSumSize = kBlockNum * RoundUp(rowFactor_ * 16, 16) * sizeof(float) *
                       DOUBLE_BUFFER;
-      rsqrtSize = RoundUp(rowFactor_, BLOCK_SIZE / sizeof(float)) *
-                  sizeof(float) * DOUBLE_BUFFER;
+      squareReduceSize = rowFactor_ * SQUARE_SUM_SIZE * sizeof(float);
+      rsqrtSize =
+          RoundUp(rowFactor_, BLOCK_SIZE / sizeof(float)) * sizeof(float);
       xSize = rowFactor_ * hcMult_ * RoundUp(d_, 16) * 2 *
               DOUBLE_BUFFER;  // x是bfloat16_t 类型
       ySize = rowFactor_ * RoundUp(d_, 16) * 2 * DOUBLE_BUFFER;
       postSize = rowFactor_ * hcMultAlign_ * sizeof(float) * DOUBLE_BUFFER;
-      combFragSize =
-          rowFactor_ * hcMult_ * hcMultAlign_ * sizeof(float) * DOUBLE_BUFFER;
-      xCastSize = rowFactor_ * hcMult_ * RoundUp(d_, 16) * sizeof(float);
-      yCastSize = rowFactor_ * RoundUp(d_, 16) * sizeof(float);
+      xCastSize = rowFactor_ * hcMult_ * RoundUp(d_, 8) * sizeof(float);
+      yCastSize = rowFactor_ * RoundUp(d_, 8) * sizeof(float);
       rowBrcb0Size = RoundUp(rowFactor_, 8) * BLOCK_SIZE;
       hcBrcb1Size = RoundUp(rowFactor_ * hcMultAlign_, 8) * BLOCK_SIZE;
-      reduceBufSize = rowFactor_ * hcMultAlign_ * sizeof(float);
-      maskPatternSize = BLOCK_SIZE * (rowFactor_ + 15);
-      squareReduceSize = rowFactor_ * 16 * sizeof(float);
-      preMixSize = rowFactor_ * hcMultAlign_ * sizeof(float);
-      totalSize = mix0OriginSize + mix1OriginSize + mix2OriginSize + mix0Size +
-                  mix1Size + mix2Size + squareSumSize + rsqrtSize + xSize +
-                  ySize + postSize + combFragSize + base0Size + base1Size +
-                  base2Size + xCastSize + yCastSize + rowBrcb0Size +
-                  hcBrcb1Size + reduceBufSize + maskPatternSize +
-                  squareReduceSize + preMixSize;
-      if (totalSize > available_ub_size) {
+      maskPatternSize = (rowFactor_ + MASK_PATTERN_DIM_SIZE - 1) * BLOCK_SIZE;
+      originalExtraSize = calcOriginalExtraSize(rowFactor_);
+      totalSize = mix0OriginSize + mix1OriginSize + mix0Size + mix1Size +
+                  squareSumSize + squareReduceSize + rsqrtSize + xSize + ySize +
+                  postSize + base0Size + base1Size + xCastSize + yCastSize +
+                  rowBrcb0Size + hcBrcb1Size + maskPatternSize +
+                  originalExtraSize;
+      if (totalSize > ubSize_) {
         rowFactor_ = rowFactor_ - 1;
         break;
       }
       rowFactor_ = rowFactor_ + 1;
     }
-    rowFactor_ = rowFactor_ > maxRowFactor ? rowFactor_ - 1 : rowFactor_;
+    rowFactor_ = rowFactor_ > rowOfFormerBlock_ ? rowFactor_ - 1 : rowFactor_;
   }
+
+  // The pre/post transforms only need row-sized state; y still uses the
+  // full-D buffers above. Give pre/post its own row tile so a full-D shape
+  // does not force sigmoid and RMSNorm setup to run once per row.
+  int64_t prePostRowFactor = rowFactor_;
+  if (!useOriginal) {
+    auto calcPrePostSize = [&](int64_t candidateRow) {
+      int64_t originSize = kBlockNum * candidateRow * hcMultAlign_ *
+                           sizeof(float) * DOUBLE_BUFFER;
+      int64_t reduceSize = candidateRow * hcMultAlign_ * sizeof(float);
+      int64_t squareSize = kBlockNum * RoundUp(candidateRow * 16, 16) *
+                           sizeof(float) * DOUBLE_BUFFER;
+      int64_t squareReduce = candidateRow * SQUARE_SUM_SIZE * sizeof(float);
+      int64_t rsqrt =
+          RoundUp(candidateRow, BLOCK_SIZE / sizeof(float)) * sizeof(float);
+      int64_t post = rowFactor_ * hcMultAlign_ * sizeof(float) * DOUBLE_BUFFER;
+      int64_t rowBrcb =
+          RoundUp(candidateRow, BLOCK_SIZE / sizeof(float)) * BLOCK_SIZE;
+      int64_t hcBrcb =
+          RoundUp(candidateRow * hcMultAlign_, BLOCK_SIZE / sizeof(float)) *
+          BLOCK_SIZE;
+      int64_t mask = (candidateRow + MASK_PATTERN_DIM_SIZE - 1) * BLOCK_SIZE;
+      int64_t yX =
+          rowFactor_ * hcMult_ * RoundUp(dFactor_, 16) * 2 * DOUBLE_BUFFER;
+      int64_t yY = rowFactor_ * RoundUp(dFactor_, 16) * 2 * DOUBLE_BUFFER;
+      int64_t yXCast =
+          rowFactor_ * hcMult_ * RoundUp(dFactor_, 8) * sizeof(float);
+      int64_t yYCast = rowFactor_ * RoundUp(dFactor_, 8) * sizeof(float);
+      return originSize * 2 + reduceSize * 2 + squareSize + squareReduce +
+             rsqrt + post + base0Size + base1Size + yX + yY + yXCast + yYCast +
+             rowBrcb + hcBrcb + mask;
+    };
+    prePostRowFactor = 1;
+    for (int64_t candidateRow = 1; candidateRow <= rowOfFormerBlock_;
+         candidateRow++) {
+      if (calcPrePostSize(candidateRow) > static_cast<int64_t>(ubSize_)) {
+        break;
+      }
+      prePostRowFactor = candidateRow;
+    }
+    // Cap the pre/post row batch at four after checking UB capacity.
+    if (prePostRowFactor > 4) {
+      prePostRowFactor = 4;
+    }
+  }
+  int64_t prePostRowLoopOfFormerBlock =
+      CeilDiv(rowOfFormerBlock_, prePostRowFactor);
+  int64_t prePostRowLoopOfTailBlock =
+      CeilDiv(rowOfTailBlock_, prePostRowFactor);
+  int64_t prePostTailRowFactorOfFormerBlock =
+      rowOfFormerBlock_ % prePostRowFactor == 0
+          ? prePostRowFactor
+          : rowOfFormerBlock_ % prePostRowFactor;
+  int64_t prePostTailRowFactorOfTailBlock =
+      rowOfTailBlock_ % prePostRowFactor == 0
+          ? prePostRowFactor
+          : rowOfTailBlock_ % prePostRowFactor;
   rowLoopOfFormerBlock_ = CeilDiv(rowOfFormerBlock_, rowFactor_);
   rowLoopOfTailBlock_ = CeilDiv(rowOfTailBlock_, rowFactor_);
   tailRowFactorOfFormerBlock_ = rowOfFormerBlock_ % rowFactor_ == 0
@@ -374,6 +447,256 @@ ge::graphStatus HcPreVaTiling::CalcMKSplitCoreMembasePart2Tiling() {
   tilingData_.set_iterTimes(iterTimes_);
   tilingData_.set_hcEps(hcEps_);
   tilingData_.set_normEps(normEps_);
+  tilingData_.set_prePostCoreNum(prePostCoreNum_);
+  tilingData_.set_sinkhornCoreNum(sinkhornCoreNum_);
+  tilingData_.set_prePostRowOfFormerBlock(rowOfFormerBlock_);
+  tilingData_.set_prePostRowOfTailBlock(rowOfTailBlock_);
+  tilingData_.set_prePostRowLoopOfFormerBlock(prePostRowLoopOfFormerBlock);
+  tilingData_.set_prePostRowLoopOfTailBlock(prePostRowLoopOfTailBlock);
+  tilingData_.set_prePostRowFactor(prePostRowFactor);
+  tilingData_.set_prePostTailRowFactorOfFormerBlock(
+      prePostTailRowFactorOfFormerBlock);
+  tilingData_.set_prePostTailRowFactorOfTailBlock(
+      prePostTailRowFactorOfTailBlock);
+  if (useOriginal) {
+    return ge::GRAPH_SUCCESS;
+  }
+  return CalcSinkhornTiling();
+}
+
+// preMix 场景的 Part2 tiling：按行分配，UB 预算包含 mix2、combFrag、base2 和
+// reduceBuf。
+ge::graphStatus HcPreVaTiling::CalcPremixPart2Tiling() {
+  rowOfFormerBlock_ = CeilDiv(bs_, static_cast<int64_t>(aivCoreNum_));
+  usedAivCoreNums_ = std::min(CeilDiv(bs_, rowOfFormerBlock_),
+                              static_cast<int64_t>(aivCoreNum_));
+  rowOfTailBlock_ = bs_ - (usedAivCoreNums_ - 1) * rowOfFormerBlock_;
+
+  int64_t minRowPerCore = 1;
+  int64_t rowOnceLoop = std::min(rowOfFormerBlock_, minRowPerCore);
+  int64_t kBlockNum = tilingData_.get_cubeBlockDimK();
+
+  hcMultAlign_ = RoundUp(hcMult_, BLOCK_SIZE / sizeof(float));
+  int64_t mix0OriginSize =
+      kBlockNum * rowOnceLoop * hcMultAlign_ * sizeof(float) * DOUBLE_BUFFER;
+  int64_t mix1OriginSize =
+      kBlockNum * rowOnceLoop * hcMultAlign_ * sizeof(float) * DOUBLE_BUFFER;
+  int64_t mix2OriginSize = kBlockNum * rowOnceLoop * hcMult_ * hcMultAlign_ *
+                           sizeof(float) * DOUBLE_BUFFER;
+  int64_t mix0Size = rowOnceLoop * hcMultAlign_ * sizeof(float);
+  int64_t mix1Size = rowOnceLoop * hcMultAlign_ * sizeof(float);
+  int64_t mix2Size = rowOnceLoop * hcMult_ * hcMultAlign_ * sizeof(float);
+  int64_t squareSumSize =
+      kBlockNum * RoundUp(rowOnceLoop * 16, 16) * sizeof(float) * DOUBLE_BUFFER;
+  int64_t rsqrtSize = RoundUp(rowOnceLoop, BLOCK_SIZE / sizeof(float)) *
+                      sizeof(float) * DOUBLE_BUFFER;
+  int64_t xSize = rowOnceLoop * hcMult_ * RoundUp(d_, 16) * 2 *
+                  DOUBLE_BUFFER;  // x是bfloat16_t 类型
+  int64_t ySize = rowOnceLoop * RoundUp(d_, 16) * 2 * DOUBLE_BUFFER;
+  int64_t postSize = rowOnceLoop * hcMultAlign_ * sizeof(float) * DOUBLE_BUFFER;
+  int64_t combFragSize =
+      rowOnceLoop * hcMult_ * hcMultAlign_ * sizeof(float) * DOUBLE_BUFFER;
+  int64_t base0Size = hcMultAlign_ * sizeof(float);
+  int64_t base1Size = hcMultAlign_ * sizeof(float);
+  int64_t base2Size = hcMult_ * hcMultAlign_ * sizeof(float);
+  int64_t xCastSize = rowOnceLoop * hcMult_ * RoundUp(d_, 8) * sizeof(float);
+  int64_t yCastSize = rowOnceLoop * RoundUp(d_, 8) * sizeof(float);
+  int64_t rowBrcb0Size = RoundUp(rowOnceLoop, 8) * BLOCK_SIZE;
+  int64_t hcBrcb1Size = RoundUp(rowOnceLoop * hcMultAlign_, 8) * BLOCK_SIZE;
+  int64_t reduceBufSize = rowOnceLoop * hcMultAlign_ * sizeof(float);
+  int64_t maskPatternSize = BLOCK_SIZE * 16;
+
+  int64_t totalSize =
+      mix0OriginSize + mix1OriginSize + mix2OriginSize + mix0Size + mix1Size +
+      mix2Size + squareSumSize + rsqrtSize + xSize + ySize + postSize +
+      combFragSize + base0Size + base1Size + base2Size + xCastSize + yCastSize +
+      rowBrcb0Size + hcBrcb1Size + reduceBufSize + maskPatternSize;
+  rowFactor_ = rowOnceLoop;
+  if (totalSize <= ubSize_) {
+    // row和d均可以在ub内全载
+    dLoop_ = 1;
+    dFactor_ = d_;
+    tailDFactor_ = dFactor_;
+  } else {
+    int64_t usedUbSize = mix0OriginSize + mix1OriginSize + mix2OriginSize +
+                         mix0Size + mix1Size + mix2Size + squareSumSize +
+                         rsqrtSize + postSize + combFragSize + base0Size +
+                         base1Size + base2Size + rowBrcb0Size + hcBrcb1Size +
+                         reduceBufSize + maskPatternSize;
+    int64_t ubRemain = ubSize_ - usedUbSize;
+    dFactor_ = d_;
+    int64_t base = 2;
+    while (1) {
+      dFactor_ = CeilDiv(d_, base);
+      xSize = rowOnceLoop * hcMult_ * RoundUp(dFactor_, 16) * 2 *
+              DOUBLE_BUFFER;  // x是bfloat16_t 类型
+      ySize = rowOnceLoop * RoundUp(dFactor_, 16) * 2 * DOUBLE_BUFFER;
+      xCastSize = rowOnceLoop * hcMult_ * RoundUp(dFactor_, 8) * sizeof(float);
+      yCastSize = rowOnceLoop * RoundUp(dFactor_, 8) * sizeof(float);
+      int64_t targetSize = xSize + ySize + xCastSize + yCastSize;
+      if (targetSize <= ubRemain) {
+        break;
+      }
+      base++;
+    }
+    if (dFactor_ > 32) {
+      dFactor_ = DownAlign(dFactor_, 32);
+    }
+    dLoop_ = CeilDiv(d_, dFactor_);
+    tailDFactor_ = d_ % dFactor_ == 0 ? dFactor_ : d_ % dFactor_;
+  }
+
+  // d全载,尝试搬入更多的bs
+  if (dFactor_ == d_) {
+    while (rowFactor_ <= rowOfFormerBlock_) {
+      mix0OriginSize =
+          kBlockNum * rowFactor_ * hcMultAlign_ * sizeof(float) * DOUBLE_BUFFER;
+      mix1OriginSize =
+          kBlockNum * rowFactor_ * hcMultAlign_ * sizeof(float) * DOUBLE_BUFFER;
+      mix2OriginSize = kBlockNum * rowFactor_ * hcMult_ * hcMultAlign_ *
+                       sizeof(float) * DOUBLE_BUFFER;
+      mix0Size = rowFactor_ * hcMultAlign_ * sizeof(float);
+      mix1Size = rowFactor_ * hcMultAlign_ * sizeof(float);
+      mix2Size = rowFactor_ * hcMult_ * hcMultAlign_ * sizeof(float);
+      squareSumSize = kBlockNum * RoundUp(rowFactor_ * 16, 16) * sizeof(float) *
+                      DOUBLE_BUFFER;
+      rsqrtSize = RoundUp(rowFactor_, BLOCK_SIZE / sizeof(float)) *
+                  sizeof(float) * DOUBLE_BUFFER;
+      xSize = rowFactor_ * hcMult_ * RoundUp(d_, 16) * 2 *
+              DOUBLE_BUFFER;  // x是bfloat16_t 类型
+      ySize = rowFactor_ * RoundUp(d_, 16) * 2 * DOUBLE_BUFFER;
+      postSize = rowFactor_ * hcMultAlign_ * sizeof(float) * DOUBLE_BUFFER;
+      combFragSize =
+          rowFactor_ * hcMult_ * hcMultAlign_ * sizeof(float) * DOUBLE_BUFFER;
+      xCastSize = rowFactor_ * hcMult_ * RoundUp(d_, 8) * sizeof(float);
+      yCastSize = rowFactor_ * RoundUp(d_, 8) * sizeof(float);
+      rowBrcb0Size = RoundUp(rowFactor_, 8) * BLOCK_SIZE;
+      hcBrcb1Size = RoundUp(rowFactor_ * hcMultAlign_, 8) * BLOCK_SIZE;
+      reduceBufSize = rowFactor_ * hcMultAlign_ * sizeof(float);
+      maskPatternSize = BLOCK_SIZE * MASK_PATTERN_DIM_SIZE;
+      totalSize = mix0OriginSize + mix1OriginSize + mix2OriginSize + mix0Size +
+                  mix1Size + mix2Size + squareSumSize + rsqrtSize + xSize +
+                  ySize + postSize + combFragSize + base0Size + base1Size +
+                  base2Size + xCastSize + yCastSize + rowBrcb0Size +
+                  hcBrcb1Size + reduceBufSize + maskPatternSize;
+      if (totalSize > ubSize_) {
+        rowFactor_ = rowFactor_ - 1;
+        break;
+      }
+      rowFactor_ = rowFactor_ + 1;
+    }
+    rowFactor_ = rowFactor_ > rowOfFormerBlock_ ? rowFactor_ - 1 : rowFactor_;
+  }
+  rowLoopOfFormerBlock_ = CeilDiv(rowOfFormerBlock_, rowFactor_);
+  rowLoopOfTailBlock_ = CeilDiv(rowOfTailBlock_, rowFactor_);
+  tailRowFactorOfFormerBlock_ = rowOfFormerBlock_ % rowFactor_ == 0
+                                    ? rowFactor_
+                                    : rowOfFormerBlock_ % rowFactor_;
+  tailRowFactorOfTailBlock_ = rowOfTailBlock_ % rowFactor_ == 0
+                                  ? rowFactor_
+                                  : rowOfTailBlock_ % rowFactor_;
+
+  tilingKey_ = PREMIX_TILING_KEY;
+  tilingData_.set_bs(bs_);
+  tilingData_.set_hcMix(hcMix_);
+  tilingData_.set_hcMult(hcMult_);
+  tilingData_.set_d(d_);
+  tilingData_.set_hcMultAlign(hcMultAlign_);
+  tilingData_.set_rowOfFormerBlock(rowOfFormerBlock_);
+  tilingData_.set_rowOfTailBlock(rowOfTailBlock_);
+  tilingData_.set_rowLoopOfFormerBlock(rowLoopOfFormerBlock_);
+  tilingData_.set_rowLoopOfTailBlock(rowLoopOfTailBlock_);
+  tilingData_.set_stage2RowFactor(rowFactor_);
+  tilingData_.set_secondUsedCoreNum(usedAivCoreNums_);
+  tilingData_.set_tailRowFactorOfFormerBlock(tailRowFactorOfFormerBlock_);
+  tilingData_.set_tailRowFactorOfTailBlock(tailRowFactorOfTailBlock_);
+  tilingData_.set_dLoop(dLoop_);
+  tilingData_.set_dFactor(dFactor_);
+  tilingData_.set_tailDFactor(tailDFactor_);
+  tilingData_.set_iterTimes(iterTimes_);
+  tilingData_.set_hcEps(hcEps_);
+  tilingData_.set_normEps(normEps_);
+  return ge::GRAPH_SUCCESS;
+}
+
+ge::graphStatus HcPreVaTiling::CalcSinkhornTiling() {
+  sinkhornRowOfFormerBlock_ = CeilDiv(bs_, sinkhornCoreNum_);
+  sinkhornUsedCoreNum_ =
+      std::min(CeilDiv(bs_, sinkhornRowOfFormerBlock_), sinkhornCoreNum_);
+  sinkhornRowOfTailBlock_ =
+      bs_ - (sinkhornUsedCoreNum_ - 1) * sinkhornRowOfFormerBlock_;
+
+  int64_t kBlockNum = tilingData_.get_cubeBlockDimK();
+  auto calcTotalSize = [&](int64_t rowFactor) {
+    int64_t rowFactorAlign = RoundUp(rowFactor, BLOCK_SIZE / sizeof(float));
+    int64_t matrixSize = hcMult_ * hcMult_;
+    int64_t mix2OriginSize =
+        kBlockNum * rowFactor * matrixSize * sizeof(float) * DOUBLE_BUFFER;
+    int64_t combFragSize =
+        rowFactor * matrixSize * sizeof(float) * DOUBLE_BUFFER;
+    int64_t squareSumSize =
+        kBlockNum * RoundUp(rowFactor * SQUARE_SUM_SIZE, SQUARE_SUM_SIZE) *
+        sizeof(float) * DOUBLE_BUFFER;
+    int64_t rsqrtSize =
+        RoundUp(rowFactor, BLOCK_SIZE / sizeof(float)) * sizeof(float);
+    int64_t squareReduceSize = rowFactor * SQUARE_SUM_SIZE * sizeof(float);
+    int64_t mixes02ReduceSize = matrixSize * rowFactorAlign * sizeof(float);
+    int64_t reduceBufSize = hcMult_ * rowFactorAlign * sizeof(float);
+    int64_t rowBrcb0Size =
+        RoundUp(rowFactor, BLOCK_SIZE / sizeof(float)) * BLOCK_SIZE;
+    int64_t hcBrcb1Size = matrixSize * BLOCK_SIZE;
+    int64_t maskPatternSize =
+        (rowFactor + MASK_PATTERN_DIM_SIZE - 1) * BLOCK_SIZE;
+    return mix2OriginSize + combFragSize + squareSumSize + rsqrtSize +
+           squareReduceSize + mixes02ReduceSize + reduceBufSize + rowBrcb0Size +
+           hcBrcb1Size + maskPatternSize;
+  };
+
+  int64_t base2Size = hcMult_ * hcMult_ * sizeof(float);
+
+  int64_t maxSinkhornRowFactor =
+      std::min(sinkhornRowOfFormerBlock_, static_cast<int64_t>(64));
+  // Keep double buffering for generalized batch sizes. The row-factor search
+  // accounts for both queue slots so the allocation stays in UB.
+  sinkhornRowFactor_ = 1;
+  while (sinkhornRowFactor_ <= maxSinkhornRowFactor) {
+    if (calcTotalSize(sinkhornRowFactor_) + base2Size >
+        static_cast<int64_t>(ubSize_)) {
+      sinkhornRowFactor_--;
+      break;
+    }
+    sinkhornRowFactor_++;
+  }
+  sinkhornRowFactor_ = std::min(sinkhornRowFactor_, maxSinkhornRowFactor);
+  OPS_ERR_IF(sinkhornRowFactor_ < 1,
+             OPS_LOG_E(context_->GetNodeName(),
+                       "XllmKernelHcPreVa sinkhorn buffers exceed UB size %lu",
+                       ubSize_),
+             return ge::GRAPH_FAILED);
+
+  sinkhornRowLoopOfFormerBlock_ =
+      CeilDiv(sinkhornRowOfFormerBlock_, sinkhornRowFactor_);
+  sinkhornRowLoopOfTailBlock_ =
+      CeilDiv(sinkhornRowOfTailBlock_, sinkhornRowFactor_);
+  sinkhornTailRowFactorOfFormerBlock_ =
+      sinkhornRowOfFormerBlock_ % sinkhornRowFactor_ == 0
+          ? sinkhornRowFactor_
+          : sinkhornRowOfFormerBlock_ % sinkhornRowFactor_;
+  sinkhornTailRowFactorOfTailBlock_ =
+      sinkhornRowOfTailBlock_ % sinkhornRowFactor_ == 0
+          ? sinkhornRowFactor_
+          : sinkhornRowOfTailBlock_ % sinkhornRowFactor_;
+
+  tilingData_.set_sinkhornUsedCoreNum(sinkhornUsedCoreNum_);
+  tilingData_.set_sinkhornRowOfFormerBlock(sinkhornRowOfFormerBlock_);
+  tilingData_.set_sinkhornRowOfTailBlock(sinkhornRowOfTailBlock_);
+  tilingData_.set_sinkhornRowLoopOfFormerBlock(sinkhornRowLoopOfFormerBlock_);
+  tilingData_.set_sinkhornRowLoopOfTailBlock(sinkhornRowLoopOfTailBlock_);
+  tilingData_.set_sinkhornRowFactor(sinkhornRowFactor_);
+  tilingData_.set_sinkhornTailRowFactorOfFormerBlock(
+      sinkhornTailRowFactorOfFormerBlock_);
+  tilingData_.set_sinkhornTailRowFactorOfTailBlock(
+      sinkhornTailRowFactorOfTailBlock_);
   return ge::GRAPH_SUCCESS;
 }
 
@@ -383,8 +706,25 @@ ge::graphStatus HcPreVaTiling::CalcOpTiling() {
   // 计算bs_轴切核
   uint64_t mDimNum =
       std::min(aicCoreNum_, static_cast<uint64_t>(CeilDiv(bs_, M_L1_MAX_SIZE)));
-  uint64_t singleCoreM = RoundUp(CeilDiv(bs_, mDimNum), AscendC::BLOCK_CUBE);
   uint64_t kDimNum = aicCoreNum_ / mDimNum;
+  if (kDimNum == 1) {
+    // K cannot use the remaining AICs, so distribute M across all cores.
+    mDimNum = aicCoreNum_;
+  } else if (aicCoreNum_ % mDimNum != 0) {
+    // Align mDimNum up to the nearest factor of aicCoreNum_ so that
+    // mDimNum * kDimNum == aicCoreNum_ holds exactly. Without this the
+    // integer division truncates kDimNum and the trailing AIC cores idle
+    // (e.g. bs=2024: mDimNum=8, kDimNum=2, only 16 of 20 AICs run).
+    for (uint64_t factor = mDimNum; factor <= aicCoreNum_; ++factor) {
+      if (aicCoreNum_ % factor == 0) {
+        mDimNum = factor;
+        break;
+      }
+    }
+  }
+  uint64_t singleCoreM =
+      RoundUp(CeilDiv(bs_, static_cast<int64_t>(mDimNum)), AscendC::BLOCK_CUBE);
+  kDimNum = aicCoreNum_ / mDimNum;
   uint64_t splitKSize =
       RoundUp(CeilDiv(kSize, kDimNum), K_MULIT_CORE_SPLIT_BASE_SIZE);
 
@@ -397,7 +737,7 @@ ge::graphStatus HcPreVaTiling::CalcOpTiling() {
                                    static_cast<uint64_t>(K_L1_MAX_SIZE)) /
                           K_L1_ALIGN_SIZE * K_L1_ALIGN_SIZE);
 
-  tilingData_.set_cvLoopKSize(1024);
+  tilingData_.set_cvLoopKSize(CV_LOOP_K_SIZE);
 
   // vector stage1 tiling
   tilingData_.set_cubeCoreNum(static_cast<int64_t>(aicCoreNum_));
@@ -461,8 +801,16 @@ ge::graphStatus HcPreVaTiling::GetWorkspaceSize() {
 }
 
 ge::graphStatus HcPreVaTiling::PostTiling() {
-  context_->SetTilingKey(0);
+  context_->SetTilingKey(tilingKey_);
   context_->SetBlockDim(aicCoreNum_);
+  if (tilingKey_ == MPMD_TILING_KEY) {
+    auto ret = context_->SetScheduleMode(1);
+    OPS_ERR_IF(
+        ret != ge::GRAPH_SUCCESS,
+        OPS_LOG_E(context_,
+                  "Failed to set schedule mode to 1 for XllmKernelHcPreVa."),
+        return ge::GRAPH_FAILED);
+  }
   size_t* workspaces = context_->GetWorkspaceSizes(1);
   workspaces[0] = workspaceSize_;
   tilingData_.SaveToBuffer(context_->GetRawTilingData()->GetData(),
@@ -472,25 +820,7 @@ ge::graphStatus HcPreVaTiling::PostTiling() {
 }
 
 ge::graphStatus TilingPrepareForHcPreVa(gert::TilingParseContext* context) {
-  OPS_ERR_IF(context == nullptr,
-             OPS_REPORT_VECTOR_INNER_ERR("XllmKernelHcPreVa",
-                                         "Tiling parse context is null"),
-             return ge::GRAPH_FAILED);
-  auto compileInfo = context->GetCompiledInfo<HcPreVaCompileInfo>();
-  OPS_LOG_E_IF_NULL(context, compileInfo, return ge::GRAPH_FAILED);
-  auto platformInfo = context->GetPlatformInfo();
-  OPS_LOG_E_IF_NULL(context, platformInfo, return ge::GRAPH_FAILED);
-  auto ascendcPlatform = platform_ascendc::PlatformAscendC(platformInfo);
-  compileInfo->coreNum = ascendcPlatform.GetCoreNumAiv();
-  compileInfo->aicCoreNum = ascendcPlatform.GetCoreNumAic();
-  ascendcPlatform.GetCoreMemSize(platform_ascendc::CoreMemType::UB,
-                                 compileInfo->ubSize);
-  OPS_ERR_IF(
-      compileInfo->coreNum == 0 || compileInfo->aicCoreNum == 0 ||
-          compileInfo->ubSize == 0,
-      OPS_LOG_E(context->GetNodeName(),
-                "AIV core count, AIC core count and UB size must be positive"),
-      return ge::GRAPH_FAILED);
+  (void)context;
   return ge::GRAPH_SUCCESS;
 }
 

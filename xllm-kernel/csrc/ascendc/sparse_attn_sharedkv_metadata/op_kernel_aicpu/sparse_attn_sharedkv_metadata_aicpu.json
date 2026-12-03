@@ -6,7 +6,7 @@
             "flagAsync":"False",
             "flagPartial":"False",
             "functionName":"RunCpuKernel",
-            "kernelSo":"libxllm_kernel_aicpu.so",
+            "kernelSo":"libmath_aicpu_kernels.so",
             "opKernelLib":"CUSTAICPUKernel",
             "userDefined":"True",
             "workspaceSize":"100"

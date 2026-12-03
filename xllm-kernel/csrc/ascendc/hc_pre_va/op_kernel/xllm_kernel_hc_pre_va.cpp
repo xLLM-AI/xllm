@@ -46,7 +46,6 @@ extern "C" __global__ __aicore__ void xllm_kernel_hc_pre_va(GM_ADDR x,
   }
   TPipe pipe;
 
-  // A3
   if (TILING_KEY_IS(0)) {
     GET_TILING_DATA_WITH_STRUCT(HcPreVaTilingData, tiling_data_in, tiling);
     const HcPreVaTilingData* __restrict tilingData = &tiling_data_in;
@@ -57,7 +56,32 @@ extern "C" __global__ __aicore__ void xllm_kernel_hc_pre_va(GM_ADDR x,
     pipe.Destroy();
 
     TPipe pipeStage2;
-    XllmKernelHcPreVa::HcPreVaMembaseKSplitCorePart2<DTYPE_X> op2;
+    XllmKernelHcPreVa::HcPreVaMembaseKSplitCorePart2<DTYPE_X, false> op2;
+    op2.Init(x,
+             hc_scale,
+             hc_base,
+             y,
+             post,
+             comb_frag,
+             pre_mix,
+             pre,
+             userWs,
+             tilingData,
+             &pipeStage2);
+    op2.Process();
+
+    pipeStage2.Destroy();
+  } else if (TILING_KEY_IS(1)) {
+    GET_TILING_DATA_WITH_STRUCT(HcPreVaTilingData, tiling_data_in, tiling);
+    const HcPreVaTilingData* __restrict tilingData = &tiling_data_in;
+    XllmKernelHcPreVa::HcPreVaMembaseKSplitCorePart1<DTYPE_X> op;
+    op.Init(x, hc_fn, userWs, tilingData, &pipe);
+    op.Process();
+
+    pipe.Destroy();
+
+    TPipe pipeStage2;
+    XllmKernelHcPreVa::HcPreVaMembaseKSplitCorePart2<DTYPE_X, true> op2;
     op2.Init(x,
              hc_scale,
              hc_base,
