@@ -3,6 +3,7 @@
 #include <torch/library.h>
 #include <torch/types.h>
 
+#include <limits>
 #include <optional>
 #include <string_view>
 
@@ -135,6 +136,12 @@ torch::Tensor sparse_flash_mla(
       ori_sparse_indices.has_value() ? kNonCausalMaskMode : kSwaMaskMode;
   char layout_q[] = "TND";
   char layout_kv[] = "PA_BBND";
+  // A3 requires a per-head sink. A logit of -inf adds zero softmax mass.
+  auto sink_logits = sinks
+                         ? *sinks
+                         : torch::full({q.size(1)},
+                                       -std::numeric_limits<float>::infinity(),
+                                       q.options().dtype(torch::kFloat32));
   EXEC_NPU_CMD_EXT(aclnnXllmKernelSparseFlashMla,
                    q,
                    kv,
@@ -152,7 +159,7 @@ torch::Tensor sparse_flash_mla(
                    cmp_residual_kv,
                    ori_topk_length,
                    /*cmp_topk_length=*/absent,
-                   sinks,
+                   sink_logits,
                    metadata,
                    softmax_scale,
                    cmp_ratio,
