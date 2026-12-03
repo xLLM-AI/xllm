@@ -60,7 +60,7 @@ GROUPED_MATMUL_CONTRACT = OpContract("grouped_matmul", 1, (), False, "grouped_ma
 GROUPED_MATMUL_OUT_CONTRACT = OpContract("grouped_matmul_out", 1, ("output",), True, "grouped_matmul")
 
 
-def _grouped_operation(contract: OpContract, implementation: str) -> Operation:
+def _npu_operation(contract: OpContract, implementation: str) -> Operation:
     return Operation(
         contract,
         (
@@ -74,8 +74,10 @@ def _grouped_operation(contract: OpContract, implementation: str) -> Operation:
     )
 
 
-GROUPED_MATMUL_OPERATION = _grouped_operation(GROUPED_MATMUL_CONTRACT, "npu.torch.grouped_matmul")
-GROUPED_MATMUL_OUT_OPERATION = _grouped_operation(GROUPED_MATMUL_OUT_CONTRACT, "npu.aclnn.grouped_matmul_out")
+GROUPED_MATMUL_OPERATION = _npu_operation(GROUPED_MATMUL_CONTRACT, "npu.torch.grouped_matmul")
+GROUPED_MATMUL_OUT_OPERATION = _npu_operation(GROUPED_MATMUL_OUT_CONTRACT, "npu.aclnn.grouped_matmul_out")
+PACK_FRACTAL_NZ_CONTRACT = OpContract("pack_fractal_nz", 1, (), False, "pack_fractal_nz")
+PACK_FRACTAL_NZ_OPERATION = _npu_operation(PACK_FRACTAL_NZ_CONTRACT, "npu.torch.pack_fractal_nz")
 OPERATIONS = (
     MATMUL_EIN_SUM_OPERATION,
     MATMUL_EIN_SUM_OUT_OPERATION,
@@ -83,6 +85,7 @@ OPERATIONS = (
     QUANT_MATMUL_OUT_OPERATION,
     GROUPED_MATMUL_OPERATION,
     GROUPED_MATMUL_OUT_OPERATION,
+    PACK_FRACTAL_NZ_OPERATION,
 )
 
 
@@ -192,3 +195,14 @@ def grouped_matmul_out(
     return GROUPED_MATMUL_OUT_OPERATION.get_prepared().function(
         x, weight, scale, per_token_scale, group_list, split_item, group_type, group_list_type, output
     )
+
+
+def pack_fractal_nz(weight: torch.Tensor) -> torch.Tensor:
+    """Return weight in fractal-NZ storage with the bytes npu_format_cast writes.
+
+    Weight is an int8, fp16 or bf16 matmul weight in ND storage; its trailing
+    two dimensions are padded to the fractal block. Tensor ops and a storage
+    copy do the packing, which works in a process that has loaded TileLang.
+    With internal formats disabled the base-format tensor is returned.
+    """
+    return PACK_FRACTAL_NZ_OPERATION.get_prepared().function(weight)

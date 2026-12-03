@@ -42,7 +42,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import torch_npu
-from xllm_kernel.ops.gemm import grouped_matmul
+from xllm_kernel.ops.gemm import grouped_matmul, pack_fractal_nz
 from xllm_kernel.ops.moe import moe_init_routing_v2, moe_token_unpermute
 
 if TYPE_CHECKING:
@@ -1319,7 +1319,7 @@ class DeepseekV4MoE(nn.Module):
             # operator consumes NZ/INT32 packed weights and int64 bit-cast
             # per-channel scales plus the summed scale_bias.
             def _pack(weight: torch.Tensor) -> torch.Tensor:
-                weight = torch_npu.npu_format_cast(weight.transpose(1, 2).contiguous(), 29)
+                weight = pack_fractal_nz(weight.transpose(1, 2).contiguous())
                 return weight.view(torch.int32).contiguous()
 
             def _scale(scale: torch.Tensor, scale_second: torch.Tensor | None) -> torch.Tensor:

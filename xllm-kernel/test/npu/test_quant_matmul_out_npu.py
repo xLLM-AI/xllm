@@ -6,7 +6,7 @@ from collections.abc import Iterator
 import pytest
 import torch
 import torch_npu
-from xllm_kernel.ops.gemm import quant_matmul, quant_matmul_out
+from xllm_kernel.ops.gemm import pack_fractal_nz, quant_matmul, quant_matmul_out
 
 
 @pytest.fixture
@@ -23,7 +23,7 @@ def test_quant_matmul_out_nz(m: int, _allow_nz: None) -> None:
     k, n = 5120, 1280
     value = torch.randint(-4, 5, (m, k), generator=generator, dtype=torch.int8).npu()
     weight = torch.randint(-4, 5, (k, n), generator=generator, dtype=torch.int8).npu()
-    weight_nz = torch_npu.npu_format_cast(weight, torch_npu.Format.FRACTAL_NZ)
+    weight_nz = pack_fractal_nz(weight)
     assert torch_npu.get_npu_format(weight_nz) == torch_npu.Format.FRACTAL_NZ
     scale = (torch.rand(n, generator=generator) / 8).npu()
     bias = torch.randint(-32, 33, (n,), generator=generator, dtype=torch.int32).npu()
@@ -55,7 +55,7 @@ def test_quant_matmul_out_nz_aclgraph_replay(_allow_nz: None) -> None:
     generator = torch.Generator().manual_seed(621)
     k, n = 5120, 1280
     weight = torch.randint(-4, 5, (k, n), generator=generator, dtype=torch.int8).npu()
-    weight_nz = torch_npu.npu_format_cast(weight, torch_npu.Format.FRACTAL_NZ)
+    weight_nz = pack_fractal_nz(weight)
     value = torch.zeros((3, k), dtype=torch.int8).npu()
     scale = (torch.rand(n, generator=generator) / 8).npu()
     bias = torch.randint(-32, 33, (n,), generator=generator, dtype=torch.int32).npu()
