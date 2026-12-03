@@ -55,9 +55,15 @@ constexpr uint32_t BLOCK_TABLE_INDEX = 10;
 constexpr uint32_t OUTPUT_IDX_OFFSET_INDEX = 11;
 constexpr uint32_t METADATA_INDEX = 12;
 constexpr uint32_t CANDIDATE_TOPK_INDEX_INPUT_INDEX = 13;
+constexpr uint32_t CANDIDATE_BLOCK_LENGTH_INDEX =
+    14;  // 每行有效候选块数（DSL candidate_block_length 语义）
+constexpr uint32_t CAUSAL_SEQLENS_KV_GLOBAL_INDEX =
+    15;  // DCP: 每请求全局 exclusive 上界 C
 constexpr uint32_t SPARSE_INDICES_INDEX = 0;
 constexpr uint32_t SPARSE_VALUES_INDEX = 1;
 constexpr uint32_t CANDIDATE_TOPK_INDEX_OUTPUT_INDEX = 2;
+constexpr uint32_t CANDIDATE_BLOCK_LENGTH_OUTPUT_INDEX =
+    3;  // mode=1 每行有效候选块数 (int32 [T1,N2])
 // Attributes Index
 constexpr uint32_t ATTR_TOPK_INDEX = 0;
 constexpr uint32_t ATTR_QUANT_MODE_INDEX = 1;
@@ -73,6 +79,11 @@ constexpr uint32_t ATTR_CANDIDATE_BLOCK_SIZE_INDEX = 10;
 constexpr uint32_t ATTR_KEY_STRIDE0_INDEX = 11;  // A11: key 第0维 stride
 constexpr uint32_t ATTR_KEY_DEQUANT_SCALE_STRIDE0_INDEX =
     12;  // A11: k_scale 第0维 stride
+// ---- DCP (Decode Context Parallel, 解码上下文并行) ----
+constexpr uint32_t ATTR_ENABLE_DCP_INDEX = 13;
+constexpr uint32_t ATTR_CP_WORLD_INDEX = 14;
+constexpr uint32_t ATTR_CP_RANK_INDEX = 15;
+constexpr uint32_t ATTR_CP_KV_CACHE_INTERLEAVE_SIZE_INDEX = 16;
 
 // Dim Index
 constexpr uint32_t DIM_IDX_ZERO = 0;
@@ -86,22 +97,32 @@ constexpr uint32_t DIM_NUM_FOUR = 4;
 // 入参限制常量
 constexpr uint32_t HEAD_DIM_LIMIT = 128;
 constexpr uint32_t SPARSE_LIMIT = 2048;
+constexpr uint32_t SPARSE_LIMIT_8K = 8192;
 constexpr uint32_t G_SIZE_LIMIT = 64;
-constexpr uint32_t G_SIZE_LIMIT_32 = 32;
+constexpr uint32_t G_SIZE_LIMIT_32_950 = 32;
 constexpr uint32_t BLOCK_SIZE_LIMIT = 1024;
 constexpr uint32_t BLOCK_SIZE_FACTOR = 16;
 constexpr uint32_t SPARSE_MODE_LOWER = 3;
 constexpr uint32_t METADATA_LIMIT = 1024;
+constexpr int32_t QUANT_MODE_FP8 = 1;
 constexpr int32_t QUANT_MODE_INT8 = 2;
+constexpr int32_t QUANT_MODE_MXFP8 = 3;
+constexpr int32_t QUANT_MODE_HIFLOAT8 = 4;
+constexpr int32_t QUANT_MODE_MXFP4 = 5;
+constexpr uint32_t MX_SCALE_SHAPE_ALIGN = 64;
+constexpr uint32_t MX_E8M0_SCALE_PACK_NUM =
+    2;                                  // MX的E8M0 scale形状最后一维打包数为2
+constexpr uint32_t MXFP4_PACK_NUM = 2;  // 每个uint8承载2个FP4 E2M1逻辑元素
+constexpr uint32_t MX_SCALE_GROUP_SIZE =
+    32;  // MX量化每32个D维元素对应1个E8M0 scale
 
 // ------------------candidate 两级TopK 常量------------------
 constexpr uint32_t CANDIDATE_MODE_SOURCE =
     1;  // is_candidate_source: 输出候选块索引
 constexpr uint32_t CANDIDATE_MODE_CONSUMER =
     2;  // use_candidate: 输入候选块索引, 候选内选topk
-constexpr uint32_t CANDIDATE_MODE_OFF = 3;  // 关闭candidate功能(默认)
-constexpr uint32_t CANDIDATE_TOPK_BLOCKS_FIX =
-    2048;  // 上限2048, 支持(0, 2048]内64的倍数
+constexpr uint32_t CANDIDATE_MODE_OFF = 3;            // 关闭candidate功能(默认)
+constexpr uint32_t CANDIDATE_TOPK_BLOCKS_FIX = 2048;  // O2决策: 当前仅支持2048
 constexpr uint32_t CANDIDATE_BLOCK_SIZE_DEFAULT = 8;
 constexpr uint32_t CANDIDATE_BLOCK_SIZE_MAX = 64;
 
@@ -127,8 +148,13 @@ TILING_DATA_FIELD_DEF(uint32_t, quantMode)
 TILING_DATA_FIELD_DEF(uint32_t, candidateMode)
 TILING_DATA_FIELD_DEF(uint32_t, candidateTopkBlocks)
 TILING_DATA_FIELD_DEF(uint32_t, candidateBlockSize)
+// ---- DCP (Decode Context Parallel, 解码上下文并行) ----
+TILING_DATA_FIELD_DEF(uint32_t, dcpEnable)
+TILING_DATA_FIELD_DEF(uint32_t, cpWorld)
+TILING_DATA_FIELD_DEF(uint32_t, cpRank)
+TILING_DATA_FIELD_DEF(uint32_t, cpInterleaveSize)
 END_TILING_DATA_DEF
-REGISTER_TILING_DATA_CLASS(XllmKernelQuantLightningIndexerV2Va,
+REGISTER_TILING_DATA_CLASS(XllmKernelQuantLightningIndexerV3Va,
                            QLIV2VaTilingData)
 
 // -----------算子CompileInfo定义-------------------
@@ -150,6 +176,12 @@ struct QLIV2VaParaInfo {
   QliV2TilingOptionalParaInfo outputIdxOffset = {nullptr, nullptr};
   QliV2TilingOptionalParaInfo metadata = {nullptr, nullptr};
   QliV2TilingOptionalParaInfo candidateTopkIndex = {nullptr, nullptr};
+  QliV2TilingOptionalParaInfo candidateBlockLength = {
+      nullptr,
+      nullptr};  // 每行有效候选块数 (int32)
+  QliV2TilingOptionalParaInfo causalSeqLensKvGlobal = {
+      nullptr,
+      nullptr};  // DCP: 全局 exclusive 上界 C
   QliV2TilingRequiredParaInfo attenOut = {nullptr, nullptr};
   QliV2TilingRequiredParaInfo sparseValues = {nullptr, nullptr};
 
@@ -168,6 +200,11 @@ struct QLIV2VaParaInfo {
   const int32_t* keyStride0Attr = nullptr;  // A11: key 第0维 stride 显式属性
   const int32_t* keyDequantScaleStride0Attr =
       nullptr;  // A11: k_scale 第0维 stride 显式属性
+  // ---- DCP (Decode Context Parallel, 解码上下文并行) ----
+  const bool* enableDcp = nullptr;
+  const int32_t* cpWorld = nullptr;
+  const int32_t* cpRank = nullptr;
+  const int32_t* cpInterleaveSize = nullptr;
 };
 
 // -----------算子Tiling入参信息类---------------
@@ -196,7 +233,7 @@ class QLIV2VaTilingInfo {
   // Others Flag
   uint32_t sparseCount = 0;
   uint32_t cmpRatio = 1;
-  bool returnValue = false;
+  uint32_t returnValue = 0;
   uint32_t keyStride0 = 0;
   uint32_t keyDequantScaleStride0 = 0;
   std::vector<uint32_t> keyStridesVec;
@@ -206,6 +243,11 @@ class QLIV2VaTilingInfo {
   uint32_t candidateMode = CANDIDATE_MODE_OFF;
   uint32_t candidateTopkBlocks = CANDIDATE_TOPK_BLOCKS_FIX;
   uint32_t candidateBlockSize = CANDIDATE_BLOCK_SIZE_DEFAULT;
+  // ---- DCP (Decode Context Parallel, 解码上下文并行) ----
+  bool dcpEnable = false;
+  uint32_t cpWorld = 1;
+  uint32_t cpRank = 0;
+  uint32_t cpInterleaveSize = 1;
   // DType
   ge::DataType inputQType = ge::DT_FLOAT16;
   ge::DataType inputKType = ge::DT_FLOAT16;
@@ -296,9 +338,9 @@ class QLIV2VaInfoParser {
 };
 
 // ---------------算子Tiling类---------------
-class XllmKernelQuantLightningIndexerV2VaTiling {
+class XllmKernelQuantLightningIndexerV3VaTiling {
  public:
-  explicit XllmKernelQuantLightningIndexerV2VaTiling(
+  explicit XllmKernelQuantLightningIndexerV3VaTiling(
       gert::TilingContext* context)
       : context_(context) {};
   ge::graphStatus DoTiling(QLIV2VaTilingInfo* tilingInfo);

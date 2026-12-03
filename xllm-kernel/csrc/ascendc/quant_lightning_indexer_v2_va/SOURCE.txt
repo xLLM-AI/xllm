@@ -1,9 +1,10 @@
-The AscendC QLI V2 and AICPU metadata implementations originate from xllm_ops
-revision 8bd2b014c38fec33ecf14dd33e05e8ad792ec5c8, under
-xllm_ops/attention/quant_lightning_indexer_v2_va and
-xllm_ops/attention/quant_lightning_indexer_v2_metadata_va. Their original
+The AscendC QLI V2/V3 and AICPU metadata implementations originate from xllm_ops
+revision ef9819ee59a9298955641e1dfaed9e3b68a6d070, under
+xllm_ops/attention/quant_lightning_indexer_v2_va,
+xllm_ops/attention/quant_lightning_indexer_v2_metadata_va and
+xllm_ops/attention/quant_sparse_lightning_indexer_metadata_va. Their original
 source headers and CANN Open Software License Agreement Version 2.0 apply.
 The license is included in ../gamma_add_rms_norm/CANN_LICENSE.txt.
 
-xLLM registers the two operators with XllmKernel-prefixed names and packages
+xLLM registers the operators with XllmKernel-prefixed names and packages
 them in the xllm-kernel vendor, using its shared AICPU library.

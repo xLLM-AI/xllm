@@ -55,25 +55,36 @@ set(qli_metadata "${CMAKE_CURRENT_SOURCE_DIR}/quant_lightning_indexer_metadata")
 if("ascend910_93" IN_LIST ASCEND_COMPUTE_UNIT)
     set(qli_v2 "${CMAKE_CURRENT_SOURCE_DIR}/quant_lightning_indexer_v2_va")
     set(qli_v2_metadata "${CMAKE_CURRENT_SOURCE_DIR}/quant_lightning_indexer_v2_metadata_va")
+    set(qli_sparse_metadata "${CMAKE_CURRENT_SOURCE_DIR}/quant_sparse_lightning_indexer_metadata_va")
     list(APPEND op_definitions "${qli_v2}/op_host/quant_lightning_indexer_v2_va_def.cpp")
     set(qli_v2_api
-        "${ASCEND_AUTOGEN_PATH}/aclnn_xllm_kernel_quant_lightning_indexer_v2_va.cpp"
+        "${ASCEND_AUTOGEN_PATH}/aclnn_xllm_kernel_quant_lightning_indexer_v3_va.cpp"
+        "${qli_v2}/op_host/op_api/aclnn_quant_lightning_indexer_v2_va.cpp"
+        "${qli_sparse_metadata}/op_host/op_api/aclnn_quant_sparse_lightning_indexer_metadata_va.cpp"
+        "${qli_sparse_metadata}/op_host/op_api/quant_sparse_lightning_indexer_metadata_va.cpp"
         "${qli_v2_metadata}/op_host/op_api/aclnn_quant_lightning_indexer_v2_metadata_va.cpp"
         "${qli_v2_metadata}/op_host/op_api/quant_lightning_indexer_v2_metadata_va.cpp"
     )
     set_property(SOURCE "${qli_v2_metadata}/op_host/op_api/aclnn_quant_lightning_indexer_v2_metadata_va.cpp"
+        "${qli_sparse_metadata}/op_host/op_api/aclnn_quant_sparse_lightning_indexer_metadata_va.cpp"
         APPEND PROPERTY INCLUDE_DIRECTORIES "${ASCEND_CANN_PACKAGE_PATH}/pkg_inc/op_common")
     set_property(SOURCE "${qli_v2_metadata}/op_host/op_api/aclnn_quant_lightning_indexer_v2_metadata_va.cpp"
+        "${qli_sparse_metadata}/op_host/op_api/aclnn_quant_sparse_lightning_indexer_metadata_va.cpp"
         APPEND PROPERTY COMPILE_DEFINITIONS OP_LOG_LIBOPAPI_ONLY)
     set(qli_v2_tiling
         "${qli_v2}/op_host/quant_lightning_indexer_v2_va_infershape.cpp"
         "${qli_v2}/op_host/quant_lightning_indexer_v2_va_tiling.cpp"
+        "${qli_sparse_metadata}/op_host/quant_sparse_lightning_indexer_metadata_va_infershape.cpp"
         "${qli_v2_metadata}/op_host/quant_lightning_indexer_v2_metadata_va_infershape.cpp"
     )
     list(APPEND v41_metadata_graph_sources
+        "${qli_sparse_metadata}/op_graph/quant_sparse_lightning_indexer_metadata_va_proto.cpp"
         "${qli_v2_metadata}/op_graph/quant_lightning_indexer_v2_metadata_va_proto.cpp")
-    list(APPEND v41_aicpu_components quant_lightning_indexer_v2_metadata_va)
+    list(APPEND v41_aicpu_components quant_lightning_indexer_v2_metadata_va quant_sparse_lightning_indexer_metadata_va)
     list(APPEND v41_aicpu_headers "${qli_v2}/op_kernel/quant_lightning_indexer_v2_metadata_va.h")
+    install(FILES "${qli_sparse_metadata}/op_host/op_api/aclnn_quant_sparse_lightning_indexer_metadata_va.h"
+        DESTINATION "packages/vendors/${vendor}/op_api/include"
+        RENAME aclnn_xllm_kernel_quant_sparse_lightning_indexer_metadata_va.h)
     install(FILES "${qli_v2_metadata}/op_host/op_api/aclnn_quant_lightning_indexer_v2_metadata_va.h"
         DESTINATION "packages/vendors/${vendor}/op_api/include"
         RENAME aclnn_xllm_kernel_quant_lightning_indexer_v2_metadata_va.h)
@@ -460,9 +471,9 @@ npu_op_kernel_options(ascendc_kernels XllmKernelQuantLightningIndexer
     "-I${CMAKE_CURRENT_SOURCE_DIR}" "-I${qli}/op_kernel")
 if("ascend910_93" IN_LIST ASCEND_COMPUTE_UNIT)
     v41_sparse_mla_kernel()
-    npu_op_kernel_sources(ascendc_kernels OP_TYPE XllmKernelQuantLightningIndexerV2Va
-        KERNEL_DIR quant_lightning_indexer_v2_va/op_kernel KERNEL_FILE xllm_kernel_quant_lightning_indexer_v2_va.cpp)
-    npu_op_kernel_options(ascendc_kernels XllmKernelQuantLightningIndexerV2Va
+    npu_op_kernel_sources(ascendc_kernels OP_TYPE XllmKernelQuantLightningIndexerV3Va
+        KERNEL_DIR quant_lightning_indexer_v2_va/op_kernel KERNEL_FILE xllm_kernel_quant_lightning_indexer_v3_va.cpp)
+    npu_op_kernel_options(ascendc_kernels XllmKernelQuantLightningIndexerV3Va
         OPTIONS --cce-auto-sync=off -Wno-deprecated-declarations -Werror
         -mllvm -cce-vf-remove-membar=false -mllvm -cce-aicore-hoist-movemask=false
         "-I${qli_v2}/op_kernel")
@@ -528,3 +539,10 @@ npu_op_kernel_library(ascendc_kernels SRC_BASE "${CMAKE_CURRENT_SOURCE_DIR}" TIL
 include("${CMAKE_CURRENT_SOURCE_DIR}/aicpu.cmake")
 
 npu_op_package_add(${vendor} LIBRARY cust_opapi cust_op_proto cust_optiling ascendc_kernels)
+
+if(qli_v2)
+    # An incremental CANN build may still have the V2 header from before the V3 migration.
+    install(FILES "${qli_v2}/op_host/op_api/aclnn_quant_lightning_indexer_v2_va.h"
+        DESTINATION "packages/vendors/${vendor}/op_api/include"
+        RENAME aclnn_xllm_kernel_quant_lightning_indexer_v2_va.h)
+endif()
