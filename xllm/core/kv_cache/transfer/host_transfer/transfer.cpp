@@ -23,6 +23,10 @@ limitations under the License.
 #include <unordered_set>
 #include <utility>
 
+#if defined(USE_NPU)
+#include "core/kv_cache/transfer/host_transfer/fabric_transfer.h"
+#endif
+
 #include "core/kv_cache/transfer/host_transfer/basic_transfer.h"
 #include "core/kv_cache/transfer/host_transfer/compact_transfer.h"
 #include "platform/batch_memcpy.h"
@@ -132,6 +136,15 @@ std::unique_ptr<HostKVTransfer> create_host_kv_transfer(
     const Device& device,
     const Stream& compute_stream,
     const HostKVTransferConfig& config) {
+#if defined(USE_NPU)
+  if (config.fabric_allocator) {
+    return create_fabric_host_kv_transfer(std::move(layout),
+                                          device,
+                                          compute_stream,
+                                          config.layer_copy_batches,
+                                          *config.fabric_allocator);
+  }
+#endif
   if (config.mode == HostKVTransferMode::AUTO &&
       Platform::supports_compact_host_kv_transfer()) {
     return std::make_unique<CompactHostKVTransfer>(std::move(layout),

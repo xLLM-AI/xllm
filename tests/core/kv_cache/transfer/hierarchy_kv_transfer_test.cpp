@@ -17,8 +17,14 @@ limitations under the License.
 
 #include <gtest/gtest.h>
 
+#if defined(USE_NPU)
+#include <acl/acl.h>
+#endif
+
 #include <cstdint>
+#include <fstream>
 #include <memory>
+#include <string_view>
 #include <vector>
 
 #include "core/framework/batch/batch_group.h"
@@ -179,8 +185,7 @@ class DirectHierarchyTransfer final : public KVTransferCoordinatorBase {
   HierarchyKVTransfer& transfer_;
 };
 
-TEST(HierarchyKVTransferTest,
-     CacheOffloadCoordinatorRestoresValuesAfterSourceReuse) {
+void check_host_restore_after_source_reuse(bool fabric) {
   if (Platform::device_count() < 1) {
     GTEST_SKIP() << "An accelerator device is required for Host offload.";
   }
@@ -208,6 +213,7 @@ TEST(HierarchyKVTransferTest,
   allocate_kv_caches(caches, shape, create);
   HierarchyKVTransfer::Options transfer_options;
   transfer_options.layers(kLayers)
+      .enable_fabric_host_kv(fabric)
       .host_blocks_factor(2.0)
       .layers_wise_copy_batchs(2);
   auto stream = device.current_stream();
@@ -304,7 +310,218 @@ TEST(HierarchyKVTransferTest,
   transfer.shutdown();
 }
 
+TEST(HierarchyKVTransferTest,
+     CacheOffloadCoordinatorRestoresValuesAfterSourceReuse) {
+  check_host_restore_after_source_reuse(/*fabric=*/false);
+}
+
 #if defined(USE_NPU)
+::testing::AssertionResult fabric_available(int64_t required_pages) {
+  if (Platform::device_count() < 1) {
+    return ::testing::AssertionFailure()
+           << "Fabric KV transfer requires an NPU.";
+  }
+  const char* soc = aclrtGetSocName();
+  const std::string_view model = soc ? soc : "";
+  if (model != "Ascend910_9382" && model != "Ascend910_9392" &&
+      model != "Ascend910B2") {
+    return ::testing::AssertionFailure()
+           << "Fabric KV transfer is unavailable on " << model;
+  }
+  std::ifstream free_pages(
+      "/sys/kernel/mm/hugepages/hugepages-2048kB/free_hugepages");
+  int64_t pages = 0;
+  if (!(free_pages >> pages) || pages < required_pages) {
+    return ::testing::AssertionFailure()
+           << "Requires " << required_pages << " free 2 MiB HugeTLB pages.";
+  }
+  return ::testing::AssertionSuccess();
+}
+
+TEST(HierarchyKVTransferTest, FabricRestoresValuesAfterSourceReuse) {
+  const auto available = fabric_available(4);
+  if (!available) {
+    GTEST_SKIP() << available.message();
+  }
+  check_host_restore_after_source_reuse(/*fabric=*/true);
+}
+
+TEST(HierarchyKVTransferTest, FabricRestoresHybridTargetAndDraftCheckpoints) {
+  const auto available = fabric_available(12);
+  if (!available) {
+    GTEST_SKIP() << available.message();
+  }
+  Device device(0);
+  device.set_device();
+  device.init_device_context();
+  auto stream = device.current_stream();
+  constexpr int64_t kSlots = 4;
+  constexpr int64_t kDraftWidth = 3;
+  KVCacheCapacity capacity;
+  capacity.n_blocks(kSlots)
+      .block_size(4)
+      .num_linear_state_blocks(kSlots)
+      .linear_conv_state_len(3 + kDraftWidth)
+      .linear_ssm_checkpoint_stride(1 + kDraftWidth);
+  ModelArgs args;
+  args.model_type("qwen3_5_text")
+      .n_layers(2)
+      .n_heads(2)
+      .n_kv_heads(1)
+      .head_dim(16)
+      .full_attention_interval(2)
+      .linear_num_key_heads(1)
+      .linear_num_value_heads(1)
+      .linear_key_head_dim(16)
+      .linear_value_head_dim(16);
+  const KVCacheShape shape(capacity, args, 1);
+  KVCacheCreateOptions options;
+  options.device(device.unwrap())
+      .dtype(torch::kBFloat16)
+      .ssm_dtype(torch::kFloat32)
+      .model_type(args.model_type())
+      .num_layers(2)
+      .enable_linear_attention(true)
+      .full_attention_interval(2)
+      .layer_types({"linear_attention", "full_attention"});
+  std::vector<KVCache> target, draft;
+  allocate_kv_caches(target, shape, options);
+  auto draft_options = options;
+  draft_options.num_layers(1).enable_linear_attention(false).layer_types(
+      {"full_attention"});
+  allocate_kv_caches(draft, shape, draft_options);
+  HierarchyKVTransfer::Options transfer_options;
+  transfer_options.host_blocks_factor(2.0)
+      .enable_fabric_host_kv(true)
+      .layers_wise_copy_batchs(2);
+  HierarchyKVTransfer transfer(transfer_options, device.unwrap());
+  transfer.register_cache({.role = HierarchyKVTransfer::CacheRole::TARGET,
+                           .device_kv_caches = &target,
+                           .kv_cache_shape = shape,
+                           .create_options = options,
+                           .producer_stream = stream.get()});
+  transfer.register_cache({.role = HierarchyKVTransfer::CacheRole::DRAFT,
+                           .device_kv_caches = &draft,
+                           .kv_cache_shape = shape,
+                           .create_options = draft_options,
+                           .producer_stream = stream.get()});
+  ASSERT_TRUE(transfer.finalize_registration());
+
+  // Flatten each physical slot into rows. Only the committed prefix of a
+  // linear slot is transferable. Its speculative rows must remain untouched.
+  std::vector<torch::Tensor> slots = {
+      target[1].get_k_cache().view({kSlots, 1, -1}),
+      target[1].get_v_cache().view({kSlots, 1, -1}),
+      draft[0].get_k_cache().view({kSlots, 1, -1}),
+      draft[0].get_v_cache().view({kSlots, 1, -1}),
+      target[0].get_conv_cache().view({kSlots, 3 + kDraftWidth, -1}),
+      target[0].get_ssm_cache().view({kSlots, 1 + kDraftWidth, -1})};
+  const std::vector<int64_t> committed_rows{1, 1, 1, 1, 3, 1};
+  for (uint64_t round = 0; round < 2; ++round) {
+    std::vector<torch::Tensor> expected;
+    for (size_t role = 0; role < slots.size(); ++role) {
+      auto& slot = slots[role];
+      auto source = torch::arange(slot[2].numel(), torch::kInt64)
+                        .remainder(97)
+                        .add(static_cast<int64_t>(7 * role + round))
+                        .to(slot.scalar_type())
+                        .view(slot[2].sizes());
+      slot[2].copy_(source);
+      auto result =
+          torch::full(slot.sizes(), -1, torch::dtype(slot.scalar_type()));
+      result[0]
+          .narrow(0, 0, committed_rows[role])
+          .copy_(source.narrow(0, 0, committed_rows[role]));
+      expected.emplace_back(std::move(result));
+    }
+    std::vector<BlockTransferInfo> backup, restore;
+    for (const auto type : {BlockType::KV, BlockType::LINEAR}) {
+      auto& write = backup.emplace_back(2, 5);
+      write.block_type = type;
+      write.transfer_type = TransferType::D2H2G;
+      auto& read = restore.emplace_back(5, 0);
+      read.block_type = type;
+      read.transfer_type = TransferType::H2D;
+    }
+    ASSERT_EQ(transfer.transfer_kv_blocks(round, backup), backup.size());
+    for (auto& slot : slots) {
+      slot.fill_(-1);
+    }
+    ASSERT_EQ(transfer.transfer_kv_blocks(round, restore), restore.size());
+    LlmModelParams input;
+    ModelParamsView params(input);
+    params.meta.batch_id = round;
+    params.meta.requires_host_restore = true;
+    transfer.set_layer_synchronizer(params);
+    ASSERT_EQ(params.parallel.draft_load_event_index, 2u);
+    ASSERT_TRUE(params.synchronize_layer(0));
+    ASSERT_TRUE(params.synchronize_layer(1));
+    ASSERT_TRUE(params.synchronize_draft_layer());
+    ASSERT_TRUE(transfer.wait_for_load(round));
+    for (size_t role = 0; role < slots.size(); ++role) {
+      EXPECT_TRUE(torch::equal(slots[role].cpu(), expected[role]))
+          << "role=" << role << ", round=" << round;
+    }
+  }
+}
+
+TEST(HierarchyKVTransferTest, FabricTransfersMoreThanOneBlockTable) {
+  const auto available = fabric_available(4);
+  if (!available) {
+    GTEST_SKIP() << available.message();
+  }
+  // The final mapping rewrites the same control slot as the first 16K.
+  constexpr int32_t kBlocks = 16 * 1024 + 1;
+  Device device(0);
+  device.set_device();
+  device.init_device_context();
+  auto stream = device.current_stream();
+  KVCacheCapacity capacity;
+  capacity.n_blocks(kBlocks).block_size(4);
+  ModelArgs args;
+  args.model_type("test_model")
+      .n_layers(1)
+      .n_heads(1)
+      .n_kv_heads(1)
+      .head_dim(4);
+  const KVCacheShape shape(capacity, args, 1);
+  KVCacheCreateOptions options;
+  options.device(device.unwrap())
+      .dtype(torch::kBFloat16)
+      .num_layers(1)
+      .model_type(args.model_type());
+  std::vector<KVCache> caches;
+  allocate_kv_caches(caches, shape, options);
+  HierarchyKVTransfer::Options transfer_options;
+  transfer_options.host_blocks_factor(2.0).enable_fabric_host_kv(true);
+  HierarchyKVTransfer transfer(
+      transfer_options, device.unwrap(), stream.get(), &caches, shape, options);
+  auto keys = caches.front().get_k_cache();
+  auto values = caches.front().get_v_cache();
+  auto expected = torch::arange(keys.numel(), torch::kInt64)
+                      .remainder(127)
+                      .to(torch::kBFloat16)
+                      .view(keys.sizes());
+  keys.copy_(expected);
+  values.copy_(-expected);
+  std::vector<BlockTransferInfo> write, read;
+  for (int32_t id = 0; id < kBlocks; ++id) {
+    auto& backup = write.emplace_back(id, id + 1);
+    backup.block_type = BlockType::KV;
+    backup.transfer_type = TransferType::D2H2G;
+    auto& restore = read.emplace_back(id + 1, kBlocks - 1 - id);
+    restore.block_type = BlockType::KV;
+    restore.transfer_type = TransferType::H2D;
+  }
+  ASSERT_EQ(transfer.transfer_kv_blocks(0, write), kBlocks);
+  keys.fill_(-999);
+  values.fill_(-999);
+  ASSERT_EQ(transfer.transfer_kv_blocks(1, read), kBlocks);
+  ASSERT_TRUE(transfer.wait_for_load(1));
+  EXPECT_TRUE(torch::equal(keys.cpu(), expected.flip({0})));
+  EXPECT_TRUE(torch::equal(values.cpu(), (-expected).flip({0})));
+}
+
 class HierarchyIndexerTransferTest : public test::DcpIndexerConfigTest {};
 
 TEST_P(HierarchyIndexerTransferTest,

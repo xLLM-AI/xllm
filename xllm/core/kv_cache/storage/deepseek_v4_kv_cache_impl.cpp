@@ -206,7 +206,9 @@ DeepSeekV4KVCacheImpl::DeepSeekV4KVCacheImpl(
       const int64_t host_swa_count =
           scale_host_block_count(swa_source_count, factor);
       host_page_aligned_regions_.reserve(1);
-      create_host_tensor(host_group_shape(host_swa_count, n_heads, head_dim),
+      create_host_tensor(create_options,
+                         KVCacheTensorRole::SWA,
+                         host_group_shape(host_swa_count, n_heads, head_dim),
                          create_options.dtype(),
                          &swa_cache_,
                          nullptr);
@@ -216,11 +218,15 @@ DeepSeekV4KVCacheImpl::DeepSeekV4KVCacheImpl(
       const int64_t host_c4_count =
           scale_host_block_count(pool_counts[1], factor);
       host_page_aligned_regions_.reserve(3);
-      create_host_tensor(host_group_shape(host_c4_count, n_heads, head_dim),
+      create_host_tensor(create_options,
+                         KVCacheTensorRole::KEY,
+                         host_group_shape(host_c4_count, n_heads, head_dim),
                          create_options.dtype(),
                          &key_cache_,
                          nullptr);
       create_host_tensor(
+          create_options,
+          KVCacheTensorRole::INDEX,
           host_group_shape(host_c4_count, index_n_heads, index_head_dim),
           cache_policy.index_dtype,
           &index_cache_,
@@ -230,7 +236,9 @@ DeepSeekV4KVCacheImpl::DeepSeekV4KVCacheImpl(
       if (cache_policy.has_indexer_cache_scale) {
         std::vector<int64_t> scale_shape = {host_c4_count, block_size, 1};
         scale_shape.insert(scale_shape.begin() + 1, layer_count);
-        create_host_tensor(scale_shape,
+        create_host_tensor(create_options,
+                           KVCacheTensorRole::INDEX_SCALE,
+                           scale_shape,
                            cache_policy.scale_dtype,
                            &indexer_cache_scale_,
                            nullptr);
@@ -241,7 +249,9 @@ DeepSeekV4KVCacheImpl::DeepSeekV4KVCacheImpl(
       const int64_t host_c128_count =
           scale_host_block_count(pool_counts[2], factor);
       host_page_aligned_regions_.reserve(1);
-      create_host_tensor(host_group_shape(host_c128_count, n_heads, head_dim),
+      create_host_tensor(create_options,
+                         KVCacheTensorRole::KEY,
+                         host_group_shape(host_c128_count, n_heads, head_dim),
                          create_options.dtype(),
                          &key_cache_,
                          nullptr);

@@ -83,6 +83,8 @@ IndexedKVCacheImpl::IndexedKVCacheImpl(
   host_page_aligned_regions_.reserve(4);
   if (kv_cache_shape.has_key_cache_shape()) {
     create_host_tensor(
+        create_options,
+        KVCacheTensorRole::KEY,
         build_host_group_tensor_shape(kv_cache_shape.key_cache_shape(),
                                       create_options.host_blocks_factor(),
                                       layer_count),
@@ -92,6 +94,8 @@ IndexedKVCacheImpl::IndexedKVCacheImpl(
   }
   if (kv_cache_shape.has_value_cache_shape()) {
     create_host_tensor(
+        create_options,
+        KVCacheTensorRole::VALUE,
         build_host_group_tensor_shape(kv_cache_shape.value_cache_shape(),
                                       create_options.host_blocks_factor(),
                                       layer_count),
@@ -105,7 +109,9 @@ IndexedKVCacheImpl::IndexedKVCacheImpl(
     const torch::ScalarType index_dtype =
         create_options.enable_indexer_cache_quant() ? torch::kChar
                                                     : create_options.dtype();
-    create_host_tensor(build_host_group_tensor_shape(
+    create_host_tensor(create_options,
+                       KVCacheTensorRole::INDEX,
+                       build_host_group_tensor_shape(
                            fold_shape_for_host_transfer(
                                kv_cache_shape.index_cache_shape(),
                                kv_cache_shape.key_cache_shape().front()),
@@ -125,7 +131,9 @@ IndexedKVCacheImpl::IndexedKVCacheImpl(
 #else
         torch::kFloat32;
 #endif
-    create_host_tensor(build_host_group_tensor_shape(
+    create_host_tensor(create_options,
+                       KVCacheTensorRole::INDEX_SCALE,
+                       build_host_group_tensor_shape(
                            fold_shape_for_host_transfer(
                                kv_cache_shape.index_cache_scale_shape(),
                                kv_cache_shape.key_cache_shape().front()),

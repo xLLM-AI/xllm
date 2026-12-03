@@ -233,6 +233,7 @@ DECLARE_uint32(prefetch_batch_size);
 DECLARE_uint32(layers_wise_copy_batchs);
 
 DECLARE_double(host_blocks_factor);
+DECLARE_bool(enable_fabric_host_kv);
 
 DECLARE_bool(enable_kvcache_store);
 

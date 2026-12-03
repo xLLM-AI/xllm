@@ -204,6 +204,7 @@ struct Options {
 
   // host block factor, e.g. host block num = host_blocks_factor * hbm block num
   PROPERTY(double, host_blocks_factor) = 0.0;
+  PROPERTY(bool, enable_fabric_host_kv) = false;
 
   // enable kvcache store.
   PROPERTY(bool, enable_kvcache_store) = false;

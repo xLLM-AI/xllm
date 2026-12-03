@@ -104,6 +104,7 @@ inline runtime::Options create_runtime_options(
       .max_tokens_per_chunk_for_prefill(
           options.max_tokens_per_chunk_for_prefill())
       .host_blocks_factor(options.host_blocks_factor())
+      .enable_fabric_host_kv(options.enable_fabric_host_kv())
       .enable_kvcache_store(options.enable_kvcache_store())
       .store_protocol(options.store_protocol())
       .store_rdma_devices(options.store_rdma_devices())
