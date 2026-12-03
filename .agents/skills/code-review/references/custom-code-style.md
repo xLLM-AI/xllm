@@ -51,10 +51,12 @@ try {
 
 ## 3. Contracts and Reuse
 
-- **Boundary validation and invariants.** Validate inputs at the owning
-  boundary. Omit redundant checks and assertions for invariants already
-  guaranteed by the type or validated input. Verify the invariant on every
-  supported path, including after intervening state changes.
+- **Fail-fast validation.** Reject invalid inputs and unsupported
+  configurations at the earliest owning boundary with enough information to
+  decide, before expensive work, side effects, or asynchronous handoff.
+  Preserve established error precedence. Omit redundant checks and assertions
+  for invariants already guaranteed by the type or validated input. Verify the
+  invariant on every supported path, including after intervening state changes.
 - **Boolean simplification.** Remove redundant predicates whose truth value is
   implied by another term in the condition or by preceding control flow.
   Preserve required side effects and short-circuit behavior.
@@ -65,6 +67,11 @@ try {
 - **API reuse.** Reuse existing xLLM APIs and extension points, standard
   library facilities, and APIs from existing dependencies. Verify ownership,
   failure semantics, and execution cost when substituting an implementation.
+- **Rule of Three.** When the same behavior is needed in three or more
+  production locations, consolidate it before adding a third copy. Reuse the
+  API that owns the behavior or extract a shared implementation at the
+  narrowest common owner. Verify that the sites share the same contract and
+  preserve hot-path performance.
 
 ## 4. Naming
 
