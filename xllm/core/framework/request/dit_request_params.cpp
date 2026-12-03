@@ -552,12 +552,10 @@ DiTRequestParams::DiTRequestParams(const proto::VideoGenerationRequest& request,
       (!ModelConfig::is_python_model_impl(
            ModelConfig::get_instance().model_impl()) ||
        ExecutionConfig::get_instance().enable_graph() ||
-       LoadConfig::get_instance().enable_rolling_load() ||
-       cache_config.dit_cache_policy() != "None")) {
+       LoadConfig::get_instance().enable_rolling_load())) {
     request_parse_status =
         Status(StatusCode::INVALID_ARGUMENT,
-               "Cache-DiT requires Python DiT, eager resident "
-               "execution and dit_cache_policy=None");
+               "Cache-DiT requires Python DiT, eager resident execution");
     return;
   }
   if (request.has_parameters() && request.parameters().has_sampling_rate()) {

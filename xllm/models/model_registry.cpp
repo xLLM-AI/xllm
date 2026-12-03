@@ -792,8 +792,6 @@ std::unique_ptr<DiTModel> create_dit_model(const DiTModelContext& context) {
             Platform::type_torch()) {
       const auto& config = DiTConfig::get_instance();
       const auto& parallel = context.get_parallel_args();
-      CHECK(context.get_dit_config().selected_policy == PolicyType::None)
-          << "Python Wan2.1 I2V requires dit_cache_policy=None";
       CHECK(!config.dit_laser_attention_enabled() &&
             !config.dit_sparse_attention_enabled() &&
             !ExecutionConfig::get_instance().enable_graph() &&
@@ -816,8 +814,6 @@ std::unique_ptr<DiTModel> create_dit_model(const DiTModelContext& context) {
       const auto& parallel = context.get_parallel_args();
       CHECK_EQ(config.dit_h3_task_type(), "fl2va")
           << "Python MiniMax-H3 supports T2VA with fl2va weights";
-      CHECK(context.get_dit_config().selected_policy == PolicyType::None)
-          << "Python MiniMax-H3 requires dit_cache_policy=None";
       CHECK(!config.dit_sparse_attention_enabled() &&
             !ExecutionConfig::get_instance().enable_graph() &&
             !LoadConfig::get_instance().enable_rolling_load())
