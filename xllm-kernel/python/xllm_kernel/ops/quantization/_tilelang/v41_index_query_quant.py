@@ -67,7 +67,10 @@ def build_index_query_quant_kernel(*, vec_core_num: int) -> Any:
                     T.tile.min(values, values, 127.0)
                     T.tile.max(values, values, -127.0)
                     T.tile.cast(rounded_codes, values, "CAST_RINT", size)
-                    T.tile.cast(cast_codes, rounded_codes, "CAST_RINT", size)
+                    # A direct INT32-to-FP16 cast on A3 uses DEQSCALE. These
+                    # rounded INT8-range values are exactly representable in FP32.
+                    T.tile.cast(values, rounded_codes, "CAST_NONE", size)
+                    T.tile.cast(cast_codes, values, "CAST_RINT", size)
                     T.tile.cast(output, cast_codes, "CAST_RINT", size)
                     T.copy(output, codes[start, 0])
 
