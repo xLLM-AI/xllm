@@ -779,22 +779,20 @@ def test_dspark_graph_is_cached_only_after_successful_capture() -> None:
     input_ids = torch.arange(2, dtype=torch.int32)
     positions = input_ids.clone()
     metadata = _non_causal_metadata(torch.zeros(1, 3, dtype=torch.int32))
-    preparation = runner.prepare_execution(input_ids, metadata)
-    assert preparation is not None and preparation.request_layout is not None
-    graph_key = runner._request_graph_key(input_ids, preparation.request_layout)
 
     def capture_entry(entry: AclGraphEntry) -> None:
-        assert graph_key not in runner._graphs
+        assert not runner._graphs
         entry.graph = object()
 
     with (
         patch.object(runner, "_prepare_attention"),
         patch.object(runner, "_capture", side_effect=capture_entry) as capture,
     ):
-        entry = runner._prepare_graph_entry(input_ids, positions, preparation, graph_key=graph_key)
-        assert runner._graphs[graph_key] is entry
+        graph_key = runner.warmup(input_ids, positions, metadata)
+        entry = runner._graphs[graph_key]
         assert entry.graph is not None
-        assert runner._prepare_graph_entry(input_ids, positions, preparation, graph_key=graph_key) is entry
+        reused_key = runner.warmup(input_ids, positions, metadata)
+        assert runner._graphs[reused_key] is entry
         capture.assert_called_once()
 
 
@@ -805,9 +803,6 @@ def test_dspark_failed_graph_preparation_is_not_cached(failure_stage: str) -> No
     input_ids = torch.arange(2, dtype=torch.int32)
     positions = input_ids.clone()
     metadata = _non_causal_metadata(torch.zeros(1, 3, dtype=torch.int32))
-    preparation = runner.prepare_execution(input_ids, metadata)
-    assert preparation is not None and preparation.request_layout is not None
-    graph_key = runner._request_graph_key(input_ids, preparation.request_layout)
 
     with (
         patch.object(runner, "_fill_entry", wraps=runner._fill_entry) as fill,
@@ -817,9 +812,9 @@ def test_dspark_failed_graph_preparation_is_not_cached(failure_stage: str) -> No
         steps = {"_fill_entry": fill, "_prepare_attention": prepare, "_capture": capture}
         steps[failure_stage].side_effect = RuntimeError("graph preparation failed")
         with pytest.raises(RuntimeError, match="graph preparation failed"):
-            runner._prepare_graph_entry(input_ids, positions, preparation, graph_key=graph_key)
+            runner.warmup(input_ids, positions, metadata)
 
-    assert graph_key not in runner._graphs
+    assert not runner._graphs
 
 
 def test_dspark_graph_replay_preserves_host_capacity_and_updates_device_lengths() -> None:

@@ -23,7 +23,6 @@ import torch
 import torch.nn as nn
 
 from xllm.python.attention.backend import LayerCache
-from xllm.python.attention.expanded_decode_metadata import resolve_expanded_decode_metadata
 from xllm.python.attention.paged_kv_metadata import build_row_aligned_paged_kv_metadata
 from xllm.python.model_executor.executor import ModelExecutor
 from xllm.python.model_executor.forward_context import AclGraphExecutionState
@@ -286,10 +285,6 @@ def test_metadata_is_decoded_once_for_new_and_cached_graph_steps(
     positions = torch.tensor([1, 4], dtype=torch.int32)
     metadata = _metadata()
     with (
-        patch(
-            "xllm.python.model_executor.runners.decode_acl_graph.resolve_expanded_decode_metadata",
-            wraps=resolve_expanded_decode_metadata,
-        ) as resolve_expanded,
         patch.object(runner, "_decode_metadata", wraps=runner._decode_metadata) as decode,
         patch(
             "xllm.python.model_executor.runners.decode_acl_graph.build_row_aligned_paged_kv_metadata",
@@ -305,7 +300,6 @@ def test_metadata_is_decoded_once_for_new_and_cached_graph_steps(
 
             assert entry.static_metadata.dsa_graph_token_capacity == (5 + step if granularity else 0)
             assert output.shape == (2, 2)
-            assert resolve_expanded.call_count == step + 1
             assert decode.call_count == step + 1
             assert build_paging.call_count == step + 1
             torch.testing.assert_close(entry.static_metadata.block_table[:, :2], metadata.block_table.to(torch.int32))
