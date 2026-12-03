@@ -58,11 +58,11 @@ size_t KVCachePrefetcher::num_pending_requests() const {
 }
 
 void KVCachePrefetcher::drain() {
+  // Host copy completions can arrive without any Store admission in flight.
+  manager_.drain_prefetch_completions();
   if (num_pending_requests() == 0) {
     return;
   }
-
-  manager_.drain_prefetch_completions();
 
   std::deque<std::shared_ptr<Request>> requests;
   {

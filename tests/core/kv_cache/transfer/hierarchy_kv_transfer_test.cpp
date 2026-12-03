@@ -21,8 +21,11 @@ limitations under the License.
 #include <memory>
 #include <vector>
 
+#include "core/framework/batch/batch_group.h"
+#include "core/framework/request/sequence.h"
 #include "core/kv_cache/layout/kv_cache_capacity.h"
 #include "core/kv_cache/layout/kv_cache_shape.h"
+#include "core/kv_cache/manager/hierarchy_block_manager_pool.h"
 #include "framework/model/model_args.h"
 #include "platform/device.h"
 #include "platform/platform.h"
@@ -132,6 +135,167 @@ TEST(HierarchyKVTransferTest, RoundTripPublishesStrategyLayerReadyGranularity) {
     EXPECT_TRUE(torch::equal(cache.get_v_cache()[kSourceBlockId],
                              cache.get_v_cache()[kDestinationBlockId]));
   }
+}
+
+// Uses real Host tensors and DMA while keeping the manager test independent
+// of RPC setup. The transfer adapter certifies the same physical completion.
+class DirectHierarchyTransfer final : public KVTransferCoordinatorBase {
+ public:
+  explicit DirectHierarchyTransfer(HierarchyKVTransfer& transfer)
+      : transfer_(transfer) {}
+
+  std::vector<folly::SemiFuture<uint32_t>> transfer_kv_blocks(
+      uint32_t /*dp_rank*/,
+      const std::vector<BlockTransferInfo>& infos) override {
+    std::vector<folly::SemiFuture<uint32_t>> results;
+    results.reserve(1);
+    results.emplace_back(folly::makeSemiFuture(
+        transfer_.transfer_kv_blocks(/*batch_id=*/0, infos)));
+    return results;
+  }
+
+  std::vector<folly::SemiFuture<uint32_t>> transfer_kv_blocks(
+      uint32_t /*dp_rank*/,
+      uint64_t batch_id,
+      const std::vector<BlockTransferInfo>& infos) override {
+    const uint32_t copied = transfer_.transfer_kv_blocks(batch_id, infos);
+    EXPECT_TRUE(transfer_.wait_for_load(batch_id));
+    std::vector<folly::SemiFuture<uint32_t>> results;
+    results.reserve(1);
+    results.emplace_back(folly::makeSemiFuture(copied));
+    return results;
+  }
+
+  void prefetch_from_storage(
+      uint32_t /*dp_rank*/,
+      std::shared_ptr<const StoragePrefetchRequest> /*request*/,
+      PrefetchResult::StopPredicate /*stop_requested*/,
+      PrefetchResult::DoneCallback /*done*/) override {
+    ADD_FAILURE() << "Host round trip does not read Store.";
+  }
+
+ private:
+  HierarchyKVTransfer& transfer_;
+};
+
+TEST(HierarchyKVTransferTest,
+     CacheOffloadCoordinatorRestoresValuesAfterSourceReuse) {
+  if (Platform::device_count() < 1) {
+    GTEST_SKIP() << "An accelerator device is required for Host offload.";
+  }
+  constexpr int64_t kBlockSize = 4;
+  constexpr int64_t kBlockCount = 8;
+  constexpr int64_t kLayers = 2;
+  Device device(/*device_index=*/0);
+  device.set_device();
+  device.init_device_context();
+  ModelArgs model_args;
+  model_args.model_type("test_model")
+      .n_layers(kLayers)
+      .n_heads(2)
+      .n_kv_heads(1)
+      .head_dim(8);
+  KVCacheCapacity capacity;
+  capacity.n_blocks(kBlockCount).block_size(kBlockSize);
+  const KVCacheShape shape(capacity, model_args, /*world_size=*/1);
+  KVCacheCreateOptions create;
+  create.device(device.unwrap())
+      .dtype(torch::kFloat32)
+      .num_layers(kLayers)
+      .model_type("test_model");
+  std::vector<KVCache> caches;
+  allocate_kv_caches(caches, shape, create);
+  HierarchyKVTransfer::Options transfer_options;
+  transfer_options.layers(kLayers)
+      .host_blocks_factor(2.0)
+      .layers_wise_copy_batchs(2);
+  auto stream = device.current_stream();
+  HierarchyKVTransfer transfer(
+      transfer_options, device.unwrap(), stream.get(), &caches, shape, create);
+  auto adapter = std::make_shared<DirectHierarchyTransfer>(transfer);
+  BlockManagerPool::Options options;
+  options.num_blocks(kBlockCount)
+      .host_num_blocks(2 * kBlockCount)
+      .block_size(kBlockSize)
+      .enable_prefix_cache(true)
+      .enable_host_offload(true);
+  HierarchyBlockManagerPool pool(options, adapter);
+  RequestSamplingParam sampling;
+  StoppingChecker stopping;
+  stopping.set_max_generated_tokens(16);
+  SequenceParams params;
+  params.seq_capacity = 64;
+  params.sampling_param = &sampling;
+  params.stopping_checker = &stopping;
+  const std::vector<int32_t> tokens{1, 2, 3, 4, 5, 6, 7, 8, 9};
+  Sequence source(/*index=*/0,
+                  tokens,
+                  torch::Tensor(),
+                  MMData(),
+                  IncrementalDecoder("", 1, false, false),
+                  params);
+  ASSERT_TRUE(pool.allocate(&source, tokens.size()));
+  std::vector<std::vector<torch::Tensor>> expected;
+  expected.resize(caches.size());
+  for (size_t layer = 0; layer < caches.size(); ++layer) {
+    expected[layer].reserve(4);
+    for (size_t block = 0; block < 2; ++block) {
+      const int32_t id = source.kv_state().blocks(BlockType::KV)[block].id();
+      const double value = static_cast<double>(layer * 100 + block * 10);
+      caches[layer].get_k_cache()[id].fill_(value + 3);
+      caches[layer].get_v_cache()[id].fill_(value + 7);
+      expected[layer].emplace_back(caches[layer].get_k_cache()[id].cpu());
+      expected[layer].emplace_back(caches[layer].get_v_cache()[id].cpu());
+    }
+  }
+  ASSERT_EQ(device.synchronize_default_stream(), 0);
+  source.kv_state().set_kv_cache_tokens_num(8);
+  pool.deallocate(&source);
+  pool.transfer_blocks();
+  EXPECT_TRUE(pool.has_pending_async_block_release());
+  pool.drain_prefetch_completions();
+  EXPECT_FALSE(pool.has_pending_async_block_release());
+
+  // Allocate the full usable device pool, evicting source prefixes, then
+  // overwrite the original tensor contents before restoring from Host.
+  Sequence pressure(/*index=*/1,
+                    std::vector<int32_t>(29, 99),
+                    torch::Tensor(),
+                    MMData(),
+                    IncrementalDecoder("", 1, false, false),
+                    params);
+  ASSERT_TRUE(pool.allocate(&pressure, /*num_tokens=*/28));
+  pool.deallocate_without_cache(&pressure);
+  for (KVCache& cache : caches) {
+    cache.get_k_cache().zero_();
+    cache.get_v_cache().zero_();
+  }
+  ASSERT_EQ(device.synchronize_default_stream(), 0);
+  Sequence restored(/*index=*/2,
+                    tokens,
+                    torch::Tensor(),
+                    MMData(),
+                    IncrementalDecoder("", 1, false, false),
+                    params);
+  ASSERT_TRUE(pool.allocate(&restored, tokens.size()));
+  EXPECT_EQ(restored.kv_cache_tokens_num(), 8u);
+  EXPECT_EQ(restored.kv_state().num_cached_blocks(BlockType::KV), 0u);
+  BatchGroup batches(/*dp_size=*/1);
+  batches[0].add(&restored, /*allowed_max_token=*/1);
+  pool.transfer_blocks(batches);
+  pool.drain_prefetch_completions();
+  EXPECT_EQ(restored.kv_state().num_cached_blocks(BlockType::KV), 2u);
+  for (size_t layer = 0; layer < caches.size(); ++layer) {
+    for (size_t block = 0; block < 2; ++block) {
+      const int32_t id = restored.kv_state().blocks(BlockType::KV)[block].id();
+      EXPECT_TRUE(torch::equal(caches[layer].get_k_cache()[id].cpu(),
+                               expected[layer][block * 2]));
+      EXPECT_TRUE(torch::equal(caches[layer].get_v_cache()[id].cpu(),
+                               expected[layer][block * 2 + 1]));
+    }
+  }
+  pool.deallocate_without_cache(&restored);
+  transfer.shutdown();
 }
 
 #if defined(USE_NPU)

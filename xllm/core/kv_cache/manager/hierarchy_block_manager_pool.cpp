@@ -15,13 +15,10 @@ limitations under the License.
 
 #include "core/kv_cache/manager/hierarchy_block_manager_pool.h"
 
-#include <folly/executors/InlineExecutor.h>
-
 #include <algorithm>
 #include <atomic>
 #include <map>
 #include <mutex>
-#include <unordered_map>
 #include <utility>
 
 #include "core/framework/request/sequence.h"
@@ -31,35 +28,12 @@ limitations under the License.
 #include "core/kv_cache/block/sliding_window_block_manager.h"
 #include "core/kv_cache/layout/cache_restore.h"
 #include "core/kv_cache/manager/composite_block_manager.h"
+#include "core/kv_cache/manager/host_cache_offload_coordinator.h"
 #include "core/kv_cache/manager/host_cache_restore_coordinator.h"
 
 namespace xllm {
 
 namespace {
-
-void finalize_host_blocks(bool publish,
-                          std::vector<Block> host_blocks,
-                          const std::vector<BlockType>& block_types,
-                          const CompositeBlockManager& host_manager) {
-  CHECK_EQ(host_blocks.size(), block_types.size());
-  std::unordered_map<BlockType, std::vector<Block>> blocks_by_type;
-  for (size_t i = 0; i < host_blocks.size(); ++i) {
-    blocks_by_type[block_types[i]].emplace_back(std::move(host_blocks[i]));
-  }
-
-  for (auto& [type, blocks] : blocks_by_type) {
-    BlockManager* leaf = host_manager.leaf_of(type);
-    if (leaf == nullptr) {
-      LOG(ERROR) << "Missing Host block manager for block type "
-                 << static_cast<int32_t>(type);
-      continue;
-    }
-    if (publish) {
-      leaf->cache(blocks);
-    }
-    Block::release(std::move(blocks));
-  }
-}
 
 bool append_prefetch_transfer(StoragePrefetchRequest& request,
                               BlockType type,
@@ -321,7 +295,9 @@ HierarchyBlockManagerPool::HierarchyBlockManagerPool(
   }
 
   storage_prefetch_disabled_.resize(host_block_managers_.size(), false);
-  offload_block_pair_queues_.resize(host_block_managers_.size());
+  host_cache_offload_coordinator_ =
+      std::make_unique<HostCacheOffloadCoordinator>(host_block_managers_,
+                                                    transfer_coordinator_);
   host_cache_restore_coordinator_ =
       std::make_unique<HostCacheRestoreCoordinator>(
           block_managers_, host_block_managers_, transfer_coordinator_);
@@ -412,83 +388,8 @@ void HierarchyBlockManagerPool::publish_prefix(Sequence* sequence,
 }
 
 void HierarchyBlockManagerPool::collect_offload_pairs(Sequence* sequence) {
-  const int32_t dp_rank = sequence->dp_rank();
-  const auto* host_manager = host_block_managers_[dp_rank].get();
-  if (!options_.enable_prefix_cache() || host_manager == nullptr ||
-      host_cache_restore_coordinator_->is_restoring(sequence)) {
-    return;
-  }
-
-  KVCacheState& hbm_state = sequence->kv_state();
-  const size_t completed_tokens = hbm_state.kv_cache_tokens_num();
-  KVCacheState& host_state = sequence->host_kv_state();
-  for (const auto& [type, entry] : host_manager->leaf_entries()) {
-    std::vector<Block>* hbm_blocks = hbm_state.mutable_blocks(type);
-    std::vector<Block>* host_blocks = host_state.mutable_blocks(type);
-    const size_t block_size = entry.leaf->block_size();
-    if (type == BlockType::LINEAR) {
-      if (!sequence->is_prefill_stage() || hbm_blocks->size() < 2) {
-        continue;
-      }
-      const size_t checkpoint_count =
-          hbm_state.num_cached_blocks(BlockType::LINEAR);
-      if (checkpoint_count == 0 || checkpoint_count > host_blocks->size()) {
-        continue;
-      }
-      const Block& hbm_block = hbm_blocks->front();
-      Block& host_destination = (*host_blocks)[checkpoint_count - 1];
-      if (!hbm_block.is_valid() || !host_destination.is_valid() ||
-          host_destination.is_shared()) {
-        continue;
-      }
-      host_destination.set_hash_value(hbm_block.get_immutable_hash_value());
-      auto pair = std::make_shared<OffloadBlockPair>(
-          OffloadBlockPair{/*src=*/hbm_block,
-                           /*dst=*/std::move(host_destination),
-                           /*block_type=*/BlockType::LINEAR});
-      offload_block_pair_queues_[dp_rank].enqueue(std::move(pair));
-      continue;
-    }
-
-    size_t completed_blocks = completed_tokens / block_size;
-    const size_t num_lookahead_tokens =
-        entry.leaf->options().num_lookahead_tokens();
-    const bool needs_sequence_hash = !entry.supports_prefix_cache;
-    Slice<XXH3Key> hashes;
-    if (needs_sequence_hash) {
-      hashes = sequence->block_hashes(static_cast<uint32_t>(block_size),
-                                      num_lookahead_tokens);
-      completed_blocks = std::min(completed_blocks, hashes.size());
-    } else if (num_lookahead_tokens) {
-      completed_blocks = std::min(
-          completed_blocks,
-          num_hash_blocks(num_lookahead_tokens,
-                          sequence->hash_tokens(num_lookahead_tokens).size(),
-                          block_size));
-    }
-    const size_t comparable_blocks =
-        std::min({hbm_blocks->size(), host_blocks->size(), completed_blocks});
-    // Cached HBM blocks have an extra prefix-cache reference.
-    const uint32_t expected_hbm_refs = needs_sequence_hash ? 1 : 2;
-    for (size_t i = 0; i < comparable_blocks; ++i) {
-      Block& hbm_block = (*hbm_blocks)[i];
-      Block& host_block = (*host_blocks)[i];
-      if (hbm_block.ref_count() != expected_hbm_refs ||
-          host_block.ref_count() != 1) {
-        continue;
-      }
-      // Prefix-capable leaves already carry the hasher's identity stamp.
-      // Decode SWA has no device stamp, so derive its Host/Store key from
-      // the sequence for both ordinary and MTP hashers.
-      host_block.set_hash_value(needs_sequence_hash
-                                    ? hashes[i].data
-                                    : hbm_block.get_immutable_hash_value());
-      auto pair = std::make_shared<OffloadBlockPair>(
-          OffloadBlockPair{/*src=*/hbm_block,
-                           /*dst=*/std::move(host_block),
-                           /*block_type=*/type});
-      offload_block_pair_queues_[dp_rank].enqueue(std::move(pair));
-    }
+  if (!host_cache_restore_coordinator_->is_restoring(sequence)) {
+    host_cache_offload_coordinator_->collect(sequence);
   }
 }
 
@@ -500,6 +401,7 @@ HierarchyBlockManagerPool::~HierarchyBlockManagerPool() {
 void HierarchyBlockManagerPool::set_prefetch_completion_callback(
     PrefetchCompletionCallback callback) {
   host_cache_restore_coordinator_->set_completion_callback(callback);
+  host_cache_offload_coordinator_->set_completion_callback(callback);
   bool has_pending_completion = false;
   PrefetchCompletionCallback callback_to_notify;
   {
@@ -755,101 +657,22 @@ void HierarchyBlockManagerPool::drain_prefetch_completions() {
     finalize();
   }
   host_cache_restore_coordinator_->drain_completions();
+  host_cache_offload_coordinator_->drain_completions();
 }
 
 void HierarchyBlockManagerPool::transfer_blocks(BatchGroup& batches) {
   host_cache_restore_coordinator_->dispatch(batches);
 
-  transfer_offload_blocks();
+  host_cache_offload_coordinator_->dispatch();
 }
 
-void HierarchyBlockManagerPool::transfer_blocks() { transfer_offload_blocks(); }
+void HierarchyBlockManagerPool::transfer_blocks() {
+  host_cache_offload_coordinator_->dispatch();
+}
 
 bool HierarchyBlockManagerPool::has_pending_async_block_release() const {
-  if (offload_transfers_.has_pending() ||
-      host_cache_restore_coordinator_->has_pending()) {
-    return true;
-  }
-  for (const OffloadBlockPairQueue& queue : offload_block_pair_queues_) {
-    if (queue.size_approx() > 0) {
-      return true;
-    }
-  }
-  return false;
-}
-
-void HierarchyBlockManagerPool::transfer_offload_blocks() {
-  for (size_t i = 0; i < offload_block_pair_queues_.size(); i++) {
-    std::vector<BlockTransferInfo> transfer_infos;
-    std::vector<Block> src_blocks;
-    std::vector<Block> dst_blocks;
-    std::vector<BlockType> block_types;
-
-    std::shared_ptr<OffloadBlockPair> block_pair;
-    while (offload_block_pair_queues_[i].try_dequeue(block_pair)) {
-      src_blocks.emplace_back(std::move(block_pair->src));
-      dst_blocks.emplace_back(std::move(block_pair->dst));
-      transfer_infos.emplace_back(
-          BlockTransferInfo(src_blocks.back().id(),
-                            dst_blocks.back().id(),
-                            dst_blocks.back().get_immutable_hash_value(),
-                            TransferType::D2H2G));
-      // Preserve the BlockType so the completion callback publishes to the
-      // right host leaf. The transfer coordinator preserves this type while
-      // dispatching to workers; the pool uses it to route publish/free.
-      transfer_infos.back().block_type = block_pair->block_type;
-      block_types.emplace_back(block_pair->block_type);
-      block_pair.reset();
-    }
-
-    if (!transfer_infos.empty()) {
-      std::shared_ptr<KVTransferTracker::Completion> completion =
-          offload_transfers_.track();
-      folly::collectAll(
-          transfer_coordinator_->transfer_kv_blocks(i, transfer_infos))
-          .via(&folly::InlineExecutor::instance())
-          .thenValue([device_blocks = std::move(src_blocks),
-                      host_blocks = std::move(dst_blocks),
-                      block_types_vec = std::move(block_types),
-                      host_manager = host_block_managers_[i].get()](
-                         std::vector<folly::Try<uint32_t>>&& results) mutable {
-            bool copy_ok = !results.empty();
-            if (results.empty()) {
-              LOG(ERROR) << "Offload copy returned no worker acknowledgements";
-            }
-            for (auto&& result : results) {
-              if (result.hasException()) {
-                LOG(ERROR) << "Offload RPC failed: "
-                           << result.exception().what();
-                copy_ok = false;
-                continue;
-              }
-              if (result.value() != host_blocks.size()) {
-                LOG(ERROR) << "Offload copy fail, expected "
-                           << host_blocks.size() << ", got " << result.value();
-                copy_ok = false;
-              }
-            }
-
-            // Successful copies become visible in the Host prefix cache.
-            // Failures publish nothing, but both paths release every reserved
-            // Host id through its owning leaf.
-            finalize_host_blocks(copy_ok,
-                                 std::move(host_blocks),
-                                 block_types_vec,
-                                 *host_manager);
-
-            // Keep the source aliases until Host publication has retained its
-            // content metadata. Otherwise an eviction can race store_copy.
-            Block::release(std::move(device_blocks));
-
-            return 0;
-          })
-          .ensure([completion = std::move(completion)]() mutable {
-            completion.reset();
-          });
-    }
-  }
+  return host_cache_offload_coordinator_->has_pending() ||
+         host_cache_restore_coordinator_->has_pending();
 }
 
 }  // namespace xllm

@@ -23,27 +23,15 @@ limitations under the License.
 
 #include "core/kv_cache/manager/block_manager_pool.h"
 #include "core/kv_cache/manager/composite_block_manager.h"
-#include "core/kv_cache/transfer/kv_transfer_completion.h"
 #include "core/kv_cache/transfer/kv_transfer_coordinator_base.h"
-#include "util/blockingconcurrentqueue.h"
 
 namespace xllm {
 
 class HostCacheRestoreCoordinator;
-
-// OffloadBlockPair carries the src/dst blocks (device + host) plus the block
-// type so the completion callback can publish success to the correct Host leaf.
-struct OffloadBlockPair {
-  Block src;
-  Block dst;
-  BlockType block_type = BlockType::KV;
-};
+class HostCacheOffloadCoordinator;
 
 class HierarchyBlockManagerPool : public BlockManagerPool {
  public:
-  using OffloadBlockPairQueue =
-      moodycamel::BlockingConcurrentQueue<std::shared_ptr<OffloadBlockPair>>;
-
   explicit HierarchyBlockManagerPool(
       const BlockManagerPool::Options& options,
       std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator,
@@ -88,7 +76,6 @@ class HierarchyBlockManagerPool : public BlockManagerPool {
   friend class HierarchyPoolTestPeer;
   void quarantine_prefetch(Sequence* sequence, int32_t dp_rank);
   void collect_offload_pairs(Sequence* sequence);
-  void transfer_offload_blocks();
 
  private:
   std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator_;
@@ -101,8 +88,6 @@ class HierarchyBlockManagerPool : public BlockManagerPool {
   std::vector<Block> quarantined_prefetch_blocks_;
   std::vector<bool> storage_prefetch_disabled_;
 
-  std::vector<OffloadBlockPairQueue> offload_block_pair_queues_;
-
   // Guards the destruction-time invariant for asynchronous prefetch callbacks.
   std::atomic<size_t> prefetching_requests_{0};
 
@@ -111,7 +96,7 @@ class HierarchyBlockManagerPool : public BlockManagerPool {
   std::deque<std::function<void()>> prefetch_completions_;
 
   // Both completion owners retire before the pools or callback targets.
-  KVTransferTracker offload_transfers_;
+  std::unique_ptr<HostCacheOffloadCoordinator> host_cache_offload_coordinator_;
   std::unique_ptr<HostCacheRestoreCoordinator> host_cache_restore_coordinator_;
 };
 
