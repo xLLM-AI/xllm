@@ -6,36 +6,53 @@ import torch
 from xllm_kernel.ops.kv_cache import fabric_block_copy as fabric
 from xllm_kernel.platform import current_platform
 
-
 pytestmark = pytest.mark.skipif(
     current_platform.get_ascend_soc_generation() not in ("a2", "a3"), reason="requires Ascend A2/A3"
 )
 
 
-def create(output, host_bytes, block_bytes, max_pairs, numa_node=-1, *,
-           slots_per_direction=1, chunk_bytes=32768, **host_options):
+def create(
+    output,
+    host_bytes,
+    block_bytes,
+    max_pairs,
+    numa_node=-1,
+    *,
+    slots_per_direction=1,
+    chunk_bytes=32768,
+    **host_options,
+):
     host_pool = fabric.FabricHostPool(
-        device=output.device.index, block_bytes=block_bytes,
-        block_num=host_bytes // block_bytes, numa_node=numa_node, **host_options)
+        device=output.device.index,
+        block_bytes=block_bytes,
+        block_num=host_bytes // block_bytes,
+        numa_node=numa_node,
+        **host_options,
+    )
     device_pool = fabric.FabricDevicePool(output, block_bytes=block_bytes)
     return fabric.FabricBlockTransfer(
-        host_pool=host_pool, device_pool=device_pool, max_pairs=max_pairs,
-        slots_per_direction=slots_per_direction, chunk_bytes=chunk_bytes)
+        host_pool=host_pool,
+        device_pool=device_pool,
+        max_pairs=max_pairs,
+        slots_per_direction=slots_per_direction,
+        chunk_bytes=chunk_bytes,
+    )
 
 
-@pytest.mark.parametrize("block_bytes,count,chunk_bytes", [
-    (32, 3, 32768),
-    (81952, 67, 16384),
-    (81952, 67, 81920),
-    (81920, 2000, 32768),
-])
+@pytest.mark.parametrize(
+    "block_bytes,count,chunk_bytes",
+    [
+        (32, 3, 32768),
+        (81952, 67, 16384),
+        (81952, 67, 81920),
+        (81920, 2000, 32768),
+    ],
+)
 def test_noncontiguous_blocks(block_bytes, count, chunk_bytes):
     source_blocks = count * 2 + 7
     destination_blocks = count * 2 + 9
-    output = torch.full((destination_blocks, block_bytes), 0xA7,
-                        dtype=torch.uint8, device="npu")
-    context = create(output, source_blocks * block_bytes, block_bytes, count,
-                     chunk_bytes=chunk_bytes)
+    output = torch.full((destination_blocks, block_bytes), 0xA7, dtype=torch.uint8, device="npu")
+    context = create(output, source_blocks * block_bytes, block_bytes, count, chunk_bytes=chunk_bytes)
     host = context.host_pool.tensor.view(-1).view(source_blocks, block_bytes)
     generator = torch.Generator().manual_seed(1978)
     host.copy_(torch.randint(0, 256, host.shape, dtype=torch.uint8, generator=generator))
@@ -61,8 +78,7 @@ def test_device_pool_borrows_existing_tensor_storage(dtype):
     assert device_pool.tensor.data_ptr() == existing.data_ptr()
     assert device_pool.block_num == 4
     del existing, backing  # The pool owns a reference to the original storage.
-    host_pool = fabric.FabricHostPool(
-        device=device_pool.device, block_bytes=block_bytes, block_num=7)
+    host_pool = fabric.FabricHostPool(device=device_pool.device, block_bytes=block_bytes, block_num=7)
     host_pool.tensor.copy_(torch.arange(7 * block_bytes).to(torch.uint8).view(7, block_bytes))
     expected_host = host_pool.tensor.clone()
     expected_device = torch.zeros((4, block_bytes), dtype=torch.uint8)
@@ -86,8 +102,12 @@ def test_rejected_plan_preserves_previous_publication():
     host = context.host_pool.tensor.view(-1).view(8, 32)
     host[6].fill_(0x5A)
     context.set_h2d_pairs(torch.tensor([[6, 2]], dtype=torch.int64))
-    for invalid in (torch.tensor([[-1, 0]]), torch.tensor([[0, 8]]),
-                    torch.tensor([[0, 1], [1, 1]]), torch.zeros((5, 2), dtype=torch.int64)):
+    for invalid in (
+        torch.tensor([[-1, 0]]),
+        torch.tensor([[0, 8]]),
+        torch.tensor([[0, 1], [1, 1]]),
+        torch.zeros((5, 2), dtype=torch.int64),
+    ):
         with pytest.raises(RuntimeError):
             context.set_h2d_pairs(invalid)
     context.submit_h2d(stream=torch.npu.current_stream())
@@ -99,21 +119,22 @@ def test_rejected_plan_preserves_previous_publication():
     context.close()
 
 
-@pytest.mark.parametrize("block_bytes,count,chunk_bytes", [
-    (32, 3, 32768),
-    (81952, 67, 16384),
-    (81952, 67, 81920),
-    (81920, 2000, 32768),
-])
+@pytest.mark.parametrize(
+    "block_bytes,count,chunk_bytes",
+    [
+        (32, 3, 32768),
+        (81952, 67, 16384),
+        (81952, 67, 81920),
+        (81920, 2000, 32768),
+    ],
+)
 def test_d2h_noncontiguous_blocks(block_bytes, count, chunk_bytes):
     source_blocks = count * 2 + 7
     destination_blocks = count * 2 + 9
     generator = torch.Generator().manual_seed(1978)
-    source_cpu = torch.randint(0, 256, (source_blocks, block_bytes),
-                               dtype=torch.uint8, generator=generator)
+    source_cpu = torch.randint(0, 256, (source_blocks, block_bytes), dtype=torch.uint8, generator=generator)
     source = source_cpu.npu()
-    context = create(source, destination_blocks * block_bytes, block_bytes, count,
-                     chunk_bytes=chunk_bytes)
+    context = create(source, destination_blocks * block_bytes, block_bytes, count, chunk_bytes=chunk_bytes)
     host = context.host_pool.tensor.view(-1).view(destination_blocks, block_bytes)
     host.fill_(0xA7)
     sources = torch.randperm(source_blocks, generator=generator)[:count]
@@ -138,9 +159,13 @@ def test_rejected_d2h_plan_preserves_both_directions():
     context.set_h2d_pairs(torch.tensor([[12, 2]], dtype=torch.int64))
     # Host destination 14 exceeds the HBM block count, but is valid for D2H.
     context.set_d2h_pairs(torch.tensor([[2, 14]], dtype=torch.int64))
-    for invalid in (torch.tensor([[-1, 0]]), torch.tensor([[8, 0]]),
-                    torch.tensor([[0, 16]]), torch.tensor([[0, 1], [1, 1]]),
-                    torch.zeros((5, 2), dtype=torch.int64)):
+    for invalid in (
+        torch.tensor([[-1, 0]]),
+        torch.tensor([[8, 0]]),
+        torch.tensor([[0, 16]]),
+        torch.tensor([[0, 1], [1, 1]]),
+        torch.zeros((5, 2), dtype=torch.int64),
+    ):
         with pytest.raises(RuntimeError):
             context.set_d2h_pairs(invalid)
     with pytest.raises(RuntimeError, match="slot index"):
@@ -164,8 +189,7 @@ def test_layer_queue_with_per_kernel_finished_events():
     slots = layers * batches
     block_bytes = 32
     device = torch.zeros((slots, block_bytes), dtype=torch.uint8, device="npu")
-    context = create(
-        device, slots * 2 * block_bytes, block_bytes, 1, -1, slots_per_direction=slots)
+    context = create(device, slots * 2 * block_bytes, block_bytes, 1, -1, slots_per_direction=slots)
     host = context.host_pool.tensor.view(-1).view(slots * 2, block_bytes)
     host.fill_(0xA7)
     for slot in range(slots):

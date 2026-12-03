@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 """Block pools and one-rank asynchronous Host Fabric transfers."""
+
 from functools import cache
 from importlib.resources import files
 
@@ -29,11 +30,13 @@ class FabricHostPool:
     ``numa_node`` must be -1.
     """
 
-    def __init__(self, *, device, block_bytes, block_num, numa_node=-1,
-                 page_bytes=2 * 1024 * 1024, allocation="hugetlb"):
+    def __init__(
+        self, *, device, block_bytes, block_num, numa_node=-1, page_bytes=2 * 1024 * 1024, allocation="hugetlb"
+    ):
         _load_binding()
         self._context = torch.classes.xllm_kernel.FabricHostPool(
-            device, block_bytes, block_num, numa_node, page_bytes, allocation)
+            device, block_bytes, block_num, numa_node, page_bytes, allocation
+        )
         self.tensor = self._context.tensor()
 
     @property
@@ -96,11 +99,10 @@ class FabricBlockTransfer:
     Streams, events and graph lifetimes belong to the caller.
     """
 
-    def __init__(self, *, host_pool, device_pool, slots_per_direction=1,
-                 max_pairs=16384, chunk_bytes=32768):
+    def __init__(self, *, host_pool, device_pool, slots_per_direction=1, max_pairs=16384, chunk_bytes=32768):
         self._context = torch.classes.xllm_kernel.FabricBlockTransfer(
-            host_pool._context, device_pool._context, slots_per_direction,
-            max_pairs, chunk_bytes)
+            host_pool._context, device_pool._context, slots_per_direction, max_pairs, chunk_bytes
+        )
         self.host_pool = host_pool
         self.device_pool = device_pool
 
