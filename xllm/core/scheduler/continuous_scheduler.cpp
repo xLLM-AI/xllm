@@ -90,6 +90,9 @@ ContinuousSchedulerBase::ContinuousSchedulerBase(
         [this](std::shared_ptr<Request> request) {
           return enqueue_ready_request(std::move(request));
         });
+  } else if (kv_cache_manager_->supports_host_cache_restore()) {
+    kv_cache_manager_->set_prefetch_completion_callback(
+        [notifier = notifier_]() { notifier->notify(); });
   }
   scheduler_metrics_ =
       std::make_unique<SchedulerMetrics>(kv_cache_manager_,
@@ -239,6 +242,9 @@ ContinuousSchedulerBase::~ContinuousSchedulerBase() {
 
   if (kv_cache_prefetcher_ != nullptr) {
     kv_cache_prefetcher_->shutdown();
+  } else if (kv_cache_manager_->supports_host_cache_restore()) {
+    kv_cache_manager_->set_prefetch_completion_callback({});
+    kv_cache_manager_->drain_prefetch_completions();
   }
   if (pending_step_.has_value()) {
     // Worker acceptance precedes device completion under schedule overlap.
@@ -355,7 +361,10 @@ BatchGroup ContinuousSchedulerBase::prepare_batch() {
   drain_request_releases();
   if (kv_cache_prefetcher_ != nullptr) {
     kv_cache_prefetcher_->drain();
+  } else if (kv_cache_manager_->supports_host_cache_restore()) {
+    kv_cache_manager_->drain_prefetch_completions();
   }
+  kv_cache_manager_->begin_prefix_batch();
   auto state = make_state();
 
   // Common phases (strategy-independent)
@@ -406,6 +415,7 @@ BatchGroup ContinuousSchedulerBase::prepare_batch() {
     kv_cache_manager_->transfer_blocks();
   }
 
+  kv_cache_manager_->bind_prefix_batch(batches);
   policy_->report_metrics(
       state, timer.elapsed_seconds(), budget.num_preempted_requests);
   return batches;

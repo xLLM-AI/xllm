@@ -50,8 +50,6 @@ def test_fused_qk_norm_rope_consumes_live_positions_and_rows() -> None:
             qkv,
             num_heads_q=q_heads,
             num_heads_k=kv_heads,
-            num_heads_v=kv_heads,
-            head_dim=head_dim,
             eps=1e-6,
             q_weight=q_weight,
             k_weight=k_weight,

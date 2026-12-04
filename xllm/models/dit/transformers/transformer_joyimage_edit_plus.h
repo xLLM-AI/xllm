@@ -28,7 +28,6 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "core/framework/dit_cache/dit_cache.h"
 #include "core/framework/model_context/model_context.h"
 #include "core/framework/model_loader/dit_model_loader.h"
 #include "core/framework/parallel_state/parallel_state.h"
@@ -38,7 +37,6 @@ limitations under the License.
 #include "core/layers/common/add_matmul.h"
 #include "core/layers/common/rms_norm.h"
 #include "models/dit/transformers/transformer_qwen_image.h"
-#include "models/dit/utils/dit_cache_mixin.h"
 #include "models/dit/utils/dit_parallel_mixin.h"
 #include "models/model_registry.h"
 
@@ -706,8 +704,7 @@ TORCH_MODULE(TransformerBlock);
 
 class JoyImageEditPlusTransformer3DModelImpl final
     : public torch::nn::Module,
-      public xllm::dit::SequenceParallelMixin,
-      public xllm::dit::DiTCacheMixin {
+      public xllm::dit::SequenceParallelMixin {
  public:
   JoyImageEditPlusTransformer3DModelImpl(const ModelContext& context,
                                          const ParallelArgs& parallel_args)
@@ -780,20 +777,12 @@ class JoyImageEditPlusTransformer3DModelImpl final
                         const torch::Tensor& encoder_hidden_states,
                         const torch::Tensor& rope_cos,
                         const torch::Tensor& rope_sin,
-                        const torch::Tensor& attention_mask,
-                        bool use_cfg = false,
-                        int64_t step_index = 1) {
+                        const torch::Tensor& attention_mask) {
     xllm::dit::SequenceParallelTensorMap model_outputs =
         sequence_parallel_forward(
             {{"hidden_states", {hidden_states, 1}},
              {"encoder_hidden_states", {encoder_hidden_states, 1}}},
-            [this,
-             &timestep,
-             &rope_cos,
-             &rope_sin,
-             &attention_mask,
-             use_cfg,
-             step_index](
+            [this, &timestep, &rope_cos, &rope_sin, &attention_mask](
                 const xllm::dit::SequenceParallelTensorMap& model_inputs) {
               torch::Tensor output =
                   forward_impl(model_inputs.at("hidden_states").first,
@@ -801,9 +790,7 @@ class JoyImageEditPlusTransformer3DModelImpl final
                                model_inputs.at("encoder_hidden_states").first,
                                rope_cos,
                                rope_sin,
-                               attention_mask,
-                               use_cfg,
-                               step_index);
+                               attention_mask);
               return xllm::dit::SequenceParallelTensorMap{
                   {"hidden_states", {output, 1}}};
             });
@@ -816,9 +803,7 @@ class JoyImageEditPlusTransformer3DModelImpl final
                              const torch::Tensor& local_encoder_hidden_states,
                              const torch::Tensor& rope_cos,
                              const torch::Tensor& rope_sin,
-                             const torch::Tensor& attention_mask,
-                             bool use_cfg,
-                             int64_t step_index) {
+                             const torch::Tensor& attention_mask) {
     int64_t batch_size = local_hidden_states.size(0);
     int64_t sequence_length = local_hidden_states.size(1);
     int64_t channels = local_hidden_states.size(2);
@@ -845,30 +830,11 @@ class JoyImageEditPlusTransformer3DModelImpl final
     x = img_in_->forward(x);  // [B*N, hidden, 1, 1, 1]
     auto img = x.reshape({batch_size, sequence_length, hidden_size_});
 
-    // 3. Blocks with optional DiT cache.
-    torch::Tensor original_img = img;
-    torch::Tensor original_txt = txt;
-    exec_cache_step(
-        step_index,
-        img,
-        original_img,
-        [&]() {
-          exec_cached_blocks(
-              static_cast<int64_t>(block_layers_.size()),
-              img,
-              txt,
-              original_img,
-              original_txt,
-              [&](int64_t block_index,
-                  const torch::Tensor& h,
-                  const torch::Tensor& eh) {
-                return block_layers_[block_index]->forward(
-                    h, eh, temb6, rope_cos, rope_sin, attention_mask);
-              },
-              /*block_id_offset=*/0,
-              use_cfg);
-        },
-        use_cfg);
+    // 3. Transformer blocks.
+    for (auto& block : block_layers_) {
+      std::tie(img, txt) =
+          block->forward(img, txt, temb6, rope_cos, rope_sin, attention_mask);
+    }
 
     // 4. Output projection + reshape to [B, N, C_out, pt, ph, pw].
     img = proj_out_->forward(fp32_norm_out(img));

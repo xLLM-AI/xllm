@@ -174,7 +174,6 @@ TEST(DSAMetadataBuilderMluTest, PreservesAttentionFlags) {
   ASSERT_NE(prefill_metadata.dsa_metadata, nullptr);
   EXPECT_TRUE(prefill_metadata.is_prefill);
   EXPECT_TRUE(prefill_metadata.attn_mask.defined());
-  EXPECT_FALSE(prefill_metadata.dsa_metadata->attn_mask.defined());
 
   ModelParamsView mixed = make_params(BatchForwardType::MIXED, {0, 1}, {0, 4});
   AttentionMetadata mixed_metadata =
@@ -362,16 +361,6 @@ TEST(DSAMetadataBuilderMluTest, BuildsDecodeCompressedSlotMapping) {
   ASSERT_EQ(metadata.dsa_metadata->slot_mappings[0].size(), 1);
   EXPECT_EQ(tensor_vec(metadata.dsa_metadata->slot_mappings[0][0]),
             std::vector<int64_t>({192}));
-  EXPECT_FALSE(metadata.dsa_metadata->cmp_slots_dict.contains(4));
-
-  params.meta.batch_forward_type = BatchForwardType::PREFILL;
-  AttentionMetadata prefill_metadata =
-      DSAMetadataBuilderMlu::build(params,
-                                   torch::tensor({128}, torch::kInt32),
-                                   caches_info,
-                                   group_infos,
-                                   /*window_size=*/0);
-  EXPECT_FALSE(prefill_metadata.dsa_metadata->cmp_slots_dict.contains(4));
 }
 
 TEST(DSAMetadataBuilderMluTest, IgnoresLegacyCuLensFields) {

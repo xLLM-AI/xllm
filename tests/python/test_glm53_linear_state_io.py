@@ -79,10 +79,6 @@ def _install_kda_stubs(monkeypatch: pytest.MonkeyPatch) -> list[dict]:
     torch_npu.npu = types.SimpleNamespace()
     monkeypatch.setitem(sys.modules, "torch_npu", torch_npu)
 
-    fla_npu = types.ModuleType("fla_npu")
-    fla_npu_ops = types.ModuleType("fla_npu.ops")
-    ascendc = types.ModuleType("fla_npu.ops.ascendc")
-
     kernel_calls: list[dict] = []
 
     def chunk_kda_fwd(
@@ -103,13 +99,8 @@ def _install_kda_stubs(monkeypatch: pytest.MonkeyPatch) -> list[dict]:
         kernel_calls.append({"op": "recurrent", "gate": gate_arg, "beta": args[4], **kwargs})
         return torch.zeros_like(args[0]), kwargs["initial_state"] + 100
 
-    ascendc.chunk_kda_fwd = chunk_kda_fwd
-    ascendc.recurrent_kda = recurrent_kda
-    fla_npu.ops = fla_npu_ops
-    fla_npu_ops.ascendc = ascendc
-    monkeypatch.setitem(sys.modules, "fla_npu", fla_npu)
-    monkeypatch.setitem(sys.modules, "fla_npu.ops", fla_npu_ops)
-    monkeypatch.setitem(sys.modules, "fla_npu.ops.ascendc", ascendc)
+    monkeypatch.setattr("xllm.python.attention.kda_linear_attention.chunk_kda_fwd", chunk_kda_fwd)
+    monkeypatch.setattr("xllm.python.attention.kda_linear_attention.recurrent_kda", recurrent_kda)
 
     monkeypatch.setattr(
         "xllm.python.attention.kda_linear_attention.causal_conv1d_update_v2",
@@ -467,7 +458,7 @@ def test_varlen_prefill_uses_one_native_convolution(
     assert causal_conv1d_reference[0]["query_start_loc"] == [0, 1, 3, 6]
     assert causal_conv1d_reference[0]["run_mode"] == 0
     assert [call["op"] for call in kda_test_environment] == ["chunk"] * 3
-    assert [call["cu_seqlens"].tolist() for call in kda_test_environment] == [[0, 1], [0, 2], [0, 3]]
+    assert [call["cu_seqlens"] for call in kda_test_environment] == [[0, 1], [0, 2], [0, 3]]
 
 
 def _verify_metadata(slots: torch.Tensor, width: int) -> SimpleNamespace:
@@ -486,7 +477,7 @@ def test_consecutive_verify_widths_preserve_accepted_state(
     monkeypatch: pytest.MonkeyPatch,
     widths: tuple[int, ...],
 ) -> None:
-    from fla_npu.ops import ascendc
+    from xllm.python.attention import kda_linear_attention as kda
 
     conv_cache = torch.zeros(4, 5, 6, dtype=torch.bfloat16)
     ssm_cache = torch.zeros(16, 1, 2, 2)
@@ -539,7 +530,7 @@ def test_consecutive_verify_widths_preserve_accepted_state(
             ]
 
         monkeypatch.setattr(
-            ascendc,
+            kda,
             "recurrent_kda",
             _make_recurrent_kda(expected_ssm, width, accepted),
         )
@@ -555,7 +546,7 @@ def test_consecutive_verify_widths_preserve_accepted_state(
             metadata,
             conv_cache,
             ssm_cache,
-            ascendc.recurrent_kda,
+            kda.recurrent_kda,
             0,
         )
 
@@ -605,7 +596,7 @@ def test_checkpoint_indices_follow_forward_lifetime(
         num_kv_heads=1,
         head_dim=2,
         scale=1.0,
-        sliding_window=-1,
+        sliding_window=0,
         is_mla=False,
         device=torch.device("cpu"),
         dtype=torch.bfloat16,

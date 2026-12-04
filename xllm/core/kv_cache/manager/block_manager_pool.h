@@ -16,20 +16,24 @@ limitations under the License.
 #pragma once
 
 #include <atomic>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
 
+#include "core/kv_cache/block/composite_block_manager.h"
 #include "core/kv_cache/events/kv_cache_event_publisher.h"
 #include "core/kv_cache/layout/paged_cache_partition.h"
 #include "core/kv_cache/layout/recurrent_cache_partition.h"
-#include "core/kv_cache/manager/composite_block_manager.h"
 #include "core/kv_cache/manager/kv_cache_manager.h"
 #include "core/kv_cache/manager/kv_cache_manager_options.h"
 
 namespace xllm {
 
 class VmmKVPageAllocator;
+class KVTransferCoordinatorBase;
+class HostPrefixCache;
+class RemotePrefixLoader;
 
 class BlockManagerPool : public KVCacheManager {
  public:
@@ -41,9 +45,11 @@ class BlockManagerPool : public KVCacheManager {
       VmmKVPageAllocator* page_allocator = nullptr,
       const std::optional<PagedCachePartition>& paged_partition = std::nullopt,
       const std::optional<RecurrentCachePartition>& recurrent_partition =
-          std::nullopt);
+          std::nullopt,
+      std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator =
+          nullptr);
 
-  ~BlockManagerPool() override = default;
+  ~BlockManagerPool() override;
 
   bool allocate(Sequence* sequence) override;
   bool allocate(std::vector<Sequence*>& sequences) override;
@@ -65,7 +71,27 @@ class BlockManagerPool : public KVCacheManager {
   }
   const std::string& model_id() const override { return options_.model_id(); }
 
+  void begin_prefix_batch() override;
+  void prepare_prefix_consumer(Sequence* sequence) override;
+  void bind_prefix_batch(BatchGroup& batches) override;
   void allocate_shared(Sequence* sequence) override;
+  bool needs_shared_reprobe(Sequence* sequence) const override;
+  bool supports_host_cache_restore() const override;
+  bool has_pending_async_block_release() const override;
+  HostCacheRestorePoint select_host_cache_restore(
+      Sequence* sequence,
+      size_t max_copy_units) override;
+  void trim_host_cache(Sequence* sequence,
+                       const HostCacheRestorePoint& selected_restore) override;
+  void transfer_blocks(BatchGroup& batches) override;
+  void transfer_blocks() override;
+  bool has_storage_prefetch() const override;
+  void prefetch_from_storage(std::shared_ptr<Request> request,
+                             PrefetchDoneCallback done) override;
+  void set_prefetch_completion_callback(
+      PrefetchCompletionCallback callback) override;
+  void drain_prefetch_completions() override;
+  void shutdown_storage_prefetch() override;
   void publish_prefix(Sequence* sequence) override;
   void publish_prefix(Sequence* sequence, size_t num_tokens) override;
 
@@ -97,6 +123,10 @@ class BlockManagerPool : public KVCacheManager {
   int32_t get_dp_rank(Sequence* sequence) const;
 
  private:
+  friend class CacheTierTestPeer;
+  void initialize_host_cache(
+      std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator);
+  bool allocate_device(Sequence* sequence, size_t num_tokens);
   bool exceeds_total_capacity(Sequence* sequence, size_t num_tokens) const;
   bool exceeds_total_capacity(
       const std::vector<KVCacheReservation>& reservations) const;
@@ -105,12 +135,18 @@ class BlockManagerPool : public KVCacheManager {
   // The runtime retains it until this pool and its blocks have been destroyed.
   VmmKVPageAllocator* page_allocator_;
   mutable std::atomic<size_t> dp_selection_cursor_{0};
+  std::vector<std::shared_ptr<KVCacheBlockLease>> prefix_batch_leases_;
 
  protected:
   // the options for the block manager
   Options options_;
   std::unique_ptr<KVCacheEventPublisher> event_publisher_;
   std::vector<std::unique_ptr<CompositeBlockManager>> block_managers_;
+
+ private:
+  // The Remote loader retires before its destination Host cache.
+  std::unique_ptr<HostPrefixCache> host_prefix_cache_;
+  std::unique_ptr<RemotePrefixLoader> remote_prefix_loader_;
 };
 
 }  // namespace xllm

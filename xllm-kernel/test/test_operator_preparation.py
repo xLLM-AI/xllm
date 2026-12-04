@@ -33,7 +33,7 @@ from typing import Any
 
 class BlockDeviceImports(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname: str, path: Any = None, target: Any = None) -> None:
-        if fullname.split('.')[0] in {'torch', 'torch_npu', 'triton', 'xllm'}:
+        if fullname.split('.')[0] in {'torch', 'torch_npu', 'triton', 'xllm', 'cann_ops_transformer'}:
             raise AssertionError(f'unexpected dependency: {fullname}')
 
 sys.meta_path.insert(0, BlockDeviceImports())
@@ -46,7 +46,10 @@ from xllm_kernel.ops.attention.gdn import (
     fused_sigmoid_gating_delta_rule_update,
 )
 from xllm_kernel.ops.attention.kda import OPERATIONS as KDA_OPERATIONS, causal_conv1d_update_v2
+from xllm_kernel.ops.attention import dsa, mla
+from xllm_kernel.ops.attention.dsa import indexer
 from xllm_kernel.ops.attention.mla import mla_preprocess_v2
+from xllm_kernel.ops.moe import mega
 from xllm_kernel.ops.gemm import (
     MATMUL_EIN_SUM_OPERATION,
     MATMUL_EIN_SUM_OUT_OPERATION,
@@ -58,11 +61,15 @@ from xllm_kernel.ops.hyper_connection import hc_post, hc_pre
 from xllm_kernel.ops.kv_cache import reshape_paged_cache
 from xllm_kernel.ops.positional_encoding import partial_rotary_embedding
 catalog = {operation.contract.operation: operation for operation in load_operations()}
+for family in (indexer, dsa, mla, mega):
+    for operation in family.CANN_OPERATIONS:
+        assert catalog[operation.contract.operation] is operation
+        assert operation.prepared is None
 for operation in (*GDN_OPERATIONS, *KDA_OPERATIONS):
     name = operation.contract.operation
     assert catalog[name] is operation
     assert operation.prepared is None
-    if name in ("causal_conv1d", "causal_conv1d_prefill", "causal_conv1d_qkv_prefill", "chunk_gated_delta_rule"):
+    if name in ("causal_conv1d", "causal_conv1d_prefill", "causal_conv1d_qkv_prefill", "chunk_gated_delta_rule", "chunk_kda_fwd", "recurrent_kda"):
         continue
     if name in ("fused_gdn_gating", "causal_conv1d_decode"):
         assert operation.implementations == ("npu.tilelang." + name,)
@@ -89,6 +96,8 @@ for name, mutates, aliases in (
     ("causal_conv1d_prefill", ("conv_state",), False),
     ("causal_conv1d_qkv_prefill", ("conv_state",), False),
     ("chunk_gated_delta_rule", (), False),
+    ("chunk_kda_fwd", (), False),
+    ("recurrent_kda", ("initial_state",), True),
     ("mega_gdn_prefill", ("conv_state", "ssm_cache"), False),
     ("mega_gdn_decode", ("conv_state", "ssm_state"), False),
     ("mega_gdn_mtp_decode", ("conv_state", "ssm_state"), False),

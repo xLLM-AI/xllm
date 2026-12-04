@@ -32,6 +32,8 @@ limitations under the License.
 
 #if defined(USE_NPU)
 #include <torch_npu/csrc/core/npu/NPUFormat.h>
+
+#include "core/kv_cache/transfer/host_transfer/fabric_transfer.h"
 #endif
 
 namespace xllm {
@@ -168,11 +170,23 @@ bool HierarchyKVTransfer::finalize_registration() {
   }
 
   if (options_.host_blocks_factor() > 1.0) {
+    HostKVTransferConfig config;
+    config.layer_copy_batches = options_.layers_wise_copy_batchs();
+    std::shared_ptr<KVTensorAllocator> host_allocator;
+#if defined(USE_NPU)
+    if (options_.enable_fabric_host_kv()) {
+      config.fabric_allocator =
+          std::make_shared<FabricHostAllocator>(device_.index());
+      host_allocator = config.fabric_allocator;
+    }
+#else
+    CHECK(!options_.enable_fabric_host_kv()) << "Fabric Host KV requires NPU.";
+#endif
     int64_t max_layer_count = 0;
     std::vector<HostKVGroupLayout> combined_groups;
     for (CacheDomain& domain : cache_domains_) {
       domain.device_caches_by_type = build_device_groups(&domain);
-      create_host_cache(&domain);
+      create_host_cache(&domain, host_allocator);
       domain.host_layout =
           std::make_unique<HostKVLayout>(create_host_kv_layout(domain));
       max_layer_count = std::max<int64_t>(
@@ -184,9 +198,6 @@ bool HierarchyKVTransfer::finalize_registration() {
           combined_groups.end(), domain_groups.begin(), domain_groups.end());
     }
 
-    HostKVTransferConfig config;
-    config.layer_copy_batches = options_.layers_wise_copy_batchs();
-    config.mode = HostKVTransferMode::AUTO;
     host_kv_transfer_ = create_host_kv_transfer(
         HostKVLayout(max_layer_count, std::move(combined_groups), device_),
         device_,
@@ -305,7 +316,9 @@ HierarchyKVTransfer::GroupedCaches HierarchyKVTransfer::build_device_groups(
   return device_groups;
 }
 
-void HierarchyKVTransfer::create_host_cache(CacheDomain* domain) {
+void HierarchyKVTransfer::create_host_cache(
+    CacheDomain* domain,
+    const std::shared_ptr<KVTensorAllocator>& host_allocator) {
   CHECK(domain != nullptr);
   CHECK(!domain->device_caches_by_type.empty())
       << "Device cache groups must not be empty.";
@@ -316,7 +329,7 @@ void HierarchyKVTransfer::create_host_cache(CacheDomain* domain) {
     KVCacheCreateOptions host_options = domain->create_options;
     host_options.device(torch::Device(torch::kCPU))
         .enable_vmm_kvcache(false)
-        .tensor_allocator(nullptr)
+        .tensor_allocator(host_allocator)
         .host_blocks_factor(options_.host_blocks_factor());
 #if defined(USE_NPU)
     host_options.enable_kv_cache_huge_page_allocator(false);

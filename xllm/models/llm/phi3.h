@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <unordered_set>
 
 #include "models/model_registry.h"
@@ -40,7 +41,13 @@ REGISTER_MODEL_ARGS_LOADER(phi3, [](const JsonReader& json, ModelArgs* args) {
   LOAD_ARG_OR(max_position_embeddings, "max_position_embeddings", 4096);
   LOAD_ARG_OR(rms_norm_eps, "rms_norm_eps", 1e-5);
   LOAD_ARG_OR(rope_theta, "rope_theta", 10000.0f);
-  LOAD_ARG_OR(sliding_window, "sliding_window", -1);
+  const int32_t sliding_window = load_sliding_window(json);
+  // Phi-3 counts only preceding tokens in its checkpoint window.
+  SET_ARG(
+      sliding_window,
+      sliding_window > 0 && sliding_window < std::numeric_limits<int32_t>::max()
+          ? sliding_window + 1
+          : sliding_window);
   LOAD_ARG_OR(attention_bias, "attention_bias", false);
   LOAD_ARG_OR(tie_word_embeddings, "tie_word_embeddings", false);
   LOAD_ARG_OR(bos_token_id, "bos_token_id", 1);
@@ -61,8 +68,7 @@ REGISTER_MODEL_ARGS_LOADER(phi3, [](const JsonReader& json, ModelArgs* args) {
       args->head_dim() % 2 != 0 || args->hidden_act() != "silu" ||
       args->attention_bias() || args->tie_word_embeddings() ||
       !std::isfinite(args->rms_norm_eps()) || args->rms_norm_eps() <= 0 ||
-      !std::isfinite(args->rope_theta()) || args->rope_theta() <= 0 ||
-      args->sliding_window() == 0 || args->sliding_window() < -1) {
+      !std::isfinite(args->rope_theta()) || args->rope_theta() <= 0) {
     LOG(ERROR) << "Unsupported Phi-3 mini 4K configuration";
     return false;
   }
@@ -71,7 +77,6 @@ REGISTER_MODEL_ARGS_LOADER(phi3, [](const JsonReader& json, ModelArgs* args) {
     LOG(ERROR) << "Phi-3 mini 4K does not support scaled RoPE";
     return false;
   }
-  args->use_sliding_window() = args->sliding_window() > 0;
   args->eos_token_id_vec() = {args->eos_token_id()};
   // mini-4k generation_config also stops on <|assistant|> and <|end|>.
   args->stop_token_ids() =

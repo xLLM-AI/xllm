@@ -63,12 +63,15 @@ class LinearStateBlockManager final : public BlockManagerImpl {
       const Slice<int32_t>& token_ids,
       const Slice<Block>& existed_shared_blocks = {},
       const MMData& mm_data = MMData(),
-      const Slice<XXH3Key>& block_hashes = {}) override;
-  void cache(const Slice<int32_t>& token_ids,
-             std::vector<Block>& blocks,
-             size_t existed_shared_blocks_num = 0,
-             const MMData& mm_data = MMData(),
-             const Slice<XXH3Key>& block_hashes = {}) override;
+      const Slice<XXH3Key>& block_hashes = {},
+      const std::shared_ptr<PrefixCacheProducer>& consumer = {}) override;
+  void cache(
+      const Slice<int32_t>& token_ids,
+      std::vector<Block>& blocks,
+      size_t existed_shared_blocks_num = 0,
+      const MMData& mm_data = MMData(),
+      const Slice<XXH3Key>& block_hashes = {},
+      const std::shared_ptr<PrefixCacheProducer>& producer = {}) override;
   // The pre-hashed cache(const std::vector<Block>&) primitive is reused
   // verbatim for checkpoint insertion, so keep the base version instead of a
   // bespoke one.

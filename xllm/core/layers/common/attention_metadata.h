@@ -141,7 +141,6 @@ struct AttentionMetadata {
   BatchForwardType batch_forward_type;
   bool is_prefill;
   bool is_chunked_prefill;
-  int32_t num_speculative_tokens = 0;
   // Run prefill attention without writing key/value tensors to paged cache.
   bool prefill_without_cache = false;
   bool is_dummy;
@@ -218,6 +217,7 @@ struct AttentionMetadata {
 #endif
 
 #if defined(USE_NPU)
+  int64_t sliding_window = 0;
   // One set per model forward, reused by every Qwen3.5 GDN prefill layer.
   mutable std::optional<MegaGdnPrefillIndicesCache> mega_gdn_prefill_indices;
 
@@ -228,11 +228,6 @@ struct AttentionMetadata {
   torch::Tensor paged_attention_tiling_data;
   // Pre-computed attention mask for npu_fused_infer_attention.
   torch::Tensor fia_attn_mask;
-  // Optional FIA band-mode overrides. Negative values retain the default
-  // causal/full-attention behavior selected by AttentionImpl.
-  int64_t fia_sparse_mode = -1;
-  int64_t fia_pre_tokens = -1;
-  int64_t fia_next_tokens = -1;
   // Host vectors for npu_fused_infer_attention (kernel requires host memory).
   std::vector<int64_t> kv_cu_seq_lens_host_vec;
   // Non-cumulative per-sequence lengths for chunked_prefill mode.

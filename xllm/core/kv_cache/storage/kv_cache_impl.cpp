@@ -27,14 +27,21 @@ limitations under the License.
 
 namespace xllm {
 
-void KVCacheImpl::create_host_tensor(const std::vector<int64_t>& dims,
+void KVCacheImpl::create_host_tensor(const KVCacheCreateOptions& options,
+                                     KVCacheTensorRole role,
+                                     const std::vector<int64_t>& dims,
                                      torch::ScalarType dtype,
                                      torch::Tensor* tensor,
                                      std::vector<int64_t>* shape) {
   CHECK(tensor != nullptr) << "tensor must not be null.";
-  HostPageAlignedRegion region;
-  create_host_page_aligned_tensor(dims, dtype, tensor, &region);
-  host_page_aligned_regions_.emplace_back(std::move(region));
+  if (options.tensor_allocator()) {
+    *tensor = options.tensor_allocator()->allocate(
+        role, dims, dtype, options.device());
+  } else {
+    HostPageAlignedRegion region;
+    create_host_page_aligned_tensor(dims, dtype, tensor, &region);
+    host_page_aligned_regions_.emplace_back(std::move(region));
+  }
   if (shape != nullptr) {
     *shape = dims;
   }
@@ -66,6 +73,8 @@ KVCacheImpl::KVCacheImpl(const KVCacheShape& kv_cache_shape,
   host_page_aligned_regions_.reserve(2);
   if (kv_cache_shape.has_key_cache_shape()) {
     create_host_tensor(
+        create_options,
+        KVCacheTensorRole::KEY,
         build_host_group_tensor_shape(kv_cache_shape.key_cache_shape(),
                                       create_options.host_blocks_factor(),
                                       layer_count),
@@ -75,6 +84,8 @@ KVCacheImpl::KVCacheImpl(const KVCacheShape& kv_cache_shape,
   }
   if (kv_cache_shape.has_value_cache_shape()) {
     create_host_tensor(
+        create_options,
+        KVCacheTensorRole::VALUE,
         build_host_group_tensor_shape(kv_cache_shape.value_cache_shape(),
                                       create_options.host_blocks_factor(),
                                       layer_count),

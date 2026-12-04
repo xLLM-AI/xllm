@@ -26,6 +26,9 @@ limitations under the License.
 #include "audio_generation.pb.h"
 #include "butil/base64.h"
 #include "core/framework/config/dit_config.h"
+#include "core/framework/config/execution_config.h"
+#include "core/framework/config/load_config.h"
+#include "core/framework/config/model_config.h"
 #include "core/util/binary_payload.h"
 #include "image_generation.pb.h"
 #include "text_generation.pb.h"
@@ -958,6 +961,41 @@ TEST(CacheDiTRequestTest, RejectsZeroFnWhenEnabled) {
   EXPECT_FALSE(parsed.request_parse_status.ok());
   EXPECT_NE(parsed.request_parse_status.message().find("Fn_compute_blocks"),
             std::string::npos);
+}
+
+TEST(CacheDiTRequestTest, EnabledCacheRequiresPythonEagerResidentExecution) {
+  auto& model_config = ModelConfig::get_instance();
+  auto& execution_config = ExecutionConfig::get_instance();
+  auto& load_config = LoadConfig::get_instance();
+  const ModelConfig saved_model_config = model_config;
+  const ExecutionConfig saved_execution_config = execution_config;
+  const LoadConfig saved_load_config = load_config;
+
+  proto::VideoGenerationRequest request;
+  request.mutable_parameters()->set_enable_cache_dit(true);
+  model_config.model_impl("python");
+  execution_config.enable_graph(false);
+  load_config.enable_rolling_load(false);
+  const DiTRequestParams eager_request(request, /*x_rid=*/"", /*x_rtime=*/"");
+
+  model_config.model_impl("cpp");
+  const DiTRequestParams cpp_request(request, /*x_rid=*/"", /*x_rtime=*/"");
+  model_config.model_impl("python");
+  execution_config.enable_graph(true);
+  const DiTRequestParams graph_request(request, /*x_rid=*/"", /*x_rtime=*/"");
+  execution_config.enable_graph(false);
+  load_config.enable_rolling_load(true);
+  const DiTRequestParams rolling_request(request, /*x_rid=*/"", /*x_rtime=*/"");
+
+  model_config = saved_model_config;
+  execution_config = saved_execution_config;
+  load_config = saved_load_config;
+
+  EXPECT_TRUE(eager_request.request_parse_status.ok());
+  EXPECT_TRUE(eager_request.generation_params.enable_cache_dit);
+  EXPECT_FALSE(cpp_request.request_parse_status.ok());
+  EXPECT_FALSE(graph_request.request_parse_status.ok());
+  EXPECT_FALSE(rolling_request.request_parse_status.ok());
 }
 
 }  // namespace xllm

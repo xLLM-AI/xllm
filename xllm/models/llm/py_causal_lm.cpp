@@ -29,6 +29,7 @@ limitations under the License.
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/model/model_output.h"
+#include "core/framework/model/model_type.h"
 #include "core/framework/model_loader/model_loader.h"
 #include "core/framework/parallel_state/parallel_state.h"
 #include "core/framework/parallel_state/parallel_topology.h"
@@ -245,8 +246,7 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
                          tp_size_);
     }
     const int32_t kv_split_size = parallel_args.kv_split_size_effective();
-    const bool is_glm_dsa = model_args_.model_type() == "glm_moe_dsa" ||
-                            model_args_.model_type() == "glm_moe_dsa_mtp";
+    const bool is_glm_dsa = is_glm5_2_family(model_args_.model_type());
     if (!is_deepseek_v4 && (cp_size_ == 1 || is_glm_dsa) && kv_split_size > 1) {
       const parallel_state::ParallelTopology dcp_topology(global_rank,
                                                           global_world_size,
@@ -315,7 +315,6 @@ py::dict PyCausalLM::build_config_dict(const ModelContext& context) const {
   }
   d["capture_pre_hc_head"] =
       !is_draft_engine && context.num_speculative_tokens() > 0;
-  d["is_draft_engine"] = is_draft_engine;
   visit_properties(parallel_args, visitor);
   d["dtype"] = dtype_to_string(options_);
   d["device"] = c10::str(device_);
@@ -343,13 +342,8 @@ py::dict PyCausalLM::build_config_dict(const ModelContext& context) const {
   d["layerwise_split_rank"] = layerwise_split_rank_;
   const ExecutionConfig& execution_config = ExecutionConfig::get_instance();
   d["enable_dsa_multi_stream"] = execution_config.enable_dsa_multi_stream();
-  const bool enable_attn_dp_weight_sharding =
+  d["enable_attn_dp_weight_sharding"] =
       execution_config.enable_attn_dp_weight_sharding();
-  CHECK(!enable_attn_dp_weight_sharding ||
-        model_args_.model_type() == "glm_moe_dsa" ||
-        model_args_.model_type() == "glm_moe_dsa_mtp")
-      << "--enable_attn_dp_weight_sharding only supports Python GLM MLA models";
-  d["enable_attn_dp_weight_sharding"] = enable_attn_dp_weight_sharding;
   d["enable_graph"] = execution_config.enable_graph();
   d["python_graph_backend"] = execution_config.python_graph_backend();
 #if defined(USE_NPU)
@@ -463,6 +457,12 @@ torch::Tensor PyCausalLM::dspark_markov_bias(
   py::gil_scoped_acquire gil;
   return py_model_.attr("dspark_markov_bias")(previous_token_ids)
       .cast<torch::Tensor>();
+}
+
+bool PyCausalLM::supports_eplb() const {
+  py::gil_scoped_acquire gil;
+  return py::hasattr(py_model_, "prepare_expert_weight") &&
+         py::hasattr(py_model_, "update_expert_weight");
 }
 
 void PyCausalLM::prepare_expert_weight(int32_t layer_id,

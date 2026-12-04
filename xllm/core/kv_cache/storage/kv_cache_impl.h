@@ -69,7 +69,9 @@ class KVCacheImpl {
   virtual std::vector<std::vector<int64_t>> get_shapes() const;
 
  protected:
-  void create_host_tensor(const std::vector<int64_t>& dims,
+  void create_host_tensor(const KVCacheCreateOptions& options,
+                          KVCacheTensorRole role,
+                          const std::vector<int64_t>& dims,
                           torch::ScalarType dtype,
                           torch::Tensor* tensor,
                           std::vector<int64_t>* shape);

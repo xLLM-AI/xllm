@@ -90,6 +90,7 @@ cc_library(
     host_transfer/layout.cpp
     host_transfer/transfer.cpp
     host_transfer/transfer_utils.cpp
+    $<$<BOOL:${USE_NPU}>:host_transfer/fabric_transfer.cpp>
     host_transfer/basic_transfer.cpp
     host_transfer/compact_transfer.cpp
     host_transfer/compact_load_executor.cpp
@@ -108,6 +109,7 @@ cc_library(
     :util
     :platform
     $<$<BOOL:${USE_NPU}>:graph>
+    $<$<BOOL:${USE_NPU}>:pybind11::embed>
     glog::glog
     $<$<BOOL:${USE_NPU}>:c_sec>
     torch

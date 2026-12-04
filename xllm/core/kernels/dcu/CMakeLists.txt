@@ -47,6 +47,7 @@ set(DCU_LOCAL_HIP_SOURCES
   ${CMAKE_SOURCE_DIR}/xllm/core/kernels/dcu/gather_mla_latent_cache.hip
 
   ${CMAKE_SOURCE_DIR}/xllm/core/kernels/dcu/attention_runner.cpp
+  ${CMAKE_SOURCE_DIR}/xllm/core/kernels/dcu/flash_attention.cpp
   ${CMAKE_SOURCE_DIR}/xllm/core/kernels/dcu/piecewise_graphs.cpp
   ${CMAKE_SOURCE_DIR}/xllm/core/kernels/dcu/global_capture_instance.cpp
   ${CMAKE_SOURCE_DIR}/xllm/core/kernels/dcu/group_gemm.cpp
@@ -105,6 +106,21 @@ add_library(aiter_moe_c_kernel SHARED IMPORTED)
 set_target_properties(aiter_moe_c_kernel PROPERTIES
   IMPORTED_LOCATION "${AITER_MOE_C_KERNEL_LIB}")
 
+if(NOT TARGET flash_attention)
+  if(NOT EXISTS "${FLASH_ATTENTION_LIB}")
+    message(FATAL_ERROR
+      "FLASH_ATTENTION_LIB is required for DCU FlashAttention. Install "
+      "flash_attn in the current Python environment or set FLASH_ATTENTION_LIB "
+      "to libflash_attention.so before invoking setup.py.")
+  endif()
+  add_library(flash_attention SHARED IMPORTED)
+  set_target_properties(
+    flash_attention PROPERTIES
+    IMPORTED_LOCATION "${FLASH_ATTENTION_LIB}"
+    INTERFACE_COMPILE_DEFINITIONS "BUILD_FA_KVCACHE")
+  message(STATUS "Found libflash_attention: ${FLASH_ATTENTION_LIB}")
+endif()
+
 cc_library(
   NAME
     dcu_kernels
@@ -121,6 +137,7 @@ cc_library(
     aiter_cpp_api
     aiter_moe_c_kernel
     flash_mla
+    flash_attention
 )
 
 add_dependencies(dcu_kernels ${DCU_HIPIFY_TARGET})

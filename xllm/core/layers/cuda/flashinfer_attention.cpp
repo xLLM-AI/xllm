@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "flashinfer_attention.h"
 
+#include "core/kernels/cuda/utils.h"
 #include "core/kv_cache/storage/kv_cache.h"
 #include "flashinfer_planinfo.h"
 #include "flashinfer_workspace.h"
@@ -99,14 +100,15 @@ FlashInferAttentionImpl::FlashInferAttentionImpl(int64_t num_heads,
                         head_size,
                         scale,
                         num_kv_heads,
-                        sliding_window - 1) {
+                        sliding_window),
+      decode_use_tensor_core_(kernel::cuda::should_use_tensor_core(
+          /*kv_cache_dtype=*/torch::ScalarType::BFloat16,
+          num_heads,
+          num_kv_heads)) {
   float_workspace_buffer_ = flashinfer::FlashinferWorkspace::get_instance()
                                 .get_float_workspace_buffer();
   int_workspace_buffer_ = flashinfer::FlashinferWorkspace::get_instance()
                               .get_int_workspace_buffer();
-  page_locked_int_workspace_buffer_ =
-      flashinfer::FlashinferWorkspace::get_instance()
-          .get_page_locked_int_workspace_buffer();
 }
 
 std::tuple<torch::Tensor, std::optional<torch::Tensor>>
@@ -179,17 +181,14 @@ void FlashInferAttentionImpl::prefill_forward(
     VLOG(kGraphExecutorLogVerboseLevel)
         << "no need to update plan_info for CUDA graph";
   } else {
-    flashinfer::update_prefill_plan_info(attn_metadata.plan_info,
+    flashinfer::update_prefill_plan_info(attn_metadata,
                                          backend,
-                                         attn_metadata,
                                          query.scalar_type(),
                                          key.scalar_type(),
                                          output.scalar_type(),
                                          head_size_,
-                                         head_size_,
                                          num_heads_,
-                                         num_kv_heads_,
-                                         attn_metadata.enable_cuda_graph);
+                                         num_kv_heads_);
   }
 
   if (use_custom_mask) {
@@ -211,7 +210,6 @@ void FlashInferAttentionImpl::prefill_forward(
       attn_metadata.plan_info->plan_info,
       float_workspace_buffer_,
       int_workspace_buffer_,
-      page_locked_int_workspace_buffer_,
       query,
       key,
       value,
@@ -238,29 +236,19 @@ void FlashInferAttentionImpl::chunked_prefill_forward(
     block_size = k_cache.size(1);
   }
 
-  // NOTE: we only support "fa2" backend for BatchPrefillWithPagedKvcacheKernel
-  // for flashinfer v0.6.2, because it would cause performance degradation if
-  // using "fa3" backend.
-  std::string backend = "fa2";
-
   if (attn_metadata.enable_cuda_graph) {
     VLOG(kGraphExecutorLogVerboseLevel)
         << "no need to update plan_info for CUDA graph";
   } else {
-    flashinfer::update_chunked_prefill_plan_info(
-        attn_metadata.plan_info,
-        backend,
-        attn_metadata,
-        query.scalar_type(),
-        key.scalar_type(),
-        output.scalar_type(),
-        head_size_,
-        head_size_,
-        num_heads_,
-        num_kv_heads_,
-        block_size,
-        sliding_window_,
-        attn_metadata.enable_cuda_graph);
+    flashinfer::update_chunked_prefill_plan_info(attn_metadata,
+                                                 query.scalar_type(),
+                                                 key.scalar_type(),
+                                                 output.scalar_type(),
+                                                 head_size_,
+                                                 num_heads_,
+                                                 num_kv_heads_,
+                                                 block_size,
+                                                 sliding_window_);
   }
 
   xllm::kernel::cuda::batch_chunked_prefill(
@@ -268,7 +256,6 @@ void FlashInferAttentionImpl::chunked_prefill_forward(
       attn_metadata.plan_info->plan_info,
       float_workspace_buffer_,
       int_workspace_buffer_,
-      page_locked_int_workspace_buffer_,
       query,
       k_cache,
       v_cache,
@@ -297,28 +284,19 @@ void FlashInferAttentionImpl::decoder_forward(
     block_size = k_cache.size(1);
   }
 
-  // NOTE: we only support "fa2" backend for BatchPrefillWithPagedKvcacheKernel
-  // for flashinfer v0.6.2, because it would cause performance degradation if
-  // using "fa3" backend.
-  std::string backend = "fa2";
-
   if (attn_metadata.enable_cuda_graph) {
     VLOG(kGraphExecutorLogVerboseLevel)
         << "no need to update plan_info for CUDA graph";
   } else {
-    flashinfer::update_decode_plan_info(attn_metadata.plan_info,
-                                        backend,
-                                        attn_metadata,
+    flashinfer::update_decode_plan_info(attn_metadata,
                                         query.scalar_type(),
                                         key.scalar_type(),
                                         output.scalar_type(),
-                                        head_size_,
                                         head_size_,
                                         num_heads_,
                                         num_kv_heads_,
                                         block_size,
                                         sliding_window_,
-                                        attn_metadata.enable_cuda_graph,
                                         decode_use_tensor_core_);
   }
 
@@ -326,7 +304,6 @@ void FlashInferAttentionImpl::decoder_forward(
                                    attn_metadata.plan_info->plan_info,
                                    float_workspace_buffer_,
                                    int_workspace_buffer_,
-                                   page_locked_int_workspace_buffer_,
                                    query,
                                    k_cache,
                                    v_cache,

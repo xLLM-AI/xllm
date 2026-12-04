@@ -51,7 +51,7 @@ cc_library(
     torch_npu
     gflags::gflags
     nlohmann_json::nlohmann_json
-    opapi
+    opapi_nn
     ${NPU_RUNTIME_SO}
     spdlog::spdlog
 )

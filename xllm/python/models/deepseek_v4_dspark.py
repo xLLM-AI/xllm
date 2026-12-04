@@ -56,6 +56,7 @@ class _DSparkQuantAwareLinear(QLinear):
 class DeepseekV4DSparkConfig(DeepseekV4Config):
     """DeepSeek-V4 target configuration narrowed to its DSpark draft."""
 
+    causal: bool = False
     draft_vocab_size: int = 0
     markov_rank: int = 0
 

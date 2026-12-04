@@ -36,8 +36,11 @@ def _gather_rows(src: torch.Tensor, safe_indices: torch.Tensor) -> torch.Tensor:
     return torch.stack([F.embedding(safe_indices[b], src[b]) for b in range(src.shape[0])])
 
 
-def pooled_states(packed_states: torch.Tensor, key_valid: torch.Tensor, ape: torch.Tensor, head_dim: int, rate: int):
+def pooled_states(
+    packed_states: torch.Tensor, key_valid: torch.Tensor, ape: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Bit-exact identical to the full output of Glm5NextIndexer.get_pooled_states."""
+    rate, head_dim = ape.shape
     keys, gate_scores, _ = torch.split(packed_states, [head_dim, head_dim, 1], dim=-1)
     batch_size, total_len = keys.shape[:2]
     device = keys.device

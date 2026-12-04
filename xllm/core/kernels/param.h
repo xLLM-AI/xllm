@@ -1787,20 +1787,12 @@ struct QuantLightningIndexerParams {
   torch::Tensor weights;
   torch::Tensor query_dequant_scale;
   torch::Tensor key_dequant_scale;
-  int64_t query_quant_mode = 0;
-  int64_t key_quant_mode = 0;
   c10::optional<torch::Tensor> actual_seq_lengths_query;
   c10::optional<torch::Tensor> actual_seq_lengths_key;
   c10::optional<torch::Tensor> block_table;
   c10::optional<torch::Tensor> metadata;
-  std::string layout_query;
-  std::string layout_key;
   int64_t sparse_count = 0;
-  int64_t sparse_mode = 0;
-  int64_t pre_tokens = 0;
-  int64_t next_tokens = 0;
   int64_t cmp_ratio = 1;
-  bool return_value = false;
 };
 
 struct HcPreInvRmsParams {
@@ -1863,10 +1855,7 @@ struct SparseAttnSharedkvParams {
   c10::optional<torch::Tensor> metadata;
   double softmax_scale = 1.0;
   int64_t cmp_ratio = 1;
-  int64_t ori_mask_mode = 0;
-  int64_t cmp_mask_mode = 0;
-  int64_t ori_win_left = 0;
-  int64_t ori_win_right = 0;
+  int64_t sliding_window_ = 0;
   std::string layout_q;
   std::string layout_kv;
   bool return_softmax_lse = false;
@@ -1899,21 +1888,12 @@ struct QuantLightningIndexerMetadataParams {
   int64_t num_heads_q = 0;
   int64_t num_heads_k = 0;
   int64_t head_dim = 0;
-  int64_t query_quant_mode = 0;
-  int64_t key_quant_mode = 0;
   c10::optional<torch::Tensor> actual_seq_lengths_query;
-  c10::optional<torch::Tensor> actual_seq_lengths_key;
-  int64_t batch_size = 0;
+  torch::Tensor actual_seq_lengths_key;
   int64_t max_seqlen_q = 0;
   int64_t max_seqlen_k = 0;
-  std::string layout_query;
-  std::string layout_key;
   int64_t sparse_count = 0;
-  int64_t sparse_mode = 0;
-  int64_t pre_tokens = 0;
-  int64_t next_tokens = 0;
   int64_t cmp_ratio = 1;
-  std::string device = "npu";
 };
 
 struct SparseAttnSharedkvMetadataParams {
@@ -1924,17 +1904,13 @@ struct SparseAttnSharedkvMetadataParams {
   c10::optional<torch::Tensor> cu_seqlens_ori_kv;
   c10::optional<torch::Tensor> cu_seqlens_cmp_kv;
   c10::optional<torch::Tensor> seqused_q;
-  c10::optional<torch::Tensor> seqused_kv;
-  int64_t batch_size = 0;
+  torch::Tensor seqused_kv;
   int64_t max_seqlen_q = 0;
   int64_t max_seqlen_kv = 0;
   int64_t ori_topk = 0;
   int64_t cmp_topk = 0;
   int64_t cmp_ratio = 1;
-  int64_t ori_mask_mode = 0;
-  int64_t cmp_mask_mode = 0;
-  int64_t ori_win_left = 0;
-  int64_t ori_win_right = 0;
+  int64_t sliding_window_ = 0;
   std::string layout_q;
   std::string layout_kv;
   bool has_ori_kv = false;

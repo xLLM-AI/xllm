@@ -471,7 +471,7 @@ class Glm5NextKdaAttention(Attention):
     slot/cold-start view (``linear_state_indices`` / ``has_initial_state``).
 
     KDA math is dispatched through ``NpuPagedAttentionBackend`` to fused
-    ``fla_npu`` operators.
+    ``xllm_kernel`` operators.
     """
 
     def __init__(self, cfg: Glm5NextConfig, layer_id: int, dtype: torch.dtype, device: torch.device) -> None:
@@ -840,8 +840,6 @@ class Glm5NextIndexer(nn.Module):
             packed_states,
             key_valid,
             self.index_kpool_compress_ape,
-            self.head_dim,
-            self.index_kpool,
         )
         if in_acl_graph():
             # Graph branch (fixed shapes): keep ALL pools. The boolean
@@ -920,7 +918,6 @@ class Glm5NextIndexer(nn.Module):
             return_value=False,
             actual_seq_k=torch.div(token_count, self.index_kpool, rounding_mode="floor"),
             block_table=fused_block_table.to(dtype=torch.int32).contiguous(),
-            mask_mode=kernels.POOL_KEY_INDEXER_MASK_MODE,
             layout_k="PA_BBND",
         )
 

@@ -20,6 +20,7 @@ limitations under the License.
 #include <string>
 #include <vector>
 
+#include "core/framework/config/eplb_config.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/model_config.h"
@@ -35,6 +36,7 @@ class RuntimeOptionsCreatorTest : public ::testing::TestWithParam<std::string> {
   void SetUp() override { options_.backend(GetParam()); }
 
   void TearDown() override {
+    EPLBConfig::get_instance() = eplb_config_;
     ExecutionConfig::get_instance() = execution_config_;
     KVCacheConfig::get_instance() = kv_cache_config_;
     ModelConfig::get_instance() = model_config_;
@@ -46,6 +48,7 @@ class RuntimeOptionsCreatorTest : public ::testing::TestWithParam<std::string> {
   Options options_;
 
  private:
+  const EPLBConfig eplb_config_ = EPLBConfig::get_instance();
   const ExecutionConfig execution_config_ = ExecutionConfig::get_instance();
   const KVCacheConfig kv_cache_config_ = KVCacheConfig::get_instance();
   const ModelConfig model_config_ = ModelConfig::get_instance();
@@ -66,6 +69,32 @@ TEST_P(RuntimeOptionsCreatorTest,
   EXPECT_TRUE(actual.enable_service_routing());
   EXPECT_EQ(actual.server_idx(), 37);
   EXPECT_FALSE(actual.enable_disagg_pd());
+}
+
+TEST_P(RuntimeOptionsCreatorTest, CopiesResolvedEplbPolicyAndWorkerSettings) {
+  EPLBConfig& config = EPLBConfig::get_instance();
+  config.enable_eplb(true)
+      .redundant_experts_num(2)
+      .eplb_update_interval(7)
+      .eplb_min_peak_load_improvement(0.25)
+      .eplb_prepare_timeout_seconds(13)
+      .eplb_policy_kind("greedy")
+      .eplb_use_decode_only_load(true);
+
+  const runtime::Options actual = create_runtime_options(options_, {});
+  config.enable_eplb(false).redundant_experts_num(0);
+
+  const auto& controller = actual.eplb_controller_config();
+  EXPECT_TRUE(controller.enabled);
+  EXPECT_EQ(controller.policy.redundant_experts_num, 2);
+  EXPECT_EQ(controller.policy.eplb_update_interval, 7);
+  EXPECT_DOUBLE_EQ(controller.policy.eplb_min_peak_load_improvement, 0.25);
+  EXPECT_EQ(controller.policy.eplb_prepare_timeout_seconds, 13);
+  EXPECT_EQ(controller.policy.eplb_policy_kind, "greedy");
+  const auto& worker = actual.eplb_worker_config();
+  EXPECT_TRUE(worker.enabled);
+  EXPECT_EQ(worker.redundant_experts_num, 2);
+  EXPECT_TRUE(worker.use_decode_only_load);
 }
 
 TEST_P(RuntimeOptionsCreatorTest, PreservesDisaggregatedPdIdentity) {
@@ -115,6 +144,40 @@ TEST_P(RuntimeOptionsCreatorTest, UsesResolvedConfigAtConstruction) {
   EXPECT_TRUE(actual.enable_graph_vmm_pool());
   EXPECT_TRUE(actual.enable_graph_mm_encoder());
   EXPECT_EQ(actual.mm_encoder_graph_capture_shapes(), 12);
+}
+
+TEST_P(RuntimeOptionsCreatorTest, ConcurrencyLimitUsesInstanceOptions) {
+  for (const int32_t limit : {0, 3, 200}) {
+    SCOPED_TRACE(limit);
+    options_.max_concurrent_requests(limit);
+    ServiceConfig::get_instance().max_concurrent_requests(1);
+
+    const runtime::Options actual = create_runtime_options(options_, {});
+    options_.max_concurrent_requests(2);
+    ServiceConfig::get_instance().max_concurrent_requests(2);
+
+    EXPECT_EQ(actual.max_concurrent_requests(), limit);
+  }
+}
+
+TEST_P(RuntimeOptionsCreatorTest, RandomSeedUsesAnIndependentInstanceSnapshot) {
+  ExecutionConfig& config = ExecutionConfig::get_instance();
+  for (const int32_t seed : {-1, 0, 42}) {
+    SCOPED_TRACE(seed);
+    options_.random_seed(seed);
+    config.random_seed(101);
+
+    const runtime::Options first = create_runtime_options(options_, {});
+    options_.random_seed(202);
+    config.random_seed(303);
+
+    Options second_options;
+    second_options.backend(GetParam()).random_seed(404);
+    const runtime::Options second = create_runtime_options(second_options, {});
+
+    EXPECT_EQ(first.random_seed(), seed);
+    EXPECT_EQ(second.random_seed(), 404);
+  }
 }
 
 TEST_P(RuntimeOptionsCreatorTest, DpFairTokenBudgetUsesInstanceOptions) {

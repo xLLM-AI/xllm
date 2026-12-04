@@ -29,7 +29,7 @@ case "$subject" in
     ;;
 esac
 
-regex='^(feat|bugfix|docs|test|refactor|chore|style|revert|perf|model|build|release|skills): ([^[:space:]]+ ){3,}[^[:space:]]+\.$'
+regex='^(feat|bugfix|docs|test|refactor|chore|style|revert|perf|model|build|docker|release|skills): ([^[:space:]]+ ){3,}[^[:space:]]+\.$'
 
 if [[ "$subject" =~ $regex ]]; then
   exit 0
@@ -40,13 +40,14 @@ cat >&2 <<'EOF'
 Commit message subject rejected.
 
 Format: <type>: <description>.
-  - type in {feat|bugfix|docs|test|refactor|chore|style|revert|perf|model|build|release|skills}
+  - type in {feat|bugfix|docs|test|refactor|chore|style|revert|perf|model|build|docker|release|skills}
   - ": " (colon + single space) after type
   - description has >= 4 whitespace-separated tokens
   - subject ends with a literal "."
 
 Good:
   feat: enable int8 sfa main kv cache for glm.
+  docker: upgrade ascend images to cann 9.3.
   refactor: extract LLMRequestFactory from LLMMaster in distributed runtime.
 
 Bad:

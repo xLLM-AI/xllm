@@ -37,10 +37,10 @@ struct MegaMoeApi {
 };
 
 const MegaMoeApi& mega_moe_api() {
-  // This adapter uses CANN's float activation-clamp ABI. A custom transformer
-  // OPP can export the same symbol with an incompatible activation array ABI.
+  // Resolve the CANN runtime directly rather than a vendor's API with the
+  // same symbol names and potentially different argument types.
   static const MegaMoeApi api = [] {
-    void* library = dlopen("libopapi.so", RTLD_LAZY | RTLD_LOCAL);
+    void* library = dlopen("libopapi_transformer.so", RTLD_LAZY | RTLD_LOCAL);
     if (library == nullptr) {
       return MegaMoeApi{};
     }
@@ -127,11 +127,8 @@ bool has_mega_moe() {
   return api.launch && api.workspace;
 }
 
-// To use the MegaMoe operator, you need to download CANN version 9.1.0 and the
-// corresponding ops package. Download path:
-// https://www.hiascend.com/cann/download?versionId=767&ids=d802%2Ch0501%2Ch0601%2Ch0703
-// If you are using CANN 9.0.0 and an A3 environment, you can upgrade only the
-// ops package to CANN 9.1.0.
+// CANN 9.3's MegaMoe API includes shared-expert inputs and float-array
+// activation parameters. The argument order below must match that ABI.
 std::tuple<torch::Tensor, torch::Tensor> apply_npu_mega_moe(
     const torch::Tensor& context,
     const torch::Tensor& x,
@@ -155,9 +152,10 @@ std::tuple<torch::Tensor, torch::Tensor> apply_npu_mega_moe(
     const std::string& activation,
     float activation_clamp,
     int64_t dispatch_quant_out_dtype,
-    int64_t /*topo_type*/,
+    int64_t topo_type,
     int64_t rank_num_per_server) {
-  CHECK(has_mega_moe()) << "aclnnMegaMoe is not available in libopapi.";
+  CHECK(has_mega_moe())
+      << "aclnnMegaMoe is not available in libopapi_transformer.";
   CHECK(context.defined()) << "MegaMoe expects a defined context tensor.";
   CHECK(context.dim() == 1) << "MegaMoe expects 1D context.";
   CHECK(context.scalar_type() == torch::kInt)
@@ -281,7 +279,7 @@ std::tuple<torch::Tensor, torch::Tensor> apply_npu_mega_moe(
 
   const int64_t resolved_dispatch_quant_out_dtype =
       dispatch_quant_mode == kMegaMoeDispatchQuantModeNone
-          ? kMegaMoeDtypeBFloat16
+          ? kMegaMoeDtypeUndefined
           : dispatch_quant_out_dtype;
 
   std::array<aclTensorList*, 4> acl_lists{};
@@ -338,11 +336,27 @@ std::tuple<torch::Tensor, torch::Tensor> apply_npu_mega_moe(
   auto* acl_bias2 = bias2 ? ConvertType(*bias2) : nullptr;
   InitExecCommonCtx();
   const auto stream = GetAclStream();
-  SetExecConfig();
+  at_npu::native::ApplyDeterministicLevel(
+      static_cast<int64_t>(c10_npu::GetDeterministicLevel()),
+      torch::globalContext().deterministicAlgorithms(),
+      /*isOpapi=*/true);
   uint64_t workspace_size = 0;
   auto* workspace_size_ptr = &workspace_size;
   aclOpExecutor* executor = nullptr;
   auto** executor_ptr = &executor;
+  // CANN 9.3 represents the activation clamp as a float-array attribute.
+  static const auto create_float_array = GET_OP_API_FUNC(aclCreateFloatArray);
+  static const auto destroy_float_array = GET_OP_API_FUNC(aclDestroyFloatArray);
+  CHECK(create_float_array != nullptr && destroy_float_array != nullptr)
+      << "ACL float-array APIs are not available in libopapi.";
+  aclFloatArray* activation_params =
+      create_float_array(&activation_clamp, /*size=*/1);
+  CHECK(activation_params != nullptr)
+      << "aclCreateFloatArray returned nullptr.";
+  aclTensor* const no_tensor = nullptr;
+  aclTensorList* const no_tensor_list = nullptr;
+  const int64_t topk_weights_type = 0;
+  const int64_t combine_comm_mode = 0;
   auto args = ConvertTypes(context,
                            x,
                            topk_ids,
@@ -354,17 +368,31 @@ std::tuple<torch::Tensor, torch::Tensor> apply_npu_mega_moe(
                            acl_bias1,
                            acl_bias2,
                            x_active_mask,
+                           /*scales=*/no_tensor,
+                           /*shared_weight1=*/no_tensor_list,
+                           /*shared_weight2=*/no_tensor_list,
+                           /*shared_weight_scales1=*/no_tensor_list,
+                           /*shared_weight_scales2=*/no_tensor_list,
+                           /*shared_bias1=*/no_tensor_list,
+                           /*shared_bias2=*/no_tensor_list,
+                           /*mask_buffer=*/no_tensor,
                            moe_expert_num,
                            ep_world_size,
                            ccl_buffer_size,
                            max_recv_token_num,
                            dispatch_quant_mode,
                            resolved_dispatch_quant_out_dtype,
+                           /*shared_expert_quant_out_dtype=*/
+                           resolved_dispatch_quant_out_dtype,
                            combine_quant_mode,
                            comm_alg_ptr,
                            num_max_tokens_per_rank,
                            activation_ptr,
-                           activation_clamp,
+                           activation_params,
+                           topo_type,
+                           rank_num_per_server,
+                           topk_weights_type,
+                           combine_comm_mode,
                            y,
                            expert_token_nums,
                            workspace_size_ptr,
@@ -379,6 +407,7 @@ std::tuple<torch::Tensor, torch::Tensor> apply_npu_mega_moe(
     const int32_t result =
         ExecuteApiFunc(launch, stream, workspace, workspace_size, executor);
     ReleaseConvertTypes(args);
+    destroy_float_array(activation_params);
     ReleaseExecCommonCtx();
     return result;
   });

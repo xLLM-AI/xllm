@@ -101,6 +101,8 @@ class __attribute__((visibility("hidden"))) PyCausalLM : public CausalVLM {
   torch::Device device() const override { return device_; }
   const torch::TensorOptions& options() const override { return options_; }
 
+  bool supports_eplb() const override;
+
   void prepare_expert_weight(int32_t layer_id,
                              const std::vector<int32_t>& expert_ids) override;
   void start_expert_weight_transfer(int32_t layer_id) override;

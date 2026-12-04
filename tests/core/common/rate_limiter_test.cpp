@@ -1,4 +1,4 @@
-#include "rate_limiter.h"
+#include "core/common/rate_limiter.h"
 
 #include <gtest/gtest.h>
 
@@ -12,8 +12,7 @@
 namespace xllm {
 
 TEST(RequestLimiterTest, Basic) {
-  ServiceConfig::get_instance().max_concurrent_requests(1);
-  RateLimiter rate_limiter;
+  RateLimiter rate_limiter(/*max_concurrent_requests=*/1);
 
   EXPECT_FALSE(rate_limiter.is_limited());
   EXPECT_EQ(rate_limiter.get_num_concurrent_requests(), 1);
@@ -30,8 +29,7 @@ TEST(RequestLimiterTest, Basic) {
 }
 
 TEST(RequestLimiterTest, NoLimitWhenMaxIsZero) {
-  ServiceConfig::get_instance().max_concurrent_requests(0);
-  RateLimiter rate_limiter;
+  RateLimiter rate_limiter(/*max_concurrent_requests=*/0);
 
   for (int i = 0; i < 100; ++i) {
     EXPECT_FALSE(rate_limiter.is_limited());
@@ -45,8 +43,7 @@ TEST(RequestLimiterTest, NoLimitWhenMaxIsZero) {
 }
 
 TEST(RequestLimiterTest, SleepBlocksAcquisition) {
-  ServiceConfig::get_instance().max_concurrent_requests(10);
-  RateLimiter rate_limiter;
+  RateLimiter rate_limiter(/*max_concurrent_requests=*/10);
 
   EXPECT_TRUE(rate_limiter.try_set_sleeping());
   EXPECT_TRUE(rate_limiter.is_sleeping());
@@ -62,10 +59,7 @@ TEST(RequestLimiterTest, SleepBlocksAcquisition) {
 }
 
 TEST(RequestLimiterTest, AdmissionPreservesRejectionReasonAndCounter) {
-  auto& config = ServiceConfig::get_instance();
-  const int32_t previous_limit = config.max_concurrent_requests();
-  config.max_concurrent_requests(1);
-  RateLimiter rate_limiter;
+  RateLimiter rate_limiter(/*max_concurrent_requests=*/1);
 
   EXPECT_TRUE(rate_limiter.acquire().ok());
   for (int32_t attempt = 0; attempt < 3; ++attempt) {
@@ -87,15 +81,10 @@ TEST(RequestLimiterTest, AdmissionPreservesRejectionReasonAndCounter) {
   EXPECT_TRUE(rate_limiter.acquire().ok());
   rate_limiter.decrease_one_request();
   EXPECT_EQ(rate_limiter.get_num_concurrent_requests(), 0);
-  config.max_concurrent_requests(previous_limit);
 }
 
 TEST(RequestLimiterTest, BatchSlotsReleaseIndividuallyBeforeSleep) {
-  auto& config = ServiceConfig::get_instance();
-  const int32_t previous_limit = config.max_concurrent_requests();
-  ScopeGuard restore([&] { config.max_concurrent_requests(previous_limit); });
-  config.max_concurrent_requests(3);
-  RateLimiter limiter;
+  RateLimiter limiter(/*max_concurrent_requests=*/3);
 
   ASSERT_TRUE(limiter.acquire(2).ok());
   EXPECT_EQ(limiter.get_num_concurrent_requests(), 2);
@@ -110,11 +99,7 @@ TEST(RequestLimiterTest, BatchSlotsReleaseIndividuallyBeforeSleep) {
 }
 
 TEST(RequestLimiterTest, BatchRejectionDoesNotReservePartialCapacity) {
-  auto& config = ServiceConfig::get_instance();
-  const int32_t previous_limit = config.max_concurrent_requests();
-  ScopeGuard restore([&] { config.max_concurrent_requests(previous_limit); });
-  config.max_concurrent_requests(3);
-  RateLimiter limiter;
+  RateLimiter limiter(/*max_concurrent_requests=*/3);
 
   ASSERT_TRUE(limiter.acquire(2).ok());
   EXPECT_EQ(limiter.acquire(2).code(), StatusCode::RATE_LIMITED);
@@ -128,11 +113,7 @@ TEST(RequestLimiterTest, BatchRejectionDoesNotReservePartialCapacity) {
 }
 
 TEST(RequestLimiterTest, ConcurrentBatchesReserveWholeRequests) {
-  auto& config = ServiceConfig::get_instance();
-  const int32_t previous_limit = config.max_concurrent_requests();
-  ScopeGuard restore([&] { config.max_concurrent_requests(previous_limit); });
-  config.max_concurrent_requests(3);
-  RateLimiter limiter;
+  RateLimiter limiter(/*max_concurrent_requests=*/3);
   std::barrier start(3);
   std::atomic<int32_t> accepted{0};
   const auto reserve = [&] {
@@ -152,6 +133,38 @@ TEST(RequestLimiterTest, ConcurrentBatchesReserveWholeRequests) {
   limiter.decrease_one_request();
   limiter.decrease_one_request();
   EXPECT_TRUE(limiter.try_set_sleeping());
+}
+
+TEST(RequestLimiterTest, InstanceLimitsRemainIndependentOfGlobalConfig) {
+  auto& config = ServiceConfig::get_instance();
+  const int32_t previous_limit = config.max_concurrent_requests();
+  ScopeGuard restore([&] { config.max_concurrent_requests(previous_limit); });
+  config.max_concurrent_requests(1);
+  RateLimiter first(/*max_concurrent_requests=*/1);
+  RateLimiter second(/*max_concurrent_requests=*/3);
+
+  ASSERT_TRUE(first.acquire().ok());
+  ASSERT_TRUE(second.acquire(2).ok());
+  config.max_concurrent_requests(0);
+  EXPECT_EQ(first.acquire().code(), StatusCode::RATE_LIMITED);
+  ASSERT_TRUE(second.acquire().ok());
+  EXPECT_EQ(second.acquire().code(), StatusCode::RATE_LIMITED);
+  EXPECT_EQ(first.get_num_concurrent_requests(), 1);
+  EXPECT_EQ(second.get_num_concurrent_requests(), 3);
+  first.decrease_one_request();
+  for (int32_t i = 0; i < 3; ++i) {
+    second.decrease_one_request();
+  }
+}
+
+TEST(RequestLimiterTest, NonPositiveLimitsPreserveCounterRange) {
+  for (const int32_t limit : {0, -1}) {
+    SCOPED_TRACE(limit);
+    RateLimiter limiter(limit);
+    ASSERT_TRUE(limiter.acquire(INT32_MAX).ok());
+    EXPECT_EQ(limiter.acquire().code(), StatusCode::RATE_LIMITED);
+    EXPECT_EQ(limiter.get_num_concurrent_requests(), INT32_MAX);
+  }
 }
 
 }  // namespace xllm

@@ -21,6 +21,7 @@ limitations under the License.
 
 #include <memory>
 #include <optional>
+#include <string>
 #include <utility>
 
 #include "common/macros.h"
@@ -59,11 +60,26 @@ bool VLMWorkerImpl::init_model(ModelContext& context) {
 
   // initialize model
   context.set_encoder_embedding_mode(false);
-  model_ = create_vlm_model(context);
+  const std::string& model_type = context.get_model_args().model_type();
+  const std::string& implementation = context.get_extension_impl().empty()
+                                          ? context.get_model_impl()
+                                          : context.get_extension_impl();
+  // A model type may register both a text decoder and a vision wrapper.
+  const bool text_model = ModelRegistry::get_causalvlm_factory(
+                              canonical_model_registration_name(model_type),
+                              implementation) == nullptr &&
+                          ModelRegistry::get_model_backend(model_type) == "llm";
+  model_ = text_model ? create_llm_model(context) : create_vlm_model(context);
   CHECK(model_ != nullptr) << "Failed to create model.";
+  if (options_.eplb_worker_config().enabled) {
+    CHECK(model_->supports_eplb())
+        << "Model does not support EPLB expert weight migration: "
+        << model_type;
+  }
   model_executor_ = std::make_unique<Executor>(model_.get(), context, options_);
   model_executor_->set_dp_process_group(
       context.get_parallel_args().dp_local_process_group_);
+  initialize_eplb(context);
   return true;
 }
 
@@ -109,7 +125,20 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
       input.input_params.meta.num_sequences == 0 &&
       (!input.token_ids.defined() || input.token_ids.numel() == 0);
   if (empty_shard) {
-    return ForwardOutput{};
+    ForwardOutput output;
+    if (eplb_executor_ != nullptr) {
+      eplb_executor_->eplb_execute(input.input_params.expert.eplb_info);
+      expert_load_data_.zero_();
+      output.expert_load_data = expert_load_data_;
+      output.prepared_token = eplb_executor_->consume_ready_prepare_token();
+    }
+    if (sync_policy == ForwardSyncPolicy::NO_SYNC) {
+      finalize_no_sync_output(output, input, completion);
+    } else if (eplb_executor_ != nullptr) {
+      const int32_t ret = device_.synchronize_default_stream();
+      CHECK_EQ(ret, 0) << "synchronize_default_stream failed";
+    }
+    return output;
   }
 
   KVTransferCompletion kv_transfers = [&]() {
@@ -140,6 +169,9 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
   torch::Tensor logits;
   torch::Tensor lm_head_input_indices;
   torch::Tensor selected_hidden_from_lm_head;
+  if (eplb_executor_ != nullptr) {
+    eplb_executor_->start_eplb_step(input.input_params.expert.eplb_info);
+  }
   {
     ModelParamsView params(input.input_params);
     model_output = model_executor_->forward(
@@ -150,6 +182,10 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
                                params.parallel,
                                model_output.hidden_states);
     }
+  }
+
+  if (eplb_executor_ != nullptr) {
+    eplb_executor_->finish_eplb_step();
   }
 
   if (has_logits_indices) {
@@ -165,8 +201,9 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
 
   COUNTER_ADD(execution_latency_seconds_model, timer.elapsed_seconds());
 
-  if (!enable_schedule_overlap() && !driver_ && !dp_driver_ &&
-      !options_.enable_speculative_decode()) {
+  const bool return_model_output = enable_schedule_overlap() || is_driver() ||
+                                   options_.enable_speculative_decode();
+  if (!return_model_output && eplb_executor_ == nullptr) {
     if (sync_policy == ForwardSyncPolicy::LEGACY) {
       const int32_t ret = device_.synchronize_default_stream();
       CHECK_EQ(ret, 0) << "synchronize_default_stream failed";
@@ -175,7 +212,11 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
   }
 
   ForwardOutput output;
-  if (has_logits_indices) {
+  if (eplb_executor_ != nullptr) {
+    output.expert_load_data = expert_load_data_;
+    output.prepared_token = eplb_executor_->consume_ready_prepare_token();
+  }
+  if (has_logits_indices && return_model_output) {
     output.logprobs = sampling_params.logprobs();
     output.max_top_logprobs = sampling_params.max_top_logprobs();
     if (!input.skip_sampling_for_logits_only) {
@@ -206,7 +247,8 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
     return output;
   }
 
-  if (!can_skip_npu_graph_decode_sync(input.input_params.meta)) {
+  if (!return_model_output ||
+      !can_skip_npu_graph_decode_sync(input.input_params.meta)) {
     const int32_t ret = device_.synchronize_default_stream();
     CHECK_EQ(ret, 0) << "synchronize_default_stream failed";
   }

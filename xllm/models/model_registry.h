@@ -17,7 +17,9 @@ limitations under the License.
 #pragma once
 #include <cstdint>
 #include <functional>
+#include <initializer_list>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -459,5 +461,15 @@ std::unique_ptr<DiTModel> create_dit_model(const DiTModelContext& context);
   }()
 
 #define SET_ARG(arg_name, value) [&] { args->arg_name() = value; }()
+
+int32_t load_sliding_window(
+    const JsonReader& json,
+    std::optional<int32_t> enabled_default_window = std::nullopt,
+    std::initializer_list<const char*> window_keys =
+        {"sliding_window", "text_config.sliding_window"},
+    int32_t default_window = 0);
+
+#define LOAD_SLIDING_WINDOW(...) \
+  SET_ARG(sliding_window, load_sliding_window(json __VA_OPT__(, ) __VA_ARGS__))
 
 }  // namespace xllm

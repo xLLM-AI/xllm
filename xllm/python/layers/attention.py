@@ -46,7 +46,6 @@ class Attention(nn.Module):
         sliding_window: int,
         layer_id: int,
         causal: bool = True,
-        fia_sparse_mode: int | None = None,
     ) -> None:
         super().__init__()
         self.num_heads = num_heads
@@ -56,7 +55,6 @@ class Attention(nn.Module):
         self.sliding_window = sliding_window
         self.layer_id = layer_id
         self.causal = causal
-        self.fia_sparse_mode = fia_sparse_mode
 
     def forward(
         self,

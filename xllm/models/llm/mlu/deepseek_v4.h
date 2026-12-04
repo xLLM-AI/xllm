@@ -100,7 +100,7 @@ class DeepseekV4ModelImpl final
         register_module("embed_tokens", layer::WordEmbedding(context));
 
     hc_mult_ = model_args.hc_mult();
-    window_size_ = model_args.window_size();
+    sliding_window_ = model_args.sliding_window();
 
     num_heads_ = model_args.n_heads();
     dp_local_tp_size_ = std::max<int64_t>(parallel_args.tp_size(), 1);
@@ -176,7 +176,7 @@ class DeepseekV4ModelImpl final
     ModelParamsView modified_input_params = input_params.clone().view();
     if (is_empty_dp_rank && !mlu_graph_forward) {
       layer::fill_dsv4_empty_dp_params(
-          modified_input_params, group_infos_, window_size_);
+          modified_input_params, group_infos_, sliding_window_);
     }
     std::vector<int32_t>& dp_token_nums =
         modified_input_params.parallel.dp_global_token_nums;
@@ -192,7 +192,7 @@ class DeepseekV4ModelImpl final
                                                   positions,
                                                   caches_info_,
                                                   group_infos_,
-                                                  window_size_));
+                                                  sliding_window_));
     }
     layer::AttentionMetadata& attn_metadata =
         *(modified_input_params.attn_metadata);
@@ -306,7 +306,7 @@ void DeepseekV4Base::prepare_graph_forward_metadata(
                                           positions,
                                           caches_info_,
                                           group_infos_,
-                                          window_size_));
+                                          sliding_window_));
   if (!attn_metadata->dsa_metadata) {
     input_params.attn_metadata = attn_metadata;
     return;
@@ -408,7 +408,9 @@ inline void load_deepseek_v4_model_args(const JsonReader& json,
 
   LOAD_ARG(compress_ratios, "compress_ratios");
   LOAD_ARG_OR(compress_rope_theta, "compress_rope_theta", 160000.0f);
-  LOAD_ARG_OR(window_size, "window_size", 128);
+  LOAD_SLIDING_WINDOW(/*enabled_default_window=*/std::nullopt,
+                      /*window_keys=*/{"window_size", "sliding_window"},
+                      /*default_window=*/128);
 
   LOAD_ARG_OR(n_routed_experts, "n_routed_experts", 256);
   LOAD_ARG_OR(n_activated_experts, "n_activated_experts", 6);
@@ -493,9 +495,9 @@ inline void validate_deepseek_v4_args(const ModelArgs& args,
         << "deepseek_v4 config effective compress_ratios[" << layer_id
         << "] must be one of 1/4/128, got " << effective_ratio;
   }
-  CHECK_GT(args.window_size(), 0)
+  CHECK_GT(args.sliding_window(), 0)
       << "deepseek_v4 config window_size must be > 0, got "
-      << args.window_size();
+      << args.sliding_window();
   CHECK_GT(args.n_routed_experts(), 0)
       << "deepseek_v4 config n_routed_experts must be > 0, got "
       << args.n_routed_experts();

@@ -150,4 +150,27 @@ torch::Tensor scaled_matmul(const torch::Tensor& a,
                             const std::optional<torch::Tensor>& b_calib,
                             const std::optional<torch::Tensor>& output);
 
+torch::Tensor flash_attention_varlen_forward(const torch::Tensor& query,
+                                             const torch::Tensor& key,
+                                             const torch::Tensor& value,
+                                             const torch::Tensor& cu_seqlens_q,
+                                             const torch::Tensor& cu_seqlens_k,
+                                             int32_t max_seqlen_q,
+                                             int32_t max_seqlen_k,
+                                             float softmax_scale,
+                                             bool is_causal);
+
+torch::Tensor flash_attention_paged_forward(torch::Tensor& query,
+                                            const torch::Tensor& key_cache,
+                                            const torch::Tensor& value_cache,
+                                            const torch::Tensor& cu_seqlens_q,
+                                            torch::Tensor& kv_seq_lens,
+                                            torch::Tensor& block_table,
+                                            int32_t max_seqlen_q,
+                                            int32_t max_seqlen_k,
+                                            float softmax_scale,
+                                            int64_t sliding_window,
+                                            bool is_causal,
+                                            bool is_prefill);
+
 }  // namespace xllm::kernel::dcu

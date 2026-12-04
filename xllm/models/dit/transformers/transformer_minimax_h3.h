@@ -35,12 +35,11 @@ limitations under the License.
 #include "core/framework/state_dict/state_dict.h"
 #include "core/framework/state_dict/utils.h"
 #include "core/layers/common/linear.h"
-#include "models/dit/utils/dit_cache_mixin.h"
 #include "models/dit/utils/dit_parallel_mixin.h"
 #if defined(USE_NPU)
+#include "core/kernels/npu/npu_ops_api.h"
 #include "core/kernels/npu/xllm_ops/xllm_ops_api.h"
 #include "models/dit/utils/dit_block_weight_manager.h"
-#include "torch_npu/csrc/aten/CustomFunctions.h"
 #endif
 #include "models/dit/utils/timestep_embedding.h"
 #include "models/dit/utils/util.h"
@@ -386,43 +385,13 @@ class H3AttentionImpl final : public torch::nn::Module,
           sequence_ends.emplace_back((batch + 1) * sequence_length);
         }
       }
-      const auto results =
-          at_npu::native::custom_ops::npu_fused_infer_attention_score(
+      out =
+          kernel::npu::npu_packed_bidirectional_attention(
               q.reshape({-1, attention_heads, dim_head_}),
               k.reshape({-1, attention_heads, dim_head_}),
               v.reshape({-1, attention_heads, dim_head_}),
-              /*pse_shift=*/std::nullopt,
-              /*atten_mask=*/std::nullopt,
-              /*actual_seq_lengths=*/c10::SymIntArrayRef(sequence_ends),
-              /*actual_seq_lengths_kv=*/c10::SymIntArrayRef(sequence_ends),
-              /*dequant_scale1=*/std::nullopt,
-              /*quant_scale1=*/std::nullopt,
-              /*dequant_scale2=*/std::nullopt,
-              /*quant_scale2=*/std::nullopt,
-              /*quant_offset2=*/std::nullopt,
-              /*antiquant_scale=*/std::nullopt,
-              /*antiquant_offset=*/std::nullopt,
-              /*key_antiquant_scale=*/std::nullopt,
-              /*key_antiquant_offset=*/std::nullopt,
-              /*value_antiquant_scale=*/std::nullopt,
-              /*value_antiquant_offset=*/std::nullopt,
-              /*block_table=*/std::nullopt,
-              /*query_padding_size=*/std::nullopt,
-              /*kv_padding_size=*/std::nullopt,
-              /*key_shared_prefix=*/std::nullopt,
-              /*value_shared_prefix=*/std::nullopt,
-              /*actual_shared_prefix_len=*/std::nullopt,
-              /*query_rope=*/std::nullopt,
-              /*key_rope=*/std::nullopt,
-              /*key_rope_antiquant_scale=*/std::nullopt,
-              /*num_heads=*/attention_heads,
-              /*scale=*/std::pow(dim_head_, -0.5),
-              /*pre_tokens=*/2147483647,
-              /*next_tokens=*/2147483647,
-              /*input_layout=*/"TND",
-              /*num_key_value_heads=*/attention_heads);
-      out = std::get<0>(results).view(
-          {batch_size, sequence_length, attention_heads, dim_head_});
+              c10::SymIntArrayRef(sequence_ends))
+              .view({batch_size, sequence_length, attention_heads, dim_head_});
     }
 #else
     // SDPA has no packed-segment metadata; exclude SP padding explicitly.
@@ -771,21 +740,15 @@ struct MiniMaxH3TransformerConditioning {
   std::pair<torch::Tensor, torch::Tensor> rotary;
 };
 
-class MiniMaxH3Transformer3DModelImpl final : public torch::nn::Module,
-                                              public dit::SequenceParallelMixin,
-                                              public dit::DiTCacheMixin {
+class MiniMaxH3Transformer3DModelImpl final
+    : public torch::nn::Module,
+      public dit::SequenceParallelMixin {
  public:
   explicit MiniMaxH3Transformer3DModelImpl(const DiTModelContext& context)
       : dit::SequenceParallelMixin(
             /*process_group=*/context.get_parallel_args().dit_sp_group_),
         options_(context.get_tensor_options()) {
     using namespace minimax_h3;
-    const PolicyType cache_policy = context.get_dit_config().selected_policy;
-    CHECK(cache_policy == PolicyType::None ||
-          cache_policy == PolicyType::TaylorSeer ||
-          cache_policy == PolicyType::FBCache)
-        << "MiniMax-H3 supports None, TaylorSeer and FBCache cache policies";
-    use_cache_ = cache_policy != PolicyType::None;
     const ParallelArgs& parallel_args = context.get_parallel_args();
     CHECK(parallel_args.tp_size() == 1 ||
           parallel_args.dit_tp_group_ != nullptr)
@@ -794,8 +757,6 @@ class MiniMaxH3Transformer3DModelImpl final : public torch::nn::Module,
           parallel_args.dit_sp_group_ != nullptr)
         << "MiniMax-H3 SP requires a DiT SP process group";
     use_rolling_load_ = dit_rolling_load_enabled(parallel_args);
-    CHECK(!use_rolling_load_ || cache_policy != PolicyType::FBCache)
-        << "MiniMax-H3 FBCache does not support rolling weight loading";
     const ModelArgs& model_args = context.get_model_args("transformer");
     const int64_t heads = model_args.n_heads();
     const int64_t head_dim = model_args.head_dim();
@@ -1031,8 +992,7 @@ class MiniMaxH3Transformer3DModelImpl final : public torch::nn::Module,
       const torch::Tensor& audio_indices,
       const torch::Tensor& text_indices,
       std::function<void(int32_t)> before_layer_cb = nullptr,
-      std::function<void(int32_t)> after_layer_cb = nullptr,
-      int64_t step_idx = 1) {
+      std::function<void(int32_t)> after_layer_cb = nullptr) {
     const torch::Tensor& text_embeds = conditioning.text_embeds;
     const int64_t batch = text_embeds.size(0);
     const int64_t sequence_length = position_ids.size(0);
@@ -1092,49 +1052,30 @@ class MiniMaxH3Transformer3DModelImpl final : public torch::nn::Module,
     torch::Tensor timestep_indices_long = timestep_indices.to(torch::kLong);
     torch::Tensor adaln_indices =
         timestep_indices_long * 3 + token_tags.to(torch::kLong);
-    auto run_blocks = [this,
-                       &temb,
-                       &conditioning,
-                       &before_layer_cb,
-                       &after_layer_cb,
-                       step_idx](torch::Tensor local_packed,
-                                 const torch::Tensor& local_adaln_indices,
-                                 const torch::Tensor& local_timestep_indices) {
-      const torch::Tensor original_hidden_states = local_packed;
-      const auto run_block = [&](int64_t index, const torch::Tensor& hidden) {
-        const int32_t block_index = static_cast<int32_t>(index);
-        if (before_layer_cb) {
-          before_layer_cb(block_index);
-        }
-        torch::Tensor output =
-            blocks_[index]->as<minimax_h3::H3TransformerBlock>()->forward(
-                hidden,
-                temb,
-                local_adaln_indices,
-                conditioning.rotary.first,
-                conditioning.rotary.second);
-        if (after_layer_cb) {
-          after_layer_cb(block_index);
-        }
-        return output;
-      };
-      if (use_cache_) {
-        exec_cache_step(step_idx, local_packed, original_hidden_states, [&]() {
-          exec_cached_single_blocks(static_cast<int64_t>(blocks_->size()),
-                                    local_packed,
-                                    original_hidden_states,
-                                    run_block);
-        });
-      } else {
-        for (int64_t index = 0; index < static_cast<int64_t>(blocks_->size());
-             ++index) {
-          local_packed = run_block(index, local_packed);
-        }
-      }
-      // Output normalization depends on the current timestep and must run
-      // even when cached block activations replace the transformer body.
-      return norm_out_->forward(local_packed, temb, local_timestep_indices);
-    };
+    auto run_blocks =
+        [this, &temb, &conditioning, &before_layer_cb, &after_layer_cb](
+            torch::Tensor local_packed,
+            const torch::Tensor& local_adaln_indices,
+            const torch::Tensor& local_timestep_indices) {
+          for (int64_t index = 0; index < static_cast<int64_t>(blocks_->size());
+               ++index) {
+            const int32_t block_index = static_cast<int32_t>(index);
+            if (before_layer_cb) {
+              before_layer_cb(block_index);
+            }
+            local_packed =
+                blocks_[index]->as<minimax_h3::H3TransformerBlock>()->forward(
+                    local_packed,
+                    temb,
+                    local_adaln_indices,
+                    conditioning.rotary.first,
+                    conditioning.rotary.second);
+            if (after_layer_cb) {
+              after_layer_cb(block_index);
+            }
+          }
+          return norm_out_->forward(local_packed, temb, local_timestep_indices);
+        };
     // Preserve the reference's TP-local full-row FP32 GEMM geometry before
     // selecting media rows; its rounding affects the denoising trajectory.
     const auto project_heads = [this,
@@ -1270,7 +1211,6 @@ class MiniMaxH3Transformer3DModelImpl final : public torch::nn::Module,
   torch::TensorOptions options_;
   torch::ScalarType attention_dtype_ = torch::kFloat32;
   bool use_rolling_load_ = false;
-  bool use_cache_ = false;
   int64_t hidden_size_;
   int64_t freq_dim_;
   int64_t audio_in_channels_;

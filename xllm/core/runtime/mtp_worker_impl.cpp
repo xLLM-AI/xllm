@@ -39,7 +39,6 @@ limitations under the License.
 #include "core/framework/model/model_args.h"
 #include "core/framework/model/model_type.h"
 #include "core/framework/multimodal/mm_data.h"
-#include "core/kv_cache/block/block_utils.h"
 #include "core/kv_cache/layout/kv_cache_estimation.h"
 #if defined(USE_NPU)
 #include "core/kernels/npu/tilelang/tilelang_ops_api.h"
@@ -1427,7 +1426,7 @@ void MTPWorkerImpl<TargetInput>::prepare_draft_prefix(
         append_decode_token(batch_context, token_input, block_size, buffers);
       }
     }
-    build_decode_input(draft_input, buffers, DecodeInputOptions{}, device_);
+    build_decode_input(draft_input, buffers, device_);
     scale_parallel_token_counts(params.parallel, width);
     draft_input.runtime.metadata_ready_event =
         prepare_stream_->record_event_or_sync();
@@ -1649,13 +1648,13 @@ void MTPWorkerImpl<TargetInput>::prepare_validate_inputs(
   const int32_t total_num_val_tokens = num_sequences * num_val_tokens;
   const int32_t logical_block_size = this->logical_block_size();
   const auto replay_block_table_width = verify_replay_block_table_width(input);
-  DecodeBatchContext batch_ctx = make_decode_batch_context(input);
   const bool chunked_verify =
       target_verify_mode_ != TargetSpecVerifyMode::GENERIC;
-  const DecodeExpansionOptions decode_options{
-      {.query_width = num_val_tokens, .per_request = chunked_verify},
-      logical_block_size};
-  DecodeBuildBuffers buf = expand_decode_inputs(batch_ctx, decode_options);
+  DecodeBuildBuffers buf =
+      expand_decode_inputs(input,
+                           num_val_tokens,
+                           logical_block_size,
+                           /*retain_query_blocks=*/chunked_verify);
 
   if (impl_->has_request_state_cache()) {
     input_params.attention.host.kpool_query_lens =
@@ -1666,7 +1665,7 @@ void MTPWorkerImpl<TargetInput>::prepare_validate_inputs(
     set_token_position_tensors(
         validate_input, buf.out_token_ids, buf.out_positions);
   }
-  build_decode_metadata(input_params, buf, decode_options);
+  build_decode_metadata(input_params, buf);
 
   auto& validate_sampling_params = validate_input.sampling_params;
   clear_all_sampling_fields(validate_sampling_params);
@@ -1684,7 +1683,7 @@ void MTPWorkerImpl<TargetInput>::prepare_validate_inputs(
     validate_indices = arange_indices(total_num_val_tokens, device_);
   }
 
-  scale_decode_parallel_token_counts(input_params, decode_options.query_width);
+  scale_decode_parallel_token_counts(input_params, num_val_tokens);
 
   std::vector<int32_t> accepted_prefix_lengths;
   if (chunked_verify) {
@@ -1838,7 +1837,7 @@ void MTPWorkerImpl<TargetInput>::prepare_validate_inputs(
         ModelParamsView(input_params),
         input_params.graph.expanded_kv_seq_lens,
         input_params.graph.expanded_block_tables,
-        input_params.graph.expanded_kv_seq_lens_vec,
+        std::move(input_params.graph.expanded_kv_seq_lens_vec),
         logical_block_size);
     input_params.graph.input_tokens_override = validate_input.token_ids;
     input_params.graph.spec_verify_source_addresses_stable = true;
@@ -2052,15 +2051,14 @@ void MTPWorkerImpl<TargetInput>::prepare_draft_extend_inputs(
     }
     const int32_t num_tokens =
         static_cast<int32_t>(buffers.out_positions.size());
-    const DecodeInputOptions input_options;
     if (rotary.empty()) {
-      build_decode_input(extend_input, buffers, input_options, device_);
+      build_decode_input(extend_input, buffers, device_);
     } else {
       set_token_position_tensors(extend_input, buffers.out_token_ids, rotary);
       extend_input.positions_host =
           extend_input.positions_host.view({3, num_tokens});
       extend_input.positions = extend_input.positions.view({3, num_tokens});
-      build_decode_metadata(extend_input.input_params, buffers, input_options);
+      build_decode_metadata(extend_input.input_params, buffers);
       extend_input.input_params.attention.rebuild_device_buffer(device_);
     }
     if (draft_impl_->has_request_state_cache()) {
@@ -2200,7 +2198,7 @@ void MTPWorkerImpl<TargetInput>::prepare_draft_extend_inputs(
 
   const int32_t num_query_tokens =
       static_cast<int32_t>(buf.out_positions.size());
-  build_decode_input(extend_input, buf, DecodeInputOptions{}, device_);
+  build_decode_input(extend_input, buf, device_);
 
   input_params.embedding.input_embedding = torch::stack(expanded_embeddings);
   check_draft_input_embedding(input_params.embedding.input_embedding,

@@ -113,7 +113,6 @@ cc_library(
     :decode_input_builder
     :encoder_cache
     :state_dict
-    :dit_cache
     :model
     :multimodal
     :parallel_state

@@ -130,7 +130,9 @@ void DeepseekV4DecoderLayerImpl::load_state_dict(const StateDict& state_dict) {
   LOAD_WEIGHT(hc_ffn_scale);
 }
 
-void DeepseekV4DecoderLayerImpl::verify_loaded_weights() const {}
+void DeepseekV4DecoderLayerImpl::verify_loaded_weights() const {
+  attention_->verify_loaded_weights();
+}
 
 void DeepseekV4DecoderLayerImpl::prepare_expert_weight(
     const std::vector<int32_t>& expert_ids) {
@@ -172,23 +174,11 @@ torch::Tensor DeepseekV4DecoderLayerImpl::forward(
   }
 
   auto& dsa = *(attn_metadata.dsa_metadata);
-  const auto compress_metadata = std::make_tuple(
-      dsa.c1_metadata, dsa.c4_metadata, dsa.c128_metadata, dsa.qli_metadata);
-  KVState kv_state{kv_cache.get_swa_cache(),
-                   kv_cache.get_compress_kv_state(),
-                   kv_cache.get_compress_score_state(),
-                   kv_cache.get_compress_index_kv_state(),
-                   kv_cache.get_compress_index_score_state()};
-  auto [attn_output, attn_lse] =
-      attention_->forward(dsa,
-                          attn_input,
-                          kv_cache,
-                          kv_state,
-                          attn_metadata.is_prefill,
-                          attn_metadata.is_chunked_prefill,
-                          compress_metadata);
-  (void)attn_lse;
-  attn_input = attn_output;
+  attn_input = attention_->forward(dsa,
+                                   attn_input,
+                                   kv_cache,
+                                   attn_metadata.is_prefill,
+                                   attn_metadata.is_chunked_prefill);
   x = hc_post(attn_input, residual_attn, post_attn, comb_attn);
 
   auto residual_ffn = x;

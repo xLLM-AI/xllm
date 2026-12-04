@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from .dsa import sparse_flash_mla_swa, sparse_flash_mla_swa_metadata, supports_sparse_flash_mla_swa
     from .gated_delta_net import mega_gdn_decode, mega_gdn_mtp_decode, mega_gdn_mtp_decode_varlen, mega_gdn_prefill
+    from .sparse_attention import write_mla_c8_kv_cache
 
 
 _EXPORTS = {
@@ -122,8 +123,8 @@ _EXPORTS = {
         "vision_rotary_mul",
     ),
     "sparse_attention": (
-        "POOL_KEY_INDEXER_MASK_MODE",
         "dynamic_block_quant",
+        "write_mla_c8_kv_cache",
         "kv_quant_sparse_flash_attention",
         "lightning_indexer",
         "lightning_indexer_out",
@@ -157,7 +158,6 @@ __all__ = [
     "fused_add_rms_norm_dynamic_quant",
     "rms_norm_dynamic_quant",
     "rms_norm_gated",
-    "POOL_KEY_INDEXER_MASK_MODE",
     "rms_norm_sigmoid_gated",
     "fused_eh_norm",
     "fused_sigmoid_mul",
@@ -213,6 +213,7 @@ __all__ = [
     "quantize_per_tensor",
     "dynamic_quant",
     "dynamic_block_quant",
+    "write_mla_c8_kv_cache",
     "kv_quant_sparse_flash_attention",
     "lightning_indexer",
     "lightning_indexer_out",

@@ -64,9 +64,7 @@ def test_real_context_graph_matches_eager_and_preserves_masked_slots(
         torch.device("npu:0"),
         4,
         32,
-        num_speculative_tokens=2,
-        is_spec_draft=True,
-        speculative_algorithm="DSpark",
+        num_decode_tokens_per_req=3,
     )
     graph_runner.bind_layer_caches([LayerCache(*cache) for cache in caches])
     stream = torch.npu.default_stream("npu:0") if default_stream else torch.npu.Stream(device="npu:0")
@@ -75,7 +73,7 @@ def test_real_context_graph_matches_eager_and_preserves_masked_slots(
     with torch.npu.stream(stream):
         metadata = cast(
             "AttentionMetadata",
-            Mock(decode_kv_per_request=True, is_prefill=True, q_seq_lens=torch.tensor([2])),
+            Mock(max_query_len=2, is_prefill=True, q_seq_lens=torch.tensor([2])),
         )
         graph_runner.prepare_execution(torch.empty(2, dtype=torch.int32), metadata, is_graph_warmup=True)
         assert torch.npu.current_stream() == stream
