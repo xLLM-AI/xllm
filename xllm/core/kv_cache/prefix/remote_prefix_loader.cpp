@@ -201,7 +201,7 @@ StoragePrefetchRequest build_prefetch_request(
 }  // namespace
 
 RemotePrefixLoader::RemotePrefixLoader(
-    HostPrefixCache& host_cache,
+    HostKVConnector& host_cache,
     std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator)
     : host_cache_(host_cache),
       transfer_coordinator_(std::move(transfer_coordinator)),

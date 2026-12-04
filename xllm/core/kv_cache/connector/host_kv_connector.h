@@ -18,22 +18,22 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <deque>
-#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
 
-#include "core/kv_cache/block/composite_block_manager.h"
+#include "core/kv_cache/connector/kv_connector.h"
 #include "core/kv_cache/layout/cache_restore.h"
+#include "core/kv_cache/manager/multi_dp_group_block_manager.h"
 #include "core/kv_cache/transfer/kv_transfer_completion.h"
 #include "core/kv_cache/transfer/kv_transfer_coordinator_base.h"
 #include "util/blockingconcurrentqueue.h"
 
 namespace xllm {
 
-class BatchGroup;
+class KVCacheManagerOptions;
 
 struct HostPrefixWrite {
   Block src;
@@ -44,16 +44,13 @@ struct HostPrefixWrite {
 // Owns the Host prefix cache and its pending reads and writes. Loads reuse
 // existing prefixes in Device memory; writes save computed prefixes for later
 // requests. Physical transfers retain both tiers until completion.
-class HostPrefixCache final {
+class HostKVConnector final : public KVConnector {
  public:
-  using CompletionCallback = std::function<void()>;
-
-  HostPrefixCache(
-      const std::vector<std::unique_ptr<CompositeBlockManager>>&
-          device_managers,
-      std::vector<std::unique_ptr<CompositeBlockManager>> host_managers,
+  HostKVConnector(
+      MultiDPGroupBlockManager& device_managers,
+      const KVCacheManagerOptions& options,
       std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator);
-  ~HostPrefixCache();
+  ~HostKVConnector() override;
 
   bool needs_match(Sequence* sequence) const;
   void match(Sequence* sequence);
@@ -64,26 +61,26 @@ class HostPrefixCache final {
 
   // Device growth belongs to the caller. Register loads only after it has
   // reserved destinations, using the readable Device range before growth.
-  void prepare_load(
+  void prepare_transfers(
       Sequence* sequence,
+      size_t num_tokens,
       size_t restore_tokens,
       const std::map<BlockType, size_t>& previous_device_cached_blocks);
-  void reserve_write(Sequence* sequence, size_t num_tokens);
   void save(Sequence* sequence);
   bool is_loading(Sequence* sequence) const;
   bool cancel_load(Sequence* sequence);
-  void submit_loads(BatchGroup& batches);
-  void submit_writes();
+  void submit_for_batch(BatchGroup& batches) override;
+  void submit_pending() override;
 
-  bool has_pending() const;
-  void set_completion_callback(CompletionCallback callback);
-  void drain_completions();
+  bool has_pending() const override;
+  void set_completion_callback(CompletionCallback callback) override;
+  void drain_completions() override;
 
  private:
-  struct PendingLoadTransfer {
-    Sequence* sequence;
+  struct SequenceLoad {
     size_t restore_tokens;
-    BlockTransferInfo transfer_info;
+    std::weak_ptr<KVCacheBlockLease> lease;
+    std::vector<BlockTransferInfo> mappings;
   };
 
   struct LoadingSequence {
@@ -115,18 +112,23 @@ class HostPrefixCache final {
 
   friend class CacheTierTestPeer;
   friend class RemotePrefixLoader;
-  void submit_loads(int32_t dp_rank, uint64_t batch_id);
+  void submit_loads(int32_t dp_rank,
+                    uint64_t batch_id,
+                    std::vector<BlockTransferInfo> mappings,
+                    std::vector<LoadingSequence> restoring);
   void complete_load(const LoadCompletion& completion);
+  void prepare_load(
+      Sequence* sequence,
+      size_t restore_tokens,
+      const std::map<BlockType, size_t>& previous_device_cached_blocks);
 
   // Device pools are borrowed. Host pools outlive every operation and lease
   // retained by this cache; the Remote loader also retires before this owner.
-  const std::vector<std::unique_ptr<CompositeBlockManager>>& device_managers_;
+  MultiDPGroupBlockManager& device_managers_;
   std::vector<std::unique_ptr<CompositeBlockManager>> host_managers_;
   std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator_;
-  std::vector<std::vector<PendingLoadTransfer>> pending_loads_;
   std::vector<std::weak_ptr<KVCacheBlockLease>> host_restore_leases_;
-  std::unordered_map<Sequence*, std::weak_ptr<KVCacheBlockLease>>
-      loading_sequences_;
+  std::unordered_map<Sequence*, SequenceLoad> loading_sequences_;
   std::vector<std::unordered_map<uint64_t, std::vector<LoadingSequence>>>
       inflight_loads_;
   std::vector<PendingWriteQueue> pending_writes_;

@@ -21,15 +21,10 @@ limitations under the License.
 #include <map>
 #include <utility>
 
-#include "core/framework/block/embedding_block_manager.h"
-#include "core/kv_cache/block/block_manager_impl.h"
 #include "core/kv_cache/block/composite_block_manager.h"
-#include "core/kv_cache/block/concurrent_block_manager_impl.h"
-#include "core/kv_cache/block/linear_state_block_manager.h"
-#include "core/kv_cache/block/sliding_window_block_manager.h"
+#include "core/kv_cache/connector/host_kv_connector.h"
 #include "core/kv_cache/events/kv_cache_event_publisher.h"
 #include "core/kv_cache/layout/static_kv_layout.h"
-#include "core/kv_cache/prefix/host_prefix_cache.h"
 #include "core/kv_cache/prefix/remote_prefix_loader.h"
 #include "core/kv_cache/storage/vmm_kv_page_allocator.h"
 #include "framework/model/model_params_view.h"
@@ -96,7 +91,6 @@ BlockManagerPool::BlockManagerPool(
         .linear_state_chunk_stride(recurrent_partition->checkpoint_stride())
         .model_id(recurrent_partition->id().model_id);
   }
-  block_managers_.reserve(dp_size);
   const std::string& model_id = options_.model_id();
   const size_t num_lookahead_tokens = options_.num_lookahead_tokens();
   const std::string& event_config = options_.kv_events_config();
@@ -125,6 +119,7 @@ BlockManagerPool::BlockManagerPool(
   const uint32_t num_speculative_tokens = options_.num_speculative_tokens();
   BlockManager::Options block_options;
   block_options.num_blocks(options_.num_blocks())
+      .event_journal(options_.event_journal())
       .block_size(options_.block_size())
       .partition_id(paged_partition.has_value()
                         ? std::optional(paged_partition->id())
@@ -154,184 +149,29 @@ BlockManagerPool::BlockManagerPool(
       .num_speculative_tokens(num_speculative_tokens)
       .instance_is_decode(options_.instance_is_decode());
 
-  for (int32_t i = 0; i < dp_size; ++i) {
-    if (const auto& event_journal = options_.event_journal()) {
-      block_options.event_journal(event_journal)
-          .event_scope(KVCacheEventScope{model_id, i, "gpu"});
-    }
-    // The pool always holds a CompositeBlockManager. Its KV leaf is a flat
-    // BlockManagerImpl, or a VmmKVBlockManager when
-    // enable_vmm_kvcache (the builder picks); SWA / C4 / C128 come from
-    // grouped partitions; the LINEAR leaf is added by the builder when
-    // enable_linear_state. The per-sequence EMBEDDING resource leaf is appended
-    // here under the EMBEDDING key when spec decode needs it. Every leaf is
-    // routed by its partition identity.
-    auto leaves = build_composite_partitions(
-        block_options, /*dp_rank=*/i, page_allocator_);
-    if (num_speculative_tokens > 0) {
-      // EMBEDDING leaf needs the same concurrency wrapper as the other leaves
-      // when sequence-level entry points run off the scheduler thread (disagg
-      // PD / kvcache store prefill threadpools call try_allocate concurrently,
-      // and the host-offload D2H callback frees blocks off-thread).
-      std::unique_ptr<BlockManager> embedding_leaf =
-          std::make_unique<EmbeddingBlockManager>(
-              options_.num_embedding_blocks());
-      if (options_.enable_disagg_pd() || options_.enable_kvcache_store() ||
-          options_.enable_host_offload()) {
-        embedding_leaf = std::make_unique<ConcurrentBlockManagerImpl>(
-            std::move(embedding_leaf));
-      }
-      const CachePartitionId embedding_id = embedding_leaf->partition_id();
-      leaves.emplace(
-          embedding_id,
-          CompositeBlockManager::LeafEntry{std::move(embedding_leaf),
-                                           /*participates_in_admission=*/false,
-                                           BlockType::EMBEDDING});
-    }
-    block_managers_.emplace_back(std::make_unique<CompositeBlockManager>(
-        std::move(leaves), block_options));
-  }
+  device_blocks_ = std::make_unique<MultiDPGroupBlockManager>(
+      dp_size,
+      std::move(block_options),
+      options_.num_embedding_blocks(),
+      page_allocator);
   if (options_.enable_host_offload()) {
-    initialize_host_cache(std::move(transfer_coordinator));
+    host_connector_ = std::make_unique<HostKVConnector>(
+        *device_blocks_, options_, transfer_coordinator);
+    if (options_.enable_kvcache_store() && options_.enable_prefix_cache()) {
+      remote_prefix_loader_ = std::make_unique<RemotePrefixLoader>(
+          *host_connector_, std::move(transfer_coordinator));
+    }
   }
 }
 
 BlockManagerPool::~BlockManagerPool() = default;
 
-void BlockManagerPool::initialize_host_cache(
-    std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator) {
-  const size_t host_pool_count =
-      options_.share_fabric_host_storage() ? 1 : block_managers_.size();
-  std::vector<std::unique_ptr<CompositeBlockManager>> host_managers;
-  host_managers.reserve(host_pool_count);
-
-  for (size_t i = 0; i < host_pool_count; ++i) {
-    CompositeBlockManager::PartitionMap host_partitions;
-    auto* composite = block_managers_[i].get();
-    const CompositeBlockManager::LeafCombination combination =
-        composite->leaf_combination();
-    switch (combination) {
-      case CompositeBlockManager::LeafCombination::FLAT_KV:
-      case CompositeBlockManager::LeafCombination::FLAT_KV_LINEAR:
-      case CompositeBlockManager::LeafCombination::SWA_COMPRESSED:
-        break;
-      case CompositeBlockManager::LeafCombination::UNSUPPORTED:
-        CHECK(!options_.enable_prefix_cache())
-            << "Unsupported prefix-cache leaf combination";
-        break;
-    }
-    const CompositeBlockManager::LegacyLeafMap& device_leaves =
-        composite->leaf_entries();
-    std::map<BlockType, uint32_t> host_capacities =
-        options_.host_num_blocks_by_type();
-    if (host_capacities.empty() && options_.host_num_blocks() > 0) {
-      host_capacities.emplace(BlockType::KV, options_.host_num_blocks());
-    }
-    for (const auto& [type, num_blocks] : host_capacities) {
-      const auto device_leaf_it = device_leaves.find(type);
-      if (device_leaf_it == device_leaves.end() || num_blocks == 0) {
-        continue;
-      }
-      BlockManager::Options host_options =
-          device_leaf_it->second.leaf->options();
-      host_options.num_blocks(num_blocks)
-          .enable_vmm_kvcache(false)
-          .enable_disagg_pd(options_.enable_disagg_pd())
-          .enable_kvcache_store(options_.enable_kvcache_store())
-          .enable_host_offload(options_.enable_host_offload());
-      if (host_options.event_journal()) {
-        KVCacheEventScope scope = host_options.event_scope();
-        scope.medium = "cpu";
-        if (options_.share_fabric_host_storage()) {
-          scope.shared_dp_size = static_cast<int32_t>(block_managers_.size());
-        }
-        host_options.event_scope(scope);
-      }
-
-      std::unique_ptr<BlockManager> leaf;
-      if (type == BlockType::SWA) {
-        leaf = std::make_unique<SlidingWindowBlockManager>(host_options);
-      } else if (type == BlockType::LINEAR) {
-        leaf = std::make_unique<HostLinearStateBlockManager>(host_options);
-      } else {
-        leaf = std::make_unique<BlockManagerImpl>(host_options);
-      }
-      if (host_options.enable_disagg_pd() ||
-          host_options.enable_kvcache_store() ||
-          host_options.enable_host_offload()) {
-        leaf = std::make_unique<ConcurrentBlockManagerImpl>(std::move(leaf));
-      }
-      const CachePartitionId partition_id = leaf->partition_id();
-      host_partitions.emplace(
-          partition_id,
-          CompositeBlockManager::LeafEntry{std::move(leaf),
-                                           /*participates_in_admission=*/false,
-                                           type});
-    }
-    if (host_partitions.empty()) {
-      host_managers.emplace_back(nullptr);
-    } else {
-      host_managers.emplace_back(std::make_unique<CompositeBlockManager>(
-          std::move(host_partitions),
-          composite->options(),
-          CompositeBlockManager::CacheTier::HOST));
-    }
-  }
-
-  host_prefix_cache_ = std::make_unique<HostPrefixCache>(
-      block_managers_, std::move(host_managers), transfer_coordinator);
-  if (options_.enable_kvcache_store() && options_.enable_prefix_cache()) {
-    remote_prefix_loader_ = std::make_unique<RemotePrefixLoader>(
-        *host_prefix_cache_, std::move(transfer_coordinator));
-  }
+KVConnector* BlockManagerPool::connector() const {
+  return host_connector_.get();
 }
 
 int32_t BlockManagerPool::select_dp_rank() const {
-  const size_t num_dp_ranks = block_managers_.size();
-  if (num_dp_ranks <= 1) {
-    return 0;
-  }
-
-  // Prefix-cache entries consume physical free blocks but remain evictable.
-  // Rank by admissible headroom so an idle prefix cache remains evictable and
-  // an empty virtual arena without live physical headroom is not preferred.
-  size_t max_available = 0;
-  std::vector<size_t> candidate_indices;
-  candidate_indices.reserve(num_dp_ranks);
-  for (size_t i = 0; i < num_dp_ranks; ++i) {
-    const size_t total_blocks = block_managers_[i]->admission_capacity();
-    const size_t used_blocks = block_managers_[i]->num_used_blocks();
-    // Capacity and usage are advisory snapshots from separate calls. A
-    // concurrent allocation can consume headroom between the two reads.
-    const size_t available_blocks =
-        total_blocks > used_blocks ? total_blocks - used_blocks : 0;
-    if (available_blocks > max_available) {
-      max_available = available_blocks;
-      candidate_indices.clear();
-      candidate_indices.emplace_back(i);
-    } else if (available_blocks == max_available) {
-      candidate_indices.emplace_back(i);
-    }
-  }
-
-  if (candidate_indices.size() == 1) {
-    return static_cast<int32_t>(candidate_indices.front());
-  }
-  // A fixed first-match tie break concentrates requests on DP 0 when every
-  // group's physical pool is full. Rotate equal candidates to spread admission.
-  const size_t candidate_offset =
-      dp_selection_cursor_.fetch_add(1, std::memory_order_relaxed) %
-      candidate_indices.size();
-  return static_cast<int32_t>(candidate_indices[candidate_offset]);
-}
-
-int32_t BlockManagerPool::get_dp_rank(Sequence* sequence) const {
-  int32_t dp_rank = sequence->dp_rank();
-  if (dp_rank < 0) {
-    dp_rank = select_dp_rank();
-    sequence->set_dp_rank(dp_rank);
-  }
-  return dp_rank;
+  return device_blocks_->select_rank();
 }
 
 void BlockManagerPool::deallocate(Request* request) {
@@ -354,19 +194,18 @@ void BlockManagerPool::deallocate(Sequence* sequence) {
     sequence->reset();
     return;
   }
-  int32_t dp_rank = get_dp_rank(sequence);
-  if (host_prefix_cache_) {
-    const bool cancelled_restore = host_prefix_cache_->cancel_load(sequence);
+  int32_t dp_rank = device_blocks_->assign_rank(sequence);
+  if (host_connector_) {
+    const bool cancelled_restore = host_connector_->cancel_load(sequence);
     if (!cancelled_restore) {
-      block_managers_[dp_rank]->publish_prefix(sequence);
-      host_prefix_cache_->save(sequence);
+      device_blocks_->at(dp_rank).publish_prefix(sequence);
+      host_connector_->save(sequence);
     }
     sequence->reset();
     return;
   }
   // The composite publishes the final prefix before resetting the sequence.
-  auto* composite = block_managers_[dp_rank].get();
-  composite->deallocate_for_sequence(sequence);
+  device_blocks_->at(dp_rank).deallocate_for_sequence(sequence);
 }
 
 bool BlockManagerPool::allocate(Sequence* sequence) {
@@ -387,11 +226,11 @@ bool BlockManagerPool::allocate(std::vector<Sequence*>& sequences) {
 
 bool BlockManagerPool::allocate(Sequence* sequence, size_t num_tokens) {
   CHECK(sequence != nullptr);
-  if (!host_prefix_cache_) {
+  if (!host_connector_) {
     return allocate_device(sequence, num_tokens);
   }
-  const int32_t dp_rank = get_dp_rank(sequence);
-  host_prefix_cache_->match(sequence);
+  const int32_t dp_rank = device_blocks_->assign_rank(sequence);
+  host_connector_->match(sequence);
   const size_t restore_tokens = sequence->kv_cache_tokens_num();
   KVCacheState& device_state = sequence->kv_state();
   CHECK_LE(device_state.kv_cache_tokens_num(), restore_tokens);
@@ -399,37 +238,35 @@ bool BlockManagerPool::allocate(Sequence* sequence, size_t num_tokens) {
   const std::map<BlockType, size_t> previous_cached_blocks =
       device_state.num_cached_blocks();
   const bool cache_prefix =
-      !host_prefix_cache_->is_loading(sequence) &&
+      !host_connector_->is_loading(sequence) &&
       restore_tokens == device_state.kv_cache_tokens_num();
-  if (!block_managers_[dp_rank]->allocate_sequence(
+  if (!device_blocks_->at(dp_rank).allocate_sequence(
           sequence, num_tokens, cache_prefix)) {
-    host_prefix_cache_->release_match(sequence);
+    host_connector_->release_match(sequence);
     return false;
   }
-  host_prefix_cache_->reserve_write(sequence, num_tokens);
-  host_prefix_cache_->prepare_load(
-      sequence, restore_tokens, previous_cached_blocks);
-  host_prefix_cache_->save(sequence);
+  host_connector_->prepare_transfers(
+      sequence, num_tokens, restore_tokens, previous_cached_blocks);
   return true;
 }
 
 bool BlockManagerPool::allocate_device(Sequence* sequence, size_t num_tokens) {
   AUTO_COUNTER(allocate_blocks_latency_seconds);
   DCHECK(sequence != nullptr);
-  int32_t dp_rank = get_dp_rank(sequence);
+  int32_t dp_rank = device_blocks_->assign_rank(sequence);
   // "Started empty" = the sequence holds no cache-bearing blocks of ANY type
   // (KV / SWA / C4 / C128), not just KV. DSV4 sequences never hold KV, so a
   // KV-only check would treat every DSV4 grow as a fresh allocation and, on
   // failure, wrongly deallocate + reset the already-held SWA/C4/C128 blocks.
   const bool started_empty = !sequence->has_any_blocks();
 
-  auto* composite = block_managers_[dp_rank].get();
+  auto& composite = device_blocks_->at(dp_rank);
   if (started_empty) {
-    composite->allocate_shared_for_sequence(sequence);
+    composite.allocate_shared_for_sequence(sequence);
   }
-  if (!composite->allocate_sequence(sequence, num_tokens)) {
+  if (!composite.allocate_sequence(sequence, num_tokens)) {
     if (started_empty) {
-      composite->deallocate_for_sequence(sequence);
+      composite.deallocate_for_sequence(sequence);
     }
     return false;
   }
@@ -438,33 +275,33 @@ bool BlockManagerPool::allocate_device(Sequence* sequence, size_t num_tokens) {
 
 bool BlockManagerPool::exceeds_total_capacity(Sequence* sequence,
                                               size_t num_tokens) const {
-  if (sequence == nullptr || block_managers_.empty()) {
+  if (sequence == nullptr || device_blocks_->size() == 0) {
     return false;
   }
   const int32_t assigned_rank = sequence->dp_rank();
   if (assigned_rank >= 0 &&
-      static_cast<size_t>(assigned_rank) >= block_managers_.size()) {
+      static_cast<size_t>(assigned_rank) >= device_blocks_->size()) {
     return false;
   }
-  for (size_t dp_rank = 0; dp_rank < block_managers_.size(); ++dp_rank) {
+  for (size_t dp_rank = 0; dp_rank < device_blocks_->size(); ++dp_rank) {
     if (assigned_rank >= 0 && dp_rank != static_cast<size_t>(assigned_rank)) {
       continue;
     }
-    const auto* composite = block_managers_[dp_rank].get();
+    const auto& composite = device_blocks_->at(dp_rank);
     if (options_.enable_shared_kv_cache()) {
       const size_t full_blocks =
           num_tokens / block_size() + (num_tokens % block_size() != 0);
       const bool fits = options_.shared_layout()
                             ? options_.shared_layout()->can_fit(full_blocks, 1)
                             : sequence_resource_units(num_tokens) <=
-                                  composite->admission_capacity();
+                                  composite.admission_capacity();
       if (fits) {
         return false;
       }
       continue;
     }
     bool fits_rank = true;
-    for (const auto& [id, entry] : composite->partition_entries()) {
+    for (const auto& [id, entry] : composite.partition_entries()) {
       if (!entry.participates_in_admission) {
         continue;
       }
@@ -484,7 +321,7 @@ bool BlockManagerPool::exceeds_total_capacity(Sequence* sequence,
 
 bool BlockManagerPool::exceeds_total_capacity(
     const std::vector<KVCacheReservation>& reservations) const {
-  if (reservations.empty() || block_managers_.empty()) {
+  if (reservations.empty() || device_blocks_->size() == 0) {
     return false;
   }
 
@@ -498,7 +335,7 @@ bool BlockManagerPool::exceeds_total_capacity(
     }
     const int32_t assigned_rank = sequence->dp_rank();
     if (assigned_rank >= 0 &&
-        static_cast<size_t>(assigned_rank) >= block_managers_.size()) {
+        static_cast<size_t>(assigned_rank) >= device_blocks_->size()) {
       return false;
     }
     // Prefix hits and preempted states can share physical blocks. Their
@@ -523,13 +360,13 @@ bool BlockManagerPool::exceeds_total_capacity(
   // Fresh best_of sequences have identical, independent reservations. Count
   // how many whole reservations fit each rank without binding their ranks or
   // consulting transient usage by unrelated requests.
-  std::vector<size_t> remaining_slots(block_managers_.size(),
+  std::vector<size_t> remaining_slots(device_blocks_->size(),
                                       std::numeric_limits<size_t>::max());
-  for (size_t dp_rank = 0; dp_rank < block_managers_.size(); ++dp_rank) {
-    const auto* composite = block_managers_[dp_rank].get();
+  for (size_t dp_rank = 0; dp_rank < device_blocks_->size(); ++dp_rank) {
+    const auto& composite = device_blocks_->at(dp_rank);
     if (options_.enable_shared_kv_cache()) {
       remaining_slots[dp_rank] =
-          composite->admission_capacity() / sequence_resource_units(num_tokens);
+          composite.admission_capacity() / sequence_resource_units(num_tokens);
       if (options_.shared_layout()) {
         const StaticKVLayout& layout = *options_.shared_layout();
         const size_t full_blocks =
@@ -552,7 +389,7 @@ bool BlockManagerPool::exceeds_total_capacity(
       }
       continue;
     }
-    for (const auto& [id, entry] : composite->partition_entries()) {
+    for (const auto& [id, entry] : composite.partition_entries()) {
       if (!entry.participates_in_admission) {
         continue;
       }
@@ -612,11 +449,11 @@ CacheCapacityStatus BlockManagerPool::check_cache_capacity(
   };
 
   std::vector<std::optional<CacheCapacitySnapshot>> snapshots(
-      block_managers_.size());
-  std::vector<RankDemand> rank_demands(block_managers_.size());
+      device_blocks_->size());
+  std::vector<RankDemand> rank_demands(device_blocks_->size());
   for (const auto& [sequence, num_tokens] : reservations) {
     if (sequence == nullptr || sequence->dp_rank() < 0 ||
-        static_cast<size_t>(sequence->dp_rank()) >= block_managers_.size()) {
+        static_cast<size_t>(sequence->dp_rank()) >= device_blocks_->size()) {
       // An unassigned or invalid rank has no usable live observation.
       return CacheCapacityStatus::CAN_ATTEMPT;
     }
@@ -713,12 +550,12 @@ CacheCapacityStatus BlockManagerPool::check_cache_capacity(
 
 bool BlockManagerPool::reserve_pd_receive(Sequence* sequence) {
   CHECK(sequence != nullptr);
-  const int32_t dp_rank = get_dp_rank(sequence);
-  auto* manager = block_managers_[dp_rank].get();
-  manager->allocate_shared_for_sequence(sequence);
+  const int32_t dp_rank = device_blocks_->assign_rank(sequence);
+  auto& manager = device_blocks_->at(dp_rank);
+  manager.allocate_shared_for_sequence(sequence);
   const size_t readable_tokens = sequence->kv_state().kv_cache_tokens_num();
-  if (!manager->allocate_sequence(sequence, sequence->num_tokens())) {
-    manager->deallocate_for_sequence(sequence);
+  if (!manager.allocate_sequence(sequence, sequence->num_tokens())) {
+    manager.deallocate_for_sequence(sequence);
     return false;
   }
   sequence->kv_state().start_pd_receive(sequence->num_tokens());
@@ -727,14 +564,14 @@ bool BlockManagerPool::reserve_pd_receive(Sequence* sequence) {
 }
 
 bool BlockManagerPool::try_allocate(Sequence* sequence) {
-  int32_t dp_rank = get_dp_rank(sequence);
+  int32_t dp_rank = device_blocks_->assign_rank(sequence);
 
   // Composite path: prefix-share + grow via the leaves, then advance the token
   // counter (try_allocate admits the full prompt up front).
-  auto* composite = block_managers_[dp_rank].get();
-  composite->allocate_shared_for_sequence(sequence);
-  if (!composite->allocate_sequence(sequence, sequence->num_tokens())) {
-    composite->deallocate_for_sequence(sequence);
+  auto& composite = device_blocks_->at(dp_rank);
+  composite.allocate_shared_for_sequence(sequence);
+  if (!composite.allocate_sequence(sequence, sequence->num_tokens())) {
+    composite.deallocate_for_sequence(sequence);
     return false;
   }
   // add_shared_blocks (called inside allocate_shared_for_sequence) may have
@@ -754,9 +591,10 @@ void BlockManagerPool::begin_prefix_batch() {
     return;
   }
   CHECK(prefix_batch_leases_.empty());
-  prefix_batch_leases_.reserve(block_managers_.size());
-  for (auto& manager : block_managers_) {
-    prefix_batch_leases_.emplace_back(manager->begin_prefix_batch());
+  prefix_batch_leases_.reserve(device_blocks_->size());
+  for (size_t rank = 0; rank < device_blocks_->size(); ++rank) {
+    prefix_batch_leases_.emplace_back(
+        device_blocks_->at(rank).begin_prefix_batch());
   }
 }
 
@@ -769,7 +607,7 @@ void BlockManagerPool::prepare_prefix_consumer(Sequence* sequence) {
     // The old cursor may include an unexecuted shared prefix or prepared input.
     deallocate_without_cache(sequence);
   }
-  const int32_t rank = get_dp_rank(sequence);
+  const int32_t rank = device_blocks_->assign_rank(sequence);
   sequence->kv_state().set_prefix_consumer(
       prefix_batch_leases_[rank]->prefix_producer());
 }
@@ -778,7 +616,7 @@ void BlockManagerPool::bind_prefix_batch(BatchGroup& batches) {
   if (prefix_batch_leases_.empty()) {
     return;
   }
-  CHECK_EQ(batches.size(), block_managers_.size());
+  CHECK_EQ(batches.size(), device_blocks_->size());
   for (size_t rank = 0; rank < batches.size(); ++rank) {
     batches[rank].retain_prefix_producer(std::move(prefix_batch_leases_[rank]));
   }
@@ -786,57 +624,57 @@ void BlockManagerPool::bind_prefix_batch(BatchGroup& batches) {
 }
 
 void BlockManagerPool::allocate_shared(Sequence* sequence) {
-  if (host_prefix_cache_) {
-    if (host_prefix_cache_->needs_match(sequence)) {
-      get_dp_rank(sequence);
-      host_prefix_cache_->match(sequence);
+  if (host_connector_) {
+    if (host_connector_->needs_match(sequence)) {
+      device_blocks_->assign_rank(sequence);
+      host_connector_->match(sequence);
     }
     return;
   }
   if (!options_.enable_prefix_cache()) {
     return;
   }
-  int32_t dp_rank = get_dp_rank(sequence);
-  auto* composite = block_managers_[dp_rank].get();
-  if (composite->leaf_combination() ==
+  int32_t dp_rank = device_blocks_->assign_rank(sequence);
+  auto& composite = device_blocks_->at(dp_rank);
+  if (composite.leaf_combination() ==
           CompositeBlockManager::LeafCombination::SWA_COMPRESSED &&
       sequence->kv_state().prefix_cache_matched()) {
     return;
   }
-  composite->allocate_shared_for_sequence(sequence);
+  composite.allocate_shared_for_sequence(sequence);
 }
 
 void BlockManagerPool::publish_prefix(Sequence* sequence) {
-  if (host_prefix_cache_ && host_prefix_cache_->is_loading(sequence)) {
+  if (host_connector_ && host_connector_->is_loading(sequence)) {
     return;
   }
   if (!options_.enable_prefix_cache()) {
     return;
   }
-  int32_t dp_rank = get_dp_rank(sequence);
-  block_managers_[dp_rank]->publish_prefix(sequence);
+  int32_t dp_rank = device_blocks_->assign_rank(sequence);
+  device_blocks_->at(dp_rank).publish_prefix(sequence);
 }
 
 void BlockManagerPool::publish_prefix(Sequence* sequence, size_t num_tokens) {
-  if (host_prefix_cache_ && host_prefix_cache_->is_loading(sequence)) {
+  if (host_connector_ && host_connector_->is_loading(sequence)) {
     return;
   }
   CHECK(sequence != nullptr);
   if (!options_.enable_prefix_cache()) {
     return;
   }
-  int32_t dp_rank = get_dp_rank(sequence);
+  int32_t dp_rank = device_blocks_->assign_rank(sequence);
   // Fan out the in-batch publish to the prefix leaf (KV); the composite no-ops
   // for shapes without a prefix-capable KV leaf (DSV4).
-  block_managers_[dp_rank]->publish_prefix(sequence, num_tokens);
+  device_blocks_->at(dp_rank).publish_prefix(sequence, num_tokens);
 }
 
 float BlockManagerPool::average_cache_utilization() const {
   float perc = 0.0;
-  for (int32_t i = 0; i < block_managers_.size(); ++i) {
-    perc += block_managers_[i]->kv_cache_utilization();
+  for (int32_t i = 0; i < device_blocks_->size(); ++i) {
+    perc += device_blocks_->at(i).kv_cache_utilization();
   }
-  return perc / block_managers_.size();
+  return perc / device_blocks_->size();
 }
 
 uint32_t BlockManagerPool::num_blocks() const { return options_.num_blocks(); }
@@ -846,18 +684,18 @@ BlockManagerPool::cache_growth_requirements(const Sequence& sequence,
                                             size_t num_tokens,
                                             int32_t dp_rank) const {
   CHECK_GE(dp_rank, 0);
-  CHECK_LT(static_cast<size_t>(dp_rank), block_managers_.size());
+  CHECK_LT(static_cast<size_t>(dp_rank), device_blocks_->size());
   CHECK(sequence.dp_rank() < 0 || sequence.dp_rank() == dp_rank)
       << "cache growth requirements must use the sequence's assigned rank";
-  return block_managers_[dp_rank]->cache_growth_requirements(
+  return device_blocks_->at(dp_rank).cache_growth_requirements(
       sequence, num_tokens, dp_rank);
 }
 
 std::optional<CacheCapacitySnapshot> BlockManagerPool::capacity_snapshot(
     int32_t dp_rank) const {
   CHECK_GE(dp_rank, 0);
-  CHECK_LT(static_cast<size_t>(dp_rank), block_managers_.size());
-  return block_managers_[dp_rank]->capacity_snapshot(dp_rank);
+  CHECK_LT(static_cast<size_t>(dp_rank), device_blocks_->size());
+  return device_blocks_->at(dp_rank).capacity_snapshot(dp_rank);
 }
 
 size_t BlockManagerPool::block_resource_units(BlockType type,
@@ -888,52 +726,52 @@ size_t BlockManagerPool::block_resource_units(BlockType type,
 
 size_t BlockManagerPool::admission_capacity(int32_t dp_rank) const {
   CHECK_GE(dp_rank, 0);
-  CHECK_LT(static_cast<size_t>(dp_rank), block_managers_.size());
+  CHECK_LT(static_cast<size_t>(dp_rank), device_blocks_->size());
   if (!options_.enable_vmm_kvcache() && !options_.enable_shared_kv_cache()) {
     // Preserve the original physical-cache scheduler's configured capacity.
     return num_blocks();
   }
-  return block_managers_[dp_rank]->admission_capacity();
+  return device_blocks_->at(dp_rank).admission_capacity();
 }
 
 int32_t BlockManagerPool::block_size() const { return options_.block_size(); }
 
 std::vector<size_t> BlockManagerPool::num_blocks_in_prefix_cache() const {
-  std::vector<size_t> num_blocks_in_prefix_cache(block_managers_.size());
+  std::vector<size_t> num_blocks_in_prefix_cache(device_blocks_->size());
   if (!options_.enable_prefix_cache()) {
     return num_blocks_in_prefix_cache;
   }
-  for (size_t dp_rank = 0; dp_rank < block_managers_.size(); ++dp_rank) {
+  for (size_t dp_rank = 0; dp_rank < device_blocks_->size(); ++dp_rank) {
     num_blocks_in_prefix_cache[dp_rank] =
-        block_managers_[dp_rank]->num_blocks_in_prefix_cache();
+        device_blocks_->at(dp_rank).num_blocks_in_prefix_cache();
   }
   return num_blocks_in_prefix_cache;
 }
 
 std::vector<size_t> BlockManagerPool::num_free_blocks() const {
-  std::vector<size_t> num_free_blocks(block_managers_.size());
-  for (size_t dp_rank = 0; dp_rank < block_managers_.size(); ++dp_rank) {
-    num_free_blocks[dp_rank] = block_managers_[dp_rank]->num_free_blocks();
+  std::vector<size_t> num_free_blocks(device_blocks_->size());
+  for (size_t dp_rank = 0; dp_rank < device_blocks_->size(); ++dp_rank) {
+    num_free_blocks[dp_rank] = device_blocks_->at(dp_rank).num_free_blocks();
   }
   return num_free_blocks;
 }
 
 std::vector<size_t> BlockManagerPool::num_used_blocks() const {
-  std::vector<size_t> num_used_blocks(block_managers_.size());
-  for (size_t dp_rank = 0; dp_rank < block_managers_.size(); ++dp_rank) {
-    num_used_blocks[dp_rank] = block_managers_[dp_rank]->num_used_blocks();
+  std::vector<size_t> num_used_blocks(device_blocks_->size());
+  for (size_t dp_rank = 0; dp_rank < device_blocks_->size(); ++dp_rank) {
+    num_used_blocks[dp_rank] = device_blocks_->at(dp_rank).num_used_blocks();
   }
   return num_used_blocks;
 }
 
 double BlockManagerPool::kv_cache_utilization() const {
-  if (block_managers_.empty()) {
+  if (device_blocks_->size() == 0) {
     return 0.0;
   }
-  double min_utilization = block_managers_.front()->kv_cache_utilization();
-  for (size_t i = 1; i < block_managers_.size(); ++i) {
+  double min_utilization = device_blocks_->at(0).kv_cache_utilization();
+  for (size_t i = 1; i < device_blocks_->size(); ++i) {
     min_utilization =
-        std::min(min_utilization, block_managers_[i]->kv_cache_utilization());
+        std::min(min_utilization, device_blocks_->at(i).kv_cache_utilization());
   }
   return min_utilization;
 }
@@ -961,9 +799,9 @@ bool BlockManagerPool::exceeds_decode_capacity(Sequence* sequence) const {
 
 void BlockManagerPool::deallocate_without_cache(Sequence* sequence) {
   DCHECK(sequence != nullptr);
-  if (host_prefix_cache_) {
-    get_dp_rank(sequence);
-    host_prefix_cache_->cancel_load(sequence);
+  if (host_connector_) {
+    device_blocks_->assign_rank(sequence);
+    host_connector_->cancel_load(sequence);
   }
   sequence->reset();
 }
@@ -975,8 +813,8 @@ void BlockManagerPool::reserve_virtual_memory_padding_blocks() {
   // The virtual memory KV leaf is a CompositeBlockManager leaf now; fan the
   // padding reservation out through the composite (no dynamic_cast).
   // Non-virtual memory leaves inherit the empty base default and are no-ops.
-  for (auto& manager : block_managers_) {
-    manager->reserve_virtual_memory_padding_blocks();
+  for (size_t rank = 0; rank < device_blocks_->size(); ++rank) {
+    device_blocks_->at(rank).reserve_virtual_memory_padding_blocks();
   }
   // Start preallocation after every DP manager has reserved its padding.
   CHECK(page_allocator_ != nullptr);
@@ -984,50 +822,33 @@ void BlockManagerPool::reserve_virtual_memory_padding_blocks() {
 }
 
 bool BlockManagerPool::needs_shared_reprobe(Sequence* sequence) const {
-  return host_prefix_cache_ ? host_prefix_cache_->needs_match(sequence)
-                            : KVCacheManager::needs_shared_reprobe(sequence);
+  return host_connector_ ? host_connector_->needs_match(sequence)
+                         : KVCacheManager::needs_shared_reprobe(sequence);
 }
 
 bool BlockManagerPool::supports_host_cache_restore() const {
-  return host_prefix_cache_ != nullptr;
+  return host_connector_ != nullptr;
 }
 
 HostCacheRestorePoint BlockManagerPool::select_host_cache_restore(
     Sequence* sequence,
     size_t max_copy_units) {
-  if (!host_prefix_cache_) {
+  if (!host_connector_) {
     return KVCacheManager::select_host_cache_restore(sequence, max_copy_units);
   }
-  get_dp_rank(sequence);
-  return host_prefix_cache_->select_load(sequence, max_copy_units);
+  device_blocks_->assign_rank(sequence);
+  return host_connector_->select_load(sequence, max_copy_units);
 }
 
 void BlockManagerPool::trim_host_cache(
     Sequence* sequence,
     const HostCacheRestorePoint& selected_restore) {
-  if (!host_prefix_cache_) {
+  if (!host_connector_) {
     KVCacheManager::trim_host_cache(sequence, selected_restore);
     return;
   }
-  get_dp_rank(sequence);
-  host_prefix_cache_->trim(sequence, selected_restore);
-}
-
-void BlockManagerPool::transfer_blocks(BatchGroup& batches) {
-  if (host_prefix_cache_) {
-    host_prefix_cache_->submit_loads(batches);
-    host_prefix_cache_->submit_writes();
-  }
-}
-
-void BlockManagerPool::transfer_blocks() {
-  if (host_prefix_cache_) {
-    host_prefix_cache_->submit_writes();
-  }
-}
-
-bool BlockManagerPool::has_pending_async_block_release() const {
-  return host_prefix_cache_ && host_prefix_cache_->has_pending();
+  device_blocks_->assign_rank(sequence);
+  host_connector_->trim(sequence, selected_restore);
 }
 
 bool BlockManagerPool::has_storage_prefetch() const {
@@ -1041,16 +862,14 @@ void BlockManagerPool::prefetch_from_storage(std::shared_ptr<Request> request,
     return;
   }
   for (const auto& sequence : request->sequences()) {
-    get_dp_rank(sequence.get());
+    device_blocks_->assign_rank(sequence.get());
   }
   remote_prefix_loader_->prefetch(std::move(request), std::move(done));
 }
 
 void BlockManagerPool::set_prefetch_completion_callback(
     PrefetchCompletionCallback callback) {
-  if (host_prefix_cache_) {
-    host_prefix_cache_->set_completion_callback(callback);
-  }
+  KVCacheManager::set_prefetch_completion_callback(callback);
   if (remote_prefix_loader_) {
     remote_prefix_loader_->set_completion_callback(std::move(callback));
   }
@@ -1060,9 +879,7 @@ void BlockManagerPool::drain_prefetch_completions() {
   if (remote_prefix_loader_) {
     remote_prefix_loader_->drain_completions();
   }
-  if (host_prefix_cache_) {
-    host_prefix_cache_->drain_completions();
-  }
+  KVCacheManager::drain_prefetch_completions();
 }
 
 void BlockManagerPool::shutdown_storage_prefetch() {

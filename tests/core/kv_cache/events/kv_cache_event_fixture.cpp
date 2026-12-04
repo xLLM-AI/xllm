@@ -36,7 +36,7 @@ class FixtureBlockManagerPool final : public xllm::BlockManagerPool {
       : BlockManagerPool(options, /*dp_size=*/2) {}
 
   xllm::BlockManager* device(int32_t rank) {
-    auto* composite = block_managers_[rank].get();
+    auto* composite = &device_blocks_->at(rank);
     return composite->leaf_entries().at(xllm::BlockType::KV).leaf;
   }
 

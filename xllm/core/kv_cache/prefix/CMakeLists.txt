@@ -50,14 +50,13 @@ cc_library(
 # prefix index used by the resource leaves to avoid a reverse dependency.
 cc_library(
   NAME
-    prefix_cache_reuse
+    remote_prefix_loader
   HDRS
-    host_prefix_cache.h
     remote_prefix_loader.h
   SRCS
-    host_prefix_cache.cpp
     remote_prefix_loader.cpp
   DEPS
+    :host_kv_connector
     :composite_block_manager
     :cache_restore
     :batch
