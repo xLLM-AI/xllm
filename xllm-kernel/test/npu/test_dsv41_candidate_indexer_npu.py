@@ -73,6 +73,51 @@ def test_indexer_source_and_consumer_share_device_counts() -> None:
     torch.testing.assert_close(second[second >= 0].sort().values, torch.arange(256, dtype=torch.int32))
 
 
+@pytest.mark.parametrize("batch_size", [1, 2, 8, 24])
+def test_indexer_excludes_nan_scales_past_committed_length(batch_size: int) -> None:
+    heads, head_dim, topk = 32, 128, 512
+    committed, page_size, pages = 513, 128, 5
+    block_size, block_capacity = 8, 128
+    valid_blocks = (committed + block_size - 1) // block_size
+    query = torch.ones((batch_size, heads, head_dim), dtype=torch.int8, device="npu")
+    keys = torch.ones((pages, page_size, 1, head_dim), dtype=torch.int8, device="npu")
+    # Strictly increasing valid scores make selection at the TopK boundary exact.
+    scales = torch.arange(1, pages * page_size + 1, dtype=torch.float16)
+    scales[committed:] = torch.nan
+    scales = scales.reshape(pages, page_size, 1).npu()
+    weights = torch.ones((batch_size, heads), dtype=torch.float16, device="npu")
+    offsets = torch.arange(batch_size + 1, dtype=torch.int32, device="npu")
+    lengths = torch.full((batch_size,), committed, dtype=torch.int32, device="npu")
+    table = torch.arange(pages, dtype=torch.int32, device="npu").repeat(batch_size, 1)
+    blocks = torch.arange(block_capacity, dtype=torch.int32, device="npu").repeat(batch_size, 1, 1)
+    counts = torch.full((batch_size, 1), valid_blocks, dtype=torch.int32, device="npu")
+    metadata = quant_sparse_lightning_indexer_metadata(
+        offsets, lengths, None, counts, heads, head_dim, topk, 1, committed, 1
+    )
+    indices, _, _ = quant_lightning_indexer_v3(
+        query,
+        keys,
+        weights,
+        weights,
+        scales,
+        offsets,
+        lengths,
+        None,
+        table,
+        metadata,
+        blocks,
+        counts,
+        topk=topk,
+        max_query_len=1,
+        compression_ratio=1,
+        candidate_mode=2,
+        candidate_count=block_capacity,
+        candidate_block_size=block_size,
+    )
+    expected = torch.arange(committed - topk, committed, dtype=torch.int32).repeat(batch_size, 1)
+    torch.testing.assert_close(indices.cpu().reshape(batch_size, topk).sort().values, expected)
+
+
 def test_indexer_graph_rereads_candidate_lengths() -> None:
     heads, topk = 32, 512
     query = torch.ones((1, heads, 128), dtype=torch.int8, device="npu")
