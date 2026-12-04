@@ -217,6 +217,7 @@ struct AttentionMetadata {
 #endif
 
 #if defined(USE_NPU)
+  int64_t sliding_window = 0;
   // One set per model forward, reused by every Qwen3.5 GDN prefill layer.
   mutable std::optional<MegaGdnPrefillIndicesCache> mega_gdn_prefill_indices;
 

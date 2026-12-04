@@ -34,14 +34,12 @@ AttentionImpl::AttentionImpl(int64_t num_heads,
                              int64_t head_size,
                              float scale,
                              int64_t num_kv_heads,
-                             int64_t sliding_window,
                              bool enable_fia_decode,
                              ProcessGroup* dcp_group)
     : num_heads_(num_heads),
       head_size_(head_size),
       scale_(scale),
       num_kv_heads_(num_kv_heads),
-      sliding_window_(sliding_window),
       enable_fia_decode_(enable_fia_decode),
       dcp_group_(dcp_group) {}
 
@@ -156,7 +154,7 @@ void AttentionImpl::prefill_forward(torch::Tensor& query,
         /*is_decode=*/false,
         /*softmax_lse_flag=*/false,
         /*is_causal=*/attn_metadata.is_causal,
-        sliding_window_);
+        attn_metadata.sliding_window);
     output.copy_(std::get<0>(fia_result).view_as(output));
   } else if (attn_metadata.is_chunked_prefill) {
     torch::Tensor k = k_cache.view({k_cache.size(0), k_cache.size(1), -1});
@@ -180,7 +178,7 @@ void AttentionImpl::prefill_forward(torch::Tensor& query,
         /*is_decode=*/false,
         /*softmax_lse_flag=*/false,
         /*is_causal=*/attn_metadata.is_causal,
-        sliding_window_);
+        attn_metadata.sliding_window);
     output.copy_(std::get<0>(fia_result).view_as(output));
   }
 }

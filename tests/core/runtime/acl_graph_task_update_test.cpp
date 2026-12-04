@@ -150,7 +150,6 @@ class HybridConv1dMockLM final : public CausalLM {
                                                   kAttentionHeadDim,
                                                   kAttentionScale,
                                                   kAttentionNumKvHeads,
-                                                  /*sliding_window=*/0,
                                                   enable_fia_decode,
                                                   dcp_group));
 
