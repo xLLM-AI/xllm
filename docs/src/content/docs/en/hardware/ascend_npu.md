@@ -79,17 +79,7 @@ python setup.py install --device npu
 
 You can also install directly with `python setup.py install`; the installer automatically detects the backend from the current PyTorch environment when `--device` is omitted.
 
-NPU builds use the operators installed with CANN 9.3 or later. xLLM no longer downloads, builds, or bundles the `xllm_ops` submodule. Use the latest development image listed above; its CANN installation supplies the standard operator headers, libraries, and kernels. The xllm-kernel package still ships its own native operators. Prepare any additional operator packages required by your model according to its deployment instructions.
-
-To install an existing wheel on the target machine without rebuilding, replace the path below with the actual wheel file:
-
-```bash
-python -m pip install /path/to/xllm_npu*.whl
-```
-
-The target environment still needs CANN, drivers, hardware, and Python/PyTorch versions compatible with the wheel, but does not need a separate installation of the bundled `custom_xllm_math` vendor. The `xllm` launcher automatically configures its shared-library and custom OPP search paths while preserving the base CANN OPP configuration.
-
-`python setup.py build` only builds the artifacts; the unified command requires the installed wheel and its packaged server binary. Check the installed command before continuing:
+Check if xllm is installed successfully:
 
 ```bash
 command -v xllm
