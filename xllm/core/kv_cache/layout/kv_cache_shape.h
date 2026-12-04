@@ -30,8 +30,9 @@ limitations under the License.
 namespace xllm {
 
 namespace proto {
+class StoreKeyLayout;
 class KVCacheShape;
-}
+}  // namespace proto
 
 // SFA C8 packed-row constants. One physical row per token holds
 // [int8 nope | bf16 rope | fp32 per-tile scale]; kernel fixes tile=128 and

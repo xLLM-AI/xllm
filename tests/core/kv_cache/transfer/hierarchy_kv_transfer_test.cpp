@@ -31,7 +31,7 @@ limitations under the License.
 #include "core/framework/request/sequence.h"
 #include "core/kv_cache/layout/kv_cache_capacity.h"
 #include "core/kv_cache/layout/kv_cache_shape.h"
-#include "core/kv_cache/manager/block_manager_pool.h"
+#include "core/kv_cache/manager/kv_cache_manager.h"
 #include "core/kv_cache/transfer/kv_transfer_coordinator_base.h"
 #include "framework/model/model_args.h"
 #include "platform/device.h"
@@ -108,7 +108,7 @@ TEST(HierarchyKVTransferTest, RoundTripPublishesStrategyLayerReadyGranularity) {
 
   BlockTransferInfo offload_info(kSourceBlockId, /*dst_block_id=*/0);
   offload_info.block_type = BlockType::KV;
-  offload_info.transfer_type = TransferType::D2H2G;
+  offload_info.transfer_type = TransferType::D2H;
   EXPECT_EQ(transfer.transfer_kv_blocks(kBatchId, {offload_info}), 1U);
 
   BlockTransferInfo load_info(/*src_block_id=*/0, kDestinationBlockId);
@@ -173,6 +173,13 @@ class DirectHierarchyTransfer final : public KVTransferCoordinatorBase {
     return results;
   }
 
+  void lookup_prefix(uint32_t,
+                     std::shared_ptr<const StoragePrefetchRequest> candidates,
+                     PrefetchResult::StopPredicate,
+                     LookupDone done) override {
+    done(std::move(candidates));
+  }
+
   void prefetch_from_storage(
       uint32_t /*dp_rank*/,
       std::shared_ptr<const StoragePrefetchRequest> /*request*/,
@@ -220,18 +227,18 @@ void check_host_restore_after_source_reuse(bool fabric) {
   HierarchyKVTransfer transfer(
       transfer_options, device.unwrap(), stream.get(), &caches, shape, create);
   auto adapter = std::make_shared<DirectHierarchyTransfer>(transfer);
-  BlockManagerPool::Options options;
+  KVCacheManager::Options options;
   options.num_blocks(kBlockCount)
       .host_num_blocks(2 * kBlockCount)
       .block_size(kBlockSize)
       .enable_prefix_cache(true)
       .enable_host_offload(true);
-  BlockManagerPool pool(options,
-                        /*dp_size=*/1,
-                        /*page_allocator=*/nullptr,
-                        std::nullopt,
-                        std::nullopt,
-                        adapter);
+  KVCacheManager pool(options,
+                      /*dp_size=*/1,
+                      /*page_allocator=*/nullptr,
+                      std::nullopt,
+                      std::nullopt,
+                      adapter);
   RequestSamplingParam sampling;
   StoppingChecker stopping;
   stopping.set_max_generated_tokens(16);
@@ -449,7 +456,7 @@ TEST(HierarchyKVTransferTest, FabricRestoresHybridTargetAndDraftCheckpoints) {
     for (const auto type : {BlockType::KV, BlockType::LINEAR}) {
       auto& write = backup.emplace_back(2, 5);
       write.block_type = type;
-      write.transfer_type = TransferType::D2H2G;
+      write.transfer_type = TransferType::D2H;
       auto& read = restore.emplace_back(5, 0);
       read.block_type = type;
       read.transfer_type = TransferType::H2D;
@@ -556,7 +563,7 @@ TEST(HierarchyKVTransferTest, FabricTransfersMoreThanOneBlockTable) {
   for (int32_t id = 0; id < kBlocks; ++id) {
     auto& backup = write.emplace_back(id, id + 1);
     backup.block_type = BlockType::KV;
-    backup.transfer_type = TransferType::D2H2G;
+    backup.transfer_type = TransferType::D2H;
     auto& restore = read.emplace_back(id + 1, kBlocks - 1 - id);
     restore.block_type = BlockType::KV;
     restore.transfer_type = TransferType::H2D;
@@ -671,7 +678,7 @@ TEST_P(HierarchyIndexerTransferTest,
 
   BlockTransferInfo offload_info(kSourceBlockId, /*dst_block_id=*/0);
   offload_info.block_type = BlockType::KV;
-  offload_info.transfer_type = TransferType::D2H2G;
+  offload_info.transfer_type = TransferType::D2H;
   ASSERT_EQ(transfer.transfer_kv_blocks(kBatchId, {offload_info}), 1U);
 
   index_cache.index({source_pages}).fill_(-1);
@@ -745,7 +752,7 @@ TEST(HierarchyKVTransferTest, RejectsMixedOffloadBatchBeforeSubmission) {
 
   BlockTransferInfo d2h_info(/*src_block_id=*/0, /*dst_block_id=*/0);
   d2h_info.block_type = BlockType::KV;
-  d2h_info.transfer_type = TransferType::D2H2G;
+  d2h_info.transfer_type = TransferType::D2H;
   BlockTransferInfo h2d_info(/*src_block_id=*/0, /*dst_block_id=*/1);
   h2d_info.block_type = BlockType::KV;
   h2d_info.transfer_type = TransferType::H2D;

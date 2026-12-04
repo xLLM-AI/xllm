@@ -145,6 +145,10 @@ bool ShmChannel::allocate_kv_cache(const KVCacheShape& kv_cache_shape) {
   return rpc_->allocate_kv_cache(kv_cache_shape);
 }
 
+void ShmChannel::get_store_key_layout(proto::StoreKeyLayout* layout) {
+  rpc_->get_store_key_layout(layout);
+}
+
 bool ShmChannel::get_cache_info(uint64_t& cluster_id,
                                 std::string& addr,
                                 uint16_t& port) {

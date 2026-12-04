@@ -24,7 +24,7 @@ limitations under the License.
 #include "core/framework/block/block_manager_test_utils.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/request/sequence.h"
-#include "core/kv_cache/manager/block_manager_pool.h"
+#include "core/kv_cache/manager/kv_cache_manager.h"
 #include "core/kv_cache/manager/kv_cache_manager_factory.h"
 #include "core/kv_cache/storage/kv_cache.h"
 #include "core/kv_cache/storage/kv_cache_create_options.h"
@@ -110,7 +110,7 @@ TEST_F(GlmCachePartitionTest, HybridPartitionsMatchStorageAndStateGrowth) {
                             ? KPoolCacheLayout::COMPRESSED_WITH_TAIL
                             : KPoolCacheLayout::PACKED)
           .kpool_tail_len(compressed_kpool ? 6 : 0);
-      BlockManagerPool::Options options;
+      KVCacheManager::Options options;
       options.num_blocks(16)
           .block_size(8)
           .model_id("glm_target")
@@ -128,7 +128,7 @@ TEST_F(GlmCachePartitionTest, HybridPartitionsMatchStorageAndStateGrowth) {
                         /*enable_chunked_prefill=*/true,
                         /*enable_fair_budget=*/false),
           /*transfer_coordinator=*/nullptr);
-      auto& pool = static_cast<BlockManagerPool&>(*result.manager);
+      auto& pool = static_cast<KVCacheManager&>(*result.manager);
       EXPECT_EQ(pool.block_size(), 8);
       EXPECT_EQ(test::recurrent_capacity(pool).value().token_stride, 16u);
       EXPECT_EQ(result.shape.index_cache_shape(),

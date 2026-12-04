@@ -72,6 +72,8 @@ class Worker {
   // allocate kv cache. blocking call
   bool allocate_kv_cache(const KVCacheShape& kv_cache_shape);
 
+  void get_store_key_layout(proto::StoreKeyLayout* layout);
+
   void get_cache_info(uint64_t& cluster_id, std::string& addr, uint16_t& port);
 
   bool link_cluster(const std::vector<uint64_t>& cluster_ids,

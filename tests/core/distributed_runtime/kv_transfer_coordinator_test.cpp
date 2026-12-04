@@ -306,7 +306,7 @@ TEST_F(KVTransferCoordinatorTest, TransferReturnsFullDPGroupInOrder) {
     return first_result.getSemiFuture();
   };
   auto coordinator = make_coordinator(clients, /*dp_size=*/2);
-  const auto infos = make_transfer_info(TransferType::D2H2G);
+  const auto infos = make_transfer_info(TransferType::D2H);
   auto futures = coordinator.transfer_kv_blocks(/*dp_rank=*/1, infos);
   ASSERT_EQ(futures.size(), 4u);
 
@@ -335,7 +335,7 @@ TEST_F(KVTransferCoordinatorTest, TransferKeepsFailuresAndDispatchesAll) {
   };
   auto coordinator = make_coordinator(clients);
   auto futures = coordinator.transfer_kv_blocks(
-      /*dp_rank=*/0, make_transfer_info(TransferType::D2H2G));
+      /*dp_rank=*/0, make_transfer_info(TransferType::D2H));
   ASSERT_EQ(futures.size(), 3u);
   EXPECT_EQ(std::move(futures[0]).get(), 1u);
   EXPECT_THROW(std::move(futures[1]).get(), std::runtime_error);

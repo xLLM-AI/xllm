@@ -51,25 +51,27 @@ Status KVConnector::submit(Plan plan, OnDone on_done) {
             "KV plan has a different owner or was already submitted"};
   }
   struct Pending {
-    Completed completion;
+    Plan plan;
+    OnDone on_done;
     std::shared_ptr<KVTransferTracker::Completion> active;
+    std::atomic_flag reported = ATOMIC_FLAG_INIT;
   };
-  auto pending = std::make_shared<Pending>(
-      Pending{{plan, std::move(on_done), {}}, transfers_.track()});
+  auto pending = std::make_shared<Pending>();
+  pending->plan = plan;
+  pending->on_done = std::move(on_done);
+  pending->active = transfers_.track();
   plan->dispatch([this, pending](Result result) {
-    CompletionCallback wake;
-    std::shared_ptr<KVTransferTracker::Completion> active;
-    {
-      std::lock_guard lock(mutex_);
-      CHECK(pending->completion.plan) << "Duplicate KV transfer completion";
-      pending->completion.result = result;
-      completed_.emplace_back(std::move(pending->completion));
-      active = std::move(pending->active);
-      wake = wake_;
-    }
-    if (wake) {
-      wake();
-    }
+    CHECK(!pending->reported.test_and_set())
+        << "Duplicate KV transfer completion";
+    auto active = std::move(pending->active);
+    enqueue_completion([plan = std::move(pending->plan),
+                        on_done = std::move(pending->on_done),
+                        result]() mutable {
+      plan->finish(result);
+      if (on_done) {
+        on_done(result);
+      }
+    });
   });
   return {};
 }
@@ -87,17 +89,26 @@ void KVConnector::set_completion_callback(CompletionCallback callback) {
   }
 }
 
+void KVConnector::enqueue_completion(folly::Function<void()> completion) {
+  CompletionCallback wake;
+  {
+    std::lock_guard lock(mutex_);
+    completed_.emplace_back(std::move(completion));
+    wake = wake_;
+  }
+  if (wake) {
+    wake();
+  }
+}
+
 void KVConnector::drain_completions() {
-  std::deque<Completed> completed;
+  std::deque<folly::Function<void()>> completed;
   {
     std::lock_guard lock(mutex_);
     completed.swap(completed_);
   }
-  for (auto& transfer : completed) {
-    transfer.plan->finish(transfer.result);
-    if (transfer.deliver) {
-      transfer.deliver(transfer.result);
-    }
+  for (auto& deliver : completed) {
+    deliver();
   }
 }
 

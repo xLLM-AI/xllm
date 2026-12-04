@@ -133,6 +133,10 @@ bool Worker::allocate_kv_cache(const KVCacheShape& kv_cache_shape) {
   return impl_->allocate_kv_cache(kv_cache_shape);
 }
 
+void Worker::get_store_key_layout(proto::StoreKeyLayout* layout) {
+  impl_->get_hierarchy_kv_transfer()->get_store_key_layout(layout);
+}
+
 void Worker::get_cache_info(uint64_t& cluster_id,
                             std::string& addr,
                             uint16_t& port) {

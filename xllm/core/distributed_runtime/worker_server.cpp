@@ -156,7 +156,7 @@ void WorkerServer::create_server(const runtime::Options& options,
   addr_info.set_address(worker_server_addr);
   addr_info.set_global_rank(worker_global_rank);
 #if defined(USE_NPU)
-  if (options.enable_fabric_host_kv() && !options.enable_kvcache_store()) {
+  if (options.enable_fabric_host_kv()) {
     std::string boot_id;
     std::ifstream boot("/proc/sys/kernel/random/boot_id");
     CHECK(std::getline(boot, boot_id) && !boot_id.empty());

@@ -54,6 +54,62 @@ class HostKVConnector final : public KVConnector {
       std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator);
   ~HostKVConnector() override;
 
+  using SnapshotCallback = std::function<
+      void(int32_t, std::vector<Block>, const std::vector<BlockType>&)>;
+  void set_snapshot_callback(SnapshotCallback callback) {
+    snapshot_callback_ = std::move(callback);
+  }
+  void finish_transfers() {
+    submit_pending();
+    wait_for_transfers();
+  }
+
+  // Query metadata without allocating destinations. Logical positions remain
+  // on the scheduler and are bound to slots only for the selected prefix.
+  struct StoreProbe {
+    StoragePrefetchRequest keys;
+    std::vector<size_t> positions;
+    size_t base_tokens = 0;
+    size_t unit_tokens = 0;
+    bool recurrent = false;
+  };
+  StoreProbe store_prefix_keys(Sequence& sequence, size_t base_tokens) const;
+  struct StoreReadOption final : AllocationOption {
+    StoreReadOption(Sequence& sequence,
+                    const StoreProbe& probe,
+                    const StoragePrefetchRequest& present)
+        : sequence(sequence), probe(probe), present(present) {}
+    Sequence& sequence;
+    const StoreProbe& probe;
+    const StoragePrefetchRequest& present;
+  };
+  class StoreReservation final : public Reservation {
+   public:
+    StoreReservation(HostKVConnector& owner,
+                     Sequence& sequence,
+                     size_t base_tokens,
+                     size_t unit_tokens);
+    ~StoreReservation() override;
+    void finish(const PrefetchSummary& summary,
+                bool workers_quiescent,
+                bool cancelled);
+    std::shared_ptr<const StoragePrefetchRequest> transfers() const {
+      return transfers_;
+    }
+
+   private:
+    friend class HostKVConnector;
+    HostKVConnector& owner_;
+    Sequence& sequence_;
+    size_t base_tokens_;
+    size_t unit_tokens_;
+    std::shared_ptr<StoragePrefetchRequest> transfers_ =
+        std::make_shared<StoragePrefetchRequest>();
+    std::vector<Block> checkpoint_;
+    std::shared_ptr<KVCacheBlockLease> lease_;
+    bool finished_ = false;
+  };
+
   bool needs_match(Sequence* sequence) const;
   PrefixMatch lookup_prefix(Sequence& sequence, size_t hbm_tokens) override;
   Allocation allocate_cache(AllocationOption& option) override;
@@ -122,7 +178,8 @@ class HostKVConnector final : public KVConnector {
   }
 
   friend class CacheTierTestPeer;
-  friend class RemotePrefixLoader;
+  Allocation reserve_store_read(StoreReadOption& option);
+  SnapshotCallback snapshot_callback_;
   void complete_write(int32_t dp_rank,
                       WriteReservation& reservation,
                       const Result& result);
@@ -145,6 +202,8 @@ class HostKVConnector final : public KVConnector {
   std::unordered_map<Sequence*, SequenceLoad> loading_sequences_;
   std::vector<PendingWriteQueue> pending_writes_;
   const bool layerwise_host_offload_;
+  std::map<int32_t, std::vector<std::shared_ptr<KVCacheBlockLease>>>
+      quarantined_reads_;
 };
 
 }  // namespace xllm

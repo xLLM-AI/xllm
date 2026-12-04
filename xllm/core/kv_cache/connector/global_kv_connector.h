@@ -1,0 +1,61 @@
+/* Copyright 2026 The xLLM Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#pragma once
+
+#include <atomic>
+#include <functional>
+#include <memory>
+#include <vector>
+
+#include "core/kv_cache/connector/host_kv_connector.h"
+
+namespace xllm {
+
+class Request;
+
+class GlobalKVConnector final : public KVConnector {
+ public:
+  using DoneCallback = std::function<void(std::shared_ptr<Request>)>;
+  GlobalKVConnector(HostKVConnector& host,
+                    std::shared_ptr<KVTransferCoordinatorBase> workers);
+  ~GlobalKVConnector() override;
+
+  struct SnapshotOption final : TransferOption {
+    SnapshotOption(int32_t rank,
+                   std::vector<Block> pages,
+                   std::vector<BlockType> types)
+        : dp_rank(rank), blocks(std::move(pages)), types(std::move(types)) {}
+    ~SnapshotOption() override { Block::release(std::move(blocks)); }
+    int32_t dp_rank;
+    std::vector<Block> blocks;
+    std::vector<BlockType> types;
+  };
+
+  void prefetch(std::shared_ptr<Request> request, DoneCallback done);
+  BuildResult build_transfer_plan(TransferOption&& option) override;
+  void shutdown();
+
+ private:
+  class ReadOption;
+  class ReadPlan;
+  class WritePlan;
+  HostKVConnector& host_;
+  std::shared_ptr<KVTransferCoordinatorBase> workers_;
+  KVTransferTracker lookups_;
+  std::atomic<bool> stopping_{false};
+};
+
+}  // namespace xllm

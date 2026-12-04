@@ -57,6 +57,13 @@ class PrefixCopyRecorder final : public KVTransferCoordinatorBase {
     return completed(infos.size());
   }
 
+  void lookup_prefix(uint32_t,
+                     std::shared_ptr<const StoragePrefetchRequest> candidates,
+                     PrefetchResult::StopPredicate,
+                     LookupDone done) override {
+    done(std::move(candidates));
+  }
+
   void prefetch_from_storage(
       uint32_t /*dp_rank*/,
       std::shared_ptr<const StoragePrefetchRequest> /*request*/,

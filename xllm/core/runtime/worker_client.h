@@ -57,6 +57,8 @@ class WorkerClient {
 
   virtual folly::SemiFuture<bool> stop_profile_async();
 
+  virtual void get_store_key_layout(proto::StoreKeyLayout* layout);
+
   virtual void get_cache_info(uint64_t& cluster_id,
                               std::string& addr,
                               uint16_t& port);

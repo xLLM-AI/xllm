@@ -34,7 +34,7 @@ limitations under the License.
 #include "core/kv_cache/block/block_manager_impl.h"
 #include "core/kv_cache/block/linear_state_block_manager.h"
 #include "core/kv_cache/layout/cache_partition_builder.h"
-#include "core/kv_cache/manager/block_manager_pool.h"
+#include "core/kv_cache/manager/kv_cache_manager.h"
 #include "core/kv_cache/manager/kv_cache_manager_factory.h"
 #include "framework/model/model_params_view.h"
 #include "framework/request/incremental_decoder.h"
@@ -86,17 +86,16 @@ int32_t insert_linear_state_checkpoint(BlockManager* cache,
   return blocks.front().id();
 }
 
-class TestBlockManagerPool : public BlockManagerPool {
+class TestKVCacheManager : public KVCacheManager {
  public:
-  using BlockManagerPool::BlockManagerPool;
+  using KVCacheManager::KVCacheManager;
 
   BlockManager* leaf(int32_t dp_rank, BlockType type) const {
     return device_blocks_->at(dp_rank).leaf_of(type);
   }
 };
 
-bool allocate_kv_prefix_for_test(TestBlockManagerPool& pool,
-                                 Sequence& sequence) {
+bool allocate_kv_prefix_for_test(TestKVCacheManager& pool, Sequence& sequence) {
   const int32_t dp_rank = pool.select_dp_rank();
   BlockManager* leaf = pool.leaf(dp_rank, /*type=*/BlockType::KV);
   auto allocation = leaf->reserve_for_sequence(
@@ -110,7 +109,7 @@ bool allocate_kv_prefix_for_test(TestBlockManagerPool& pool,
   return true;
 }
 
-bool allocate_next_linear_chunk(BlockManagerPool& pool, Sequence& sequence) {
+bool allocate_next_linear_chunk(KVCacheManager& pool, Sequence& sequence) {
   pool.allocate_shared(&sequence);
   const size_t chunk_stride =
       test::recurrent_capacity(pool).value().token_stride;
@@ -119,9 +118,9 @@ bool allocate_next_linear_chunk(BlockManagerPool& pool, Sequence& sequence) {
   return pool.allocate(&sequence, target);
 }
 
-class BlockManagerPoolTest : public ::testing::Test {
+class KVCacheManagerTest : public ::testing::Test {
  protected:
-  BlockManagerPoolTest() { sampling_param_.is_embeddings = false; }
+  KVCacheManagerTest() { sampling_param_.is_embeddings = false; }
 
   Sequence make_sequence(size_t index,
                          const std::vector<int32_t>& prompt_tokens) {
@@ -131,7 +130,7 @@ class BlockManagerPoolTest : public ::testing::Test {
     params.skip_special_tokens = true;
     params.streaming = false;
     params.enable_schedule_overlap = false;
-    params.request_id = "block_manager_pool_test";
+    params.request_id = "kv_cache_manager_test";
     params.sampling_param = &sampling_param_;
     params.stopping_checker = &stopping_checker_;
 
@@ -153,9 +152,9 @@ class BlockManagerPoolTest : public ::testing::Test {
   StoppingChecker stopping_checker_;
 };
 
-BlockManagerPool::Options make_linear_state_pool_options(
+KVCacheManager::Options make_linear_state_pool_options(
     int32_t linear_state_num_slots) {
-  BlockManagerPool::Options options;
+  KVCacheManager::Options options;
   options.num_blocks(8).host_num_blocks(0).block_size(4).enable_prefix_cache(
       true);
   // The EMBEDDING pool is sized directly by num_embedding_blocks and is only
@@ -205,7 +204,7 @@ KVCacheCapacity make_shared_cache_capacity() {
 
 }  // namespace
 
-TEST_F(BlockManagerPoolTest, GroupedFactoryBindsHistoryAndWindowGeometry) {
+TEST_F(KVCacheManagerTest, GroupedFactoryBindsHistoryAndWindowGeometry) {
   ModelArgs args;
   args.model_type("deepseek_v4")
       .n_layers(4)
@@ -214,7 +213,7 @@ TEST_F(BlockManagerPoolTest, GroupedFactoryBindsHistoryAndWindowGeometry) {
       .compress_ratios({1, 4, 128, 4});
   KVCacheCapacity capacity;
   capacity.n_blocks(256).block_size(8).swa_count(32).c4_count(64).c128_count(2);
-  BlockManagerPool::Options options;
+  KVCacheManager::Options options;
   // Logical stride includes KV split; the SWA ring uses physical rows.
   options.num_blocks(256).block_size(16).model_id("grouped");
   auto result = KVCacheManagerFactory::create(
@@ -228,7 +227,7 @@ TEST_F(BlockManagerPoolTest, GroupedFactoryBindsHistoryAndWindowGeometry) {
                     /*enable_chunked_prefill=*/false,
                     /*enable_fair_budget=*/false),
       /*transfer_coordinator=*/nullptr);
-  auto& pool = static_cast<BlockManagerPool&>(*result.manager);
+  auto& pool = static_cast<KVCacheManager&>(*result.manager);
   EXPECT_EQ(result.shape.key_cache_shape(), (std::vector<int64_t>{32, 64, 2}));
 
   Sequence sequence = make_sequence(/*index=*/0, std::vector<int32_t>(64, 7));
@@ -239,8 +238,7 @@ TEST_F(BlockManagerPoolTest, GroupedFactoryBindsHistoryAndWindowGeometry) {
   pool.deallocate_without_cache(&sequence);
 }
 
-TEST_F(BlockManagerPoolTest,
-       GroupedFactoryKeepsV41SourceOwnershipAndPrefixGate) {
+TEST_F(KVCacheManagerTest, GroupedFactoryKeepsV41SourceOwnershipAndPrefixGate) {
   ModelArgs args;
   args.model_type("deepseek_v41")
       .n_layers(4)
@@ -249,7 +247,7 @@ TEST_F(BlockManagerPoolTest,
       .kv_source_layer_ids({1, 2});
   KVCacheCapacity capacity;
   capacity.n_blocks(32).block_size(8).swa_count(32).c1_count(32).c2_count(16);
-  BlockManagerPool::Options options;
+  KVCacheManager::Options options;
   options.num_blocks(32).block_size(8).enable_prefix_cache(true);
   auto result = KVCacheManagerFactory::create(
       capacity,
@@ -262,7 +260,7 @@ TEST_F(BlockManagerPoolTest,
                     /*enable_chunked_prefill=*/false,
                     /*enable_fair_budget=*/false),
       /*transfer_coordinator=*/nullptr);
-  auto& pool = static_cast<BlockManagerPool&>(*result.manager);
+  auto& pool = static_cast<KVCacheManager&>(*result.manager);
   const auto partitions =
       build_grouped_cache_partitions(options.model_id(),
                                      capacity,
@@ -291,7 +289,7 @@ TEST_F(BlockManagerPoolTest,
   EXPECT_EQ(pool.num_blocks_in_prefix_cache(), (std::vector<size_t>{0}));
 }
 
-TEST_F(BlockManagerPoolTest, GroupedFactoryPreservesWindowOnlyDraft) {
+TEST_F(KVCacheManagerTest, GroupedFactoryPreservesWindowOnlyDraft) {
   ModelArgs args;
   args.model_type("deepseek_v4_mtp")
       .n_layers(1)
@@ -299,7 +297,7 @@ TEST_F(BlockManagerPoolTest, GroupedFactoryPreservesWindowOnlyDraft) {
       .compress_ratios({1});
   KVCacheCapacity capacity;
   capacity.n_blocks(1).block_size(8).swa_count(16);
-  BlockManagerPool::Options options;
+  KVCacheManager::Options options;
   options.num_blocks(1).block_size(8).enable_prefix_cache(false);
   auto result = KVCacheManagerFactory::create(
       capacity,
@@ -312,7 +310,7 @@ TEST_F(BlockManagerPoolTest, GroupedFactoryPreservesWindowOnlyDraft) {
                     /*enable_chunked_prefill=*/false,
                     /*enable_fair_budget=*/false),
       /*transfer_coordinator=*/nullptr);
-  auto& pool = static_cast<BlockManagerPool&>(*result.manager);
+  auto& pool = static_cast<KVCacheManager&>(*result.manager);
   Sequence sequence = make_sequence(/*index=*/0, std::vector<int32_t>(16, 7));
   ASSERT_TRUE(pool.allocate(&sequence, /*num_tokens=*/16));
   EXPECT_EQ(sequence.kv_state().num_blocks(BlockType::SWA), 2u);
@@ -321,9 +319,9 @@ TEST_F(BlockManagerPoolTest, GroupedFactoryPreservesWindowOnlyDraft) {
   pool.deallocate(&sequence);
 }
 
-TEST_F(BlockManagerPoolTest,
+TEST_F(KVCacheManagerTest,
        SharedFactoryRequiresChunkingAndAlignedStateCheckpoints) {
-  BlockManagerPool::Options options;
+  KVCacheManager::Options options;
   // A chunk may align to the capacity block without filling a KV-split block.
   options.block_size(16)
       .enable_linear_state(true)
@@ -344,7 +342,7 @@ TEST_F(BlockManagerPoolTest,
   };
   auto result = create_manager(/*enable_chunked_prefill=*/true);
   ASSERT_NE(result.manager, nullptr);
-  auto& pool = static_cast<BlockManagerPool&>(*result.manager);
+  auto& pool = static_cast<KVCacheManager&>(*result.manager);
   EXPECT_EQ(test::recurrent_capacity(pool).value().token_stride, 8u);
   EXPECT_DEATH(create_manager(/*enable_chunked_prefill=*/false),
                "requires block-aligned chunked");
@@ -354,15 +352,15 @@ TEST_F(BlockManagerPoolTest,
   options.linear_state_chunk_stride(-1);
   auto automatic = create_manager(/*enable_chunked_prefill=*/true);
   ASSERT_NE(automatic.manager, nullptr);
-  auto& automatic_pool = static_cast<BlockManagerPool&>(*automatic.manager);
+  auto& automatic_pool = static_cast<KVCacheManager&>(*automatic.manager);
   EXPECT_EQ(test::recurrent_capacity(automatic_pool).value().token_stride,
             512u);
 }
 
-TEST_F(BlockManagerPoolTest,
+TEST_F(KVCacheManagerTest,
        SharedFactoryAllowsUnusedPrefillSettingsWithoutStatePrefixes) {
   for (const bool is_decode : {false, true}) {
-    BlockManagerPool::Options options;
+    KVCacheManager::Options options;
     options.block_size(8)
         .enable_linear_state(true)
         .enable_prefix_cache(is_decode)
@@ -382,7 +380,7 @@ TEST_F(BlockManagerPoolTest,
   }
 }
 
-TEST_F(BlockManagerPoolTest, FactoryAllowsNonChunkedPrefillWithoutLinearState) {
+TEST_F(KVCacheManagerTest, FactoryAllowsNonChunkedPrefillWithoutLinearState) {
   KVCacheCapacity capacity;
   capacity.n_blocks(64).block_size(4);
   ModelArgs model_args;
@@ -391,7 +389,7 @@ TEST_F(BlockManagerPoolTest, FactoryAllowsNonChunkedPrefillWithoutLinearState) {
       .n_heads(1)
       .n_kv_heads(1)
       .head_dim(8);
-  BlockManagerPool::Options options;
+  KVCacheManager::Options options;
   options.num_blocks(64).block_size(4).enable_prefix_cache(true);
   auto result = KVCacheManagerFactory::create(
       capacity,
@@ -407,7 +405,7 @@ TEST_F(BlockManagerPoolTest, FactoryAllowsNonChunkedPrefillWithoutLinearState) {
   ASSERT_NE(result.manager, nullptr);
 }
 
-TEST_F(BlockManagerPoolTest,
+TEST_F(KVCacheManagerTest,
        QwenFactoryKeepsLiveStateIndependentOfHistoryGrowth) {
   KVCacheCapacity capacity;
   capacity.n_blocks(16)
@@ -423,7 +421,7 @@ TEST_F(BlockManagerPoolTest,
                     "full_attention",
                     "linear_attention",
                     "linear_attention"});
-  BlockManagerPool::Options options;
+  KVCacheManager::Options options;
   options.num_blocks(16)
       .block_size(4)
       .model_id("target")
@@ -441,7 +439,7 @@ TEST_F(BlockManagerPoolTest,
                     /*enable_chunked_prefill=*/true,
                     /*enable_fair_budget=*/false),
       /*transfer_coordinator=*/nullptr);
-  auto& pool = static_cast<BlockManagerPool&>(*result.manager);
+  auto& pool = static_cast<KVCacheManager&>(*result.manager);
   EXPECT_EQ(test::recurrent_capacity(pool).value().token_stride, 8u);
   EXPECT_EQ(result.shape.conv_cache_shape().front(), 8);
   EXPECT_EQ(result.shape.ssm_cache_shape().front(), 24);
@@ -467,7 +465,7 @@ TEST_F(BlockManagerPoolTest,
   EXPECT_EQ(pool.num_free_blocks(), free_history);
 }
 
-TEST_F(BlockManagerPoolTest, QwenDraftFullLayerOverridesTargetInterval) {
+TEST_F(KVCacheManagerTest, QwenDraftFullLayerOverridesTargetInterval) {
   KVCacheCapacity capacity;
   capacity.n_blocks(16).block_size(4).n_layers(1);
   ModelArgs args = make_shared_cache_model_args();
@@ -475,7 +473,7 @@ TEST_F(BlockManagerPoolTest, QwenDraftFullLayerOverridesTargetInterval) {
       .n_layers(1)
       .full_attention_interval(4)
       .layer_types({"full_attention"});
-  BlockManagerPool::Options options;
+  KVCacheManager::Options options;
   options.num_blocks(16).block_size(4).model_id("target::mtp_draft");
   auto result = KVCacheManagerFactory::create(
       capacity,
@@ -488,7 +486,7 @@ TEST_F(BlockManagerPoolTest, QwenDraftFullLayerOverridesTargetInterval) {
                     /*enable_chunked_prefill=*/false,
                     /*enable_fair_budget=*/false),
       /*transfer_coordinator=*/nullptr);
-  auto& pool = static_cast<BlockManagerPool&>(*result.manager);
+  auto& pool = static_cast<KVCacheManager&>(*result.manager);
   const auto snapshot = pool.capacity_snapshot(/*dp_rank=*/0);
   ASSERT_TRUE(snapshot.has_value());
   ASSERT_EQ(snapshot->partitions.size(), 1u);
@@ -502,12 +500,12 @@ TEST_F(BlockManagerPoolTest, QwenDraftFullLayerOverridesTargetInterval) {
   pool.deallocate_without_cache(&sequence);
 }
 
-TEST_F(BlockManagerPoolTest, PagedPartitionKeepsSplitStrideAndPoolAccounting) {
+TEST_F(KVCacheManagerTest, PagedPartitionKeepsSplitStrideAndPoolAccounting) {
   KVCacheCapacity capacity;
   capacity.n_blocks(16).block_size(4).n_layers(2);
   ModelArgs args;
   args.n_layers(2).n_heads(2).n_kv_heads(2).head_dim(16);
-  BlockManagerPool::Options options;
+  KVCacheManager::Options options;
   options.num_blocks(16).block_size(8).model_id("target");
   auto result = KVCacheManagerFactory::create(
       capacity,
@@ -521,7 +519,7 @@ TEST_F(BlockManagerPoolTest, PagedPartitionKeepsSplitStrideAndPoolAccounting) {
                     /*enable_fair_budget=*/false),
       /*transfer_coordinator=*/nullptr,
       /*dp_size=*/2);
-  auto& pool = static_cast<BlockManagerPool&>(*result.manager);
+  auto& pool = static_cast<KVCacheManager&>(*result.manager);
   EXPECT_EQ(pool.model_id(), "target");
   EXPECT_EQ(pool.block_size(), 8);
   const KVCacheShape expected_shape(capacity, args, /*world_size=*/1);
@@ -539,9 +537,8 @@ TEST_F(BlockManagerPoolTest, PagedPartitionKeepsSplitStrideAndPoolAccounting) {
   EXPECT_EQ(pool.num_free_blocks(), free_before);
 }
 
-TEST_F(BlockManagerPoolTest,
-       PagedPartitionDrivesLeafGrowthAndPrefixCapability) {
-  BlockManagerPool::Options options;
+TEST_F(KVCacheManagerTest, PagedPartitionDrivesLeafGrowthAndPrefixCapability) {
+  KVCacheManager::Options options;
   options.num_blocks(16).block_size(4).enable_prefix_cache(true);
   PagedCachePartition partition(
       CachePartitionId{"draft", 0},
@@ -549,7 +546,7 @@ TEST_F(BlockManagerPoolTest,
       /*enable_prefix_cache=*/false,
       {{CacheComponentRole::KEY, CacheScalarType::BFLOAT16, {0}},
        {CacheComponentRole::VALUE, CacheScalarType::BFLOAT16, {0}}});
-  BlockManagerPool pool(
+  KVCacheManager pool(
       options, /*dp_size=*/1, /*page_allocator=*/nullptr, std::move(partition));
   EXPECT_EQ(pool.block_size(), 8);
   EXPECT_EQ(pool.model_id(), "draft");
@@ -566,7 +563,7 @@ TEST_F(BlockManagerPoolTest,
 }
 
 #if defined(USE_NPU)
-TEST_F(BlockManagerPoolTest, MlaKeepsComponentsInOneHistoryPartition) {
+TEST_F(KVCacheManagerTest, MlaKeepsComponentsInOneHistoryPartition) {
   for (const bool packed_mla : {false, true}) {
     SCOPED_TRACE(packed_mla);
     KVCacheCapacity capacity;
@@ -585,7 +582,7 @@ TEST_F(BlockManagerPoolTest, MlaKeepsComponentsInOneHistoryPartition) {
         .index_head_dim(128)
         .index_topk(8)
         .index_topk_pattern("FSFS");
-    BlockManagerPool::Options options;
+    KVCacheManager::Options options;
     options.num_blocks(16).block_size(128).model_id("target");
     auto result = KVCacheManagerFactory::create(
         capacity,
@@ -598,7 +595,7 @@ TEST_F(BlockManagerPoolTest, MlaKeepsComponentsInOneHistoryPartition) {
                       /*enable_chunked_prefill=*/false,
                       /*enable_fair_budget=*/false),
         /*transfer_coordinator=*/nullptr);
-    auto& pool = static_cast<BlockManagerPool&>(*result.manager);
+    auto& pool = static_cast<KVCacheManager&>(*result.manager);
     const auto snapshot = pool.capacity_snapshot(/*dp_rank=*/0);
     ASSERT_TRUE(snapshot.has_value());
     ASSERT_EQ(snapshot->partitions.size(), 1u);
@@ -614,7 +611,7 @@ TEST_F(BlockManagerPoolTest, MlaKeepsComponentsInOneHistoryPartition) {
   }
 }
 
-TEST_F(BlockManagerPoolTest, GlmMtpTailOnlyUsesCheckpointStateWithoutSsmRows) {
+TEST_F(KVCacheManagerTest, GlmMtpTailOnlyUsesCheckpointStateWithoutSsmRows) {
   ModelArgs args;
   args.model_type("glm5_next_mtp")
       .n_layers(1)
@@ -641,7 +638,7 @@ TEST_F(BlockManagerPoolTest, GlmMtpTailOnlyUsesCheckpointStateWithoutSsmRows) {
       .linear_ssm_checkpoint_stride(5)
       .kpool_layout(KPoolCacheLayout::COMPRESSED_WITH_TAIL)
       .kpool_tail_len(9);
-  BlockManagerPool::Options options;
+  KVCacheManager::Options options;
   options.num_blocks(16)
       .block_size(8)
       .model_id("target::mtp_draft")
@@ -658,7 +655,7 @@ TEST_F(BlockManagerPoolTest, GlmMtpTailOnlyUsesCheckpointStateWithoutSsmRows) {
                     /*enable_chunked_prefill=*/true,
                     /*enable_fair_budget=*/false),
       /*transfer_coordinator=*/nullptr);
-  auto& pool = static_cast<BlockManagerPool&>(*result.manager);
+  auto& pool = static_cast<KVCacheManager&>(*result.manager);
   const auto recurrent = test::recurrent_capacity(pool);
   ASSERT_TRUE(recurrent.has_value());
   EXPECT_EQ(recurrent->partition_id.model_id, "target::mtp_draft");
@@ -693,7 +690,7 @@ TEST(KVCacheManagerFactoryTest,
       .n_heads(1)
       .n_kv_heads(1)
       .head_dim(8);
-  BlockManagerPool::Options options;
+  KVCacheManager::Options options;
   options.enable_vmm_kvcache(true).enable_host_offload(true);
   HostCacheValidationOptions host_options;
   host_options.host_blocks_factor = 2.0;
@@ -724,7 +721,7 @@ TEST(KVCacheManagerFactoryTest,
       .n_heads(1)
       .n_kv_heads(1)
       .head_dim(8);
-  BlockManagerPool::Options options;
+  KVCacheManager::Options options;
   options.enable_vmm_kvcache(true).enable_host_offload(true);
   HostCacheValidationOptions host_options;
   host_options.host_blocks_factor = 2.0;
@@ -747,9 +744,8 @@ TEST(KVCacheManagerFactoryTest,
                "prefix caching is disabled");
 }
 
-TEST_F(BlockManagerPoolTest,
-       SharedFactorySeparatesLogicalIdsAndPhysicalBudget) {
-  BlockManagerPool::Options options;
+TEST_F(KVCacheManagerTest, SharedFactorySeparatesLogicalIdsAndPhysicalBudget) {
+  KVCacheManager::Options options;
   options.block_size(8)
       .enable_linear_state(true)
       .linear_state_chunk_stride(4)
@@ -779,8 +775,8 @@ TEST_F(BlockManagerPoolTest,
   EXPECT_EQ(result.manager->num_free_blocks(), std::vector<size_t>{640});
 }
 
-TEST_F(BlockManagerPoolTest, SharedFactoryAccountsForTypedSlabFragmentation) {
-  BlockManagerPool::Options options;
+TEST_F(KVCacheManagerTest, SharedFactoryAccountsForTypedSlabFragmentation) {
+  KVCacheManager::Options options;
   options.block_size(8)
       .enable_linear_state(true)
       .linear_state_chunk_stride(4)
@@ -819,7 +815,7 @@ TEST_F(BlockManagerPoolTest, SharedFactoryAccountsForTypedSlabFragmentation) {
 }
 
 TEST(KVCacheManagerFactoryTest, RejectsSharedStorageCostMismatch) {
-  BlockManagerPool::Options options;
+  KVCacheManager::Options options;
   options.block_size(8)
       .enable_linear_state(true)
       .linear_state_chunk_stride(4)
@@ -877,7 +873,7 @@ TEST(BlockManagerTest, Basic) {
   EXPECT_EQ(moved.ref_count(), 1);
 }
 
-TEST_F(BlockManagerPoolTest, ManagerContractAssignsDpAndReleasesEmbedding) {
+TEST_F(KVCacheManagerTest, ManagerContractAssignsDpAndReleasesEmbedding) {
   KVCacheManagerOptions options;
   options.num_blocks(8)
       .block_size(4)
@@ -885,7 +881,7 @@ TEST_F(BlockManagerPoolTest, ManagerContractAssignsDpAndReleasesEmbedding) {
       .num_speculative_tokens(1)
       .num_embedding_blocks(3)
       .model_id("contract-test");
-  BlockManagerPool pool(options, /*dp_size=*/2);
+  KVCacheManager pool(options, /*dp_size=*/2);
   KVCacheManager& manager = pool;
   Sequence first = make_sequence(0, {1, 2, 3, 4});
   Sequence second = make_sequence(1, {5, 6, 7, 8});
@@ -910,10 +906,10 @@ TEST_F(BlockManagerPoolTest, ManagerContractAssignsDpAndReleasesEmbedding) {
   manager.deallocate_without_cache(&first);
 }
 
-TEST_F(BlockManagerPoolTest, ManagerContractKeepsAverageAndAdmissionUsage) {
+TEST_F(KVCacheManagerTest, ManagerContractKeepsAverageAndAdmissionUsage) {
   KVCacheManagerOptions options;
   options.num_blocks(8).block_size(4).enable_prefix_cache(false);
-  BlockManagerPool pool(options, /*dp_size=*/2);
+  KVCacheManager pool(options, /*dp_size=*/2);
   KVCacheManager& manager = pool;
   Sequence sequence = make_sequence(0, {1, 2, 3, 4});
   sequence.set_dp_rank(0);
@@ -924,13 +920,13 @@ TEST_F(BlockManagerPoolTest, ManagerContractKeepsAverageAndAdmissionUsage) {
   EXPECT_FLOAT_EQ(manager.average_cache_utilization(), 0.0f);
 }
 
-TEST_F(BlockManagerPoolTest, ManagerContractKeepsPermanentDecodeBound) {
+TEST_F(KVCacheManagerTest, ManagerContractKeepsPermanentDecodeBound) {
   KVCacheManagerOptions options;
   options.num_blocks(3)
       .block_size(4)
       .enable_prefix_cache(false)
       .instance_is_decode(true);
-  BlockManagerPool pool(options);
+  KVCacheManager pool(options);
   KVCacheManager& manager = pool;
   Sequence fits = make_sequence(0, std::vector<int32_t>(8, 1));
   Sequence too_long = make_sequence(1, std::vector<int32_t>(9, 1));
@@ -941,11 +937,11 @@ TEST_F(BlockManagerPoolTest, ManagerContractKeepsPermanentDecodeBound) {
   EXPECT_TRUE(manager.exceeds_decode_capacity(&too_long));
 }
 
-TEST_F(BlockManagerPoolTest, AllocateAssignsSingleBlockWhenEnabled) {
+TEST_F(KVCacheManagerTest, AllocateAssignsSingleBlockWhenEnabled) {
   ScopedValue<int32_t> max_seqs_guard(
       &SchedulerConfig::get_instance().max_seqs_per_batch(), 0);
 
-  BlockManagerPool::Options options;
+  KVCacheManager::Options options;
   options.num_blocks(8).host_num_blocks(0).block_size(1).enable_prefix_cache(
       false);
   options.num_embedding_blocks(FLAGS_max_seqs_per_batch + 2)
@@ -953,17 +949,17 @@ TEST_F(BlockManagerPoolTest, AllocateAssignsSingleBlockWhenEnabled) {
       .enable_linear_state(true)
       .linear_state_chunk_stride(4)
       .linear_state_num_slots(64);
-  BlockManagerPool pool(options, /*dp_size=*/1);
+  KVCacheManager pool(options, /*dp_size=*/1);
 
   Sequence seq = make_sequence(0, /*prompt_tokens=*/{1, 2, 3});
   EXPECT_TRUE(pool.allocate(&seq));
   EXPECT_GT(seq.get_embedding_block_id(), 0);
 }
 
-TEST_F(BlockManagerPoolTest, EqualAvailableCapacityRotatesAcrossDpRanks) {
-  BlockManagerPool::Options options;
+TEST_F(KVCacheManagerTest, EqualAvailableCapacityRotatesAcrossDpRanks) {
+  KVCacheManager::Options options;
   options.num_blocks(1).block_size(1).enable_prefix_cache(false);
-  BlockManagerPool pool(options, /*dp_size=*/3);
+  KVCacheManager pool(options, /*dp_size=*/3);
 
   EXPECT_EQ(pool.select_dp_rank(), 0);
   EXPECT_EQ(pool.select_dp_rank(), 1);
@@ -971,8 +967,8 @@ TEST_F(BlockManagerPoolTest, EqualAvailableCapacityRotatesAcrossDpRanks) {
   EXPECT_EQ(pool.select_dp_rank(), 0);
 }
 
-TEST_F(BlockManagerPoolTest, DpLinearStateAndPrefixCachesAreIsolated) {
-  BlockManagerPool::Options options;
+TEST_F(KVCacheManagerTest, DpLinearStateAndPrefixCachesAreIsolated) {
+  KVCacheManager::Options options;
   options.num_blocks(8)
       .host_num_blocks(0)
       .block_size(4)
@@ -980,7 +976,7 @@ TEST_F(BlockManagerPoolTest, DpLinearStateAndPrefixCachesAreIsolated) {
       .enable_linear_state(true)
       .linear_state_chunk_stride(4)
       .linear_state_num_slots(4);
-  TestBlockManagerPool pool(options, /*dp_size=*/2);
+  TestKVCacheManager pool(options, /*dp_size=*/2);
 
   Sequence first = make_sequence(0, /*prompt_tokens=*/{1, 2, 3, 4});
   Sequence second = make_sequence(1, /*prompt_tokens=*/{5, 6, 7, 8});
@@ -1016,11 +1012,10 @@ TEST_F(BlockManagerPoolTest, DpLinearStateAndPrefixCachesAreIsolated) {
   pool.deallocate_without_cache(&second);
 }
 
-TEST_F(BlockManagerPoolTest,
-       DpSelectionCountsEvictablePrefixBlocksAsAvailable) {
-  BlockManagerPool::Options options;
+TEST_F(KVCacheManagerTest, DpSelectionCountsEvictablePrefixBlocksAsAvailable) {
+  KVCacheManager::Options options;
   options.num_blocks(4).block_size(1).enable_prefix_cache(true);
-  BlockManagerPool pool(options, /*dp_size=*/2);
+  KVCacheManager pool(options, /*dp_size=*/2);
 
   Sequence active = make_sequence(0, /*prompt_tokens=*/{1});
   active.set_dp_rank(0);
@@ -1043,11 +1038,11 @@ TEST_F(BlockManagerPoolTest,
   pool.deallocate(&active);
 }
 
-TEST_F(BlockManagerPoolTest, DeallocateReleasesSingleBlockId) {
+TEST_F(KVCacheManagerTest, DeallocateReleasesSingleBlockId) {
   ScopedValue<int32_t> max_seqs_guard(
       &SchedulerConfig::get_instance().max_seqs_per_batch(), 0);
 
-  BlockManagerPool::Options options;
+  KVCacheManager::Options options;
   options.num_blocks(8).host_num_blocks(0).block_size(1).enable_prefix_cache(
       false);
   options.num_embedding_blocks(FLAGS_max_seqs_per_batch + 2)
@@ -1055,7 +1050,7 @@ TEST_F(BlockManagerPoolTest, DeallocateReleasesSingleBlockId) {
       .enable_linear_state(true)
       .linear_state_chunk_stride(4)
       .linear_state_num_slots(64);
-  BlockManagerPool pool(options, /*dp_size=*/1);
+  KVCacheManager pool(options, /*dp_size=*/1);
 
   Sequence seq1 = make_sequence(0, /*prompt_tokens=*/{1, 2, 3});
   ASSERT_TRUE(pool.allocate(&seq1));
@@ -1068,11 +1063,11 @@ TEST_F(BlockManagerPoolTest, DeallocateReleasesSingleBlockId) {
   EXPECT_EQ(seq2.get_embedding_block_id(), id1);
 }
 
-TEST_F(BlockManagerPoolTest, EmbeddingBlockCapacityUsesNumEmbeddingBlocks) {
+TEST_F(KVCacheManagerTest, EmbeddingBlockCapacityUsesNumEmbeddingBlocks) {
   ScopedValue<int32_t> max_seqs_guard(
       &SchedulerConfig::get_instance().max_seqs_per_batch(), 0);
 
-  BlockManagerPool::Options options;
+  KVCacheManager::Options options;
   // The EMBEDDING pool is sized directly by num_embedding_blocks (id 0 is
   // reserved for padding, so 5 exposes 4 usable ids for the 4 sequences).
   options.num_blocks(16)
@@ -1085,7 +1080,7 @@ TEST_F(BlockManagerPoolTest, EmbeddingBlockCapacityUsesNumEmbeddingBlocks) {
       .enable_linear_state(true)
       .linear_state_chunk_stride(4)
       .linear_state_num_slots(64);
-  BlockManagerPool pool(options, /*dp_size=*/1);
+  KVCacheManager pool(options, /*dp_size=*/1);
 
   constexpr size_t kSequenceCount = 4;
   std::vector<std::unique_ptr<Sequence>> sequences;
@@ -1099,8 +1094,8 @@ TEST_F(BlockManagerPoolTest, EmbeddingBlockCapacityUsesNumEmbeddingBlocks) {
   }
 }
 
-TEST_F(BlockManagerPoolTest, TryAllocateKvFailureRollsBackSingleBlock) {
-  BlockManagerPool::Options options;
+TEST_F(KVCacheManagerTest, TryAllocateKvFailureRollsBackSingleBlock) {
+  KVCacheManager::Options options;
   options.num_blocks(3).host_num_blocks(0).block_size(1).enable_prefix_cache(
       false);
   // id 0 is reserved for padding, so capacity 3 exposes 2 usable single-block
@@ -1113,7 +1108,7 @@ TEST_F(BlockManagerPoolTest, TryAllocateKvFailureRollsBackSingleBlock) {
       .enable_linear_state(true)
       .linear_state_chunk_stride(4)
       .linear_state_num_slots(64);
-  BlockManagerPool pool(options, /*dp_size=*/1);
+  KVCacheManager pool(options, /*dp_size=*/1);
 
   std::vector<int32_t> huge_prompt(4, 1);
   Sequence fail_seq = make_sequence(0, huge_prompt);
@@ -1130,8 +1125,8 @@ TEST_F(BlockManagerPoolTest, TryAllocateKvFailureRollsBackSingleBlock) {
   EXPECT_TRUE(seq2.get_embedding_block_id() >= 0);
 }
 
-TEST_F(BlockManagerPoolTest, SingleBlockCapacityCanBeLowerThanMaxSeqs) {
-  BlockManagerPool::Options options;
+TEST_F(KVCacheManagerTest, SingleBlockCapacityCanBeLowerThanMaxSeqs) {
+  KVCacheManager::Options options;
   // The EMBEDDING pool is sized directly by num_embedding_blocks, independent
   // of max_seqs_per_batch. id 0 is reserved for padding, so 4 exposes 3 usable
   // ids -- a deliberately smaller pool than the scheduler's max_seqs view.
@@ -1145,7 +1140,7 @@ TEST_F(BlockManagerPoolTest, SingleBlockCapacityCanBeLowerThanMaxSeqs) {
       .enable_linear_state(true)
       .linear_state_chunk_stride(4)
       .linear_state_num_slots(64);
-  BlockManagerPool pool(options, /*dp_size=*/1);
+  KVCacheManager pool(options, /*dp_size=*/1);
 
   Sequence seq0 = make_sequence(0, /*prompt_tokens=*/{1});
   Sequence seq1 = make_sequence(1, /*prompt_tokens=*/{2});
@@ -1163,8 +1158,8 @@ TEST_F(BlockManagerPoolTest, SingleBlockCapacityCanBeLowerThanMaxSeqs) {
   EXPECT_FALSE(seq3.get_embedding_block_id() >= 0);
 }
 
-TEST_F(BlockManagerPoolTest, DpRankSelectionSkipsExhaustedSingleBlockPool) {
-  BlockManagerPool::Options options;
+TEST_F(KVCacheManagerTest, DpRankSelectionSkipsExhaustedSingleBlockPool) {
+  KVCacheManager::Options options;
   // id 0 is reserved for padding, so capacity 2 exposes 1 usable block per
   // rank. Zero out max_seqs_per_batch so num_embedding_blocks alone drives the
   // EMBEDDING pool size.
@@ -1178,7 +1173,7 @@ TEST_F(BlockManagerPoolTest, DpRankSelectionSkipsExhaustedSingleBlockPool) {
       .enable_linear_state(true)
       .linear_state_chunk_stride(4)
       .linear_state_num_slots(64);
-  BlockManagerPool pool(options, /*dp_size=*/2);
+  KVCacheManager pool(options, /*dp_size=*/2);
 
   Sequence seq0 = make_sequence(0, /*prompt_tokens=*/{1});
   ASSERT_TRUE(pool.try_allocate(&seq0));
@@ -1189,9 +1184,8 @@ TEST_F(BlockManagerPoolTest, DpRankSelectionSkipsExhaustedSingleBlockPool) {
   EXPECT_EQ(seq1.dp_rank(), 1);
 }
 
-TEST_F(BlockManagerPoolTest,
-       SingleBlockExhaustionBehavesLikeKvBlockExhaustion) {
-  BlockManagerPool::Options options;
+TEST_F(KVCacheManagerTest, SingleBlockExhaustionBehavesLikeKvBlockExhaustion) {
+  KVCacheManager::Options options;
   // id 0 is reserved for padding, so capacity 2 exposes 1 usable block per
   // rank. Zero out max_seqs_per_batch so num_embedding_blocks alone drives the
   // EMBEDDING pool size.
@@ -1205,7 +1199,7 @@ TEST_F(BlockManagerPoolTest,
       .enable_linear_state(true)
       .linear_state_chunk_stride(4)
       .linear_state_num_slots(64);
-  BlockManagerPool pool(options, /*dp_size=*/2);
+  KVCacheManager pool(options, /*dp_size=*/2);
 
   Sequence seq0 = make_sequence(0, /*prompt_tokens=*/{1});
   Sequence seq1 = make_sequence(1, /*prompt_tokens=*/{2});
@@ -1224,23 +1218,22 @@ TEST_F(BlockManagerPoolTest,
   EXPECT_EQ(retry.dp_rank(), retry_dp_rank);
 }
 
-TEST_F(BlockManagerPoolTest,
-       AllocateAssignsSingleBlockWhenLinearStateDisabled) {
+TEST_F(KVCacheManagerTest, AllocateAssignsSingleBlockWhenLinearStateDisabled) {
   ScopedValue<int32_t> max_seqs_guard(
       &SchedulerConfig::get_instance().max_seqs_per_batch(), 2);
 
-  BlockManagerPool::Options options;
+  KVCacheManager::Options options;
   options.num_blocks(8).host_num_blocks(0).block_size(1).enable_prefix_cache(
       false);
   options.num_speculative_tokens(1).num_embedding_blocks(4);
-  BlockManagerPool pool(options, /*dp_size=*/1);
+  KVCacheManager pool(options, /*dp_size=*/1);
 
   Sequence seq = make_sequence(0, /*prompt_tokens=*/{1, 2});
   EXPECT_TRUE(pool.allocate(&seq));
   EXPECT_TRUE(seq.get_embedding_block_id() >= 0);
 }
 
-TEST_F(BlockManagerPoolTest, CapacityReportsKvPoolWhenLinearStateEnabled) {
+TEST_F(KVCacheManagerTest, CapacityReportsKvPoolWhenLinearStateEnabled) {
   ScopedValue<int32_t> max_seqs_guard(&FLAGS_max_seqs_per_batch, 4);
 
   // KV blocks are coarse (block_size=8) while the LINEAR leaf's slot pool has
@@ -1251,7 +1244,7 @@ TEST_F(BlockManagerPoolTest, CapacityReportsKvPoolWhenLinearStateEnabled) {
   // is set well above num_blocks so the two pools are unambiguous.
   constexpr size_t kKvBlocks = 32;
   constexpr int32_t kLinearStateSlots = 256;
-  BlockManagerPool::Options options;
+  KVCacheManager::Options options;
   options.num_blocks(kKvBlocks)
       .host_num_blocks(0)
       .block_size(8)
@@ -1260,7 +1253,7 @@ TEST_F(BlockManagerPoolTest, CapacityReportsKvPoolWhenLinearStateEnabled) {
       .enable_linear_state(true)
       .linear_state_chunk_stride(8)
       .linear_state_num_slots(kLinearStateSlots);
-  BlockManagerPool pool(options, /*dp_size=*/1);
+  KVCacheManager pool(options, /*dp_size=*/1);
 
   // Each leaf reserves slot 0 as padding, so a fresh KV pool reports
   // kKvBlocks - 1 free. The key invariant: capacity tracks the KV pool, never
@@ -1271,13 +1264,13 @@ TEST_F(BlockManagerPoolTest, CapacityReportsKvPoolWhenLinearStateEnabled) {
   EXPECT_LT(free[0], static_cast<size_t>(kLinearStateSlots));
 }
 
-TEST_F(BlockManagerPoolTest, AllocateAfterPrefixCacheHitAllocatesSuffixBlocks) {
+TEST_F(KVCacheManagerTest, AllocateAfterPrefixCacheHitAllocatesSuffixBlocks) {
   ScopedValue<int32_t> max_seqs_guard(&FLAGS_max_seqs_per_batch, 2);
 
-  BlockManagerPool::Options options;
+  KVCacheManager::Options options;
   options.num_blocks(16).host_num_blocks(0).block_size(4).enable_prefix_cache(
       true);
-  BlockManagerPool pool(options, /*dp_size=*/1);
+  KVCacheManager pool(options, /*dp_size=*/1);
 
   Sequence cached_seq =
       make_sequence(0, /*prompt_tokens=*/{1, 2, 3, 4, 5, 6, 7, 8});
@@ -1294,15 +1287,15 @@ TEST_F(BlockManagerPoolTest, AllocateAfterPrefixCacheHitAllocatesSuffixBlocks) {
             hit_seq.num_tokens());
 }
 
-TEST_F(BlockManagerPoolTest, PdPrefillPublishesReusableComputedPrefix) {
+TEST_F(KVCacheManagerTest, PdPrefillPublishesReusableComputedPrefix) {
   auto journal = std::make_shared<KVCacheEventJournal>();
-  BlockManagerPool::Options options;
+  KVCacheManager::Options options;
   options.num_blocks(16)
       .block_size(4)
       .enable_prefix_cache(true)
       .enable_disagg_pd(true)
       .event_journal(journal);
-  BlockManagerPool pool(options, /*dp_size=*/1);
+  KVCacheManager pool(options, /*dp_size=*/1);
 
   Sequence source =
       make_sequence(0, /*prompt_tokens=*/{1, 2, 3, 4, 5, 6, 7, 8});
@@ -1324,30 +1317,29 @@ TEST_F(BlockManagerPoolTest, PdPrefillPublishesReusableComputedPrefix) {
   pool.deallocate(&hit);
 }
 
-TEST_F(BlockManagerPoolTest, PdDecodeCannotPublishUnconfirmedRemoteKv) {
-  BlockManagerPool::Options options;
+TEST_F(KVCacheManagerTest, PdDecodeCannotPublishUnconfirmedRemoteKv) {
+  KVCacheManager::Options options;
   options.num_blocks(16)
       .block_size(4)
       .enable_prefix_cache(true)
       .enable_disagg_pd(true)
       .instance_is_decode(true)
       .event_journal(std::make_shared<KVCacheEventJournal>());
-  EXPECT_DEATH(BlockManagerPool(options, /*dp_size=*/1),
+  EXPECT_DEATH(KVCacheManager(options, /*dp_size=*/1),
                "KV events in disaggregated PD require a PREFILL instance");
 }
 
-TEST_F(BlockManagerPoolTest,
-       LinearStateBlockManagerMatchesOnlyCheckpointHashes) {
+TEST_F(KVCacheManagerTest, LinearStateBlockManagerMatchesOnlyCheckpointHashes) {
   ScopedValue<int32_t> max_seqs_guard(&FLAGS_max_seqs_per_batch, 4);
 
-  BlockManagerPool::Options options;
+  KVCacheManager::Options options;
   options.num_blocks(8).host_num_blocks(0).block_size(4).enable_prefix_cache(
       true);
   options.num_embedding_blocks(FLAGS_max_seqs_per_batch + 2)
       .enable_linear_state(true)
       .linear_state_chunk_stride(4)
       .linear_state_num_slots(64);
-  TestBlockManagerPool pool(options, /*dp_size=*/1);
+  TestKVCacheManager pool(options, /*dp_size=*/1);
 
   Sequence cached_seq =
       make_sequence(0, /*prompt_tokens=*/{1, 2, 3, 4, 5, 6, 7, 8});
@@ -1390,17 +1382,17 @@ TEST_F(BlockManagerPoolTest,
 // The matched tail boundary (h2 here) is checkpointed, but reusing it would pop
 // back to the previous, uncheckpointed boundary (h1) and lose restorable state,
 // so prefix reuse must be 0 instead.
-TEST_F(BlockManagerPoolTest, ExactPromptCannotReuseUncheckpointedTailBoundary) {
+TEST_F(KVCacheManagerTest, ExactPromptCannotReuseUncheckpointedTailBoundary) {
   ScopedValue<int32_t> max_seqs_guard(&FLAGS_max_seqs_per_batch, 4);
 
-  BlockManagerPool::Options options;
+  KVCacheManager::Options options;
   options.num_blocks(32).host_num_blocks(0).block_size(4).enable_prefix_cache(
       true);
   options.num_embedding_blocks(FLAGS_max_seqs_per_batch + 2)
       .enable_linear_state(true)
       .linear_state_chunk_stride(4)
       .linear_state_num_slots(64);
-  TestBlockManagerPool pool(options, /*dp_size=*/1);
+  TestKVCacheManager pool(options, /*dp_size=*/1);
 
   Sequence cached_seq =
       make_sequence(0, /*prompt_tokens=*/{1, 2, 3, 4, 5, 6, 7, 8});
@@ -1425,17 +1417,17 @@ TEST_F(BlockManagerPoolTest, ExactPromptCannotReuseUncheckpointedTailBoundary) {
   pool.deallocate_without_cache(&exact_seq);
 }
 
-TEST_F(BlockManagerPoolTest, PromptPastCheckpointReusesCheckpointBoundary) {
+TEST_F(KVCacheManagerTest, PromptPastCheckpointReusesCheckpointBoundary) {
   ScopedValue<int32_t> max_seqs_guard(&FLAGS_max_seqs_per_batch, 4);
 
-  BlockManagerPool::Options options;
+  KVCacheManager::Options options;
   options.num_blocks(32).host_num_blocks(0).block_size(4).enable_prefix_cache(
       true);
   options.num_embedding_blocks(FLAGS_max_seqs_per_batch + 2)
       .enable_linear_state(true)
       .linear_state_chunk_stride(4)
       .linear_state_num_slots(64);
-  TestBlockManagerPool pool(options, /*dp_size=*/1);
+  TestKVCacheManager pool(options, /*dp_size=*/1);
 
   Sequence cached_seq =
       make_sequence(0, /*prompt_tokens=*/{1, 2, 3, 4, 5, 6, 7, 8});
@@ -1460,8 +1452,8 @@ TEST_F(BlockManagerPoolTest, PromptPastCheckpointReusesCheckpointBoundary) {
   pool.deallocate_without_cache(&hit_seq);
 }
 
-TEST_F(BlockManagerPoolTest, LinearAllocationEvictsOnlyUnpinnedCheckpoint) {
-  TestBlockManagerPool pool(
+TEST_F(KVCacheManagerTest, LinearAllocationEvictsOnlyUnpinnedCheckpoint) {
+  TestKVCacheManager pool(
       make_linear_state_pool_options(/*linear_state_num_slots=*/4),
       /*dp_size=*/1);
   BlockManager* leaf = pool.leaf(/*dp_rank=*/0, /*type=*/BlockType::LINEAR);
@@ -1492,9 +1484,8 @@ TEST_F(BlockManagerPoolTest, LinearAllocationEvictsOnlyUnpinnedCheckpoint) {
   pool.deallocate_without_cache(&sequence);
 }
 
-TEST_F(BlockManagerPoolTest,
-       PrefixMountSurvivesOutputAllocationFailureAndRetry) {
-  TestBlockManagerPool pool(
+TEST_F(KVCacheManagerTest, PrefixMountSurvivesOutputAllocationFailureAndRetry) {
+  TestKVCacheManager pool(
       make_linear_state_pool_options(/*linear_state_num_slots=*/3),
       /*dp_size=*/1);
   BlockManager* leaf = pool.leaf(/*dp_rank=*/0, /*type=*/BlockType::LINEAR);
@@ -1546,10 +1537,10 @@ TEST_F(BlockManagerPoolTest,
   pool.deallocate_without_cache(&consumer);
 }
 
-TEST_F(BlockManagerPoolTest, PlannedPrefixFollowsBatchSubmissionAndCompletion) {
-  BlockManagerPool::Options options;
+TEST_F(KVCacheManagerTest, PlannedPrefixFollowsBatchSubmissionAndCompletion) {
+  KVCacheManager::Options options;
   options.num_blocks(32).block_size(4).enable_prefix_cache(true);
-  TestBlockManagerPool pool(options, /*dp_size=*/1);
+  TestKVCacheManager pool(options, /*dp_size=*/1);
   Sequence producer = make_sequence(0, {1, 2, 3, 4, 5, 6, 7, 8, 9});
   Sequence same_batch = make_sequence(1, {1, 2, 3, 4, 5, 6, 7, 8, 10});
   Sequence outside = make_sequence(2, {1, 2, 3, 4, 5, 6, 7, 8, 11});
@@ -1586,13 +1577,13 @@ TEST_F(BlockManagerPoolTest, PlannedPrefixFollowsBatchSubmissionAndCompletion) {
   EXPECT_EQ(independent.kv_cache_tokens_num(), 8u);
 }
 
-TEST_F(BlockManagerPoolTest, RpcAdmissionCannotInheritTheSchedulerPrefixScope) {
-  BlockManagerPool::Options options;
+TEST_F(KVCacheManagerTest, RpcAdmissionCannotInheritTheSchedulerPrefixScope) {
+  KVCacheManager::Options options;
   options.num_blocks(32)
       .block_size(4)
       .enable_prefix_cache(true)
       .enable_disagg_pd(true);
-  TestBlockManagerPool pool(options, /*dp_size=*/1);
+  TestKVCacheManager pool(options, /*dp_size=*/1);
   Sequence producer = make_sequence(0, {1, 2, 3, 4, 5, 6, 7, 8, 9});
   pool.begin_prefix_batch();
   pool.prepare_prefix_consumer(&producer);
@@ -1615,11 +1606,10 @@ TEST_F(BlockManagerPoolTest, RpcAdmissionCannotInheritTheSchedulerPrefixScope) {
   pool.bind_prefix_batch(batch);
 }
 
-TEST_F(BlockManagerPoolTest,
-       UnusedConsumerScopePreservesSubmittedCacheProgress) {
-  BlockManagerPool::Options options;
+TEST_F(KVCacheManagerTest, UnusedConsumerScopePreservesSubmittedCacheProgress) {
+  KVCacheManager::Options options;
   options.num_blocks(32).block_size(4).enable_prefix_cache(true);
-  TestBlockManagerPool pool(options, /*dp_size=*/1);
+  TestKVCacheManager pool(options, /*dp_size=*/1);
   Sequence sequence = make_sequence(0, {1, 2, 3, 4, 5, 6, 7, 8, 9});
   ASSERT_TRUE(pool.allocate(&sequence, 9));
   auto submitted = std::make_shared<PrefixCacheProducer>(
@@ -1644,10 +1634,10 @@ TEST_F(BlockManagerPoolTest,
   submitted->complete();
 }
 
-TEST_F(BlockManagerPoolTest, RetryRestampsAnAbandonedPlannedRange) {
-  BlockManagerPool::Options options;
+TEST_F(KVCacheManagerTest, RetryRestampsAnAbandonedPlannedRange) {
+  KVCacheManager::Options options;
   options.num_blocks(32).block_size(4).enable_prefix_cache(true);
-  TestBlockManagerPool pool(options, /*dp_size=*/1);
+  TestKVCacheManager pool(options, /*dp_size=*/1);
   Sequence producer = make_sequence(0, {1, 2, 3, 4, 5, 6, 7, 8, 9});
   pool.begin_prefix_batch();
   ASSERT_TRUE(pool.allocate(&producer, 9));
@@ -1678,11 +1668,11 @@ TEST_F(BlockManagerPoolTest, RetryRestampsAnAbandonedPlannedRange) {
   EXPECT_EQ(independent.kv_cache_tokens_num(), 8u);
 }
 
-TEST_F(BlockManagerPoolTest,
+TEST_F(KVCacheManagerTest,
        DroppedBatchWithdrawsPlannedPrefixAfterCancellation) {
-  BlockManagerPool::Options options;
+  KVCacheManager::Options options;
   options.num_blocks(32).block_size(4).enable_prefix_cache(true);
-  TestBlockManagerPool pool(options, /*dp_size=*/1);
+  TestKVCacheManager pool(options, /*dp_size=*/1);
   Sequence producer = make_sequence(0, {1, 2, 3, 4, 5, 6, 7, 8, 9});
   pool.begin_prefix_batch();
   ASSERT_TRUE(pool.allocate(&producer, 9));
@@ -1723,7 +1713,7 @@ TEST_F(BlockManagerPoolTest,
             recomputed.kv_state().blocks(BlockType::KV).front().id());
 }
 
-TEST_F(BlockManagerPoolTest, PrefixUsesOnlyExactLinearStateCheckpoint) {
+TEST_F(KVCacheManagerTest, PrefixUsesOnlyExactLinearStateCheckpoint) {
   constexpr int32_t kCanonicalBlockSize = 256;
   constexpr int32_t kChunkStride = 128;
   ScopedValue<int32_t> max_seqs_guard(&FLAGS_max_seqs_per_batch, 4);
@@ -1731,7 +1721,7 @@ TEST_F(BlockManagerPoolTest, PrefixUsesOnlyExactLinearStateCheckpoint) {
   const auto check_prefix = [this, kCanonicalBlockSize, kChunkStride](
                                 std::initializer_list<size_t> checkpoints,
                                 size_t expected_tokens) {
-    BlockManagerPool::Options options;
+    KVCacheManager::Options options;
     options.num_blocks(8)
         .host_num_blocks(0)
         .block_size(kCanonicalBlockSize)
@@ -1740,7 +1730,7 @@ TEST_F(BlockManagerPoolTest, PrefixUsesOnlyExactLinearStateCheckpoint) {
         .enable_linear_state(true)
         .linear_state_chunk_stride(kChunkStride)
         .linear_state_num_slots(16);
-    TestBlockManagerPool pool(options, /*dp_size=*/1);
+    TestKVCacheManager pool(options, /*dp_size=*/1);
 
     const std::vector<int32_t> prompt_tokens(513, 1);
     Sequence cached_seq = make_sequence(0, prompt_tokens);
@@ -1784,17 +1774,17 @@ TEST_F(BlockManagerPoolTest, PrefixUsesOnlyExactLinearStateCheckpoint) {
   check_prefix({512}, 512);
 }
 
-TEST_F(BlockManagerPoolTest, SparseLinearStateCheckpointCannotExceedKVMatch) {
+TEST_F(KVCacheManagerTest, SparseLinearStateCheckpointCannotExceedKVMatch) {
   ScopedValue<int32_t> max_seqs_guard(&FLAGS_max_seqs_per_batch, 4);
 
-  BlockManagerPool::Options options;
+  KVCacheManager::Options options;
   options.num_blocks(48).host_num_blocks(0).block_size(4).enable_prefix_cache(
       true);
   options.num_embedding_blocks(FLAGS_max_seqs_per_batch + 2)
       .enable_linear_state(true)
       .linear_state_chunk_stride(4)
       .linear_state_num_slots(64);
-  TestBlockManagerPool pool(options, /*dp_size=*/1);
+  TestKVCacheManager pool(options, /*dp_size=*/1);
 
   Sequence short_cached_seq =
       make_sequence(0, /*prompt_tokens=*/{1, 2, 3, 4, 5, 6, 7, 8});
@@ -1829,17 +1819,17 @@ TEST_F(BlockManagerPoolTest, SparseLinearStateCheckpointCannotExceedKVMatch) {
   pool.deallocate_without_cache(&hit_seq);
 }
 
-TEST_F(BlockManagerPoolTest, ExactPromptStopsAtEarlierCheckpoint) {
+TEST_F(KVCacheManagerTest, ExactPromptStopsAtEarlierCheckpoint) {
   ScopedValue<int32_t> max_seqs_guard(&FLAGS_max_seqs_per_batch, 4);
 
-  BlockManagerPool::Options options;
+  KVCacheManager::Options options;
   options.num_blocks(32).host_num_blocks(0).block_size(4).enable_prefix_cache(
       true);
   options.num_embedding_blocks(FLAGS_max_seqs_per_batch + 2)
       .enable_linear_state(true)
       .linear_state_chunk_stride(4)
       .linear_state_num_slots(64);
-  TestBlockManagerPool pool(options, /*dp_size=*/1);
+  TestKVCacheManager pool(options, /*dp_size=*/1);
 
   Sequence cached_seq =
       make_sequence(0,
@@ -1871,7 +1861,7 @@ TEST_F(BlockManagerPoolTest, ExactPromptStopsAtEarlierCheckpoint) {
   pool.deallocate_without_cache(&exact_seq);
 }
 
-TEST_F(BlockManagerPoolTest, SequenceUpdateBlockHashes) {
+TEST_F(KVCacheManagerTest, SequenceUpdateBlockHashes) {
   constexpr uint32_t block_size = 4;
   const uint32_t n_blocks = 5;
   std::vector<int32_t> prompt;
@@ -1903,15 +1893,15 @@ TEST_F(BlockManagerPoolTest, SequenceUpdateBlockHashes) {
 // In-batch prefix cache publishes only the full blocks covered by the given
 // token budget. When the budget is overestimated, publish_prefix() clamps to
 // the sequence's own tokens and registers just the complete blocks.
-TEST_F(BlockManagerPoolTest,
+TEST_F(KVCacheManagerTest,
        CachePrefixClampsToSequenceTokensWhenBudgetIsOverestimated) {
   ScopedValue<int32_t> max_seqs_guard(
       &SchedulerConfig::get_instance().max_seqs_per_batch(), 2);
 
-  BlockManagerPool::Options options;
+  KVCacheManager::Options options;
   options.num_blocks(16).host_num_blocks(0).block_size(4).enable_prefix_cache(
       true);
-  BlockManagerPool pool(options, /*dp_size=*/1);
+  KVCacheManager pool(options, /*dp_size=*/1);
 
   Sequence seq = make_sequence(0, /*prompt_tokens=*/{1, 2, 3, 4, 5, 6, 7});
   ASSERT_TRUE(pool.allocate(&seq));

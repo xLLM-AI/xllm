@@ -18,7 +18,7 @@ xLLM 将 Device Prefix Cache 扩展为三级缓存：
 
 请求首先探测 Host Prefix Cache。缺失的完整 Block 可以从 Mooncake Store 读取到预分配的 Host Block，再按层恢复到 HBM，从而跳过已命中前缀的重复计算。已完成的 HBM Block 会异步写回 Host，随后写入 Mooncake Store。
 
-当前实现由 `HierarchyBlockManagerPool` 管理 Block 的分配、挂载和生命周期，由 `HierarchyKVTransfer` 统一执行 Host↔Device 传输，并由每个 Worker 内的一个 `KVCacheStore` 访问 Mooncake Store。一个 Store 客户端可以同时管理主模型、投机解码 Draft 模型以及同一模型中的多种 `BlockType`。
+Scheduler 向共享的 Mooncake Store 查询本地缺失的前缀。被选中 DP 的 Worker 在同一 Store 注册各自的 Host 地址并执行 Get 和 Put。普通 Host 副本各自填充；使用共享 Fabric storage 时，每个物理分片只由该 DP 内负责写入它的 Worker 填充。
 
 NPU Python LLM 支持在 eager 和 ACL graph 下使用 Host Cache 与 Mooncake Store。GLM 与 Qwen3.5 系列 Python decoder 的 eager prefill 都在消费层读取前等待对应的一组 Host KV。Qwen 的 full attention 和 linear attention 共用这个等待点，后续层的换入可以与前面层的计算重叠。其余 Python 模型和 graph replay 仍保留整批 target/draft reload 依赖。
 
@@ -28,10 +28,10 @@ NPU Python LLM 支持在 eager 和 ACL graph 下使用 Host Cache 与 Mooncake S
 
 - **etcd**：注册计算实例并同步服务元数据。
 - **xLLM Service**：路由请求并管理 Fused 或 PD 分离实例。
-- **HierarchyBlockManagerPool**：探测 Device/Host Prefix Cache，生成 G2H、H2D 和 D2H2G 计划，并在异步任务完成后发布或释放 Block。
+- **KVCacheManager** 管理设备分区。HostKVConnector 负责 Host 的恢复、备份和发布，GlobalKVConnector 持有 Store 读取的目的页和写入的快照。
 - **HierarchyKVTransfer**：统一注册主模型与 Draft 模型缓存域，创建 Host Cache，并执行 Host↔Device 拷贝。
-- **KVCacheStore**：将逻辑 Block 映射为一个或多个 Mooncake 对象，执行批量存在性检查、读取和写入。
-- **xLLM Worker**：持有 Device/Host KV Cache、`HierarchyKVTransfer` 和 `KVCacheStore`，并执行推理。
+- **KVCacheStore** 以缓存域和并行分片为单位，将逻辑块映射到 Mooncake 对象。
+- **xLLM Worker** 执行推理、Host 和设备间的拷贝，以及针对本地 Host 内存的 Store Get/Put。
 - **Mooncake Store**：提供分布式、可跨进程复用的 KV 对象存储层。
 
 服务级整体架构如下：
@@ -70,7 +70,7 @@ MLA：   xllm-kv-v3 + model_id + key_component + mla
 - `schema_hash` 由单个 Block 内各 Tensor 的 role、dtype 和除 Host Block 数量之外的 shape 生成。因此只调整 `host_blocks_factor` 不会改变对象键，但缓存布局变化会自动进入新的键空间。
 - `block_hash` 是对应 Token Block 的 128 位内容哈希。
 
-Store API 以“逻辑 Block”为上层接口，以“缓存域对象”为物理请求。只有同一 Worker 内该逻辑 Block 对应的**全部物理对象**都存在且读取成功，该 Worker 才会报告命中；随后 `PrefetchResult` 会对参与本次预取的本地 Worker group 执行逻辑 AND。启用 KV split 时，这个 group 按 DP、CP、TP 和 KV split 拓扑确定，不应把不同 `kv_split_rank` 的对象混为同一份缓存。最终可发布的 Store 命中必须同时满足“所有缓存域完整”和“所需 Worker group 完整”。
+一个逻辑块是否可用取决于该 DP 的所有必需缓存域及分片。Scheduler 对读取结果取交集，在连续命中范围内选择可用的 Linear checkpoint 或完整的滑动窗口，然后发布 Host 前缀。
 
 ### KV split 与 Store
 
@@ -86,147 +86,35 @@ Fused 实例和 PD 分离中的 Prefill 实例使用完整的 Mooncake 准入、
 
 ```mermaid
 sequenceDiagram
-    autonumber
-
-    participant Client as Client / xLLM Service
-    participant Scheduler as Scheduler
-    participant BlockMgr as HierarchyBlockManagerPool
-    participant Engine as Engine / RemoteWorker
-    participant Result as PrefetchResult / Async Callback
-    participant Worker as Local Workers
-    participant Store as Mooncake Store
-    participant Host as Host Cache
-    participant HBM as Device HBM
-
-    rect rgb(235, 245, 255)
-        Note over Client,Store: 阶段一：请求准入与 Mooncake Store 预取
-
-        Client->>Scheduler: add_request(request)
-        Scheduler->>BlockMgr: prefetch_from_storage(request)
-        BlockMgr->>Host: 探测 Host Prefix Cache
-        Host-->>BlockMgr: 返回已有 blocks 与 holes
-        BlockMgr->>Host: 为 holes 分配 G2H 目标 blocks
-        Host-->>BlockMgr: 返回 Host block IDs
-
-        Note over BlockMgr,Store: 若 Host 已覆盖全部 prefix，则跳过 Store RPC
-        BlockMgr->>Engine: prefetch_from_storage(G2H infos)
-        Engine->>Result: 创建 worker_count × block_count 结果矩阵
-
-        par 本次预取涉及的所有本地 Worker 并行
-            Engine->>Worker: PrefetchFromStorage(G2H batch)
-            Worker->>Worker: 按 BlockType 展开各缓存域物理对象
-            Worker->>Store: BatchIsExist(all physical keys)
-            Store-->>Worker: physical existence bitmap
-            opt 同一逻辑 Block 的全部物理对象都存在
-                Worker->>Store: BatchGet(all component keys, Host tensors)
-                Store-->>Worker: 各缓存域 KV 写入对应 Host tensors
-            end
-            Worker->>Worker: 聚合为 rank-local logical bitmap
-            Worker-->>Result: logical bitmap 与完成状态
-        end
-
-        loop Scheduler admission poll
-            Scheduler->>BlockMgr: update_prefetch_result(timeout)
-            BlockMgr->>Result: completed()?
-        end
-        BlockMgr->>Result: merged_hits()
-        Result-->>BlockMgr: 所有 Worker bitmap 逻辑 AND
-        Note right of Result: 单 Worker 内要求全部缓存域命中<br/>跨所需 Worker group 再执行逻辑 AND
-
-        BlockMgr->>Host: 释放 Store miss 的目标 blocks
-        BlockMgr->>Host: cache Store hit blocks
-        BlockMgr->>BlockMgr: 计算连续可用 prefix 并 mount Host state
-        BlockMgr-->>Scheduler: Prefetch 完成
-        Scheduler->>Scheduler: AdmissionReady / enqueue_ready_request
-        Note over Scheduler,Result: Worker 不直接回调 Scheduler
+    participant S as Scheduler
+    participant G as GlobalKVConnector
+    participant H as HostKVConnector
+    participant W as TP Workers
+    participant M as Mooncake Store
+    S->>G: read_missing
+    G->>H: 匹配 Host 并预留缺口
+    opt 有缺口
+        G->>M: BatchIsExist
+        G->>W: Get confirmed prefix
+        W->>M: Get local shards
+        M-->>W: Fill registered Host pages
+        W-->>G: Report completed reads
+        G-->>S: 发布完整前缀
     end
-
-    rect rgb(240, 255, 240)
-        Note over Scheduler,HBM: 阶段二：Host KV 恢复到 HBM 并执行 Forward
-
-        Scheduler->>BlockMgr: allocate(sequence, num_tokens)
-        BlockMgr->>BlockMgr: 合并 Device Prefix 与已 mount 的 Host Prefix
-        BlockMgr->>HBM: 分配缺失的 Device blocks
-        HBM-->>BlockMgr: 返回 Device block IDs
-        BlockMgr->>Host: best-effort 分配后续 D2H 目标 blocks
-        Host-->>BlockMgr: 返回预留 Host block IDs
-        BlockMgr->>BlockMgr: 发布 Device Prefix 元数据
-        Note over BlockMgr,HBM: 元数据发布受 token cursor 限制，但发生在物理 H2D 完成之前
-        BlockMgr->>BlockMgr: 构建按层 H2D plan
-
-        Scheduler->>BlockMgr: transfer_blocks(batches)
-        BlockMgr->>Engine: enqueue TransferBlocks(H2D, batch_id)
-        BlockMgr-->>Scheduler: 调度返回，不等待 H2D copy 完成
-
-        par 所有参与执行的本地 Worker 并行
-            Engine->>Worker: 注册 H2D transfer
-            Worker->>Worker: 创建 LayerSynchronizer(batch_id)
-            Worker->>Worker: 异步调度 load_from_host
-            Worker-->>Engine: registration ACK 与 scheduled block 数
-            Engine->>Worker: Forward(batch_id)，排在注册 RPC 之后
-            Worker->>Worker: 挂载 LayerSynchronizer(batch_id)
-            Note right of Worker: 投机解码的 target/draft mappings<br/>共享同一批次与同步器
-
-            loop 每个 layer copy range
-                Worker->>Host: 读取 Host KV tensors
-                Host-->>Worker: Host KV
-                Worker->>HBM: 异步 H2D copy 并记录 event
-                Worker->>Worker: 当前计算层等待 event
-                Worker->>HBM: event 完成后读取 KV Cache
-            end
-
-            Worker-->>Engine: Forward output
-        end
-
-        Note over Scheduler,Worker: 不存在 H2D-complete 回调 Scheduler
-    end
-
-    rect rgb(255, 245, 235)
-        Note over Scheduler,Store: 阶段三：HBM Block 写回 Host 与 Mooncake
-
-        Scheduler->>BlockMgr: deallocate(completed sequence)
-        BlockMgr->>BlockMgr: 发布已完成的 Device Prefix 元数据
-        BlockMgr->>BlockMgr: 收集 HBM → 已预留 Host block pairs
-        BlockMgr->>BlockMgr: reset sequence，offload pair 保留 block 引用
-
-        Scheduler->>BlockMgr: transfer_offload_blocks()
-        BlockMgr->>Engine: 异步提交 D2H2G plans
-
-        par 所有参与执行的本地 Worker 并行
-            Engine->>Worker: TransferKvBlocks(D2H2G)
-            Worker->>Worker: copy stream wait_stream(compute stream)
-            Worker->>HBM: 读取 Device KV
-            HBM-->>Worker: Device KV
-            Worker->>Host: 各缓存域 D2H copy 并同步 copy stream
-            Worker->>Worker: 展开物理对象并按 key 去重
-            opt 非 MLA、未切分 MLA 的 TP Rank 0，或切分 MLA 的各 shard owner
-                Worker->>Store: BatchIsExist(unique keys)
-
-                alt Store key 不存在
-                    Worker->>Store: BatchPut(missing keys, Host tensors)
-                    Store-->>Worker: Put results
-                else Store key 已存在
-                    Worker->>Worker: 跳过覆盖并计为已存在
-                end
-            end
-
-            Worker->>Worker: 全部物理对象成功才记为 logical put success
-            Note right of Worker: BatchPut 部分失败只记录日志<br/>不会改变 D2H 成功状态
-            Worker-->>Engine: D2H 成功时返回完整 block count
-        end
-
-        Engine-->>Result: 所有 Worker futures
-        Result->>Result: 校验每个 Worker 返回 expected block count
-        Result-->>BlockMgr: future callback(copy_ok)
-        BlockMgr->>HBM: 无论 copy_ok 与否都释放 offload 持有的 Device blocks
-
-        alt 所有参与 Worker 的 D2H 都成功
-            BlockMgr->>Host: 发布 Host Prefix Cache
-        else 任一参与 Worker 的 D2H 失败
-            BlockMgr->>Host: 不发布 Host Prefix，并释放预留 Host blocks
-        end
-
-        Note over Scheduler,Result: offload completion 由 BlockManager callback 处理，不回调 Scheduler
+    S->>H: 为实际批次提交恢复
+    H->>W: H2D
+    W->>W: Forward 等待其恢复依赖
+    H->>W: D2H
+    W-->>H: 所有必需分片完成写回
+    H->>H: 发布 Host 前缀
+    H->>G: write_snapshot
+    par 快照在 Put 完成前持有 Host 页
+        G->>W: write snapshot
+        W->>M: Put
+        M-->>W: Put completed
+        W-->>G: Release snapshot reference
+    and 本地重放
+        H->>W: H2D
     end
 ```
 
@@ -238,7 +126,7 @@ sequenceDiagram
 
 - G2H 预取会同时读取主模型和 Draft 模型对象。任一对象缺失时，该逻辑 Block 都按 miss 处理，避免只恢复主模型而让 Draft 状态不完整。
 - H2D 和 D2H 请求会分别生成 `target_mappings` 与 `draft_mappings`，但在同一 `batch_id` 和 Layer Synchronizer 下推进。
-- D2H2G 写回会先把两个缓存域复制到各自 Host Cache，再由同一个 `KVCacheStore` 写入各自键空间。
+- D2H 和 H2G 写回会先把两个缓存域复制到各自 Host Cache，再由同一个 `KVCacheStore` 写入各自键空间。
 - Draft 键自动包含投机算法和 Draft 来源。更换 Draft 路径会产生新键；若在原路径原地替换权重，应同时更换 `model_id`。
 
 普通非投机推理仍只注册 `main` 缓存域，行为与此前单域 Store 一致。
@@ -268,13 +156,11 @@ sequenceDiagram
 
         Client->>PSched: add_request(request, decode_address)
         PSched->>PBlock: prefetch_from_storage(request)
-        PBlock->>PWorker: 本地 Worker group 并行 PrefetchFromStorage(G2H)
-        PWorker->>Store: BatchIsExist / BatchGet
-        Store-->>PWorker: KV 写入预注册 Host tensors
-        PWorker->>Host: 命中的 Host blocks 已填充
-        PWorker-->>PBlock: rank-local bitmap（经 PrefetchResult）
-        PBlock->>PBlock: Worker group 逻辑 AND 并 mount Host state
-        PSched->>PBlock: 轮询 update_prefetch_result
+        PBlock->>Store: BatchIsExist
+        PBlock->>PWorker: Read available prefix
+        PWorker->>Store: Get required shards
+        Store-->>Host: 填充各必需分片
+        PBlock->>PBlock: 校验命中范围并发布 Host 前缀
         PBlock-->>PSched: Prefetch 完成
         PSched->>PSched: enqueue_ready_request → PREFILL dispatch queue
     end
@@ -471,9 +357,9 @@ mooncake_client \
   --prefetch_timeout=30000
 ```
 
-`store_local_hostname` 是 Transfer Engine 基础 endpoint。每个 Worker 使用 `base_port + worker_rank`，因此整个端口区间都必须空闲且网络可达。
+Worker 的 Store 客户端端口为 `store_local_hostname` 的基础端口加 Worker rank。Scheduler 的查询客户端使用 Worker 端口范围之后的第一个端口。
 
-使用 RDMA 时，设置 `--store_protocol=rdma`。可通过 `--store_rdma_devices=mlx5_0,mlx5_1` 为每个 xLLM Worker 内嵌的 Store client 指定 HCA，留空则由 Mooncake 自动发现。初始化失败仍按 RDMA 失败处理，不会回退到 TCP。xLLM 不读取 `DEVICE_NAMES`；独立 `mooncake_client` 使用自身的 `--device_names` 参数。
+使用 RDMA 时，设置 `--store_protocol=rdma`。可通过 `--store_rdma_devices=mlx5_0,mlx5_1` 为 xLLM Store client 指定 HCA，留空则由 Mooncake 自动发现。初始化失败仍按 RDMA 失败处理，不会回退到 TCP。xLLM 不读取 `DEVICE_NAMES`；独立 `mooncake_client` 使用自身的 `--device_names` 参数。
 
 启用投机解码时不需要额外配置 Draft Store namespace。xLLM 会自动为 Draft 缓存生成独立的 `key_component`。未设置 `--model_id` 时，xLLM 会使用模型路径的末级名称；生产环境仍建议显式提供稳定且能标识模型版本的 `--model_id`。
 
@@ -524,11 +410,11 @@ Decode 使用不同的本地 endpoint 区间开启 Store：
 
 ## 正确性与运维说明
 
-- Store 命中采用两级完整性判定：单个 Worker 内必须成功读取该 `BlockType` 的全部注册缓存域，随后参与本次预取的 Worker group 还必须同时报告命中，Block 才会 mount 到 Host Prefix Cache。启用 KV split 时，不同 `kv_split_rank` 的 shard 必须分别命中。
-- `prefetch_timeout` 到期后会停止下发新的预取 batch，但请求准入仍会等待所有在途 Worker batch 完成；`0` 表示无限等待。
+- 同一逻辑块的所有必需缓存域和分片均读取成功后，该块才参与 Host 命中计算。
+- `prefetch_timeout` 到期后会停止下发新的预取 batch，但请求准入仍会等待在途 Get 完成；`0` 表示无限等待。
 - H2D registration 不等待物理拷贝。Forward 通过 `batch_id` 挂载 `LayerSynchronizer`，并在对应计算层等待；Scheduler 不会收到 H2D-complete 回调。
 - 写回时，Host Prefix 是否发布只取决于所有参与 Worker 的 D2H 是否成功。Mooncake `BatchPut` 是 best-effort；Store 部分写入失败只记录日志，不会使已经成功的 Host copy 失效。
-- `BatchPut` 会先按对象键去重并执行 `BatchIsExist`。已存在对象不会被覆盖，同一批次内的重复对象也只写一次；一个逻辑 Block 只有在全部缓存域对象已存在或写入成功时才计入 Store 成功数。
+- Put 按对象键去重。同一批次内每个对象只写一次，已存在对象也计入成功。
 - 当前 Store 键版本为 `xllm-kv-v3`。Host Block 容量不参与 `schema_hash`，但 Tensor role、dtype、单 Block shape、TP 拓扑、`kv_split_size`、`kv_split_rank`、`BlockType` 和缓存域身份都会隔离键空间。有效 `kv_split_size` 为 1 时保持既有 Store 对象兼容；大于 1 时使用独立键空间。默认值 0 沿用 `cp_size`，因此 `cp_size > 1` 的实例升级后不会命中旧的未分片键，将重新写入分片对象。
 - 权重内容本身不会自动进入对象键。每次主模型或 Draft 模型权重、量化方式或其他可能影响 KV 数值的配置变化时，都应使用新的 `model_id`，并按需轮换或清理旧 Store namespace。
-- PD 场景中，Prefill 和 Decode 都需要开启 Store。两个角色会复用 Worker Rank，并且每个 Worker 会绑定 `base_port + worker_rank`，因此必须使用不重叠的 `store_local_hostname` 基础端口区间。
+- Prefill 和 Decode 在同机运行时使用不同的 Store 客户端端口。

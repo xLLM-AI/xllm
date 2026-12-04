@@ -399,11 +399,9 @@ bool LLMEngine::allocate_kv_cache(
     options.host_num_blocks_by_type(
         build_host_cache_block_counts(kv_cache_cap, host_blocks_factor));
     options.enable_host_offload(true);
-    // The legacy Store transfer owns both D2H and Put in one RPC.
     options.layerwise_host_offload(
         options_.enable_fabric_host_kv() &&
         options_.enable_fabric_prefill_offload() &&
-        !options_.enable_kvcache_store() &&
         (num_speculative_tokens == 0 || SpeculativeConfig::is_mtp_algorithm(
                                             options_.speculative_algorithm())));
     options.share_fabric_host_storage(

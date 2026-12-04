@@ -38,36 +38,24 @@ cc_library(
     :request
 )
 
-# Scheduler and engine consumers depend on request operations, not pool leaves.
-cc_library(
-  NAME
-    kv_cache_manager_interface
-  HDRS
-    kv_cache_manager.h
-  DEPS
-    :batch
-    :kv_connector
-    :cache_allocation_snapshots
-    :cache_restore
-    :pd_cache_transfer
-    :request
-)
-
 # Actual DP selection, sequence transitions and cache-tier orchestration.
 cc_library(
   NAME
     kv_cache_manager
   HDRS
-    block_manager_pool.h
+    kv_cache_manager.h
   SRCS
-    block_manager_pool.cpp
+    kv_cache_manager.cpp
   DEPS
-    :kv_cache_manager_interface
+    :batch
+    :kv_connector
+    :cache_allocation_snapshots
+    :pd_cache_transfer
     :kv_cache_manager_options
     :composite_block_manager
     :host_kv_connector
     :multi_dp_group_block_manager
-    :remote_prefix_loader
+    :global_kv_connector
     :block
     :paged_cache_partition
     :recurrent_cache_partition

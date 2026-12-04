@@ -27,6 +27,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/kv_cache/transfer/mooncake_store_backend.h"
+#include "kv_cache.pb.h"
 
 namespace xllm {
 
@@ -122,9 +123,9 @@ class MooncakeStoreBackendTestPeer final {
     return MooncakeStoreBackend::unique_ranges(ranges);
   }
 
-  static bool get_succeeded(int64_t expected_bytes,
-                            const std::vector<int>& results) {
-    return MooncakeStoreBackend::get_succeeded(expected_bytes, results);
+  static std::vector<uint8_t> get_statuses(const std::vector<size_t>& expected,
+                                           const std::vector<int>& results) {
+    return MooncakeStoreBackend::get_statuses(expected, results);
   }
 
   static bool put_succeeded(int result) {
@@ -593,6 +594,30 @@ TEST(KVCacheStoreTest, BuildsMultiBufferForRequestedHostBlock) {
   EXPECT_EQ(buffer->addresses[1], tensor_it->second[1].data_ptr());
 }
 
+TEST(KVCacheStoreTest, OnlySharedHostOwnerAdvertisesAndReadsReplicatedRows) {
+  KVCache cache = make_attention_cache(2, 8);
+  const std::vector<BlockTransferInfo> blocks{make_block_info(37)};
+  for (const bool peer_fills_rows : {false, true}) {
+    HostCacheStoreEntry entry{0, "main", &cache};
+    if (peer_fills_rows) {
+      entry.peer_restored_roles = {KVCacheTensorRole::KEY,
+                                   KVCacheTensorRole::VALUE};
+    }
+    KVCacheStore store;
+    HostCacheStoreIndex index;
+    index[BlockType::KV].push_back(std::move(entry));
+    KVCacheStoreTestPeer::initialize_index(
+        &store, make_store_config(), std::move(index));
+    KVCacheStoreTestPeer::mark_initialized(&store);
+    proto::StoreKeyLayout layout;
+    store.get_store_key_layout(&layout);
+    EXPECT_EQ(layout.entries_size(), peer_fills_rows ? 0 : 1);
+    // No backend is attached. Only the non-owner can acknowledge without a
+    // read.
+    EXPECT_EQ(store.batch_get(blocks), peer_fills_rows ? 1u : 0u);
+  }
+}
+
 TEST(KVCacheStoreTest, FailsDuplicateGetKeysWithoutStoreAccess) {
   KVCache cache = make_attention_cache(/*host_blocks=*/2, /*width=*/8);
   KVCacheStore store;
@@ -610,22 +635,15 @@ TEST(KVCacheStoreTest, FailsDuplicateGetKeysWithoutStoreAccess) {
   EXPECT_EQ(store.batch_get_with_status(slice), std::vector<uint8_t>({0, 0}));
 }
 
-TEST(MooncakeStoreBackendTest, AcceptsOnlyExactSingleGetResult) {
-  EXPECT_TRUE(MooncakeStoreBackendTestPeer::get_succeeded(
-      /*expected_bytes=*/32, std::vector<int>{32}));
-  EXPECT_FALSE(MooncakeStoreBackendTestPeer::get_succeeded(
-      /*expected_bytes=*/32, std::vector<int>{}));
-  EXPECT_FALSE(MooncakeStoreBackendTestPeer::get_succeeded(
-      /*expected_bytes=*/32, std::vector<int>{-1}));
-  EXPECT_FALSE(MooncakeStoreBackendTestPeer::get_succeeded(
-      /*expected_bytes=*/32, std::vector<int>{31}));
-  EXPECT_FALSE(MooncakeStoreBackendTestPeer::get_succeeded(
-      /*expected_bytes=*/32, std::vector<int>{33}));
-  EXPECT_TRUE(MooncakeStoreBackendTestPeer::get_succeeded(
-      /*expected_bytes=*/32, std::vector<int>{32, 32}));
-  EXPECT_FALSE(MooncakeStoreBackendTestPeer::get_succeeded(
-      /*expected_bytes=*/static_cast<int64_t>(INT32_MAX) + 1,
-      std::vector<int>{INT32_MAX}));
+TEST(MooncakeStoreBackendTest, ReportsEachGetByItsOwnExpectedByteCount) {
+  const std::vector<size_t> expected{32, 4096, 16, 64, 128};
+  EXPECT_EQ(MooncakeStoreBackendTestPeer::get_statuses(expected,
+                                                       {32, -1, 15, 65, 128}),
+            (std::vector<uint8_t>{1, 0, 0, 0, 1}));
+  EXPECT_EQ(MooncakeStoreBackendTestPeer::get_statuses(expected, {32, 4096}),
+            (std::vector<uint8_t>{1, 1, 0, 0, 0}));
+  EXPECT_EQ(MooncakeStoreBackendTestPeer::get_statuses({32}, {31, 32}),
+            (std::vector<uint8_t>{0}));
 }
 
 TEST(MooncakeStoreBackendTest, TreatsObjectAlreadyExistsAsPutSuccess) {

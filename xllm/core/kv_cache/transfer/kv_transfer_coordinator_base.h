@@ -47,6 +47,14 @@ class KVTransferCoordinatorBase {
     return {};
   }
 
+  using LookupDone =
+      std::function<void(std::shared_ptr<const StoragePrefetchRequest>)>;
+  virtual void lookup_prefix(
+      uint32_t dp_rank,
+      std::shared_ptr<const StoragePrefetchRequest> candidates,
+      PrefetchResult::StopPredicate stop_requested,
+      LookupDone done) = 0;
+
   virtual void prefetch_from_storage(
       uint32_t dp_rank,
       std::shared_ptr<const StoragePrefetchRequest> request,

@@ -36,12 +36,33 @@ cc_library(
     prefill_restore_batch.h
   SRCS
     host_kv_connector.cpp
+    host_store_prefetch.cpp
     prefill_restore_batch.cpp
   DEPS
     :kv_connector
     :kv_cache_manager_options
     :multi_dp_group_block_manager
     :kv_cache_block
+    :cache_restore
+    :batch
+    :request
+    :kv_transfer_completion
+    :common
+    glog::glog
+    Folly::folly
+    torch
+)
+
+cc_library(
+  NAME
+    global_kv_connector
+  HDRS
+    global_kv_connector.h
+  SRCS
+    global_kv_connector.cpp
+  DEPS
+    :host_kv_connector
+    :composite_block_manager
     :cache_restore
     :batch
     :request

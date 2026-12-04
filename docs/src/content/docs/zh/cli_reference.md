@@ -117,7 +117,7 @@ xLLM 使用 gflags 管理服务启动参数。`--model <PATH>` 是唯一必填�
 | `layers_wise_copy_batchs` | `uint32` | `4` | 按层执行 H2D 拷贝的 batch 数。 |
 | `host_blocks_factor` | `double` | `0.0` | host block 系数，例如 `host block num = host_blocks_factor * hbm block num`。 |
 | `enable_fabric_host_kv` | `bool` | `false` | 使用昇腾 Fabric H2D/D2H 恢复和写回 Host KV。支持 Ascend910_9382、Ascend910_9392 和 Ascend910B2。需要安装配套的 `xllm-kernel`，为数据和控制区预留 2 MiB HugeTLB 页，设备存储须为 ND 格式，块内数据连续，拷贝单元的字节数须为 32 的倍数（Conv checkpoint 以一行历史状态为单位），且 `host_blocks_factor > 1`。关闭 Store 时，同机同一 IPC 命名空间内的 Worker 共用一套 Host 块号，每个不同的 KV 分片只存一份。各 Worker 持有自己的控制槽和设备映射。 |
-| `enable_fabric_prefill_offload` | `bool` | `true` | Prefill 时随模型各层完成而写回 Fabric Host KV。关闭后按整块写回已完成的数据。用于本地 Host 写回。 |
+| `enable_fabric_prefill_offload` | `bool` | `true` | Prefill 时随模型各层完成而写回 Fabric Host KV。关闭后按整块写回已完成的数据。 |
 | `enable_kvcache_store` | `bool` | `false` | 是否启用 KV Cache Store。 |
 | `store_protocol` | `string` | `"tcp"` | KV Cache Store 协议，例如 `tcp`、`rdma`。 |
 | `store_rdma_devices` | `string` | `""` | xLLM Worker 内嵌 Store client 使用的 RDMA HCA 列表，多个设备以逗号分隔；空值表示由 Mooncake 自动发现。 |

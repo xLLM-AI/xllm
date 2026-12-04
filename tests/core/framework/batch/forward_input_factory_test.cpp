@@ -41,7 +41,7 @@ limitations under the License.
 #include "core/kv_cache/block/composite_block_manager.h"
 #include "core/kv_cache/block/static_kv_block_pool.h"
 #include "core/kv_cache/layout/static_kv_layout.h"
-#include "core/kv_cache/manager/block_manager_pool.h"
+#include "core/kv_cache/manager/kv_cache_manager.h"
 #include "core/util/scope_guard.h"
 #include "core/util/tensor_helper.h"
 #include "worker.pb.h"
@@ -965,14 +965,14 @@ TEST(ForwardInputFactoryTest, KeepsOneInputPerDpRankForContextParallelism) {
 }
 
 TEST(ForwardInputFactoryTest, TracksEmbeddingGenerationAcrossBatchSteps) {
-  BlockManagerPool::Options manager_options;
+  KVCacheManager::Options manager_options;
   manager_options.num_blocks(8)
       .block_size(4)
       .num_embedding_blocks(8)
       .num_speculative_tokens(1)
       .max_seqs_per_batch(8);
-  BlockManagerPool first_manager(manager_options);
-  BlockManagerPool second_manager(manager_options);
+  KVCacheManager first_manager(manager_options);
+  KVCacheManager second_manager(manager_options);
   Sequence first = make_sequence({1, 2}, "request-a");
   Sequence second = make_sequence({3, 4}, "request-b");
   ASSERT_TRUE(first_manager.allocate(&first));

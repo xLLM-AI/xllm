@@ -1,0 +1,291 @@
+/* Copyright 2026 The xLLM Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#include <algorithm>
+
+#include "core/framework/request/sequence.h"
+#include "core/kv_cache/connector/host_kv_connector.h"
+
+namespace xllm {
+
+namespace {
+size_t last_readable_unit(const StoragePrefetchRequest& keys,
+                          size_t count,
+                          size_t required_tail) {
+  if (!required_tail) {
+    return count;
+  }
+  // The existing Host prefix already covers the window before this range.
+  size_t continuous = required_tail;
+  size_t last = 0;
+  for (size_t i = 0; i < count; ++i) {
+    const auto& unit = keys.units[i];
+    continuous = unit.end > unit.gated_end ? continuous + 1 : 0;
+    if (continuous >= required_tail) {
+      last = i + 1;
+    }
+  }
+  return last;
+}
+}  // namespace
+
+HostKVConnector::StoreProbe HostKVConnector::store_prefix_keys(
+    Sequence& sequence,
+    size_t base_tokens) const {
+  StoreProbe probe;
+  const auto* host = host_manager(sequence.dp_rank());
+  if (!host || quarantined_reads_.contains(sequence.dp_rank())) {
+    return probe;
+  }
+  using Layout = CompositeBlockManager::LeafCombination;
+  const auto layout = host->leaf_combination();
+  if (layout == Layout::UNSUPPORTED) {
+    return probe;
+  }
+  probe.recurrent = layout == Layout::FLAT_KV_LINEAR;
+  const bool grouped = layout == Layout::SWA_COMPRESSED;
+  const BlockType unit = grouped           ? BlockType::C128
+                         : probe.recurrent ? BlockType::LINEAR
+                                           : BlockType::KV;
+  probe.unit_tokens = host->leaf_of(unit)->block_size();
+  probe.base_tokens = base_tokens;
+  size_t end = DenseCacheRestore::prefix_limit(sequence.num_tokens());
+  std::map<BlockType, Slice<XXH3Key>> hashes;
+  for (const auto& [type, entry] : host->leaf_entries()) {
+    const size_t width = entry.leaf->block_size();
+    if (type == BlockType::LINEAR) {
+      sequence.update_linear_state_hashes(width);
+      hashes.emplace(type, sequence.linear_state_hashes());
+    } else {
+      hashes.emplace(type,
+                     sequence.block_hashes(
+                         width, entry.leaf->options().num_lookahead_tokens()));
+    }
+    end = std::min(end, hashes.at(type).size() * width);
+  }
+  auto append = [&](BlockType type, size_t begin, size_t end) {
+    const auto& keys = hashes.at(type);
+    for (size_t i = begin; i < end; ++i) {
+      probe.keys.transfer_infos.emplace_back(
+          -1, -1, keys[i].data, TransferType::G2H, type);
+      probe.positions.push_back(i);
+    }
+  };
+  const BlockType dense = grouped ? BlockType::C4 : BlockType::KV;
+  const size_t width = host->leaf_of(dense)->block_size();
+  for (size_t i = base_tokens / probe.unit_tokens; i < end / probe.unit_tokens;
+       ++i) {
+    const size_t begin = i * probe.unit_tokens,
+                 next = begin + probe.unit_tokens;
+    append(dense, begin / width, next / width);
+    if (grouped) {
+      append(BlockType::C128, i, i + 1);
+    }
+    const size_t gated = probe.positions.size();
+    if (probe.recurrent) {
+      append(BlockType::LINEAR, i, i + 1);
+    }
+    if (grouped) {
+      const auto* swa = host->leaf_of(BlockType::SWA);
+      const size_t swa_end = next / swa->block_size();
+      const size_t span =
+          std::min<size_t>(swa->options().swa_blocks_per_seq(),
+                           probe.unit_tokens / swa->block_size());
+      append(BlockType::SWA, swa_end - span, swa_end);
+    }
+    probe.keys.units.push_back(
+        {gated, probe.positions.size(), grouped || probe.recurrent});
+  }
+  return probe;
+}
+
+HostKVConnector::StoreReservation::StoreReservation(HostKVConnector& owner,
+                                                    Sequence& sequence,
+                                                    size_t base_tokens,
+                                                    size_t unit_tokens)
+    : owner_(owner),
+      sequence_(sequence),
+      base_tokens_(base_tokens),
+      unit_tokens_(unit_tokens) {}
+
+HostKVConnector::StoreReservation::~StoreReservation() {
+  if (!finished_) {
+    // Dropping an unsubmitted read returns only its writable range.
+    owner_.host_manager(sequence_.dp_rank())
+        ->trim_prefetch_blocks(sequence_, base_tokens_);
+    sequence_.host_kv_state().set_kv_cache_tokens_num(base_tokens_);
+    sequence_.host_kv_state().set_prefix_cache_matched();
+  }
+  Block::release(std::move(checkpoint_));
+}
+
+KVConnector::Allocation HostKVConnector::reserve_store_read(
+    StoreReadOption& option) {
+  auto& sequence = option.sequence;
+  const auto& probe = option.probe;
+  const auto& present = option.present;
+  auto* host = host_manager(sequence.dp_rank());
+  if (!host || !probe.unit_tokens ||
+      quarantined_reads_.contains(sequence.dp_rank())) {
+    return folly::makeUnexpected(NoAllocation::UNSUPPORTED);
+  }
+  const auto* swa = host->leaf_of(BlockType::SWA);
+  const size_t tail_units =
+      probe.recurrent ? 1
+      : swa ? (swa->options().swa_blocks_per_seq() * swa->block_size() +
+               probe.unit_tokens - 1) /
+                  probe.unit_tokens
+            : 0;
+  const size_t selected =
+      last_readable_unit(present, present.units.size(), tail_units);
+  if (!selected) {
+    return folly::makeUnexpected(NoAllocation::NO_WRITABLE_RANGE);
+  }
+  auto reservation = std::make_unique<StoreReservation>(
+      *this, sequence, probe.base_tokens, probe.unit_tokens);
+  const size_t target = probe.base_tokens + selected * probe.unit_tokens;
+  for (const auto& [type, entry] : host->leaf_entries()) {
+    if (type != BlockType::LINEAR) {
+      entry.leaf->allocate_for_prefetch(&sequence, target);
+    }
+  }
+  auto& state = sequence.host_kv_state();
+  auto& read = *reservation->transfers_;
+  for (size_t i = 0; i < selected; ++i) {
+    const auto& available = present.units[i];
+    const size_t begin = i ? present.units[i - 1].end : 0;
+    const size_t original = i ? probe.keys.units[i - 1].end : 0;
+    const size_t before = read.transfer_infos.size();
+    for (size_t j = begin; j < available.end; ++j) {
+      auto key = present.transfer_infos[j];
+      if (key.block_type == BlockType::LINEAR) {
+        break;
+      }
+      const auto slots = state.blocks(key.block_type);
+      const size_t index = probe.positions[original + j - begin];
+      if (index >= slots.size() || !slots[index].is_valid()) {
+        break;
+      }
+      key.dst_block_id = slots[index].id();
+      read.transfer_infos.emplace_back(std::move(key));
+    }
+    auto& blocks = read.transfer_infos;
+    const size_t gated = before + available.gated_end - begin;
+    if (blocks.size() < gated) {
+      blocks.erase(blocks.begin() + before, blocks.end());
+      break;
+    }
+    if (blocks.size() - before < available.end - begin) {
+      blocks.erase(blocks.begin() + gated, blocks.end());
+    }
+    read.units.push_back({gated, blocks.size(), available.has_non_gated});
+  }
+  const size_t feasible = last_readable_unit(
+      probe.recurrent ? present : read, read.units.size(), tail_units);
+  if (!feasible) {
+    return folly::makeUnexpected(NoAllocation::NO_CAPACITY);
+  }
+  read.units.resize(feasible);
+  read.transfer_infos.erase(read.transfer_infos.begin() + read.units.back().end,
+                            read.transfer_infos.end());
+  if (probe.recurrent) {
+    auto slot = host->leaf_of(BlockType::LINEAR)->allocate(1);
+    if (slot.empty()) {
+      return folly::makeUnexpected(NoAllocation::NO_CAPACITY);
+    }
+    reservation->checkpoint_ = std::move(slot);
+    auto checkpoint =
+        present.transfer_infos[present.units[feasible - 1].gated_end];
+    checkpoint.dst_block_id = reservation->checkpoint_.front().id();
+    read.transfer_infos.emplace_back(std::move(checkpoint));
+    ++read.units.back().end;
+  }
+  std::vector<Block> retained;
+  for (const auto& [type, entry] : host->leaf_entries()) {
+    for (const auto& block : state.blocks(type)) {
+      if (block.is_valid()) {
+        retained.emplace_back(block);
+      }
+    }
+  }
+  if (!reservation->checkpoint_.empty()) {
+    retained.emplace_back(reservation->checkpoint_.front());
+  }
+  reservation->lease_ =
+      std::make_shared<KVCacheBlockLease>(std::move(retained));
+  state.set_prefix_cache_matched(false);
+  return std::unique_ptr<Reservation>(std::move(reservation));
+}
+
+void HostKVConnector::StoreReservation::finish(const PrefetchSummary& summary,
+                                               bool quiescent,
+                                               bool cancelled) {
+  CHECK(!finished_);
+  finished_ = true;
+  const auto rank = sequence_.dp_rank();
+  auto& state = sequence_.host_kv_state();
+  if (!quiescent) {
+    owner_.quarantined_reads_[rank].emplace_back(std::move(lease_));
+    LOG(ERROR) << "Unconfirmed Store write into Host pages for DP " << rank;
+  }
+  const size_t units = transfers_->units.size();
+  if (!quiescent || cancelled || summary.gated_hits.size() != units) {
+    state.reset();
+    sequence_.clear_host_cache_match();
+    Block::release(std::move(checkpoint_));
+    lease_.reset();
+    return;
+  }
+  auto* host = owner_.host_manager(rank);
+  const size_t contiguous = DenseCacheRestore(1).contiguous_tokens(
+      units, [&](size_t i) { return summary.gated_hits[i] != 0; });
+  size_t accepted = contiguous;
+  if (!checkpoint_.empty()) {
+    accepted = contiguous == units && summary.non_gated_hits.size() == units &&
+                       summary.non_gated_hits.back()
+                   ? units
+                   : 0;
+    if (accepted) {
+      const size_t count = base_tokens_ / unit_tokens_ + accepted;
+      auto* slots = state.mutable_blocks(BlockType::LINEAR);
+      slots->resize(count);
+      checkpoint_.front().set_hash_value(
+          sequence_.linear_state_hashes()[count - 1].data);
+      slots->back() = std::move(checkpoint_.front());
+      checkpoint_.clear();
+    }
+  } else if (const auto* swa = host->leaf_of(BlockType::SWA)) {
+    const size_t required =
+        (swa->options().swa_blocks_per_seq() * swa->block_size() +
+         unit_tokens_ - 1) /
+        unit_tokens_;
+    size_t consecutive = required;
+    accepted = 0;
+    for (size_t i = 0; i < std::min(contiguous, summary.non_gated_hits.size());
+         ++i) {
+      consecutive = summary.non_gated_hits[i] ? consecutive + 1 : 0;
+      if (consecutive >= required) {
+        accepted = i + 1;
+      }
+    }
+  }
+  const auto final_tokens = base_tokens_ + accepted * unit_tokens_;
+  host->trim_prefetch_blocks(sequence_, final_tokens);
+  state.set_kv_cache_tokens_num(final_tokens);
+  state.set_prefix_cache_matched();
+  Block::release(std::move(checkpoint_));
+  lease_.reset();
+}
+}  // namespace xllm

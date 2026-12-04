@@ -154,12 +154,17 @@ LLMMaster::LLMMaster(const Options& options)
         return model_residency_coordinator_->initialize_model(
             model_loader, num_layers, dp_size, tp_size, master_status);
       };
-  auto initialize_engine = [this, &prepare_model](auto* engine) {
+  auto initialize_engine = [this, &prepare_model, &engine_options](
+                               auto* engine) {
     CHECK(
         engine->init(master_status_, prepare_model, kv_transfer_coordinator_));
     if (llm_engine_ != nullptr) {
       CHECK(
           model_residency_coordinator_->finish_initialization(master_status_));
+    }
+    if (engine_options.enable_kvcache_store() &&
+        engine_options.instance_role() != InstanceRole::DECODE) {
+      kv_transfer_coordinator_->initialize_store_lookup(engine_options);
     }
     model_args_ = engine->model_args();
     if (options_.enable_service_routing()) {
