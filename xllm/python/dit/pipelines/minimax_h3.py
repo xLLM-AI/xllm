@@ -218,11 +218,14 @@ class MiniMaxH3Pipeline:
         laser_attention_enabled: bool = False,
         rainfusion_enabled: bool = False,
         vae_decoder_partition: bool = False,
+        video_vae_fp16: bool = False,
         vae_barrier: Callable[[], None] | None = None,
         sp_exchange_async: Callable[[torch.Tensor, bool], Callable[[], torch.Tensor]] | None = None,
         prepare_reference_media: Callable[[torch.Tensor, float | None, float, int], torch.Tensor] | None = None,
         prepare_reference_audio: Callable[[torch.Tensor, int, float], tuple[torch.Tensor, int]] | None = None,
     ) -> None:
+        if video_vae_fp16 and vae_decoder_partition:
+            raise ValueError("MiniMax-H3 FP16 video VAE decode cannot be combined with VAE decoder partitioning")
         if task_type not in ("fl2va", "ref2va"):
             raise ValueError(f"Unsupported MiniMax-H3 task_type: {task_type}")
         if task_type == "ref2va" and (prepare_reference_media is None or prepare_reference_audio is None):
@@ -232,7 +235,7 @@ class MiniMaxH3Pipeline:
         self._cache_reduce_mean = None
         self._device = torch.device(device)
         self._laser_attention_enabled = laser_attention_enabled
-        self._video_vae_fp16 = False
+        self._video_vae_fp16 = video_vae_fp16
         self._is_driver = is_driver
         self._task_type = task_type
         self._prepare_reference_media = prepare_reference_media
@@ -249,9 +252,6 @@ class MiniMaxH3Pipeline:
 
     def set_cache_reduce_mean(self, callback: Callable[[torch.Tensor], torch.Tensor]) -> None:
         self._cache_reduce_mean = callback
-
-    def enable_video_vae_fp16(self) -> None:
-        self._video_vae_fp16 = True
 
     def checkpoint_components(self) -> tuple[ComponentLoad, ...]:
         transformer = "transformer_ref" if self._task_type == "ref2va" else "transformer"

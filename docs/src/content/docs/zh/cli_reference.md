@@ -272,7 +272,7 @@ xLLM 使用 gflags 管理服务启动参数。`--model <PATH>` 是唯一必填�
 | `dit_enable_vae_tiling` | `bool` | `false` | 是否启用 VAE tiling，目前仅支持 `qwen-image-edit-plus`。 |
 | `dit_vae_image_size` | `int64` | `1048576` | Qwen-Image-Edit-Plus VAE 用于计算维度的 image size。 |
 | `dit_sparse_attention_enabled` | `bool` | `false` | 是否为 WAN 启用 block-wise sparse attention / RainFusion。 |
-| `dit_minimax_h3_video_vae_fp16` | `bool` | `false` | 在 NPU 上为 Python MiniMax-H3 视频 VAE 启用 FP16 autocast。权重和音频 VAE 精度沿用 FP32。 |
+| `dit_minimax_h3_video_vae_fp16` | `bool` | `false` | 在 NPU 上为 Python MiniMax-H3 视频 VAE 启用 FP16 autocast。要求 `dit_minimax_h3_vae_decoder_partition=false`。权重和音频 VAE 精度沿用 FP32。 |
 | `dit_sparse_attention_sparsity` | `double` | `0.5` | sparse attention 稀疏度，取值 `[0.0, 1.0)`；`0.0` 表示 dense attention，`0.5` 表示丢弃 50% 的 block。 |
 | `dit_sparse_attention_pool_size` | `int64` | `128` | block-wise mask 生成时 sparse attention 的 pooling 窗口大小。 |
 | `dit_sparse_attention_sparse_start_step` | `int64` | `0` | 开始使用 sparse attention 的 step 索引；此前的 step 使用 dense attention。 |

@@ -68,7 +68,8 @@ DEFINE_bool(dit_minimax_h3_vae_decoder_partition,
 
 DEFINE_bool(dit_minimax_h3_video_vae_fp16,
             false,
-            "Use FP16 autocast for the Python MiniMax-H3 video VAE on NPU.");
+            "Use FP16 autocast for the Python MiniMax-H3 video VAE on NPU. "
+            "Requires VAE decoder partitioning to be disabled.");
 
 DEFINE_int64(dit_generation_image_area_max,
              0,
