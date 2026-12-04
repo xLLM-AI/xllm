@@ -90,7 +90,6 @@ def _compute_mega_prefill_num_matrices(query_lengths: list[int], num_value_heads
 
 class Qwen3_5GdnMetadataBuilder:
     metadata_type: type[object] = GdnMetadata
-    supports_linear_spec_verify_graph = True
 
     def __init__(self, cfg: Qwen3_5Config) -> None:
         if cfg.linear_conv_kernel_dim != 4:
@@ -172,6 +171,10 @@ class Qwen3_5GdnMetadataBuilder:
             # padding scalar on-device instead of allocating it per update.
             self._padding_state_index = torch.full((), -1, dtype=torch.int32, device=device)
 
+    @property
+    def decode_graph_checkpoint_stride(self) -> int | None:
+        return self._checkpoint_stride
+
     def allocate_persistent(self, input_batch: InputBatch, metadata: ExecutionMetadataSource) -> GdnMetadata:
         return self.build(input_batch, metadata)
 
@@ -235,42 +238,6 @@ class Qwen3_5GdnMetadataBuilder:
         device = input_batch.input_ids.device
         if device != self._device:
             raise ValueError("Qwen3.5 GDN input and state caches must use one device")
-        graph = getattr(metadata, "linear_verify_graph", None)
-        if graph is not None:
-            if graph.query_width != self._checkpoint_stride:
-                raise ValueError("Qwen3.5 packed graph width must match the GDN checkpoint stride")
-            batch_size = graph.state_indices.numel()
-            token_count = input_batch.num_tokens_after_padding
-            if graph.cu_seqlens is not None and (
-                graph.cu_seqlens.shape != (batch_size + 1,)
-                or graph.cu_seqlens.dtype != torch.int32
-                or graph.cu_seqlens.device != device
-            ):
-                raise ValueError("Qwen3.5 packed graph requires device int32 request endpoints")
-            tensors = (
-                (graph.state_indices, batch_size, torch.int32),
-                (graph.num_accepted_tokens, batch_size, torch.int32),
-            )
-            if graph.cu_seqlens is None:
-                tensors += (
-                    (graph.packed_to_dense, token_count, torch.int64),
-                    (graph.dense_to_packed, batch_size * graph.query_width, torch.int64),
-                )
-            for tensor, count, dtype in tensors:
-                if tensor is None or tensor.shape != (count,) or tensor.dtype != dtype or tensor.device != device:
-                    raise ValueError("Qwen3.5 packed graph requires fixed request indices and token maps")
-            return self._with_shared_verify_indices(
-                GdnVerifyMetadata(
-                    self._state_caches,
-                    graph.state_indices,
-                    graph.num_accepted_tokens,
-                    graph.query_width,
-                    graph.packed_to_dense,
-                    graph.dense_to_packed,
-                    graph.cu_seqlens,
-                ),
-                persistent_metadata if isinstance(persistent_metadata, GdnVerifyMetadata) else None,
-            )
         read_indices, write_indices = resolve_linear_state_io_indices(metadata)
         if read_indices is None or write_indices is None:
             raise RuntimeError("Qwen3.5 GDN requires read/write state indices")
@@ -278,13 +245,17 @@ class Qwen3_5GdnMetadataBuilder:
             raise ValueError("Qwen3.5 GDN state indices must be one-dimensional and shape-aligned")
         read_indices = read_indices.to(device=device, dtype=torch.int32).contiguous()
         write_indices = write_indices.to(device=device, dtype=torch.int32).contiguous()
-        # It must restore the last accepted checkpoint before processing rows.
-        if getattr(metadata, "is_target_verify", False):
+        is_prefill = metadata.is_prefill or metadata.is_chunked_prefill
+        if (
+            not is_prefill
+            and self._checkpoint_stride > 1
+            and input_batch.num_tokens_after_padding > metadata.num_requests
+        ):
             return self._with_shared_verify_indices(
                 self._build_verify(input_batch, metadata, write_indices),
                 persistent_metadata if isinstance(persistent_metadata, GdnVerifyMetadata) else None,
             )
-        if not (metadata.is_prefill or metadata.is_chunked_prefill):
+        if not is_prefill:
             # Captured decode graphs index their whole padded bucket.
             if read_indices.numel() != input_batch.num_tokens_after_padding or read_indices.numel() == 0:
                 raise ValueError("Qwen3.5 GDN decode requires one state slot per token")
@@ -486,9 +457,10 @@ class Qwen3_5GdnMetadataBuilder:
         # execution stream, so retain the final Device views without reading
         # them on the Host or allocating graph-time index tensors.
         if not accepted_host and state_indices.numel() * width == input_batch.num_tokens_after_padding:
+            if accepted is None:
+                accepted = torch.ones_like(state_indices)
             if (
                 state_indices.numel() == 0
-                or accepted is None
                 or accepted.ndim != 1
                 or accepted.numel() != state_indices.numel()
                 or accepted.dtype != torch.int32
@@ -520,7 +492,10 @@ class Qwen3_5GdnMetadataBuilder:
             state_indices = state_indices.index_select(0, starts)
         elif state_indices.numel() != batch_size:
             raise ValueError("Qwen3.5 MTP requires one state slot per request or packed token")
-        if accepted is None or accepted.ndim != 1 or accepted.numel() != batch_size:
+        if accepted is None:
+            accepted = torch.ones_like(state_indices)
+            accepted_host = (1,) * batch_size
+        if accepted.ndim != 1 or accepted.numel() != batch_size:
             raise ValueError("Qwen3.5 MTP accepted counts must be sequence-scoped")
         if len(accepted_host) != batch_size or any(count < 1 or count > width for count in accepted_host):
             raise ValueError("Qwen3.5 MTP accepted counts must be in [1, checkpoint stride]")

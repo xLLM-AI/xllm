@@ -121,7 +121,7 @@ class QWen3ModelImpl : public LlmModelImplBase<layer::Qwen3DecoderLayer> {
 
     std::optional<torch::Tensor> residual;
     for (size_t i = 0; i < layers_.size(); i++) {
-      if (!local_params.synchronize_layer(static_cast<uint32_t>(i))) {
+      if (!local_params.parallel.synchronize_layer(static_cast<uint32_t>(i))) {
         return ModelOutput();
       }
 #if defined(USE_CUDA)

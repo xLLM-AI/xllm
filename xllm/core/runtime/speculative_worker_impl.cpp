@@ -24,7 +24,6 @@ limitations under the License.
 #include "core/framework/constrained/json_object_grammar.h"
 #include "core/framework/eplb/eplb_utils.h"
 #include "core/framework/model/model_args.h"
-#include "core/framework/speculative/verify_layout.h"
 #include "core/kv_cache/layout/kv_cache_shape.h"
 #include "core/util/tensor_helper.h"
 #include "framework/model_loader/model_loader.h"
@@ -62,11 +61,6 @@ void prepare_dummy_input(Input& input, const WorkerImpl& worker) {
   }
   build_dummy_forward_input(input, query_width, context);
   if (query_width > 1) {
-    if (has_linear_attention_layers(context.get_model_args())) {
-      params.num_accepted_tokens_host = {1};
-      params.num_accepted_tokens =
-          torch::ones({1}, input.token_ids.options().dtype(torch::kInt32));
-    }
     params.meta.batch_forward_type = BatchForwardType::CHUNKED_PREFILL;
     params.meta.q_max_seq_len = query_width;
     params.meta.kv_max_seq_len = query_width;
@@ -285,17 +279,14 @@ ForwardOutput finalize_verify_output(
     ForwardOutput target_output,
     SampleOutput val_output,
     const std::vector<JsonObjectGrammarState>& json_object_states) {
-  std::vector<char> constrained_mask;
+  CHECK(json_object_states.empty() ||
+        json_object_states.size() >=
+            static_cast<size_t>(val_output.next_tokens.size(/*dim=*/0)))
+      << "verification constraint mask has fewer rows than tokens";
+  auto& constrained_mask = target_output.verify_json_object_mask_.emplace();
   constrained_mask.reserve(json_object_states.size());
   for (const JsonObjectGrammarState& state : json_object_states) {
     constrained_mask.push_back(static_cast<char>(state.initialized()));
-  }
-  if (val_output.next_tokens.is_cpu()) {
-    target_output.spec_verify_stats =
-        make_verify_stats(val_output.next_tokens, constrained_mask);
-  } else {
-    target_output.is_verify_stats_deferred = true;
-    target_output.constrained_mask = std::move(constrained_mask);
   }
   target_output.sample_output = std::move(val_output);
   return target_output;

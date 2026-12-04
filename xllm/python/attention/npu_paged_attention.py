@@ -314,7 +314,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         self._graph_index_history_max_kv: int | None = None
 
     @property
-    def supports_linear_spec_verify_graph(self) -> bool:
+    def supports_paged_decode_with_checkpoints(self) -> bool:
         return self._shared_kv_layout is None
 
     @property
@@ -444,25 +444,27 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
     ) -> _PreparedPagedAttention | _PreparedMlaAttention:
         """Borrow final metadata views; dummy warmup may allocate padding views."""
         expanded = getattr(metadata, "expanded_decode_metadata", None)
-        spec_verify = getattr(metadata, "is_target_verify", False)
-        use_expanded = expanded is not None and expanded.enabled
-        if (
-            getattr(metadata, "has_kv_shard", False)
-            or (use_expanded and not spec_verify)
-            or (spec_verify and self._is_mla)
-        ):
+        num_tokens = metadata.slot_mapping.numel()
+        num_requests = getattr(metadata, "num_requests", 0)
+        has_token_aligned_kv = expanded is not None or (
+            0 < num_requests < num_tokens
+            and metadata.block_table is not None
+            and metadata.block_table.shape[0] == num_tokens
+        )
+        if getattr(metadata, "has_kv_shard", False) or (has_token_aligned_kv and self._is_mla):
             raise ValueError("prepared paged metadata requires supported unsharded attention")
-        if use_expanded:
-            batch_size = metadata.slot_mapping.numel()
+        if expanded is not None:
+            batch_size = num_tokens
             query_ends = list(range(1, batch_size + 1))
             block_table = expanded.block_table
             kv_lengths = expanded.kv_seq_lens_host_values
             device_lengths = expanded.kv_seq_lens
         else:
+            block_table = metadata.block_table
             q_lens = metadata.q_seq_lens
             if q_lens is None:
                 raise ValueError("prepared paged metadata requires query lengths")
-            batch_size = q_lens.numel()
+            batch_size = num_tokens if has_token_aligned_kv else q_lens.numel()
             host_query_ends = getattr(metadata, "q_cu_seq_lens_host_values", None)
             if host_query_ends is None:
                 raise ValueError("prepared paged metadata requires Host query ends")
@@ -472,19 +474,11 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
                 query_ends = list(host_query_ends)
             else:
                 raise ValueError("prepared Host query ends must match the batch")
-            block_table = metadata.block_table
+            if has_token_aligned_kv and query_ends != list(range(1, batch_size + 1)):
+                raise ValueError("prepared token-row metadata requires one query per KV row")
             kv_lengths = getattr(metadata, "kv_seq_lens_host_values", None)
             device_lengths = getattr(metadata, "kv_seq_lens", None)
         shared_full_table, shared_full_slots = self._direct_full_addresses(metadata, block_table)
-        if spec_verify:
-            if (
-                metadata.is_prefill
-                or getattr(metadata, "is_mixed", False)
-                or (not use_expanded and (metadata.is_chunked_prefill or query_ends != list(range(1, batch_size + 1))))
-            ):
-                raise ValueError("prepared speculative decode requires expanded one-token attention rows")
-            if block_table is None:
-                raise ValueError("prepared speculative decode requires a paged block table")
         actual_seq_q: list[int] = []
         actual_seq_kv: list[int] = []
         if block_table is not None:
@@ -554,7 +548,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             widths = [end - start for start, end in zip([0, *query_ends[:-1]], query_ends)]
             if not widths or widths[0] <= 0 or any(width != widths[0] for width in widths):
                 raise ValueError("block draft queries must have a fixed positive width")
-            decode = spec_verify or not (metadata.is_prefill or metadata.is_chunked_prefill)
+            decode = has_token_aligned_kv or not (metadata.is_prefill or metadata.is_chunked_prefill)
             kv_capacity = (
                 block_table.shape[1] * self.page_size
                 if decode
@@ -612,6 +606,10 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         graph_mode: bool,
         update_shared_full_tables: bool = True,
     ) -> ExpandedDecodeMetadata | None:
+        prepared = getattr(metadata, "prepared_attention_state", None)
+        expanded = (
+            resolve_expanded_decode_metadata(metadata, block_size=self.logical_page_size) if prepared is None else None
+        )
         # Device KV lengths can change between forwards while the prepared
         # Slot binding stays the same. Masks are shared only within a forward.
         self._fia_visibility.reset()
@@ -624,22 +622,25 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         self._shared_full_slot_mappings = {}
         self._shared_full_slot_mapping_source = None
         self._direct_full_slot_mapping = None
-        prepared = getattr(metadata, "prepared_attention_state", None)
-        expanded = (
-            resolve_expanded_decode_metadata(metadata, block_size=self.logical_page_size) if prepared is None else None
-        )
         if not self._is_mla:
             device_lengths = isinstance(prepared, _PreparedPagedAttention) and prepared.device_kv_lengths is not None
-            kv_seq_lens = metadata.kv_seq_lens if self.sliding_window > 0 and expanded is None else None
+            num_requests = getattr(metadata, "num_requests", 0)
+            num_tokens = metadata.slot_mapping.numel()
+            has_prepared_token_aligned_kv = (
+                isinstance(prepared, _PreparedPagedAttention)
+                and 0 < num_requests < num_tokens
+                and len(prepared.actual_seq_q) == num_tokens
+            )
+            kv_seq_lens = metadata.kv_seq_lens
             self._paged_prefill = (
                 expanded is None
-                and not (device_lengths and getattr(metadata, "is_target_verify", False))
+                and not has_prepared_token_aligned_kv
                 and (
                     metadata.is_prefill
                     or metadata.is_chunked_prefill
                     or not (self.causal and getattr(metadata, "is_causal", True))
                     or device_lengths
-                    or (kv_seq_lens is not None and kv_seq_lens.numel() != metadata.slot_mapping.numel())
+                    or (kv_seq_lens is not None and kv_seq_lens.numel() != num_tokens)
                 )
             )
         if isinstance(prepared, _PreparedMlaAttention):
@@ -686,14 +687,6 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             self._actual_seq_lens = None if graph_mode else prepared.query_ends
             self._actual_seq_q = prepared.actual_seq_q
             self._actual_seq_kv = prepared.actual_seq_kv
-            if (
-                graph_mode
-                and prepared.device_kv_lengths is not None
-                and getattr(metadata, "linear_verify_graph", None) is not None
-            ):
-                # The Slot owns conservative Host bounds, not accepted Device
-                # lengths. Captured FIA tasks retain this entry-private list.
-                prepared.actual_seq_kv[:] = metadata.kv_seq_lens_host_values
             context = get_forward_context_or_none() if graph_mode else None
             execution_state = None if context is None else context.execution_state
             if execution_state is not None and prepared.device_kv_lengths is not None:
@@ -714,12 +707,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
                 self._paged_graph_state = None
             return None
         self._metadata = metadata
-        graph_prefill = (
-            graph_mode
-            and (metadata.is_prefill or metadata.is_chunked_prefill)
-            and not getattr(metadata, "is_target_verify", False)
-            and expanded is None
-        )
+        graph_prefill = graph_mode and (metadata.is_prefill or metadata.is_chunked_prefill) and expanded is None
         block_table = expanded.block_table if expanded is not None else metadata.block_table
         direct_table, self._direct_full_slot_mapping = self._direct_full_addresses(metadata, block_table)
         if direct_table is not None:
@@ -808,6 +796,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         if self._is_mla and kv_seq_lens is not None:
             mla_device = kv_seq_lens.device
             actual_seq_kv = kv_seq_lens.to(torch.int32).to(mla_device)
+            qo_indptr = getattr(metadata, "qo_indptr", None) if graph_mode else None
             if expanded is not None:
                 actual_seq_q = torch.arange(
                     1,
@@ -815,6 +804,8 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
                     dtype=torch.int32,
                     device=mla_device,
                 )
+            elif qo_indptr is not None:
+                actual_seq_q = qo_indptr[1:]
             elif metadata.q_cu_seq_lens is not None:
                 actual_seq_q = self._query_sequence_ends(
                     metadata.q_cu_seq_lens,
@@ -840,7 +831,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
                 self._mla_actual_seq_kv = actual_seq_kv
             max_query_len = 1 if expanded is not None else getattr(metadata, "max_query_len", None)
             query_ends = None
-            if expanded is None:
+            if expanded is None and qo_indptr is None:
                 query_ends = getattr(metadata, "q_cu_seq_lens_host_values", None)
                 if query_ends and query_ends[0] == 0:
                     query_ends = query_ends[1:]
@@ -2115,7 +2106,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         prepared = getattr(metadata, "prepared_attention_state", None)
         if isinstance(prepared, _PreparedPagedAttention) and prepared.device_kv_lengths is not None:
             if any(width != 1 for width in prepared.query_lengths) or len(prepared.query_lengths) != num_tokens:
-                raise ValueError("device-length decode requires one query per expanded attention row")
+                raise ValueError("device-length decode requires one query per KV row")
             # The speculative prefix is committed on Device after Host
             # preparation. Capture fixed Host capacities and mask their tail
             # from the live Slot lengths, including inside ACL graph replay.

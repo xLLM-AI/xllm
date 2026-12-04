@@ -84,27 +84,6 @@ class VlmModelParams final {
     linear_state_validity_mask.clear();
   }
 
-  bool synchronize_layer(int64_t layer_idx) const {
-    if (parallel.layer_wise_load_synchronizer == nullptr) {
-      return true;
-    }
-    CHECK_GE(layer_idx, 0);
-    if (static_cast<uint64_t>(layer_idx) % parallel.layers_per_event == 0) {
-      return parallel.layer_wise_load_synchronizer->synchronize_layer(
-          layer_idx / parallel.layers_per_event);
-    }
-    return true;
-  }
-
-  bool synchronize_draft_layer() const {
-    if (parallel.layer_wise_load_synchronizer == nullptr ||
-        !parallel.draft_load_event_index.has_value()) {
-      return true;
-    }
-    return parallel.layer_wise_load_synchronizer->synchronize_layer(
-        static_cast<int64_t>(*parallel.draft_load_event_index));
-  }
-
   bool record_layer(uint32_t layer_idx, const torch::Device& device) const {
 #if defined(USE_MLU) || defined(USE_DCU)
     if (parallel.layer_synchronizer != nullptr) {

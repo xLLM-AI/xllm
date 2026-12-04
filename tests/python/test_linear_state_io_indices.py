@@ -32,7 +32,6 @@ def _metadata(
     *,
     is_prefill: bool,
     is_chunked_prefill: bool = False,
-    max_query_len: int = 1,
 ) -> SimpleNamespace:
     return SimpleNamespace(
         linear_state_indices=write_indices,
@@ -40,8 +39,6 @@ def _metadata(
         linear_state_write_indices=write_indices,
         is_prefill=is_prefill,
         is_chunked_prefill=is_chunked_prefill,
-        max_query_len=max_query_len,
-        is_target_verify=max_query_len > 1,
     )
 
 
@@ -109,28 +106,10 @@ def test_decode_rejects_distinct_read_and_write_indices() -> None:
 
     with pytest.raises(
         RuntimeError,
-        match="read/write separation is only supported for non-speculative prefill",
+        match="read/write separation is only supported for extending the prefix",
     ):
         _resolve_linear_state_io_indices(
             _metadata(torch.tensor([3], dtype=torch.int32), read_indices, is_prefill=False)
-        )
-
-
-def test_spec_verify_rejects_distinct_read_and_write_indices() -> None:
-    read_indices = torch.tensor([2], dtype=torch.int32)
-    write_indices = torch.tensor([3], dtype=torch.int32)
-
-    with pytest.raises(
-        RuntimeError,
-        match="read/write separation is only supported for non-speculative prefill",
-    ):
-        _resolve_linear_state_io_indices(
-            _metadata(
-                write_indices,
-                read_indices,
-                is_prefill=True,
-                max_query_len=2,
-            )
         )
 
 

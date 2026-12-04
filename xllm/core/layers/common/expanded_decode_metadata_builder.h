@@ -15,12 +15,9 @@ limitations under the License.
 
 #pragma once
 
-#include <torch/types.h>
-
 #include <cstdint>
-#include <vector>
 
-#include "layers/common/attention_metadata.h"
+#include "core/layers/common/attention_metadata.h"
 
 namespace xllm {
 class ModelParamsView;
@@ -32,22 +29,16 @@ class ExpandedDecodeMetadataBuilder final {
   template <typename Source>
   static void populate(ModelParamsView target,
                        const Source& source,
-                       const torch::Tensor& kv_seq_lens,
                        int32_t block_size);
 
-  static void populate_expanded_layout(
-      ModelParamsView target,
-      const torch::Tensor& expanded_kv_seq_lens,
-      const torch::Tensor& expanded_block_tables,
-      std::vector<int32_t> expanded_host_kv_seq_lens,
-      int32_t block_size);
+  static void populate_expanded_layout(ModelParamsView target,
+                                       int32_t block_size);
 
   static void reset_expanded_decode_metadata(ModelParamsView target);
 
   static bool update_expanded_decode_host_metadata(ModelParamsView target);
 
   static void update_expanded_decode_metadata(ModelParamsView target,
-                                              const torch::Device& device,
                                               int32_t block_size);
 
   static ExpandedDecodeMetadata build(const ModelParamsView& params);

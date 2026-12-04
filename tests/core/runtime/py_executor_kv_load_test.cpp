@@ -194,14 +194,15 @@ patch.__enter__()
         storage.attn_metadata->is_prefill = true;
         storage.parallel.layer_wise_load_synchronizer = load;
         storage.parallel.layers_per_event = 1;
-        storage.parallel.draft_load_event_index = 2;
         storage.enable_graph = graph;
         const ModelOutput output = executor.run(torch::tensor({3}),
                                                 torch::tensor({0}),
                                                 caches,
                                                 ModelParamsView(storage));
-        EXPECT_EQ(load->waited(), (std::vector<int64_t>{0, 1, 2}));
-        EXPECT_EQ(ready[2].item<float>(), 7.0F);
+        EXPECT_EQ(load->waited(),
+                  (layerwise ? std::vector<int64_t>{0, 1}
+                             : std::vector<int64_t>{0, 1, 2}));
+        EXPECT_EQ(ready[2].item<float>(), layerwise ? 0.0F : 7.0F);
         EXPECT_EQ(output.hidden_states.item<float>(), 10.0F);
       }
     }

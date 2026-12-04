@@ -232,8 +232,6 @@ DEFINE_COUNTER(speculative_execution_latency_seconds_validation,
 
 DEFINE_COUNTER(speculative_num_drafts_total,
                "Total number of speculative proposal sequences");
-DEFINE_COUNTER(speculative_num_accepted_tokens_total,
-               "Total number of accepted tokens in validation");
 DEFINE_COUNTER(speculative_num_draft_tokens_total,
                "Total number of draft tokens");
 DEFINE_MULTI_COUNTER(speculative_num_accepted_tokens_per_pos,
@@ -242,14 +240,8 @@ DEFINE_MULTI_COUNTER(speculative_num_accepted_tokens_per_pos,
                      "position");
 DEFINE_COUNTER(speculative_num_accepted_tokens_constrained_total,
                "Accepted speculative tokens from constrained rows");
-DEFINE_COUNTER(speculative_num_accepted_tokens_plain_total,
-               "Accepted speculative tokens from plain rows");
 DEFINE_COUNTER(speculative_num_draft_tokens_constrained_total,
                "Draft speculative tokens from constrained rows");
-DEFINE_COUNTER(speculative_num_draft_tokens_plain_total,
-               "Draft speculative tokens from plain rows");
-DEFINE_COUNTER(speculative_unified_graph_executions_total,
-               "Successful unified Python MTP graph executions");
 
 // proto metrics
 DEFINE_COUNTER(proto_latency_seconds_proto2i,

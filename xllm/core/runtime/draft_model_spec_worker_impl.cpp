@@ -107,8 +107,10 @@ void DraftModelSpecWorkerImpl<TargetInput>::prepare_draft_padding(
   if (!draft_impl_->uses_npu_dp_ep_padding()) {
     return;
   }
-  const bool is_prefill = params.meta.batch_forward_type.no_decode() ||
-                          params.meta.is_multi_token_decode();
+  const auto& meta = params.meta;
+  const bool is_prefill =
+      meta.batch_forward_type.no_decode() ||
+      (meta.batch_forward_type.is_decode() && meta.q_max_seq_len > 1);
   const auto& tokens = params.parallel.dp_global_token_nums;
   const auto& raw_tokens = params.parallel.raw_dp_global_token_nums;
   if (!is_prefill) {
@@ -605,6 +607,10 @@ DraftModelSpecWorkerImpl<TargetInput>::step_no_sync(
   Stream& input_stream = prepare_stream ? *prepare_stream : compute_stream;
   worker.prepare_work_before_execute(
       input, processed_input, &input_stream, &input_stream != &compute_stream);
+  if (&worker == draft_impl_.get() &&
+      processed_input.input_params.parallel.layer_wise_load_synchronizer) {
+    worker.set_hierarchy_layer_synchronizer(processed_input.input_params);
+  }
   return worker.execute_no_sync_on_stream(
       processed_input, compute_stream, completion);
 }

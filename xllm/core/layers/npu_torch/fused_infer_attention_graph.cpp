@@ -34,14 +34,9 @@ torch::Tensor xllm::layer::detail::run_fused_infer_attention_graph(
     const std::vector<int64_t>& actual_seq_lengths_kv,
     double scale,
     const ProcessGroup* dcp_group,
-    xllm::npu::FusedInferAttentionGraphBranch branch,
     torch::Tensor& output) {
   CHECK(graph_context != nullptr && graph_context->capturing)
       << "FIA graph update can only be registered during capture";
-  const auto& tasks = graph_context->fused_infer_attention_tasks;
-  CHECK(tasks.empty() || tasks.front().branch == branch)
-      << "FIA graph tasks must share one decode branch";
-
   const int32_t dcp_size = dcp_group ? dcp_group->world_size() : 1;
   const bool softmax_lse_flag = dcp_size > 1;
   xllm::npu::FusedInferAttentionWorkspaceSignature workspace_signature{
@@ -116,7 +111,6 @@ torch::Tensor xllm::layer::detail::run_fused_infer_attention_graph(
   task.block_table = block_table;
   task.dcp_size = dcp_size;
   task.dcp_rank = dcp_group ? dcp_group->rank() : 0;
-  task.branch = branch;
   task.capture_order = graph_context->next_capture_order++;
   task.handle = handle;
   task.event = std::move(event);

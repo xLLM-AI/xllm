@@ -538,10 +538,6 @@ TEST_F(MTPHostOffloadTest, BindsAndReleasesUnifiedTransferOwner) {
     EXPECT_EQ(target_owner.get(), target_worker_transfer.get());
     EXPECT_EQ(target_owner.get(), draft_worker_transfer.get());
     EXPECT_TRUE(target_owner->registration_finalized());
-    EXPECT_TRUE(target_owner->supports_block_type(
-        HierarchyKVTransfer::CacheRole::TARGET, BlockType::KV));
-    EXPECT_TRUE(target_owner->supports_block_type(
-        HierarchyKVTransfer::CacheRole::DRAFT, BlockType::KV));
     transfer_lifetime = target_owner;
   }
 
@@ -578,10 +574,6 @@ TEST_F(MTPHostOffloadTest, DFlashUsesSpeculativeHierarchyTransferLifecycle) {
     EXPECT_EQ(transfer.get(), worker->target_worker_transfer().get());
     EXPECT_EQ(transfer.get(), worker->draft_worker_transfer().get());
     EXPECT_TRUE(transfer->registration_finalized());
-    EXPECT_TRUE(transfer->supports_block_type(
-        HierarchyKVTransfer::CacheRole::TARGET, BlockType::KV));
-    EXPECT_TRUE(transfer->supports_block_type(
-        HierarchyKVTransfer::CacheRole::DRAFT, BlockType::KV));
     transfer_lifetime = transfer;
   }
 
@@ -616,9 +608,6 @@ TEST_F(MTPHostOffloadTest, UnifiedTransferRoundTripUsesSharedSynchronizer) {
   target_ptr->initialize_hierarchy_cache(target_shape);
   draft_ptr->initialize_hierarchy_cache(draft_shape);
   worker.finalize_hierarchy_transfers();
-  std::shared_ptr<HierarchyKVTransfer> unified_transfer =
-      worker.target_transfer_owner();
-  ASSERT_NE(unified_transfer, nullptr);
 
   target_ptr->fill_block(kSourceBlockId, /*value=*/3.0);
   draft_ptr->fill_block(kSourceBlockId, /*value=*/13.0);
@@ -642,21 +631,19 @@ TEST_F(MTPHostOffloadTest, UnifiedTransferRoundTripUsesSharedSynchronizer) {
   worker.set_hierarchy_layer_synchronizer(target_input_params);
   EXPECT_FALSE(target_input_params.meta.requires_host_restore);
   ASSERT_NE(target_input_params.parallel.layer_wise_load_synchronizer, nullptr);
-  EXPECT_FALSE(unified_transfer->take_load_handle(kBatchId).has_value());
 
   LlmModelParams draft_input_params = target_input_params.clone();
   draft_ptr->set_hierarchy_layer_synchronizer(draft_input_params);
   EXPECT_FALSE(draft_input_params.meta.requires_host_restore);
   ASSERT_NE(draft_input_params.parallel.layer_wise_load_synchronizer, nullptr);
-  EXPECT_EQ(target_input_params.parallel.layer_wise_load_synchronizer.get(),
-            draft_input_params.parallel.layer_wise_load_synchronizer.get());
   EXPECT_EQ(target_input_params.parallel.layers_per_event, 2U);
-  EXPECT_EQ(draft_input_params.parallel.layers_per_event, 2U);
+  EXPECT_EQ(draft_input_params.parallel.layer_wise_load_synchronizer->size(),
+            1U);
 
   for (uint32_t layer_index = 0; layer_index < 2; ++layer_index) {
-    ASSERT_TRUE(target_input_params.synchronize_layer(layer_index));
+    ASSERT_TRUE(target_input_params.parallel.synchronize_layer(layer_index));
   }
-  ASSERT_TRUE(draft_input_params.synchronize_draft_layer());
+  ASSERT_TRUE(draft_input_params.parallel.synchronize_layer(/*layer_idx=*/0));
   EXPECT_TRUE(target_ptr->blocks_equal(kSourceBlockId, kDestinationBlockId));
   EXPECT_TRUE(draft_ptr->blocks_equal(kSourceBlockId, kDestinationBlockId));
 }
@@ -751,16 +738,6 @@ TEST_F(MTPHostOffloadTest, Dsv4DraftSkipsUnsupportedCompressedBlockTypes) {
   draft_ptr->initialize_hierarchy_cache(draft_shape);
   worker.finalize_hierarchy_transfers();
 
-  std::shared_ptr<HierarchyKVTransfer> unified_transfer =
-      worker.target_transfer_owner();
-  ASSERT_NE(unified_transfer, nullptr);
-  ASSERT_TRUE(unified_transfer->supports_block_type(
-      HierarchyKVTransfer::CacheRole::DRAFT, BlockType::SWA));
-  ASSERT_FALSE(unified_transfer->supports_block_type(
-      HierarchyKVTransfer::CacheRole::DRAFT, BlockType::C4));
-  ASSERT_FALSE(unified_transfer->supports_block_type(
-      HierarchyKVTransfer::CacheRole::DRAFT, BlockType::C128));
-
   const std::vector<BlockType> block_types = {
       BlockType::SWA, BlockType::C4, BlockType::C128};
   std::vector<BlockTransferInfo> offload_info;
@@ -794,12 +771,12 @@ TEST_F(MTPHostOffloadTest, Dsv4DraftSkipsUnsupportedCompressedBlockTypes) {
   worker.set_hierarchy_layer_synchronizer(target_input_params);
   EXPECT_FALSE(target_input_params.meta.requires_host_restore);
   for (uint32_t layer_index = 0; layer_index < 3; ++layer_index) {
-    ASSERT_TRUE(target_input_params.synchronize_layer(layer_index));
+    ASSERT_TRUE(target_input_params.parallel.synchronize_layer(layer_index));
   }
   LlmModelParams draft_input_params = target_input_params.clone();
   draft_ptr->set_hierarchy_layer_synchronizer(draft_input_params);
   EXPECT_FALSE(draft_input_params.meta.requires_host_restore);
-  ASSERT_TRUE(draft_input_params.synchronize_draft_layer());
+  ASSERT_TRUE(draft_input_params.parallel.synchronize_layer(/*layer_idx=*/0));
 
   for (BlockType block_type : block_types) {
     EXPECT_TRUE(target_ptr->blocks_equal(

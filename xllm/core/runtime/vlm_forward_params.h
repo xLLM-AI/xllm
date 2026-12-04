@@ -220,12 +220,6 @@ inline LlmForwardInput make_llm_draft_input(const VlmForwardInput& target,
       source.graph.acl_graph_task_update_context;
 #endif
   params.graph.input_tokens_override = source.graph.input_tokens_override;
-  params.graph.spec_verify_draft_token_sources =
-      source.graph.spec_verify_draft_token_sources;
-  params.graph.spec_verify_source_addresses_stable =
-      source.graph.spec_verify_source_addresses_stable;
-  params.graph.spec_verify_static_graph_tasks_prepared =
-      source.graph.spec_verify_static_graph_tasks_prepared;
   params.multi_block_tables = source.multi_block_tables;
   params.prefill_without_cache = source.prefill_without_cache;
   params.num_accepted_tokens = source.num_accepted_tokens;

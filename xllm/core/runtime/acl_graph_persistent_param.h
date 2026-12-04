@@ -58,11 +58,6 @@ inline bool operator==(const PagedAttentionPlanDescriptor& lhs,
          lhs.normalized_tiling == rhs.normalized_tiling;
 }
 
-enum class SpecVerifyInputUpdateScope : uint8_t {
-  TOKENS_ONLY,
-  ALL_INPUTS,
-};
-
 // Helper class to hold persistent parameters for graph execution
 // Multiple AclGraph instances can share the same GraphPersistentParam object
 class GraphPersistentParam final {
@@ -99,14 +94,8 @@ class GraphPersistentParam final {
                      const ModelParamsView& params,
                      uint32_t padded_num_tokens);
 
-  // Update persistent graph inputs from speculative-verify source tensors on
-  // the current producer stream. TileLang fusion is an optional specialization
-  // hidden behind this interface.
-  void update_spec_verify_inputs(const torch::Tensor& tokens,
-                                 const torch::Tensor& positions,
-                                 const ModelParamsView& params,
-                                 uint32_t padded_num_tokens,
-                                 SpecVerifyInputUpdateScope scope);
+  void update_spec_verify_inputs(const torch::Tensor& positions,
+                                 const ModelParamsView& params);
 
   // Getter methods for persistent tensors
   torch::Tensor persistent_tokens(uint32_t actual_tokens = 0) const {
@@ -125,8 +114,7 @@ class GraphPersistentParam final {
   }
   const torch::Tensor& tiling_data() const { return tiling_data_; }
   std::optional<PagedAttentionPlanDescriptor> paged_attention_plan_descriptor(
-      int64_t num_rows,
-      int64_t spec_width) const;
+      int64_t num_rows) const;
   std::optional<PagedAttentionPlanDescriptor>
   classify_spec_verify_paged_attention_plan(int64_t num_tokens,
                                             const torch::Tensor& k_cache,
@@ -172,11 +160,6 @@ class GraphPersistentParam final {
                                    bool expanded_decode,
                                    bool copy_to_device = true);
 
-  std::vector<int32_t> update_expanded_spec_decode_attention(
-      const ModelParamsView& input_params,
-      uint32_t actual_num_tokens,
-      uint32_t padded_num_tokens);
-
   torch::Tensor expanded_block_tables_for_graph(
       const ModelParamsView& input_params,
       uint32_t padded_num_tokens) const;
@@ -206,8 +189,7 @@ class GraphPersistentParam final {
 
   torch::Tensor q_seq_lens_;
   torch::Tensor kv_seq_lens_;
-  torch::Tensor q_seq_lens_default_;
-  torch::Tensor kv_seq_lens_default_;
+  torch::Tensor seq_lens_default_;
   torch::Tensor expanded_kv_seq_lens_;
   std::vector<int32_t> persistent_host_q_seq_lens_;
   std::vector<int32_t> persistent_host_kv_seq_lens_;

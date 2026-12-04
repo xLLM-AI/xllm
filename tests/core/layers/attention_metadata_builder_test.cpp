@@ -118,17 +118,17 @@ TEST(AttentionMetadataBuilderTest, PreservesExpandedSharedFullFinalAddresses) {
       {{120, 60}, {120, 60}, {122, 124}, {122, 124}}, torch::kInt32);
   params.attention.device.shared_full_slot_mapping =
       torch::tensor({15362, 15363, 15622, 15623}, torch::kInt32);
-  ExpandedDecodeMetadataBuilder::populate_expanded_layout(
-      params,
-      torch::tensor({3, 4, 7, 8}, torch::kInt32),
-      torch::tensor({{1, 0}, {1, 0}, {2, 3}, {2, 3}}, torch::kInt32),
-      /*expanded_host_kv_seq_lens=*/{3, 4, 7, 8},
-      /*block_size=*/128);
+  params.graph.expanded_kv_seq_lens =
+      torch::tensor(/*data=*/{3, 4, 7, 8}, /*options=*/torch::kInt32);
+  params.graph.expanded_block_tables = torch::tensor(
+      /*data=*/{{1, 0}, {1, 0}, {2, 3}, {2, 3}}, /*options=*/torch::kInt32);
+  params.graph.expanded_kv_seq_lens_vec = {3, 4, 7, 8};
+  ExpandedDecodeMetadataBuilder::populate_expanded_layout(params,
+                                                          /*block_size=*/128);
 
   const AttentionMetadata metadata =
       AttentionMetadataBuilder::build(params, /*enable_mla=*/false);
 
-  ASSERT_TRUE(metadata.expanded_decode.enabled);
   EXPECT_EQ(metadata.shared_full_block_table.sizes(),
             metadata.expanded_decode.block_table.sizes());
   EXPECT_EQ(metadata.shared_full_block_table.data_ptr(),

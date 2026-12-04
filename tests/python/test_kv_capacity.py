@@ -32,7 +32,7 @@ import pytest
 def test_request_kv_warmup_covers_full_context_largest_first(max_pages: int, expected: tuple[int, ...]) -> None:
     from xllm.python.model_executor.runners.kv_capacity import request_decode_kv_capacity_buckets
 
-    assert request_decode_kv_capacity_buckets(128, max_pages, 7) == expected
+    assert request_decode_kv_capacity_buckets(128, max_pages, 7, 1) == expected
 
 
 @pytest.mark.parametrize(
@@ -43,7 +43,7 @@ def test_request_kv_warmup_rejects_invalid_geometry(page_size: int, max_pages: i
     from xllm.python.model_executor.runners.kv_capacity import request_decode_kv_capacity_buckets
 
     with pytest.raises(ValueError):
-        request_decode_kv_capacity_buckets(page_size, max_pages, width)
+        request_decode_kv_capacity_buckets(page_size, max_pages, width, 1)
 
 
 @pytest.mark.parametrize(
@@ -74,7 +74,7 @@ def test_kv_capacity_tiers_retain_full_context(max_pages: int, expected: tuple[i
 def test_kv_capacity_bucket_covers_every_host_bound(bounds: list[int], expected: int) -> None:
     from xllm.python.model_executor.runners.kv_capacity import kv_capacity_bucket
 
-    assert kv_capacity_bucket(bounds, 128, 65) == expected
+    assert kv_capacity_bucket(bounds, 128, (4, 32, 65), 65) == expected
 
 
 @pytest.mark.parametrize("bounds", [None, [], [0], [-1], [513, -1], [1.5], [True], [8321]])
@@ -82,12 +82,11 @@ def test_kv_capacity_rejects_invalid_or_out_of_context_bounds(bounds: list[int] 
     from xllm.python.model_executor.runners.kv_capacity import kv_capacity_bucket
 
     with pytest.raises(ValueError):
-        kv_capacity_bucket(bounds, 128, 65)
+        kv_capacity_bucket(bounds, 128, (4, 32, 65), 65)
 
 
-@pytest.mark.parametrize(("page_size", "max_pages"), [(0, 65), (-1, 65), (128, 0), (128, -1)])
-def test_kv_capacity_rejects_invalid_page_capacity(page_size: int, max_pages: int) -> None:
+def test_kv_capacity_rejects_invalid_page_size() -> None:
     from xllm.python.model_executor.runners.kv_capacity import kv_capacity_bucket
 
     with pytest.raises(ValueError):
-        kv_capacity_bucket([1], page_size, max_pages)
+        kv_capacity_bucket([1], 0, (65,), 65)

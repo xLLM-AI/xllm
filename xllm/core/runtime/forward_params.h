@@ -39,7 +39,6 @@ limitations under the License.
 #include "core/framework/multimodal/mm_batch_data.h"
 #include "core/framework/multimodal/mm_data.h"
 #include "core/framework/sampling/sampling_params.h"
-#include "core/framework/speculative/verify_layout.h"
 #include "core/util/tensor_helper.h"
 #include "platform/device.h"
 #include "platform/platform.h"
@@ -574,11 +573,7 @@ class ForwardOutput final {
   // Optional CPU token snapshot, valid after ready_event. Device next_tokens
   // remains available for continuation; serializers can reuse this D2H copy.
   torch::Tensor next_tokens_host;
-  // Schedule-overlap tails defer the stats build to the consumer; local
-  // runtime handles only, not in proto/shm.
-  SpecVerifyStats spec_verify_stats;
-  bool is_verify_stats_deferred = false;
-  std::vector<char> constrained_mask;
+  std::optional<std::vector<char>> verify_json_object_mask_;
   std::vector<JsonObjectOutputError> json_object_errors;
   std::vector<std::string> failed_request_ids;
   // Keep no-sync input tensor handles alive until downstream consumers finish

@@ -60,12 +60,7 @@ class GraphInputView final {
         expanded_paged_kv_last_page_len(spec.expanded_paged_kv_last_page_len),
         expanded_tiling_data(spec.expanded_tiling_data),
         expanded_kv_seq_lens_vec(spec.expanded_kv_seq_lens_vec),
-        input_tokens_override(spec.input_tokens_override),
-        spec_verify_draft_token_sources(spec.spec_verify_draft_token_sources),
-        spec_verify_source_addresses_stable(
-            spec.spec_verify_source_addresses_stable),
-        spec_verify_static_graph_tasks_prepared(
-            spec.spec_verify_static_graph_tasks_prepared)
+        input_tokens_override(spec.input_tokens_override)
 #if defined(USE_DCU)
         ,
         use_dense_flash_attention(common.use_dense_flash_attention)
@@ -86,9 +81,6 @@ class GraphInputView final {
   torch::Tensor& expanded_tiling_data;
   std::vector<int32_t>& expanded_kv_seq_lens_vec;
   torch::Tensor& input_tokens_override;
-  std::vector<torch::Tensor>& spec_verify_draft_token_sources;
-  bool& spec_verify_source_addresses_stable;
-  bool& spec_verify_static_graph_tasks_prepared;
 
 #if defined(USE_DCU)
   bool& use_dense_flash_attention;
@@ -161,29 +153,6 @@ class ModelParamsView final {
     embedding.linear_state_read_ids.clear();
     embedding.linear_state_read_indices = torch::Tensor();
     linear_state_validity_mask.clear();
-  }
-
-  bool synchronize_layer(int64_t layer_idx) const {
-    if (parallel.layer_wise_load_synchronizer == nullptr) {
-      return true;
-    }
-    CHECK_GE(layer_idx, 0) << "Layer index must be non-negative.";
-    if (static_cast<uint64_t>(layer_idx) % parallel.layers_per_event == 0) {
-      return parallel.layer_wise_load_synchronizer->synchronize_layer(
-          layer_idx / parallel.layers_per_event);
-    }
-    return true;
-  }
-
-  bool synchronize_draft_layer() const {
-    if (parallel.layer_wise_load_synchronizer == nullptr) {
-      return true;
-    }
-    if (!parallel.draft_load_event_index.has_value()) {
-      return true;
-    }
-    return parallel.layer_wise_load_synchronizer->synchronize_layer(
-        static_cast<int64_t>(*parallel.draft_load_event_index));
   }
 
   bool record_layer(uint32_t layer_idx, const torch::Device& device) const {

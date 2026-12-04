@@ -252,7 +252,7 @@ void advance_sampling_history(SamplingParameters& params,
 // Draft proposals and acceptances executed by the verifier, before output
 // truncation. Accepted drafts exclude the target replacement/bonus token.
 struct SpeculativeTokenStats {
-  int64_t accepted_tokens = 0;
+  int64_t num_accepted_draft_tokens_ = 0;
   int64_t proposed_tokens = 0;
   // Actual verifier invocations, including rounds with no selected drafts.
   int64_t verified_rounds = 0;

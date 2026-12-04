@@ -18,8 +18,6 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <algorithm>
-#include <numeric>
-#include <utility>
 #include <vector>
 
 #include "core/framework/model/llm_model_params.h"
@@ -29,76 +27,33 @@ limitations under the License.
 #include "core/util/tensor_helper.h"
 
 namespace xllm::layer {
-namespace {
-
-std::vector<int32_t> expand_host_kv_seq_lens(
-    const std::vector<int32_t>& kv_seq_lens) {
-  std::vector<int32_t> expanded;
-  expanded.reserve(kv_seq_lens.size() * 2);
-  for (int32_t kv_seq_len : kv_seq_lens) {
-    CHECK_GT(kv_seq_len, 0) << "KV sequence length must be positive";
-    expanded.emplace_back(kv_seq_len - 1);
-    expanded.emplace_back(kv_seq_len);
-  }
-  return expanded;
-}
-
-torch::Tensor expand_block_tables(const torch::Tensor& block_tables,
-                                  const std::vector<int32_t>& q_seq_lens) {
-  CHECK_EQ(block_tables.dim(), 2);
-  CHECK_GE(block_tables.size(0), static_cast<int64_t>(q_seq_lens.size()))
-      << "block table rows are fewer than sequences";
-
-  const int64_t num_tokens =
-      std::accumulate(q_seq_lens.begin(), q_seq_lens.end(), int64_t{0});
-  CHECK_GT(num_tokens, 0) << "tokenwise expansion requires query tokens";
-  const bool uniform = std::all_of(
-      q_seq_lens.begin(),
-      q_seq_lens.end(),
-      [width = q_seq_lens.front()](int32_t len) { return len == width; });
-  if (uniform) {
-    return block_tables.repeat_interleave(q_seq_lens.front(), /*dim=*/0);
-  }
-  return block_tables.repeat_interleave(
-      async_h2d_tensor(q_seq_lens, block_tables.device()),
-      /*dim=*/0,
-      /*output_size=*/num_tokens);
-}
-
-}  // namespace
 
 template <typename Source>
 void ExpandedDecodeMetadataBuilder::populate(ModelParamsView target,
                                              const Source& source,
-                                             const torch::Tensor& kv_seq_lens,
                                              int32_t block_size) {
   const torch::Tensor& source_block_tables =
       source.attention.device.block_tables;
-  CHECK(source_block_tables.defined());
-  CHECK_EQ(source_block_tables.dim(), 2);
-  CHECK_EQ(kv_seq_lens.dim(), 1);
-  CHECK_EQ(source_block_tables.size(0), kv_seq_lens.size(0));
-  CHECK_GT(block_size, 0);
-  CHECK_GT(source_block_tables.size(1), 0);
-
   const std::vector<int32_t>& source_host_kv_seq_lens =
       source.attention.host.kv_seq_lens;
-  CHECK_EQ(source_host_kv_seq_lens.size(),
-           static_cast<size_t>(kv_seq_lens.numel()))
-      << "Scheduler host KV lengths must match device sequence count";
-  std::vector<int32_t> expanded_host_kv_seq_lens =
-      expand_host_kv_seq_lens(source_host_kv_seq_lens);
-  torch::Tensor expanded_kv_seq_lens =
-      torch::stack({kv_seq_lens - 1, kv_seq_lens}, /*dim=*/1).flatten();
-  torch::Tensor expanded_block_tables =
+  CHECK_EQ(source_block_tables.dim(), 2);
+  CHECK_EQ(source_block_tables.size(/*dim=*/0), source_host_kv_seq_lens.size());
+  CHECK_GT(source_block_tables.size(/*dim=*/1), 0);
+  auto& expanded_host_kv_seq_lens = target.graph.expanded_kv_seq_lens_vec;
+  expanded_host_kv_seq_lens.clear();
+  expanded_host_kv_seq_lens.reserve(source_host_kv_seq_lens.size() * 2);
+  for (int32_t kv_seq_len : source_host_kv_seq_lens) {
+    CHECK_GT(kv_seq_len, 0) << "KV sequence length must be positive";
+    expanded_host_kv_seq_lens.emplace_back(kv_seq_len - 1);
+    expanded_host_kv_seq_lens.emplace_back(kv_seq_len);
+  }
+  target.graph.expanded_block_tables =
       source_block_tables.repeat_interleave(/*repeats=*/2, /*dim=*/0);
-  populate_expanded_layout(target,
-                           expanded_kv_seq_lens,
-                           expanded_block_tables,
-                           std::move(expanded_host_kv_seq_lens),
-                           block_size);
+  target.graph.expanded_kv_seq_lens = target.attention.device.kv_seq_lens;
+  populate_expanded_layout(target, block_size);
 
-  target.attention.device.block_tables = expanded_block_tables.contiguous();
+  target.attention.device.block_tables =
+      target.graph.expanded_block_tables.contiguous();
   target.attention.device.paged_kv_indptr =
       target.graph.expanded_paged_kv_indptr;
   target.attention.device.paged_kv_indices =
@@ -111,65 +66,72 @@ void ExpandedDecodeMetadataBuilder::populate(ModelParamsView target,
         source.attention.host.block_tables.repeat_interleave(/*repeats=*/2,
                                                              /*dim=*/0);
   }
+  if (source.attention.device.shared_full_block_table.defined()) {
+    target.attention.device.shared_full_block_table =
+        source.attention.device.shared_full_block_table.repeat_interleave(
+            /*repeats=*/2, /*dim=*/0);
+    if (source.attention.host.shared_full_block_table.defined()) {
+      target.attention.host.shared_full_block_table =
+          source.attention.host.shared_full_block_table.repeat_interleave(
+              /*repeats=*/2, /*dim=*/0);
+    }
+  }
 }
 
 void ExpandedDecodeMetadataBuilder::populate_expanded_layout(
     ModelParamsView target,
-    const torch::Tensor& expanded_kv_seq_lens,
-    const torch::Tensor& expanded_block_tables,
-    std::vector<int32_t> expanded_host_kv_seq_lens,
     int32_t block_size) {
+  const auto& expanded_kv_seq_lens = target.graph.expanded_kv_seq_lens;
+  const auto& expanded_block_tables = target.graph.expanded_block_tables;
+  const auto& host_lengths = target.graph.expanded_kv_seq_lens_vec;
+  CHECK_GT(block_size, 0);
   CHECK(expanded_kv_seq_lens.defined());
   CHECK(expanded_block_tables.defined());
   CHECK_EQ(expanded_kv_seq_lens.dim(), 1);
   CHECK_EQ(expanded_block_tables.dim(), 2);
-  CHECK_EQ(expanded_block_tables.size(0), expanded_kv_seq_lens.numel());
-  CHECK(!expanded_host_kv_seq_lens.empty());
-  CHECK_EQ(expanded_host_kv_seq_lens.size(),
-           static_cast<size_t>(expanded_kv_seq_lens.numel()));
+  const int64_t num_tokens = expanded_kv_seq_lens.numel();
+  CHECK_GT(num_tokens, 0);
+  CHECK_EQ(expanded_block_tables.size(/*dim=*/0), num_tokens);
+  CHECK_EQ(host_lengths.size(), static_cast<size_t>(num_tokens));
 
   std::vector<int32_t> page_counts;
   std::vector<int32_t> last_page_lens;
   std::vector<int32_t> indptr = {0};
-  page_counts.reserve(expanded_host_kv_seq_lens.size());
-  last_page_lens.reserve(expanded_host_kv_seq_lens.size());
-  indptr.reserve(expanded_host_kv_seq_lens.size() + 1);
-  for (const int32_t kv_seq_len : expanded_host_kv_seq_lens) {
-    page_counts.emplace_back(
-        util::append_paged_kv_indptr(kv_seq_len,
-                                     expanded_block_tables.size(1),
-                                     block_size,
-                                     indptr,
-                                     last_page_lens));
+  page_counts.reserve(host_lengths.size());
+  last_page_lens.reserve(host_lengths.size());
+  indptr.reserve(host_lengths.size() + 1);
+  const int64_t block_table_width = expanded_block_tables.size(/*dim=*/1);
+  for (const int32_t kv_seq_len : host_lengths) {
+    page_counts.emplace_back(util::append_paged_kv_indptr(
+        kv_seq_len, block_table_width, block_size, indptr, last_page_lens));
   }
 
   const torch::Tensor page_counts_tensor = torch::tensor(
-      page_counts, expanded_block_tables.options().dtype(torch::kInt32));
-  const torch::Tensor page_offsets = torch::arange(
-      expanded_block_tables.size(1), expanded_block_tables.options());
-  const torch::Tensor valid_pages =
-      page_offsets.unsqueeze(0) < page_counts_tensor.unsqueeze(1);
+      page_counts,
+      expanded_block_tables.options().dtype(/*dtype=*/torch::kInt32));
+  const torch::Tensor page_offsets =
+      torch::arange(block_table_width, expanded_block_tables.options());
+  const torch::Tensor valid_pages = page_offsets.unsqueeze(/*dim=*/0) <
+                                    page_counts_tensor.unsqueeze(/*dim=*/1);
   target.graph.expanded_paged_kv_indices =
       expanded_block_tables.masked_select(valid_pages).contiguous();
 
   target.graph.expanded_paged_kv_indptr = torch::tensor(
-      indptr, expanded_block_tables.options().dtype(torch::kInt32));
+      indptr, expanded_block_tables.options().dtype(/*dtype=*/torch::kInt32));
   target.graph.expanded_paged_kv_last_page_len = torch::tensor(
-      last_page_lens, expanded_block_tables.options().dtype(torch::kInt32));
+      last_page_lens,
+      expanded_block_tables.options().dtype(/*dtype=*/torch::kInt32));
 
-  target.graph.expanded_kv_seq_lens = expanded_kv_seq_lens;
-  target.graph.expanded_block_tables = expanded_block_tables;
   target.graph.expanded_tiling_data = torch::Tensor();
-  target.graph.expanded_kv_seq_lens_vec = std::move(expanded_host_kv_seq_lens);
 }
 
 ExpandedDecodeMetadata ExpandedDecodeMetadataBuilder::build(
     const ModelParamsView& params) {
   ExpandedDecodeMetadata metadata;
-  if (params.graph.expanded_kv_seq_lens_vec.empty()) {
+  const auto& host_lengths = params.graph.expanded_kv_seq_lens_vec;
+  if (host_lengths.empty()) {
     return metadata;
   }
-  metadata.enabled = true;
 
   metadata.kv_seq_lens = params.graph.expanded_kv_seq_lens;
   metadata.block_table = params.graph.expanded_block_tables;
@@ -178,51 +140,19 @@ ExpandedDecodeMetadata ExpandedDecodeMetadataBuilder::build(
   metadata.paged_kv_last_page_len =
       params.graph.expanded_paged_kv_last_page_len;
   metadata.paged_attention_tiling_data = params.graph.expanded_tiling_data;
-  metadata.kv_seq_lens_host_vec = params.graph.expanded_kv_seq_lens_vec;
-
-  CHECK(metadata.kv_seq_lens.defined());
-  CHECK(metadata.block_table.defined());
-  CHECK(metadata.paged_kv_indptr.defined());
-  CHECK(metadata.paged_kv_indices.defined());
-  CHECK(metadata.paged_kv_last_page_len.defined());
-  CHECK_EQ(metadata.kv_seq_lens.dim(), 1);
-  CHECK_EQ(metadata.block_table.dim(), 2);
-  const int64_t sequence_count = metadata.kv_seq_lens.numel();
-  CHECK_EQ(metadata.kv_seq_lens_host_vec.size(),
-           static_cast<size_t>(sequence_count));
-  CHECK_EQ(metadata.block_table.size(0), sequence_count);
-  CHECK_EQ(metadata.paged_kv_indptr.dim(), 1);
-  CHECK_EQ(metadata.paged_kv_indptr.numel(), sequence_count + 1);
-  CHECK_EQ(metadata.paged_kv_indices.dim(), 1);
-  CHECK_GT(metadata.paged_kv_indices.numel(), 0);
-  CHECK_EQ(metadata.paged_kv_last_page_len.dim(), 1);
-  CHECK_EQ(metadata.paged_kv_last_page_len.numel(), sequence_count);
-  if (metadata.paged_kv_indptr.device().is_cpu()) {
-    const torch::Tensor& host_indptr = metadata.paged_kv_indptr;
-    const int64_t offset_count = host_indptr.numel() - 1;
-    CHECK(torch::all(host_indptr.narrow(0, 1, offset_count) >=
-                     host_indptr.narrow(0, 0, offset_count))
-              .item<bool>())
-        << "paged_kv_indptr must be monotonic";
-    CHECK_EQ(host_indptr[host_indptr.numel() - 1].item<int32_t>(),
-             metadata.paged_kv_indices.numel());
-  }
-  metadata.kv_seq_lens_host =
-      torch::tensor(metadata.kv_seq_lens_host_vec, torch::kInt32);
+  metadata.kv_seq_lens_host = torch::tensor(host_lengths, torch::kInt32);
+#if defined(USE_NPU)
+  metadata.kv_seq_lens_host_vec.assign(host_lengths.begin(),
+                                       host_lengths.end());
+#endif
   return metadata;
 }
 
 template void ExpandedDecodeMetadataBuilder::populate(ModelParamsView,
-                                                      const ModelParamsView&,
-                                                      const torch::Tensor&,
-                                                      int32_t);
-template void ExpandedDecodeMetadataBuilder::populate(ModelParamsView,
                                                       const LlmModelParams&,
-                                                      const torch::Tensor&,
                                                       int32_t);
 template void ExpandedDecodeMetadataBuilder::populate(ModelParamsView,
                                                       const VlmModelParams&,
-                                                      const torch::Tensor&,
                                                       int32_t);
 
 void ExpandedDecodeMetadataBuilder::reset_expanded_decode_metadata(
@@ -261,20 +191,28 @@ bool ExpandedDecodeMetadataBuilder::update_expanded_decode_host_metadata(
 
 void ExpandedDecodeMetadataBuilder::update_expanded_decode_metadata(
     ModelParamsView target,
-    const torch::Device& device,
     int32_t block_size) {
   if (!update_expanded_decode_host_metadata(target)) {
     return;
   }
-  auto& host_lengths = target.graph.expanded_kv_seq_lens_vec;
-  const auto device_lengths = async_h2d_tensor(host_lengths, device);
-  populate_expanded_layout(
-      target,
-      device_lengths,
-      expand_block_tables(target.attention.device.block_tables,
-                          target.attention.host.q_seq_lens),
-      std::move(host_lengths),
-      block_size);
+  const auto& block_tables = target.attention.device.block_tables;
+  const auto& q_seq_lens = target.attention.host.q_seq_lens;
+  CHECK_EQ(block_tables.dim(), 2);
+  CHECK_EQ(block_tables.size(/*dim=*/0), q_seq_lens.size())
+      << "block table rows must match the request count";
+  const auto& host_lengths = target.graph.expanded_kv_seq_lens_vec;
+  const auto device = block_tables.device();
+  target.graph.expanded_kv_seq_lens = async_h2d_tensor(host_lengths, device);
+  const int32_t query_length = q_seq_lens.front();
+  const bool uniform = std::ranges::all_of(
+      q_seq_lens, [query_length](int32_t len) { return len == query_length; });
+  target.graph.expanded_block_tables =
+      uniform ? block_tables.repeat_interleave(query_length, /*dim=*/0)
+              : block_tables.repeat_interleave(
+                    async_h2d_tensor(q_seq_lens, device),
+                    /*dim=*/0,
+                    /*output_size=*/static_cast<int64_t>(host_lengths.size()));
+  populate_expanded_layout(target, block_size);
 }
 
 }  // namespace xllm::layer

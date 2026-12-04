@@ -15,9 +15,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from itertools import accumulate
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import torch
 from xllm_kernel.ops.attention.kda import causal_conv1d, causal_conv1d_update_v2, chunk_kda_fwd, recurrent_kda
@@ -117,9 +116,27 @@ class KdaLinearAttentionMixin:
         gate_lb = forget_gate.safe_gate_lower_bound
         read_idx, idx = resolve_linear_state_io_indices(metadata)
         is_prefill = metadata.is_prefill or metadata.is_chunked_prefill
-        is_spec_verify = getattr(metadata, "is_target_verify", False)
-        if is_spec_verify and idx is None:
-            raise RuntimeError("KDA spec-verify requires linear-state slots")
+        checkpoint_stride = self._kda_checkpoint_stride
+        if (
+            not is_prefill
+            and checkpoint_stride is not None
+            and checkpoint_stride > 1
+            and batch_size * seq_len > metadata.num_requests
+        ):
+            if idx is None:
+                raise RuntimeError("KDA checkpoint decode requires linear-state slots")
+            return self._decode_with_state_checkpoints(
+                mixed_qkv,
+                forget_gate.gate_from_raw(raw_gate_proj),
+                beta,
+                conv_weight,
+                activation,
+                idx,
+                metadata,
+                conv_cache,
+                ssm_cache,
+                layer_id,
+            )
         num_seqs = idx.shape[0] if idx is not None else batch_size
         # ACL-graph decode with a flattened batch: the model forward unsqueezes
         # the 1-D ``[num_seqs]`` decode input into ``[1, num_seqs]``, so
@@ -130,19 +147,8 @@ class KdaLinearAttentionMixin:
         # 1]`` and take the simple per-sequence path with static shapes. gate
         # ``[1, T, nh, hd]`` / beta ``[1, T, nh]`` follow the same transpose.
         in_graph = in_acl_graph()
-        is_decode = not is_prefill
         flatten_graph_decode = (
-            in_graph
-            and is_decode
-            and not is_spec_verify
-            and idx is not None
-            and batch_size == 1
-            and num_seqs > 1
-            and seq_len == num_seqs
-            # An expanded spec-verify batch keeps the [1, C, T] packing even
-            # though its per-row slot count equals T: the KDA verify grouping
-            # reads [B, C, rows_per_seq] from it (see the dispatch below).
-            and getattr(metadata, "expanded_decode_metadata", None) is None
+            in_graph and not is_prefill and idx is not None and batch_size == 1 and num_seqs > 1 and seq_len == num_seqs
         )
         if flatten_graph_decode:
             mixed_qkv = mixed_qkv.transpose(0, 2)  # [1, C, T] -> [T, C, 1]
@@ -168,113 +174,6 @@ class KdaLinearAttentionMixin:
                 device=device,
             )
         else:
-            # Speculative verify expands one logical sequence into consecutive
-            # batch rows (bonus + drafted tokens, e.g. q_cu=[0,1,2,3,4] for
-            # two k=1 sequences, kv=[n,n+1,m,m+1] per row) while
-            # linear_state_indices stays per SEQUENCE (one slot id per
-            # sequence, e.g. [s1,s2] for the four rows above). Expand each
-            # sequence's slot across its contiguous row group, then merge the
-            # same-slot rows back into single sequences: the recurrent state
-            # must chain bonus -> draft inside one sequence, and the cache
-            # read/write needs one row per slot. Mapping rows to sequences by
-            # position instead (rows==seqs) silently drops the tail rows of
-            # every sequence past the first and corrupts the view/layout
-            # downstream.
-            q_cu_raw = metadata.q_cu_seq_lens
-            if in_graph and getattr(metadata, "expanded_decode_metadata", None) is not None and q_cu_raw is not None:
-                # Graph capture/replay of an expanded spec-verify batch. The
-                # static metadata keeps the PER-ROW layout the attention
-                # backends consume (q_cu/kv/block_table all per token row);
-                # the per-sequence group count rides on q_seq_lens (N
-                # entries of value spec_width). Pure shape math — no
-                # device->host syncs. Row slots arrive per-row and pairwise
-                # equal; take each group's row 0.
-                num_rows = int(mixed_qkv.shape[2])
-                q_seq_lens = getattr(metadata, "q_seq_lens", None)
-                n_groups = int(q_seq_lens.numel()) if q_seq_lens is not None else int(q_cu_raw.numel()) - 1
-                if num_seqs > 0 and n_groups > 0 and (num_rows % n_groups == 0):
-                    if idx.numel() == num_rows:
-                        group_idx = idx.view(n_groups, num_rows // n_groups)[:, 0].contiguous()
-                    else:
-                        group_idx = idx
-                    return self._spec_verify(
-                        mixed_qkv,
-                        forget_gate.gate_from_raw(raw_gate_proj),
-                        beta,
-                        conv_weight,
-                        activation,
-                        group_idx,
-                        metadata,
-                        conv_cache,
-                        ssm_cache,
-                        recurrent_kda,
-                        layer_id,
-                    )
-            q_rows = 0 if in_graph else (int(q_cu_raw.numel()) - 1 if q_cu_raw is not None else 0)
-            per_row_idx = None
-            per_row_cu = None
-            if q_rows == idx.numel() and idx.numel() > 1 and bool((idx[1:] == idx[:-1]).any().item()):
-                # Defensive: indices already duplicated per row.
-                per_row_idx = idx
-                per_row_cu = q_cu_raw
-            elif q_rows > idx.numel() and q_rows % idx.numel() == 0:
-                # Spec-verify expansion (uniform rows per sequence = k+1).
-                per_row_idx = idx.repeat_interleave(q_rows // idx.numel())
-                per_row_cu = q_cu_raw
-            elif (
-                0 < q_rows < idx.numel()
-                and idx.numel() % q_rows == 0
-                and idx.numel() > 1
-                and bool((idx[1:] == idx[:-1]).any().item())
-            ):
-                # Chunked-typed spec verify: q_cu is sequence-scoped while
-                # linear_state_indices is per-row (one row per token).
-                # Normalize to the per-row view — every row is one token.
-                per_row_idx = idx
-                per_row_cu = torch.arange(idx.numel() + 1, dtype=torch.int64, device=idx.device)
-            elif q_rows > idx.numel():
-                raise RuntimeError(
-                    f"unaligned linear-state batch: {q_rows} rows vs {idx.numel()} sequences with non-uniform expansion"
-                )
-            if per_row_idx is not None:
-                if per_row_cu is None:
-                    raise RuntimeError("KDA verify rows require cumulative query lengths")
-                row_lengths = (per_row_cu[1:] - per_row_cu[:-1]).tolist()
-                merged_lengths: list = []
-                merged_slots: list = []
-                for slot, length in zip(per_row_idx.tolist(), row_lengths, strict=True):
-                    if merged_slots and slot == merged_slots[-1]:
-                        merged_lengths[-1] += length
-                    else:
-                        merged_slots.append(slot)
-                        merged_lengths.append(length)
-                if len(set(merged_lengths)) != 1:
-                    raise RuntimeError("KDA verify requires uniform rows per sequence")
-                idx = torch.tensor(merged_slots, dtype=idx.dtype, device=idx.device)
-            if per_row_idx is not None or (
-                (not is_prefill or is_spec_verify)
-                and getattr(metadata, "num_accepted_tokens", None) is not None
-                and idx.numel() > 0
-                and mixed_qkv.dim() == 3
-                and mixed_qkv.shape[2] >= idx.numel()
-                and mixed_qkv.shape[2] % idx.numel() == 0
-                and (is_spec_verify or mixed_qkv.shape[2] > idx.numel())
-            ):
-                return self._spec_verify(
-                    mixed_qkv,
-                    forget_gate.gate_from_raw(raw_gate_proj),
-                    beta,
-                    conv_weight,
-                    activation,
-                    idx,
-                    metadata,
-                    conv_cache,
-                    ssm_cache,
-                    recurrent_kda,
-                    layer_id,
-                )
-            if is_spec_verify:
-                raise RuntimeError("KDA spec-verify requires a non-empty uniform token block within the decoding width")
             if idx.dtype != torch.int64:
                 idx = idx.to(torch.int64)
             ssm_checkpoint_stride = self._kda_checkpoint_stride
@@ -494,7 +393,7 @@ class KdaLinearAttentionMixin:
             core_attn_out = core_attn_out.transpose(0, 1)
         return core_attn_out
 
-    def _spec_verify(
+    def _decode_with_state_checkpoints(
         self,
         mixed_qkv: torch.Tensor,
         gate: torch.Tensor,
@@ -505,25 +404,27 @@ class KdaLinearAttentionMixin:
         metadata: AttentionMetadata,
         conv_cache: torch.Tensor,
         ssm_cache: torch.Tensor,
-        recurrent_kda: Callable[..., Any],
         layer_id: int,
     ) -> torch.Tensor:
         device = mixed_qkv.device
-        num_seqs = idx.shape[0]
-        if num_seqs == 0 or mixed_qkv.ndim != 3 or mixed_qkv.shape[0] != 1 or mixed_qkv.shape[2] % num_seqs:
-            raise ValueError("KDA spec-verify requires flattened, equal-width sequence blocks")
+        num_seqs = metadata.num_requests
+        if num_seqs == 0 or mixed_qkv.shape[0] != 1 or mixed_qkv.shape[2] % num_seqs:
+            raise ValueError("KDA checkpoint decode requires uniform rows per sequence")
         rows_per_seq = mixed_qkv.shape[2] // num_seqs
+        if idx.numel() == mixed_qkv.shape[2]:
+            idx = idx.reshape(num_seqs, rows_per_seq)[:, 0].contiguous()
+        elif idx.numel() != num_seqs:
+            raise ValueError("KDA checkpoint decode requires state indices for each request or token")
         in_graph = in_acl_graph()
         q_seq_lens_host = getattr(metadata, "q_seq_lens_host", None)
         if (
             not in_graph
-            and getattr(metadata, "is_target_verify", False)
             and q_seq_lens_host is not None
             and q_seq_lens_host.numel() == num_seqs
             and self._kda_validated_query_shape != (num_seqs, rows_per_seq)
         ):
             if any(length != rows_per_seq for length in q_seq_lens_host.tolist()):
-                raise ValueError("KDA spec-verify requires uniform query lengths")
+                raise ValueError("KDA checkpoint decode requires uniform query lengths")
             self._kda_validated_query_shape = (num_seqs, rows_per_seq)
         head_dim = gate.shape[-1]
         nh = gate.shape[-2]
@@ -533,18 +434,21 @@ class KdaLinearAttentionMixin:
         scale = 1.0 / (head_dim**0.5)
         required_conv_state_len = conv_state_len + rows_per_seq - 1
         if conv_cache.shape[1] < required_conv_state_len:
-            raise RuntimeError("KDA conv checkpoint capacity is smaller than the verify width")
+            raise RuntimeError("KDA conv checkpoint capacity is smaller than the query width")
 
         num_accepted_tokens = getattr(metadata, "num_accepted_tokens", None)
-        if num_accepted_tokens is None or num_accepted_tokens.ndim != 1 or num_accepted_tokens.numel() != num_seqs:
+        if num_accepted_tokens is None:
+            num_accepted_tokens = torch.ones_like(idx, dtype=torch.int32)
+        elif num_accepted_tokens.ndim != 1 or num_accepted_tokens.numel() != num_seqs:
             raise RuntimeError("KDA requires one accepted-token count per logical sequence")
-        num_accepted_tokens = num_accepted_tokens.to(torch.int32).contiguous()
+        else:
+            num_accepted_tokens = num_accepted_tokens.to(torch.int32).contiguous()
 
         checkpoint_stride = self._kda_checkpoint_stride
         if checkpoint_stride is None:
             raise RuntimeError("KDA requires a bound linear-state checkpoint stride")
         if checkpoint_stride < rows_per_seq:
-            raise RuntimeError("KDA SSM checkpoint capacity is smaller than the verify width")
+            raise RuntimeError("KDA SSM checkpoint capacity is smaller than the query width")
         accepted_host = getattr(metadata, "num_accepted_tokens_host_values", ())
         if accepted_host and (
             len(accepted_host) != num_seqs or any(count < 1 or count > rows_per_seq for count in accepted_host)

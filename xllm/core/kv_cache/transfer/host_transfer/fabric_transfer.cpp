@@ -176,13 +176,8 @@ class FabricHostKVTransfer final : public HostKVTransfer {
 
   ~FabricHostKVTransfer() override { drain(); }
 
-  HostKVLoadHandle prepare_load(bool draft) override {
-    const uint32_t count = load_event_count();
-    HostKVLoadHandle handle{create_layer_synchronizer(count + draft),
-                            layers_per_event_};
-    if (draft) {
-      handle.draft_event_index = count;
-    }
+  HostKVLoadHandle prepare_load(const HostKVRequest& request) override {
+    HostKVLoadHandle handle = HostKVTransfer::prepare_load(request);
     handle.producer_ready = compute_stream_.record_event();
     CHECK(handle.producer_ready)
         << "Could not record Fabric H2D producer event.";

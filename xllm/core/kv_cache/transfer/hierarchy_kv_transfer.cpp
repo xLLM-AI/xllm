@@ -18,7 +18,6 @@ limitations under the License.
 #include <algorithm>
 #include <limits>
 #include <memory>
-#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -28,6 +27,7 @@ limitations under the License.
 #include "core/kv_cache/storage/host_cache_layout.h"
 #include "core/kv_cache/storage/kv_cache_create_options.h"
 #include "core/kv_cache/transfer/kv_cache_store.h"
+#include "core/platform/layer_synchronizer.h"
 #include "core/util/tensor_helper.h"
 
 #if defined(USE_NPU)
@@ -38,6 +38,32 @@ limitations under the License.
 
 namespace xllm {
 namespace {
+
+class LoadEventSynchronizer final : public LayerSynchronizer {
+ public:
+  LoadEventSynchronizer(std::shared_ptr<LayerSynchronizer> source,
+                        int64_t event_index)
+      : source_(std::move(source)), event_index_(event_index) {}
+
+  bool synchronize_layer(int64_t /*layer_index*/) override {
+    return source_->synchronize_layer(event_index_);
+  }
+
+  bool wait_layer_on_current_stream(int64_t /*layer_index*/) override {
+    return source_->wait_layer_on_current_stream(event_index_);
+  }
+
+  bool record_stream(int64_t /*layer_index*/, Stream* stream) override {
+    return source_->record_stream(event_index_, stream);
+  }
+
+  void abort() override { source_->abort(); }
+  uint32_t size() const override { return 1; }
+
+ private:
+  std::shared_ptr<LayerSynchronizer> source_;
+  int64_t event_index_;
+};
 
 std::string make_store_local_hostname(const std::string& configured,
                                       uint32_t worker_id) {
@@ -117,8 +143,7 @@ HierarchyKVTransfer::HierarchyKVTransfer(
 
 HierarchyKVTransfer::~HierarchyKVTransfer() { shutdown(); }
 
-HierarchyKVTransfer::CacheHandle HierarchyKVTransfer::register_cache(
-    CacheRegistration registration) {
+void HierarchyKVTransfer::register_cache(CacheRegistration registration) {
   CHECK(!registration_finalized_)
       << "Hierarchy KV cache registration is already finalized.";
   CHECK(!shutdown_) << "Hierarchy KV cache transfer is shut down.";
@@ -136,8 +161,6 @@ HierarchyKVTransfer::CacheHandle HierarchyKVTransfer::register_cache(
                    });
   CHECK(duplicate_role == cache_domains_.end())
       << "Cache role is already registered.";
-  CHECK_LT(cache_domains_.size(),
-           static_cast<size_t>(std::numeric_limits<CacheHandle>::max()));
 
   CacheDomain domain;
   domain.handle = static_cast<CacheHandle>(cache_domains_.size());
@@ -152,9 +175,7 @@ HierarchyKVTransfer::CacheHandle HierarchyKVTransfer::register_cache(
     domain.store_key_component =
         domain.role == CacheRole::TARGET ? "main" : "draft";
   }
-  const CacheHandle handle = domain.handle;
   cache_domains_.emplace_back(std::move(domain));
-  return handle;
 }
 
 bool HierarchyKVTransfer::finalize_registration() {
@@ -276,17 +297,13 @@ void HierarchyKVTransfer::shutdown() {
     domain.host_caches_by_type.clear();
   }
   std::lock_guard<std::mutex> lock(mutex_);
-  load_handles_.clear();
+  load_synchronizers_.clear();
   load_completion_synchronizers_.clear();
 }
 
 int32_t HierarchyKVTransfer::domain_group_id(CacheHandle handle,
                                              BlockType block_type) {
   constexpr int32_t kBlockTypeCount = cache_group_id(BlockType::C2) + 1;
-  CHECK_LE(handle,
-           static_cast<CacheHandle>(
-               (std::numeric_limits<int32_t>::max() - kBlockTypeCount + 1) /
-               kBlockTypeCount));
   return static_cast<int32_t>(handle) * kBlockTypeCount +
          cache_group_id(block_type);
 }
@@ -426,15 +443,15 @@ HostKVLayout HierarchyKVTransfer::create_host_kv_layout(
 }
 
 HostKVRequest HierarchyKVTransfer::make_request(
-    const std::vector<BlockTransferInfo>& block_transfer_info,
-    TransferType transfer_type) const {
+    const std::vector<BlockTransferInfo>& block_transfer_info) const {
+  const TransferType transfer_type = block_transfer_info.front().transfer_type;
+  const bool is_load = transfer_type == TransferType::H2D;
   HostKVRequest request;
   request.target_mappings.reserve(block_transfer_info.size());
   request.draft_mappings.reserve(block_transfer_info.size());
   for (const BlockTransferInfo& info : block_transfer_info) {
     CHECK(info.transfer_type == transfer_type)
         << "Host KV batch contains mixed transfer types.";
-    const bool is_load = transfer_type == TransferType::H2D;
     bool has_participating_domain = false;
     for (const CacheDomain& domain : cache_domains_) {
       if (domain.host_caches_by_type.find(info.block_type) ==
@@ -464,7 +481,6 @@ uint32_t HierarchyKVTransfer::transfer_kv_blocks(
       << "Hierarchy KV cache registration is not finalized.";
   CHECK(!shutdown_) << "Hierarchy KV cache transfer is shut down.";
   CHECK(!block_transfer_info.empty());
-  device_.set_device();
   switch (block_transfer_info.front().transfer_type) {
     case TransferType::D2H2G:
       return offload(block_transfer_info);
@@ -473,32 +489,35 @@ uint32_t HierarchyKVTransfer::transfer_kv_blocks(
         LOG(ERROR) << "Host KV load requested without Host cache.";
         return 0;
       }
-      HostKVRequest request =
-          make_request(block_transfer_info, TransferType::H2D);
-      HostKVLoadHandle handle =
-          host_kv_transfer_->prepare_load(!request.draft_mappings.empty());
+      HostKVRequest request = make_request(block_transfer_info);
+      device_.set_device();
+      HostKVLoadHandle handle = host_kv_transfer_->prepare_load(request);
       CHECK(handle.synchronizer != nullptr)
-          << "Failed to create Host KV load synchronizer.";
+          << "Missing Host restore synchronizer at batch_id=" << batch_id;
       {
         std::lock_guard<std::mutex> lock(mutex_);
-        auto existing = load_handles_.find(batch_id);
-        if (existing != load_handles_.end()) {
+        const auto [it, inserted] =
+            load_synchronizers_.try_emplace(batch_id, handle.synchronizer);
+        if (!inserted) {
           LOG(ERROR) << "Host KV load handle collision at batch_id=" << batch_id
                      << "; replacing the unconsumed handle.";
-          existing->second.synchronizer->abort();
+          it->second->abort();
+          it->second = handle.synchronizer;
         }
-        load_handles_[batch_id] = handle;
-        load_completion_synchronizers_[batch_id] = handle.synchronizer;
+        load_completion_synchronizers_.insert_or_assign(batch_id,
+                                                        handle.synchronizer);
       }
-      load_threadpool_->schedule(
-          [this, batch_id, request = std::move(request), handle]() mutable {
-            const bool submitted = load_from_host(request, handle);
-            VLOG(1) << "[HostKV][ReloadSubmit] batch_id=" << batch_id
-                    << ", target_mappings=" << request.target_mappings.size()
-                    << ", draft_mappings=" << request.draft_mappings.size()
-                    << ", events=" << handle.synchronizer->size()
-                    << ", success=" << submitted;
-          });
+      load_threadpool_->schedule([this,
+                                  batch_id,
+                                  request = std::move(request),
+                                  handle = std::move(handle)] {
+        const bool submitted = host_kv_transfer_->load(request, handle);
+        VLOG(1) << "[HostKV][ReloadSubmit] batch_id=" << batch_id
+                << ", target_mappings=" << request.target_mappings.size()
+                << ", draft_mappings=" << request.draft_mappings.size()
+                << ", events=" << handle.synchronizer->size()
+                << ", success=" << submitted;
+      });
       return static_cast<uint32_t>(block_transfer_info.size());
     }
     default:
@@ -521,8 +540,6 @@ bool HierarchyKVTransfer::wait_for_load(uint64_t batch_id) {
     load_completion_synchronizers_.erase(it);
   }
 
-  CHECK(synchronizer != nullptr);
-  CHECK_GT(synchronizer->size(), 0u);
   device_.set_device();
   CHECK(synchronizer->synchronize_all())
       << "Host KV restore completion failed for batch_id=" << batch_id
@@ -571,34 +588,14 @@ std::vector<uint8_t> HierarchyKVTransfer::prefetch_kv_blocks(
   return hits;
 }
 
-bool HierarchyKVTransfer::supports_block_type(BlockType block_type) const {
-  return std::any_of(cache_domains_.begin(),
-                     cache_domains_.end(),
-                     [block_type](const CacheDomain& domain) {
-                       return domain.host_caches_by_type.find(block_type) !=
-                              domain.host_caches_by_type.end();
-                     });
-}
-
-bool HierarchyKVTransfer::supports_block_type(CacheRole role,
-                                              BlockType block_type) const {
-  const auto domain = std::find_if(
-      cache_domains_.begin(),
-      cache_domains_.end(),
-      [role](const CacheDomain& candidate) { return candidate.role == role; });
-  return domain != cache_domains_.end() &&
-         domain->host_caches_by_type.find(block_type) !=
-             domain->host_caches_by_type.end();
-}
-
 uint32_t HierarchyKVTransfer::offload(
     const std::vector<BlockTransferInfo>& block_transfer_info) {
   if (host_kv_transfer_ == nullptr) {
     return static_cast<uint32_t>(block_transfer_info.size());
   }
-  HostKVRequest request =
-      make_request(block_transfer_info, TransferType::D2H2G);
-  if (!offload_to_host(request)) {
+  HostKVRequest request = make_request(block_transfer_info);
+  device_.set_device();
+  if (!host_kv_transfer_->offload(request)) {
     LOG(ERROR) << "Offload to Host cache failed.";
     return 0;
   }
@@ -623,57 +620,37 @@ uint32_t HierarchyKVTransfer::offload(
   return static_cast<uint32_t>(block_transfer_info.size());
 }
 
-bool HierarchyKVTransfer::offload_to_host(const HostKVRequest& request) {
-  return host_kv_transfer_->offload(request);
-}
-
-bool HierarchyKVTransfer::load_from_host(const HostKVRequest& request,
-                                         const HostKVLoadHandle& handle) {
-  return host_kv_transfer_->load(request, handle);
-}
-
-void HierarchyKVTransfer::set_layer_synchronizer(ModelParamsView& params) {
-  std::optional<HostKVLoadHandle> handle =
-      take_load_handle(params.meta.batch_id);
-  CHECK(!params.meta.requires_host_restore || handle.has_value())
-      << "Missing Host restore handle at batch_id=" << params.meta.batch_id;
-  if (!handle.has_value()) {
-    return;
-  }
-  CHECK(handle->synchronizer != nullptr)
-      << "Missing Host restore synchronizer at batch_id="
-      << params.meta.batch_id;
-  CHECK_GT(handle->layers_per_event, 0U)
-      << "Invalid Host restore granularity at batch_id="
-      << params.meta.batch_id;
-  CHECK_GT(handle->synchronizer->size(), 0U)
-      << "Empty Host restore synchronizer at batch_id=" << params.meta.batch_id;
-  if (handle->draft_event_index.has_value()) {
-    CHECK_LT(*handle->draft_event_index, handle->synchronizer->size())
-        << "Invalid Host draft restore event at batch_id="
-        << params.meta.batch_id;
-  }
-  params.parallel.layer_wise_load_synchronizer = handle->synchronizer;
-  params.parallel.layers_per_event = handle->layers_per_event;
-  params.parallel.draft_load_event_index = handle->draft_event_index;
-  // Derived target/draft inputs retain the synchronizer, not a second request
-  // to consume the same batch's handle.
-  params.meta.requires_host_restore = false;
-}
-
-std::optional<HostKVLoadHandle> HierarchyKVTransfer::take_load_handle(
-    uint64_t batch_id) {
+void HierarchyKVTransfer::bind_load_synchronizer(ModelParamsView& params,
+                                                 CacheRole role) {
   CHECK(registration_finalized_)
       << "Hierarchy KV cache registration is not finalized.";
   CHECK(!shutdown_) << "Hierarchy KV cache transfer is shut down.";
-  std::lock_guard<std::mutex> lock(mutex_);
-  auto it = load_handles_.find(batch_id);
-  if (it == load_handles_.end()) {
-    return std::nullopt;
+  auto& synchronizer = params.parallel.layer_wise_load_synchronizer;
+  if (!synchronizer || params.meta.requires_host_restore) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = load_synchronizers_.find(params.meta.batch_id);
+    if (it == load_synchronizers_.end()) {
+      CHECK(!params.meta.requires_host_restore)
+          << "Missing Host restore handle at batch_id=" << params.meta.batch_id;
+      return;
+    }
+    synchronizer = std::move(it->second);
+    load_synchronizers_.erase(it);
+    params.parallel.layers_per_event = host_kv_transfer_->layers_per_event();
+    params.meta.requires_host_restore = false;
   }
-  HostKVLoadHandle handle = std::move(it->second);
-  load_handles_.erase(it);
-  return handle;
+  if (role != CacheRole::DRAFT ||
+      dynamic_cast<const LoadEventSynchronizer*>(synchronizer.get())) {
+    return;
+  }
+  const uint32_t event_index = host_kv_transfer_->load_event_count();
+  if (synchronizer->size() == event_index) {
+    synchronizer.reset();
+    return;
+  }
+  synchronizer = std::make_shared<LoadEventSynchronizer>(
+      std::move(synchronizer), event_index);
+  params.parallel.layers_per_event = std::numeric_limits<uint32_t>::max();
 }
 
 }  // namespace xllm

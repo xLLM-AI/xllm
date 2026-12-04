@@ -24,6 +24,7 @@ import sys
 import types
 from contextlib import nullcontext
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import MagicMock, create_autospec, patch
 
 import pytest
@@ -52,6 +53,7 @@ from xllm.python.model_executor.forward_context import (  # noqa: E402
 )
 from xllm.python.model_executor.runners.acl_graph import AclGraphEntry
 from xllm.python.model_executor.runners.decode_acl_graph import (  # noqa: E402
+    DecodeAclGraphPreparation,
     DecodeAclGraphRunner,
 )
 from xllm.python.model_executor.runners.decode_cuda_graph import (  # noqa: E402
@@ -618,9 +620,8 @@ class TestDecodeAclGraphSpeculativeMetadata:
             kv_seq_lens=torch.tensor([4, 8], dtype=torch.int32),
             q_seq_lens=torch.tensor([2, 2], dtype=torch.int32),
             q_seq_lens_host=torch.tensor([2, 2], dtype=torch.int32),
-            is_target_verify=True,
+            num_requests=2,
             expanded_decode_metadata=SimpleNamespace(
-                enabled=True,
                 kv_seq_lens=torch.tensor([3, 4, 7, 8], dtype=torch.int32),
                 block_table=torch.tensor(
                     [[10, 11], [10, 11], [20, 21], [20, 21]],
@@ -629,8 +630,6 @@ class TestDecodeAclGraphSpeculativeMetadata:
                 paged_kv_indptr=torch.tensor([0, 1, 2, 4, 6], dtype=torch.int32),
                 paged_kv_indices=torch.tensor([10, 10, 20, 21, 20, 21], dtype=torch.int32),
                 paged_kv_last_page_len=torch.tensor([3, 4, 3, 4], dtype=torch.int32),
-                paged_attention_tiling_data=None,
-                kv_seq_lens_host=torch.tensor([3, 4, 7, 8], dtype=torch.int32),
                 kv_seq_lens_host_values=[3, 4, 7, 8],
             ),
             is_prefill=False,
@@ -705,20 +704,8 @@ class TestDecodeAclGraphSpeculativeMetadata:
         runner = self._runner()
         metadata = self._metadata()
         runner._has_linear_cache = linear_state
-        with patch.object(_PagedStubAttentionBackend, "supports_linear_spec_verify_graph", supported):
+        with patch.object(_PagedStubAttentionBackend, "supports_paged_decode_with_checkpoints", supported):
             assert (runner.prepare_execution(torch.arange(4, dtype=torch.int32), metadata) is not None) is allowed
-
-    def test_execute_accepts_base_runner_context_keywords(self) -> None:
-        runner = self._runner()
-
-        with pytest.raises(ValueError, match="not eligible for ACL graph execution"):
-            runner.execute(
-                torch.zeros(5, dtype=torch.int32),
-                torch.zeros(5, dtype=torch.int32),
-                self._decode_metadata(5),
-                layer_synchronizer=MagicMock(),
-                eplb=MagicMock(),
-            )
 
     def test_warmup_restores_live_state_indices_after_capture(self) -> None:
         runner = self._runner()
@@ -766,11 +753,6 @@ class TestDecodeAclGraphSpeculativeMetadata:
                 "kv_seq_lens",
                 torch.tensor([3, 4, 7], dtype=torch.int32),
                 "kv_seq_lens must contain one value per sequence",
-            ),
-            (
-                "kv_seq_lens_host",
-                torch.tensor([3, 4, 7], dtype=torch.int32),
-                "kv_seq_lens_host must contain one value per sequence",
             ),
             (
                 "paged_kv_indptr",
@@ -833,35 +815,6 @@ class TestDecodeAclGraphSpeculativeMetadata:
         with pytest.raises(RuntimeError, match="exceeds block-table capacity"):
             resolve_expanded_decode_metadata(metadata, block_size=self._runner()._logical_page_size)
 
-    @pytest.mark.parametrize(
-        ("input_ids", "slot_mapping", "message"),
-        [
-            (
-                torch.arange(3, dtype=torch.int32),
-                torch.arange(4, dtype=torch.int32),
-                "input_ids must contain one token per metadata row",
-            ),
-            (
-                torch.arange(4, dtype=torch.int32),
-                torch.arange(3, dtype=torch.int32),
-                "slot_mapping must contain one slot per token",
-            ),
-        ],
-    )
-    def test_token_layout_mismatch_fails(
-        self,
-        input_ids: torch.Tensor,
-        slot_mapping: torch.Tensor,
-        message: str,
-    ) -> None:
-        with pytest.raises(RuntimeError, match=message):
-            self._runner()._validate_decode_token_layout(
-                input_ids,
-                torch.arange(4, dtype=torch.int32),
-                slot_mapping,
-                metadata_row_count=4,
-            )
-
     @pytest.mark.parametrize("task_updates", [False, True])
     @pytest.mark.parametrize(
         ("num_decode_tokens_per_req", "with_embedding", "with_topk"),
@@ -885,7 +838,6 @@ class TestDecodeAclGraphSpeculativeMetadata:
         graph = MagicMock()
         entry = SimpleNamespace(
             batch_size=padded_batch_size,
-            kv_capacity_pages=0,
             graph=graph,
             static_output=static_output,
             static_metadata=SimpleNamespace(max_query_len=1),
@@ -893,12 +845,13 @@ class TestDecodeAclGraphSpeculativeMetadata:
             graph_tasks=[object()] if task_updates else [],
             execution_state=SimpleNamespace(persistent_buffers={}, serial_buffers=runner._serial_buffers),
             layer_shared_cache={},
+            replay_logged=False,
         )
         embedding = torch.zeros(batch_size, 3) if with_embedding else None
         topk = torch.zeros(batch_size, 1, 1, dtype=torch.int32) if with_topk else None
         graph_key = runner._graph_key(
             padded_batch_size,
-            is_expanded=False,
+            padded_num_requests=None,
             input_embedding=embedding,
             mtp_topk_indices=topk,
         )
@@ -960,9 +913,8 @@ class TestDecodeAclGraphSpeculativeMetadata:
         runner._enable_mega_moe_token_mask = True
         metadata = self._decode_metadata(4)
         entry = runner._allocate_entry(
-            4,
             torch.arange(4, dtype=torch.int32),
-            metadata,
+            DecodeAclGraphPreparation(metadata, 4, decode_metadata=runner._decode_metadata(metadata)),
         )
         mask = entry.static_metadata.mega_moe_token_mask
         assert mask is not None
@@ -979,9 +931,8 @@ class TestDecodeAclGraphSpeculativeMetadata:
         runner = self._runner()
         metadata = self._decode_metadata(4)
         entry = runner._allocate_entry(
-            4,
             torch.arange(4, dtype=torch.int32),
-            metadata,
+            DecodeAclGraphPreparation(metadata, 4, decode_metadata=runner._decode_metadata(metadata)),
         )
 
         assert entry.static_metadata.mega_moe_token_mask is None
@@ -1012,9 +963,8 @@ class TestDecodeAclGraphSpeculativeMetadata:
         )
         metadata = self._decode_metadata(3, dp_execution_token_counts=(3, 1))
         entry = runner._allocate_entry(
-            4,
             torch.arange(3, dtype=torch.int32),
-            metadata,
+            DecodeAclGraphPreparation(metadata, 4, decode_metadata=runner._decode_metadata(metadata)),
         )
 
         runner._fill_mega_moe_token_mask(entry, metadata.dp_execution_token_counts)
@@ -1141,15 +1091,12 @@ def _mtp_graph_metadata(lengths: list[int], expanded: bool, device: torch.device
         expanded_decode_metadata=None,
         is_prefill=False,
         is_chunked_prefill=expanded,
-        is_target_verify=expanded,
+        num_requests=1 if expanded else len(lengths),
         dp_execution_token_counts=(),
     )
     if expanded:
         metadata.expanded_decode_metadata = SimpleNamespace(
             **tensors,
-            enabled=True,
-            paged_attention_tiling_data=None,
-            kv_seq_lens_host=None,
             kv_seq_lens_host_values=lengths,
         )
         # Parent metadata still describes one request. The runner must consume
@@ -1213,16 +1160,13 @@ def test_cp_mtp_decode_acl_replays_persistent_rows_and_detaches_outputs() -> Non
             topk = topk_cpu.to(device) if phase == 2 else None
             preparation = runner.prepare_execution(tokens, metadata, hidden, topk)
             assert preparation is not None
+            key = runner._resolve_graph_key(tokens, preparation, hidden, topk)
             with forward_context(ForwardContext(None, device, None, [], cp_context=object())):
-                output, auxiliary, indices = runner.execute(tokens, positions, metadata, hidden, topk)
+                result = runner.execute(
+                    tokens, positions, metadata, hidden, topk, graph_key=key, preparation=preparation
+                )
+            output, auxiliary, indices = cast("tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]", result)
             assert auxiliary is None
-            key = runner._graph_key(
-                preparation.padded_batch_size,
-                phase == 0,
-                hidden,
-                topk,
-                expanded_query_lens=(rows,) if phase == 0 else (),
-            )
             entry = runner._graphs[key]
             buffers = (
                 entry.static_input_ids,
@@ -1316,8 +1260,7 @@ def test_eager_runner_rejects_mixed_cp_before_collective() -> None:
     assert not runner.attention_backend._prepared
 
 
-@pytest.mark.parametrize("explicit_spec_verify", [False, True])
-def test_eager_runner_keeps_spec_verify_rows_replicated(explicit_spec_verify: bool) -> None:
+def test_eager_runner_keeps_spec_verify_rows_replicated() -> None:
     runner = _make_eager_runner()
     input_ids = torch.tensor([11, 12, 13, 21, 22, 23], dtype=torch.int32)
     positions = torch.tensor([126, 127, 128, 7, 8, 9], dtype=torch.int32)
@@ -1325,14 +1268,9 @@ def test_eager_runner_keeps_spec_verify_rows_replicated(explicit_spec_verify: bo
     topk = torch.arange(12, dtype=torch.int32).view(6, 1, 2)
     metadata = SimpleNamespace(
         is_prefill=False,
-        is_chunked_prefill=True,
+        is_chunked_prefill=False,
         is_mixed=False,
-        is_target_verify=explicit_spec_verify,
-        expanded_decode_metadata=(
-            None
-            if explicit_spec_verify
-            else _mtp_graph_metadata([2, 3, 4, 6, 7, 8], True, torch.device("cpu")).expanded_decode_metadata
-        ),
+        num_requests=2,
         q_seq_lens_host=torch.tensor([3, 3], dtype=torch.int32),
         kv_seq_lens_host=torch.tensor([129, 10], dtype=torch.int32),
         slot_mapping=torch.tensor([254, 255, 384, 519, 520, 521], dtype=torch.int32),
@@ -1727,7 +1665,7 @@ def test_kv_transfer_uses_eager_and_preserves_step_inputs(is_mtp: bool) -> None:
         runner.execute.assert_not_called()
 
 
-@pytest.mark.parametrize("invalid", ["decode", "verify", "unsupported"])
+@pytest.mark.parametrize("invalid", ["decode", "unsupported"])
 def test_layerwise_load_rejects_incompatible_execution_before_running(invalid: str) -> None:
     model = _FakeModel()
     model.model.supports_layerwise_kv_load = invalid != "unsupported"
@@ -1739,7 +1677,6 @@ def test_layerwise_load_rejects_incompatible_execution_before_running(invalid: s
     metadata = SimpleNamespace(
         is_prefill=invalid != "decode",
         is_chunked_prefill=False,
-        is_target_verify=invalid == "verify",
     )
     with pytest.raises(ValueError, match="supported eager prefill"):
         executor.execute(
@@ -1840,14 +1777,14 @@ class TestDecodeAclGraphWidthKeying:
         four = SimpleNamespace(kpool_query_lens=(4, 4, 4, 4))
 
         assert DecodeAclGraphRunner._graph_key(
-            16, False, None, kpool_query_lens=runner._padded_kpool_query_lens(two, 8, 16)
+            16, None, None, kpool_query_lens=runner._padded_kpool_query_lens(two, 8, 16)
         ) == DecodeAclGraphRunner._graph_key(
-            16, False, None, kpool_query_lens=runner._padded_kpool_query_lens(four, 16, 16)
+            16, None, None, kpool_query_lens=runner._padded_kpool_query_lens(four, 16, 16)
         )
         assert DecodeAclGraphRunner._graph_key(
-            16, False, None, kpool_query_lens=(8, 8)
+            16, None, None, kpool_query_lens=(8, 8)
         ) != DecodeAclGraphRunner._graph_key(
-            16, False, None, kpool_query_lens=runner._padded_kpool_query_lens(four, 16, 16)
+            16, None, None, kpool_query_lens=runner._padded_kpool_query_lens(four, 16, 16)
         )
 
 
@@ -1893,6 +1830,6 @@ def test_block_diffusion_draft_replays_acl_graph(query_width: int) -> None:
     ):
         assert executor.execute(tokens, tokens, metadata) is expected
     preparation = warmup.call_args.kwargs["preparation"]
-    assert preparation.request_page_capacity > 0
+    assert preparation.page_capacity > 0
     assert replay.call_args.kwargs["preparation"] is preparation
     eager.assert_not_called()

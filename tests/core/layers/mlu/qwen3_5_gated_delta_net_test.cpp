@@ -405,33 +405,6 @@ TEST_F(Qwen3_5GatedDeltaNetTest, DecodeForward) {
       << "Decode output must be finite";
 }
 
-TEST_F(Qwen3_5GatedDeltaNetTest, SpecVerifyPrefersInputParamsOverPrefillFlag) {
-  auto layer = MakeLayer();
-  auto hidden = MakeHidden(/*num_tokens=*/4);
-  auto metadata = MakeSpecVerifyMetadata(/*batch_size=*/2, /*q_max_seq_len=*/2);
-  metadata.is_prefill = true;
-  auto input_params = MakeSpecVerifyInputParams({1, 2});
-  auto spec_kv_cache = MakeSpecVerifyKvCache(/*q_max_seq_len=*/2);
-
-  auto output = layer->forward(hidden, metadata, spec_kv_cache, input_params);
-  Device xllm_device(device_);
-  xllm_device.synchronize_default_stream();
-
-  ASSERT_EQ(output.sizes(), torch::IntArrayRef({4, kHiddenSize}));
-  ExpectSpecVerifySsmCheckpointsWritten(
-      spec_kv_cache, input_params, /*q_max_seq_len=*/2);
-}
-
-TEST_F(Qwen3_5GatedDeltaNetTest, SpecVerifyRejectsTokenExpandedDecode) {
-  auto layer = MakeLayer();
-  auto hidden = MakeHidden(/*num_tokens=*/2);
-  auto metadata = MakeDecodeMetadata(/*batch_size=*/2);
-  auto input_params = MakeSpecVerifyInputParams({1, 1});
-
-  EXPECT_DEATH(layer->forward(hidden, metadata, kv_cache_, input_params),
-               "Spec Verify requires chunked-prefill Dense Validate Span");
-}
-
 class Qwen3_5GatedDeltaNetSpecVerifyTest
     : public Qwen3_5GatedDeltaNetTest,
       public ::testing::WithParamInterface<int64_t> {};

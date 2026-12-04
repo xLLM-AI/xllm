@@ -1118,20 +1118,6 @@ def _forward_ctx(*, is_prefill: bool, is_chunked_prefill: bool = False, **metada
     )
 
 
-def _expanded_decode_metadata(num_tokens: int) -> SimpleNamespace:
-    return SimpleNamespace(
-        enabled=True,
-        kv_seq_lens=torch.ones(num_tokens, dtype=torch.int32),
-        block_table=torch.zeros(num_tokens, 1, dtype=torch.int32),
-        paged_kv_indptr=torch.arange(num_tokens + 1, dtype=torch.int32),
-        paged_kv_indices=torch.zeros(num_tokens, dtype=torch.int32),
-        paged_kv_last_page_len=torch.ones(num_tokens, dtype=torch.int32),
-        paged_attention_tiling_data=None,
-        kv_seq_lens_host=None,
-        kv_seq_lens_host_values=[1] * num_tokens,
-    )
-
-
 def _make_mega_moe_layer() -> Glm52MoE:
     cfg = Glm52Config.from_dict(_config())
     moe = Glm52MoE(cfg, layer_id=0, dtype=torch.float32, device=torch.device("cpu"))
@@ -1213,45 +1199,12 @@ def test_prefill_keeps_grouped_moe_and_skips_mega_moe(monkeypatch) -> None:
     mega = MagicMock()
     _patch_mega_moe_kernels(monkeypatch, grouped, mega)
     hidden = torch.zeros(2, moe.hidden)
-    with forward_context(
-        _forward_ctx(
-            is_prefill=True,
-            expanded_decode_metadata=SimpleNamespace(enabled=False),
-        )
-    ):
+    with forward_context(_forward_ctx(is_prefill=True)):
         use_mega_moe = moe._should_use_mega_moe()
         routed = moe._run_routed_experts(hidden, use_mega_moe)
         moe._combine_expert_outputs(routed, torch.zeros_like(routed), use_mega_moe)
     grouped.assert_called_once()
     mega.assert_not_called()
-
-
-@pytest.mark.parametrize(
-    ("is_prefill", "is_chunked_prefill"),
-    [
-        (True, False),
-        (False, True),
-        (True, True),
-    ],
-)
-def test_expanded_speculative_decode_calls_mega_moe(monkeypatch, is_prefill: bool, is_chunked_prefill: bool) -> None:
-    moe = _make_mega_moe_layer()
-    grouped = MagicMock()
-    mega = MagicMock(return_value=torch.zeros(2, moe.hidden))
-    gate = MagicMock(return_value=(torch.ones(2, moe.topk), torch.zeros(2, moe.topk, dtype=torch.int32)))
-    _patch_mega_moe_kernels(monkeypatch, grouped, mega, gate=gate)
-    hidden = torch.zeros(2, moe.hidden)
-    with forward_context(
-        _forward_ctx(
-            is_prefill=is_prefill,
-            is_chunked_prefill=is_chunked_prefill,
-            slot_mapping=torch.arange(2, dtype=torch.int32),
-            expanded_decode_metadata=_expanded_decode_metadata(2),
-        )
-    ):
-        moe._run_routed_experts(hidden, moe._should_use_mega_moe())
-    grouped.assert_not_called()
-    mega.assert_called_once()
 
 
 def test_decode_calls_mega_moe_with_shared_weights(monkeypatch) -> None:

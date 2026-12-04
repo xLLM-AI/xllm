@@ -130,7 +130,7 @@ class CompactLoadHarness final {
 
   bool execute(const HostKVRequest& request,
                const std::shared_ptr<LayerSynchronizer>& synchronizer) {
-    HostKVLoadHandle handle = transfer_->prepare_load();
+    HostKVLoadHandle handle = transfer_->prepare_load(request);
     handle.synchronizer = synchronizer;
     return transfer_->load(request, handle);
   }
@@ -373,11 +373,10 @@ TEST(CompactLoadTest, UsesGlmLayerWindowsForMainKvDescriptors) {
                                  *compute_stream,
                                  /*layer_copy_batches=*/4,
                                  std::move(batch_memcpy));
-  HostKVLoadHandle handle = transfer.prepare_load();
+  const CompactLoadRequest request{{CompactLoadMapping{71, 0, 0}}};
+  HostKVLoadHandle handle = transfer.prepare_load(request);
   ASSERT_EQ(handle.synchronizer->size(), 5U);
-  ASSERT_EQ(handle.layers_per_event, 19U);
-  ASSERT_TRUE(transfer.load(CompactLoadRequest{{CompactLoadMapping{71, 0, 0}}},
-                            handle));
+  ASSERT_TRUE(transfer.load(request, handle));
   ASSERT_TRUE(handle.synchronizer->synchronize_layer(/*layer_index=*/4));
 
   ASSERT_EQ(recording->descriptor_bytes().size(), 5);
@@ -416,10 +415,10 @@ TEST(CompactLoadTest, AbortsLoadWhenSubmissionFails) {
       *compute_stream,
       /*layer_copy_batches=*/1,
       std::move(batch_memcpy));
-  HostKVLoadHandle handle = transfer.prepare_load();
+  const CompactLoadRequest request{{CompactLoadMapping{61, 0, 0}}};
+  HostKVLoadHandle handle = transfer.prepare_load(request);
 
-  EXPECT_FALSE(transfer.load(CompactLoadRequest{{CompactLoadMapping{61, 0, 0}}},
-                             handle));
+  EXPECT_FALSE(transfer.load(request, handle));
   EXPECT_FALSE(handle.synchronizer->synchronize_layer(/*layer_index=*/0));
   transfer.drain();
 }
@@ -452,7 +451,7 @@ TEST(CompactLoadTest, DrainsAndAbortsWhenReadyEventFails) {
   auto synchronizer = std::make_shared<RejectingSynchronizer>();
 
   EXPECT_FALSE(transfer.load(CompactLoadRequest{{CompactLoadMapping{61, 0, 0}}},
-                             {synchronizer, /*layers_per_event=*/1}));
+                             {synchronizer}));
   EXPECT_TRUE(synchronizer->aborted());
   transfer.drain();
 }

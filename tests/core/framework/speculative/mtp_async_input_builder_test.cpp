@@ -238,13 +238,13 @@ TEST(MtpAsyncInputBuilderTest, KeepsGenericPagedMetadataSeparate) {
   params.attention.device.paged_kv_indices = torch::tensor({99}, torch::kInt);
   params.attention.device.paged_kv_last_page_len =
       torch::tensor({1}, torch::kInt);
-
-  layer::ExpandedDecodeMetadataBuilder::populate_expanded_layout(
-      params,
-      torch::tensor({3, 4}, torch::kInt),
-      torch::tensor({{10}, {10}}, torch::kInt),
-      /*expanded_host_kv_seq_lens=*/{3, 4},
-      kBlockSize);
+  params.graph.expanded_kv_seq_lens =
+      torch::tensor(/*data=*/{3, 4}, /*options=*/torch::kInt);
+  params.graph.expanded_block_tables =
+      torch::tensor(/*data=*/{{10}, {10}}, /*options=*/torch::kInt);
+  params.graph.expanded_kv_seq_lens_vec = {3, 4};
+  layer::ExpandedDecodeMetadataBuilder::populate_expanded_layout(params,
+                                                                 kBlockSize);
 
   EXPECT_TRUE(torch::equal(params.attention.device.paged_kv_indptr,
                            torch::tensor({0, 1}, torch::kInt)));
@@ -287,48 +287,21 @@ TEST(MtpAsyncInputBuilderTest, RejectsPageCountBeyondBlockTableWidth) {
                "KV length exceeds block-table capacity");
 }
 
-TEST(MtpAsyncInputBuilderTest, PybindViewPreservesVerifyRequestCount) {
-  auto metadata = std::make_shared<layer::AttentionMetadata>();
-  metadata->max_query_len = 1;
-  metadata->slot_mapping = torch::arange(/*end=*/8, /*options=*/torch::kInt32);
-  LlmModelParams storage;
-  storage.meta.batch_forward_type = BatchForwardType::DECODE;
-  storage.meta.num_sequences = 8;
-  storage.meta.execution_batch.num_reqs = 2;
-  storage.meta.execution_batch.num_tokens = 8;
-  PyAttentionMetadataView target_view(
-      metadata, ModelParamsView(storage), /*is_draft_engine=*/false);
-  PyAttentionMetadataView draft_view(
-      metadata, ModelParamsView(storage), /*is_draft_engine=*/true);
-  EXPECT_EQ(target_view.num_requests(), 2);
-  EXPECT_TRUE(target_view.is_target_verify());
-  EXPECT_FALSE(draft_view.is_target_verify());
-}
-
 TEST(MtpAsyncInputBuilderTest, PybindDraftDecodeDoesNotBorrowPrefillPhase) {
-  for (const bool is_draft : {false, true}) {
-    for (const BatchForwardType::Value phase :
-         {BatchForwardType::DECODE,
-          BatchForwardType::PREFILL,
-          BatchForwardType::CHUNKED_PREFILL,
-          BatchForwardType::MIXED}) {
-      auto metadata = std::make_shared<layer::AttentionMetadata>();
-      // Native kernels still use chunked attention for multi-token decode.
-      metadata->is_prefill = phase == BatchForwardType::PREFILL;
-      metadata->is_chunked_prefill = !metadata->is_prefill;
-      LlmModelParams storage;
-      storage.meta.batch_forward_type = phase;
-      storage.meta.execution_batch.num_scheduled_tokens = {3, 3};
-      storage.meta.execution_batch.num_reqs = 2;
-      storage.meta.execution_batch.num_tokens = 6;
-      PyAttentionMetadataView view(
-          metadata, ModelParamsView(storage), is_draft);
-      EXPECT_EQ(view.is_prefill(), metadata->is_prefill);
-      EXPECT_EQ(view.is_chunked_prefill(),
-                metadata->is_chunked_prefill &&
-                    !(is_draft && phase == BatchForwardType::DECODE));
-      EXPECT_EQ(metadata->is_chunked_prefill, !metadata->is_prefill);
-    }
+  for (const BatchForwardType::Value phase : {BatchForwardType::DECODE,
+                                              BatchForwardType::PREFILL,
+                                              BatchForwardType::CHUNKED_PREFILL,
+                                              BatchForwardType::MIXED}) {
+    auto metadata = std::make_shared<layer::AttentionMetadata>();
+    metadata->batch_forward_type = phase;
+    metadata->is_prefill = phase == BatchForwardType::PREFILL;
+    metadata->is_chunked_prefill = !metadata->is_prefill;
+    LlmModelParams storage;
+    PyAttentionMetadataView view(
+        metadata, ModelParamsView(storage), /*is_draft_engine=*/true);
+    EXPECT_EQ(view.is_chunked_prefill(),
+              phase == BatchForwardType::CHUNKED_PREFILL ||
+                  phase == BatchForwardType::MIXED);
   }
 }
 
@@ -425,9 +398,6 @@ TEST(MtpAsyncInputBuilderTest, PybindViewExposesLinearStateReadAndWriteSlots) {
       py_metadata.attr("linear_state_indices").cast<torch::Tensor>(),
       torch::tensor({3, 7}, torch::kInt)));
   EXPECT_TRUE(torch::equal(
-      py_metadata.attr("linear_state_write_indices").cast<torch::Tensor>(),
-      torch::tensor({3, 7}, torch::kInt)));
-  EXPECT_TRUE(torch::equal(
       py_metadata.attr("linear_state_read_indices").cast<torch::Tensor>(),
       torch::tensor({2, 6}, torch::kInt)));
   EXPECT_TRUE(py_metadata.attr("is_dummy").cast<bool>());
@@ -450,7 +420,6 @@ TEST(MtpAsyncInputBuilderTest, PybindViewsPreserveGraphMetadataStorage) {
 
   auto metadata = std::make_shared<layer::AttentionMetadata>();
   metadata->slot_mapping = torch::arange(4, torch::kInt);
-  metadata->expanded_decode.enabled = true;
   metadata->expanded_decode.kv_seq_lens =
       torch::tensor({3, 4, 7, 8}, torch::kInt);
   metadata->expanded_decode.block_table =
@@ -462,8 +431,6 @@ TEST(MtpAsyncInputBuilderTest, PybindViewsPreserveGraphMetadataStorage) {
   metadata->expanded_decode.paged_kv_last_page_len =
       torch::tensor({3, 4, 3, 4}, torch::kInt);
   metadata->expanded_decode.kv_seq_lens_host_vec = {3, 4, 7, 8};
-  metadata->expanded_decode.kv_seq_lens_host =
-      torch::tensor({3, 4, 7, 8}, torch::kInt);
 
   py::module_ runner_module = py::module_::import(
       "xllm.python.model_executor.runners.decode_acl_graph");
@@ -474,25 +441,20 @@ TEST(MtpAsyncInputBuilderTest, PybindViewsPreserveGraphMetadataStorage) {
       py::arg("page_size") = kBlockSize, py::arg("is_mla") = false);
 
   ModelParamsView params = ModelInputSnapshot(LlmModelParams()).view();
-  // MTP may rewrite num_sequences to execution rows. The Python graph limit
-  // must use the original requests, including a truly empty peer rank.
   params.meta.num_sequences = 6;
   params.parallel.dp_global_token_nums = {6, 0};
-  params.parallel.dp_global_sequence_nums = {3, 0};
   params.parallel = params.parallel.to(torch::Device(torch::kCPU));
   py::object py_metadata =
       py::cast(PyAttentionMetadataView(metadata,
                                        params,
                                        /*is_draft_engine=*/false));
-  EXPECT_EQ(
-      py_metadata.attr("dp_global_sequence_nums").cast<std::vector<int32_t>>(),
-      (std::vector<int32_t>{3, 0}));
   EXPECT_EQ(py_metadata.attr("dp_execution_token_counts")
                 .cast<std::vector<int32_t>>(),
             (std::vector<int32_t>{6, 1}));
   py::object expanded_view =
-      py::module_::import("xllm.python.attention.expanded_decode_metadata")
-          .attr("resolve_expanded_decode_metadata")(
+      py::module_::import(
+          /*name=*/"xllm.python.attention.expanded_decode_metadata")
+          .attr(/*key=*/"resolve_expanded_decode_metadata")(
               py_metadata, py::arg("block_size") = kBlockSize);
   py::object selected =
       runner.attr("_decode_metadata")(py_metadata, expanded_view);
@@ -501,9 +463,9 @@ TEST(MtpAsyncInputBuilderTest, PybindViewsPreserveGraphMetadataStorage) {
                            metadata->expanded_decode.block_table));
   EXPECT_TRUE(torch::equal(selected.attr("kv_seq_lens").cast<torch::Tensor>(),
                            metadata->expanded_decode.kv_seq_lens));
-  EXPECT_EQ(
-      selected.attr("kv_seq_lens_host_values").cast<std::vector<int32_t>>(),
-      metadata->expanded_decode.kv_seq_lens_host_vec);
+  EXPECT_EQ(selected.attr(/*key=*/"kv_seq_lens_host_values")
+                .cast<std::vector<int32_t>>(),
+            metadata->expanded_decode.kv_seq_lens_host_vec);
   EXPECT_TRUE(
       torch::equal(selected.attr("paged_kv_indptr").cast<torch::Tensor>(),
                    metadata->expanded_decode.paged_kv_indptr));

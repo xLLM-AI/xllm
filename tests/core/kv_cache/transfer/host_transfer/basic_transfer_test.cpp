@@ -61,31 +61,22 @@ TEST(BasicHostKVTransferTest, KeepsLayerBatchingEdgeSemantics) {
   device.init_device_context();
   std::unique_ptr<Stream> compute_stream = device.current_stream();
 
+  const HostKVRequest request{{HostKVMapping{9, 0, 0}}};
   BasicHostKVTransfer single_window(make_layout(device, /*num_layers=*/4),
                                     device,
                                     *compute_stream,
                                     /*layer_copy_batches=*/0);
-  HostKVLoadHandle single_handle = single_window.prepare_load();
+  HostKVLoadHandle single_handle = single_window.prepare_load(request);
   EXPECT_EQ(single_handle.synchronizer->size(), 1U);
-  EXPECT_EQ(single_handle.layers_per_event, 4U);
   single_window.drain();
 
   BasicHostKVTransfer per_layer(make_layout(device, /*num_layers=*/4),
                                 device,
                                 *compute_stream,
                                 /*layer_copy_batches=*/8);
-  HostKVLoadHandle per_layer_handle = per_layer.prepare_load();
+  HostKVLoadHandle per_layer_handle = per_layer.prepare_load(request);
   EXPECT_EQ(per_layer_handle.synchronizer->size(), 4U);
-  EXPECT_EQ(per_layer_handle.layers_per_event, 1U);
   per_layer.drain();
-
-  BasicHostKVTransfer composite(make_layout(device, /*num_layers=*/4),
-                                device,
-                                *compute_stream,
-                                /*layer_copy_batches=*/4);
-  HostKVLoadHandle composite_handle = composite.prepare_load(/*draft=*/true);
-  EXPECT_EQ(composite_handle.synchronizer->size(), 5U);
-  composite.drain();
 }
 
 TEST(HostKVTransferFactoryTest, SelectsConfiguredStrategy) {
@@ -175,20 +166,20 @@ TEST(BasicHostKVTransferTest, RoundTripUsesConfiguredLayerEventGroups) {
     EXPECT_TRUE(torch::equal(host_key[0][layer_index], expected));
   }
   const HostKVRequest load_request{{HostKVMapping{5, 0, 1}}};
-  HostKVLoadHandle handle = transfer.prepare_load();
+  HostKVLoadHandle handle = transfer.prepare_load(load_request);
   handle.producer_ready = compute_stream->record_event();
   ASSERT_NE(handle.producer_ready, nullptr);
   ASSERT_NE(handle.synchronizer, nullptr);
   EXPECT_EQ(handle.synchronizer->size(), 2U);
-  EXPECT_EQ(handle.layers_per_event, 2U);
   ASSERT_TRUE(transfer.load(load_request, handle));
   {
     auto consumer = device.get_stream_from_pool();
     auto consumer_guard = consumer->set_stream_guard();
+    const uint32_t layers_per_event = transfer.layers_per_event();
     for (int64_t layer_index = 0; layer_index < 4; ++layer_index) {
-      if (layer_index % handle.layers_per_event == 0) {
+      if (layer_index % layers_per_event == 0) {
         ASSERT_TRUE(handle.synchronizer->wait_layer_on_current_stream(
-            layer_index / handle.layers_per_event));
+            layer_index / layers_per_event));
       }
       const torch::Tensor copied = device_layers[layer_index][1] * 2.0;
       const torch::Tensor expected = torch::full(
@@ -262,7 +253,7 @@ TEST(BasicHostKVTransferTest, RestoresNarrowedBlockViewsAcrossRoles) {
   ssm_storage.fill_(kSentinel);
   tail_storage.fill_(kSentinel);
   const HostKVRequest load_request{{HostKVMapping{7, 0, 1}}};
-  HostKVLoadHandle handle = transfer.prepare_load();
+  HostKVLoadHandle handle = transfer.prepare_load(load_request);
   handle.producer_ready = compute_stream->record_event();
   ASSERT_NE(handle.producer_ready, nullptr);
   ASSERT_NE(handle.synchronizer, nullptr);

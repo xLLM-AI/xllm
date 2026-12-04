@@ -38,14 +38,11 @@ class PyExpandedDecodeMetadataView final {
   explicit PyExpandedDecodeMetadataView(
       std::shared_ptr<layer::AttentionMetadata> metadata);
 
-  bool enabled() const;
   pybind11::object kv_seq_lens() const;
   pybind11::object block_table() const;
   pybind11::object paged_kv_indptr() const;
   pybind11::object paged_kv_indices() const;
   pybind11::object paged_kv_last_page_len() const;
-  pybind11::object paged_attention_tiling_data() const;
-  pybind11::object kv_seq_lens_host() const;
   const std::vector<int32_t>& kv_seq_lens_host_values() const;
 
  private:
@@ -84,18 +81,16 @@ class PyAttentionMetadataView final {
   pybind11::object kv_seq_lens() const;
   pybind11::object linear_state_indices() const;
   pybind11::object linear_state_read_indices() const;
-  pybind11::object linear_state_write_indices() const;
   pybind11::object num_accepted_tokens() const;
   const std::vector<int64_t>& num_accepted_tokens_host_values() const;
   const std::vector<int32_t>& kpool_query_lens() const;
   pybind11::object has_initial_state() const;
   const std::vector<int32_t>& dp_execution_token_counts() const;
   const std::vector<int32_t>& raw_dp_execution_token_counts() const;
-  const std::vector<int32_t>& dp_global_sequence_nums() const;
   const std::vector<int32_t>& dp_global_kv_max_seq_lens() const;
   const std::vector<int32_t>& dp_is_decode() const;
   pybind11::object q_seq_lens() const;
-  PyExpandedDecodeMetadataView expanded_decode_metadata() const;
+  pybind11::object expanded_decode_metadata() const;
   int64_t max_query_len() const;
   int64_t max_seq_len() const;
   pybind11::object prepared_attention_state() const;
@@ -118,7 +113,7 @@ class PyAttentionMetadataView final {
   bool is_chunked_prefill() const;
   bool is_mixed() const;
   bool is_causal() const;
-  bool is_target_verify() const { return is_target_verify_; }
+  int32_t num_requests() const;
   bool is_dummy() const;
 
  private:
@@ -127,8 +122,7 @@ class PyAttentionMetadataView final {
       std::vector<int32_t>& host_vec);
 
   std::shared_ptr<layer::AttentionMetadata> metadata_;
-  bool is_chunked_prefill_ = false;
-  bool is_target_verify_ = false;
+  int32_t num_requests_;
   torch::Tensor kv_seq_lens_host_;
   torch::Tensor q_seq_lens_host_;
   std::vector<int32_t> new_cache_slots_host_values_;
@@ -142,7 +136,6 @@ class PyAttentionMetadataView final {
   std::vector<int64_t> num_accepted_tokens_host_values_;
   std::vector<int32_t> dp_execution_token_counts_;
   std::vector<int32_t> raw_dp_execution_token_counts_;
-  std::vector<int32_t> dp_global_sequence_nums_;
   std::vector<int32_t> dp_global_kv_max_seq_lens_;
   std::vector<int32_t> dp_is_decode_;
   std::shared_ptr<void> prepared_attention_holder_;

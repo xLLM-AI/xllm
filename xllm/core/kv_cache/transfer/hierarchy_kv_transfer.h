@@ -19,7 +19,6 @@ limitations under the License.
 #include <map>
 #include <memory>
 #include <mutex>
-#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -42,7 +41,6 @@ class HierarchyKVTransfer final {
  public:
   using GroupedCaches = std::map<BlockType, std::vector<KVCache*>>;
   using HostGroupedCaches = std::map<BlockType, std::unique_ptr<KVCache>>;
-  using CacheHandle = uint32_t;
 
   enum class CacheRole : uint8_t {
     TARGET = 0,
@@ -90,7 +88,7 @@ class HierarchyKVTransfer final {
                       const KVCacheCreateOptions& create_options);
   ~HierarchyKVTransfer();
 
-  CacheHandle register_cache(CacheRegistration registration);
+  void register_cache(CacheRegistration registration);
   bool finalize_registration();
   void shutdown();
   [[nodiscard]] bool registration_finalized() const {
@@ -105,13 +103,12 @@ class HierarchyKVTransfer final {
                               Slice<BlockTransferInfo>& block_transfer_info);
   std::vector<uint8_t> prefetch_kv_blocks(
       Slice<BlockTransferInfo>& block_transfer_info);
-  std::optional<HostKVLoadHandle> take_load_handle(uint64_t batch_id);
-  void set_layer_synchronizer(ModelParamsView& params);
-  [[nodiscard]] bool supports_block_type(BlockType block_type) const;
-  [[nodiscard]] bool supports_block_type(CacheRole role,
-                                         BlockType block_type) const;
+  void bind_load_synchronizer(ModelParamsView& params,
+                              CacheRole role = CacheRole::TARGET);
 
  private:
+  using CacheHandle = uint32_t;
+
   struct CacheDomain {
     CacheHandle handle = 0;
     CacheRole role = CacheRole::TARGET;
@@ -134,13 +131,9 @@ class HierarchyKVTransfer final {
       const std::shared_ptr<KVTensorAllocator>& host_allocator);
   HostKVLayout create_host_kv_layout(const CacheDomain& domain) const;
   HostKVRequest make_request(
-      const std::vector<BlockTransferInfo>& block_transfer_info,
-      TransferType transfer_type) const;
+      const std::vector<BlockTransferInfo>& block_transfer_info) const;
 
   uint32_t offload(const std::vector<BlockTransferInfo>& block_transfer_info);
-  bool offload_to_host(const HostKVRequest& request);
-  bool load_from_host(const HostKVRequest& request,
-                      const HostKVLoadHandle& handle);
 
   Options options_;
   Device device_;
@@ -154,7 +147,8 @@ class HierarchyKVTransfer final {
   std::unique_ptr<KVCacheStore> kv_cache_store_;
 
   mutable std::mutex mutex_;
-  std::unordered_map<uint64_t, HostKVLoadHandle> load_handles_;
+  std::unordered_map<uint64_t, std::shared_ptr<LayerSynchronizer>>
+      load_synchronizers_;
   std::unordered_map<uint64_t, std::shared_ptr<LayerSynchronizer>>
       load_completion_synchronizers_;
 };

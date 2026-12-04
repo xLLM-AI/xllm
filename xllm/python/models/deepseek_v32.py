@@ -1799,9 +1799,6 @@ class DeepseekV3MoE(nn.Module):
             dp_is_decode = getattr(metadata, "dp_is_decode", None)
             if dp_is_decode is None or len(dp_is_decode) != self.dp_size or not all(dp_is_decode):
                 return False
-        expanded = getattr(metadata, "expanded_decode_metadata", None)
-        if expanded is not None and bool(getattr(expanded, "enabled", True)):
-            return True
         return not (metadata.is_prefill or metadata.is_chunked_prefill)
 
     def _mega_moe_token_mask(self, hidden: torch.Tensor) -> torch.Tensor | None:

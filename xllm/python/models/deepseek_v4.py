@@ -1736,11 +1736,7 @@ class _DeepseekV4ForwardSetup:
         prepare_dsa(metadata)
 
     def _build_cp_context(self, backend: Any, metadata: Any, positions: torch.Tensor) -> DeepseekV4CpContext | None:
-        if (
-            getattr(metadata, "is_dummy", False)
-            or getattr(metadata, "is_target_verify", False)
-            or not (metadata.is_prefill or metadata.is_chunked_prefill)
-        ):
+        if getattr(metadata, "is_dummy", False) or not (metadata.is_prefill or metadata.is_chunked_prefill):
             return None
         q_seq_lens = getattr(metadata, "q_seq_lens_host", None)
         kv_seq_lens = metadata.kv_seq_lens_host

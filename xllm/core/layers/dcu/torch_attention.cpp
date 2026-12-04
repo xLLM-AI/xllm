@@ -70,41 +70,41 @@ torch::Tensor TorchAttentionImpl::compute_attention(
     const torch::Tensor& value,
     bool is_causal,
     const std::optional<torch::Tensor>& attn_mask) {
-  torch::Tensor query_4d = query.unsqueeze(0).permute({0, 2, 1, 3});
-  torch::Tensor key_4d = key.unsqueeze(0).permute({0, 2, 1, 3});
-  torch::Tensor value_4d = value.unsqueeze(0).permute({0, 2, 1, 3});
-
-  std::optional<torch::Tensor> sdpa_mask = std::nullopt;
-  bool sdpa_is_causal = is_causal && query.size(/*dim=*/0) > 1;
-  if (attn_mask.has_value() && attn_mask.value().defined()) {
-    torch::Tensor key_mask = attn_mask.value()
-                                 .to(query.device())
-                                 .to(torch::kBool)
-                                 .view({1, 1, 1, key.size(0)});
-    torch::Tensor combined_mask =
-        key_mask.expand({1, 1, query.size(0), key.size(0)});
-    if (sdpa_is_causal) {
-      CHECK_LE(query.size(0), key.size(0))
-          << "masked causal torch attention expects q_len <= kv_len";
-      auto causal_mask =
-          torch::ones(
-              {query.size(0), key.size(0)},
-              torch::TensorOptions().dtype(torch::kBool).device(query.device()))
-              .tril(key.size(0) - query.size(0))
-              .view({1, 1, query.size(0), key.size(0)});
-      combined_mask = combined_mask.logical_and(causal_mask);
-      sdpa_is_causal = false;
-    }
-    sdpa_mask = combined_mask;
+  const int64_t query_len = query.size(/*dim=*/0);
+  const int64_t kv_len = key.size(/*dim=*/0);
+  const bool needs_causal_bias = is_causal && query_len > 1;
+  if (needs_causal_bias) {
+    CHECK_LE(query_len, kv_len) << "causal attention requires q_len <= kv_len";
   }
 
-  torch::Tensor attn_output =
-      at::scaled_dot_product_attention(query_4d,
-                                       key_4d,
-                                       value_4d,
-                                       sdpa_mask,
-                                       /*dropout_p=*/0.0,
-                                       sdpa_is_causal);
+  std::optional<torch::Tensor> mask;
+  if (attn_mask && attn_mask->defined()) {
+    mask = attn_mask->to(query.device(), /*dtype=*/torch::kBool)
+               .view({1, 1, 1, kv_len})
+               .expand({1, 1, query_len, kv_len});
+  }
+  if (needs_causal_bias && (mask || query_len != kv_len)) {
+    torch::Tensor causal_mask =
+        torch::ones({query_len, kv_len},
+                    query.options().dtype(/*dtype=*/torch::kBool))
+            .tril(kv_len - query_len)
+            .view({1, 1, query_len, kv_len});
+    mask = mask ? mask->logical_and(causal_mask) : std::move(causal_mask);
+  }
+
+  torch::Tensor query_4d =
+      query.unsqueeze(/*dim=*/0).permute(/*dims=*/{0, 2, 1, 3});
+  torch::Tensor key_4d =
+      key.unsqueeze(/*dim=*/0).permute(/*dims=*/{0, 2, 1, 3});
+  torch::Tensor value_4d =
+      value.unsqueeze(/*dim=*/0).permute(/*dims=*/{0, 2, 1, 3});
+  torch::Tensor attn_output = at::scaled_dot_product_attention(
+      query_4d,
+      key_4d,
+      value_4d,
+      mask,
+      /*dropout_p=*/0.0,
+      /*is_causal=*/needs_causal_bias && !mask);
 
   return attn_output.permute({0, 2, 1, 3}).squeeze(0);
 }
@@ -218,75 +218,7 @@ TorchAttentionImpl::forward(const AttentionMetadata& attn_metadata,
           return std::make_tuple(output_flat, output_lse);
         },
         output_flat);
-  } else if (attn_metadata.is_chunked_prefill) {
-    // Chunked prefill: use paged KV cache for longer sequences.
-    // Reconstruct full KV sequences from paged cache.
-    torch::Tensor paged_kv_indptr =
-        attn_metadata.paged_kv_indptr.cpu().to(torch::kInt64);
-    torch::Tensor paged_kv_indices =
-        attn_metadata.paged_kv_indices.cpu().to(torch::kInt64);
-    const int64_t block_size =
-        k_cache.defined() && k_cache.dim() >= 2 ? k_cache.size(1) : 1;
-
-    const int64_t batch_size = paged_kv_indptr.size(0) - 1;
-    torch::Tensor q_cu_seq_lens =
-        attn_metadata.q_cu_seq_lens.cpu().to(torch::kInt64);
-
-    // Expand KV heads to match query heads.
-    std::pair<torch::Tensor, torch::Tensor> expanded_kv =
-        expand_kv_for_mqa(key, value);
-    torch::Tensor key_expanded = expanded_kv.first;
-    torch::Tensor value_expanded = expanded_kv.second;
-
-    // For each batch element.
-    for (int64_t i = 0; i < batch_size; ++i) {
-      int64_t q_start = q_cu_seq_lens[i].item<int64_t>();
-      int64_t q_end = q_cu_seq_lens[i + 1].item<int64_t>();
-
-      torch::Tensor q_seq = query.slice(0, q_start, q_end);
-
-      // Gather pages for this batch from paged KV cache.
-      std::vector<torch::Tensor> kv_pages_k, kv_pages_v;
-      int64_t page_start = paged_kv_indptr[i].item<int64_t>();
-      int64_t page_end = paged_kv_indptr[i + 1].item<int64_t>();
-
-      for (int64_t p = page_start; p < page_end; ++p) {
-        int64_t page_idx = paged_kv_indices[p].item<int64_t>();
-        if (page_idx < k_cache.size(0)) {
-          if (p == page_end - 1) {
-            // Last page: use only the sequence-specific paged_kv_last_page_len.
-            int64_t last_page_len =
-                attn_metadata.paged_kv_last_page_len[i].item<int64_t>();
-            kv_pages_k.push_back(k_cache[page_idx].narrow(0, 0, last_page_len));
-            kv_pages_v.push_back(v_cache[page_idx].narrow(0, 0, last_page_len));
-          } else {
-            // Full page.
-            kv_pages_k.push_back(k_cache[page_idx].narrow(0, 0, block_size));
-            kv_pages_v.push_back(v_cache[page_idx].narrow(0, 0, block_size));
-          }
-        }
-      }
-
-      if (!kv_pages_k.empty()) {
-        torch::Tensor k_seq = torch::cat(kv_pages_k, 0);
-        torch::Tensor v_seq = torch::cat(kv_pages_v, 0);
-        std::pair<torch::Tensor, torch::Tensor> seq_expanded_kv =
-            expand_kv_for_mqa(
-                k_seq.view({k_seq.size(0), num_kv_heads_, head_size_}),
-                v_seq.view({v_seq.size(0), num_kv_heads_, head_size_}));
-
-        torch::Tensor attn_out = compute_attention(q_seq,
-                                                   seq_expanded_kv.first,
-                                                   seq_expanded_kv.second,
-                                                   attn_metadata.is_causal);
-        output.slice(0, q_start, q_end).copy_(attn_out);
-      }
-    }
   } else {
-    // Decode phase: single token attention against all cached KV.
-    // key and value contain the current token for each batch item.
-    // k_cache and v_cache contain all previous tokens in paged format.
-
     torch::Tensor paged_kv_indptr =
         attn_metadata.paged_kv_indptr.cpu().to(torch::kInt64);
     torch::Tensor paged_kv_indices =
@@ -324,10 +256,14 @@ TorchAttentionImpl::forward(const AttentionMetadata& attn_metadata,
       // Concatenate all pages to form full KV cache sequence.
       torch::Tensor full_k, full_v;
       if (!kv_pages_k.empty()) {
-        full_k = torch::cat(kv_pages_k, 0);
-        full_v = torch::cat(kv_pages_v, 0);
+        full_k = torch::cat(kv_pages_k, /*dim=*/0)
+                     .view({-1, num_kv_heads_, head_size_});
+        full_v = torch::cat(kv_pages_v, /*dim=*/0)
+                     .view({-1, num_kv_heads_, head_size_});
       } else {
-        // Empty cache, use current key/value only.
+        if (attn_metadata.is_chunked_prefill) {
+          continue;
+        }
         full_k = key.slice(0, q_start, q_end);
         full_v = value.slice(0, q_start, q_end);
       }
@@ -338,7 +274,6 @@ TorchAttentionImpl::forward(const AttentionMetadata& attn_metadata,
       torch::Tensor key_expanded = expanded_kv.first;
       torch::Tensor value_expanded = expanded_kv.second;
 
-      // Single query token attends to all KV.
       torch::Tensor q_seq = query.slice(0, q_start, q_end);
       torch::Tensor attn_out = compute_attention(
           q_seq, key_expanded, value_expanded, attn_metadata.is_causal);

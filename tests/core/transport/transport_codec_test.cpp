@@ -529,7 +529,8 @@ TEST(TransportCodecTest, OutputRoundTripPreservesTokenAndTensorPayloads) {
   EXPECT_EQ(token.top_tokens, (std::vector<int64_t>{7, 9}));
   EXPECT_EQ(token.top_logprobs, (std::vector<float>{-0.5f, -1.5f}));
   EXPECT_EQ(token.embeddings, (std::vector<float>{1.0f, 2.0f}));
-  EXPECT_EQ(decoded.outputs[0].speculative_token_stats.accepted_tokens, 1);
+  EXPECT_EQ(
+      decoded.outputs[0].speculative_token_stats.num_accepted_draft_tokens_, 1);
   EXPECT_EQ(decoded.outputs[1].speculative_token_stats.proposed_tokens, 3);
   EXPECT_EQ(decoded.outputs[0].speculative_token_stats.verified_rounds,
             kLargeRoundCount);
@@ -827,7 +828,8 @@ TEST(TransportCodecTest, SpeculativeOutputStopsAtPaddingAndPreservesPayloads) {
   EXPECT_EQ(token.top_tokens, (std::vector<int64_t>{9}));
   EXPECT_EQ(token.top_logprobs, (std::vector<float>{-1.5f}));
   EXPECT_EQ(token.embeddings, (std::vector<float>{5.0f}));
-  EXPECT_EQ(decoded.outputs[1].speculative_token_stats.accepted_tokens, 2);
+  EXPECT_EQ(
+      decoded.outputs[1].speculative_token_stats.num_accepted_draft_tokens_, 2);
 }
 
 TEST(TransportCodecTest, MissingLegacyVerifiedRoundsDecodeAsZeroOnReuse) {
@@ -851,7 +853,8 @@ TEST(TransportCodecTest, MissingLegacyVerifiedRoundsDecodeAsZeroOnReuse) {
   ASSERT_TRUE(legacy.ParseFromString(wire));
   ASSERT_TRUE(decode_llm_output(legacy, decoded));
   ASSERT_EQ(decoded.outputs.size(), 1U);
-  EXPECT_EQ(decoded.outputs[0].speculative_token_stats.accepted_tokens, 2);
+  EXPECT_EQ(
+      decoded.outputs[0].speculative_token_stats.num_accepted_draft_tokens_, 2);
   EXPECT_EQ(decoded.outputs[0].speculative_token_stats.proposed_tokens, 7);
   EXPECT_EQ(decoded.outputs[0].speculative_token_stats.verified_rounds, 0);
 }
@@ -883,8 +886,9 @@ TEST(TransportCodecTest,
   ASSERT_TRUE(reader.llm_output_read(decoded));
   ASSERT_EQ(decoded.outputs.size(), stats.size());
   for (size_t row = 0; row < stats.size(); ++row) {
-    EXPECT_EQ(decoded.outputs[row].speculative_token_stats.accepted_tokens,
-              stats[row].accepted_tokens);
+    EXPECT_EQ(
+        decoded.outputs[row].speculative_token_stats.num_accepted_draft_tokens_,
+        stats[row].num_accepted_draft_tokens_);
     EXPECT_EQ(decoded.outputs[row].speculative_token_stats.proposed_tokens,
               stats[row].proposed_tokens);
     EXPECT_EQ(decoded.outputs[row].speculative_token_stats.verified_rounds,

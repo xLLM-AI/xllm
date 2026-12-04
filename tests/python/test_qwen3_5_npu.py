@@ -48,7 +48,6 @@ from tests.python.qwen3_5_test_utils import (
 from xllm.python import distributed, kernels
 from xllm.python.attention.backend import (
     LayerCache,
-    LinearVerifyGraphInputs,
     SharedKVCacheLayout,
     detect_shared_kv_cache_layout,
 )
@@ -827,10 +826,7 @@ def test_npu_gdn_uses_npu_prefill_fusion_boundary(
 
 
 @pytest.mark.parametrize("draft_width", [1, 2, 3, 4, 16])
-@pytest.mark.parametrize("legacy_chunked", [False, True])
-def test_npu_mtp_gdn_keeps_logical_state_rows(
-    draft_width: int, legacy_chunked: bool, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_npu_mtp_gdn_keeps_logical_state_rows(draft_width: int, monkeypatch: pytest.MonkeyPatch) -> None:
     width = draft_width + 1
     cfg = _linear_config(
         linear_num_key_heads=1,
@@ -856,12 +852,11 @@ def test_npu_mtp_gdn_keeps_logical_state_rows(
         linear_state_write_indices=write,
         num_accepted_tokens=accepted,
         num_accepted_tokens_host_values=(),
-        is_target_verify=True,
         max_query_len=2,
         is_prefill=False,
-        is_chunked_prefill=legacy_chunked,
+        is_chunked_prefill=False,
+        num_requests=2,
         is_mixed=False,
-        expanded_decode_metadata=SimpleNamespace(enabled=legacy_chunked),
     )
 
     def reject_readback(*args: object, **kwargs: object) -> None:
@@ -898,19 +893,19 @@ def test_npu_mtp_gdn_accepts_padded_graph_rows() -> None:
     state_indices = torch.tensor([1] * 22 + [0] * 10, dtype=torch.int32)
     accepted = torch.tensor([2] * 22 + [1] * 10, dtype=torch.int32)
     metadata = SimpleNamespace(
-        slot_mapping=torch.zeros(32, dtype=torch.int32),
-        q_seq_lens_host=torch.ones(32, dtype=torch.int32),
+        slot_mapping=torch.zeros(54, dtype=torch.int32),
+        q_seq_lens_host=torch.tensor([2] * 22 + [1] * 10),
         linear_state_read_indices=state_indices,
         linear_state_write_indices=state_indices,
         num_accepted_tokens=accepted,
         num_accepted_tokens_host_values=(2,) * 22 + (1,) * 10,
-        is_target_verify=True,
         max_query_len=2,
         is_prefill=False,
-        is_chunked_prefill=True,
+        is_chunked_prefill=False,
+        num_requests=32,
     )
 
-    result = builder.build(_input_batch(32, (1,) * 22), metadata)
+    result = builder.build(_input_batch(54, (2,) * 22), metadata)
 
     assert isinstance(result, GdnVerifyMetadata)
     assert result.packed_state_indices is not None
@@ -935,11 +930,11 @@ def test_npu_mtp_gdn_accepts_padded_graph_rows() -> None:
             -1,
         ),
     )
-    torch.testing.assert_close(result.packed_to_dense, torch.arange(0, 32 * width, width, dtype=torch.int64))
+    torch.testing.assert_close(result.packed_to_dense, torch.cat((torch.arange(44), torch.arange(44, 64, 2))))
 
 
-@pytest.mark.parametrize("width", [1, 18])
-def test_npu_mtp_gdn_rejects_unsupported_checkpoint_width(width: int) -> None:
+def test_npu_mtp_gdn_rejects_unsupported_checkpoint_width() -> None:
+    width = 18
     cfg = _linear_config(
         linear_num_key_heads=1,
         linear_num_value_heads=1,
@@ -961,14 +956,13 @@ def test_npu_mtp_gdn_rejects_unsupported_checkpoint_width(width: int) -> None:
         slot_mapping=torch.zeros(width, dtype=torch.int32),
         linear_state_indices=torch.ones(1, dtype=torch.int32),
         num_accepted_tokens=torch.ones(1, dtype=torch.int32),
-        is_target_verify=True,
-        max_query_len=2,
+        num_requests=1,
         is_prefill=False,
         is_chunked_prefill=False,
         is_mixed=False,
     )
     with pytest.raises(ValueError, match="2 to 17 checkpoints"):
-        builder.build(_input_batch(width, (width,)), metadata)
+        builder.build(_input_batch(2, (2,)), metadata)
 
 
 def test_npu_mtp_gdn_projects_dense_groups_and_chunks_sequences(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1134,10 +1128,7 @@ def test_npu_bounded_qwen38_gdn_prefill_maps_conv_rows_after_page_boundaries(mon
     torch.testing.assert_close(result.ssm_write_indices[0], torch.tensor([12, 6, 210, 204, -2, -1], dtype=torch.int32))
 
 
-@pytest.mark.parametrize("mode", ["eager", "dense", "varlen"])
-def test_npu_bounded_qwen38_gdn_verify_refreshes_persistent_physical_indices(
-    mode: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_npu_bounded_qwen38_gdn_verify_refreshes_persistent_physical_indices(monkeypatch: pytest.MonkeyPatch) -> None:
     builder, _ = _bounded_qwen38_gdn_builder(monkeypatch)
     # The large id also exercises int64 intermediates while the resulting
     # physical indices still use the kernel's int32 metadata ABI.
@@ -1149,18 +1140,8 @@ def test_npu_bounded_qwen38_gdn_verify_refreshes_persistent_physical_indices(
         num_accepted_tokens=accepted,
         is_prefill=False,
         is_chunked_prefill=False,
-        is_target_verify=True,
-        max_query_len=2,
+        num_requests=7,
     )
-    if mode != "eager":
-        source.linear_verify_graph = LinearVerifyGraphInputs(
-            indices,
-            accepted,
-            5,
-            torch.arange(35, dtype=torch.int64) if mode == "dense" else None,
-            torch.arange(35, dtype=torch.int64) if mode == "dense" else None,
-            torch.arange(0, 36, 5, dtype=torch.int32) if mode == "varlen" else None,
-        )
     batch = _input_batch(35, (5,) * 7)
     persistent = builder.allocate_persistent(batch, source)
     assert isinstance(persistent, GdnVerifyMetadata)
@@ -1221,17 +1202,15 @@ def test_npu_shared_gdn_verify_updates_persistent_physical_indices(packed: bool)
     builder.bind_layer_caches(caches)
     indices = torch.tensor([1, 3], dtype=torch.int32)
     accepted = torch.tensor([1, 3], dtype=torch.int32)
-    endpoints = torch.tensor([0, 1, 4], dtype=torch.int32) if packed else None
-    graph = LinearVerifyGraphInputs(
-        indices,
-        accepted,
-        3,
-        None if packed else torch.arange(6, dtype=torch.int64),
-        None if packed else torch.arange(6, dtype=torch.int64),
-        endpoints,
-    )
+    lengths = (1, 3) if packed else (3, 3)
     source = SimpleNamespace(
-        linear_verify_graph=graph, is_prefill=False, is_chunked_prefill=False, is_target_verify=True, max_query_len=2
+        linear_state_indices=indices,
+        is_prefill=False,
+        is_chunked_prefill=False,
+        num_requests=2,
+        num_accepted_tokens=accepted,
+        num_accepted_tokens_host_values=(1, 3),
+        q_seq_lens_host=torch.tensor(lengths, dtype=torch.int32),
     )
     batch = _input_batch(4 if packed else 6, (1, 3) if packed else (3, 3))
     persistent = builder.allocate_persistent(batch, source)
@@ -1304,14 +1283,13 @@ def test_npu_slab_gdn_verify_refreshes_each_layers_role_rows(monkeypatch: pytest
     caches.insert(1, LayerCache(torch.empty(1, 128, 1, 128), torch.empty(1, 128, 1, 128)))
     builder = Qwen3_5GdnMetadataBuilder(cfg)
     builder.bind_layer_caches(caches)
-    graph = LinearVerifyGraphInputs(
-        torch.tensor([1, 2, 0, -1], dtype=torch.int32),
-        torch.tensor([1, 3, 1, 1], dtype=torch.int32),
-        3,
-        torch.arange(12),
-        torch.arange(12),
+    source = SimpleNamespace(
+        linear_state_indices=torch.tensor([1, 2, 0, -1], dtype=torch.int32),
+        is_prefill=False,
+        is_chunked_prefill=False,
+        num_requests=4,
+        num_accepted_tokens=torch.tensor([1, 3, 1, 1], dtype=torch.int32),
     )
-    source = SimpleNamespace(linear_verify_graph=graph, is_target_verify=True, max_query_len=2)
     batch = _input_batch(12, (3, 3, 3, 3))
     persistent = builder.allocate_persistent(batch, source)
     assert isinstance(persistent, GdnVerifyMetadata)
@@ -1328,7 +1306,7 @@ def test_npu_slab_gdn_verify_refreshes_each_layers_role_rows(monkeypatch: pytest
     )
     caches[0].linear_state_slots[:, 1] = torch.tensor([11, 42])
     caches[2].linear_state_slots[:, 1] = torch.tensor([13, 48])
-    graph.state_indices.copy_(torch.tensor([2, 1, 0, -3], dtype=torch.int32))
+    source.linear_state_indices.copy_(torch.tensor([2, 1, 0, -3], dtype=torch.int32))
     builder.update_persistent(persistent, batch, source)
     torch.testing.assert_close(
         packed,
@@ -1338,13 +1316,8 @@ def test_npu_slab_gdn_verify_refreshes_each_layers_role_rows(monkeypatch: pytest
     )
     assert persistent.packed_state_indices.data_ptr() == packed_pointer
     previous = packed.clone()
-    source.linear_verify_graph = LinearVerifyGraphInputs(
-        torch.tensor([1, 2, 0], dtype=torch.int32),
-        torch.ones(3, dtype=torch.int32),
-        3,
-        torch.arange(9),
-        torch.arange(9),
-    )
+    source.linear_state_indices = torch.tensor([1, 2, 0], dtype=torch.int32)
+    source.num_accepted_tokens = torch.ones(3, dtype=torch.int32)
     with pytest.raises(ValueError, match="packed state indices changed shape"):
         builder.update_persistent(persistent, _input_batch(9, (3, 3, 3)), source)
     assert persistent.packed_state_indices.data_ptr() == packed_pointer
@@ -1407,7 +1380,7 @@ def test_npu_slab_gdn_decode_keeps_independent_packed_read_and_write_owners(monk
 
     source.linear_state_read_indices = torch.tensor([1, 2, 0, -1], dtype=torch.int32)
     source.linear_state_write_indices = torch.tensor([2, 1, 0, -1], dtype=torch.int32)
-    with pytest.raises(RuntimeError, match="separation is only supported for non-speculative prefill"):
+    with pytest.raises(RuntimeError, match="linear-state read/write separation"):
         builder.update_persistent(persistent, batch, source)
     torch.testing.assert_close(read, expected)
     torch.testing.assert_close(write, expected)
@@ -1440,10 +1413,10 @@ def test_npu_shared_gdn_eager_verify_maps_logical_pages(lengths: tuple[int, int]
         num_accepted_tokens=accepted,
         num_accepted_tokens_host_values=(1, 2),
         q_seq_lens_host=torch.tensor(lengths, dtype=torch.int32),
-        is_target_verify=True,
         max_query_len=2,
         is_prefill=False,
-        is_chunked_prefill=True,
+        is_chunked_prefill=False,
+        num_requests=2,
     )
     result = builder.build(_input_batch(sum(lengths), lengths), source)
     assert isinstance(result, GdnVerifyMetadata)
@@ -1472,6 +1445,7 @@ def test_npu_shared_gdn_ordinary_decode_rejects_verify_checkpoints(width: int) -
         linear_state_indices=torch.tensor([1, 3], dtype=torch.int32),
         is_prefill=False,
         is_chunked_prefill=False,
+        num_requests=2,
     )
     with pytest.raises(ValueError, match="requires one SSM row per Conv slot"):
         builder.build(_input_batch(2, (1, 1)), source)
@@ -1544,13 +1518,13 @@ def test_npu_shared_gdn_matches_dense_state_across_reordered_pages(width: int, p
     source = SimpleNamespace(
         linear_state_read_indices=indices,
         linear_state_write_indices=indices,
-        num_accepted_tokens=accepted,
-        num_accepted_tokens_host_values=(1, 1),
+        num_accepted_tokens=accepted if width != 1 else None,
+        num_accepted_tokens_host_values=(1, 1) if width != 1 else (),
         q_seq_lens_host=torch.tensor(lengths, dtype=torch.int32),
-        is_target_verify=width != 1,
         max_query_len=width,
         is_prefill=False,
-        is_chunked_prefill=width != 1,
+        is_chunked_prefill=False,
+        num_requests=2,
     )
     builder = Qwen3_5GdnMetadataBuilder(cfg)
     builder.bind_layer_caches(shared)

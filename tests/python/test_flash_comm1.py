@@ -136,7 +136,7 @@ def test_prefill_threshold(num_tokens: int, active: bool) -> None:
         assert context.local_num_tokens * context.tp_size >= num_tokens
 
 
-@pytest.mark.parametrize("excluded", ["is_mixed", "is_target_verify", "is_dummy"])
+@pytest.mark.parametrize("excluded", ["is_mixed", "is_dummy"])
 def test_excluded_batches_keep_replicated_rows(excluded: str) -> None:
     assert FlashComm1MetadataBuilder(2, 0, 0).build(*_flashcomm_inputs(33, **{excluded: True})) is None
 

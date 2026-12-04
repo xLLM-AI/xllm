@@ -27,7 +27,6 @@ class ProcessGroup;
 
 namespace xllm::npu {
 class AclGraphTaskUpdateContext;
-enum class FusedInferAttentionGraphBranch;
 }  // namespace xllm::npu
 
 namespace xllm::layer::detail {
@@ -42,7 +41,6 @@ torch::Tensor run_fused_infer_attention_graph(
     const std::vector<int64_t>& actual_seq_lengths_kv,
     double scale,
     const ProcessGroup* dcp_group,
-    npu::FusedInferAttentionGraphBranch branch,
     torch::Tensor& output);
 
 }  // namespace xllm::layer::detail

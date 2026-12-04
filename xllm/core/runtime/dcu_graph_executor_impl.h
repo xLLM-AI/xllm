@@ -52,30 +52,6 @@ class DcuGraphPersistentParam final {
 
   ~DcuGraphPersistentParam() = default;
 
-  // Updates persistent tensors.
-  // When return_capture_params is true, returns a native input snapshot whose
-  // attn_metadata points to persistent buffers for graph capture.
-  template <typename Params>
-  std::optional<Params> update(const torch::Tensor& tokens,
-                               const torch::Tensor& positions,
-                               const Params& params,
-                               uint32_t padded_num_tokens = 0,
-                               bool return_capture_params = false,
-                               uint32_t graph_max_seq_len = 0);
-
-  template <typename Params>
-  Params init_decode_params(const torch::Tensor& tokens,
-                            const torch::Tensor& positions,
-                            const Params& params,
-                            uint32_t padded_num_tokens,
-                            uint32_t graph_max_seq_len);
-
-  template <typename Params>
-  void update_decode_input_buffer(const torch::Tensor& tokens,
-                                  const torch::Tensor& positions,
-                                  const Params& params,
-                                  uint32_t padded_num_tokens);
-
   torch::Tensor persistent_tokens(uint32_t n_tokens) const {
     return n_tokens > 0 ? tokens_.slice(0, 0, n_tokens) : tokens_;
   }
@@ -87,10 +63,6 @@ class DcuGraphPersistentParam final {
 
     const int32_t slice_dim = use_mrope_ ? 1 : 0;
     return positions_.slice(slice_dim, 0, n_tokens);
-  }
-
-  torch::Tensor hidden_states(uint32_t n_tokens) const {
-    return n_tokens > 0 ? output_.slice(0, 0, n_tokens) : output_;
   }
 
   torch::Tensor aux_hidden_states(uint32_t n_tokens) const {
@@ -108,6 +80,35 @@ class DcuGraphPersistentParam final {
   std::size_t get_persistent_tensor_bytes() const;
 
  private:
+  friend class DcuGraph;
+
+  ModelParamsView init_prefill_params(const torch::Tensor& tokens,
+                                      const torch::Tensor& positions,
+                                      const ModelParamsView& params,
+                                      uint32_t padded_num_tokens);
+
+  std::shared_ptr<layer::AttentionMetadata> update_prefill_metadata(
+      const torch::Tensor& tokens,
+      const torch::Tensor& positions,
+      const ModelParamsView& params,
+      uint32_t padded_num_tokens);
+
+  ModelParamsView init_decode_params(const torch::Tensor& tokens,
+                                     const torch::Tensor& positions,
+                                     const ModelParamsView& params,
+                                     uint32_t padded_num_tokens,
+                                     uint32_t graph_max_seq_len);
+
+  void update_decode_input_buffer(const torch::Tensor& tokens,
+                                  const torch::Tensor& positions,
+                                  const ModelParamsView& params,
+                                  uint32_t padded_num_tokens);
+
+  uint32_t copy_input_buffers(const torch::Tensor& tokens,
+                              const torch::Tensor& positions,
+                              const ModelParamsView& params,
+                              uint32_t padded_num_tokens);
+
   torch::Tensor q_seq_lens_values(uint32_t size) const {
     return size > 0 ? q_seq_lens_values_.slice(0, 0, size) : q_seq_lens_values_;
   }
@@ -128,10 +129,6 @@ class DcuGraphPersistentParam final {
   torch::Tensor paged_kv_indptr(uint32_t batch_size) const {
     return batch_size > 0 ? paged_kv_indptr_.slice(0, 0, batch_size + 1)
                           : paged_kv_indptr_;
-  }
-
-  torch::Tensor paged_kv_indices(uint32_t size) const {
-    return size > 0 ? paged_kv_indices_.slice(0, 0, size) : paged_kv_indices_;
   }
 
   torch::Tensor paged_kv_last_page_len(uint32_t batch_size) const {
@@ -184,29 +181,20 @@ class DcuGraph final {
         device_index_(device_index),
         capture_stream_(capture_stream) {}
 
-  template <typename ModelType, typename Params>
-  bool capture(ModelType* model,
+  void capture(CausalLM* model,
                const runtime::Options& options,
                const torch::Tensor& tokens,
                const torch::Tensor& positions,
-               const Params& params,
+               const ModelParamsView& params,
                std::vector<KVCache>& kv_cache,
                uint32_t bucket_num_tokens,
                const at::hip::MempoolId_t& pool,
                bool use_piecewise,
                uint32_t graph_max_seq_len = 0);
 
-  template <typename Params>
-  ModelOutput replay(const torch::Tensor& tokens,
-                     const torch::Tensor& positions,
-                     std::vector<KVCache>& kv_cache,
-                     const Params& params);
-
-  torch::Tensor get_hidden_states(uint32_t n_tokens) const {
-    return persistent_param_.hidden_states(n_tokens);
-  }
-
-  bool matches_graph_input(const ModelParamsView&) const { return true; }
+  torch::Tensor replay(const torch::Tensor& tokens,
+                       const torch::Tensor& positions,
+                       const ModelParamsView& params);
 
  private:
   at::cuda::CUDAGraph graph_;
@@ -214,7 +202,6 @@ class DcuGraph final {
   std::unique_ptr<::xllm::runtime::dcu::PiecewiseGraphs> piecewise_graph_;
 
   uint32_t padded_num_tokens_ = 0;
-  uint32_t graph_max_seq_len_ = 0;
 
   DcuGraphPersistentParam& persistent_param_;
   c10::DeviceIndex device_index_;
@@ -236,15 +223,6 @@ class DcuGraphExecutorImpl final : public ExecutorImpl {
                   const ModelParamsView& params) override;
 
  private:
-  template <typename ModelType, typename Params>
-  ModelOutput run_impl(ModelType* model,
-                       const torch::Tensor& tokens,
-                       const torch::Tensor& positions,
-                       std::vector<KVCache>& kv_caches,
-                       const Params& params);
-
-  uint32_t get_bucket_num_tokens(uint32_t num_tokens) const;
-
   uint32_t get_graph_max_seq_len(uint32_t kv_max_seq_len) const;
 
   uint32_t get_graph_shape_id(uint32_t bucket_num_tokens,

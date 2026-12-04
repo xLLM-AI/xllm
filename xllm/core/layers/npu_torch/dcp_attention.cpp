@@ -28,7 +28,6 @@ limitations under the License.
 #include "kernels/npu/npu_ops_api.h"
 #include "layers/common/attention_metadata.h"
 #include "layers/npu_torch/fused_infer_attention_graph.h"
-#include "platform/npu/acl_graph_task_update_context.h"
 
 namespace xllm::layer {
 namespace {
@@ -63,7 +62,6 @@ std::pair<torch::Tensor, torch::Tensor> run_local_dcp_cache_attention(
         local_lengths,
         scale,
         &dcp_group,
-        npu::FusedInferAttentionGraphBranch::kDecode,
         partial_output);
     const torch::Tensor& empty_shards = shard_metadata.empty_shard_mask;
     partial_lse.copy_(torch::where(

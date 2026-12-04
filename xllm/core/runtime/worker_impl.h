@@ -259,8 +259,8 @@ class WorkerImpl {
 
   void clear_hierarchy_kv_transfer();
 
-  void set_hierarchy_layer_synchronizer(LlmModelParams& input_params);
-  void set_hierarchy_layer_synchronizer(VlmModelParams& input_params);
+  template <typename Params>
+  void set_hierarchy_layer_synchronizer(Params& input_params);
 
   virtual std::vector<uint8_t> prefetch_kv_blocks(
       Slice<BlockTransferInfo>& block_transfer_info);

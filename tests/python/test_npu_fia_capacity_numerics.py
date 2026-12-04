@@ -19,6 +19,7 @@ from __future__ import annotations
 import os
 import weakref
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
 import torch
@@ -171,7 +172,7 @@ def _assert_fia_capacity_graphs(
     entries = runner._graphs
     torch.npu.synchronize()
 
-    by_capacity = {entry.kv_capacity_pages: entry for entry in entries.values()}
+    by_capacity = {cast("tuple[object, ...]", key)[-1]: entry for key, entry in entries.items()}
     assert set(by_capacity) == {4, 32, 65}
     assert len(entries) == 3
     addresses = {capacity: entry.static_metadata.block_table.data_ptr() for capacity, entry in by_capacity.items()}

@@ -26,7 +26,6 @@ class BatchForwardType {
     // Chunked prefill using kv cache.
     // No decode sequence in this type.
     CHUNKED_PREFILL = 1,
-    // Decode one token.
     // No prefill sequence in this type.
     DECODE = 2,
     // Mixed prefill and decode in one batch when doing chunked prefill.

@@ -50,22 +50,11 @@ namespace {
 std::vector<SpeculativeTokenStats> record_speculative_metrics(
     const ForwardOutput& output,
     const torch::Tensor& verify_tokens_host) {
-  if (output.is_graph_warmup) {
+  if (output.is_graph_warmup || !output.verify_json_object_mask_) {
     return {};
   }
-  if (output.spec_verify_stats.requests.empty()) {
-    if (output.is_verify_stats_deferred) {
-      const SpecVerifyStats stats =
-          make_verify_stats(verify_tokens_host, output.constrained_mask);
-      SpecMetrics metrics = make_spec_metrics(stats);
-      record_spec_metrics(metrics);
-      return std::move(metrics.sequence_stats);
-    }
-    return {};
-  }
-  SpecMetrics metrics = make_spec_metrics(output.spec_verify_stats);
-  record_spec_metrics(metrics);
-  return std::move(metrics.sequence_stats);
+  return record_spec_metrics(verify_tokens_host,
+                             *output.verify_json_object_mask_);
 }
 
 template <typename Input>

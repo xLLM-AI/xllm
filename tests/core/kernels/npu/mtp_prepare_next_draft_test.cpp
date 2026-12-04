@@ -85,7 +85,6 @@ TEST_F(MtpPrepareNextDraftTest, ProducesExpectedOutputsForMixedAcceptance) {
                                               accepted_embeddings_cpu[1][1],
                                               accepted_embeddings_cpu[2][0],
                                               accepted_embeddings_cpu[2][0]});
-  MtpPrepareNextDraftWorkspace workspace;
   for (const torch::ScalarType dtype : {torch::kBFloat16, torch::kFloat16}) {
     const auto compact_output =
         try_mtp_prepare_next_draft(accepted_tokens_cpu.to(npu_device),
@@ -94,8 +93,7 @@ TEST_F(MtpPrepareNextDraftTest, ProducesExpectedOutputsForMixedAcceptance) {
                                    base_positions_cpu.to(npu_device),
                                    base_kv_seq_lens_cpu.to(npu_device),
                                    block_tables_cpu.to(npu_device),
-                                   kBlockSize,
-                                   &workspace);
+                                   kBlockSize);
     ASSERT_TRUE(compact_output.has_value());
     EXPECT_TRUE(torch::equal(compact_output->token_ids.cpu(), expected_tokens));
     EXPECT_TRUE(torch::equal(compact_output->embeddings.cpu(),
@@ -110,7 +108,7 @@ TEST_F(MtpPrepareNextDraftTest, ProducesExpectedOutputsForMixedAcceptance) {
   }
 }
 
-TEST_F(MtpPrepareNextDraftTest, ReusesOutputsAndConvertsInt64Metadata) {
+TEST_F(MtpPrepareNextDraftTest, ConvertsInt64Metadata) {
   const torch::Device device("npu:0");
   const torch::Tensor tokens =
       torch::tensor({{10, 11, 12, 13}}, torch::kLong).to(device);
@@ -123,20 +121,16 @@ TEST_F(MtpPrepareNextDraftTest, ReusesOutputsAndConvertsInt64Metadata) {
   const torch::Tensor lengths = torch::tensor({127}, torch::kLong).to(device);
   const torch::Tensor tables =
       torch::tensor({{10, 20}}, torch::kLong).to(device);
-  MtpPrepareNextDraftWorkspace workspace;
   const auto first = try_mtp_prepare_next_draft(tokens,
                                                 hidden,
                                                 placeholder,
                                                 positions,
                                                 lengths,
                                                 tables,
-                                                /*block_size=*/128,
-                                                &workspace);
+                                                /*block_size=*/128);
   ASSERT_TRUE(first.has_value());
   EXPECT_TRUE(torch::equal(first->cache_slots.cpu(),
                            torch::tensor({2561, 2562}, torch::kInt)));
-  // Reuse the captured output addresses while changing acceptance and
-  // exercising the zero slot for an out-of-range cache position.
   tokens.slice(/*dim=*/1, /*start=*/1).fill_(-1);
   positions.fill_(256);
   const auto second = try_mtp_prepare_next_draft(tokens,
@@ -145,14 +139,8 @@ TEST_F(MtpPrepareNextDraftTest, ReusesOutputsAndConvertsInt64Metadata) {
                                                  positions,
                                                  lengths,
                                                  tables,
-                                                 /*block_size=*/128,
-                                                 &workspace);
+                                                 /*block_size=*/128);
   ASSERT_TRUE(second.has_value());
-  EXPECT_EQ(first->token_ids.data_ptr(), second->token_ids.data_ptr());
-  EXPECT_EQ(first->embeddings.data_ptr(), second->embeddings.data_ptr());
-  EXPECT_EQ(first->positions.data_ptr(), second->positions.data_ptr());
-  EXPECT_EQ(first->kv_seq_lens.data_ptr(), second->kv_seq_lens.data_ptr());
-  EXPECT_EQ(first->cache_slots.data_ptr(), second->cache_slots.data_ptr());
   EXPECT_TRUE(torch::equal(second->token_ids.cpu(),
                            torch::tensor({10, 10}, torch::kInt)));
   EXPECT_TRUE(torch::equal(second->embeddings[0].cpu(), placeholder.cpu()));
@@ -180,7 +168,6 @@ TEST_F(MtpPrepareNextDraftTest, RefreshesSharedSlotsAcrossAcceptanceAndPages) {
   const torch::Tensor shared_tables =
       torch::tensor({{60, 62, 64}, {100, 102, 104}, {60, 60, 60}}, torch::kInt)
           .to(device);
-  MtpPrepareNextDraftWorkspace workspace;
   for (const bool compact : {false, true}) {
     const torch::Tensor hidden = torch::ones(
         compact ? std::vector<int64_t>{6, 16} : std::vector<int64_t>{3, 3, 16},
@@ -193,7 +180,6 @@ TEST_F(MtpPrepareNextDraftTest, RefreshesSharedSlotsAcrossAcceptanceAndPages) {
                                                    lengths,
                                                    tables,
                                                    /*block_size=*/4,
-                                                   &workspace,
                                                    shared_tables);
     ASSERT_TRUE(output.has_value());
     EXPECT_TRUE(
@@ -203,10 +189,6 @@ TEST_F(MtpPrepareNextDraftTest, RefreshesSharedSlotsAcrossAcceptanceAndPages) {
         torch::equal(output->shared_cache_slots.cpu(),
                      torch::tensor({250, 251, 416, 411, -1, -1}, torch::kInt)));
 
-    // Rejection moves the repair write into the following page. Reusing the
-    // output addresses must refresh physical slots rather than retain a
-    // template.
-    const torch::Tensor shared_slots = output->shared_cache_slots;
     positions.fill_(10);
     const auto out_of_range = try_mtp_prepare_next_draft(tokens,
                                                          hidden,
@@ -215,11 +197,8 @@ TEST_F(MtpPrepareNextDraftTest, RefreshesSharedSlotsAcrossAcceptanceAndPages) {
                                                          lengths,
                                                          tables,
                                                          /*block_size=*/4,
-                                                         &workspace,
                                                          shared_tables);
     ASSERT_TRUE(out_of_range.has_value());
-    EXPECT_EQ(shared_slots.data_ptr(),
-              out_of_range->shared_cache_slots.data_ptr());
     EXPECT_TRUE(
         torch::equal(out_of_range->shared_cache_slots.cpu(),
                      torch::tensor({-1, -1, -1, 419, -1, -1}, torch::kInt)));

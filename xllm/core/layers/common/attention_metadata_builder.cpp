@@ -28,10 +28,10 @@ limitations under the License.
 #include "core/common/global_flags.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/model/seq_lens.h"
+#include "core/layers/common/expanded_decode_metadata_builder.h"
 #include "framework/model/model_args.h"
 #include "framework/model/model_params_view.h"
 #include "layers/common/attention_metadata.h"
-#include "layers/common/expanded_decode_metadata_builder.h"
 
 namespace xllm::layer {
 
@@ -159,7 +159,8 @@ void materialize_linear_state_validity(
     const AttentionMetadataBuildOptions& build_options,
     AttentionMetadata& attn_metadata) {
   const bool needs_initial_states =
-      (build_options.is_draft_engine || !params.meta.is_multi_token_decode()) &&
+      (build_options.is_draft_engine ||
+       !attn_metadata.batch_forward_type.is_decode()) &&
       (attn_metadata.is_prefill || attn_metadata.is_chunked_prefill);
   if (!needs_initial_states) {
     return;
@@ -224,9 +225,9 @@ AttentionMetadata build_common_attention_metadata(
   attn_metadata.batch_forward_type = forward_type;
   attn_metadata.is_causal = params.attention.host.is_causal_;
   attn_metadata.is_prefill = forward_type.is_prefill();
-  attn_metadata.is_chunked_prefill = forward_type.is_mixed() ||
-                                     forward_type.is_chunked_prefill() ||
-                                     params.meta.is_multi_token_decode();
+  attn_metadata.is_chunked_prefill =
+      forward_type.is_mixed() || forward_type.is_chunked_prefill() ||
+      (forward_type.is_decode() && params.meta.q_max_seq_len > 1);
 #if defined(USE_MUSA)
   if (params.attn_metadata != nullptr) {
     attn_metadata.fa3_metadata = params.attn_metadata->fa3_metadata;
@@ -463,7 +464,7 @@ AttentionMetadata AttentionMetadataBuilder::build(
   auto metadata = build_common_attention_metadata(
       params, enable_mla, compute_dtype, device, attn_mask, build_options);
   metadata.expanded_decode = ExpandedDecodeMetadataBuilder::build(params);
-  if (metadata.expanded_decode.enabled &&
+  if (metadata.expanded_decode.block_table.defined() &&
       metadata.shared_full_block_table.defined()) {
     CHECK(metadata.shared_full_block_table.sizes() ==
           metadata.expanded_decode.block_table.sizes());
@@ -493,8 +494,7 @@ torch::Tensor AttentionMetadataBuilder::build_chunk_indices(
 bool AttentionMetadataBuilder::build_linear_prefill(
     AttentionMetadata& attn_metadata,
     int64_t block_size) {
-  if ((attn_metadata.batch_forward_type.is_decode() &&
-       attn_metadata.max_query_len > 1) ||
+  if (attn_metadata.batch_forward_type.is_decode() ||
       (!attn_metadata.is_prefill && !attn_metadata.is_chunked_prefill)) {
     return false;
   }

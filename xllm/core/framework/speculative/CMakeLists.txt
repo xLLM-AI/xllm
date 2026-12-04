@@ -13,7 +13,6 @@ cc_library(
     draft_extend_input.h
     embedding_cache.h
     metrics.h
-    verify_layout.h
   SRCS
     draft_config.cpp
     draft_vocab_mapping.cpp
@@ -23,7 +22,6 @@ cc_library(
     draft_extend_input.cpp
     embedding_cache.cpp
     metrics.cpp
-    verify_layout.cpp
   DEPS
     Threads::Threads
     torch

@@ -25,7 +25,6 @@ limitations under the License.
 #include "core/kv_cache/transfer/host_transfer/compact_offload_executor.h"
 #include "platform/batch_memcpy.h"
 #include "platform/device.h"
-#include "platform/layer_synchronizer.h"
 
 namespace xllm {
 
@@ -56,17 +55,6 @@ CompactHostKVTransfer::CompactHostKVTransfer(
 }
 
 CompactHostKVTransfer::~CompactHostKVTransfer() { drain(); }
-
-HostKVLoadHandle CompactHostKVTransfer::prepare_load(bool draft) {
-  const uint32_t base_event_count = load_executor_->event_count();
-  const uint32_t event_count = base_event_count + static_cast<uint32_t>(draft);
-  HostKVLoadHandle handle{create_layer_synchronizer(event_count),
-                          load_executor_->layers_per_event()};
-  if (draft) {
-    handle.draft_event_index = base_event_count;
-  }
-  return handle;
-}
 
 void CompactHostKVTransfer::drain() {
   if (drained_) {

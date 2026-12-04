@@ -16,6 +16,7 @@
 
 from contextlib import nullcontext
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import Mock, patch
 
 import pytest
@@ -27,7 +28,7 @@ from xllm.python.attention.paged_kv_metadata import build_row_aligned_paged_kv_m
 from xllm.python.model_executor.executor import ModelExecutor
 from xllm.python.model_executor.forward_context import AclGraphExecutionState
 from xllm.python.model_executor.runners.acl_graph import AclGraphEntry, AclGraphRunner
-from xllm.python.model_executor.runners.decode_acl_graph import DecodeAclGraphRunner
+from xllm.python.model_executor.runners.decode_acl_graph import DecodeAclGraphPreparation, DecodeAclGraphRunner
 
 
 def _metadata() -> SimpleNamespace:
@@ -102,7 +103,7 @@ def test_linear_verify_bucketing_preserves_complete_requests(
     runner.num_decode_tokens_per_req = width
     runner.bind_layer_caches([LayerCache(None, None, conv=torch.empty(1))])
     runner._enable_decode_no_padding = no_padding
-    metadata = SimpleNamespace(is_target_verify=True)
+    metadata = SimpleNamespace(num_requests=requests)
 
     bucket = runner._padded_batch_size(requests * width, metadata)
 
@@ -115,7 +116,7 @@ def test_no_padding_retains_mtp_width_and_capacity_validation(runner: DecodeAclG
     runner.num_decode_tokens_per_req = 5
     runner.bind_layer_caches([LayerCache(None, None, conv=torch.empty(1))])
     runner._enable_decode_no_padding = True
-    metadata = SimpleNamespace(is_target_verify=True)
+    metadata = SimpleNamespace(num_requests=24)
 
     with pytest.raises(ValueError, match="complete fixed-width requests"):
         runner._padded_batch_size(119, metadata)
@@ -131,10 +132,11 @@ def test_no_padding_keeps_dp_ranks_on_a_shared_token_shape(
     runner.num_decode_tokens_per_req = 5
     runner.bind_layer_caches([LayerCache(None, None, conv=torch.empty(1))])
     runner._enable_decode_no_padding = no_padding
-    metadata = SimpleNamespace(is_target_verify=True, dp_execution_token_counts=(115, 120))
+    metadata = SimpleNamespace(num_requests=23, dp_execution_token_counts=(115, 120))
 
     assert runner._padded_batch_size(115, metadata) == expected
     runner.dp_rank = 1
+    metadata.num_requests = 24
     assert runner._padded_batch_size(120, metadata) == expected
 
 
@@ -170,15 +172,19 @@ def test_mirrored_graph_addresses_keep_entry_owned_storage_and_clear_stale_pages
     metadata.shared_full_slot_mapping = torch.tensor([65, 98], dtype=torch.int32)
     metadata.shared_full_read_padding_page = 6
     input_ids = torch.arange(2, dtype=torch.int32)
-    first = runner._allocate_entry(4, input_ids, metadata)
-    second = runner._allocate_entry(4, input_ids, metadata)
+    first = runner._allocate_entry(
+        input_ids, DecodeAclGraphPreparation(metadata, 4, decode_metadata=runner._decode_metadata(metadata))
+    )
+    second = runner._allocate_entry(
+        input_ids, DecodeAclGraphPreparation(metadata, 4, decode_metadata=runner._decode_metadata(metadata))
+    )
     table = first.static_metadata.shared_full_block_table
     slots = first.static_metadata.shared_full_slot_mapping
     pointers = table.data_ptr(), slots.data_ptr()
     assert table.data_ptr() != second.static_metadata.shared_full_block_table.data_ptr()
     assert slots.data_ptr() != second.static_metadata.shared_full_slot_mapping.data_ptr()
 
-    runner._fill_entry(first, input_ids, input_ids, metadata, None)
+    runner._fill_entry(first, input_ids, input_ids, metadata, None, decode_metadata=runner._decode_metadata(metadata))
     assert table.tolist() == [[16, 6, 6], [24, 32, 6], [6, 6, 6], [6, 6, 6]]
     assert slots.tolist() == [65, 98, -1, -1]
     metadata.block_table = metadata.block_table[:, :1].contiguous()
@@ -186,7 +192,7 @@ def test_mirrored_graph_addresses_keep_entry_owned_storage_and_clear_stale_pages
     metadata.kv_seq_lens_host_values = [2, 3]
     metadata.shared_full_block_table = torch.tensor([[40], [48]], dtype=torch.int32)
     metadata.shared_full_slot_mapping = torch.tensor([161, 194], dtype=torch.int32)
-    runner._fill_entry(first, input_ids, input_ids, metadata, None)
+    runner._fill_entry(first, input_ids, input_ids, metadata, None, decode_metadata=runner._decode_metadata(metadata))
     assert table.tolist() == [[40, 6, 6], [48, 6, 6], [6, 6, 6], [6, 6, 6]]
     assert slots.tolist() == [161, 194, -1, -1]
     assert pointers == (table.data_ptr(), slots.data_ptr())
@@ -200,11 +206,15 @@ def test_mirrored_graph_dummy_has_explicit_finite_addresses_and_real_batch_requi
     runner.attention_backend.shared_kv_layout = SimpleNamespace(bank_bytes=384, full_read_padding_row=6)
     metadata = _metadata()
     input_ids = torch.arange(2, dtype=torch.int32)
-    entry = runner._allocate_entry(4, input_ids, metadata)
+    entry = runner._allocate_entry(
+        input_ids, DecodeAclGraphPreparation(metadata, 4, decode_metadata=runner._decode_metadata(metadata))
+    )
     with pytest.raises(ValueError, match="native final"):
-        runner._fill_entry(entry, input_ids, input_ids, metadata, None)
+        runner._fill_entry(
+            entry, input_ids, input_ids, metadata, None, decode_metadata=runner._decode_metadata(metadata)
+        )
     metadata.is_dummy = True
-    runner._fill_entry(entry, input_ids, input_ids, metadata, None)
+    runner._fill_entry(entry, input_ids, input_ids, metadata, None, decode_metadata=runner._decode_metadata(metadata))
     assert entry.static_metadata.shared_full_block_table.eq(6).all()
     assert entry.static_metadata.shared_full_slot_mapping.eq(-1).all()
 
@@ -214,8 +224,10 @@ def test_draft_graph_ignores_target_final_addresses_without_shared_layout(runner
     metadata.shared_full_block_table = torch.tensor([[16], [24]], dtype=torch.int32)
     metadata.shared_full_slot_mapping = torch.tensor([65, 98], dtype=torch.int32)
     input_ids = torch.arange(2, dtype=torch.int32)
-    entry = runner._allocate_entry(2, input_ids, metadata)
-    runner._fill_entry(entry, input_ids, input_ids, metadata, None)
+    entry = runner._allocate_entry(
+        input_ids, DecodeAclGraphPreparation(metadata, 2, decode_metadata=runner._decode_metadata(metadata))
+    )
+    runner._fill_entry(entry, input_ids, input_ids, metadata, None, decode_metadata=runner._decode_metadata(metadata))
     assert entry.static_metadata.shared_full_block_table is None
     assert entry.static_metadata.shared_full_slot_mapping is None
 
@@ -533,7 +545,7 @@ def test_metadata_reuse_preserves_kpool_span_graph_variants(runner: DecodeAclGra
 def test_metadata_reuse_preserves_expanded_verify_rows_and_query_groups(
     runner: DecodeAclGraphRunner, executor: ModelExecutor, query_ends: list[int] | None
 ) -> None:
-    runner.attention_backend.supports_linear_spec_verify_graph = True
+    cast("SimpleNamespace", runner.attention_backend).supports_paged_decode_with_checkpoints = True
     input_ids = torch.tensor([10, 20, 30, 40], dtype=torch.int32)
     metadata = _metadata()
     metadata.max_query_len = 2
@@ -542,17 +554,14 @@ def test_metadata_reuse_preserves_expanded_verify_rows_and_query_groups(
     metadata.q_seq_lens_host = torch.tensor([2, 2], dtype=torch.int32)
     metadata.q_cu_seq_lens = torch.tensor(query_ends, dtype=torch.int32) if query_ends is not None else None
     metadata.q_cu_seq_lens_host_values = query_ends
-    metadata.is_target_verify = True
+    metadata.num_requests = metadata.q_seq_lens_host.numel()
     metadata.expanded_decode_metadata = SimpleNamespace(
-        enabled=True,
         block_table=torch.tensor([[11, 0], [11, 0], [21, 22], [21, 22]], dtype=torch.int32),
         kv_seq_lens=torch.tensor([1, 2, 4, 5], dtype=torch.int32),
-        kv_seq_lens_host=torch.tensor([1, 2, 4, 5], dtype=torch.int32),
         kv_seq_lens_host_values=[1, 2, 4, 5],
         paged_kv_indptr=torch.tensor([0, 1, 2, 3, 5], dtype=torch.int32),
         paged_kv_indices=torch.tensor([11, 11, 21, 21, 22], dtype=torch.int32),
         paged_kv_last_page_len=torch.tensor([1, 2, 4, 1], dtype=torch.int32),
-        paged_attention_tiling_data=None,
     )
 
     graph_key = runner.warmup(input_ids, input_ids, metadata)
@@ -570,11 +579,12 @@ def test_metadata_reuse_preserves_expanded_verify_rows_and_query_groups(
     assert static_metadata.q_seq_lens_host.tolist() == [2, 2]
     assert static_metadata.q_cu_seq_lens_host_values == list(range(5))
     torch.testing.assert_close(static_metadata.q_cu_seq_lens, torch.arange(5, dtype=torch.int32))
+    assert static_metadata.block_table is not None
     torch.testing.assert_close(static_metadata.block_table[:, :2], metadata.expanded_decode_metadata.block_table)
 
 
 def test_expanded_query_row_offsets_survive_padding_and_bucket_reuse(runner: DecodeAclGraphRunner) -> None:
-    runner.attention_backend.supports_linear_spec_verify_graph = True
+    cast("SimpleNamespace", runner.attention_backend).supports_paged_decode_with_checkpoints = True
     for rows in (6, 8, 6):
         groups = rows // 2
         input_ids = torch.arange(rows, dtype=torch.int32)
@@ -585,17 +595,14 @@ def test_expanded_query_row_offsets_survive_padding_and_bucket_reuse(runner: Dec
         metadata.q_seq_lens_host = torch.full((groups,), 2, dtype=torch.int32)
         metadata.q_cu_seq_lens = torch.arange(0, rows + 1, 2, dtype=torch.int32)
         metadata.q_cu_seq_lens_host_values = list(range(0, rows + 1, 2))
-        metadata.is_target_verify = True
+        metadata.num_requests = metadata.q_seq_lens_host.numel()
         metadata.expanded_decode_metadata = SimpleNamespace(
-            enabled=True,
             block_table=torch.full((rows, 1), 11, dtype=torch.int32),
             kv_seq_lens=torch.ones(rows, dtype=torch.int32),
-            kv_seq_lens_host=torch.ones(rows, dtype=torch.int32),
             kv_seq_lens_host_values=[1] * rows,
             paged_kv_indptr=torch.arange(rows + 1, dtype=torch.int32),
             paged_kv_indices=torch.full((rows,), 11, dtype=torch.int32),
             paged_kv_last_page_len=torch.ones(rows, dtype=torch.int32),
-            paged_attention_tiling_data=None,
         )
         preparation = runner.prepare_execution(input_ids, metadata)
         assert preparation is not None
@@ -605,7 +612,8 @@ def test_expanded_query_row_offsets_survive_padding_and_bucket_reuse(runner: Dec
         expected = list(range(rows + 1)) + [rows] * (entry.batch_size - rows)
         assert entry.static_metadata.q_cu_seq_lens.tolist() == expected
         assert entry.static_metadata.q_cu_seq_lens_host_values == expected
-        assert entry.expanded_query_cu_seq_lens.tolist() == list(range(entry.batch_size + 1))
+        assert entry.static_metadata.qo_indptr is not None
+        assert entry.static_metadata.qo_indptr.tolist() == list(range(entry.batch_size + 1))
         assert entry.static_metadata.q_seq_lens_host.tolist() == [2] * 4
 
     runner._capture.assert_called_once()
@@ -728,7 +736,7 @@ def test_one_runner_keeps_token_and_request_kv_layouts_and_output_lifetimes_sepa
         preparation = runner.prepare_execution(tokens, metadata)
         assert preparation is not None
         owns_request_buffers = metadata is request_metadata
-        assert bool(preparation.request_page_capacity) == owns_request_buffers
+        assert (preparation.decode_metadata is None) == owns_request_buffers
         entry = next(
             entry
             for entry in runner._graphs.values()

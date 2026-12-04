@@ -194,7 +194,7 @@ class DeepseekV2ModelImpl : public torch::nn::Module {
                           std::vector<KVCache>& kv_caches,
                           const ModelParamsView& input_params) {
     for (size_t i = 0; i < layers_.size(); ++i) {
-      if (!input_params.synchronize_layer(static_cast<uint32_t>(i))) {
+      if (!input_params.parallel.synchronize_layer(static_cast<uint32_t>(i))) {
         return false;
       }
       // NOTE: we will remove this until refactor flashinfer API

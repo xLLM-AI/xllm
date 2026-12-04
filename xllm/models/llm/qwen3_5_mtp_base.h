@@ -157,7 +157,7 @@ class Qwen3_5MtpModelImplBase : public Qwen3HybridModelImplBase {
     }
 
     std::optional<torch::Tensor> residual = std::nullopt;
-    if (!input_params.synchronize_draft_layer()) {
+    if (!input_params.parallel.synchronize_layer(/*layer_idx=*/0)) {
       return ModelOutput();
     }
     for (size_t i = 0; i < layers_.size(); ++i) {

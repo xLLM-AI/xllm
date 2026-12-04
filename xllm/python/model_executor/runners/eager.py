@@ -17,7 +17,6 @@ from __future__ import annotations
 import torch
 
 from xllm.python.attention.backend import AttentionMetadata
-from xllm.python.attention.expanded_decode_metadata import resolve_expanded_decode_metadata
 from xllm.python.model_executor.cp_utils import build_cp_context
 from xllm.python.model_executor.forward_context import (
     EplbRuntimeState,
@@ -75,15 +74,8 @@ class EagerRunner(BaseRunner):
         cp_context = None
         is_mla = self.attention_backend.is_mla
         is_dummy = bool(getattr(metadata, "is_dummy", False))
-        # Speculative verification can carry chunked-prefill metadata, but its
-        # rows already describe the global verification batch. Keep it on the
-        # same attention path as decode, including DCP and eager graph misses.
         use_cp_context = (
-            not is_dummy
-            and self.cp_size > 1
-            and not getattr(metadata, "is_target_verify", False)
-            and resolve_expanded_decode_metadata(metadata) is None
-            and (metadata.is_prefill or (is_mla and metadata.is_chunked_prefill))
+            not is_dummy and self.cp_size > 1 and (metadata.is_prefill or (is_mla and metadata.is_chunked_prefill))
         )
         if use_cp_context and is_mla and metadata.is_mixed:
             raise NotImplementedError("Python Context-Parallel does not support mixed batches")

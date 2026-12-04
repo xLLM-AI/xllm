@@ -25,8 +25,7 @@ import torch
 import torch.nn as nn
 
 from scripts.logger import logger
-from xllm.python.attention.backend import AttentionBackend, AttentionMetadata, LinearVerifyGraphInputs
-from xllm.python.attention.expanded_decode_metadata import ExpandedDecodeMetadata
+from xllm.python.attention.backend import AttentionBackend, AttentionMetadata
 from xllm.python.model_executor.forward_context import (
     AclGraphCaptureContext,
     AclGraphTask,
@@ -79,19 +78,16 @@ class StaticGraphAttentionMetadata:
     shared_full_read_padding_page: int = 0
     kv_seq_lens: torch.Tensor | None = None
     linear_state_indices: torch.Tensor | None = None
-    linear_verify_graph: LinearVerifyGraphInputs | None = None
     num_accepted_tokens: torch.Tensor | None = None
     num_accepted_tokens_host_values: Sequence[int] = ()
     linear_state_read_indices: torch.Tensor | None = None
     linear_state_write_indices: torch.Tensor | None = None
     has_initial_state: torch.Tensor | None = None
     dp_execution_token_counts: Sequence[int] = ()
-    dp_global_sequence_nums: tuple[int, ...] = ()
     dp_is_decode: tuple[int, ...] = ()
     q_seq_lens: torch.Tensor | None = None
     kpool_query_lens: tuple[int, ...] = ()
     kpool_query_lens_device: torch.Tensor | None = None
-    expanded_decode_metadata: ExpandedDecodeMetadata | None = None
     is_prefill: bool = False
     is_chunked_prefill: bool = False
     mega_moe_token_mask: torch.Tensor | None = None
@@ -99,7 +95,7 @@ class StaticGraphAttentionMetadata:
     is_dummy: bool = False
     max_query_len: int = 1
     is_causal: bool = True
-    is_target_verify: bool = False
+    num_requests: int = 0
     local_slot_mapping: torch.Tensor | None = None
     kv_split_size: int = 1
     kv_split_rank: int = 0
@@ -144,20 +140,18 @@ class AclGraphEntry:
         "static_mtp_topk_indices",
         "static_metadata",
         "kv_seq_lens_delta",
-        "expanded_query_cu_seq_lens",
         "graph_tasks",
         "execution_state",
         "eplb",
         "layer_shared_cache",
         "is_padding",
         "replay_logged",
-        "kv_capacity_pages",
     )
 
     def __init__(self) -> None:
         self.graph = None
+        self.replay_logged = False
         self.eplb: EplbRuntimeState | None = None
-        self.kv_capacity_pages = 0
         self.is_padding: torch.Tensor | None = None
         self.layer_shared_cache: dict[object, object] = {}
 
@@ -316,20 +310,6 @@ class AclGraphRunner(BaseRunner):
             self._update_graph_tasks(self._update_stream, entry.graph_tasks)
             self._update_done_event.record(self._update_stream)
         self._replay_done_event.record(stream)
-
-    @staticmethod
-    def _validate_decode_token_layout(
-        input_ids: torch.Tensor,
-        positions: torch.Tensor | None,
-        slot_mapping: torch.Tensor,
-        metadata_row_count: int,
-    ) -> None:
-        if input_ids.dim() != 1 or input_ids.numel() != metadata_row_count:
-            raise RuntimeError("ACL graph decode input_ids must contain one token per metadata row")
-        if slot_mapping.dim() != 1 or slot_mapping.numel() != metadata_row_count:
-            raise RuntimeError("ACL graph decode slot_mapping must contain one slot per token")
-        if positions is not None and (positions.dim() != 1 or positions.numel() != metadata_row_count):
-            raise RuntimeError("ACL graph decode positions must contain one value per token")
 
     @cached_property
     def _stream(self) -> torch.npu.Stream:

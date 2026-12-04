@@ -71,17 +71,10 @@ class TestHostKVTransfer final : public HostKVTransfer {
  public:
   TestHostKVTransfer() : HostKVTransfer(make_layout()) {}
 
-  HostKVLoadHandle prepare_load(bool draft = false) override {
-    return {std::make_shared<TestSynchronizer>(
-                /*size=*/1 + static_cast<uint32_t>(draft)),
-            /*layers_per_event=*/1};
-  }
-
-  void drain() override { drained_ = true; }
+  void drain() override {}
 
   uint32_t load_calls() const { return load_calls_; }
   uint32_t offload_calls() const { return offload_calls_; }
-  bool drained() const { return drained_; }
   void fail_load() { load_success_ = false; }
 
  protected:
@@ -102,13 +95,12 @@ class TestHostKVTransfer final : public HostKVTransfer {
  private:
   uint32_t load_calls_ = 0;
   uint32_t offload_calls_ = 0;
-  bool drained_ = false;
   bool load_success_ = true;
 };
 
 TEST(HostKVTransferTest, RejectsInvalidRequestsBeforeSubmission) {
   TestHostKVTransfer transfer;
-  HostKVLoadHandle handle = transfer.prepare_load();
+  HostKVLoadHandle handle{std::make_shared<TestSynchronizer>(/*size=*/1)};
 
   EXPECT_FALSE(transfer.load(HostKVRequest{}, handle));
   EXPECT_FALSE(transfer.offload(HostKVRequest{}));
@@ -124,12 +116,8 @@ TEST(HostKVTransferTest, RejectsInvalidRequestsBeforeSubmission) {
 TEST(HostKVTransferUtilsTest, GetsLayersPerEventForRequestedBatchCount) {
   EXPECT_EQ(get_layers_per_event(/*num_layers=*/7, /*requested_batches=*/0),
             7U);
-  EXPECT_EQ(get_layers_per_event(/*num_layers=*/7, /*requested_batches=*/1),
-            7U);
   EXPECT_EQ(get_layers_per_event(/*num_layers=*/7, /*requested_batches=*/3),
             2U);
-  EXPECT_EQ(get_layers_per_event(/*num_layers=*/7, /*requested_batches=*/7),
-            1U);
   EXPECT_EQ(get_layers_per_event(/*num_layers=*/7, /*requested_batches=*/9),
             1U);
   EXPECT_DEATH(get_layers_per_event(/*num_layers=*/0, /*requested_batches=*/1),
@@ -171,7 +159,7 @@ TEST(HostKVTransferUtilsTest, GroupsInOrderAndPreservesMappingOrder) {
 
 TEST(HostKVTransferTest, EnforcesDirectionScopedDestinations) {
   TestHostKVTransfer transfer;
-  HostKVLoadHandle handle = transfer.prepare_load();
+  HostKVLoadHandle handle{std::make_shared<TestSynchronizer>(/*size=*/1)};
 
   EXPECT_FALSE(transfer.load(
       HostKVRequest{{HostKVMapping{3, 0, 1}, HostKVMapping{3, 1, 1}}}, handle));
@@ -180,14 +168,12 @@ TEST(HostKVTransferTest, EnforcesDirectionScopedDestinations) {
 
   const HostKVRequest distinct_groups{{HostKVMapping{3, 0, 1}},
                                       {HostKVMapping{7, 0, 1}}};
-  HostKVLoadHandle incomplete_handle = transfer.prepare_load();
-  EXPECT_FALSE(transfer.load(distinct_groups, incomplete_handle));
-  const std::shared_ptr<TestSynchronizer> incomplete_synchronizer =
-      std::static_pointer_cast<TestSynchronizer>(
-          incomplete_handle.synchronizer);
+  auto incomplete_synchronizer = std::make_shared<TestSynchronizer>(/*size=*/1);
+  EXPECT_FALSE(transfer.load(distinct_groups, {incomplete_synchronizer}));
   EXPECT_TRUE(incomplete_synchronizer->aborted());
 
-  HostKVLoadHandle composite_handle = transfer.prepare_load(/*draft=*/true);
+  HostKVLoadHandle composite_handle{
+      std::make_shared<TestSynchronizer>(/*size=*/2)};
   EXPECT_TRUE(transfer.load(distinct_groups, composite_handle));
   EXPECT_TRUE(transfer.offload(distinct_groups));
   EXPECT_EQ(transfer.load_calls(), 1U);
@@ -202,13 +188,9 @@ TEST(HostKVTransferTest, RejectsInvalidLoadHandleAndAbortsIt) {
   EXPECT_FALSE(transfer.load(request, empty_handle));
 
   auto wrong_size = std::make_shared<TestSynchronizer>(/*size=*/2);
-  EXPECT_FALSE(transfer.load(request, {wrong_size, /*layers_per_event=*/1}));
+  EXPECT_FALSE(transfer.load(request, {wrong_size}));
   EXPECT_TRUE(wrong_size->aborted());
 
-  auto wrong_granularity = std::make_shared<TestSynchronizer>(/*size=*/1);
-  EXPECT_FALSE(
-      transfer.load(request, {wrong_granularity, /*layers_per_event=*/2}));
-  EXPECT_TRUE(wrong_granularity->aborted());
   EXPECT_EQ(transfer.load_calls(), 0U);
 }
 
@@ -217,8 +199,8 @@ TEST(HostKVTransferTest, AbortsHandleWhenStrategySubmissionFails) {
   transfer.fail_load();
   auto synchronizer = std::make_shared<TestSynchronizer>(/*size=*/1);
 
-  EXPECT_FALSE(transfer.load(HostKVRequest{{HostKVMapping{3, 0, 1}}},
-                             {synchronizer, /*layers_per_event=*/1}));
+  EXPECT_FALSE(
+      transfer.load(HostKVRequest{{HostKVMapping{3, 0, 1}}}, {synchronizer}));
   EXPECT_TRUE(synchronizer->aborted());
 }
 

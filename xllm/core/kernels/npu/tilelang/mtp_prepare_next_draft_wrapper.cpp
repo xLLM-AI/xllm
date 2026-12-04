@@ -66,8 +66,7 @@ bool is_supported_mtp_prepare_input(const torch::Tensor& accepted_tokens,
   const int64_t hidden_size = accepted_embeddings.size(-1);
   const torch::Device device = accepted_tokens.device();
   const torch::ScalarType embedding_type = accepted_embeddings.scalar_type();
-  return batch_size > 0 && speculative_width > 0 && hidden_size > 0 &&
-         batch_size <= kMaxOffset / 2 &&
+  return batch_size <= kMaxOffset / 2 &&
          speculative_width <= kMaxOffset / batch_size &&
          hidden_size <= kMaxOffset / (batch_size * 2) &&
          accepted_embeddings.numel() <= kMaxOffset &&
@@ -112,7 +111,6 @@ std::optional<MtpPrepareNextDraftOutput> try_mtp_prepare_next_draft(
     const torch::Tensor& base_kv_seq_lens,
     const torch::Tensor& block_tables,
     int64_t block_size,
-    MtpPrepareNextDraftWorkspace* reusable_workspace,
     const torch::Tensor& shared_block_tables) {
   if (!is_supported_mtp_prepare_input(accepted_tokens,
                                       accepted_embeddings,
@@ -132,7 +130,15 @@ std::optional<MtpPrepareNextDraftOutput> try_mtp_prepare_next_draft(
     return std::nullopt;
   }
 
+  const bool compact_embeddings = accepted_embeddings.dim() == 2;
+  const auto spec = tilelang::make_mtp_prepare_next_draft_specialization(
+      tilelang::MtpPrepareNextDraftPreparationMode{compact_embeddings ? 1 : 0});
+  const auto* entry = tilelang::find_mtp_prepare_next_draft_kernel_entry(spec);
+  CHECK(entry != nullptr)
+      << tilelang::available_mtp_prepare_next_draft_variant_keys();
+
   const int64_t batch_size = accepted_tokens.size(0);
+  const int64_t num_draft_tokens = batch_size * 2;
   const int64_t hidden_size = accepted_embeddings.size(-1);
   torch::Tensor position_rows = base_positions;
   if (position_rows.scalar_type() != torch::kInt) {
@@ -147,47 +153,24 @@ std::optional<MtpPrepareNextDraftOutput> try_mtp_prepare_next_draft(
     block_table_input = block_table_input.to(torch::kInt);
   }
 
-  MtpPrepareNextDraftOutput local_output;
-  MtpPrepareNextDraftOutput& output =
-      reusable_workspace == nullptr ? local_output : reusable_workspace->output;
-  auto ensure_tensor = [](torch::Tensor& tensor,
-                          const torch::IntArrayRef& sizes,
-                          const torch::TensorOptions& options) {
-    if (!tensor.defined() || tensor.sizes() != sizes ||
-        tensor.scalar_type() != options.dtype().toScalarType() ||
-        tensor.device() != options.device()) {
-      tensor = torch::empty(sizes, options);
-    }
-  };
-  ensure_tensor(output.token_ids,
-                {batch_size * 2},
-                accepted_tokens.options().dtype(torch::kInt));
-  ensure_tensor(output.embeddings,
-                {batch_size * 2, hidden_size},
-                accepted_embeddings.options());
   const torch::TensorOptions int_options =
       accepted_tokens.options().dtype(torch::kInt);
-  ensure_tensor(output.positions, {batch_size * 2}, int_options);
-  ensure_tensor(output.kv_seq_lens,
-                {accepted_embeddings.dim() == 2 ? batch_size * 2 : batch_size},
-                int_options);
-  ensure_tensor(output.cache_slots, {batch_size * 2}, int_options);
-  if (use_shared_table) {
-    ensure_tensor(output.shared_cache_slots, {batch_size * 2}, int_options);
-  } else {
-    output.shared_cache_slots = torch::Tensor();
-  }
+  MtpPrepareNextDraftOutput output{
+      .token_ids = torch::empty({num_draft_tokens}, int_options),
+      .embeddings = torch::empty({num_draft_tokens, hidden_size},
+                                 accepted_embeddings.options()),
+      .positions = torch::empty({num_draft_tokens}, int_options),
+      .kv_seq_lens = torch::empty(
+          {compact_embeddings ? num_draft_tokens : batch_size}, int_options),
+      .cache_slots = torch::empty({num_draft_tokens}, int_options),
+      .shared_cache_slots = use_shared_table
+                                ? torch::empty({num_draft_tokens}, int_options)
+                                : torch::Tensor()};
   const torch::Tensor& shared_table_input =
       use_shared_table ? shared_block_tables : block_table_input;
   const torch::Tensor& shared_slot_output =
       use_shared_table ? output.shared_cache_slots : output.cache_slots;
 
-  const auto spec = tilelang::make_mtp_prepare_next_draft_specialization(
-      tilelang::MtpPrepareNextDraftPreparationMode{
-          accepted_embeddings.dim() == 2 ? 1 : 0});
-  const auto* entry = tilelang::find_mtp_prepare_next_draft_kernel_entry(spec);
-  CHECK(entry != nullptr)
-      << tilelang::available_mtp_prepare_next_draft_variant_keys();
   aclrtStream stream =
       c10_npu::getCurrentNPUStream(accepted_tokens.device().index()).stream();
   entry->fn(static_cast<uint8_t*>(accepted_tokens.data_ptr()),
@@ -209,7 +192,7 @@ std::optional<MtpPrepareNextDraftOutput> try_mtp_prepare_next_draft(
             static_cast<int32_t>(hidden_size),
             static_cast<int32_t>(block_tables.size(1)),
             static_cast<int32_t>(block_size),
-            static_cast<int32_t>(std::min(batch_size * 2, int64_t{32})),
+            static_cast<int32_t>(std::min(num_draft_tokens, int64_t{32})),
             static_cast<int32_t>(use_shared_table),
             stream);
   return output;
