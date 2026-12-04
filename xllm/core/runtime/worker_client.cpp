@@ -129,11 +129,11 @@ void WorkerClient::prefetch_from_storage(
   NOT_IMPLEMENTED();
 }
 
-folly::SemiFuture<uint32_t> WorkerClient::transfer_kv_blocks(
+HostRestoreReceipt WorkerClient::transfer_kv_blocks(
     const uint64_t batch_id,
     const std::vector<BlockTransferInfo>& block_transfer_info) {
   NOT_IMPLEMENTED();
-  return folly::makeSemiFuture(uint32_t(0));
+  return {folly::makeSemiFuture(), folly::makeSemiFuture(uint32_t(0))};
 }
 
 folly::SemiFuture<bool> WorkerClient::sleep_async(MasterStatus master_status,

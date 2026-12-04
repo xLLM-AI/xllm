@@ -15,23 +15,114 @@ limitations under the License.
 
 #pragma once
 
+#include <folly/Expected.h>
+#include <folly/Function.h>
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
 #include <functional>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <utility>
+
+#include "core/common/types.h"
+#include "core/kv_cache/transfer/kv_transfer_completion.h"
 
 namespace xllm {
 
-class BatchGroup;
+class Sequence;
 
-// The scheduler submits forward dependencies with their batch. Completed KV
-// can be transferred and retired even on a tick with no forward.
 class KVConnector {
  public:
   using CompletionCallback = std::function<void()>;
   virtual ~KVConnector() = default;
-  virtual void submit_for_batch(BatchGroup& batches) = 0;
-  virtual void submit_pending() = 0;
-  virtual bool has_pending() const = 0;
-  virtual void set_completion_callback(CompletionCallback callback) = 0;
-  virtual void drain_completions() = 0;
+
+  class PrefixMatch final {
+   public:
+    PrefixMatch() = default;
+    PrefixMatch(size_t tokens, folly::Function<void(Sequence&)> mount)
+        : tokens_(tokens), mount_(std::move(mount)) {}
+    size_t tokens() const { return tokens_; }
+    void mount(Sequence& sequence) &&;
+
+   private:
+    size_t tokens_ = 0;
+    folly::Function<void(Sequence&)> mount_;
+  };
+  virtual PrefixMatch lookup_prefix(Sequence& sequence, size_t hbm_tokens);
+
+  class AllocationOption {
+   public:
+    virtual ~AllocationOption() = default;
+  };
+  enum class NoAllocation {
+    ALREADY_CACHED,
+    NO_WRITABLE_RANGE,
+    NO_CAPACITY,
+    UNSUPPORTED
+  };
+  class Reservation {
+   public:
+    virtual ~Reservation() = default;
+  };
+  using Allocation =
+      folly::Expected<std::unique_ptr<Reservation>, NoAllocation>;
+  virtual Allocation allocate_cache(AllocationOption& option);
+
+  class TransferOption {
+   public:
+    virtual ~TransferOption() = default;
+  };
+  enum class Outcome { SUCCEEDED, INCOMPLETE, CANCELLED };
+  struct Result {
+    Outcome outcome;
+    size_t completed_units;
+  };
+  using Done = std::function<void(Result)>;
+  using OnDone = folly::Function<void(const Result&)>;
+  class TransferPlan {
+   public:
+    virtual ~TransferPlan() = default;
+    const uint64_t transfer_id;
+    const uint32_t dp_rank;
+    const std::optional<uint64_t> batch_id;
+
+   protected:
+    TransferPlan(KVConnector& owner,
+                 uint32_t rank,
+                 std::optional<uint64_t> batch);
+
+   private:
+    friend class KVConnector;
+    virtual void dispatch(Done done) const = 0;
+    virtual void finish(const Result& result) const = 0;
+    KVConnector& owner_;
+    mutable std::atomic_flag submitted_ = ATOMIC_FLAG_INIT;
+  };
+  using Plan = std::shared_ptr<const TransferPlan>;
+  using BuildResult = folly::Expected<Plan, Status>;
+  virtual BuildResult build_transfer_plan(TransferOption&& option) = 0;
+  Status submit(Plan plan, OnDone on_done = {});
+  void set_completion_callback(CompletionCallback callback);
+  void drain_completions();
+  bool has_submitted_transfers() const;
+
+ protected:
+  void wait_for_transfers();
+
+ private:
+  struct Completed {
+    Plan plan;
+    OnDone deliver;
+    Result result;
+  };
+  mutable std::mutex mutex_;
+  CompletionCallback wake_;
+  std::deque<Completed> completed_;
+  KVTransferTracker transfers_;
 };
 
 }  // namespace xllm

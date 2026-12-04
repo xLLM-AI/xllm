@@ -284,15 +284,17 @@ TEST_F(RpcChannelTest, RestoreAcknowledgesRegistrationBeforeCopyCompletion) {
             std::future_status::timeout);
   EXPECT_FALSE(forward.isReady());
 
+  EXPECT_FALSE(restored.accepted.isReady());
   service_.allow_restore_registration();
+  std::move(restored.accepted).get(std::chrono::seconds(5));
   ASSERT_EQ(completion_requested.wait_for(std::chrono::seconds(5)),
             std::future_status::ready);
   const auto output = std::move(forward).get(std::chrono::seconds(5));
   ASSERT_TRUE(output.has_value());
-  EXPECT_FALSE(restored.isReady());
+  EXPECT_FALSE(restored.completed.isReady());
 
   service_.allow_restore_completion();
-  EXPECT_EQ(std::move(restored).get(std::chrono::seconds(5)), 1u);
+  EXPECT_EQ(std::move(restored.completed).get(std::chrono::seconds(5)), 1u);
 }
 
 TEST_F(RpcChannelTest, RejectsCompletionForAnUnregisteredRestore) {

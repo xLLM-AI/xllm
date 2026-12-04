@@ -738,13 +738,11 @@ void InitModelClosure::Run() {
 void TransferBlocksClosure::Run() {
   std::unique_ptr<TransferBlocksClosure> self_guard(this);
 
-  bool success = !cntl.Failed();
-  if (!success) {
-    promise.setValue(0);
+  if (cntl.Failed()) {
+    promise.setException(std::runtime_error(cntl.ErrorText()));
   } else {
     promise.setValue(response.success_cnt());
   }
-  return;
 }
 
 }  // namespace xllm

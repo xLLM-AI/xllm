@@ -21,6 +21,7 @@ limitations under the License.
 #include <map>
 #include <utility>
 
+#include "core/framework/batch/batch_group.h"
 #include "core/kv_cache/block/composite_block_manager.h"
 #include "core/kv_cache/connector/host_kv_connector.h"
 #include "core/kv_cache/connector/prefill_restore_batch.h"
@@ -171,6 +172,31 @@ KVConnector* BlockManagerPool::connector() const {
   return host_connector_.get();
 }
 
+void BlockManagerPool::transfer_blocks(BatchGroup& batches) {
+  if (host_connector_) {
+    for (size_t rank = 0; rank < batches.size(); ++rank) {
+      auto& batch = batches[rank];
+      host_connector_->prepare_prefill_writeback(rank, batch);
+      auto built = connector()->build_transfer_plan(
+          HostKVConnector::RestoreOption(rank, batch));
+      CHECK(built.hasValue());
+      if (*built) {
+        const auto status = connector()->submit(std::move(*built));
+        CHECK(status.ok()) << status.message();
+      }
+    }
+    host_connector_->submit_pending();
+  }
+}
+void BlockManagerPool::transfer_blocks() {
+  if (host_connector_) {
+    host_connector_->submit_pending();
+  }
+}
+bool BlockManagerPool::has_pending_async_block_release() const {
+  return host_connector_ && host_connector_->has_pending();
+}
+
 int32_t BlockManagerPool::select_dp_rank() const {
   return device_blocks_->select_rank();
 }
@@ -231,7 +257,7 @@ bool BlockManagerPool::allocate(Sequence* sequence, size_t num_tokens) {
     return allocate_device(sequence, num_tokens);
   }
   const int32_t dp_rank = device_blocks_->assign_rank(sequence);
-  host_connector_->match(sequence);
+  allocate_shared(sequence);
   const size_t restore_tokens = sequence->kv_cache_tokens_num();
   KVCacheState& device_state = sequence->kv_state();
   CHECK_LE(device_state.kv_cache_tokens_num(), restore_tokens);
@@ -657,8 +683,17 @@ void BlockManagerPool::bind_prefix_batch(BatchGroup& batches) {
 void BlockManagerPool::allocate_shared(Sequence* sequence) {
   if (host_connector_) {
     if (host_connector_->needs_match(sequence)) {
-      device_blocks_->assign_rank(sequence);
-      host_connector_->match(sequence);
+      auto& device = device_blocks_->at(device_blocks_->assign_rank(sequence));
+      const bool prefill = sequence->stage() != SequenceStage::DECODE;
+      if (!sequence->kv_state().prefix_cache_matched()) {
+        device.allocate_shared_for_sequence(sequence);
+      }
+      if (prefill) {
+        connector()
+            ->lookup_prefix(*sequence,
+                            sequence->kv_state().kv_cache_tokens_num())
+            .mount(*sequence);
+      }
     }
     return;
   }

@@ -36,7 +36,39 @@ struct ModelArgs;
 class SharedKVMappingTracker;
 constexpr uint64_t UNINITIALIZED_BATCH_ID = 0x0;
 
-// maintains scheduling invariants and forward resources across model domains.
+// The batch owns the binding. A plan can be built before the batch is
+// dispatched without keeping an abandoned forward alive.
+class BatchKVTransfers final {
+ public:
+  using Done = std::function<void(bool)>;
+  ~BatchKVTransfers() {
+    if (done_) {
+      CHECK(!submitted_) << "Forward retired with outstanding Host writes";
+      done_(false);
+    }
+  }
+  void bind_writeback(std::vector<HostWritebackBlock> blocks, Done done) {
+    CHECK(!done_);
+    blocks_ = std::move(blocks);
+    done_ = std::move(done);
+  }
+  std::vector<HostWritebackBlock> take_blocks() { return std::move(blocks_); }
+  void require_host_restore() { restore_ = true; }
+  bool take_host_restore() { return std::exchange(restore_, false); }
+  void submit() { submitted_ = true; }
+  void complete() {
+    if (auto done = std::exchange(done_, {})) {
+      done(true);
+    }
+  }
+
+ private:
+  std::vector<HostWritebackBlock> blocks_;
+  Done done_;
+  bool submitted_ = false;
+  bool restore_ = false;
+};
+
 class BatchState final {
  public:
   void reserve(size_t sequence_count, size_t input_embedding_count);
@@ -49,12 +81,12 @@ class BatchState final {
   }
   uint64_t batch_id() const { return batch_id_; }
 
-  void set_host_writeback(std::vector<HostWritebackBlock> blocks,
-                          std::function<void()> complete) {
-    host_writeback_ = std::move(blocks);
-    complete_writeback_ = std::move(complete);
+  std::weak_ptr<BatchKVTransfers> bind_kv_transfers() {
+    if (!kv_transfers_) {
+      kv_transfers_ = std::make_shared<BatchKVTransfers>();
+    }
+    return kv_transfers_;
   }
-  void require_host_restore() { requires_host_restore_ = true; }
   bool empty() const { return sequence_plan_.empty(); }
   const BatchSequencePlan& sequence_plan() const { return sequence_plan_; }
 
@@ -91,9 +123,7 @@ class BatchState final {
   std::shared_ptr<PrefixCacheProducer> prefix_producer_;
   BatchForwardType batch_forward_type_;
   uint64_t batch_id_ = UNINITIALIZED_BATCH_ID;
-  bool requires_host_restore_ = false;
-  std::vector<HostWritebackBlock> host_writeback_;
-  std::function<void()> complete_writeback_;
+  std::shared_ptr<BatchKVTransfers> kv_transfers_;
 };
 
 }  // namespace xllm

@@ -107,17 +107,8 @@ class KVCacheManager {
   virtual bool uses_virtual_memory() const { return false; }
   virtual const std::string& model_id() const = 0;
 
-  virtual void transfer_blocks(BatchGroup& batches) {
-    if (auto* transfers = connector()) {
-      transfers->submit_for_batch(batches);
-      transfers->submit_pending();
-    }
-  }
-  virtual void transfer_blocks() {
-    if (auto* transfers = connector()) {
-      transfers->submit_pending();
-    }
-  }
+  virtual void transfer_blocks(BatchGroup&) {}
+  virtual void transfer_blocks() {}
 
   // Managers without storage prefetch admit directly to the ready queue.
   virtual bool has_storage_prefetch() const { return false; }
@@ -166,7 +157,7 @@ class KVCacheManager {
   virtual bool supports_host_cache_restore() const { return false; }
   virtual bool has_pending_async_block_release() const {
     auto* transfers = connector();
-    return transfers && transfers->has_pending();
+    return transfers && transfers->has_submitted_transfers();
   }
   virtual HostCacheRestorePoint select_host_cache_restore(
       Sequence* sequence,

@@ -34,17 +34,6 @@ limitations under the License.
 namespace xllm {
 
 namespace {
-using ProbeResult = CompositeBlockManager::ProbeResult;
-
-ProbeResult* find_probe(std::vector<ProbeResult>& probes, BlockType type) {
-  for (ProbeResult& probe : probes) {
-    if (probe.type == type) {
-      return &probe;
-    }
-  }
-  return nullptr;
-}
-
 void trim_blocks_from_back(std::vector<Block>& blocks, size_t keep) {
   if (blocks.size() <= keep) {
     return;
@@ -56,108 +45,6 @@ void trim_blocks_from_back(std::vector<Block>& blocks, size_t keep) {
   }
   blocks.resize(keep);
   Block::release(std::move(dropped));
-}
-
-struct PrefixMatch {
-  size_t restore_tokens = 0;
-  size_t hbm_tokens = 0;
-  size_t host_tokens = 0;
-  size_t copy_units = 0;
-};
-
-size_t dense_probe_tokens(const ProbeResult& probe) {
-  return DenseCacheRestore(probe.leaf->block_size())
-      .contiguous_tokens(probe.blocks.size(), [&](size_t index) {
-        return probe.blocks[index].is_valid();
-      });
-}
-
-PrefixMatch trim_shared_probes(
-    CompositeBlockManager::LeafCombination combination,
-    std::vector<ProbeResult>& hbm_probes,
-    std::vector<ProbeResult>& host_probes,
-    size_t prompt_tokens,
-    size_t target_tokens) {
-  PrefixMatch match;
-  if (hbm_probes.empty() || host_probes.empty()) {
-    return match;
-  }
-
-  const size_t max_prefix_tokens =
-      DenseCacheRestore::prefix_limit(prompt_tokens);
-  const size_t restore_limit = std::min(target_tokens, max_prefix_tokens);
-
-  if (combination == CompositeBlockManager::LeafCombination::FLAT_KV) {
-    ProbeResult* hbm_kv = find_probe(hbm_probes, BlockType::KV);
-    ProbeResult* host_kv = find_probe(host_probes, BlockType::KV);
-    CHECK(hbm_kv != nullptr && host_kv != nullptr);
-    const size_t block_size = hbm_kv->leaf->block_size();
-    CHECK_EQ(block_size, host_kv->leaf->block_size());
-    const DenseCacheRestore history(block_size);
-    const size_t hbm_tokens = dense_probe_tokens(*hbm_kv);
-    const size_t host_tokens = dense_probe_tokens(*host_kv);
-    match.restore_tokens = history.bounded_tokens(
-        std::max(hbm_tokens, host_tokens), restore_limit);
-    const size_t restore_blocks = match.restore_tokens / block_size;
-    match.hbm_tokens = std::min(hbm_tokens, match.restore_tokens);
-    match.host_tokens = std::min(host_tokens, match.restore_tokens);
-    match.copy_units = (match.restore_tokens - match.hbm_tokens) / block_size;
-    trim_blocks_from_back(hbm_kv->blocks, restore_blocks);
-    return match;
-  }
-
-  CHECK(combination == CompositeBlockManager::LeafCombination::SWA_COMPRESSED);
-  ProbeResult* hbm_swa = find_probe(hbm_probes, BlockType::SWA);
-  ProbeResult* hbm_c4 = find_probe(hbm_probes, BlockType::C4);
-  ProbeResult* hbm_c128 = find_probe(hbm_probes, BlockType::C128);
-  ProbeResult* host_swa = find_probe(host_probes, BlockType::SWA);
-  ProbeResult* host_c4 = find_probe(host_probes, BlockType::C4);
-  ProbeResult* host_c128 = find_probe(host_probes, BlockType::C128);
-  CHECK(hbm_swa != nullptr && hbm_c4 != nullptr && hbm_c128 != nullptr);
-  CHECK(host_swa != nullptr && host_c4 != nullptr && host_c128 != nullptr);
-
-  const size_t swa_block_size = hbm_swa->leaf->block_size();
-  const size_t c128_block_size = hbm_c128->leaf->block_size();
-
-  const size_t blocks_per_window =
-      static_cast<size_t>(hbm_swa->leaf->options().swa_blocks_per_seq());
-
-  const GroupedCacheRestore restore(
-      c128_block_size, swa_block_size, blocks_per_window);
-  auto match_swa_window = [&](const ProbeResult& swa, size_t token_limit) {
-    return restore.select_tokens(
-        token_limit, swa.blocks.size(), [&](size_t index) {
-          return swa.blocks[index].is_valid();
-        });
-  };
-
-  match.hbm_tokens = match_swa_window(*hbm_swa,
-                                      std::min({dense_probe_tokens(*hbm_c4),
-                                                dense_probe_tokens(*hbm_c128),
-                                                restore_limit}));
-  const size_t host_physical_tokens =
-      match_swa_window(*host_swa,
-                       std::min({dense_probe_tokens(*host_c4),
-                                 dense_probe_tokens(*host_c128),
-                                 prompt_tokens}));
-  match.host_tokens = host_physical_tokens <= restore_limit
-                          ? host_physical_tokens
-                          : match_swa_window(*host_swa, restore_limit);
-  match.restore_tokens = std::max(match.hbm_tokens, match.host_tokens);
-  match.copy_units =
-      (match.restore_tokens - match.hbm_tokens) / c128_block_size;
-
-  trim_blocks_from_back(hbm_swa->blocks, match.hbm_tokens / swa_block_size);
-  trim_blocks_from_back(hbm_c4->blocks,
-                        match.hbm_tokens / hbm_c4->leaf->block_size());
-  trim_blocks_from_back(hbm_c128->blocks, match.hbm_tokens / c128_block_size);
-  trim_blocks_from_back(host_swa->blocks,
-                        host_physical_tokens / swa_block_size);
-  trim_blocks_from_back(host_c4->blocks,
-                        host_physical_tokens / host_c4->leaf->block_size());
-  trim_blocks_from_back(host_c128->blocks,
-                        host_physical_tokens / c128_block_size);
-  return match;
 }
 
 void finalize_host_blocks(bool publish,
@@ -192,7 +79,6 @@ HostKVConnector::HostKVConnector(
     std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator)
     : device_managers_(device_managers),
       transfer_coordinator_(std::move(transfer_coordinator)),
-      inflight_loads_(device_managers.size()),
       pending_writes_(device_managers.size()),
       layerwise_host_offload_(options.layerwise_host_offload()) {
   const size_t host_pool_count =
@@ -278,8 +164,7 @@ HostKVConnector::~HostKVConnector() {
   // The scheduler may already have released the requests. Retire late loads
   // without publishing through their borrowed Sequence pointers.
   loading_sequences_.clear();
-  transfers_.wait();
-  drain_completions();
+  wait_for_transfers();
   for (auto& queue : pending_writes_) {
     std::shared_ptr<HostPrefixWrite> pair;
     while (queue.try_dequeue(pair)) {
@@ -310,55 +195,15 @@ void HostKVConnector::prepare_transfers(
 }
 
 bool HostKVConnector::has_pending() const {
-  if (transfers_.has_pending() ||
+  if (has_submitted_transfers() ||
       std::any_of(host_restore_leases_.begin(),
                   host_restore_leases_.end(),
                   [](const auto& lease) { return !lease.expired(); })) {
     return true;
   }
-  {
-    std::lock_guard<std::mutex> lock(completion_mutex_);
-    if (!completed_loads_.empty() || !completed_writes_.empty()) {
-      return true;
-    }
-  }
   return std::any_of(pending_writes_.begin(),
                      pending_writes_.end(),
                      [](const auto& queue) { return queue.size_approx() > 0; });
-}
-
-void HostKVConnector::set_completion_callback(CompletionCallback callback) {
-  CompletionCallback notify;
-  {
-    std::lock_guard<std::mutex> lock(completion_mutex_);
-    completion_callback_ = std::move(callback);
-    if (!completed_loads_.empty() || !completed_writes_.empty()) {
-      notify = completion_callback_;
-    }
-  }
-  if (notify) {
-    notify();
-  }
-}
-
-void HostKVConnector::drain_completions() {
-  std::deque<LoadCompletion> loads;
-  std::deque<WriteCompletion> writes;
-  {
-    std::lock_guard<std::mutex> lock(completion_mutex_);
-    loads.swap(completed_loads_);
-    writes.swap(completed_writes_);
-  }
-  for (const LoadCompletion& completion : loads) {
-    complete_load(completion);
-  }
-  for (WriteCompletion& result : writes) {
-    finalize_host_blocks(result.success,
-                         std::move(result.host_blocks),
-                         result.block_types,
-                         *host_manager(result.dp_rank));
-    result.lease.reset();
-  }
 }
 
 void HostKVConnector::release_match(Sequence* sequence) {
@@ -518,109 +363,42 @@ void HostKVConnector::prepare_load(
   sequence->clear_host_cache_match();
 }
 
-void HostKVConnector::match(Sequence* sequence) {
-  CHECK(sequence != nullptr);
-  if (!needs_match(sequence)) {
-    return;
+KVConnector::PrefixMatch HostKVConnector::lookup_prefix(Sequence& sequence,
+                                                        size_t hbm_tokens) {
+  auto* host = host_manager(sequence.dp_rank());
+  auto& state = sequence.host_kv_state();
+  if (host && !state.prefix_cache_matched()) {
+    host->allocate_shared_for_sequence(&sequence);
   }
-
-  const int32_t dp_rank = sequence->dp_rank();
-  auto& composite = device_managers_.at(dp_rank);
-  if (sequence->stage() == SequenceStage::DECODE) {
-    composite.allocate_shared_for_sequence(sequence);
-    return;
-  }
-
-  KVCacheState& hbm_state = sequence->kv_state();
-  KVCacheState& host_state = sequence->host_kv_state();
-  auto* host = host_manager(dp_rank);
-  if (host == nullptr) {
-    if (!hbm_state.prefix_cache_matched()) {
-      composite.allocate_shared_for_sequence(sequence);
-    }
-    host_state.set_prefix_cache_matched();
-    sequence->clear_host_cache_match();
-    return;
-  }
-
-  if (composite.leaf_combination() ==
-      CompositeBlockManager::LeafCombination::FLAT_KV_LINEAR) {
-    if (!hbm_state.prefix_cache_matched()) {
-      composite.allocate_shared_for_sequence(sequence);
-    }
-    if (!host_state.prefix_cache_matched()) {
-      host->allocate_shared_for_sequence(sequence);
-    }
-    host_state.set_prefix_cache_matched();
-
-    const size_t hbm_tokens = hbm_state.kv_cache_tokens_num();
-    const size_t host_tokens = host_state.kv_cache_tokens_num();
-    sequence->clear_host_cache_match();
-    if (host_tokens > hbm_tokens) {
-      const size_t copy_unit_tokens =
-          composite.leaf_of(BlockType::KV)->block_size();
-      sequence->set_host_cache_match(
-          host_tokens, (host_tokens - hbm_tokens) / copy_unit_tokens);
-    }
-    return;
-  }
-
-  std::vector<ProbeResult> hbm_probes;
-  std::vector<ProbeResult> host_probes;
-
-  if (hbm_state.prefix_cache_matched()) {
-    for (const auto& [type, entry] : composite.leaf_entries()) {
-      if (!entry.supports_prefix_cache) {
-        continue;
-      }
-      hbm_probes.emplace_back(
-          ProbeResult{type, entry.leaf, hbm_state.take_blocks(type)});
-    }
-  } else {
-    hbm_probes = composite.probe_prefix_cache(*sequence);
-  }
-
-  if (host_state.prefix_cache_matched()) {
-    for (const auto& [type, entry] : host->leaf_entries()) {
-      if (!entry.supports_prefix_cache) {
-        continue;
-      }
-      host_probes.emplace_back(
-          ProbeResult{type, entry.leaf, host_state.take_blocks(type)});
-    }
-  } else {
-    host_probes = host->probe_prefix_cache(*sequence);
-  }
-
-  const PrefixMatch match = trim_shared_probes(composite.leaf_combination(),
-                                               hbm_probes,
-                                               host_probes,
-                                               sequence->tokens().size(),
-                                               sequence->num_tokens());
-  VLOG(1) << "[HostCache][PrefixMatch] sequence_id=" << sequence->seq_id()
-          << " hbm_tokens=" << match.hbm_tokens
-          << " host_tokens=" << match.host_tokens;
-
-  sequence->clear_host_cache_match();
-  for (ProbeResult& probe : host_probes) {
-    host_state.mount_composite_shared(probe.type, std::move(probe.blocks));
-  }
-  host_state.incr_kv_cache_tokens_num_up_to(match.host_tokens);
-
-  for (ProbeResult& probe : hbm_probes) {
-    hbm_state.mount_composite_shared(probe.type, std::move(probe.blocks));
-  }
-  CHECK_LE(hbm_state.kv_cache_tokens_num(), match.hbm_tokens);
-  CHECK_GE(hbm_state.current_max_tokens_capacity(), match.hbm_tokens);
-  hbm_state.set_kv_cache_tokens_num(match.hbm_tokens);
-  CompositeBlockManager::release_probes(hbm_probes);
-  CompositeBlockManager::release_probes(host_probes);
-  hbm_state.set_prefix_cache_matched();
-  host_state.set_prefix_cache_matched();
-
-  if (match.restore_tokens > match.hbm_tokens) {
-    sequence->set_host_cache_match(match.restore_tokens, match.copy_units);
-  }
+  state.set_prefix_cache_matched();
+  const size_t tokens = state.kv_cache_tokens_num();
+  const BlockType unit =
+      host && host->leaf_combination() ==
+                  CompositeBlockManager::LeafCombination::SWA_COMPRESSED
+          ? BlockType::C128
+          : BlockType::KV;
+  const size_t units =
+      tokens > hbm_tokens
+          ? (tokens - hbm_tokens) / host->leaf_of(unit)->block_size()
+          : 0;
+  // Dropping a lookup must release logical block references through the
+  // owning managers. Moving the state to the sequence accepts the lease.
+  class MatchLease final {
+   public:
+    explicit MatchLease(KVCacheState state) : state_(std::move(state)) {}
+    MatchLease(MatchLease&&) = default;
+    ~MatchLease() { state_.reset(); }
+    KVCacheState state_;
+  };
+  return {units ? tokens : 0,
+          [lease = MatchLease(std::exchange(state, {})), tokens, units](
+              Sequence& target) mutable {
+            target.host_kv_state() = std::move(lease.state_);
+            target.clear_host_cache_match();
+            if (units) {
+              target.set_host_cache_match(tokens, units);
+            }
+          }};
 }
 
 HostCacheRestorePoint HostKVConnector::select_load(
@@ -744,69 +522,259 @@ bool HostKVConnector::needs_match(Sequence* sequence) const {
   return !sequence->host_kv_state().prefix_cache_matched();
 }
 
-void HostKVConnector::complete_load(const LoadCompletion& completion) {
-  CHECK(completion.success)
-      << "Host KV restore failed: dp_rank=" << completion.dp_rank
-      << ", batch_id=" << completion.batch_id;
-  auto& per_dp = inflight_loads_[completion.dp_rank];
-  auto batch = per_dp.find(completion.batch_id);
-  CHECK(batch != per_dp.end());
-  std::vector<LoadingSequence> restored = std::move(batch->second);
-  per_dp.erase(batch);
-  auto& composite = device_managers_.at(completion.dp_rank);
-  for (const LoadingSequence& restore : restored) {
-    auto active = loading_sequences_.find(restore.sequence);
-    if (active == loading_sequences_.end() ||
-        active->second.lease.lock() != restore.lease) {
-      continue;
+class HostKVConnector::WriteRequest final : public AllocationOption {
+ public:
+  WriteRequest(const Block& source,
+               Block& slot,
+               BlockType type,
+               const uint8_t* hash)
+      : source(source), slot(slot), type(type), hash(hash) {}
+  const Block& source;
+  Block& slot;
+  const BlockType type;
+  const uint8_t* hash;
+};
+class HostKVConnector::SlotReservation final : public Reservation {
+ public:
+  explicit SlotReservation(HostPrefixWrite write) : write(std::move(write)) {}
+  ~SlotReservation() override {
+    std::vector<Block> blocks;
+    if (write.src.is_valid()) {
+      blocks.emplace_back(std::move(write.src));
     }
-    loading_sequences_.erase(active);
-    // Input construction can already have advanced the cursor for an
-    // unfinished forward while schedule overlap drains this completion.
-    composite.publish_prefix_up_to(restore.sequence, restore.restore_tokens);
+    if (write.dst.is_valid()) {
+      blocks.emplace_back(std::move(write.dst));
+    }
+    Block::release(std::move(blocks));
   }
+  HostPrefixWrite write;
+};
+KVConnector::Allocation HostKVConnector::allocate_cache(
+    AllocationOption& option) {
+  auto* write = dynamic_cast<WriteRequest*>(&option);
+  if (!write) {
+    return folly::makeUnexpected(NoAllocation::UNSUPPORTED);
+  }
+  if (!write->source.is_valid()) {
+    return folly::makeUnexpected(NoAllocation::NO_WRITABLE_RANGE);
+  }
+  if (!write->slot.is_valid()) {
+    return folly::makeUnexpected(NoAllocation::NO_CAPACITY);
+  }
+  if (write->slot.is_shared()) {
+    return folly::makeUnexpected(NoAllocation::ALREADY_CACHED);
+  }
+  write->slot.set_hash_value(write->hash);
+  return std::unique_ptr<Reservation>(std::make_unique<SlotReservation>(
+      HostPrefixWrite{write->source, std::move(write->slot), write->type}));
 }
 
-void HostKVConnector::submit_loads(
-    int32_t dp_rank,
-    uint64_t batch_id,
-    std::vector<BlockTransferInfo> transfer_infos,
-    std::vector<LoadingSequence> restoring) {
-  CHECK(transfer_coordinator_ != nullptr);
-  const bool inserted = inflight_loads_[dp_rank]
-                            .try_emplace(batch_id, std::move(restoring))
-                            .second;
-  CHECK(inserted) << "Duplicate Host restore batch id " << batch_id;
+std::unique_ptr<HostKVConnector::SlotReservation> HostKVConnector::reserve_slot(
+    const Block& source,
+    Block& slot,
+    BlockType type,
+    const uint8_t* hash) {
+  WriteRequest option(source, slot, type, hash);
+  auto allocated = allocate_cache(option);
+  if (!allocated.hasValue()) {
+    return nullptr;
+  }
+  return std::unique_ptr<SlotReservation>(
+      static_cast<SlotReservation*>(allocated->release()));
+}
 
-  std::shared_ptr<KVTransferTracker::Completion> tracked = transfers_.track();
-  const size_t expected_count = transfer_infos.size();
-  folly::collectAll(transfer_coordinator_->transfer_kv_blocks(
-                        dp_rank, batch_id, transfer_infos))
-      .via(&folly::InlineExecutor::instance())
-      .thenValue([this, dp_rank, batch_id, expected_count](
-                     std::vector<folly::Try<uint32_t>>&& results) {
-        const bool success =
-            !results.empty() &&
-            std::all_of(results.begin(),
-                        results.end(),
-                        [expected_count](const auto& result) {
-                          return result.hasValue() &&
-                                 result.value() == expected_count;
-                        });
-        CHECK(success) << "Host KV restore failed: dp_rank=" << dp_rank
-                       << ", batch_id=" << batch_id;
-        CompletionCallback notify;
-        {
-          std::lock_guard<std::mutex> lock(completion_mutex_);
-          completed_loads_.emplace_back(
-              LoadCompletion{dp_rank, batch_id, success});
-          notify = completion_callback_;
+class HostKVConnector::WriteReservation final {
+ public:
+  std::vector<Block> sources;
+  std::vector<Block> host_blocks;
+  std::vector<BlockType> block_types;
+  ~WriteReservation() {
+    Block::release(std::move(sources));
+    Block::release(std::move(host_blocks));
+  }
+  void append(HostPrefixWrite page) {
+    sources.emplace_back(std::move(page.src));
+    host_blocks.emplace_back(std::move(page.dst));
+    block_types.emplace_back(page.block_type);
+  }
+};
+
+class HostKVConnector::TransferRequest final : public TransferOption {
+ public:
+  explicit TransferRequest(uint32_t dp_rank) : dp_rank(dp_rank) {}
+  uint32_t dp_rank;
+  std::optional<uint64_t> batch_id;
+  std::vector<BlockTransferInfo> blocks;
+  std::vector<LoadingSequence> restoring;
+  std::shared_ptr<WriteReservation> write;
+  std::weak_ptr<BatchKVTransfers> binding;
+};
+
+class HostKVConnector::HostPlan final : public TransferPlan {
+ public:
+  HostPlan(HostKVConnector& owner, TransferRequest request)
+      : TransferPlan(owner, request.dp_rank, request.batch_id),
+        owner_(owner),
+        data(std::move(request)) {}
+  void dispatch(Done done) const override {
+    if (data.write && batch_id) {
+      auto binding = data.binding.lock();
+      if (!binding) {
+        done({Outcome::CANCELLED, 0});
+        return;
+      }
+      std::vector<HostWritebackBlock> blocks;
+      blocks.reserve(data.blocks.size());
+      for (const auto& page : data.blocks) {
+        blocks.emplace_back(HostWritebackBlock{
+            page.src_block_id, page.dst_block_id, page.block_type});
+      }
+      binding->bind_writeback(
+          std::move(blocks),
+          [done = std::move(done), count = data.blocks.size()](bool ran) {
+            done({ran ? Outcome::SUCCEEDED : Outcome::CANCELLED,
+                  ran ? count : 0});
+          });
+      return;
+    }
+    if (batch_id) {
+      auto binding = data.binding.lock();
+      if (!binding) {
+        done({Outcome::CANCELLED, 0});
+        return;
+      }
+      for (const auto& row : data.restoring) {
+        auto it = owner_.loading_sequences_.find(row.sequence);
+        if (it == owner_.loading_sequences_.end() ||
+            it->second.lease.lock() != row.lease ||
+            it->second.mappings.empty()) {
+          done({Outcome::CANCELLED, 0});
+          return;
         }
-        if (notify) {
-          notify();
-        }
-      })
-      .ensure([tracked = std::move(tracked)]() mutable { tracked.reset(); });
+      }
+      for (const auto& row : data.restoring) {
+        owner_.loading_sequences_.at(row.sequence).mappings.clear();
+        row.sequence->take_host_restore_blocks();
+      }
+      binding->require_host_restore();
+    }
+    auto& workers_ = owner_.transfer_coordinator_;
+    CHECK(workers_);
+    auto futures =
+        batch_id ? workers_->transfer_kv_blocks(dp_rank, *batch_id, data.blocks)
+                 : workers_->transfer_kv_blocks(dp_rank, data.blocks);
+    folly::collectAll(std::move(futures))
+        .via(&folly::InlineExecutor::instance())
+        .thenValue([done = std::move(done),
+                    restore = !data.write,
+                    count = data.blocks.size()](
+                       std::vector<folly::Try<uint32_t>>&& results) {
+          bool complete = !results.empty();
+          for (const auto& result : results) {
+            CHECK(result.hasValue()) << "Unconfirmed Host KV worker completion";
+            complete &= result.value() == count;
+          }
+          CHECK(!restore || complete) << "Host KV restore failed";
+          done({complete ? Outcome::SUCCEEDED : Outcome::INCOMPLETE,
+                complete ? count : 0});
+        });
+  }
+  void finish(const Result& result) const override {
+    if (data.write) {
+      owner_.complete_write(dp_rank, *data.write, result);
+      return;
+    }
+    auto& device = owner_.device_managers_.at(dp_rank);
+    for (const auto& row : data.restoring) {
+      auto active = owner_.loading_sequences_.find(row.sequence);
+      if (active == owner_.loading_sequences_.end() ||
+          active->second.lease.lock() != row.lease ||
+          result.outcome == Outcome::CANCELLED) {
+        continue;
+      }
+      owner_.loading_sequences_.erase(active);
+      device.publish_prefix_up_to(row.sequence, row.restore_tokens);
+    }
+  }
+  HostKVConnector& owner_;
+  const TransferRequest data;
+};
+
+KVConnector::BuildResult HostKVConnector::build_transfer_plan(
+    TransferOption&& option) {
+  if (auto* restore = dynamic_cast<RestoreOption*>(&option)) {
+    TransferRequest request(restore->dp_rank);
+    for (Sequence* sequence : restore->batch.sequence_plan().sequences()) {
+      const auto it = loading_sequences_.find(sequence);
+      if (it == loading_sequences_.end() || it->second.mappings.empty()) {
+        continue;
+      }
+      const auto& load = it->second;
+      auto lease = load.lease.lock();
+      CHECK(lease);
+      request.restoring.push_back(
+          {sequence, load.restore_tokens, std::move(lease)});
+      request.blocks.insert(
+          request.blocks.end(), load.mappings.begin(), load.mappings.end());
+    }
+    if (request.blocks.empty()) {
+      return Plan{};
+    }
+    if (request.restoring.size() > 1) {
+      std::unordered_map<BlockType, std::unordered_set<int32_t>> destinations;
+      std::erase_if(request.blocks, [&](const BlockTransferInfo& block) {
+        return !destinations[block.block_type]
+                    .insert(block.dst_block_id)
+                    .second;
+      });
+    }
+    request.batch_id = restore->batch.batch_id();
+    request.binding = restore->batch.bind_kv_transfers();
+    VLOG(1) << "[HostKV][BatchRestore] batch_id=" << *request.batch_id
+            << " dp_rank=" << request.dp_rank
+            << " sequences=" << request.restoring.size()
+            << " mappings=" << request.blocks.size();
+    return Plan(std::make_shared<HostPlan>(*this, std::move(request)));
+  }
+  auto* request = dynamic_cast<TransferRequest*>(&option);
+  if (!request || !request->write) {
+    return folly::makeUnexpected(
+        Status{StatusCode::INVALID_ARGUMENT,
+               "Expected a Host KV restore or write reservation"});
+  }
+  const auto& pages = *request->write;
+  request->blocks.reserve(pages.sources.size());
+  for (size_t i = 0; i < pages.sources.size(); ++i) {
+    request->blocks.emplace_back(
+        pages.sources[i].id(),
+        pages.host_blocks[i].id(),
+        pages.host_blocks[i].get_immutable_hash_value(),
+        TransferType::D2H2G,
+        pages.block_types[i]);
+  }
+  return Plan(std::make_shared<HostPlan>(*this, std::move(*request)));
+}
+
+void HostKVConnector::complete_write(int32_t dp_rank,
+                                     WriteReservation& write,
+                                     const Result& result) {
+  finalize_host_blocks(result.outcome == Outcome::SUCCEEDED,
+                       std::move(write.host_blocks),
+                       write.block_types,
+                       *host_manager(dp_rank));
+}
+
+void HostKVConnector::start_plan(TransferRequest request) {
+  auto built = build_transfer_plan(std::move(request));
+  CHECK(built.hasValue());
+  auto plan = std::static_pointer_cast<const HostPlan>(*built);
+  if (plan->batch_id) {
+    VLOG(1) << "[HostKV][PrefillWriteback] batch_id=" << *plan->batch_id
+            << " dp_rank=" << plan->dp_rank
+            << " mappings=" << plan->data.blocks.size();
+  }
+  const Status status = submit(plan);
+  CHECK(status.ok()) << status.message();
 }
 
 bool HostKVConnector::is_loading(Sequence* sequence) const {
@@ -817,67 +785,13 @@ bool HostKVConnector::cancel_load(Sequence* sequence) {
   return loading_sequences_.erase(sequence) != 0;
 }
 
-void HostKVConnector::submit_for_batch(BatchGroup& batches) {
-  if (loading_sequences_.empty() && !layerwise_host_offload_) {
-    return;
-  }
-  for (size_t rank = 0; rank < batches.size(); ++rank) {
-    Batch& batch = batches[rank];
-    if (layerwise_host_offload_) {
-      prepare_prefill_writeback(static_cast<int32_t>(rank), batch);
-    }
-    std::vector<BlockTransferInfo> mappings;
-    std::vector<LoadingSequence> restoring;
-    for (Sequence* sequence : batch.sequence_plan().sequences()) {
-      auto it = loading_sequences_.find(sequence);
-      if (it == loading_sequences_.end() || it->second.mappings.empty()) {
-        continue;
-      }
-      SequenceLoad& load = it->second;
-      auto lease = load.lease.lock();
-      CHECK(lease != nullptr);
-      restoring.emplace_back(
-          LoadingSequence{sequence, load.restore_tokens, std::move(lease)});
-      if (mappings.empty()) {
-        mappings.swap(load.mappings);
-      } else {
-        mappings.insert(mappings.end(),
-                        std::make_move_iterator(load.mappings.begin()),
-                        std::make_move_iterator(load.mappings.end()));
-        load.mappings.clear();
-      }
-    }
-    if (!mappings.empty()) {
-      if (restoring.size() > 1) {
-        // Each sequence carries a complete mapping until the batch is final:
-        // the original donor may be cancelled or omitted before submission.
-        std::unordered_map<BlockType, std::unordered_set<int32_t>> destinations;
-        std::erase_if(mappings, [&](const BlockTransferInfo& mapping) {
-          return !destinations[mapping.block_type]
-                      .insert(mapping.dst_block_id)
-                      .second;
-        });
-      }
-      VLOG(1) << "[HostKV][BatchRestore] batch_id=" << batch.batch_id()
-              << " dp_rank=" << rank << " sequences=" << restoring.size()
-              << " mappings=" << mappings.size();
-      batch.require_host_restore();
-      submit_loads(static_cast<int32_t>(rank),
-                   batch.batch_id(),
-                   std::move(mappings),
-                   std::move(restoring));
-    }
-  }
-}
-
 void HostKVConnector::prepare_prefill_writeback(int32_t dp_rank, Batch& batch) {
   const auto* host = host_manager(dp_rank);
-  if (!host || !host->options().enable_prefix_cache()) {
+  if (!layerwise_host_offload_ || !host ||
+      !host->options().enable_prefix_cache()) {
     return;
   }
-  std::vector<HostWritebackBlock> mappings;
-  std::vector<Block> sources;
-  WriteCompletion write{dp_rank, /*success=*/true, {}, {}, nullptr};
+  auto write = std::make_shared<WriteReservation>();
   for (size_t row = 0; row < batch.sequence_plan().size(); ++row) {
     const auto [seq, budget] = batch.sequence_plan()[row];
     if (!seq->is_prefill_stage() || seq->is_graph_warmup()) {
@@ -895,19 +809,13 @@ void HostKVConnector::prepare_prefill_writeback(int32_t dp_rank, Batch& batch) {
         continue;
       }
       const size_t width = entry.leaf->block_size();
-      const auto claim = [&](size_t index,
-                             const Block& source,
-                             const uint8_t* hash) {
-        Block& slot = slots[index];
-        if (!source.is_valid() || slot.ref_count() != 1) {
-          return;
-        }
-        slot.set_hash_value(hash);
-        mappings.emplace_back(HostWritebackBlock{source.id(), slot.id(), type});
-        sources.emplace_back(source);
-        write.host_blocks.emplace_back(std::move(slot));
-        write.block_types.emplace_back(type);
-      };
+      const auto claim =
+          [&](size_t index, const Block& source, const uint8_t* hash) {
+            Block& slot = slots[index];
+            if (auto reservation = reserve_slot(source, slot, type, hash)) {
+              write->append(std::move(reservation->write));
+            }
+          };
       if (type == BlockType::LINEAR) {
         // This checkpoint belongs to the previous chunk. With no spare device
         // slot the current forward overwrites its only live copy.
@@ -934,20 +842,14 @@ void HostKVConnector::prepare_prefill_writeback(int32_t dp_rank, Batch& batch) {
       }
     }
   }
-  if (mappings.empty()) {
+  if (write->sources.empty()) {
     return;
   }
-  // Keep both endpoints until a real forward result has been collected. A
-  // discarded, unexecuted batch only releases its reservation.
-  write.lease = std::make_shared<KVCacheBlockLease>(std::move(sources));
-  VLOG(1) << "[HostKV][PrefillWriteback] batch_id=" << batch.batch_id()
-          << " dp_rank=" << dp_rank << " mappings=" << mappings.size();
-  batch.set_host_writeback(
-      std::move(mappings),
-      [this, write = std::move(write), tracked = transfers_.track()]() mutable {
-        std::lock_guard lock(completion_mutex_);
-        completed_writes_.emplace_back(std::move(write));
-      });
+  TransferRequest request(dp_rank);
+  request.batch_id = batch.batch_id();
+  request.binding = batch.bind_kv_transfers();
+  request.write = std::move(write);
+  start_plan(std::move(request));
 }
 
 void HostKVConnector::save(Sequence* sequence, bool defer_checkpoint) {
@@ -983,12 +885,13 @@ void HostKVConnector::save(Sequence* sequence, bool defer_checkpoint) {
           host_destination.is_shared()) {
         continue;
       }
-      host_destination.set_hash_value(hbm_block.get_immutable_hash_value());
-      auto pair = std::make_shared<HostPrefixWrite>(
-          HostPrefixWrite{/*src=*/hbm_block,
-                          /*dst=*/std::move(host_destination),
-                          /*block_type=*/BlockType::LINEAR});
-      pending_writes_[dp_rank].enqueue(std::move(pair));
+      if (auto reserved = reserve_slot(hbm_block,
+                                       host_destination,
+                                       type,
+                                       hbm_block.get_immutable_hash_value())) {
+        pending_writes_[dp_rank].enqueue(
+            std::make_shared<HostPrefixWrite>(std::move(reserved->write)));
+      }
       continue;
     }
 
@@ -1022,14 +925,13 @@ void HostKVConnector::save(Sequence* sequence, bool defer_checkpoint) {
       // Prefix-capable leaves already carry the hasher's identity stamp.
       // Decode SWA has no device stamp, so derive its Host/Store key from
       // the sequence for both ordinary and MTP hashers.
-      host_block.set_hash_value(needs_sequence_hash
-                                    ? hashes[i].data
-                                    : hbm_block.get_immutable_hash_value());
-      auto pair = std::make_shared<HostPrefixWrite>(
-          HostPrefixWrite{/*src=*/hbm_block,
-                          /*dst=*/std::move(host_block),
-                          /*block_type=*/type});
-      pending_writes_[dp_rank].enqueue(std::move(pair));
+      const auto* hash = needs_sequence_hash
+                             ? hashes[i].data
+                             : hbm_block.get_immutable_hash_value();
+      if (auto reserved = reserve_slot(hbm_block, host_block, type, hash)) {
+        pending_writes_[dp_rank].enqueue(
+            std::make_shared<HostPrefixWrite>(std::move(reserved->write)));
+      }
     }
   }
 }
@@ -1037,78 +939,22 @@ void HostKVConnector::save(Sequence* sequence, bool defer_checkpoint) {
 void HostKVConnector::submit_pending() {
   for (size_t rank = 0; rank < pending_writes_.size(); ++rank) {
     const size_t queued = pending_writes_[rank].size_approx();
-    std::vector<BlockTransferInfo> transfer_infos;
-    std::vector<Block> retained_blocks;
-    std::vector<Block> host_blocks;
-    std::vector<BlockType> block_types;
-    transfer_infos.reserve(queued);
-    retained_blocks.reserve(queued * 2);
-    host_blocks.reserve(queued);
-    block_types.reserve(queued);
-    std::shared_ptr<HostPrefixWrite> pair;
-    while (pending_writes_[rank].try_dequeue(pair)) {
-      transfer_infos.emplace_back(pair->src.id(),
-                                  pair->dst.id(),
-                                  pair->dst.get_immutable_hash_value(),
-                                  TransferType::D2H2G,
-                                  pair->block_type);
-      block_types.emplace_back(pair->block_type);
-      retained_blocks.emplace_back(std::move(pair->src));
-      retained_blocks.emplace_back(pair->dst);
-      host_blocks.emplace_back(std::move(pair->dst));
-      pair.reset();
-    }
-    if (transfer_infos.empty()) {
+    if (!queued) {
       continue;
     }
-
-    auto lease =
-        std::make_shared<KVCacheBlockLease>(std::move(retained_blocks));
-    auto tracked = transfers_.track();
-    const size_t expected_count = transfer_infos.size();
-    CHECK(transfer_coordinator_ != nullptr);
-    folly::collectAll(transfer_coordinator_->transfer_kv_blocks(
-                          static_cast<uint32_t>(rank), transfer_infos))
-        .via(&folly::InlineExecutor::instance())
-        .thenValue([this,
-                    rank,
-                    expected_count,
-                    host_blocks = std::move(host_blocks),
-                    block_types = std::move(block_types),
-                    lease = std::move(lease)](
-                       std::vector<folly::Try<uint32_t>>&& results) mutable {
-          bool success = !results.empty();
-          if (results.empty()) {
-            LOG(ERROR) << "Offload copy returned no worker acknowledgements";
-          }
-          for (const auto& result : results) {
-            if (result.hasException()) {
-              LOG(ERROR) << "Offload RPC failed: " << result.exception().what();
-              success = false;
-              continue;
-            }
-            if (result.value() != expected_count) {
-              LOG(ERROR) << "Offload copy fail, expected " << expected_count
-                         << ", got " << result.value();
-              success = false;
-            }
-          }
-          CompletionCallback notify;
-          {
-            std::lock_guard<std::mutex> lock(completion_mutex_);
-            completed_writes_.emplace_back(
-                WriteCompletion{static_cast<int32_t>(rank),
-                                success,
-                                std::move(host_blocks),
-                                std::move(block_types),
-                                std::move(lease)});
-            notify = completion_callback_;
-          }
-          if (notify) {
-            notify();
-          }
-        })
-        .ensure([tracked = std::move(tracked)]() mutable { tracked.reset(); });
+    auto write = std::make_shared<WriteReservation>();
+    write->sources.reserve(queued);
+    write->host_blocks.reserve(queued);
+    write->block_types.reserve(queued);
+    std::shared_ptr<HostPrefixWrite> page;
+    while (pending_writes_[rank].try_dequeue(page)) {
+      write->append(std::move(*page));
+    }
+    if (!write->sources.empty()) {
+      TransferRequest request(static_cast<uint32_t>(rank));
+      request.write = std::move(write);
+      start_plan(std::move(request));
+    }
   }
 }
 

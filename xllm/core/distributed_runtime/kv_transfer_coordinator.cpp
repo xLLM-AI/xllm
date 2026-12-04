@@ -101,12 +101,21 @@ KVTransferCoordinator::transfer_kv_blocks(
   const auto workers = KVTransferTopology::get_dp_worker_range(
       worker_clients.size(), options_.dp_size, static_cast<int32_t>(dp_rank));
   CHECK(workers.has_value()) << "Invalid DP topology for KV cache transfer.";
+  std::vector<folly::SemiFuture<folly::Unit>> registrations;
   std::vector<folly::SemiFuture<uint32_t>> futures;
+  registrations.reserve(workers->count);
   futures.reserve(workers->count);
   for (size_t local_rank = 0; local_rank < workers->count; ++local_rank) {
-    futures.emplace_back(
+    auto receipt =
         worker_clients[workers->begin + local_rank]->transfer_kv_blocks(
-            batch_id, block_transfer_info));
+            batch_id, block_transfer_info);
+    registrations.emplace_back(std::move(receipt.accepted));
+    futures.emplace_back(std::move(receipt.completed));
+  }
+  // The batch may start after the last rank accepts it. Layer ordering and
+  // final publication use separate device completion signals.
+  for (auto& registration : registrations) {
+    std::move(registration).get();
   }
   return futures;
 }

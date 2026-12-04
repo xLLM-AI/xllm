@@ -378,6 +378,9 @@ class Sequence final {
   // Scheduler-owned H2D aliases move to the batch before transfer submission.
   std::shared_ptr<KVCacheBlockLease> retain_host_restore_blocks(
       std::vector<Block> blocks);
+  const std::shared_ptr<KVCacheBlockLease>& host_restore_blocks() const {
+    return pending_host_restore_;
+  }
   std::shared_ptr<KVCacheBlockLease> take_host_restore_blocks();
 
   // for generated tokens
