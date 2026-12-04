@@ -244,7 +244,7 @@ class MiniMaxH3Pipeline:
         self._rainfusion_enabled = rainfusion_enabled
         self._tp = TensorParallel(tp_rank, tp_size, tp_reduce, tp_gather, tp_broadcast)
         self._sp = MiniMaxH3SequenceParallel(sp_rank, sp_size, sp_gather, sp_exchange, sp_exchange_async)
-        self._tiles = TileParallel(vae_rank, vae_size, vae_gather, vae_barrier)
+        self._tiles = TileParallel(vae_rank, vae_size, vae_gather, vae_barrier, is_driver=is_driver)
         self._vae_decoder_partition = vae_decoder_partition
         self._scheduler_shifts = {"scheduler": 12.0, "audio_scheduler": 3.0}
         self._packed_layout = lru_cache(maxsize=1)(_build_layout)
@@ -402,6 +402,7 @@ class MiniMaxH3Pipeline:
         del video_latents
         if audio_stream is None:
             return None
+        assert frames_out is not None
         # The VAE clamps pixels to [0, 1]. Match the MP4 encoder's RGB8 truncation.
         video_bytes = frames_out.mul_(255.0).to(torch.uint8)
         audio_stream.join()
