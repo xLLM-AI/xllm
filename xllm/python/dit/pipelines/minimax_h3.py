@@ -233,6 +233,7 @@ class MiniMaxH3Pipeline:
         self._cache_runtime = None
         self._cache_stack = None
         self._cache_reduce_mean = None
+        self._tp_collectives: tuple[Callable[[], str], Callable[[torch.Tensor], torch.Tensor]] | None = None
         self._device = torch.device(device)
         self._laser_attention_enabled = laser_attention_enabled
         self._video_vae_fp16 = video_vae_fp16
@@ -252,6 +253,25 @@ class MiniMaxH3Pipeline:
 
     def set_cache_reduce_mean(self, callback: Callable[[torch.Tensor], torch.Tensor]) -> None:
         self._cache_reduce_mean = callback
+
+    def set_tp_collectives(
+        self,
+        comm_name: Callable[[], str],
+        gather_tokens: Callable[[torch.Tensor], torch.Tensor],
+    ) -> None:
+        if (
+            self._tp.size != 2
+            or self._device.type != "npu"
+            or not torch.npu.get_device_name(self._device).startswith("Ascend910B")
+        ):
+            return
+        from xllm.python import _load_kernel_package
+
+        _load_kernel_package()
+        from xllm_kernel.ops.collectives import has_matmul_all_reduce, has_matmul_reduce_scatter
+
+        if has_matmul_all_reduce() and has_matmul_reduce_scatter():
+            self._tp_collectives = comm_name, gather_tokens
 
     def checkpoint_components(self) -> tuple[ComponentLoad, ...]:
         transformer = "transformer_ref" if self._task_type == "ref2va" else "transformer"
@@ -273,6 +293,7 @@ class MiniMaxH3Pipeline:
                 self._tp,
                 self._sp,
                 laser_attention_enabled=self._laser_attention_enabled,
+                tp_collectives=self._tp_collectives,
                 rainfusion_enabled=self._rainfusion_enabled,
             )
         elif name == "vae":

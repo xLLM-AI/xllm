@@ -243,6 +243,20 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
         return vae->allgather_base_sync(input);
       }),
       **pipeline_args);
+#if defined(USE_NPU)
+  if (minimax_h3 && group_size(tp) == 2 &&
+      py::hasattr(pipeline_, "set_tp_collectives")) {
+    pipeline_.attr("set_tp_collectives")(
+        py::cpp_function([tp]() {
+          py::gil_scoped_release release;
+          return tp->hccl_comm_name(/*init_comm=*/true);
+        }),
+        py::cpp_function([tp](const torch::Tensor& input) {
+          py::gil_scoped_release release;
+          return tp->allgather_base_sync(input).flatten(0, 1);
+        }));
+  }
+#endif
   if (minimax_h3 || context.model_type() == "WanImageToVideoPipeline") {
     CHECK_EQ(parallel.cfg_size(), 1);
     CHECK_EQ(parallel.dp_size(), 1);
