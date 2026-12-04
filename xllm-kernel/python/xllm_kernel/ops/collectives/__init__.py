@@ -23,6 +23,7 @@ OPERATIONS = tuple(
                 implementations=(f"npu.{provider}.{name}",),
             ),
         ),
+        include_by_default=name != "matmul_all_reduce",
     )
     for name, mutates, provider in (
         ("all_reduce", ("x",), "hccl"),
