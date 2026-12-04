@@ -103,7 +103,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> npu_mega_gdn_prefill(
 
   const int64_t ffts_addr = get_ffts_addr(mixed_qkv.device());
 
-  EXEC_NPU_CMD(aclnnMegaGdnPrefillOp,
+  EXEC_NPU_CMD(aclnnXllmKernelMegaGdnPrefillOp,
                mixed_qkv,
                b,
                a,

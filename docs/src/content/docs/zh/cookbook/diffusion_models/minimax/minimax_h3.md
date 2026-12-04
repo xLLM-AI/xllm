@@ -113,8 +113,8 @@ Python 路径使用四卡 TP2/SP2/VAE4 配置，并设置
 `--model_impl=python --dit_laser_attention_enabled=true`。
 Worker 从同一版本的 xllm-kernel 加载 Laser Attention。
 
-需要一起构建 xLLM 和匹配的 `xllm_ops` 子模块。更新原生算子时使用新的
-构建目录，避免复用旧的内核生成缓存。运行环境沿用上述 Ascend 环境。
+需要一起构建 xLLM 和匹配的 xllm-kernel 包，运行环境沿用上述 CANN 9.3
+Ascend 环境。
 
 H3 对有效长度至少为 2,048、head dimension 不超过 128 的 self-attention
 选择 Laser，短序列使用现有 dense attention 算子。H3 会排除 SP padding，

@@ -156,7 +156,7 @@ void run_sparse_flash_attention_lse(
     const torch::Tensor& softmax_sum) {
   char* query_layout_ptr = const_cast<char*>(layout_query.c_str());
   char* kv_layout_ptr = const_cast<char*>(layout_kv.c_str());
-  EXEC_NPU_CMD(aclnnSparseFlashAttentionLse,
+  EXEC_NPU_CMD(aclnnXllmKernelSparseFlashAttentionLse,
                query,
                key,
                value,

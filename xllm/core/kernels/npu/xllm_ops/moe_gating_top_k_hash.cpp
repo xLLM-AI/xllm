@@ -103,7 +103,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> moe_gating_top_k_hash(
   at::Tensor expert_idx = construct_moe_gating_top_k_hash_expert_idx_tensor(y);
   at::Tensor out = construct_moe_gating_top_k_hash_out_tensor(x);
 
-  EXEC_NPU_CMD(aclnnMoeGatingTopKHash,
+  EXEC_NPU_CMD(aclnnXllmKernelMoeGatingTopKHash,
                x,
                bias,
                input_ids,

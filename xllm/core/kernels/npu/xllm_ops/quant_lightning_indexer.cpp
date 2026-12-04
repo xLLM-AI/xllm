@@ -117,7 +117,7 @@ std::tuple<at::Tensor, at::Tensor> quant_lightning_indexer(
   const int64_t state_cache_stride_dim0 = key.stride(0);
   const int64_t scale_stride_dim0 = key_dequant_scale.stride(0);
 
-  EXEC_NPU_CMD(aclnnQuantLightningIndexer,
+  EXEC_NPU_CMD(aclnnXllmKernelQuantLightningIndexer,
                query,
                key,
                weights,

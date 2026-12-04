@@ -51,8 +51,9 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> hc_pre(
       return soc_name != nullptr &&
              std::string_view(soc_name).starts_with("Ascend910_93") &&
              aclnn::detail::get_op_api_func_addr(
-                 "aclnnHcPreVaGetWorkspaceSize") != nullptr &&
-             aclnn::detail::get_op_api_func_addr("aclnnHcPreVa") != nullptr;
+                 "aclnnXllmKernelHcPreVaGetWorkspaceSize") != nullptr &&
+             aclnn::detail::get_op_api_func_addr("aclnnXllmKernelHcPreVa") !=
+                 nullptr;
     }();
     if (has_fused_hc_pre && hc_mult == 4 && x_bf16.size(-2) == hc_mult &&
         x_bf16.numel() > 0 && hc_fn.dim() == 2 && hc_fn.size(0) == 24 &&
@@ -81,7 +82,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> hc_pre(
                                       x_bf16.options().dtype(torch::kFloat32));
       std::optional<torch::Tensor> pre_mix;
       std::optional<torch::Tensor> pre;
-      EXEC_NPU_CMD(aclnnHcPreVa,
+      EXEC_NPU_CMD(aclnnXllmKernelHcPreVa,
                    x_bf16,
                    hc_fn,
                    hc_scale,

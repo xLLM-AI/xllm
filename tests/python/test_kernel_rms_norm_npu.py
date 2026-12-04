@@ -77,6 +77,21 @@ def test_strided_glm_projection_view() -> None:
     _check_reference(output, value, weight)
 
 
+def test_dynamic_quant_uses_packaged_operator_abi() -> None:
+    value = torch.ones(2, 128, dtype=torch.bfloat16, device="npu")
+    value[1].neg_()
+    weight = torch.ones(128, dtype=value.dtype, device=value.device)
+
+    quantized, scale = torch.ops.xllm_ops.rms_norm_dynamic_quant(value, weight, 1e-5)
+
+    normalized = _reference(value, weight)
+    expected_scale = normalized.abs().amax(dim=-1) / 127
+    expected_codes = (normalized / expected_scale[:, None]).round().to(torch.int8)
+    assert quantized.dtype == torch.int8
+    torch.testing.assert_close(quantized.cpu(), expected_codes, rtol=0, atol=0)
+    torch.testing.assert_close(scale.cpu(), expected_scale, rtol=1e-3, atol=1e-6)
+
+
 def test_legacy_shim_and_glm_shared_layer_use_same_binding() -> None:
     from xllm.python.kernels_npu import mla, normalization
 

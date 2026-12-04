@@ -45,73 +45,6 @@ if(USE_NPU)
   # Override Mooncake option for mooncake transfer engine
   # CANN 8.5+ migration: ascend_direct_transport replaces ascend_transport
   set(USE_ASCEND_DIRECT ON CACHE BOOL "Enable ADXL engine for Ascend NPU" FORCE)
-
-  execute_process(
-    COMMAND git -c "safe.directory=${CMAKE_SOURCE_DIR}/third_party/xllm_ops" -C "${CMAKE_SOURCE_DIR}/third_party/xllm_ops" rev-parse HEAD
-    OUTPUT_VARIABLE XLLM_OPS_GIT_HEAD
-    OUTPUT_STRIP_TRAILING_WHITESPACE
-    RESULT_VARIABLE XLLM_OPS_GIT_HEAD_RESULT
-    ERROR_VARIABLE XLLM_OPS_GIT_HEAD_ERROR
-  )
-  if(NOT XLLM_OPS_GIT_HEAD_RESULT EQUAL 0)
-    message(FATAL_ERROR "Cannot determine xllm_ops git HEAD: ${XLLM_OPS_GIT_HEAD_ERROR}")
-  endif()
-
-  if(DEFINED ENV{ASCEND_OPP_PATH} AND NOT "$ENV{ASCEND_OPP_PATH}" STREQUAL "")
-    set(XLLM_OPS_MARKER_PATH "$ENV{ASCEND_OPP_PATH}/vendors/xllm/.xllm_ops_git_head")
-  else()
-    message(FATAL_ERROR "ASCEND_OPP_PATH is not initialized for NPU build.")
-  endif()
-
-  if(DEFINED ENV{XLLM_OPS_GIT_HEAD_CACHED})
-    set(XLLM_OPS_GIT_HEAD_CACHED "$ENV{XLLM_OPS_GIT_HEAD_CACHED}")
-  endif()
-
-  if(DEFINED ENV{XLLM_OPS_BUILD_DIR})
-    get_filename_component(XLLM_OPS_BUILD_DIR "$ENV{XLLM_OPS_BUILD_DIR}" ABSOLUTE)
-  else()
-    set(XLLM_OPS_BUILD_DIR "${CMAKE_SOURCE_DIR}/third_party/xllm_ops/build")
-  endif()
-
-  if(NOT DEFINED XLLM_OPS_GIT_HEAD_CACHED OR NOT XLLM_OPS_GIT_HEAD STREQUAL XLLM_OPS_GIT_HEAD_CACHED)
-    message(STATUS "xllm_ops git HEAD changed; running precompile via execute_process")
-    execute_process(
-      COMMAND ${CMAKE_COMMAND} -E env "XLLM_OPS_BUILD_DIR=${XLLM_OPS_BUILD_DIR}"
-              bash "${CMAKE_SOURCE_DIR}/third_party/xllm_ops/build.sh"
-      WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/third_party/xllm_ops"
-      RESULT_VARIABLE XLLM_OPS_RESULT
-    )
-    if(NOT XLLM_OPS_RESULT EQUAL 0)
-      message(FATAL_ERROR
-        "Failed to precompile xllm ops, error code: ${XLLM_OPS_RESULT}.\n"
-        "This precompile ran because the xllm_ops git HEAD changed "
-        "(e.g. after switching commits/branches or updating the submodule).\n"
-        "A common cause of failure here is a stale incremental build cache: "
-        "removed or renamed operators leave dangling CMake targets and opc "
-        "reports 'xxx.json not generated'.\n"
-        "Fix by removing the stale xllm_ops build directory and re-running the "
-        "build. CMake re-triggers the xllm_ops precompile automatically (the "
-        "HEAD cache is only updated after a successful precompile), and the "
-        "main C++ incremental build is unaffected:\n"
-        "  rm -rf ${XLLM_OPS_BUILD_DIR}")
-    endif()
-
-    ## Adapt to the modification in DeekSeekV4 where the installation path of xllm_ops has been changed to custom_xllm_math
-    ## Probe under ASCEND_OPP_PATH (the same root the marker is written to, and the
-    ## one scripts/build_support/utils.py reads) so the read and write paths cannot diverge.
-    if(EXISTS "$ENV{ASCEND_OPP_PATH}/vendors/custom_xllm_math/op_api/include/aclnnop")
-      set(XLLM_OPS_MARKER_PATH "$ENV{ASCEND_OPP_PATH}/vendors/custom_xllm_math/.xllm_ops_git_head")
-    endif()
-    message(STATUS "XLLM_OPS_MARKER_PATH: ${XLLM_OPS_MARKER_PATH}")
-
-    set(XLLM_OPS_GIT_HEAD_CACHED "${XLLM_OPS_GIT_HEAD}" CACHE INTERNAL "" FORCE)
-    get_filename_component(XLLM_OPS_MARKER_DIR "${XLLM_OPS_MARKER_PATH}" DIRECTORY)
-    file(MAKE_DIRECTORY "${XLLM_OPS_MARKER_DIR}")
-    file(WRITE "${XLLM_OPS_MARKER_PATH}" "${XLLM_OPS_GIT_HEAD}\n")
-    message(STATUS "xllm ops precompiled and HEAD cache updated")
-  else()
-    message(STATUS "xllm_ops git HEAD unchanged; skipping precompile")
-  endif()
 endif()
 
 enable_testing()
@@ -529,18 +462,6 @@ if(USE_NPU)
       $ENV{ATB_HOME_PATH}/include
       ${CMAKE_CURRENT_SOURCE_DIR}/third_party/torch_npu_ops/
   )
-  ## Adapt to the modification in DeekSeekV4 where the installation path of xllm_ops has been changed to custom_xllm_math
-  if(EXISTS "$ENV{NPU_HOME_PATH}/opp/vendors/xllm/op_api/include")
-    include_directories(SYSTEM
-      $ENV{NPU_HOME_PATH}/opp/vendors/xllm/op_api/include/
-    )
-  endif()
-
-  if(EXISTS "$ENV{NPU_HOME_PATH}/opp/vendors/custom_xllm_math/op_api/include/aclnnop")
-    include_directories(SYSTEM
-        $ENV{NPU_HOME_PATH}/opp/vendors/custom_xllm_math/op_api/include/aclnnop
-    )
-  endif()
 
   link_directories(
       $ENV{PYTHON_LIB_PATH}
@@ -554,14 +475,6 @@ if(USE_NPU)
     add_link_options(
       "-Wl,-rpath-link,$ENV{PYTORCH_INSTALL_PATH}/../torch.libs")
   endif()
-  ## Adapt to the modification in DeekSeekV4 where the installation path of xllm_ops has been changed to custom_xllm_math
-  if(EXISTS "$ENV{NPU_HOME_PATH}/opp/vendors/custom_xllm_math/op_api/lib")
-    link_directories(
-        $ENV{NPU_HOME_PATH}/opp/vendors/custom_xllm_math/op_api/lib/
-    )
-  endif()
-
-  link_libraries(cust_opapi)
   # avoid conflicts with xllm libruntime.a
   find_library(
     NPU_RUNTIME_SO

@@ -181,9 +181,6 @@ def set_npu_envs() -> None:
         + arch
         + ":"
         + NPU_TOOLKIT_HOME
-        + "/opp/vendors/xllm/op_api/lib"
-        + ":"
-        + NPU_TOOLKIT_HOME
         + "/tools/aml/lib64"
         + ":"
         + NPU_TOOLKIT_HOME

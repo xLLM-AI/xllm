@@ -128,7 +128,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> hc_pre_sinkhorn(
   at::Tensor post = std::get<1>(output_tensors);
   at::Tensor comb_frag = std::get<2>(output_tensors);
 
-  EXEC_NPU_CMD(aclnnHcPreSinkhorn,
+  EXEC_NPU_CMD(aclnnXllmKernelHcPreSinkhorn,
                mixes,
                rsqrt,
                hc_scale,

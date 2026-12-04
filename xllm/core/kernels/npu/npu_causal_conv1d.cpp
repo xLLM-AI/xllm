@@ -44,7 +44,7 @@ void causal_conv1d_out(const torch::Tensor& output,
     bias_tensor = bias_opt.value();
   }
 
-  EXEC_NPU_CMD(aclnnCausalConv1d,
+  EXEC_NPU_CMD(aclnnXllmKernelCausalConv1d,
                x,
                weight,
                bias_tensor,
@@ -120,7 +120,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> causal_conv1d_qkv(
   auto packed = torch::empty(x.sizes(), x.options().dtype(torch::kBFloat16));
   std::optional<torch::Tensor> bias_opt = std::nullopt;
   torch::IntArrayRef num_accepted_tokens_opt;
-  EXEC_NPU_CMD(aclnnCausalConv1dQkv,
+  EXEC_NPU_CMD(aclnnXllmKernelCausalConv1dQkv,
                x,
                weight,
                bias_opt,

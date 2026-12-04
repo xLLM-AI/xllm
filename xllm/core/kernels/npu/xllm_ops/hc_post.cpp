@@ -154,7 +154,7 @@ at::Tensor hc_post(const at::Tensor& x,
                    const at::Tensor& comb) {
   check_hc_post_shape_and_dtype(x, residual, post, comb);
   at::Tensor out = construct_hc_post_output_tensor(residual);
-  EXEC_NPU_CMD(aclnnHcPost, x, residual, post, comb, out);
+  EXEC_NPU_CMD(aclnnXllmKernelHcPost, x, residual, post, comb, out);
   return out;
 }
 

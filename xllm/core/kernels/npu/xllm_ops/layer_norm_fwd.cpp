@@ -93,7 +93,7 @@ torch::Tensor layer_norm_fwd_aclnn(const torch::Tensor& x,
       torch::empty({group_count * m}, x.options().dtype(at::kFloat));
 
   const float eps_f = static_cast<float>(eps);
-  EXEC_NPU_CMD(aclnnLayerNormFwd,
+  EXEC_NPU_CMD(aclnnXllmKernelLayerNormFwd,
                x_2d,
                weight_contiguous,
                bias_contiguous,
