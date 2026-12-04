@@ -284,6 +284,89 @@ TEST_F(VLMRequestFactoryTest,
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 1);
 }
 
+TEST_F(VLMRequestFactoryTest, EmbeddingOutputLayoutUsesRequestInstanceTask) {
+  ModelConfig& config = ModelConfig::get_instance();
+  const std::string previous_task = config.task();
+  ScopeGuard restore([&] { config.task(previous_task); });
+  auto factory = make_factory();
+  rate_limiter_.decrease_one_request();
+
+  MMItemVec items;
+  items.reserve(2);
+  for (size_t index = 0; index < 2; ++index) {
+    MMDataItem item(MMType::IMAGE);
+    for (uint8_t& byte :
+         item.mutable_state().mutable_schedule_data().key.data) {
+      byte = static_cast<uint8_t>(0x11 * (index + 1));
+    }
+    items.emplace_back(std::move(item));
+  }
+  const MMData mm_data(MMType::IMAGE, items);
+
+  struct TestCase {
+    const char* task;
+    const char* other_task;
+    EmbeddingOutputLayout layout;
+    std::vector<torch::Tensor> embeddings;
+    std::vector<std::string> hash_keys;
+  };
+  const std::vector<TestCase> cases = {
+      {"embed",
+       "mm_embed",
+       EmbeddingOutputLayout::PER_SEQUENCE,
+       {torch::ones({3, 4})},
+       {""}},
+      {"mm_embed",
+       "embed",
+       EmbeddingOutputLayout::PER_ITEM,
+       {torch::ones({1, 4}), torch::full({2, 4}, 2.0F)},
+       {std::string(32, '1'), std::string(32, '2')}},
+  };
+  for (const TestCase& test_case : cases) {
+    for (const std::string output_global_task : {"embed", "mm_embed"}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "instance=" << test_case.task
+                   << ", output_global=" << output_global_task);
+      options_.task_type(test_case.task);
+      config.task(test_case.other_task);
+      RequestParams params;
+      params.is_embeddings = true;
+      params.max_tokens = 1;
+      params.n = 2;
+      CallbackCapture capture;
+      ASSERT_TRUE(rate_limiter_.acquire().ok());
+
+      auto request = factory->create(
+          "describe this", mm_data, params, make_capture_callback(&capture));
+
+      ASSERT_NE(request, nullptr);
+      EXPECT_FALSE(capture.called);
+      EXPECT_EQ(request->state().embedding_output_layout, test_case.layout);
+      ASSERT_EQ(request->sequences().size(), 1U);
+
+      options_.task_type(test_case.other_task);
+      config.task(output_global_task);
+      ASSERT_TRUE(request->expand_sequences(/*share_prefix=*/false));
+      ASSERT_EQ(request->sequences().size(), 2U);
+      for (const auto& sequence : request->sequences()) {
+        EXPECT_EQ(sequence->embedding_output_layout(), test_case.layout);
+        sequence->update_mm_embeddings(test_case.embeddings);
+        const SequenceOutput output = sequence->generate_output(*tokenizer_);
+        ASSERT_TRUE(output.mm_embeddings.has_value());
+        ASSERT_EQ(output.mm_embeddings->size(), test_case.embeddings.size());
+        for (size_t index = 0; index < test_case.embeddings.size(); ++index) {
+          EXPECT_TRUE(output.mm_embeddings->at(index).embedding.equal(
+              test_case.embeddings[index]));
+          EXPECT_EQ(output.mm_embeddings->at(index).hash_key,
+                    test_case.hash_keys[index]);
+        }
+      }
+      request.reset();
+      EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
+    }
+  }
+}
+
 TEST_F(VLMRequestFactoryTest,
        InstanceJsonObjectOptionEnablesGrammarValidation) {
   ServiceConfig::get_instance().enable_json_object_output(false);

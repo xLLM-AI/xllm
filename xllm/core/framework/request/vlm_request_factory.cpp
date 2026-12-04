@@ -351,6 +351,9 @@ std::shared_ptr<Request> VLMRequestFactory::build_request(
                          sp.decode_address,
                          call);
   req_state.scheduler_param = sp.to_scheduler_param();
+  req_state.embedding_output_layout = options_->task_type() == "mm_embed"
+                                          ? EmbeddingOutputLayout::PER_ITEM
+                                          : EmbeddingOutputLayout::PER_SEQUENCE;
   req_state.sample_slots = sp.sample_slots;
   req_state.arrival_time = arrival_time;
   if (req_state.mm_data.has(MMType::AUDIO)) {
