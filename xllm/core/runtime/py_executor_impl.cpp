@@ -187,6 +187,25 @@ void ensure_xllm_runtime_module() {
   modules[module_name] = module;
 }
 
+// --- mRoPE: collapse [3, N] decode positions to 1-D ---
+// Only PURE decode collapses to 1-D: decode rows are identical
+// (forward_input_builder get_mrope_positions), and mRoPE(p,p,p) == standard
+// RoPE at p, so a single row feeds the captured aclgraph's 1-D
+// static_positions unchanged. Chunked/mixed prefill (is_prefill=false but
+// is_chunked_prefill=true) still needs the full [3, N] for the Python mRoPE
+// path, so it is excluded here. The 2-D shape itself is the mRoPE signal:
+// non-mRoPE models never receive 2-D positions, so no config flag is needed.
+torch::Tensor decode_positions(const torch::Tensor& positions,
+                               const layer::AttentionMetadata& metadata) {
+  if (positions.dim() != 2 || metadata.is_prefill ||
+      metadata.is_chunked_prefill) {
+    return positions;
+  }
+  return positions.slice(/*dim=*/0, /*start=*/0, /*end=*/1)
+      .squeeze(0)
+      .contiguous();
+}
+
 }  // namespace
 
 PyExecutorImpl::PyExecutorImpl(CausalLM* model,
@@ -268,6 +287,9 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
   executor_config["enable_graph_mm_encoder"] =
       options_.enable_graph_mm_encoder() &&
       !options_.enable_offline_inference();
+  // Draft workers prepare each step right before running it.
+  executor_config["enable_graph_double_buffer"] =
+      options_.enable_graph_double_buffer() && !is_draft;
   executor_config["mm_encoder_graph_capture_shapes"] =
       options_.mm_encoder_graph_capture_shapes();
   if (Platform::is_npu() && is_draft &&
@@ -284,6 +306,10 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
       options_.acl_graph_decode_batch_size_limit());
   requires_input_batch_metadata_ =
       py_executor_.attr("requires_input_batch_metadata").cast<bool>();
+  // Asked once, so a runner without a second slot keeps the prepare thread
+  // out of Python.
+  prepares_graph_input_ =
+      py_executor_.attr("prepares_graph_input").cast<bool>();
   supports_layerwise_kv_load_ =
       py_executor_.attr("supports_layerwise_kv_load").cast<bool>();
 }
@@ -510,21 +536,7 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
     }
   }
 
-  // --- mRoPE: collapse [3, N] decode positions to 1-D ---
-  // Only PURE decode collapses to 1-D: decode rows are identical
-  // (forward_input_builder get_mrope_positions), and mRoPE(p,p,p) == standard
-  // RoPE at p, so a single row feeds the captured aclgraph's 1-D
-  // static_positions unchanged. Chunked/mixed prefill (is_prefill=false but
-  // is_chunked_prefill=true) still needs the full [3, N] for the Python mRoPE
-  // path, so it is excluded here. The 2-D shape itself is the mRoPE signal:
-  // non-mRoPE models never receive 2-D positions, so no config flag is needed.
-  torch::Tensor positions_arg = positions;
-  if (positions.dim() == 2 && !attn_metadata->is_prefill &&
-      !attn_metadata->is_chunked_prefill) {
-    positions_arg = positions.slice(/*dim=*/0, /*start=*/0, /*end=*/1)
-                        .squeeze(0)
-                        .contiguous();
-  }
+  torch::Tensor positions_arg = decode_positions(positions, *attn_metadata);
 
   py::object expert_load_data = optional_tensor(params.expert.expert_load_data);
   py::object eplb_decode_token_mask =
@@ -579,6 +591,44 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
     return model_output;
   }
   return ModelOutput(hidden_obj.cast<torch::Tensor>());
+}
+
+void PyExecutorImpl::prepare_graph_input(const torch::Tensor& tokens,
+                                         const torch::Tensor& positions,
+                                         std::vector<KVCache>& kv_caches,
+                                         const ModelParamsView& params) {
+  if (!prepares_graph_input_) {
+    return;
+  }
+  torch::NoGradGuard no_grad;
+  // Build the metadata here and leave it on the params. The step's own run()
+  // reuses it instead of building it again on the critical path, and the
+  // Python runner needs it to resolve which graph the step will replay.
+  if (!params.attn_metadata) {
+    layer::AttentionMetadataBuildOptions build_options{
+        .is_draft_engine = options_.is_draft_engine()};
+    if (build_options.is_draft_engine) {
+      build_options.chunked_block_diffusion =
+          SpeculativeConfig::chunked_block_diffusion(
+              options_.speculative_algorithm(), args_.model_type());
+    }
+    params.attn_metadata = std::make_shared<layer::AttentionMetadata>(
+        layer::AttentionMetadataBuilder::build(params,
+                                               enable_mla_,
+                                               /*attn_mask=*/std::nullopt,
+                                               device_,
+                                               build_options));
+  }
+  torch::Tensor positions_arg =
+      decode_positions(positions, *params.attn_metadata);
+  py::gil_scoped_acquire gil;
+  PyCausalLM::set_active_instance(py_causal_lm_);
+  bind_kv_caches(kv_caches);
+  py_executor_.attr("prepare_graph_input")(
+      tokens,
+      positions_arg,
+      py::cast(PyAttentionMetadataView(
+          params.attn_metadata, params, options_.is_draft_engine())));
 }
 
 }  // namespace xllm
