@@ -526,7 +526,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             if not query_ends or query_ends[-1] != slot_mapping.numel():
                 raise ValueError("prepared MLA query ends must describe all input tokens")
             query_lengths = [end - start for start, end in zip([0, *query_ends[:-1]], query_ends)]
-            if getattr(metadata, "decode_kv_per_request", False) and (
+            if not getattr(metadata, "is_query_seq_flattened", True) and (
                 not query_lengths or query_lengths[0] <= 0 or any(width != query_lengths[0] for width in query_lengths)
             ):
                 raise ValueError("MLA block attention requires fixed-width queries")
@@ -831,7 +831,9 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
                 self._mla_actual_seq_q = actual_seq_q
                 self._mla_actual_seq_kv = actual_seq_kv
             has_query_blocks = (
-                metadata.is_prefill or metadata.is_chunked_prefill or getattr(metadata, "decode_kv_per_request", False)
+                metadata.is_prefill
+                or metadata.is_chunked_prefill
+                or not getattr(metadata, "is_query_seq_flattened", True)
             )
             if self.requires_host_kv_lengths:
                 query_ends = (
@@ -1082,7 +1084,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             or metadata.is_chunked_prefill
             or not self.causal
             or device_lengths
-            or (self.sliding_window > 0 and getattr(metadata, "decode_kv_per_request", False))
+            or (self.sliding_window > 0 and not getattr(metadata, "is_query_seq_flattened", True))
         ):
             if self._use_expanded_decode:
                 return self._decode(q_3d, k_cache, v_cache, metadata)
@@ -1961,7 +1963,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             prepared = getattr(metadata, "prepared_attention_state", None)
             if (
                 self.sliding_window > 0
-                and getattr(metadata, "decode_kv_per_request", False)
+                and not getattr(metadata, "is_query_seq_flattened", True)
                 and (not isinstance(prepared, _PreparedPagedAttention) or prepared.device_kv_lengths is None)
             ):
                 if self._prepared_window_attention is None:

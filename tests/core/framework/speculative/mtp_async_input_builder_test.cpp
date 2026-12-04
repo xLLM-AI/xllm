@@ -298,11 +298,12 @@ TEST(MtpAsyncInputBuilderTest, PybindViewUsesRequestWidths) {
   auto metadata = std::make_shared<layer::AttentionMetadata>();
   metadata->max_query_len = 1;
   for (const bool is_draft : {false, true}) {
-    for (const bool per_request : {false, true}) {
+    for (const bool is_query_seq_flattened : {false, true}) {
       for (const int32_t width : {1, 4, 7, 8}) {
         LlmModelParams storage;
-        const DecodeInputOptions options{.query_width = width,
-                                         .per_request = per_request};
+        const DecodeInputOptions options{
+            .query_width = width,
+            .is_query_seq_flattened = is_query_seq_flattened};
         update_decode_batch_metadata(storage, options, /*num_requests=*/2);
         storage.meta.execution_batch.num_reqs = 2;
         storage.meta.execution_batch.num_tokens = 2 * width;
@@ -314,12 +315,12 @@ TEST(MtpAsyncInputBuilderTest, PybindViewUsesRequestWidths) {
             metadata, ModelParamsView(storage), is_draft);
         ASSERT_TRUE(view.decode_query_width().has_value());
         EXPECT_EQ(*view.decode_query_width(), width);
-        EXPECT_EQ(view.decode_kv_per_request(), per_request);
+        EXPECT_EQ(view.is_query_seq_flattened(), is_query_seq_flattened);
         EXPECT_EQ(view.is_target_verify(), !is_draft && width > 1);
         storage.meta.execution_batch.num_scheduled_tokens = {2, 3};
-        storage.meta.decode_kv_per_request = !per_request;
+        storage.meta.is_query_seq_flattened = !is_query_seq_flattened;
         EXPECT_EQ(*view.decode_query_width(), width);
-        EXPECT_EQ(view.decode_kv_per_request(), per_request);
+        EXPECT_EQ(view.is_query_seq_flattened(), is_query_seq_flattened);
       }
     }
   }
@@ -333,12 +334,12 @@ TEST(MtpAsyncInputBuilderTest, PybindViewUsesRequestWidths) {
   dummy.meta.execution_batch.num_tokens = 7;
   metadata->is_dummy = false;
   // Block dummy inputs can carry nonzero attention geometry.
-  dummy.meta.decode_kv_per_request = true;
+  dummy.meta.is_query_seq_flattened = false;
   PyAttentionMetadataView dummy_view(
       metadata, ModelParamsView(dummy), /*is_draft_engine=*/true);
   ASSERT_TRUE(dummy_view.decode_query_width().has_value());
   EXPECT_EQ(*dummy_view.decode_query_width(), 7);
-  EXPECT_TRUE(dummy_view.decode_kv_per_request());
+  EXPECT_FALSE(dummy_view.is_query_seq_flattened());
 }
 
 TEST(MtpAsyncInputBuilderTest, PybindDraftDecodeDoesNotBorrowPrefillPhase) {
@@ -528,7 +529,10 @@ TEST(MtpAsyncInputBuilderTest, PybindViewsPreserveGraphMetadataStorage) {
   EXPECT_EQ(py_metadata.attr("dp_execution_token_counts")
                 .cast<std::vector<int32_t>>(),
             (std::vector<int32_t>{6, 1}));
-  py::object expanded_view = runner.attr("_expanded_verify_view")(py_metadata);
+  py::object expanded_view =
+      py::module_::import("xllm.python.attention.expanded_decode_metadata")
+          .attr("resolve_expanded_decode_metadata")(
+              py_metadata, py::arg("block_size") = kBlockSize);
   py::object selected =
       runner.attr("_decode_metadata")(py_metadata, expanded_view);
 

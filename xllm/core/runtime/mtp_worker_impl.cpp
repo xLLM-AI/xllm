@@ -1652,7 +1652,8 @@ void MTPWorkerImpl<TargetInput>::prepare_validate_inputs(
   const bool chunked_verify =
       target_verify_mode_ != TargetSpecVerifyMode::GENERIC;
   const DecodeExpansionOptions decode_options{
-      {.query_width = num_val_tokens, .per_request = chunked_verify},
+      {.query_width = num_val_tokens,
+       .is_query_seq_flattened = !chunked_verify},
       logical_block_size};
   DecodeBuildBuffers buf = expand_decode_inputs(batch_ctx, decode_options);
 

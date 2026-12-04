@@ -97,8 +97,8 @@ class StaticGraphAttentionMetadata:
     mega_moe_token_mask: torch.Tensor | None = None
     is_mixed: bool = False
     is_dummy: bool = False
-    # KV rows address either individual tokens or complete query requests.
-    decode_kv_per_request: bool = False
+    # In decode, each query token has its own attention metadata entry when true.
+    is_query_seq_flattened: bool = True
     decode_query_width: int | None = None
     is_target_verify: bool = False
     local_slot_mapping: torch.Tensor | None = None

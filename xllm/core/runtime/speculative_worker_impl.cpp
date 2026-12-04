@@ -328,7 +328,7 @@ void SpeculativeWorkerImpl<TargetInput>::prepare_validate_inputs(
 
   const DecodeExpansionOptions decode_options{
       {.query_width = num_val_tokens,
-       .per_request = !expand_decode_metadata_per_token},
+       .is_query_seq_flattened = expand_decode_metadata_per_token},
       options_.block_size()};
   DecodeBuildBuffers buf = expand_decode_inputs(batch_ctx, decode_options);
   if (!host_draft_tokens.empty()) {

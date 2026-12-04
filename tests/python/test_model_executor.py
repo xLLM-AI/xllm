@@ -24,7 +24,7 @@ import sys
 import types
 from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import ANY, MagicMock, create_autospec, patch
+from unittest.mock import MagicMock, create_autospec, patch
 
 import pytest
 import torch
@@ -37,6 +37,7 @@ from xllm.python.attention.backend import (  # noqa: E402
     normalize_layer_caches,
 )
 from xllm.python.attention.csa_attention import DsaAttentionBackend  # noqa: E402
+from xllm.python.attention.expanded_decode_metadata import resolve_expanded_decode_metadata
 from xllm.python.layers.attention import Attention  # noqa: E402
 from xllm.python.model_executor.executor import (  # noqa: E402
     ModelExecutor,
@@ -649,6 +650,7 @@ class TestDecodeAclGraphSpeculativeMetadata:
             paged_kv_indices=torch.arange(batch_size, dtype=torch.int32),
             paged_kv_last_page_len=torch.ones(batch_size, dtype=torch.int32),
             kv_cu_seq_lens=torch.arange(batch_size + 1, dtype=torch.int32),
+            q_cu_seq_lens=None,
             kv_seq_lens_host_values=[1] * batch_size,
             block_table=torch.arange(batch_size, dtype=torch.int32).view(-1, 1),
             kv_seq_lens=torch.ones(batch_size, dtype=torch.int32),
@@ -661,7 +663,7 @@ class TestDecodeAclGraphSpeculativeMetadata:
     def test_expanded_metadata_selects_matching_paged_kv_rows(self) -> None:
         runner = self._runner()
         metadata = self._metadata()
-        expanded = runner._expanded_verify_view(metadata)
+        expanded = resolve_expanded_decode_metadata(metadata, block_size=runner._logical_page_size)
         decoded = runner._decode_metadata(metadata, expanded)
 
         assert decoded.block_table.tolist() == [
@@ -710,7 +712,7 @@ class TestDecodeAclGraphSpeculativeMetadata:
     def test_execute_accepts_base_runner_context_keywords(self) -> None:
         runner = self._runner()
 
-        with pytest.raises(ValueError, match="decode batch exceeds ACL graph capacity"):
+        with pytest.raises(ValueError, match="not eligible for ACL graph execution"):
             runner.execute(
                 torch.zeros(5, dtype=torch.int32),
                 torch.zeros(5, dtype=torch.int32),
@@ -737,40 +739,9 @@ class TestDecodeAclGraphSpeculativeMetadata:
         with pytest.raises(ValueError, match="decode batch exceeds ACL graph capacity"):
             runner._padded_batch_size(65, metadata)
 
-    def test_warmup_captures_with_scheduler_metadata_once(self) -> None:
+    def test_warmup_restores_live_state_indices_after_capture(self) -> None:
         runner = self._runner()
-        input_ids = torch.arange(4, dtype=torch.int32)
-        positions = torch.arange(4, dtype=torch.int32)
-        metadata = self._metadata()
-        graph_key = runner._graph_key(
-            padded_batch_size=4,
-            is_expanded=True,
-            input_embedding=None,
-            expanded_query_lens=(2, 2),
-        )
-
-        with patch.object(runner, "_prepare_graph_entry") as prepare:
-            runner.warmup(input_ids, positions, metadata)
-            prepare.assert_called_once_with(
-                input_ids,
-                positions,
-                metadata,
-                None,
-                None,
-                graph_key=graph_key,
-                eplb=None,
-                input_batch=None,
-                expanded=ANY,
-            )
-            expanded = prepare.call_args.kwargs["expanded"]
-            assert expanded is not None
-            torch.testing.assert_close(expanded.block_table, metadata.expanded_decode_metadata.block_table)
-
-            runner._graphs[graph_key] = object()
-            runner.warmup(input_ids, positions, metadata)
-            prepare.assert_called_once()
-
-        runner._graphs.clear()
+        input_ids = torch.zeros(1, dtype=torch.int32)
         conv = torch.arange(4, dtype=torch.float32)
         ssm = torch.arange(4, dtype=torch.float32) + 10
         runner.bind_layer_caches([LayerCache(None, None, conv=conv, ssm=ssm)])
@@ -793,7 +764,7 @@ class TestDecodeAclGraphSpeculativeMetadata:
             patch.object(runner, "_prepare_attention"),
             patch("xllm.python.model_executor.runners.decode_acl_graph.kernels.update_decode_graph_metadata"),
         ):
-            runner.warmup(input_ids[:1], positions[:1], metadata)
+            runner.warmup(input_ids, input_ids, metadata)
 
         assert conv.tolist() == [10, 1, 2, 3]
         assert ssm.tolist() == [20, 11, 12, 13]
@@ -872,14 +843,14 @@ class TestDecodeAclGraphSpeculativeMetadata:
         setattr(metadata.expanded_decode_metadata, field, value)
 
         with pytest.raises(RuntimeError, match=message):
-            self._runner()._expanded_verify_view(metadata)
+            resolve_expanded_decode_metadata(metadata, block_size=self._runner()._logical_page_size)
 
     def test_expanded_page_count_exceeding_capacity_fails(self) -> None:
         metadata = self._metadata()
         metadata.expanded_decode_metadata.kv_seq_lens_host_values = [3, 4, 7, 9]
 
         with pytest.raises(RuntimeError, match="exceeds block-table capacity"):
-            self._runner()._expanded_verify_view(metadata)
+            resolve_expanded_decode_metadata(metadata, block_size=self._runner()._logical_page_size)
 
     @pytest.mark.parametrize(
         ("input_ids", "slot_mapping", "message"),
@@ -936,7 +907,7 @@ class TestDecodeAclGraphSpeculativeMetadata:
             kv_capacity_pages=0,
             graph=graph,
             static_output=static_output,
-            static_metadata=SimpleNamespace(decode_kv_per_request=False),
+            static_metadata=SimpleNamespace(is_query_seq_flattened=True),
             eplb=None,
             graph_tasks=[object()] if task_updates else [],
             execution_state=SimpleNamespace(persistent_buffers={}, serial_buffers=runner._serial_buffers),
@@ -964,7 +935,7 @@ class TestDecodeAclGraphSpeculativeMetadata:
             Stream=MagicMock(return_value=update_stream),
             Event=MagicMock(side_effect=[replay_done_event, update_done_event]),
         )
-        metadata = SimpleNamespace(expanded_decode_metadata=None)
+        metadata = self._decode_metadata(batch_size)
 
         with (
             patch.object(torch, "npu", fake_npu, create=True),
@@ -1924,7 +1895,7 @@ def test_block_diffusion_draft_replays_acl_graph(query_width: int) -> None:
     metadata = SimpleNamespace(
         is_prefill=False,
         is_chunked_prefill=False,
-        decode_kv_per_request=True,
+        is_query_seq_flattened=False,
         decode_query_width=query_width,
         q_seq_lens=torch.full((2,), query_width, dtype=torch.int32),
         q_cu_seq_lens_host_values=[query_width, 2 * query_width],

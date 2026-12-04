@@ -166,15 +166,15 @@ bool DFlashWorkerImpl::init_model(const std::string& model_weights_path,
     const auto& draft_args = draft_context.get_model_args();
     decode_options_ = {
         {.query_width = draft_context.num_decode_tokens_per_req(),
-         .per_request = SpeculativeConfig::chunked_block_diffusion(
-                            algorithm, draft_args.model_type())
-                            .value(),
+         .is_query_seq_flattened = !SpeculativeConfig::chunked_block_diffusion(
+                                        algorithm, draft_args.model_type())
+                                        .value(),
          .causal = false},
         draft_options.block_size(),
         mask_token_id};
     draft_needs_dummy_tokens_ =
         SpeculativeConfig::is_dspark_algorithm(algorithm) &&
-        decode_options_.per_request &&
+        !decode_options_.is_query_seq_flattened &&
         ModelConfig::is_python_model_impl(context_.get_model_impl());
     expected_context_hidden_size_ =
         AuxHiddenCapture::aux_hidden_dim(target_args);
@@ -202,8 +202,9 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_empty(
   LlmForwardInput query_input = input.clone();
   const int32_t num_sequences = query_input.input_params.meta.num_sequences;
   if (!prepare_draft_metadata(query_input)) {
-    const int32_t rows_per_sequence =
-        decode_options_.per_request ? 1 : decode_options_.query_width;
+    const int32_t rows_per_sequence = decode_options_.is_query_seq_flattened
+                                          ? decode_options_.query_width
+                                          : 1;
     update_decode_batch_metadata(query_input.input_params,
                                  decode_options_,
                                  num_sequences * rows_per_sequence);

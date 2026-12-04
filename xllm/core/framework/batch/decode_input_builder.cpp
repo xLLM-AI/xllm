@@ -324,12 +324,13 @@ DecodeBuildBuffers expand_decode_inputs(
   const int32_t total = num_reqs * query_width;
   DecodeBuildBuffers buf;
 
-  prepare_decode_buffers(buf,
-                         ctx,
-                         static_cast<size_t>(total),
-                         /*emit_kv_len=*/!decode_options.per_request,
-                         /*emit_block_tables=*/!decode_options.per_request);
-  if (decode_options.per_request) {
+  prepare_decode_buffers(
+      buf,
+      ctx,
+      static_cast<size_t>(total),
+      /*emit_kv_len=*/decode_options.is_query_seq_flattened,
+      /*emit_block_tables=*/decode_options.is_query_seq_flattened);
+  if (!decode_options.is_query_seq_flattened) {
     const size_t num_requests = static_cast<size_t>(num_reqs);
     buf.out_kv_seq_lens.reserve(num_requests);
     buf.out_q_seq_lens.reserve(num_requests);
@@ -353,7 +354,7 @@ DecodeBuildBuffers expand_decode_inputs(
       append_token_input(req_id, val_idx);
     }
   }
-  if (decode_options.per_request) {
+  if (!decode_options.is_query_seq_flattened) {
     for (int32_t req_id = 0; req_id < num_reqs; ++req_id) {
       buf.out_kv_seq_lens.emplace_back(ctx.kv_seq_lens[req_id] + query_width -
                                        1);
@@ -369,7 +370,7 @@ void build_decode_metadata(Params& input_params,
                            DecodeBuildBuffers& buf,
                            const DecodeInputOptions& decode_options) {
   input_params.attention.host.q_cu_seq_lens =
-      decode_options.per_request || !decode_options.causal
+      !decode_options.is_query_seq_flattened || !decode_options.causal
           ? util::query_start_loc(buf.out_q_seq_lens)
           : util::cu_num_tokens(buf.out_q_seq_lens);
   input_params.attention.host.q_seq_lens = std::move(buf.out_q_seq_lens);

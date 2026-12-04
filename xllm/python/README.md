@@ -280,8 +280,9 @@ For a candidate budget of `K`, the current producers use:
 | DFlash/DFlash2 draft | K + 1 | Non-causal block | Last K query positions. |
 | DSpark draft | K | Non-causal block | All K query positions. |
 
-`per_request` selects how attention metadata is represented: one row per
-request, or expanded token rows. It does not change the logical query width.
+`is_query_seq_flattened` is true when decode attention metadata has one entry
+per query token and false when it has one entry per request. Both layouts
+preserve the logical query width.
 `causal` independently controls the visible KV lengths during expansion.
 The worker retains responsibility for the execution role and sampling indices.
 
