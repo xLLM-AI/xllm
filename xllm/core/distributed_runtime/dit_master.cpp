@@ -58,6 +58,7 @@ DiTMaster::DiTMaster(const Options& options) : Master(options) {
   runtime::Options engine_options;
   engine_options.model_path(options_.model_path())
       .model_id(options_.model_id())
+      .random_seed(options_.random_seed())
       .model_impl(model_impl)
       .extension_impl(options_.extension_impl())
       .devices(devices_)

@@ -50,6 +50,9 @@ class Options {
 
   PROPERTY(std::string, model_id);
 
+  // Seed supplied to every worker during model initialization.
+  PROPERTY(int32_t, random_seed) = -1;
+
   // Model implementation flavor ("native" | "python"); pybind callers use
   // this to select the Python model executor since the offline API has no
   // command-line flags. Only the VLMMaster pybind path mirrors it into

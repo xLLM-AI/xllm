@@ -38,6 +38,7 @@ inline runtime::Options create_runtime_options(
   runtime::Options engine_options;
   engine_options.model_path(options.model_path())
       .model_id(options.model_id())
+      .random_seed(options.random_seed())
       .model_impl(ModelConfig::get_instance().model_impl())
       .extension_impl(options.extension_impl())
       .devices(std::move(devices))

@@ -46,7 +46,6 @@ limitations under the License.
 #include "common/metrics.h"
 #include "core/common/constants.h"
 #include "core/common/flash_comm1_context.h"
-#include "core/framework/config/execution_config.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/kv_cache_store_config_validation.h"
 #include "core/framework/config/load_config.h"
@@ -1365,7 +1364,6 @@ bool WorkerImpl::init_model(const std::string& model_weights_path,
                             MasterStatus master_status) {
   return residency_state_.initialize(
       master_status, [this, &model_weights_path, random_seed, master_status]() {
-        ::xllm::ExecutionConfig::get_instance().random_seed(random_seed);
         device_.set_seed(random_seed);
         auto loader =
             ModelLoader::create(model_weights_path, options_.backend());
@@ -1385,7 +1383,6 @@ bool WorkerImpl::init_model(std::unique_ptr<ModelLoader> loader,
                             int32_t random_seed,
                             MasterStatus master_status) {
   return residency_state_.initialize(master_status, [&]() {
-    ::xllm::ExecutionConfig::get_instance().random_seed(random_seed);
     device_.set_seed(random_seed);
     return init_model_impl(std::move(loader),
                            std::move(context),

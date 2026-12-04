@@ -143,6 +143,7 @@ Options create_options(const std::string& instance_name, bool is_local) {
 #endif
   options.model_path(model_config.model())
       .model_id(model_config.model_id())
+      .random_seed(execution_config.random_seed())
       .extension_impl(execution_config.extension_impl())
       .task_type(model_config.task())
       .draft_model_path(speculative_config.draft_model())

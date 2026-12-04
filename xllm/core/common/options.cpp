@@ -143,7 +143,7 @@ void Options::validate(std::string_view model_type) const {
 std::string Options::to_string() const {
   std::stringstream ss;
   ss << "Options: [";
-  ss << "model_path: " << model_path()
+  ss << "model_path: " << model_path() << ", random_seed: " << random_seed()
      << ", extension_impl: " << extension_impl()
      << ", draft_model_path: " << draft_model_path().value_or("null")
      << ", backend: " << backend()
