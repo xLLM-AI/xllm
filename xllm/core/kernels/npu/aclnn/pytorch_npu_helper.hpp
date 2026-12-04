@@ -50,6 +50,10 @@ struct aclFloatArray;
 struct aclBoolArray;
 struct aclTensorList;
 
+// op_api_common_base.h also exports global templates that conflict with this
+// adapter's private helpers. Declare only its public lookup API here.
+TORCH_NPU_API void* GetOpApiFuncAddr(const char* api_name);
+
 namespace xllm::kernel::npu::aclnn::detail {
 
 using AclCreateTensorFn = ::aclTensor* (*)(const int64_t* view_dims,
@@ -228,8 +232,6 @@ constexpr aclDataType kATenScalarTypeToAclDataTypeTable
   std::memcpy(g_hashBuf + g_hashOffset, data_expression, size_expression); \
   g_hashOffset += size_expression;
 
-inline const char* get_op_api_lib_name() { return "libopapi.so"; }
-
 inline const char* get_cust_op_api_lib_name() { return "libcust_opapi.so"; }
 
 inline void* get_op_api_func_addr_in_lib(void* handler,
@@ -301,12 +303,9 @@ inline void* get_op_api_func_addr(const char* api_name) {
     ASCEND_LOGI("%s is not in default custom lib.", api_name);
   }
 
-  static void* op_api_handler = get_op_api_lib_handler(get_op_api_lib_name());
-  if (op_api_handler == nullptr) {
-    return nullptr;
-  }
-  return get_op_api_func_addr_in_lib(
-      op_api_handler, get_op_api_lib_name(), api_name);
+  // TorchNPU resolves CANN 9.3's component libraries without loading the
+  // monolithic libopapi.so, which duplicates their static metadata.
+  return ::GetOpApiFuncAddr(api_name);
 }
 
 template <typename Func>
@@ -772,11 +771,7 @@ using ReleaseHugeMemFn = void (*)(void*, bool);
             "ReleaseHugeMem");                                                 \
     CHECK(get_workspace_size_func_addr != nullptr &&                           \
           op_api_func_addr != nullptr)                                         \
-        << #aclnn_api << " or " << #aclnn_api "GetWorkspaceSize" << " not in " \
-        << ::xllm::kernel::npu::aclnn::detail::get_op_api_lib_name()           \
-        << ", or "                                                             \
-        << ::xllm::kernel::npu::aclnn::detail::get_op_api_lib_name()           \
-        << "not found.";                                                       \
+        << "Operator API or workspace query is unavailable: " << #aclnn_api;   \
     auto acl_stream = c10_npu::getCurrentNPUStream().stream(false);            \
     uint64_t workspace_size = 0;                                               \
     uint64_t* workspace_size_addr = &workspace_size;                           \
