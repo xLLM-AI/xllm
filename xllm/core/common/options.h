@@ -200,6 +200,7 @@ class Options {
   PROPERTY(std::string, priority_strategy) = "fcfs";
 
   PROPERTY(double, host_blocks_factor) = 0.0;
+  PROPERTY(bool, enable_fabric_host_kv) = false;
 
   PROPERTY(bool, enable_kvcache_store) = false;
 

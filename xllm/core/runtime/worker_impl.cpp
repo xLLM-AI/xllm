@@ -1659,6 +1659,7 @@ WorkerImpl::create_hierarchy_kv_transfer() {
       .kv_replica_rank(kv_replica_rank)
       .layers(context_.get_model_args().n_layers())
       .host_blocks_factor(options_.host_blocks_factor())
+      .enable_fabric_host_kv(options_.enable_fabric_host_kv())
       .layers_wise_copy_batchs(options_.layers_wise_copy_batchs())
       .enable_mla(options_.enable_mla())
       .enable_kvcache_store(options_.enable_kvcache_store())
