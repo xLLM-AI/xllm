@@ -70,8 +70,7 @@ void attach_embedding_output_metadata(const ModelArgs& args,
   if (!ModelConfig::get_instance().enable_return_embedding_modality_tags()) {
     return;
   }
-  if (ModelConfig::get_instance().task() == "mm_embed" ||
-      !ModelConfig::get_instance().enable_return_mm_full_embeddings() ||
+  if (!ModelConfig::get_instance().enable_return_mm_full_embeddings() ||
       output.outputs.size() != sequences.size()) {
     return;
   }
@@ -81,7 +80,8 @@ void attach_embedding_output_metadata(const ModelArgs& args,
     auto& sample_output = output.outputs[output_index];
     const auto& embeddings = sample_output.mm_embeddings;
     const auto& sequence = *sequences[output_index];
-    if (embeddings.empty() ||
+    if (sequence.embedding_output_layout() == EmbeddingOutputLayout::PER_ITEM ||
+        embeddings.empty() ||
         !std::all_of(embeddings.begin(),
                      embeddings.end(),
                      [&sequence](const torch::Tensor& embedding) {

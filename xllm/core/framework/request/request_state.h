@@ -29,6 +29,7 @@ limitations under the License.
 #include "chat.pb.h"
 #include "common.pb.h"
 #include "core/framework/constrained/json_object_grammar.h"
+#include "core/framework/multimodal/embedding_output.h"
 #include "core/framework/multimodal/mm_data.h"
 #include "core/framework/sampling/sampling_params.h"
 #include "request_output.h"
@@ -191,6 +192,9 @@ class RequestState final {
 
   // multimodal
   MMData mm_data;
+
+  EmbeddingOutputLayout embedding_output_layout =
+      EmbeddingOutputLayout::PER_SEQUENCE;
 
   double input_audio_duration_s = 0.0;
 
