@@ -89,15 +89,6 @@ std::size_t SpeculativeConfig::num_lookahead_tokens(
   return 0;
 }
 
-std::optional<bool> SpeculativeConfig::chunked_block_diffusion(
-    std::string_view algorithm,
-    std::string_view model_type) {
-  if (!is_block_diffusion_algorithm(algorithm)) {
-    return std::nullopt;
-  }
-  return model_type != "deepseek_v4_dspark";
-}
-
 bool SpeculativeConfig::supports_host_kv_cache(std::string_view algorithm) {
   return is_eagle_family(algorithm) || is_block_diffusion_algorithm(algorithm);
 }

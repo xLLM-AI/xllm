@@ -517,9 +517,7 @@ std::optional<ModelParamsView> MusaGraphPersistentParam::update(
     params_for_capture.emplace(params.clone().view());
   }
   std::shared_ptr<layer::AttentionMetadata> attn_metadata =
-      build_graph_attention_metadata(params,
-                                     args_,
-                                     /*skip_cu_seq_lens=*/true);
+      build_graph_attention_metadata(params, args_);
 
   const uint32_t actual_num_tokens = tokens.size(0);
   // Decode has exactly one query token per attention row.  Schedule-overlap
@@ -1640,8 +1638,7 @@ ModelOutput MusaGraphExecutorImpl::run(const torch::Tensor& tokens,
   }
 
   if (params.meta.batch_forward_type.is_chunked_prefill() ||
-      (params.meta.batch_forward_type.is_decode() &&
-       params.meta.q_max_seq_len > 1) ||
+      params.meta.is_multi_token_decode() ||
       params.meta.batch_forward_type.is_mixed()) {
     COUNTER_INC(num_model_execution_total_eager);
     auto result = model_->forward(tokens, positions, kv_caches, params);

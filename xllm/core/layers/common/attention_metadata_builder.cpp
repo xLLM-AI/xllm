@@ -159,9 +159,7 @@ void materialize_linear_state_validity(
     const AttentionMetadataBuildOptions& build_options,
     AttentionMetadata& attn_metadata) {
   const bool needs_initial_states =
-      (build_options.is_draft_engine ||
-       !params.meta.batch_forward_type.is_decode() ||
-       params.meta.q_max_seq_len <= 1) &&
+      (build_options.is_draft_engine || !params.meta.is_multi_token_decode()) &&
       (attn_metadata.is_prefill || attn_metadata.is_chunked_prefill);
   if (!needs_initial_states) {
     return;
@@ -223,13 +221,12 @@ AttentionMetadata build_common_attention_metadata(
     const AttentionMetadataBuildOptions& build_options) {
   AttentionMetadata attn_metadata;
   const auto forward_type = params.meta.batch_forward_type;
-  const bool is_decode = forward_type.is_decode();
   attn_metadata.batch_forward_type = forward_type;
+  attn_metadata.is_causal = params.attention.host.is_causal_;
   attn_metadata.is_prefill = forward_type.is_prefill();
-  attn_metadata.is_chunked_prefill =
-      forward_type.is_mixed() || forward_type.is_chunked_prefill() ||
-      (is_decode && build_options.chunked_block_diffusion.value_or(
-                        params.meta.q_max_seq_len > 1));
+  attn_metadata.is_chunked_prefill = forward_type.is_mixed() ||
+                                     forward_type.is_chunked_prefill() ||
+                                     params.meta.is_multi_token_decode();
 #if defined(USE_MUSA)
   if (params.attn_metadata != nullptr) {
     attn_metadata.fa3_metadata = params.attn_metadata->fa3_metadata;
@@ -293,7 +290,7 @@ AttentionMetadata build_common_attention_metadata(
   attn_metadata.acl_graph_task_update_context =
       params.graph.acl_graph_task_update_context;
   bool use_acl_graph = ::xllm::ExecutionConfig::get_instance().enable_graph() &&
-                       params.enable_graph && is_decode &&
+                       params.enable_graph && forward_type.is_decode() &&
                        params.graph.tiling_data.defined();
   if (use_acl_graph) {
     // ACL graph mode: use CustomPagedAttention with tiling_data on device
@@ -324,7 +321,7 @@ AttentionMetadata build_common_attention_metadata(
   const bool needs_fia_mask =
       (attn_metadata.is_prefill || attn_metadata.is_chunked_prefill) &&
       params.graph.expanded_kv_seq_lens_vec.empty() &&
-      !(is_decode && build_options.is_draft_engine);
+      !(forward_type.is_decode() && build_options.is_draft_engine);
   if (needs_fia_mask) {
     constexpr int64_t kFiaSplitFuseMaskSize = 2048;
     torch::Device mask_device = torch::kCPU;
@@ -407,11 +404,6 @@ AttentionMetadata build_common_attention_metadata(
   materialize_linear_state_validity(
       params, device, build_options, attn_metadata);
 
-  // Set is_causal: true for prefill (causal attention), false for decode
-  // (non-causal) Default to true (causal) if not explicitly set
-  attn_metadata.is_causal =
-      attn_metadata.is_prefill || attn_metadata.is_chunked_prefill;
-
   // Copy graph mode flag from params. AttentionMetadata keeps the historical
   // CUDA-oriented name for CUDA/MUSA attention plan handling.
   attn_metadata.enable_cuda_graph = params.enable_graph;
@@ -421,15 +413,18 @@ AttentionMetadata build_common_attention_metadata(
       attn_metadata, params, attn_mask, build_options.skip_cu_seq_lens);
 #endif
 
+#if defined(USE_CUDA) || defined(USE_MUSA)
+  if ((attn_metadata.is_prefill || attn_metadata.is_chunked_prefill) &&
+      !attn_metadata.enable_cuda_graph) {
 #if defined(USE_CUDA)
-  if (attn_metadata.is_causal && !attn_metadata.enable_cuda_graph) {
-    attn_metadata.qo_indptr = attn_metadata.q_cu_seq_lens.to(torch::kCUDA);
-  }
-#elif defined(USE_MUSA)
-  if (attn_metadata.is_causal && !attn_metadata.enable_cuda_graph &&
-      attn_metadata.q_cu_seq_lens.defined()) {
     attn_metadata.qo_indptr =
-        attn_metadata.q_cu_seq_lens.to(torch::kPrivateUse1);
+        attn_metadata.q_cu_seq_lens.to(/*device=*/torch::kCUDA);
+#else
+    if (attn_metadata.q_cu_seq_lens.defined()) {
+      attn_metadata.qo_indptr =
+          attn_metadata.q_cu_seq_lens.to(/*device=*/torch::kPrivateUse1);
+    }
+#endif
   }
 #endif
 

@@ -23,9 +23,14 @@ namespace xllm {
 
 class DSparkWorkerImpl final : public DFlashWorkerImpl {
  public:
-  using DFlashWorkerImpl::DFlashWorkerImpl;
+  DSparkWorkerImpl(const ParallelArgs& parallel_args,
+                   const torch::Device& device,
+                   const runtime::Options& options);
 
  protected:
+  bool prepare_draft_padding_tokens(LlmForwardInput& query_input) override;
+  torch::Tensor build_draft_logits_indices(int32_t num_requests) const override;
+
   std::pair<torch::Tensor, torch::Tensor> run_decode_draft(
       const LlmForwardInput& input,
       LlmForwardInput& validate_input,

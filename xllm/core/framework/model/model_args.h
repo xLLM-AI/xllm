@@ -286,6 +286,7 @@ class SpeculativeArgs final {
   REFLECT_PROPERTIES(SpeculativeArgs);
 
   PROPERTY(int64_t, draft_vocab_size) = 0;
+  PROPERTY(int32_t, block_diffusion_mask_token_id) = -1;
   PROPERTY(int32_t, max_concurrent_prefills_per_dp) = 0;
   PROPERTY(std::vector<int32_t>, layers_to_capture) = {};
   PROPERTY(bool, norm_before_fc) = false;

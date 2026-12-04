@@ -159,9 +159,7 @@ std::optional<Params> DcuGraphPersistentParam::update(
   }
 
   std::shared_ptr<layer::AttentionMetadata> attn_metadata =
-      build_graph_attention_metadata(params,
-                                     args_,
-                                     /*skip_cu_seq_lens=*/true);
+      build_graph_attention_metadata(params, args_);
   if (params.meta.batch_forward_type.is_decode()) {
     // Flash decode receives max_seq_len as a scalar kernel argument. Full graph
     // replay cannot update that scalar, so capture with a bucketed upper bound
@@ -792,7 +790,7 @@ ModelOutput DcuGraphExecutorImpl::run_impl(ModelType* model,
                                            const Params& params) {
   const bool is_prefill = params.meta.batch_forward_type.is_prefill();
   const bool is_decode = params.meta.batch_forward_type.is_decode() &&
-                         params.meta.q_max_seq_len <= 1;
+                         !params.meta.is_multi_token_decode();
 
   VLOG(1) << "DCU executor run: "
           << "is_prefill=" << is_prefill << ", is_decode=" << is_decode

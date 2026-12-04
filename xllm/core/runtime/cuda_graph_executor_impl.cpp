@@ -343,9 +343,7 @@ std::optional<Params> CudaGraphPersistentParam::update(
     params_for_capture.emplace(params.clone().view());
   }
   std::shared_ptr<layer::AttentionMetadata> attn_metadata =
-      build_graph_attention_metadata(params,
-                                     args_,
-                                     /*skip_cu_seq_lens=*/true);
+      build_graph_attention_metadata(params, args_);
   auto build_capture_params_if_needed = [&]() -> std::optional<Params> {
     if (!params_for_capture) {
       return std::nullopt;
@@ -1233,7 +1231,7 @@ ModelOutput CudaGraphExecutorImpl::run(const torch::Tensor& tokens,
                                        const ModelParamsView& params) {
   const bool is_prefill = params.meta.batch_forward_type.is_prefill();
   const bool is_decode = params.meta.batch_forward_type.is_decode() &&
-                         params.meta.q_max_seq_len <= 1;
+                         !params.meta.is_multi_token_decode();
 
   const uint32_t n_tokens = tokens.size(/*dim=*/0);
   const uint32_t bucket_num_tokens =

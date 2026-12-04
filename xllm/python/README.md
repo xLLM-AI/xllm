@@ -266,7 +266,7 @@ compiled into native AOT artifacts require rebuilding those artifacts.
 ## Decode input layout
 
 `num_speculative_tokens` describes the speculative candidate budget. Workers
-resolve each forward's query rows per request as `DecodeInputOptions.query_width`.
+resolve each forward's query rows per request as `num_decode_tokens_per_req`.
 The Python executor receives the target width as `num_decode_tokens_per_req` for
 verification and context KV graph sizing.
 For a candidate budget of `K`, the current producers use:
@@ -280,25 +280,19 @@ For a candidate budget of `K`, the current producers use:
 | DFlash/DFlash2 draft | K + 1 | Non-causal block | Last K query positions. |
 | DSpark draft | K | Non-causal block | All K query positions. |
 
-`is_query_seq_flattened` is true when decode attention metadata has one entry
-per query token and false when it has one entry per request. Both layouts
-preserve the logical query width.
-`causal` independently controls the visible KV lengths during expansion.
 The worker retains responsibility for the execution role and sampling indices.
 
-`execution_batch.num_scheduled_tokens` preserves logical request widths even
-when attention metadata has been expanded. `PyAttentionMetadataView` snapshots
-the common width as `decode_query_width`; variable-width or absent request
-layouts produce `None`. A dummy rank with no logical requests uses the physical
-token count of its complete dummy block. ACL graph shape and request bucketing
-consume this width instead of reconstructing it from the candidate budget.
-Graph-owned static metadata retains the same width during capture and replay.
+`execution_batch.num_scheduled_tokens` preserves logical request widths when
+attention has expanded to single-token rows. Target verification derives the
+request groups from host query lengths or the configured width to pad complete requests.
+Block draft graphs derive their query width from `max_query_len` and validate
+the Host query boundaries once before capture or replay.
 
 ### Decode graph preparation
 
 `DecodeAclGraphRunner` handles ordinary, expanded verification and request-row
-multi-token decode through the same call sequence:
-`prepare_execution` → `warmup` → `execute`. Admission returns `None` for an
+multi-token decode through the same entry allocation and replay path. The call
+sequence is `prepare_execution` → `warmup` → `execute`. Admission returns `None` for an
 unsupported layout before graph capture or replay starts. An admitted
 step returns `DecodeAclGraphPreparation`, which borrows the normalized attention
 metadata, records the padded physical token count, and retains any resolved
@@ -317,15 +311,12 @@ capture, replay and DP coordination, with layout-specific buffer filling.
 
 Python draft decode metadata keeps both prefill flags false, including for
 multi-token requests. The native metadata can retain kernel-routing flags;
-the Python metadata view removes that convention at the bridge. The input builder
-declares whether decode KV rows address tokens or requests, and the bridge
-exports that layout independently of model graph support. Request admission uses
-Host query lengths and ends with Device tensor shapes, without reading Device
-query lengths back to the Host.
-`DecodeAclGraphPreparation` resolves request query width, sequence count,
-padding and page capacity into a `RequestDecodeGraphLayout`. The runner has no
-causality mode: one instance can capture both KV row layouts, with buffer and
-output ownership attached to each graph entry. Attention mask semantics stay
+the Python metadata view removes that convention at the bridge. Request
+admission uses host query boundaries and the KV tensor shapes to resolve the
+layout without reading query lengths back from the device.
+`DecodeAclGraphPreparation` retains the padded token count and request page
+capacity. One runner can capture both KV row layouts, with buffer and output
+ownership attached to each graph entry. Attention mask semantics stay
 with the attention layer and backend. Genuine prefill and chunked prefill
 remain separate phases and are rejected by the decode graph runner.
 

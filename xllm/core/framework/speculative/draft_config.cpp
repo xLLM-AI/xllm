@@ -146,6 +146,35 @@ void adapt_dspark_args(ModelArgs& args, const JsonReader& config) {
   }
 }
 
+std::vector<int32_t> capture_layers_from_config(const JsonReader& reader) {
+  // Legacy xLLM/vLLM draft configs already use 0-based post-layer output
+  // indices, which match ModelArgs::layers_to_capture directly.
+  std::vector<int32_t> capture_layer_ids =
+      reader.value_or<std::vector<int32_t>>(
+          std::vector<std::string>{"dspark_target_layer_ids",
+                                   "target_layer_ids",
+                                   "dflash_config.target_layer_ids"},
+          std::vector<int32_t>{});
+  if (!capture_layer_ids.empty()) {
+    return capture_layer_ids;
+  }
+
+  // Speculators-format keys are hidden-state boundary indices (0=embedding
+  // output, v=output of layer v-1); shift them to the post-layer contract.
+  capture_layer_ids = reader.value_or<std::vector<int32_t>>(
+      std::vector<std::string>{"aux_hidden_state_layer_ids",
+                               "eagle_aux_hidden_state_layer_ids"},
+      std::vector<int32_t>{});
+  for (int32_t& boundary_id : capture_layer_ids) {
+    CHECK_GE(boundary_id, 1)
+        << "Embedding capture (eagle_aux_hidden_state_layer_ids boundary "
+           "index 0) is not supported; use a decoder-layer boundary index "
+           "in [1, num_layers]";
+    --boundary_id;
+  }
+  return capture_layer_ids;
+}
+
 }  // namespace
 
 ModelArgsAdapter build_draft_model_args_adapter(std::string_view algorithm,
@@ -190,47 +219,37 @@ ModelArgsAdapter build_draft_model_args_adapter(std::string_view algorithm,
   };
 }
 
-std::vector<int32_t> read_capture_layer_ids(
-    const std::string& model_weights_path,
-    bool required) {
+void apply_block_diffusion_target_config(ModelArgs& args,
+                                         const std::string& draft_model_path) {
   JsonReader reader;
-  const std::string config_path = model_weights_path + "/config.json";
-  if (!reader.parse(config_path)) {
-    CHECK(!required) << "Failed to parse draft config: " << config_path;
-    return {};
-  }
+  const std::string config_path = draft_model_path + "/config.json";
+  CHECK(reader.parse(config_path))
+      << "Failed to parse block-diffusion draft config: " << config_path;
+  const int32_t mask_token_id = reader.value_or<int32_t>(
+      {"dflash_config.mask_token_id", "mask_token_id", "dspark_noise_token_id"},
+      /*default=*/-1);
+  CHECK_GE(mask_token_id, 0)
+      << "Block-diffusion draft config requires mask_token_id, "
+         "dflash_config.mask_token_id, or dspark_noise_token_id.";
+  CHECK_LT(mask_token_id, args.vocab_size())
+      << "Block-diffusion mask_token_id exceeds target vocabulary.";
+  args.speculative_args().block_diffusion_mask_token_id(mask_token_id);
 
-  // Legacy xLLM/vLLM draft configs already use 0-based post-layer output
-  // indices, which match ModelArgs::layers_to_capture directly.
-  std::vector<int32_t> capture_layer_ids =
-      reader.value_or<std::vector<int32_t>>(
-          std::vector<std::string>{"dspark_target_layer_ids",
-                                   "target_layer_ids",
-                                   "dflash_config.target_layer_ids"},
-          std::vector<int32_t>{});
-  if (!capture_layer_ids.empty()) {
-    return capture_layer_ids;
-  }
-
-  // Speculators-format keys are hidden-state boundary indices (0=embedding
-  // output, v=output of layer v-1); shift them to the post-layer contract.
-  capture_layer_ids = reader.value_or<std::vector<int32_t>>(
-      std::vector<std::string>{"aux_hidden_state_layer_ids",
-                               "eagle_aux_hidden_state_layer_ids"},
-      std::vector<int32_t>{});
-  for (int32_t& boundary_id : capture_layer_ids) {
-    CHECK_GE(boundary_id, 1)
-        << "Embedding capture (eagle_aux_hidden_state_layer_ids boundary "
-           "index 0) is not supported; use a decoder-layer boundary index "
-           "in [1, num_layers]";
-    --boundary_id;
-  }
-  CHECK(!required || !capture_layer_ids.empty())
+  auto capture_layer_ids = capture_layers_from_config(reader);
+  CHECK(!capture_layer_ids.empty())
       << "Block-diffusion draft config requires dspark_target_layer_ids, "
          "target_layer_ids, dflash_config.target_layer_ids, or "
          "aux_hidden_state_layer_ids: "
       << config_path;
-  return capture_layer_ids;
+  args.layers_to_capture(std::move(capture_layer_ids));
+}
+
+std::vector<int32_t> read_capture_layer_ids(
+    const std::string& model_weights_path) {
+  JsonReader reader;
+  return reader.parse(model_weights_path + "/config.json")
+             ? capture_layers_from_config(reader)
+             : std::vector<int32_t>{};
 }
 
 }  // namespace xllm

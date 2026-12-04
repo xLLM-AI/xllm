@@ -193,13 +193,6 @@ bool LLMEngine::init_model(MasterStatus master_status,
   if (options_.is_draft_engine()) {
     Options::validate(args_.model_type(), options_.model_impl());
   }
-  if (!options_.is_draft_engine() &&
-      SpeculativeConfig::is_block_diffusion_algorithm(
-          options_.speculative_algorithm())) {
-    // Scheduler warmup must use the same auxiliary-state width as the workers.
-    args_.layers_to_capture(
-        read_capture_layer_ids(options_.draft_model_path().value()));
-  }
 
   // A draft engine is fed token ids and detokenized by the target, so it
   // shares the target vocabulary and loads no tokenizer of its own.
@@ -232,6 +225,13 @@ bool LLMEngine::init_model(MasterStatus master_status,
                   << tokenizer_vocab_size << ", model=" << model_vocab_size;
       }
     }
+  }
+
+  if (!options_.is_draft_engine() && options_.num_speculative_tokens() > 0 &&
+      SpeculativeConfig::is_block_diffusion_algorithm(
+          options_.speculative_algorithm())) {
+    apply_block_diffusion_target_config(args_,
+                                        options_.draft_model_path().value());
   }
 
   LOG(INFO) << "Initializing model with " << args_;
