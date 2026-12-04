@@ -26,8 +26,10 @@ cc_library(
     host_kv_connector
   HDRS
     host_kv_connector.h
+    prefill_restore_batch.h
   SRCS
     host_kv_connector.cpp
+    prefill_restore_batch.cpp
   DEPS
     :kv_connector
     :kv_cache_manager_options

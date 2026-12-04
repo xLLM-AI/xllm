@@ -458,6 +458,13 @@ SchedulerPolicy::schedule_one_prefill_request(
       prefill_sequence->set_dp_rank(state.kv_cache_manager->select_dp_rank());
     }
 
+    // Capacity admission needs the Host prefix to account for destinations
+    // already reserved by earlier rows of this batch.
+    const bool matched_host =
+        state.kv_cache_manager->supports_host_cache_restore();
+    if (matched_host) {
+      allocate_shared_blocks_for(prefill_sequence.get(), state);
+    }
     size_t num_tokens =
         compute_prefill_tokens(prefill_sequence.get(),
                                budget.remaining_token_budget - allocated_tokens,
@@ -525,7 +532,7 @@ SchedulerPolicy::schedule_one_prefill_request(
                               num_tokens,
                               &actual_tokens,
                               state,
-                              /*skip_shared=*/false,
+                              /*skip_shared=*/matched_host,
                               reserve_full_prompt)) {
       allocation_deferred = true;
       budget.kv_allocation_deferred = true;

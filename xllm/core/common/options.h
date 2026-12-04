@@ -210,6 +210,7 @@ class Options {
 
   PROPERTY(double, host_blocks_factor) = 0.0;
   PROPERTY(bool, enable_fabric_host_kv) = false;
+  PROPERTY(bool, enable_fabric_prefill_offload) = true;
 
   PROPERTY(bool, enable_kvcache_store) = false;
 

@@ -20,11 +20,19 @@ limitations under the License.
 
 #include "core/kv_cache/transfer/host_transfer/layout.h"
 
+#if defined(USE_NPU)
+#include "core/platform/npu/npu_layer_synchronizer.h"
+#endif
+
 namespace xllm {
 
 class Device;
 #if defined(USE_NPU)
 class FabricHostAllocator;
+class FabricPrefillWriteback : public NPULayerEventRecorder {
+ public:
+  virtual void finish() = 0;
+};
 #endif
 class LayerSynchronizer;
 class Stream;
@@ -54,6 +62,12 @@ class HostKVTransfer {
  public:
   virtual ~HostKVTransfer() = default;
 
+#if defined(USE_NPU)
+  virtual std::shared_ptr<FabricPrefillWriteback> start_prefill_writeback(
+      const HostKVRequest& blocks,
+      const Stream& producer,
+      std::shared_ptr<NPULayerEventRecorder> other_recorder);
+#endif
   virtual uint32_t layers_per_event() const = 0;
   virtual uint32_t load_event_count() const = 0;
   virtual HostKVLoadHandle prepare_load(const HostKVRequest& request);
@@ -72,8 +86,9 @@ class HostKVTransfer {
                          const HostKVLoadHandle& handle) = 0;
   virtual bool offload_impl(const HostKVRequest& request) = 0;
 
- private:
   bool valid_request(const HostKVRequest& request, bool is_load) const;
+
+ private:
 
   const HostKVLayout layout_;
 };

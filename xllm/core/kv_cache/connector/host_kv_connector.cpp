@@ -19,6 +19,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <iterator>
+#include <unordered_set>
 #include <utility>
 
 #include "core/framework/batch/batch_group.h"
@@ -27,6 +28,7 @@ limitations under the License.
 #include "core/kv_cache/block/concurrent_block_manager_impl.h"
 #include "core/kv_cache/block/linear_state_block_manager.h"
 #include "core/kv_cache/block/sliding_window_block_manager.h"
+#include "core/kv_cache/connector/prefill_restore_batch.h"
 #include "core/kv_cache/manager/kv_cache_manager_options.h"
 
 namespace xllm {
@@ -191,7 +193,8 @@ HostKVConnector::HostKVConnector(
     : device_managers_(device_managers),
       transfer_coordinator_(std::move(transfer_coordinator)),
       inflight_loads_(device_managers.size()),
-      pending_writes_(device_managers.size()) {
+      pending_writes_(device_managers.size()),
+      layerwise_host_offload_(options.layerwise_host_offload()) {
   const size_t host_pool_count =
       options.share_fabric_host_storage() ? 1 : device_managers.size();
   host_managers_.reserve(host_pool_count);
@@ -294,13 +297,16 @@ void HostKVConnector::prepare_transfers(
     Sequence* sequence,
     size_t num_tokens,
     size_t restore_tokens,
-    const std::map<BlockType, size_t>& previous_device_cached_blocks) {
+    const std::map<BlockType, size_t>& previous_device_cached_blocks,
+    PrefillRestoreBatch* batch) {
   auto* host = host_manager(sequence->dp_rank());
   if (host != nullptr && !host->allocate_sequence(sequence, num_tokens)) {
     host->release_out_of_window_for_sequence(sequence);
   }
-  prepare_load(sequence, restore_tokens, previous_device_cached_blocks);
-  save(sequence);
+  prepare_load(sequence, restore_tokens, previous_device_cached_blocks, batch);
+  save(sequence,
+       /*defer_checkpoint=*/layerwise_host_offload_ &&
+           sequence->is_prefill_stage());
 }
 
 bool HostKVConnector::has_pending() const {
@@ -407,7 +413,8 @@ void HostKVConnector::trim(Sequence* sequence,
 void HostKVConnector::prepare_load(
     Sequence* sequence,
     size_t restore_tokens,
-    const std::map<BlockType, size_t>& previous_device_cached_blocks) {
+    const std::map<BlockType, size_t>& previous_device_cached_blocks,
+    PrefillRestoreBatch* batch) {
   const int32_t dp_rank = sequence->dp_rank();
   KVCacheState& hbm_state = sequence->kv_state();
   KVCacheState& host_state = sequence->host_kv_state();
@@ -490,6 +497,9 @@ void HostKVConnector::prepare_load(
           // Reference counts do not indicate whether a destination is
           // initialized.
           queue_restore(host_block, hbm_block, type);
+          if (batch) {
+            batch->record(*sequence, type, block_index, hbm_block);
+          }
         }
       }
     }
@@ -615,7 +625,29 @@ void HostKVConnector::match(Sequence* sequence) {
 
 HostCacheRestorePoint HostKVConnector::select_load(
     Sequence* sequence,
-    size_t max_copy_units) const {
+    size_t max_copy_units,
+    const PrefillRestoreSources* sources) const {
+  if (!sources) {
+    return fit_load(sequence, max_copy_units);
+  }
+  auto selected = fit_load(sequence, std::numeric_limits<size_t>::max());
+  while (selected.copy_units > 0) {
+    const size_t shared =
+        sources->shared_units(*sequence,
+                              device_managers_.at(sequence->dp_rank()),
+                              selected.restore_target_tokens);
+    selected.copy_units -= std::min(selected.copy_units, shared);
+    if (selected.copy_units <= max_copy_units) {
+      break;
+    }
+    // A shorter SWA restore can need a different window of pages.
+    selected = fit_load(sequence, max_copy_units + shared);
+  }
+  return selected;
+}
+
+HostCacheRestorePoint HostKVConnector::fit_load(Sequence* sequence,
+                                                size_t max_copy_units) const {
   CHECK(sequence != nullptr);
   const size_t restore_tokens = sequence->kv_cache_tokens_num();
 
@@ -786,11 +818,14 @@ bool HostKVConnector::cancel_load(Sequence* sequence) {
 }
 
 void HostKVConnector::submit_for_batch(BatchGroup& batches) {
-  if (loading_sequences_.empty()) {
+  if (loading_sequences_.empty() && !layerwise_host_offload_) {
     return;
   }
   for (size_t rank = 0; rank < batches.size(); ++rank) {
     Batch& batch = batches[rank];
+    if (layerwise_host_offload_) {
+      prepare_prefill_writeback(static_cast<int32_t>(rank), batch);
+    }
     std::vector<BlockTransferInfo> mappings;
     std::vector<LoadingSequence> restoring;
     for (Sequence* sequence : batch.sequence_plan().sequences()) {
@@ -813,6 +848,19 @@ void HostKVConnector::submit_for_batch(BatchGroup& batches) {
       }
     }
     if (!mappings.empty()) {
+      if (restoring.size() > 1) {
+        // Each sequence carries a complete mapping until the batch is final:
+        // the original donor may be cancelled or omitted before submission.
+        std::unordered_map<BlockType, std::unordered_set<int32_t>> destinations;
+        std::erase_if(mappings, [&](const BlockTransferInfo& mapping) {
+          return !destinations[mapping.block_type]
+                      .insert(mapping.dst_block_id)
+                      .second;
+        });
+      }
+      VLOG(1) << "[HostKV][BatchRestore] batch_id=" << batch.batch_id()
+              << " dp_rank=" << rank << " sequences=" << restoring.size()
+              << " mappings=" << mappings.size();
       batch.require_host_restore();
       submit_loads(static_cast<int32_t>(rank),
                    batch.batch_id(),
@@ -822,7 +870,87 @@ void HostKVConnector::submit_for_batch(BatchGroup& batches) {
   }
 }
 
-void HostKVConnector::save(Sequence* sequence) {
+void HostKVConnector::prepare_prefill_writeback(int32_t dp_rank, Batch& batch) {
+  const auto* host = host_manager(dp_rank);
+  if (!host || !host->options().enable_prefix_cache()) {
+    return;
+  }
+  std::vector<HostWritebackBlock> mappings;
+  std::vector<Block> sources;
+  WriteCompletion write{dp_rank, /*success=*/true, {}, {}, nullptr};
+  for (size_t row = 0; row < batch.sequence_plan().size(); ++row) {
+    const auto [seq, budget] = batch.sequence_plan()[row];
+    if (!seq->is_prefill_stage() || seq->is_graph_warmup()) {
+      continue;
+    }
+    const auto& device = seq->kv_state();
+    auto& staging = seq->host_kv_state();
+    const size_t ready = device.kv_cache_tokens_num();
+    const size_t end =
+        std::min<size_t>(seq->num_prompt_tokens(), ready + budget);
+    for (const auto& [type, entry] : host->leaf_entries()) {
+      const auto pages = device.blocks(type);
+      auto& slots = *staging.mutable_blocks(type);
+      if (slots.empty() || pages.empty()) {
+        continue;
+      }
+      const size_t width = entry.leaf->block_size();
+      const auto claim = [&](size_t index,
+                             const Block& source,
+                             const uint8_t* hash) {
+        Block& slot = slots[index];
+        if (!source.is_valid() || slot.ref_count() != 1) {
+          return;
+        }
+        slot.set_hash_value(hash);
+        mappings.emplace_back(HostWritebackBlock{source.id(), slot.id(), type});
+        sources.emplace_back(source);
+        write.host_blocks.emplace_back(std::move(slot));
+        write.block_types.emplace_back(type);
+      };
+      if (type == BlockType::LINEAR) {
+        // This checkpoint belongs to the previous chunk. With no spare device
+        // slot the current forward overwrites its only live copy.
+        if (ready == 0 || ready % width != 0 || is_loading(seq)) {
+          continue;
+        }
+        const size_t checkpoint = ready / width;
+        if (checkpoint > slots.size() ||
+            slots[checkpoint - 1].ref_count() != 1) {
+          continue;
+        }
+        seq->update_linear_state_hashes(width);
+        claim(checkpoint - 1,
+              pages.front(),
+              seq->linear_state_hashes()[checkpoint - 1].data);
+        continue;
+      }
+      const auto hashes = seq->block_hashes(
+          width, entry.leaf->options().num_lookahead_tokens());
+      const size_t count =
+          std::min({end / width, pages.size(), slots.size(), hashes.size()});
+      for (size_t i = ready / width; i < count; ++i) {
+        claim(i, pages[i], hashes[i].data);
+      }
+    }
+  }
+  if (mappings.empty()) {
+    return;
+  }
+  // Keep both endpoints until a real forward result has been collected. A
+  // discarded, unexecuted batch only releases its reservation.
+  write.lease = std::make_shared<KVCacheBlockLease>(std::move(sources));
+  VLOG(1) << "[HostKV][PrefillWriteback] batch_id=" << batch.batch_id()
+          << " dp_rank=" << dp_rank << " mappings=" << mappings.size();
+  batch.set_host_writeback(
+      std::move(mappings),
+      [this, write = std::move(write), tracked = transfers_.track()]() mutable {
+        std::lock_guard lock(completion_mutex_);
+        completed_writes_.emplace_back(std::move(write));
+      });
+}
+
+void HostKVConnector::save(Sequence* sequence, bool defer_checkpoint) {
   if (is_loading(sequence)) {
     return;
   }
@@ -840,7 +968,8 @@ void HostKVConnector::save(Sequence* sequence) {
     std::vector<Block>* host_blocks = host_state.mutable_blocks(type);
     const size_t block_size = entry.leaf->block_size();
     if (type == BlockType::LINEAR) {
-      if (!sequence->is_prefill_stage() || hbm_blocks->size() < 2) {
+      if (defer_checkpoint || !sequence->is_prefill_stage() ||
+          hbm_blocks->size() < 2) {
         continue;
       }
       const size_t checkpoint_count =

@@ -49,6 +49,7 @@ limitations under the License.
 #include "framework/request/sequence.h"
 #include "framework/request/stopping_checker.h"
 #include "framework/sampling/sampling_params.h"
+#include "tests/core/kv_cache/prefix_copy_recorder.h"
 
 namespace xllm {
 
@@ -325,64 +326,6 @@ class RecordingHostRestoreCoordinator final : public KVTransferCoordinatorBase {
   bool deferred_;
   std::vector<PendingCopy> pending_copies_;
   std::vector<BlockTransferInfo> dispatched_infos_;
-};
-
-class PrefixCopyRecorder final : public KVTransferCoordinatorBase {
- public:
-  explicit PrefixCopyRecorder(bool delay_load = false)
-      : delay_load_(delay_load) {}
-  void finish_load() {
-    pending_load_.setValue(static_cast<uint32_t>(loads_.size()));
-  }
-
-  std::vector<folly::SemiFuture<uint32_t>> transfer_kv_blocks(
-      uint32_t dp_rank,
-      const std::vector<BlockTransferInfo>& infos) override {
-    write_dp = dp_rank;
-    writes_ = infos;
-    return completed(infos.size());
-  }
-
-  std::vector<folly::SemiFuture<uint32_t>> transfer_kv_blocks(
-      uint32_t dp_rank,
-      uint64_t /*batch_id*/,
-      const std::vector<BlockTransferInfo>& infos) override {
-    load_dp = dp_rank;
-    loads_ = infos;
-    if (delay_load_) {
-      std::vector<folly::SemiFuture<uint32_t>> results;
-      results.emplace_back(pending_load_.getSemiFuture());
-      return results;
-    }
-    return completed(infos.size());
-  }
-
-  void prefetch_from_storage(
-      uint32_t /*dp_rank*/,
-      std::shared_ptr<const StoragePrefetchRequest> /*request*/,
-      PrefetchResult::StopPredicate /*stop_requested*/,
-      PrefetchResult::DoneCallback /*done*/) override {
-    ADD_FAILURE() << "Host prefix reuse must not read remote storage.";
-  }
-
-  const std::vector<BlockTransferInfo>& writes() const { return writes_; }
-  const std::vector<BlockTransferInfo>& loads() const { return loads_; }
-
-  int32_t write_dp = -1;
-  int32_t load_dp = -1;
-
- private:
-  bool delay_load_;
-  folly::Promise<uint32_t> pending_load_;
-  static std::vector<folly::SemiFuture<uint32_t>> completed(size_t count) {
-    std::vector<folly::SemiFuture<uint32_t>> results;
-    results.reserve(1);
-    results.emplace_back(folly::makeSemiFuture(static_cast<uint32_t>(count)));
-    return results;
-  }
-
-  std::vector<BlockTransferInfo> writes_;
-  std::vector<BlockTransferInfo> loads_;
 };
 
 class FakePrefetchCoordinator final : public KVTransferCoordinatorBase {
@@ -1127,6 +1070,97 @@ TEST_F(CacheTierManagerTest,
   pool.drain_prefetch_completions();
   EXPECT_EQ(sequence.kv_state().num_cached_blocks(BlockType::KV), 4u);
   pool.deallocate(&sequence);
+}
+
+TEST_F(CacheTierManagerTest,
+       SharesOnlyReadOnlyRestorePagesWithinOnePrefillBatch) {
+  auto transfer = std::make_shared<RecordingHostRestoreCoordinator>();
+  auto options = make_flat_kv_options();
+  options.num_blocks(5).host_num_blocks(12).block_size(128);
+  BlockManagerPool pool(
+      options, 1, nullptr, std::nullopt, std::nullopt, transfer);
+  std::vector<int32_t> tokens(257, 5);
+  seed_host_prefix(CacheTierTestPeer::host_leaves(pool).at(BlockType::KV).leaf,
+                   tokens);
+  Sequence first = make_test_sequence(0, tokens);
+  tokens.back() = 7;
+  Sequence second = make_test_sequence(1, tokens);
+  pool.begin_prefix_batch();
+  size_t budget = 2;
+  for (Sequence* seq : {&first, &second}) {
+    pool.prepare_prefix_consumer(seq);
+    pool.allocate_shared(seq);
+    const auto selected = pool.select_host_cache_restore(seq, budget);
+    ASSERT_EQ(selected.restore_target_tokens, 256u);
+    ASSERT_LE(selected.copy_units, budget);
+    budget -= selected.copy_units;
+    pool.trim_host_cache(seq, selected);
+    EXPECT_EQ(pool.check_cache_capacity({{seq, 257}},
+                                        CacheCapacityCheck::AVAILABLE_CAPACITY),
+              CacheCapacityStatus::CAN_ATTEMPT);
+    ASSERT_TRUE(pool.allocate(seq, 257));
+  }
+  EXPECT_EQ(budget, 0u);
+  const auto a = first.kv_state().blocks(BlockType::KV);
+  const auto b = second.kv_state().blocks(BlockType::KV);
+  ASSERT_EQ(a.size(), 3u);
+  ASSERT_EQ(b.size(), 3u);
+  EXPECT_EQ(a[0].id(), b[0].id());
+  EXPECT_EQ(a[1].id(), b[1].id());
+  EXPECT_NE(a[2].id(), b[2].id());
+  BatchGroup batch = BatchFactory(1).create_batches({&first, &second}, {1, 1});
+  pool.transfer_blocks(batch);
+  pool.bind_prefix_batch(batch);
+  ASSERT_EQ(transfer->batch_id(), batch[0].batch_id());
+  ASSERT_EQ(transfer->dispatched_infos().size(), 2u);
+  EXPECT_EQ(transfer->dispatched_infos()[0].dst_block_id, a[0].id());
+  EXPECT_EQ(transfer->dispatched_infos()[1].dst_block_id, a[1].id());
+  pool.drain_prefetch_completions();
+  pool.deallocate_without_cache(&first);
+  pool.deallocate_without_cache(&second);
+}
+
+TEST_F(CacheTierManagerTest,
+       PrefillWritesPublishAfterForwardAndSaveTheOldLiveSlot) {
+  auto options = make_flat_kv_linear_options();
+  options.layerwise_host_offload(true).linear_state_num_slots(2);
+  BlockManagerPool pool(options);
+  const auto& host = CacheTierTestPeer::host_leaves(pool);
+  const std::vector<int32_t> tokens(257, 31);
+  Sequence seq = make_test_sequence(0, tokens);
+  int32_t live_slot = -1;
+  for (size_t chunk = 0; chunk < 2; ++chunk) {
+    ASSERT_TRUE(pool.allocate(&seq, (chunk + 1) * 128));
+    ASSERT_EQ(seq.kv_state().num_blocks(BlockType::LINEAR), 1u);
+    if (chunk == 0) {
+      live_slot = seq.get_linear_state_slot_id();
+    } else {
+      EXPECT_EQ(seq.get_linear_state_slot_id(), live_slot);
+    }
+    BatchGroup batch = BatchFactory(1).create_batches({&seq}, {128});
+    pool.transfer_blocks(batch);
+    // Input preparation advances the scheduling cursor before the Worker has
+    // written any bytes. Only a real output may publish that chunk's pages.
+    seq.kv_state().set_kv_cache_tokens_num((chunk + 1) * 128);
+    batch[0].process_sample_output(RawForwardOutput{},
+                                   BatchOutputAction::RESERVE_PENDING);
+    pool.drain_prefetch_completions();
+    EXPECT_EQ(host.at(BlockType::KV).leaf->num_blocks_in_prefix_cache(),
+              chunk * 8);
+    EXPECT_EQ(host.at(BlockType::LINEAR).leaf->num_blocks_in_prefix_cache(),
+              0u);
+    batch[0].process_sample_output(RawForwardOutput{},
+                                   BatchOutputAction::COMMIT_PENDING);
+    pool.drain_prefetch_completions();
+    EXPECT_EQ(host.at(BlockType::KV).leaf->num_blocks_in_prefix_cache(),
+              (chunk + 1) * 8);
+    EXPECT_EQ(host.at(BlockType::LINEAR).leaf->num_blocks_in_prefix_cache(),
+              chunk);
+  }
+  auto checkpoints = host.at(BlockType::LINEAR).leaf->prefix_cache_entries();
+  ASSERT_EQ(checkpoints.size(), 1u);
+  EXPECT_EQ(checkpoints.front().hash, seq.linear_state_hashes()[0]);
+  pool.deallocate_without_cache(&seq);
 }
 
 TEST_F(CacheTierManagerTest, BatchRestoresOnlyItsSequencesAndRetiresEachLease) {
@@ -2912,7 +2946,7 @@ TEST_F(CacheTierManagerTest,
 }
 
 TEST_F(CacheTierManagerTest, HostKVConnectorSavesAndLoadsAcrossDeviceReuse) {
-  auto transfer = std::make_shared<PrefixCopyRecorder>();
+  auto transfer = std::make_shared<test::PrefixCopyRecorder>();
   BlockManagerPool pool(make_flat_kv_options(),
                         /*dp_size=*/1,
                         /*page_allocator=*/nullptr,
@@ -2966,7 +3000,8 @@ TEST_F(CacheTierManagerTest, HostKVConnectorSavesAndLoadsAcrossDeviceReuse) {
 
 TEST_F(CacheTierManagerTest,
        SharedHostSlotSurvivesCrossDpRestoreUntilLastReader) {
-  auto transfer = std::make_shared<PrefixCopyRecorder>(/*delay_load=*/true);
+  auto transfer =
+      std::make_shared<test::PrefixCopyRecorder>(/*delay_load=*/true);
   auto options = make_flat_kv_options();
   auto journal = std::make_shared<KVCacheEventJournal>();
   // Slot zero is reserved, so the shared Host pool has one usable slot.

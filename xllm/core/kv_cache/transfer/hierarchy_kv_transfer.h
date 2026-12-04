@@ -109,6 +109,12 @@ class HierarchyKVTransfer final {
       Slice<BlockTransferInfo>& block_transfer_info);
   void bind_load_synchronizer(ModelParamsView& params,
                               CacheRole role = CacheRole::TARGET);
+#if defined(USE_NPU)
+  std::shared_ptr<FabricPrefillWriteback> start_prefill_writeback(
+      CacheRole role,
+      ModelParamsView& params,
+      const Stream& producer);
+#endif
 
  private:
   using CacheHandle = uint32_t;

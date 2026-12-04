@@ -339,6 +339,7 @@ class UnifiedPolicy : public SchedulerPolicy {
   size_t get_needed_copy_block_num(
       const std::vector<std::shared_ptr<Request>>& requests,
       const std::vector<size_t>& per_request_copy_units,
+      const PrefillRestoreEstimate& estimate,
       double full_h2d_transfer_time,
       double full_restore_exec_time,
       size_t full_copy_units,

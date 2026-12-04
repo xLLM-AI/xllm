@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <optional>
 #include <string>
 #include <utility>
@@ -33,6 +34,9 @@ limitations under the License.
 #include "framework/request/sequence.h"
 
 namespace xllm {
+
+class PrefillRestoreEstimate;
+class PrefillRestoreSources;
 
 // The cache capacity check result. CAN_ATTEMPT is advisory: allocation
 // may still fail because observations are sampled and resources can race.
@@ -166,10 +170,21 @@ class KVCacheManager {
   }
   virtual HostCacheRestorePoint select_host_cache_restore(
       Sequence* sequence,
-      size_t /*max_copy_units*/) {
+      size_t max_copy_units,
+      const PrefillRestoreSources* /*sources*/ = nullptr) {
+    const size_t units = sequence->host_cache_copy_units();
+    if (units && units <= max_copy_units) {
+      return {sequence->kv_cache_tokens_num(), units};
+    }
     return HostCacheRestorePoint{
         /*restore_target_tokens=*/sequence->kv_state().kv_cache_tokens_num(),
         /*copy_units=*/0};
+  }
+  virtual HostCacheRestorePoint estimate_host_cache_restore(
+      Sequence* sequence,
+      PrefillRestoreEstimate& estimate) {
+    return select_host_cache_restore(sequence,
+                                     std::numeric_limits<size_t>::max());
   }
   virtual void trim_host_cache(Sequence* sequence,
                                const HostCacheRestorePoint& selected_restore) {

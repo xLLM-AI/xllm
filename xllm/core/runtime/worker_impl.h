@@ -356,6 +356,10 @@ class WorkerImpl {
   torch::Tensor remap_logits_indices(const torch::Tensor& logits_indices,
                                      const ParallelInput& parallel_input,
                                      const torch::Tensor& hidden_states) const;
+  ModelOutput forward_model(const torch::Tensor& tokens,
+                            const torch::Tensor& positions,
+                            ModelParamsView& params);
+
   // Prepare (reset/restore/direct-read) the recurrent slots on the caller's
   // current stream. Overlap callers must use compute_stream_ after the
   // preceding forward.

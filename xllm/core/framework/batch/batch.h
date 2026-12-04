@@ -56,6 +56,11 @@ class Batch final {
 
   uint64_t batch_id() const { return state_.batch_id(); }
 
+  void set_host_writeback(std::vector<HostWritebackBlock> blocks,
+                          std::function<void()> complete) {
+    state_.set_host_writeback(std::move(blocks), std::move(complete));
+  }
+  void require_host_restore() { state_.require_host_restore(); }
   void retain_prefix_producer(std::shared_ptr<KVCacheBlockLease> lease) {
     state_.retain_prefix_producer(std::move(lease));
   }

@@ -22,7 +22,14 @@ limitations under the License.
 
 namespace xllm {
 
-class NPULayerSynchronizerImpl {
+// Model-side notification shared by consumers of completed layer output.
+class NPULayerEventRecorder {
+ public:
+  virtual ~NPULayerEventRecorder() = default;
+  virtual bool record_event(int64_t layer_index, int32_t device_index) = 0;
+};
+
+class NPULayerSynchronizerImpl : public NPULayerEventRecorder {
  public:
   NPULayerSynchronizerImpl(const int64_t num_layers,
                            const int32_t timeout = -1);
@@ -32,7 +39,7 @@ class NPULayerSynchronizerImpl {
   std::atomic<bool>* get_event_flag(const int64_t layer_index);
   bool synchronize_layer(const int64_t layer_index);
   bool wait_layer_on_current_stream(int64_t layer_index);
-  bool record_event(const int64_t layer_index, const int32_t device_index);
+  bool record_event(int64_t layer_index, int32_t device_index) override;
   // Unblock all pending synchronize_layer spins and make them report failure.
   void abort();
   uint32_t get_event_size() { return events_.size(); };
