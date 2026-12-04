@@ -263,7 +263,7 @@ RawForwardOutput original_output() {
 
 TEST(TransportCodecTest, BlockTransferRoundTripPreservesBatchAndHash) {
   const std::vector<BlockTransferInfo> blocks{
-      make_block(/*src_id=*/7, TransferType::D2H2G, BlockType::LINEAR)};
+      make_block(/*src_id=*/7, TransferType::D2H, BlockType::LINEAR)};
   proto::BlockTransferInfos encoded;
   ASSERT_TRUE(block_transfer_info_to_proto(/*batch_id=*/42, blocks, &encoded));
 
@@ -274,7 +274,7 @@ TEST(TransportCodecTest, BlockTransferRoundTripPreservesBatchAndHash) {
   ASSERT_EQ(decoded.size(), 1);
   EXPECT_EQ(decoded[0].src_block_id, 7);
   EXPECT_EQ(decoded[0].dst_block_id, 11);
-  EXPECT_EQ(decoded[0].transfer_type, TransferType::D2H2G);
+  EXPECT_EQ(decoded[0].transfer_type, TransferType::D2H);
   EXPECT_EQ(decoded[0].block_type, BlockType::LINEAR);
   EXPECT_EQ(
       std::memcmp(
@@ -324,6 +324,49 @@ TEST(TransportCodecTest, InvalidBlockTransferEncodePreservesDestination) {
         /*batch_id=*/42, invalid, &destination));
     EXPECT_EQ(destination.SerializeAsString(), original);
   }
+}
+
+TEST(TransportCodecTest,
+     StoreLookupSkipsMissingCheckpointAndStopsAtFirstKvHole) {
+  StoragePrefetchRequest candidates;
+  const uint8_t hash[XXH3_128BITS_HASH_VALUE_LEN]{};
+  for (int i = 0; i < 8; ++i) {
+    candidates.transfer_infos.emplace_back(
+        -1,
+        i,
+        hash,
+        TransferType::G2H,
+        i % 2 == 0 ? BlockType::KV : BlockType::LINEAR);
+  }
+  candidates.units = {{1, 2, true}, {3, 4, true}, {5, 6, true}, {7, 8, true}};
+  const auto selected =
+      candidates.select_present_prefix({1, 0, 1, 1, 0, 1, 1, 1});
+  ASSERT_TRUE(selected.valid());
+  ASSERT_EQ(selected.units.size(), 2);
+  EXPECT_TRUE(selected.units[0].has_non_gated);
+  EXPECT_EQ(selected.units[0].end, selected.units[0].gated_end);
+  ASSERT_EQ(selected.transfer_infos.size(), 3);
+  EXPECT_EQ(selected.transfer_infos[0].dst_block_id, 0);
+  EXPECT_EQ(selected.transfer_infos[1].dst_block_id, 2);
+  EXPECT_EQ(selected.transfer_infos[2].dst_block_id, 3);
+}
+
+TEST(TransportCodecTest, PutAddressesItsDestinationByHash) {
+  auto info = make_block(7, TransferType::H2G);
+  info.dst_block_id = -1;
+  proto::BlockTransferInfos encoded;
+  ASSERT_TRUE(block_transfer_info_to_proto({info}, &encoded));
+  std::vector<BlockTransferInfo> decoded;
+  uint64_t batch_id = 0;
+  ASSERT_TRUE(proto_to_block_transfer_info(encoded, decoded, &batch_id));
+  ASSERT_EQ(decoded.size(), 1u);
+  EXPECT_EQ(decoded[0].src_block_id, 7);
+  EXPECT_EQ(decoded[0].dst_block_id, -1);
+  EXPECT_EQ(decoded[0].transfer_type, TransferType::H2G);
+  EXPECT_EQ(
+      std::memcmp(
+          info.hash_key, decoded[0].hash_key, XXH3_128BITS_HASH_VALUE_LEN),
+      0);
 }
 
 TEST(TransportCodecTest, PrefetchRoundTripAcceptsUnusedSourceBlock) {

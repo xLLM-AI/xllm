@@ -46,6 +46,8 @@ class RpcChannel final : public CommChannel {
 
   bool allocate_kv_cache(const KVCacheShape& kv_cache_shape) override;
 
+  void get_store_key_layout(proto::StoreKeyLayout* layout) override;
+
   bool get_cache_info(uint64_t& cluster_id,
                       std::string& addr,
                       uint16_t& port) override;

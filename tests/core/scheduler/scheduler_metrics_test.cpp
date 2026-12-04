@@ -25,7 +25,7 @@ limitations under the License.
 
 #include "common/metrics.h"
 #include "core/kv_cache/layout/static_kv_layout.h"
-#include "core/kv_cache/manager/block_manager_pool.h"
+#include "core/kv_cache/manager/kv_cache_manager.h"
 #include "framework/request/request.h"
 #include "framework/request/request_state.h"
 
@@ -42,10 +42,10 @@ class SchedulerMetricsTestPeer final {
 
 namespace {
 
-std::unique_ptr<BlockManagerPool> make_block_manager_pool(int32_t dp_size = 1) {
-  BlockManagerPool::Options options;
+std::unique_ptr<KVCacheManager> make_kv_cache_manager(int32_t dp_size = 1) {
+  KVCacheManager::Options options;
   options.num_blocks(8).block_size(2).enable_prefix_cache(false);
-  return std::make_unique<BlockManagerPool>(options, dp_size);
+  return std::make_unique<KVCacheManager>(options, dp_size);
 }
 
 std::shared_ptr<Request> make_request() {
@@ -78,7 +78,7 @@ std::shared_ptr<Request> make_request() {
 }  // namespace
 
 TEST(SchedulerMetricsTest, CollectsAndDrainsLatencySamples) {
-  auto block_manager = make_block_manager_pool();
+  auto block_manager = make_kv_cache_manager();
   SchedulerMetrics metrics(block_manager.get(),
                            /*dp_size=*/1,
                            /*num_speculative_tokens=*/0,
@@ -117,7 +117,7 @@ TEST(SchedulerMetricsTest, CollectsAndDrainsLatencySamples) {
 }
 
 TEST(SchedulerMetricsTest, SkipsRecentSamplesWhenCollectionDisabled) {
-  auto block_manager = make_block_manager_pool();
+  auto block_manager = make_kv_cache_manager();
   SchedulerMetrics metrics(block_manager.get(),
                            /*dp_size=*/1,
                            /*num_speculative_tokens=*/0,
@@ -141,7 +141,7 @@ TEST(SchedulerMetricsTest, SkipsRecentSamplesWhenCollectionDisabled) {
 }
 
 TEST(SchedulerMetricsTest, SharedArenaCountsFullTailsAndKeepsLinearState) {
-  BlockManagerPool::Options options;
+  KVCacheManager::Options options;
   options.num_blocks(18)
       .block_size(2)
       .enable_prefix_cache(false)
@@ -149,7 +149,7 @@ TEST(SchedulerMetricsTest, SharedArenaCountsFullTailsAndKeepsLinearState) {
       .linear_state_num_slots(18)
       .enable_shared_kv_cache(true)
       .shared_linear_state_slots(2);
-  BlockManagerPool block_manager(options);
+  KVCacheManager block_manager(options);
   SchedulerMetrics metrics(&block_manager, 1, 0, false);
   std::shared_ptr<Request> request = make_request();
   Sequence* sequence = request->sequences().front().get();
@@ -176,7 +176,7 @@ TEST(SchedulerMetricsTest, SharedSlabCountsPayloadBytesAndPartialFullTails) {
   spec.linear_layer_ids = {1, 2};
   const StaticKVLayout layout(spec);
   spec.num_slabs = layout.num_reserved_slabs() + 8;
-  BlockManagerPool::Options options;
+  KVCacheManager::Options options;
   options.num_blocks(64)
       .block_size(2)
       .enable_prefix_cache(false)
@@ -184,7 +184,7 @@ TEST(SchedulerMetricsTest, SharedSlabCountsPayloadBytesAndPartialFullTails) {
       .linear_state_num_slots(64)
       .enable_shared_kv_cache(true)
       .shared_layout(std::make_shared<const StaticKVLayout>(std::move(spec)));
-  BlockManagerPool block_manager(options);
+  KVCacheManager block_manager(options);
   SchedulerMetrics metrics(&block_manager, 1, 0, false);
   std::shared_ptr<Request> request = make_request();
   Sequence* sequence = request->sequences().front().get();

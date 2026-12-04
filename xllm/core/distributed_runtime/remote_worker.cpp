@@ -67,6 +67,10 @@ bool RemoteWorker::wait_for_server_ready(const std::string& server_address) {
   return true;
 }
 
+void RemoteWorker::get_store_key_layout(proto::StoreKeyLayout* layout) {
+  transport_->get_store_key_layout(layout);
+}
+
 void RemoteWorker::get_cache_info(uint64_t& cluster_id,
                                   std::string& addr,
                                   uint16_t& port) {

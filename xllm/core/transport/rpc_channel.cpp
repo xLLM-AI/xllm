@@ -97,6 +97,13 @@ bool RpcChannel::allocate_kv_cache(const KVCacheShape& kv_cache_shape) {
   return true;
 }
 
+void RpcChannel::get_store_key_layout(proto::StoreKeyLayout* layout) {
+  proto::Empty req;
+  brpc::Controller cntl;
+  stub_->GetStoreKeyLayout(&cntl, &req, layout, nullptr);
+  CHECK(!cntl.Failed()) << cntl.ErrorText();
+}
+
 bool RpcChannel::get_cache_info(uint64_t& cluster_id,
                                 std::string& addr,
                                 uint16_t& port) {
@@ -745,6 +752,7 @@ void TransferBlocksClosure::Run() {
   } else {
     promise.setValue(response.success_cnt());
   }
+  return;
 }
 
 }  // namespace xllm

@@ -608,7 +608,7 @@ TEST_F(MTPHostOffloadTest, UnifiedTransferRoundTripUsesSharedSynchronizer) {
 
   BlockTransferInfo offload_info(kSourceBlockId, /*dst_block_id=*/0);
   offload_info.block_type = BlockType::KV;
-  offload_info.transfer_type = TransferType::D2H2G;
+  offload_info.transfer_type = TransferType::D2H;
   EXPECT_EQ(worker.transfer_kv_blocks(kBatchId, {offload_info}), 1U);
 
   BlockTransferInfo load_info(/*src_block_id=*/0, kDestinationBlockId);
@@ -677,7 +677,7 @@ TEST_F(MTPHostOffloadTest, D2HUsesSpeculativeWorkerExecutor) {
 
   BlockTransferInfo offload_info(kSourceBlockId, /*dst_block_id=*/0);
   offload_info.block_type = BlockType::KV;
-  offload_info.transfer_type = TransferType::D2H2G;
+  offload_info.transfer_type = TransferType::D2H;
   std::future<uint32_t> transfer_future =
       std::async(std::launch::async, [&worker, offload_info]() {
         return worker.transfer_kv_blocks(kBatchId, {offload_info});
@@ -745,7 +745,7 @@ TEST_F(MTPHostOffloadTest, Dsv4DraftSkipsUnsupportedCompressedBlockTypes) {
 
     offload_info.emplace_back(kSourceBlockId, /*dst_block_id=*/0);
     offload_info.back().block_type = block_type;
-    offload_info.back().transfer_type = TransferType::D2H2G;
+    offload_info.back().transfer_type = TransferType::D2H;
     load_info.emplace_back(/*src_block_id=*/0, kDestinationBlockId);
     load_info.back().block_type = block_type;
     load_info.back().transfer_type = TransferType::H2D;

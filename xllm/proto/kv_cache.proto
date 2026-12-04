@@ -47,6 +47,16 @@ message KVCacheShape {
   bool shared_fabric_host_storage = 12;
 }
 
+// Immutable key prefixes registered by this Worker for Store reads. Each
+// physical object key appends the logical block's content hash.
+message StoreKeyLayout {
+  message Entry {
+    BlockType block_type = 1;
+    bytes key_prefix = 2;
+  }
+  repeated Entry entries = 1;
+}
+
 message AllocateKVCacheRequest {
   KVCacheShape kv_cache_shape = 1;
 }
@@ -68,7 +78,8 @@ enum TransferType {
   H2D = 1;
   D2G = 2;
   G2D = 3;
-  D2H2G = 4;
+  D2H = 4;
+  H2G = 5;
 }
 
 // Mirrors xllm::BlockType (core/kv_cache/block/block.h). Numeric values are

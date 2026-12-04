@@ -23,8 +23,50 @@ limitations under the License.
 
 #include "core/distributed_runtime/distributed_worker_manager.h"
 #include "core/distributed_runtime/kv_transfer_topology.h"
+#include "core/kv_cache/transfer/kv_cache_store.h"
+#include "core/runtime/options.h"
+#include "core/util/threadpool.h"
+#include "kv_cache.pb.h"
 
 namespace xllm {
+namespace {
+
+// A logical block may require multiple model domains and TP/KV shards.
+// Query their metadata together, independently of Worker data transfer batches.
+std::vector<uint8_t> lookup_blocks(
+    const std::map<BlockType, std::set<std::string>>& prefixes,
+    const std::vector<BlockTransferInfo>& blocks,
+    MooncakeStoreBackend& backend) {
+  std::vector<std::string> keys;
+  std::vector<size_t> offsets{0};
+  offsets.reserve(blocks.size() + 1);
+  for (const auto& block : blocks) {
+    const auto entries = prefixes.find(block.block_type);
+    if (entries != prefixes.end()) {
+      for (const auto& prefix : entries->second) {
+        keys.emplace_back(make_store_object_key(prefix, block));
+      }
+    }
+    offsets.push_back(keys.size());
+  }
+  std::vector<uint8_t> present(blocks.size(), 0);
+  if (keys.empty()) return present;
+  const auto hits = backend.exists(keys);
+  if (hits.size() != keys.size()) {
+    LOG(WARNING) << "Incomplete Store prefix lookup";
+    return present;
+  }
+  for (size_t i = 0; i < blocks.size(); ++i) {
+    const auto first = hits.begin() + offsets[i];
+    const auto last = hits.begin() + offsets[i + 1];
+    present[i] = first != last && std::all_of(first, last, [](int status) {
+                   return status == 1;
+                 });
+  }
+  return present;
+}
+
+}  // namespace
 
 KVTransferCoordinator::KVTransferCoordinator(
     Options options,
@@ -33,6 +75,67 @@ KVTransferCoordinator::KVTransferCoordinator(
       distributed_worker_manager_(std::move(distributed_worker_manager)) {
   CHECK_GT(options_.dp_size, 0);
   CHECK(distributed_worker_manager_ != nullptr);
+}
+
+KVTransferCoordinator::~KVTransferCoordinator() = default;
+
+void KVTransferCoordinator::initialize_store_lookup(
+    const runtime::Options& options) {
+  const auto& workers = distributed_worker_manager_->get_worker_clients();
+  CHECK(!workers.empty() && workers.size() % options_.dp_size == 0);
+  const size_t workers_per_dp = workers.size() / options_.dp_size;
+  store_key_prefixes_.resize(options_.dp_size);
+  for (size_t rank = 0; rank < workers.size(); ++rank) {
+    proto::StoreKeyLayout layout;
+    workers[rank]->get_store_key_layout(&layout);
+    auto& prefixes = store_key_prefixes_[rank / workers_per_dp];
+    for (const auto& entry : layout.entries()) {
+      prefixes[static_cast<BlockType>(entry.block_type())].insert(
+          entry.key_prefix());
+    }
+  }
+  MooncakeStoreBackendConfig config;
+  config.localhost_name =
+      make_store_local_hostname(options.store_local_hostname(), workers.size());
+  config.metadata_server = options.store_metadata_server();
+  config.protocol = options.store_protocol();
+  if (config.protocol == "rdma")
+    config.rdma_devices = options.store_rdma_devices();
+  config.master_server_address = options.store_master_server_address();
+  store_metadata_ = std::make_unique<MooncakeStoreBackend>();
+  CHECK(store_metadata_->init(config, {}))
+      << "Failed to initialize Store prefix lookup";
+  lookup_thread_ = std::make_unique<ThreadPool>(1, false, "GlobalKV.lookup");
+}
+
+void KVTransferCoordinator::lookup_prefix(
+    uint32_t dp_rank,
+    std::shared_ptr<const StoragePrefetchRequest> candidates,
+    PrefetchResult::StopPredicate stop_requested,
+    LookupDone done) {
+  CHECK(lookup_thread_);
+  lookup_thread_->schedule([this,
+                            dp_rank,
+                            candidates = std::move(candidates),
+                            stop = std::move(stop_requested),
+                            done = std::move(done),
+                            timer = Timer()]() {
+    auto present = std::make_shared<StoragePrefetchRequest>();
+    if (!stop()) {
+      const auto block_hits = lookup_blocks(store_key_prefixes_.at(dp_rank),
+                                            candidates->transfer_infos,
+                                            *store_metadata_);
+      if (!stop() &&
+          (!options_.prefetch_timeout_ms ||
+           timer.elapsed_milliseconds() < options_.prefetch_timeout_ms)) {
+        *present = candidates->select_present_prefix(block_hits);
+      }
+    }
+    VLOG(1) << "[GlobalKV][Lookup] dp_rank=" << dp_rank
+            << ", candidates=" << candidates->units.size()
+            << ", present=" << present->units.size();
+    done(std::move(present));
+  });
 }
 
 bool KVTransferCoordinator::pull_kv_blocks(

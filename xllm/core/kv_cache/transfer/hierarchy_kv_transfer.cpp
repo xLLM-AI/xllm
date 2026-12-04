@@ -192,8 +192,8 @@ bool HierarchyKVTransfer::finalize_registration() {
         << "All KV cache domains must share one producer stream in phase two.";
   }
 
+  HostKVTransferConfig config;
   if (options_.host_blocks_factor() > 1.0) {
-    HostKVTransferConfig config;
     config.layer_copy_batches = options_.layers_wise_copy_batchs();
 #if defined(USE_NPU)
     if (options_.enable_fabric_host_kv()) {
@@ -249,12 +249,22 @@ bool HierarchyKVTransfer::finalize_registration() {
       CHECK(!domain.store_key_component.empty())
           << "Mooncake Store requires a cache key component.";
       for (auto& [block_type, host_cache] : domain.host_caches_by_type) {
-        store_index[block_type].emplace_back(
-            HostCacheStoreEntry{domain.handle,
-                                domain.store_key_component,
-                                host_cache.get(),
-                                domain.enable_mla,
-                                domain.role == CacheRole::TARGET});
+        HostCacheStoreEntry entry{domain.handle,
+                                  domain.store_key_component,
+                                  host_cache.get(),
+                                  domain.enable_mla,
+                                  domain.role == CacheRole::TARGET};
+#if defined(USE_NPU)
+        if (config.fabric_allocator && config.fabric_allocator->is_shared()) {
+          for (const auto& [role, tensor] :
+               host_cache->get_block_type_tensors(block_type)) {
+            if (!config.fabric_allocator->binding(tensor).write_owner) {
+              entry.peer_restored_roles.insert(role);
+            }
+          }
+        }
+#endif
+        store_index[block_type].emplace_back(std::move(entry));
       }
     }
     KVCacheStoreInitConfig store_config;
@@ -292,6 +302,12 @@ bool HierarchyKVTransfer::finalize_registration() {
   }
   registration_finalized_ = true;
   return true;
+}
+
+void HierarchyKVTransfer::get_store_key_layout(
+    proto::StoreKeyLayout* layout) const {
+  CHECK(kv_cache_store_ != nullptr);
+  kv_cache_store_->get_store_key_layout(layout);
 }
 
 void HierarchyKVTransfer::shutdown() {
@@ -512,7 +528,16 @@ uint32_t HierarchyKVTransfer::transfer_kv_blocks(
   CHECK(!shutdown_) << "Hierarchy KV cache transfer is shut down.";
   CHECK(!block_transfer_info.empty());
   switch (block_transfer_info.front().transfer_type) {
-    case TransferType::D2H2G:
+    case TransferType::H2G: {
+      CHECK(kv_cache_store_ != nullptr);
+      const uint32_t count = kv_cache_store_->batch_put(block_transfer_info);
+      VLOG(1) << "[Mooncake][OffloadPut] worker_rank="
+              << options_.store_worker_id()
+              << ", blocks=" << block_transfer_info.size()
+              << ", success=" << count;
+      return count;
+    }
+    case TransferType::D2H:
       return offload(block_transfer_info);
     case TransferType::H2D: {
       if (host_kv_transfer_ == nullptr) {
@@ -640,21 +665,6 @@ uint32_t HierarchyKVTransfer::offload(
   VLOG(1) << "[HostKV][OffloadComplete] blocks=" << block_transfer_info.size()
           << ", target_mappings=" << request.target_mappings.size()
           << ", draft_mappings=" << request.draft_mappings.size();
-  if (kv_cache_store_ != nullptr) {
-    const uint32_t put_count = kv_cache_store_->batch_put(block_transfer_info);
-    if (put_count != block_transfer_info.size()) {
-      LOG(WARNING) << "Mooncake BatchPut partially failed: " << put_count << "/"
-                   << block_transfer_info.size();
-    }
-    VLOG(1) << "[Mooncake][OffloadPut] worker_rank="
-            << options_.store_worker_id() << ", tp_rank=" << options_.tp_rank()
-            << ", tp_size=" << options_.tp_size()
-            << ", kv_split_size=" << options_.kv_split_size()
-            << ", kv_split_rank=" << options_.kv_split_rank()
-            << ", enable_mla=" << options_.enable_mla()
-            << ", blocks=" << block_transfer_info.size()
-            << ", success=" << put_count;
-  }
   return static_cast<uint32_t>(block_transfer_info.size());
 }
 

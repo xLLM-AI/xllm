@@ -19,6 +19,7 @@ limitations under the License.
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -28,6 +29,12 @@ limitations under the License.
 #include "util/slice.h"
 
 namespace xllm {
+namespace proto {
+class StoreKeyLayout;
+}
+
+std::string make_store_object_key(std::string prefix,
+                                  const BlockTransferInfo& block);
 
 struct HostCacheStoreEntry {
   uint32_t cache_handle = 0;
@@ -35,6 +42,8 @@ struct HostCacheStoreEntry {
   KVCache* cache = nullptr;
   bool enable_mla = false;
   bool is_target = true;
+  // Other Workers in this DP populate these shared Fabric tensor rows.
+  std::set<KVCacheTensorRole::Value> peer_restored_roles{};
 };
 
 using HostCacheStoreIndex =
@@ -60,6 +69,7 @@ class KVCacheStore final {
  public:
   KVCacheStore() = default;
   ~KVCacheStore();
+  void get_store_key_layout(proto::StoreKeyLayout* layout) const;
 
   bool init(const KVCacheStoreInitConfig& config,
             HostCacheStoreIndex store_index);
@@ -90,6 +100,7 @@ class KVCacheStore final {
     std::string key_prefix;
     std::vector<torch::Tensor> block_tensors;
     bool is_put_owner = false;
+    std::vector<size_t> local_read_indices;
   };
 
   struct PhysicalRequest {
@@ -120,8 +131,6 @@ class KVCacheStore final {
                                const std::string& schema_hash,
                                bool is_tp_replicated,
                                bool is_kv_split_cache) const;
-  std::string build_key(const StoreEntry& entry,
-                        const BlockTransferInfo& block_info) const;
   std::vector<PhysicalRequest> build_requests(
       Slice<BlockTransferInfo>& block_transfer_info) const;
   static std::vector<RequestGroup> group_requests(

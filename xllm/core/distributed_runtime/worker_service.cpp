@@ -951,6 +951,14 @@ void WorkerService::AllocateKVCacheWithTransfer(
   return;
 }
 
+void WorkerService::GetStoreKeyLayout(::google::protobuf::RpcController*,
+                                      const proto::Empty*,
+                                      proto::StoreKeyLayout* resp,
+                                      ::google::protobuf::Closure* done) {
+  brpc::ClosureGuard done_guard(done);
+  worker_->get_store_key_layout(resp);
+}
+
 void WorkerService::GetCacheInfo(::google::protobuf::RpcController* controller,
                                  const proto::Empty* req,
                                  proto::CacheInfo* resp,

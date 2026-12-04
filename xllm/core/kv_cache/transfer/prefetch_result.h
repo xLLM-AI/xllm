@@ -79,6 +79,32 @@ class StoragePrefetchRequest final {
                        });
   }
 
+  StoragePrefetchRequest select_present_prefix(
+      const std::vector<uint8_t>& present) const {
+    CHECK_EQ(present.size(), transfer_infos.size());
+    StoragePrefetchRequest selected;
+    size_t begin = 0;
+    for (const auto& unit : units) {
+      const auto gate = present.begin() + unit.gated_end;
+      if (std::find(present.begin() + begin, gate, 0) != gate) break;
+      auto& output = selected.transfer_infos;
+      output.insert(output.end(),
+                    transfer_infos.begin() + begin,
+                    transfer_infos.begin() + unit.gated_end);
+      const size_t gated_end = output.size();
+      const auto end = present.begin() + unit.end;
+      if (std::find(gate, end, 0) == end) {
+        output.insert(output.end(),
+                      transfer_infos.begin() + unit.gated_end,
+                      transfer_infos.begin() + unit.end);
+      }
+      // Retain the optional miss even if none of its destinations are sent.
+      selected.units.push_back({gated_end, output.size(), unit.has_non_gated});
+      begin = unit.end;
+    }
+    return selected;
+  }
+
   size_t unit_count() const { return units.size(); }
 
   size_t batch_count(size_t batch_size) const {

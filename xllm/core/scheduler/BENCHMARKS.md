@@ -1,7 +1,7 @@
 # Scheduler CPU benchmarks
 
 `continuous_scheduler_benchmark` uses the production scheduler and a real
-`BlockManagerPool`, with a fake engine and tokenizer. It measures host scheduling
+`KVCacheManager`, with a fake engine and tokenizer. It measures host scheduling
 cost, not accelerator inference latency or serving throughput. Overlap is disabled
 in this fixture; these results do not measure the overlap pipeline.
 

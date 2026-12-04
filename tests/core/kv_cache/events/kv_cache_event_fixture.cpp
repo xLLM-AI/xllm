@@ -26,14 +26,14 @@ limitations under the License.
 #include "core/kv_cache/block/block_manager_impl.h"
 #include "core/kv_cache/block/composite_block_manager.h"
 #include "core/kv_cache/events/kv_cache_event_publisher.h"
-#include "core/kv_cache/manager/block_manager_pool.h"
+#include "core/kv_cache/manager/kv_cache_manager.h"
 
 namespace {
 
-class FixtureBlockManagerPool final : public xllm::BlockManagerPool {
+class FixtureKVCacheManager final : public xllm::KVCacheManager {
  public:
-  explicit FixtureBlockManagerPool(const Options& options)
-      : BlockManagerPool(options, /*dp_size=*/2) {}
+  explicit FixtureKVCacheManager(const Options& options)
+      : KVCacheManager(options, /*dp_size=*/2) {}
 
   xllm::BlockManager* device(int32_t rank) {
     auto* composite = &device_blocks_->at(rank);
@@ -59,15 +59,15 @@ int main(int argc, char** argv) {
       << "Expected publisher configuration JSON and optional --pool";
   auto journal = std::make_shared<xllm::KVCacheEventJournal>();
   std::unique_ptr<xllm::KVCacheEventPublisher> publisher;
-  std::unique_ptr<FixtureBlockManagerPool> target_pool;
-  std::unique_ptr<FixtureBlockManagerPool> draft_pool;
+  std::unique_ptr<FixtureKVCacheManager> target_pool;
+  std::unique_ptr<FixtureKVCacheManager> draft_pool;
   if (argc == 3) {
     // Keep global reporting enabled while the draft receives no event config.
     xllm::KVCacheConfig::get_instance().kv_events_config(argv[1]);
-    xllm::BlockManagerPool::Options options;
+    xllm::KVCacheManager::Options options;
     options.num_blocks(64).block_size(2).model_id("fixture").kv_events_config(
         argv[1]);
-    target_pool = std::make_unique<FixtureBlockManagerPool>(options);
+    target_pool = std::make_unique<FixtureKVCacheManager>(options);
     journal = target_pool->event_journal();
   } else {
     publisher = std::make_unique<xllm::KVCacheEventPublisher>(
@@ -117,12 +117,12 @@ int main(int argc, char** argv) {
     }
     if (operation == "create_draft") {
       CHECK(target_pool != nullptr);
-      xllm::BlockManagerPool::Options options;
+      xllm::KVCacheManager::Options options;
       options.num_blocks(64)
           .block_size(2)
           .model_id("draft")
           .enable_prefix_cache(command.value("prefix_cache", true));
-      draft_pool = std::make_unique<FixtureBlockManagerPool>(options);
+      draft_pool = std::make_unique<FixtureKVCacheManager>(options);
       xllm::BlockManager* draft = draft_pool->device(0);
       std::vector<xllm::Block> blocks = draft->allocate(1);
       CHECK_EQ(blocks.size(), 1);

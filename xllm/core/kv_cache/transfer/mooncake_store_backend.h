@@ -27,6 +27,9 @@ limitations under the License.
 
 namespace xllm {
 
+std::string make_store_local_hostname(const std::string& configured,
+                                      uint32_t client_index);
+
 struct MooncakeStoreBackendConfig {
   std::string localhost_name;
   std::string protocol;
@@ -56,15 +59,20 @@ class MooncakeStoreBackend final {
   std::vector<uint8_t> batch_put(
       const std::vector<std::string>& keys,
       const std::vector<MooncakeMultiBuffer>& buffers);
-  bool get(const std::string& key, const MooncakeMultiBuffer& buffer);
+  std::vector<int> exists(const std::vector<std::string>& keys);
+  std::vector<uint8_t> batch_get(const std::vector<std::string>& keys,
+                                 std::vector<MooncakeMultiBuffer> buffers);
+  bool get_components(const std::string& key,
+                      const MooncakeMultiBuffer& buffer,
+                      const std::vector<size_t>& indices);
 
  private:
   friend class MooncakeStoreBackendTestPeer;
 
   static std::optional<std::vector<MooncakeRegisteredRange>> unique_ranges(
       const std::vector<MooncakeRegisteredRange>& ranges);
-  static bool get_succeeded(int64_t expected_bytes,
-                            const std::vector<int>& results);
+  static std::vector<uint8_t> get_statuses(const std::vector<size_t>& expected,
+                                           const std::vector<int>& results);
   static bool put_succeeded(int result);
   void unregister_ranges();
 

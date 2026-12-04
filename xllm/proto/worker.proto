@@ -91,6 +91,7 @@ service DistributeWorker {
   rpc AllocateKVCache (AllocateKVCacheRequest) returns (Status);
   rpc AllocateKVCacheWithTransfer(AllocateKVCacheRequest) returns (Status) {}
   rpc PullKVCache(PullKVCacheRequest) returns (Status) {}
+  rpc GetStoreKeyLayout(Empty) returns (StoreKeyLayout) {}
   rpc GetCacheInfo(Empty) returns (CacheInfo) {}
   rpc LinkCluster(ClusterInfo) returns (Status) {}
   rpc UnlinkCluster(ClusterInfo) returns (Status) {}

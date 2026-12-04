@@ -26,6 +26,7 @@ limitations under the License.
 #include <utility>
 
 #include "core/framework/multimodal/content_hash.h"
+#include "kv_cache.pb.h"
 #include "util/hash_util.h"
 
 namespace xllm {
@@ -96,6 +97,18 @@ std::optional<std::string> KVCacheStore::get_store_device_names(
 
 KVCacheStore::~KVCacheStore() { backend_.reset(); }
 
+void KVCacheStore::get_store_key_layout(proto::StoreKeyLayout* layout) const {
+  CHECK(is_initialized_);
+  for (const auto& [type, entries] : store_index_) {
+    for (const auto& entry : entries) {
+      if (entry.local_read_indices.empty()) continue;
+      auto* out = layout->add_entries();
+      out->set_block_type(static_cast<proto::BlockType>(type));
+      out->set_key_prefix(entry.key_prefix);
+    }
+  }
+}
+
 void KVCacheStore::initialize_store_index(HostCacheStoreIndex store_index) {
   CHECK(store_index_.empty()) << "KVCacheStore index is already initialized.";
   CHECK(!store_index.empty()) << "KVCacheStore requires Host caches.";
@@ -136,14 +149,19 @@ void KVCacheStore::initialize_store_index(HostCacheStoreIndex store_index) {
           entry.cache->get_block_type_tensors(block_type);
       std::vector<torch::Tensor> block_tensors;
       block_tensors.reserve(tensors.size());
-      for (const auto& tensor_entry : tensors) {
-        block_tensors.emplace_back(tensor_entry.second);
+      std::vector<size_t> local_read_indices;
+      for (const auto& [role, tensor] : tensors) {
+        if (!entry.peer_restored_roles.count(role)) {
+          local_read_indices.push_back(block_tensors.size());
+        }
+        block_tensors.emplace_back(tensor);
       }
       store_entries.emplace_back(StoreEntry{entry.cache,
                                             block_type,
                                             std::move(key_prefix),
                                             std::move(block_tensors),
-                                            put_owner});
+                                            put_owner,
+                                            std::move(local_read_indices)});
     }
   }
 }
@@ -215,13 +233,11 @@ std::string KVCacheStore::build_key_prefix(const std::string& key_component,
   return prefix;
 }
 
-std::string KVCacheStore::build_key(const StoreEntry& entry,
-                                    const BlockTransferInfo& block_info) const {
-  CHECK(entry.block_type == block_info.block_type);
-  std::string key = entry.key_prefix;
-  key.append(reinterpret_cast<const char*>(block_info.hash_key),
-             XXH3_128BITS_HASH_VALUE_LEN);
-  return key;
+std::string make_store_object_key(std::string prefix,
+                                  const BlockTransferInfo& block) {
+  prefix.append(reinterpret_cast<const char*>(block.hash_key),
+                sizeof(block.hash_key));
+  return prefix;
 }
 
 std::vector<KVCacheStore::PhysicalRequest> KVCacheStore::build_requests(
@@ -239,7 +255,9 @@ std::vector<KVCacheStore::PhysicalRequest> KVCacheStore::build_requests(
     }
     for (const StoreEntry& entry : entries_it->second) {
       requests.emplace_back(
-          PhysicalRequest{logical_index, &entry, build_key(entry, block_info)});
+          PhysicalRequest{logical_index,
+                          &entry,
+                          make_store_object_key(entry.key_prefix, block_info)});
     }
   }
   return requests;
@@ -337,7 +355,7 @@ uint32_t KVCacheStore::batch_put(
     }
     const std::optional<MooncakeMultiBuffer> buffer = build_multi_buffer(
         *request.entry,
-        block_transfer_info[request.logical_index].dst_block_id);
+        block_transfer_info[request.logical_index].src_block_id);
     if (!buffer.has_value()) {
       continue;
     }
@@ -399,17 +417,40 @@ std::vector<uint8_t> KVCacheStore::batch_get_with_status(
   }
 
   std::vector<uint8_t> physical_results(requests.size(), /*value=*/0);
-  for (size_t request_index = 0; request_index < requests.size();
-       ++request_index) {
-    const PhysicalRequest& request = requests[request_index];
-    const std::optional<MooncakeMultiBuffer> buffer = build_multi_buffer(
+  std::vector<std::string> keys;
+  std::vector<MooncakeMultiBuffer> buffers;
+  std::vector<size_t> full_indices;
+  keys.reserve(requests.size());
+  buffers.reserve(requests.size());
+  full_indices.reserve(requests.size());
+  for (size_t i = 0; i < requests.size(); ++i) {
+    const PhysicalRequest& request = requests[i];
+    const auto& indices = request.entry->local_read_indices;
+    if (indices.empty()) {
+      // The coordinator intersects this result with every owning rank's Get.
+      physical_results[i] = 1;
+      continue;
+    }
+    auto buffer = build_multi_buffer(
         *request.entry,
         block_transfer_info[request.logical_index].dst_block_id);
     if (!buffer.has_value() || backend_ == nullptr) {
       continue;
     }
-    physical_results[request_index] =
-        backend_->get(request.key, *buffer) ? 1 : 0;
+    if (indices.size() != buffer->addresses.size()) {
+      physical_results[i] =
+          backend_->get_components(request.key, *buffer, indices);
+      continue;
+    }
+    keys.emplace_back(request.key);
+    buffers.emplace_back(std::move(*buffer));
+    full_indices.emplace_back(i);
+  }
+  if (!keys.empty()) {
+    const auto hits = backend_->batch_get(keys, std::move(buffers));
+    for (size_t i = 0; i < hits.size(); ++i) {
+      physical_results[full_indices[i]] = hits[i];
+    }
   }
   return aggregate_results(
       block_transfer_info.size(), requests, physical_results);

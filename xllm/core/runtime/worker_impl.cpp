@@ -1544,7 +1544,7 @@ uint32_t WorkerImpl::transfer_kv_blocks(
     const std::vector<BlockTransferInfo>& block_transfer_info) {
   if (hierarchy_kv_transfer_ != nullptr) {
     if (!block_transfer_info.empty() &&
-        block_transfer_info.front().transfer_type == TransferType::D2H2G) {
+        block_transfer_info.front().transfer_type == TransferType::D2H) {
       // Schedule-overlap can deliver the D2H RPC before the preceding forward
       // task has enqueued its kernels. Queue D2H on the same single-threaded
       // worker executor so it runs after that forward; the hierarchy transfer
