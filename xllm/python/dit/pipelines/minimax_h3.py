@@ -218,11 +218,14 @@ class MiniMaxH3Pipeline:
         laser_attention_enabled: bool = False,
         rainfusion_enabled: bool = False,
         vae_decoder_partition: bool = False,
+        video_vae_fp16: bool = False,
         vae_barrier: Callable[[], None] | None = None,
         sp_exchange_async: Callable[[torch.Tensor, bool], Callable[[], torch.Tensor]] | None = None,
         prepare_reference_media: Callable[[torch.Tensor, float | None, float, int], torch.Tensor] | None = None,
         prepare_reference_audio: Callable[[torch.Tensor, int, float], tuple[torch.Tensor, int]] | None = None,
     ) -> None:
+        if video_vae_fp16 and vae_decoder_partition:
+            raise ValueError("MiniMax-H3 FP16 video VAE decode cannot be combined with VAE decoder partitioning")
         if task_type not in ("fl2va", "ref2va"):
             raise ValueError(f"Unsupported MiniMax-H3 task_type: {task_type}")
         if task_type == "ref2va" and (prepare_reference_media is None or prepare_reference_audio is None):
@@ -230,8 +233,10 @@ class MiniMaxH3Pipeline:
         self._cache_runtime = None
         self._cache_stack = None
         self._cache_reduce_mean = None
+        self._tp_collectives: tuple[Callable[[], str], Callable[[torch.Tensor], torch.Tensor]] | None = None
         self._device = torch.device(device)
         self._laser_attention_enabled = laser_attention_enabled
+        self._video_vae_fp16 = video_vae_fp16
         self._is_driver = is_driver
         self._task_type = task_type
         self._prepare_reference_media = prepare_reference_media
@@ -248,6 +253,25 @@ class MiniMaxH3Pipeline:
 
     def set_cache_reduce_mean(self, callback: Callable[[torch.Tensor], torch.Tensor]) -> None:
         self._cache_reduce_mean = callback
+
+    def set_tp_collectives(
+        self,
+        comm_name: Callable[[], str],
+        gather_tokens: Callable[[torch.Tensor], torch.Tensor],
+    ) -> None:
+        if (
+            self._tp.size != 2
+            or self._device.type != "npu"
+            or not torch.npu.get_device_name(self._device).startswith("Ascend910B")
+        ):
+            return
+        from xllm.python import _load_kernel_package
+
+        _load_kernel_package()
+        from xllm_kernel.ops.collectives import has_matmul_all_reduce, has_matmul_reduce_scatter
+
+        if has_matmul_all_reduce() and has_matmul_reduce_scatter():
+            self._tp_collectives = comm_name, gather_tokens
 
     def checkpoint_components(self) -> tuple[ComponentLoad, ...]:
         transformer = "transformer_ref" if self._task_type == "ref2va" else "transformer"
@@ -269,6 +293,7 @@ class MiniMaxH3Pipeline:
                 self._tp,
                 self._sp,
                 laser_attention_enabled=self._laser_attention_enabled,
+                tp_collectives=self._tp_collectives,
                 rainfusion_enabled=self._rainfusion_enabled,
             )
         elif name == "vae":
@@ -279,6 +304,7 @@ class MiniMaxH3Pipeline:
                 self._tiles,
                 with_encoder=self._task_type == "ref2va",
                 partition=self._tp if self._vae_decoder_partition else None,
+                decode_fp16=self._video_vae_fp16,
             )
         elif name == "audio_vae":
             self._audio_geometry = load_audio_geometry(path)

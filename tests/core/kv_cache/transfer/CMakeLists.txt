@@ -116,17 +116,17 @@ cc_test(
 if(USE_NPU)
   cc_test(
     NAME
-      virtual_hierarchy_kv_transfer_test
+      vmm_hierarchy_kv_transfer_test
     SRCS
-      virtual_hierarchy_kv_transfer_test.cpp
+      vmm_hierarchy_kv_transfer_test.cpp
     DEPS
       :kv_transfer
-      :virtual_memory_kv_cache_storage
+      :vmm_kv_cache_storage
       GTest::gtest_main
   )
   set_tests_properties(
-    VirtualHierarchyKVTransferTest.RestoresVirtualKVAfterSourcePagesAreUnmapped
-    VirtualHierarchyKVTransferTest.RestoresVirtualMLAAndIndexAfterSourcePagesAreUnmapped
+    VmmHierarchyKVTransferTest.RestoresVirtualKVAfterSourcePagesAreUnmapped
+    VmmHierarchyKVTransferTest.RestoresVirtualMLAAndIndexAfterSourcePagesAreUnmapped
     PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE
   )
 endif()
@@ -159,3 +159,20 @@ set_tests_properties(
       "${_mooncake_properties_file}")
 endif()
 endif()
+
+cc_test(
+  NAME
+    pd_cache_transfer_test
+  CPU_ONLY
+  SRCS
+    pd_cache_transfer_test.cpp
+  DEPS
+    :pd_cache_transfer
+    :kv_cache_block
+    :request
+    GTest::gtest_main
+)
+target_link_libraries(pd_cache_transfer_test
+                      PRIVATE
+                      Python::Python
+                      $<$<BOOL:${USE_MLU}>:torch_mlu>)

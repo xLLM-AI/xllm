@@ -360,9 +360,8 @@ folly::SemiFuture<bool> WorkerMemoryClient::free_weight_pages_async(
 }
 
 std::vector<VirtualKVCacheLayerGlobalOffsets>
-WorkerMemoryClient::get_virtual_kv_offsets(
-    const std::string& model_id,
-    const std::vector<int32_t>& block_ids) {
+WorkerMemoryClient::get_vmm_kv_offsets(const std::string& model_id,
+                                       const std::vector<int32_t>& block_ids) {
   proto::GetVirtualKVCacheOffsetsRequest req;
   req.set_model_id(model_id);
   req.mutable_block_ids()->Reserve(static_cast<int32_t>(block_ids.size()));

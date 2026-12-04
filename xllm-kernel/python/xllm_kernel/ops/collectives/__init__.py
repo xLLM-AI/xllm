@@ -17,21 +17,23 @@ OPERATIONS = tuple(
         OpContract(name, 1, mutates, False, name),
         (
             BackendModule(
-                module="xllm_kernel.ops.collectives.npu",
+                module=f"xllm_kernel.ops.collectives.{'hccl' if provider == 'hccl' else 'npu'}",
                 platform=PlatformEnum.NPU,
                 requires=("torch_npu",),
                 implementations=(f"npu.{provider}.{name}",),
             ),
         ),
+        include_by_default=name != "matmul_all_reduce",
     )
     for name, mutates, provider in (
         ("all_reduce", ("x",), "hccl"),
         ("all_gather", ("output",), "hccl"),
         ("reduce_scatter", ("output",), "hccl"),
         ("matmul_reduce_scatter", (), "torch"),
+        ("matmul_all_reduce", (), "torch"),
     )
 )
-_ALL_REDUCE, _ALL_GATHER, _REDUCE_SCATTER, _MATMUL_REDUCE_SCATTER = OPERATIONS
+_ALL_REDUCE, _ALL_GATHER, _REDUCE_SCATTER, _MATMUL_REDUCE_SCATTER, _MATMUL_ALL_REDUCE = OPERATIONS
 HCCL_OPERATIONS = tuple(operation.contract.operation for operation in OPERATIONS[:3])
 
 
@@ -55,6 +57,18 @@ def has_matmul_reduce_scatter() -> bool:
     import torch_npu
 
     return hasattr(torch_npu, "npu_mm_reduce_scatter_base")
+
+
+def has_matmul_all_reduce() -> bool:
+    """Return whether TorchNPU exposes the fused matmul and all-reduce."""
+    import torch_npu
+
+    return hasattr(torch_npu, "npu_mm_all_reduce_base")
+
+
+def matmul_all_reduce(input: torch.Tensor, weight: torch.Tensor, hcom: str) -> torch.Tensor:
+    """Fuse matmul and SUM all-reduce with a caller-owned communicator."""
+    return _MATMUL_ALL_REDUCE.get_prepared().function(input, weight, hcom)
 
 
 def matmul_reduce_scatter(

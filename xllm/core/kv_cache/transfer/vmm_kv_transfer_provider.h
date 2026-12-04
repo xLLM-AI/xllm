@@ -22,12 +22,12 @@ limitations under the License.
 #include <string>
 #include <utility>
 
-#include "core/kv_cache/layout/virtual_kv_offsets.h"
+#include "core/kv_cache/layout/vmm_kv_offsets.h"
 
 namespace xllm {
 
 // The optional lease keeps the mapping valid while registered for transfers.
-struct VirtualKVTransferMemoryRegion {
+struct VmmKVTransferRegion {
   void* base_address = nullptr;
   size_t size_bytes = 0;
   std::shared_ptr<void> lifetime;
@@ -40,16 +40,16 @@ struct VirtualKVTransferMemoryRegion {
 
 // The runtime supplies shared mappings and physical byte offsets for virtual
 // KV caches without exposing model lifecycle or distributed coordination.
-class VirtualKVTransferMemoryProvider {
+class VmmKVTransferProvider {
  public:
-  virtual ~VirtualKVTransferMemoryProvider() = default;
+  virtual ~VmmKVTransferProvider() = default;
 
-  virtual VirtualKVTransferMemoryRegion memory_region() const = 0;
+  virtual VmmKVTransferRegion memory_region() const = 0;
 
-  virtual std::optional<VirtualKVBlockGlobalOffsets>
-  get_global_offsets_for_block(const std::string& model_id,
-                               int64_t layer_id,
-                               uint64_t block_id) const = 0;
+  virtual std::optional<VmmKVBlockGlobalOffsets> get_global_offsets_for_block(
+      const std::string& model_id,
+      int64_t layer_id,
+      uint64_t block_id) const = 0;
 
   // Returns {UINT64_MAX, UINT64_MAX} for an invalid or unmapped block.
   virtual std::pair<uint64_t, uint64_t> get_global_offsets_for_block(

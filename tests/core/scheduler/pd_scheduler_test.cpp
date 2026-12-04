@@ -50,6 +50,7 @@ limitations under the License.
 #include "core/kv_cache/block/block_manager_impl.h"
 #include "core/kv_cache/manager/block_manager_pool.h"
 #include "core/kv_cache/transfer/kv_transfer_completion.h"
+#include "core/kv_cache/transfer/pd_cache_transfer.h"
 #include "core/platform/device.h"
 #include "core/util/scope_guard.h"
 #include "distributed_runtime/distributed_worker_manager.h"
@@ -105,6 +106,9 @@ class RecordingPullWorkerClient final : public WorkerClient {
     src_cluster_id_ = src_cluster_id;
     src_addr_ = src_addr;
     pulled_mappings_ = mappings;
+    if (on_pull) {
+      on_pull();
+    }
     return pull_result_;
   }
 
@@ -112,6 +116,7 @@ class RecordingPullWorkerClient final : public WorkerClient {
   uint64_t src_cluster_id_ = 0;
   std::string src_addr_;
   std::vector<KVTransferMapping> pulled_mappings_;
+  std::function<void()> on_pull;
 
  private:
   const bool pull_result_;
@@ -1066,8 +1071,7 @@ TEST(PDSchedulerTest, FirstGenerationRequiresInstanceBootstrapBeforeQueue) {
     options.speculative_algorithm(algorithm);
     TestPDScheduler scheduler(&engine, options);
     std::shared_ptr<Request> request = make_request({1, 2, 3, 4});
-    ASSERT_TRUE(
-        engine.kv_cache_manager()->allocate(request->sequences()[0].get()));
+    ASSERT_TRUE(scheduler.try_allocate(request->sequences()[0].get()));
     ASSERT_TRUE(scheduler.decode_schedule(request, "prefill"));
 
     EXPECT_FALSE(recv_first_generation(&scheduler, torch::Tensor()));
@@ -1106,8 +1110,7 @@ TEST(PDSchedulerTest, MtpFirstGenerationStoresBootstrapThenQueues) {
   TestPDScheduler scheduler(&engine, make_mtp_decode_options());
   std::shared_ptr<Request> request = make_request({1, 2, 3, 4});
   Sequence* sequence = request->sequences()[0].get();
-  ASSERT_TRUE(engine.kv_cache_manager()->allocate(sequence));
-  sequence->kv_state().set_kv_cache_tokens_num(sequence->num_prompt_tokens());
+  ASSERT_TRUE(scheduler.try_allocate(sequence));
   ASSERT_GE(sequence->get_embedding_block_id(), 0);
   ASSERT_TRUE(scheduler.decode_schedule(request, "prefill"));
 
@@ -1145,7 +1148,6 @@ TEST(PDSchedulerTest, FirstGenerationHandoffUsesInstanceSpeculativeAlgorithm) {
     remote->state().pd_reservation_id = "reservation";
     Sequence* remote_sequence = remote->sequences()[0].get();
     ASSERT_TRUE(decode.try_allocate(remote_sequence));
-    remote_sequence->kv_state().set_kv_cache_tokens_num(4);
     ASSERT_TRUE(decode.decode_schedule(remote, "prefill"));
 
     PDService service(&decode, &decode_engine);
@@ -1202,6 +1204,122 @@ TEST(PDSchedulerTest, FirstGenerationHandoffUsesInstanceSpeculativeAlgorithm) {
   }
 }
 
+TEST(PDSchedulerTest,
+     DecodeWaitsForEveryPullWorkerBeforePublishingReceivedTokens) {
+  FakeEngine engine(/*num_blocks=*/8, /*block_size=*/2);
+  auto first_worker = std::make_shared<RecordingPullWorkerClient>();
+  auto last_worker = std::make_shared<RecordingPullWorkerClient>();
+  TestPDScheduler scheduler(&engine,
+                            make_decode_options(),
+                            PDSchedulerTestPeer::make_transfer_coordinator(
+                                {first_worker, last_worker}));
+  auto request = make_request({1, 2, 3, 4});
+  Sequence* sequence = request->sequences()[0].get();
+  ASSERT_TRUE(scheduler.try_allocate(sequence));
+  const auto operation = sequence->kv_state().pd_transfer();
+  ASSERT_NE(operation, nullptr);
+  EXPECT_TRUE(operation->pending());
+  EXPECT_EQ(sequence->kv_state().kv_cache_tokens_num(), 0u);
+  ASSERT_TRUE(scheduler.decode_schedule(request, "prefill"));
+  const auto before_worker_returns = [&] {
+    EXPECT_TRUE(operation->pending());
+    EXPECT_EQ(sequence->num_tokens(), 4u);
+    EXPECT_EQ(sequence->kv_state().kv_cache_tokens_num(), 0u);
+    EXPECT_EQ(engine.kv_cache_manager()->num_used_blocks(),
+              (std::vector<size_t>{2}));
+    std::shared_ptr<Request> queued;
+    EXPECT_FALSE(scheduler.pop_decode_request_for_test(&queued));
+  };
+  first_worker->on_pull = before_worker_returns;
+  last_worker->on_pull = before_worker_returns;
+  KVTransferMapping mapping;
+  mapping.group_id = cache_group_id(BlockType::KV);
+  mapping.remote_ids = {101, 102};
+  ASSERT_TRUE(scheduler.decode_recv_first_generation(
+      "req",
+      /*reservation_id=*/"",
+      /*token_id=*/42,
+      /*has_logprob=*/false,
+      /*logprob=*/0.0f,
+      /*time_to_first_token_latency_seconds=*/0.1,
+      /*upstream_elapsed_seconds=*/0.0,
+      /*top_tokens=*/{},
+      /*top_logprobs=*/{},
+      /*kv_cache_transfer_mode=*/"PULL",
+      /*src_cluster_ids=*/{1, 2},
+      /*src_addrs=*/{"remote-0", "remote-1"},
+      /*source_mappings=*/{mapping},
+      /*src_dp_size=*/1,
+      /*src_dp_rank=*/0));
+  EXPECT_EQ(first_worker->pull_calls_, 1);
+  EXPECT_EQ(last_worker->pull_calls_, 1);
+  EXPECT_FALSE(operation->pending());
+  EXPECT_EQ(sequence->kv_state().pd_transfer(), nullptr);
+  EXPECT_EQ(sequence->kv_state().kv_cache_tokens_num(), 4u);
+  EXPECT_EQ(sequence->num_tokens(), 5u);
+  EXPECT_EQ(sequence->tokens().back(), 42);
+  std::shared_ptr<Request> queued;
+  ASSERT_TRUE(scheduler.pop_decode_request_for_test(&queued));
+  EXPECT_EQ(queued, request);
+  engine.kv_cache_manager()->deallocate_without_cache(sequence);
+}
+
+TEST(PDSchedulerTest, CancelledPullRetainsDestinationsUntilEveryWorkerReturns) {
+  FakeEngine engine(/*num_blocks=*/8, /*block_size=*/2);
+  auto first_worker = std::make_shared<RecordingPullWorkerClient>();
+  auto last_worker = std::make_shared<RecordingPullWorkerClient>();
+  TestPDScheduler scheduler(&engine,
+                            make_decode_options(),
+                            PDSchedulerTestPeer::make_transfer_coordinator(
+                                {first_worker, last_worker}));
+  auto request = make_request({1, 2, 3, 4});
+  Sequence* sequence = request->sequences()[0].get();
+  BlockManagerPool* pool = engine.kv_cache_manager();
+  ASSERT_TRUE(scheduler.try_allocate(sequence));
+  std::weak_ptr<PDCacheTransfer> operation = sequence->kv_state().pd_transfer();
+  ASSERT_TRUE(scheduler.decode_schedule(request, "prefill"));
+  first_worker->on_pull = [&] {
+    request->set_cancel();
+    pool->deallocate_without_cache(sequence);
+    EXPECT_FALSE(sequence->has_any_blocks());
+    EXPECT_EQ(pool->num_used_blocks(), (std::vector<size_t>{2}));
+    ASSERT_FALSE(operation.expired());
+    EXPECT_FALSE(operation.lock()->pending());
+  };
+  last_worker->on_pull = [&] {
+    EXPECT_FALSE(operation.expired());
+    EXPECT_EQ(pool->num_used_blocks(), (std::vector<size_t>{2}));
+  };
+  KVTransferMapping mapping;
+  mapping.group_id = cache_group_id(BlockType::KV);
+  mapping.remote_ids = {101, 102};
+  EXPECT_FALSE(scheduler.decode_recv_first_generation(
+      "req",
+      /*reservation_id=*/"",
+      /*token_id=*/42,
+      /*has_logprob=*/false,
+      /*logprob=*/0.0f,
+      /*time_to_first_token_latency_seconds=*/0.1,
+      /*upstream_elapsed_seconds=*/0.0,
+      /*top_tokens=*/{},
+      /*top_logprobs=*/{},
+      /*kv_cache_transfer_mode=*/"PULL",
+      /*src_cluster_ids=*/{1, 2},
+      /*src_addrs=*/{"remote-0", "remote-1"},
+      /*source_mappings=*/{mapping},
+      /*src_dp_size=*/1,
+      /*src_dp_rank=*/0));
+  EXPECT_EQ(first_worker->pull_calls_, 1);
+  EXPECT_EQ(last_worker->pull_calls_, 1);
+  EXPECT_TRUE(operation.expired());
+  EXPECT_EQ(pool->num_used_blocks(), (std::vector<size_t>{0}));
+  EXPECT_EQ(first_cache_size(*pool), 0u);
+  EXPECT_EQ(sequence->kv_state().kv_cache_tokens_num(), 0u);
+  EXPECT_EQ(sequence->num_tokens(), 4u);
+  std::shared_ptr<Request> queued;
+  EXPECT_FALSE(scheduler.pop_decode_request_for_test(&queued));
+}
+
 TEST(PDSchedulerTest, GroupedPullAlignsActiveSwaSuffix) {
   FakeEngine engine(/*num_blocks=*/8, /*block_size=*/2);
   auto worker = std::make_shared<RecordingPullWorkerClient>();
@@ -1211,9 +1329,6 @@ TEST(PDSchedulerTest, GroupedPullAlignsActiveSwaSuffix) {
       PDSchedulerTestPeer::make_transfer_coordinator({worker}));
   std::shared_ptr<Request> request = make_request({1, 2, 3, 4});
   Sequence* sequence = request->sequences()[0].get();
-  ASSERT_TRUE(engine.kv_cache_manager()->allocate(sequence));
-  sequence->kv_state().set_kv_cache_tokens_num(sequence->num_prompt_tokens());
-
   BlockManager::Options swa_options;
   swa_options.num_blocks(8).block_size(2);
   BlockManagerImpl swa_manager(swa_options);
@@ -1222,6 +1337,7 @@ TEST(PDSchedulerTest, GroupedPullAlignsActiveSwaSuffix) {
   logical_swa_blocks.insert(
       logical_swa_blocks.end(), live_swa_blocks.begin(), live_swa_blocks.end());
   sequence->add_blocks(BlockType::SWA, logical_swa_blocks);
+  ASSERT_TRUE(scheduler.try_allocate(sequence));
   ASSERT_TRUE(scheduler.decode_schedule(request, "prefill"));
 
   KVTransferMapping source_mapping;
@@ -1276,8 +1392,7 @@ TEST(PDSchedulerTest, FailedPullReleasesBlocksWithoutEnqueueingDecode) {
   const auto free_before = pool->num_free_blocks();
   std::shared_ptr<Request> request = make_request({1, 2, 3, 4});
   Sequence* sequence = request->sequences()[0].get();
-  ASSERT_TRUE(pool->allocate(sequence));
-  sequence->kv_state().set_kv_cache_tokens_num(sequence->num_prompt_tokens());
+  ASSERT_TRUE(scheduler.try_allocate(sequence));
   ASSERT_TRUE(scheduler.decode_schedule(request, "prefill"));
 
   KVTransferMapping source_mapping;
@@ -1304,6 +1419,8 @@ TEST(PDSchedulerTest, FailedPullReleasesBlocksWithoutEnqueueingDecode) {
   EXPECT_EQ(healthy_worker->pull_calls_, 1);
   EXPECT_TRUE(scheduler.reservations_empty());
   EXPECT_FALSE(sequence->has_any_blocks());
+  EXPECT_EQ(sequence->kv_state().kv_cache_tokens_num(), 0u);
+  EXPECT_EQ(sequence->num_tokens(), 4u);
   EXPECT_EQ(pool->num_used_blocks(), (std::vector<size_t>{0}));
   EXPECT_EQ(pool->num_free_blocks(), free_before);
   std::shared_ptr<Request> queued;
@@ -1315,8 +1432,7 @@ TEST(PDSchedulerTest, FirstDecodeTokenLatencyIsNonNegative) {
   TestPDScheduler scheduler(&engine, make_options());
   std::shared_ptr<Request> request = make_request({1, 2, 3, 4});
   Sequence* sequence = request->sequences()[0].get();
-  ASSERT_TRUE(engine.kv_cache_manager()->allocate(sequence));
-  sequence->kv_state().set_kv_cache_tokens_num(sequence->num_prompt_tokens());
+  ASSERT_TRUE(scheduler.try_allocate(sequence));
   ASSERT_TRUE(scheduler.decode_schedule(request, "prefill"));
 
   EXPECT_TRUE(recv_first_generation(&scheduler, torch::Tensor()));
@@ -1334,8 +1450,7 @@ TEST(PDSchedulerTest, DecodeLatencyIncludesPrefillTtft) {
   TestPDScheduler scheduler(&engine, make_options());
   std::shared_ptr<Request> request = make_request({1, 2, 3, 4});
   Sequence* sequence = request->sequences()[0].get();
-  ASSERT_TRUE(engine.kv_cache_manager()->allocate(sequence));
-  sequence->kv_state().set_kv_cache_tokens_num(sequence->num_prompt_tokens());
+  ASSERT_TRUE(scheduler.try_allocate(sequence));
   ASSERT_TRUE(scheduler.decode_schedule(request, "prefill"));
 
   constexpr double kPrefillTtftSeconds = 10.0;
@@ -1355,8 +1470,7 @@ TEST(PDSchedulerTest, DecodeLatencyUsesCumulativeUpstreamElapsed) {
   TestPDScheduler scheduler(&engine, make_options());
   std::shared_ptr<Request> request = make_request({1, 2, 3, 4});
   Sequence* sequence = request->sequences()[0].get();
-  ASSERT_TRUE(engine.kv_cache_manager()->allocate(sequence));
-  sequence->kv_state().set_kv_cache_tokens_num(sequence->num_prompt_tokens());
+  ASSERT_TRUE(scheduler.try_allocate(sequence));
   ASSERT_TRUE(scheduler.decode_schedule(request, "prefill"));
 
   constexpr double kTtftSeconds = 2.0;
@@ -1395,8 +1509,7 @@ TEST(PDSchedulerTest, PreservesPrefillCachedTokensOnDecodeRequest) {
   TestPDScheduler scheduler(&engine, make_options());
   std::shared_ptr<Request> request = make_request({1, 2, 3, 4});
   Sequence* sequence = request->sequences()[0].get();
-  ASSERT_TRUE(engine.kv_cache_manager()->allocate(sequence));
-  sequence->kv_state().set_kv_cache_tokens_num(sequence->num_prompt_tokens());
+  ASSERT_TRUE(scheduler.try_allocate(sequence));
   ASSERT_TRUE(scheduler.decode_schedule(request, "prefill"));
 
   ASSERT_TRUE(recv_first_generation(
@@ -1848,8 +1961,7 @@ TEST(PDSchedulerTest, InvalidPrefillCachedTokensFallBackToZero) {
     TestPDScheduler scheduler(&engine, make_options());
     std::shared_ptr<Request> request = make_request({1, 2, 3, 4});
     Sequence* sequence = request->sequences()[0].get();
-    ASSERT_TRUE(engine.kv_cache_manager()->allocate(sequence));
-    sequence->kv_state().set_kv_cache_tokens_num(sequence->num_prompt_tokens());
+    ASSERT_TRUE(scheduler.try_allocate(sequence));
     ASSERT_TRUE(scheduler.decode_schedule(request, "prefill"));
 
     ASSERT_TRUE(
@@ -1989,7 +2101,7 @@ TEST(PDSchedulerTest, LocalFailureReturnsDecodeReservation) {
       "127.0.0.1:" + std::to_string(server.listen_address().port);
   local->state().pd_reservation_id = "reservation";
   local->state().decode_rpc_address = info.remote_instance_info.rpc_address;
-  local->sequences()[0]->kv_state().set_transfer_kv_info(std::move(info));
+  local->sequences()[0]->kv_state().start_pd_send(std::move(info));
   local->state().output_func = [](const RequestOutput&) { return true; };
   prefill.admit_prefill(local);
   auto batch = prefill.prepare_batch();
@@ -2799,8 +2911,7 @@ TEST(PDSchedulerTest, DecodeEmitsFirstTokenAsynchronouslyBeforeAnyDecodeStep) {
       scheduler.wait_for_responses();
     });
     Sequence* sequence = request->sequences()[0].get();
-    ASSERT_TRUE(engine.kv_cache_manager()->allocate(sequence));
-    sequence->kv_state().set_kv_cache_tokens_num(sequence->num_prompt_tokens());
+    ASSERT_TRUE(scheduler.try_allocate(sequence));
     ASSERT_TRUE(scheduler.decode_schedule(request, "prefill"));
     received = std::async(std::launch::async, [&scheduler] {
       return scheduler.PDScheduler::decode_recv_first_generation(
@@ -2878,8 +2989,7 @@ TEST(PDSchedulerTest, DecodeTerminatesFirstTokenWithoutQueueingDecodeWork) {
       return true;
     };
     Sequence* sequence = request->sequences()[0].get();
-    ASSERT_TRUE(engine.kv_cache_manager()->allocate(sequence));
-    sequence->kv_state().set_kv_cache_tokens_num(sequence->num_prompt_tokens());
+    ASSERT_TRUE(scheduler.try_allocate(sequence));
     ASSERT_TRUE(scheduler.decode_schedule(request, "prefill"));
     ASSERT_TRUE(recv_first_generation(&scheduler, torch::Tensor()));
     scheduler.wait_for_responses();
@@ -2917,8 +3027,7 @@ TEST(PDSchedulerTest, FullDecodeQueueFailsAfterFirstTokenAndReleasesKv) {
     return true;
   };
   Sequence* sequence = request->sequences()[0].get();
-  ASSERT_TRUE(engine.kv_cache_manager()->allocate(sequence));
-  sequence->kv_state().set_kv_cache_tokens_num(sequence->num_prompt_tokens());
+  ASSERT_TRUE(scheduler.try_allocate(sequence));
   ASSERT_TRUE(scheduler.decode_schedule(request, "prefill"));
   EXPECT_FALSE(recv_first_generation(&scheduler, torch::Tensor()));
   scheduler.wait_for_responses();

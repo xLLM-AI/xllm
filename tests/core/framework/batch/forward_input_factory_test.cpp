@@ -497,7 +497,7 @@ TYPED_TEST(ForwardInputFactoryTypedTest,
         mapping.group_id = cache_group_id(block_type);
         mapping.remote_ids = {100, 101, 102, 103, 104, 105, 106, 107};
         transfer_info.mappings.emplace_back(std::move(mapping));
-        sequence.kv_state().set_transfer_kv_info(std::move(transfer_info));
+        sequence.kv_state().start_pd_send(std::move(transfer_info));
 
         const bool split_remote_blocks =
             !rank_local_mapping && kv_split_size != 1;

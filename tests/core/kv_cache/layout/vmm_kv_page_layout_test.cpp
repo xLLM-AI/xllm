@@ -13,29 +13,29 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "core/kv_cache/layout/virtual_kv_page_layout.h"
+#include "core/kv_cache/layout/vmm_kv_page_layout.h"
 
 #include <gtest/gtest.h>
 
-#include "core/kv_cache/block/virtual_kv_page_state.h"
+#include "core/kv_cache/block/vmm_kv_page_state.h"
 
 namespace xllm {
 namespace {
 
 constexpr size_t kPageSize = 2 * 1024 * 1024;
 
-TEST(VirtualKVPageLayoutTest, MlaPagesCoverIdenticalBlocksWithoutOverlap) {
-  const size_t key_bytes = VirtualKVPageLayout::tensor_block_bytes(
+TEST(VmmKVPageLayoutTest, MlaPagesCoverIdenticalBlocksWithoutOverlap) {
+  const size_t key_bytes = VmmKVPageLayout::tensor_block_bytes(
       {256, 128, 1, 512}, /*element_size=*/2);
-  const size_t value_bytes = VirtualKVPageLayout::tensor_block_bytes(
+  const size_t value_bytes = VmmKVPageLayout::tensor_block_bytes(
       {256, 128, 1, 64}, /*element_size=*/2);
-  const VirtualKVPageLayout layout({key_bytes, value_bytes}, kPageSize);
+  const VmmKVPageLayout layout({key_bytes, value_bytes}, kPageSize);
   EXPECT_EQ(layout.block_bytes(), 16 * 1024);
   EXPECT_EQ(layout.blocks_per_page(), 128);
   EXPECT_EQ(layout.pages_per_tensor(0), 8);
   EXPECT_EQ(layout.pages_per_tensor(1), 1);
-  VirtualKVPageState first(/*page_id=*/0, kPageSize);
-  VirtualKVPageState second(/*page_id=*/1, kPageSize);
+  VmmKVPageState first(/*page_id=*/0, kPageSize);
+  VmmKVPageState second(/*page_id=*/1, kPageSize);
   first.init(layout.block_bytes());
   second.init(layout.block_bytes());
   const auto first_blocks = first.alloc(128);
@@ -59,18 +59,18 @@ TEST(VirtualKVPageLayoutTest, MlaPagesCoverIdenticalBlocksWithoutOverlap) {
   EXPECT_EQ(first.alloc(128), first_blocks);
 }
 
-TEST(VirtualKVPageLayoutTest, SymmetricCacheKeepsOnePagePerTensor) {
-  const VirtualKVPageLayout layout({128 * 1024, 128 * 1024}, kPageSize);
+TEST(VmmKVPageLayoutTest, SymmetricCacheKeepsOnePagePerTensor) {
+  const VmmKVPageLayout layout({128 * 1024, 128 * 1024}, kPageSize);
   EXPECT_EQ(layout.blocks_per_page(), 16);
   EXPECT_EQ(layout.pages_per_tensor(0), 1);
   EXPECT_EQ(layout.pages_per_tensor(1), 1);
 }
 
-TEST(VirtualKVPageLayoutTest, TargetAndDraftShareOneLogicalPageGeometry) {
+TEST(VmmKVPageLayoutTest, TargetAndDraftShareOneLogicalPageGeometry) {
   // The target alone covers 16 blocks per page and the draft covers 64.
   // Their shared group must cover the same 64 block IDs in every tensor.
-  const VirtualKVPageLayout layout(
-      {128 * 1024, 128 * 1024, 32 * 1024, 32 * 1024}, kPageSize);
+  const VmmKVPageLayout layout({128 * 1024, 128 * 1024, 32 * 1024, 32 * 1024},
+                               kPageSize);
   EXPECT_EQ(layout.block_bytes(), 32 * 1024);
   EXPECT_EQ(layout.blocks_per_page(), 64);
   EXPECT_EQ(layout.physical_pages({8, 8, 1, 1}), 66);
@@ -94,10 +94,10 @@ TEST(VirtualKVPageLayoutTest, TargetAndDraftShareOneLogicalPageGeometry) {
   }
 }
 
-TEST(VirtualKVPageLayoutTest, CombinedBudgetFitsOnlyCompleteMappingGroups) {
-  const VirtualKVPageLayout target({128 * 1024, 128 * 1024}, kPageSize);
-  const VirtualKVPageLayout combined(
-      {128 * 1024, 128 * 1024, 32 * 1024, 32 * 1024}, kPageSize);
+TEST(VmmKVPageLayoutTest, CombinedBudgetFitsOnlyCompleteMappingGroups) {
+  const VmmKVPageLayout target({128 * 1024, 128 * 1024}, kPageSize);
+  const VmmKVPageLayout combined({128 * 1024, 128 * 1024, 32 * 1024, 32 * 1024},
+                                 kPageSize);
   constexpr size_t kPoolPages = 131;
   // Target-only budgeting would advertise 128 blocks, requiring 132 pages
   // once the draft tensors are included. The pair must expose just 64.
@@ -110,15 +110,15 @@ TEST(VirtualKVPageLayoutTest, CombinedBudgetFitsOnlyCompleteMappingGroups) {
   EXPECT_GT((groups + 1) * pages, kPoolPages);
 }
 
-TEST(VirtualKVPageLayoutTest, Glm53CountsOnlyOwnedIndexerLayers) {
-  const size_t key_bytes = VirtualKVPageLayout::tensor_block_bytes(
+TEST(VmmKVPageLayoutTest, Glm53CountsOnlyOwnedIndexerLayers) {
+  const size_t key_bytes = VmmKVPageLayout::tensor_block_bytes(
       {256, 128, 1, 512}, /*element_size=*/2);
-  const size_t value_bytes = VirtualKVPageLayout::tensor_block_bytes(
+  const size_t value_bytes = VmmKVPageLayout::tensor_block_bytes(
       {256, 128, 1, 64}, /*element_size=*/2);
-  const size_t index_bytes = VirtualKVPageLayout::tensor_block_bytes(
+  const size_t index_bytes = VmmKVPageLayout::tensor_block_bytes(
       {256, 1, 128, 128}, /*element_size=*/2);
-  const VirtualKVPageLayout layout({key_bytes, value_bytes, index_bytes},
-                                   kPageSize);
+  const VmmKVPageLayout layout({key_bytes, value_bytes, index_bytes},
+                               kPageSize);
   EXPECT_EQ(layout.blocks_per_page(), 128);
   EXPECT_EQ(layout.pages_per_tensor(2), 2);
   EXPECT_EQ(layout.physical_pages({78, 78, 21}), 744);
@@ -137,24 +137,23 @@ TEST(VirtualKVPageLayoutTest, Glm53CountsOnlyOwnedIndexerLayers) {
   }
 }
 
-TEST(VirtualKVPageLayoutTest, PhysicalPageBudgetRejectsOverflow) {
-  const VirtualKVPageLayout layout({128 * 1024, 16 * 1024, 32 * 1024},
-                                   kPageSize);
+TEST(VmmKVPageLayoutTest, PhysicalPageBudgetRejectsOverflow) {
+  const VmmKVPageLayout layout({128 * 1024, 16 * 1024, 32 * 1024}, kPageSize);
   EXPECT_DEATH(layout.physical_pages({78, 78}), "tensor_counts.size");
   EXPECT_DEATH(
       layout.physical_pages({std::numeric_limits<size_t>::max(), 0, 0}),
       "Check failed");
 }
 
-TEST(VirtualKVPageLayoutTest, NzAndNdLayoutsHaveIdenticalBlockBytes) {
-  EXPECT_EQ(VirtualKVPageLayout::tensor_block_bytes({129, 128, 1, 512},
-                                                    /*element_size=*/2),
-            VirtualKVPageLayout::tensor_block_bytes({129, 32, 128, 16},
-                                                    /*element_size=*/2));
+TEST(VmmKVPageLayoutTest, NzAndNdLayoutsHaveIdenticalBlockBytes) {
+  EXPECT_EQ(VmmKVPageLayout::tensor_block_bytes({129, 128, 1, 512},
+                                                /*element_size=*/2),
+            VmmKVPageLayout::tensor_block_bytes({129, 32, 128, 16},
+                                                /*element_size=*/2));
 }
 
-TEST(VirtualKVPageLayoutTest, RejectsBlocksThatCannotTileHardwarePages) {
-  EXPECT_DEATH((VirtualKVPageLayout({72 * 1024, 72 * 1024}, kPageSize)),
+TEST(VmmKVPageLayoutTest, RejectsBlocksThatCannotTileHardwarePages) {
+  EXPECT_DEATH((VmmKVPageLayout({72 * 1024, 72 * 1024}, kPageSize)),
                "common block size");
 }
 

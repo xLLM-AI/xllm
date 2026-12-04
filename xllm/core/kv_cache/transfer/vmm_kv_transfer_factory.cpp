@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "core/kv_cache/transfer/virtual_kv_transfer_memory_factory.h"
+#include "core/kv_cache/transfer/vmm_kv_transfer_factory.h"
 
 #include <glog/logging.h>
 
@@ -21,19 +21,18 @@ limitations under the License.
 #include <utility>
 
 #include "core/framework/allocator/global_virtual_memory_region.h"
-#include "core/kv_cache/storage/virtual_kv_memory_registry.h"
+#include "core/kv_cache/storage/vmm_kv_registry.h"
 
 namespace xllm {
 namespace {
 
-class RegistryKVTransferMemoryProvider final
-    : public VirtualKVTransferMemoryProvider {
+class RegistryKVTransferProvider final : public VmmKVTransferProvider {
  public:
-  RegistryKVTransferMemoryProvider(VirtualKVMemoryRegistry& registry,
-                                   GlobalVirtualMemoryRegion& region)
+  RegistryKVTransferProvider(VmmKVRegistry& registry,
+                             GlobalVirtualMemoryRegion& region)
       : registry_(registry), region_(region) {}
 
-  VirtualKVTransferMemoryRegion memory_region() const override {
+  VmmKVTransferRegion memory_region() const override {
     auto lifetime = region_.try_acquire_contiguous_mapping_lease();
     const bool fully_resident = lifetime != nullptr;
     return {region_.base_vaddr(),
@@ -43,7 +42,7 @@ class RegistryKVTransferMemoryProvider final
             fully_resident};
   }
 
-  std::optional<VirtualKVBlockGlobalOffsets> get_global_offsets_for_block(
+  std::optional<VmmKVBlockGlobalOffsets> get_global_offsets_for_block(
       const std::string& model_id,
       int64_t layer_id,
       uint64_t block_id) const override {
@@ -79,16 +78,16 @@ class RegistryKVTransferMemoryProvider final
   }
 
  private:
-  VirtualKVMemoryRegistry& registry_;
+  VmmKVRegistry& registry_;
   GlobalVirtualMemoryRegion& region_;
 };
 
 }  // namespace
 
-std::unique_ptr<VirtualKVTransferMemoryProvider>
-create_virtual_kv_transfer_memory_provider(VirtualKVMemoryRegistry& registry,
-                                           GlobalVirtualMemoryRegion& region) {
-  return std::make_unique<RegistryKVTransferMemoryProvider>(registry, region);
+std::unique_ptr<VmmKVTransferProvider> create_vmm_kv_transfer_provider(
+    VmmKVRegistry& registry,
+    GlobalVirtualMemoryRegion& region) {
+  return std::make_unique<RegistryKVTransferProvider>(registry, region);
 }
 
 }  // namespace xllm

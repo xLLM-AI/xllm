@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "core/kv_cache/block/virtual_kv_page_state.h"
+#include "core/kv_cache/block/vmm_kv_page_state.h"
 
 #include <glog/logging.h>
 
@@ -32,16 +32,16 @@ void require_valid_geometry(size_t page_size, size_t block_mem_size) {
 
 }  // namespace
 
-VirtualKVPageState::VirtualKVPageState(int64_t page_id, size_t page_size)
+VmmKVPageState::VmmKVPageState(int64_t page_id, size_t page_size)
     : page_id_(page_id), page_size_(page_size) {}
 
-void VirtualKVPageState::require_init() const {
-  CHECK(start_block_.has_value()) << "VirtualKVPageState not initialized";
-  CHECK(end_block_.has_value()) << "VirtualKVPageState not initialized";
-  CHECK(num_kv_blocks_.has_value()) << "VirtualKVPageState not initialized";
+void VmmKVPageState::require_init() const {
+  CHECK(start_block_.has_value()) << "VmmKVPageState not initialized";
+  CHECK(end_block_.has_value()) << "VmmKVPageState not initialized";
+  CHECK(num_kv_blocks_.has_value()) << "VmmKVPageState not initialized";
 }
 
-void VirtualKVPageState::require_allocated(int64_t block_id) const {
+void VmmKVPageState::require_allocated(int64_t block_id) const {
   CHECK_GE(block_id, *start_block_)
       << "Block " << block_id << " does not belong to page " << page_id_;
   CHECK_LT(block_id, *end_block_)
@@ -50,8 +50,8 @@ void VirtualKVPageState::require_allocated(int64_t block_id) const {
       << "Block " << block_id << " is not allocated on page " << page_id_;
 }
 
-void VirtualKVPageState::init(size_t block_mem_size) {
-  CHECK(!start_block_.has_value()) << "VirtualKVPageState already initialized";
+void VmmKVPageState::init(size_t block_mem_size) {
+  CHECK(!start_block_.has_value()) << "VmmKVPageState already initialized";
   auto [start, end] = get_block_range(page_id_, page_size_, block_mem_size);
   start_block_ = start;
   end_block_ = end;
@@ -65,10 +65,10 @@ void VirtualKVPageState::init(size_t block_mem_size) {
   }
 }
 
-std::vector<int64_t> VirtualKVPageState::alloc(size_t num_blocks) {
+std::vector<int64_t> VmmKVPageState::alloc(size_t num_blocks) {
   require_init();
   if (full()) {
-    throw std::runtime_error("VirtualKVPageState " + std::to_string(page_id_) +
+    throw std::runtime_error("VmmKVPageState " + std::to_string(page_id_) +
                              " is already full");
   }
 
@@ -82,14 +82,14 @@ std::vector<int64_t> VirtualKVPageState::alloc(size_t num_blocks) {
   return block_ids;
 }
 
-void VirtualKVPageState::free(int64_t block_id) {
+void VmmKVPageState::free(int64_t block_id) {
   require_init();
   require_allocated(block_id);
   free_list_.push_back(block_id);
   allocated_blocks_[static_cast<size_t>(block_id - *start_block_)] = 0;
 }
 
-void VirtualKVPageState::free_batch(const std::vector<int64_t>& block_ids) {
+void VmmKVPageState::free_batch(const std::vector<int64_t>& block_ids) {
   require_init();
   if (block_ids.empty()) {
     return;
@@ -110,27 +110,27 @@ void VirtualKVPageState::free_batch(const std::vector<int64_t>& block_ids) {
   }
 }
 
-bool VirtualKVPageState::empty() const {
+bool VmmKVPageState::empty() const {
   require_init();
   return free_list_.size() == *num_kv_blocks_;
 }
 
-bool VirtualKVPageState::full() const {
+bool VmmKVPageState::full() const {
   require_init();
   return free_list_.empty();
 }
 
-size_t VirtualKVPageState::num_free_blocks() const {
+size_t VmmKVPageState::num_free_blocks() const {
   require_init();
   return free_list_.size();
 }
 
-const std::vector<int64_t>& VirtualKVPageState::get_free_blocks() const {
+const std::vector<int64_t>& VmmKVPageState::get_free_blocks() const {
   require_init();
   return free_list_;
 }
 
-std::pair<int64_t, int64_t> VirtualKVPageState::get_block_range(
+std::pair<int64_t, int64_t> VmmKVPageState::get_block_range(
     int64_t page_id,
     size_t page_size,
     size_t block_mem_size) {
@@ -152,8 +152,7 @@ std::pair<int64_t, int64_t> VirtualKVPageState::get_block_range(
   return {static_cast<int64_t>(start_block), static_cast<int64_t>(end_block)};
 }
 
-size_t VirtualKVPageState::get_num_blocks(size_t page_size,
-                                          size_t block_mem_size) {
+size_t VmmKVPageState::get_num_blocks(size_t page_size, size_t block_mem_size) {
   require_valid_geometry(page_size, block_mem_size);
   return page_size / block_mem_size;
 }
