@@ -618,7 +618,6 @@ class TestDecodeAclGraphSpeculativeMetadata:
             kv_seq_lens=torch.tensor([4, 8], dtype=torch.int32),
             q_seq_lens=torch.tensor([2, 2], dtype=torch.int32),
             q_seq_lens_host=torch.tensor([2, 2], dtype=torch.int32),
-            decode_query_width=2,
             is_target_verify=True,
             expanded_decode_metadata=SimpleNamespace(
                 enabled=True,
@@ -720,24 +719,6 @@ class TestDecodeAclGraphSpeculativeMetadata:
                 layer_synchronizer=MagicMock(),
                 eplb=MagicMock(),
             )
-
-    def test_decode_batch_limit_uses_speculative_tokens_and_dp_global_max(
-        self: TestDecodeAclGraphSpeculativeMetadata,
-    ) -> None:
-        runner = DecodeAclGraphRunner(
-            nn.Identity(),
-            _PagedStubAttentionBackend(),
-            torch.device("cpu"),
-            max_batch=64,
-            max_model_len=8,
-            num_decode_tokens_per_req=4,
-        )
-        metadata = self._metadata()
-        metadata.dp_execution_token_counts = (32, 64)
-        assert runner._padded_batch_size(32, metadata) == 32
-        assert runner._padded_batch_size(64, metadata) == 64
-        with pytest.raises(ValueError, match="decode batch exceeds ACL graph capacity"):
-            runner._padded_batch_size(65, metadata)
 
     def test_warmup_restores_live_state_indices_after_capture(self) -> None:
         runner = self._runner()
@@ -907,7 +888,7 @@ class TestDecodeAclGraphSpeculativeMetadata:
             kv_capacity_pages=0,
             graph=graph,
             static_output=static_output,
-            static_metadata=SimpleNamespace(is_query_seq_flattened=True),
+            static_metadata=SimpleNamespace(max_query_len=1),
             eplb=None,
             graph_tasks=[object()] if task_updates else [],
             execution_state=SimpleNamespace(persistent_buffers={}, serial_buffers=runner._serial_buffers),
@@ -1161,7 +1142,6 @@ def _mtp_graph_metadata(lengths: list[int], expanded: bool, device: torch.device
         is_prefill=False,
         is_chunked_prefill=expanded,
         is_target_verify=expanded,
-        decode_query_width=len(lengths) if expanded else 1,
         dp_execution_token_counts=(),
     )
     if expanded:
@@ -1231,12 +1211,13 @@ def test_cp_mtp_decode_acl_replays_persistent_rows_and_detaches_outputs() -> Non
             positions = positions_cpu.to(device)
             hidden = None if phase == 0 else hidden_cpu.to(device)
             topk = topk_cpu.to(device) if phase == 2 else None
-            assert runner.prepare_execution(tokens, metadata, hidden, topk) is not None
+            preparation = runner.prepare_execution(tokens, metadata, hidden, topk)
+            assert preparation is not None
             with forward_context(ForwardContext(None, device, None, [], cp_context=object())):
                 output, auxiliary, indices = runner.execute(tokens, positions, metadata, hidden, topk)
             assert auxiliary is None
             key = runner._graph_key(
-                runner._padded_batch_size(rows, metadata),
+                preparation.padded_batch_size,
                 phase == 0,
                 hidden,
                 topk,
@@ -1895,8 +1876,8 @@ def test_block_diffusion_draft_replays_acl_graph(query_width: int) -> None:
     metadata = SimpleNamespace(
         is_prefill=False,
         is_chunked_prefill=False,
-        is_query_seq_flattened=False,
-        decode_query_width=query_width,
+        max_query_len=query_width,
+        is_causal=False,
         q_seq_lens=torch.full((2,), query_width, dtype=torch.int32),
         q_cu_seq_lens_host_values=[query_width, 2 * query_width],
         kv_seq_lens=torch.full((2,), query_width + 1, dtype=torch.int32),
@@ -1911,7 +1892,7 @@ def test_block_diffusion_draft_replays_acl_graph(query_width: int) -> None:
         patch.object(executor.eager_runner, "execute") as eager,
     ):
         assert executor.execute(tokens, tokens, metadata) is expected
-    layout = warmup.call_args.kwargs["preparation"].request_layout
-    assert layout.query_width == query_width
-    assert replay.call_args.kwargs["preparation"].request_layout is layout
+    preparation = warmup.call_args.kwargs["preparation"]
+    assert preparation.request_page_capacity > 0
+    assert replay.call_args.kwargs["preparation"] is preparation
     eager.assert_not_called()

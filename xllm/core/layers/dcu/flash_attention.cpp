@@ -95,7 +95,7 @@ void FlashAttentionImpl::paged_forward(const AttentionMetadata& attn_metadata,
       /*max_seqlen_k=*/static_cast<int32_t>(attn_metadata.max_seq_len),
       scale_,
       sliding_window_,
-      attn_metadata.is_causal,
+      !is_decode && attn_metadata.is_causal,
       is_prefill));
 }
 

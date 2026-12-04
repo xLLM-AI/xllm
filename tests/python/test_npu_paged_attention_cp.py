@@ -454,7 +454,7 @@ def test_mla_uses_each_steps_query_layout_without_prefill_flags(width: int, prep
     backend = NpuPagedAttentionBackend(2, 1, 8, 0.125, 0, True, torch.device("cpu"), torch.float32)
     cache = torch.zeros(4, 128, 1, 8)
     backend.bind_kv_caches([LayerCache(cache, cache)])
-    for is_query_seq_flattened, query_width in ((False, width), (True, 1), (False, width)):
+    for query_width in (width, 1, width):
         metadata = StaticGraphAttentionMetadata(
             slot_mapping=torch.full((2 * query_width,), -1, dtype=torch.int32),
             paged_kv_indptr=torch.tensor([0, 1, 2], dtype=torch.int32),
@@ -466,8 +466,7 @@ def test_mla_uses_each_steps_query_layout_without_prefill_flags(width: int, prep
             kv_seq_lens=torch.tensor([32, 64], dtype=torch.int32),
             kv_seq_lens_host_values=[32, 64],
             block_table=torch.tensor([[1], [2]], dtype=torch.int32),
-            is_query_seq_flattened=is_query_seq_flattened,
-            decode_query_width=query_width,
+            max_query_len=query_width,
         )
         if prepared:
             metadata.prepared_attention_state = backend.prepare_metadata(metadata, device_kv_lengths=True)

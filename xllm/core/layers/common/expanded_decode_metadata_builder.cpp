@@ -163,24 +163,6 @@ void ExpandedDecodeMetadataBuilder::populate_expanded_layout(
   target.graph.expanded_kv_seq_lens_vec = std::move(expanded_host_kv_seq_lens);
 }
 
-std::vector<int32_t> ExpandedDecodeMetadataBuilder::build_tokenwise_kv_seq_lens(
-    const std::vector<int32_t>& q_seq_lens,
-    const std::vector<int32_t>& kv_seq_lens) {
-  CHECK_EQ(q_seq_lens.size(), kv_seq_lens.size())
-      << "q/kv sequence lengths must both be sequence-scoped";
-  std::vector<int32_t> expanded_kv_seq_lens;
-  for (size_t seq_idx = 0; seq_idx < q_seq_lens.size(); ++seq_idx) {
-    const int32_t q_len = q_seq_lens[seq_idx];
-    const int32_t kv_len = kv_seq_lens[seq_idx];
-    CHECK_GE(q_len, 1) << "query sequence length must be positive";
-    CHECK_GE(kv_len, q_len) << "KV length must include query tokens";
-    for (int32_t token_idx = 0; token_idx < q_len; ++token_idx) {
-      expanded_kv_seq_lens.emplace_back(kv_len - q_len + token_idx + 1);
-    }
-  }
-  return expanded_kv_seq_lens;
-}
-
 ExpandedDecodeMetadata ExpandedDecodeMetadataBuilder::build(
     const ModelParamsView& params) {
   ExpandedDecodeMetadata metadata;
@@ -261,8 +243,19 @@ bool ExpandedDecodeMetadataBuilder::update_expanded_decode_host_metadata(
       target.attention.host.kv_seq_lens.empty()) {
     return false;
   }
-  target.graph.expanded_kv_seq_lens_vec = build_tokenwise_kv_seq_lens(
-      target.attention.host.q_seq_lens, target.attention.host.kv_seq_lens);
+  const auto& q_seq_lens = target.attention.host.q_seq_lens;
+  const auto& kv_seq_lens = target.attention.host.kv_seq_lens;
+  CHECK_EQ(q_seq_lens.size(), kv_seq_lens.size());
+  auto& expanded = target.graph.expanded_kv_seq_lens_vec;
+  for (size_t seq_idx = 0; seq_idx < q_seq_lens.size(); ++seq_idx) {
+    const int32_t q_len = q_seq_lens[seq_idx];
+    const int32_t kv_len = kv_seq_lens[seq_idx];
+    CHECK_GE(q_len, 1);
+    CHECK_GE(kv_len, q_len);
+    for (int32_t token_idx = 0; token_idx < q_len; ++token_idx) {
+      expanded.emplace_back(kv_len - q_len + token_idx + 1);
+    }
+  }
   return true;
 }
 
@@ -273,12 +266,14 @@ void ExpandedDecodeMetadataBuilder::update_expanded_decode_metadata(
   if (!update_expanded_decode_host_metadata(target)) {
     return;
   }
+  auto& host_lengths = target.graph.expanded_kv_seq_lens_vec;
+  const auto device_lengths = async_h2d_tensor(host_lengths, device);
   populate_expanded_layout(
       target,
-      async_h2d_tensor(target.graph.expanded_kv_seq_lens_vec, device),
+      device_lengths,
       expand_block_tables(target.attention.device.block_tables,
                           target.attention.host.q_seq_lens),
-      target.graph.expanded_kv_seq_lens_vec,
+      std::move(host_lengths),
       block_size);
 }
 

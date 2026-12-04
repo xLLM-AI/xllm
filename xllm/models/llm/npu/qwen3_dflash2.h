@@ -249,7 +249,6 @@ class DFlash2Qwen3ModelImpl final
       auto metadata = std::make_shared<layer::AttentionMetadata>(
           layer::AttentionMetadataBuilder::build(local_params,
                                                  model_args_.enable_mla()));
-      metadata->is_causal = false;
       metadata->sliding_window = model_args_.sliding_window();
       local_params.attn_metadata = std::move(metadata);
     }

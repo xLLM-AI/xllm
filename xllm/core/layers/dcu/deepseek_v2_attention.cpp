@@ -205,7 +205,7 @@ torch::Tensor DeepseekV2AttentionImpl::decode_flash_mla(
   params.block_table = attn_metadata.block_table;
   params.head_size_v = kv_lora_rank_;
   params.softmax_scale = softmax_scale_;
-  params.is_causal = attn_metadata.is_causal;
+  params.is_causal = false;
   params.kind = kernel::dcu::flash_mla::DenseDecodeKind::kQNopePe;
 
   torch::Tensor attn_latent =

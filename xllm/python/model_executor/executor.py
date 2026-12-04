@@ -287,6 +287,8 @@ class ModelExecutor:
         graph_backend = str(config.get("python_graph_backend", "off")).lower()
         if graph_backend in _DISABLED_GRAPH_BACKENDS and config.get("enable_graph", False) and is_npu:
             graph_backend = "aclgraph"
+        if dp_size > 1 and graph_backend not in (*_DISABLED_GRAPH_BACKENDS, "cudagraphs", "aclgraph"):
+            raise NotImplementedError("Python data parallel graph execution supports cudagraphs and aclgraph only")
         if is_npu and model_type == "glm_moe_dsa_mtp" and graph_backend not in (*_DISABLED_GRAPH_BACKENDS, "aclgraph"):
             # Cross-draft top-k and repair rows require the ACL runner's
             # persistent inputs. Other graph runners cannot retain that state.

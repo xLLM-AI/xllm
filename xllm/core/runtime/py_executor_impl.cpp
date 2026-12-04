@@ -340,13 +340,8 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
   std::shared_ptr<layer::AttentionMetadata> attn_metadata =
       params.attn_metadata;
   if (!attn_metadata) {
-    layer::AttentionMetadataBuildOptions build_options{
+    const layer::AttentionMetadataBuildOptions build_options{
         .is_draft_engine = options_.is_draft_engine()};
-    if (build_options.is_draft_engine) {
-      build_options.chunked_block_diffusion =
-          SpeculativeConfig::chunked_block_diffusion(
-              options_.speculative_algorithm(), args_.model_type());
-    }
     attn_metadata = std::make_shared<layer::AttentionMetadata>(
         layer::AttentionMetadataBuilder::build(params,
                                                enable_mla_,
@@ -356,9 +351,7 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
   }
   const bool layerwise_kv_load =
       params.parallel.layer_wise_load_synchronizer != nullptr &&
-      supports_layerwise_kv_load_ &&
-      !(params.meta.batch_forward_type.is_decode() &&
-        params.meta.q_max_seq_len > 1) &&
+      supports_layerwise_kv_load_ && !params.meta.is_multi_token_decode() &&
       (attn_metadata->is_prefill || attn_metadata->is_chunked_prefill);
   if (params.parallel.layer_wise_load_synchronizer != nullptr) {
     VLOG(1) << "[HostKV][PythonLoad] batch_id=" << params.meta.batch_id

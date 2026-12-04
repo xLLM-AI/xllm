@@ -135,15 +135,16 @@ void AttentionImpl::decoder_forward(torch::Tensor& query,
   const int64_t head_size_v = enable_mla_ ? v_head_dim_ : head_size_;
   query = query.view({-1, num_heads_, head_size_}).contiguous();
   output = output.view({-1, num_heads_, head_size_v}).contiguous();
-  xllm::kernel::ilu::batch_decode(query,
-                                  k_cache,
-                                  output,
-                                  attn_metadata.block_table,
-                                  attn_metadata.kv_seq_lens,
-                                  v_cache,
-                                  scale_,
-                                  attn_metadata.is_causal,
-                                  sliding_window_);
+  xllm::kernel::ilu::batch_decode(
+      query,
+      k_cache,
+      output,
+      attn_metadata.block_table,
+      attn_metadata.kv_seq_lens,
+      v_cache,
+      scale_,
+      attn_metadata.max_query_len > 1 && attn_metadata.is_causal,
+      sliding_window_);
 }
 
 }  // namespace layer

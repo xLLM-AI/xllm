@@ -57,6 +57,7 @@ limitations under the License.
 #include "core/framework/eplb/eplb_utils.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/model/seq_lens.h"
+#include "core/framework/speculative/draft_config.h"
 #include "core/kv_cache/layout/kv_cache_estimation.h"
 #include "core/platform/platform.h"
 #if defined(USE_NPU)
@@ -168,7 +169,8 @@ LinearStateInputRows get_host_linear_state_rows(
   // logical row, so retain its repeated-row mask behavior.
   const int64_t cached_row_count = static_cast<int64_t>(cached_tokens.size());
   if (input_params.meta.batch_forward_type.is_decode() &&
-      input_params.meta.q_max_seq_len <= 1 && num_reqs > cached_row_count) {
+      !input_params.meta.is_multi_token_decode() &&
+      num_reqs > cached_row_count) {
     active_rows = cached_row_count;
   }
 #endif
@@ -204,9 +206,9 @@ LinearStateInputRows get_mlu_linear_state_rows(
       << sequence_rows << ", active_rows=" << active_rows
       << ", slot_rows=" << slot_rows;
   // Spec verification expands rows but keeps a sequence-scoped validity mask.
-  CHECK(slot_rows == active_rows ||
-        (input_params.meta.batch_forward_type.is_decode() &&
-         input_params.meta.q_max_seq_len > 1 && slot_rows == sequence_rows))
+  CHECK(
+      slot_rows == active_rows ||
+      (input_params.meta.is_multi_token_decode() && slot_rows == sequence_rows))
       << "invalid MLU linear-state slot layout: sequence_rows=" << sequence_rows
       << ", active_rows=" << active_rows << ", slot_rows=" << slot_rows;
   return {cached_tokens, active_rows, /*empty_shard=*/false};
@@ -643,7 +645,8 @@ bool WorkerImpl::can_prepare_npu_graph_decode_input(
   return can_prepare_without_compute_stream_wait() &&
          enable_schedule_overlap() &&
          (meta.batch_forward_type.is_mixed() ||
-          (meta.batch_forward_type.is_decode() && meta.q_max_seq_len <= 1));
+          (meta.batch_forward_type.is_decode() &&
+           !meta.is_multi_token_decode()));
 }
 
 bool WorkerImpl::can_prepare_without_compute_stream_wait() const {
@@ -837,30 +840,12 @@ DpEpPaddingData WorkerImpl::build_dp_ep_padding_data(
   return padding.build();
 }
 
-bool WorkerImpl::use_chunked_decode_attention(
-    const BatchInputMeta& meta) const {
-  if (!meta.batch_forward_type.is_decode()) {
-    return false;
-  }
-  if (!options_.is_draft_engine()) {
-    return meta.q_max_seq_len > 1;
-  }
-  return SpeculativeConfig::chunked_block_diffusion(
-             options_.speculative_algorithm(),
-             context_.get_model_args().model_type())
-      .value_or(/*default_value=*/false);
-}
-
-bool WorkerImpl::use_prefill_dp_ep_padding(const BatchInputMeta& meta) const {
-  return meta.batch_forward_type.no_decode() ||
-         use_chunked_decode_attention(meta);
-}
-
 void WorkerImpl::prepare_dp_ep_padding(const ModelParamsView& params) const {
   params.parallel.dp_ep_padding_data =
       build_dp_ep_padding_data(params.parallel.dp_global_token_nums,
                                params.parallel.raw_dp_global_token_nums,
-                               use_prefill_dp_ep_padding(params.meta));
+                               params.meta.batch_forward_type.no_decode() ||
+                                   params.meta.is_multi_token_decode());
 }
 
 #endif
@@ -1063,8 +1048,8 @@ void WorkerImpl::prepare_work_before_execute(const Input& input,
     ModelParamsView execution_params(params);
 #if defined(USE_NPU)
     if (context_.get_model_args().enable_mla() &&
-        (execution_params.meta.batch_forward_type.is_chunked_prefill() ||
-         use_chunked_decode_attention(execution_params.meta))) {
+        (params.meta.batch_forward_type.is_chunked_prefill() ||
+         params.meta.is_multi_token_decode())) {
       prepare_mla_prefixcache_inputs(execution_params);
     }
 
@@ -1415,9 +1400,6 @@ ModelContext WorkerImpl::load_model_config(ModelArgs args,
   validate_shared_kv_cache_config(args, options_, parallel_args_);
   const bool embedding_mode = options_.task_type() == "embed";
   args.embedding_mode(embedding_mode);
-  if (embedding_mode && !args.layers_to_capture().empty()) {
-    options_.enable_graph_aux_hidden_states(true);
-  }
   torch::ScalarType dtype = util::parse_dtype(args.dtype(), device_);
 
   if (tokenizer) {
@@ -1433,6 +1415,15 @@ ModelContext WorkerImpl::load_model_config(ModelArgs args,
       LOG(WARNING) << "Unsafe vocab mismatch: tokenizer: "
                    << tokenizer_vocab_size << ", model: " << model_vocab_size;
     }
+  }
+  if (options_.enable_speculative_decode() && !options_.is_draft_engine() &&
+      SpeculativeConfig::is_block_diffusion_algorithm(
+          options_.speculative_algorithm())) {
+    apply_block_diffusion_target_config(args,
+                                        options_.draft_model_path().value());
+  }
+  if (embedding_mode && !args.layers_to_capture().empty()) {
+    options_.enable_graph_aux_hidden_states(/*value=*/true);
   }
   // create model context
   auto tensor_options = torch::dtype(dtype).device(device_);

@@ -73,6 +73,14 @@ void Options::validate(std::string_view model_type) const {
   const bool has_draft_model = draft_path && !draft_path->empty();
   const auto& algorithm = speculative_algorithm();
   if (num_speculative_tokens() > 0) {
+    if (SpeculativeConfig::is_block_diffusion_algorithm(algorithm)) {
+      CHECK(Platform::is_npu())
+          << algorithm << " block-diffusion draft is not supported on "
+          << Platform::type_str() << ".";
+      CHECK(cp_size() <= 1 || is_deepseek_v4_family(model_type))
+          << "Block-diffusion speculative decoding does not support "
+             "context parallelism (cp_size > 1).";
+    }
     if (!SpeculativeConfig::is_suffix_algorithm(algorithm)) {
       CHECK(has_draft_model)
           << algorithm << " speculative decoding requires --draft_model.";

@@ -109,7 +109,6 @@ class DenseDcpFia:
     def _kwargs(self, metadata: DenseDcpMetadata, block_table: torch.Tensor, block_size: int) -> dict[str, object]:
         return {
             "pse_shift": None,
-            "atten_mask": None,
             "actual_seq_lengths": metadata.query_seq_ends,
             "actual_seq_lengths_kv": metadata.local_kv_lengths,
             "block_table": block_table,

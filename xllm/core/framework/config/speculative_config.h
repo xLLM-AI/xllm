@@ -83,10 +83,6 @@ class SpeculativeConfig final {
                                           std::string_view algorithm,
                                           bool is_draft_engine);
 
-  static std::optional<bool> chunked_block_diffusion(
-      std::string_view algorithm,
-      std::string_view model_type);
-
   static bool requires_aux_hidden_capture(std::string_view algorithm) {
     return is_eagle3_algorithm(algorithm) ||
            is_block_diffusion_algorithm(algorithm);

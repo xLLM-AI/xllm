@@ -25,9 +25,86 @@ import torch.nn.functional as F
 from xllm_kernel.ops.attention.fia import get_fused_attention
 from xllm_kernel.ops.kv_cache import update_decode_graph_metadata
 
+from xllm.python.model_executor.forward_context import (
+    borrow_acl_graph_tensor,
+    get_execution_workspace,
+    shares_execution_workspace,
+)
+
 _MIN_PAD_HEAD_DIM = 64
 _MAX_PAD_HEAD_DIM = 128
 _FIA_BLOCK_SIZE = 128
+
+
+class FiaVisibility:
+    def __init__(self, device: torch.device) -> None:
+        self.device = device
+        self._compressed: torch.Tensor | None = None
+        self._live: dict[tuple[object, ...], torch.Tensor] = {}
+
+    def reset(self) -> None:
+        self._live.clear()
+
+    def packed(self, *, causal: bool, sliding_window: int = 0) -> dict[str, object]:
+        options: dict[str, object] = {"causal": causal}
+        if sliding_window > 0:
+            options["sliding_window"] = sliding_window
+        if causal or sliding_window > 0:
+            if self._compressed is None:
+                self._compressed = torch.triu(torch.ones(2048, 2048, dtype=torch.int8), 1).to(self.device)
+            options["atten_mask"] = self._compressed
+        return options
+
+    def live(
+        self,
+        kv_lengths: torch.Tensor,
+        query_width: int,
+        key_positions_or_capacity: torch.Tensor | int,
+        *,
+        causal: bool = False,
+        sliding_window: int = 0,
+        decode_workspace: bool = False,
+        borrow: bool = False,
+    ) -> dict[str, object]:
+        shared_workspace = decode_workspace and shares_execution_workspace()
+        if isinstance(key_positions_or_capacity, int):
+            key_positions, kv_capacity = None, key_positions_or_capacity
+        else:
+            key_positions, kv_capacity = key_positions_or_capacity, key_positions_or_capacity.shape[-1]
+        cache_key = (query_width, kv_capacity, causal, sliding_window, key_positions is not None, decode_workspace)
+        mask = self._live.get(cache_key) if not decode_workspace or shared_workspace else None
+        if mask is None:
+            lengths = kv_lengths.view(-1, 1, 1, 1)
+            if key_positions is None:
+                dtype = torch.int32 if decode_workspace else torch.int64
+                key_positions = torch.arange(kv_capacity, dtype=dtype, device=lengths.device).view(1, 1, 1, -1)
+            if shared_workspace:
+                mask = get_execution_workspace(
+                    ("DEVICE_LENGTH_DECODE_MASK", lengths.shape[0], kv_capacity),
+                    lambda: torch.empty(lengths.shape[0] * kv_capacity, dtype=torch.bool, device=lengths.device),
+                ).view(lengths.shape[0], 1, 1, kv_capacity)
+                torch.ge(key_positions, lengths, out=mask)
+            else:
+                if sliding_window > 0 or (causal and query_width > 1):
+                    rows = torch.arange(query_width, device=lengths.device).view(1, 1, -1, 1)
+                    query_positions = lengths - query_width + rows
+                    mask = key_positions > query_positions if causal else key_positions >= lengths
+                    if sliding_window > 0:
+                        mask = mask | (key_positions <= query_positions - sliding_window)
+                else:
+                    mask = key_positions >= lengths
+                mask = mask.expand(-1, 1, query_width, -1).contiguous()
+            if not decode_workspace or shared_workspace:
+                self._live[cache_key] = mask
+        return {"atten_mask": borrow_acl_graph_tensor(mask) if borrow else mask}
+
+    @staticmethod
+    def workspace(query: torch.Tensor, kv_capacity: int) -> dict[str, object]:
+        return {
+            "atten_mask": torch.empty(
+                (query.shape[0], 1, query.shape[2], kv_capacity), dtype=torch.bool, device=query.device
+            ),
+        }
 
 
 def vision_fusion_attention(
@@ -66,7 +143,6 @@ def vision_fusion_attention(
             query=q.contiguous(),
             key=k.contiguous(),
             value=v.contiguous(),
-            atten_mask=None,
             block_table=None,
             input_layout="TND",
             block_size=_FIA_BLOCK_SIZE,
