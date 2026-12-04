@@ -47,6 +47,7 @@ limitations under the License.
 #include "core/framework/model_loader/hf_model_config.h"
 #include "core/framework/multimodal/mm_codec.h"
 #include "core/framework/multimodal/mm_data.h"
+#include "core/platform/platform.h"
 #include "framework/chat_template/chat_template_factory.h"
 #include "framework/model/model_args.h"
 #include "framework/request/request.h"
@@ -145,8 +146,8 @@ VLMMaster::VLMMaster(const Options& options)
   resolve_npu_kernel_backend(&options_, /*model_component=*/"causal_vlm");
 #endif
   CHECK(!options_.enable_disagg_pd() ||
-        options_.kv_cache_transfer_mode() != "PULL")
-      << "VLM disaggregated PD does not support KV cache PULL.";
+        options_.kv_cache_transfer_mode() == "PUSH")
+      << "Disaggregated VLM requires KV cache PUSH.";
   options_.validate(model_type);
   validate_layerwise_split_size_startup_config(options_, model_type);
   const bool use_speculative_engine =
@@ -175,10 +176,14 @@ VLMMaster::VLMMaster(const Options& options)
       .max_processor_cache_items(options_.max_processor_cache_items());
 
   if (use_speculative_engine) {
-    CHECK(!options_.enable_disagg_pd())
-        << "VLM speculative decoding does not support disaggregated PD";
-    CHECK(!options_.enable_service_routing())
-        << "VLM speculative decoding does not support service routing";
+    CHECK(
+        !options_.enable_disagg_pd() ||
+        (Platform::is_npu() &&
+         ModelConfig::is_python_model_impl(engine_options.model_impl()) &&
+         SpeculativeConfig::is_mtp_algorithm(options_.speculative_algorithm())))
+        << "Disaggregated speculative VLM requires Python MTP with NPU PUSH.";
+    CHECK(!options_.enable_service_routing() || options_.enable_disagg_pd())
+        << "Speculative VLM service routing requires disaggregated PD.";
     engine_options.draft_model_path(options_.draft_model_path())
         .num_speculative_tokens(options_.num_speculative_tokens())
         .speculative_algorithm(options_.speculative_algorithm())

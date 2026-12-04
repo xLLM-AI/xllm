@@ -5,6 +5,7 @@ cc_library(
     disaggregation
   HDRS
     cancelled_pd_reservations.h
+    disagg_pd_connector.h
     pd_scheduler.h
     pd_service.h
     pd_service_impl.h
@@ -12,6 +13,7 @@ cc_library(
     pd_response.h
     pd_kv_response.h
   SRCS
+    disagg_pd_connector.cpp
     pd_scheduler.cpp
     pd_service.cpp
     pd_service_impl.cpp
@@ -20,6 +22,8 @@ cc_library(
     pd_kv_response.cpp
   DEPS
     :util
+    :pd_cache_transfer
+    :kv_connector
     :scheduler
     :kv_cache_manager
     :distributed_runtime

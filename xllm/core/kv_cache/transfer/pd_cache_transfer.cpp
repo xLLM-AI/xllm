@@ -179,13 +179,16 @@ PDCacheTransfer::Chunk PDCacheTransfer::build_push(
     Slice<BlockGroup> groups,
     uint32_t seq_len,
     uint32_t kv_split_size,
-    std::shared_ptr<KVCacheBlockLease> lease) {
+    std::shared_ptr<KVCacheBlockLease> lease) const {
   if (receiving() || !pending()) {
     return {};
   }
   const TransferKVInfo& full_info = info_;
 
-  TransferKVInfo info;
+  Chunk chunk;
+  chunk.lease = std::move(lease);
+  chunk.next_block_indices.reserve(full_info.mappings.size());
+  TransferKVInfo& info = chunk.info;
   info.mappings.reserve(full_info.mappings.size());
   info.request_id = full_info.request_id;
   info.rank_local_mapping = full_info.rank_local_mapping;
@@ -281,7 +284,10 @@ PDCacheTransfer::Chunk PDCacheTransfer::build_push(
     const size_t stable_end = static_cast<size_t>(seq_len / block_size);
     const size_t advanced_transfer_idx =
         std::max(next_transfer_idx, std::min(stable_end, map_end));
-    next_block_indices_[full_mapping.group_id] = advanced_transfer_idx;
+    if (advanced_transfer_idx != next_transfer_idx) {
+      chunk.next_block_indices.emplace(full_mapping.group_id,
+                                       advanced_transfer_idx);
+    }
     if (next_transfer_idx >= map_end || map_end <= remote_origin) {
       info.mappings.emplace_back(std::move(step_mapping));
       continue;
@@ -334,7 +340,21 @@ PDCacheTransfer::Chunk PDCacheTransfer::build_push(
     }
     info.mappings.emplace_back(std::move(step_mapping));
   }
-  return {.info = std::move(info), .lease = std::move(lease)};
+  return chunk;
+}
+
+void PDCacheTransfer::submit_push(const Chunk& chunk,
+                                  std::shared_future<void> receipt) {
+  for (const auto& [group_id, next] : chunk.next_block_indices) {
+    next_block_indices_.at(group_id) = next;
+  }
+  push_receipts_.emplace_back(std::move(receipt));
+}
+
+void PDCacheTransfer::wait_for_push() const {
+  for (const auto& receipt : push_receipts_) {
+    receipt.get();
+  }
 }
 
 }  // namespace xllm

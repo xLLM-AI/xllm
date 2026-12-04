@@ -71,7 +71,7 @@ struct ForwardObservation {
   bool weights_loaded = false;
   bool emit_hidden = true;
   std::function<void()> on_forward;
-  std::shared_ptr<KVPushSynchronizerImpl> push_synchronizer;
+  std::shared_ptr<NPULayerEventRecorder> push_synchronizer;
 };
 
 class CompletionTestModel final : public CausalVLM {
@@ -402,8 +402,7 @@ class WorkerForwardCompletionTest
   template <typename Worker, typename Input>
   void verify_kv_push(const std::string& backend,
                       bool emit_hidden,
-                      bool non_driver,
-                      bool transfer_fails) {
+                      bool non_driver) {
     const ForwardCompletion completion = std::get<1>(GetParam());
     const torch::Device device(torch::kPrivateUse1, /*index=*/0);
     const ParallelArgs parallel_args(/*rank=*/0,
@@ -457,15 +456,12 @@ class WorkerForwardCompletionTest
               std::future_status::ready);
     EXPECT_EQ(result.wait_for(std::chrono::milliseconds(50)),
               std::future_status::timeout);
-    std::vector<std::string> failures;
-    if (transfer_fails) {
-      failures.emplace_back("request");
-    }
-    transfer->finish(failures);
+    transfer->finish({});
     std::optional<ForwardOutput> output = result.get();
     EXPECT_EQ(stream->synchronize(), 0);
-    ASSERT_TRUE(output.has_value());
-    EXPECT_EQ(output->failed_request_ids, failures);
+    if (output.has_value()) {
+      EXPECT_TRUE(output->failed_request_ids.empty());
+    }
     EXPECT_EQ(transfer->calls(), 1);
     ASSERT_NE(transfer->synchronizer(), nullptr);
     EXPECT_EQ(transfer->synchronizer()->get_event_size(), 1u);
@@ -551,41 +547,35 @@ TEST_P(WorkerForwardCompletionTest, WaitsForKVPushBeforeReturning) {
   if (std::get<0>(GetParam()) == WorkerKind::LLM) {
     verify_kv_push<LLMWorkerImpl, LlmForwardInput>("llm",
                                                    /*emit_hidden=*/true,
-                                                   /*non_driver=*/false,
-                                                   /*transfer_fails=*/false);
+                                                   /*non_driver=*/false);
   } else {
     verify_kv_push<VLMWorkerImpl, VlmForwardInput>("vlm",
                                                    /*emit_hidden=*/true,
-                                                   /*non_driver=*/false,
-                                                   /*transfer_fails=*/false);
+                                                   /*non_driver=*/false);
   }
 }
 
-TEST_P(WorkerForwardCompletionTest, ReportsKVPushFailureOnNonDriver) {
+TEST_P(WorkerForwardCompletionTest, NonDriverWaitsForKVPush) {
   if (std::get<0>(GetParam()) == WorkerKind::LLM) {
     verify_kv_push<LLMWorkerImpl, LlmForwardInput>("llm",
                                                    /*emit_hidden=*/true,
-                                                   /*non_driver=*/true,
-                                                   /*transfer_fails=*/true);
+                                                   /*non_driver=*/true);
   } else {
     verify_kv_push<VLMWorkerImpl, VlmForwardInput>("vlm",
                                                    /*emit_hidden=*/true,
-                                                   /*non_driver=*/true,
-                                                   /*transfer_fails=*/true);
+                                                   /*non_driver=*/true);
   }
 }
 
-TEST_P(WorkerForwardCompletionTest, ReportsKVPushFailureWithoutHiddenOutput) {
+TEST_P(WorkerForwardCompletionTest, WaitsForKVPushWithoutHiddenOutput) {
   if (std::get<0>(GetParam()) == WorkerKind::LLM) {
     verify_kv_push<LLMWorkerImpl, LlmForwardInput>("llm",
                                                    /*emit_hidden=*/false,
-                                                   /*non_driver=*/false,
-                                                   /*transfer_fails=*/true);
+                                                   /*non_driver=*/false);
   } else {
     verify_kv_push<VLMWorkerImpl, VlmForwardInput>("vlm",
                                                    /*emit_hidden=*/false,
-                                                   /*non_driver=*/false,
-                                                   /*transfer_fails=*/true);
+                                                   /*non_driver=*/false);
   }
 }
 

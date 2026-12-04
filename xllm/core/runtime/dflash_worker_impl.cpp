@@ -210,11 +210,10 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_prefill(
         << "DFlash prefill hidden/cache slot count mismatch.";
 
     AUTO_COUNTER(speculative_execution_latency_seconds_draft);
-    append_failed_request_ids(output,
-                              write_context_kv(target_forward_input,
-                                               embeddings,
-                                               target_forward_input.positions,
-                                               context_cache_slots));
+    write_context_kv(target_forward_input,
+                     embeddings,
+                     target_forward_input.positions,
+                     context_cache_slots);
   }
 
   if (input.sampling_params.num_sample_seqs() > 0) {
@@ -358,10 +357,8 @@ std::optional<ForwardOutput> DFlashWorkerImpl::finalize_verify(
         prepare_stream_->record_event_or_sync();
     CHECK(compute_stream_->wait_event(context_hidden_ready_event))
         << "failed to wait DFlash context hidden ready event";
-    append_failed_request_ids(
-        target_output,
-        write_context_kv(
-            input, context_hidden, positions_device, new_cache_slots_device));
+    write_context_kv(
+        input, context_hidden, positions_device, new_cache_slots_device);
   }
   embedding_cache_->write_target_context(embedding.embedding_ids,
                                          embedding.request_ids,
@@ -472,7 +469,7 @@ void DFlashWorkerImpl::prepare_query_inputs(LlmForwardInput& query_input) {
   query_input.runtime.device_tensors_ready = true;
 }
 
-std::vector<std::string> DFlashWorkerImpl::write_context_kv(
+void DFlashWorkerImpl::write_context_kv(
     const LlmForwardInput& input,
     const torch::Tensor& context_hidden,
     const torch::Tensor& positions_device,
@@ -506,14 +503,11 @@ std::vector<std::string> DFlashWorkerImpl::write_context_kv(
           std::make_shared<NPULayerSynchronizerImpl>(
               draft_impl_->context_.get_model_args().n_layers());
       input.input_params.parallel.layer_synchronizer = layer_synchronizer;
-      auto request_ids =
-          KVTransfer::unique_request_ids(input.transfer_kv_infos);
       return KVTransferCompletion(kv_transfer_->push_kv_blocks_async(
-                                      input.transfer_kv_infos,
-                                      draft_impl_->context_.get_parallel_args(),
-                                      layer_synchronizer,
-                                      /*is_spec_draft=*/true),
-                                  std::move(request_ids));
+          input.transfer_kv_infos,
+          draft_impl_->context_.get_parallel_args(),
+          layer_synchronizer,
+          /*is_spec_draft=*/true));
     }
     return KVTransferCompletion{};
   }();
@@ -537,10 +531,8 @@ std::vector<std::string> DFlashWorkerImpl::write_context_kv(
   // Wait for the draft KV push (if any) so the source draft cache is not
   // overwritten by the next step while the transfer is still reading it
   // (mirrors step_internal's wait_kv_push()). No-op when no push was issued.
-  return kv_transfers.wait(
+  kv_transfers.wait(
       draft_impl_->context_.get_parallel_args().kv_transfer_groups(), device_);
-#else
-  return {};
 #endif
 }
 

@@ -76,11 +76,10 @@ class DFlashWorkerImpl : public DraftModelSpecWorkerImpl<LlmForwardInput> {
  private:
   bool prepare_draft_metadata(LlmForwardInput& query_input);
 
-  std::vector<std::string> write_context_kv(
-      const LlmForwardInput& input,
-      const torch::Tensor& context_hidden,
-      const torch::Tensor& positions_device,
-      const torch::Tensor& new_cache_slots_device);
+  void write_context_kv(const LlmForwardInput& input,
+                        const torch::Tensor& context_hidden,
+                        const torch::Tensor& positions_device,
+                        const torch::Tensor& new_cache_slots_device);
 
  protected:
   torch::Tensor anchor_token_ids(const LlmForwardInput& input) const;

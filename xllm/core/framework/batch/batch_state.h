@@ -42,6 +42,10 @@ class BatchKVTransfers final {
  public:
   using Done = std::function<void(bool)>;
   ~BatchKVTransfers() {
+    if (push_done_) {
+      CHECK(!submitted_) << "Forward retired with outstanding P/D writes";
+      push_done_(false);
+    }
     if (done_) {
       CHECK(!submitted_) << "Forward retired with outstanding Host writes";
       done_(false);
@@ -52,11 +56,29 @@ class BatchKVTransfers final {
     blocks_ = std::move(blocks);
     done_ = std::move(done);
   }
+  void bind_push(std::vector<TransferKVInfo> mappings,
+                 std::function<void()> commit,
+                 Done done) {
+    CHECK(!push_done_);
+    push_ = std::move(mappings);
+    push_done_ = std::move(done);
+    commit_push_ = std::move(commit);
+  }
+  std::vector<TransferKVInfo> take_push() { return std::move(push_); }
   std::vector<HostWritebackBlock> take_blocks() { return std::move(blocks_); }
   void require_host_restore() { restore_ = true; }
   bool take_host_restore() { return std::exchange(restore_, false); }
-  void submit() { submitted_ = true; }
+  void submit() {
+    submitted_ = true;
+    if (auto commit = std::exchange(commit_push_, {})) {
+      commit();
+    }
+  }
   void complete() {
+    submit();
+    if (auto done = std::exchange(push_done_, {})) {
+      done(true);
+    }
     if (auto done = std::exchange(done_, {})) {
       done(true);
     }
@@ -65,6 +87,9 @@ class BatchKVTransfers final {
  private:
   std::vector<HostWritebackBlock> blocks_;
   Done done_;
+  std::vector<TransferKVInfo> push_;
+  Done push_done_;
+  std::function<void()> commit_push_;
   bool submitted_ = false;
   bool restore_ = false;
 };

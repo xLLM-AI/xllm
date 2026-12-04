@@ -34,10 +34,9 @@ namespace {
 
 using namespace std::chrono_literals;
 
-TEST(KVTransferCompletionTest, WaitsForTransferAndReportsFailures) {
+TEST(KVTransferCompletionTest, WaitsForTheLastWrite) {
   folly::Promise<std::vector<std::string>> promise;
-  KVTransferCompletion completion(promise.getSemiFuture(),
-                                  {"request-success", "request-failure"});
+  KVTransferCompletion completion(promise.getSemiFuture());
   std::promise<void> waiter_started;
   std::future<void> started = waiter_started.get_future();
   auto result = std::async(std::launch::async, [&]() {
@@ -47,25 +46,32 @@ TEST(KVTransferCompletionTest, WaitsForTransferAndReportsFailures) {
 
   started.wait();
   EXPECT_EQ(result.wait_for(50ms), std::future_status::timeout);
-  promise.setValue(std::vector<std::string>{"request-failure"});
-  EXPECT_EQ(result.get(), (std::vector<std::string>{"request-failure"}));
+  promise.setValue(std::vector<std::string>{});
+  result.get();
 }
 
-TEST(KVTransferCompletionTest, MarksAllRequestsFailedIfTransferThrows) {
-  folly::Promise<std::vector<std::string>> promise;
-  KVTransferCompletion completion(promise.getSemiFuture(), {"first", "second"});
-  promise.setException(std::runtime_error("push failed"));
-
-  EXPECT_EQ(completion.wait({}, Device(torch::kCPU)),
-            (std::vector<std::string>{"first", "second"}));
+TEST(KVTransferCompletionTest, LostOrFailedPushStopsTheWorker) {
+  for (const bool lost : {false, true}) {
+    EXPECT_DEATH(
+        {
+          folly::Promise<std::vector<std::string>> p;
+          KVTransferCompletion completion(p.getSemiFuture());
+          if (lost) {
+            p.setException(std::runtime_error("lost"));
+          } else {
+            p.setValue(std::vector<std::string>{"first"});
+          }
+          completion.wait({}, Device(torch::kCPU));
+        },
+        "P/D PUSH write");
+  }
 }
 
 TEST(KVTransferCompletionTest, RejectsPendingTransferAtDestruction) {
   EXPECT_DEATH(
       {
         folly::Promise<std::vector<std::string>> promise;
-        KVTransferCompletion completion(promise.getSemiFuture(),
-                                        {"request-pending"});
+        KVTransferCompletion completion(promise.getSemiFuture());
       },
       "pending KV transfers");
 }
@@ -123,35 +129,24 @@ TEST(KVTransferTrackerTest, DestructionWaitsForTrackedTransfer) {
   EXPECT_EQ(result.wait_for(1s), std::future_status::ready);
 }
 
-class FailureProcessGroup final : public ProcessGroup {
+class CountingProcessGroup final : public ProcessGroup {
  public:
-  explicit FailureProcessGroup(bool remote_failure = false)
-      : ProcessGroup(/*rank=*/0, /*world_size=*/2, torch::Device(torch::kCPU)),
-        remote_failure_(remote_failure) {}
-
+  CountingProcessGroup() : ProcessGroup(0, 2, torch::Device(torch::kCPU)) {}
   void allreduce(torch::Tensor& input) override {
-    ++reductions_;
-    if (remote_failure_) {
-      input.index_put_({1}, 1);
-    }
+    EXPECT_EQ(input.numel(), 1);
+    ++reductions;
   }
-
-  int32_t reductions_ = 0;
-
- private:
-  bool remote_failure_;
+  int reductions = 0;
 };
 
-TEST(KVTransferCompletionTest, MergesFailuresAcrossDistinctReplicaGroups) {
+TEST(KVTransferCompletionTest, EveryWriterCompletesBeforeTheDriverReturns) {
   folly::Promise<std::vector<std::string>> promise;
-  KVTransferCompletion completion(promise.getSemiFuture(), {"second", "first"});
-  promise.setValue(std::vector<std::string>{"first"});
-  FailureProcessGroup tp(/*remote_failure=*/true);
-  FailureProcessGroup cp;
-  EXPECT_EQ(completion.wait({&tp, &cp}, Device(torch::kCPU)),
-            (std::vector<std::string>{"first", "second"}));
-  EXPECT_EQ(tp.reductions_, 1);
-  EXPECT_EQ(cp.reductions_, 1);
+  KVTransferCompletion completion(promise.getSemiFuture());
+  promise.setValue(std::vector<std::string>{});
+  CountingProcessGroup tp, cp;
+  completion.wait({&tp, &cp}, Device(torch::kCPU));
+  EXPECT_EQ(tp.reductions, 1);
+  EXPECT_EQ(cp.reductions, 1);
 }
 
 }  // namespace

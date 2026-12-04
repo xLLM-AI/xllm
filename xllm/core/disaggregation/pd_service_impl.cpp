@@ -275,7 +275,8 @@ void PDServiceImpl::decode_recv_new_requests(
     }
 
     Sequence* sequence = new_request->sequences()[0].get();
-    if (!scheduler_->try_allocate(sequence)) {
+    auto dest = scheduler_->reserve_decode_destination(new_request);
+    if (!dest.hasValue()) {
       if (scheduler_->exceeds_decode_capacity(sequence)) {
         LOG(ERROR) << "Decode cannot fit request prompt at any load, "
                    << "request_id=" << req.req_id()
@@ -301,8 +302,6 @@ void PDServiceImpl::decode_recv_new_requests(
                                req.req_id(),
                                virtual_memory_block_ids,
                                resp)) {
-      scheduler_->release_request_blocks(std::move(new_request),
-                                         /*cache_prefix=*/false);
       resp->clear_groups();
       resp->clear_virtual_kv_cache_layer_global_offsets();
       resp->set_status_code(500);
@@ -310,7 +309,8 @@ void PDServiceImpl::decode_recv_new_requests(
     }
 
     // Publish the reservation only after its transfer metadata is complete.
-    if (!scheduler_->decode_schedule(new_request, request->prefill_name())) {
+    if (!scheduler_->register_decode_destination(std::move(*dest),
+                                                 request->prefill_name())) {
       LOG(ERROR) << "Failed to schedule new decode instance request: "
                  << req.req_id();
       // Request and blocks are released in scheduler.

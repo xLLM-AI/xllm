@@ -406,13 +406,7 @@ void ForwardInputBuilder::process_sequences_multithreaded() {
         state_.mtp_bootstrap_embeddings.end(),
         state.mtp_bootstrap_embeddings.begin(),
         state.mtp_bootstrap_embeddings.end());
-    state_.transfer_kv_infos.insert(state_.transfer_kv_infos.end(),
-                                    state.transfer_kv_infos.begin(),
-                                    state.transfer_kv_infos.end());
-    state_.transfer_leases.insert(
-        state_.transfer_leases.end(),
-        std::make_move_iterator(state.transfer_leases.begin()),
-        std::make_move_iterator(state.transfer_leases.end()));
+
     state_.scheduled_mm_data_vec.insert(state_.scheduled_mm_data_vec.end(),
                                         state.scheduled_mm_data_vec.begin(),
                                         state.scheduled_mm_data_vec.end());
@@ -719,27 +713,6 @@ torch::Tensor ForwardInputBuilder::get_mrope_positions(Sequence* sequence,
   }
 }
 
-void ForwardInputBuilder::append_pd_transfer(Sequence* sequence,
-                                             uint32_t seq_len,
-                                             BuilderState& state) {
-  if (!sequence->kv_state().pd_transfer()) {
-    return;
-  }
-  auto chunk = sequence->kv_state().prepare_pd_push(
-      seq_len, static_cast<uint32_t>(options_.kv_split_size));
-  const bool has_transfer = std::any_of(chunk.info.mappings.begin(),
-                                        chunk.info.mappings.end(),
-                                        [](const KVTransferMapping& mapping) {
-                                          return !mapping.local_ids.empty();
-                                        });
-  if (has_transfer) {
-    state.transfer_kv_infos.emplace_back(std::move(chunk.info));
-  }
-  if (chunk.lease) {
-    state.transfer_leases.emplace_back(std::move(chunk.lease));
-  }
-}
-
 void ForwardInputBuilder::setup_kv_cache_info(Sequence* sequence,
                                               uint32_t n_kv_cache_tokens,
                                               uint32_t seq_len,
@@ -794,7 +767,6 @@ void ForwardInputBuilder::setup_kv_cache_info(Sequence* sequence,
       }
       state.multi_block_tables[m].emplace_back(std::move(block_ids));
     }
-    append_pd_transfer(sequence, seq_len, state);
     return;
   }
 
@@ -843,8 +815,6 @@ void ForwardInputBuilder::setup_kv_cache_info(Sequence* sequence,
                               state.paged_kv_indptr,
                               state.paged_kv_indices,
                               state.paged_kv_last_page_len);
-
-  append_pd_transfer(sequence, seq_len, state);
 
   state.block_tables_vec.emplace_back(std::move(block_ids));
 }
@@ -1009,12 +979,6 @@ Input ForwardInputBuilder::build_forward_input() {
         << "EPLB decode mask must align with flattened tokens.";
     input_params.expert.eplb_decode_token_mask =
         torch::tensor(state_.eplb_decode_token_mask, torch::kBool);
-  }
-
-  forward_input.transfer_kv_infos = std::move(state_.transfer_kv_infos);
-  if (!state_.transfer_leases.empty()) {
-    forward_input.runtime.cache_lease = std::make_shared<KVCacheBlockLease>(
-        std::vector<Block>{}, std::move(state_.transfer_leases));
   }
 
   if (!state_.sampling.empty()) {
