@@ -24,7 +24,6 @@ limitations under the License.
 #include "common/types.h"
 #include "core/common/global_flags.h"
 #include "core/common/metrics.h"
-#include "core/framework/config/execution_config.h"
 #include "core/platform/device.h"
 #include "framework/parallel_state/parallel_args.h"
 #include "framework/parallel_state/parallel_state.h"
@@ -84,9 +83,7 @@ bool DiTEngine::init_model() {
   futures.reserve(worker_clients_num_);
   for (auto& worker : worker_clients_) {
     futures.push_back(worker->init_model_async(
-        model_path,
-        ::xllm::ExecutionConfig::get_instance().random_seed(),
-        MasterStatus::WAKEUP));
+        model_path, options_.random_seed(), MasterStatus::WAKEUP));
   }
 
   // wait for all futures to complete
