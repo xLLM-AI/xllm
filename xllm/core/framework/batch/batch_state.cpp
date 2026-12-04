@@ -172,14 +172,16 @@ BatchInputData BatchState::input_data(const BatchSequencePlan& plan) {
     size_t block_count = 0;
     for (auto* sequence : plan.sequences()) {
       const auto blocks = sequence->kv_state().blocks(BlockType::KV);
-      if (needs_execution_lease(blocks)) {
+      if (!sequence->kv_state().pd_transfer() &&
+          needs_execution_lease(blocks)) {
         block_count += blocks.size();
       }
     }
     retained_blocks.reserve(block_count);
     for (auto* sequence : plan.sequences()) {
       const auto blocks = sequence->kv_state().blocks(BlockType::KV);
-      if (!needs_execution_lease(blocks)) {
+      if (sequence->kv_state().pd_transfer() ||
+          !needs_execution_lease(blocks)) {
         continue;
       }
       // Static aliases affect recurrent copy-on-write and Host offload
@@ -219,6 +221,16 @@ Input BatchState::build_forward_input(const BatchInputData& data,
 
   input.input_params.meta.requires_host_restore =
       std::exchange(requires_host_restore_, false);
+  if (input.runtime.cache_lease) {
+    std::vector<std::shared_ptr<KVCacheBlockLease>> leases;
+    leases.reserve(2);
+    leases.emplace_back(std::move(input.runtime.cache_lease));
+    if (forward_cache_lease_) {
+      leases.emplace_back(std::move(forward_cache_lease_));
+    }
+    forward_cache_lease_ = std::make_shared<KVCacheBlockLease>(
+        std::vector<Block>{}, std::move(leases));
+  }
   input.runtime.cache_lease = forward_cache_lease_;
   return input;
 }

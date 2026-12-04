@@ -48,6 +48,7 @@ limitations under the License.
 #include "core/kv_cache/manager/block_manager_pool.h"
 #include "core/kv_cache/prefix/block_hasher.h"
 #include "core/kv_cache/storage/kv_cache.h"
+#include "core/kv_cache/transfer/pd_cache_transfer.h"
 #include "core/transport/shared_memory_transport.h"
 #include "core/util/scope_guard.h"
 #include "core/util/slice.h"
@@ -616,6 +617,162 @@ TYPED_TEST(ForwardCacheLeaseTest, TransferAndForwardCanCompleteInEitherOrder) {
               initial_free - (transfer_first ? 0 : 1));
     transfer.reset();
     EXPECT_EQ(manager.num_free_blocks(), initial_free);
+  }
+}
+
+TYPED_TEST(ForwardCacheLeaseTest,
+           PDSourceLeasePinsEveryPartitionAfterSequenceReset) {
+  for (const bool grouped : {false, true}) {
+    SCOPED_TRACE(grouped);
+    const std::vector<BlockType> types =
+        grouped ? std::vector<BlockType>{BlockType::SWA,
+                                         BlockType::C4,
+                                         BlockType::C128,
+                                         BlockType::EMBEDDING}
+                : std::vector<BlockType>{
+                      BlockType::KV, BlockType::LINEAR, BlockType::EMBEDDING};
+    std::vector<std::unique_ptr<BlockManagerImpl>> managers;
+    managers.reserve(types.size());
+    Sequence sequence = make_basic_sequence({1, 2, 3, 4});
+    TransferKVInfo info;
+    info.request_id = "pd-source-lease";
+    info.remote_instance_info.dp_size = 1;
+    info.mappings.reserve(types.size());
+    for (const BlockType type : types) {
+      BlockManager::Options options;
+      options.num_blocks(4).block_size(4).block_type(type).enable_prefix_cache(
+          false);
+      auto manager = std::make_unique<BlockManagerImpl>(options);
+      sequence.add_blocks(type, manager->allocate(1));
+      info.mappings.emplace_back(make_mapping(
+          type, {static_cast<uint64_t>(100 + cache_group_id(type))}));
+      managers.emplace_back(std::move(manager));
+    }
+    sequence.kv_state().start_pd_send(std::move(info));
+    TypeParam prepared;
+    {
+      Batch batch(&sequence);
+      prepared = batch.template prepare_forward_input<TypeParam>(ModelArgs());
+      ASSERT_NE(prepared.runtime.cache_lease, nullptr);
+      EXPECT_FALSE(prepared.input_params.meta.requires_host_restore);
+      ASSERT_EQ(prepared.transfer_kv_infos.size(), 1u);
+      ASSERT_EQ(prepared.transfer_kv_infos.front().mappings.size(),
+                types.size());
+      for (const BlockType type : types) {
+        const auto& mapping =
+            find_mapping(prepared.transfer_kv_infos.front(), type);
+        EXPECT_EQ(mapping.local_ids.size(), 1u);
+        EXPECT_EQ(mapping.remote_ids.size(), 1u);
+      }
+      sequence.reset();
+    }
+    for (const auto& manager : managers) {
+      EXPECT_EQ(manager->num_free_blocks(), 2u);
+    }
+    auto clone = prepared.clone();
+    prepared = TypeParam();
+    for (const auto& manager : managers) {
+      EXPECT_EQ(manager->num_free_blocks(), 2u);
+    }
+    clone = TypeParam();
+    for (const auto& manager : managers) {
+      EXPECT_EQ(manager->num_free_blocks(), 3u);
+    }
+  }
+}
+
+TYPED_TEST(ForwardCacheLeaseTest,
+           ThreadedPDInputKeepsEachSourceLeaseThroughRuntimeClones) {
+  constexpr uint32_t kQueryTokens = 32768;
+  ScopedPrefillChunkStride chunk_stride(kQueryTokens);
+  BlockManager::Options options;
+  options.num_blocks(4).block_size(kQueryTokens).enable_prefix_cache(false);
+  BlockManagerImpl manager(options);
+  const size_t initial_free = manager.num_free_blocks();
+  Sequence first = make_basic_sequence(std::vector<int32_t>(kQueryTokens, 1));
+  Sequence second = make_basic_sequence(std::vector<int32_t>(kQueryTokens, 2));
+  const std::array<Sequence*, 2> sequences = {&first, &second};
+  std::array<uint64_t, 2> source_ids;
+  for (size_t index = 0; index < sequences.size(); ++index) {
+    Sequence* sequence = sequences[index];
+    sequence->add_blocks(BlockType::KV, manager.allocate(/*num_blocks=*/1));
+    source_ids[index] = static_cast<uint64_t>(
+        sequence->kv_state().blocks(BlockType::KV)[0].id());
+    TransferKVInfo info;
+    info.request_id = "threaded-pd-" + std::to_string(index);
+    info.remote_instance_info.dp_size = 1;
+    info.mappings.emplace_back(make_mapping(BlockType::KV, {100 + index}));
+    sequence->kv_state().start_pd_send(std::move(info));
+  }
+  ThreadPool thread_pool(/*num_threads=*/2);
+  TypeParam prepared;
+  {
+    Batch batch;
+    batch.add(&first, kQueryTokens);
+    batch.add(&second, kQueryTokens);
+    // Two sequences and 65536 scheduled query tokens select the parallel build.
+    prepared = batch.template prepare_forward_input<TypeParam>(ModelArgs(),
+                                                               &thread_pool);
+    ASSERT_EQ(prepared.token_ids.numel(), 2 * kQueryTokens);
+    ASSERT_EQ(prepared.transfer_kv_infos.size(), sequences.size());
+    ASSERT_NE(prepared.runtime.cache_lease, nullptr);
+    std::array<bool, 2> seen = {false, false};
+    for (const TransferKVInfo& info : prepared.transfer_kv_infos) {
+      ASSERT_TRUE(info.request_id == "threaded-pd-0" ||
+                  info.request_id == "threaded-pd-1");
+      const size_t index = info.request_id == "threaded-pd-0" ? 0 : 1;
+      EXPECT_FALSE(seen[index]);
+      seen[index] = true;
+      const auto& mapping = find_mapping(info, BlockType::KV);
+      EXPECT_EQ(mapping.local_ids, std::vector<uint64_t>{source_ids[index]});
+      EXPECT_EQ(mapping.remote_ids, std::vector<uint64_t>{100 + index});
+    }
+    EXPECT_TRUE(seen[0]);
+    EXPECT_TRUE(seen[1]);
+    first.reset();
+    second.reset();
+  }
+  EXPECT_EQ(manager.num_free_blocks(), initial_free - sequences.size());
+  auto clone = prepared.clone();
+  prepared = TypeParam();
+  EXPECT_EQ(manager.num_free_blocks(), initial_free - sequences.size());
+  clone = TypeParam();
+  EXPECT_EQ(manager.num_free_blocks(), initial_free);
+}
+
+TYPED_TEST(ForwardCacheLeaseTest, PDSourceLeaseRetiresOnForwardCompletion) {
+  for (const bool overlap : {false, true}) {
+    SCOPED_TRACE(overlap);
+    BlockManager::Options options;
+    options.num_blocks(4).block_size(4).enable_prefix_cache(false);
+    BlockManagerImpl manager(options);
+    Sequence sequence = make_basic_sequence({1, 2, 3, 4});
+    sequence.add_blocks(BlockType::KV, manager.allocate(1));
+    TransferKVInfo info;
+    info.request_id = "pd-source-completion";
+    info.remote_instance_info.dp_size = 1;
+    info.mappings.emplace_back(make_mapping(BlockType::KV, {100}));
+    sequence.kv_state().start_pd_send(std::move(info));
+    Batch batch(&sequence);
+    auto prepared =
+        batch.template prepare_forward_input<TypeParam>(ModelArgs());
+    ASSERT_NE(prepared.runtime.cache_lease, nullptr);
+    EXPECT_FALSE(prepared.input_params.meta.requires_host_restore);
+    ASSERT_EQ(prepared.transfer_kv_infos.size(), 1u);
+    std::weak_ptr<KVCacheBlockLease> lease = prepared.runtime.cache_lease;
+    prepared = TypeParam();
+    sequence.reset();
+    if (overlap) {
+      batch.process_sample_output(RawForwardOutput(),
+                                  BatchOutputAction::RESERVE_PENDING);
+      EXPECT_FALSE(lease.expired());
+      EXPECT_EQ(manager.num_free_blocks(), 2u);
+    }
+    batch.process_sample_output(RawForwardOutput(),
+                                overlap ? BatchOutputAction::COMMIT_PENDING
+                                        : BatchOutputAction::IMMEDIATE);
+    EXPECT_TRUE(lease.expired());
+    EXPECT_EQ(manager.num_free_blocks(), 3u);
   }
 }
 
@@ -1980,7 +2137,7 @@ TEST(BatchTest, ChunkedPDTransferUsesStepWindow) {
   info.mappings.emplace_back(make_mapping(BlockType::KV, {100, 101, 102, 103}));
   info.dp_rank = 0;
   info.remote_instance_info.dp_size = 1;
-  seq.kv_state().set_transfer_kv_info(std::move(info));
+  seq.kv_state().start_pd_send(std::move(info));
 
   std::vector<Sequence*> sequences = {&seq};
   std::vector<uint32_t> budgets = {8};
@@ -1995,7 +2152,7 @@ TEST(BatchTest, ChunkedPDTransferUsesStepWindow) {
       find_mapping(input.transfer_kv_infos[0], BlockType::KV);
   EXPECT_EQ(mapping.local_ids, (std::vector<uint64_t>{1, 2}));
   EXPECT_EQ(mapping.remote_ids, (std::vector<uint64_t>{100, 101}));
-  EXPECT_EQ(seq.kv_state().next_transfer_block_idx(), 2u);
+  EXPECT_EQ(seq.kv_state().pd_transfer()->next_block_idx(BlockType::KV), 2u);
 }
 
 TEST(BatchTest, PrefixCacheTransferIgnoresKvCacheCursor) {
@@ -2035,7 +2192,7 @@ TEST(BatchTest, PrefixCacheTransferIgnoresKvCacheCursor) {
   info.mappings.emplace_back(make_mapping(BlockType::KV, {100, 101, 102}));
   info.dp_rank = 0;
   info.remote_instance_info.dp_size = 1;
-  seq.kv_state().set_transfer_kv_info(std::move(info));
+  seq.kv_state().start_pd_send(std::move(info));
 
   std::vector<Sequence*> sequences = {&seq};
   std::vector<uint32_t> budgets = {2};
@@ -2050,7 +2207,7 @@ TEST(BatchTest, PrefixCacheTransferIgnoresKvCacheCursor) {
       find_mapping(input.transfer_kv_infos[0], BlockType::KV);
   EXPECT_EQ(mapping.local_ids, (std::vector<uint64_t>{1, 2, 3}));
   EXPECT_EQ(mapping.remote_ids, (std::vector<uint64_t>{100, 101, 102}));
-  EXPECT_EQ(seq.kv_state().next_transfer_block_idx(), 2u);
+  EXPECT_EQ(seq.kv_state().pd_transfer()->next_block_idx(BlockType::KV), 2u);
 }
 
 TEST(BatchTest, ForwardInputPreservesTransferInfoAndBatchId) {
@@ -2088,7 +2245,7 @@ TEST(BatchTest, ForwardInputPreservesTransferInfoAndBatchId) {
   info.mappings.emplace_back(make_mapping(BlockType::KV, {100, 101, 102, 103}));
   info.dp_rank = 0;
   info.remote_instance_info.dp_size = 1;
-  seq.kv_state().set_transfer_kv_info(std::move(info));
+  seq.kv_state().start_pd_send(std::move(info));
 
   std::vector<Sequence*> sequences = {&seq};
   std::vector<uint32_t> budgets = {8};
@@ -2143,7 +2300,7 @@ TEST(BatchTest, ForwardInputPackedRoundTripPreservesTransportFields) {
   info.mappings.emplace_back(make_mapping(BlockType::KV, {100, 101}));
   info.dp_rank = 1;
   info.remote_instance_info.dp_size = 2;
-  seq.kv_state().set_transfer_kv_info(std::move(info));
+  seq.kv_state().start_pd_send(std::move(info));
 
   std::vector<Sequence*> sequences = {&seq};
   std::vector<uint32_t> budgets = {4};

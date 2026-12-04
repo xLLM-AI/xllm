@@ -622,36 +622,7 @@ void PDScheduler::dispatch_requests() {
                   << info.dst_virtual_kv_cache_layer_global_offsets.size();
         }
 
-        sequence->kv_state().set_transfer_kv_info(std::move(info));
-
-        // Compress per-group transfer cursors to the D-side shared count.
-        // advance_group_transfer_block_idx is monotonic max, so this is a
-        // no-op if the group's remote_shared_num is 0 (SWA / LINEAR under
-        // DECODE, or D that got no prefix cache hit); when it is >0, P
-        // starts pushing at the first block D actually needs, skipping the
-        // shared prefix without touching P's own local shared_num.
-        const auto& mappings =
-            sequence->kv_state().transfer_kv_info()->mappings;
-        for (const KVTransferMapping& mapping : mappings) {
-          if (mapping.remote_shared_num == 0) {
-            continue;
-          }
-          const std::optional<BlockType> block_type =
-              block_type_from_cache_group_id(mapping.group_id);
-          if (!block_type.has_value()) {
-            LOG(ERROR) << "Unknown KV cache transfer group_id: "
-                       << mapping.group_id;
-            continue;
-          }
-          if (block_type.value() == BlockType::KV) {
-            sequence->kv_state().advance_transfer_block_idx(
-                static_cast<size_t>(mapping.remote_shared_num));
-          } else {
-            sequence->kv_state().advance_group_transfer_block_idx(
-                block_type.value(),
-                static_cast<size_t>(mapping.remote_shared_num));
-          }
-        }
+        sequence->kv_state().start_pd_send(std::move(info));
       }
 
       // Retain the peer that actually accepted this RPC, even if discovery
@@ -707,6 +678,12 @@ void PDScheduler::prefill_send_first_generation() {
       release_request_blocks(request, /*cache_prefix=*/true);
     };
     for (auto& request : requests) {
+      const auto source_operation =
+          request->sequences().front()->kv_state().pd_transfer();
+      const auto source_lease =
+          options_.kv_cache_transfer_mode() == "PULL"
+              ? request->sequences().front()->kv_state().retain_blocks()
+              : nullptr;
       if (request->cancelled()) {
         fail_request(
             request,
@@ -874,6 +851,9 @@ void PDScheduler::prefill_send_first_generation() {
       // Measure the handoff on the original ingress clock. Decode acknowledges
       // only after restoring KV and accepting the first output; this includes
       // the acknowledgement's return trip without comparing clocks on hosts.
+      if (source_operation) {
+        source_operation->complete();
+      }
       request->record_server_first_token();
       request->state().decode_rpc_address.clear();
 
@@ -1070,6 +1050,9 @@ bool PDScheduler::decode_recv_first_generation(
     return false;
   }
   Sequence* sequence = request->sequences()[0].get();
+  // Keep the write lease until every selected worker has returned from PULL,
+  // including failures. Cancellation only withdraws publication permission.
+  const auto receive_operation = sequence->kv_state().pd_transfer();
   if (num_cached_tokens < 0 ||
       static_cast<size_t>(num_cached_tokens) > sequence->num_prompt_tokens()) {
     LOG(WARNING) << "Invalid num_cached_tokens from prefill, request_id: "
@@ -1127,6 +1110,39 @@ bool PDScheduler::decode_recv_first_generation(
   // the local interval after the first token is received.
   sequence->tbt(absl::Now());
 
+  const double prepare_seconds = receive_timer.elapsed_seconds();
+
+  // Pull KV cache only in native PULL mode. Heterogeneous PUSH writes directly
+  // into the final destination tensors before FirstGeneration is sent.
+  if (kv_cache_transfer_mode == "PULL") {
+    Timer pull_timer;
+    if (!receive_operation->prepare_pull(std::move(source_mappings))) {
+      LOG(ERROR) << "Invalid PULL KV mappings, request_id: " << req_id;
+      return false;
+    }
+
+    const int32_t dst_dp_rank = sequence->dp_rank();
+    CHECK(kv_transfer_coordinator_ != nullptr);
+    const bool pulled = kv_transfer_coordinator_->pull_kv_blocks(
+        src_dp_size,
+        src_dp_rank,
+        src_cluster_ids,
+        src_addrs,
+        dst_dp_rank,
+        receive_operation->info().mappings);
+    if (!pulled) {
+      LOG(ERROR) << "Failed to pull KV blocks, request_id: " << req_id;
+      return false;
+    }
+    VLOG(1) << "Decode KV restore request_id=" << req_id
+            << ", pull_ms=" << pull_timer.elapsed_seconds() * 1000.0;
+  }
+
+  if (request->cancelled() ||
+      !kv_cache_manager_->complete_pd_receive(sequence, receive_operation)) {
+    return false;
+  }
+  kv_restored = true;
   // TODO: we only support one sequence for currently.
   // Heterogeneous TP now restores the Prefill KV/linear state before Decode,
   // so its first token follows the same overlap protocol as every other PD
@@ -1139,72 +1155,6 @@ bool PDScheduler::decode_recv_first_generation(
   } else {
     sequence->append_token(first_token);
   }
-  const double prepare_seconds = receive_timer.elapsed_seconds();
-
-  // Pull KV cache only in native PULL mode. Heterogeneous PUSH writes directly
-  // into the final destination tensors before FirstGeneration is sent.
-  if (kv_cache_transfer_mode == "PULL") {
-    Timer pull_timer;
-    for (KVTransferMapping& mapping : source_mappings) {
-      const std::optional<BlockType> block_type =
-          block_type_from_cache_group_id(mapping.group_id);
-      if (!block_type.has_value()) {
-        LOG(ERROR) << "Unknown source KV transfer group, request_id=" << req_id
-                   << ", group_id=" << mapping.group_id;
-        return false;
-      }
-
-      if (block_type.value() == BlockType::LINEAR ||
-          block_type.value() == BlockType::EMBEDDING) {
-        const int32_t local_id = block_type.value() == BlockType::LINEAR
-                                     ? sequence->get_linear_state_slot_id()
-                                     : sequence->get_embedding_block_id();
-        if (local_id >= 0) {
-          mapping.local_ids.emplace_back(static_cast<uint64_t>(local_id));
-        }
-      } else {
-        const Slice<Block> blocks =
-            sequence->kv_state().blocks(block_type.value());
-        size_t local_begin = 0;
-        if (block_type.value() == BlockType::SWA &&
-            mapping.remote_ids.size() < blocks.size()) {
-          local_begin = blocks.size() - mapping.remote_ids.size();
-        }
-        mapping.local_ids.reserve(blocks.size() - local_begin);
-        for (size_t index = local_begin; index < blocks.size(); ++index) {
-          const Block& block = blocks[index];
-          if (block.is_valid()) {
-            mapping.local_ids.emplace_back(static_cast<uint64_t>(block.id()));
-          }
-        }
-      }
-      if (mapping.local_ids.size() != mapping.remote_ids.size()) {
-        LOG(ERROR) << "PULL KV mapping size mismatch, request_id=" << req_id
-                   << ", group_id=" << mapping.group_id
-                   << ", local=" << mapping.local_ids.size()
-                   << ", remote=" << mapping.remote_ids.size();
-        return false;
-      }
-    }
-
-    const int32_t dst_dp_rank = sequence->dp_rank();
-    CHECK(kv_transfer_coordinator_ != nullptr);
-    const bool pulled =
-        kv_transfer_coordinator_->pull_kv_blocks(src_dp_size,
-                                                 src_dp_rank,
-                                                 src_cluster_ids,
-                                                 src_addrs,
-                                                 dst_dp_rank,
-                                                 source_mappings);
-    if (!pulled) {
-      LOG(ERROR) << "Failed to pull KV blocks, request_id: " << req_id;
-      return false;
-    }
-    VLOG(1) << "Decode KV restore request_id=" << req_id
-            << ", pull_ms=" << pull_timer.elapsed_seconds() * 1000.0;
-  }
-
-  kv_restored = true;
   // Publish first-token output before making the request visible to Decode.
   // The dispatcher prepares output on the response thread and queues service
   // delivery in order. The client chooses the response format on that sender.
@@ -1259,7 +1209,7 @@ bool PDScheduler::try_allocate(Sequence* sequence) {
   // longer be scheduled to avoid frequent preemption.
   return kv_cache_manager_->kv_cache_utilization() <
              options_.prefill_scheduling_memory_usage_threshold() &&
-         kv_cache_manager_->try_allocate(sequence);
+         kv_cache_manager_->reserve_pd_receive(sequence);
 }
 
 bool PDScheduler::exceeds_decode_capacity(Sequence* sequence) const {

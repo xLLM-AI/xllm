@@ -2,6 +2,19 @@ include(cc_library)
 
 cc_library(
   NAME
+    pd_cache_transfer
+  HDRS
+    pd_cache_transfer.h
+  SRCS
+    pd_cache_transfer.cpp
+  DEPS
+    :kv_cache_block_types
+    :common
+    glog::glog
+)
+
+cc_library(
+  NAME
     cache_layout
   HDRS
     cache_layout.h
