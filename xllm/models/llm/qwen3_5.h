@@ -117,8 +117,7 @@ TORCH_MODULE(Qwen3_5ForCausalLM);
   LOAD_ARG_TEXT_OR_ROOT(rms_norm_eps, "rms_norm_eps", 1e-6);                   \
   LOAD_QWEN3_5_ROPE_ARG(rope_theta, 10000000.0f);                              \
   LOAD_ARG_TEXT_OR_ROOT(router_aux_loss_coef, "router_aux_loss_coef", 0.001f); \
-  LOAD_ARG_TEXT_OR_ROOT(use_sliding_window, "use_sliding_window", false);      \
-  LOAD_ARG_TEXT_OR_ROOT(sliding_window, "sliding_window", 4096);               \
+  LOAD_SLIDING_WINDOW(/*enabled_default_window=*/4096);                        \
   LOAD_ARG_TEXT_OR_ROOT(tie_word_embeddings, "tie_word_embeddings", false);    \
   LOAD_ARG_TEXT_OR_ROOT(vocab_size, "vocab_size", 151936);                     \
   LOAD_ARG_TEXT_OR_ROOT(                                                       \

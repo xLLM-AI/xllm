@@ -17,9 +17,9 @@ limitations under the License.
 
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <utility>
 
-#include "core/framework/dit_cache/dit_cache_config.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/model_context/model_context.h"
 #include "core/framework/quantization/quant_args.h"
@@ -35,7 +35,6 @@ class DiTModelContext {
                   std::unordered_map<std::string, ModelArgs> model_args,
                   std::unordered_map<std::string, QuantArgs> quant_args,
                   const torch::TensorOptions& tensor_options,
-                  const DiTCacheConfig& dit_config,
                   const std::string& model_type);
 
   const ModelArgs& get_model_args(const std::string& component) const;
@@ -64,14 +63,11 @@ class DiTModelContext {
     model_impl_ = std::move(model_impl);
   }
 
-  const DiTCacheConfig& get_dit_config() const { return dit_config_; }
-
  private:
   std::unordered_map<std::string, ModelArgs> model_args_;
   std::unordered_map<std::string, QuantArgs> quant_args_;
   ParallelArgs parallel_args_;
   torch::TensorOptions tensor_options_;
-  DiTCacheConfig dit_config_;
   std::string model_type_;
   std::string model_impl_;
 };

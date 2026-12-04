@@ -68,6 +68,7 @@ class HierarchyKVTransfer final {
     PROPERTY(uint32_t, kv_replica_rank) = 0;
     PROPERTY(uint32_t, layers);
     PROPERTY(double, host_blocks_factor) = 0.0;
+    PROPERTY(bool, enable_fabric_host_kv) = false;
     PROPERTY(uint32_t, layers_wise_copy_batchs) = 1;
     PROPERTY(bool, enable_mla) = false;
     PROPERTY(bool, enable_kvcache_store) = false;
@@ -128,7 +129,9 @@ class HierarchyKVTransfer final {
 
   static int32_t domain_group_id(CacheHandle handle, BlockType block_type);
   GroupedCaches build_device_groups(CacheDomain* domain) const;
-  void create_host_cache(CacheDomain* domain);
+  void create_host_cache(
+      CacheDomain* domain,
+      const std::shared_ptr<KVTensorAllocator>& host_allocator);
   HostKVLayout create_host_kv_layout(const CacheDomain& domain) const;
   HostKVRequest make_request(
       const std::vector<BlockTransferInfo>& block_transfer_info,

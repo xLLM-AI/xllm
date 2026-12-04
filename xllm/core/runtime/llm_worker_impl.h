@@ -20,7 +20,6 @@ limitations under the License.
 #include <functional>
 
 #include "forward_params.h"
-#include "framework/eplb/eplb_executor.h"
 #include "framework/model/causal_lm.h"
 #include "options.h"
 #include "runtime/worker_impl.h"
@@ -64,8 +63,6 @@ class LLMWorkerImpl : public WorkerImpl {
                         const ModelParamsView& params);
 
  protected:
-  void prepare_expert_input(ExpertInput& input) const override;
-
   std::optional<ForwardOutput> step_for_schedule_overlap(
       const LlmForwardInput& input,
       const std::function<void()>& prepare_sampling = {}) override;
@@ -75,10 +72,6 @@ class LLMWorkerImpl : public WorkerImpl {
   bool prepare_static_mtp_graph_tasks(const SpecVerifyGraphTaskSignal& signal,
                                       const Stream& signal_stream);
 #endif
-
- protected:
-  torch::Tensor expert_load_data_;
-  std::unique_ptr<EplbExecutor> eplb_executor_;
 };
 
 }  // namespace xllm

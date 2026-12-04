@@ -85,7 +85,8 @@ LinearStateBlockManager::reserve_for_sequence(Sequence* seq,
     const Slice<XXH3Key> hashes = seq->linear_state_hashes();
     CHECK_GE(hashes.size(), *checkpoint_index);
     const XXH3Key hash = hashes[*checkpoint_index - 1];
-    checkpoint_cached = prefix_cache_->contains(hash);
+    checkpoint_cached =
+        prefix_cache_->contains(hash, kv_state.prefix_producer());
     checkpoint = RecurrentCheckpointCommit{.index = *checkpoint_index,
                                            .hash = hash,
                                            .publish = !checkpoint_cached};
@@ -127,7 +128,7 @@ void LinearStateBlockManager::commit_for_sequence(
   }
   if (checkpoint->publish) {
     blocks->back().set_hash_value(checkpoint->hash.data);
-    prefix_cache_->insert(Slice<Block>(*blocks));
+    prefix_cache_->insert(Slice<Block>(*blocks), kv_state.prefix_producer());
   }
   kv_state.set_num_cached_blocks(partition_id(), checkpoint->index);
 }
@@ -136,21 +137,28 @@ std::vector<Block> LinearStateBlockManager::allocate_shared(
     const Slice<int32_t>& token_ids,
     const Slice<Block>& /*existed_shared_blocks*/,
     const MMData& /*mm_data*/,
-    const Slice<XXH3Key>& block_hashes) {
+    const Slice<XXH3Key>& block_hashes,
+    const std::shared_ptr<PrefixCacheProducer>& consumer) {
   // Leave a token for forward execution; KV block boundaries cannot constrain
   // sparse linear checkpoints without losing the matching recurrent state.
   if (token_ids.size() == 0) {
     return {};
   }
   return BlockManagerImpl::allocate_shared(
-      token_ids.slice(0, token_ids.size() - 1), {}, MMData(), block_hashes);
+      token_ids.slice(0, token_ids.size() - 1),
+      {},
+      MMData(),
+      block_hashes,
+      consumer);
 }
 
-void LinearStateBlockManager::cache(const Slice<int32_t>& token_ids,
-                                    std::vector<Block>& blocks,
-                                    size_t existed_shared_blocks_num,
-                                    const MMData& mm_data,
-                                    const Slice<XXH3Key>& block_hashes) {
+void LinearStateBlockManager::cache(
+    const Slice<int32_t>& token_ids,
+    std::vector<Block>& blocks,
+    size_t existed_shared_blocks_num,
+    const MMData& mm_data,
+    const Slice<XXH3Key>& block_hashes,
+    const std::shared_ptr<PrefixCacheProducer>& producer) {
   if (blocks.empty() || !options_.enable_prefix_cache()) {
     return;
   }
@@ -164,7 +172,8 @@ void LinearStateBlockManager::cache(const Slice<int32_t>& token_ids,
                           blocks,
                           existed_shared_blocks_num,
                           mm_data,
-                          block_hashes);
+                          block_hashes,
+                          producer);
 }
 
 HostLinearStateBlockManager::HostLinearStateBlockManager(

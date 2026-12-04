@@ -1,20 +1,5 @@
 include(cc_library)
 
-if(NOT TARGET flash_attention)
-  if(NOT DEFINED FLASH_ATTENTION_LIB OR NOT EXISTS "${FLASH_ATTENTION_LIB}")
-    message(FATAL_ERROR
-      "FLASH_ATTENTION_LIB is required for DCU FlashAttention. Install "
-      "flash_attn in the current Python environment or set FLASH_ATTENTION_LIB "
-      "to libflash_attention.so before invoking setup.py.")
-  endif()
-  add_library(flash_attention SHARED IMPORTED)
-  set_target_properties(
-    flash_attention PROPERTIES
-    IMPORTED_LOCATION "${FLASH_ATTENTION_LIB}"
-    INTERFACE_COMPILE_DEFINITIONS "BUILD_FA_KVCACHE")
-  message(STATUS "Found libflash_attention: ${FLASH_ATTENTION_LIB}")
-endif()
-
 cc_library(
   NAME
     dcu_layers
@@ -47,6 +32,5 @@ cc_library(
   DEPS
     :util
     :common_layers
-    flash_attention
     dcu_kernels
 )

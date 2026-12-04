@@ -28,6 +28,7 @@ from xllm.python.layers.qwen3_5.common import (
     PartialRotaryEmbedding,
     Qwen3_5DecoderConfig,
 )
+from xllm.python.model_executor.forward_context import wait_for_kv_layer
 from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader
 
 
@@ -150,6 +151,7 @@ class Qwen3_5DecoderLayer(nn.Module):
             hidden = self.input_layernorm(hidden)
         else:
             hidden, residual = self.input_layernorm(hidden, residual)
+        wait_for_kv_layer(self.layer_id)
         if self.layer_type == "full_attention":
             hidden = self.self_attn(positions, hidden, mrope_cos_sin)
         else:

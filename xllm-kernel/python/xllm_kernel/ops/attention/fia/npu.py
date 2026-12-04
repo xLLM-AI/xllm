@@ -23,7 +23,11 @@ _SPLIT_ROPE_ARGUMENTS = {
 
 
 def _split_rope_adapter(operator: Callable[..., _Result]) -> Callable[..., _Result]:
-    def call(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, **options: object) -> _Result:
+    def call(
+        query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, causal: bool = False, **options: object
+    ) -> _Result:
+        if causal:
+            options["sparse_mode"] = 3
         return operator(
             query, key, value, **{_SPLIT_ROPE_ARGUMENTS.get(name, name): value for name, value in options.items()}
         )

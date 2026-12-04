@@ -50,12 +50,10 @@ at::Tensor quant_lightning_indexer_metadata(
     int64_t next_tokens,
     int64_t cmp_ratio,
     const c10::string_view device) {
-  at::Device output_device = at::Device(std::string(device));
-  if (actual_seq_lengths_query.has_value()) {
-    output_device = actual_seq_lengths_query.value().device();
-  } else if (actual_seq_lengths_key.has_value()) {
-    output_device = actual_seq_lengths_key.value().device();
-  }
+  const at::Device output_device =
+      actual_seq_lengths_query ? actual_seq_lengths_query->device()
+      : actual_seq_lengths_key ? actual_seq_lengths_key->device()
+                               : at::Device(std::string(device));
 
   at::Tensor output =
       torch::zeros({kDsaMetadataBufferElements},

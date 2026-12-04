@@ -34,7 +34,6 @@ limitations under the License.
 #include "core/distributed_runtime/kv_transfer_coordinator.h"
 #include "core/distributed_runtime/model_residency_coordinator.h"
 #include "core/distributed_runtime/runtime_options_creator.h"
-#include "core/framework/config/eplb_config.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/kv_cache_store_config.h"
 #include "core/framework/config/load_config.h"
@@ -75,15 +74,13 @@ LLMMaster::LLMMaster(const Options& options)
       << "Failed to load model args from " << options_.model_path();
   const std::string& model_type = model_args_.model_type();
   options_.validate(model_type);
+  validate_layerwise_split_size_startup_config(options_, model_type);
   options_.enable_mla(model_args_.enable_mla());
-  const bool use_ssm_engine = SpeculativeConfig::uses_ssm_engine(
-      options_.draft_model_path().value_or(""),
-      options_.speculative_algorithm(),
-      options_.num_speculative_tokens());
+  const bool use_ssm_engine = options_.num_speculative_tokens() > 0;
   const EngineType engine_type =
       use_ssm_engine ? EngineType::SSM : EngineType::LLM;
-  const std::optional<std::string> cp_error = validate_context_parallel_config(
-      options_, engine_type, model_type, options_.nnodes());
+  const std::optional<std::string> cp_error =
+      validate_context_parallel_config(options_, engine_type, model_type);
   CHECK(!cp_error.has_value()) << cp_error.value();
   const std::optional<std::string> speculative_error =
       ModelConfig::validate_python_speculative_decode(
@@ -92,8 +89,6 @@ LLMMaster::LLMMaster(const Options& options)
           options_.num_speculative_tokens(),
           options_.speculative_algorithm());
   CHECK(!speculative_error.has_value()) << speculative_error.value();
-  validate_layerwise_split_size_startup_config(
-      options_, model_type, options_.nnodes());
 
   if (options_.host_blocks_factor() > 1.0) {
     const bool supports_host_offload =
@@ -112,26 +107,7 @@ LLMMaster::LLMMaster(const Options& options)
                     "avoiding performance degradation.";
   }
 
-  // Master has already applied the existing NPU API overrides.
-  const EPLBConfig& eplb_config = EPLBConfig::get_instance();
-  EplbControllerConfig controller_config;
-  controller_config.enabled = eplb_config.enable_eplb();
-  controller_config.policy.redundant_experts_num =
-      eplb_config.redundant_experts_num();
-  controller_config.policy.eplb_update_interval =
-      eplb_config.eplb_update_interval();
-  controller_config.policy.eplb_min_peak_load_improvement =
-      eplb_config.eplb_min_peak_load_improvement();
-  controller_config.policy.eplb_prepare_timeout_seconds =
-      eplb_config.eplb_prepare_timeout_seconds();
-  controller_config.policy.eplb_policy_kind = eplb_config.eplb_policy_kind();
-
   runtime::Options engine_options = create_runtime_options(options_, devices_);
-  engine_options.eplb_worker_config(EplbWorkerConfig{
-      .enabled = controller_config.enabled,
-      .redundant_experts_num = controller_config.policy.redundant_experts_num,
-      .use_decode_only_load = eplb_config.eplb_use_decode_only_load()});
-  engine_options.eplb_controller_config(std::move(controller_config));
 
   if (!use_ssm_engine) {
     llm_engine_ = std::make_unique<LLMEngine>(engine_options);
@@ -209,8 +185,7 @@ LLMMaster::LLMMaster(const Options& options)
           KVCacheConfig::get_instance().enable_in_batch_prefix_cache())
       .max_tokens_per_batch(options_.max_tokens_per_batch())
       .max_seqs_per_batch(options_.max_seqs_per_batch())
-      .max_concurrent_requests(
-          ServiceConfig::get_instance().max_concurrent_requests())
+      .max_concurrent_requests(options_.max_concurrent_requests())
       .num_response_handling_threads(
           ServiceConfig::get_instance().num_response_handling_threads())
       .request_queue_size(options_.request_queue_size())

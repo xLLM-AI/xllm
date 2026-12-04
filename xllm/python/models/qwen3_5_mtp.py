@@ -27,6 +27,9 @@ from xllm.python.models.qwen3_5 import Qwen3_5Config, Qwen3_5ForCausalLM, Qwen3_
 
 
 class Qwen3_5MtpModel(Qwen3_5Model):
+    # The composite restore handle publishes one event for the entire draft.
+    supports_layerwise_kv_load = False
+
     def __init__(self, cfg: Qwen3_5Config, dtype: torch.dtype, device: torch.device) -> None:
         if cfg.num_experts or any(kind != "full_attention" for kind in cfg.layer_types):
             raise ValueError("Qwen3.5 Python MTP requires dense full-attention draft layers")

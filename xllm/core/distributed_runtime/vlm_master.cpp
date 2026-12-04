@@ -51,7 +51,6 @@ limitations under the License.
 #include "framework/model/model_args.h"
 #include "framework/request/request.h"
 #if defined(USE_NPU)
-#include "core/framework/config/eplb_config.h"
 #include "models/model_registry.h"
 #endif
 #include "core/common/types.h"
@@ -143,24 +142,20 @@ VLMMaster::VLMMaster(const Options& options)
       get_model_type(options_.model_path(), options_.backend());
   options_.enable_mla(should_enable_mla(model_type, options_.backend()));
 #if defined(USE_NPU)
-  CHECK(!EPLBConfig::get_instance().enable_eplb())
-      << "EPLB does not support VLM engines because VLMEngine has no EPLB "
-         "control plane.";
   resolve_npu_kernel_backend(&options_, /*model_component=*/"causal_vlm");
 #endif
   CHECK(!options_.enable_disagg_pd() ||
         options_.kv_cache_transfer_mode() != "PULL")
       << "VLM disaggregated PD does not support KV cache PULL.";
-  const auto& draft_model_path = options_.draft_model_path();
-  const bool use_speculative_engine =
-      draft_model_path && !draft_model_path->empty() &&
-      !SpeculativeConfig::is_suffix_algorithm(options_.speculative_algorithm());
   options_.validate(model_type);
+  validate_layerwise_split_size_startup_config(options_, model_type);
+  const bool use_speculative_engine =
+      options_.num_speculative_tokens() > 0 &&
+      !SpeculativeConfig::is_suffix_algorithm(options_.speculative_algorithm());
   const std::optional<std::string> cp_error = validate_context_parallel_config(
       options_,
       use_speculative_engine ? EngineType::VLMSSM : EngineType::VLM,
-      model_type,
-      options_.nnodes());
+      model_type);
   CHECK(!cp_error.has_value()) << cp_error.value();
   const std::optional<std::string> speculative_error =
       ModelConfig::validate_python_speculative_decode(
@@ -169,8 +164,6 @@ VLMMaster::VLMMaster(const Options& options)
           options_.num_speculative_tokens(),
           options_.speculative_algorithm());
   CHECK(!speculative_error.has_value()) << speculative_error.value();
-  validate_layerwise_split_size_startup_config(
-      options_, model_type, options_.nnodes());
   CHECK(options_.host_blocks_factor() <= 1.0 || !use_speculative_engine ||
         SpeculativeConfig::supports_host_kv_cache(
             options_.speculative_algorithm()))
@@ -280,8 +273,7 @@ VLMMaster::VLMMaster(const Options& options)
           KVCacheConfig::get_instance().enable_in_batch_prefix_cache())
       .max_tokens_per_batch(options_.max_tokens_per_batch())
       .max_seqs_per_batch(options_.max_seqs_per_batch())
-      .max_concurrent_requests(
-          ServiceConfig::get_instance().max_concurrent_requests())
+      .max_concurrent_requests(options_.max_concurrent_requests())
       .num_response_handling_threads(
           ServiceConfig::get_instance().num_response_handling_threads())
       .request_queue_size(options_.request_queue_size())

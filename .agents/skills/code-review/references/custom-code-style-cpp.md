@@ -91,10 +91,14 @@ using CallbackFn = std::function<void(int32_t)>;
 typedef std::vector<torch::Tensor> TensorVec;
 ```
 
-- **Use `enum class`** instead of plain `enum` to provide type safety and prevent implicit conversions.
+- **Use a descriptively named `bool` for exactly two states.** For a closed
+  domain of three or more mutually exclusive states, use a scoped enumeration
+  (`enum class`) with one enumerator per state. Scoped enumerations prevent
+  implicit conversion to integral types.
 
 ```cpp
 // Good
+bool is_ready = false;
 enum class DeviceType : int8_t { CPU = 0, CUDA = 1, NPU = 2 };
 
 // Bad

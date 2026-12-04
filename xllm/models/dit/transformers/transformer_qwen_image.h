@@ -33,7 +33,6 @@ limitations under the License.
 
 #include "core/framework/config/dit_config.h"
 #include "core/framework/config/parallel_config.h"
-#include "core/framework/dit_cache/dit_cache.h"
 #include "core/framework/model_loader/dit_model_loader.h"
 #include "core/framework/state_dict/state_dict.h"
 #include "core/framework/state_dict/utils.h"
@@ -43,7 +42,6 @@ limitations under the License.
 #endif
 #include "framework/model_context/model_context.h"
 #include "framework/parallel_state/parallel_state.h"
-#include "models/dit/utils/dit_cache_mixin.h"
 #include "models/dit/utils/dit_parallel_linear.h"
 #include "models/dit/utils/sequence_parallel_pad_manager.h"
 #include "models/model_registry.h"
@@ -2198,8 +2196,7 @@ class QwenImageTransformerBlockImpl : public torch::nn::Module {
 
 TORCH_MODULE(QwenImageTransformerBlock);
 
-class QwenImageTransformer2DModelImpl : public torch::nn::Module,
-                                        public xllm::dit::DiTCacheMixin {
+class QwenImageTransformer2DModelImpl : public torch::nn::Module {
  public:
   QwenImageTransformer2DModelImpl(const ModelContext& context,
                                   const ParallelArgs& parallel_args)
@@ -2278,8 +2275,6 @@ class QwenImageTransformer2DModelImpl : public torch::nn::Module,
       std::vector<std::vector<int64_t>> img_shapes = {},
       torch::Tensor txt_seq_lens = torch::Tensor(),
       const std::tuple<torch::Tensor, torch::Tensor>& image_rotary_emb = {},
-      bool use_cfg = false,
-      int64_t step_idx = 0,
       torch::Tensor addition_t_cond = torch::Tensor(),
       torch::Tensor guidance = torch::Tensor(),
       const std::unordered_map<std::string, torch::Tensor>& attention_kwargs =
@@ -2376,36 +2371,17 @@ class QwenImageTransformer2DModelImpl : public torch::nn::Module,
     auto image_rot = std::get<0>(image_rotary_emb);
     auto txt_rot = std::get<1>(image_rotary_emb);
 
-    torch::Tensor original_hidden_states = new_hidden_states;
-    torch::Tensor original_encoder_hidden_states = new_encoder_hidden_states;
-    exec_cache_step(
-        step_idx,
-        new_hidden_states,
-        original_hidden_states,
-        [&]() {
-          exec_cached_blocks(
-              transformer_blocks_->size(),
+    for (const auto& block : *transformer_blocks_) {
+      std::tie(new_hidden_states, new_encoder_hidden_states) =
+          block->as<QwenImageTransformerBlock>()->forward(
               new_hidden_states,
               new_encoder_hidden_states,
-              original_hidden_states,
-              original_encoder_hidden_states,
-              [&](int64_t index_block,
-                  const torch::Tensor& h,
-                  const torch::Tensor& eh) {
-                return transformer_blocks_[index_block]
-                    ->as<QwenImageTransformerBlock>()
-                    ->forward(h,
-                              eh,
-                              /*encoder_hidden_states_mask=*/torch::Tensor(),
-                              temb,
-                              image_rotary_emb,
-                              block_attention_kwargs,
-                              modulate_index);
-              },
-              /*block_id_offset=*/0,
-              use_cfg);
-        },
-        use_cfg);
+              /*encoder_hidden_states_mask=*/torch::Tensor(),
+              temb,
+              image_rotary_emb,
+              block_attention_kwargs,
+              modulate_index);
+    }
 
     if (zero_cond_t_) {
       temb = temb.chunk(2, 0)[0];

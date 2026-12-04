@@ -26,6 +26,7 @@ limitations under the License.
 
 #include "common/types.h"
 #include "core/framework/allocator/virtual_memory/mapped_virtual_memory_region.h"
+#include "core/framework/eplb/eplb_executor.h"
 #include "core/kv_cache/layout/kv_cache_shape.h"
 #include "core/kv_cache/transfer/hierarchy_kv_transfer.h"
 #include "core/kv_cache/transfer/kv_cache_store.h"
@@ -163,7 +164,6 @@ class WorkerImpl {
       bool is_prefill) const;
 
   bool uses_npu_dp_ep_padding() const;
-  bool use_prefill_dp_ep_padding(const BatchInputMeta& meta) const;
   void prepare_dp_ep_padding(const ModelParamsView& params) const;
 #endif
 
@@ -297,7 +297,8 @@ class WorkerImpl {
   mutable ModelContext context_;
 
  protected:
-  virtual void prepare_expert_input(ExpertInput& /*input*/) const {}
+  void initialize_eplb(const ModelContext& context);
+  void prepare_expert_input(ExpertInput& input) const;
 
   virtual void prepare_model_input(LlmForwardInput& input) {
     prepare_dummy_input(input);
@@ -409,7 +410,6 @@ class WorkerImpl {
 #if defined(USE_NPU)
   void prepare_mla_prefixcache_inputs(const ModelParamsView& input_params);
 #endif
-  bool use_chunked_decode_attention(const BatchInputMeta& meta) const;
 
  protected:
   // runtime options
@@ -456,6 +456,8 @@ class WorkerImpl {
 
   // causal LM model
   std::unique_ptr<CausalLM> model_;
+  torch::Tensor expert_load_data_;
+  std::unique_ptr<EplbExecutor> eplb_executor_;
 
   std::unique_ptr<Tokenizer> tokenizer_;
   std::shared_ptr<const JsonObjectGrammar> json_object_grammar_;

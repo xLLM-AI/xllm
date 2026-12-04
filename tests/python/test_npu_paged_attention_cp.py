@@ -20,6 +20,7 @@ from unittest.mock import patch
 import pytest
 import torch
 
+from xllm.python import kernels
 from xllm.python.attention import npu_paged_attention
 from xllm.python.attention.backend import LayerCache
 from xllm.python.attention.npu_paged_attention import (  # noqa: E402
@@ -64,13 +65,7 @@ def test_mla_index_context_accepts_decode_graph_static_metadata() -> None:
     backend._block_table_i32 = torch.arange(2, dtype=torch.int32).view(2, 1)
     backend._mla_actual_seq_q = torch.arange(1, 3, dtype=torch.int32)
     backend._mla_actual_seq_kv = torch.arange(1, 3, dtype=torch.int32)
-    backend._kv_caches = [
-        SimpleNamespace(
-            index=torch.zeros(2, 1, 1),
-            index_scale=None,
-            kpool_tail=None,
-        )
-    ]
+    backend._kv_caches = [LayerCache(key=None, value=None, index=torch.zeros(2, 1, 1))]
     backend._kpool_cache_triton_compatible = (False,)
 
     with patch(
@@ -320,6 +315,7 @@ def test_materialization_rejects_incomplete_owner_distribution() -> None:
 
 def test_mla_nope_cp_uses_global_rows_and_skips_rope_cache() -> None:
     backend = object.__new__(NpuPagedAttentionBackend)
+    backend.scale = 1.0
     backend._metadata = SimpleNamespace(
         has_kv_shard=False,
         kv_split_size=1,
@@ -336,7 +332,7 @@ def test_mla_nope_cp_uses_global_rows_and_skips_rope_cache() -> None:
     q_latent = torch.zeros(4, 1, 2)
     k_latent = torch.ones(4, 1, 2)
     topk = torch.arange(4, dtype=torch.int32).view(4, 1)
-    layer = SimpleNamespace(layer_id=0, qk_rope_head_dim=0, supports_cp_nope_prefill=True)
+    layer = SimpleNamespace(layer_id=0, supports_cp_nope_prefill=True)
 
     with (
         patch(
@@ -344,7 +340,7 @@ def test_mla_nope_cp_uses_global_rows_and_skips_rope_cache() -> None:
             return_value=SimpleNamespace(cp_context=cp_context),
         ),
         patch.object(npu_paged_attention, "reshape_paged_cache") as reshape,
-        patch.object(backend, "_mla_sparse", return_value=torch.ones_like(q_latent)) as sparse,
+        patch.object(kernels, "sparse_flash_attention_out", return_value=torch.ones_like(q_latent)) as sparse,
     ):
         output = backend.execute_mla(q_latent, None, k_latent, None, layer, topk)
 
@@ -356,11 +352,11 @@ def test_mla_nope_cp_uses_global_rows_and_skips_rope_cache() -> None:
         nope_cache,
     )
     sparse_args = sparse.call_args.args
-    assert sparse_args[1] is None
-    assert sparse_args[3] is None
-    assert sparse_args[5] is backend._block_table_i32
-    assert sparse_args[6] is actual_seq_q
-    assert sparse_args[7] is actual_seq_kv
+    assert sparse_args[7] is None
+    assert sparse_args[8] is None
+    assert sparse_args[4] is backend._block_table_i32
+    assert sparse_args[5] is actual_seq_q
+    assert sparse_args[6] is actual_seq_kv
     torch.testing.assert_close(output, torch.ones_like(q_latent))
 
 
@@ -369,6 +365,8 @@ def test_mla_cp_uses_one_paged_sequence_per_zigzag_segment_and_reuses_lengths(
     has_kv_shard: bool,
 ) -> None:
     backend = object.__new__(NpuPagedAttentionBackend)
+    backend._mla_cp_block_tables = {}
+    backend.scale = 1.0
     backend._metadata = SimpleNamespace(
         has_kv_shard=has_kv_shard,
         kv_split_size=1,
@@ -412,8 +410,8 @@ def test_mla_cp_uses_one_paged_sequence_per_zigzag_segment_and_reuses_lengths(
         ),
         patch.object(npu_paged_attention, "reshape_paged_cache"),
         patch.object(
-            backend,
-            "_mla_sparse",
+            kernels,
+            "sparse_flash_attention_out",
             side_effect=lambda query, *_args: torch.ones_like(query),
         ) as sparse,
     ):
@@ -439,14 +437,12 @@ def test_mla_cp_uses_one_paged_sequence_per_zigzag_segment_and_reuses_lengths(
     assert sparse.call_count == 2
     sparse_args = sparse.call_args_list[0].args
     torch.testing.assert_close(
-        sparse_args[5],
+        sparse_args[4],
         torch.tensor([[0, 1], [0, 1], [2, 3]], dtype=torch.int32),
     )
     for call in sparse.call_args_list:
-        assert call.args[6] is q_cu_seqlens_tensor
-        assert call.args[7] is segment_kv_seq_lens_tensor
-        assert call.args[6].data_ptr() == q_cu_seqlens_tensor.data_ptr()
-        assert call.args[7].data_ptr() == segment_kv_seq_lens_tensor.data_ptr()
+        assert call.args[5] is q_cu_seqlens_tensor
+        assert call.args[6] is segment_kv_seq_lens_tensor
     for output in outputs:
         torch.testing.assert_close(output[cp_context.query_index], torch.ones(5, 1, 2))
         torch.testing.assert_close(output[2], torch.zeros(1, 2))
@@ -458,7 +454,7 @@ def test_mla_uses_each_steps_query_layout_without_prefill_flags(width: int, prep
     backend = NpuPagedAttentionBackend(2, 1, 8, 0.125, 0, True, torch.device("cpu"), torch.float32)
     cache = torch.zeros(4, 128, 1, 8)
     backend.bind_kv_caches([LayerCache(cache, cache)])
-    for per_request, query_width in ((True, width), (False, 1), (True, width)):
+    for query_width in (width, 1, width):
         metadata = StaticGraphAttentionMetadata(
             slot_mapping=torch.full((2 * query_width,), -1, dtype=torch.int32),
             paged_kv_indptr=torch.tensor([0, 1, 2], dtype=torch.int32),
@@ -470,8 +466,7 @@ def test_mla_uses_each_steps_query_layout_without_prefill_flags(width: int, prep
             kv_seq_lens=torch.tensor([32, 64], dtype=torch.int32),
             kv_seq_lens_host_values=[32, 64],
             block_table=torch.tensor([[1], [2]], dtype=torch.int32),
-            decode_kv_per_request=per_request,
-            decode_query_width=query_width,
+            max_query_len=query_width,
         )
         if prepared:
             metadata.prepared_attention_state = backend.prepare_metadata(metadata, device_kv_lengths=True)

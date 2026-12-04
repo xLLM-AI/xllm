@@ -19,7 +19,7 @@ limitations under the License.
 
 namespace xllm {
 
-struct BatchInputMeta;
+class BatchInputMeta;
 
 class SampleOutput;
 struct ModelOutput;

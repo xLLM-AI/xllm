@@ -123,8 +123,8 @@ plan = bindings["rms_norm"]
 发现算子定义 → 按需导入并注册实现 → 冻结注册表 → 筛选实现 → 发布绑定
 ```
 
-- `operations` 一次声明本进程所需的完整算子集合，省略时准备整个 catalog。实现先按契约、设备和执行模式过滤，再按
-  priority 从高到低选择，同优先级按名称排序。
+- `operations` 一次声明本进程所需的完整算子集合，省略时准备 catalog 中的默认算子。可选算子需显式指定。
+  实现先按契约、设备和执行模式过滤，再按 priority 从高到低选择，同优先级按名称排序。
 - 可用 `overrides` 或 `XLLM_KERNEL_OVERRIDE_<OPERATION>` 指定完整实现名或 solution；环境变量优先。
 - 同一配置复用原绑定，forward/replay 不再选择实现；更改配置须重启 worker。
 - 缺失依赖的实现被排除，已安装实现的加载错误直接抛出；所需算子全部准备成功后才发布绑定。

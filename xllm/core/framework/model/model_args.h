@@ -120,14 +120,12 @@ class MlaArgs final {
   PROPERTY(int32_t, kv_lora_rank) = 0;
 };
 
-// Attention implementation selection shared by model attention variants.
-// Runtime execution options remain outside ModelArgs; this flag only records
-// the checkpoint-defined MLA attention type.
 class AttentionArgs final {
  public:
   REFLECT_PROPERTIES(AttentionArgs);
 
   PROPERTY(bool, enable_mla) = false;
+  PROPERTY(bool, causal) = true;
 };
 
 // Linear and recurrent attention geometry and checkpoint-defined state dtype.
@@ -220,9 +218,7 @@ class SlidingWindowArgs final {
  public:
   REFLECT_PROPERTIES(SlidingWindowArgs);
 
-  PROPERTY(bool, use_sliding_window) = false;
-  PROPERTY(int32_t, sliding_window) = -1;
-  PROPERTY(bool, sliding_window_non_causal) = false;
+  PROPERTY(int32_t, sliding_window) = 0;
   PROPERTY(int32_t, max_window_layers) = 0;
 };
 
@@ -290,6 +286,7 @@ class SpeculativeArgs final {
   REFLECT_PROPERTIES(SpeculativeArgs);
 
   PROPERTY(int64_t, draft_vocab_size) = 0;
+  PROPERTY(int32_t, block_diffusion_mask_token_id) = -1;
   PROPERTY(int32_t, max_concurrent_prefills_per_dp) = 0;
   PROPERTY(std::vector<int32_t>, layers_to_capture) = {};
   PROPERTY(bool, norm_before_fc) = false;
@@ -327,7 +324,6 @@ class DeepseekV4Args final {
   PROPERTY(int32_t, o_groups) = 0;
   PROPERTY(std::vector<int32_t>, compress_ratios);
   PROPERTY(float, compress_rope_theta) = 0.0f;
-  PROPERTY(int32_t, window_size) = 0;
   PROPERTY(int32_t, n_activated_experts) = 0;
   PROPERTY(int32_t, n_hash_layers) = 0;
   PROPERTY(float, factor) = 0.0f;
@@ -850,7 +846,6 @@ struct ModelArgs {
   FORWARD_PROPERTY(int32_t, o_groups, deepseek_v4_args);
   FORWARD_PROPERTY(std::vector<int32_t>, compress_ratios, deepseek_v4_args);
   FORWARD_PROPERTY(float, compress_rope_theta, deepseek_v4_args);
-  FORWARD_PROPERTY(int32_t, window_size, deepseek_v4_args);
   FORWARD_PROPERTY(int32_t, n_activated_experts, deepseek_v4_args);
   FORWARD_PROPERTY(int32_t, n_hash_layers, deepseek_v4_args);
   FORWARD_PROPERTY(float, factor, deepseek_v4_args);
@@ -1061,9 +1056,7 @@ struct ModelArgs {
 
   PROPERTY(SlidingWindowArgs, sliding_window_args);
 
-  FORWARD_PROPERTY(bool, use_sliding_window, sliding_window_args);
   FORWARD_PROPERTY(int32_t, sliding_window, sliding_window_args);
-  FORWARD_PROPERTY(bool, sliding_window_non_causal, sliding_window_args);
   FORWARD_PROPERTY(int32_t, max_window_layers, sliding_window_args);
 
   FORWARD_PROPERTY(int32_t, max_concurrent_prefills_per_dp, speculative_args);
@@ -1446,7 +1439,6 @@ inline std::ostream& operator<<(std::ostream& os, const ModelArgs& args) {
   os << ", mm_video_max_tokens: " << args.mm_video_max_tokens();
   os << ", mm_pad_token_id: " << args.mm_pad_token_id();
   os << ", tie_word_embeddings: " << args.tie_word_embeddings();
-  os << ", use_sliding_window: " << args.use_sliding_window();
   os << ", sliding_window: " << args.sliding_window();
   os << ", max_window_layers: " << args.max_window_layers();
   os << ", query_num: " << args.query_num();

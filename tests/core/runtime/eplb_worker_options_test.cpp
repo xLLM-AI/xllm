@@ -15,9 +15,13 @@ limitations under the License.
 
 #include <gtest/gtest.h>
 
+#include <atomic>
+#include <chrono>
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -31,6 +35,7 @@ limitations under the License.
 #include "core/platform/platform.h"
 #include "core/runtime/llm_worker_impl.h"
 #include "core/runtime/options.h"
+#include "core/runtime/vlm_worker_impl.h"
 #include "core/util/scope_guard.h"
 #include "models/model_registry.h"
 
@@ -42,11 +47,15 @@ class EplbLoadTestModel final : public CausalLM {
   explicit EplbLoadTestModel(const ModelContext& context)
       : options_(context.get_tensor_options()) {}
 
-  ModelOutput forward(const torch::Tensor& /*tokens*/,
+  ModelOutput forward(const torch::Tensor& tokens,
                       const torch::Tensor& /*positions*/,
                       std::vector<KVCache>& /*kv_caches*/,
-                      const ModelParamsView& /*parameters*/) override {
-    return {};
+                      const ModelParamsView& parameters) override {
+    updates_at_forward = updates.load();
+    if (parameters.expert.expert_load_data.defined()) {
+      parameters.expert.expert_load_data.fill_(7);
+    }
+    return ModelOutput(tokens.unsqueeze(/*dim=*/1));
   }
 
   torch::Tensor logits(const torch::Tensor& /*hidden_states*/,
@@ -60,22 +69,37 @@ class EplbLoadTestModel final : public CausalLM {
 
   const torch::TensorOptions& options() const override { return options_; }
 
+  bool supports_eplb() const override { return true; }
+
   void prepare_expert_weight(
       int32_t /*layer_id*/,
-      const std::vector<int32_t>& /*expert_ids*/) override {}
+      const std::vector<int32_t>& /*expert_ids*/) override {
+    ++prepares;
+  }
 
-  void update_expert_weight(int32_t /*layer_id*/) override {}
+  void start_expert_weight_transfer(int32_t /*layer_id*/) override {
+    ++transfers;
+  }
+  void update_expert_weight(int32_t /*layer_id*/) override { ++updates; }
+
+  std::atomic<int32_t> prepares{0};
+  int32_t transfers = 0;
+  std::atomic<int32_t> updates{0};
+  int32_t updates_at_forward = -1;
 
  private:
   torch::TensorOptions options_;
 };
 
-class EplbInitWorker final : public LLMWorkerImpl {
+template <typename Worker>
+class EplbInitWorkerBase final : public Worker {
  public:
-  using LLMWorkerImpl::LLMWorkerImpl;
+  using Worker::Worker;
+  static constexpr const char* kModelType =
+      std::is_same_v<Worker, VLMWorkerImpl> ? "vlm_eplb_worker_load_test"
+                                            : "eplb_worker_load_test";
 
   bool initialize_model() {
-    constexpr const char* kModelType = "eplb_worker_load_test";
     static const bool registered = ModelRegistry::register_causallm_factory(
         kModelType, "native", [](const ModelContext& context) {
           return std::make_unique<EplbLoadTestModel>(context);
@@ -83,26 +107,39 @@ class EplbInitWorker final : public LLMWorkerImpl {
     if (!registered) {
       return false;
     }
-    context_ = make_context();
-    return init_model(context_);
+    this->context_ = make_context();
+    return this->init_model(this->context_);
   }
 
   ModelContext make_context() {
     ModelArgs args;
-    args.model_type("eplb_worker_load_test")
+    args.model_type(kModelType)
         .dtype("float32")
         .n_layers(3)
         .first_k_dense_replace(1)
         .n_routed_experts(4);
-    return load_model_config(std::move(args),
-                             QuantArgs{},
-                             /*tokenizer=*/nullptr);
+    return this->load_model_config(std::move(args),
+                                   QuantArgs{},
+                                   /*tokenizer=*/nullptr);
   }
 
-  const torch::Tensor& expert_load_data() const { return expert_load_data_; }
+  const torch::Tensor& expert_load_data() const {
+    return this->expert_load_data_;
+  }
 
-  bool has_eplb_executor() const { return eplb_executor_ != nullptr; }
+  bool has_eplb_executor() const { return this->eplb_executor_ != nullptr; }
+
+  void disable_result_driver() {
+    this->driver_ = false;
+    this->dp_driver_ = false;
+  }
+
+  EplbLoadTestModel& model() {
+    return static_cast<EplbLoadTestModel&>(*this->model_);
+  }
 };
+
+using EplbInitWorker = EplbInitWorkerBase<LLMWorkerImpl>;
 
 class EplbWorkerOptionsTest : public ::testing::Test {
  protected:
@@ -363,8 +400,13 @@ TEST_F(EplbWorkerOptionsTest, ModelImplementationFollowsTargetAndDraftOptions) {
   }
 }
 
-TEST_F(EplbWorkerOptionsTest,
-       LoadsFollowInjectedConfigAndExecutorBelongsToTarget) {
+template <typename Worker>
+class EplbWorkerInitializationTest : public EplbWorkerOptionsTest {};
+using EplbWorkers = testing::Types<LLMWorkerImpl, VLMWorkerImpl>;
+TYPED_TEST_SUITE(EplbWorkerInitializationTest, EplbWorkers);
+
+TYPED_TEST(EplbWorkerInitializationTest,
+           LoadsFollowInjectedConfigAndExecutorBelongsToTarget) {
   if (Platform::device_count() < 1) {
     GTEST_SKIP() << "An accelerator is required for worker initialization.";
   }
@@ -390,8 +432,8 @@ TEST_F(EplbWorkerOptionsTest,
         .eplb_worker_config(config);
     runtime::Options draft_options = target_options;
     draft_options.is_draft_engine(true);
-    EplbInitWorker target(parallel_args, device, target_options);
-    EplbInitWorker draft(parallel_args, device, draft_options);
+    EplbInitWorkerBase<TypeParam> target(parallel_args, device, target_options);
+    EplbInitWorkerBase<TypeParam> draft(parallel_args, device, draft_options);
     target_options.eplb_worker_config(EplbWorkerConfig{});
     draft_options.eplb_worker_config(EplbWorkerConfig{});
 
@@ -415,8 +457,93 @@ TEST_F(EplbWorkerOptionsTest,
     EXPECT_EQ(draft.expert_load_data().device(), device);
     EXPECT_NE(target.expert_load_data().data_ptr(),
               draft.expert_load_data().data_ptr());
-    EXPECT_EQ(target.expert_load_data().count_nonzero().item<int64_t>(), 0);
-    EXPECT_EQ(draft.expert_load_data().count_nonzero().item<int64_t>(), 0);
+    EXPECT_EQ(
+        target.expert_load_data().count_nonzero().template item<int64_t>(), 0);
+    EXPECT_EQ(draft.expert_load_data().count_nonzero().template item<int64_t>(),
+              0);
+  }
+}
+
+TYPED_TEST(EplbWorkerInitializationTest,
+           NonDriverReportsLoadsAndPreparationInBothSyncModes) {
+  if (Platform::device_count() < 1) {
+    GTEST_SKIP() << "An accelerator is required for worker execution.";
+  }
+  using Input = std::conditional_t<std::is_same_v<TypeParam, LLMWorkerImpl>,
+                                   LlmForwardInput,
+                                   VlmForwardInput>;
+  const torch::Device device(Platform::type_torch(), /*index=*/0);
+  const ParallelArgs parallel_args(/*rank=*/0,
+                                   /*world_size=*/1,
+                                   /*process_group=*/nullptr);
+  for (bool overlap : {false, true}) {
+    SCOPED_TRACE(overlap);
+    runtime::Options options;
+    options.backend(std::is_same_v<TypeParam, LLMWorkerImpl> ? "llm" : "vlm")
+        .enable_graph(false)
+        .enable_schedule_overlap(overlap)
+        .eplb_worker_config(EplbWorkerConfig{.enabled = true});
+    EplbInitWorkerBase<TypeParam> worker(parallel_args, device, options);
+    ASSERT_TRUE(worker.initialize_model());
+    worker.disable_result_driver();
+    Device execution_device(device);
+    auto stream = execution_device.get_stream_from_pool();
+    Input input;
+    input.token_ids = torch::tensor({1}, torch::kInt32);
+    input.positions = torch::zeros_like(input.token_ids);
+    input.input_params.meta.num_sequences = 1;
+    input.input_params.meta.batch_forward_type = BatchForwardType::DECODE;
+    input.input_params.expert.eplb_info.prepare_layer_id = 0;
+    input.input_params.expert.eplb_info.prepare_token = 19;
+    input.input_params.expert.eplb_info.expert_ids = {0, 1, 2, 3};
+    auto execute = [&]() {
+      Input processed;
+      worker.prepare_work_before_execute(input, processed);
+      WorkerImpl& leaf = worker;
+      auto output = overlap ? leaf.execute_no_sync_on_stream(
+                                  processed,
+                                  *stream,
+                                  WorkerImpl::ForwardCompletion::RECORD_EVENT)
+                            : leaf.step(processed);
+      EXPECT_EQ(stream->synchronize(), 0);
+      return output;
+    };
+    auto output = execute();
+    ASSERT_TRUE(output.has_value());
+    ASSERT_TRUE(output->expert_load_data.defined());
+    EXPECT_TRUE(torch::equal(output->expert_load_data,
+                             torch::full_like(worker.expert_load_data(), 7)));
+    EXPECT_FALSE(output->logits.defined());
+    input.input_params.expert.eplb_info = EplbInfo{};
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (output->prepared_token == -1 &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      output = execute();
+      ASSERT_TRUE(output.has_value());
+    }
+    EXPECT_EQ(output->prepared_token, 19);
+    EXPECT_EQ(worker.model().prepares.load(), 1);
+    input.input_params.expert.eplb_info.update_layer_id = 0;
+    output = execute();
+    ASSERT_TRUE(output.has_value());
+    EXPECT_EQ(output->prepared_token, -1);
+    EXPECT_EQ(worker.model().transfers, 1);
+    EXPECT_EQ(worker.model().updates_at_forward, 0);
+    EXPECT_EQ(worker.model().updates.load(), 1);
+    if constexpr (std::is_same_v<TypeParam, VLMWorkerImpl>) {
+      input = Input{};
+      output = execute();
+      ASSERT_TRUE(output.has_value());
+      ASSERT_TRUE(output->expert_load_data.defined());
+      EXPECT_EQ(
+          output->expert_load_data.count_nonzero().template item<int64_t>(), 0);
+      EXPECT_EQ(output->prepared_token, -1);
+      if (overlap) {
+        EXPECT_NE(output->ready_event, nullptr);
+      }
+    }
   }
 }
 

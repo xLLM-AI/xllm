@@ -222,7 +222,8 @@ std::vector<Block> SlidingWindowBlockManager::allocate_shared(
     const Slice<int32_t>& token_ids,
     const Slice<Block>& /*existed_shared_blocks*/,
     const MMData& mm_data,
-    const Slice<XXH3Key>& block_hashes) {
+    const Slice<XXH3Key>& block_hashes,
+    const std::shared_ptr<PrefixCacheProducer>& consumer) {
   if (!options_.enable_prefix_cache()) {
     return {};
   }
@@ -230,7 +231,8 @@ std::vector<Block> SlidingWindowBlockManager::allocate_shared(
   std::vector<Block> result = prefix_cache_->match(token_ids,
                                                    /*existed_shared_blocks=*/{},
                                                    mm_data,
-                                                   block_hashes);
+                                                   block_hashes,
+                                                   consumer);
   activate_cached_blocks(result);
   return result;
 }

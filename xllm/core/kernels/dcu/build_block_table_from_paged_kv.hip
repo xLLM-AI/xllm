@@ -41,17 +41,11 @@ namespace {
 //
 // total_pages = paged_kv_indices.size(0) is the worst-case row width,
 // available from tensor metadata without any GPU sync.
-__global__ void build_block_table_kernel(
-    const int32_t* __restrict__ indptr,
-    const int32_t* __restrict__ indices,
-    int32_t batch_size,
-    int32_t total_pages,
-    int32_t* __restrict__ block_table) {
+__global__ void build_block_table_kernel(const int32_t* __restrict__ indptr,
+                                         const int32_t* __restrict__ indices,
+                                         int32_t total_pages,
+                                         int32_t* __restrict__ block_table) {
   const int32_t seq_id = static_cast<int32_t>(blockIdx.x);
-  if (seq_id >= batch_size) {
-    return;
-  }
-
   const int32_t start = indptr[seq_id];
   const int32_t end = indptr[seq_id + 1];
   const int32_t num_pages = end - start;
@@ -83,6 +77,12 @@ torch::Tensor build_block_table_from_paged_kv_cuda(
   CHECK(paged_kv_indptr.is_contiguous());
   CHECK(paged_kv_indices.is_contiguous());
 
+  const int64_t batch_size = paged_kv_indptr.size(/*dim=*/0) - 1;
+  const int64_t total_pages = paged_kv_indices.size(/*dim=*/0);
+  CHECK_GT(batch_size, 0);
+  CHECK_LE(batch_size, INT32_MAX);
+  CHECK_LE(total_pages, INT32_MAX);
+
   // Accept int32 or int64; the kernel operates on int32.
   torch::Tensor indptr = paged_kv_indptr.scalar_type() == torch::kInt32
                              ? paged_kv_indptr
@@ -91,19 +91,13 @@ torch::Tensor build_block_table_from_paged_kv_cuda(
                               ? paged_kv_indices
                               : paged_kv_indices.to(torch::kInt32);
 
-  CHECK_GE(indptr.size(0), 2);
-  CHECK_LE(indptr.size(0) - 1, INT32_MAX);
-  CHECK_LE(indices.size(0), INT32_MAX);
-  const int32_t batch_size = static_cast<int32_t>(indptr.size(0) - 1);
-  CHECK_GT(batch_size, 0) << "batch_size must be positive";
-
   // total_pages comes from tensor metadata, so no GPU sync is needed.
   // It is the worst-case row width: no single sequence can own more pages
   // than exist in total. The flash attention kernel only reads up to the
   // per-sequence page count (governed by seqused_k), so extra -1 columns
   // are never accessed.
-  const int32_t total_pages = static_cast<int32_t>(indices.size(0));
-  const int32_t max_pages = std::max<int32_t>(total_pages, 1);
+  const int32_t max_pages =
+      static_cast<int32_t>(std::max<int64_t>(total_pages, /*b=*/1));
 
   const at::hip::OptionalHIPGuardMasqueradingAsCUDA device_guard(indptr.device());
   const hipStream_t stream =
@@ -125,24 +119,17 @@ torch::Tensor build_block_table_from_paged_kv_cuda(
   CHECK_EQ(memset_status, hipSuccess)
       << "hipMemsetAsync failed: " << hipGetErrorString(memset_status);
 
-  // Single kernel launch: fill valid page IDs.
-  // Thread count = clamp(max_pages, 64, 256), at least two full wavefronts,
-  // capped to avoid register pressure. Threads stride-loop when a row
-  // has more pages than threads.
-  int32_t threads = std::min<int32_t>(max_pages, 256);
-  threads = std::max<int32_t>(threads, 64);
+  const int32_t threads = std::clamp(max_pages, /*lo=*/64, /*hi=*/256);
 
-  hipLaunchKernelGGL(
-      (build_block_table_kernel),
-      dim3(batch_size),
-      dim3(threads),
-      0,
-      stream,
-      indptr.data_ptr<int32_t>(),
-      indices.data_ptr<int32_t>(),
-      batch_size,
-      max_pages,
-      block_table.data_ptr<int32_t>());
+  hipLaunchKernelGGL((build_block_table_kernel),
+                     dim3(batch_size),
+                     dim3(threads),
+                     0,
+                     stream,
+                     indptr.data_ptr<int32_t>(),
+                     indices.data_ptr<int32_t>(),
+                     max_pages,
+                     block_table.data_ptr<int32_t>());
   C10_HIP_KERNEL_LAUNCH_CHECK();
 
   return block_table;

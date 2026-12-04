@@ -23,6 +23,7 @@ cc_library(
   DEPS
     :batch
     :cache_allocation_snapshots
+    :cache_restore
     :request
 )
 
@@ -33,26 +34,23 @@ cc_library(
   HDRS
     kv_cache_manager_options.h
     block_manager_pool.h
-    composite_block_manager.h
-    hierarchy_block_manager_pool.h
   SRCS
     block_manager_pool.cpp
-    composite_block_manager.cpp
-    hierarchy_block_manager_pool.cpp
   DEPS
     :kv_cache_manager_interface
+    :composite_block_manager
+    :prefix_cache_reuse
     :block
     :paged_cache_partition
     :recurrent_cache_partition
     :cache_restore
     :kv_cache_block
-    :kv_transfer_completion
     :kv_cache_memory_interfaces
+    :kv_cache_events
     :config
     :common
     :request
     glog::glog
-    Folly::folly
     torch
 )
 

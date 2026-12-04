@@ -20,7 +20,7 @@ A request first checks the Host prefix cache. Missing full blocks can be fetched
 
 The current implementation uses `HierarchyBlockManagerPool` to manage block allocation, mounting, and lifetime; `HierarchyKVTransfer` to perform unified Host-to-Device and Device-to-Host transfers; and one `KVCacheStore` in each worker to access Mooncake Store. A single Store client can manage the target model, a speculative draft model, and multiple `BlockType` values from the same model.
 
-NPU Python LLMs can use Host Cache and Mooncake Store with eager execution and ACL graphs. GLM (`glm5_2.py`) eager prefill waits for each Host KV copy group at its attention consumer, allowing reload and computation to overlap. Other Python models and graph replay retain whole-batch target/draft reload dependencies.
+NPU Python LLMs can use Host Cache and Mooncake Store with eager execution and ACL graphs. During eager prefill, GLM and the Qwen3.5-family Python decoder wait for each Host KV copy group at the layer that reads it. Qwen waits before both full attention and linear attention, so later layers can reload while earlier layers compute. Other Python models and graph replay retain whole-batch target/draft reload dependencies.
 
 ## Architecture
 

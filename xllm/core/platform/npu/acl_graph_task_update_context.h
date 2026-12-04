@@ -79,9 +79,6 @@ class FusedInferAttentionWorkspaceSignature {
   std::vector<int64_t> block_table_shape;
   std::vector<int64_t> actual_seq_lengths;
   std::vector<int64_t> actual_seq_lengths_kv;
-  int64_t num_heads;
-  int64_t num_key_value_heads;
-  int64_t block_size;
   double scale;
   bool softmax_lse_flag = false;
 
@@ -95,12 +92,6 @@ struct FusedInferAttentionGraphTask {
   torch::Tensor key;
   torch::Tensor value;
   torch::Tensor block_table;
-  torch::Tensor workspace;
-  std::vector<int64_t> actual_seq_lengths;
-  int64_t num_heads = 0;
-  int64_t num_key_value_heads = 0;
-  double scale = 0.0;
-  int64_t block_size = 0;
   int32_t dcp_size = 1;
   int32_t dcp_rank = 0;
   FusedInferAttentionGraphBranch branch =

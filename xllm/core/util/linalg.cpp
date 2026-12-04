@@ -18,22 +18,9 @@ limitations under the License.
 #include <glog/logging.h>
 #include <torch/torch.h>
 
+#include <bit>
 #include <cmath>
-#include <vector>
-
-namespace {
-
-bool is_power_of_two(int64_t dim) {
-  return dim > 0 && ((dim & (dim - 1)) == 0);
-}
-
-int64_t next_power_of_two(int64_t dim) {
-  CHECK_GT(dim, 0) << "next_power_of_two requires dim > 0";
-  const double log_dim = std::ceil(std::log2(static_cast<double>(dim)));
-  return static_cast<int64_t>(1ull << static_cast<uint64_t>(log_dim));
-}
-
-}  // namespace
+#include <cstdint>
 
 namespace xllm::util {
 
@@ -41,7 +28,7 @@ torch::Tensor create_hadamard_matrix(int64_t dim,
                                      torch::Dtype dtype,
                                      const torch::Device& device,
                                      bool normalize) {
-  CHECK(is_power_of_two(dim))
+  CHECK(dim > 0 && std::has_single_bit(static_cast<uint64_t>(dim)))
       << "hadamard dim must be a power of two, got " << dim;
   const torch::TensorOptions options =
       torch::TensorOptions().dtype(dtype).device(device);
@@ -63,14 +50,14 @@ torch::Tensor hadamard_transform(const torch::Tensor& input,
   CHECK(hadamard_matrix.defined()) << "hadamard_transform requires matrix";
   CHECK_GE(input.dim(), 1) << "hadamard_transform requires rank >= 1";
   const int64_t dim = input.size(-1);
-  const int64_t padded_dim = next_power_of_two(dim);
+  CHECK_GT(dim, 0) << "hadamard_transform requires a positive last dimension";
+  const int64_t padded_dim = std::bit_ceil(static_cast<uint64_t>(dim));
   CHECK_EQ(hadamard_matrix.dim(), 2) << "hadamard matrix must be rank 2";
   CHECK_EQ(hadamard_matrix.size(0), padded_dim)
       << "hadamard matrix output dim mismatch";
   CHECK_EQ(hadamard_matrix.size(1), padded_dim)
       << "hadamard matrix input dim mismatch";
 
-  std::vector<int64_t> input_shape(input.sizes().begin(), input.sizes().end());
   torch::Tensor flat = input.reshape({-1, dim});
   if (dim != padded_dim) {
     flat = torch::nn::functional::pad(
@@ -82,7 +69,7 @@ torch::Tensor hadamard_transform(const torch::Tensor& input,
 
   torch::Tensor output = torch::nn::functional::linear(flat, hadamard_matrix);
   output = output.slice(/*dim=*/1, /*start=*/0, /*end=*/dim);
-  return output.reshape(input_shape);
+  return output.reshape(input.sizes());
 }
 
 torch::Tensor rotate_activation(const torch::Tensor& input,

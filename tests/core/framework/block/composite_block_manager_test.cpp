@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "core/kv_cache/manager/composite_block_manager.h"
+#include "core/kv_cache/block/composite_block_manager.h"
 
 #include <gtest/gtest.h>
 
@@ -34,7 +34,6 @@ limitations under the License.
 #include "core/framework/block/embedding_block_manager.h"
 #include "core/framework/block/vmm_kv_block_manager.h"
 #include "core/kv_cache/block/block_manager_impl.h"
-#include "core/kv_cache/block/block_utils.h"
 #include "core/kv_cache/block/concurrent_block_manager_impl.h"
 #include "core/kv_cache/block/linear_state_block_manager.h"
 #include "core/kv_cache/block/sliding_window_block_manager.h"
@@ -43,6 +42,7 @@ limitations under the License.
 #include "core/kv_cache/manager/block_manager_pool.h"
 #include "core/kv_cache/manager/kv_cache_manager.h"
 #include "core/kv_cache/storage/vmm_kv_page_allocator.h"
+#include "core/util/utils.h"
 #include "framework/block/grouped_cache_test_utils.h"
 #include "framework/request/request.h"
 #include "framework/request/sequence.h"
@@ -78,7 +78,7 @@ BlockManager::Options MakeCompositeOptions(uint32_t base_num_blocks,
                                            uint32_t window_size,
                                            uint32_t max_seqs_per_batch) {
   const uint32_t swa_blocks_per_seq =
-      static_cast<uint32_t>(get_swa_blocks_per_seq(window_size, block_size));
+      static_cast<uint32_t>(util::ceil_div<int64_t>(window_size, block_size));
   const uint32_t burst_blocks =
       (kMaxTokensPerBatch + block_size - 1) / block_size;
   const uint32_t swa_num_blocks = swa_blocks_per_seq * max_seqs_per_batch +
@@ -508,7 +508,7 @@ TEST(CompositeBlockManagerTest, AllocateForSequence_DifferentBatchSeqs) {
   const uint32_t window_size = 128;
   const uint32_t max_seqs_per_batch = 4;
   const uint32_t sliding_window_blocks_per_sequence = static_cast<uint32_t>(
-      get_swa_blocks_per_seq(window_size, kBaseBlockSize));
+      util::ceil_div<int64_t>(window_size, kBaseBlockSize));
 
   BlockManager::Options opts = MakeCompositeOptions(
       base_num_blocks, kBaseBlockSize, window_size, max_seqs_per_batch);
@@ -1269,6 +1269,39 @@ TEST(CompositeBlockManagerTest, Dsv4PrefixCacheSkipsPartialCacheUnitTail) {
 }
 
 TEST(CompositeBlockManagerTest,
+     RecurrentCheckpointRetainsItsForwardDependency) {
+  BlockManager::Options options;
+  options.num_blocks(32)
+      .block_size(4)
+      .enable_prefix_cache(true)
+      .enable_linear_state(true)
+      .linear_state_num_slots(8)
+      .linear_state_chunk_stride(4);
+  CompositeBlockManager manager(build_composite_partitions(options), options);
+  Sequence source = MakeTestSequence(0, {1, 2, 3, 4, 5, 6, 7, 8, 9});
+  ASSERT_TRUE(manager.allocate_sequence(&source, 4));
+  auto producer = manager.begin_prefix_batch();
+  source.kv_state().set_prefix_producer(producer->prefix_producer());
+  source.kv_state().set_kv_cache_tokens_num(4);
+  producer->submit_forward();
+  auto next = manager.begin_prefix_batch();
+  ASSERT_TRUE(manager.allocate_sequence(&source, 8));
+  Sequence ordered = MakeTestSequence(1, {1, 2, 3, 4, 5, 6, 7, 8, 10});
+  ordered.kv_state().set_prefix_consumer(next->prefix_producer());
+  manager.allocate_shared_for_sequence(&ordered);
+  EXPECT_EQ(ordered.kv_cache_tokens_num(), 4u);
+  const int32_t checkpoint = ordered.get_linear_state_slot_id();
+  Sequence independent = MakeTestSequence(2, {1, 2, 3, 4, 5, 6, 7, 8, 11});
+  manager.allocate_shared_for_sequence(&independent);
+  EXPECT_EQ(independent.kv_cache_tokens_num(), 0u);
+  producer->complete_forward();
+  Sequence completed = MakeTestSequence(3, {1, 2, 3, 4, 5, 6, 7, 8, 12});
+  manager.allocate_shared_for_sequence(&completed);
+  EXPECT_EQ(completed.kv_cache_tokens_num(), 4u);
+  EXPECT_EQ(completed.get_linear_state_slot_id(), checkpoint);
+}
+
+TEST(CompositeBlockManagerTest,
      Dsv4RestorePublicationBoundsEveryLeafByCompletedCopy) {
   for (const size_t restored_tokens : {0u,
                                        kBlockSizeRatio128 - 1,
@@ -1291,7 +1324,7 @@ TEST(CompositeBlockManagerTest,
     seq.kv_state().set_kv_cache_tokens_num(advanced_tokens);
     manager.publish_prefix(&seq, advanced_tokens);
     EXPECT_EQ(seq.kv_state().num_cached_blocks(BlockType::C128), 0u);
-    manager.publish_completed_prefix(&seq, restored_tokens);
+    manager.publish_prefix_up_to(&seq, restored_tokens);
     const size_t expected_tokens =
         restored_tokens / kBlockSizeRatio128 * kBlockSizeRatio128;
     EXPECT_EQ(seq.kv_state().num_cached_blocks(BlockType::SWA),

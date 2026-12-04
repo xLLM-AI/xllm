@@ -52,54 +52,6 @@ bool is_fp8_dtype(torch::ScalarType dtype) {
   return dtype == torch::kFloat8_e4m3fn || dtype == torch::kFloat8_e5m2;
 }
 
-bool has_prefill_context(const AttentionMetadata& attn_metadata) {
-  if (attn_metadata.is_chunked_prefill) {
-    return true;
-  }
-  CHECK(attn_metadata.q_cu_seq_lens.defined())
-      << "DeepSeek MHA prefill requires q_cu_seq_lens.";
-  CHECK(attn_metadata.kv_cu_seq_lens.defined())
-      << "DeepSeek MHA prefill requires kv_cu_seq_lens.";
-  return !torch::equal(attn_metadata.q_cu_seq_lens,
-                       attn_metadata.kv_cu_seq_lens);
-}
-
-void check_first_phase_prefill_metadata(
-    const AttentionMetadata& attn_metadata) {
-  CHECK(attn_metadata.is_prefill || attn_metadata.is_chunked_prefill)
-      << "DeepSeek MHA prefill must run in prefill/chunked prefill phase.";
-  CHECK(!attn_metadata.is_chunked_prefill)
-      << "DCU DeepSeek MHA prefill phase 1 does not support chunked "
-         "prefill/context yet.";
-  CHECK(attn_metadata.q_cu_seq_lens.defined())
-      << "DeepSeek MHA prefill requires q_cu_seq_lens.";
-  CHECK(attn_metadata.kv_cu_seq_lens.defined())
-      << "DeepSeek MHA prefill requires kv_cu_seq_lens.";
-  CHECK(torch::equal(attn_metadata.q_cu_seq_lens, attn_metadata.kv_cu_seq_lens))
-      << "DCU DeepSeek MHA prefill phase 1 only supports no prefix/cache "
-         "context; q_cu_seq_lens must equal kv_cu_seq_lens.";
-}
-
-void check_context_prefill_metadata(const AttentionMetadata& attn_metadata) {
-  CHECK(attn_metadata.is_prefill || attn_metadata.is_chunked_prefill)
-      << "DeepSeek context prefill must run in prefill/chunked prefill phase.";
-  CHECK(attn_metadata.q_cu_seq_lens.defined())
-      << "DeepSeek context prefill requires q_cu_seq_lens.";
-  CHECK(attn_metadata.kv_cu_seq_lens.defined())
-      << "DeepSeek context prefill requires kv_cu_seq_lens.";
-  CHECK(attn_metadata.kv_seq_lens.defined() ||
-        attn_metadata.kv_cu_seq_lens.defined())
-      << "DeepSeek context prefill requires KV sequence lengths.";
-  CHECK_GT(attn_metadata.total_kv_len, 0)
-      << "DeepSeek context prefill requires total KV length.";
-  CHECK(attn_metadata.block_table.defined())
-      << "DeepSeek context prefill requires block_table.";
-  CHECK(attn_metadata.slot_mapping.defined())
-      << "DeepSeek context prefill requires slot_mapping.";
-  CHECK_GE(attn_metadata.max_seq_len, attn_metadata.max_query_len)
-      << "context prefill expects max_seq_len >= max_query_len.";
-}
-
 }  // namespace
 
 DeepseekV2AttentionImpl::DeepseekV2AttentionImpl(
@@ -253,7 +205,7 @@ torch::Tensor DeepseekV2AttentionImpl::decode_flash_mla(
   params.block_table = attn_metadata.block_table;
   params.head_size_v = kv_lora_rank_;
   params.softmax_scale = softmax_scale_;
-  params.is_causal = attn_metadata.is_causal;
+  params.is_causal = false;
   params.kind = kernel::dcu::flash_mla::DenseDecodeKind::kQNopePe;
 
   torch::Tensor attn_latent =
@@ -268,8 +220,6 @@ torch::Tensor DeepseekV2AttentionImpl::prefill_mha(
     const torch::Tensor& c_kv_normed,
     const torch::Tensor& k_pe,
     const AttentionMetadata& attn_metadata) {
-  check_first_phase_prefill_metadata(attn_metadata);
-
   torch::Tensor kv =
       kv_b_proj_->forward(c_kv_normed)
           .view({-1, tp_heads_, qk_nope_head_dim_ + v_head_dim_});
@@ -286,24 +236,19 @@ torch::Tensor DeepseekV2AttentionImpl::prefill_mha(
 
   torch::Tensor cu_seqlens =
       attn_metadata.q_cu_seq_lens.to(torch::kInt32).contiguous();
-  std::vector<torch::Tensor> result = flash_attention_varlen_forward(
+  torch::Tensor result = kernel::dcu::flash_attention_varlen_forward(
       query,
       key,
       value,
-      /*num_heads=*/tp_heads_,
-      /*num_kv_heads=*/tp_heads_,
       cu_seqlens,
       cu_seqlens,
       /*max_seqlen_q=*/attn_metadata.max_query_len,
       /*max_seqlen_k=*/attn_metadata.max_query_len,
       /*softmax_scale=*/softmax_scale_,
-      /*is_causal=*/attn_metadata.is_causal,
-      /*window_size_left=*/-1,
-      /*window_size_right=*/attn_metadata.is_causal ? 0 : -1,
-      /*is_bf16_output=*/query.scalar_type() == torch::kBFloat16);
+      attn_metadata.is_causal);
 
-  CHECK(!result.empty()) << "DeepSeek MHA prefill returned no output.";
-  torch::Tensor proj_input = result[0].flatten(1, 2).contiguous();
+  torch::Tensor proj_input =
+      result.flatten(/*start_dim=*/1, /*end_dim=*/2).contiguous();
   return o_proj_->forward(proj_input);
 }
 
@@ -312,14 +257,6 @@ torch::Tensor DeepseekV2AttentionImpl::prefill_mha_with_full_context(
     const torch::Tensor& q_pe,
     const AttentionMetadata& attn_metadata,
     const torch::Tensor& k_cache) {
-  check_context_prefill_metadata(attn_metadata);
-
-  const int64_t batch_size = attn_metadata.block_table.size(0);
-  CHECK_GT(batch_size, 0) << "DeepSeek context prefill batch size must be > 0.";
-  const int64_t required_blocks =
-      (attn_metadata.max_seq_len + k_cache.size(1) - 1) / k_cache.size(1);
-  CHECK_LE(required_blocks, attn_metadata.block_table.size(1))
-      << "DeepSeek context prefill block_table does not contain enough blocks.";
   torch::Tensor latent_cache =
       kernel::dcu::gather_mla_latent_cache(k_cache,
                                            attn_metadata.block_table,
@@ -349,25 +286,19 @@ torch::Tensor DeepseekV2AttentionImpl::prefill_mha_with_full_context(
       attn_metadata.q_cu_seq_lens.to(torch::kInt32).contiguous();
   torch::Tensor kv_cu_seqlens =
       attn_metadata.kv_cu_seq_lens.to(torch::kInt32).contiguous();
-  std::vector<torch::Tensor> result = flash_attention_varlen_forward(
+  torch::Tensor result = kernel::dcu::flash_attention_varlen_forward(
       query,
       key,
       value,
-      /*num_heads=*/tp_heads_,
-      /*num_kv_heads=*/tp_heads_,
       q_cu_seqlens,
       kv_cu_seqlens,
       /*max_seqlen_q=*/attn_metadata.max_query_len,
       /*max_seqlen_k=*/attn_metadata.max_seq_len,
       /*softmax_scale=*/softmax_scale_,
-      /*is_causal=*/attn_metadata.is_causal,
-      /*window_size_left=*/-1,
-      /*window_size_right=*/attn_metadata.is_causal ? 0 : -1,
-      /*is_bf16_output=*/query.scalar_type() == torch::kBFloat16);
+      attn_metadata.is_causal);
 
-  CHECK(!result.empty())
-      << "DeepSeek full-context MHA prefill returned no output.";
-  torch::Tensor proj_input = result[0].flatten(1, 2).contiguous();
+  torch::Tensor proj_input =
+      result.flatten(/*start_dim=*/1, /*end_dim=*/2).contiguous();
   return o_proj_->forward(proj_input);
 }
 
@@ -386,6 +317,36 @@ torch::Tensor DeepseekV2AttentionImpl::forward(
       << ", is_prefill: " << attn_metadata.is_prefill
       << ", is_chunked_prefill: " << attn_metadata.is_chunked_prefill;
 
+  const torch::Tensor k_cache = kv_cache.get_k_cache();
+  bool has_context = false;
+  if (use_prefill_attention) {
+    CHECK(attn_metadata.q_cu_seq_lens.defined())
+        << "DeepSeek MHA prefill requires q_cu_seq_lens.";
+    CHECK(attn_metadata.kv_cu_seq_lens.defined())
+        << "DeepSeek MHA prefill requires kv_cu_seq_lens.";
+    has_context = attn_metadata.is_chunked_prefill ||
+                  attn_metadata.q_seq_lens_vec != attn_metadata.kv_seq_lens_vec;
+    if (has_context) {
+      CHECK_GT(attn_metadata.total_kv_len, 0)
+          << "DeepSeek context prefill requires total KV length.";
+      CHECK(attn_metadata.block_table.defined())
+          << "DeepSeek context prefill requires block_table.";
+      CHECK(attn_metadata.slot_mapping.defined())
+          << "DeepSeek context prefill requires slot_mapping.";
+      CHECK_GE(attn_metadata.max_seq_len, attn_metadata.max_query_len)
+          << "context prefill expects max_seq_len >= max_query_len.";
+      CHECK_GT(attn_metadata.block_table.size(/*dim=*/0), 0)
+          << "DeepSeek context prefill batch size must be > 0.";
+      const int64_t block_size = k_cache.size(/*dim=*/1);
+      CHECK_LE((attn_metadata.max_seq_len + block_size - 1) / block_size,
+               attn_metadata.block_table.size(/*dim=*/1))
+          << "DeepSeek context prefill block_table does not contain enough "
+             "blocks.";
+    }
+  } else {
+    CHECK(w_kc_.defined()) << "DeepSeek MLA absorbed key weight is not loaded.";
+  }
+
   torch::Tensor latent_cache =
       kv_a_proj_with_mqa_(hidden_states);  // [tokens, kv_lora+rope]
   torch::Tensor c_kv = latent_cache.slice(-1, 0, kv_lora_rank_);
@@ -400,7 +361,6 @@ torch::Tensor DeepseekV2AttentionImpl::forward(
   k_pe = k_pe_3d.squeeze(1).contiguous();
   torch::Tensor latent_normed = torch::cat({c_kv_normed, k_pe}, /*dim=*/-1);
 
-  const torch::Tensor k_cache = kv_cache.get_k_cache();
   if (k_cache.defined() && attn_metadata.slot_mapping.defined()) {
     store_latent_cache(latent_normed, attn_metadata.slot_mapping, k_cache);
   }
@@ -418,14 +378,13 @@ torch::Tensor DeepseekV2AttentionImpl::forward(
                        /*is_prompt=*/use_prefill_attention);
 
   if (use_prefill_attention) {
-    if (has_prefill_context(attn_metadata)) {
+    if (has_context) {
       return prefill_mha_with_full_context(
           q_nope, q_pe, attn_metadata, k_cache);
     }
     return prefill_mha(q_nope, q_pe, c_kv_normed, k_pe, attn_metadata);
   }
 
-  CHECK(w_kc_.defined()) << "DeepSeek MLA absorbed key weight is not loaded.";
   torch::Tensor q_nope_absorbed =
       torch::bmm(q_nope.transpose(0, 1), w_kc_).transpose(0, 1);
 

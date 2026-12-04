@@ -77,9 +77,14 @@ struct ForwardObservation {
 class CompletionTestModel final : public CausalVLM {
  public:
   CompletionTestModel(const ModelContext& context,
-                      std::shared_ptr<ForwardObservation> observation)
+                      std::shared_ptr<ForwardObservation> observation,
+                      std::string executor_type)
       : options_(context.get_tensor_options()),
-        observation_(std::move(observation)) {}
+        observation_(std::move(observation)),
+        executor_type_(std::move(executor_type)) {}
+
+  // The shared fixture also serves LLM inputs, which have no vision domain.
+  std::string executor_type() const override { return executor_type_; }
 
   ModelOutput forward(const torch::Tensor& tokens,
                       const torch::Tensor& /*positions*/,
@@ -139,6 +144,7 @@ class CompletionTestModel final : public CausalVLM {
  private:
   torch::TensorOptions options_;
   std::shared_ptr<ForwardObservation> observation_;
+  std::string executor_type_;
 };
 
 class DeferredPushTransfer final : public KVTransfer {
@@ -478,9 +484,10 @@ class WorkerForwardCompletionTest
                                    "_" +
                                    std::to_string(next_model_id.fetch_add(1));
     const std::weak_ptr<ForwardObservation> weak_observation = observation;
-    const auto make_model = [weak_observation](const ModelContext& context) {
-      return std::make_unique<CompletionTestModel>(context,
-                                                   weak_observation.lock());
+    const auto make_model = [weak_observation,
+                             backend](const ModelContext& context) {
+      return std::make_unique<CompletionTestModel>(
+          context, weak_observation.lock(), backend);
     };
     if (!ModelRegistry::register_causallm_factory(
             model_name, "native", make_model)) {

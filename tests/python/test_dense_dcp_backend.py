@@ -58,7 +58,6 @@ def _backend(rank: int = 1) -> DenseDcpAttentionBackend:
         num_kv_heads=1,
         head_dim=8,
         scale=0.25,
-        sliding_window=0,
         device=torch.device("cpu"),
         dtype=torch.float16,
         dcp_group=_FakeDcpGroup(rank),

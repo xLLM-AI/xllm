@@ -84,8 +84,7 @@ REGISTER_MODEL_ARGS(deepseek_v2, [&] {
   LOAD_ARG_OR(eos_token_id, "eos_token_id", 100001);
   LOAD_ARG_OR(bos_token_id, "bos_token_id", 100000);
   LOAD_ARG_OR(rope_theta, "rope_theta", 10000.0f);
-  LOAD_ARG_OR(use_sliding_window, "use_sliding_window", false);
-  LOAD_ARG_OR(sliding_window, "sliding_window", 4096);
+  LOAD_SLIDING_WINDOW(/*default_value=*/4096);
   LOAD_ARG_OR(max_window_layers, "max_window_layers", 27);
 
   LOAD_ARG_OR(first_k_dense_replace, "first_k_dense_replace", 1);
@@ -144,8 +143,7 @@ inline void load_model_args(const JsonReader& json,
   LOAD_ARG_OR(eos_token_id, "eos_token_id", 1);
   LOAD_ARG_OR(bos_token_id, "bos_token_id", 0);
   LOAD_ARG_OR(rope_theta, "rope_theta", 10000.0f);
-  LOAD_ARG_OR(use_sliding_window, "use_sliding_window", false);
-  LOAD_ARG_OR(sliding_window, "sliding_window", 4096);
+  LOAD_SLIDING_WINDOW(/*default_value=*/4096);
   LOAD_ARG_OR(max_window_layers, "max_window_layers", 61);
 
   const std::string_view model_type(default_model_type);
@@ -407,8 +405,7 @@ REGISTER_MODEL_ARGS(
       LOAD_ARG_OR(bos_token_id, "bos_token_id", 0);
       LOAD_ARG_OR(rope_theta, "rope_parameters.rope_theta", 1000000.0f);
 
-      LOAD_ARG_OR(use_sliding_window, "use_sliding_window", false);
-      LOAD_ARG_OR(sliding_window, "sliding_window", 4096);
+      LOAD_SLIDING_WINDOW(/*default_value=*/4096);
       LOAD_ARG_OR(max_window_layers, "max_window_layers", 61);
 
       LOAD_ARG_OR(first_k_dense_replace, "first_k_dense_replace", 3);
@@ -491,8 +488,7 @@ REGISTER_MODEL_ARGS(
       LOAD_ARG_OR(bos_token_id, "bos_token_id", 0);
       LOAD_ARG_OR(rope_theta, "rope_parameters.rope_theta", 1000000.0f);
 
-      LOAD_ARG_OR(use_sliding_window, "use_sliding_window", false);
-      LOAD_ARG_OR(sliding_window, "sliding_window", 4096);
+      LOAD_SLIDING_WINDOW(/*default_value=*/4096);
       LOAD_ARG_OR(max_window_layers, "max_window_layers", 61);
 
       LOAD_ARG_OR(first_k_dense_replace, "first_k_dense_replace", 3);
@@ -613,8 +609,7 @@ REGISTER_MODEL_ARGS(kimi_k2, [&] {
   LOAD_ARG_OR(eos_token_id, "eos_token_id", 163585);
   LOAD_ARG_OR(bos_token_id, "bos_token_id", 163584);
   LOAD_ARG_OR(rope_theta, "rope_theta", 50000.0f);
-  LOAD_ARG_OR(use_sliding_window, "use_sliding_window", false);
-  LOAD_ARG_OR(sliding_window, "sliding_window", 4096);
+  LOAD_SLIDING_WINDOW(/*default_value=*/4096);
   LOAD_ARG_OR(max_window_layers, "max_window_layers", 61);
   LOAD_ARG_OR(first_k_dense_replace, "first_k_dense_replace", 1);
   LOAD_ARG_OR(moe_layer_freq, "moe_layer_freq", 1);
@@ -795,7 +790,6 @@ REGISTER_MODEL_ARGS(qwen3_eagle3, [&] {
   // For qwen3/2.5 model < 7B, tie_word_embeddings = true
   LOAD_ARG_OR(tie_word_embeddings, "tie_word_embeddings", false);
 
-  LOAD_ARG_OR(use_sliding_window, "use_sliding_window", false);
   LOAD_ARG_OR(max_window_layers, "max_window_layers", 28);
 
   // Eagle3.1 (speculators-format) draft variants, read straight from the
@@ -1258,8 +1252,7 @@ REGISTER_MODEL_ARGS(minicpmv, [&] {
   LOAD_ARG_OR(rope_theta, "rope_theta", 1000000.0f);
   LOAD_ARG_OR(rope_scaling_factor, "rope_scaling_factor", 1.0f);
 
-  LOAD_ARG_OR(use_sliding_window, "use_sliding_window", false);
-  LOAD_ARG_OR(sliding_window, "sliding_window", 131072);
+  LOAD_SLIDING_WINDOW(/*default_value=*/131072);
   LOAD_ARG_OR(max_window_layers, "max_window_layers", 28);
   LOAD_ARG_OR(query_num, "query_num", 64);
   LOAD_ARG_OR_FUNC(head_dim, "head_dim", [&] {

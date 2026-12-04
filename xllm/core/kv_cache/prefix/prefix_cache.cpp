@@ -27,12 +27,14 @@ limitations under the License.
 
 namespace xllm {
 
-std::vector<Block> PrefixCache::match(const Slice<int32_t>& token_ids,
-                                      const Slice<Block>& existed_shared_blocks,
-                                      const MMData& mm_data,
-                                      const Slice<XXH3Key>& block_hashes) {
+std::vector<Block> PrefixCache::match(
+    const Slice<int32_t>& token_ids,
+    const Slice<Block>& existed_shared_blocks,
+    const MMData& mm_data,
+    const Slice<XXH3Key>& block_hashes,
+    const std::shared_ptr<PrefixCacheProducer>& consumer) {
   return match_prefix_blocks<false>(
-      token_ids, existed_shared_blocks, mm_data, block_hashes);
+      token_ids, existed_shared_blocks, mm_data, block_hashes, consumer);
 }
 
 template <bool allow_sparse_hits>
@@ -40,7 +42,8 @@ std::vector<Block> PrefixCache::match_prefix_blocks(
     const Slice<int32_t>& token_ids,
     const Slice<Block>& existed_shared_blocks,
     const MMData& mm_data,
-    const Slice<XXH3Key>& block_hashes) {
+    const Slice<XXH3Key>& block_hashes,
+    const std::shared_ptr<PrefixCacheProducer>& consumer) {
   const size_t n_blocks =
       num_hash_blocks(num_lookahead_tokens_, token_ids.size(), block_size_);
   if (n_blocks == 0) {
@@ -58,7 +61,9 @@ std::vector<Block> PrefixCache::match_prefix_blocks(
   [[maybe_unused]] size_t keep = start_block;
   auto match_block = [&](const XXH3Key& key) {
     const auto iter = cached_blocks_.find(key);
-    if (iter == cached_blocks_.end()) {
+    if (iter == cached_blocks_.end() ||
+        (iter->second->producer &&
+         !iter->second->producer->can_reuse(consumer))) {
       if constexpr (allow_sparse_hits) {
         blocks.emplace_back();
       }
@@ -104,13 +109,16 @@ template std::vector<Block> PrefixCache::match_prefix_blocks<true>(
     const Slice<int32_t>&,
     const Slice<Block>&,
     const MMData&,
-    const Slice<XXH3Key>&);
+    const Slice<XXH3Key>&,
+    const std::shared_ptr<PrefixCacheProducer>&);
 
-size_t PrefixCache::insert(const Slice<int32_t>& token_ids,
-                           std::vector<Block>& blocks,
-                           size_t existed_shared_blocks_num,
-                           const MMData& mm_data,
-                           const Slice<XXH3Key>& block_hashes) {
+size_t PrefixCache::insert(
+    const Slice<int32_t>& token_ids,
+    std::vector<Block>& blocks,
+    size_t existed_shared_blocks_num,
+    const MMData& mm_data,
+    const Slice<XXH3Key>& block_hashes,
+    const std::shared_ptr<PrefixCacheProducer>& producer) {
   const size_t n_blocks = std::min(
       num_hash_blocks(num_lookahead_tokens_, token_ids.size(), block_size_),
       blocks.size());
@@ -148,6 +156,11 @@ size_t PrefixCache::insert(const Slice<int32_t>& token_ids,
     blocks[block_idx].set_hash_value(token_hash_key.data);
 
     auto iter = cached_blocks_.find(token_hash_key);
+    if (iter != cached_blocks_.end() && iter->second->producer &&
+        iter->second->producer->aborted()) {
+      evict_node(iter->second);
+      iter = cached_blocks_.end();
+    }
     if (iter != cached_blocks_.end()) {
       iter->second->last_access_time = now;
       iter->second->chain_known = true;
@@ -162,6 +175,7 @@ size_t PrefixCache::insert(const Slice<int32_t>& token_ids,
     } else {
       Node* new_node = new Node();
 
+      new_node->producer = producer;
       new_node->block = blocks[block_idx];
       cached_block_ids_.insert(new_node->block.id());
       new_node->last_access_time = now;
@@ -201,7 +215,9 @@ size_t PrefixCache::insert(const Slice<int32_t>& token_ids,
   return n_tokens;
 }
 
-size_t PrefixCache::insert(Slice<Block> blocks) {
+size_t PrefixCache::insert(
+    Slice<Block> blocks,
+    const std::shared_ptr<PrefixCacheProducer>& producer) {
   const int64_t now = absl::ToUnixMicros(absl::Now());
   DNodeList node_list;
   XXH3Key token_hash_key;
@@ -213,6 +229,11 @@ size_t PrefixCache::insert(Slice<Block> blocks) {
     token_hash_key.set(blocks[i].get_immutable_hash_value());
 
     auto iter = cached_blocks_.find(token_hash_key);
+    if (iter != cached_blocks_.end() && iter->second->producer &&
+        iter->second->producer->aborted()) {
+      evict_node(iter->second);
+      iter = cached_blocks_.end();
+    }
     if (iter != cached_blocks_.end()) {
       iter->second->last_access_time = now;
 
@@ -220,6 +241,7 @@ size_t PrefixCache::insert(Slice<Block> blocks) {
     } else {
       Node* new_node = new Node();
 
+      new_node->producer = producer;
       new_node->block = blocks[i];
       cached_block_ids_.insert(new_node->block.id());
       new_node->last_access_time = now;
@@ -241,8 +263,12 @@ size_t PrefixCache::insert(Slice<Block> blocks) {
   return blocks.size() * block_size_;
 }
 
-bool PrefixCache::contains(const XXH3Key& hash) const {
-  return cached_blocks_.contains(hash);
+bool PrefixCache::contains(
+    const XXH3Key& hash,
+    const std::shared_ptr<PrefixCacheProducer>& consumer) const {
+  const auto it = cached_blocks_.find(hash);
+  return it != cached_blocks_.end() &&
+         (!it->second->producer || it->second->producer->can_reuse(consumer));
 }
 
 bool PrefixCache::owns(const Block& block) const {
@@ -262,7 +288,7 @@ std::vector<PrefixCacheEntry> PrefixCache::entries() const {
         .block_index = node->block_index,
         .last_access_time = node->last_access_time,
         .chain_known = node->chain_known,
-        .evictable = !node->block.is_shared(),
+        .evictable = can_evict(*node),
     });
   }
   return result;
@@ -291,7 +317,7 @@ PrefixCache::Node* PrefixCache::evict_node(Node* node) {
 
 bool PrefixCache::evict_block(const XXH3Key& hash) {
   const auto it = cached_blocks_.find(hash);
-  if (it == cached_blocks_.end() || it->second->block.is_shared()) {
+  if (it == cached_blocks_.end() || !can_evict(*it->second)) {
     return false;
   }
   evict_node(it->second);
@@ -304,7 +330,8 @@ bool PrefixCache::evict_for_reuse(const Block& block) {
   }
   const auto it =
       cached_blocks_.find(XXH3Key(block.get_immutable_hash_value()));
-  if (it == cached_blocks_.end() || it->second->block.id() != block.id()) {
+  if (it == cached_blocks_.end() || it->second->block.id() != block.id() ||
+      (it->second->producer && !it->second->producer->reclaimable())) {
     return false;
   }
   evict_node(it->second);
@@ -315,7 +342,7 @@ size_t PrefixCache::evict(size_t n_blocks) {
   size_t evict_count = 0;
   Node* iter_node = lru_lst_.lst_front.next;
   while (evict_count < n_blocks && iter_node != &lru_lst_.lst_back) {
-    if (iter_node->block.is_shared()) {  // in use
+    if (!can_evict(*iter_node)) {
       iter_node = iter_node->next;
 
       continue;

@@ -108,7 +108,6 @@ REGISTER_MODEL_ARGS(minimax_m2, [&] {
   }
   LOAD_ARG_OR(routed_scaling_factor, "routed_scaling_factor", 1.0f);
   LOAD_ARG_OR(router_aux_loss_coef, "router_aux_loss_coef", 0.0f);
-  LOAD_ARG_OR(use_sliding_window, "use_sliding_window", false);
   LOAD_ARG_OR(tie_word_embeddings, "tie_word_embeddings", false);
   LOAD_ARG_OR(vocab_size, "vocab_size", 200064);
   LOAD_ARG_OR(mlp_only_layers, "mlp_only_layers", std::vector<int32_t>());

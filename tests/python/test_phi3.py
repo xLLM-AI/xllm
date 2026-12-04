@@ -37,7 +37,7 @@ _CONFIG = {
     "num_hidden_layers": 2,
     "vocab_size": 16,
     "max_position_embeddings": 32,
-    "sliding_window": 7,
+    "sliding_window": 8,
     "device": "cpu",
     "dtype": "float32",
 }
@@ -97,11 +97,6 @@ def test_normalized_engine_dimensions_override_generic_defaults() -> None:
 def test_rejects_unsupported_configuration(changes: dict[str, object], message: str) -> None:
     with pytest.raises(ValueError, match=message):
         Phi3Config.from_dict({**_CONFIG, **changes})
-
-
-def test_window_includes_current_token() -> None:
-    model = Phi3ForCausalLM(_CONFIG)
-    assert model.model.layers[0].self_attn.attn.sliding_window == 8
 
 
 @pytest.mark.parametrize("rank", [0, 1])
@@ -170,12 +165,6 @@ def test_loader_rejects_bad_checkpoint_before_modifying_parameters(failure: str)
         model.load_weights(shards, 0, 2 if failure == "topology" else 1)
     for parameter in model.parameters():
         assert torch.all(parameter == 42)
-
-
-@pytest.mark.parametrize("window", [None, -1])
-def test_null_or_disabled_window_matches_reference(window: int | None) -> None:
-    cfg = Phi3Config.from_dict({**_CONFIG, "sliding_window": window})
-    assert cfg.sliding_window == -1
 
 
 @pytest.mark.parametrize("field", ["rms_norm_eps", "rope_theta"])

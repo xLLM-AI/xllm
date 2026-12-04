@@ -125,6 +125,9 @@ install(FILES ${PROJECT_BINARY_DIR}/XLLMNativeConfig.cmake
   DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/XLLMNative COMPONENT native_sdk)
 
 function(xllm_export_native_host target)
+  # Embedded Python must resolve OpenSSL against its own shared library rather
+  # than the host's private static copy, whose ABI may differ in newer images.
+  target_link_options(${target} PRIVATE "LINKER:--exclude-libs,libssl.a:libcrypto.a")
   get_target_property(_type ${target} TYPE)
   if(_type STREQUAL "EXECUTABLE")
     set_target_properties(${target} PROPERTIES ENABLE_EXPORTS ON)

@@ -168,7 +168,8 @@ class MiniMaxH3VisualProcessorImpl final : public torch::nn::Module {
                                         double target_fps,
                                         int64_t target_frames,
                                         int64_t target_height,
-                                        int64_t target_width) {
+                                        int64_t target_width,
+                                        bool keep_last_frame_if_empty = false) {
     CHECK_EQ(video.dim(), 4) << "MiniMax-H3 reference video must be [T,C,H,W]";
     CHECK_EQ(video.size(1), 3);
     CHECK_GT(video.size(0), 0);
@@ -180,22 +181,25 @@ class MiniMaxH3VisualProcessorImpl final : public torch::nn::Module {
     video = video.to(torch::kCPU, torch::kUInt8);
     if (source_fps != target_fps) {
       const double scale = target_fps / source_fps;
-      const int64_t final_slot =
-          round_half_up(static_cast<double>(video.size(0)) * scale);
+      const int64_t source_frames = video.size(0);
+      const double frame_limit = static_cast<double>(target_frames);
+      const int64_t final_slot = std::max<int64_t>(
+          keep_last_frame_if_empty ? 1 : 0,
+          round_half_up(std::min(static_cast<double>(source_frames) * scale,
+                                 frame_limit)));
+      CHECK_GT(final_slot, 0)
+          << "MiniMax-H3 reference video is empty after FPS resampling";
       std::vector<int64_t> indices;
       indices.reserve(static_cast<size_t>(final_slot));
-      for (int64_t frame = 0; frame < video.size(0); ++frame) {
-        const int64_t start = round_half_up(static_cast<double>(frame) * scale);
+      for (int64_t frame = 0, start = 0; start < final_slot; ++frame) {
         const int64_t end =
-            frame + 1 < video.size(0)
-                ? round_half_up(static_cast<double>(frame + 1) * scale)
+            frame + 1 < source_frames
+                ? round_half_up(std::min(static_cast<double>(frame + 1) * scale,
+                                         static_cast<double>(final_slot)))
                 : final_slot;
-        for (int64_t slot = start; slot < end; ++slot) {
-          indices.emplace_back(frame);
-        }
+        indices.insert(indices.end(), static_cast<size_t>(end - start), frame);
+        start = end;
       }
-      CHECK(!indices.empty())
-          << "MiniMax-H3 reference video is empty after FPS resampling";
       video = video.index_select(
           0, torch::tensor(indices, torch::dtype(torch::kLong)));
     }

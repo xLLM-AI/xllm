@@ -36,7 +36,6 @@ struct AttentionMetadataBuildOptions {
   bool skip_cu_seq_lens = false;
   std::optional<KVShardLayout> kv_shard_layout;
   bool is_draft_engine = false;
-  std::optional<bool> chunked_block_diffusion;
 };
 
 // Builder class for AttentionMetadata to avoid circular dependency.

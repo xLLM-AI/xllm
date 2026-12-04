@@ -14,7 +14,8 @@
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import cache
-from math import lcm
+from math import lcm, sqrt
+from typing import TYPE_CHECKING
 
 import torch
 from diffusers import MiniMaxH3Transformer3DModel
@@ -34,7 +35,20 @@ from xllm.python.dit.parallel import (
     load_component_weights,
 )
 
+if TYPE_CHECKING:
+    from xllm_kernel.ops.attention.rainfusion.backend import MinimaxH3RainfusionRequest
+
+    from xllm.python.dit.pipelines.minimax_h3 import _VideoGeometry
+
+AUDIO_CHANNELS = 2
+_ROPE_FRAME_SCALE = 5 / 3
+
 _LaserAttention = Callable[[torch.Tensor, torch.Tensor, torch.Tensor, float], torch.Tensor]
+
+
+@dataclass(frozen=True)
+class MiniMaxH3SequenceParallel(SequenceParallel):
+    async_exchange: Callable[[torch.Tensor, bool], Callable[[], torch.Tensor]] | None = None
 
 
 @dataclass(frozen=True)
@@ -44,7 +58,15 @@ class PackedLayout:
     video_indices: torch.Tensor
     audio_indices: torch.Tensor
     text_indices: torch.Tensor
-    timestep_indices: tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+    timestep_indices: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None
+    num_condition_video_rows: int = 0
+    num_condition_audio_rows: int = 0
+
+    @property
+    def video_start(self) -> int:
+        # Generated video occupies the final contiguous segment of the packed sequence.
+        target_video_rows = self.video_indices.numel() - self.num_condition_video_rows
+        return self.tags.numel() - target_video_rows
 
 
 @dataclass(frozen=True)
@@ -55,6 +77,175 @@ class PackedConditioning:
     local_start: int
     local_rows: int
     padded_rows: int
+
+
+@dataclass(frozen=True)
+class ReferenceBlock:
+    kind: str
+    latent_frames: int = 0
+    latent_height: int = 0
+    latent_width: int = 0
+    audio_latents: int = 0
+
+
+def video_rope_time_positions(num_frames: int, origin: float, geometry: "_VideoGeometry") -> tuple[torch.Tensor, float]:
+    positions = []
+    position = origin
+    # Keep the reference span independent of origin rounding.
+    duration = 0.0
+    for frame in range(num_frames):
+        positions.append(position)
+        span = 1 if frame % geometry.latents_per_clip == 0 else geometry.temporal_ratio
+        increment = _ROPE_FRAME_SCALE * span
+        position += increment
+        duration += increment
+    return torch.tensor(positions, dtype=torch.float64), duration
+
+
+def fill_audio_rope_positions(
+    positions: torch.Tensor,
+    num_latents: int,
+    origin: float,
+    width_grid: torch.Tensor,
+) -> None:
+    positions[:, 0] = (origin + torch.arange(num_latents, dtype=torch.float64)).repeat(AUDIO_CHANNELS)
+    positions[:, 2] = torch.stack((width_grid[0], width_grid[-1])).repeat_interleave(num_latents)
+
+
+def build_reference_step_layouts(
+    layout: PackedLayout,
+    video_times: torch.Tensor,
+    step_layouts: tuple[tuple[torch.Tensor, int], ...],
+    min_video_timestep: float,
+) -> tuple[tuple[torch.Tensor, torch.Tensor], ...]:
+    if layout.timestep_indices is not None:
+        return tuple((times, layout.timestep_indices[mode]) for times, mode in step_layouts)
+
+    # Reference conditioning uses the video time for generated rows and fixed
+    # rules for reference rows. Only these three values can affect the layout.
+    video_times = video_times.to(device="cpu", dtype=torch.float32)
+    reference_video = video_times.clamp_min(min_video_timestep) if layout.num_condition_video_rows else video_times
+    reference_audio = torch.ones_like(video_times) if layout.num_condition_audio_rows else video_times
+    row_kinds = torch.zeros_like(layout.tags)
+    row_kinds[layout.video_indices[: layout.num_condition_video_rows]] = 1
+    row_kinds[layout.audio_indices[: layout.num_condition_audio_rows]] = 2
+    step_timesteps = [
+        torch.unique(values, sorted=True, return_inverse=True)
+        for values in torch.stack((video_times, reference_video, reference_audio), dim=1)
+    ]
+    packed_times = torch.cat([times for times, _ in step_timesteps]).to(layout.tags.device)
+    times_on_device = packed_times.split([times.numel() for times, _ in step_timesteps])
+    indices_by_mode: dict[tuple[int, ...], torch.Tensor] = {}
+    result = []
+    for times, (_, indices) in zip(times_on_device, step_timesteps, strict=True):
+        mode = tuple(indices.tolist())
+        if mode not in indices_by_mode:
+            indices_by_mode[mode] = row_kinds.new_tensor(mode)[row_kinds]
+        result.append((times, indices_by_mode[mode]))
+    return tuple(result)
+
+
+def build_reference_layout(
+    prompt_tags: Sequence[int],
+    references: Sequence[ReferenceBlock],
+    geometry: "_VideoGeometry",
+    audio_latents: int,
+    device: torch.device,
+    *,
+    spatial_grid: Callable[[int, int, float, int], torch.Tensor],
+) -> PackedLayout:
+    def frame_grid(height: int, width: int) -> tuple[torch.Tensor, torch.Tensor]:
+        area_root = sqrt(height * width)
+        height_grid = spatial_grid(height, geometry.patch_height, area_root, geometry.spatial_ratio)
+        width_grid = spatial_grid(width, geometry.patch_width, area_root, geometry.spatial_ratio)
+        return torch.cartesian_prod(height_grid, width_grid), width_grid
+
+    text_rows = len(prompt_tags)
+    target_frame_rows = (geometry.latent_height // geometry.patch_height) * (
+        geometry.latent_width // geometry.patch_width
+    )
+    target_audio_rows = AUDIO_CHANNELS * audio_latents
+    reference_video_rows = sum(
+        block.latent_frames
+        * (block.latent_height // geometry.patch_height)
+        * (block.latent_width // geometry.patch_width)
+        for block in references
+        if block.kind != "audio"
+    )
+    reference_audio_rows = sum(AUDIO_CHANNELS * block.audio_latents for block in references)
+    sequence_length = text_rows + reference_video_rows + reference_audio_rows + target_audio_rows
+    sequence_length += geometry.latent_frames * target_frame_rows
+
+    positions = torch.zeros((sequence_length, 3), dtype=torch.float64)
+    positions[:text_rows, 0] = torch.arange(text_rows, dtype=torch.float64)
+    target_grid, target_width_grid = frame_grid(geometry.latent_height, geometry.latent_width)
+    video_blocks = []
+    audio_blocks = []
+    cursor = text_rows
+    rotary_time = float(text_rows)
+    for block in references:
+        if block.kind == "image":
+            frame_rows = (block.latent_height // geometry.patch_height) * (block.latent_width // geometry.patch_width)
+            rows = block.latent_frames * frame_rows
+            video_blocks.append(torch.arange(cursor, cursor + rows, dtype=torch.long))
+            block_grid, _ = frame_grid(block.latent_height, block.latent_width)
+            time, _ = video_rope_time_positions(block.latent_frames, rotary_time, geometry)
+            positions[cursor : cursor + rows, 0] = time.repeat_interleave(frame_rows)
+            positions[cursor : cursor + rows, 1:] = block_grid.repeat(block.latent_frames, 1)
+            cursor += rows
+            rotary_time += 1.0
+        elif block.kind == "audio":
+            rows = AUDIO_CHANNELS * block.audio_latents
+            audio_blocks.append(torch.arange(cursor, cursor + rows, dtype=torch.long))
+            fill_audio_rope_positions(
+                positions[cursor : cursor + rows], block.audio_latents, rotary_time, target_width_grid
+            )
+            cursor += rows
+            rotary_time += block.audio_latents
+        else:
+            frame_rows = (block.latent_height // geometry.patch_height) * (block.latent_width // geometry.patch_width)
+            block_audio_rows = AUDIO_CHANNELS * block.audio_latents
+            video_rows = block.latent_frames * frame_rows
+            if block_audio_rows:
+                audio_blocks.append(torch.arange(cursor, cursor + block_audio_rows, dtype=torch.long))
+            video_blocks.append(
+                torch.arange(cursor + block_audio_rows, cursor + block_audio_rows + video_rows, dtype=torch.long)
+            )
+            block_grid, width_grid = frame_grid(block.latent_height, block.latent_width)
+            video_start = cursor + block_audio_rows
+            fill_audio_rope_positions(positions[cursor:video_start], block.audio_latents, rotary_time, width_grid)
+            time, duration = video_rope_time_positions(block.latent_frames, rotary_time, geometry)
+            positions[video_start : video_start + video_rows, 0] = time.repeat_interleave(frame_rows)
+            positions[video_start : video_start + video_rows, 1:] = block_grid.repeat(block.latent_frames, 1)
+            cursor += block_audio_rows + video_rows
+            rotary_time += max(float(block.audio_latents), duration)
+
+    audio_start = cursor
+    video_start = audio_start + target_audio_rows
+    fill_audio_rope_positions(positions[audio_start:video_start], audio_latents, rotary_time, target_width_grid)
+    target_time, _ = video_rope_time_positions(geometry.latent_frames, rotary_time, geometry)
+    positions[video_start:, 0] = target_time.repeat_interleave(target_frame_rows)
+    positions[video_start:, 1:] = target_grid.repeat(geometry.latent_frames, 1)
+    video_blocks.append(torch.arange(video_start, sequence_length, dtype=torch.long))
+    audio_blocks.append(torch.arange(audio_start, video_start, dtype=torch.long))
+    text_indices = torch.arange(text_rows, dtype=torch.long)
+    video_indices = torch.cat(video_blocks)
+    audio_indices = torch.cat(audio_blocks)
+
+    tags = torch.empty(sequence_length, dtype=torch.long)
+    tags[text_indices] = torch.as_tensor(prompt_tags, dtype=torch.long)
+    tags[audio_indices] = 2
+    tags[video_indices] = 0
+    return PackedLayout(
+        positions=positions.to(device=device, dtype=torch.float32),
+        tags=tags.to(device),
+        video_indices=video_indices.to(device),
+        audio_indices=audio_indices.to(device),
+        text_indices=text_indices.to(device),
+        timestep_indices=None,
+        num_condition_video_rows=reference_video_rows,
+        num_condition_audio_rows=reference_audio_rows,
+    )
 
 
 def _apply_rotary(states: torch.Tensor, rotary: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
@@ -78,6 +269,8 @@ def _dense_attention(
     sp: SequenceParallel | None = None,
     live_rows: int | None = None,
     laser: _LaserAttention | None = None,
+    *,
+    rainfusion: "MinimaxH3RainfusionRequest | None" = None,
 ) -> torch.Tensor:
     query = attn.norm_q(attn.to_q(states).unflatten(-1, (-1, attn.head_dim)))
     key = attn.norm_k(attn.to_k(states).unflatten(-1, (-1, attn.head_dim)))
@@ -85,14 +278,35 @@ def _dense_attention(
     if rotary is not None:
         query = _apply_rotary(query, rotary)
         key = _apply_rotary(key, rotary)
+    local_heads = query.size(2)
+    head_padding = 0
     if sp is not None:
-        query = sp.exchange(query, True)
-        key = sp.exchange(key, True)
-        value = sp.exchange(value, True)
+        padded_heads = local_heads + (-local_heads) % sp.size
+        head_padding = padded_heads - local_heads
+        if head_padding:
+            pad = (0, 0, 0, head_padding)
+            query = F.pad(query, pad)
+            key = F.pad(key, pad)
+            value = F.pad(value, pad)
+        async_exchange = sp.async_exchange if isinstance(sp, MiniMaxH3SequenceParallel) else None
+        if async_exchange is not None:
+            query_work = async_exchange(query, True)
+            key_work = async_exchange(key, True)
+            value_work = async_exchange(value, True)
+            query = query_work()
+            key = key_work()
+            value = value_work()
+        else:
+            query = sp.exchange(query, True)
+            key = sp.exchange(key, True)
+            value = sp.exchange(value, True)
     rows, heads, head_dim = query.shape[1:]
     if live_rows is None:
         live_rows = rows
-    if laser is not None and live_rows >= 2048 and head_dim <= 128:
+    if rainfusion is not None:
+        # This branch consumes the same post-Ulysses packed Q/K/V as dense attention.
+        attended = rainfusion.attention(query, key, value, live_rows)
+    elif laser is not None and live_rows >= 2048 and head_dim <= 128:
         # Exclude sequence-parallel padding from the softmax, then restore the
         # full sequence for the reverse all-to-all.
         attended = laser(
@@ -140,8 +354,6 @@ def _dense_attention(
             num_heads=group_heads,
             num_key_value_heads=group_heads,
             scale=head_dim**-0.5,
-            pre_tokens=2147483647,
-            next_tokens=2147483647,
             input_layout="TND",
         )
         if groups > 1:
@@ -149,6 +361,8 @@ def _dense_attention(
         attended = attended.unsqueeze(0)
     if sp is not None:
         attended = sp.exchange(attended, False)
+        if head_padding:
+            attended = attended.narrow(2, 0, local_heads).contiguous()
     return attn.to_out[0](attended.flatten(-2))
 
 
@@ -163,6 +377,8 @@ def _forward_block(
     live_rows: int,
     laser: _LaserAttention | None,
     adaln_params: tuple[torch.Tensor, ...] | None = None,
+    rainfusion: "MinimaxH3RainfusionRequest | None" = None,
+    layer_index: int = 0,
 ) -> torch.Tensor:
     if adaln_params is None:
         adaln_params = block.adaln_proj(temb)
@@ -170,7 +386,9 @@ def _forward_block(
     attn_scale = scale_attn.index_select(0, modulation_indices)
     attn_shift = shift_attn.index_select(0, modulation_indices)
     attn_input = block.norm1(hidden) * (1 + attn_scale) + attn_shift
-    attended = _dense_attention(block.attn, attn_input, rotary, sp, live_rows, laser)
+    if rainfusion is not None and not rainfusion.policy.includes_layer(layer_index):
+        rainfusion = None
+    attended = _dense_attention(block.attn, attn_input, rotary, sp, live_rows, laser, rainfusion=rainfusion)
     hidden = hidden + gate_attn.index_select(0, modulation_indices) * attended
     ff_scale = scale_ff.index_select(0, modulation_indices)
     ff_shift = shift_ff.index_select(0, modulation_indices)
@@ -203,15 +421,24 @@ class MiniMaxH3Denoiser(nn.Module):
         sp: SequenceParallel,
         *,
         laser_attention_enabled: bool = False,
+        rainfusion_enabled: bool = False,
     ) -> None:
         super().__init__()
         self._tp = tp
         self._sp = sp
         self._laser: _LaserAttention | None = None
+        operations = []
         if laser_attention_enabled:
+            operations.append("laser_attention")
+        if rainfusion_enabled:
+            operations.extend(("minimax_h3_rainfusion_selector", "minimax_h3_rainfusion_attention"))
+        if operations:
             _load_kernel_package().initialize(
-                device=device.type, execution_mode="eager", operations=("laser_attention",)
+                device="npu" if device.type == "privateuseone" else device.type,
+                execution_mode="eager",
+                operations=tuple(operations),
             )
+        if laser_attention_enabled:
             from xllm_kernel.ops.attention.laser import laser_attention
 
             self._laser = laser_attention
@@ -219,8 +446,12 @@ class MiniMaxH3Denoiser(nn.Module):
         with torch.device("meta"):
             model = MiniMaxH3Transformer3DModel.from_config(config)
         cfg = model.config
+        head_parallel_size = tp.size * sp.size
+        padded_split_heads = (
+            cfg.num_attention_heads == 56 and cfg.attention_head_dim == 128 and tp.size == 2 and sp.size == 8
+        )
         if (
-            cfg.num_attention_heads % (tp.size * sp.size)
+            (cfg.num_attention_heads % head_parallel_size and not padded_split_heads)
             or cfg.in_channels * cfg.patch_size[1] * cfg.patch_size[2] % tp.size
             or cfg.audio_in_channels % tp.size
             or tuple(cfg.patch_size[:1]) != (1,)
@@ -256,6 +487,10 @@ class MiniMaxH3Denoiser(nn.Module):
         model.rope = MiniMaxH3RotaryPosEmbed(cfg.rope_freq_dim, cfg.rope_theta).to(device)
         self.model = model
         self.cache_stack: nn.Module | None = None
+        if rainfusion_enabled:
+            from xllm_kernel.ops.attention.rainfusion.backend import MinimaxH3RainfusionBackend
+
+            MinimaxH3RainfusionBackend().prepare_specialization(device)
 
     def _batch_block_adaln(self, temb: torch.Tensor) -> tuple[tuple[torch.Tensor, ...], ...]:
         # Activate in the timestep embedding's FP32 precision before casting to
@@ -290,6 +525,35 @@ class MiniMaxH3Denoiser(nn.Module):
             padded_rows,
         )
 
+    def prepare_rainfusion(
+        self,
+        layout: PackedLayout,
+        grid_t: int,
+        grid_h: int,
+        grid_w: int,
+        steps: int,
+    ) -> tuple["MinimaxH3RainfusionRequest | None", str]:
+        from xllm_kernel.ops.attention.rainfusion.backend import (
+            SPARSE_MIDDLE_STEPS,
+            MinimaxH3RainfusionBackend,
+        )
+
+        valid_rows = int(layout.tags.numel())
+        video_start = int(layout.video_start)
+        if steps != 50:
+            return None, "unsupported_native_step_count"
+        if video_start + grid_t * grid_h * grid_w != valid_rows:
+            return None, "unsupported_native_geometry"
+        return MinimaxH3RainfusionBackend().prepare(
+            valid_rows,
+            video_start,
+            grid_t,
+            grid_h,
+            grid_w,
+            SPARSE_MIDDLE_STEPS,
+            self.model.proj_in.weight.device,
+        )
+
     def forward(
         self,
         video: torch.Tensor,
@@ -297,6 +561,8 @@ class MiniMaxH3Denoiser(nn.Module):
         timestep: torch.Tensor,
         timestep_indices: torch.Tensor,
         conditioning: PackedConditioning,
+        *,
+        rainfusion: "MinimaxH3RainfusionRequest | None" = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         model = self.model
         layout = conditioning.layout
@@ -317,20 +583,22 @@ class MiniMaxH3Denoiser(nn.Module):
             live_rows=layout.tags.numel(),
         )
         if self.cache_stack is not None:
-            hidden = self.cache_stack(hidden, **block_kwargs)
+            hidden = self.cache_stack(hidden, rainfusion=rainfusion, **block_kwargs)
         else:
             # The pipeline requires resident eager weights. Keep precomputation
             # outside the cache path so skipped blocks do no extra projection.
             adaln_params = (
                 self._batch_block_adaln(temb) if self._tp.size > 1 and not torch.compiler.is_compiling() else None
             )
-            for index, block in enumerate(model.transformer_blocks):
+            for layer_index, block in enumerate(model.transformer_blocks):
                 hidden = _forward_block(
                     block,
                     hidden,
                     sp=self._sp,
                     laser=self._laser,
-                    adaln_params=adaln_params[index] if adaln_params is not None else None,
+                    adaln_params=adaln_params[layer_index] if adaln_params is not None else None,
+                    rainfusion=rainfusion,
+                    layer_index=layer_index,
                     **block_kwargs,
                 )
 

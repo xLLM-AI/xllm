@@ -59,13 +59,6 @@ class SpeculativeConfig final {
     return boost::iequals(algorithm, "Suffix");
   }
 
-  static bool uses_ssm_engine(std::string_view draft_model_path,
-                              std::string_view algorithm,
-                              int32_t num_speculative_tokens) {
-    return !draft_model_path.empty() ||
-           (is_suffix_algorithm(algorithm) && num_speculative_tokens > 0);
-  }
-
   static bool is_mtp_algorithm(std::string_view algorithm) {
     return boost::iequals(algorithm, "MTP");
   }
@@ -89,10 +82,6 @@ class SpeculativeConfig final {
   static std::size_t num_lookahead_tokens(int32_t num_speculative_tokens,
                                           std::string_view algorithm,
                                           bool is_draft_engine);
-
-  static std::optional<bool> chunked_block_diffusion(
-      std::string_view algorithm,
-      std::string_view model_type);
 
   static bool requires_aux_hidden_capture(std::string_view algorithm) {
     return is_eagle3_algorithm(algorithm) ||

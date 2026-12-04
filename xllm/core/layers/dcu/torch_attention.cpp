@@ -75,7 +75,7 @@ torch::Tensor TorchAttentionImpl::compute_attention(
   torch::Tensor value_4d = value.unsqueeze(0).permute({0, 2, 1, 3});
 
   std::optional<torch::Tensor> sdpa_mask = std::nullopt;
-  bool sdpa_is_causal = is_causal;
+  bool sdpa_is_causal = is_causal && query.size(/*dim=*/0) > 1;
   if (attn_mask.has_value() && attn_mask.value().defined()) {
     torch::Tensor key_mask = attn_mask.value()
                                  .to(query.device())
@@ -83,7 +83,7 @@ torch::Tensor TorchAttentionImpl::compute_attention(
                                  .view({1, 1, 1, key.size(0)});
     torch::Tensor combined_mask =
         key_mask.expand({1, 1, query.size(0), key.size(0)});
-    if (is_causal) {
+    if (sdpa_is_causal) {
       CHECK_LE(query.size(0), key.size(0))
           << "masked causal torch attention expects q_len <= kv_len";
       auto causal_mask =

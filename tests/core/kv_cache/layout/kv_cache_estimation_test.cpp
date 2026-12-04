@@ -27,6 +27,7 @@ limitations under the License.
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/scheduler_config.h"
+#include "core/framework/config/service_config.h"
 #include "core/kv_cache/layout/deepseek_v4_cache_policy.h"
 #include "core/kv_cache/layout/kv_cache_shape.h"
 #include "core/kv_cache/layout/static_kv_layout.h"
@@ -1406,6 +1407,30 @@ TEST(KVCacheEstimationTest, LinearStateCapacityVariants) {
   }
 }
 
+TEST(KVCacheEstimationTest, InstanceConcurrencyLimitBoundsLinearStateCapacity) {
+  ModelArgs model_args = make_linear_attention_args();
+  Options options;
+  options.block_size(16).max_seqs_per_batch(8).enable_prefix_cache(false);
+  KVCacheEstimateContext context;
+  context.dtype = torch::kFloat16;
+  context.virtual_memory_cache_size = 1024 * 1024;
+
+  auto& config = ServiceConfig::get_instance();
+  const int32_t previous_limit = config.max_concurrent_requests();
+  ScopeGuard restore([&] { config.max_concurrent_requests(previous_limit); });
+  config.max_concurrent_requests(1);
+  for (const int32_t limit : {0, 4, 16}) {
+    SCOPED_TRACE(limit);
+    options.max_concurrent_requests(limit);
+    const KVCacheCapacity capacity =
+        KVCacheEstimator(model_args)
+            .estimate(create_runtime_options(options, {}), context);
+
+    EXPECT_EQ(capacity.num_linear_state_blocks(), limit == 4 ? 6 : 10);
+    EXPECT_GT(capacity.n_blocks(), 0);
+  }
+}
+
 TEST(KVCacheEstimationTest, CapsPhysicalLinearStateSlotsForSelectedBackend) {
   ModelArgs model_args = make_linear_attention_args(/*head_dim=*/1);
   model_args.model_type("qwen3_5");
@@ -1596,7 +1621,7 @@ TEST(KVCacheEstimationTest, EstimatesDeepSeekV4Pools) {
       .n_layers(3)
       .head_dim(16)
       .index_head_dim(8)
-      .window_size(257)
+      .sliding_window(/*value=*/257)
       .compress_ratios({1, 4, 128});
 
   KVCacheEstimateOptions options;
@@ -1628,7 +1653,7 @@ TEST(KVCacheEstimationTest, DeepSeekV4RejectsBudgetWithoutCompressedCacheUnit) {
       .n_layers(3)
       .head_dim(16)
       .index_head_dim(8)
-      .window_size(128)
+      .sliding_window(/*value=*/128)
       .compress_ratios({1, 4, 128});
 
   constexpr int64_t kSwaCount = 7;
@@ -1658,7 +1683,7 @@ TEST(KVCacheEstimationTest, DeepSeekV4PdPrefillUsesBatchTokenCapacity) {
       .n_layers(3)
       .head_dim(16)
       .index_head_dim(8)
-      .window_size(257)
+      .sliding_window(/*value=*/257)
       .compress_ratios({1, 4, 128});
 
   KVCacheEstimateOptions options;
@@ -1686,7 +1711,7 @@ TEST(KVCacheEstimationTest, DeepSeekV4MixUsesBatchTokenCapacity) {
       .n_layers(3)
       .head_dim(16)
       .index_head_dim(8)
-      .window_size(257)
+      .sliding_window(/*value=*/257)
       .compress_ratios({1, 4, 128});
 
   KVCacheEstimateOptions options;
@@ -1712,7 +1737,7 @@ TEST(KVCacheEstimationTest,
       .n_layers(3)
       .head_dim(16)
       .index_head_dim(8)
-      .window_size(257)
+      .sliding_window(/*value=*/257)
       .compress_ratios({1, 4, 128});
 
   KVCacheEstimateOptions options;
@@ -1740,7 +1765,7 @@ TEST(KVCacheEstimationTest, DeepSeekV4PdDecodeUsesBatchTokenCapacity) {
       .n_layers(3)
       .head_dim(16)
       .index_head_dim(8)
-      .window_size(257)
+      .sliding_window(/*value=*/257)
       .compress_ratios({1, 4, 128});
 
   KVCacheEstimateOptions options;
@@ -1765,7 +1790,7 @@ TEST(KVCacheEstimationTest,
       .n_layers(3)
       .head_dim(16)
       .index_head_dim(8)
-      .window_size(128)
+      .sliding_window(/*value=*/128)
       .compress_ratios({1, 4, 128});
 
   KVCacheEstimateOptions options;
@@ -1796,7 +1821,7 @@ TEST(KVCacheEstimationTest, DeepSeekV4PrefixCacheKeepsOperationalSwaPool) {
       .n_layers(3)
       .head_dim(16)
       .index_head_dim(8)
-      .window_size(257)
+      .sliding_window(/*value=*/257)
       .compress_ratios({1, 4, 128});
 
   KVCacheEstimateOptions options;
@@ -1832,7 +1857,7 @@ TEST(KVCacheEstimationTest,
       .n_layers(43)
       .head_dim(512)
       .index_head_dim(128)
-      .window_size(128)
+      .sliding_window(/*value=*/128)
       .max_seq_len(1048576)
       .compress_ratios(std::move(compress_ratios));
 
@@ -1863,7 +1888,7 @@ TEST(KVCacheEstimationTest,
       .n_layers(3)
       .head_dim(16)
       .index_head_dim(8)
-      .window_size(257)
+      .sliding_window(/*value=*/257)
       .compress_ratios({1, 4, 128});
 
   KVCacheEstimateOptions options;
@@ -1899,7 +1924,7 @@ TEST(KVCacheEstimationTest, InstancePrefillSettingsControlSwaBurstReservation) {
       .n_layers(3)
       .head_dim(16)
       .index_head_dim(8)
-      .window_size(257)
+      .sliding_window(/*value=*/257)
       .compress_ratios({1, 4, 128});
   Options options;
   options.block_size(128)
@@ -1950,7 +1975,7 @@ TEST(KVCacheEstimationTest, DeepSeekV4DecodeKeepsOperationalSwaPool) {
       .n_layers(3)
       .head_dim(16)
       .index_head_dim(8)
-      .window_size(257)
+      .sliding_window(/*value=*/257)
       .compress_ratios({1, 4, 128});
 
   KVCacheEstimateOptions options;
@@ -1977,7 +2002,7 @@ TEST(KVCacheEstimationTest, DeepSeekV4SwaOnlyPrefixKeepsOperationalSwaPool) {
       .n_layers(3)
       .head_dim(16)
       .index_head_dim(8)
-      .window_size(257)
+      .sliding_window(/*value=*/257)
       .compress_ratios({1, 1, 1});
 
   constexpr int64_t kSwaBytesPerBlock = 3 * 128 * 16 * 4;
@@ -2007,7 +2032,7 @@ TEST(KVCacheEstimationTest, EstimatesDeepSeekV4DSparkSwaPool) {
       .n_layers(3)
       .head_dim(16)
       .index_head_dim(8)
-      .window_size(257)
+      .sliding_window(/*value=*/257)
       .compress_ratios({1, 1, 1});
 
   KVCacheEstimateOptions options;
@@ -2034,14 +2059,14 @@ TEST(KVCacheEstimationTest,
       .n_layers(3)
       .head_dim(16)
       .index_head_dim(8)
-      .window_size(257)
+      .sliding_window(/*value=*/257)
       .compress_ratios({1, 4, 128});
   ModelArgs draft_args;
   draft_args.model_type("deepseek_v4_dspark")
       .n_layers(3)
       .head_dim(16)
       .index_head_dim(8)
-      .window_size(257)
+      .sliding_window(/*value=*/257)
       .compress_ratios({1, 1, 1});
 
   KVCacheEstimateOptions target_options;
@@ -2181,7 +2206,7 @@ TEST(KVCacheEstimationTest, EstimatesDeepSeekV41Pools) {
       .n_layers(6)
       .head_dim(16)
       .index_head_dim(8)
-      .window_size(128)
+      .sliding_window(/*value=*/128)
       .compress_ratios({0, 0, 2, 2, 1, 1})
       .kv_source_layer_ids({2, 4});
 
@@ -2210,7 +2235,7 @@ TEST(KVCacheEstimationTest, DeepSeekV41CountsOnlyKvSourceLayersForTokenGroups) {
       .n_layers(6)
       .head_dim(16)
       .index_head_dim(8)
-      .window_size(128)
+      .sliding_window(/*value=*/128)
       .compress_ratios({0, 0, 2, 2, 1, 1})
       .kv_source_layer_ids({2});
 

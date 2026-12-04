@@ -93,11 +93,6 @@ class LayerCache:
     shared_ssm_scratch_row: int | None = None
     shared_full_read_padding_page: int | None = None
 
-    @property
-    def index_scale(self) -> torch.Tensor | None:
-        """Legacy MLA alias for the shared indexer scale cache."""
-        return self.indexer_scale
-
 
 class CacheRowTable:
     """Batch stable per-layer cache row maps without copying native tables."""
@@ -757,19 +752,9 @@ class ExecutionMetadataSource(Protocol):
     @property
     def is_target_verify(self) -> bool: ...
 
-    @property
-    def decode_kv_per_request(self) -> bool: ...
-
-    @property
-    def decode_query_width(self) -> int | None:
-        """Positive uniform query width, or None when no uniform layout exists."""
-        ...
-
-    @property
-    def num_speculative_tokens(self) -> int: ...
-
 
 class AttentionMetadata(ExecutionMetadataSource, Protocol):
+    is_causal: bool
     prepared_attention_state: object | None
     # Shared Full addresses are relative to the bound mirrored-bank K/V views.
     # Draft executors continue to consume the logical table and token slots.
@@ -923,10 +908,6 @@ class AttentionBackend(ABC):
     def prepare_graph_replay(self, metadata: AttentionMetadata) -> None:
         """Install live metadata for an already captured graph entry."""
         self.prepare(metadata, graph_mode=True)
-
-    def reset_forward(self, metadata: AttentionMetadata | None = None) -> None:
-        """Reset request-owned state before a model attaches current inputs."""
-        del metadata
 
     @property
     def is_mla(self) -> bool:

@@ -44,6 +44,7 @@ PYBIND11_MODULE(xllm_export, m) {
   py::class_<Options>(m, "Options")
       .def(py::init())
       .def_readwrite("model_path", &Options::model_path_)
+      .def_readwrite("random_seed", &Options::random_seed_)
       .def_readwrite("model_impl", &Options::model_impl_)
       .def_readwrite("extension_impl", &Options::extension_impl_)
       .def_readwrite("draft_model_path", &Options::draft_model_path_)
@@ -74,6 +75,8 @@ PYBIND11_MODULE(xllm_export, m) {
       .def_readwrite("speculative_algorithm", &Options::speculative_algorithm_)
       .def_readwrite("num_request_handling_threads",
                      &Options::num_request_handling_threads_)
+      .def_readwrite("max_concurrent_requests",
+                     &Options::max_concurrent_requests_)
       .def_readwrite("enable_json_object_output",
                      &Options::enable_json_object_output_)
       .def_readwrite("communication_backend", &Options::communication_backend_)
@@ -81,6 +84,10 @@ PYBIND11_MODULE(xllm_export, m) {
       .def_readwrite("expert_parallel_degree",
                      &Options::expert_parallel_degree_)
       .def_readwrite("task_type", &Options::task_type_)
+      .def_readwrite("audio_max_upload_file_mb",
+                     &Options::audio_max_upload_file_mb_)
+      .def_readwrite("audio_max_decode_duration_s",
+                     &Options::audio_max_decode_duration_s_)
       .def_readwrite("enable_chunked_prefill",
                      &Options::enable_chunked_prefill_)
       .def_readwrite("enable_dp_fair_token_budget",
@@ -100,6 +107,7 @@ PYBIND11_MODULE(xllm_export, m) {
       .def_readwrite("enable_disagg_pd", &Options::enable_disagg_pd_)
       .def_readwrite("enable_schedule_overlap",
                      &Options::enable_schedule_overlap_)
+      .def_readwrite("reasoning_parser", &Options::reasoning_parser_)
       .def_readwrite("instance_role", &Options::instance_role_)
       .def_readwrite("kv_cache_transfer_mode",
                      &Options::kv_cache_transfer_mode_)

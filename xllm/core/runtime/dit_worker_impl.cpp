@@ -27,14 +27,10 @@ limitations under the License.
 
 #include "common/metrics.h"
 #include "common/types.h"
-#include "core/common/global_flags.h"
 #include "core/common/types.h"
-#include "core/framework/config/config_utils.h"
-#include "core/framework/config/dit_config.h"
 #include "core/framework/model_loader/dit_model_loader.h"
 #include "core/platform/device.h"
 #include "core/util/tensor_options.h"
-#include "framework/dit_cache/dit_cache.h"
 #include "framework/state_dict/state_dict.h"
 #include "models/dit/dit_model_policy.h"
 #include "models/model_registry.h"
@@ -43,53 +39,6 @@ limitations under the License.
 #include "util/utils.h"
 
 namespace xllm {
-
-namespace {
-DiTCacheConfig parse_dit_cache_from_flags() {
-  DiTCacheConfig cache_config;
-  if (::xllm::DiTConfig::get_instance().dit_cache_policy() == "FBCache") {
-    cache_config.selected_policy = PolicyType::FBCache;
-    cache_config.fbcache.warmup_steps =
-        ::xllm::DiTConfig::get_instance().dit_cache_warmup_steps();
-    cache_config.fbcache.residual_diff_threshold =
-        ::xllm::DiTConfig::get_instance().dit_cache_residual_diff_threshold();
-  } else if (::xllm::DiTConfig::get_instance().dit_cache_policy() ==
-             "TaylorSeer") {
-    cache_config.selected_policy = PolicyType::TaylorSeer;
-    cache_config.taylorseer.n_derivatives =
-        ::xllm::DiTConfig::get_instance().dit_cache_n_derivatives();
-    cache_config.taylorseer.skip_interval_steps =
-        ::xllm::DiTConfig::get_instance().dit_cache_skip_interval_steps();
-    cache_config.taylorseer.warmup_steps =
-        ::xllm::DiTConfig::get_instance().dit_cache_warmup_steps();
-  } else if (::xllm::DiTConfig::get_instance().dit_cache_policy() ==
-             "FBCacheTaylorSeer") {
-    cache_config.selected_policy = PolicyType::FBCacheTaylorSeer;
-    cache_config.fbcachetaylorseer.n_derivatives =
-        ::xllm::DiTConfig::get_instance().dit_cache_n_derivatives();
-    cache_config.fbcachetaylorseer.warmup_steps =
-        ::xllm::DiTConfig::get_instance().dit_cache_warmup_steps();
-    cache_config.fbcachetaylorseer.residual_diff_threshold =
-        ::xllm::DiTConfig::get_instance().dit_cache_residual_diff_threshold();
-  } else if (::xllm::DiTConfig::get_instance().dit_cache_policy() ==
-             "ResidualCache") {
-    cache_config.selected_policy = PolicyType::ResidualCache;
-    cache_config.residual_cache.dit_cache_start_steps =
-        ::xllm::DiTConfig::get_instance().dit_cache_start_steps();
-    cache_config.residual_cache.dit_cache_end_steps =
-        ::xllm::DiTConfig::get_instance().dit_cache_end_steps();
-    cache_config.residual_cache.dit_cache_start_blocks =
-        ::xllm::DiTConfig::get_instance().dit_cache_start_blocks();
-    cache_config.residual_cache.dit_cache_end_blocks =
-        ::xllm::DiTConfig::get_instance().dit_cache_end_blocks();
-    cache_config.residual_cache.skip_interval_steps =
-        ::xllm::DiTConfig::get_instance().dit_cache_skip_interval_steps();
-  } else if (::xllm::DiTConfig::get_instance().dit_cache_policy() == "None") {
-    cache_config.selected_policy = PolicyType::None;
-  }
-  return cache_config;
-}
-}  // namespace
 
 DiTWorkerImpl::DiTWorkerImpl(const ParallelArgs& parallel_args,
                              const torch::Device& device,
@@ -116,7 +65,6 @@ bool DiTWorkerImpl::init_model(const std::string& model_weights_path,
   dtype_ = util::parse_dtype(loader->get_torch_dtype(), device_);
 
   auto tensor_options = torch::dtype(dtype_).device(device_);
-  DiTCacheConfig cache_config = parse_dit_cache_from_flags();
 
   const std::string checkpoint_model_type = loader->get_model_type();
   const std::string model_type =
@@ -126,21 +74,10 @@ bool DiTWorkerImpl::init_model(const std::string& model_weights_path,
                  << ", using model_id: " << model_type << " instead.";
   }
 
-  // H3 was dense before cache integration. Preserve that default while
-  // respecting explicit CLI and JSON policy choices, including TaylorSeer.
-  const auto& json_config = config::get_parsed_json_config();
-  if (model_type == "MiniMaxH3ModularPipeline" &&
-      !config::is_flag_specified("dit_cache_policy") &&
-      !(json_config &&
-        json_config->value<std::string>("dit_cache_policy").has_value())) {
-    cache_config.selected_policy = PolicyType::None;
-  }
-
   dit_context_ = DiTModelContext(parallel_args_,
                                  loader->get_model_args(),
                                  loader->get_quant_args(),
                                  tensor_options,
-                                 cache_config,
                                  model_type);
   dit_context_.set_model_impl(options_.model_impl());
 
@@ -149,8 +86,6 @@ bool DiTWorkerImpl::init_model(const std::string& model_weights_path,
   dit_model_->load_model(std::move(loader));
 
   dit_model_executor_ = std::make_unique<DiTExecutor>(dit_model_.get());
-
-  DiTCache::get_instance().init(cache_config, parallel_args_);
 
   return true;
 }
@@ -184,10 +119,8 @@ std::optional<ForwardOutput> DiTWorkerImpl::step(
   torch::DeviceGuard device_guard(device_);
   Timer timer;
   DiTForwardInput input_on_device = inputs.to(device_);
-  DiTCache::get_instance().set_context({});
   DiTForwardOutput output =
       dit_model_executor_->forward(input_on_device.model_params);
-  DiTCache::get_instance().set_context({});
 
   const int32_t ret = device_.synchronize_default_stream();
   CHECK_EQ(ret, 0) << "synchronize_default_stream failed";

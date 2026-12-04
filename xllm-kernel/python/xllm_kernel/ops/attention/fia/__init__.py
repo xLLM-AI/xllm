@@ -14,6 +14,8 @@ from xllm_kernel.registry import OpContract
 if TYPE_CHECKING:
     import torch
 
+_INT32_MAX = 2_147_483_647
+
 FUSED_ATTENTION_CONTRACT = OpContract("fused_attention", 1, ("workspace", "out"), True, "fused_infer_attention")
 FUSED_ATTENTION_OPERATION = Operation(
     FUSED_ATTENTION_CONTRACT,
@@ -50,8 +52,20 @@ class FusedAttention:
     with_separate_rope: FusedAttention | None = None
 
     def __call__(
-        self, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, **options: object
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        causal: bool = False,
+        sliding_window: int = 0,
+        **options: object,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if sliding_window > 0:
+            options["sparse_mode"] = 4
+            options["pre_tokens"] = sliding_window - 1
+            options["next_tokens"] = 0 if causal else _INT32_MAX
+        elif causal:
+            options["sparse_mode"] = 3
         return self.run(query, key, value, **options)
 
 

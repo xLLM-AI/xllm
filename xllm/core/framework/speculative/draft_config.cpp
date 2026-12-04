@@ -129,9 +129,7 @@ void adapt_mtp_args(ModelArgs& args, [[maybe_unused]] bool is_python_model) {
       std::min(args.first_k_dense_replace(), num_draft_layers));
 }
 
-void adapt_dspark_args(ModelArgs& args,
-                       [[maybe_unused]] const JsonReader& config) {
-  args.layers_to_capture({});
+void adapt_dspark_args(ModelArgs& args, const JsonReader& config) {
   if (is_deepseek_v4_family(args.model_type())) {
     args.model_type(/*value=*/"deepseek_v4_dspark");
 #if defined(USE_NPU)
@@ -148,54 +146,7 @@ void adapt_dspark_args(ModelArgs& args,
   }
 }
 
-}  // namespace
-
-ModelArgsAdapter build_draft_model_args_adapter(std::string_view algorithm,
-                                                std::string_view model_impl) {
-  if (algorithm.empty()) {
-    return {};
-  }
-
-  const char* dflash_model_type = nullptr;
-  if (SpeculativeConfig::is_dflash2_algorithm(algorithm)) {
-    dflash_model_type = "DFlash2DraftModel";
-  } else if (SpeculativeConfig::is_dflash_algorithm(algorithm)) {
-    dflash_model_type = "DFlashDraftModel";
-  }
-
-  return [is_mtp = SpeculativeConfig::is_mtp_algorithm(algorithm),
-          is_dspark = SpeculativeConfig::is_dspark_algorithm(algorithm),
-          is_python_model = ModelConfig::is_python_model_impl(model_impl),
-          dflash_model_type](ModelArgs& args, const JsonReader& config) {
-    const auto* draft_vocab = config.resolve(/*key=*/"draft_vocab_size");
-    args.draft_vocab_size(draft_vocab ? draft_vocab->get<int64_t>()
-                                      : args.vocab_size());
-#if defined(USE_CUDA)
-    if (is_python_model) {
-      configure_flashinfer_kv_cache_layout(args);
-    }
-#endif
-    if (is_mtp) {
-      adapt_mtp_args(args, is_python_model);
-    } else if (is_dspark) {
-      adapt_dspark_args(args, config);
-    } else if (dflash_model_type) {
-      args.layers_to_capture({});
-      args.model_type(dflash_model_type);
-    }
-  };
-}
-
-std::vector<int32_t> read_capture_layer_ids(
-    const std::string& model_weights_path,
-    bool required) {
-  JsonReader reader;
-  const std::string config_path = model_weights_path + "/config.json";
-  if (!reader.parse(config_path)) {
-    CHECK(!required) << "Failed to parse draft config: " << config_path;
-    return {};
-  }
-
+std::vector<int32_t> capture_layers_from_config(const JsonReader& reader) {
   // Legacy xLLM/vLLM draft configs already use 0-based post-layer output
   // indices, which match ModelArgs::layers_to_capture directly.
   std::vector<int32_t> capture_layer_ids =
@@ -221,12 +172,84 @@ std::vector<int32_t> read_capture_layer_ids(
            "in [1, num_layers]";
     --boundary_id;
   }
-  CHECK(!required || !capture_layer_ids.empty())
+  return capture_layer_ids;
+}
+
+}  // namespace
+
+ModelArgsAdapter build_draft_model_args_adapter(std::string_view algorithm,
+                                                std::string_view model_impl) {
+  if (algorithm.empty()) {
+    return {};
+  }
+
+  const char* dflash_model_type = nullptr;
+  if (SpeculativeConfig::is_dflash2_algorithm(algorithm)) {
+    dflash_model_type = "DFlash2DraftModel";
+  } else if (SpeculativeConfig::is_dflash_algorithm(algorithm)) {
+    dflash_model_type = "DFlashDraftModel";
+  }
+
+  return [is_mtp = SpeculativeConfig::is_mtp_algorithm(algorithm),
+          is_dspark = SpeculativeConfig::is_dspark_algorithm(algorithm),
+          is_block_diffusion =
+              SpeculativeConfig::is_block_diffusion_algorithm(algorithm),
+          is_python_model = ModelConfig::is_python_model_impl(model_impl),
+          dflash_model_type](ModelArgs& args, const JsonReader& config) {
+    const auto* draft_vocab = config.resolve(/*key=*/"draft_vocab_size");
+    args.draft_vocab_size(draft_vocab ? draft_vocab->get<int64_t>()
+                                      : args.vocab_size());
+#if defined(USE_CUDA)
+    if (is_python_model) {
+      configure_flashinfer_kv_cache_layout(args);
+    }
+#endif
+    if (is_block_diffusion) {
+      args.layers_to_capture({});
+      args.attention_args().causal(config.value_or<bool>(
+          /*key=*/"causal", /*default_value=*/false));
+    }
+    if (is_mtp) {
+      adapt_mtp_args(args, is_python_model);
+    } else if (is_dspark) {
+      adapt_dspark_args(args, config);
+    } else if (dflash_model_type) {
+      args.model_type(dflash_model_type);
+    }
+  };
+}
+
+void apply_block_diffusion_target_config(ModelArgs& args,
+                                         const std::string& draft_model_path) {
+  JsonReader reader;
+  const std::string config_path = draft_model_path + "/config.json";
+  CHECK(reader.parse(config_path))
+      << "Failed to parse block-diffusion draft config: " << config_path;
+  const int32_t mask_token_id = reader.value_or<int32_t>(
+      {"dflash_config.mask_token_id", "mask_token_id", "dspark_noise_token_id"},
+      /*default=*/-1);
+  CHECK_GE(mask_token_id, 0)
+      << "Block-diffusion draft config requires mask_token_id, "
+         "dflash_config.mask_token_id, or dspark_noise_token_id.";
+  CHECK_LT(mask_token_id, args.vocab_size())
+      << "Block-diffusion mask_token_id exceeds target vocabulary.";
+  args.speculative_args().block_diffusion_mask_token_id(mask_token_id);
+
+  auto capture_layer_ids = capture_layers_from_config(reader);
+  CHECK(!capture_layer_ids.empty())
       << "Block-diffusion draft config requires dspark_target_layer_ids, "
          "target_layer_ids, dflash_config.target_layer_ids, or "
          "aux_hidden_state_layer_ids: "
       << config_path;
-  return capture_layer_ids;
+  args.layers_to_capture(std::move(capture_layer_ids));
+}
+
+std::vector<int32_t> read_capture_layer_ids(
+    const std::string& model_weights_path) {
+  JsonReader reader;
+  return reader.parse(model_weights_path + "/config.json")
+             ? capture_layers_from_config(reader)
+             : std::vector<int32_t>{};
 }
 
 }  // namespace xllm

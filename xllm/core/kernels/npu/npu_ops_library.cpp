@@ -899,7 +899,8 @@ TORCH_LIBRARY(xllm_ops, m) {
       /*raw_schema=*/
       "sparse_flash_mla_swa_metadata(Tensor cu_seqlens_q, Tensor "
       "kv_seq_lens, Tensor ori_block_table, int max_kv_len, int num_heads, "
-      "int page_size, int visible_window) -> (Tensor, Tensor, Tensor)");
+      "int page_size, int max_swa_kv_len) -> "
+      "(Tensor, Tensor, Tensor)");
   m.def(
       /*raw_schema=*/
       "sparse_flash_mla_swa(Tensor q, Tensor ori_kv, Tensor ori_block_table, "

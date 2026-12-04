@@ -74,7 +74,7 @@ export HCCL_BUFFSIZE=256
 python -m xllm.launch_server serve --binary-path="$XLLM_BINARY" \
   --nnodes=4 --backend=dit --model="$MODEL_PATH" --model_id=minimax-h3 \
   --tp_size=2 --sp_size=2 --cfg_size=1 --vae_size=4 \
-  --text_encoder_tp_size=1 --dit_h3_task_type=fl2va --dit_cache_policy=None \
+  --text_encoder_tp_size=1 --dit_h3_task_type=fl2va \
   --dit_laser_attention_enabled=false --dit_sparse_attention_enabled=false \
   --master_node_addr=127.0.0.1:19885 --host=127.0.0.1 --port=8000 \
   --max_body_size=2147483648 --logtostderr=true
@@ -110,7 +110,7 @@ VAE 保持 FP32，每张参与的 NPU 都会加载完整的视频 VAE 权重，�
 checkpoint、文本条件、请求字段及并行配置；启用 Laser 不会运行文本编码器。
 
 Python 路径使用四卡 TP2/SP2/VAE4 配置，并设置
-`--model_impl=python --dit_laser_attention_enabled=true --dit_cache_policy=None`。
+`--model_impl=python --dit_laser_attention_enabled=true`。
 Worker 从同一版本的 xllm-kernel 加载 Laser Attention。
 
 需要一起构建 xLLM 和匹配的 `xllm_ops` 子模块。更新原生算子时使用新的
@@ -189,56 +189,19 @@ ffprobe -v error -show_entries \
 对齐，对齐后时长需在 5～15 秒之间；上述请求生成 1344×768、124 帧、24 FPS 的音视频。
 其他任务、权重格式、精度和并行布局需单独验证。
 
-## Transformer 缓存
-
-H3 默认使用完整计算。要开启 TaylorSeer 近似缓存，必须显式指定
-`--dit_cache_policy=TaylorSeer`，或在 JSON 配置中设置
-`"dit_cache_policy": "TaylorSeer"`。对于 50 步请求，可将服务启动命令中的缓存参数改为：
-
-```bash
---dit_cache_policy=TaylorSeer \
---dit_cache_warmup_steps=45 \
---dit_cache_skip_interval_steps=2 \
---dit_cache_n_derivatives=1
-```
-
-计算间隔必须大于零；设为 `1` 时每个去噪步都完整计算。预热步数和导数阶数必须
-非负。缓存历史按请求和 SP 分片隔离。缓存近似的是 video/audio/text 打包序列的
-Transformer block 输出；依赖当前时间步的输出归一化、媒体投影、采样器更新和
-VAE 解码仍正常执行。近似缓存会改变数值结果，需要针对实际任务验证生成质量。
-使用 `--dit_cache_policy=None` 可恢复完整计算。
-
-要用 FBCache 替换 TaylorSeer 或完整计算，请将服务启动命令中的缓存参数
-替换为以下内容。这组设置用于 50 步请求；文本条件和 HTTP 请求格式保持一致：
-
-```bash
---dit_cache_policy=FBCache \
---dit_cache_warmup_steps=45 \
---dit_cache_residual_diff_threshold=0.09
-```
-
-预热步数和残差阈值必须非负。阈值设为 `0` 时不复用缓存；预热步数不小于请求的
-去噪步数时，每步也均完整计算。近似复用会改变数值结果，需针对实际任务同时检查
-视频和音频质量来选择参数。
-
-FBCache 不能与滚动加载权重同时使用。TP=1 时必须显式设置
-`--enable_rolling_load=false`，此时单个设备须能容纳完整常驻权重及推理工作区；
-关闭滚动加载并不保证 TP=1 能够装下模型。显存不足时，请使用上面的多卡布局。
-H3 仅支持 `None`、`TaylorSeer` 和 `FBCache`，不支持 `FBCacheTaylorSeer`。
-
 ## Python eager Cache-DiT
 
 TP 大于 1 且关闭 Cache-DiT 时，权重驻留的 Python eager 路径先计算各层本地 AdaLN 投影，
 再在每次 denoiser 调用中合并为一次 gather，保持 FP32 SiLU 和 BF16 调制的运算顺序。
 开启 Cache-DiT 时仍逐层计算 AdaLN，跳过的 block 不会被额外预计算。
 
-`--model_impl=python` 支持四卡 TP2/SP2/VAE4 或八卡 TP2/SP4/VAE8 下的可选 Cache-DiT 1.5.1，
-此依赖随 A2/A3 Docker 镜像构建安装，版本由 Dockerfile 中的
-`CACHE_DIT_VERSION` 构建参数控制。
+`--model_impl=python` 可启用 Cache-DiT 1.5.1。T2VA 支持四卡和八卡，Ref2VA 支持 4、8 或 16
+张昇腾 A3 NPU。各卡数分别使用 TP2/SP2/VAE4、TP2/SP4/VAE8 和 TP2/SP8/VAE16。A2/A3
+Docker 镜像构建时安装此依赖，版本由 `CACHE_DIT_VERSION` 构建参数控制。
 
-保持 `--enable_graph=false --enable_rolling_load=false --dit_cache_policy=None`。
+保持 `--enable_graph=false --enable_rolling_load=false`。
 Cache-DiT 是近似计算：命中时使用缓存残差或 Taylor 外推替代中间 blocks。
-音视频质量需要独立评估。当前接入范围不含 ACLGraph、Ref2VA 和其他 DiT 模型。
+音视频质量需要独立评估。
 
 在 Python 服务启动命令中增加
 `--enable_cache_dit=true --cache_dit_config=/path/to/cache_dit.json`。

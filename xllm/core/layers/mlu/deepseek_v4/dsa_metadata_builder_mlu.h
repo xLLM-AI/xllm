@@ -38,7 +38,7 @@ class DSAMetadataBuilderMlu final {
       const torch::Tensor& positions,
       const std::vector<std::vector<DSACacheInfo>>& caches_info,
       const std::vector<DSAGroupInfo>& group_infos,
-      int64_t window_size);
+      int64_t sliding_window);
 
  private:
   // Build DSA-specific fields into dsa_metadata.
@@ -48,37 +48,14 @@ class DSAMetadataBuilderMlu final {
       const torch::Tensor& positions,
       const std::vector<std::vector<DSACacheInfo>>& caches_info,
       const std::vector<DSAGroupInfo>& group_infos,
-      int64_t window_size,
+      int64_t sliding_window,
       DSAMetadata& dsa_metadata);
-
-  // Step 1: expand block_table to slot array for one manager.
-  static torch::Tensor expand_blocks_to_slots(
-      const torch::Tensor& block_table,
-      const DSAGroupInfo& gi,
-      const std::vector<int32_t>& ctx_lens,
-      int32_t batch_size,
-      int64_t total_tokens);
-
-  // Compute how many slots a single seq needs for this group.
-  static int64_t compute_slot_num(const DSAGroupInfo& gi, int64_t token_len);
-
-  // Per-group processing.
-  static void process_group(const torch::Tensor& raw_bt,
-                            const DSAGroupInfo& gi,
-                            const std::vector<int32_t>& ctx_lens,
-                            const std::vector<int32_t>& q_lens,
-                            int32_t batch_size,
-                            int64_t total_tokens,
-                            torch::Tensor& out_bt,
-                            torch::Tensor& out_slots);
 
   static void process_token_group(const torch::Tensor& raw_bt,
                                   int32_t ratio,
                                   int32_t block_size,
                                   const std::vector<int32_t>& ctx_lens,
                                   const std::vector<int32_t>& q_lens,
-                                  int32_t batch_size,
-                                  int64_t total_tokens,
                                   torch::Tensor& out_bt,
                                   torch::Tensor& out_slots);
 
@@ -86,7 +63,6 @@ class DSAMetadataBuilderMlu final {
                                 int32_t block_size,
                                 const std::vector<int32_t>& ctx_lens,
                                 const std::vector<int32_t>& q_lens,
-                                int32_t batch_size,
                                 torch::Tensor& out_bt,
                                 torch::Tensor& out_slots);
 
@@ -101,15 +77,6 @@ class DSAMetadataBuilderMlu final {
                                 DSAMetadata& dsa_metadata,
                                 std::vector<int32_t>& q_lens_vec,
                                 std::vector<int32_t>& kv_lens_vec);
-
-  static void build_swa_plan(DSAMetadata& dsa_metadata,
-                             const std::vector<int32_t>& q_lens_vec,
-                             int64_t window_size);
-
-  // Build input_positions, c4_pad_positions, c128_pad_positions.
-  static void build_positions(const ModelParamsView& params,
-                              int32_t batch_size,
-                              DSAMetadata& dsa_metadata);
 };
 }  // namespace layer
 }  // namespace xllm

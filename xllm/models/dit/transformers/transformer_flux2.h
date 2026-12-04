@@ -24,12 +24,12 @@ limitations under the License.
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 // sequence parallel pad manager
 #include "core/framework/config/dit_config.h"
 #include "core/framework/config/parallel_config.h"
-#include "core/framework/dit_cache/dit_cache.h"
 #include "core/framework/model_loader/dit_model_loader.h"
 #include "core/framework/parallel_state/parallel_args.h"
 #include "core/framework/state_dict/state_dict.h"
@@ -40,7 +40,6 @@ limitations under the License.
 #include "framework/model_context/model_context.h"
 #include "framework/parallel_state/parallel_state.h"
 #include "models/dit/transformers/transformer_flux.h"
-#include "models/dit/utils/dit_cache_mixin.h"
 #include "models/dit/utils/dit_parallel_linear.h"
 #include "models/dit/utils/timestep_embedding.h"
 #include "models/dit/utils/util.h"
@@ -1119,8 +1118,7 @@ class Flux2SingleTransformerBlockImpl : public torch::nn::Module {
 };
 TORCH_MODULE(Flux2SingleTransformerBlock);
 
-class Flux2Transformer2DModelImpl : public torch::nn::Module,
-                                    public dit::DiTCacheMixin {
+class Flux2Transformer2DModelImpl : public torch::nn::Module {
  public:
   explicit Flux2Transformer2DModelImpl(const ModelContext& context,
                                        const ParallelArgs& parallel_args)
@@ -1194,8 +1192,7 @@ class Flux2Transformer2DModelImpl : public torch::nn::Module,
                         const torch::Tensor& encoder_hidden_states_input,
                         const torch::Tensor& timestep,
                         const torch::Tensor& guidance,
-                        const torch::Tensor& image_rotary_emb,
-                        int64_t step_idx = 0) {
+                        const torch::Tensor& image_rotary_emb) {
     torch::Tensor hidden_states = x_embedder_->forward(hidden_states_input);
     torch::Tensor encoder_hidden_states =
         context_embedder_->forward(encoder_hidden_states_input);
@@ -1210,53 +1207,29 @@ class Flux2Transformer2DModelImpl : public torch::nn::Module,
     auto double_stream_mod_txt = double_stream_modulation_txt_->forward(temb);
     auto single_stream_mod = single_stream_modulation_->forward(temb);
 
-    // DiTCache integration mirrors transformer_flux.h: the double- and
-    // single-stream blocks run under a single cache step on the default cache
-    // instance (use_cfg=false). block_id is laid out as one contiguous range:
-    // double 0..num_double-1, single num_double..total-1, so ResidualCache's
-    // block-boundary math stays accurate across both loops.
-    torch::Tensor original_hidden_states = hidden_states;
-    torch::Tensor original_encoder_hidden_states = encoder_hidden_states;
+    for (auto& block : transformer_block_layers_) {
+      std::tie(encoder_hidden_states, hidden_states) =
+          block->forward(hidden_states,
+                         encoder_hidden_states,
+                         double_stream_mod_img,
+                         double_stream_mod_txt,
+                         image_rotary_emb);
+    }
 
-    exec_cache_step(step_idx, hidden_states, original_hidden_states, [&]() {
-      // Flux2's double block returns {encoder_hidden, hidden}; swap to the
-      // {hidden, encoder} order the mixin expects.
-      exec_cached_blocks(
-          static_cast<int64_t>(transformer_block_layers_.size()),
-          hidden_states,
-          encoder_hidden_states,
-          original_hidden_states,
-          original_encoder_hidden_states,
-          [&](int64_t i, const torch::Tensor& h, const torch::Tensor& eh) {
-            auto [new_encoder_hidden, new_hidden] =
-                transformer_block_layers_[i]->forward(h,
-                                                      eh,
-                                                      double_stream_mod_img,
-                                                      double_stream_mod_txt,
-                                                      image_rotary_emb);
-            return std::make_tuple(new_hidden, new_encoder_hidden);
-          });
+    hidden_states =
+        torch::cat({encoder_hidden_states, hidden_states}, /*dim=*/1);
+    for (auto& block : single_transformer_block_layers_) {
+      hidden_states = block->forward(hidden_states,
+                                     single_stream_mod,
+                                     image_rotary_emb,
+                                     /*split_hidden_states=*/false,
+                                     /*text_seq_len=*/0);
+    }
 
-      // Merge into single stream: [txt_seq, img_seq]
-      hidden_states = torch::cat({encoder_hidden_states, hidden_states}, 1);
-
-      const int64_t block_offset =
-          static_cast<int64_t>(transformer_block_layers_.size());
-      exec_cached_single_blocks(
-          static_cast<int64_t>(single_transformer_block_layers_.size()),
-          hidden_states,
-          original_hidden_states,
-          [&](int64_t i, const torch::Tensor& h) {
-            return single_transformer_block_layers_[i]->forward(
-                h, single_stream_mod, image_rotary_emb, false, 0);
-          },
-          /*block_id_offset=*/block_offset);
-
-      int64_t start = encoder_hidden_states.size(1);
-      int64_t length = hidden_states.size(1) - start;
-      hidden_states =
-          hidden_states.narrow(1, start, std::max(length, int64_t(0)));
-    });
+    const int64_t start = encoder_hidden_states.size(1);
+    const int64_t length = hidden_states.size(1) - start;
+    hidden_states =
+        hidden_states.narrow(/*dim=*/1, start, std::max<int64_t>(length, 0));
 
     auto output_hidden_final = norm_out_->forward(hidden_states, temb);
 
@@ -1355,15 +1328,13 @@ class Flux2DiTModelImpl : public torch::nn::Module {
                         const torch::Tensor& encoder_hidden_states_input,
                         const torch::Tensor& timestep,
                         const torch::Tensor& guidance,
-                        const torch::Tensor& image_rotary_emb,
-                        int64_t step_idx = 0) {
+                        const torch::Tensor& image_rotary_emb) {
     torch::Tensor output =
         flux2_transformer_2d_model_->forward(hidden_states_input,
                                              encoder_hidden_states_input,
                                              timestep,
                                              guidance,
-                                             image_rotary_emb,
-                                             step_idx);
+                                             image_rotary_emb);
     return output;
   }
   int64_t in_channels() { return flux2_transformer_2d_model_->in_channels(); }

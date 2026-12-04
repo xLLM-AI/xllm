@@ -21,6 +21,10 @@ limitations under the License.
 #include <memory>
 #include <vector>
 
+namespace xllm {
+class ProcessGroup;
+}  // namespace xllm
+
 namespace xllm::npu {
 class AclGraphTaskUpdateContext;
 enum class FusedInferAttentionGraphBranch;
@@ -36,10 +40,8 @@ torch::Tensor run_fused_infer_attention_graph(
     const torch::Tensor& block_table,
     const std::vector<int64_t>& actual_seq_lengths,
     const std::vector<int64_t>& actual_seq_lengths_kv,
-    int64_t num_key_value_heads,
     double scale,
-    int32_t dcp_size,
-    int32_t dcp_rank,
+    const ProcessGroup* dcp_group,
     npu::FusedInferAttentionGraphBranch branch,
     torch::Tensor& output);
 

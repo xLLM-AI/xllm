@@ -38,15 +38,6 @@ enum BlockType : uint32_t {
   BLOCK_MAX_TYPE
 };
 
-enum class SparseMode : uint8_t {
-  DEFAULT_MASK = 0,
-  ALL_MASK,
-  LEFT_UP_CAUSAL,
-  RIGHT_DOWN_CAUSAL,
-  BAND,
-  SPARSE_BUTT,
-};
-
 enum class ValidSocVersion {
   ASCEND910 = 0,
   ASCEND950,
@@ -253,8 +244,6 @@ class SparseAttnSharedkvMetadataCpuKernel : public CpuKernel {
   // util
   uint32_t GetS1SeqSize(uint32_t bIdx);
   uint32_t GetS2SeqSize(uint32_t bIdx);
-  int64_t CalcPreTokenLeftUp(uint32_t s1Size, uint32_t s2Size);
-  int64_t CalcNextTokenLeftUp(uint32_t s1Size, uint32_t s2Size);
   Range<int64_t> CalcS2TokenRange(uint32_t s1GIdx,
                                   const BatchCache& batchCache);
   int64_t WinCalcCost(uint32_t basicM, uint32_t basicS2);
@@ -266,9 +255,7 @@ class SparseAttnSharedkvMetadataCpuKernel : public CpuKernel {
                      uint32_t cmpS2TailSize);
 
   // cache calculation
-  void CalcBatchCache(uint32_t bIdx,
-                      const SplitContext& splitContext,
-                      BatchCache& batchCache);
+  void CalcBatchCache(uint32_t bIdx, BatchCache& batchCache);
   void CalcBlockRangeAndTailSize(Range<int64_t>& oriS2TokenRange,
                                  const BatchCache& batchCache,
                                  S1GCache& s1GCache);
@@ -354,8 +341,6 @@ class SparseAttnSharedkvMetadataCpuKernel : public CpuKernel {
 
   // attr
   std::string socVersion_ = "ascend910B";
-  int64_t preToken_ = 0;   // new
-  int64_t nextToken_ = 0;  // new
   uint32_t groupSize_ = 0;
   uint32_t mBaseSize_ = 0;
   uint32_t s2BaseSize_ = 0;
@@ -364,7 +349,6 @@ class SparseAttnSharedkvMetadataCpuKernel : public CpuKernel {
   bool isSCFA = false;
   bool supportFd = false;
   uint32_t sparseMode_ = 0;
-  uint32_t attentionMode_ = 1;
   BlockCost<int64_t> typeCost_;
 
  private:

@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import prod
 
 import torch
 from xllm_kernel.ops.attention.fia import get_fused_attention
@@ -48,10 +49,9 @@ class DenseDcpFia:
     merely mutating Python objects after capture.
     """
 
-    def __init__(self, num_heads: int, num_kv_heads: int, head_dim: int, scale: float, dtype: torch.dtype) -> None:
+    def __init__(self, num_heads: int, num_kv_heads: int, scale: float, dtype: torch.dtype) -> None:
         self._num_heads = num_heads
         self._num_kv_heads = num_kv_heads
-        self._head_dim = head_dim
         self._scale = scale
         self._dtype = dtype
         self._fia = get_fused_attention()
@@ -82,12 +82,11 @@ class DenseDcpFia:
         if table.shape[0] != num_tokens:
             raise RuntimeError("Dense DCP graph block-table rows must match the decode capacity")
         block_size = int(key_cache.shape[1])
-        key = (num_tokens, self._num_heads, self._head_dim, *key_cache.shape[:2], table.shape[1], str(self._dtype))
+        head_dim = prod(key_cache.shape[2:]) // self._num_kv_heads
+        key = (num_tokens, self._num_heads, head_dim, *key_cache.shape[:2], table.shape[1], str(self._dtype))
         output = get_execution_buffer(
             ("DENSE_DCP_FIA_OUTPUT", *key),
-            lambda: torch.empty(
-                (num_tokens, self._num_heads, self._head_dim), dtype=self._dtype, device=key_cache.device
-            ),
+            lambda: torch.empty((num_tokens, self._num_heads, head_dim), dtype=self._dtype, device=key_cache.device),
         )
         lse = get_execution_buffer(
             ("DENSE_DCP_FIA_LSE", *key),
@@ -110,7 +109,6 @@ class DenseDcpFia:
     def _kwargs(self, metadata: DenseDcpMetadata, block_table: torch.Tensor, block_size: int) -> dict[str, object]:
         return {
             "pse_shift": None,
-            "atten_mask": None,
             "actual_seq_lengths": metadata.query_seq_ends,
             "actual_seq_lengths_kv": metadata.local_kv_lengths,
             "block_table": block_table,
@@ -118,7 +116,6 @@ class DenseDcpFia:
             "scale": self._scale,
             "input_layout": "TND",
             "num_key_value_heads": self._num_kv_heads,
-            "sparse_mode": 0,
             "block_size": block_size,
             "softmax_lse_flag": True,
         }

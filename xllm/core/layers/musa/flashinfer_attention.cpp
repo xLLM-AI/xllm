@@ -145,14 +145,11 @@ FlashInferAttentionImpl::FlashInferAttentionImpl(int64_t num_heads,
                         head_size,
                         scale,
                         num_kv_heads,
-                        sliding_window > 0 ? sliding_window - 1 : -1) {
+                        sliding_window) {
   float_workspace_buffer_ = flashinfer::FlashinferWorkspace::get_instance()
                                 .get_float_workspace_buffer();
   int_workspace_buffer_ = flashinfer::FlashinferWorkspace::get_instance()
                               .get_int_workspace_buffer();
-  page_locked_int_workspace_buffer_ =
-      flashinfer::FlashinferWorkspace::get_instance()
-          .get_page_locked_int_workspace_buffer();
 }
 
 std::tuple<torch::Tensor, std::optional<torch::Tensor>>
@@ -342,7 +339,6 @@ void FlashInferAttentionImpl::prefill_forward(
             static_cast<int32_t>(attn_metadata.max_query_len),
             static_cast<int32_t>(attn_metadata.max_seq_len),
             static_cast<int32_t>(sliding_window_),
-            /*window_size_right=*/0,
             cu_seqlens_q,
             cu_seqlens_k_new,
             seqused_k);
@@ -382,8 +378,7 @@ void FlashInferAttentionImpl::prefill_forward(
           attn_metadata.block_table,
           scheduler_metadata,
           /*max_seqlen_q=*/attn_metadata.max_query_len,
-          /*window_left=*/sliding_window_,
-          /*window_right=*/0,
+          /*sliding_window=*/sliding_window_,
           scale_,
           output,
           lse_tensor);
@@ -426,8 +421,6 @@ void FlashInferAttentionImpl::prefill_forward(
         kv_cu_seq_lens,
         /*max_seqlen_q=*/attn_metadata.max_query_len,
         /*max_seqlen_k=*/attn_metadata.max_seq_len,
-        /*window_left=*/-1,
-        /*window_right=*/-1,
         scale_,
         output,
         lse_tensor);
@@ -451,11 +444,6 @@ void FlashInferAttentionImpl::prefill_forward(
     return;
   }
 
-  std::string backend = xllm::kernel::musa::determine_attention_backend(
-      /*pos_encoding_mode=*/0,
-      /*use_fp16_qk_reduction=*/false,
-      use_custom_mask);
-
   if (attn_metadata.enable_cuda_graph) {
     CHECK(attn_metadata.plan_info->plan_info.defined())
         << "plan_info plan_info should not be null when enable_cuda_graph is "
@@ -463,24 +451,19 @@ void FlashInferAttentionImpl::prefill_forward(
     VLOG(kGraphExecutorLogVerboseLevel)
         << "no need to update plan_info for CUDA graph";
   } else {
-    musa::flashinfer::update_prefill_plan_info(attn_metadata.plan_info,
-                                               backend,
-                                               attn_metadata,
+    musa::flashinfer::update_prefill_plan_info(attn_metadata,
                                                query.scalar_type(),
                                                key.scalar_type(),
                                                output.scalar_type(),
                                                head_size_,
-                                               head_size_,
                                                num_heads_,
-                                               num_kv_heads_,
-                                               attn_metadata.enable_cuda_graph);
+                                               num_kv_heads_);
   }
 
   xllm::kernel::musa::batch_prefill(attn_metadata.plan_info->uri,
                                     attn_metadata.plan_info->plan_info,
                                     float_workspace_buffer_,
                                     int_workspace_buffer_,
-                                    page_locked_int_workspace_buffer_,
                                     query,
                                     key,
                                     value,
@@ -508,11 +491,6 @@ void FlashInferAttentionImpl::chunked_prefill_forward(
     block_size = k_cache.size(1);
   }
 
-  // NOTE: we only support "fa2" backend for BatchPrefillWithPagedKvcacheKernel
-  // for flashinfer v0.6.2, because it would cause performance degradation if
-  // using "fa3" backend.
-  std::string backend = "fa2";
-
   if (attn_metadata.enable_cuda_graph) {
     CHECK(attn_metadata.plan_info->plan_info.defined())
         << "plan_info plan_info should not be null when enable_cuda_graph is "
@@ -520,26 +498,15 @@ void FlashInferAttentionImpl::chunked_prefill_forward(
     VLOG(kGraphExecutorLogVerboseLevel)
         << "no need to update plan_info for CUDA graph";
   } else {
-    musa::flashinfer::update_chunked_prefill_plan_info(
-        attn_metadata.plan_info,
-        backend,
-        attn_metadata,
-        query.scalar_type(),
-        key.scalar_type(),
-        output.scalar_type(),
-        head_size_,
-        head_size_,
-        num_heads_,
-        num_kv_heads_,
-        block_size,
-        sliding_window_,
-        attn_metadata.enable_cuda_graph);
-  }
-
-  std::optional<torch::Tensor> qo_indptr_arg;
-  if (attn_metadata.qo_indptr.has_value() &&
-      attn_metadata.qo_indptr->defined()) {
-    qo_indptr_arg = attn_metadata.qo_indptr;
+    musa::flashinfer::update_chunked_prefill_plan_info(attn_metadata,
+                                                       query.scalar_type(),
+                                                       key.scalar_type(),
+                                                       output.scalar_type(),
+                                                       head_size_,
+                                                       num_heads_,
+                                                       num_kv_heads_,
+                                                       block_size,
+                                                       sliding_window_);
   }
 
   xllm::kernel::musa::batch_chunked_prefill(
@@ -547,7 +514,6 @@ void FlashInferAttentionImpl::chunked_prefill_forward(
       attn_metadata.plan_info->plan_info,
       float_workspace_buffer_,
       int_workspace_buffer_,
-      page_locked_int_workspace_buffer_,
       query,
       k_cache,
       v_cache,
@@ -558,8 +524,7 @@ void FlashInferAttentionImpl::chunked_prefill_forward(
       scale_,
       output,
       output_lse,
-      qo_indptr_arg,
-      /*causal=*/true,
+      attn_metadata.qo_indptr,
       fa3_metadata.paged_kv_indptr_host,
       fa3_metadata.paged_kv_indices_host,
       fa3_metadata.paged_kv_last_page_len_host);
@@ -657,8 +622,7 @@ void FlashInferAttentionImpl::decoder_forward(
             /*head_dim_vo=*/static_cast<int32_t>(head_size_),
             /*max_seqlen_q=*/max_seqlen_q,
             /*max_seqlen_k=*/max_seqlen_k,
-            /*window_size_left=*/static_cast<int32_t>(sliding_window_),
-            /*window_size_right=*/0,
+            /*sliding_window=*/static_cast<int32_t>(sliding_window_),
             /*cu_seqlens_q=*/cu_seqlens_q,
             /*seqused_k=*/seqused_k);
         if (fa3_metadata.share_fa3_scheduler_metadata) {
@@ -691,20 +655,18 @@ void FlashInferAttentionImpl::decoder_forward(
             decode_lse_buf_.narrow(0, 0, required).view({num_heads_, total_q});
       }
 
-      xllm::kernel::musa::fa3_decode(
-          query,
-          k_cache,
-          v_cache,
-          cu_seqlens_q,
-          seqused_k,
-          page_table,
-          scheduler_metadata,
-          /*max_seqlen_q=*/max_seqlen_q,
-          /*window_left=*/static_cast<int64_t>(sliding_window_),
-          /*window_right=*/0,
-          scale_,
-          output,
-          lse_tensor);
+      xllm::kernel::musa::fa3_decode(query,
+                                     k_cache,
+                                     v_cache,
+                                     cu_seqlens_q,
+                                     seqused_k,
+                                     page_table,
+                                     scheduler_metadata,
+                                     /*max_seqlen_q=*/max_seqlen_q,
+                                     /*sliding_window=*/sliding_window_,
+                                     scale_,
+                                     output,
+                                     lse_tensor);
       if (output_lse.has_value()) {
         *output_lse = lse_tensor;
       }
@@ -719,11 +681,6 @@ void FlashInferAttentionImpl::decoder_forward(
     block_size = k_cache.size(1);
   }
 
-  // NOTE: we only support "fa2" backend for BatchPrefillWithPagedKvcacheKernel
-  // for flashinfer v0.6.2, because it would cause performance degradation if
-  // using "fa3" backend.
-  std::string backend = "fa2";
-
   if (decode_attn.enable_cuda_graph) {
     CHECK(decode_attn.plan_info->plan_info.defined())
         << "plan_info plan_info should not be null when enable_cuda_graph is "
@@ -731,43 +688,31 @@ void FlashInferAttentionImpl::decoder_forward(
     VLOG(kGraphExecutorLogVerboseLevel)
         << "no need to update plan_info for CUDA graph";
   } else {
-    musa::flashinfer::update_decode_plan_info(decode_attn.plan_info,
-                                              backend,
-                                              decode_attn,
+    musa::flashinfer::update_decode_plan_info(decode_attn,
                                               query.scalar_type(),
                                               key.scalar_type(),
                                               output.scalar_type(),
                                               head_size_,
-                                              head_size_,
                                               num_heads_,
                                               num_kv_heads_,
                                               block_size,
-                                              sliding_window_,
-                                              decode_attn.enable_cuda_graph,
-                                              decode_use_tensor_core_);
+                                              sliding_window_);
   }
 
-  xllm::kernel::musa::batch_decode(
-      decode_attn.plan_info->uri,
-      decode_attn.plan_info->plan_info,
-      float_workspace_buffer_,
-      int_workspace_buffer_,
-      page_locked_int_workspace_buffer_,
-      query,
-      k_cache,
-      v_cache,
-      decode_attn.paged_kv_indptr,
-      decode_attn.paged_kv_indices,
-      decode_attn.paged_kv_last_page_len,
-      sliding_window_,
-      scale_,
-      output,
-      output_lse,
-      decode_use_tensor_core_,
-      decode_attn.qo_indptr,
-      decode_attn.fa3_metadata.paged_kv_indptr_host,
-      decode_attn.fa3_metadata.paged_kv_indices_host,
-      decode_attn.fa3_metadata.paged_kv_last_page_len_host);
+  xllm::kernel::musa::batch_decode(decode_attn.plan_info->uri,
+                                   decode_attn.plan_info->plan_info,
+                                   float_workspace_buffer_,
+                                   int_workspace_buffer_,
+                                   query,
+                                   k_cache,
+                                   v_cache,
+                                   decode_attn.paged_kv_indptr,
+                                   decode_attn.paged_kv_indices,
+                                   decode_attn.paged_kv_last_page_len,
+                                   sliding_window_,
+                                   scale_,
+                                   output,
+                                   output_lse);
 }
 
 }  // namespace layer

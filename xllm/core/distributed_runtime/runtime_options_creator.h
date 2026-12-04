@@ -21,6 +21,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/common/options.h"
+#include "core/framework/config/eplb_config.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/model_config.h"
@@ -37,6 +38,7 @@ inline runtime::Options create_runtime_options(
   runtime::Options engine_options;
   engine_options.model_path(options.model_path())
       .model_id(options.model_id())
+      .random_seed(options.random_seed())
       .model_impl(ModelConfig::get_instance().model_impl())
       .extension_impl(options.extension_impl())
       .devices(std::move(devices))
@@ -98,10 +100,12 @@ inline runtime::Options create_runtime_options(
       .enable_prefill_piecewise_graph(options.enable_prefill_piecewise_graph())
       .max_tokens_for_graph_mode(options.max_tokens_for_graph_mode())
       .max_seqs_per_batch(options.max_seqs_per_batch())
+      .max_concurrent_requests(options.max_concurrent_requests())
       .max_tokens_per_batch(options.max_tokens_per_batch())
       .max_tokens_per_chunk_for_prefill(
           options.max_tokens_per_chunk_for_prefill())
       .host_blocks_factor(options.host_blocks_factor())
+      .enable_fabric_host_kv(options.enable_fabric_host_kv())
       .enable_kvcache_store(options.enable_kvcache_store())
       .store_protocol(options.store_protocol())
       .store_rdma_devices(options.store_rdma_devices())
@@ -112,6 +116,24 @@ inline runtime::Options create_runtime_options(
       .prefetch_timeout(options.prefetch_timeout())
       .layers_wise_copy_batchs(options.layers_wise_copy_batchs())
       .kv_cache_dtype(options.kv_cache_dtype());
+  // Master has already applied API overrides to the EPLB configuration.
+  const EPLBConfig& eplb_config = EPLBConfig::get_instance();
+  EplbControllerConfig controller_config;
+  controller_config.enabled = eplb_config.enable_eplb();
+  controller_config.policy.redundant_experts_num =
+      eplb_config.redundant_experts_num();
+  controller_config.policy.eplb_update_interval =
+      eplb_config.eplb_update_interval();
+  controller_config.policy.eplb_min_peak_load_improvement =
+      eplb_config.eplb_min_peak_load_improvement();
+  controller_config.policy.eplb_prepare_timeout_seconds =
+      eplb_config.eplb_prepare_timeout_seconds();
+  controller_config.policy.eplb_policy_kind = eplb_config.eplb_policy_kind();
+  engine_options.eplb_worker_config(EplbWorkerConfig{
+      .enabled = controller_config.enabled,
+      .redundant_experts_num = controller_config.policy.redundant_experts_num,
+      .use_decode_only_load = eplb_config.eplb_use_decode_only_load()});
+  engine_options.eplb_controller_config(std::move(controller_config));
   return engine_options;
 }
 
