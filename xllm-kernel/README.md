@@ -32,18 +32,8 @@ for architecture, public APIs, operator development, and validation.
 Run the following from the **xLLM repository root**:
 
 ```bash
-# NPU: install the prebuilt FLA wheel first (A3/A5: replace a2 with a3/a5).
-python -m pip install --no-deps \
-  --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi/ \
-  "flash-linear-attention-npu-a2===26.10.0"
 python -m pip install --no-build-isolation --no-deps -e ./xllm-kernel
 ```
-
-KDA uses the [FLA NPU wheel](https://github.com/flashserve/flash-linear-attention-npu)
-directly; its sources and operators are not rebuilt or bundled by xLLM Kernel.
-The exact version selects the release wheel rather than the `+feature` variant.
-The A2/A3 Docker images install the matching wheel automatically. When installing
-an xLLM wheel into another NPU environment, install the matching FLA wheel first.
 
 For NPU builds and execution, activate the matching Torch/torch_npu, CANN and ATB
 environment first. Disabling build isolation lets the native extension use those
