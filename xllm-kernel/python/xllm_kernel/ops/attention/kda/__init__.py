@@ -49,7 +49,7 @@ def _ascendc_operation(contract: OpContract) -> Operation:
             BackendModule(
                 module="xllm_kernel.ops.attention.kda.ascendc",
                 platform=PlatformEnum.NPU,
-                requires=("torch_npu",),
+                requires=("torch_npu", "fla_npu"),
                 implementations=(f"npu.ascendc.{contract.operation}",),
             ),
         ),
