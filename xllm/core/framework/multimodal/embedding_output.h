@@ -17,10 +17,16 @@ limitations under the License.
 
 #include <torch/types.h>
 
+#include <cstdint>
 #include <string>
 #include <unordered_map>
 
 namespace xllm {
+
+enum class EmbeddingOutputLayout : int8_t {
+  PER_SEQUENCE = 0,
+  PER_ITEM = 1,
+};
 
 using EmbeddingOutputMetadata = std::unordered_map<std::string, torch::Tensor>;
 

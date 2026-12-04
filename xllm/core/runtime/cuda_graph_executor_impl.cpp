@@ -332,6 +332,10 @@ std::optional<Params> CudaGraphPersistentParam::update(
     const Params& params,
     uint32_t padded_num_tokens,
     bool return_capture_params) {
+  const torch::ScalarType dtype = k_cache.scalar_type();
+  CHECK_EQ(dtype, torch::ScalarType::BFloat16)
+      << "only support bf16 kvcache for now";
+
   std::optional<Params> params_for_capture;
   if (return_capture_params) {
     CHECK_GT(padded_num_tokens, 0)
@@ -339,9 +343,7 @@ std::optional<Params> CudaGraphPersistentParam::update(
     params_for_capture.emplace(params.clone().view());
   }
   std::shared_ptr<layer::AttentionMetadata> attn_metadata =
-      build_graph_attention_metadata(params,
-                                     args_,
-                                     /*skip_cu_seq_lens=*/true);
+      build_graph_attention_metadata(params, args_);
   auto build_capture_params_if_needed = [&]() -> std::optional<Params> {
     if (!params_for_capture) {
       return std::nullopt;
@@ -515,17 +517,6 @@ std::optional<Params> CudaGraphPersistentParam::update(
 
   const int32_t sliding_window = args_.sliding_window();
 
-  // Get dtype from k_cache
-  const auto dtype = k_cache.scalar_type();
-  // Determine backend
-  const std::string backend = xllm::kernel::cuda::determine_attention_backend(
-      /*pos_encoding_mode=*/0,
-      /*use_fp16_qk_reduction=*/false,
-      /*use_custom_mask=*/false);
-
-  bool use_tensor_core =
-      xllm::kernel::cuda::should_use_tensor_core(dtype, n_heads, n_kv_heads);
-
   if (use_llm_decode_fast_path) {
     const uint32_t slot_mapping_tokens =
         padded_num_tokens > 0 ? padded_num_tokens : actual_num_tokens;
@@ -629,70 +620,52 @@ std::optional<Params> CudaGraphPersistentParam::update(
         persistent_paged_kv_last_page_len(metadata_batch);
     attn_metadata->qo_indptr = persistent_decode_qo_indptr(metadata_batch);
   }
-  // Update plan_info if attn_metadata exists and enable_cuda_graph is true
-  // This ensures plan_info is updated before CUDA graph capture/replay
   {
-    // Determine if causal (prefill mode)
-    const bool causal =
-        attn_metadata->is_prefill || attn_metadata->is_chunked_prefill;
-
-    // Update plan_info
-    // Note: plan_info is only updated at layer 0, so we set layer_id to 0
     attn_metadata->plan_info->layer_id = 0;
-    CHECK_EQ(dtype, torch::ScalarType::BFloat16)
-        << "only support bf16 kvcache for now";
 
     VLOG(kGraphExecutorLogVerboseLevel)
         << "CudaGraphPersistentParam::update() calling update_plan_info: "
         << "is_prefill=" << attn_metadata->is_prefill
         << ", is_chunked_prefill=" << attn_metadata->is_chunked_prefill
-        << ", causal=" << causal << ", backend=" << backend
         << ", enable_cuda_graph=" << attn_metadata->enable_cuda_graph;
 
     if (attn_metadata->is_prefill) {
       layer::flashinfer::update_prefill_plan_info(
-          attn_metadata->plan_info,
-          backend,
           *attn_metadata,
-          dtype,                             // query_dtype
-          dtype,                             // key_dtype
-          dtype,                             // output_dtype
-          head_dim,                          // head_dim_qk
-          head_dim,                          // head_dim_vo
-          static_cast<int32_t>(n_heads),     // num_qo_heads
-          static_cast<int32_t>(n_kv_heads),  // num_kv_heads
-          /*enable_cuda_graph=*/true);
+          xllm::kernel::cuda::determine_attention_backend(
+              /*pos_encoding_mode=*/0,
+              /*use_fp16_qk_reduction=*/false,
+              /*use_custom_mask=*/false),
+          dtype,
+          dtype,
+          dtype,
+          head_dim,
+          static_cast<int32_t>(n_heads),
+          static_cast<int32_t>(n_kv_heads));
     } else if (attn_metadata->is_chunked_prefill) {
       layer::flashinfer::update_chunked_prefill_plan_info(
-          attn_metadata->plan_info,
-          /*backend=*/"fa2",  // flashinfer paged fa3 is slow, use fa2 instead
           *attn_metadata,
-          dtype,                             // query_dtype
-          dtype,                             // key_dtype
-          dtype,                             // output_dtype
-          head_dim,                          // head_dim_qk
-          head_dim,                          // head_dim_vo
-          static_cast<int32_t>(n_heads),     // num_qo_heads
-          static_cast<int32_t>(n_kv_heads),  // num_kv_heads
-          static_cast<int32_t>(block_size),  // block_size
-          sliding_window,
-          /*enable_cuda_graph=*/true);
+          dtype,
+          dtype,
+          dtype,
+          head_dim,
+          static_cast<int32_t>(n_heads),
+          static_cast<int32_t>(n_kv_heads),
+          static_cast<int32_t>(block_size),
+          sliding_window);
     } else {
       layer::flashinfer::update_decode_plan_info(
-          attn_metadata->plan_info,
-          /*backend=*/"fa2",  // flashinfer paged fa3 is slow, use fa2 instead
           *attn_metadata,
-          dtype,                             // query_dtype
-          dtype,                             // key_dtype
-          dtype,                             // output_dtype
-          head_dim,                          // head_dim_qk
-          head_dim,                          // head_dim_vo
-          static_cast<int32_t>(n_heads),     // num_qo_heads
-          static_cast<int32_t>(n_kv_heads),  // num_kv_heads
-          static_cast<int32_t>(block_size),  // block_size
+          dtype,
+          dtype,
+          dtype,
+          head_dim,
+          static_cast<int32_t>(n_heads),
+          static_cast<int32_t>(n_kv_heads),
+          static_cast<int32_t>(block_size),
           sliding_window,
-          /*enable_cuda_graph=*/true,
-          use_tensor_core);
+          xllm::kernel::cuda::should_use_tensor_core(
+              dtype, n_heads, n_kv_heads));
     }
 
     VLOG(kGraphExecutorLogVerboseLevel)
@@ -1258,7 +1231,7 @@ ModelOutput CudaGraphExecutorImpl::run(const torch::Tensor& tokens,
                                        const ModelParamsView& params) {
   const bool is_prefill = params.meta.batch_forward_type.is_prefill();
   const bool is_decode = params.meta.batch_forward_type.is_decode() &&
-                         params.meta.q_max_seq_len <= 1;
+                         !params.meta.is_multi_token_decode();
 
   const uint32_t n_tokens = tokens.size(/*dim=*/0);
   const uint32_t bucket_num_tokens =

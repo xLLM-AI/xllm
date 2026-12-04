@@ -211,6 +211,28 @@ void fill_generation_params(DiTGenerationParams& generation_params,
 
 }  // namespace
 
+const char* minimax_h3_generation_reject_reason(
+    const DiTGenerationParams& generation_params) {
+  if (generation_params.num_videos_per_prompt != 1) {
+    return "MiniMax-H3 currently supports num_videos_per_prompt=1";
+  }
+  if (generation_params.num_frames <= 0) {
+    return "MiniMax-H3 num_frames must be positive";
+  }
+  if (!std::isfinite(generation_params.video_fps) ||
+      generation_params.video_fps <= 0.0) {
+    return "MiniMax-H3 fps must be finite and positive";
+  }
+  const double frames = static_cast<double>(generation_params.num_frames);
+  const double duration = frames / generation_params.video_fps;
+  const double max_aligned_duration =
+      (frames + kMaxH3FrameAlignment) / generation_params.video_fps;
+  if (duration < 5.0 || max_aligned_duration > 15.0) {
+    return "MiniMax-H3 duration must be between 5 and 15 seconds";
+  }
+  return nullptr;
+}
+
 // Rejects MiniMax-H3 video requests whose client-controlled inputs the
 // pipeline cannot serve, at the request boundary instead of crashing the
 // worker inside forward. Returns the reason, or nullptr when valid.
@@ -222,31 +244,22 @@ const char* minimax_h3_video_reject_reason(
       model.find("MiniMaxH3") == std::string::npos) {
     return nullptr;
   }
-  if (generation_params.num_videos_per_prompt != 1) {
-    return "MiniMax-H3 currently supports num_videos_per_prompt=1";
+  if (const char* reason =
+          minimax_h3_generation_reject_reason(generation_params)) {
+    return reason;
   }
-  if (generation_params.num_frames <= 0) {
-    return "MiniMax-H3 num_frames must be positive";
-  }
-  if (!std::isfinite(generation_params.video_fps) ||
-      generation_params.video_fps <= 0.0) {
-    return "MiniMax-H3 fps must be finite and positive";
-  }
-  const double duration = static_cast<double>(generation_params.num_frames) /
-                          generation_params.video_fps;
-  const double max_aligned_duration =
-      static_cast<double>(generation_params.num_frames + kMaxH3FrameAlignment) /
-      generation_params.video_fps;
-  if (duration < 5.0 || max_aligned_duration > 15.0) {
-    return "MiniMax-H3 duration must be between 5 and 15 seconds";
-  }
-  const bool is_ref2va =
-      DiTConfig::get_instance().dit_h3_task_type() == "ref2va";
+  return minimax_h3_media_reject_reason(
+      input_params.media_sources,
+      DiTConfig::get_instance().dit_h3_task_type() == "ref2va");
+}
+
+const char* minimax_h3_media_reject_reason(const DiTMediaSources& media_sources,
+                                           bool is_ref2va) {
   size_t image_count = 0;
   size_t video_count = 0;
   size_t audio_count = 0;
   size_t video_audio_count = 0;
-  const auto& sources = input_params.media_sources.entries();
+  const auto& sources = media_sources.entries();
   for (size_t index = 0; index < sources.size(); ++index) {
     const MediaNamedTensor& source = sources[index];
     if (source.name == "image") {
@@ -552,12 +565,10 @@ DiTRequestParams::DiTRequestParams(const proto::VideoGenerationRequest& request,
       (!ModelConfig::is_python_model_impl(
            ModelConfig::get_instance().model_impl()) ||
        ExecutionConfig::get_instance().enable_graph() ||
-       LoadConfig::get_instance().enable_rolling_load() ||
-       cache_config.dit_cache_policy() != "None")) {
+       LoadConfig::get_instance().enable_rolling_load())) {
     request_parse_status =
         Status(StatusCode::INVALID_ARGUMENT,
-               "Cache-DiT requires Python DiT, eager resident "
-               "execution and dit_cache_policy=None");
+               "Cache-DiT requires Python DiT, eager resident execution");
     return;
   }
   if (request.has_parameters() && request.parameters().has_sampling_rate()) {

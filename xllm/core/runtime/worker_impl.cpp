@@ -26,6 +26,7 @@ limitations under the License.
 
 #if defined(USE_NPU)
 #include "acl/acl.h"
+#include "torch_npu/csrc/core/npu/NPUCachingAllocator.h"
 #include "torch_npu/csrc/core/npu/NPUFunctions.h"
 #elif defined(USE_MLU)
 #include <framework/core/caching_allocator.h>
@@ -45,7 +46,6 @@ limitations under the License.
 #include "common/metrics.h"
 #include "core/common/constants.h"
 #include "core/common/flash_comm1_context.h"
-#include "core/framework/config/execution_config.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/kv_cache_store_config_validation.h"
 #include "core/framework/config/load_config.h"
@@ -56,6 +56,7 @@ limitations under the License.
 #include "core/framework/eplb/eplb_utils.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/model/seq_lens.h"
+#include "core/framework/speculative/draft_config.h"
 #include "core/kv_cache/layout/kv_cache_estimation.h"
 #include "core/platform/platform.h"
 #if defined(USE_NPU)
@@ -72,7 +73,6 @@ limitations under the License.
 #include "core/framework/allocator/virtual_memory/physical_page_pool.h"
 #include "core/framework/model_loader/model_loader.h"
 #include "core/kv_cache/layout/kv_cache_layout_policy.h"
-#include "core/kv_cache/layout/layerwise_split_layout.h"
 #include "core/kv_cache/storage/kv_cache.h"
 #include "core/kv_cache/storage/linear_state_restore.h"
 #include "core/kv_cache/storage/linear_state_slot_table.h"
@@ -168,7 +168,8 @@ LinearStateInputRows get_host_linear_state_rows(
   // logical row, so retain its repeated-row mask behavior.
   const int64_t cached_row_count = static_cast<int64_t>(cached_tokens.size());
   if (input_params.meta.batch_forward_type.is_decode() &&
-      input_params.meta.q_max_seq_len <= 1 && num_reqs > cached_row_count) {
+      !input_params.meta.is_multi_token_decode() &&
+      num_reqs > cached_row_count) {
     active_rows = cached_row_count;
   }
 #endif
@@ -204,9 +205,9 @@ LinearStateInputRows get_mlu_linear_state_rows(
       << sequence_rows << ", active_rows=" << active_rows
       << ", slot_rows=" << slot_rows;
   // Spec verification expands rows but keeps a sequence-scoped validity mask.
-  CHECK(slot_rows == active_rows ||
-        (input_params.meta.batch_forward_type.is_decode() &&
-         input_params.meta.q_max_seq_len > 1 && slot_rows == sequence_rows))
+  CHECK(
+      slot_rows == active_rows ||
+      (input_params.meta.is_multi_token_decode() && slot_rows == sequence_rows))
       << "invalid MLU linear-state slot layout: sequence_rows=" << sequence_rows
       << ", active_rows=" << active_rows << ", slot_rows=" << slot_rows;
   return {cached_tokens, active_rows, /*empty_shard=*/false};
@@ -391,19 +392,16 @@ void WorkerImpl::allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
   }
   const bool enable_linear_attention = layout_options.enable_linear_attention();
   const bool enable_lighting_indexer = args.index_n_heads() > 0;
-  // A model may be BOTH linear-attention (KDA layers) AND have a lighting
-  // indexer (DSA layers) — e.g. glm5_next. create_kv_cache_impl dispatches
-  // ONE impl per layer, each reading only its own shape, so coexistence is
-  // harmless. The prior exclusivity CHECK guarded a non-problem.
-
   const int32_t layerwise_split_size = parallel_args_.layerwise_split_size();
   std::vector<bool> layer_cache_owned;
   if (layerwise_split_size > 1) {
-    const LayerwiseSplitLayout layout(
-        /*enabled=*/true,
-        layerwise_split_size,
-        parallel_args_.rank() % layerwise_split_size);
-    layer_cache_owned = build_layer_cache_owned(args, layout, num_layers);
+    const int32_t split_rank = parallel_args_.rank() % layerwise_split_size;
+    layer_cache_owned.reserve(num_layers);
+    for (int64_t layer_id = 0; layer_id < num_layers; ++layer_id) {
+      layer_cache_owned.emplace_back(!is_full_attention_layer(args, layer_id) ||
+                                     layer_id % layerwise_split_size ==
+                                         split_rank);
+    }
   }
   auto indexer_cache_enabled_layers =
       std::move(layout_options).indexer_cache_enabled_layers();
@@ -484,8 +482,7 @@ void WorkerImpl::allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
       .tensor_allocator(std::move(tensor_allocator))
       .block_size(options_.block_size())
       .head_dim(args.head_dim())
-      .index_head_dim(std::max(args.index_head_dim(), 1))
-      .window_size(std::max(args.sliding_window(), /*b=*/1))
+      .index_head_dim(args.index_head_dim())
       .compress_ratios(args.compress_ratios())
       .kv_source_layer_ids(args.kv_source_layer_ids());
 #if defined(USE_NPU)
@@ -647,7 +644,8 @@ bool WorkerImpl::can_prepare_npu_graph_decode_input(
   return can_prepare_without_compute_stream_wait() &&
          enable_schedule_overlap() &&
          (meta.batch_forward_type.is_mixed() ||
-          (meta.batch_forward_type.is_decode() && meta.q_max_seq_len <= 1));
+          (meta.batch_forward_type.is_decode() &&
+           !meta.is_multi_token_decode()));
 }
 
 bool WorkerImpl::can_prepare_without_compute_stream_wait() const {
@@ -841,30 +839,12 @@ DpEpPaddingData WorkerImpl::build_dp_ep_padding_data(
   return padding.build();
 }
 
-bool WorkerImpl::use_chunked_decode_attention(
-    const BatchInputMeta& meta) const {
-  if (!meta.batch_forward_type.is_decode()) {
-    return false;
-  }
-  if (!options_.is_draft_engine()) {
-    return meta.q_max_seq_len > 1;
-  }
-  return SpeculativeConfig::chunked_block_diffusion(
-             options_.speculative_algorithm(),
-             context_.get_model_args().model_type())
-      .value_or(/*default_value=*/false);
-}
-
-bool WorkerImpl::use_prefill_dp_ep_padding(const BatchInputMeta& meta) const {
-  return meta.batch_forward_type.no_decode() ||
-         use_chunked_decode_attention(meta);
-}
-
 void WorkerImpl::prepare_dp_ep_padding(const ModelParamsView& params) const {
   params.parallel.dp_ep_padding_data =
       build_dp_ep_padding_data(params.parallel.dp_global_token_nums,
                                params.parallel.raw_dp_global_token_nums,
-                               use_prefill_dp_ep_padding(params.meta));
+                               params.meta.batch_forward_type.no_decode() ||
+                                   params.meta.is_multi_token_decode());
 }
 
 #endif
@@ -1067,8 +1047,8 @@ void WorkerImpl::prepare_work_before_execute(const Input& input,
     ModelParamsView execution_params(params);
 #if defined(USE_NPU)
     if (context_.get_model_args().enable_mla() &&
-        (execution_params.meta.batch_forward_type.is_chunked_prefill() ||
-         use_chunked_decode_attention(execution_params.meta))) {
+        (params.meta.batch_forward_type.is_chunked_prefill() ||
+         params.meta.is_multi_token_decode())) {
       prepare_mla_prefixcache_inputs(execution_params);
     }
 
@@ -1384,7 +1364,6 @@ bool WorkerImpl::init_model(const std::string& model_weights_path,
                             MasterStatus master_status) {
   return residency_state_.initialize(
       master_status, [this, &model_weights_path, random_seed, master_status]() {
-        ::xllm::ExecutionConfig::get_instance().random_seed(random_seed);
         device_.set_seed(random_seed);
         auto loader =
             ModelLoader::create(model_weights_path, options_.backend());
@@ -1404,7 +1383,6 @@ bool WorkerImpl::init_model(std::unique_ptr<ModelLoader> loader,
                             int32_t random_seed,
                             MasterStatus master_status) {
   return residency_state_.initialize(master_status, [&]() {
-    ::xllm::ExecutionConfig::get_instance().random_seed(random_seed);
     device_.set_seed(random_seed);
     return init_model_impl(std::move(loader),
                            std::move(context),
@@ -1419,9 +1397,6 @@ ModelContext WorkerImpl::load_model_config(ModelArgs args,
   validate_shared_kv_cache_config(args, options_, parallel_args_);
   const bool embedding_mode = options_.task_type() == "embed";
   args.embedding_mode(embedding_mode);
-  if (embedding_mode && !args.layers_to_capture().empty()) {
-    options_.enable_graph_aux_hidden_states(true);
-  }
   torch::ScalarType dtype = util::parse_dtype(args.dtype(), device_);
 
   if (tokenizer) {
@@ -1437,6 +1412,15 @@ ModelContext WorkerImpl::load_model_config(ModelArgs args,
       LOG(WARNING) << "Unsafe vocab mismatch: tokenizer: "
                    << tokenizer_vocab_size << ", model: " << model_vocab_size;
     }
+  }
+  if (options_.enable_speculative_decode() && !options_.is_draft_engine() &&
+      SpeculativeConfig::is_block_diffusion_algorithm(
+          options_.speculative_algorithm())) {
+    apply_block_diffusion_target_config(args,
+                                        options_.draft_model_path().value());
+  }
+  if (embedding_mode && !args.layers_to_capture().empty()) {
+    options_.enable_graph_aux_hidden_states(/*value=*/true);
   }
   // create model context
   auto tensor_options = torch::dtype(dtype).device(device_);
@@ -1663,6 +1647,7 @@ WorkerImpl::create_hierarchy_kv_transfer() {
       .kv_replica_rank(kv_replica_rank)
       .layers(context_.get_model_args().n_layers())
       .host_blocks_factor(options_.host_blocks_factor())
+      .enable_fabric_host_kv(options_.enable_fabric_host_kv())
       .layers_wise_copy_batchs(options_.layers_wise_copy_batchs())
       .enable_mla(options_.enable_mla())
       .enable_kvcache_store(options_.enable_kvcache_store())

@@ -309,15 +309,6 @@ class HybridConv1dMockLM final : public CausalLM {
           captured_fia_batch_size_ =
               static_cast<uint32_t>(first_task.query.size(0));
         }
-        all_fia_graph_tasks_share_workspace_ = fia_graph_task_count_ > 1;
-        for (size_t task_index = 1; task_index < fia_graph_task_count_;
-             ++task_index) {
-          all_fia_graph_tasks_share_workspace_ &=
-              graph_context->fused_infer_attention_tasks[task_index]
-                  .workspace.data_ptr() ==
-              graph_context->fused_infer_attention_tasks.front()
-                  .workspace.data_ptr();
-        }
       }
       break;
     }
@@ -351,9 +342,6 @@ class HybridConv1dMockLM final : public CausalLM {
   bool saw_fia_graph_task() const { return saw_fia_graph_task_; }
   uint32_t captured_fia_batch_size() const { return captured_fia_batch_size_; }
   size_t fia_graph_task_count() const { return fia_graph_task_count_; }
-  bool all_fia_graph_tasks_share_workspace() const {
-    return all_fia_graph_tasks_share_workspace_;
-  }
   const torch::Tensor& captured_spec_verify_block_tables() const {
     return captured_spec_verify_block_tables_;
   }
@@ -374,7 +362,6 @@ class HybridConv1dMockLM final : public CausalLM {
   bool saw_fia_graph_task_ = false;
   uint32_t captured_fia_batch_size_ = 0;
   size_t fia_graph_task_count_ = 0;
-  bool all_fia_graph_tasks_share_workspace_ = false;
 };
 
 class AclGraphTaskUpdateTest : public ::testing::Test {
@@ -742,14 +729,6 @@ class AclGraphTaskUpdateTest : public ::testing::Test {
   int32_t original_acl_graph_decode_batch_size_limit_ = 16;
 };
 
-TEST(FusedInferAttentionWorkspaceSignatureTest, IncludesSoftmaxLseMode) {
-  npu::FusedInferAttentionWorkspaceSignature without_lse{};
-  npu::FusedInferAttentionWorkspaceSignature with_lse{};
-  with_lse.softmax_lse_flag = true;
-
-  EXPECT_FALSE(without_lse == with_lse);
-}
-
 TEST_F(AclGraphTaskUpdateTest, CaptureReplayVsEagerDecodeBranch) {
   for (bool double_buffer : {false, true}) {
     SCOPED_TRACE(double_buffer);
@@ -879,7 +858,6 @@ TEST_F(AclGraphTaskUpdateTest,
                       {ModelParamsView(forward_input.input_params)});
 
   EXPECT_EQ(shared_workspace_model->fia_graph_task_count(), 2);
-  EXPECT_TRUE(shared_workspace_model->all_fia_graph_tasks_share_workspace());
   EXPECT_TRUE(torch::allclose(eager_out.hidden_states.to(torch::kFloat32),
                               graph_out.hidden_states.to(torch::kFloat32),
                               /*rtol=*/1e-2,

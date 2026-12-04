@@ -92,7 +92,7 @@ python -c "import torch_npu
 for i in range(16):torch_npu.npu.set_device(i)"
 ```
 
-Flux2 serving in xLLM uses a two-stage mode: you need to start the text-encoder component and the DiT component separately, then trigger the full Flux2 inference pipeline via the Python embedding script. Additionally, Flux2 supports TP, SP, and dit_cache features (TaylorSeer, ResidualCache).
+Flux2 serving in xLLM uses a two-stage mode: you need to start the text-encoder component and the DiT component separately, then trigger the full Flux2 inference pipeline via the Python embedding script. Flux2 supports TP and SP.
 
 ### 1. Start the text-encoder component
 #### Environment Variables
@@ -208,7 +208,6 @@ do
     --master_node_addr=$MASTER_NODE_ADDR \
     --nnodes=$NNODES \
     --port $PORT \
-    --dit_cache_policy=None \
     --communication_backend="hccl" \
     --enable_prefix_cache=false \
     --enable_chunked_prefill=false \

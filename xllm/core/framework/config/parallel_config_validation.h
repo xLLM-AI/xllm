@@ -29,11 +29,10 @@ namespace xllm {
 std::optional<std::string> validate_context_parallel_config(
     const Options& options,
     EngineType engine_type,
-    const std::string& model_type,
-    int32_t global_world_size);
+    const std::string& model_type);
 
-void validate_layerwise_split_size_startup_config(const Options& options,
-                                                  const std::string& model_type,
-                                                  int32_t global_world_size);
+void validate_layerwise_split_size_startup_config(
+    const Options& options,
+    const std::string& model_type);
 
 }  // namespace xllm

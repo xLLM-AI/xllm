@@ -64,9 +64,6 @@ SLIDING_ATTENTION = "sliding_attention"
 COMPRESSED_SPARSE_ATTENTION = "compressed_sparse_attention"
 HEAVILY_COMPRESSED_ATTENTION = "heavily_compressed_attention"
 
-# Sparse mask modes used by C++ DSAttentionImpl (rightDownCausal variants).
-_MASK_MODE_RIGHT_DOWN_CAUSAL = 3
-_MASK_MODE_COMPRESS = 4
 _ATTENTION_TYPE_BY_COMPRESS_RATIO = {
     1: SLIDING_ATTENTION,
     4: COMPRESSED_SPARSE_ATTENTION,
@@ -109,14 +106,13 @@ class DsaAttentionBackend(AttentionBackend):
         sliding_window: int,
         n_layers: int,
         num_heads: int,
-        attn_head_dim: int,
         index_topk: int,
         index_n_heads: int,
         index_head_dim: int,
         rope_head_dim: int,
         device: torch.device,
         dtype: torch.dtype,
-        num_speculative_tokens: int = 0,
+        max_swa_kv_len: int | None = None,
     ) -> None:
         self.caches_info, self.group_infos = build_cache_specs(compress_ratios, sliding_window, n_layers)
         self._builder = DsaMetadataBuilder(self.caches_info, self.group_infos)
@@ -126,13 +122,11 @@ class DsaAttentionBackend(AttentionBackend):
         self.index_head_dim = index_head_dim
         self.rope_head_dim = rope_head_dim
         self.num_heads = num_heads
-        self.head_dim = attn_head_dim
         self.device = device
         self.dtype = dtype
-        self.scale = attn_head_dim**-0.5
         self._kv_caches: list[LayerCache] = []
         self._metadata: AttentionMetadata | None = None
-        self._num_speculative_tokens = num_speculative_tokens
+        self._max_swa_kv_len = max_swa_kv_len
 
     # -- AttentionBackend interface -----------------------------------------
 
@@ -732,12 +726,9 @@ class DsaAttentionBackend(AttentionBackend):
             # sparse_attn_sharedkv kernel (C++ :949 passes attn_sink_ when loaded).
             sinks=sinks,
             metadata=sparse_meta,
-            softmax_scale=self.scale,
+            softmax_scale=q.size(-1) ** -0.5,
             cmp_ratio=compress_ratio,
-            ori_mask_mode=_MASK_MODE_COMPRESS,
-            cmp_mask_mode=_MASK_MODE_RIGHT_DOWN_CAUSAL,
-            ori_win_left=self.sliding_window - 1,
-            ori_win_right=0,
+            sliding_window=self.sliding_window,
             layout_q="TND",
             layout_kv="PA_ND",
             return_softmax_lse=False,
@@ -853,15 +844,16 @@ class DsaAttentionBackend(AttentionBackend):
         seq_kv = compressed_metadata.actual_seq_lengths_kv
         max_q = compressed_metadata.max_query_len
         max_kv = compressed_metadata.max_seq_len
+        head_dim = cast("torch.Tensor", self._kv_caches[0].swa).size(-1)
         is_prefill = _uses_prefill_attention(metadata)
         compressed_metadata.ori_sparse_indices = None
         compressed_metadata.ori_topk_length = None
         if (
-            self._num_speculative_tokens > 0
+            self._max_swa_kv_len is not None
             and not is_prefill
             and self.device.type == "npu"
             and max_q == 1
-            and self.head_dim == 512
+            and head_dim == 512
             and kernels.supports_sparse_flash_mla_swa()
         ):
             (
@@ -874,8 +866,8 @@ class DsaAttentionBackend(AttentionBackend):
                 compressed_metadata.block_tables[0][0],
                 max_kv,
                 self.num_heads,
-                page_size=self.sliding_window,
-                visible_window=self.sliding_window + self._num_speculative_tokens,
+                page_size=self.group_infos[0].block_size,
+                max_swa_kv_len=self._max_swa_kv_len,
             )
             return
         empty_int32 = torch.empty(0, dtype=torch.int32, device=self.device)
@@ -897,7 +889,7 @@ class DsaAttentionBackend(AttentionBackend):
             sparse_metadata = kernels.sparse_attn_sharedkv_metadata(
                 num_heads_q=self.num_heads,
                 num_heads_kv=1,
-                head_dim=self.head_dim,
+                head_dim=head_dim,
                 cu_seqlens_q=seq_q,
                 cu_seqlens_ori_kv=cu_seqlens_ori_kv,
                 cu_seqlens_cmp_kv=empty_int32,
@@ -909,10 +901,7 @@ class DsaAttentionBackend(AttentionBackend):
                 ori_topk=0,
                 cmp_topk=self.index_topk if ratio == 4 else 0,
                 cmp_ratio=ratio,
-                ori_mask_mode=_MASK_MODE_COMPRESS,
-                cmp_mask_mode=_MASK_MODE_RIGHT_DOWN_CAUSAL,
-                ori_win_left=self.sliding_window - 1,
-                ori_win_right=0,
+                sliding_window=self.sliding_window,
                 layout_q="TND",
                 layout_kv="PA_ND",
                 has_ori_kv=True,

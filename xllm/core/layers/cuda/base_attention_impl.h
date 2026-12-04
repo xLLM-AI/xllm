@@ -53,7 +53,6 @@ class BaseAttentionImpl {
   float scale_;
   int64_t num_kv_heads_;
   int64_t sliding_window_;
-  bool decode_use_tensor_core_;
 };
 
 }  // namespace layer

@@ -506,6 +506,10 @@ std::optional<ModelParamsView> MusaGraphPersistentParam::update(
     const ModelParamsView& params,
     uint32_t padded_num_tokens,
     bool return_capture_params) {
+  const torch::ScalarType dtype = k_cache.scalar_type();
+  CHECK_EQ(dtype, torch::ScalarType::BFloat16)
+      << "only support bf16 kvcache for now";
+
   std::optional<ModelParamsView> params_for_capture;
   if (return_capture_params) {
     CHECK_GT(padded_num_tokens, 0)
@@ -513,9 +517,7 @@ std::optional<ModelParamsView> MusaGraphPersistentParam::update(
     params_for_capture.emplace(params.clone().view());
   }
   std::shared_ptr<layer::AttentionMetadata> attn_metadata =
-      build_graph_attention_metadata(params,
-                                     args_,
-                                     /*skip_cu_seq_lens=*/true);
+      build_graph_attention_metadata(params, args_);
 
   const uint32_t actual_num_tokens = tokens.size(0);
   // Decode has exactly one query token per attention row.  Schedule-overlap
@@ -529,8 +531,7 @@ std::optional<ModelParamsView> MusaGraphPersistentParam::update(
   } else if (params.meta.batch_forward_type.is_decode()) {
     actual_batch_size = static_cast<int64_t>(actual_num_tokens);
   }
-  int64_t accepted_batch_size = 0;
-  accepted_batch_size =
+  const int64_t accepted_batch_size =
       params.num_accepted_tokens.defined()
           ? std::min<int64_t>(params.num_accepted_tokens.numel(),
                               persistent_num_accepted_tokens_.numel())
@@ -553,13 +554,9 @@ std::optional<ModelParamsView> MusaGraphPersistentParam::update(
   if (decode_path) {
     auto ensure_host_mirror = [](torch::Tensor& host_field,
                                  const torch::Tensor& device_field) {
-      if (host_field.defined()) {
-        return;
+      if (!host_field.defined() && device_field.defined()) {
+        host_field = device_field.cpu();
       }
-      if (!device_field.defined()) {
-        return;
-      }
-      host_field = device_field.to(torch::kCPU);
     };
     if (s_enable_graph_timing()) {
       LOG(INFO)
@@ -807,22 +804,6 @@ std::optional<ModelParamsView> MusaGraphPersistentParam::update(
 
   const int32_t sliding_window = args_.sliding_window();
 
-  // Get dtype from k_cache
-  const auto dtype = k_cache.scalar_type();
-
-  bool use_tensor_core =
-      xllm::kernel::musa::should_use_tensor_core(dtype, n_heads, n_kv_heads);
-  // Keep in sync with BaseAttentionImpl::decode_use_tensor_core_ on MUSA:
-  // the Mate FFI ships the dedicated `batch_decode_*` kernel (exporting the
-  // "run" symbol) for our paged-KV layouts, while the chunked-prefill
-  // `batch_prefill_*` kernel only exports "paged_run". When this graph-mode
-  // planner picks the chunked-prefill URI but `FlashInferAttentionImpl::
-  // decoder_forward` calls `batch_decode(..., decode_use_tensor_core_=false)`,
-  // `batch_decode` falls into the else branch and tries to look up
-  // get_function(prefill_uri, "run") which doesn't exist in the .so. Force
-  // the same value here so the planner and the runtime caller agree on the
-  // URI scheme.
-  use_tensor_core = false;
   if (use_llm_decode_fast_path) {
     const uint32_t slot_mapping_tokens =
         padded_num_tokens > 0 ? padded_num_tokens : actual_num_tokens;
@@ -936,14 +917,8 @@ std::optional<ModelParamsView> MusaGraphPersistentParam::update(
       attn_metadata->qo_indptr = persistent_decode_qo_indptr(metadata_batch);
     }
   }
-  // Update plan_info if attn_metadata exists and device-graph mode is on
-  // This ensures plan_info is updated before MUSA graph capture/replay.
   {
-    // Update plan_info
-    // Note: plan_info is only updated at layer 0, so we set layer_id to 0
     attn_metadata->plan_info->layer_id = 0;
-    CHECK_EQ(dtype, torch::ScalarType::BFloat16)
-        << "only support bf16 kvcache for now";
 
     VLOG(kGraphExecutorLogVerboseLevel)
         << "MusaGraphPersistentParam::update() calling update_plan_info: "
@@ -951,25 +926,19 @@ std::optional<ModelParamsView> MusaGraphPersistentParam::update(
         << ", is_chunked_prefill=" << attn_metadata->is_chunked_prefill
         << ", enable_cuda_graph=" << attn_metadata->enable_cuda_graph;
 
-    if (!attn_metadata->is_prefill && !attn_metadata->is_chunked_prefill) {
-      // Regular decode uses the paged batch-decode plan.
+    if (decode_path) {
       const int32_t max_kv_blocks_per_seq_for_capture = static_cast<int32_t>(
           (args_.max_position_embeddings() + block_size - 1) / block_size);
       layer::musa::flashinfer::update_decode_plan_info(
-          attn_metadata->plan_info,
-          /*backend=*/"fa2",  // flashinfer paged fa3 is slow, use fa2 instead
           *attn_metadata,
-          dtype,                             // query_dtype
-          dtype,                             // key_dtype
-          dtype,                             // output_dtype
-          head_dim,                          // head_dim_qk
-          head_dim,                          // head_dim_vo
-          static_cast<int32_t>(n_heads),     // num_qo_heads
-          static_cast<int32_t>(n_kv_heads),  // num_kv_heads
-          static_cast<int32_t>(block_size),  // block_size
+          dtype,
+          dtype,
+          dtype,
+          head_dim,
+          static_cast<int32_t>(n_heads),
+          static_cast<int32_t>(n_kv_heads),
+          static_cast<int32_t>(block_size),
           sliding_window,
-          /*enable_cuda_graph=*/true,
-          use_tensor_core,
           max_kv_blocks_per_seq_for_capture);
     }
 
@@ -990,8 +959,7 @@ std::optional<ModelParamsView> MusaGraphPersistentParam::update(
   const bool is_qwen3_5 = args_.model_type() == "qwen3_5_text" ||
                           args_.model_type() == "qwen3_5_moe_text";
   const int64_t gqa_ratio = n_kv_heads > 0 ? n_heads / n_kv_heads : int64_t{0};
-  if (s_use_fa3_decode(gqa_ratio) && is_qwen3_5 && !attn_metadata->is_prefill &&
-      !attn_metadata->is_chunked_prefill &&
+  if (s_use_fa3_decode(gqa_ratio) && is_qwen3_5 && decode_path &&
       attn_metadata->block_table.defined()) {
     const int64_t batch_size = attn_metadata->block_table.size(0);
     if (batch_size > 0 && (gqa_ratio == 6 || gqa_ratio == 8)) {
@@ -1670,8 +1638,7 @@ ModelOutput MusaGraphExecutorImpl::run(const torch::Tensor& tokens,
   }
 
   if (params.meta.batch_forward_type.is_chunked_prefill() ||
-      (params.meta.batch_forward_type.is_decode() &&
-       params.meta.q_max_seq_len > 1) ||
+      params.meta.is_multi_token_decode() ||
       params.meta.batch_forward_type.is_mixed()) {
     COUNTER_INC(num_model_execution_total_eager);
     auto result = model_->forward(tokens, positions, kv_caches, params);

@@ -38,6 +38,7 @@ inline runtime::Options create_runtime_options(
   runtime::Options engine_options;
   engine_options.model_path(options.model_path())
       .model_id(options.model_id())
+      .random_seed(options.random_seed())
       .model_impl(ModelConfig::get_instance().model_impl())
       .extension_impl(options.extension_impl())
       .devices(std::move(devices))
@@ -104,6 +105,7 @@ inline runtime::Options create_runtime_options(
       .max_tokens_per_chunk_for_prefill(
           options.max_tokens_per_chunk_for_prefill())
       .host_blocks_factor(options.host_blocks_factor())
+      .enable_fabric_host_kv(options.enable_fabric_host_kv())
       .enable_kvcache_store(options.enable_kvcache_store())
       .store_protocol(options.store_protocol())
       .store_rdma_devices(options.store_rdma_devices())

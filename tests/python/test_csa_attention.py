@@ -40,7 +40,6 @@ def _make_backend(**overrides: object) -> DsaAttentionBackend:
         sliding_window=128,
         n_layers=3,
         num_heads=8,
-        attn_head_dim=512,
         index_topk=512,
         index_n_heads=64,
         index_head_dim=128,
@@ -172,7 +171,6 @@ def test_prepare_clamps_target_block_tables_to_draft_groups(monkeypatch) -> None
         sliding_window=128,
         n_layers=1,
         num_heads=8,
-        attn_head_dim=512,
         index_topk=512,
         index_n_heads=64,
         index_head_dim=128,
@@ -397,6 +395,7 @@ def test_decode_precomputed_metadata_matches_cpp_contract(monkeypatch) -> None:
         max_seq_len=85,
     )
 
+    backend.bind_kv_caches([LayerCache(key=None, value=None, swa=torch.empty((1, 128, 1, 512)))])
     backend._build_precomputed_metadata(compressed_metadata, SimpleNamespace(is_prefill=False))
 
     assert [call["cmp_ratio"] for call in sparse_calls] == [1, 4, 128]
@@ -408,58 +407,6 @@ def test_decode_precomputed_metadata_matches_cpp_contract(monkeypatch) -> None:
     assert qli_calls[0]["actual_seq_lengths_key"].tolist() == [85]
     assert qli_calls[0]["head_dim"] == 128
     assert compressed_metadata.precomputed_metadata_inputs[0] is compressed_metadata.actual_seq_lengths_query
-
-
-def test_dspark_routes_to_supported_native_attention(monkeypatch: pytest.MonkeyPatch) -> None:
-    backend = _make_backend(compress_ratios=[1], n_layers=1, num_speculative_tokens=5)
-    swa = torch.zeros(2, 128, 1, 512)
-    backend.bind_kv_caches([LayerCache(key=None, value=None, swa=swa)])
-    dsa = backend._builder.build(
-        multi_block_tables=[torch.tensor([[1]], dtype=torch.int32)],
-        kv_seq_lens=[2],
-        q_seq_lens=[1],
-        positions=torch.tensor([1]),
-        is_prefill=False,
-        is_chunked_prefill=False,
-    )
-    indices = torch.tensor([[[0, 1]]], dtype=torch.int32)
-    lengths = torch.tensor([[2]], dtype=torch.int32)
-    tiling = torch.zeros(1024, dtype=torch.int32)
-
-    def reject_sharedkv(**_kwargs: object) -> None:
-        pytest.fail("DSpark selected SharedKV with native sparse attention available")
-
-    def run_native(
-        q: torch.Tensor,
-        _kv: torch.Tensor,
-        _table: torch.Tensor,
-        _cu: torch.Tensor,
-        _lens: torch.Tensor,
-        actual_indices: torch.Tensor,
-        actual_lengths: torch.Tensor,
-        _sinks: torch.Tensor | None,
-        actual_tiling: torch.Tensor,
-    ) -> torch.Tensor:
-        assert actual_indices is indices
-        assert actual_lengths is lengths
-        assert actual_tiling is tiling
-        return q + 1
-
-    monkeypatch.setattr(kernels, "supports_sparse_flash_mla_swa", lambda: True)
-    monkeypatch.setattr(kernels, "sparse_flash_mla_swa_metadata", lambda *_args, **_kwargs: (indices, lengths, tiling))
-    monkeypatch.setattr(kernels, "sparse_flash_mla_swa", run_native)
-    monkeypatch.setattr(kernels, "sparse_attn_sharedkv_metadata", reject_sharedkv)
-    monkeypatch.setattr(kernels, "sparse_attn_sharedkv", reject_sharedkv)
-    metadata = SimpleNamespace(dsa_metadata=dsa, is_prefill=False, is_chunked_prefill=False)
-    with monkeypatch.context() as build_context:
-        build_context.setattr(backend, "device", SimpleNamespace(type="npu"))
-        backend._build_precomputed_metadata(dsa, metadata)
-
-    dsa.cos_table = dsa.sin_table = dsa.c4_cos = dsa.c128_cos = torch.empty(0)
-    backend._metadata = metadata
-    q, kv = torch.zeros(1, 8, 512), torch.ones(1, 1, 512)
-    layer = SimpleNamespace(layer_id=0, attn_sink_loaded=False)
-    torch.testing.assert_close(backend.execute(q, kv, kv, layer), torch.ones_like(q))
 
 
 def test_csa_execute_requires_model_compressor(monkeypatch) -> None:
@@ -549,6 +496,7 @@ def test_forward_rope_state_is_owned_by_each_metadata(monkeypatch) -> None:
 
 def test_cp_localization_keeps_runtime_metadata_read_only(monkeypatch) -> None:
     backend = _make_backend()
+    backend.bind_kv_caches([LayerCache(key=None, value=None, swa=torch.empty((1, 128, 1, 512)))])
     dsa = backend._builder.build(
         multi_block_tables=[],
         kv_seq_lens=[8],
@@ -690,7 +638,7 @@ def test_graph_dsa_build_uses_stable_host_length_values(monkeypatch) -> None:
 def test_prefill_and_dummy_decode_metadata_stay_in_sync_with_execute(
     monkeypatch,
 ) -> None:
-    backend = _make_backend(compress_ratios=[1], n_layers=1, num_speculative_tokens=5)
+    backend = _make_backend(compress_ratios=[1], n_layers=1)
     swa = torch.zeros(2, 128, 1, 512, dtype=torch.float32)
     backend.bind_kv_caches([LayerCache(key=None, value=None, swa=swa)])
     block_table = torch.tensor([[1]], dtype=torch.int32)
@@ -753,7 +701,6 @@ def test_prefill_and_dummy_decode_metadata_stay_in_sync_with_execute(
     backend.execute(torch.zeros(2, 8, 512), prefill_kv, prefill_kv, layer)
     assert torch.equal(swa[1, :2], prefill_kv)
     assert calls[-1]["ori_sparse_indices"] is None
-    assert calls[-1]["ori_win_left"] == 127
 
     prepare_step(kv_len=3, q_len=1, is_prefill=False)
     decode_kv = torch.full((1, 1, 512), 7.0)
@@ -761,14 +708,12 @@ def test_prefill_and_dummy_decode_metadata_stay_in_sync_with_execute(
     assert torch.equal(swa[1, 2], decode_kv[0])
     assert calls[-1]["cu_seqlens_ori_kv"] is None
     assert calls[-1]["ori_sparse_indices"] is None
-    assert calls[-1]["ori_win_left"] == 127
     assert calls[-1]["sinks"] is None
 
     prepare_step(kv_len=3, q_len=1, is_prefill=True, is_dummy=True)
     backend.execute(torch.zeros(1, 8, 512), decode_kv, decode_kv, layer)
     assert calls[-1]["cu_seqlens_ori_kv"] is None
     assert calls[-1]["ori_sparse_indices"] is None
-    assert calls[-1]["ori_win_left"] == 127
 
     prepare_step(
         kv_len=3,
@@ -780,7 +725,6 @@ def test_prefill_and_dummy_decode_metadata_stay_in_sync_with_execute(
     backend.execute(torch.zeros(1, 8, 512), decode_kv, decode_kv, layer)
     assert calls[-1]["cu_seqlens_ori_kv"] is not None
     assert calls[-1]["ori_sparse_indices"] is None
-    assert calls[-1]["ori_win_left"] == 127
 
     layer.attn_sink_loaded = True
     prepare_step(kv_len=3, q_len=1, is_prefill=False)

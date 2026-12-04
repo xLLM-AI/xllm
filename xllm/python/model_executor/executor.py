@@ -14,7 +14,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 import torch.nn as nn
@@ -59,33 +59,25 @@ _DISABLED_GRAPH_BACKENDS = ("", "off", "none", "0")
 def _validate_npu_cp_model_config(config: dict[str, Any]) -> None:
     """Mirror model-side CP admission for callers without the C++ master."""
     model_type = config.get("model_type", "")
-    speculative_algorithm = config.get("speculative_algorithm", "").lower()
-    # DSpark drafts do not run Python CP admission; only the dense target.
     is_glm5_next = model_type in GLM5_NEXT_TARGET_FAMILY
-    is_glm_mtp_draft = (
-        model_type == "glm_moe_dsa_mtp" and config.get("is_draft_engine", False) and speculative_algorithm == "mtp"
-    )
-    if model_type not in ("qwen3", "glm_moe_dsa", "deepseek_v4") and not is_glm5_next and not is_glm_mtp_draft:
+    if model_type not in ("qwen3", "glm_moe_dsa", "glm_moe_dsa_mtp", "deepseek_v4") and not is_glm5_next:
         raise NotImplementedError(
             f"Python model-side CP does not support model_type={model_type!r}; "
             "supported models are qwen3, glm_moe_dsa, deepseek_v4, "
             "glm5_next, glm5_3_flash, glm5_next_text and "
-            "glm_moe_dsa_mtp draft engines"
+            "glm_moe_dsa_mtp"
         )
     if config.get("task_type", "generate") != "generate":
         raise NotImplementedError("Python model-side CP supports only the generate task")
     role = config.get("instance_role", "DEFAULT")
     if role not in ("DEFAULT", "PREFILL"):
         raise NotImplementedError("Python model-side CP supports only DEFAULT or PREFILL roles")
-    speculative = int(config.get("num_speculative_tokens", 0)) > 0
-    if speculative and speculative_algorithm in ("eagle3", "dflash", "dflash2", "dspark"):
-        raise NotImplementedError("Python model-side CP does not support aux-hidden-capture speculative algorithms")
     kv_split = int(config.get("kv_split_size", 0)) or int(config["cp_size"])
     # Only the dense target requires replicated KV under Python CP.
     if model_type == "deepseek_v4" and kv_split != 1:
         raise NotImplementedError("Python DeepSeek-V4 CP requires replicated KV caches; use kv_split_size=1")
     if is_glm5_next:
-        if config.get("engine_type", "LLM") == "SSM":
+        if int(config.get("num_decode_tokens_per_req", 1)) > 1:
             raise NotImplementedError(
                 "Python GLM-5 Next CP does not support target-side speculative verification; "
                 "run speculation on a cp_size=1 Decode instance"
@@ -122,7 +114,6 @@ def _create_attention_backend(
             sliding_window=first_attention.sliding_window,
             n_layers=int(config.get("n_layers", config.get("num_hidden_layers", 0))),
             num_heads=first_attention.num_heads,
-            attn_head_dim=first_attention.head_dim,
             index_topk=int(config.get("index_topk", 512)),
             index_n_heads=int(config.get("index_n_heads", 32 if model_type == "deepseek_v41" else 64)),
             index_head_dim=int(config.get("index_head_dim", 128)),
@@ -149,9 +140,7 @@ def _create_attention_backend(
 
         return DsaAttentionBackend(
             **dsa_kwargs,
-            num_speculative_tokens=int(config.get("num_speculative_tokens", 0))
-            if model_type == "deepseek_v4_dspark"
-            else 0,
+            max_swa_kv_len=config.get("max_swa_kv_len"),
         )
     if is_npu:
         dcp_group = distributed.dcp_group(device)
@@ -161,6 +150,10 @@ def _create_attention_backend(
             and (int(config.get("cp_size", 1)) == 1 or model_type in ("glm_moe_dsa", "glm_moe_dsa_mtp"))
         ):
             if model_type in ("qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text"):
+                if first_attention.sliding_window:
+                    raise NotImplementedError("Dense DCP attention does not support sliding-window attention")
+                if not first_attention.causal:
+                    raise NotImplementedError("Dense DCP attention supports only causal attention")
                 if current_platform.get_ascend_soc_generation() == "a5":
                     raise NotImplementedError(
                         "Qwen3.5 Python DCP is not supported on Ascend950 because "
@@ -198,7 +191,6 @@ def _create_attention_backend(
                     num_kv_heads=first_attention.num_kv_heads,
                     head_dim=first_attention.head_dim,
                     scale=first_attention.scale,
-                    sliding_window=first_attention.sliding_window,
                     device=device,
                     dtype=dtype,
                     dcp_group=dcp_group,
@@ -264,19 +256,12 @@ class ModelExecutor:
         acl_graph_decode_batch_size_limit: int | None = None,
     ) -> None:
         self.model = model
-        configure_runtime = getattr(model, "configure_runtime", None)
-        if configure_runtime is not None:
-            configure_runtime(config)
         is_npu = current_platform.is_npu()
         model_type = config.get("model_type", "")
-        speculative_algorithm = config.get("speculative_algorithm", "").lower()
-        num_speculative_tokens = int(config.get("num_speculative_tokens", 0))
-        is_draft = bool(config.get("is_draft_engine", False))
+        num_decode_tokens_per_req = int(config.get("num_decode_tokens_per_req", 1))
         execution_model = self.execution_model = cast("nn.Module", model.model)
         self._layer_caches: list[LayerCache] = []
-        self.supports_layerwise_kv_load = (
-            bool(getattr(execution_model, "supports_layerwise_kv_load", False)) and not is_draft
-        )
+        self.supports_layerwise_kv_load = bool(getattr(execution_model, "supports_layerwise_kv_load", False))
         cp_size = int(config.get("cp_size", 1))
         cp_rank = int(config.get("cp_rank", 0))
         dp_size = int(config.get("dp_size", 1))
@@ -302,6 +287,8 @@ class ModelExecutor:
         graph_backend = str(config.get("python_graph_backend", "off")).lower()
         if graph_backend in _DISABLED_GRAPH_BACKENDS and config.get("enable_graph", False) and is_npu:
             graph_backend = "aclgraph"
+        if dp_size > 1 and graph_backend not in (*_DISABLED_GRAPH_BACKENDS, "cudagraphs", "aclgraph"):
+            raise NotImplementedError("Python data parallel graph execution supports cudagraphs and aclgraph only")
         if is_npu and model_type == "glm_moe_dsa_mtp" and graph_backend not in (*_DISABLED_GRAPH_BACKENDS, "aclgraph"):
             # Cross-draft top-k and repair rows require the ACL runner's
             # persistent inputs. Other graph runners cannot retain that state.
@@ -313,6 +300,11 @@ class ModelExecutor:
                 )
             if is_npu:
                 _validate_npu_cp_model_config(config)
+
+        self.layerwise_split_size = int(config.get("layerwise_split_size", 1))
+        configure_runtime = getattr(model, "configure_runtime", None)
+        if configure_runtime is not None:
+            configure_runtime(config)
 
         self._requires_kpool_tail_cache = bool(config.get("requires_kpool_tail_cache", False))
 
@@ -337,23 +329,16 @@ class ModelExecutor:
                 if self._attention_config(layer) != expected_config:
                     raise ValueError("Attention backend requires identical attention configuration across all layers")
 
-        max_num_decode_tokens_per_req = num_speculative_tokens + 1
-        if is_draft:
-            if speculative_algorithm == "dspark":
-                max_num_decode_tokens_per_req = num_speculative_tokens
-            elif speculative_algorithm == "eagle3":
-                max_num_decode_tokens_per_req = 1
-            elif speculative_algorithm == "mtp" and model_type not in ("qwen3_5_mtp", "qwen3_5_moe_mtp"):
-                max_num_decode_tokens_per_req = 2
-
         first_parameter = next(model.parameters())
         device = first_parameter.device
+        max_decode_seqs = max(max_seqs_per_batch, 1)
+        max_decode_tokens = int(config.get("max_decode_tokens", max_decode_seqs * num_decode_tokens_per_req))
         self.attention_backend = _create_attention_backend(
             first_attention,
             device,
             first_parameter.dtype,
             config,
-            max(max_seqs_per_batch, 1) * max_num_decode_tokens_per_req,
+            max_decode_tokens,
             graph_backend=graph_backend,
         )
 
@@ -362,21 +347,11 @@ class ModelExecutor:
         # stays on the non-CP path (CP is prefill-only, eager-only in v1).
         self.eager_runner.cp_size = cp_size
         self.eager_runner.cp_rank = cp_rank
-        self.layerwise_split_size = int(config.get("layerwise_split_size", 1))
-        if self.layerwise_split_size > 1 and model_type != "glm_moe_dsa":
-            raise NotImplementedError("Python layerwise split is supported only for GLM5.2")
         self.decode_graph_runner: DecodeCudaGraphRunner | DecodeAclGraphRunner | None = None
         self._serving_acl_graph_logged = False
         self.inductor_runner = None
 
-        if self.layerwise_split_size > 1 and graph_backend not in _DISABLED_GRAPH_BACKENDS:
-            raise NotImplementedError(
-                "Python GLM5.2 layerwise split requires eager execution; "
-                f"graph backend '{graph_backend}' is not supported."
-            )
         dp_rank = int(config.get("dp_rank", 0))
-        if dp_size > 1 and graph_backend not in (*_DISABLED_GRAPH_BACKENDS, "cudagraphs", "aclgraph"):
-            raise NotImplementedError("Python data parallel graph execution supports cudagraphs and aclgraph only")
         if graph_backend in _DISABLED_GRAPH_BACKENDS:
             pass
         elif graph_backend == "cudagraphs":
@@ -394,51 +369,22 @@ class ModelExecutor:
                 DecodeAclGraphRunner,
             )
 
-            decode_batch_size_limit = (
-                None if acl_graph_decode_batch_size_limit is None else max(1, acl_graph_decode_batch_size_limit)
-            )
-            # The configured sequence budget is global, while the decode
-            # limit is per DP rank. Round sequences before expanding MTP rows
-            # so an uneven request split retains every row of the last request.
-            local_graph_sequence_capacity = (max_seqs_per_batch + dp_size - 1) // dp_size
-            if decode_batch_size_limit is not None:
-                local_graph_sequence_capacity = min(
-                    local_graph_sequence_capacity,
-                    decode_batch_size_limit,
-                )
-            # The runner accepts a global token capacity and divides it by DP.
-            max_graph_tokens = local_graph_sequence_capacity * max_num_decode_tokens_per_req * dp_size
-            kv_capacity_mode: Literal["host", "device"] | None = None
-            if (
-                speculative_algorithm == "mtp"
-                and (is_draft or num_speculative_tokens > 0)
-                and dp_size == cp_size == effective_kv_split == self.layerwise_split_size == 1
-                and config.get("task_type", "generate") == "generate"
-                and model_type in ("qwen3_5", "qwen3_5_text", "qwen3_5_mtp")
-            ):
-                from xllm.python.models.qwen3_5 import Qwen3_5ForCausalLM
-
-                if isinstance(model, Qwen3_5ForCausalLM) and model.cfg.num_experts == 0:
-                    # VLM verification needs live-length TND attention for BF16 parity.
-                    kv_capacity_mode = "host" if hasattr(model, "vision_model") else "device"
+            max_local_seqs = (max_seqs_per_batch + dp_size - 1) // dp_size
+            if acl_graph_decode_batch_size_limit is not None:
+                max_local_seqs = min(max_local_seqs, max(1, acl_graph_decode_batch_size_limit))
+            decode_batch_width = max_decode_tokens // max_decode_seqs
             self.decode_graph_runner = DecodeAclGraphRunner(
                 execution_model,
                 self.attention_backend,
                 device,
-                max_graph_tokens,
+                max_local_seqs * decode_batch_width * dp_size,
                 int(config["max_position_embeddings"]),
                 dp_size,
                 dp_rank,
-                num_speculative_tokens=(
-                    0
-                    if is_draft and speculative_algorithm not in ("dflash", "dflash2", "dspark")
-                    else num_speculative_tokens
-                ),
-                is_spec_draft=is_draft,
-                speculative_algorithm=speculative_algorithm,
+                num_decode_tokens_per_req=num_decode_tokens_per_req,
                 enable_mega_moe_token_mask=bool(config.get("enable_mega_moe", False)),
                 enable_graph_mode_decode_no_padding=bool(config.get("enable_graph_mode_decode_no_padding", False)),
-                kv_capacity_mode=kv_capacity_mode,
+                kv_capacity_mode=config.get("kv_capacity_mode"),
             )
         else:
             from xllm.python.model_executor.runners.inductor import InductorRunner

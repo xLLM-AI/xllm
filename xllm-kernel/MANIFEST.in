@@ -1,21 +1,9 @@
 # Copyright 2026 The xLLM Authors. Licensed under Apache-2.0.
 recursive-include csrc *.cpp *.h
-recursive-include cmake CMakeLists.txt *.cmake *.py *.inc COPYING
+recursive-include cmake CMakeLists.txt COPYING
 recursive-include csrc/ascendc CMakeLists.txt *.cmake *.txt *.hpp *.inc *.json
 recursive-include third_party/catlass/include *.h *.hpp
 include third_party/catlass/LICENSE
 recursive-include third_party/pto-isa/include *.h *.hpp *.inc
 include third_party/pto-isa/LICENSE
 global-exclude *.so *.pyc
-recursive-include third_party/flash-linear-attention-npu/fla/ops/ascendc/kda/chunk_kda_fwd *.h *.hpp *.cpp
-recursive-include third_party/flash-linear-attention-npu/fla/ops/ascendc/kda/recurrent_kda *.h *.hpp *.cpp
-recursive-include third_party/flash-linear-attention-npu/fla/ops/ascendc/kda/chunk_kda_fwd_prepare *.h *.hpp *.cpp
-recursive-include third_party/flash-linear-attention-npu/fla/ops/ascendc/kda/chunk_kda_fwd_finalize *.h *.hpp *.cpp
-include third_party/flash-linear-attention-npu/fla/ops/ascendc/kda/kda_gate_cumsum/op_kernel/kda_gate_cumsum_kernel.h
-recursive-include third_party/flash-linear-attention-npu/fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_fwd_h *.h *.hpp *.cpp
-recursive-include third_party/flash-linear-attention-npu/fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_gated_delta_rule_fwd_h/op_kernel *.h *.hpp
-recursive-include third_party/flash-linear-attention-npu/fla/ops/ascendc/common/kernel_utils *.h *.hpp
-recursive-include third_party/flash-linear-attention-npu/common/include/tiling_base *.h
-include third_party/flash-linear-attention-npu/LICENSE
-include third_party/flash-linear-attention-npu/NOTICE
-include third_party/flash-linear-attention-npu/LICENSES/CANN-Open-Software-License-Agreement-Version-2.0.txt

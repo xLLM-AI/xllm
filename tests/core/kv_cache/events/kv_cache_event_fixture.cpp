@@ -24,9 +24,9 @@ limitations under the License.
 
 #include "core/framework/config/kv_cache_config.h"
 #include "core/kv_cache/block/block_manager_impl.h"
+#include "core/kv_cache/block/composite_block_manager.h"
 #include "core/kv_cache/events/kv_cache_event_publisher.h"
 #include "core/kv_cache/manager/block_manager_pool.h"
-#include "core/kv_cache/manager/composite_block_manager.h"
 
 namespace {
 
@@ -42,6 +42,10 @@ class FixtureBlockManagerPool final : public xllm::BlockManagerPool {
 
   bool publisher_healthy() const {
     return event_publisher_ && event_publisher_->healthy();
+  }
+
+  const std::shared_ptr<xllm::KVCacheEventJournal>& event_journal() const {
+    return options_.event_journal();
   }
 
   void stop_publisher() { event_publisher_.reset(); }
@@ -64,7 +68,7 @@ int main(int argc, char** argv) {
     options.num_blocks(64).block_size(2).model_id("fixture").kv_events_config(
         argv[1]);
     target_pool = std::make_unique<FixtureBlockManagerPool>(options);
-    journal = target_pool->options().event_journal();
+    journal = target_pool->event_journal();
   } else {
     publisher = std::make_unique<xllm::KVCacheEventPublisher>(
         journal, nlohmann::json::parse(argv[1]), "fixture", /*dp_size=*/2);
@@ -124,11 +128,10 @@ int main(int argc, char** argv) {
       CHECK_EQ(blocks.size(), 1);
       draft->cache(std::vector<int32_t>{700, 701}, blocks);
       draft->deallocate(blocks);
-      std::cout << nlohmann::json(
-                       {{"draft_journal_attached",
-                         draft_pool->options().event_journal() != nullptr},
-                        {"draft_publisher_healthy",
-                         draft_pool->publisher_healthy()}})
+      std::cout << nlohmann::json({{"draft_journal_attached",
+                                    draft_pool->event_journal() != nullptr},
+                                   {"draft_publisher_healthy",
+                                    draft_pool->publisher_healthy()}})
                        .dump()
                 << std::endl;
       continue;

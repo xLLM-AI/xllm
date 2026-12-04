@@ -17,9 +17,16 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include <boost/algorithm/string/case_conv.hpp>
+
 #include "core/common/prefill_policy.h"
 #include "core/framework/config/execution_config.h"
+#include "core/framework/config/kv_cache_config.h"
+#include "core/framework/config/load_config.h"
+#include "core/framework/config/model_config.h"
+#include "core/framework/config/parallel_config.h"
 #include "core/framework/config/speculative_config.h"
+#include "core/framework/model/model_type.h"
 #include "core/platform/platform.h"
 
 namespace xllm {
@@ -48,20 +55,83 @@ void Options::resolve_prefill_options() {
   }
 }
 
+void Options::validate(std::string_view model_type,
+                       std::string_view model_impl) {
+  if (ExecutionConfig::get_instance().enable_attn_dp_weight_sharding() &&
+      ModelConfig::is_python_model_impl(model_impl)) {
+    CHECK(is_glm5_2_family(model_type))
+        << "--enable_attn_dp_weight_sharding only supports Python GLM MLA "
+           "models";
+  }
+}
+
 void Options::validate(std::string_view model_type) const {
+  const auto& model_impl = ModelConfig::get_instance().model_impl();
+  validate(model_type, model_impl);
+
   const auto& draft_path = draft_model_path();
   const bool has_draft_model = draft_path && !draft_path->empty();
   const auto& algorithm = speculative_algorithm();
-  CHECK(has_draft_model || SpeculativeConfig::is_suffix_algorithm(algorithm) ||
-        (num_speculative_tokens() == 0 &&
-         !SpeculativeConfig::is_block_diffusion_algorithm(algorithm)))
-      << algorithm << " speculative decoding requires --draft_model.";
+  if (num_speculative_tokens() > 0) {
+    if (SpeculativeConfig::is_block_diffusion_algorithm(algorithm)) {
+      CHECK(Platform::is_npu())
+          << algorithm << " block-diffusion draft is not supported on "
+          << Platform::type_str() << ".";
+      CHECK(cp_size() <= 1 || is_deepseek_v4_family(model_type))
+          << "Block-diffusion speculative decoding does not support "
+             "context parallelism (cp_size > 1).";
+    }
+    if (!SpeculativeConfig::is_suffix_algorithm(algorithm)) {
+      CHECK(has_draft_model)
+          << algorithm << " speculative decoding requires --draft_model.";
+      CHECK(!LoadConfig::get_instance().enable_vmm_weights())
+          << "Virtual weight memory does not support an external "
+             "speculative draft engine.";
+      CHECK(!KVCacheConfig::get_instance().enable_vmm_kvcache() ||
+            (SpeculativeConfig::is_mtp_algorithm(algorithm) &&
+             !enable_disagg_pd() && instance_role() == InstanceRole::DEFAULT))
+          << "Virtual KV cache supports co-located MTP target and draft "
+             "engines only; PD is unsupported.";
+    }
+  } else if (has_draft_model ||
+             !SpeculativeConfig::is_mtp_algorithm(algorithm) ||
+             enable_probabilistic_draft()) {
+    LOG(WARNING)
+        << "num_speculative_tokens=0; speculative decoding is disabled.";
+  }
+
+  const int32_t layerwise_split_size =
+      ParallelConfig::get_instance().layerwise_split_size();
+  if (ModelConfig::is_python_model_impl(model_impl) &&
+      (layerwise_split_size > 1 || dp_size() > 1)) {
+    const auto& execution = ExecutionConfig::get_instance();
+    std::string graph_backend =
+        boost::algorithm::to_lower_copy(execution.python_graph_backend());
+    bool eager = graph_backend.empty() || graph_backend == "off" ||
+                 graph_backend == "none" || graph_backend == "0";
+    if (eager && Platform::is_npu() && execution.enable_graph()) {
+      graph_backend = "aclgraph";
+      eager = false;
+    }
+    if (layerwise_split_size > 1) {
+      CHECK_EQ(model_type, "glm_moe_dsa")
+          << "Python layerwise split is supported only for GLM5.2";
+      CHECK(eager) << "Python GLM5.2 layerwise split requires eager execution; "
+                      "graph backend '"
+                   << graph_backend << "' is not supported.";
+    } else {
+      CHECK(eager || graph_backend == "cudagraphs" ||
+            graph_backend == "aclgraph")
+          << "Python data parallel graph execution supports cudagraphs and "
+             "aclgraph only";
+    }
+  }
 
   if (model_type == "deepseek_v41") {
     CHECK(!enable_kvcache_store() && host_blocks_factor() <= 1.0)
         << "DeepSeek-V4.1 does not support KV cache Store or host offload: "
            "restore for the grouped KV (C1/C2) is not implemented.";
-    CHECK(num_speculative_tokens() == 0 && !has_draft_model)
+    CHECK_EQ(num_speculative_tokens(), 0)
         << "DeepSeek-V4.1 does not support speculative decoding: grouped KV "
            "(C1/C2) is not implemented in the speculative path.";
     CHECK(!enable_disagg_pd())
@@ -73,11 +143,13 @@ void Options::validate(std::string_view model_type) const {
 std::string Options::to_string() const {
   std::stringstream ss;
   ss << "Options: [";
-  ss << "model_path: " << model_path()
+  ss << "model_path: " << model_path() << ", random_seed: " << random_seed()
      << ", extension_impl: " << extension_impl()
      << ", draft_model_path: " << draft_model_path().value_or("null")
      << ", backend: " << backend()
      << ", limit_image_per_prompt: " << limit_image_per_prompt()
+     << ", audio_max_upload_file_mb: " << audio_max_upload_file_mb()
+     << ", audio_max_decode_duration_s: " << audio_max_decode_duration_s()
      << ", block_size: " << block_size()
      << ", max_cache_size: " << max_cache_size()
      << ", max_memory_utilization: " << max_memory_utilization()

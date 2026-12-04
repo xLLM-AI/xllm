@@ -160,6 +160,26 @@ TEST_P(RuntimeOptionsCreatorTest, ConcurrencyLimitUsesInstanceOptions) {
   }
 }
 
+TEST_P(RuntimeOptionsCreatorTest, RandomSeedUsesAnIndependentInstanceSnapshot) {
+  ExecutionConfig& config = ExecutionConfig::get_instance();
+  for (const int32_t seed : {-1, 0, 42}) {
+    SCOPED_TRACE(seed);
+    options_.random_seed(seed);
+    config.random_seed(101);
+
+    const runtime::Options first = create_runtime_options(options_, {});
+    options_.random_seed(202);
+    config.random_seed(303);
+
+    Options second_options;
+    second_options.backend(GetParam()).random_seed(404);
+    const runtime::Options second = create_runtime_options(second_options, {});
+
+    EXPECT_EQ(first.random_seed(), seed);
+    EXPECT_EQ(second.random_seed(), 404);
+  }
+}
+
 TEST_P(RuntimeOptionsCreatorTest, DpFairTokenBudgetUsesInstanceOptions) {
   for (const bool enabled : {false, true}) {
     SCOPED_TRACE(enabled);

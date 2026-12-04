@@ -96,6 +96,7 @@ struct LlmAttentionHostInput final {
   torch::Tensor shared_full_slot_mapping;
   int32_t shared_full_read_padding_page = 0;
 
+  bool is_causal = true;
   const int32_t* graph_q_seq_lens_data = nullptr;
   const int32_t* graph_kv_seq_lens_data = nullptr;
 };
@@ -115,6 +116,7 @@ struct VlmAttentionHostInput final {
   torch::Tensor shared_full_slot_mapping;
   int32_t shared_full_read_padding_page = 0;
 
+  bool is_causal = true;
   const int32_t* graph_q_seq_lens_data = nullptr;
   const int32_t* graph_kv_seq_lens_data = nullptr;
 };
@@ -316,7 +318,8 @@ inline void fill_request_layout(
   util::fill_query_start_loc(starts, batch.num_scheduled_tokens);
 }
 
-struct BatchInputMeta {
+class BatchInputMeta {
+ public:
   BatchForwardType batch_forward_type;
   int32_t num_sequences = 0;
   int32_t actual_num_sequences = 0;
@@ -324,11 +327,13 @@ struct BatchInputMeta {
   int32_t q_max_seq_len = 0;
   int32_t num_speculative_tokens = 0;
   ExecutionBatchMetadata execution_batch;
-  // Physical KV rows per request, independent of attention mask semantics.
-  bool decode_kv_per_request = false;
   uint64_t batch_id = 0;
   bool requires_host_restore = false;
   bool is_graph_warmup = false;
+
+  bool is_multi_token_decode() const {
+    return batch_forward_type.is_decode() && q_max_seq_len > 1;
+  }
 };
 
 class LlmEmbeddingInput final {

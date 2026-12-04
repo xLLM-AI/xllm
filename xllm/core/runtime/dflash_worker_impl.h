@@ -21,7 +21,6 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "core/framework/batch/decode_input_builder.h"
 #include "core/framework/speculative/embedding_cache.h"
 #include "core/kv_cache/transfer/kv_transfer.h"
 #include "core/util/tensor_helper.h"
@@ -43,7 +42,6 @@ class DFlashWorkerImpl : public DraftModelSpecWorkerImpl<LlmForwardInput> {
                   MasterStatus master_status) override;
 
  protected:
-  void apply_target_model_overrides(ModelArgs& args) const override;
   std::optional<ForwardOutput> step_prefill(
       const LlmForwardInput& input) override;
 
@@ -68,6 +66,9 @@ class DFlashWorkerImpl : public DraftModelSpecWorkerImpl<LlmForwardInput> {
                                                ForwardOutput target_output,
                                                SampleOutput val_output);
 
+  virtual bool prepare_draft_padding_tokens(LlmForwardInput& query_input);
+  virtual torch::Tensor build_draft_logits_indices(int32_t num_requests) const;
+
   void prepare_query_inputs(LlmForwardInput& query_input);
   void prepare_validate_inputs(const LlmForwardInput& input,
                                LlmForwardInput& validate_input);
@@ -89,8 +90,6 @@ class DFlashWorkerImpl : public DraftModelSpecWorkerImpl<LlmForwardInput> {
   bool target_is_hybrid_recurrent_ = false;
 
  private:
-  DecodeExpansionOptions decode_options_;
-  bool draft_needs_dummy_tokens_ = false;
   CachedDeviceIndices draft_logits_indices_;
 };
 

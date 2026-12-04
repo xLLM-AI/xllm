@@ -52,7 +52,8 @@ cc_library(
     :tilelang_kernels
     xllm_ops
     nnopbase
-    opapi
+    # The monolithic opapi duplicates CANN 9.3 split-library metadata at exit.
+    opapi_nn
     :platform
     platform_npu
 )

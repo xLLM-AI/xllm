@@ -164,7 +164,6 @@ class WorkerImpl {
       bool is_prefill) const;
 
   bool uses_npu_dp_ep_padding() const;
-  bool use_prefill_dp_ep_padding(const BatchInputMeta& meta) const;
   void prepare_dp_ep_padding(const ModelParamsView& params) const;
 #endif
 
@@ -411,7 +410,6 @@ class WorkerImpl {
 #if defined(USE_NPU)
   void prepare_mla_prefixcache_inputs(const ModelParamsView& input_params);
 #endif
-  bool use_chunked_decode_attention(const BatchInputMeta& meta) const;
 
  protected:
   // runtime options

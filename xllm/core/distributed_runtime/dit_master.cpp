@@ -39,10 +39,9 @@ namespace xllm {
 
 DiTMaster::DiTMaster(const Options& options) : Master(options) {
   const std::optional<std::string> cp_error = validate_context_parallel_config(
-      options_, EngineType::DIT, /*model_type=*/"", options_.nnodes());
+      options_, /*engine_type=*/EngineType::DIT, /*model_type=*/"");
   CHECK(!cp_error.has_value()) << cp_error.value();
-  validate_layerwise_split_size_startup_config(
-      options_, /*model_type=*/"", options_.nnodes());
+  validate_layerwise_split_size_startup_config(options_, /*model_type=*/"");
   CHECK(!options_.enable_disagg_pd())
       << "Disaggregated PD is not supported by the DiT engine.";
   CHECK(options_.host_blocks_factor() <= 1.0)
@@ -59,6 +58,7 @@ DiTMaster::DiTMaster(const Options& options) : Master(options) {
   runtime::Options engine_options;
   engine_options.model_path(options_.model_path())
       .model_id(options_.model_id())
+      .random_seed(options_.random_seed())
       .model_impl(model_impl)
       .extension_impl(options_.extension_impl())
       .devices(devices_)

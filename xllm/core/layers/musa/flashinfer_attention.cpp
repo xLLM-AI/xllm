@@ -444,11 +444,6 @@ void FlashInferAttentionImpl::prefill_forward(
     return;
   }
 
-  std::string backend = xllm::kernel::musa::determine_attention_backend(
-      /*pos_encoding_mode=*/0,
-      /*use_fp16_qk_reduction=*/false,
-      use_custom_mask);
-
   if (attn_metadata.enable_cuda_graph) {
     CHECK(attn_metadata.plan_info->plan_info.defined())
         << "plan_info plan_info should not be null when enable_cuda_graph is "
@@ -456,17 +451,13 @@ void FlashInferAttentionImpl::prefill_forward(
     VLOG(kGraphExecutorLogVerboseLevel)
         << "no need to update plan_info for CUDA graph";
   } else {
-    musa::flashinfer::update_prefill_plan_info(attn_metadata.plan_info,
-                                               backend,
-                                               attn_metadata,
+    musa::flashinfer::update_prefill_plan_info(attn_metadata,
                                                query.scalar_type(),
                                                key.scalar_type(),
                                                output.scalar_type(),
                                                head_size_,
-                                               head_size_,
                                                num_heads_,
-                                               num_kv_heads_,
-                                               attn_metadata.enable_cuda_graph);
+                                               num_kv_heads_);
   }
 
   xllm::kernel::musa::batch_prefill(attn_metadata.plan_info->uri,
@@ -500,11 +491,6 @@ void FlashInferAttentionImpl::chunked_prefill_forward(
     block_size = k_cache.size(1);
   }
 
-  // NOTE: we only support "fa2" backend for BatchPrefillWithPagedKvcacheKernel
-  // for flashinfer v0.6.2, because it would cause performance degradation if
-  // using "fa3" backend.
-  std::string backend = "fa2";
-
   if (attn_metadata.enable_cuda_graph) {
     CHECK(attn_metadata.plan_info->plan_info.defined())
         << "plan_info plan_info should not be null when enable_cuda_graph is "
@@ -512,26 +498,15 @@ void FlashInferAttentionImpl::chunked_prefill_forward(
     VLOG(kGraphExecutorLogVerboseLevel)
         << "no need to update plan_info for CUDA graph";
   } else {
-    musa::flashinfer::update_chunked_prefill_plan_info(
-        attn_metadata.plan_info,
-        backend,
-        attn_metadata,
-        query.scalar_type(),
-        key.scalar_type(),
-        output.scalar_type(),
-        head_size_,
-        head_size_,
-        num_heads_,
-        num_kv_heads_,
-        block_size,
-        sliding_window_,
-        attn_metadata.enable_cuda_graph);
-  }
-
-  std::optional<torch::Tensor> qo_indptr_arg;
-  if (attn_metadata.qo_indptr.has_value() &&
-      attn_metadata.qo_indptr->defined()) {
-    qo_indptr_arg = attn_metadata.qo_indptr;
+    musa::flashinfer::update_chunked_prefill_plan_info(attn_metadata,
+                                                       query.scalar_type(),
+                                                       key.scalar_type(),
+                                                       output.scalar_type(),
+                                                       head_size_,
+                                                       num_heads_,
+                                                       num_kv_heads_,
+                                                       block_size,
+                                                       sliding_window_);
   }
 
   xllm::kernel::musa::batch_chunked_prefill(
@@ -549,7 +524,7 @@ void FlashInferAttentionImpl::chunked_prefill_forward(
       scale_,
       output,
       output_lse,
-      qo_indptr_arg,
+      attn_metadata.qo_indptr,
       fa3_metadata.paged_kv_indptr_host,
       fa3_metadata.paged_kv_indices_host,
       fa3_metadata.paged_kv_last_page_len_host);
@@ -706,11 +681,6 @@ void FlashInferAttentionImpl::decoder_forward(
     block_size = k_cache.size(1);
   }
 
-  // NOTE: we only support "fa2" backend for BatchPrefillWithPagedKvcacheKernel
-  // for flashinfer v0.6.2, because it would cause performance degradation if
-  // using "fa3" backend.
-  std::string backend = "fa2";
-
   if (decode_attn.enable_cuda_graph) {
     CHECK(decode_attn.plan_info->plan_info.defined())
         << "plan_info plan_info should not be null when enable_cuda_graph is "
@@ -718,20 +688,15 @@ void FlashInferAttentionImpl::decoder_forward(
     VLOG(kGraphExecutorLogVerboseLevel)
         << "no need to update plan_info for CUDA graph";
   } else {
-    musa::flashinfer::update_decode_plan_info(decode_attn.plan_info,
-                                              backend,
-                                              decode_attn,
+    musa::flashinfer::update_decode_plan_info(decode_attn,
                                               query.scalar_type(),
                                               key.scalar_type(),
                                               output.scalar_type(),
                                               head_size_,
-                                              head_size_,
                                               num_heads_,
                                               num_kv_heads_,
                                               block_size,
-                                              sliding_window_,
-                                              decode_attn.enable_cuda_graph,
-                                              decode_use_tensor_core_);
+                                              sliding_window_);
   }
 
   xllm::kernel::musa::batch_decode(decode_attn.plan_info->uri,

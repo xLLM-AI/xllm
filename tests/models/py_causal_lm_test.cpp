@@ -273,12 +273,10 @@ TEST(PyCausalLMConfigBridgeTest, PreservesBlockDraftWindowEnablement) {
   };
   const WindowCase cases[] = {
       {"dflash2", std::nullopt, 8, false},
-      {"dflash2", true, 8, false},
       {"dflash2", false, 8, false},
       {"dflash2", std::nullopt, 8, true},
       {"dflash2", false, 8, true},
       {"dspark", std::nullopt, 8, true},
-      {"dspark", true, 8, true},
       {"dspark", false, 8, true},
       {"dspark", std::nullopt, std::nullopt, true},
       {"dspark", std::nullopt, 0, true},
@@ -322,10 +320,10 @@ TEST(PyCausalLMConfigBridgeTest, PreservesBlockDraftWindowEnablement) {
     }
     ModelArgs args;
     ASSERT_TRUE(load_hf_model_args(model_path, /*backend=*/"llm", &args));
-    const bool expected_enabled = test.enabled.value_or(
-        !draft_type.empty() && test.window.value_or(0) > 0);
     const int32_t expected_window =
-        expected_enabled ? test.window.value_or(0) : 0;
+        test.enabled.value_or(/*default_value=*/true)
+            ? test.window.value_or(/*default_value=*/0)
+            : 0;
     EXPECT_EQ(args.sliding_window(), expected_window);
     if (draft_type.empty()) {
       continue;
@@ -351,11 +349,6 @@ TEST(PyCausalLMConfigBridgeTest, PreservesBlockDraftWindowEnablement) {
                                    .attr("from_dict")(model.config_dict());
     EXPECT_EQ(python_config.attr("sliding_window").cast<int32_t>(),
               expected_window);
-    if (is_dflash2 && expected_window == 0) {
-      EXPECT_THROW(python_config.attr("validate")(), py::error_already_set);
-    } else {
-      python_config.attr("validate")();
-    }
   }
 }
 

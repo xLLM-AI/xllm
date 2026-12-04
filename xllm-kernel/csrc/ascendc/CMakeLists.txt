@@ -80,6 +80,7 @@ list(APPEND op_definitions
     ${sparse_attention_definitions}
 )
 if("ascend910b" IN_LIST ASCEND_COMPUTE_UNIT OR "ascend910_93" IN_LIST ASCEND_COMPUTE_UNIT)
+    add_subdirectory(fabric_block_copy)
     list(APPEND op_definitions
         "${moe_routing_host}/moe_init_routing_v3_def.cpp"
         "${recurrent_gdn_host}/recurrent_gated_delta_rule_def.cpp"
@@ -162,7 +163,6 @@ foreach(component IN LISTS native_components)
         list(APPEND native_api "${ASCEND_AUTOGEN_PATH}/aclnn_xllm_kernel_${component}.cpp")
     endif()
 endforeach()
-include("${xllm_kernel_root}/cmake/kda/sources.cmake")
 npu_op_code_gen(
     SRC ${op_definitions}
     PACKAGE ${vendor}
@@ -172,7 +172,6 @@ foreach(component IN LISTS sparse_attention_components)
     list(APPEND sparse_attention_api "${ASCEND_AUTOGEN_PATH}/aclnn_xllm_kernel_${component}.cpp")
 endforeach()
 npu_op_library(cust_opapi ACLNN
-    ${kda_api}
     "${gamma_host}/op_api/aclnn_gamma_add_rms_norm.cpp"
     "${gamma_host}/op_api/gamma_add_rms_norm.cpp"
     "${ASCEND_AUTOGEN_PATH}/aclnn_xllm_kernel_layer_norm_fwd.cpp"
@@ -208,14 +207,13 @@ npu_op_library(cust_opapi ACLNN
     ${a2_aclnn_sources}
 )
 target_include_directories(cust_opapi PRIVATE
-    "${kda_root}"
     "${xllm_kernel_root}"
     "${ASCEND_CANN_PACKAGE_PATH}/include/aclnn"
     "${ASCEND_CANN_PACKAGE_PATH}/pkg_inc/aicpu"
     "${ASCEND_AUTOGEN_PATH}"
 )
 target_link_libraries(cust_opapi PRIVATE
-    "${ASCEND_CANN_PACKAGE_PATH}/lib64/libopapi.so"
+    "${ASCEND_CANN_PACKAGE_PATH}/lib64/libopapi_math.so"
     "${ASCEND_CANN_PACKAGE_PATH}/lib64/libnnopbase.so"
 )
 
@@ -227,7 +225,6 @@ npu_op_library(cust_op_proto GRAPH
     "${sas_metadata}/op_graph/sparse_attn_sharedkv_metadata_proto.cpp"
 )
 npu_op_library(cust_optiling TILING
-    ${kda_tiling}
     ${op_definitions}
     "${gamma_host}/gamma_add_rms_norm_infershape.cpp"
     "${gamma_host}/gamma_add_rms_norm_tiling.cpp"
@@ -286,7 +283,6 @@ foreach(target cust_optiling cust_op_proto)
     target_link_libraries(${target} PRIVATE "${ASCEND_CANN_PACKAGE_PATH}/lib64/libops_base.so")
 endforeach()
 target_include_directories(cust_optiling PRIVATE
-    "${kda_root}"
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${xllm_kernel_root}"
     "${qli}/op_host"
@@ -481,22 +477,7 @@ if("dispatch_gmm_combine_decode" IN_LIST native_components)
         OPTIONS --cce-auto-sync=off -Wno-deprecated-declarations -Werror -DASCENDC_DUMP=0
         "-I${mc2_catlass}")
 endif()
-set(kda_op_types XllmKernelChunkKdaFwd XllmKernelRecurrentKda XllmKernelChunkKdaFwdPrepare XllmKernelChunkKdaFwdFinalize XllmKernelChunkFwdH)
-foreach(component op_type IN ZIP_LISTS kda_components kda_op_types)
-    npu_op_kernel_sources(ascendc_kernels OP_TYPE ${op_type}
-        KERNEL_DIR ${component}/op_kernel KERNEL_FILE xllm_kernel_${component}.cpp)
-    npu_op_kernel_options(ascendc_kernels ${op_type}
-        OPTIONS --cce-auto-sync=off -Wno-deprecated-declarations -Wno-error
-        "-I${kda_root}" "-I${xllm_kernel_root}" "-I${mc2_catlass}")
-endforeach()
-if("ascend950" IN_LIST ASCEND_COMPUTE_UNIT)
-    foreach(op_type XllmKernelChunkKdaFwd XllmKernelChunkKdaFwdFinalize)
-        npu_op_kernel_options(ascendc_kernels ${op_type} OPTIONS -DENABLE_CV_COMM_VIA_SSBUF=true)
-    endforeach()
-    npu_op_kernel_options(ascendc_kernels XllmKernelRecurrentKda
-        OPTIONS -mllvm -cce-aicore-dcci-before-kernel-end=false)
-endif()
-npu_op_kernel_library(ascendc_kernels SRC_BASE "${kda_source}" TILING_LIBRARY cust_optiling)
+npu_op_kernel_library(ascendc_kernels SRC_BASE "${CMAKE_CURRENT_SOURCE_DIR}" TILING_LIBRARY cust_optiling)
 
 include("${CMAKE_CURRENT_SOURCE_DIR}/aicpu.cmake")
 

@@ -324,16 +324,15 @@ void SpeculativeWorkerImpl<TargetInput>::prepare_validate_inputs(
   validate_input.skip_sampling_for_logits_only = true;
   auto& input_params = validate_input.input_params;
   const int32_t num_val_tokens = options_.num_speculative_tokens() + 1;
-  const auto batch_ctx = make_decode_batch_context(input);
-
-  const DecodeExpansionOptions decode_options{
-      {.query_width = num_val_tokens,
-       .per_request = !expand_decode_metadata_per_token},
-      options_.block_size()};
-  DecodeBuildBuffers buf = expand_decode_inputs(batch_ctx, decode_options);
+  DecodeBuildBuffers buf = expand_decode_inputs(
+      input,
+      num_val_tokens,
+      options_.block_size(),
+      /*retain_query_blocks=*/!expand_decode_metadata_per_token);
   if (!host_draft_tokens.empty()) {
     const int32_t num_draft_tokens = num_val_tokens - 1;
-    for (int32_t sequence_index = 0; sequence_index < batch_ctx.num_requests;
+    for (int32_t sequence_index = 0;
+         sequence_index < input.input_params.meta.num_sequences;
          ++sequence_index) {
       std::copy_n(
           host_draft_tokens.begin() + sequence_index * num_draft_tokens,
@@ -341,12 +340,12 @@ void SpeculativeWorkerImpl<TargetInput>::prepare_validate_inputs(
           buf.out_token_ids.begin() + sequence_index * num_val_tokens + 1);
     }
   }
-  build_decode_input(validate_input, buf, decode_options, device_);
+  build_decode_input(validate_input, buf, device_);
 
   validate_input.sampling_params.logits_indices() =
       arange_indices(validate_input.token_ids.numel(), device_);
 
-  scale_decode_parallel_token_counts(input_params, decode_options.query_width);
+  scale_decode_parallel_token_counts(input_params, num_val_tokens);
 }
 
 template class SpeculativeWorkerImpl<LlmForwardInput>;

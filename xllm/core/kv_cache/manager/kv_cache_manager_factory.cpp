@@ -22,16 +22,16 @@ limitations under the License.
 
 #include "core/common/prefill_policy.h"
 #include "core/distributed_runtime/distributed_vmm_coordinator.h"
-#include "core/kv_cache/block/block_utils.h"
 #include "core/kv_cache/layout/cache_partition_builder.h"
 #include "core/kv_cache/layout/kv_cache_capacity.h"
 #include "core/kv_cache/layout/static_kv_layout.h"
 #include "core/kv_cache/layout/vmm_kv_layout.h"
-#include "core/kv_cache/manager/hierarchy_block_manager_pool.h"
+#include "core/kv_cache/manager/block_manager_pool.h"
 #include "core/kv_cache/storage/host_cache_layout.h"
 #include "core/kv_cache/storage/vmm_kv_page_allocator_impl.h"
 #include "core/util/tensor_helper.h"
 #include "core/util/tensor_options.h"
+#include "core/util/utils.h"
 
 namespace xllm {
 
@@ -88,9 +88,9 @@ KVCacheManagerFactoryResult KVCacheManagerFactory::create(
   if (shape.has_grouped_cache_layout()) {
     options.grouped_partitions(build_grouped_cache_partitions(
         model_id, kv_cache_capacity, model_args, dtype, options.block_size()));
-    const auto& window = options.grouped_partitions().front();
-    options.swa_blocks_per_seq(static_cast<uint32_t>(
-        get_swa_blocks_per_seq(window.window_size(), physical_block_size)));
+    options.swa_blocks_per_seq(static_cast<uint32_t>(util::ceil_div<int64_t>(
+        options.grouped_partitions().front().sliding_window(),
+        physical_block_size)));
     CHECK_LE(kv_cache_capacity.swa_count(),
              static_cast<int64_t>(std::numeric_limits<uint32_t>::max()));
     options.swa_num_blocks(
@@ -220,22 +220,17 @@ KVCacheManagerFactoryResult KVCacheManagerFactory::create(
         .num_blocks(static_cast<uint32_t>(usable_blocks));
     page_allocator = &allocator;
   }
-  std::unique_ptr<KVCacheManager> manager;
   if (options.enable_host_offload()) {
     CHECK(transfer_coordinator != nullptr)
-        << "KV cache transfer coordinator is required for host-offload KV "
-           "cache manager";
-    manager = std::make_unique<HierarchyBlockManagerPool>(
-        options,
-        std::move(transfer_coordinator),
-        dp_size,
-        page_allocator,
-        std::move(paged_partition),
-        std::move(recurrent_partition));
-  } else {
-    manager = std::make_unique<BlockManagerPool>(
-        options, dp_size, page_allocator, paged_partition, recurrent_partition);
+        << "Host cache requires a KV cache transfer coordinator";
   }
+  auto manager =
+      std::make_unique<BlockManagerPool>(options,
+                                         dp_size,
+                                         page_allocator,
+                                         paged_partition,
+                                         recurrent_partition,
+                                         std::move(transfer_coordinator));
 
   return KVCacheManagerFactoryResult{std::move(manager), std::move(shape)};
 }

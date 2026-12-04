@@ -42,10 +42,6 @@ class ExpandedDecodeMetadataBuilder final {
       std::vector<int32_t> expanded_host_kv_seq_lens,
       int32_t block_size);
 
-  static std::vector<int32_t> build_tokenwise_kv_seq_lens(
-      const std::vector<int32_t>& q_seq_lens,
-      const std::vector<int32_t>& kv_seq_lens);
-
   static void reset_expanded_decode_metadata(ModelParamsView target);
 
   static bool update_expanded_decode_host_metadata(ModelParamsView target);

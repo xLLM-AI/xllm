@@ -783,6 +783,22 @@ bool RequestParams::verify_params(OutputCallback callback) const {
   return true;
 }
 
+bool RequestParams::thinking_enabled(
+    const std::optional<std::string>& reasoning_parser) const {
+  if (!chat_template_kwargs.contains("enable_thinking") &&
+      !chat_template_kwargs.contains("thinking")) {
+    return reasoning_parser && !reasoning_parser->empty();
+  }
+  bool enabled = false;
+  for (const char* key : {"enable_thinking", "thinking"}) {
+    const auto it = chat_template_kwargs.find(key);
+    if (it != chat_template_kwargs.end() && it->is_boolean()) {
+      enabled = enabled || it->get<bool>();
+    }
+  }
+  return enabled;
+}
+
 RequestSamplingParam RequestParams::to_sampling_param(size_t best_of) const {
   RequestSamplingParam sampling_param;
   sampling_param.frequency_penalty = frequency_penalty;

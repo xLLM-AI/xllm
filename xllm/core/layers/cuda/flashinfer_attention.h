@@ -70,6 +70,7 @@ class FlashInferAttentionImpl : public BaseAttentionImpl {
                        const torch::Tensor& v_cache);
 
  private:
+  const bool decode_use_tensor_core_;
   torch::Tensor float_workspace_buffer_;
   torch::Tensor int_workspace_buffer_;
 };

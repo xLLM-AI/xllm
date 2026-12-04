@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "core/kv_cache/manager/composite_block_manager.h"
+#include "core/kv_cache/block/composite_block_manager.h"
 
 #include <gtest/gtest.h>
 
@@ -34,7 +34,6 @@ limitations under the License.
 #include "core/framework/block/embedding_block_manager.h"
 #include "core/framework/block/vmm_kv_block_manager.h"
 #include "core/kv_cache/block/block_manager_impl.h"
-#include "core/kv_cache/block/block_utils.h"
 #include "core/kv_cache/block/concurrent_block_manager_impl.h"
 #include "core/kv_cache/block/linear_state_block_manager.h"
 #include "core/kv_cache/block/sliding_window_block_manager.h"
@@ -43,6 +42,7 @@ limitations under the License.
 #include "core/kv_cache/manager/block_manager_pool.h"
 #include "core/kv_cache/manager/kv_cache_manager.h"
 #include "core/kv_cache/storage/vmm_kv_page_allocator.h"
+#include "core/util/utils.h"
 #include "framework/block/grouped_cache_test_utils.h"
 #include "framework/request/request.h"
 #include "framework/request/sequence.h"
@@ -78,7 +78,7 @@ BlockManager::Options MakeCompositeOptions(uint32_t base_num_blocks,
                                            uint32_t window_size,
                                            uint32_t max_seqs_per_batch) {
   const uint32_t swa_blocks_per_seq =
-      static_cast<uint32_t>(get_swa_blocks_per_seq(window_size, block_size));
+      static_cast<uint32_t>(util::ceil_div<int64_t>(window_size, block_size));
   const uint32_t burst_blocks =
       (kMaxTokensPerBatch + block_size - 1) / block_size;
   const uint32_t swa_num_blocks = swa_blocks_per_seq * max_seqs_per_batch +
@@ -508,7 +508,7 @@ TEST(CompositeBlockManagerTest, AllocateForSequence_DifferentBatchSeqs) {
   const uint32_t window_size = 128;
   const uint32_t max_seqs_per_batch = 4;
   const uint32_t sliding_window_blocks_per_sequence = static_cast<uint32_t>(
-      get_swa_blocks_per_seq(window_size, kBaseBlockSize));
+      util::ceil_div<int64_t>(window_size, kBaseBlockSize));
 
   BlockManager::Options opts = MakeCompositeOptions(
       base_num_blocks, kBaseBlockSize, window_size, max_seqs_per_batch);

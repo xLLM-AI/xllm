@@ -25,6 +25,7 @@ limitations under the License.
 #include "common/macros.h"
 #include "core/kv_cache/layout/cache_capacity_snapshot.h"
 #include "core/kv_cache/layout/cache_growth_requirements.h"
+#include "core/kv_cache/layout/cache_restore.h"
 #include "framework/batch/batch_group.h"
 #include "framework/request/request.h"
 #include "framework/request/sequence.h"
@@ -44,11 +45,6 @@ enum class CacheCapacityCheck : int8_t {
   TOTAL_CAPACITY,
   AVAILABLE_CAPACITY,
   PRESERVE_DECODE_HEADROOM,
-};
-
-struct HostCacheRestorePoint {
-  size_t restore_target_tokens = 0;
-  size_t copy_units = 0;
 };
 
 // Request-cache coordination. Implementations own DP selection and translate
@@ -107,6 +103,10 @@ class KVCacheManager {
 
   // Apply completed prefetches on the scheduler thread before cache admission.
   virtual void drain_prefetch_completions() {}
+
+  // Stop Store reads and retire their callbacks before the admission owner
+  // goes away. Waiting is restricted to shutdown, never a scheduling tick.
+  virtual void shutdown_storage_prefetch() {}
 
   virtual void deallocate(Request* request) = 0;
   virtual void deallocate(std::vector<Sequence*>& sequences) = 0;

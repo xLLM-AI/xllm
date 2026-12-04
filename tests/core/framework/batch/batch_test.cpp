@@ -42,17 +42,17 @@ limitations under the License.
 #include "core/framework/request/request_output.h"
 #include "core/kv_cache/block/block.h"
 #include "core/kv_cache/block/block_manager_impl.h"
-#include "core/kv_cache/block/block_utils.h"
+#include "core/kv_cache/block/composite_block_manager.h"
 #include "core/kv_cache/block/concurrent_block_manager_impl.h"
 #include "core/kv_cache/layout/static_kv_layout.h"
 #include "core/kv_cache/manager/block_manager_pool.h"
-#include "core/kv_cache/manager/composite_block_manager.h"
 #include "core/kv_cache/prefix/block_hasher.h"
 #include "core/kv_cache/storage/kv_cache.h"
 #include "core/transport/shared_memory_transport.h"
 #include "core/util/scope_guard.h"
 #include "core/util/slice.h"
 #include "core/util/tensor_helper.h"
+#include "core/util/utils.h"
 #include "framework/block/grouped_cache_test_utils.h"
 #include "framework/config/service_config.h"
 #include "framework/model/model_args.h"
@@ -4493,7 +4493,7 @@ TEST(BatchTest, OverlapMTPReplacementKeepsCompositeKvBlocks) {
   options.num_blocks(base_num_blocks)
       .block_size(base_block_size)
       .swa_blocks_per_seq(static_cast<uint32_t>(
-          get_swa_blocks_per_seq(window_size, base_block_size)))
+          util::ceil_div<int64_t>(window_size, base_block_size)))
       .swa_num_blocks(20)
       .max_tokens_per_batch(1280)
       .max_seqs_per_batch(max_seqs_per_batch)

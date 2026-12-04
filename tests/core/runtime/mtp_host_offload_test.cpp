@@ -86,7 +86,6 @@ KVCacheCreateOptions make_create_options(const torch::Device& device,
       .block_size(kBlockSize)
       .head_dim(model_args.head_dim())
       .index_head_dim(std::max<int64_t>(model_args.index_head_dim(), 1))
-      .window_size(std::max<int64_t>(model_args.sliding_window(), /*b=*/1))
       .compress_ratios(model_args.compress_ratios());
   return create_options;
 }

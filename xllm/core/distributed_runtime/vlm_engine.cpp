@@ -36,7 +36,6 @@ limitations under the License.
 #include "core/distributed_runtime/distributed_vmm_coordinator.h"
 #include "core/distributed_runtime/kv_capacity_planner.h"
 #include "core/distributed_runtime/worker_step_dispatch.h"
-#include "core/framework/config/execution_config.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/load_config.h"
 #include "core/framework/config/model_config.h"
@@ -70,8 +69,7 @@ void attach_embedding_output_metadata(const ModelArgs& args,
   if (!ModelConfig::get_instance().enable_return_embedding_modality_tags()) {
     return;
   }
-  if (ModelConfig::get_instance().task() == "mm_embed" ||
-      !ModelConfig::get_instance().enable_return_mm_full_embeddings() ||
+  if (!ModelConfig::get_instance().enable_return_mm_full_embeddings() ||
       output.outputs.size() != sequences.size()) {
     return;
   }
@@ -81,7 +79,8 @@ void attach_embedding_output_metadata(const ModelArgs& args,
     auto& sample_output = output.outputs[output_index];
     const auto& embeddings = sample_output.mm_embeddings;
     const auto& sequence = *sequences[output_index];
-    if (embeddings.empty() ||
+    if (sequence.embedding_output_layout() == EmbeddingOutputLayout::PER_ITEM ||
+        embeddings.empty() ||
         !std::all_of(embeddings.begin(),
                      embeddings.end(),
                      [&sequence](const torch::Tensor& embedding) {
@@ -266,7 +265,7 @@ bool VLMEngine::init_model(MasterStatus master_status,
             << model_loader->quant_args();
   LOG(INFO) << "Initializing model with tokenizer args: " << tokenizer_args_;
   LOG(INFO) << "Initializing model with random seed: "
-            << ::xllm::ExecutionConfig::get_instance().random_seed();
+            << options_.random_seed();
 
   if (prepare_model && !prepare_model(*model_loader,
                                       args_.n_layers(),
@@ -290,9 +289,7 @@ bool VLMEngine::init_model(MasterStatus master_status,
   futures.reserve(worker_clients_num_);
   for (auto& worker : worker_clients_) {
     futures.push_back(worker->init_model_async(
-        model_path,
-        ::xllm::ExecutionConfig::get_instance().random_seed(),
-        master_status));
+        model_path, options_.random_seed(), master_status));
   }
   // wait for all futures to complete
   auto results = folly::collectAll(futures).get();

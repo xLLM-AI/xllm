@@ -68,8 +68,8 @@ class AttentionImpl : public torch::nn::Module {
   int64_t head_size_;
   float scale_;
   int64_t num_kv_heads_;
-  bool enable_fia_decode_ = false;
-  ProcessGroup* dcp_group_ = nullptr;
+  bool enable_fia_decode_;
+  ProcessGroup* dcp_group_;
 };
 TORCH_MODULE(Attention);
 

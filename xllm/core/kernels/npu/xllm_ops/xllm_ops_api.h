@@ -250,7 +250,7 @@ sparse_flash_mla_swa_metadata(const torch::Tensor& cu_seqlens_q,
                               int64_t max_kv_len,
                               int64_t num_heads,
                               int64_t page_size,
-                              int64_t visible_window);
+                              int64_t max_swa_kv_len);
 
 torch::Tensor sparse_flash_mla_swa(const torch::Tensor& q,
                                    const torch::Tensor& ori_kv,

@@ -439,19 +439,6 @@ bool load_hf_model_args(const std::filesystem::path& model_weights_path,
       config.contains(/*key=*/"dtype")) {
     config["torch_dtype"] = config["dtype"];
   }
-  for (const char* path : {"/sliding_window",
-                           "/text_config/sliding_window",
-                           "/window_size",
-                           "/text_config/window_size",
-                           "/transformer_layer_config/sliding_window"}) {
-    const nlohmann::json::json_pointer key(path);
-    if (config.contains(key)) {
-      auto& window = config.at(key);
-      if (window.is_number() && window.get<double>() < 0) {
-        window = nullptr;
-      }
-    }
-  }
   lift_speculators_config(config);
   if (!model_args_loader(reader, args)) {
     LOG(ERROR) << "Failed to load model args for model type "
