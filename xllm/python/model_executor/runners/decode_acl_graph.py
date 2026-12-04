@@ -31,8 +31,10 @@ logic:
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
+from functools import partial
 from operator import eq
 from typing import Literal, cast
 
@@ -68,6 +70,7 @@ from xllm.python.model_executor.runners.acl_graph import (
     AclGraphEntry,
     AclGraphRunner,
     StaticGraphAttentionMetadata,
+    device_capture_lock,
 )
 from xllm.python.model_executor.runners.base import ModelExecutionOutput
 from xllm.python.model_executor.runners.decode_cuda_graph import _decode_bucket
@@ -122,6 +125,28 @@ class DecodeAclGraphPreparation:
     expanded: ExpandedDecodeMetadata | None = None
     decode_metadata: DecodeAclGraphMetadata | None = None
     request_layout: RequestDecodeGraphLayout | None = None
+
+
+@dataclass(slots=True)
+class _PreparedStep:
+    """A slot entry the prepare thread filled for one batch, waiting for its execute."""
+
+    batch_id: int
+    entry: AclGraphEntry
+    ready: torch.npu.Event
+
+
+@dataclass(slots=True)
+class _GraphSlot:
+    """Graph entries and the static storage they read, prepared while the other slot replays."""
+
+    graphs: dict[_GraphKey | int, AclGraphEntry]
+    buffers: AclGraphBufferPool
+    workspace_pool: list[torch.Tensor]
+    # Recorded after each replay from this slot once a second slot exists; a fill waits for it.
+    released: torch.npu.Event | None = None
+    prepared: _PreparedStep | None = None
+    lock: threading.Lock = field(default_factory=threading.Lock)
 
 
 def _same_npu_stream(lhs: object, rhs: object) -> bool:
@@ -188,6 +213,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
         *,
         enable_graph_mode_decode_no_padding: bool = False,
         kv_capacity_mode: Literal["host", "device", "fixed_device"] | None = None,
+        enable_double_buffer: bool = False,
     ) -> None:
         super().__init__(model, attention_backend, device)
         self.dp_size = dp_size
@@ -219,10 +245,20 @@ class DecodeAclGraphRunner(AclGraphRunner):
         )
         self._uses_compressed_kpool_tail = False
         self._graphs: dict[_GraphKey | int, AclGraphEntry] = {}
+        self._slots = [_GraphSlot(self._graphs, self._serial_buffers, self._serial_workspace_pool)]
+        # A second slot is filled by the worker's prepare thread during the current replay.
+        # Under DP, resolving a graph key issues a collective that thread must not join,
+        # and capacity graphs exist only from startup.
+        if enable_double_buffer and kv_capacity_mode is None and dp_size == 1:
+            self._slots.append(_GraphSlot({}, AclGraphBufferPool(self.max_batch), []))
+            for slot in self._slots:
+                slot.released = torch.npu.Event()
+        # Index of the slot the latest step replays from; the next step uses the other one.
+        self._active_slot = 0
+        self._slot_lock = threading.Lock()
         self._startup_batch_shapes: set[tuple[int, bool]] = set()
         self._dp_graph_variants: dict[_GraphKey, int] = {}
         self._enable_mega_moe_token_mask = enable_mega_moe_token_mask
-        self._paged_kv_indices_buffer: torch.Tensor | None = None
         self._max_blocks_per_sequence: int = 0
         self._update_done_caller_stream: torch.npu.Stream | None = None
         self._taskless_replay_stream: torch.npu.Stream | None = None
@@ -1127,17 +1163,30 @@ class DecodeAclGraphRunner(AclGraphRunner):
             prepare_kwargs["expanded"] = expanded
         if preparation is not None and preparation.request_layout is not None:
             prepare_kwargs["request_layout"] = preparation.request_layout
-        entry = self._prepare_graph_entry(
-            input_ids,
-            positions,
-            metadata,
-            input_embedding,
-            mtp_topk_indices,
-            graph_key=graph_key,
-            eplb=eplb,
-            input_batch=input_batch,
-            **prepare_kwargs,
+        claimable = (
+            "request_layout" not in prepare_kwargs
+            and expanded is None
+            and input_embedding is None
+            and mtp_topk_indices is None
+            and eplb is None
         )
+        slot_index, entry = self._claim_slot(metadata, claimable)
+        if entry is not None:
+            # The worker writes the sampled tokens only after its prepare call returns.
+            entry.static_input_ids[:batch_size].copy_(input_ids)
+        else:
+            entry = self._prepare_graph_entry(
+                input_ids,
+                positions,
+                metadata,
+                input_embedding,
+                mtp_topk_indices,
+                graph_key=graph_key,
+                eplb=eplb,
+                input_batch=input_batch,
+                slot=slot_index,
+                **prepare_kwargs,
+            )
 
         current_stream = torch.npu.current_stream()
         has_task_updates = bool(entry.graph_tasks)
@@ -1146,6 +1195,9 @@ class DecodeAclGraphRunner(AclGraphRunner):
             replay_stream.wait_stream(current_stream)
         with torch.npu.stream(replay_stream):
             entry.graph.replay()
+            released = self._slots[slot_index].released
+            if released is not None:
+                released.record()
             output = self._slice_output(
                 entry.static_output,
                 batch_size,
@@ -1180,6 +1232,73 @@ class DecodeAclGraphRunner(AclGraphRunner):
             self._update_done_caller_stream = None
         return output
 
+    @property
+    def has_prepared_slots(self) -> bool:
+        """Whether the worker can fill a second slot ahead of each replay."""
+        return len(self._slots) > 1
+
+    def prepare_next_slot(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        metadata: AttentionMetadata,
+    ) -> None:
+        """Fill the next step's slot while the current step still replays.
+
+        The worker calls this on its prepare thread one step ahead of `execute`.
+        Only a plain decode step whose graph the slot already holds is filled;
+        `execute` fills any other step itself.
+        """
+        if metadata.batch_id < 0 or self.execution_metadata_builders or not self.attention_backend.prepares_graph_step:
+            return
+        preparation = self.prepare_execution(input_ids, metadata)
+        if preparation is None or preparation.request_layout is not None or preparation.expanded is not None:
+            return
+        graph_key, _, _ = self._resolve_graph_key(
+            input_ids,
+            preparation.metadata,
+            preparation.padded_batch_size,
+            None,
+            None,
+            None,
+            decode_metadata=preparation.decode_metadata,
+        )
+        # Choosing the slot and taking its lock happen together, so `execute` cannot start filling it in between.
+        with self._slot_lock:
+            slot = self._slots[(self._active_slot + 1) % len(self._slots)]
+            slot.lock.acquire()
+        try:
+            entry = slot.graphs.get(graph_key)
+            # This call can arrive before the previous step reaches `execute`; keep that step's fill.
+            if entry is None or slot.prepared is not None:
+                return
+            torch.npu.current_stream().wait_event(slot.released)
+            self._fill_entry(
+                entry, input_ids, positions, preparation.metadata, None, decode_metadata=preparation.decode_metadata
+            )
+            self.attention_backend.prepare_graph_step(entry.static_metadata, entry.execution_state)
+            ready = torch.npu.Event()
+            ready.record()
+            slot.prepared = _PreparedStep(metadata.batch_id, entry, ready)
+        finally:
+            slot.lock.release()
+
+    def _claim_slot(self, metadata: AttentionMetadata, claimable: bool) -> tuple[int, AclGraphEntry | None]:
+        """Take the next slot, and its entry when the prepare thread already filled it for this batch."""
+        with self._slot_lock:
+            self._active_slot = index = (self._active_slot + 1) % len(self._slots)
+            slot = self._slots[index]
+            # Waits out a fill the prepare thread may still be writing into this slot.
+            with slot.lock:
+                prepared, slot.prepared = slot.prepared, None
+        if prepared is None:
+            return index, None
+        # A discarded fill still writes this slot, so its writes must land first either way.
+        torch.npu.current_stream().wait_event(prepared.ready)
+        if claimable and prepared.batch_id == metadata.batch_id:
+            return index, prepared.entry
+        return index, None
+
     def _prepare_graph_entry(
         self,
         input_ids: torch.Tensor,
@@ -1195,6 +1314,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
         allow_capacity_capture: bool = False,
         input_batch: InputBatch | None = None,
         request_layout: RequestDecodeGraphLayout | None = None,
+        slot: int = 0,
     ) -> AclGraphEntry:
         if request_layout is None and getattr(metadata, "decode_kv_per_request", False):
             preparation = self._prepare_request_execution(input_ids, metadata, input_embedding, mtp_topk_indices)
@@ -1231,7 +1351,9 @@ class DecodeAclGraphRunner(AclGraphRunner):
                 raise ValueError("KV capacity graph key differs from its metadata")
         if request_layout is not None:
             request_layout = replace(request_layout, page_table_capacity=cast("int", graph_key[2]))
-        entry = self._graphs.get(graph_key)
+        # Request-row entries allocate private inputs, so they belong to no particular slot.
+        graphs = self._graphs if request_layout is not None else self._slots[slot].graphs
+        entry = graphs.get(graph_key)
         first_capture = entry is None
         decode_kwargs = {} if decode_metadata is None else {"decode_metadata": decode_metadata}
         if entry is None and capacity_graph and not allow_capacity_capture:
@@ -1268,6 +1390,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
                     expanded_query_lens=None if resolved_spans is None else resolved_spans[1],
                     **({"kv_capacity_pages": cast("int", graph_key[-1])} if capacity_graph else {}),
                     **decode_kwargs,
+                    slot=slot,
                 )
                 # Replay must keep the gather capacity used at capture.
                 entry.static_metadata.dsa_graph_token_capacity = self._token_capacity_bucket(
@@ -1304,7 +1427,8 @@ class DecodeAclGraphRunner(AclGraphRunner):
             entry, entry.static_metadata, replay=not entry.static_metadata.decode_kv_per_request and not first_capture
         )
         if first_capture:
-            self._capture(entry)
+            with device_capture_lock(self.device):
+                self._capture(entry)
             if capture_linear_state:
                 # Capture reads the persistent state indices. Restore real
                 # metadata only after capture, then refresh derived tables in place.
@@ -1321,7 +1445,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
                 )
                 self._bind_graph_input_batch(entry, input_batch)
                 self._prepare_attention(entry, entry.static_metadata, replay=True)
-            self._graphs[graph_key] = entry
+            graphs[graph_key] = entry
         return entry
 
     @staticmethod
@@ -1424,8 +1548,11 @@ class DecodeAclGraphRunner(AclGraphRunner):
         dtype: torch.dtype,
         device: torch.device,
         capacity: int | None = None,
+        slot: int = 0,
     ) -> torch.Tensor:
-        return self._serial_buffers.get(("input", name), shape, dtype=dtype, device=device, capacity=capacity).zero_()
+        return (
+            self._slots[slot].buffers.get(("input", name), shape, dtype=dtype, device=device, capacity=capacity).zero_()
+        )
 
     def _allocate_entry(
         self,
@@ -1439,7 +1566,10 @@ class DecodeAclGraphRunner(AclGraphRunner):
         expanded_query_lens: tuple[int, ...] | None = None,
         decode_metadata: DecodeAclGraphMetadata | None = None,
         kv_capacity_pages: int = 0,
+        slot: int = 0,
     ) -> AclGraphEntry:
+        # Every static input of this entry belongs to this slot's storage.
+        allocate = partial(self._allocate_static_tensor, slot=slot)
         device = input_ids.device
         if expanded is None:
             expanded = self._expanded_verify_view(metadata)
@@ -1450,19 +1580,13 @@ class DecodeAclGraphRunner(AclGraphRunner):
         paged_kv_indptr = decode_metadata.paged_kv_indptr
         paged_kv_indices = decode_metadata.paged_kv_indices
         paged_kv_last_page_len = decode_metadata.paged_kv_last_page_len
-        if self._paged_kv_indices_buffer is None:
+        if not self._max_blocks_per_sequence:
             page_size = self._logical_page_size
             # Reserve the scheduler's lookahead page, including for the MTP
             # draft executor, which reports one decoding token per request.
-            max_blocks_per_sequence = (self.max_model_len + page_size - 1) // page_size + 1
-            self._paged_kv_indices_buffer = torch.zeros(
-                self.max_batch * max_blocks_per_sequence,
-                dtype=paged_kv_indices.dtype,
-                device=device,
-            )
-            self._max_blocks_per_sequence = max_blocks_per_sequence
+            self._max_blocks_per_sequence = (self.max_model_len + page_size - 1) // page_size + 1
 
-        static_block_table = self._allocate_static_tensor(
+        static_block_table = allocate(
             "block_table",
             (padded_batch_size, kv_capacity_pages or self._max_blocks_per_sequence),
             dtype=torch.int32,
@@ -1477,24 +1601,23 @@ class DecodeAclGraphRunner(AclGraphRunner):
         )
 
         entry = AclGraphEntry()
+        entry.slot = slot
         entry.kv_capacity_pages = kv_capacity_pages
         entry.batch_size = padded_batch_size
         entry.static_output = None
         entry.graph_tasks = []
         entry.execution_state = AclGraphExecutionState(
-            {}, serial_workspace_pool=self._serial_workspace_pool, serial_buffers=self._serial_buffers
+            {},
+            serial_workspace_pool=self._slots[slot].workspace_pool,
+            serial_buffers=self._slots[slot].buffers,
         )
         entry.replay_logged = False
-        entry.static_input_ids = self._allocate_static_tensor(
-            "input_ids", (padded_batch_size,), dtype=input_ids.dtype, device=device
-        )
-        entry.static_positions = self._allocate_static_tensor(
-            "positions", (padded_batch_size,), dtype=torch.int32, device=device
-        )
+        entry.static_input_ids = allocate("input_ids", (padded_batch_size,), dtype=input_ids.dtype, device=device)
+        entry.static_positions = allocate("positions", (padded_batch_size,), dtype=torch.int32, device=device)
         entry.static_input_embedding = None
         entry.static_mtp_topk_indices = None
         if mtp_topk_indices is not None:
-            entry.static_mtp_topk_indices = self._allocate_static_tensor(
+            entry.static_mtp_topk_indices = allocate(
                 "mtp_topk_indices",
                 (padded_batch_size, *mtp_topk_indices.shape[1:]),
                 dtype=mtp_topk_indices.dtype,
@@ -1518,27 +1641,33 @@ class DecodeAclGraphRunner(AclGraphRunner):
                 else None
             ),
             fixed_graph_kv_bound=self._fixed_graph_kv_bound,
-            slot_mapping=self._allocate_static_tensor(
+            slot_mapping=allocate(
                 "slot_mapping",
                 (padded_batch_size,),
                 dtype=torch.int32,
                 device=device,
             ),
-            paged_kv_indptr=self._allocate_static_tensor(
+            paged_kv_indptr=allocate(
                 "paged_kv_indptr",
                 (padded_batch_size + 1,),
                 dtype=paged_kv_indptr.dtype,
                 device=device,
                 capacity=self.max_batch + 1,
             ),
-            paged_kv_indices=self._paged_kv_indices_buffer,
-            paged_kv_last_page_len=self._allocate_static_tensor(
+            paged_kv_indices=allocate(
+                "paged_kv_indices",
+                (self.max_batch * self._max_blocks_per_sequence,),
+                dtype=paged_kv_indices.dtype,
+                device=device,
+                capacity=self.max_batch * self._max_blocks_per_sequence,
+            ),
+            paged_kv_last_page_len=allocate(
                 "paged_kv_last_page_len",
                 (padded_batch_size,),
                 dtype=paged_kv_last_page_len.dtype,
                 device=device,
             ),
-            kv_cu_seq_lens=self._allocate_static_tensor(
+            kv_cu_seq_lens=allocate(
                 "kv_cu_seq_lens",
                 (padded_batch_size + 1,),
                 dtype=torch.int32,
@@ -1557,7 +1686,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
             q_seq_lens_host=(
                 torch.tensor(expanded_query_lens or graph_query_lens, dtype=torch.int32) if graph_query_lens else None
             ),
-            linear_state_indices=self._allocate_static_tensor(
+            linear_state_indices=allocate(
                 "linear_state_indices",
                 (len(expanded_query_lens) if has_linear_verify_state else padded_batch_size,),
                 dtype=torch.int32,
@@ -1601,9 +1730,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
                 else None
             ),
         )
-        entry.kv_seq_lens_delta = self._allocate_static_tensor(
-            "kv_seq_lens_delta", (padded_batch_size,), dtype=torch.int32, device=device
-        )
+        entry.kv_seq_lens_delta = allocate("kv_seq_lens_delta", (padded_batch_size,), dtype=torch.int32, device=device)
         entry.expanded_query_cu_seq_lens = (
             torch.arange(padded_batch_size + 1, dtype=torch.int32, device=device) if is_expanded else None
         )
@@ -1840,6 +1967,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
                     (entry.batch_size, input_embedding.shape[-1]),
                     dtype=input_embedding.dtype,
                     device=input_embedding.device,
+                    slot=entry.slot,
                 )
             elif entry.static_input_embedding.shape[1:] != input_embedding.shape[1:]:
                 raise ValueError("ACL graph input_embedding shape changed for a graph bucket")

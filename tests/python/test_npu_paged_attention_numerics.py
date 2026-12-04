@@ -1175,6 +1175,81 @@ def test_ordinary_draft_graph_reads_growing_kv_prefix(
         torch.testing.assert_close(actual.cpu().float(), expected, rtol=1e-2, atol=2e-3)
 
 
+def test_prepared_decode_slot_reads_its_own_kv_lengths(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import Mock
+
+    from xllm.python.attention.backend import LayerCache
+    from xllm.python.attention.npu_paged_attention import NpuPagedAttentionBackend
+    from xllm.python.attention.paged_kv_metadata import build_row_aligned_paged_kv_metadata
+    from xllm.python.layers.attention import Attention
+    from xllm.python.model_executor.runners.decode_acl_graph import DecodeAclGraphRunner
+
+    monkeypatch.setattr("xllm.python.model_executor.runners.acl_graph._GRAPH_POOL", None)
+    device = torch.device("npu:0")
+    rows, heads, kv_heads, dimension, page_size, capacity = 2, 4, 2, 64, 128, 4096
+    backend = NpuPagedAttentionBackend(heads, kv_heads, dimension, dimension**-0.5, 0, False, device, torch.bfloat16)
+    values = torch.arange(33 * page_size, dtype=torch.float32) / 2048
+    values = values.view(33, page_size, 1, 1).expand(33, page_size, kv_heads, dimension)
+    key = torch.zeros(33, page_size, kv_heads, dimension, device=device, dtype=torch.bfloat16)
+    caches = [LayerCache(key=key, value=values.contiguous().to(device=device, dtype=key.dtype))]
+    backend.bind_kv_caches(caches)
+    attention = Attention(heads, kv_heads, dimension, dimension**-0.5, 0, 0)
+    query = torch.zeros(rows, heads * dimension, device=device, dtype=key.dtype)
+    projected = torch.zeros(rows, kv_heads * dimension, device=device, dtype=key.dtype)
+
+    class _Attention(torch.nn.Module):
+        def forward(self, input_ids: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+            return attention(query, projected, projected)
+
+    runner = DecodeAclGraphRunner(_Attention(), backend, device, rows, capacity, enable_double_buffer=True)
+    runner.bind_layer_caches(caches)
+    tokens = torch.zeros(rows, dtype=torch.int32, device=device)
+    table = torch.arange(1, 33, dtype=torch.int32, device=device).expand(rows, -1).contiguous()
+
+    def _metadata_for(length: int, batch_id: int) -> SimpleNamespace:
+        lengths = list(range(length, length + rows))
+        indptr, indices, last_page = build_row_aligned_paged_kv_metadata(table, lengths, page_size)
+        return SimpleNamespace(
+            batch_id=batch_id,
+            is_prefill=False,
+            is_chunked_prefill=False,
+            expanded_decode_metadata=None,
+            block_table=table,
+            kv_seq_lens=torch.tensor(lengths, dtype=torch.int32, device=device),
+            kv_seq_lens_host_values=lengths,
+            kv_cu_seq_lens=None,
+            q_seq_lens=torch.ones(rows, dtype=torch.int32, device=device),
+            q_cu_seq_lens=torch.arange(rows + 1, dtype=torch.int32, device=device),
+            q_cu_seq_lens_host_values=list(range(rows + 1)),
+            paged_kv_indptr=indptr,
+            paged_kv_indices=indices,
+            paged_kv_last_page_len=last_page,
+            slot_mapping=torch.full((rows,), -1, dtype=torch.int32, device=device),
+            linear_state_indices=None,
+        )
+
+    runner.warmup(tokens, tokens, _metadata_for(8, 0), is_graph_warmup=True)
+    refill = Mock(wraps=runner._prepare_graph_entry)
+    monkeypatch.setattr(runner, "_prepare_graph_entry", refill)
+    # The second slot is captured on its first step; batch 3 finds a fill made for another batch and length.
+    for batch_id, length in enumerate((129, 1875, 7, 1987, 600)):
+        fill = _metadata_for(length + 500, 99) if batch_id == 3 else _metadata_for(length, batch_id)
+        runner.prepare_next_slot(tokens, tokens, fill)
+        metadata = _metadata_for(length, batch_id)
+        preparation = runner.prepare_execution(tokens, metadata)
+        assert preparation is not None
+        graph_key = runner.warmup(tokens, tokens, metadata, preparation=preparation)
+        calls = refill.call_count
+        actual = runner.execute(tokens, tokens, metadata, graph_key=graph_key, preparation=preparation)
+        assert (refill.call_count > calls) == (batch_id in (0, 3))
+        expected = (
+            torch.tensor([(page_size + (live - 1) / 2) / 2048 for live in metadata.kv_seq_lens_host_values])
+            .view(rows, 1)
+            .expand(rows, heads * dimension)
+        )
+        torch.testing.assert_close(actual.cpu().float(), expected, rtol=1e-2, atol=2e-3)
+
+
 @pytest.mark.parametrize("causal", [False, True])
 @pytest.mark.parametrize("kv_heads,dimension", [(4, 64), (1, 128)])
 @pytest.mark.parametrize("graph", [False, True])

@@ -967,6 +967,7 @@ def test_non_causal_execute_uses_shared_replay_and_preserves_output_ownership() 
         graph_key=graph_key,
         eplb=None,
         input_batch=None,
+        slot=0,
         request_layout=runner.prepare_execution(input_ids, metadata).request_layout,
     )
     entry.graph.replay.assert_called_once_with()
