@@ -4,7 +4,7 @@
 import torch
 
 from xllm_kernel import _ascendc_opp  # noqa: F401
-from xllm_kernel.ops.hyper_connection import HC_POST_CONTRACT, HC_PRE_CONTRACT
+from xllm_kernel.ops.hyper_connection import HC_POST_CONTRACT, HC_PRE_CONTRACT, HC_PRE_DELAYED_CONTRACT
 from xllm_kernel.platform import PlatformEnum
 from xllm_kernel.registry import register_kernel
 
@@ -27,3 +27,15 @@ register_kernel(
     binding="aclnn",
     contract=HC_POST_CONTRACT,
 )(torch.ops.xllm_kernel.hc_post.default)
+
+HAS_HC_PRE_DELAYED = torch.ops.xllm_kernel.supports_fused_hc_pre()
+if HAS_HC_PRE_DELAYED:
+    register_kernel(
+        name="npu.ascendc.hc_pre_delayed",
+        platform=PlatformEnum.NPU,
+        execution_modes=("eager", "aclgraph"),
+        input_domain="Ascend A3 BF16 residual with four streams and FP32 pre-mix and gating weights.",
+        solution="ascendc",
+        binding="aclnn",
+        contract=HC_PRE_DELAYED_CONTRACT,
+    )(torch.ops.xllm_kernel.hc_pre_delayed.default)

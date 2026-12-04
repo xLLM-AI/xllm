@@ -16,6 +16,7 @@ FUSED_ADD_RMS_NORM_CONTRACT = OpContract("fused_add_rms_norm", 1, (), False, "fp
 FUSED_ADD_GEMMA_RMS_NORM_CONTRACT = OpContract(
     "fused_add_gemma_rms_norm", 1, (), False, "fp32_residual_gemma_norm_cast"
 )
+RMS_NORM_CAST_CONTRACT = OpContract("rms_norm_cast", 1, (), False, "rms_norm_bf16_and_fp32")
 RMS_NORM_GATED_CONTRACT = OpContract("rms_norm_gated", 1, (), False, "fp32_rms_norm_silu_gate")
 RMS_NORM_DYNAMIC_QUANT_CONTRACT = OpContract("rms_norm_dynamic_quant", 1, (), False, "rms_norm_per_row_int8_quant")
 LAYER_NORM_CONTRACT = OpContract("layer_norm", 1, (), False, "fp32_norm_cast")
@@ -93,6 +94,18 @@ FUSED_ADD_GEMMA_RMS_NORM_OPERATION = Operation(
 )
 
 
+RMS_NORM_CAST_OPERATION = Operation(
+    RMS_NORM_CAST_CONTRACT,
+    (
+        BackendModule(
+            module="xllm_kernel.ops.normalization.ascendc",
+            platform=PlatformEnum.NPU,
+            requires=("torch_npu",),
+            implementations=("npu.ascendc.rms_norm_cast",),
+        ),
+    ),
+)
+
 RMS_NORM_GATED_OPERATION = Operation(
     RMS_NORM_GATED_CONTRACT,
     (
@@ -121,6 +134,7 @@ OPERATIONS = (
     FUSED_ADD_RMS_NORM_OPERATION,
     FUSED_ADD_GEMMA_RMS_NORM_OPERATION,
     RMS_NORM_GATED_OPERATION,
+    RMS_NORM_CAST_OPERATION,
     RMS_NORM_DYNAMIC_QUANT_OPERATION,
     LAYER_NORM_OPERATION,
     RMS_NORM_OPERATION,
@@ -176,6 +190,17 @@ def rms_norm(input: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Ten
 def gemma_rms_norm(value: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
     """Normalize with the effective weight 1 + weight."""
     return GEMMA_RMS_NORM_OPERATION.get_prepared().function(value, weight, eps)
+
+
+def has_rms_norm_cast() -> bool:
+    from xllm_kernel.ops.normalization.ascendc import HAS_RMS_NORM_CAST
+
+    return HAS_RMS_NORM_CAST
+
+
+def rms_norm_cast(input: torch.Tensor, weight: torch.Tensor, eps: float) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return normalized activations in input precision and FP32 for MoE routing."""
+    return RMS_NORM_CAST_OPERATION.get_prepared().function(input, weight, eps)
 
 
 def rms_norm_gated(value: torch.Tensor, gate: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:

@@ -71,6 +71,47 @@ bool has_hc_pre_va() {
 
 void prepare_ascendc_hyper_connection() { hc_apis(); }
 
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+fused_hc_pre(const torch::Tensor& x,
+             const torch::Tensor& hc_fn,
+             const torch::Tensor& hc_scale,
+             const torch::Tensor& hc_base,
+             const std::optional<torch::Tensor>& pre_mix,
+             int64_t hc_mult,
+             int64_t hc_sinkhorn_iters,
+             double norm_eps,
+             double hc_eps) {
+  auto output_shape = x.sizes().vec();
+  output_shape.erase(output_shape.end() - 2);
+  auto post_shape = x.sizes().vec();
+  post_shape.pop_back();
+  auto combination_shape = post_shape;
+  combination_shape.emplace_back(hc_mult);
+  auto output = torch::empty(output_shape, x.options());
+  const auto mix_options = x.options().dtype(torch::kFloat32);
+  auto post = torch::empty(post_shape, mix_options);
+  auto combination = torch::empty(combination_shape, mix_options);
+  std::optional<torch::Tensor> pre;
+  if (pre_mix.has_value()) {
+    pre = torch::empty(post_shape, mix_options);
+  }
+  EXEC_NPU_CMD_EXT(aclnnXllmKernelHcPreVa,
+                   x,
+                   hc_fn,
+                   hc_scale,
+                   hc_base,
+                   pre_mix,
+                   hc_mult,
+                   hc_sinkhorn_iters,
+                   hc_eps,
+                   norm_eps,
+                   output,
+                   post,
+                   combination,
+                   pre);
+  return {output, post, combination, pre.value_or(torch::Tensor{})};
+}
+
 PreOutput hc_pre(const torch::Tensor& x,
                  const torch::Tensor& hc_fn,
                  const torch::Tensor& hc_scale,
@@ -98,6 +139,21 @@ PreOutput hc_pre(const torch::Tensor& x,
 
   const torch::DeviceGuard guard(x.device());
   const auto x_bf16 = x.to(torch::kBFloat16);
+  if (has_hc_pre_va() && hc_mult == 4 && hc_sinkhorn_iters > 0 &&
+      hc_fn.scalar_type() == torch::kFloat32 && x_bf16.is_contiguous() &&
+      hc_fn.is_contiguous() && hc_scale.is_contiguous() &&
+      hc_base.is_contiguous()) {
+    auto [output, post, comb, pre] = fused_hc_pre(x_bf16,
+                                                  hc_fn,
+                                                  hc_scale,
+                                                  hc_base,
+                                                  std::nullopt,
+                                                  hc_mult,
+                                                  hc_sinkhorn_iters,
+                                                  norm_eps,
+                                                  hc_eps);
+    return {output.to(x.scalar_type()), post, comb};
+  }
   auto output_shape = x.sizes().vec();
   output_shape.erase(output_shape.end() - 2);
   auto post_shape = x.sizes().vec();
@@ -108,52 +164,54 @@ PreOutput hc_pre(const torch::Tensor& x,
   const auto fp32_options = x.options().dtype(torch::kFloat32);
   auto post = torch::empty(post_shape, fp32_options);
   auto comb = torch::empty(comb_shape, fp32_options);
-  if (has_hc_pre_va() && hc_mult == 4 && hc_sinkhorn_iters > 0 &&
-      hc_fn.scalar_type() == torch::kFloat32 && x_bf16.is_contiguous() &&
-      hc_fn.is_contiguous() && hc_scale.is_contiguous() &&
-      hc_base.is_contiguous()) {
-    const std::optional<torch::Tensor> absent;
-    EXEC_NPU_CMD_EXT(aclnnXllmKernelHcPreVa,
-                     x_bf16,
-                     hc_fn,
-                     hc_scale,
-                     hc_base,
-                     /*pre_mix=*/absent,
-                     hc_mult,
-                     hc_sinkhorn_iters,
-                     hc_eps,
-                     norm_eps,
-                     output,
-                     post,
-                     comb,
-                     /*pre=*/absent);
-  } else {
-    auto rms_shape = post_shape;
-    rms_shape.back() = 1;
-    auto inv_rms = torch::empty(rms_shape, fp32_options);
-    const auto input = x_bf16.contiguous();
-    EXEC_NPU_CMD_EXT(aclnnXllmKernelHcPreInvRms, input, norm_eps, inv_rms);
+  auto rms_shape = post_shape;
+  rms_shape.back() = 1;
+  auto inv_rms = torch::empty(rms_shape, fp32_options);
+  const auto input = x_bf16.contiguous();
+  EXEC_NPU_CMD_EXT(aclnnXllmKernelHcPreInvRms, input, norm_eps, inv_rms);
 
-    // Match the staged projection's BF16 inputs and FP32 Sinkhorn logits.
-    const auto mixes =
-        torch::linear(input.flatten(-2), hc_fn.to(torch::kBFloat16))
-            .to(torch::kFloat32);
-    const auto scale = hc_scale.contiguous();
-    const auto base = hc_base.contiguous();
-    EXEC_NPU_CMD_EXT(aclnnXllmKernelHcPreSinkhorn,
-                     mixes,
-                     inv_rms,
-                     scale,
-                     base,
-                     input,
-                     hc_mult,
-                     hc_sinkhorn_iters,
-                     hc_eps,
-                     output,
-                     post,
-                     comb);
-  }
+  // Match the staged projection's BF16 inputs and FP32 Sinkhorn logits.
+  const auto mixes =
+      torch::linear(input.flatten(-2), hc_fn.to(torch::kBFloat16))
+          .to(torch::kFloat32);
+  const auto scale = hc_scale.contiguous();
+  const auto base = hc_base.contiguous();
+  EXEC_NPU_CMD_EXT(aclnnXllmKernelHcPreSinkhorn,
+                   mixes,
+                   inv_rms,
+                   scale,
+                   base,
+                   input,
+                   hc_mult,
+                   hc_sinkhorn_iters,
+                   hc_eps,
+                   output,
+                   post,
+                   comb);
   return {output.to(x.scalar_type()), post, comb};
+}
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+hc_pre_delayed(const torch::Tensor& x,
+               const torch::Tensor& hc_fn,
+               const torch::Tensor& hc_scale,
+               const torch::Tensor& hc_base,
+               const torch::Tensor& pre_mix,
+               int64_t hc_mult,
+               int64_t hc_sinkhorn_iters,
+               double norm_eps,
+               double hc_eps) {
+  const torch::DeviceGuard guard(x.device());
+  CHECK(has_hc_pre_va()) << "Delayed HC pre requires HcPreVa on Ascend A3";
+  return fused_hc_pre(x,
+                      hc_fn,
+                      hc_scale,
+                      hc_base,
+                      pre_mix,
+                      hc_mult,
+                      hc_sinkhorn_iters,
+                      norm_eps,
+                      hc_eps);
 }
 
 torch::Tensor hc_post(const torch::Tensor& x,
@@ -189,6 +247,11 @@ torch::Tensor hc_post(const torch::Tensor& x,
 }
 
 TORCH_LIBRARY_FRAGMENT(xllm_kernel, m) {
+  m.def("supports_fused_hc_pre() -> bool", TORCH_FN(has_hc_pre_va));
+  m.def(
+      "hc_pre_delayed(Tensor x, Tensor hc_fn, Tensor hc_scale, Tensor hc_base, "
+      "Tensor pre_mix, int hc_mult, int hc_sinkhorn_iters, float norm_eps, "
+      "float hc_eps) -> (Tensor, Tensor, Tensor, Tensor)");
   m.def("prepare_ascendc_hyper_connection() -> ()",
         TORCH_FN(prepare_ascendc_hyper_connection));
   m.def(
@@ -200,6 +263,7 @@ TORCH_LIBRARY_FRAGMENT(xllm_kernel, m) {
 }
 
 TORCH_LIBRARY_IMPL(xllm_kernel, PrivateUse1, m) {
+  m.impl("hc_pre_delayed", TORCH_FN(hc_pre_delayed));
   m.impl("hc_pre", TORCH_FN(hc_pre));
   m.impl("hc_post", TORCH_FN(hc_post));
 }
