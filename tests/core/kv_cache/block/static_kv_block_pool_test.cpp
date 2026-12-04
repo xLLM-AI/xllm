@@ -125,7 +125,7 @@ TEST(StaticKVBlockPoolTest,
   std::vector<bool> ssm_banks(layout.bank_count(), false);
   for (const int32_t id : linear) {
     std::vector<int32_t> rows;
-    pool.append_linear_state_rows(id, &rows);
+    pool.append_linear_state_slots(id, rows);
     ASSERT_EQ(rows.size(), 4u);
     for (size_t layer = 0; layer < layout.linear_layer_count(); ++layer) {
       const size_t conv = rows[2 * layer] * layout.conv_row_bytes();
@@ -215,14 +215,14 @@ TEST(StaticKVBlockPoolTest,
   const auto first = pool.allocate(/*num_blocks=*/1, BlockType::LINEAR);
   ASSERT_EQ(first.size(), 1u);
   std::vector<int32_t> before;
-  pool.append_linear_state_rows(first.front(), &before);
+  pool.append_linear_state_slots(first.front(), before);
   const size_t free_bytes = pool.num_free_slots();
   EXPECT_EQ(pool.num_free_blocks(BlockType::LINEAR), 2u);
   EXPECT_TRUE(pool.allocate(/*num_blocks=*/3, BlockType::LINEAR).empty());
   EXPECT_EQ(pool.num_free_slots(), free_bytes);
   EXPECT_EQ(pool.num_free_blocks(BlockType::LINEAR), 2u);
   std::vector<int32_t> after;
-  pool.append_linear_state_rows(first.front(), &after);
+  pool.append_linear_state_slots(first.front(), after);
   EXPECT_EQ(after, before);
   const auto second = pool.allocate(/*num_blocks=*/2, BlockType::LINEAR);
   ASSERT_EQ(second.size(), 2u);
@@ -305,7 +305,8 @@ TEST(StaticKVBlockPoolTest, DraftLayersMustFillWholeFullBanks) {
   StaticKVLayoutSpec spec = make_spec();
   spec.full_layer_ids = {0, 3, 4, 5};
   spec.draft_layer_count = 1;
-  EXPECT_DEATH(StaticKVLayout invalid(spec), "whole companion banks");
+  EXPECT_DEATH(
+      { static_cast<void>(StaticKVLayout(spec)); }, "whole companion banks");
   spec.draft_layer_count = 2;
   const StaticKVLayout layout(spec);
   EXPECT_EQ(layout.bank_count(), 3u);
@@ -373,7 +374,7 @@ TEST(StaticKVBlockPoolTest,
   const auto linear = pool.allocate(/*num_blocks=*/1, BlockType::LINEAR);
   ASSERT_EQ(linear.size(), 1u);
   std::vector<int32_t> linear_rows;
-  pool.append_linear_state_rows(linear.front(), &linear_rows);
+  pool.append_linear_state_slots(linear.front(), linear_rows);
   EXPECT_EQ(linear_rows.front() * layout.conv_row_bytes() / layout.slab_bytes(),
             old_slab);
   pool.release(linear.front(), BlockType::LINEAR);
@@ -414,7 +415,7 @@ TEST(StaticKVBlockPoolTest, PacksMixedResourcesWithoutOverlappingBytes) {
     }
   }
   std::vector<int32_t> state_rows;
-  pool.append_linear_state_rows(linear.front(), &state_rows);
+  pool.append_linear_state_slots(linear.front(), state_rows);
   ASSERT_EQ(state_rows.size(), 4);
   for (size_t layer = 0; layer < layout.linear_layer_count(); ++layer) {
     const size_t conv_begin = state_rows[2 * layer] * layout.conv_row_bytes();
@@ -542,8 +543,8 @@ TEST(StaticKVBlockPoolTest, PreservesScratchAndNegativeSentinelMappings) {
   EXPECT_EQ(full_rows, (std::vector<int32_t>{0, 0, -1, -1}));
   EXPECT_GT(layout.full_read_padding_row(), 0);
   std::vector<int32_t> linear_rows;
-  pool.append_linear_state_rows(/*state_id=*/0, &linear_rows);
-  pool.append_linear_state_slots(/*state_id=*/-2, &linear_rows);
+  pool.append_linear_state_slots(/*state_id=*/0, linear_rows);
+  pool.append_linear_state_slots(/*state_id=*/-2, linear_rows);
   EXPECT_EQ(linear_rows, (std::vector<int32_t>{0, 0, 0, 0, -2, -2, -2, -2}));
 }
 
@@ -600,7 +601,7 @@ TEST(StaticKVBlockPoolTest, ExcludesReadPaddingWhenSlabsChangeType) {
   ASSERT_FALSE(linear.empty());
   for (const int32_t id : linear) {
     std::vector<int32_t> rows;
-    pool.append_linear_state_rows(id, &rows);
+    pool.append_linear_state_slots(id, rows);
     for (size_t layer = 0; layer < layout.linear_layer_count(); ++layer) {
       EXPECT_GE(rows[2 * layer] * layout.conv_row_bytes(), allocatable_begin);
       EXPECT_GE(rows[2 * layer + 1] * layout.ssm_row_bytes(),
@@ -800,7 +801,7 @@ TEST(StaticKVBlockPoolTest, FailedRequestAllocationRollsBackHintOwnership) {
   const auto state = pool.allocate(1, BlockType::LINEAR, &request_a);
   ASSERT_EQ(state.size(), 1);
   std::vector<int32_t> before;
-  pool.append_linear_state_rows(state.front(), &before);
+  pool.append_linear_state_slots(state.front(), before);
   pool.mark_inactive(state.front(), BlockType::LINEAR);
   EXPECT_EQ(pool.num_used_slots(), 0);
   EXPECT_EQ(StaticKVBlockPoolTestPeer::num_request_placements(pool), 1);
@@ -809,7 +810,7 @@ TEST(StaticKVBlockPoolTest, FailedRequestAllocationRollsBackHintOwnership) {
   EXPECT_EQ(pool.num_free_slots(), free_bytes);
   EXPECT_EQ(StaticKVBlockPoolTestPeer::num_request_placements(pool), 1);
   std::vector<int32_t> after;
-  pool.append_linear_state_rows(state.front(), &after);
+  pool.append_linear_state_slots(state.front(), after);
   EXPECT_EQ(after, before);
   pool.release(state.front(), BlockType::LINEAR);
   EXPECT_EQ(StaticKVBlockPoolTestPeer::num_request_placements(pool), 0);

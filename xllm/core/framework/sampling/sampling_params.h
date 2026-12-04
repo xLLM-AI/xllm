@@ -32,7 +32,7 @@ namespace xllm {
 // do_sample tensor for the per-row choice.
 enum class SamplingMode : int8_t { GREEDY, RANDOM, MIXED };
 
-struct Token;
+class Token;
 
 struct RequestSamplingParam {
   float frequency_penalty = 0.0;

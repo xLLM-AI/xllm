@@ -174,7 +174,8 @@ ModelParamsView make_c128_params(BatchForwardType batch_forward_type,
                                  const std::vector<int32_t>& q_cu_lens,
                                  const std::vector<int32_t>& kv_cu_lens,
                                  const torch::Tensor& block_table) {
-  ModelParamsView params = ModelInputSnapshot(LlmModelParams()).view();
+  LlmModelParams params_owner;
+  ModelParamsView params(params_owner);
   params.meta.batch_forward_type = batch_forward_type;
   params.meta.num_sequences = num_sequences;
   params.meta.actual_num_sequences = num_sequences;
@@ -195,7 +196,7 @@ ModelParamsView make_c128_params(BatchForwardType batch_forward_type,
   params.attention.device.block_tables =
       torch::empty({0, 0}, torch::TensorOptions().dtype(torch::kInt32));
   params.multi_block_tables = {block_table};
-  return params;
+  return params.clone();
 }
 
 AttentionMetadata build_c128_metadata(BatchForwardType batch_forward_type,
@@ -694,7 +695,6 @@ class DeepseekV4IndexerTest : public ::testing::Test {
   torch::Device device_{torch::kCPU};
   torch::TensorOptions options_;
   torch::TensorOptions cpu_options_;
-  std::vector<std::vector<DSACacheInfo>> caches_info_;
 };
 
 TEST_F(DeepseekV4IndexerTest, PrefillReturnsKernelSparseSlots) {
@@ -776,10 +776,11 @@ TEST_F(DeepseekV4IndexerTest, UsesExplicitC4RefsWithDuplicateTokenCaches) {
                                           cache_refs.index_state_block_table}};
   metadata.dsa_metadata->slot_mappings = {
       {metadata.slot_mapping, selected_slot_mapping, torch::Tensor()}};
-  caches_info_ = {{{0, DSACacheType::TOKEN, 4, 1},
-                   {0, DSACacheType::TOKEN, 4, 1},
-                   {1, DSACacheType::SLIDING_WINDOW, 1, 8}}};
-  metadata.dsa_metadata->caches_info = &caches_info_;
+  std::vector<std::vector<DSACacheInfo>> caches_info = {
+      {{0, DSACacheType::TOKEN, 4, 1},
+       {0, DSACacheType::TOKEN, 4, 1},
+       {1, DSACacheType::SLIDING_WINDOW, 1, 8}}};
+  metadata.dsa_metadata->caches_info = &caches_info;
 
   std::unordered_map<std::string, torch::Tensor> weights = make_weights();
   torch::Tensor x =

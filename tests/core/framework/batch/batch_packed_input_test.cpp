@@ -661,26 +661,16 @@ TEST(BatchPackedInputTest, PackedProtoLazyUnpackPreservesLinearReadWriteIds) {
             std::vector<int32_t>({3, 4}));
   EXPECT_FALSE(unpacked_input.input_params.embedding.linear_state_read_indices
                    .defined());
-  LlmModelParams device_params =
+  unpacked_input.input_params =
       unpacked_input.input_params.to(torch::Device(torch::kCPU));
-  EXPECT_TRUE(torch::equal(device_params.embedding.linear_state_read_indices,
+  const auto& embedding = unpacked_input.input_params.embedding;
+  EXPECT_EQ(embedding.linear_state_read_ids, (std::vector<int32_t>{3, 4}));
+  EXPECT_TRUE(torch::equal(embedding.linear_state_read_indices,
                            torch::tensor({3, 4}, torch::kInt32)));
-}
-TEST(BatchPackedInputTest,
-     LinearReadIndicesPreserveHostIdsAndClearWithTargetState) {
-  LlmModelParams params;
-  params.embedding.linear_state_ids = {7, 8};
-  params.embedding.linear_state_read_ids = {3, 4};
-  LlmModelParams device_params = params.to(torch::Device(torch::kCPU));
-  EXPECT_EQ(device_params.embedding.linear_state_read_ids,
-            std::vector<int32_t>({3, 4}));
-  EXPECT_TRUE(torch::equal(device_params.embedding.linear_state_read_indices,
-                           torch::tensor({3, 4}, torch::kInt32)));
-  device_params.clear_linear_attention_state();
-  EXPECT_TRUE(device_params.embedding.linear_state_ids.empty());
-  EXPECT_TRUE(device_params.embedding.linear_state_read_ids.empty());
-  EXPECT_FALSE(device_params.embedding.linear_state_indices.defined());
-  EXPECT_FALSE(device_params.embedding.linear_state_read_indices.defined());
+  const auto draft = make_llm_draft_input(unpacked_input);
+  EXPECT_TRUE(draft.input_params.embedding.linear_state_read_ids.empty());
+  EXPECT_FALSE(
+      draft.input_params.embedding.linear_state_read_indices.defined());
 }
 
 namespace {
@@ -894,7 +884,6 @@ TEST(BatchPackedInputTest, BorrowedExecutionViewUpdatesNativeMetadata) {
   view.graph.input_tokens_override = torch::tensor({13}, torch::kInt32);
   EXPECT_TRUE(torch::equal(owner.graph.input_tokens_override,
                            torch::tensor({13}, torch::kInt32)));
-  EXPECT_FALSE(view.has_multimodal());
 }
 
 TEST(BatchPackedInputTest, NativeDiTPackedProtoRejectsMalformedPayloads) {
@@ -1189,7 +1178,7 @@ TEST(BatchPackedInputTest,
     owner.attention.host.kv_seq_lens = {2};
     owner.multimodal.deep_stacks = {torch::tensor({1.0F, 3.0F})};
     ModelParamsView borrowed(owner);
-    auto retained = borrowed.clone().view();
+    auto retained = borrowed.clone();
     borrowed.attention.host.kv_seq_lens[0] = 9;
     return retained;
   }();
@@ -1201,7 +1190,7 @@ TEST(BatchPackedInputTest,
                            torch::tensor({1.0F, 3.0F})));
 }
 
-TEST(BatchPackedInputTest, LlmSnapshotTransferMovesSpecExecutionTensors) {
+TEST(BatchPackedInputTest, LlmModelInputTransferMovesSpecExecutionTensors) {
   LlmModelParams owner;
   ModelParamsView params(owner);
   const torch::Tensor values = torch::tensor({1, 2}, torch::kInt32);
@@ -1222,7 +1211,7 @@ TEST(BatchPackedInputTest, LlmSnapshotTransferMovesSpecExecutionTensors) {
   params.mtp_topk_state = MtpTopkState::from_tensor(values);
 
   const torch::Device target_device("meta");
-  ModelParamsView converted = params.clone().to(target_device).view();
+  ModelParamsView converted = params.to(target_device);
 
   const std::vector<torch::Tensor> transferred_tensors = {
       converted.embedding.mtp_bootstrap_embeddings,
@@ -1242,7 +1231,6 @@ TEST(BatchPackedInputTest, LlmSnapshotTransferMovesSpecExecutionTensors) {
   }
   ASSERT_NE(converted.mtp_topk_state, nullptr);
   EXPECT_EQ(converted.mtp_topk_state->device(), target_device);
-  EXPECT_FALSE(converted.has_multimodal());
   EXPECT_EQ(converted.embedding.extra_token_ids, (std::vector<int32_t>{3}));
   EXPECT_EQ(converted.embedding.mtp_bootstrap_row_idxes,
             (std::vector<int32_t>{4}));

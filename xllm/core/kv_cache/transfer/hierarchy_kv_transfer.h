@@ -55,12 +55,10 @@ class HierarchyKVTransfer final {
 
   struct CacheRegistration {
     CacheRole role = CacheRole::TARGET;
-    bool enable_mla = false;
     CacheTensorLayoutContext tensor_layout;
     std::vector<KVCache>* device_kv_caches = nullptr;
     KVCacheShape kv_cache_shape;
     KVCacheCreateOptions create_options;
-    const Stream* producer_stream = nullptr;
     std::string store_key_component;
   };
 
@@ -73,11 +71,9 @@ class HierarchyKVTransfer final {
     PROPERTY(int32_t, kv_split_rank) = 0;
     PROPERTY(uint32_t, dp_local_rank) = 0;
     PROPERTY(uint32_t, kv_replica_rank) = 0;
-    PROPERTY(uint32_t, layers);
     PROPERTY(double, host_blocks_factor) = 0.0;
     PROPERTY(bool, enable_fabric_host_kv) = false;
     PROPERTY(uint32_t, layers_wise_copy_batchs) = 1;
-    PROPERTY(bool, enable_mla) = false;
     PROPERTY(bool, enable_kvcache_store) = false;
     PROPERTY(std::string, store_backend) = "mooncake";
     PROPERTY(std::string, store_protocol) = "rdma";
@@ -89,17 +85,13 @@ class HierarchyKVTransfer final {
     PROPERTY(uint32_t, store_worker_id) = 0;
   };
 
-  HierarchyKVTransfer(const Options& options, const torch::Device& device);
   HierarchyKVTransfer(const Options& options,
                       const torch::Device& device,
-                      const Stream* compute_stream,
-                      std::vector<xllm::KVCache>* kv_caches_ptr,
-                      const KVCacheShape& kv_cache_shape,
-                      const KVCacheCreateOptions& create_options);
+                      const Stream& producer_stream);
   ~HierarchyKVTransfer();
 
   void register_cache(CacheRegistration registration);
-  bool finalize_registration();
+  void finalize_registration();
   void shutdown();
   void get_store_key_layout(proto::StoreKeyLayout* layout) const;
   [[nodiscard]] bool registration_finalized() const {
@@ -131,7 +123,6 @@ class HierarchyKVTransfer final {
   struct CacheDomain {
     CacheHandle handle = 0;
     CacheRole role = CacheRole::TARGET;
-    bool enable_mla = false;
     CacheTensorLayoutContext tensor_layout;
     std::vector<KVCache>* device_kv_caches = nullptr;
     KVCacheShape kv_cache_shape;
@@ -140,7 +131,6 @@ class HierarchyKVTransfer final {
     std::map<BlockType, std::vector<int64_t>> layer_ids_by_type;
     HostGroupedCaches host_caches_by_type;
     std::unique_ptr<HostKVLayout> host_layout;
-    const Stream* producer_stream = nullptr;
     std::string store_key_component;
   };
 
@@ -159,6 +149,7 @@ class HierarchyKVTransfer final {
   std::unique_ptr<ThreadPool> load_threadpool_;
 
   std::vector<CacheDomain> cache_domains_;
+  const Stream& producer_stream_;
   bool registration_finalized_ = false;
   bool shutdown_ = false;
 

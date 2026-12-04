@@ -30,6 +30,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/common/constants.h"
+#include "core/common/global_flags.h"
 #include "core/common/metrics.h"
 #include "core/framework/model/seq_lens.h"
 #include "core/kernels/musa/musa_ops_api.h"
@@ -130,8 +131,7 @@ bool is_cpu_int32_tensor(const torch::Tensor& tensor) {
   return tensor.scalar_type() == torch::kInt32;
 }
 
-template <typename Params>
-bool has_llm_decode_host_metadata(const Params& params) {
+bool has_llm_decode_host_metadata(const ModelParamsView& params) {
   if (params.attention.host.kv_seq_lens.empty() || !params.attn_metadata) {
     return false;
   }
@@ -146,8 +146,7 @@ struct IndexedTensorSnapshot {
   torch::Tensor rows;
 };
 
-template <typename Params>
-torch::Tensor get_linear_state_snapshot_indices(const Params& params,
+torch::Tensor get_linear_state_snapshot_indices(const ModelParamsView& params,
                                                 const torch::Device& device) {
   if (params.embedding.linear_state_indices.defined()) {
     return params.embedding.linear_state_indices.to(
@@ -274,11 +273,10 @@ MusaGraphPersistentParam::MusaGraphPersistentParam(
   // aux_hidden_states will be lazily initialized when needed
 }
 
-template <typename Params>
 bool MusaGraphPersistentParam::can_use_llm_decode_fast_path(
     const torch::Tensor& tokens,
     const torch::Tensor& positions,
-    const Params& params) const {
+    const ModelParamsView& params) const {
   if (!params.meta.batch_forward_type.is_decode()) {
     return false;
   }
@@ -298,19 +296,18 @@ bool MusaGraphPersistentParam::can_use_llm_decode_fast_path(
              params.attention.device.paged_kv_last_page_len);
 }
 
-template <typename Params>
 void MusaGraphPersistentParam::update_llm_decode_metadata_fast_path(
     const torch::Tensor& tokens,
     const torch::Tensor& positions,
-    const Params& params,
-    uint32_t padded_num_tokens,
-    int64_t actual_batch_size,
-    int64_t actual_num_tokens) {
-  CHECK_GE(actual_batch_size, 0) << "actual_batch_size must be >= 0";
-  CHECK_GE(actual_num_tokens, 0) << "actual_num_tokens must be >= 0";
+    const ModelParamsView& params,
+    uint32_t padded_num_tokens) {
+  const int64_t actual_num_tokens = tokens.size(/*dim=*/0);
+  const int64_t actual_batch_size = params.meta.actual_num_sequences > 0
+                                        ? params.meta.actual_num_sequences
+                                        : actual_num_tokens;
 
   auto to_int32 = [](const torch::Tensor& t) -> torch::Tensor {
-    if (!t.defined() || t.scalar_type() == torch::kInt32) {
+    if (t.scalar_type() == torch::kInt32) {
       return t;
     }
     return t.to(torch::kInt32);
@@ -326,9 +323,7 @@ void MusaGraphPersistentParam::update_llm_decode_metadata_fast_path(
     util::fill_query_start_loc(
         host_kv_cu_seq_lens_,
         Slice<int32_t>(params.attention.host.kv_seq_lens, actual_batch_size));
-    const int64_t actual_indices_size = host.paged_kv_indices_host.defined()
-                                            ? host.paged_kv_indices_host.numel()
-                                            : 0;
+    const int64_t actual_indices_size = host.paged_kv_indices_host.numel();
     xllm::kernel::musa::LlmDecodeMetadataHostUpdateParams host_update_params{
         .src_tokens = tokens_i32.data_ptr<int32_t>(),
         .src_positions = positions_i32.data_ptr<int32_t>(),
@@ -450,26 +445,21 @@ size_t MusaGraphPersistentParam::get_persistent_tensor_bytes() const {
   return total;
 }
 
-std::optional<ModelParamsView> MusaGraphPersistentParam::update(
+std::shared_ptr<layer::AttentionMetadata> MusaGraphPersistentParam::update(
     const torch::Tensor& tokens,
-    const torch::Tensor& k_cache,
-    const torch::Tensor& v_cache,
     const torch::Tensor& positions,
     const ModelParamsView& params,
     uint32_t padded_num_tokens,
-    bool return_capture_params) {
-  const torch::ScalarType dtype = k_cache.scalar_type();
-  CHECK_EQ(dtype, torch::ScalarType::BFloat16)
-      << "only support bf16 kvcache for now";
-
-  std::optional<ModelParamsView> params_for_capture;
-  if (return_capture_params) {
-    CHECK_GT(padded_num_tokens, 0)
-        << "padded_num_tokens must be > 0 when return_capture_params is true";
-    params_for_capture.emplace(params.clone().view());
-  }
-  std::shared_ptr<layer::AttentionMetadata> attn_metadata =
-      build_graph_attention_metadata(params, args_);
+    ModelParamsView* capture_params) {
+  const bool use_llm_decode_fast_path =
+      can_use_llm_decode_fast_path(tokens, positions, params);
+  const auto& device_metadata = params.attention.device;
+  CHECK(use_llm_decode_fast_path ||
+        (device_metadata.paged_kv_indptr.defined() &&
+         device_metadata.paged_kv_indices.defined() &&
+         device_metadata.paged_kv_last_page_len.defined()))
+      << "Paged KV metadata is required for MUSA graph input.";
+  const auto attn_metadata = build_graph_attention_metadata(params, args_);
 
   const uint32_t actual_num_tokens = tokens.size(0);
   // Decode has exactly one query token per attention row.  Schedule-overlap
@@ -494,9 +484,6 @@ std::optional<ModelParamsView> MusaGraphPersistentParam::update(
                               persistent_linear_state_indices_.numel())
           : std::min<int64_t>(params.embedding.linear_state_ids.size(),
                               persistent_linear_state_indices_.numel());
-
-  const bool use_llm_decode_fast_path =
-      can_use_llm_decode_fast_path(tokens, positions, params);
 
   // Cheap when the input builder already pre-staged (just a shared_ptr ref);
   // a single per-step D2H per index tensor in the fallback case (3 D2H total,
@@ -526,52 +513,12 @@ std::optional<ModelParamsView> MusaGraphPersistentParam::update(
     ensure_host_mirror(attn_metadata->fa3_metadata.paged_kv_last_page_len_host,
                        attn_metadata->paged_kv_last_page_len);
   }
-  auto build_capture_params_if_needed =
-      [&]() -> std::optional<ModelParamsView> {
-    if (!params_for_capture) {
-      return std::nullopt;
-    }
-    if (params.embedding.input_embedding.defined()) {
-      params_for_capture->embedding.input_embedding =
-          persistent_embedding(padded_num_tokens);
-    }
-    if (!params.embedding.linear_state_ids.empty()) {
-      params_for_capture->embedding.linear_state_ids =
-          params.embedding.linear_state_ids;
-      params_for_capture->embedding.linear_state_indices =
-          persistent_linear_state_indices(
-              static_cast<uint32_t>(linear_state_batch_size));
-    }
-    if (params.attention.device.kv_cache_tokens_nums.defined()) {
-      params_for_capture->attention.device.kv_cache_tokens_nums =
-          persistent_kv_cache_tokens_nums(
-              static_cast<uint32_t>(actual_batch_size));
-    }
-    if (params.num_accepted_tokens.defined()) {
-      params_for_capture->num_accepted_tokens = persistent_num_accepted_tokens(
-          static_cast<uint32_t>(accepted_batch_size));
-      torch::Tensor nat_host = params.num_accepted_tokens.to(torch::kCPU)
-                                   .to(torch::kLong)
-                                   .contiguous();
-      const int64_t* data = nat_host.data_ptr<int64_t>();
-      params_for_capture->num_accepted_tokens_host.assign(
-          data, data + accepted_batch_size);
-    }
-
-    params_for_capture->attn_metadata = attn_metadata;
-    return std::move(params_for_capture);
-  };
-
   // Copy data from input parameters to persistent graph tensors
   if (use_llm_decode_fast_path) {
     VLOG(kGraphExecutorLogVerboseLevel)
         << "use fast path for LLM decode metadata update";
-    update_llm_decode_metadata_fast_path(tokens,
-                                         positions,
-                                         params,
-                                         padded_num_tokens,
-                                         actual_batch_size,
-                                         actual_num_tokens);
+    update_llm_decode_metadata_fast_path(
+        tokens, positions, params, padded_num_tokens);
   } else {
     VLOG(kGraphExecutorLogVerboseLevel)
         << "copy_ tokens: src shape=" << tokens.sizes() << ", dst slice shape=["
@@ -643,10 +590,6 @@ std::optional<ModelParamsView> MusaGraphPersistentParam::update(
         /*dim=*/0, /*start=*/0, /*end=*/actual_batch_size + 1);
     attn_metadata->kv_cu_seq_lens = kv_seq_lens_.slice(
         /*dim=*/0, /*start=*/0, /*end=*/actual_batch_size + 1);
-    const uint32_t slot_mapping_tokens =
-        padded_num_tokens > 0 ? padded_num_tokens : actual_num_tokens;
-    attn_metadata->slot_mapping =
-        persistent_new_cache_slots(slot_mapping_tokens);
   }
 
   if (!params.embedding.linear_state_ids.empty()) {
@@ -682,13 +625,8 @@ std::optional<ModelParamsView> MusaGraphPersistentParam::update(
   const int64_t actual_block_table_len =
       params.attention.device.block_tables.size(1);
   const torch::Tensor source_block_tables =
-      params.attention.device.block_tables
-          .slice(/*dim=*/0,
-                 /*start=*/0,
-                 /*end=*/actual_block_table_batch)
-          .slice(/*dim=*/1,
-                 /*start=*/0,
-                 /*end=*/actual_block_table_len);
+      params.attention.device.block_tables.slice(
+          /*dim=*/0, /*start=*/0, /*end=*/actual_block_table_batch);
   torch::Tensor slice_persistent_block_tables =
       persistent_block_tables_
           .slice(/*dim=*/0, /*start=*/0, /*end=*/actual_block_table_batch)
@@ -743,6 +681,7 @@ std::optional<ModelParamsView> MusaGraphPersistentParam::update(
         .copy_(embedding, /*non_blocking=*/true);
   }
 
+  constexpr auto dtype = kGraphAttentionCacheDtype;
   const int32_t head_dim = args_.head_dim();
   const int64_t tp_size =
       options_.world_size() / std::max(options_.dp_size(), 1);
@@ -756,28 +695,23 @@ std::optional<ModelParamsView> MusaGraphPersistentParam::update(
 
   const int32_t sliding_window = args_.sliding_window();
 
+  attn_metadata->slot_mapping = persistent_new_cache_slots(padded_num_tokens);
   if (use_llm_decode_fast_path) {
-    const uint32_t slot_mapping_tokens =
-        padded_num_tokens > 0 ? padded_num_tokens : actual_num_tokens;
     // Decode has one query token per sequence, so its graph-facing metadata
     // must describe the padded token bucket rather than only the real batch.
-    const uint32_t metadata_batch =
-        padded_num_tokens > 0 ? padded_num_tokens
-                              : static_cast<uint32_t>(actual_batch_size);
-    attn_metadata->q_cu_seq_lens = persistent_decode_qo_indptr(metadata_batch);
-    attn_metadata->kv_cu_seq_lens =
-        kv_seq_lens_.slice(/*dim=*/0, /*start=*/0, /*end=*/metadata_batch + 1);
-    attn_metadata->kv_seq_lens = persistent_kv_seq_lens_delta(metadata_batch);
-    attn_metadata->slot_mapping =
-        persistent_new_cache_slots(slot_mapping_tokens);
-    attn_metadata->paged_kv_indptr = persistent_paged_kv_indptr(metadata_batch);
+    attn_metadata->q_cu_seq_lens =
+        persistent_decode_qo_indptr(padded_num_tokens);
+    attn_metadata->kv_cu_seq_lens = kv_seq_lens_.slice(
+        /*dim=*/0, /*start=*/0, /*end=*/padded_num_tokens + 1);
+    attn_metadata->kv_seq_lens =
+        persistent_kv_seq_lens_delta(padded_num_tokens);
+    attn_metadata->paged_kv_indptr =
+        persistent_paged_kv_indptr(padded_num_tokens);
     attn_metadata->paged_kv_indices = persistent_paged_kv_indices_;
     attn_metadata->paged_kv_last_page_len =
-        persistent_paged_kv_last_page_len(metadata_batch);
-    attn_metadata->qo_indptr = persistent_decode_qo_indptr(metadata_batch);
+        persistent_paged_kv_last_page_len(padded_num_tokens);
+    attn_metadata->qo_indptr = attn_metadata->q_cu_seq_lens;
   } else {
-    CHECK(params.attention.device.paged_kv_indptr.defined())
-        << "paged_kv_indptr should not be null";
     VLOG(kGraphExecutorLogVerboseLevel)
         << "copy_ paged_kv_indptr: src shape="
         << params.attention.device.paged_kv_indptr.sizes()
@@ -809,8 +743,6 @@ std::optional<ModelParamsView> MusaGraphPersistentParam::update(
                               actual_batch_size}),
                  /*non_blocking=*/true);
     }
-    CHECK(params.attention.device.paged_kv_indices.defined())
-        << "paged_kv_indices should not be null";
     const int64_t actual_indices_size =
         params.attention.device.paged_kv_indices.size(0);
     VLOG(kGraphExecutorLogVerboseLevel)
@@ -822,8 +754,6 @@ std::optional<ModelParamsView> MusaGraphPersistentParam::update(
                /*start=*/0,
                /*end=*/actual_indices_size)
         .copy_(params.attention.device.paged_kv_indices, /*non_blocking=*/true);
-    CHECK(params.attention.device.paged_kv_last_page_len.defined())
-        << "paged_kv_last_page_len should not be null";
     VLOG(kGraphExecutorLogVerboseLevel)
         << "copy_ paged_kv_last_page_len: src shape="
         << params.attention.device.paged_kv_last_page_len.sizes()
@@ -841,10 +771,9 @@ std::optional<ModelParamsView> MusaGraphPersistentParam::update(
                  /*end=*/padded_num_tokens)
           .fill_(1);
     }
-    const int64_t metadata_batch =
-        params.meta.batch_forward_type.is_decode() && padded_num_tokens > 0
-            ? padded_num_tokens
-            : actual_batch_size;
+    const int64_t metadata_batch = params.meta.batch_forward_type.is_decode()
+                                       ? padded_num_tokens
+                                       : actual_batch_size;
     if (params.meta.batch_forward_type.is_decode()) {
       attn_metadata->q_cu_seq_lens =
           persistent_decode_qo_indptr(metadata_batch);
@@ -939,19 +868,42 @@ std::optional<ModelParamsView> MusaGraphPersistentParam::update(
     }
   }
 
-  // Return typed input with persistent buffer references if requested.
-  return build_capture_params_if_needed();
+  if (capture_params != nullptr) {
+    if (params.embedding.input_embedding.defined()) {
+      capture_params->embedding.input_embedding =
+          persistent_embedding(padded_num_tokens);
+    }
+    if (!params.embedding.linear_state_ids.empty()) {
+      capture_params->embedding.linear_state_indices =
+          persistent_linear_state_indices(
+              static_cast<uint32_t>(linear_state_batch_size));
+    }
+    if (params.attention.device.kv_cache_tokens_nums.defined()) {
+      capture_params->attention.device.kv_cache_tokens_nums =
+          persistent_kv_cache_tokens_nums(
+              static_cast<uint32_t>(actual_batch_size));
+    }
+    if (params.num_accepted_tokens.defined()) {
+      capture_params->num_accepted_tokens = persistent_num_accepted_tokens(
+          static_cast<uint32_t>(accepted_batch_size));
+      torch::Tensor nat_host =
+          params.num_accepted_tokens.to(/*device=*/torch::kCPU)
+              .to(/*dtype=*/torch::kLong)
+              .contiguous();
+      const int64_t* data = nat_host.data_ptr<int64_t>();
+      capture_params->num_accepted_tokens_host.assign(
+          data, data + accepted_batch_size);
+    }
+  }
+  return attn_metadata;
 }
 
 void MusaGraph::refresh_persistent_paged_kv_host_mirrors(
-    const std::shared_ptr<layer::AttentionMetadata>& attn_metadata) {
+    layer::AttentionMetadata& attn_metadata) {
   // Only applies to the Mate FFI decode path. Prefill/chunked-prefill and MLA
   // attention do not pass host pointers through the FFI run() boundary, so
   // there is nothing to stabilize there.
-  if (!attn_metadata) {
-    return;
-  }
-  if (attn_metadata->is_prefill() || attn_metadata->is_chunked_prefill()) {
+  if (attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill()) {
     return;
   }
 
@@ -1028,19 +980,19 @@ void MusaGraph::refresh_persistent_paged_kv_host_mirrors(
   };
 
   refresh_one(paged_kv_indptr_host_buf_,
-              attn_metadata->fa3_metadata.paged_kv_indptr_host,
-              attn_metadata->paged_kv_indptr,
-              attn_metadata->fa3_metadata.paged_kv_indptr_host,
+              attn_metadata.fa3_metadata.paged_kv_indptr_host,
+              attn_metadata.paged_kv_indptr,
+              attn_metadata.fa3_metadata.paged_kv_indptr_host,
               paged_kv_indptr_host_max_numel_);
   refresh_one(paged_kv_indices_host_buf_,
-              attn_metadata->fa3_metadata.paged_kv_indices_host,
-              attn_metadata->paged_kv_indices,
-              attn_metadata->fa3_metadata.paged_kv_indices_host,
+              attn_metadata.fa3_metadata.paged_kv_indices_host,
+              attn_metadata.paged_kv_indices,
+              attn_metadata.fa3_metadata.paged_kv_indices_host,
               paged_kv_indices_host_max_numel_);
   refresh_one(paged_kv_last_page_len_host_buf_,
-              attn_metadata->fa3_metadata.paged_kv_last_page_len_host,
-              attn_metadata->paged_kv_last_page_len,
-              attn_metadata->fa3_metadata.paged_kv_last_page_len_host,
+              attn_metadata.fa3_metadata.paged_kv_last_page_len_host,
+              attn_metadata.paged_kv_last_page_len,
+              attn_metadata.fa3_metadata.paged_kv_last_page_len_host,
               paged_kv_last_page_len_host_max_numel_);
 }
 
@@ -1054,10 +1006,12 @@ bool MusaGraph::capture(CausalLM* model,
                         std::vector<KVCache>& kv_cache,
                         uint32_t bucket_num_tokens,
                         const c10::musa::MempoolId_t& pool) {
-  padded_num_tokens_ = bucket_num_tokens;
+  CHECK_GT(bucket_num_tokens, 0);
   const uint32_t actual_num_tokens = tokens.size(0);
-  CHECK_GE(padded_num_tokens_, actual_num_tokens)
-      << "bucket_num_tokens >= actual_num_tokens";
+  CHECK_GE(bucket_num_tokens, actual_num_tokens);
+  padded_num_tokens_ = bucket_num_tokens;
+
+  validate_graph_attention_cache(kv_cache);
 
   // Compute worst-case pinned-host-mirror sizes for paged-KV metadata so the
   // FIRST allocation inside refresh_persistent_paged_kv_host_mirrors already
@@ -1100,31 +1054,9 @@ bool MusaGraph::capture(CausalLM* model,
   std::optional<c10::StreamGuard> stream_guard;
   stream_guard.emplace(capture_stream.unwrap());
 
-  // auto& tensor_options = model->options();
-
-  // Update persistent parameters with input data before capture (includes
-  // FlashInfer plan/update).
-  auto full_attention_cache =
-      MusaGraphExecutorImpl::find_first_full_attention_cache(kv_cache);
-  CHECK(full_attention_cache.has_value())
-      << "MUSA graph capture requires at least one full-attention KV cache";
-  const torch::Tensor& k_cache = full_attention_cache->first;
-  const torch::Tensor& v_cache = full_attention_cache->second;
-  auto graph_params_opt =
-      persistent_param_.update(tokens,
-                               k_cache,
-                               v_cache,
-                               positions,
-                               params,
-                               padded_num_tokens_,
-                               /*return_capture_params=*/true);
-
-  // Use the returned typed input for graph capture.
-  CHECK(graph_params_opt.has_value())
-      << "update() should return capture parameters when "
-         "return_capture_params=true";
-
-  auto& graph_params = *graph_params_opt;
+  auto graph_params = params.clone();
+  graph_params.attn_metadata = persistent_param_.update(
+      tokens, positions, params, padded_num_tokens_, &graph_params);
 
   captured_fa3_scheduler_metadata_ =
       graph_params.attn_metadata->fa3_metadata.fa3_scheduler_metadata;
@@ -1146,7 +1078,7 @@ bool MusaGraph::capture(CausalLM* model,
         kv_cache, linear_state_snapshot_indices);
   }
 
-  refresh_persistent_paged_kv_host_mirrors(graph_params.attn_metadata);
+  refresh_persistent_paged_kv_host_mirrors(*graph_params.attn_metadata);
 
   LOG(INFO) << "MUSA graph capture begin, bucket_num_tokens: "
             << bucket_num_tokens
@@ -1212,9 +1144,6 @@ bool MusaGraph::capture(CausalLM* model,
                  "bucket_num_tokens="
               << bucket_num_tokens;
 
-    // Begin graph capture (capture_mode defaults to
-    // musaStreamCaptureModeGlobal)
-    // graph_.capture_begin(pool);
     void* const capture_stream_handle =
         reinterpret_cast<void*>(capture_stream.stream());
     std::optional<xllm::kernel::musa::TvmffiStreamOverrideGuard>
@@ -1276,6 +1205,8 @@ ModelOutput MusaGraph::replay(const torch::Tensor& tokens,
       << "num_tokens mismatch: expected <= " << padded_num_tokens_ << ", got "
       << actual_num_tokens;
 
+  validate_graph_attention_cache(kv_cache);
+
   // Guard MUSA graph replay with a device-level shared lock to allow multiple
   // replay operations to run concurrently while preventing conflicts with
   // capture operations. Replay can share the lock with other replay/prepare
@@ -1285,42 +1216,11 @@ ModelOutput MusaGraph::replay(const torch::Tensor& tokens,
           device_index_);
   std::shared_lock<std::shared_mutex> replay_lock_guard(replay_lock);
 
-  // Update persistent parameters with new input data
-  auto full_attention_cache =
-      MusaGraphExecutorImpl::find_first_full_attention_cache(kv_cache);
-  CHECK(full_attention_cache.has_value())
-      << "MUSA graph replay requires at least one full-attention KV cache";
-  const torch::Tensor& k_cache = full_attention_cache->first;
-  const torch::Tensor& v_cache = full_attention_cache->second;
-
   {
-    // Normal replay mode (for decode).
-    //
-    // Request the metadata back from update() so we can refresh the
-    // per-MusaGraph persistent host mirrors of paged_kv_* before replaying.
-    // The captured graph holds (stable) pointers to our pinned host buffers
-    // from capture time; the data inside those buffers must reflect the
-    // current step's paged-KV layout, which is what update() just materialized
-    // on the corresponding persistent *device* tensors. The returned
-    // The returned input is otherwise unused in the replay branch -- it is a
-    // single small per-step allocation that pays for itself by avoiding the
-    // page fault inside the captured Mate decode kernel (see .mudmp under
-    // repro logs and refresh_persistent_paged_kv_host_mirrors() for the
-    // pointer-stability rationale).
-    auto replay_params_opt =
-        persistent_param_.update(tokens,
-                                 k_cache,
-                                 v_cache,
-                                 positions,
-                                 params,
-                                 padded_num_tokens_,
-                                 /*return_capture_params=*/true);
-    CHECK(replay_params_opt.has_value())
-        << "update() should return capture parameters for decode replay";
-
+    const auto attn_metadata =
+        persistent_param_.update(tokens, positions, params, padded_num_tokens_);
     const torch::Tensor& fresh_fa3_scheduler_metadata =
-        replay_params_opt.value()
-            .attn_metadata->fa3_metadata.fa3_scheduler_metadata;
+        attn_metadata->fa3_metadata.fa3_scheduler_metadata;
     if (captured_fa3_scheduler_metadata_.defined()) {
       CHECK(fresh_fa3_scheduler_metadata.defined())
           << "FA3 scheduler metadata disappeared after graph capture";
@@ -1349,8 +1249,7 @@ ModelOutput MusaGraph::replay(const torch::Tensor& tokens,
       return env && std::string(env) == "1";
     }();
     if (s_keep_host_mirror_refresh) {
-      refresh_persistent_paged_kv_host_mirrors(
-          replay_params_opt.value().attn_metadata);
+      refresh_persistent_paged_kv_host_mirrors(*attn_metadata);
     }
 
     if (s_enable_graph_timing()) {
@@ -1375,8 +1274,7 @@ ModelOutput MusaGraph::replay(const torch::Tensor& tokens,
   // Return the actual num_tokens portion of ModelOutput
   // Note: aux_hidden_states handling is done in MusaGraphExecutorImpl::run()
   // since replay() doesn't have access to options
-  ModelOutput output(get_hidden_states(actual_num_tokens));
-  return output;
+  return ModelOutput(get_hidden_states(actual_num_tokens));
 }
 
 MusaGraphExecutorImpl::MusaGraphExecutorImpl(CausalLM* model,
@@ -1384,8 +1282,6 @@ MusaGraphExecutorImpl::MusaGraphExecutorImpl(CausalLM* model,
                                              const torch::Device& device,
                                              const runtime::Options& options)
     : model_(model), args_(args), device_(device), options_(options) {
-  CHECK(!options_.enable_graph() || !options_.enable_graph_vmm_pool())
-      << "MUSA graphs require enable_graph_vmm_pool=false";
   // Keep one pool per executor instance so all captured graphs can reuse it,
   // while avoiding cross-instance stale-handle reuse.
   graph_pool_ = at::musa::graph_pool_handle();
@@ -1396,23 +1292,6 @@ MusaGraphExecutorImpl::MusaGraphExecutorImpl(CausalLM* model,
       persistent_param_->get_persistent_tensor_bytes();
   LOG(INFO) << "Persistent input tensor total size: " << persistent_bytes
             << " bytes (" << (persistent_bytes / (1024 * 1024)) << " MB)";
-}
-
-std::optional<std::pair<torch::Tensor, torch::Tensor>>
-MusaGraphExecutorImpl::find_first_full_attention_cache(
-    const std::vector<KVCache>& kv_caches) {
-  for (const auto& cache : kv_caches) {
-    if (cache.empty()) {
-      continue;
-    }
-    auto k_cache = cache.get_k_cache();
-    auto v_cache = cache.get_v_cache();
-    if (k_cache.defined() && v_cache.defined() && k_cache.numel() > 0 &&
-        v_cache.numel() > 0) {
-      return std::make_pair(std::move(k_cache), std::move(v_cache));
-    }
-  }
-  return std::nullopt;
 }
 
 MusaGraphExecutorImpl::~MusaGraphExecutorImpl() { graphs_.clear(); }
@@ -1454,7 +1333,7 @@ ModelOutput MusaGraphExecutorImpl::attach_aux_hidden_states_if_needed(
 
 void MusaGraphExecutorImpl::prepare_graph_embedding(
     const torch::Tensor& tokens,
-    GraphExecutionInput<ModelParamsView>& graph_input) const {
+    GraphExecutionInput& graph_input) const {
   if (graph_input.params().embedding.input_embedding.defined()) {
     return;
   }
@@ -1539,7 +1418,7 @@ ModelOutput MusaGraphExecutorImpl::run(const torch::Tensor& tokens,
       return model_->forward(tokens, positions, kv_caches, params);
     }
 
-    GraphExecutionInput<ModelParamsView> graph_input(params);
+    GraphExecutionInput graph_input(params);
     prepare_graph_embedding(tokens, graph_input);
     const ModelParamsView& graph_params = graph_input.params();
 
@@ -1586,7 +1465,7 @@ ModelOutput MusaGraphExecutorImpl::run(const torch::Tensor& tokens,
       // reflects the current token batch (the capture-time embedding above
       // would otherwise be reused unchanged, which is only correct in the
       // unlikely case the post-capture request happens to match exactly).
-      GraphExecutionInput<ModelParamsView> replay_input(params);
+      GraphExecutionInput replay_input(params);
       prepare_graph_embedding(tokens, replay_input);
       auto result = graphs_[bucket_num_tokens]->replay(
           tokens, positions, kv_caches, replay_input.params());

@@ -463,8 +463,8 @@ TEST_F(KVCacheManagerTest,
   const auto free_history = pool.num_free_blocks();
   Sequence source = make_sequence(/*index=*/0, {1, 2, 3, 4, 5, 6, 7, 8, 9});
   ASSERT_TRUE(pool.allocate(&source));
-  ASSERT_TRUE(source.has_linear_state_slot());
   const int32_t live_slot = source.get_linear_state_slot_id();
+  ASSERT_GE(live_slot, 0);
   EXPECT_EQ(source.kv_state().num_blocks(BlockType::KV), 3u);
   EXPECT_EQ(test::recurrent_capacity(pool).value().blocks.free_blocks,
             free_states - 1);
@@ -694,7 +694,7 @@ TEST_F(KVCacheManagerTest, GlmMtpTailOnlyUsesCheckpointStateWithoutSsmRows) {
   Sequence source = make_sequence(
       0, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17});
   ASSERT_TRUE(pool.allocate(&source, /*num_tokens=*/16));
-  ASSERT_TRUE(source.has_linear_state_slot());
+  ASSERT_GE(source.get_linear_state_slot_id(), 0);
   source.kv_state().set_kv_cache_tokens_num(/*num=*/16);
   ASSERT_TRUE(pool.allocate(&source));
   ASSERT_EQ(source.kv_state().num_cached_blocks(/*type=*/BlockType::LINEAR),

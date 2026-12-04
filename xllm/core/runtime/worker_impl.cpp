@@ -127,58 +127,10 @@ struct LinearStateInputRows {
   int64_t active_rows = 0;
   bool empty_shard = false;
 };
-#endif
 
-#if defined(USE_NPU) || defined(USE_CUDA) || defined(USE_MUSA)
-// NPU, CUDA, and MUSA workers carry the same host attention views, so they
-// derive linear-state rows identically. NPU and MUSA models also read back
-// parallel.query_start_loc.
-LinearStateInputRows get_host_linear_state_rows(
+LinearStateInputRows prepare_linear_state_mask_input(
     const ModelParamsView& input_params) {
-  // Early-return on dummy/empty-shard inputs. Under dp>1, an empty shard is
-  // padded with a fake token by worker_impl but its GDN-related tensors
-  // (attention.device.kv_cache_tokens_nums etc.) are left undefined. Reading
-  // them below would raise a c10::Error at gt_Scalar. The condition mirrors
-  // the is_dummy branch of AttentionMetadataBuilder::build in
-  // core/layers/common/attention_metadata_builder.cpp.
-  if (input_params.meta.q_max_seq_len == 0 ||
-      input_params.meta.num_sequences == 0) {
-    return {{}, 0, /*empty_shard=*/true};
-  }
-  const std::vector<int32_t>& host_q_seq_lens =
-      input_params.attention.host.q_seq_lens;
-  const int64_t num_reqs = host_q_seq_lens.empty()
-                               ? input_params.meta.num_sequences
-                               : static_cast<int64_t>(host_q_seq_lens.size());
-
-#if defined(USE_NPU) || defined(USE_MUSA)
-  util::fill_query_start_loc(
-      input_params.parallel.query_start_loc,
-      Slice<int32_t>(host_q_seq_lens, static_cast<size_t>(num_reqs)));
-#endif
-
-  const std::vector<int32_t>& cached_tokens =
-      input_params.attention.host.kv_cache_tokens_nums;
-  CHECK(!cached_tokens.empty())
-      << "linear-state input requires host kv cache token counts";
-  int64_t active_rows = num_reqs;
-#if defined(USE_MUSA)
-  // Decode graph padding has query rows for the bucket but recurrent-state
-  // metadata only for real sequences. Spec-verify intentionally expands each
-  // logical row, so retain its repeated-row mask behavior.
-  const int64_t cached_row_count = static_cast<int64_t>(cached_tokens.size());
-  if (input_params.meta.batch_forward_type.is_decode() &&
-      input_params.meta.q_max_seq_len <= 1 && num_reqs > cached_row_count) {
-    active_rows = cached_row_count;
-  }
-#endif
-  return {cached_tokens, active_rows, /*empty_shard=*/false};
-}
-#endif
-
 #if defined(USE_MLU)
-LinearStateInputRows get_mlu_linear_state_rows(
-    const ModelParamsView& input_params) {
   const std::vector<int32_t>& cached_tokens =
       input_params.attention.host.kv_cache_tokens_nums;
   const std::vector<int32_t>& host_q_seq_lens =
@@ -211,6 +163,41 @@ LinearStateInputRows get_mlu_linear_state_rows(
       << "invalid MLU linear-state slot layout: sequence_rows=" << sequence_rows
       << ", active_rows=" << active_rows << ", slot_rows=" << slot_rows;
   return {cached_tokens, active_rows, /*empty_shard=*/false};
+#else
+  // Dummy shards have no linear-state metadata.
+  if (input_params.meta.q_max_seq_len == 0 ||
+      input_params.meta.num_sequences == 0) {
+    return {{}, 0, /*empty_shard=*/true};
+  }
+  const std::vector<int32_t>& host_q_seq_lens =
+      input_params.attention.host.q_seq_lens;
+  const int64_t num_reqs = host_q_seq_lens.empty()
+                               ? input_params.meta.num_sequences
+                               : static_cast<int64_t>(host_q_seq_lens.size());
+
+#if defined(USE_NPU) || defined(USE_MUSA)
+  util::fill_query_start_loc(
+      input_params.parallel.query_start_loc,
+      Slice<int32_t>(host_q_seq_lens, static_cast<size_t>(num_reqs)));
+#endif
+
+  const std::vector<int32_t>& cached_tokens =
+      input_params.attention.host.kv_cache_tokens_nums;
+  CHECK(!cached_tokens.empty())
+      << "linear-state input requires host kv cache token counts";
+  int64_t active_rows = num_reqs;
+#if defined(USE_MUSA)
+  // Decode graph padding has query rows for the bucket but recurrent-state
+  // metadata only for real sequences. Spec-verify intentionally expands each
+  // logical row, so retain its repeated-row mask behavior.
+  const int64_t cached_row_count = static_cast<int64_t>(cached_tokens.size());
+  if (input_params.meta.batch_forward_type.is_decode() &&
+      input_params.meta.q_max_seq_len <= 1 && num_reqs > cached_row_count) {
+    active_rows = cached_row_count;
+  }
+#endif
+  return {cached_tokens, active_rows, /*empty_shard=*/false};
+#endif
 }
 #endif
 
@@ -1039,11 +1026,7 @@ void WorkerImpl::prepare_work_before_execute(const Input& input,
 #endif
 
     if (has_request_state_cache()) {
-#if defined(USE_MLU)
-      const auto rows = get_mlu_linear_state_rows(execution_params);
-#else
-      const auto rows = get_host_linear_state_rows(execution_params);
-#endif
+      const auto rows = prepare_linear_state_mask_input(execution_params);
       if (rows.empty_shard) {
         execution_params.linear_state_validity_mask.clear();
       } else {
@@ -1621,8 +1604,8 @@ uint32_t WorkerImpl::transfer_kv_blocks(
   return 0;
 }
 
-std::shared_ptr<HierarchyKVTransfer>
-WorkerImpl::create_hierarchy_kv_transfer() {
+std::shared_ptr<HierarchyKVTransfer> WorkerImpl::create_hierarchy_kv_transfer(
+    const Stream& producer_stream) {
   CHECK_GT(options_.host_blocks_factor(), 1.0)
       << "Hierarchy KV cache transfer requires Host cache blocks.";
   CHECK_GT(options_.dp_size(), 0u);
@@ -1658,11 +1641,9 @@ WorkerImpl::create_hierarchy_kv_transfer() {
       .kv_split_rank(parallel_args.kv_split_rank())
       .dp_local_rank(dp_local_rank)
       .kv_replica_rank(kv_replica_rank)
-      .layers(context_.get_model_args().n_layers())
       .host_blocks_factor(options_.host_blocks_factor())
       .enable_fabric_host_kv(options_.enable_fabric_host_kv())
       .layers_wise_copy_batchs(options_.layers_wise_copy_batchs())
-      .enable_mla(options_.enable_mla())
       .enable_kvcache_store(options_.enable_kvcache_store())
       .store_backend(options_.store_backend())
       .store_protocol(options_.store_protocol())
@@ -1672,33 +1653,25 @@ WorkerImpl::create_hierarchy_kv_transfer() {
       .store_local_hostname(options_.store_local_hostname())
       .store_namespace(options_.model_id())
       .store_worker_id(worker_id);
-  return std::make_shared<HierarchyKVTransfer>(transfer_options, device_);
+  return std::make_shared<HierarchyKVTransfer>(
+      transfer_options, device_, producer_stream);
 }
 
 void WorkerImpl::bind_hierarchy_kv_transfer(
     std::shared_ptr<HierarchyKVTransfer> transfer,
     HierarchyKVTransfer::CacheRole role,
-    const Stream* producer_stream,
     std::string store_key_component) {
-  CHECK(producer_stream != nullptr) << "Producer stream must not be null.";
   set_hierarchy_kv_transfer(std::move(transfer));
   hierarchy_kv_cache_role_ = role;
-  hierarchy_kv_cache_producer_stream_ = producer_stream;
   hierarchy_kv_cache_store_key_component_ = std::move(store_key_component);
 }
 
-void WorkerImpl::register_hierarchy_kv_cache(
-    HierarchyKVTransfer& transfer,
-    HierarchyKVTransfer::CacheRole role,
-    const Stream* producer_stream) {
+void WorkerImpl::register_hierarchy_kv_cache(HierarchyKVTransfer& transfer) {
   CHECK(hierarchy_kv_transfer_context_.has_value())
       << "Hierarchy KV cache transfer context is not initialized.";
-  CHECK(producer_stream != nullptr) << "Producer stream must not be null.";
-  CHECK(!kv_caches_.empty()) << "kv_caches is not initialized.";
-
   HierarchyKVTransfer::CacheRegistration registration;
-  registration.role = role;
-  registration.enable_mla = cache_layout_->enable_mla();
+  registration.role =
+      hierarchy_kv_cache_role_.value_or(HierarchyKVTransfer::CacheRole::TARGET);
   registration.device_kv_caches = &kv_caches_;
   registration.kv_cache_shape = hierarchy_kv_transfer_context_->kv_cache_shape;
   registration.create_options = hierarchy_kv_transfer_context_->create_options;
@@ -1707,7 +1680,6 @@ void WorkerImpl::register_hierarchy_kv_cache(
       parallel.world_size() / parallel.dp_size() / parallel.cp_size();
   registration.tensor_layout =
       cache_layout_->tensor_layout_context(parallel.rank() % tp_size, tp_size);
-  registration.producer_stream = producer_stream;
   registration.store_key_component = hierarchy_kv_cache_store_key_component_;
 
   transfer.register_cache(std::move(registration));
@@ -1729,7 +1701,6 @@ std::shared_ptr<HierarchyKVTransfer> WorkerImpl::get_hierarchy_kv_transfer()
 void WorkerImpl::clear_hierarchy_kv_transfer() {
   hierarchy_kv_transfer_.reset();
   hierarchy_kv_cache_role_.reset();
-  hierarchy_kv_cache_producer_stream_ = nullptr;
   hierarchy_kv_cache_store_key_component_.clear();
 }
 
@@ -1764,32 +1735,22 @@ void WorkerImpl::init_hierarchy_kv_transfer(
       << "Hierarchy KV cache transfer context is already initialized.";
   hierarchy_kv_transfer_context_.emplace(
       HierarchyKVTransferContext{kv_cache_shape, kv_cache_create_options});
-  if (options_.enable_kvcache_store()) {
-    CHECK_GT(options_.host_blocks_factor(), 1.0)
-        << "KV cache Store requires Host cache blocks.";
-  }
   if (options_.host_blocks_factor() <= 1.0) {
     return;
   }
 
   if (hierarchy_kv_transfer_ == nullptr) {
     std::shared_ptr<HierarchyKVTransfer> transfer =
-        create_hierarchy_kv_transfer();
-    register_hierarchy_kv_cache(*transfer,
-                                HierarchyKVTransfer::CacheRole::TARGET,
-                                compute_stream_.get());
-    CHECK(transfer->finalize_registration());
+        create_hierarchy_kv_transfer(*compute_stream_);
+    register_hierarchy_kv_cache(*transfer);
+    transfer->finalize_registration();
     set_hierarchy_kv_transfer(std::move(transfer));
     return;
   }
 
   CHECK(hierarchy_kv_cache_role_.has_value())
       << "Pre-bound hierarchy KV cache transfer is missing a cache role.";
-  CHECK(hierarchy_kv_cache_producer_stream_ != nullptr)
-      << "Pre-bound hierarchy KV cache transfer is missing a producer stream.";
-  register_hierarchy_kv_cache(*hierarchy_kv_transfer_,
-                              hierarchy_kv_cache_role_.value(),
-                              hierarchy_kv_cache_producer_stream_);
+  register_hierarchy_kv_cache(*hierarchy_kv_transfer_);
 }
 #if defined(USE_NPU)
 void WorkerImpl::prepare_mla_prefixcache_inputs(

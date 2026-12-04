@@ -108,6 +108,12 @@ std::unique_ptr<ExecutorImpl> ExecutorImplFactory::create_executor_impl(
     throw std::runtime_error("No valid executor type found: " + executor_type);
   }
 
+#if defined(USE_MUSA)
+  if (executor_type == "musa" && extension_impl.empty()) {
+    CHECK(!options.enable_graph_vmm_pool())
+        << "MUSA graphs require enable_graph_vmm_pool=false";
+  }
+#endif
   return implementation_it->second.creator(model, args, device, options);
 }
 

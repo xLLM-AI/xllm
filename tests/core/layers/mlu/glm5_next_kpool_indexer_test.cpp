@@ -1098,7 +1098,8 @@ TEST(Glm5NextKPoolIndexerTest,
   params.attention.host.kpool_query_lens = query_lens;
   params.enable_graph = false;
   params.attention.rebuild_device_buffer(device);
-  ModelParamsView ready = ModelInputSnapshot(params.to(device)).view();
+  auto ready_owner = params.to(device);
+  ModelParamsView ready(ready_owner);
   AttentionMetadata metadata =
       AttentionMetadataBuilder::build(ready, true, {}, device);
   prepare_glm5_next_kpool_metadata(metadata, device);

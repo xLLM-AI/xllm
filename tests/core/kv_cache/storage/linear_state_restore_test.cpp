@@ -444,7 +444,8 @@ TEST(LinearStateRestoreTest, KPoolOnlyCachePreservesWarmAndPaddingSlots) {
   EXPECT_TRUE(torch::equal(tensors.kpool_tail[0], padding));
 }
 
-struct StaticSharedTestCache {
+class StaticSharedTestCache {
+ public:
   std::shared_ptr<StaticKVLayout> layout;
   std::unique_ptr<StaticKVBlockPool> pool;
   std::vector<KVCache> caches;
@@ -460,7 +461,7 @@ struct StaticSharedTestCache {
       if (type == BlockType::KV) {
         pool->append_full_block_rows(id, &rows);
       } else {
-        pool->append_linear_state_rows(id, &rows);
+        pool->append_linear_state_slots(id, rows);
       }
     }
     if (type == BlockType::KV) {
@@ -527,8 +528,8 @@ TEST(LinearStateRestoreTest, StaticCopyFollowsEachLayerAndRoleMapping) {
   const int32_t destination = ids[1];
   std::vector<int32_t> source_rows;
   std::vector<int32_t> destination_rows;
-  fixture.pool->append_linear_state_rows(source, &source_rows);
-  fixture.pool->append_linear_state_rows(destination, &destination_rows);
+  fixture.pool->append_linear_state_slots(source, source_rows);
+  fixture.pool->append_linear_state_slots(destination, destination_rows);
   ASSERT_EQ(source_rows.size(), 4u);
   ASSERT_EQ(destination_rows.size(), 4u);
   EXPECT_NE(source_rows[0], source_rows[2]);

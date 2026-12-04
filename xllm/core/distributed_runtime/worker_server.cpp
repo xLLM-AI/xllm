@@ -495,6 +495,7 @@ WorkerServer::WorkerServer(int32_t local_worker_idx,
                            WorkerType worker_type,
                            bool use_spawn_worker)
     : server_name_("DistributeWorkerServer") {
+  options.validate_startup();
   server_name_.append(std::to_string(options.server_idx()));
   // Eagle3/DFlash targets capture aux hidden states and don't support spawned
   // workers yet.

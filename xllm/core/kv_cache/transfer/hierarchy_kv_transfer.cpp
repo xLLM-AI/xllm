@@ -70,8 +70,9 @@ class LoadEventSynchronizer final : public LayerSynchronizer {
 }  // namespace
 
 HierarchyKVTransfer::HierarchyKVTransfer(const Options& options,
-                                         const torch::Device& device)
-    : options_(options), device_(device) {
+                                         const torch::Device& device,
+                                         const Stream& producer_stream)
+    : options_(options), device_(device), producer_stream_(producer_stream) {
   device_.set_device();
   device_.init_device_context();
   load_threadpool_ = std::make_unique<ThreadPool>(
@@ -79,25 +80,6 @@ HierarchyKVTransfer::HierarchyKVTransfer(const Options& options,
       /*init_func=*/[this]() mutable { device_.set_device(); },
       /*cpu_binding=*/false,
       /*pool_name=*/"HierarchyKVTransfer.load");
-}
-
-HierarchyKVTransfer::HierarchyKVTransfer(
-    const Options& options,
-    const torch::Device& device,
-    const Stream* compute_stream,
-    std::vector<xllm::KVCache>* kv_caches_ptr,
-    const KVCacheShape& kv_cache_shape,
-    const KVCacheCreateOptions& create_options)
-    : HierarchyKVTransfer(options, device) {
-  CacheRegistration registration;
-  registration.role = CacheRole::TARGET;
-  registration.enable_mla = options.enable_mla();
-  registration.device_kv_caches = kv_caches_ptr;
-  registration.kv_cache_shape = kv_cache_shape;
-  registration.create_options = create_options;
-  registration.producer_stream = compute_stream;
-  register_cache(std::move(registration));
-  CHECK(finalize_registration());
 }
 
 HierarchyKVTransfer::~HierarchyKVTransfer() { shutdown(); }
@@ -110,8 +92,6 @@ void HierarchyKVTransfer::register_cache(CacheRegistration registration) {
       << "Device KV caches must not be null.";
   CHECK(!registration.device_kv_caches->empty())
       << "Device KV caches must not be empty.";
-  CHECK(registration.producer_stream != nullptr)
-      << "Producer stream must not be null.";
   const auto duplicate_role =
       std::find_if(cache_domains_.begin(),
                    cache_domains_.end(),
@@ -124,12 +104,10 @@ void HierarchyKVTransfer::register_cache(CacheRegistration registration) {
   CacheDomain domain;
   domain.handle = static_cast<CacheHandle>(cache_domains_.size());
   domain.role = registration.role;
-  domain.enable_mla = registration.enable_mla;
   domain.tensor_layout = registration.tensor_layout;
   domain.device_kv_caches = registration.device_kv_caches;
   domain.kv_cache_shape = std::move(registration.kv_cache_shape);
   domain.create_options = std::move(registration.create_options);
-  domain.producer_stream = registration.producer_stream;
   domain.store_key_component = std::move(registration.store_key_component);
   if (domain.store_key_component.empty()) {
     domain.store_key_component =
@@ -138,17 +116,11 @@ void HierarchyKVTransfer::register_cache(CacheRegistration registration) {
   cache_domains_.emplace_back(std::move(domain));
 }
 
-bool HierarchyKVTransfer::finalize_registration() {
+void HierarchyKVTransfer::finalize_registration() {
   CHECK(!registration_finalized_)
       << "Hierarchy KV cache registration is already finalized.";
   CHECK(!shutdown_) << "Hierarchy KV cache transfer is shut down.";
   CHECK(!cache_domains_.empty()) << "No KV cache domain is registered.";
-
-  const Stream* producer_stream = cache_domains_.front().producer_stream;
-  for (const CacheDomain& domain : cache_domains_) {
-    CHECK_EQ(domain.producer_stream, producer_stream)
-        << "All KV cache domains must share one producer stream in phase two.";
-  }
 
   HostKVTransferConfig config;
   if (options_.host_blocks_factor() > 1.0) {
@@ -195,22 +167,18 @@ bool HierarchyKVTransfer::finalize_registration() {
     host_kv_transfer_ = create_host_kv_transfer(
         HostKVLayout(max_layer_count, std::move(combined_groups), device_),
         device_,
-        *producer_stream,
+        producer_stream_,
         config);
   }
 
   if (options_.enable_kvcache_store()) {
-    CHECK(options_.host_blocks_factor() > 1.0)
-        << "Mooncake Store requires Host cache capacity.";
     HostCacheStoreIndex store_index;
     for (CacheDomain& domain : cache_domains_) {
-      CHECK(!domain.store_key_component.empty())
-          << "Mooncake Store requires a cache key component.";
       for (auto& [block_type, host_cache] : domain.host_caches_by_type) {
         HostCacheStoreEntry entry{domain.handle,
                                   domain.store_key_component,
                                   host_cache.get(),
-                                  domain.enable_mla,
+                                  domain.tensor_layout.enable_mla,
                                   domain.role == CacheRole::TARGET};
 #if defined(USE_NPU)
         if (config.fabric_allocator && config.fabric_allocator->is_shared()) {
@@ -260,7 +228,6 @@ bool HierarchyKVTransfer::finalize_registration() {
               << ", kv_split_rank=" << store_config.kv_split_rank;
   }
   registration_finalized_ = true;
-  return true;
 }
 
 void HierarchyKVTransfer::get_store_key_layout(

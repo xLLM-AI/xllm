@@ -214,8 +214,6 @@ class SchedulerPolicy {
       size_t allocated_seqs,
       double allocated_estimate_latency,
       bool budget_exhausted);
-  bool should_wait_for_decode_restore(const std::shared_ptr<Request>& request,
-                                      const SchedulerState& state) const;
   void enqueue_decode_restore(const std::shared_ptr<Request>& request,
                               SchedulerState& state);
 
@@ -223,7 +221,6 @@ class SchedulerPolicy {
   void cache_in_batch_prefix(const std::vector<Sequence*>& sequences,
                              const std::vector<size_t>& token_budgets,
                              SchedulerState& state);
-  void clear_mtp_bootstrap(Request* request, const SchedulerState& state);
 
   BatchMode batch_mode_;
   const SchedulerOptions& options_;
@@ -352,6 +349,8 @@ class UnifiedPolicy : public SchedulerPolicy {
                         int32_t latency_budget,
                         const SchedulerState& state);
 };
+
+void clear_mtp_bootstrap(Request& request, const SchedulerOptions& options);
 
 // Builds the BatchMode that selects the scheduler policy. Constraints
 // (chunked prefill, CP/KV split/MTP, PD PREFILL) override the raw options.

@@ -753,8 +753,7 @@ void CompositeBlockManager::allocate_shared_for_sequence(Sequence* seq) {
   switch (combination_) {
     case LeafCombination::FLAT_KV:
       CHECK_EQ(probes.size(), 1u) << "FLAT_KV expects a single KV probe";
-      kv_state.add_shared_blocks(
-          /*type=*/BlockType::KV, std::move(probes.front().blocks), num_tokens);
+      kv_state.add_shared_blocks(std::move(probes.front().blocks), num_tokens);
       break;
     case LeafCombination::FLAT_KV_LINEAR: {
       TrimOutcome trimmed = trim_flat_kv_linear(std::move(probes), num_tokens);
@@ -769,8 +768,7 @@ void CompositeBlockManager::allocate_shared_for_sequence(Sequence* seq) {
         if (probe.type == BlockType::LINEAR) {
           kv_state.mount_composite_shared(probe.type, std::move(probe.blocks));
         } else {
-          kv_state.add_shared_blocks(
-              probe.type, std::move(probe.blocks), num_tokens);
+          kv_state.add_shared_blocks(std::move(probe.blocks), num_tokens);
         }
       }
       break;

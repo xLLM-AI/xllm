@@ -2151,11 +2151,12 @@ TEST(BatchTest, ChunkedPDTransferUsesStepWindow) {
       find_mapping(input.transfer_kv_infos[0], BlockType::KV);
   EXPECT_EQ(mapping.local_ids, (std::vector<uint64_t>{1, 2}));
   EXPECT_EQ(mapping.remote_ids, (std::vector<uint64_t>{100, 101}));
-  EXPECT_EQ(seq.kv_state().pd_transfer()->next_block_idx(BlockType::KV), 0u);
   batch.process_sample_output(RawForwardOutput{}, BatchOutputAction::IMMEDIATE);
   scheduler_tasks.run_ready();
   seq.kv_state().pd_transfer()->wait_for_push();
-  EXPECT_EQ(seq.kv_state().pd_transfer()->next_block_idx(BlockType::KV), 2u);
+  const auto next = seq.kv_state().prepare_pd_push(/*seq_len=*/8,
+                                                   /*kv_split_size=*/1);
+  EXPECT_TRUE(next.info.mappings.front().remote_ids.empty());
 }
 
 TEST(BatchTest, PrefixCacheTransferIgnoresKvCacheCursor) {
@@ -2210,11 +2211,12 @@ TEST(BatchTest, PrefixCacheTransferIgnoresKvCacheCursor) {
       find_mapping(input.transfer_kv_infos[0], BlockType::KV);
   EXPECT_EQ(mapping.local_ids, (std::vector<uint64_t>{1, 2, 3}));
   EXPECT_EQ(mapping.remote_ids, (std::vector<uint64_t>{100, 101, 102}));
-  EXPECT_EQ(seq.kv_state().pd_transfer()->next_block_idx(BlockType::KV), 0u);
   batch.process_sample_output(RawForwardOutput{}, BatchOutputAction::IMMEDIATE);
   scheduler_tasks.run_ready();
   seq.kv_state().pd_transfer()->wait_for_push();
-  EXPECT_EQ(seq.kv_state().pd_transfer()->next_block_idx(BlockType::KV), 2u);
+  const auto next = seq.kv_state().prepare_pd_push(/*seq_len=*/10,
+                                                   /*kv_split_size=*/1);
+  EXPECT_EQ(next.info.mappings.front().remote_ids, std::vector<uint64_t>{102});
 }
 
 TEST(BatchTest, ForwardInputPreservesTransferInfoAndBatchId) {
@@ -3566,7 +3568,7 @@ TEST(BatchTest, CancelledOverlapOutputDoesNotUpdateReleasedSequence) {
       pool.deallocate_without_cache(&cancelled);
       EXPECT_GT(pool.num_free_blocks().front(), free_blocks_before_release);
       EXPECT_FALSE(cancelled.has_any_blocks());
-      EXPECT_FALSE(cancelled.has_linear_state_slot());
+      EXPECT_EQ(cancelled.get_linear_state_slot_id(), -1);
       if (tensor_output) {
         SampleOutput output;
         output.next_tokens = torch::tensor({{101}, {202}}, torch::kInt64);

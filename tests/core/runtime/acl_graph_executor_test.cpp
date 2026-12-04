@@ -89,14 +89,14 @@ class AclGraphExecutorTestEnvironment : public ::testing::Environment {
 namespace xllm {
 
 TEST(DeepseekV4MetadataInputTest, KeepsOnlyDraftRegisteredBlockTables) {
-  ModelParamsView target_input_params =
-      ModelInputSnapshot(LlmModelParams()).view();
+  LlmModelParams target_input_params_owner;
+  ModelParamsView target_input_params(target_input_params_owner);
   target_input_params.multi_block_tables = {
       torch::tensor({{10}}, torch::kInt32),
       torch::tensor({{20}}, torch::kInt32),
       torch::tensor({{30}}, torch::kInt32)};
 
-  ModelParamsView draft_input_params = target_input_params.clone().view();
+  ModelParamsView draft_input_params = target_input_params.clone();
   deepseek_v4_clamp_multi_block_tables(draft_input_params,
                                        /*registered_group_count=*/1);
 
@@ -107,7 +107,8 @@ TEST(DeepseekV4MetadataInputTest, KeepsOnlyDraftRegisteredBlockTables) {
 }
 
 TEST(DeepseekV4MetadataInputTest, PreservesMatchingTargetBlockTables) {
-  ModelParamsView input_params = ModelInputSnapshot(LlmModelParams()).view();
+  LlmModelParams input_params_owner;
+  ModelParamsView input_params(input_params_owner);
   input_params.multi_block_tables = {torch::tensor({{10}}, torch::kInt32),
                                      torch::tensor({{20}}, torch::kInt32),
                                      torch::tensor({{30}}, torch::kInt32)};
@@ -541,7 +542,8 @@ TEST(DeepseekV4ModelTest, ReturnsPreHcHiddenStatesForMtp) {
       torch::zeros({1}, torch::dtype(torch::kInt).device(device));
   const torch::Tensor positions =
       torch::zeros({1}, torch::dtype(torch::kInt).device(device));
-  ModelParamsView input_params = ModelInputSnapshot(LlmModelParams()).view();
+  LlmModelParams input_params_owner;
+  ModelParamsView input_params(input_params_owner);
   input_params.meta.num_sequences = 1;
   input_params.embedding.input_embedding = pre_hc_hidden;
   input_params.attn_metadata = std::make_shared<layer::AttentionMetadata>();
@@ -912,7 +914,8 @@ TEST(AclGraphPersistentParamTest, PaddingUsesInstanceOptionsForLmHead) {
   npu::GraphPersistentParam padded_draft(args, device, padded_options);
   npu::GraphPersistentParam exact_draft(args, device, exact_options);
 
-  ModelParamsView params = ModelInputSnapshot(LlmModelParams()).view();
+  LlmModelParams params_owner;
+  ModelParamsView params(params_owner);
   params.meta.batch_forward_type = BatchForwardType::DECODE;
   params.meta.num_sequences = 3;
   params.attention.host.q_seq_lens = {1, 1, 1};
@@ -966,7 +969,8 @@ TEST(AclGraphPersistentParamTest, SpecVerifyMetadataUsesTokenCapacity) {
       torch::dtype(torch::kInt).device(device);
   const torch::Tensor tokens = torch::arange(kValidateRows, int_options);
   const torch::Tensor positions = torch::arange(kValidateRows, int_options);
-  ModelParamsView params = ModelInputSnapshot(LlmModelParams()).view();
+  LlmModelParams params_owner;
+  ModelParamsView params(params_owner);
   params.meta.batch_forward_type = BatchForwardType::DECODE;
   params.meta.num_sequences = kValidateRows;
   params.attention.host.q_seq_lens.assign(kValidateRows, 1);
@@ -1030,7 +1034,8 @@ TEST_P(HybridSpecVerifyPaddingTest, MetadataCoversBucketPadding) {
       torch::dtype(torch::kInt).device(device);
   const torch::Tensor tokens = torch::arange(kActualNumTokens, int_options);
   const torch::Tensor positions = torch::arange(kActualNumTokens, int_options);
-  ModelParamsView params = ModelInputSnapshot(LlmModelParams()).view();
+  LlmModelParams params_owner;
+  ModelParamsView params(params_owner);
   params.meta.batch_forward_type = BatchForwardType::DECODE;
   params.meta.num_sequences = kNumSequences;
   params.meta.q_max_seq_len = kSpecWidth;
@@ -1131,7 +1136,8 @@ TEST(AclGraphPersistentParamTest,
       options,
       /*is_hybrid_linear_attention=*/true);
 
-  ModelParamsView params = ModelInputSnapshot(LlmModelParams()).view();
+  LlmModelParams params_owner;
+  ModelParamsView params(params_owner);
   params.meta.batch_forward_type = BatchForwardType::DECODE;
   params.meta.num_sequences = 1;
   params.meta.q_max_seq_len = kSpecWidth;
@@ -1352,7 +1358,8 @@ TEST(AclGraphPersistentParamTest, SpecVerifyGraphUpdateSupportsRuntimeBatch) {
       options,
       /*is_hybrid_linear_attention=*/true);
 
-  ModelParamsView params = ModelInputSnapshot(LlmModelParams()).view();
+  LlmModelParams params_owner;
+  ModelParamsView params(params_owner);
   params.meta.batch_forward_type = BatchForwardType::DECODE;
   params.meta.num_sequences = kBatchSize;
   params.meta.q_max_seq_len = kSpecWidth;
@@ -1417,7 +1424,7 @@ TEST(AclGraphPersistentParamTest, SpecVerifyGraphUpdateSupportsRuntimeBatch) {
   params.graph.expanded_block_tables =
       expanded_block_tables_flat.view({kNumTokens, 2});
 
-  ModelParamsView detached_params = params.clone().view();
+  ModelParamsView detached_params = params.clone();
   AttentionInputView detached_attention = detached_params.attention;
   ASSERT_TRUE(detached_attention.rebuild_device_buffer(device));
   EXPECT_NE(params.attention.attention_device_buffer.data_ptr(),
@@ -1456,7 +1463,8 @@ TEST(AclGraphPersistentParamTest, DecodeUpdatesEplbMaskWithoutSpecAttention) {
   npu::GraphPersistentParam persistent_params(
       args, torch::Device(torch::kCPU), options);
 
-  ModelParamsView params = ModelInputSnapshot(LlmModelParams()).view();
+  LlmModelParams params_owner;
+  ModelParamsView params(params_owner);
   params.meta.batch_forward_type = BatchForwardType::DECODE;
   params.meta.num_sequences = 2;
   params.attention.host.q_seq_lens = {1, 1};
@@ -1513,7 +1521,8 @@ TEST(AclGraphPersistentParamTest, DecodePadsEachDpRankEplbMaskIndependently) {
   npu::GraphPersistentParam persistent_params(
       args, torch::Device(torch::kCPU), options);
 
-  ModelParamsView params = ModelInputSnapshot(LlmModelParams()).view();
+  LlmModelParams params_owner;
+  ModelParamsView params(params_owner);
   params.meta.batch_forward_type = BatchForwardType::DECODE;
   params.meta.num_sequences = 3;
   params.attention.host.q_seq_lens = {1, 1, 1};

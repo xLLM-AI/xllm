@@ -98,11 +98,9 @@ class TestHierarchyWorker final : public LLMWorkerImpl {
 
   std::shared_ptr<HierarchyKVTransfer> recreate_hierarchy_transfer() {
     std::shared_ptr<HierarchyKVTransfer> transfer =
-        create_hierarchy_kv_transfer();
-    register_hierarchy_kv_cache(*transfer,
-                                HierarchyKVTransfer::CacheRole::TARGET,
-                                compute_stream_.get());
-    EXPECT_TRUE(transfer->finalize_registration());
+        create_hierarchy_kv_transfer(*compute_stream_);
+    register_hierarchy_kv_cache(*transfer);
+    transfer->finalize_registration();
     return transfer;
   }
 };

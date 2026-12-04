@@ -318,7 +318,7 @@ TEST(StaticKVTensorAllocatorNpuTest,
       views.values[layer][live_page].fill_(29);
     }
     std::vector<int32_t> state_rows;
-    block_pool->append_linear_state_rows(state.front().id(), &state_rows);
+    block_pool->append_linear_state_slots(state.front().id(), state_rows);
     for (size_t layer = 0; layer < views.conv.size(); ++layer) {
       views.conv[layer][state_rows[2 * layer]].fill_(31);
       views.ssm[layer]

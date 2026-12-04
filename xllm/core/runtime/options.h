@@ -35,6 +35,7 @@ namespace runtime {
 
 class Options {
  public:
+  void validate_startup() const;
   void validate(std::string_view model_type,
                 const ParallelArgs& parallel_args) const;
 

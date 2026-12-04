@@ -88,16 +88,15 @@ TEST(HierarchyKVTransferTest, RoundTripPublishesStrategyLayerReadyGranularity) {
   ASSERT_EQ(device.synchronize_default_stream(), 0);
 
   HierarchyKVTransfer::Options transfer_options;
-  transfer_options.layers(kLayerCount)
-      .host_blocks_factor(2.0)
-      .layers_wise_copy_batchs(2);
+  transfer_options.host_blocks_factor(/*host_blocks_factor=*/2.0)
+      .layers_wise_copy_batchs(/*layers_wise_copy_batchs=*/2);
   std::unique_ptr<Stream> compute_stream = device.current_stream();
-  HierarchyKVTransfer transfer(transfer_options,
-                               device.unwrap(),
-                               compute_stream.get(),
-                               &caches,
-                               cache_shape,
-                               create_options);
+  HierarchyKVTransfer transfer(
+      transfer_options, device.unwrap(), *compute_stream);
+  transfer.register_cache({.device_kv_caches = &caches,
+                           .kv_cache_shape = cache_shape,
+                           .create_options = create_options});
+  transfer.finalize_registration();
 
   GTEST_FLAG_SET(death_test_style, "threadsafe");
   LlmModelParams missing_storage;
@@ -210,13 +209,15 @@ void check_host_restore_after_source_reuse(bool fabric) {
   std::vector<KVCache> caches;
   allocate_kv_caches(caches, shape, create);
   HierarchyKVTransfer::Options transfer_options;
-  transfer_options.layers(kLayers)
-      .enable_fabric_host_kv(fabric)
+  transfer_options.enable_fabric_host_kv(fabric)
       .host_blocks_factor(2.0)
       .layers_wise_copy_batchs(2);
   auto stream = device.current_stream();
-  HierarchyKVTransfer transfer(
-      transfer_options, device.unwrap(), stream.get(), &caches, shape, create);
+  HierarchyKVTransfer transfer(transfer_options, device.unwrap(), *stream);
+  transfer.register_cache({.device_kv_caches = &caches,
+                           .kv_cache_shape = shape,
+                           .create_options = create});
+  transfer.finalize_registration();
   auto adapter = std::make_shared<DirectHierarchyTransfer>(transfer);
   KVCacheManager::Options options;
   options.num_blocks(kBlockCount)
@@ -399,18 +400,16 @@ TEST(HierarchyKVTransferTest, FabricRestoresHybridTargetAndDraftCheckpoints) {
   transfer_options.host_blocks_factor(2.0)
       .enable_fabric_host_kv(true)
       .layers_wise_copy_batchs(2);
-  HierarchyKVTransfer transfer(transfer_options, device.unwrap());
+  HierarchyKVTransfer transfer(transfer_options, device.unwrap(), *stream);
   transfer.register_cache({.role = HierarchyKVTransfer::CacheRole::TARGET,
                            .device_kv_caches = &target,
                            .kv_cache_shape = shape,
-                           .create_options = options,
-                           .producer_stream = stream.get()});
+                           .create_options = options});
   transfer.register_cache({.role = HierarchyKVTransfer::CacheRole::DRAFT,
                            .device_kv_caches = &draft,
                            .kv_cache_shape = shape,
-                           .create_options = draft_options,
-                           .producer_stream = stream.get()});
-  ASSERT_TRUE(transfer.finalize_registration());
+                           .create_options = draft_options});
+  transfer.finalize_registration();
 
   // Flatten each physical slot into rows. Only the committed prefix of a
   // linear slot is transferable. Its speculative rows must remain untouched.
@@ -533,8 +532,11 @@ TEST(HierarchyKVTransferTest, FabricTransfersMoreThanOneBlockTable) {
   allocate_kv_caches(caches, shape, options);
   HierarchyKVTransfer::Options transfer_options;
   transfer_options.host_blocks_factor(2.0).enable_fabric_host_kv(true);
-  HierarchyKVTransfer transfer(
-      transfer_options, device.unwrap(), stream.get(), &caches, shape, options);
+  HierarchyKVTransfer transfer(transfer_options, device.unwrap(), *stream);
+  transfer.register_cache({.device_kv_caches = &caches,
+                           .kv_cache_shape = shape,
+                           .create_options = options});
+  transfer.finalize_registration();
   auto keys = caches.front().get_k_cache();
   auto values = caches.front().get_v_cache();
   auto expected = torch::arange(keys.numel(), torch::kInt64)
@@ -633,18 +635,15 @@ TEST_P(HierarchyIndexerTransferTest,
   ASSERT_EQ(device.synchronize_default_stream(), 0);
 
   HierarchyKVTransfer::Options transfer_options;
-  transfer_options.layers(1)
-      .host_blocks_factor(1.5)
-      .layers_wise_copy_batchs(1)
-      .kv_split_size(GetParam())
-      .kv_split_rank(0);
+  transfer_options.host_blocks_factor(/*host_blocks_factor=*/1.5)
+      .kv_split_size(GetParam());
   std::unique_ptr<Stream> compute_stream = device.current_stream();
-  HierarchyKVTransfer transfer(transfer_options,
-                               device.unwrap(),
-                               compute_stream.get(),
-                               &caches,
-                               cache_shape,
-                               create_options);
+  HierarchyKVTransfer transfer(
+      transfer_options, device.unwrap(), *compute_stream);
+  transfer.register_cache({.device_kv_caches = &caches,
+                           .kv_cache_shape = cache_shape,
+                           .create_options = create_options});
+  transfer.finalize_registration();
 
   // Updates after registration must remain visible through the transfer view.
   for (int64_t page = kSourceBlockId * pages_per_block;
@@ -721,14 +720,14 @@ TEST(HierarchyKVTransferTest, RejectsMixedOffloadBatchBeforeSubmission) {
   allocate_kv_caches(caches, cache_shape, create_options);
 
   HierarchyKVTransfer::Options transfer_options;
-  transfer_options.layers(1).host_blocks_factor(2.0).layers_wise_copy_batchs(1);
+  transfer_options.host_blocks_factor(/*host_blocks_factor=*/2.0);
   std::unique_ptr<Stream> compute_stream = device.current_stream();
-  HierarchyKVTransfer transfer(transfer_options,
-                               device.unwrap(),
-                               compute_stream.get(),
-                               &caches,
-                               cache_shape,
-                               create_options);
+  HierarchyKVTransfer transfer(
+      transfer_options, device.unwrap(), *compute_stream);
+  transfer.register_cache({.device_kv_caches = &caches,
+                           .kv_cache_shape = cache_shape,
+                           .create_options = create_options});
+  transfer.finalize_registration();
 
   BlockTransferInfo d2h_info(/*src_block_id=*/0, /*dst_block_id=*/0);
   d2h_info.block_type = BlockType::KV;

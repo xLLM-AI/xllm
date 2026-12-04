@@ -236,16 +236,14 @@ class WorkerImpl {
       const uint64_t batch_id,
       Slice<BlockTransferInfo>& block_transfer_info);
 
-  std::shared_ptr<HierarchyKVTransfer> create_hierarchy_kv_transfer();
+  std::shared_ptr<HierarchyKVTransfer> create_hierarchy_kv_transfer(
+      const Stream& producer_stream);
 
   void bind_hierarchy_kv_transfer(std::shared_ptr<HierarchyKVTransfer> transfer,
                                   HierarchyKVTransfer::CacheRole role,
-                                  const Stream* producer_stream,
                                   std::string store_key_component = "");
 
-  void register_hierarchy_kv_cache(HierarchyKVTransfer& transfer,
-                                   HierarchyKVTransfer::CacheRole role,
-                                   const Stream* producer_stream);
+  void register_hierarchy_kv_cache(HierarchyKVTransfer& transfer);
 
   void set_hierarchy_kv_transfer(std::shared_ptr<HierarchyKVTransfer> transfer);
 
@@ -475,7 +473,6 @@ class WorkerImpl {
 
   std::shared_ptr<KVTransfer> kv_transfer_;
   std::optional<HierarchyKVTransfer::CacheRole> hierarchy_kv_cache_role_;
-  const Stream* hierarchy_kv_cache_producer_stream_ = nullptr;
   std::string hierarchy_kv_cache_store_key_component_;
   std::optional<HierarchyKVTransferContext> hierarchy_kv_transfer_context_;
   std::shared_ptr<HierarchyKVTransfer> hierarchy_kv_transfer_;

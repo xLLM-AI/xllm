@@ -248,9 +248,6 @@ class Sequence final {
   // Linear-state (Qwen3.5 GDN) live slot, stored in composite_blocks_ under
   // BlockType::LINEAR. Drawn from the dedicated LinearStateBlockManager id
   // space.
-  bool has_linear_state_slot() const {
-    return kv_state_.get_linear_block_id() >= 0;
-  }
   int32_t get_linear_state_slot_id() const {
     return kv_state_.get_linear_block_id();
   }
@@ -405,8 +402,6 @@ class Sequence final {
   }
 
   double estimated_latency() const { return estimated_latency_; }
-
-  int32_t seq_id() const { return seq_id_; }
 
   void set_cancel() { cancelled_.store(true, std::memory_order_relaxed); }
 
@@ -566,9 +561,6 @@ class Sequence final {
 
   // dp_rank
   int32_t dp_rank_ = -1;
-
-  // seq id in the batch
-  int32_t seq_id_ = -1;
 
   // for enable_schedule_overlap case
   uint32_t cur_generated_token_idx_;

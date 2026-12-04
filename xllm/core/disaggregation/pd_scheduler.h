@@ -48,10 +48,6 @@ bool is_permanent_rejection(int32_t status_code);
 
 class PDScheduler : public ContinuousScheduler<> {
  public:
-  // Skips dispatch and RPC startup. Unit tests construct through this so they
-  // do not block in initialize_rpc_server.
-  struct SkipRuntimeStart {};
-
   template <typename TargetEngine>
     requires requires(TargetEngine* engine, BatchGroup& batch) {
       static_cast<Engine*>(engine);
@@ -64,21 +60,14 @@ class PDScheduler : public ContinuousScheduler<> {
       TargetEngine* engine,
       const Options& options,
       std::shared_ptr<DistributedWorkerManager> distributed_worker_manager,
-      std::shared_ptr<ModelResidencyCoordinator> model_residency_coordinator =
-          nullptr,
-      std::shared_ptr<KVTransferCoordinator> kv_transfer_coordinator = nullptr,
-      PDServiceOptions response_options = {})
+      std::shared_ptr<ModelResidencyCoordinator> model_residency_coordinator,
+      std::shared_ptr<KVTransferCoordinator> kv_transfer_coordinator,
+      PDServiceOptions response_options)
       : PDScheduler(engine,
                     options,
-                    SkipRuntimeStart{},
                     std::move(distributed_worker_manager),
                     std::move(model_residency_coordinator),
-                    kv_transfer_coordinator) {
-    CHECK(kv_transfer_coordinator != nullptr)
-        << "Disaggregated PD requires a KV cache transfer coordinator.";
-    CHECK(distributed_worker_manager_ != nullptr)
-        << "Disaggregated PD requires a distributed worker manager.";
-
+                    std::move(kv_transfer_coordinator)) {
     dispatch_thread_ =
         std::make_unique<std::thread>(&PDScheduler::dispatch_requests, this);
     server_name_.append(std::to_string(options_.server_idx()));
@@ -86,10 +75,10 @@ class PDScheduler : public ContinuousScheduler<> {
         [this, response_options = std::move(response_options)]() mutable {
           start_rpc_server(std::move(response_options));
         });
-    initialize_rpc_server(server_name_);
-    register_instance_info(server_name_);
+    initialize_rpc_server();
+    register_instance_info();
     if (!options_.disable_ttft_profiling() &&
-        options_.instance_role().value() == InstanceRole::MIX) {
+        options_.instance_role() == InstanceRole::MIX) {
       profile_ttft();
       profile_tpot();
     }
@@ -112,13 +101,9 @@ class PDScheduler : public ContinuousScheduler<> {
   bool decode_recv_first_generation(
       const std::string& req_id,
       const std::string& reservation_id,
-      int64_t token_id,
-      bool has_logprob,
-      float logprob,
+      const Token& first_token,
       double time_to_first_token_latency_seconds,
       double upstream_elapsed_seconds,
-      std::vector<int64_t> top_tokens,
-      std::vector<float> top_logprobs,
       const std::string& kv_cache_transfer_mode,
       std::vector<uint64_t> src_cluster_ids,
       std::vector<std::string> src_addrs,
@@ -175,6 +160,8 @@ class PDScheduler : public ContinuousScheduler<> {
                        const int32_t src_kv_split_size);
 
  protected:
+  friend class PDServiceImpl;
+
   template <typename TargetEngine>
     requires requires(TargetEngine* engine, BatchGroup& batch) {
       static_cast<Engine*>(engine);
@@ -186,7 +173,6 @@ class PDScheduler : public ContinuousScheduler<> {
   PDScheduler(
       TargetEngine* engine,
       const Options& options,
-      SkipRuntimeStart,
       std::shared_ptr<DistributedWorkerManager> distributed_worker_manager =
           nullptr,
       std::shared_ptr<ModelResidencyCoordinator> model_residency_coordinator =
@@ -199,11 +185,7 @@ class PDScheduler : public ContinuousScheduler<> {
         pd_connector_(PDConnector::create(*scheduler_tasks_,
                                           kv_cache_manager_,
                                           std::move(kv_transfer_coordinator))),
-        server_name_("PDServer") {
-    if (!options_.instance_role().has_value()) {
-      LOG(FATAL) << "Instance type is not set in disagg pd mode.";
-    }
-  }
+        server_name_("PDServer") {}
 
   BatchGroup prepare_batch() override;
   void release_failed_request(const std::shared_ptr<Request>& request) override;
@@ -231,11 +213,11 @@ class PDScheduler : public ContinuousScheduler<> {
   // Initialize RPC server and xservice client
   // This method waits for the RPC server to be initialized and sets up the
   // xservice client connection.
-  void initialize_rpc_server(const std::string& server_name);
+  void initialize_rpc_server();
 
   // Register instance information including name, RPC address, type, and cache
   // info
-  void register_instance_info(const std::string& server_name);
+  void register_instance_info();
 
   std::unique_ptr<PDConnector> pd_connector_;
 

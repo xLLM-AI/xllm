@@ -24,30 +24,11 @@ namespace xllm {
 class VlmModelParams final {
  public:
   VlmModelParams() = default;
-  VlmModelParams(const VlmModelParams&) = delete;
   VlmModelParams& operator=(const VlmModelParams&) = delete;
   VlmModelParams(VlmModelParams&&) = default;
   VlmModelParams& operator=(VlmModelParams&&) = default;
 
-  VlmModelParams clone() const {
-    VlmModelParams out;
-    out.meta = meta;
-    out.attention = attention;
-    out.embedding = embedding;
-    out.parallel = parallel;
-    out.multimodal = multimodal;
-    out.expert = expert;
-    out.graph = graph;
-    out.multi_block_tables = multi_block_tables;
-    out.linear_state_validity_mask = linear_state_validity_mask;
-    out.prefill_without_cache = prefill_without_cache;
-    out.num_accepted_tokens = num_accepted_tokens;
-    out.mtp_topk_state = mtp_topk_state;
-    out.num_accepted_tokens_host = num_accepted_tokens_host;
-    out.attn_metadata = attn_metadata;
-    out.enable_graph = enable_graph;
-    return out;
-  }
+  VlmModelParams clone() const { return *this; }
 
   VlmModelParams to(const torch::Device& device) const {
     VlmModelParams params;
@@ -76,39 +57,13 @@ class VlmModelParams final {
     return params;
   }
 
-  void clear_linear_attention_state() {
-    embedding.linear_state_ids.clear();
-    embedding.linear_state_indices = torch::Tensor();
-    embedding.linear_state_read_ids.clear();
-    embedding.linear_state_read_indices = torch::Tensor();
-    linear_state_validity_mask.clear();
-  }
-
-  bool record_layer(uint32_t layer_idx, const torch::Device& device) const {
-#if defined(USE_NPU)
-    if (parallel.layer_synchronizer) {
-      return parallel.layer_synchronizer->record_event(layer_idx,
-                                                       device.index());
-    }
-#elif defined(USE_MLU) || defined(USE_DCU)
-    if (parallel.layer_synchronizer != nullptr) {
-      return parallel.layer_synchronizer->record_current(layer_idx,
-                                                         device.index());
-    }
-#else
-    (void)layer_idx;
-    (void)device;
-#endif
-    return true;
-  }
-
   BatchInputMeta meta;
   VlmAttentionInput attention;
-  VlmEmbeddingInput embedding;
+  EmbeddingInput embedding;
   ParallelInput parallel;
   VlmVisionInput multimodal;
   ExpertInput expert;
-  VlmGraphInput graph;
+  GraphInput graph;
   std::vector<torch::Tensor> multi_block_tables;
   std::vector<int64_t> linear_state_validity_mask;
   bool prefill_without_cache = false;
@@ -117,6 +72,9 @@ class VlmModelParams final {
   std::vector<int64_t> num_accepted_tokens_host;
   std::shared_ptr<layer::AttentionMetadata> attn_metadata;
   bool enable_graph = false;
+
+ private:
+  VlmModelParams(const VlmModelParams&) = default;
 };
 
 }  // namespace xllm

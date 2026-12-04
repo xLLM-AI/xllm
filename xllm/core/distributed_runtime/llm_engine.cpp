@@ -69,6 +69,7 @@ LLMEngine::LLMEngine(
     std::shared_ptr<DistributedWorkerManager> distributed_worker_manager)
     : options_(options),
       distributed_worker_manager_(std::move(distributed_worker_manager)) {
+  options_.validate_startup();
   auto master_node_addr = options.master_node_addr().value_or("");
   CHECK(!master_node_addr.empty())
       << " LLM need to set master node addr, Please set --master_node_addr.";
@@ -385,11 +386,6 @@ bool LLMEngine::allocate_kv_cache(
     // contain GDN state and KPool tail state.
     options.linear_state_num_slots(
         static_cast<int32_t>(kv_cache_cap.num_linear_state_blocks()));
-  }
-
-  if (options_.enable_kvcache_store()) {
-    CHECK_GT(host_blocks_factor, 1.0)
-        << "KV cache Store requires Host cache blocks.";
   }
 
   if (is_draft_engine &&

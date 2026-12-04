@@ -99,7 +99,7 @@ class Qwen3MoeModelImpl : public LlmModelImplBase<layer::Qwen3MoeDecoderLayer> {
                       torch::Tensor positions,
                       std::vector<KVCache>& kv_caches,
                       const ModelParamsView& input_params) override {
-    auto local_params = input_params.clone().view();
+    auto local_params = input_params.clone();
     return forward_impl(tokens, positions, kv_caches, local_params);
   }
 

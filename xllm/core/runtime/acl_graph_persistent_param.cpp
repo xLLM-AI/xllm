@@ -1058,7 +1058,7 @@ std::optional<ModelParamsView> GraphPersistentParam::update(
   // refreshes them with the actual per-step lengths above before graph replay.
   if (return_capture_params) {
     std::optional<ModelParamsView> graph_params =
-        std::make_optional<ModelParamsView>(params.clone().view());
+        std::make_optional<ModelParamsView>(params.clone());
     // Set persistent buffers in graph_params.
     graph_params->attention.device.kv_seq_lens =
         kv_seq_lens_.slice(/*dim=*/0, /*start=*/0, /*end=*/padded_batch_size);

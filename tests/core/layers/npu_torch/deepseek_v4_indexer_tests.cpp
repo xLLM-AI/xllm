@@ -24,7 +24,8 @@ namespace xllm {
 namespace layer {
 
 TEST(DeepseekV4IndexerTest, DsaTokenSlotsTrackCurrentDecodeStep) {
-  ModelParamsView params = ModelInputSnapshot(LlmModelParams()).view();
+  LlmModelParams params_owner;
+  ModelParamsView params(params_owner);
   params.meta.batch_forward_type = BatchForwardType::DECODE;
   params.meta.num_sequences = 2;
   params.attention.host.kv_seq_lens = {5, 8};
@@ -62,7 +63,8 @@ TEST(DeepseekV4IndexerTest, DsaTokenSlotsTrackCurrentDecodeStep) {
 }
 
 TEST(DeepseekV4IndexerTest, DsaSwaBlockTableUsesLogicalColumnsWithoutWrap) {
-  ModelParamsView params = ModelInputSnapshot(LlmModelParams()).view();
+  LlmModelParams params_owner;
+  ModelParamsView params(params_owner);
   params.meta.batch_forward_type = BatchForwardType::DECODE;
   params.meta.num_sequences = 1;
   params.attention.host.kv_seq_lens = {1537};
@@ -103,7 +105,8 @@ TEST(DeepseekV4IndexerTest, DsaSwaBlockTableUsesLogicalColumnsWithoutWrap) {
 }
 
 TEST(DeepseekV4IndexerTest, DsaSwaUsesExplicitBlockParallelSlots) {
-  ModelParamsView params = ModelInputSnapshot(LlmModelParams()).view();
+  LlmModelParams params_owner;
+  ModelParamsView params(params_owner);
   params.meta.batch_forward_type = BatchForwardType::CHUNKED_PREFILL;
   params.meta.num_sequences = 3;
   params.meta.q_max_seq_len = 1;
@@ -132,7 +135,8 @@ TEST(DeepseekV4IndexerTest, DsaSwaUsesExplicitBlockParallelSlots) {
 }
 
 TEST(DeepseekV4IndexerTest, DsaDummyAttentionUsesPositionDevice) {
-  ModelParamsView params = ModelInputSnapshot(LlmModelParams()).view();
+  LlmModelParams params_owner;
+  ModelParamsView params(params_owner);
   params.meta.batch_forward_type = BatchForwardType::DECODE;
   params.meta.num_sequences = 1;
   params.meta.q_max_seq_len = 0;

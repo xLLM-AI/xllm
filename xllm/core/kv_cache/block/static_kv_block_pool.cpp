@@ -238,14 +238,13 @@ void StaticKVBlockPool::mark_inactive(int32_t block_id, BlockType type) {
 
 void StaticKVBlockPool::append_linear_state_slots(
     int32_t state_id,
-    std::vector<int32_t>* slots) const {
-  CHECK(slots != nullptr);
+    std::vector<int32_t>& slots) const {
   if (uses_slabs()) {
-    append_linear_state_rows(state_id, slots);
+    append_rows(state_id, /*type=*/BlockType::LINEAR, &slots);
     return;
   }
   if (state_id < 0) {
-    slots->insert(slots->end(), slots_per_linear_state_, state_id);
+    slots.insert(slots.end(), slots_per_linear_state_, state_id);
     return;
   }
   std::lock_guard<std::mutex> lock(mutex_);
@@ -254,7 +253,7 @@ void StaticKVBlockPool::append_linear_state_slots(
                    static_cast<size_t>(state_id) * slots_per_linear_state_;
   CHECK_EQ(*row, state_id) << "Slot " << state_id
                            << " does not identify a recurrent state";
-  slots->insert(slots->end(), row, row + slots_per_linear_state_);
+  slots.insert(slots.end(), row, row + slots_per_linear_state_);
 }
 
 void StaticKVBlockPool::append_rows(int32_t block_id,
@@ -287,12 +286,6 @@ void StaticKVBlockPool::append_full_block_rows(
     std::vector<int32_t>* rows,
     std::vector<uint64_t>* lease_epochs) const {
   append_rows(block_id, BlockType::KV, rows, lease_epochs);
-}
-
-void StaticKVBlockPool::append_linear_state_rows(
-    int32_t state_id,
-    std::vector<int32_t>* rows) const {
-  append_rows(state_id, BlockType::LINEAR, rows);
 }
 
 void StaticKVBlockPool::append_changed_rows(

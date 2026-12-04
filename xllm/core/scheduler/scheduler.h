@@ -115,7 +115,7 @@ struct SchedulerOptions {
   // for master service, current instance name(ID).
   PROPERTY(std::optional<std::string>, instance_name);
 
-  PROPERTY(std::optional<InstanceRole>, instance_role) = InstanceRole::DEFAULT;
+  PROPERTY(InstanceRole, instance_role) = InstanceRole::DEFAULT;
 
   PROPERTY(std::string, kv_cache_transfer_mode) = "PUSH";
 
