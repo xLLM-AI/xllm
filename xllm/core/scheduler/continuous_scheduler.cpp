@@ -247,13 +247,17 @@ ContinuousSchedulerBase::~ContinuousSchedulerBase() {
     kv_cache_manager_->shutdown_storage_prefetch();
     kv_cache_manager_->drain_prefetch_completions();
   }
+  drain_pending_forward();
+  running_requests_.clear();
+}
+
+void ContinuousSchedulerBase::drain_pending_forward() {
   if (pending_step_.has_value()) {
     // Worker acceptance precedes device completion under schedule overlap.
     // Drain the result before releasing the pending batch's cache leases.
     result_callback_(pending_step_->batches);
     pending_step_.reset();
   }
-  running_requests_.clear();
 }
 
 bool ContinuousSchedulerBase::add_request(std::shared_ptr<Request>& request) {

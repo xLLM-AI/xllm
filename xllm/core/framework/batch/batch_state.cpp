@@ -194,6 +194,7 @@ Input BatchState::build_forward_input(const BatchInputData& data,
     input.input_params.meta.requires_host_restore =
         kv_transfers_->take_host_restore();
     input.input_params.meta.host_writeback = kv_transfers_->take_blocks();
+    input.transfer_kv_infos = kv_transfers_->take_push();
   }
   input.runtime.cache_lease = forward_cache_lease_;
   return input;

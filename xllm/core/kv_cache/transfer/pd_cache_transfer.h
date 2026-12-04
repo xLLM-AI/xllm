@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <cstddef>
 #include <cstdint>
+#include <future>
 #include <memory>
 #include <unordered_map>
 #include <vector>
@@ -37,11 +38,12 @@ class PDCacheTransfer final {
     Slice<Block> blocks;
   };
 
-  // A prepared chunk transfers its source ownership to the forward runtime;
-  // the operation keeps progress without pinning completed chunks.
+  // A prepared chunk pins source pages. The operation records progress
+  // once the forward is submitted and does not retain completed chunks.
   struct Chunk {
     TransferKVInfo info;
     std::shared_ptr<KVCacheBlockLease> lease;
+    std::unordered_map<int32_t, size_t> next_block_indices;
   };
 
   explicit PDCacheTransfer(TransferKVInfo info);
@@ -55,7 +57,9 @@ class PDCacheTransfer final {
   Chunk build_push(Slice<BlockGroup> groups,
                    uint32_t seq_len,
                    uint32_t kv_split_size,
-                   std::shared_ptr<KVCacheBlockLease> lease);
+                   std::shared_ptr<KVCacheBlockLease> lease) const;
+  void submit_push(const Chunk& chunk, std::shared_future<void> receipt);
+  void wait_for_push() const;
   bool prepare_pull(std::vector<KVTransferMapping> mappings);
 
   bool complete();
@@ -85,6 +89,7 @@ class PDCacheTransfer final {
   std::unordered_map<int32_t, size_t> next_block_indices_;
   std::unordered_map<int32_t, std::vector<int32_t>> destination_ids_;
   std::shared_ptr<KVCacheBlockLease> lease_;
+  std::vector<std::shared_future<void>> push_receipts_;
 };
 
 }  // namespace xllm

@@ -34,6 +34,7 @@ limitations under the License.
 #include "core/kv_cache/layout/kv_cache_shape.h"
 #include "core/kv_cache/layout/model_cache_layout.h"
 #include "core/kv_cache/layout/static_kv_layout.h"
+#include "core/platform/platform.h"
 #include "core/util/scope_guard.h"
 #include "framework/model/model_args.h"
 #include "runtime/options.h"
@@ -1656,6 +1657,27 @@ TEST(KVCacheEstimationTest, Qwen35MtpDraftUsesFullAttentionCacheBudget) {
   EXPECT_EQ(draft_capacity.linear_cache_size_in_bytes(), 0);
   EXPECT_EQ(draft_capacity.n_blocks(), 256);
 }
+
+#if defined(USE_NPU)
+TEST(KVCacheEstimationTest, QwenMtpPrefillLinearStateLayout) {
+  ModelArgs args = make_linear_attention_args();
+  args.model_type("qwen3_5").linear_conv_kernel_dim(4);
+  auto options = make_linear_attention_options();
+  options.num_speculative_tokens = 3;
+  const auto mixed = estimate_kv_cache_capacity(args, options);
+  options.enable_disagg_pd = true;
+  options.instance_role = InstanceRole::PREFILL;
+  const auto prefill = estimate_kv_cache_capacity(args, options);
+  if (Platform::is_ascend950()) {
+    EXPECT_EQ(prefill.linear_conv_state_len(), 3);
+    EXPECT_EQ(prefill.linear_ssm_checkpoint_stride(), 1);
+  } else {
+    EXPECT_EQ(prefill.linear_conv_state_len(), 6);
+    EXPECT_EQ(prefill.linear_ssm_checkpoint_stride(), 4);
+    EXPECT_EQ(prefill.linear_slot_size(), mixed.linear_slot_size());
+  }
+}
+#endif
 
 TEST(KVCacheEstimationTest, GlmMtpAllocatesFrameworkCheckpointsOnlyForDecode) {
   for (const std::string& model_type : {"glm5_3_flash", "glm5_next"}) {

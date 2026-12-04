@@ -31,8 +31,8 @@ class ProcessGroup;
 class KVTransferCompletion final {
  public:
   KVTransferCompletion() = default;
-  KVTransferCompletion(folly::SemiFuture<std::vector<std::string>> future,
-                       std::vector<std::string> request_ids);
+  explicit KVTransferCompletion(
+      folly::SemiFuture<std::vector<std::string>> future);
   ~KVTransferCompletion();
 
   KVTransferCompletion(const KVTransferCompletion&) = delete;
@@ -40,13 +40,11 @@ class KVTransferCompletion final {
   KVTransferCompletion(KVTransferCompletion&&) = delete;
   KVTransferCompletion& operator=(KVTransferCompletion&&) = delete;
 
-  std::vector<std::string> wait(const std::array<ProcessGroup*, 2>& groups,
-                                const Device& device);
+  void wait(const std::array<ProcessGroup*, 2>& groups, const Device& device);
 
  private:
   folly::Future<std::vector<std::string>> future_ =
       folly::Future<std::vector<std::string>>::makeEmpty();
-  std::vector<std::string> request_ids_;
 };
 
 // Tracks callbacks that retain KV block managers or blocks. A Completion

@@ -24,6 +24,7 @@ cc_test(
     batch_test.cpp
     batch_factory_test.cpp
   DEPS
+    :disaggregation
     :util
     :config
     :batch
@@ -89,6 +90,7 @@ cc_test(
     forward_input_factory_test.cpp
     sampling_input_builder_test.cpp
   DEPS
+    :disaggregation
     :config
     :batch
     :kv_cache_manager
