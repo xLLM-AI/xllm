@@ -15,7 +15,6 @@
 
 import json
 import os
-import re
 import shutil
 import subprocess
 import tempfile
@@ -148,10 +147,12 @@ class CcTestRegistrationTest(unittest.TestCase):
         return json.loads(output)["tests"]
 
     def _canonical(self, test: dict[str, Any], prefix: str = "") -> dict[str, Any]:
+        # Scanner locations refer to different discovery source files.
+        properties = [item for item in test["properties"] if item["name"] != "DEF_SOURCE_LINE"]
         return {
             "name": test["name"].removeprefix(prefix),
             "command": test["command"][1:],
-            "properties": sorted(test["properties"], key=lambda item: item["name"]),
+            "properties": sorted(properties, key=lambda item: item["name"]),
         }
 
     def _regenerate(self) -> None:
@@ -196,10 +197,10 @@ class CcTestRegistrationTest(unittest.TestCase):
         copies = list((self._build / "gtest-discovery").glob("*.cpp"))
         self.assertEqual(len(copies), 2)
         expected = {
-            re.sub(b"[\r\n\t]", b" ", source.read_bytes().replace(b"\r\n", b"\n"))
-            for source in (self._relative_source, self._absolute_source)
+            "".join(f"{macro}({suite}, {name}) {{}}\n" for macro, suite, name in _CASES),
+            f"TEST(SecondSourceSuite, SeparateCase) {{}}\n{_LITERALS}\n",
         }
-        self.assertEqual({copy.read_bytes() for copy in copies}, expected)
+        self.assertEqual({copy.read_text() for copy in copies}, expected)
         compile_sources = (self._build / "compile-sources.txt").read_text().split(";")
         self.assertEqual(compile_sources, ["a/same_test.cpp", str(self._absolute_source)])
 
