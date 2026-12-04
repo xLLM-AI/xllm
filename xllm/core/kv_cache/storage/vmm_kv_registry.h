@@ -27,13 +27,13 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "core/kv_cache/storage/virtual_kv_memory_regions.h"
+#include "core/kv_cache/storage/vmm_kv_regions.h"
 
 namespace xllm {
 
 // Owns and synchronizes worker-local model KV mappings. The runtime supplies
 // device/page geometry and must stop all tensor users before erasing mappings.
-class VirtualKVMemoryRegistry final {
+class VmmKVRegistry final {
  public:
   void init(const torch::Device& device, size_t page_size);
 
@@ -68,7 +68,7 @@ class VirtualKVMemoryRegistry final {
   bool unmap(const std::string& model_id, const std::vector<offset_t>& offsets);
   std::optional<int64_t> num_layers(const std::string& model_id) const;
 
-  std::optional<VirtualKVBlockGlobalOffsets> get_global_offsets_for_block(
+  std::optional<VmmKVBlockGlobalOffsets> get_global_offsets_for_block(
       const std::string& model_id,
       int64_t layer_id,
       int64_t block_id) const;
@@ -97,7 +97,7 @@ class VirtualKVMemoryRegistry final {
   bool initialized_ = false;
   torch::Device device_{torch::kCPU};
   size_t page_size_ = 0;
-  std::unordered_map<std::string, VirtualKVMemoryRegions> regions_;
+  std::unordered_map<std::string, VmmKVRegions> regions_;
   std::unordered_map<std::string, std::vector<std::string>> mapping_groups_;
   std::unordered_map<std::string, std::string> member_groups_;
   std::unordered_set<std::string> mapping_started_;

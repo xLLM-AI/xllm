@@ -24,6 +24,7 @@ cc_library(
     :batch
     :cache_allocation_snapshots
     :cache_restore
+    :pd_cache_transfer
     :request
 )
 

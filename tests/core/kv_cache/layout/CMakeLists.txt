@@ -125,12 +125,12 @@ target_link_libraries(kv_cache_estimation_test
 cc_test(
   NO_NPU_RUNTIME
   NAME
-    virtual_kv_page_layout_test
+    vmm_kv_page_layout_test
   SRCS
-    virtual_kv_page_layout_test.cpp
+    vmm_kv_page_layout_test.cpp
   DEPS
-    :virtual_kv_page_layout
-    :virtual_kv_page_state
+    :vmm_kv_page_layout
+    :vmm_kv_page_state
     GTest::gtest_main
     glog::glog
 )

@@ -2,6 +2,19 @@ include(cc_library)
 
 cc_library(
   NAME
+    pd_cache_transfer
+  HDRS
+    pd_cache_transfer.h
+  SRCS
+    pd_cache_transfer.cpp
+  DEPS
+    :kv_cache_block_types
+    :common
+    glog::glog
+)
+
+cc_library(
+  NAME
     cache_layout
   HDRS
     cache_layout.h
@@ -70,7 +83,7 @@ cc_library(
   HDRS
     kv_transfer.h
     kv_transfer_coordinator_base.h
-    virtual_kv_transfer_memory_provider.h
+    vmm_kv_transfer_provider.h
     kv_cache_store.h
     mooncake_store_backend.h
     host_transfer/layout.h

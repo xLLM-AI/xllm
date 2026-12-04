@@ -40,6 +40,7 @@ limitations under the License.
 #include "core/kv_cache/prefix/host_prefix_cache.h"
 #include "core/kv_cache/storage/vmm_kv_page_allocator.h"
 #include "core/kv_cache/transfer/kv_transfer_coordinator_base.h"
+#include "core/kv_cache/transfer/pd_cache_transfer.h"
 #include "core/util/scope_guard.h"
 #include "core/util/utils.h"
 #include "framework/block/grouped_cache_test_utils.h"
@@ -149,7 +150,7 @@ class HostOffloadPageAllocator final : public VmmKVPageAllocator {
   bool is_initialized() const override { return true; }
   void start_prealloc_thread(const std::string& /*model_id*/) override {}
 
-  std::unique_ptr<VirtualKVPageState> alloc_kv_cache_page(
+  std::unique_ptr<VmmKVPageState> alloc_kv_cache_page(
       const std::string& /*model_id*/,
       int32_t /*dp_rank*/) override {
     for (size_t index = 0; index < max_pages_; ++index) {
@@ -158,7 +159,7 @@ class HostOffloadPageAllocator final : public VmmKVPageAllocator {
         continue;
       }
       ++mapping_count_;
-      return std::make_unique<VirtualKVPageState>(page_id, page_size());
+      return std::make_unique<VmmKVPageState>(page_id, page_size());
     }
     return nullptr;
   }
@@ -604,6 +605,83 @@ bool allocate_with_host_cache_budget(BlockManagerPool* pool,
       pool->select_host_cache_restore(sequence, max_copy_units);
   pool->trim_host_cache(sequence, selected);
   return pool->allocate(sequence, num_tokens);
+}
+
+TEST_F(CacheTierManagerTest,
+       PdReceiveReservesCapacityWithoutPublishingRemoteContents) {
+  BlockManagerPool::Options options = make_flat_kv_options();
+  options.enable_host_offload(false).enable_disagg_pd(true);
+  BlockManagerPool pool(options);
+  const std::vector<int32_t> tokens(513, 113);
+  Sequence seed = make_test_sequence(/*index=*/0, tokens);
+  ASSERT_TRUE(pool.allocate(&seed, /*num_tokens=*/256));
+  seed.kv_state().set_kv_cache_tokens_num(256);
+  pool.deallocate(&seed);
+  EXPECT_EQ(pool.num_blocks_in_prefix_cache(), (std::vector<size_t>{2}));
+
+  Sequence sequence = make_test_sequence(/*index=*/1, tokens);
+  ASSERT_TRUE(pool.reserve_pd_receive(&sequence));
+  const auto operation = sequence.kv_state().pd_transfer();
+  ASSERT_NE(operation, nullptr);
+  EXPECT_TRUE(operation->pending());
+  EXPECT_EQ(operation->target_tokens(), tokens.size());
+  EXPECT_EQ(sequence.kv_state().num_blocks(BlockType::KV), 5u);
+  EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 256u);
+  pool.publish_prefix(&sequence);
+  EXPECT_EQ(pool.num_blocks_in_prefix_cache(), (std::vector<size_t>{2}));
+
+  EXPECT_TRUE(pool.complete_pd_receive(&sequence, operation));
+  EXPECT_FALSE(operation->pending());
+  EXPECT_EQ(sequence.kv_state().pd_transfer(), nullptr);
+  EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), tokens.size());
+  EXPECT_FALSE(pool.complete_pd_receive(&sequence, operation));
+  pool.deallocate(&sequence);
+  EXPECT_EQ(pool.num_blocks_in_prefix_cache(), (std::vector<size_t>{4}));
+}
+
+TEST_F(CacheTierManagerTest,
+       CancelledPdReceivePinsBlocksAndRejectsStaleCompletion) {
+  BlockManagerPool::Options options = make_flat_kv_options();
+  options.enable_host_offload(false)
+      .enable_prefix_cache(false)
+      .enable_disagg_pd(true);
+  BlockManagerPool pool(options);
+  const auto free_before = pool.num_free_blocks();
+  Sequence sequence =
+      make_test_sequence(/*index=*/0, std::vector<int32_t>(257, 127));
+  ASSERT_TRUE(pool.reserve_pd_receive(&sequence));
+  auto cancelled = sequence.kv_state().pd_transfer();
+  ASSERT_NE(cancelled, nullptr);
+  const auto old_blocks = sequence.kv_state().blocks(BlockType::KV);
+  std::unordered_set<int32_t> old_ids;
+  old_ids.reserve(old_blocks.size());
+  for (const Block& block : old_blocks) {
+    old_ids.insert(block.id());
+  }
+  pool.deallocate(&sequence);
+  EXPECT_FALSE(sequence.has_any_blocks());
+  EXPECT_FALSE(cancelled->pending());
+  EXPECT_EQ(pool.num_used_blocks(), (std::vector<size_t>{3}));
+  EXPECT_FALSE(pool.complete_pd_receive(&sequence, cancelled));
+
+  ASSERT_TRUE(pool.reserve_pd_receive(&sequence));
+  auto current = sequence.kv_state().pd_transfer();
+  ASSERT_NE(current, cancelled);
+  for (const Block& block : sequence.kv_state().blocks(BlockType::KV)) {
+    EXPECT_FALSE(old_ids.contains(block.id()));
+  }
+  EXPECT_FALSE(pool.complete_pd_receive(&sequence, cancelled));
+  EXPECT_TRUE(current->pending());
+  EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 0u);
+  EXPECT_EQ(pool.num_used_blocks(), (std::vector<size_t>{6}));
+  cancelled.reset();
+  EXPECT_EQ(pool.num_used_blocks(), (std::vector<size_t>{3}));
+  pool.deallocate_without_cache(&sequence);
+  EXPECT_FALSE(current->pending());
+  EXPECT_EQ(pool.num_blocks_in_prefix_cache(), (std::vector<size_t>{0}));
+  current.reset();
+  EXPECT_EQ(pool.num_free_blocks(), free_before);
+  EXPECT_EQ(pool.num_used_blocks(), (std::vector<size_t>{0}));
 }
 
 TEST_F(CacheTierManagerTest, SharedHostPrefixCopiesEveryPrivateDestination) {

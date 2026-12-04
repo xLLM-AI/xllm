@@ -57,6 +57,7 @@ cc_library(
     :config
     :eplb
     :request
+    :pd_cache_transfer
     :runtime
     :model
     :common

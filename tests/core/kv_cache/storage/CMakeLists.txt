@@ -66,16 +66,16 @@ if(USE_NPU)
   # Exercise the concrete KV storage without distributed runtime initialization.
   cc_test(
     NAME
-      virtual_kv_memory_registry_test
+      vmm_kv_registry_test
     SRCS
-      virtual_kv_memory_registry_test.cpp
+      vmm_kv_registry_test.cpp
     DEPS
       :kv_cache
-      :virtual_memory_kv_cache_storage
+      :vmm_kv_cache_storage
       GTest::gtest_main
       glog::glog
   )
-  target_link_libraries(virtual_kv_memory_registry_test
+  target_link_libraries(vmm_kv_registry_test
                         PUBLIC
                         Python::Python
                         $<$<BOOL:${USE_NPU}>:ascendcl>
@@ -84,29 +84,29 @@ if(USE_NPU)
                         $<$<BOOL:${USE_NPU}>:nnopbase>)
   # Each process initializes the NPU runtime and owns the device-0 page pool.
   set_tests_properties(
-    VirtualKVMemoryRegistryTest.PrepareRejectsDuplicateAndInvalidOffsetsWithoutAllocation
-    VirtualKVMemoryRegistryTest.PrepareRejectsExistingMappingsWithoutChangingOwnership
-    VirtualKVMemoryRegistryTest.ModelsKeepIndependentMappingsAndMetadata
-    VirtualKVMemoryRegistryTest.ShortageDoesNotPartiallyMapAnotherModel
-    VirtualKVMemoryRegistryTest.TensorAllocatorUsesItsInjectedRegistry
-    VirtualKVMemoryRegistryTest.TransferRejectsBlocksThatDoNotDivideOnePage
-    VirtualMLAKVCacheMemoryRegistryTest.LatentAndRopeBoundariesKeepIndependentMappings
-    VirtualMLAKVCacheMemoryRegistryTest.TransferOffsetsUseIndependentRoleBlockSizes
-    VirtualMLAKVCacheMemoryRegistryTest.ShortageDoesNotPartiallyMapLatentRopeOrAnotherLayer
-    VirtualMLAKVCacheMemoryRegistryTest.IncompleteLogicalPagesDoNotChangeExistingMappings
-    VirtualIndexedKVCacheMemoryRegistryTest.SparseIndexRegionsKeepLayerIdsAndGroupBoundaries
-    VirtualIndexedKVCacheMemoryRegistryTest.TransferOffsetsPreserveSparseIndexOwnership
-    VirtualIndexedKVCacheMemoryRegistryTest.ShortageKeepsKeyValueAndIndexMappingsAtomic
-    VirtualIndexedKVCacheMemoryRegistryTest.TensorAllocatorSkipsSharedIndexLayers
-    VirtualIndexedKVCacheMemoryRegistryTest.DefaultIndexOwnershipMapsAllLayersAndRejectsTransfer
-    VirtualIndexedKVCacheMemoryRegistryTest.UnownedIndexWidthDoesNotChangeKVPageGeometry
-    VirtualIndexedKVCacheMemoryRegistryTest.AllocateKVCacheUsesSparseVirtualIndexRegions
-    VirtualMLAKVCacheMemoryRegistryTest.MappingGroupUsesCommonGeometryForEveryMember
-    VirtualMLAKVCacheMemoryRegistryTest.MappingGroupShortageRollsBackEveryMember
-    VirtualKVMemoryRegistryTest.MappingGroupsRejectMissingDuplicateAndAlreadyMappedMembers
-    VirtualIndexedKVCacheMemoryRegistryTest.SparseKeyValueRegionsPreserveFullAttentionLayerIds
-    VirtualIndexedKVCacheMemoryRegistryTest.TensorAllocatorSkipsLinearAttentionLayers
-    VirtualIndexedKVCacheMemoryRegistryTest.TensorAllocatorRestrictsIndexToFullAttentionLayers
+    VmmKVRegistryTest.PrepareRejectsDuplicateAndInvalidOffsetsWithoutAllocation
+    VmmKVRegistryTest.PrepareRejectsExistingMappingsWithoutChangingOwnership
+    VmmKVRegistryTest.ModelsKeepIndependentMappingsAndMetadata
+    VmmKVRegistryTest.ShortageDoesNotPartiallyMapAnotherModel
+    VmmKVRegistryTest.TensorAllocatorUsesItsInjectedRegistry
+    VmmKVRegistryTest.TransferRejectsBlocksThatDoNotDivideOnePage
+    VmmMLAKVCacheRegistryTest.LatentAndRopeBoundariesKeepIndependentMappings
+    VmmMLAKVCacheRegistryTest.TransferOffsetsUseIndependentRoleBlockSizes
+    VmmMLAKVCacheRegistryTest.ShortageDoesNotPartiallyMapLatentRopeOrAnotherLayer
+    VmmMLAKVCacheRegistryTest.IncompleteLogicalPagesDoNotChangeExistingMappings
+    VmmIndexedKVCacheRegistryTest.SparseIndexRegionsKeepLayerIdsAndGroupBoundaries
+    VmmIndexedKVCacheRegistryTest.TransferOffsetsPreserveSparseIndexOwnership
+    VmmIndexedKVCacheRegistryTest.ShortageKeepsKeyValueAndIndexMappingsAtomic
+    VmmIndexedKVCacheRegistryTest.TensorAllocatorSkipsSharedIndexLayers
+    VmmIndexedKVCacheRegistryTest.DefaultIndexOwnershipMapsAllLayersAndRejectsTransfer
+    VmmIndexedKVCacheRegistryTest.UnownedIndexWidthDoesNotChangeKVPageGeometry
+    VmmIndexedKVCacheRegistryTest.AllocateKVCacheUsesSparseVirtualIndexRegions
+    VmmMLAKVCacheRegistryTest.MappingGroupUsesCommonGeometryForEveryMember
+    VmmMLAKVCacheRegistryTest.MappingGroupShortageRollsBackEveryMember
+    VmmKVRegistryTest.MappingGroupsRejectMissingDuplicateAndAlreadyMappedMembers
+    VmmIndexedKVCacheRegistryTest.SparseKeyValueRegionsPreserveFullAttentionLayerIds
+    VmmIndexedKVCacheRegistryTest.TensorAllocatorSkipsLinearAttentionLayers
+    VmmIndexedKVCacheRegistryTest.TensorAllocatorRestrictsIndexToFullAttentionLayers
     PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE
   )
 endif()
@@ -120,7 +120,7 @@ cc_test(
     vmm_kv_page_allocator_impl_test.cpp
   DEPS
     :vmm_kv_page_allocator_impl
-    :virtual_kv_page_layout
+    :vmm_kv_page_layout
     GTest::gtest_main
     glog::glog
 )

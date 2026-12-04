@@ -21,7 +21,7 @@ limitations under the License.
 #include <limits>
 #include <utility>
 
-#include "core/kv_cache/layout/virtual_kv_page_layout.h"
+#include "core/kv_cache/layout/vmm_kv_page_layout.h"
 
 namespace xllm {
 
@@ -202,7 +202,7 @@ torch::Tensor StaticKVTensorAllocator::allocate_tensor(
   CHECK_EQ(shape.front(), static_cast<int64_t>(expected_slots))
       << "Static cache logical capacity does not match the layout";
   CHECK_EQ(
-      VirtualKVPageLayout::tensor_block_bytes(shape, torch::elementSize(dtype)),
+      VmmKVPageLayout::tensor_block_bytes(shape, torch::elementSize(dtype)),
       tensor.row_bytes)
       << "Static cache inner row geometry does not match the layout";
 

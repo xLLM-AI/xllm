@@ -58,6 +58,7 @@ class BlockManagerPool : public KVCacheManager {
       const std::vector<KVCacheReservation>& reservations,
       CacheCapacityCheck check) const override;
   bool try_allocate(Sequence* sequence) override;
+  bool reserve_pd_receive(Sequence* sequence) override;
 
   void deallocate(Request* request) override;
   void deallocate(std::vector<Sequence*>& sequences) override;

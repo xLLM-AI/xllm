@@ -130,7 +130,7 @@ flowchart TB
     pages["storage / VmmKVPageAllocatorImpl<br/>页队列、预分配与 block 到页换算"]
     backend["storage / KVCachePageBackend<br/>容量预留与映射接口"]
     ports["storage 与 transfer 接口<br/>页分配、tensor 分配、内存 provider"]
-    storage["storage / VirtualKVMemoryRegistry<br/>本地 KV 映射与分页 tensor 分配"]
+    storage["storage / VmmKVRegistry<br/>本地 KV 映射与分页 tensor 分配"]
     kvtransfer["transfer<br/>内存 provider、KV peer/layout 状态<br/>重分片与缓存传输"]
   end
 
@@ -184,11 +184,11 @@ tensor 的 shape、dtype 和视图构造放在 `framework/allocator/torch`；返
 持有的映射 lease 属于 `framework/transfer`，该模块没有 KV 或 distributed-runtime
 目标依赖。
 
-`core/kv_cache/storage` 保存 `VirtualKVMemoryRegions` 和 `VirtualKVMemoryRegistry`，
+`core/kv_cache/storage` 保存 `VmmKVRegions` 和 `VmmKVRegistry`，
 负责各模型本地的缓存映射及物理偏移查询。`VmmKVTensorAllocator` 使用注入的
 registry 实现 `KVTensorAllocator`。`core/kv_cache/transfer` 中的
-`VirtualKVTransferMemoryProviderImpl` 使用该 registry 和注入的 `GlobalVirtualMemoryRegion`
-实现 `VirtualKVTransferMemoryProvider`。`WorkerImpl` 提供这些依赖，具体缓存后端使用
+`create_vmm_kv_transfer_provider` 使用该 registry 和注入的 `GlobalVirtualMemoryRegion`
+创建 `VmmKVTransferProvider`。`WorkerImpl` 提供这些依赖，具体缓存后端使用
 通用分配能力，不依赖分布式协调器。
 
 `framework/model_loader/weight` 管理 `WeightVirtualMemoryManager`、`ModelWeightStore`、

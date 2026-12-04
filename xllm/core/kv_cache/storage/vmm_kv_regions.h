@@ -25,26 +25,25 @@ limitations under the License.
 #include <vector>
 
 #include "core/framework/allocator/virtual_memory/mapped_virtual_memory_region.h"
-#include "core/kv_cache/layout/virtual_kv_offsets.h"
+#include "core/kv_cache/layout/vmm_kv_offsets.h"
 
 namespace xllm {
 
-class VirtualKVMemoryRegistry;
+class VmmKVRegistry;
 
 // Owns the layer-wise virtual memory regions of one model's KV cache.
 // The caller synchronizes access and supplies the device and page geometry.
 // Create every required tensor role before mapping any logical page, because
 // the roles jointly determine the logical page geometry.
-class VirtualKVMemoryRegions final {
+class VmmKVRegions final {
  public:
-  VirtualKVMemoryRegions() = default;
-  ~VirtualKVMemoryRegions() = default;
+  VmmKVRegions() = default;
+  ~VmmKVRegions() = default;
 
-  VirtualKVMemoryRegions(const VirtualKVMemoryRegions&) = delete;
-  VirtualKVMemoryRegions& operator=(const VirtualKVMemoryRegions&) = delete;
-  VirtualKVMemoryRegions(VirtualKVMemoryRegions&&) noexcept = default;
-  VirtualKVMemoryRegions& operator=(VirtualKVMemoryRegions&&) noexcept =
-      default;
+  VmmKVRegions(const VmmKVRegions&) = delete;
+  VmmKVRegions& operator=(const VmmKVRegions&) = delete;
+  VmmKVRegions(VmmKVRegions&&) noexcept = default;
+  VmmKVRegions& operator=(VmmKVRegions&&) noexcept = default;
 
   std::vector<torch::Tensor> create_k_tensors(
       const std::vector<int64_t>& dims,
@@ -78,7 +77,7 @@ class VirtualKVMemoryRegions final {
 
   // Each role's block must fit one physical page and divide its page size.
   // Returns nullopt if any required role is invalid or unmapped.
-  std::optional<VirtualKVBlockGlobalOffsets> get_global_offsets_for_block(
+  std::optional<VmmKVBlockGlobalOffsets> get_global_offsets_for_block(
       int64_t layer_id,
       int64_t block_id) const;
 
@@ -91,7 +90,7 @@ class VirtualKVMemoryRegions final {
   int64_t num_layers() const { return num_layers_; }
 
  private:
-  friend class VirtualKVMemoryRegistry;
+  friend class VmmKVRegistry;
 
   std::vector<torch::Tensor> create_tensors(
       const std::vector<int64_t>& dims,

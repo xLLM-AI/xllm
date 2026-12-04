@@ -144,7 +144,7 @@ bool valid_virtual_offset(const CacheTensorManifest& tensor,
 }
 
 Status validate_virtual_region(const WorkerCacheLayoutManifest& manifest,
-                               const VirtualKVTransferMemoryRegion& region) {
+                               const VmmKVTransferRegion& region) {
   if (!region.fully_resident) {
     return Status(
         StatusCode::UNAVAILABLE,
@@ -215,14 +215,14 @@ Status MooncakeKVTransferState::set_local_cache_layout(
                   "cache layout generation must increase monotonically");
   }
   local_cache_layout_ = manifest;
-  virtual_memory_model_id_.clear();
-  virtual_memory_provider_.reset();
+  vmm_model_id_.clear();
+  vmm_provider_.reset();
   return Status();
 }
 
-Status MooncakeKVTransferState::set_virtual_memory_provider(
+Status MooncakeKVTransferState::set_vmm_provider(
     std::string model_id,
-    std::shared_ptr<VirtualKVTransferMemoryProvider> provider) {
+    std::shared_ptr<VmmKVTransferProvider> provider) {
   if (model_id.empty() || provider == nullptr) {
     return Status(StatusCode::INVALID_ARGUMENT,
                   "virtual offsets require a model and memory provider");
@@ -238,20 +238,19 @@ Status MooncakeKVTransferState::set_virtual_memory_provider(
   if (!layout_status.ok()) {
     return layout_status;
   }
-  const VirtualKVTransferMemoryRegion region = provider->memory_region();
+  const VmmKVTransferRegion region = provider->memory_region();
   const Status region_status =
       validate_virtual_region(*local_cache_layout_, region);
   if (!region_status.ok()) {
     return region_status;
   }
-  if (virtual_memory_provider_ != nullptr &&
-      (virtual_memory_provider_ != provider ||
-       virtual_memory_model_id_ != model_id)) {
+  if (vmm_provider_ != nullptr &&
+      (vmm_provider_ != provider || vmm_model_id_ != model_id)) {
     return Status(StatusCode::INVALID_ARGUMENT,
                   "virtual memory provider requires a new layout generation");
   }
-  virtual_memory_model_id_ = std::move(model_id);
-  virtual_memory_provider_ = std::move(provider);
+  vmm_model_id_ = std::move(model_id);
+  vmm_provider_ = std::move(provider);
   return Status();
 }
 
@@ -275,20 +274,20 @@ Status MooncakeKVTransferState::get_virtual_offsets(
                   "virtual offsets require at least one block");
   }
   WorkerCacheLayoutManifest registered_manifest;
-  std::shared_ptr<VirtualKVTransferMemoryProvider> provider;
+  std::shared_ptr<VmmKVTransferProvider> provider;
   std::string model_id;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!local_cache_layout_.has_value() ||
         local_cache_layout_->incarnation_id != incarnation_id ||
         local_cache_layout_->layout_generation != layout_generation ||
-        virtual_memory_provider_ == nullptr) {
+        vmm_provider_ == nullptr) {
       return Status(StatusCode::UNAVAILABLE,
                     "virtual source layout identity is stale or unavailable");
     }
     registered_manifest = *local_cache_layout_;
-    provider = virtual_memory_provider_;
-    model_id = virtual_memory_model_id_;
+    provider = vmm_provider_;
+    model_id = vmm_model_id_;
   }
   std::vector<VirtualLayerManifest> layers;
   const Status layout_status =
@@ -298,7 +297,7 @@ Status MooncakeKVTransferState::get_virtual_offsets(
   }
   // Retain the provider and mapping while looking up offsets outside the state
   // lock. Re-registration may proceed, but its obsolete response is rejected.
-  const VirtualKVTransferMemoryRegion region = provider->memory_region();
+  const VmmKVTransferRegion region = provider->memory_region();
   const Status region_status =
       validate_virtual_region(registered_manifest, region);
   if (!region_status.ok()) {
@@ -349,8 +348,7 @@ Status MooncakeKVTransferState::get_virtual_offsets(
   if (!local_cache_layout_.has_value() ||
       local_cache_layout_->incarnation_id != incarnation_id ||
       local_cache_layout_->layout_generation != layout_generation ||
-      virtual_memory_provider_ != provider ||
-      virtual_memory_model_id_ != model_id) {
+      vmm_provider_ != provider || vmm_model_id_ != model_id) {
     return Status(StatusCode::UNAVAILABLE,
                   "virtual source layout changed during offset lookup");
   }
@@ -639,9 +637,9 @@ bool MooncakeKVTransferEngine::get_remote_virtual_offsets(
     const std::vector<uint64_t>& block_ids,
     WorkerCacheLayoutManifest* manifest,
     std::vector<VirtualKVCacheLayerGlobalOffsets>* layer_offsets,
-    VirtualKVPullSession* session) {
+    VmmKVPullSession* session) {
   if (session != nullptr) {
-    *session = VirtualKVPullSession();
+    *session = VmmKVPullSession();
   }
   if (manifest == nullptr || layer_offsets == nullptr) {
     return false;
@@ -1060,11 +1058,11 @@ Status MooncakeKVTransferEngine::set_local_cache_layout(
   return cache_state_.set_local_cache_layout(manifest);
 }
 
-Status MooncakeKVTransferEngine::set_virtual_memory_provider(
+Status MooncakeKVTransferEngine::set_vmm_provider(
     std::string model_id,
-    std::shared_ptr<VirtualKVTransferMemoryProvider> provider) {
-  return cache_state_.set_virtual_memory_provider(std::move(model_id),
-                                                  std::move(provider));
+    std::shared_ptr<VmmKVTransferProvider> provider) {
+  return cache_state_.set_vmm_provider(std::move(model_id),
+                                       std::move(provider));
 }
 
 bool MooncakeKVTransferEngine::has_outgoing_plan(
@@ -1183,7 +1181,7 @@ void MooncakeKVTransferEngine::record_pending_remote_unlink(
 
 bool MooncakeKVTransferEngine::move_memory_regions_with_session(
     const std::string& remote_addr,
-    const VirtualKVPullSession& session,
+    const VmmKVPullSession& session,
     const std::vector<ByteRegion>& regions,
     const MoveOpcode move_opcode) {
   std::lock_guard<std::mutex> operation_lock(peer_operation_mutex_);

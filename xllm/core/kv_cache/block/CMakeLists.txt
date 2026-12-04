@@ -3,11 +3,11 @@ include(cc_library)
 
 cc_library(
   NAME
-    virtual_kv_page_state
+    vmm_kv_page_state
   HDRS
-    virtual_kv_page_state.h
+    vmm_kv_page_state.h
   SRCS
-    virtual_kv_page_state.cpp
+    vmm_kv_page_state.cpp
   DEPS
     glog::glog
 )

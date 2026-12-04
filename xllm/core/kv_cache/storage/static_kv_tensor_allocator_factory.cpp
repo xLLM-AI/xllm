@@ -19,7 +19,7 @@ limitations under the License.
 
 #include "core/kv_cache/layout/kv_cache_layout_policy.h"
 #include "core/kv_cache/layout/kv_cache_shape.h"
-#include "core/kv_cache/layout/virtual_kv_page_layout.h"
+#include "core/kv_cache/layout/vmm_kv_page_layout.h"
 #include "core/kv_cache/storage/kv_cache_create_options.h"
 #include "core/kv_cache/storage/static_kv_tensor_allocator.h"
 #include "core/util/tensor_helper.h"
@@ -53,15 +53,15 @@ StaticKVLayoutSpec make_layout_spec(const KVCacheShape& shape,
   spec.dtype = options.dtype();
   spec.ssm_dtype = options.ssm_dtype();
   const size_t dtype_bytes = torch::elementSize(spec.dtype);
-  spec.full_row_bytes = VirtualKVPageLayout::tensor_block_bytes(
-      shape.key_cache_shape(), dtype_bytes);
+  spec.full_row_bytes =
+      VmmKVPageLayout::tensor_block_bytes(shape.key_cache_shape(), dtype_bytes);
   CHECK_EQ(spec.full_row_bytes,
-           VirtualKVPageLayout::tensor_block_bytes(shape.value_cache_shape(),
-                                                   dtype_bytes))
+           VmmKVPageLayout::tensor_block_bytes(shape.value_cache_shape(),
+                                               dtype_bytes))
       << "Static shared storage requires equal KEY and VALUE row costs";
-  spec.conv_row_bytes = VirtualKVPageLayout::tensor_block_bytes(
+  spec.conv_row_bytes = VmmKVPageLayout::tensor_block_bytes(
       shape.conv_cache_shape(), dtype_bytes);
-  spec.ssm_row_bytes = VirtualKVPageLayout::tensor_block_bytes(
+  spec.ssm_row_bytes = VmmKVPageLayout::tensor_block_bytes(
       shape.ssm_cache_shape(), torch::elementSize(spec.ssm_dtype));
   CHECK_EQ(shape.key_cache_shape().front(), shape.value_cache_shape().front());
   CHECK_EQ(shape.key_cache_shape().front(), shape.conv_cache_shape().front());

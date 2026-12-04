@@ -202,11 +202,10 @@ void PDServiceImpl::release_reservation(
                            : proto::ReleaseReservationResponse::NOT_WAITING);
 }
 
-bool PDServiceImpl::append_virtual_kv_offsets(
-    int32_t dp_rank,
-    const std::string& request_id,
-    const std::vector<int32_t>& block_ids,
-    proto::DisaggResponse* response) {
+bool PDServiceImpl::append_vmm_kv_offsets(int32_t dp_rank,
+                                          const std::string& request_id,
+                                          const std::vector<int32_t>& block_ids,
+                                          proto::DisaggResponse* response) {
   if (kv_cache_manager_ == nullptr ||
       !kv_cache_manager_->uses_virtual_memory() || block_ids.empty()) {
     return true;
@@ -214,7 +213,7 @@ bool PDServiceImpl::append_virtual_kv_offsets(
 
   std::vector<VirtualKVCacheLayerGlobalOffsets> layer_offsets;
   const bool offsets_available =
-      DistributedVmmCoordinator::get_instance().get_virtual_kv_offsets(
+      DistributedVmmCoordinator::get_instance().get_vmm_kv_offsets(
           dp_rank, kv_cache_manager_->model_id(), block_ids, layer_offsets);
   if (!offsets_available) {
     LOG(ERROR) << "Failed to get VirtualMemory offsets for request "
@@ -297,10 +296,10 @@ void PDServiceImpl::decode_recv_new_requests(
         kv_cache_manager_ != nullptr && kv_cache_manager_->uses_virtual_memory()
             ? &virtual_memory_block_ids
             : nullptr);
-    if (!append_virtual_kv_offsets(sequence->dp_rank(),
-                                   req.req_id(),
-                                   virtual_memory_block_ids,
-                                   resp)) {
+    if (!append_vmm_kv_offsets(sequence->dp_rank(),
+                               req.req_id(),
+                               virtual_memory_block_ids,
+                               resp)) {
       scheduler_->release_request_blocks(std::move(new_request),
                                          /*cache_prefix=*/false);
       resp->clear_groups();

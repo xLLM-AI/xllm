@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "core/kv_cache/block/virtual_kv_page_state.h"
+#include "core/kv_cache/block/vmm_kv_page_state.h"
 
 #include <glog/logging.h>
 #include <gtest/gtest.h>
@@ -28,7 +28,7 @@ limitations under the License.
 namespace xllm {
 namespace {
 
-const VirtualKVPageState* failure_page = nullptr;
+const VmmKVPageState* failure_page = nullptr;
 std::vector<int64_t> expected_free_blocks_on_failure;
 
 #if defined(__GNUC__)
@@ -41,7 +41,7 @@ void verify_free_list_before_exit() {
 }
 
 void expect_batch_rejection_without_mutation(
-    VirtualKVPageState& page,
+    VmmKVPageState& page,
     const std::vector<int64_t>& block_ids,
     const char* error_message) {
   EXPECT_EXIT(
@@ -56,8 +56,8 @@ void expect_batch_rejection_without_mutation(
       error_message);
 }
 
-TEST(VirtualKVPageStateTest, PaddingBlockIsFirstAndRemovedFromAvailableBlocks) {
-  VirtualKVPageState page(/*page_id=*/0, /*page_size=*/16);
+TEST(VmmKVPageStateTest, PaddingBlockIsFirstAndRemovedFromAvailableBlocks) {
+  VmmKVPageState page(/*page_id=*/0, /*page_size=*/16);
   page.init(/*block_mem_size=*/4);
   EXPECT_TRUE(page.empty());
   EXPECT_EQ(page.alloc(/*num_blocks=*/1), std::vector<int64_t>({0}));
@@ -67,8 +67,8 @@ TEST(VirtualKVPageStateTest, PaddingBlockIsFirstAndRemovedFromAvailableBlocks) {
   EXPECT_TRUE(page.full());
 }
 
-TEST(VirtualKVPageStateTest, AllocationAndBatchFreeRestorePageCapacity) {
-  VirtualKVPageState page(/*page_id=*/1, /*page_size=*/16);
+TEST(VmmKVPageStateTest, AllocationAndBatchFreeRestorePageCapacity) {
+  VmmKVPageState page(/*page_id=*/1, /*page_size=*/16);
   page.init(/*block_mem_size=*/4);
   std::vector<int64_t> blocks = page.alloc(/*num_blocks=*/10);
   EXPECT_EQ(blocks, std::vector<int64_t>({4, 5, 6, 7}));
@@ -79,11 +79,11 @@ TEST(VirtualKVPageStateTest, AllocationAndBatchFreeRestorePageCapacity) {
   EXPECT_EQ(page.alloc(/*num_blocks=*/4), blocks);
 }
 
-TEST(VirtualKVPageStateTest,
+TEST(VmmKVPageStateTest,
      NonDivisibleGeometrySkipsBlocksCrossingPageBoundaries) {
   std::vector<int64_t> allocated_blocks;
   for (int64_t page_id = 0; page_id < 4; ++page_id) {
-    VirtualKVPageState page(page_id, /*page_size=*/12);
+    VmmKVPageState page(page_id, /*page_size=*/12);
     page.init(/*block_mem_size=*/5);
     std::vector<int64_t> blocks = page.alloc(/*num_blocks=*/12);
     for (int64_t block : blocks) {
@@ -98,8 +98,8 @@ TEST(VirtualKVPageStateTest,
   EXPECT_EQ(allocated_blocks, std::vector<int64_t>({0, 1, 3, 5, 6, 8}));
 }
 
-TEST(VirtualKVPageStateTest, SingleFreeMakesAllocatedBlockAvailableAgain) {
-  VirtualKVPageState page(/*page_id=*/1, /*page_size=*/12);
+TEST(VmmKVPageStateTest, SingleFreeMakesAllocatedBlockAvailableAgain) {
+  VmmKVPageState page(/*page_id=*/1, /*page_size=*/12);
   page.init(/*block_mem_size=*/5);
   EXPECT_EQ(page.num_free_blocks(), 1);
   EXPECT_EQ(page.alloc(/*num_blocks=*/1), std::vector<int64_t>({3}));
@@ -109,8 +109,8 @@ TEST(VirtualKVPageStateTest, SingleFreeMakesAllocatedBlockAvailableAgain) {
   EXPECT_EQ(page.alloc(/*num_blocks=*/1), std::vector<int64_t>({3}));
 }
 
-TEST(VirtualKVPageStateTest, FullPageRejectsAllocationAndReusesFreeOrder) {
-  VirtualKVPageState page(/*page_id=*/0, /*page_size=*/16);
+TEST(VmmKVPageStateTest, FullPageRejectsAllocationAndReusesFreeOrder) {
+  VmmKVPageState page(/*page_id=*/0, /*page_size=*/16);
   page.init(/*block_mem_size=*/4);
   EXPECT_EQ(page.alloc(/*num_blocks=*/4), std::vector<int64_t>({0, 1, 2, 3}));
   EXPECT_THROW(page.alloc(/*num_blocks=*/1), std::runtime_error);
@@ -121,8 +121,8 @@ TEST(VirtualKVPageStateTest, FullPageRejectsAllocationAndReusesFreeOrder) {
   EXPECT_EQ(page.alloc(/*num_blocks=*/4), std::vector<int64_t>({3, 1, 0, 2}));
 }
 
-TEST(VirtualKVPageStateTest, SingleFreeRejectsBlocksOutsidePage) {
-  VirtualKVPageState page(/*page_id=*/1, /*page_size=*/12);
+TEST(VmmKVPageStateTest, SingleFreeRejectsBlocksOutsidePage) {
+  VmmKVPageState page(/*page_id=*/1, /*page_size=*/12);
   page.init(/*block_mem_size=*/5);
   EXPECT_EQ(page.alloc(), std::vector<int64_t>({3}));
 
@@ -132,8 +132,8 @@ TEST(VirtualKVPageStateTest, SingleFreeRejectsBlocksOutsidePage) {
   }
 }
 
-TEST(VirtualKVPageStateTest, SingleFreeRejectsUnallocatedAndFreedBlocks) {
-  VirtualKVPageState page(/*page_id=*/1, /*page_size=*/16);
+TEST(VmmKVPageStateTest, SingleFreeRejectsUnallocatedAndFreedBlocks) {
+  VmmKVPageState page(/*page_id=*/1, /*page_size=*/16);
   page.init(/*block_mem_size=*/4);
   EXPECT_DEATH(page.free(/*block_id=*/4), "is not allocated on page 1");
 
@@ -142,8 +142,8 @@ TEST(VirtualKVPageStateTest, SingleFreeRejectsUnallocatedAndFreedBlocks) {
   EXPECT_DEATH(page.free(/*block_id=*/4), "is not allocated on page 1");
 }
 
-TEST(VirtualKVPageStateTest, BatchFreeRejectsForeignBlockBeforeMutation) {
-  VirtualKVPageState page(/*page_id=*/1, /*page_size=*/16);
+TEST(VmmKVPageStateTest, BatchFreeRejectsForeignBlockBeforeMutation) {
+  VmmKVPageState page(/*page_id=*/1, /*page_size=*/16);
   page.init(/*block_mem_size=*/4);
   EXPECT_EQ(page.alloc(/*num_blocks=*/3), std::vector<int64_t>({4, 5, 6}));
 
@@ -153,8 +153,8 @@ TEST(VirtualKVPageStateTest, BatchFreeRejectsForeignBlockBeforeMutation) {
       page, std::vector<int64_t>{4, 8}, "does not belong to page 1");
 }
 
-TEST(VirtualKVPageStateTest, BatchFreeRejectsDuplicateBeforeMutation) {
-  VirtualKVPageState page(/*page_id=*/1, /*page_size=*/16);
+TEST(VmmKVPageStateTest, BatchFreeRejectsDuplicateBeforeMutation) {
+  VmmKVPageState page(/*page_id=*/1, /*page_size=*/16);
   page.init(/*block_mem_size=*/4);
   EXPECT_EQ(page.alloc(/*num_blocks=*/3), std::vector<int64_t>({4, 5, 6}));
 
@@ -162,9 +162,9 @@ TEST(VirtualKVPageStateTest, BatchFreeRejectsDuplicateBeforeMutation) {
       page, std::vector<int64_t>{4, 5, 4}, "Duplicate blocks in free batch");
 }
 
-TEST(VirtualKVPageStateTest,
+TEST(VmmKVPageStateTest,
      BatchFreeRejectsUnallocatedAndFreedBlocksBeforeMutation) {
-  VirtualKVPageState page(/*page_id=*/1, /*page_size=*/16);
+  VmmKVPageState page(/*page_id=*/1, /*page_size=*/16);
   page.init(/*block_mem_size=*/4);
   EXPECT_EQ(page.alloc(/*num_blocks=*/3), std::vector<int64_t>({4, 5, 6}));
   expect_batch_rejection_without_mutation(
@@ -175,8 +175,8 @@ TEST(VirtualKVPageStateTest,
       page, std::vector<int64_t>{4, 5}, "is not allocated on page 1");
 }
 
-TEST(VirtualKVPageStateTest, EmptyBatchDoesNotChangePartialOrFullPage) {
-  VirtualKVPageState page(/*page_id=*/0, /*page_size=*/16);
+TEST(VmmKVPageStateTest, EmptyBatchDoesNotChangePartialOrFullPage) {
+  VmmKVPageState page(/*page_id=*/0, /*page_size=*/16);
   page.init(/*block_mem_size=*/4);
   EXPECT_EQ(page.alloc(), std::vector<int64_t>({0}));
   page.free_batch({});
@@ -187,8 +187,8 @@ TEST(VirtualKVPageStateTest, EmptyBatchDoesNotChangePartialOrFullPage) {
   EXPECT_TRUE(page.full());
 }
 
-TEST(VirtualKVPageStateTest, ReallocatedBlocksCanBeFreedAgain) {
-  VirtualKVPageState page(/*page_id=*/0, /*page_size=*/16);
+TEST(VmmKVPageStateTest, ReallocatedBlocksCanBeFreedAgain) {
+  VmmKVPageState page(/*page_id=*/0, /*page_size=*/16);
   page.init(/*block_mem_size=*/4);
   EXPECT_EQ(page.alloc(/*num_blocks=*/4), std::vector<int64_t>({0, 1, 2, 3}));
 
@@ -200,40 +200,40 @@ TEST(VirtualKVPageStateTest, ReallocatedBlocksCanBeFreedAgain) {
   EXPECT_EQ(page.alloc(/*num_blocks=*/4), std::vector<int64_t>({1, 0, 2, 3}));
 }
 
-TEST(VirtualKVPageStateTest, InitializationRejectsInvalidGeometry) {
-  EXPECT_DEATH(VirtualKVPageState::get_block_range(
+TEST(VmmKVPageStateTest, InitializationRejectsInvalidGeometry) {
+  EXPECT_DEATH(VmmKVPageState::get_block_range(
                    /*page_id=*/-1, /*page_size=*/16, /*block_mem_size=*/4),
                "Page ID must be nonnegative");
-  EXPECT_DEATH(VirtualKVPageState::get_block_range(
+  EXPECT_DEATH(VmmKVPageState::get_block_range(
                    /*page_id=*/0, /*page_size=*/0, /*block_mem_size=*/4),
                "Page size must be positive");
-  EXPECT_DEATH(VirtualKVPageState::get_block_range(
+  EXPECT_DEATH(VmmKVPageState::get_block_range(
                    /*page_id=*/0, /*page_size=*/16, /*block_mem_size=*/0),
                "Block memory size must be positive");
-  EXPECT_DEATH(VirtualKVPageState::get_block_range(
+  EXPECT_DEATH(VmmKVPageState::get_block_range(
                    /*page_id=*/0, /*page_size=*/16, /*block_mem_size=*/17),
                "KV blocks must fit within a page");
-  EXPECT_DEATH(VirtualKVPageState::get_num_blocks(
+  EXPECT_DEATH(VmmKVPageState::get_num_blocks(
                    /*page_size=*/16, /*block_mem_size=*/0),
                "Block memory size must be positive");
 }
 
-TEST(VirtualKVPageStateTest, InitializationRejectsOverflowingRanges) {
+TEST(VmmKVPageStateTest, InitializationRejectsOverflowingRanges) {
   EXPECT_DEATH(
-      VirtualKVPageState::get_block_range(std::numeric_limits<int64_t>::max(),
-                                          /*page_size=*/2,
-                                          /*block_mem_size=*/2),
+      VmmKVPageState::get_block_range(std::numeric_limits<int64_t>::max(),
+                                      /*page_size=*/2,
+                                      /*block_mem_size=*/2),
       "Page byte range overflows");
-  EXPECT_DEATH(VirtualKVPageState::get_block_range(
+  EXPECT_DEATH(VmmKVPageState::get_block_range(
                    /*page_id=*/0,
                    std::numeric_limits<size_t>::max(),
                    /*block_mem_size=*/1),
                "Page block range exceeds block ID limit");
 }
 
-TEST(VirtualKVPageStateTest, LargePageOffsetKeepsPageRelativeTracking) {
+TEST(VmmKVPageStateTest, LargePageOffsetKeepsPageRelativeTracking) {
   int64_t page_id = std::numeric_limits<int64_t>::max() / 2 - 1;
-  VirtualKVPageState page(page_id, /*page_size=*/4);
+  VmmKVPageState page(page_id, /*page_size=*/4);
   page.init(/*block_mem_size=*/4);
   EXPECT_EQ(page.alloc(), std::vector<int64_t>({page_id}));
   page.free(page_id);
@@ -241,8 +241,8 @@ TEST(VirtualKVPageStateTest, LargePageOffsetKeepsPageRelativeTracking) {
   EXPECT_EQ(page.alloc(), std::vector<int64_t>({page_id}));
 }
 
-TEST(VirtualKVPageStateTest, ReinitializationDoesNotDiscardLiveAllocations) {
-  VirtualKVPageState page(/*page_id=*/0, /*page_size=*/16);
+TEST(VmmKVPageStateTest, ReinitializationDoesNotDiscardLiveAllocations) {
+  VmmKVPageState page(/*page_id=*/0, /*page_size=*/16);
   page.init(/*block_mem_size=*/4);
   EXPECT_EQ(page.alloc(), std::vector<int64_t>({0}));
   EXPECT_DEATH(page.init(/*block_mem_size=*/4), "already initialized");

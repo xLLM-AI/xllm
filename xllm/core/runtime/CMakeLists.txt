@@ -122,8 +122,8 @@ cc_library(
     :kv_cache_store_config_validation
     :kv_cache_estimation
     :static_kv_tensor_allocator
-    :virtual_memory_kv_cache_storage
-    :virtual_kv_transfer_memory_factory
+    :vmm_kv_cache_storage
+    :vmm_kv_transfer_factory
     :kv_transfer
     :mooncake_weight_transfer
     :linear_state_restore
@@ -167,7 +167,7 @@ cc_library(
     :platform
     :global_virtual_memory_region
     :virtual_memory
-    :virtual_memory_kv_cache_storage
+    :vmm_kv_cache_storage
     :model_weight_store
     glog::glog
     torch

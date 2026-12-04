@@ -226,6 +226,7 @@ def _unbatch_reference_audio(tensor: torch.Tensor, channels: int) -> torch.Tenso
 
 class MiniMaxH3VideoDecoder(AutoencoderKLMiniMaxH3):
     _tile_parallel: TileParallel
+    _decode_fp16: bool
     _decoder_partition: TensorParallel | None
 
     @property
@@ -305,7 +306,12 @@ class MiniMaxH3VideoDecoder(AutoencoderKLMiniMaxH3):
 
         mean = latents.new_tensor(self.config.latents_mean).view(1, -1, 1, 1, 1)
         std = latents.new_tensor(self.config.latents_std).view(1, -1, 1, 1, 1)
-        decoded = self.decode(latents * std + mean, return_dict=False)[0]
+        latents = latents * std + mean
+        autocast = (
+            torch.autocast(device_type=latents.device.type, dtype=torch.float16) if self._decode_fp16 else nullcontext()
+        )
+        with autocast:
+            decoded = self.decode(latents, return_dict=False)[0]
         if not group.is_driver:
             return None
         pixel_mean = decoded.new_tensor((0.485, 0.456, 0.406)).view(1, 3, 1, 1, 1)
@@ -341,6 +347,7 @@ def load_video_decoder(
     *,
     with_encoder: bool = False,
     partition: TensorParallel | None = None,
+    decode_fp16: bool = False,
 ) -> MiniMaxH3VideoDecoder:
     config = MiniMaxH3VideoDecoder.load_config(path)
     with torch.device("meta"):
@@ -350,6 +357,7 @@ def load_video_decoder(
     if partition is not None and partition.rank != group.rank % 2:
         raise ValueError("MiniMax-H3 video VAE decoder partition requires paired TP2 and VAE ranks")
     model._tile_parallel = group
+    model._decode_fp16 = decode_fp16
     model._decoder_partition = partition
     stages: _PartitionedBlocks | None = None
     if partition is not None:

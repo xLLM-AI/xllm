@@ -24,12 +24,12 @@ limitations under the License.
 
 namespace xllm {
 
-class VirtualKVMemoryRegistry;
+class VmmKVRegistry;
 
 // Supplies model-wide virtual mappings through the cache allocation interface.
 // The registry must outlive the allocator and all uses of its tensor views.
 std::shared_ptr<KVTensorAllocator> create_vmm_kv_tensor_allocator(
-    VirtualKVMemoryRegistry& registry,
+    VmmKVRegistry& registry,
     std::string model_id,
     int64_t num_layers,
     std::vector<bool> index_layer_owned = {},

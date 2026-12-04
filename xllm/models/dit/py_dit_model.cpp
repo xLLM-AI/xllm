@@ -117,6 +117,11 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
   py::kwargs pipeline_args;
   pipeline_args["laser_attention_enabled"] =
       config.dit_laser_attention_enabled();
+#if defined(USE_NPU)
+  if (minimax_h3) {
+    pipeline_args["video_vae_fp16"] = config.dit_minimax_h3_video_vae_fp16();
+  }
+#endif
   if (minimax_h3 && config.dit_h3_task_type() == "ref2va") {
     pipeline_args["task_type"] = config.dit_h3_task_type();
     pipeline_args["rainfusion_enabled"] =
@@ -238,6 +243,20 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
         return vae->allgather_base_sync(input);
       }),
       **pipeline_args);
+#if defined(USE_NPU)
+  if (minimax_h3 && group_size(tp) == 2 &&
+      py::hasattr(pipeline_, "set_tp_collectives")) {
+    pipeline_.attr("set_tp_collectives")(
+        py::cpp_function([tp]() {
+          py::gil_scoped_release release;
+          return tp->hccl_comm_name(/*init_comm=*/true);
+        }),
+        py::cpp_function([tp](const torch::Tensor& input) {
+          py::gil_scoped_release release;
+          return tp->allgather_base_sync(input).flatten(0, 1);
+        }));
+  }
+#endif
   if (minimax_h3 || context.model_type() == "WanImageToVideoPipeline") {
     CHECK_EQ(parallel.cfg_size(), 1);
     CHECK_EQ(parallel.dp_size(), 1);
