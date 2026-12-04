@@ -117,6 +117,11 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
   py::kwargs pipeline_args;
   pipeline_args["laser_attention_enabled"] =
       config.dit_laser_attention_enabled();
+#if defined(USE_NPU)
+  if (minimax_h3) {
+    pipeline_args["video_vae_fp16"] = config.dit_minimax_h3_video_vae_fp16();
+  }
+#endif
   if (minimax_h3 && config.dit_h3_task_type() == "ref2va") {
     pipeline_args["task_type"] = config.dit_h3_task_type();
     pipeline_args["rainfusion_enabled"] =
