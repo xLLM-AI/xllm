@@ -70,7 +70,6 @@ class BuildCommandsTest(unittest.TestCase):
                 for stage in (
                     "_stage_native_sdk",
                     "_stage_triton_npu_runtime_binaries",
-                    "_stage_npu_ops_vendor",
                     "_stage_mooncake_runtime_binaries",
                     "_stage_mlu_triton_kernels",
                     "_stage_triton_compiler_package",
@@ -79,11 +78,13 @@ class BuildCommandsTest(unittest.TestCase):
                     stack.enter_context(mock.patch.object(self.setup, stage))
                 call = stack.enter_context(mock.patch.object(self.setup.subprocess, "check_call"))
 
+                stale_vendor = self.extdir / "opp" / "vendors" / "custom_xllm_math"
+                stale_vendor.mkdir(parents=True)
+                (stale_vendor / "old-kernel.o").write_bytes(b"stale operator")
+
                 self._build_targets(command)
 
-                self.setup._stage_npu_ops_vendor.assert_called_once_with(
-                    str(self.root), str(self.extdir), "npu", self.env
-                )
+                self.assertFalse((self.extdir / "opp").exists())
                 self.setup._stage_native_sdk.assert_called_once_with(
                     "cmake", str(self.cmake_dir), str(self.extdir), self.env
                 )
@@ -102,8 +103,8 @@ class BuildCommandsTest(unittest.TestCase):
             "native executable",
         )
 
-    def test_nested_ops_build_inherits_job_budget_and_preserves_override(self) -> None:
-        for override, expected in (({}, "8"), ({"OPS_CPU_NUMBER": "4"}, "4")):
+    def test_native_build_uses_job_budget_and_preserves_operator_override(self) -> None:
+        for override, expected in (({}, None), ({"OPS_CPU_NUMBER": "4"}, "4")):
             with self.subTest(override=override):
                 command = self._command(self.setup.ExtBuild)
                 command.build_temp = str(self.cmake_dir)
@@ -118,7 +119,7 @@ class BuildCommandsTest(unittest.TestCase):
                     mock.patch.object(command, "build_cmake_targets") as build,
                 ):
                     command.build_extension(self.ext)
-                self.assertEqual(build.call_args.args[3]["OPS_CPU_NUMBER"], expected)
+                self.assertEqual(build.call_args.args[3].get("OPS_CPU_NUMBER"), expected)
                 self.assertIn("-j8", build.call_args.args[2])
 
     def test_python_binding_is_ready_before_each_npu_target_path(self) -> None:
@@ -127,7 +128,7 @@ class BuildCommandsTest(unittest.TestCase):
                 with self.subTest(command=command_type.__name__, device=device, fails=fails):
                     command = self._command(command_type, device)
                     command.build_temp = str(self.cmake_dir)
-                    command.test_name = "npu_xllm_ops_test"
+                    command.test_name = "glm5_next_moe_test"
                     calls = mock.Mock()
                     if fails:
                         calls.native.side_effect = subprocess.CalledProcessError(1, "kernel build")

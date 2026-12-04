@@ -57,7 +57,7 @@ void check_hc_pre_inv_rms_shape_and_dtype(const at::Tensor& x, double epsilon) {
 at::Tensor hc_pre_inv_rms(const at::Tensor& x, double epsilon) {
   check_hc_pre_inv_rms_shape_and_dtype(x, epsilon);
   at::Tensor out = construct_hc_pre_inv_rms_output_tensor(x);
-  EXEC_NPU_CMD(aclnnHcPreInvRms, x, epsilon, out);
+  EXEC_NPU_CMD(aclnnXllmKernelHcPreInvRms, x, epsilon, out);
   return out;
 }
 

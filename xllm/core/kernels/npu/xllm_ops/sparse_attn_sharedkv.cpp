@@ -103,7 +103,7 @@ std::tuple<at::Tensor, at::Tensor> sparse_attn_sharedkv(
   const int64_t ori_kv_stride = get_sparse_attn_sharedkv_kv_stride(ori_kv);
   const int64_t cmp_kv_stride = get_sparse_attn_sharedkv_kv_stride(cmp_kv);
 
-  EXEC_NPU_CMD(aclnnSparseAttnSharedkv,
+  EXEC_NPU_CMD(aclnnXllmKernelSparseAttnSharedkv,
                q,
                ori_kv,
                cmp_kv,

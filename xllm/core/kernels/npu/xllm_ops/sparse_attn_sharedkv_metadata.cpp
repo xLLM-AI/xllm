@@ -84,7 +84,7 @@ at::Tensor sparse_attn_sharedkv_metadata(
   char* layout_q_ptr = const_cast<char*>(layout_q_str.c_str());
   char* layout_kv_ptr = const_cast<char*>(layout_kv_str.c_str());
 
-  EXEC_NPU_CMD(aclnnSparseAttnSharedkvMetadata,
+  EXEC_NPU_CMD(aclnnXllmKernelSparseAttnSharedkvMetadata,
                cu_seqlens_q_val,
                cu_seqlens_ori_kv_val,
                cu_seqlens_cmp_kv_val,

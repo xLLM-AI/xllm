@@ -43,7 +43,6 @@ cc_library(
   INCLUDES
     ${PROJECT_SOURCE_DIR}/xllm-kernel
     $ENV{PYTORCH_NPU_INSTALL_PATH}/include/third_party/op-plugin
-    ${PROJECT_SOURCE_DIR}/third_party/xllm_ops/build/autogen
   DEPS
     :util
     atb

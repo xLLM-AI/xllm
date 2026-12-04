@@ -24,7 +24,8 @@ void scatter_nd_update(torch::Tensor& var,
                        const torch::Tensor& indices,
                        const torch::Tensor& updates) {
   at::IntArrayRef var_stride = var.strides();
-  EXEC_NPU_CMD(aclnnScatterNdUpdateV2, var, indices, updates, var_stride);
+  EXEC_NPU_CMD(
+      aclnnXllmKernelScatterNdUpdateV2, var, indices, updates, var_stride);
 }
 
 }  // namespace xllm::kernel::npu

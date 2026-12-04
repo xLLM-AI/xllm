@@ -73,8 +73,7 @@ python setup.py install
 `bdist_wheel` 和 `install` 只编译产品并打包 wheel，不编译或运行单测；
 需要测试时，显式执行 `python setup.py test`。
 `SKIP_EXPORT=1` 控制普通构建是否编译 Python 扩展。
-使用 `MAX_JOBS` 控制原生代码和 xllm_ops 的编译并发数；如需单独调整
-xllm_ops，可设置 `OPS_CPU_NUMBER`。运行 NPU 单测时建议设置
+使用 `MAX_JOBS` 控制原生代码的编译并发数。运行 NPU 单测时建议设置
 `CTEST_PARALLEL=1`，避免超过设备允许的进程数。
 
 ## 启动xllm

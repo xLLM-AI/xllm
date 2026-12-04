@@ -154,6 +154,12 @@ inline std::vector<std::string> get_custom_lib_path() {
                                          error)) {
       paths.push_back(bundle.string());
     }
+    const auto kernel_vendor = host.parent_path().parent_path() /
+                               "xllm_kernel/ascendc_opp/xllm_kernel";
+    if (std::filesystem::is_regular_file(
+            kernel_vendor / "op_api/lib/libcust_opapi.so", error)) {
+      paths.push_back(kernel_vendor.string());
+    }
   }
   const char* custom = std::getenv("ASCEND_CUSTOM_OPP_PATH");
   if (custom != nullptr) {

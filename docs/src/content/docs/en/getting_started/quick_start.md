@@ -75,8 +75,7 @@ supported backend) to select the target device. `bdist_wheel` and `install`
 build the product and package the wheel without compiling or running unit tests;
 run `python setup.py test` explicitly when needed. `SKIP_EXPORT=1` disables
 the Python extension in the normal build. Set `MAX_JOBS` to control native
-compilation parallelism, including xllm_ops (override it separately with
-`OPS_CPU_NUMBER` if needed). NPU test runs should use `CTEST_PARALLEL=1` to avoid
+compilation parallelism. NPU test runs should use `CTEST_PARALLEL=1` to avoid
 exceeding the device's process limit.
 
 ## Launch xllm

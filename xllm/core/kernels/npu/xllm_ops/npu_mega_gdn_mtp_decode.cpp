@@ -40,7 +40,7 @@ npu_mega_gdn_mtp_decode(const torch::Tensor& qkv,
   torch::Tensor& conv_state_out = conv_state;
   torch::Tensor& ssm_state_out = ssm_state;
 
-  EXEC_NPU_CMD(aclnnMegaGdnMtpDecode,
+  EXEC_NPU_CMD(aclnnXllmKernelMegaGdnMtpDecode,
                qkv,
                z,
                b,
@@ -81,7 +81,7 @@ void npu_mega_gdn_mtp_decode_varlen(const torch::Tensor& qkv,
   // Different request chunks write disjoint packed rows of the same
   // zero-initialized output. Untouched capacity rows must remain zero.
   torch::Tensor conv_out = torch::empty_like(qkv);
-  EXEC_NPU_CMD(aclnnMegaGdnMtpDecodeVarlen,
+  EXEC_NPU_CMD(aclnnXllmKernelMegaGdnMtpDecodeVarlen,
                qkv,
                z,
                b,

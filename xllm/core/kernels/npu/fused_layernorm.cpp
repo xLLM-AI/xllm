@@ -58,22 +58,22 @@ std::tuple<torch::Tensor, torch::Tensor> rms_norm_dynamic_quant(
       torch::empty({1}, input.options().dtype(torch::kInt8));
   torch::Tensor scale =
       torch::empty(scale_shape, input.options().dtype(torch::kFloat32));
-  torch::Tensor unused_scale = torch::empty_like(scale);
+  torch::Tensor unused_scale = torch::empty(/*size=*/{1}, scale.options());
   std::optional<torch::Tensor> smooth_scale = std::nullopt;
   std::optional<torch::Tensor> smooth_scale2 = std::nullopt;
   std::optional<torch::Tensor> beta = std::nullopt;
-  std::array<bool, 2>* output_mask = nullptr;
-  int64_t* dst_type = nullptr;
+  constexpr std::array<bool, 2> kOutputMask{true, false};
+  constexpr int64_t kDstType = static_cast<int64_t>(ACL_INT8);
 
-  EXEC_NPU_CMD(aclnnRmsNormDynamicQuant,
+  EXEC_NPU_CMD(aclnnXllmKernelRmsNormDynamicQuant,
                input,
                weight,
                smooth_scale,
                smooth_scale2,
                beta,
                eps,
-               output_mask,
-               dst_type,
+               /*output_mask=*/kOutputMask,
+               /*dst_type=*/kDstType,
                output,
                unused_output,
                scale,

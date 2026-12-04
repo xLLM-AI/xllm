@@ -60,8 +60,8 @@ class Glm5NextMoeTest : public ::testing::Test {
             ->deviceCount() == 0) {
       GTEST_SKIP() << "NPU is unavailable.";
     }
-    // cc_test supplies tests/npu_test_environment.cpp, as for the existing
-    // npu_xllm_ops_test. Do not substitute torch_npu ops or CPU pytest stubs.
+    // cc_test supplies tests/npu_test_environment.cpp. Do not substitute
+    // torch_npu ops or CPU pytest stubs.
     ASSERT_TRUE(Py_IsInitialized());
     py::gil_scoped_acquire gil;
     try {

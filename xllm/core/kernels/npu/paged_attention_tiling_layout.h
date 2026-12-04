@@ -83,7 +83,7 @@ inline constexpr int64_t custom_paged_attention_block_alignment() { return 16; }
 
 // Recognize the current CustomPagedAttention host-tiling schema and expose
 // only the fields needed by graph replay. These offsets mirror the adapter ABI
-// in third_party/xllm_ops/atb_customize/ops/custom_paged_attention/
+// in xllm_ops/atb_customize/ops/custom_paged_attention/
 // kernel_implement/tiling/custom_paged_attention_tiling_dependency.{h,cpp}.
 // Keep them centralized here; unknown or truncated schemas are not guessed and
 // must use the conservative replay path. The tiling key selects a kernel within

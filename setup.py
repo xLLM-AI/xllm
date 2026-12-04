@@ -41,7 +41,6 @@ from scripts.build_support.env import (
     set_musa_envs,
     set_npu_envs,
 )
-from scripts.build_support.npu_ops import stage_npu_ops_vendor as _stage_npu_ops_vendor
 from scripts.build_support.utils import (
     check_and_install_pre_commit,
     configure_ccache,
@@ -534,9 +533,6 @@ class ExtBuild(build_ext):
 
         env: dict[str, str] = os.environ.copy()
         env["VCPKG_MAX_CONCURRENCY"] = str(max_jobs)
-        # xllm_ops otherwise defaults to twice the host CPU count, ignoring
-        # Ninja's job budget during its configure-time build.
-        env.setdefault("OPS_CPU_NUMBER", max_jobs)
         configure_ccache(env)
         logger.info(f"CMake Args: {cmake_args}")
         logger.info(f"Env: {env}")
@@ -626,7 +622,12 @@ class ExtBuild(build_ext):
 
         _stage_triton_npu_runtime_binaries(self.base_dir, extdir, self.device)
 
-        _stage_npu_ops_vendor(self.base_dir, extdir, self.device, env)
+        # Operators come from CANN and xllm-kernel; remove old vendor bundles.
+        legacy_opp = os.path.join(extdir, "opp")
+        if os.path.islink(legacy_opp) or os.path.isfile(legacy_opp):
+            os.remove(legacy_opp)
+        elif os.path.isdir(legacy_opp):
+            shutil.rmtree(legacy_opp)
 
         _stage_mooncake_runtime_binaries(cmake_dir, extdir)
 

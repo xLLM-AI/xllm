@@ -173,7 +173,7 @@ std::pair<torch::Tensor, torch::Tensor> npu_mega_chunk_gdn(
 
   auto final_state = torch::zeros({num_sequences * H, K, V}, opts_compute);
 
-  EXEC_NPU_CMD(aclnnMegaChunkGdn,
+  EXEC_NPU_CMD(aclnnXllmKernelMegaChunkGdn,
                q_compute,
                k_compute,
                v_compute,

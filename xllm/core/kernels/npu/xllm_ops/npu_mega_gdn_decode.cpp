@@ -39,7 +39,7 @@ npu_mega_gdn_decode(const torch::Tensor& qkv,
   torch::Tensor& conv_state_out = conv_state;
   torch::Tensor& ssm_state_out = ssm_state;
 
-  EXEC_NPU_CMD(aclnnMegaGdnDecode,
+  EXEC_NPU_CMD(aclnnXllmKernelMegaGdnDecode,
                qkv,
                z,
                b,

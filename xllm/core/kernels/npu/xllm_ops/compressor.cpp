@@ -136,7 +136,7 @@ compressor(const at::Tensor& x,
   at::Tensor norm_x = std::get<3>(output);
   at::Tensor norm_rstd = std::get<4>(output);
 
-  EXEC_NPU_CMD(aclnnCompressor,
+  EXEC_NPU_CMD(aclnnXllmKernelCompressor,
                x,
                wkv,
                wgate,

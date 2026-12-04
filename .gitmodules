@@ -18,10 +18,6 @@
 	path = third_party/smhasher
 	url = https://gitcode.com/xLLM-AI/smhasher.git
 	fetchRecurseSubmodules = false
-[submodule "third_party/xllm_ops"]
-	path = third_party/xllm_ops
-	url = https://gitcode.com/xLLM-AI/xllm_ops.git
-	fetchRecurseSubmodules = true
 [submodule "third_party/etcd_cpp_apiv3"]
 	path = third_party/etcd_cpp_apiv3
 	url = https://gitcode.com/xLLM-AI/etcd-cpp-apiv3.git

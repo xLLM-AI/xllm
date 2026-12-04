@@ -14,11 +14,19 @@
 
 """Initialize the real native operators and Python kernels before collection."""
 
+import os
+
 import pytest
 import torch
 
 from xllm import xllm_export  # noqa: F401
 from xllm.python import initialize_runtime
+from xllm.python.platform import current_platform
+
+if current_platform.is_npu() and torch.npu.is_available():
+    # Initialize CANN before kernel registration loads TileLang's TVM.
+    torch.npu.set_device(int(os.environ.get("LOCAL_RANK", "0")))
+    torch.npu.init()
 
 initialize_runtime()
 

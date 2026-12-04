@@ -81,11 +81,12 @@ void run_quant_matmul(const torch::Tensor& x1,
       output.scalar_type() == torch::kBFloat16 &&
       get_tensor_npu_format(x2) == ACL_FORMAT_FRACTAL_NZ &&
       aclnn::detail::get_op_api_func_addr(
-          "aclnnQuantMatmulNzDecodeGetWorkspaceSize") != nullptr &&
-      aclnn::detail::get_op_api_func_addr("aclnnQuantMatmulNzDecode") !=
-          nullptr;
+          "aclnnXllmKernelQuantMatmulNzDecodeGetWorkspaceSize") != nullptr &&
+      aclnn::detail::get_op_api_func_addr(
+          "aclnnXllmKernelQuantMatmulNzDecode") != nullptr;
   if (use_nz_decode) {
-    EXEC_NPU_CMD(aclnnQuantMatmulNzDecode, x1, x2, scale, bias, output);
+    EXEC_NPU_CMD(
+        aclnnXllmKernelQuantMatmulNzDecode, x1, x2, scale, bias, output);
     return;
   }
   bool transpose1 = false;

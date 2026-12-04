@@ -57,7 +57,7 @@ void reshape_and_cache_a5(const torch::Tensor& key,
   if (key.numel() == 0) {
     return;
   }
-  EXEC_NPU_CMD(aclnnReshapeAndCacheA5,
+  EXEC_NPU_CMD(aclnnXllmKernelReshapeAndCacheA5,
                key,
                value,
                key_cache,

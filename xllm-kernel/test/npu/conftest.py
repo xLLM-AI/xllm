@@ -26,6 +26,8 @@ def require_fused_moe_gmm1() -> None:
 def _prepare_kernels() -> None:
     if "LOCAL_RANK" in os.environ:
         torch_npu.npu.set_device(int(os.environ["LOCAL_RANK"]))
+    # Initialize CANN before kernel registration loads TileLang's TVM.
+    torch_npu.npu.init()
     initialize(
         device="npu",
         operations=(

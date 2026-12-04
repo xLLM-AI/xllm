@@ -69,7 +69,7 @@ at::Tensor quant_lightning_indexer_metadata(
   std::string layout_key_str = std::string(layout_key);
   char* layout_key_ptr = const_cast<char*>(layout_key_str.c_str());
 
-  EXEC_NPU_CMD(aclnnQuantLightningIndexerMetadata,
+  EXEC_NPU_CMD(aclnnXllmKernelQuantLightningIndexerMetadata,
                actual_seq_lengths_query_val,
                actual_seq_lengths_key_val,
                num_heads_q,

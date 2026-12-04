@@ -29,6 +29,7 @@ def _require_quant_matmul_out() -> Callable[..., torch.Tensor]:
         pytest.skip("requires an available Ascend NPU")
     from xllm import xllm_export  # noqa: F401
 
+    torch_npu.npu.config.allow_internal_format = True
     op = getattr(torch.ops.xllm_ops, "quant_matmul_out", None)
     assert op is not None, "requires a build with native quant_matmul_out"
     return op
