@@ -156,7 +156,7 @@ if (npu_spec := find_spec("torch_npu")) is not None:
                 "csrc/npu/reshape_paged_cache.cpp",
                 "csrc/npu/sparse_attention.cpp",
                 "csrc/npu/sparse_indexing.cpp",
-                "csrc/npu/v41_quant_indexer.cpp",
+                "csrc/npu/deepseek_v41_quant_indexer.cpp",
                 "csrc/npu/top_k_top_p.cpp",
                 "csrc/npu/sampling_bindings.cpp",
             ],
