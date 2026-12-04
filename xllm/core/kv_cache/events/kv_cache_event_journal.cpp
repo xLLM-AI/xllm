@@ -112,6 +112,37 @@ void KVCacheEventJournal::remove(KVCacheEventScope scope, std::string hash) {
 }
 
 bool KVCacheEventJournal::apply(Update update) {
+  if (update.scope.shared_dp_size <= 1) {
+    return apply_rank(update);
+  }
+  if (update.operation == Operation::COPY) {
+    // Only the source DP has published the computed prefix. All destination
+    // DPs need its token metadata for the existing per-DP residency protocol.
+    for (int32_t rank = 0; rank < update.scope.shared_dp_size; ++rank) {
+      auto source = residents_.find({update.scope.model_id, rank, update.hash});
+      if (source != residents_.end()) {
+        const auto& data = source->second.data;
+        update.tokens = data.at("token_ids").get<std::vector<int32_t>>();
+        update.parent_hash = data.at("parent_hash").get<std::string>();
+        update.block_index = data.at("block_index").get<uint32_t>();
+        update.operation = Operation::STORE;
+        break;
+      }
+    }
+    if (update.operation == Operation::COPY) {
+      LOG(ERROR) << "KV event collection disabled: shared Host copy has no "
+                    "source metadata";
+      return false;
+    }
+  }
+  for (int32_t rank = 0; rank < update.scope.shared_dp_size; ++rank) {
+    update.scope.dp_rank = rank;
+    if (!apply_rank(update)) return false;
+  }
+  return true;
+}
+
+bool KVCacheEventJournal::apply_rank(const Update& update) {
   const Key key{update.scope.model_id, update.scope.dp_rank, update.hash};
   if (update.operation == Operation::REMOVE) {
     auto iter = residents_.find(key);

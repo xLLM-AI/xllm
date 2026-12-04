@@ -26,11 +26,13 @@ namespace {
 
 void register_worker(CollectiveService& service,
                      int32_t rank,
-                     const std::string& address) {
+                     const std::string& address,
+                     const std::string& ipc_namespace = "") {
   proto::AddressInfo worker;
   proto::CommUniqueIdList response;
   worker.set_global_rank(rank);
   worker.set_address(address);
+  worker.set_ipc_namespace(ipc_namespace);
   service.Sync(nullptr, &worker, &response, nullptr);
 }
 
@@ -53,6 +55,19 @@ TEST(CollectiveServiceTest, RendezvousNeedsNoDeviceOrCommunicator) {
   ASSERT_EQ(addresses.size(), 2);
   EXPECT_EQ(addresses.at(0), "127.0.0.1:9000");
   EXPECT_EQ(addresses.at(1), "127.0.0.1:9001");
+}
+
+TEST(CollectiveServiceTest, SharesHostStorageOnlyWithinOneIpcNamespace) {
+  CollectiveService service(2);
+  register_worker(service, 0, "127.0.0.1:9000", "node-a/ipc-1");
+  register_worker(service, 1, "127.0.0.1:9001");
+  EXPECT_FALSE(service.workers_share_ipc_namespace());
+  register_worker(service, 1, "127.0.0.1:9001", "node-b/ipc-1");
+  EXPECT_FALSE(service.workers_share_ipc_namespace());
+  register_worker(service, 1, "127.0.0.1:9001", "node-a/ipc-2");
+  EXPECT_FALSE(service.workers_share_ipc_namespace());
+  register_worker(service, 1, "127.0.0.1:9001", "node-a/ipc-1");
+  EXPECT_TRUE(service.workers_share_ipc_namespace());
 }
 
 TEST(CollectiveServiceTest, MissingWorkersTimeOutWithoutPartialAddresses) {

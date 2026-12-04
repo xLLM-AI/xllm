@@ -44,6 +44,7 @@ message KVCacheShape {
   int64 shared_slab_count = 10;
   // Full-only draft layers backed by the target's static shared arena.
   int64 shared_draft_layers = 11;
+  bool shared_fabric_host_storage = 12;
 }
 
 message AllocateKVCacheRequest {

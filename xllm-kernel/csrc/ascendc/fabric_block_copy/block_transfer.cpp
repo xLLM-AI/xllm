@@ -2,8 +2,10 @@
 #include "block_transfer.h"
 
 #include <acl/acl.h>
+#include <asm-generic/hugetlb_encode.h>
 #include <c10/core/DeviceGuard.h>
 #include <sys/mman.h>
+#include <sys/shm.h>
 
 #include <cerrno>
 #include <cstring>
@@ -35,6 +37,13 @@ inline void check(aclError status, const char* operation) {
       status == ACL_SUCCESS, operation, " failed with ACL status ", status);
 }
 
+uint64_t aligned_pool_bytes(uint64_t requested, uint64_t page_bytes) {
+  TORCH_CHECK(requested > 0 &&
+                  requested <= std::numeric_limits<int64_t>::max() - page_bytes,
+              "invalid Fabric Host storage size");
+  return (requested + page_bytes - 1) / page_bytes * page_bytes;
+}
+
 // Both platforms use MAPPED registration. Allocation is chosen explicitly
 // before touching storage; registration failure never switches allocators.
 struct RegisteredMapping {
@@ -48,8 +57,23 @@ struct RegisteredMapping {
   void* mapping = nullptr;
   uint64_t mapping_bytes = 0;
 
-  void allocate(uint64_t bytes, uint64_t page_bytes) {
-    if (allocation == HostAllocation::Sdk) {
+  bool shared = false;
+
+  void allocate(uint64_t bytes, uint64_t page_bytes, int shared_handle) {
+    if (shared_handle >= 0) {
+      struct shmid_ds info{};
+      TORCH_CHECK(shmctl(shared_handle, IPC_STAT, &info) == 0,
+                  "cannot inspect shared Fabric storage: ",
+                  std::strerror(errno));
+      TORCH_CHECK(info.shm_segsz == bytes,
+                  "shared Fabric storage size mismatch");
+      void* address = shmat(shared_handle, nullptr, 0);
+      TORCH_CHECK(address != reinterpret_cast<void*>(-1),
+                  "cannot attach shared Fabric storage: ",
+                  std::strerror(errno));
+      host = address;
+      shared = true;
+    } else if (allocation == HostAllocation::Sdk) {
       check(aclrtMallocHost(&host, bytes), "aclrtMallocHost");
     } else {
       // Explicit HugeTLB pages require reserved backing. Omitting
@@ -91,7 +115,11 @@ struct RegisteredMapping {
       device = nullptr;
     }
     if (host) {
-      if (allocation == HostAllocation::Sdk) {
+      if (shared) {
+        TORCH_CHECK(shmdt(host) == 0,
+                    "detach shared Fabric storage: ",
+                    std::strerror(errno));
+      } else if (allocation == HostAllocation::Sdk) {
         check(aclrtFreeHost(host), "aclrtFreeHost");
       } else {
         TORCH_CHECK(munmap(mapping, mapping_bytes) == 0,
@@ -111,7 +139,9 @@ struct RegisteredMapping {
       TORCH_WARN("Host automatic unregister failed");
       return;
     }
-    if (allocation == HostAllocation::Sdk) {
+    if (shared) {
+      if (shmdt(host) != 0) TORCH_WARN("shared Fabric storage detach failed");
+    } else if (allocation == HostAllocation::Sdk) {
       if (aclrtFreeHost(host) != ACL_SUCCESS)
         TORCH_WARN("Host automatic free failed");
     } else if (munmap(mapping, mapping_bytes) != 0) {
@@ -131,17 +161,13 @@ struct FabricMemory {
   FabricMemory(int32_t device_id,
                uint64_t requested,
                HostAllocation allocation,
-               uint64_t page_bytes)
+               uint64_t page_bytes,
+               int shared_handle = -1)
       : registered(device_id, allocation), page_bytes(page_bytes) {
     const c10::OptionalDeviceGuard guard(
         c10::Device(c10::DeviceType::PrivateUse1, device_id));
-    const uint64_t arena_granularity = page_bytes;
-    TORCH_CHECK(
-        requested <= std::numeric_limits<int64_t>::max() - arena_granularity,
-        "Host allocation size overflow");
-    physical_bytes = (requested + arena_granularity - 1) / arena_granularity *
-                     arena_granularity;
-    registered.allocate(physical_bytes, page_bytes);
+    physical_bytes = aligned_pool_bytes(requested, page_bytes);
+    registered.allocate(physical_bytes, page_bytes, shared_handle);
   }
 
   void close(int32_t device_id) {
@@ -245,12 +271,43 @@ c10::Dict<std::string, int64_t> DevicePool::memory_info() const {
   return info;
 }
 
+SharedHostStorage::SharedHostStorage(int64_t bytes) {
+  constexpr uint64_t page_bytes = 2 * 1024 * 1024;
+  const uint64_t physical = aligned_pool_bytes(bytes, page_bytes);
+  id_ = shmget(IPC_PRIVATE,
+               physical,
+               IPC_CREAT | 0600 | SHM_HUGETLB | HUGETLB_FLAG_ENCODE_2MB);
+  TORCH_CHECK(
+      id_ >= 0, "create shared Fabric HugeTLB storage: ", std::strerror(errno));
+  address_ = shmat(id_, nullptr, 0);
+  const int attach_error = errno;
+  // On Linux peers can attach an IPC_RMID segment while this mapping lives.
+  // The kernel releases it automatically after the final detach, even on exit.
+  if (shmctl(id_, IPC_RMID, nullptr) != 0) {
+    const int remove_error = errno;
+    if (address_ != reinterpret_cast<void*>(-1)) shmdt(address_);
+    TORCH_CHECK(false,
+                "mark shared Fabric storage for removal: ",
+                std::strerror(remove_error));
+  }
+  TORCH_CHECK(address_ != reinterpret_cast<void*>(-1),
+              "attach Fabric storage owner: ",
+              std::strerror(attach_error));
+  std::memset(address_, 0, physical);
+}
+
+SharedHostStorage::~SharedHostStorage() {
+  if (shmdt(address_) != 0)
+    TORCH_WARN("shared Fabric storage owner detach failed");
+}
+
 HostPool::HostPool(int64_t device,
                    int64_t block_bytes,
                    int64_t block_num,
                    int64_t numa_node,
                    int64_t page_bytes,
-                   const std::string& allocation)
+                   const std::string& allocation,
+                   int64_t shared_handle)
     : block_bytes_(block_bytes), block_num_(block_num) {
   check_block_bytes(block_bytes);
   TORCH_CHECK(
@@ -262,6 +319,12 @@ HostPool::HostPool(int64_t device,
       "invalid NPU device index");
   TORCH_CHECK(allocation == "sdk" || allocation == "hugetlb",
               "Host allocation must be sdk or hugetlb");
+  TORCH_CHECK(
+      shared_handle >= -1 && shared_handle <= std::numeric_limits<int>::max(),
+      "invalid shared Fabric storage handle");
+  TORCH_CHECK(
+      shared_handle < 0 || (allocation == "hugetlb" && page_bytes == 2097152),
+      "shared Fabric storage uses 2 MiB HugeTLB pages");
   allocation_ =
       allocation == "sdk" ? HostAllocation::Sdk : HostAllocation::HugeTlb;
   TORCH_CHECK(numa_node == -1,
@@ -285,8 +348,11 @@ HostPool::HostPool(int64_t device,
     TORCH_CHECK(cores > 0, "device has no vector cores");
     copy_lanes_ = static_cast<uint32_t>(cores);
   }
-  memory_ = std::make_shared<FabricMemory>(
-      device_, block_bytes * block_num, allocation_, page_bytes);
+  memory_ = std::make_shared<FabricMemory>(device_,
+                                           block_bytes * block_num,
+                                           allocation_,
+                                           page_bytes,
+                                           static_cast<int>(shared_handle));
 }
 
 HostPool::~HostPool() = default;

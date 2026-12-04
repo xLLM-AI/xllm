@@ -40,6 +40,7 @@ class CollectiveService final : public proto::Collective {
 
   // Wait for every worker to register and return a consistent address snapshot.
   std::unordered_map<int32_t, std::string> wait();
+  bool workers_share_ipc_namespace();
   // A timed-out rendezvous must not expose a partial worker set.
   std::optional<std::unordered_map<int32_t, std::string>> wait_until(
       std::chrono::steady_clock::time_point deadline);
@@ -51,6 +52,7 @@ class CollectiveService final : public proto::Collective {
   std::mutex mutex_;
   std::condition_variable registration_cv_;
   std::unordered_map<int32_t, std::string> addrs_map_;
+  std::unordered_map<int32_t, std::string> ipc_namespaces_;
 };
 
 }  // namespace xllm

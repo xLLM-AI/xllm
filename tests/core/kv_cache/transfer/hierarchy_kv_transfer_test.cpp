@@ -19,9 +19,13 @@ limitations under the License.
 
 #if defined(USE_NPU)
 #include <acl/acl.h>
+
+#include "core/framework/parallel_state/process_group.h"
 #endif
 
+#include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <fstream>
 #include <memory>
 #include <string_view>
@@ -344,6 +348,113 @@ TEST(HierarchyKVTransferTest, FabricRestoresValuesAfterSourceReuse) {
     GTEST_SKIP() << available.message();
   }
   check_host_restore_after_source_reuse(/*fabric=*/true);
+}
+
+// Launch with torchrun --standalone --nproc-per-node=4 --no-python and this
+// test's gtest filter. A second rendezvous port is supplied for the C++ group.
+TEST(HierarchyKVTransferTest, FabricRestoresSharedShardsAcrossTpLayouts) {
+  const char* port = std::getenv("XLLM_TEST_PROCESS_GROUP_PORT");
+  if (port == nullptr || std::getenv("LOCAL_WORLD_SIZE") == nullptr ||
+      std::string_view(std::getenv("LOCAL_WORLD_SIZE")) != "4") {
+    GTEST_SKIP() << "Requires four local ranks and a C++ rendezvous port.";
+  }
+  const auto available = fabric_available(16);
+  if (!available) GTEST_SKIP() << available.message();
+
+  const int rank = std::stoi(std::getenv("LOCAL_RANK"));
+  Device device(rank);
+  device.set_device();
+  device.init_device_context();
+  auto group = create_process_group(rank,
+                                    4,
+                                    4,
+                                    std::stoi(port),
+                                    false,
+                                    "127.0.0.1",
+                                    "fabric_host_test",
+                                    device.unwrap());
+  auto stream = device.current_stream();
+  struct Layout {
+    int tp_size;
+    int kv_heads;
+    std::array<int, 4> expected_writer_tp;
+  };
+  const Layout layouts[] = {{2, 1, {0, 0, 0, 0}},
+                            {2, 4, {0, 1, 0, 1}},
+                            {4, 2, {0, 0, 2, 2}},
+                            {4, 4, {0, 1, 2, 3}}};
+  for (const auto& [tp_size, kv_heads, expected_writer_tp] : layouts) {
+    SCOPED_TRACE(tp_size);
+    SCOPED_TRACE(kv_heads);
+    const int tp_rank = rank % tp_size;
+    const int source_dp_start = 4 - tp_size;
+    ModelArgs model;
+    model.model_type("test_model")
+        .n_layers(1)
+        .n_heads(24)
+        .n_kv_heads(kv_heads)
+        .head_dim(256);
+    KVCacheCapacity capacity;
+    capacity.n_blocks(2).block_size(128);
+    KVCacheShape shape(capacity, model, tp_size);
+    shape.set_shared_fabric_host_storage(true);
+    KVCacheCreateOptions create;
+    create.device(device.unwrap())
+        .dtype(torch::kBFloat16)
+        .num_layers(1)
+        .model_type("test_model");
+    std::vector<KVCache> caches;
+    allocate_kv_caches(caches, shape, create);
+
+    HierarchyKVTransfer::Options options;
+    options.world_group = group.get();
+    options.workers_per_dp(tp_size)
+        .layers(1)
+        .enable_fabric_host_kv(true)
+        .host_blocks_factor(2.0);
+    HierarchyKVTransfer transfer(options, device.unwrap());
+    HierarchyKVTransfer::CacheRegistration registration;
+    registration.tensor_layout.tp_size = tp_size;
+    registration.tensor_layout.tp_rank = tp_rank;
+    registration.tensor_layout.kv_head_count = kv_heads;
+    registration.kv_cache_shape = shape;
+    registration.device_kv_caches = &caches;
+    registration.create_options = create;
+    registration.producer_stream = stream.get();
+    transfer.register_cache(std::move(registration));
+    ASSERT_TRUE(transfer.finalize_registration());
+
+    auto key = caches.front().get_k_cache();
+    auto value = caches.front().get_v_cache();
+    key.zero_();
+    value.zero_();
+    if (rank >= source_dp_start) {
+      key[0].fill_(17 + tp_rank);
+      value[0].fill_(53 + tp_rank);
+    }
+    BlockTransferInfo save(/*src=*/0, /*dst=*/0);
+    save.transfer_type = TransferType::D2H2G;
+    // Later replicas carry distinct poison values. They must leave the owner's
+    // Host row intact, while genuine shards must each write their own bytes.
+    for (int writer = source_dp_start; writer < 4; ++writer) {
+      if (rank == writer) EXPECT_EQ(transfer.transfer_kv_blocks(0, {save}), 1u);
+      group->barrier();
+    }
+    key[0].zero_();
+    value[0].zero_();
+    if (rank < tp_size) {
+      BlockTransferInfo load(/*src=*/0, /*dst=*/1);
+      load.transfer_type = TransferType::H2D;
+      EXPECT_EQ(transfer.transfer_kv_blocks(1, {load}), 1u);
+      EXPECT_TRUE(transfer.wait_for_load(1));
+      const int shard = expected_writer_tp[rank];
+      EXPECT_TRUE(key[1].cpu().eq(17 + shard).all().item<bool>());
+      EXPECT_TRUE(value[1].cpu().eq(53 + shard).all().item<bool>());
+      EXPECT_TRUE(key[0].cpu().eq(0).all().item<bool>());
+    }
+    group->barrier();
+    transfer.shutdown();
+  }
 }
 
 TEST(HierarchyKVTransferTest, FabricRestoresHybridTargetAndDraftCheckpoints) {
