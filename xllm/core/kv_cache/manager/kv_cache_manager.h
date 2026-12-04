@@ -26,6 +26,7 @@ limitations under the License.
 #include "core/kv_cache/layout/cache_capacity_snapshot.h"
 #include "core/kv_cache/layout/cache_growth_requirements.h"
 #include "core/kv_cache/layout/cache_restore.h"
+#include "core/kv_cache/transfer/pd_cache_transfer.h"
 #include "framework/batch/batch_group.h"
 #include "framework/request/request.h"
 #include "framework/request/sequence.h"
@@ -71,6 +72,22 @@ class KVCacheManager {
     return CacheCapacityStatus::CAN_ATTEMPT;
   }
   virtual bool try_allocate(Sequence* sequence) = 0;
+
+  // PD admission reserves destinations without certifying their KV contents.
+  virtual bool reserve_pd_receive(Sequence* sequence) = 0;
+  bool complete_pd_receive(
+      Sequence* sequence,
+      const std::shared_ptr<PDCacheTransfer>& expected_operation) {
+    if (sequence->kv_state().pd_transfer() != expected_operation ||
+        !expected_operation || !expected_operation->receiving() ||
+        !expected_operation->complete()) {
+      return false;
+    }
+    sequence->kv_state().set_kv_cache_tokens_num(
+        expected_operation->target_tokens());
+    sequence->kv_state().clear_pd_transfer();
+    return true;
+  }
 
   // Profiling grows device resources without scheduling Host restoration.
   virtual bool allocate_for_profiling(Sequence* sequence, size_t num_tokens) {

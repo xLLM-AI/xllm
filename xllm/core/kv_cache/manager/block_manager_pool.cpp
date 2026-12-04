@@ -345,6 +345,11 @@ void BlockManagerPool::deallocate(std::vector<Sequence*>& sequences) {
 
 void BlockManagerPool::deallocate(Sequence* sequence) {
   DCHECK(sequence != nullptr);
+  const auto& operation = sequence->kv_state().pd_transfer();
+  if (operation && operation->receiving()) {
+    sequence->reset();
+    return;
+  }
   int32_t dp_rank = get_dp_rank(sequence);
   if (host_prefix_cache_) {
     const bool cancelled_restore = host_prefix_cache_->cancel_load(sequence);
@@ -700,6 +705,21 @@ CacheCapacityStatus BlockManagerPool::check_cache_capacity(
     }
   }
   return CacheCapacityStatus::CAN_ATTEMPT;
+}
+
+bool BlockManagerPool::reserve_pd_receive(Sequence* sequence) {
+  CHECK(sequence != nullptr);
+  const int32_t dp_rank = get_dp_rank(sequence);
+  auto* manager = block_managers_[dp_rank].get();
+  manager->allocate_shared_for_sequence(sequence);
+  const size_t readable_tokens = sequence->kv_state().kv_cache_tokens_num();
+  if (!manager->allocate_sequence(sequence, sequence->num_tokens())) {
+    manager->deallocate_for_sequence(sequence);
+    return false;
+  }
+  sequence->kv_state().start_pd_receive(sequence->num_tokens());
+  sequence->kv_state().set_kv_cache_tokens_num(readable_tokens);
+  return true;
 }
 
 bool BlockManagerPool::try_allocate(Sequence* sequence) {

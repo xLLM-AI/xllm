@@ -4483,19 +4483,16 @@ TEST(CompositeBlockManagerTest, LegacyBindingMovesHandlesAndForkKeepsIdentity) {
   seq.kv_state().add_blocks(BlockType::KV, initial);
   initial.clear();
   seq.kv_state().set_num_cached_blocks(BlockType::KV, 1);
-  seq.kv_state().advance_group_transfer_block_idx(BlockType::KV, 2);
   ASSERT_TRUE(manager.allocate_sequence(&seq, 8));
   const CachePartitionId& id = *options.partition_id();
   EXPECT_EQ(seq.kv_state().num_blocks(id), 2u);
   EXPECT_EQ(seq.kv_state().num_cached_blocks(id), 1u);
-  EXPECT_EQ(seq.kv_state().next_group_transfer_block_idx(id), 2u);
   EXPECT_EQ(seq.kv_state().cache_slots(id, 0, 8),
             seq.kv_state().cache_slots(BlockType::KV, 0, 8));
   KVCacheState fork = seq.kv_state();
   seq.reset();
   EXPECT_EQ(fork.num_blocks(id), 2u);
   EXPECT_EQ(fork.blocks(id)[0].id(), fork.blocks(BlockType::KV)[0].id());
-  EXPECT_EQ(fork.next_group_transfer_block_idx(id), 2u);
   fork.reset();
   EXPECT_EQ(manager.partition_entries().at(id).leaf->num_free_blocks(), 15u);
 }
