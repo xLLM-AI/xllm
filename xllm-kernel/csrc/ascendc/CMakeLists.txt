@@ -67,7 +67,9 @@ if("ascend910_93" IN_LIST ASCEND_COMPUTE_UNIT)
     )
     set_property(SOURCE "${qli_v2_metadata}/op_host/op_api/aclnn_quant_lightning_indexer_v2_metadata_va.cpp"
         "${qli_sparse_metadata}/op_host/op_api/aclnn_quant_sparse_lightning_indexer_metadata_va.cpp"
-        APPEND PROPERTY INCLUDE_DIRECTORIES "${ASCEND_CANN_PACKAGE_PATH}/pkg_inc/op_common")
+        APPEND PROPERTY INCLUDE_DIRECTORIES
+        "${ASCEND_CANN_PACKAGE_PATH}/include/op_common"
+        "${ASCEND_CANN_PACKAGE_PATH}/pkg_inc/op_common")
     set_property(SOURCE "${qli_v2_metadata}/op_host/op_api/aclnn_quant_lightning_indexer_v2_metadata_va.cpp"
         "${qli_sparse_metadata}/op_host/op_api/aclnn_quant_sparse_lightning_indexer_metadata_va.cpp"
         APPEND PROPERTY COMPILE_DEFINITIONS OP_LOG_LIBOPAPI_ONLY)
