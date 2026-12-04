@@ -101,6 +101,9 @@ void BatchState::submit_forward() {
 }
 
 void BatchState::complete_forward() {
+  if (auto complete = std::exchange(complete_writeback_, {})) {
+    complete();
+  }
   if (forward_cache_lease_) {
     forward_cache_lease_->complete_forward();
   }
@@ -182,6 +185,9 @@ Input BatchState::build_forward_input(const BatchInputData& data,
     forward_cache_lease_ = std::make_shared<KVCacheBlockLease>(
         std::vector<Block>{}, std::move(leases));
   }
+  input.input_params.meta.requires_host_restore =
+      std::exchange(requires_host_restore_, false);
+  input.input_params.meta.host_writeback = std::move(host_writeback_);
   input.runtime.cache_lease = forward_cache_lease_;
   return input;
 }

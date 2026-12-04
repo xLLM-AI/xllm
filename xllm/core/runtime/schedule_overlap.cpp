@@ -75,6 +75,17 @@ std::optional<ForwardOutput> ScheduleOverlap::execute_impl(WorkerImpl& worker,
     }
   }
   worker.observe_execution_memory(input.input_params.meta.is_graph_warmup);
+  if (!input.input_params.meta.host_writeback.empty()) {
+    // Only the DP driver returns a real overlap result. Before publishing
+    // that result, join the TP and CP writers of this DP's Host pages.
+    const auto [tp, cp] = worker.parallel_args_.kv_transfer_groups();
+    if (tp && tp->world_size() > 1) {
+      tp->barrier();
+    }
+    if (cp && cp != tp && cp->world_size() > 1) {
+      cp->barrier();
+    }
+  }
   complete_step_impl(input, *worker.compute_stream_, output);
   return output;
 }

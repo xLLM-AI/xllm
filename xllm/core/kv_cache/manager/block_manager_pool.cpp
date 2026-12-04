@@ -23,6 +23,7 @@ limitations under the License.
 
 #include "core/kv_cache/block/composite_block_manager.h"
 #include "core/kv_cache/connector/host_kv_connector.h"
+#include "core/kv_cache/connector/prefill_restore_batch.h"
 #include "core/kv_cache/events/kv_cache_event_publisher.h"
 #include "core/kv_cache/layout/static_kv_layout.h"
 #include "core/kv_cache/prefix/remote_prefix_loader.h"
@@ -240,13 +241,19 @@ bool BlockManagerPool::allocate(Sequence* sequence, size_t num_tokens) {
   const bool cache_prefix =
       !host_connector_->is_loading(sequence) &&
       restore_tokens == device_state.kv_cache_tokens_num();
-  if (!device_blocks_->at(dp_rank).allocate_sequence(
-          sequence, num_tokens, cache_prefix)) {
+  auto* batch = restore_tokens > device_state.kv_cache_tokens_num()
+                    ? restore_batch_for(*sequence)
+                    : nullptr;
+  auto& device = device_blocks_->at(dp_rank);
+  const bool allocated =
+      batch ? batch->allocate(*sequence, device, num_tokens)
+            : device.allocate_sequence(sequence, num_tokens, cache_prefix);
+  if (!allocated) {
     host_connector_->release_match(sequence);
     return false;
   }
   host_connector_->prepare_transfers(
-      sequence, num_tokens, restore_tokens, previous_cached_blocks);
+      sequence, num_tokens, restore_tokens, previous_cached_blocks, batch);
   return true;
 }
 
@@ -493,7 +500,17 @@ CacheCapacityStatus BlockManagerPool::check_cache_capacity(
       const size_t held_blocks = partition_growth.current.resident_blocks;
       // Only future mandatory growth is added to sampled usage. Held blocks
       // are already counted once by their pool, even when sequences share them.
-      const size_t required_blocks = partition_growth.growth.additional_blocks;
+      size_t required_blocks = partition_growth.growth.additional_blocks;
+      if (const auto* batch = restore_batch_for(*sequence);
+          batch && required_blocks) {
+        const auto& entry = device_blocks_->at(rank).partition_entries().at(
+            capacity->partition_id);
+        const size_t shared = batch->shared_pages(
+            *sequence,
+            *entry.leaf,
+            std::min(sequence->kv_cache_tokens_num(), num_tokens));
+        required_blocks -= std::min(required_blocks, shared);
+      }
       if (snapshots[rank]->shared_pool.has_value() &&
           capacity->shared_units_per_block.has_value()) {
         demand.required_shared_units = saturated_add(
@@ -591,11 +608,24 @@ void BlockManagerPool::begin_prefix_batch() {
     return;
   }
   CHECK(prefix_batch_leases_.empty());
+  if (host_connector_) {
+    prefill_restores_ = std::make_unique<PrefillRestoreBatch>();
+  }
   prefix_batch_leases_.reserve(device_blocks_->size());
   for (size_t rank = 0; rank < device_blocks_->size(); ++rank) {
     prefix_batch_leases_.emplace_back(
         device_blocks_->at(rank).begin_prefix_batch());
   }
+}
+
+PrefillRestoreBatch* BlockManagerPool::restore_batch_for(
+    const Sequence& sequence) const {
+  const auto& consumer = sequence.kv_state().prefix_consumer();
+  if (!consumer || !prefill_restores_ ||
+      consumer != prefix_batch_leases_[sequence.dp_rank()]->prefix_producer()) {
+    return nullptr;
+  }
+  return prefill_restores_.get();
 }
 
 void BlockManagerPool::prepare_prefix_consumer(Sequence* sequence) {
@@ -621,6 +651,7 @@ void BlockManagerPool::bind_prefix_batch(BatchGroup& batches) {
     batches[rank].retain_prefix_producer(std::move(prefix_batch_leases_[rank]));
   }
   prefix_batch_leases_.clear();
+  prefill_restores_.reset();
 }
 
 void BlockManagerPool::allocate_shared(Sequence* sequence) {
@@ -832,12 +863,30 @@ bool BlockManagerPool::supports_host_cache_restore() const {
 
 HostCacheRestorePoint BlockManagerPool::select_host_cache_restore(
     Sequence* sequence,
-    size_t max_copy_units) {
+    size_t max_copy_units,
+    const PrefillRestoreSources* sources) {
   if (!host_connector_) {
     return KVCacheManager::select_host_cache_restore(sequence, max_copy_units);
   }
   device_blocks_->assign_rank(sequence);
-  return host_connector_->select_load(sequence, max_copy_units);
+  return host_connector_->select_load(
+      sequence,
+      max_copy_units,
+      sources ? sources : restore_batch_for(*sequence));
+}
+
+HostCacheRestorePoint BlockManagerPool::estimate_host_cache_restore(
+    Sequence* sequence,
+    PrefillRestoreEstimate& estimate) {
+  const auto full = select_host_cache_restore(
+      sequence, std::numeric_limits<size_t>::max(), &estimate);
+  if (host_connector_ &&
+      full.restore_target_tokens > sequence->kv_state().kv_cache_tokens_num()) {
+    estimate.offer(*sequence,
+                   device_blocks_->at(sequence->dp_rank()),
+                   full.restore_target_tokens);
+  }
+  return full;
 }
 
 void BlockManagerPool::trim_host_cache(

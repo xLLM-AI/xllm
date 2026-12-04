@@ -33,7 +33,10 @@ limitations under the License.
 
 namespace xllm {
 
+class Batch;
 class KVCacheManagerOptions;
+class PrefillRestoreBatch;
+class PrefillRestoreSources;
 
 struct HostPrefixWrite {
   Block src;
@@ -54,8 +57,11 @@ class HostKVConnector final : public KVConnector {
 
   bool needs_match(Sequence* sequence) const;
   void match(Sequence* sequence);
-  HostCacheRestorePoint select_load(Sequence* sequence,
-                                    size_t max_copy_units) const;
+  HostCacheRestorePoint select_load(
+      Sequence* sequence,
+      size_t max_copy_units,
+      const PrefillRestoreSources* sources = nullptr) const;
+
   void trim(Sequence* sequence, const HostCacheRestorePoint& selected_restore);
   void release_match(Sequence* sequence);
 
@@ -65,8 +71,9 @@ class HostKVConnector final : public KVConnector {
       Sequence* sequence,
       size_t num_tokens,
       size_t restore_tokens,
-      const std::map<BlockType, size_t>& previous_device_cached_blocks);
-  void save(Sequence* sequence);
+      const std::map<BlockType, size_t>& previous_device_cached_blocks,
+      PrefillRestoreBatch* batch);
+  void save(Sequence* sequence, bool defer_checkpoint = false);
   bool is_loading(Sequence* sequence) const;
   bool cancel_load(Sequence* sequence);
   void submit_for_batch(BatchGroup& batches) override;
@@ -95,6 +102,8 @@ class HostKVConnector final : public KVConnector {
     bool success;
   };
 
+  void prepare_prefill_writeback(int32_t dp_rank, Batch& batch);
+
   using PendingWriteQueue =
       moodycamel::BlockingConcurrentQueue<std::shared_ptr<HostPrefixWrite>>;
 
@@ -120,7 +129,11 @@ class HostKVConnector final : public KVConnector {
   void prepare_load(
       Sequence* sequence,
       size_t restore_tokens,
-      const std::map<BlockType, size_t>& previous_device_cached_blocks);
+      const std::map<BlockType, size_t>& previous_device_cached_blocks,
+      PrefillRestoreBatch* batch);
+
+  HostCacheRestorePoint fit_load(Sequence* sequence,
+                                 size_t max_copy_units) const;
 
   // Device pools are borrowed. Host pools outlive every operation and lease
   // retained by this cache; the Remote loader also retires before this owner.
@@ -132,6 +145,7 @@ class HostKVConnector final : public KVConnector {
   std::vector<std::unordered_map<uint64_t, std::vector<LoadingSequence>>>
       inflight_loads_;
   std::vector<PendingWriteQueue> pending_writes_;
+  const bool layerwise_host_offload_;
 
   mutable std::mutex completion_mutex_;
   CompletionCallback completion_callback_;

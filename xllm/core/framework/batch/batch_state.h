@@ -17,6 +17,7 @@ limitations under the License.
 #pragma once
 
 #include <atomic>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <unordered_map>
@@ -48,6 +49,12 @@ class BatchState final {
   }
   uint64_t batch_id() const { return batch_id_; }
 
+  void set_host_writeback(std::vector<HostWritebackBlock> blocks,
+                          std::function<void()> complete) {
+    host_writeback_ = std::move(blocks);
+    complete_writeback_ = std::move(complete);
+  }
+  void require_host_restore() { requires_host_restore_ = true; }
   bool empty() const { return sequence_plan_.empty(); }
   const BatchSequencePlan& sequence_plan() const { return sequence_plan_; }
 
@@ -84,6 +91,9 @@ class BatchState final {
   std::shared_ptr<PrefixCacheProducer> prefix_producer_;
   BatchForwardType batch_forward_type_;
   uint64_t batch_id_ = UNINITIALIZED_BATCH_ID;
+  bool requires_host_restore_ = false;
+  std::vector<HostWritebackBlock> host_writeback_;
+  std::function<void()> complete_writeback_;
 };
 
 }  // namespace xllm

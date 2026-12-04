@@ -32,6 +32,7 @@ namespace xllm {
 class VmmKVPageAllocator;
 class KVTransferCoordinatorBase;
 class HostKVConnector;
+class PrefillRestoreBatch;
 class RemotePrefixLoader;
 
 class BlockManagerPool : public KVCacheManager {
@@ -79,7 +80,11 @@ class BlockManagerPool : public KVCacheManager {
   bool supports_host_cache_restore() const override;
   HostCacheRestorePoint select_host_cache_restore(
       Sequence* sequence,
-      size_t max_copy_units) override;
+      size_t max_copy_units,
+      const PrefillRestoreSources* sources = nullptr) override;
+  HostCacheRestorePoint estimate_host_cache_restore(
+      Sequence* sequence,
+      PrefillRestoreEstimate& estimate) override;
   void trim_host_cache(Sequence* sequence,
                        const HostCacheRestorePoint& selected_restore) override;
   bool has_storage_prefetch() const override;
@@ -120,6 +125,7 @@ class BlockManagerPool : public KVCacheManager {
   KVConnector* connector() const override;
 
   friend class CacheTierTestPeer;
+  PrefillRestoreBatch* restore_batch_for(const Sequence& sequence) const;
   bool allocate_device(Sequence* sequence, size_t num_tokens);
   bool exceeds_total_capacity(Sequence* sequence, size_t num_tokens) const;
   bool exceeds_total_capacity(
@@ -140,6 +146,7 @@ class BlockManagerPool : public KVCacheManager {
   // The Remote loader retires before its destination Host cache.
   std::unique_ptr<HostKVConnector> host_connector_;
   std::unique_ptr<RemotePrefixLoader> remote_prefix_loader_;
+  std::unique_ptr<PrefillRestoreBatch> prefill_restores_;
 };
 
 }  // namespace xllm

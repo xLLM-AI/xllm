@@ -161,14 +161,13 @@ void register_xllm_runtime_module(py::module_& m) {
               const py::object& /*unused*/,
               const py::object& /*unused*/) { self.release(); });
 
-  py::class_<NPULayerSynchronizerImpl,
-             std::shared_ptr<NPULayerSynchronizerImpl>>(m, "LayerSynchronizer")
-      .def("record_event",
-           [](NPULayerSynchronizerImpl& self, int64_t layer_id) {
-             int32_t device_id = static_cast<int32_t>(
-                 c10_npu::getCurrentNPUStream().device_index());
-             return self.record_event(layer_id, device_id);
-           });
+  py::class_<NPULayerEventRecorder, std::shared_ptr<NPULayerEventRecorder>>(
+      m, "LayerSynchronizer")
+      .def("record_event", [](NPULayerEventRecorder& self, int64_t layer_id) {
+        int32_t device_id =
+            static_cast<int32_t>(c10_npu::getCurrentNPUStream().device_index());
+        return self.record_event(layer_id, device_id);
+      });
 #endif
 }
 

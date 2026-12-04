@@ -747,6 +747,33 @@ torch::Tensor WorkerImpl::remap_logits_indices(
   return (remapped + dp_offset).to(remapped.scalar_type()).contiguous();
 }
 
+ModelOutput WorkerImpl::forward_model(const torch::Tensor& tokens,
+                                      const torch::Tensor& positions,
+                                      ModelParamsView& params) {
+#if defined(USE_NPU)
+  if (!params.meta.host_writeback.empty()) {
+    CHECK(hierarchy_kv_transfer_ != nullptr);
+    auto producer = device_.current_stream();
+    auto writeback = hierarchy_kv_transfer_->start_prefill_writeback(
+        hierarchy_kv_cache_role_.value_or(
+            HierarchyKVTransfer::CacheRole::TARGET),
+        params,
+        *producer);
+    if (writeback) {
+      auto prior = std::exchange(params.parallel.layer_synchronizer, writeback);
+      auto output =
+          model_executor_->forward(tokens, positions, kv_caches_, params);
+      CHECK(output.hidden_states.defined())
+          << "Prefill failed during Host writeback";
+      writeback->finish();
+      params.parallel.layer_synchronizer = std::move(prior);
+      return output;
+    }
+  }
+#endif
+  return model_executor_->forward(tokens, positions, kv_caches_, params);
+}
+
 void WorkerImpl::prepare_linear_state_cache(const ModelParamsView& params) {
 #if defined(USE_NPU) || defined(USE_MLU) || defined(USE_CUDA) || \
     defined(USE_MUSA)

@@ -648,6 +648,36 @@ uint32_t HierarchyKVTransfer::offload(
   return static_cast<uint32_t>(block_transfer_info.size());
 }
 
+#if defined(USE_NPU)
+std::shared_ptr<FabricPrefillWriteback>
+HierarchyKVTransfer::start_prefill_writeback(CacheRole role,
+                                             ModelParamsView& params,
+                                             const Stream& producer) {
+  const auto domain = std::find_if(
+      cache_domains_.begin(),
+      cache_domains_.end(),
+      [role](const CacheDomain& cached) { return cached.role == role; });
+  CHECK(domain != cache_domains_.end());
+  HostKVRequest request;
+  auto& mappings = request.target_mappings;
+  mappings.reserve(params.meta.host_writeback.size());
+  for (const auto& block : params.meta.host_writeback) {
+    if (domain->host_caches_by_type.contains(block.type)) {
+      mappings.emplace_back(
+          HostKVMapping{domain_group_id(domain->handle, block.type),
+                        block.host_block,
+                        block.device_block,
+                        block.type == BlockType::LINEAR});
+    }
+  }
+  if (mappings.empty()) {
+    return nullptr;
+  }
+  return host_kv_transfer_->start_prefill_writeback(
+      request, producer, params.parallel.layer_synchronizer);
+}
+#endif
+
 void HierarchyKVTransfer::bind_load_synchronizer(ModelParamsView& params,
                                                  CacheRole role) {
   CHECK(registration_finalized_)

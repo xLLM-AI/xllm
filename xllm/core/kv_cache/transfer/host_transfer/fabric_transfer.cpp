@@ -246,6 +246,83 @@ class FabricHostKVTransfer final : public HostKVTransfer {
     return true;
   }
 
+  // The model may expose each layer, a group of layers, or only the forward
+  // boundary. Copy each group on the first event which certifies its contents.
+  class PrefillWriteback final : public FabricPrefillWriteback {
+   public:
+    PrefillWriteback(FabricHostKVTransfer& owner,
+                     const HostKVRequest& request,
+                     const Stream& producer,
+                     std::shared_ptr<NPULayerEventRecorder> other)
+        : owner_(owner),
+          lock_(owner.offload_mutex_),
+          producer_(producer),
+          other_(std::move(other)) {
+      GroupedHostKVMappings checkpoints;
+      for (const auto& block : request.target_mappings) {
+        (block.before_forward ? checkpoints : output_)[block.group_id]
+            .emplace_back(block);
+      }
+      if (!checkpoints.empty()) {
+        // The old checkpoint may still be the live write slot of this chunk.
+        // Fence the copy in both directions before any model kernel overwrites
+        // it.
+        const auto guard = owner_.offload_stream_.set_stream_guard();
+        owner_.offload_stream_.wait_stream(producer_);
+        owner_.copy_range(
+            checkpoints, {0, owner_.layout().num_layers()}, false);
+        const auto copied = owner_.offload_stream_.record_event();
+        CHECK(copied && producer_.wait_event(copied))
+            << "Could not fence the old Host checkpoint before Prefill";
+      }
+    }
+
+    bool record_event(int64_t layer, int32_t device) override {
+      if (other_ && !other_->record_event(layer, device)) {
+        return false;
+      }
+      copy_through(layer + 1);
+      return true;
+    }
+
+    void finish() override {
+      // An executor that submits a fused group exposes that group's output
+      // when it returns. Only the suffix without layer events remains here.
+      copy_through(owner_.layout().num_layers());
+      CHECK_EQ(owner_.offload_stream_.synchronize(), 0)
+          << "Prefill Fabric writeback failed";
+      lock_.unlock();
+    }
+
+   private:
+    void copy_through(int64_t end) {
+      if (output_.empty() || end <= next_layer_) {
+        return;
+      }
+      CHECK_LE(end, owner_.layout().num_layers());
+      const auto guard = owner_.offload_stream_.set_stream_guard();
+      owner_.offload_stream_.wait_stream(producer_);
+      owner_.copy_range(output_, {next_layer_, end}, false);
+      next_layer_ = end;
+    }
+
+    FabricHostKVTransfer& owner_;
+    std::unique_lock<std::mutex> lock_;
+    const Stream& producer_;
+    std::shared_ptr<NPULayerEventRecorder> other_;
+    GroupedHostKVMappings output_;
+    int64_t next_layer_ = 0;
+  };
+
+  std::shared_ptr<FabricPrefillWriteback> start_prefill_writeback(
+      const HostKVRequest& request,
+      const Stream& producer,
+      std::shared_ptr<NPULayerEventRecorder> other) override {
+    CHECK(valid_request(request, /*is_load=*/false));
+    return std::make_shared<PrefillWriteback>(
+        *this, request, producer, std::move(other));
+  }
+
   bool offload_impl(const HostKVRequest& request) override {
     std::lock_guard lock(offload_mutex_);
     const auto guard = offload_stream_.set_stream_guard();
