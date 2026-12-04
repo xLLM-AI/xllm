@@ -1,5 +1,7 @@
 include(cc_test)
 
+add_subdirectory(triton)
+
 cc_test(
   NAME
     glm5_next_moe_test

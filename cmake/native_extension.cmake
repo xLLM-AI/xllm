@@ -68,8 +68,8 @@ if(USE_NPU)
   )
   target_include_directories(native_extension INTERFACE
     $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/third_party/spdlog/include>
-    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/third_party/torch_npu_ops>
-    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/xllm/torch_npu_ops>
+    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/xllm-kernel>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/xllm/xllm-kernel>
   )
 endif()
 if(USE_MLU)
@@ -113,8 +113,10 @@ install(DIRECTORY ${PROJECT_SOURCE_DIR}/third_party/xxHash/
   DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/xllm/xxHash COMPONENT native_sdk
   FILES_MATCHING PATTERN "*.h")
 if(USE_NPU)
-  install(DIRECTORY ${PROJECT_SOURCE_DIR}/third_party/torch_npu_ops/
-    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/xllm/torch_npu_ops COMPONENT native_sdk
+  install(DIRECTORY
+    ${PROJECT_SOURCE_DIR}/xllm-kernel/csrc/npu/atb_adapter
+    ${PROJECT_SOURCE_DIR}/xllm-kernel/csrc/npu/triton_adapter
+    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/xllm/xllm-kernel/csrc/npu COMPONENT native_sdk
     FILES_MATCHING PATTERN "*.h" PATTERN "*.inc")
 endif()
 configure_package_config_file(

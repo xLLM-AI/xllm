@@ -15,8 +15,8 @@ limitations under the License.
 
 #include <torch/nn/functional/linear.h>
 
+#include "csrc/npu/atb_adapter/ops_api.h"
 #include "npu_ops_api.h"
-#include "ops_npu/npu_ops.h"
 
 namespace xllm::kernel::npu {
 

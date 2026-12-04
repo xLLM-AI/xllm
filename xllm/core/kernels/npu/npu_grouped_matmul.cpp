@@ -17,8 +17,8 @@ limitations under the License.
 
 #include <vector>
 
+#include "csrc/npu/atb_adapter/ops_api.h"
 #include "npu_ops_api.h"
-#include "ops_npu/npu_ops.h"
 
 namespace xllm::kernel::npu {
 namespace {
