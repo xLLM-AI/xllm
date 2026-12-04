@@ -3,15 +3,135 @@
 #include <gtest/gtest.h>
 
 #include <cstring>
+#include <memory>
 #include <utility>
 #include <vector>
 
 #include "core/framework/config/kv_cache_config.h"
 #include "core/kv_cache/block/block_manager_impl.h"
+#include "core/kv_cache/events/kv_cache_event_journal.h"
 #include "core/kv_cache/prefix/block_hasher.h"
+#include "core/kv_cache/prefix/linear_state_prefix_cache.h"
 #include "util/hash_util.h"
 
 namespace xllm {
+
+TEST(PrefixCacheTest, EventsRetainMultimodalHashesAndImageIsolation) {
+  BlockManager::Options options;
+  options.num_blocks(8).block_size(4);
+  BlockManagerImpl allocator(options);
+  auto journal = std::make_shared<KVCacheEventJournal>();
+  PrefixCache cache(/*block_size=*/4);
+  cache.set_event_sink(journal, {"vlm", 0, "gpu"});
+  const std::vector<int32_t> tokens(8, 7);
+  MMData image;
+  auto& item = image.add(MMType::IMAGE);
+  item.mutable_state().mutable_token_pos() = {0, 1};
+  item.mutable_state().mutable_schedule_data().key.data[0] = 1;
+  auto blocks = allocator.allocate(/*num_blocks=*/2);
+  ASSERT_EQ(cache.insert(tokens, blocks, /*existed=*/0, image), 8u);
+  const auto events = journal->read("", 0)["events"];
+  ASSERT_EQ(events.size(), 2u);
+  EXPECT_EQ(
+      events[0]["block_hash"],
+      KVCacheEventJournal::encode_hash(blocks[0].get_immutable_hash_value()));
+  EXPECT_EQ(events[1]["parent_hash"], events[0]["block_hash"]);
+  EXPECT_EQ(cache.match(tokens, {}, image).size(), 2u);
+  EXPECT_TRUE(cache.match(tokens).empty());
+  item.mutable_state().mutable_schedule_data().key.data[0] = 2;
+  EXPECT_TRUE(cache.match(tokens, {}, image).empty());
+}
+
+TEST(PrefixCacheProducerTest, ReuseRequiresTheProducerExecutionOrder) {
+  for (const bool sparse : {false, true}) {
+    SCOPED_TRACE(sparse);
+    BlockManager::Options options;
+    options.num_blocks(8).block_size(4);
+    BlockManagerImpl allocator(options);
+    std::unique_ptr<PrefixCache> cache =
+        sparse ? std::make_unique<LinearStatePrefixCache>(4)
+               : std::make_unique<PrefixCache>(4);
+    const uint64_t domain = PrefixCacheProducer::new_domain();
+    auto producer = std::make_shared<PrefixCacheProducer>(domain, 1);
+    auto later = std::make_shared<PrefixCacheProducer>(domain, 2);
+    auto earlier = std::make_shared<PrefixCacheProducer>(domain, 0);
+    auto draft = std::make_shared<PrefixCacheProducer>(
+        PrefixCacheProducer::new_domain(), 2);
+    const std::vector<int32_t> tokens(8, 7);
+    auto blocks = allocator.allocate(2);
+    cache->insert(tokens, blocks, 0, MMData(), {}, producer);
+    EXPECT_TRUE(cache->match(tokens).empty());
+    EXPECT_TRUE(cache->match(tokens, {}, MMData(), {}, later).empty());
+    EXPECT_EQ(cache->match(tokens, {}, MMData(), {}, producer).size(), 2u);
+    producer->submit();
+    EXPECT_EQ(cache->match(tokens, {}, MMData(), {}, later).size(), 2u);
+    EXPECT_TRUE(cache->match(tokens, {}, MMData(), {}, earlier).empty());
+    EXPECT_TRUE(cache->match(tokens, {}, MMData(), {}, draft).empty());
+    EXPECT_TRUE(cache->match(tokens).empty());
+    producer->complete();
+    EXPECT_EQ(cache->match(tokens).size(), 2u);
+    EXPECT_EQ(cache->match(tokens, {}, MMData(), {}, draft).size(), 2u);
+  }
+}
+
+TEST(PrefixCacheProducerTest, AbandonedProducerCannotPoisonRecomputedPrefix) {
+  BlockManager::Options options;
+  options.num_blocks(8).block_size(4);
+  BlockManagerImpl allocator(options);
+  PrefixCache cache(/*block_size=*/4);
+  const std::vector<int32_t> tokens(8, 7);
+  auto blocks = allocator.allocate(2);
+  auto producer = std::make_shared<PrefixCacheProducer>(
+      PrefixCacheProducer::new_domain(), 1);
+  auto lease = std::make_shared<KVCacheBlockLease>(
+      std::vector<Block>{},
+      std::vector<std::shared_ptr<KVCacheBlockLease>>{},
+      producer);
+  cache.insert(tokens, blocks, 0, MMData(), {}, producer);
+  const XXH3Key hash(blocks.back().get_immutable_hash_value());
+  EXPECT_FALSE(cache.contains(hash));
+  EXPECT_TRUE(cache.contains(hash, producer));
+  lease.reset();
+  producer->complete();
+  EXPECT_TRUE(cache.match(tokens, {}, MMData(), {}, producer).empty());
+  auto recomputed = allocator.allocate(2);
+  cache.insert(tokens, recomputed);
+  const auto matched = cache.match(tokens);
+  ASSERT_EQ(matched.size(), 2u);
+  EXPECT_EQ(matched.front().id(), recomputed.front().id());
+  EXPECT_NE(matched.front().id(), blocks.front().id());
+}
+
+TEST(PrefixCacheProducerTest,
+     PendingProducerPreventsCacheOnlyBlockReclamation) {
+  for (const bool finish : {false, true}) {
+    SCOPED_TRACE(finish);
+    BlockManager::Options options;
+    options.num_blocks(4).block_size(4);
+    BlockManagerImpl allocator(options);
+    PrefixCache cache(/*block_size=*/4);
+    const std::vector<int32_t> tokens(4, 7);
+    auto producer = std::make_shared<PrefixCacheProducer>(
+        PrefixCacheProducer::new_domain(), 1);
+    auto blocks = allocator.allocate(1);
+    cache.insert(tokens, blocks, 0, MMData(), {}, producer);
+    const XXH3Key hash(blocks.front().get_immutable_hash_value());
+    allocator.deallocate(blocks);
+    blocks.clear();
+    ASSERT_EQ(cache.entries().size(), 1u);
+    EXPECT_FALSE(cache.entries().front().evictable);
+    EXPECT_FALSE(cache.evict_block(hash));
+    EXPECT_EQ(cache.evict(1), 0u);
+    if (finish) {
+      producer->complete();
+    } else {
+      producer->abort();
+    }
+    EXPECT_TRUE(cache.entries().front().evictable);
+    EXPECT_EQ(cache.evict(1), 1u);
+    EXPECT_TRUE(cache.entries().empty());
+  }
+}
 
 TEST(PrefixCacheMtpTest, DependencySnapshotsDoNotPinTargetedEviction) {
   BlockManager::Options options;

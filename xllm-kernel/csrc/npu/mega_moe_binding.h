@@ -52,7 +52,7 @@ inline std::tuple<torch::Tensor, torch::Tensor> mega_moe(
       /*activation=*/"swiglu",
       /*activation_clamp=*/std::numeric_limits<float>::max(),
       use_w8a8 ? xllm::kernel::npu::kMegaMoeDtypeInt8
-               : xllm::kernel::npu::kMegaMoeDtypeBFloat16);
+               : xllm::kernel::npu::kMegaMoeDtypeUndefined);
 }
 
 }  // namespace xllm_kernel

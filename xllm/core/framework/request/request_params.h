@@ -85,6 +85,9 @@ class RequestParams final {
 
   bool verify_params(OutputCallback callback) const;
 
+  bool thinking_enabled(
+      const std::optional<std::string>& reasoning_parser) const;
+
   // Projects the shared sampling-related fields into a RequestSamplingParam.
   // `best_of` is the effective best_of (== best_of.value_or(n)); when it
   // exceeds `n`, logprobs are forced on so a per-sequence logprob can be

@@ -589,13 +589,6 @@ bool AclGraph::update_graph_tasks(const ModelParamsView& params,
     const auto& first_task = fused_infer_attention_tasks.front();
     graph_batch_size = static_cast<size_t>(first_task.query.size(0));
     const FusedInferAttentionGraphBranch graph_branch = first_task.branch;
-    for (const FusedInferAttentionGraphTask& task :
-         fused_infer_attention_tasks) {
-      CHECK(task.branch == graph_branch)
-          << "FIA graph tasks must share one decode branch";
-      CHECK_EQ(static_cast<size_t>(task.query.size(0)), graph_batch_size)
-          << "FIA graph tasks must share the captured batch size";
-    }
     const std::vector<int32_t>& source_kv_seq_lens =
         graph_branch == FusedInferAttentionGraphBranch::kSpecVerify
             ? params.graph.expanded_kv_seq_lens_vec
@@ -612,9 +605,10 @@ bool AclGraph::update_graph_tasks(const ModelParamsView& params,
       actual_seq_lengths_kv[index] = source_kv_seq_lens[index];
     }
     if (first_task.dcp_size > 1) {
-      const KVShardLayout layout(static_cast<int32_t>(first_task.block_size),
-                                 first_task.dcp_size,
-                                 first_task.dcp_rank);
+      const KVShardLayout layout(
+          static_cast<int32_t>(first_task.key.size(/*dim=*/1)),
+          first_task.dcp_size,
+          first_task.dcp_rank);
       for (int64_t& length : actual_seq_lengths_kv) {
         length = layout.local_token_count(length);
       }
@@ -660,22 +654,20 @@ bool AclGraph::update_graph_tasks(const ModelParamsView& params,
 
   auto update_fused_infer_attention_task =
       [&](FusedInferAttentionGraphTask& task) {
+        const auto& signature =
+            *graph_task_context_->fused_infer_attention_workspace_signature;
         c10_npu::graph_task_update_begin(update_stream, task.handle);
         kernel::npu::npu_fused_infer_attention_decode_out(
             task.query,
             task.key,
             task.value,
             task.block_table,
-            task.actual_seq_lengths,
+            signature.actual_seq_lengths,
             actual_seq_lengths_kv,
-            task.num_heads,
-            task.num_key_value_heads,
-            task.scale,
-            task.block_size,
-            task.workspace,
+            signature.scale,
+            graph_task_context_->fused_infer_attention_workspace,
             task.output,
-            task.softmax_lse,
-            task.dcp_size > 1);
+            task.softmax_lse);
         c10_npu::graph_task_update_end(update_stream);
         if (task.event != nullptr) {
           task.event->record(update_stream);
@@ -1001,13 +993,9 @@ bool AclGraph::prepare_static_mtp_graph_tasks(
             signal.base_kv_seq_len + signal.spec_width - 1) {
       return false;
     }
-    for (const FusedInferAttentionGraphTask& task :
-         fused_infer_attention_tasks) {
-      CHECK(task.branch == FusedInferAttentionGraphBranch::kSpecVerify)
-          << "static MTP graph cannot contain regular FIA decode tasks";
-      CHECK_EQ(static_cast<size_t>(task.query.size(0)), graph_batch_size)
-          << "static MTP FIA tasks must share captured query rows";
-    }
+    CHECK(fused_infer_attention_tasks.front().branch ==
+          FusedInferAttentionGraphBranch::kSpecVerify)
+        << "static MTP graph cannot contain regular FIA decode tasks";
   }
   signal_static_causal_conv1d_tasks(signal_stream);
   return true;

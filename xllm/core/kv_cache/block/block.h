@@ -32,6 +32,7 @@ limitations under the License.
 namespace xllm {
 
 class BlockManager;
+class PrefixCacheProducer;
 
 // Identity of a KV block's cache role inside a sequence's KVCacheState. Used as
 // the key of the per-sequence block map: the legacy flat attention KV lives
@@ -209,15 +210,23 @@ class KVCacheBlockLease final {
  public:
   explicit KVCacheBlockLease(
       std::vector<Block> blocks,
-      std::vector<std::shared_ptr<KVCacheBlockLease>> transfer_leases = {});
+      std::vector<std::shared_ptr<KVCacheBlockLease>> retained_leases = {},
+      std::shared_ptr<PrefixCacheProducer> producer = {});
   ~KVCacheBlockLease();
+
+  const std::shared_ptr<PrefixCacheProducer>& prefix_producer() const {
+    return producer_;
+  }
+  void submit_forward();
+  void complete_forward();
 
   KVCacheBlockLease(const KVCacheBlockLease&) = delete;
   KVCacheBlockLease& operator=(const KVCacheBlockLease&) = delete;
 
  private:
+  std::shared_ptr<PrefixCacheProducer> producer_;
   std::vector<Block> blocks_;
-  std::vector<std::shared_ptr<KVCacheBlockLease>> transfer_leases_;
+  std::vector<std::shared_ptr<KVCacheBlockLease>> retained_leases_;
 };
 
 // equal operator, mainly used for testing

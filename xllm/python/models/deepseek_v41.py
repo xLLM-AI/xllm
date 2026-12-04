@@ -399,7 +399,7 @@ class DeepseekV41Attention(Attention):
             num_kv_heads=1,
             head_dim=head_dim,
             scale=head_dim**-0.5,
-            sliding_window=cfg.window_size,
+            sliding_window=cfg.sliding_window,
             layer_id=layer_id,
         )
         self.cfg = cfg

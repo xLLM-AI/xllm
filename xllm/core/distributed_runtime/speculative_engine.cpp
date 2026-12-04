@@ -27,7 +27,6 @@ limitations under the License.
 #include "core/common/types.h"
 #include "core/distributed_runtime/distributed_vmm_coordinator.h"
 #include "core/framework/config/kv_cache_config.h"
-#include "core/framework/config/load_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/eplb/eplb_controller.h"
 #include "core/kv_cache/layout/kv_cache_estimation.h"
@@ -46,9 +45,6 @@ template <typename TargetEngine>
 SpeculativeEngineBase<TargetEngine>::SpeculativeEngineBase(
     const runtime::Options& options)
     : options_(options) {
-  CHECK_GT(options.num_speculative_tokens(), 0)
-      << "speculative tokens should not be zero";
-
   runtime::Options dist_options = options;
   dist_options.enable_speculative_decode(true);
   distributed_worker_manager_ =
@@ -115,22 +111,6 @@ bool SpeculativeEngineBase<TargetEngine>::init_model(
 
   model_args_ = engine_->model_args();
 
-  if (LoadConfig::get_instance().enable_vmm_weights() &&
-      draft_engine_ != nullptr) {
-    LOG(ERROR) << "Virtual weight memory does not support an external "
-                  "speculative draft engine.";
-    return false;
-  }
-  if (KVCacheConfig::get_instance().enable_vmm_kvcache() &&
-      draft_engine_ != nullptr &&
-      (!SpeculativeConfig::is_mtp_algorithm(options_.speculative_algorithm()) ||
-       options_.enable_disagg_pd() ||
-       options_.instance_role() != InstanceRole::DEFAULT)) {
-    LOG(ERROR) << "Virtual KV cache supports co-located MTP target and draft "
-                  "engines only; PD is unsupported.";
-    return false;
-  }
-
   if (draft_engine_ != nullptr) {
     if (!draft_engine_->init_model(/*master_status=*/MasterStatus::WAKEUP,
                                    prepare_model)) {
@@ -157,15 +137,13 @@ bool SpeculativeEngineBase<TargetEngine>::init_model(
     }
   }
 
-  if constexpr (std::is_same_v<TargetEngine, LLMEngine>) {
-    engine_->eplb_controller_ = EplbController::create(
-        engine_->model_args(),
-        static_cast<int32_t>(engine_->worker_clients_num_),
-        engine_->options_.ep_size(),
-        engine_->options_.eplb_controller_config());
-    engine_->forward_input_factory_->set_eplb_controller(
-        engine_->eplb_controller_.get());
-  }
+  engine_->eplb_controller_ =
+      EplbController::create(engine_->model_args(),
+                             static_cast<int32_t>(engine_->worker_clients_num_),
+                             engine_->options_.ep_size(),
+                             engine_->options_.eplb_controller_config());
+  engine_->forward_input_factory_->set_eplb_controller(
+      engine_->eplb_controller_.get());
   dtype_ = util::parse_dtype(model_args_.dtype(), options_.devices()[0]);
   return true;
 }

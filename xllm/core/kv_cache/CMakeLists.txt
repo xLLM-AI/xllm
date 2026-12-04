@@ -204,7 +204,6 @@ cc_library(
     :common
     :config
     :deepseek_v4_cache_policy
-    :block_utils
     :platform
     :static_kv_layout
     glog::glog
@@ -236,7 +235,6 @@ cc_library(
     storage/host_cache_layout.h
     storage/host_page_aligned_region.h
     storage/tensor_byte_size.h
-    layout/layerwise_split_layout.h
     layout/vmm_kv_layout.h
     storage/linear_attention_kv_cache_impl.h
     storage/linear_state_slot_table.h
@@ -263,7 +261,6 @@ cc_library(
     storage/quantized_kv_cache_impl.cpp
   DEPS
     :util
-    :block_utils
     :common
     :deepseek_v4_cache_policy
     :kv_cache_estimation

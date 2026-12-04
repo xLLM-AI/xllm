@@ -35,7 +35,6 @@ cc_library(
     :parallel_state
     :platform
     :model_context
-    :dit_cache
     :model_loader
     :layers
     :sampler

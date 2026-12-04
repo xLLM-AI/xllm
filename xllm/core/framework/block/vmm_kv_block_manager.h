@@ -72,14 +72,17 @@ class VmmKVBlockManager final : public BlockManager {
       const Slice<int32_t>& token_ids,
       const Slice<Block>& existed_shared_blocks = {},
       const MMData& mm_data = MMData(),
-      const Slice<XXH3Key>& block_hashes = {}) override;
+      const Slice<XXH3Key>& block_hashes = {},
+      const std::shared_ptr<PrefixCacheProducer>& consumer = {}) override;
 
   // Retain completed prefix blocks.
-  void cache(const Slice<int32_t>& token_ids,
-             std::vector<Block>& blocks,
-             size_t existed_shared_blocks_num = 0,
-             const MMData& mm_data = MMData(),
-             const Slice<XXH3Key>& block_hashes = {}) override;
+  void cache(
+      const Slice<int32_t>& token_ids,
+      std::vector<Block>& blocks,
+      size_t existed_shared_blocks_num = 0,
+      const MMData& mm_data = MMData(),
+      const Slice<XXH3Key>& block_hashes = {},
+      const std::shared_ptr<PrefixCacheProducer>& producer = {}) override;
   void cache(const std::vector<Block>& blocks) override;
 
   size_t num_blocks_in_prefix_cache() const override;

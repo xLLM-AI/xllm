@@ -26,7 +26,6 @@ limitations under the License.
 #include "core/common/global_flags.h"
 #include "core/framework/config/dit_config.h"
 #include "core/framework/config/parallel_config.h"
-#include "core/framework/dit_cache/dit_cache.h"
 #include "core/framework/model/dit_model_output.h"
 #include "core/framework/model/dit_model_params.h"
 #include "core/framework/model/model_params_view.h"
@@ -97,7 +96,6 @@ class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
     LOG(INFO) << "model info " << dtype_ << " ; " << options_.device();
 
     in_channels_ = context.get_model_args("transformer").in_channels();
-    num_layers_ = context.get_model_args("transformer").num_layers();
 
     vae_scale_factor_ = static_cast<int64_t>(
         std::pow(2, vae_model_args_.temperal_downsample().size()));
@@ -842,8 +840,6 @@ class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
     auto width = generation_params.width;
     auto true_cfg_scale = generation_params.true_cfg_scale;
     auto num_inference_steps = generation_params.num_inference_steps;
-    DiTCache::get_instance().set_context(
-        {/*infer_steps=*/num_inference_steps, /*num_blocks=*/num_layers_});
     auto max_sequence_length = generation_params.max_sequence_length;
     auto seed = generation_params.seed >= 0 ? generation_params.seed : 42;
 
@@ -1078,9 +1074,7 @@ class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
                                              timestep_expanded / 1000.0,
                                              main_shape,
                                              txt_seq_lens,
-                                             image_rotary_emb_pos,
-                                             /*use_cfg=*/false,
-                                             /*step_index=*/i + 1);
+                                             image_rotary_emb_pos);
           noise_pred = noise_pred.slice(1, 0, final_latents.size(1));
           pos_neg_noise_preds =
               xllm::parallel_state::gather(noise_pred,
@@ -1093,9 +1087,7 @@ class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
                                                  timestep_expanded / 1000.0,
                                                  main_shape,
                                                  negative_txt_seq_lens,
-                                                 image_rotary_emb_neg,
-                                                 /*use_cfg=*/true,
-                                                 /*step_index=*/i + 1);
+                                                 image_rotary_emb_neg);
 
           neg_noise_pred = neg_noise_pred.slice(1, 0, final_latents.size(1));
           pos_neg_noise_preds =
@@ -1117,9 +1109,7 @@ class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
                                            timestep_expanded / 1000.0,
                                            main_shape,
                                            txt_seq_lens,
-                                           image_rotary_emb_pos,
-                                           /*use_cfg=*/false,
-                                           /*step_index=*/i + 1);
+                                           image_rotary_emb_pos);
         noise_pred = noise_pred.slice(1, 0, final_latents.size(1));
         if (do_true_cfg) {
           neg_noise_pred = transformer_->forward(latent_model_input,
@@ -1128,9 +1118,7 @@ class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
                                                  timestep_expanded / 1000.0,
                                                  main_shape,
                                                  negative_txt_seq_lens,
-                                                 image_rotary_emb_neg,
-                                                 /*use_cfg=*/true,
-                                                 /*step_index=*/i + 1);
+                                                 image_rotary_emb_neg);
 
           neg_noise_pred = neg_noise_pred.slice(1, 0, final_latents.size(1));
 
@@ -1237,7 +1225,6 @@ class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
   int64_t default_sample_size_;
   int64_t in_channels_;
   int64_t num_timesteps_;
-  int64_t num_layers_;
   const ParallelArgs parallel_args_;
   torch::Tensor current_timestep_;
   std::string prompt_template_encode_;

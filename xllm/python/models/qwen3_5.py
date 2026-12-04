@@ -259,6 +259,8 @@ class Qwen3_5Config:
 
 
 class Qwen3_5Model(nn.Module):
+    supports_layerwise_kv_load = True
+
     def __init__(self, cfg: Qwen3_5Config, dtype: torch.dtype, device: torch.device) -> None:
         super().__init__()
         if device.type in ("npu", "privateuseone"):

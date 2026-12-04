@@ -916,12 +916,8 @@ TEST_F(NpuXllmOpsTest,
       std::make_optional(block_table),
       actual_seq_lengths,
       actual_seq_lengths_kv,
-      kQueryHeads,
-      kKvHeads,
       kScale,
-      kBlockSize,
-      /*sparse_mode=*/0,
-      /*input_layout=*/"TND");
+      /*is_decode=*/true);
   torch::Tensor eager_output = std::get<0>(eager_result);
 
   torch::Tensor workspace =
@@ -932,10 +928,7 @@ TEST_F(NpuXllmOpsTest,
           block_table,
           actual_seq_lengths,
           actual_seq_lengths_kv,
-          kQueryHeads,
-          kKvHeads,
-          kScale,
-          kBlockSize);
+          kScale);
   ASSERT_TRUE(workspace.defined());
   EXPECT_EQ(workspace.device(), query.device());
 
@@ -948,10 +941,7 @@ TEST_F(NpuXllmOpsTest,
                                                           block_table,
                                                           actual_seq_lengths,
                                                           actual_seq_lengths_kv,
-                                                          kQueryHeads,
-                                                          kKvHeads,
                                                           kScale,
-                                                          kBlockSize,
                                                           workspace,
                                                           out,
                                                           softmax_lse);
@@ -1023,12 +1013,8 @@ TEST_F(NpuXllmOpsTest,
         std::make_optional(block_table),
         actual_seq_lengths,
         actual_seq_lengths_kv,
-        kQueryHeads,
-        kKvHeads,
         kScale,
-        kBlockSize,
-        /*sparse_mode=*/0,
-        /*input_layout=*/"TND");
+        /*is_decode=*/true);
     torch::Tensor expected = std::get<0>(eager_result);
     torch::Tensor output = torch::zeros_like(expected);
     const void* output_data = output.const_data_ptr();
@@ -1040,10 +1026,7 @@ TEST_F(NpuXllmOpsTest,
         block_table,
         actual_seq_lengths,
         actual_seq_lengths_kv,
-        kQueryHeads,
-        kKvHeads,
         kScale,
-        kBlockSize,
         output);
 
     EXPECT_EQ(output.const_data_ptr(), output_data);
@@ -1110,12 +1093,8 @@ TEST_F(NpuXllmOpsTest, Qwen35_27B_TP4_FullAttentionMatchesReference) {
                                                    std::nullopt,
                                                    {kSequenceLength},
                                                    {kSequenceLength},
-                                                   kQueryHeads,
-                                                   kKvHeads,
                                                    kScale,
-                                                   /*block_size=*/128,
-                                                   /*sparse_mode=*/0,
-                                                   /*input_layout=*/"TND",
+                                                   /*is_decode=*/false,
                                                    /*softmax_lse_flag=*/false);
   const auto expected =
       packed_causal_attention_reference(query_cpu, key_cpu, value_cpu, kScale);

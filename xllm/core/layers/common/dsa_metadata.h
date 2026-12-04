@@ -17,8 +17,6 @@ limitations under the License.
 
 #include <torch/types.h>
 
-#include <string>
-#include <unordered_map>
 #include <vector>
 
 namespace xllm {
@@ -26,7 +24,6 @@ namespace xllm {
 // DSA cache type enum for DeepSeek V4 multi-cache management
 enum class DSACacheType : int32_t {
   TOKEN = 0,           // block allocated by token count / ratio
-  SEQUENCE = 1,        // one block per sequence
   SLIDING_WINDOW = 2,  // sliding window, fixed number of blocks per seq
 };
 
@@ -69,7 +66,6 @@ struct DSAMetadata {
   // seq_lens_q: query sequence lengths
   torch::Tensor seq_lens_q;
   // attn_mask: attention mask
-  torch::Tensor attn_mask;
   // cos_table / sin_table: base RoPE cos/sin tables
   torch::Tensor cos_table;
   torch::Tensor sin_table;
@@ -79,14 +75,9 @@ struct DSAMetadata {
   // ===== DSA-specific fields =====
   // layer_id: current layer (Python per-layer, C++ shared across layers)
   int32_t layer_id = 0;
-  // num_speculative_tokens: number of speculative decoding tokens
-  int32_t num_speculative_tokens = 0;
   // True when the metadata is consumed by ACL graph forward. Debug paths must
   // not perform host/device copies in this mode.
   bool is_acl_graph = false;
-
-  // cp_input_dict: context-parallel inputs placeholder (reserved, optional)
-  std::unordered_map<std::string, torch::Tensor> cp_input_dict;
 
   // Prefill context-parallel plan for DeepSeek-V4, non-owning. Set by the model
   // for the duration of the layer loop and cleared afterwards; null means CP is
@@ -108,11 +99,6 @@ struct DSAMetadata {
   torch::Tensor c4_sin;
   torch::Tensor c128_cos;
   torch::Tensor c128_sin;
-  // Main q/kv RoPE tensors for compressed layers at input-token length.
-  torch::Tensor c4_input_cos;
-  torch::Tensor c4_input_sin;
-  torch::Tensor c128_input_cos;
-  torch::Tensor c128_input_sin;
   torch::Tensor start_pos;
 
   // Multi-manager block tables and slot mappings
@@ -121,8 +107,6 @@ struct DSAMetadata {
   std::vector<std::vector<torch::Tensor>> block_tables;
   std::vector<std::vector<torch::Tensor>> slot_mappings;
 
-  // Host-side max lengths cached alongside the tensors so graph code can
-  // avoid scalar reads from device tensors.
   int64_t max_query_len = 0;
   int64_t max_seq_len = 0;
 
@@ -138,9 +122,6 @@ struct DSAMetadata {
   // indexer metadata builder does not recompute a host-side cumsum on every DSA
   // layer.
   torch::Tensor kv_cu_seq_lens;
-  // max_seqlen_kv / max_seqlen_q: max sequence lengths
-  torch::Tensor max_seqlen_kv;
-  torch::Tensor max_seqlen_q;
 
   // Compressed positions
   // input_positions: (total_tokens,) — token position IDs
@@ -166,8 +147,6 @@ struct DSAMetadata {
   // single host-to-device transfer. Individual metadata tensors may be views
   // into this buffer.
   torch::Tensor packed_metadata_buffer;
-
-  std::unordered_map<int64_t, torch::Tensor> cmp_slots_dict;
 
   // Host-side batch metadata for MLU small operators.
   // query_start_offsets: [0, cumsum(seq_lens_q)].

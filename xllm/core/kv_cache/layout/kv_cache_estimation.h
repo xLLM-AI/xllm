@@ -25,7 +25,6 @@ limitations under the License.
 #include "common/types.h"
 #include "core/kv_cache/layout/cache_layout_types.h"
 #include "core/kv_cache/layout/kv_cache_capacity.h"
-#include "core/kv_cache/layout/layerwise_split_layout.h"
 
 namespace xllm {
 
@@ -125,12 +124,6 @@ struct DeepSeekV4KVCacheEstimateCost {
 
 std::vector<bool> resolve_indexer_cache_enabled_layers(
     const ModelArgs& model_args);
-
-// Linear-attention layers stay owned on every rank. Full-attention layers
-// follow LayerwiseSplitLayout.
-std::vector<bool> build_layer_cache_owned(const ModelArgs& model_args,
-                                          const LayerwiseSplitLayout& layout,
-                                          int64_t num_layers);
 
 // Common block count across a layerwise split group. Each rank pays for the
 // layers it owns plus one shared scratch layer of the same per-block cost, so

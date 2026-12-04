@@ -34,6 +34,8 @@ struct Options {
 
   PROPERTY(std::string, model_id);
 
+  PROPERTY(int32_t, random_seed) = -1;
+
   // Supplied by the master or spawn boundary; empty selects the native model.
   PROPERTY(std::string, model_impl);
 
@@ -171,6 +173,8 @@ struct Options {
   // the max sequences limit of a batch.
   PROPERTY(int32_t, max_seqs_per_batch) = 256;
 
+  PROPERTY(int32_t, max_concurrent_requests) = 200;
+
   // the max tokens per chunk for request in prefill stage.
   PROPERTY(int32_t, max_tokens_per_chunk_for_prefill) = -1;
 
@@ -202,6 +206,7 @@ struct Options {
 
   // host block factor, e.g. host block num = host_blocks_factor * hbm block num
   PROPERTY(double, host_blocks_factor) = 0.0;
+  PROPERTY(bool, enable_fabric_host_kv) = false;
 
   // enable kvcache store.
   PROPERTY(bool, enable_kvcache_store) = false;

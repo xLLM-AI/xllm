@@ -533,7 +533,7 @@ TEST(DeepseekV4ModelTest, ReturnsPreHcHiddenStatesForMtp) {
   model_args.hc_mult(2);
   model_args.hc_eps(0.1f);
   model_args.rms_norm_eps(1e-5f);
-  model_args.window_size(128);
+  model_args.sliding_window(/*value=*/128);
   model_args.max_position_embeddings(0);
   model_args.index_head_dim(0);
   model_args.qk_rope_head_dim(0);

@@ -71,6 +71,12 @@ void apply_rotary(torch::Tensor& query,
                   const torch::Tensor& sin,
                   const std::string& input_layout);
 
+torch::Tensor npu_packed_bidirectional_attention(
+    const torch::Tensor& query,
+    const torch::Tensor& key,
+    const torch::Tensor& value,
+    c10::SymIntArrayRef sequence_ends);
+
 std::tuple<torch::Tensor, torch::Tensor> npu_fused_infer_attention(
     const torch::Tensor& query,
     const torch::Tensor& key,
@@ -79,16 +85,11 @@ std::tuple<torch::Tensor, torch::Tensor> npu_fused_infer_attention(
     const std::optional<torch::Tensor>& block_table,
     const std::vector<int64_t>& actual_seq_lengths,
     const std::vector<int64_t>& actual_seq_lengths_kv,
-    int64_t num_heads,
-    int64_t num_key_value_heads,
     double scale,
-    int64_t block_size,
-    int64_t sparse_mode,
-    const std::string& input_layout,
+    bool is_decode,
     bool softmax_lse_flag = false,
     bool is_causal = true,
-    int64_t pre_tokens = -1,
-    int64_t next_tokens = -1);
+    int64_t sliding_window = 0);
 
 torch::Tensor npu_fused_infer_attention_decode_get_max_workspace(
     const torch::Tensor& query,
@@ -97,10 +98,7 @@ torch::Tensor npu_fused_infer_attention_decode_get_max_workspace(
     const torch::Tensor& block_table,
     const std::vector<int64_t>& actual_seq_lengths,
     const std::vector<int64_t>& actual_seq_lengths_kv,
-    int64_t num_heads,
-    int64_t num_key_value_heads,
     double scale,
-    int64_t block_size,
     bool softmax_lse_flag = false);
 
 void npu_fused_infer_attention_decode_out(
@@ -110,14 +108,10 @@ void npu_fused_infer_attention_decode_out(
     const torch::Tensor& block_table,
     const std::vector<int64_t>& actual_seq_lengths,
     const std::vector<int64_t>& actual_seq_lengths_kv,
-    int64_t num_heads,
-    int64_t num_key_value_heads,
     double scale,
-    int64_t block_size,
     const torch::Tensor& workspace,
     torch::Tensor& output,
-    torch::Tensor& softmax_lse,
-    bool softmax_lse_flag = false);
+    torch::Tensor& softmax_lse);
 
 void npu_fused_infer_attention_decode_out_cached(
     const torch::Tensor& query,
@@ -126,10 +120,7 @@ void npu_fused_infer_attention_decode_out_cached(
     const torch::Tensor& block_table,
     const std::vector<int64_t>& actual_seq_lengths,
     const std::vector<int64_t>& actual_seq_lengths_kv,
-    int64_t num_heads,
-    int64_t num_key_value_heads,
     double scale,
-    int64_t block_size,
     torch::Tensor& output);
 
 // Custom batch decode for ACL graph execution

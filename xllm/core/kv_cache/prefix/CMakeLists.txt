@@ -23,6 +23,7 @@ cc_library(
     prefix_cache
   HDRS
     prefix_cache.h
+    prefix_cache_producer.h
     linear_state_prefix_cache.h
     prefix_cache_factory.h
   SRCS
@@ -45,8 +46,28 @@ cc_library(
     xxHash
 )
 
-
-
+# Cross-tier reuse depends on partition allocation. Keep it separate from the
+# prefix index used by the resource leaves to avoid a reverse dependency.
+cc_library(
+  NAME
+    prefix_cache_reuse
+  HDRS
+    host_prefix_cache.h
+    remote_prefix_loader.h
+  SRCS
+    host_prefix_cache.cpp
+    remote_prefix_loader.cpp
+  DEPS
+    :composite_block_manager
+    :cache_restore
+    :batch
+    :request
+    :kv_transfer_completion
+    :common
+    glog::glog
+    Folly::folly
+    torch
+)
 
 cc_binary(
   NAME

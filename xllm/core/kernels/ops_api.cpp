@@ -15,6 +15,8 @@ limitations under the License.
 
 #include "ops_api.h"
 
+#include <algorithm>
+
 #if defined(USE_MLU)
 #include "mlu/mlu_ops_api.h"
 #elif defined(USE_NPU)
@@ -520,12 +522,8 @@ torch::Tensor quantize(NpuQuantizeParams& params) {
 std::tuple<torch::Tensor, std::optional<torch::Tensor>> dynamic_quant(
     NpuQuantizeParams& params) {
 #if defined(USE_NPU)
-  auto [output, scale] = npu::dynamic_quant(
+  return npu::dynamic_quant(
       params.input, params.smooth_scales, params.group_index, params.dst_type);
-  return std::make_tuple(output,
-                         scale.has_value()
-                             ? std::optional<torch::Tensor>(scale.value())
-                             : std::nullopt);
 #else
   NOT_IMPLEMENTED();
 #endif
@@ -1336,28 +1334,28 @@ std::pair<torch::Tensor, torch::Tensor> fused_gdn_gating(
 #endif
 }
 
-std::tuple<torch::Tensor, torch::Tensor> quant_lightning_indexer(
-    QuantLightningIndexerParams& params) {
+torch::Tensor quant_lightning_indexer(QuantLightningIndexerParams& params) {
 #if defined(USE_NPU)
-  return npu::quant_lightning_indexer(params.query,
-                                      params.key,
-                                      params.weights,
-                                      params.query_dequant_scale,
-                                      params.key_dequant_scale,
-                                      params.query_quant_mode,
-                                      params.key_quant_mode,
-                                      params.actual_seq_lengths_query,
-                                      params.actual_seq_lengths_key,
-                                      params.block_table,
-                                      params.metadata,
-                                      params.layout_query,
-                                      params.layout_key,
-                                      params.sparse_count,
-                                      params.sparse_mode,
-                                      params.pre_tokens,
-                                      params.next_tokens,
-                                      params.cmp_ratio,
-                                      params.return_value);
+  return std::get<0>(npu::quant_lightning_indexer(
+      params.query,
+      params.key,
+      params.weights,
+      params.query_dequant_scale,
+      params.key_dequant_scale,
+      /*query_quant_mode=*/0,
+      /*key_quant_mode=*/0,
+      params.actual_seq_lengths_query,
+      params.actual_seq_lengths_key,
+      params.block_table,
+      params.metadata,
+      /*layout_query=*/"TND",
+      /*layout_key=*/"PA_BSND",
+      params.sparse_count,
+      /*sparse_mode=*/3,
+      /*pre_tokens=*/std::numeric_limits<int64_t>::max(),
+      /*next_tokens=*/std::numeric_limits<int64_t>::max(),
+      params.cmp_ratio,
+      /*return_value=*/false));
 #else
   NOT_IMPLEMENTED();
 #endif
@@ -1806,29 +1804,30 @@ torch::Tensor gated_layer_norm(GatedLayerNormParams& params) {
 std::tuple<torch::Tensor, torch::Tensor> sparse_attn_sharedkv(
     SparseAttnSharedkvParams& params) {
 #if defined(USE_NPU)
-  return npu::sparse_attn_sharedkv(params.q,
-                                   params.ori_kv,
-                                   params.cmp_kv,
-                                   params.ori_sparse_indices,
-                                   params.cmp_sparse_indices,
-                                   params.ori_block_table,
-                                   params.cmp_block_table,
-                                   params.cu_seqlens_q,
-                                   params.cu_seqlens_ori_kv,
-                                   params.cu_seqlens_cmp_kv,
-                                   params.seqused_q,
-                                   params.seqused_kv,
-                                   params.sinks,
-                                   params.metadata,
-                                   params.softmax_scale,
-                                   params.cmp_ratio,
-                                   params.ori_mask_mode,
-                                   params.cmp_mask_mode,
-                                   params.ori_win_left,
-                                   params.ori_win_right,
-                                   params.layout_q,
-                                   params.layout_kv,
-                                   params.return_softmax_lse);
+  return npu::sparse_attn_sharedkv(
+      params.q,
+      params.ori_kv,
+      params.cmp_kv,
+      params.ori_sparse_indices,
+      params.cmp_sparse_indices,
+      params.ori_block_table,
+      params.cmp_block_table,
+      params.cu_seqlens_q,
+      params.cu_seqlens_ori_kv,
+      params.cu_seqlens_cmp_kv,
+      params.seqused_q,
+      params.seqused_kv,
+      params.sinks,
+      params.metadata,
+      params.softmax_scale,
+      params.cmp_ratio,
+      /*ori_mask_mode=*/4,
+      /*cmp_mask_mode=*/3,
+      /*ori_win_left=*/std::max<int64_t>(params.sliding_window_, /*b=*/1) - 1,
+      /*ori_win_right=*/0,
+      params.layout_q,
+      params.layout_kv,
+      params.return_softmax_lse);
 #else
   NOT_IMPLEMENTED();
 #endif
@@ -1978,24 +1977,25 @@ torch::Tensor build_split_qkv_rmsnorm_mrope_gather_pattern(
 torch::Tensor quant_lightning_indexer_metadata(
     QuantLightningIndexerMetadataParams& params) {
 #if defined(USE_NPU)
-  return npu::quant_lightning_indexer_metadata(params.num_heads_q,
-                                               params.num_heads_k,
-                                               params.head_dim,
-                                               params.query_quant_mode,
-                                               params.key_quant_mode,
-                                               params.actual_seq_lengths_query,
-                                               params.actual_seq_lengths_key,
-                                               params.batch_size,
-                                               params.max_seqlen_q,
-                                               params.max_seqlen_k,
-                                               params.layout_query,
-                                               params.layout_key,
-                                               params.sparse_count,
-                                               params.sparse_mode,
-                                               params.pre_tokens,
-                                               params.next_tokens,
-                                               params.cmp_ratio,
-                                               params.device);
+  return npu::quant_lightning_indexer_metadata(
+      params.num_heads_q,
+      params.num_heads_k,
+      params.head_dim,
+      /*query_quant_mode=*/0,
+      /*key_quant_mode=*/0,
+      params.actual_seq_lengths_query,
+      params.actual_seq_lengths_key,
+      params.actual_seq_lengths_key.size(/*dim=*/0),
+      params.max_seqlen_q,
+      params.max_seqlen_k,
+      /*layout_query=*/"TND",
+      /*layout_key=*/"PA_BSND",
+      params.sparse_count,
+      /*sparse_mode=*/3,
+      /*pre_tokens=*/std::numeric_limits<int64_t>::max(),
+      /*next_tokens=*/std::numeric_limits<int64_t>::max(),
+      params.cmp_ratio,
+      /*device=*/"npu");
 #else
   NOT_IMPLEMENTED();
 #endif
@@ -2004,28 +2004,30 @@ torch::Tensor quant_lightning_indexer_metadata(
 torch::Tensor sparse_attn_sharedkv_metadata(
     SparseAttnSharedkvMetadataParams& params) {
 #if defined(USE_NPU)
-  return npu::sparse_attn_sharedkv_metadata(params.num_heads_q,
-                                            params.num_heads_kv,
-                                            params.head_dim,
-                                            params.cu_seqlens_q,
-                                            params.cu_seqlens_ori_kv,
-                                            params.cu_seqlens_cmp_kv,
-                                            params.seqused_q,
-                                            params.seqused_kv,
-                                            params.batch_size,
-                                            params.max_seqlen_q,
-                                            params.max_seqlen_kv,
-                                            params.ori_topk,
-                                            params.cmp_topk,
-                                            params.cmp_ratio,
-                                            params.ori_mask_mode,
-                                            params.cmp_mask_mode,
-                                            params.ori_win_left,
-                                            params.ori_win_right,
-                                            params.layout_q,
-                                            params.layout_kv,
-                                            params.has_ori_kv,
-                                            params.has_cmp_kv);
+  const int64_t kv_sequence_count = params.seqused_kv.size(/*dim=*/0);
+  return npu::sparse_attn_sharedkv_metadata(
+      params.num_heads_q,
+      params.num_heads_kv,
+      params.head_dim,
+      params.cu_seqlens_q,
+      params.cu_seqlens_ori_kv,
+      params.cu_seqlens_cmp_kv,
+      params.seqused_q,
+      kv_sequence_count > 0 ? std::optional{params.seqused_kv} : std::nullopt,
+      std::max<int64_t>(kv_sequence_count, /*b=*/1),
+      params.max_seqlen_q,
+      params.max_seqlen_kv,
+      params.ori_topk,
+      params.cmp_topk,
+      params.cmp_ratio,
+      /*ori_mask_mode=*/4,
+      /*cmp_mask_mode=*/3,
+      /*ori_win_left=*/std::max<int64_t>(params.sliding_window_, /*b=*/1) - 1,
+      /*ori_win_right=*/0,
+      params.layout_q,
+      params.layout_kv,
+      params.has_ori_kv,
+      params.has_cmp_kv);
 #else
   NOT_IMPLEMENTED();
 #endif

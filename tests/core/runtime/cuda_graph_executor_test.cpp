@@ -177,7 +177,7 @@ class FakeAttnCausalLM final : public CausalLM {
         head_dim,
         scale,
         /*num_kv_heads=*/args_.n_kv_heads().value_or(n_heads),
-        /*sliding_window=*/-1);
+        /*sliding_window=*/0);
   }
 
   ModelOutput forward(const torch::Tensor& tokens,

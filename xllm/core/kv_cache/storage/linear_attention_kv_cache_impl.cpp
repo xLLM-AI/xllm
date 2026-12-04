@@ -90,7 +90,9 @@ LinearAttentionKVCacheImpl::LinearAttentionKVCacheImpl(
     // Prefill checkpoints omit speculative Conv/SSM rows.
     host_conv_shape[kConvHistoryAxis] = conv_history_rows;
     host_conv_shape.insert(host_conv_shape.begin() + 1, layer_count);
-    create_host_tensor(host_conv_shape,
+    create_host_tensor(create_options,
+                       KVCacheTensorRole::CONV,
+                       host_conv_shape,
                        create_options.dtype(),
                        &conv_cache_,
                        &conv_cache_shape_);
@@ -99,7 +101,9 @@ LinearAttentionKVCacheImpl::LinearAttentionKVCacheImpl(
     host_ssm_shape[0] = 1;
     host_ssm_shape.insert(host_ssm_shape.begin(), layer_count);
     host_ssm_shape.insert(host_ssm_shape.begin(), host_slot_count);
-    create_host_tensor(host_ssm_shape,
+    create_host_tensor(create_options,
+                       KVCacheTensorRole::SSM,
+                       host_ssm_shape,
                        create_options.ssm_dtype(),
                        &ssm_cache_,
                        &ssm_cache_shape_);
@@ -109,8 +113,12 @@ LinearAttentionKVCacheImpl::LinearAttentionKVCacheImpl(
     std::vector<int64_t> host_tail_shape = kv_cache_shape.kpool_tail_shape();
     host_tail_shape[0] = host_slot_count;
     host_tail_shape.insert(host_tail_shape.begin() + 1, layer_count);
-    create_host_tensor(
-        host_tail_shape, torch::kBFloat16, &kpool_tail_, &kpool_tail_shape_);
+    create_host_tensor(create_options,
+                       KVCacheTensorRole::KPOOL_TAIL,
+                       host_tail_shape,
+                       torch::kBFloat16,
+                       &kpool_tail_,
+                       &kpool_tail_shape_);
   }
 }
 

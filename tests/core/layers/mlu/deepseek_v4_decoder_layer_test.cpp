@@ -123,7 +123,7 @@ class DeepseekV4DecoderLayerTest : public ::testing::Test {
     args.o_groups() = 2;
     args.o_lora_rank() = 8;
     args.compress_ratios() = {1, 1};
-    args.window_size() = 4;
+    args.sliding_window() = 4;
     args.index_n_heads() = 4;
     args.index_head_dim() = 16;
     args.index_topk() = 2;

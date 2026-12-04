@@ -32,7 +32,7 @@ struct ModelArgs;
 
 // Owns the EPLB lifecycle at the engine boundary. The controller keeps
 // topology, input annotation, worker-result decoding, and overlap bookkeeping
-// out of distributed_runtime so LLMEngine only deals with batch-level facts.
+// out of distributed_runtime so engines only deal with batch-level facts.
 class EplbController final {
  public:
   // Returns nullptr when the supplied configuration disables EPLB.
@@ -53,13 +53,15 @@ class EplbController final {
   // Adds the current EPLB command and one global decode mask to every DP
   // input. The caller supplies only batch facts; all EPLB representation
   // details stay inside the controller.
-  void annotate_inputs(std::vector<LlmForwardInput>& inputs,
+  template <typename Input>
+  void annotate_inputs(std::vector<Input>& inputs,
                        const std::vector<int32_t>& dp_token_counts,
                        bool allow_eplb_command);
 
   // Records the activation token carried by a dispatched step. The token is
   // consumed when the corresponding worker results are submitted.
-  void on_step_dispatched(const std::vector<LlmForwardInput>& inputs,
+  template <typename Input>
+  void on_step_dispatched(const std::vector<Input>& inputs,
                           bool is_graph_warmup);
 
   // Validates and submits the worker EPLB samples to the manager.

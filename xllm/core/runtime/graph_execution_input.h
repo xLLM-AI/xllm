@@ -27,7 +27,6 @@ limitations under the License.
 #include "core/framework/model/model_params_view.h"
 #include "core/framework/model/seq_lens.h"
 #include "core/layers/common/attention_metadata.h"
-#include "core/layers/common/attention_metadata_builder.h"
 
 namespace xllm {
 
@@ -101,23 +100,9 @@ inline void fill_persistent_graph_cu_seq_lens(const Params& params,
   }
 }
 
-template <typename Params>
-inline std::shared_ptr<layer::AttentionMetadata> build_graph_attention_metadata(
-    const Params& params,
-    const ModelArgs& args,
-    bool skip_cu_seq_lens) {
-  const layer::AttentionMetadataBuildOptions build_options{
-      .skip_cu_seq_lens = skip_cu_seq_lens};
-  std::shared_ptr<layer::AttentionMetadata> attn_metadata =
-      std::make_shared<layer::AttentionMetadata>(
-          layer::AttentionMetadataBuilder::build(params,
-                                                 args.enable_mla(),
-                                                 /*attn_mask=*/{},
-                                                 /*device=*/std::nullopt,
-                                                 build_options));
-  attn_metadata->enable_cuda_graph = true;
-  return attn_metadata;
-}
+std::shared_ptr<layer::AttentionMetadata> build_graph_attention_metadata(
+    const ModelParamsView& params,
+    const ModelArgs& args);
 
 torch::Tensor materialize_graph_speculative_verify_tokens(
     const torch::Tensor& tokens,

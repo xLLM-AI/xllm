@@ -18,14 +18,19 @@ limitations under the License.
 #include <algorithm>
 #include <iterator>
 #include <limits>
+#include <map>
+#include <utility>
 
 #include "core/framework/block/embedding_block_manager.h"
 #include "core/kv_cache/block/block_manager_impl.h"
+#include "core/kv_cache/block/composite_block_manager.h"
 #include "core/kv_cache/block/concurrent_block_manager_impl.h"
 #include "core/kv_cache/block/linear_state_block_manager.h"
+#include "core/kv_cache/block/sliding_window_block_manager.h"
 #include "core/kv_cache/events/kv_cache_event_publisher.h"
 #include "core/kv_cache/layout/static_kv_layout.h"
-#include "core/kv_cache/manager/composite_block_manager.h"
+#include "core/kv_cache/prefix/host_prefix_cache.h"
+#include "core/kv_cache/prefix/remote_prefix_loader.h"
 #include "core/kv_cache/storage/vmm_kv_page_allocator.h"
 #include "framework/model/model_params_view.h"
 #include "util/utils.h"
@@ -65,7 +70,8 @@ BlockManagerPool::BlockManagerPool(
     int32_t dp_size,
     VmmKVPageAllocator* page_allocator,
     const std::optional<PagedCachePartition>& paged_partition,
-    const std::optional<RecurrentCachePartition>& recurrent_partition)
+    const std::optional<RecurrentCachePartition>& recurrent_partition,
+    std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator)
     : page_allocator_(page_allocator), options_(options) {
   CHECK(dp_size > 0) << "dp_size must be greater than 0";
   if (paged_partition || recurrent_partition) {
@@ -185,6 +191,95 @@ BlockManagerPool::BlockManagerPool(
     block_managers_.emplace_back(std::make_unique<CompositeBlockManager>(
         std::move(leaves), block_options));
   }
+  if (options_.enable_host_offload()) {
+    initialize_host_cache(std::move(transfer_coordinator));
+  }
+}
+
+BlockManagerPool::~BlockManagerPool() = default;
+
+void BlockManagerPool::initialize_host_cache(
+    std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator) {
+  const size_t dp_size = block_managers_.size();
+  std::vector<std::unique_ptr<CompositeBlockManager>> host_managers;
+  host_managers.reserve(dp_size);
+
+  for (size_t i = 0; i < dp_size; ++i) {
+    CompositeBlockManager::PartitionMap host_partitions;
+    auto* composite = block_managers_[i].get();
+    const CompositeBlockManager::LeafCombination combination =
+        composite->leaf_combination();
+    switch (combination) {
+      case CompositeBlockManager::LeafCombination::FLAT_KV:
+      case CompositeBlockManager::LeafCombination::FLAT_KV_LINEAR:
+      case CompositeBlockManager::LeafCombination::SWA_COMPRESSED:
+        break;
+      case CompositeBlockManager::LeafCombination::UNSUPPORTED:
+        CHECK(!options_.enable_prefix_cache())
+            << "Unsupported prefix-cache leaf combination";
+        break;
+    }
+    const CompositeBlockManager::LegacyLeafMap& device_leaves =
+        composite->leaf_entries();
+    std::map<BlockType, uint32_t> host_capacities =
+        options_.host_num_blocks_by_type();
+    if (host_capacities.empty() && options_.host_num_blocks() > 0) {
+      host_capacities.emplace(BlockType::KV, options_.host_num_blocks());
+    }
+    for (const auto& [type, num_blocks] : host_capacities) {
+      const auto device_leaf_it = device_leaves.find(type);
+      if (device_leaf_it == device_leaves.end() || num_blocks == 0) {
+        continue;
+      }
+      BlockManager::Options host_options =
+          device_leaf_it->second.leaf->options();
+      host_options.num_blocks(num_blocks)
+          .enable_vmm_kvcache(false)
+          .enable_disagg_pd(options_.enable_disagg_pd())
+          .enable_kvcache_store(options_.enable_kvcache_store())
+          .enable_host_offload(options_.enable_host_offload());
+      if (host_options.event_journal()) {
+        KVCacheEventScope scope = host_options.event_scope();
+        scope.medium = "cpu";
+        host_options.event_scope(scope);
+      }
+
+      std::unique_ptr<BlockManager> leaf;
+      if (type == BlockType::SWA) {
+        leaf = std::make_unique<SlidingWindowBlockManager>(host_options);
+      } else if (type == BlockType::LINEAR) {
+        leaf = std::make_unique<HostLinearStateBlockManager>(host_options);
+      } else {
+        leaf = std::make_unique<BlockManagerImpl>(host_options);
+      }
+      if (host_options.enable_disagg_pd() ||
+          host_options.enable_kvcache_store() ||
+          host_options.enable_host_offload()) {
+        leaf = std::make_unique<ConcurrentBlockManagerImpl>(std::move(leaf));
+      }
+      const CachePartitionId partition_id = leaf->partition_id();
+      host_partitions.emplace(
+          partition_id,
+          CompositeBlockManager::LeafEntry{std::move(leaf),
+                                           /*participates_in_admission=*/false,
+                                           type});
+    }
+    if (host_partitions.empty()) {
+      host_managers.emplace_back(nullptr);
+    } else {
+      host_managers.emplace_back(std::make_unique<CompositeBlockManager>(
+          std::move(host_partitions),
+          composite->options(),
+          CompositeBlockManager::CacheTier::HOST));
+    }
+  }
+
+  host_prefix_cache_ = std::make_unique<HostPrefixCache>(
+      block_managers_, std::move(host_managers), transfer_coordinator);
+  if (options_.enable_kvcache_store() && options_.enable_prefix_cache()) {
+    remote_prefix_loader_ = std::make_unique<RemotePrefixLoader>(
+        *host_prefix_cache_, std::move(transfer_coordinator));
+  }
 }
 
 int32_t BlockManagerPool::select_dp_rank() const {
@@ -251,6 +346,15 @@ void BlockManagerPool::deallocate(std::vector<Sequence*>& sequences) {
 void BlockManagerPool::deallocate(Sequence* sequence) {
   DCHECK(sequence != nullptr);
   int32_t dp_rank = get_dp_rank(sequence);
+  if (host_prefix_cache_) {
+    const bool cancelled_restore = host_prefix_cache_->cancel_load(sequence);
+    if (!cancelled_restore) {
+      block_managers_[dp_rank]->publish_prefix(sequence);
+      host_prefix_cache_->save(sequence);
+    }
+    sequence->reset();
+    return;
+  }
   // The composite publishes the final prefix before resetting the sequence.
   auto* composite = block_managers_[dp_rank].get();
   composite->deallocate_for_sequence(sequence);
@@ -273,6 +377,34 @@ bool BlockManagerPool::allocate(std::vector<Sequence*>& sequences) {
 }
 
 bool BlockManagerPool::allocate(Sequence* sequence, size_t num_tokens) {
+  CHECK(sequence != nullptr);
+  if (!host_prefix_cache_) {
+    return allocate_device(sequence, num_tokens);
+  }
+  const int32_t dp_rank = get_dp_rank(sequence);
+  host_prefix_cache_->match(sequence);
+  const size_t restore_tokens = sequence->kv_cache_tokens_num();
+  KVCacheState& device_state = sequence->kv_state();
+  CHECK_LE(device_state.kv_cache_tokens_num(), restore_tokens);
+  CHECK_LE(restore_tokens, num_tokens);
+  const std::map<BlockType, size_t> previous_cached_blocks =
+      device_state.num_cached_blocks();
+  const bool cache_prefix =
+      !host_prefix_cache_->is_loading(sequence) &&
+      restore_tokens == device_state.kv_cache_tokens_num();
+  if (!block_managers_[dp_rank]->allocate_sequence(
+          sequence, num_tokens, cache_prefix)) {
+    host_prefix_cache_->release_match(sequence);
+    return false;
+  }
+  host_prefix_cache_->reserve_write(sequence, num_tokens);
+  host_prefix_cache_->prepare_load(
+      sequence, restore_tokens, previous_cached_blocks);
+  host_prefix_cache_->save(sequence);
+  return true;
+}
+
+bool BlockManagerPool::allocate_device(Sequence* sequence, size_t num_tokens) {
   AUTO_COUNTER(allocate_blocks_latency_seconds);
   DCHECK(sequence != nullptr);
   int32_t dp_rank = get_dp_rank(sequence);
@@ -593,7 +725,50 @@ bool BlockManagerPool::try_allocate(Sequence* sequence) {
   return true;
 }
 
+void BlockManagerPool::begin_prefix_batch() {
+  if (!options_.enable_prefix_cache()) {
+    return;
+  }
+  CHECK(prefix_batch_leases_.empty());
+  prefix_batch_leases_.reserve(block_managers_.size());
+  for (auto& manager : block_managers_) {
+    prefix_batch_leases_.emplace_back(manager->begin_prefix_batch());
+  }
+}
+
+void BlockManagerPool::prepare_prefix_consumer(Sequence* sequence) {
+  if (prefix_batch_leases_.empty()) {
+    return;
+  }
+  const auto& producer = sequence->kv_state().prefix_producer();
+  if (producer && producer->aborted()) {
+    // The old cursor may include an unexecuted shared prefix or prepared input.
+    deallocate_without_cache(sequence);
+  }
+  const int32_t rank = get_dp_rank(sequence);
+  sequence->kv_state().set_prefix_consumer(
+      prefix_batch_leases_[rank]->prefix_producer());
+}
+
+void BlockManagerPool::bind_prefix_batch(BatchGroup& batches) {
+  if (prefix_batch_leases_.empty()) {
+    return;
+  }
+  CHECK_EQ(batches.size(), block_managers_.size());
+  for (size_t rank = 0; rank < batches.size(); ++rank) {
+    batches[rank].retain_prefix_producer(std::move(prefix_batch_leases_[rank]));
+  }
+  prefix_batch_leases_.clear();
+}
+
 void BlockManagerPool::allocate_shared(Sequence* sequence) {
+  if (host_prefix_cache_) {
+    if (host_prefix_cache_->needs_match(sequence)) {
+      get_dp_rank(sequence);
+      host_prefix_cache_->match(sequence);
+    }
+    return;
+  }
   if (!options_.enable_prefix_cache()) {
     return;
   }
@@ -608,6 +783,9 @@ void BlockManagerPool::allocate_shared(Sequence* sequence) {
 }
 
 void BlockManagerPool::publish_prefix(Sequence* sequence) {
+  if (host_prefix_cache_ && host_prefix_cache_->is_loading(sequence)) {
+    return;
+  }
   if (!options_.enable_prefix_cache()) {
     return;
   }
@@ -616,6 +794,9 @@ void BlockManagerPool::publish_prefix(Sequence* sequence) {
 }
 
 void BlockManagerPool::publish_prefix(Sequence* sequence, size_t num_tokens) {
+  if (host_prefix_cache_ && host_prefix_cache_->is_loading(sequence)) {
+    return;
+  }
   CHECK(sequence != nullptr);
   if (!options_.enable_prefix_cache()) {
     return;
@@ -737,7 +918,7 @@ bool BlockManagerPool::allocate_for_profiling(Sequence* sequence,
                                               size_t num_tokens) {
   // Deliberately use local growth even for a Host-backed manager. Profiling
   // prepares synthetic inputs and must not enqueue Host restores.
-  return BlockManagerPool::allocate(sequence, num_tokens);
+  return allocate_device(sequence, num_tokens);
 }
 
 bool BlockManagerPool::exceeds_decode_capacity(Sequence* sequence) const {
@@ -756,6 +937,10 @@ bool BlockManagerPool::exceeds_decode_capacity(Sequence* sequence) const {
 
 void BlockManagerPool::deallocate_without_cache(Sequence* sequence) {
   DCHECK(sequence != nullptr);
+  if (host_prefix_cache_) {
+    get_dp_rank(sequence);
+    host_prefix_cache_->cancel_load(sequence);
+  }
   sequence->reset();
 }
 
@@ -772,6 +957,94 @@ void BlockManagerPool::reserve_virtual_memory_padding_blocks() {
   // Start preallocation after every DP manager has reserved its padding.
   CHECK(page_allocator_ != nullptr);
   page_allocator_->start_prealloc_thread(options_.model_id());
+}
+
+bool BlockManagerPool::needs_shared_reprobe(Sequence* sequence) const {
+  return host_prefix_cache_ ? host_prefix_cache_->needs_match(sequence)
+                            : KVCacheManager::needs_shared_reprobe(sequence);
+}
+
+bool BlockManagerPool::supports_host_cache_restore() const {
+  return host_prefix_cache_ != nullptr;
+}
+
+HostCacheRestorePoint BlockManagerPool::select_host_cache_restore(
+    Sequence* sequence,
+    size_t max_copy_units) {
+  if (!host_prefix_cache_) {
+    return KVCacheManager::select_host_cache_restore(sequence, max_copy_units);
+  }
+  get_dp_rank(sequence);
+  return host_prefix_cache_->select_load(sequence, max_copy_units);
+}
+
+void BlockManagerPool::trim_host_cache(
+    Sequence* sequence,
+    const HostCacheRestorePoint& selected_restore) {
+  if (!host_prefix_cache_) {
+    KVCacheManager::trim_host_cache(sequence, selected_restore);
+    return;
+  }
+  get_dp_rank(sequence);
+  host_prefix_cache_->trim(sequence, selected_restore);
+}
+
+void BlockManagerPool::transfer_blocks(BatchGroup& batches) {
+  if (host_prefix_cache_) {
+    host_prefix_cache_->submit_loads(batches);
+    host_prefix_cache_->submit_writes();
+  }
+}
+
+void BlockManagerPool::transfer_blocks() {
+  if (host_prefix_cache_) {
+    host_prefix_cache_->submit_writes();
+  }
+}
+
+bool BlockManagerPool::has_pending_async_block_release() const {
+  return host_prefix_cache_ && host_prefix_cache_->has_pending();
+}
+
+bool BlockManagerPool::has_storage_prefetch() const {
+  return remote_prefix_loader_ != nullptr;
+}
+
+void BlockManagerPool::prefetch_from_storage(std::shared_ptr<Request> request,
+                                             PrefetchDoneCallback done) {
+  if (!remote_prefix_loader_) {
+    done(std::move(request));
+    return;
+  }
+  for (const auto& sequence : request->sequences()) {
+    get_dp_rank(sequence.get());
+  }
+  remote_prefix_loader_->prefetch(std::move(request), std::move(done));
+}
+
+void BlockManagerPool::set_prefetch_completion_callback(
+    PrefetchCompletionCallback callback) {
+  if (host_prefix_cache_) {
+    host_prefix_cache_->set_completion_callback(callback);
+  }
+  if (remote_prefix_loader_) {
+    remote_prefix_loader_->set_completion_callback(std::move(callback));
+  }
+}
+
+void BlockManagerPool::drain_prefetch_completions() {
+  if (remote_prefix_loader_) {
+    remote_prefix_loader_->drain_completions();
+  }
+  if (host_prefix_cache_) {
+    host_prefix_cache_->drain_completions();
+  }
+}
+
+void BlockManagerPool::shutdown_storage_prefetch() {
+  if (remote_prefix_loader_) {
+    remote_prefix_loader_->shutdown();
+  }
 }
 
 }  // namespace xllm

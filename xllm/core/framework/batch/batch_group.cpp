@@ -17,7 +17,21 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include <algorithm>
+
 namespace xllm {
+
+bool BatchGroup::contains_graph_warmup() const {
+  for (const Batch& batch : batches_) {
+    const std::vector<Sequence*> sequences = batch.get_sequences();
+    if (std::any_of(sequences.begin(), sequences.end(), [](Sequence* sequence) {
+          return sequence != nullptr && sequence->is_graph_warmup();
+        })) {
+      return true;
+    }
+  }
+  return false;
+}
 
 BatchGroup::BatchGroup(size_t dp_size) : batches_() {
   CHECK_GT(dp_size, 0);

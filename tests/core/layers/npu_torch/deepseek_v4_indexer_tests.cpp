@@ -16,56 +16,14 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include <torch/torch.h>
 
+#include "core/layers/common/attention_metadata.h"
 #include "framework/model/model_params_view.h"
-#include "framework/quantization/quant_args.h"
 #include "layers/common/dsa_metadata_builder.h"
-#include "layers/npu_torch/deepseek_v4_indexer.h"
 
 namespace xllm {
 namespace layer {
 
-class DeepseekV4IndexerTest : public ::testing::Test {
- protected:
-  void SetUp() override {
-    options_ = torch::TensorOptions()
-                   .dtype(torch::kFloat32)
-                   .device(torch::kCPU)
-                   .requires_grad(false);
-  }
-
-  torch::TensorOptions options_;
-};
-
-TEST_F(DeepseekV4IndexerTest, ConstructorAndMetadataWorks) {
-  const int64_t dim = 128;
-  const int64_t index_n_heads = 8;
-  const int64_t index_head_dim = 16;
-  const int64_t rope_head_dim = 8;
-  const int64_t index_topk = 32;
-  const int64_t q_lora_rank = 32;
-  const int64_t compress_ratio = 4;
-
-  QuantArgs quant_args;
-  auto indexer = DeepseekV4Indexer(DeepseekV4IndexerImpl(dim,
-                                                         index_n_heads,
-                                                         index_head_dim,
-                                                         rope_head_dim,
-                                                         index_topk,
-                                                         q_lora_rank,
-                                                         compress_ratio,
-                                                         /*norm_eps=*/1e-6,
-                                                         quant_args,
-                                                         options_));
-
-  EXPECT_EQ(indexer->dim(), dim);
-  EXPECT_EQ(indexer->n_heads(), index_n_heads);
-  EXPECT_EQ(indexer->head_dim(), index_head_dim);
-  EXPECT_EQ(indexer->rope_head_dim(), rope_head_dim);
-  EXPECT_EQ(indexer->index_topk(), index_topk);
-  EXPECT_EQ(indexer->q_lora_rank(), q_lora_rank);
-}
-
-TEST_F(DeepseekV4IndexerTest, DsaTokenSlotsTrackCurrentDecodeStep) {
+TEST(DeepseekV4IndexerTest, DsaTokenSlotsTrackCurrentDecodeStep) {
   ModelParamsView params = ModelInputSnapshot(LlmModelParams()).view();
   params.meta.batch_forward_type = BatchForwardType::DECODE;
   params.meta.num_sequences = 2;
@@ -88,8 +46,8 @@ TEST_F(DeepseekV4IndexerTest, DsaTokenSlotsTrackCurrentDecodeStep) {
       {0, DSACacheType::SLIDING_WINDOW, 1, 128},
   }};
 
-  auto metadata = DSAMetadataBuilder::build(
-      params, positions, torch::Tensor(), caches_info, group_infos);
+  auto metadata =
+      DSAMetadataBuilder::build(params, positions, caches_info, group_infos);
 
   ASSERT_TRUE(metadata.dsa_metadata != nullptr);
   const auto& dsa = *metadata.dsa_metadata;
@@ -103,7 +61,7 @@ TEST_F(DeepseekV4IndexerTest, DsaTokenSlotsTrackCurrentDecodeStep) {
          "slots";
 }
 
-TEST_F(DeepseekV4IndexerTest, DsaSwaBlockTableUsesLogicalColumnsWithoutWrap) {
+TEST(DeepseekV4IndexerTest, DsaSwaBlockTableUsesLogicalColumnsWithoutWrap) {
   ModelParamsView params = ModelInputSnapshot(LlmModelParams()).view();
   params.meta.batch_forward_type = BatchForwardType::DECODE;
   params.meta.num_sequences = 1;
@@ -126,8 +84,8 @@ TEST_F(DeepseekV4IndexerTest, DsaSwaBlockTableUsesLogicalColumnsWithoutWrap) {
       {0, DSACacheType::SLIDING_WINDOW, 1, 128},
   }};
 
-  auto metadata = DSAMetadataBuilder::build(
-      params, positions, torch::Tensor(), caches_info, group_infos);
+  auto metadata =
+      DSAMetadataBuilder::build(params, positions, caches_info, group_infos);
 
   ASSERT_TRUE(metadata.dsa_metadata != nullptr);
   const auto& dsa = *metadata.dsa_metadata;
@@ -144,7 +102,7 @@ TEST_F(DeepseekV4IndexerTest, DsaSwaBlockTableUsesLogicalColumnsWithoutWrap) {
   EXPECT_TRUE(torch::equal(dsa.slot_mappings[0][0].cpu(), expected_slot));
 }
 
-TEST_F(DeepseekV4IndexerTest, DsaSwaUsesExplicitBlockParallelSlots) {
+TEST(DeepseekV4IndexerTest, DsaSwaUsesExplicitBlockParallelSlots) {
   ModelParamsView params = ModelInputSnapshot(LlmModelParams()).view();
   params.meta.batch_forward_type = BatchForwardType::CHUNKED_PREFILL;
   params.meta.num_sequences = 3;
@@ -163,8 +121,8 @@ TEST_F(DeepseekV4IndexerTest, DsaSwaUsesExplicitBlockParallelSlots) {
       {0, DSACacheType::SLIDING_WINDOW, 1, 4},
   }};
 
-  const AttentionMetadata metadata = DSAMetadataBuilder::build(
-      params, positions, torch::Tensor(), caches_info, group_infos);
+  const AttentionMetadata metadata =
+      DSAMetadataBuilder::build(params, positions, caches_info, group_infos);
 
   ASSERT_TRUE(metadata.dsa_metadata != nullptr);
   ASSERT_EQ(metadata.dsa_metadata->slot_mappings.size(), 1);
@@ -173,7 +131,7 @@ TEST_F(DeepseekV4IndexerTest, DsaSwaUsesExplicitBlockParallelSlots) {
                            torch::tensor({5, 6, 7}, torch::kInt32)));
 }
 
-TEST_F(DeepseekV4IndexerTest, DsaDummyAttentionUsesPositionDevice) {
+TEST(DeepseekV4IndexerTest, DsaDummyAttentionUsesPositionDevice) {
   ModelParamsView params = ModelInputSnapshot(LlmModelParams()).view();
   params.meta.batch_forward_type = BatchForwardType::DECODE;
   params.meta.num_sequences = 1;
@@ -186,8 +144,8 @@ TEST_F(DeepseekV4IndexerTest, DsaDummyAttentionUsesPositionDevice) {
   const std::vector<DSAGroupInfo> group_infos;
   const std::vector<std::vector<DSACacheInfo>> caches_info;
 
-  auto metadata = DSAMetadataBuilder::build(
-      params, positions, torch::Tensor(), caches_info, group_infos);
+  auto metadata =
+      DSAMetadataBuilder::build(params, positions, caches_info, group_infos);
 
   EXPECT_TRUE(metadata.is_dummy);
   EXPECT_TRUE(metadata.slot_mapping.defined());

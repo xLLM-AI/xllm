@@ -110,6 +110,7 @@ cc_test(
     hierarchy_kv_transfer_test.cpp
   DEPS
     :kv_transfer
+    :kv_cache_manager
     GTest::gtest_main
 )
 if(USE_NPU)

@@ -39,6 +39,8 @@ class Options {
   std::string to_string() const;
 
   void validate(std::string_view model_type) const;
+  static void validate(std::string_view model_type,
+                       std::string_view model_impl);
 
   void resolve_prefill_options();
 
@@ -47,6 +49,9 @@ class Options {
   PROPERTY(std::string, model_path);
 
   PROPERTY(std::string, model_id);
+
+  // Seed supplied to every worker during model initialization.
+  PROPERTY(int32_t, random_seed) = -1;
 
   // Model implementation flavor ("native" | "python"); pybind callers use
   // this to select the Python model executor since the offline API has no
@@ -65,6 +70,12 @@ class Options {
 
   // max image num per prompt, default 8
   PROPERTY(int32_t, limit_image_per_prompt) = 8;
+
+  // Speech-to-text upload limit in MiB. Must be positive.
+  PROPERTY(int32_t, audio_max_upload_file_mb) = 25;
+
+  // Maximum decoded speech duration in seconds; zero disables the limit.
+  PROPERTY(int32_t, audio_max_decode_duration_s) = 600;
 
   // block size, default 128
   PROPERTY(int32_t, block_size) = 128;
@@ -112,6 +123,8 @@ class Options {
 
   // thread num to handle requests
   PROPERTY(size_t, num_request_handling_threads) = 4;
+
+  PROPERTY(int32_t, max_concurrent_requests) = 200;
 
   PROPERTY(bool, enable_json_object_output) = true;
 
@@ -190,11 +203,13 @@ class Options {
 
   PROPERTY(std::optional<std::string>, tool_call_parser);
 
+  // Missing or empty parser names leave default reasoning disabled.
   PROPERTY(std::optional<std::string>, reasoning_parser);
 
   PROPERTY(std::string, priority_strategy) = "fcfs";
 
   PROPERTY(double, host_blocks_factor) = 0.0;
+  PROPERTY(bool, enable_fabric_host_kv) = false;
 
   PROPERTY(bool, enable_kvcache_store) = false;
 

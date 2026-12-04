@@ -638,7 +638,6 @@ TEST(KVCacheTest, DeepSeekV4FourDimCachesUseDeviceLayout) {
       .block_size(kBlockSize)
       .head_dim(kHeadDim)
       .index_head_dim(kIndexHeadDim)
-      .window_size(/*window_size=*/512)
       .compress_ratios({1, 4, 128});
 
   std::vector<KVCache> caches;
@@ -719,7 +718,6 @@ TEST(KVCacheTest, DeepSeekV4DSparkUsesGroupedSwaCaches) {
       .block_size(kBlockSize)
       .head_dim(kHeadDim)
       .index_head_dim(8)
-      .window_size(/*window_size=*/512)
       .compress_ratios({1, 1, 1});
 
   std::vector<KVCache> caches;
@@ -763,7 +761,6 @@ TEST(KVCacheTest, DeepSeekV41TokenGroupsUseModelDtypeIndexCache) {
       .block_size(kBlockSize)
       .head_dim(kHeadDim)
       .index_head_dim(kIndexHeadDim)
-      .window_size(128)
       .compress_ratios({0, 0, 2, 2, 1, 1})
       .kv_source_layer_ids({2, 4});
 
@@ -1097,7 +1094,6 @@ TEST(KVCacheTest, DeepSeekV4UsesInjectedAllocatorForTransferableOwners) {
       .block_size(2)
       .head_dim(8)
       .index_head_dim(4)
-      .window_size(4)
       .compress_ratios({1, 4, 128})
       .tensor_allocator(allocator);
 
@@ -1401,6 +1397,37 @@ TEST(KVCacheTest, MluMixedDsaLayersUseInjectedAllocatorForActualRoles) {
 
 #endif
 
+TEST(HostCacheCapacityTest, FlatAndHybridPoolsUseIndependentCapacities) {
+  KVCacheCapacity capacity;
+  capacity.n_blocks(20);
+  auto flat =
+      build_host_cache_block_counts(capacity, /*host_blocks_factor=*/2.0);
+  ASSERT_EQ(flat.size(), 1u);
+  EXPECT_EQ(flat.at(BlockType::KV), 40u);
+  capacity.num_linear_state_blocks(3);
+  auto hybrid =
+      build_host_cache_block_counts(capacity, /*host_blocks_factor=*/2.0);
+  ASSERT_EQ(hybrid.size(), 2u);
+  EXPECT_EQ(hybrid.at(BlockType::KV), 40u);
+  EXPECT_EQ(hybrid.at(BlockType::LINEAR), 6u);
+}
+
+TEST(HostCacheCapacityTest, GroupedSwaSnapshotsFollowC128Checkpoints) {
+  KVCacheCapacity capacity;
+  capacity.n_blocks(20)
+      .swa_count(20)
+      .c4_count(8)
+      .c128_count(3)
+      .num_linear_state_blocks(2);
+  auto counts =
+      build_host_cache_block_counts(capacity, /*host_blocks_factor=*/2.0);
+  EXPECT_EQ(counts.count(BlockType::KV), 0u);
+  EXPECT_EQ(counts.at(BlockType::SWA), 6u);
+  EXPECT_EQ(counts.at(BlockType::C128), 6u);
+  EXPECT_EQ(counts.at(BlockType::C4), 16u);
+  EXPECT_EQ(counts.at(BlockType::LINEAR), 4u);
+}
+
 TEST_F(HostKVCacheTest, HostKVCacheNormalLayoutAddsLayerDim) {
   constexpr int64_t kNumBlocks = 16;
   constexpr int64_t kBlockSize = 128;
@@ -1473,7 +1500,6 @@ TEST_F(HostKVCacheTest, HostKVCacheDeepSeekV4PerBlockType) {
       .block_size(kBlockSize)
       .head_dim(kHeadDim)
       .index_head_dim(kIndexHeadDim)
-      .window_size(/*window_size=*/512)
       .compress_ratios({1, 4, 128})
       .host_blocks_factor(kHostFactor);
 

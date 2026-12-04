@@ -25,15 +25,13 @@ limitations under the License.
 
 namespace xllm::kernel::npu {
 
-// MegaMoe dispatch-quant modes and the op's own dtype codes shared between the
-// kernel implementation and its op registration. These dtype codes are the
-// MegaMoe operator's own encoding, not aclDataType values (e.g. the bf16 code
-// 28 differs from ACL_BF16 == 27), so they must not be replaced with SDK enums.
+// MegaMoe uses GE dtype attributes. DT_UNDEFINED (28) lets the unquantized
+// BF16 path infer its dtype from x; it is not ACL_BF16.
 inline constexpr int64_t kMegaMoeDispatchQuantModeNone = 0;
 inline constexpr int64_t kMegaMoeDispatchQuantModeDynamic = 2;
 inline constexpr int64_t kMegaMoeCombineQuantModeNone = 0;
 inline constexpr int64_t kMegaMoeDtypeInt8 = 2;
-inline constexpr int64_t kMegaMoeDtypeBFloat16 = 28;
+inline constexpr int64_t kMegaMoeDtypeUndefined = 28;
 
 bool has_mega_moe();
 

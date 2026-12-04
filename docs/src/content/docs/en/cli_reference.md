@@ -116,6 +116,7 @@ Current support covers ordinary non-PD text inference with prefix caching enable
 | `prefetch_batch_size` | `uint32` | `2` | Copy batch size for prefetching from KV Cache Store. |
 | `layers_wise_copy_batchs` | `uint32` | `4` | Number of batches for layer-wise H2D copy. |
 | `host_blocks_factor` | `double` | `0.0` | Host block factor, for example `host block num = host_blocks_factor * hbm block num`. |
+| `enable_fabric_host_kv` | `bool` | `false` | Use Ascend Fabric H2D/D2H for Host KV. Requires an Ascend910_9382, Ascend910_9392 or Ascend910B2, the matching `xllm-kernel` package, reserved 2 MiB HugeTLB pages for payloads and controls, ND device storage with contiguous block rows and 32-byte-aligned copy units (one history row for Conv checkpoints), and `host_blocks_factor > 1`. |
 | `enable_kvcache_store` | `bool` | `false` | Whether to enable KV Cache Store. |
 | `store_protocol` | `string` | `"tcp"` | KV Cache Store protocol, for example `tcp` or `rdma`. |
 | `store_rdma_devices` | `string` | `""` | Comma-separated RDMA HCAs for the embedded xLLM Store client. Empty means Mooncake auto-discovery. |
@@ -260,21 +261,14 @@ Current support covers ordinary non-PD text inference with prefix caching enable
 | Parameter | Type | Default | Description |
 |:----------|:-----|:--------|:------------|
 | `max_requests_per_batch` | `int32` | `1` | Maximum number of requests per batch. |
-| `dit_cache_policy` | `string` | `"TaylorSeer"` | DiT cache policy, for example `None`, `FBCache`, `TaylorSeer`, `FBCacheTaylorSeer`, or `ResidualCache`. |
-| `enable_cache_dit` | `bool` | `false` | Enable optional Cache-DiT for Python MiniMax-H3 T2VA and Wan2.1 I2V eager execution. Requires resident weights and `dit_cache_policy=None`. |
+| `enable_cache_dit` | `bool` | `false` | Enable optional Cache-DiT for Python eager MiniMax-H3 T2VA, MiniMax-H3 Ref2VA on 4, 8, or 16 Ascend A3 NPUs, and Wan2.1 I2V. Requires resident weights. |
 | `cache_dit_config` | `string` | `""` | JSON file containing Cache-DiT parameter overrides. Request fields override these values. |
-| `dit_cache_warmup_steps` | `int64` | `0` | Number of warmup steps. |
-| `dit_cache_n_derivatives` | `int64` | `3` | Number of derivatives to use in TaylorSeer. |
-| `dit_cache_skip_interval_steps` | `int64` | `3` | Refresh interval for `TaylorSeer` and `ResidualCache`; must be greater than `0`. For `TaylorSeer`, `1` computes every step. Ignored by other policies. |
-| `dit_cache_residual_diff_threshold` | `double` | `0.09` | Residual difference threshold for cache reuse. |
-| `dit_cache_start_steps` | `int64` | `5` | Number of steps to skip at the start. |
-| `dit_cache_end_steps` | `int64` | `5` | Number of steps to skip at the end. |
-| `dit_cache_start_blocks` | `int64` | `5` | Number of blocks to skip at the start. |
-| `dit_cache_end_blocks` | `int64` | `5` | Number of blocks to skip at the end. |
 | `dit_sp_communication_overlap` | `bool` | `true` | Whether to overlap communication and computation for sequence parallelism. |
 | `dit_debug_print` | `bool` | `false` | Whether to print debug information for DiT models. |
 | `dit_generation_image_area_max` | `int64` | `0` | Maximum allowed image area (`width * height`) for image generation requests. `0` means no limit. |
 | `dit_h3_task_type` | `string` | `"fl2va"` | MiniMax-H3 task type: `fl2va` or `ref2va`. |
+| `dit_minimax_h3_rainfusion_enabled` | `bool` | `false` | Enable MiniMax-H3 RainFusion on the PyTorch Ref2VA path. Requires A3, Python TileLang kernels prepared by an isolated compiler subprocess, and Ref2VA TP2/SP8/VAE16; an unmet topology fails model creation. Applies the fixed `sparse-middle-steps` policy to zero-based steps `[8, 36)` of an eligible 50-step request; unsupported geometries or step counts use dense attention. The compiled kernel pair is cached on startup and reused by the enabled runtime. |
+| `dit_minimax_h3_vae_decoder_partition` | `bool` | `false` | Partition the MiniMax-H3 video VAE decoder blocks between TP2 peers on the PyTorch Ref2VA path. Requires A3, TP2/SP8/VAE16, and adjacent VAE ranks within each TP2 pair. |
 | `dit_enable_vae_tiling` | `bool` | `false` | Whether to enable VAE tiling. Currently only supported for `qwen-image-edit-plus`. |
 | `dit_vae_image_size` | `int64` | `1048576` | Qwen-Image-Edit-Plus VAE image size used to calculate dimensions. |
 | `dit_sparse_attention_enabled` | `bool` | `false` | Whether to enable block-wise sparse attention / RainFusion for WAN. |

@@ -64,7 +64,6 @@ struct DecodeBatchContext {
   Slice<int32_t> token_ids;
   Slice<int32_t> positions;
   Slice<int32_t> kv_seq_lens;
-  Slice<int32_t> q_seq_lens;
   Slice<int32_t> block_tables;
   Slice<int32_t> shared_full_block_tables;
   std::vector<std::vector<Slice<int32_t>>> multi_block_tables;
@@ -103,9 +102,6 @@ std::pair<int32_t, int32_t> resolve_token_with_position_offset(
     const Slice<int64_t>& last_step_tokens,
     int32_t last_step_decode_num);
 
-std::vector<int32_t> build_grouped_prefill_swa_slots(
-    const DecodeBatchContext& ctx,
-    int32_t block_size);
 template <typename Params>
 void update_kv_lengths_and_slots(Params& params, DecodeBuildBuffers& buf) {
   params.meta.kv_max_seq_len = util::max_len(buf.out_kv_seq_lens);
@@ -117,55 +113,25 @@ void update_kv_lengths_and_slots(Params& params, DecodeBuildBuffers& buf) {
   }
 }
 
-struct DecodeInputOptions {
-  // Input token rows per request, independent of sampled candidate count.
-  int32_t query_width = 1;
-  bool per_request = false;
-  bool causal = true;
-};
-
-struct DecodeExpansionOptions : DecodeInputOptions {
-  int32_t block_size = 0;
-  std::optional<int32_t> mask_token_id = std::nullopt;
-};
-
+template <typename Input>
 DecodeBuildBuffers expand_decode_inputs(
-    const DecodeBatchContext& ctx,
-    const DecodeExpansionOptions& decode_options);
+    const Input& input,
+    int32_t num_decode_tokens_per_req,
+    int32_t block_size,
+    bool retain_query_blocks = false,
+    std::optional<int32_t> mask_token_id = std::nullopt);
 
 template <typename Params>
-void update_decode_batch_metadata(Params& input_params,
-                                  const DecodeInputOptions& decode_options,
-                                  int32_t num_requests) {
-  input_params.meta.num_sequences = num_requests;
-  input_params.meta.decode_kv_per_request = decode_options.per_request;
-  const int32_t query_width = decode_options.query_width;
-  if (!decode_options.per_request && !decode_options.causal &&
-      input_params.meta.actual_num_sequences > 0) {
-    input_params.meta.actual_num_sequences *= query_width;
-  }
-  input_params.meta.q_max_seq_len =
-      decode_options.per_request ? query_width : 1;
-  input_params.meta.batch_forward_type = BatchForwardType::DECODE;
-}
-
-template <typename Params>
-void build_decode_metadata(Params& input_params,
-                           DecodeBuildBuffers& buf,
-                           const DecodeInputOptions& decode_options);
+void build_decode_metadata(Params& input_params, DecodeBuildBuffers& buf);
 
 template <typename Input>
 void set_token_position_tensors(Input& input,
                                 const std::vector<int32_t>& token_ids,
                                 const std::vector<int32_t>& positions);
 
-void build_idle_decode_input(LlmForwardInput& input,
-                             const DecodeExpansionOptions& decode_options);
-
 template <typename Input>
 void build_decode_input(Input& input,
                         DecodeBuildBuffers& buf,
-                        const DecodeInputOptions& decode_options,
                         const torch::Device& target_device);
 
 }  // namespace xllm

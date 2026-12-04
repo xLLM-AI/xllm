@@ -17,7 +17,25 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include "core/layers/common/attention_metadata_builder.h"
+
 namespace xllm {
+
+std::shared_ptr<layer::AttentionMetadata> build_graph_attention_metadata(
+    const ModelParamsView& params,
+    const ModelArgs& args) {
+  const layer::AttentionMetadataBuildOptions build_options{.skip_cu_seq_lens =
+                                                               true};
+  std::shared_ptr<layer::AttentionMetadata> attn_metadata =
+      std::make_shared<layer::AttentionMetadata>(
+          layer::AttentionMetadataBuilder::build(params,
+                                                 args.enable_mla(),
+                                                 /*attn_mask=*/{},
+                                                 /*device=*/std::nullopt,
+                                                 build_options));
+  attn_metadata->enable_cuda_graph = true;
+  return attn_metadata;
+}
 
 torch::Tensor materialize_graph_speculative_verify_tokens(
     const torch::Tensor& tokens,

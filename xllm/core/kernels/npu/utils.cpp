@@ -99,9 +99,8 @@ void check_tensor_shapes_equal(const torch::Tensor& a,
   }
 }
 
-torch::Tensor expand_kv_heads(const torch::Tensor& tensor,
-                              int64_t num_heads,
-                              int64_t num_kv_heads) {
+torch::Tensor expand_kv_heads(const torch::Tensor& tensor, int64_t num_heads) {
+  const int64_t num_kv_heads = tensor.size(/*dim=*/1);
   if (num_heads == num_kv_heads) {
     return tensor;
   }

@@ -18,7 +18,6 @@ limitations under the License.
 #include <cstdint>
 #include <memory>
 #include <string>
-#include <type_traits>
 #include <vector>
 
 #include "core/framework/batch/batch_input_data.h"
@@ -67,9 +66,8 @@ class ForwardInputFactory final {
   // Reset after allocating/replacing worker cache storage.
   void reset_shared_kv_mapping_tracker();
 
-  // The controller remains owned by LLMEngine and must outlive this factory.
-  void set_eplb_controller(EplbController* controller)
-    requires std::is_same_v<Input, LlmForwardInput>;
+  // The controller remains owned by the engine and must outlive this factory.
+  void set_eplb_controller(EplbController* controller);
 
  private:
   struct PreparationState {
@@ -98,7 +96,7 @@ class ForwardInputFactory final {
   std::vector<std::vector<std::string>> dp_batch_request_ids_;
   std::vector<uint64_t> dp_batch_generations_;
   std::unique_ptr<ThreadPool> threadpool_;
-  EplbController* eplb_controller_ = nullptr;  // Owned by LLMEngine.
+  EplbController* eplb_controller_ = nullptr;  // Owned by the engine.
 };
 
 }  // namespace xllm

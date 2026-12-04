@@ -100,6 +100,7 @@ class DeepseekV4DSparkModelImpl final : public DeepseekV4ModelImpl {
   }
 
   void verify_dspark_weights() const {
+    verify_loaded_weights();
     CHECK(embedding_source_.loaded())
         << "Failed to load DeepSeek-V4 DSpark vocabulary embedding from "
            "mtp.0.embed.weight or embed.weight.";

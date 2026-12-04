@@ -13,10 +13,11 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "executor.h"
+#include "core/runtime/executor.h"
 
 #include "core/framework/config/model_config.h"
-#include "executor_impl_factory.h"
+#include "core/framework/model/causal_vlm.h"
+#include "core/runtime/executor_impl_factory.h"
 #include "platform/device.h"
 #include "platform/platform.h"
 
@@ -29,10 +30,12 @@ Executor::Executor(CausalLM* model,
   if (executor_type.empty()) {
     if (ModelConfig::is_python_model_impl(context.get_model_impl())) {
       executor_type = "python";
-    } else if (options.backend() != "vlm" && options.enable_graph()) {
+    } else if (dynamic_cast<CausalVLM*>(model) == nullptr &&
+               options.enable_graph()) {
       executor_type = Platform::type_str();
     } else {
-      executor_type = options.backend();
+      executor_type =
+          dynamic_cast<CausalVLM*>(model) != nullptr ? "vlm" : "llm";
     }
   }
   impl_ = ExecutorImplFactory::get_instance().create_executor_impl(
