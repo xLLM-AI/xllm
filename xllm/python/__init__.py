@@ -99,6 +99,7 @@ def initialize_runtime() -> None:
                 "quant_lightning_indexer",
                 "quant_lightning_indexer_metadata",
                 "scatter_nd_update",
+                "pool_key_indexer",
                 "quant_matmul",
                 "quant_matmul_out",
                 "quantize_per_tensor",

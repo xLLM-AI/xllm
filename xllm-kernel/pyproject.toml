@@ -12,6 +12,7 @@ requires-python = ">=3.10"
 license = {text = "Apache-2.0"}
 
 # Torch, torch_npu and Triton Ascend come from the matching NPU environment.
+# cann_ops_transformer and its operator libraries are included in CANN 9.3.
 # Do not install a generic Torch wheel over a vendor-specific deployment.
 [tool.setuptools]
 license-files = ["cmake/glog/COPYING"]
