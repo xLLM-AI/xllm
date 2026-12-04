@@ -524,6 +524,9 @@ TYPED_TEST(ForwardInputFactoryTypedTest,
             first_mapping.local_ids,
             std::vector<uint64_t>{static_cast<uint64_t>(local_blocks[0].id())});
         EXPECT_EQ(first_mapping.remote_ids, first_remote_ids);
+        first_chunk[0].process_sample_output(RawForwardOutput{},
+                                             BatchOutputAction::IMMEDIATE);
+        connector.drain_completions();
 
         global_config.cp_size(1).kv_split_size(4);
         BatchGroup second_chunk(1);
