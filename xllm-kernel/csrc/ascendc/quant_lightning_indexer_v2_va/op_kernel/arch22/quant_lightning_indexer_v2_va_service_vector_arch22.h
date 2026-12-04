@@ -2150,8 +2150,8 @@ __aicore__ inline void QLIV2VaVector<QLIV2VaT>::ConsumeCandScoreToken(
   LocalTensor<float> idxTokF =
       tmpBuf_.Get<float>()[4608];  // [512] 逻辑 token 号
   LocalTensor<float> validF = tmpBuf_.Get<float>()[5120];  // [512] 位置有效 0/1
-  LocalTensor<float> penF =
-      tmpBuf_.Get<float>()[5632];  // [512] 1-valid（无效罚分权重）
+  constexpr uint32_t kInvalidScratchOffset = 5632;
+  LocalTensor<float> invalid = tmpBuf_.Get<float>()[kInvalidScratchOffset];
   LocalTensor<float> scaleF =
       tmpBuf_.Get<float>()[6144];  // [512] 去填充后的 kscale
   LocalTensor<half> scalePad =
@@ -2225,10 +2225,7 @@ __aicore__ inline void QLIV2VaVector<QLIV2VaT>::ConsumeCandScoreToken(
                   RoundMode::CAST_NONE,
                   QLIV2VaCommon::CAND_AUX_SCALE_HALVES_PER_TILE);
     PipeBarrier<PIPE_V>();
-    // v10: 无效候选槽位的 staging 是陈旧数据，原始分可能是 NaN 位型；NaN×scale
-    // 仍传播 NaN （排序网络比较恒 false 会沉底，但 ReduceMax 会中毒）。先上界
-    // clamp（minNum 语义 下 NaN → 1e30，有限值不变；无效分随后被 1e30 罚到 0
-    // 以下）。
+    // Keep the raw-score clamp. Invalid slots are masked after scaling.
     Mins(curScore, curScore, 1.0e30f, CAND_TILE_TOKENS);
     PipeBarrier<PIPE_V>();
     // 每 tile 32 个候选块：块内 8 个位置 = 32B，天然满足向量操作的对齐要求。
@@ -2283,15 +2280,15 @@ __aicore__ inline void QLIV2VaVector<QLIV2VaT>::ConsumeCandScoreToken(
                     SELMODE::VSEL_TENSOR_TENSOR_MODE,
                     CAND_TILE_TOKENS);
     PipeBarrier<PIPE_V>();
-    Muls(penF, validF, -1.0f, CAND_TILE_TOKENS);
+    Muls(invalid, validF, -1.0f, CAND_TILE_TOKENS);
     PipeBarrier<PIPE_V>();
-    Adds(penF, penF, 1.0f, CAND_TILE_TOKENS);  // penF = 1 - valid
+    Adds(invalid, invalid, 1.0f, CAND_TILE_TOKENS);  // invalid = 1 - valid
     PipeBarrier<PIPE_V>();
     // 排序索引：有效位置 = 逻辑 token 号，无效位置 = -1（不足 topk 时按 -1
     // 填充输出）
     Mul(idxTokF, idxTokF, validF, CAND_TILE_TOKENS);
     PipeBarrier<PIPE_V>();
-    Sub(idxTokF, idxTokF, penF, CAND_TILE_TOKENS);
+    Sub(idxTokF, idxTokF, invalid, CAND_TILE_TOKENS);
     PipeBarrier<PIPE_V>();
     // v9: 索引直接落到本 tile 缓冲的 idx 半区（与 score 相邻，SortAll 约定
     // layout）
@@ -2301,22 +2298,27 @@ __aicore__ inline void QLIV2VaVector<QLIV2VaT>::ConsumeCandScoreToken(
       AscendC::Cast(idxSlot, idxTokF, RoundMode::CAST_RINT, CAND_TILE_TOKENS);
     }
     PipeBarrier<PIPE_V>();
-    // 分数 = 原始分数 × kscale - 1e30 × (1 - valid)
-    // （无效槽的 scale 已在上游生产侧写 0，见 GatherTokenCandidates 的 v17 注）
     Mul(curScore, curScore, scaleF, CAND_TILE_TOKENS);
     PipeBarrier<PIPE_V>();
-    // v17：缩放后必须再 clamp 一次 —— 无效位置的 raw 先被 NaN-clamp 到
-    // 1e30，若乘上 未 gather 的陈旧 kscale（≤65504）可达 6.5e34，1e31
-    // 惩罚压不住，会以 idx=-1 占位挤进 top-512（仅在"末 tile
-    // 含无效候选块"的形状暴露，且随陈旧数据概率出现）。
-    Mins(curScore, curScore, 1.0e30f, CAND_TILE_TOKENS);
+    // The final candidate block may contain unwritten key scales. Select
+    // negative infinity for invalid lanes before reduction and TopK.
+    AscendC::Duplicate(tmpBuf_.Get<int32_t>()[kInvalidScratchOffset],
+                       QLIV2VaServiceVec::NEG_INF,
+                       CAND_TILE_TOKENS);
     PipeBarrier<PIPE_V>();
-    Muls(penF,
-         penF,
-         1.0e31f,
-         CAND_TILE_TOKENS);  // ≥ clamp 上界 × kscale 上界，保证无效分 < 0
+    AscendC::Select(curScore,
+                    maskA,
+                    curScore,
+                    invalid,
+                    SELMODE::VSEL_TENSOR_TENSOR_MODE,
+                    CAND_TILE_TOKENS);
     PipeBarrier<PIPE_V>();
-    Sub(curScore, curScore, penF, CAND_TILE_TOKENS);
+    AscendC::Select(curScore,
+                    maskB,
+                    curScore,
+                    invalid,
+                    SELMODE::VSEL_TENSOR_TENSOR_MODE,
+                    CAND_TILE_TOKENS);
     PipeBarrier<PIPE_V>();
     // v9: 预取 tile+1（奇偶换槽）。其缓冲的上读者是 tile-1 的
     // SortAll（顺序核已退休），等待≈0 v16: 预取上界用分片区间 tileEnd（越过
