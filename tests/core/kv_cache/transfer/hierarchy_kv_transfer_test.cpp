@@ -295,6 +295,17 @@ void check_host_restore_after_source_reuse(bool fabric) {
   BatchGroup batches(/*dp_size=*/1);
   batches[0].add(&restored, /*allowed_max_token=*/1);
   pool.transfer_blocks(batches);
+  {
+    auto forward = batches[0].prepare_forward_input(model_args);
+    ModelParamsView params(forward.input_params);
+    ASSERT_TRUE(params.meta.requires_host_restore);
+    transfer.set_layer_synchronizer(params);
+    EXPECT_FALSE(params.meta.requires_host_restore);
+    ASSERT_NE(params.parallel.layer_wise_load_synchronizer, nullptr);
+    for (uint32_t layer = 0; layer < kLayers; ++layer) {
+      ASSERT_TRUE(params.synchronize_layer(layer));
+    }
+  }
   pool.drain_prefetch_completions();
   EXPECT_EQ(restored.kv_state().num_cached_blocks(BlockType::KV), 2u);
   for (size_t layer = 0; layer < caches.size(); ++layer) {

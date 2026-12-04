@@ -13,16 +13,21 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "core/kv_cache/prefix/host_prefix_cache.h"
+#include "core/kv_cache/connector/host_kv_connector.h"
 
 #include <folly/executors/InlineExecutor.h>
 
 #include <algorithm>
-#include <unordered_set>
+#include <iterator>
 #include <utility>
 
 #include "core/framework/batch/batch_group.h"
 #include "core/framework/request/sequence.h"
+#include "core/kv_cache/block/block_manager_impl.h"
+#include "core/kv_cache/block/concurrent_block_manager_impl.h"
+#include "core/kv_cache/block/linear_state_block_manager.h"
+#include "core/kv_cache/block/sliding_window_block_manager.h"
+#include "core/kv_cache/manager/kv_cache_manager_options.h"
 
 namespace xllm {
 
@@ -179,18 +184,94 @@ void finalize_host_blocks(bool publish,
 
 }  // namespace
 
-HostPrefixCache::HostPrefixCache(
-    const std::vector<std::unique_ptr<CompositeBlockManager>>& device_managers,
-    std::vector<std::unique_ptr<CompositeBlockManager>> host_managers,
+HostKVConnector::HostKVConnector(
+    MultiDPGroupBlockManager& device_managers,
+    const KVCacheManagerOptions& options,
     std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator)
     : device_managers_(device_managers),
-      host_managers_(std::move(host_managers)),
       transfer_coordinator_(std::move(transfer_coordinator)),
-      pending_loads_(device_managers.size()),
       inflight_loads_(device_managers.size()),
-      pending_writes_(device_managers.size()) {}
+      pending_writes_(device_managers.size()) {
+  const size_t host_pool_count =
+      options.share_fabric_host_storage() ? 1 : device_managers.size();
+  host_managers_.reserve(host_pool_count);
 
-HostPrefixCache::~HostPrefixCache() {
+  std::map<BlockType, uint32_t> host_capacities =
+      options.host_num_blocks_by_type();
+  if (host_capacities.empty() && options.host_num_blocks() > 0) {
+    host_capacities.emplace(BlockType::KV, options.host_num_blocks());
+  }
+
+  for (size_t i = 0; i < host_pool_count; ++i) {
+    CompositeBlockManager::PartitionMap host_partitions;
+    auto& composite = device_managers.at(i);
+    const CompositeBlockManager::LeafCombination combination =
+        composite.leaf_combination();
+    switch (combination) {
+      case CompositeBlockManager::LeafCombination::FLAT_KV:
+      case CompositeBlockManager::LeafCombination::FLAT_KV_LINEAR:
+      case CompositeBlockManager::LeafCombination::SWA_COMPRESSED:
+        break;
+      case CompositeBlockManager::LeafCombination::UNSUPPORTED:
+        CHECK(!options.enable_prefix_cache())
+            << "Unsupported prefix-cache leaf combination";
+        break;
+    }
+    const CompositeBlockManager::LegacyLeafMap& device_leaves =
+        composite.leaf_entries();
+    for (const auto& [type, num_blocks] : host_capacities) {
+      const auto device_leaf_it = device_leaves.find(type);
+      if (device_leaf_it == device_leaves.end() || num_blocks == 0) {
+        continue;
+      }
+      BlockManager::Options host_options =
+          device_leaf_it->second.leaf->options();
+      host_options.num_blocks(num_blocks)
+          .enable_vmm_kvcache(false)
+          .enable_disagg_pd(options.enable_disagg_pd())
+          .enable_kvcache_store(options.enable_kvcache_store())
+          .enable_host_offload(options.enable_host_offload());
+      if (host_options.event_journal()) {
+        KVCacheEventScope scope = host_options.event_scope();
+        scope.medium = "cpu";
+        if (options.share_fabric_host_storage()) {
+          scope.shared_dp_size = static_cast<int32_t>(device_managers.size());
+        }
+        host_options.event_scope(scope);
+      }
+
+      std::unique_ptr<BlockManager> leaf;
+      if (type == BlockType::SWA) {
+        leaf = std::make_unique<SlidingWindowBlockManager>(host_options);
+      } else if (type == BlockType::LINEAR) {
+        leaf = std::make_unique<HostLinearStateBlockManager>(host_options);
+      } else {
+        leaf = std::make_unique<BlockManagerImpl>(host_options);
+      }
+      if (host_options.enable_disagg_pd() ||
+          host_options.enable_kvcache_store() ||
+          host_options.enable_host_offload()) {
+        leaf = std::make_unique<ConcurrentBlockManagerImpl>(std::move(leaf));
+      }
+      const CachePartitionId partition_id = leaf->partition_id();
+      host_partitions.emplace(
+          partition_id,
+          CompositeBlockManager::LeafEntry{std::move(leaf),
+                                           /*participates_in_admission=*/false,
+                                           type});
+    }
+    if (host_partitions.empty()) {
+      host_managers_.emplace_back(nullptr);
+    } else {
+      host_managers_.emplace_back(std::make_unique<CompositeBlockManager>(
+          std::move(host_partitions),
+          composite.options(),
+          CompositeBlockManager::CacheTier::HOST));
+    }
+  }
+}
+
+HostKVConnector::~HostKVConnector() {
   // The scheduler may already have released the requests. Retire late loads
   // without publishing through their borrowed Sequence pointers.
   loading_sequences_.clear();
@@ -209,14 +290,20 @@ HostPrefixCache::~HostPrefixCache() {
   }
 }
 
-void HostPrefixCache::reserve_write(Sequence* sequence, size_t num_tokens) {
+void HostKVConnector::prepare_transfers(
+    Sequence* sequence,
+    size_t num_tokens,
+    size_t restore_tokens,
+    const std::map<BlockType, size_t>& previous_device_cached_blocks) {
   auto* host = host_manager(sequence->dp_rank());
   if (host != nullptr && !host->allocate_sequence(sequence, num_tokens)) {
     host->release_out_of_window_for_sequence(sequence);
   }
+  prepare_load(sequence, restore_tokens, previous_device_cached_blocks);
+  save(sequence);
 }
 
-bool HostPrefixCache::has_pending() const {
+bool HostKVConnector::has_pending() const {
   if (transfers_.has_pending() ||
       std::any_of(host_restore_leases_.begin(),
                   host_restore_leases_.end(),
@@ -234,7 +321,7 @@ bool HostPrefixCache::has_pending() const {
                      [](const auto& queue) { return queue.size_approx() > 0; });
 }
 
-void HostPrefixCache::set_completion_callback(CompletionCallback callback) {
+void HostKVConnector::set_completion_callback(CompletionCallback callback) {
   CompletionCallback notify;
   {
     std::lock_guard<std::mutex> lock(completion_mutex_);
@@ -248,7 +335,7 @@ void HostPrefixCache::set_completion_callback(CompletionCallback callback) {
   }
 }
 
-void HostPrefixCache::drain_completions() {
+void HostKVConnector::drain_completions() {
   std::deque<LoadCompletion> loads;
   std::deque<WriteCompletion> writes;
   {
@@ -268,14 +355,14 @@ void HostPrefixCache::drain_completions() {
   }
 }
 
-void HostPrefixCache::release_match(Sequence* sequence) {
+void HostKVConnector::release_match(Sequence* sequence) {
   CHECK(sequence != nullptr);
   KVCacheState& host_state = sequence->host_kv_state();
   host_state.reset();
   sequence->clear_host_cache_match();
 }
 
-void HostPrefixCache::trim(Sequence* sequence,
+void HostKVConnector::trim(Sequence* sequence,
                            const HostCacheRestorePoint& selected_restore) {
   CHECK(sequence != nullptr);
   const int32_t dp_rank = sequence->dp_rank();
@@ -286,8 +373,8 @@ void HostPrefixCache::trim(Sequence* sequence,
   CHECK_LE(hbm_state.kv_cache_tokens_num(), restore_tokens);
   CHECK_LE(restore_tokens, matched_tokens);
 
-  const auto* composite = device_managers_[dp_rank].get();
-  for (const auto& [type, entry] : composite->leaf_entries()) {
+  const auto& composite = device_managers_.at(dp_rank);
+  for (const auto& [type, entry] : composite.leaf_entries()) {
     if (type == BlockType::EMBEDDING || type == BlockType::LINEAR) {
       continue;
     }
@@ -317,7 +404,7 @@ void HostPrefixCache::trim(Sequence* sequence,
   sequence->set_host_cache_restore(restore_tokens, selected_restore.copy_units);
 }
 
-void HostPrefixCache::prepare_load(
+void HostKVConnector::prepare_load(
     Sequence* sequence,
     size_t restore_tokens,
     const std::map<BlockType, size_t>& previous_device_cached_blocks) {
@@ -327,22 +414,19 @@ void HostPrefixCache::prepare_load(
   const auto* host = host_manager(dp_rank);
   const bool already_restoring = is_loading(sequence);
   std::vector<Block> restore_blocks;
+  std::vector<BlockTransferInfo> mappings;
   if (host != nullptr && !already_restoring) {
     const size_t host_cached_tokens = host_state.kv_cache_tokens_num();
     const size_t hbm_cached_tokens = hbm_state.kv_cache_tokens_num();
     if (host_cached_tokens > hbm_cached_tokens) {
-      std::vector<PendingLoadTransfer>& load_infos = pending_loads_[dp_rank];
       const auto queue_restore =
           [&](const Block& host_block, Block& hbm_block, BlockType type) {
             hbm_block.set_hash_value(host_block.get_immutable_hash_value());
-            load_infos.emplace_back(PendingLoadTransfer{
-                sequence,
-                restore_tokens,
-                BlockTransferInfo(host_block.id(),
+            mappings.emplace_back(host_block.id(),
                                   hbm_block.id(),
                                   host_block.get_immutable_hash_value(),
                                   TransferType::H2D,
-                                  type)});
+                                  type);
             restore_blocks.emplace_back(host_block);
             restore_blocks.emplace_back(hbm_block);
           };
@@ -393,7 +477,7 @@ void HostPrefixCache::prepare_load(
         if (end_block > begin_block) {
           restore_blocks.reserve(restore_blocks.size() +
                                  2 * (end_block - begin_block));
-          load_infos.reserve(load_infos.size() + end_block - begin_block);
+          mappings.reserve(mappings.size() + end_block - begin_block);
         }
         for (size_t block_index = begin_block; block_index < end_block;
              ++block_index) {
@@ -412,7 +496,8 @@ void HostPrefixCache::prepare_load(
   }
   auto lease = sequence->retain_host_restore_blocks(std::move(restore_blocks));
   if (lease != nullptr) {
-    loading_sequences_.emplace(sequence, lease);
+    loading_sequences_.emplace(
+        sequence, SequenceLoad{restore_tokens, lease, std::move(mappings)});
     std::erase_if(host_restore_leases_,
                   [](const auto& prior) { return prior.expired(); });
     host_restore_leases_.reserve(host_restore_leases_.size() + 1);
@@ -423,16 +508,16 @@ void HostPrefixCache::prepare_load(
   sequence->clear_host_cache_match();
 }
 
-void HostPrefixCache::match(Sequence* sequence) {
+void HostKVConnector::match(Sequence* sequence) {
   CHECK(sequence != nullptr);
   if (!needs_match(sequence)) {
     return;
   }
 
   const int32_t dp_rank = sequence->dp_rank();
-  auto* composite = device_managers_[dp_rank].get();
+  auto& composite = device_managers_.at(dp_rank);
   if (sequence->stage() == SequenceStage::DECODE) {
-    composite->allocate_shared_for_sequence(sequence);
+    composite.allocate_shared_for_sequence(sequence);
     return;
   }
 
@@ -441,17 +526,17 @@ void HostPrefixCache::match(Sequence* sequence) {
   auto* host = host_manager(dp_rank);
   if (host == nullptr) {
     if (!hbm_state.prefix_cache_matched()) {
-      composite->allocate_shared_for_sequence(sequence);
+      composite.allocate_shared_for_sequence(sequence);
     }
     host_state.set_prefix_cache_matched();
     sequence->clear_host_cache_match();
     return;
   }
 
-  if (composite->leaf_combination() ==
+  if (composite.leaf_combination() ==
       CompositeBlockManager::LeafCombination::FLAT_KV_LINEAR) {
     if (!hbm_state.prefix_cache_matched()) {
-      composite->allocate_shared_for_sequence(sequence);
+      composite.allocate_shared_for_sequence(sequence);
     }
     if (!host_state.prefix_cache_matched()) {
       host->allocate_shared_for_sequence(sequence);
@@ -463,7 +548,7 @@ void HostPrefixCache::match(Sequence* sequence) {
     sequence->clear_host_cache_match();
     if (host_tokens > hbm_tokens) {
       const size_t copy_unit_tokens =
-          composite->leaf_of(BlockType::KV)->block_size();
+          composite.leaf_of(BlockType::KV)->block_size();
       sequence->set_host_cache_match(
           host_tokens, (host_tokens - hbm_tokens) / copy_unit_tokens);
     }
@@ -474,7 +559,7 @@ void HostPrefixCache::match(Sequence* sequence) {
   std::vector<ProbeResult> host_probes;
 
   if (hbm_state.prefix_cache_matched()) {
-    for (const auto& [type, entry] : composite->leaf_entries()) {
+    for (const auto& [type, entry] : composite.leaf_entries()) {
       if (!entry.supports_prefix_cache) {
         continue;
       }
@@ -482,7 +567,7 @@ void HostPrefixCache::match(Sequence* sequence) {
           ProbeResult{type, entry.leaf, hbm_state.take_blocks(type)});
     }
   } else {
-    hbm_probes = composite->probe_prefix_cache(*sequence);
+    hbm_probes = composite.probe_prefix_cache(*sequence);
   }
 
   if (host_state.prefix_cache_matched()) {
@@ -497,7 +582,7 @@ void HostPrefixCache::match(Sequence* sequence) {
     host_probes = host->probe_prefix_cache(*sequence);
   }
 
-  const PrefixMatch match = trim_shared_probes(composite->leaf_combination(),
+  const PrefixMatch match = trim_shared_probes(composite.leaf_combination(),
                                                hbm_probes,
                                                host_probes,
                                                sequence->tokens().size(),
@@ -528,21 +613,21 @@ void HostPrefixCache::match(Sequence* sequence) {
   }
 }
 
-HostCacheRestorePoint HostPrefixCache::select_load(
+HostCacheRestorePoint HostKVConnector::select_load(
     Sequence* sequence,
     size_t max_copy_units) const {
   CHECK(sequence != nullptr);
   const size_t restore_tokens = sequence->kv_cache_tokens_num();
 
   const int32_t dp_rank = sequence->dp_rank();
-  const auto* composite = device_managers_[dp_rank].get();
+  const auto& composite = device_managers_.at(dp_rank);
   const bool is_swa_compressed =
-      composite->leaf_combination() ==
+      composite.leaf_combination() ==
       CompositeBlockManager::LeafCombination::SWA_COMPRESSED;
   const BlockType unit_type =
       is_swa_compressed ? BlockType::C128 : BlockType::KV;
-  const auto unit_leaf = composite->leaf_entries().find(unit_type);
-  CHECK(unit_leaf != composite->leaf_entries().end());
+  const auto unit_leaf = composite.leaf_entries().find(unit_type);
+  CHECK(unit_leaf != composite.leaf_entries().end());
   const size_t copy_unit_tokens = unit_leaf->second.leaf->block_size();
   const size_t restore_units = restore_tokens / copy_unit_tokens;
   const size_t hbm_cached_units = std::min(
@@ -559,10 +644,10 @@ HostCacheRestorePoint HostPrefixCache::select_load(
   size_t selected_copy_units =
       selected_tokens / copy_unit_tokens - hbm_cached_units;
 
-  if (composite->leaf_combination() ==
+  if (composite.leaf_combination() ==
       CompositeBlockManager::LeafCombination::FLAT_KV_LINEAR) {
     const size_t checkpoint_stride =
-        composite->leaf_of(BlockType::LINEAR)->block_size();
+        composite.leaf_of(BlockType::LINEAR)->block_size();
     const Slice<Block> checkpoints =
         sequence->host_kv_state().blocks(BlockType::LINEAR);
     const RecurrentCacheRestore recurrent(checkpoint_stride, copy_unit_tokens);
@@ -582,8 +667,8 @@ HostCacheRestorePoint HostPrefixCache::select_load(
                                  /*copy_units=*/selected_copy_units};
   }
 
-  const auto swa_leaf = composite->leaf_entries().find(BlockType::SWA);
-  CHECK(swa_leaf != composite->leaf_entries().end());
+  const auto swa_leaf = composite.leaf_entries().find(BlockType::SWA);
+  CHECK(swa_leaf != composite.leaf_entries().end());
   const size_t swa_block_size = swa_leaf->second.leaf->block_size();
   const size_t blocks_per_window = static_cast<size_t>(
       swa_leaf->second.leaf->options().swa_blocks_per_seq());
@@ -602,8 +687,8 @@ HostCacheRestorePoint HostPrefixCache::select_load(
                                /*copy_units=*/selected_copy_units};
 }
 
-bool HostPrefixCache::needs_match(Sequence* sequence) const {
-  if (!device_managers_.front()->options().enable_prefix_cache() ||
+bool HostKVConnector::needs_match(Sequence* sequence) const {
+  if (!device_managers_.at(0).options().enable_prefix_cache() ||
       sequence == nullptr) {
     return false;
   }
@@ -627,7 +712,7 @@ bool HostPrefixCache::needs_match(Sequence* sequence) const {
   return !sequence->host_kv_state().prefix_cache_matched();
 }
 
-void HostPrefixCache::complete_load(const LoadCompletion& completion) {
+void HostKVConnector::complete_load(const LoadCompletion& completion) {
   CHECK(completion.success)
       << "Host KV restore failed: dp_rank=" << completion.dp_rank
       << ", batch_id=" << completion.batch_id;
@@ -636,46 +721,30 @@ void HostPrefixCache::complete_load(const LoadCompletion& completion) {
   CHECK(batch != per_dp.end());
   std::vector<LoadingSequence> restored = std::move(batch->second);
   per_dp.erase(batch);
-  auto* composite = device_managers_[completion.dp_rank].get();
+  auto& composite = device_managers_.at(completion.dp_rank);
   for (const LoadingSequence& restore : restored) {
     auto active = loading_sequences_.find(restore.sequence);
     if (active == loading_sequences_.end() ||
-        active->second.lock() != restore.lease) {
+        active->second.lease.lock() != restore.lease) {
       continue;
     }
     loading_sequences_.erase(active);
     // Input construction can already have advanced the cursor for an
     // unfinished forward while schedule overlap drains this completion.
-    composite->publish_prefix_up_to(restore.sequence, restore.restore_tokens);
+    composite.publish_prefix_up_to(restore.sequence, restore.restore_tokens);
   }
 }
 
-void HostPrefixCache::submit_loads(int32_t dp_rank, uint64_t batch_id) {
-  auto& pending_loads = pending_loads_[dp_rank];
-  CHECK(!pending_loads.empty());
+void HostKVConnector::submit_loads(
+    int32_t dp_rank,
+    uint64_t batch_id,
+    std::vector<BlockTransferInfo> transfer_infos,
+    std::vector<LoadingSequence> restoring) {
   CHECK(transfer_coordinator_ != nullptr);
-  auto [batch, inserted] = inflight_loads_[dp_rank].try_emplace(batch_id);
+  const bool inserted = inflight_loads_[dp_rank]
+                            .try_emplace(batch_id, std::move(restoring))
+                            .second;
   CHECK(inserted) << "Duplicate Host restore batch id " << batch_id;
-  std::vector<LoadingSequence>& restoring = batch->second;
-  restoring.reserve(loading_sequences_.size());
-  std::unordered_set<Sequence*> retained_sequences;
-  retained_sequences.reserve(loading_sequences_.size());
-  std::vector<BlockTransferInfo> transfer_infos;
-  transfer_infos.reserve(pending_loads.size());
-  for (PendingLoadTransfer& pending : pending_loads) {
-    // Each sequence contributes several blocks, but its lease is retained
-    // once per dispatched batch and survives cancellation or batch retirement.
-    if (retained_sequences.insert(pending.sequence).second) {
-      auto active = loading_sequences_.find(pending.sequence);
-      CHECK(active != loading_sequences_.end());
-      auto lease = active->second.lock();
-      CHECK(lease != nullptr);
-      restoring.emplace_back(LoadingSequence{
-          pending.sequence, pending.restore_tokens, std::move(lease)});
-    }
-    transfer_infos.emplace_back(std::move(pending.transfer_info));
-  }
-  pending_loads.clear();
 
   std::shared_ptr<KVTransferTracker::Completion> tracked = transfers_.track();
   const size_t expected_count = transfer_infos.size();
@@ -708,32 +777,52 @@ void HostPrefixCache::submit_loads(int32_t dp_rank, uint64_t batch_id) {
       .ensure([tracked = std::move(tracked)]() mutable { tracked.reset(); });
 }
 
-bool HostPrefixCache::is_loading(Sequence* sequence) const {
+bool HostKVConnector::is_loading(Sequence* sequence) const {
   return loading_sequences_.contains(sequence);
 }
 
-bool HostPrefixCache::cancel_load(Sequence* sequence) {
-  auto& pending = pending_loads_[sequence->dp_rank()];
-  const size_t count = pending.size();
-  std::erase_if(pending, [sequence](const PendingLoadTransfer& load) {
-    return load.sequence == sequence;
-  });
-  return loading_sequences_.erase(sequence) > 0 || pending.size() != count;
+bool HostKVConnector::cancel_load(Sequence* sequence) {
+  return loading_sequences_.erase(sequence) != 0;
 }
 
-void HostPrefixCache::submit_loads(BatchGroup& batches) {
-  for (size_t rank = 0; rank < pending_loads_.size(); ++rank) {
-    if (pending_loads_[rank].empty()) {
-      continue;
+void HostKVConnector::submit_for_batch(BatchGroup& batches) {
+  if (loading_sequences_.empty()) {
+    return;
+  }
+  for (size_t rank = 0; rank < batches.size(); ++rank) {
+    Batch& batch = batches[rank];
+    std::vector<BlockTransferInfo> mappings;
+    std::vector<LoadingSequence> restoring;
+    for (Sequence* sequence : batch.sequence_plan().sequences()) {
+      auto it = loading_sequences_.find(sequence);
+      if (it == loading_sequences_.end() || it->second.mappings.empty()) {
+        continue;
+      }
+      SequenceLoad& load = it->second;
+      auto lease = load.lease.lock();
+      CHECK(lease != nullptr);
+      restoring.emplace_back(
+          LoadingSequence{sequence, load.restore_tokens, std::move(lease)});
+      if (mappings.empty()) {
+        mappings.swap(load.mappings);
+      } else {
+        mappings.insert(mappings.end(),
+                        std::make_move_iterator(load.mappings.begin()),
+                        std::make_move_iterator(load.mappings.end()));
+        load.mappings.clear();
+      }
     }
-    CHECK_LT(rank, batches.size())
-        << "Missing batch for pending H2D transfer at dp_rank=" << rank;
-    batches[rank].set_batch_id();
-    submit_loads(static_cast<int32_t>(rank), batches[rank].batch_id());
+    if (!mappings.empty()) {
+      batch.require_host_restore();
+      submit_loads(static_cast<int32_t>(rank),
+                   batch.batch_id(),
+                   std::move(mappings),
+                   std::move(restoring));
+    }
   }
 }
 
-void HostPrefixCache::save(Sequence* sequence) {
+void HostKVConnector::save(Sequence* sequence) {
   if (is_loading(sequence)) {
     return;
   }
@@ -816,7 +905,7 @@ void HostPrefixCache::save(Sequence* sequence) {
   }
 }
 
-void HostPrefixCache::submit_writes() {
+void HostKVConnector::submit_pending() {
   for (size_t rank = 0; rank < pending_writes_.size(); ++rank) {
     const size_t queued = pending_writes_[rank].size_approx();
     std::vector<BlockTransferInfo> transfer_infos;

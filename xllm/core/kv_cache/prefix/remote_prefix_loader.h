@@ -23,7 +23,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/kv_cache/block/composite_block_manager.h"
-#include "core/kv_cache/prefix/host_prefix_cache.h"
+#include "core/kv_cache/connector/host_kv_connector.h"
 #include "core/kv_cache/transfer/kv_transfer_completion.h"
 #include "core/kv_cache/transfer/kv_transfer_coordinator_base.h"
 
@@ -40,7 +40,7 @@ class RemotePrefixLoader final {
   using CompletionCallback = std::function<void()>;
 
   RemotePrefixLoader(
-      HostPrefixCache& host_cache,
+      HostKVConnector& host_cache,
       std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator);
   ~RemotePrefixLoader();
 
@@ -70,7 +70,7 @@ class RemotePrefixLoader final {
   void complete(PrefetchCompletion completion);
   void quarantine(PrefetchOperation& operation);
 
-  HostPrefixCache& host_cache_;
+  HostKVConnector& host_cache_;
   std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator_;
   // Unknown remote writes keep their destinations reserved until teardown and
   // disable subsequent Store reads on the affected DP rank.
