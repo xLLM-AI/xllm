@@ -15,17 +15,18 @@ limitations under the License.
 
 #pragma once
 
-#include <cstdint>
-#include <optional>
+#include <memory>
+
+#include "core/kv_cache/transfer/vmm_kv_transfer_provider.h"
 
 namespace xllm {
 
-// Byte bases of one block in the shared physical-page pool mapping. Each role
-// uses its own block geometry. INDEX is absent on layers that do not own it.
-struct VirtualKVBlockGlobalOffsets {
-  uint64_t k_offset = 0;
-  uint64_t v_offset = 0;
-  std::optional<uint64_t> index_offset;
-};
+class GlobalVirtualMemoryRegion;
+class VmmKVRegistry;
+
+// The registry and global region must outlive the provider.
+std::unique_ptr<VmmKVTransferProvider> create_vmm_kv_transfer_provider(
+    VmmKVRegistry& registry,
+    GlobalVirtualMemoryRegion& region);
 
 }  // namespace xllm

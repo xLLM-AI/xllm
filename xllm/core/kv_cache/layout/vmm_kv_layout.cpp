@@ -93,9 +93,9 @@ VmmKVLayout::VmmKVLayout(const KVCacheCapacity& capacity,
   const size_t element_size = torch::elementSize(dtype);
   tensor_block_bytes_.reserve(3);
   tensor_counts_.reserve(3);
-  tensor_block_bytes_.emplace_back(VirtualKVPageLayout::tensor_block_bytes(
+  tensor_block_bytes_.emplace_back(VmmKVPageLayout::tensor_block_bytes(
       shape.key_cache_shape(), element_size));
-  tensor_block_bytes_.emplace_back(VirtualKVPageLayout::tensor_block_bytes(
+  tensor_block_bytes_.emplace_back(VmmKVPageLayout::tensor_block_bytes(
       shape.value_cache_shape(), element_size));
   tensor_counts_.assign(2, full_attention_layers);
   if (shape.has_index_cache_shape()) {
@@ -104,7 +104,7 @@ VmmKVLayout::VmmKVLayout(const KVCacheCapacity& capacity,
     CHECK_EQ(shape.index_cache_shape().front(),
              shape.key_cache_shape().front());
     if (indexer_count > 0) {
-      tensor_block_bytes_.emplace_back(VirtualKVPageLayout::tensor_block_bytes(
+      tensor_block_bytes_.emplace_back(VmmKVPageLayout::tensor_block_bytes(
           shape.index_cache_shape(), element_size));
       tensor_counts_.emplace_back(indexer_count);
     }
@@ -123,8 +123,8 @@ void VmmKVLayout::append(VmmKVLayout layout) {
                         layout.tensor_counts_.end());
 }
 
-VirtualKVPageLayout VmmKVLayout::page_layout(size_t page_size) const {
-  return VirtualKVPageLayout(tensor_block_bytes_, page_size);
+VmmKVPageLayout VmmKVLayout::page_layout(size_t page_size) const {
+  return VmmKVPageLayout(tensor_block_bytes_, page_size);
 }
 
 size_t VmmKVLayout::physical_pages(size_t page_size) const {

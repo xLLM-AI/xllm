@@ -150,7 +150,7 @@ class HostOffloadPageAllocator final : public VmmKVPageAllocator {
   bool is_initialized() const override { return true; }
   void start_prealloc_thread(const std::string& /*model_id*/) override {}
 
-  std::unique_ptr<VirtualKVPageState> alloc_kv_cache_page(
+  std::unique_ptr<VmmKVPageState> alloc_kv_cache_page(
       const std::string& /*model_id*/,
       int32_t /*dp_rank*/) override {
     for (size_t index = 0; index < max_pages_; ++index) {
@@ -159,7 +159,7 @@ class HostOffloadPageAllocator final : public VmmKVPageAllocator {
         continue;
       }
       ++mapping_count_;
-      return std::make_unique<VirtualKVPageState>(page_id, page_size());
+      return std::make_unique<VmmKVPageState>(page_id, page_size());
     }
     return nullptr;
   }

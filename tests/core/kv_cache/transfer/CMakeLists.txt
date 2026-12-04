@@ -116,17 +116,17 @@ cc_test(
 if(USE_NPU)
   cc_test(
     NAME
-      virtual_hierarchy_kv_transfer_test
+      vmm_hierarchy_kv_transfer_test
     SRCS
-      virtual_hierarchy_kv_transfer_test.cpp
+      vmm_hierarchy_kv_transfer_test.cpp
     DEPS
       :kv_transfer
-      :virtual_memory_kv_cache_storage
+      :vmm_kv_cache_storage
       GTest::gtest_main
   )
   set_tests_properties(
-    VirtualHierarchyKVTransferTest.RestoresVirtualKVAfterSourcePagesAreUnmapped
-    VirtualHierarchyKVTransferTest.RestoresVirtualMLAAndIndexAfterSourcePagesAreUnmapped
+    VmmHierarchyKVTransferTest.RestoresVirtualKVAfterSourcePagesAreUnmapped
+    VmmHierarchyKVTransferTest.RestoresVirtualMLAAndIndexAfterSourcePagesAreUnmapped
     PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE
   )
 endif()

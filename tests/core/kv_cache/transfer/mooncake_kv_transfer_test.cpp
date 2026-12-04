@@ -42,7 +42,7 @@ limitations under the License.
 #include "core/kv_cache/layout/kv_cache_capacity.h"
 #include "core/kv_cache/layout/kv_cache_shape.h"
 #include "core/kv_cache/transfer/kv_transfer.h"
-#include "core/kv_cache/transfer/virtual_kv_transfer_memory_provider.h"
+#include "core/kv_cache/transfer/vmm_kv_transfer_provider.h"
 #include "platform/device.h"
 #include "platform/platform.h"
 #include "util/net.h"
@@ -201,7 +201,7 @@ class RecordingMooncakeTransferEngine final : public MooncakeKVTransferEngine {
   }
 
   bool move_memory_regions_with_session(const std::string& remote_addr,
-                                        const VirtualKVPullSession& session,
+                                        const VmmKVPullSession& session,
                                         const std::vector<ByteRegion>& regions,
                                         MoveOpcode opcode) override {
     if (before_session_move) {
@@ -236,7 +236,7 @@ class RecordingMooncakeTransferEngine final : public MooncakeKVTransferEngine {
       const std::vector<uint64_t>& block_ids,
       WorkerCacheLayoutManifest* manifest,
       std::vector<VirtualKVCacheLayerGlobalOffsets>* layer_offsets,
-      VirtualKVPullSession* session = nullptr) override {
+      VmmKVPullSession* session = nullptr) override {
     virtual_offset_queries.emplace_back(
         VirtualOffsetQuery{src_cluster_id, src_addr, block_ids});
     if (use_native_virtual_offsets) {
@@ -328,20 +328,19 @@ struct SharedTransferMemoryState {
   bool fully_resident = true;
   std::unordered_map<uint64_t, std::pair<uint64_t, uint64_t>> block_offsets;
   std::vector<MemoryProviderOffsetQuery> offset_queries;
-  std::unordered_map<uint64_t, VirtualKVBlockGlobalOffsets> role_offsets;
+  std::unordered_map<uint64_t, VmmKVBlockGlobalOffsets> role_offsets;
   std::unordered_map<int64_t,
-                     std::unordered_map<uint64_t, VirtualKVBlockGlobalOffsets>>
+                     std::unordered_map<uint64_t, VmmKVBlockGlobalOffsets>>
       layer_role_offsets;
 };
 
-class RecordingVirtualKVTransferMemoryProvider final
-    : public VirtualKVTransferMemoryProvider {
+class RecordingVmmKVTransferProvider final : public VmmKVTransferProvider {
  public:
-  explicit RecordingVirtualKVTransferMemoryProvider(
+  explicit RecordingVmmKVTransferProvider(
       std::shared_ptr<SharedTransferMemoryState> state)
       : state_(std::move(state)) {}
 
-  VirtualKVTransferMemoryRegion memory_region() const override {
+  VmmKVTransferRegion memory_region() const override {
     return {state_->backing.data(),
             state_->backing.size(),
             state_,
@@ -349,7 +348,7 @@ class RecordingVirtualKVTransferMemoryProvider final
             state_->fully_resident};
   }
 
-  std::optional<VirtualKVBlockGlobalOffsets> get_global_offsets_for_block(
+  std::optional<VmmKVBlockGlobalOffsets> get_global_offsets_for_block(
       const std::string& model_id,
       int64_t layer_id,
       uint64_t block_id) const override {
@@ -359,7 +358,7 @@ class RecordingVirtualKVTransferMemoryProvider final
     if (layer_it != state_->layer_role_offsets.end()) {
       const auto block_it = layer_it->second.find(block_id);
       return block_it != layer_it->second.end()
-                 ? std::optional<VirtualKVBlockGlobalOffsets>(block_it->second)
+                 ? std::optional<VmmKVBlockGlobalOffsets>(block_it->second)
                  : std::nullopt;
     }
     const auto it = state_->role_offsets.find(block_id);
@@ -388,8 +387,7 @@ class RecordingVirtualKVTransferMemoryProvider final
   std::shared_ptr<SharedTransferMemoryState> state_;
 };
 
-void register_virtual_memory_transfer_cache(
-    MooncakeVirtualKVTransfer& transfer) {
+void register_vmm_transfer_cache(MooncakeVmmKVTransfer& transfer) {
   proto::KVCacheShape proto_shape;
   proto_shape.add_key_cache_shape(4);
   proto_shape.add_key_cache_shape(2);
@@ -404,19 +402,19 @@ void register_virtual_memory_transfer_cache(
   transfer.register_kv_cache(caches, shape, torch::kFloat32);
 }
 
-TEST(MooncakeVirtualKVTransferTest, EachAdapterReceivesBufferMetadataAndLease) {
+TEST(MooncakeVmmKVTransferTest, EachAdapterReceivesBufferMetadataAndLease) {
   auto shared_state = std::make_shared<SharedTransferMemoryState>();
-  MooncakeVirtualKVTransfer first_transfer(
+  MooncakeVmmKVTransfer first_transfer(
       /*device_id=*/0,
       /*listen_port=*/0,
       torch::Device(torch::kCPU),
-      std::make_unique<RecordingVirtualKVTransferMemoryProvider>(shared_state));
+      std::make_unique<RecordingVmmKVTransferProvider>(shared_state));
   auto first_engine = std::make_unique<RecordingMooncakeTransferEngine>(
       /*listen_port=*/0, torch::Device(torch::kCPU));
   RecordingMooncakeTransferEngine* first_engine_ptr = first_engine.get();
   first_transfer.mooncake_te_ = std::move(first_engine);
 
-  register_virtual_memory_transfer_cache(first_transfer);
+  register_vmm_transfer_cache(first_transfer);
 
   ASSERT_EQ(first_engine_ptr->registered_addrs.size(), 1U);
   EXPECT_EQ(first_engine_ptr->registered_addrs[0],
@@ -430,17 +428,17 @@ TEST(MooncakeVirtualKVTransferTest, EachAdapterReceivesBufferMetadataAndLease) {
   ASSERT_EQ(first_engine_ptr->registered_lifetimes.size(), 1U);
   EXPECT_EQ(first_engine_ptr->registered_lifetimes[0], shared_state);
 
-  MooncakeVirtualKVTransfer second_transfer(
+  MooncakeVmmKVTransfer second_transfer(
       /*device_id=*/0,
       /*listen_port=*/0,
       torch::Device(torch::kCPU),
-      std::make_unique<RecordingVirtualKVTransferMemoryProvider>(shared_state));
+      std::make_unique<RecordingVmmKVTransferProvider>(shared_state));
   auto second_engine = std::make_unique<RecordingMooncakeTransferEngine>(
       /*listen_port=*/0, torch::Device(torch::kCPU));
   RecordingMooncakeTransferEngine* second_engine_ptr = second_engine.get();
   second_transfer.mooncake_te_ = std::move(second_engine);
 
-  register_virtual_memory_transfer_cache(second_transfer);
+  register_vmm_transfer_cache(second_transfer);
 
   EXPECT_EQ(second_engine_ptr->registered_addrs,
             first_engine_ptr->registered_addrs);
@@ -452,16 +450,16 @@ TEST(MooncakeVirtualKVTransferTest, EachAdapterReceivesBufferMetadataAndLease) {
   EXPECT_EQ(second_engine_ptr->registered_lifetimes[0], shared_state);
 }
 
-TEST(MooncakeVirtualKVTransferDeathTest,
+TEST(MooncakeVmmKVTransferDeathTest,
      RejectsSparseArenaBeforeRegisteringReservedAddresses) {
   GTEST_FLAG_SET(death_test_style, "threadsafe");
   auto state = std::make_shared<SharedTransferMemoryState>();
   state->fully_resident = false;
-  MooncakeVirtualKVTransfer transfer(
+  MooncakeVmmKVTransfer transfer(
       /*device_id=*/0,
       /*listen_port=*/0,
       torch::Device(torch::kCPU),
-      std::make_unique<RecordingVirtualKVTransferMemoryProvider>(state));
+      std::make_unique<RecordingVmmKVTransferProvider>(state));
   auto engine = std::make_unique<RecordingMooncakeTransferEngine>(
       /*listen_port=*/0, torch::Device(torch::kCPU));
   // If registration is attempted before the residency guard, its different
@@ -470,11 +468,11 @@ TEST(MooncakeVirtualKVTransferDeathTest,
   engine->registration_result = false;
   transfer.mooncake_te_ = std::move(engine);
 
-  EXPECT_DEATH(register_virtual_memory_transfer_cache(transfer),
+  EXPECT_DEATH(register_vmm_transfer_cache(transfer),
                "requires a fully resident global arena");
 }
 
-TEST(MooncakeVirtualKVTransferTest,
+TEST(MooncakeVmmKVTransferTest,
      RegistersUnequalMlaRolesWithSparseIndexOwnership) {
   constexpr size_t kPageSize = 2 * 1024 * 1024;
   constexpr int64_t kBlockCount = 4;
@@ -483,11 +481,11 @@ TEST(MooncakeVirtualKVTransferTest,
   auto state = std::make_shared<SharedTransferMemoryState>();
   state->page_size = kPageSize;
   state->backing.resize(8 * kPageSize);
-  MooncakeVirtualKVTransfer transfer(
+  MooncakeVmmKVTransfer transfer(
       /*device_id=*/0,
       /*listen_port=*/0,
       torch::Device(torch::kCPU),
-      std::make_unique<RecordingVirtualKVTransferMemoryProvider>(state));
+      std::make_unique<RecordingVmmKVTransferProvider>(state));
   auto engine = std::make_unique<RecordingMooncakeTransferEngine>(
       /*listen_port=*/0, torch::Device(torch::kCPU));
   RecordingMooncakeTransferEngine* engine_observer = engine.get();
@@ -598,7 +596,7 @@ TEST(MooncakeVirtualKVTransferTest,
   EXPECT_TRUE(state->offset_queries.empty());
 }
 
-TEST(MooncakeVirtualKVTransferTest,
+TEST(MooncakeVmmKVTransferTest,
      MoveMemoryRegionsWithSessionRequiresActivePeer) {
   MooncakeKVTransferEngine engine(/*listen_port=*/0,
                                   torch::Device(torch::kCPU));
@@ -606,7 +604,7 @@ TEST(MooncakeVirtualKVTransferTest,
   region.length = 1;
   EXPECT_FALSE(engine.move_memory_regions_with_session(
       "source",
-      VirtualKVPullSession(),
+      VmmKVPullSession(),
       {region},
       MooncakeTransferEngine::MoveOpcode::READ));
 }
@@ -621,11 +619,11 @@ class MooncakeVirtualKVCachePullTest : public testing::Test {
     state_ = std::make_shared<SharedTransferMemoryState>();
     state_->page_size = kPageBytes;
     state_->backing.resize(10 * kPageBytes);
-    transfer_ = std::make_unique<MooncakeVirtualKVTransfer>(
+    transfer_ = std::make_unique<MooncakeVmmKVTransfer>(
         /*device_id=*/0,
         /*listen_port=*/0,
         torch::Device(torch::kCPU),
-        std::make_unique<RecordingVirtualKVTransferMemoryProvider>(state_));
+        std::make_unique<RecordingVmmKVTransferProvider>(state_));
     auto engine = std::make_unique<RecordingMooncakeTransferEngine>(
         /*listen_port=*/0, torch::Device(torch::kCPU));
     engine_ = engine.get();
@@ -689,7 +687,7 @@ class MooncakeVirtualKVCachePullTest : public testing::Test {
       for (size_t index = 0; index < mapping_.local_ids.size(); ++index) {
         const uint64_t local_id = mapping_.local_ids[index];
         const uint64_t remote_id = mapping_.remote_ids[index];
-        VirtualKVBlockGlobalOffsets local_offsets;
+        VmmKVBlockGlobalOffsets local_offsets;
         local_offsets.k_offset =
             static_cast<uint64_t>(layer_id * 3) * kPageBytes +
             local_id * 128 * 1024;
@@ -775,7 +773,7 @@ class MooncakeVirtualKVCachePullTest : public testing::Test {
   }
 
   std::shared_ptr<SharedTransferMemoryState> state_;
-  std::unique_ptr<MooncakeVirtualKVTransfer> transfer_;
+  std::unique_ptr<MooncakeVmmKVTransfer> transfer_;
   RecordingMooncakeTransferEngine* engine_ = nullptr;
   KVTransferMapping mapping_;
 };
@@ -852,18 +850,17 @@ TEST_F(MooncakeVirtualKVCachePullTest,
 }
 
 #if defined(USE_NPU)
-TEST(MooncakeVirtualKVTransferTest,
+TEST(MooncakeVmmKVTransferTest,
      FactoryRejectsVirtualMemoryWithoutModelIdentity) {
   auto state = std::make_shared<SharedTransferMemoryState>();
   const Device device{torch::Device(torch::kCPU)};
-  EXPECT_EQ(
-      KVTransferFactory::create(
-          /*transfer_listen_port=*/0,
-          device,
-          /*model_type=*/"glm_moe_dsa",
-          /*model_id=*/"",
-          std::make_unique<RecordingVirtualKVTransferMemoryProvider>(state)),
-      nullptr);
+  EXPECT_EQ(KVTransferFactory::create(
+                /*transfer_listen_port=*/0,
+                device,
+                /*model_type=*/"glm_moe_dsa",
+                /*model_id=*/"",
+                std::make_unique<RecordingVmmKVTransferProvider>(state)),
+            nullptr);
 }
 #endif
 
@@ -1216,7 +1213,7 @@ TEST_F(MooncakeVirtualKVCachePullTest,
   ASSERT_NO_FATAL_FAILURE(enable_protocol_queries());
   WorkerCacheLayoutManifest manifest;
   std::vector<VirtualKVCacheLayerGlobalOffsets> offsets;
-  VirtualKVPullSession session;
+  VmmKVPullSession session;
   ASSERT_TRUE(engine_->get_remote_virtual_offsets(kSourceClusterId,
                                                   "source",
                                                   mapping_.remote_ids,
@@ -1237,12 +1234,12 @@ TEST_F(MooncakeVirtualKVCachePullTest,
             transfer_->local_cache_layout_.layout_generation);
   ByteRegion region;
   region.length = 1;
-  const auto expect_rejected = [&](const VirtualKVPullSession& stale) {
+  const auto expect_rejected = [&](const VmmKVPullSession& stale) {
     EXPECT_FALSE(engine_->move_memory_regions_with_session(
         "source", stale, {region}, MooncakeTransferEngine::MoveOpcode::READ));
     expect_no_move();
   };
-  VirtualKVPullSession stale = session;
+  VmmKVPullSession stale = session;
   ++stale.link_epoch;
   expect_rejected(stale);
   stale = session;
@@ -1545,15 +1542,14 @@ TEST_F(MooncakeVirtualKVCachePullTest,
   expect_no_move();
 }
 
-TEST(MooncakeVirtualKVTransferTest,
-     PushUsesIndependentLocalAndRemoteRoleOffsets) {
+TEST(MooncakeVmmKVTransferTest, PushUsesIndependentLocalAndRemoteRoleOffsets) {
   auto state = std::make_shared<SharedTransferMemoryState>();
   state->role_offsets = {{3, {16, 80, 128}}, {4, {32, 96, 160}}};
-  MooncakeVirtualKVTransfer transfer(
+  MooncakeVmmKVTransfer transfer(
       /*device_id=*/0,
       /*listen_port=*/0,
       torch::Device(torch::kCPU),
-      std::make_unique<RecordingVirtualKVTransferMemoryProvider>(state));
+      std::make_unique<RecordingVmmKVTransferProvider>(state));
   transfer.set_model_id("glm-test");
   KVTransferMapping mapping;
   mapping.group_id = cache_group_id(BlockType::KV);
@@ -1584,15 +1580,15 @@ TEST(MooncakeVirtualKVTransferTest,
   }
 }
 
-TEST(MooncakeVirtualKVTransferTest,
+TEST(MooncakeVmmKVTransferTest,
      PushSupportsSharedIndexerAndRejectsInvalidOffsets) {
   auto state = std::make_shared<SharedTransferMemoryState>();
   state->role_offsets = {{3, {16, 80, std::nullopt}}};
-  MooncakeVirtualKVTransfer transfer(
+  MooncakeVmmKVTransfer transfer(
       /*device_id=*/0,
       /*listen_port=*/0,
       torch::Device(torch::kCPU),
-      std::make_unique<RecordingVirtualKVTransferMemoryProvider>(state));
+      std::make_unique<RecordingVmmKVTransferProvider>(state));
   KVTransferMapping mapping;
   mapping.group_id = cache_group_id(BlockType::KV);
   mapping.local_ids = {3};
@@ -1618,13 +1614,13 @@ TEST(MooncakeVirtualKVTransferTest,
       transfer.build_explicit_mappings(mapping, destination, 1, &mappings));
 }
 
-TEST(MooncakeVirtualKVTransferTest, MergePreservesSparseIndexOffsets) {
+TEST(MooncakeVmmKVTransferTest, MergePreservesSparseIndexOffsets) {
   auto state = std::make_shared<SharedTransferMemoryState>();
-  MooncakeVirtualKVTransfer transfer(
+  MooncakeVmmKVTransfer transfer(
       /*device_id=*/0,
       /*listen_port=*/0,
       torch::Device(torch::kCPU),
-      std::make_unique<RecordingVirtualKVTransferMemoryProvider>(state));
+      std::make_unique<RecordingVmmKVTransferProvider>(state));
   TransferKVInfo first = make_info(1, 1, 0);
   first.dst_virtual_kv_cache_layer_global_offsets = {
       {{10, 11}, {20, 21}, {30, 31}}, {{40, 41}, {50, 51}, {}}};
@@ -1641,7 +1637,7 @@ TEST(MooncakeVirtualKVTransferTest, MergePreservesSparseIndexOffsets) {
   EXPECT_TRUE(layers[1].index_offsets.empty());
 }
 
-TEST(MooncakeVirtualKVTransferTest, KvSplitFiltersAllRoleOffsetsWithRemoteIds) {
+TEST(MooncakeVmmKVTransferTest, KvSplitFiltersAllRoleOffsetsWithRemoteIds) {
   TransferKVInfo info = make_info(1, 1, 0);
   info.mappings[0].local_ids = {3, 4};
   info.mappings[0].remote_ids = {20, 21, 22};
@@ -1660,13 +1656,13 @@ TEST(MooncakeVirtualKVTransferTest, KvSplitFiltersAllRoleOffsetsWithRemoteIds) {
   EXPECT_TRUE(layers[1].index_offsets.empty());
 }
 
-TEST(MooncakeVirtualKVTransferTest, MergeAllowsEmptyKvSplitOffsets) {
+TEST(MooncakeVmmKVTransferTest, MergeAllowsEmptyKvSplitOffsets) {
   auto state = std::make_shared<SharedTransferMemoryState>();
-  MooncakeVirtualKVTransfer transfer(
+  MooncakeVmmKVTransfer transfer(
       /*device_id=*/0,
       /*listen_port=*/0,
       torch::Device(torch::kCPU),
-      std::make_unique<RecordingVirtualKVTransferMemoryProvider>(state));
+      std::make_unique<RecordingVmmKVTransferProvider>(state));
   TransferKVInfo first = make_info(1, 1, 0);
   first.dst_virtual_kv_cache_layer_global_offsets = {
       {{10, 11}, {20, 21}, {30, 31}}};
@@ -1693,14 +1689,14 @@ TEST(MooncakeVirtualKVTransferTest, MergeAllowsEmptyKvSplitOffsets) {
   EXPECT_EQ(reverse_layers[0].index_offsets, (std::vector<uint64_t>{30, 31}));
 }
 
-TEST(MooncakeVirtualKVTransferTest,
+TEST(MooncakeVmmKVTransferTest,
      MergeAllowsAuxiliaryOnlyInfoWithEmptyKvOffsets) {
   auto state = std::make_shared<SharedTransferMemoryState>();
-  MooncakeVirtualKVTransfer transfer(
+  MooncakeVmmKVTransfer transfer(
       /*device_id=*/0,
       /*listen_port=*/0,
       torch::Device(torch::kCPU),
-      std::make_unique<RecordingVirtualKVTransferMemoryProvider>(state));
+      std::make_unique<RecordingVmmKVTransferProvider>(state));
 
   TransferKVInfo auxiliary_only = make_info(1, 1, 0);
   auxiliary_only.mappings[0].local_ids.clear();
@@ -1748,15 +1744,14 @@ TEST(MooncakeVirtualKVTransferTest,
   EXPECT_EQ(reverse_layers[0].index_offsets, (std::vector<uint64_t>{31}));
 }
 
-TEST(MooncakeVirtualKVTransferTest,
-     MergeRejectsMalformedVirtualKvCacheOffsets) {
+TEST(MooncakeVmmKVTransferTest, MergeRejectsMalformedVirtualKvCacheOffsets) {
   GTEST_FLAG_SET(death_test_style, "threadsafe");
   auto state = std::make_shared<SharedTransferMemoryState>();
-  MooncakeVirtualKVTransfer transfer(
+  MooncakeVmmKVTransfer transfer(
       /*device_id=*/0,
       /*listen_port=*/0,
       torch::Device(torch::kCPU),
-      std::make_unique<RecordingVirtualKVTransferMemoryProvider>(state));
+      std::make_unique<RecordingVmmKVTransferProvider>(state));
 
   const auto expect_rejected =
       [&transfer](VirtualKVCacheLayerGlobalOffsets offsets) {

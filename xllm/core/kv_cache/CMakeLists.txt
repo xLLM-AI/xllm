@@ -96,7 +96,7 @@ cc_library(
     :static_kv_layout
     :kv_cache_memory_interfaces
     :kv_cache
-    :virtual_kv_page_layout
+    :vmm_kv_page_layout
     glog::glog
     torch
 )
@@ -109,9 +109,9 @@ add_subdirectory(transfer)
 
 cc_library(
   NAME
-    virtual_kv_page_layout
+    vmm_kv_page_layout
   HDRS
-    layout/virtual_kv_page_layout.h
+    layout/vmm_kv_page_layout.h
   DEPS
     glog::glog
 )
@@ -126,11 +126,11 @@ cc_library(
     storage/kv_cache_page_mapper.h
     storage/kv_tensor_allocator.h
     layout/kv_cache_tensor_role.h
-    layout/virtual_kv_offsets.h
-    transfer/virtual_kv_transfer_memory_provider.h
+    layout/vmm_kv_offsets.h
+    transfer/vmm_kv_transfer_provider.h
   DEPS
-    :virtual_kv_page_state
-    :virtual_kv_page_layout
+    :vmm_kv_page_state
+    :vmm_kv_page_layout
     torch
 )
 
@@ -144,7 +144,7 @@ cc_library(
     storage/vmm_kv_page_allocator_impl.cpp
   DEPS
     :kv_cache_memory_interfaces
-    :virtual_kv_page_state
+    :vmm_kv_page_state
     glog::glog
 )
 
@@ -161,14 +161,14 @@ cc_library(
 # mappings and the Torch view adapter remain framework allocation facilities.
 cc_library(
   NAME
-    virtual_memory_kv_cache_storage
+    vmm_kv_cache_storage
   HDRS
-    storage/virtual_kv_memory_regions.h
-    storage/virtual_kv_memory_registry.h
+    storage/vmm_kv_regions.h
+    storage/vmm_kv_registry.h
     storage/vmm_kv_tensor_allocator.h
   SRCS
-    storage/virtual_kv_memory_regions.cpp
-    storage/virtual_kv_memory_registry.cpp
+    storage/vmm_kv_regions.cpp
+    storage/vmm_kv_registry.cpp
     storage/vmm_kv_tensor_allocator.cpp
   DEPS
     :kv_cache_memory_interfaces
@@ -179,13 +179,13 @@ cc_library(
 
 cc_library(
   NAME
-    virtual_kv_transfer_memory_factory
+    vmm_kv_transfer_factory
   HDRS
-    transfer/virtual_kv_transfer_memory_factory.h
+    transfer/vmm_kv_transfer_factory.h
   SRCS
-    transfer/virtual_kv_transfer_memory_factory.cpp
+    transfer/vmm_kv_transfer_factory.cpp
   DEPS
-    :virtual_memory_kv_cache_storage
+    :vmm_kv_cache_storage
     :global_virtual_memory_region
     :kv_cache_memory_interfaces
     glog::glog

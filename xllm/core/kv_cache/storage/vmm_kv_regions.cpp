@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "core/kv_cache/storage/virtual_kv_memory_regions.h"
+#include "core/kv_cache/storage/vmm_kv_regions.h"
 
 #include <glog/logging.h>
 #include <torch/torch.h>
@@ -26,7 +26,7 @@ limitations under the License.
 #include <utility>
 
 #include "core/framework/allocator/torch/mapped_virtual_memory_tensor_view.h"
-#include "core/kv_cache/layout/virtual_kv_page_layout.h"
+#include "core/kv_cache/layout/vmm_kv_page_layout.h"
 
 namespace xllm {
 namespace {
@@ -77,14 +77,14 @@ std::optional<uint64_t> get_role_block_global_offset(
 
 }  // namespace
 
-std::vector<torch::Tensor> VirtualKVMemoryRegions::create_k_tensors(
+std::vector<torch::Tensor> VmmKVRegions::create_k_tensors(
     const std::vector<int64_t>& dims,
     torch::ScalarType dtype,
     int64_t num_layers,
     const torch::Device& device,
     size_t page_size,
     const std::vector<bool>& layer_owned) {
-  k_block_bytes_ = VirtualKVPageLayout::tensor_block_bytes(
+  k_block_bytes_ = VmmKVPageLayout::tensor_block_bytes(
       dims, torch::scalarTypeToTypeMeta(dtype).itemsize());
   return create_tensors(dims,
                         dtype,
@@ -96,14 +96,14 @@ std::vector<torch::Tensor> VirtualKVMemoryRegions::create_k_tensors(
                         layer_owned);
 }
 
-std::vector<torch::Tensor> VirtualKVMemoryRegions::create_v_tensors(
+std::vector<torch::Tensor> VmmKVRegions::create_v_tensors(
     const std::vector<int64_t>& dims,
     torch::ScalarType dtype,
     int64_t num_layers,
     const torch::Device& device,
     size_t page_size,
     const std::vector<bool>& layer_owned) {
-  v_block_bytes_ = VirtualKVPageLayout::tensor_block_bytes(
+  v_block_bytes_ = VmmKVPageLayout::tensor_block_bytes(
       dims, torch::scalarTypeToTypeMeta(dtype).itemsize());
   return create_tensors(dims,
                         dtype,
@@ -115,7 +115,7 @@ std::vector<torch::Tensor> VirtualKVMemoryRegions::create_v_tensors(
                         layer_owned);
 }
 
-std::vector<torch::Tensor> VirtualKVMemoryRegions::create_index_tensors(
+std::vector<torch::Tensor> VmmKVRegions::create_index_tensors(
     const std::vector<int64_t>& dims,
     torch::ScalarType dtype,
     int64_t num_layers,
@@ -124,7 +124,7 @@ std::vector<torch::Tensor> VirtualKVMemoryRegions::create_index_tensors(
     const std::vector<bool>& layer_owned) {
   CHECK_EQ(dtype, torch::kBFloat16)
       << "Virtual memory INDEX cache supports only BF16 tensors";
-  index_block_bytes_ = VirtualKVPageLayout::tensor_block_bytes(
+  index_block_bytes_ = VmmKVPageLayout::tensor_block_bytes(
       dims, torch::scalarTypeToTypeMeta(dtype).itemsize());
   return create_tensors(dims,
                         dtype,
@@ -136,7 +136,7 @@ std::vector<torch::Tensor> VirtualKVMemoryRegions::create_index_tensors(
                         layer_owned);
 }
 
-std::vector<torch::Tensor> VirtualKVMemoryRegions::create_tensors(
+std::vector<torch::Tensor> VmmKVRegions::create_tensors(
     const std::vector<int64_t>& dims,
     torch::ScalarType dtype,
     int64_t num_layers,
@@ -193,7 +193,7 @@ std::vector<torch::Tensor> VirtualKVMemoryRegions::create_tensors(
   return tensors;
 }
 
-size_t VirtualKVMemoryRegions::mapping_block_bytes() const {
+size_t VmmKVRegions::mapping_block_bytes() const {
   if (k_regions_.empty() || v_regions_.empty()) {
     return 0;
   }
@@ -212,7 +212,7 @@ size_t VirtualKVMemoryRegions::mapping_block_bytes() const {
   return common_bytes;
 }
 
-bool VirtualKVMemoryRegions::collect_page_targets(
+bool VmmKVRegions::collect_page_targets(
     const std::vector<offset_t>& offsets,
     size_t common_block_bytes,
     std::vector<std::pair<MappedVirtualMemoryRegion*, offset_t>>& targets)
@@ -289,7 +289,7 @@ bool VirtualKVMemoryRegions::collect_page_targets(
          append_role(index_regions_, index_block_bytes_);
 }
 
-bool VirtualKVMemoryRegions::can_prepare_mapping(
+bool VmmKVRegions::can_prepare_mapping(
     const std::vector<offset_t>& offsets) const {
   const std::unordered_set<offset_t> unique_offsets(offsets.begin(),
                                                     offsets.end());
@@ -305,13 +305,13 @@ bool VirtualKVMemoryRegions::can_prepare_mapping(
   });
 }
 
-bool VirtualKVMemoryRegions::map(const std::vector<offset_t>& offsets) {
+bool VmmKVRegions::map(const std::vector<offset_t>& offsets) {
   std::vector<std::pair<MappedVirtualMemoryRegion*, offset_t>> targets;
   return collect_page_targets(offsets, mapping_block_bytes(), targets) &&
          MappedVirtualMemoryRegion::map_pages(targets);
 }
 
-bool VirtualKVMemoryRegions::unmap(const std::vector<offset_t>& offsets) {
+bool VmmKVRegions::unmap(const std::vector<offset_t>& offsets) {
   std::vector<std::pair<MappedVirtualMemoryRegion*, offset_t>> targets;
   if (!collect_page_targets(offsets, mapping_block_bytes(), targets)) {
     return false;
@@ -322,9 +322,9 @@ bool VirtualKVMemoryRegions::unmap(const std::vector<offset_t>& offsets) {
   return true;
 }
 
-std::optional<VirtualKVBlockGlobalOffsets>
-VirtualKVMemoryRegions::get_global_offsets_for_block(int64_t layer_id,
-                                                     int64_t block_id) const {
+std::optional<VmmKVBlockGlobalOffsets>
+VmmKVRegions::get_global_offsets_for_block(int64_t layer_id,
+                                           int64_t block_id) const {
   if (layer_id < 0 || layer_id >= num_layers_ || block_id < 0 ||
       static_cast<uint64_t>(block_id) >= num_blocks_) {
     LOG(ERROR) << "Invalid virtual KV transfer block: layer_id=" << layer_id
@@ -345,7 +345,7 @@ VirtualKVMemoryRegions::get_global_offsets_for_block(int64_t layer_id,
   if (!k_offset.has_value() || !v_offset.has_value()) {
     return std::nullopt;
   }
-  VirtualKVBlockGlobalOffsets offsets{
+  VmmKVBlockGlobalOffsets offsets{
       k_offset.value(), v_offset.value(), std::nullopt};
   if (!index_regions_.empty() && index_regions_[layer_id] != nullptr) {
     offsets.index_offset =
@@ -359,10 +359,10 @@ VirtualKVMemoryRegions::get_global_offsets_for_block(int64_t layer_id,
   return offsets;
 }
 
-std::pair<uint64_t, uint64_t>
-VirtualKVMemoryRegions::get_global_offsets_for_block(int64_t layer_id,
-                                                     int64_t block_id,
-                                                     size_t block_size) const {
+std::pair<uint64_t, uint64_t> VmmKVRegions::get_global_offsets_for_block(
+    int64_t layer_id,
+    int64_t block_id,
+    size_t block_size) const {
   constexpr uint64_t kInvalidOffset = UINT64_MAX;
   if (layer_id < 0 || layer_id >= num_layers_) {
     LOG(ERROR) << "Invalid layer_id " << layer_id

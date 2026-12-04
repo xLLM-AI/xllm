@@ -26,7 +26,7 @@ limitations under the License.
 #include "core/framework/transfer/mooncake_transfer_engine.h"
 #include "core/kv_cache/transfer/cache_layout.h"
 #include "core/kv_cache/transfer/reshard_planner.h"
-#include "core/kv_cache/transfer/virtual_kv_transfer_memory_provider.h"
+#include "core/kv_cache/transfer/vmm_kv_transfer_provider.h"
 #include "mooncake_transfer_engine.pb.h"
 
 namespace xllm {
@@ -40,7 +40,7 @@ enum class CachePeerMode : int8_t {
 class MooncakeKVTransferService;
 
 // Binds physical offsets to one local link and both registered cache layouts.
-struct VirtualKVPullSession {
+struct VmmKVPullSession {
   uint64_t link_epoch = 0;
   uint64_t source_cluster_id = 0;
   std::string source_addr;
@@ -59,9 +59,8 @@ class MooncakeKVTransferState final {
   ~MooncakeKVTransferState();
 
   Status set_local_cache_layout(const WorkerCacheLayoutManifest& manifest);
-  Status set_virtual_memory_provider(
-      std::string model_id,
-      std::shared_ptr<VirtualKVTransferMemoryProvider> provider);
+  Status set_vmm_provider(std::string model_id,
+                          std::shared_ptr<VmmKVTransferProvider> provider);
   Status get_virtual_offsets(
       const std::string& incarnation_id,
       uint64_t layout_generation,
@@ -99,8 +98,8 @@ class MooncakeKVTransferState final {
     bool holds_session = false;
   };
   std::optional<WorkerCacheLayoutManifest> local_cache_layout_;
-  std::string virtual_memory_model_id_;
-  std::shared_ptr<VirtualKVTransferMemoryProvider> virtual_memory_provider_;
+  std::string vmm_model_id_;
+  std::shared_ptr<VmmKVTransferProvider> vmm_provider_;
   std::unordered_map<std::string, CachePeerLink> cache_peer_links_;
 };
 
@@ -113,16 +112,15 @@ class MooncakeKVTransferEngine : public MooncakeTransferEngine {
                      const std::vector<std::string>& remote_addrs);
 
   Status set_local_cache_layout(const WorkerCacheLayoutManifest& manifest);
-  Status set_virtual_memory_provider(
-      std::string model_id,
-      std::shared_ptr<VirtualKVTransferMemoryProvider> provider);
+  Status set_vmm_provider(std::string model_id,
+                          std::shared_ptr<VmmKVTransferProvider> provider);
   virtual bool get_remote_virtual_offsets(
       uint64_t cluster_id,
       const std::string& remote_addr,
       const std::vector<uint64_t>& block_ids,
       WorkerCacheLayoutManifest* manifest,
       std::vector<VirtualKVCacheLayerGlobalOffsets>* layer_offsets,
-      VirtualKVPullSession* session = nullptr);
+      VmmKVPullSession* session = nullptr);
 
   bool has_outgoing_plan(const std::string& remote_addr,
                          CacheNamespace cache_namespace) const;
@@ -145,7 +143,7 @@ class MooncakeKVTransferEngine : public MooncakeTransferEngine {
   // Validate the offsets' link and keep it alive for this complete READ.
   virtual bool move_memory_regions_with_session(
       const std::string& remote_addr,
-      const VirtualKVPullSession& session,
+      const VmmKVPullSession& session,
       const std::vector<ByteRegion>& regions,
       MoveOpcode move_opcode);
 

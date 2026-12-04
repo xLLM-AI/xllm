@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "core/kv_cache/storage/virtual_kv_memory_registry.h"
+#include "core/kv_cache/storage/vmm_kv_registry.h"
 
 #include <glog/logging.h>
 
@@ -22,8 +22,7 @@ limitations under the License.
 
 namespace xllm {
 
-void VirtualKVMemoryRegistry::init(const torch::Device& device,
-                                   size_t page_size) {
+void VmmKVRegistry::init(const torch::Device& device, size_t page_size) {
   CHECK_GT(page_size, 0);
   std::lock_guard<std::mutex> lock(mutex_);
   if (initialized_) {
@@ -36,7 +35,7 @@ void VirtualKVMemoryRegistry::init(const torch::Device& device,
   initialized_ = true;
 }
 
-std::vector<torch::Tensor> VirtualKVMemoryRegistry::create_k_tensors(
+std::vector<torch::Tensor> VmmKVRegistry::create_k_tensors(
     const std::string& model_id,
     const std::vector<int64_t>& dims,
     torch::ScalarType dtype,
@@ -49,7 +48,7 @@ std::vector<torch::Tensor> VirtualKVMemoryRegistry::create_k_tensors(
       dims, dtype, num_layers, device_, page_size_, layer_owned);
 }
 
-std::vector<torch::Tensor> VirtualKVMemoryRegistry::create_v_tensors(
+std::vector<torch::Tensor> VmmKVRegistry::create_v_tensors(
     const std::string& model_id,
     const std::vector<int64_t>& dims,
     torch::ScalarType dtype,
@@ -62,7 +61,7 @@ std::vector<torch::Tensor> VirtualKVMemoryRegistry::create_v_tensors(
       dims, dtype, num_layers, device_, page_size_, layer_owned);
 }
 
-std::vector<torch::Tensor> VirtualKVMemoryRegistry::create_index_tensors(
+std::vector<torch::Tensor> VmmKVRegistry::create_index_tensors(
     const std::string& model_id,
     const std::vector<int64_t>& dims,
     torch::ScalarType dtype,
@@ -75,9 +74,8 @@ std::vector<torch::Tensor> VirtualKVMemoryRegistry::create_index_tensors(
       dims, dtype, num_layers, device_, page_size_, layer_owned);
 }
 
-bool VirtualKVMemoryRegistry::bind_mapping_group(
-    const std::string& group_id,
-    std::vector<std::string> member_ids) {
+bool VmmKVRegistry::bind_mapping_group(const std::string& group_id,
+                                       std::vector<std::string> member_ids) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (member_ids.empty() ||
       std::find(member_ids.begin(), member_ids.end(), group_id) ==
@@ -111,7 +109,7 @@ bool VirtualKVMemoryRegistry::bind_mapping_group(
   return true;
 }
 
-bool VirtualKVMemoryRegistry::collect_page_targets(
+bool VmmKVRegistry::collect_page_targets(
     const std::string& model_id,
     const std::vector<offset_t>& offsets,
     std::vector<std::pair<MappedVirtualMemoryRegion*, offset_t>>& targets)
@@ -141,7 +139,7 @@ bool VirtualKVMemoryRegistry::collect_page_targets(
   return true;
 }
 
-bool VirtualKVMemoryRegistry::can_prepare_mapping(
+bool VmmKVRegistry::can_prepare_mapping(
     const std::string& model_id,
     const std::vector<offset_t>& offsets) const {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -159,8 +157,7 @@ bool VirtualKVMemoryRegistry::can_prepare_mapping(
   });
 }
 
-void VirtualKVMemoryRegistry::mark_mapping_started(
-    const std::string& model_id) {
+void VmmKVRegistry::mark_mapping_started(const std::string& model_id) {
   if (mapping_started_.count(model_id) != 0) {
     return;
   }
@@ -173,8 +170,8 @@ void VirtualKVMemoryRegistry::mark_mapping_started(
   mapping_started_.insert(members.begin(), members.end());
 }
 
-bool VirtualKVMemoryRegistry::map(const std::string& model_id,
-                                  const std::vector<offset_t>& offsets) {
+bool VmmKVRegistry::map(const std::string& model_id,
+                        const std::vector<offset_t>& offsets) {
   std::lock_guard<std::mutex> lock(mutex_);
   std::vector<std::pair<MappedVirtualMemoryRegion*, offset_t>> targets;
   if (!collect_page_targets(model_id, offsets, targets) ||
@@ -187,8 +184,8 @@ bool VirtualKVMemoryRegistry::map(const std::string& model_id,
   return true;
 }
 
-bool VirtualKVMemoryRegistry::unmap(const std::string& model_id,
-                                    const std::vector<offset_t>& offsets) {
+bool VmmKVRegistry::unmap(const std::string& model_id,
+                          const std::vector<offset_t>& offsets) {
   std::lock_guard<std::mutex> lock(mutex_);
   std::vector<std::pair<MappedVirtualMemoryRegion*, offset_t>> targets;
   if (!collect_page_targets(model_id, offsets, targets)) {
@@ -200,7 +197,7 @@ bool VirtualKVMemoryRegistry::unmap(const std::string& model_id,
   return true;
 }
 
-std::optional<int64_t> VirtualKVMemoryRegistry::num_layers(
+std::optional<int64_t> VmmKVRegistry::num_layers(
     const std::string& model_id) const {
   std::lock_guard<std::mutex> lock(mutex_);
   const auto it = regions_.find(model_id);
@@ -210,11 +207,10 @@ std::optional<int64_t> VirtualKVMemoryRegistry::num_layers(
   return it->second.num_layers();
 }
 
-std::optional<VirtualKVBlockGlobalOffsets>
-VirtualKVMemoryRegistry::get_global_offsets_for_block(
-    const std::string& model_id,
-    int64_t layer_id,
-    int64_t block_id) const {
+std::optional<VmmKVBlockGlobalOffsets>
+VmmKVRegistry::get_global_offsets_for_block(const std::string& model_id,
+                                            int64_t layer_id,
+                                            int64_t block_id) const {
   std::lock_guard<std::mutex> lock(mutex_);
   const auto it = regions_.find(model_id);
   if (it == regions_.end()) {
@@ -224,8 +220,7 @@ VirtualKVMemoryRegistry::get_global_offsets_for_block(
   return it->second.get_global_offsets_for_block(layer_id, block_id);
 }
 
-std::pair<uint64_t, uint64_t>
-VirtualKVMemoryRegistry::get_global_offsets_for_block(
+std::pair<uint64_t, uint64_t> VmmKVRegistry::get_global_offsets_for_block(
     const std::string& model_id,
     int64_t layer_id,
     int64_t block_id,
@@ -240,7 +235,7 @@ VirtualKVMemoryRegistry::get_global_offsets_for_block(
       layer_id, block_id, block_size);
 }
 
-void VirtualKVMemoryRegistry::erase(const std::string& model_id) {
+void VmmKVRegistry::erase(const std::string& model_id) {
   std::lock_guard<std::mutex> lock(mutex_);
   const auto membership = member_groups_.find(model_id);
   if (membership == member_groups_.end()) {
@@ -257,7 +252,7 @@ void VirtualKVMemoryRegistry::erase(const std::string& model_id) {
   mapping_groups_.erase(group);
 }
 
-void VirtualKVMemoryRegistry::clear() {
+void VmmKVRegistry::clear() {
   std::lock_guard<std::mutex> lock(mutex_);
   mapping_groups_.clear();
   member_groups_.clear();
