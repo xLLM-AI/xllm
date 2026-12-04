@@ -70,7 +70,7 @@ cc_library(
   HDRS
     kv_transfer.h
     kv_transfer_coordinator_base.h
-    virtual_kv_transfer_memory_provider.h
+    vmm_kv_transfer_provider.h
     kv_cache_store.h
     mooncake_store_backend.h
     host_transfer/layout.h

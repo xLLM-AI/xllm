@@ -196,7 +196,7 @@ class TestVmmKVPageAllocator final : public VmmKVPageAllocator {
     ++prealloc_starts;
   }
 
-  std::unique_ptr<VirtualKVPageState> alloc_kv_cache_page(
+  std::unique_ptr<VmmKVPageState> alloc_kv_cache_page(
       const std::string& model_id,
       int32_t dp_rank) override {
     if (before_allocate) {
@@ -208,7 +208,7 @@ class TestVmmKVPageAllocator final : public VmmKVPageAllocator {
     }
     const int64_t page_id = next_page_ids_.at(dp_rank)++;
     allocated_pages_.at(dp_rank).insert(page_id);
-    return std::make_unique<VirtualKVPageState>(page_id, page_size());
+    return std::make_unique<VmmKVPageState>(page_id, page_size());
   }
 
   void free_kv_cache_pages(

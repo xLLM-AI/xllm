@@ -24,7 +24,7 @@ limitations under the License.
 #include "core/kv_cache/layout/kv_cache_capacity.h"
 #include "core/kv_cache/layout/kv_cache_shape.h"
 #include "core/kv_cache/layout/vmm_kv_layout.h"
-#include "core/kv_cache/storage/virtual_kv_memory_registry.h"
+#include "core/kv_cache/storage/vmm_kv_registry.h"
 #include "core/kv_cache/storage/vmm_kv_tensor_allocator.h"
 #include "core/kv_cache/transfer/hierarchy_kv_transfer.h"
 #include "core/platform/vmm_api.h"
@@ -35,7 +35,7 @@ limitations under the License.
 namespace xllm {
 namespace {
 
-class VirtualHierarchyKVTransferTest : public ::testing::Test {
+class VmmHierarchyKVTransferTest : public ::testing::Test {
  protected:
   void SetUp() override {
     if (Platform::device_count() < 1) {
@@ -178,13 +178,13 @@ class VirtualHierarchyKVTransferTest : public ::testing::Test {
   }
 
   Device device_{/*device_index=*/0};
-  VirtualKVMemoryRegistry registry_;
+  VmmKVRegistry registry_;
   size_t page_size_ = 0;
   size_t pool_pages_ = 0;
   bool pool_initialized_ = false;
 };
 
-TEST_F(VirtualHierarchyKVTransferTest,
+TEST_F(VmmHierarchyKVTransferTest,
        RestoresVirtualKVAfterSourcePagesAreUnmapped) {
   ModelArgs model_args;
   model_args.model_type("test_model")
@@ -195,7 +195,7 @@ TEST_F(VirtualHierarchyKVTransferTest,
   run_round_trip(model_args);
 }
 
-TEST_F(VirtualHierarchyKVTransferTest,
+TEST_F(VmmHierarchyKVTransferTest,
        RestoresVirtualMLAAndIndexAfterSourcePagesAreUnmapped) {
   ModelArgs model_args;
   model_args.model_type("glm_moe_dsa")

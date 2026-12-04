@@ -20,14 +20,14 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "core/kv_cache/storage/virtual_kv_memory_registry.h"
+#include "core/kv_cache/storage/vmm_kv_registry.h"
 
 namespace xllm {
 namespace {
 
 class VmmKVTensorAllocator final : public KVTensorAllocator {
  public:
-  VmmKVTensorAllocator(VirtualKVMemoryRegistry& registry,
+  VmmKVTensorAllocator(VmmKVRegistry& registry,
                        std::string model_id,
                        int64_t num_layers,
                        std::vector<bool> index_layer_owned,
@@ -95,7 +95,7 @@ class VmmKVTensorAllocator final : public KVTensorAllocator {
   }
 
  private:
-  VirtualKVMemoryRegistry& registry_;
+  VmmKVRegistry& registry_;
   std::string model_id_;
   int64_t num_layers_;
   std::vector<bool> index_layer_owned_;
@@ -111,7 +111,7 @@ class VmmKVTensorAllocator final : public KVTensorAllocator {
 }  // namespace
 
 std::shared_ptr<KVTensorAllocator> create_vmm_kv_tensor_allocator(
-    VirtualKVMemoryRegistry& registry,
+    VmmKVRegistry& registry,
     std::string model_id,
     int64_t num_layers,
     std::vector<bool> index_layer_owned,

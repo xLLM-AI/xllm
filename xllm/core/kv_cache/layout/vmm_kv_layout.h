@@ -21,7 +21,7 @@ limitations under the License.
 #include <cstdint>
 #include <vector>
 
-#include "core/kv_cache/layout/virtual_kv_page_layout.h"
+#include "core/kv_cache/layout/vmm_kv_page_layout.h"
 
 namespace xllm {
 
@@ -39,7 +39,7 @@ class VmmKVLayout final {
 
   void append(VmmKVLayout layout);
 
-  VirtualKVPageLayout page_layout(size_t page_size) const;
+  VmmKVPageLayout page_layout(size_t page_size) const;
   size_t physical_pages(size_t page_size) const;
   size_t block_capacity(size_t physical_page_budget, size_t page_size) const;
   void validate_pd_page_size(size_t page_size) const;

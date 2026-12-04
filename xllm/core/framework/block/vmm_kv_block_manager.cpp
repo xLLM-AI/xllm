@@ -35,7 +35,7 @@ VmmKVBlockManager::VmmKVBlockManager(const Options& options,
   const int32_t block_size = options.block_size();
   const size_t block_mem_size = options.virtual_block_bytes();
   num_blocks_per_page_ =
-      VirtualKVPageState::get_num_blocks(page_size, block_mem_size);
+      VmmKVPageState::get_num_blocks(page_size, block_mem_size);
   CHECK_EQ(page_size, num_blocks_per_page_ * block_mem_size);
   if (options.enable_prefix_cache()) {
     prefix_cache_ = create_prefix_cache(
@@ -121,7 +121,7 @@ std::vector<int32_t> VmmKVBlockManager::alloc_internal(size_t need_size) {
       page_it = avail_pages_.emplace(page_id, std::move(new_page)).first;
     }
 
-    VirtualKVPageState& page = *page_it->second;
+    VmmKVPageState& page = *page_it->second;
     const std::vector<int64_t> allocated_indices = page.alloc(remaining_need);
 
     for (int64_t idx : allocated_indices) {
@@ -204,7 +204,7 @@ void VmmKVBlockManager::free_blocks(absl::Span<const int32_t> indices) {
         << "block_mem_size: " << block_mem_size << ", "
         << "page_size: " << page_allocator_.page_size();
 
-    VirtualKVPageState& page = *page_it->second;
+    VmmKVPageState& page = *page_it->second;
     page.free_batch(idxs);
     num_avail_blocks_ += idxs.size();
 

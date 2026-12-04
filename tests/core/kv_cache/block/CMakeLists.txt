@@ -26,12 +26,12 @@ cc_test(
 
 cc_test(
   NAME
-    virtual_kv_page_state_test
+    vmm_kv_page_state_test
   NO_NPU_RUNTIME
   SRCS
-    virtual_kv_page_state_test.cpp
+    vmm_kv_page_state_test.cpp
   DEPS
-    :virtual_kv_page_state
+    :vmm_kv_page_state
     GTest::gtest_main
     glog::glog
 )

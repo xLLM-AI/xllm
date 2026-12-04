@@ -199,7 +199,7 @@ KVCacheManagerFactoryResult KVCacheManagerFactory::create(
     if (options.enable_disagg_pd()) {
       tensors.validate_pd_page_size(page_size);
     }
-    const VirtualKVPageLayout layout = tensors.page_layout(page_size);
+    const VmmKVPageLayout layout = tensors.page_layout(page_size);
     const size_t physical_pages = tensors.physical_pages(page_size);
     const size_t blocks_per_page = layout.blocks_per_page();
     // Leave the tensor shape unchanged, but expose only complete page groups

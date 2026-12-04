@@ -312,7 +312,7 @@ std::shared_ptr<KVTransfer> KVTransferFactory::create(
     const Device& device,
     const std::string& model_type,
     const std::string& model_id,
-    std::unique_ptr<VirtualKVTransferMemoryProvider> memory_provider) {
+    std::unique_ptr<VmmKVTransferProvider> memory_provider) {
   std::shared_ptr<KVTransfer> transfer;
 
   int32_t device_id = device.index();
@@ -327,12 +327,12 @@ std::shared_ptr<KVTransfer> KVTransferFactory::create(
           << "VirtualMemory KV cache transfer requires a non-empty model_id";
       return nullptr;
     }
-    auto virtual_memory_transfer = std::make_shared<MooncakeVirtualKVTransfer>(
+    auto vmm_transfer = std::make_shared<MooncakeVmmKVTransfer>(
         device_id, transfer_listen_port, device, std::move(memory_provider));
-    virtual_memory_transfer->set_model_id(model_id);
+    vmm_transfer->set_model_id(model_id);
     LOG(INFO) << "VirtualMemory mode enabled for MooncakeKVTransfer, model_id="
               << model_id;
-    mooncake_transfer = virtual_memory_transfer;
+    mooncake_transfer = vmm_transfer;
   } else {
     mooncake_transfer = std::make_shared<MooncakeKVTransferDefault>(
         device_id, transfer_listen_port, device, model_type);

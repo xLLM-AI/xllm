@@ -24,7 +24,7 @@ limitations under the License.
 
 #include "common/types.h"
 #include "core/kv_cache/storage/kv_cache.h"
-#include "core/kv_cache/transfer/virtual_kv_transfer_memory_provider.h"
+#include "core/kv_cache/transfer/vmm_kv_transfer_provider.h"
 #include "framework/model/model_args.h"
 #if defined(USE_NPU)
 #include "platform/npu/npu_layer_synchronizer.h"
@@ -192,8 +192,7 @@ class KVTransferFactory {
       const Device& device,
       const std::string& model_type = "",
       const std::string& model_id = "",
-      std::unique_ptr<VirtualKVTransferMemoryProvider> memory_provider =
-          nullptr);
+      std::unique_ptr<VmmKVTransferProvider> memory_provider = nullptr);
 };
 
 }  // namespace xllm
