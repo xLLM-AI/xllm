@@ -72,6 +72,9 @@ class BlockManagerPool : public KVCacheManager {
   }
   const std::string& model_id() const override { return options_.model_id(); }
 
+  void transfer_blocks(BatchGroup& batches) override;
+  void transfer_blocks() override;
+  bool has_pending_async_block_release() const override;
   void begin_prefix_batch() override;
   void prepare_prefix_consumer(Sequence* sequence) override;
   void bind_prefix_batch(BatchGroup& batches) override;

@@ -58,6 +58,10 @@ namespace xllm {
 // the transfer coordinator.
 class CacheTierTestPeer final {
  public:
+  static KVConnector& host_connector(BlockManagerPool& pool) {
+    return *pool.host_connector_;
+  }
+
   static const std::vector<std::unique_ptr<CompositeBlockManager>>&
   host_block_managers(const BlockManagerPool& pool) {
     return pool.host_connector_->host_managers_;
@@ -1231,6 +1235,53 @@ TEST_F(CacheTierManagerTest, BatchRestoresOnlyItsSequencesAndRetiresEachLease) {
   pool.drain_prefetch_completions();
   pool.deallocate_without_cache(&keep);
   pool.deallocate_without_cache(&later);
+}
+
+TEST_F(CacheTierManagerTest, HostRestorePlanRetiresOnceAndCanOutliveItsBatch) {
+  auto transfers = std::make_shared<RecordingHostRestoreCoordinator>(true);
+  BlockManagerPool pool(make_flat_kv_options(),
+                        1,
+                        nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        transfers);
+  std::vector<int32_t> tokens(129, 37);
+  auto* host = CacheTierTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
+  seed_host_prefix(host, tokens);
+  Sequence sequence = make_test_sequence(0, tokens);
+  ASSERT_TRUE(pool.allocate(&sequence, tokens.size()));
+  auto& connector = CacheTierTestPeer::host_connector(pool);
+  KVConnector::Plan abandoned;
+  {
+    auto batches = BatchFactory(1).create_batches({&sequence}, {1});
+    auto plan = connector.build_transfer_plan(
+        HostKVConnector::RestoreOption(0, batches[0]));
+    ASSERT_TRUE(plan.hasValue());
+    abandoned = std::move(*plan);
+  }
+  size_t notifications = 0;
+  ASSERT_TRUE(connector
+                  .submit(abandoned,
+                          [&](const KVConnector::Result& result) {
+                            ++notifications;
+                            EXPECT_EQ(result.outcome,
+                                      KVConnector::Outcome::CANCELLED);
+                          })
+                  .ok());
+  EXPECT_FALSE(
+      connector.submit(abandoned, [&](const auto&) { ++notifications; }).ok());
+  EXPECT_EQ(transfers->dispatch_count(), 0u);
+  EXPECT_EQ(notifications, 0u);
+  connector.drain_completions();
+  EXPECT_EQ(notifications, 1u);
+  abandoned.reset();
+  auto batches = BatchFactory(1).create_batches({&sequence}, {1});
+  pool.transfer_blocks(batches);
+  EXPECT_EQ(transfers->dispatch_count(), 1u);
+  transfers->complete(true);
+  connector.drain_completions();
+  EXPECT_EQ(notifications, 1u);
+  pool.deallocate_without_cache(&sequence);
 }
 
 TEST_F(CacheTierManagerTest,
@@ -3155,33 +3206,28 @@ TEST_F(CacheTierManagerTest, HostKVConnectorShutdownWaitsForSubmittedWrites) {
   }
 }
 
-TEST_F(CacheTierManagerTest,
-       OffloadRpcFailureReleasesBothTiersWithoutPublication) {
-  auto transfer = std::make_shared<DeferredOffloadCoordinator>(
-      /*worker_count=*/2);
-  BlockManagerPool pool(make_flat_kv_options(),
-                        /*dp_size=*/1,
-                        /*page_allocator=*/nullptr,
-                        std::nullopt,
-                        std::nullopt,
-                        transfer);
-  Sequence sequence = make_test_sequence(0, std::vector<int32_t>(257, 101));
-  ASSERT_TRUE(pool.allocate(&sequence, /*num_tokens=*/256));
-  sequence.kv_state().set_kv_cache_tokens_num(256);
-  pool.deallocate(&sequence);
-  pool.transfer_blocks();
-  transfer->fail_worker(/*index=*/0);
-  EXPECT_TRUE(pool.has_pending_async_block_release());
-  transfer->finish_worker(/*index=*/1, /*success=*/true);
-  pool.drain_prefetch_completions();
-  const BlockManager* host =
-      CacheTierTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
-  const BlockManager* device =
-      CacheTierTestPeer::device_composite(pool)->leaf_of(BlockType::KV);
-  EXPECT_EQ(host->num_blocks_in_prefix_cache(), 0u);
-  EXPECT_EQ(host->num_used_blocks(), 0u);
-  EXPECT_EQ(device->num_used_blocks(), 0u);
-  EXPECT_FALSE(pool.has_pending_async_block_release());
+TEST_F(CacheTierManagerTest, OffloadLostReceiptCannotReleasePagesStillInUse) {
+  EXPECT_DEATH(
+      {
+        auto transfer = std::make_shared<DeferredOffloadCoordinator>(
+            /*worker_count=*/2);
+        BlockManagerPool pool(make_flat_kv_options(),
+                              /*dp_size=*/1,
+                              /*page_allocator=*/nullptr,
+                              std::nullopt,
+                              std::nullopt,
+                              transfer);
+        Sequence sequence =
+            make_test_sequence(0, std::vector<int32_t>(257, 101));
+        ASSERT_TRUE(pool.allocate(&sequence, /*num_tokens=*/256));
+        sequence.kv_state().set_kv_cache_tokens_num(256);
+        pool.deallocate(&sequence);
+        pool.transfer_blocks();
+        transfer->fail_worker(/*index=*/0);
+        EXPECT_TRUE(pool.has_pending_async_block_release());
+        transfer->finish_worker(/*index=*/1, /*success=*/true);
+      },
+      "Unconfirmed Host KV worker completion");
 }
 
 TEST_F(CacheTierManagerTest, HostKVConnectorShutdownDiscardsUnsubmittedWrites) {

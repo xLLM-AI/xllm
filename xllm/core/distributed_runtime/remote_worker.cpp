@@ -228,18 +228,22 @@ folly::SemiFuture<uint32_t> RemoteWorker::transfer_kv_blocks(
   return future;
 }
 
-folly::SemiFuture<uint32_t> RemoteWorker::transfer_kv_blocks(
+HostRestoreReceipt RemoteWorker::transfer_kv_blocks(
     const uint64_t batch_id,
     const std::vector<BlockTransferInfo>& block_transfer_info) {
+  folly::Promise<folly::Unit> accepted;
+  auto registration = accepted.getSemiFuture();
   folly::Promise<uint32_t> promise;
   auto future = promise.getSemiFuture();
   threadpool_.schedule([this,
                         batch_id = batch_id,
                         block_transfer_info = block_transfer_info,
+                        accepted = std::move(accepted),
                         promise = std::move(promise)]() mutable {
     // Registration must finish before this queue can submit the matching
     // forward. Device completion waits independently to preserve overlap.
     transport_->transfer_kv_blocks(batch_id, block_transfer_info);
+    accepted.setValue(folly::unit);
     const uint32_t block_count =
         static_cast<uint32_t>(block_transfer_info.size());
     copy_threadpool_.schedule([this,
@@ -252,7 +256,7 @@ folly::SemiFuture<uint32_t> RemoteWorker::transfer_kv_blocks(
       promise.setValue(block_count);
     });
   });
-  return future;
+  return {std::move(registration), std::move(future)};
 }
 
 void RemoteWorker::prefetch_from_storage(

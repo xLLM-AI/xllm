@@ -19,6 +19,13 @@ cc_library(
     kv_connector
   HDRS
     kv_connector.h
+  SRCS
+    kv_connector.cpp
+  DEPS
+    :kv_transfer_completion
+    :common
+    Folly::folly
+    glog::glog
 )
 
 cc_library(

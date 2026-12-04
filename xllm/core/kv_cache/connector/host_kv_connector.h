@@ -17,10 +17,8 @@ limitations under the License.
 
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <map>
 #include <memory>
-#include <mutex>
 #include <unordered_map>
 #include <vector>
 
@@ -34,6 +32,7 @@ limitations under the License.
 namespace xllm {
 
 class Batch;
+class BatchKVTransfers;
 class KVCacheManagerOptions;
 class PrefillRestoreBatch;
 class PrefillRestoreSources;
@@ -56,7 +55,10 @@ class HostKVConnector final : public KVConnector {
   ~HostKVConnector() override;
 
   bool needs_match(Sequence* sequence) const;
-  void match(Sequence* sequence);
+  PrefixMatch lookup_prefix(Sequence& sequence, size_t hbm_tokens) override;
+  Allocation allocate_cache(AllocationOption& option) override;
+  BuildResult build_transfer_plan(TransferOption&& option) override;
+
   HostCacheRestorePoint select_load(
       Sequence* sequence,
       size_t max_copy_units,
@@ -76,12 +78,15 @@ class HostKVConnector final : public KVConnector {
   void save(Sequence* sequence, bool defer_checkpoint = false);
   bool is_loading(Sequence* sequence) const;
   bool cancel_load(Sequence* sequence);
-  void submit_for_batch(BatchGroup& batches) override;
-  void submit_pending() override;
+  struct RestoreOption final : TransferOption {
+    RestoreOption(uint32_t rank, Batch& batch) : dp_rank(rank), batch(batch) {}
+    uint32_t dp_rank;
+    Batch& batch;
+  };
+  void prepare_prefill_writeback(int32_t dp_rank, Batch& batch);
+  void submit_pending();
 
-  bool has_pending() const override;
-  void set_completion_callback(CompletionCallback callback) override;
-  void drain_completions() override;
+  bool has_pending() const;
 
  private:
   struct SequenceLoad {
@@ -96,24 +101,18 @@ class HostKVConnector final : public KVConnector {
     std::shared_ptr<KVCacheBlockLease> lease;
   };
 
-  struct LoadCompletion {
-    int32_t dp_rank;
-    uint64_t batch_id;
-    bool success;
-  };
-
-  void prepare_prefill_writeback(int32_t dp_rank, Batch& batch);
+  class WriteRequest;
+  class WriteReservation;
+  class SlotReservation;
+  std::unique_ptr<SlotReservation> reserve_slot(const Block& source,
+                                                Block& slot,
+                                                BlockType type,
+                                                const uint8_t* hash);
+  class TransferRequest;
+  class HostPlan;
 
   using PendingWriteQueue =
       moodycamel::BlockingConcurrentQueue<std::shared_ptr<HostPrefixWrite>>;
-
-  struct WriteCompletion {
-    int32_t dp_rank;
-    bool success;
-    std::vector<Block> host_blocks;
-    std::vector<BlockType> block_types;
-    std::shared_ptr<KVCacheBlockLease> lease;
-  };
 
   CompositeBlockManager* host_manager(int32_t dp_rank) const {
     return host_managers_[host_managers_.size() == 1 ? 0 : dp_rank].get();
@@ -121,11 +120,10 @@ class HostKVConnector final : public KVConnector {
 
   friend class CacheTierTestPeer;
   friend class RemotePrefixLoader;
-  void submit_loads(int32_t dp_rank,
-                    uint64_t batch_id,
-                    std::vector<BlockTransferInfo> mappings,
-                    std::vector<LoadingSequence> restoring);
-  void complete_load(const LoadCompletion& completion);
+  void complete_write(int32_t dp_rank,
+                      WriteReservation& reservation,
+                      const Result& result);
+  void start_plan(TransferRequest request);
   void prepare_load(
       Sequence* sequence,
       size_t restore_tokens,
@@ -142,16 +140,8 @@ class HostKVConnector final : public KVConnector {
   std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator_;
   std::vector<std::weak_ptr<KVCacheBlockLease>> host_restore_leases_;
   std::unordered_map<Sequence*, SequenceLoad> loading_sequences_;
-  std::vector<std::unordered_map<uint64_t, std::vector<LoadingSequence>>>
-      inflight_loads_;
   std::vector<PendingWriteQueue> pending_writes_;
   const bool layerwise_host_offload_;
-
-  mutable std::mutex completion_mutex_;
-  CompletionCallback completion_callback_;
-  std::deque<LoadCompletion> completed_loads_;
-  std::deque<WriteCompletion> completed_writes_;
-  KVTransferTracker transfers_;
 };
 
 }  // namespace xllm
