@@ -19,6 +19,7 @@ from __future__ import annotations
 import torch
 from xllm_kernel.ops.attention import dsa as _dsa_attention
 from xllm_kernel.ops.attention.dsa.indexer import lightning_indexer, lightning_indexer_out
+from xllm_kernel.ops.attention.dsa.indexer import pool_key_indexer as _pool_key_indexer
 from xllm_kernel.ops.attention.dsa.indexer import (
     quant_lightning_indexer as quant_lightning_indexer,
 )
@@ -29,20 +30,9 @@ from xllm_kernel.ops.attention.dsa.indexer import (
     scatter_nd_update as scatter_nd_update,
 )
 
-try:
-    import cann_ops_transformer  # noqa: F401
-except ImportError:
-    cann_ops_transformer = None
-
 
 def supports_pool_key_indexer(head_dim: int, topk: int, pool_size: int) -> bool:
-    return (
-        getattr(torch.ops.cann_ops_transformer, "pool_key_indexer", None) is not None
-        and head_dim == 128
-        and 1 <= pool_size <= 128
-        and 1 <= topk <= 8192
-        and topk % pool_size == 0
-    )
+    return head_dim == 128 and 1 <= pool_size <= 128 and 1 <= topk <= 8192 and topk % pool_size == 0
 
 
 def pool_key_indexer(
@@ -183,7 +173,7 @@ def pool_key_indexer(
         raise ValueError("pool_size must be in [1, 128]")
     if topk < 1 or topk > 8192 or topk % pool_size != 0:
         raise ValueError("topk must be in [1, 8192] and divisible by pool_size")
-    return torch.ops.cann_ops_transformer.pool_key_indexer(
+    return _pool_key_indexer(
         query,
         pool_key,
         weights,

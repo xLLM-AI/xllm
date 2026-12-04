@@ -33,7 +33,7 @@ from typing import Any
 
 class BlockDeviceImports(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname: str, path: Any = None, target: Any = None) -> None:
-        if fullname.split('.')[0] in {'torch', 'torch_npu', 'triton', 'xllm'}:
+        if fullname.split('.')[0] in {'torch', 'torch_npu', 'triton', 'xllm', 'cann_ops_transformer'}:
             raise AssertionError(f'unexpected dependency: {fullname}')
 
 sys.meta_path.insert(0, BlockDeviceImports())
@@ -46,7 +46,10 @@ from xllm_kernel.ops.attention.gdn import (
     fused_sigmoid_gating_delta_rule_update,
 )
 from xllm_kernel.ops.attention.kda import OPERATIONS as KDA_OPERATIONS, causal_conv1d_update_v2
+from xllm_kernel.ops.attention import dsa, mla
+from xllm_kernel.ops.attention.dsa import indexer
 from xllm_kernel.ops.attention.mla import mla_preprocess_v2
+from xllm_kernel.ops.moe import mega
 from xllm_kernel.ops.gemm import (
     MATMUL_EIN_SUM_OPERATION,
     MATMUL_EIN_SUM_OUT_OPERATION,
@@ -58,6 +61,10 @@ from xllm_kernel.ops.hyper_connection import hc_post, hc_pre
 from xllm_kernel.ops.kv_cache import reshape_paged_cache
 from xllm_kernel.ops.positional_encoding import partial_rotary_embedding
 catalog = {operation.contract.operation: operation for operation in load_operations()}
+for family in (indexer, dsa, mla, mega):
+    for operation in family.CANN_OPERATIONS:
+        assert catalog[operation.contract.operation] is operation
+        assert operation.prepared is None
 for operation in (*GDN_OPERATIONS, *KDA_OPERATIONS):
     name = operation.contract.operation
     assert catalog[name] is operation

@@ -63,6 +63,7 @@ _BUILTINS = (
     "xllm_kernel.ops.hyper_connection",
     "xllm_kernel.ops.kv_cache",
     "xllm_kernel.ops.moe",
+    "xllm_kernel.ops.moe.mega",
     "xllm_kernel.ops.collectives",
     "xllm_kernel.ops.speculative",
     "xllm_kernel.ops.sampling",
