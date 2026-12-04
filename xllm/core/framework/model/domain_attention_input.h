@@ -54,6 +54,7 @@ class AttentionHostInputView final {
         shared_full_block_table(owner.shared_full_block_table),
         shared_full_slot_mapping(owner.shared_full_slot_mapping),
         shared_full_read_padding_page(owner.shared_full_read_padding_page),
+        is_causal_(owner.is_causal),
         graph_q_seq_lens_data(owner.graph_q_seq_lens_data),
         graph_kv_seq_lens_data(owner.graph_kv_seq_lens_data) {}
 
@@ -70,6 +71,7 @@ class AttentionHostInputView final {
   torch::Tensor& shared_full_block_table;
   torch::Tensor& shared_full_slot_mapping;
   int32_t& shared_full_read_padding_page;
+  const bool& is_causal_;
   const int32_t*& graph_q_seq_lens_data;
   const int32_t*& graph_kv_seq_lens_data;
 };
@@ -417,6 +419,7 @@ void copy_attention_host_input(const Source& source, Target& target) {
   target.shared_full_block_table = source.shared_full_block_table;
   target.shared_full_slot_mapping = source.shared_full_slot_mapping;
   target.shared_full_read_padding_page = source.shared_full_read_padding_page;
+  target.is_causal = source.is_causal;
   target.graph_q_seq_lens_data = source.graph_q_seq_lens_data;
   target.graph_kv_seq_lens_data = source.graph_kv_seq_lens_data;
 }

@@ -21,6 +21,8 @@ limitations under the License.
 #include <torch/python.h>
 
 #include <cstdint>
+#include <functional>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -32,6 +34,11 @@ limitations under the License.
 #include "core/framework/parallel_state/process_group.h"
 #include "core/util/pybind_helper.h"
 #include "models/py_model_helper.h"
+
+#if defined(USE_NPU)
+#include "models/dit/processors/minimax_h3_audio_processor.h"
+#include "models/dit/processors/minimax_h3_visual_processor.h"
+#endif
 
 namespace xllm {
 namespace py = pybind11;
@@ -105,6 +112,96 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
   py::object pipeline_class =
       py::module_::import("xllm.python.dit.registry")
           .attr("get_pipeline_class")(context.model_type());
+  const DiTConfig& config = DiTConfig::get_instance();
+  const bool minimax_h3 = context.model_type() == "MiniMaxH3ModularPipeline";
+  py::kwargs pipeline_args;
+  pipeline_args["laser_attention_enabled"] =
+      config.dit_laser_attention_enabled();
+  if (minimax_h3 && config.dit_h3_task_type() == "ref2va") {
+    pipeline_args["task_type"] = config.dit_h3_task_type();
+    pipeline_args["rainfusion_enabled"] =
+        config.dit_minimax_h3_rainfusion_enabled();
+#if defined(USE_NPU)
+    const ModelContext vae_context = context.get_model_context("vae");
+    const auto& patch_size =
+        context.get_model_args("transformer_ref").wan_patch_size();
+    CHECK_EQ(patch_size.size(), 3);
+    const int64_t spatial_ratio = dit::product_checked(
+        vae_context.get_model_args().spatial_downsample_factors());
+    pipeline_args["prepare_reference_media"] = py::cpp_function(
+        [processor = MiniMaxH3VisualProcessor(
+             vae_context, /*canvas_multiple=*/spatial_ratio * patch_size[1])](
+            torch::Tensor pixels,
+            std::optional<double> source_fps,
+            double target_fps,
+            int64_t target_frames) mutable {
+          if (source_fps.has_value()) {
+            const auto [height, width] = processor->resolve_reference_canvas(
+                pixels.size(2), pixels.size(3));
+            return processor->prepare_reference_video(
+                std::move(pixels),
+                *source_fps,
+                target_fps,
+                target_frames,
+                height,
+                width,
+                /*keep_last_frame_if_empty=*/true);
+          }
+          const auto [height, width] = processor->resolve_reference_image_size(
+              pixels.size(1), pixels.size(2));
+          return processor->prepare_reference_image(
+              std::move(pixels), height, width);
+        });
+    pipeline_args["prepare_reference_audio"] = py::cpp_function(
+        [processor = MiniMaxH3AudioProcessor(
+             context.get_model_context("audio_vae"), /*channel_count=*/2)](
+            const torch::Tensor& waveform, int64_t target_frames, double fps) {
+          torch::Tensor trimmed = processor->trim_reference_audio(
+              waveform, processor->max_reference_samples(target_frames, fps));
+          const int64_t latents =
+              processor->reference_audio_latents(trimmed.size(1));
+          return std::make_pair(std::move(trimmed), latents);
+        });
+#endif
+    pipeline_args["tp_broadcast"] =
+        py::cpp_function([tp](const torch::Tensor& input, int32_t root_rank) {
+          torch::Tensor tensor = input.contiguous();
+          if (tp != nullptr) {
+            py::gil_scoped_release release;
+            tp->broadcast(tensor, root_rank);
+          }
+          return tensor;
+        });
+    if (config.dit_minimax_h3_vae_decoder_partition()) {
+      CHECK_EQ(group_rank(tp), group_rank(vae) % 2)
+          << "MiniMax-H3 video VAE decoder partition requires each TP2 pair to "
+             "own adjacent VAE ranks";
+      pipeline_args["vae_decoder_partition"] = true;
+      pipeline_args["vae_barrier"] = py::cpp_function([vae]() {
+        py::gil_scoped_release release;
+        if (vae != nullptr) {
+          vae->barrier();
+        }
+      });
+    }
+    if (config.dit_sp_communication_overlap()) {
+      pipeline_args["sp_exchange_async"] = py::cpp_function(
+          [sp](const torch::Tensor& input, bool scatter_heads) {
+            const int32_t scatter_dim = scatter_heads ? 2 : 1;
+            const int32_t gather_dim = scatter_heads ? 1 : 2;
+            std::function<torch::Tensor()> work;
+            {
+              py::gil_scoped_release release;
+              work = parallel_state::all_to_all_4D(
+                  input, scatter_dim, gather_dim, /*async_ops=*/true, sp);
+            }
+            return py::cpp_function([work = std::move(work)]() mutable {
+              py::gil_scoped_release release;
+              return work();
+            });
+          });
+    }
+  }
   pipeline_ = pipeline_class(
       c10::str(device()),
       parallel.rank() == 0,
@@ -140,16 +237,13 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
         }
         return vae->allgather_base_sync(input);
       }),
-      py::arg("laser_attention_enabled") =
-          DiTConfig::get_instance().dit_laser_attention_enabled());
+      **pipeline_args);
 #if defined(USE_NPU)
-  if (context.model_type() == "MiniMaxH3ModularPipeline" &&
-      DiTConfig::get_instance().dit_minimax_h3_video_vae_fp16()) {
+  if (minimax_h3 && config.dit_minimax_h3_video_vae_fp16()) {
     pipeline_.attr("enable_video_vae_fp16")();
   }
 #endif
-  if (context.model_type() == "MiniMaxH3ModularPipeline" ||
-      context.model_type() == "WanImageToVideoPipeline") {
+  if (minimax_h3 || context.model_type() == "WanImageToVideoPipeline") {
     CHECK_EQ(parallel.cfg_size(), 1);
     CHECK_EQ(parallel.dp_size(), 1);
     pipeline_.attr("set_cache_reduce_mean")(

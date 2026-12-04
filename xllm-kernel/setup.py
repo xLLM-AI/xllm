@@ -13,6 +13,7 @@ from setuptools import setup
 extensions = []
 commands = {}
 if (npu_spec := find_spec("torch_npu")) is not None:
+    from torch.utils import cmake_prefix_path
     from torch.utils.cpp_extension import BuildExtension, CppExtension
 
     npu_root = Path(npu_spec.origin).parent
@@ -71,6 +72,8 @@ if (npu_spec := find_spec("torch_npu")) is not None:
                     "-B",
                     str(build),
                     "-DCMAKE_BUILD_TYPE=Release",
+                    f"-DCMAKE_PREFIX_PATH={cmake_prefix_path}",
+                    f"-DTORCH_NPU_ROOT={npu_root}",
                     f"-DASCEND_CANN_PACKAGE_PATH={ascend_root}",
                     f"-DASCEND_COMPUTE_UNIT={compute_unit}",
                 ],
@@ -110,8 +113,6 @@ if (npu_spec := find_spec("torch_npu")) is not None:
                         header = source / component / "op_host/op_api" / f"aclnn_xllm_kernel_{component}.h"
                         shutil.copy2(header, headers)
                 shutil.copy2(gamma / "CANN_LICENSE.txt", vendor)
-                for provenance in sorted(source.glob("*/SOURCE.txt")):
-                    shutil.copy2(provenance, vendor / f"{provenance.parent.name}_SOURCE.txt")
                 paths = [Path(self.build_lib)]
                 if self.inplace:
                     paths.append(Path("python"))
@@ -163,7 +164,7 @@ if (npu_spec := find_spec("torch_npu")) is not None:
                 str(atb_root / "include"),
             ],
             library_dirs=[str(npu_root / "lib"), str(ascend_root / "lib64"), str(atb_root / "lib")],
-            libraries=["torch_npu", "atb", "hccl", "hcomm", "opapi", "dl"],
+            libraries=["torch_npu", "atb", "hccl", "hcomm", "opapi_nn", "dl"],
             extra_compile_args=["-O2", "-fvisibility=hidden", "-fvisibility-inlines-hidden"],
         )
     )

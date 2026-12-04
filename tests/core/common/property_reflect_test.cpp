@@ -1116,31 +1116,24 @@ TEST(PropertyReflectTest,
 
   ModelArgs args{};
   args.sliding_window_args()
-      .use_sliding_window(/*value=*/true)
       .sliding_window(/*value=*/4096)
       .max_window_layers(/*value=*/24);
-  EXPECT_TRUE(args.use_sliding_window());
   EXPECT_EQ(args.sliding_window(), 4096);
   EXPECT_EQ(args.max_window_layers(), 24);
-  EXPECT_EQ(&args.use_sliding_window(),
-            &args.sliding_window_args().use_sliding_window());
   EXPECT_EQ(&args.sliding_window(),
             &args.sliding_window_args().sliding_window());
   EXPECT_EQ(&args.max_window_layers(),
             &args.sliding_window_args().max_window_layers());
 
-  ModelArgs& chained = args.use_sliding_window(/*value=*/false)
-                           .sliding_window(/*value=*/2048)
-                           .max_window_layers(/*value=*/12);
+  ModelArgs& chained =
+      args.sliding_window(/*value=*/2048).max_window_layers(/*value=*/12);
   EXPECT_EQ(&chained, &args);
 
   RecordingPropertyVisitor visitor;
   visit_properties(args, visitor);
-  EXPECT_FALSE(visitor.bool_values_.at("use_sliding_window"));
   EXPECT_EQ(visitor.int32_values_.at("sliding_window"), 2048);
   EXPECT_EQ(visitor.int32_values_.at("max_window_layers"), 12);
-  for (const std::string name :
-       {"use_sliding_window", "sliding_window", "max_window_layers"}) {
+  for (const std::string name : {"sliding_window", "max_window_layers"}) {
     EXPECT_EQ(visitor.visit_counts_.at(name), 1) << name;
     EXPECT_EQ(visitor.visit_counts_.count("sliding_window_args." + name), 0)
         << name;

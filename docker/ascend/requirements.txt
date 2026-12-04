@@ -18,3 +18,4 @@
 torch-npu==${TORCH_NPU_VERSION}
 triton-ascend @ https://repo.huaweicloud.com/ascend/repos/pypi/triton-ascend/triton_ascend-${TRITON_ASCEND_VERSION}-cp${PYTHON_SHORT_VERSION}-cp${PYTHON_SHORT_VERSION}-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl
 tilelang @ https://github.com/tile-ai/tilelang-ascend/releases/download/${TILELANG_RELEASE_TAG}/tilelang-${TILELANG_VERSION}%2B${TILELANG_BUILD}-cp${PYTHON_SHORT_VERSION}-cp${PYTHON_SHORT_VERSION}-linux_aarch64.whl
+flash-linear-attention-npu-${FLA_NPU_PLATFORM} @ https://mirrors.huaweicloud.com/ascend/repos/pypi/flash-linear-attention-npu-${FLA_NPU_PLATFORM}/flash_linear_attention_npu_${FLA_NPU_PLATFORM}-${FLA_NPU_VERSION}-py3-none-manylinux_2_34_aarch64.whl

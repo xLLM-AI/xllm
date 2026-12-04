@@ -17,19 +17,82 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <numeric>
 #include <utility>
 
 #include "common/metrics.h"
+#include "core/common/constants.h"
 #include "core/common/types.h"
+#include "core/framework/batch/decode_input_builder.h"
+#include "core/framework/config/model_config.h"
 #include "core/framework/sampling/sampler.h"
 #include "core/framework/sampling/sampling_params.h"
+#include "core/util/tensor_helper.h"
 #include "runtime/llm_worker_impl.h"
 #include "util/timer.h"
 #include "util/utils.h"
 
 namespace xllm {
+
+DSparkWorkerImpl::DSparkWorkerImpl(const ParallelArgs& parallel_args,
+                                   const torch::Device& device,
+                                   const runtime::Options& options)
+    : DFlashWorkerImpl(parallel_args, device, options) {}
+
+bool DSparkWorkerImpl::prepare_draft_padding_tokens(
+    LlmForwardInput& query_input) {
+  if (!ModelConfig::is_python_model_impl(options_.model_impl())) {
+    return false;
+  }
+  auto& params = query_input.input_params;
+  auto& meta = params.meta;
+  const int32_t num_decode_tokens_per_req = meta.q_max_seq_len;
+  std::replace(params.parallel.dp_global_token_nums.begin(),
+               params.parallel.dp_global_token_nums.end(),
+               /*old_value=*/0,
+               num_decode_tokens_per_req);
+  if (meta.num_sequences != 0) {
+    return false;
+  }
+
+  DecodeBuildBuffers buf;
+  buf.out_block_table_stride = 1;
+  buf.build_execution_batch = true;
+  buf.out_token_ids.assign(num_decode_tokens_per_req,
+                           context_.get_model_args()
+                               .speculative_args()
+                               .block_diffusion_mask_token_id());
+  buf.out_positions.resize(num_decode_tokens_per_req);
+  std::iota(buf.out_positions.begin(), buf.out_positions.end(), /*value=*/0);
+  buf.out_new_cache_slots.assign(num_decode_tokens_per_req, kPadSlotId);
+  buf.out_block_tables = {kPaddingBlockId};
+  buf.out_kv_seq_lens = {1};
+  buf.out_q_seq_lens = {num_decode_tokens_per_req};
+  buf.out_paged_kv_indptr = {0, 1};
+  buf.out_paged_kv_indices = {kPaddingBlockId};
+  buf.out_paged_kv_last_page_len = {1};
+  query_input.token_ids = query_input.token_ids_host =
+      make_cpu_tensor(buf.out_token_ids);
+  query_input.positions = query_input.positions_host =
+      make_cpu_tensor(buf.out_positions);
+  build_decode_metadata(params, buf);
+  meta.actual_num_sequences = 0;
+  query_input.runtime.input_host_buffer_has_layout = false;
+  query_input.runtime.device_tensors_ready = false;
+  c10::StreamGuard stream_guard = prepare_stream_->set_stream_guard();
+  params.attention.rebuild_device_buffer(device_.unwrap());
+  return true;
+}
+
+torch::Tensor DSparkWorkerImpl::build_draft_logits_indices(
+    int32_t num_reqs) const {
+  const int64_t num_logits =
+      static_cast<int64_t>(num_reqs) * options_.num_speculative_tokens();
+  return arange_indices(num_logits, device_);
+}
 
 std::pair<torch::Tensor, torch::Tensor> DSparkWorkerImpl::run_decode_draft(
     const LlmForwardInput& input,

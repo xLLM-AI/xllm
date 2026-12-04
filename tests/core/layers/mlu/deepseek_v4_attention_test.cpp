@@ -27,8 +27,8 @@ limitations under the License.
 #include <unordered_map>
 #include <vector>
 
-#include "core/kv_cache/block/block_utils.h"
 #include "core/kv_cache/storage/kv_cache.h"
+#include "core/util/utils.h"
 #include "framework/model/model_args.h"
 #include "framework/state_dict/state_dict.h"
 #include "layers/mlu/deepseek_v4/dsa_cache_mapping.h"
@@ -256,7 +256,7 @@ class DeepseekV4AttentionTest : public ::testing::Test {
     args.o_groups() = config.o_groups;
     args.o_lora_rank() = config.o_lora_rank;
     args.compress_ratios() = {static_cast<int32_t>(config.compress_ratio)};
-    args.window_size() = config.window_size;
+    args.sliding_window() = config.window_size;
     args.index_n_heads() = config.index_n_heads;
     args.index_head_dim() = config.index_head_dim;
     args.index_topk() = config.index_topk;
@@ -684,7 +684,6 @@ class DeepseekV4AttentionTest : public ::testing::Test {
     dsa->max_seqlen_q = torch::max(dsa->q_seq_lens);
     dsa->max_seqlen_kv = torch::max(dsa->kv_seq_lens);
 
-    const int64_t window_left = std::max<int64_t>(config.window_size - 1, 0);
     std::vector<int32_t> swa_history_lens;
     std::vector<int32_t> swa_context_lens;
     swa_history_lens.reserve(q_lens.size());
@@ -694,9 +693,10 @@ class DeepseekV4AttentionTest : public ::testing::Test {
     dsa->swa_max_history_len = 0;
     dsa->swa_max_context_len = 0;
     for (int64_t seq_idx = 0; seq_idx < batch_size; ++seq_idx) {
-      const int64_t swa_start =
-          std::max<int64_t>(0, start_pos[seq_idx] - window_left);
-      const int64_t history_len = start_pos[seq_idx] - swa_start;
+      const int64_t history_len =
+          std::min(start_pos[seq_idx],
+                   std::max<int64_t>(config.window_size, /*b=*/1) - 1);
+      const int64_t swa_start = start_pos[seq_idx] - history_len;
       dsa->swa_start_pos_vec.emplace_back(swa_start);
       swa_history_lens.emplace_back(static_cast<int32_t>(history_len));
       dsa->swa_max_history_len =
@@ -805,12 +805,6 @@ class DeepseekV4AttentionTest : public ::testing::Test {
       fill_c128_meta(dsa, layer_tables[0], start_pos, q_lens);
     }
     dsa->caches_info = &caches_info_;
-    dsa->cmp_slots_dict[config.compress_ratio] =
-        build_decode_slot_mapping(layer_tables[0],  // cmp_table
-                                  *dsa,
-                                  config.compress_ratio,
-                                  kBlockSize,
-                                  options_.device());
     return dsa;
   }
 
@@ -973,12 +967,15 @@ class DeepseekV4AttentionTest : public ::testing::Test {
         config.compress_ratio <= 1 ? 1 : config.compress_ratio;
     DSACacheMapping mapping = make_cache_mapping(ratio);
     if (!is_prefill && !is_chunked_prefill && ratio > 1) {
-      torch::Tensor decode_slots = dsa->cmp_slots_dict[ratio];
-      if (decode_slots.defined()) {
-        dsa->slot_mappings[kLayerId][mapping.cmp_cache_idx] = decode_slots;
-        if (ratio == 4) {
-          dsa->slot_mappings[kLayerId][mapping.index_cache_idx] = decode_slots;
-        }
+      torch::Tensor decode_slots = build_decode_slot_mapping(
+          dsa->block_tables[kLayerId][mapping.cmp_cache_idx],
+          *dsa,
+          ratio,
+          kBlockSize,
+          options_.device());
+      dsa->slot_mappings[kLayerId][mapping.cmp_cache_idx] = decode_slots;
+      if (ratio == 4) {
+        dsa->slot_mappings[kLayerId][mapping.index_cache_idx] = decode_slots;
       }
     }
     attention->set_cache_mapping(mapping);
@@ -1301,7 +1298,7 @@ TEST_F(DeepseekV4AttentionTest, RuntimeSwaBurstTableMatchesReference) {
              /*is_chunked_prefill=*/false);
 
   const int64_t swa_blocks_per_seq =
-      get_swa_blocks_per_seq(config.window_size, kBlockSize);
+      util::ceil_div<int64_t>(config.window_size, kBlockSize);
   const int64_t burst_blocks = (chunk_len + kBlockSize - 1) / kBlockSize;
   const int64_t total_blocks =
       swa_blocks_per_seq + burst_blocks + /*max_seqs=*/1 + 2;

@@ -260,7 +260,8 @@ std::vector<PagedCachePartition> build_grouped_cache_partitions(
                        CacheScalarType::FLOAT32,
                        c4_layers});
   }
-  const int64_t semantic_window = std::max(model_args.window_size(), 1);
+  const int64_t semantic_window =
+      std::max(model_args.sliding_window(), /*b=*/1);
   const int64_t effective_window =
       model_args.max_seq_len() > 0
           ? std::min<int64_t>(semantic_window, model_args.max_seq_len())

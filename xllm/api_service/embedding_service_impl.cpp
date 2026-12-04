@@ -26,7 +26,6 @@ limitations under the License.
 #include "distributed_runtime/llm_master.h"
 #include "distributed_runtime/master_manager.h"
 #include "embedding_output_builder.h"
-#include "framework/config/model_config.h"
 #include "framework/request/request_params.h"
 #include "mm_service_utils.h"
 #include "util/scope_guard.h"
@@ -235,7 +234,7 @@ void MMEmbeddingServiceImpl::process_async_impl(
   }
 
   // mm_embed encodes multimodal inputs, so a text-only request is invalid.
-  if (::xllm::ModelConfig::get_instance().task() == "mm_embed") {
+  if (master_->options().task_type() == "mm_embed") {
     const bool has_multimodal_content =
         std::any_of(messages.begin(), messages.end(), [](Message& msg) {
           return msg.has_mm_content();

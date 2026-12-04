@@ -35,29 +35,6 @@ if TYPE_CHECKING:
 _WORKSPACE_SIZE = 128 * 1024 * 1024
 
 
-def _should_use_tensor_core_decode(
-    dtype: torch.dtype,
-    num_heads: int,
-    num_kv_heads: int,
-) -> bool:
-    return dtype in (torch.float16, torch.bfloat16) and num_heads // num_kv_heads >= 4
-
-
-def _pack_head_axes(tensor: torch.Tensor) -> torch.Tensor:
-    """Satisfy the ``reshape_paged_cache`` layout precondition.
-
-    The kernel indexes keys and values as if the head and head-dim axes were
-    packed, and only the token stride is free. Eager execution happens to hand
-    it such a layout, so the contract used to hold by accident.
-
-    This materializes instead of testing the strides: a stride test is folded
-    away while Dynamo traces, which is before the compiler picks layouts for
-    the tensors it produces, so the test would pass at trace time and the
-    kernel would still be handed an unpacked tensor at run time.
-    """
-    return tensor.contiguous()
-
-
 class FlashInferBackend(AttentionBackend):
     def __init__(
         self,
@@ -68,6 +45,8 @@ class FlashInferBackend(AttentionBackend):
         sliding_window: int,
         device: torch.device,
         dtype: torch.dtype,
+        causal: bool = True,
+        *,
         kv_cache_storage_head_dim: int = 0,
     ) -> None:
         self.num_heads = num_heads
@@ -79,8 +58,9 @@ class FlashInferBackend(AttentionBackend):
         self._head_dim_padding = self._kernel_head_dim - head_dim
         self.scale = scale
         self.sliding_window = sliding_window
+        self.causal = causal
         self.dtype = dtype
-        self._decode_use_tensor_cores = _should_use_tensor_core_decode(dtype, num_heads, num_kv_heads)
+        self._decode_use_tensor_cores = dtype in (torch.float16, torch.bfloat16) and num_heads // num_kv_heads >= 4
 
         self._decode_workspace = torch.empty(_WORKSPACE_SIZE, dtype=torch.uint8, device=device)
         self._decode_wrapper = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
@@ -100,9 +80,9 @@ class FlashInferBackend(AttentionBackend):
         self._kv_caches: list[LayerCache] = []
         self._metadata: AttentionMetadata | None = None
         self._active_decode_wrapper = self._decode_wrapper
-        self._graph_decode_wrappers: dict[int, flashinfer.BatchDecodeWithPagedKVCacheWrapper] = {}
-        self._graph_decode_buffer_ptrs: dict[int, tuple[int, int, int]] = {}
-        self._planned_graph_batches: set[int] = set()
+        self._graph_decode_wrappers: dict[
+            int, tuple[flashinfer.BatchDecodeWithPagedKVCacheWrapper, tuple[int, int, int]]
+        ] = {}
 
     def bind_kv_caches(self, kv_caches: list[LayerCache]) -> None:
         if not kv_caches:
@@ -152,11 +132,6 @@ class FlashInferBackend(AttentionBackend):
             raise RuntimeError("KV caches are not bound")
 
         self._metadata = metadata
-        # FlashInfer's window_left is the count of preceding tokens attended to,
-        # so a sliding window of size W maps to window_left = W - 1 (matching the
-        # native attention convention). -1 disables the sliding window.
-        window_left = self.sliding_window - 1 if self.sliding_window > 0 else -1
-
         if metadata.is_prefill:
             self._prefill_ragged_wrapper.plan(
                 metadata.q_cu_seq_lens,
@@ -164,12 +139,13 @@ class FlashInferBackend(AttentionBackend):
                 self.num_heads,
                 self.num_kv_heads,
                 self._kernel_head_dim,
-                causal=True,
+                causal=self.causal,
                 sm_scale=self.scale,
-                window_left=window_left,
+                window_left=self.sliding_window - 1,
                 q_data_type=self.dtype,
             )
-        elif metadata.is_chunked_prefill:
+            return
+        if metadata.is_chunked_prefill:
             self._prefill_paged_wrapper.plan(
                 metadata.qo_indptr,
                 metadata.paged_kv_indptr,
@@ -179,20 +155,13 @@ class FlashInferBackend(AttentionBackend):
                 self.num_kv_heads,
                 self._kernel_head_dim,
                 self.page_size,
-                causal=True,
+                causal=self.causal,
                 sm_scale=self.scale,
-                window_left=window_left,
+                window_left=self.sliding_window - 1,
                 q_data_type=self.dtype,
             )
-        else:
-            self._prepare_decode(metadata, graph_mode, window_left)
+            return
 
-    def _prepare_decode(
-        self,
-        metadata: AttentionMetadata,
-        graph_mode: bool,
-        window_left: int,
-    ) -> None:
         if not graph_mode:
             self._active_decode_wrapper = self._decode_wrapper
             self._decode_wrapper.plan(
@@ -204,7 +173,7 @@ class FlashInferBackend(AttentionBackend):
                 self._kernel_head_dim,
                 self.page_size,
                 sm_scale=self.scale,
-                window_left=window_left,
+                window_left=self.sliding_window - 1,
                 q_data_type=self.dtype,
             )
             return
@@ -215,9 +184,22 @@ class FlashInferBackend(AttentionBackend):
             raise RuntimeError("decode CUDA graph requires host planner metadata")
 
         batch_size = metadata.paged_kv_last_page_len.numel()
-        wrapper = self._get_graph_decode_wrapper(metadata, batch_size)
-        self._active_decode_wrapper = wrapper
-        if batch_size not in self._planned_graph_batches:
+        buffer_ptrs = (
+            metadata.paged_kv_indptr.data_ptr(),
+            metadata.paged_kv_indices.data_ptr(),
+            metadata.paged_kv_last_page_len.data_ptr(),
+        )
+        cached_plan = self._graph_decode_wrappers.get(batch_size)
+        if cached_plan is None:
+            wrapper = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+                self._decode_workspace,
+                "NHD",
+                use_cuda_graph=True,
+                paged_kv_indptr_buffer=metadata.paged_kv_indptr,
+                paged_kv_indices_buffer=metadata.paged_kv_indices,
+                paged_kv_last_page_len_buffer=metadata.paged_kv_last_page_len,
+                use_tensor_cores=self._decode_use_tensor_cores,
+            )
             wrapper.plan(
                 indptr_host,
                 metadata.paged_kv_indices,
@@ -227,12 +209,16 @@ class FlashInferBackend(AttentionBackend):
                 self._kernel_head_dim,
                 self.page_size,
                 sm_scale=self.scale,
-                window_left=window_left,
+                window_left=self.sliding_window - 1,
                 q_data_type=self.dtype,
             )
-            self._planned_graph_batches.add(batch_size)
+            self._graph_decode_wrappers[batch_size] = (wrapper, buffer_ptrs)
+            self._active_decode_wrapper = wrapper
             return
 
+        wrapper, captured_buffer_ptrs = cached_plan
+        if captured_buffer_ptrs != buffer_ptrs:
+            raise RuntimeError("decode CUDA graph metadata address changed")
         fast_decode_plan(
             wrapper,
             indptr_host,
@@ -243,38 +229,11 @@ class FlashInferBackend(AttentionBackend):
             self._kernel_head_dim,
             self.page_size,
             sm_scale=self.scale,
-            window_left=window_left,
+            window_left=self.sliding_window - 1,
             q_data_type=self.dtype,
             global_override_indptr_cpu=indptr_host,
         )
-
-    def _get_graph_decode_wrapper(self, metadata: AttentionMetadata, batch_size: int):
-        wrapper = self._graph_decode_wrappers.get(batch_size)
-        if wrapper is None:
-            wrapper = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
-                self._decode_workspace,
-                "NHD",
-                use_cuda_graph=True,
-                paged_kv_indptr_buffer=metadata.paged_kv_indptr,
-                paged_kv_indices_buffer=metadata.paged_kv_indices,
-                paged_kv_last_page_len_buffer=metadata.paged_kv_last_page_len,
-                use_tensor_cores=self._decode_use_tensor_cores,
-            )
-            self._graph_decode_wrappers[batch_size] = wrapper
-            self._graph_decode_buffer_ptrs[batch_size] = self._buffer_ptrs(metadata)
-            return wrapper
-
-        if self._graph_decode_buffer_ptrs[batch_size] != self._buffer_ptrs(metadata):
-            raise RuntimeError("decode CUDA graph metadata address changed")
-        return wrapper
-
-    @staticmethod
-    def _buffer_ptrs(metadata: AttentionMetadata) -> tuple[int, int, int]:
-        return (
-            metadata.paged_kv_indptr.data_ptr(),
-            metadata.paged_kv_indices.data_ptr(),
-            metadata.paged_kv_last_page_len.data_ptr(),
-        )
+        self._active_decode_wrapper = wrapper
 
     def execute(
         self,
@@ -301,8 +260,9 @@ class FlashInferBackend(AttentionBackend):
             k_3d = torch.nn.functional.pad(k_3d, (0, self._head_dim_padding))
             v_3d = torch.nn.functional.pad(v_3d, (0, self._head_dim_padding))
         else:
-            k_3d = _pack_head_axes(k_3d)
-            v_3d = _pack_head_axes(v_3d)
+            # The cache writer requires packed head axes after Dynamo layout selection.
+            k_3d = k_3d.contiguous()
+            v_3d = v_3d.contiguous()
         kernels.reshape_paged_cache(metadata.slot_mapping, k_3d, v_3d, k_cache, v_cache)
 
         if metadata.is_prefill:

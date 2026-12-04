@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <google/protobuf/service.h>
 
+#include <cstddef>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -52,6 +53,8 @@ class SpeechToTextServiceImpl final : public APIServiceImpl<SpeechToTextCall> {
 
   VLMMaster* master_ = nullptr;
   SpeechToTextTask task_ = SpeechToTextTask::TRANSCRIBE;
+  size_t max_audio_upload_bytes_ = 0;
+  double max_audio_decode_duration_s_ = 0.0;
   std::shared_ptr<const SpeechModelInterface> adapter_;
 };
 

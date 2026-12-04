@@ -43,20 +43,6 @@ namespace xllm {
 
 namespace {
 
-bool get_enable_thinking(const nlohmann::json& kwargs) {
-  if (!kwargs.contains("enable_thinking") && !kwargs.contains("thinking")) {
-    return !ModelConfig::get_instance().reasoning_parser().empty();
-  }
-  bool enabled = false;
-  for (const char* key : {"enable_thinking", "thinking"}) {
-    const auto it = kwargs.find(key);
-    if (it != kwargs.end() && it->is_boolean()) {
-      enabled = enabled || it->get<bool>();
-    }
-  }
-  return enabled;
-}
-
 // Extracts the final prompt from a single message, concatenating its text
 // contents in order and skipping non-text (image/video/audio) contents.
 //
@@ -365,6 +351,9 @@ std::shared_ptr<Request> VLMRequestFactory::build_request(
                          sp.decode_address,
                          call);
   req_state.scheduler_param = sp.to_scheduler_param();
+  req_state.embedding_output_layout = options_->task_type() == "mm_embed"
+                                          ? EmbeddingOutputLayout::PER_ITEM
+                                          : EmbeddingOutputLayout::PER_SEQUENCE;
   req_state.sample_slots = sp.sample_slots;
   req_state.arrival_time = arrival_time;
   if (req_state.mm_data.has(MMType::AUDIO)) {
@@ -455,7 +444,7 @@ bool VLMRequestFactory::apply_json_object_grammar(
   const bool reasoning_enabled =
       generation_mode.has_value()
           ? generation_mode == ChatTemplateGenerationMode::REASONING
-          : get_enable_thinking(sp.chat_template_kwargs);
+          : sp.thinking_enabled(options_->reasoning_parser());
   std::lock_guard<std::mutex> lock(json_object_grammar_mutex_);
   auto& grammar =
       reasoning_enabled ? json_reasoning_grammar_ : json_object_grammar_;

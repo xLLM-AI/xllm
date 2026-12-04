@@ -446,8 +446,53 @@ DLDataType torch_scalar_type_to_dl_data_type_impl(torch::ScalarType scalar_type,
     case torch::ScalarType::UInt32:
     case torch::ScalarType::UInt64:
       dtype.code = DLDataTypeCode::kDLUInt;
+      return dtype;
+    case torch::ScalarType::Double:
+      dtype.code = DLDataTypeCode::kDLFloat;
+      return dtype;
+    case torch::ScalarType::Float:
+      dtype.code = DLDataTypeCode::kDLFloat;
+      return dtype;
+    case torch::ScalarType::Int:
+      dtype.code = DLDataTypeCode::kDLInt;
+      return dtype;
+    case torch::ScalarType::Long:
+      dtype.code = DLDataTypeCode::kDLInt;
+      return dtype;
+    case torch::ScalarType::Short:
+      dtype.code = DLDataTypeCode::kDLInt;
+      return dtype;
+    case torch::ScalarType::Half:
+      dtype.code = DLDataTypeCode::kDLFloat;
+      return dtype;
+    case torch::ScalarType::Bool:
+      dtype.code = DLDataTypeCode::kDLBool;
+      return dtype;
+    case torch::ScalarType::ComplexHalf:
+    case torch::ScalarType::ComplexFloat:
+    case torch::ScalarType::ComplexDouble:
+      dtype.code = DLDataTypeCode::kDLComplex;
+      return dtype;
+    case torch::ScalarType::BFloat16:
+      dtype.code = DLDataTypeCode::kDLBfloat;
+      return dtype;
+    case torch::ScalarType::Float8_e5m2:
+      dtype.code = DLDataTypeCode::kDLFloat8_e5m2;
+      return dtype;
+    case torch::ScalarType::Float8_e5m2fnuz:
+      dtype.code = DLDataTypeCode::kDLFloat8_e5m2fnuz;
+      return dtype;
+    case torch::ScalarType::Float8_e4m3fn:
+      dtype.code = DLDataTypeCode::kDLFloat8_e4m3fn;
+      return dtype;
+    case torch::ScalarType::Float8_e4m3fnuz:
+      dtype.code = DLDataTypeCode::kDLFloat8_e4m3fnuz;
+      return dtype;
+    default:
       break;
+  }
 #if TORCH_VERSION_MAJOR >= 2 && TORCH_VERSION_MINOR >= 6
+  switch (scalar_type) {
     case torch::ScalarType::Int1:
     case torch::ScalarType::Int2:
     case torch::ScalarType::Int3:
@@ -457,63 +502,26 @@ DLDataType torch_scalar_type_to_dl_data_type_impl(torch::ScalarType scalar_type,
     case torch::ScalarType::Int7:
     case torch::ScalarType::Char:
       dtype.code = DLDataTypeCode::kDLInt;
+      return dtype;
+    default:
       break;
+  }
 #endif
-    case torch::ScalarType::Double:
-      dtype.code = DLDataTypeCode::kDLFloat;
-      break;
-    case torch::ScalarType::Float:
-      dtype.code = DLDataTypeCode::kDLFloat;
-      break;
-    case torch::ScalarType::Int:
-      dtype.code = DLDataTypeCode::kDLInt;
-      break;
-    case torch::ScalarType::Long:
-      dtype.code = DLDataTypeCode::kDLInt;
-      break;
-    case torch::ScalarType::Short:
-      dtype.code = DLDataTypeCode::kDLInt;
-      break;
-    case torch::ScalarType::Half:
-      dtype.code = DLDataTypeCode::kDLFloat;
-      break;
-    case torch::ScalarType::Bool:
-      dtype.code = DLDataTypeCode::kDLBool;
-      break;
-    case torch::ScalarType::ComplexHalf:
-    case torch::ScalarType::ComplexFloat:
-    case torch::ScalarType::ComplexDouble:
-      dtype.code = DLDataTypeCode::kDLComplex;
-      break;
-    case torch::ScalarType::BFloat16:
-      dtype.code = DLDataTypeCode::kDLBfloat;
-      break;
-    case torch::ScalarType::Float8_e5m2:
-      dtype.code = DLDataTypeCode::kDLFloat8_e5m2;
-      break;
-    case torch::ScalarType::Float8_e5m2fnuz:
-      dtype.code = DLDataTypeCode::kDLFloat8_e5m2fnuz;
-      break;
-    case torch::ScalarType::Float8_e4m3fn:
-      dtype.code = DLDataTypeCode::kDLFloat8_e4m3fn;
-      break;
-    case torch::ScalarType::Float8_e4m3fnuz:
-      dtype.code = DLDataTypeCode::kDLFloat8_e4m3fnuz;
-      break;
 #if TORCH_VERSION_MAJOR >= 2 && TORCH_VERSION_MINOR >= 8
+  switch (scalar_type) {
     case torch::ScalarType::Float8_e8m0fnu:
       dtype.code = DLDataTypeCode::kDLFloat8_e8m0fnu;
-      break;
+      return dtype;
     case torch::ScalarType::Float4_e2m1fn_x2:
       dtype.code = DLDataTypeCode::kDLFloat4_e2m1fn;
       dtype.lanes = 2;
       dtype.bits = 4;
-      break;
-#endif
+      return dtype;
     default:
-      LOG(FATAL) << "Unsupported scalar type: " << torch::toString(scalar_type);
       break;
   }
+#endif
+  LOG(FATAL) << "Unsupported scalar type: " << torch::toString(scalar_type);
   return dtype;
 }
 
@@ -879,22 +887,6 @@ void bind_tvmffi_stream_to_current_torch_stream(const torch::Device& device) {
     bind_tvmffi_stream(device);
     return;
   }
-}
-
-bool should_use_tensor_core(torch::ScalarType kv_cache_dtype,
-                            int64_t num_attention_heads,
-                            int64_t num_kv_heads) {
-  int64_t gqa_group_size = num_attention_heads / num_kv_heads;
-
-  if (kv_cache_dtype == torch::ScalarType::Float8_e4m3fn ||
-      kv_cache_dtype == torch::ScalarType::Float8_e5m2) {
-    return true;
-  } else if (kv_cache_dtype == torch::ScalarType::Half ||
-             kv_cache_dtype == torch::ScalarType::BFloat16) {
-    return gqa_group_size >= 4;
-  }
-
-  return false;
 }
 
 bool support_pdl() { return Platform::is_enable_pdl(); }

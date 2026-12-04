@@ -118,7 +118,6 @@ def test_config_accepts_nested_and_reflected_dflash_geometry() -> None:
     [
         ({"num_decode_tokens_per_req": 1}, "geometry values"),
         ({"dflash2_conv_group_size": 3}, "must divide hidden_size"),
-        ({"sliding_window": 0}, "positive sliding_window"),
         ({"dflash2_selector_top_k": 9}, "must not exceed vocab_size"),
     ],
 )

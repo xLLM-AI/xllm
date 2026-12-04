@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "llm_engine.h"
+#include "core/distributed_runtime/llm_engine.h"
 
 #include <absl/strings/str_format.h>
 #include <absl/time/clock.h>
@@ -26,7 +26,6 @@ limitations under the License.
 #include <chrono>
 #include <cstdint>
 #include <limits>
-#include <map>
 #include <memory>
 #include <utility>
 
@@ -38,7 +37,6 @@ limitations under the License.
 #include "core/distributed_runtime/distributed_vmm_coordinator.h"
 #include "core/distributed_runtime/kv_capacity_planner.h"
 #include "core/distributed_runtime/worker_step_dispatch.h"
-#include "core/framework/config/execution_config.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/load_config.h"
 #include "core/framework/config/model_config.h"
@@ -65,21 +63,6 @@ limitations under the License.
 #include "util/utils.h"
 
 namespace xllm {
-namespace {
-
-bool contains_graph_warmup(const BatchGroup& batches) {
-  for (const Batch& batch : batches) {
-    const std::vector<Sequence*> sequences = batch.get_sequences();
-    if (std::any_of(sequences.begin(), sequences.end(), [](Sequence* sequence) {
-          return sequence != nullptr && sequence->is_graph_warmup();
-        })) {
-      return true;
-    }
-  }
-  return false;
-}
-
-}  // namespace
 
 LLMEngine::LLMEngine(
     const runtime::Options& options,
@@ -206,12 +189,8 @@ bool LLMEngine::init_model(MasterStatus master_status,
   LOG(INFO) << "Initializing model from: " << model_path;
 
   args_ = model_loader->model_args();
-  if (!options_.is_draft_engine() &&
-      SpeculativeConfig::is_block_diffusion_algorithm(
-          options_.speculative_algorithm())) {
-    // Scheduler warmup must use the same auxiliary-state width as the workers.
-    args_.layers_to_capture(
-        read_capture_layer_ids(options_.draft_model_path().value()));
+  if (options_.is_draft_engine()) {
+    Options::validate(args_.model_type(), options_.model_impl());
   }
 
   // A draft engine is fed token ids and detokenized by the target, so it
@@ -247,12 +226,19 @@ bool LLMEngine::init_model(MasterStatus master_status,
     }
   }
 
+  if (!options_.is_draft_engine() && options_.num_speculative_tokens() > 0 &&
+      SpeculativeConfig::is_block_diffusion_algorithm(
+          options_.speculative_algorithm())) {
+    apply_block_diffusion_target_config(args_,
+                                        options_.draft_model_path().value());
+  }
+
   LOG(INFO) << "Initializing model with " << args_;
   LOG(INFO) << "Initializing model with quant args: "
             << model_loader->quant_args();
   LOG(INFO) << "Initializing model with tokenizer args: " << tokenizer_args_;
   LOG(INFO) << "Initializing model with random seed: "
-            << ::xllm::ExecutionConfig::get_instance().random_seed();
+            << options_.random_seed();
 
   if (prepare_model && !prepare_model(*model_loader,
                                       args_.n_layers(),
@@ -281,9 +267,7 @@ bool LLMEngine::init_model(MasterStatus master_status,
   futures.reserve(worker_clients_num_);
   for (auto& worker : worker_clients_) {
     futures.push_back(worker->init_model_async(
-        model_path,
-        ::xllm::ExecutionConfig::get_instance().random_seed(),
-        master_status));
+        model_path, options_.random_seed(), master_status));
   }
   // wait for all futures to complete
   auto results = folly::collectAll(futures).get();
@@ -412,45 +396,8 @@ bool LLMEngine::allocate_kv_cache(
     // model with only SWA tensors does not pretend to own logical prefixes.
     options.enable_prefix_cache(false).enable_vmm_kvcache(false);
   } else if (host_blocks_factor > 1.0) {
-    // Translate a composite cache capacity into typed Host pools. The
-    // hierarchy layer consumes only this BlockType map and does not need to
-    // identify the model that produced the layout.
-    if (is_deepseek_v4_family(model_type) || enable_state_cache) {
-      std::map<BlockType, uint32_t> host_capacities;
-      if (!is_deepseek_v4_family(model_type)) {
-        host_capacities.emplace(
-            BlockType::KV,
-            static_cast<uint32_t>(scale_host_block_count(
-                kv_cache_cap.n_blocks(), host_blocks_factor)));
-      }
-      if (enable_state_cache) {
-        host_capacities.emplace(
-            /*key=*/BlockType::LINEAR,
-            static_cast<uint32_t>(scale_host_block_count(
-                kv_cache_cap.num_linear_state_blocks(), host_blocks_factor)));
-      }
-      uint32_t host_c128_blocks = 0;
-      if (kv_cache_cap.c128_count() > 0) {
-        host_c128_blocks = static_cast<uint32_t>(scale_host_block_count(
-            kv_cache_cap.c128_count(), host_blocks_factor));
-        host_capacities.emplace(BlockType::C128, host_c128_blocks);
-      }
-      if (kv_cache_cap.swa_count() > 0) {
-        CHECK_GT(host_c128_blocks, 0u)
-            << "DSV4 Host SWA capacity requires a positive C128 capacity.";
-        host_capacities.emplace(BlockType::SWA, host_c128_blocks);
-      }
-      if (kv_cache_cap.c4_count() > 0) {
-        host_capacities.emplace(
-            BlockType::C4,
-            static_cast<uint32_t>(scale_host_block_count(
-                kv_cache_cap.c4_count(), host_blocks_factor)));
-      }
-      options.host_num_blocks_by_type(std::move(host_capacities));
-    } else {
-      options.host_num_blocks(static_cast<uint32_t>(
-          scale_host_block_count(kv_cache_cap.n_blocks(), host_blocks_factor)));
-    }
+    options.host_num_blocks_by_type(
+        build_host_cache_block_counts(kv_cache_cap, host_blocks_factor));
     options.enable_host_offload(true);
   }
 
@@ -559,7 +506,7 @@ ForwardOutput LLMEngine::step(BatchGroup& batch) {
 std::vector<RawForwardOutput> LLMEngine::collect_step_outputs(
     const BatchGroup& batch) {
   CHECK_EQ(batch.size(), dp_size_);
-  const bool is_graph_warmup = contains_graph_warmup(batch);
+  const bool is_graph_warmup = batch.contains_graph_warmup();
   std::vector<RawForwardOutput> raw_forward_outputs;
   raw_forward_outputs.reserve(dp_size_);
 

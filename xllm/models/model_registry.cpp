@@ -18,7 +18,10 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include <algorithm>
+#include <cstdint>
 #include <iostream>
+#include <string>
 #include <unordered_set>
 #include <utility>
 
@@ -74,6 +77,31 @@ namespace {
 }  // anonymous namespace
 
 namespace xllm {
+
+int32_t load_sliding_window(const JsonReader& json,
+                            std::optional<int32_t> enabled_default_window,
+                            std::initializer_list<const char*> window_keys,
+                            int32_t default_window) {
+  for (const char* key : {"use_sliding_window",
+                          "text_config.use_sliding_window",
+                          "transformer_layer_config.use_sliding_window"}) {
+    const auto* enabled = json.resolve(key);
+    if (enabled == nullptr || enabled->is_null() || enabled->is_object()) {
+      continue;
+    }
+    if (!enabled->is_boolean() || !enabled->get<bool>()) {
+      return default_window;
+    }
+    default_window = enabled_default_window.value_or(default_window);
+    break;
+  }
+  for (const char* key : window_keys) {
+    if (const auto window = json.value<int32_t>(key)) {
+      return std::max(/*a=*/0, *window);
+    }
+  }
+  return default_window;
+}
 
 namespace {
 
@@ -635,8 +663,6 @@ std::unique_ptr<MultimodalProcessorBase> create_multimodal_processor(
   MultimodalProcessorFactory multimodal_processor_factory =
       ModelRegistry::get_multimodal_processor_factory(resolved_name);
   if (multimodal_processor_factory == nullptr &&
-      ModelConfig::is_python_model_impl(
-          ModelConfig::get_instance().model_impl()) &&
       ModelRegistry::get_model_backend(resolved_name) == "llm") {
     return std::make_unique<MultimodalProcessor<TextPromptProcessor>>(
         model_args,
@@ -781,21 +807,31 @@ std::unique_ptr<CausalVLM> create_vlm_model(const ModelContext& context) {
 }
 
 std::unique_ptr<DiTModel> create_dit_model(const DiTModelContext& context) {
-  if (DiTConfig::get_instance().enable_cache_dit()) {
-    CHECK(ModelConfig::is_python_model_impl(context.model_impl()) &&
-          (context.model_type() == "MiniMaxH3ModularPipeline" ||
-           context.model_type() == "WanImageToVideoPipeline"))
-        << "Cache-DiT supports Python MiniMax-H3 T2VA and Wan2.1 I2V";
+  const auto& config = DiTConfig::get_instance();
+  const auto& parallel = context.get_parallel_args();
+  const bool python_impl =
+      ModelConfig::is_python_model_impl(context.model_impl());
+  const bool minimax_h3 = context.model_type() == "MiniMaxH3ModularPipeline";
+  const bool wan_i2v = context.model_type() == "WanImageToVideoPipeline";
+  const bool python_npu =
+      python_impl && Platform::is_npu() &&
+      context.get_tensor_options().device().type() == Platform::type_torch();
+  const std::string& task_type = config.dit_h3_task_type();
+  const bool a3_ref2va = python_npu && minimax_h3 && task_type == "ref2va" &&
+                         Platform::is_ascend_a3();
+  if (config.dit_minimax_h3_rainfusion_enabled() ||
+      config.dit_minimax_h3_vae_decoder_partition()) {
+    CHECK(a3_ref2va && parallel.world_size() == 16)
+        << "dit_minimax_h3_rainfusion_enabled and "
+           "dit_minimax_h3_vae_decoder_partition require Python MiniMax-H3 "
+           "Ref2VA on 16 Ascend A3 ranks with TP2, SP8 and VAE16";
   }
-  if (ModelConfig::is_python_model_impl(context.model_impl())) {
-    if (context.model_type() == "WanImageToVideoPipeline" &&
-        Platform::is_npu() &&
-        context.get_tensor_options().device().type() ==
-            Platform::type_torch()) {
-      const auto& config = DiTConfig::get_instance();
-      const auto& parallel = context.get_parallel_args();
-      CHECK(context.get_dit_config().selected_policy == PolicyType::None)
-          << "Python Wan2.1 I2V requires dit_cache_policy=None";
+  if (config.enable_cache_dit()) {
+    CHECK(python_impl && (minimax_h3 || wan_i2v))
+        << "Cache-DiT supports Python MiniMax-H3 T2VA/Ref2VA and Wan2.1 I2V";
+  }
+  if (python_impl) {
+    if (wan_i2v && python_npu) {
       CHECK(!config.dit_laser_attention_enabled() &&
             !config.dit_sparse_attention_enabled() &&
             !ExecutionConfig::get_instance().enable_graph() &&
@@ -810,32 +846,33 @@ std::unique_ptr<DiTModel> create_dit_model(const DiTModelContext& context) {
           << "Python Wan2.1 I2V requires dense floating point weights";
       return std::make_unique<PyDiTModel>(context);
     }
-    if (context.model_type() == "MiniMaxH3ModularPipeline" &&
-        Platform::is_npu() &&
-        context.get_tensor_options().device().type() ==
-            Platform::type_torch()) {
-      const auto& config = DiTConfig::get_instance();
-      const auto& parallel = context.get_parallel_args();
-      CHECK_EQ(config.dit_h3_task_type(), "fl2va")
-          << "Python MiniMax-H3 supports T2VA with fl2va weights";
-      CHECK(context.get_dit_config().selected_policy == PolicyType::None)
-          << "Python MiniMax-H3 requires dit_cache_policy=None";
+    if (minimax_h3 && python_npu) {
+      CHECK(task_type != "ref2va" || !config.dit_laser_attention_enabled())
+          << "Python MiniMax-H3 Ref2VA requires "
+             "dit_laser_attention_enabled=false";
       CHECK(!config.dit_sparse_attention_enabled() &&
             !ExecutionConfig::get_instance().enable_graph() &&
             !LoadConfig::get_instance().enable_rolling_load())
           << "Python MiniMax-H3 requires dense eager execution";
-      CHECK((parallel.world_size() == 4 || parallel.world_size() == 8) &&
-            parallel.tp_size() == 2 &&
-            parallel.sp_size() == parallel.world_size() / 2 &&
-            parallel.vae_size() == parallel.world_size() &&
-            parallel.cfg_size() == 1 && parallel.dp_size() == 1 &&
-            parallel.dit_tp_group_ != nullptr &&
+      const int32_t world_size = parallel.world_size();
+      const bool fl2va =
+          task_type == "fl2va" && (world_size == 4 || world_size == 8);
+      const bool ref2va =
+          a3_ref2va && (world_size == 4 || world_size == 8 || world_size == 16);
+      CHECK((fl2va || ref2va) && parallel.tp_size() == 2 &&
+            parallel.sp_size() == world_size / 2 &&
+            parallel.vae_size() == world_size && parallel.cfg_size() == 1 &&
+            parallel.dp_size() == 1 && parallel.dit_tp_group_ != nullptr &&
             parallel.dit_sp_group_ != nullptr &&
             parallel.dit_vae_group_ != nullptr)
-          << "Python MiniMax-H3 requires 4 or 8 ranks, TP2, TP*SP=world, "
-             "VAE=world, CFG1 and DP1";
+          << "Python MiniMax-H3 requires FL2VA on 4 or 8 ranks or Ref2VA on "
+             "4, 8 or 16 A3 ranks, with TP2, TP*SP=world, VAE=world, CFG1 "
+             "and DP1";
       CHECK_EQ(config.max_requests_per_batch(), 1);
-      CHECK(context.get_quant_args("transformer").quant_method().empty())
+      const char* transformer_component =
+          task_type == "ref2va" ? "transformer_ref" : "transformer";
+      CHECK(
+          context.get_quant_args(transformer_component).quant_method().empty())
           << "Python MiniMax-H3 requires dense floating point weights";
       return std::make_unique<PyDiTModel>(context);
     }

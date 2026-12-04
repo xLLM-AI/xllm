@@ -52,8 +52,6 @@ class AttentionImpl : public torch::nn::Module {
       KVCache& kv_cache);
 
   void prefill_forward(torch::Tensor& query,
-                       torch::Tensor& key,
-                       torch::Tensor& value,
                        torch::Tensor& output,
                        const torch::Tensor& k_cache,
                        const std::optional<torch::Tensor>& v_cache,

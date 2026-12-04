@@ -23,8 +23,8 @@ limitations under the License.
 
 #include "core/framework/request/sequence_kv_state.h"
 #include "core/kv_cache/block/block_manager_impl.h"
+#include "core/kv_cache/block/composite_block_manager.h"
 #include "core/kv_cache/block/concurrent_block_manager_impl.h"
-#include "core/kv_cache/manager/composite_block_manager.h"
 #include "core/kv_cache/prefix/block_hasher.h"
 
 namespace xllm {

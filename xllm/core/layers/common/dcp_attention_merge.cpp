@@ -21,45 +21,39 @@ limitations under the License.
 
 namespace xllm::layer {
 
-DcpAttentionResult merge_dcp_attention_shards(
-    const torch::Tensor& partial_outputs,
-    const torch::Tensor& partial_lse) {
-  CHECK_EQ(partial_outputs.dim(), 5)
-      << "partial outputs must have shape [dcp, batch, query, heads, value]";
+torch::Tensor merge_dcp_attention_shards(const torch::Tensor& partial_outputs,
+                                         const torch::Tensor& partial_lse) {
+  CHECK_EQ(partial_outputs.dim(), 4)
+      << "partial outputs must have shape [dcp, tokens, heads, value]";
   CHECK_EQ(partial_lse.dim(), 4)
-      << "partial LSE must have shape [dcp, batch, heads, query]";
-  CHECK_EQ(partial_outputs.size(0), partial_lse.size(0));
-  CHECK_EQ(partial_outputs.size(1), partial_lse.size(1));
-  CHECK_EQ(partial_outputs.size(2), partial_lse.size(3));
-  CHECK_EQ(partial_outputs.size(3), partial_lse.size(2));
+      << "partial LSE must have shape [dcp, tokens, heads, 1]";
+  CHECK_EQ(partial_lse.size(/*dim=*/-1), 1);
+  for (int64_t dim = 0; dim < 3; ++dim) {
+    CHECK_EQ(partial_outputs.size(dim), partial_lse.size(dim));
+  }
 
-  torch::Tensor lse = partial_lse.to(torch::kFloat32);
-  torch::Tensor max_lse = std::get<0>(lse.max(/*dim=*/0, /*keepdim=*/true));
-  torch::Tensor has_finite_shard = torch::isfinite(max_lse);
-  torch::Tensor safe_max_lse =
-      torch::where(has_finite_shard, max_lse, torch::zeros_like(max_lse));
-  torch::Tensor weights = torch::where(torch::isfinite(lse),
-                                       torch::exp(lse - safe_max_lse),
-                                       torch::zeros_like(lse));
-  torch::Tensor weight_sum = weights.sum(/*dim=*/0);
-  torch::Tensor safe_weight_sum =
-      torch::where(weight_sum > 0, weight_sum, torch::ones_like(weight_sum));
+  const auto lse =
+      partial_lse.squeeze(/*dim=*/-1).to(/*dtype=*/torch::kFloat32);
+  const auto finite_lse = torch::isfinite(lse);
+  const auto sanitized_lse = torch::where(
+      finite_lse,
+      lse,
+      torch::full_like(lse, -std::numeric_limits<float>::infinity()));
+  const auto max_lse =
+      std::get<0>(sanitized_lse.max(/*dim=*/0, /*keepdim=*/true));
+  const auto safe_max_lse = torch::where(
+      torch::isfinite(max_lse), max_lse, torch::zeros_like(max_lse));
+  const auto weights = torch::exp(sanitized_lse - safe_max_lse);
+  const auto denominator = weights.sum(/*dim=*/0).clamp_min(/*min=*/1);
 
-  torch::Tensor weighted_output =
-      (partial_outputs.to(torch::kFloat32) * weights.unsqueeze(/*dim=*/2))
-          .sum(/*dim=*/0);
-  torch::Tensor has_output = (weight_sum > 0).unsqueeze(/*dim=*/1);
-  torch::Tensor output =
-      torch::where(has_output,
-                   weighted_output / safe_weight_sum.unsqueeze(/*dim=*/1),
-                   torch::zeros_like(weighted_output));
-
-  const float negative_infinity = -std::numeric_limits<float>::infinity();
-  torch::Tensor merged_lse = torch::where(
-      weight_sum > 0,
-      safe_max_lse.squeeze(/*dim=*/0) + torch::log(safe_weight_sum),
-      torch::full_like(weight_sum, negative_infinity));
-  return {output.to(partial_outputs.scalar_type()), merged_lse};
+  const auto safe_outputs = torch::where(finite_lse.unsqueeze(/*dim=*/-1),
+                                         partial_outputs,
+                                         torch::zeros_like(partial_outputs));
+  const auto weighted_output = (safe_outputs.to(/*dtype=*/torch::kFloat32) *
+                                weights.unsqueeze(/*dim=*/-1))
+                                   .sum(/*dim=*/0);
+  return (weighted_output / denominator.unsqueeze(/*dim=*/-1))
+      .to(partial_outputs.scalar_type());
 }
 
 }  // namespace xllm::layer

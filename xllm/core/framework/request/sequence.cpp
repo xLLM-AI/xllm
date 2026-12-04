@@ -33,7 +33,6 @@ limitations under the License.
 #include "core/common/global_flags.h"
 #include "core/common/metrics.h"
 #include "core/framework/config/disagg_pd_config.h"
-#include "core/framework/config/model_config.h"
 #include "core/framework/multimodal/embedding_output.h"
 #include "core/framework/multimodal/mm_visitor.h"
 #include "core/framework/tokenizer/tokenizer.h"
@@ -299,7 +298,6 @@ void Sequence::update_mm_embeddings(
   }
   output_mm_embeddings_ = mm_embeddings;
   output_mm_embeddings_metadata_ = std::move(metadata);
-  is_mm_embed_ = ModelConfig::get_instance().task() == "mm_embed";
   // invalidate the finish status once a new token is appended
   finish_status_invalidated_ = false;
   finished_ = true;
@@ -451,9 +449,9 @@ void Sequence::generate_embeddings_output(SequenceOutput& output) {
 
 void Sequence::generate_mm_embeddings_output(SequenceOutput& output) {
   output.index = index_;
-  // task=embed can use this container for a full-sequence embedding. Only
-  // task=mm_embed maps output tensors one-to-one to multimodal input items.
-  if (is_mm_embed_) {
+  // Full-sequence embeddings share this container but do not map one-to-one
+  // to multimodal input items.
+  if (embedding_output_layout() == EmbeddingOutputLayout::PER_ITEM) {
     CHECK(mm_data_.hold<MMItemVec>());
     CHECK_EQ(mm_data_.size(), output_mm_embeddings_.size());
   }
@@ -472,7 +470,7 @@ void Sequence::generate_mm_embeddings_output(SequenceOutput& output) {
     for (const auto& [key, value] : output_mm_embeddings_metadata_) {
       embedding_output.metadata[key] = value;
     }
-    if (is_mm_embed_) {
+    if (embedding_output_layout() == EmbeddingOutputLayout::PER_ITEM) {
       const XXH3Key& hash_key =
           mm_data_.items<MMItemVec>()[i].state().schedule_data().key;
       embedding_output.hash_key = absl::BytesToHexString(absl::string_view(

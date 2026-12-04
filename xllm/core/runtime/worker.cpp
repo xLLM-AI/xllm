@@ -29,7 +29,6 @@ limitations under the License.
 #include "core/common/extension_registry.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/kv_cache/storage/kv_cache.h"
-#include "core/platform/platform.h"
 #include "framework/model/model_params_view.h"
 #include "framework/state_dict/state_dict.h"
 #include "runtime/dflash2_worker_impl.h"
@@ -70,9 +69,6 @@ Worker::Worker(const ParallelArgs& parallel_args,
     } else if (SpeculativeConfig::is_dflash_algorithm(algorithm)) {
       impl_ = new DFlashWorkerImpl(parallel_args, device, options);
     } else if (SpeculativeConfig::is_dflash2_algorithm(algorithm)) {
-#if !defined(USE_NPU)
-      LOG(FATAL) << "DFlash2 speculative decoding is only supported on NPU.";
-#endif
       impl_ = new DFlash2WorkerImpl(parallel_args, device, options);
     } else if (SpeculativeConfig::is_dspark_algorithm(algorithm)) {
       impl_ = new DSparkWorkerImpl(parallel_args, device, options);

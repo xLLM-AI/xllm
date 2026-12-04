@@ -503,6 +503,8 @@ void KVCacheState::advance_group_transfer_block_idx(const CachePartitionId& id,
 }
 
 void KVCacheState::reset() {
+  prefix_producer_.reset();
+  prefix_consumer_.reset();
   kv_cache_tokens_num_ = 0;
   prefix_cache_matched_ = false;
   restore_tokens_.clear();

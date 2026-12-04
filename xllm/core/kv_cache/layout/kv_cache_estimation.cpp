@@ -30,10 +30,8 @@ limitations under the License.
 #include "core/common/prefill_policy.h"
 #include "core/common/types.h"
 #include "core/framework/config/kv_cache_config.h"
-#include "core/framework/config/service_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/model/model_type.h"
-#include "core/kv_cache/block/block_utils.h"
 #include "core/kv_cache/layout/deepseek_v4_cache_policy.h"
 #include "core/kv_cache/layout/kpool_cache_policy.h"
 #include "core/kv_cache/layout/kv_cache_shape.h"
@@ -130,68 +128,6 @@ int64_t standard_full_cache_block_size_in_bytes(
       indexer_layers * kv_cache_cap.index_block_bytes();
   CHECK_GT(logical_block_bytes, 0) << "logical block bytes must be positive";
   return logical_block_bytes;
-}
-
-int64_t layerwise_split_block_count(const ModelArgs& model_args,
-                                    int32_t layerwise_split_size,
-                                    const KVCacheCapacity& kv_cache_cap,
-                                    int64_t available_bytes,
-                                    int64_t additional_block_bytes) {
-  const int64_t num_layers = kv_cache_cap.n_layers();
-  const std::vector<bool> indexer_layer_mask =
-      resolve_indexer_cache_enabled_layers(model_args);
-
-  std::vector<int64_t> layer_bytes(static_cast<size_t>(num_layers), 0);
-  bool any_indexer_layer = false;
-  for (int64_t layer_id = 0; layer_id < num_layers; ++layer_id) {
-    if (!is_full_attention_layer(model_args, layer_id)) {
-      continue;
-    }
-    const bool has_indexer =
-        kv_cache_cap.index_block_bytes() > 0 &&
-        (indexer_layer_mask.empty() ||
-         indexer_layer_mask[static_cast<size_t>(layer_id)]);
-    any_indexer_layer = any_indexer_layer || has_indexer;
-    const int64_t bytes =
-        kv_cache_cap.block_size() *
-            (kv_cache_cap.slot_size() + kv_cache_cap.scale_slot_size()) +
-        (has_indexer ? kv_cache_cap.index_block_bytes() : 0);
-    layer_bytes[static_cast<size_t>(layer_id)] = bytes;
-  }
-
-  // Scratch matches an owned layer, including indexer when any layer has one.
-  const int64_t scratch_bytes_per_block =
-      kv_cache_cap.block_size() *
-          (kv_cache_cap.slot_size() + kv_cache_cap.scale_slot_size()) +
-      (any_indexer_layer ? kv_cache_cap.index_block_bytes() : 0);
-  CHECK_GT(scratch_bytes_per_block, 0);
-
-  int64_t common_block_count = std::numeric_limits<int64_t>::max();
-  for (int32_t split_rank = 0; split_rank < layerwise_split_size;
-       ++split_rank) {
-    const LayerwiseSplitLayout layout(
-        /*enabled=*/true, layerwise_split_size, split_rank);
-    const std::vector<bool> layer_cache_owned =
-        build_layer_cache_owned(model_args, layout, num_layers);
-    int64_t owned_bytes = 0;
-    for (int64_t layer_id = 0; layer_id < num_layers; ++layer_id) {
-      if (layer_cache_owned[static_cast<size_t>(layer_id)]) {
-        owned_bytes += layer_bytes[static_cast<size_t>(layer_id)];
-      }
-    }
-    if (owned_bytes == 0) {
-      continue;
-    }
-    const int64_t per_block_bytes =
-        owned_bytes + scratch_bytes_per_block + additional_block_bytes;
-    common_block_count =
-        std::min(common_block_count, available_bytes / per_block_bytes);
-  }
-
-  CHECK_NE(common_block_count, std::numeric_limits<int64_t>::max())
-      << "No layerwise split rank owns a model layer.";
-  CHECK_GT(common_block_count, 0) << "No memory for one layerwise split block.";
-  return common_block_count;
 }
 
 bool enable_hybrid_spec_verify(const ModelArgs& model_args,
@@ -318,7 +254,7 @@ int64_t dsv4_swa_block_count(const ModelArgs& model_args,
                              const KVCacheEstimateOptions& options) {
   const int64_t block_size = options.block_size;
   const int64_t swa_blocks_per_seq =
-      get_swa_blocks_per_seq(model_args.window_size(), block_size);
+      util::ceil_div<int64_t>(model_args.sliding_window(), block_size);
   const int64_t max_seqs =
       std::max(options.max_seqs_per_batch, static_cast<int64_t>(1));
   int64_t burst_budget =
@@ -789,12 +725,12 @@ void init_standard_counts(const ModelArgs& model_args,
       << "no memory left for full-attention kv cache after reserving linear "
          "state cache";
   if (options.layerwise_split_size > 1) {
-    kv_cache_cap->n_blocks(
-        layerwise_split_block_count(model_args,
-                                    options.layerwise_split_size,
-                                    *kv_cache_cap,
-                                    available_full_cache_size_in_bytes,
-                                    options.embedding_context_bytes_per_block));
+    kv_cache_cap->n_blocks(estimate_layerwise_split_block_count(
+        model_args,
+        options.layerwise_split_size,
+        *kv_cache_cap,
+        available_full_cache_size_in_bytes,
+        options.embedding_context_bytes_per_block));
   } else {
     kv_cache_cap->n_blocks(available_full_cache_size_in_bytes /
                            full_cache_block_size_in_bytes);
@@ -924,30 +860,45 @@ std::vector<bool> resolve_indexer_cache_enabled_layers(
   return layer::get_dsa_indexer_layer_mask(model_args);
 }
 
-std::vector<bool> build_layer_cache_owned(const ModelArgs& model_args,
-                                          const LayerwiseSplitLayout& layout,
-                                          int64_t num_layers) {
-  std::vector<bool> layer_cache_owned;
-  layer_cache_owned.reserve(static_cast<size_t>(num_layers));
-  for (int64_t layer_id = 0; layer_id < num_layers; ++layer_id) {
-    layer_cache_owned.emplace_back(
-        !is_full_attention_layer(model_args, layer_id) ||
-        layout.owns(layer_id));
-  }
-  return layer_cache_owned;
-}
-
 int64_t estimate_layerwise_split_block_count(
     const ModelArgs& model_args,
     int32_t layerwise_split_size,
     const KVCacheCapacity& kv_cache_cap,
     int64_t available_bytes,
     int64_t additional_block_bytes) {
-  return layerwise_split_block_count(model_args,
-                                     layerwise_split_size,
-                                     kv_cache_cap,
-                                     available_bytes,
-                                     additional_block_bytes);
+  const auto indexer_layer_mask =
+      resolve_indexer_cache_enabled_layers(model_args);
+  const int64_t kv_bytes_per_block =
+      kv_cache_cap.block_size() *
+      (kv_cache_cap.slot_size() + kv_cache_cap.scale_slot_size());
+  std::vector<int64_t> owned_bytes_by_rank(layerwise_split_size, /*value=*/0);
+  const int64_t index_block_bytes = kv_cache_cap.index_block_bytes();
+  const bool all_layers_have_indexer = indexer_layer_mask.empty();
+  bool any_indexer_layer = false;
+  for (int64_t layer_id = 0; layer_id < kv_cache_cap.n_layers(); ++layer_id) {
+    if (!is_full_attention_layer(model_args, layer_id)) {
+      continue;
+    }
+    const bool has_indexer =
+        index_block_bytes > 0 &&
+        (all_layers_have_indexer ||
+         indexer_layer_mask[static_cast<size_t>(layer_id)]);
+    any_indexer_layer |= has_indexer;
+    owned_bytes_by_rank[layer_id % layerwise_split_size] +=
+        kv_bytes_per_block + (has_indexer ? index_block_bytes : 0);
+  }
+
+  const int64_t scratch_bytes_per_block =
+      kv_bytes_per_block + (any_indexer_layer ? index_block_bytes : 0);
+  CHECK_GT(scratch_bytes_per_block, 0);
+  const int64_t max_owned_bytes =
+      *std::max_element(owned_bytes_by_rank.begin(), owned_bytes_by_rank.end());
+  CHECK_GT(max_owned_bytes, 0) << "No layerwise split rank owns a model layer.";
+  const int64_t block_count =
+      available_bytes /
+      (max_owned_bytes + scratch_bytes_per_block + additional_block_bytes);
+  CHECK_GT(block_count, 0) << "No memory for one layerwise split block.";
+  return block_count;
 }
 
 int64_t KVCacheEstimator::estimate_memory_budget(
@@ -1015,8 +966,7 @@ KVCacheCapacity KVCacheEstimator::estimate(
   estimate_options.world_size = context.world_size;
   estimate_options.max_seqs_per_batch =
       static_cast<int64_t>(options.max_seqs_per_batch());
-  estimate_options.max_concurrent_requests = static_cast<int64_t>(
-      ::xllm::ServiceConfig::get_instance().max_concurrent_requests());
+  estimate_options.max_concurrent_requests = options.max_concurrent_requests();
   estimate_options.max_tokens_per_batch =
       static_cast<int64_t>(options.max_tokens_per_batch());
   estimate_options.max_tokens_per_chunk_for_prefill =
@@ -1035,10 +985,10 @@ KVCacheCapacity KVCacheEstimator::estimate(
   estimate_options.enable_disagg_pd = options.enable_disagg_pd();
   estimate_options.instance_role = options.instance_role();
   estimate_options.num_speculative_tokens = options.num_speculative_tokens();
+  estimate_options.dp_size = options.dp_size();
+  estimate_options.enable_dp_fair_token_budget =
+      options.enable_dp_fair_token_budget();
   if (!context.is_multimodal) {
-    estimate_options.dp_size = options.dp_size();
-    estimate_options.enable_dp_fair_token_budget =
-        options.enable_dp_fair_token_budget();
     if (options.enable_mtp_draft_body_tp1() && options.is_draft_engine()) {
       estimate_options.world_size = 1;
     }

@@ -16,6 +16,7 @@ limitations under the License.
 #pragma once
 
 #include <atomic>
+#include <cstdint>
 
 #include "core/common/types.h"
 
@@ -26,7 +27,11 @@ class RateLimiter final {
   // Special value indicating sleep state.
   static constexpr int32_t kSleeping = INT32_MIN;
 
-  RateLimiter() = default;
+  // Nonpositive limits allow admission up to the counter's integer range.
+  explicit RateLimiter(int32_t max_concurrent_requests)
+      : max_concurrent_requests_(
+            max_concurrent_requests > 0 ? max_concurrent_requests : INT32_MAX) {
+  }
 
   ~RateLimiter() = default;
 
@@ -59,6 +64,7 @@ class RateLimiter final {
   }
 
  private:
+  const int32_t max_concurrent_requests_;
   std::atomic<int32_t> num_concurrent_requests_{0};
 };
 

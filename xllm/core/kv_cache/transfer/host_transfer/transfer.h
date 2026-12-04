@@ -24,6 +24,9 @@ limitations under the License.
 namespace xllm {
 
 class Device;
+#if defined(USE_NPU)
+class FabricHostAllocator;
+#endif
 class LayerSynchronizer;
 class Stream;
 class StreamEvent;
@@ -45,6 +48,9 @@ enum class HostKVTransferMode : uint8_t {
 struct HostKVTransferConfig {
   uint32_t layer_copy_batches = 1;
   HostKVTransferMode mode = HostKVTransferMode::AUTO;
+#if defined(USE_NPU)
+  std::shared_ptr<FabricHostAllocator> fabric_allocator;
+#endif
 };
 
 class HostKVTransfer {

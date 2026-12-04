@@ -97,10 +97,8 @@ class StaticGraphAttentionMetadata:
     mega_moe_token_mask: torch.Tensor | None = None
     is_mixed: bool = False
     is_dummy: bool = False
-    # KV rows address either individual tokens or complete query requests.
-    decode_kv_per_request: bool = False
-    decode_query_width: int | None = None
-    num_speculative_tokens: int = 0
+    max_query_len: int = 1
+    is_causal: bool = True
     is_target_verify: bool = False
     local_slot_mapping: torch.Tensor | None = None
     kv_split_size: int = 1
@@ -123,7 +121,10 @@ class AclGraphEntry:
     graph: torch.npu.NPUGraph
     static_input_ids: torch.Tensor
     static_positions: torch.Tensor
+    static_input_embedding: torch.Tensor | None
     static_metadata: StaticGraphAttentionMetadata
+    static_mtp_topk_indices: torch.Tensor | None
+    kv_seq_lens_delta: torch.Tensor
     static_output: ModelExecutionOutput
     execution_state: AclGraphExecutionState
     graph_tasks: list[AclGraphTask]
@@ -286,7 +287,8 @@ class AclGraphRunner(BaseRunner):
             )
             source_begin += count
 
-    def _prepare_attention(self, entry: AclGraphEntry, metadata: AttentionMetadata, *, replay: bool = False) -> None:
+    def _prepare_attention(self, entry: AclGraphEntry, *, replay: bool = False) -> None:
+        metadata = cast("AttentionMetadata", entry.static_metadata)
         context = ForwardContext(
             self.attention_backend,
             self.device,

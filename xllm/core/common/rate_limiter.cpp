@@ -13,13 +13,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "rate_limiter.h"
+#include "core/common/rate_limiter.h"
 
-#include <gflags/gflags.h>
-
-#include "common/global_flags.h"
 #include "common/metrics.h"
-#include "core/framework/config/service_config.h"
 
 namespace xllm {
 
@@ -30,8 +26,6 @@ Status RateLimiter::acquire(int32_t num_requests) {
     return Status(StatusCode::INVALID_ARGUMENT,
                   "The number of request slots must be positive.");
   }
-  const int32_t max =
-      ::xllm::ServiceConfig::get_instance().max_concurrent_requests();
   int32_t expected = num_concurrent_requests_.load(std::memory_order_relaxed);
   while (true) {
     // Check if sleeping.
@@ -41,8 +35,7 @@ Status RateLimiter::acquire(int32_t num_requests) {
     }
     // Check rate limit.
     const int64_t next_count = static_cast<int64_t>(expected) + num_requests;
-    const int64_t limit = max > 0 ? max : INT32_MAX;
-    if (next_count > limit) {
+    if (next_count > max_concurrent_requests_) {
       COUNTER_INC(server_request_total_limit);
       return Status(StatusCode::RATE_LIMITED,
                     "The number of concurrent requests has reached the limit.");

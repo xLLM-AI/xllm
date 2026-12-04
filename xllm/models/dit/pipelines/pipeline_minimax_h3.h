@@ -328,8 +328,6 @@ class MiniMaxH3PipelineImpl final : public torch::nn::Module {
         scheduler_.timesteps().to(torch::kCPU);
     const torch::Tensor audio_timesteps_cpu =
         audio_scheduler_.timesteps().to(torch::kCPU);
-    DiTCache::get_instance().set_context(
-        {.infer_steps = scheduler_.timesteps().numel(), .single_stream = true});
     std::function<void(int32_t)> before_layer_cb;
     std::function<void(int32_t)> after_layer_cb;
 #if defined(USE_NPU)
@@ -367,8 +365,7 @@ class MiniMaxH3PipelineImpl final : public torch::nn::Module {
                                 layout.audio_indices,
                                 layout.text_indices,
                                 before_layer_cb,
-                                after_layer_cb,
-                                /*step_idx=*/step + 1);
+                                after_layer_cb);
       video_rows = step_generated_rows(video_rows,
                                        prediction.sample,
                                        layout.num_condition_video_rows,
@@ -381,8 +378,6 @@ class MiniMaxH3PipelineImpl final : public torch::nn::Module {
                                        audio_timestep);
     }
 
-    // Release denoising history before VAE decoding allocates its activations.
-    DiTCache::get_instance().set_context({});
     if (!is_video_vae_worker_) {
       return DiTForwardOutput();
     }
@@ -427,8 +422,20 @@ class MiniMaxH3PipelineImpl final : public torch::nn::Module {
         audio_processor_->samples_for_video(num_frames, video_fps);
     audio = audio.slice(2, 0, requested_samples);
 
+    // Match the host encoder's FP32 scaling and clipping before conversion.
+    video.mul_(255.0).clamp_(0.0, 255.0);
+    const torch::Tensor interleaved = video.permute({0, 1, 3, 4, 2});
+    torch::Tensor rgb24 =
+        torch::empty(interleaved.sizes(), video.options().dtype(torch::kUInt8));
+    // Bound the contiguous FP32 temporary used by the NPU strided copy.
+    constexpr int64_t kPackFrames = 4;
+    for (int64_t start = 0; start < video.size(1); start += kPackFrames) {
+      const int64_t end = std::min(start + kPackFrames, video.size(1));
+      rgb24.slice(1, start, end).copy_(interleaved.slice(1, start, end));
+    }
+
     DiTForwardOutput output;
-    output.tensors = {video};
+    output.tensors.emplace_back(std::move(rgb24));
     output.audio_tensors = {audio};
     return output;
   }

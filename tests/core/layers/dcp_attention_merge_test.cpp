@@ -26,45 +26,43 @@ namespace {
 
 TEST(DcpAttentionMergeTest, WeightsPartialOutputsByNaturalLogLse) {
   torch::Tensor partial_outputs =
-      torch::tensor({2.0f, 4.0f, 6.0f, 8.0f}).reshape({2, 1, 1, 1, 2});
+      torch::tensor(/*data=*/{2.0f, 4.0f, 6.0f, 8.0f})
+          .reshape(/*shape=*/{2, 1, 1, 2});
   torch::Tensor partial_lse =
-      torch::tensor({std::log(2.0f), std::log(6.0f)}).reshape({2, 1, 1, 1});
+      torch::tensor(/*data=*/{std::log(/*x=*/2.0f), std::log(/*x=*/6.0f)})
+          .reshape(/*shape=*/{2, 1, 1, 1});
 
-  const DcpAttentionResult result =
-      merge_dcp_attention_shards(partial_outputs, partial_lse);
+  const auto output = merge_dcp_attention_shards(partial_outputs, partial_lse);
 
   EXPECT_TRUE(torch::allclose(
-      result.output, torch::tensor({5.0f, 7.0f}).reshape({1, 1, 1, 2})));
-  EXPECT_TRUE(torch::allclose(
-      result.lse, torch::tensor({std::log(8.0f)}).reshape({1, 1, 1})));
+      output,
+      torch::tensor(/*data=*/{5.0f, 7.0f}).reshape(/*shape=*/{1, 1, 2})));
 }
 
-TEST(DcpAttentionMergeTest, IgnoresEmptyShardAndPreservesFiniteShard) {
-  const float negative_infinity = -std::numeric_limits<float>::infinity();
-  torch::Tensor partial_outputs =
-      torch::tensor({0.0f, 0.0f, 3.0f, 9.0f}).reshape({2, 1, 1, 1, 2});
-  torch::Tensor partial_lse =
-      torch::tensor({negative_infinity, std::log(4.0f)}).reshape({2, 1, 1, 1});
+TEST(DcpAttentionMergeTest, IgnoresNonFiniteShards) {
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  const float inf = std::numeric_limits<float>::infinity();
+  const auto partial_outputs =
+      torch::tensor(/*data=*/{nan, nan, inf, -inf, nan, 0.0f, 3.0f, 9.0f})
+          .reshape(/*shape=*/{4, 1, 1, 2});
+  const auto partial_lse = torch::tensor(/*data=*/{nan, inf, -inf, 1000.0f})
+                               .reshape(/*shape=*/{4, 1, 1, 1});
 
-  const DcpAttentionResult result =
-      merge_dcp_attention_shards(partial_outputs, partial_lse);
-
-  EXPECT_TRUE(torch::equal(result.output,
-                           torch::tensor({3.0f, 9.0f}).reshape({1, 1, 1, 2})));
-  EXPECT_TRUE(torch::allclose(
-      result.lse, torch::tensor({std::log(4.0f)}).reshape({1, 1, 1})));
+  const auto output = merge_dcp_attention_shards(partial_outputs, partial_lse);
+  EXPECT_TRUE(torch::equal(
+      output,
+      torch::tensor(/*data=*/{3.0f, 9.0f}).reshape(/*shape=*/{1, 1, 2})));
 }
 
-TEST(DcpAttentionMergeTest, ReturnsZeroAndNegativeInfinityWhenAllShardsEmpty) {
+TEST(DcpAttentionMergeTest, ReturnsZeroWhenAllShardsEmpty) {
   const float negative_infinity = -std::numeric_limits<float>::infinity();
-  torch::Tensor partial_outputs = torch::ones({2, 1, 1, 2, 3});
-  torch::Tensor partial_lse = torch::full({2, 1, 2, 1}, negative_infinity);
+  torch::Tensor partial_outputs = torch::ones(/*size=*/{2, 1, 2, 3});
+  torch::Tensor partial_lse =
+      torch::full(/*size=*/{2, 1, 2, 1}, negative_infinity);
 
-  const DcpAttentionResult result =
-      merge_dcp_attention_shards(partial_outputs, partial_lse);
+  const auto output = merge_dcp_attention_shards(partial_outputs, partial_lse);
 
-  EXPECT_TRUE(torch::equal(result.output, torch::zeros({1, 1, 2, 3})));
-  EXPECT_TRUE(torch::isneginf(result.lse).all().item<bool>());
+  EXPECT_TRUE(torch::equal(output, torch::zeros(/*size=*/{1, 2, 3})));
 }
 
 }  // namespace

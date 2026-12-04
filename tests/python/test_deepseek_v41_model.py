@@ -31,8 +31,8 @@ from xllm.python.attention.csa2_attention import (
     Csa2AttentionBackend,
     Csa2LayerContext,
     CSA2SharedRuntime,
+    _cache_slots,
     _indexer_score,
-    _indexer_topk,
     _select_candidate_blocks,
     _window_visible_idxs,
     apply_interleaved_rope,
@@ -107,7 +107,6 @@ _DSV41_CONFIG = {
     "o_groups": 8,
     "compress_ratios": [0, 0] + [2] * 18 + [1] * 20 + [0, 0, 0],
     "compress_rope_theta": 160000.0,
-    "window_size": 128,
     "sliding_window": 128,
     "index_head_dim": 128,
     "index_n_heads": 32,
@@ -181,7 +180,6 @@ _DSV41_FORWARD_CONFIG = {
     "qk_rope_head_dim": 16,
     "index_head_dim": 32,
     "max_position_embeddings": 64,
-    "window_size": 8,
     "sliding_window": 8,
     "index_source_layer_ids": [2, 4, 5],
     "candidate_source_layer_id": 4,
@@ -526,7 +524,6 @@ _DSV41_ASCEND_CONFIG = {
     "candidate_block_size": 0,
     "engram_layer_ids": [],
     "max_position_embeddings": 64,
-    "window_size": 8,
     "sliding_window": 8,
 }
 
@@ -836,7 +833,7 @@ def test_build_deepseek_v41_cache_config() -> None:
     caches_info, group_infos = build_deepseek_v41_cache_config(
         compress_ratios=[0, 0, 2, 2, 1, 1],
         kv_source_layer_ids=[2, 4],
-        window_size=128,
+        sliding_window=128,
         n_layers=6,
     )
     expected_groups = [
@@ -848,7 +845,7 @@ def test_build_deepseek_v41_cache_config() -> None:
     _, unsorted = build_deepseek_v41_cache_config(
         compress_ratios=[1, 1, 2, 2, 1, 1],
         kv_source_layer_ids=[4, 2],
-        window_size=128,
+        sliding_window=128,
         n_layers=6,
     )
     assert [(g.cache_type, g.ratio, g.block_size) for g in unsorted] == expected_groups
@@ -893,10 +890,9 @@ def _make_csa2_backend(
 ) -> Csa2AttentionBackend:
     return Csa2AttentionBackend(
         compress_ratios=list(cfg.compress_ratios),
-        window_size=cfg.window_size,
+        sliding_window=cfg.sliding_window,
         n_layers=cfg.n_layers,
         num_heads=cfg.n_heads,
-        attn_head_dim=cfg.head_dim,
         index_topk=cfg.index_topk,
         index_n_heads=cfg.index_n_heads,
         index_head_dim=cfg.index_head_dim,
@@ -982,7 +978,7 @@ def _allocate_v41_layer_caches(
     device = device or torch.device("cpu")
 
     def swa(dtype_: torch.dtype = dtype) -> torch.Tensor:
-        return torch.zeros(_SWA_RING_BLOCKS * n_seqs, cfg.window_size, cfg.head_dim, dtype=dtype_, device=device)
+        return torch.zeros(_SWA_RING_BLOCKS * n_seqs, cfg.sliding_window, cfg.head_dim, dtype=dtype_, device=device)
 
     token_blocks = n_seqs + 1 if reserve_token_sink else n_seqs
     caches: list[LayerCache] = []
@@ -1229,14 +1225,6 @@ def test_indexer_scoring() -> None:
     scale = layer.indexer.head_dim**-0.5 * layer.indexer.n_heads**-0.5
     assert torch.allclose(layer.indexer_weights(x), layer.indexer.weights_proj(x) * scale)
 
-    score_row = torch.tensor([[3.0, 1.0, 2.0, float("-inf"), float("-inf")]])
-    idxs = _indexer_topk(score_row, torch.tensor([3]), index_topk=4, offset=7)
-    assert idxs.tolist() == [[7, 8, 9, -1]]
-
-    score_pool = torch.tensor([[3.0, float("-inf"), 1.0, 2.0, float("-inf")]])
-    idxs_pool = _indexer_topk(score_pool, torch.tensor([5]), index_topk=4, offset=7)
-    assert idxs_pool.tolist() == [[7, -1, 9, 10]]
-
     score_pool = torch.tensor(
         [[1.0, 2.0, float("-inf"), float("-inf"), 3.0, 4.0, float("-inf"), float("-inf"), float("-inf"), float("-inf")]]
     )
@@ -1267,7 +1255,7 @@ def test_indexer_causal_visibility_and_candidate_pool() -> None:
         cos_sin_cache=cos_sin,
     )
     topk = backend._run_indexer(layer2, ctx, None, [q_len], torch.tensor([ctx_len], dtype=torch.int64), shared)
-    offset = cfg.window_size + q_len
+    offset = cfg.sliding_window + q_len
     for query in range(q_len):
         visible = (query + 1) // 2
         picks = topk[0, query]
@@ -1302,13 +1290,13 @@ def test_indexer_causal_visibility_and_candidate_pool() -> None:
     )
     topk5 = backend._run_indexer(layer5, ctx_late, None, [1], torch.tensor([ctx_len], dtype=torch.int64), shared5)
     picks = topk5[0, 0]
-    assert (picks[picks >= 0] - (cfg.window_size + 1)).tolist() == [1, 3, 4, 6]
+    assert (picks[picks >= 0] - (cfg.sliding_window + 1)).tolist() == [1, 3, 4, 6]
 
     backend.index_topk = 512
     topk_wide = backend._run_indexer(layer5, ctx_late, None, [1], torch.tensor([ctx_len], dtype=torch.int64), shared5)
     picks_wide = topk_wide[0, 0]
     assert picks_wide.numel() == ctx_len
-    assert (picks_wide[picks_wide >= 0] - (cfg.window_size + 1)).tolist() == [1, 3, 4, 6]
+    assert (picks_wide[picks_wide >= 0] - (cfg.sliding_window + 1)).tolist() == [1, 3, 4, 6]
     assert (picks_wide == -1).sum().item() == ctx_len - 4
 
 
@@ -1323,8 +1311,7 @@ def test_swa_window_lower_bound_is_per_query() -> None:
         ring_pos = (prev_ctx - win) + torch.arange(win, dtype=torch.int64)
         positions_seq = prev_ctx + torch.arange(q_len, dtype=torch.int64)
         col_pos = torch.cat((ring_pos, positions_seq), dim=0)
-        cols = torch.arange(col_pos.numel(), dtype=torch.int64)
-        idxs = _window_visible_idxs(positions_seq, col_pos, cols, win)
+        idxs = _window_visible_idxs(positions_seq, col_pos, win)
         for i in range(q_len):
             p = prev_ctx + i
             picked = idxs[i][idxs[i] >= 0]
@@ -1418,7 +1405,7 @@ def test_forward_smoke_and_prefill_decode_consistency() -> None:
     device = _active_device()
     lm = _make_forward_lm(torch.bfloat16, seed=41, device=device)
     cfg = lm.cfg
-    n_seqs, prompt_len, decode_steps = 2, cfg.window_size + 1, 4
+    n_seqs, prompt_len, decode_steps = 2, cfg.sliding_window + 1, 4
     harness = _V41ForwardHarness(lm, _DSV41_FORWARD_CONFIG, n_seqs, torch.bfloat16, device=device)
     input_ids = torch.randint(0, cfg.vocab_size, (n_seqs, prompt_len)).to(device)
 
@@ -1451,7 +1438,7 @@ def test_forward_smoke_and_prefill_decode_consistency() -> None:
 
     shared = harness.backend._v41_shared
     topk5 = shared.topk_idxs
-    compress_offset = cfg.window_size + prompt_len
+    compress_offset = cfg.sliding_window + prompt_len
     for seq in range(n_seqs):
         pool = shared.candidates[seq]
         for query in range(prompt_len):
@@ -1471,7 +1458,7 @@ def test_forward_smoke_and_prefill_decode_consistency() -> None:
                 is_prefill=False,
             )
         assert torch.isfinite(step_hidden.float()).all()
-    second_block_rows = prompt_len - cfg.window_size + decode_steps
+    second_block_rows = prompt_len - cfg.sliding_window + decode_steps
     assert (swa[1, :second_block_rows].abs().sum(dim=-1) > 0).all()
     assert (swa[1, second_block_rows:] == 0).all()
     assert (swa[3, :second_block_rows].abs().sum(dim=-1) > 0).all()
@@ -1770,7 +1757,7 @@ def test_swa_cached_long_chunk_preserves_history(monkeypatch: pytest.MonkeyPatch
     values = torch.arange(1, prefix_len + chunk_len + 1, dtype=torch.float32)
     assert caches[0].swa is not None
     flat = caches[0].swa.view(-1, cfg.head_dim)
-    capacity = ring_blocks * cfg.window_size
+    capacity = ring_blocks * cfg.sliding_window
     for pos in range(prefix_len):
         flat[pos % capacity].fill_(values[pos])
     positions = torch.arange(prefix_len, prefix_len + chunk_len)
@@ -1801,7 +1788,7 @@ def test_swa_cached_long_chunk_preserves_history(monkeypatch: pytest.MonkeyPatch
     actual = backend.execute_csa2_layer(query, current_kv, layer)
     expected = torch.stack(
         [
-            values[pos - cfg.window_size + 1 : pos + 1].sum() / (cfg.window_size + 1)
+            values[pos - cfg.sliding_window + 1 : pos + 1].sum() / (cfg.sliding_window + 1)
             for pos in range(prefix_len, prefix_len + chunk_len)
         ]
     )
@@ -1818,7 +1805,7 @@ def test_csa2_sink_normalizer_follows_loaded_flag(monkeypatch: pytest.MonkeyPatc
     assert caches[0].swa is not None
     flat = caches[0].swa.view(-1, cfg.head_dim)
     for pos in range(prefix_len):
-        flat[pos % cfg.window_size].fill_(values[pos])
+        flat[pos % cfg.sliding_window].fill_(values[pos])
     dsa = backend._builder.build(
         multi_block_tables=[
             torch.tensor([[0]], dtype=torch.int32),
@@ -1844,14 +1831,14 @@ def test_csa2_sink_normalizer_follows_loaded_flag(monkeypatch: pytest.MonkeyPatc
     )
     query = torch.zeros(chunk_len, cfg.n_heads, cfg.head_dim)
     current_kv = values[prefix_len:, None].expand(-1, cfg.head_dim).contiguous()
-    visible = values[prefix_len - cfg.window_size + 1 : prefix_len + 1].sum()
+    visible = values[prefix_len - cfg.sliding_window + 1 : prefix_len + 1].sum()
 
     absent = backend.execute_csa2_layer(query, current_kv, layer)
-    torch.testing.assert_close(absent, (visible / cfg.window_size).expand_as(absent))
+    torch.testing.assert_close(absent, (visible / cfg.sliding_window).expand_as(absent))
 
     layer.attn_sink_loaded = True
     loaded = backend.execute_csa2_layer(query, current_kv, layer)
-    expected_loaded = visible / (cfg.window_size + torch.exp(sink))
+    expected_loaded = visible / (cfg.sliding_window + torch.exp(sink))
     torch.testing.assert_close(loaded, expected_loaded[None, :, None].expand_as(loaded))
 
 
@@ -1886,7 +1873,7 @@ def test_compressor_cached_long_chunk_preserves_partial_group() -> None:
         )
 
     prefix = torch.randn(3, cfg.hidden_size)
-    chunk = torch.randn(2 * cfg.window_size + 3, cfg.hidden_size)
+    chunk = torch.randn(2 * cfg.sliding_window + 3, cfg.hidden_size)
     old_kv, old_score = layer.compress_kv_score(prefix)
     new_kv, new_score = layer.compress_kv_score(chunk)
     members = torch.stack((old_kv[2], new_kv[0]))
@@ -2046,7 +2033,7 @@ def test_compressor_mixed_padding_preserves_live_rows(ctx_lens: list[int]) -> No
             for name in ("compress_kv_state", "compress_score_state"):
                 assert torch.equal(getattr(caches[2], name)[2 * seq : 2 * seq + 2], before[name][2 * seq : 2 * seq + 2])
         elif length % layer.mode.compress_ratio:
-            slot = 2 * seq * cfg.window_size + length - 1
+            slot = 2 * seq * cfg.sliding_window + length - 1
             assert torch.allclose(caches[2].compress_kv_state.view(-1, cfg.head_dim)[slot], kv[seq], atol=1e-6)
             assert torch.allclose(caches[2].compress_score_state.view(-1, cfg.head_dim)[slot], scores[seq], atol=1e-6)
         else:
@@ -2090,7 +2077,7 @@ def test_graph_tables_preserve_logical_swa_and_token_capacity(max_model_len: int
     from xllm.python.model_executor.runners.decode_acl_graph import DecodeAclGraphRunner
 
     cfg = DeepseekV41Config.from_dict(_DSV41_FORWARD_CONFIG)
-    window = cfg.window_size
+    window = cfg.sliding_window
     backend = _make_csa2_backend(cfg)
     columns = (max_model_len + window - 1) // window + 1
     tables = backend.create_graph_block_tables(2, max_model_len, columns)
@@ -2099,7 +2086,6 @@ def test_graph_tables_preserve_logical_swa_and_token_capacity(max_model_len: int
     backend.bind_kv_caches(_allocate_v41_layer_caches(cfg, n_seqs=2, dtype=torch.float32))
     static = SimpleNamespace(multi_block_tables=tables)
     runner = DecodeAclGraphRunner.__new__(DecodeAclGraphRunner)
-    swa_flat = torch.arange(5 * window).reshape(-1, 1)
     for length in (window - 1, window, window + 1, 2 * window - 1, 2 * window, 2 * window + 1, max_model_len):
         live_begin = max(0, length - window) // window
         page_count = (length + window - 1) // window
@@ -2123,7 +2109,7 @@ def test_graph_tables_preserve_logical_swa_and_token_capacity(max_model_len: int
         )
         positions = torch.arange(max(0, length - window), length)
         for seq in range(2):
-            slots = backend._gather_swa_positions(swa_flat, dsa.block_tables[0][0], seq, positions, window)[:, 0]
+            slots = _cache_slots(dsa.block_tables[0][0], seq, positions, window)
             expected_blocks = source[seq, positions // window].long()
             assert torch.equal(slots, expected_blocks * window + positions % window)
     for table, group in zip(tables[1:], backend.group_infos[1:], strict=True):
@@ -2243,7 +2229,7 @@ def test_compressed_attention_ignores_uncommitted_capacity(poison: float) -> Non
         attn_sink_loaded=False,
     )
     shared = CSA2SharedRuntime(key_cache=cache, key_block_table=table)
-    topk = torch.tensor([[[-1], [cfg.window_size + length], [cfg.window_size + length]]], dtype=torch.int32)
+    topk = torch.tensor([[[-1], [cfg.sliding_window + length], [cfg.sliding_window + length]]], dtype=torch.int32)
     query = torch.zeros(length, cfg.n_heads, cfg.head_dim)
     actual = backend._csa2_attention(
         query,

@@ -60,7 +60,7 @@ class Phi3Config(Phi3CheckpointConfig):
     rms_norm_eps: float = 1e-5
     rope_theta: float = 10000.0
     max_position_embeddings: int = 4096
-    sliding_window: int = -1
+    sliding_window: int = 0
     tp_size: int = 1
     tp_rank: int = 0
     dp_size: int = 1
@@ -84,10 +84,6 @@ class Phi3Config(Phi3CheckpointConfig):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(value) or value <= 0:
                 raise ValueError(f"{name} must be a finite positive number")
-        if isinstance(self.sliding_window, bool) or not isinstance(self.sliding_window, int):
-            raise ValueError("sliding_window must be an integer")
-        if self.sliding_window == 0 or self.sliding_window < -1:
-            raise ValueError("sliding_window must be positive, or -1 to disable it")
 
     @classmethod
     def from_dict(cls, config: dict) -> Phi3Config:
@@ -180,8 +176,7 @@ class Phi3Attention(nn.Module):
             num_kv_heads=self.num_kv_heads,
             head_dim=self.head_dim,
             scale=self.head_dim**-0.5,
-            # The HF mask counts preceding tokens; xLLM counts the current token too.
-            sliding_window=cfg.sliding_window + 1 if cfg.sliding_window > 0 else -1,
+            sliding_window=cfg.sliding_window,
             layer_id=layer_id,
         )
 

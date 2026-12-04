@@ -132,8 +132,7 @@ bool QuantLightningIndexerMetadataCpuKernel::CheckSingleParam() {
     return false;
   }
   // sparse_mode 校验
-  if (sparseMode_ != static_cast<uint32_t>(SparseMode::DEFAULT_MASK) &&
-      sparseMode_ != static_cast<uint32_t>(SparseMode::RIGHT_DOWN_CAUSAL)) {
+  if (sparseMode_ != 0 && sparseMode_ != 3) {
     KERNEL_LOG_ERROR("sparse_mode should be 0/3, but got %d", sparseMode_);
     return false;
   }
@@ -261,15 +260,6 @@ bool QuantLightningIndexerMetadataCpuKernel::ParamsInit() {
   int32_t qBatchSize_ = GetQueryBatchSize();
   int32_t kvBatchSize_ = GetKvBatchSize();
   isActQBatchPlus = (qBatchSize_ > kvBatchSize_);
-  auto mode = static_cast<SparseMode>(sparseMode_);
-  if (mode == SparseMode::RIGHT_DOWN_CAUSAL) {
-    attentionMode_ = 1;
-    preToken_ = INT64_MAX;
-  } else if (mode == SparseMode::DEFAULT_MASK) {
-    attentionMode_ = 0;
-  } else if (mode == SparseMode::BAND) {
-    attentionMode_ = 1;
-  }
   groupSize_ = numHeadsQ_ / numHeadsK_;
   batchSize_ = std::min(qBatchSize_, kvBatchSize_);
   validSocVersion_ = ProcessSocVersion();
@@ -331,36 +321,6 @@ void QuantLightningIndexerMetadataCpuKernel::CalcSplitInfo(
   return;
 }
 
-int64_t QuantLightningIndexerMetadataCpuKernel::CalcPreTokenLeftUp(
-    uint32_t s1Size,
-    uint32_t s2Size) {
-  auto mode = static_cast<SparseMode>(sparseMode_);
-  if (mode == SparseMode::BAND) {
-    return static_cast<int64_t>(s1Size) - static_cast<int64_t>(s2Size) +
-           preToken_;
-  }
-  return preToken_;
-}
-
-int64_t QuantLightningIndexerMetadataCpuKernel::CalcNextTokenLeftUp(
-    uint32_t s1Size,
-    uint32_t s2Size) {
-  auto mode = static_cast<SparseMode>(sparseMode_);
-  switch (mode) {
-    case SparseMode::DEFAULT_MASK:
-    case SparseMode::ALL_MASK:
-    case SparseMode::LEFT_UP_CAUSAL:
-      return nextToken_;
-    case SparseMode::RIGHT_DOWN_CAUSAL:
-      return static_cast<int64_t>(s2Size) - static_cast<int64_t>(s1Size);
-    case SparseMode::BAND:
-      return static_cast<int64_t>(s2Size) - static_cast<int64_t>(s1Size) +
-             nextToken_;
-    default:
-      return nextToken_;
-  }
-}
-
 int64_t QuantLightningIndexerMetadataCpuKernel::CalcCost(uint32_t basicM,
                                                          uint32_t basicS2) {
   uint32_t alignBasicM = basicM / groupSize_;
@@ -400,46 +360,6 @@ BlockCost<int64_t> QuantLightningIndexerMetadataCpuKernel::CalcCostTable(
   return typeCost;
 }
 
-Range<int64_t> QuantLightningIndexerMetadataCpuKernel::CalcS2TokenRange(
-    uint32_t s1GIdx,
-    const BatchCache& batchCache) {
-  // no mask
-  if (!attentionMode_) {  // attentionMaskFlag ?
-    return std::make_pair(0, static_cast<int64_t>(batchCache.s2Size));
-  }
-  // 1. calc index of s2FirstToken, s2LastToken by index of s1GFirstToken,
-  // s1GLastToken
-  int64_t s1GFirstToken =
-      static_cast<int64_t>(s1GIdx) * static_cast<int64_t>(mBaseSize_);
-  int64_t s1GLastToken =
-      std::min(s1GFirstToken + static_cast<int64_t>(mBaseSize_),
-               static_cast<int64_t>(batchCache.s1Size) *
-                   static_cast<int64_t>(groupSize_)) -
-      1;
-  int64_t s1FirstToken = 0;
-  int64_t s1LastToken = 0;
-  if (isS1G_) {
-    s1FirstToken = s1GFirstToken / static_cast<int64_t>(groupSize_);
-    s1LastToken = s1GLastToken / static_cast<int64_t>(groupSize_);
-  } else {
-    if (s1GFirstToken / batchCache.s1Size == s1GLastToken / batchCache.s1Size) {
-      // start and end locate in one G
-      s1FirstToken = s1GFirstToken % static_cast<int64_t>(batchCache.s1Size);
-      s1LastToken = s1GLastToken % static_cast<int64_t>(batchCache.s1Size);
-    } else {
-      // start and end locate in tow or more G, but working same as crossing a
-      // complete block
-      s1FirstToken = 0;
-      s1LastToken = batchCache.s1Size;
-    }
-  }
-
-  int64_t s2FirstToken = s1FirstToken - batchCache.preTokenLeftUp;
-  int64_t s2LastToken = s1LastToken + batchCache.nextTokenLeftUp;
-
-  return std::make_pair(s2FirstToken, s2LastToken);
-}
-
 void QuantLightningIndexerMetadataCpuKernel::CalcBatchCache(
     uint32_t bIdx,
     const SplitContext& splitContext,
@@ -449,10 +369,8 @@ void QuantLightningIndexerMetadataCpuKernel::CalcBatchCache(
   batchCache.bIdx = bIdx;
   batchCache.s1Size = GetS1SeqSize(bIdx);
   batchCache.s2Size = GetS2SeqSize(bIdx);
-  batchCache.preTokenLeftUp =
-      CalcPreTokenLeftUp(batchCache.s1Size, batchCache.s2Size);
   batchCache.nextTokenLeftUp =
-      CalcNextTokenLeftUp(batchCache.s1Size, batchCache.s2Size);
+      static_cast<int64_t>(batchCache.s2Size) - batchCache.s1Size;
   batchCache.typeCost = CalcCostTable(mBaseSize_,
                                       s2BaseSize_,
                                       splitInfo.s1GTailSize[bIdx],
@@ -478,19 +396,28 @@ void QuantLightningIndexerMetadataCpuKernel::CalcS1GCache(
     return;
   }
 
-  auto s2TokenRange = CalcS2TokenRange(s1GIdx, batchCache);
-  int64_t s2FirstToken = s2TokenRange.first;
-  int64_t s2LastToken = s2TokenRange.second;
-  // get valid range
-  s2FirstToken = Clip(s2FirstToken,
-                      static_cast<int64_t>(0),
-                      static_cast<int64_t>(batchCache.s2Size - 1U));
-  s2LastToken = Clip(s2LastToken,
-                     static_cast<int64_t>(0),
-                     static_cast<int64_t>(batchCache.s2Size - 1U));
-
-  // get block start & end
-  uint32_t s2CmpLength = (s2LastToken - s2FirstToken + 1) / cmpRatio_;
+  const int64_t maxS2Token = batchCache.s2Size - 1U;
+  int64_t s2LastToken = maxS2Token;
+  if (sparseMode_ != 0) {
+    const int64_t s1GFirstToken = static_cast<int64_t>(s1GIdx) * mBaseSize_;
+    const int64_t s1GLastToken =
+        std::min(s1GFirstToken + mBaseSize_,
+                 static_cast<int64_t>(batchCache.s1Size) * groupSize_) -
+        1;
+    int64_t s1LastToken;
+    if (isS1G_) {
+      s1LastToken = s1GLastToken / groupSize_;
+    } else if (s1GFirstToken / batchCache.s1Size ==
+               s1GLastToken / batchCache.s1Size) {
+      s1LastToken = s1GLastToken % batchCache.s1Size;
+    } else {
+      s1LastToken = batchCache.s1Size;
+    }
+    s2LastToken = Clip<int64_t>(s1LastToken + batchCache.nextTokenLeftUp,
+                                /*minValue=*/0,
+                                maxS2Token);
+  }
+  const uint32_t s2CmpLength = (s2LastToken + 1) / cmpRatio_;
   if (s2CmpLength == 0) {
     s1GCache.s2Start = 0U;
     s1GCache.s2End = 0U;

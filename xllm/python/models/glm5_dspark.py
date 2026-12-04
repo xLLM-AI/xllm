@@ -64,7 +64,6 @@ class Glm5DSparkConfig(Qwen3DSparkConfig):
         values.update({key: value for key, value in config.items() if value is not None})
         values["head_dim"] = int(values.get("qk_nope_head_dim", 192)) + int(values.get("qk_rope_head_dim", 64))
         values["n_kv_heads"] = 1
-        values["sliding_window"] = max(int(values.get("sliding_window") or 0), 0)
         values.setdefault("tie_word_embeddings", False)
         base = Qwen3DSparkConfig.from_dict(values)
         return cls(
@@ -86,8 +85,8 @@ class Glm5DSparkConfig(Qwen3DSparkConfig):
             raise ValueError("MLA DSpark projection dimensions must be positive")
         if self.qk_rope_head_dim % 2:
             raise ValueError("MLA DSpark RoPE dimension must be even")
-        if self.attention_bias or self.sliding_window:
-            raise ValueError("MLA DSpark supports bias-free full attention only")
+        if self.attention_bias:
+            raise ValueError("MLA DSpark does not support attention bias")
 
 
 def _apply_rope(value: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, *, interleaved: bool) -> torch.Tensor:
@@ -103,7 +102,7 @@ class Glm5DSparkAttention(Attention):
     def __init__(self, cfg: Glm5DSparkConfig, layer_id: int, dtype: torch.dtype, device: torch.device) -> None:
         heads, _ = cfg.head_split()
         super().__init__(
-            heads, 1, cfg.kv_lora_rank + cfg.qk_rope_head_dim, cfg.head_dim**-0.5, 0, layer_id, causal=False
+            heads, 1, cfg.kv_lora_rank + cfg.qk_rope_head_dim, cfg.head_dim**-0.5, 0, layer_id, causal=cfg.causal
         )
         self.cfg = cfg
         self.qk_rope_head_dim = cfg.qk_rope_head_dim

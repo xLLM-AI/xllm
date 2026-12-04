@@ -78,6 +78,7 @@ const ModelArgsLoader kDeepseekOCRModelArgsLoader = [](const JsonReader& json,
   LOAD_ARG_OR(n_kv_heads, "num_key_value_heads", 10);
   LOAD_ARG_OR(rms_norm_eps, "rms_norm_eps", 1e-06);
   LOAD_ARG_OR(rope_theta, "rope_theta", 10000.0f);
+  LOAD_SLIDING_WINDOW();
   LOAD_ARG_OR(dtype, "torch_dtype", "bfloat16");
   LOAD_ARG_OR(head_dim, "head_dim", 128);
   LOAD_ARG_OR(vocab_size, "vocab_size", 129280);

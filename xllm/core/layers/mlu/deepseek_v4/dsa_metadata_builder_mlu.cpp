@@ -20,6 +20,7 @@ limitations under the License.
 #include <algorithm>
 #include <cstdint>
 #include <memory>
+#include <numeric>
 #include <vector>
 
 #include "core/common/constants.h"
@@ -37,21 +38,20 @@ namespace {
 constexpr int64_t kIndexC4Ratio = 4;
 constexpr int64_t kC128Ratio = 128;
 
-void build_compressed_pad_positions(const torch::Tensor& input_positions,
-                                    int64_t ratio,
-                                    int32_t batch_size,
-                                    int64_t num_tokens,
-                                    torch::Tensor& out) {
+torch::Tensor build_compressed_pad_positions(
+    const torch::Tensor& input_positions,
+    int64_t ratio,
+    int32_t batch_size) {
   torch::Tensor mask = ((input_positions + 1) % ratio).eq(0);
   torch::Tensor cmp_pos = input_positions.index({mask});
   cmp_pos = (cmp_pos + 1) - ratio;
+  const int64_t num_tokens = input_positions.size(/*dim=*/0);
   const int64_t target = std::min(num_tokens, num_tokens / ratio + batch_size);
   const int64_t pad_right = target - cmp_pos.size(0);
   if (pad_right > 0) {
-    out = torch::cat({cmp_pos, torch::zeros({pad_right}, cmp_pos.options())});
-  } else {
-    out = cmp_pos.slice(0, 0, target);
+    return torch::cat({cmp_pos, torch::zeros({pad_right}, cmp_pos.options())});
   }
+  return cmp_pos.slice(/*dim=*/0, /*start=*/0, target);
 }
 
 std::vector<int32_t> seq_lens_to_vec(const torch::Tensor& tensor,
@@ -67,53 +67,28 @@ std::vector<int32_t> seq_lens_to_vec(const torch::Tensor& tensor,
   return tensor_to_vector<int32_t>(tensor.narrow(0, 0, batch_size));
 }
 
-torch::Tensor sanitize_block_table(const torch::Tensor& table) {
-  if (!table.defined()) {
-    return table;
-  }
-  return table.clamp_min(0);
-}
-
 torch::Tensor sanitize_swa_table(const torch::Tensor& table,
                                  int32_t block_size,
                                  const std::vector<int32_t>& ctx_lens,
                                  const std::vector<int32_t>& q_lens,
-                                 int32_t batch_size,
-                                 int64_t window_size) {
-  if (!table.defined()) {
-    return table;
-  }
-  CHECK_GT(block_size, 0) << "SWA block_size must be positive.";
-  CHECK_EQ(static_cast<int32_t>(ctx_lens.size()), batch_size)
-      << "SWA ctx_lens size must match batch_size.";
-  CHECK_EQ(static_cast<int32_t>(q_lens.size()), batch_size)
-      << "SWA q_lens size must match batch_size.";
-  CHECK_EQ(table.dim(), 2) << "SWA block table must be 2D.";
-  CHECK_GE(table.size(0), batch_size)
-      << "SWA block table rows must cover the active batch.";
+                                 int64_t sliding_window) {
+  const int64_t batch_size = ctx_lens.size();
 
   torch::Tensor contig_table = table.contiguous();
   auto table_acc = contig_table.accessor<int32_t, 2>();
   const int64_t cols = contig_table.size(1);
-  const int64_t block_size_i64 = static_cast<int64_t>(block_size);
-  const int64_t window_left =
-      window_size > 0 ? std::max<int64_t>(window_size - 1, 0) : 0;
 
-  for (int32_t seq = 0; seq < batch_size; ++seq) {
+  for (int64_t seq = 0; seq < batch_size; ++seq) {
     const int64_t ctx_len = static_cast<int64_t>(ctx_lens[seq]);
-    if (ctx_len <= 0) {
-      continue;
-    }
-    const int64_t q_len =
-        std::clamp<int64_t>(static_cast<int64_t>(q_lens[seq]), 0, ctx_len);
-    if (q_len <= 0) {
+    const int64_t q_len = q_lens[seq];
+    if (q_len == 0) {
       continue;
     }
     const int64_t q_start = ctx_len - q_len;
-    const int64_t live_token_begin =
-        std::max<int64_t>(0, q_start - window_left);
-    const int64_t live_col_begin = live_token_begin / block_size_i64;
-    const int64_t live_col_end = (ctx_len - 1) / block_size_i64;
+    const int64_t live_token_begin = std::max<int64_t>(
+        q_start + 1 - std::max<int64_t>(sliding_window, /*b=*/1), /*b=*/0);
+    const int64_t live_col_begin = live_token_begin / block_size;
+    const int64_t live_col_end = (ctx_len - 1) / block_size;
 
     CHECK_LT(live_col_end, cols)
         << "SWA absolute block table is too short for the live window. seq="
@@ -128,7 +103,7 @@ torch::Tensor sanitize_swa_table(const torch::Tensor& table,
     }
   }
 
-  return sanitize_block_table(contig_table);
+  return contig_table.clamp_min(/*min=*/0);
 }
 
 void sync_dsa_seq_metadata(AttentionMetadata& attn_metadata,
@@ -182,7 +157,7 @@ AttentionMetadata DSAMetadataBuilderMlu::build(
     const torch::Tensor& positions,
     const std::vector<std::vector<DSACacheInfo>>& caches_info,
     const std::vector<DSAGroupInfo>& group_infos,
-    int64_t window_size) {
+    int64_t sliding_window) {
   // 1. Build base AttentionMetadata (q_cu_seq_lens, block_table, etc.)
   AttentionMetadata attn_metadata =
       AttentionMetadataBuilder::build(params, /*enable_mla=*/true);
@@ -200,7 +175,7 @@ AttentionMetadata DSAMetadataBuilderMlu::build(
                    positions,
                    caches_info,
                    group_infos,
-                   window_size,
+                   sliding_window,
                    *dsa_metadata);
 
   // 4. Sync canonical DSA sequence metadata to AttentionMetadata.
@@ -218,7 +193,7 @@ void DSAMetadataBuilderMlu::build_dsa_fields(
     const torch::Tensor& positions,
     const std::vector<std::vector<DSACacheInfo>>& caches_info,
     const std::vector<DSAGroupInfo>& group_infos,
-    int64_t window_size,
+    int64_t sliding_window,
     DSAMetadata& dsa) {
   const bool is_decode = params.meta.batch_forward_type.is_decode();
   const int32_t batch_size = params.meta.num_sequences;
@@ -231,7 +206,10 @@ void DSAMetadataBuilderMlu::build_dsa_fields(
   build_seq_lengths(attn_metadata, batch_size, dsa, q_lens_vec, kv_lens_vec);
 
   if (positions.defined() && !is_decode) {
-    build_positions(params, batch_size, dsa);
+    dsa.c4_pad_positions =
+        build_compressed_pad_positions(positions, kIndexC4Ratio, batch_size);
+    dsa.c128_pad_positions =
+        build_compressed_pad_positions(positions, kC128Ratio, batch_size);
   }
 
   // --- Block tables / slots expansion ---
@@ -266,31 +244,38 @@ void DSAMetadataBuilderMlu::build_dsa_fields(
         << "), cannot align manager/group mapping.";
     const int32_t n_layers = static_cast<int32_t>(caches_info.size());
     const std::vector<int32_t>& ctx_lens = kv_lens_vec;
-    int64_t total_tokens = 0;
-    for (int32_t len : ctx_lens) {
-      total_tokens += static_cast<int64_t>(len);
-    }
 
     std::vector<torch::Tensor> proc_slots(manager_num);
     std::vector<torch::Tensor> proc_bt(manager_num);
     for (int32_t m = 0; m < manager_num; ++m) {
-      process_group(active_multi_block_tables[m],
-                    group_infos[m],
-                    ctx_lens,
-                    q_lens_vec,
-                    batch_size,
-                    total_tokens,
-                    proc_bt[m],
-                    proc_slots[m]);
-      if (group_infos[m].type == DSACacheType::SLIDING_WINDOW) {
-        proc_bt[m] = sanitize_swa_table(proc_bt[m],
-                                        group_infos[m].block_size,
-                                        ctx_lens,
-                                        q_lens_vec,
-                                        batch_size,
-                                        window_size);
+      const auto& group = group_infos[m];
+      const auto& raw_bt = active_multi_block_tables[m];
+      CHECK(raw_bt.defined() && raw_bt.dim() == 2)
+          << "DSA cache group " << m << " requires a 2-D block table.";
+      CHECK_GT(group.block_size, 0)
+          << "DSA cache group " << m << " requires a positive block size.";
+      if (group.type == DSACacheType::TOKEN) {
+        CHECK_GT(group.ratio, 0)
+            << "DSA token cache group " << m << " requires a positive ratio.";
+        process_token_group(raw_bt,
+                            group.ratio,
+                            group.block_size,
+                            ctx_lens,
+                            q_lens_vec,
+                            proc_bt[m],
+                            proc_slots[m]);
+        proc_bt[m] = proc_bt[m].clamp_min(/*min=*/0);
       } else {
-        proc_bt[m] = sanitize_block_table(proc_bt[m]);
+        CHECK_GE(raw_bt.size(/*dim=*/0), batch_size)
+            << "SWA block table rows must cover the batch.";
+        process_swa_group(raw_bt,
+                          group.block_size,
+                          ctx_lens,
+                          q_lens_vec,
+                          proc_bt[m],
+                          proc_slots[m]);
+        proc_bt[m] = sanitize_swa_table(
+            proc_bt[m], group.block_size, ctx_lens, q_lens_vec, sliding_window);
       }
     }
 
@@ -352,107 +337,15 @@ void DSAMetadataBuilderMlu::build_dsa_fields(
   dsa.caches_info = &caches_info;
 }
 
-torch::Tensor DSAMetadataBuilderMlu::expand_blocks_to_slots(
-    const torch::Tensor& block_table,
-    const DSAGroupInfo& gi,
-    const std::vector<int32_t>& ctx_lens,
-    int32_t batch_size,
-    int64_t total_tokens) {
-  const int32_t bs = gi.block_size;
-  auto slots = torch::full({total_tokens}, kPadSlotId, torch::kInt32);
-  auto slots_acc = slots.accessor<int32_t, 1>();
-  auto bt_acc = block_table.accessor<int32_t, 2>();
-  const int32_t max_blocks = block_table.size(1);
-
-  int64_t start_idx = 0;
-  for (int32_t seq = 0; seq < batch_size; ++seq) {
-    int64_t token_len = ctx_lens[seq];
-    int64_t slot_num = compute_slot_num(gi, token_len);
-
-    int64_t filled = 0;
-    for (int32_t blk = 0; blk < max_blocks && filled < slot_num; ++blk) {
-      int32_t block_id = bt_acc[seq][blk];
-      if (block_id < 0) break;
-      for (int32_t off = 0; off < bs && filled < slot_num; ++off) {
-        slots_acc[start_idx + filled] =
-            static_cast<int32_t>(static_cast<int64_t>(block_id) * bs + off);
-        ++filled;
-      }
-    }
-    start_idx += token_len;
-  }
-  return slots;
-}
-
-int64_t DSAMetadataBuilderMlu::compute_slot_num(const DSAGroupInfo& gi,
-                                                int64_t token_len) {
-  if (gi.type == DSACacheType::TOKEN) {
-    return token_len / gi.ratio;
-  }
-  // SLIDING_WINDOW
-  const int32_t bs = gi.block_size;
-  if (token_len > bs) {
-    return token_len % bs + bs;
-  }
-  int64_t n = token_len % bs;
-  return (n == 0 && token_len > 0) ? bs : n;
-}
-
-void DSAMetadataBuilderMlu::process_group(const torch::Tensor& raw_bt,
-                                          const DSAGroupInfo& gi,
-                                          const std::vector<int32_t>& ctx_lens,
-                                          const std::vector<int32_t>& q_lens,
-                                          int32_t batch_size,
-                                          int64_t total_tokens,
-                                          torch::Tensor& out_bt,
-                                          torch::Tensor& out_slots) {
-  if (gi.type == DSACacheType::TOKEN) {
-    process_token_group(raw_bt,
-                        gi.ratio,
-                        gi.block_size,
-                        ctx_lens,
-                        q_lens,
-                        batch_size,
-                        total_tokens,
-                        out_bt,
-                        out_slots);
-  } else if (gi.type == DSACacheType::SLIDING_WINDOW) {
-    process_swa_group(
-        raw_bt, gi.block_size, ctx_lens, q_lens, batch_size, out_bt, out_slots);
-  } else {
-    torch::Tensor raw_slots =
-        expand_blocks_to_slots(raw_bt, gi, ctx_lens, batch_size, total_tokens);
-    out_slots = raw_slots.clamp_min(0);
-    out_bt = raw_bt;
-  }
-}
-
 void DSAMetadataBuilderMlu::process_token_group(
     const torch::Tensor& raw_bt,
     int32_t ratio,
     int32_t block_size,
     const std::vector<int32_t>& ctx_lens,
     const std::vector<int32_t>& q_lens,
-    int32_t batch_size,
-    int64_t total_tokens,
     torch::Tensor& out_bt,
     torch::Tensor& out_slots) {
-  CHECK_EQ(static_cast<int32_t>(ctx_lens.size()), batch_size)
-      << "process_token_group requires ctx_lens.size == batch_size, got "
-      << ctx_lens.size() << " vs " << batch_size;
-  CHECK_EQ(static_cast<int32_t>(q_lens.size()), batch_size)
-      << "process_token_group requires q_lens.size == batch_size, got "
-      << q_lens.size() << " vs " << batch_size;
-  CHECK_GT(ratio, 0) << "process_token_group requires ratio > 0, got " << ratio;
-  CHECK_GT(block_size, 0) << "process_token_group requires block_size > 0, got "
-                          << block_size;
-  CHECK_EQ(raw_bt.dim(), 2)
-      << "process_token_group requires raw_bt dim == 2, got " << raw_bt.dim();
-
-  int64_t query_total_tokens = 0;
-  for (const int32_t q_len : q_lens) {
-    query_total_tokens += static_cast<int64_t>(q_len);
-  }
+  const int32_t batch_size = static_cast<int32_t>(ctx_lens.size());
 
   // Token caches commit one row only when a sequence crosses a compression
   // boundary. Count rows per sequence so multi-batch padding/dummy rows do not
@@ -460,8 +353,7 @@ void DSAMetadataBuilderMlu::process_token_group(
   int64_t committed_rows = 0;
   for (int32_t seq = 0; seq < batch_size; ++seq) {
     const int64_t ctx_len = static_cast<int64_t>(ctx_lens[seq]);
-    const int64_t q_len =
-        std::clamp<int64_t>(static_cast<int64_t>(q_lens[seq]), 0, ctx_len);
+    const int64_t q_len = q_lens[seq];
     const int64_t prev_ctx_len = ctx_len - q_len;
     committed_rows += ctx_len / ratio - prev_ctx_len / ratio;
   }
@@ -477,8 +369,7 @@ void DSAMetadataBuilderMlu::process_token_group(
   int64_t write_idx = 0;
   for (int32_t seq = 0; seq < batch_size; ++seq) {
     const int64_t ctx_len = static_cast<int64_t>(ctx_lens[seq]);
-    const int64_t q_len =
-        std::clamp<int64_t>(static_cast<int64_t>(q_lens[seq]), 0, ctx_len);
+    const int64_t q_len = q_lens[seq];
     const int64_t prev_ctx_len = ctx_len - q_len;
     const int64_t prev_committed = prev_ctx_len / ratio;
     const int64_t committed = ctx_len / ratio;
@@ -489,13 +380,8 @@ void DSAMetadataBuilderMlu::process_token_group(
     }
   }
 
-  CHECK_EQ(write_idx, committed_rows)
-      << "process_token_group committed slot count mismatch: write_idx="
-      << write_idx << ", committed_rows=" << committed_rows
-      << ", query_total_tokens=" << query_total_tokens << ", ratio=" << ratio
-      << ", batch_size=" << batch_size << ", total_tokens=" << total_tokens;
   out_slots = out_slots_tensor;
-  out_bt = raw_bt;  // keep original right-padded block_tables
+  out_bt = raw_bt;
 }
 
 void DSAMetadataBuilderMlu::process_swa_group(
@@ -503,28 +389,11 @@ void DSAMetadataBuilderMlu::process_swa_group(
     int32_t block_size,
     const std::vector<int32_t>& ctx_lens,
     const std::vector<int32_t>& q_lens,
-    int32_t batch_size,
     torch::Tensor& out_bt,
     torch::Tensor& out_slots) {
-  CHECK_EQ(static_cast<int32_t>(ctx_lens.size()), batch_size)
-      << "process_swa_group requires ctx_lens.size == batch_size, got "
-      << ctx_lens.size() << " vs " << batch_size;
-  CHECK_EQ(static_cast<int32_t>(q_lens.size()), batch_size)
-      << "process_swa_group requires q_lens.size == batch_size, got "
-      << q_lens.size() << " vs " << batch_size;
-  CHECK_GT(block_size, 0) << "process_swa_group requires block_size > 0, got "
-                          << block_size;
-  CHECK_EQ(raw_bt.dim(), 2)
-      << "process_swa_group requires raw_bt dim == 2, got " << raw_bt.dim();
-  CHECK_GE(raw_bt.size(0), batch_size)
-      << "process_swa_group requires raw_bt rows >= batch_size, got "
-      << raw_bt.size(0) << " vs " << batch_size;
-
-  int64_t query_total_tokens = 0;
-  for (int32_t seq = 0; seq < batch_size; ++seq) {
-    query_total_tokens += std::clamp<int64_t>(
-        static_cast<int64_t>(q_lens[seq]), 0, ctx_lens[seq]);
-  }
+  const int32_t batch_size = static_cast<int32_t>(ctx_lens.size());
+  const int64_t query_total_tokens =
+      std::accumulate(q_lens.begin(), q_lens.end(), /*init=*/int64_t{0});
 
   // SWA cache writes only the tokens produced by the current forward step.
   // Decode has one kv row; prefix slot 0 would incorrectly overwrite cache row
@@ -538,8 +407,7 @@ void DSAMetadataBuilderMlu::process_swa_group(
   int64_t write_idx = 0;
   for (int32_t seq = 0; seq < batch_size; ++seq) {
     const int64_t ctx_len = static_cast<int64_t>(ctx_lens[seq]);
-    const int64_t q_len =
-        std::clamp<int64_t>(static_cast<int64_t>(q_lens[seq]), 0, ctx_len);
+    const int64_t q_len = q_lens[seq];
     const int64_t q_start = ctx_len - q_len;
     for (int64_t i = 0; i < q_len; ++i) {
       out_slots_acc[write_idx++] = util::slot_for_position</*Ring=*/false>(
@@ -714,31 +582,6 @@ void DSAMetadataBuilderMlu::build_seq_lengths(
         static_cast<int64_t>(kv_lens_vec[static_cast<size_t>(i)]) -
         q_lens_vec[static_cast<size_t>(i)];
   }
-}
-
-void DSAMetadataBuilderMlu::build_positions(const ModelParamsView& params,
-                                            int32_t batch_size,
-                                            DSAMetadata& dsa_metadata) {
-  (void)params;
-  if (!dsa_metadata.input_positions.defined()) {
-    return;
-  }
-
-  const torch::Tensor input_positions = dsa_metadata.input_positions;
-  const int64_t num_tokens = input_positions.size(0);
-
-  // C4 / C128 compressed positions share the same construction; only the
-  // compression ratio differs.
-  build_compressed_pad_positions(input_positions,
-                                 /*ratio=*/kIndexC4Ratio,
-                                 batch_size,
-                                 num_tokens,
-                                 dsa_metadata.c4_pad_positions);
-  build_compressed_pad_positions(input_positions,
-                                 /*ratio=*/kC128Ratio,
-                                 batch_size,
-                                 num_tokens,
-                                 dsa_metadata.c128_pad_positions);
 }
 
 }  // namespace xllm::layer

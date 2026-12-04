@@ -29,9 +29,6 @@ from xllm.python.attention.backend import (
     MlaPreprocessContext,
     has_rope_dim,
 )
-from xllm.python.attention.expanded_decode_metadata import (
-    resolve_expanded_decode_metadata,
-)
 from xllm.python.attention.kv_shard_layout import KVShardLayout
 from xllm.python.attention.npu_paged_attention import (
     NpuPagedAttentionBackend,
@@ -123,11 +120,12 @@ class SfaDcpAttentionBackend(NpuPagedAttentionBackend):
         *,
         graph_mode: bool = False,
     ) -> None:
-        super().prepare(metadata, graph_mode=graph_mode)
+        expanded_metadata = self._prepare(metadata, graph_mode=graph_mode)
         self._sfa_metadata = None
         if self._kv_layout is None or self._builder is None:
             return
         prepared = getattr(metadata, "prepared_attention_state", None)
+        kv_seq_lens: torch.Tensor | None
         if isinstance(prepared, _PreparedMlaAttention):
             # Prepare retains only final Slot views. Derive DCP metadata here,
             # on the serialized Launch stream and inside ACL graph capture, so
@@ -137,9 +135,8 @@ class SfaDcpAttentionBackend(NpuPagedAttentionBackend):
             if graph_mode:
                 self._mla_max_seqlen_k = prepared.block_table.shape[1] * self.logical_page_size
         else:
-            expanded = resolve_expanded_decode_metadata(metadata, block_size=self.logical_page_size)
             slot_mapping = metadata.slot_mapping
-            kv_seq_lens = expanded.kv_seq_lens if expanded is not None else metadata.kv_seq_lens
+            kv_seq_lens = expanded_metadata.kv_seq_lens if expanded_metadata is not None else metadata.kv_seq_lens
         block_table = self._block_table_i32
         if block_table is None:
             raise RuntimeError("SFA DCP requires a block table.")
@@ -181,7 +178,7 @@ class SfaDcpAttentionBackend(NpuPagedAttentionBackend):
             )
 
         num_prefills = 0
-        if not graph_mode and not self._use_expanded_decode and (metadata.is_prefill or metadata.is_chunked_prefill):
+        if not graph_mode and expanded_metadata is None and (metadata.is_prefill or metadata.is_chunked_prefill):
             num_prefills = num_reqs
 
         if isinstance(prepared, _PreparedMlaAttention) and num_prefills == 0:

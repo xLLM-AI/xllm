@@ -31,7 +31,7 @@ python -m xllm.launch_server serve --binary-path="$XLLM_BINARY" \
   --nnodes=4 --backend=dit --model="$MODEL_PATH" --model_id=wan21-i2v \
   --model_impl=python --tp_size=2 --sp_size=2 --cfg_size=1 --vae_size=1 \
   --text_encoder_tp_size=1 --max_requests_per_batch=1 \
-  --dit_cache_policy=None --enable_graph=false --enable_rolling_load=false \
+  --enable_graph=false --enable_rolling_load=false \
   --dit_laser_attention_enabled=false --dit_sparse_attention_enabled=false \
   --master_node_addr=127.0.0.1:19885 --host=127.0.0.1 --port=8000 \
   --max_body_size=2147483648 --logtostderr=true
@@ -70,8 +70,7 @@ Base64/binary response contract. This model does not generate audio.
 Python Wan2.1 I2V supports Cache-DiT for both 480P and 720P. Install
 `cache-dit==1.5.1` when building from source; the NPU Docker requirements
 already include it. `python setup.py install` does not install dependencies.
-Cache-DiT is disabled by default and requires resident weights, eager execution,
-and `dit_cache_policy=None`.
+Cache-DiT is disabled by default and requires resident weights and eager execution.
 
 Enable it with `--enable_cache_dit=true`. `--cache_dit_config=/path/to/cache.json`
 sets service defaults; for example:

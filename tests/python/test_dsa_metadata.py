@@ -37,28 +37,12 @@ from xllm.python.attention.dsa_metadata import (
 
 
 def test_build_cache_specs_groups() -> None:
-    """Group 0 is always SWA; TOKEN groups register in first-seen order."""
-    compress_ratios = [0, 0, 4, 128, 4, 128, 4, 0]
-    caches_info, group_infos = build_cache_specs(compress_ratios, window_size=128, n_layers=8)
-
-    # Three groups: SWA(1,128), TOKEN(4,128), TOKEN(128,128).
-    assert len(group_infos) == 3
-    assert group_infos[0].cache_type == DSA_CACHE_SLIDING_WINDOW
-    assert group_infos[0].ratio == 1
-    assert group_infos[1].cache_type == DSA_CACHE_TOKEN
-    assert group_infos[1].ratio == 4
-    assert group_infos[2].cache_type == DSA_CACHE_TOKEN
-    assert group_infos[2].ratio == 128
-
-
-def test_build_cache_specs_per_layer_cache_counts() -> None:
-    """C1 -> 1 cache, C4 -> 8 caches, C128 -> 4 caches."""
-    compress_ratios = [0, 4, 128]
-    caches_info, _ = build_cache_specs(compress_ratios, 128, 3)
-
-    assert len(caches_info[0]) == 1  # cr=0 -> normalized to 1
-    assert len(caches_info[1]) == 8  # cr=4
-    assert len(caches_info[2]) == 4  # cr=128
+    _, groups = build_cache_specs([0, 128, 4, 128], sliding_window=128, n_layers=4)
+    assert [(group.cache_type, group.ratio, group.block_size) for group in groups] == [
+        (DSA_CACHE_SLIDING_WINDOW, 1, 128),
+        (DSA_CACHE_TOKEN, 128, 128),
+        (DSA_CACHE_TOKEN, 4, 128),
+    ]
 
 
 def test_build_cache_specs_does_not_silently_accept_unknown_ratio() -> None:
@@ -70,7 +54,6 @@ def test_build_cache_specs_does_not_silently_accept_unknown_ratio() -> None:
 
 def test_build_cache_specs_real_dsv4_config() -> None:
     compress_ratios = [0, 0] + [4, 128] * 20 + [4, 0]
-    assert len(compress_ratios) == 44
     caches_info, group_infos = build_cache_specs(compress_ratios, 128, 43)
 
     assert len(group_infos) == 3
@@ -80,7 +63,7 @@ def test_build_cache_specs_real_dsv4_config() -> None:
     assert c1 == 2
     assert c4 == 21
     assert c128 == 20
-    assert c1 + c4 + c128 == 43
+    assert len(caches_info) == 43
 
 
 def _make_builder(

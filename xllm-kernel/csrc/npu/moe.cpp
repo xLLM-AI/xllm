@@ -5,6 +5,7 @@
 #include <torch/types.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <optional>
 #include <string>
@@ -24,12 +25,21 @@ bool available(const AscendcApi& api) {
 }
 
 AscendcApi find_cann_api(const char* name) {
-  static void* const library = dlopen("libopapi.so", RTLD_NOW | RTLD_LOCAL);
-  if (library == nullptr) {
-    return {};
-  }
+  static const std::array<void*, 2> libraries = {
+      dlopen("libopapi_nn.so", RTLD_NOW | RTLD_LOCAL),
+      dlopen("libopapi_transformer.so", RTLD_NOW | RTLD_LOCAL)};
   const std::string workspace = std::string(name) + "GetWorkspaceSize";
-  return {dlsym(library, name), dlsym(library, workspace.c_str())};
+  for (void* library : libraries) {
+    if (library == nullptr) {
+      continue;
+    }
+    const AscendcApi api{dlsym(library, name),
+                         dlsym(library, workspace.c_str())};
+    if (available(api)) {
+      return api;
+    }
+  }
+  return {};
 }
 
 AscendcApi select_api(const char* package_name, const char* cann_name) {

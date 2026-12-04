@@ -149,13 +149,16 @@ class BlockManager {
       const Slice<int32_t>& token_ids,
       const Slice<Block>& existed_shared_blocks = {},
       const MMData& mm_data = MMData(),
-      const Slice<XXH3Key>& block_hashes = {}) = 0;
+      const Slice<XXH3Key>& block_hashes = {},
+      const std::shared_ptr<PrefixCacheProducer>& consumer = {}) = 0;
 
-  virtual void cache(const Slice<int32_t>& token_ids,
-                     std::vector<Block>& blocks,
-                     size_t existed_shared_blocks_num = 0,
-                     const MMData& mm_data = MMData(),
-                     const Slice<XXH3Key>& block_hashes = {}) = 0;
+  virtual void cache(
+      const Slice<int32_t>& token_ids,
+      std::vector<Block>& blocks,
+      size_t existed_shared_blocks_num = 0,
+      const MMData& mm_data = MMData(),
+      const Slice<XXH3Key>& block_hashes = {},
+      const std::shared_ptr<PrefixCacheProducer>& producer = {}) = 0;
   virtual void cache(const std::vector<Block>& blocks) = 0;
 
   virtual size_t num_blocks_in_prefix_cache() const = 0;

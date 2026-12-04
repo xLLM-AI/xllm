@@ -77,8 +77,6 @@ class DFlash2Qwen3Config(DFlashQwen3Config):
             raise ValueError("DFlash2 geometry values must be positive")
         if self.hidden_size % self.conv_group_size:
             raise ValueError("DFlash2 conv_group_size must divide hidden_size")
-        if self.sliding_window <= 0:
-            raise ValueError("DFlash2 requires a positive sliding_window")
         if self.selector_top_k > self.vocab_size:
             raise ValueError("DFlash2 selector_top_k must not exceed vocab_size")
 
@@ -144,10 +142,8 @@ class DFlash2Qwen3DecoderLayer(Qwen3DecoderLayer):
         layer_id: int,
         dtype: torch.dtype,
         device: torch.device,
-        causal: bool = False,
     ) -> None:
-        super().__init__(cfg, layer_id, dtype, device, causal=causal)
-        self.self_attn.attn.fia_sparse_mode = 4
+        super().__init__(cfg, layer_id, dtype, device)
         self.attention_conv = DFlash2GroupedConv(
             cfg.hidden_size,
             cfg.conv_kernel_size,

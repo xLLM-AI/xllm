@@ -233,6 +233,7 @@ DECLARE_uint32(prefetch_batch_size);
 DECLARE_uint32(layers_wise_copy_batchs);
 
 DECLARE_double(host_blocks_factor);
+DECLARE_bool(enable_fabric_host_kv);
 
 DECLARE_bool(enable_kvcache_store);
 
@@ -309,25 +310,7 @@ DECLARE_int32(random_seed);
 DECLARE_bool(enable_dsa_multi_stream);
 DECLARE_bool(enable_attn_dp_weight_sharding);
 
-DECLARE_string(dit_cache_policy);
-
-DECLARE_int64(dit_cache_warmup_steps);
-
-DECLARE_int64(dit_cache_n_derivatives);
-
-DECLARE_int64(dit_cache_skip_interval_steps);
-
-DECLARE_double(dit_cache_residual_diff_threshold);
-
 DECLARE_bool(enable_return_mm_full_embeddings);
-
-DECLARE_int64(dit_cache_start_steps);
-
-DECLARE_int64(dit_cache_end_steps);
-
-DECLARE_int64(dit_cache_start_blocks);
-
-DECLARE_int64(dit_cache_end_blocks);
 
 DECLARE_bool(dit_sp_communication_overlap);
 

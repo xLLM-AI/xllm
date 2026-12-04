@@ -23,15 +23,41 @@ limitations under the License.
 #include <utility>
 
 #include "core/kv_cache/block/block_manager.h"
+#include "core/kv_cache/prefix/prefix_cache_producer.h"
 
 namespace xllm {
 KVCacheBlockLease::KVCacheBlockLease(
     std::vector<Block> blocks,
-    std::vector<std::shared_ptr<KVCacheBlockLease>> transfer_leases)
-    : blocks_(std::move(blocks)),
-      transfer_leases_(std::move(transfer_leases)) {}
+    std::vector<std::shared_ptr<KVCacheBlockLease>> retained_leases,
+    std::shared_ptr<PrefixCacheProducer> producer)
+    : producer_(std::move(producer)),
+      blocks_(std::move(blocks)),
+      retained_leases_(std::move(retained_leases)) {}
 
-KVCacheBlockLease::~KVCacheBlockLease() { Block::release(std::move(blocks_)); }
+KVCacheBlockLease::~KVCacheBlockLease() {
+  if (producer_) {
+    producer_->abort();
+  }
+  Block::release(std::move(blocks_));
+}
+
+void KVCacheBlockLease::submit_forward() {
+  if (producer_) {
+    producer_->submit();
+  }
+  for (const auto& lease : retained_leases_) {
+    lease->submit_forward();
+  }
+}
+
+void KVCacheBlockLease::complete_forward() {
+  if (producer_) {
+    producer_->complete();
+  }
+  for (const auto& lease : retained_leases_) {
+    lease->complete_forward();
+  }
+}
 
 void Block::release(std::vector<Block> blocks) {
   size_t begin = 0;

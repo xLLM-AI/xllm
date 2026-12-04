@@ -58,11 +58,11 @@ size_t KVCachePrefetcher::num_pending_requests() const {
 }
 
 void KVCachePrefetcher::drain() {
+  // Host copy completions can arrive without any Store admission in flight.
+  manager_.drain_prefetch_completions();
   if (num_pending_requests() == 0) {
     return;
   }
-
-  manager_.drain_prefetch_completions();
 
   std::deque<std::shared_ptr<Request>> requests;
   {
@@ -128,6 +128,7 @@ void KVCachePrefetcher::shutdown() {
         pending_requests_.fetch_sub(unissued, std::memory_order_acq_rel);
     CHECK_GE(previous, unissued);
   }
+  manager_.shutdown_storage_prefetch();
   drain();
   CHECK_EQ(pending_requests_.load(std::memory_order_acquire), 0u)
       << "KVCachePrefetcher shut down with pending prefetch callbacks";

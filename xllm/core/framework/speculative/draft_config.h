@@ -28,9 +28,11 @@ namespace xllm {
 ModelArgsAdapter build_draft_model_args_adapter(std::string_view algorithm,
                                                 std::string_view model_impl);
 
+void apply_block_diffusion_target_config(ModelArgs& args,
+                                         const std::string& draft_model_path);
+
 // Returns zero-based post-layer capture indices from a draft checkpoint.
 std::vector<int32_t> read_capture_layer_ids(
-    const std::string& model_weights_path,
-    bool required = true);
+    const std::string& model_weights_path);
 
 }  // namespace xllm

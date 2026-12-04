@@ -20,7 +20,6 @@ limitations under the License.
 
 #include <cstdint>
 #include <memory>
-#include <optional>
 #include <vector>
 
 namespace xllm::layer {
@@ -115,15 +114,10 @@ class PyAttentionMetadataView final {
   void set_dsa_graph_block_table_cols(int64_t value);
   bool dsa_graph_mode() const;
   void set_dsa_graph_mode(bool value);
-  bool decode_kv_per_request() const { return decode_kv_per_request_; }
   bool is_prefill() const;
   bool is_chunked_prefill() const;
   bool is_mixed() const;
-  // Present widths are positive; null means variable widths or absent layout.
-  std::optional<int32_t> decode_query_width() const {
-    return decode_query_width_;
-  }
-  int32_t num_speculative_tokens() const;
+  bool is_causal() const;
   bool is_target_verify() const { return is_target_verify_; }
   bool is_dummy() const;
 
@@ -133,10 +127,8 @@ class PyAttentionMetadataView final {
       std::vector<int32_t>& host_vec);
 
   std::shared_ptr<layer::AttentionMetadata> metadata_;
-  bool decode_kv_per_request_;
   bool is_chunked_prefill_ = false;
   bool is_target_verify_ = false;
-  std::optional<int32_t> decode_query_width_;
   torch::Tensor kv_seq_lens_host_;
   torch::Tensor q_seq_lens_host_;
   std::vector<int32_t> new_cache_slots_host_values_;

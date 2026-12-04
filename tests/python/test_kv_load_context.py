@@ -21,6 +21,7 @@ import pytest
 import torch
 import torch.nn as nn
 
+from xllm.python.layers.qwen3_5.decoder_layer import Qwen3_5DecoderLayer
 from xllm.python.model_executor.forward_context import (
     AclGraphExecutionState,
     ForwardContext,
@@ -104,6 +105,36 @@ class _IdentityNorm(nn.Module):
         self, hidden: torch.Tensor, residual: torch.Tensor | None = None
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         return hidden if residual is None else (hidden, residual)
+
+
+@pytest.mark.parametrize("layer_type", ["full_attention", "linear_attention"])
+def test_qwen_prefill_waits_before_reading_restored_state(layer_type: str) -> None:
+    layer = Qwen3_5DecoderLayer.__new__(Qwen3_5DecoderLayer)
+    nn.Module.__init__(layer)
+    layer.layer_id = 0
+    layer.layer_type = layer_type
+    layer.input_layernorm = _IdentityNorm()
+    layer.post_attention_layernorm = _IdentityNorm()
+    layer.mlp = nn.Identity()
+    state = torch.zeros(1)
+    layer.self_attn = lambda positions, hidden, rotary: hidden + state
+    layer.linear_attn = lambda hidden: hidden + state
+
+    def restore(group: int) -> bool:
+        assert group == 0
+        state.fill_(19)
+        return True
+
+    synchronizer = MagicMock()
+    synchronizer.size.return_value = 2  # One target group plus the final draft event.
+    synchronizer.wait_group.side_effect = restore
+    load = KVLoadContext(synchronizer, 1, 1)
+    ctx = ForwardContext(MagicMock(), torch.device("cpu"), MagicMock(), [], kv_load=load)
+    with forward_context(ctx):
+        result, _ = layer(torch.ones(1), None, torch.zeros(1, dtype=torch.long))
+    load.check_consumed()
+    torch.testing.assert_close(result, torch.tensor([20.0]))
+    synchronizer.wait_group.assert_called_once_with(0)
 
 
 def _make_cache_layer(index: int, cache: torch.Tensor, trace: list[tuple[str, int]]) -> Glm52DecoderLayer:

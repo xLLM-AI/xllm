@@ -382,7 +382,6 @@ class FluxFillPipelineImpl : public FluxPipelineBaseImpl {
       torch::Tensor timestep =
           t.expand({latents->size(0)}).to(options_.device());
 
-      int64_t step_id = i + 1;
       torch::Tensor input_latents =
           torch::cat({latents.value(), masked_image_latents.value()}, 2);
 
@@ -392,8 +391,7 @@ class FluxFillPipelineImpl : public FluxPipelineBaseImpl {
                                 pooled_prompt_embeds.value(),
                                 timestep / 1000,
                                 image_rotary_emb,
-                                guidance,
-                                step_id);
+                                guidance);
       auto prev_latents = scheduler_->step(noise_pred, t, latents.value());
       latents = prev_latents.detach().to(options_.device());
     }

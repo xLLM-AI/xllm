@@ -99,6 +99,9 @@ struct SequenceParams {
 
   bool is_graph_warmup = false;
 
+  EmbeddingOutputLayout embedding_output_layout =
+      EmbeddingOutputLayout::PER_SEQUENCE;
+
   // request id for suffix-decoding request identity
   std::string request_id;
 
@@ -216,6 +219,10 @@ class Sequence final {
   void update_last_step_token(const Token& token, size_t token_offset = 0);
   bool has_new_tokens_generated() const {
     return num_tokens_ > stream_output_token_offset_;
+  }
+
+  EmbeddingOutputLayout embedding_output_layout() const {
+    return sequence_params_.embedding_output_layout;
   }
 
   // update mm embeddings to the sequence
@@ -467,7 +474,6 @@ class Sequence final {
 
   // whether the prefill stage has been cached.
   bool is_cache_block_for_prefill_ = false;
-  bool is_mm_embed_ = false;
 
   SequenceParams sequence_params_;
 

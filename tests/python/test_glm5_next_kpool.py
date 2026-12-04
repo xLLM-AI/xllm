@@ -258,6 +258,8 @@ def test_fused_pool_selection_does_not_materialize_history_mask(
     query_len: int,
 ) -> None:
     pytest.importorskip("torch_npu")
+    from xllm.python.kernels_npu import sparse_attention
+
     device = torch.device(os.environ["XLLM_KDA_TEST_NPU_DEVICE"])
     torch.npu.set_device(device)
     indexer = _indexer(device)
@@ -293,7 +295,7 @@ def test_fused_pool_selection_does_not_materialize_history_mask(
     def _unexpected_arange(*_args: object, **_kwargs: object) -> None:
         pytest.fail("fused paged selection must not construct a length-sized mask")
 
-    monkeypatch.setattr(glm5_next.kernels, "pool_key_indexer", _pool_indexer, raising=False)
+    monkeypatch.setattr(sparse_attention, "_pool_key_indexer", _pool_indexer)
     monkeypatch.setattr(glm5_next, "in_acl_graph", lambda: True)
     monkeypatch.setattr(torch, "arange", _unexpected_arange)
     actual = indexer.select_topk(
