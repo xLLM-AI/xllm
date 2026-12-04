@@ -287,11 +287,6 @@ def _apply_rotary(states: torch.Tensor, rotary: tuple[torch.Tensor, torch.Tensor
     return torch.cat((position, states[..., rotary_dims:]), dim=-1)
 
 
-@cache
-def _is_ascend_910b(device: torch.device) -> bool:
-    return device.type == "npu" and torch.npu.get_device_name(device).startswith("Ascend910B")
-
-
 def _dense_attention(
     attn: MiniMaxH3Attention,
     states: torch.Tensor,
@@ -359,7 +354,6 @@ def _dense_attention(
             and head_dim == 128
             and query.dtype == torch.bfloat16
             and 24576 <= live_rows <= rows <= 114688
-            and _is_ascend_910b(query.device)
         ):
             # Independent head tiling helps long sequences. At larger lengths,
             # two heads per document recover some layout and scheduling cost.
