@@ -128,7 +128,7 @@ class BuildCommandsTest(unittest.TestCase):
                 with self.subTest(command=command_type.__name__, device=device, fails=fails):
                     command = self._command(command_type, device)
                     command.build_temp = str(self.cmake_dir)
-                    command.test_name = "npu_xllm_ops_test"
+                    command.test_name = "glm5_next_moe_test"
                     calls = mock.Mock()
                     if fails:
                         calls.native.side_effect = subprocess.CalledProcessError(1, "kernel build")

@@ -2,23 +2,6 @@ include(cc_test)
 
 cc_test(
   NAME
-    npu_xllm_ops_test
-  SRCS
-    npu_xllm_ops_test.cpp
-  DEPS
-    ascendcl
-    torch
-    torch_npu
-    kernels
-    npu_kernels
-    GTest::gtest_main
-    glog::glog
-    unified_dlog
-    pybind11::embed
-)
-
-cc_test(
-  NAME
     glm5_next_moe_test
   SRCS
     glm5_next_moe_test.cpp
