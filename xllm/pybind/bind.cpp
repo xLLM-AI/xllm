@@ -83,6 +83,10 @@ PYBIND11_MODULE(xllm_export, m) {
       .def_readwrite("expert_parallel_degree",
                      &Options::expert_parallel_degree_)
       .def_readwrite("task_type", &Options::task_type_)
+      .def_readwrite("audio_max_upload_file_mb",
+                     &Options::audio_max_upload_file_mb_)
+      .def_readwrite("audio_max_decode_duration_s",
+                     &Options::audio_max_decode_duration_s_)
       .def_readwrite("enable_chunked_prefill",
                      &Options::enable_chunked_prefill_)
       .def_readwrite("enable_dp_fair_token_budget",

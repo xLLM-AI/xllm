@@ -40,9 +40,9 @@ limitations under the License.
 #include "api_service/rpc_request_metrics.h"
 #include "core/common/instance_name.h"
 #include "core/common/message.h"
+#include "core/common/options.h"
 #include "core/common/types.h"
 #include "core/distributed_runtime/vlm_master.h"
-#include "core/framework/config/model_config.h"
 #include "core/framework/multimodal/mm_input.h"
 #include "core/framework/request/request_output.h"
 #include "core/framework/request/request_params.h"
@@ -215,6 +215,16 @@ SpeechToTextServiceImpl::SpeechToTextServiceImpl(
     SpeechToTextTask task)
     : APIServiceImpl(models), master_{master}, task_{task} {
   CHECK(master_ != nullptr);
+  const Options& options = master_->options();
+  CHECK_GT(options.audio_max_upload_file_mb(), 0)
+      << "audio_max_upload_file_mb must be positive";
+  CHECK_GE(options.audio_max_decode_duration_s(), 0)
+      << "audio_max_decode_duration_s must be >= 0 (0 disables the limit)";
+  max_audio_upload_bytes_ =
+      static_cast<size_t>(options.audio_max_upload_file_mb()) * 1024 * 1024;
+  max_audio_decode_duration_s_ =
+      static_cast<double>(options.audio_max_decode_duration_s());
+
   std::string resolved_name;
   if (resolve_model_registration_name(master_->model_type(), &resolved_name)) {
     const SpeechModelFactory factory =
@@ -255,13 +265,11 @@ void SpeechToTextServiceImpl::process_http_request(
   auto resp_pb = std::make_unique<proto::SpeechToTextResponse>();
 
   api_service::MultipartFormData form;
-  Status parse_status = api_service::parse_multipart_form_data(
-      content_type,
-      ctrl->request_attachment(),
-      static_cast<size_t>(
-          ModelConfig::get_instance().audio_max_upload_file_mb()) *
-          1024 * 1024,
-      form);
+  Status parse_status =
+      api_service::parse_multipart_form_data(content_type,
+                                             ctrl->request_attachment(),
+                                             service->max_audio_upload_bytes_,
+                                             form);
   if (!parse_status.ok()) {
     ctrl->SetFailed(parse_status.message());
     LOG(ERROR) << "parse multipart form data failed: "
@@ -451,11 +459,10 @@ void SpeechToTextServiceImpl::process_async_impl(
       [this] { master_->get_rate_limiter()->decrease_one_request(); });
 
   std::string audio_bytes;
-  const auto& config = ModelConfig::get_instance();
-  const uint64_t max_bytes =
-      static_cast<uint64_t>(config.audio_max_upload_file_mb()) * 1024 * 1024;
-  const Status audio_status = load_speech_audio(
-      rpc_request, call->take_request_iobuf(), max_bytes, audio_bytes);
+  const Status audio_status = load_speech_audio(rpc_request,
+                                                call->take_request_iobuf(),
+                                                max_audio_upload_bytes_,
+                                                audio_bytes);
   if (!audio_status.ok()) {
     call->finish_with_error(audio_status.code(), audio_status.message());
     return;
@@ -467,7 +474,7 @@ void SpeechToTextServiceImpl::process_async_impl(
   speech_params.hotwords = rpc_request.hotwords();
   speech_params.mime_type = guess_mime_type(rpc_request);
   speech_params.audio_bytes = audio_bytes.size();
-  speech_params.max_duration_s = config.audio_max_decode_duration_s();
+  speech_params.max_duration_s = max_audio_decode_duration_s_;
   std::vector<Message> messages = adapter_->build_messages(speech_params);
   RequestParams request_params;
   if (rpc_request.request_id().empty()) {

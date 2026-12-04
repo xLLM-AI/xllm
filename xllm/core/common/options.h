@@ -68,6 +68,12 @@ class Options {
   // max image num per prompt, default 8
   PROPERTY(int32_t, limit_image_per_prompt) = 8;
 
+  // Speech-to-text upload limit in MiB. Must be positive.
+  PROPERTY(int32_t, audio_max_upload_file_mb) = 25;
+
+  // Maximum decoded speech duration in seconds; zero disables the limit.
+  PROPERTY(int32_t, audio_max_decode_duration_s) = 600;
+
   // block size, default 128
   PROPERTY(int32_t, block_size) = 128;
 
