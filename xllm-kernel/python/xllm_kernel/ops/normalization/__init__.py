@@ -21,17 +21,35 @@ RMS_NORM_DYNAMIC_QUANT_CONTRACT = OpContract("rms_norm_dynamic_quant", 1, (), Fa
 LAYER_NORM_CONTRACT = OpContract("layer_norm", 1, (), False, "fp32_norm_cast")
 RMS_NORM_CONTRACT = OpContract("rms_norm", 1, (), False, "fp32_norm_cast")
 L2_NORM_CONTRACT = OpContract("l2_norm", 1, (), False, "fp32_sum_squares_eps_rsqrt_cast")
+INDEXED_ADALN_CONTRACT = OpContract("indexed_adaln", 1, (), True, "fp32_rms_norm_bf16_stage_rounding")
+INDEXED_GATED_RESIDUAL_CONTRACT = OpContract("indexed_gated_residual", 1, (), False, "bf16_mul_then_add")
 
 L2_NORM_OPERATION = Operation(
     L2_NORM_CONTRACT,
     (
         BackendModule(
-            module="xllm_kernel.ops.normalization.triton",
+            module="xllm_kernel.ops.normalization._l2_norm_triton",
             platform=PlatformEnum.NPU,
             requires=("torch_npu", "triton"),
             implementations=("npu.triton.l2_norm",),
         ),
     ),
+)
+
+INDEXED_ADALN_OPERATION, INDEXED_GATED_RESIDUAL_OPERATION = (
+    Operation(
+        contract,
+        (
+            BackendModule(
+                module="xllm_kernel.ops.normalization.triton",
+                platform=PlatformEnum.NPU,
+                requires=("torch_npu", "triton"),
+                implementations=(f"npu.triton.{contract.operation}",),
+            ),
+        ),
+        include_by_default=False,
+    )
+    for contract in (INDEXED_ADALN_CONTRACT, INDEXED_GATED_RESIDUAL_CONTRACT)
 )
 
 FUSED_ADD_RMS_NORM_OPERATION = Operation(
@@ -126,6 +144,8 @@ OPERATIONS = (
     RMS_NORM_OPERATION,
     GEMMA_RMS_NORM_OPERATION,
     L2_NORM_OPERATION,
+    INDEXED_ADALN_OPERATION,
+    INDEXED_GATED_RESIDUAL_OPERATION,
 )
 
 
@@ -138,6 +158,43 @@ def l2_norm(input: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
     Triton implementation supports eager execution and ACLGraph capture/replay.
     """
     return L2_NORM_OPERATION.get_prepared().function(input, eps)
+
+
+def indexed_adaln(
+    hidden: torch.Tensor,
+    indices: torch.Tensor,
+    shift: torch.Tensor,
+    scale: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    *,
+    gate: torch.Tensor | None = None,
+    branch: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return the residual and its indexed RMSNorm modulation on NPU.
+
+    Hidden and optional branch are BF16 [1, tokens, width]. BF16 shift, scale
+    and optional gate are [rows, width], and weight is [width]. All operands
+    are on one NPU with unit last-dimension stride. Contiguous integer indices
+    contain one valid table row per token. Supply gate and branch together.
+
+    Residual multiplication and addition round separately to BF16. RMSNorm
+    reduces in FP32 and rounds to BF16 before the BF16 scale and shift stages.
+    The residual aliases hidden when the gated update is omitted.
+    """
+    return INDEXED_ADALN_OPERATION.get_prepared().function(
+        hidden, indices, shift, scale, weight, eps, gate=gate, branch=branch
+    )
+
+
+def indexed_gated_residual(
+    hidden: torch.Tensor, indices: torch.Tensor, gate: torch.Tensor, branch: torch.Tensor
+) -> torch.Tensor:
+    """Return hidden + BF16(gate[indices] * branch) in fresh BF16 storage.
+
+    The layouts and valid index rows follow indexed_adaln's gated update.
+    """
+    return INDEXED_GATED_RESIDUAL_OPERATION.get_prepared().function(hidden, indices, gate, branch)
 
 
 def prepare_rms_norm() -> PreparedKernel:

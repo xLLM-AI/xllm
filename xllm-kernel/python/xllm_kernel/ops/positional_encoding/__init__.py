@@ -56,6 +56,19 @@ FUSED_QK_NORM_ROPE_OPERATION = Operation(
         ),
     ),
 )
+RMS_NORM_ROTARY_CONTRACT = OpContract("rms_norm_rotary", 1, (), False, "rmsnorm_bf16_half_rope_product_cast")
+RMS_NORM_ROTARY_OPERATION = Operation(
+    RMS_NORM_ROTARY_CONTRACT,
+    (
+        BackendModule(
+            module="xllm_kernel.ops.positional_encoding.triton",
+            platform=PlatformEnum.NPU,
+            requires=("torch_npu", "triton"),
+            implementations=("npu.triton.rms_norm_rotary",),
+        ),
+    ),
+    include_by_default=False,
+)
 SPLIT_QKV_RMSNORM_MROPE_CONTRACT = OpContract("split_qkv_rmsnorm_mrope", 1, (), False, "fp32_rmsnorm_partial_mrope")
 SPLIT_QKV_RMSNORM_MROPE_OPERATION = Operation(
     SPLIT_QKV_RMSNORM_MROPE_CONTRACT,
@@ -92,9 +105,27 @@ OPERATIONS = (
     PARTIAL_ROTARY_EMBEDDING_OPERATION,
     INPLACE_PARTIAL_ROTARY_MUL_OPERATION,
     FUSED_QK_NORM_ROPE_OPERATION,
+    RMS_NORM_ROTARY_OPERATION,
     SPLIT_QKV_RMSNORM_MROPE_OPERATION,
     *TORCH_NPU_ROTARY_OPERATIONS,
 )
+
+
+def rms_norm_rotary(
+    projected: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    rotary: tuple[torch.Tensor, torch.Tensor],
+) -> torch.Tensor:
+    """Normalize each BF16 NPU head and rotate its first 96 channels.
+
+    The input is [1, tokens, heads, 128], weight is [128], and the gathered
+    cosine and sine tables are [tokens, 96] with unit last-dimension stride.
+    Operands share the NPU and BF16 dtype. The fresh output retains the
+    normalized suffix. The two half-style RoPE products round to BF16 before
+    addition, matching the eager operation order.
+    """
+    return RMS_NORM_ROTARY_OPERATION.get_prepared().function(projected, weight, eps, rotary)
 
 
 def partial_rotary_embedding(value: torch.Tensor, cos_half: torch.Tensor, sin_half: torch.Tensor) -> torch.Tensor:
