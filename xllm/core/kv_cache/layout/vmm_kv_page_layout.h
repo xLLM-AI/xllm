@@ -30,9 +30,9 @@ namespace xllm {
 // an integral number of hardware pages, so distinct logical pages never share
 // a physical mapping. For MLA 512/64 this gives eight latent pages and one
 // RoPE page, rather than treating the two tensors as equally wide.
-class VirtualKVPageLayout final {
+class VmmKVPageLayout final {
  public:
-  VirtualKVPageLayout(std::vector<size_t> block_bytes, size_t page_size)
+  VmmKVPageLayout(std::vector<size_t> block_bytes, size_t page_size)
       : tensor_block_bytes_(std::move(block_bytes)), page_size_(page_size) {
     CHECK(!tensor_block_bytes_.empty());
     CHECK_GT(page_size_, 0);

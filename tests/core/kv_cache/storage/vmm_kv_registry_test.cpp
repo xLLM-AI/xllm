@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "core/kv_cache/storage/virtual_kv_memory_registry.h"
+#include "core/kv_cache/storage/vmm_kv_registry.h"
 
 #include <acl/acl.h>
 #include <glog/logging.h>
@@ -101,7 +101,7 @@ class KVCacheMemoryEnvironment final : public ::testing::Environment {
  public:
   void SetUp() override {
     testing::init_npu_test_runtime();
-    google::InitGoogleLogging("virtual_kv_memory_registry_test");
+    google::InitGoogleLogging("vmm_kv_registry_test");
   }
 
   void TearDown() override {
@@ -137,7 +137,7 @@ class RecordingForwardingKVTensorAllocator final : public KVTensorAllocator {
   std::vector<torch::Tensor> tensors_;
 };
 
-class VirtualKVMemoryRegistryTest : public ::testing::Test {
+class VmmKVRegistryTest : public ::testing::Test {
  protected:
   void SetUp() override {
     uint32_t device_count = 0;
@@ -174,12 +174,12 @@ class VirtualKVMemoryRegistryTest : public ::testing::Test {
   virtual size_t pool_pages() const { return kPoolPages; }
 
   const torch::Device device_{"npu:0"};
-  VirtualKVMemoryRegistry registry_;
+  VmmKVRegistry registry_;
   size_t page_size_ = 0;
   bool resources_initialized_ = false;
 };
 
-class VirtualMLAKVCacheMemoryRegistryTest : public VirtualKVMemoryRegistryTest {
+class VmmMLAKVCacheRegistryTest : public VmmKVRegistryTest {
  protected:
   size_t pool_pages() const override { return 18; }
 
@@ -203,8 +203,7 @@ class VirtualMLAKVCacheMemoryRegistryTest : public VirtualKVMemoryRegistryTest {
   }
 };
 
-class VirtualIndexedKVCacheMemoryRegistryTest
-    : public VirtualKVMemoryRegistryTest {
+class VmmIndexedKVCacheRegistryTest : public VmmKVRegistryTest {
  protected:
   size_t pool_pages() const override { return 62; }
 
@@ -240,7 +239,7 @@ class VirtualIndexedKVCacheMemoryRegistryTest
   }
 };
 
-TEST_F(VirtualKVMemoryRegistryTest,
+TEST_F(VmmKVRegistryTest,
        PrepareRejectsDuplicateAndInvalidOffsetsWithoutAllocation) {
   create_model("model", /*num_layers=*/1);
   const size_t available = PhysicalPagePool::get_instance().num_available();
@@ -257,7 +256,7 @@ TEST_F(VirtualKVMemoryRegistryTest,
             std::make_pair(UINT64_MAX, UINT64_MAX));
 }
 
-TEST_F(VirtualKVMemoryRegistryTest,
+TEST_F(VmmKVRegistryTest,
        PrepareRejectsExistingMappingsWithoutChangingOwnership) {
   const std::vector<int64_t> dims{static_cast<int64_t>(2 * page_size_)};
   registry_.create_k_tensors("model", dims, torch::kUInt8, /*num_layers=*/1);
@@ -278,7 +277,7 @@ TEST_F(VirtualKVMemoryRegistryTest,
   EXPECT_TRUE(registry_.can_prepare_mapping("model", {0}));
 }
 
-TEST_F(VirtualKVMemoryRegistryTest, ModelsKeepIndependentMappingsAndMetadata) {
+TEST_F(VmmKVRegistryTest, ModelsKeepIndependentMappingsAndMetadata) {
   create_model("first", /*num_layers=*/1);
   create_model("second", /*num_layers=*/1);
   ASSERT_TRUE(registry_.map("first", {0}));
@@ -306,7 +305,7 @@ TEST_F(VirtualKVMemoryRegistryTest, ModelsKeepIndependentMappingsAndMetadata) {
             std::make_pair(UINT64_MAX, UINT64_MAX));
 }
 
-TEST_F(VirtualKVMemoryRegistryTest, ShortageDoesNotPartiallyMapAnotherModel) {
+TEST_F(VmmKVRegistryTest, ShortageDoesNotPartiallyMapAnotherModel) {
   create_model("busy", /*num_layers=*/1);
   create_model("large", /*num_layers=*/2);
   ASSERT_TRUE(registry_.map("busy", {0}));
@@ -333,7 +332,7 @@ TEST_F(VirtualKVMemoryRegistryTest, ShortageDoesNotPartiallyMapAnotherModel) {
   EXPECT_TRUE(registry_.map("fresh", {0}));
 }
 
-TEST_F(VirtualKVMemoryRegistryTest, TensorAllocatorUsesItsInjectedRegistry) {
+TEST_F(VmmKVRegistryTest, TensorAllocatorUsesItsInjectedRegistry) {
   auto allocator =
       create_vmm_kv_tensor_allocator(registry_, "model", /*num_layers=*/2);
   const std::vector<int64_t> shape{static_cast<int64_t>(page_size_ / 2)};
@@ -355,7 +354,7 @@ TEST_F(VirtualKVMemoryRegistryTest, TensorAllocatorUsesItsInjectedRegistry) {
   EXPECT_EQ(PhysicalPagePool::get_instance().num_available(), 0);
 }
 
-TEST_F(VirtualMLAKVCacheMemoryRegistryTest,
+TEST_F(VmmMLAKVCacheRegistryTest,
        LatentAndRopeBoundariesKeepIndependentMappings) {
   ASSERT_EQ(page_size_ % (kBlockSize * kLatentSize * sizeof(uint16_t)), 0);
   const int64_t blocks_per_key_page = static_cast<int64_t>(
@@ -411,8 +410,7 @@ TEST_F(VirtualMLAKVCacheMemoryRegistryTest,
   expect_block_pattern(values.front(), blocks_per_group, /*pattern=*/104);
 }
 
-TEST_F(VirtualMLAKVCacheMemoryRegistryTest,
-       TransferOffsetsUseIndependentRoleBlockSizes) {
+TEST_F(VmmMLAKVCacheRegistryTest, TransferOffsetsUseIndependentRoleBlockSizes) {
   const int64_t blocks_per_group = blocks_per_page();
   auto [keys, values] =
       create_mla_model("mla", 2 * blocks_per_group, /*num_layers=*/1);
@@ -461,8 +459,7 @@ TEST_F(VirtualMLAKVCacheMemoryRegistryTest,
   expect_global_block_pattern(mapping, remapped->v_offset, values.front(), 202);
 }
 
-TEST_F(VirtualKVMemoryRegistryTest,
-       TransferRejectsBlocksThatDoNotDivideOnePage) {
+TEST_F(VmmKVRegistryTest, TransferRejectsBlocksThatDoNotDivideOnePage) {
   registry_.create_k_tensors("large_block",
                              {1, static_cast<int64_t>(2 * page_size_)},
                              torch::kUInt8,
@@ -488,7 +485,7 @@ TEST_F(VirtualKVMemoryRegistryTest,
   EXPECT_FALSE(registry_.get_global_offsets_for_block("misaligned", 0, 0));
 }
 
-TEST_F(VirtualMLAKVCacheMemoryRegistryTest,
+TEST_F(VmmMLAKVCacheRegistryTest,
        ShortageDoesNotPartiallyMapLatentRopeOrAnotherLayer) {
   create_model("busy", /*num_layers=*/1);
   auto [keys, values] =
@@ -525,7 +522,7 @@ TEST_F(VirtualMLAKVCacheMemoryRegistryTest,
   }
 }
 
-TEST_F(VirtualMLAKVCacheMemoryRegistryTest,
+TEST_F(VmmMLAKVCacheRegistryTest,
        IncompleteLogicalPagesDoNotChangeExistingMappings) {
   ASSERT_GT(blocks_per_page(), 1);
   auto [keys, values] =
@@ -544,7 +541,7 @@ TEST_F(VirtualMLAKVCacheMemoryRegistryTest,
   expect_block_pattern(values.front(), /*block_id=*/0, /*pattern=*/151);
 }
 
-TEST_F(VirtualIndexedKVCacheMemoryRegistryTest,
+TEST_F(VmmIndexedKVCacheRegistryTest,
        SparseIndexRegionsKeepLayerIdsAndGroupBoundaries) {
   const int64_t blocks_per_group = blocks_per_page();
   const int64_t blocks_per_index_page = static_cast<int64_t>(
@@ -619,7 +616,7 @@ TEST_F(VirtualIndexedKVCacheMemoryRegistryTest,
   EXPECT_EQ(pool.num_available(), pool_pages());
 }
 
-TEST_F(VirtualIndexedKVCacheMemoryRegistryTest,
+TEST_F(VmmIndexedKVCacheRegistryTest,
        TransferOffsetsPreserveSparseIndexOwnership) {
   const int64_t blocks_per_group = blocks_per_page();
   auto [keys, values, indices] = create_indexed_model(
@@ -663,7 +660,7 @@ TEST_F(VirtualIndexedKVCacheMemoryRegistryTest,
   }
 }
 
-TEST_F(VirtualIndexedKVCacheMemoryRegistryTest,
+TEST_F(VmmIndexedKVCacheRegistryTest,
        ShortageKeepsKeyValueAndIndexMappingsAtomic) {
   create_model("busy", /*num_layers=*/1);
   create_indexed_model(
@@ -688,8 +685,7 @@ TEST_F(VirtualIndexedKVCacheMemoryRegistryTest,
   EXPECT_EQ(pool.num_available(), pool_pages());
 }
 
-TEST_F(VirtualIndexedKVCacheMemoryRegistryTest,
-       TensorAllocatorSkipsSharedIndexLayers) {
+TEST_F(VmmIndexedKVCacheRegistryTest, TensorAllocatorSkipsSharedIndexLayers) {
   const std::vector<bool> index_layer_owned{false, true, false, true};
   auto allocator = create_vmm_kv_tensor_allocator(
       registry_, "indexed", /*num_layers=*/4, index_layer_owned);
@@ -723,7 +719,7 @@ TEST_F(VirtualIndexedKVCacheMemoryRegistryTest,
   EXPECT_EQ(PhysicalPagePool::get_instance().num_available(), pool_pages());
 }
 
-TEST_F(VirtualIndexedKVCacheMemoryRegistryTest,
+TEST_F(VmmIndexedKVCacheRegistryTest,
        DefaultIndexOwnershipMapsAllLayersAndRejectsTransfer) {
   auto allocator =
       create_vmm_kv_tensor_allocator(registry_, "indexed", /*num_layers=*/2);
@@ -753,7 +749,7 @@ TEST_F(VirtualIndexedKVCacheMemoryRegistryTest,
   EXPECT_EQ(PhysicalPagePool::get_instance().num_available(), pool_pages());
 }
 
-TEST_F(VirtualIndexedKVCacheMemoryRegistryTest,
+TEST_F(VmmIndexedKVCacheRegistryTest,
        UnownedIndexWidthDoesNotChangeKVPageGeometry) {
   const int64_t blocks_per_group = blocks_per_page();
   const std::vector<int64_t> key_shape{
@@ -806,7 +802,7 @@ TEST_F(VirtualIndexedKVCacheMemoryRegistryTest,
   EXPECT_EQ(PhysicalPagePool::get_instance().num_available(), pool_pages());
 }
 
-TEST_F(VirtualIndexedKVCacheMemoryRegistryTest,
+TEST_F(VmmIndexedKVCacheRegistryTest,
        AllocateKVCacheUsesSparseVirtualIndexRegions) {
   ASSERT_EQ(page_size_ % (kBlockSize * kRopeSize * sizeof(uint16_t)), 0);
   const int64_t blocks_per_group = blocks_per_page();
@@ -916,7 +912,7 @@ TEST_F(VirtualIndexedKVCacheMemoryRegistryTest,
   registry_.erase("indexed");
 }
 
-TEST_F(VirtualMLAKVCacheMemoryRegistryTest,
+TEST_F(VmmMLAKVCacheRegistryTest,
        MappingGroupUsesCommonGeometryForEveryMember) {
   const int64_t blocks_per_group = static_cast<int64_t>(page_size_);
   const std::vector<int64_t> target_shape{2 * blocks_per_group, 2};
@@ -976,8 +972,7 @@ TEST_F(VirtualMLAKVCacheMemoryRegistryTest,
   EXPECT_EQ(pool.num_available(), pool_pages());
 }
 
-TEST_F(VirtualMLAKVCacheMemoryRegistryTest,
-       MappingGroupShortageRollsBackEveryMember) {
+TEST_F(VmmMLAKVCacheRegistryTest, MappingGroupShortageRollsBackEveryMember) {
   const int64_t blocks_per_group = static_cast<int64_t>(page_size_);
   const std::vector<int64_t> target_shape{3 * blocks_per_group, 2};
   const std::vector<int64_t> draft_shape{3 * blocks_per_group, 1};
@@ -1020,7 +1015,7 @@ TEST_F(VirtualMLAKVCacheMemoryRegistryTest,
   EXPECT_EQ(pool.num_available(), pool_pages());
 }
 
-TEST_F(VirtualKVMemoryRegistryTest,
+TEST_F(VmmKVRegistryTest,
        MappingGroupsRejectMissingDuplicateAndAlreadyMappedMembers) {
   create_model("target", /*num_layers=*/1);
   create_model("draft", /*num_layers=*/1);
@@ -1039,7 +1034,7 @@ TEST_F(VirtualKVMemoryRegistryTest,
   EXPECT_FALSE(registry_.bind_mapping_group("target", {"target"}));
 }
 
-TEST_F(VirtualIndexedKVCacheMemoryRegistryTest,
+TEST_F(VmmIndexedKVCacheRegistryTest,
        SparseKeyValueRegionsPreserveFullAttentionLayerIds) {
   const int64_t blocks_per_group = static_cast<int64_t>(page_size_);
   const std::vector<int64_t> shape{blocks_per_group, 1};
@@ -1076,7 +1071,7 @@ TEST_F(VirtualIndexedKVCacheMemoryRegistryTest,
   EXPECT_EQ(pool.num_available(), pool_pages());
 }
 
-TEST_F(VirtualIndexedKVCacheMemoryRegistryTest,
+TEST_F(VmmIndexedKVCacheRegistryTest,
        TensorAllocatorSkipsLinearAttentionLayers) {
   const std::vector<bool> kv_layer_owned{false, true, false, true};
   auto allocator = create_vmm_kv_tensor_allocator(registry_,
@@ -1123,7 +1118,7 @@ TEST_F(VirtualIndexedKVCacheMemoryRegistryTest,
       "hybrid", /*layer_id=*/2, /*block_id=*/0));
 }
 
-TEST_F(VirtualIndexedKVCacheMemoryRegistryTest,
+TEST_F(VmmIndexedKVCacheRegistryTest,
        TensorAllocatorRestrictsIndexToFullAttentionLayers) {
   const std::vector<bool> kv_layer_owned{false, true, false, true};
   const std::vector<bool> index_layer_owned{true, true, true, false};

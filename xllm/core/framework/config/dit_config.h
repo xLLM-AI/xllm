@@ -49,6 +49,7 @@ class DiTConfig final {
          "dit_debug_print",
          "dit_laser_attention_enabled",
          "dit_h3_task_type",
+         "dit_minimax_h3_video_vae_fp16",
          "dit_minimax_h3_rainfusion_enabled",
          "dit_minimax_h3_vae_decoder_partition",
          "dit_generation_image_area_max",
@@ -101,6 +102,8 @@ class DiTConfig final {
   PROPERTY(int64_t, dit_sparse_attention_mask_refresh_steps) = 1;
 
   PROPERTY(int32_t, max_sequence_length) = 0;
+
+  PROPERTY(bool, dit_minimax_h3_video_vae_fp16) = false;
 };
 
 }  // namespace xllm

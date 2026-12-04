@@ -231,7 +231,7 @@ void VmmKVPageAllocatorImpl::start_prealloc_thread(
   cond_.notify_all();
 }
 
-std::unique_ptr<VirtualKVPageState> VmmKVPageAllocatorImpl::alloc_kv_cache_page(
+std::unique_ptr<VmmKVPageState> VmmKVPageAllocatorImpl::alloc_kv_cache_page(
     const std::string& model_id,
     int32_t dp_rank) {
   std::unique_lock<std::mutex> lock(mtx_);
@@ -252,7 +252,7 @@ std::unique_ptr<VirtualKVPageState> VmmKVPageAllocatorImpl::alloc_kv_cache_page(
       prealloc_needed_ = true;
       cond_.notify_all();
     }
-    return std::make_unique<VirtualKVPageState>(page_id, page_size_);
+    return std::make_unique<VmmKVPageState>(page_id, page_size_);
   }
   const size_t unmapped_virt_pages =
       pages.num_unmapped_virt_pages(state.num_total_virt_pages);
@@ -305,7 +305,7 @@ std::unique_ptr<VirtualKVPageState> VmmKVPageAllocatorImpl::alloc_kv_cache_page(
   cond_.notify_all();
   lock.unlock();
   trigger_preallocation();
-  return std::make_unique<VirtualKVPageState>(page_id, page_size_);
+  return std::make_unique<VmmKVPageState>(page_id, page_size_);
 }
 
 void VmmKVPageAllocatorImpl::free_kv_cache_pages(

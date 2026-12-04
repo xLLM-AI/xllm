@@ -25,6 +25,7 @@ limitations under the License.
 #include "core/common/types.h"
 #include "core/kv_cache/block/block.h"
 #include "core/kv_cache/block/cache_partition_binding.h"
+#include "core/kv_cache/transfer/pd_cache_transfer.h"
 #include "core/util/slice.h"
 
 namespace xllm {
@@ -79,8 +80,6 @@ class KVCacheState {
   size_t shared_blocks_num(const CachePartitionId& id) const;
   size_t num_cached_blocks(const CachePartitionId& id) const;
   void set_num_cached_blocks(const CachePartitionId& id, size_t n);
-  size_t next_group_transfer_block_idx(const CachePartitionId& id) const;
-  void advance_group_transfer_block_idx(const CachePartitionId& id, size_t idx);
 
   // Drop a logical suffix and clamp shared reach and paged publication. The
   // recurrent publication cursor counts checkpoints, not compact live slots.
@@ -187,25 +186,25 @@ class KVCacheState {
   // Linear-state live slot id (BlockType::LINEAR), or -1 when absent.
   int32_t get_linear_block_id() const;
 
-  void set_transfer_kv_info(TransferKVInfo&& info);
-  std::optional<TransferKVInfo>& transfer_kv_info();
-
-  uint32_t pushed_local_block_count() const {
-    return pushed_local_block_count_;
+  // Adapt sequence storage at the transfer boundary. The operation owns wire
+  // mappings and progress; it never borrows the Sequence or this state.
+  void start_pd_send(TransferKVInfo info);
+  void start_pd_receive(size_t target_tokens);
+  PDCacheTransfer::Chunk prepare_pd_push(uint32_t seq_len,
+                                         uint32_t kv_split_size);
+  const std::shared_ptr<PDCacheTransfer>& pd_transfer() const {
+    return pd_transfer_;
   }
-  void set_pushed_local_block_count(uint32_t n) {
-    pushed_local_block_count_ = n;
-  }
+  void clear_pd_transfer() { pd_transfer_.reset(); }
 
-  size_t next_transfer_block_idx() const;
-  void advance_transfer_block_idx(size_t idx);
-
-  size_t next_group_transfer_block_idx(BlockType type) const;
-  void advance_group_transfer_block_idx(BlockType type, size_t idx);
+  // Pin every retained partition, including sequence-scoped state, through an
+  // asynchronous transfer without retaining the Sequence itself.
+  std::shared_ptr<KVCacheBlockLease> retain_blocks() const;
 
   void reset();
 
  private:
+  std::vector<PDCacheTransfer::BlockGroup> pd_block_groups() const;
   const CachePartitionId& partition_id(BlockType type) const;
   const CachePartitionId& writable_partition_id(BlockType type);
   void remember_restore_point(const CachePartitionId& id,
@@ -235,15 +234,7 @@ class KVCacheState {
   // from the first current handle.
   std::map<CachePartitionId, size_t> block_sizes_;
 
-  // transfer kv info for disaggregated PD mode.
-  std::optional<TransferKVInfo> transfer_kv_info_;
-
-  // next logical prompt block index that needs PD PUSH transfer.
-  size_t next_transfer_block_idx_ = 0;
-
-  // Cache groups can have different block sizes, so each group advances its
-  // transfer cursor independently.
-  std::map<CachePartitionId, size_t> next_group_transfer_block_idxes_;
+  std::shared_ptr<PDCacheTransfer> pd_transfer_;
 
   // Mounted recurrent restore boundary survives live-vector compaction.
   std::map<CachePartitionId, size_t> restore_tokens_;
@@ -253,10 +244,6 @@ class KVCacheState {
 
   // Pre-grow cache insert cursor per partition. See num_cached_blocks() above.
   std::map<CachePartitionId, size_t> num_cached_blocks_;
-
-  // Number of local KV blocks already pushed to the decode instance.
-  // Used for incremental push in chunked prefill + PD disagg mode.
-  uint32_t pushed_local_block_count_ = 0;
 };
 
 }  // namespace xllm

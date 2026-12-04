@@ -44,23 +44,6 @@ TEST(KVCacheStateTest, LinearBlocksPreserveUnallocatedLogicalIntervals) {
   EXPECT_EQ(state.get_linear_block_id(), 2);
 }
 
-TEST(KVCacheStateTest, TransferCursorTracksAndResets) {
-  KVCacheState state;
-  EXPECT_EQ(state.next_transfer_block_idx(), 0u);
-
-  state.advance_transfer_block_idx(2);
-  EXPECT_EQ(state.next_transfer_block_idx(), 2u);
-
-  state.advance_transfer_block_idx(5);
-  EXPECT_EQ(state.next_transfer_block_idx(), 5u);
-
-  state.advance_transfer_block_idx(3);
-  EXPECT_EQ(state.next_transfer_block_idx(), 5u);
-
-  state.reset();
-  EXPECT_EQ(state.next_transfer_block_idx(), 0u);
-}
-
 TEST(KVCacheStateTest, PrefixMatchStateIsIndependentAndMovable) {
   KVCacheState state;
   EXPECT_FALSE(state.prefix_cache_matched());
@@ -123,7 +106,7 @@ TEST(KVCacheStateTest, HasAnyBlocksIgnoresSingle) {
   }
 }
 
-TEST(KVCacheStateTest, PartitionIdentitySeparatesModelsAndTransferCursors) {
+TEST(KVCacheStateTest, PartitionIdentitySeparatesModelsAndSurvivesFork) {
   const CachePartitionId target{"target", 3};
   const CachePartitionId draft{"draft", 3};
   KVCacheState state;
@@ -131,17 +114,13 @@ TEST(KVCacheStateTest, PartitionIdentitySeparatesModelsAndTransferCursors) {
   state.bind_partition(draft, CacheRetention::HISTORY);
   state.add_blocks(target, {Block(1, nullptr)});
   state.add_blocks(draft, {Block(2, nullptr)});
-  state.advance_group_transfer_block_idx(target, 4);
-  state.advance_group_transfer_block_idx(draft, 2);
   EXPECT_EQ(state.blocks(target)[0].id(), 1);
   EXPECT_EQ(state.blocks(draft)[0].id(), 2);
-  EXPECT_EQ(state.next_group_transfer_block_idx(target), 4u);
-  EXPECT_EQ(state.next_group_transfer_block_idx(draft), 2u);
   KVCacheState fork = state;
   state.reset();
-  EXPECT_EQ(state.next_group_transfer_block_idx(target), 0u);
+  EXPECT_FALSE(state.has_any_blocks());
   EXPECT_EQ(fork.blocks(target)[0].id(), 1);
-  EXPECT_EQ(fork.next_group_transfer_block_idx(draft), 2u);
+  EXPECT_EQ(fork.blocks(draft)[0].id(), 2);
 }
 
 TEST(KVCacheStateTest, LegacyExportsKeepWorkerOrderAcrossPartitionIdentities) {

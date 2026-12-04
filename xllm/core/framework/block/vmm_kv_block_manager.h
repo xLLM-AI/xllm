@@ -26,7 +26,7 @@ limitations under the License.
 #include "absl/types/span.h"
 #include "common/macros.h"
 #include "core/kv_cache/block/block_manager.h"
-#include "core/kv_cache/block/virtual_kv_page_state.h"
+#include "core/kv_cache/block/vmm_kv_page_state.h"
 #include "core/kv_cache/prefix/prefix_cache.h"
 #include "core/kv_cache/storage/vmm_kv_page_allocator.h"
 
@@ -135,11 +135,11 @@ class VmmKVBlockManager final : public BlockManager {
   // Number of available blocks in avail_pages
   size_t num_avail_blocks_ = 0;
 
-  // Pages with free blocks (page_id -> VirtualKVPageState)
-  std::unordered_map<int64_t, std::unique_ptr<VirtualKVPageState>> avail_pages_;
+  // Pages with free blocks (page_id -> VmmKVPageState)
+  std::unordered_map<int64_t, std::unique_ptr<VmmKVPageState>> avail_pages_;
 
-  // Pages that are fully allocated (page_id -> VirtualKVPageState)
-  std::unordered_map<int64_t, std::unique_ptr<VirtualKVPageState>> full_pages_;
+  // Pages that are fully allocated (page_id -> VmmKVPageState)
+  std::unordered_map<int64_t, std::unique_ptr<VmmKVPageState>> full_pages_;
 
   // Padding block id (block 0, reserved for padding)
   std::optional<int32_t> padding_block_;

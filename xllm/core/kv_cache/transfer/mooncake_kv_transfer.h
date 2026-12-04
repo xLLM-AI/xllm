@@ -153,13 +153,12 @@ class MooncakeKVTransferDefault final : public MooncakeKVTransferBase {
   BufLayout spec_layout_;
 };
 
-class MooncakeVirtualKVTransfer final : public MooncakeKVTransferBase {
+class MooncakeVmmKVTransfer final : public MooncakeKVTransferBase {
  public:
-  MooncakeVirtualKVTransfer(
-      const int32_t device_id,
-      const uint16_t listen_port,
-      const torch::Device& device,
-      std::unique_ptr<VirtualKVTransferMemoryProvider> memory_provider);
+  MooncakeVmmKVTransfer(const int32_t device_id,
+                        const uint16_t listen_port,
+                        const torch::Device& device,
+                        std::unique_ptr<VmmKVTransferProvider> memory_provider);
 
   void set_model_id(const std::string& model_id) { model_id_ = model_id; }
 
@@ -199,7 +198,7 @@ class MooncakeVirtualKVTransfer final : public MooncakeKVTransferBase {
 #endif
 
   std::string model_id_;
-  std::shared_ptr<VirtualKVTransferMemoryProvider> memory_provider_;
+  std::shared_ptr<VmmKVTransferProvider> memory_provider_;
 };
 
 }  // namespace xllm

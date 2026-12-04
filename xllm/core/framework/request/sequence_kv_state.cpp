@@ -83,7 +83,6 @@ void KVCacheState::bind_partition(const CachePartitionId& id,
       rekey(block_sizes_);
       rekey(num_owned_shared_blocks_);
       rekey(num_cached_blocks_);
-      rekey(next_group_transfer_block_idxes_);
       rekey(restore_tokens_);
       retentions_.erase(previous);
     }
@@ -474,35 +473,59 @@ int32_t KVCacheState::get_linear_block_id() const {
   return bs.empty() || !bs.back().is_valid() ? -1 : bs.back().id();
 }
 
-void KVCacheState::set_transfer_kv_info(TransferKVInfo&& info) {
-  transfer_kv_info_ = std::move(info);
+std::vector<PDCacheTransfer::BlockGroup> KVCacheState::pd_block_groups() const {
+  std::vector<PDCacheTransfer::BlockGroup> groups;
+  groups.reserve(legacy_bindings_.size());
+  for (const auto& [type, id] : legacy_bindings_) {
+    groups.emplace_back(PDCacheTransfer::BlockGroup{type, blocks(id)});
+  }
+  return groups;
 }
 
-std::optional<TransferKVInfo>& KVCacheState::transfer_kv_info() {
-  return transfer_kv_info_;
+void KVCacheState::start_pd_send(TransferKVInfo info) {
+  CHECK(pd_transfer_ == nullptr);
+  pd_transfer_ = std::make_shared<PDCacheTransfer>(std::move(info));
 }
 
-size_t KVCacheState::next_transfer_block_idx() const {
-  return next_transfer_block_idx_;
+void KVCacheState::start_pd_receive(size_t target_tokens) {
+  CHECK(pd_transfer_ == nullptr);
+  const auto groups = pd_block_groups();
+  pd_transfer_ =
+      std::make_shared<PDCacheTransfer>(target_tokens, groups, retain_blocks());
 }
 
-void KVCacheState::advance_transfer_block_idx(size_t idx) {
-  next_transfer_block_idx_ = std::max(next_transfer_block_idx_, idx);
+PDCacheTransfer::Chunk KVCacheState::prepare_pd_push(uint32_t seq_len,
+                                                     uint32_t kv_split_size) {
+  const auto groups = pd_block_groups();
+  return pd_transfer_->build_push(
+      groups, seq_len, kv_split_size, retain_blocks());
 }
 
-size_t KVCacheState::next_group_transfer_block_idx(
-    const CachePartitionId& id) const {
-  const auto it = next_group_transfer_block_idxes_.find(id);
-  return it == next_group_transfer_block_idxes_.end() ? 0 : it->second;
-}
-
-void KVCacheState::advance_group_transfer_block_idx(const CachePartitionId& id,
-                                                    size_t idx) {
-  size_t& cursor = next_group_transfer_block_idxes_[id];
-  cursor = std::max(cursor, idx);
+std::shared_ptr<KVCacheBlockLease> KVCacheState::retain_blocks() const {
+  size_t block_count = 0;
+  for (const auto& [id, blocks] : composite_blocks_) {
+    block_count += blocks.size();
+  }
+  std::vector<Block> retained_blocks;
+  retained_blocks.reserve(block_count);
+  for (const auto& [id, blocks] : composite_blocks_) {
+    for (const Block& block : blocks) {
+      if (block.is_valid()) {
+        retained_blocks.emplace_back(block);
+      }
+    }
+  }
+  if (retained_blocks.empty()) {
+    return nullptr;
+  }
+  return std::make_shared<KVCacheBlockLease>(std::move(retained_blocks));
 }
 
 void KVCacheState::reset() {
+  if (pd_transfer_) {
+    pd_transfer_->cancel();
+    pd_transfer_.reset();
+  }
   prefix_producer_.reset();
   prefix_consumer_.reset();
   kv_cache_tokens_num_ = 0;
@@ -510,15 +533,11 @@ void KVCacheState::reset() {
   restore_tokens_.clear();
   num_owned_shared_blocks_.clear();
   num_cached_blocks_.clear();
-  pushed_local_block_count_ = 0;
   for (auto& [type, blocks] : composite_blocks_) {
     Block::release(std::move(blocks));
   }
   composite_blocks_.clear();
   block_sizes_.clear();
-  transfer_kv_info_.reset();
-  next_transfer_block_idx_ = 0;
-  next_group_transfer_block_idxes_.clear();
 }
 
 Slice<Block> KVCacheState::blocks(BlockType type) const {
@@ -567,13 +586,6 @@ size_t KVCacheState::num_cached_blocks(BlockType type) const {
 }
 void KVCacheState::set_num_cached_blocks(BlockType type, size_t n) {
   set_num_cached_blocks(writable_partition_id(type), n);
-}
-size_t KVCacheState::next_group_transfer_block_idx(BlockType type) const {
-  return next_group_transfer_block_idx(partition_id(type));
-}
-void KVCacheState::advance_group_transfer_block_idx(BlockType type,
-                                                    size_t idx) {
-  advance_group_transfer_block_idx(writable_partition_id(type), idx);
 }
 
 }  // namespace xllm

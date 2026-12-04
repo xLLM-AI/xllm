@@ -25,10 +25,10 @@ namespace xllm {
 
 // Tracks the KV blocks that fit entirely within a virtual page. Mapping and
 // physical-page ownership belong to the virtual-memory backend.
-class VirtualKVPageState final {
+class VmmKVPageState final {
  public:
-  VirtualKVPageState(int64_t page_id, size_t page_size);
-  ~VirtualKVPageState() = default;
+  VmmKVPageState(int64_t page_id, size_t page_size);
+  ~VmmKVPageState() = default;
 
   // Initialize the page with block memory size
   void init(size_t block_mem_size);

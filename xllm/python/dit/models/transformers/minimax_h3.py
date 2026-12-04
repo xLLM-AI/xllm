@@ -13,7 +13,7 @@
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from functools import cache
+from functools import cache, partial
 from importlib.util import find_spec
 from math import lcm, sqrt
 from typing import TYPE_CHECKING
@@ -45,6 +45,36 @@ AUDIO_CHANNELS = 2
 _ROPE_FRAME_SCALE = 5 / 3
 
 _LaserAttention = Callable[[torch.Tensor, torch.Tensor, torch.Tensor, float], torch.Tensor]
+
+
+def _fused_tp_matmul(
+    states: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    get_comm_name: Callable[[], str],
+    gather_tokens: Callable[[torch.Tensor], torch.Tensor] | None = None,
+) -> torch.Tensor | None:
+    if states.dtype != torch.bfloat16 or torch.is_grad_enabled() or torch.compiler.is_compiling():
+        return None
+    tokens = states.numel() // states.size(-1)
+    # Matmul-AllReduce pays off at a larger token count than matmul-ReduceScatter.
+    min_tokens = 8192 if gather_tokens is None else 4096
+    if tokens < min_tokens or tokens > 65536 or tokens % 2 != 0:
+        return None
+    expected_input_width = 3584 if gather_tokens is None else 7168
+    if weight.shape != (5376, expected_input_width):
+        return None
+
+    from xllm_kernel.ops.collectives import matmul_all_reduce, matmul_reduce_scatter
+
+    matrix = states.reshape(tokens, expected_input_width)
+    comm_name = get_comm_name()
+    if gather_tokens is None:
+        output = matmul_all_reduce(matrix, weight.t(), comm_name)
+    else:
+        shard = matmul_reduce_scatter(matrix, weight.t(), comm_name, 2, comm_mode=None)
+        output = gather_tokens(shard)
+    return output.view(*states.shape[:-1], weight.size(0))
 
 
 @dataclass(frozen=True)
@@ -258,18 +288,6 @@ def _apply_rotary(states: torch.Tensor, rotary: tuple[torch.Tensor, torch.Tensor
     return torch.cat((position, states[..., rotary_dims:]), dim=-1)
 
 
-@cache
-def _supports_fused_block(device: torch.device) -> bool:
-    if not torch.npu.get_device_name(device).startswith("Ascend910B") or find_spec("triton") is None:
-        return False
-    from triton.backends import backends
-
-    if "ascend" not in backends:
-        return False
-    _load_kernel_package()
-    return True
-
-
 def _dense_attention(
     attn: MiniMaxH3Attention,
     states: torch.Tensor,
@@ -354,6 +372,18 @@ def _dense_attention(
         if head_padding:
             attended = attended.narrow(2, 0, local_heads).contiguous()
     return attn.to_out[0](attended.flatten(-2))
+
+
+@cache
+def _supports_fused_block(device: torch.device) -> bool:
+    if not torch.npu.get_device_name(device).startswith("Ascend910B") or find_spec("triton") is None:
+        return False
+    from triton.backends import backends
+
+    if "ascend" not in backends:
+        return False
+    _load_kernel_package()
+    return True
 
 
 def _forward_block(
@@ -443,6 +473,7 @@ class MiniMaxH3Denoiser(nn.Module):
         sp: SequenceParallel,
         *,
         laser_attention_enabled: bool = False,
+        tp_collectives: tuple[Callable[[], str], Callable[[torch.Tensor], torch.Tensor]] | None = None,
         rainfusion_enabled: bool = False,
     ) -> None:
         super().__init__()
@@ -454,6 +485,8 @@ class MiniMaxH3Denoiser(nn.Module):
             operations.append("laser_attention")
         if rainfusion_enabled:
             operations.extend(("minimax_h3_rainfusion_selector", "minimax_h3_rainfusion_attention"))
+        if tp_collectives is not None:
+            operations.extend(("matmul_all_reduce", "matmul_reduce_scatter"))
         if operations:
             _load_kernel_package().initialize(
                 device="npu" if device.type == "privateuseone" else device.type,
@@ -481,14 +514,26 @@ class MiniMaxH3Denoiser(nn.Module):
         ):
             raise ValueError("MiniMax-H3 checkpoint dimensions are incompatible with the T2VA topology")
 
-        for block in [*model.transformer_blocks, *model.token_refiner.refiner_blocks]:
+        attention_matmul = ffn_matmul = None
+        if tp_collectives is not None:
+            comm_name, gather_tokens = tp_collectives
+            # Resolve the name on first use, after normal TP operations have initialized HCCL.
+            get_comm_name = cache(comm_name)
+            attention_matmul = partial(_fused_tp_matmul, get_comm_name=get_comm_name)
+            ffn_matmul = partial(_fused_tp_matmul, get_comm_name=get_comm_name, gather_tokens=gather_tokens)
+        for index, block in enumerate([*model.transformer_blocks, *model.token_refiner.refiner_blocks]):
+            is_transformer_block = index < len(model.transformer_blocks)
             attn = block.attn
             attn.to_q = ParallelLinear(attn.to_q, tp)
             attn.to_k = ParallelLinear(attn.to_k, tp)
             attn.to_v = ParallelLinear(attn.to_v, tp)
-            attn.to_out[0] = ParallelLinear(attn.to_out[0], tp, row=True)
+            attn.to_out[0] = ParallelLinear(
+                attn.to_out[0], tp, row=True, row_matmul=attention_matmul if is_transformer_block else None
+            )
             block.ff.net[0].proj = ParallelLinear(block.ff.net[0].proj, tp, packed=True)
-            block.ff.net[2] = ParallelLinear(block.ff.net[2], tp, row=True)
+            block.ff.net[2] = ParallelLinear(
+                block.ff.net[2], tp, row=True, row_matmul=ffn_matmul if is_transformer_block else None
+            )
         for block in model.token_refiner.refiner_blocks:
             block.attn.set_processor(_RefinerAttention(self._laser))
         for block in model.transformer_blocks:
