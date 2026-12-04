@@ -37,14 +37,8 @@ struct HostKVLoadHandle {
   std::shared_ptr<StreamEvent> producer_ready;
 };
 
-enum class HostKVTransferMode : uint8_t {
-  AUTO,
-  BASIC,
-};
-
 struct HostKVTransferConfig {
   uint32_t layer_copy_batches = 1;
-  HostKVTransferMode mode = HostKVTransferMode::AUTO;
 #if defined(USE_NPU)
   std::shared_ptr<FabricHostAllocator> fabric_allocator;
 #endif

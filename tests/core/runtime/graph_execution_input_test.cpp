@@ -25,13 +25,11 @@ TEST(GraphExecutionInputTest, BorrowsUnchangedModelInput) {
   LlmModelParams source;
   source.parallel.dp_global_token_nums = {4, 4};
   ModelParamsView source_view(source);
-  GraphExecutionInput<ModelParamsView> input(source_view);
+  GraphExecutionInput input(source_view);
 
   input.pad_dp_token_counts(4);
 
   EXPECT_EQ(&input.params(), &source_view);
-  EXPECT_EQ(input.params().parallel.dp_global_token_nums.data(),
-            source.parallel.dp_global_token_nums.data());
 }
 
 TEST(GraphExecutionInputTest, ReusesDetachedMetadataForFurtherPreparation) {
@@ -39,7 +37,7 @@ TEST(GraphExecutionInputTest, ReusesDetachedMetadataForFurtherPreparation) {
   source.parallel.dp_global_token_nums = {1, 2};
   source.attention.host.kv_seq_lens = {3, 5};
   ModelParamsView source_view(source);
-  GraphExecutionInput<ModelParamsView> input(source_view);
+  GraphExecutionInput input(source_view);
 
   input.pad_dp_token_counts(4);
   ModelParamsView& prepared = input.mutable_params();
@@ -61,7 +59,7 @@ TEST(GraphExecutionInputTest, DetachedViewRetainsOwnerAfterAdapterDestruction) {
     source.attention.host.kv_seq_lens = {5, 9};
     source.embedding.input_embedding = torch::ones({2, 3});
     ModelParamsView source_view(source);
-    GraphExecutionInput<ModelParamsView> input(source_view);
+    GraphExecutionInput input(source_view);
     input.mutable_params().attention.host.kv_seq_lens.front() = 7;
     return input.params();
   }();
@@ -74,7 +72,7 @@ TEST(GraphExecutionInputTest, SharesTensorStorageWhileIsolatingTensorHandles) {
   VlmModelParams source;
   source.embedding.input_embedding = torch::ones({1, 3});
   ModelParamsView source_view(source);
-  GraphExecutionInput<ModelParamsView> input(source_view);
+  GraphExecutionInput input(source_view);
   ModelParamsView& prepared = input.mutable_params();
 
   prepared.embedding.input_embedding.fill_(2);

@@ -34,10 +34,18 @@ void validate_kv_cache_store_config(const std::string& model_type,
                                     const ModelConfig& model_config,
                                     const KVCacheConfig& kv_cache_config,
                                     const KVCacheStoreConfig& store_config) {
+  if (store_config.enable_kvcache_store()) {
+    CHECK(kv_cache_config.enable_prefix_cache())
+        << "KV cache Store requires --enable_prefix_cache=true.";
+  }
+  if (store_config.enable_kvcache_store() ||
+      store_config.enable_fabric_host_kv()) {
+    CHECK_GT(store_config.host_blocks_factor(), 1.0)
+        << "KV cache Store and Fabric Host KV require --host_blocks_factor > "
+           "1.";
+  }
   if (store_config.enable_fabric_host_kv()) {
     CHECK(Platform::is_npu()) << "Fabric Host KV requires an Ascend NPU.";
-    CHECK_GT(store_config.host_blocks_factor(), 1.0)
-        << "Fabric Host KV requires --host_blocks_factor > 1.";
   }
   if (!model_type.empty()) {
     ModelArgs model_args;
@@ -48,16 +56,7 @@ void validate_kv_cache_store_config(const std::string& model_type,
       CHECK_LE(store_config.host_blocks_factor(), 1.0)
           << "Compressed KPool host offload requires request-state scheduler "
              "support.";
-      CHECK(!store_config.enable_kvcache_store())
-          << "Compressed KPool external storage is not supported yet.";
     }
-  }
-
-  if (store_config.enable_kvcache_store()) {
-    CHECK(kv_cache_config.enable_prefix_cache())
-        << "KV cache Store requires --enable_prefix_cache=true.";
-    CHECK_GT(store_config.host_blocks_factor(), 1.0)
-        << "KV cache Store requires --host_blocks_factor > 1.";
   }
 }
 

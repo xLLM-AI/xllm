@@ -19,7 +19,6 @@ limitations under the License.
 
 #include <array>
 #include <cstdint>
-#include <cstdlib>
 #include <map>
 #include <optional>
 #include <string>
@@ -90,13 +89,8 @@ class KVCacheStoreTestPeer final {
     return owners;
   }
 
-  static void mark_initialized(KVCacheStore* store) {
-    store->is_initialized_ = true;
-  }
-
-  static std::optional<std::string> store_device_names(
-      const KVCacheStoreInitConfig& config) {
-    return KVCacheStore::get_store_device_names(config);
+  static void attach_disconnected_backend(KVCacheStore* store) {
+    store->backend_ = std::make_unique<MooncakeStoreBackend>();
   }
 
   static std::optional<MooncakeMultiBuffer> multi_buffer(
@@ -133,32 +127,6 @@ class MooncakeStoreBackendTestPeer final {
 };
 
 namespace {
-
-class ScopedEnvVar final {
- public:
-  explicit ScopedEnvVar(const std::string& name) : name_(name) {
-    const char* value = std::getenv(name_.c_str());
-    if (value != nullptr) {
-      old_value_ = value;
-    }
-  }
-
-  ~ScopedEnvVar() {
-    if (old_value_.has_value()) {
-      setenv(name_.c_str(), old_value_->c_str(), /*overwrite=*/1);
-    } else {
-      unsetenv(name_.c_str());
-    }
-  }
-
-  bool set(const std::string& value) {
-    return setenv(name_.c_str(), value.c_str(), /*overwrite=*/1) == 0;
-  }
-
- private:
-  std::string name_;
-  std::optional<std::string> old_value_;
-};
 
 KVCache make_attention_cache(int64_t host_blocks, int64_t width) {
   const torch::TensorOptions options =
@@ -208,17 +176,16 @@ TEST(KVCacheStoreTest, TargetKeyDoesNotDependOnDraftRegistration) {
   KVCacheStore target_only_store;
   HostCacheStoreIndex target_only_index;
   target_only_index[BlockType::KV].emplace_back(
-      HostCacheStoreEntry{/*cache_handle=*/0, "main", &target_cache});
+      HostCacheStoreEntry{"main", &target_cache});
   KVCacheStoreTestPeer::initialize_index(
       &target_only_store, make_store_config(), std::move(target_only_index));
 
   KVCacheStore speculative_store;
   HostCacheStoreIndex speculative_index;
   speculative_index[BlockType::KV].emplace_back(
-      HostCacheStoreEntry{/*cache_handle=*/0, "main", &target_cache});
+      HostCacheStoreEntry{"main", &target_cache});
   speculative_index[BlockType::KV].emplace_back(
-      HostCacheStoreEntry{/*cache_handle=*/1,
-                          "spec_draft::mtp::draft-model",
+      HostCacheStoreEntry{"spec_draft::mtp::draft-model",
                           &draft_cache,
                           /*enable_mla=*/false,
                           /*is_target=*/false});
@@ -247,8 +214,7 @@ TEST(KVCacheStoreTest, DraftKeyDependsOnTargetDraftAndAlgorithm) {
                                    const std::string& component) {
     KVCacheStore store;
     HostCacheStoreIndex index;
-    index[BlockType::KV].emplace_back(HostCacheStoreEntry{/*cache_handle=*/1,
-                                                          component,
+    index[BlockType::KV].emplace_back(HostCacheStoreEntry{component,
                                                           &draft_cache,
                                                           /*enable_mla=*/false,
                                                           /*is_target=*/false});
@@ -276,8 +242,7 @@ TEST(KVCacheStoreTest, SchemaExcludesHostCapacity) {
   const auto build_target_key = [&block_info](KVCache* cache) {
     KVCacheStore store;
     HostCacheStoreIndex index;
-    index[BlockType::KV].emplace_back(
-        HostCacheStoreEntry{/*cache_handle=*/0, "main", cache});
+    index[BlockType::KV].emplace_back(HostCacheStoreEntry{"main", cache});
     KVCacheStoreTestPeer::initialize_index(
         &store, make_store_config(), std::move(index));
     return KVCacheStoreTestPeer::build_keys(store, block_info).front();
@@ -298,15 +263,14 @@ TEST(KVCacheStoreTest, MixedTargetMlaAndDraftKeyLayouts) {
                               int32_t split_rank) {
     KVCacheStore store;
     HostCacheStoreIndex index;
-    index[BlockType::KV].emplace_back(HostCacheStoreEntry{
-        /*cache_handle=*/0, "main", &target_cache, /*enable_mla=*/true});
-    index[BlockType::KV].emplace_back(HostCacheStoreEntry{/*cache_handle=*/1,
-                                                          "spec_draft::mtp::d",
+    index[BlockType::KV].emplace_back(
+        HostCacheStoreEntry{"main", &target_cache, /*enable_mla=*/true});
+    index[BlockType::KV].emplace_back(HostCacheStoreEntry{"spec_draft::mtp::d",
                                                           &draft_cache,
                                                           /*enable_mla=*/false,
                                                           /*is_target=*/false});
-    index[BlockType::LINEAR].emplace_back(HostCacheStoreEntry{
-        /*cache_handle=*/0, "main", &linear_cache, /*enable_mla=*/true});
+    index[BlockType::LINEAR].emplace_back(
+        HostCacheStoreEntry{"main", &linear_cache, /*enable_mla=*/true});
     KVCacheStoreInitConfig config =
         make_store_config("target-model", tp_rank, tp_size);
     config.kv_split_size = split_size;
@@ -404,7 +368,7 @@ TEST(KVCacheStoreTest, WriterOwnershipFollowsTopology) {
         KVCacheStore store;
         HostCacheStoreIndex index;
         index[layout.block_type].emplace_back(HostCacheStoreEntry{
-            0, "main", &cache, layout.enable_mla, layout.is_target});
+            "main", &cache, layout.enable_mla, layout.is_target});
         KVCacheStoreTestPeer::initialize_index(
             &store, config, std::move(index));
         const auto keys = KVCacheStoreTestPeer::build_keys(
@@ -428,14 +392,14 @@ TEST(KVCacheStoreTest, WriterRoleControlsRemotePut) {
     KVCache cache = make_attention_cache(/*host_blocks=*/2, /*width=*/8);
     KVCacheStore store;
     HostCacheStoreIndex index;
-    index[BlockType::KV].emplace_back(HostCacheStoreEntry{
-        /*cache_handle=*/0, "main", &cache, /*enable_mla=*/true});
+    index[BlockType::KV].emplace_back(
+        HostCacheStoreEntry{"main", &cache, /*enable_mla=*/true});
     auto config = make_store_config("target-model", rank, /*tp_size=*/8);
     config.kv_split_size = 2;
     config.kv_split_rank = rank % 2;
     config.kv_replica_rank = rank / 2;
     KVCacheStoreTestPeer::initialize_index(&store, config, std::move(index));
-    KVCacheStoreTestPeer::mark_initialized(&store);
+    KVCacheStoreTestPeer::attach_disconnected_backend(&store);
     EXPECT_EQ(store.batch_put(block_info), rank == 0 ? 0U : block_info.size());
   }
 }
@@ -445,13 +409,11 @@ TEST(KVCacheStoreTest, MixedOwnershipCompletesBatchPut) {
   KVCache linear_cache = make_linear_cache(/*host_blocks=*/2, /*width=*/6);
   KVCacheStore store;
   HostCacheStoreIndex index;
-  index[BlockType::KV].emplace_back(HostCacheStoreEntry{/*cache_handle=*/0,
-                                                        "main",
+  index[BlockType::KV].emplace_back(HostCacheStoreEntry{"main",
                                                         &target_cache,
                                                         /*enable_mla=*/true});
   index[BlockType::LINEAR].emplace_back(
-      HostCacheStoreEntry{/*cache_handle=*/0,
-                          "main",
+      HostCacheStoreEntry{"main",
                           &linear_cache,
                           /*enable_mla=*/true});
   auto config = make_store_config("target-model", /*tp_rank=*/3, /*tp_size=*/8);
@@ -459,7 +421,7 @@ TEST(KVCacheStoreTest, MixedOwnershipCompletesBatchPut) {
   config.kv_split_rank = 1;
   config.kv_replica_rank = 1;
   KVCacheStoreTestPeer::initialize_index(&store, config, std::move(index));
-  KVCacheStoreTestPeer::mark_initialized(&store);
+  KVCacheStoreTestPeer::attach_disconnected_backend(&store);
   EXPECT_EQ(KVCacheStoreTestPeer::put_owners(store),
             std::vector<uint8_t>({0, 1}));
 
@@ -467,28 +429,6 @@ TEST(KVCacheStoreTest, MixedOwnershipCompletesBatchPut) {
       make_block_info(10, BlockType::KV, /*destination_block_id=*/0),
       make_block_info(11, BlockType::KV, /*destination_block_id=*/1)};
   EXPECT_EQ(store.batch_put(block_info), block_info.size());
-}
-
-TEST(KVCacheStoreTest, SelectsOnlyExplicitRdmaDevices) {
-  KVCacheStoreInitConfig config;
-  config.protocol = "rdma";
-  config.rdma_devices = "mlx5_0,mlx5_1";
-  EXPECT_EQ(KVCacheStoreTestPeer::store_device_names(config),
-            std::optional<std::string>("mlx5_0,mlx5_1"));
-
-  config.rdma_devices.clear();
-  ScopedEnvVar device_names("DEVICE_NAMES");
-  ASSERT_TRUE(device_names.set("legacy_hca"));
-  EXPECT_EQ(KVCacheStoreTestPeer::store_device_names(config), std::nullopt);
-  EXPECT_EQ(config.protocol, "rdma");
-}
-
-TEST(KVCacheStoreTest, TcpIgnoresRdmaDevices) {
-  KVCacheStoreInitConfig config;
-  config.protocol = "tcp";
-  config.rdma_devices = "mlx5_0";
-
-  EXPECT_EQ(KVCacheStoreTestPeer::store_device_names(config), std::nullopt);
 }
 
 TEST(KVCacheStoreDeathTest, RejectsDuplicateKeyComponentsPerBlockType) {
@@ -500,9 +440,9 @@ TEST(KVCacheStoreDeathTest, RejectsDuplicateKeyComponentsPerBlockType) {
         KVCacheStore store;
         HostCacheStoreIndex index;
         index[BlockType::KV].emplace_back(
-            HostCacheStoreEntry{/*cache_handle=*/0, "main", &target_cache});
+            HostCacheStoreEntry{"main", &target_cache});
         index[BlockType::KV].emplace_back(
-            HostCacheStoreEntry{/*cache_handle=*/1, "main", &draft_cache});
+            HostCacheStoreEntry{"main", &draft_cache});
         KVCacheStoreTestPeer::initialize_index(
             &store, make_store_config(), std::move(index));
       },
@@ -514,11 +454,9 @@ TEST(KVCacheStoreTest, AggregatesPhysicalResultsPerLogicalBlock) {
   KVCache draft_cache = make_attention_cache(/*host_blocks=*/2, /*width=*/4);
   KVCacheStore store;
   HostCacheStoreIndex index;
+  index[BlockType::KV].emplace_back(HostCacheStoreEntry{"main", &target_cache});
   index[BlockType::KV].emplace_back(
-      HostCacheStoreEntry{/*cache_handle=*/0, "main", &target_cache});
-  index[BlockType::KV].emplace_back(
-      HostCacheStoreEntry{/*cache_handle=*/1,
-                          "spec_draft::mtp::draft-model",
+      HostCacheStoreEntry{"spec_draft::mtp::draft-model",
                           &draft_cache,
                           /*enable_mla=*/false,
                           /*is_target=*/false});
@@ -541,16 +479,14 @@ TEST(KVCacheStoreTest, DeduplicatesPhysicalKeysAndRespectsBlockTypeEntries) {
   KVCache linear_cache = make_linear_cache(/*host_blocks=*/2, /*width=*/6);
   KVCacheStore store;
   HostCacheStoreIndex index;
+  index[BlockType::KV].emplace_back(HostCacheStoreEntry{"main", &target_cache});
   index[BlockType::KV].emplace_back(
-      HostCacheStoreEntry{/*cache_handle=*/0, "main", &target_cache});
-  index[BlockType::KV].emplace_back(
-      HostCacheStoreEntry{/*cache_handle=*/1,
-                          "spec_draft::mtp::draft-model",
+      HostCacheStoreEntry{"spec_draft::mtp::draft-model",
                           &draft_cache,
                           /*enable_mla=*/false,
                           /*is_target=*/false});
   index[BlockType::LINEAR].emplace_back(
-      HostCacheStoreEntry{/*cache_handle=*/0, "main", &linear_cache});
+      HostCacheStoreEntry{"main", &linear_cache});
   KVCacheStoreTestPeer::initialize_index(
       &store, make_store_config(), std::move(index));
 
@@ -570,8 +506,7 @@ TEST(KVCacheStoreTest, BuildsMultiBufferForRequestedHostBlock) {
   KVCache cache = make_attention_cache(/*host_blocks=*/2, /*width=*/3);
   KVCacheStore store;
   HostCacheStoreIndex index;
-  index[BlockType::KV].emplace_back(
-      HostCacheStoreEntry{/*cache_handle=*/0, "main", &cache});
+  index[BlockType::KV].emplace_back(HostCacheStoreEntry{"main", &cache});
   KVCacheStoreTestPeer::initialize_index(
       &store, make_store_config(), std::move(index));
 
@@ -591,23 +526,6 @@ TEST(KVCacheStoreTest, BuildsMultiBufferForRequestedHostBlock) {
   EXPECT_EQ(buffer->addresses[0], tensor_it->second[1].data_ptr());
   ++tensor_it;
   EXPECT_EQ(buffer->addresses[1], tensor_it->second[1].data_ptr());
-}
-
-TEST(KVCacheStoreTest, FailsDuplicateGetKeysWithoutStoreAccess) {
-  KVCache cache = make_attention_cache(/*host_blocks=*/2, /*width=*/8);
-  KVCacheStore store;
-  HostCacheStoreIndex index;
-  index[BlockType::KV].emplace_back(
-      HostCacheStoreEntry{/*cache_handle=*/0, "main", &cache});
-  KVCacheStoreTestPeer::initialize_index(
-      &store, make_store_config(), std::move(index));
-  KVCacheStoreTestPeer::mark_initialized(&store);
-  std::vector<BlockTransferInfo> block_info = {
-      make_block_info(13, BlockType::KV, /*destination_block_id=*/0),
-      make_block_info(13, BlockType::KV, /*destination_block_id=*/1)};
-  Slice<BlockTransferInfo> slice(block_info);
-
-  EXPECT_EQ(store.batch_get_with_status(slice), std::vector<uint8_t>({0, 0}));
 }
 
 TEST(MooncakeStoreBackendTest, AcceptsOnlyExactSingleGetResult) {

@@ -67,14 +67,13 @@ class CudaGraphPersistentParam {
   // return_capture_params is true, used for build new ModelParamsView for
   // capture. If return_capture_params is false, only updates persistent buffers
   // and returns std::nullopt.
-  template <typename Params>
-  std::optional<Params> update(const torch::Tensor& tokens,
-                               const torch::Tensor& k_cache,
-                               const torch::Tensor& v_cache,
-                               const torch::Tensor& positions,
-                               const Params& params,
-                               uint32_t padded_num_tokens = 0,
-                               bool return_capture_params = false);
+  std::optional<ModelParamsView> update(const torch::Tensor& tokens,
+                                        const torch::Tensor& k_cache,
+                                        const torch::Tensor& v_cache,
+                                        const torch::Tensor& positions,
+                                        const ModelParamsView& params,
+                                        uint32_t padded_num_tokens = 0,
+                                        bool return_capture_params = false);
 
   // Getter methods for persistent tensors
   torch::Tensor persistent_tokens(uint32_t actual_tokens) const {
@@ -178,17 +177,13 @@ class CudaGraphPersistentParam {
   }
 
  private:
-  template <typename Params>
   bool can_use_llm_decode_fast_path(const torch::Tensor& tokens,
                                     const torch::Tensor& positions,
-                                    const Params& params) const;
-  template <typename Params>
+                                    const ModelParamsView& params) const;
   void update_llm_decode_metadata_fast_path(const torch::Tensor& tokens,
                                             const torch::Tensor& positions,
-                                            const Params& params,
-                                            uint32_t padded_num_tokens,
-                                            int64_t actual_batch_size,
-                                            int64_t actual_num_tokens);
+                                            const ModelParamsView& params,
+                                            uint32_t padded_num_tokens);
 
   const ModelArgs& args_;
   const torch::Device& device_;
@@ -244,11 +239,10 @@ class CudaGraph {
                TorchMemPool* pool_ptr = nullptr);
 
   // Replay captured graph with new input data
-  template <typename Params>
   ModelOutput replay(const torch::Tensor& tokens,
                      const torch::Tensor& positions,
                      std::vector<KVCache>& kv_cache,
-                     const Params& params);
+                     const ModelParamsView& params);
 
   // Get the hidden states from the last capture
   torch::Tensor get_hidden_states(uint32_t actual_num_tokens) const {
@@ -292,9 +286,6 @@ class CudaGraphExecutorImpl final : public ExecutorImpl {
                   const torch::Tensor& positions,
                   std::vector<KVCache>& kv_caches,
                   const ModelParamsView& params) override;
-
-  static std::optional<std::pair<torch::Tensor, torch::Tensor>>
-  find_first_full_attention_cache(const std::vector<KVCache>& kv_caches);
 
  private:
   // not own

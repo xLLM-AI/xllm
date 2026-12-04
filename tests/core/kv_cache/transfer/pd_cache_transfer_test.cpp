@@ -161,32 +161,30 @@ TEST(PDCacheTransferTest, PushResendsPartialTailAndAdvancesOnlyStableBlocks) {
   const auto prepare = [&](uint32_t seq_len) {
     return operation.build_push(groups,
                                 seq_len,
-                                /*kv_split_size=*/1,
-                                std::make_shared<KVCacheBlockLease>(blocks));
+                                /*kv_split_size=*/1);
   };
   auto first = prepare(6);
-  ASSERT_EQ(first.info.mappings.size(), 1u);
-  EXPECT_EQ(first.info.mappings.front().local_ids,
+  ASSERT_TRUE(first.has_value());
+  ASSERT_EQ(first->mappings.size(), 1u);
+  EXPECT_EQ(first->mappings.front().local_ids,
             (std::vector<uint64_t>{static_cast<uint64_t>(blocks[0].id()),
                                    static_cast<uint64_t>(blocks[1].id())}));
-  EXPECT_EQ(first.info.mappings.front().remote_ids,
+  EXPECT_EQ(first->mappings.front().remote_ids,
             (std::vector<uint64_t>{100, 101}));
-  EXPECT_EQ(operation.next_block_idx(BlockType::KV), 1u);
   auto tail = prepare(7);
-  ASSERT_EQ(tail.info.mappings.size(), 1u);
-  EXPECT_EQ(tail.info.mappings.front().local_ids,
+  ASSERT_TRUE(tail.has_value());
+  ASSERT_EQ(tail->mappings.size(), 1u);
+  EXPECT_EQ(tail->mappings.front().local_ids,
             std::vector<uint64_t>{static_cast<uint64_t>(blocks[1].id())});
-  EXPECT_EQ(tail.info.mappings.front().remote_ids, std::vector<uint64_t>{101});
-  EXPECT_EQ(operation.next_block_idx(BlockType::KV), 1u);
+  EXPECT_EQ(tail->mappings.front().remote_ids, std::vector<uint64_t>{101});
   auto last = prepare(12);
-  ASSERT_EQ(last.info.mappings.size(), 1u);
-  EXPECT_EQ(last.info.mappings.front().remote_ids,
+  ASSERT_TRUE(last.has_value());
+  ASSERT_EQ(last->mappings.size(), 1u);
+  EXPECT_EQ(last->mappings.front().remote_ids,
             (std::vector<uint64_t>{101, 102}));
-  EXPECT_EQ(operation.next_block_idx(BlockType::KV), 3u);
   auto prior = prepare(8);
-  ASSERT_EQ(prior.info.mappings.size(), 1u);
-  EXPECT_TRUE(prior.info.mappings.front().local_ids.empty());
-  EXPECT_EQ(operation.next_block_idx(BlockType::KV), 3u);
+  ASSERT_TRUE(prior.has_value());
+  EXPECT_TRUE(prior->mappings.empty());
 }
 
 TEST(PDCacheTransferTest, PushStartsAfterRemotePrefixAcrossKvSplitRanks) {
@@ -207,20 +205,17 @@ TEST(PDCacheTransferTest, PushStartsAfterRemotePrefixAcrossKvSplitRanks) {
                         : std::vector<uint64_t>{100, 101, 102, 103, 104, 105},
          .remote_shared_num = 1}};
     PDCacheTransfer operation(std::move(info));
-    EXPECT_EQ(operation.next_block_idx(BlockType::KV), 1u);
-    auto chunk =
-        operation.build_push(groups,
-                             /*seq_len=*/12,
-                             /*kv_split_size=*/2,
-                             std::make_shared<KVCacheBlockLease>(blocks));
-    ASSERT_EQ(chunk.info.mappings.size(), 1u);
-    EXPECT_EQ(chunk.info.mappings.front().local_ids,
+    auto chunk = operation.build_push(groups,
+                                      /*seq_len=*/12,
+                                      /*kv_split_size=*/2);
+    ASSERT_TRUE(chunk.has_value());
+    ASSERT_EQ(chunk->mappings.size(), 1u);
+    EXPECT_EQ(chunk->mappings.front().local_ids,
               (std::vector<uint64_t>{static_cast<uint64_t>(blocks[1].id()),
                                      static_cast<uint64_t>(blocks[2].id())}));
-    EXPECT_EQ(chunk.info.mappings.front().remote_ids,
+    EXPECT_EQ(chunk->mappings.front().remote_ids,
               rank_local ? std::vector<uint64_t>({100, 101})
                          : std::vector<uint64_t>({100, 101, 102, 103}));
-    EXPECT_EQ(operation.next_block_idx(BlockType::KV), 3u);
   }
 }
 
@@ -255,52 +250,21 @@ TEST(PDCacheTransferTest, PushPreservesGroupedTablesAndSequenceScopedSlots) {
       {.group_id = cache_group_id(BlockType::LINEAR), .remote_ids = {400}},
       {.group_id = cache_group_id(BlockType::EMBEDDING), .remote_ids = {500}}};
   PDCacheTransfer operation(std::move(info));
-  auto chunk = operation.build_push(
-      groups, /*seq_len=*/12, /*kv_split_size=*/1, nullptr);
-  ASSERT_EQ(chunk.info.mappings.size(), 5u);
-  EXPECT_EQ(chunk.info.mappings[0].remote_ids,
-            (std::vector<uint64_t>{101, 102}));
-  EXPECT_EQ(chunk.info.mappings[1].remote_ids,
-            (std::vector<uint64_t>{201, 202}));
-  EXPECT_EQ(chunk.info.mappings[2].remote_ids,
-            (std::vector<uint64_t>{300, 301, 302}));
-  EXPECT_EQ(chunk.info.mappings[3].local_ids,
-            std::vector<uint64_t>{static_cast<uint64_t>(linear.back().id())});
-  EXPECT_EQ(chunk.info.mappings[4].local_ids,
-            std::vector<uint64_t>{static_cast<uint64_t>(embedding[0].id())});
-  EXPECT_EQ(operation.next_block_idx(BlockType::SWA), 3u);
-  EXPECT_EQ(operation.next_block_idx(BlockType::C4), 3u);
-  EXPECT_EQ(operation.next_block_idx(BlockType::C128), 3u);
-}
-
-TEST(PDCacheTransferTest, PushSessionDoesNotRetainCompletedChunkResources) {
-  BlockManager::Options options;
-  options.num_blocks(4).block_size(4).enable_prefix_cache(false);
-  BlockManagerImpl manager(options);
-  const size_t initial_free = manager.num_free_blocks();
-  std::vector<Block> blocks = manager.allocate(/*num_blocks=*/1);
-  const std::vector<PDCacheTransfer::BlockGroup> groups = {
-      {BlockType::KV, blocks}};
-  TransferKVInfo info;
-  info.mappings = {
-      {.group_id = cache_group_id(BlockType::KV), .remote_ids = {100}}};
-  PDCacheTransfer operation(std::move(info));
   auto chunk =
-      operation.build_push(groups,
-                           /*seq_len=*/4,
-                           /*kv_split_size=*/1,
-                           std::make_shared<KVCacheBlockLease>(blocks));
-  std::weak_ptr<KVCacheBlockLease> lease = chunk.lease;
-  blocks.clear();
-  EXPECT_EQ(manager.num_free_blocks(), initial_free - 1);
-  EXPECT_FALSE(lease.expired());
-  chunk = PDCacheTransfer::Chunk();
-  EXPECT_TRUE(lease.expired());
-  EXPECT_EQ(manager.num_free_blocks(), initial_free);
-  EXPECT_TRUE(operation.pending());
+      operation.build_push(groups, /*seq_len=*/12, /*kv_split_size=*/1);
+  ASSERT_TRUE(chunk.has_value());
+  ASSERT_EQ(chunk->mappings.size(), 5u);
+  EXPECT_EQ(chunk->mappings[0].remote_ids, (std::vector<uint64_t>{101, 102}));
+  EXPECT_EQ(chunk->mappings[1].remote_ids, (std::vector<uint64_t>{201, 202}));
+  EXPECT_EQ(chunk->mappings[2].remote_ids,
+            (std::vector<uint64_t>{300, 301, 302}));
+  EXPECT_EQ(chunk->mappings[3].local_ids,
+            std::vector<uint64_t>{static_cast<uint64_t>(linear.back().id())});
+  EXPECT_EQ(chunk->mappings[4].local_ids,
+            std::vector<uint64_t>{static_cast<uint64_t>(embedding[0].id())});
 }
 
-TEST(PDCacheTransferTest, RetiredPushDoesNotAdvanceOrProduceAnotherChunk) {
+TEST(PDCacheTransferTest, RetiredPushDoesNotProduceChunk) {
   BlockManager::Options options;
   options.num_blocks(8).block_size(4).enable_prefix_cache(false);
   BlockManagerImpl manager(options);
@@ -313,19 +277,15 @@ TEST(PDCacheTransferTest, RetiredPushDoesNotAdvanceOrProduceAnotherChunk) {
     info.mappings = {
         {.group_id = cache_group_id(BlockType::KV), .remote_ids = {100, 101}}};
     PDCacheTransfer operation(std::move(info));
-    operation.build_push(groups, /*seq_len=*/4, /*kv_split_size=*/1, nullptr);
-    ASSERT_EQ(operation.next_block_idx(BlockType::KV), 1u);
     if (cancelled) {
       operation.cancel();
     } else {
       EXPECT_TRUE(operation.complete());
     }
     EXPECT_FALSE(operation.complete());
-    auto chunk = operation.build_push(
-        groups, /*seq_len=*/8, /*kv_split_size=*/1, nullptr);
-    EXPECT_TRUE(chunk.info.mappings.empty());
-    EXPECT_EQ(chunk.lease, nullptr);
-    EXPECT_EQ(operation.next_block_idx(BlockType::KV), 1u);
+    auto chunk =
+        operation.build_push(groups, /*seq_len=*/8, /*kv_split_size=*/1);
+    EXPECT_FALSE(chunk.has_value());
   }
 }
 

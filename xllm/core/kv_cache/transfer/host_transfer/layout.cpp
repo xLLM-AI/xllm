@@ -208,10 +208,6 @@ HostKVLayout::HostKVLayout(int64_t num_layers,
   }
 }
 
-HostKVLayout::HostKVLayout(const HostKVLayoutInput& input,
-                           const torch::Device& device)
-    : HostKVLayout(input.num_layers, input.groups, device) {}
-
 bool HostKVLayout::contains_mapping(const HostKVMapping& mapping) const {
   if (mapping.host_block_id < 0 || mapping.device_block_id < 0) {
     return false;
@@ -241,42 +237,6 @@ size_t HostKVLayout::block_bytes(int32_t group_id,
   auto role_it = index.role_block_bytes.find(role);
   CHECK(role_it != index.role_block_bytes.end()) << "inactive host KV role.";
   return role_it->second;
-}
-
-std::vector<const HostKVLayerLayout*> HostKVLayout::active_layers(
-    int32_t group_id,
-    KVCacheTensorRole::Value role,
-    int64_t begin_layer,
-    int64_t end_layer) const {
-  CHECK_GE(begin_layer, 0) << "layer range begin must be non-negative.";
-  CHECK_LE(begin_layer, end_layer) << "layer range must not be inverted.";
-  CHECK_LE(end_layer, num_layers_) << "layer range end is out of range.";
-  const HostKVGroupLayout& group_layout = group(group_id);
-  std::vector<const HostKVLayerLayout*> layers;
-  for (const HostKVLayerLayout& layer : group_layout.layers) {
-    if (layer.absolute_layer_id < begin_layer ||
-        layer.absolute_layer_id >= end_layer ||
-        layer.device_roles.find(role) == layer.device_roles.end()) {
-      continue;
-    }
-    layers.emplace_back(&layer);
-  }
-  return layers;
-}
-
-std::vector<const torch::Tensor*> HostKVLayout::active_tensors(
-    int32_t group_id,
-    KVCacheTensorRole::Value role,
-    int64_t begin_layer,
-    int64_t end_layer) const {
-  const std::vector<const HostKVLayerLayout*> layers =
-      active_layers(group_id, role, begin_layer, end_layer);
-  std::vector<const torch::Tensor*> tensors;
-  tensors.reserve(layers.size());
-  for (const HostKVLayerLayout* layer : layers) {
-    tensors.emplace_back(&layer->device_roles.at(role));
-  }
-  return tensors;
 }
 
 }  // namespace xllm

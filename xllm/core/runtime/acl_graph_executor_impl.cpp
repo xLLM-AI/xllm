@@ -31,6 +31,7 @@ limitations under the License.
 #include <torch_npu/csrc/aten/NPUNativeFunctions.h>
 #include <torch_npu/csrc/framework/utils/OpPreparation.h>
 #endif
+#include "core/common/global_flags.h"
 #include "core/common/metrics.h"
 #include "core/kernels/npu/npu_ops_api.h"
 #include "core/kernels/npu/tilelang/tilelang_ops_api.h"
@@ -266,7 +267,7 @@ ModelOutput forward_eager(CausalLM* model,
                           const torch::Tensor& positions,
                           std::vector<KVCache>& kv_cache,
                           const ModelParamsView& params) {
-  GraphExecutionInput<ModelParamsView> input(params);
+  GraphExecutionInput input(params);
   if (params.enable_graph || params.attn_metadata != nullptr) {
     auto& eager_params = input.mutable_params();
     eager_params.enable_graph = false;

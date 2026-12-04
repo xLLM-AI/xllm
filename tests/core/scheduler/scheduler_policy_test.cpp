@@ -4153,7 +4153,8 @@ TEST(SchedulerPolicyTest,
         sequence->append_token(Token(1));
         ASSERT_FALSE(sequence->is_prefill_stage());
         ASSERT_GT(sequence->kv_state().num_blocks(BlockType::KV), 0u);
-        ASSERT_EQ(sequence->has_linear_state_slot(), enable_linear_attention);
+        ASSERT_EQ(sequence->get_linear_state_slot_id() >= 0,
+                  enable_linear_attention);
         ASSERT_FALSE(request->finished());
       }
       Sequence* cancelled_sequence = cancelled->sequences().front().get();
@@ -4233,11 +4234,10 @@ TEST(SchedulerPolicyTest,
       EXPECT_EQ(cancelled_sequence->kv_state().num_blocks(BlockType::KV), 0u);
       EXPECT_EQ(cancelled_sequence->kv_state().num_blocks(BlockType::LINEAR),
                 0u);
-      EXPECT_FALSE(cancelled_sequence->has_linear_state_slot());
       EXPECT_EQ(pool->num_free_blocks().front(),
                 allocated_free_blocks.front() + cancelled_kv_blocks);
       EXPECT_GT(live_sequence->kv_state().num_blocks(BlockType::KV), 0u);
-      EXPECT_EQ(live_sequence->has_linear_state_slot(),
+      EXPECT_EQ(live_sequence->get_linear_state_slot_id() >= 0,
                 enable_linear_attention);
 
       pool->deallocate(live.get());

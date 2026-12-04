@@ -19,68 +19,37 @@ limitations under the License.
 
 #include <algorithm>
 #include <limits>
+#include <ranges>
 #include <utility>
 #include <vector>
 
 #include "core/util/utils.h"
 
 namespace xllm {
-namespace {
-
-Slice<Block> blocks_for(Slice<PDCacheTransfer::BlockGroup> groups,
-                        BlockType type) {
-  for (const PDCacheTransfer::BlockGroup& group : groups) {
-    if (group.type == type) {
-      return group.blocks;
-    }
-  }
-  return {};
-}
-
-void append_virtual_kv_cache_global_offsets(
-    TransferKVInfo* info,
-    const TransferKVInfo& full_info,
-    size_t remote_id_count,
-    const std::vector<size_t>& remote_idxs) {
-  if (full_info.dst_virtual_kv_cache_layer_global_offsets.empty()) {
-    return;
-  }
-
-  info->dst_virtual_kv_cache_layer_global_offsets.reserve(
-      full_info.dst_virtual_kv_cache_layer_global_offsets.size());
-  for (const VirtualKVCacheLayerGlobalOffsets& full_layer :
-       full_info.dst_virtual_kv_cache_layer_global_offsets) {
-    CHECK_EQ(full_layer.k_offsets.size(), remote_id_count);
-    CHECK_EQ(full_layer.v_offsets.size(), remote_id_count);
-    CHECK(full_layer.index_offsets.empty() ||
-          full_layer.index_offsets.size() == remote_id_count);
-    VirtualKVCacheLayerGlobalOffsets layer;
-    layer.k_offsets.reserve(remote_idxs.size());
-    layer.v_offsets.reserve(remote_idxs.size());
-    if (!full_layer.index_offsets.empty()) {
-      layer.index_offsets.reserve(remote_idxs.size());
-    }
-    for (size_t remote_idx : remote_idxs) {
-      CHECK_LT(remote_idx, full_layer.k_offsets.size());
-      CHECK_LT(remote_idx, full_layer.v_offsets.size());
-      layer.k_offsets.emplace_back(full_layer.k_offsets[remote_idx]);
-      layer.v_offsets.emplace_back(full_layer.v_offsets[remote_idx]);
-      if (!full_layer.index_offsets.empty()) {
-        layer.index_offsets.emplace_back(full_layer.index_offsets[remote_idx]);
-      }
-    }
-    info->dst_virtual_kv_cache_layer_global_offsets.emplace_back(
-        std::move(layer));
-  }
-}
-
-}  // namespace
 
 PDCacheTransfer::PDCacheTransfer(TransferKVInfo info)
     : direction_(Direction::SEND), target_tokens_(0), info_(std::move(info)) {
   next_block_indices_.reserve(info_.mappings.size());
   for (const KVTransferMapping& mapping : info_.mappings) {
-    next_block_indices_.emplace(mapping.group_id, mapping.remote_shared_num);
+    CHECK(
+        next_block_indices_.emplace(mapping.group_id, mapping.remote_shared_num)
+            .second)
+        << "Duplicate PD send group " << mapping.group_id
+        << ", request_id=" << info_.request_id;
+    const auto block_type = block_type_from_cache_group_id(mapping.group_id);
+    if (block_type == BlockType::LINEAR || block_type == BlockType::EMBEDDING) {
+      CHECK_LE(mapping.remote_ids.size(), 1U)
+          << "Sequence-scoped KV mapping, group_id=" << mapping.group_id;
+    }
+    if (block_type == BlockType::KV) {
+      for (const auto& layer :
+           info_.dst_virtual_kv_cache_layer_global_offsets) {
+        CHECK_EQ(layer.k_offsets.size(), mapping.remote_ids.size());
+        CHECK_EQ(layer.v_offsets.size(), mapping.remote_ids.size());
+        CHECK(layer.index_offsets.empty() ||
+              layer.index_offsets.size() == mapping.remote_ids.size());
+      }
+    }
   }
 }
 
@@ -123,11 +92,6 @@ void PDCacheTransfer::cancel() {
   }
 }
 
-size_t PDCacheTransfer::next_block_idx(BlockType type) const {
-  const auto it = next_block_indices_.find(cache_group_id(type));
-  return it == next_block_indices_.end() ? 0 : it->second;
-}
-
 bool PDCacheTransfer::prepare_pull(std::vector<KVTransferMapping> mappings) {
   if (!receiving() || !pending()) {
     return false;
@@ -152,11 +116,10 @@ bool PDCacheTransfer::prepare_pull(std::vector<KVTransferMapping> mappings) {
       return false;
     }
     const std::vector<int32_t>& ids = ids_it->second;
-    size_t local_begin = 0;
-    if (block_type.value() == BlockType::SWA &&
-        mapping.remote_ids.size() < ids.size()) {
-      local_begin = ids.size() - mapping.remote_ids.size();
-    }
+    const size_t local_begin =
+        *block_type == BlockType::SWA
+            ? ids.size() - std::min(ids.size(), mapping.remote_ids.size())
+            : 0;
     mapping.local_ids.clear();
     mapping.local_ids.reserve(ids.size() - local_begin);
     for (size_t index = local_begin; index < ids.size(); ++index) {
@@ -175,23 +138,21 @@ bool PDCacheTransfer::prepare_pull(std::vector<KVTransferMapping> mappings) {
   return true;
 }
 
-PDCacheTransfer::Chunk PDCacheTransfer::build_push(
+std::optional<TransferKVInfo> PDCacheTransfer::build_push(
     Slice<BlockGroup> groups,
     uint32_t seq_len,
-    uint32_t kv_split_size,
-    std::shared_ptr<KVCacheBlockLease> lease) {
+    uint32_t kv_split_size) {
   if (receiving() || !pending()) {
-    return {};
+    return std::nullopt;
   }
   const TransferKVInfo& full_info = info_;
 
   TransferKVInfo info;
   info.mappings.reserve(full_info.mappings.size());
-  info.request_id = full_info.request_id;
-  info.rank_local_mapping = full_info.rank_local_mapping;
-  info.dp_rank = full_info.dp_rank;
-  info.remote_instance_info = full_info.remote_instance_info;
-  info.dst_virtual_kv_cache_layer_global_offsets.clear();
+  const auto& full_offsets =
+      full_info.dst_virtual_kv_cache_layer_global_offsets;
+  const bool has_offsets = !full_offsets.empty();
+  bool has_transfer = false;
 
   for (const KVTransferMapping& full_mapping : full_info.mappings) {
     const std::optional<BlockType> block_type =
@@ -202,74 +163,62 @@ PDCacheTransfer::Chunk PDCacheTransfer::build_push(
       continue;
     }
 
-    KVTransferMapping step_mapping;
+    auto& step_mapping = info.mappings.emplace_back();
     step_mapping.group_id = full_mapping.group_id;
     step_mapping.remote_shared_num = full_mapping.remote_shared_num;
-    if (block_type.value() == BlockType::LINEAR ||
-        block_type.value() == BlockType::EMBEDDING) {
-      const Slice<Block> blocks = blocks_for(groups, block_type.value());
-      if (blocks.empty() || full_mapping.remote_ids.empty()) {
-        info.mappings.emplace_back(std::move(step_mapping));
+    if (full_mapping.remote_ids.empty()) {
+      continue;
+    }
+    const auto group =
+        std::ranges::find(groups, *block_type, &BlockGroup::type);
+    if (group == groups.end()) {
+      continue;
+    }
+    const Slice<Block> blocks = group->blocks;
+    if (*block_type == BlockType::LINEAR ||
+        *block_type == BlockType::EMBEDDING) {
+      if (blocks.empty()) {
         continue;
       }
-      const Block& block = block_type.value() == BlockType::LINEAR
-                               ? blocks.back()
-                               : blocks.front();
+      const Block& block =
+          *block_type == BlockType::LINEAR ? blocks.back() : blocks.front();
       if (!block.is_valid()) {
-        info.mappings.emplace_back(std::move(step_mapping));
         continue;
       }
-      CHECK_EQ(full_mapping.remote_ids.size(), static_cast<size_t>(1))
-          << "Sequence-scoped KV mapping must contain exactly one remote id, "
-          << "group_id=" << full_mapping.group_id;
       step_mapping.local_ids.emplace_back(static_cast<uint64_t>(block.id()));
       step_mapping.remote_ids = full_mapping.remote_ids;
-      info.mappings.emplace_back(std::move(step_mapping));
+      has_transfer = true;
       continue;
     }
 
-    const Slice<Block> blocks = blocks_for(groups, block_type.value());
-    if (blocks.empty() || full_mapping.remote_ids.empty()) {
-      info.mappings.emplace_back(std::move(step_mapping));
+    const auto reversed_blocks = blocks | std::views::reverse;
+    const auto last_valid_block = std::ranges::find_if(
+        reversed_blocks, [](const Block& block) { return block.is_valid(); });
+    if (last_valid_block == reversed_blocks.end() ||
+        last_valid_block->size() == 0) {
       continue;
     }
-    uint32_t block_size = 0;
-    std::vector<int32_t> local_ids;
-    local_ids.reserve(blocks.size());
-    for (const Block& block : blocks) {
-      local_ids.emplace_back(block.id());
-      if (block.is_valid()) {
-        block_size = block.size();
-      }
-    }
-    if (block_size == 0) {
-      info.mappings.emplace_back(std::move(step_mapping));
-      continue;
-    }
-
-    const bool is_flat_kv = block_type.value() == BlockType::KV;
-    const bool uses_kv_split = is_kv_split_cache_block_type(block_type.value());
-    const size_t next_transfer_idx = next_block_idx(block_type.value());
+    const uint32_t block_size = last_valid_block->size();
+    const bool is_flat_kv = *block_type == BlockType::KV;
+    size_t& cursor = next_block_indices_.at(full_mapping.group_id);
+    const size_t next_transfer_idx = cursor;
     const size_t win_end =
         static_cast<size_t>(util::ceil_div(seq_len, block_size));
-    const size_t map_end = std::min(win_end, local_ids.size());
-    const size_t remote_stride = uses_kv_split && !full_info.rank_local_mapping
-                                     ? static_cast<size_t>(kv_split_size)
+    const size_t map_end = std::min(win_end, blocks.size());
+    const size_t remote_stride = is_kv_split_cache_block_type(*block_type) &&
+                                         !full_info.rank_local_mapping
+                                     ? kv_split_size
                                      : 1;
     CHECK_GT(remote_stride, static_cast<size_t>(0));
     const size_t remote_shared_num =
         static_cast<size_t>(full_mapping.remote_shared_num);
-    CHECK_GE(next_transfer_idx, remote_shared_num)
-        << "P transfer cursor slid below D-side shared prefix, request_id="
-        << full_info.request_id << ", group_id=" << full_mapping.group_id
-        << ", next_transfer_idx=" << next_transfer_idx
-        << ", remote_shared_num=" << remote_shared_num;
-
+    if (next_transfer_idx >= map_end) {
+      continue;
+    }
     // Flat KV responses omit D-side shared blocks, while grouped responses
     // preserve their full logical tables (including SWA placeholders).
     const size_t remote_origin = is_flat_kv ? remote_shared_num : 0;
-    const size_t remote_end =
-        map_end > remote_origin ? (map_end - remote_origin) * remote_stride : 0;
+    const size_t remote_end = (map_end - remote_origin) * remote_stride;
     CHECK_GE(util::align_up(full_mapping.remote_ids.size(), remote_stride),
              remote_end)
         << "KV remote id coverage shortage, request_id=" << full_info.request_id
@@ -278,23 +227,20 @@ PDCacheTransfer::Chunk PDCacheTransfer::build_push(
         << ", remote_end=" << remote_end << ", remote_stride=" << remote_stride
         << ", remote_shared_num=" << remote_shared_num;
 
-    const size_t stable_end = static_cast<size_t>(seq_len / block_size);
-    const size_t advanced_transfer_idx =
-        std::max(next_transfer_idx, std::min(stable_end, map_end));
-    next_block_indices_[full_mapping.group_id] = advanced_transfer_idx;
-    if (next_transfer_idx >= map_end || map_end <= remote_origin) {
-      info.mappings.emplace_back(std::move(step_mapping));
-      continue;
-    }
-
+    const size_t stable_end = seq_len / block_size;
+    cursor = std::max(next_transfer_idx, std::min(stable_end, map_end));
     const size_t block_count = map_end - next_transfer_idx;
     step_mapping.local_ids.reserve(block_count);
     step_mapping.remote_ids.reserve(block_count * remote_stride);
+    const bool copy_offsets = is_flat_kv && has_offsets;
     std::vector<size_t> remote_idxs;
-    remote_idxs.reserve(block_count * remote_stride);
+    if (copy_offsets) {
+      remote_idxs.reserve(block_count * remote_stride);
+    }
     for (size_t local_idx = next_transfer_idx; local_idx < map_end;
          ++local_idx) {
-      if (local_ids[local_idx] < 0) {
+      const int32_t local_id = blocks[local_idx].id();
+      if (local_id < 0) {
         continue;
       }
       const size_t remote_ids_begin = step_mapping.remote_ids.size();
@@ -304,7 +250,6 @@ PDCacheTransfer::Chunk PDCacheTransfer::build_push(
         const size_t remote_idx =
             (local_idx - remote_origin) * remote_stride + offset;
         if (remote_idx >= full_mapping.remote_ids.size()) {
-          CHECK_GT(remote_stride, static_cast<size_t>(1));
           break;
         }
         if (full_mapping.remote_ids[remote_idx] ==
@@ -314,27 +259,46 @@ PDCacheTransfer::Chunk PDCacheTransfer::build_push(
         }
         step_mapping.remote_ids.emplace_back(
             full_mapping.remote_ids[remote_idx]);
-        remote_idxs.emplace_back(remote_idx);
+        if (copy_offsets) {
+          remote_idxs.emplace_back(remote_idx);
+        }
       }
       if (has_remote_sentinel) {
         step_mapping.remote_ids.resize(remote_ids_begin);
         remote_idxs.resize(remote_idxs_begin);
         continue;
       }
-      step_mapping.local_ids.emplace_back(
-          static_cast<uint64_t>(local_ids[local_idx]));
+      step_mapping.local_ids.emplace_back(static_cast<uint64_t>(local_id));
     }
-    if (step_mapping.local_ids.empty()) {
-      info.mappings.emplace_back(std::move(step_mapping));
-      continue;
+    if (!remote_idxs.empty()) {
+      auto& step_offsets = info.dst_virtual_kv_cache_layer_global_offsets;
+      step_offsets.reserve(step_offsets.size() + full_offsets.size());
+      for (const auto& full_layer : full_offsets) {
+        auto& layer = step_offsets.emplace_back();
+        layer.k_offsets.reserve(remote_idxs.size());
+        layer.v_offsets.reserve(remote_idxs.size());
+        for (size_t idx : remote_idxs) {
+          layer.k_offsets.emplace_back(full_layer.k_offsets[idx]);
+          layer.v_offsets.emplace_back(full_layer.v_offsets[idx]);
+        }
+        if (!full_layer.index_offsets.empty()) {
+          layer.index_offsets.reserve(remote_idxs.size());
+          for (size_t idx : remote_idxs) {
+            layer.index_offsets.emplace_back(full_layer.index_offsets[idx]);
+          }
+        }
+      }
     }
-    if (is_flat_kv) {
-      append_virtual_kv_cache_global_offsets(
-          &info, full_info, full_mapping.remote_ids.size(), remote_idxs);
-    }
-    info.mappings.emplace_back(std::move(step_mapping));
+    has_transfer |= !step_mapping.local_ids.empty();
   }
-  return {.info = std::move(info), .lease = std::move(lease)};
+  if (!has_transfer) {
+    return TransferKVInfo{};
+  }
+  info.request_id = full_info.request_id;
+  info.rank_local_mapping = full_info.rank_local_mapping;
+  info.dp_rank = full_info.dp_rank;
+  info.remote_instance_info = full_info.remote_instance_info;
+  return info;
 }
 
 }  // namespace xllm

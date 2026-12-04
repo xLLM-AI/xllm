@@ -254,7 +254,8 @@ class Qwen3_5GatedDeltaNetTest : public ::testing::Test {
       std::vector<int64_t> accepted_lengths,
       int64_t q_max_seq_len = 2) {
     auto opts_int = torch::dtype(torch::kInt32).device(device_);
-    ModelParamsView input_params = ModelInputSnapshot(LlmModelParams()).view();
+    LlmModelParams input_params_owner;
+    ModelParamsView input_params(input_params_owner);
     input_params.meta.batch_forward_type = BatchForwardType::DECODE;
     input_params.meta.q_max_seq_len = q_max_seq_len;
     input_params.num_accepted_tokens =
@@ -265,7 +266,7 @@ class Qwen3_5GatedDeltaNetTest : public ::testing::Test {
           static_cast<int32_t>(i) + 1);
     }
     input_params.num_accepted_tokens_host = std::move(accepted_lengths);
-    return input_params;
+    return input_params.clone();
   }
 
   void ExpectSpecVerifySsmCheckpointsWritten(
@@ -342,7 +343,8 @@ TEST_F(Qwen3_5GatedDeltaNetTest, PrefillForward) {
   auto hidden = MakeHidden(num_tokens);
   auto metadata = MakePrefillMetadata(batch_size, seq_len);
 
-  ModelParamsView input_params = ModelInputSnapshot(LlmModelParams()).view();
+  LlmModelParams input_params_owner;
+  ModelParamsView input_params(input_params_owner);
   input_params.embedding.linear_state_ids = {1};
 
   auto output = layer->forward(hidden, metadata, kv_cache_, input_params);
@@ -366,7 +368,8 @@ TEST_F(Qwen3_5GatedDeltaNetTest, PrefillStoresSsmStateAtCheckpointGroupBase) {
   auto hidden = MakeHidden(kSequenceLength);
   auto metadata = MakePrefillMetadata(/*batch_size=*/1, kSequenceLength);
   auto spec_kv_cache = MakeSpecVerifyKvCache(kCheckpointStride);
-  ModelParamsView input_params = ModelInputSnapshot(LlmModelParams()).view();
+  LlmModelParams input_params_owner;
+  ModelParamsView input_params(input_params_owner);
   input_params.embedding.linear_state_ids = {kStateId};
 
   layer->forward(hidden, metadata, spec_kv_cache, input_params);
@@ -391,7 +394,8 @@ TEST_F(Qwen3_5GatedDeltaNetTest, DecodeForward) {
   auto hidden = MakeHidden(num_tokens);
   auto metadata = MakeDecodeMetadata(batch_size);
 
-  ModelParamsView input_params = ModelInputSnapshot(LlmModelParams()).view();
+  LlmModelParams input_params_owner;
+  ModelParamsView input_params(input_params_owner);
   input_params.embedding.linear_state_ids = {1, 2};
 
   auto output = layer->forward(hidden, metadata, kv_cache_, input_params);

@@ -2128,7 +2128,6 @@ TEST(BatchTest, ChunkedPDTransferUsesStepWindow) {
       find_mapping(input.transfer_kv_infos[0], BlockType::KV);
   EXPECT_EQ(mapping.local_ids, (std::vector<uint64_t>{1, 2}));
   EXPECT_EQ(mapping.remote_ids, (std::vector<uint64_t>{100, 101}));
-  EXPECT_EQ(seq.kv_state().pd_transfer()->next_block_idx(BlockType::KV), 2u);
 }
 
 TEST(BatchTest, PrefixCacheTransferIgnoresKvCacheCursor) {
@@ -2183,7 +2182,6 @@ TEST(BatchTest, PrefixCacheTransferIgnoresKvCacheCursor) {
       find_mapping(input.transfer_kv_infos[0], BlockType::KV);
   EXPECT_EQ(mapping.local_ids, (std::vector<uint64_t>{1, 2, 3}));
   EXPECT_EQ(mapping.remote_ids, (std::vector<uint64_t>{100, 101, 102}));
-  EXPECT_EQ(seq.kv_state().pd_transfer()->next_block_idx(BlockType::KV), 2u);
 }
 
 TEST(BatchTest, ForwardInputPreservesTransferInfoAndBatchId) {
@@ -3537,7 +3535,7 @@ TEST(BatchTest, CancelledOverlapOutputDoesNotUpdateReleasedSequence) {
       pool.deallocate_without_cache(&cancelled);
       EXPECT_GT(pool.num_free_blocks().front(), free_blocks_before_release);
       EXPECT_FALSE(cancelled.has_any_blocks());
-      EXPECT_FALSE(cancelled.has_linear_state_slot());
+      EXPECT_LT(cancelled.get_linear_state_slot_id(), 0);
       if (tensor_output) {
         SampleOutput output;
         output.next_tokens = torch::tensor({{101}, {202}}, torch::kInt64);

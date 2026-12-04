@@ -62,6 +62,7 @@ cc_library(
     worker_rendezvous.h
   SRCS
     executor.cpp
+    forward_params.cpp
     json_object_decode_adapter.cpp
     schedule_overlap.cpp
     schedule_overlap_state.cpp
@@ -90,7 +91,6 @@ cc_library(
     mm_embed_vlm_worker_impl.cpp
     worker_client.cpp
     dit_forward_params.cpp
-    vlm_forward_params.cpp
     draft_model_spec_worker_impl.cpp
     speculative_worker_impl.cpp
     mtp_worker_impl.cpp

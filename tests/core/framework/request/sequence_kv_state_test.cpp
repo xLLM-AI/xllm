@@ -123,29 +123,6 @@ TEST(KVCacheStateTest, PartitionIdentitySeparatesModelsAndSurvivesFork) {
   EXPECT_EQ(fork.blocks(draft)[0].id(), 2);
 }
 
-TEST(KVCacheStateTest, LegacyExportsKeepWorkerOrderAcrossPartitionIdentities) {
-  KVCacheState state;
-  const CachePartitionId swa{"model", 9};
-  const CachePartitionId c4{"model", 8};
-  const CachePartitionId c128{"model", 1};
-  state.bind_partition(c128, CacheRetention::HISTORY, BlockType::C128);
-  state.bind_partition(c4, CacheRetention::HISTORY, BlockType::C4);
-  state.bind_partition(swa, CacheRetention::WINDOW, BlockType::SWA);
-  state.add_blocks(c128, {Block(3, nullptr)});
-  state.add_blocks(c4, {Block(2, nullptr)});
-  state.add_blocks(swa, {Block(), Block(1, nullptr)});
-  const auto exported = state.multi_block_export_view();
-  ASSERT_EQ(exported.size(), 3u);
-  EXPECT_EQ(exported[0].first, BlockType::SWA);
-  EXPECT_EQ(exported[1].first, BlockType::C4);
-  EXPECT_EQ(exported[2].first, BlockType::C128);
-  EXPECT_FALSE((*exported[0].second)[0].is_valid());
-  EXPECT_EQ(state.view(swa).logical_blocks, 2u);
-  EXPECT_EQ(state.view(swa).resident_blocks, 1u);
-  state.reset();
-  EXPECT_TRUE(state.multi_block_export_view().empty());
-}
-
 TEST(KVCacheStateTest, LegacyIdentityBindingExportsPartitionPublicationCursor) {
   KVCacheState state;
   const CachePartitionId& id = legacy_cache_partition_id(BlockType::C4);

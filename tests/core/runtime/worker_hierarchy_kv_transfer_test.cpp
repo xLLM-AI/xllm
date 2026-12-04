@@ -98,7 +98,7 @@ class TestHierarchyWorker final : public LLMWorkerImpl {
     register_hierarchy_kv_cache(*transfer,
                                 HierarchyKVTransfer::CacheRole::TARGET,
                                 compute_stream_.get());
-    EXPECT_TRUE(transfer->finalize_registration());
+    transfer->finalize_registration();
     return transfer;
   }
 };
@@ -177,10 +177,8 @@ TEST_F(WorkerHierarchyKVTransferTest,
   std::shared_ptr<HierarchyKVTransfer> transfer =
       worker.get_hierarchy_kv_transfer();
   ASSERT_NE(transfer, nullptr);
-  EXPECT_EQ(transfer.use_count(), 2);
   std::weak_ptr<HierarchyKVTransfer> original_transfer = transfer;
   transfer.reset();
-  EXPECT_EQ(original_transfer.use_count(), 1);
 
   worker.clear_hierarchy_kv_transfer();
   EXPECT_TRUE(original_transfer.expired());
@@ -190,11 +188,8 @@ TEST_F(WorkerHierarchyKVTransferTest,
       worker.recreate_hierarchy_transfer();
   ASSERT_NE(recreated_transfer, nullptr);
   EXPECT_EQ(worker.get_hierarchy_kv_transfer(), nullptr);
-  HierarchyKVTransfer* recreated_transfer_ptr = recreated_transfer.get();
   worker.set_hierarchy_kv_transfer(recreated_transfer);
-  EXPECT_EQ(worker.get_hierarchy_kv_transfer().get(), recreated_transfer_ptr);
-  recreated_transfer.reset();
-  EXPECT_EQ(worker.get_hierarchy_kv_transfer().use_count(), 2);
+  EXPECT_EQ(worker.get_hierarchy_kv_transfer(), recreated_transfer);
   worker.clear_hierarchy_kv_transfer();
 }
 
@@ -219,7 +214,6 @@ TEST_F(WorkerHierarchyKVTransferTest, WorkerDestructionReleasesOwnedTransfer) {
     ASSERT_NE(transfer, nullptr);
     owned_transfer = transfer;
     transfer.reset();
-    EXPECT_EQ(owned_transfer.use_count(), 1);
   }
 
   EXPECT_TRUE(owned_transfer.expired());

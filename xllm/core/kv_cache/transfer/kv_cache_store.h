@@ -30,7 +30,6 @@ limitations under the License.
 namespace xllm {
 
 struct HostCacheStoreEntry {
-  uint32_t cache_handle = 0;
   std::string key_component;
   KVCache* cache = nullptr;
   bool enable_mla = false;
@@ -64,28 +63,14 @@ class KVCacheStore final {
   bool init(const KVCacheStoreInitConfig& config,
             HostCacheStoreIndex store_index);
 
-  uint32_t batch_put(
-      const std::vector<BlockTransferInfo>& block_transfer_info) {
-    Slice<BlockTransferInfo> slice(block_transfer_info);
-    return batch_put(slice);
-  }
-
-  uint32_t batch_get(
-      const std::vector<BlockTransferInfo>& block_transfer_info) {
-    Slice<BlockTransferInfo> slice(block_transfer_info);
-    return batch_get(slice);
-  }
-
-  uint32_t batch_put(Slice<BlockTransferInfo>& block_transfer_info);
-  uint32_t batch_get(Slice<BlockTransferInfo>& block_transfer_info);
+  uint32_t batch_put(const Slice<BlockTransferInfo>& block_transfer_info);
   std::vector<uint8_t> batch_get_with_status(
-      Slice<BlockTransferInfo>& block_transfer_info);
+      const Slice<BlockTransferInfo>& block_transfer_info);
 
  private:
   friend class KVCacheStoreTestPeer;
 
   struct StoreEntry {
-    KVCache* cache = nullptr;
     BlockType block_type = BlockType::KV;
     std::string key_prefix;
     std::vector<torch::Tensor> block_tensors;
@@ -98,48 +83,31 @@ class KVCacheStore final {
     std::string key;
   };
 
-  struct RequestGroup {
-    std::string key;
-    std::vector<size_t> request_indices;
-  };
-
-  struct GroupedRequests {
-    std::vector<PhysicalRequest> requests;
-    std::vector<RequestGroup> groups;
-  };
-
   KVCacheStore(const KVCacheStore&) = delete;
   KVCacheStore& operator=(const KVCacheStore&) = delete;
 
   void initialize_store_index(HostCacheStoreIndex store_index);
   std::string build_schema_hash(BlockType block_type,
-                                const KVCache& cache,
+                                const BlockTypeTensorMap& tensors,
                                 bool is_tp_replicated) const;
   std::string build_key_prefix(const std::string& key_component,
                                BlockType block_type,
                                const std::string& schema_hash,
                                bool is_tp_replicated,
                                bool is_kv_split_cache) const;
-  std::string build_key(const StoreEntry& entry,
-                        const BlockTransferInfo& block_info) const;
   std::vector<PhysicalRequest> build_requests(
-      Slice<BlockTransferInfo>& block_transfer_info) const;
-  static std::vector<RequestGroup> group_requests(
+      const Slice<BlockTransferInfo>& block_transfer_info) const;
+  static std::vector<std::vector<size_t>> group_requests(
       const std::vector<PhysicalRequest>& requests);
-  GroupedRequests build_grouped_requests(
-      Slice<BlockTransferInfo>& block_transfer_info) const;
   static std::vector<uint8_t> aggregate_results(
       size_t logical_count,
       const std::vector<PhysicalRequest>& requests,
       const std::vector<uint8_t>& physical_results);
-  static std::optional<std::string> get_store_device_names(
-      const KVCacheStoreInitConfig& config);
   std::optional<MooncakeMultiBuffer> build_multi_buffer(const StoreEntry& entry,
                                                         int32_t block_id) const;
   std::optional<std::vector<MooncakeRegisteredRange>> collect_ranges() const;
 
  private:
-  bool is_initialized_ = false;
   KVCacheStoreInitConfig config_;
   std::map<BlockType, std::vector<StoreEntry>> store_index_;
   size_t max_entries_per_type_ = 0;

@@ -380,8 +380,7 @@ void DraftModelSpecWorkerImpl<TargetInput>::prepare_hierarchy_kv_transfers() {
   if (target_transfer == nullptr) {
     impl_->bind_hierarchy_kv_transfer(unified_transfer,
                                       HierarchyKVTransfer::CacheRole::TARGET,
-                                      compute_stream_.get(),
-                                      /*store_key_component=*/"main");
+                                      compute_stream_.get());
   } else {
     CHECK_EQ(target_transfer.get(), unified_transfer.get())
         << "Speculative target worker hierarchy KV cache transfer changed "
@@ -433,9 +432,7 @@ void DraftModelSpecWorkerImpl<TargetInput>::finalize_hierarchy_kv_transfers() {
 
   CHECK(hierarchy_kv_transfer_ != nullptr)
       << "Speculative hierarchy KV cache transfer is not prepared.";
-  if (!hierarchy_kv_transfer_->registration_finalized()) {
-    CHECK(hierarchy_kv_transfer_->finalize_registration());
-  }
+  hierarchy_kv_transfer_->finalize_registration();
 }
 
 template <typename TargetInput>

@@ -49,17 +49,11 @@ struct HostKVRequest {
   std::vector<HostKVMapping> draft_mappings;
 };
 
-struct HostKVLayoutInput {
-  int64_t num_layers = 0;
-  std::vector<HostKVGroupLayout> groups;
-};
-
 class HostKVLayout final {
  public:
   HostKVLayout(int64_t num_layers,
                std::vector<HostKVGroupLayout> groups,
                const torch::Device& device);
-  HostKVLayout(const HostKVLayoutInput& input, const torch::Device& device);
 
   int64_t num_layers() const { return num_layers_; }
   const std::vector<HostKVGroupLayout>& groups() const { return groups_; }
@@ -68,16 +62,6 @@ class HostKVLayout final {
   const std::vector<KVCacheTensorRole::Value>& active_roles(
       int32_t group_id) const;
   size_t block_bytes(int32_t group_id, KVCacheTensorRole::Value role) const;
-  std::vector<const HostKVLayerLayout*> active_layers(
-      int32_t group_id,
-      KVCacheTensorRole::Value role,
-      int64_t begin_layer,
-      int64_t end_layer) const;
-  std::vector<const torch::Tensor*> active_tensors(
-      int32_t group_id,
-      KVCacheTensorRole::Value role,
-      int64_t begin_layer,
-      int64_t end_layer) const;
 
  private:
   struct GroupIndex {

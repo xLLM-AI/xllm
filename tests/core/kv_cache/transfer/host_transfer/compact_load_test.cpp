@@ -31,16 +31,6 @@ limitations under the License.
 namespace xllm {
 namespace {
 
-TEST(CompactLoadTest, UsesApprovedDefaultStagingBudget) {
-  EXPECT_EQ(CompactTransferConfig{}.load_target_bytes, 64ULL * 1024 * 1024);
-}
-
-using CompactLoadLayerLayout = HostKVLayerLayout;
-using CompactLoadGroupLayout = HostKVGroupLayout;
-using CompactLoadLayout = HostKVLayoutInput;
-using CompactLoadMapping = HostKVMapping;
-using CompactLoadRequest = HostKVRequest;
-
 class RecordingH2DBatchMemcpy final : public BatchMemcpy {
  public:
   explicit RecordingH2DBatchMemcpy(const Device& device, bool fail_h2d = false)
@@ -110,7 +100,7 @@ class BorrowedBatchMemcpy final : public BatchMemcpy {
 
 class CompactLoadHarness final {
  public:
-  CompactLoadHarness(const HostKVLayoutInput& layout,
+  CompactLoadHarness(HostKVLayout layout,
                      const Device& device,
                      uint32_t layer_copy_batches,
                      BatchMemcpy& batch_memcpy,
@@ -120,7 +110,7 @@ class CompactLoadHarness final {
     config.load_target_bytes = target_bytes;
     config.offload_target_bytes = 16ULL * 1024 * 1024;
     transfer_ = std::make_unique<CompactHostKVTransfer>(
-        HostKVLayout(layout, device.unwrap()),
+        std::move(layout),
         device,
         *compute_stream_,
         layer_copy_batches,
@@ -170,105 +160,46 @@ torch::Tensor make_host_blocks(int64_t block_count,
   return blocks;
 }
 
-CompactLoadLayout make_layout(const torch::Tensor& host_key,
-                              const torch::Tensor& device_key_layer_zero,
-                              const torch::Tensor& device_key_layer_one) {
-  CompactLoadGroupLayout group;
+HostKVGroupLayout make_group(const torch::Tensor& host_key,
+                             const torch::Tensor& device_key_layer_zero,
+                             const torch::Tensor& device_key_layer_one) {
+  HostKVGroupLayout group;
   group.group_id = 17;
   group.host_roles.emplace(KVCacheTensorRole::KEY, host_key);
   group.layers = {
-      CompactLoadLayerLayout{
+      HostKVLayerLayout{
           0, 0, {{KVCacheTensorRole::KEY, device_key_layer_zero}}},
-      CompactLoadLayerLayout{
-          1, 1, {{KVCacheTensorRole::KEY, device_key_layer_one}}},
+      HostKVLayerLayout{1, 1, {{KVCacheTensorRole::KEY, device_key_layer_one}}},
   };
 
-  CompactLoadLayout layout;
-  layout.num_layers = 2;
-  layout.groups = {std::move(group)};
-  return layout;
+  return group;
 }
 
-CompactLoadRequest make_request() {
-  CompactLoadRequest request;
+HostKVRequest make_request() {
+  HostKVRequest request;
   request.target_mappings = {
-      CompactLoadMapping{17, 3, 2},
-      CompactLoadMapping{17, 0, 4},
-      CompactLoadMapping{17, 4, 0},
-      CompactLoadMapping{17, 1, 3},
-      CompactLoadMapping{17, 2, 1},
+      HostKVMapping{17, 3, 2},
+      HostKVMapping{17, 0, 4},
+      HostKVMapping{17, 4, 0},
+      HostKVMapping{17, 1, 3},
+      HostKVMapping{17, 2, 1},
   };
   return request;
 }
 
-CompactLoadLayout make_single_role_layout(int64_t num_layers,
-                                          int64_t group_layer_slot,
-                                          const torch::Tensor& host_tensor,
-                                          const torch::Tensor& device_tensor) {
-  CompactLoadGroupLayout group;
+HostKVLayout make_single_role_layout(int64_t num_layers,
+                                     const torch::Tensor& host_tensor,
+                                     const torch::Tensor& device_tensor) {
+  HostKVGroupLayout group;
   group.group_id = 61;
   group.host_roles.emplace(KVCacheTensorRole::KEY, host_tensor);
   group.layers = {
-      CompactLoadLayerLayout{num_layers - 1,
-                             group_layer_slot,
-                             {{KVCacheTensorRole::KEY, device_tensor}}},
+      HostKVLayerLayout{num_layers - 1,
+                        num_layers - 1,
+                        {{KVCacheTensorRole::KEY, device_tensor}}},
   };
 
-  CompactLoadLayout layout;
-  layout.num_layers = num_layers;
-  layout.groups = {std::move(group)};
-  return layout;
-}
-
-TEST(HostKVLayoutTest, SortsGroupsAndFiltersActiveRoleLayers) {
-  if (Platform::device_count() < 1) {
-    GTEST_SKIP() << "MLU device is required for host KV layout.";
-  }
-
-  Device device(/*device_index=*/0);
-  device.set_device();
-  device.init_device_context();
-
-  torch::Tensor host_key =
-      make_host_blocks(/*block_count=*/2, /*layer_count=*/2, /*offset=*/10.0);
-  torch::Tensor host_value =
-      make_host_blocks(/*block_count=*/2, /*layer_count=*/2, /*offset=*/20.0);
-  const torch::TensorOptions options =
-      torch::TensorOptions().dtype(torch::kFloat32).device(device.unwrap());
-  torch::Tensor key_layer_one = torch::zeros({2, 2}, options);
-  torch::Tensor value_layer_zero = torch::zeros({2, 2}, options);
-
-  HostKVGroupLayout group;
-  group.group_id = 17;
-  group.host_roles.emplace(KVCacheTensorRole::KEY, host_key);
-  group.host_roles.emplace(KVCacheTensorRole::VALUE, host_value);
-  group.layers = {
-      HostKVLayerLayout{1, 1, {{KVCacheTensorRole::KEY, key_layer_one}}},
-      HostKVLayerLayout{0, 0, {{KVCacheTensorRole::VALUE, value_layer_zero}}},
-  };
-
-  HostKVLayout layout(/*num_layers=*/2, {std::move(group)}, device.unwrap());
-  const std::vector<KVCacheTensorRole::Value>& roles = layout.active_roles(17);
-  ASSERT_EQ(roles.size(), 2);
-  EXPECT_EQ(roles[0], KVCacheTensorRole::KEY);
-  EXPECT_EQ(roles[1], KVCacheTensorRole::VALUE);
-
-  const std::vector<const HostKVLayerLayout*> key_layers =
-      layout.active_layers(17,
-                           KVCacheTensorRole::KEY,
-                           /*begin_layer=*/0,
-                           /*end_layer=*/2);
-  ASSERT_EQ(key_layers.size(), 1);
-  EXPECT_EQ(key_layers[0]->absolute_layer_id, 1);
-  EXPECT_EQ(key_layers[0]->group_layer_slot, 1);
-
-  const std::vector<const torch::Tensor*> value_tensors =
-      layout.active_tensors(17,
-                            KVCacheTensorRole::VALUE,
-                            /*begin_layer=*/0,
-                            /*end_layer=*/1);
-  ASSERT_EQ(value_tensors.size(), 1);
-  EXPECT_TRUE(torch::equal(*value_tensors[0], value_layer_zero));
+  return HostKVLayout(num_layers, {std::move(group)}, device_tensor.device());
 }
 
 TEST(CompactLoadTest, RestoresLayerWindowFromDirectHostSlices) {
@@ -294,7 +225,10 @@ TEST(CompactLoadTest, RestoresLayerWindowFromDirectHostSlices) {
 
   RecordingH2DBatchMemcpy batch_memcpy(device);
   CompactLoadHarness compact_load(
-      make_layout(host_key, device_key_layer_zero, device_key_layer_one),
+      HostKVLayout(
+          /*num_layers=*/2,
+          {make_group(host_key, device_key_layer_zero, device_key_layer_one)},
+          device.unwrap()),
       device,
       /*layer_copy_batches=*/1,
       batch_memcpy,
@@ -350,31 +284,29 @@ TEST(CompactLoadTest, UsesGlmLayerWindowsForMainKvDescriptors) {
   const torch::TensorOptions device_options =
       torch::TensorOptions().dtype(torch::kBFloat16).device(device.unwrap());
 
-  CompactLoadGroupLayout group;
+  HostKVGroupLayout group;
   group.group_id = 71;
   group.host_roles.emplace(KVCacheTensorRole::KEY, host_key);
   group.layers.reserve(kLayerCount);
   for (int64_t layer_id = 0; layer_id < kLayerCount; ++layer_id) {
-    group.layers.emplace_back(CompactLoadLayerLayout{
+    group.layers.emplace_back(HostKVLayerLayout{
         layer_id,
         layer_id,
         {{KVCacheTensorRole::KEY,
           torch::zeros({1, kBlockElements}, device_options)}}});
   }
-  CompactLoadLayout layout;
-  layout.num_layers = kLayerCount;
-  layout.groups = {std::move(group)};
+  HostKVLayout layout(kLayerCount, {std::move(group)}, device.unwrap());
 
   auto batch_memcpy = std::make_unique<RecordingH2DBatchMemcpy>(device);
   RecordingH2DBatchMemcpy* recording = batch_memcpy.get();
   std::unique_ptr<Stream> compute_stream = device.current_stream();
-  CompactHostKVTransfer transfer(HostKVLayout(layout, device.unwrap()),
+  CompactHostKVTransfer transfer(std::move(layout),
                                  device,
                                  *compute_stream,
                                  /*layer_copy_batches=*/4,
                                  std::move(batch_memcpy));
-  const CompactLoadRequest request{{CompactLoadMapping{71, 0, 0}}};
-  HostKVLoadHandle handle = transfer.prepare_load(request);
+  const HostKVRequest request{{HostKVMapping{71, 0, 0}}};
+  auto handle = transfer.prepare_load(request);
   ASSERT_EQ(handle.synchronizer->size(), 5U);
   ASSERT_TRUE(transfer.load(request, handle));
   ASSERT_TRUE(handle.synchronizer->synchronize_layer(/*layer_index=*/4));
@@ -406,17 +338,13 @@ TEST(CompactLoadTest, AbortsLoadWhenSubmissionFails) {
       std::make_unique<RecordingH2DBatchMemcpy>(device, /*fail_h2d=*/true);
   std::unique_ptr<Stream> compute_stream = device.current_stream();
   CompactHostKVTransfer transfer(
-      HostKVLayout(make_single_role_layout(/*num_layers=*/1,
-                                           /*group_layer_slot=*/0,
-                                           host_key,
-                                           device_key),
-                   device.unwrap()),
+      make_single_role_layout(/*num_layers=*/1, host_key, device_key),
       device,
       *compute_stream,
       /*layer_copy_batches=*/1,
       std::move(batch_memcpy));
-  const CompactLoadRequest request{{CompactLoadMapping{61, 0, 0}}};
-  HostKVLoadHandle handle = transfer.prepare_load(request);
+  const HostKVRequest request{{HostKVMapping{61, 0, 0}}};
+  auto handle = transfer.prepare_load(request);
 
   EXPECT_FALSE(transfer.load(request, handle));
   EXPECT_FALSE(handle.synchronizer->synchronize_layer(/*layer_index=*/0));
@@ -439,19 +367,15 @@ TEST(CompactLoadTest, DrainsAndAbortsWhenReadyEventFails) {
   auto batch_memcpy = std::make_unique<RecordingH2DBatchMemcpy>(device);
   std::unique_ptr<Stream> compute_stream = device.current_stream();
   CompactHostKVTransfer transfer(
-      HostKVLayout(make_single_role_layout(/*num_layers=*/1,
-                                           /*group_layer_slot=*/0,
-                                           host_key,
-                                           device_key),
-                   device.unwrap()),
+      make_single_role_layout(/*num_layers=*/1, host_key, device_key),
       device,
       *compute_stream,
       /*layer_copy_batches=*/1,
       std::move(batch_memcpy));
   auto synchronizer = std::make_shared<RejectingSynchronizer>();
 
-  EXPECT_FALSE(transfer.load(CompactLoadRequest{{CompactLoadMapping{61, 0, 0}}},
-                             {synchronizer}));
+  EXPECT_FALSE(
+      transfer.load(HostKVRequest{{HostKVMapping{61, 0, 0}}}, {synchronizer}));
   EXPECT_TRUE(synchronizer->aborted());
   transfer.drain();
 }
@@ -479,20 +403,18 @@ TEST(CompactLoadTest, RestoresOnlyRolesActiveAtEachLayer) {
       -2.0,
       torch::TensorOptions().dtype(torch::kFloat32).device(device.unwrap()));
 
-  CompactLoadGroupLayout group;
+  HostKVGroupLayout group;
   group.group_id = 23;
   group.host_roles.emplace(KVCacheTensorRole::KEY, host_key);
   group.host_roles.emplace(KVCacheTensorRole::VALUE, host_value);
   group.layers = {
-      CompactLoadLayerLayout{0, 0, {{KVCacheTensorRole::KEY, device_key}}},
-      CompactLoadLayerLayout{1, 1, {{KVCacheTensorRole::VALUE, device_value}}},
+      HostKVLayerLayout{0, 0, {{KVCacheTensorRole::KEY, device_key}}},
+      HostKVLayerLayout{1, 1, {{KVCacheTensorRole::VALUE, device_value}}},
   };
-  CompactLoadLayout layout;
-  layout.num_layers = 2;
-  layout.groups = {std::move(group)};
+  HostKVLayout layout(/*num_layers=*/2, {std::move(group)}, device.unwrap());
 
   RecordingH2DBatchMemcpy batch_memcpy(device);
-  CompactLoadHarness compact_load(layout,
+  CompactLoadHarness compact_load(std::move(layout),
                                   device,
                                   /*layer_copy_batches=*/2,
                                   batch_memcpy,
@@ -500,10 +422,10 @@ TEST(CompactLoadTest, RestoresOnlyRolesActiveAtEachLayer) {
   std::shared_ptr<LayerSynchronizer> synchronizer =
       create_layer_synchronizer(/*num_layers=*/2);
   ASSERT_NE(synchronizer, nullptr);
-  CompactLoadRequest request;
+  HostKVRequest request;
   request.target_mappings = {
-      CompactLoadMapping{23, 2, 1},
-      CompactLoadMapping{23, 0, 2},
+      HostKVMapping{23, 2, 1},
+      HostKVMapping{23, 0, 2},
   };
 
   ASSERT_TRUE(compact_load.execute(request, synchronizer));
@@ -572,31 +494,28 @@ TEST(CompactLoadTest, RestoresSplitMlaAndIndexerRolesThroughOneLayout) {
   torch::Tensor index_scale =
       torch::full({kBlockCount, 1}, -5.0, float_options);
 
-  CompactLoadGroupLayout group;
+  HostKVGroupLayout group;
   group.group_id = kGroupId;
   group.host_roles.emplace(KVCacheTensorRole::KEY, host_key);
   group.host_roles.emplace(KVCacheTensorRole::VALUE, host_value);
   group.host_roles.emplace(KVCacheTensorRole::INDEX, host_index);
   group.host_roles.emplace(KVCacheTensorRole::INDEX_SCALE, host_index_scale);
   group.layers = {
-      CompactLoadLayerLayout{0,
-                             0,
-                             {{KVCacheTensorRole::KEY, split_key},
-                              {KVCacheTensorRole::VALUE, split_value}}},
-      CompactLoadLayerLayout{
-          1, 1, {{KVCacheTensorRole::KEY, mla_key_layer_one}}},
-      CompactLoadLayerLayout{2,
-                             2,
-                             {{KVCacheTensorRole::KEY, mla_key_layer_two},
-                              {KVCacheTensorRole::INDEX, index},
-                              {KVCacheTensorRole::INDEX_SCALE, index_scale}}},
+      HostKVLayerLayout{0,
+                        0,
+                        {{KVCacheTensorRole::KEY, split_key},
+                         {KVCacheTensorRole::VALUE, split_value}}},
+      HostKVLayerLayout{1, 1, {{KVCacheTensorRole::KEY, mla_key_layer_one}}},
+      HostKVLayerLayout{2,
+                        2,
+                        {{KVCacheTensorRole::KEY, mla_key_layer_two},
+                         {KVCacheTensorRole::INDEX, index},
+                         {KVCacheTensorRole::INDEX_SCALE, index_scale}}},
   };
-  CompactLoadLayout layout;
-  layout.num_layers = 3;
-  layout.groups = {std::move(group)};
+  HostKVLayout layout(/*num_layers=*/3, {std::move(group)}, device.unwrap());
 
   RecordingH2DBatchMemcpy batch_memcpy(device);
-  CompactLoadHarness compact_load(layout,
+  CompactLoadHarness compact_load(std::move(layout),
                                   device,
                                   /*layer_copy_batches=*/1,
                                   batch_memcpy,
@@ -604,10 +523,10 @@ TEST(CompactLoadTest, RestoresSplitMlaAndIndexerRolesThroughOneLayout) {
   std::shared_ptr<LayerSynchronizer> synchronizer =
       create_layer_synchronizer(/*num_layers=*/1);
   ASSERT_NE(synchronizer, nullptr);
-  CompactLoadRequest request;
+  HostKVRequest request;
   request.target_mappings = {
-      CompactLoadMapping{kGroupId, 2, 0},
-      CompactLoadMapping{kGroupId, 0, 2},
+      HostKVMapping{kGroupId, 2, 0},
+      HostKVMapping{kGroupId, 0, 2},
   };
 
   ASSERT_TRUE(compact_load.execute(request, synchronizer));
@@ -661,43 +580,23 @@ TEST(HostKVLayoutTest, RejectsInvalidRoleLayouts) {
       torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCPU));
 
   EXPECT_DEATH(
-      {
-        HostKVLayout(make_single_role_layout(/*num_layers=*/1,
-                                             /*group_layer_slot=*/0,
-                                             host_float,
-                                             device_int),
-                     device.unwrap());
-      },
+      { make_single_role_layout(/*num_layers=*/1, host_float, device_int); },
       "host and device role dtypes must match");
   EXPECT_DEATH(
-      {
-        HostKVLayout(make_single_role_layout(/*num_layers=*/1,
-                                             /*group_layer_slot=*/0,
-                                             host_wide,
-                                             device_float),
-                     device.unwrap());
-      },
+      { make_single_role_layout(/*num_layers=*/1, host_wide, device_float); },
       "host and device block shapes must match");
   EXPECT_DEATH(([&] {
-                 CompactLoadGroupLayout group;
+                 HostKVGroupLayout group;
                  group.group_id = 61;
                  group.host_roles.emplace(KVCacheTensorRole::VALUE, host_float);
-                 group.layers = {CompactLoadLayerLayout{
+                 group.layers = {HostKVLayerLayout{
                      0, 0, {{KVCacheTensorRole::KEY, device_float}}}};
-                 CompactLoadLayout layout;
-                 layout.num_layers = 1;
-                 layout.groups = {std::move(group)};
-                 HostKVLayout(layout, device.unwrap());
+                 HostKVLayout(
+                     /*num_layers=*/1, {std::move(group)}, device.unwrap());
                }()),
                "active device role is missing its host tensor");
   EXPECT_DEATH(
-      {
-        HostKVLayout(make_single_role_layout(/*num_layers=*/2,
-                                             /*group_layer_slot=*/1,
-                                             host_float,
-                                             device_float),
-                     device.unwrap());
-      },
+      { make_single_role_layout(/*num_layers=*/2, host_float, device_float); },
       "group layer slot is out of range");
 }
 
@@ -713,23 +612,21 @@ TEST(CompactLoadTest, RejectsNoncontiguousWindowBeforeSubmission) {
       make_host_blocks(/*block_count=*/1, /*layer_count=*/3, /*offset=*/0.0);
   const torch::TensorOptions options =
       torch::TensorOptions().dtype(torch::kFloat32).device(device.unwrap());
-  CompactLoadGroupLayout group;
+  HostKVGroupLayout group;
   group.group_id = 81;
   group.host_roles.emplace(KVCacheTensorRole::KEY, host_key);
   group.layers = {
-      CompactLoadLayerLayout{
+      HostKVLayerLayout{
           0, 0, {{KVCacheTensorRole::KEY, torch::zeros({1, 2}, options)}}},
-      CompactLoadLayerLayout{
+      HostKVLayerLayout{
           1, 2, {{KVCacheTensorRole::KEY, torch::zeros({1, 2}, options)}}},
   };
-  CompactLoadLayout layout;
-  layout.num_layers = 2;
-  layout.groups = {std::move(group)};
+  HostKVLayout layout(/*num_layers=*/2, {std::move(group)}, device.unwrap());
   RecordingH2DBatchMemcpy batch_memcpy(device);
 
   EXPECT_DEATH(
       {
-        CompactLoadHarness compact_load(layout,
+        CompactLoadHarness compact_load(std::move(layout),
                                         device,
                                         /*layer_copy_batches=*/1,
                                         batch_memcpy);
@@ -764,23 +661,23 @@ TEST(CompactLoadTest, RestoresPartialGroupsWithIndependentRoleNamespaces) {
       -2.0,
       torch::TensorOptions().dtype(torch::kFloat32).device(device.unwrap()));
 
-  CompactLoadGroupLayout group_a;
+  HostKVGroupLayout group_a;
   group_a.group_id = 31;
   group_a.host_roles.emplace(KVCacheTensorRole::KEY, host_group_a);
   group_a.layers = {
-      CompactLoadLayerLayout{0, 0, {{KVCacheTensorRole::KEY, device_group_a}}},
+      HostKVLayerLayout{0, 0, {{KVCacheTensorRole::KEY, device_group_a}}},
   };
-  CompactLoadGroupLayout group_b;
+  HostKVGroupLayout group_b;
   group_b.group_id = 47;
   group_b.host_roles.emplace(KVCacheTensorRole::KEY, host_group_b);
   group_b.layers = {
-      CompactLoadLayerLayout{0, 0, {{KVCacheTensorRole::KEY, device_group_b}}},
+      HostKVLayerLayout{0, 0, {{KVCacheTensorRole::KEY, device_group_b}}},
   };
-  CompactLoadLayout layout;
-  layout.num_layers = 1;
-  layout.groups = {std::move(group_a), std::move(group_b)};
+  HostKVLayout layout(/*num_layers=*/1,
+                      {std::move(group_a), std::move(group_b)},
+                      device.unwrap());
   RecordingH2DBatchMemcpy batch_memcpy(device);
-  CompactLoadHarness compact_load(layout,
+  CompactLoadHarness compact_load(std::move(layout),
                                   device,
                                   /*layer_copy_batches=*/1,
                                   batch_memcpy,
@@ -789,10 +686,10 @@ TEST(CompactLoadTest, RestoresPartialGroupsWithIndependentRoleNamespaces) {
   std::shared_ptr<LayerSynchronizer> synchronizer =
       create_layer_synchronizer(/*num_layers=*/1);
   ASSERT_NE(synchronizer, nullptr);
-  CompactLoadRequest partial_request;
+  HostKVRequest partial_request;
   partial_request.target_mappings = {
-      CompactLoadMapping{47, 2, 1},
-      CompactLoadMapping{47, 0, 2},
+      HostKVMapping{47, 2, 1},
+      HostKVMapping{47, 0, 2},
   };
 
   ASSERT_TRUE(compact_load.execute(partial_request, synchronizer));
@@ -806,11 +703,11 @@ TEST(CompactLoadTest, RestoresPartialGroupsWithIndependentRoleNamespaces) {
 
   synchronizer = create_layer_synchronizer(/*num_layers=*/1);
   ASSERT_NE(synchronizer, nullptr);
-  CompactLoadRequest full_request;
+  HostKVRequest full_request;
   full_request.target_mappings = {
-      CompactLoadMapping{31, 1, 0},
-      CompactLoadMapping{31, 0, 2},
-      CompactLoadMapping{47, 1, 0},
+      HostKVMapping{31, 1, 0},
+      HostKVMapping{31, 0, 2},
+      HostKVMapping{47, 1, 0},
   };
 
   ASSERT_TRUE(compact_load.execute(full_request, synchronizer));

@@ -90,7 +90,7 @@ class QWen3ModelImpl : public LlmModelImplBase<layer::Qwen3DecoderLayer> {
                       torch::Tensor positions,
                       std::vector<KVCache>& kv_caches,
                       const ModelParamsView& input_params) override {
-    auto local_params = input_params.clone().view();
+    auto local_params = input_params.clone();
     if (tokens.numel() == 0) {
       tokens = torch::tensor({1}).to(torch::kInt32).to(tokens.device());
       positions = torch::tensor({1}).to(torch::kInt32).to(tokens.device());

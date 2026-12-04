@@ -16,145 +16,52 @@ limitations under the License.
 
 #pragma once
 #include <memory>
+#include <type_traits>
 #include <utility>
+#include <variant>
 
 #include "core/framework/model/llm_model_params.h"
 #include "core/framework/model/vlm_model_params.h"
 namespace xllm {
-class EmbeddingInputView final {
- public:
-  template <typename Common, typename Spec>
-  EmbeddingInputView(Common& common, Spec& spec)
-      : input_embedding(common.input_embedding),
-        embedding_ids(common.embedding_ids),
-        linear_state_ids(common.linear_state_ids),
-        linear_state_indices(common.linear_state_indices),
-        linear_state_read_ids(common.linear_state_read_ids),
-        linear_state_read_indices(common.linear_state_read_indices),
-        request_ids(common.request_ids),
-        extra_token_ids(spec.extra_token_ids),
-        mtp_bootstrap_row_idxes(spec.mtp_bootstrap_row_idxes),
-        mtp_bootstrap_embeddings(spec.mtp_bootstrap_embeddings) {}
-  torch::Tensor& input_embedding;
-  std::vector<int32_t>& embedding_ids;
-  std::vector<int32_t>& linear_state_ids;
-  torch::Tensor& linear_state_indices;
-  std::vector<int32_t>& linear_state_read_ids;
-  torch::Tensor& linear_state_read_indices;
-  std::vector<std::string>& request_ids;
-  std::vector<int32_t>& extra_token_ids;
-  std::vector<int32_t>& mtp_bootstrap_row_idxes;
-  torch::Tensor& mtp_bootstrap_embeddings;
-};
-
-class GraphInputView final {
- public:
-  template <typename Common, typename Spec>
-  GraphInputView(Common& common, Spec& spec)
-      : attn_mask(common.attn_mask),
-        tiling_data(common.tiling_data),
-        expanded_kv_seq_lens(spec.expanded_kv_seq_lens),
-        expanded_block_tables(spec.expanded_block_tables),
-        expanded_paged_kv_indptr(spec.expanded_paged_kv_indptr),
-        expanded_paged_kv_indices(spec.expanded_paged_kv_indices),
-        expanded_paged_kv_last_page_len(spec.expanded_paged_kv_last_page_len),
-        expanded_tiling_data(spec.expanded_tiling_data),
-        expanded_kv_seq_lens_vec(spec.expanded_kv_seq_lens_vec),
-        input_tokens_override(spec.input_tokens_override)
-#if defined(USE_DCU)
-        ,
-        use_dense_flash_attention(common.use_dense_flash_attention)
-#endif
-#if defined(USE_NPU)
-        ,
-        acl_graph_task_update_context(common.acl_graph_task_update_context)
-#endif
-  {
-  }
-  torch::Tensor& attn_mask;
-  torch::Tensor& tiling_data;
-  torch::Tensor& expanded_kv_seq_lens;
-  torch::Tensor& expanded_block_tables;
-  torch::Tensor& expanded_paged_kv_indptr;
-  torch::Tensor& expanded_paged_kv_indices;
-  torch::Tensor& expanded_paged_kv_last_page_len;
-  torch::Tensor& expanded_tiling_data;
-  std::vector<int32_t>& expanded_kv_seq_lens_vec;
-  torch::Tensor& input_tokens_override;
-
-#if defined(USE_DCU)
-  bool& use_dense_flash_attention;
-#endif
-#if defined(USE_NPU)
-  std::shared_ptr<npu::AclGraphTaskUpdateContext>&
-      acl_graph_task_update_context;
-#endif
-};
-
-class ModelParamsView;
-class ModelInputSnapshotOwner {
- public:
-  virtual ~ModelInputSnapshotOwner() = default;
-  virtual ModelParamsView view() = 0;
-  virtual std::shared_ptr<ModelInputSnapshotOwner> to(
-      const torch::Device& device) const = 0;
-};
-class ModelInputSnapshot final {
- public:
-  ModelInputSnapshot() = default;
-  template <typename NativeParams>
-  explicit ModelInputSnapshot(NativeParams params);
-  ModelInputSnapshot(const ModelInputSnapshot&) = delete;
-  ModelInputSnapshot& operator=(const ModelInputSnapshot&) = delete;
-  ModelInputSnapshot(ModelInputSnapshot&&) = default;
-  ModelInputSnapshot& operator=(ModelInputSnapshot&&) = default;
-  // A returned view retains this explicit native snapshot and can outlive
-  // the snapshot handle, including when returned from a graph helper.
-  ModelParamsView view() const;
-  ModelInputSnapshot to(const torch::Device& device) const;
-
- private:
-  friend class ModelParamsView;
-  explicit ModelInputSnapshot(std::shared_ptr<ModelInputSnapshotOwner> owner)
-      : owner_(std::move(owner)) {}
-  std::shared_ptr<ModelInputSnapshotOwner> owner_;
-};
-// Shallow borrowed execution view: construction and copying never copy native
-// host vectors or multimodal payloads.
 class ModelParamsView final {
  private:
-  enum class Domain { LLM, VLM };
-  std::shared_ptr<ModelInputSnapshotOwner> snapshot_owner_;
-  void* native_owner_ = nullptr;
-  Domain domain_;
-  VlmVisionInput* multimodal_ = nullptr;
+  std::shared_ptr<void> snapshot_owner_;
+  std::variant<LlmModelParams*, VlmModelParams*> native_owner_;
 
  public:
-  explicit ModelParamsView(LlmModelParams& owner)
-      : ModelParamsView(owner, owner, Domain::LLM) {}
-  explicit ModelParamsView(VlmModelParams& owner)
-      : ModelParamsView(owner, owner, Domain::VLM) {
-    multimodal_ = &owner.multimodal;
-  }
+  template <typename Owner>
+    requires(std::is_same_v<Owner, LlmModelParams> ||
+             std::is_same_v<Owner, VlmModelParams>)
+  explicit ModelParamsView(Owner& owner)
+      : native_owner_(&owner),
+        meta(owner.meta),
+        attention(owner.attention),
+        embedding(owner.embedding),
+        parallel(owner.parallel),
+        expert(owner.expert),
+        graph(owner.graph),
+        linear_state_validity_mask(owner.linear_state_validity_mask),
+        multi_block_tables(owner.multi_block_tables),
+        prefill_without_cache(owner.prefill_without_cache),
+        num_accepted_tokens(owner.num_accepted_tokens),
+        mtp_topk_state(owner.mtp_topk_state),
+        num_accepted_tokens_host(owner.num_accepted_tokens_host),
+        attn_metadata(owner.attn_metadata),
+        enable_graph(owner.enable_graph) {}
   ModelParamsView(const ModelParamsView&) = default;
   ModelParamsView(ModelParamsView&&) = default;
   ModelParamsView& operator=(const ModelParamsView&) = delete;
   ModelParamsView& operator=(ModelParamsView&&) = delete;
-  ModelInputSnapshot clone() const;
-  ModelInputSnapshot to(const torch::Device& device) const;
-  bool has_multimodal() const { return multimodal_ != nullptr; }
+  ModelParamsView clone() const;
+  ModelParamsView to(const torch::Device& device) const;
+  bool has_multimodal() const {
+    return std::holds_alternative<VlmModelParams*>(native_owner_);
+  }
   VlmVisionInput& multimodal() const {
-    CHECK(multimodal_ != nullptr) << "vision input requires VLM parameters";
-    return *multimodal_;
+    const auto* owner = std::get_if<VlmModelParams*>(&native_owner_);
+    CHECK(owner != nullptr) << "vision input requires VLM parameters";
+    return (*owner)->multimodal;
   }
-  void clear_linear_attention_state() {
-    embedding.linear_state_ids.clear();
-    embedding.linear_state_indices = torch::Tensor();
-    embedding.linear_state_read_ids.clear();
-    embedding.linear_state_read_indices = torch::Tensor();
-    linear_state_validity_mask.clear();
-  }
-
   bool record_layer(uint32_t layer_idx, const torch::Device& device) const {
 #if defined(USE_MLU) || defined(USE_DCU)
     if (parallel.layer_synchronizer != nullptr) {
@@ -170,10 +77,10 @@ class ModelParamsView final {
 
   BatchInputMeta& meta;
   AttentionInputView attention;
-  EmbeddingInputView embedding;
+  EmbeddingInput& embedding;
   ParallelInput& parallel;
   ExpertInput& expert;
-  GraphInputView graph;
+  GraphInput& graph;
   std::vector<int64_t>& linear_state_validity_mask;
   std::vector<torch::Tensor>& multi_block_tables;
   bool& prefill_without_cache;
@@ -184,82 +91,23 @@ class ModelParamsView final {
   bool& enable_graph;
 
  private:
-  friend class ModelInputSnapshot;
-  template <typename Owner, typename Spec>
-  ModelParamsView(Owner& owner, Spec& spec, Domain domain)
-      : native_owner_(&owner),
-        domain_(domain),
-        meta(owner.meta),
-        attention(owner.attention),
-        embedding(owner.embedding, spec.embedding),
-        parallel(owner.parallel),
-        expert(owner.expert),
-        graph(owner.graph, spec.graph),
-        linear_state_validity_mask(owner.linear_state_validity_mask),
-        multi_block_tables(spec.multi_block_tables),
-        prefill_without_cache(spec.prefill_without_cache),
-        num_accepted_tokens(spec.num_accepted_tokens),
-        mtp_topk_state(spec.mtp_topk_state),
-        num_accepted_tokens_host(spec.num_accepted_tokens_host),
-        attn_metadata(owner.attn_metadata),
-        enable_graph(owner.enable_graph) {}
-};
-template <typename NativeParams>
-class NativeModelInputSnapshotOwner final : public ModelInputSnapshotOwner {
- public:
-  explicit NativeModelInputSnapshotOwner(NativeParams params)
-      : params_(std::move(params)) {}
-  ModelParamsView view() override { return ModelParamsView(params_); }
-  std::shared_ptr<ModelInputSnapshotOwner> to(
-      const torch::Device& device) const override {
-    return std::make_shared<NativeModelInputSnapshotOwner>(params_.to(device));
+  template <typename Owner>
+  static ModelParamsView own(Owner params) {
+    auto owner = std::make_shared<Owner>(std::move(params));
+    ModelParamsView view(*owner);
+    view.snapshot_owner_ = std::move(owner);
+    return view;
   }
+};
 
- private:
-  NativeParams params_;
-};
-template <typename NativeParams>
-ModelInputSnapshot::ModelInputSnapshot(NativeParams params)
-    : owner_(std::make_shared<NativeModelInputSnapshotOwner<NativeParams>>(
-          std::move(params))) {}
-inline ModelParamsView ModelInputSnapshot::view() const {
-  CHECK(owner_ != nullptr) << "cannot view an empty model input snapshot";
-  ModelParamsView params = owner_->view();
-  params.snapshot_owner_ = owner_;
-  return params;
+inline ModelParamsView ModelParamsView::to(const torch::Device& device) const {
+  return std::visit(
+      [&device](const auto* owner) { return own(owner->to(device)); },
+      native_owner_);
 }
-inline ModelInputSnapshot ModelInputSnapshot::to(
-    const torch::Device& device) const {
-  CHECK(owner_ != nullptr);
-  return ModelInputSnapshot(owner_->to(device));
-}
-inline ModelInputSnapshot ModelParamsView::to(
-    const torch::Device& device) const {
-  CHECK(native_owner_ != nullptr);
-  if (snapshot_owner_ != nullptr) {
-    return ModelInputSnapshot(snapshot_owner_->to(device));
-  }
-  switch (domain_) {
-    case Domain::LLM:
-      return ModelInputSnapshot(
-          static_cast<LlmModelParams*>(native_owner_)->to(device));
-    case Domain::VLM:
-      return ModelInputSnapshot(
-          static_cast<VlmModelParams*>(native_owner_)->to(device));
-  }
-  LOG(FATAL) << "unknown model input domain";
-  return ModelInputSnapshot();
-}
-inline ModelInputSnapshot ModelParamsView::clone() const {
-  switch (domain_) {
-    case Domain::LLM:
-      return ModelInputSnapshot(
-          static_cast<LlmModelParams*>(native_owner_)->clone());
-    case Domain::VLM:
-      return ModelInputSnapshot(
-          static_cast<VlmModelParams*>(native_owner_)->clone());
-  }
-  LOG(FATAL) << "unknown model input domain";
-  return ModelInputSnapshot();
+
+inline ModelParamsView ModelParamsView::clone() const {
+  return std::visit([](const auto* owner) { return own(owner->clone()); },
+                    native_owner_);
 }
 }  // namespace xllm

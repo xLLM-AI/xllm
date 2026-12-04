@@ -111,10 +111,10 @@ int64_t extra_rows_of(const xllm::mlu::GraphLayout& layout) {
          layout.tokens_per_request / layout.attention_row_query_len;
 }
 
-xllm::GraphExecutionInput<xllm::ModelParamsView> prepare_graph_input(
+xllm::GraphExecutionInput prepare_graph_input(
     const xllm::ModelParamsView& params,
     int64_t padding_num_tokens) {
-  xllm::GraphExecutionInput<xllm::ModelParamsView> graph_input(params);
+  xllm::GraphExecutionInput graph_input(params);
   graph_input.pad_dp_token_counts(static_cast<int32_t>(padding_num_tokens));
   return graph_input;
 }
@@ -557,7 +557,7 @@ void MluGraph::update_input_buffer(CausalLM* model,
                                    const ModelParamsView& params,
                                    bool is_init) {
   if (is_init) {
-    params_.emplace(params.to(persistent_param_->tokens_.device()).view());
+    params_.emplace(params.to(persistent_param_->tokens_.device()));
 
     ModelParamsView& graph_params = params_.value();
     graph_params.enable_graph = true;
