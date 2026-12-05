@@ -858,16 +858,17 @@ std::unique_ptr<DiTModel> create_dit_model(const DiTModelContext& context) {
       const bool fl2va =
           task_type == "fl2va" && (world_size == 4 || world_size == 8);
       const bool ref2va =
-          a3_ref2va && (world_size == 4 || world_size == 8 || world_size == 16);
-      CHECK((fl2va || ref2va) && parallel.tp_size() == 2 &&
-            parallel.sp_size() == world_size / 2 &&
-            parallel.vae_size() == world_size && parallel.cfg_size() == 1 &&
-            parallel.dp_size() == 1 && parallel.dit_tp_group_ != nullptr &&
-            parallel.dit_sp_group_ != nullptr &&
+          a3_ref2va &&
+          (world_size == 4 || world_size == 8 || world_size == 16) &&
+          parallel.tp_size() == 2 && parallel.sp_size() == world_size / 2;
+      CHECK((fl2va || ref2va) && parallel.vae_size() == world_size &&
+            parallel.cfg_size() == 1 && parallel.dp_size() == 1 &&
+            (parallel.tp_size() == 1 || parallel.dit_tp_group_ != nullptr) &&
+            (parallel.sp_size() == 1 || parallel.dit_sp_group_ != nullptr) &&
             parallel.dit_vae_group_ != nullptr)
-          << "Python MiniMax-H3 requires FL2VA on 4 or 8 ranks or Ref2VA on "
-             "4, 8 or 16 A3 ranks, with TP2, TP*SP=world, VAE=world, CFG1 "
-             "and DP1";
+          << "Python MiniMax-H3 requires FL2VA on 4 or 8 ranks or TP2 Ref2VA "
+             "on 4, 8 or 16 A3 ranks, with TP*SP=world, VAE=world, CFG1 and "
+             "DP1";
       CHECK_EQ(config.max_requests_per_batch(), 1);
       const char* transformer_component =
           task_type == "ref2va" ? "transformer_ref" : "transformer";
