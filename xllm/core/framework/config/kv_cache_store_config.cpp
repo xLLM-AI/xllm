@@ -46,6 +46,8 @@ DEFINE_bool(enable_fabric_prefill_offload,
 
 DEFINE_bool(enable_kvcache_store, false, "Whether to use kvcache store.");
 
+DEFINE_string(store_backend, "mooncake", "Global KV storage backend.");
+
 DEFINE_string(store_protocol,
               "tcp",
               "KV cache store protocol(e.g. tcp, rdma).");
@@ -81,6 +83,7 @@ void KVCacheStoreConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_fabric_host_kv);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_fabric_prefill_offload);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_kvcache_store);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(store_backend);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(store_protocol);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(store_rdma_devices);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(store_master_server_address);
@@ -97,6 +100,7 @@ void KVCacheStoreConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_fabric_host_kv);
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_fabric_prefill_offload);
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_kvcache_store);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(store_backend);
   XLLM_CONFIG_ASSIGN_FROM_JSON(store_protocol);
   XLLM_CONFIG_ASSIGN_FROM_JSON(store_rdma_devices);
   XLLM_CONFIG_ASSIGN_FROM_JSON(store_master_server_address);
@@ -122,6 +126,8 @@ void KVCacheStoreConfig::append_config_json(
       config_json, default_config, enable_fabric_prefill_offload);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, enable_kvcache_store);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, store_backend);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, store_protocol);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(

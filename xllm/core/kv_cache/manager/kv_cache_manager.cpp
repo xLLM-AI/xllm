@@ -972,7 +972,15 @@ void KVCacheManager::prefetch_from_storage(std::shared_ptr<Request> request,
   for (const auto& sequence : request->sequences()) {
     device_blocks_->assign_rank(sequence.get());
   }
-  global_kv_connector_->prefetch(std::move(request), std::move(done));
+  global_kv_connector_->prefetch(
+      std::move(request),
+      [done = std::move(done)](std::shared_ptr<Request> ready, Status status) {
+        if (!status.ok()) {
+          LOG(ERROR) << "Global KV prefetch failed for request "
+                     << ready->request_id() << ": " << status.message();
+        }
+        done(std::move(ready));
+      });
 }
 
 void KVCacheManager::set_prefetch_completion_callback(

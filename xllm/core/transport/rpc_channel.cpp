@@ -469,6 +469,14 @@ class ClientStreamReceiver final : public brpc::StreamInputHandler {
     const size_t batch_size = result_->batch_wire_size();
     // The worker pads a short final batch to the configured batch size. The
     // result object validates the configured size and ignores padding units.
+    if (size == 1 && messages[0]->length() == 1) {
+      uint8_t code = 0;
+      messages[0]->copy_to(&code, sizeof(code));
+      if (code == kPrefetchReadError) {
+        result_->mark_worker_failed();
+        return send_control(id, PrefetchControl::STOP) ? 0 : -1;
+      }
+    }
     const size_t expected_bytes = batch_size * 2;
     if (size != 1 || messages[0]->length() != expected_bytes) {
       LOG(ERROR) << "Invalid Mooncake prefetch result frame: worker="

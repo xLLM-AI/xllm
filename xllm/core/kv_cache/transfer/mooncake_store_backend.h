@@ -25,61 +25,42 @@ limitations under the License.
 #include <string>
 #include <vector>
 
+#include "core/kv_cache/transfer/kv_store_backend.h"
+
 namespace xllm {
 
-std::string make_store_local_hostname(const std::string& configured,
-                                      uint32_t client_index);
-
-struct MooncakeStoreBackendConfig {
-  std::string localhost_name;
-  std::string protocol;
-  std::string rdma_devices;
-  std::string metadata_server;
-  std::string master_server_address;
-  int32_t replica_num = 1;
-};
-
-struct MooncakeRegisteredRange {
-  void* address = nullptr;
-  size_t bytes = 0;
-};
-
-struct MooncakeMultiBuffer {
-  std::vector<void*> addresses;
-  std::vector<size_t> sizes;
-};
-
-class MooncakeStoreBackend final {
+class MooncakeStoreBackend final : public KVStoreBackend {
  public:
   MooncakeStoreBackend() = default;
-  ~MooncakeStoreBackend();
+  ~MooncakeStoreBackend() override;
 
-  bool init(const MooncakeStoreBackendConfig& config,
-            const std::vector<MooncakeRegisteredRange>& ranges);
+  bool init(const KVStoreConnectionConfig& config,
+            const std::vector<StoreBufferRange>& ranges);
   std::vector<uint8_t> batch_put(
       const std::vector<std::string>& keys,
-      const std::vector<MooncakeMultiBuffer>& buffers);
-  std::vector<int> exists(const std::vector<std::string>& keys);
-  std::vector<uint8_t> batch_get(const std::vector<std::string>& keys,
-                                 std::vector<MooncakeMultiBuffer> buffers);
-  bool get_components(const std::string& key,
-                      const MooncakeMultiBuffer& buffer,
-                      const std::vector<size_t>& indices);
+      const std::vector<StoreBuffer>& buffers) override;
+  StoreKeyHits exists(const std::vector<std::string>& keys) override;
+  StoreKeyHits batch_get(const std::vector<std::string>& keys,
+                         std::vector<StoreBuffer> buffers) override;
+  folly::Expected<bool, std::string> get_components(
+      const std::string& key,
+      const StoreBuffer& buffer,
+      const std::vector<size_t>& indices) override;
 
  private:
   friend class MooncakeStoreBackendTestPeer;
 
-  static std::optional<std::vector<MooncakeRegisteredRange>> unique_ranges(
-      const std::vector<MooncakeRegisteredRange>& ranges);
-  static std::vector<uint8_t> get_statuses(const std::vector<size_t>& expected,
-                                           const std::vector<int>& results);
+  static std::optional<std::vector<StoreBufferRange>> unique_ranges(
+      const std::vector<StoreBufferRange>& ranges);
+  static StoreKeyHits get_statuses(const std::vector<size_t>& expected,
+                                   const std::vector<int>& results);
   static bool put_succeeded(int result);
   void unregister_ranges();
 
  private:
   mooncake::ReplicateConfig rep_config_;
   std::shared_ptr<mooncake::RealClient> client_ptr_;
-  std::vector<MooncakeRegisteredRange> registered_ranges_;
+  std::vector<StoreBufferRange> registered_ranges_;
 };
 
 }  // namespace xllm

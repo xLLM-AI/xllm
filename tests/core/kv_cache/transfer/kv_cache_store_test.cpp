@@ -100,7 +100,7 @@ class KVCacheStoreTestPeer final {
     return KVCacheStore::get_store_device_names(config);
   }
 
-  static std::optional<MooncakeMultiBuffer> multi_buffer(
+  static std::optional<StoreBuffer> multi_buffer(
       const KVCacheStore& store,
       std::vector<BlockTransferInfo> block_transfer_info) {
     Slice<BlockTransferInfo> slice(block_transfer_info);
@@ -118,13 +118,13 @@ class KVCacheStoreTestPeer final {
 
 class MooncakeStoreBackendTestPeer final {
  public:
-  static std::optional<std::vector<MooncakeRegisteredRange>> unique_ranges(
-      const std::vector<MooncakeRegisteredRange>& ranges) {
+  static std::optional<std::vector<StoreBufferRange>> unique_ranges(
+      const std::vector<StoreBufferRange>& ranges) {
     return MooncakeStoreBackend::unique_ranges(ranges);
   }
 
-  static std::vector<uint8_t> get_statuses(const std::vector<size_t>& expected,
-                                           const std::vector<int>& results) {
+  static StoreKeyHits get_statuses(const std::vector<size_t>& expected,
+                                   const std::vector<int>& results) {
     return MooncakeStoreBackend::get_statuses(expected, results);
   }
 
@@ -578,7 +578,7 @@ TEST(KVCacheStoreTest, BuildsMultiBufferForRequestedHostBlock) {
 
   const std::vector<BlockTransferInfo> block_info = {
       make_block_info(12, BlockType::KV, /*destination_block_id=*/1)};
-  const std::optional<MooncakeMultiBuffer> buffer =
+  const std::optional<StoreBuffer> buffer =
       KVCacheStoreTestPeer::multi_buffer(store, block_info);
   ASSERT_TRUE(buffer.has_value());
   ASSERT_EQ(buffer->addresses.size(), 2U);
@@ -632,18 +632,21 @@ TEST(KVCacheStoreTest, FailsDuplicateGetKeysWithoutStoreAccess) {
       make_block_info(13, BlockType::KV, /*destination_block_id=*/1)};
   Slice<BlockTransferInfo> slice(block_info);
 
-  EXPECT_EQ(store.batch_get_with_status(slice), std::vector<uint8_t>({0, 0}));
+  EXPECT_TRUE(store.batch_get_with_status(slice).hasError());
 }
 
 TEST(MooncakeStoreBackendTest, ReportsEachGetByItsOwnExpectedByteCount) {
-  const std::vector<size_t> expected{32, 4096, 16, 64, 128};
-  EXPECT_EQ(MooncakeStoreBackendTestPeer::get_statuses(expected,
-                                                       {32, -1, 15, 65, 128}),
-            (std::vector<uint8_t>{1, 0, 0, 0, 1}));
-  EXPECT_EQ(MooncakeStoreBackendTestPeer::get_statuses(expected, {32, 4096}),
-            (std::vector<uint8_t>{1, 1, 0, 0, 0}));
-  EXPECT_EQ(MooncakeStoreBackendTestPeer::get_statuses({32}, {31, 32}),
-            (std::vector<uint8_t>{0}));
+  const int missing = static_cast<int>(mooncake::ErrorCode::OBJECT_NOT_FOUND);
+  const auto partial =
+      MooncakeStoreBackendTestPeer::get_statuses({32, 64}, {32, missing});
+  ASSERT_TRUE(partial.hasValue());
+  EXPECT_EQ(*partial, (std::vector<uint8_t>{1, 0}));
+  EXPECT_TRUE(MooncakeStoreBackendTestPeer::get_statuses({32, 64}, {32, 63})
+                  .hasError());
+  EXPECT_TRUE(
+      MooncakeStoreBackendTestPeer::get_statuses({32}, {-1}).hasError());
+  EXPECT_TRUE(
+      MooncakeStoreBackendTestPeer::get_statuses({32}, {32, 32}).hasError());
 }
 
 TEST(MooncakeStoreBackendTest, TreatsObjectAlreadyExistsAsPutSuccess) {

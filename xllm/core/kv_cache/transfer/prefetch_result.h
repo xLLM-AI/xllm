@@ -34,6 +34,10 @@ namespace proto {
 class PrefetchRequest;
 }  // namespace proto
 
+// Successful batches always contain two nonempty bitmaps. A single error
+// byte reports a failed Get after the worker has stopped writing its buffers.
+inline constexpr uint8_t kPrefetchReadError = 0xff;
+
 enum class PrefetchControl : uint8_t {
   CONTINUE = 0,
   STOP = 1,
@@ -123,6 +127,7 @@ struct PrefetchSummary final {
   // inside that prefix.
   std::vector<uint8_t> gated_hits;
   std::vector<uint8_t> non_gated_hits;
+  bool failed = false;
 };
 
 class PrefetchResult final {
@@ -299,6 +304,7 @@ class PrefetchResult final {
 
       // A failed worker cannot certify even the prefix it reported earlier.
       // Preserve the fail-closed behavior of the previous bitmap protocol.
+      summary.failed = failed_;
       if (!failed_) {
         summary.gated_hits.assign(unit_count_, 1);
         summary.non_gated_hits.assign(unit_count_, 1);

@@ -24,55 +24,11 @@ limitations under the License.
 
 namespace xllm {
 
-std::string make_store_local_hostname(const std::string& configured,
-                                      uint32_t worker_id) {
-  constexpr uint32_t kDefaultPort = 12345;
-  if (configured.empty()) {
-    return "127.0.0.1:" + std::to_string(kDefaultPort + worker_id);
-  }
-
-  std::string host = configured;
-  uint32_t port = kDefaultPort;
-  size_t host_end = std::string::npos;
-  size_t port_begin = std::string::npos;
-  const size_t bracket_end = configured.find("]:");
-  if (!configured.empty() && configured.front() == '[' &&
-      bracket_end != std::string::npos) {
-    host_end = bracket_end + 1;
-    port_begin = bracket_end + 2;
-  } else {
-    const size_t last_colon = configured.rfind(':');
-    const bool has_single_colon = last_colon != std::string::npos &&
-                                  configured.find(':') == last_colon &&
-                                  last_colon + 1 < configured.size();
-    if (has_single_colon) {
-      host_end = last_colon;
-      port_begin = last_colon + 1;
-    }
-  }
-  if (port_begin != std::string::npos) {
-    const std::string port_text = configured.substr(port_begin);
-    const bool numeric =
-        std::all_of(port_text.begin(), port_text.end(), [](char character) {
-          return character >= '0' && character <= '9';
-        });
-    if (numeric) {
-      port = static_cast<uint32_t>(std::stoul(port_text));
-      host = configured.substr(0, host_end);
-    }
-  }
-  CHECK_LE(worker_id, 65535U);
-  CHECK_LE(port, 65535U - worker_id)
-      << "Mooncake local endpoint port exceeds 65535.";
-  return host + ":" + std::to_string(port + worker_id);
-}
-
 MooncakeStoreBackend::~MooncakeStoreBackend() { unregister_ranges(); }
 
-bool MooncakeStoreBackend::init(
-    const MooncakeStoreBackendConfig& config,
-    const std::vector<MooncakeRegisteredRange>& ranges) {
-  const std::optional<std::vector<MooncakeRegisteredRange>> unique =
+bool MooncakeStoreBackend::init(const KVStoreConnectionConfig& config,
+                                const std::vector<StoreBufferRange>& ranges) {
+  const std::optional<std::vector<StoreBufferRange>> unique =
       unique_ranges(ranges);
   if (!unique.has_value()) {
     LOG(ERROR) << "Invalid Mooncake Host tensor registration ranges.";
@@ -102,7 +58,7 @@ bool MooncakeStoreBackend::init(
     }
     rep_config_.replica_num = config.replica_num;
     registered_ranges_.reserve(unique->size());
-    for (const MooncakeRegisteredRange& range : *unique) {
+    for (const StoreBufferRange& range : *unique) {
       const int register_result =
           client_ptr_->register_buffer(range.address, range.bytes);
       if (register_result != 0) {
@@ -130,7 +86,7 @@ bool MooncakeStoreBackend::init(
 
 std::vector<uint8_t> MooncakeStoreBackend::batch_put(
     const std::vector<std::string>& keys,
-    const std::vector<MooncakeMultiBuffer>& buffers) {
+    const std::vector<StoreBuffer>& buffers) {
   std::vector<uint8_t> statuses(keys.size(), /*value=*/0);
   if (client_ptr_ == nullptr || keys.size() != buffers.size()) {
     LOG(ERROR) << "Invalid Mooncake multi-buffer Put request.";
@@ -141,7 +97,7 @@ std::vector<uint8_t> MooncakeStoreBackend::batch_put(
   std::vector<std::vector<size_t>> all_sizes;
   all_buffers.reserve(buffers.size());
   all_sizes.reserve(buffers.size());
-  for (const MooncakeMultiBuffer& buffer : buffers) {
+  for (const StoreBuffer& buffer : buffers) {
     all_buffers.emplace_back(buffer.addresses);
     all_sizes.emplace_back(buffer.sizes);
   }
@@ -164,88 +120,88 @@ std::vector<uint8_t> MooncakeStoreBackend::batch_put(
   return statuses;
 }
 
-std::vector<int> MooncakeStoreBackend::exists(
+StoreKeyHits MooncakeStoreBackend::exists(
     const std::vector<std::string>& keys) {
-  return client_ptr_->batchIsExist(keys);
+  std::vector<int> results;
+  try {
+    results = client_ptr_->batchIsExist(keys);
+  } catch (const std::exception& error) {
+    return folly::makeUnexpected(std::string(error.what()));
+  }
+  if (results.size() != keys.size()) {
+    return folly::makeUnexpected(std::string("Incomplete Mooncake key lookup"));
+  }
+  std::vector<uint8_t> hits;
+  hits.reserve(results.size());
+  for (const int32_t result : results) {
+    if (result != 0 && result != 1) {
+      return folly::makeUnexpected("Mooncake key lookup failed: " +
+                                   std::to_string(result));
+    }
+    hits.emplace_back(static_cast<uint8_t>(result));
+  }
+  return hits;
 }
 
-std::vector<uint8_t> MooncakeStoreBackend::batch_get(
+StoreKeyHits MooncakeStoreBackend::batch_get(
     const std::vector<std::string>& keys,
-    std::vector<MooncakeMultiBuffer> buffers) {
-  std::vector<uint8_t> statuses(keys.size(), 0);
-  if (client_ptr_ == nullptr || keys.size() != buffers.size()) {
-    LOG(ERROR) << "Invalid Mooncake multi-buffer Get request.";
-    return statuses;
+    std::vector<StoreBuffer> buffers) {
+  if (!client_ptr_ || keys.size() != buffers.size()) {
+    return folly::makeUnexpected(
+        std::string("Invalid Mooncake multi-buffer Get request"));
   }
   constexpr size_t kMaxResult = std::numeric_limits<int32_t>::max();
-  std::vector<std::string> read_keys;
   std::vector<std::vector<void*>> addresses;
   std::vector<std::vector<size_t>> sizes;
   std::vector<size_t> expected;
-  std::vector<size_t> indices;
-  read_keys.reserve(keys.size());
   addresses.reserve(keys.size());
   sizes.reserve(keys.size());
   expected.reserve(keys.size());
-  indices.reserve(keys.size());
-  for (size_t i = 0; i < keys.size(); ++i) {
-    auto& buffer = buffers[i];
+  for (auto& buffer : buffers) {
     if (buffer.addresses.size() != buffer.sizes.size()) {
-      LOG(ERROR) << "Mooncake Get buffer and size counts differ.";
-      continue;
+      return folly::makeUnexpected(
+          std::string("Mooncake Get buffer and size counts differ"));
     }
     size_t bytes = 0;
     for (const size_t size : buffer.sizes) {
       if (size > kMaxResult - bytes) {
-        bytes = kMaxResult + 1;
-        break;
+        return folly::makeUnexpected(
+            std::string("Mooncake Get exceeds int32 result range"));
       }
       bytes += size;
     }
-    if (bytes > kMaxResult) {
-      LOG(ERROR) << "Mooncake Get exceeds int32 result range.";
-      continue;
-    }
-    indices.emplace_back(i);
     expected.emplace_back(bytes);
-    read_keys.emplace_back(keys[i]);
     addresses.emplace_back(std::move(buffer.addresses));
     sizes.emplace_back(std::move(buffer.sizes));
   }
-
-  if (read_keys.empty()) {
-    return statuses;
-  }
+  std::vector<int> results;
   try {
-    const auto results = client_ptr_->batch_get_into_multi_buffers(
-        read_keys, addresses, sizes, /*prefer_same_node=*/false);
-    const auto hits = get_statuses(expected, results);
-    for (size_t i = 0; i < hits.size(); ++i) {
-      statuses[indices[i]] = hits[i];
-    }
-    VLOG(1) << "[Mooncake][BatchGet] keys=" << read_keys.size()
-            << ", hits=" << std::count(hits.begin(), hits.end(), uint8_t{1});
+    results = client_ptr_->batch_get_into_multi_buffers(
+        keys, addresses, sizes, /*prefer_same_node=*/false);
   } catch (const std::exception& error) {
-    LOG(ERROR) << "Mooncake Get failed: " << error.what();
+    return folly::makeUnexpected(std::string(error.what()));
   }
-  return statuses;
+  auto hits = get_statuses(expected, results);
+  if (hits.hasValue()) {
+    VLOG(1) << "[Mooncake][BatchGet] keys=" << keys.size()
+            << ", hits=" << std::count(hits->begin(), hits->end(), uint8_t{1});
+  }
+  return hits;
 }
 
-std::optional<std::vector<MooncakeRegisteredRange>>
+std::optional<std::vector<StoreBufferRange>>
 MooncakeStoreBackend::unique_ranges(
-    const std::vector<MooncakeRegisteredRange>& ranges) {
-  std::vector<MooncakeRegisteredRange> unique;
+    const std::vector<StoreBufferRange>& ranges) {
+  std::vector<StoreBufferRange> unique;
   unique.reserve(ranges.size());
-  for (const MooncakeRegisteredRange& range : ranges) {
+  for (const StoreBufferRange& range : ranges) {
     const uintptr_t address = reinterpret_cast<uintptr_t>(range.address);
     if (range.address == nullptr || range.bytes == 0 ||
         range.bytes > std::numeric_limits<uintptr_t>::max() - address) {
       return std::nullopt;
     }
     const auto same_address = std::find_if(
-        unique.begin(),
-        unique.end(),
-        [address](const MooncakeRegisteredRange& item) {
+        unique.begin(), unique.end(), [address](const StoreBufferRange& item) {
           return reinterpret_cast<uintptr_t>(item.address) == address;
         });
     if (same_address == unique.end()) {
@@ -255,16 +211,15 @@ MooncakeStoreBackend::unique_ranges(
     }
   }
 
-  std::vector<MooncakeRegisteredRange> ordered = unique;
+  std::vector<StoreBufferRange> ordered = unique;
   std::sort(ordered.begin(),
             ordered.end(),
-            [](const MooncakeRegisteredRange& lhs,
-               const MooncakeRegisteredRange& rhs) {
+            [](const StoreBufferRange& lhs, const StoreBufferRange& rhs) {
               return reinterpret_cast<uintptr_t>(lhs.address) <
                      reinterpret_cast<uintptr_t>(rhs.address);
             });
   for (size_t range_index = 1; range_index < ordered.size(); ++range_index) {
-    const MooncakeRegisteredRange& previous = ordered[range_index - 1];
+    const StoreBufferRange& previous = ordered[range_index - 1];
     const uintptr_t previous_end =
         reinterpret_cast<uintptr_t>(previous.address) + previous.bytes;
     if (reinterpret_cast<uintptr_t>(ordered[range_index].address) <
@@ -275,16 +230,36 @@ MooncakeStoreBackend::unique_ranges(
   return unique;
 }
 
-std::vector<uint8_t> MooncakeStoreBackend::get_statuses(
+namespace {
+folly::Expected<bool, std::string> classify_get(size_t expected,
+                                                int64_t result) {
+  if (result == static_cast<int>(mooncake::ErrorCode::OBJECT_NOT_FOUND)) {
+    return false;
+  }
+  if (result < 0 || static_cast<size_t>(result) != expected) {
+    return folly::makeUnexpected("Mooncake Get expected " +
+                                 std::to_string(expected) +
+                                 " bytes, returned " + std::to_string(result));
+  }
+  return true;
+}
+}  // namespace
+
+StoreKeyHits MooncakeStoreBackend::get_statuses(
     const std::vector<size_t>& expected,
     const std::vector<int>& results) {
-  std::vector<uint8_t> hits(expected.size(), 0);
   if (results.size() != expected.size()) {
-    LOG(ERROR) << "Mooncake Get returned " << results.size() << " results for "
-               << expected.size() << " keys";
+    return folly::makeUnexpected(
+        std::string("Incomplete Mooncake Get response"));
   }
-  for (size_t i = 0; i < std::min(results.size(), expected.size()); ++i) {
-    hits[i] = results[i] >= 0 && static_cast<size_t>(results[i]) == expected[i];
+  std::vector<uint8_t> hits;
+  hits.reserve(results.size());
+  for (size_t i = 0; i < results.size(); ++i) {
+    auto hit = classify_get(expected[i], results[i]);
+    if (!hit.hasValue()) {
+      return folly::makeUnexpected(std::move(hit).error());
+    }
+    hits.emplace_back(*hit);
   }
   return hits;
 }
@@ -296,9 +271,10 @@ bool MooncakeStoreBackend::put_succeeded(int result) {
 
 // A Store object concatenates all components. Their physical Host pages can
 // have different owners (e.g. replicated index state alongside sharded KV).
-bool MooncakeStoreBackend::get_components(const std::string& key,
-                                          const MooncakeMultiBuffer& buffer,
-                                          const std::vector<size_t>& indices) {
+folly::Expected<bool, std::string> MooncakeStoreBackend::get_components(
+    const std::string& key,
+    const StoreBuffer& buffer,
+    const std::vector<size_t>& indices) {
   std::vector<void*> destinations;
   std::vector<std::vector<std::string>> keys;
   std::vector<std::vector<std::vector<size_t>>> destination_offsets;
@@ -317,16 +293,30 @@ bool MooncakeStoreBackend::get_components(const std::string& key,
     }
     offset += buffer.sizes[i];
   }
-  const auto result = client_ptr_->get_into_ranges(
-      destinations, keys, destination_offsets, source_offsets, sizes);
-  if (result.size() != indices.size()) return false;
-  for (size_t i = 0; i < indices.size(); ++i) {
-    if (result[i].size() != 1 || result[i][0].size() != 1 ||
-        result[i][0][0] != static_cast<int64_t>(buffer.sizes[indices[i]])) {
-      return false;
-    }
+  std::vector<std::vector<std::vector<int64_t>>> result;
+  try {
+    result = client_ptr_->get_into_ranges(
+        destinations, keys, destination_offsets, source_offsets, sizes);
+  } catch (const std::exception& error) {
+    return folly::makeUnexpected(std::string(error.what()));
   }
-  return true;
+  if (result.size() != indices.size()) {
+    return folly::makeUnexpected(
+        std::string("Incomplete Mooncake range Get response"));
+  }
+  bool all_present = true;
+  for (size_t i = 0; i < indices.size(); ++i) {
+    if (result[i].size() != 1 || result[i][0].size() != 1) {
+      return folly::makeUnexpected(
+          std::string("Invalid Mooncake range Get response"));
+    }
+    auto hit = classify_get(buffer.sizes[indices[i]], result[i][0][0]);
+    if (!hit.hasValue()) {
+      return hit;
+    }
+    all_present &= *hit;
+  }
+  return all_present;
 }
 
 void MooncakeStoreBackend::unregister_ranges() {

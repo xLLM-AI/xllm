@@ -67,7 +67,11 @@ class GlobalKVConnector::ReadPlan final : public TransferPlan {
                               summary.non_gated_hits.back()));
           summary_ = std::move(summary);
           quiescent_ = quiescent;
-          done({read ? Outcome::SUCCEEDED : Outcome::INCOMPLETE, count});
+          if (summary_.failed) {
+            done({Outcome::FAILED, 0});
+          } else {
+            done({read ? Outcome::SUCCEEDED : Outcome::INCOMPLETE, count});
+          }
         });
   }
   void finish(const Result& result) const override {
@@ -155,15 +159,24 @@ KVConnector::BuildResult GlobalKVConnector::build_transfer_plan(
 void GlobalKVConnector::prefetch(std::shared_ptr<Request> request,
                                  DoneCallback done) {
   if (request->sequences().empty()) {
-    done(std::move(request));
+    done(std::move(request), Status{});
     return;
   }
-  auto remaining = std::make_shared<size_t>(request->sequences().size());
-  auto finish_sequence = [request, remaining, done = std::move(done)] {
-    if (--*remaining == 0) {
-      done(request);
-    }
+  struct Progress {
+    size_t remaining;
+    Status status;
   };
+  auto progress =
+      std::make_shared<Progress>(Progress{request->sequences().size(), {}});
+  auto finish_sequence =
+      [request, progress, done = std::move(done)](Status status = {}) {
+        if (progress->status.ok() && !status.ok()) {
+          progress->status = std::move(status);
+        }
+        if (--progress->remaining == 0) {
+          done(request, std::move(progress->status));
+        }
+      };
   for (const auto& row : request->sequences()) {
     Sequence& sequence = *row;
     CHECK(!sequence.has_any_blocks())
@@ -178,19 +191,24 @@ void GlobalKVConnector::prefetch(std::shared_ptr<Request> request,
                     match,
                     probe,
                     finish_sequence](
-                       std::shared_ptr<const StoragePrefetchRequest> present) {
+                       KVTransferCoordinatorBase::LookupResult lookup) {
       enqueue_completion([this,
                           request,
                           seq,
                           match,
                           probe,
-                          present = std::move(present),
+                          lookup = std::move(lookup),
                           finish_sequence] {
         if (stopping_.load() || request->finished() || request->cancelled()) {
           finish_sequence();
           return;
         }
         std::move(*match).mount(*seq);
+        if (!lookup.hasValue()) {
+          finish_sequence({StatusCode::UNAVAILABLE, lookup.error()});
+          return;
+        }
+        const auto& present = *lookup;
         if (!present || present->units.empty()) {
           finish_sequence();
           return;
@@ -207,13 +225,19 @@ void GlobalKVConnector::prefetch(std::shared_ptr<Request> request,
             ReadOption(seq->dp_rank(), request, std::move(reservation)));
         CHECK(plan.hasValue());
         auto status =
-            submit(std::move(*plan),
-                   [finish_sequence](const Result&) { finish_sequence(); });
+            submit(std::move(*plan), [finish_sequence](const Result& result) {
+              if (result.outcome == Outcome::FAILED) {
+                finish_sequence(
+                    {StatusCode::UNAVAILABLE, "Global KV Store Get failed"});
+              } else {
+                finish_sequence();
+              }
+            });
         CHECK(status.ok()) << status.message();
       });
     };
     if (probe->keys.units.empty()) {
-      receive(nullptr);
+      receive(std::shared_ptr<const StoragePrefetchRequest>{});
       continue;
     }
     auto keys =
@@ -226,8 +250,8 @@ void GlobalKVConnector::prefetch(std::shared_ptr<Request> request,
                  request->cancelled();
         },
         [receive = std::move(receive), active = lookups_.track()](
-            std::shared_ptr<const StoragePrefetchRequest> present) mutable {
-          receive(std::move(present));
+            KVTransferCoordinatorBase::LookupResult lookup) mutable {
+          receive(std::move(lookup));
           active.reset();
         });
   }

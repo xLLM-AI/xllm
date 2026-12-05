@@ -30,6 +30,7 @@ limitations under the License.
 #include "core/kv_cache/layout/kv_cache_shape.h"
 #include "core/kv_cache/transfer/hierarchy_kv_transfer.h"
 #include "core/kv_cache/transfer/kv_cache_store.h"
+#include "core/kv_cache/transfer/kv_store_backend.h"
 #include "core/kv_cache/transfer/kv_transfer.h"
 #include "core/runtime/schedule_overlap.h"
 #include "core/runtime/worker_residency_state.h"
@@ -255,7 +256,7 @@ class WorkerImpl {
   template <typename Params>
   void set_hierarchy_layer_synchronizer(Params& input_params);
 
-  virtual std::vector<uint8_t> prefetch_kv_blocks(
+  virtual StoreKeyHits prefetch_kv_blocks(
       Slice<BlockTransferInfo>& block_transfer_info);
 
   // Run the model on the given input. async call

@@ -24,7 +24,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/kv_cache/storage/kv_cache.h"
-#include "core/kv_cache/transfer/mooncake_store_backend.h"
+#include "core/kv_cache/transfer/kv_store_backend.h"
 #include "framework/model/model_params_view.h"
 #include "util/slice.h"
 
@@ -50,6 +50,7 @@ using HostCacheStoreIndex =
     std::map<BlockType, std::vector<HostCacheStoreEntry>>;
 
 struct KVCacheStoreInitConfig {
+  std::string backend = "mooncake";
   std::string localhost_name = "127.0.0.1";
   std::string protocol = "tcp";
   std::string rdma_devices;
@@ -88,7 +89,7 @@ class KVCacheStore final {
 
   uint32_t batch_put(Slice<BlockTransferInfo>& block_transfer_info);
   uint32_t batch_get(Slice<BlockTransferInfo>& block_transfer_info);
-  std::vector<uint8_t> batch_get_with_status(
+  StoreKeyHits batch_get_with_status(
       Slice<BlockTransferInfo>& block_transfer_info);
 
  private:
@@ -143,9 +144,9 @@ class KVCacheStore final {
       const std::vector<uint8_t>& physical_results);
   static std::optional<std::string> get_store_device_names(
       const KVCacheStoreInitConfig& config);
-  std::optional<MooncakeMultiBuffer> build_multi_buffer(const StoreEntry& entry,
-                                                        int32_t block_id) const;
-  std::optional<std::vector<MooncakeRegisteredRange>> collect_ranges() const;
+  std::optional<StoreBuffer> build_multi_buffer(const StoreEntry& entry,
+                                                int32_t block_id) const;
+  std::optional<std::vector<StoreBufferRange>> collect_ranges() const;
 
  private:
   bool is_initialized_ = false;
@@ -153,7 +154,7 @@ class KVCacheStore final {
   std::map<BlockType, std::vector<StoreEntry>> store_index_;
   size_t max_entries_per_type_ = 0;
   bool is_storage_writer_ = false;
-  std::unique_ptr<MooncakeStoreBackend> backend_;
+  std::unique_ptr<KVStoreIO> backend_;
 };
 
 }  // namespace xllm

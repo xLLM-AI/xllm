@@ -30,6 +30,7 @@ limitations under the License.
 #include "core/kv_cache/storage/kv_cache.h"
 #include "core/kv_cache/storage/kv_cache_create_options.h"
 #include "core/kv_cache/transfer/host_transfer/transfer.h"
+#include "core/kv_cache/transfer/kv_store_backend.h"
 #include "framework/model/model_params_view.h"
 #include "platform/device.h"
 #include "util/threadpool.h"
@@ -78,6 +79,7 @@ class HierarchyKVTransfer final {
     PROPERTY(uint32_t, layers_wise_copy_batchs) = 1;
     PROPERTY(bool, enable_mla) = false;
     PROPERTY(bool, enable_kvcache_store) = false;
+    PROPERTY(std::string, store_backend) = "mooncake";
     PROPERTY(std::string, store_protocol) = "rdma";
     PROPERTY(std::string, store_rdma_devices) = "";
     PROPERTY(std::string, store_master_server_address) = "";
@@ -111,7 +113,7 @@ class HierarchyKVTransfer final {
   bool wait_for_writeback(uint64_t batch_id);
   uint32_t transfer_kv_blocks(uint64_t batch_id,
                               Slice<BlockTransferInfo>& block_transfer_info);
-  std::vector<uint8_t> prefetch_kv_blocks(
+  StoreKeyHits prefetch_kv_blocks(
       Slice<BlockTransferInfo>& block_transfer_info);
   void bind_load_synchronizer(ModelParamsView& params,
                               CacheRole role = CacheRole::TARGET);

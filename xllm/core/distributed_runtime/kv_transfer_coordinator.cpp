@@ -33,10 +33,10 @@ namespace {
 
 // A logical block may require multiple model domains and TP/KV shards.
 // Query their metadata together, independently of Worker data transfer batches.
-std::vector<uint8_t> lookup_blocks(
+StoreKeyHits lookup_blocks(
     const std::map<BlockType, std::set<std::string>>& prefixes,
     const std::vector<BlockTransferInfo>& blocks,
-    MooncakeStoreBackend& backend) {
+    KVStoreMetadata& backend) {
   std::vector<std::string> keys;
   std::vector<size_t> offsets{0};
   offsets.reserve(blocks.size() + 1);
@@ -51,14 +51,13 @@ std::vector<uint8_t> lookup_blocks(
   }
   std::vector<uint8_t> present(blocks.size(), 0);
   if (keys.empty()) return present;
-  const auto hits = backend.exists(keys);
-  if (hits.size() != keys.size()) {
-    LOG(WARNING) << "Incomplete Store prefix lookup";
-    return present;
+  auto hits = backend.exists(keys);
+  if (!hits.hasValue()) {
+    return hits;
   }
   for (size_t i = 0; i < blocks.size(); ++i) {
-    const auto first = hits.begin() + offsets[i];
-    const auto last = hits.begin() + offsets[i + 1];
+    const auto first = hits->begin() + offsets[i];
+    const auto last = hits->begin() + offsets[i + 1];
     present[i] = first != last && std::all_of(first, last, [](int status) {
                    return status == 1;
                  });
@@ -94,17 +93,17 @@ void KVTransferCoordinator::initialize_store_lookup(
           entry.key_prefix());
     }
   }
-  MooncakeStoreBackendConfig config;
+  KVStoreConnectionConfig config;
   config.localhost_name =
       make_store_local_hostname(options.store_local_hostname(), workers.size());
   config.metadata_server = options.store_metadata_server();
+  config.backend = options.store_backend();
   config.protocol = options.store_protocol();
   if (config.protocol == "rdma")
     config.rdma_devices = options.store_rdma_devices();
   config.master_server_address = options.store_master_server_address();
-  store_metadata_ = std::make_unique<MooncakeStoreBackend>();
-  CHECK(store_metadata_->init(config, {}))
-      << "Failed to initialize Store prefix lookup";
+  store_metadata_ = KVStoreBackend::create(config, {});
+  CHECK(store_metadata_) << "Failed to initialize Store prefix lookup";
   lookup_thread_ = std::make_unique<ThreadPool>(1, false, "GlobalKV.lookup");
 }
 
@@ -125,16 +124,20 @@ void KVTransferCoordinator::lookup_prefix(
       const auto block_hits = lookup_blocks(store_key_prefixes_.at(dp_rank),
                                             candidates->transfer_infos,
                                             *store_metadata_);
+      if (!block_hits.hasValue()) {
+        done(folly::makeUnexpected(block_hits.error()));
+        return;
+      }
       if (!stop() &&
           (!options_.prefetch_timeout_ms ||
            timer.elapsed_milliseconds() < options_.prefetch_timeout_ms)) {
-        *present = candidates->select_present_prefix(block_hits);
+        *present = candidates->select_present_prefix(*block_hits);
       }
     }
     VLOG(1) << "[GlobalKV][Lookup] dp_rank=" << dp_rank
             << ", candidates=" << candidates->units.size()
             << ", present=" << present->units.size();
-    done(std::move(present));
+    done(std::shared_ptr<const StoragePrefetchRequest>(std::move(present)));
   });
 }
 
