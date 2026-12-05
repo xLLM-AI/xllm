@@ -44,6 +44,7 @@ limitations under the License.
 #include "common/options.h"
 #include "core/disaggregation/pd_service_impl.h"
 #include "core/framework/batch/sampling_input_builder.h"
+#include "core/framework/config/disagg_pd_config.h"
 #include "core/framework/config/distributed_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/config/speculative_config.h"
@@ -1559,6 +1560,53 @@ TEST(PDSchedulerTest, MissingServiceMetadataFailsBeforeDecodeLookup) {
     auto next = make_request({3, 4}, "next");
     EXPECT_TRUE(scheduler.add_request(next));
   }
+}
+
+TEST(PDSchedulerTest, DecodeRetainsFirstTokenWithGlobalPdDisabled) {
+  DisaggPDConfig& config = DisaggPDConfig::get_instance();
+  const bool previous_enabled = config.enable_disagg_pd();
+  ScopeGuard restore_config([&] { config.enable_disagg_pd(previous_enabled); });
+  config.enable_disagg_pd(false);
+  const bool initialized = XServiceClientTestPeer::set_initialized(true);
+  ScopeGuard restore_client(
+      [initialized] { XServiceClientTestPeer::set_initialized(initialized); });
+  FakeEngine engine(/*num_blocks=*/8, /*block_size=*/2);
+  TestPDScheduler scheduler(&engine, make_decode_options());
+  TestPDServiceImpl service(&scheduler, &engine);
+  proto::DisaggRequest wire_request;
+  wire_request.set_req_id("decode-first-token");
+  wire_request.add_prompt_tokens(1);
+  wire_request.set_seq_capacity(16);
+  wire_request.set_n(1);
+  wire_request.set_best_of(1);
+  wire_request.set_max_tokens(8);
+  wire_request.set_max_context_len(16);
+  wire_request.set_vocab_size(8);
+  wire_request.set_repetition_penalty(1.0F);
+  wire_request.set_eos_token_id(7);
+  wire_request.set_logprobs(true);
+  wire_request.set_top_logprobs(2);
+  auto request = service.generate_request(wire_request);
+  ASSERT_NE(request, nullptr);
+
+  Sequence& sequence = *request->sequences().front();
+  sequence.kv_state().set_kv_cache_tokens_num(sequence.num_prompt_tokens());
+  std::vector<int64_t> top_tokens = {3, 4};
+  std::vector<float> top_logprobs = {-0.25F, -1.5F};
+  Token first_token(3);
+  first_token.logprob = -0.25F;
+  first_token.top_tokens = top_tokens;
+  first_token.top_logprobs = top_logprobs;
+  sequence.append_token(first_token);
+  sequence.append_token(Token(5));
+
+  ASSERT_TRUE(sequence.first_token().has_value());
+  const RemoteToken& retained = sequence.first_token().value();
+  EXPECT_EQ(retained.token_id, 3);
+  ASSERT_TRUE(retained.token_logprob.has_value());
+  EXPECT_FLOAT_EQ(retained.token_logprob.value(), -0.25F);
+  EXPECT_EQ(retained.token_top_tokens, top_tokens);
+  EXPECT_EQ(retained.token_top_logprobs, top_logprobs);
 }
 
 TEST(PDSchedulerTest, DecodeBuildsMinimumLengthLogitsBias) {

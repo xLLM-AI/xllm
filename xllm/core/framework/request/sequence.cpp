@@ -30,9 +30,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "core/common/global_flags.h"
 #include "core/common/metrics.h"
-#include "core/framework/config/disagg_pd_config.h"
 #include "core/framework/multimodal/embedding_output.h"
 #include "core/framework/multimodal/mm_visitor.h"
 #include "core/framework/tokenizer/tokenizer.h"
@@ -129,8 +127,7 @@ void Sequence::record_speculative_token_stats(
 
 // The first token will be only used in disagg pd mode.
 void Sequence::record_first_token(const Token& token) {
-  if (!::xllm::DisaggPDConfig::get_instance().enable_disagg_pd() ||
-      !is_first_token_) {
+  if (!sequence_params_.retain_first_token || !is_first_token_) {
     return;
   }
   RemoteToken t;
@@ -201,8 +198,8 @@ void Sequence::append_token(const Token& token) {
   if (!sequence_params_.enable_schedule_overlap) {
     // check if the token is the first token after the prompt
     is_first_token_ = num_tokens_ == num_prompt_tokens_;
+    record_first_token(token);
   }
-  record_first_token(token);
 
   // append the token id and update the token count
   const auto cur_idx = num_tokens_++;

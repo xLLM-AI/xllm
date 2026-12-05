@@ -31,6 +31,7 @@ limitations under the License.
 #include "common/rate_limiter.h"
 #include "core/common/message.h"
 #include "core/common/types.h"
+#include "core/framework/config/disagg_pd_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/service_config.h"
 #include "core/framework/multimodal/mm_data.h"
@@ -282,6 +283,57 @@ TEST_F(VLMRequestFactoryTest,
   // On success the slot stays held; it is later released when the request is
   // completed/destroyed by the scheduler, not by the factory.
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 1);
+}
+
+TEST_F(VLMRequestFactoryTest, RetainsFirstTokenUsingInstanceOptions) {
+  DisaggPDConfig& config = DisaggPDConfig::get_instance();
+  const bool previous_enabled = config.enable_disagg_pd();
+  ScopeGuard restore([&] { config.enable_disagg_pd(previous_enabled); });
+  auto factory = make_factory();
+  rate_limiter_.decrease_one_request();
+
+  for (const bool enabled : {false, true}) {
+    for (const bool global_enabled : {false, true}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "instance=" << enabled << ", global=" << global_enabled);
+      options_.enable_disagg_pd(enabled).enable_schedule_overlap(false);
+      config.enable_disagg_pd(!enabled);
+      RequestParams params;
+      params.logprobs = true;
+      params.top_logprobs = 2;
+      CallbackCapture capture;
+      ASSERT_TRUE(rate_limiter_.acquire().ok());
+      auto request = factory->create(
+          "describe this", MMData{}, params, make_capture_callback(&capture));
+      ASSERT_NE(request, nullptr);
+      EXPECT_FALSE(capture.called);
+
+      options_.enable_disagg_pd(!enabled);
+      config.enable_disagg_pd(global_enabled);
+      Sequence& sequence = *request->sequences().front();
+      sequence.kv_state().set_kv_cache_tokens_num(sequence.num_prompt_tokens());
+      std::vector<int64_t> top_tokens = {10, 11};
+      std::vector<float> top_logprobs = {-0.25F, -1.5F};
+      Token first_token(10);
+      first_token.logprob = -0.25F;
+      first_token.top_tokens = top_tokens;
+      first_token.top_logprobs = top_logprobs;
+      sequence.append_token(first_token);
+      sequence.append_token(Token(12));
+
+      ASSERT_EQ(sequence.first_token().has_value(), enabled);
+      if (enabled) {
+        const RemoteToken& retained = sequence.first_token().value();
+        EXPECT_EQ(retained.token_id, 10);
+        ASSERT_TRUE(retained.token_logprob.has_value());
+        EXPECT_FLOAT_EQ(retained.token_logprob.value(), -0.25F);
+        EXPECT_EQ(retained.token_top_tokens, top_tokens);
+        EXPECT_EQ(retained.token_top_logprobs, top_logprobs);
+      }
+      request.reset();
+      EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
+    }
+  }
 }
 
 TEST_F(VLMRequestFactoryTest, EmbeddingOutputLayoutUsesRequestInstanceTask) {

@@ -63,6 +63,7 @@ void Request::create_sequences_group() {
   sequence_params.best_of = state_.best_of;
   sequence_params.streaming = state_.stream;
   sequence_params.enable_schedule_overlap = state_.enable_schedule_overlap;
+  sequence_params.retain_first_token = state_.retain_first_token;
   sequence_params.is_graph_warmup = state_.is_graph_warmup;
   sequence_params.embedding_output_layout = state_.embedding_output_layout;
   sequence_params.request_id = request_id_;

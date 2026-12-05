@@ -22,6 +22,7 @@ limitations under the License.
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <variant>
@@ -33,6 +34,7 @@ limitations under the License.
 #include "core/common/message.h"
 #include "core/common/metrics.h"
 #include "core/common/types.h"
+#include "core/framework/config/disagg_pd_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/util/scope_guard.h"
 #include "framework/chat_template/chat_template.h"
@@ -295,6 +297,80 @@ class LLMRequestFactoryTest : public ::testing::Test {
   RateLimiter rate_limiter_{/*max_concurrent_requests=*/0};
   bool previous_json_object_output_ = true;
 };
+
+class LLMRequestFirstTokenTest
+    : public LLMRequestFactoryTest,
+      public ::testing::WithParamInterface<std::tuple<bool, bool>> {};
+
+TEST_P(LLMRequestFirstTokenTest,
+       RetainsInstancePolicyForExistingAndExpandedSequences) {
+  const auto [retain_first_token, overlap] = GetParam();
+  DisaggPDConfig& config = DisaggPDConfig::get_instance();
+  const bool previous_disagg_pd = config.enable_disagg_pd();
+  ScopeGuard restore([&] { config.enable_disagg_pd(previous_disagg_pd); });
+  config.enable_disagg_pd(!retain_first_token);
+  options_.enable_disagg_pd(retain_first_token)
+      .enable_schedule_overlap(overlap);
+  auto factory = make_factory();
+  CallbackCapture capture;
+  RequestParams params;
+  params.n = 2;
+  params.max_tokens = 4;
+  params.logprobs = true;
+  params.top_logprobs = 2;
+  auto request = factory->create(/*prompt=*/"hello",
+                                 /*prompt_tokens=*/std::nullopt,
+                                 params,
+                                 /*call=*/std::nullopt,
+                                 make_capture_callback(&capture));
+  ASSERT_NE(request, nullptr);
+  ASSERT_EQ(request->sequences().size(), 1u);
+
+  options_.enable_disagg_pd(!retain_first_token)
+      .enable_schedule_overlap(!overlap);
+  config.enable_disagg_pd(retain_first_token);
+  ASSERT_TRUE(request->expand_sequences(/*share_prefix=*/false));
+  ASSERT_EQ(request->sequences().size(), 2u);
+  config.enable_disagg_pd(!retain_first_token);
+
+  std::vector<int64_t> top_tokens = {kNonStopToken, kNonStopToken + 1};
+  std::vector<float> top_logprobs = {-0.1f, -1.0f};
+  Token first(kNonStopToken);
+  first.logprob = -0.1f;
+  first.top_tokens = top_tokens;
+  first.top_logprobs = top_logprobs;
+  Token second(kNonStopToken + 1);
+  second.logprob = -0.5f;
+  for (const auto& sequence : request->sequences()) {
+    SCOPED_TRACE(sequence->index());
+    sequence->kv_state().set_kv_cache_tokens_num(sequence->num_prompt_tokens());
+    EXPECT_FALSE(sequence->first_token().has_value());
+    for (const Token& token : {first, second}) {
+      SCOPED_TRACE(token.id);
+      if (overlap) {
+        sequence->append_token(Token(/*id=*/-1));
+        sequence->update_last_step_token(token, /*token_offset=*/0);
+      } else {
+        sequence->append_token(token);
+      }
+      ASSERT_EQ(sequence->first_token().has_value(), retain_first_token);
+      if (!retain_first_token) {
+        continue;
+      }
+      const RemoteToken& retained = *sequence->first_token();
+      EXPECT_EQ(retained.token_id, first.id);
+      ASSERT_TRUE(retained.token_logprob.has_value());
+      EXPECT_FLOAT_EQ(*retained.token_logprob, *first.logprob);
+      EXPECT_EQ(retained.token_top_tokens, top_tokens);
+      EXPECT_EQ(retained.token_top_logprobs, top_logprobs);
+    }
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(RetentionAndOverlap,
+                         LLMRequestFirstTokenTest,
+                         ::testing::Combine(::testing::Bool(),
+                                            ::testing::Bool()));
 
 TEST_F(LLMRequestFactoryTest, RejectsEmptyPromptAndReleasesRateLimitSlot) {
   auto factory = make_factory();

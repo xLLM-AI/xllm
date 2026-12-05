@@ -356,6 +356,7 @@ std::shared_ptr<Request> VLMRequestFactory::build_request(
                                           : EmbeddingOutputLayout::PER_SEQUENCE;
   req_state.sample_slots = sp.sample_slots;
   req_state.arrival_time = arrival_time;
+  req_state.retain_first_token = options_->enable_disagg_pd();
   if (req_state.mm_data.has(MMType::AUDIO)) {
     std::vector<AudioMetadata> audio_metadata;
     req_state.mm_data.get_metadata(MMType::AUDIO, audio_metadata);

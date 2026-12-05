@@ -97,6 +97,8 @@ struct SequenceParams {
   // enable_schedule_overlap or not. default = false.
   bool enable_schedule_overlap = false;
 
+  bool retain_first_token = false;
+
   bool is_graph_warmup = false;
 
   EmbeddingOutputLayout embedding_output_layout =

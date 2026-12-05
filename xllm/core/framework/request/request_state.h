@@ -203,6 +203,9 @@ class RequestState final {
 
   bool enable_schedule_overlap = false;
 
+  // Retain the generated first token for disaggregated P/D handoff.
+  bool retain_first_token = false;
+
   bool is_graph_warmup = false;
 
   // The thread id of the thread pool in the response handler to ensure that
