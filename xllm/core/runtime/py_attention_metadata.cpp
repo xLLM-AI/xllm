@@ -198,7 +198,7 @@ py::object PyExpandedDecodeMetadataView::paged_kv_last_page_len() const {
   return optional_tensor(metadata().paged_kv_last_page_len);
 }
 
-const std::vector<int32_t>&
+const std::vector<int64_t>&
 PyExpandedDecodeMetadataView::kv_seq_lens_host_values() const {
   return metadata().kv_seq_lens_host_vec;
 }

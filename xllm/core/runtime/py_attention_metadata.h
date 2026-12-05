@@ -43,7 +43,7 @@ class PyExpandedDecodeMetadataView final {
   pybind11::object paged_kv_indptr() const;
   pybind11::object paged_kv_indices() const;
   pybind11::object paged_kv_last_page_len() const;
-  const std::vector<int32_t>& kv_seq_lens_host_values() const;
+  const std::vector<int64_t>& kv_seq_lens_host_values() const;
 
  private:
   const layer::ExpandedDecodeMetadata& metadata() const;
