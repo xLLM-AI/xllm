@@ -47,7 +47,7 @@ limitations under the License.
 #include "core/common/types.h"
 #include "core/framework/model/model_type.h"
 #include "core/util/tensor_options.h"
-#include "custom_functions_npu/atb_common.h"
+#include "csrc/npu/atb_adapter/atb_common.h"
 
 namespace xllm::npu {
 

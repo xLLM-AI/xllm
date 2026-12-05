@@ -460,7 +460,7 @@ if(USE_NPU)
       $ENV{NPU_HOME_PATH}/include
       $ENV{NPU_HOME_PATH}/include/aclnnop
       $ENV{ATB_HOME_PATH}/include
-      ${CMAKE_CURRENT_SOURCE_DIR}/third_party/torch_npu_ops/
+      ${CMAKE_CURRENT_SOURCE_DIR}/xllm-kernel/
   )
 
   link_directories(

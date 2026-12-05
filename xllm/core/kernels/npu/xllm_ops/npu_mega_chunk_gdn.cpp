@@ -22,7 +22,7 @@ limitations under the License.
 #include "core/kernels/npu/aclnn/pytorch_npu_helper.hpp"
 #include "core/kernels/npu/xllm_ops/mega_gdn_constants.h"
 #include "core/kernels/npu/xllm_ops/xllm_ops_api.h"
-#include "triton_npu/torch_api/triton_ops_api.h"
+#include "csrc/npu/triton_adapter/torch_api/triton_ops_api.h"
 
 namespace xllm::kernel::npu {
 

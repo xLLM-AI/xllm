@@ -38,7 +38,8 @@ class NativeSdkStagingTest(unittest.TestCase):
             "xllm/core/common/native_library.h": "#pragma once\n",
             "xllm/ignored.cpp": "not a header\n",
             "third_party/xxHash/xxhash.h": "#pragma once\n",
-            "third_party/torch_npu_ops/ops.h": "#pragma once\n",
+            "xllm-kernel/csrc/npu/atb_adapter/ops_api.h": "#pragma once\n",
+            "xllm-kernel/csrc/npu/triton_adapter/kernel_registry.h": "#pragma once\n",
             "runtime.txt": "not part of the SDK\n",
             "cmake/XLLMNativeConfig.cmake.in": (repo / "cmake/XLLMNativeConfig.cmake.in").read_text(),
             "sdk_fixture.cpp": """#include <cstdint>
@@ -111,7 +112,12 @@ install(FILES runtime.txt DESTINATION bin)
                 ]
                 for name in expected:
                     self.assertTrue((self.package / name).is_file(), name)
-                self.assertEqual((self.package / "include/xllm/torch_npu_ops/ops.h").is_file(), npu)
+                for adapter, header in (
+                    ("atb_adapter", "ops_api.h"),
+                    ("triton_adapter", "kernel_registry.h"),
+                ):
+                    path = self.package / "include/xllm/xllm-kernel/csrc/npu" / adapter / header
+                    self.assertEqual(path.is_file(), npu)
                 self.assertFalse((self.package / "include/xllm/ignored.cpp").exists())
                 self.assertFalse((self.package / "bin").exists())
                 for path in (self.package / "lib/cmake/XLLMNative").glob("*.cmake"):
@@ -123,7 +129,7 @@ install(FILES runtime.txt DESTINATION bin)
         self._configure()
         self._stage()
         self.assertFalse((self.package / "include/xllm/core/common/native_library.h").exists())
-        self.assertFalse((self.package / "include/xllm/torch_npu_ops/ops.h").exists())
+        self.assertFalse((self.package / "include/xllm/xllm-kernel/csrc/npu").exists())
 
     def test_missing_generated_header_fails_packaging(self) -> None:
         self._configure()

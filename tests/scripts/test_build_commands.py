@@ -90,7 +90,7 @@ class BuildCommandsTest(unittest.TestCase):
                 )
 
                 configure, build = call.call_args_list
-                self.assertEqual(configure.args[0][-1], "-DBUILD_TESTING=ON")
+                self.assertEqual(configure.args[0][-1], "-DBUILD_TESTING=OFF")
                 targets = build.args[0][build.args[0].index("--target") + 1 :]
                 expected = ["xllm", "mooncake_master", "mooncake_client", "stage_mooncake_ha_runtime"]
                 if export:
@@ -184,7 +184,7 @@ class BuildCommandsTest(unittest.TestCase):
 
     def test_command_controls_test_registration_after_opposite_configuration(self) -> None:
         commands = (
-            (self.setup.ExtBuild, "OFF", "ON"),
+            (self.setup.ExtBuild, "ON", "OFF"),
             (self.setup.TestUT, "OFF", "ON"),
             (self.setup.ExtBuildSingleTest, "OFF", "ON"),
         )

@@ -1,5 +1,10 @@
 include(cc_library)
 
+add_subdirectory("${PROJECT_SOURCE_DIR}/xllm-kernel/csrc/npu/atb_adapter"
+  "${CMAKE_BINARY_DIR}/xllm-kernel/atb_adapter")
+add_subdirectory("${PROJECT_SOURCE_DIR}/xllm-kernel/csrc/npu/triton_adapter"
+  "${CMAKE_BINARY_DIR}/xllm-kernel/triton_adapter")
+
 add_subdirectory(tilelang)
 
 add_subdirectory(xllm_ops)
@@ -47,7 +52,7 @@ cc_library(
     "$ENV{PYTORCH_NPU_INSTALL_PATH}/include/third_party/op-plugin"
   DEPS
     :util
-    :torch_npu_kernels
+    :atb_adapter
     :triton_adapter
     :tilelang_kernels
     xllm_ops

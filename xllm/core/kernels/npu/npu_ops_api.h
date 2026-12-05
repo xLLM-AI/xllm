@@ -21,7 +21,7 @@ limitations under the License.
 #include <tuple>
 #include <vector>
 
-#include "custom_functions_npu/atb_common.h"
+#include "csrc/npu/atb_adapter/atb_common.h"
 
 namespace xllm {
 class ProcessGroup;

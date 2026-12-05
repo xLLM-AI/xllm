@@ -145,13 +145,12 @@ def _stage_triton_npu_runtime_binaries(base_dir: str, extdir: str, device: str) 
         return
 
     env_path = os.environ.get("TRITON_BINARY_PATH")
-    if env_path and os.path.isdir(env_path):
+    if env_path:
         source_dir = env_path
     else:
         source_dir = os.path.join(
             get_cmake_dir(),
-            "third_party",
-            "torch_npu_ops",
+            "xllm-kernel",
             "triton_npu",
             "binary",
         )
@@ -552,9 +551,7 @@ class ExtBuild(build_ext):
         cmake_dir = get_cmake_dir()
         if self.build_test_targets and self.device == "musa":
             raise ValueError("Unit-test targets are not supported for the musa backend.")
-        # torch_npu_ops sets properties on its tests unconditionally, so keep
-        # registration enabled and select product/test targets at build time.
-        testing_option = f"-DBUILD_TESTING={'OFF' if self.device == 'musa' else 'ON'}"
+        testing_option = f"-DBUILD_TESTING={'ON' if self.build_test_targets else 'OFF'}"
         subprocess.check_call([cmake_cmd, self.base_dir] + cmake_args + [testing_option], cwd=cmake_dir, env=env)
         with open(os.path.join(cmake_dir, "mooncake_ha_runtime_libraries.txt"), encoding="utf-8") as runtime_file:
             ha_libraries = runtime_file.read().splitlines()

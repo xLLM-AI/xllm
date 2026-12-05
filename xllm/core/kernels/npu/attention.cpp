@@ -20,7 +20,7 @@ limitations under the License.
 #include "core/kernels/npu/utils.h"
 #include "core/kernels/npu/xllm_ops/xllm_ops_api.h"
 #include "core/platform/platform.h"
-#include "ops_npu/npu_ops.h"
+#include "csrc/npu/atb_adapter/ops_api.h"
 
 namespace {
 
