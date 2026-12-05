@@ -130,8 +130,7 @@ bool is_cpu_int32_tensor(const torch::Tensor& tensor) {
   return tensor.scalar_type() == torch::kInt32;
 }
 
-template <typename Params>
-bool has_llm_decode_host_metadata(const Params& params) {
+bool has_llm_decode_host_metadata(const ModelParamsView& params) {
   if (params.attention.host.kv_seq_lens.empty() || !params.attn_metadata) {
     return false;
   }
@@ -146,8 +145,7 @@ struct IndexedTensorSnapshot {
   torch::Tensor rows;
 };
 
-template <typename Params>
-torch::Tensor get_linear_state_snapshot_indices(const Params& params,
+torch::Tensor get_linear_state_snapshot_indices(const ModelParamsView& params,
                                                 const torch::Device& device) {
   if (params.embedding.linear_state_indices.defined()) {
     return params.embedding.linear_state_indices.to(
@@ -239,13 +237,7 @@ MusaGraphPersistentParam::MusaGraphPersistentParam(
                   torch::dtype(torch::kInt).device(device));
 
   // Output tensor for hidden states
-  torch::ScalarType dtype = util::parse_dtype(args.dtype(), device);
-  if (args.dtype() == "float" || args.dtype() == "float32") {
-    LOG(WARNING)
-        << "MUSA graph executor init hidden_states compatible with float32 "
-           "dtype: float32. This should not happen in production but for test.";
-    dtype = torch::kFloat32;
-  }
+  const torch::ScalarType dtype = util::parse_dtype(args.dtype(), device);
   hidden_states_ = torch::zeros({max_tokens_per_batch, args.hidden_size()},
                                 torch::dtype(dtype).device(device));
 
@@ -274,11 +266,10 @@ MusaGraphPersistentParam::MusaGraphPersistentParam(
   // aux_hidden_states will be lazily initialized when needed
 }
 
-template <typename Params>
 bool MusaGraphPersistentParam::can_use_llm_decode_fast_path(
     const torch::Tensor& tokens,
     const torch::Tensor& positions,
-    const Params& params) const {
+    const ModelParamsView& params) const {
   if (!params.meta.batch_forward_type.is_decode()) {
     return false;
   }
@@ -298,11 +289,10 @@ bool MusaGraphPersistentParam::can_use_llm_decode_fast_path(
              params.attention.device.paged_kv_last_page_len);
 }
 
-template <typename Params>
 void MusaGraphPersistentParam::update_llm_decode_metadata_fast_path(
     const torch::Tensor& tokens,
     const torch::Tensor& positions,
-    const Params& params,
+    const ModelParamsView& params,
     uint32_t padded_num_tokens,
     int64_t actual_batch_size,
     int64_t actual_num_tokens) {
@@ -409,10 +399,7 @@ void MusaGraphPersistentParam::set_aux_hidden_states(
     const int64_t max_tokens_per_batch = options_.max_tokens_per_batch();
     auto shape = value.sizes().vec();
     shape[0] = max_tokens_per_batch;
-    torch::ScalarType dtype = util::parse_dtype(args_.dtype(), device_);
-    if (args_.dtype() == "float" || args_.dtype() == "float32") {
-      dtype = torch::kFloat32;
-    }
+    const torch::ScalarType dtype = util::parse_dtype(args_.dtype(), device_);
     aux_hidden_states_ =
         torch::zeros(shape, torch::dtype(dtype).device(device_));
   }
@@ -1045,7 +1032,7 @@ void MusaGraph::refresh_persistent_paged_kv_host_mirrors(
 }
 
 // MusaGraph implementation
-bool MusaGraph::capture(CausalLM* model,
+bool MusaGraph::capture(DecoderModel* model,
                         const ModelArgs& args,
                         const runtime::Options& options,
                         const torch::Tensor& tokens,
@@ -1100,12 +1087,9 @@ bool MusaGraph::capture(CausalLM* model,
   std::optional<c10::StreamGuard> stream_guard;
   stream_guard.emplace(capture_stream.unwrap());
 
-  // auto& tensor_options = model->options();
-
   // Update persistent parameters with input data before capture (includes
   // FlashInfer plan/update).
-  auto full_attention_cache =
-      MusaGraphExecutorImpl::find_first_full_attention_cache(kv_cache);
+  auto full_attention_cache = find_first_full_attention_cache(kv_cache);
   CHECK(full_attention_cache.has_value())
       << "MUSA graph capture requires at least one full-attention KV cache";
   const torch::Tensor& k_cache = full_attention_cache->first;
@@ -1286,8 +1270,7 @@ ModelOutput MusaGraph::replay(const torch::Tensor& tokens,
   std::shared_lock<std::shared_mutex> replay_lock_guard(replay_lock);
 
   // Update persistent parameters with new input data
-  auto full_attention_cache =
-      MusaGraphExecutorImpl::find_first_full_attention_cache(kv_cache);
+  auto full_attention_cache = find_first_full_attention_cache(kv_cache);
   CHECK(full_attention_cache.has_value())
       << "MUSA graph replay requires at least one full-attention KV cache";
   const torch::Tensor& k_cache = full_attention_cache->first;
@@ -1383,7 +1366,7 @@ MusaGraphExecutorImpl::MusaGraphExecutorImpl(CausalLM* model,
                                              const ModelArgs& args,
                                              const torch::Device& device,
                                              const runtime::Options& options)
-    : model_(model), args_(args), device_(device), options_(options) {
+    : model_(&model->model()), args_(args), device_(device), options_(options) {
   CHECK(!options_.enable_graph() || !options_.enable_graph_vmm_pool())
       << "MUSA graphs require enable_graph_vmm_pool=false";
   // Keep one pool per executor instance so all captured graphs can reuse it,
@@ -1396,23 +1379,6 @@ MusaGraphExecutorImpl::MusaGraphExecutorImpl(CausalLM* model,
       persistent_param_->get_persistent_tensor_bytes();
   LOG(INFO) << "Persistent input tensor total size: " << persistent_bytes
             << " bytes (" << (persistent_bytes / (1024 * 1024)) << " MB)";
-}
-
-std::optional<std::pair<torch::Tensor, torch::Tensor>>
-MusaGraphExecutorImpl::find_first_full_attention_cache(
-    const std::vector<KVCache>& kv_caches) {
-  for (const auto& cache : kv_caches) {
-    if (cache.empty()) {
-      continue;
-    }
-    auto k_cache = cache.get_k_cache();
-    auto v_cache = cache.get_v_cache();
-    if (k_cache.defined() && v_cache.defined() && k_cache.numel() > 0 &&
-        v_cache.numel() > 0) {
-      return std::make_pair(std::move(k_cache), std::move(v_cache));
-    }
-  }
-  return std::nullopt;
 }
 
 MusaGraphExecutorImpl::~MusaGraphExecutorImpl() { graphs_.clear(); }
@@ -1459,7 +1425,7 @@ void MusaGraphExecutorImpl::prepare_graph_embedding(
     return;
   }
 
-  auto embed_layer = model_->get_word_embedding();
+  auto embed_layer = model_->model().get_word_embedding();
   if (embed_layer.is_empty()) {
     return;
   }

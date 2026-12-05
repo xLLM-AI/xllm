@@ -32,7 +32,7 @@ limitations under the License.
 
 namespace xllm {
 
-class PyCausalLM;
+class PyModel;
 class EncoderCache;
 
 class __attribute__((visibility("hidden"))) PyExecutorImpl final
@@ -61,7 +61,7 @@ class __attribute__((visibility("hidden"))) PyExecutorImpl final
   // Caller holds the GIL.
   void bind_kv_caches(const std::vector<KVCache>& kv_caches);
 
-  PyCausalLM* py_causal_lm_;
+  PyModel* model_;
   ModelArgs args_;
   torch::Device device_;
   runtime::Options options_;

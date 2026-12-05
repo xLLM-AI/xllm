@@ -35,4 +35,20 @@ std::shared_ptr<layer::AttentionMetadata> build_graph_attention_metadata(
   return attn_metadata;
 }
 
+std::optional<std::pair<torch::Tensor, torch::Tensor>>
+find_first_full_attention_cache(const std::vector<KVCache>& kv_caches) {
+  for (const auto& cache : kv_caches) {
+    if (cache.empty()) {
+      continue;
+    }
+    auto k_cache = cache.get_k_cache();
+    auto v_cache = cache.get_v_cache();
+    if (k_cache.defined() && v_cache.defined() && k_cache.numel() > 0 &&
+        v_cache.numel() > 0) {
+      return std::make_pair(std::move(k_cache), std::move(v_cache));
+    }
+  }
+  return std::nullopt;
+}
+
 }  // namespace xllm
