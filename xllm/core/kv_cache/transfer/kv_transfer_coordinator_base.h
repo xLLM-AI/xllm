@@ -26,8 +26,8 @@ limitations under the License.
 
 namespace xllm {
 
-// Coordinates transfers prepared by the hierarchy cache pool. The pool owns
-// allocation, cache admission, and publication.
+// Dispatches prepared transfers to the workers of the selected DP group.
+// For batch-bound copies, worker acceptance precedes transfer completion.
 class KVTransferCoordinatorBase {
  public:
   virtual ~KVTransferCoordinatorBase() = default;
