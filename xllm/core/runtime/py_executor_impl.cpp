@@ -207,6 +207,7 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
   py::module_ executor_module =
       py::module_::import("xllm.python.model_executor.executor");
   py::dict executor_config = py_causal_lm_->config_dict().attr("copy")();
+  executor_config["kv_cache_dtype"] = options_.kv_cache_dtype();
   executor_config["enable_disagg_pd"] = options_.enable_disagg_pd();
   executor_config["instance_role"] = options_.instance_role().to_string();
   executor_config["task_type"] = options_.task_type();

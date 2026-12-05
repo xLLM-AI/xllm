@@ -231,6 +231,26 @@ def _create_attention_backend(
             causal=first_attention.causal,
         )
     if current_platform.is_cuda():
+        cache_dtype = config.get("kv_cache_dtype", "auto")
+        if cache_dtype == "fp8_e4m3":
+            if graph_backend not in (*_DISABLED_GRAPH_BACKENDS, "cudagraphs"):
+                raise ValueError("Native FP8 KV supports eager execution and decode CUDA graphs")
+            from xllm.python.attention.flashinfer_fp8_kv import FlashInferFp8KVBackend
+            from xllm.python.model_loader.quantized_weight_loader import load_kv_cache_scales
+
+            return FlashInferFp8KVBackend(
+                num_heads=first_attention.num_heads,
+                num_kv_heads=first_attention.num_kv_heads,
+                head_dim=first_attention.head_dim,
+                scale=first_attention.scale,
+                sliding_window=first_attention.sliding_window,
+                device=device,
+                dtype=dtype,
+                cache_dtype=cache_dtype,
+                causal=first_attention.causal,
+                fixed_scales=load_kv_cache_scales(config["model_path"]),
+                max_context_tokens=int(config["max_position_embeddings"]),
+            )
         from xllm.python.attention.flashinfer import FlashInferBackend
 
         return FlashInferBackend(
