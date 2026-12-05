@@ -20,6 +20,7 @@ limitations under the License.
 #include <algorithm>
 
 #include "core/framework/request/request.h"
+#include "core/util/threadpool.h"
 
 namespace xllm {
 
@@ -156,6 +157,52 @@ KVConnector::BuildResult GlobalKVConnector::build_transfer_plan(
       std::make_shared<WritePlan>(*this, *snapshot, std::move(mappings)));
 }
 
+void GlobalKVConnector::initialize_store_lookup(
+    std::unique_ptr<KVStoreMetadata> metadata,
+    std::vector<KeyPrefixes> layouts,
+    uint32_t timeout_ms) {
+  CHECK(metadata) << "Failed to initialize Store prefix lookup";
+  metadata_ = std::move(metadata);
+  layouts_ = std::move(layouts);
+  lookup_timeout_ms_ = timeout_ms;
+  lookup_thread_ = std::make_unique<ThreadPool>(1, false, "GlobalKV.lookup");
+}
+
+GlobalKVConnector::LookupResult GlobalKVConnector::match_store_prefix(
+    uint32_t dp_rank,
+    const HostKVConnector::StoreProbe& probe) const {
+  const auto& blocks = probe.keys.transfer_infos;
+  const auto& prefixes = layouts_.at(dp_rank);
+  std::vector<std::string> keys;
+  std::vector<size_t> offsets{0};
+  offsets.reserve(blocks.size() + 1);
+  for (const auto& block : blocks) {
+    const auto entries = prefixes.find(block.block_type);
+    if (entries != prefixes.end()) {
+      for (const auto& prefix : entries->second) {
+        keys.emplace_back(make_store_object_key(prefix, block));
+      }
+    }
+    offsets.push_back(keys.size());
+  }
+  std::vector<uint8_t> present(blocks.size(), 0);
+  if (keys.empty()) {
+    return StoragePrefetchRequest{};
+  }
+  auto hits = metadata_->exists(keys);
+  if (!hits.hasValue()) {
+    return folly::makeUnexpected(std::move(hits).error());
+  }
+  for (size_t i = 0; i < blocks.size(); ++i) {
+    const auto first = hits->begin() + offsets[i];
+    const auto last = hits->begin() + offsets[i + 1];
+    present[i] = first != last && std::all_of(first, last, [](uint8_t status) {
+                   return status == 1;
+                 });
+  }
+  return probe.keys.select_present_prefix(present, probe.required_tail_units);
+}
+
 void GlobalKVConnector::prefetch(std::shared_ptr<Request> request,
                                  DoneCallback done) {
   if (request->sequences().empty()) {
@@ -190,8 +237,7 @@ void GlobalKVConnector::prefetch(std::shared_ptr<Request> request,
                     seq = &sequence,
                     match,
                     probe,
-                    finish_sequence](
-                       KVTransferCoordinatorBase::LookupResult lookup) {
+                    finish_sequence](LookupResult lookup) {
       enqueue_completion([this,
                           request,
                           seq,
@@ -209,11 +255,11 @@ void GlobalKVConnector::prefetch(std::shared_ptr<Request> request,
           return;
         }
         const auto& present = *lookup;
-        if (!present || present->units.empty()) {
+        if (present.units.empty()) {
           finish_sequence();
           return;
         }
-        HostKVConnector::StoreReadOption option(*seq, *probe, *present);
+        HostKVConnector::StoreReadOption option(*seq, *probe, present);
         auto dest = host_.allocate_cache(option);
         if (!dest.hasValue()) {
           finish_sequence();
@@ -237,23 +283,33 @@ void GlobalKVConnector::prefetch(std::shared_ptr<Request> request,
       });
     };
     if (probe->keys.units.empty()) {
-      receive(std::shared_ptr<const StoragePrefetchRequest>{});
+      receive(StoragePrefetchRequest{});
       continue;
     }
-    auto keys =
-        std::shared_ptr<const StoragePrefetchRequest>(probe, &probe->keys);
-    workers_->lookup_prefix(
-        sequence.dp_rank(),
-        std::move(keys),
-        [this, request] {
-          return stopping_.load() || request->finished() ||
-                 request->cancelled();
-        },
-        [receive = std::move(receive), active = lookups_.track()](
-            KVTransferCoordinatorBase::LookupResult lookup) mutable {
-          receive(std::move(lookup));
-          active.reset();
-        });
+    CHECK(lookup_thread_);
+    lookup_thread_->schedule([this,
+                              rank = sequence.dp_rank(),
+                              request,
+                              probe,
+                              receive = std::move(receive),
+                              active = lookups_.track(),
+                              timer = Timer()]() mutable {
+      LookupResult result = StoragePrefetchRequest{};
+      if (!stopping_.load() && !request->finished() && !request->cancelled()) {
+        result = match_store_prefix(rank, *probe);
+        if (result.hasValue() && lookup_timeout_ms_ &&
+            timer.elapsed_milliseconds() >= lookup_timeout_ms_) {
+          result = StoragePrefetchRequest{};
+        }
+      }
+      if (result.hasValue()) {
+        VLOG(1) << "[GlobalKV][Lookup] dp_rank=" << rank
+                << ", candidates=" << probe->keys.units.size()
+                << ", present=" << result->units.size();
+      }
+      receive(std::move(result));
+      active.reset();
+    });
   }
 }
 

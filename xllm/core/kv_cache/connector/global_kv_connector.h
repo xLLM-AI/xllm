@@ -17,14 +17,19 @@ limitations under the License.
 
 #include <atomic>
 #include <functional>
+#include <map>
 #include <memory>
+#include <set>
+#include <string>
 #include <vector>
 
 #include "core/kv_cache/connector/host_kv_connector.h"
+#include "core/kv_cache/transfer/kv_store_backend.h"
 
 namespace xllm {
 
 class Request;
+class ThreadPool;
 
 class GlobalKVConnector final : public KVConnector {
  public:
@@ -44,16 +49,29 @@ class GlobalKVConnector final : public KVConnector {
     std::vector<BlockType> types;
   };
 
+  using KeyPrefixes = std::map<BlockType, std::set<std::string>>;
+  void initialize_store_lookup(std::unique_ptr<KVStoreMetadata> metadata,
+                               std::vector<KeyPrefixes> layouts,
+                               uint32_t timeout_ms);
   void prefetch(std::shared_ptr<Request> request, DoneCallback done);
   BuildResult build_transfer_plan(TransferOption&& option) override;
   void shutdown();
 
  private:
+  friend class GlobalKVConnectorTestPeer;
+  using LookupResult = folly::Expected<StoragePrefetchRequest, std::string>;
+  LookupResult match_store_prefix(
+      uint32_t dp_rank,
+      const HostKVConnector::StoreProbe& probe) const;
   class ReadOption;
   class ReadPlan;
   class WritePlan;
   HostKVConnector& host_;
   std::shared_ptr<KVTransferCoordinatorBase> workers_;
+  std::unique_ptr<KVStoreMetadata> metadata_;
+  std::vector<KeyPrefixes> layouts_;
+  uint32_t lookup_timeout_ms_ = 0;
+  std::unique_ptr<ThreadPool> lookup_thread_;
   KVTransferTracker lookups_;
   std::atomic<bool> stopping_{false};
 };

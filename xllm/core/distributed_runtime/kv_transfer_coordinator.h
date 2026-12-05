@@ -16,9 +16,7 @@ limitations under the License.
 #pragma once
 
 #include <cstdint>
-#include <map>
 #include <memory>
-#include <set>
 #include <string>
 #include <vector>
 
@@ -28,11 +26,6 @@ limitations under the License.
 namespace xllm {
 
 class DistributedWorkerManager;
-class KVStoreMetadata;
-class ThreadPool;
-namespace runtime {
-struct Options;
-}
 
 // Coordinates KV transfer participation and completion across distributed
 // workers. The master composes this alongside the model engine.
@@ -47,14 +40,6 @@ class KVTransferCoordinator final : public KVTransferCoordinatorBase {
   KVTransferCoordinator(
       Options options,
       std::shared_ptr<DistributedWorkerManager> distributed_worker_manager);
-
-  ~KVTransferCoordinator() override;
-
-  void initialize_store_lookup(const runtime::Options& options);
-  void lookup_prefix(uint32_t dp_rank,
-                     std::shared_ptr<const StoragePrefetchRequest> candidates,
-                     PrefetchResult::StopPredicate stop_requested,
-                     LookupDone done) override;
 
   bool pull_kv_blocks(int32_t src_dp_size,
                       int32_t src_dp_rank,
@@ -85,9 +70,6 @@ class KVTransferCoordinator final : public KVTransferCoordinatorBase {
  private:
   const Options options_;
   std::shared_ptr<DistributedWorkerManager> distributed_worker_manager_;
-  std::vector<std::map<BlockType, std::set<std::string>>> store_key_prefixes_;
-  std::unique_ptr<KVStoreMetadata> store_metadata_;
-  std::unique_ptr<ThreadPool> lookup_thread_;
 };
 
 }  // namespace xllm

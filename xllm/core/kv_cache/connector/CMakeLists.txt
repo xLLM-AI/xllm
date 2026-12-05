@@ -62,6 +62,8 @@ cc_library(
     global_kv_connector.cpp
   DEPS
     :host_kv_connector
+    :kv_transfer
+    :util
     :composite_block_manager
     :cache_restore
     :batch

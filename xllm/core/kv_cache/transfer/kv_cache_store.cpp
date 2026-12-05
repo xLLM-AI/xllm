@@ -231,13 +231,6 @@ std::string KVCacheStore::build_key_prefix(const std::string& key_component,
   return prefix;
 }
 
-std::string make_store_object_key(std::string prefix,
-                                  const BlockTransferInfo& block) {
-  prefix.append(reinterpret_cast<const char*>(block.hash_key),
-                sizeof(block.hash_key));
-  return prefix;
-}
-
 std::vector<KVCacheStore::PhysicalRequest> KVCacheStore::build_requests(
     Slice<BlockTransferInfo>& block_transfer_info) const {
   std::vector<PhysicalRequest> requests;

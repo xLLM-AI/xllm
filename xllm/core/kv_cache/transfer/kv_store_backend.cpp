@@ -19,6 +19,7 @@ limitations under the License.
 
 #include <algorithm>
 
+#include "core/framework/model/model_input_types.h"
 #include "core/kv_cache/transfer/mooncake_store_backend.h"
 
 namespace xllm {
@@ -35,6 +36,13 @@ std::unique_ptr<KVStoreBackend> KVStoreBackend::create(
     return nullptr;
   }
   return backend;
+}
+
+std::string make_store_object_key(std::string prefix,
+                                  const BlockTransferInfo& block) {
+  prefix.append(reinterpret_cast<const char*>(block.hash_key),
+                sizeof(block.hash_key));
+  return prefix;
 }
 
 std::string make_store_local_hostname(const std::string& configured,

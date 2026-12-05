@@ -137,6 +137,7 @@ class KVCacheManager {
       PrefillRestoreEstimate& estimate);
   virtual void trim_host_cache(Sequence* sequence,
                                const HostCacheRestorePoint& selected_restore);
+  GlobalKVConnector& global_connector() { return *global_kv_connector_; }
   virtual bool has_storage_prefetch() const;
   virtual void prefetch_from_storage(std::shared_ptr<Request> request,
                                      PrefetchDoneCallback done);

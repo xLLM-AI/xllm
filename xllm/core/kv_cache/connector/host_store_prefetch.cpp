@@ -20,27 +20,6 @@ limitations under the License.
 
 namespace xllm {
 
-namespace {
-size_t last_readable_unit(const StoragePrefetchRequest& keys,
-                          size_t count,
-                          size_t required_tail) {
-  if (!required_tail) {
-    return count;
-  }
-  // The existing Host prefix already covers the window before this range.
-  size_t continuous = required_tail;
-  size_t last = 0;
-  for (size_t i = 0; i < count; ++i) {
-    const auto& unit = keys.units[i];
-    continuous = unit.end > unit.gated_end ? continuous + 1 : 0;
-    if (continuous >= required_tail) {
-      last = i + 1;
-    }
-  }
-  return last;
-}
-}  // namespace
-
 HostKVConnector::StoreProbe HostKVConnector::store_prefix_keys(
     Sequence& sequence,
     size_t base_tokens) const {
@@ -61,6 +40,15 @@ HostKVConnector::StoreProbe HostKVConnector::store_prefix_keys(
                                            : BlockType::KV;
   probe.unit_tokens = host->leaf_of(unit)->block_size();
   probe.base_tokens = base_tokens;
+  if (grouped) {
+    const auto* swa = host->leaf_of(BlockType::SWA);
+    const size_t window =
+        swa->options().swa_blocks_per_seq() * swa->block_size();
+    probe.required_tail_units =
+        (window + probe.unit_tokens - 1) / probe.unit_tokens;
+  } else if (probe.recurrent) {
+    probe.required_tail_units = 1;
+  }
   size_t end = DenseCacheRestore::prefix_limit(sequence.num_tokens());
   std::map<BlockType, Slice<XXH3Key>> hashes;
   for (const auto& [type, entry] : host->leaf_entries()) {
@@ -141,15 +129,7 @@ KVConnector::Allocation HostKVConnector::reserve_store_read(
       quarantined_reads_.contains(sequence.dp_rank())) {
     return folly::makeUnexpected(NoAllocation::UNSUPPORTED);
   }
-  const auto* swa = host->leaf_of(BlockType::SWA);
-  const size_t tail_units =
-      probe.recurrent ? 1
-      : swa ? (swa->options().swa_blocks_per_seq() * swa->block_size() +
-               probe.unit_tokens - 1) /
-                  probe.unit_tokens
-            : 0;
-  const size_t selected =
-      last_readable_unit(present, present.units.size(), tail_units);
+  const size_t selected = present.units.size();
   if (!selected) {
     return folly::makeUnexpected(NoAllocation::NO_WRITABLE_RANGE);
   }
@@ -192,8 +172,9 @@ KVConnector::Allocation HostKVConnector::reserve_store_read(
     }
     read.units.push_back({gated, blocks.size(), available.has_non_gated});
   }
-  const size_t feasible = last_readable_unit(
-      probe.recurrent ? present : read, read.units.size(), tail_units);
+  const size_t feasible =
+      (probe.recurrent ? present : read)
+          .readable_unit_count(read.units.size(), probe.required_tail_units);
   if (!feasible) {
     return folly::makeUnexpected(NoAllocation::NO_CAPACITY);
   }

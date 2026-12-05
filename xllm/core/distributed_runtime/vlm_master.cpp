@@ -224,9 +224,10 @@ VLMMaster::VLMMaster(const Options& options)
       distributed_worker_manager_);
 
   auto finish_engine_initialization = [this, &engine_options](auto* engine) {
-    if (engine_options.enable_kvcache_store() &&
-        engine_options.instance_role() != InstanceRole::DECODE) {
-      kv_transfer_coordinator_->initialize_store_lookup(engine_options);
+    if (auto* manager = engine->kv_cache_manager();
+        manager && manager->has_storage_prefetch()) {
+      distributed_worker_manager_->connect_global_kv_store(
+          manager->global_connector(), engine_options);
     }
     model_args_ = engine->model_args();
     if (options_.enable_service_routing()) {
