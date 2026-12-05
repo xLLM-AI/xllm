@@ -1,105 +1,228 @@
-# Copyright 2026 The xLLM Authors. Licensed under Apache-2.0.
-"""Triton Ascend normalization kernels and Python launchers."""
+# Copyright 2026 The xLLM Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
-import torch
+"""Triton indexed normalization and residual kernels."""
 
 from xllm_kernel.platform import PlatformEnum, current_platform
+from xllm_kernel.registry import register_kernel
 
 if current_platform.is_npu():
+    import torch
     import triton
     import triton.language as tl
 
-    from xllm_kernel.ops.normalization import L2_NORM_CONTRACT
-    from xllm_kernel.registry import register_kernel
+    from xllm_kernel.ops.normalization import INDEXED_ADALN_CONTRACT, INDEXED_GATED_RESIDUAL_CONTRACT
 
-    _BLOCK_N = 128
-    _MBLOCK = 69
-    _DEVICE = torch.npu.current_device()
-    _NUM_VECTOR_CORES = triton.runtime.driver.active.utils.get_device_properties(_DEVICE)["num_vectorcore"]
-    if _NUM_VECTOR_CORES <= 0:
-        raise RuntimeError("Failed to detect NPU vector cores")
+    @triton.jit
+    def _round_to_bf16(values: tl.tensor) -> tl.tensor:
+        return values.to(tl.bfloat16, fp_downcast_rounding="rtne").to(tl.float32)
 
-    @triton.jit(do_not_specialize=["X", "Y", "eps", "M", "N", "NUM_ROW_CHUNKS", "NUM_COL_CHUNKS"])
-    def _l2_norm_kernel(
-        X: tl.tensor,
-        Y: tl.tensor,
-        eps: tl.tensor,
-        M: tl.tensor,
-        N: tl.tensor,
-        NUM_ROW_CHUNKS: tl.tensor,
-        NUM_COL_CHUNKS: tl.tensor,
-        BLOCK_N: tl.constexpr,
-        MBLOCK: tl.constexpr,
+    @triton.jit
+    def _residual_kernel(
+        hidden: tl.tensor,
+        output: tl.tensor,
+        squares: tl.tensor,
+        indices: tl.tensor,
+        gate: tl.tensor,
+        branch: tl.tensor,
+        hidden_stride: tl.tensor,
+        gate_stride: tl.tensor,
+        branch_stride: tl.tensor,
+        width: tl.constexpr,
+        block_size: tl.constexpr,
     ) -> None:
-        row_offsets = tl.arange(0, MBLOCK)[:, None]
-        col_offsets = tl.arange(0, BLOCK_N)[None, :]
-        base_row = tl.program_id(0) * (NUM_ROW_CHUNKS * MBLOCK)
+        token = tl.program_id(0).to(tl.int64)
+        column = tl.arange(0, block_size)
+        valid = column < width
+        values = tl.load(hidden + token * hidden_stride + column, valid, 0).to(tl.float32)
+        if gate is not None:
+            index = tl.load(indices + token)
+            gates = tl.load(gate + index * gate_stride + column, valid, 0).to(tl.float32)
+            branches = tl.load(branch + token * branch_stride + column, valid, 0).to(tl.float32)
+            values = _round_to_bf16(values + _round_to_bf16(gates * branches))
+            tl.store(output + token * width + column, values, valid)
+        if squares is not None:
+            tl.store(squares + token * width + column, values * values, valid)
 
-        for row_chunk in tl.range(0, NUM_ROW_CHUNKS):
-            row_idx = base_row + row_chunk * MBLOCK + row_offsets
-            row_mask = row_idx < M
-            square_sum = tl.zeros((MBLOCK, 1), dtype=tl.float32)
+    @triton.jit
+    def _adaln_kernel(
+        hidden: tl.tensor,
+        output: tl.tensor,
+        indices: tl.tensor,
+        shift: tl.tensor,
+        scale: tl.tensor,
+        weight: tl.tensor,
+        inverse_rms: tl.tensor,
+        hidden_stride: tl.tensor,
+        shift_stride: tl.tensor,
+        scale_stride: tl.tensor,
+        width: tl.constexpr,
+        block_size: tl.constexpr,
+    ) -> None:
+        token = tl.program_id(0).to(tl.int64)
+        column = tl.arange(0, block_size)
+        valid = column < width
+        index = tl.load(indices + token)
+        values = tl.load(hidden + token * hidden_stride + column, valid, 0).to(tl.float32)
+        weights = tl.load(weight + column, valid, 0).to(tl.float32)
+        shifts = tl.load(shift + index * shift_stride + column, valid, 0).to(tl.float32)
+        scales = tl.load(scale + index * scale_stride + column, valid, 0).to(tl.float32)
+        normalized = _round_to_bf16((values * tl.load(inverse_rms + token)) * weights)
+        result = _round_to_bf16(normalized * _round_to_bf16(1.0 + scales)) + shifts
+        tl.store(output + token * width + column, result, valid)
 
-            for col_chunk in tl.range(0, NUM_COL_CHUNKS):
-                col_idx = col_chunk * BLOCK_N + col_offsets
-                mask = row_mask & (col_idx < N)
-                xs = tl.load(X + row_idx * N + col_idx, mask=mask, other=0.0).to(tl.float32)
-                square_sum += tl.sum(xs * xs, 1)[:, None]
+    def _validate_indexed_inputs(
+        hidden: torch.Tensor,
+        indices: torch.Tensor,
+        gate: torch.Tensor | None,
+        branch: torch.Tensor | None,
+    ) -> None:
+        if (
+            hidden.device.type != "npu"
+            or hidden.dtype != torch.bfloat16
+            or hidden.ndim != 3
+            or hidden.shape[0] != 1
+            or hidden.numel() == 0
+            or hidden.stride(-1) != 1
+        ):
+            raise ValueError(
+                "Indexed normalization requires nonempty BF16 NPU [1, tokens, width] with a unit last stride"
+            )
+        if (
+            indices.device != hidden.device
+            or indices.dtype not in (torch.int32, torch.int64)
+            or indices.shape != (hidden.shape[1],)
+            or not indices.is_contiguous()
+        ):
+            raise ValueError("Indices must be contiguous int32 or int64 on the same NPU with one index per token")
+        if (gate is None) != (branch is None):
+            raise ValueError("Gate and branch must be supplied together")
+        if gate is not None and branch is not None:
+            if (
+                gate.ndim != 2
+                or gate.shape[0] == 0
+                or gate.shape[1] != hidden.shape[2]
+                or branch.shape != hidden.shape
+                or any(
+                    value.device != hidden.device or value.dtype != hidden.dtype or value.stride(-1) != 1
+                    for value in (gate, branch)
+                )
+            ):
+                raise ValueError("Gate and branch must match the hidden width, dtype and device")
 
-            rsqrt = tl.rsqrt(square_sum + eps)
-            for col_chunk in tl.range(0, NUM_COL_CHUNKS):
-                col_idx = col_chunk * BLOCK_N + col_offsets
-                mask = row_mask & (col_idx < N)
-                xs = tl.load(X + row_idx * N + col_idx, mask=mask, other=0.0).to(tl.float32)
-                tl.store(Y + row_idx * N + col_idx, xs * rsqrt, mask=mask)
-
-    # Compile and load one generic BF16 kernel before ACLGraph capture.
-    _l2_norm_kernel.warmup(
-        torch.bfloat16,
-        torch.bfloat16,
-        1e-6,
-        1,
-        1,
-        1,
-        1,
-        BLOCK_N=_BLOCK_N,
-        MBLOCK=_MBLOCK,
-        grid=(1,),
-    )._init_handles()
+    def _residual_and_squares(
+        hidden: torch.Tensor,
+        indices: torch.Tensor,
+        *,
+        gate: torch.Tensor | None,
+        branch: torch.Tensor | None,
+        squares: torch.Tensor | None,
+    ) -> torch.Tensor:
+        _, tokens, width = hidden.shape
+        residual = hidden.new_empty(hidden.shape) if gate is not None else hidden
+        _residual_kernel[(tokens,)](
+            hidden,
+            residual,
+            squares,
+            indices,
+            gate,
+            branch,
+            hidden.stride(1),
+            gate.stride(0) if gate is not None else 0,
+            branch.stride(1) if branch is not None else 0,
+            width,
+            triton.next_power_of_2(width),
+            num_warps=8,
+            enable_fp_fusion=False,
+        )
+        return residual
 
     @register_kernel(
-        name="npu.triton.l2_norm",
+        name="npu.triton.indexed_adaln",
         platform=PlatformEnum.NPU,
-        execution_modes=("eager", "aclgraph"),
-        input_domain="Nonempty BF16 NPU tensor of rank >= 1; arbitrary strides; FP32 reduction and epsilon.",
+        execution_modes=("eager",),
+        input_domain="BF16 NPU [1, tokens, width] with indexed shift, scale and optional residual gate.",
         solution="triton",
         variant="jit",
         binding="python",
-        contract=L2_NORM_CONTRACT,
+        contract=INDEXED_ADALN_CONTRACT,
     )
-    def l2_norm(input: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
-        if input.device.type != "npu" or input.device.index != torch.npu.current_device():
-            raise ValueError("L2Norm input must be on the current NPU device")
-        if input.dtype != torch.bfloat16:
-            raise ValueError("L2Norm requires BF16 input")
-        if input.ndim == 0 or input.numel() == 0:
-            raise ValueError("L2Norm requires nonempty input of rank >= 1")
-        cols = input.shape[-1]
-        rows = input.numel() // cols
-        if max(rows, cols) > 2**31 - 1:
-            raise ValueError("L2Norm dimensions must fit in int32")
-        contiguous = input.contiguous()
-        output = torch.empty(input.shape, dtype=input.dtype, device=input.device)
-        rows_per_core = triton.cdiv(rows, _NUM_VECTOR_CORES)
-        _l2_norm_kernel[(_NUM_VECTOR_CORES,)](
-            contiguous,
-            output,
-            float(eps),
-            rows,
-            cols,
-            triton.cdiv(rows_per_core, _MBLOCK),
-            triton.cdiv(cols, _BLOCK_N),
-            BLOCK_N=_BLOCK_N,
-            MBLOCK=_MBLOCK,
+    def indexed_adaln(
+        hidden: torch.Tensor,
+        indices: torch.Tensor,
+        shift: torch.Tensor,
+        scale: torch.Tensor,
+        weight: torch.Tensor,
+        eps: float,
+        *,
+        gate: torch.Tensor | None = None,
+        branch: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Apply the optional gated update, then normalize and modulate its result."""
+        _validate_indexed_inputs(hidden, indices, gate, branch)
+        _, tokens, width = hidden.shape
+        if (
+            shift.ndim != 2
+            or shift.shape[0] == 0
+            or shift.shape[1] != width
+            or scale.shape != shift.shape
+            or weight.shape != (width,)
+            or any(
+                value.device != hidden.device or value.dtype != hidden.dtype or value.stride(-1) != 1
+                for value in (shift, scale, weight)
+            )
+        ):
+            raise ValueError("Shift, scale and weight must match the hidden width, dtype and device")
+        squares = torch.empty((tokens, width), dtype=torch.float32, device=hidden.device)
+        residual = _residual_and_squares(hidden, indices, gate=gate, branch=branch, squares=squares)
+        # Use the same CANN FP32 mean and BF16 cast boundaries as eager RMSNorm.
+        inverse_rms = squares.mean(dim=-1).add_(eps).rsqrt_()
+        del squares
+        modulated = residual.new_empty(residual.shape)
+        _adaln_kernel[(tokens,)](
+            residual,
+            modulated,
+            indices,
+            shift,
+            scale,
+            weight,
+            inverse_rms,
+            residual.stride(1),
+            shift.stride(0),
+            scale.stride(0),
+            width,
+            triton.next_power_of_2(width),
+            num_warps=8,
+            enable_fp_fusion=False,
         )
-        return output
+        return residual, modulated
+
+    @register_kernel(
+        name="npu.triton.indexed_gated_residual",
+        platform=PlatformEnum.NPU,
+        execution_modes=("eager",),
+        input_domain="BF16 NPU [1, tokens, width] with a per-token indexed gate.",
+        solution="triton",
+        variant="jit",
+        binding="python",
+        contract=INDEXED_GATED_RESIDUAL_CONTRACT,
+    )
+    def indexed_gated_residual(
+        hidden: torch.Tensor,
+        indices: torch.Tensor,
+        gate: torch.Tensor,
+        branch: torch.Tensor,
+    ) -> torch.Tensor:
+        _validate_indexed_inputs(hidden, indices, gate, branch)
+        return _residual_and_squares(hidden, indices, gate=gate, branch=branch, squares=None)

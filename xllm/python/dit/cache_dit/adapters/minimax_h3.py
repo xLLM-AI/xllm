@@ -39,6 +39,7 @@ class MiniMaxH3CacheBlock(nn.Module):
         modulation_indices: torch.Tensor,
         rotary: tuple[torch.Tensor, torch.Tensor],
         live_rows: int,
+        fuse_block: bool = False,
         rainfusion: "MinimaxH3RainfusionRequest | None" = None,
     ) -> torch.Tensor:
         return _forward_block(
@@ -50,6 +51,7 @@ class MiniMaxH3CacheBlock(nn.Module):
             live_rows=live_rows,
             sp=self._sp,
             laser=self._laser,
+            fuse_block=fuse_block,
             rainfusion=rainfusion,
             layer_index=self._layer_index,
         )

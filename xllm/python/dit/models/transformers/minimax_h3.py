@@ -14,6 +14,7 @@
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import cache, partial
+from importlib.util import find_spec
 from math import lcm, sqrt
 from typing import TYPE_CHECKING
 
@@ -295,14 +296,22 @@ def _dense_attention(
     live_rows: int | None = None,
     laser: _LaserAttention | None = None,
     *,
+    fuse_qk: bool = False,
     rainfusion: "MinimaxH3RainfusionRequest | None" = None,
 ) -> torch.Tensor:
-    query = attn.norm_q(attn.to_q(states).unflatten(-1, (-1, attn.head_dim)))
-    key = attn.norm_k(attn.to_k(states).unflatten(-1, (-1, attn.head_dim)))
+    query = attn.to_q(states).unflatten(-1, (-1, attn.head_dim))
+    key = attn.to_k(states).unflatten(-1, (-1, attn.head_dim))
+    if fuse_qk and rotary is not None and attn.head_dim == 128 and rotary[0].size(-1) == 96:
+        from xllm_kernel.ops.positional_encoding import rms_norm_rotary
+
+        query = rms_norm_rotary(query, attn.norm_q.weight, attn.norm_q.eps, rotary)
+        key = rms_norm_rotary(key, attn.norm_k.weight, attn.norm_k.eps, rotary)
+    else:
+        query, key = attn.norm_q(query), attn.norm_k(key)
+        if rotary is not None:
+            query = _apply_rotary(query, rotary)
+            key = _apply_rotary(key, rotary)
     value = attn.to_v(states).unflatten(-1, (-1, attn.head_dim))
-    if rotary is not None:
-        query = _apply_rotary(query, rotary)
-        key = _apply_rotary(key, rotary)
     local_heads = query.size(2)
     head_padding = 0
     if sp is not None:
@@ -390,6 +399,18 @@ def _dense_attention(
     return attn.to_out[0](attended.flatten(-2))
 
 
+def _supports_fused_block(device: torch.device) -> bool:
+    if (
+        device.type != "npu"
+        or not torch.npu.get_device_name(device).startswith("Ascend910B")
+        or find_spec("triton") is None
+    ):
+        return False
+    from triton.backends import backends
+
+    return "ascend" in backends
+
+
 def _forward_block(
     block: nn.Module,
     hidden: torch.Tensor,
@@ -400,6 +421,7 @@ def _forward_block(
     sp: SequenceParallel,
     live_rows: int,
     laser: _LaserAttention | None,
+    fuse_block: bool = False,
     adaln_params: tuple[torch.Tensor, ...] | None = None,
     rainfusion: "MinimaxH3RainfusionRequest | None" = None,
     layer_index: int = 0,
@@ -407,11 +429,44 @@ def _forward_block(
     if adaln_params is None:
         adaln_params = block.adaln_proj(temb)
     shift_attn, scale_attn, gate_attn, shift_ff, scale_ff, gate_ff = adaln_params
+    if rainfusion is not None and not rainfusion.policy.includes_layer(layer_index):
+        rainfusion = None
+    if (
+        fuse_block
+        and hidden.device.type == "npu"
+        and hidden.dtype == torch.bfloat16
+        and hidden.size(0) == 1
+        and hidden.size(-1) == 5376
+        and not torch.is_grad_enabled()
+        and not torch.compiler.is_compiling()
+    ):
+        from xllm_kernel.ops.activation import swiglu
+        from xllm_kernel.ops.normalization import indexed_adaln, indexed_gated_residual
+
+        hidden, attn_input = indexed_adaln(
+            hidden, modulation_indices, shift_attn, scale_attn, block.norm1.weight, block.norm1.eps
+        )
+        attended = _dense_attention(
+            block.attn, attn_input, rotary, sp, live_rows, laser, fuse_qk=True, rainfusion=rainfusion
+        )
+        hidden, ff_input = indexed_adaln(
+            hidden,
+            modulation_indices,
+            shift_ff,
+            scale_ff,
+            block.norm2.weight,
+            block.norm2.eps,
+            gate=gate_attn,
+            branch=attended,
+        )
+        activation, dropout, projection = block.ff.net
+        activated = swiglu(activation.proj(ff_input))
+        ff_output = projection(dropout(activated))
+        return indexed_gated_residual(hidden, modulation_indices, gate_ff, ff_output)
+
     attn_scale = scale_attn.index_select(0, modulation_indices)
     attn_shift = shift_attn.index_select(0, modulation_indices)
     attn_input = block.norm1(hidden) * (1 + attn_scale) + attn_shift
-    if rainfusion is not None and not rainfusion.policy.includes_layer(layer_index):
-        rainfusion = None
     attended = _dense_attention(block.attn, attn_input, rotary, sp, live_rows, laser, rainfusion=rainfusion)
     hidden = hidden + gate_attn.index_select(0, modulation_indices) * attended
     ff_scale = scale_ff.index_select(0, modulation_indices)
@@ -452,6 +507,7 @@ class MiniMaxH3Denoiser(nn.Module):
         self._tp = tp
         self._sp = sp
         self._laser: _LaserAttention | None = None
+        self._fuse_block = _supports_fused_block(device)
         operations = []
         if laser_attention_enabled:
             operations.append("laser_attention")
@@ -459,6 +515,8 @@ class MiniMaxH3Denoiser(nn.Module):
             operations.extend(("minimax_h3_rainfusion_selector", "minimax_h3_rainfusion_attention"))
         if tp_collectives is not None:
             operations.extend(("matmul_all_reduce", "matmul_reduce_scatter"))
+        if self._fuse_block:
+            operations.extend(("indexed_adaln", "indexed_gated_residual", "rms_norm_rotary", "swiglu"))
         if operations:
             _load_kernel_package().initialize(
                 device="npu" if device.type == "privateuseone" else device.type,
@@ -620,6 +678,7 @@ class MiniMaxH3Denoiser(nn.Module):
             modulation_indices=modulation_indices,
             rotary=conditioning.rotary,
             live_rows=layout.tags.numel(),
+            fuse_block=self._fuse_block,
         )
         if self.cache_stack is not None:
             hidden = self.cache_stack(hidden, rainfusion=rainfusion, **block_kwargs)
