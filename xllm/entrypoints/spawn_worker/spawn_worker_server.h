@@ -78,7 +78,8 @@ class SpawnWorkerServer final {
       spawn_worker_protocol::TopologyConfig topology_config,
       bool enable_graph_vmm_pool,
       bool enable_prefix_cache,
-      bool enable_fia_decode);
+      bool enable_fia_decode,
+      spawn_worker_protocol::ProfilingOptions profiling_options);
 
   ~SpawnWorkerServer();
 

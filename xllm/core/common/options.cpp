@@ -226,6 +226,8 @@ std::string Options::to_string() const {
      << ", store_local_hostname: " << store_local_hostname()
      << ", enable_multi_stream_parallel: " << enable_multi_stream_parallel()
      << ", disable_ttft_profiling: " << disable_ttft_profiling()
+     << ", profile_backend: " << profile_backend()
+     << ", profile_dir: " << profile_dir()
      << ", enable_graph: " << enable_graph()
      << ", disable_graph_warmup: " << disable_graph_warmup()
      << ", enable_graph_double_buffer: " << enable_graph_double_buffer()

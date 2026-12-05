@@ -25,6 +25,7 @@ limitations under the License.
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/parallel_config.h"
+#include "core/framework/config/profile_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/config/service_config.h"
 
@@ -41,6 +42,7 @@ class RuntimeOptionsCreatorTest : public ::testing::TestWithParam<std::string> {
     KVCacheConfig::get_instance() = kv_cache_config_;
     ModelConfig::get_instance() = model_config_;
     ParallelConfig::get_instance() = parallel_config_;
+    ProfileConfig::get_instance() = profile_config_;
     SchedulerConfig::get_instance() = scheduler_config_;
     ServiceConfig::get_instance() = service_config_;
   }
@@ -53,6 +55,7 @@ class RuntimeOptionsCreatorTest : public ::testing::TestWithParam<std::string> {
   const KVCacheConfig kv_cache_config_ = KVCacheConfig::get_instance();
   const ModelConfig model_config_ = ModelConfig::get_instance();
   const ParallelConfig parallel_config_ = ParallelConfig::get_instance();
+  const ProfileConfig profile_config_ = ProfileConfig::get_instance();
   const SchedulerConfig scheduler_config_ = SchedulerConfig::get_instance();
   const ServiceConfig service_config_ = ServiceConfig::get_instance();
 };
@@ -178,6 +181,24 @@ TEST_P(RuntimeOptionsCreatorTest, RandomSeedUsesAnIndependentInstanceSnapshot) {
     EXPECT_EQ(first.random_seed(), seed);
     EXPECT_EQ(second.random_seed(), 404);
   }
+}
+
+TEST_P(RuntimeOptionsCreatorTest, ProfilingUsesIndependentInstanceSnapshots) {
+  ProfileConfig& config = ProfileConfig::get_instance();
+  config.profile_backend("cuda").profile_dir("/global profiles");
+  options_.profile_backend("ascend").profile_dir("/instance profiles/run one");
+  const runtime::Options first = create_runtime_options(options_, {});
+
+  options_.profile_backend("torch").profile_dir("");
+  config.profile_backend("ascend").profile_dir("/changed global profiles");
+  const runtime::Options second = create_runtime_options(options_, {});
+
+  options_.profile_backend("cuda").profile_dir("/changed instance profiles");
+  config.profile_backend("cuda").profile_dir("/latest global profiles");
+  EXPECT_EQ(first.profile_backend(), "ascend");
+  EXPECT_EQ(first.profile_dir(), "/instance profiles/run one");
+  EXPECT_EQ(second.profile_backend(), "torch");
+  EXPECT_TRUE(second.profile_dir().empty());
 }
 
 TEST_P(RuntimeOptionsCreatorTest, DpFairTokenBudgetUsesInstanceOptions) {

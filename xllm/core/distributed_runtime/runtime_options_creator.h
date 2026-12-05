@@ -65,6 +65,8 @@ inline runtime::Options create_runtime_options(
       .enable_dp_fair_token_budget(options.enable_dp_fair_token_budget())
       .enable_offline_inference(options.enable_offline_inference())
       .disable_log_stats(options.disable_log_stats())
+      .profile_backend(options.profile_backend())
+      .profile_dir(options.profile_dir())
       .spawn_worker_path(options.spawn_worker_path())
       .enable_shm(options.enable_shm())
       .input_shm_size(options.input_shm_size() * 1024 * 1024)

@@ -237,6 +237,10 @@ class Options {
   // true if disable ttft profiling
   PROPERTY(bool, disable_ttft_profiling) = false;
 
+  // Online timeline profiling backend and trace output directory.
+  PROPERTY(std::string, profile_backend) = "torch";
+  PROPERTY(std::string, profile_dir) = "";
+
   // enable CUDA graph/ACL graph for performance optimization
   PROPERTY(bool, enable_graph) = false;
   // skip synthetic graph warmup while retaining lazy graph capture

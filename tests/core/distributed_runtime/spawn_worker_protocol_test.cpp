@@ -533,6 +533,76 @@ TEST(SpawnWorkerProtocolTest, RejectsMalformedOrPartialTopologyPair) {
   EXPECT_FALSE(parse_topology_config(argc, argv.data()).has_value());
 }
 
+TEST(SpawnWorkerProtocolTest, DefaultsProfilingForLegacyLaunchers) {
+  for (int32_t argc = kMinimumArgumentCount;
+       argc <= kProfileBackendArgumentIndex;
+       ++argc) {
+    std::vector<std::string> arguments(argc, "unused");
+    std::vector<char*> argv = mutable_argv(&arguments);
+    const auto parsed = parse_profiling_options(argc, argv.data());
+    ASSERT_TRUE(parsed.has_value());
+    EXPECT_EQ(parsed->backend, "torch");
+    EXPECT_TRUE(parsed->directory.empty());
+  }
+}
+
+TEST(SpawnWorkerProtocolTest, PreservesProfilingStringsAndTrailingArguments) {
+  for (const char* backend :
+       {"torch", "ascend", "cuda", "custom backend", ""}) {
+    for (const char* directory : {"", "/tmp/profiles", "/tmp/profile output"}) {
+      for (const int32_t trailing : {0, 1}) {
+        std::vector<std::string> arguments(
+            kProfileDirectoryArgumentIndex + 1 + trailing, "unused");
+        arguments[kProfileBackendArgumentIndex] = backend;
+        arguments[kProfileDirectoryArgumentIndex] = directory;
+        std::vector<char*> argv = mutable_argv(&arguments);
+        const auto parsed = parse_profiling_options(
+            static_cast<int32_t>(argv.size()), argv.data());
+        ASSERT_TRUE(parsed.has_value());
+        EXPECT_EQ(parsed->backend, backend);
+        EXPECT_EQ(parsed->directory, directory);
+      }
+    }
+  }
+}
+
+TEST(SpawnWorkerProtocolTest, RejectsIncompleteProfilingArguments) {
+  std::vector<std::string> arguments(kProfileDirectoryArgumentIndex + 1,
+                                     "unused");
+  std::vector<char*> argv = mutable_argv(&arguments);
+  const int32_t argc = static_cast<int32_t>(argv.size());
+  EXPECT_FALSE(parse_profiling_options(argc, nullptr).has_value());
+  EXPECT_FALSE(parse_profiling_options(kMinimumArgumentCount - 1, argv.data())
+                   .has_value());
+  EXPECT_FALSE(
+      parse_profiling_options(kProfileDirectoryArgumentIndex, argv.data())
+          .has_value());
+  for (const int32_t index :
+       {kProfileBackendArgumentIndex, kProfileDirectoryArgumentIndex}) {
+    argv = mutable_argv(&arguments);
+    argv[index] = nullptr;
+    EXPECT_FALSE(parse_profiling_options(argc, argv.data()).has_value());
+  }
+}
+
+TEST(SpawnWorkerProtocolTest, ProfilingOptionsOwnParsedStrings) {
+  std::optional<ProfilingOptions> parsed;
+  {
+    std::vector<std::string> arguments(kProfileDirectoryArgumentIndex + 1,
+                                       "unused");
+    arguments[kProfileBackendArgumentIndex] = "ascend";
+    arguments[kProfileDirectoryArgumentIndex] = "/tmp/profile output";
+    std::vector<char*> argv = mutable_argv(&arguments);
+    parsed =
+        parse_profiling_options(static_cast<int32_t>(argv.size()), argv.data());
+    arguments[kProfileBackendArgumentIndex] = "cuda";
+    arguments[kProfileDirectoryArgumentIndex] = "/tmp/other";
+  }
+  ASSERT_TRUE(parsed.has_value());
+  EXPECT_EQ(parsed->backend, "ascend");
+  EXPECT_EQ(parsed->directory, "/tmp/profile output");
+}
+
 TEST(SpawnWorkerProtocolTest, DefaultsFiaDecodeForLegacyLaunchers) {
   for (int32_t argc = kMinimumArgumentCount;
        argc <= kEnableFiaDecodeArgumentIndex;

@@ -88,6 +88,8 @@ limitations under the License.
 // @enable_graph_vmm_pool (optional)
 // @enable_prefix_cache (optional)
 // @enable_fia_decode (optional)
+// @profile_backend (optional, paired with profile_dir)
+// @profile_dir (optional, paired with profile_backend)
 int main(int argc, char* argv[]) {
   const std::optional<std::string> parsed_indexer_cache_dtype =
       xllm::spawn_worker_protocol::parse_indexer_cache_dtype(argc, argv);
@@ -175,6 +177,14 @@ int main(int argc, char* argv[]) {
   if (!enable_fia_decode.has_value()) {
     LOG(ERROR) << "Spawn worker process received invalid FIA decode "
                   "argument: expected 0 or 1.";
+    return 1;
+  }
+
+  auto profiling_options =
+      xllm::spawn_worker_protocol::parse_profiling_options(argc, argv);
+  if (!profiling_options.has_value()) {
+    LOG(ERROR) << "Spawn worker process received incomplete profiling "
+                  "arguments: expected backend and directory.";
     return 1;
   }
 
@@ -279,6 +289,8 @@ int main(int argc, char* argv[]) {
       << ", rank_tablefile = " << rank_tablefile
       << ", enable_graph = " << enable_graph
       << ", enable_fia_decode = " << enable_fia_decode.value()
+      << ", profile_backend = " << profiling_options->backend
+      << ", profile_dir = " << profiling_options->directory
       << ", enable_graph_double_buffer = " << enable_graph_double_buffer.value()
       << ", acl_graph_decode_batch_size_limit = "
       << graph_decode_batch_size_limit.value()
@@ -359,7 +371,8 @@ int main(int argc, char* argv[]) {
                                    topology_config.value(),
                                    enable_graph_vmm_pool.value(),
                                    enable_prefix_cache,
-                                   enable_fia_decode.value());
+                                   enable_fia_decode.value(),
+                                   std::move(profiling_options.value()));
 
     worker.run();
   }
