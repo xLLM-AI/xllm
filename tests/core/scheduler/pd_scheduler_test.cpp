@@ -49,7 +49,7 @@ limitations under the License.
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/kv_cache/block/block_manager_impl.h"
-#include "core/kv_cache/manager/block_manager_pool.h"
+#include "core/kv_cache/manager/kv_cache_manager.h"
 #include "core/kv_cache/transfer/kv_transfer_completion.h"
 #include "core/kv_cache/transfer/pd_cache_transfer.h"
 #include "core/platform/device.h"
@@ -154,10 +154,10 @@ class FakeTokenizer final : public Tokenizer {
   }
 };
 
-class PrefetchBlockManagerPool final : public BlockManagerPool {
+class PrefetchKVCacheManager final : public KVCacheManager {
  public:
-  PrefetchBlockManagerPool(const Options& options, int32_t dp_size)
-      : BlockManagerPool(options, dp_size) {}
+  PrefetchKVCacheManager(const Options& options, int32_t dp_size)
+      : KVCacheManager(options, dp_size) {}
 
   bool has_storage_prefetch() const override {
     return enable_storage_prefetch_;
@@ -190,7 +190,7 @@ class PrefetchBlockManagerPool final : public BlockManagerPool {
     if (on_release) {
       on_release();
     }
-    BlockManagerPool::deallocate(request);
+    KVCacheManager::deallocate(request);
   }
 
   std::function<void()> on_release;
@@ -207,7 +207,7 @@ class FakeEngine final : public Engine {
              int32_t num_speculative_tokens = 0,
              int32_t dp_size = 1,
              int32_t embedding_blocks = 0) {
-    BlockManagerPool::Options options;
+    KVCacheManager::Options options;
     options.num_blocks(num_blocks)
         .block_size(block_size)
         .enable_prefix_cache(true)
@@ -216,8 +216,7 @@ class FakeEngine final : public Engine {
         .num_embedding_blocks(embedding_blocks == 0 ? num_blocks
                                                     : embedding_blocks);
     tokenizer_ = std::make_unique<FakeTokenizer>();
-    block_manager_ =
-        std::make_unique<PrefetchBlockManagerPool>(options, dp_size);
+    block_manager_ = std::make_unique<PrefetchKVCacheManager>(options, dp_size);
   }
 
   std::function<ForwardOutput(BatchGroup&)> forward;
@@ -239,7 +238,7 @@ class FakeEngine final : public Engine {
 
   const Tokenizer* tokenizer() const override { return tokenizer_.get(); }
 
-  BlockManagerPool* kv_cache_manager() const override {
+  KVCacheManager* kv_cache_manager() const override {
     return block_manager_.get();
   }
 
@@ -267,7 +266,7 @@ class FakeEngine final : public Engine {
 
  private:
   std::unique_ptr<Tokenizer> tokenizer_;
-  std::unique_ptr<PrefetchBlockManagerPool> block_manager_;
+  std::unique_ptr<PrefetchKVCacheManager> block_manager_;
   ModelArgs model_args_;
 };
 
@@ -731,14 +730,14 @@ void finish_prefill(Sequence* sequence) {
   sequence->append_token(Token(999));
 }
 
-size_t first_cache_size(const BlockManagerPool& block_manager) {
+size_t first_cache_size(const KVCacheManager& block_manager) {
   const std::vector<size_t> cache_sizes =
       block_manager.num_blocks_in_prefix_cache();
   CHECK(!cache_sizes.empty());
   return cache_sizes[0];
 }
 
-void release_prefix_cache(BlockManagerPool* block_manager) {
+void release_prefix_cache(KVCacheManager* block_manager) {
   CHECK(block_manager != nullptr);
   const size_t num_data_blocks = block_manager->num_blocks() - 1;
   std::vector<int32_t> token_ids;
@@ -1004,7 +1003,7 @@ TEST(PDSchedulerTest, AdmissionRetainsCapacityUntilDispatchCompletes) {
 TEST(PDSchedulerTest, CachesPrefillBlocksBeforeRelease) {
   FakeEngine engine(/*num_blocks=*/8, /*block_size=*/2);
   TestPDScheduler scheduler(&engine, make_options());
-  BlockManagerPool* block_manager = engine.kv_cache_manager();
+  KVCacheManager* block_manager = engine.kv_cache_manager();
 
   std::shared_ptr<Request> request = make_request({1, 2, 3, 4});
   Sequence* sequence = request->sequences()[0].get();
@@ -1030,7 +1029,7 @@ TEST(PDSchedulerTest, CachesPrefillBlocksBeforeRelease) {
 TEST(PDSchedulerTest, CacheSkipsExistingSharedBlocks) {
   FakeEngine engine(/*num_blocks=*/10, /*block_size=*/2);
   TestPDScheduler scheduler(&engine, make_options());
-  BlockManagerPool* block_manager = engine.kv_cache_manager();
+  KVCacheManager* block_manager = engine.kv_cache_manager();
 
   std::shared_ptr<Request> seed_request = make_request({1, 2, 3, 4});
   Sequence* seed_sequence = seed_request->sequences()[0].get();
@@ -1275,7 +1274,7 @@ TEST(PDSchedulerTest, CancelledPullRetainsDestinationsUntilEveryWorkerReturns) {
                                 {first_worker, last_worker}));
   auto request = make_request({1, 2, 3, 4});
   Sequence* sequence = request->sequences()[0].get();
-  BlockManagerPool* pool = engine.kv_cache_manager();
+  KVCacheManager* pool = engine.kv_cache_manager();
   ASSERT_TRUE(scheduler.try_allocate(sequence));
   std::weak_ptr<PDCacheTransfer> operation = sequence->kv_state().pd_transfer();
   ASSERT_TRUE(scheduler.decode_schedule(request, "prefill"));
@@ -1389,7 +1388,7 @@ TEST(PDSchedulerTest, FailedPullReleasesBlocksWithoutEnqueueingDecode) {
                             make_decode_options(),
                             PDSchedulerTestPeer::make_transfer_coordinator(
                                 {failed_worker, healthy_worker}));
-  BlockManagerPool* pool = engine.kv_cache_manager();
+  KVCacheManager* pool = engine.kv_cache_manager();
   const auto free_before = pool->num_free_blocks();
   std::shared_ptr<Request> request = make_request({1, 2, 3, 4});
   Sequence* sequence = request->sequences()[0].get();
@@ -1940,7 +1939,7 @@ TEST(PDSchedulerTest, KeepsExpandedGroupedCacheMappings) {
 TEST(PDSchedulerTest, TemporaryDecodeBlockPressureIsNotPermanent) {
   FakeEngine engine(/*num_blocks=*/4, /*block_size=*/2);
   TestPDScheduler scheduler(&engine, make_options());
-  BlockManagerPool* block_manager = engine.kv_cache_manager();
+  KVCacheManager* block_manager = engine.kv_cache_manager();
   std::shared_ptr<Request> holder = make_request({1, 2, 3, 4, 5, 6});
   ASSERT_TRUE(block_manager->try_allocate(holder->sequences()[0].get()));
   std::shared_ptr<Request> request = make_request({7, 8});
@@ -1963,7 +1962,7 @@ TEST(PDSchedulerTest, DecodeAllocationUsesInstanceMemoryThreshold) {
     SCOPED_TRACE(admit);
     config.prefill_scheduling_memory_usage_threshold(admit ? 0.0 : 1.0);
     FakeEngine engine(/*num_blocks=*/8, /*block_size=*/2);
-    BlockManagerPool* block_manager = engine.kv_cache_manager();
+    KVCacheManager* block_manager = engine.kv_cache_manager();
     auto holder = make_request({1, 2, 3, 4});
     ASSERT_TRUE(block_manager->try_allocate(holder->sequences()[0].get()));
     const double utilization = block_manager->kv_cache_utilization();
@@ -1993,7 +1992,7 @@ TEST(PDSchedulerTest, DecodeAllocationUsesInstanceMemoryThreshold) {
 TEST(PDSchedulerTest, OversizedDecodePromptIsPermanent) {
   FakeEngine engine(/*num_blocks=*/4, /*block_size=*/2);
   TestPDScheduler scheduler(&engine, make_options());
-  BlockManagerPool* block_manager = engine.kv_cache_manager();
+  KVCacheManager* block_manager = engine.kv_cache_manager();
   std::shared_ptr<Request> request = make_request({1, 2, 3, 4, 5, 6, 7});
   Sequence* sequence = request->sequences()[0].get();
 

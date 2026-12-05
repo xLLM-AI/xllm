@@ -57,6 +57,10 @@ class KVTransferCoordinator final : public KVTransferCoordinatorBase {
       uint64_t batch_id,
       const std::vector<BlockTransferInfo>& block_transfer_info) override;
 
+  std::vector<folly::SemiFuture<bool>> wait_for_host_writeback(
+      uint32_t dp_rank,
+      uint64_t batch_id) override;
+
   void prefetch_from_storage(
       uint32_t dp_rank,
       std::shared_ptr<const StoragePrefetchRequest> request,

@@ -45,7 +45,7 @@ limitations under the License.
 #include "core/kv_cache/block/composite_block_manager.h"
 #include "core/kv_cache/block/concurrent_block_manager_impl.h"
 #include "core/kv_cache/layout/static_kv_layout.h"
-#include "core/kv_cache/manager/block_manager_pool.h"
+#include "core/kv_cache/manager/kv_cache_manager.h"
 #include "core/kv_cache/prefix/block_hasher.h"
 #include "core/kv_cache/storage/kv_cache.h"
 #include "core/kv_cache/transfer/pd_cache_transfer.h"
@@ -775,9 +775,9 @@ TYPED_TEST(ForwardCacheLeaseTest, PDSourceLeaseRetiresOnForwardCompletion) {
 }
 
 TYPED_TEST(ForwardCacheLeaseTest, AbandonedPreparedPrefixConsumerRecomputes) {
-  BlockManagerPool::Options options;
+  KVCacheManager::Options options;
   options.num_blocks(16).block_size(4).enable_prefix_cache(true);
-  BlockManagerPool pool(options, /*dp_size=*/1);
+  KVCacheManager pool(options, /*dp_size=*/1);
   Sequence producer = make_basic_sequence({1, 2, 3, 4, 5, 6, 7, 8, 9});
   Sequence consumer = make_basic_sequence({1, 2, 3, 4, 5, 6, 7, 8, 10});
   pool.begin_prefix_batch();
@@ -817,9 +817,9 @@ TYPED_TEST(ForwardCacheLeaseTest, AbandonedPreparedPrefixConsumerRecomputes) {
 #if defined(USE_NPU)
 TYPED_TEST(ForwardCacheLeaseTest,
            PrefixConsumersReadProducerValuesInStreamOrder) {
-  BlockManagerPool::Options options;
+  KVCacheManager::Options options;
   options.num_blocks(16).block_size(4).enable_prefix_cache(true);
-  BlockManagerPool pool(options, /*dp_size=*/1);
+  KVCacheManager pool(options, /*dp_size=*/1);
   Sequence producer = make_basic_sequence({1, 2, 3, 4, 5, 6, 7, 8, 9});
   Sequence sibling = make_basic_sequence({1, 2, 3, 4, 5, 6, 7, 8, 10});
   pool.begin_prefix_batch();
@@ -926,6 +926,27 @@ TEST(BatchTest, RecordsPrefillStageBeforeAdvancingKvCount) {
   EXPECT_EQ(execution_batch.num_computed_tokens, (std::vector<int32_t>{0, 4}));
   EXPECT_EQ(execution_batch.is_prefilling, (std::vector<uint8_t>{1, 1}));
 }
+
+namespace {
+
+TEST(BatchTest, ConsumesRestoreRequirementWhenBuildingInput) {
+  BlockManager::Options options;
+  options.num_blocks(4).block_size(4);
+  BlockManagerImpl manager(options);
+  Sequence sequence = make_basic_sequence({1, 2, 3, 4});
+  sequence.add_blocks(BlockType::KV, manager.allocate(2));
+  Batch batch({&sequence});
+  batch.set_batch_id();
+  batch.bind_kv_transfers().lock()->require_host_restore();
+  const LlmForwardInput input = batch.prepare_forward_input(ModelArgs());
+  EXPECT_EQ(input.input_params.meta.batch_id, batch.batch_id());
+  EXPECT_TRUE(input.input_params.meta.requires_host_restore);
+  sequence.append_token(Token(/*id=*/5));
+  EXPECT_FALSE(batch.prepare_forward_input(ModelArgs())
+                   .input_params.meta.requires_host_restore);
+}
+
+}  // namespace
 
 TEST(BatchTest, ProcessSampleOutputStoresMtpBootstrapEmbedding) {
   BlockManager::Options options;
@@ -1415,12 +1436,12 @@ TEST(BatchTest, JsonObjectErrorDiscardsFailedMmEmbeddingWithoutRowShift) {
 }
 
 TEST(BatchTest, DecodeForwardInputConsumesMtpBootstrap) {
-  BlockManagerPool::Options options;
+  KVCacheManager::Options options;
   options.num_blocks(8).block_size(4).enable_disagg_pd(true);
   options.max_seqs_per_batch(1024);
   options.num_speculative_tokens(1);
   options.num_embedding_blocks(8);
-  BlockManagerPool manager(options, /*dp_size=*/1);
+  KVCacheManager manager(options, /*dp_size=*/1);
 
   Sequence sequence = make_basic_sequence({1, 2, 3});
   ASSERT_TRUE(manager.allocate(&sequence));
@@ -1466,12 +1487,12 @@ TEST(BatchTest, MtpBootstrapPlaceholderUsesSequenceOverlapOption) {
 }
 
 TEST(BatchTest, DecodeForwardInputMapsSparseMtpBootstrapRows) {
-  BlockManagerPool::Options options;
+  KVCacheManager::Options options;
   options.num_blocks(8).block_size(4).enable_disagg_pd(true);
   options.max_seqs_per_batch(1024);
   options.num_speculative_tokens(1);
   options.num_embedding_blocks(8);
-  BlockManagerPool manager(options, /*dp_size=*/1);
+  KVCacheManager manager(options, /*dp_size=*/1);
 
   Sequence first = make_basic_sequence({1, 2, 3});
   ASSERT_TRUE(manager.allocate(&first));
@@ -3493,14 +3514,14 @@ TEST(BatchTest, CancelledOverlapOutputDoesNotUpdateReleasedSequence) {
     for (const bool tensor_output : {false, true}) {
       SCOPED_TRACE(::testing::Message() << "linear_state=" << linear_state
                                         << ", tensor_output=" << tensor_output);
-      BlockManagerPool::Options options;
+      KVCacheManager::Options options;
       options.num_blocks(16)
           .block_size(2)
           .enable_prefix_cache(false)
           .enable_linear_state(linear_state)
           .linear_state_chunk_stride(4)
           .linear_state_num_slots(5);
-      BlockManagerPool pool(options, 1);
+      KVCacheManager pool(options, 1);
       RequestSamplingParam sampling;
       StoppingChecker stopping;
       stopping.set_max_generated_tokens(16);

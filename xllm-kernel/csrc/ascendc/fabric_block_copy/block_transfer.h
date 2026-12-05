@@ -33,6 +33,19 @@ class DevicePool final : public torch::CustomClassHolder {
   int64_t block_bytes_, block_num_;
 };
 
+// One local worker creates the segment. Every worker attaches a separate
+// mapping to register with its own device.
+class SharedHostStorage final : public torch::CustomClassHolder {
+ public:
+  explicit SharedHostStorage(int64_t bytes);
+  ~SharedHostStorage() override;
+  int64_t handle() const { return id_; }
+
+ private:
+  int id_;
+  void* address_;
+};
+
 class HostPool final : public torch::CustomClassHolder {
  public:
   HostPool(int64_t device,
@@ -40,7 +53,8 @@ class HostPool final : public torch::CustomClassHolder {
            int64_t block_num,
            int64_t numa_node,
            int64_t page_bytes,
-           const std::string& allocation);
+           const std::string& allocation,
+           int64_t shared_handle = -1);
   ~HostPool() override;
   at::Tensor tensor() const;
   int64_t block_bytes() const { return block_bytes_; }

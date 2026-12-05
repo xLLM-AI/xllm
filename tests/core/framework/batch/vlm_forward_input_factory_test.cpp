@@ -29,7 +29,7 @@ limitations under the License.
 #include "core/framework/request/stopping_checker.h"
 #include "core/framework/sampling/sampling_params.h"
 #include "core/kv_cache/block/block_manager_impl.h"
-#include "core/kv_cache/manager/block_manager_pool.h"
+#include "core/kv_cache/manager/kv_cache_manager.h"
 #include "worker.pb.h"
 
 namespace xllm {
@@ -222,15 +222,15 @@ TEST_F(VlmForwardInputFactoryTest, AllEmptyGroupClearsPreviousInputs) {
 
 TEST_F(VlmForwardInputFactoryTest,
        TracksRemoteBatchIdentityAtEqualTokenCounts) {
-  BlockManagerPool::Options manager_options;
+  KVCacheManager::Options manager_options;
   manager_options.num_blocks(8)
       .block_size(4)
       .num_embedding_blocks(8)
       .num_speculative_tokens(1)
       .max_seqs_per_batch(8);
-  BlockManagerPool first_manager(manager_options);
-  BlockManagerPool second_manager(manager_options);
-  BlockManagerPool replacement_manager(manager_options);
+  KVCacheManager first_manager(manager_options);
+  KVCacheManager second_manager(manager_options);
+  KVCacheManager replacement_manager(manager_options);
   Sequence first = make_sequence({1, 2}, "first");
   Sequence second = make_sequence({3, 4}, "second");
   Sequence replacement = make_sequence({3, 4}, "replacement");

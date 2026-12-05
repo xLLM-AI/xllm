@@ -29,7 +29,7 @@ cc_library(
   DEPS
     :util
     :batch
-    :kv_cache_manager_interface
+    :kv_cache_manager
     :distributed_runtime
     :request
     :runtime

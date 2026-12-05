@@ -46,7 +46,9 @@ class KVCacheStoreConfig final {
          "layers_wise_copy_batchs",
          "host_blocks_factor",
          "enable_fabric_host_kv",
+         "enable_fabric_prefill_offload",
          "enable_kvcache_store",
+         "store_backend",
          "store_protocol",
          "store_rdma_devices",
          "store_master_server_address",
@@ -64,9 +66,11 @@ class KVCacheStoreConfig final {
 
   PROPERTY(double, host_blocks_factor) = 0.0;
   PROPERTY(bool, enable_fabric_host_kv) = false;
+  PROPERTY(bool, enable_fabric_prefill_offload) = true;
 
   PROPERTY(bool, enable_kvcache_store) = false;
 
+  PROPERTY(std::string, store_backend) = "mooncake";
   PROPERTY(std::string, store_protocol) = "tcp";
 
   // Comma-separated HCAs for the embedded Store client.

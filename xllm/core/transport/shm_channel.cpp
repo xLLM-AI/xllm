@@ -145,6 +145,10 @@ bool ShmChannel::allocate_kv_cache(const KVCacheShape& kv_cache_shape) {
   return rpc_->allocate_kv_cache(kv_cache_shape);
 }
 
+void ShmChannel::get_store_key_layout(proto::StoreKeyLayout* layout) {
+  rpc_->get_store_key_layout(layout);
+}
+
 bool ShmChannel::get_cache_info(uint64_t& cluster_id,
                                 std::string& addr,
                                 uint16_t& port) {
@@ -210,8 +214,9 @@ void ShmChannel::transfer_kv_blocks(
   rpc_->transfer_kv_blocks(batch_id, block_transfer_info);
 }
 
-bool ShmChannel::wait_for_kv_blocks_transfer(uint64_t batch_id) {
-  return rpc_->wait_for_kv_blocks_transfer(batch_id);
+bool ShmChannel::wait_for_kv_blocks_transfer(uint64_t batch_id,
+                                             bool writeback) {
+  return rpc_->wait_for_kv_blocks_transfer(batch_id, writeback);
 }
 
 void ShmChannel::prefetch_from_storage(const StoragePrefetchRequest& request,

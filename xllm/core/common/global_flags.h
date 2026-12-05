@@ -234,9 +234,11 @@ DECLARE_uint32(layers_wise_copy_batchs);
 
 DECLARE_double(host_blocks_factor);
 DECLARE_bool(enable_fabric_host_kv);
+DECLARE_bool(enable_fabric_prefill_offload);
 
 DECLARE_bool(enable_kvcache_store);
 
+DECLARE_string(store_backend);
 DECLARE_string(store_protocol);
 
 DECLARE_string(store_rdma_devices);

@@ -18,7 +18,7 @@ xLLM extends the device prefix cache into a three-level hierarchy:
 
 A request first checks the Host prefix cache. Missing full blocks can be fetched from Mooncake Store into preallocated Host blocks, restored to HBM layer by layer, and reused without recomputing the matched prefix. Completed HBM blocks are asynchronously copied back to Host memory and then written to Mooncake Store.
 
-The current implementation uses `HierarchyBlockManagerPool` to manage block allocation, mounting, and lifetime; `HierarchyKVTransfer` to perform unified Host-to-Device and Device-to-Host transfers; and one `KVCacheStore` in each worker to access Mooncake Store. A single Store client can manage the target model, a speculative draft model, and multiple `BlockType` values from the same model.
+The scheduler looks up the missing prefix in the shared Mooncake Store. The workers of the selected DP group register their local Host memory with that Store and perform the Get and Put operations. Ordinary Host replicas each receive their own copy. For shared Fabric storage, only the worker that owns a component writes its physical Host shard during a Get.
 
 NPU Python LLMs can use Host Cache and Mooncake Store with eager execution and ACL graphs. During eager prefill, GLM and the Qwen3.5-family Python decoder wait for each Host KV copy group at the layer that reads it. Qwen waits before both full attention and linear attention, so later layers can reload while earlier layers compute. Other Python models and graph replay retain whole-batch target/draft reload dependencies.
 
@@ -28,10 +28,10 @@ The deployment can contain the following components:
 
 - **etcd**: Registers compute instances and synchronizes service metadata.
 - **xLLM Service**: Routes requests and manages fused or disaggregated Prefill/Decode instances.
-- **HierarchyBlockManagerPool**: Probes the device and Host prefix caches, creates G2H, H2D, and D2H2G plans, and publishes or releases blocks after asynchronous work completes.
+- **KVCacheManager** manages device partitions. HostKVConnector handles Host restores, write-back and publication. GlobalKVConnector holds Store read destinations and write snapshots.
 - **HierarchyKVTransfer**: Registers target and draft cache domains, creates Host caches, and performs Host-to-Device and Device-to-Host copies.
-- **KVCacheStore**: Maps each logical block to one or more Mooncake objects and performs batched existence checks, reads, and writes.
-- **xLLM Worker**: Owns the device and Host KV caches, `HierarchyKVTransfer`, and `KVCacheStore`, and executes inference.
+- **KVCacheStore** maps each logical block to Mooncake objects by cache domain and parallel shard.
+- **xLLM Worker** executes inference, Host-to-device and device-to-Host copies, and Store Get/Put on local Host memory.
 - **Mooncake Store**: Provides the distributed, process-independent KV object tier.
 
 The service-level architecture is shown below:
@@ -70,7 +70,7 @@ MLA:     xllm-kv-v3 + model_id + key_component + mla
 - `schema_hash` is derived from each tensor's role, dtype, and per-block shape, excluding the number of Host blocks. Changing only `host_blocks_factor` therefore does not change object keys, while a cache-layout change automatically selects a new key space.
 - `block_hash` is the 128-bit content hash of the corresponding token block.
 
-The Store API exposes logical blocks to its caller and expands them into physical cache-domain requests internally. A worker reports a hit only when **all physical objects** for that logical block exist and are read successfully. `PrefetchResult` then applies a logical AND across the local worker group participating in this prefetch. When KV split is enabled, this group is determined by the DP, CP, TP, and KV-split topology, and objects belonging to different `kv_split_rank` values must not be conflated as the same cache. A Store hit is publishable only when it is complete across all cache domains and across the required worker group.
+A logical block requires successful reads of all required domains and shards for its DP group. The scheduler intersects the results, selects a valid linear checkpoint or complete sliding window within the continuous prefix and publishes the accepted Host blocks.
 
 ### KV split and Store
 
@@ -86,147 +86,35 @@ Fused instances and the Prefill side of disaggregated PD use the complete Moonca
 
 ```mermaid
 sequenceDiagram
-    autonumber
-
-    participant Client as Client / xLLM Service
-    participant Scheduler as Scheduler
-    participant BlockMgr as HierarchyBlockManagerPool
-    participant Engine as Engine / RemoteWorker
-    participant Result as PrefetchResult / Async Callback
-    participant Worker as Local Workers
-    participant Store as Mooncake Store
-    participant Host as Host Cache
-    participant HBM as Device HBM
-
-    rect rgb(235, 245, 255)
-        Note over Client,Store: Phase 1: request admission and Mooncake prefetch
-
-        Client->>Scheduler: add_request(request)
-        Scheduler->>BlockMgr: prefetch_from_storage(request)
-        BlockMgr->>Host: Probe Host Prefix Cache
-        Host-->>BlockMgr: Existing blocks and holes
-        BlockMgr->>Host: Allocate G2H destinations for holes
-        Host-->>BlockMgr: Host block IDs
-
-        Note over BlockMgr,Store: If Host already covers the prefix, Store RPCs are skipped
-        BlockMgr->>Engine: prefetch_from_storage(G2H infos)
-        Engine->>Result: Create worker-by-block result matrix
-
-        par All participating local Workers in parallel
-            Engine->>Worker: PrefetchFromStorage(G2H batch)
-            Worker->>Worker: Expand each BlockType into cache-domain objects
-            Worker->>Store: BatchIsExist(all physical keys)
-            Store-->>Worker: Physical-existence bitmap
-            opt All physical objects for a logical block exist
-                Worker->>Store: BatchGet(all component keys, Host tensors)
-                Store-->>Worker: Fill each domain's Host tensors
-            end
-            Worker->>Worker: Aggregate a rank-local logical bitmap
-            Worker-->>Result: Logical bitmap and completion
-        end
-
-        loop Admission polling
-            Scheduler->>BlockMgr: update_prefetch_result(timeout)
-            BlockMgr->>Result: completed()?
-        end
-        BlockMgr->>Result: merged_hits()
-        Result-->>BlockMgr: Logical AND across all Worker bitmaps
-        Note right of Result: Every cache domain must hit within one Worker<br/>then a logical AND across the required worker group
-
-        BlockMgr->>Host: Release Store-miss destinations
-        BlockMgr->>Host: Cache Store-hit blocks
-        BlockMgr->>BlockMgr: Compute reachable prefix and mount Host state
-        BlockMgr-->>Scheduler: Prefetch complete
-        Scheduler->>Scheduler: AdmissionReady / enqueue_ready_request
-        Note over Scheduler,Result: Workers do not directly callback the Scheduler
+    participant S as Scheduler
+    participant G as GlobalKVConnector
+    participant H as HostKVConnector
+    participant W as TP Workers
+    participant M as Mooncake Store
+    S->>G: read_missing
+    G->>H: Match Host prefix and reserve missing pages
+    opt Missing Host pages
+        G->>M: BatchIsExist
+        G->>W: Get confirmed prefix
+        W->>M: Get local shards
+        M-->>W: Fill registered Host pages
+        W-->>G: Report completed reads
+        G-->>S: Publish complete prefix on scheduler thread
     end
-
-    rect rgb(240, 255, 240)
-        Note over Scheduler,HBM: Phase 2: Host-to-HBM restore and forward
-
-        Scheduler->>BlockMgr: allocate(sequence, num_tokens)
-        BlockMgr->>BlockMgr: Merge Device and mounted Host prefixes
-        BlockMgr->>HBM: Allocate missing Device blocks
-        HBM-->>BlockMgr: Device block IDs
-        BlockMgr->>Host: Best-effort allocate future D2H destinations
-        Host-->>BlockMgr: Reserved Host block IDs
-        BlockMgr->>BlockMgr: Publish Device Prefix metadata
-        Note over BlockMgr,HBM: Metadata publication is token-cursor bounded but precedes physical H2D completion
-        BlockMgr->>BlockMgr: Build layer-wise H2D plan
-
-        Scheduler->>BlockMgr: transfer_blocks(batches)
-        BlockMgr->>Engine: Enqueue TransferBlocks(H2D, batch_id)
-        BlockMgr-->>Scheduler: Return after dispatch, without waiting for H2D completion
-
-        par All participating local Workers in parallel
-            Engine->>Worker: Register H2D transfer
-            Worker->>Worker: Create LayerSynchronizer(batch_id)
-            Worker->>Worker: Schedule load_from_host asynchronously
-            Worker-->>Engine: Registration ACK with scheduled block count
-            Engine->>Worker: Forward(batch_id), ordered after registration
-            Worker->>Worker: Attach LayerSynchronizer(batch_id)
-            Note right of Worker: Speculative target/draft mappings share<br/>the same batch and synchronizer
-
-            loop Each layer-copy range
-                Worker->>Host: Read Host KV tensors
-                Host-->>Worker: Host KV
-                Worker->>HBM: Async H2D copy and record event
-                Worker->>Worker: Current compute layer waits for event
-                Worker->>HBM: Read KV after the event completes
-            end
-
-            Worker-->>Engine: Forward output
-        end
-
-        Note over Scheduler,Worker: There is no H2D-complete callback to the Scheduler
-    end
-
-    rect rgb(255, 245, 235)
-        Note over Scheduler,Store: Phase 3: HBM-to-Host-to-Mooncake write-back
-
-        Scheduler->>BlockMgr: deallocate(completed sequence)
-        BlockMgr->>BlockMgr: Publish completed Device Prefix metadata
-        BlockMgr->>BlockMgr: Collect HBM to reserved-Host block pairs
-        BlockMgr->>BlockMgr: Reset sequence while offload pairs retain block references
-
-        Scheduler->>BlockMgr: transfer_offload_blocks()
-        BlockMgr->>Engine: Submit asynchronous D2H2G plans
-
-        par All participating local Workers in parallel
-            Engine->>Worker: TransferKvBlocks(D2H2G)
-            Worker->>Worker: Copy stream waits for compute stream
-            Worker->>HBM: Read Device KV
-            HBM-->>Worker: Device KV
-            Worker->>Host: D2H copy for each cache domain and synchronize stream
-            Worker->>Worker: Expand physical objects and deduplicate by key
-            opt Non-MLA, unsharded MLA TP rank 0, or sharded MLA shard owners
-                Worker->>Store: BatchIsExist(unique keys)
-
-                alt Store key is absent
-                    Worker->>Store: BatchPut(missing keys, Host tensors)
-                    Store-->>Worker: Put results
-                else Store key already exists
-                    Worker->>Worker: Skip overwrite and count it as present
-                end
-            end
-
-            Worker->>Worker: Logical put succeeds only if all physical objects succeed
-            Note right of Worker: Partial BatchPut failure is logged only<br/>and does not change D2H success
-            Worker-->>Engine: Full block count when D2H succeeds
-        end
-
-        Engine-->>Result: All Worker futures
-        Result->>Result: Validate every Worker result against the expected block count
-        Result-->>BlockMgr: Future callback(copy_ok)
-        BlockMgr->>HBM: Always release offload-held Device blocks
-
-        alt D2H succeeds on every participating Worker
-            BlockMgr->>Host: Publish Host Prefix Cache
-        else D2H fails on any participating Worker
-            BlockMgr->>Host: Publish nothing and release reserved Host blocks
-        end
-
-        Note over Scheduler,Result: Offload completion is handled by the BlockManager callback, not the Scheduler
+    S->>H: Submit restore for admitted batch
+    H->>W: H2D
+    W->>W: Forward waits for its restore dependency
+    H->>W: D2H
+    W-->>H: All required shards saved
+    H->>H: Publish Host prefix
+    H->>G: write_snapshot
+    par Snapshot holds Host pages through Put
+        G->>W: write snapshot
+        W->>M: Put
+        M-->>W: Put completed
+        W-->>G: Release snapshot reference
+    and Local replay
+        H->>W: H2D
     end
 ```
 
@@ -238,7 +126,7 @@ The unified cache domains have the following behavior:
 
 - G2H prefetch reads both target and draft objects. If any object is missing, the logical block is treated as a miss so xLLM never restores an incomplete draft state.
 - H2D and D2H requests create separate `target_mappings` and `draft_mappings`, but advance under the same `batch_id` and layer synchronizer.
-- D2H2G write-back first copies both cache domains into their Host caches, then writes each domain through the same `KVCacheStore` into its own key space.
+- D2H and H2G write-back first copies both cache domains into their Host caches, then writes each domain through the same `KVCacheStore` into its own key space.
 - Draft keys automatically include the speculative algorithm and draft source. Changing the draft path selects new keys. If weights are replaced in place at the same path, change `model_id` as well.
 
 Normal non-speculative inference still registers only the `main` cache domain and retains the previous single-domain behavior.
@@ -268,13 +156,11 @@ sequenceDiagram
 
         Client->>PSched: add_request(request, decode_address)
         PSched->>PBlock: prefetch_from_storage(request)
-        PBlock->>PWorker: Local Worker group parallel PrefetchFromStorage(G2H)
-        PWorker->>Store: BatchIsExist / BatchGet
-        Store-->>PWorker: Fill registered Host tensors
-        PWorker->>Host: Store-hit Host blocks are ready
-        PWorker-->>PBlock: Rank-local bitmap through PrefetchResult
-        PBlock->>PBlock: Worker group logical AND and mount Host state
-        PSched->>PBlock: Poll update_prefetch_result
+        PBlock->>Store: BatchIsExist
+        PBlock->>PWorker: Read available prefix
+        PWorker->>Store: Get required shards
+        Store-->>Host: Fill required shards
+        PBlock->>PBlock: Validate hits and publish Host prefix
         PBlock-->>PSched: Prefetch complete
         PSched->>PSched: enqueue_ready_request to PREFILL dispatch queue
     end
@@ -471,9 +357,9 @@ This step is required for service routing and disaggregated PD, but not for a st
   --prefetch_timeout=30000
 ```
 
-`store_local_hostname` is a base Transfer Engine endpoint. Each worker uses `base_port + worker_rank`, so the entire port range must be free and reachable.
+The Worker Store endpoints use the port in `store_local_hostname` plus the Worker rank. The scheduler lookup client uses the next port after those Worker ports.
 
-For RDMA, set `--store_protocol=rdma`. Use `--store_rdma_devices=mlx5_0,mlx5_1` to select HCAs for the Store client embedded in each xLLM Worker, or leave it empty for Mooncake auto-discovery. Initialization failures remain RDMA failures and never fall back to TCP. xLLM does not read `DEVICE_NAMES`; the standalone `mooncake_client` uses its own `--device_names` option.
+For RDMA, set `--store_protocol=rdma`. Use `--store_rdma_devices=mlx5_0,mlx5_1` to select HCAs for the xLLM Store client, or leave it empty for Mooncake auto-discovery. Initialization failures remain RDMA failures and never fall back to TCP. xLLM does not read `DEVICE_NAMES`; the standalone `mooncake_client` uses its own `--device_names` option.
 
 Speculative decoding does not require a separate draft Store namespace. xLLM automatically generates a distinct `key_component` for the draft cache. If `--model_id` is omitted, xLLM uses the final component of the model path; production deployments should still provide a stable `--model_id` that identifies the model version.
 
@@ -524,11 +410,11 @@ See the [CLI Reference](/en/cli_reference/) for all `KVCacheStoreConfig` paramet
 
 ## Correctness and Operational Notes
 
-- Store hits use two levels of completeness checks: each worker must successfully read every registered cache domain for the `BlockType`, and every worker in the group participating in this prefetch must then report a hit before the block is mounted into the Host Prefix Cache. When KV split is enabled, shards with different `kv_split_rank` values must each hit.
-- `prefetch_timeout` stops issuing new prefetch batches after the timeout, but admission still waits for every in-flight Worker batch to finish. `0` waits indefinitely.
+- Only blocks with complete reads across all required cache domains and shards contribute to a Host hit.
+- `prefetch_timeout` stops issuing new prefetch batches after the timeout, but admission still waits for in-flight Gets to finish. `0` waits indefinitely.
 - H2D registration does not wait for the physical copy. Forward attaches a `LayerSynchronizer` using `batch_id` and waits at the corresponding layers. The Scheduler receives no H2D-complete callback.
 - Host Prefix publication depends only on successful D2H completion from every participating Worker. Mooncake `BatchPut` is best-effort; a partial Store write failure is logged but does not invalidate an already successful Host copy.
-- `BatchPut` first deduplicates object keys and calls `BatchIsExist`. Existing objects are never overwritten, and duplicate objects in one batch are written only once. A logical block counts as a Store success only when every cache-domain object already exists or is written successfully.
+- Put groups duplicate object keys within the batch. An object that already exists counts as a successful write.
 - The current Store key version is `xllm-kv-v3`. Host-block capacity is excluded from `schema_hash`, while tensor role, dtype, per-block shape, TP topology, `kv_split_size`, `kv_split_rank`, `BlockType`, and cache-domain identity isolate the key space. An effective `kv_split_size` of 1 keeps existing Store object compatibility; values greater than 1 use a separate key space. The default of 0 follows `cp_size`, so instances with `cp_size > 1` will not hit old unsharded keys after upgrading and will rewrite sharded objects.
 - Weight contents are not automatically encoded in object keys. Use a new `model_id` whenever target or draft weights, quantization, or any other setting that can change KV values is updated, and rotate or clean the old Store namespace as needed.
-- In PD, Prefill and Decode both enable Store. They must use disjoint `store_local_hostname` base-port ranges because both roles reuse worker ranks and each worker binds `base_port + worker_rank`.
+- Colocated Prefill and Decode instances require distinct Store client endpoints.

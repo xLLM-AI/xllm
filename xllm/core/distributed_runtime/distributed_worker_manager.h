@@ -29,6 +29,7 @@ limitations under the License.
 
 namespace xllm {
 
+class GlobalKVConnector;
 class WorkerServer;
 class ThreadPool;
 class DistributedWorkerManagerTest;
@@ -46,6 +47,13 @@ class DistributedWorkerManager final {
   // Only the leader node creates clients for all global ranks.
   const std::vector<std::shared_ptr<WorkerClient>>& get_worker_clients() const {
     return worker_clients_;
+  }
+
+  void connect_global_kv_store(GlobalKVConnector& connector,
+                               const runtime::Options& options) const;
+
+  bool shares_fabric_host_storage() const {
+    return shares_fabric_host_storage_;
   }
 
   // Appends the transport endpoints in global worker rank order.
@@ -95,6 +103,7 @@ class DistributedWorkerManager final {
   // Shared engines must not interleave cluster and weight-transfer operations.
   std::mutex link_mutex_;
   std::unique_ptr<ThreadPool> link_threadpool_;
+  bool shares_fabric_host_storage_ = false;
   bool runtime_resources_started_ = false;
   // Worker threads borrow these flags; keep them alive until servers stop.
   std::vector<std::atomic<bool>> worker_ready_;

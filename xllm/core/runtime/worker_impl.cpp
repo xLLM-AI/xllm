@@ -748,6 +748,33 @@ torch::Tensor WorkerImpl::remap_logits_indices(
   return (remapped + dp_offset).to(remapped.scalar_type()).contiguous();
 }
 
+ModelOutput WorkerImpl::forward_model(const torch::Tensor& tokens,
+                                      const torch::Tensor& positions,
+                                      ModelParamsView& params) {
+#if defined(USE_NPU)
+  if (!params.meta.host_writeback.empty()) {
+    CHECK(hierarchy_kv_transfer_ != nullptr);
+    auto producer = device_.current_stream();
+    auto writeback = hierarchy_kv_transfer_->start_prefill_writeback(
+        hierarchy_kv_cache_role_.value_or(
+            HierarchyKVTransfer::CacheRole::TARGET),
+        params,
+        *producer);
+    if (writeback) {
+      auto prior = std::exchange(params.parallel.layer_synchronizer, writeback);
+      auto output =
+          model_executor_->forward(tokens, positions, kv_caches_, params);
+      CHECK(output.hidden_states.defined())
+          << "Prefill failed during Host writeback";
+      writeback->finish();
+      params.parallel.layer_synchronizer = std::move(prior);
+      return output;
+    }
+  }
+#endif
+  return model_executor_->forward(tokens, positions, kv_caches_, params);
+}
+
 void WorkerImpl::prepare_linear_state_cache(const ModelParamsView& params) {
 #if defined(USE_NPU) || defined(USE_MLU) || defined(USE_CUDA) || \
     defined(USE_MUSA)
@@ -1123,15 +1150,25 @@ folly::SemiFuture<std::optional<ForwardOutput>> WorkerImpl::step_async_impl(
                         promise = std::move(promise)]() mutable {
     set_hierarchy_layer_synchronizer(input.input_params);
 
+    std::optional<ForwardOutput> output;
     if (enable_schedule_overlap()) {
-      promise.setValue(schedule_overlap_.execute(*this, input));
-      return;
+      output = schedule_overlap_.execute(*this, input);
+    } else {
+      output = this->step(input);
+      observe_execution_memory(input.input_params.meta.is_graph_warmup);
+      if (output.has_value()) {
+        output->is_graph_warmup = input.input_params.meta.is_graph_warmup;
+      }
     }
-    auto output = this->step(input);
-    observe_execution_memory(input.input_params.meta.is_graph_warmup);
-    if (output.has_value()) {
-      output->is_graph_warmup = input.input_params.meta.is_graph_warmup;
+#if defined(USE_NPU)
+    if (!input.input_params.meta.host_writeback.empty() &&
+        !hierarchy_kv_cache_role_.has_value()) {
+      // The enclosing step has enqueued target and draft copies on the same
+      // Fabric stream. This event certifies the worker's full share.
+      hierarchy_kv_transfer_->record_writeback_completion(
+          input.input_params.meta.batch_id);
     }
+#endif
     promise.setValue(std::move(output));
   });
   return future;
@@ -1573,7 +1610,7 @@ uint32_t WorkerImpl::transfer_kv_blocks(
     const std::vector<BlockTransferInfo>& block_transfer_info) {
   if (hierarchy_kv_transfer_ != nullptr) {
     if (!block_transfer_info.empty() &&
-        block_transfer_info.front().transfer_type == TransferType::D2H2G) {
+        block_transfer_info.front().transfer_type == TransferType::D2H) {
       // Schedule-overlap can deliver the D2H RPC before the preceding forward
       // task has enqueued its kernels. Queue D2H on the same single-threaded
       // worker executor so it runs after that forward; the hierarchy transfer
@@ -1598,9 +1635,13 @@ uint32_t WorkerImpl::transfer_kv_blocks(
   return 0;
 }
 
-bool WorkerImpl::wait_for_kv_blocks_transfer(uint64_t batch_id) {
-  return hierarchy_kv_transfer_ != nullptr &&
-         hierarchy_kv_transfer_->wait_for_load(batch_id);
+bool WorkerImpl::wait_for_kv_blocks_transfer(uint64_t batch_id,
+                                             bool writeback) {
+  if (!hierarchy_kv_transfer_) {
+    return false;
+  }
+  return writeback ? hierarchy_kv_transfer_->wait_for_writeback(batch_id)
+                   : hierarchy_kv_transfer_->wait_for_load(batch_id);
 }
 
 uint32_t WorkerImpl::transfer_kv_blocks(
@@ -1642,7 +1683,9 @@ WorkerImpl::create_hierarchy_kv_transfer() {
       options_.cp_size() == 1 ? dp_local_rank / kv_split_size
                               : dp_local_rank % (dp_local_size / kv_split_size);
   HierarchyKVTransfer::Options transfer_options;
-  transfer_options.tp_rank(worker_id % tp_size)
+  transfer_options.world_group = parallel_args.process_group_;
+  transfer_options.workers_per_dp(dp_local_size)
+      .tp_rank(worker_id % tp_size)
       .tp_size(tp_size)
       .kv_split_size(kv_split_size)
       .kv_split_rank(parallel_args.kv_split_rank())
@@ -1654,6 +1697,7 @@ WorkerImpl::create_hierarchy_kv_transfer() {
       .layers_wise_copy_batchs(options_.layers_wise_copy_batchs())
       .enable_mla(options_.enable_mla())
       .enable_kvcache_store(options_.enable_kvcache_store())
+      .store_backend(options_.store_backend())
       .store_protocol(options_.store_protocol())
       .store_rdma_devices(options_.store_rdma_devices())
       .store_master_server_address(options_.store_master_server_address())
@@ -1691,6 +1735,19 @@ void WorkerImpl::register_hierarchy_kv_cache(
   registration.device_kv_caches = &kv_caches_;
   registration.kv_cache_shape = hierarchy_kv_transfer_context_->kv_cache_shape;
   registration.create_options = hierarchy_kv_transfer_context_->create_options;
+  const auto& model = context_.get_model_args();
+  const auto& parallel = context_.get_parallel_args();
+  auto& layout = registration.tensor_layout;
+  layout.tp_size =
+      parallel.world_size() / parallel.dp_size() / parallel.cp_size();
+  layout.tp_rank = parallel.rank() % layout.tp_size;
+  layout.kv_head_count = model.n_kv_heads().value_or(model.n_heads());
+  layout.linear_key_head_count = model.linear_num_key_heads();
+  layout.linear_value_head_count = model.linear_num_value_heads();
+  layout.linear_key_head_dim = model.linear_key_head_dim();
+  layout.linear_ssm_checkpoint_stride =
+      registration.kv_cache_shape.linear_ssm_checkpoint_stride();
+  layout.enable_mla = model.enable_mla();
   registration.producer_stream = producer_stream;
   registration.store_key_component = hierarchy_kv_cache_store_key_component_;
 
@@ -1732,10 +1789,11 @@ void WorkerImpl::set_hierarchy_layer_synchronizer(Params& input_params) {
   }
 }
 
-std::vector<uint8_t> WorkerImpl::prefetch_kv_blocks(
+StoreKeyHits WorkerImpl::prefetch_kv_blocks(
     Slice<BlockTransferInfo>& block_transfer_info) {
   if (hierarchy_kv_transfer_ == nullptr) {
-    return std::vector<uint8_t>(block_transfer_info.size(), /*value=*/0);
+    return folly::makeUnexpected(
+        std::string("Store prefetch has no Host cache"));
   }
   return hierarchy_kv_transfer_->prefetch_kv_blocks(block_transfer_info);
 }

@@ -18,7 +18,7 @@ cc_library(
     :batch
     :distributed_runtime
     :request
-    :kv_cache_manager_interface
+    :kv_cache_manager
     :runtime
     :platform
     glog::glog

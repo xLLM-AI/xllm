@@ -15,7 +15,6 @@ limitations under the License.
 
 #include "core/kv_cache/transfer/kv_cache_store.h"
 
-#include <Mooncake/mooncake-store/include/utils.h>
 #include <glog/logging.h>
 
 #include <algorithm>
@@ -26,6 +25,7 @@ limitations under the License.
 #include <utility>
 
 #include "core/framework/multimodal/content_hash.h"
+#include "kv_cache.pb.h"
 #include "util/hash_util.h"
 
 namespace xllm {
@@ -63,22 +63,21 @@ bool KVCacheStore::init(const KVCacheStoreInitConfig& config,
                  << config_.protocol << ".";
   }
 
-  const std::optional<std::vector<MooncakeRegisteredRange>> ranges =
-      collect_ranges();
+  const std::optional<std::vector<StoreBufferRange>> ranges = collect_ranges();
   if (!ranges.has_value()) {
     LOG(ERROR) << "Failed to collect Mooncake Host tensor ranges.";
     return false;
   }
-  MooncakeStoreBackendConfig backend_config;
+  KVStoreConnectionConfig backend_config;
+  backend_config.backend = config_.backend;
   backend_config.localhost_name = config_.localhost_name;
   backend_config.protocol = config_.protocol;
   backend_config.rdma_devices = device_names.value_or("");
   backend_config.metadata_server = config_.metadata_server;
   backend_config.master_server_address = config_.master_server_address;
   backend_config.replica_num = config_.replica_num;
-  backend_ = std::make_unique<MooncakeStoreBackend>();
-  if (!backend_->init(backend_config, *ranges)) {
-    backend_.reset();
+  backend_ = KVStoreBackend::create(backend_config, *ranges);
+  if (!backend_) {
     return false;
   }
 
@@ -95,6 +94,18 @@ std::optional<std::string> KVCacheStore::get_store_device_names(
 }
 
 KVCacheStore::~KVCacheStore() { backend_.reset(); }
+
+void KVCacheStore::get_store_key_layout(proto::StoreKeyLayout* layout) const {
+  CHECK(is_initialized_);
+  for (const auto& [type, entries] : store_index_) {
+    for (const auto& entry : entries) {
+      if (entry.local_read_indices.empty()) continue;
+      auto* out = layout->add_entries();
+      out->set_block_type(static_cast<proto::BlockType>(type));
+      out->set_key_prefix(entry.key_prefix);
+    }
+  }
+}
 
 void KVCacheStore::initialize_store_index(HostCacheStoreIndex store_index) {
   CHECK(store_index_.empty()) << "KVCacheStore index is already initialized.";
@@ -136,14 +147,19 @@ void KVCacheStore::initialize_store_index(HostCacheStoreIndex store_index) {
           entry.cache->get_block_type_tensors(block_type);
       std::vector<torch::Tensor> block_tensors;
       block_tensors.reserve(tensors.size());
-      for (const auto& tensor_entry : tensors) {
-        block_tensors.emplace_back(tensor_entry.second);
+      std::vector<size_t> local_read_indices;
+      for (const auto& [role, tensor] : tensors) {
+        if (!entry.peer_restored_roles.count(role)) {
+          local_read_indices.push_back(block_tensors.size());
+        }
+        block_tensors.emplace_back(tensor);
       }
       store_entries.emplace_back(StoreEntry{entry.cache,
                                             block_type,
                                             std::move(key_prefix),
                                             std::move(block_tensors),
-                                            put_owner});
+                                            put_owner,
+                                            std::move(local_read_indices)});
     }
   }
 }
@@ -215,15 +231,6 @@ std::string KVCacheStore::build_key_prefix(const std::string& key_component,
   return prefix;
 }
 
-std::string KVCacheStore::build_key(const StoreEntry& entry,
-                                    const BlockTransferInfo& block_info) const {
-  CHECK(entry.block_type == block_info.block_type);
-  std::string key = entry.key_prefix;
-  key.append(reinterpret_cast<const char*>(block_info.hash_key),
-             XXH3_128BITS_HASH_VALUE_LEN);
-  return key;
-}
-
 std::vector<KVCacheStore::PhysicalRequest> KVCacheStore::build_requests(
     Slice<BlockTransferInfo>& block_transfer_info) const {
   std::vector<PhysicalRequest> requests;
@@ -239,7 +246,9 @@ std::vector<KVCacheStore::PhysicalRequest> KVCacheStore::build_requests(
     }
     for (const StoreEntry& entry : entries_it->second) {
       requests.emplace_back(
-          PhysicalRequest{logical_index, &entry, build_key(entry, block_info)});
+          PhysicalRequest{logical_index,
+                          &entry,
+                          make_store_object_key(entry.key_prefix, block_info)});
     }
   }
   return requests;
@@ -321,7 +330,7 @@ uint32_t KVCacheStore::batch_put(
 
   std::vector<uint8_t> physical_results(requests.size(), /*value=*/0);
   std::vector<std::string> put_keys;
-  std::vector<MooncakeMultiBuffer> put_buffers;
+  std::vector<StoreBuffer> put_buffers;
   std::vector<size_t> put_group_indices;
   put_keys.reserve(groups.size());
   put_buffers.reserve(groups.size());
@@ -335,9 +344,9 @@ uint32_t KVCacheStore::batch_put(
       }
       continue;
     }
-    const std::optional<MooncakeMultiBuffer> buffer = build_multi_buffer(
+    const std::optional<StoreBuffer> buffer = build_multi_buffer(
         *request.entry,
-        block_transfer_info[request.logical_index].dst_block_id);
+        block_transfer_info[request.logical_index].src_block_id);
     if (!buffer.has_value()) {
       continue;
     }
@@ -370,52 +379,87 @@ uint32_t KVCacheStore::batch_put(
 
 uint32_t KVCacheStore::batch_get(
     Slice<BlockTransferInfo>& block_transfer_info) {
-  const std::vector<uint8_t> statuses =
-      batch_get_with_status(block_transfer_info);
+  const auto statuses = batch_get_with_status(block_transfer_info);
+  if (!statuses.hasValue()) {
+    LOG(ERROR) << statuses.error();
+    return 0;
+  }
   return static_cast<uint32_t>(
-      std::count(statuses.begin(), statuses.end(), static_cast<uint8_t>(1)));
+      std::count(statuses->begin(), statuses->end(), static_cast<uint8_t>(1)));
 }
 
-std::vector<uint8_t> KVCacheStore::batch_get_with_status(
+StoreKeyHits KVCacheStore::batch_get_with_status(
     Slice<BlockTransferInfo>& block_transfer_info) {
-  std::vector<uint8_t> statuses(block_transfer_info.size(), /*value=*/0);
-  if (!is_initialized_ || block_transfer_info.empty()) {
-    return statuses;
+  if (!is_initialized_) {
+    return folly::makeUnexpected(std::string("KV Store is not initialized"));
   }
 
   const std::vector<PhysicalRequest> requests =
       build_requests(block_transfer_info);
-  if (requests.empty()) {
-    return statuses;
+  for (const auto& block : block_transfer_info) {
+    if (!store_index_.contains(block.block_type)) {
+      return folly::makeUnexpected(
+          std::string("Unregistered block type for Store Get"));
+    }
   }
 
   std::unordered_set<std::string> unique_keys;
   unique_keys.reserve(requests.size());
   for (const PhysicalRequest& request : requests) {
     if (!unique_keys.emplace(request.key).second) {
-      LOG(ERROR) << "Duplicate KVCacheStore BatchGet key in one request.";
-      return statuses;
+      return folly::makeUnexpected(
+          std::string("Duplicate KVCacheStore BatchGet key in one request"));
     }
   }
 
   std::vector<uint8_t> physical_results(requests.size(), /*value=*/0);
-  for (size_t request_index = 0; request_index < requests.size();
-       ++request_index) {
-    const PhysicalRequest& request = requests[request_index];
-    const std::optional<MooncakeMultiBuffer> buffer = build_multi_buffer(
+  std::vector<std::string> keys;
+  std::vector<StoreBuffer> buffers;
+  std::vector<size_t> full_indices;
+  keys.reserve(requests.size());
+  buffers.reserve(requests.size());
+  full_indices.reserve(requests.size());
+  for (size_t i = 0; i < requests.size(); ++i) {
+    const PhysicalRequest& request = requests[i];
+    const auto& indices = request.entry->local_read_indices;
+    if (indices.empty()) {
+      // The coordinator intersects this result with every owning rank's Get.
+      physical_results[i] = 1;
+      continue;
+    }
+    auto buffer = build_multi_buffer(
         *request.entry,
         block_transfer_info[request.logical_index].dst_block_id);
     if (!buffer.has_value() || backend_ == nullptr) {
+      return folly::makeUnexpected(
+          std::string("Missing Store Get buffer or backend"));
+    }
+    if (indices.size() != buffer->addresses.size()) {
+      auto hit = backend_->get_components(request.key, *buffer, indices);
+      if (!hit.hasValue()) {
+        return folly::makeUnexpected(std::move(hit).error());
+      }
+      physical_results[i] = *hit;
       continue;
     }
-    physical_results[request_index] =
-        backend_->get(request.key, *buffer) ? 1 : 0;
+    keys.emplace_back(request.key);
+    buffers.emplace_back(std::move(*buffer));
+    full_indices.emplace_back(i);
+  }
+  if (!keys.empty()) {
+    const auto hits = backend_->batch_get(keys, std::move(buffers));
+    if (!hits.hasValue()) {
+      return hits;
+    }
+    for (size_t i = 0; i < hits->size(); ++i) {
+      physical_results[full_indices[i]] = (*hits)[i];
+    }
   }
   return aggregate_results(
       block_transfer_info.size(), requests, physical_results);
 }
 
-std::optional<MooncakeMultiBuffer> KVCacheStore::build_multi_buffer(
+std::optional<StoreBuffer> KVCacheStore::build_multi_buffer(
     const StoreEntry& entry,
     int32_t block_id) const {
   if (entry.block_tensors.empty()) {
@@ -424,7 +468,7 @@ std::optional<MooncakeMultiBuffer> KVCacheStore::build_multi_buffer(
     return std::nullopt;
   }
 
-  MooncakeMultiBuffer buffer;
+  StoreBuffer buffer;
   buffer.addresses.reserve(entry.block_tensors.size());
   buffer.sizes.reserve(entry.block_tensors.size());
   for (const torch::Tensor& tensor : entry.block_tensors) {
@@ -448,9 +492,9 @@ std::optional<MooncakeMultiBuffer> KVCacheStore::build_multi_buffer(
   return buffer;
 }
 
-std::optional<std::vector<MooncakeRegisteredRange>>
-KVCacheStore::collect_ranges() const {
-  std::vector<MooncakeRegisteredRange> ranges;
+std::optional<std::vector<StoreBufferRange>> KVCacheStore::collect_ranges()
+    const {
+  std::vector<StoreBufferRange> ranges;
   for (const auto& [block_type, entries] : store_index_) {
     for (const StoreEntry& entry : entries) {
       const BlockTypeTensorMap tensors =
@@ -464,10 +508,10 @@ KVCacheStore::collect_ranges() const {
           LOG(ERROR) << "Invalid Host tensor registration range.";
           return std::nullopt;
         }
-        ranges.emplace_back(MooncakeRegisteredRange{
-            tensor.data_ptr(),
-            static_cast<size_t>(tensor.numel()) *
-                static_cast<size_t>(tensor.element_size())});
+        ranges.emplace_back(
+            StoreBufferRange{tensor.data_ptr(),
+                             static_cast<size_t>(tensor.numel()) *
+                                 static_cast<size_t>(tensor.element_size())});
       }
     }
   }

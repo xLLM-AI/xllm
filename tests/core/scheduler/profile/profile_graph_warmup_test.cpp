@@ -36,7 +36,7 @@ limitations under the License.
 #include "core/framework/request/sequence.h"
 #include "core/framework/request/stopping_checker.h"
 #include "core/framework/sampling/sampling_params.h"
-#include "core/kv_cache/manager/block_manager_pool.h"
+#include "core/kv_cache/manager/kv_cache_manager.h"
 #include "platform/platform.h"
 #include "runtime/decode_graph_bucket.h"
 #include "scheduler/profile/decode_graph_warmup_plan.h"
@@ -155,7 +155,7 @@ class RecordingProfileEngine final : public Engine {
       : overlap_(overlap),
         linear_attention_(linear_attention),
         num_speculative_tokens_(num_speculative_tokens) {
-    BlockManagerPool::Options options;
+    KVCacheManager::Options options;
     options.num_blocks(/*num_blocks=*/64)
         .block_size(/*block_size=*/4)
         .enable_prefix_cache(enable_prefix_cache)
@@ -166,7 +166,7 @@ class RecordingProfileEngine final : public Engine {
         .num_embedding_blocks(16)
         .num_speculative_tokens(num_speculative_tokens)
         .instance_is_decode(role == InstanceRole::DECODE);
-    block_manager_ = std::make_unique<BlockManagerPool>(options, dp_size);
+    block_manager_ = std::make_unique<KVCacheManager>(options, dp_size);
     observed_batches_.reserve(options.max_seqs_per_batch());
     observed_token_lengths_.reserve(options.max_seqs_per_batch());
     observed_kv_capacities_.reserve(options.max_seqs_per_batch());
@@ -229,7 +229,7 @@ class RecordingProfileEngine final : public Engine {
     return std::vector<RawForwardOutput>(batches.size());
   }
 
-  BlockManagerPool* kv_cache_manager() const override {
+  KVCacheManager* kv_cache_manager() const override {
     return block_manager_.get();
   }
 
@@ -262,7 +262,7 @@ class RecordingProfileEngine final : public Engine {
   int32_t decode_sequences() const { return decode_sequences_; }
 
  private:
-  std::unique_ptr<BlockManagerPool> block_manager_;
+  std::unique_ptr<KVCacheManager> block_manager_;
   ModelArgs model_args_;
   bool all_requests_marked_ = true;
   bool overlap_ = false;
@@ -846,12 +846,12 @@ TEST(GraphWarmupTest, ProducesUniqueWarmupRequestIds) {
 }
 
 TEST(GraphWarmupTest, PresetDpRankControlsBlockAllocation) {
-  BlockManagerPool::Options options;
+  KVCacheManager::Options options;
   options.num_blocks(/*num_blocks=*/8)
       .block_size(/*block_size=*/2)
       .enable_prefix_cache(/*enable_prefix_cache=*/false)
       .max_seqs_per_batch(/*max_seqs_per_batch=*/4);
-  BlockManagerPool pool(options, /*dp_size=*/2);
+  KVCacheManager pool(options, /*dp_size=*/2);
   Sequence sequence = make_sequence(/*index=*/0, /*tokens=*/{1, 2, 3});
   sequence.set_dp_rank(/*dp_rank=*/1);
   const std::vector<size_t> used_before = pool.num_used_blocks();

@@ -17,10 +17,10 @@ limitations under the License.
 //
 // The master hands a Request to ContinuousScheduler::add_request; the
 // scheduler loop then runs prepare_batch (drain the queue, collect finished
-// requests, allocate KV blocks through BlockManagerPool, build Batch objects)
+// requests, allocate KV blocks through KVCacheManager, build Batch objects)
 // and, after the engine step, process_batch_output. These benchmarks time each
 // of those scheduler-side steps against a FakeEngine that owns a real
-// BlockManagerPool but never runs a model, so the numbers are pure scheduler +
+// KVCacheManager but never runs a model, so the numbers are pure scheduler +
 // block-manager CPU cost.
 //
 //   * BM_Scheduler_AddRequest           - enqueue N requests.
@@ -64,7 +64,7 @@ limitations under the License.
 #include "core/framework/request/stopping_checker.h"
 #include "core/framework/sampling/sampling_params.h"
 #include "core/framework/tokenizer/tokenizer.h"
-#include "core/kv_cache/manager/block_manager_pool.h"
+#include "core/kv_cache/manager/kv_cache_manager.h"
 #include "core/scheduler/continuous_scheduler.h"
 
 namespace xllm {
@@ -93,17 +93,17 @@ class FakeTokenizer final : public Tokenizer {
   }
 };
 
-// Engine stand-in: real BlockManagerPool, no model.
+// Engine stand-in: real KVCacheManager, no model.
 class FakeEngine final : public Engine {
  public:
   FakeEngine() {
-    BlockManagerPool::Options options;
+    KVCacheManager::Options options;
     options.num_blocks(kNumBlocks)
         .block_size(kBlockSize)
         .max_seqs_per_batch(kMaxSeqsPerBatch)
         .enable_prefix_cache(true);
-    block_manager_pool_ =
-        std::make_unique<BlockManagerPool>(options, /*dp_size=*/1);
+    kv_cache_manager_ =
+        std::make_unique<KVCacheManager>(options, /*dp_size=*/1);
   }
 
   virtual ForwardOutput step(BatchGroup& /*batch*/) { return {}; }
@@ -112,13 +112,13 @@ class FakeEngine final : public Engine {
   }
   const Tokenizer* tokenizer() const override { return &fake_tokenizer_; }
   KVCacheManager* kv_cache_manager() const override {
-    return block_manager_pool_.get();
+    return kv_cache_manager_.get();
   }
   const ModelArgs& model_args() const override { return model_args_; }
 
  private:
   FakeTokenizer fake_tokenizer_;
-  std::unique_ptr<BlockManagerPool> block_manager_pool_;
+  std::unique_ptr<KVCacheManager> kv_cache_manager_;
   ModelArgs model_args_;
 };
 
@@ -142,7 +142,7 @@ class BenchContinuousScheduler final : public ContinuousScheduler<> {
 
 // One engine + scheduler for the whole process. Google Benchmark invokes each
 // BM_* function several times per argument while sizing the run, and tearing
-// down a BlockManagerPool with the prefix cache enabled sleeps for seconds in
+// down a KVCacheManager with the prefix cache enabled sleeps for seconds in
 // PrefixCache's destructor; every iteration leaves the scheduler empty, so
 // sharing one instance is safe.
 class SchedulerFixture final {

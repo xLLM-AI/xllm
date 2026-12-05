@@ -64,6 +64,8 @@ message AddressInfo {
   // the ip address of worker process.
   string address = 1;
   int32 global_rank = 2;
+  // Linux boot ID and IPC namespace of a Fabric worker.
+  string ipc_namespace = 3;
 }
 
 message CommUniqueId {
@@ -89,6 +91,7 @@ service DistributeWorker {
   rpc AllocateKVCache (AllocateKVCacheRequest) returns (Status);
   rpc AllocateKVCacheWithTransfer(AllocateKVCacheRequest) returns (Status) {}
   rpc PullKVCache(PullKVCacheRequest) returns (Status) {}
+  rpc GetStoreKeyLayout(Empty) returns (StoreKeyLayout) {}
   rpc GetCacheInfo(Empty) returns (CacheInfo) {}
   rpc LinkCluster(ClusterInfo) returns (Status) {}
   rpc UnlinkCluster(ClusterInfo) returns (Status) {}

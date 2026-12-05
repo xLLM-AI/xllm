@@ -26,8 +26,8 @@ limitations under the License.
 
 namespace xllm {
 
-// Coordinates transfers prepared by the hierarchy cache pool. The pool owns
-// allocation, cache admission, and publication.
+// Dispatches prepared transfers to the workers of the selected DP group.
+// For batch-bound copies, worker acceptance precedes transfer completion.
 class KVTransferCoordinatorBase {
  public:
   virtual ~KVTransferCoordinatorBase() = default;
@@ -40,6 +40,12 @@ class KVTransferCoordinatorBase {
       uint32_t dp_rank,
       uint64_t batch_id,
       const std::vector<BlockTransferInfo>& block_transfer_info) = 0;
+
+  virtual std::vector<folly::SemiFuture<bool>> wait_for_host_writeback(
+      uint32_t /*dp_rank*/,
+      uint64_t /*batch_id*/) {
+    return {};
+  }
 
   virtual void prefetch_from_storage(
       uint32_t dp_rank,
