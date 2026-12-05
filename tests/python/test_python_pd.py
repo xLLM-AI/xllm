@@ -197,7 +197,9 @@ def test_model_records_each_event_after_its_layer(model_type: str, monkeypatch: 
         layer_synchronizer=_RecordingSynchronizer(trace),
     )
     with forward_context(context):
-        model(torch.tensor([1, 2]), torch.tensor([0, 1]))
+        tokens = torch.tensor([1, 2])
+        inputs = tokens if model_type == "mtp" else model.embed_tokens(tokens)
+        model(inputs, torch.tensor([0, 1]))
     assert trace == [(action, i) for i in range(layer_count) for action in ("compute", "event")]
 
 

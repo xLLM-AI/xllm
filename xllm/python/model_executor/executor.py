@@ -342,6 +342,7 @@ class ModelExecutor:
             graph_backend=graph_backend,
         )
 
+        execution_model = getattr(model, "runner_model", self.execution_model)
         self.eager_runner = EagerRunner(execution_model, self.attention_backend, device)
         # Context-Parallel: shard prefill sequences across the CP group. Decode
         # stays on the non-CP path (CP is prefill-only, eager-only in v1).

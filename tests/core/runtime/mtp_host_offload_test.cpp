@@ -640,6 +640,7 @@ TEST_F(MTPHostOffloadTest, UnifiedTransferRoundTripUsesSharedSynchronizer) {
   EXPECT_EQ(draft_input_params.parallel.layer_wise_load_synchronizer->size(),
             1U);
 
+  const ModelParamsView target_execution_params(target_input_params);
   for (uint32_t layer_index = 0; layer_index < 2; ++layer_index) {
     ASSERT_TRUE(target_input_params.parallel.synchronize_layer(layer_index));
   }
@@ -770,6 +771,7 @@ TEST_F(MTPHostOffloadTest, Dsv4DraftSkipsUnsupportedCompressedBlockTypes) {
   target_input_params.meta.requires_host_restore = true;
   worker.set_hierarchy_layer_synchronizer(target_input_params);
   EXPECT_FALSE(target_input_params.meta.requires_host_restore);
+  const ModelParamsView target_execution_params(target_input_params);
   for (uint32_t layer_index = 0; layer_index < 3; ++layer_index) {
     ASSERT_TRUE(target_input_params.parallel.synchronize_layer(layer_index));
   }

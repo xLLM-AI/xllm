@@ -134,9 +134,9 @@ TEST(Qwen35SharedStateTest, PreservesPrefixAcrossPrefillAndDecodeBranches) {
     ModelParamsView params = ModelInputSnapshot(LlmModelParams()).view();
     params.meta.batch_forward_type =
         prefill ? BatchForwardType::PREFILL : BatchForwardType::DECODE;
-    params.embedding.linear_state_ids = {write_slot};
-    params.embedding.linear_state_read_ids = {read_slot};
-    params.linear_state_validity_mask = {1};
+    params.cache_state_.linear_state_ids = {write_slot};
+    params.cache_state_.linear_state_read_ids = {read_slot};
+    params.cache_state_.linear_state_validity_mask = {1};
     params.parallel.query_start_loc = {0, length};
     const torch::Tensor hidden = weight({length, 64});
     const torch::Tensor expected =

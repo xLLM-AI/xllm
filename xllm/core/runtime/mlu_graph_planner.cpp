@@ -189,7 +189,7 @@ std::optional<GraphLayout> get_graph_layout(
            }))) {
     return std::nullopt;
   }
-  const auto& state_ids = params.embedding.linear_state_ids;
+  const auto& state_ids = params.cache_state_.linear_state_ids;
   if (grouped && (((state_required || !state_ids.empty()) &&
                    static_cast<int64_t>(state_ids.size()) != layout.num_reqs) ||
                   (layout.attention_row_query_len > 1 &&
@@ -205,8 +205,8 @@ std::optional<GraphLayout> get_graph_layout(
        attention.kv_seq_lens.numel() != num_attention_sequences ||
        attention.block_tables.size(/*dim=*/0) != num_attention_sequences ||
        attention.new_cache_slots.numel() != tokens ||
-       (params.embedding.linear_state_indices.defined() &&
-        params.embedding.linear_state_indices.numel() != layout.num_reqs))) {
+       (params.cache_state_.linear_state_indices.defined() &&
+        params.cache_state_.linear_state_indices.numel() != layout.num_reqs))) {
     return std::nullopt;
   }
   if (grouped) {
