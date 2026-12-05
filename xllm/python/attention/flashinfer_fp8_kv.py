@@ -33,7 +33,7 @@ if TYPE_CHECKING:
     from xllm.python.layers.attention import Attention
 
 
-class FlashInferNativeKVBackend(FlashInferBackend):
+class FlashInferFp8KVBackend(FlashInferBackend):
     def __init__(
         self,
         num_heads: int,

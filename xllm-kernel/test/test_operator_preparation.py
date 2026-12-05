@@ -147,7 +147,7 @@ assert all(callable(fn) for fn in (fused_recurrent_gated_delta_rule, fused_sigmo
 from xllm_kernel.platform import Platform, PlatformEnum
 from xllm_kernel.registry import KernelRegistry
 with patch.object(Platform, "enum", return_value=PlatformEnum.NPU):
-    from xllm_kernel.ops.kv_cache._triton import native_kv_writer
+    import xllm_kernel.ops.kv_cache._triton.write_fp8_kv
     from xllm_kernel.ops.quantization._triton import query_quantization
 assert not KernelRegistry.get().specs()
 """

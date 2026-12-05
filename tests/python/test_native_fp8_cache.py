@@ -27,7 +27,7 @@ from xllm.python.attention.backend import LayerCache
 from xllm.python.model_loader.quantized_weight_loader import load_kv_cache_scales
 
 if TYPE_CHECKING:
-    from xllm.python.attention.flashinfer_native_kv import FlashInferNativeKVBackend
+    from xllm.python.attention.flashinfer_fp8_kv import FlashInferFp8KVBackend
 
 
 _SM90 = torch.cuda.is_available() and torch.cuda.get_device_capability() == (9, 0)
@@ -47,24 +47,24 @@ from xllm.python import initialize_runtime
 
 initialize_runtime()
 from xllm_kernel.ops.positional_encoding import PARTIAL_ROTARY_EMBEDDING_OPERATION
-from xllm.python.attention.flashinfer_native_kv import FlashInferNativeKVBackend
+from xllm.python.attention.flashinfer_fp8_kv import FlashInferFp8KVBackend
 
 assert PARTIAL_ROTARY_EMBEDDING_OPERATION.prepared is not None
-assert "xllm_kernel.ops.kv_cache._triton.native_kv_writer" not in sys.modules
+assert "xllm_kernel.ops.kv_cache._triton.write_fp8_kv" not in sys.modules
 assert "xllm_kernel.ops.quantization._triton.query_quantization" not in sys.modules
 with pytest.raises(RuntimeError, match="Native FP8 KV.*prepared at startup with Triton"):
-    FlashInferNativeKVBackend(8, 1, 128, 0.125, 0, torch.device("cuda"), torch.bfloat16, "fp8_e4m3")
+    FlashInferFp8KVBackend(8, 1, 128, 0.125, 0, torch.device("cuda"), torch.bfloat16, "fp8_e4m3")
 """
     subprocess.run([sys.executable, "-c", script], check=True)
 
 
 @pytest.fixture
-def backend_type() -> type[FlashInferNativeKVBackend]:
+def backend_type() -> type[FlashInferFp8KVBackend]:
     pytest.importorskip("triton")
     pytest.importorskip("flashinfer")
-    from xllm.python.attention.flashinfer_native_kv import FlashInferNativeKVBackend
+    from xllm.python.attention.flashinfer_fp8_kv import FlashInferFp8KVBackend
 
-    return FlashInferNativeKVBackend
+    return FlashInferFp8KVBackend
 
 
 @pytest.mark.parametrize(
@@ -103,7 +103,7 @@ def test_invalid_checkpoint_scales(tmp_path: Path, scales: object) -> None:
 
 
 @pytest.fixture
-def storage_backend(backend_type: type[FlashInferNativeKVBackend]) -> FlashInferNativeKVBackend:
+def storage_backend(backend_type: type[FlashInferFp8KVBackend]) -> FlashInferFp8KVBackend:
     # Binding needs the workspace device, but does not allocate or launch CUDA kernels.
     backend = backend_type.__new__(backend_type)
     backend.head_dim = 256
@@ -119,7 +119,7 @@ def storage_backend(backend_type: type[FlashInferNativeKVBackend]) -> FlashInfer
     "device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not _SM90, reason="requires SM90"))]
 )
 def test_fp8_binding_preserves_storage_and_whole_page_copy(
-    storage_backend: FlashInferNativeKVBackend, device: str
+    storage_backend: FlashInferFp8KVBackend, device: str
 ) -> None:
     storage_backend._decode_workspace = torch.empty(0, device=device)
     owner_k = torch.zeros((3, 128, 4, 256), dtype=torch.float8_e4m3fn, device=device)
@@ -145,7 +145,7 @@ def test_fp8_binding_preserves_storage_and_whole_page_copy(
 
 
 @pytest.mark.parametrize("kind", ["bf16", "byte", "shape", "strides", "missing_value"])
-def test_fp8_binding_rejects_wrong_physical_storage(storage_backend: FlashInferNativeKVBackend, kind: str) -> None:
+def test_fp8_binding_rejects_wrong_physical_storage(storage_backend: FlashInferFp8KVBackend, kind: str) -> None:
     key = torch.zeros((2, 128, 4, 256), dtype=torch.float8_e4m3fn)
     if kind == "byte":
         key = key.view(torch.uint8)
@@ -161,9 +161,7 @@ def test_fp8_binding_rejects_wrong_physical_storage(storage_backend: FlashInferN
 
 
 @pytest.mark.parametrize("shape", [(2, 64, 4, 256), (3, 128, 4, 256)])
-def test_fp8_layers_must_share_page_geometry(
-    storage_backend: FlashInferNativeKVBackend, shape: tuple[int, ...]
-) -> None:
+def test_fp8_layers_must_share_page_geometry(storage_backend: FlashInferFp8KVBackend, shape: tuple[int, ...]) -> None:
     first = torch.zeros((2, 128, 4, 256), dtype=torch.float8_e4m3fn)
     other = torch.zeros(shape, dtype=torch.float8_e4m3fn)
     with pytest.raises(ValueError, match="same page geometry"):
@@ -175,7 +173,7 @@ def test_fp8_layers_must_share_page_geometry(
     [(0, 128, "nonempty resident pages"), (2, 0, "nonempty resident pages"), (2, 256, "XQA page size")],
 )
 def test_fp8_rejects_invalid_pages(
-    storage_backend: FlashInferNativeKVBackend, blocks: int, page_size: int, error: str
+    storage_backend: FlashInferFp8KVBackend, blocks: int, page_size: int, error: str
 ) -> None:
     key = torch.empty((blocks, page_size, 4, 256), dtype=torch.float8_e4m3fn)
     with pytest.raises(ValueError, match=error):
@@ -183,7 +181,7 @@ def test_fp8_rejects_invalid_pages(
 
 
 @pytest.mark.parametrize("cache_dtype", ["nvfp4", "mxfp4", "fp8_e5m2"])
-def test_backend_rejects_other_formats(backend_type: type[FlashInferNativeKVBackend], cache_dtype: str) -> None:
+def test_backend_rejects_other_formats(backend_type: type[FlashInferFp8KVBackend], cache_dtype: str) -> None:
     with pytest.raises(ValueError, match="fp8_e4m3"):
         backend_type(24, 4, 256, 0.0625, 0, torch.device("cuda"), torch.bfloat16, cache_dtype)
 
@@ -200,7 +198,7 @@ def test_backend_rejects_other_formats(backend_type: type[FlashInferNativeKVBack
     ],
 )
 def test_rejects_unsupported_attention_before_allocation(
-    backend_type: type[FlashInferNativeKVBackend],
+    backend_type: type[FlashInferFp8KVBackend],
     monkeypatch: pytest.MonkeyPatch,
     capability: tuple[int, int],
     heads: int,
@@ -279,7 +277,7 @@ def test_native_attention_matches_dense_reference(
 ) -> None:
     pytest.importorskip("triton")
     pytest.importorskip("flashinfer")
-    from xllm.python.attention.flashinfer_native_kv import FlashInferNativeKVBackend
+    from xllm.python.attention.flashinfer_fp8_kv import FlashInferFp8KVBackend
 
     # The first sequence crosses a page boundary. The second stays in one page.
     # Mixed prefill appends two queries and one decode token in a single call.
@@ -289,7 +287,7 @@ def test_native_attention_matches_dense_reference(
     (tmp_path / "config.json").write_text(
         json.dumps({"quantization_config": {"kv_cache_scales": {"k": k_scale, "v": v_scale}}})
     )
-    backend = FlashInferNativeKVBackend(
+    backend = FlashInferFp8KVBackend(
         heads,
         1,
         dim,

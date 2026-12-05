@@ -235,10 +235,10 @@ def _create_attention_backend(
         if cache_dtype == "fp8_e4m3":
             if graph_backend not in (*_DISABLED_GRAPH_BACKENDS, "cudagraphs"):
                 raise ValueError("Native FP8 KV supports eager execution and decode CUDA graphs")
-            from xllm.python.attention.flashinfer_native_kv import FlashInferNativeKVBackend
+            from xllm.python.attention.flashinfer_fp8_kv import FlashInferFp8KVBackend
             from xllm.python.model_loader.quantized_weight_loader import load_kv_cache_scales
 
-            return FlashInferNativeKVBackend(
+            return FlashInferFp8KVBackend(
                 num_heads=first_attention.num_heads,
                 num_kv_heads=first_attention.num_kv_heads,
                 head_dim=first_attention.head_dim,

@@ -71,7 +71,7 @@ WRITE_FP8_KV_OPERATION = Operation(
     WRITE_FP8_KV_CONTRACT,
     (
         BackendModule(
-            module="xllm_kernel.ops.kv_cache._triton.native_kv_writer",
+            module="xllm_kernel.ops.kv_cache._triton.write_fp8_kv",
             platform=PlatformEnum.CUDA,
             requires=("torch", "triton"),
             implementations=("cuda.triton.write_fp8_kv",),
@@ -83,7 +83,7 @@ CONVERT_XQA_PAGES_OPERATION = Operation(
     CONVERT_XQA_PAGES_CONTRACT,
     (
         BackendModule(
-            module="xllm_kernel.ops.kv_cache._triton.native_kv_writer",
+            module="xllm_kernel.ops.kv_cache._triton.write_fp8_kv",
             platform=PlatformEnum.CUDA,
             requires=("torch", "triton"),
             implementations=("cuda.triton.convert_xqa_pages",),
