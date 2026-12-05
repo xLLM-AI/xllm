@@ -27,6 +27,7 @@ limitations under the License.
 #include "core/kv_cache/storage/host_cache_layout.h"
 #include "core/kv_cache/storage/kv_cache_create_options.h"
 #include "core/kv_cache/transfer/kv_cache_store.h"
+#include "core/kv_cache/transfer/kv_store_backend.h"
 #include "core/platform/layer_synchronizer.h"
 #include "core/platform/stream_event.h"
 #include "core/util/tensor_helper.h"
@@ -65,49 +66,6 @@ class LoadEventSynchronizer final : public LayerSynchronizer {
   std::shared_ptr<LayerSynchronizer> source_;
   int64_t event_index_;
 };
-
-std::string make_store_local_hostname(const std::string& configured,
-                                      uint32_t worker_id) {
-  constexpr uint32_t kDefaultPort = 12345;
-  if (configured.empty()) {
-    return "127.0.0.1:" + std::to_string(kDefaultPort + worker_id);
-  }
-
-  std::string host = configured;
-  uint32_t port = kDefaultPort;
-  size_t host_end = std::string::npos;
-  size_t port_begin = std::string::npos;
-  const size_t bracket_end = configured.find("]:");
-  if (!configured.empty() && configured.front() == '[' &&
-      bracket_end != std::string::npos) {
-    host_end = bracket_end + 1;
-    port_begin = bracket_end + 2;
-  } else {
-    const size_t last_colon = configured.rfind(':');
-    const bool has_single_colon = last_colon != std::string::npos &&
-                                  configured.find(':') == last_colon &&
-                                  last_colon + 1 < configured.size();
-    if (has_single_colon) {
-      host_end = last_colon;
-      port_begin = last_colon + 1;
-    }
-  }
-  if (port_begin != std::string::npos) {
-    const std::string port_text = configured.substr(port_begin);
-    const bool numeric =
-        std::all_of(port_text.begin(), port_text.end(), [](char character) {
-          return character >= '0' && character <= '9';
-        });
-    if (numeric) {
-      port = static_cast<uint32_t>(std::stoul(port_text));
-      host = configured.substr(0, host_end);
-    }
-  }
-  CHECK_LE(worker_id, 65535U);
-  CHECK_LE(port, 65535U - worker_id)
-      << "Mooncake local endpoint port exceeds 65535.";
-  return host + ":" + std::to_string(port + worker_id);
-}
 
 }  // namespace
 
