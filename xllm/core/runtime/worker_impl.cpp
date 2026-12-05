@@ -168,8 +168,7 @@ LinearStateInputRows get_host_linear_state_rows(
   // logical row, so retain its repeated-row mask behavior.
   const int64_t cached_row_count = static_cast<int64_t>(cached_tokens.size());
   if (input_params.meta.batch_forward_type.is_decode() &&
-      !input_params.meta.is_multi_token_decode() &&
-      num_reqs > cached_row_count) {
+      input_params.meta.q_max_seq_len <= 1 && num_reqs > cached_row_count) {
     active_rows = cached_row_count;
   }
 #endif
@@ -205,9 +204,10 @@ LinearStateInputRows get_mlu_linear_state_rows(
       << sequence_rows << ", active_rows=" << active_rows
       << ", slot_rows=" << slot_rows;
   // Spec verification expands rows but keeps a sequence-scoped validity mask.
-  CHECK(
-      slot_rows == active_rows ||
-      (input_params.meta.is_multi_token_decode() && slot_rows == sequence_rows))
+  CHECK(slot_rows == active_rows ||
+        (slot_rows == sequence_rows &&
+         input_params.meta.batch_forward_type.is_decode() &&
+         input_params.meta.q_max_seq_len > 1))
       << "invalid MLU linear-state slot layout: sequence_rows=" << sequence_rows
       << ", active_rows=" << active_rows << ", slot_rows=" << slot_rows;
   return {cached_tokens, active_rows, /*empty_shard=*/false};
@@ -644,8 +644,7 @@ bool WorkerImpl::can_prepare_npu_graph_decode_input(
   return can_prepare_without_compute_stream_wait() &&
          enable_schedule_overlap() &&
          (meta.batch_forward_type.is_mixed() ||
-          (meta.batch_forward_type.is_decode() &&
-           !meta.is_multi_token_decode()));
+          (meta.batch_forward_type.is_decode() && meta.q_max_seq_len <= 1));
 }
 
 bool WorkerImpl::can_prepare_without_compute_stream_wait() const {
@@ -840,11 +839,12 @@ DpEpPaddingData WorkerImpl::build_dp_ep_padding_data(
 }
 
 void WorkerImpl::prepare_dp_ep_padding(const ModelParamsView& params) const {
-  params.parallel.dp_ep_padding_data =
-      build_dp_ep_padding_data(params.parallel.dp_global_token_nums,
-                               params.parallel.raw_dp_global_token_nums,
-                               params.meta.batch_forward_type.no_decode() ||
-                                   params.meta.is_multi_token_decode());
+  const auto& meta = params.meta;
+  params.parallel.dp_ep_padding_data = build_dp_ep_padding_data(
+      params.parallel.dp_global_token_nums,
+      params.parallel.raw_dp_global_token_nums,
+      meta.batch_forward_type.no_decode() ||
+          (meta.batch_forward_type.is_decode() && meta.q_max_seq_len > 1));
 }
 
 #endif
@@ -1046,9 +1046,10 @@ void WorkerImpl::prepare_work_before_execute(const Input& input,
     defined(USE_MUSA)
     ModelParamsView execution_params(params);
 #if defined(USE_NPU)
+    const auto& meta = params.meta;
     if (context_.get_model_args().enable_mla() &&
-        (params.meta.batch_forward_type.is_chunked_prefill() ||
-         params.meta.is_multi_token_decode())) {
+        (meta.batch_forward_type.is_chunked_prefill() ||
+         (meta.batch_forward_type.is_decode() && meta.q_max_seq_len > 1))) {
       prepare_mla_prefixcache_inputs(execution_params);
     }
 
@@ -1714,15 +1715,18 @@ void WorkerImpl::clear_hierarchy_kv_transfer() {
   hierarchy_kv_cache_store_key_component_.clear();
 }
 
-void WorkerImpl::set_hierarchy_layer_synchronizer(
-    LlmModelParams& input_params) {
+template <typename Params>
+void WorkerImpl::set_hierarchy_layer_synchronizer(Params& input_params) {
   CHECK(!input_params.meta.requires_host_restore ||
         hierarchy_kv_transfer_ != nullptr)
       << "Missing Host restore manager at batch_id="
       << input_params.meta.batch_id;
   if (hierarchy_kv_transfer_ != nullptr) {
     ModelParamsView execution_params(input_params);
-    hierarchy_kv_transfer_->set_layer_synchronizer(execution_params);
+    hierarchy_kv_transfer_->bind_load_synchronizer(
+        execution_params,
+        hierarchy_kv_cache_role_.value_or(
+            HierarchyKVTransfer::CacheRole::TARGET));
   }
 }
 
@@ -1853,24 +1857,14 @@ std::optional<ForwardOutput> WorkerImpl::step_for_schedule_overlap(
   return step_for_schedule_overlap_impl(input, prepare_sampling);
 }
 
-void WorkerImpl::set_hierarchy_layer_synchronizer(
-    VlmModelParams& input_params) {
-  CHECK(!input_params.meta.requires_host_restore ||
-        hierarchy_kv_transfer_ != nullptr)
-      << "Missing Host restore manager at batch_id="
-      << input_params.meta.batch_id;
-  if (hierarchy_kv_transfer_ != nullptr) {
-    ModelParamsView execution_params(input_params);
-    hierarchy_kv_transfer_->set_layer_synchronizer(execution_params);
-  }
-}
-
 template void build_dummy_forward_input(LlmForwardInput&,
                                         int32_t,
                                         const ModelContext&);
 template void build_dummy_forward_input(VlmForwardInput&,
                                         int32_t,
                                         const ModelContext&);
+template void WorkerImpl::set_hierarchy_layer_synchronizer(LlmModelParams&);
+template void WorkerImpl::set_hierarchy_layer_synchronizer(VlmModelParams&);
 template void WorkerImpl::prepare_schedule_overlap(const LlmForwardInput&);
 template void WorkerImpl::prepare_schedule_overlap(const VlmForwardInput&);
 template void WorkerImpl::finalize_no_sync_output(ForwardOutput&,

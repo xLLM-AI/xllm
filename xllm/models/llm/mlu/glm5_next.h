@@ -134,7 +134,7 @@ class Glm5NextModelImpl final
     std::optional<torch::Tensor> residual;
     layer::DsaTopkRelay topk_relay;
     for (size_t layer_id = 0; layer_id < layers_.size(); ++layer_id) {
-      if (!modified_input_params.synchronize_layer(
+      if (!modified_input_params.parallel.synchronize_layer(
               static_cast<uint32_t>(layer_id))) {
         return ModelOutput();
       }

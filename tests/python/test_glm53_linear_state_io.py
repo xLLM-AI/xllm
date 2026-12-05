@@ -148,8 +148,9 @@ def test_merged_spec_verify_uses_remapped_state_indices(
         linear_state_read_indices=per_row_indices.clone(),
         linear_state_write_indices=per_row_indices,
         has_initial_state=torch.tensor([1, 1], dtype=torch.int64),
-        is_prefill=True,
-        is_chunked_prefill=True,
+        is_prefill=False,
+        is_chunked_prefill=False,
+        num_requests=2,
         q_cu_seq_lens=torch.tensor([0, 2, 4], dtype=torch.int32),
         kv_seq_lens=torch.tensor([3, 4, 7, 8], dtype=torch.int32),
         num_accepted_tokens=torch.ones(2, dtype=torch.int32),
@@ -297,8 +298,9 @@ def test_chunked_spec_verify_does_not_fuse_gate(
         linear_state_read_indices=per_row_indices.clone(),
         linear_state_write_indices=per_row_indices,
         has_initial_state=torch.tensor([1, 1], dtype=torch.int64),
-        is_prefill=True,
-        is_chunked_prefill=True,
+        is_prefill=False,
+        is_chunked_prefill=False,
+        num_requests=2,
         q_cu_seq_lens=torch.tensor([0, 2, 4], dtype=torch.int32),
         kv_seq_lens=torch.tensor([3, 4, 7, 8], dtype=torch.int32),
         num_accepted_tokens=torch.ones(2, dtype=torch.int32),
@@ -336,7 +338,7 @@ def test_spec_verify_uses_combined_state_without_environment_flags(
     from xllm.python.attention import kda_linear_attention
 
     monkeypatch.setattr(kda_linear_attention, "in_acl_graph", lambda: in_graph)
-    backend = _backend_for_linear_cache(torch.zeros(4, 2, 6), torch.zeros(4, 1, 2, 2))
+    backend = _backend_for_linear_cache(torch.zeros(4, 5, 6), torch.zeros(16, 1, 2, 2))
     slots = torch.tensor([1, 3], dtype=torch.int32)
     total_rows = 2 * width
     backend._metadata = SimpleNamespace(
@@ -345,16 +347,13 @@ def test_spec_verify_uses_combined_state_without_environment_flags(
         linear_state_write_indices=None,
         has_initial_state=None,
         is_prefill=False,
-        is_chunked_prefill=chunked_verify,
-        is_target_verify=chunked_verify,
+        is_chunked_prefill=False,
+        num_requests=slots.numel(),
         max_query_len=2,
-        q_cu_seq_lens=torch.arange(
-            0, total_rows + 1, width if chunked_verify and not in_graph else 1, dtype=torch.int32
-        ),
+        q_cu_seq_lens=torch.arange(0, total_rows + 1, width if chunked_verify else 1, dtype=torch.int32),
         q_seq_lens=torch.full((2,), width, dtype=torch.int32),
         kv_seq_lens=torch.arange(total_rows, dtype=torch.int32) + 10,
         num_accepted_tokens=torch.ones(2, dtype=torch.int32),
-        expanded_decode_metadata=SimpleNamespace() if in_graph else None,
     )
     expected_output = torch.zeros(1, total_rows, 1, 2)
     verify_calls = []
@@ -363,7 +362,7 @@ def test_spec_verify_uses_combined_state_without_environment_flags(
         verify_calls.append(args)
         return expected_output
 
-    monkeypatch.setattr(backend, "_spec_verify", spec_verify)
+    monkeypatch.setattr(backend, "_decode_with_state_checkpoints", spec_verify)
     output = backend.execute_linear(
         torch.ones(1, 6, total_rows, dtype=torch.bfloat16),
         torch.ones(1, total_rows, 1),
@@ -373,13 +372,13 @@ def test_spec_verify_uses_combined_state_without_environment_flags(
 
     assert output is expected_output
     assert len(verify_calls) == 1
-    assert torch.equal(verify_calls[0][5], slots.to(torch.int64))
+    assert torch.equal(verify_calls[0][5], backend._metadata.linear_state_indices)
     assert not kda_test_environment
 
 
 def test_spec_verify_rejects_nonuniform_widths(kda_test_environment: list[dict]) -> None:
-    conv_cache = torch.ones(4, 2, 6)
-    ssm_cache = torch.ones(4, 1, 2, 2)
+    conv_cache = torch.ones(4, 5, 6)
+    ssm_cache = torch.ones(16, 1, 2, 2)
     backend = _backend_for_linear_cache(conv_cache, ssm_cache)
     backend._metadata = SimpleNamespace(
         linear_state_indices=torch.tensor([1, 1, 3, 3, 3], dtype=torch.int32),
@@ -387,11 +386,12 @@ def test_spec_verify_rejects_nonuniform_widths(kda_test_environment: list[dict])
         linear_state_write_indices=None,
         is_prefill=False,
         is_chunked_prefill=False,
+        num_requests=2,
         q_cu_seq_lens=torch.arange(6, dtype=torch.int32),
         expanded_decode_metadata=None,
     )
 
-    with pytest.raises(RuntimeError, match="uniform rows per sequence"):
+    with pytest.raises(ValueError, match="uniform rows per sequence"):
         backend.execute_linear(
             torch.ones(1, 6, 5, dtype=torch.bfloat16),
             torch.ones(1, 5, 1),
@@ -465,6 +465,7 @@ def _verify_metadata(slots: torch.Tensor, width: int) -> SimpleNamespace:
     per_row_slots = slots.repeat_interleave(width)
     return SimpleNamespace(
         linear_state_indices=per_row_slots,
+        num_requests=slots.numel(),
         is_prefill=False,
         is_chunked_prefill=False,
         q_cu_seq_lens=torch.arange(per_row_slots.numel() + 1, dtype=torch.int32),
@@ -536,7 +537,7 @@ def test_consecutive_verify_widths_preserve_accepted_state(
         )
         metadata = _verify_metadata(slots, width)
         metadata.num_accepted_tokens = accepted
-        output = backend._spec_verify(
+        output = backend._decode_with_state_checkpoints(
             torch.ones(1, 6, 2 * width, dtype=torch.bfloat16),
             torch.zeros(1, 2 * width, 1, 2),
             torch.ones(1, 2 * width, 1),
@@ -546,7 +547,6 @@ def test_consecutive_verify_widths_preserve_accepted_state(
             metadata,
             conv_cache,
             ssm_cache,
-            kda.recurrent_kda,
             0,
         )
 
@@ -566,7 +566,7 @@ def test_consecutive_verify_widths_preserve_accepted_state(
 
 def test_verify_rejects_width_above_capacity_before_mutation(kda_test_environment: list[dict]) -> None:
     conv_cache = torch.ones(4, 2, 6, dtype=torch.bfloat16)
-    ssm_cache = torch.ones(4, 1, 2, 2)
+    ssm_cache = torch.ones(16, 1, 2, 2)
     backend = _backend_for_linear_cache(conv_cache, ssm_cache)
     backend._metadata = _verify_metadata(torch.tensor([1, 3]), 5)
 
@@ -623,7 +623,7 @@ def test_checkpoint_indices_follow_forward_lifetime(
         kv_seq_lens=None,
         is_prefill=False,
         is_chunked_prefill=False,
-        is_target_verify=True,
+        num_requests=2,
         max_query_len=2,
         expanded_decode_metadata=None,
     )

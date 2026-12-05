@@ -22,10 +22,13 @@ from collections.abc import Sequence
 REQUEST_DECODE_WARMUP_CONTEXT_PAGES = 16
 
 
-def request_decode_kv_capacity_buckets(page_size: int, max_pages: int, query_width: int) -> tuple[int, ...]:
+def request_decode_kv_capacity_buckets(
+    page_size: int, max_pages: int, num_tokens: int, num_requests: int
+) -> tuple[int, ...]:
     """Cover the full request-row KV context with capacities, largest first."""
-    if any(type(value) is not int or value <= 0 for value in (page_size, max_pages, query_width)):
+    if any(type(value) is not int or value <= 0 for value in (page_size, max_pages, num_tokens, num_requests)):
         raise ValueError("Request-row decode graph page and query capacities must be positive integers")
+    query_width = num_tokens // num_requests
     minimum_pages = REQUEST_DECODE_WARMUP_CONTEXT_PAGES + (query_width + page_size - 1) // page_size
     pages = min(1 << (minimum_pages - 1).bit_length(), max_pages)
     buckets = [pages]
@@ -51,14 +54,17 @@ def kv_capacity_buckets(max_pages: int) -> tuple[int, ...]:
     return (*buckets, max_pages)
 
 
-def kv_capacity_bucket(kv_bounds: Sequence[int] | None, page_size: int, max_pages: int) -> int:
+def kv_capacity_bucket(
+    kv_bounds: Sequence[int] | None, page_size: int, buckets: tuple[int, ...], source_pages: int
+) -> int:
     """Select by scheduler-provided Host upper bounds without Device reads."""
     if type(page_size) is not int or page_size <= 0:
         raise ValueError("Graph page size must be positive")
-    buckets = kv_capacity_buckets(max_pages)
     if not kv_bounds or any(type(bound) is not int or bound <= 0 for bound in kv_bounds):
         raise ValueError("KV capacity selection requires positive Host KV upper bounds")
     required_pages = (max(kv_bounds) + page_size - 1) // page_size
-    if required_pages > max_pages:
+    if required_pages > buckets[-1]:
         raise ValueError("Host KV upper bound exceeds the full block-table capacity")
+    if required_pages > source_pages:
+        raise ValueError("Host KV upper bound exceeds the source block table")
     return next(pages for pages in buckets if pages >= required_pages)

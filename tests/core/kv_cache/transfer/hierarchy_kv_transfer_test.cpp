@@ -103,7 +103,7 @@ TEST(HierarchyKVTransferTest, RoundTripPublishesStrategyLayerReadyGranularity) {
   ModelParamsView missing(missing_storage);
   missing.meta.batch_id = kBatchId;
   missing.meta.requires_host_restore = true;
-  EXPECT_DEATH(transfer.set_layer_synchronizer(missing),
+  EXPECT_DEATH(transfer.bind_load_synchronizer(missing),
                "Missing Host restore handle");
 
   BlockTransferInfo offload_info(kSourceBlockId, /*dst_block_id=*/0);
@@ -120,20 +120,20 @@ TEST(HierarchyKVTransferTest, RoundTripPublishesStrategyLayerReadyGranularity) {
   ModelParamsView input_params(input_storage);
   input_params.meta.batch_id = kBatchId;
   input_params.meta.requires_host_restore = true;
-  transfer.set_layer_synchronizer(input_params);
+  transfer.bind_load_synchronizer(input_params);
   ASSERT_NE(input_params.parallel.layer_wise_load_synchronizer, nullptr);
   EXPECT_FALSE(input_params.meta.requires_host_restore);
   const auto synchronizer = input_params.parallel.layer_wise_load_synchronizer;
-  transfer.set_layer_synchronizer(input_params);
+  transfer.bind_load_synchronizer(input_params);
   EXPECT_EQ(input_params.parallel.layer_wise_load_synchronizer, synchronizer);
   EXPECT_FALSE(input_params.meta.requires_host_restore);
   missing.meta.batch_id = kBatchId;
-  EXPECT_DEATH(transfer.set_layer_synchronizer(missing),
+  EXPECT_DEATH(transfer.bind_load_synchronizer(missing),
                "Missing Host restore handle");
   EXPECT_EQ(input_params.parallel.layer_wise_load_synchronizer->size(), 2U);
   EXPECT_EQ(input_params.parallel.layers_per_event, 2U);
   for (uint32_t layer_index = 0; layer_index < kLayerCount; ++layer_index) {
-    ASSERT_TRUE(input_params.synchronize_layer(layer_index));
+    ASSERT_TRUE(input_params.parallel.synchronize_layer(layer_index));
   }
 
   for (KVCache& cache : caches) {
@@ -452,16 +452,18 @@ TEST(HierarchyKVTransferTest, FabricRestoresHybridTargetAndDraftCheckpoints) {
     ModelParamsView params(input);
     params.meta.batch_id = round;
     params.meta.requires_host_restore = true;
-    transfer.set_layer_synchronizer(params);
-    ASSERT_EQ(params.parallel.draft_load_event_index, 2u);
-    ASSERT_TRUE(params.synchronize_layer(0));
-    ASSERT_TRUE(params.synchronize_layer(1));
-    ASSERT_TRUE(params.synchronize_draft_layer());
-    ASSERT_TRUE(transfer.wait_for_load(round));
+    transfer.bind_load_synchronizer(params);
+    ASSERT_TRUE(params.parallel.synchronize_layer(/*layer_idx=*/0));
+    ASSERT_TRUE(params.parallel.synchronize_layer(/*layer_idx=*/1));
+    transfer.bind_load_synchronizer(
+        params, /*role=*/HierarchyKVTransfer::CacheRole::DRAFT);
+    ASSERT_NE(params.parallel.layer_wise_load_synchronizer, nullptr);
+    ASSERT_TRUE(params.parallel.synchronize_layer(/*layer_idx=*/0));
     for (size_t role = 0; role < slots.size(); ++role) {
       EXPECT_TRUE(torch::equal(slots[role].cpu(), expected[role]))
           << "role=" << role << ", round=" << round;
     }
+    ASSERT_TRUE(transfer.wait_for_load(round));
   }
 }
 
@@ -638,8 +640,8 @@ TEST_P(HierarchyIndexerTransferTest,
   ModelParamsView input_params(input_storage);
   input_params.meta.batch_id = kBatchId;
   input_params.meta.requires_host_restore = true;
-  transfer.set_layer_synchronizer(input_params);
-  ASSERT_TRUE(input_params.synchronize_layer(0));
+  transfer.bind_load_synchronizer(input_params);
+  ASSERT_TRUE(input_params.parallel.synchronize_layer(/*layer_idx=*/0));
   ASSERT_EQ(device.synchronize_default_stream(), 0);
 
   EXPECT_TRUE(

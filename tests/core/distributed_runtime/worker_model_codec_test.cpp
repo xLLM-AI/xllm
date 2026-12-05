@@ -113,7 +113,8 @@ TYPED_TEST(WorkerModelTokenCodecTest,
   ASSERT_EQ(decoded.outputs[0].mm_embeddings.size(), 1);
   EXPECT_TRUE(torch::equal(decoded.outputs[0].mm_embeddings[0],
                            source.sample_output.mm_embeddings[0][0]));
-  EXPECT_EQ(decoded.outputs[0].speculative_token_stats.accepted_tokens, 1);
+  EXPECT_EQ(
+      decoded.outputs[0].speculative_token_stats.num_accepted_draft_tokens_, 1);
   EXPECT_EQ(decoded.outputs[1].speculative_token_stats.proposed_tokens, 3);
   EXPECT_EQ(decoded.prepared_token, 42);
   EXPECT_EQ(decoded.expert_load_data, (std::vector<int64_t>{9}));
@@ -258,7 +259,8 @@ TYPED_TEST(WorkerModelTokenCodecTest,
   EXPECT_EQ(token.top_tokens, (std::vector<int64_t>{9}));
   EXPECT_EQ(token.top_logprobs, (std::vector<float>{-1.5f}));
   EXPECT_EQ(token.embeddings, (std::vector<float>{5.0f}));
-  EXPECT_EQ(decoded.outputs[1].speculative_token_stats.accepted_tokens, 2);
+  EXPECT_EQ(
+      decoded.outputs[1].speculative_token_stats.num_accepted_draft_tokens_, 2);
   for (size_t output_idx = 0; output_idx < decoded.outputs.size();
        ++output_idx) {
     ASSERT_EQ(decoded.outputs[output_idx].mm_embeddings.size(), 1);

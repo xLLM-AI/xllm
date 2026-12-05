@@ -158,8 +158,8 @@ class DenseDcpMetadataBuilder:
         return query_ends, local_lengths, empty_rows, any(global_lengths)
 
     def _local_slots(self, input_batch: InputBatch, metadata: AttentionMetadata) -> torch.Tensor:
-        if getattr(metadata, "is_target_verify", False):
-            raise NotImplementedError("Dense DCP attention does not support speculative verification")
+        if getattr(metadata, "expanded_decode_metadata", None) is not None:
+            raise NotImplementedError("Dense DCP requires request-aligned KV rows")
         if not metadata.has_kv_shard:
             raise RuntimeError("Dense DCP requires upstream KV-shard metadata")
         if int(metadata.kv_split_size) != self._dcp_size or int(metadata.kv_split_rank) != self._dcp_rank:

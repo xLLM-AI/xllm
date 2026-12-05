@@ -22,10 +22,6 @@ from typing import TYPE_CHECKING, Protocol, TypeGuard
 
 import torch
 
-from xllm.python.attention.expanded_decode_metadata import (
-    ExpandedDecodeMetadataLike,
-)
-
 if TYPE_CHECKING:
     from xllm.python.layers.attention import Attention
     from xllm.python.layers.kda import KdaForgetGate
@@ -713,33 +709,14 @@ def normalize_layer_caches(caches: Sequence[LayerCacheInput]) -> list[LayerCache
     return normalized
 
 
-@dataclass(frozen=True, slots=True)
-class LinearVerifyGraphInputs:
-    """Stable request checkpoints and token layout for recurrent graphs.
-
-    Packed verifiers consume cu_seqlens without dense token maps. Dense
-    verifiers use the two maps, whose missing entries select appended zero
-    rows. The graph refreshes values, never shapes or storage, before layers
-    consume this descriptor.
-    """
-
-    state_indices: torch.Tensor
-    num_accepted_tokens: torch.Tensor
-    query_width: int
-    packed_to_dense: torch.Tensor | None = None
-    dense_to_packed: torch.Tensor | None = None
-    cu_seqlens: torch.Tensor | None = None
-
-
 class ExecutionMetadataSource(Protocol):
+    num_requests: int
     slot_mapping: torch.Tensor
     q_cu_seq_lens: torch.Tensor | None
     q_cu_seq_lens_host_values: list[int] | None
     q_seq_lens_host: torch.Tensor | None
     linear_state_indices: torch.Tensor | None
-    linear_verify_graph: LinearVerifyGraphInputs | None
     linear_state_read_indices: torch.Tensor | None
-    linear_state_write_indices: torch.Tensor | None
     num_accepted_tokens: torch.Tensor | None
     num_accepted_tokens_host_values: Sequence[int]
     has_initial_state: torch.Tensor | None
@@ -748,9 +725,6 @@ class ExecutionMetadataSource(Protocol):
     is_chunked_prefill: bool
     is_mixed: bool
     is_dummy: bool
-
-    @property
-    def is_target_verify(self) -> bool: ...
 
 
 class AttentionMetadata(ExecutionMetadataSource, Protocol):
@@ -786,12 +760,10 @@ class AttentionMetadata(ExecutionMetadataSource, Protocol):
     dsa_graph_mode: bool
     kpool_query_lens: Sequence[int]
     raw_dp_execution_token_counts: Sequence[int]
-    dp_global_sequence_nums: Sequence[int]
     # Host-planned logical KV lengths, including the query; empty ranks keep zero.
     dp_global_kv_max_seq_lens: Sequence[int]
     dp_is_decode: Sequence[int]
     q_seq_lens: torch.Tensor | None
-    expanded_decode_metadata: ExpandedDecodeMetadataLike
     local_slot_mapping: torch.Tensor | None
     kv_split_size: int
     kv_split_rank: int
@@ -816,9 +788,9 @@ def resolve_linear_state_io_indices(
             f"read={tuple(read_indices.shape)}, write={tuple(write_indices.shape)}"
         )
     is_prefill = metadata.is_prefill or metadata.is_chunked_prefill
-    if not is_prefill or getattr(metadata, "is_target_verify", False):
+    if not is_prefill:
         if not torch.equal(read_indices, write_indices):
-            raise RuntimeError("linear-state read/write separation is only supported for non-speculative prefill")
+            raise RuntimeError("linear-state read/write separation is only supported when extending the prefix")
         # Canonicalize equal metadata to one object. Hot-path state users can
         # then skip an otherwise redundant snapshot and self-copy.
         return write_indices, write_indices
@@ -897,8 +869,7 @@ class AttentionBackend(ABC):
         return ()
 
     @property
-    def supports_linear_spec_verify_graph(self) -> bool:
-        """Whether expanded speculative verification can capture linear state."""
+    def supports_paged_decode_with_checkpoints(self) -> bool:
         return False
 
     def prepare_metadata(self, metadata: AttentionMetadata) -> object:

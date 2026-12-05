@@ -155,10 +155,10 @@ class VmmHierarchyKVTransferTest : public ::testing::Test {
     ASSERT_EQ(transfer.transfer_kv_blocks(kBatchId, {load_info}), 1U);
     ModelParamsView input_params = ModelInputSnapshot(LlmModelParams()).view();
     input_params.meta.batch_id = kBatchId;
-    transfer.set_layer_synchronizer(input_params);
+    transfer.bind_load_synchronizer(input_params);
     ASSERT_NE(input_params.parallel.layer_wise_load_synchronizer, nullptr);
     for (int64_t layer = 0; layer < kLayerCount; ++layer) {
-      ASSERT_TRUE(input_params.synchronize_layer(layer));
+      ASSERT_TRUE(input_params.parallel.synchronize_layer(layer));
     }
     ASSERT_TRUE(transfer.wait_for_load(kBatchId));
     ASSERT_EQ(device_.synchronize_default_stream(), 0);

@@ -54,10 +54,7 @@ from xllm.python.attention.expanded_decode_metadata import (
 )
 from xllm.python.attention.mla_index_context import is_compact_kpool_tail
 from xllm.python.attention.npu_paged_attention import NpuPagedAttentionBackend
-from xllm.python.attention.paged_kv_metadata import (
-    build_row_aligned_paged_kv_metadata,
-    is_row_aligned_paged_kv,
-)
+from xllm.python.attention.paged_kv_metadata import build_row_aligned_paged_kv_metadata
 from xllm.python.model_executor.forward_context import (
     AclGraphBufferPool,
     AclGraphExecutionState,
@@ -93,7 +90,7 @@ class DecodeAclGraphMetadata:
     paged_kv_indices: torch.Tensor
     paged_kv_last_page_len: torch.Tensor
     kv_cu_seq_lens: torch.Tensor | None = None
-    token_capacity_bucket: int | None = None
+    token_capacity_bucket: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,9 +104,10 @@ class DecodeAclGraphPreparation:
     metadata: AttentionMetadata
     # Physical token rows after padding, including every row of a draft block.
     padded_batch_size: int
-    expanded: ExpandedDecodeMetadata | None = None
     decode_metadata: DecodeAclGraphMetadata | None = None
-    request_page_capacity: int = 0
+    page_capacity: int = 0
+    padded_num_requests: int | None = None
+    kpool_query_lens: tuple[int, ...] = ()
 
 
 def _same_npu_stream(lhs: object, rhs: object) -> bool:
@@ -119,13 +117,6 @@ def _same_npu_stream(lhs: object, rhs: object) -> bool:
     lhs_id = getattr(lhs, "npu_stream", None)
     rhs_id = getattr(rhs, "npu_stream", None)
     return lhs_id is not None and rhs_id is not None and lhs_id == rhs_id
-
-
-def _uniform_span_width(spans: tuple[int, ...]) -> int | None:
-    """Return the single span length when every entry matches, else None."""
-    if not spans or spans[0] <= 0 or any(length != spans[0] for length in spans):
-        return None
-    return spans[0]
 
 
 class _DsaGraphMetadataView:
@@ -204,7 +195,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
         self._has_linear_cache = False
         self._uses_compressed_kpool_tail = False
         self._graphs: dict[_GraphKey | int, AclGraphEntry] = {}
-        self._startup_batch_shapes: set[tuple[int, bool]] = set()
+        self._startup_batch_shapes: set[tuple[int, int | None]] = set()
         self._dp_graph_variants: dict[_GraphKey, int] = {}
         self._enable_mega_moe_token_mask = enable_mega_moe_token_mask
         self._paged_kv_indices_buffer: torch.Tensor | None = None
@@ -352,62 +343,71 @@ class DecodeAclGraphRunner(AclGraphRunner):
         The caller owns this result for one execution only. Keep it local to
         that call so scheduler updates are decoded again on the next step.
         """
+        if input_ids.dim() != 1:
+            return None
+        batch_size = input_ids.numel()
+        if mtp_topk_indices is not None and (mtp_topk_indices.dim() < 2 or mtp_topk_indices.shape[0] != batch_size):
+            raise ValueError(
+                "MTP top-k indices must have one leading row per decode token "
+                f"(got shape={tuple(mtp_topk_indices.shape)}, rows={batch_size})"
+            )
+        if input_embedding is not None and input_embedding.shape[0] != batch_size:
+            return None
         if is_graph_warmup and self.captures_kv_writes:
             self._capture_kv_write_variants(metadata)
-        if metadata.is_prefill or input_ids.dim() != 1:
+        if metadata.is_prefill:
             return None
-        is_target_verify = getattr(metadata, "is_target_verify", False)
-        if not is_target_verify and getattr(self.attention_backend, "group_infos", None) is None:
+        num_requests = getattr(metadata, "num_requests", 0)
+        group_infos = getattr(self.attention_backend, "group_infos", None)
+        if group_infos is None and getattr(metadata, "expanded_decode_metadata", None) is None:
             kv_seq_lens = getattr(metadata, "kv_seq_lens", None)
             if not getattr(metadata, "is_causal", True) or (
-                kv_seq_lens is not None and kv_seq_lens.numel() != input_ids.numel()
+                kv_seq_lens is not None and kv_seq_lens.numel() != batch_size
             ):
-                return self._prepare_request_execution(input_ids, metadata, input_embedding, mtp_topk_indices)
-        metadata = self._normalize_dsa_metadata(metadata)
+                if metadata.is_chunked_prefill or input_embedding is not None or mtp_topk_indices is not None:
+                    return None
+                return self._prepare_request_execution(batch_size, metadata)
         if not getattr(self.attention_backend, "moe_graph_capturable", True):
+            return None
+        metadata = self._normalize_dsa_metadata(metadata)
+        if group_infos is not None and len(getattr(metadata, "multi_block_tables", ()) or ()) < len(group_infos):
             return None
         try:
             expanded_view = resolve_expanded_decode_metadata(metadata, block_size=self._logical_page_size)
-            if expanded_view is None and is_target_verify:
-                expanded_view = self._verify_view_from_token_rows(metadata)
-                if expanded_view is None:
-                    return None
         except RuntimeError:
             return None
-        is_expanded_spec_verify = expanded_view is not None
-        builder_supports_verify = is_expanded_spec_verify and any(
-            getattr(builder, "supports_linear_spec_verify_graph", False) for builder in self.execution_metadata_builders
-        )
-        if is_expanded_spec_verify:
-            if not builder_supports_verify and (
+        grouped_tokens = expanded_view is not None or 0 < num_requests < batch_size
+        query_lens = getattr(metadata, "q_seq_lens_host", None) if grouped_tokens else None
+        if not num_requests and query_lens is not None:
+            num_requests = query_lens.numel()
+        checkpoint_stride = None
+        if grouped_tokens:
+            checkpoint_stride = next(
+                (
+                    stride
+                    for builder in self.execution_metadata_builders
+                    if (stride := getattr(builder, "decode_graph_checkpoint_stride", None)) is not None
+                ),
+                None,
+            )
+            if checkpoint_stride is None and (
                 self._shared_kv_layout() is not None
+                or (self.attention_backend.is_mla and not self._has_linear_cache and expanded_view is None)
                 or (
                     self._has_linear_cache
                     and not self.attention_backend.is_mla
-                    and not self.attention_backend.supports_linear_spec_verify_graph
+                    and not self.attention_backend.supports_paged_decode_with_checkpoints
                 )
             ):
                 return None
         elif metadata.is_chunked_prefill:
             return None
 
-        batch_size = input_ids.numel()
         padded_batch_size = self._padded_batch_size(batch_size, metadata)
         if padded_batch_size is None:
             return None
 
-        # Physical KV capacity can limit startup shapes. Draft prefix steps
-        # also flatten multiple rows per request, so the largest warmed row
-        # count does not imply coverage of smaller shapes. Select eager for
-        # unsupported shapes before execution; missing variants still fail.
-        if (
-            self._kv_capacity_graphs
-            and not is_graph_warmup
-            and (padded_batch_size, is_expanded_spec_verify) not in self._startup_batch_shapes
-        ):
-            return None
-
-        def reject_layout(reason: str) -> None:
+        def reject_layout(reason: str) -> DecodeAclGraphPreparation | None:
             if self.dp_size > 1:
                 raise RuntimeError(f"DP decode graph layout is incompatible: {reason}")
             return None
@@ -419,64 +419,62 @@ class DecodeAclGraphRunner(AclGraphRunner):
         if self._max_capture_tokens is not None and padded_batch_size > self._max_capture_tokens:
             return None
 
-        if is_expanded_spec_verify:
-            try:
-                expanded_query_lens = self._expanded_query_lens(metadata)
-            except RuntimeError:
-                return reject_layout("expanded verify query lengths are not host-resident")
-            query_width = _uniform_span_width(expanded_query_lens)
-            if query_width is None:
-                return reject_layout("expanded verify query lengths are not uniform")
-            if builder_supports_verify and query_width != self.num_decode_tokens_per_req:
-                reject_layout("expanded verify query lengths do not match the configured width")
-                return None
-            if len(expanded_query_lens) * query_width != batch_size:
-                return reject_layout("expanded verify query lengths do not cover the decode batch")
-            if padded_batch_size % query_width != 0:
-                return reject_layout(
-                    f"expanded verify bucket {padded_batch_size} is not divisible by width {query_width}"
-                )
-        if mtp_topk_indices is not None:
-            if mtp_topk_indices.dim() < 2 or mtp_topk_indices.shape[0] != batch_size:
-                raise ValueError(
-                    "MTP top-k indices must have one leading row per decode token "
-                    f"(got shape={tuple(mtp_topk_indices.shape)}, rows={batch_size})"
-                )
-        if input_embedding is not None and input_embedding.shape[0] != batch_size:
+        padded_num_requests = None
+        if grouped_tokens:
+            if not num_requests:
+                return reject_layout("token KV rows require a logical request count")
+            query_width, remainder = divmod(batch_size, num_requests)
+            if remainder or (
+                query_lens is not None
+                and query_lens.numel() == num_requests
+                and (query_lens.device.type != "cpu" or any(length != query_width for length in query_lens.tolist()))
+            ):
+                return reject_layout("decode requires uniform request widths covering every input token")
+            if checkpoint_stride is not None and query_width != checkpoint_stride:
+                return reject_layout("decode request width does not match the checkpoint stride")
+            padded_num_requests, remainder = divmod(padded_batch_size, query_width)
+            if remainder:
+                return reject_layout(f"decode bucket {padded_batch_size} is not divisible by width {query_width}")
+        if (
+            self._kv_capacity_graphs
+            and not is_graph_warmup
+            and (padded_batch_size, padded_num_requests) not in self._startup_batch_shapes
+        ):
             return None
+
+        try:
+            kpool_query_lens = self._padded_kpool_query_lens(metadata, batch_size, padded_batch_size)
+        except RuntimeError as error:
+            return reject_layout(str(error))
         try:
             decode_metadata = self._decode_metadata(metadata, expanded_view)
-            compatible = self._has_compatible_decode_metadata(input_ids, metadata, decode_metadata, expanded_view)
+            compatible = self._has_compatible_decode_metadata(input_ids, metadata, decode_metadata, grouped_tokens)
         except RuntimeError:
             if self.dp_size > 1:
                 raise
             return None
         if not compatible:
             return None
-        if getattr(metadata, "kpool_query_lens", ()):
-            # Same invariants as the capture path in _padded_kpool_query_lens;
-            # reject instead of raising so admission can fall back to eager.
-            try:
-                self._padded_kpool_query_lens(metadata, batch_size, padded_batch_size)
-            except RuntimeError as error:
-                return reject_layout(str(error))
-        group_infos = getattr(self.attention_backend, "group_infos", None)
-        if group_infos is not None:
-            source_tables = list(getattr(metadata, "multi_block_tables", ()) or ())
-            if not source_tables or len(source_tables) < len(group_infos):
-                return None
         granularity = int(getattr(self.attention_backend, "graph_token_capacity_granularity", 0) or 0)
-        if granularity:
-            bucket = self._token_capacity_bucket(metadata, decode_metadata, expanded_view)
-            if bucket <= 0:
-                return None
-            if bucket > (self.max_model_len + granularity - 1) // granularity:
-                return None
+        if granularity and not (
+            0 < decode_metadata.token_capacity_bucket <= (self.max_model_len + granularity - 1) // granularity
+        ):
+            return None
+        page_capacity = 0
+        if self._kv_capacity_graphs:
+            page_capacity = kv_capacity_bucket(
+                decode_metadata.kv_seq_lens_host_values,
+                self._logical_page_size,
+                self._capacity_tiers(),
+                decode_metadata.block_table.shape[1],
+            )
         return DecodeAclGraphPreparation(
             metadata=metadata,
             padded_batch_size=padded_batch_size,
-            expanded=expanded_view,
             decode_metadata=decode_metadata,
+            page_capacity=page_capacity,
+            padded_num_requests=padded_num_requests,
+            kpool_query_lens=kpool_query_lens,
         )
 
     def _normalize_dsa_metadata(
@@ -556,16 +554,16 @@ class DecodeAclGraphRunner(AclGraphRunner):
         batch_size = max(execution_counts) if execution_counts is not None else local_token_count
         if not 0 < batch_size <= self.max_batch:
             return None
-        if execution_counts and execution_counts[self.dp_rank] != local_token_count:
+        if execution_counts is not None and execution_counts[self.dp_rank] != local_token_count:
             raise RuntimeError(
                 "DP execution token count does not match the local input: "
                 f"rank={self.dp_rank}, rows={local_token_count}, counts={execution_counts}"
             )
-        if self._has_linear_cache and getattr(metadata, "is_target_verify", False):
-            # Recurrent verify buckets must contain complete requests.
-            width = self.num_decode_tokens_per_req
-            if local_token_count <= 0 or local_token_count % width or batch_size % width:
-                raise ValueError("linear verify graph requires complete fixed-width requests")
+        num_requests = getattr(metadata, "num_requests", 0)
+        if self._has_linear_cache and 0 < num_requests < local_token_count:
+            width, remainder = divmod(local_token_count, num_requests)
+            if remainder or (execution_counts is not None and any(count % width for count in execution_counts)):
+                raise ValueError("linear decode graph requires complete fixed-width requests")
             if self._enable_decode_no_padding:
                 return batch_size
             return min(_decode_bucket(batch_size // width), self.max_batch // width) * width
@@ -585,23 +583,33 @@ class DecodeAclGraphRunner(AclGraphRunner):
         expanded: ExpandedDecodeMetadata | None = None,
     ) -> DecodeAclGraphMetadata:
         """Return per-row KV and paging metadata for decode graph replay."""
-        block_table = expanded.block_table if expanded is not None else metadata.block_table
-        if block_table is None:
-            multi_block_tables = getattr(metadata, "multi_block_tables", ()) or ()
-            block_table = multi_block_tables[0] if multi_block_tables else None
-        kv_seq_lens = expanded.kv_seq_lens if expanded is not None else metadata.kv_seq_lens
-        kv_seq_lens_host_values = (
-            expanded.kv_seq_lens_host_values
-            if expanded is not None
-            else getattr(metadata, "kv_seq_lens_host_values", None)
-        )
-        if block_table is None or kv_seq_lens is None:
-            raise RuntimeError("decode graph requires block and KV metadata")
-        if block_table.dim() != 2:
-            raise RuntimeError("decode block_table must be two-dimensional")
+        source = metadata if expanded is None else expanded
+        if expanded is None:
+            block_table = metadata.block_table
+            kv_seq_lens = metadata.kv_seq_lens
+            if block_table is None:
+                multi_block_tables = getattr(metadata, "multi_block_tables", ()) or ()
+                block_table = multi_block_tables[0] if multi_block_tables else None
+            if block_table is None or kv_seq_lens is None:
+                raise RuntimeError("decode graph requires block and KV metadata")
+            if block_table.dim() != 2:
+                raise RuntimeError("decode block_table must be two-dimensional")
+            if kv_seq_lens.shape != (block_table.shape[0],):
+                raise RuntimeError("decode kv_seq_lens must contain one value per metadata row")
+        else:
+            block_table, kv_seq_lens = expanded.block_table, expanded.kv_seq_lens
         row_count = block_table.shape[0]
-        if kv_seq_lens.dim() != 1 or kv_seq_lens.numel() != row_count:
-            raise RuntimeError("decode kv_seq_lens must contain one value per metadata row")
+        kv_seq_lens_host_values = getattr(source, "kv_seq_lens_host_values", None)
+        granularity = int(getattr(self.attention_backend, "graph_token_capacity_granularity", 0) or 0)
+        capacity_bucket = 0
+        if granularity:
+            if self.dp_size > 1:
+                max_ctx = max(getattr(metadata, "dp_global_kv_max_seq_lens", None) or (), default=0)
+            elif kv_seq_lens_host_values:
+                max_ctx = max(kv_seq_lens_host_values)
+            else:
+                max_ctx = int(kv_seq_lens.max().item()) if row_count else 0
+            capacity_bucket = (max_ctx + granularity - 1) // granularity
         if getattr(self.attention_backend, "is_mla", False) and not getattr(
             self.attention_backend, "requires_host_kv_lengths", False
         ):
@@ -613,176 +621,76 @@ class DecodeAclGraphRunner(AclGraphRunner):
             kv_seq_lens_host_values = None
         elif not kv_seq_lens_host_values:
             raise RuntimeError("decode graph requires scheduler-provided host KV lengths")
-        elif len(kv_seq_lens_host_values) != row_count:
+        elif expanded is None and len(kv_seq_lens_host_values) != row_count:
             raise RuntimeError("decode kv_seq_lens_host_values must contain one value per metadata row")
 
-        paged_kv_indptr = (
-            expanded.paged_kv_indptr if expanded is not None else getattr(metadata, "paged_kv_indptr", None)
-        )
-        paged_kv_indices = (
-            expanded.paged_kv_indices if expanded is not None else getattr(metadata, "paged_kv_indices", None)
-        )
-        paged_kv_last_page_len = (
-            expanded.paged_kv_last_page_len
-            if expanded is not None
-            else getattr(metadata, "paged_kv_last_page_len", None)
-        )
-        if paged_kv_indptr is None or paged_kv_indices is None or paged_kv_last_page_len is None:
-            raise RuntimeError("decode graph requires paged KV metadata")
-        # Speculative row builders provide row-aligned paging through the
-        # regular attention metadata. Keep the fallback for older producers,
-        # but steady-state replay reuses the packed tensors without Python
-        # loops or extra H2D copies.
-        if expanded is None and not is_row_aligned_paged_kv(paged_kv_indptr, paged_kv_last_page_len, row_count):
-            block_table = block_table.to(device=kv_seq_lens.device, dtype=torch.int32).contiguous()
+        paged_kv_indptr = getattr(source, "paged_kv_indptr", None)
+        paged_kv_indices = getattr(source, "paged_kv_indices", None)
+        paged_kv_last_page_len = getattr(source, "paged_kv_last_page_len", None)
+        needs_paging = False
+        if expanded is None:
+            if paged_kv_indptr is None or paged_kv_indices is None or paged_kv_last_page_len is None:
+                raise RuntimeError("decode graph requires paged KV metadata")
+            needs_paging = paged_kv_indptr.shape != (row_count + 1,) or paged_kv_last_page_len.shape != (row_count,)
+            if not needs_paging and (paged_kv_indices.ndim != 1 or not paged_kv_indices.numel()):
+                raise RuntimeError("decode paged_kv_indices must be a non-empty flat page list")
+        block_table = block_table.to(device=kv_seq_lens.device, dtype=torch.int32).contiguous()
+        if needs_paging:
             paged_kv_indptr, paged_kv_indices, paged_kv_last_page_len = build_row_aligned_paged_kv_metadata(
                 block_table, kv_seq_lens_host_values, self._logical_page_size
             )
-        if paged_kv_last_page_len.shape != (row_count,):
-            raise RuntimeError("decode paged_kv_last_page_len must contain one value per metadata row")
-        if paged_kv_indptr.shape != (row_count + 1,):
-            raise RuntimeError(
-                "decode paged_kv_indptr must contain one offset per metadata row plus the terminal offset"
-            )
-        if paged_kv_indices.dim() != 1 or paged_kv_indices.numel() == 0:
-            raise RuntimeError("decode paged_kv_indices must be a non-empty flat page list")
         return DecodeAclGraphMetadata(
-            block_table=block_table.to(device=kv_seq_lens.device, dtype=torch.int32).contiguous(),
-            kv_seq_lens=kv_seq_lens.to(torch.int32),
+            block_table=block_table,
+            kv_seq_lens=kv_seq_lens if expanded is not None else kv_seq_lens.to(torch.int32),
             kv_seq_lens_host_values=kv_seq_lens_host_values,
             paged_kv_indptr=paged_kv_indptr,
             paged_kv_indices=paged_kv_indices,
             paged_kv_last_page_len=paged_kv_last_page_len,
             kv_cu_seq_lens=None if expanded is not None else metadata.kv_cu_seq_lens,
+            token_capacity_bucket=capacity_bucket,
         )
-
-    def _verify_view_from_token_rows(self, metadata: AttentionMetadata) -> ExpandedDecodeMetadata | None:
-        if self.attention_backend.is_mla and not self._has_linear_cache:
-            return None
-        kv_rows, block_table_rows = metadata.kv_seq_lens, metadata.block_table
-        query_ends = metadata.q_cu_seq_lens
-        width = self.num_decode_tokens_per_req
-        if metadata.is_prefill or metadata.is_chunked_prefill or kv_rows is None or block_table_rows is None:
-            return None
-        rows = kv_rows.numel()
-        if (
-            width <= 1
-            or rows < width
-            or rows % width
-            or rows != metadata.slot_mapping.numel()
-            or kv_rows.ndim != 1
-            or block_table_rows.ndim != 2
-            or block_table_rows.shape[0] != rows
-            or (query_ends is not None and query_ends.numel() not in (rows, rows + 1))
-        ):
-            return None
-        kv_rows = kv_rows.to(torch.int32)
-        block_table_rows = block_table_rows.to(torch.int32).contiguous()
-        host_values = getattr(metadata, "kv_seq_lens_host_values", None)
-        if host_values is not None and len(host_values) != kv_rows.numel():
-            raise RuntimeError("expanded decode host KV lengths must match token rows")
-        paged_kv_indptr = metadata.paged_kv_indptr
-        paged_kv_indices = getattr(metadata, "paged_kv_indices", None)
-        paged_kv_last_page_len = metadata.paged_kv_last_page_len
-        if paged_kv_indices is None or not is_row_aligned_paged_kv(
-            paged_kv_indptr, paged_kv_last_page_len, block_table_rows.shape[0]
-        ):
-            (
-                paged_kv_indptr,
-                paged_kv_indices,
-                paged_kv_last_page_len,
-            ) = build_row_aligned_paged_kv_metadata(
-                block_table_rows,
-                host_values,
-                self._logical_page_size,
-            )
-        return ExpandedDecodeMetadata(
-            kv_seq_lens=kv_rows,
-            block_table=block_table_rows,
-            paged_kv_indptr=paged_kv_indptr,
-            paged_kv_indices=paged_kv_indices,
-            paged_kv_last_page_len=paged_kv_last_page_len,
-            paged_attention_tiling_data=None,
-            kv_seq_lens_host=None,
-            kv_seq_lens_host_values=host_values,
-        )
-
-    def _expanded_query_lens(self, metadata: AttentionMetadata) -> tuple[int, ...]:
-        """Return the logical query groups used by an expanded verify graph."""
-        query_lens = getattr(metadata, "q_seq_lens_host", None)
-        if query_lens is None or query_lens.numel() == 0:
-            query_lens = getattr(metadata, "q_seq_lens", None)
-        if getattr(metadata, "is_target_verify", False):
-            token_count = metadata.slot_mapping.numel()
-            if query_lens is None or query_lens.numel() in (0, token_count):
-                width = self.num_decode_tokens_per_req
-                num_reqs, remainder = divmod(token_count, width)
-                if remainder:
-                    raise RuntimeError("expanded decode requires complete fixed-width requests")
-                return (width,) * num_reqs
-        if query_lens is None or query_lens.numel() == 0:
-            return ()
-        if query_lens.device.type != "cpu":
-            raise RuntimeError("expanded decode query lengths must be host-resident")
-        return tuple(int(length) for length in query_lens.tolist())
-
-    @staticmethod
-    def _padded_expanded_query_lens(query_lens: tuple[int, ...], padded_batch_size: int) -> tuple[int, ...]:
-        """Return a fixed group layout for one expanded graph bucket."""
-        query_width = _uniform_span_width(query_lens)
-        if query_width is None or padded_batch_size % query_width != 0:
-            return query_lens
-        return (query_width,) * (padded_batch_size // query_width)
 
     def _has_compatible_decode_metadata(
         self,
         input_ids: torch.Tensor,
         metadata: AttentionMetadata,
         decode_metadata: DecodeAclGraphMetadata,
-        expanded: ExpandedDecodeMetadata | None,
+        grouped_tokens: bool,
     ) -> bool:
         block_table = decode_metadata.block_table
         batch_size = input_ids.numel()
+        token_count_matches = batch_size == block_table.shape[0]
         slot_mapping = getattr(metadata, "slot_mapping", None)
         if slot_mapping is None or slot_mapping.numel() == 0:
             # Admission only needs the host layout; defer slot upload until fill.
             host_slots = getattr(metadata, "new_cache_slots_host_values", None)
-            if batch_size != block_table.shape[0] or host_slots is None or len(host_slots) != batch_size:
+            if not token_count_matches or host_slots is None or len(host_slots) != batch_size:
                 return False
         else:
-            self._validate_decode_token_layout(input_ids, None, slot_mapping, block_table.shape[0])
-        is_expanded = expanded is not None
-        if not is_expanded and metadata.kv_cu_seq_lens is not None:
-            if metadata.kv_cu_seq_lens.numel() not in (
-                batch_size,
-                batch_size + 1,
-            ):
+            if not token_count_matches:
+                raise RuntimeError("ACL graph decode input_ids must contain one token per metadata row")
+            if slot_mapping.shape != input_ids.shape:
+                raise RuntimeError("ACL graph decode slot_mapping must contain one slot per token")
+        if decode_metadata.kv_cu_seq_lens is not None:
+            if decode_metadata.kv_cu_seq_lens.numel() not in (batch_size, batch_size + 1):
                 return False
-        if metadata.q_cu_seq_lens is not None and not is_expanded:
-            if metadata.q_cu_seq_lens.numel() not in (
-                batch_size,
-                batch_size + 1,
-            ):
+        if not grouped_tokens:
+            query_ends = metadata.q_cu_seq_lens
+            if query_ends is not None and query_ends.numel() not in (batch_size, batch_size + 1):
                 return False
         # Pure MLA does not read recurrent-state metadata. The scheduler keeps
         # one placeholder per request even when speculative verify expands the
         # attention inputs to N+1 rows. Preserve these checks for hybrid models
         # that actually bind a recurrent cache and for non-MLA backends.
         if self._has_linear_cache or not self.attention_backend.is_mla:
-            has_initial_state = getattr(metadata, "has_initial_state", None)
-            if has_initial_state is not None:
-                state_count = has_initial_state.numel()
-                if state_count != batch_size and not (
-                    is_expanded and state_count > 0 and batch_size % state_count == 0
-                ):
-                    return False
-            linear_idx = getattr(metadata, "linear_state_indices", None)
-            if linear_idx is not None:
-                state_count = linear_idx.numel()
-                if state_count != batch_size and not (
-                    is_expanded and state_count > 0 and batch_size % state_count == 0
-                ):
-                    return False
+            for name in ("has_initial_state", "linear_state_indices"):
+                state = getattr(metadata, name, None)
+                if state is not None:
+                    state_count = state.numel()
+                    if state_count != batch_size and not (
+                        grouped_tokens and state_count > 0 and batch_size % state_count == 0
+                    ):
+                        return False
         return self._has_compatible_index_history(metadata, block_table)
 
     @staticmethod
@@ -810,55 +718,31 @@ class DecodeAclGraphRunner(AclGraphRunner):
     def _resolve_graph_key(
         self,
         input_ids: torch.Tensor,
-        metadata: AttentionMetadata,
-        padded_batch_size: int,
+        preparation: DecodeAclGraphPreparation,
         input_embedding: torch.Tensor | None,
         mtp_topk_indices: torch.Tensor | None,
-        expanded: ExpandedDecodeMetadata | None,
-        *,
-        kv_capacity_pages: int = 0,
-        decode_metadata: DecodeAclGraphMetadata | None = None,
-    ) -> tuple[_GraphKey, tuple[int, ...], tuple[int, ...]]:
-        """Build the graph key plus the span layouts it was derived from."""
-        batch_size = input_ids.shape[0]
-        is_expanded = expanded is not None
-        kpool_query_lens = self._padded_kpool_query_lens(metadata, batch_size, padded_batch_size)
-        expanded_query_lens = (
-            self._padded_expanded_query_lens(self._expanded_query_lens(metadata), padded_batch_size)
-            if is_expanded
-            else ()
-        )
+    ) -> _GraphKey:
+        decode_metadata = preparation.decode_metadata
+        assert decode_metadata is not None
         graph_key = self._graph_key(
-            padded_batch_size,
-            is_expanded,
+            preparation.padded_batch_size,
+            preparation.padded_num_requests,
             input_embedding,
             mtp_topk_indices,
-            kpool_query_lens=kpool_query_lens,
-            expanded_query_lens=expanded_query_lens,
-            token_capacity_bucket=self._token_capacity_bucket(metadata, decode_metadata, expanded),
+            kpool_query_lens=preparation.kpool_query_lens,
+            token_capacity_bucket=decode_metadata.token_capacity_bucket,
         )
-        if self._kv_capacity_graphs:
-            if not kv_capacity_pages:
-                kv_capacity_pages = self._capacity_pages(
-                    self._decode_metadata(metadata, expanded) if decode_metadata is None else decode_metadata
-                )
-            graph_key = (*graph_key, kv_capacity_pages)
-        return self._synchronize_dp_graph_key(graph_key, input_ids), kpool_query_lens, expanded_query_lens
+        if preparation.page_capacity:
+            graph_key = (*graph_key, preparation.page_capacity)
+        return self._synchronize_dp_graph_key(graph_key, input_ids)
 
     def _capacity_page_limit(self) -> int:
-        return (self.max_model_len + self._logical_page_size - 1) // self._logical_page_size + 1
+        page_size = self._logical_page_size
+        return (self.max_model_len + page_size - 1) // page_size + 1
 
     def _capacity_tiers(self) -> tuple[int, ...]:
         page_limit = self._capacity_page_limit()
         return kv_capacity_buckets(page_limit) if self._device_kv_lengths else (page_limit,)
-
-    def _capacity_pages(self, metadata: DecodeAclGraphMetadata) -> int:
-        pages = kv_capacity_bucket(
-            metadata.kv_seq_lens_host_values, self._logical_page_size, self._capacity_page_limit()
-        )
-        if max(metadata.kv_seq_lens_host_values) > metadata.block_table.shape[1] * self._logical_page_size:
-            raise ValueError("Host KV upper bound exceeds the source block table")
-        return pages if self._device_kv_lengths else self._capacity_page_limit()
 
     def _capacity_warmup_metadata(
         self, metadata: DecodeAclGraphMetadata, capacity_pages: int
@@ -897,13 +781,16 @@ class DecodeAclGraphRunner(AclGraphRunner):
         is_graph_warmup: bool = False,
         input_batch: InputBatch | None = None,
     ) -> _GraphKey:
+        if positions.shape != input_ids.shape:
+            raise ValueError("Decode ACL graph positions must match input_ids")
         if preparation is None:
             preparation = self.prepare_execution(
                 input_ids, metadata, input_embedding, mtp_topk_indices, is_graph_warmup=is_graph_warmup
             )
             if preparation is None:
                 raise ValueError("Decode step is not eligible for ACL graph execution")
-        if preparation.request_page_capacity:
+        decode_metadata = preparation.decode_metadata
+        if decode_metadata is None:
             return self._warmup_request_layout(
                 input_ids,
                 positions,
@@ -912,19 +799,12 @@ class DecodeAclGraphRunner(AclGraphRunner):
                 is_graph_warmup=is_graph_warmup,
                 input_batch=input_batch,
             )
-        metadata = preparation.metadata
         padded_batch_size = preparation.padded_batch_size
-        expanded = preparation.expanded
-        decode_metadata = preparation.decode_metadata
-        assert decode_metadata is not None
-        graph_key, _, _ = self._resolve_graph_key(
+        graph_key = self._resolve_graph_key(
             input_ids,
-            metadata,
-            padded_batch_size,
+            preparation,
             input_embedding,
             mtp_topk_indices,
-            expanded,
-            decode_metadata=decode_metadata,
         )
         if self._kv_capacity_graphs:
             if not is_graph_warmup:
@@ -936,22 +816,17 @@ class DecodeAclGraphRunner(AclGraphRunner):
             capacity_pages = self._capacity_tiers()
             previous_count = len(self._graphs)
             for pages in capacity_pages:
-                capacity_key, _, _ = self._resolve_graph_key(
-                    input_ids,
-                    metadata,
-                    padded_batch_size,
-                    input_embedding,
-                    mtp_topk_indices,
-                    expanded,
-                    kv_capacity_pages=pages,
-                    decode_metadata=decode_metadata,
-                )
+                capacity_key = (*graph_key[:-1], pages)
                 if capacity_key in self._graphs:
                     continue
                 self._prepare_graph_entry(
                     input_ids,
                     positions,
-                    replace(preparation, decode_metadata=self._capacity_warmup_metadata(decode_metadata, pages)),
+                    replace(
+                        preparation,
+                        decode_metadata=self._capacity_warmup_metadata(decode_metadata, pages),
+                        page_capacity=pages,
+                    ),
                     input_embedding,
                     mtp_topk_indices,
                     graph_key=capacity_key,
@@ -970,7 +845,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
                     len(capacity_pages),
                     len(self._graphs),
                 )
-            self._startup_batch_shapes.add((padded_batch_size, expanded is not None))
+            self._startup_batch_shapes.add((padded_batch_size, preparation.padded_num_requests))
             return graph_key
         if not self._synchronize_dp_graph_presence(graph_key, input_ids):
             return graph_key
@@ -1052,6 +927,8 @@ class DecodeAclGraphRunner(AclGraphRunner):
         preparation: DecodeAclGraphPreparation | None = None,
         input_batch: InputBatch | None = None,
     ) -> ModelExecutionOutput:
+        if (preparation is None or graph_key is None) and positions.shape != input_ids.shape:
+            raise ValueError("Decode ACL graph positions must match input_ids")
         if preparation is None:
             preparation = self.prepare_execution(input_ids, metadata, input_embedding, mtp_topk_indices)
             if preparation is None:
@@ -1090,15 +967,16 @@ class DecodeAclGraphRunner(AclGraphRunner):
                 ),
             )
 
-        if not getattr(entry, "replay_logged", False):
+        if not entry.replay_logged:
+            page_capacity = preparation.page_capacity if preparation.decode_metadata is not None else 0
             logger.info(
                 "Python ACL graph first replay: model=%s bucket=%d rows=%d mtp_topk=%s capacity_pages=%d capacity_tokens=%d",
                 type(self.model).__name__,
                 entry.batch_size,
                 batch_size,
                 mtp_topk_indices is not None,
-                entry.kv_capacity_pages,
-                entry.kv_capacity_pages * self._logical_page_size,
+                page_capacity,
+                page_capacity * self._logical_page_size,
             )
             entry.replay_logged = True
 
@@ -1128,35 +1006,24 @@ class DecodeAclGraphRunner(AclGraphRunner):
         input_batch: InputBatch | None = None,
     ) -> AclGraphEntry:
         metadata = preparation.metadata
-        request_page_capacity = preparation.request_page_capacity
-        if request_page_capacity and positions.shape != input_ids.shape:
-            raise ValueError("Request-row decode ACL graph positions must match input_ids")
-        expanded = preparation.expanded
         decode_metadata = preparation.decode_metadata
-        capacity_graph = not request_page_capacity and self._kv_capacity_graphs
-        resolved_spans: tuple[tuple[int, ...], tuple[int, ...]] | None = None
+        uses_request_page_layout = decode_metadata is None
+        capacity_graph = not uses_request_page_layout and self._kv_capacity_graphs
         if graph_key is None:
-            if request_page_capacity:
+            if uses_request_page_layout:
                 graph_key = self._synchronize_dp_graph_key(self._request_graph_key(input_ids, preparation), input_ids)
             else:
-                graph_key, kpool_spans, expanded_spans = self._resolve_graph_key(
+                graph_key = self._resolve_graph_key(
                     input_ids,
-                    metadata,
-                    preparation.padded_batch_size,
+                    preparation,
                     input_embedding,
                     mtp_topk_indices,
-                    expanded,
-                    decode_metadata=decode_metadata,
                 )
-                resolved_spans = (kpool_spans, expanded_spans)
-        elif capacity_graph:
-            if allow_capacity_capture:
-                if graph_key[-1] not in self._capacity_tiers():
-                    raise ValueError("KV capacity graph has an unsupported KV capacity")
-            elif graph_key[-1] != self._capacity_pages(cast("DecodeAclGraphMetadata", decode_metadata)):
-                raise ValueError("KV capacity graph key differs from its metadata")
-        if request_page_capacity:
-            request_page_capacity = cast("int", graph_key[2])
+        elif graph_key[0] != preparation.padded_batch_size or graph_key[1] != preparation.padded_num_requests:
+            raise ValueError("Decode ACL graph token and request counts differ from its metadata")
+        elif capacity_graph and graph_key[-1] != preparation.page_capacity:
+            raise ValueError("KV capacity graph key differs from its metadata")
+        request_page_capacity = cast("int", graph_key[2]) if uses_request_page_layout else 0
         entry = self._graphs.get(graph_key)
         first_capture = entry is None
         if entry is None and capacity_graph and not allow_capacity_capture:
@@ -1180,22 +1047,17 @@ class DecodeAclGraphRunner(AclGraphRunner):
 
         # New entries also initialize views of the shared input buffers.
         if entry is None:
+            if uses_request_page_layout and request_page_capacity != preparation.page_capacity:
+                preparation = replace(preparation, page_capacity=request_page_capacity)
             entry = self._allocate_entry(
-                cast("int", graph_key[0]),
                 input_ids,
-                metadata,
+                preparation,
                 mtp_topk_indices,
-                expanded=expanded,
-                kpool_query_lens=None if resolved_spans is None else resolved_spans[0],
-                expanded_query_lens=None if resolved_spans is None else resolved_spans[1],
-                kv_capacity_pages=cast("int", graph_key[-1]) if capacity_graph else 0,
-                request_page_capacity=request_page_capacity,
-                decode_metadata=decode_metadata,
             )
-            if not request_page_capacity:
-                entry.static_metadata.dsa_graph_token_capacity = self._token_capacity_bucket(
-                    metadata, decode_metadata, expanded
-                ) * int(getattr(self.attention_backend, "graph_token_capacity_granularity", 0) or 0)
+            if decode_metadata is not None:
+                entry.static_metadata.dsa_graph_token_capacity = decode_metadata.token_capacity_bucket * int(
+                    getattr(self.attention_backend, "graph_token_capacity_granularity", 0) or 0
+                )
 
         self._prepare_graph_eplb_state(entry, eplb, metadata)
         self._fill_entry(
@@ -1205,11 +1067,10 @@ class DecodeAclGraphRunner(AclGraphRunner):
             metadata,
             input_embedding,
             mtp_topk_indices,
-            expanded=expanded,
             decode_metadata=decode_metadata,
         )
 
-        capture_linear_state = first_capture and not request_page_capacity and self._has_linear_cache
+        capture_linear_state = first_capture and not uses_request_page_layout and self._has_linear_cache
         if capture_linear_state:
             current_stream.wait_stream(stream)
             # Slot zero is reserved for padding. Only scratch checkpoints are
@@ -1222,7 +1083,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
                 entry.static_metadata.num_accepted_tokens_host_values = (1,) * accepted.numel()
 
         self._bind_graph_input_batch(entry, input_batch)
-        self._prepare_attention(entry, replay=not request_page_capacity and not first_capture)
+        self._prepare_attention(entry, replay=not uses_request_page_layout and not first_capture)
         if first_capture:
             self._capture(entry)
             if capture_linear_state:
@@ -1236,7 +1097,6 @@ class DecodeAclGraphRunner(AclGraphRunner):
                     metadata,
                     input_embedding,
                     mtp_topk_indices,
-                    expanded=expanded,
                     decode_metadata=decode_metadata,
                 )
                 self._bind_graph_input_batch(entry, input_batch)
@@ -1247,12 +1107,11 @@ class DecodeAclGraphRunner(AclGraphRunner):
     @staticmethod
     def _graph_key(
         padded_batch_size: int,
-        is_expanded: bool,
+        padded_num_requests: int | None,
         input_embedding: torch.Tensor | None,
         mtp_topk_indices: torch.Tensor | None = None,
         *,
         kpool_query_lens: tuple[int, ...] = (),
-        expanded_query_lens: tuple[int, ...] = (),
         token_capacity_bucket: int = 0,
     ) -> _GraphKey:
         """Return the key for a shape- and metadata-specific graph."""
@@ -1270,42 +1129,12 @@ class DecodeAclGraphRunner(AclGraphRunner):
         )
         return (
             padded_batch_size,
-            is_expanded,
+            padded_num_requests,
             *input_signature,
             *topk_signature,
             kpool_query_lens,
-            expanded_query_lens,
             token_capacity_bucket,
         )
-
-    def _token_capacity_bucket(
-        self,
-        metadata: AttentionMetadata,
-        decode_metadata: DecodeAclGraphMetadata | None = None,
-        expanded: ExpandedDecodeMetadata | None = None,
-    ) -> int:
-        granularity = int(getattr(self.attention_backend, "graph_token_capacity_granularity", 0) or 0)
-        if not granularity:
-            return 0
-        if decode_metadata is not None and decode_metadata.token_capacity_bucket is not None:
-            return decode_metadata.token_capacity_bucket
-        if self.dp_size > 1:
-            global_lengths = getattr(metadata, "dp_global_kv_max_seq_lens", None)
-            max_ctx = max((int(value) for value in global_lengths or ()), default=0)
-        else:
-            host_values = (
-                expanded.kv_seq_lens_host_values
-                if expanded is not None
-                else getattr(metadata, "kv_seq_lens_host_values", None)
-            )
-            if not host_values:
-                kv_seq_lens = expanded.kv_seq_lens if expanded is not None else metadata.kv_seq_lens
-                host_values = kv_seq_lens.tolist() if kv_seq_lens is not None else []
-            max_ctx = max((int(value) for value in host_values), default=0)
-        bucket = (max_ctx + granularity - 1) // granularity
-        if decode_metadata is not None:
-            decode_metadata.token_capacity_bucket = bucket
-        return bucket
 
     def _padded_kpool_query_lens(
         self,
@@ -1319,16 +1148,14 @@ class DecodeAclGraphRunner(AclGraphRunner):
             if not self._uses_compressed_kpool_tail:
                 return ()
             query_lens = (1,) * num_tokens
-        if any(length <= 0 for length in query_lens):
-            raise RuntimeError(f"KPool graph query spans must be positive: {query_lens}")
-        covered_tokens = sum(query_lens)
+        query_width = query_lens[0]
+        if query_width <= 0 or any(length != query_width for length in query_lens):
+            raise RuntimeError(f"KPool ACL graph requires positive uniform request spans: {query_lens}")
+        covered_tokens = len(query_lens) * query_width
         if covered_tokens != num_tokens:
             raise RuntimeError(
                 f"KPool graph query spans must cover every input token: covered={covered_tokens}, tokens={num_tokens}"
             )
-        query_width = _uniform_span_width(query_lens)
-        if query_width is None:
-            raise RuntimeError(f"KPool ACL graph requires uniform request spans: {query_lens}")
         if padded_num_tokens % query_width != 0:
             raise RuntimeError(
                 "KPool ACL graph token bucket must be divisible by its request width: "
@@ -1338,20 +1165,18 @@ class DecodeAclGraphRunner(AclGraphRunner):
 
     def _allocate_entry(
         self,
-        padded_batch_size: int,
         input_ids: torch.Tensor,
-        metadata: AttentionMetadata,
+        preparation: DecodeAclGraphPreparation,
         mtp_topk_indices: torch.Tensor | None = None,
-        *,
-        expanded: ExpandedDecodeMetadata | None = None,
-        kpool_query_lens: tuple[int, ...] | None = None,
-        expanded_query_lens: tuple[int, ...] | None = None,
-        decode_metadata: DecodeAclGraphMetadata | None = None,
-        kv_capacity_pages: int = 0,
-        request_page_capacity: int = 0,
     ) -> AclGraphEntry:
+        metadata = preparation.metadata
+        padded_batch_size = preparation.padded_batch_size
+        padded_num_requests = preparation.padded_num_requests
+        decode_metadata = preparation.decode_metadata
+        uses_request_page_layout = decode_metadata is None
+        page_capacity = preparation.page_capacity
         device = input_ids.device
-        storage = None if request_page_capacity else self._serial_buffers
+        storage = None if uses_request_page_layout else self._serial_buffers
 
         def allocate(
             name: str,
@@ -1364,14 +1189,12 @@ class DecodeAclGraphRunner(AclGraphRunner):
                 return torch.zeros(shape, dtype=dtype, device=device)
             return storage.get(("input", name), shape, dtype=dtype, device=device, capacity=capacity).zero_()
 
-        is_expanded = expanded is not None
-        has_linear_verify_state = is_expanded and self._has_linear_cache
         query_width = 1
         query_ends = None
-        if request_page_capacity:
-            query_width = getattr(metadata, "max_query_len", 1)
-            padded_num_kv_sequences = padded_batch_size // query_width
-            table_capacity = request_page_capacity
+        if decode_metadata is None:
+            padded_num_kv_sequences = cast("int", padded_num_requests)
+            query_width = padded_batch_size // padded_num_kv_sequences
+            table_capacity = page_capacity
             query_ends = list(range(query_width, padded_batch_size + 1, query_width))
             kv_bound = table_capacity * self._logical_page_size
             shared_full_padding = None
@@ -1379,18 +1202,15 @@ class DecodeAclGraphRunner(AclGraphRunner):
         else:
             padded_num_kv_sequences = padded_batch_size
             kv_bound = 1
-            if decode_metadata is None:
-                decode_metadata = self._decode_metadata(metadata, expanded)
             if self._paged_kv_indices_buffer is None:
-                page_size = self._logical_page_size
                 # The scheduler may reserve one lookahead page.
-                self._max_blocks_per_sequence = (self.max_model_len + page_size - 1) // page_size + 1
+                self._max_blocks_per_sequence = self._capacity_page_limit()
                 self._paged_kv_indices_buffer = torch.zeros(
                     self.max_batch * self._max_blocks_per_sequence,
                     dtype=decode_metadata.paged_kv_indices.dtype,
                     device=device,
                 )
-            table_capacity = kv_capacity_pages or self._max_blocks_per_sequence
+            table_capacity = page_capacity or self._max_blocks_per_sequence
             paged_indptr = allocate(
                 "paged_kv_indptr",
                 (padded_num_kv_sequences + 1,),
@@ -1418,7 +1238,6 @@ class DecodeAclGraphRunner(AclGraphRunner):
         )
 
         entry = AclGraphEntry()
-        entry.kv_capacity_pages = kv_capacity_pages
         entry.batch_size = padded_batch_size
         entry.static_output = None
         entry.graph_tasks = []
@@ -1427,7 +1246,6 @@ class DecodeAclGraphRunner(AclGraphRunner):
             serial_workspace_pool=self._serial_workspace_pool if storage is not None else None,
             serial_buffers=storage,
         )
-        entry.replay_logged = False
         entry.static_input_ids = allocate("input_ids", (padded_batch_size,), dtype=input_ids.dtype)
         entry.static_positions = allocate("positions", (padded_batch_size,), dtype=torch.int32)
         entry.static_input_embedding = None
@@ -1439,28 +1257,25 @@ class DecodeAclGraphRunner(AclGraphRunner):
                 dtype=mtp_topk_indices.dtype,
                 device=mtp_topk_indices.device,
             ).zero_()
-        if kpool_query_lens is None and not request_page_capacity:
-            kpool_query_lens = self._padded_kpool_query_lens(metadata, input_ids.numel(), padded_batch_size)
-        if expanded_query_lens is None:
-            expanded_query_lens = (
-                self._padded_expanded_query_lens(self._expanded_query_lens(metadata), padded_batch_size)
-                if is_expanded
-                else ()
-            )
+        kpool_query_lens = preparation.kpool_query_lens
+        request_query_lens: tuple[int, ...] = ()
+        if padded_num_requests is not None and not uses_request_page_layout:
+            request_query_lens = (padded_batch_size // padded_num_requests,) * padded_num_requests
+        has_linear_checkpoint_state = self._has_linear_cache and 0 < len(request_query_lens) < padded_batch_size
         # Device-length attention consumes one query per physical row, even
         # in padded draft buckets. GDN state slots remain logical sequences.
         graph_query_lens = (
             (query_width,) * padded_num_kv_sequences
-            if request_page_capacity or self._device_kv_lengths
-            else expanded_query_lens
+            if uses_request_page_layout or self._device_kv_lengths
+            else request_query_lens
         )
         entry.static_metadata = StaticGraphAttentionMetadata(
             fia_workspace_kv_length=(
-                kv_capacity_pages * self._logical_page_size
-                if kv_capacity_pages and not self._device_kv_lengths
+                page_capacity * self._logical_page_size
+                if page_capacity and not uses_request_page_layout and not self._device_kv_lengths
                 else None
             ),
-            fixed_graph_kv_bound=not request_page_capacity and self._fixed_graph_kv_bound,
+            fixed_graph_kv_bound=not uses_request_page_layout and self._fixed_graph_kv_bound,
             slot_mapping=allocate(
                 "slot_mapping",
                 (padded_batch_size,),
@@ -1476,42 +1291,42 @@ class DecodeAclGraphRunner(AclGraphRunner):
                     dtype=torch.int32,
                     capacity=self.max_batch + 1,
                 )
-                if not request_page_capacity or metadata.kv_cu_seq_lens is not None
+                if not uses_request_page_layout or metadata.kv_cu_seq_lens is not None
                 else None
             ),
             q_cu_seq_lens=(
                 torch.arange(0, padded_batch_size + 1, query_width, dtype=torch.int32, device=device)
-                if request_page_capacity or self._device_kv_lengths
+                if uses_request_page_layout or self._device_kv_lengths
                 else torch.zeros(padded_batch_size + 1, dtype=torch.int32, device=device)
-                if is_expanded
+                if request_query_lens
                 else None
             ),
             q_cu_seq_lens_host_values=(
                 query_ends
-                if request_page_capacity
+                if uses_request_page_layout
                 else list(range(padded_batch_size + 1))
                 if self._device_kv_lengths
                 else None
             ),
             q_seq_lens=(torch.tensor(graph_query_lens, dtype=torch.int32, device=device) if graph_query_lens else None),
             q_seq_lens_host=(
-                torch.tensor(expanded_query_lens or graph_query_lens, dtype=torch.int32)
+                torch.tensor(request_query_lens or graph_query_lens, dtype=torch.int32)
                 if graph_query_lens
-                and (not request_page_capacity or getattr(metadata, "q_seq_lens_host", None) is not None)
+                and (not uses_request_page_layout or getattr(metadata, "q_seq_lens_host", None) is not None)
                 else None
             ),
             linear_state_indices=(
                 allocate(
                     "linear_state_indices",
-                    (len(expanded_query_lens) if has_linear_verify_state else padded_batch_size,),
+                    (len(request_query_lens) if has_linear_checkpoint_state else padded_batch_size,),
                     dtype=torch.int32,
                 )
-                if not request_page_capacity
+                if not uses_request_page_layout
                 else None
             ),
             num_accepted_tokens=(
-                torch.ones(len(expanded_query_lens), dtype=torch.int32, device=device)
-                if has_linear_verify_state
+                torch.ones(len(request_query_lens), dtype=torch.int32, device=device)
+                if has_linear_checkpoint_state
                 else None
             ),
             kv_seq_lens_host_values=[kv_bound] * padded_num_kv_sequences,
@@ -1527,9 +1342,9 @@ class DecodeAclGraphRunner(AclGraphRunner):
             shared_full_read_padding_page=shared_full_padding if shared_full_padding is not None else 0,
             dp_execution_token_counts=(padded_batch_size,) * self.dp_size if self.dp_size > 1 else (),
             dp_is_decode=(1,) * self.dp_size if self.dp_size > 1 else (),
-            is_dummy=not request_page_capacity and bool(getattr(metadata, "is_dummy", False)),
+            is_dummy=not uses_request_page_layout and bool(getattr(metadata, "is_dummy", False)),
             max_query_len=query_width,
-            is_target_verify=is_expanded and bool(getattr(metadata, "is_target_verify", False)),
+            num_requests=padded_num_requests or padded_batch_size,
             is_causal=getattr(metadata, "is_causal", True),
             kpool_query_lens=kpool_query_lens,
             kpool_query_lens_device=(
@@ -1544,41 +1359,24 @@ class DecodeAclGraphRunner(AclGraphRunner):
                     dtype=torch.int8,
                     device=device,
                 )
-                if self._enable_mega_moe_token_mask and not request_page_capacity
+                if self._enable_mega_moe_token_mask and not uses_request_page_layout
                 else None
             ),
         )
         entry.kv_seq_lens_delta = allocate("kv_seq_lens_delta", (padded_num_kv_sequences,), dtype=torch.int32)
-        entry.expanded_query_cu_seq_lens = (
-            torch.arange(padded_batch_size + 1, dtype=torch.int32, device=device) if is_expanded else None
-        )
+        if request_query_lens:
+            entry.static_metadata.qo_indptr = (
+                entry.static_metadata.q_cu_seq_lens
+                if self._device_kv_lengths
+                else torch.arange(padded_batch_size + 1, dtype=torch.int32, device=device)
+            )
         entry.static_metadata.kv_seq_lens = entry.kv_seq_lens_delta
-        if request_page_capacity:
+        if uses_request_page_layout:
             backend = cast("NpuPagedAttentionBackend", self.attention_backend)
             entry.static_metadata.prepared_attention_state = backend.prepare_metadata(
                 cast("AttentionMetadata", entry.static_metadata), device_kv_lengths=True
             )
             return entry
-        if is_expanded:
-            entry.static_metadata.expanded_decode_metadata = ExpandedDecodeMetadata(
-                kv_seq_lens=entry.kv_seq_lens_delta,
-                block_table=entry.static_metadata.block_table,
-                paged_kv_indptr=entry.static_metadata.paged_kv_indptr,
-                paged_kv_indices=entry.static_metadata.paged_kv_indices,
-                paged_kv_last_page_len=(entry.static_metadata.paged_kv_last_page_len),
-                paged_attention_tiling_data=None,
-                kv_seq_lens_host=None,
-                kv_seq_lens_host_values=(
-                    entry.static_metadata.kv_seq_lens_host_values
-                    if getattr(
-                        self.attention_backend,
-                        "requires_host_kv_lengths",
-                        False,
-                    )
-                    or not getattr(self.attention_backend, "is_mla", False)
-                    else None
-                ),
-            )
         entry.static_metadata.multi_block_tables = self.attention_backend.create_graph_block_tables(
             padded_batch_size,
             self.max_model_len,
@@ -1599,13 +1397,12 @@ class DecodeAclGraphRunner(AclGraphRunner):
         input_embedding: torch.Tensor | None,
         mtp_topk_indices: torch.Tensor | None = None,
         *,
-        expanded: ExpandedDecodeMetadata | None = None,
-        decode_metadata: DecodeAclGraphMetadata | None = None,
+        decode_metadata: DecodeAclGraphMetadata | None,
     ) -> None:
         batch_size = input_ids.shape[0]
         padded_batch_size = entry.batch_size
         static_metadata = entry.static_metadata
-        if entry.execution_state.serial_buffers is None:
+        if decode_metadata is None:
             block_table = cast("torch.Tensor", metadata.block_table)
             static_table = cast("torch.Tensor", static_metadata.block_table)
             kv_lens = cast("torch.Tensor", metadata.kv_seq_lens)
@@ -1639,40 +1436,6 @@ class DecodeAclGraphRunner(AclGraphRunner):
             return
         static_metadata.is_dummy = bool(getattr(metadata, "is_dummy", False))
         slot_mapping = self._effective_slot_mapping(metadata, batch_size, input_ids.device)
-        kpool_query_lens = self._padded_kpool_query_lens(
-            metadata,
-            batch_size,
-            padded_batch_size,
-        )
-        if kpool_query_lens != static_metadata.kpool_query_lens:
-            raise RuntimeError(
-                "KPool query-span layout changed for an existing ACL graph: "
-                f"captured={static_metadata.kpool_query_lens}, current={kpool_query_lens}"
-            )
-        expanded_query_lens = self._expanded_query_lens(metadata) if expanded is not None else ()
-        if expanded is not None and not expanded_query_lens:
-            raise RuntimeError("expanded decode graph requires scheduler-provided query lengths")
-        if self._device_kv_lengths and expanded is not None and sum(expanded_query_lens) != batch_size:
-            raise RuntimeError("expanded decode query lengths must cover every input token")
-        if expanded is not None and not self._device_kv_lengths:
-            if static_metadata.q_seq_lens is None or static_metadata.q_seq_lens_host is None:
-                raise RuntimeError("expanded decode graph is missing static query-length buffers")
-            if len(expanded_query_lens) > static_metadata.q_seq_lens.numel():
-                raise RuntimeError("expanded decode query groups exceed the captured graph layout")
-            actual_query_lens_host = torch.tensor(expanded_query_lens, dtype=torch.int32)
-            static_metadata.q_seq_lens_host[: len(expanded_query_lens)].copy_(actual_query_lens_host)
-            static_metadata.q_seq_lens[: len(expanded_query_lens)].copy_(actual_query_lens_host)
-            if len(expanded_query_lens) < static_metadata.q_seq_lens.numel():
-                query_width = _uniform_span_width(expanded_query_lens)
-                if query_width is None or query_width <= 0:
-                    # Replay groups may be non-uniform; the captured padding
-                    # rows then fall back to the per-row layout, and the
-                    # scheduler contract keeps replay groups <= captured rows.
-                    query_width = 1
-                static_metadata.q_seq_lens[len(expanded_query_lens) :].fill_(query_width)
-                static_metadata.q_seq_lens_host[len(expanded_query_lens) :].fill_(query_width)
-        if decode_metadata is None:
-            decode_metadata = self._decode_metadata(metadata, expanded)
         block_table = decode_metadata.block_table
         full_table = static_metadata.shared_full_block_table
         full_slots = static_metadata.shared_full_slot_mapping
@@ -1713,12 +1476,6 @@ class DecodeAclGraphRunner(AclGraphRunner):
         paged_kv_last_page_len = decode_metadata.paged_kv_last_page_len
         if entry.static_metadata.multi_block_tables:
             self._fill_graph_dsa_positions(entry, positions)
-        self._validate_decode_token_layout(
-            input_ids,
-            positions,
-            slot_mapping,
-            block_table.shape[0],
-        )
         cumulative_kv_seq_lens = self._cumulative_lengths(
             kv_seq_lens,
             decode_metadata.kv_cu_seq_lens,
@@ -1760,20 +1517,13 @@ class DecodeAclGraphRunner(AclGraphRunner):
                 static_metadata.paged_kv_last_page_len,
                 padded_batch_size,
             )
-        if expanded is not None and static_metadata.q_cu_seq_lens is not None and not self._device_kv_lengths:
-            # Expanded attention has one query token per physical row. The
-            # caller can still provide cumulative ends per logical request;
-            # preserve that grouping in q_seq_lens, not in this row buffer.
-            if entry.expanded_query_cu_seq_lens is None:
-                raise RuntimeError("expanded decode graph is missing row query offsets")
-            query_cu_seq_lens = entry.expanded_query_cu_seq_lens[: batch_size + 1]
-            query_cu_seq_lens_host_values = list(range(batch_size + 1))
-            static_metadata.q_cu_seq_lens[: batch_size + 1].copy_(query_cu_seq_lens)
-            static_metadata.q_cu_seq_lens_host_values = query_cu_seq_lens_host_values
-            if padded_batch_size > batch_size:
-                terminal = query_cu_seq_lens_host_values[-1]
-                static_metadata.q_cu_seq_lens[batch_size + 1 :].fill_(terminal)
-                static_metadata.q_cu_seq_lens_host_values.extend([terminal] * (padded_batch_size - batch_size))
+        if static_metadata.qo_indptr is not None and not self._device_kv_lengths:
+            query_ends = cast("torch.Tensor", static_metadata.q_cu_seq_lens)
+            query_ends[: batch_size + 1].copy_(static_metadata.qo_indptr[: batch_size + 1])
+            query_ends[batch_size + 1 :].fill_(batch_size)
+            static_metadata.q_cu_seq_lens_host_values = list(range(batch_size + 1)) + [batch_size] * (
+                padded_batch_size - batch_size
+            )
         # Pure MLA does not consume recurrent state. The scheduler can still carry
         # one linear-state index per request while GLM MTP adds a nonuniform
         # number of repair rows; those unrelated indices need no expansion.
@@ -1782,26 +1532,24 @@ class DecodeAclGraphRunner(AclGraphRunner):
             if self.attention_backend.is_mla and not self._has_linear_cache
             else getattr(metadata, "linear_state_indices", None)
         )
-        if static_metadata.num_accepted_tokens is not None:
-            self._fill_linear_verify_state(entry, metadata, expanded_query_lens, linear_state_indices)
-            static_metadata.linear_state_write_indices = static_metadata.linear_state_indices
-        elif linear_state_indices is not None:
-            # MTP metadata carries one state index per sequence while the
-            # decode graph input is expanded to one row per speculative token.
-            # Repeat each sequence index across its token rows before copying
-            # into the token-shaped persistent buffer.
-            if linear_state_indices.numel() < batch_size:
-                if batch_size % linear_state_indices.numel() != 0:
-                    raise RuntimeError(
-                        "ACL graph MTP linear_state_indices must divide the "
-                        f"expanded token count (tokens={batch_size}, "
-                        f"sequences={linear_state_indices.numel()})"
-                    )
-                repeat_count = batch_size // linear_state_indices.numel()
-                linear_state_indices = linear_state_indices.repeat_interleave(repeat_count)
-            static_metadata.linear_state_indices[:batch_size].copy_(linear_state_indices[:batch_size])
-        if static_metadata.num_accepted_tokens is None and padded_batch_size > batch_size:
-            static_metadata.linear_state_indices[batch_size:].zero_()
+        state_indices_buffer = cast("torch.Tensor", static_metadata.linear_state_indices)
+        if self._has_linear_cache and static_metadata.num_requests < padded_batch_size:
+            self._fill_linear_verify_state(entry, metadata, input_ids, linear_state_indices)
+            static_metadata.linear_state_write_indices = state_indices_buffer
+        else:
+            if linear_state_indices is not None:
+                if linear_state_indices.numel() < batch_size:
+                    if batch_size % linear_state_indices.numel() != 0:
+                        raise RuntimeError(
+                            "ACL graph MTP linear_state_indices must divide the "
+                            f"expanded token count (tokens={batch_size}, "
+                            f"sequences={linear_state_indices.numel()})"
+                        )
+                    repeat_count = batch_size // linear_state_indices.numel()
+                    linear_state_indices = linear_state_indices.repeat_interleave(repeat_count)
+                state_indices_buffer[:batch_size].copy_(linear_state_indices[:batch_size])
+            if padded_batch_size > batch_size:
+                state_indices_buffer[batch_size:].zero_()
         if kv_seq_lens_host_values is not None:
             static_kv_seq_lens = cast("list[int]", static_metadata.kv_seq_lens_host_values)
             static_kv_seq_lens[:batch_size] = kv_seq_lens_host_values
@@ -1874,36 +1622,46 @@ class DecodeAclGraphRunner(AclGraphRunner):
     def _fill_linear_verify_state(
         entry: AclGraphEntry,
         metadata: AttentionMetadata,
-        query_lens: tuple[int, ...],
+        input_ids: torch.Tensor,
         state_indices: torch.Tensor | None,
     ) -> None:
-        width = _uniform_span_width(query_lens)
-        if width is None or width <= 1 or state_indices is None:
-            raise ValueError("linear verify graph requires fixed-width requests and state indices")
-        sequence_count = len(query_lens)
-        if state_indices.numel() == sequence_count * width:
+        static = entry.static_metadata
+        accepted_buffer = cast("torch.Tensor", static.num_accepted_tokens)
+        width = entry.batch_size // static.num_requests
+        if state_indices is None:
+            raise ValueError("checkpoint decode requires state indices")
+        sequence_count = input_ids.numel() // width
+        if state_indices.numel() == input_ids.numel():
             state_indices = state_indices[::width]
         if state_indices.numel() != sequence_count:
             raise ValueError("linear verify state indices do not match the request count")
         accepted = metadata.num_accepted_tokens
         accepted_host = tuple(getattr(metadata, "num_accepted_tokens_host_values", ()))
-        if accepted is None or accepted.ndim != 1 or accepted.numel() != sequence_count:
+        if accepted is not None and (accepted.ndim != 1 or accepted.numel() != sequence_count):
             raise ValueError("linear verify accepted counts must be sequence-scoped")
         if accepted_host and (
             len(accepted_host) != sequence_count or any(count < 1 or count > width for count in accepted_host)
         ):
             raise ValueError("linear verify accepted counts must be in [1, verify width]")
-        if not accepted_host and (
-            accepted.dtype != torch.int32 or accepted.device != state_indices.device or not accepted.is_contiguous()
+        if (
+            accepted is not None
+            and not accepted_host
+            and (
+                accepted.dtype != torch.int32 or accepted.device != state_indices.device or not accepted.is_contiguous()
+            )
         ):
             raise ValueError("linear verify requires final contiguous int32 accepted counts")
-        static = entry.static_metadata
         static.linear_state_indices[:sequence_count].copy_(state_indices)
         static.linear_state_indices[sequence_count:].zero_()
-        static.num_accepted_tokens[:sequence_count].copy_(accepted)
-        static.num_accepted_tokens[sequence_count:].fill_(1)
+        if accepted is None and accepted_host:
+            accepted = torch.tensor(accepted_host, dtype=torch.int32, device=accepted_buffer.device)
+        if accepted is None:
+            accepted_buffer.fill_(1)
+        else:
+            accepted_buffer[:sequence_count].copy_(accepted)
+            accepted_buffer[sequence_count:].fill_(1)
         static.num_accepted_tokens_host_values = (
-            accepted_host + (1,) * (static.num_accepted_tokens.numel() - sequence_count) if accepted_host else ()
+            accepted_host + (1,) * (accepted_buffer.numel() - sequence_count) if accepted_host else ()
         )
 
     def _fill_dsa_block_tables(
@@ -1916,19 +1674,9 @@ class DecodeAclGraphRunner(AclGraphRunner):
         static_tables = static_metadata.multi_block_tables
         if not static_tables:
             return
-        source_tables = getattr(metadata, "multi_block_tables", ()) or ()
-        if not source_tables:
-            if getattr(metadata, "is_dummy", False):
-                for table in static_tables:
-                    table.zero_()
-                return
-            raise RuntimeError("ACL graph requires all captured manager block tables")
-        if len(source_tables) < len(static_tables):
-            raise RuntimeError(f"ACL graph DSA manager count changed: {len(source_tables)} < {len(static_tables)}")
-        # MTP draft layers consume a prefix of the target's cache managers.
-        source_tables = source_tables[: len(static_tables)]
-
-        for manager_id, (target, source) in enumerate(zip(static_tables, source_tables, strict=True)):
+        source_tables = metadata.multi_block_tables
+        for manager_id, target in enumerate(static_tables):
+            source = source_tables[manager_id]
             target.zero_()
             if source is None:
                 continue
@@ -2000,38 +1748,27 @@ class DecodeAclGraphRunner(AclGraphRunner):
             return
         if source_slots is None or (not source_slots and getattr(metadata, "is_dummy", False)):
             entry.static_metadata.new_cache_slots_host_values = []
-            return
-        if len(source_slots) < batch_size:
-            if not isinstance(metadata, _DsaGraphMetadataView):
-                raise RuntimeError("decode ACL graph requires one host cache slot per token")
+        elif len(source_slots) >= batch_size:
+            slots = [int(slot) for slot in source_slots[:batch_size]]
+            entry.static_metadata.new_cache_slots_host_values = slots + [0] * (entry.batch_size - batch_size)
+        elif isinstance(metadata, _DsaGraphMetadataView):
             entry.static_metadata.new_cache_slots_host_values = []
-            return
-        real_slots = [int(slot) for slot in source_slots[:batch_size]]
-        padding_slots = [0] * (entry.batch_size - batch_size)
-        entry.static_metadata.new_cache_slots_host_values = real_slots + padding_slots
+        else:
+            raise RuntimeError("decode ACL graph requires one host cache slot per token")
 
     def _prepare_request_execution(
-        self,
-        input_ids: torch.Tensor,
-        metadata: AttentionMetadata,
-        input_embedding: torch.Tensor | None = None,
-        mtp_topk_indices: torch.Tensor | None = None,
+        self, token_count: int, metadata: AttentionMetadata
     ) -> DecodeAclGraphPreparation | None:
-        if metadata.is_chunked_prefill:
-            return None
-        if input_embedding is not None or mtp_topk_indices is not None:
+        if not 0 < token_count <= self.max_batch:
             return None
         block_table = metadata.block_table
         slot_mapping = metadata.slot_mapping
         kv_seq_lens = metadata.kv_seq_lens
-        query_width = getattr(metadata, "max_query_len", 1)
-        if block_table is None or kv_seq_lens is None or not query_width:
+        if block_table is None or kv_seq_lens is None or block_table.ndim != 2 or not block_table.numel():
             return None
-        token_count = input_ids.numel()
-        if not 0 < token_count <= self.max_batch or token_count % query_width:
-            return None
-        sequence_count = token_count // query_width
-        if block_table.dim() != 2 or block_table.shape[0] != sequence_count or block_table.shape[1] == 0:
+        sequence_count = block_table.shape[0]
+        query_width, remainder = divmod(token_count, sequence_count)
+        if remainder:
             return None
         if slot_mapping.dim() != 1 or slot_mapping.numel() != token_count:
             return None
@@ -2071,11 +1808,12 @@ class DecodeAclGraphRunner(AclGraphRunner):
             padded_sequences = min(_decode_bucket(group_tokens // query_width), self.max_batch // query_width)
         page_table_capacity = self._windowed_page_capacity()
         if page_table_capacity is None:
-            page_table_capacity = self._request_decode_page_capacity(query_width, max_kv_len)
+            page_table_capacity = self._request_decode_page_capacity(token_count, sequence_count, max_kv_len)
         return DecodeAclGraphPreparation(
             metadata=metadata,
             padded_batch_size=padded_sequences * query_width,
-            request_page_capacity=page_table_capacity,
+            page_capacity=page_table_capacity,
+            padded_num_requests=padded_sequences,
         )
 
     def _windowed_page_capacity(self) -> int | None:
@@ -2085,7 +1823,8 @@ class DecodeAclGraphRunner(AclGraphRunner):
             return max(1, (self.max_model_len + page_size - 1) // page_size)
         return None
 
-    def _request_decode_page_capacity(self, query_width: int, kv_length: int) -> int:
+    def _request_decode_page_capacity(self, num_tokens: int, num_requests: int, kv_length: int) -> int:
+        query_width = num_tokens // num_requests
         page_size = self._logical_page_size
         warmup_length = min(self.max_model_len, page_size * REQUEST_DECODE_WARMUP_CONTEXT_PAGES)
         required_pages = (max(kv_length, warmup_length + query_width) + page_size - 1) // page_size
@@ -2102,17 +1841,19 @@ class DecodeAclGraphRunner(AclGraphRunner):
         input_batch: InputBatch | None = None,
     ) -> _GraphKey:
         local_key = self._request_graph_key(input_ids, preparation)
-        query_width = cast("int", local_key[1])
-        local_pages = preparation.request_page_capacity
+        num_requests = cast("int", preparation.padded_num_requests)
+        padded_num_tokens = preparation.padded_batch_size
+        local_pages = preparation.page_capacity
         tiers: tuple[int, ...] = ()
         if is_graph_warmup and self._windowed_page_capacity() is None:
-            max_pages = self._request_decode_page_capacity(query_width, self.max_model_len)
-            tiers = request_decode_kv_capacity_buckets(self._logical_page_size, max_pages, query_width)
+            max_pages = self._request_decode_page_capacity(padded_num_tokens, num_requests, self.max_model_len)
+            tiers = request_decode_kv_capacity_buckets(
+                self._logical_page_size, max_pages, padded_num_tokens, num_requests
+            )
             # Keep model-wide tiers and the local capacity separate so DP ranks
             # warm up the same number of variants in the same order.
         for pages in (*tiers, local_pages):
             capacity_key = (*local_key[:2], pages, *local_key[3:])
-            # Peer variants belong to the complete capacity-specific key.
             graph_key = self._synchronize_dp_graph_key(capacity_key, input_ids)
             if self._synchronize_dp_graph_presence(graph_key, input_ids):
                 self._graphs.pop(graph_key, None)
@@ -2130,8 +1871,8 @@ class DecodeAclGraphRunner(AclGraphRunner):
     def _request_graph_key(input_ids: torch.Tensor, preparation: DecodeAclGraphPreparation) -> _GraphKey:
         return (
             preparation.padded_batch_size,
-            getattr(preparation.metadata, "max_query_len", 1),
-            preparation.request_page_capacity,
+            preparation.padded_num_requests,
+            preparation.page_capacity,
             input_ids.dtype,
             input_ids.device,
             getattr(preparation.metadata, "is_causal", True),

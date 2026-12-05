@@ -37,10 +37,9 @@ class ProcessGroup;
 
 struct SpecVerifyGraphTaskSignal {
   int64_t linear_state_id = 0;
-  int64_t num_accepted_tokens = 0;
+  int64_t num_accepted_tokens = 1;
   int64_t spec_width = 0;
   int64_t block_table_width = 0;
-  int64_t base_kv_seq_len = 0;
   int64_t max_kv_seq_len = 0;
 };
 
@@ -69,11 +68,9 @@ class ExecutorImpl {
                                    std::vector<KVCache>& /*kv_caches*/,
                                    const ModelParamsView& /*params*/) {}
 
-  virtual bool prepare_static_mtp_graph_tasks(
-      const SpecVerifyGraphTaskSignal& /*signal*/,
-      const Stream& /*signal_stream*/) {
-    return false;
-  }
+  virtual void prepare_static_mtp_graph_tasks(
+      const SpecVerifyGraphTaskSignal& signal,
+      const Stream& signal_stream);
 };
 
 }  // namespace xllm

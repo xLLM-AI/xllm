@@ -42,8 +42,9 @@ struct PythonObjectHolder final {
 }  // namespace
 
 void register_attention_metadata_views(py::module_& module) {
-  py::class_<PyExpandedDecodeMetadataView>(module, "ExpandedDecodeMetadataView")
-      .def_property_readonly("enabled", &PyExpandedDecodeMetadataView::enabled)
+  py::class_<PyExpandedDecodeMetadataView>(
+      module,
+      /*name=*/"ExpandedDecodeMetadataView")
       .def_property_readonly("kv_seq_lens",
                              &PyExpandedDecodeMetadataView::kv_seq_lens)
       .def_property_readonly("block_table",
@@ -55,11 +56,6 @@ void register_attention_metadata_views(py::module_& module) {
       .def_property_readonly(
           "paged_kv_last_page_len",
           &PyExpandedDecodeMetadataView::paged_kv_last_page_len)
-      .def_property_readonly(
-          "paged_attention_tiling_data",
-          &PyExpandedDecodeMetadataView::paged_attention_tiling_data)
-      .def_property_readonly("kv_seq_lens_host",
-                             &PyExpandedDecodeMetadataView::kv_seq_lens_host)
       .def_property_readonly(
           "kv_seq_lens_host_values",
           &PyExpandedDecodeMetadataView::kv_seq_lens_host_values);
@@ -119,9 +115,6 @@ void register_attention_metadata_views(py::module_& module) {
       .def_property_readonly(
           "linear_state_read_indices",
           &PyAttentionMetadataView::linear_state_read_indices)
-      .def_property_readonly(
-          "linear_state_write_indices",
-          &PyAttentionMetadataView::linear_state_write_indices)
       .def_property_readonly("kpool_query_lens",
                              &PyAttentionMetadataView::kpool_query_lens)
       .def_property_readonly("num_accepted_tokens",
@@ -137,15 +130,13 @@ void register_attention_metadata_views(py::module_& module) {
       .def_property_readonly(
           "raw_dp_execution_token_counts",
           &PyAttentionMetadataView::raw_dp_execution_token_counts)
-      .def_property_readonly("dp_global_sequence_nums",
-                             &PyAttentionMetadataView::dp_global_sequence_nums)
       .def_property_readonly(
           "dp_global_kv_max_seq_lens",
           &PyAttentionMetadataView::dp_global_kv_max_seq_lens)
       .def_property_readonly("dp_is_decode",
                              &PyAttentionMetadataView::dp_is_decode)
       .def_property_readonly("q_seq_lens", &PyAttentionMetadataView::q_seq_lens)
-      .def_property_readonly("expanded_decode_metadata",
+      .def_property_readonly(/*name=*/"expanded_decode_metadata",
                              &PyAttentionMetadataView::expanded_decode_metadata)
       .def_property_readonly("max_query_len",
                              &PyAttentionMetadataView::max_query_len)
@@ -178,18 +169,14 @@ void register_attention_metadata_views(py::module_& module) {
       .def_property_readonly("is_mixed", &PyAttentionMetadataView::is_mixed)
       .def_property_readonly(/*name=*/"is_causal",
                              &PyAttentionMetadataView::is_causal)
-      .def_property_readonly(/*name=*/"is_target_verify",
-                             &PyAttentionMetadataView::is_target_verify)
+      .def_property_readonly(/*name=*/"num_requests",
+                             &PyAttentionMetadataView::num_requests)
       .def_property_readonly("is_dummy", &PyAttentionMetadataView::is_dummy);
 }
 
 PyExpandedDecodeMetadataView::PyExpandedDecodeMetadataView(
     std::shared_ptr<layer::AttentionMetadata> metadata)
     : metadata_(std::move(metadata)) {}
-
-bool PyExpandedDecodeMetadataView::enabled() const {
-  return metadata().enabled;
-}
 
 py::object PyExpandedDecodeMetadataView::kv_seq_lens() const {
   return optional_tensor(metadata().kv_seq_lens);
@@ -211,14 +198,6 @@ py::object PyExpandedDecodeMetadataView::paged_kv_last_page_len() const {
   return optional_tensor(metadata().paged_kv_last_page_len);
 }
 
-py::object PyExpandedDecodeMetadataView::paged_attention_tiling_data() const {
-  return optional_tensor(metadata().paged_attention_tiling_data);
-}
-
-py::object PyExpandedDecodeMetadataView::kv_seq_lens_host() const {
-  return optional_tensor(metadata().kv_seq_lens_host);
-}
-
 const std::vector<int32_t>&
 PyExpandedDecodeMetadataView::kv_seq_lens_host_values() const {
   return metadata().kv_seq_lens_host_vec;
@@ -234,20 +213,15 @@ PyAttentionMetadataView::PyAttentionMetadataView(
     const ModelParamsView& params,
     bool is_draft_engine)
     : metadata_(std::move(metadata)),
-      is_chunked_prefill_(
-          metadata_->is_chunked_prefill &&
-          !(is_draft_engine && params.meta.batch_forward_type.is_decode())),
+      num_requests_(params.meta.execution_batch.num_reqs > 0
+                        ? params.meta.execution_batch.num_reqs
+                        : params.meta.num_sequences),
       kv_seq_lens_host_(
           make_host_int32_view(metadata_, metadata_->kv_seq_lens_vec)),
       q_seq_lens_host_(
           make_host_int32_view(metadata_, metadata_->q_seq_lens_vec)) {
   if (!is_draft_engine) {
     dp_global_kv_max_seq_lens_ = params.parallel.dp_global_kv_max_seq_lens;
-    const auto& batch = params.meta.execution_batch;
-    is_target_verify_ =
-        params.meta.batch_forward_type.is_decode() &&
-        (metadata_->expanded_decode.enabled ||
-         (batch.num_reqs > 0 && batch.num_tokens > batch.num_reqs));
   }
   if (!params.multi_block_tables.empty()) {
     new_cache_slots_host_values_ = params.attention.host.new_cache_slots;
@@ -283,7 +257,6 @@ PyAttentionMetadataView::PyAttentionMetadataView(
   // Python model kernels consume materialized execution rows. Empty DP ranks
   // contribute the model's complete dummy input, which may be a draft block.
   dp_execution_token_counts_ = params.parallel.dp_global_token_nums;
-  dp_global_sequence_nums_ = params.parallel.dp_global_sequence_nums;
   std::replace(dp_execution_token_counts_.begin(),
                dp_execution_token_counts_.end(),
                /*old_value=*/0,
@@ -397,10 +370,6 @@ py::object PyAttentionMetadataView::linear_state_read_indices() const {
   return optional_tensor(linear_state_read_indices_);
 }
 
-py::object PyAttentionMetadataView::linear_state_write_indices() const {
-  return optional_tensor(linear_state_indices_);
-}
-
 const std::vector<int32_t>& PyAttentionMetadataView::kpool_query_lens() const {
   return metadata_->kpool_query_lens;
 }
@@ -416,11 +385,6 @@ const std::vector<int32_t>& PyAttentionMetadataView::dp_execution_token_counts()
 const std::vector<int32_t>&
 PyAttentionMetadataView::raw_dp_execution_token_counts() const {
   return raw_dp_execution_token_counts_;
-}
-
-const std::vector<int32_t>& PyAttentionMetadataView::dp_global_sequence_nums()
-    const {
-  return dp_global_sequence_nums_;
 }
 
 const std::vector<int32_t>& PyAttentionMetadataView::dp_global_kv_max_seq_lens()
@@ -448,9 +412,11 @@ py::list PyAttentionMetadataView::multi_block_tables() const {
   return tables;
 }
 
-PyExpandedDecodeMetadataView PyAttentionMetadataView::expanded_decode_metadata()
-    const {
-  return PyExpandedDecodeMetadataView(metadata_);
+py::object PyAttentionMetadataView::expanded_decode_metadata() const {
+  if (!metadata_->expanded_decode.block_table.defined()) {
+    return py::none();
+  }
+  return py::cast(PyExpandedDecodeMetadataView(metadata_));
 }
 
 bool PyAttentionMetadataView::is_causal() const { return metadata_->is_causal; }
@@ -548,9 +514,8 @@ bool PyAttentionMetadataView::is_prefill() const {
 }
 
 bool PyAttentionMetadataView::is_chunked_prefill() const {
-  // Native attention uses this flag to route multi-token decode to a
-  // prefill kernel. Python selects query layout independently of batch phase.
-  return is_chunked_prefill_;
+  return metadata_->is_chunked_prefill &&
+         !metadata_->batch_forward_type.is_decode();
 }
 
 bool PyAttentionMetadataView::is_mixed() const {
@@ -565,6 +530,8 @@ const std::vector<int64_t>&
 PyAttentionMetadataView::num_accepted_tokens_host_values() const {
   return num_accepted_tokens_host_values_;
 }
+
+int32_t PyAttentionMetadataView::num_requests() const { return num_requests_; }
 
 bool PyAttentionMetadataView::is_dummy() const { return metadata_->is_dummy; }
 

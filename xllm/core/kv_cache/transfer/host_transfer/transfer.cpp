@@ -53,16 +53,26 @@ class BlockKeyHash final {
 HostKVTransfer::HostKVTransfer(HostKVLayout layout)
     : layout_(std::move(layout)) {}
 
+HostKVLoadHandle HostKVTransfer::prepare_load(const HostKVRequest& request) {
+  const uint32_t event_count =
+      load_event_count() + !request.draft_mappings.empty();
+  return {create_layer_synchronizer(event_count)};
+}
+
 bool HostKVTransfer::load(const HostKVRequest& request,
                           const HostKVLoadHandle& handle) {
-  if (!valid_request(request, /*is_load=*/true) ||
-      !valid_handle(request, handle)) {
-    if (handle.synchronizer != nullptr) {
-      handle.synchronizer->abort();
-    }
+  if (!handle.synchronizer) {
+    LOG(ERROR) << "Host KV load requires a synchronizer.";
     return false;
   }
-  const bool success = load_impl(request, handle);
+  if (handle.synchronizer->size() !=
+      load_event_count() + !request.draft_mappings.empty()) {
+    LOG(ERROR) << "Host KV load handle does not match the transfer strategy.";
+    handle.synchronizer->abort();
+    return false;
+  }
+  const bool success =
+      valid_request(request, /*is_load=*/true) && load_impl(request, handle);
   if (!success) {
     handle.synchronizer->abort();
   }
@@ -90,13 +100,7 @@ bool HostKVTransfer::valid_request(const HostKVRequest& request,
       [this, is_load, &destinations](
           const std::vector<HostKVMapping>& mappings) {
         for (const HostKVMapping& mapping : mappings) {
-          const HostKVGroupLayout* group = layout_.find_group(mapping.group_id);
-          if (group == nullptr || mapping.host_block_id < 0 ||
-              mapping.host_block_id >=
-                  layout_.host_block_count(mapping.group_id) ||
-              mapping.device_block_id < 0 ||
-              mapping.device_block_id >=
-                  layout_.device_block_count(mapping.group_id)) {
+          if (!layout_.contains_mapping(mapping)) {
             LOG(ERROR) << "Host KV request contains an unknown group or block.";
             return false;
           }
@@ -112,23 +116,6 @@ bool HostKVTransfer::valid_request(const HostKVRequest& request,
       };
   return validate_mappings(request.target_mappings) &&
          validate_mappings(request.draft_mappings);
-}
-
-bool HostKVTransfer::valid_handle(const HostKVRequest& request,
-                                  const HostKVLoadHandle& handle) const {
-  if (handle.synchronizer == nullptr) {
-    LOG(ERROR) << "Host KV load requires a synchronizer.";
-    return false;
-  }
-  const uint32_t expected_event_count =
-      load_event_count() +
-      static_cast<uint32_t>(!request.draft_mappings.empty());
-  if (handle.synchronizer->size() != expected_event_count ||
-      handle.layers_per_event != layers_per_event()) {
-    LOG(ERROR) << "Host KV load handle does not match the transfer strategy.";
-    return false;
-  }
-  return true;
 }
 
 std::unique_ptr<HostKVTransfer> create_host_kv_transfer(

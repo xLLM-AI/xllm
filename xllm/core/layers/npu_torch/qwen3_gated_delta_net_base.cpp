@@ -155,51 +155,52 @@ torch::Tensor expand_sequence_tensor_to_batch(const torch::Tensor& tensor,
       .contiguous();
 }
 
-torch::Tensor run_causal_conv1d_graph_update(
+torch::Tensor dispatch_causal_conv1d_update(
     const std::shared_ptr<xllm::npu::AclGraphTaskUpdateContext>& graph_context,
     const torch::Tensor& x,
     const torch::Tensor& weight,
     const torch::Tensor& conv_state,
-    const std::optional<torch::Tensor>& bias,
     const std::vector<int64_t>& query_start_loc,
     const std::vector<int64_t>& cache_indices,
-    const std::vector<int64_t>& num_accepted_tokens,
-    xllm::npu::CausalConv1dGraphBranch branch) {
-  CHECK(graph_context != nullptr && graph_context->capturing)
-      << "causal_conv1d graph update can only be registered during capture";
+    const std::vector<int64_t>& num_accepted_tokens) {
+  const bool capture = graph_context != nullptr && graph_context->capturing;
+  if (capture) {
+    CHECK_EQ(cache_indices.size() + 1, query_start_loc.size())
+        << "cache_indices must be sequence-scoped";
+    CHECK_EQ(query_start_loc.back(), x.size(/*dim=*/0))
+        << "query_start_loc must cover the captured convolution input";
+    CHECK_EQ(num_accepted_tokens.size(), cache_indices.size())
+        << "num_accepted_tokens must be sequence-scoped";
+  }
+
+  torch::Tensor output = torch::empty_like(x);
+  auto run = [&] {
+    xllm::kernel::causal_conv1d_out(
+        output,
+        x,
+        weight,
+        conv_state,
+        /*bias_opt=*/std::nullopt,
+        torch::IntArrayRef(query_start_loc),
+        torch::IntArrayRef(cache_indices),
+        /*initial_state_mode_opt=*/torch::IntArrayRef(),
+        torch::IntArrayRef(num_accepted_tokens),
+        /*activation_mode=*/xllm::npu::kCausalConv1dActivationSilu,
+        /*pad_slot_id=*/xllm::npu::kCausalConv1dGraphPadSlotId,
+        /*run_mode=*/xllm::npu::kCausalConv1dRunModeUpdate);
+  };
+  if (!capture) {
+    run();
+    return output;
+  }
 
   c10_npu::NPUStream stream = c10_npu::getCurrentNPUStream();
   auto event = std::make_shared<c10_npu::NPUEvent>(ACL_EVENT_EXTERNAL);
   event->block(stream);
   event->reset(stream);
 
-  torch::Tensor output;
   c10_npu::graph_task_group_begin(stream);
-  const std::vector<int64_t> empty_host_args;
-  CHECK(!query_start_loc.empty())
-      << "query_start_loc must be populated for causal_conv1d graph update";
-  CHECK_EQ(query_start_loc.back(), x.size(0))
-      << "query_start_loc must be padded to x.shape[0] during graph capture";
-  CHECK_EQ(cache_indices.size() + 1, query_start_loc.size())
-      << "cache_indices must be sequence-scoped";
-  if (branch == xllm::npu::CausalConv1dGraphBranch::kSpecVerify) {
-    CHECK_EQ(num_accepted_tokens.size(), cache_indices.size())
-        << "num_accepted_tokens must be sequence-scoped for spec verify";
-  }
-
-  output = torch::empty_like(x);
-  xllm::kernel::causal_conv1d_out(output,
-                                  x,
-                                  weight,
-                                  conv_state,
-                                  bias,
-                                  torch::IntArrayRef(query_start_loc),
-                                  torch::IntArrayRef(cache_indices),
-                                  torch::IntArrayRef(empty_host_args),
-                                  torch::IntArrayRef(num_accepted_tokens),
-                                  xllm::npu::kCausalConv1dActivationSilu,
-                                  xllm::npu::kCausalConv1dGraphPadSlotId,
-                                  xllm::npu::kCausalConv1dRunModeUpdate);
+  run();
   c10_npu::NPUTaskGroupHandle handle = c10_npu::graph_task_group_end(stream);
 
   xllm::npu::CausalConv1dGraphTask task;
@@ -207,11 +208,6 @@ torch::Tensor run_causal_conv1d_graph_update(
   task.x = x;
   task.weight = weight;
   task.conv_state = conv_state;
-  task.bias = bias;
-  task.activation_mode = xllm::npu::kCausalConv1dActivationSilu;
-  task.pad_slot_id = xllm::npu::kCausalConv1dGraphPadSlotId;
-  task.run_mode = xllm::npu::kCausalConv1dRunModeUpdate;
-  task.branch = branch;
   task.capture_order = graph_context->next_capture_order++;
   task.handle = handle;
   task.event = std::move(event);
@@ -219,7 +215,7 @@ torch::Tensor run_causal_conv1d_graph_update(
   return output;
 }
 
-torch::Tensor run_spec_verify_gated_delta_rule(
+torch::Tensor gated_delta_rule_update(
     torch::Tensor query,
     torch::Tensor key,
     torch::Tensor value,
@@ -390,9 +386,6 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
 
   // Save the gathered hidden-state size for potential padding later.
   const int64_t original_num_tokens = h.size(0);
-  const bool use_spec_verify =
-      input_params.meta.batch_forward_type.is_decode() &&
-      input_params.meta.q_max_seq_len > 1;
   const bool is_any_prefill =
       attn_metadata.is_prefill || attn_metadata.is_chunked_prefill;
   torch::Tensor mixed_qkv, z, b, a;
@@ -448,6 +441,9 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
   torch::Tensor logical_state_indices =
       get_linear_state_indices(input_params, device);
   const int64_t checkpoint_stride = kv_cache.linear_checkpoint_stride();
+  const bool checkpointed_decode =
+      checkpoint_stride > 1 && seq_len > 1 &&
+      input_params.meta.batch_forward_type.is_decode();
   const torch::Tensor conv_state_indices = kv_cache.physical_row_indices(
       logical_state_indices, KVCacheTensorRole::CONV);
   torch::Tensor linear_state_base_indices =
@@ -456,11 +452,7 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
                                           KVCacheTensorRole::SSM)
           : build_linear_state_base_indices(logical_state_indices,
                                             checkpoint_stride);
-  auto graph_context = input_params.graph.acl_graph_task_update_context;
-  const bool register_conv1d_graph_update =
-      graph_context != nullptr && graph_context->capturing;
-
-  if (!use_spec_verify && is_any_prefill) {
+  if (!checkpointed_decode && is_any_prefill) {
     torch::IntArrayRef num_accepted_tokens_opt;
     std::vector<int64_t> linear_state_indices_vec(
         input_params.embedding.linear_state_ids.begin(),
@@ -542,99 +534,56 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
       mixed_qkv = mixed_qkv.transpose(1, 2);
     }
   } else {
-    if (use_spec_verify) {
-      CHECK(input_params.num_accepted_tokens.defined())
-          << "num_accepted_tokens must be populated for Qwen3.5 spec verify";
-    }
     torch::Tensor conv_input = reshape_qkvz_unpad(attn_metadata, mixed_qkv);
-    const auto& num_accepted = use_spec_verify
-                                   ? input_params.num_accepted_tokens_host
-                                   : std::vector<int64_t>();
-    std::vector<int64_t> linear_state_indices_host(
-        input_params.embedding.linear_state_ids.begin(),
-        input_params.embedding.linear_state_ids.end());
-    if (kv_cache.is_static_shared()) {
-      for (int64_t& index : linear_state_indices_host) {
-        index = kv_cache.physical_row_index(index, KVCacheTensorRole::CONV);
-      }
-    }
-    if (register_conv1d_graph_update) {
-      if (use_spec_verify) {
-        const auto conv1d_branch =
-            xllm::npu::CausalConv1dGraphBranch::kSpecVerify;
-        mixed_qkv = run_causal_conv1d_graph_update(
-            graph_context,
-            conv_input,
-            conv_weight,
-            conv_cache,
-            std::optional<torch::Tensor>(),
-            input_params.parallel.query_start_loc,
-            linear_state_indices_host,
-            num_accepted,
-            conv1d_branch);
-      } else {
-        auto conv_input_2d = conv_input.dim() == 3
-                                 ? conv_input.reshape({-1, conv_input.size(-1)})
-                                 : conv_input;
-        xllm::kernel::CausalConv1dUpdateParams conv1d_params;
-        conv1d_params.x = conv_input_2d;
-        conv1d_params.conv_state = conv_cache;
-        conv1d_params.weight = conv_weight;
-        conv1d_params.conv_state_indices = conv_state_indices;
-        conv1d_params.query_start_loc = attn_metadata.q_cu_seq_lens;
-        conv1d_params.max_query_len = attn_metadata.max_query_len;
-        mixed_qkv = xllm::kernel::causal_conv1d_update(conv1d_params);
-        if (conv_input.dim() == 3) {
-          mixed_qkv =
-              mixed_qkv.view({conv_input.size(0), -1, mixed_qkv.size(-1)});
+    if (checkpointed_decode) {
+      std::vector<int64_t> linear_state_indices_host(
+          input_params.embedding.linear_state_ids.begin(),
+          input_params.embedding.linear_state_ids.end());
+      if (kv_cache.is_static_shared()) {
+        for (int64_t& index : linear_state_indices_host) {
+          index = kv_cache.physical_row_index(index,
+                                              /*role=*/KVCacheTensorRole::CONV);
         }
       }
+      const auto& accepted_host = input_params.num_accepted_tokens_host;
+      const auto default_accepted =
+          accepted_host.empty() ? std::vector<int64_t>(batch_size, /*value=*/1)
+                                : std::vector<int64_t>();
+      mixed_qkv = dispatch_causal_conv1d_update(
+          input_params.graph.acl_graph_task_update_context,
+          conv_input,
+          conv_weight,
+          conv_cache,
+          input_params.parallel.query_start_loc,
+          linear_state_indices_host,
+          accepted_host.empty() ? default_accepted : accepted_host);
     } else {
-      if (use_spec_verify) {
-        torch::Tensor output = torch::empty_like(conv_input);
-        xllm::kernel::causal_conv1d_out(
-            output,
-            conv_input,
-            conv_weight,
-            conv_cache,
-            std::optional<torch::Tensor>(),
-            torch::IntArrayRef(input_params.parallel.query_start_loc),
-            torch::IntArrayRef(linear_state_indices_host),
-            torch::IntArrayRef(std::vector<int64_t>()),
-            torch::IntArrayRef(num_accepted),
-            xllm::npu::kCausalConv1dActivationSilu,
-            xllm::npu::kCausalConv1dGraphPadSlotId,
-            xllm::npu::kCausalConv1dRunModeUpdate);
-        mixed_qkv = output;
-      } else {
-        auto conv_input_2d = conv_input.dim() == 3
-                                 ? conv_input.reshape({-1, conv_input.size(-1)})
-                                 : conv_input;
-        xllm::kernel::CausalConv1dUpdateParams conv1d_params;
-        conv1d_params.x = conv_input_2d;
-        conv1d_params.conv_state = conv_cache;
-        conv1d_params.weight = conv_weight;
-        conv1d_params.conv_state_indices = conv_state_indices;
-        conv1d_params.query_start_loc = attn_metadata.q_cu_seq_lens;
-        conv1d_params.max_query_len = attn_metadata.max_query_len;
-        mixed_qkv = xllm::kernel::causal_conv1d_update(conv1d_params);
-        if (conv_input.dim() == 3) {
-          mixed_qkv =
-              mixed_qkv.view({conv_input.size(0), -1, mixed_qkv.size(-1)});
-        }
+      auto conv_input_2d =
+          conv_input.dim() == 3
+              ? conv_input.reshape({-1, conv_input.size(/*dim=*/-1)})
+              : conv_input;
+      xllm::kernel::CausalConv1dUpdateParams conv1d_params;
+      conv1d_params.x = conv_input_2d;
+      conv1d_params.conv_state = conv_cache;
+      conv1d_params.weight = conv_weight;
+      conv1d_params.conv_state_indices = conv_state_indices;
+      conv1d_params.query_start_loc = attn_metadata.q_cu_seq_lens;
+      conv1d_params.max_query_len = attn_metadata.max_query_len;
+      mixed_qkv = xllm::kernel::causal_conv1d_update(conv1d_params);
+      if (conv_input.dim() == 3) {
+        mixed_qkv = mixed_qkv.view(
+            {conv_input.size(/*dim=*/0), -1, mixed_qkv.size(/*dim=*/-1)});
       }
     }
     mixed_qkv = reshape_projected_tokens_with_pad(attn_metadata, mixed_qkv);
     mixed_qkv = mixed_qkv.transpose(1, 2);
   }
   const bool use_fused_sigmoid_gdn_decode =
-      fla_ssm_state_layout && !use_spec_verify && !is_any_prefill &&
-      checkpoint_stride == 1;
+      fla_ssm_state_layout && !is_any_prefill && checkpoint_stride == 1;
   torch::Tensor g;
   torch::Tensor beta;
   // Compute gated delta net decay and beta terms.
-  if (use_spec_verify || attn_metadata.is_chunked_prefill ||
-      checkpoint_stride > 1) {
+  if (attn_metadata.is_chunked_prefill || checkpoint_stride > 1) {
     beta = torch::sigmoid(b);
     torch::Tensor A_log_exp = A_log_.exp();
     torch::Tensor a_float = a.to(torch::kFloat32);
@@ -672,11 +621,16 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
   torch::Tensor core_attn_out;
   torch::Tensor last_recurrent_state;
   // Apply chunked or recurrent gated-delta attention and update caches.
-  if (use_spec_verify) {
-    torch::Tensor spec_num_accepted_tokens = expand_sequence_tensor_to_batch(
-        input_params.num_accepted_tokens.to(device, torch::kInt32),
-        batch_size,
-        "num_accepted_tokens");
+  if (checkpointed_decode) {
+    const auto& accepted = input_params.num_accepted_tokens;
+    torch::Tensor accepted_tokens =
+        accepted.defined()
+            ? expand_sequence_tensor_to_batch(
+                  accepted.to(device, /*dtype=*/torch::kInt32),
+                  batch_size,
+                  /*name=*/"num_accepted_tokens")
+            : torch::ones({batch_size},
+                          torch::dtype(/*dtype=*/torch::kInt32).device(device));
     torch::Tensor spec_linear_state_base_indices =
         expand_sequence_tensor_to_batch(
             linear_state_base_indices, batch_size, "linear_state_base_indices");
@@ -688,18 +642,17 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
     torch::Tensor checkpoint_indices =
         spec_linear_state_base_indices.unsqueeze(1) + step_offsets;
     double scale = 1.0 / std::sqrt(static_cast<float>(processed_q.size(-1)));
-    core_attn_out =
-        run_spec_verify_gated_delta_rule(processed_q,
-                                         processed_k,
-                                         processed_v,
-                                         g,
-                                         beta,
-                                         ssm_cache,
-                                         checkpoint_indices,
-                                         spec_num_accepted_tokens,
-                                         attn_metadata.q_cu_seq_lens,
-                                         attn_metadata.q_seq_lens_vec,
-                                         scale);
+    core_attn_out = gated_delta_rule_update(processed_q,
+                                            processed_k,
+                                            processed_v,
+                                            g,
+                                            beta,
+                                            ssm_cache,
+                                            checkpoint_indices,
+                                            accepted_tokens,
+                                            attn_metadata.q_cu_seq_lens,
+                                            attn_metadata.q_seq_lens_vec,
+                                            scale);
   } else if (is_any_prefill) {
     CHECK_GE(attn_metadata.q_seq_lens_vec.size(),
              static_cast<size_t>(batch_size))

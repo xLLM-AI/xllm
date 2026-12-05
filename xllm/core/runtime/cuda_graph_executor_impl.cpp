@@ -1127,10 +1127,6 @@ CudaGraphExecutorImpl::get_graph_memory_usage_stats() {
   return stats;
 }
 
-size_t CudaGraphExecutorImpl::get_graph_memory_usage_bytes() {
-  return get_graph_memory_usage_stats().executor_total_bytes;
-}
-
 void CudaGraphExecutorImpl::log_graph_memory_after_capture() {
   const auto stats = get_graph_memory_usage_stats();
   const size_t executor_total_bytes = stats.executor_total_bytes;
@@ -1231,7 +1227,7 @@ ModelOutput CudaGraphExecutorImpl::run(const torch::Tensor& tokens,
                                        const ModelParamsView& params) {
   const bool is_prefill = params.meta.batch_forward_type.is_prefill();
   const bool is_decode = params.meta.batch_forward_type.is_decode() &&
-                         !params.meta.is_multi_token_decode();
+                         params.meta.q_max_seq_len <= 1;
 
   const uint32_t n_tokens = tokens.size(/*dim=*/0);
   const uint32_t bucket_num_tokens =

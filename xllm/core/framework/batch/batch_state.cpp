@@ -85,50 +85,10 @@ void BatchState::update_forward_type(Sequence* sequence) {
   }
 }
 
-void BatchState::reserve(size_t sequence_count, size_t group_count) {
-  reserve(sequence_count, group_count, sequence_count);
-}
-
-void BatchState::reserve(size_t sequence_count,
-                         size_t group_count,
-                         size_t input_embedding_count) {
+void BatchState::reserve(size_t sequence_count, size_t input_embedding_count) {
   sequence_plan_.reserve(sequence_count);
   pending_cache_leases_.reserve(sequence_count);
   input_embeddings_vec_.reserve(input_embedding_count);
-  sequence_groups_.reserve(group_count);
-}
-
-void BatchState::add(SequencesGroup* sequence_group) {
-  CHECK(sequence_group != nullptr);
-  CHECK(!sequence_group->sequences().empty());
-  set_batch_id();
-  sequence_groups_.emplace_back(sequence_group);
-}
-
-void BatchState::refresh_forward_type(const std::vector<Sequence*>& sequences) {
-  batch_forward_type_ = BatchForwardType();
-  for (auto* sequence : sequences) {
-    update_forward_type(sequence);
-  }
-}
-
-size_t BatchState::num_group_sequences() const {
-  size_t count = 0;
-  for (const auto* group : sequence_groups_) {
-    count += group->sequences().size();
-  }
-  return count;
-}
-
-std::vector<Sequence*> BatchState::group_sequences() const {
-  std::vector<Sequence*> sequences;
-  sequences.reserve(num_group_sequences());
-  for (const auto* group : sequence_groups_) {
-    for (const auto& sequence : group->sequences()) {
-      sequences.emplace_back(sequence.get());
-    }
-  }
-  return sequences;
 }
 
 void BatchState::submit_forward() {
@@ -152,9 +112,9 @@ void BatchState::complete_forward() {
   prefix_producer_.reset();
 }
 
-BatchInputData BatchState::input_data(const BatchSequencePlan& plan) {
+BatchInputData BatchState::prepare_batch_input() {
   if (prefix_producer_) {
-    for (Sequence* sequence : plan.sequences()) {
+    for (Sequence* sequence : sequence_plan_.sequences()) {
       sequence->kv_state().set_prefix_producer(prefix_producer_);
       sequence->kv_state().set_prefix_consumer(nullptr);
     }
@@ -170,7 +130,7 @@ BatchInputData BatchState::input_data(const BatchSequencePlan& plan) {
     };
     std::vector<Block> retained_blocks;
     size_t block_count = 0;
-    for (auto* sequence : plan.sequences()) {
+    for (auto* sequence : sequence_plan_.sequences()) {
       const auto blocks = sequence->kv_state().blocks(BlockType::KV);
       if (!sequence->kv_state().pd_transfer() &&
           needs_execution_lease(blocks)) {
@@ -178,7 +138,7 @@ BatchInputData BatchState::input_data(const BatchSequencePlan& plan) {
       }
     }
     retained_blocks.reserve(block_count);
-    for (auto* sequence : plan.sequences()) {
+    for (auto* sequence : sequence_plan_.sequences()) {
       const auto blocks = sequence->kv_state().blocks(BlockType::KV);
       if (sequence->kv_state().pd_transfer() ||
           !needs_execution_lease(blocks)) {
@@ -194,19 +154,12 @@ BatchInputData BatchState::input_data(const BatchSequencePlan& plan) {
           std::move(retained_blocks), std::move(pending_cache_leases_));
     }
   }
-  return {plan.sequences(),
-          sequence_groups_,
-          plan.budgets(),
+  return {sequence_plan_.sequences(),
+          sequence_plan_.budgets(),
           input_embeddings_vec_,
           mm_data_vec_,
           batch_id_,
           batch_forward_type_};
-}
-
-BatchInputData BatchState::prepare_batch_input() {
-  CHECK(sequence_groups_.empty() || !sequence_plan_.empty())
-      << "Sequence input requires scheduled sequences";
-  return input_data(sequence_plan_);
 }
 
 template <typename Input>
@@ -219,8 +172,6 @@ Input BatchState::build_forward_input(const BatchInputData& data,
       data, &args, options, thread_pool, mapping_tracker);
   auto input = builder.build_forward_input<Input>();
 
-  input.input_params.meta.requires_host_restore =
-      std::exchange(requires_host_restore_, false);
   if (input.runtime.cache_lease) {
     std::vector<std::shared_ptr<KVCacheBlockLease>> leases;
     leases.reserve(2);

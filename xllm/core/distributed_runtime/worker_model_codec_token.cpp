@@ -212,7 +212,7 @@ bool decode_token_output(const Response& response,
       }
       sample.mm_embeddings.emplace_back(std::move(tensor));
     }
-    sample.speculative_token_stats.accepted_tokens =
+    sample.speculative_token_stats.num_accepted_draft_tokens_ =
         sequence.speculative_token_stats().accepted_tokens();
     sample.speculative_token_stats.proposed_tokens =
         sequence.speculative_token_stats().proposed_tokens();
@@ -368,7 +368,7 @@ bool encode_token_output(
           speculative_token_stats[static_cast<size_t>(output_idx)];
       proto::SpeculativeTokenStats* pb_stats =
           pb_seq_out->mutable_speculative_token_stats();
-      pb_stats->set_accepted_tokens(stats.accepted_tokens);
+      pb_stats->set_accepted_tokens(stats.num_accepted_draft_tokens_);
       pb_stats->set_proposed_tokens(stats.proposed_tokens);
       pb_stats->set_verified_rounds(stats.verified_rounds);
     }

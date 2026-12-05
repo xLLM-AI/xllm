@@ -17,27 +17,14 @@ limitations under the License.
 
 #include <torch/types.h>
 
-#include <cstdint>
 #include <vector>
 
 #include "core/framework/sampling/sampling_params.h"
-#include "core/framework/speculative/verify_layout.h"
 
 namespace xllm {
 
-struct SpecMetrics {
-  // Accepted drafts at one zero-based position, summed over the batch.
-  std::vector<int64_t> num_accepted_tokens_per_pos;
-  std::vector<SpeculativeTokenStats> sequence_stats;
-  // Batch totals, accumulated by make_spec_metrics alongside sequence_stats.
-  int64_t num_draft_tokens = 0;
-  int64_t num_accepted_tokens = 0;
-  int64_t constrained_num_accepted_tokens = 0;
-  int64_t constrained_num_draft_tokens = 0;
-};
-
-SpecMetrics make_spec_metrics(const SpecVerifyStats& stats);
-
-void record_spec_metrics(const SpecMetrics& metrics);
+std::vector<SpeculativeTokenStats> record_spec_metrics(
+    const torch::Tensor& next_tokens,
+    const std::vector<char>& constrained_mask);
 
 }  // namespace xllm

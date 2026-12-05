@@ -68,11 +68,6 @@ class GraphPersistentParam final {
   torch::Tensor input_embeds_;
 };
 
-struct GraphOwnedBuffers final {
-  torch::Tensor num_accepted_tokens;
-  std::vector<torch::Tensor> multi_block_tables;
-};
-
 struct GraphActionWorkspace final {
   torch::Tensor input_host;
   torch::Tensor input_device;
@@ -115,8 +110,6 @@ class MluGraph final {
   GraphPersistentParam* persistent_param_;  // not owned
 
   std::unique_ptr<ModelGraphMetadataState> model_graph_metadata_state_;
-
-  GraphOwnedBuffers owned_buffers_;
 };
 
 class MluGraphExecutorImpl final : public ExecutorImpl {

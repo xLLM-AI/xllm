@@ -119,8 +119,8 @@ void Sequence::record_speculative_token_stats(
   if (sequence_params_.speculative_token_stats == nullptr) {
     return;
   }
-  sequence_params_.speculative_token_stats->accepted_tokens +=
-      stats.accepted_tokens;
+  sequence_params_.speculative_token_stats->num_accepted_draft_tokens_ +=
+      stats.num_accepted_draft_tokens_;
   sequence_params_.speculative_token_stats->proposed_tokens +=
       stats.proposed_tokens;
   sequence_params_.speculative_token_stats->verified_rounds +=

@@ -54,37 +54,12 @@ struct AclGraphTaskUpdateContext;
 
 struct StaticGraphTaskSignature {
   int64_t linear_state_id = 0;
-  int64_t num_accepted_tokens = 0;
+  int64_t num_accepted_tokens = 1;
   int64_t query_start_loc_begin = 0;
   int64_t query_start_loc_end = 0;
 
   bool operator==(const StaticGraphTaskSignature&) const = default;
 };
-
-inline std::optional<StaticGraphTaskSignature> make_static_graph_task_signature(
-    const ModelParamsView& params) {
-  if (params.parallel.query_start_loc.size() != 2 ||
-      params.embedding.linear_state_ids.size() != 1 ||
-      params.num_accepted_tokens_host.size() != 1) {
-    return std::nullopt;
-  }
-  return StaticGraphTaskSignature{
-      .linear_state_id = params.embedding.linear_state_ids.front(),
-      .num_accepted_tokens = params.num_accepted_tokens_host.front(),
-      .query_start_loc_begin = params.parallel.query_start_loc.front(),
-      .query_start_loc_end = params.parallel.query_start_loc.back(),
-  };
-}
-
-inline StaticGraphTaskSignature make_static_graph_task_signature(
-    const SpecVerifyGraphTaskSignal& signal) {
-  return StaticGraphTaskSignature{
-      .linear_state_id = signal.linear_state_id,
-      .num_accepted_tokens = signal.num_accepted_tokens,
-      .query_start_loc_begin = 0,
-      .query_start_loc_end = signal.spec_width,
-  };
-}
 
 // ACL graph executor using libtorch NPUGraph for memory management
 // NPUGraph provides mempool to manage temporary tensors during forward pass
@@ -97,7 +72,7 @@ class AclGraph {
   ~AclGraph();
 
   // Capture computation graph for given bucket num_tokens
-  bool capture(CausalLM* model,
+  void capture(CausalLM* model,
                const runtime::Options& options,
                const torch::Tensor& tokens,
                const torch::Tensor& positions,
@@ -118,12 +93,8 @@ class AclGraph {
                              std::vector<KVCache>& kv_cache,
                              const ModelParamsView& params);
 
-  bool prepare_static_mtp_graph_tasks(const SpecVerifyGraphTaskSignal& signal,
+  void prepare_static_mtp_graph_tasks(const StaticGraphTaskSignature& signature,
                                       const c10_npu::NPUStream& signal_stream);
-
-  torch::Tensor get_hidden_states(uint32_t actual_num_tokens = 0) const {
-    return persistent_param_.hidden_states(actual_num_tokens);
-  }
 
  private:
   void make_graph_wait_for_current_stream(aclrtStream current_stream);
@@ -132,13 +103,9 @@ class AclGraph {
                                     const torch::Tensor& positions,
                                     ModelParamsView& params);
   void update_spec_verify_attention_tiling(const ModelParamsView& params);
-  bool has_fused_infer_attention_graph_tasks() const;
 
-  bool update_graph_tasks(const ModelParamsView& params,
-                          bool update_causal_conv1d_tasks);
-  void signal_static_causal_conv1d_tasks(
-      const c10_npu::NPUStream& signal_stream);
-  void capture_static_graph_task_signature(const ModelParamsView& params);
+  void replay_and_update_task_params(const ModelParamsView& params,
+                                     bool update_causal_conv1d_tasks);
 
   // NPUGraph with mempool for managing temporary tensors during forward pass
   c10_npu::NPUGraph graph_;
@@ -157,10 +124,12 @@ class AclGraph {
   std::shared_ptr<AclGraphTaskUpdateContext> graph_task_context_;
   std::optional<c10_npu::NPUStream> update_stream_;
   std::atomic<bool> replay_inputs_prepared_{false};
+  std::atomic<bool> static_tasks_signaled_{false};
   bool first_hybrid_replay_after_capture_ = false;
   std::optional<StaticGraphTaskSignature> static_graph_task_signature_;
-  std::optional<std::array<const void*, 12>>
+  std::optional<std::array<const void*, 11>>
       spec_verify_input_addresses_at_capture_;
+  torch::Tensor graph_input_tokens_;
   torch::Tensor graph_paged_attention_tiling_data_;
   std::optional<kernel::npu::PagedAttentionTilingLayout>
       spec_verify_paged_attention_tiling_layout_;
@@ -190,7 +159,7 @@ class AclGraphExecutorImpl final : public ExecutorImpl {
                            std::vector<KVCache>& kv_caches,
                            const ModelParamsView& params) override;
 
-  bool prepare_static_mtp_graph_tasks(const SpecVerifyGraphTaskSignal& signal,
+  void prepare_static_mtp_graph_tasks(const SpecVerifyGraphTaskSignal& signal,
                                       const Stream& signal_stream) override;
 
  private:
@@ -219,14 +188,10 @@ class AclGraphExecutorImpl final : public ExecutorImpl {
   int32_t next_replay_slot_ = 0;
   int32_t last_started_replay_slot_ = -1;
 
-  // Get bucket num_tokens for given num_tokens
-  // For num_tokens <= 8: use 1, 2, 4, 8
-  // For num_tokens > 8: use multiples of 16
-  uint32_t get_bucket_num_tokens(uint32_t num_tokens) const;
+  bool supports_graph_input(const ModelParamsView& params) const;
 
   uint64_t get_graph_key(uint32_t bucket_num_tokens,
-                         const ModelParamsView& params,
-                         uint64_t attention_plan_class = 0) const;
+                         const ModelParamsView& params) const;
 
   std::optional<uint64_t> find_spec_verify_attention_plan_class(
       uint64_t lookup_key);

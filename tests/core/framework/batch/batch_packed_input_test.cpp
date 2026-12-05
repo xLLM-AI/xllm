@@ -617,7 +617,7 @@ TEST(BatchPackedInputTest, PackedProtoLazyUnpackPreservesLinearReadWriteIds) {
   std::vector<Sequence*> sequences = {&seq, &second_sequence};
   std::vector<uint32_t> budgets = {4, 4};
   const BatchInputData batch_input_data{
-      sequences, {}, budgets, {}, {}, 1, BatchForwardType::DECODE};
+      sequences, budgets, {}, {}, 1, BatchForwardType::DECODE};
   ForwardInputBuilder builder(batch_input_data, nullptr);
 
   LlmForwardInput input = builder.build_forward_input();
@@ -1019,7 +1019,7 @@ TEST(BatchPackedInputTest, PackedProtoLazyUnpackRestoresDoSample) {
   std::vector<Sequence*> sequences = {&seq};
   std::vector<uint32_t> budgets = {4};
   const BatchInputData batch_input_data{
-      sequences, {}, budgets, {}, {}, 1, BatchForwardType::DECODE};
+      sequences, budgets, {}, {}, 1, BatchForwardType::DECODE};
   ForwardInputBuilder builder(batch_input_data, nullptr);
 
   LlmForwardInput input = builder.build_forward_input();
@@ -1206,9 +1206,6 @@ TEST(BatchPackedInputTest, LlmSnapshotTransferMovesSpecExecutionTensors) {
   params.graph.expanded_tiling_data = values;
   params.graph.expanded_kv_seq_lens_vec = {5};
   params.graph.input_tokens_override = values;
-  params.graph.spec_verify_draft_token_sources = {values};
-  params.graph.spec_verify_source_addresses_stable = true;
-  params.graph.spec_verify_static_graph_tasks_prepared = true;
   params.multi_block_tables = {values};
   params.num_accepted_tokens = values;
   params.num_accepted_tokens_host = {6};
@@ -1226,7 +1223,6 @@ TEST(BatchPackedInputTest, LlmSnapshotTransferMovesSpecExecutionTensors) {
       converted.graph.expanded_paged_kv_last_page_len,
       converted.graph.expanded_tiling_data,
       converted.graph.input_tokens_override,
-      converted.graph.spec_verify_draft_token_sources.at(0),
       converted.num_accepted_tokens};
   for (const auto& tensor : transferred_tensors) {
     ASSERT_TRUE(tensor.defined());
@@ -1237,8 +1233,6 @@ TEST(BatchPackedInputTest, LlmSnapshotTransferMovesSpecExecutionTensors) {
   ASSERT_NE(converted.mtp_topk_state, nullptr);
   EXPECT_EQ(converted.mtp_topk_state->device(), target_device);
   EXPECT_FALSE(converted.has_multimodal());
-  EXPECT_TRUE(converted.graph.spec_verify_source_addresses_stable);
-  EXPECT_TRUE(converted.graph.spec_verify_static_graph_tasks_prepared);
   EXPECT_EQ(converted.embedding.extra_token_ids, (std::vector<int32_t>{3}));
   EXPECT_EQ(converted.embedding.mtp_bootstrap_row_idxes,
             (std::vector<int32_t>{4}));
@@ -1563,7 +1557,7 @@ TEST(BatchPackedInputTest, PackedProtoLazyToPreservesJsonMetadata) {
   std::vector<Sequence*> sequences = {&sequence};
   std::vector<uint32_t> allowed_max_tokens = {4};
   const BatchInputData batch_input_data{
-      sequences, {}, allowed_max_tokens, {}, {}, 2, BatchForwardType::DECODE};
+      sequences, allowed_max_tokens, {}, {}, 2, BatchForwardType::DECODE};
   ForwardInputBuilder builder(batch_input_data, nullptr);
   LlmForwardInput input = builder.build_forward_input();
 

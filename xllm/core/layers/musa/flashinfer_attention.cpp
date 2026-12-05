@@ -43,13 +43,6 @@ bool is_fa3_shape_supported(int64_t head_size,
   return head_size == 256 && (gqa_ratio == 6 || gqa_ratio == 8);
 }
 
-bool use_expanded_spec_decode_attention(
-    const AttentionMetadata& attn_metadata) {
-  const ExpandedDecodeMetadata& expanded = attn_metadata.expanded_decode;
-  return expanded.enabled && expanded.paged_kv_indptr.defined() &&
-         expanded.paged_kv_indptr.numel() >= 2;
-}
-
 AttentionMetadata build_expanded_decode_metadata(
     const AttentionMetadata& attn_metadata) {
   AttentionMetadata decode_meta = attn_metadata;
@@ -198,7 +191,7 @@ FlashInferAttentionImpl::forward(const AttentionMetadata& attn_metadata,
     prefill_forward(
         attn_metadata, query, key, value, output, output_lse, k_cache, v_cache);
   } else if (attn_metadata.is_chunked_prefill &&
-             !attn_metadata.expanded_decode.enabled &&
+             !attn_metadata.expanded_decode.block_table.defined() &&
              !(attn_metadata.batch_forward_type.is_decode() &&
                attn_metadata.max_query_len > 1) &&
              (!attn_metadata.plan_info ||
@@ -539,7 +532,7 @@ void FlashInferAttentionImpl::decoder_forward(
     const torch::Tensor& k_cache,
     const torch::Tensor& v_cache) {
   std::optional<AttentionMetadata> expanded_decode_meta;
-  if (use_expanded_spec_decode_attention(attn_metadata)) {
+  if (attn_metadata.expanded_decode.block_table.defined()) {
     expanded_decode_meta = build_expanded_decode_metadata(attn_metadata);
   }
   const AttentionMetadata& decode_attn =

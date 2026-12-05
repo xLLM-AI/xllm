@@ -136,9 +136,9 @@ HostKVLayout::HostKVLayout(int64_t num_layers,
     CHECK_GE(group.group_id, 0) << "host KV group id must be non-negative.";
     CHECK(!group.host_roles.empty()) << "host KV host roles must not be empty.";
     CHECK(!group.layers.empty()) << "host KV group layers must not be empty.";
-    CHECK(
-        groups_by_id_.emplace(group.group_id, GroupIndex{group_offset}).second)
-        << "duplicate host KV group id.";
+    auto [group_it, inserted] =
+        groups_by_id_.emplace(group.group_id, GroupIndex{group_offset});
+    CHECK(inserted) << "duplicate host KV group id.";
 
     for (const auto& role_tensor : group.host_roles) {
       validate_role_id(role_tensor.first);
@@ -171,7 +171,7 @@ HostKVLayout::HostKVLayout(int64_t num_layers,
                 return lhs.absolute_layer_id < rhs.absolute_layer_id;
               });
 
-    GroupIndex& index = groups_by_id_.at(group.group_id);
+    GroupIndex& index = group_it->second;
     index.host_block_count = group.host_roles.begin()->second.size(0);
     index.device_block_count =
         group.layers.front().device_roles.begin()->second.size(0);
@@ -212,26 +212,20 @@ HostKVLayout::HostKVLayout(const HostKVLayoutInput& input,
                            const torch::Device& device)
     : HostKVLayout(input.num_layers, input.groups, device) {}
 
-const HostKVGroupLayout* HostKVLayout::find_group(int32_t group_id) const {
-  auto it = groups_by_id_.find(group_id);
-  if (it == groups_by_id_.end()) {
-    return nullptr;
+bool HostKVLayout::contains_mapping(const HostKVMapping& mapping) const {
+  if (mapping.host_block_id < 0 || mapping.device_block_id < 0) {
+    return false;
   }
-  return &groups_[it->second.group_offset];
+  const auto it = groups_by_id_.find(mapping.group_id);
+  return it != groups_by_id_.end() &&
+         mapping.host_block_id < it->second.host_block_count &&
+         mapping.device_block_id < it->second.device_block_count;
 }
 
 const HostKVGroupLayout& HostKVLayout::group(int32_t group_id) const {
   auto it = groups_by_id_.find(group_id);
   CHECK(it != groups_by_id_.end()) << "unknown host KV group.";
   return groups_[it->second.group_offset];
-}
-
-int64_t HostKVLayout::host_block_count(int32_t group_id) const {
-  return groups_by_id_.at(group_id).host_block_count;
-}
-
-int64_t HostKVLayout::device_block_count(int32_t group_id) const {
-  return groups_by_id_.at(group_id).device_block_count;
 }
 
 const std::vector<KVCacheTensorRole::Value>& HostKVLayout::active_roles(

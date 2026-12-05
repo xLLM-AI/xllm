@@ -567,18 +567,22 @@ void MluGraph::update_input_buffer(CausalLM* model,
       graph_params.meta.kv_max_seq_len = plan_.history_capacity;
     }
     graph_params.attn_metadata.reset();
+    graph_params.num_accepted_tokens =
+        plan_.key.grouped && plan_.layout.attention_row_query_len > 1 &&
+                !params.embedding.linear_state_ids.empty()
+            ? torch::empty(
+                  {plan_.layout.padded_num_reqs},
+                  torch::dtype(/*dtype=*/torch::kInt32).device(tokens.device()))
+            : torch::Tensor();
+    graph_params.num_accepted_tokens_host.clear();
     if (plan_.key.grouped) {
-      const auto options = torch::TensorOptions().device(tokens.device());
-      owned_buffers_.num_accepted_tokens = torch::empty(
-          {plan_.layout.padded_num_reqs}, options.dtype(torch::kInt32));
-      owned_buffers_.multi_block_tables.clear();
+      graph_params.multi_block_tables.clear();
+      graph_params.multi_block_tables.reserve(params.multi_block_tables.size());
       for (const torch::Tensor& table : params.multi_block_tables) {
-        owned_buffers_.multi_block_tables.emplace_back(torch::empty(
+        graph_params.multi_block_tables.emplace_back(torch::empty(
             {table.size(0) + extra_rows_of(plan_.layout), table.size(1)},
             table.options()));
       }
-      graph_params.num_accepted_tokens = owned_buffers_.num_accepted_tokens;
-      graph_params.multi_block_tables = owned_buffers_.multi_block_tables;
     }
 
     persistent_param_->bind_buffers(graph_params, plan_);
@@ -746,17 +750,6 @@ ModelOutput MluGraphExecutorImpl::run(const torch::Tensor& tokens,
     }
     auto graph_input =
         prepare_graph_input(params, plan->layout.padded_num_tokens);
-    const bool is_target_verify =
-        !options_.is_draft_engine() && params.meta.q_max_seq_len > 1;
-    if (graph_context_policy_ != GraphContextPolicy::MAX_CONTEXT &&
-        !is_target_verify &&
-        (params.num_accepted_tokens.defined() ||
-         !params.num_accepted_tokens_host.empty())) {
-      auto& graph_params = graph_input.mutable_params();
-      graph_params.num_accepted_tokens = torch::Tensor();
-      graph_params.num_accepted_tokens_host.clear();
-    }
-
     auto graph = std::make_unique<MluGraph>(persistent_param_.get(), *plan);
     graph->update_input_buffer(
         model_, tokens, positions, graph_input.params(), true);
@@ -777,7 +770,6 @@ ModelOutput MluGraphExecutorImpl::run(const torch::Tensor& tokens,
               << ", tokens_per_request=" << plan->layout.tokens_per_request
               << ", grouped=" << plan->key.grouped
               << ", draft=" << options_.is_draft_engine()
-              << ", verify=" << is_target_verify
               << ", padded_num_tokens=" << plan->layout.padded_num_tokens;
     log_memory_after_capture();
   }

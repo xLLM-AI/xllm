@@ -136,7 +136,8 @@ TEST_F(SharedMemoryOutputTest, LlmPreservesSpeculativeTokensAndJsonErrors) {
   EXPECT_EQ(output.outputs[0].tokens[1].embeddings,
             (std::vector<float>{2.0f, 3.0f}));
   EXPECT_EQ(output.outputs[1].tokens.size(), 3);
-  EXPECT_EQ(output.outputs[0].speculative_token_stats.accepted_tokens, 1);
+  EXPECT_EQ(
+      output.outputs[0].speculative_token_stats.num_accepted_draft_tokens_, 1);
   EXPECT_EQ(output.outputs[1].speculative_token_stats.proposed_tokens, 3);
   ASSERT_EQ(output.json_object_errors.size(), 1);
   EXPECT_EQ(output.json_object_errors[0].sample_sequence_id, "request#0");
@@ -217,7 +218,9 @@ TEST_F(SharedMemoryOutputTest,
     EXPECT_EQ(output.outputs[0].mm_embeddings[1].sizes().vec(),
               (std::vector<int64_t>{0, 3}));
     EXPECT_TRUE(output.outputs[1].mm_embeddings.empty());
-    EXPECT_EQ(output.outputs[1].speculative_token_stats.accepted_tokens, 2);
+    EXPECT_EQ(
+        output.outputs[1].speculative_token_stats.num_accepted_draft_tokens_,
+        2);
     EXPECT_EQ(output.outputs[1].speculative_token_stats.proposed_tokens, 3);
     EXPECT_EQ(output.expert_load_data, (std::vector<int64_t>{1, 2, 3, 4}));
 
@@ -347,7 +350,9 @@ TEST_F(SharedMemoryOutputTest,
     EXPECT_TRUE(
         torch::equal(output.outputs[0].mm_embeddings_metadata.at("token_tags"),
                      expected_tags));
-    EXPECT_EQ(output.outputs[0].speculative_token_stats.accepted_tokens, 2);
+    EXPECT_EQ(
+        output.outputs[0].speculative_token_stats.num_accepted_draft_tokens_,
+        2);
     EXPECT_EQ(output.outputs[0].speculative_token_stats.proposed_tokens, 3);
     EXPECT_EQ(output.prepared_token, 45);
 

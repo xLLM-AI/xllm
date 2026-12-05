@@ -654,7 +654,6 @@ TYPED_TEST(ForwardCacheLeaseTest,
       Batch batch(&sequence);
       prepared = batch.template prepare_forward_input<TypeParam>(ModelArgs());
       ASSERT_NE(prepared.runtime.cache_lease, nullptr);
-      EXPECT_FALSE(prepared.input_params.meta.requires_host_restore);
       ASSERT_EQ(prepared.transfer_kv_infos.size(), 1u);
       ASSERT_EQ(prepared.transfer_kv_infos.front().mappings.size(),
                 types.size());
@@ -757,7 +756,6 @@ TYPED_TEST(ForwardCacheLeaseTest, PDSourceLeaseRetiresOnForwardCompletion) {
     auto prepared =
         batch.template prepare_forward_input<TypeParam>(ModelArgs());
     ASSERT_NE(prepared.runtime.cache_lease, nullptr);
-    EXPECT_FALSE(prepared.input_params.meta.requires_host_restore);
     ASSERT_EQ(prepared.transfer_kv_infos.size(), 1u);
     std::weak_ptr<KVCacheBlockLease> lease = prepared.runtime.cache_lease;
     prepared = TypeParam();
@@ -929,28 +927,6 @@ TEST(BatchTest, RecordsPrefillStageBeforeAdvancingKvCount) {
   EXPECT_EQ(execution_batch.is_prefilling, (std::vector<uint8_t>{1, 1}));
 }
 
-namespace {
-
-TEST(BatchTest, ConsumesRestoreRequirementWhenBuildingInput) {
-  BlockManager::Options options;
-  options.num_blocks(4).block_size(4);
-  BlockManagerImpl manager(options);
-  Sequence sequence = make_basic_sequence({1, 2, 3, 4});
-  sequence.add_blocks(BlockType::KV, manager.allocate(2));
-  Batch batch({&sequence});
-  batch.set_batch_id();
-  batch.require_host_restore();
-  const LlmForwardInput input = batch.prepare_forward_input(ModelArgs());
-  EXPECT_EQ(input.input_params.meta.batch_id, batch.batch_id());
-  EXPECT_TRUE(input.input_params.meta.requires_host_restore);
-  sequence.append_token(Token(/*id=*/5));
-  batch.refresh_forward_type();
-  EXPECT_FALSE(batch.prepare_forward_input(ModelArgs())
-                   .input_params.meta.requires_host_restore);
-}
-
-}  // namespace
-
 TEST(BatchTest, ProcessSampleOutputStoresMtpBootstrapEmbedding) {
   BlockManager::Options options;
   options.num_blocks(8).block_size(4);
@@ -1042,7 +1018,7 @@ TEST(BatchTest, ProcessRawOutputAccumulatesRequestSpeculativeStats) {
   raw_output.outputs.back().speculative_token_stats = {1, 3, 1};
   batch.process_sample_output(raw_output, BatchOutputAction::IMMEDIATE);
 
-  EXPECT_EQ(request_stats->accepted_tokens, 3);
+  EXPECT_EQ(request_stats->num_accepted_draft_tokens_, 3);
   EXPECT_EQ(request_stats->proposed_tokens, 8);
   EXPECT_EQ(request_stats->verified_rounds, 2);
 }
@@ -1056,7 +1032,7 @@ TEST_F(BatchSpeculativeStatsTest, OverlapCountsOnlyRealValidationOutput) {
   RawForwardOutput fake_output;
   fake_output.outputs.emplace_back(make_raw_sample_output(-1, std::nullopt));
   batch.process_sample_output(fake_output, BatchOutputAction::RESERVE_PENDING);
-  EXPECT_EQ(request_stats_->accepted_tokens, 0);
+  EXPECT_EQ(request_stats_->num_accepted_draft_tokens_, 0);
   EXPECT_EQ(request_stats_->proposed_tokens, 0);
   EXPECT_EQ(request_stats_->verified_rounds, 0);
 
@@ -1067,14 +1043,14 @@ TEST_F(BatchSpeculativeStatsTest, OverlapCountsOnlyRealValidationOutput) {
   batch.process_sample_output(prefill_output,
                               BatchOutputAction::COMMIT_PENDING);
   EXPECT_EQ(sequence.tokens()[sequence.num_prompt_tokens()], 101);
-  EXPECT_EQ(request_stats_->accepted_tokens, 0);
+  EXPECT_EQ(request_stats_->num_accepted_draft_tokens_, 0);
   EXPECT_EQ(request_stats_->proposed_tokens, 0);
   EXPECT_EQ(request_stats_->verified_rounds, 0);
 
   (void)batch.prepare_forward_input(ModelArgs(), nullptr);
   batch.process_sample_output(fake_output, BatchOutputAction::RESERVE_PENDING);
   EXPECT_EQ(sequence.tokens()[sequence.num_prompt_tokens() + 1], -1);
-  EXPECT_EQ(request_stats_->accepted_tokens, 0);
+  EXPECT_EQ(request_stats_->num_accepted_draft_tokens_, 0);
   EXPECT_EQ(request_stats_->proposed_tokens, 0);
   EXPECT_EQ(request_stats_->verified_rounds, 0);
 
@@ -1090,7 +1066,7 @@ TEST_F(BatchSpeculativeStatsTest, OverlapCountsOnlyRealValidationOutput) {
   EXPECT_EQ(sequence.tokens()[sequence.num_prompt_tokens() + 1], 201);
   EXPECT_EQ(sequence.tokens()[sequence.num_prompt_tokens() + 2], 202);
   EXPECT_EQ(sequence.tokens()[sequence.num_prompt_tokens() + 3], 203);
-  EXPECT_EQ(request_stats_->accepted_tokens, 2);
+  EXPECT_EQ(request_stats_->num_accepted_draft_tokens_, 2);
   EXPECT_EQ(request_stats_->proposed_tokens, 3);
   EXPECT_EQ(request_stats_->verified_rounds, 1);
 }
@@ -1110,7 +1086,7 @@ TEST_F(BatchSpeculativeStatsTest, TruncationPreservesExecutedValidationStats) {
         make_raw_sample_output(101, std::nullopt));
     batch.process_sample_output(prefill_output, BatchOutputAction::IMMEDIATE);
     ASSERT_EQ(sequence.num_generated_tokens(), 1);
-    EXPECT_EQ(request_stats_->accepted_tokens, 0);
+    EXPECT_EQ(request_stats_->num_accepted_draft_tokens_, 0);
     EXPECT_EQ(request_stats_->proposed_tokens, 0);
     EXPECT_EQ(request_stats_->verified_rounds, 0);
 
@@ -1130,7 +1106,7 @@ TEST_F(BatchSpeculativeStatsTest, TruncationPreservesExecutedValidationStats) {
               stop_at_eos ? FinishReason::STOP : FinishReason::LENGTH);
     EXPECT_EQ(sequence.num_generated_tokens(), 2);
     // The verifier executed the whole block, although only one token survived.
-    EXPECT_EQ(request_stats_->accepted_tokens, 3);
+    EXPECT_EQ(request_stats_->num_accepted_draft_tokens_, 3);
     EXPECT_EQ(request_stats_->proposed_tokens, 3);
     EXPECT_EQ(request_stats_->verified_rounds, 1);
   }
@@ -1154,7 +1130,7 @@ TEST_F(BatchSpeculativeStatsTest, ZeroDraftValidationStillCountsOneRound) {
   verify_output.outputs.back().speculative_token_stats = {0, 0, 1};
   batch.process_sample_output(verify_output, BatchOutputAction::IMMEDIATE);
 
-  EXPECT_EQ(request_stats_->accepted_tokens, 0);
+  EXPECT_EQ(request_stats_->num_accepted_draft_tokens_, 0);
   EXPECT_EQ(request_stats_->proposed_tokens, 0);
   EXPECT_EQ(request_stats_->verified_rounds, 1);
 }
@@ -2142,7 +2118,7 @@ TEST(BatchTest, ChunkedPDTransferUsesStepWindow) {
   std::vector<Sequence*> sequences = {&seq};
   std::vector<uint32_t> budgets = {8};
   const BatchInputData batch_input_data{
-      sequences, {}, budgets, {}, {}, 0, BatchForwardType::PREFILL};
+      sequences, budgets, {}, {}, 0, BatchForwardType::PREFILL};
   ForwardInputBuilder builder(batch_input_data, nullptr);
 
   LlmForwardInput input = builder.build_forward_input();
@@ -2197,7 +2173,7 @@ TEST(BatchTest, PrefixCacheTransferIgnoresKvCacheCursor) {
   std::vector<Sequence*> sequences = {&seq};
   std::vector<uint32_t> budgets = {2};
   const BatchInputData batch_input_data{
-      sequences, {}, budgets, {}, {}, 0, BatchForwardType::PREFILL};
+      sequences, budgets, {}, {}, 0, BatchForwardType::PREFILL};
   ForwardInputBuilder builder(batch_input_data, nullptr);
 
   LlmForwardInput input = builder.build_forward_input();
@@ -2250,7 +2226,7 @@ TEST(BatchTest, ForwardInputPreservesTransferInfoAndBatchId) {
   std::vector<Sequence*> sequences = {&seq};
   std::vector<uint32_t> budgets = {8};
   const BatchInputData batch_input_data{
-      sequences, {}, budgets, {}, {}, batch_id, BatchForwardType::PREFILL};
+      sequences, budgets, {}, {}, batch_id, BatchForwardType::PREFILL};
   ForwardInputBuilder builder(batch_input_data, nullptr);
 
   LlmForwardInput input = builder.build_forward_input();
@@ -2305,7 +2281,7 @@ TEST(BatchTest, ForwardInputPackedRoundTripPreservesTransportFields) {
   std::vector<Sequence*> sequences = {&seq};
   std::vector<uint32_t> budgets = {4};
   const BatchInputData batch_input_data{
-      sequences, {}, budgets, {}, {}, batch_id, BatchForwardType::PREFILL};
+      sequences, budgets, {}, {}, batch_id, BatchForwardType::PREFILL};
   ForwardInputBuilder builder(batch_input_data, nullptr);
 
   LlmForwardInput input = builder.build_forward_input();
@@ -2494,9 +2470,13 @@ TEST(BatchTest, ForwardOutputProtoRoundTripPreservesJsonObjectErrors) {
   ASSERT_TRUE(decode_llm_output(proto_output, round_trip));
 
   ASSERT_EQ(round_trip.outputs.size(), 2u);
-  EXPECT_EQ(round_trip.outputs[0].speculative_token_stats.accepted_tokens, 2);
+  EXPECT_EQ(
+      round_trip.outputs[0].speculative_token_stats.num_accepted_draft_tokens_,
+      2);
   EXPECT_EQ(round_trip.outputs[0].speculative_token_stats.proposed_tokens, 5);
-  EXPECT_EQ(round_trip.outputs[1].speculative_token_stats.accepted_tokens, 5);
+  EXPECT_EQ(
+      round_trip.outputs[1].speculative_token_stats.num_accepted_draft_tokens_,
+      5);
   EXPECT_EQ(round_trip.outputs[1].speculative_token_stats.proposed_tokens, 5);
 
   ASSERT_EQ(round_trip.json_object_errors.size(), 1u);
@@ -2537,9 +2517,13 @@ TEST(BatchTest, ForwardOutputShmRoundTripPreservesJsonObjectErrors) {
   ASSERT_TRUE(reader_manager.llm_output_read(round_trip));
 
   ASSERT_EQ(round_trip.outputs.size(), 2u);
-  EXPECT_EQ(round_trip.outputs[0].speculative_token_stats.accepted_tokens, 1);
+  EXPECT_EQ(
+      round_trip.outputs[0].speculative_token_stats.num_accepted_draft_tokens_,
+      1);
   EXPECT_EQ(round_trip.outputs[0].speculative_token_stats.proposed_tokens, 3);
-  EXPECT_EQ(round_trip.outputs[1].speculative_token_stats.accepted_tokens, 4);
+  EXPECT_EQ(
+      round_trip.outputs[1].speculative_token_stats.num_accepted_draft_tokens_,
+      4);
   EXPECT_EQ(round_trip.outputs[1].speculative_token_stats.proposed_tokens, 4);
 
   ASSERT_EQ(round_trip.json_object_errors.size(), 1u);
@@ -2647,7 +2631,6 @@ TEST(BatchTest, SampleRequestKeepsThreadedForwardBuilderOffsetsStable) {
   ThreadPool thread_pool(2);
   ModelArgs args;
   const BatchInputData batch_input_data{sequences,
-                                        {},
                                         allowed_max_tokens,
                                         input_embeddings_vec,
                                         mm_data_vec,
@@ -2704,7 +2687,6 @@ TEST(BatchTest, ThreadedMropeIgnoresEmptyTailPartitions) {
   args.rope_scaling_rope_type("mrope");
   ThreadPool thread_pool(kThreadCount);
   const BatchInputData batch_input_data{sequences,
-                                        {},
                                         allowed_max_tokens,
                                         input_embeddings,
                                         mm_data,
@@ -2771,7 +2753,6 @@ TEST(BatchTest, DecodeEmbeddingAndLinearStateIdsAreIndependentSlots) {
   ModelArgs args;
   args.layer_types({"linear_attention"});
   const BatchInputData batch_input_data{sequences,
-                                        {},
                                         allowed_max_tokens,
                                         input_embeddings_vec,
                                         mm_data_vec,
@@ -2835,7 +2816,6 @@ TEST(BatchTest, SharedArenaPublishesLinearGroupSlotsForReadAndWriteStates) {
   ModelArgs args;
   args.layer_types({"linear_attention", "full_attention"});
   const BatchInputData batch_input_data{sequences,
-                                        {},
                                         allowed_max_tokens,
                                         input_embeddings_vec,
                                         mm_data_vec,
@@ -3580,7 +3560,7 @@ TEST(BatchTest, CancelledOverlapOutputDoesNotUpdateReleasedSequence) {
       EXPECT_TRUE(torch::equal(running.get_mtp_bootstrap_embedding(),
                                torch::tensor({3.0f, 4.0f})));
       if (!tensor_output) {
-        EXPECT_EQ(stats->accepted_tokens, 2);
+        EXPECT_EQ(stats->num_accepted_draft_tokens_, 2);
         EXPECT_EQ(stats->proposed_tokens, 3);
       }
       pool.deallocate_without_cache(&running);
@@ -4077,7 +4057,6 @@ TEST_P(BatchOutputActionTest, CommitSkipsCancelledPendingTarget) {
   auto request = make_request(/*enable_schedule_overlap=*/true);
   Batch batch;
   batch.add(request->sequences().front().get());
-  batch.add(request->sequence_group());
   (void)batch.prepare_forward_input(ModelArgs(), nullptr);
 
   apply_output(batch, BatchOutputAction::RESERVE_PENDING, /*token_id=*/-1);

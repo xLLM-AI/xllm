@@ -403,9 +403,7 @@ void DFlashWorkerImpl::prepare_validate_inputs(
 #if defined(USE_NPU)
     if (impl_->options().enable_graph()) {
       layer::ExpandedDecodeMetadataBuilder::update_expanded_decode_metadata(
-          ModelParamsView(input_params),
-          device_.unwrap(),
-          options_.block_size());
+          ModelParamsView(input_params), options_.block_size());
     }
 #endif
   }
@@ -441,7 +439,7 @@ void DFlashWorkerImpl::prepare_query_inputs(LlmForwardInput& query_input) {
         query_input,
         num_decode_tokens_per_req,
         draft_impl_->options().block_size(),
-        /*retain_query_blocks=*/input_params.meta.is_multi_token_decode(),
+        /*retain_query_blocks=*/input_params.meta.q_max_seq_len > 1,
         context_.get_model_args()
             .speculative_args()
             .block_diffusion_mask_token_id());
@@ -488,8 +486,12 @@ std::vector<std::string> DFlashWorkerImpl::write_context_kv(
       << "DFlash context hidden must already be on the compute device.";
 
   c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();
-  CHECK(input.input_params.synchronize_draft_layer())
-      << "Failed to wait for Draft Host KV load completion.";
+  if (auto& load_synchronizer =
+          input.input_params.parallel.layer_wise_load_synchronizer) {
+    draft_impl_->set_hierarchy_layer_synchronizer(input.input_params);
+    CHECK(!load_synchronizer || load_synchronizer->wait_all_on_current_stream())
+        << "Failed to wait for Host KV load completion before cache writes.";
+  }
 
 #if defined(USE_NPU)
   // PD PUSH: the draft context-KV scattered below is not covered by the target

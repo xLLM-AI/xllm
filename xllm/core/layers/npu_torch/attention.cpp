@@ -49,18 +49,13 @@ std::tuple<torch::Tensor, std::optional<torch::Tensor>> AttentionImpl::forward(
     torch::Tensor& key,
     torch::Tensor& value,
     KVCache& kv_cache) {
-  std::optional<torch::Tensor> output_lse = std::nullopt;
   torch::Tensor output = torch::empty_like(query);
-
   if (attn_metadata.is_dummy) {
-    return std::make_tuple(output, output_lse);
+    return {output, std::nullopt};
   }
 
-  const bool only_prefill =
-      attn_metadata.is_prefill || attn_metadata.is_chunked_prefill;
-
-  torch::Tensor k_cache = kv_cache.get_k_cache();
-  std::optional<torch::Tensor> v_cache = kv_cache.get_v_cache();
+  const torch::Tensor k_cache = kv_cache.get_k_cache();
+  const torch::Tensor v_cache = kv_cache.get_v_cache();
 
   const torch::Tensor* physical_block_table = nullptr;
   const torch::Tensor* physical_slot_mapping = nullptr;
@@ -70,7 +65,7 @@ std::tuple<torch::Tensor, std::optional<torch::Tensor>> AttentionImpl::forward(
     CHECK(attn_metadata.shared_full_slot_mapping.defined());
     physical_block_table = &attn_metadata.shared_full_block_table;
     physical_slot_mapping = &attn_metadata.shared_full_slot_mapping;
-    CHECK(v_cache.has_value() && v_cache->defined());
+    CHECK(v_cache.defined());
   }
 
   if (!attn_metadata.prefill_without_cache) {
@@ -88,10 +83,13 @@ std::tuple<torch::Tensor, std::optional<torch::Tensor>> AttentionImpl::forward(
     xllm::kernel::reshape_paged_cache(reshape_paged_cache_params);
   }
 
-  if (attn_metadata.expanded_decode.enabled) {
-    decoder_forward(
-        query, output, k_cache, v_cache, attn_metadata, physical_block_table);
-  } else if (only_prefill) {
+  const bool use_prefill_kernel =
+      attn_metadata.is_prefill ||
+      (attn_metadata.is_chunked_prefill &&
+       (attn_metadata.max_query_len != 1 || dcp_group_ != nullptr ||
+        attn_metadata.sliding_window > 0));
+  if (!attn_metadata.expanded_decode.block_table.defined() &&
+      use_prefill_kernel) {
     prefill_forward(query,
                     key,
                     value,
@@ -106,7 +104,7 @@ std::tuple<torch::Tensor, std::optional<torch::Tensor>> AttentionImpl::forward(
   }
 
   output = output.view({-1, num_heads_ * head_size_});
-  return {output, output_lse};
+  return {output, std::nullopt};
 }
 
 void AttentionImpl::prefill_forward(torch::Tensor& query,
@@ -114,22 +112,21 @@ void AttentionImpl::prefill_forward(torch::Tensor& query,
                                     torch::Tensor& value,
                                     torch::Tensor& output,
                                     const torch::Tensor& k_cache,
-                                    const std::optional<torch::Tensor>& v_cache,
+                                    const torch::Tensor& v_cache,
                                     const AttentionMetadata& attn_metadata,
                                     const torch::Tensor* physical_block_table) {
   query = query.view({-1, num_heads_, head_size_});
   output = output.view({-1, num_heads_, head_size_});
 
   if (attn_metadata.is_chunked_prefill && dcp_group_ != nullptr) {
-    CHECK(v_cache.has_value() && v_cache->defined())
-        << "DCP chunked prefill requires a value cache";
+    CHECK(v_cache.defined()) << "DCP chunked prefill requires a value cache";
     const int64_t num_tokens = query.size(/*dim=*/0);
     dcp_chunked_prefill(query,
                         key.view({num_tokens, num_kv_heads_, head_size_}),
                         value.view({num_tokens, num_kv_heads_, head_size_}),
                         output,
                         k_cache,
-                        *v_cache,
+                        v_cache,
                         attn_metadata,
                         scale_,
                         *dcp_group_);
@@ -156,10 +153,10 @@ void AttentionImpl::prefill_forward(torch::Tensor& query,
         /*is_causal=*/attn_metadata.is_causal,
         attn_metadata.sliding_window);
     output.copy_(std::get<0>(fia_result).view_as(output));
-  } else if (attn_metadata.is_chunked_prefill) {
+  } else {
     torch::Tensor k = k_cache.view({k_cache.size(0), k_cache.size(1), -1});
-    torch::Tensor v = v_cache.value().view(
-        {v_cache.value().size(0), v_cache.value().size(1), -1});
+    torch::Tensor v =
+        v_cache.view({v_cache.size(/*dim=*/0), v_cache.size(/*dim=*/1), -1});
     auto fia_result = xllm::kernel::npu::npu_fused_infer_attention(
         query,
         k,
@@ -186,106 +183,77 @@ void AttentionImpl::prefill_forward(torch::Tensor& query,
 void AttentionImpl::decoder_forward(torch::Tensor& query,
                                     torch::Tensor& output,
                                     const torch::Tensor& k_cache,
-                                    const std::optional<torch::Tensor>& v_cache,
+                                    const torch::Tensor& v_cache,
                                     const AttentionMetadata& attn_metadata,
                                     const torch::Tensor* physical_block_table) {
   if (dcp_group_ != nullptr) {
-    CHECK(v_cache.has_value() && v_cache->defined())
-        << "DCP decode requires a value cache";
+    CHECK(v_cache.defined()) << "DCP decode requires a value cache";
     query = query.view({-1, num_heads_, head_size_});
     output = output.view({-1, num_heads_, head_size_});
     dcp_decode(
-        query, output, k_cache, *v_cache, attn_metadata, scale_, *dcp_group_);
+        query, output, k_cache, v_cache, attn_metadata, scale_, *dcp_group_);
     return;
   }
 
   query = query.view({-1, 1, num_heads_, head_size_});
   output = output.view({-1, 1, num_heads_, head_size_});
 
-  torch::Tensor kv_seq_lens;
-  torch::Tensor block_table = physical_block_table == nullptr
-                                  ? attn_metadata.block_table
-                                  : *physical_block_table;
-  torch::Tensor tiling_data = attn_metadata.paged_attention_tiling_data;
-  if (attn_metadata.expanded_decode.enabled) {
-    block_table = physical_block_table == nullptr
-                      ? attn_metadata.expanded_decode.block_table
-                      : *physical_block_table;
-    tiling_data = attn_metadata.expanded_decode.paged_attention_tiling_data;
-    if (attn_metadata.expanded_decode.kv_seq_lens_host.defined()) {
-      kv_seq_lens = attn_metadata.expanded_decode.kv_seq_lens_host;
+  const auto& token_kv = attn_metadata.expanded_decode;
+  const bool has_token_kv = token_kv.block_table.defined();
+  const torch::Tensor& block_table = physical_block_table != nullptr
+                                         ? *physical_block_table
+                                     : has_token_kv ? token_kv.block_table
+                                                    : attn_metadata.block_table;
+  const torch::Tensor& tiling_data =
+      has_token_kv ? token_kv.paged_attention_tiling_data
+                   : attn_metadata.paged_attention_tiling_data;
+  const bool has_tiling = tiling_data.defined();
+  if (!enable_fia_decode_ ||
+      (has_tiling && !has_token_kv && attn_metadata.max_query_len > 1)) {
+    const torch::Tensor& host_lengths = has_token_kv
+                                            ? token_kv.kv_seq_lens_host
+                                            : attn_metadata.kv_seq_lens_host;
+    const torch::Tensor& kv_seq_lens =
+        host_lengths.defined()
+            ? host_lengths
+            : (has_token_kv ? token_kv.kv_seq_lens : attn_metadata.kv_seq_lens);
+    if (has_tiling) {
+      xllm::kernel::npu::batch_decode_acl_graph(query,
+                                                k_cache,
+                                                v_cache,
+                                                scale_,
+                                                block_table,
+                                                kv_seq_lens,
+                                                tiling_data,
+                                                output);
     } else {
-      kv_seq_lens = attn_metadata.expanded_decode.kv_seq_lens;
+      xllm::kernel::npu::batch_decode(
+          query, k_cache, v_cache, scale_, block_table, kv_seq_lens, output);
     }
-  } else if (attn_metadata.kv_seq_lens_host.defined()) {
-    kv_seq_lens = attn_metadata.kv_seq_lens_host;
-  } else {
-    // Fallback if host tensor isn't prepared.
-    kv_seq_lens = attn_metadata.kv_seq_lens;
-  }
-
-  const bool use_fia_graph_decode =
-      enable_fia_decode_ && (attn_metadata.max_query_len <= 1 ||
-                             attn_metadata.expanded_decode.enabled);
-  if (tiling_data.defined() && !use_fia_graph_decode) {
-    xllm::kernel::npu::batch_decode_acl_graph(query,
-                                              k_cache,
-                                              v_cache.value_or(torch::Tensor()),
-                                              scale_,
-                                              block_table,
-                                              kv_seq_lens,
-                                              tiling_data,
-                                              output);
     return;
   }
 
-  if (!tiling_data.defined() && !enable_fia_decode_) {
-    xllm::kernel::npu::batch_decode(query,
-                                    k_cache,
-                                    v_cache.value_or(torch::Tensor()),
-                                    scale_,
-                                    block_table,
-                                    kv_seq_lens,
-                                    output);
-    return;
-  }
-
-  std::vector<int64_t> expanded_kv_seq_lens;
-  const std::vector<int64_t>* kv_seq_lens_vec =
-      &attn_metadata.kv_seq_lens_host_vec;
-  if (attn_metadata.expanded_decode.enabled) {
-    expanded_kv_seq_lens.reserve(
-        attn_metadata.expanded_decode.kv_seq_lens_host_vec.size());
-    for (int32_t kv_seq_len :
-         attn_metadata.expanded_decode.kv_seq_lens_host_vec) {
-      expanded_kv_seq_lens.emplace_back(kv_seq_len);
-    }
-    kv_seq_lens_vec = &expanded_kv_seq_lens;
-  }
-
-  CHECK(v_cache.has_value() && v_cache->defined())
-      << "FIA decode requires a value cache";
+  CHECK(v_cache.defined()) << "FIA decode requires a value cache";
   CHECK(block_table.defined()) << "FIA decode requires a block table";
-  torch::Tensor query_tnd = query.view({-1, num_heads_, head_size_});
-  torch::Tensor output_tnd = output.view({-1, num_heads_, head_size_});
-  const int64_t num_query_tokens = query_tnd.size(/*dim=*/0);
-  CHECK_EQ(static_cast<int64_t>(kv_seq_lens_vec->size()), num_query_tokens)
+  const auto& kv_seq_lens_vec = has_token_kv
+                                    ? token_kv.kv_seq_lens_host_vec
+                                    : attn_metadata.kv_seq_lens_host_vec;
+  const int64_t num_query_tokens = query.size(/*dim=*/0);
+  CHECK_EQ(static_cast<int64_t>(kv_seq_lens_vec.size()), num_query_tokens)
       << "FIA decode KV lengths must match query tokens";
 
+  torch::Tensor query_tnd = query.view({-1, num_heads_, head_size_});
+  torch::Tensor output_tnd = output.view({-1, num_heads_, head_size_});
   torch::Tensor key_view = k_cache.view({k_cache.size(0), k_cache.size(1), -1});
   torch::Tensor value_view =
-      v_cache->view({v_cache->size(0), v_cache->size(1), -1});
+      v_cache.view({v_cache.size(/*dim=*/0), v_cache.size(/*dim=*/1), -1});
   std::vector<int64_t> actual_q_lens;
   actual_q_lens.reserve(num_query_tokens);
   for (int64_t token = 0; token < num_query_tokens; ++token) {
     actual_q_lens.push_back(token + 1);
   }
 
-  if (tiling_data.defined()) {
-    const xllm::npu::FusedInferAttentionGraphBranch graph_branch =
-        attn_metadata.expanded_decode.enabled
-            ? xllm::npu::FusedInferAttentionGraphBranch::kSpecVerify
-            : xllm::npu::FusedInferAttentionGraphBranch::kDecode;
+  if (has_tiling) {
     detail::run_fused_infer_attention_graph(
         attn_metadata.acl_graph_task_update_context,
         query_tnd,
@@ -293,10 +261,9 @@ void AttentionImpl::decoder_forward(torch::Tensor& query,
         value_view,
         block_table,
         actual_q_lens,
-        *kv_seq_lens_vec,
+        kv_seq_lens_vec,
         scale_,
         /*dcp_group=*/nullptr,
-        graph_branch,
         output_tnd);
   } else {
     xllm::kernel::npu::npu_fused_infer_attention_decode_out_cached(
@@ -305,7 +272,7 @@ void AttentionImpl::decoder_forward(torch::Tensor& query,
         value_view,
         block_table,
         actual_q_lens,
-        *kv_seq_lens_vec,
+        kv_seq_lens_vec,
         scale_,
         output_tnd);
   }

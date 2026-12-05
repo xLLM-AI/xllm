@@ -121,29 +121,6 @@ TEST(DeepseekV4MetadataInputTest, PreservesMatchingTargetBlockTables) {
   EXPECT_EQ(input_params.multi_block_tables[2].item<int32_t>(), 30);
 }
 
-TEST(AclGraphStaticGraphTaskSignatureTest,
-     BuildsSameSignatureFromCaptureAndSignal) {
-  ModelParamsView params = ModelInputSnapshot(LlmModelParams()).view();
-  params.parallel.query_start_loc = {0, 5};
-  params.embedding.linear_state_ids = {7};
-  params.num_accepted_tokens_host = {4};
-  const SpecVerifyGraphTaskSignal signal{
-      .linear_state_id = 7,
-      .num_accepted_tokens = 4,
-      .spec_width = 5,
-      .block_table_width = 64,
-      .base_kv_seq_len = 252,
-      .max_kv_seq_len = 256,
-  };
-
-  const auto captured = npu::make_static_graph_task_signature(params);
-  ASSERT_TRUE(captured.has_value());
-  EXPECT_EQ(captured.value(), npu::make_static_graph_task_signature(signal));
-
-  params.parallel.query_start_loc.push_back(6);
-  EXPECT_FALSE(npu::make_static_graph_task_signature(params).has_value());
-}
-
 TEST(Qwen35FiaRoutingTest, UsesExactModelTypeWhitelist) {
   const std::vector<std::string> supported_model_types = {
       "qwen3_5",
@@ -1203,7 +1180,7 @@ TEST(AclGraphPersistentParamTest,
   const void* persistent_storage =
       generic->graph.expanded_block_tables.data_ptr();
 
-  params.graph.spec_verify_source_addresses_stable = true;
+  params.graph.input_tokens_override = tokens;
   auto stable = persistent_param.update(tokens,
                                         torch::Tensor(),
                                         torch::Tensor(),
@@ -1224,12 +1201,7 @@ TEST(AclGraphPersistentParamTest,
     params.graph.expanded_block_tables.add_(1);
     params.attention.device.block_tables.add_(/*other=*/1);
     params.attention.device.new_cache_slots.add_(/*other=*/1);
-    persistent_param.update_spec_verify_inputs(
-        tokens,
-        positions,
-        params,
-        kSpecWidth,
-        npu::SpecVerifyInputUpdateScope::ALL_INPUTS);
+    persistent_param.update_spec_verify_inputs(positions, params);
     EXPECT_EQ(stable->graph.expanded_block_tables.data_ptr(),
               persistent_storage);
     EXPECT_TRUE(torch::equal(stable->graph.expanded_block_tables,
@@ -1242,7 +1214,7 @@ TEST(AclGraphPersistentParamTest,
                              params.attention.device.new_cache_slots));
   }
 
-  params.graph.spec_verify_source_addresses_stable = false;
+  params.graph.input_tokens_override = torch::Tensor();
   auto generic_replay = persistent_param.update(tokens,
                                                 torch::Tensor(),
                                                 torch::Tensor(),
@@ -1441,7 +1413,6 @@ TEST(AclGraphPersistentParamTest, SpecVerifyGraphUpdateSupportsRuntimeBatch) {
   EXPECT_TRUE(torch::equal(token_ids_host, torch::tensor(token_values)));
   EXPECT_TRUE(torch::equal(position_ids_host, torch::tensor(position_values)));
 
-  params.graph.spec_verify_source_addresses_stable = true;
   params.graph.input_tokens_override = token_ids;
   params.graph.expanded_block_tables =
       expanded_block_tables_flat.view({kNumTokens, 2});
@@ -1452,33 +1423,11 @@ TEST(AclGraphPersistentParamTest, SpecVerifyGraphUpdateSupportsRuntimeBatch) {
   EXPECT_NE(params.attention.attention_device_buffer.data_ptr(),
             detached_attention.attention_device_buffer.data_ptr());
 
-  persistent_param.update_spec_verify_inputs(
-      params.graph.input_tokens_override,
-      positions,
-      params,
-      /*padded_num_tokens=*/kNumTokens,
-      npu::SpecVerifyInputUpdateScope::ALL_INPUTS);
+  persistent_param.update_spec_verify_inputs(positions, params);
 
-  EXPECT_TRUE(torch::equal(persistent_param.persistent_tokens(kNumTokens).cpu(),
-                           params.graph.input_tokens_override.cpu()));
   EXPECT_TRUE(
       torch::equal(persistent_param.persistent_positions(kNumTokens).cpu(),
                    positions.cpu()));
-
-  const auto long_options = torch::dtype(torch::kLong).device(device);
-  params.graph.spec_verify_draft_token_sources = {
-      torch::tensor({101, 201}, long_options),
-      torch::tensor({102, 202}, long_options),
-      torch::tensor({103, 203}, long_options)};
-  persistent_param.update_spec_verify_inputs(
-      params.graph.input_tokens_override,
-      torch::Tensor(),
-      params,
-      /*padded_num_tokens=*/kNumTokens,
-      npu::SpecVerifyInputUpdateScope::TOKENS_ONLY);
-  EXPECT_TRUE(torch::equal(
-      persistent_param.persistent_tokens(kNumTokens).cpu(),
-      torch::tensor({10, 101, 102, 103, 21, 201, 202, 203}, torch::kInt32)));
 }
 
 TEST(AclGraphExecutorHybridTest, KvCacheSupportsLinearOnlyLayers) {

@@ -3060,7 +3060,8 @@ bool read_raw_sample_output(PackedOutputReader& reader,
   return reader.read_tensors(sample.mm_embeddings) &&
          read_embedding_output_metadata(reader,
                                         sample.mm_embeddings_metadata) &&
-         reader.read(sample.speculative_token_stats.accepted_tokens) &&
+         reader.read(
+             sample.speculative_token_stats.num_accepted_draft_tokens_) &&
          reader.read(sample.speculative_token_stats.proposed_tokens) &&
          reader.read(sample.speculative_token_stats.verified_rounds);
 }
@@ -3646,7 +3647,7 @@ bool PackedForwardCodec::write_token_output(
     const SpeculativeTokenStats stats =
         speculative_token_stats.empty() ? SpeculativeTokenStats()
                                         : speculative_token_stats[row_index];
-    write_data(cursor, stats.accepted_tokens);
+    write_data(cursor, stats.num_accepted_draft_tokens_);
     write_data(cursor, stats.proposed_tokens);
     write_data(cursor, stats.verified_rounds);
   }

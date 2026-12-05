@@ -134,13 +134,12 @@ bool LLMWorkerImpl::write_context_kv(const torch::Tensor& target_hidden,
 }
 
 #if defined(USE_NPU)
-bool LLMWorkerImpl::prepare_static_mtp_graph_tasks(
+void LLMWorkerImpl::prepare_static_mtp_graph_tasks(
     const SpecVerifyGraphTaskSignal& signal,
     const Stream& signal_stream) {
-  if (model_executor_ == nullptr) {
-    return false;
+  if (model_executor_ != nullptr) {
+    model_executor_->prepare_static_mtp_graph_tasks(signal, signal_stream);
   }
-  return model_executor_->prepare_static_mtp_graph_tasks(signal, signal_stream);
 }
 #endif
 

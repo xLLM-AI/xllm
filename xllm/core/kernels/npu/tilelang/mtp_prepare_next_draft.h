@@ -31,12 +31,6 @@ struct MtpPrepareNextDraftOutput {
   torch::Tensor shared_cache_slots;
 };
 
-// Owns the fixed-address output for one MTP metadata variant. The owner
-// must outlive every graph replay that consumes output.
-struct MtpPrepareNextDraftWorkspace {
-  MtpPrepareNextDraftOutput output;
-};
-
 struct MtpPrepareDraftPrefixOutput {
   torch::Tensor token_ids;
   torch::Tensor positions;
@@ -66,7 +60,6 @@ std::optional<MtpPrepareNextDraftOutput> try_mtp_prepare_next_draft(
     const torch::Tensor& base_kv_seq_lens,
     const torch::Tensor& block_tables,
     int64_t block_size,
-    MtpPrepareNextDraftWorkspace* reusable_workspace = nullptr,
     const torch::Tensor& shared_block_tables = {});
 
 }  // namespace xllm::kernel::npu

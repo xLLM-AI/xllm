@@ -299,9 +299,6 @@ torch::Tensor Qwen3_5GatedDeltaNetImpl::forward(
     gathered_hidden_states = gather_sequence(hidden_states, *fc1_context);
   }
   const int64_t original_num_tokens = gathered_hidden_states.size(0);
-  const bool use_spec_verify =
-      input_params.meta.batch_forward_type.is_decode() &&
-      input_params.meta.q_max_seq_len > 1;
   const bool is_any_prefill =
       attn_metadata.is_prefill || attn_metadata.is_chunked_prefill;
 
@@ -361,9 +358,12 @@ torch::Tensor Qwen3_5GatedDeltaNetImpl::forward(
   const int64_t num_slots = kv_cache.linear_state_slot_count();
   CHECK_GT(num_slots, 0) << "GDN cache must contain at least one slot.";
   const int64_t checkpoint_stride = kv_cache.linear_checkpoint_stride();
+  const bool checkpointed_decode =
+      checkpoint_stride > 1 && sequence_length > 1 &&
+      input_params.meta.batch_forward_type.is_decode();
   const std::vector<int32_t>& live_slots =
       input_params.embedding.linear_state_ids;
-  if (use_spec_verify || !is_any_prefill) {
+  if (checkpointed_decode || !is_any_prefill) {
     check_live_slots(live_slots, batch_size, num_slots);
     CHECK_EQ(
         static_cast<int64_t>(input_params.linear_state_validity_mask.size()),
@@ -386,22 +386,22 @@ torch::Tensor Qwen3_5GatedDeltaNetImpl::forward(
   const auto& read_slots = input_params.embedding.linear_state_read_ids.empty()
                                ? live_slots
                                : input_params.embedding.linear_state_read_ids;
-  // Route order is semantic: spec verify is also decode-shaped and must win.
-  if (use_spec_verify) {
+  if (checkpointed_decode) {
     CHECK_EQ(checkpoint_stride, sequence_length)
         << "MegaGdnMtpDecode requires one checkpoint per verify token.";
+    CHECK_LE(sequence_length, 17)
+        << "MegaGdnMtpDecode supports at most 17 verify tokens.";
     CHECK_EQ(conv_cache.size(1), sequence_length + 2)
         << "MegaGdnMtpDecode requires an S+2 conv history.";
     CHECK_EQ(static_cast<int64_t>(attn_metadata.q_seq_lens_vec.size()),
              batch_size)
         << "MTP query lengths must be sequence-scoped.";
-    CHECK_EQ(static_cast<int64_t>(input_params.num_accepted_tokens_host.size()),
-             batch_size)
-        << "MTP accepted-token values must be sequence-scoped host data.";
-    CHECK_GE(sequence_length, 2)
-        << "MegaGdnMtpDecode requires at least two verify tokens.";
-    CHECK_LE(sequence_length, 17)
-        << "MegaGdnMtpDecode supports at most 17 verify tokens.";
+    const auto& accepted_host = input_params.num_accepted_tokens_host;
+    const bool use_default_accepted = accepted_host.empty();
+    if (!use_default_accepted) {
+      CHECK_EQ(static_cast<int64_t>(accepted_host.size()), batch_size)
+          << "MTP accepted-token counts must be sequence-scoped.";
+    }
     std::vector<int32_t> accepted_tokens;
     accepted_tokens.reserve(batch_size);
     int64_t valid_verify_tokens = 0;
@@ -412,7 +412,7 @@ torch::Tensor Qwen3_5GatedDeltaNetImpl::forward(
       CHECK_LE(query_length, sequence_length)
           << "MTP query length exceeds the dense operator width.";
       valid_verify_tokens += query_length;
-      const int64_t accepted = input_params.num_accepted_tokens_host[i];
+      const int64_t accepted = use_default_accepted ? 1 : accepted_host[i];
       CHECK_GE(accepted, 1) << "MTP accepted-token count must be in [1, S].";
       CHECK_LE(accepted, sequence_length)
           << "MTP accepted-token count must be in [1, S].";
@@ -643,7 +643,7 @@ torch::Tensor Qwen3_5GatedDeltaNetImpl::forward(
   // chunked prefill by the ACL executor, so remove padding per sequence rather
   // than truncating the flattened output (which would retain an earlier row's
   // padding and drop a later row's valid tokens for ragged metadata).
-  if (use_spec_verify) {
+  if (checkpointed_decode) {
     projected_input = reshape_qkvz_unpad(attn_metadata, projected_input);
   }
   CHECK_EQ(projected_input.size(0), original_num_tokens)

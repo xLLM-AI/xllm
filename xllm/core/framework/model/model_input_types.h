@@ -330,10 +330,6 @@ class BatchInputMeta {
   uint64_t batch_id = 0;
   bool requires_host_restore = false;
   bool is_graph_warmup = false;
-
-  bool is_multi_token_decode() const {
-    return batch_forward_type.is_decode() && q_max_seq_len > 1;
-  }
 };
 
 class LlmEmbeddingInput final {
@@ -448,10 +444,18 @@ class ParallelInput final {
 #endif
   uint32_t layers_per_event = std::numeric_limits<uint32_t>::max();
   std::shared_ptr<LayerSynchronizer> layer_wise_load_synchronizer = nullptr;
-  std::optional<uint32_t> draft_load_event_index;
 #if defined(USE_NPU) || defined(USE_MUSA)
   std::vector<int64_t> query_start_loc;
 #endif
+
+  bool synchronize_layer(uint32_t layer_idx) const {
+    if (layer_wise_load_synchronizer == nullptr) {
+      return true;
+    }
+    return layer_idx % layers_per_event != 0 ||
+           layer_wise_load_synchronizer->synchronize_layer(layer_idx /
+                                                           layers_per_event);
+  }
 
   ParallelInput to(const torch::Device& device) const {
     ParallelInput out;
@@ -469,7 +473,6 @@ class ParallelInput final {
 #endif
     out.layers_per_event = layers_per_event;
     out.layer_wise_load_synchronizer = layer_wise_load_synchronizer;
-    out.draft_load_event_index = draft_load_event_index;
 #if defined(USE_NPU) || defined(USE_MUSA)
     out.query_start_loc = query_start_loc;
 #endif
@@ -525,18 +528,6 @@ class LlmGraphInput final {
   std::shared_ptr<npu::AclGraphTaskUpdateContext> acl_graph_task_update_context;
 #endif
   torch::Tensor input_tokens_override;
-  // Device token sources produced by a speculative proposer. A matching
-  // backend may fuse them into graph-owned target-verify storage.
-  std::vector<torch::Tensor> spec_verify_draft_token_sources;
-  // All dynamic target-verify source tensors retain their backing addresses
-  // across replay generations. When true, the ACL graph records those
-  // addresses separately from its graph key/task signature and validates them
-  // before each replay.
-  bool spec_verify_source_addresses_stable = false;
-  // All ready events for the current static causal-conv task signature have
-  // already been recorded on the signal stream. Replay can skip cold-path
-  // signaling on the final-draft-to-target critical path.
-  bool spec_verify_static_graph_tasks_prepared = false;
 
   LlmGraphInput to(const torch::Device& device) const {
     LlmGraphInput out;
@@ -560,16 +551,6 @@ class LlmGraphInput final {
 #endif
     out.input_tokens_override =
         safe_to(input_tokens_override, device, /*non_blocking=*/true);
-    out.spec_verify_draft_token_sources.reserve(
-        spec_verify_draft_token_sources.size());
-    for (const auto& token : spec_verify_draft_token_sources) {
-      out.spec_verify_draft_token_sources.push_back(
-          safe_to(token, device, /*non_blocking=*/true));
-    }
-    out.spec_verify_source_addresses_stable =
-        spec_verify_source_addresses_stable;
-    out.spec_verify_static_graph_tasks_prepared =
-        spec_verify_static_graph_tasks_prepared;
     return out;
   }
 };
@@ -651,18 +632,6 @@ class VlmGraphInput final {
   std::shared_ptr<npu::AclGraphTaskUpdateContext> acl_graph_task_update_context;
 #endif
   torch::Tensor input_tokens_override;
-  // Device token sources produced by a speculative proposer. A matching
-  // backend may fuse them into graph-owned target-verify storage.
-  std::vector<torch::Tensor> spec_verify_draft_token_sources;
-  // All dynamic target-verify source tensors retain their backing addresses
-  // across replay generations. When true, the ACL graph records those
-  // addresses separately from its graph key/task signature and validates them
-  // before each replay.
-  bool spec_verify_source_addresses_stable = false;
-  // All ready events for the current static causal-conv task signature have
-  // already been recorded on the signal stream. Replay can skip cold-path
-  // signaling on the final-draft-to-target critical path.
-  bool spec_verify_static_graph_tasks_prepared = false;
 
   VlmGraphInput to(const torch::Device& device) const {
     VlmGraphInput out;
@@ -686,16 +655,6 @@ class VlmGraphInput final {
 #endif
     out.input_tokens_override =
         safe_to(input_tokens_override, device, /*non_blocking=*/true);
-    out.spec_verify_draft_token_sources.reserve(
-        spec_verify_draft_token_sources.size());
-    for (const auto& token : spec_verify_draft_token_sources) {
-      out.spec_verify_draft_token_sources.push_back(
-          safe_to(token, device, /*non_blocking=*/true));
-    }
-    out.spec_verify_source_addresses_stable =
-        spec_verify_source_addresses_stable;
-    out.spec_verify_static_graph_tasks_prepared =
-        spec_verify_static_graph_tasks_prepared;
     return out;
   }
 };

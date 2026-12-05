@@ -81,10 +81,6 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl<TargetInput> {
   std::optional<ForwardOutput> step_decode(const TargetInput& inputs) override;
   std::optional<ForwardOutput> step_empty(const TargetInput& inputs) override;
 
-  torch::Tensor fill_validate_input_from_draft_outputs(
-      const TargetInput& input,
-      const std::vector<ForwardOutput>& draft_outputs,
-      TargetInput& validate_input);
   struct ForwardInputs {
     TargetInput target_forward_input;
     std::vector<LlmForwardInput> draft_forward_inputs;
@@ -114,9 +110,8 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl<TargetInput> {
   EmbeddingCache::Retention embedding_retention() const override;
   // Prepare target validate input from cached target context.
   void prepare_validate_inputs(const TargetInput& inputs,
-                               TargetInput& validate_inputs,
-                               bool static_graph_tasks_prepared);
-  bool prepare_static_mtp_graph_tasks_before_final_draft(
+                               TargetInput& validate_inputs);
+  void prepare_static_mtp_graph_tasks_before_final_draft(
       const TargetInput& input);
 
   // prepare inputs for draft model at Decode phase.
@@ -238,6 +233,7 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl<TargetInput> {
   // extra graph-external D2D launch is introduced.
   torch::Tensor spec_verify_attention_host_buffer_;
   torch::Tensor spec_verify_attention_device_buffer_;
+  torch::Tensor graph_token_ids_;
   uint64_t spec_verify_attention_buffer_capacity_ = 0;
   std::shared_ptr<int> spec_verify_attention_buffer_owner_ =
       std::make_shared<int>(0);

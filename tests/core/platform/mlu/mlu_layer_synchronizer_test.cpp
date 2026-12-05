@@ -241,10 +241,10 @@ TEST_F(MLULayerSynchronizerTest, ModelInputWaitsAtRangeBoundaries) {
   params.parallel.layer_wise_load_synchronizer = synchronizer;
   params.parallel.layers_per_event = 2;
 
-  EXPECT_TRUE(params.synchronize_layer(/*layer_idx=*/0));
-  EXPECT_TRUE(params.synchronize_layer(/*layer_idx=*/1));
+  EXPECT_TRUE(params.parallel.synchronize_layer(/*layer_idx=*/0));
+  EXPECT_TRUE(params.parallel.synchronize_layer(/*layer_idx=*/1));
   synchronizer->abort();
-  EXPECT_FALSE(params.synchronize_layer(/*layer_idx=*/2));
+  EXPECT_FALSE(params.parallel.synchronize_layer(/*layer_idx=*/2));
 }
 
 }  // namespace

@@ -273,7 +273,7 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
       }
     }
 
-    if (!modified_input_params.synchronize_draft_layer()) {
+    if (!modified_input_params.parallel.synchronize_layer(/*layer_idx=*/0)) {
       return ModelOutput();
     }
 

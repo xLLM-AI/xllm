@@ -56,7 +56,7 @@ class Executor final {
                            std::vector<KVCache>& kv_caches,
                            const ModelParamsView& params);
 
-  bool prepare_static_mtp_graph_tasks(const SpecVerifyGraphTaskSignal& signal,
+  void prepare_static_mtp_graph_tasks(const SpecVerifyGraphTaskSignal& signal,
                                       const Stream& signal_stream);
 
  private:

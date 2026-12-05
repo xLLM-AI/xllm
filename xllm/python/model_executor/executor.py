@@ -488,11 +488,7 @@ class ModelExecutor:
             eplb = EplbRuntimeState(expert_load_data, eplb_decode_token_mask, is_graph_warmup)
         visual_inputs = {} if deepstack_input_embeds is None else {"deepstack_input_embeds": deepstack_input_embeds}
         if kv_load_synchronizer is not None:
-            if (
-                not self.supports_layerwise_kv_load
-                or metadata.is_target_verify
-                or not (metadata.is_prefill or metadata.is_chunked_prefill)
-            ):
+            if not self.supports_layerwise_kv_load or not (metadata.is_prefill or metadata.is_chunked_prefill):
                 raise ValueError("Layerwise Host KV load requires a supported eager prefill model")
             layers = cast("nn.ModuleList", self.execution_model.layers)
             kv_load = KVLoadContext(kv_load_synchronizer, kv_load_layers_per_event, len(layers))

@@ -41,7 +41,6 @@ class AclGraphTaskUpdateContext;
 namespace xllm::layer {
 
 struct ExpandedDecodeMetadata {
-  bool enabled = false;
   torch::Tensor kv_seq_lens;
   torch::Tensor block_table;
   torch::Tensor paged_kv_indptr;
@@ -49,7 +48,9 @@ struct ExpandedDecodeMetadata {
   torch::Tensor paged_kv_last_page_len;
   torch::Tensor paged_attention_tiling_data;
   torch::Tensor kv_seq_lens_host;
-  std::vector<int32_t> kv_seq_lens_host_vec;
+#if defined(USE_NPU)
+  std::vector<int64_t> kv_seq_lens_host_vec;
+#endif
 };
 
 #if defined(USE_NPU)
@@ -150,8 +151,6 @@ struct AttentionMetadata {
   bool use_dense_flash_attention = false;
 #endif
 
-  // Spec-verify ACL graph can run full attention as expanded decode while GDN
-  // layers keep the original spec-verify metadata.
   ExpandedDecodeMetadata expanded_decode;
 
   // for mrope

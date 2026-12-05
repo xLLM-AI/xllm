@@ -795,7 +795,8 @@ TEST(RequestOutputDispatcherTest,
 
       const SpeculativeTokenStats live_stats =
           request->speculative_token_stats_snapshot();
-      EXPECT_EQ(live_stats.accepted_tokens, stats.accepted_tokens + 11);
+      EXPECT_EQ(live_stats.num_accepted_draft_tokens_,
+                stats.num_accepted_draft_tokens_ + 11);
       EXPECT_EQ(live_stats.proposed_tokens, stats.proposed_tokens + 15);
       EXPECT_EQ(live_stats.verified_rounds, stats.verified_rounds + 1);
 
@@ -807,12 +808,13 @@ TEST(RequestOutputDispatcherTest,
                   std::string::npos);
         continue;
       }
-      const std::string expected = "speculative_accepted_tokens: " +
-                                   std::to_string(stats.accepted_tokens) +
-                                   ", speculative_proposed_tokens: " +
-                                   std::to_string(stats.proposed_tokens) +
-                                   ", speculative_verified_rounds: " +
-                                   std::to_string(stats.verified_rounds);
+      const std::string expected =
+          "speculative_accepted_tokens: " +
+          std::to_string(stats.num_accepted_draft_tokens_) +
+          ", speculative_proposed_tokens: " +
+          std::to_string(stats.proposed_tokens) +
+          ", speculative_verified_rounds: " +
+          std::to_string(stats.verified_rounds);
       EXPECT_NE(messages.find(expected), std::string::npos) << messages;
       EXPECT_EQ(messages.find("speculative_proposed_tokens: " +
                               std::to_string(live_stats.proposed_tokens)),
@@ -1328,7 +1330,6 @@ TEST(ContinuousSchedulerTest, EmptyOverlapOutputPreservesLatencyClock) {
     // consuming a delayed overlap output.
     scheduler.process_batch_output_test();
     scheduler.process_batch_output_test();
-    EXPECT_FALSE(request->server_ttft_seconds().has_value());
     EXPECT_EQ(HISTOGRAM_server_time_to_first_token_latency_milliseconds.count(),
               server_ttft_count);
     EXPECT_EQ(HISTOGRAM_time_to_first_token_latency_milliseconds.count(),
@@ -1342,8 +1343,6 @@ TEST(ContinuousSchedulerTest, EmptyOverlapOutputPreservesLatencyClock) {
     ASSERT_TRUE(sequence->is_first_token());
     ASSERT_EQ(sequence->generated_tokens_since_latency(), 1u);
     scheduler.process_batch_output_test();
-    ASSERT_TRUE(request->server_ttft_seconds().has_value());
-    EXPECT_GE(*request->server_ttft_seconds(), 10.0);
     EXPECT_EQ(HISTOGRAM_server_time_to_first_token_latency_milliseconds.count(),
               server_ttft_count + 1);
     EXPECT_EQ(HISTOGRAM_time_to_first_token_latency_milliseconds.count(),

@@ -18,6 +18,7 @@ limitations under the License.
 #include <glog/logging.h>
 #include <torch/torch.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <utility>
@@ -75,14 +76,11 @@ void FlashAttentionImpl::paged_forward(const AttentionMetadata& attn_metadata,
                              /*value=*/-1);
   }
 
-  const bool is_decode = !is_prefill && !attn_metadata.is_chunked_prefill;
-  const auto cu_seqlens_q =
-      is_decode ? torch::arange(attn_metadata.q_seq_lens.size(/*dim=*/0) + 1,
-                                torch::TensorOptions()
-                                    .dtype(/*dtype=*/torch::kInt32)
-                                    .device(query.device()))
-                : attn_metadata.q_cu_seq_lens.to(/*dtype=*/torch::kInt32)
-                      .contiguous();
+  const auto& cu_seqlens_q = attn_metadata.qo_indptr.defined()
+                                 ? attn_metadata.qo_indptr
+                                 : attn_metadata.q_cu_seq_lens;
+  const int32_t max_query_len = static_cast<int32_t>(
+      std::max<int64_t>(/*a=*/1, attn_metadata.max_query_len));
   output.copy_(kernel::dcu::flash_attention_paged_forward(
       query,
       k_cache,
@@ -90,12 +88,11 @@ void FlashAttentionImpl::paged_forward(const AttentionMetadata& attn_metadata,
       cu_seqlens_q,
       kv_seq_lens,
       block_table,
-      /*max_seqlen_q=*/
-      is_decode ? 1 : static_cast<int32_t>(attn_metadata.max_query_len),
+      /*max_seqlen_q=*/max_query_len,
       /*max_seqlen_k=*/static_cast<int32_t>(attn_metadata.max_seq_len),
       scale_,
       sliding_window_,
-      !is_decode && attn_metadata.is_causal,
+      attn_metadata.is_causal && (is_prefill || max_query_len > 1),
       is_prefill));
 }
 

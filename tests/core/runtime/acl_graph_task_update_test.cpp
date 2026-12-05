@@ -194,10 +194,6 @@ class HybridConv1dMockLM final : public CausalLM {
           is_target_verify ? params.num_accepted_tokens_host : empty_host_args;
 
       if (register_graph_task) {
-        const auto branch = is_target_verify
-                                ? npu::CausalConv1dGraphBranch::kSpecVerify
-                                : npu::CausalConv1dGraphBranch::kDecode;
-
         torch::Tensor conv_output = torch::empty_like(conv_input);
         c10_npu::NPUStream stream = c10_npu::getCurrentNPUStream();
         auto event = std::make_shared<c10_npu::NPUEvent>(ACL_EVENT_EXTERNAL);
@@ -226,11 +222,6 @@ class HybridConv1dMockLM final : public CausalLM {
         task.x = conv_input;
         task.weight = conv_weight_;
         task.conv_state = conv_cache;
-        task.bias = std::nullopt;
-        task.activation_mode = npu::kCausalConv1dActivationSilu;
-        task.pad_slot_id = npu::kCausalConv1dGraphPadSlotId;
-        task.run_mode = npu::kCausalConv1dRunModeUpdate;
-        task.branch = branch;
         task.capture_order = graph_context->next_capture_order++;
         task.handle = handle;
         task.event = std::move(event);
@@ -654,7 +645,7 @@ class AclGraphTaskUpdateTest : public ::testing::Test {
         expanded_kv_vec.push_back(kv_len + t + 1);
       }
     }
-    auto expanded_kv_seq_lens =
+    fi.input_params.graph.expanded_kv_seq_lens =
         torch::tensor(expanded_kv_vec, torch::kInt32).to(*device_);
 
     torch::Tensor host_block_tables =
@@ -691,12 +682,10 @@ class AclGraphTaskUpdateTest : public ::testing::Test {
         expanded_bt[s * num_spec_tokens + t] = block_tables[s];
       }
     }
+    fi.input_params.graph.expanded_block_tables = std::move(expanded_bt);
+    fi.input_params.graph.expanded_kv_seq_lens_vec = std::move(expanded_kv_vec);
     layer::ExpandedDecodeMetadataBuilder::populate_expanded_layout(
-        ModelParamsView(fi.input_params),
-        expanded_kv_seq_lens,
-        expanded_bt,
-        expanded_kv_vec,
-        kBlockSize);
+        ModelParamsView(fi.input_params), kBlockSize);
 
     std::vector<int32_t> q_cu_vec;
     q_cu_vec.reserve(static_cast<size_t>(num_sequences + 1));
@@ -1054,7 +1043,7 @@ TEST_F(AclGraphTaskUpdateTest, CaptureReplayVsEagerSpecVerifyBranch) {
       << "Spec-verify branch: eager vs graph mismatch";
 }
 
-TEST_F(AclGraphTaskUpdateTest, SpecVerifyPrepareUsesInstanceFiaOption) {
+TEST_F(AclGraphTaskUpdateTest, SpecVerifyReplayWithAndWithoutFia) {
   options_.enable_graph_mode_decode_no_padding(true);
   ModelArgs graph_args = model_args_;
   graph_args.model_type("qwen3_5_text");
@@ -1081,8 +1070,6 @@ TEST_F(AclGraphTaskUpdateTest, SpecVerifyPrepareUsesInstanceFiaOption) {
       setup_spec_verify_input(forward_input, /*num_sequences=*/1, spec_width);
       forward_input.input_params.graph.input_tokens_override =
           forward_input.token_ids;
-      forward_input.input_params.graph.spec_verify_source_addresses_stable =
-          true;
       forward_input.input_params.meta.is_graph_warmup = true;
 
       auto kv_graph = create_hybrid_kv_caches();
@@ -1114,34 +1101,22 @@ TEST_F(AclGraphTaskUpdateTest, SpecVerifyPrepareUsesInstanceFiaOption) {
           .spec_width = spec_width,
           .block_table_width =
               forward_input.input_params.attention.device.block_tables.size(1),
-          .base_kv_seq_len = expanded_kv_seq_lens.front(),
           .max_kv_seq_len = expanded_kv_seq_lens.back(),
       };
 
       Stream signal_stream(*device_);
-      if (spec_width == 5) {
-        SpecVerifyGraphTaskSignal mismatched_signal = signal;
-        ++mismatched_signal.num_accepted_tokens;
-        EXPECT_FALSE(graph_exec->prepare_static_mtp_graph_tasks(
-            mismatched_signal, signal_stream));
-
-        mismatched_signal = signal;
-        ++mismatched_signal.max_kv_seq_len;
-        EXPECT_FALSE(graph_exec->prepare_static_mtp_graph_tasks(
-            mismatched_signal, signal_stream));
-      }
-
       for (int32_t replay_index = 0; replay_index < 2; ++replay_index) {
         SCOPED_TRACE("replay_index=" + std::to_string(replay_index));
         if (replay_index > 0) {
           forward_input.token_ids.add_(1);
         }
         auto kv_eager = clone_kv_caches(kv_graph);
-        const bool prepared =
-            graph_exec->prepare_static_mtp_graph_tasks(signal, signal_stream);
-        EXPECT_EQ(prepared, !enable_fia_decode);
-        forward_input.input_params.graph
-            .spec_verify_static_graph_tasks_prepared = prepared;
+        auto replay_signal = signal;
+        if (spec_width == 5 && replay_index == 0) {
+          ++replay_signal.num_accepted_tokens;
+        }
+        graph_exec->prepare_static_mtp_graph_tasks(replay_signal,
+                                                   signal_stream);
         auto graph_out =
             graph_exec->run(forward_input.token_ids,
                             forward_input.positions,
@@ -1174,20 +1149,6 @@ TEST_F(AclGraphTaskUpdateTest, SpecVerifyPrepareUsesInstanceFiaOption) {
       }
     }
   }
-}
-
-TEST_F(AclGraphTaskUpdateTest, StaticMtpPrepareRejectsUnsupportedWidth) {
-  const SpecVerifyGraphTaskSignal signal{
-      .linear_state_id = 1,
-      .num_accepted_tokens = 1,
-      .spec_width = 3,
-      .block_table_width = 1,
-      .base_kv_seq_len = 4,
-      .max_kv_seq_len = 6,
-  };
-  EXPECT_FALSE(std::make_unique<npu::AclGraphExecutorImpl>(
-                   model_.get(), model_args_, *device_, options_)
-                   ->prepare_static_mtp_graph_tasks(signal, Stream(*device_)));
 }
 
 }  // namespace xllm

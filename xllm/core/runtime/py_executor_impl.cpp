@@ -38,7 +38,6 @@ limitations under the License.
 #include "core/layers/common/attention_metadata.h"
 #include "core/layers/common/attention_metadata_builder.h"
 #include "core/platform/platform.h"
-#include "core/runtime/graph_execution_input.h"
 #include "core/runtime/py_attention_metadata.h"
 #include "core/util/pybind_helper.h"
 #include "models/llm/py_causal_lm.h"
@@ -351,7 +350,8 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
   }
   const bool layerwise_kv_load =
       params.parallel.layer_wise_load_synchronizer != nullptr &&
-      supports_layerwise_kv_load_ && !params.meta.is_multi_token_decode() &&
+      supports_layerwise_kv_load_ &&
+      !params.meta.batch_forward_type.is_decode() &&
       (attn_metadata->is_prefill || attn_metadata->is_chunked_prefill);
   if (params.parallel.layer_wise_load_synchronizer != nullptr) {
     VLOG(1) << "[HostKV][PythonLoad] batch_id=" << params.meta.batch_id
@@ -390,8 +390,9 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
       optional_tensor(params.embedding.input_embedding);
   py::object deepstack_input_embeds = py::none();
   py::object topk_indices = mtp_topk_indices(params);
-  torch::Tensor execution_tokens =
-      materialize_graph_speculative_verify_tokens(tokens, params.graph);
+  const auto& execution_tokens = params.graph.input_tokens_override.defined()
+                                     ? params.graph.input_tokens_override
+                                     : tokens;
 
   // Full encoder outputs belong to the MM items; the shared gather selects
   // this step's chunk rows and builds modality masks before Python merges them.
@@ -546,15 +547,6 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
                                    params.meta.is_graph_warmup,
                                    py_input_batch_metadata,
                                    **graph_kwargs);
-  if (layerwise_kv_load && params.parallel.draft_load_event_index.has_value()) {
-    // Target prefill can overlap its own reload, but a following draft body
-    // must still observe the composite handle's draft-cache completion.
-    py::gil_scoped_release release;
-    CHECK(params.parallel.layer_wise_load_synchronizer
-              ->wait_layer_on_current_stream(
-                  *params.parallel.draft_load_event_index))
-        << "Python model draft Host KV reload failed.";
-  }
   if (py::isinstance<py::tuple>(hidden_obj)) {
     py::tuple output = hidden_obj.cast<py::tuple>();
     CHECK(output.size() == 2 || output.size() == 3)

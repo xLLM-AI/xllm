@@ -133,84 +133,14 @@ DcuGraphPersistentParam::DcuGraphPersistentParam(
       0, max_seqs_per_batch + 1, torch::dtype(torch::kInt32).device(device));
 }
 
-template <typename Params>
-std::optional<Params> DcuGraphPersistentParam::update(
-    const torch::Tensor& tokens,
-    const torch::Tensor& positions,
-    const Params& params,
-    uint32_t padded_num_tokens,
-    bool return_capture_params,
-    uint32_t graph_max_seq_len) {
-  const uint32_t actual_num_tokens =
-      static_cast<uint32_t>(tokens.size(/*dim=*/0));
-
-  if (padded_num_tokens == 0) {
-    padded_num_tokens = actual_num_tokens;
-  }
-
-  CHECK_GE(padded_num_tokens, actual_num_tokens)
-      << "padded_num_tokens must be >= actual_num_tokens";
-
-  const uint32_t padding_needed = padded_num_tokens - actual_num_tokens;
-
-  std::optional<Params> params_for_capture;
-  if (return_capture_params) {
-    params_for_capture.emplace(params.clone().view());
-  }
-
-  std::shared_ptr<layer::AttentionMetadata> attn_metadata =
-      build_graph_attention_metadata(params, args_);
-  if (params.meta.batch_forward_type.is_decode()) {
-    // Flash decode receives max_seq_len as a scalar kernel argument. Full graph
-    // replay cannot update that scalar, so capture with a bucketed upper bound
-    // instead of the first decode step's exact kv_max_seq_len.
-    attn_metadata->max_seq_len = graph_max_seq_len > 0
-                                     ? graph_max_seq_len
-                                     : args_.max_position_embeddings();
-  }
-
-  const auto build_capture_params_if_needed = [&]() -> std::optional<Params> {
-    if (!params_for_capture) {
-      return std::nullopt;
-    }
-    params_for_capture->enable_graph = true;
-    params_for_capture->attn_metadata = attn_metadata;
-
-    params_for_capture->attention.device.q_seq_lens = attn_metadata->q_seq_lens;
-    params_for_capture->attention.device.kv_seq_lens =
-        attn_metadata->kv_seq_lens;
-    params_for_capture->attention.device.new_cache_slots =
-        attn_metadata->slot_mapping;
-    params_for_capture->attention.device.block_tables =
-        attn_metadata->block_table;
-    params_for_capture->attention.device.paged_kv_indptr =
-        attn_metadata->paged_kv_indptr;
-    params_for_capture->attention.device.paged_kv_indices =
-        attn_metadata->paged_kv_indices;
-    params_for_capture->attention.device.paged_kv_last_page_len =
-        attn_metadata->paged_kv_last_page_len;
-
-    if (params.embedding.input_embedding.defined()) {
-      params_for_capture->embedding.input_embedding =
-          input_embeds_.slice(0, 0, padded_num_tokens);
-    }
-
-    return std::move(params_for_capture);
-  };
-
-  tokens_.slice(0, 0, actual_num_tokens).copy_(tokens, /*non_blocking=*/true);
-  if (padding_needed > 0) {
-    tokens_.slice(0, actual_num_tokens, padded_num_tokens).fill_(0);
-  }
-
-  const int32_t slice_dim = use_mrope_ ? 1 : 0;
-  positions_.slice(slice_dim, 0, positions.size(slice_dim))
-      .copy_(positions, /*non_blocking=*/true);
-  if (padding_needed > 0) {
-    positions_.slice(slice_dim, actual_num_tokens, padded_num_tokens).fill_(0);
-  }
-
-  const uint32_t graph_batch_size = padded_num_tokens;
+std::shared_ptr<layer::AttentionMetadata>
+DcuGraphPersistentParam::update_prefill_metadata(const torch::Tensor& tokens,
+                                                 const torch::Tensor& positions,
+                                                 const ModelParamsView& params,
+                                                 uint32_t padded_num_tokens) {
+  auto attn_metadata = build_graph_attention_metadata(params, args_);
+  const uint32_t padding_needed =
+      copy_input_buffers(tokens, positions, params, padded_num_tokens);
 
   std::vector<int32_t> q_seq_lens_vec(params.attention.host.q_seq_lens);
   std::vector<int32_t> kv_seq_lens_vec(params.attention.host.kv_seq_lens);
@@ -236,52 +166,11 @@ std::optional<Params> DcuGraphPersistentParam::update(
   attn_metadata->kv_cu_seq_lens = kv_cu_lens;
 
   if (params.attention.device.new_cache_slots.defined()) {
-    const uint32_t src_size =
-        static_cast<uint32_t>(params.attention.device.new_cache_slots.size(0));
-
-    new_cache_slots_.slice(0, 0, src_size)
-        .copy_(params.attention.device.new_cache_slots, /*non_blocking=*/true);
-
-    if (padded_num_tokens > src_size) {
-      new_cache_slots_.slice(0, src_size, padded_num_tokens).fill_(kPadSlotId);
-    }
-
     attn_metadata->slot_mapping = new_cache_slots(padded_num_tokens);
   }
-
-  if (params.attention.device.block_tables.defined()) {
-    const int64_t actual_rows = params.attention.device.block_tables.size(0);
-    const int64_t actual_cols = params.attention.device.block_tables.size(1);
-
-    auto block_table_slice =
-        block_table_.slice(0, 0, actual_rows).slice(1, 0, actual_cols);
-
-    block_table_slice.copy_(params.attention.device.block_tables,
-                            /*non_blocking=*/true);
-
-    if (static_cast<uint32_t>(actual_rows) < graph_batch_size) {
-      block_table_.slice(0, actual_rows, graph_batch_size).fill_(0);
-    }
-
-    if (!attn_metadata->is_prefill || args_.enable_mla()) {
-      attn_metadata->block_table = block_tables(graph_batch_size);
-    }
-  }
-
-  if (params.embedding.input_embedding.defined()) {
-    if (!input_embeds_.defined() || input_embeds_.numel() == 0) {
-      auto shape = params.embedding.input_embedding.sizes().vec();
-      shape[0] = options_.max_tokens_per_batch();
-      input_embeds_ = torch::zeros(
-          shape, params.embedding.input_embedding.options().device(device_));
-    }
-
-    input_embeds_.slice(0, 0, params.embedding.input_embedding.size(0))
-        .copy_(params.embedding.input_embedding, /*non_blocking=*/true);
-
-    if (padding_needed > 0) {
-      input_embeds_.slice(0, actual_num_tokens, padded_num_tokens).fill_(0);
-    }
+  if (params.attention.device.block_tables.defined() &&
+      (!attn_metadata->is_prefill || args_.enable_mla())) {
+    attn_metadata->block_table = block_tables(padded_num_tokens);
   }
 
   if (params.attention.device.paged_kv_indptr.defined()) {
@@ -291,12 +180,10 @@ std::optional<Params> DcuGraphPersistentParam::update(
         .copy_(params.attention.device.paged_kv_indptr,
                /*non_blocking=*/true);
 
-    if (graph_batch_size + 1 > static_cast<uint32_t>(indptr_size)) {
-      util::pad_query_start_loc(
-          paged_kv_indptr_, indptr_size, graph_batch_size + 1);
-    }
+    util::pad_query_start_loc(
+        paged_kv_indptr_, indptr_size, padded_num_tokens + 1);
 
-    attn_metadata->paged_kv_indptr = paged_kv_indptr(graph_batch_size);
+    attn_metadata->paged_kv_indptr = paged_kv_indptr(padded_num_tokens);
   }
 
   if (params.attention.device.paged_kv_indices.defined()) {
@@ -318,35 +205,55 @@ std::optional<Params> DcuGraphPersistentParam::update(
         .copy_(params.attention.device.paged_kv_last_page_len,
                /*non_blocking=*/true);
 
-    if (graph_batch_size > static_cast<uint32_t>(len_size)) {
-      paged_kv_last_page_len_.slice(0, len_size, graph_batch_size).fill_(0);
+    if (padded_num_tokens > static_cast<uint32_t>(len_size)) {
+      paged_kv_last_page_len_.slice(/*dim=*/0, len_size, padded_num_tokens)
+          .fill_(/*value=*/0);
     }
 
     attn_metadata->paged_kv_last_page_len =
-        paged_kv_last_page_len(graph_batch_size);
+        paged_kv_last_page_len(padded_num_tokens);
   }
 
-  attn_metadata->qo_indptr = decode_qo_indptr(graph_batch_size);
-
-  return build_capture_params_if_needed();
+  return attn_metadata;
 }
 
-template <typename Params>
-void DcuGraphPersistentParam::update_decode_input_buffer(
+ModelParamsView DcuGraphPersistentParam::init_prefill_params(
     const torch::Tensor& tokens,
     const torch::Tensor& positions,
-    const Params& params,
+    const ModelParamsView& params,
+    uint32_t padded_num_tokens) {
+  auto attn_metadata =
+      update_prefill_metadata(tokens, positions, params, padded_num_tokens);
+  auto params_for_capture = params.clone().view();
+  params_for_capture.enable_graph = true;
+  params_for_capture.attn_metadata = attn_metadata;
+  params_for_capture.attention.device.q_seq_lens = attn_metadata->q_seq_lens;
+  params_for_capture.attention.device.kv_seq_lens = attn_metadata->kv_seq_lens;
+  params_for_capture.attention.device.new_cache_slots =
+      attn_metadata->slot_mapping;
+  params_for_capture.attention.device.block_tables = attn_metadata->block_table;
+  params_for_capture.attention.device.paged_kv_indptr =
+      attn_metadata->paged_kv_indptr;
+  params_for_capture.attention.device.paged_kv_indices =
+      attn_metadata->paged_kv_indices;
+  params_for_capture.attention.device.paged_kv_last_page_len =
+      attn_metadata->paged_kv_last_page_len;
+
+  if (params.embedding.input_embedding.defined()) {
+    params_for_capture.embedding.input_embedding = input_embeds_.slice(
+        /*dim=*/0, /*start=*/0, /*end=*/padded_num_tokens);
+  }
+
+  return params_for_capture;
+}
+
+uint32_t DcuGraphPersistentParam::copy_input_buffers(
+    const torch::Tensor& tokens,
+    const torch::Tensor& positions,
+    const ModelParamsView& params,
     uint32_t padded_num_tokens) {
   const uint32_t actual_num_tokens =
       static_cast<uint32_t>(tokens.size(/*dim=*/0));
-
-  if (padded_num_tokens == 0) {
-    padded_num_tokens = actual_num_tokens;
-  }
-
-  CHECK_GE(padded_num_tokens, actual_num_tokens)
-      << "padded_num_tokens must be >= actual_num_tokens";
-
   const uint32_t padding_needed = padded_num_tokens - actual_num_tokens;
 
   tokens_.slice(0, 0, actual_num_tokens).copy_(tokens, /*non_blocking=*/true);
@@ -360,23 +267,6 @@ void DcuGraphPersistentParam::update_decode_input_buffer(
   if (padding_needed > 0) {
     positions_.slice(slice_dim, actual_num_tokens, padded_num_tokens).fill_(0);
   }
-
-  std::vector<int32_t> q_seq_lens_vec(params.attention.host.q_seq_lens);
-  std::vector<int32_t> kv_seq_lens_vec(params.attention.host.kv_seq_lens);
-
-  util::pad_uniform_decode_lens(
-      q_seq_lens_vec,
-      kv_seq_lens_vec,
-      padding_needed,
-      options_.is_draft_engine() ? 0 : options_.num_speculative_tokens());
-  stage_seq_lens(q_seq_lens_vec,
-                 params.attention.device.q_seq_lens,
-                 q_seq_lens_values_,
-                 q_seq_lens_);
-  stage_seq_lens(kv_seq_lens_vec,
-                 params.attention.device.kv_seq_lens,
-                 kv_seq_lens_values_,
-                 kv_seq_lens_);
 
   if (params.attention.device.new_cache_slots.defined()) {
     const uint32_t src_size =
@@ -419,18 +309,44 @@ void DcuGraphPersistentParam::update_decode_input_buffer(
       input_embeds_.slice(0, actual_num_tokens, padded_num_tokens).fill_(0);
     }
   }
+  return padding_needed;
 }
 
-template <typename Params>
-Params DcuGraphPersistentParam::init_decode_params(
+void DcuGraphPersistentParam::update_decode_input_buffer(
     const torch::Tensor& tokens,
     const torch::Tensor& positions,
-    const Params& params,
+    const ModelParamsView& params,
+    uint32_t padded_num_tokens) {
+  const uint32_t padding_needed =
+      copy_input_buffers(tokens, positions, params, padded_num_tokens);
+
+  std::vector<int32_t> q_seq_lens_vec(params.attention.host.q_seq_lens);
+  std::vector<int32_t> kv_seq_lens_vec(params.attention.host.kv_seq_lens);
+
+  util::pad_uniform_decode_lens(
+      q_seq_lens_vec,
+      kv_seq_lens_vec,
+      padding_needed,
+      options_.is_draft_engine() ? 0 : options_.num_speculative_tokens());
+  stage_seq_lens(q_seq_lens_vec,
+                 params.attention.device.q_seq_lens,
+                 q_seq_lens_values_,
+                 q_seq_lens_);
+  stage_seq_lens(kv_seq_lens_vec,
+                 params.attention.device.kv_seq_lens,
+                 kv_seq_lens_values_,
+                 kv_seq_lens_);
+}
+
+ModelParamsView DcuGraphPersistentParam::init_decode_params(
+    const torch::Tensor& tokens,
+    const torch::Tensor& positions,
+    const ModelParamsView& params,
     uint32_t padded_num_tokens,
     uint32_t graph_max_seq_len) {
   update_decode_input_buffer(tokens, positions, params, padded_num_tokens);
 
-  Params decode_params = params.clone().view();
+  auto decode_params = params.clone().view();
   decode_params.enable_graph = true;
   decode_params.attention.device.q_seq_lens =
       q_seq_lens_values(padded_num_tokens);
@@ -450,8 +366,9 @@ Params DcuGraphPersistentParam::init_decode_params(
       q_seq_lens_.slice(/*dim=*/0, /*start=*/0, /*end=*/padded_num_tokens + 1);
   attn_metadata->kv_cu_seq_lens =
       kv_seq_lens_.slice(/*dim=*/0, /*start=*/0, /*end=*/padded_num_tokens + 1);
-  attn_metadata->q_seq_lens = q_seq_lens_values(padded_num_tokens);
-  attn_metadata->kv_seq_lens = kv_seq_lens_values(padded_num_tokens);
+  attn_metadata->qo_indptr = decode_qo_indptr(padded_num_tokens);
+  attn_metadata->q_seq_lens = decode_params.attention.device.q_seq_lens;
+  attn_metadata->kv_seq_lens = decode_params.attention.device.kv_seq_lens;
   attn_metadata->block_table = decode_params.attention.device.block_tables;
   attn_metadata->slot_mapping = decode_params.attention.device.new_cache_slots;
   attn_metadata->max_query_len = params.meta.q_max_seq_len;
@@ -529,12 +446,11 @@ std::size_t DcuGraphPersistentParam::get_persistent_tensor_bytes() const {
   return total;
 }
 
-template <typename ModelType, typename Params>
-bool DcuGraph::capture(ModelType* model,
+void DcuGraph::capture(CausalLM* model,
                        const runtime::Options& options,
                        const torch::Tensor& tokens,
                        const torch::Tensor& positions,
-                       const Params& params,
+                       const ModelParamsView& params,
                        std::vector<KVCache>& kv_cache,
                        uint32_t bucket_num_tokens,
                        const at::hip::MempoolId_t& pool,
@@ -542,7 +458,6 @@ bool DcuGraph::capture(ModelType* model,
                        uint32_t graph_max_seq_len) {
   padded_num_tokens_ = bucket_num_tokens;
   is_piecewise_ = use_piecewise;
-  graph_max_seq_len_ = graph_max_seq_len;
 
   const uint32_t actual_num_tokens =
       static_cast<uint32_t>(tokens.size(/*dim=*/0));
@@ -561,21 +476,14 @@ bool DcuGraph::capture(ModelType* model,
   std::optional<c10::hip::HIPStreamGuard> stream_guard;
   stream_guard.emplace(capture_stream);
 
-  std::optional<Params> graph_params_opt;
-  if (is_piecewise_) {
-    auto updated_graph_params =
-        persistent_param_.update(tokens,
-                                 positions,
-                                 params,
-                                 padded_num_tokens_,
-                                 /*return_capture_params=*/true,
-                                 graph_max_seq_len);
-    CHECK(updated_graph_params.has_value());
-    graph_params_opt.emplace(std::move(*updated_graph_params));
-  } else {
-    graph_params_opt.emplace(persistent_param_.init_decode_params(
-        tokens, positions, params, padded_num_tokens_, graph_max_seq_len));
-  }
+  auto graph_params =
+      is_piecewise_ ? persistent_param_.init_prefill_params(
+                          tokens, positions, params, padded_num_tokens_)
+                    : persistent_param_.init_decode_params(tokens,
+                                                           positions,
+                                                           params,
+                                                           padded_num_tokens_,
+                                                           graph_max_seq_len);
 
   VLOG(1) << "DCU graph capture begin, bucket_num_tokens=" << bucket_num_tokens
           << ", actual_num_tokens=" << actual_num_tokens
@@ -588,7 +496,7 @@ bool DcuGraph::capture(ModelType* model,
     model->forward(persistent_param_.persistent_tokens(padded_num_tokens_),
                    persistent_param_.persistent_positions(padded_num_tokens_),
                    kv_cache,
-                   *graph_params_opt);
+                   graph_params);
 
     auto& capture = ::xllm::runtime::dcu::GlobalCaptureInstance::get_instance();
 
@@ -598,7 +506,7 @@ bool DcuGraph::capture(ModelType* model,
         persistent_param_.persistent_tokens(padded_num_tokens_),
         persistent_param_.persistent_positions(padded_num_tokens_),
         kv_cache,
-        *graph_params_opt);
+        graph_params);
 
     persistent_param_.set_hidden_states(forward_result.hidden_states);
 
@@ -617,7 +525,7 @@ bool DcuGraph::capture(ModelType* model,
         persistent_param_.persistent_tokens(padded_num_tokens_),
         persistent_param_.persistent_positions(padded_num_tokens_),
         kv_cache,
-        *graph_params_opt);
+        graph_params);
 
     persistent_param_.set_hidden_states(forward_result.hidden_states);
 
@@ -634,15 +542,11 @@ bool DcuGraph::capture(ModelType* model,
 
   VLOG(1) << "DCU graph capture end, bucket_num_tokens=" << bucket_num_tokens
           << ", piecewise=" << is_piecewise_;
-
-  return true;
 }
 
-template <typename Params>
-ModelOutput DcuGraph::replay(const torch::Tensor& tokens,
-                             const torch::Tensor& positions,
-                             std::vector<KVCache>& kv_cache,
-                             const Params& params) {
+torch::Tensor DcuGraph::replay(const torch::Tensor& tokens,
+                               const torch::Tensor& positions,
+                               const ModelParamsView& params) {
   const uint32_t actual_num_tokens =
       static_cast<uint32_t>(tokens.size(/*dim=*/0));
 
@@ -650,24 +554,10 @@ ModelOutput DcuGraph::replay(const torch::Tensor& tokens,
       << "actual_num_tokens must be <= padded_num_tokens_";
 
   if (is_piecewise_) {
-    auto updated_params =
-        persistent_param_.update(tokens,
-                                 positions,
-                                 params,
-                                 padded_num_tokens_,
-                                 /*return_capture_params=*/true,
-                                 graph_max_seq_len_);
-
-    CHECK(piecewise_graph_ != nullptr)
-        << "piecewise_graph_ should not be null for piecewise replay";
-    CHECK(updated_params.has_value()) << "update() should return native input "
-                                         "parameters for piecewise replay";
-    CHECK(updated_params->attn_metadata)
-        << "attn_metadata is required for piecewise replay";
-
     ::xllm::kernel::dcu::AttentionReplayParams runner_params;
     runner_params.actual_num_tokens = actual_num_tokens;
-    runner_params.attn_metadata = updated_params->attn_metadata;
+    runner_params.attn_metadata = persistent_param_.update_prefill_metadata(
+        tokens, positions, params, padded_num_tokens_);
     piecewise_graph_->replay(runner_params);
   } else {
     persistent_param_.update_decode_input_buffer(
@@ -675,7 +565,8 @@ ModelOutput DcuGraph::replay(const torch::Tensor& tokens,
     graph_.replay();
   }
 
-  return ModelOutput(get_hidden_states(actual_num_tokens));
+  return persistent_param_.output_.slice(
+      /*dim=*/0, /*start=*/0, /*end=*/actual_num_tokens);
 }
 
 DcuGraphExecutorImpl::DcuGraphExecutorImpl(CausalLM* model,
@@ -705,12 +596,6 @@ DcuGraphExecutorImpl::DcuGraphExecutorImpl(CausalLM* model,
 DcuGraphExecutorImpl::~DcuGraphExecutorImpl() {
   prefill_graphs_.clear();
   graphs_.clear();
-}
-
-uint32_t DcuGraphExecutorImpl::get_bucket_num_tokens(
-    uint32_t num_tokens) const {
-  return static_cast<uint32_t>(runtime::get_decode_graph_token_bucket(
-      num_tokens, options_.enable_graph_mode_decode_no_padding()));
 }
 
 uint32_t DcuGraphExecutorImpl::get_graph_max_seq_len(
@@ -779,18 +664,9 @@ ModelOutput DcuGraphExecutorImpl::run(const torch::Tensor& tokens,
                                       const torch::Tensor& positions,
                                       std::vector<KVCache>& kv_caches,
                                       const ModelParamsView& params) {
-  return run_impl(model_, tokens, positions, kv_caches, params);
-}
-
-template <typename ModelType, typename Params>
-ModelOutput DcuGraphExecutorImpl::run_impl(ModelType* model,
-                                           const torch::Tensor& tokens,
-                                           const torch::Tensor& positions,
-                                           std::vector<KVCache>& kv_caches,
-                                           const Params& params) {
   const bool is_prefill = params.meta.batch_forward_type.is_prefill();
   const bool is_decode = params.meta.batch_forward_type.is_decode() &&
-                         !params.meta.is_multi_token_decode();
+                         params.meta.q_max_seq_len <= 1;
 
   VLOG(1) << "DCU executor run: "
           << "is_prefill=" << is_prefill << ", is_decode=" << is_decode
@@ -799,16 +675,15 @@ ModelOutput DcuGraphExecutorImpl::run_impl(ModelType* model,
           << options_.enable_prefill_piecewise_graph()
           << ", num_tokens=" << tokens.size(0);
 
-  uint32_t actual_num_tokens = static_cast<uint32_t>(tokens.size(/*dim=*/0));
+  const uint32_t local_actual_tokens =
+      static_cast<uint32_t>(tokens.size(/*dim=*/0));
+  uint32_t actual_num_tokens = local_actual_tokens;
 
   bool graph_mode = is_decode && options_.enable_graph();
 
   if (params.parallel.dp_global_token_nums.size() > 1) {
-    auto max_it = std::max_element(params.parallel.dp_global_token_nums.begin(),
-                                   params.parallel.dp_global_token_nums.end());
-    CHECK(max_it != params.parallel.dp_global_token_nums.end());
-
-    actual_num_tokens = static_cast<uint32_t>(*max_it);
+    actual_num_tokens =
+        static_cast<uint32_t>(util::max(params.parallel.dp_global_token_nums));
 
     const auto& dp_is_decode = params.parallel.dp_is_decode;
     CHECK_EQ(dp_is_decode.size(), params.parallel.dp_global_token_nums.size());
@@ -827,28 +702,17 @@ ModelOutput DcuGraphExecutorImpl::run_impl(ModelType* model,
               << " exceeds max_tokens_for_graph_mode ("
               << max_tokens_for_graph_mode_ << "), falling back to eager";
       COUNTER_INC(num_model_execution_total_eager);
-      return model->forward(tokens, positions, kv_caches, params);
+      return model_->forward(tokens, positions, kv_caches, params);
     }
     const uint32_t bucket_num_tokens = actual_num_tokens;
-    const uint32_t local_actual_tokens =
-        static_cast<uint32_t>(tokens.size(/*dim=*/0));
 
     auto it = prefill_graphs_.find(bucket_num_tokens);
-    if (it != prefill_graphs_.end() &&
-        !it->second->matches_graph_input(params)) {
-      c10::hip::HIPGuard device_guard(device_);
-      CHECK_EQ(hipDeviceSynchronize(), hipSuccess);
-      prefill_graphs_.erase(it);
-      it = prefill_graphs_.end();
-    }
     if (it != prefill_graphs_.end()) {
       VLOG(1) << "DCU prefill piecewise graph replay, bucket_num_tokens="
               << bucket_num_tokens
               << ", actual_num_tokens=" << local_actual_tokens;
 
-      auto result = it->second->replay(tokens, positions, kv_caches, params);
-      auto hidden_states =
-          result.hidden_states.slice(0, 0, local_actual_tokens);
+      auto hidden_states = it->second->replay(tokens, positions, params);
 
       return attach_aux_hidden_states_if_needed(hidden_states,
                                                 local_actual_tokens);
@@ -863,30 +727,20 @@ ModelOutput DcuGraphExecutorImpl::run_impl(ModelType* model,
                                    device_.index(),
                                    get_capture_stream(device_.index()));
 
-    const bool capture_success = graph->capture(model,
-                                                options_,
-                                                tokens,
-                                                positions,
-                                                params,
-                                                kv_caches,
-                                                bucket_num_tokens,
-                                                graph_pool_,
-                                                /*use_piecewise=*/true);
-
-    if (!capture_success) {
-      LOG(WARNING) << "Failed to capture DCU prefill piecewise graph for "
-                   << "bucket_num_tokens=" << bucket_num_tokens
-                   << ". Falling back to eager.";
-      COUNTER_INC(num_model_execution_total_eager);
-      return model->forward(tokens, positions, kv_caches, params);
-    }
+    graph->capture(model_,
+                   options_,
+                   tokens,
+                   positions,
+                   params,
+                   kv_caches,
+                   bucket_num_tokens,
+                   graph_pool_,
+                   /*use_piecewise=*/true);
 
     prefill_graphs_[bucket_num_tokens] = std::move(graph);
 
-    auto result = prefill_graphs_[bucket_num_tokens]->replay(
-        tokens, positions, kv_caches, params);
-
-    auto hidden_states = result.hidden_states.slice(0, 0, local_actual_tokens);
+    auto hidden_states =
+        prefill_graphs_[bucket_num_tokens]->replay(tokens, positions, params);
 
     return attach_aux_hidden_states_if_needed(hidden_states,
                                               local_actual_tokens);
@@ -894,7 +748,7 @@ ModelOutput DcuGraphExecutorImpl::run_impl(ModelType* model,
 
   if (!graph_mode || is_prefill) {
     COUNTER_INC(num_model_execution_total_eager);
-    return model->forward(tokens, positions, kv_caches, params);
+    return model_->forward(tokens, positions, kv_caches, params);
   }
 
   const int64_t max_seq_len = args_.max_position_embeddings();
@@ -904,31 +758,24 @@ ModelOutput DcuGraphExecutorImpl::run_impl(ModelType* model,
                  << ", max_seq_len=" << max_seq_len
                  << ". Falling back to eager.";
     COUNTER_INC(num_model_execution_total_eager);
-    return model->forward(tokens, positions, kv_caches, params);
+    return model_->forward(tokens, positions, kv_caches, params);
   }
 
-  const uint32_t bucket_num_tokens = get_bucket_num_tokens(actual_num_tokens);
+  const uint32_t bucket_num_tokens =
+      static_cast<uint32_t>(runtime::get_decode_graph_token_bucket(
+          actual_num_tokens, options_.enable_graph_mode_decode_no_padding()));
   const uint32_t graph_max_seq_len =
       get_graph_max_seq_len(static_cast<uint32_t>(params.meta.kv_max_seq_len));
   const uint32_t graph_shape_id =
       get_graph_shape_id(bucket_num_tokens, graph_max_seq_len);
-  const uint32_t local_actual_tokens =
-      static_cast<uint32_t>(tokens.size(/*dim=*/0));
 
   auto it = graphs_.find(graph_shape_id);
-  if (it != graphs_.end() && !it->second->matches_graph_input(params)) {
-    c10::hip::HIPGuard device_guard(device_);
-    CHECK_EQ(hipDeviceSynchronize(), hipSuccess);
-    graphs_.erase(it);
-    it = graphs_.end();
-  }
   if (it != graphs_.end()) {
     VLOG(1) << "DCU graph replay, bucket_num_tokens=" << bucket_num_tokens
             << ", graph_max_seq_len=" << graph_max_seq_len
             << ", actual_num_tokens=" << local_actual_tokens;
 
-    auto result = it->second->replay(tokens, positions, kv_caches, params);
-    auto hidden_states = result.hidden_states.slice(0, 0, local_actual_tokens);
+    auto hidden_states = it->second->replay(tokens, positions, params);
 
     return attach_aux_hidden_states_if_needed(hidden_states,
                                               local_actual_tokens);
@@ -941,51 +788,23 @@ ModelOutput DcuGraphExecutorImpl::run_impl(ModelType* model,
   auto graph = std::make_unique<DcuGraph>(
       *persistent_param_, device_.index(), get_capture_stream(device_.index()));
 
-  const bool capture_success = graph->capture(model,
-                                              options_,
-                                              tokens,
-                                              positions,
-                                              params,
-                                              kv_caches,
-                                              bucket_num_tokens,
-                                              graph_pool_,
-                                              /*use_piecewise=*/false,
-                                              graph_max_seq_len);
-
-  if (!capture_success) {
-    LOG(WARNING) << "Failed to capture DCU graph for bucket_num_tokens="
-                 << bucket_num_tokens << ". Falling back to eager.";
-    COUNTER_INC(num_model_execution_total_eager);
-    return model->forward(tokens, positions, kv_caches, params);
-  }
+  graph->capture(model_,
+                 options_,
+                 tokens,
+                 positions,
+                 params,
+                 kv_caches,
+                 bucket_num_tokens,
+                 graph_pool_,
+                 /*use_piecewise=*/false,
+                 graph_max_seq_len);
 
   graphs_[graph_shape_id] = std::move(graph);
 
-  auto result =
-      graphs_[graph_shape_id]->replay(tokens, positions, kv_caches, params);
-
-  auto hidden_states = result.hidden_states.slice(0, 0, local_actual_tokens);
+  auto hidden_states =
+      graphs_[graph_shape_id]->replay(tokens, positions, params);
 
   return attach_aux_hidden_states_if_needed(hidden_states, local_actual_tokens);
 }
-
-template std::optional<ModelParamsView>
-DcuGraphPersistentParam::update<ModelParamsView>(const torch::Tensor&,
-                                                 const torch::Tensor&,
-                                                 const ModelParamsView&,
-                                                 uint32_t,
-                                                 bool,
-                                                 uint32_t);
-template ModelParamsView DcuGraphPersistentParam::init_decode_params<
-    ModelParamsView>(const torch::Tensor&,
-                     const torch::Tensor&,
-                     const ModelParamsView&,
-                     uint32_t,
-                     uint32_t);
-template void DcuGraphPersistentParam::update_decode_input_buffer<
-    ModelParamsView>(const torch::Tensor&,
-                     const torch::Tensor&,
-                     const ModelParamsView&,
-                     uint32_t);
 
 }  // namespace xllm::runtime::dcu

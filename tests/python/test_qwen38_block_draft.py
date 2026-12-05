@@ -26,7 +26,7 @@ import torch.nn as nn
 
 from tests.python.qwen3_5_test_utils import make_linear_config
 from xllm.python import kernels
-from xllm.python.attention.backend import LayerCache, LinearVerifyGraphInputs
+from xllm.python.attention.backend import LayerCache
 from xllm.python.layers.flash_comm1 import FlashComm1Context
 from xllm.python.layers.npu.qwen3_5.gated_delta_net import NpuQwen3_5GatedDeltaNet
 from xllm.python.layers.npu.qwen3_5.gdn_metadata import GdnMetadata, GdnPrefillMetadata, GdnVerifyMetadata
@@ -274,7 +274,6 @@ def test_verify_metadata_keeps_previous_accepted_checkpoint(expanded: bool) -> N
         num_accepted_tokens=counts,
         num_accepted_tokens_host_values=(1, 5),
         is_dummy=False,
-        is_target_verify=True,
         max_query_len=2,
     )
     actual = _verify_builder().build(_gdn_input_batch((8, 8)), metadata)
@@ -295,61 +294,10 @@ def test_verify_rejects_query_width_exceeding_checkpoint_stride() -> None:
         num_accepted_tokens=torch.ones(2, dtype=torch.int32),
         num_accepted_tokens_host_values=(1, 1),
         is_dummy=False,
-        is_target_verify=True,
         max_query_len=2,
     )
     with pytest.raises(ValueError, match="checkpoint stride"):
         _verify_builder().build(_gdn_input_batch((9, 9)), metadata)
-
-
-def test_verify_graph_uses_owned_device_maps_without_host_lengths() -> None:
-    graph = LinearVerifyGraphInputs(
-        torch.tensor([2, 1, 0], dtype=torch.int32),
-        torch.tensor([3, 5, 1], dtype=torch.int32),
-        8,
-        torch.tensor([0, 1, 8, 9, 10, 24, 24, 24], dtype=torch.int64),
-        torch.full((24,), 8, dtype=torch.int64),
-    )
-    metadata = SimpleNamespace(
-        slot_mapping=torch.arange(8, dtype=torch.int32),
-        is_dummy=False,
-        linear_verify_graph=graph,
-    )
-    tokens = torch.zeros(8, dtype=torch.int32)
-    batch = _gdn_input_batch((2, 3)).bind_graph_inputs(tokens, tokens, torch.arange(8) >= 5)
-    actual = _verify_builder().build(batch, metadata)
-    assert isinstance(actual, GdnVerifyMetadata)
-    assert actual.state_indices is graph.state_indices
-    assert actual.num_accepted_tokens is graph.num_accepted_tokens
-    assert actual.packed_to_dense is graph.packed_to_dense
-    assert actual.dense_to_packed is graph.dense_to_packed
-    assert actual.query_width == 8
-
-
-@pytest.mark.parametrize("packed_kernel", [False, True], ids=["dense", "varlen"])
-def test_verify_graph_requires_maps_only_for_dense_kernel(packed_kernel: bool) -> None:
-    graph = LinearVerifyGraphInputs(
-        torch.tensor([2, 1, 0], dtype=torch.int32),
-        torch.tensor([3, 5, 1], dtype=torch.int32),
-        8,
-        cu_seqlens=torch.tensor([0, 2, 5, 5], dtype=torch.int32) if packed_kernel else None,
-    )
-    metadata = SimpleNamespace(
-        slot_mapping=torch.arange(8, dtype=torch.int32),
-        is_dummy=False,
-        linear_verify_graph=graph,
-    )
-    tokens = torch.zeros(8, dtype=torch.int32)
-    batch = _gdn_input_batch((2, 3)).bind_graph_inputs(tokens, tokens, torch.arange(8) >= 5)
-    if not packed_kernel:
-        with pytest.raises(ValueError, match="fixed request indices and token maps"):
-            _verify_builder().build(batch, metadata)
-        return
-    actual = _verify_builder().build(batch, metadata)
-    assert actual.state_indices is graph.state_indices
-    assert actual.num_accepted_tokens is graph.num_accepted_tokens
-    assert actual.cu_seqlens is graph.cu_seqlens
-    assert actual.packed_to_dense is None and actual.dense_to_packed is None
 
 
 @pytest.mark.parametrize("width", [2, 4, 6, 7, 8, 17])
@@ -373,7 +321,6 @@ def test_fixed_verify_routes_to_dense_kernel_without_host_lengths(monkeypatch: p
             num_accepted_tokens=torch.tensor([1, width], dtype=torch.int32),
             num_accepted_tokens_host_values=(),
             is_dummy=False,
-            is_target_verify=True,
             max_query_len=2,
         ),
     )
