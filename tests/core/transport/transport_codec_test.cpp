@@ -339,8 +339,8 @@ TEST(TransportCodecTest,
         i % 2 == 0 ? BlockType::KV : BlockType::LINEAR);
   }
   candidates.units = {{1, 2, true}, {3, 4, true}, {5, 6, true}, {7, 8, true}};
-  const auto selected =
-      candidates.select_present_prefix({1, 0, 1, 1, 0, 1, 1, 1});
+  const auto selected = candidates.select_present_prefix(
+      {1, 0, 1, 1, 0, 1, 1, 1}, /*required_tail=*/0);
   ASSERT_TRUE(selected.valid());
   ASSERT_EQ(selected.units.size(), 2);
   EXPECT_TRUE(selected.units[0].has_non_gated);

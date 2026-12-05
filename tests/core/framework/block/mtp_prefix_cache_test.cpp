@@ -29,6 +29,7 @@ limitations under the License.
 #include "core/kv_cache/transfer/kv_transfer_coordinator_base.h"
 #include "core/util/hash_util.h"
 #include "framework/block/grouped_cache_test_utils.h"
+#include "tests/core/kv_cache/store_metadata_test_peer.h"
 
 namespace xllm {
 namespace {
@@ -66,13 +67,6 @@ BlockManager::Options mtp_options() {
 // restore/offload decisions under test are real framework objects.
 class CacheTransferCoordinator final : public KVTransferCoordinatorBase {
  public:
-  void lookup_prefix(uint32_t,
-                     std::shared_ptr<const StoragePrefetchRequest> candidates,
-                     PrefetchResult::StopPredicate,
-                     LookupDone done) override {
-    done(std::move(candidates));
-  }
-
   void prefetch_from_storage(
       uint32_t /*dp_rank*/,
       std::shared_ptr<const StoragePrefetchRequest> request,
@@ -392,6 +386,7 @@ TEST(HierarchyMtpPrefixCacheTest, RestoresEveryBlockProvenByStoreHash) {
                       std::nullopt,
                       std::nullopt,
                       coordinator);
+  test::StoreMetadata::attach(pool);
   const std::vector<int32_t> tokens(33, 7);
   auto request = make_mtp_request(tokens);
   Sequence* sequence = request->sequences().front().get();
@@ -400,7 +395,7 @@ TEST(HierarchyMtpPrefixCacheTest, RestoresEveryBlockProvenByStoreHash) {
     EXPECT_EQ(completed, request);
     request_done = true;
   });
-  pool.drain_prefetch_completions();
+  GlobalKVConnectorTestPeer::drain_lookup(pool);
   ASSERT_EQ(coordinator->queries().size(), 2u);
   EXPECT_FALSE(request_done);
   coordinator->finish_prefetch();
@@ -428,6 +423,7 @@ TEST(HierarchyMtpPrefixCacheTest, StoreDoesNotQueryWithoutNextToken) {
                       std::nullopt,
                       std::nullopt,
                       coordinator);
+  test::StoreMetadata::attach(pool);
   auto request = make_mtp_request(std::vector<int32_t>(16, 7));
   bool request_done = false;
   pool.prefetch_from_storage(request, [&](std::shared_ptr<Request> completed) {
@@ -435,7 +431,7 @@ TEST(HierarchyMtpPrefixCacheTest, StoreDoesNotQueryWithoutNextToken) {
     request_done = true;
   });
   EXPECT_TRUE(coordinator->queries().empty());
-  pool.drain_prefetch_completions();
+  GlobalKVConnectorTestPeer::drain_lookup(pool);
   EXPECT_TRUE(request_done);
   pool.deallocate(request->sequences().front().get());
 }
@@ -610,6 +606,7 @@ TEST(HierarchyMtpPrefixCacheTest, HostMatchRejectsDifferentNextToken) {
                       std::nullopt,
                       std::nullopt,
                       coordinator);
+  test::StoreMetadata::attach(pool);
   const std::vector<int32_t> tokens(33, 7);
   auto source = make_mtp_request(tokens);
   bool source_done = false;
@@ -617,7 +614,7 @@ TEST(HierarchyMtpPrefixCacheTest, HostMatchRejectsDifferentNextToken) {
     EXPECT_EQ(completed, source);
     source_done = true;
   });
-  pool.drain_prefetch_completions();
+  GlobalKVConnectorTestPeer::drain_lookup(pool);
   coordinator->finish_prefetch();
   pool.drain_prefetch_completions();
   ASSERT_TRUE(source_done);
@@ -648,6 +645,7 @@ TEST(TypedMtpPrefixCacheTest, StoreQueriesOnlyCompleteDependencyUnits) {
                       std::nullopt,
                       std::nullopt,
                       coordinator);
+  test::StoreMetadata::attach(pool);
   auto exact = make_mtp_request(std::vector<int32_t>(2048, 7));
   bool exact_done = false;
   pool.prefetch_from_storage(exact, [&](std::shared_ptr<Request> completed) {
@@ -655,7 +653,7 @@ TEST(TypedMtpPrefixCacheTest, StoreQueriesOnlyCompleteDependencyUnits) {
     exact_done = true;
   });
   EXPECT_TRUE(coordinator->queries().empty());
-  pool.drain_prefetch_completions();
+  GlobalKVConnectorTestPeer::drain_lookup(pool);
   EXPECT_TRUE(exact_done);
   pool.deallocate(exact->sequences().front().get());
 
@@ -665,7 +663,7 @@ TEST(TypedMtpPrefixCacheTest, StoreQueriesOnlyCompleteDependencyUnits) {
     EXPECT_EQ(completed, ready);
     ready_done = true;
   });
-  pool.drain_prefetch_completions();
+  GlobalKVConnectorTestPeer::drain_lookup(pool);
   // One C128 checkpoint, 32 C4 blocks, and its two-block SWA window.
   ASSERT_EQ(coordinator->queries().size(), 35u);
   EXPECT_FALSE(ready_done);

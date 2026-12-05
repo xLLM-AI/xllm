@@ -71,6 +71,7 @@ class HostKVConnector final : public KVConnector {
     std::vector<size_t> positions;
     size_t base_tokens = 0;
     size_t unit_tokens = 0;
+    size_t required_tail_units = 0;
     bool recurrent = false;
   };
   StoreProbe store_prefix_keys(Sequence& sequence, size_t base_tokens) const;

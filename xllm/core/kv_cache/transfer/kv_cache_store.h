@@ -33,9 +33,6 @@ namespace proto {
 class StoreKeyLayout;
 }
 
-std::string make_store_object_key(std::string prefix,
-                                  const BlockTransferInfo& block);
-
 struct HostCacheStoreEntry {
   uint32_t cache_handle = 0;
   std::string key_component;

@@ -83,8 +83,25 @@ class StoragePrefetchRequest final {
                        });
   }
 
+  size_t readable_unit_count(size_t count, size_t required_tail) const {
+    if (!required_tail) {
+      return count;
+    }
+    // The Host prefix already covers the window preceding this range.
+    size_t consecutive = required_tail;
+    size_t last = 0;
+    for (size_t i = 0; i < count; ++i) {
+      consecutive = units[i].end > units[i].gated_end ? consecutive + 1 : 0;
+      if (consecutive >= required_tail) {
+        last = i + 1;
+      }
+    }
+    return last;
+  }
+
   StoragePrefetchRequest select_present_prefix(
-      const std::vector<uint8_t>& present) const {
+      const std::vector<uint8_t>& present,
+      size_t required_tail) const {
     CHECK_EQ(present.size(), transfer_infos.size());
     StoragePrefetchRequest selected;
     size_t begin = 0;
@@ -106,6 +123,11 @@ class StoragePrefetchRequest final {
       selected.units.push_back({gated_end, output.size(), unit.has_non_gated});
       begin = unit.end;
     }
+    selected.units.resize(
+        selected.readable_unit_count(selected.units.size(), required_tail));
+    const size_t end = selected.units.empty() ? 0 : selected.units.back().end;
+    selected.transfer_infos.erase(selected.transfer_infos.begin() + end,
+                                  selected.transfer_infos.end());
     return selected;
   }
 

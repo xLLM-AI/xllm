@@ -25,6 +25,11 @@ limitations under the License.
 
 namespace xllm {
 
+class BlockTransferInfo;
+
+std::string make_store_object_key(std::string prefix,
+                                  const BlockTransferInfo& block);
+
 std::string make_store_local_hostname(const std::string& configured,
                                       uint32_t client_index);
 
