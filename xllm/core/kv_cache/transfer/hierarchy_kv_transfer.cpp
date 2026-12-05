@@ -28,6 +28,7 @@ limitations under the License.
 #include "core/kv_cache/storage/kv_cache_create_options.h"
 #include "core/kv_cache/transfer/kv_cache_store.h"
 #include "core/platform/layer_synchronizer.h"
+#include "core/platform/stream_event.h"
 #include "core/util/tensor_helper.h"
 
 #if defined(USE_NPU)
@@ -166,6 +167,7 @@ void HierarchyKVTransfer::register_cache(CacheRegistration registration) {
   domain.handle = static_cast<CacheHandle>(cache_domains_.size());
   domain.role = registration.role;
   domain.enable_mla = registration.enable_mla;
+  domain.tensor_layout = registration.tensor_layout;
   domain.device_kv_caches = registration.device_kv_caches;
   domain.kv_cache_shape = std::move(registration.kv_cache_shape);
   domain.create_options = std::move(registration.create_options);
@@ -193,12 +195,20 @@ bool HierarchyKVTransfer::finalize_registration() {
   if (options_.host_blocks_factor() > 1.0) {
     HostKVTransferConfig config;
     config.layer_copy_batches = options_.layers_wise_copy_batchs();
-    std::shared_ptr<KVTensorAllocator> host_allocator;
 #if defined(USE_NPU)
     if (options_.enable_fabric_host_kv()) {
-      config.fabric_allocator =
-          std::make_shared<FabricHostAllocator>(device_.index());
-      host_allocator = config.fabric_allocator;
+      const bool shared = std::any_of(
+          cache_domains_.begin(),
+          cache_domains_.end(),
+          [](const CacheDomain& domain) {
+            return domain.role == CacheRole::TARGET &&
+                   domain.kv_cache_shape.shared_fabric_host_storage();
+          });
+      CHECK(!shared || options_.world_group != nullptr);
+      config.fabric_allocator = std::make_shared<FabricHostAllocator>(
+          device_.index(),
+          shared ? options_.world_group : nullptr,
+          options_.workers_per_dp());
     }
 #else
     CHECK(!options_.enable_fabric_host_kv()) << "Fabric Host KV requires NPU.";
@@ -207,7 +217,7 @@ bool HierarchyKVTransfer::finalize_registration() {
     std::vector<HostKVGroupLayout> combined_groups;
     for (CacheDomain& domain : cache_domains_) {
       domain.device_caches_by_type = build_device_groups(&domain);
-      create_host_cache(&domain, host_allocator);
+      create_host_cache(&domain, config);
       domain.host_layout =
           std::make_unique<HostKVLayout>(create_host_kv_layout(domain));
       max_layer_count = std::max<int64_t>(
@@ -219,6 +229,11 @@ bool HierarchyKVTransfer::finalize_registration() {
           combined_groups.end(), domain_groups.begin(), domain_groups.end());
     }
 
+#if defined(USE_NPU)
+    if (config.fabric_allocator != nullptr) {
+      config.fabric_allocator->finish_registration();
+    }
+#endif
     host_kv_transfer_ = create_host_kv_transfer(
         HostKVLayout(max_layer_count, std::move(combined_groups), device_),
         device_,
@@ -299,6 +314,7 @@ void HierarchyKVTransfer::shutdown() {
   std::lock_guard<std::mutex> lock(mutex_);
   load_synchronizers_.clear();
   load_completion_synchronizers_.clear();
+  writeback_events_.clear();
 }
 
 int32_t HierarchyKVTransfer::domain_group_id(CacheHandle handle,
@@ -335,7 +351,7 @@ HierarchyKVTransfer::GroupedCaches HierarchyKVTransfer::build_device_groups(
 
 void HierarchyKVTransfer::create_host_cache(
     CacheDomain* domain,
-    const std::shared_ptr<KVTensorAllocator>& host_allocator) {
+    const HostKVTransferConfig& config) {
   CHECK(domain != nullptr);
   CHECK(!domain->device_caches_by_type.empty())
       << "Device cache groups must not be empty.";
@@ -346,10 +362,24 @@ void HierarchyKVTransfer::create_host_cache(
     KVCacheCreateOptions host_options = domain->create_options;
     host_options.device(torch::Device(torch::kCPU))
         .enable_vmm_kvcache(false)
-        .tensor_allocator(host_allocator)
+        .tensor_allocator(nullptr)
         .host_blocks_factor(options_.host_blocks_factor());
 #if defined(USE_NPU)
     host_options.enable_kv_cache_huge_page_allocator(false);
+    if (config.fabric_allocator != nullptr) {
+      if (config.fabric_allocator->is_shared()) {
+        // TODO: Include the Draft domain's DCP split rank in the Host sharing
+        // key and verify a Fabric round trip with distinct Draft shards.
+        const int32_t split_rank =
+            domain->role == CacheRole::TARGET &&
+                    is_kv_split_cache_block_type(block_type)
+                ? options_.kv_split_rank()
+                : 0;
+        config.fabric_allocator->set_shard_layout(
+            domain->tensor_layout, split_rank, block_type, group_caches);
+      }
+      host_options.tensor_allocator(config.fabric_allocator);
+    }
 #endif
     domain->host_caches_by_type[block_type] =
         std::make_unique<KVCache>(domain->kv_cache_shape,
@@ -494,6 +524,14 @@ uint32_t HierarchyKVTransfer::transfer_kv_blocks(
       HostKVLoadHandle handle = host_kv_transfer_->prepare_load(request);
       CHECK(handle.synchronizer != nullptr)
           << "Missing Host restore synchronizer at batch_id=" << batch_id;
+      if (batch_id == 0) {
+        CHECK(host_kv_transfer_->load(request, handle) &&
+              handle.synchronizer->synchronize_all())
+            << "Standalone Host KV restore failed";
+        VLOG(1) << "[HostKV][StandaloneRestoreComplete] mappings="
+                << block_transfer_info.size();
+        return static_cast<uint32_t>(block_transfer_info.size());
+      }
       {
         std::lock_guard<std::mutex> lock(mutex_);
         const auto [it, inserted] =
@@ -618,6 +656,62 @@ uint32_t HierarchyKVTransfer::offload(
             << ", success=" << put_count;
   }
   return static_cast<uint32_t>(block_transfer_info.size());
+}
+
+#if defined(USE_NPU)
+std::shared_ptr<FabricPrefillWriteback>
+HierarchyKVTransfer::start_prefill_writeback(CacheRole role,
+                                             ModelParamsView& params,
+                                             const Stream& producer) {
+  const auto domain = std::find_if(
+      cache_domains_.begin(),
+      cache_domains_.end(),
+      [role](const CacheDomain& cached) { return cached.role == role; });
+  CHECK(domain != cache_domains_.end());
+  HostKVRequest request;
+  auto& mappings = request.target_mappings;
+  mappings.reserve(params.meta.host_writeback.size());
+  for (const auto& block : params.meta.host_writeback) {
+    if (domain->host_caches_by_type.contains(block.type)) {
+      mappings.emplace_back(
+          HostKVMapping{domain_group_id(domain->handle, block.type),
+                        block.host_block,
+                        block.device_block,
+                        block.type == BlockType::LINEAR});
+    }
+  }
+  if (mappings.empty()) {
+    return nullptr;
+  }
+  return host_kv_transfer_->start_prefill_writeback(
+      request, producer, params.parallel.layer_synchronizer);
+}
+
+void HierarchyKVTransfer::record_writeback_completion(uint64_t batch_id) {
+  auto event = host_kv_transfer_->record_writeback_completion();
+  {
+    std::lock_guard lock(mutex_);
+    CHECK(writeback_events_.emplace(batch_id, std::move(event)).second)
+        << "Duplicate Host KV writeback completion for batch_id=" << batch_id;
+  }
+  writeback_recorded_.notify_all();
+}
+#endif
+
+bool HierarchyKVTransfer::wait_for_writeback(uint64_t batch_id) {
+  std::shared_ptr<StreamEvent> event;
+  {
+    std::unique_lock lock(mutex_);
+    // The DP driver's result can precede another worker's final submission.
+    writeback_recorded_.wait(
+        lock, [&] { return writeback_events_.contains(batch_id); });
+    event = std::move(writeback_events_.extract(batch_id).mapped());
+  }
+  device_.set_device();
+  CHECK(event->synchronize())
+      << "Fabric D2H completion failed for batch_id=" << batch_id;
+  VLOG(1) << "[HostKV][PrefillWritebackComplete] batch_id=" << batch_id;
+  return true;
 }
 
 void HierarchyKVTransfer::bind_load_synchronizer(ModelParamsView& params,

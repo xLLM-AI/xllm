@@ -84,7 +84,12 @@ class LlmModelParams final {
   }
 
   bool record_layer(uint32_t layer_idx, const torch::Device& device) const {
-#if defined(USE_MLU) || defined(USE_DCU)
+#if defined(USE_NPU)
+    if (parallel.layer_synchronizer) {
+      return parallel.layer_synchronizer->record_event(layer_idx,
+                                                       device.index());
+    }
+#elif defined(USE_MLU) || defined(USE_DCU)
     if (parallel.layer_synchronizer != nullptr) {
       return parallel.layer_synchronizer->record_current(layer_idx,
                                                          device.index());

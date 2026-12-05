@@ -17,6 +17,8 @@ limitations under the License.
 
 #include <brpc/closure_guard.h>
 
+#include <algorithm>
+
 namespace xllm {
 
 // Communicators rendezvous through their own stores. Creating unused HCCL
@@ -35,8 +37,20 @@ void CollectiveService::Sync(::google::protobuf::RpcController* /*controller*/,
   {
     std::lock_guard<std::mutex> lock(mutex_);
     addrs_map_[global_rank] = address;
+    ipc_namespaces_[global_rank] = request->ipc_namespace();
   }
   registration_cv_.notify_all();
+}
+
+bool CollectiveService::workers_share_ipc_namespace() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  const auto first = ipc_namespaces_.find(0);
+  return first != ipc_namespaces_.end() && !first->second.empty() &&
+         ipc_namespaces_.size() == static_cast<size_t>(total_num_) &&
+         std::all_of(
+             ipc_namespaces_.begin(),
+             ipc_namespaces_.end(),
+             [&](const auto& entry) { return entry.second == first->second; });
 }
 
 std::unordered_map<int32_t, std::string> CollectiveService::wait() {

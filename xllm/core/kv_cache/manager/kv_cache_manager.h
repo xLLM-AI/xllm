@@ -17,12 +17,14 @@ limitations under the License.
 
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "common/macros.h"
+#include "core/kv_cache/connector/kv_connector.h"
 #include "core/kv_cache/layout/cache_capacity_snapshot.h"
 #include "core/kv_cache/layout/cache_growth_requirements.h"
 #include "core/kv_cache/layout/cache_restore.h"
@@ -32,6 +34,9 @@ limitations under the License.
 #include "framework/request/sequence.h"
 
 namespace xllm {
+
+class PrefillRestoreEstimate;
+class PrefillRestoreSources;
 
 // The cache capacity check result. CAN_ATTEMPT is advisory: allocation
 // may still fail because observations are sampled and resources can race.
@@ -102,8 +107,10 @@ class KVCacheManager {
   virtual bool uses_virtual_memory() const { return false; }
   virtual const std::string& model_id() const = 0;
 
-  virtual void transfer_blocks(BatchGroup& batches) {};
-  virtual void transfer_blocks() {};
+  virtual void transfer_blocks(BatchGroup&) {}
+  virtual void transfer_blocks() {}
+  // Submit a prepared Host restore that must complete before batch admission.
+  virtual bool submit_decode_restore(Sequence* /*sequence*/) { return false; }
 
   // Managers without storage prefetch admit directly to the ready queue.
   virtual bool has_storage_prefetch() const { return false; }
@@ -116,10 +123,18 @@ class KVCacheManager {
   // Notify the scheduler when an asynchronous prefetch completion is ready
   // to be drained on the scheduler thread.
   virtual void set_prefetch_completion_callback(
-      PrefetchCompletionCallback callback) {}
+      PrefetchCompletionCallback callback) {
+    if (auto* transfers = connector()) {
+      transfers->set_completion_callback(std::move(callback));
+    }
+  }
 
   // Apply completed prefetches on the scheduler thread before cache admission.
-  virtual void drain_prefetch_completions() {}
+  virtual void drain_prefetch_completions() {
+    if (auto* transfers = connector()) {
+      transfers->drain_completions();
+    }
+  }
 
   // Stop Store reads and retire their callbacks before the admission owner
   // goes away. Waiting is restricted to shutdown, never a scheduling tick.
@@ -142,13 +157,27 @@ class KVCacheManager {
     return sequence->kv_state().num_blocks(BlockType::KV) == 0;
   }
   virtual bool supports_host_cache_restore() const { return false; }
-  virtual bool has_pending_async_block_release() const { return false; }
+  virtual bool has_pending_async_block_release() const {
+    auto* transfers = connector();
+    return transfers && transfers->has_submitted_transfers();
+  }
   virtual HostCacheRestorePoint select_host_cache_restore(
       Sequence* sequence,
-      size_t /*max_copy_units*/) {
+      size_t max_copy_units,
+      const PrefillRestoreSources* /*sources*/ = nullptr) {
+    const size_t units = sequence->host_cache_copy_units();
+    if (units && units <= max_copy_units) {
+      return {sequence->kv_cache_tokens_num(), units};
+    }
     return HostCacheRestorePoint{
         /*restore_target_tokens=*/sequence->kv_state().kv_cache_tokens_num(),
         /*copy_units=*/0};
+  }
+  virtual HostCacheRestorePoint estimate_host_cache_restore(
+      Sequence* sequence,
+      PrefillRestoreEstimate& estimate) {
+    return select_host_cache_restore(sequence,
+                                     std::numeric_limits<size_t>::max());
   }
   virtual void trim_host_cache(Sequence* sequence,
                                const HostCacheRestorePoint& selected_restore) {
@@ -220,6 +249,7 @@ class KVCacheManager {
 
  protected:
   KVCacheManager() = default;
+  virtual KVConnector* connector() const { return nullptr; }
 
  private:
   DISALLOW_COPY_AND_ASSIGN(KVCacheManager);

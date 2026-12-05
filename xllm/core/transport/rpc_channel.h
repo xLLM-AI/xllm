@@ -101,7 +101,8 @@ class RpcChannel final : public CommChannel {
       const uint64_t batch_id,
       const std::vector<BlockTransferInfo>& block_transfer_info) override;
 
-  bool wait_for_kv_blocks_transfer(uint64_t batch_id) override;
+  bool wait_for_kv_blocks_transfer(uint64_t batch_id,
+                                   bool writeback = false) override;
 
   void prefetch_from_storage(const StoragePrefetchRequest& request,
                              std::shared_ptr<PrefetchResult> result,

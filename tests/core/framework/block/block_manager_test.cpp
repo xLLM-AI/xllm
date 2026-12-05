@@ -91,7 +91,7 @@ class TestBlockManagerPool : public BlockManagerPool {
   using BlockManagerPool::BlockManagerPool;
 
   BlockManager* leaf(int32_t dp_rank, BlockType type) const {
-    return block_managers_[dp_rank]->leaf_of(type);
+    return device_blocks_->at(dp_rank).leaf_of(type);
   }
 };
 

@@ -83,7 +83,9 @@ class RemoteWorker : public WorkerClient {
   folly::SemiFuture<uint32_t> transfer_kv_blocks(
       const std::vector<BlockTransferInfo>& block_transfer_info) override;
 
-  folly::SemiFuture<uint32_t> transfer_kv_blocks(
+  folly::SemiFuture<bool> wait_for_host_writeback(uint64_t batch_id) override;
+
+  HostRestoreReceipt transfer_kv_blocks(
       const uint64_t batch_id,
       const std::vector<BlockTransferInfo>& block_transfer_info) override;
 

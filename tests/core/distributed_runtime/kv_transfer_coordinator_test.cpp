@@ -20,9 +20,11 @@ limitations under the License.
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <iterator>
 #include <memory>
 #include <stdexcept>
@@ -57,14 +59,18 @@ class RecordingTransferWorkerClient final : public WorkerClient {
     return folly::makeSemiFuture(transfer_result_);
   }
 
-  folly::SemiFuture<uint32_t> transfer_kv_blocks(
+  HostRestoreReceipt transfer_kv_blocks(
       uint64_t batch_id,
       const std::vector<BlockTransferInfo>& block_transfer_info) override {
     ++batch_transfer_calls_;
     batch_id_ = batch_id;
     transfer_info_ = block_transfer_info;
-    return folly::makeSemiFuture(
-        static_cast<uint32_t>(block_transfer_info.size()));
+    if (batch_receipt_) {
+      return batch_receipt_();
+    }
+    return {folly::makeSemiFuture(),
+            folly::makeSemiFuture(
+                static_cast<uint32_t>(block_transfer_info.size()))};
   }
 
   void prefetch_from_storage(
@@ -85,6 +91,7 @@ class RecordingTransferWorkerClient final : public WorkerClient {
   int32_t transfer_calls_ = 0;
   uint32_t transfer_result_ = 0;
   std::function<folly::SemiFuture<uint32_t>()> transfer_query_;
+  std::function<HostRestoreReceipt()> batch_receipt_;
   int32_t batch_transfer_calls_ = 0;
   uint64_t batch_id_ = 0;
   std::vector<BlockTransferInfo> transfer_info_;
@@ -350,6 +357,40 @@ TEST_F(KVTransferCoordinatorTest, BatchTransferUsesFullDPGroup) {
     EXPECT_EQ(target->batch_id_, 73u);
     expect_transfer_info(target->transfer_info_, infos);
   }
+}
+
+TEST_F(KVTransferCoordinatorTest,
+       HostRestoreWaitsForAcceptanceButNotDeviceCompletion) {
+  auto clients = make_clients(2);
+  folly::Promise<folly::Unit> first_accepted;
+  folly::Promise<uint32_t> first_completed;
+  std::promise<void> last_dispatched;
+  clients[0]->batch_receipt_ = [&] {
+    return HostRestoreReceipt{first_accepted.getSemiFuture(),
+                              first_completed.getSemiFuture()};
+  };
+  clients[1]->batch_receipt_ = [&] {
+    last_dispatched.set_value();
+    return HostRestoreReceipt{folly::makeSemiFuture(),
+                              folly::makeSemiFuture(1u)};
+  };
+  auto coordinator = make_coordinator(clients);
+  auto registration = std::async(std::launch::async, [&] {
+    return coordinator.transfer_kv_blocks(
+        0, 73, make_transfer_info(TransferType::H2D));
+  });
+  EXPECT_EQ(last_dispatched.get_future().wait_for(std::chrono::seconds(2)),
+            std::future_status::ready);
+  EXPECT_EQ(registration.wait_for(std::chrono::milliseconds(0)),
+            std::future_status::timeout);
+  first_accepted.setValue(folly::unit);
+  EXPECT_EQ(registration.wait_for(std::chrono::seconds(2)),
+            std::future_status::ready);
+  first_completed.setValue(1u);
+  auto receipts = registration.get();
+  ASSERT_EQ(receipts.size(), 2u);
+  EXPECT_EQ(std::move(receipts[0]).get(), 1u);
+  EXPECT_EQ(std::move(receipts[1]).get(), 1u);
 }
 
 TEST_F(KVTransferCoordinatorTest, PrefetchCompletesAllCPWorkersOnce) {

@@ -295,6 +295,17 @@ void check_host_restore_after_source_reuse(bool fabric) {
   BatchGroup batches(/*dp_size=*/1);
   batches[0].add(&restored, /*allowed_max_token=*/1);
   pool.transfer_blocks(batches);
+  {
+    auto forward = batches[0].prepare_forward_input(model_args);
+    ModelParamsView params(forward.input_params);
+    ASSERT_TRUE(params.meta.requires_host_restore);
+    transfer.bind_load_synchronizer(params);
+    EXPECT_FALSE(params.meta.requires_host_restore);
+    ASSERT_NE(params.parallel.layer_wise_load_synchronizer, nullptr);
+    for (uint32_t layer = 0; layer < kLayers; ++layer) {
+      ASSERT_TRUE(params.parallel.synchronize_layer(layer));
+    }
+  }
   pool.drain_prefetch_completions();
   EXPECT_EQ(restored.kv_state().num_cached_blocks(BlockType::KV), 2u);
   for (size_t layer = 0; layer < caches.size(); ++layer) {
@@ -417,7 +428,7 @@ TEST(HierarchyKVTransferTest, FabricRestoresHybridTargetAndDraftCheckpoints) {
       target[0].get_conv_cache().view({kSlots, 3 + kDraftWidth, -1}),
       target[0].get_ssm_cache().view({kSlots, 1 + kDraftWidth, -1})};
   const std::vector<int64_t> committed_rows{1, 1, 1, 1, 3, 1};
-  for (uint64_t round = 0; round < 2; ++round) {
+  for (uint64_t round = 0; round < 3; ++round) {
     std::vector<torch::Tensor> expected;
     for (size_t role = 0; role < slots.size(); ++role) {
       auto& slot = slots[role];
@@ -443,27 +454,62 @@ TEST(HierarchyKVTransferTest, FabricRestoresHybridTargetAndDraftCheckpoints) {
       read.block_type = type;
       read.transfer_type = TransferType::H2D;
     }
-    ASSERT_EQ(transfer.transfer_kv_blocks(round, backup), backup.size());
+    if (round < 2) {
+      ASSERT_EQ(transfer.transfer_kv_blocks(round, backup), backup.size());
+    } else {
+      LlmModelParams input;
+      ModelParamsView params(input);
+      params.meta.host_writeback = {{2, 5, BlockType::KV},
+                                    {2, 5, BlockType::LINEAR}};
+      // The next forward changes the live recurrent slot and produces fresh
+      // target/draft attention KV. Their snapshots have opposite dependencies.
+      for (size_t role = 0; role < 4; ++role) {
+        slots[role][2].zero_();
+      }
+      auto target_write = transfer.start_prefill_writeback(
+          HierarchyKVTransfer::CacheRole::TARGET, params, *stream);
+      slots[4][2].fill_(-7);
+      slots[5][2].fill_(-7);
+      ASSERT_TRUE(target_write->record_event(0, device.index()));
+      for (size_t role = 0; role < 2; ++role) {
+        slots[role][2].copy_(expected[role][0]);
+      }
+      ASSERT_TRUE(target_write->record_event(1, device.index()));
+      target_write->finish();
+      auto draft_write = transfer.start_prefill_writeback(
+          HierarchyKVTransfer::CacheRole::DRAFT, params, *stream);
+      for (size_t role = 2; role < 4; ++role) {
+        slots[role][2].copy_(expected[role][0]);
+      }
+      ASSERT_TRUE(draft_write->record_event(0, device.index()));
+      draft_write->finish();
+      transfer.record_writeback_completion(round);
+      ASSERT_TRUE(transfer.wait_for_writeback(round));
+    }
     for (auto& slot : slots) {
       slot.fill_(-1);
     }
     ASSERT_EQ(transfer.transfer_kv_blocks(round, restore), restore.size());
-    LlmModelParams input;
-    ModelParamsView params(input);
-    params.meta.batch_id = round;
-    params.meta.requires_host_restore = true;
-    transfer.bind_load_synchronizer(params);
-    ASSERT_TRUE(params.parallel.synchronize_layer(/*layer_idx=*/0));
-    ASSERT_TRUE(params.parallel.synchronize_layer(/*layer_idx=*/1));
-    transfer.bind_load_synchronizer(
-        params, /*role=*/HierarchyKVTransfer::CacheRole::DRAFT);
-    ASSERT_NE(params.parallel.layer_wise_load_synchronizer, nullptr);
-    ASSERT_TRUE(params.parallel.synchronize_layer(/*layer_idx=*/0));
+    if (round == 0) {
+      EXPECT_FALSE(transfer.wait_for_load(round));
+    } else {
+      LlmModelParams input;
+      ModelParamsView params(input);
+      params.meta.batch_id = round;
+      params.meta.requires_host_restore = true;
+      transfer.bind_load_synchronizer(params);
+      ASSERT_TRUE(params.parallel.synchronize_layer(/*layer_idx=*/0));
+      ASSERT_TRUE(params.parallel.synchronize_layer(/*layer_idx=*/1));
+      transfer.bind_load_synchronizer(
+          params, /*role=*/HierarchyKVTransfer::CacheRole::DRAFT);
+      ASSERT_NE(params.parallel.layer_wise_load_synchronizer, nullptr);
+      ASSERT_TRUE(params.parallel.synchronize_layer(/*layer_idx=*/0));
+      ASSERT_TRUE(transfer.wait_for_load(round));
+    }
     for (size_t role = 0; role < slots.size(); ++role) {
       EXPECT_TRUE(torch::equal(slots[role].cpu(), expected[role]))
           << "role=" << role << ", round=" << round;
     }
-    ASSERT_TRUE(transfer.wait_for_load(round));
   }
 }
 

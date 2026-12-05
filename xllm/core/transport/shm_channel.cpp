@@ -210,8 +210,9 @@ void ShmChannel::transfer_kv_blocks(
   rpc_->transfer_kv_blocks(batch_id, block_transfer_info);
 }
 
-bool ShmChannel::wait_for_kv_blocks_transfer(uint64_t batch_id) {
-  return rpc_->wait_for_kv_blocks_transfer(batch_id);
+bool ShmChannel::wait_for_kv_blocks_transfer(uint64_t batch_id,
+                                             bool writeback) {
+  return rpc_->wait_for_kv_blocks_transfer(batch_id, writeback);
 }
 
 void ShmChannel::prefetch_from_storage(const StoragePrefetchRequest& request,
