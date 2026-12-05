@@ -3669,6 +3669,9 @@ TEST_F(CacheTierManagerTest, HostHitIsAdmittedWhileGlobalSnapshotIsPending) {
       batch[0].process_sample_output(RawForwardOutput{},
                                      BatchOutputAction::COMMIT_PENDING);
       manager.deallocate(&source);
+      manager.drain_prefetch_completions();
+      EXPECT_NE(transfers->last_direction, TransferType::H2G);
+      transfers->finish_writeback(0);
     } else {
       source.kv_state().set_kv_cache_tokens_num(tokens.size());
       manager.deallocate(&source);
