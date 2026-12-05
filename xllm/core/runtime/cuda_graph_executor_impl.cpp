@@ -29,6 +29,7 @@ limitations under the License.
 #include <unordered_map>
 
 #include "core/common/constants.h"
+#include "core/common/global_flags.h"
 #include "core/common/metrics.h"
 #include "core/common/types.h"
 #include "core/framework/model/seq_lens.h"
@@ -200,11 +201,10 @@ CudaGraphPersistentParam::CudaGraphPersistentParam(
   // aux_hidden_states will be lazily initialized when needed
 }
 
-template <typename Params>
 bool CudaGraphPersistentParam::can_use_llm_decode_fast_path(
     const torch::Tensor& tokens,
     const torch::Tensor& positions,
-    const Params& params) const {
+    const ModelParamsView& params) const {
   if (!params.meta.batch_forward_type.is_decode() ||
       params.embedding.input_embedding.defined()) {
     return false;
@@ -222,46 +222,40 @@ bool CudaGraphPersistentParam::can_use_llm_decode_fast_path(
              params.attention.device.paged_kv_last_page_len);
 }
 
-template <typename Params>
 void CudaGraphPersistentParam::update_llm_decode_metadata_fast_path(
     const torch::Tensor& tokens,
     const torch::Tensor& positions,
-    const Params& params,
-    uint32_t padded_num_tokens,
-    int64_t actual_batch_size,
-    int64_t actual_num_tokens) {
-  CHECK_GE(actual_batch_size, 0) << "actual_batch_size must be >= 0";
-  CHECK_GE(actual_num_tokens, 0) << "actual_num_tokens must be >= 0";
+    const ModelParamsView& params,
+    uint32_t padded_num_tokens) {
+  const int64_t actual_num_tokens = tokens.size(/*dim=*/0);
+  const int64_t actual_batch_size = params.meta.num_sequences;
+  CHECK_GE(actual_batch_size, 0);
   const int64_t actual_indices_size =
       params.attention.device.paged_kv_indices.size(0);
   util::fill_query_start_loc(
       params.attention.device.kv_seq_lens, actual_batch_size, kv_seq_lens_);
   xllm::kernel::cuda::LlmDecodeMetadataUpdateParams update_params{
-      .src_tokens = tokens.template data_ptr<int32_t>(),
-      .src_positions = positions.template data_ptr<int32_t>(),
+      .src_tokens = tokens.data_ptr<int32_t>(),
+      .src_positions = positions.data_ptr<int32_t>(),
       .src_new_cache_slots =
-          params.attention.device.new_cache_slots.template data_ptr<int32_t>(),
-      .src_kv_seq_lens = kv_seq_lens_.template data_ptr<int32_t>(),
+          params.attention.device.new_cache_slots.data_ptr<int32_t>(),
+      .src_kv_seq_lens = kv_seq_lens_.data_ptr<int32_t>(),
       .src_paged_kv_indptr =
-          params.attention.device.paged_kv_indptr.template data_ptr<int32_t>(),
+          params.attention.device.paged_kv_indptr.data_ptr<int32_t>(),
       .src_paged_kv_indices =
-          params.attention.device.paged_kv_indices.template data_ptr<int32_t>(),
+          params.attention.device.paged_kv_indices.data_ptr<int32_t>(),
       .src_paged_kv_last_page_len =
-          params.attention.device.paged_kv_last_page_len
-              .template data_ptr<int32_t>(),
-      .dst_tokens = persistent_tokens_.template data_ptr<int32_t>(),
-      .dst_positions = persistent_positions_.template data_ptr<int32_t>(),
-      .dst_new_cache_slots =
-          persistent_new_cache_slots_.template data_ptr<int32_t>(),
-      .dst_kv_seq_lens = kv_seq_lens_.template data_ptr<int32_t>(),
+          params.attention.device.paged_kv_last_page_len.data_ptr<int32_t>(),
+      .dst_tokens = persistent_tokens_.data_ptr<int32_t>(),
+      .dst_positions = persistent_positions_.data_ptr<int32_t>(),
+      .dst_new_cache_slots = persistent_new_cache_slots_.data_ptr<int32_t>(),
+      .dst_kv_seq_lens = kv_seq_lens_.data_ptr<int32_t>(),
       .dst_kv_seq_lens_delta =
-          persistent_kv_seq_lens_delta_.template data_ptr<int32_t>(),
-      .dst_paged_kv_indptr =
-          persistent_paged_kv_indptr_.template data_ptr<int32_t>(),
-      .dst_paged_kv_indices =
-          persistent_paged_kv_indices_.template data_ptr<int32_t>(),
+          persistent_kv_seq_lens_delta_.data_ptr<int32_t>(),
+      .dst_paged_kv_indptr = persistent_paged_kv_indptr_.data_ptr<int32_t>(),
+      .dst_paged_kv_indices = persistent_paged_kv_indices_.data_ptr<int32_t>(),
       .dst_paged_kv_last_page_len =
-          persistent_paged_kv_last_page_len_.template data_ptr<int32_t>(),
+          persistent_paged_kv_last_page_len_.data_ptr<int32_t>(),
       .actual_num_tokens = actual_num_tokens,
       .padded_num_tokens = static_cast<int64_t>(padded_num_tokens),
       .actual_batch_size = actual_batch_size,
@@ -323,28 +317,28 @@ size_t CudaGraphPersistentParam::get_persistent_tensor_bytes() const {
   return total;
 }
 
-template <typename Params>
-std::optional<Params> CudaGraphPersistentParam::update(
+std::optional<ModelParamsView> CudaGraphPersistentParam::update(
     const torch::Tensor& tokens,
     const torch::Tensor& k_cache,
     const torch::Tensor& v_cache,
     const torch::Tensor& positions,
-    const Params& params,
+    const ModelParamsView& params,
     uint32_t padded_num_tokens,
     bool return_capture_params) {
   const torch::ScalarType dtype = k_cache.scalar_type();
   CHECK_EQ(dtype, torch::ScalarType::BFloat16)
       << "only support bf16 kvcache for now";
 
-  std::optional<Params> params_for_capture;
+  std::optional<ModelParamsView> params_for_capture;
   if (return_capture_params) {
     CHECK_GT(padded_num_tokens, 0)
         << "padded_num_tokens must be > 0 when return_capture_params is true";
-    params_for_capture.emplace(params.clone().view());
+    params_for_capture.emplace(params.clone());
   }
   std::shared_ptr<layer::AttentionMetadata> attn_metadata =
       build_graph_attention_metadata(params, args_);
-  auto build_capture_params_if_needed = [&]() -> std::optional<Params> {
+  auto build_capture_params_if_needed =
+      [&]() -> std::optional<ModelParamsView> {
     if (!params_for_capture) {
       return std::nullopt;
     }
@@ -371,12 +365,8 @@ std::optional<Params> CudaGraphPersistentParam::update(
   if (use_llm_decode_fast_path) {
     VLOG(kGraphExecutorLogVerboseLevel)
         << "use fast path for LLM decode metadata update";
-    update_llm_decode_metadata_fast_path(tokens,
-                                         positions,
-                                         params,
-                                         padded_num_tokens,
-                                         actual_batch_size,
-                                         actual_num_tokens);
+    update_llm_decode_metadata_fast_path(
+        tokens, positions, params, padded_num_tokens);
   } else {
     VLOG(kGraphExecutorLogVerboseLevel)
         << "copy_ tokens: src shape=" << tokens.sizes() << ", dst slice shape=["
@@ -562,8 +552,7 @@ std::optional<Params> CudaGraphPersistentParam::update(
           .slice(/*dim=*/0,
                  /*start=*/actual_batch_size + 1,
                  /*end=*/padded_num_tokens + 1)
-          .fill_(params.attention.device.paged_kv_indptr[-1]
-                     .template item<int32_t>());
+          .fill_(params.attention.device.paged_kv_indptr[-1].item<int32_t>());
     }
     CHECK(params.attention.device.paged_kv_indices.defined())
         << "paged_kv_indices should not be null";
@@ -697,6 +686,8 @@ bool CudaGraph::capture(CausalLM* model,
   CHECK_GE(padded_num_tokens_, actual_num_tokens)
       << "bucket_num_tokens >= actual_num_tokens";
 
+  const auto [k_cache, v_cache] = get_first_full_attention_cache(kv_cache);
+
   // Guard CUDA graph capture region with a device-level exclusive lock to
   // prevent conflicting GPU work from other streams (e.g., prepare streams) on
   // the same device when using cudaStreamCaptureModeGlobal. Capture requires
@@ -717,16 +708,8 @@ bool CudaGraph::capture(CausalLM* model,
   std::optional<at::cuda::CUDAStreamGuard> stream_guard;
   stream_guard.emplace(capture_stream);
 
-  // auto& tensor_options = model->options();
-
   // Update persistent parameters with input data before capture (includes
   // FlashInfer plan/update).
-  auto full_attention_cache =
-      CudaGraphExecutorImpl::find_first_full_attention_cache(kv_cache);
-  CHECK(full_attention_cache.has_value())
-      << "CUDA graph capture requires at least one full-attention KV cache";
-  const torch::Tensor& k_cache = full_attention_cache->first;
-  const torch::Tensor& v_cache = full_attention_cache->second;
   auto graph_params_opt =
       persistent_param_.update(tokens,
                                k_cache,
@@ -855,15 +838,16 @@ bool CudaGraph::capture(CausalLM* model,
   return true;
 }
 
-template <typename Params>
 ModelOutput CudaGraph::replay(const torch::Tensor& tokens,
                               const torch::Tensor& positions,
                               std::vector<KVCache>& kv_cache,
-                              const Params& params) {
+                              const ModelParamsView& params) {
   const uint32_t actual_num_tokens = tokens.size(0);
   CHECK_LE(actual_num_tokens, padded_num_tokens_)
       << "num_tokens mismatch: expected <= " << padded_num_tokens_ << ", got "
       << actual_num_tokens;
+
+  const auto [k_cache, v_cache] = get_first_full_attention_cache(kv_cache);
 
   // Guard CUDA graph replay with a device-level shared lock to allow multiple
   // replay operations to run concurrently while preventing conflicts with
@@ -873,14 +857,6 @@ ModelOutput CudaGraph::replay(const torch::Tensor& tokens,
       ::xllm::cuda::DeviceCaptureLock::get_instance().get_read_lock(
           device_index_);
   std::shared_lock<std::shared_mutex> replay_lock_guard(replay_lock);
-
-  // Update persistent parameters with new input data
-  auto full_attention_cache =
-      CudaGraphExecutorImpl::find_first_full_attention_cache(kv_cache);
-  CHECK(full_attention_cache.has_value())
-      << "CUDA graph replay requires at least one full-attention KV cache";
-  const torch::Tensor& k_cache = full_attention_cache->first;
-  const torch::Tensor& v_cache = full_attention_cache->second;
 
   if (is_piecewise_) {
     // Piecewise replay mode (for prefill)
@@ -970,23 +946,6 @@ void CudaGraphExecutorImpl::initialize() {
   baseline_private_pool_active_bytes_ = private_pool_usage.active_bytes;
   baseline_allocator_reserved_bytes_ =
       get_allocator_reserved_bytes(device_.index());
-}
-
-std::optional<std::pair<torch::Tensor, torch::Tensor>>
-CudaGraphExecutorImpl::find_first_full_attention_cache(
-    const std::vector<KVCache>& kv_caches) {
-  for (const auto& cache : kv_caches) {
-    if (cache.empty()) {
-      continue;
-    }
-    auto k_cache = cache.get_k_cache();
-    auto v_cache = cache.get_v_cache();
-    if (k_cache.defined() && v_cache.defined() && k_cache.numel() > 0 &&
-        v_cache.numel() > 0) {
-      return std::make_pair(std::move(k_cache), std::move(v_cache));
-    }
-  }
-  return std::nullopt;
 }
 
 // ============== VMM Allocator Support ==============
@@ -1408,19 +1367,5 @@ ModelOutput CudaGraphExecutorImpl::run(const torch::Tensor& tokens,
   COUNTER_INC(num_model_execution_total_eager);
   return model_->forward(tokens, positions, kv_caches, params);
 }
-
-template std::optional<ModelParamsView> CudaGraphPersistentParam::update(
-    const torch::Tensor&,
-    const torch::Tensor&,
-    const torch::Tensor&,
-    const torch::Tensor&,
-    const ModelParamsView&,
-    uint32_t,
-    bool);
-
-template ModelOutput CudaGraph::replay(const torch::Tensor&,
-                                       const torch::Tensor&,
-                                       std::vector<KVCache>&,
-                                       const ModelParamsView&);
 
 }  // namespace xllm::runtime::cuda

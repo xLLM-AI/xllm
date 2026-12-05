@@ -636,7 +636,7 @@ TEST_F(MluGraphExecutorTest, LinearStatePaddingTailUsesPaddingId) {
   first_plan.layout.padded_num_reqs = 4;
   first_plan.layout.padded_num_tokens = 4;
   ModelParamsView graph_params =
-      ModelParamsView(first_input.input_params).clone().view();
+      ModelParamsView(first_input.input_params).clone();
   param.bind_buffers(graph_params, first_plan);
   param.update_input_buffer(first_input.token_ids,
                             first_input.positions,

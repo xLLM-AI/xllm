@@ -284,13 +284,12 @@ class TestPDScheduler final : public PDScheduler {
   using PDScheduler::prepare_batch;
 
   template <typename TargetEngine>
-  TestPDScheduler(
-      TargetEngine* engine,
-      const Options& options,
-      std::shared_ptr<KVTransferCoordinator> transfer_coordinator = nullptr)
+  TestPDScheduler(TargetEngine* engine,
+                  const Options& options,
+                  std::shared_ptr<KVTransferCoordinator> transfer_coordinator =
+                      PDSchedulerTestPeer::make_transfer_coordinator({}))
       : PDScheduler(engine,
                     options,
-                    SkipRuntimeStart{},
                     /*distributed_worker_manager=*/nullptr,
                     /*model_residency_coordinator=*/nullptr,
                     std::move(transfer_coordinator)) {}
@@ -327,10 +326,11 @@ class TestPDScheduler final : public PDScheduler {
     return result.get();
   }
 
-  bool decode_schedule(std::shared_ptr<Request>& request,
+  bool decode_schedule(std::shared_ptr<Request> request,
                        const std::string& prefill_instance_name) {
     return run_with_releases([&] {
-      return PDScheduler::decode_schedule(request, prefill_instance_name);
+      return PDScheduler::decode_schedule(std::move(request),
+                                          prefill_instance_name);
     });
   }
 
@@ -350,38 +350,20 @@ class TestPDScheduler final : public PDScheduler {
   bool decode_recv_first_generation(
       const std::string& req_id,
       const std::string& reservation_id,
-      int64_t token_id,
-      bool has_logprob,
-      float logprob,
+      const Token& first_token,
       double time_to_first_token_latency_seconds,
       double upstream_elapsed_seconds,
-      std::vector<int64_t> top_tokens,
-      std::vector<float> top_logprobs,
-      const std::string& kv_cache_transfer_mode,
-      std::vector<uint64_t> src_cluster_ids,
-      std::vector<std::string> src_addrs,
-      std::vector<KVTransferMapping> source_mappings,
-      int32_t src_dp_size,
-      int32_t src_dp_rank,
+      std::optional<KVPullSource> pull_source = std::nullopt,
       torch::Tensor mtp_bootstrap_embedding = torch::Tensor(),
       int32_t num_cached_tokens = 0) {
     return run_with_releases([&] {
       return PDScheduler::decode_recv_first_generation(
           req_id,
           reservation_id,
-          token_id,
-          has_logprob,
-          logprob,
+          first_token,
           time_to_first_token_latency_seconds,
           upstream_elapsed_seconds,
-          std::move(top_tokens),
-          std::move(top_logprobs),
-          kv_cache_transfer_mode,
-          std::move(src_cluster_ids),
-          std::move(src_addrs),
-          std::move(source_mappings),
-          src_dp_size,
-          src_dp_rank,
+          std::move(pull_source),
           std::move(mtp_bootstrap_embedding),
           num_cached_tokens);
     });
@@ -396,7 +378,8 @@ class TestPDScheduler final : public PDScheduler {
   void start_idle_runtime() {
     server_name_ = "PDShutdownTest";
     auto server = ServerRegistry::get_instance().register_server(server_name_);
-    auto service = std::make_shared<PDService>();
+    struct IdlePDService final : proto::DisaggPDService {};
+    auto service = std::make_shared<IdlePDService>();
     CHECK(server->start(service, "127.0.0.1:0", "PDShutdownTest"));
     rpc_server_thread_ = std::make_unique<std::thread>(
         [server, service = std::move(service)] { server->run(); });
@@ -421,8 +404,7 @@ class TestPDScheduler final : public PDScheduler {
   bool reservations_empty() {
     std::lock_guard<std::mutex> lock(received_request_map_mutex_);
     return received_request_map_.empty() &&
-           instance_to_received_requests_map_.empty() &&
-           request_to_instance_map_.empty();
+           instance_to_received_requests_map_.empty();
   }
 
   void wait_notifications(TestPDScheduler* other_owner = nullptr) {
@@ -549,23 +531,17 @@ class DelayedReservationService final : public proto::DisaggPDService {
     const auto& gen = request->multi_gens(0);
     CHECK_EQ(gen.tokens_size(), 1);
     CHECK_EQ(gen.kv_cache_transfer_mode(), "PUSH");
-    const auto& token = gen.tokens(0);
+    const auto& token = gen.tokens(/*index=*/0);
+    Token first_token(token.token_id());
+    if (token.has_logprob()) {
+      first_token.logprob = token.logprob();
+    }
     response->set_ok(scheduler_->decode_recv_first_generation(
         gen.req_id(),
         gen.reservation_id(),
-        token.token_id(),
-        token.has_logprob(),
-        token.logprob(),
+        first_token,
         token.time_to_first_token_latency_seconds(),
-        gen.upstream_elapsed_seconds(),
-        /*top_tokens=*/{},
-        /*top_logprobs=*/{},
-        gen.kv_cache_transfer_mode(),
-        /*src_cluster_ids=*/{},
-        /*src_addrs=*/{},
-        /*source_mappings=*/{},
-        gen.dp_size(),
-        gen.dp_rank()));
+        gen.upstream_elapsed_seconds()));
     if (before_first_generation_ack) {
       before_first_generation_ack();
     }
@@ -763,19 +739,10 @@ bool recv_first_generation(TestPDScheduler* scheduler,
   return scheduler->decode_recv_first_generation(
       "req",
       reservation_id,
-      /*token_id=*/42,
-      /*has_logprob=*/false,
-      /*logprob=*/0.0f,
+      Token(/*id=*/42),
       time_to_first_token_latency_seconds,
       upstream_elapsed_seconds,
-      /*top_tokens=*/{},
-      /*top_logprobs=*/{},
-      /*kv_cache_transfer_mode=*/"PUSH",
-      /*src_cluster_ids=*/{},
-      /*src_addrs=*/{},
-      /*source_mappings=*/{},
-      /*src_dp_size=*/1,
-      /*src_dp_rank=*/0,
+      /*pull_source=*/std::nullopt,
       mtp_embedding,
       num_cached_tokens);
 }
@@ -1083,27 +1050,6 @@ TEST(PDSchedulerTest, FirstGenerationRequiresInstanceBootstrapBeforeQueue) {
   }
 }
 
-TEST(PDSchedulerTest, InvalidFirstGenerationSequenceReleasesReservation) {
-  for (const bool empty : {false, true}) {
-    SCOPED_TRACE(empty);
-    FakeEngine engine(/*num_blocks=*/8, /*block_size=*/2);
-    TestPDScheduler scheduler(&engine, make_decode_options());
-    auto request = make_request({1, 2, 3, 4});
-    ASSERT_TRUE(scheduler.decode_schedule(request, "prefill"));
-    if (empty) {
-      request->sequences().clear();
-    } else {
-      request->sequences()[0].reset();
-    }
-
-    EXPECT_FALSE(recv_first_generation(&scheduler, torch::Tensor()));
-    EXPECT_TRUE(scheduler.reservations_empty());
-    EXPECT_EQ(engine.kv_cache_manager()->num_used_blocks()[0], 0u);
-    std::shared_ptr<Request> queued;
-    EXPECT_FALSE(scheduler.pop_decode_request_for_test(&queued));
-  }
-}
-
 TEST(PDSchedulerTest, MtpFirstGenerationStoresBootstrapThenQueues) {
   FakeEngine engine(/*num_blocks=*/8,
                     /*block_size=*/2,
@@ -1151,7 +1097,7 @@ TEST(PDSchedulerTest, FirstGenerationHandoffUsesInstanceSpeculativeAlgorithm) {
     ASSERT_TRUE(decode.try_allocate(remote_sequence));
     ASSERT_TRUE(decode.decode_schedule(remote, "prefill"));
 
-    PDService service(&decode, &decode_engine);
+    PDService service(decode);
     brpc::Server server;
     ASSERT_EQ(server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE), 0);
     ASSERT_EQ(server.Start("127.0.0.1:0", nullptr), 0);
@@ -1239,19 +1185,13 @@ TEST(PDSchedulerTest,
   ASSERT_TRUE(scheduler.decode_recv_first_generation(
       "req",
       /*reservation_id=*/"",
-      /*token_id=*/42,
-      /*has_logprob=*/false,
-      /*logprob=*/0.0f,
+      Token(/*id=*/42),
       /*time_to_first_token_latency_seconds=*/0.1,
       /*upstream_elapsed_seconds=*/0.0,
-      /*top_tokens=*/{},
-      /*top_logprobs=*/{},
-      /*kv_cache_transfer_mode=*/"PULL",
-      /*src_cluster_ids=*/{1, 2},
-      /*src_addrs=*/{"remote-0", "remote-1"},
-      /*source_mappings=*/{mapping},
-      /*src_dp_size=*/1,
-      /*src_dp_rank=*/0));
+      PDScheduler::KVPullSource{.cluster_ids_ = {1, 2},
+                                .addrs_ = {"remote-0", "remote-1"},
+                                .mappings_ = {std::move(mapping)},
+                                .dp_size_ = 1}));
   EXPECT_EQ(first_worker->pull_calls_, 1);
   EXPECT_EQ(last_worker->pull_calls_, 1);
   EXPECT_FALSE(operation->pending());
@@ -1297,19 +1237,13 @@ TEST(PDSchedulerTest, CancelledPullRetainsDestinationsUntilEveryWorkerReturns) {
   EXPECT_FALSE(scheduler.decode_recv_first_generation(
       "req",
       /*reservation_id=*/"",
-      /*token_id=*/42,
-      /*has_logprob=*/false,
-      /*logprob=*/0.0f,
+      Token(/*id=*/42),
       /*time_to_first_token_latency_seconds=*/0.1,
       /*upstream_elapsed_seconds=*/0.0,
-      /*top_tokens=*/{},
-      /*top_logprobs=*/{},
-      /*kv_cache_transfer_mode=*/"PULL",
-      /*src_cluster_ids=*/{1, 2},
-      /*src_addrs=*/{"remote-0", "remote-1"},
-      /*source_mappings=*/{mapping},
-      /*src_dp_size=*/1,
-      /*src_dp_rank=*/0));
+      PDScheduler::KVPullSource{.cluster_ids_ = {1, 2},
+                                .addrs_ = {"remote-0", "remote-1"},
+                                .mappings_ = {std::move(mapping)},
+                                .dp_size_ = 1}));
   EXPECT_EQ(first_worker->pull_calls_, 1);
   EXPECT_EQ(last_worker->pull_calls_, 1);
   EXPECT_TRUE(operation.expired());
@@ -1347,19 +1281,13 @@ TEST(PDSchedulerTest, GroupedPullAlignsActiveSwaSuffix) {
   ASSERT_TRUE(scheduler.decode_recv_first_generation(
       "req",
       /*reservation_id=*/"",
-      /*token_id=*/42,
-      /*has_logprob=*/false,
-      /*logprob=*/0.0f,
+      Token(/*id=*/42),
       /*time_to_first_token_latency_seconds=*/0.1,
       /*upstream_elapsed_seconds=*/0.0,
-      /*top_tokens=*/{},
-      /*top_logprobs=*/{},
-      /*kv_cache_transfer_mode=*/"PULL",
-      /*src_cluster_ids=*/{1},
-      /*src_addrs=*/{"remote"},
-      /*source_mappings=*/{source_mapping},
-      /*src_dp_size=*/1,
-      /*src_dp_rank=*/0));
+      PDScheduler::KVPullSource{.cluster_ids_ = {1},
+                                .addrs_ = {"remote"},
+                                .mappings_ = {std::move(source_mapping)},
+                                .dp_size_ = 1}));
 
   EXPECT_EQ(worker->pull_calls_, 1);
   EXPECT_EQ(worker->src_cluster_id_, 1u);
@@ -1402,19 +1330,13 @@ TEST(PDSchedulerTest, FailedPullReleasesBlocksWithoutEnqueueingDecode) {
   EXPECT_FALSE(scheduler.decode_recv_first_generation(
       "req",
       /*reservation_id=*/"",
-      /*token_id=*/42,
-      /*has_logprob=*/false,
-      /*logprob=*/0.0f,
+      Token(/*id=*/42),
       /*time_to_first_token_latency_seconds=*/0.1,
       /*upstream_elapsed_seconds=*/0.0,
-      /*top_tokens=*/{},
-      /*top_logprobs=*/{},
-      /*kv_cache_transfer_mode=*/"PULL",
-      /*src_cluster_ids=*/{1, 2},
-      /*src_addrs=*/{"remote-0", "remote-1"},
-      /*source_mappings=*/{source_mapping},
-      /*src_dp_size=*/1,
-      /*src_dp_rank=*/0));
+      PDScheduler::KVPullSource{.cluster_ids_ = {1, 2},
+                                .addrs_ = {"remote-0", "remote-1"},
+                                .mappings_ = {std::move(source_mapping)},
+                                .dp_size_ = 1}));
 
   EXPECT_EQ(failed_worker->pull_calls_, 1);
   EXPECT_EQ(healthy_worker->pull_calls_, 1);
@@ -1521,13 +1443,6 @@ TEST(PDSchedulerTest, PreservesPrefillCachedTokensOnDecodeRequest) {
   EXPECT_EQ(queued->num_prefix_cache_tokens(), 2u);
 }
 
-TEST(PDSchedulerTest, InvalidMetadataAndOversizedResponsesAreTerminal) {
-  EXPECT_FALSE(is_permanent_rejection(/*status_code=*/404));
-  EXPECT_TRUE(is_permanent_rejection(kDecodeAddNewInvalidRequestStatusCode));
-  EXPECT_TRUE(is_permanent_rejection(kDecodeAddNewPromptTooLongStatusCode));
-  EXPECT_FALSE(is_permanent_rejection(/*status_code=*/500));
-}
-
 TEST(PDSchedulerTest, MissingServiceMetadataFailsBeforeDecodeLookup) {
   for (const auto& [service_id, address] :
        std::vector<std::pair<std::string, std::string>>{
@@ -1572,7 +1487,7 @@ TEST(PDSchedulerTest, DecodeRetainsFirstTokenWithGlobalPdDisabled) {
       [initialized] { XServiceClientTestPeer::set_initialized(initialized); });
   FakeEngine engine(/*num_blocks=*/8, /*block_size=*/2);
   TestPDScheduler scheduler(&engine, make_decode_options());
-  TestPDServiceImpl service(&scheduler, &engine);
+  TestPDServiceImpl service(scheduler);
   proto::DisaggRequest wire_request;
   wire_request.set_req_id("decode-first-token");
   wire_request.add_prompt_tokens(1);
@@ -1616,7 +1531,7 @@ TEST(PDSchedulerTest, DecodeBuildsMinimumLengthLogitsBias) {
   FakeEngine engine(/*num_blocks=*/8, /*block_size=*/2);
   PDScheduler::Options options = make_decode_options();
   TestPDScheduler scheduler(&engine, options);
-  TestPDServiceImpl service(&scheduler, &engine);
+  TestPDServiceImpl service(scheduler);
   for (const uint32_t minimum : {0u, 3u}) {
     SCOPED_TRACE(minimum);
     proto::DisaggRequest wire_request;
@@ -1699,7 +1614,7 @@ TEST(PDSchedulerTest, DecodeOutputCallbacksOutliveRpcService) {
   TestPDScheduler scheduler(&engine, make_decode_options());
   std::shared_ptr<Request> request;
   {
-    auto rpc_service = std::make_unique<TestPDServiceImpl>(&scheduler, &engine);
+    auto rpc_service = std::make_unique<TestPDServiceImpl>(scheduler);
     proto::DisaggRequest wire_request;
     wire_request.set_req_id("retained");
     wire_request.set_service_req_id("service-retained");
@@ -1747,7 +1662,7 @@ TEST(PDSchedulerTest, DecodeRejectsMalformedMetadataBeforeKvAllocation) {
   TestPDScheduler scheduler(&engine, make_options());
   PDServiceOptions options;
   options.enable_response_formatting = true;
-  PDServiceImpl service(&scheduler, &engine, options);
+  PDServiceImpl service(scheduler, options);
   for (int32_t invalid_field = 0; invalid_field < 4; ++invalid_field) {
     proto::DisaggRequests requests;
     auto* request = requests.add_reqs();
@@ -1801,9 +1716,7 @@ TEST_P(PDServiceResponseTest, DecodeFormatsResponseWithInstanceConfiguration) {
       .tool_call_parser("qwen25")
       .reasoning_parser("qwen3");
   TestPDServiceImpl service(
-      &scheduler,
-      &engine,
-      make_pd_service_options(options, engine.model_args()));
+      scheduler, make_pd_service_options(options, engine.model_args()));
 
   proto::DisaggRequest wire_request;
   wire_request.set_req_id("decode-response");
@@ -1922,21 +1835,6 @@ INSTANTIATE_TEST_SUITE_P(
                        ::testing::Bool(),
                        ::testing::Values("completion", "reasoning", "tools")));
 
-TEST(PDSchedulerTest, DetectsRankPreservingFlatKvGroups) {
-  proto::DisaggResponse response;
-  response.add_groups()->set_group_id(cache_group_id(BlockType::KV));
-  response.add_groups()->set_group_id(cache_group_id(BlockType::LINEAR));
-
-  EXPECT_TRUE(has_rank_preserving_kv_groups(response));
-}
-
-TEST(PDSchedulerTest, KeepsExpandedGroupedCacheMappings) {
-  proto::DisaggResponse response;
-  response.add_groups()->set_group_id(cache_group_id(BlockType::C4));
-
-  EXPECT_FALSE(has_rank_preserving_kv_groups(response));
-}
-
 TEST(PDSchedulerTest, TemporaryDecodeBlockPressureIsNotPermanent) {
   FakeEngine engine(/*num_blocks=*/4, /*block_size=*/2);
   TestPDScheduler scheduler(&engine, make_options());
@@ -1947,7 +1845,7 @@ TEST(PDSchedulerTest, TemporaryDecodeBlockPressureIsNotPermanent) {
   Sequence* sequence = request->sequences()[0].get();
 
   EXPECT_FALSE(scheduler.try_allocate(sequence));
-  EXPECT_FALSE(scheduler.exceeds_decode_capacity(sequence));
+  EXPECT_FALSE(block_manager->exceeds_decode_capacity(sequence));
 
   block_manager->deallocate(holder.get());
 }
@@ -1998,7 +1896,7 @@ TEST(PDSchedulerTest, OversizedDecodePromptIsPermanent) {
   Sequence* sequence = request->sequences()[0].get();
 
   EXPECT_FALSE(scheduler.try_allocate(sequence));
-  EXPECT_TRUE(scheduler.exceeds_decode_capacity(sequence));
+  EXPECT_TRUE(block_manager->exceeds_decode_capacity(sequence));
 
   block_manager->deallocate(request.get());
 }
@@ -2955,22 +2853,16 @@ TEST(PDSchedulerTest, DecodeEmitsFirstTokenAsynchronouslyBeforeAnyDecodeStep) {
     ASSERT_TRUE(scheduler.try_allocate(sequence));
     ASSERT_TRUE(scheduler.decode_schedule(request, "prefill"));
     received = std::async(std::launch::async, [&scheduler] {
+      Token first_token(/*id=*/42);
+      first_token.logprob = -0.25F;
+      first_token.top_tokens = {&first_token.id, /*size=*/1};
+      first_token.top_logprobs = {&*first_token.logprob, /*size=*/1};
       return scheduler.PDScheduler::decode_recv_first_generation(
           "req",
           "",
-          /*token_id=*/42,
-          /*has_logprob=*/true,
-          /*logprob=*/-0.25F,
+          first_token,
           /*time_to_first_token_latency_seconds=*/0.1,
-          /*upstream_elapsed_seconds=*/0,
-          /*top_tokens=*/{42},
-          /*top_logprobs=*/{-0.25F},
-          "PUSH",
-          {},
-          {},
-          {},
-          1,
-          0);
+          /*upstream_elapsed_seconds=*/0);
     });
     // Reception must return while the output callback remains blocked.
     ASSERT_EQ(scheduler.wait_for_ready(received, std::chrono::seconds(5)),

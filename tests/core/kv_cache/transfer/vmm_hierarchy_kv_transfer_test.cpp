@@ -117,16 +117,15 @@ class VmmHierarchyKVTransferTest : public ::testing::Test {
     ASSERT_EQ(device_.synchronize_default_stream(), 0);
 
     HierarchyKVTransfer::Options transfer_options;
-    transfer_options.layers(kLayerCount)
-        .host_blocks_factor(2.0)
-        .layers_wise_copy_batchs(2);
+    transfer_options.host_blocks_factor(/*value=*/2.0)
+        .layers_wise_copy_batchs(/*value=*/2);
     std::unique_ptr<Stream> compute_stream = device_.current_stream();
-    HierarchyKVTransfer transfer(transfer_options,
-                                 device_.unwrap(),
-                                 compute_stream.get(),
-                                 &caches,
-                                 cache_shape,
-                                 create_options);
+    HierarchyKVTransfer transfer(transfer_options, device_.unwrap());
+    transfer.register_cache({.device_kv_caches = &caches,
+                             .kv_cache_shape = cache_shape,
+                             .create_options = create_options,
+                             .producer_stream = compute_stream.get()});
+    transfer.finalize_registration();
     BlockTransferInfo offload_info(source_block_id, kHostBlockId);
     offload_info.block_type = BlockType::KV;
     offload_info.transfer_type = TransferType::D2H2G;
@@ -153,7 +152,8 @@ class VmmHierarchyKVTransferTest : public ::testing::Test {
     load_info.block_type = BlockType::KV;
     load_info.transfer_type = TransferType::H2D;
     ASSERT_EQ(transfer.transfer_kv_blocks(kBatchId, {load_info}), 1U);
-    ModelParamsView input_params = ModelInputSnapshot(LlmModelParams()).view();
+    LlmModelParams input_params_owner;
+    ModelParamsView input_params(input_params_owner);
     input_params.meta.batch_id = kBatchId;
     transfer.bind_load_synchronizer(input_params);
     ASSERT_NE(input_params.parallel.layer_wise_load_synchronizer, nullptr);

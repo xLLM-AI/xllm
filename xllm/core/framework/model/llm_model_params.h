@@ -25,29 +25,11 @@ namespace xllm {
 class LlmModelParams final {
  public:
   LlmModelParams() = default;
-  LlmModelParams(const LlmModelParams&) = delete;
   LlmModelParams& operator=(const LlmModelParams&) = delete;
   LlmModelParams(LlmModelParams&&) = default;
   LlmModelParams& operator=(LlmModelParams&&) = default;
 
-  LlmModelParams clone() const {
-    LlmModelParams out;
-    out.meta = meta;
-    out.attention = attention;
-    out.embedding = embedding;
-    out.parallel = parallel;
-    out.expert = expert;
-    out.graph = graph;
-    out.multi_block_tables = multi_block_tables;
-    out.linear_state_validity_mask = linear_state_validity_mask;
-    out.prefill_without_cache = prefill_without_cache;
-    out.num_accepted_tokens = num_accepted_tokens;
-    out.mtp_topk_state = mtp_topk_state;
-    out.num_accepted_tokens_host = num_accepted_tokens_host;
-    out.attn_metadata = attn_metadata;
-    out.enable_graph = enable_graph;
-    return out;
-  }
+  LlmModelParams clone() const { return *this; }
 
   LlmModelParams to(const torch::Device& device) const {
     LlmModelParams params;
@@ -83,25 +65,12 @@ class LlmModelParams final {
     linear_state_validity_mask.clear();
   }
 
-  bool record_layer(uint32_t layer_idx, const torch::Device& device) const {
-#if defined(USE_MLU) || defined(USE_DCU)
-    if (parallel.layer_synchronizer != nullptr) {
-      return parallel.layer_synchronizer->record_current(layer_idx,
-                                                         device.index());
-    }
-#else
-    (void)layer_idx;
-    (void)device;
-#endif
-    return true;
-  }
-
   BatchInputMeta meta;
   LlmAttentionInput attention;
-  LlmEmbeddingInput embedding;
+  EmbeddingInput embedding;
   ParallelInput parallel;
   ExpertInput expert;
-  LlmGraphInput graph;
+  GraphInput graph;
   std::vector<torch::Tensor> multi_block_tables;
   std::vector<int64_t> linear_state_validity_mask;
   bool prefill_without_cache = false;
@@ -110,6 +79,9 @@ class LlmModelParams final {
   std::vector<int64_t> num_accepted_tokens_host;
   std::shared_ptr<layer::AttentionMetadata> attn_metadata;
   bool enable_graph = false;
+
+ private:
+  LlmModelParams(const LlmModelParams&) = default;
 };
 
 }  // namespace xllm

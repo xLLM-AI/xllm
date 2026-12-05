@@ -311,11 +311,11 @@ torch::Tensor make_device_blocks(const Device& device,
   return blocks;
 }
 
-HostKVLayoutInput make_layout(const torch::Tensor& host_key,
-                              const torch::Tensor& host_value,
-                              const torch::Tensor& key_layer_zero,
-                              const torch::Tensor& key_layer_two,
-                              const torch::Tensor& value_layer_two) {
+HostKVGroupLayout make_group(const torch::Tensor& host_key,
+                             const torch::Tensor& host_value,
+                             const torch::Tensor& key_layer_zero,
+                             const torch::Tensor& key_layer_two,
+                             const torch::Tensor& value_layer_two) {
   HostKVGroupLayout group;
   group.group_id = 17;
   group.host_roles.emplace(KVCacheTensorRole::KEY, host_key);
@@ -327,10 +327,7 @@ HostKVLayoutInput make_layout(const torch::Tensor& host_key,
                         {{KVCacheTensorRole::KEY, key_layer_two},
                          {KVCacheTensorRole::VALUE, value_layer_two}}},
   };
-  HostKVLayoutInput layout;
-  layout.num_layers = 3;
-  layout.groups = {std::move(group)};
-  return layout;
+  return group;
 }
 
 TEST(CompactOffloadTest, CopiesPaddedRolesAcrossTiles) {
@@ -352,8 +349,12 @@ TEST(CompactOffloadTest, CopiesPaddedRolesAcrossTiles) {
   torch::Tensor value_layer_two =
       make_device_blocks(device, kBlockCount, /*offset=*/30.0);
   HostKVLayout layout(
-      make_layout(
-          host_key, host_value, key_layer_zero, key_layer_two, value_layer_two),
+      /*num_layers=*/3,
+      {make_group(host_key,
+                  host_value,
+                  key_layer_zero,
+                  key_layer_two,
+                  value_layer_two)},
       device.unwrap());
   SynchronousD2HBatchMemcpy batch_memcpy;
   CompactOffloadHarness compact_offload(layout,
@@ -413,8 +414,12 @@ TEST(CompactOffloadTest, RejectsInvalidRequestsWithoutSubmittingOrScattering) {
   torch::Tensor value_layer_two =
       make_device_blocks(device, /*block_count=*/3, /*offset=*/30.0);
   HostKVLayout layout(
-      make_layout(
-          host_key, host_value, key_layer_zero, key_layer_two, value_layer_two),
+      /*num_layers=*/3,
+      {make_group(host_key,
+                  host_value,
+                  key_layer_zero,
+                  key_layer_two,
+                  value_layer_two)},
       device.unwrap());
   SynchronousD2HBatchMemcpy batch_memcpy;
   CompactOffloadHarness compact_offload(layout,
@@ -465,15 +470,16 @@ TEST(CompactOffloadTest, CopiesMultipleGroupsWithPartialLayerRoles) {
       make_host_blocks(/*block_count=*/3, /*layer_count=*/1);
   torch::Tensor second_key_layer =
       make_device_blocks(device, /*block_count=*/3, /*offset=*/40.0);
-  HostKVLayoutInput layout_input = make_layout(
+  HostKVGroupLayout group = make_group(
       host_key, host_value, key_layer_zero, key_layer_two, value_layer_two);
   HostKVGroupLayout second_group;
   second_group.group_id = 31;
   second_group.host_roles.emplace(KVCacheTensorRole::KEY, second_host_key);
   second_group.layers = {
       HostKVLayerLayout{1, 0, {{KVCacheTensorRole::KEY, second_key_layer}}}};
-  layout_input.groups.emplace_back(std::move(second_group));
-  HostKVLayout layout(layout_input, device.unwrap());
+  HostKVLayout layout(/*num_layers=*/3,
+                      {std::move(group), std::move(second_group)},
+                      device.unwrap());
   SynchronousD2HBatchMemcpy batch_memcpy;
   CompactOffloadHarness compact_offload(layout,
                                         device,
@@ -527,8 +533,12 @@ TEST(CompactOffloadTest, ExpandsBothSlotsForOversizedMapping) {
   torch::Tensor value_layer_two =
       make_device_blocks(device, /*block_count=*/1, /*offset=*/30.0);
   HostKVLayout layout(
-      make_layout(
-          host_key, host_value, key_layer_zero, key_layer_two, value_layer_two),
+      /*num_layers=*/3,
+      {make_group(host_key,
+                  host_value,
+                  key_layer_zero,
+                  key_layer_two,
+                  value_layer_two)},
       device.unwrap());
   SynchronousD2HBatchMemcpy batch_memcpy;
   WarningLogSink warning_sink;
@@ -570,8 +580,12 @@ TEST(CompactOffloadTest, FinalFlushWaitsForQueuedD2HBeforeReusingSlots) {
       {3, 2, 2}, torch::kFloat32, &host_value, &host_value_region);
   host_value.fill_(-1.0);
   HostKVLayout layout(
-      make_layout(
-          host_key, host_value, key_layer_zero, key_layer_two, value_layer_two),
+      /*num_layers=*/3,
+      {make_group(host_key,
+                  host_value,
+                  key_layer_zero,
+                  key_layer_two,
+                  value_layer_two)},
       device.unwrap());
   std::atomic<bool> gate_open{false};
   GatedD2HBatchMemcpy batch_memcpy(device, &gate_open);
@@ -704,8 +718,12 @@ TEST(CompactOffloadTest, UsesOneDescriptorPerMappingAndActiveRole) {
   torch::Tensor value_layer_two =
       make_device_blocks(device, kMappingCount, /*offset=*/30.0);
   HostKVLayout layout(
-      make_layout(
-          host_key, host_value, key_layer_zero, key_layer_two, value_layer_two),
+      /*num_layers=*/3,
+      {make_group(host_key,
+                  host_value,
+                  key_layer_zero,
+                  key_layer_two,
+                  value_layer_two)},
       device.unwrap());
   CountingD2HBatchMemcpy batch_memcpy;
   CompactOffloadHarness compact_offload(layout, device, batch_memcpy);

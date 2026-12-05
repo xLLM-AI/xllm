@@ -224,7 +224,7 @@ ModelParamsView DcuGraphPersistentParam::init_prefill_params(
     uint32_t padded_num_tokens) {
   auto attn_metadata =
       update_prefill_metadata(tokens, positions, params, padded_num_tokens);
-  auto params_for_capture = params.clone().view();
+  auto params_for_capture = params.clone();
   params_for_capture.enable_graph = true;
   params_for_capture.attn_metadata = attn_metadata;
   params_for_capture.attention.device.q_seq_lens = attn_metadata->q_seq_lens;
@@ -346,7 +346,7 @@ ModelParamsView DcuGraphPersistentParam::init_decode_params(
     uint32_t graph_max_seq_len) {
   update_decode_input_buffer(tokens, positions, params, padded_num_tokens);
 
-  auto decode_params = params.clone().view();
+  auto decode_params = params.clone();
   decode_params.enable_graph = true;
   decode_params.attention.device.q_seq_lens =
       q_seq_lens_values(padded_num_tokens);

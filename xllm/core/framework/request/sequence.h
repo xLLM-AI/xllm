@@ -248,9 +248,6 @@ class Sequence final {
   // Linear-state (Qwen3.5 GDN) live slot, stored in composite_blocks_ under
   // BlockType::LINEAR. Drawn from the dedicated LinearStateBlockManager id
   // space.
-  bool has_linear_state_slot() const {
-    return kv_state_.get_linear_block_id() >= 0;
-  }
   int32_t get_linear_state_slot_id() const {
     return kv_state_.get_linear_block_id();
   }

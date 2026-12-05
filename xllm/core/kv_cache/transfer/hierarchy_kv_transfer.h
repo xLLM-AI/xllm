@@ -39,9 +39,6 @@ class KVCacheStore;
 
 class HierarchyKVTransfer final {
  public:
-  using GroupedCaches = std::map<BlockType, std::vector<KVCache*>>;
-  using HostGroupedCaches = std::map<BlockType, std::unique_ptr<KVCache>>;
-
   enum class CacheRole : uint8_t {
     TARGET = 0,
     DRAFT,
@@ -64,11 +61,9 @@ class HierarchyKVTransfer final {
     PROPERTY(int32_t, kv_split_rank) = 0;
     PROPERTY(uint32_t, dp_local_rank) = 0;
     PROPERTY(uint32_t, kv_replica_rank) = 0;
-    PROPERTY(uint32_t, layers);
     PROPERTY(double, host_blocks_factor) = 0.0;
     PROPERTY(bool, enable_fabric_host_kv) = false;
     PROPERTY(uint32_t, layers_wise_copy_batchs) = 1;
-    PROPERTY(bool, enable_mla) = false;
     PROPERTY(bool, enable_kvcache_store) = false;
     PROPERTY(std::string, store_protocol) = "rdma";
     PROPERTY(std::string, store_rdma_devices) = "";
@@ -80,56 +75,37 @@ class HierarchyKVTransfer final {
   };
 
   HierarchyKVTransfer(const Options& options, const torch::Device& device);
-  HierarchyKVTransfer(const Options& options,
-                      const torch::Device& device,
-                      const Stream* compute_stream,
-                      std::vector<xllm::KVCache>* kv_caches_ptr,
-                      const KVCacheShape& kv_cache_shape,
-                      const KVCacheCreateOptions& create_options);
   ~HierarchyKVTransfer();
 
   void register_cache(CacheRegistration registration);
-  bool finalize_registration();
+  void finalize_registration();
   void shutdown();
-  [[nodiscard]] bool registration_finalized() const {
-    return registration_finalized_;
-  }
 
   uint32_t transfer_kv_blocks(
       uint64_t batch_id,
       const std::vector<BlockTransferInfo>& block_transfer_info);
   bool wait_for_load(uint64_t batch_id);
-  uint32_t transfer_kv_blocks(uint64_t batch_id,
-                              Slice<BlockTransferInfo>& block_transfer_info);
   std::vector<uint8_t> prefetch_kv_blocks(
       Slice<BlockTransferInfo>& block_transfer_info);
   void bind_load_synchronizer(ModelParamsView& params,
                               CacheRole role = CacheRole::TARGET);
 
  private:
-  using CacheHandle = uint32_t;
-
   struct CacheDomain {
-    CacheHandle handle = 0;
     CacheRole role = CacheRole::TARGET;
     bool enable_mla = false;
     std::vector<KVCache>* device_kv_caches = nullptr;
     KVCacheShape kv_cache_shape;
     KVCacheCreateOptions create_options;
-    GroupedCaches device_caches_by_type;
-    std::map<BlockType, std::vector<int64_t>> layer_ids_by_type;
-    HostGroupedCaches host_caches_by_type;
-    std::unique_ptr<HostKVLayout> host_layout;
-    const Stream* producer_stream = nullptr;
+    std::map<BlockType, std::unique_ptr<KVCache>> host_caches_by_type;
     std::string store_key_component;
   };
 
-  static int32_t domain_group_id(CacheHandle handle, BlockType block_type);
-  GroupedCaches build_device_groups(CacheDomain* domain) const;
-  void create_host_cache(
-      CacheDomain* domain,
-      const std::shared_ptr<KVTensorAllocator>& host_allocator);
-  HostKVLayout create_host_kv_layout(const CacheDomain& domain) const;
+  static int32_t domain_group_id(CacheRole role, BlockType block_type);
+  void append_host_groups(
+      CacheDomain& domain,
+      const std::shared_ptr<KVTensorAllocator>& host_allocator,
+      std::vector<HostKVGroupLayout>& groups) const;
   HostKVRequest make_request(
       const std::vector<BlockTransferInfo>& block_transfer_info) const;
 
@@ -140,6 +116,7 @@ class HierarchyKVTransfer final {
   std::unique_ptr<ThreadPool> load_threadpool_;
 
   std::vector<CacheDomain> cache_domains_;
+  const Stream* producer_stream_ = nullptr;
   bool registration_finalized_ = false;
   bool shutdown_ = false;
 

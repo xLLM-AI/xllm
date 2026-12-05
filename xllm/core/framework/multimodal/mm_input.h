@@ -30,8 +30,6 @@ limitations under the License.
 
 namespace xllm {
 
-using EmbeddingInput = EmbeddingOutput;
-
 struct MMInputItem {
   class IVisitor {
    public:
@@ -68,7 +66,7 @@ struct MMInputItem {
 
   VideoMetadata video_meta;
   AudioMetadata audio_meta;
-  EmbeddingInput embedding;
+  EmbeddingOutput embedding;
 };
 
 struct MMPayload {

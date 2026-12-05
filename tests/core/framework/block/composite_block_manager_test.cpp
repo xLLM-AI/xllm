@@ -1975,8 +1975,7 @@ TEST(CompositeBlockManagerTest,
   ASSERT_EQ(manager->num_used_blocks(), 0u);
 
   KVCacheState state;
-  state.add_shared_blocks(
-      BlockType::KV, manager->allocate_shared(tokens), tokens.size());
+  state.add_shared_blocks(manager->allocate_shared(tokens), tokens.size());
   ASSERT_EQ(state.num_blocks(BlockType::KV), 1u);
   EXPECT_EQ(manager->num_used_blocks(), 1u);
   EXPECT_EQ(state.kv_cache_tokens_num(), 4u);
@@ -4343,14 +4342,10 @@ TEST(CompositeBlockManagerTest,
   ASSERT_TRUE(manager.allocate_sequence(&seq, 17));
   EXPECT_EQ(seq.kv_state().view(first).resident_blocks, 5u);
   EXPECT_EQ(seq.kv_state().view(second).resident_blocks, 3u);
-  seq.kv_state().truncate_blocks(first, 2);
-  EXPECT_EQ(first_leaf->num_used_blocks(), 2u);
-  EXPECT_EQ(second_leaf->num_used_blocks(), 3u);
-  EXPECT_EQ(seq.kv_state().blocks(second)[0].id(), second_id);
-  ASSERT_TRUE(manager.allocate_sequence(&seq, 17));
   Block::release(seq.kv_state().take_blocks(first));
   EXPECT_EQ(first_leaf->num_used_blocks(), 0u);
   EXPECT_EQ(second_leaf->num_used_blocks(), 3u);
+  EXPECT_EQ(seq.kv_state().blocks(second)[0].id(), second_id);
   manager.deallocate_for_sequence(&seq, false);
   EXPECT_EQ(second_leaf->num_used_blocks(), 0u);
   EXPECT_EQ(first_leaf->num_free_blocks(), 15u);
@@ -4461,10 +4456,6 @@ TEST(CompositeBlockManagerTest, RecurrentViewKeepsMountedCheckpointBoundary) {
   EXPECT_EQ(state.view(id).logical_blocks, 1u);
   EXPECT_EQ(state.view(id).restore_tokens, std::optional<size_t>(16));
   EXPECT_EQ(state.get_linear_block_id(), state.blocks(id).back().id());
-  state.add_blocks(id, leaf.allocate(/*num_blocks=*/1));
-  state.truncate_blocks(id, 1);
-  EXPECT_EQ(state.view(id).published_logical_blocks, 4u);
-  EXPECT_EQ(state.view(id).restore_tokens, std::optional<size_t>(16));
   state.release_blocks_before(id, 1);
   EXPECT_FALSE(state.view(id).restore_tokens.has_value());
   EXPECT_EQ(state.view(id).logical_blocks, 1u);
@@ -4487,8 +4478,6 @@ TEST(CompositeBlockManagerTest, LegacyBindingMovesHandlesAndForkKeepsIdentity) {
   const CachePartitionId& id = *options.partition_id();
   EXPECT_EQ(seq.kv_state().num_blocks(id), 2u);
   EXPECT_EQ(seq.kv_state().num_cached_blocks(id), 1u);
-  EXPECT_EQ(seq.kv_state().cache_slots(id, 0, 8),
-            seq.kv_state().cache_slots(BlockType::KV, 0, 8));
   KVCacheState fork = seq.kv_state();
   seq.reset();
   EXPECT_EQ(fork.num_blocks(id), 2u);

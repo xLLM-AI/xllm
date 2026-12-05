@@ -174,7 +174,8 @@ ModelParamsView make_c128_params(BatchForwardType batch_forward_type,
                                  const std::vector<int32_t>& q_cu_lens,
                                  const std::vector<int32_t>& kv_cu_lens,
                                  const torch::Tensor& block_table) {
-  ModelParamsView params = ModelInputSnapshot(LlmModelParams()).view();
+  LlmModelParams params_owner;
+  ModelParamsView params(params_owner);
   params.meta.batch_forward_type = batch_forward_type;
   params.meta.num_sequences = num_sequences;
   params.meta.actual_num_sequences = num_sequences;
@@ -195,7 +196,7 @@ ModelParamsView make_c128_params(BatchForwardType batch_forward_type,
   params.attention.device.block_tables =
       torch::empty({0, 0}, torch::TensorOptions().dtype(torch::kInt32));
   params.multi_block_tables = {block_table};
-  return params;
+  return params.clone();
 }
 
 AttentionMetadata build_c128_metadata(BatchForwardType batch_forward_type,
@@ -285,48 +286,6 @@ void expect_context_lens_shape(const torch::Tensor& context_lens,
   EXPECT_EQ(context_lens.dim(), 1);
   EXPECT_EQ(context_lens.size(0), row_count);
   EXPECT_EQ(context_lens.scalar_type(), torch::kInt32);
-}
-
-void expect_topk_prefix_equal(const torch::Tensor& actual,
-                              const torch::Tensor& expected,
-                              const torch::Tensor& actual_context_lens,
-                              const torch::Tensor& expected_context_lens) {
-  torch::Tensor actual_cpu = actual.cpu().to(torch::kInt32);
-  torch::Tensor expected_cpu = expected.cpu().to(torch::kInt32);
-  torch::Tensor actual_context_lens_cpu =
-      actual_context_lens.cpu().to(torch::kInt32);
-  torch::Tensor context_lens_cpu =
-      expected_context_lens.cpu().to(torch::kInt32);
-  ASSERT_EQ(actual_cpu.sizes(), expected_cpu.sizes());
-  ASSERT_EQ(actual_cpu.size(0), context_lens_cpu.size(0));
-  EXPECT_TRUE(torch::equal(actual_context_lens_cpu, context_lens_cpu))
-      << "actual context lens=" << actual_context_lens_cpu
-      << "\nexpected context lens=" << context_lens_cpu;
-  for (int64_t row = 0; row < actual_cpu.size(0); ++row) {
-    const int64_t selected_count = context_lens_cpu[row].item<int32_t>();
-    ASSERT_LE(selected_count, actual_cpu.size(1));
-    if (selected_count == 0) {
-      continue;
-    }
-    torch::Tensor actual_prefix = actual_cpu[row].slice(0, 0, selected_count);
-    torch::Tensor expected_prefix =
-        expected_cpu[row].slice(0, 0, selected_count);
-    if (torch::equal(actual_prefix, expected_prefix)) {
-      continue;
-    }
-    torch::Tensor mismatch = actual_prefix.ne(expected_prefix).nonzero();
-    const int64_t col = mismatch[0][0].item<int64_t>();
-    ADD_FAILURE() << "topk prefix mismatch at row " << row << ", col " << col
-                  << ", actual=" << actual_prefix[col].item<int32_t>()
-                  << ", expected=" << expected_prefix[col].item<int32_t>()
-                  << "\nactual first column=" << actual_cpu.select(1, 0)
-                  << "\nexpected first column=" << expected_cpu.select(1, 0)
-                  << "\nactual context lens=" << actual_context_lens_cpu
-                  << "\nexpected context lens=" << context_lens_cpu
-                  << "\nactual prefix=" << actual_prefix
-                  << "\nexpected prefix=" << expected_prefix;
-    return;
-  }
 }
 
 void expect_topk_prefix_set_equal(const torch::Tensor& actual,
@@ -736,7 +695,6 @@ class DeepseekV4IndexerTest : public ::testing::Test {
   torch::Device device_{torch::kCPU};
   torch::TensorOptions options_;
   torch::TensorOptions cpu_options_;
-  std::vector<std::vector<DSACacheInfo>> caches_info_;
 };
 
 TEST_F(DeepseekV4IndexerTest, PrefillReturnsKernelSparseSlots) {
@@ -818,10 +776,11 @@ TEST_F(DeepseekV4IndexerTest, UsesExplicitC4RefsWithDuplicateTokenCaches) {
                                           cache_refs.index_state_block_table}};
   metadata.dsa_metadata->slot_mappings = {
       {metadata.slot_mapping, selected_slot_mapping, torch::Tensor()}};
-  caches_info_ = {{{0, DSACacheType::TOKEN, 4, 1},
-                   {0, DSACacheType::TOKEN, 4, 1},
-                   {1, DSACacheType::SLIDING_WINDOW, 1, 8}}};
-  metadata.dsa_metadata->caches_info = &caches_info_;
+  std::vector<std::vector<DSACacheInfo>> caches_info = {
+      {{0, DSACacheType::TOKEN, 4, 1},
+       {0, DSACacheType::TOKEN, 4, 1},
+       {1, DSACacheType::SLIDING_WINDOW, 1, 8}}};
+  metadata.dsa_metadata->caches_info = &caches_info;
 
   std::unordered_map<std::string, torch::Tensor> weights = make_weights();
   torch::Tensor x =

@@ -67,11 +67,6 @@ class SpeculativeConfig final {
     return is_mtp_algorithm(algorithm) || is_eagle3_algorithm(algorithm);
   };
 
-  // Whether the PD handoff must carry the bootstrap hidden state.
-  static bool requires_bootstrap_hidden(std::string_view algorithm) {
-    return is_mtp_algorithm(algorithm) || is_eagle3_algorithm(algorithm);
-  }
-
   // Drafts that generate a block of speculative tokens in one forward.
   static bool is_block_diffusion_algorithm(std::string_view algorithm);
 

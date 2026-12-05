@@ -88,7 +88,7 @@ class DeepseekV2ModelImpl : public torch::nn::Module {
                              std::vector<KVCache>& kv_caches,
                              const ModelParamsView& input_params) {
     // for dp, if tokens is empty, set tokens to 1 and positions to 0
-    ModelParamsView modified_input_params = input_params.clone().view();
+    ModelParamsView modified_input_params = input_params.clone();
     if (dp_size_ > 1) {
       if (tokens.sizes() == 0) {
         tokens = torch::tensor({1}).to(torch::kInt32).to(device_);

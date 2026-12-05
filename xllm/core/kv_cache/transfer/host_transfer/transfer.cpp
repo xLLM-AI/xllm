@@ -132,8 +132,7 @@ std::unique_ptr<HostKVTransfer> create_host_kv_transfer(
                                           *config.fabric_allocator);
   }
 #endif
-  if (config.mode == HostKVTransferMode::AUTO &&
-      Platform::supports_compact_host_kv_transfer()) {
+  if (Platform::supports_compact_host_kv_transfer()) {
     return std::make_unique<CompactHostKVTransfer>(std::move(layout),
                                                    device,
                                                    compute_stream,

@@ -52,7 +52,6 @@ class ForwardInputBuilder final {
 
  private:
   // Core building methods
-  void process_sequences();
   void process_sequences_multithreaded();
 
   // State management
@@ -114,38 +113,22 @@ class ForwardInputBuilder final {
   };
 
   // Helper methods for sequence processing
-  void process_single_sequence(int32_t seq_index,
-                               BuilderState* state_ptr = nullptr);
-  void process_multi_modal_inputs(Sequence* sequence,
-                                  uint32_t n_kv_cache_tokens,
-                                  uint32_t q_seq_len,
-                                  int32_t seq_index,
-                                  BuilderState* state_ptr = nullptr);
+  void process_single_sequence(int32_t seq_index, BuilderState& state);
   void extract_tokens_and_positions(Sequence* sequence,
-                                    uint32_t n_kv_cache_tokens,
                                     uint32_t seq_len,
-                                    BuilderState* state_ptr = nullptr);
+                                    BuilderState& state);
   void append_linear_state_row(Sequence* sequence, BuilderState& state);
-  torch::Tensor get_mrope_positions(Sequence* sequence,
-                                    uint32_t start,
-                                    uint32_t end);
 
-  void handle_sampling_parameters(Sequence* sequence,
-                                  BuilderState* state_ptr = nullptr);
-  void append_pd_transfer(Sequence* sequence,
-                          uint32_t seq_len,
-                          BuilderState& state);
+  void handle_sampling_parameters(Sequence* sequence, BuilderState& state);
   void setup_kv_cache_info(Sequence* sequence,
-                           uint32_t n_kv_cache_tokens,
-                           uint32_t seq_len,
                            uint32_t q_seq_len,
-                           BuilderState* state_ptr = nullptr);
+                           BuilderState& state);
 
   // Input data
   const std::vector<Sequence*>& sequences_;
   const std::vector<uint32_t>& allowed_max_tokens_;
   const std::vector<torch::Tensor>& input_embeddings_vec_;
-  std::vector<MMData> mm_data_vec_;
+  const std::vector<MMData>& mm_data_vec_;
   const ModelArgs* args_;
 
   // Builder state
@@ -153,8 +136,7 @@ class ForwardInputBuilder final {
 
   // Configuration
   bool use_mrope_ = false;
-  uint32_t num_sequences_ = 0;
-  bool is_graph_warmup_ = false;
+  bool use_multithread_ = false;
   ForwardInputOptions options_;
 
   // thread pool for multithreaded processing, not owned

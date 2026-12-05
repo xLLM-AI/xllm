@@ -18,6 +18,7 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 
@@ -37,13 +38,6 @@ class PDCacheTransfer final {
     Slice<Block> blocks;
   };
 
-  // A prepared chunk transfers its source ownership to the forward runtime;
-  // the operation keeps progress without pinning completed chunks.
-  struct Chunk {
-    TransferKVInfo info;
-    std::shared_ptr<KVCacheBlockLease> lease;
-  };
-
   explicit PDCacheTransfer(TransferKVInfo info);
   PDCacheTransfer(size_t target_tokens,
                   Slice<BlockGroup> groups,
@@ -52,10 +46,9 @@ class PDCacheTransfer final {
   PDCacheTransfer(const PDCacheTransfer&) = delete;
   PDCacheTransfer& operator=(const PDCacheTransfer&) = delete;
 
-  Chunk build_push(Slice<BlockGroup> groups,
-                   uint32_t seq_len,
-                   uint32_t kv_split_size,
-                   std::shared_ptr<KVCacheBlockLease> lease);
+  std::optional<TransferKVInfo> build_push(Slice<BlockGroup> groups,
+                                           uint32_t seq_len,
+                                           uint32_t kv_split_size);
   bool prepare_pull(std::vector<KVTransferMapping> mappings);
 
   bool complete();
@@ -64,7 +57,6 @@ class PDCacheTransfer final {
   bool receiving() const { return direction_ == Direction::RECEIVE; }
   size_t target_tokens() const { return target_tokens_; }
   const TransferKVInfo& info() const { return info_; }
-  size_t next_block_idx(BlockType type) const;
 
  private:
   enum class Direction : uint8_t {

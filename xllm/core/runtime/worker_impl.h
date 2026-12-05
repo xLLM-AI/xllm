@@ -238,10 +238,6 @@ class WorkerImpl {
 
   virtual bool wait_for_kv_blocks_transfer(uint64_t batch_id);
 
-  virtual uint32_t transfer_kv_blocks(
-      const uint64_t batch_id,
-      Slice<BlockTransferInfo>& block_transfer_info);
-
   std::shared_ptr<HierarchyKVTransfer> create_hierarchy_kv_transfer();
 
   void bind_hierarchy_kv_transfer(std::shared_ptr<HierarchyKVTransfer> transfer,

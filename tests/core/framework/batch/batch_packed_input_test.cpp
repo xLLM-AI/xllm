@@ -884,7 +884,6 @@ TEST(BatchPackedInputTest, BorrowedExecutionViewUpdatesNativeMetadata) {
   view.graph.input_tokens_override = torch::tensor({13}, torch::kInt32);
   EXPECT_TRUE(torch::equal(owner.graph.input_tokens_override,
                            torch::tensor({13}, torch::kInt32)));
-  EXPECT_FALSE(view.has_multimodal());
 }
 
 TEST(BatchPackedInputTest, NativeDiTPackedProtoRejectsMalformedPayloads) {
@@ -1179,7 +1178,7 @@ TEST(BatchPackedInputTest,
     owner.attention.host.kv_seq_lens = {2};
     owner.multimodal.deep_stacks = {torch::tensor({1.0F, 3.0F})};
     ModelParamsView borrowed(owner);
-    auto retained = borrowed.clone().view();
+    auto retained = borrowed.clone();
     borrowed.attention.host.kv_seq_lens[0] = 9;
     return retained;
   }();
@@ -1191,7 +1190,7 @@ TEST(BatchPackedInputTest,
                            torch::tensor({1.0F, 3.0F})));
 }
 
-TEST(BatchPackedInputTest, LlmSnapshotTransferMovesSpecExecutionTensors) {
+TEST(BatchPackedInputTest, LlmModelInputTransferMovesSpecExecutionTensors) {
   LlmModelParams owner;
   ModelParamsView params(owner);
   const torch::Tensor values = torch::tensor({1, 2}, torch::kInt32);
@@ -1212,7 +1211,7 @@ TEST(BatchPackedInputTest, LlmSnapshotTransferMovesSpecExecutionTensors) {
   params.mtp_topk_state = MtpTopkState::from_tensor(values);
 
   const torch::Device target_device("meta");
-  ModelParamsView converted = params.clone().to(target_device).view();
+  ModelParamsView converted = params.to(target_device);
 
   const std::vector<torch::Tensor> transferred_tensors = {
       converted.embedding.mtp_bootstrap_embeddings,
@@ -1232,7 +1231,6 @@ TEST(BatchPackedInputTest, LlmSnapshotTransferMovesSpecExecutionTensors) {
   }
   ASSERT_NE(converted.mtp_topk_state, nullptr);
   EXPECT_EQ(converted.mtp_topk_state->device(), target_device);
-  EXPECT_FALSE(converted.has_multimodal());
   EXPECT_EQ(converted.embedding.extra_token_ids, (std::vector<int32_t>{3}));
   EXPECT_EQ(converted.embedding.mtp_bootstrap_row_idxes,
             (std::vector<int32_t>{4}));

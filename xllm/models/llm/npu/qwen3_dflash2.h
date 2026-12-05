@@ -244,7 +244,7 @@ class DFlash2Qwen3ModelImpl final
                       torch::Tensor positions,
                       std::vector<KVCache>& kv_caches,
                       const ModelParamsView& input_params) override {
-    auto local_params = input_params.clone().view();
+    auto local_params = input_params.clone();
     if (!local_params.attn_metadata) {
       auto metadata = std::make_shared<layer::AttentionMetadata>(
           layer::AttentionMetadataBuilder::build(local_params,

@@ -22,7 +22,6 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "core/kv_cache/transfer/host_transfer/compact_transfer.h"
 #include "core/kv_cache/transfer/host_transfer/layout.h"
 #include "core/kv_cache/transfer/host_transfer/transfer.h"
 #include "platform/device.h"
@@ -77,33 +76,6 @@ TEST(BasicHostKVTransferTest, KeepsLayerBatchingEdgeSemantics) {
   HostKVLoadHandle per_layer_handle = per_layer.prepare_load(request);
   EXPECT_EQ(per_layer_handle.synchronizer->size(), 4U);
   per_layer.drain();
-}
-
-TEST(HostKVTransferFactoryTest, SelectsConfiguredStrategy) {
-  if (Platform::device_count() < 1) {
-    GTEST_SKIP() << "An accelerator device is required for Host KV transfer.";
-  }
-
-  Device device(/*device_index=*/0);
-  device.set_device();
-  device.init_device_context();
-  std::unique_ptr<Stream> compute_stream = device.current_stream();
-
-  HostKVTransferConfig config;
-  std::unique_ptr<HostKVTransfer> automatic = create_host_kv_transfer(
-      make_layout(device, /*num_layers=*/1), device, *compute_stream, config);
-  if (Platform::supports_compact_host_kv_transfer()) {
-    EXPECT_NE(dynamic_cast<CompactHostKVTransfer*>(automatic.get()), nullptr);
-  } else {
-    EXPECT_NE(dynamic_cast<BasicHostKVTransfer*>(automatic.get()), nullptr);
-  }
-  automatic->drain();
-
-  config.mode = HostKVTransferMode::BASIC;
-  std::unique_ptr<HostKVTransfer> basic = create_host_kv_transfer(
-      make_layout(device, /*num_layers=*/1), device, *compute_stream, config);
-  EXPECT_NE(dynamic_cast<BasicHostKVTransfer*>(basic.get()), nullptr);
-  basic->drain();
 }
 
 TEST(BasicHostKVTransferTest, AbortedReloadCannotBeQueuedOnConsumerStream) {
