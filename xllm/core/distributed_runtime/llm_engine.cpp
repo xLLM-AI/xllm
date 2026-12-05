@@ -179,13 +179,16 @@ bool LLMEngine::init(
 bool LLMEngine::init_model(MasterStatus master_status,
                            const ModelInitCallback& prepare_model) {
   const std::string& model_path = options_.model_path();
+  ModelArgsAdapter adapt_args;
+  if (options_.is_draft_engine()) {
+    adapt_args = build_draft_model_args_adapter(
+        options_.speculative_algorithm(), options_.model_impl());
+  } else if (options_.num_speculative_tokens() > 0) {
+    adapt_args = build_target_model_args_adapter(
+        options_.speculative_algorithm(), options_.draft_model_path());
+  }
   auto model_loader = ModelLoader::create(
-      model_path,
-      options_.backend(),
-      options_.is_draft_engine()
-          ? build_draft_model_args_adapter(options_.speculative_algorithm(),
-                                           options_.model_impl())
-          : ModelArgsAdapter{});
+      model_path, options_.backend(), std::move(adapt_args));
   LOG(INFO) << "Initializing model from: " << model_path;
 
   args_ = model_loader->model_args();

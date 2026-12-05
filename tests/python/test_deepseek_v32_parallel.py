@@ -22,6 +22,7 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
+from tests.python.model_config_test_utils import split_parallel_config
 from xllm.python import distributed, kernels
 from xllm.python.model_executor.forward_context import (  # noqa: E402
     AclGraphExecutionState,
@@ -91,7 +92,7 @@ def _config(**overrides) -> DeepseekV3Config:
         "world_size": 1,
     }
     values.update(overrides)
-    return DeepseekV3Config.from_dict(values)
+    return DeepseekV3Config.from_dict(*split_parallel_config(values))
 
 
 # ---------------------------------------------------------------------------
@@ -154,7 +155,7 @@ def _make_moe(
         moe_tp_size=moe_tp_size,
         world_size=max(ep_size, 1) * dp_size,
     )
-    moe = DeepseekV3MoE(cfg, layer_id=0, dtype=torch.float32, device=torch.device("cpu"))
+    moe = DeepseekV3MoE(cfg, torch.device("cpu"))
     # CPU addmm cannot accumulate bf16 operands into an fp32 output. These
     # layout tests use an ordinary fp32 gate while mocking the expert kernels.
     moe.gate = torch.nn.Linear(cfg.hidden_size, cfg.n_routed_experts, bias=False, dtype=torch.float32)

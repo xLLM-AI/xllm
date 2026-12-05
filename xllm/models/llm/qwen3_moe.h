@@ -130,7 +130,7 @@ class Qwen3MoeModelImpl : public LlmModelImplBase<layer::Qwen3MoeDecoderLayer> {
     }
     auto& attn_metadata = *(modified_input_params.attn_metadata);
     bool only_prefill =
-        (attn_metadata.is_prefill || attn_metadata.is_chunked_prefill);
+        (attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill());
     if (positions.dim() == 2 && only_prefill && !mrope_section_.empty()) {
       std::tie(attn_metadata.mrope_cos, attn_metadata.mrope_sin) =
           apply_mrope(positions);

@@ -15,7 +15,6 @@ limitations under the License.
 
 #pragma once
 
-#include <cstdint>
 #include <optional>
 #include <string>
 
@@ -29,10 +28,6 @@ namespace xllm {
 std::optional<std::string> validate_context_parallel_config(
     const Options& options,
     EngineType engine_type,
-    const std::string& model_type);
-
-void validate_layerwise_split_size_startup_config(
-    const Options& options,
     const std::string& model_type);
 
 }  // namespace xllm

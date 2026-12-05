@@ -86,6 +86,7 @@ DFlashWorkerImpl::DFlashWorkerImpl(const ParallelArgs& parallel_args,
             runtime::Options draft_opts = options;
             draft_opts
                 .enable_schedule_overlap(/*enable_schedule_overlap=*/false)
+                .enable_torch_compile(/*value=*/false)
                 .is_draft_engine(/*is_draft_engine=*/true)
                 .enable_graph_aux_hidden_states(
                     /*enable_graph_aux_hidden_states=*/false);

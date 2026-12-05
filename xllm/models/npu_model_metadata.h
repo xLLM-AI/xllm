@@ -801,13 +801,6 @@ REGISTER_MODEL_ARGS(qwen3_eagle3, [&] {
   LOAD_ARG_OR(norm_output, "norm_output", false);
   LOAD_ARG_OR(fc_norm, "fc_norm", false);
 
-  // Only the element count is consumed (fc_norm_.size() in the ctor), so the
-  // speculators boundary indices are stored as-is; the 0-based post-layer shift
-  // is applied on the target capture side.
-  LOAD_ARG_OR(layers_to_capture,
-              "eagle_aux_hidden_state_layer_ids",
-              std::vector<int32_t>{});
-
   LOAD_ARG_OR_FUNC(head_dim, "head_dim", [&] {
     return args->hidden_size() / args->n_heads();
   });
@@ -1065,10 +1058,6 @@ REGISTER_MODEL_ARGS(kimi_k25, [&] {
   LOAD_ARG_OR(
       num_nextn_predict_layers, "text_config.num_nextn_predict_layers", 1);
   SET_ARG(max_concurrent_prefills_per_dp, 2);
-  LOAD_ARG_OR(layers_to_capture, "layers_to_capture", std::vector<int32_t>{});
-  LOAD_ARG_OR(layers_to_capture,
-              "text_config.layers_to_capture",
-              args->layers_to_capture());
 
   LOAD_ARG_OR(bos_token_id, "text_config.bos_token_id", 163584);
   LOAD_ARG_OR(eos_token_id, "text_config.eos_token_id", 163585);

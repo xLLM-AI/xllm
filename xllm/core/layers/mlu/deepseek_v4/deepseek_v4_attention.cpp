@@ -399,8 +399,8 @@ DeepseekV4AttentionImpl::forward(
   CHECK(attn_metadata.kv_seq_lens.defined())
       << "DeepseekV4Attention requires AttentionMetadata.kv_seq_lens.";
   const DSAMetadata& dsa = *attn_metadata.dsa_metadata;
-  const bool is_prefill = attn_metadata.is_prefill;
-  const bool is_chunked_prefill = attn_metadata.is_chunked_prefill;
+  const bool is_prefill = attn_metadata.is_prefill();
+  const bool is_chunked_prefill = attn_metadata.is_chunked_prefill();
   torch::Tensor output = torch::empty({hidden_states.size(0), hidden_dim_},
                                       hidden_states.options());
   if (attn_metadata.is_dummy) {

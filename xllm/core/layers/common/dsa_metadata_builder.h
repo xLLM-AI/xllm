@@ -26,7 +26,7 @@ struct DSAGroupInfo;
 
 namespace layer {
 
-struct AttentionMetadata;
+class AttentionMetadata;
 struct DSAMetadata;
 
 class DSAMetadataBuilder {

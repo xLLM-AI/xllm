@@ -20,36 +20,38 @@ import torch.nn as nn
 
 pytest.importorskip("torch_npu")
 
+from tests.python.model_config_test_utils import split_parallel_config
 from xllm.python.model_executor.forward_context import ForwardContext, forward_context
 from xllm.python.model_executor.runners.acl_graph import StaticGraphAttentionMetadata
-from xllm.python.models import deepseek_v4, deepseek_v4_mtp
 from xllm.python.models.deepseek_v4 import DeepseekV4Model
 from xllm.python.models.deepseek_v4_mtp import DeepseekV4MtpForCausalLM, DeepseekV4MtpLayer, DeepseekV4MtpModel
 
 
 def test_mtp_causal_lm_constructs_configured_compressed_attention() -> None:
     model = DeepseekV4MtpForCausalLM(
-        {
-            "device": "cpu",
-            "dtype": "float32",
-            "hidden_size": 8,
-            "vocab_size": 16,
-            "n_layers": 2,
-            "num_nextn_predict_layers": 2,
-            "n_heads": 2,
-            "head_dim": 8,
-            "q_lora_rank": 4,
-            "qk_rope_head_dim": 4,
-            "o_lora_rank": 4,
-            "o_groups": 1,
-            "index_n_heads": 2,
-            "index_head_dim": 4,
-            "index_topk": 2,
-            "moe_intermediate_size": 8,
-            "first_k_dense_replace": 2,
-            "max_position_embeddings": 16,
-            "compress_ratios": [4, 128],
-        }
+        *split_parallel_config(
+            {
+                "dtype": "float32",
+                "hidden_size": 8,
+                "vocab_size": 16,
+                "n_layers": 2,
+                "num_nextn_predict_layers": 2,
+                "n_heads": 2,
+                "head_dim": 8,
+                "q_lora_rank": 4,
+                "qk_rope_head_dim": 4,
+                "o_lora_rank": 4,
+                "o_groups": 1,
+                "index_n_heads": 2,
+                "index_head_dim": 4,
+                "index_topk": 2,
+                "moe_intermediate_size": 8,
+                "first_k_dense_replace": 2,
+                "max_position_embeddings": 16,
+                "compress_ratios": [4, 128],
+            }
+        ),
+        torch.device("cpu"),
     )
 
     attention = [layer.self_attn for layer in model.model.layers]
@@ -127,53 +129,6 @@ def test_target_and_mtp_hc_merge_match_independent_reference() -> None:
     torch.testing.assert_close(draft._merge_hc_hidden(hidden), expected)
 
 
-def test_mtp_model_reuses_target_rotary_table_builder(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls: list[tuple[object, torch.dtype, torch.device]] = []
-    rotary_calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
-    original_build_rotary_tables = deepseek_v4._build_rotary_tables
-
-    def build_rotary_tables(
-        cfg: object,
-        dtype: torch.dtype,
-        device: torch.device,
-    ) -> tuple[object, object, object]:
-        calls.append((cfg, dtype, device))
-        return original_build_rotary_tables(cfg, dtype, device)
-
-    def rotary_embedding(*args: object, **kwargs: object) -> SimpleNamespace:
-        rotary_calls.append((args, kwargs))
-        return SimpleNamespace(cos_sin_cache=torch.empty(0))
-
-    assert deepseek_v4_mtp._build_rotary_tables is original_build_rotary_tables
-    monkeypatch.setattr(deepseek_v4_mtp, "_build_rotary_tables", build_rotary_tables)
-    monkeypatch.setattr(deepseek_v4, "DeepseekV4RotaryEmbedding", rotary_embedding)
-    monkeypatch.setattr(deepseek_v4_mtp, "HiddenParallelEmbedding", lambda *_args, **_kwargs: nn.Identity())
-    monkeypatch.setattr(deepseek_v4_mtp, "DeepseekV4MtpLayer", lambda *_args, **_kwargs: nn.Identity())
-    monkeypatch.setattr(deepseek_v4_mtp, "RMSNorm", lambda *_args, **_kwargs: nn.Identity())
-    cfg = SimpleNamespace(
-        tp_size=1,
-        vocab_size=8,
-        hidden_size=4,
-        n_layers=2,
-        rms_norm_eps=1e-6,
-        qk_rope_head_dim=4,
-        max_position_embeddings=16,
-        rope_scaling_factor=1.0,
-        rope_theta=10000.0,
-        rope_beta_fast=32,
-        rope_beta_slow=1,
-        compress_rope_theta=160000.0,
-    )
-    dtype = torch.float32
-    device = torch.device("cpu")
-
-    model = DeepseekV4MtpModel(cfg, dtype, device)
-
-    assert calls == [(cfg, dtype, device)]
-    assert len(rotary_calls) == 3
-    assert not hasattr(model, "aux_hidden_capture")
-
-
 def test_mtp_dummy_embedding_matches_target_hidden_width() -> None:
     model = DeepseekV4MtpModel.__new__(DeepseekV4MtpModel)
     nn.Module.__init__(model)
@@ -230,8 +185,7 @@ def test_mtp_forward_uses_dummy_flag_from_graph_metadata() -> None:
     model.layers = nn.ModuleList([Layer()])
     model.norm = Norm()
     model.rotary = SimpleNamespace(cos_sin_cache=torch.empty(0))
-    model.compress_rotary_c4 = SimpleNamespace(cos_sin_cache=torch.empty(0))
-    model.compress_rotary_c128 = SimpleNamespace(cos_sin_cache=torch.empty(0))
+    model.compress_rotary = model.rotary
     metadata = StaticGraphAttentionMetadata(
         slot_mapping=torch.zeros(1, dtype=torch.int32),
         paged_kv_indptr=torch.zeros(2, dtype=torch.int32),

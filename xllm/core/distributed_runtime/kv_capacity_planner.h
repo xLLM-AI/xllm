@@ -28,7 +28,7 @@ namespace xllm {
 class ModelArgs;
 class WorkerClient;
 namespace runtime {
-struct Options;
+class Options;
 }
 
 // Plans one engine's cache against its workers' memory. Model capacity rules

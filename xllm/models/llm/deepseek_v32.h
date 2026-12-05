@@ -25,24 +25,6 @@ limitations under the License.
 
 namespace xllm {
 
-inline std::optional<std::string> validate_deepseek_v32_cp_config(
-    const ParallelArgs& parallel_args) {
-  const bool use_model_sharding =
-      parallel_args.cp_size() > 1 && Platform::uses_model_cp_sharding();
-  if (!use_model_sharding) {
-    return std::nullopt;
-  }
-  if (parallel_args.dp_size() != 1) {
-    return "Prefill CP requires dp_size == 1 for now.";
-  }
-  if (parallel_args.cp_group_ == nullptr ||
-      parallel_args.cp_group_->world_size() <= 1) {
-    return "Prefill CP requires cp_group world_size > 1.";
-  }
-
-  return std::nullopt;
-}
-
 class DeepseekV32ModelImpl : public DeepseekV2ModelImpl {
  public:
   explicit DeepseekV32ModelImpl(const ModelContext& context)
@@ -52,13 +34,16 @@ class DeepseekV32ModelImpl : public DeepseekV2ModelImpl {
   DeepseekV32ModelImpl(const ModelContext& context,
                        const DecoderLayerFactory& decoder_layer_factory)
       : DeepseekV2ModelImpl(context, decoder_layer_factory),
-        device_(context.get_tensor_options().device()),
-        cp_group_(context.get_parallel_args().cp_group_),
-        parallel_world_size_(context.get_parallel_args().world_size()),
-        cp_size_(context.get_parallel_args().cp_size()) {
-    const std::optional<std::string> cp_config_error =
-        validate_deepseek_v32_cp_config(context.get_parallel_args());
-    CHECK(!cp_config_error.has_value()) << cp_config_error.value();
+        device_(context.get_tensor_options().device()) {
+    const auto& parallel = context.get_parallel_args();
+    if (parallel.cp_size() > 1 && Platform::uses_model_cp_sharding()) {
+      CHECK_EQ(parallel.dp_size(), 1)
+          << "Prefill CP requires dp_size == 1 for now.";
+      cp_group_ = parallel.cp_group_;
+      CHECK(cp_group_ != nullptr) << "Prefill CP requires a CP group.";
+      CHECK_EQ(cp_group_->world_size(), parallel.cp_size())
+          << "cp_size must match cp_group world_size.";
+    }
   }
 
  public:
@@ -78,24 +63,9 @@ class DeepseekV32ModelImpl : public DeepseekV2ModelImpl {
     }
     auto& attn_metadata = *modified_input_params.attn_metadata;
     std::optional<layer::v32_cp::DeepseekV32CPContext> cp_ctx;
-    const bool use_model_sharding =
-        cp_size_ > 1 && Platform::uses_model_cp_sharding() &&
-        input_params.meta.batch_forward_type.no_decode();
-    if (use_model_sharding) {
-      if (cp_group_ == nullptr) {
-        CHECK_EQ(parallel_world_size_, 1)
-            << "deepseek_v32 Prefill CP requires cp_group_.";
-      } else if (cp_group_->world_size() > 1) {
-        cp_ctx = layer::v32_cp::build_deepseek_v32_cp_context(
-            cp_size_,
-            attn_metadata,
-            input_params.meta.batch_forward_type,
-            tokens,
-            cp_group_,
-            cp_group_->rank(),
-            cp_group_->world_size(),
-            cp_kv_shard_layout());
-      }
+    if (cp_group_ != nullptr && attn_metadata.batch_forward_type.no_decode()) {
+      cp_ctx = layer::v32_cp::build_deepseek_v32_cp_context(
+          attn_metadata, tokens, *cp_group_, cp_kv_shard_layout());
     }
     if (!cp_ctx.has_value()) {
       // Fall back to the normal TP path when Prefill CP is disabled or the
@@ -142,8 +112,6 @@ class DeepseekV32ModelImpl : public DeepseekV2ModelImpl {
  private:
   torch::Device device_;
   ProcessGroup* cp_group_ = nullptr;
-  int32_t parallel_world_size_ = 1;
-  int32_t cp_size_ = 1;
   const layer::v32_cp::DeepseekV32CPContext* active_cp_context_ = nullptr;
 };
 TORCH_MODULE(DeepseekV32Model);

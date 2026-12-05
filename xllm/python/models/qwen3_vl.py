@@ -49,9 +49,16 @@ from xllm.python.model_executor.runners.vision_acl_graph import (
 from xllm.python.model_loader import (
     ParallelLoadContext,
     ScopedWeightLoader,
+    StateDictLike,
     load_causal_lm_weights,
 )
-from xllm.python.models.base import MultimodalEmbeddings, PyModelBase
+from xllm.python.models.base import (
+    MultimodalEmbeddings,
+    PyModelBase,
+    pick_config_value,
+    vision_grid_dimensions,
+    vision_spatial_position_ids,
+)
 from xllm.python.models.qwen3 import (
     Qwen3Config,
     Qwen3DecoderLayer,
@@ -78,43 +85,41 @@ class Qwen3VLVisionConfig:
     in_channels: int = 3
     hidden_act: str = "gelu_pytorch_tanh"
     num_position_embeddings: int = 2304
+    dtype: torch.dtype = torch.bfloat16
 
     @classmethod
-    def from_dict(cls, d: dict) -> Qwen3VLVisionConfig:
-        def pick(*keys: str, default: Any = None) -> Any:
-            for k in keys:
-                if k in d and d[k] is not None:
-                    return d[k]
-            return default
-
+    def from_dict(cls, d: dict[str, Any]) -> Qwen3VLVisionConfig:
         # PyCausalLM passes a flat ModelArgs dict (per REGISTER_MODEL_ARGS in
         # models/vlm/qwen3_vl.h): vision fields carry the ``mm_`` prefix. Fall
         # back to the nested HF ``vision_config.*`` layout for standalone tests.
         return cls(
             deepstack_visual_indexes=list(
-                pick(
+                pick_config_value(
+                    d,
                     "mm_deepstack_visual_indexes",
                     "deepstack_visual_indexes",
                     default=[8, 16, 24],
                 )
             ),
-            depth=int(pick("mm_num_hidden_layers", "depth", default=27)),
-            hidden_size=int(pick("mm_hidden_size", "hidden_size", default=1152)),
-            num_heads=int(pick("mm_num_attention_heads", "num_heads", default=16)),
-            patch_size=int(pick("mm_patch_size", "patch_size", default=16)),
-            temporal_patch_size=int(pick("mm_temporal_patch_size", "temporal_patch_size", default=2)),
-            spatial_merge_size=int(pick("mm_spatial_merge_size", "spatial_merge_size", default=2)),
-            intermediate_size=int(pick("mm_intermediate_size", "intermediate_size", default=4304)),
-            out_hidden_size=int(pick("mm_projection_dim", "out_hidden_size", default=5120)),
-            in_channels=int(pick("mm_num_channels", "in_channels", default=3)),
-            hidden_act=str(pick("mm_hidden_act", "hidden_act", default="gelu_pytorch_tanh")),
+            depth=int(pick_config_value(d, "mm_num_hidden_layers", "depth", default=27)),
+            hidden_size=int(pick_config_value(d, "mm_hidden_size", "hidden_size", default=1152)),
+            num_heads=int(pick_config_value(d, "mm_num_attention_heads", "num_heads", default=16)),
+            patch_size=int(pick_config_value(d, "mm_patch_size", "patch_size", default=16)),
+            temporal_patch_size=int(pick_config_value(d, "mm_temporal_patch_size", "temporal_patch_size", default=2)),
+            spatial_merge_size=int(pick_config_value(d, "mm_spatial_merge_size", "spatial_merge_size", default=2)),
+            intermediate_size=int(pick_config_value(d, "mm_intermediate_size", "intermediate_size", default=4304)),
+            out_hidden_size=int(pick_config_value(d, "mm_projection_dim", "out_hidden_size", default=5120)),
+            in_channels=int(pick_config_value(d, "mm_num_channels", "in_channels", default=3)),
+            hidden_act=str(pick_config_value(d, "mm_hidden_act", "hidden_act", default="gelu_pytorch_tanh")),
             num_position_embeddings=int(
-                pick(
+                pick_config_value(
+                    d,
                     "mm_num_position_embeddings",
                     "num_position_embeddings",
                     default=2304,
                 )
             ),
+            dtype=PyModelBase.resolve_dtype(d),
         )
 
 
@@ -135,29 +140,14 @@ class Qwen3VLVisionRotaryEmbedding(nn.Module):
     cos_cache: torch.Tensor
     sin_cache: torch.Tensor
 
-    def __init__(
-        self,
-        head_dim: int,
-        max_position: int = 8192,
-        theta: float = 10000.0,
-        dtype: torch.dtype | None = None,
-        device: torch.device | None = None,
-    ) -> None:
+    def __init__(self, head_dim: int, dtype: torch.dtype, device: torch.device) -> None:
         super().__init__()
-        self.head_dim = head_dim
-        self.rotary_dim = head_dim // 2  # partial_rotary_factor = 0.5
-        inv_freq = 1.0 / (
-            theta ** (torch.arange(0, self.rotary_dim, 2, dtype=torch.float32, device=device) / self.rotary_dim)
-        )
-        t = torch.arange(max_position, dtype=torch.float32, device=device)
-        freqs = torch.outer(t, inv_freq)  # (max_position, rotary_dim // 2)
-        cos = freqs.cos()
-        sin = freqs.sin()
-        if dtype is not None:
-            cos = cos.to(dtype)
-            sin = sin.to(dtype)
-        self.register_buffer("cos_cache", cos.contiguous(), persistent=False)
-        self.register_buffer("sin_cache", sin.contiguous(), persistent=False)
+        rotary_dim = head_dim // 2
+        inv_freq = 1.0 / (10000.0 ** (torch.arange(0, rotary_dim, 2, dtype=torch.float32, device=device) / rotary_dim))
+        t = torch.arange(8192, dtype=torch.float32, device=device)
+        freqs = torch.outer(t, inv_freq)
+        self.register_buffer("cos_cache", freqs.cos().to(dtype).contiguous(), persistent=False)
+        self.register_buffer("sin_cache", freqs.sin().to(dtype).contiguous(), persistent=False)
 
     def forward(self, pos_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Index the cache by 2-D position ids.
@@ -223,10 +213,10 @@ class Qwen3VLVisionPatchMerger(nn.Module):
         self,
         d_model: int,
         context_dim: int,
-        spatial_merge_size: int = 2,
+        spatial_merge_size: int,
+        dtype: torch.dtype,
+        device: torch.device,
         use_postshuffle_norm: bool = False,
-        dtype: torch.dtype | None = None,
-        device: torch.device | None = None,
     ) -> None:
         super().__init__()
         self.hidden_size = context_dim * (spatial_merge_size**2)
@@ -239,8 +229,7 @@ class Qwen3VLVisionPatchMerger(nn.Module):
         # tanh approximation the ViT MLP uses (gelu_pytorch_tanh).
         self.act_fn = nn.GELU()
         self.linear_fc2 = nn.Linear(self.hidden_size, d_model, bias=True)
-        if dtype is not None and device is not None:
-            self.to(dtype=dtype, device=device)
+        self.to(dtype=dtype, device=device)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if self.use_postshuffle_norm:
@@ -259,12 +248,11 @@ class Qwen3VLVisionAttention(nn.Module):
         self,
         hidden_size: int,
         num_heads: int,
-        dtype: torch.dtype | None = None,
-        device: torch.device | None = None,
-        tp_size: int = 1,
+        dtype: torch.dtype,
+        device: torch.device,
+        tp_size: int,
     ) -> None:
         super().__init__()
-        self.hidden_size = hidden_size
         if num_heads % tp_size:
             raise ValueError("vision num_heads must be divisible by tp_size")
         self.num_heads = num_heads // tp_size
@@ -273,8 +261,7 @@ class Qwen3VLVisionAttention(nn.Module):
         local_hidden_size = self.num_heads * self.head_dim
         self.qkv = ColumnParallelLinear(hidden_size, 3 * local_hidden_size, tp_size, bias=True)
         self.proj = RowParallelLinear(local_hidden_size, hidden_size, tp_size, bias=True)
-        if dtype is not None and device is not None:
-            self.to(dtype=dtype, device=device)
+        self.to(dtype=dtype, device=device)
 
     def forward(
         self,
@@ -312,10 +299,10 @@ class Qwen3VLVisionMLP(nn.Module):
         self,
         hidden_size: int,
         intermediate_size: int,
-        hidden_act: str = "gelu_pytorch_tanh",
-        dtype: torch.dtype | None = None,
-        device: torch.device | None = None,
-        tp_size: int = 1,
+        hidden_act: str,
+        dtype: torch.dtype,
+        device: torch.device,
+        tp_size: int,
     ) -> None:
         super().__init__()
         if intermediate_size % tp_size:
@@ -330,8 +317,7 @@ class Qwen3VLVisionMLP(nn.Module):
         else:
             raise ValueError(f"Unsupported hidden_act: {hidden_act}")
         self.linear_fc2 = RowParallelLinear(intermediate_size // tp_size, hidden_size, tp_size, bias=True)
-        if dtype is not None and device is not None:
-            self.to(dtype=dtype, device=device)
+        self.to(dtype=dtype, device=device)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.linear_fc2(self.act_fn(self.linear_fc1(x)))
@@ -345,10 +331,10 @@ class Qwen3VLVisionBlock(nn.Module):
         hidden_size: int,
         num_heads: int,
         intermediate_size: int,
-        hidden_act: str = "gelu_pytorch_tanh",
-        dtype: torch.dtype | None = None,
-        device: torch.device | None = None,
-        tp_size: int = 1,
+        hidden_act: str,
+        dtype: torch.dtype,
+        device: torch.device,
+        tp_size: int,
     ) -> None:
         super().__init__()
         self.norm1 = nn.LayerNorm(hidden_size, eps=1e-6)
@@ -375,20 +361,6 @@ class Qwen3VLVisionBlock(nn.Module):
 # ---------------------------------------------------------------------------
 
 
-def _host_grid_rows(grid_thw: torch.Tensor | list[list[int]]) -> list[list[int]]:
-    """Return the image grid as Host rows, converting a device tensor if given.
-
-    Every shape and every Host scalar in the encoder follows from the grid, so
-    reading it inside the encoder's forward puts a synchronizing copy there,
-    which an ACL graph capture rejects. Qwen3-VL therefore resolves it in
-    ``encode``. The Qwen3.5 composer still hands this tower a device tensor and
-    is not captured, so that form is converted here rather than rejected.
-    """
-    if not isinstance(grid_thw, torch.Tensor):
-        return grid_thw
-    return [[int(t), int(h), int(w)] for t, h, w in grid_thw.tolist()]
-
-
 class Qwen3VLVisionTransformer(nn.Module):
     """Qwen3-VL vision tower with deepstack feature extraction.
 
@@ -398,31 +370,20 @@ class Qwen3VLVisionTransformer(nn.Module):
     of shape ``(total_image_tokens, out_hidden_size * (1 + num_deepstacks))``.
     """
 
-    def __init__(
-        self,
-        vision_config: Qwen3VLVisionConfig,
-        dtype: torch.dtype,
-        device: torch.device,
-        tp_size: int = 1,
-    ) -> None:
+    def __init__(self, vision_config: Qwen3VLVisionConfig, device: torch.device, parallel: ParallelLoadContext) -> None:
         super().__init__()
-        self.cfg = vision_config
-        self.dtype = dtype
+        dtype = vision_config.dtype
+        self._parallel = parallel
         self.device = device
-        self.tp_size = tp_size
 
         self.hidden_size = vision_config.hidden_size
-        self.num_heads = vision_config.num_heads
-        self.num_position_embeddings = vision_config.num_position_embeddings
+        self.head_dim = vision_config.hidden_size // vision_config.num_heads
         self.patch_size = vision_config.patch_size
         self.spatial_merge_size = vision_config.spatial_merge_size
         self.temporal_patch_size = vision_config.temporal_patch_size
         self.deepstack_visual_indexes = vision_config.deepstack_visual_indexes
-        self.num_grid_per_side = int(self.num_position_embeddings**0.5)
+        self.num_grid_per_side = int(vision_config.num_position_embeddings**0.5)
 
-        self.out_hidden_size = vision_config.out_hidden_size * (1 + len(self.deepstack_visual_indexes))
-
-        # Patch embedding (Conv3d)
         kernel_size = (
             self.temporal_patch_size,
             self.patch_size,
@@ -436,24 +397,19 @@ class Qwen3VLVisionTransformer(nn.Module):
             bias=True,
         )
 
-        # Learned position embedding
-        self.pos_embed = nn.Embedding(self.num_position_embeddings, self.hidden_size)
+        self.pos_embed = nn.Embedding(vision_config.num_position_embeddings, self.hidden_size)
+        self.rotary_pos_emb = Qwen3VLVisionRotaryEmbedding(self.head_dim, dtype, device)
 
-        # Rotary position embedding for ViT attention
-        head_dim = self.hidden_size // self.num_heads
-        self.rotary_pos_emb = Qwen3VLVisionRotaryEmbedding(head_dim, max_position=8192, dtype=dtype, device=device)
-
-        # Transformer blocks
         self.blocks = nn.ModuleList(
             [
                 Qwen3VLVisionBlock(
                     self.hidden_size,
-                    self.num_heads,
+                    vision_config.num_heads,
                     vision_config.intermediate_size,
                     hidden_act=vision_config.hidden_act,
                     dtype=dtype,
                     device=device,
-                    tp_size=tp_size,
+                    tp_size=parallel.tp_size,
                 )
                 for _ in range(vision_config.depth)
             ]
@@ -464,7 +420,6 @@ class Qwen3VLVisionTransformer(nn.Module):
             d_model=vision_config.out_hidden_size,
             context_dim=self.hidden_size,
             spatial_merge_size=self.spatial_merge_size,
-            use_postshuffle_norm=False,
             dtype=dtype,
             device=device,
         )
@@ -488,31 +443,15 @@ class Qwen3VLVisionTransformer(nn.Module):
 
     # -- position helpers --------------------------------------------------
 
-    @staticmethod
-    def _rot_pos_ids(h: int, w: int, spatial_merge_size: int, device: torch.device) -> torch.Tensor:
-        """Compute (h*w, 2) position ids for the 2-D rotary."""
-        h_div = h // spatial_merge_size
-        w_div = w // spatial_merge_size
-
-        hpos_ids = torch.arange(h, device=device).unsqueeze(1).expand(-1, w)
-        hpos_ids = hpos_ids.reshape(h_div, spatial_merge_size, w_div, spatial_merge_size)
-        hpos_ids = hpos_ids.permute(0, 2, 1, 3).flatten()
-
-        wpos_ids = torch.arange(w, device=device).unsqueeze(0).expand(h, -1)
-        wpos_ids = wpos_ids.reshape(h_div, spatial_merge_size, w_div, spatial_merge_size)
-        wpos_ids = wpos_ids.permute(0, 2, 1, 3).flatten()
-
-        return torch.stack([hpos_ids, wpos_ids], dim=-1)
-
     def _compute_rot_pos_emb(self, grid_thw_list: list[list[int]]) -> tuple[torch.Tensor, torch.Tensor]:
-        pos_ids = []
+        pos_ids: list[torch.Tensor] = []
+        merge_size = self.spatial_merge_size
         for t, h, w in grid_thw_list:
-            ids = self._rot_pos_ids(h, w, self.spatial_merge_size, self.device)
+            ids = vision_spatial_position_ids(h, w, merge_size, self.device)
             if t > 1:
                 ids = ids.repeat(t, 1)
             pos_ids.append(ids)
-        pos_ids = torch.cat(pos_ids, dim=0)
-        cos, sin = self.rotary_pos_emb(pos_ids)
+        cos, sin = self.rotary_pos_emb(torch.cat(pos_ids, dim=0))
         return cos, sin
 
     def _fast_pos_embed_interpolate(self, grid_thw_list: list[list[int]]) -> torch.Tensor:
@@ -547,10 +486,8 @@ class Qwen3VLVisionTransformer(nn.Module):
             w_grid = torch.stack([w_floor_grid, w_ceil_grid, w_floor_grid, w_ceil_grid])
             indices = (h_grid * num_grid + w_grid).reshape(4, -1)
             weights = torch.stack([w00, w01, w10, w11], dim=0).reshape(4, -1, 1)
-            weights = weights.to(dtype=self.dtype)
-
             embeds = self.pos_embed(indices)  # (4, h*w, hidden_dim)
-            embeds = embeds * weights
+            embeds = embeds * weights.to(embeds.dtype)
             combined = embeds.sum(dim=0)  # (h*w, hidden_dim)
 
             combined = combined.reshape(h // m_size, m_size, w // m_size, m_size, hidden_dim)
@@ -559,17 +496,6 @@ class Qwen3VLVisionTransformer(nn.Module):
             outputs.append(repeated)
 
         return torch.cat(outputs, dim=0)
-
-    @staticmethod
-    def _compute_frame_boundaries(grid_thw: list[list[int]]) -> list[int]:
-        """Return cumulative patch counts for each frame in image/video order."""
-        boundaries = []
-        total = 0
-        for frames, height, width in grid_thw:
-            for _ in range(frames):
-                total += height * width
-                boundaries.append(total)
-        return boundaries
 
     # -- forward -----------------------------------------------------------
 
@@ -585,10 +511,9 @@ class Qwen3VLVisionTransformer(nn.Module):
         body free of synchronizing copies. A caller that still passes a device
         tensor is served too, by converting it here.
         """
-        grid_thw_list = _host_grid_rows(grid_thw_list)
-        hidden_states = pixel_values.to(device=self.device, dtype=self.dtype, non_blocking=True)
+        grid_thw_list = vision_grid_dimensions(grid_thw_list)
+        hidden_states = pixel_values.to(self.patch_embed.weight, non_blocking=True)
 
-        # Patch embedding
         L = hidden_states.shape[0]
         hidden_states = hidden_states.view(
             L,
@@ -598,25 +523,20 @@ class Qwen3VLVisionTransformer(nn.Module):
             self.patch_size,
         )
         hidden_states = self.patch_embed(hidden_states).view(L, self.hidden_size)
+        hidden_states = hidden_states + self._fast_pos_embed_interpolate(grid_thw_list)
 
-        # Add position embeddings
-        pos_embeds = self._fast_pos_embed_interpolate(grid_thw_list)
-        hidden_states = hidden_states + pos_embeds
-
-        # Rotary position embeddings. The half-width cos/sin table
-        # (rotary_dim = head_dim // 2) is identical across all 27 blocks, so
-        # expand it to the full head_dim neox table ONCE here (cat((cos, cos))
-        # + reshape to the 1S1D r1 layout npu_rotary_mul expects) instead of
-        # recomputing it in every layer's attention. Mirrors vllm-ascend's
-        # AscendApplyRotaryEmb cat trick.
         rotary_cos, rotary_sin = self._compute_rot_pos_emb(grid_thw_list)
-        head_dim = self.hidden_size // self.num_heads
-        rotary_cos_full = torch.cat((rotary_cos, rotary_cos), dim=-1).reshape(1, -1, 1, head_dim)
-        rotary_sin_full = torch.cat((rotary_sin, rotary_sin), dim=-1).reshape(1, -1, 1, head_dim)
+        rotary_cos_full = torch.cat((rotary_cos, rotary_cos), dim=-1).reshape(1, -1, 1, self.head_dim)
+        rotary_sin_full = torch.cat((rotary_sin, rotary_sin), dim=-1).reshape(1, -1, 1, self.head_dim)
 
-        # Attention consumes host frame boundaries. Reuse the host grid rather
-        # than launching device prefix sums followed by a blocking copy back.
-        actual_seq = self._compute_frame_boundaries(grid_thw_list)
+        # Keep frame boundaries on the host during ACL capture.
+        actual_seq: list[int] = []
+        patch_end = 0
+        for frames, patch_height, patch_width in grid_thw_list:
+            patches_per_frame = patch_height * patch_width
+            for _ in range(frames):
+                patch_end += patches_per_frame
+                actual_seq.append(patch_end)
 
         # Transformer blocks with deepstack feature collection
         deepstack_features: list[torch.Tensor] = []
@@ -627,17 +547,13 @@ class Qwen3VLVisionTransformer(nn.Module):
                 ds_feat = self.deepstack_merger_list[idx](hidden_states)
                 deepstack_features.append(ds_feat)
 
-        # Main merger
-        main_feature = self.merger(hidden_states)
+        main_feature = cast("torch.Tensor", self.merger(hidden_states))
+        return torch.cat((main_feature, *deepstack_features), dim=1) if deepstack_features else main_feature
 
-        # Concatenate: [main, ds_0, ds_1, ...]
-        hidden_states = torch.cat(
-            [main_feature] + deepstack_features, dim=1
-        )  # (total_image_tokens, out_hidden_size * (1 + num_deepstacks))
-        return hidden_states
-
-    def load_weights(self, weights: ScopedWeightLoader, tp_rank: int = 0) -> None:
+    def load_weights(self, weights: ScopedWeightLoader) -> None:
         """Shard encoder projections; keep embeddings, norms and mergers replicated."""
+
+        tp_rank, tp_size = self._parallel.tp_rank, self._parallel.tp_size
 
         def _copy(param_name: str, ckpt_name: str | None = None) -> None:
             weights.load_tensor(self.get_parameter(param_name), ckpt_name or param_name)
@@ -673,7 +589,7 @@ class Qwen3VLVisionTransformer(nn.Module):
             for suffix in ("weight", "bias"):
                 name = f"attn.qkv.{suffix}"
                 shards = [
-                    state.shard_value(part, name, 0, tp_rank, self.tp_size)
+                    state.shard_value(part, name, 0, tp_rank, tp_size)
                     for part in state.get_tensor(name).chunk(3, dim=0)
                 ]
                 state.copy(block.get_parameter(name), torch.cat(shards, dim=0), name)
@@ -683,7 +599,7 @@ class Qwen3VLVisionTransformer(nn.Module):
                 ("mlp.linear_fc1.bias", 0),
                 ("mlp.linear_fc2.weight", 1),
             ):
-                state.load_tensor(block.get_parameter(name), name, dim=dim, rank=tp_rank, world_size=self.tp_size)
+                state.load_tensor(block.get_parameter(name), name, dim=dim, rank=tp_rank, world_size=tp_size)
         for t in merger_ts:
             _copy(f"merger.{t}")
         for i in range(len(self.deepstack_visual_indexes)):
@@ -737,8 +653,9 @@ class Qwen3VLModel(nn.Module):
     corresponding deepstack embedding is added to the hidden states.
     """
 
-    def __init__(self, cfg: Qwen3Config, dtype: torch.dtype, device: torch.device) -> None:
+    def __init__(self, cfg: Qwen3Config, device: torch.device) -> None:
         super().__init__()
+        dtype = cfg.dtype
         self.cfg = cfg
         tp = cfg.tp_size
         assert cfg.hidden_size % tp == 0
@@ -776,7 +693,7 @@ class Qwen3VLModel(nn.Module):
             )
         self.layers = cast(
             Sequence[Qwen3DecoderLayer],
-            nn.ModuleList([Qwen3DecoderLayer(cfg, i, dtype, device) for i in range(cfg.n_layers)]),
+            nn.ModuleList([Qwen3DecoderLayer(cfg, i, device) for i in range(cfg.n_layers)]),
         )
         self.norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
 
@@ -865,17 +782,11 @@ class Qwen3VLForConditionalGeneration(PyModelBase):
     model: Qwen3VLModel
     lm_head: ColumnParallelLinear
 
-    def __init__(self, config: dict) -> None:
+    def __init__(self, config: dict[str, Any], parallel_config: dict[str, Any], device: torch.device) -> None:
         super().__init__()
 
-        # Parse configs. PyCausalLM hands us a FLAT ModelArgs dict (built by
-        # build_config_dict via visit_properties): text fields are top-level
-        # (hidden_size, n_layers, n_heads, tie_word_embeddings, tp_size, ...),
-        # vision fields are "mm_"-prefixed, and mrope_section is
-        # "rope_scaling_mrope_section". Both Qwen3Config.from_dict and
-        # Qwen3VLVisionConfig.from_dict read this flat layout directly.
         vision_cfg = Qwen3VLVisionConfig.from_dict(config)
-        text_cfg = Qwen3Config.from_dict(config)
+        text_cfg = Qwen3Config.from_dict(config, parallel_config)
         # Qwen3-VL uses multimodal RoPE (mRoPE): positions arrive as [3, N]
         # (time/height/width). Propagate mrope_section so the LLM can build the
         # mRoPE cos/sin table for prefill.
@@ -883,12 +794,6 @@ class Qwen3VLForConditionalGeneration(PyModelBase):
         mrope_section = config.get("rope_scaling_mrope_section") or rope_scaling.get("mrope_section") or []
         text_cfg.mrope_section = list(mrope_section)
 
-        dtype = self.resolve_dtype(config.get("dtype") or config.get("torch_dtype"))
-        device = torch.device(config.get("device", "cuda"))
-        self.dtype = dtype
-        self.device = device
-
-        self.vision_cfg = vision_cfg
         self.text_cfg = text_cfg
         self.image_token_id = int(config.get("image_token_id", 151655))
         self.video_token_id = int(config.get("video_token_id", 151656))
@@ -898,15 +803,16 @@ class Qwen3VLForConditionalGeneration(PyModelBase):
         # Deepstack parameters
         self.deepstack_num_level = len(vision_cfg.deepstack_visual_indexes)
         self.visual_dim = vision_cfg.out_hidden_size
-        self.multiscale_dim = self.visual_dim * self.deepstack_num_level
 
         # Vision tower
-        self.vision_model = Qwen3VLVisionTransformer(vision_cfg, dtype=dtype, device=device, tp_size=text_cfg.tp_size)
+        self.vision_model = Qwen3VLVisionTransformer(
+            vision_cfg, device, ParallelLoadContext(text_cfg.tp_rank, text_cfg.tp_size)
+        )
         # Armed by configure_runtime when the worker runs graph execution.
         self._vision_graph_runner: VisionAclGraphRunner | None = None
 
         # LLM (self.model is required by PyModelBase / the executor runner)
-        self.model = Qwen3VLModel(text_cfg, dtype=dtype, device=device)  # pyright: ignore[reportIncompatibleVariableOverride]
+        self.model = Qwen3VLModel(text_cfg, device)  # pyright: ignore[reportIncompatibleVariableOverride]
 
         # LM head
         tp = text_cfg.tp_size
@@ -916,7 +822,7 @@ class Qwen3VLForConditionalGeneration(PyModelBase):
             text_cfg.vocab_size // tp,
             tp,
             gather_output=True,
-            dtype=dtype,
+            dtype=text_cfg.dtype,
             device=device,
         )
 
@@ -949,12 +855,11 @@ class Qwen3VLForConditionalGeneration(PyModelBase):
             ``image_embeds`` of shape
             ``(total_image_tokens, out_hidden_size * (1 + num_deepstacks))``.
         """
-        pixel_values = pixel_values.to(dtype=self.vision_model.dtype, device=self.vision_model.device)
-        # The grid is read on the Host once here, at the boundary that owns it.
-        grid_thw_list = _host_grid_rows(grid_thw)
         if self._vision_graph_runner is not None:
-            return self._vision_graph_runner.execute(pixel_values, grid_thw_list)
-        return self.vision_model(pixel_values, grid_thw_list)
+            return self._vision_graph_runner.execute(
+                pixel_values.to(self.vision_model.patch_embed.weight), vision_grid_dimensions(grid_thw)
+            )
+        return cast("torch.Tensor", self.vision_model(pixel_values, grid_thw))
 
     def get_input_embeddings(
         self,
@@ -1013,18 +918,18 @@ class Qwen3VLForConditionalGeneration(PyModelBase):
     # Weight loading
     # ------------------------------------------------------------------
 
-    def load_weights(self, state_dicts: list, tp_rank: int, tp_size: int) -> None:
+    def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
         """Load ViT + LLM + lm_head weights from a HuggingFace Qwen3-VL checkpoint.
 
         Key layout: ``model.visual.*`` -> ``vision_model.*``,
         ``model.language_model.*`` -> ``model.*``, ``lm_head.*`` -> ``lm_head.*``.
         """
-        self.vision_model.load_weights(ScopedWeightLoader(state_dicts, src_prefixes=("model.visual.",)), tp_rank)
+        self.vision_model.load_weights(ScopedWeightLoader(state_dicts, src_prefixes=("model.visual.",)))
         all_weights = ScopedWeightLoader(state_dicts, src_prefixes=("model.language_model.", "model.", ""))
         load_causal_lm_weights(
             self.model,
             self.lm_head.weight,
             all_weights,
-            ParallelLoadContext(tp_rank, tp_size),
+            ParallelLoadContext(self.text_cfg.tp_rank, self.text_cfg.tp_size),
             tie_word_embeddings=self.text_cfg.tie_word_embeddings,
         )

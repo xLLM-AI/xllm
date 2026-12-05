@@ -137,13 +137,10 @@ torch::Tensor DeepseekV2AttentionImpl::forward_cp(
       selector_metadata.kv_cu_seq_lens = causal_selector.q_cu_seq_lens;
       selector_metadata.kv_seq_lens = causal_selector.local_context_lens;
       selector_metadata.block_table = causal_selector.block_table;
-      selector_metadata.max_query_len = 1;
       selector_metadata.max_seq_len = index_topk_;
       // The decode-view selector does not consume total_kv_len. Keeping this
       // host metadata scalar avoids a device-to-host synchronization here.
       selector_metadata.total_kv_len = 0;
-      selector_metadata.is_prefill = false;
-      selector_metadata.is_chunked_prefill = false;
       DcpIndexerLocalCandidates candidates =
           indexer_->forward_dcp_local_prefill_from_cp(global_pre,
                                                       index_cache,
@@ -200,7 +197,7 @@ torch::Tensor DeepseekV2AttentionImpl::forward_cp(
     CHECK(topk_state.has_value())
         << "DSA context-parallel attention requires top-k state.";
   }
-  if (use_dcp && topk_state.has_value() && attn_metadata.is_chunked_prefill &&
+  if (use_dcp && topk_state.has_value() && attn_metadata.is_chunked_prefill() &&
       topk_transfer != nullptr && topk_transfer->captures_output()) {
     const DsaTopkState* relayed_view = topk_transfer->localized_input();
     if (relayed_view != nullptr) {
@@ -216,11 +213,10 @@ torch::Tensor DeepseekV2AttentionImpl::forward_cp(
 
   AttentionMetadata kernel_metadata =
       build_mla_attention_metadata(attn_metadata, topk_state);
-  kernel_metadata.q_cu_seq_lens = cp_ctx.local_attn_metadata.q_cu_seq_lens;
-  kernel_metadata.max_query_len = cp_ctx.local_attn_metadata.max_query_len;
+  kernel_metadata.use_query_layout(cp_ctx.local_attn_metadata);
 
   torch::Tensor attn_output_local;
-  if (use_dcp && attn_metadata.is_chunked_prefill) {
+  if (use_dcp && attn_metadata.is_chunked_prefill()) {
     torch::Tensor packed_q = v32_cp::all_gather_across_ranks(q_input, cp_ctx);
     DsaTopkState gathered_topk(
         v32_cp::all_gather_across_ranks(topk_state->block_tables(), cp_ctx),

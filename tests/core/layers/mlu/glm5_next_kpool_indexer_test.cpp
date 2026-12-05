@@ -246,10 +246,10 @@ void check_forward_after_short_prefill(bool graph_decode,
       torch::tensor({{2, 0, 1, 3}}, options.dtype(torch::kInt32));
   meta.q_seq_lens = torch::tensor({41}, options.dtype(torch::kInt32));
   meta.kv_seq_lens = meta.q_seq_lens.clone();
-  meta.q_seq_lens_vec = {41};
+  meta.set_query_lengths(/*lengths=*/{41});
   meta.kv_seq_lens_vec = {41};
   meta.linear_state_indices = torch::tensor({1}, options.dtype(torch::kInt32));
-  meta.is_prefill = true;
+  meta.batch_forward_type = BatchForwardType::PREFILL;
   if (prepare_metadata) {
     prepare_glm5_next_kpool_metadata(meta, device);
   }
@@ -260,7 +260,7 @@ void check_forward_after_short_prefill(bool graph_decode,
   const auto [full_slots, full_lens] = full_indexer->forward(
       hidden, q_norm, positions, full_cache, full_tail, meta);
   // Decode crosses pool boundaries using the short prefill's caches.
-  meta.q_seq_lens_vec = {7};
+  meta.set_query_lengths(/*lengths=*/{7});
   meta.kv_seq_lens_vec = {7};
   meta.q_seq_lens.fill_(7);
   meta.kv_seq_lens.fill_(7);
@@ -273,8 +273,8 @@ void check_forward_after_short_prefill(bool graph_decode,
                           decode_cache,
                           decode_tail,
                           meta);
-  meta.is_prefill = false;
-  meta.q_seq_lens_vec = {1};
+  meta.batch_forward_type = BatchForwardType::DECODE;
+  meta.set_query_lengths(/*lengths=*/{1});
   meta.q_seq_lens.fill_(1);
   meta.enable_cuda_graph = graph_decode;
   for (int64_t i = 7; i < 41; ++i) {
@@ -314,7 +314,7 @@ TEST(Glm5NextKPoolIndexerTest,
   AttentionMetadata meta{};
   meta.q_seq_lens = torch::tensor({2, 0, 3}, torch::kInt32);
   meta.kv_seq_lens = torch::tensor({5, 7, 9}, torch::kInt32);
-  meta.q_seq_lens_vec = {2, 0, 3};
+  meta.set_query_lengths(/*lengths=*/{2, 0, 3});
   meta.kv_seq_lens_vec = {5, 7, 9};
   prepare_glm5_next_kpool_metadata(meta, device);
   const auto first = meta.kpool_batch_metadata;
@@ -324,7 +324,7 @@ TEST(Glm5NextKPoolIndexerTest,
                            torch::tensor({0, 0, 2, 2, 2}, torch::kInt64)));
   EXPECT_TRUE(torch::equal(first->query_starts,
                            torch::tensor({0, 2, 2, 5}, torch::kInt64)));
-  meta.q_seq_lens_vec = {1, 1, 1};
+  meta.set_query_lengths(/*lengths=*/{1, 1, 1});
   meta.kv_seq_lens_vec = {6, 8, 10};
   prepare_glm5_next_kpool_metadata(meta, device);
   EXPECT_NE(first.get(), meta.kpool_batch_metadata.get());
@@ -973,9 +973,9 @@ TEST(Glm5NextKPoolIndexerTest, VerifyGraphRejectsAndResumesFromRestoredTail) {
   meta.linear_state_indices = torch::tensor({1}, ints);
   meta.q_seq_lens = torch::tensor({6}, ints);
   meta.kv_seq_lens = torch::tensor({6}, ints);
-  meta.q_seq_lens_vec = {6};
+  meta.set_query_lengths(/*lengths=*/{6});
   meta.kv_seq_lens_vec = {6};
-  meta.is_prefill = true;
+  meta.batch_forward_type = BatchForwardType::PREFILL;
   indexer->forward(history.narrow(0, 0, 6),
                    queries.narrow(0, 0, 6),
                    positions.narrow(0, 0, 6),
@@ -986,9 +986,7 @@ TEST(Glm5NextKPoolIndexerTest, VerifyGraphRejectsAndResumesFromRestoredTail) {
   torch::Tensor live_hidden = history.narrow(0, 6, 6).clone();
   torch::Tensor live_queries = queries.narrow(0, 6, 6).clone();
   torch::Tensor live_positions = positions.narrow(0, 6, 6).clone();
-  meta.is_prefill = false;
   meta.batch_forward_type = BatchForwardType::DECODE;
-  meta.max_query_len = 2;
   meta.kv_seq_lens.fill_(12);
   meta.kv_seq_lens_vec = {12};
   prepare_glm5_next_kpool_metadata(meta, device);
@@ -1029,9 +1027,9 @@ TEST(Glm5NextKPoolIndexerTest, VerifyGraphRejectsAndResumesFromRestoredTail) {
     reference.linear_state_indices = meta.linear_state_indices;
     reference.q_seq_lens = torch::tensor({committed + 6}, ints);
     reference.kv_seq_lens = reference.q_seq_lens.clone();
-    reference.q_seq_lens_vec = {static_cast<int32_t>(committed + 6)};
-    reference.kv_seq_lens_vec = reference.q_seq_lens_vec;
-    reference.is_prefill = true;
+    reference.set_query_lengths({static_cast<int32_t>(committed + 6)});
+    reference.kv_seq_lens_vec = reference.q_seq_lens_vec();
+    reference.batch_forward_type = BatchForwardType::PREFILL;
     const auto expected =
         indexer->forward(history.narrow(0, 0, committed + 6),
                          queries.narrow(0, 0, committed + 6),
@@ -1158,7 +1156,7 @@ TEST(Glm5NextKPoolIndexerTest, GraphReplaysRaggedRequestsAndMasksPaddingState) {
   meta.linear_state_indices = torch::tensor({1, 2}, ints);
   meta.q_seq_lens = torch::tensor({3, 3}, ints);
   meta.kv_seq_lens = torch::tensor({3, 3}, ints);
-  meta.q_seq_lens_vec = {3, 3};
+  meta.set_query_lengths(/*lengths=*/{3, 3});
   meta.kv_seq_lens_vec = {3, 3};
   meta.q_cu_seq_lens = torch::tensor({0, 3, 6}, ints);
   meta.enable_cuda_graph = true;
@@ -1197,7 +1195,7 @@ TEST(Glm5NextKPoolIndexerTest, GraphReplaysRaggedRequestsAndMasksPaddingState) {
     AttentionMetadata eager = meta;
     eager.enable_cuda_graph = false;
     eager.kpool_batch_metadata.reset();
-    eager.q_seq_lens_vec = widths[step];
+    eager.set_query_lengths(widths[step]);
     eager.kv_seq_lens_vec = lengths[step];
     const auto expected = indexer->forward(
         hidden, queries, positions, eager_cache, eager_tail, eager);

@@ -76,6 +76,7 @@ class Qwen3_5DecoderConfig(
     Qwen3_5MoEConfig,
     Protocol,
 ):
+    dtype: torch.dtype
     intermediate_size: int
     layer_types: list[str]
 

@@ -502,7 +502,7 @@ std::optional<ModelParamsView> MusaGraphPersistentParam::update(
   // a single per-step D2H per index tensor in the fallback case (3 D2H total,
   // batch-sized, runs once before capture begin).
   const bool decode_path =
-      !attn_metadata->is_prefill && !attn_metadata->is_chunked_prefill;
+      !attn_metadata->is_prefill() && !attn_metadata->is_chunked_prefill();
   if (decode_path) {
     auto ensure_host_mirror = [](torch::Tensor& host_field,
                                  const torch::Tensor& device_field) {
@@ -709,7 +709,7 @@ std::optional<ModelParamsView> MusaGraphPersistentParam::update(
                /*end=*/padded_num_tokens)
         .fill_(-1);
   }
-  if (!attn_metadata->is_prefill || args_.enable_mla()) {
+  if (!attn_metadata->is_prefill() || args_.enable_mla()) {
     const uint32_t graph_block_table_batch =
         pad_decode_block_tables
             ? padded_num_tokens
@@ -862,7 +862,7 @@ std::optional<ModelParamsView> MusaGraphPersistentParam::update(
     attn_metadata->paged_kv_indices = persistent_paged_kv_indices_;
     attn_metadata->paged_kv_last_page_len =
         persistent_paged_kv_last_page_len(metadata_batch);
-    if (attn_metadata->is_chunked_prefill) {
+    if (attn_metadata->is_chunked_prefill()) {
       attn_metadata->qo_indptr = q_seq_lens_.slice(
           /*dim=*/0, /*start=*/0, /*end=*/actual_batch_size + 1);
     } else {
@@ -874,8 +874,8 @@ std::optional<ModelParamsView> MusaGraphPersistentParam::update(
 
     VLOG(kGraphExecutorLogVerboseLevel)
         << "MusaGraphPersistentParam::update() calling update_plan_info: "
-        << "is_prefill=" << attn_metadata->is_prefill
-        << ", is_chunked_prefill=" << attn_metadata->is_chunked_prefill
+        << "is_prefill=" << attn_metadata->is_prefill()
+        << ", is_chunked_prefill=" << attn_metadata->is_chunked_prefill()
         << ", enable_cuda_graph=" << attn_metadata->enable_cuda_graph;
 
     if (decode_path) {
@@ -931,7 +931,7 @@ std::optional<ModelParamsView> MusaGraphPersistentParam::update(
               static_cast<int32_t>(n_kv_heads),
               head_dim,
               head_dim,
-              std::max<int32_t>(attn_metadata->max_query_len, 1),
+              std::max<int32_t>(attn_metadata->max_query_len(), /*b=*/1),
               std::max<int32_t>(attn_metadata->max_seq_len, 1),
               sliding_window,
               cu_seqlens_q,
@@ -951,7 +951,7 @@ void MusaGraph::refresh_persistent_paged_kv_host_mirrors(
   if (!attn_metadata) {
     return;
   }
-  if (attn_metadata->is_prefill || attn_metadata->is_chunked_prefill) {
+  if (attn_metadata->is_prefill() || attn_metadata->is_chunked_prefill()) {
     return;
   }
 

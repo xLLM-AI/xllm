@@ -14,9 +14,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from importlib import import_module
+from typing import Any
 
+import torch
 import torch.nn as nn
 
 from xllm.python.model_platform_support import MODEL_PLATFORM_SUPPORT
@@ -66,6 +68,17 @@ def get_model_class(name: str) -> type[nn.Module]:
 
     model_cls = getattr(import_module(module_name), class_name)
     return model_cls
+
+
+def create_model(
+    name: str,
+    model_config: dict[str, Any],
+    parallel_config: dict[str, Any],
+    device: torch.device,
+    runtime_config: Mapping[str, Any],
+) -> nn.Module:
+    model_cls = get_model_class(name)
+    return model_cls({**model_config, **runtime_config}, parallel_config, device)
 
 
 def _register_builtin_models() -> None:

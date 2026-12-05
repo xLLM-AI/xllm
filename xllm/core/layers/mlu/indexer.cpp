@@ -188,7 +188,7 @@ IndexerRuntimeContext IndexerImpl::prepare_runtime_context(
         {num_tokens, index_topk_},
         torch::TensorOptions().dtype(torch::kInt32).device(device));
 
-    if (attn_metadata.is_chunked_prefill) {
+    if (attn_metadata.is_chunked_prefill()) {
       // NOTE: the kv_cu_seq_lens should already include the history tokens
       ctx.cu_seq_k_lens = attn_metadata.kv_cu_seq_lens;
       ctx.k_context_lens = torch::diff(ctx.cu_seq_k_lens);
@@ -240,8 +240,8 @@ torch::Tensor IndexerImpl::preprocess_indexer_q(
   rotary_emb_->forward(q_pe,
                        positions,
                        attn_metadata.q_cu_seq_lens,
-                       attn_metadata.max_query_len,
-                       attn_metadata.is_prefill);
+                       attn_metadata.max_query_len(),
+                       attn_metadata.is_prefill());
 
   q = util::hadamard_transform(q, hadamard_matrix_);
   return q;
@@ -267,8 +267,8 @@ std::tuple<torch::Tensor, torch::Tensor> IndexerImpl::preprocess_indexer_k(
   rotary_emb_->forward(k_pe,
                        positions,
                        attn_metadata.q_cu_seq_lens,
-                       attn_metadata.max_query_len,
-                       attn_metadata.is_prefill);
+                       attn_metadata.max_query_len(),
+                       attn_metadata.is_prefill());
   k = util::hadamard_transform(k, hadamard_matrix_);
 
   if (write_k_cache) {
@@ -379,7 +379,7 @@ IndexerImpl::preprocess_indexer_inputs(
       // quant_to_paged_cache (int8 values + per-token scale).
       std::tie(k, weights) = preprocess_indexer_k(
           x, positions, k_cache, attn_metadata, write_k_cache, k_cache_scale);
-      if (!attn_metadata.is_chunked_prefill) {
+      if (!attn_metadata.is_chunked_prefill()) {
         // Standard prefill: the dense suffix K is the full context, so quantize
         // it once for the select kernel. Chunked prefill rebuilds the full
         // context from the paged cache in prepare_runtime_context, so
@@ -429,10 +429,7 @@ std::tuple<torch::Tensor, torch::Tensor> IndexerImpl::cp_post(
     const torch::Tensor& gathered_slot_mapping,
     const v32_cp::DeepseekV32CPContext& cp_ctx,
     const std::optional<torch::Tensor>& k_cache_scale) {
-  CHECK(attn_metadata.is_prefill || attn_metadata.is_chunked_prefill)
-      << "deepseek_v32 context parallel indexer only supports prefill "
-         "batches.";
-  CHECK(cp_ctx.batch_forward_type.no_decode())
+  CHECK(attn_metadata.batch_forward_type.no_decode())
       << "deepseek_v32 context parallel indexer only supports prefill "
          "batches.";
   CHECK(attn_metadata.block_table.defined())
@@ -458,7 +455,7 @@ std::tuple<torch::Tensor, torch::Tensor> IndexerImpl::cp_post(
   // request-global offsets and therefore must consume original token order.
   torch::Tensor k_source;
   std::optional<torch::Tensor> k_source_scale = std::nullopt;
-  if (attn_metadata.is_chunked_prefill) {
+  if (attn_metadata.is_chunked_prefill()) {
     std::tie(k_source, k_source_scale) =
         gather_dense_indexer_cache(k_cache, attn_metadata, k_cache_scale);
   } else {
@@ -684,7 +681,7 @@ IndexerImpl::run_indexer_select_kernel_cp_segmented(
     torch::Tensor k_seg;
     std::optional<torch::Tensor> k_scale_seg = std::nullopt;
     torch::Tensor cu_seq_k_lens_seg;
-    if (attn_metadata.is_chunked_prefill) {
+    if (attn_metadata.is_chunked_prefill()) {
       k_seg = k_select.narrow(0, req_ctx_start, segment.ctx_k_len);
       if (k_select_scale.has_value()) {
         k_scale_seg =
@@ -770,7 +767,7 @@ std::tuple<torch::Tensor, torch::Tensor> IndexerImpl::forward(
                                                       x.size(0),
                                                       q_scale,
                                                       k_cache_scale);
-  if (is_prefill && !attn_metadata.is_chunked_prefill) {
+  if (is_prefill && !attn_metadata.is_chunked_prefill()) {
     ctx.k_scale_cache = k_scale;
   }
 
@@ -934,7 +931,7 @@ DcpIndexerLocalCandidates IndexerImpl::forward_dcp_local(
     const std::optional<torch::Tensor>& k_cache_scale) {
   CHECK(dcp_indexer_layout_.has_value())
       << "DCP local indexer candidates require a DCP layout";
-  CHECK(!attn_metadata.is_prefill)
+  CHECK(!attn_metadata.is_prefill())
       << "DCP local indexer candidates currently support decode only";
   torch::Tensor q, k, weights;
   std::optional<torch::Tensor> q_scale = std::nullopt;

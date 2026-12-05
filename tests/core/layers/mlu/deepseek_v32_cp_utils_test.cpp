@@ -94,8 +94,8 @@ AttentionMetadata make_prefill_metadata(
   if (block_table.has_value()) {
     attn_metadata.block_table = *block_table;
   }
-  attn_metadata.is_prefill = batch_forward_type.is_prefill();
-  attn_metadata.is_chunked_prefill = batch_forward_type.is_chunked_prefill();
+  attn_metadata.batch_forward_type = batch_forward_type;
+  attn_metadata.set_query_lengths(q_seq_lens);
   attn_metadata.is_dummy = false;
   return attn_metadata;
 }
@@ -194,31 +194,11 @@ TEST(DeepseekV32CPUtilsTest, BuildContextFailsFastForDecodeBatches) {
 
   for (const BatchForwardType batch_type :
        {BatchForwardType::DECODE, BatchForwardType::MIXED}) {
-    EXPECT_DEATH(build_deepseek_v32_cp_context(/*cp_size=*/2,
-                                               attn_metadata,
-                                               batch_type,
-                                               tokens,
-                                               &process_group,
-                                               /*curr_rank=*/0,
-                                               /*world_size=*/2),
-                 "Prefill CP requires a prefill-only batch");
+    attn_metadata.batch_forward_type = batch_type;
+    EXPECT_DEATH(
+        build_deepseek_v32_cp_context(attn_metadata, tokens, process_group),
+        "Prefill CP requires a prefill-only batch");
   }
-}
-
-TEST(DeepseekV32CPUtilsTest, BuildContextRequiresCpWorldSizeMatch) {
-  AttentionMetadata attn_metadata = make_prefill_metadata({8});
-  torch::Tensor tokens =
-      torch::arange(0, 8, torch::TensorOptions().dtype(torch::kInt32));
-
-  EXPECT_DEATH(build_deepseek_v32_cp_context(
-                   /*cp_size=*/2,
-                   attn_metadata,
-                   BatchForwardType::PREFILL,
-                   tokens,
-                   reinterpret_cast<ProcessGroup*>(0x1),
-                   /*curr_rank=*/0,
-                   /*world_size=*/4),
-               "cp_size must match cp_group world_size");
 }
 
 TEST(DeepseekV32CPUtilsTest,
@@ -270,14 +250,10 @@ TEST(DeepseekV32CPUtilsTest,
   torch::Tensor tokens =
       torch::arange(0, 21, torch::TensorOptions().dtype(torch::kInt32));
 
+  xllm::layer::test::MockProcessGroup process_group(
+      torch::kCPU, /*rank=*/1, /*world_size=*/4);
   auto maybe_context =
-      build_deepseek_v32_cp_context(/*cp_size=*/4,
-                                    attn_metadata,
-                                    BatchForwardType::PREFILL,
-                                    tokens,
-                                    reinterpret_cast<ProcessGroup*>(0x1),
-                                    1,
-                                    4);
+      build_deepseek_v32_cp_context(attn_metadata, tokens, process_group);
 
   ASSERT_TRUE(maybe_context.has_value());
   const auto& context = maybe_context.value();
@@ -305,7 +281,7 @@ TEST(DeepseekV32CPUtilsTest,
       torch::equal(context.local_attn_metadata.kv_seq_lens,
                    torch::tensor({2, 0, 2, 5, 4, 10},
                                  torch::TensorOptions().dtype(torch::kInt32))));
-  EXPECT_EQ(context.local_attn_metadata.max_query_len, 2);
+  EXPECT_EQ(context.local_attn_metadata.max_query_len(), 2);
   EXPECT_EQ(context.local_attn_metadata.max_seq_len, 10);
   EXPECT_EQ(extract_segment_req_idx(context.local_segments),
             (std::vector<int32_t>{0, 0, 1, 1, 2, 2}));
@@ -353,14 +329,10 @@ TEST(DeepseekV32CPUtilsTest,
   torch::Tensor tokens =
       torch::arange(0, 3, torch::TensorOptions().dtype(torch::kInt32));
 
+  xllm::layer::test::MockProcessGroup process_group(
+      torch::kCPU, /*rank=*/0, /*world_size=*/4);
   auto maybe_context =
-      build_deepseek_v32_cp_context(/*cp_size=*/4,
-                                    attn_metadata,
-                                    BatchForwardType::PREFILL,
-                                    tokens,
-                                    reinterpret_cast<ProcessGroup*>(0x1),
-                                    0,
-                                    4);
+      build_deepseek_v32_cp_context(attn_metadata, tokens, process_group);
 
   EXPECT_FALSE(maybe_context.has_value());
 }
@@ -372,14 +344,10 @@ TEST(DeepseekV32CPUtilsTest,
   torch::Tensor tokens =
       torch::arange(0, 10, torch::TensorOptions().dtype(torch::kInt32));
 
+  xllm::layer::test::MockProcessGroup process_group(
+      torch::kCPU, /*rank=*/1, /*world_size=*/4);
   auto maybe_context =
-      build_deepseek_v32_cp_context(/*cp_size=*/4,
-                                    attn_metadata,
-                                    BatchForwardType::CHUNKED_PREFILL,
-                                    tokens,
-                                    reinterpret_cast<ProcessGroup*>(0x1),
-                                    1,
-                                    4);
+      build_deepseek_v32_cp_context(attn_metadata, tokens, process_group);
 
   ASSERT_TRUE(maybe_context.has_value());
   const auto& context = maybe_context.value();
@@ -411,17 +379,15 @@ TEST(DeepseekV32CPUtilsTest, BuildCPContextDerivesSegmentRowsForDcpMetadata) {
   torch::Tensor tokens =
       torch::arange(8, torch::TensorOptions().dtype(torch::kInt32));
 
-  auto maybe_context = build_deepseek_v32_cp_context(
-      /*cp_size=*/2,
-      attn_metadata,
-      BatchForwardType::PREFILL,
-      tokens,
-      reinterpret_cast<ProcessGroup*>(0x1),
-      /*curr_rank=*/0,
-      /*world_size=*/2,
-      KVShardLayout(/*physical_block_size=*/2,
-                    /*dcp_size=*/4,
-                    /*dcp_rank=*/0));
+  xllm::layer::test::MockProcessGroup process_group(
+      torch::kCPU, /*rank=*/0, /*world_size=*/2);
+  auto maybe_context =
+      build_deepseek_v32_cp_context(attn_metadata,
+                                    tokens,
+                                    process_group,
+                                    KVShardLayout(/*physical_block_size=*/2,
+                                                  /*dcp_size=*/4,
+                                                  /*dcp_rank=*/0));
 
   ASSERT_TRUE(maybe_context.has_value());
   const DeepseekV32CPContext& context = maybe_context.value();
@@ -447,9 +413,10 @@ TEST(DeepseekV32CPUtilsTest, BuildSegmentTensorCacheTracksPartialPrefixHit) {
                                  torch::TensorOptions().dtype(torch::kInt32))));
   EXPECT_EQ(local_attn_metadata.max_seq_len, 5);
   EXPECT_TRUE(
-      torch::equal(build_segment_length_matrix(local_segments,
-                                               &DeepseekV32CPSegment::ctx_k_len,
-                                               torch::Device(torch::kCPU)),
+      torch::equal(build_segment_length_matrix(
+                       local_segments,
+                       [](const auto& segment) { return segment.ctx_k_len; },
+                       torch::Device(/*type=*/torch::kCPU)),
                    torch::tensor({{0, 14}, {0, 12}, {0, 18}, {0, 21}},
                                  torch::TensorOptions().dtype(torch::kInt32))));
   EXPECT_TRUE(torch::equal(
@@ -457,11 +424,12 @@ TEST(DeepseekV32CPUtilsTest, BuildSegmentTensorCacheTracksPartialPrefixHit) {
       torch::tensor({14, 12, 18, 21},
                     torch::TensorOptions().dtype(torch::kInt32))));
   EXPECT_TRUE(torch::equal(
-      build_segment_length_matrix(local_segments,
-                                  &DeepseekV32CPSegment::suffix_k_len,
-                                  torch::Device(torch::kCPU)),
+      build_segment_length_matrix(
+          local_segments,
+          [](const auto& segment) { return segment.suffix_k_len; },
+          torch::Device(/*type=*/torch::kCPU)),
       torch::tensor({{0, 2}, {0, 0}, {0, 2}, {0, 5}},
-                    torch::TensorOptions().dtype(torch::kInt32))));
+                    torch::TensorOptions().dtype(/*dtype=*/torch::kInt32))));
 }
 
 TEST(DeepseekV32CPUtilsTest, BuildCPContextKeepsExactBlockRollbackLens) {
@@ -470,14 +438,10 @@ TEST(DeepseekV32CPUtilsTest, BuildCPContextKeepsExactBlockRollbackLens) {
   torch::Tensor tokens =
       torch::arange(0, 12, torch::TensorOptions().dtype(torch::kInt32));
 
+  xllm::layer::test::MockProcessGroup process_group(
+      torch::kCPU, /*rank=*/0, /*world_size=*/4);
   auto maybe_context =
-      build_deepseek_v32_cp_context(/*cp_size=*/4,
-                                    attn_metadata,
-                                    BatchForwardType::PREFILL,
-                                    tokens,
-                                    reinterpret_cast<ProcessGroup*>(0x1),
-                                    0,
-                                    4);
+      build_deepseek_v32_cp_context(attn_metadata, tokens, process_group);
 
   ASSERT_TRUE(maybe_context.has_value());
   const auto& context = maybe_context.value();
@@ -495,14 +459,10 @@ TEST(DeepseekV32CPUtilsTest, BuildCPContextTracksMixedHitMiss) {
   torch::Tensor tokens =
       torch::arange(0, 16, torch::TensorOptions().dtype(torch::kInt32));
 
+  xllm::layer::test::MockProcessGroup process_group(
+      torch::kCPU, /*rank=*/2, /*world_size=*/4);
   auto maybe_context =
-      build_deepseek_v32_cp_context(/*cp_size=*/4,
-                                    attn_metadata,
-                                    BatchForwardType::PREFILL,
-                                    tokens,
-                                    reinterpret_cast<ProcessGroup*>(0x1),
-                                    2,
-                                    4);
+      build_deepseek_v32_cp_context(attn_metadata, tokens, process_group);
 
   ASSERT_TRUE(maybe_context.has_value());
   const auto& context = maybe_context.value();
@@ -540,7 +500,7 @@ TEST(DeepseekV32CPUtilsTest,
       torch::equal(local_attn_metadata.kv_seq_lens,
                    torch::tensor({2, 0, 2, 5},
                                  torch::TensorOptions().dtype(torch::kInt32))));
-  EXPECT_EQ(local_attn_metadata.max_query_len, 1);
+  EXPECT_EQ(local_attn_metadata.max_query_len(), 1);
   EXPECT_EQ(local_attn_metadata.max_seq_len, 5);
   EXPECT_FALSE(
       torch::equal(local_attn_metadata.kv_seq_lens,
@@ -564,24 +524,6 @@ TEST(DeepseekV32CPUtilsTest, SliceLocalPackedUsesRankOffset) {
                                  torch::TensorOptions().dtype(torch::kInt32))));
 }
 
-TEST(DeepseekV32CPUtilsTest,
-     BuildDeepseekV32CPContextReturnsNulloptWhenDisabled) {
-  AttentionMetadata attn_metadata = make_prefill_metadata({8});
-  torch::Tensor tokens =
-      torch::arange(0, 8, torch::TensorOptions().dtype(torch::kInt32));
-
-  auto maybe_context =
-      build_deepseek_v32_cp_context(/*cp_size=*/1,
-                                    attn_metadata,
-                                    BatchForwardType::PREFILL,
-                                    tokens,
-                                    reinterpret_cast<ProcessGroup*>(0x1),
-                                    0,
-                                    4);
-
-  EXPECT_FALSE(maybe_context.has_value());
-}
-
 TEST(DeepseekV32CPUtilsTest, ReorderByIndexSlicesFirstDimension) {
   torch::Tensor hidden_states = torch::tensor(
       {{0.0f, 10.0f}, {1.0f, 11.0f}, {2.0f, 12.0f}, {3.0f, 13.0f}},
@@ -601,14 +543,10 @@ TEST(DeepseekV32CPUtilsTest, RestoreGatheredToGlobalOrderWithoutPadding) {
   AttentionMetadata attn_metadata = make_prefill_metadata({16});
   torch::Tensor tokens =
       torch::arange(0, 16, torch::TensorOptions().dtype(torch::kInt32));
+  xllm::layer::test::MockProcessGroup process_group(
+      torch::kCPU, /*rank=*/0, /*world_size=*/4);
   auto maybe_context =
-      build_deepseek_v32_cp_context(/*cp_size=*/4,
-                                    attn_metadata,
-                                    BatchForwardType::PREFILL,
-                                    tokens,
-                                    reinterpret_cast<ProcessGroup*>(0x1),
-                                    0,
-                                    4);
+      build_deepseek_v32_cp_context(attn_metadata, tokens, process_group);
   ASSERT_TRUE(maybe_context.has_value());
   const auto& context = maybe_context.value();
 
@@ -625,14 +563,10 @@ TEST(DeepseekV32CPUtilsTest, AllGatherAcrossRanksRestoresGlobalOrder) {
   AttentionMetadata attn_metadata = make_prefill_metadata({10});
   torch::Tensor tokens =
       torch::arange(0, 10, torch::TensorOptions().dtype(torch::kInt32));
+  xllm::layer::test::MockProcessGroup process_group(
+      torch::kCPU, /*rank=*/1, /*world_size=*/4);
   auto maybe_context =
-      build_deepseek_v32_cp_context(/*cp_size=*/4,
-                                    attn_metadata,
-                                    BatchForwardType::PREFILL,
-                                    tokens,
-                                    reinterpret_cast<ProcessGroup*>(0x1),
-                                    1,
-                                    4);
+      build_deepseek_v32_cp_context(attn_metadata, tokens, process_group);
   ASSERT_TRUE(maybe_context.has_value());
   auto context = maybe_context.value();
 
@@ -726,41 +660,15 @@ TEST(DeepseekV32CPUtilsTest, LaunchAndFinishGatherMatchBlockingGather) {
       torch::allclose(gathered[8], torch::full({2}, 3.0f, float_options)));
 }
 
-TEST(DeepseekV32CPUtilsTest, CPContextBuildsGatheredSlotMapping) {
-  AttentionMetadata attn_metadata = make_prefill_metadata({10});
-  attn_metadata.slot_mapping =
-      torch::arange(10, 20, torch::TensorOptions().dtype(torch::kInt32));
-  torch::Tensor tokens =
-      torch::arange(0, 10, torch::TensorOptions().dtype(torch::kInt32));
-  auto maybe_context =
-      build_deepseek_v32_cp_context(/*cp_size=*/4,
-                                    attn_metadata,
-                                    BatchForwardType::PREFILL,
-                                    tokens,
-                                    reinterpret_cast<ProcessGroup*>(0x1),
-                                    1,
-                                    4);
-  ASSERT_TRUE(maybe_context.has_value());
-  auto context = maybe_context.value();
-
-  torch::Tensor expected = reorder_by_index(attn_metadata.slot_mapping,
-                                            context.gathered_reorder_index);
-  EXPECT_TRUE(torch::equal(context.gathered_slot_mapping, expected));
-}
-
 TEST(DeepseekV32CPUtilsTest,
      NonChunkedSegmentSliceRequiresRestoredGlobalDenseOrder) {
   AttentionMetadata attn_metadata = make_prefill_metadata({4});
   torch::Tensor tokens =
       torch::arange(0, 4, torch::TensorOptions().dtype(torch::kInt32));
+  xllm::layer::test::MockProcessGroup process_group(
+      torch::kCPU, /*rank=*/0, /*world_size=*/2);
   auto maybe_context =
-      build_deepseek_v32_cp_context(/*cp_size=*/2,
-                                    attn_metadata,
-                                    BatchForwardType::PREFILL,
-                                    tokens,
-                                    reinterpret_cast<ProcessGroup*>(0x1),
-                                    0,
-                                    2);
+      build_deepseek_v32_cp_context(attn_metadata, tokens, process_group);
   ASSERT_TRUE(maybe_context.has_value());
   const auto& context = maybe_context.value();
 
@@ -791,14 +699,10 @@ TEST(DeepseekV32CPUtilsTest, AsyncGatherReturnsGatheredOrder) {
   AttentionMetadata attn_metadata = make_prefill_metadata({10});
   torch::Tensor tokens =
       torch::arange(0, 10, torch::TensorOptions().dtype(torch::kInt32));
+  xllm::layer::test::MockProcessGroup process_group(
+      torch::kCPU, /*rank=*/1, /*world_size=*/4);
   auto maybe_context =
-      build_deepseek_v32_cp_context(/*cp_size=*/4,
-                                    attn_metadata,
-                                    BatchForwardType::PREFILL,
-                                    tokens,
-                                    reinterpret_cast<ProcessGroup*>(0x1),
-                                    1,
-                                    4);
+      build_deepseek_v32_cp_context(attn_metadata, tokens, process_group);
   ASSERT_TRUE(maybe_context.has_value());
   auto context = maybe_context.value();
 
@@ -844,14 +748,10 @@ TEST(DeepseekV32CPUtilsTest, AsyncGatherHelpersMatchBlockingGather) {
   AttentionMetadata attn_metadata = make_prefill_metadata({10});
   torch::Tensor tokens =
       torch::arange(0, 10, torch::TensorOptions().dtype(torch::kInt32));
+  xllm::layer::test::MockProcessGroup process_group(
+      torch::kCPU, /*rank=*/1, /*world_size=*/4);
   auto maybe_context =
-      build_deepseek_v32_cp_context(/*cp_size=*/4,
-                                    attn_metadata,
-                                    BatchForwardType::PREFILL,
-                                    tokens,
-                                    reinterpret_cast<ProcessGroup*>(0x1),
-                                    1,
-                                    4);
+      build_deepseek_v32_cp_context(attn_metadata, tokens, process_group);
   ASSERT_TRUE(maybe_context.has_value());
   auto context = maybe_context.value();
 

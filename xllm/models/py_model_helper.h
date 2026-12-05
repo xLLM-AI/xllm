@@ -43,9 +43,6 @@ class KVCache;
 // Tuple order must match LayerCache fields in python/attention/backend.py.
 pybind11::list build_python_kv_caches(const std::vector<KVCache>& kv_caches);
 
-// Convert torch dtype to the string form used by Python model config.
-std::string dtype_to_string(const torch::TensorOptions& options);
-
 // PropertyVisitor that writes each field into a pybind11 dict.
 class __attribute__((visibility("hidden"))) PyDictVisitor final
     : public PropertyVisitor {

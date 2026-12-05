@@ -567,12 +567,11 @@ AttentionMetadata create_decode_metadata(const torch::TensorOptions& options) {
   metadata.block_table = torch::zeros({1, 4}, int_options);
   metadata.block_table[0][0] = 1;
   metadata.slot_mapping = torch::tensor({1}, int_options);
-  metadata.max_query_len = 1;
+  metadata.set_query_lengths(/*lengths=*/{1});
   metadata.max_seq_len = 1;
   metadata.total_kv_len = 1;
   metadata.compute_dtype = "half";
-  metadata.is_prefill = false;
-  metadata.is_chunked_prefill = false;
+  metadata.batch_forward_type = BatchForwardType::DECODE;
   metadata.is_dummy = false;
   return metadata;
 }
@@ -594,12 +593,11 @@ AttentionMetadata create_batch_decode_metadata(
     metadata.block_table[i][0] = i + 1;
   }
   metadata.slot_mapping = torch::arange(1, batch_size + 1, int_options);
-  metadata.max_query_len = 1;
+  metadata.set_query_lengths(std::vector<int32_t>(batch_size, /*value=*/1));
   metadata.max_seq_len = 1;
   metadata.total_kv_len = batch_size;
   metadata.compute_dtype = "half";
-  metadata.is_prefill = false;
-  metadata.is_chunked_prefill = false;
+  metadata.batch_forward_type = BatchForwardType::DECODE;
   metadata.is_dummy = false;
   return metadata;
 }
@@ -613,12 +611,11 @@ AttentionMetadata create_prefill_metadata(const torch::TensorOptions& options,
   metadata.kv_seq_lens = torch::tensor({seq_len}, int_options);
   metadata.block_table = torch::zeros({1, 4}, int_options);
   metadata.slot_mapping = torch::arange(seq_len, int_options);
-  metadata.max_query_len = seq_len;
+  metadata.set_query_lengths({seq_len});
   metadata.max_seq_len = seq_len;
   metadata.total_kv_len = seq_len;
   metadata.compute_dtype = "half";
-  metadata.is_prefill = true;
-  metadata.is_chunked_prefill = false;
+  metadata.batch_forward_type = BatchForwardType::PREFILL;
   metadata.is_dummy = false;
   return metadata;
 }
@@ -635,12 +632,11 @@ AttentionMetadata create_chunked_metadata(const torch::TensorOptions& options,
   metadata.block_table = torch::zeros({1, 4}, int_options);
   metadata.block_table[0][0] = 1;
   metadata.slot_mapping = torch::arange(prefix_len, ctx_len, int_options);
-  metadata.max_query_len = chunk_len;
+  metadata.set_query_lengths({chunk_len});
   metadata.max_seq_len = ctx_len;
   metadata.total_kv_len = ctx_len;
   metadata.compute_dtype = "half";
-  metadata.is_prefill = false;
-  metadata.is_chunked_prefill = true;
+  metadata.batch_forward_type = BatchForwardType::CHUNKED_PREFILL;
   metadata.is_dummy = false;
   return metadata;
 }
@@ -801,7 +797,8 @@ AttentionRunResult run_attention_prefill_once(
   std::optional<layer::v32_cp::DeepseekV32CPContext> cp_ctx;
   torch::Tensor local_positions = positions;
   torch::Tensor local_hidden_states = hidden_states;
-  if (build_cp_context && enable_full_weight_path && args.index_n_heads() > 0) {
+  if (build_cp_context && enable_full_weight_path && args.index_n_heads() > 0 &&
+      effective_parallel_args.cp_size() > 1) {
     ProcessGroup* cp_group = parallel_args.cp_group_ != nullptr
                                  ? parallel_args.cp_group_
                                  : parallel_args.process_group_;
@@ -812,14 +809,7 @@ AttentionRunResult run_attention_prefill_once(
                               effective_parallel_args.kv_split_rank());
     }
     cp_ctx = layer::v32_cp::build_deepseek_v32_cp_context(
-        effective_parallel_args.cp_size(),
-        metadata,
-        batch_forward_type,
-        tokens,
-        cp_group,
-        parallel_args.rank(),
-        parallel_args.world_size(),
-        kv_shard_layout);
+        metadata, tokens, *cp_group, kv_shard_layout);
     if (cp_ctx.has_value()) {
       local_positions =
           layer::v32_cp::reorder_to_local_shard(positions, cp_ctx.value());
@@ -1108,16 +1098,8 @@ AttentionRunResult run_cptp_attention_prefill_once(
     const torch::Tensor& positions,
     const torch::Tensor& hidden_states,
     KVCache& kv_cache,
-    int32_t cp_size,
-    bool use_cp,
-    ProcessGroup* cp_group = nullptr,
-    int32_t cp_local_rank = 0) {
-  ParallelArgs effective_parallel_args = parallel_args;
-  // Keep world_size=4 / cp_size=2 so the attention selects the TP-sharded
-  // (non-replicated) weights path.
-  effective_parallel_args.cp_size() = cp_size;
-  ModelContext model_context(
-      effective_parallel_args, args, quant_args, options);
+    bool use_cp) {
+  ModelContext model_context(parallel_args, args, quant_args, options);
   DeepseekV2Attention attention(model_context);
   attention->load_state_dict(state_dict);
   const int32_t token_num = static_cast<int32_t>(tokens.numel());
@@ -1126,15 +1108,10 @@ AttentionRunResult run_cptp_attention_prefill_once(
   torch::Tensor local_positions = positions;
   torch::Tensor local_hidden_states = hidden_states;
   if (use_cp) {
+    auto* cp_group = parallel_args.cp_group_;
     CHECK(cp_group != nullptr) << "cp x tp CP run requires a CP group";
-    cp_ctx =
-        layer::v32_cp::build_deepseek_v32_cp_context(cp_size,
-                                                     metadata,
-                                                     BatchForwardType::PREFILL,
-                                                     tokens,
-                                                     cp_group,
-                                                     cp_local_rank,
-                                                     cp_group->world_size());
+    cp_ctx = layer::v32_cp::build_deepseek_v32_cp_context(
+        metadata, tokens, *cp_group);
     CHECK(cp_ctx.has_value()) << "cp x tp test failed to build the CP context";
     local_positions =
         layer::v32_cp::reorder_to_local_shard(positions, cp_ctx.value());
@@ -1242,11 +1219,9 @@ int32_t run_attention_prefill_cp_tp_test_child(int32_t rank,
     StateDict state_dict = create_attention_state_dict(model_args, options);
 
     {
-      ParallelArgs probe_args = parallel_args;
-      probe_args.cp_size() = kCpSize;
       OptimizationConfig probe_opt;
       DeepseekV2Attention probe(
-          model_args, quant_args, probe_args, options, probe_opt);
+          model_args, quant_args, parallel_args, options, probe_opt);
       probe->load_state_dict(state_dict);
       const auto modules = probe->named_children();
       const auto query_projection =
@@ -1282,7 +1257,6 @@ int32_t run_attention_prefill_cp_tp_test_child(int32_t rank,
                                         positions,
                                         hidden_states,
                                         ref_kv_cache,
-                                        /*cp_size=*/kCpSize,
                                         /*use_cp=*/false);
 
     KVCache cp_kv_cache = create_decode_kv_cache(model_args, options);
@@ -1297,10 +1271,7 @@ int32_t run_attention_prefill_cp_tp_test_child(int32_t rank,
                                         positions,
                                         hidden_states,
                                         cp_kv_cache,
-                                        /*cp_size=*/kCpSize,
-                                        /*use_cp=*/true,
-                                        cp_group.get(),
-                                        cp_local_rank);
+                                        /*use_cp=*/true);
 
     xllm_device.synchronize_default_stream();
 
@@ -1516,8 +1487,8 @@ int32_t run_sparse_prefill_child(int32_t rank,
              torch::arange(160,
                            160 + std::max(second_length - 32, int32_t{0}),
                            int_options)});
-        metadata.max_query_len = std::max(int32_t{17}, second_length);
-        metadata.max_seq_len = metadata.max_query_len;
+        metadata.set_query_lengths(/*lengths=*/{17, second_length});
+        metadata.max_seq_len = metadata.max_query_len();
         torch::Tensor positions =
             torch::cat({torch::arange(17, int_options),
                         torch::arange(second_length, int_options)});
@@ -1579,14 +1550,14 @@ int32_t run_sparse_prefill_child(int32_t rank,
               shard->local_indexer_context_lens =
                   localize_kv_shard_context_lens(batch.kv_seq_lens, layout);
             }
-            if (batch.is_prefill) {
+            if (batch.is_prefill()) {
               std::tie(shard->prefill_sorted_slots,
                        shard->prefill_sorted_rows) =
                   build_prefill_slot_order(batch.slot_mapping);
               shard->prefill_sorted_slots =
                   shard->prefill_sorted_slots.to(torch::kInt64);
             }
-            if ((batch.is_prefill || batch.is_chunked_prefill) &&
+            if ((batch.is_prefill() || batch.is_chunked_prefill()) &&
                 batch.q_cu_seq_lens.defined() &&
                 batch.kv_cu_seq_lens.defined() && batch.block_table.defined() &&
                 batch.slot_mapping.defined()) {
@@ -1596,15 +1567,8 @@ int32_t run_sparse_prefill_child(int32_t rank,
             batch.kv_shard_batch_metadata = std::move(shard);
           }
           if (sharded && use_cp) {
-            cp =
-                v32_cp::build_deepseek_v32_cp_context(world_size,
-                                                      batch,
-                                                      BatchForwardType::PREFILL,
-                                                      tokens,
-                                                      parallel.cp_group_,
-                                                      rank,
-                                                      world_size,
-                                                      layout);
+            cp = v32_cp::build_deepseek_v32_cp_context(
+                batch, tokens, *parallel.cp_group_, layout);
             CHECK(cp.has_value());
           }
           torch::Tensor query_hidden =

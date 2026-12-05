@@ -16,11 +16,14 @@
 
 from __future__ import annotations
 
+from typing import ClassVar
+
 import torch
 
 from xllm.python.model_executor.cp_utils import CpContext
-from xllm.python.model_executor.forward_context import get_forward_context, record_layer_event
-from xllm.python.models.deepseek_v32_mtp import DeepseekV32MtpModel, _compute_mtp_logits, _load_mtp_weights
+from xllm.python.model_executor.forward_context import get_forward_context
+from xllm.python.models.deepseek_v32 import DeepseekV3DecoderLayer
+from xllm.python.models.deepseek_v32_mtp import DeepseekV32MtpModel
 from xllm.python.models.glm5_2 import (
     Glm52Config,
     Glm52DecoderLayer,
@@ -37,7 +40,7 @@ def _resolve_mtp_topk_reuse(cfg: Glm52Config) -> tuple[bool, ...]:
 
     pattern = cfg.index_topk_pattern
     if pattern:
-        symbols = list(pattern) if isinstance(pattern, str) else list(pattern)
+        symbols = list(pattern)
         if len(symbols) != cfg.n_layers:
             raise ValueError("MTP DSA top-k sharing pattern length must equal num_hidden_layers")
         reuse = []
@@ -62,17 +65,11 @@ def _resolve_mtp_topk_reuse(cfg: Glm52Config) -> tuple[bool, ...]:
 class Glm52MtpModel(DeepseekV32MtpModel):
     """GLM checkpoint, position-zero, top-k and recurrent-output adapters."""
 
-    def __init__(self, cfg: Glm52Config, dtype: torch.dtype, device: torch.device) -> None:
-        super().__init__(cfg, dtype, device)
+    _decoder_cls: ClassVar[type[DeepseekV3DecoderLayer]] = Glm52DecoderLayer
+
+    def __init__(self, cfg: Glm52Config, device: torch.device) -> None:
+        super().__init__(cfg, device)
         self._reuse_topk_by_layer = _resolve_mtp_topk_reuse(cfg)
-
-    def _make_decoder(
-        self, cfg: Glm52Config, layer_id: int, dtype: torch.dtype, device: torch.device
-    ) -> Glm52DecoderLayer:
-        return Glm52DecoderLayer(cfg, layer_id, dtype, device)
-
-    def _record_layer_event(self, layer_id: int) -> None:
-        record_layer_event(layer_id)
 
     def _cp_context(self) -> CpContext | None:
         return get_forward_context().cp_context
@@ -111,15 +108,5 @@ class Glm52MtpModel(DeepseekV32MtpModel):
 class Glm52MtpForCausalLM(Glm52ForCausalLM):
     """GLM-5.2/5.3 MTP calculator; scheduling remains in the C++ worker."""
 
-    def __init__(self, config: dict) -> None:
-        super().__init__(config, build_model=False)
-        self.model = Glm52MtpModel(self.cfg, self.dtype, self.device)
-
-    def compute_logits(self, hidden: torch.Tensor, selected_idxes: torch.Tensor | None) -> torch.Tensor:
-        return _compute_mtp_logits(self.model, self.lm_head, hidden, selected_idxes)
-
-    def compute_greedy_tokens(self, hidden: torch.Tensor) -> torch.Tensor:
-        return super().compute_greedy_tokens(hidden)
-
-    def load_weights(self, state_dicts: list, tp_rank: int, tp_size: int) -> None:
-        _load_mtp_weights(self, super().load_weights, state_dicts, tp_rank, tp_size)
+    def _build_model(self) -> None:
+        self.model = Glm52MtpModel(self.cfg, self.device)

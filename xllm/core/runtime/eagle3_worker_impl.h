@@ -37,10 +37,6 @@ class Eagle3WorkerImpl final : public MTPWorkerImpl<TargetInput> {
   using MTPWorkerImpl<TargetInput>::context_;
   using MTPWorkerImpl<TargetInput>::draft_impl_;
 
-#if defined(USE_NPU)
-  void apply_target_model_overrides(ModelArgs& args) const override;
-#endif
-
   void check_draft_input_embedding(const torch::Tensor& embedding,
                                    const std::string& phase) const override;
 };

@@ -13,6 +13,7 @@
 # limitations under the License.
 
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
 import torch
@@ -59,7 +60,7 @@ def test_model_loader_accepts_native_endpoint_aliases(source_prefix: str, canoni
         norm_key = f"{source_prefix}norm.weight"
         state.tensors[embed_key] = torch.full((4, 4), 9.0)
         state.tensors[norm_key] = torch.full((2,), 8.0)
-    DeepseekV4ForCausalLM.load_weights(owner, [state], tp_rank=1, tp_size=2)
+    DeepseekV4ForCausalLM.load_weights(cast("DeepseekV4ForCausalLM", owner), [state])
 
     torch.testing.assert_close(
         owner.model.embed_tokens.weight,

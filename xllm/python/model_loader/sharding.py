@@ -90,8 +90,6 @@ def shard_tensor(
     straight into a ``cat``/``transpose``/pack that re-materializes it should
     pass it to avoid an extra full copy of the checkpoint tensor.
     """
-    if world_size <= 0:
-        raise ValueError(f"cannot shard {name}: world_size must be positive, got {world_size}")
     if not 0 <= rank < world_size:
         raise ValueError(f"cannot shard {name}: rank {rank} out of range for world_size {world_size}")
     if world_size == 1:
@@ -124,10 +122,14 @@ def moe_shard(cfg: MoeParallelConfig) -> tuple[int, int]:
     """(world, rank) for sharding routed-expert / shared-expert weights."""
     # DP rows are gathered before expert execution. Use the supplied cross-DP
     # MoE TP group instead of duplicating expert shards in each attention TP
-    # group. Configurations that disable MoE TP, or include CP, keep their
-    # existing attention-TP expert layout.
+    # group.
     dp_size = getattr(cfg, "dp_size", 1)
-    cross_dp_tp = dp_size > 1 and getattr(cfg, "cp_size", 1) == 1 and cfg.moe_tp_size == cfg.tp_size * dp_size
-    if cfg.ep_size > 1 or cross_dp_tp or getattr(cfg, "enable_attn_dp_weight_sharding", False):
+    cross_dp_tp = dp_size > 1 and cfg.moe_tp_size == cfg.tp_size * dp_size
+    if (
+        cfg.ep_size > 1
+        or getattr(cfg, "cp_size", 1) > 1
+        or cross_dp_tp
+        or getattr(cfg, "enable_attn_dp_weight_sharding", False)
+    ):
         return cfg.moe_tp_size, cfg.moe_tp_rank
     return cfg.tp_size, cfg.tp_rank

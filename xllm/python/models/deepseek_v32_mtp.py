@@ -22,15 +22,15 @@ the next MTP step.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from typing import TYPE_CHECKING, ClassVar
 
 import torch
 import torch.nn as nn
 
 from xllm.python.layers import ColumnParallelLinear, RMSNorm
 from xllm.python.model_executor.cp_utils import cp_merge_rows, cp_shard_rows
+from xllm.python.model_executor.forward_context import record_layer_event
 from xllm.python.model_loader import W8A8WeightLoader
-from xllm.python.models.base import PyModelBase
 from xllm.python.models.deepseek_v32 import (
     DeepseekV3Config,
     DeepseekV3ForCausalLM,
@@ -38,25 +38,26 @@ from xllm.python.models.deepseek_v32 import (
     DeepseekYarnRotaryEmbedding,
 )
 
-# The loader strips "model.", so a bare "shared_head.norm.weight" needs no entry.
-_MTP_NORM_ALIASES: dict[str, tuple[str, ...]] = {
-    "model.norm.weight": (
-        "model.norm.weight",
-        "model.final_norm.weight",
-        "model.shared_head.norm.weight",
-    ),
-}
+if TYPE_CHECKING:
+    from xllm.python.models.glm5_2 import Glm52Config
 
 
 class DeepseekV32MtpModel(DeepseekV3Model):
     """MTP body matching ``MtpModelImplBase`` and ``DeepseekV32MtpModel``."""
 
-    def __init__(self, cfg: DeepseekV3Config, dtype: torch.dtype, device: torch.device) -> None:
+    checkpoint_prefixes: ClassVar[tuple[str, ...]] = ("", "model.")
+    checkpoint_aliases: ClassVar[dict[str, tuple[str, ...]] | None] = {
+        "model.norm.weight": ("model.norm.weight", "model.final_norm.weight", "model.shared_head.norm.weight"),
+    }
+    shares_target_weights = True
+
+    def __init__(self, cfg: DeepseekV3Config | Glm52Config, device: torch.device) -> None:
         nn.Module.__init__(self)
         tp = cfg.tp_size
         assert cfg.hidden_size % tp == 0
 
         self.cfg = cfg
+        dtype = cfg.dtype
         self.embed_tokens: nn.Module | None = None
         self.eh_proj = ColumnParallelLinear(
             2 * cfg.hidden_size,
@@ -76,7 +77,7 @@ class DeepseekV32MtpModel(DeepseekV3Model):
         )
         self.enorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype, device)
         self.hnorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype, device)
-        self.layers = nn.ModuleList([self._make_decoder(cfg, i, dtype, device) for i in range(cfg.n_layers)])
+        self.layers = nn.ModuleList([self._decoder_cls(cfg, i, device) for i in range(cfg.n_layers)])
         self.norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype, device)
         self.rotary = DeepseekYarnRotaryEmbedding(
             cfg.qk_rope_head_dim,
@@ -98,9 +99,6 @@ class DeepseekV32MtpModel(DeepseekV3Model):
 
     def _recurrent_hidden(self, hidden: torch.Tensor, residual: torch.Tensor | None) -> torch.Tensor:
         hidden, _ = self.norm(hidden, residual)
-        return hidden
-
-    def _prepare_logits_hidden(self, hidden: torch.Tensor) -> torch.Tensor:
         return hidden
 
     def _format_mtp_output(
@@ -133,7 +131,7 @@ class DeepseekV32MtpModel(DeepseekV3Model):
         for layer_id, layer in enumerate(self.layers):
             reuse = self._reuse_topk_by_layer[layer_id] and topk is not None
             hidden, residual, topk = layer(hidden, residual, *rope, query_cos_sin, topk, reuse)
-            self._record_layer_event(layer_id)
+            record_layer_event(layer_id)
         hidden = self._recurrent_hidden(hidden, residual)
         if cp_context is not None:
             hidden = cp_merge_rows(hidden, cp_context)
@@ -143,71 +141,19 @@ class DeepseekV32MtpModel(DeepseekV3Model):
                 topk = cp_merge_rows(topk, cp_context)
         return self._format_mtp_output(hidden, topk)
 
-
-def _compute_mtp_logits(
-    model: DeepseekV32MtpModel,
-    lm_head: nn.Module | None,
-    hidden: torch.Tensor,
-    selected_idxes: torch.Tensor | None,
-) -> torch.Tensor:
-    if selected_idxes is not None and selected_idxes.numel() > 0:
-        hidden = hidden.index_select(0, selected_idxes)
-    assert lm_head is not None
-    return lm_head(model._prepare_logits_hidden(hidden))
-
-
-def _load_mtp_weights(
-    model: PyModelBase,
-    load_decoder_weights: Callable[..., None],
-    state_dicts: list,
-    tp_rank: int,
-    tp_size: int,
-) -> None:
-    loader = W8A8WeightLoader(
-        model,
-        state_dicts,
-        model.cfg.tp_size,
-        model.cfg.tp_rank,
-        src_prefixes=("", "model."),
-        name_aliases=_MTP_NORM_ALIASES,
-    )
-    load_decoder_weights(
-        state_dicts,
-        tp_rank,
-        tp_size,
-        load_lm_head=False,
-        load_embedding=False,
-        loader=loader,
-    )
-
-    def _copy_if_present(module_name: str, required: bool = False) -> bool:
-        key = module_name + ".weight"
-        if not loader.has(key):
-            if required:
-                raise KeyError(f"missing required MTP weight: {key}")
-            return False
-        tensor = loader.get_tensor(key)
-        parameter = model.get_parameter("model." + key)
-        if tensor.shape != parameter.shape and tensor.dim() == 2:
-            tensor = loader.shard(tensor, dim=0)
-        loader.copy_in("model." + key, tensor)
-        return True
-
-    _copy_if_present("eh_proj", required=True)
-    _copy_if_present("enorm", required=True)
-    _copy_if_present("hnorm", required=True)
-    model.model.enable_rot = _copy_if_present("rot")
+    def load_remaining_weights(self, loader: W8A8WeightLoader) -> None:
+        names = ("eh_proj.weight", "enorm.weight", "hnorm.weight")
+        has_rotation = loader.has("rot.weight")
+        for name in (*names, "rot.weight") if has_rotation else names:
+            tensor = loader.get_tensor(name)
+            if tensor.ndim == 2 and tensor.shape != self.get_parameter(name).shape:
+                tensor = loader.shard(tensor, dim=0)
+            loader.copy_in("model." + name, tensor)
+        self.enable_rot = has_rotation
 
 
 class DeepseekV32MtpForCausalLM(DeepseekV3ForCausalLM):
     """DeepSeek-V3.2 MTP calculator; scheduling stays in the C++ worker."""
 
-    def __init__(self, config: dict) -> None:
-        super().__init__(config, build_model=False)
-        self.model = DeepseekV32MtpModel(self.cfg, self.dtype, self.device)
-
-    def compute_logits(self, hidden: torch.Tensor, selected_idxes: torch.Tensor | None) -> torch.Tensor:
-        return _compute_mtp_logits(self.model, self.lm_head, hidden, selected_idxes)
-
-    def load_weights(self, state_dicts: list, tp_rank: int, tp_size: int) -> None:
-        _load_mtp_weights(self, super().load_weights, state_dicts, tp_rank, tp_size)
+    def _build_model(self) -> None:
+        self.model = DeepseekV32MtpModel(self.cfg, self.device)

@@ -14,10 +14,14 @@
 
 from __future__ import annotations
 
+from typing import cast
+
 import pytest
 import torch
 
+from tests.python.model_config_test_utils import split_parallel_config
 from xllm.python import kernels
+from xllm.python.models.qwen3_dflash import DFlashQwen3Model
 from xllm.python.models.qwen3_dspark import (
     Qwen3DSparkConfig,
     Qwen3DSparkForCausalLM,
@@ -26,7 +30,7 @@ from xllm.python.models.qwen3_dspark import (
 
 def _config(**overrides) -> Qwen3DSparkConfig:
     values = _config_dict(**overrides)
-    config = Qwen3DSparkConfig.from_dict(values)
+    config = Qwen3DSparkConfig.from_dict(*split_parallel_config(values))
     config.validate()
     return config
 
@@ -50,7 +54,6 @@ def _config_dict(**overrides) -> dict:
         "dp_size": 1,
         "dp_rank": 0,
         "dtype": "float32",
-        "device": "cpu",
     }
     values.update(overrides)
     return values
@@ -70,6 +73,14 @@ class _StateDict:
 def test_config_requires_positive_markov_rank() -> None:
     with pytest.raises(ValueError, match="markov_rank > 0"):
         _config(markov_rank=0)
+
+
+@pytest.mark.parametrize("causal", [False, True])
+def test_windowed_dspark_keeps_checkpoint_block_visibility(causal: bool) -> None:
+    config = _config_dict(sliding_window=2048, causal=causal)
+    model = Qwen3DSparkForCausalLM(*split_parallel_config(config), torch.device("cpu"))
+    attention = cast("DFlashQwen3Model", model.model).layers[0].self_attn.attn
+    assert (attention.sliding_window, attention.causal) == (2048, causal)
 
 
 def _checkpoint_tensors() -> dict[str, torch.Tensor]:
@@ -100,10 +111,10 @@ def test_checkpoint_loads_dspark_heads(monkeypatch: pytest.MonkeyPatch) -> None:
         lambda weight: (weight, False),
         raising=False,
     )
-    model = Qwen3DSparkForCausalLM(_config_dict())
+    model = Qwen3DSparkForCausalLM(*split_parallel_config(_config_dict()), torch.device("cpu"))
     tensors = _checkpoint_tensors()
 
-    model.load_weights([_StateDict(tensors)], tp_rank=0, tp_size=1)
+    model.load_weights([_StateDict(tensors)])
 
     torch.testing.assert_close(
         model.markov_head.markov_w1.weight,

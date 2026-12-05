@@ -62,7 +62,7 @@ inline constexpr std::string_view kInlineConfig = R"json({
   "max_seqs_per_batch": 64,
   "model_impl": "py",
   "disable_graph_warmup": true,
-  "python_graph_backend": "cudagraphs",
+  "enable_torch_compile": true,
   "enable_fia_decode": true
 })json";
 
@@ -191,7 +191,6 @@ class ConfigFlagGuard final {
         old_model_impl_(FLAGS_model_impl),
         old_python_model_path_(FLAGS_python_model_path),
         old_disable_graph_warmup_(FLAGS_disable_graph_warmup),
-        old_python_graph_backend_(FLAGS_python_graph_backend),
         old_enable_fia_decode_(FLAGS_enable_fia_decode) {}
 
   ~ConfigFlagGuard() {
@@ -203,7 +202,6 @@ class ConfigFlagGuard final {
     FLAGS_model_impl = old_model_impl_;
     FLAGS_python_model_path = old_python_model_path_;
     FLAGS_disable_graph_warmup = old_disable_graph_warmup_;
-    FLAGS_python_graph_backend = old_python_graph_backend_;
     FLAGS_enable_fia_decode = old_enable_fia_decode_;
   }
 
@@ -216,7 +214,6 @@ class ConfigFlagGuard final {
   std::string old_model_impl_;
   std::string old_python_model_path_;
   bool old_disable_graph_warmup_;
-  std::string old_python_graph_backend_;
   bool old_enable_fia_decode_;
 };
 
@@ -229,7 +226,7 @@ class StartupConfigGuard final {
         scheduler_config_(SchedulerConfig::get_instance()),
         old_model_impl_(model_config_.model_impl()),
         old_python_model_path_(model_config_.python_model_path()),
-        old_python_graph_backend_(execution_config_.python_graph_backend()),
+        old_enable_torch_compile_(execution_config_.enable_torch_compile()),
         old_enable_fia_decode_(execution_config_.enable_fia_decode()),
         old_block_size_(kv_cache_config_.block_size()),
         old_enable_prefix_cache_(kv_cache_config_.enable_prefix_cache()),
@@ -241,7 +238,7 @@ class StartupConfigGuard final {
   ~StartupConfigGuard() {
     model_config_.model_impl(old_model_impl_)
         .python_model_path(old_python_model_path_);
-    execution_config_.python_graph_backend(old_python_graph_backend_)
+    execution_config_.enable_torch_compile(old_enable_torch_compile_)
         .enable_fia_decode(old_enable_fia_decode_);
     kv_cache_config_.block_size(old_block_size_)
         .enable_prefix_cache(old_enable_prefix_cache_);
@@ -257,7 +254,7 @@ class StartupConfigGuard final {
   SchedulerConfig& scheduler_config_;
   std::string old_model_impl_;
   std::string old_python_model_path_;
-  std::string old_python_graph_backend_;
+  bool old_enable_torch_compile_;
   bool old_enable_fia_decode_;
   int32_t old_block_size_;
   bool old_enable_prefix_cache_;
@@ -293,150 +290,6 @@ std::filesystem::path config_test_file_path() {
   return std::filesystem::path("tests/core/framework/config/config_test.json");
 }
 
-#if defined(USE_NPU)
-TEST(ModelConfigValidationTest, AcceptsQwen35PythonMtpSupportedWidths) {
-  for (const std::string_view implementation : {"python", "py"}) {
-    for (const std::string_view model_type :
-         {"qwen3_5", "qwen3_5_text", "qwen3_5_mtp"}) {
-      for (const std::string_view algorithm : {"MTP", "Mtp", "mtp"}) {
-        for (const int32_t width : {1, 2, 3, 4, 16}) {
-          SCOPED_TRACE(std::string(implementation) + "/" +
-                       std::string(model_type) + "/" + std::string(algorithm) +
-                       "/" + std::to_string(width));
-          EXPECT_FALSE(ModelConfig::validate_python_speculative_decode(
-                           implementation, model_type, width, algorithm)
-                           .has_value());
-        }
-      }
-    }
-  }
-}
-#endif
-
-TEST(ModelConfigValidationTest, RejectsQwen35PythonSpeculativeDecode) {
-  const std::optional<std::string> error =
-      ModelConfig::validate_python_speculative_decode(
-          "python", "qwen3_5_moe_text", 4, "MTP");
-
-  ASSERT_TRUE(error.has_value());
-  EXPECT_NE(error->find("supports dense NPU"), std::string::npos);
-  EXPECT_TRUE(ModelConfig::validate_python_speculative_decode(
-                  "py", "qwen3_5_text", 1, "Eagle3")
-                  .has_value());
-}
-
-TEST(ModelConfigValidationTest, RejectsQwen35PythonMtpUnsupportedWidths) {
-  for (const std::string_view model_type :
-       {"qwen3_5", "qwen3_5_text", "qwen3_5_mtp"}) {
-    for (const int32_t width : {17, std::numeric_limits<int32_t>::max()}) {
-      SCOPED_TRACE(std::string(model_type) + "/" + std::to_string(width));
-      const std::optional<std::string> error =
-          ModelConfig::validate_python_speculative_decode(
-              "python", model_type, width, "MTP");
-      ASSERT_TRUE(error.has_value());
-      EXPECT_NE(error->find("1 to 16"), std::string::npos);
-    }
-  }
-}
-
-TEST(ModelConfigValidationTest, RejectsQwen35PythonNonMtpSpeculation) {
-  for (const std::string_view model_type :
-       {"qwen3_5_text", "qwen3_5_moe_text"}) {
-    for (const std::string_view algorithm :
-         {"", "Eagle3", "DFlash", "Suffix"}) {
-      SCOPED_TRACE(std::string(model_type) + "/" + std::string(algorithm));
-      const std::optional<std::string> error =
-          ModelConfig::validate_python_speculative_decode(
-              "py", model_type, 3, algorithm);
-      ASSERT_TRUE(error.has_value());
-      EXPECT_NE(error->find("supports dense NPU"), std::string::npos);
-    }
-  }
-}
-
-TEST(ModelConfigValidationTest, RejectsQwen35PythonUnsupportedModelTypes) {
-  for (const std::string_view model_type : {"qwen3_5_moe",
-                                            "qwen3_5_moe_text",
-                                            "qwen3_5_moe_mtp",
-                                            "qwen3_5_unknown"}) {
-    SCOPED_TRACE(std::string(model_type));
-    const std::optional<std::string> error =
-        ModelConfig::validate_python_speculative_decode(
-            "python", model_type, 3, "MTP");
-    ASSERT_TRUE(error.has_value());
-    EXPECT_NE(error->find("supports dense NPU"), std::string::npos);
-  }
-}
-
-TEST(ModelConfigValidationTest, AcceptsSupportedPythonExecutionModes) {
-  EXPECT_FALSE(ModelConfig::validate_python_speculative_decode(
-                   "python", "qwen3_5_text", 0, "MTP")
-                   .has_value());
-  EXPECT_FALSE(ModelConfig::validate_python_speculative_decode(
-                   "python", "qwen3_5_text", -1, "MTP")
-                   .has_value());
-  EXPECT_FALSE(ModelConfig::validate_python_speculative_decode(
-                   "native", "qwen3_5_text", 4, "MTP")
-                   .has_value());
-  EXPECT_FALSE(ModelConfig::validate_python_speculative_decode(
-                   "python", "qwen3", 4, "MTP")
-                   .has_value());
-}
-
-#if defined(USE_NPU)
-TEST(ModelConfigValidationTest, AcceptsDenseQwen35PythonBlockDrafts) {
-  for (const std::string_view algorithm : {"DFlash2", "DSpark"}) {
-    EXPECT_FALSE(ModelConfig::validate_python_speculative_decode(
-                     "python", "qwen3_5_text", 7, algorithm)
-                     .has_value());
-    EXPECT_TRUE(ModelConfig::validate_python_speculative_decode(
-                    "python", "qwen3_5_moe_text", 7, algorithm)
-                    .has_value());
-    EXPECT_TRUE(ModelConfig::validate_python_speculative_decode(
-                    "python", "qwen3_5_text", 17, algorithm)
-                    .has_value());
-  }
-}
-
-TEST(ModelConfigValidationTest, PreservesDenseQwen35PythonMtpAdmission) {
-  for (const std::string_view model_type :
-       {"qwen3_5", "qwen3_5_text", "qwen3_5_mtp"}) {
-    for (const int32_t width : {1, 3, 16}) {
-      EXPECT_FALSE(ModelConfig::validate_python_speculative_decode(
-                       "python", model_type, width, "MTP")
-                       .has_value());
-    }
-    EXPECT_TRUE(ModelConfig::validate_python_speculative_decode(
-                    "python", model_type, 17, "MTP")
-                    .has_value());
-  }
-}
-#endif
-
-TEST(ModelConfigValidationTest, AcceptsGlmPythonMtpWithSpeculativeTokens) {
-  struct Case {
-    std::string_view model_impl;
-    std::string_view algorithm;
-    int32_t num_speculative_tokens;
-  };
-  const Case cases[] = {
-      {"python", "MTP", 4},
-      {"py", "Mtp", 4},
-      {"python", "mtp", 1},
-  };
-  for (const Case& test_case : cases) {
-    SCOPED_TRACE(std::string(test_case.model_impl) + "/" +
-                 std::string(test_case.algorithm) + "/" +
-                 std::to_string(test_case.num_speculative_tokens));
-    EXPECT_FALSE(ModelConfig::validate_python_speculative_decode(
-                     test_case.model_impl,
-                     "glm_moe_dsa",
-                     test_case.num_speculative_tokens,
-                     test_case.algorithm)
-                     .has_value());
-  }
-}
-
 TEST(ConfigJsonTest, FromJsonUsesParsedOverrides) {
   const JsonReader json = config::parse_json_string(kInlineConfig);
   ConfigFlagGuard flag_guard;
@@ -470,13 +323,12 @@ TEST(ConfigJsonTest, FromJsonUsesParsedOverrides) {
   // them nor touches their gflags, so both keep their pre-call values.
   EXPECT_EQ(model_config.python_model_path(), "");
   EXPECT_TRUE(execution_config.disable_graph_warmup());
-  EXPECT_EQ(execution_config.python_graph_backend(), "cudagraphs");
+  EXPECT_TRUE(execution_config.enable_torch_compile());
   EXPECT_TRUE(execution_config.enable_fia_decode());
 
   EXPECT_EQ(FLAGS_model_impl, "py");
   EXPECT_EQ(FLAGS_python_model_path, old_python_model_path);
   EXPECT_TRUE(FLAGS_disable_graph_warmup);
-  EXPECT_EQ(FLAGS_python_graph_backend, "cudagraphs");
   EXPECT_TRUE(FLAGS_enable_fia_decode);
 
   EXPECT_EQ(kv_cache_config.kv_cache_dtype(), "auto");
@@ -1254,7 +1106,7 @@ TEST(ConfigJsonTest, DumpStartupConfigWritesNonDefaultValuesOnly) {
   ModelConfig::get_instance().model_impl("python").python_model_path(
       "/tmp/xllm-python-model");
   ExecutionConfig::get_instance()
-      .python_graph_backend("cudagraphs")
+      .enable_torch_compile(/*value=*/true)
       .enable_fia_decode(true);
   KVCacheConfig::get_instance().block_size(256).enable_prefix_cache(false);
   SchedulerConfig::get_instance()
@@ -1268,8 +1120,7 @@ TEST(ConfigJsonTest, DumpStartupConfigWritesNonDefaultValuesOnly) {
   ASSERT_TRUE(std::filesystem::exists(dump_path));
   const nlohmann::ordered_json config_json = read_json_file(dump_path);
   EXPECT_EQ(config_json.at("model_impl").get<std::string>(), "python");
-  EXPECT_EQ(config_json.at("python_graph_backend").get<std::string>(),
-            "cudagraphs");
+  EXPECT_TRUE(config_json.at(/*key=*/"enable_torch_compile").get<bool>());
   EXPECT_TRUE(config_json.at("enable_fia_decode").get<bool>());
   EXPECT_EQ(config_json.at("block_size").get<int32_t>(), 256);
   EXPECT_FALSE(config_json.at("enable_prefix_cache").get<bool>());

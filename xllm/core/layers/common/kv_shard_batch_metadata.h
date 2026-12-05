@@ -25,7 +25,7 @@ limitations under the License.
 
 namespace xllm::layer {
 
-struct AttentionMetadata;
+class AttentionMetadata;
 
 // Per-query metadata for running prefill selection through the rank-local
 // paged-cache decode kernel. Every row represents one causal query position.

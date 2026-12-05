@@ -210,19 +210,15 @@ const layer::ExpandedDecodeMetadata& PyExpandedDecodeMetadataView::metadata()
 
 PyAttentionMetadataView::PyAttentionMetadataView(
     std::shared_ptr<layer::AttentionMetadata> metadata,
-    const ModelParamsView& params,
-    bool is_draft_engine)
+    const ModelParamsView& params)
     : metadata_(std::move(metadata)),
       num_requests_(params.meta.execution_batch.num_reqs > 0
                         ? params.meta.execution_batch.num_reqs
                         : params.meta.num_sequences),
       kv_seq_lens_host_(
           make_host_int32_view(metadata_, metadata_->kv_seq_lens_vec)),
-      q_seq_lens_host_(
-          make_host_int32_view(metadata_, metadata_->q_seq_lens_vec)) {
-  if (!is_draft_engine) {
-    dp_global_kv_max_seq_lens_ = params.parallel.dp_global_kv_max_seq_lens;
-  }
+      q_seq_lens_host_(metadata_->query_lengths_host_tensor()) {
+  dp_global_kv_max_seq_lens_ = params.parallel.dp_global_kv_max_seq_lens;
   if (!params.multi_block_tables.empty()) {
     new_cache_slots_host_values_ = params.attention.host.new_cache_slots;
   }
@@ -235,7 +231,6 @@ PyAttentionMetadataView::PyAttentionMetadataView(
   num_accepted_tokens_ = params.num_accepted_tokens;
   num_accepted_tokens_host_values_ = params.num_accepted_tokens_host;
   if (!params.embedding.linear_state_read_ids.empty() &&
-      (metadata_->is_prefill || metadata_->is_chunked_prefill) &&
       params.meta.batch_forward_type.no_decode()) {
     CHECK(linear_state_indices_.defined());
     CHECK_EQ(params.embedding.linear_state_read_ids.size(),
@@ -422,7 +417,7 @@ py::object PyAttentionMetadataView::expanded_decode_metadata() const {
 bool PyAttentionMetadataView::is_causal() const { return metadata_->is_causal; }
 
 int64_t PyAttentionMetadataView::max_query_len() const {
-  return metadata_->max_query_len;
+  return metadata_->max_query_len();
 }
 
 int64_t PyAttentionMetadataView::max_seq_len() const {
@@ -510,12 +505,12 @@ void PyAttentionMetadataView::set_dsa_graph_mode(bool value) {
 }
 
 bool PyAttentionMetadataView::is_prefill() const {
-  return metadata_->is_prefill;
+  return metadata_->is_prefill();
 }
 
 bool PyAttentionMetadataView::is_chunked_prefill() const {
-  return metadata_->is_chunked_prefill &&
-         !metadata_->batch_forward_type.is_decode();
+  return metadata_->batch_forward_type.is_mixed() ||
+         metadata_->batch_forward_type.is_chunked_prefill();
 }
 
 bool PyAttentionMetadataView::is_mixed() const {

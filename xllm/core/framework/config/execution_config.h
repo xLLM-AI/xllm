@@ -18,6 +18,7 @@ limitations under the License.
 #include <cstdint>
 #include <nlohmann/json_fwd.hpp>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "core/common/macros.h"
@@ -47,6 +48,13 @@ class ExecutionConfig final {
   void append_config_json(nlohmann::ordered_json& config_json) const;
   void initialize();
 
+  static void validate_python_graph_dp(int32_t dp_size,
+                                       bool enable_torch_compile);
+  static void validate_python_graph_model(std::string_view model_type,
+                                          int32_t layerwise_split_size,
+                                          bool enable_graph,
+                                          bool enable_torch_compile);
+
   [[nodiscard]] static const OptionCategory& option_category() {
     static const OptionCategory kOptionCategory = {
         "EXECUTION OPTIONS",
@@ -66,7 +74,6 @@ class ExecutionConfig final {
          "input_shm_size",
          "output_shm_size",
          "random_seed",
-         "python_graph_backend",
          "enable_fia_decode",
          "enable_dsa_multi_stream",
          "enable_attn_dp_weight_sharding"}};
@@ -108,7 +115,7 @@ class ExecutionConfig final {
 
   PROPERTY(int32_t, random_seed) = -1;
 
-  PROPERTY(std::string, python_graph_backend) = "off";
+  PROPERTY(bool, enable_torch_compile) = false;
 
   PROPERTY(bool, enable_fia_decode) = false;
 

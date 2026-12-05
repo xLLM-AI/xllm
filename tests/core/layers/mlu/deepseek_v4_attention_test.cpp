@@ -160,18 +160,6 @@ std::vector<int64_t> compressed_positions(const std::vector<int64_t>& start_pos,
   return positions;
 }
 
-torch::Tensor rows_from_table(const torch::Tensor& table,
-                              const std::vector<int64_t>& positions,
-                              int64_t rope_dim) {
-  if (positions.empty()) {
-    return torch::empty({0, rope_dim}, table.options());
-  }
-  torch::Tensor index = torch::tensor(
-      positions,
-      torch::TensorOptions().dtype(torch::kInt64).device(table.device()));
-  return table.index_select(/*dim=*/0, index);
-}
-
 torch::Tensor compressed_cos_sin_table(
     const test::Dsv4AttentionRefConfig& config,
     const torch::TensorOptions& options) {
@@ -465,18 +453,6 @@ class DeepseekV4AttentionTest : public ::testing::Test {
                values,
                torch::TensorOptions().dtype(torch::kInt32).device(device_))
         .view({batch_size, blocks_per_seq});
-  }
-
-  torch::Tensor make_state_table(int64_t batch_size) const {
-    std::vector<int32_t> values;
-    values.reserve(static_cast<size_t>(batch_size));
-    for (int64_t seq_idx = 0; seq_idx < batch_size; ++seq_idx) {
-      values.emplace_back(static_cast<int32_t>(seq_idx));
-    }
-    return torch::tensor(
-               values,
-               torch::TensorOptions().dtype(torch::kInt32).device(device_))
-        .view({batch_size, 1});
   }
 
   torch::Tensor make_slots(const std::vector<int64_t>& start_pos,
@@ -810,17 +786,16 @@ class DeepseekV4AttentionTest : public ::testing::Test {
 
   AttentionMetadata make_attention_metadata(
       const std::shared_ptr<DSAMetadata>& dsa,
-      bool is_prefill,
-      bool is_chunked_prefill) const {
+      BatchForwardType phase) const {
     AttentionMetadata attn_metadata;
-    attn_metadata.is_prefill = is_prefill;
-    attn_metadata.is_chunked_prefill = is_chunked_prefill;
+    attn_metadata.batch_forward_type = phase;
     attn_metadata.is_dummy = false;
     attn_metadata.q_cu_seq_lens = dsa->q_cu_seq_lens;
     attn_metadata.kv_cu_seq_lens = dsa->kv_cu_seq_lens;
     attn_metadata.q_seq_lens = dsa->q_seq_lens;
     attn_metadata.kv_seq_lens = dsa->kv_seq_lens;
-    attn_metadata.max_query_len = dsa->q_seq_lens.max().item<int64_t>();
+    attn_metadata.set_query_lengths(
+        util::tensor_to_vector<int32_t>(dsa->q_seq_lens.cpu()));
     attn_metadata.max_seq_len = dsa->kv_seq_lens.max().item<int64_t>();
     attn_metadata.total_kv_len = dsa->kv_seq_lens.sum().item<int64_t>();
     attn_metadata.compute_dtype = "float";
@@ -981,8 +956,10 @@ class DeepseekV4AttentionTest : public ::testing::Test {
     attention->set_cache_mapping(mapping);
     attention->load_state_dict(make_state_dict(weights, config.compress_ratio));
     torch::Tensor hidden = hidden_cpu.to(device_);
-    AttentionMetadata attn_metadata =
-        make_attention_metadata(dsa, is_prefill, is_chunked_prefill);
+    const auto phase = is_chunked_prefill ? BatchForwardType::CHUNKED_PREFILL
+                       : is_prefill       ? BatchForwardType::PREFILL
+                                          : BatchForwardType::DECODE;
+    AttentionMetadata attn_metadata = make_attention_metadata(dsa, phase);
     auto [actual, lse] = attention->forward(attn_metadata, hidden, kv_cache);
     (void)lse;
     return actual.cpu();
@@ -1097,9 +1074,7 @@ TEST_F(DeepseekV4AttentionTest, RawRatio0PrefillMatchesReference) {
   attention->load_state_dict(make_state_dict(weights, /*compress_ratio=*/1));
 
   AttentionMetadata attn_metadata =
-      make_attention_metadata(dsa,
-                              /*is_prefill=*/true,
-                              /*is_chunked_prefill=*/false);
+      make_attention_metadata(dsa, /*phase=*/BatchForwardType::PREFILL);
 
   KVCache kv_cache = make_kv_cache(/*batch_size=*/1, config);
   torch::Tensor hidden_device = hidden.to(device_);

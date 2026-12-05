@@ -36,7 +36,7 @@ import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from itertools import accumulate
-from typing import TYPE_CHECKING, Any, Optional, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Optional, cast
 
 import torch
 import torch.nn as nn
@@ -54,6 +54,7 @@ from xllm.python.attention.mla_index_context import (
     KPoolMlaIndexContextBuilder,
     is_compact_kpool_tail,
 )
+from xllm.python.layers.attention import Attention
 from xllm.python.layers.embedding import HiddenParallelEmbedding
 from xllm.python.layers.kda import KdaForgetGate
 from xllm.python.layers.layernorm import RMSNorm
@@ -79,9 +80,9 @@ from xllm.python.model_executor.forward_context import (
     in_acl_graph,
     record_layer_event,
 )
-from xllm.python.model_loader import QLinearWeightLoader
+from xllm.python.model_loader import QLinearWeightLoader, StateDictLike
 from xllm.python.models.aux_hidden_capture import AuxHiddenCapture
-from xllm.python.models.base import PyModelBase
+from xllm.python.models.base import PyModelBase, pick_config_value
 from xllm.python.models.glm5_next_kpool import (
     append_causal_tail,
     read_pools,
@@ -92,14 +93,7 @@ from xllm.python.models.glm5_next_kpool import pooled_states as _kpool_pooled_st
 if TYPE_CHECKING:
     from xllm.python.attention.backend import ExecutionMetadataSource, LayerCache
     from xllm.python.model_executor.input_batch import InputBatch
-
-try:
-    from xllm.python.layers.attention import Attention
-except ImportError:  # pragma: no cover - stub-loader path
-
-    class Attention(nn.Module):  # type: ignore[no-redef]
-        def __init__(self, *args, **kwargs) -> None:  # noqa: D401
-            super().__init__()
+    from xllm.python.models.glm5_next_mtp import Glm5NextMtpModel
 
 
 @functools.cache
@@ -199,9 +193,7 @@ class Glm5NextConfig:
     index_kpool: int = 1
     index_kpool_compress: bool = False
     index_kpool_always_select_tail: bool = False
-    # C++ resolves this cache-layout capability from the actual model args.
-    # None preserves standalone Python model construction compatibility.
-    requires_kpool_tail_cache: Optional[bool] = None
+    requires_kpool_tail_cache: bool | None = None
     # mHC (multi-stream hyper-connection residual) — always on, per reference
     hc_mult: int = 4
     hc_eps: float = 1e-6
@@ -231,6 +223,7 @@ class Glm5NextConfig:
     eplv2_shared_overlap: bool = True
     eplv2_comm_mode: str = "auto"
     eplv2_mc2_max_tokens_per_rank: int = 512
+    dtype: torch.dtype = torch.bfloat16
 
     def __post_init__(self) -> None:
         # Native EP callers supply the MoE group axes.
@@ -240,36 +233,28 @@ class Glm5NextConfig:
             self.moe_tp_rank = self.tp_rank
 
     @classmethod
-    def from_dict(cls, d: dict) -> Glm5NextConfig:
+    def from_dict(cls, d: dict[str, Any], parallel_config: dict[str, Any]) -> Glm5NextConfig:
         # Multimodal full-weight configs nest text-model fields under
         # "text_config"; single-model configs are flat. Merge text_config into
         # the top level (without clobbering top-level overrides) so the flat
         # picks below work for both layouts. Mirrors JsonReader::resolve.
+        dtype = PyModelBase.resolve_dtype(d)
         tc = d.get("text_config")
         if isinstance(tc, dict):
             d = {**tc, **d}
 
-        def pick(*keys: str, default: Any = None) -> Any:
-            for k in keys:
-                if k in d and d[k] is not None:
-                    return d[k]
-            return default
-
-        hidden = int(pick("hidden_size", default=4096))
-        n_heads = int(pick("n_heads", "num_attention_heads", default=64))
-        n_layers = int(pick("n_layers", "num_hidden_layers", default=45))
-        first_k_dense = int(pick("first_k_dense_replace", default=3))
-        requires_kpool_tail_cache = pick("requires_kpool_tail_cache", default=None)
-        degree = int(pick("expert_parallel_degree", default=0))
+        hidden = int(pick_config_value(d, "hidden_size", default=4096))
+        n_heads = int(pick_config_value(d, "n_heads", "num_attention_heads", default=64))
+        n_layers = int(pick_config_value(d, "n_layers", "num_hidden_layers", default=45))
+        first_k_dense = int(pick_config_value(d, "first_k_dense_replace", default=3))
+        requires_kpool_tail_cache = d.get("requires_kpool_tail_cache")
+        degree = int(pick_config_value(parallel_config, "expert_parallel_degree", default=0))
 
         # KDA linear_attn_config (transformers stores it as a dict)
-        lac = pick("linear_attn_config", default=None) or {}
+        lac: dict[str, Any] = d.get("linear_attn_config") or {}
         kda_heads = int(lac.get("num_heads", 64))
         kda_dim = int(lac.get("head_dim", 128))
         conv_k = int(lac.get("short_conv_kernel_size", 4))
-        full_attn_layers = lac.get("full_attn_layers")
-        if full_attn_layers is None:
-            full_attn_layers = [i for i in range(n_layers) if i % 4 == 3]
 
         # Forget-gate lower-bound resolution — mirrors reference config __post_init__:
         # the dict key is ``gate_lower_bound`` (NOT ``lower_bound``); field default
@@ -278,79 +263,113 @@ class Glm5NextConfig:
         if lac.get("safe_gate", True) and lower_bound is None:
             lower_bound = -5.0
 
+        layer_types = d.get("layer_types")
+        if isinstance(layer_types, list) and layer_types:
+            layer_types = cast("list[str]", layer_types).copy()
+        else:
+            full_attn_layers: Sequence[int] | None = lac.get("full_attn_layers")
+            if full_attn_layers is None:
+                full_attn_layers = range(3, n_layers, 4)
+            layer_types = [
+                "deepseek_sparse_attention" if i in full_attn_layers else "linear_attention" for i in range(n_layers)
+            ]
+        mlp_layer_types = d.get("mlp_layer_types")
+        if isinstance(mlp_layer_types, list) and mlp_layer_types:
+            mlp_layer_types = cast("list[str]", mlp_layer_types).copy()
+        else:
+            n_dense = min(first_k_dense, n_layers)
+            mlp_layer_types = ["dense"] * n_dense + ["sparse"] * (n_layers - n_dense)
+        indexer_types = d.get("indexer_types")
+        if isinstance(indexer_types, list) and indexer_types:
+            indexer_types = cast("list[str]", indexer_types).copy()
+        else:
+            offset = int(d.get("index_skip_topk_offset", 1))
+            freq = max(int(d.get("index_topk_freq", 1)), 1)
+            indexer_types = ["full" if max(i - offset + 1, 0) % freq == 0 else "shared" for i in range(n_layers)]
+
         cfg = cls(
-            model_type=str(pick("model_type", default="glm5_next")),
+            dtype=dtype,
+            layer_types=layer_types,
+            mlp_layer_types=mlp_layer_types,
+            indexer_types=indexer_types,
+            model_type=str(pick_config_value(d, "model_type", default="glm5_next")),
             hidden_size=hidden,
             n_layers=n_layers,
             n_heads=n_heads,
-            n_kv_heads=int(pick("n_kv_heads", "num_key_value_heads", default=n_heads)),
-            intermediate_size=int(pick("intermediate_size", default=12288)),
-            vocab_size=int(pick("vocab_size", default=154880)),
-            rms_norm_eps=float(pick("rms_norm_eps", default=1e-5)),
-            rope_theta=float(pick("rope_theta", default=10000.0)),
-            max_position_embeddings=int(pick("max_position_embeddings", default=1104096)),
-            hidden_act=str(pick("hidden_act", default="silu")),
-            attention_bias=bool(pick("attention_bias", default=False)),
-            tie_word_embeddings=bool(pick("tie_word_embeddings", default=False)),
-            q_lora_rank=int(pick("q_lora_rank", default=1536)),
-            kv_lora_rank=int(pick("kv_lora_rank", default=512)),
-            qk_nope_head_dim=int(pick("qk_nope_head_dim", default=256)),
-            qk_rope_head_dim=int(pick("qk_rope_head_dim", default=0)),
-            v_head_dim=int(pick("v_head_dim", default=256)),
+            n_kv_heads=int(pick_config_value(d, "n_kv_heads", "num_key_value_heads", default=n_heads)),
+            intermediate_size=int(pick_config_value(d, "intermediate_size", default=12288)),
+            vocab_size=int(pick_config_value(d, "vocab_size", default=154880)),
+            rms_norm_eps=float(pick_config_value(d, "rms_norm_eps", default=1e-5)),
+            rope_theta=float(pick_config_value(d, "rope_theta", default=10000.0)),
+            max_position_embeddings=int(pick_config_value(d, "max_position_embeddings", default=1104096)),
+            hidden_act=str(pick_config_value(d, "hidden_act", default="silu")),
+            attention_bias=bool(pick_config_value(d, "attention_bias", default=False)),
+            tie_word_embeddings=bool(pick_config_value(d, "tie_word_embeddings", default=False)),
+            q_lora_rank=int(pick_config_value(d, "q_lora_rank", default=1536)),
+            kv_lora_rank=int(pick_config_value(d, "kv_lora_rank", default=512)),
+            qk_nope_head_dim=int(pick_config_value(d, "qk_nope_head_dim", default=256)),
+            qk_rope_head_dim=int(pick_config_value(d, "qk_rope_head_dim", default=0)),
+            v_head_dim=int(pick_config_value(d, "v_head_dim", default=256)),
             kda_num_heads=kda_heads,
             kda_head_dim=kda_dim,
             short_conv_kernel_size=conv_k,
             linear_lower_bound=lower_bound,
-            swiglu_limit=float(pick("swiglu_limit", default=10.0)) or 10.0,
-            moe_intermediate_size=int(pick("moe_intermediate_size", default=2048)),
-            n_routed_experts=int(pick("n_routed_experts", "num_local_experts", "num_experts", default=288)),
-            n_shared_experts=int(pick("n_shared_experts", default=1)),
-            num_experts_per_tok=int(pick("num_experts_per_tok", default=8)),
-            n_group=int(pick("n_group", default=1)),
-            topk_group=int(pick("topk_group", default=1)),
-            routed_scaling_factor=float(pick("routed_scaling_factor", default=2.5)),
-            norm_topk_prob=bool(pick("norm_topk_prob", default=True)),
+            swiglu_limit=float(pick_config_value(d, "swiglu_limit", default=10.0)) or 10.0,
+            moe_intermediate_size=int(pick_config_value(d, "moe_intermediate_size", default=2048)),
+            n_routed_experts=int(
+                pick_config_value(d, "n_routed_experts", "num_local_experts", "num_experts", default=288)
+            ),
+            n_shared_experts=int(pick_config_value(d, "n_shared_experts", default=1)),
+            num_experts_per_tok=int(pick_config_value(d, "num_experts_per_tok", default=8)),
+            n_group=int(pick_config_value(d, "n_group", default=1)),
+            topk_group=int(pick_config_value(d, "topk_group", default=1)),
+            routed_scaling_factor=float(pick_config_value(d, "routed_scaling_factor", default=2.5)),
+            norm_topk_prob=bool(pick_config_value(d, "norm_topk_prob", default=True)),
             first_k_dense_replace=first_k_dense,
-            index_n_heads=int(pick("index_n_heads", default=32)),
-            index_head_dim=int(pick("index_head_dim", default=128)),
-            index_topk=int(pick("index_topk", default=2048)),
-            index_kpool=int(pick("index_kpool", default=1)),
-            index_kpool_compress=bool(pick("index_kpool_compress", default=False)),
-            index_kpool_always_select_tail=bool(pick("index_kpool_always_select_tail", default=False)),
+            index_n_heads=int(pick_config_value(d, "index_n_heads", default=32)),
+            index_head_dim=int(pick_config_value(d, "index_head_dim", default=128)),
+            index_topk=int(pick_config_value(d, "index_topk", default=2048)),
+            index_kpool=int(pick_config_value(d, "index_kpool", default=1)),
+            index_kpool_compress=bool(pick_config_value(d, "index_kpool_compress", default=False)),
             requires_kpool_tail_cache=None if requires_kpool_tail_cache is None else bool(requires_kpool_tail_cache),
-            tp_size=int(pick("tp_size", default=1)),
-            tp_rank=int(pick("tp_rank", default=0)),
-            ep_size=int(pick("ep_size", default=1)),
-            ep_rank=int(pick("ep_rank", default=0)),
-            dp_size=int(pick("dp_size", default=1)),
-            dp_rank=int(pick("dp_rank", default=0)),
-            moe_tp_size=pick("moe_tp_size"),
-            moe_tp_rank=pick("moe_tp_rank"),
-            cp_size=int(pick("cp_size", default=1)),
-            cp_rank=int(pick("cp_rank", default=0)),
-            eplv2_sequence_parallel=bool(pick("eplv2_sequence_parallel", default=True)),
-            eplv2_shared_overlap=bool(pick("eplv2_shared_overlap", default=True)),
+            index_kpool_always_select_tail=bool(pick_config_value(d, "index_kpool_always_select_tail", default=False)),
+            tp_size=int(pick_config_value(parallel_config, "tp_size", default=1)),
+            tp_rank=int(pick_config_value(parallel_config, "tp_rank", default=0)),
+            ep_size=int(pick_config_value(parallel_config, "ep_size", default=1)),
+            ep_rank=int(pick_config_value(parallel_config, "ep_rank", default=0)),
+            dp_size=int(pick_config_value(parallel_config, "dp_size", default=1)),
+            dp_rank=int(pick_config_value(parallel_config, "dp_rank", default=0)),
+            moe_tp_size=pick_config_value(parallel_config, "moe_tp_size"),
+            moe_tp_rank=pick_config_value(parallel_config, "moe_tp_rank"),
+            cp_size=int(pick_config_value(parallel_config, "cp_size", default=1)),
+            cp_rank=int(pick_config_value(parallel_config, "cp_rank", default=0)),
+            eplv2_sequence_parallel=bool(pick_config_value(d, "eplv2_sequence_parallel", default=True)),
+            eplv2_shared_overlap=bool(pick_config_value(d, "eplv2_shared_overlap", default=True)),
             eplv2_comm_mode=str(
-                pick("eplv2_comm_mode", default=os.getenv("XLLM_EPLV2_COMM_MODE", "auto") if degree == 2 else "auto")
+                pick_config_value(
+                    d, "eplv2_comm_mode", default=os.getenv("XLLM_EPLV2_COMM_MODE", "auto") if degree == 2 else "auto"
+                )
             ),
             eplv2_mc2_max_tokens_per_rank=int(
-                pick(
+                pick_config_value(
+                    d,
                     "eplv2_mc2_max_tokens_per_rank",
                     default=os.getenv("XLLM_EPLV2_MC2_MAX_TOKENS", "512") if degree == 2 else "512",
                 )
             ),
-            enable_eplb=bool(pick("enable_eplb", default=False)),
+            enable_eplb=bool(pick_config_value(d, "enable_eplb", default=False)),
             expert_parallel_degree=degree,
-            enable_mega_moe=bool(pick("enable_mega_moe", default=False)),
-            enable_fused_mc2=bool(pick("enable_fused_mc2", default=False)),
-            layers_to_capture=tuple(int(layer_id) for layer_id in pick("layers_to_capture", default=[])),
+            enable_mega_moe=bool(pick_config_value(d, "enable_mega_moe", default=False)),
+            enable_fused_mc2=bool(pick_config_value(d, "enable_fused_mc2", default=False)),
+            layers_to_capture=tuple(
+                int(layer_id) for layer_id in pick_config_value(d, "layers_to_capture", default=[])
+            ),
             # mHC fields: ModelArgs may emit a 0 default (un-plumbed); treat 0
             # /None as unset and fall back to the real 300B defaults.
-            hc_mult=(int(pick("hc_mult", default=4)) or 4),
-            hc_eps=(float(pick("hc_eps", default=1e-6)) or 1e-6),
-            hc_sinkhorn_iters=(int(pick("hc_sinkhorn_iters", default=20)) or 20),
+            hc_mult=(int(pick_config_value(d, "hc_mult", default=4)) or 4),
+            hc_eps=(float(pick_config_value(d, "hc_eps", default=1e-6)) or 1e-6),
+            hc_sinkhorn_iters=(int(pick_config_value(d, "hc_sinkhorn_iters", default=20)) or 20),
         )
-        cfg._resolve_schedules(full_attn_layers, d)
         cfg._validate_moe_parallelism()
         return cfg
 
@@ -375,48 +394,18 @@ class Glm5NextConfig:
                 raise ValueError("TP-only MoE must use the attention TP size and rank")
         elif self.ep_size * self.moe_tp_size != self.dp_size * self.cp_size * self.tp_size:
             raise ValueError("EP size times MoE-TP size must equal DP size times CP size times attention TP size")
-        if self.expert_parallel_degree == 2:
-            self._validate_eplv2_parallelism()
-
-    def _validate_eplv2_parallelism(self) -> None:
+        if self.expert_parallel_degree != 2:
+            return
         if self.ep_size <= 1:
             raise ValueError("GLM EPLv2 requires EP > 1")
         if self.enable_eplb:
             raise ValueError("GLM EPLv2 does not support EPLB")
         if not math.isfinite(self.swiglu_limit) or self.swiglu_limit <= 0:
             raise ValueError("GLM EPLv2 requires a finite positive SwiGLU clamp limit")
-        if self.moe_tp_size != 1 or self.moe_tp_rank != 0:
+        if self.moe_tp_size != 1:
             raise ValueError("GLM EPLv2 requires unsharded local experts (MoE-TP1)")
-        if (self.ep_size, self.ep_rank) != (
-            self.dp_size * self.cp_size * self.tp_size,
-            (self.dp_rank * self.cp_size + self.cp_rank) * self.tp_size + self.tp_rank,
-        ):
+        if self.ep_rank != (self.dp_rank * self.cp_size + self.cp_rank) * self.tp_size + self.tp_rank:
             raise ValueError("GLM EPLv2 requires EP over all DP/CP/attention-TP ranks with MoE-TP1")
-
-    def _resolve_schedules(self, full_attn_layers: list, d: dict) -> None:
-        n = self.n_layers
-        lt = d.get("layer_types")
-        if isinstance(lt, list) and lt:
-            self.layer_types = list(lt)
-        else:
-            self.layer_types = [
-                "deepseek_sparse_attention" if i in full_attn_layers else "linear_attention" for i in range(n)
-            ]
-        mlt = d.get("mlp_layer_types")
-        if isinstance(mlt, list) and mlt:
-            self.mlp_layer_types = list(mlt)
-        else:
-            n_dense = min(self.first_k_dense_replace, n)
-            self.mlp_layer_types = ["dense"] * n_dense + ["sparse"] * (n - n_dense)
-        it = d.get("indexer_types")
-        if isinstance(it, list) and it:
-            self.indexer_types = list(it)
-        else:
-            offset = int(d.get("index_skip_topk_offset", 1))
-            freq = int(d.get("index_topk_freq", 1))
-            self.indexer_types = [
-                "full" if (max(i - offset + 1, 0) % max(freq, 1)) == 0 else "shared" for i in range(n)
-            ]
 
     def is_dsa(self, layer_id: int) -> bool:
         return layer_id < len(self.layer_types) and self.layer_types[layer_id] == "deepseek_sparse_attention"
@@ -474,7 +463,8 @@ class Glm5NextKdaAttention(Attention):
     ``xllm_kernel`` operators.
     """
 
-    def __init__(self, cfg: Glm5NextConfig, layer_id: int, dtype: torch.dtype, device: torch.device) -> None:
+    def __init__(self, cfg: Glm5NextConfig, layer_id: int, device: torch.device) -> None:
+        dtype = cfg.dtype
         super().__init__(
             num_heads=cfg.kda_num_heads,
             num_kv_heads=cfg.kda_num_heads,
@@ -779,8 +769,9 @@ def _kpool_valid_rows(attention_mask: torch.Tensor, slot_mapping: torch.Tensor) 
 class Glm5NextIndexer(nn.Module):
     """GLM KPool indexer with compressed-tail and packed fallback layouts."""
 
-    def __init__(self, cfg: Glm5NextConfig, layer_id: int, dtype: torch.dtype, device: torch.device) -> None:
+    def __init__(self, cfg: Glm5NextConfig, layer_id: int, device: torch.device) -> None:
         super().__init__()
+        dtype = cfg.dtype
         self.layer_id = layer_id
         self.n_heads = cfg.index_n_heads
         self.head_dim = cfg.index_head_dim
@@ -788,16 +779,15 @@ class Glm5NextIndexer(nn.Module):
         self.index_kpool = cfg.index_kpool
         self.index_kpool_compress = cfg.index_kpool_compress
         self.index_kpool_always_select_tail = cfg.index_kpool_always_select_tail
-        self._uses_npu_compressed_tail = (
-            cfg.requires_kpool_tail_cache
-            if cfg.requires_kpool_tail_cache is not None
-            else (
+        use_compressed_tail = cfg.requires_kpool_tail_cache
+        if use_compressed_tail is None:
+            use_compressed_tail = (
                 device.type in ("npu", "privateuseone")
                 and self.index_kpool > 1
                 and self.index_kpool_compress
                 and self.index_kpool_always_select_tail
             )
-        )
+        self._uses_npu_compressed_tail = use_compressed_tail
         self._update_compact_kpool = _load_compact_kpool_update_op() if self._uses_npu_compressed_tail else None
         self.softmax_scale = self.head_dim**-0.5
         self.wq_b = nn.Linear(cfg.q_lora_rank, self.n_heads * self.head_dim, bias=False)
@@ -1378,7 +1368,8 @@ class Glm5NextMlaAttention(Attention):
     supports_cp_nope_prefill: bool = True
     mla_index_context_builder = KPoolMlaIndexContextBuilder
 
-    def __init__(self, cfg: Glm5NextConfig, layer_id: int, dtype: torch.dtype, device: torch.device) -> None:
+    def __init__(self, cfg: Glm5NextConfig, layer_id: int, device: torch.device) -> None:
+        dtype = cfg.dtype
         super().__init__(
             num_heads=cfg.n_heads,
             num_kv_heads=cfg.n_kv_heads,
@@ -1392,8 +1383,7 @@ class Glm5NextMlaAttention(Attention):
         self.hidden_size = cfg.hidden_size
         tp = self.cfg.tp_size
         assert self.cfg.n_heads % tp == 0, f"n_heads {self.cfg.n_heads} not divisible by tp_size {tp}"
-        num_heads = self.cfg.n_heads // tp  # per-rank head count
-        self.num_heads_local = num_heads
+        self.num_heads_local = self.cfg.n_heads // tp
         self.q_lora_rank = cfg.q_lora_rank
         self.kv_lora_rank = cfg.kv_lora_rank
         self.qk_nope_head_dim = cfg.qk_nope_head_dim
@@ -1403,22 +1393,23 @@ class Glm5NextMlaAttention(Attention):
         self.scaling = self.qk_head_dim**-0.5
         self.eps = cfg.rms_norm_eps
         shared = cfg.indexer_shared(layer_id)
-        self.indexer = None if shared else Glm5NextIndexer(cfg, layer_id, dtype, device)
+        self.indexer = None if shared else Glm5NextIndexer(cfg, layer_id, device)
 
-        dev, dt = device, dtype
         # q_a_proj: replicated (hidden -> q_lora)
         self.q_a_proj = QLinear(
-            self.hidden_size, self.q_lora_rank, device=dev, dtype=dt, kind="static", bias=cfg.attention_bias
+            self.hidden_size, self.q_lora_rank, device=device, dtype=dtype, kind="static", bias=cfg.attention_bias
         )
         self.q_a_layernorm = RMSNorm(self.q_lora_rank, self.eps, dtype, device)
         # q_b_proj: column-parallel (out = num_heads_local * (qk_nope + qk_rope))
-        self.q_b_proj = QLinear(self.q_lora_rank, num_heads * self.qk_head_dim, device=dev, dtype=dt, kind="static")
+        self.q_b_proj = QLinear(
+            self.q_lora_rank, self.num_heads_local * self.qk_head_dim, device=device, dtype=dtype, kind="static"
+        )
         # kv_a: replicated (latent + rope)
         self.kv_a_proj_with_mqa = QLinear(
             self.hidden_size,
             self.kv_lora_rank + self.qk_rope_head_dim,
-            device=dev,
-            dtype=dt,
+            device=device,
+            dtype=dtype,
             kind="static",
             bias=cfg.attention_bias,
         )
@@ -1429,17 +1420,17 @@ class Glm5NextMlaAttention(Attention):
         # design §3)
         self.kv_b_proj = ColumnParallelLinear(
             self.kv_lora_rank,
-            num_heads * (self.qk_nope_head_dim + self.v_head_dim),
+            self.num_heads_local * (self.qk_nope_head_dim + self.v_head_dim),
             tp,
-            dtype=dt,
-            device=dev,
+            dtype=dtype,
+            device=device,
         )
         # o_proj: row-parallel + all_reduce (out = hidden_size)
         self.o_proj = QLinear(
-            num_heads * self.v_head_dim,
+            self.num_heads_local * self.v_head_dim,
             self.hidden_size,
-            device=dev,
-            dtype=dt,
+            device=device,
+            dtype=dtype,
             kind="static",
             row_parallel=True,
             bias=cfg.attention_bias,
@@ -1452,7 +1443,7 @@ class Glm5NextMlaAttention(Attention):
         self.register_buffer(
             "W_UK",
             torch.zeros(
-                num_heads,
+                self.num_heads_local,
                 self.qk_nope_head_dim,
                 self.kv_lora_rank,
                 dtype=dtype,
@@ -1463,7 +1454,7 @@ class Glm5NextMlaAttention(Attention):
         self.register_buffer(
             "W_UV",
             torch.zeros(
-                num_heads,
+                self.num_heads_local,
                 self.kv_lora_rank,
                 self.v_head_dim,
                 dtype=dtype,
@@ -1612,40 +1603,27 @@ class Glm5NextMlaAttention(Attention):
 # MLP (dense + MoE)
 # ---------------------------------------------------------------------------
 class Glm5NextMLP(nn.Module):
-    def __init__(
-        self,
-        cfg: Glm5NextConfig,
-        intermediate_size: int,
-        dtype: torch.dtype,
-        device: torch.device,
-        skip_tp_reduce: bool = False,
-        tp_override: int | None = None,
-    ) -> None:
+    def __init__(self, cfg: Glm5NextConfig, device: torch.device, *, shared: bool = False) -> None:
         super().__init__()
-        self.cfg = cfg
-        self.skip_tp_reduce = skip_tp_reduce
         self.swiglu_limit = cfg.swiglu_limit
-        # TP: column-parallel SwiGLU (gate_up sharded on the intermediate dim)
-        # + row-parallel down_proj (sharded on the input dim, summed via
-        # all_reduce_ in forward). At tp==1 inter_local == intermediate_size so
-        # the fp graph is byte-identical to the previous nn.Linear trio.
-        tp = cfg.tp_size if tp_override is None else tp_override
+        intermediate_size = cfg.moe_intermediate_size * cfg.n_shared_experts if shared else cfg.intermediate_size
+        tp = cast("int", cfg.moe_tp_size) if shared and cfg.expert_parallel_degree == 2 else cfg.tp_size
         if tp <= 0 or intermediate_size % tp:
             raise ValueError("MLP intermediate size must divide its tensor-parallel group")
-        self.tp_size = tp
+        self.reduce_output = tp > 1 and not shared
         inter_local = intermediate_size // tp
         self.gate_up_proj = QLinear(
             cfg.hidden_size,
             2 * inter_local,
             device=device,
-            dtype=dtype,
+            dtype=cfg.dtype,
             kind="dynamic",
         )
         self.down_proj = QLinear(
             inter_local,
             cfg.hidden_size,
             device=device,
-            dtype=dtype,
+            dtype=cfg.dtype,
             kind="dynamic",
             row_parallel=True,
         )
@@ -1661,14 +1639,14 @@ class Glm5NextMLP(nn.Module):
         gate = gate.clamp(min=None, max=self.swiglu_limit)
         up = up.clamp(min=-self.swiglu_limit, max=self.swiglu_limit)
         out = self.down_proj(F.silu(gate) * up)
-        if self.tp_size > 1 and not self.skip_tp_reduce:
+        if self.reduce_output:
             distributed.all_reduce_(out)
         return out
 
 
-def _local_expert_range(cfg: Glm5NextConfig, num_experts: int) -> tuple[int, int, int]:
+def _local_expert_range(cfg: Glm5NextConfig) -> tuple[int, int, int]:
     """Return (num_local, start, end) for this EP rank's routed experts."""
-    num_local = num_experts // cfg.ep_size
+    num_local = cfg.n_routed_experts // cfg.ep_size
     start = cfg.ep_rank * num_local
     return num_local, start, start + num_local
 
@@ -1683,9 +1661,7 @@ class Glm5NextExperts(nn.Module):
     def __init__(self, cfg: Glm5NextConfig, dtype: torch.dtype, device: torch.device) -> None:
         super().__init__()
         self.num_experts = cfg.n_routed_experts
-        self.num_local_experts, self.local_expert_start, self.local_expert_end = _local_expert_range(
-            cfg, self.num_experts
-        )
+        self.num_local_experts, self.local_expert_start, self.local_expert_end = _local_expert_range(cfg)
         self.swiglu_limit = cfg.swiglu_limit
         # Local shard of the expert intermediate (inter // tp).
         self.intermediate_dim = cfg.moe_intermediate_size // cfg.moe_tp_size
@@ -1939,7 +1915,6 @@ class Glm5NextMoE(nn.Module):
     def __init__(
         self,
         cfg: Glm5NextConfig,
-        dtype: torch.dtype,
         device: torch.device,
         *,
         comm_policy: Eplv2CommPolicy | None = None,
@@ -1951,9 +1926,7 @@ class Glm5NextMoE(nn.Module):
         self._comm_policy = comm_policy
         tp = cfg.moe_tp_size
         self.num_experts = cfg.n_routed_experts
-        self.num_local_experts, self.local_expert_start, self.local_expert_end = _local_expert_range(
-            cfg, self.num_experts
-        )
+        self.num_local_experts, self.local_expert_start, self.local_expert_end = _local_expert_range(cfg)
         self._ep_dispatch_group_info: tuple[str, int, int] | None = None
         self._shared_stream: torch.npu.Stream | None = None
         self.topk = cfg.num_experts_per_tok
@@ -1985,14 +1958,7 @@ class Glm5NextMoE(nn.Module):
         # alongside the int8 experts OOMs the 60GB card.
         self.experts: Optional[Glm5NextExperts] = None
 
-        self.shared_experts = Glm5NextMLP(
-            cfg,
-            cfg.moe_intermediate_size * cfg.n_shared_experts,
-            dtype,
-            device,
-            skip_tp_reduce=True,
-            tp_override=cfg.moe_tp_size if cfg.expert_parallel_degree == 2 else None,
-        )
+        self.shared_experts = Glm5NextMLP(cfg, device, shared=True)
 
     def process_weights_after_loading(self) -> None:
         """W8A8: transpose + NZ-format expert weights (ported from DeepseekV3MoE).
@@ -2266,7 +2232,7 @@ class Glm5NextHyperConnection(nn.Module):
     ``collapsed`` is the single-sequence input to feed the sublayer.
     """
 
-    def __init__(self, cfg: Glm5NextConfig, dtype: torch.dtype, device: torch.device) -> None:
+    def __init__(self, cfg: Glm5NextConfig, device: torch.device) -> None:
         super().__init__()
         self.hc_mult = cfg.hc_mult
         self.hc_sinkhorn_iters = cfg.hc_sinkhorn_iters
@@ -2328,31 +2294,34 @@ class Glm5NextHyperHead(nn.Module):
 # Decoder layer + model
 # ---------------------------------------------------------------------------
 class Glm5NextDecoderLayer(nn.Module):
+    self_attn: Glm5NextMlaAttention | Glm5NextKdaAttention
+    mlp: Glm5NextMoE | Glm5NextMLP
+
     def __init__(
         self,
         cfg: Glm5NextConfig,
         layer_id: int,
-        dtype: torch.dtype,
         device: torch.device,
         *,
         comm_policy: Eplv2CommPolicy | None = None,
     ) -> None:
         super().__init__()
+        dtype = cfg.dtype
         self.cfg = cfg
         self.layer_id: int = layer_id
         self.input_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype, device)
         if cfg.is_dsa(layer_id):
-            self.self_attn = Glm5NextMlaAttention(cfg, layer_id, dtype, device)
+            self.self_attn = Glm5NextMlaAttention(cfg, layer_id, device)
         else:
-            self.self_attn = Glm5NextKdaAttention(cfg, layer_id, dtype, device)
+            self.self_attn = Glm5NextKdaAttention(cfg, layer_id, device)
         self.post_attention_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype, device)
         if cfg.is_moe(layer_id):
-            self.mlp = Glm5NextMoE(cfg, dtype, device, comm_policy=comm_policy)
+            self.mlp = Glm5NextMoE(cfg, device, comm_policy=comm_policy)
         else:
-            self.mlp = Glm5NextMLP(cfg, cfg.intermediate_size, dtype, device)
+            self.mlp = Glm5NextMLP(cfg, device)
         # mHC residual sites (always on, per reference — `mhc` config is not consulted).
-        self.attn_hc = Glm5NextHyperConnection(cfg, dtype, device)
-        self.ffn_hc = Glm5NextHyperConnection(cfg, dtype, device)
+        self.attn_hc = Glm5NextHyperConnection(cfg, device)
+        self.ffn_hc = Glm5NextHyperConnection(cfg, device)
 
     def forward(
         self,
@@ -2486,8 +2455,9 @@ class Glm5NextDecoderLayer(nn.Module):
 
 
 class Glm5NextModel(nn.Module):
-    def __init__(self, cfg: Glm5NextConfig, dtype: torch.dtype, device: torch.device) -> None:
+    def __init__(self, cfg: Glm5NextConfig, device: torch.device) -> None:
         super().__init__()
+        dtype = cfg.dtype
         self.cfg = cfg
         if cfg.expert_parallel_degree == 2:
             self.execution_metadata_builders = (Glm5NextEplv2MetadataBuilder(cfg.dp_size, cfg.dp_rank),)
@@ -2515,7 +2485,7 @@ class Glm5NextModel(nn.Module):
             device=device,
         )
         self.layers = nn.ModuleList(
-            [Glm5NextDecoderLayer(cfg, i, dtype, device, comm_policy=self._comm_policy) for i in range(cfg.n_layers)]
+            [Glm5NextDecoderLayer(cfg, i, device, comm_policy=self._comm_policy) for i in range(cfg.n_layers)]
         )
         self.norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype, device)
         self.hc_head = Glm5NextHyperHead()
@@ -2665,9 +2635,12 @@ def _real_ckpt_aliases(name: str) -> list:
 class Glm5NextForCausalLM(PyModelBase):
     """glm5_next causal LM. Registered under model_type='glm5_next'."""
 
-    def __init__(self, config: dict, build_model: bool = True) -> None:
+    cfg: Glm5NextConfig
+    model_cls: ClassVar[type[Glm5NextModel | Glm5NextMtpModel]] = Glm5NextModel
+
+    def __init__(self, config: dict[str, Any], parallel_config: dict[str, Any], device: torch.device) -> None:
         super().__init__()
-        self.cfg = Glm5NextConfig.from_dict(config)
+        self.cfg = Glm5NextConfig.from_dict(config, parallel_config)
         for name, val in (
             ("n_heads", self.cfg.n_heads),
             ("intermediate_size", self.cfg.intermediate_size),
@@ -2676,26 +2649,22 @@ class Glm5NextForCausalLM(PyModelBase):
             ("hidden_size", self.cfg.hidden_size),
         ):
             assert val % self.cfg.tp_size == 0, f"{name} {val} not divisible by tp {self.cfg.tp_size}"
-        dtype = self.resolve_dtype(config.get("dtype") or config.get("torch_dtype"))
-        device = torch.device(config.get("device", "npu:0" if torch_npu else "cpu"))
-        self.dtype = dtype
         self.device = device
-        if build_model:
-            self.model = Glm5NextModel(self.cfg, dtype, device)
+        self.model = self.model_cls(self.cfg, self.device)
         self.lm_head = ColumnParallelLinear(
             self.cfg.hidden_size,
             self.cfg.vocab_size // self.cfg.tp_size,
             self.cfg.tp_size,
             gather_output=True,
-            dtype=dtype,
-            device=device,
+            dtype=self.cfg.dtype,
+            device=self.device,
         )
         # The layer projections are created without an explicit dtype (they
         # default to float32 on the target device); move AND cast the whole
         # graph to the target dtype/device so the engine matches the reference
         # (which runs .to(bf16) over the model). The KDA conv weights are included in
         # this cast — the reference's conv1d is also bf16 after .to(dtype).
-        self.to(device=device, dtype=dtype)
+        self.to(device=self.device, dtype=self.cfg.dtype)
 
     def forward(
         self, input_ids: torch.Tensor, position_ids: torch.Tensor, attention_mask: Optional[torch.Tensor] = None
@@ -2709,12 +2678,12 @@ class Glm5NextForCausalLM(PyModelBase):
         return self.lm_head(hidden)
 
     # -- weight loading ---------------------------------------------------
-    def load_weights(self, state_dicts: list, tp_rank: int, tp_size: int) -> None:
+    def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
         L = QLinearWeightLoader(
             self,
             state_dicts,
-            tp_size,
-            tp_rank,
+            self.cfg.tp_size,
+            self.cfg.tp_rank,
             name_aliases=lambda name: (name, *_real_ckpt_aliases(name)),
         )
 
@@ -2915,7 +2884,7 @@ class Glm5NextForCausalLM(PyModelBase):
             )
             # npu_grouped_matmul pairs BF16 activations with BF16 w2 scales and
             # FP16 activations with FP32 w2 scales.
-            w2_scale_dtype = torch.bfloat16 if self.dtype == torch.bfloat16 else torch.float32
+            w2_scale_dtype = torch.bfloat16 if self.cfg.dtype == torch.bfloat16 else torch.float32
             moe_mod.register_buffer(
                 "experts_w2_scale", torch.empty(num_local, hidden, 1, dtype=w2_scale_dtype, device=ref.device)
             )

@@ -39,7 +39,7 @@ class WorkerMemoryServer;
 class VmmKVPageAllocatorImpl;
 struct KVCacheMappingPlan;
 namespace runtime {
-struct Options;
+class Options;
 }
 
 // Coordinates the virtual-memory subsystem across workers, including shared

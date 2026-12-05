@@ -23,6 +23,8 @@ from typing import Protocol
 class _ParallelTopologyConfig(Protocol):
     """Config contract for the topology :meth:`ParallelLoadContext.from_config` reads."""
 
+    tp_rank: int
+    tp_size: int
     dp_rank: int
     dp_size: int
     moe_tp_rank: int
@@ -45,17 +47,10 @@ class ParallelLoadContext:
     ep_size: int = 1
 
     @classmethod
-    def from_config(
-        cls,
-        cfg: _ParallelTopologyConfig,
-        tp_rank: int,
-        tp_size: int,
-    ) -> ParallelLoadContext:
-        """Build from a model config: ``tp_rank``/``tp_size`` from the caller,
-        DP/MoE-TP/EP from ``cfg``."""
+    def from_config(cls, cfg: _ParallelTopologyConfig) -> ParallelLoadContext:
         return cls(
-            tp_rank=tp_rank,
-            tp_size=tp_size,
+            tp_rank=cfg.tp_rank,
+            tp_size=cfg.tp_size,
             dp_rank=cfg.dp_rank,
             dp_size=cfg.dp_size,
             moe_tp_rank=cfg.moe_tp_rank,

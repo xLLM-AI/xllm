@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Any
@@ -26,7 +27,7 @@ from xllm.python import distributed
 from xllm.python.layers.layernorm import RMSNorm
 from xllm.python.layers.qlinear import QLinear
 from xllm.python.model_executor.forward_context import LayerSynchronizer
-from xllm.python.model_loader import W8A8WeightLoader
+from xllm.python.model_loader import StateDictLike, W8A8WeightLoader
 from xllm.python.model_loader.module_loaders import load_w8a8_dynamic_projection
 from xllm.python.models.deepseek_v4 import (
     DeepseekV4Config,
@@ -61,8 +62,8 @@ class DeepseekV4DSparkConfig(DeepseekV4Config):
     markov_rank: int = 0
 
     @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> DeepseekV4DSparkConfig:
-        config = super().from_dict(d)
+    def from_dict(cls, d: dict[str, Any], parallel_config: dict[str, Any]) -> DeepseekV4DSparkConfig:
+        config = super().from_dict(d, parallel_config)
         target_layer_ids = d.get("dspark_target_layer_ids")
         if target_layer_ids is not None:
             config.n_layers = len(target_layer_ids)
@@ -87,10 +88,10 @@ class DeepseekV4DSparkModel(DeepseekV4Model):
     def __init__(
         self,
         cfg: DeepseekV4DSparkConfig,
-        dtype: torch.dtype,
         device: torch.device,
     ) -> None:
-        super().__init__(cfg, dtype, device)
+        dtype = cfg.dtype
+        super().__init__(cfg, device)
         self.main_proj = _DSparkQuantAwareLinear(
             cfg.hidden_size * cfg.n_layers,
             cfg.hidden_size,
@@ -146,12 +147,11 @@ class DeepseekV4DSparkForCausalLM(
 ):
     """DeepSeek-V4 DSpark draft calculator driven by the C++ worker."""
 
-    def __init__(self, config: dict[str, Any]) -> None:
-        cfg = DeepseekV4DSparkConfig.from_dict(config)
+    def __init__(self, config: dict[str, Any], parallel_config: dict[str, Any], device: torch.device) -> None:
+        cfg = DeepseekV4DSparkConfig.from_dict(config, parallel_config)
         if cfg.draft_vocab_size <= 0 or cfg.draft_vocab_size % cfg.tp_size:
             raise ValueError("draft_vocab_size must be positive and divisible by tp_size")
-        dtype = self.resolve_dtype(config.get("dtype") or config.get("torch_dtype"))
-        device = torch.device(config.get("device", "npu:0"))
+        dtype = cfg.dtype
         DSparkForCausalLMBase.__init__(
             self,
             vocab_size=cfg.vocab_size,
@@ -161,7 +161,7 @@ class DeepseekV4DSparkForCausalLM(
             device=device,
         )
         self.cfg = cfg
-        self.model = DeepseekV4DSparkModel(cfg, dtype, device)
+        self.model = DeepseekV4DSparkModel(cfg, device)
         self.lm_head = _DSparkQuantAwareLinear(
             cfg.hidden_size,
             cfg.draft_vocab_size // cfg.tp_size,
@@ -223,8 +223,7 @@ class DeepseekV4DSparkForCausalLM(
         )
         linear.process_weights_after_loading()
 
-    def load_weights(self, state_dicts: list, tp_rank: int, tp_size: int) -> None:
-        del tp_rank, tp_size
+    def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
         loader = W8A8WeightLoader(
             self,
             state_dicts,

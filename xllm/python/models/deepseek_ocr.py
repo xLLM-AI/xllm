@@ -70,16 +70,12 @@ from xllm.python.model_executor.forward_context import record_layer_event
 from xllm.python.model_loader import (
     ParallelLoadContext,
     ScopedWeightLoader,
+    StateDictLike,
     gqa_head_split,
     load_causal_lm_weights,
     load_gqa_fused_attention,
 )
 from xllm.python.models.base import MultimodalEmbeddings, PyModelBase
-
-
-def _queries(view_size: int, patch_size: int, downsample_ratio: int) -> int:
-    """Tokens per grid edge for an ``view_size`` input (HF: 16/4 constants)."""
-    return math.ceil((view_size // patch_size) / downsample_ratio)
 
 
 @dataclass
@@ -112,14 +108,7 @@ class DeepseekOCRConfig:
     n_group: int = 1
     topk_group: int = 1
     image_token_id: int = 128815
-    # Vision constants: the SAM/CLIP geometry is fixed by the checkpoint (HF
-    # hardcodes it in deepencoder.py's build_sam_vit_b / build_clip_l too, the
-    # config.json vision_config.width block is unused). Only the view sizes
-    # are configurable (Gundam recipe default: 1024 global / 640 crops).
-    mm_image_base_size: int = 1024
-    mm_image_size: int = 640
-    mm_patch_size: int = 16
-    mm_downsample_ratio: int = 4
+    dtype: torch.dtype = torch.bfloat16
     tp_size: int = 1
     tp_rank: int = 0
     dp_size: int = 1
@@ -130,8 +119,22 @@ class DeepseekOCRConfig:
     ep_rank: int = 0
 
     @classmethod
-    def from_dict(cls, d: dict) -> DeepseekOCRConfig:
-        kwargs = {f.name: d[f.name] for f in fields(cls) if d.get(f.name) is not None}
+    def from_dict(cls, d: dict[str, Any], parallel_config: dict[str, Any]) -> DeepseekOCRConfig:
+        parallel_fields = (
+            "tp_size",
+            "tp_rank",
+            "dp_size",
+            "dp_rank",
+            "ep_size",
+            "ep_rank",
+            "moe_tp_size",
+            "moe_tp_rank",
+        )
+        kwargs: dict[str, Any] = {}
+        for f in fields(cls):
+            config = parallel_config if f.name in parallel_fields else d
+            if (value := config.get(f.name)) is not None:
+                kwargs[f.name] = value
         for name, key in (
             ("n_layers", "num_hidden_layers"),
             ("n_heads", "num_attention_heads"),
@@ -139,6 +142,7 @@ class DeepseekOCRConfig:
         ):
             if name not in kwargs and d.get(key) is not None:
                 kwargs[name] = d[key]
+        kwargs["dtype"] = PyModelBase.resolve_dtype(d)
         cfg = cls(**kwargs)
         if "n_kv_heads" not in kwargs:
             cfg.n_kv_heads = cfg.n_heads
@@ -147,10 +151,6 @@ class DeepseekOCRConfig:
         if cfg.shared_expert_intermediate_size == 0:
             cfg.shared_expert_intermediate_size = cfg.moe_intermediate_size * cfg.n_shared_experts
         return cfg
-
-    def head_split(self) -> tuple[int, int]:
-        """Per-rank ``(num_heads, num_kv_heads)``."""
-        return gqa_head_split(self.n_heads, self.n_kv_heads, self.tp_size)
 
 
 # ---------------------------------------------------------------------------
@@ -501,12 +501,9 @@ class ClipFeedForward(nn.Module):
         self.fc1 = nn.Linear(dim, hidden_dim, bias=True)
         self.fc2 = nn.Linear(hidden_dim, dim, bias=True)
 
-    @staticmethod
-    def _quick_gelu(x: torch.Tensor) -> torch.Tensor:
-        return x * torch.sigmoid(1.702 * x)
-
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.fc2(self._quick_gelu(self.fc1(x)))
+        hidden = self.fc1(x)
+        return cast("torch.Tensor", self.fc2(hidden * torch.sigmoid(1.702 * hidden)))
 
 
 class ClipBlock(nn.Module):
@@ -607,41 +604,15 @@ class DeepseekVisionModel(nn.Module):
         features = torch.cat((clip_out[:, 1:], sam_out.flatten(2).permute(0, 2, 1)), dim=-1)
         return self.projector(features)
 
-    def _grid_tokens(self, tokens: torch.Tensor, rows: int, cols: int, dim: int) -> torch.Tensor:
-        """Reshape a ``(R, C, dim)`` grid to ``R * (C + 1)`` rows, appending
-        an ``image_newline`` embedding at the end of every row (HF layout)."""
-        grid = tokens.reshape(rows, cols, dim)
-        grid = torch.cat([grid, self.image_newline[None, None, :].expand(rows, 1, dim)], dim=1)
-        return grid.reshape(-1, dim)
-
-    def _crop_grid_tokens(
-        self,
-        tokens: torch.Tensor,
-        wc: int,
-        hc: int,
-        q: int,
-        dim: int,
-    ) -> torch.Tensor:
-        """Crop grid with HF's row-interleaved reshape.
-
-        ``tokens`` are the per-crop token grids in crop emission order
-        (row-major over the ``(hc, wc)`` crop grid). HF reorders them as
-        ``view(hc, wc, q, q).permute(0, 2, 1, 3, 4).reshape(hc*q, wc*q)``
-        so that output row ``r`` concatenates crop-row ``r // q`` of every
-        crop column — a simple ``view`` would keep whole crops contiguous
-        and scramble the layout.
-        """
-        grid = tokens.reshape(hc, wc, q, q, dim)
-        grid = grid.permute(0, 2, 1, 3, 4).reshape(hc * q, wc * q, dim)
-        return self._grid_tokens(grid, hc * q, wc * q, dim)
+    def _grid_tokens(self, grid: torch.Tensor) -> torch.Tensor:
+        rows, _, dim = grid.shape
+        return torch.cat((grid, self.image_newline[None, None, :].expand(rows, 1, dim)), dim=1).reshape(-1, dim)
 
     def encode(
         self,
         pixel_values: torch.Tensor,
         pixel_values_crops: torch.Tensor | None,
         image_spatial_crop: torch.Tensor,
-        base_size: int,
-        crop_size: int,
     ) -> torch.Tensor:
         """All images of the batch in one pass.
 
@@ -656,48 +627,36 @@ class DeepseekVisionModel(nn.Module):
             ``(total_tokens, hidden)`` embeddings concatenated in image order.
         """
         pixel_values = pixel_values.to(dtype=self.dtype, device=self.device)
-        if pixel_values_crops is not None:
-            pixel_values_crops = pixel_values_crops.to(dtype=self.dtype, device=self.device)
-
-        num_images = pixel_values.shape[0]
-        global_tokens = self._refine(pixel_values)  # (N, q_base^2, hidden)
-
-        crops_per_image = [0] * num_images
-        if pixel_values_crops is not None:
-            for i in range(num_images):
-                wc = int(image_spatial_crop[i][0])
-                hc = int(image_spatial_crop[i][1])
-                crops_per_image[i] = wc * hc if (wc > 1 or hc > 1) else 0
-        num_crops = sum(crops_per_image)
-        crop_tokens: torch.Tensor | None = None
-        if num_crops > 0:
-            crop_tokens = self._refine(pixel_values_crops)  # (M, q^2, hidden)
-
-        q_base = _queries(base_size, 16, 4)
-        q_crop = _queries(crop_size, 16, 4)
-        dim = global_tokens.shape[-1]
-        # Batched global grids: every image contributes q_base * (q_base + 1)
-        # rows (grid + trailing newline per row).
-        global_rows = self._grid_tokens(global_tokens, num_images * q_base, q_base, dim)
-        sep_rows = self.view_seperator[None, :].expand(num_images, dim)
+        global_tokens = self._refine(pixel_values)
+        num_images, patches_per_image, dim = global_tokens.shape
+        q_base = math.isqrt(patches_per_image)
+        global_rows = self._grid_tokens(global_tokens.reshape(num_images * q_base, q_base, dim))
+        global_length = q_base * (q_base + 1)
+        crop_shapes = (
+            [(int(tiles_wide), int(tiles_high)) for tiles_wide, tiles_high in image_spatial_crop.cpu()]
+            if pixel_values_crops is not None
+            else [(1, 1)] * num_images
+        )
+        crop_tokens = None
+        q_crop = 0
+        if pixel_values_crops is not None and any(wc > 1 or hc > 1 for wc, hc in crop_shapes):
+            crop_tokens = self._refine(pixel_values_crops.to(dtype=self.dtype, device=self.device))
+            q_crop = math.isqrt(crop_tokens.size(1))
 
         parts: list[torch.Tensor] = []
+        separator = self.view_seperator[None, :]
         crop_offset = 0
-        for i in range(num_images):
-            # Local (crops) rows first, then global rows, then the separator —
-            # the HF masked_scatter order (see module docstring).
-            n_crops = crops_per_image[i]
-            if n_crops > 0:
-                wc = int(image_spatial_crop[i][0])
-                hc = int(image_spatial_crop[i][1])
+        for i, (wc, hc) in enumerate(crop_shapes):
+            if crop_tokens is not None and (wc > 1 or hc > 1):
+                n_crops = wc * hc
                 rows = crop_tokens[crop_offset : crop_offset + n_crops]
                 crop_offset += n_crops
-                parts.append(self._crop_grid_tokens(rows, wc, hc, q_crop, dim))
-            parts.append(global_rows[i * q_base * (q_base + 1) : (i + 1) * q_base * (q_base + 1)])
-            parts.append(sep_rows[i : i + 1])
+                grid = rows.reshape(hc, wc, q_crop, q_crop, dim).permute(0, 2, 1, 3, 4)
+                parts.append(self._grid_tokens(grid.reshape(hc * q_crop, wc * q_crop, dim)))
+            parts.extend((global_rows[i * global_length : (i + 1) * global_length], separator))
         return torch.cat(parts, dim=0)
 
-    def load_weights(self, state_dicts: list, tp_rank: int) -> None:
+    def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
         """All vision weights are replicated (no tensor parallelism).
 
         Parameter names under this module (``sam_model.*``, ``vision_model.*``,
@@ -719,11 +678,11 @@ class DeepseekVisionModel(nn.Module):
 class DeepseekOCRAttention(nn.Module):
     """Plain MHA with standard 1-D RoPE (no q/k norm, no bias)."""
 
-    def __init__(self, cfg: DeepseekOCRConfig, layer_id: int, dtype: torch.dtype, device: torch.device) -> None:
+    def __init__(self, cfg: DeepseekOCRConfig, layer_id: int, device: torch.device) -> None:
         super().__init__()
-        self.layer_id = layer_id
+        dtype = cfg.dtype
         self._use_fused_rope = kernels.has_fused_qk_rotary(cfg.head_dim, dtype, device)
-        num_heads, num_kv_heads = cfg.head_split()
+        num_heads, num_kv_heads = gqa_head_split(cfg.n_heads, cfg.n_kv_heads, cfg.tp_size)
         tp = cfg.tp_size
         self.num_heads = num_heads
         self.num_kv_heads = num_kv_heads
@@ -797,8 +756,9 @@ class DeepseekMoE(nn.Module):
     attention and lm_head tensor parallelism are unaffected.
     """
 
-    def __init__(self, cfg: DeepseekOCRConfig, dtype: torch.dtype, device: torch.device) -> None:
+    def __init__(self, cfg: DeepseekOCRConfig, device: torch.device) -> None:
         super().__init__()
+        dtype = cfg.dtype
         if cfg.dp_size > 1 or cfg.moe_tp_size > 1 or cfg.ep_size > 1:
             raise NotImplementedError("deepseek_ocr MoE currently supports dp=moe_tp=ep=1 only")
         if cfg.scoring_func != "softmax" or cfg.norm_topk_prob:
@@ -872,18 +832,17 @@ class DeepseekOCRDecoderLayer(nn.Module):
         self,
         cfg: DeepseekOCRConfig,
         layer_id: int,
-        dtype: torch.dtype,
         device: torch.device,
     ) -> None:
         super().__init__()
-        self.layer_id = layer_id
+        dtype = cfg.dtype
         self.input_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
-        self.self_attn = DeepseekOCRAttention(cfg, layer_id, dtype, device)
+        self.self_attn = DeepseekOCRAttention(cfg, layer_id, device)
         self.post_attention_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
         if layer_id < cfg.first_k_dense_replace:
             self.mlp: Any = GatedMLP(cfg.hidden_size, cfg.intermediate_size, cfg.tp_size, dtype, device)
         else:
-            self.mlp = DeepseekMoE(cfg, dtype, device)
+            self.mlp = DeepseekMoE(cfg, device)
 
     def forward(
         self,
@@ -914,8 +873,9 @@ class DeepseekOCRDecoderLayer(nn.Module):
 
 
 class DeepseekOCRModel(nn.Module):
-    def __init__(self, cfg: DeepseekOCRConfig, dtype: torch.dtype, device: torch.device) -> None:
+    def __init__(self, cfg: DeepseekOCRConfig, device: torch.device) -> None:
         super().__init__()
+        dtype = cfg.dtype
         self._use_fused_rope = kernels.has_fused_qk_rotary(cfg.head_dim, dtype, device)
         tp = cfg.tp_size
         if tp <= 0 or cfg.hidden_size % tp != 0:
@@ -932,7 +892,7 @@ class DeepseekOCRModel(nn.Module):
         )
         self.layers = cast(
             "Sequence[DeepseekOCRDecoderLayer]",
-            nn.ModuleList(DeepseekOCRDecoderLayer(cfg, i, dtype, device) for i in range(cfg.n_layers)),
+            nn.ModuleList(DeepseekOCRDecoderLayer(cfg, i, device) for i in range(cfg.n_layers)),
         )
         self.norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
 
@@ -963,18 +923,15 @@ class DeepseekOCRForCausalLM(PyModelBase):
     """DeepSeek-OCR for the Python model executor (``--backend=vlm
     --model_impl=python``)."""
 
-    def __init__(self, config: dict) -> None:
+    def __init__(self, config: dict[str, Any], parallel_config: dict[str, Any], device: torch.device) -> None:
         super().__init__()
-        self.cfg = DeepseekOCRConfig.from_dict(config)
+        self.cfg = DeepseekOCRConfig.from_dict(config, parallel_config)
         cfg = self.cfg
-        dtype = self.resolve_dtype(config.get("dtype") or config.get("torch_dtype"))
-        device = torch.device(config.get("device", "cuda"))
+        dtype = cfg.dtype
         self.image_token_id = cfg.image_token_id
-        self.base_size = cfg.mm_image_base_size
-        self.crop_size = cfg.mm_image_size
 
         self.vision_model = DeepseekVisionModel(cfg.hidden_size, dtype, device)
-        self.model = DeepseekOCRModel(cfg, dtype=dtype, device=device)
+        self.model = DeepseekOCRModel(cfg, device)
         self.lm_head = ColumnParallelLinear(
             cfg.hidden_size,
             cfg.vocab_size // cfg.tp_size,
@@ -995,8 +952,6 @@ class DeepseekOCRForCausalLM(PyModelBase):
             inputs["pixel_values"],
             inputs.get("pixel_values_crops"),
             inputs["image_spatial_crop"],
-            self.base_size,
-            self.crop_size,
         )
 
     def get_input_embeddings(
@@ -1016,9 +971,9 @@ class DeepseekOCRForCausalLM(PyModelBase):
                 inputs_embeds[mask] = image_embeds.to(inputs_embeds.dtype)
         return MultimodalEmbeddings(inputs_embeds)
 
-    def load_weights(self, state_dicts: list, tp_rank: int, tp_size: int) -> None:
-        self.vision_model.load_weights(state_dicts, tp_rank)
-        context = ParallelLoadContext.from_config(self.cfg, tp_rank, tp_size)
+    def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
+        self.vision_model.load_weights(state_dicts)
+        context = ParallelLoadContext.from_config(self.cfg)
         all_weights = ScopedWeightLoader(state_dicts, src_prefixes=("model.", ""))
         load_causal_lm_weights(
             self.model,

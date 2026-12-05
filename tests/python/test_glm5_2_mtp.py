@@ -15,7 +15,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
@@ -23,8 +23,10 @@ import torch.nn as nn
 
 pytest.importorskip("torch_npu")
 
+from tests.python.model_config_test_utils import split_parallel_config
 from xllm.python.model_executor.forward_context import ForwardContext, forward_context
 from xllm.python.models import deepseek_v32, glm5_2_mtp
+from xllm.python.models.glm5_2 import Glm52Config
 
 
 def _config(**overrides) -> dict:
@@ -60,7 +62,6 @@ def _config(**overrides) -> dict:
         "ep_size": 1,
         "ep_rank": 0,
         "dtype": "float32",
-        "device": "cpu",
     }
     config.update(overrides)
     return config
@@ -69,20 +70,23 @@ def _config(**overrides) -> dict:
 @pytest.mark.parametrize("rank", range(4))
 def test_glm_mtp_dp_experts_use_cross_dp_moe_tp(rank: int) -> None:
     draft = glm5_2_mtp.Glm52MtpForCausalLM(
-        _config(
-            tp_size=2,
-            tp_rank=rank % 2,
-            dp_size=2,
-            dp_rank=rank // 2,
-            world_size=4,
-            moe_tp_size=4,
-            moe_tp_rank=rank,
-            n_routed_experts=8,
-            n_shared_experts=1,
-            moe_intermediate_size=8,
-            mlp_layer_types=["moe"],
-            first_k_dense_replace=0,
-        )
+        *split_parallel_config(
+            _config(
+                tp_size=2,
+                tp_rank=rank % 2,
+                dp_size=2,
+                dp_rank=rank // 2,
+                world_size=4,
+                moe_tp_size=4,
+                moe_tp_rank=rank,
+                n_routed_experts=8,
+                n_shared_experts=1,
+                moe_intermediate_size=8,
+                mlp_layer_types=["moe"],
+                first_k_dense_replace=0,
+            )
+        ),
+        torch.device("cpu"),
     )
     moe = draft.model.layers[0].mlp
     assert moe.num_local_experts == 8
@@ -105,12 +109,6 @@ class _SelectTokenEmbedding(nn.Module):
 class _ScaleNorm(nn.Module):
     def forward(self, hidden: torch.Tensor) -> torch.Tensor:
         return hidden * 2
-
-
-class _NormBody(glm5_2_mtp.Glm52MtpModel):
-    def __init__(self) -> None:
-        nn.Module.__init__(self)
-        self.norm = _ScaleNorm()
 
 
 class _DecoderLayer(nn.Module):
@@ -164,31 +162,27 @@ def _mtp_body() -> tuple[glm5_2_mtp.Glm52MtpModel, _DecoderLayer]:
 
 
 def test_mtp_constructor_defers_shared_target_modules() -> None:
-    draft = glm5_2_mtp.Glm52MtpForCausalLM(_config())
+    draft = glm5_2_mtp.Glm52MtpForCausalLM(*split_parallel_config(_config()), torch.device("cpu"))
 
     assert draft.lm_head is None
     assert draft.model.embed_tokens is None
 
-    target_lm_head = nn.Linear(4, 32, bias=False)
-    target_embedding = nn.Embedding(32, 16)
-    draft.lm_head = target_lm_head
-    draft.model.embed_tokens = target_embedding
-
-    assert draft.lm_head is target_lm_head
-    assert draft.model.embed_tokens is target_embedding
-
 
 def test_mtp_builds_fallback_indexer_for_pattern_shared_layers() -> None:
-    draft = glm5_2_mtp.Glm52MtpForCausalLM(_config(indexer_types=None, index_topk_pattern="S"))
+    draft = glm5_2_mtp.Glm52MtpForCausalLM(
+        *split_parallel_config(_config(indexer_types=None, index_topk_pattern="S")), torch.device("cpu")
+    )
 
     assert draft.cfg.indexer_types == ["shared"]
     assert draft.model.layers[0].self_attn.indexer is not None
 
 
 def test_glm53_reads_rope_theta_from_rope_parameters() -> None:
-    cfg = glm5_2_mtp.Glm52Config.from_dict(
-        _config(
-            rope_parameters={"rope_theta": 8_000_000, "rope_type": "default"},
+    cfg = Glm52Config.from_dict(
+        *split_parallel_config(
+            _config(
+                rope_parameters={"rope_theta": 8_000_000, "rope_type": "default"},
+            )
         )
     )
 
@@ -196,12 +190,14 @@ def test_glm53_reads_rope_theta_from_rope_parameters() -> None:
 
 
 def test_mtp_ignores_target_layer_metadata_with_mismatched_depth() -> None:
-    cfg = glm5_2_mtp.Glm52Config.from_dict(
-        _config(
-            first_k_dense_replace=0,
-            indexer_types=["full", "shared"],
-            mlp_layer_types=["dense", "dense"],
-            index_topk_pattern="",
+    cfg = Glm52Config.from_dict(
+        *split_parallel_config(
+            _config(
+                first_k_dense_replace=0,
+                indexer_types=["full", "shared"],
+                mlp_layer_types=["dense", "dense"],
+                index_topk_pattern="",
+            )
         )
     )
 
@@ -215,10 +211,7 @@ def test_mtp_reuses_external_topk_and_emits_fallback_topk() -> None:
     positions = torch.tensor([1, 2])
     external_topk = torch.tensor([[[3, 4]], [[5, 6]]], dtype=torch.int32)
 
-    with (
-        forward_context(ForwardContext(None, torch.device("cpu"), None, [], cp_context=None)),
-        patch.object(glm5_2_mtp, "record_layer_event"),
-    ):
+    with forward_context(ForwardContext(MagicMock(), torch.device("cpu"), MagicMock(), [])):
         _, _, reused_topk = body(input_ids, positions, mtp_topk_indices=external_topk)
         _, _, fallback_topk = body(input_ids, positions)
 
@@ -233,27 +226,11 @@ def test_mtp_masks_position_zero_token_embedding() -> None:
     input_ids = torch.tensor([5, 6])
     positions = torch.tensor([0, 1])
 
-    with (
-        forward_context(ForwardContext(None, torch.device("cpu"), None, [], cp_context=None)),
-        patch.object(glm5_2_mtp, "record_layer_event"),
-    ):
+    with forward_context(ForwardContext(MagicMock(), torch.device("cpu"), MagicMock(), [])):
         hidden, _, _ = body(input_ids, positions)
 
     assert torch.equal(hidden[0], torch.zeros(2))
     assert torch.equal(hidden[1], torch.full((2,), 6.0))
-
-
-def test_mtp_load_rejects_missing_required_weights() -> None:
-    draft = glm5_2_mtp.Glm52MtpForCausalLM(_config())
-
-    with (
-        patch.object(glm5_2_mtp.Glm52ForCausalLM, "load_weights"),
-        pytest.raises(
-            KeyError,
-            match="missing required MTP weight",
-        ),
-    ):
-        draft.load_weights([], tp_rank=0, tp_size=1)
 
 
 def test_mtp_body_normalizes_recurrent_hidden_once_for_logits_and_recycle() -> None:
@@ -267,14 +244,13 @@ def test_mtp_body_normalizes_recurrent_hidden_once_for_logits_and_recycle() -> N
     body.eh_proj = PreviousHidden()
     draft = glm5_2_mtp.Glm52MtpForCausalLM.__new__(glm5_2_mtp.Glm52MtpForCausalLM)
     nn.Module.__init__(draft)
-    draft.cfg = glm5_2_mtp.Glm52Config.from_dict(_config())
+    draft.cfg = Glm52Config.from_dict(*split_parallel_config(_config()))
     body.cfg = draft.cfg
     draft.model = body
     draft.lm_head = nn.Identity()
     previous = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
     with (
-        forward_context(ForwardContext(None, torch.device("cpu"), None, [], cp_context=None)),
-        patch.object(glm5_2_mtp, "record_layer_event"),
+        forward_context(ForwardContext(MagicMock(), torch.device("cpu"), MagicMock(), [])),
         patch.object(body.norm, "forward", wraps=body.norm.forward) as norm,
     ):
         first, _, _ = body(torch.tensor([1, 2]), torch.tensor([5, 6]), previous)
@@ -314,8 +290,7 @@ def test_mtp_prepares_fresh_coefficients_for_full_and_reuse_steps() -> None:
     topk = None
     positions_by_step = [torch.tensor([0, 1]), torch.tensor([7, 7]), torch.tensor([15, 2])]
     with (
-        forward_context(ForwardContext(None, torch.device("cpu"), None, [], cp_context=None)),
-        patch.object(glm5_2_mtp, "record_layer_event"),
+        forward_context(ForwardContext(MagicMock(), torch.device("cpu"), MagicMock(), [])),
         patch.object(body.rotary, "forward", wraps=body.rotary.forward) as prepare,
     ):
         for positions in positions_by_step:
@@ -354,7 +329,6 @@ def test_attn_dp_mtp_keeps_reused_topk_local_and_returns_owner_hidden() -> None:
                 layer_caches=[],
             )
         ),
-        patch.object(glm5_2_mtp, "record_layer_event"),
         patch("xllm.python.models.glm5_2.distributed.all_gather", side_effect=gather),
     ):
         hidden, _, topk = body(torch.tensor([1, 2]), torch.tensor([1, 2]), mtp_topk_indices=external_topk)
@@ -365,22 +339,6 @@ def test_attn_dp_mtp_keeps_reused_topk_local_and_returns_owner_hidden() -> None:
     torch.testing.assert_close(hidden, torch.tensor([[1.0, 1.0], [2.0, 2.0]]))
 
 
-def test_mtp_greedy_head_preserves_normalization_and_hidden() -> None:
-    from xllm.python.layers.linear import ColumnParallelLinear
-
-    draft = glm5_2_mtp.Glm52MtpForCausalLM.__new__(glm5_2_mtp.Glm52MtpForCausalLM)
-    nn.Module.__init__(draft)
-    draft.model = _NormBody()
-    draft.lm_head = ColumnParallelLinear(2, 3, 1, gather_output=True, bias=True)
-    with torch.no_grad():
-        draft.lm_head.weight.copy_(torch.tensor([[1.0, 0.0], [0.0, 1.0], [-1.0, -1.0]]))
-        draft.lm_head.bias.copy_(torch.tensor([1.5, 0.0, 0.0]))
-    hidden = torch.tensor([[1.0, 2.0], [3.0, 4.0], [-2.0, -1.0]])
-    saved = hidden.clone()
-    assert torch.equal(draft.compute_greedy_tokens(hidden), draft.compute_logits(hidden, None).argmax(-1))
-    assert torch.equal(hidden, saved)
-
-
 def test_mtp_rope_is_shared_across_layers_and_refreshes_positions() -> None:
     body, first = _mtp_body()
     second = _DecoderLayer()
@@ -388,7 +346,6 @@ def test_mtp_rope_is_shared_across_layers_and_refreshes_positions() -> None:
     body._reuse_topk_by_layer = (False, False)
     with (
         patch.object(glm5_2_mtp, "get_forward_context", return_value=SimpleNamespace(cp_context=None)),
-        patch.object(glm5_2_mtp, "record_layer_event"),
         patch.object(body.rotary, "forward", wraps=body.rotary.forward) as prepare,
     ):
         for positions in (torch.tensor([1, 2]), torch.tensor([7, 9])):

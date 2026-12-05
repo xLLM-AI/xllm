@@ -209,12 +209,15 @@ class Qwen2AttentionTest : public ::testing::Test {
       metadata.block_table = MakeBlockTable(batch_size, seq_len);
     }
 
-    metadata.max_query_len = (is_prefill || is_chunked_prefill) ? seq_len : 1;
+    metadata.set_query_lengths(std::vector<int32_t>(
+        batch_size, (is_prefill || is_chunked_prefill) ? seq_len : 1));
     metadata.max_seq_len = max_seq_len;
     metadata.total_kv_len = batch_size * seq_len;
     metadata.compute_dtype = "half";
-    metadata.is_prefill = is_prefill && !is_chunked_prefill;
-    metadata.is_chunked_prefill = is_chunked_prefill;
+    metadata.batch_forward_type = is_chunked_prefill
+                                      ? BatchForwardType::CHUNKED_PREFILL
+                                  : is_prefill ? BatchForwardType::PREFILL
+                                               : BatchForwardType::DECODE;
     metadata.is_dummy = false;
 
     return metadata;
@@ -344,11 +347,10 @@ TEST_F(Qwen2AttentionTest, MixedSequenceLengthTest) {
   metadata.kv_seq_lens = torch::tensor(seq_lens, options_int);
   metadata.block_table = torch::zeros({seq_lens_size, 1}, options_int);
   metadata.slot_mapping = torch::arange(0, total_tokens, options_int);
-  metadata.max_query_len = *std::max_element(seq_lens.begin(), seq_lens.end());
+  metadata.set_query_lengths(seq_lens);
   metadata.max_seq_len = model_args_.max_position_embeddings();
   metadata.compute_dtype = "half";
-  metadata.is_prefill = true;
-  metadata.is_chunked_prefill = false;
+  metadata.batch_forward_type = BatchForwardType::PREFILL;
   metadata.is_dummy = false;
 
   auto output = qwen2_attention(positions, hidden_states, metadata, kv_cache_);
@@ -595,12 +597,12 @@ TEST_F(Qwen2AttentionTest, QuantizedKVCacheChunkedPrefillTest) {
       torch::full({batch_size}, history_len, options_int);
   history_metadata.block_table =
       torch::zeros({batch_size, num_blocks_per_req}, options_int);
-  history_metadata.max_query_len = history_len;
+  history_metadata.set_query_lengths(
+      std::vector<int32_t>(batch_size, history_len));
   history_metadata.max_seq_len = max_seq_len;
   history_metadata.total_kv_len = batch_size * history_len;
   history_metadata.compute_dtype = "half";
-  history_metadata.is_prefill = true;
-  history_metadata.is_chunked_prefill = false;
+  history_metadata.batch_forward_type = BatchForwardType::PREFILL;
   history_metadata.is_dummy = false;
 
   auto history_output = qwen2_attention(history_positions,
@@ -636,12 +638,11 @@ TEST_F(Qwen2AttentionTest, QuantizedKVCacheChunkedPrefillTest) {
   metadata.block_table =
       torch::arange(batch_size * num_blocks_per_req, options_int)
           .reshape({batch_size, num_blocks_per_req});
-  metadata.max_query_len = chunk_len;
+  metadata.set_query_lengths(std::vector<int32_t>(batch_size, chunk_len));
   metadata.max_seq_len = max_seq_len;
   metadata.total_kv_len = batch_size * total_seq_len;
   metadata.compute_dtype = "half";
-  metadata.is_prefill = false;
-  metadata.is_chunked_prefill = true;
+  metadata.batch_forward_type = BatchForwardType::CHUNKED_PREFILL;
   metadata.is_dummy = false;
 
   // First forward

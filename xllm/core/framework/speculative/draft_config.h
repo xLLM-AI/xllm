@@ -16,10 +16,9 @@ limitations under the License.
 
 #pragma once
 
-#include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
-#include <vector>
 
 #include "core/framework/model_loader/hf_model_args.h"
 
@@ -31,8 +30,8 @@ ModelArgsAdapter build_draft_model_args_adapter(std::string_view algorithm,
 void apply_block_diffusion_target_config(ModelArgs& args,
                                          const std::string& draft_model_path);
 
-// Returns zero-based post-layer capture indices from a draft checkpoint.
-std::vector<int32_t> read_capture_layer_ids(
-    const std::string& model_weights_path);
+ModelArgsAdapter build_target_model_args_adapter(
+    std::string_view algorithm,
+    const std::optional<std::string>& draft_model_path);
 
 }  // namespace xllm

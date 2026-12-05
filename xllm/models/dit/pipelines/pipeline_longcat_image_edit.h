@@ -392,9 +392,6 @@ class LongCatImageEditPipelineImpl : public torch::nn::Module {
     } else {
       img = img.clamp(0.0f, 255.0f);
     }
-    std::vector<torch::Tensor> pixel_values_list;
-    std::vector<torch::Tensor> image_grid_thw_list;
-
     std::vector<MMDataItem> mm_items;
 
     CHECK(vl_image_processor_.process({img}, mm_items))
@@ -791,27 +788,8 @@ class LongCatImageEditPipelineImpl : public torch::nn::Module {
       const torch::Tensor& positions,
       const torch::Tensor& attention_mask,
       std::optional<MMBatchData> mm_data_opt = std::nullopt) {
-    VlmModelParams params;
-
-    int64_t actual_seq_len;
-    if (positions.dim() == 2) {
-      actual_seq_len = positions.size(1);
-    } else if (positions.dim() == 1) {
-      actual_seq_len = positions.size(0);
-    } else {
-      actual_seq_len = positions.numel();
-    }
-
-    if (actual_seq_len > 0) {
-      params.meta.q_max_seq_len = actual_seq_len;
-      params.meta.kv_max_seq_len = actual_seq_len;
-      auto per_seq_lens =
-          torch::tensor({static_cast<int32_t>(actual_seq_len)}, torch::kInt)
-              .to(tokens.device());
-      params.attention.device.q_seq_lens = per_seq_lens;
-      params.attention.device.kv_seq_lens = per_seq_lens;
-      params.meta.batch_forward_type = BatchForwardType::PREFILL;
-    }
+    VlmModelParams params =
+        build_longcat_prefill_params(positions, tokens.device());
 
     // Set mm_data before get_input_embeddings
     if (mm_data_opt.has_value()) {

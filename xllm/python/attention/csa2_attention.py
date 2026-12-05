@@ -207,7 +207,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         candidate_block_size: int,
         max_model_len: int = 0,
         quant_mode: str = V41_QUANT_NONE,
-        graph_backend: str = "off",
+        enable_graph: bool = False,
     ) -> None:
         self.caches_info, self.group_infos = build_deepseek_v41_cache_config(
             compress_ratios,
@@ -259,12 +259,12 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             f"{self.graph_token_capacity_granularity} ({granularity_source})"
         )
 
-        if graph_backend == "aclgraph" and not self.moe_graph_capturable:
+        if enable_graph and not self.moe_graph_capturable:
             logger.warning(
                 f"DeepSeek-V4.1 quant_mode={quant_mode} serves the torch MoE, which no ACL graph "
                 "can capture; decode-graph admission is disabled and decode stays eager"
             )
-        elif graph_backend == "aclgraph" and self.graph_token_capacity_granularity <= 0:
+        elif enable_graph and self.graph_token_capacity_granularity <= 0:
             raise RuntimeError(
                 "DeepSeek-V4.1 ACL-graph serving needs a static committed-row capacity, but "
                 "XLLM_V41_GRAPH_CAPACITY_GRANULARITY is unset/empty and max_model_len was not "

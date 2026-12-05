@@ -27,7 +27,7 @@ struct DSAGroupInfo;
 
 namespace layer {
 
-struct AttentionMetadata;
+class AttentionMetadata;
 struct DSAMetadata;
 
 // MLU DeepSeek V4 builder for DSAMetadata.

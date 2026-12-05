@@ -29,7 +29,6 @@ limitations under the License.
 #include <utility>
 
 #include "core/framework/config/kv_cache_config.h"
-#include "core/framework/model/aux_hidden_capture.h"
 #include "core/framework/model/causal_lm.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/model/model_type.h"
@@ -96,12 +95,14 @@ class HFModelLoaderBackendTest : public ::testing::Test {
 TEST_F(HFModelLoaderBackendTest, ReadsSpeculatorsCaptureLayerBoundaries) {
   const auto config_path = model_path_ / "config.json";
   std::ofstream(config_path)
-      << R"json({"eagle_aux_hidden_state_layer_ids":[2,32,61]})json";
-  EXPECT_EQ(read_capture_layer_ids(model_path_.string()),
-            (std::vector<int32_t>{1, 31, 60}));
+      << R"json({"mask_token_id":1,"eagle_aux_hidden_state_layer_ids":[2,32,61]})json";
+  ModelArgs args;
+  args.vocab_size(/*value=*/2);
+  apply_block_diffusion_target_config(args, model_path_.string());
+  EXPECT_EQ(args.layers_to_capture(), (std::vector<int32_t>{1, 31, 60}));
   std::ofstream(config_path)
-      << R"json({"eagle_aux_hidden_state_layer_ids":[0]})json";
-  EXPECT_DEATH(read_capture_layer_ids(model_path_.string()),
+      << R"json({"mask_token_id":1,"eagle_aux_hidden_state_layer_ids":[0]})json";
+  EXPECT_DEATH(apply_block_diffusion_target_config(args, model_path_.string()),
                "Embedding capture");
 }
 
@@ -1068,55 +1069,7 @@ TEST_F(HFModelLoaderBackendTest, RejectsEagle3WithoutLayerConfig) {
   EXPECT_DEATH(load_hf_model_args(model_path_, /*backend=*/"llm", &args),
                "transformer_layer_config");
 }
-
-TEST(HFModelLoaderTest, Qwen3Eagle3LayersToCaptureFromAuxList) {
-  auto loader = ModelRegistry::get_model_args_loader("qwen3_eagle3");
-  ASSERT_NE(loader, nullptr);
-
-  JsonReader reader;
-  ASSERT_TRUE(reader.parse_text(R"json(
-    {
-      "model_type": "qwen3_eagle3",
-      "eagle_aux_hidden_state_layer_ids": [2, 32, 61]
-    }
-  )json"));
-
-  ModelArgs args;
-  ASSERT_TRUE(loader(reader, &args));
-  // The draft sizes num_aux_layers off this list's element count; only the
-  // count is used, so the speculators boundary indices are stored as-is.
-  EXPECT_EQ(args.layers_to_capture(), (std::vector<int32_t>{2, 32, 61}));
-}
-
-TEST(HFModelLoaderTest, Qwen3Eagle3LayersToCaptureDefaultsEmpty) {
-  auto loader = ModelRegistry::get_model_args_loader("qwen3_eagle3");
-  ASSERT_NE(loader, nullptr);
-
-  JsonReader reader;
-  ASSERT_TRUE(reader.parse_text(R"json(
-    {
-      "model_type": "qwen3_eagle3"
-    }
-  )json"));
-
-  ModelArgs args;
-  ASSERT_TRUE(loader(reader, &args));
-  // Absent list leaves layers_to_capture empty; the draft falls back to the
-  // EAGLE-3 low/mid/high default count via num_aux_layers.
-  EXPECT_TRUE(args.layers_to_capture().empty());
-}
 #endif
-
-TEST(HFModelLoaderTest, NumAuxLayersFallsBackToThreeWhenListOmitted) {
-  ModelArgs args;
-  // Omitted capture list: EAGLE-3 low/mid/high default count, matching the
-  // speculators None->3 fallback (fc_norm drafts without an aux list must
-  // still build three per-chunk norms).
-  EXPECT_EQ(AuxHiddenCapture::num_aux_layers(args), 3);
-
-  args.layers_to_capture({1, 2, 3, 4});
-  EXPECT_EQ(AuxHiddenCapture::num_aux_layers(args), 4);
-}
 
 namespace {
 nlohmann::json mixed_quant_config() {

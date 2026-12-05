@@ -340,8 +340,8 @@ class EngramHashState(nn.Module):
         self._kv_cache_ref: weakref.ReferenceType[torch.Tensor] | None = None
 
     @classmethod
-    def from_config(cls, layout: EngramLayout, config: dict) -> EngramHashState:
-        sidecar = _load_engram_hash_state_sidecar(str(config.get("model_path") or ""))
+    def from_checkpoint(cls, layout: EngramLayout, vocab_size: int, model_path: str) -> EngramHashState:
+        sidecar = _load_engram_hash_state_sidecar(model_path)
         if sidecar is None:
             raise RuntimeError(
                 "DeepSeek-V4.1 engram requires the tokenizer-derived hash state. "
@@ -356,11 +356,8 @@ class EngramHashState(nn.Module):
                 f"engram hash multipliers have shape {tuple(multipliers.shape)} but config expects {expected_shape}"
             )
         # Validate against the tokenizer vocabulary, not the separate Engram bucket count.
-        expected_vocab = int(config.get("vocab_size") or token_map.numel())
-        if token_map.numel() != expected_vocab:
-            raise ValueError(
-                f"engram token map covers {token_map.numel()} ids but model vocab_size is {expected_vocab}"
-            )
+        if token_map.numel() != vocab_size:
+            raise ValueError(f"engram token map covers {token_map.numel()} ids but model vocab_size is {vocab_size}")
         compressed = int(token_map.max().item()) + 1
         if compressed != layout.compressed_vocab_size:
             raise ValueError(

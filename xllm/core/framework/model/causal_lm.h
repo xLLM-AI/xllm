@@ -44,7 +44,7 @@ limitations under the License.
 namespace xllm {
 
 namespace layer {
-struct AttentionMetadata;
+class AttentionMetadata;
 }
 
 struct ModelGraphMetadataState {

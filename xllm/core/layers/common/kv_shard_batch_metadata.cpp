@@ -145,8 +145,8 @@ std::shared_ptr<KVShardBatchMetadata> build_kv_shard_batch_metadata(
     }
     CHECK_EQ(metadata->query_end_offsets.size(), global_lengths.size())
         << "cache-shard query and KV lengths must describe the same batch";
-    const bool is_prefill =
-        attention_metadata.is_prefill || attention_metadata.is_chunked_prefill;
+    const bool is_prefill = attention_metadata.is_prefill() ||
+                            attention_metadata.is_chunked_prefill();
     metadata->local_kv_lengths.reserve(global_lengths.size());
     if (is_prefill) {
       metadata->local_context_lengths.reserve(global_lengths.size());

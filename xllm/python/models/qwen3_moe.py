@@ -34,7 +34,7 @@ before routing and scatters them back after the reduction.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any, cast
 
 import torch
@@ -46,9 +46,10 @@ from xllm.python.layers.moe_parallel import dp_gather_tokens, reduce_and_scatter
 from xllm.python.model_loader import (
     ParallelLoadContext,
     ScopedWeightLoader,
+    StateDictLike,
     load_causal_lm_weights,
 )
-from xllm.python.models.base import PyModelBase
+from xllm.python.models.base import PyModelBase, pick_config_value
 from xllm.python.models.qwen3 import Qwen3Attention, Qwen3Config, Qwen3Model
 
 
@@ -68,35 +69,22 @@ class Qwen3MoeConfig(Qwen3Config):
     ep_rank: int = 0
 
     @classmethod
-    def from_dict(cls, d: dict) -> Qwen3MoeConfig:
-        base = cast(Qwen3MoeConfig, super().from_dict(d))
+    def from_dict(cls, d: dict[str, Any], parallel_config: dict[str, Any]) -> Qwen3MoeConfig:
+        cfg = super().from_dict(d, parallel_config)
 
-        def pick(*keys: str, default: Any = None) -> Any:
-            for k in keys:
-                if k in d and d[k] is not None:
-                    return d[k]
-            return default
-
-        return replace(
-            base,
-            num_experts=int(pick("num_experts", "n_routed_experts", default=0)),
-            num_experts_per_tok=int(pick("num_experts_per_tok", "num_experts_per_token", default=0)),
-            moe_intermediate_size=int(pick("moe_intermediate_size", default=0)),
-            norm_topk_prob=bool(pick("norm_topk_prob", default=True)),
-            decoder_sparse_step=int(pick("decoder_sparse_step", default=1)),
-            mlp_only_layers=tuple(int(layer_id) for layer_id in pick("mlp_only_layers", default=[])),
-            # The runtime builds the MoE tensor-parallel group across the
-            # data-parallel ranks, so the defaults describe that group rather
-            # than the attention's split: its size is the two degrees' product,
-            # and -- both groups laying their tensor-parallel dimension out
-            # fastest -- a rank's position in it is `dp_rank * tp_size +
-            # tp_rank`, not `tp_rank` alone, which would give every replica the
-            # same position and the same expert shards.
-            moe_tp_size=int(pick("moe_tp_size", default=base.tp_size * base.dp_size)),
-            moe_tp_rank=int(pick("moe_tp_rank", default=base.dp_rank * base.tp_size + base.tp_rank)),
-            ep_size=int(pick("ep_size", default=1)),
-            ep_rank=int(pick("ep_rank", default=0)),
+        cfg.num_experts = int(pick_config_value(d, "num_experts", "n_routed_experts", default=0))
+        cfg.num_experts_per_tok = int(pick_config_value(d, "num_experts_per_tok", "num_experts_per_token", default=0))
+        cfg.moe_intermediate_size = int(pick_config_value(d, "moe_intermediate_size", default=0))
+        cfg.norm_topk_prob = bool(pick_config_value(d, "norm_topk_prob", default=True))
+        cfg.decoder_sparse_step = int(pick_config_value(d, "decoder_sparse_step", default=1))
+        cfg.mlp_only_layers = tuple(int(layer_id) for layer_id in pick_config_value(d, "mlp_only_layers", default=[]))
+        cfg.moe_tp_size = int(pick_config_value(parallel_config, "moe_tp_size", default=cfg.tp_size * cfg.dp_size))
+        cfg.moe_tp_rank = int(
+            pick_config_value(parallel_config, "moe_tp_rank", default=cfg.dp_rank * cfg.tp_size + cfg.tp_rank)
         )
+        cfg.ep_size = int(pick_config_value(parallel_config, "ep_size", default=1))
+        cfg.ep_rank = int(pick_config_value(parallel_config, "ep_rank", default=0))
+        return cfg
 
     def validate(self) -> None:
         if self.num_experts <= 0 or self.num_experts_per_tok <= 0:
@@ -143,10 +131,10 @@ class Qwen3MoeSparseBlock(nn.Module):
     def __init__(
         self,
         cfg: Qwen3MoeConfig,
-        dtype: torch.dtype,
         device: torch.device,
     ) -> None:
         super().__init__()
+        dtype = cfg.dtype
         if dtype != torch.bfloat16:
             raise NotImplementedError("the Python Qwen3-MoE experts support BF16 only")
         local_intermediate = cfg.moe_intermediate_size // cfg.moe_tp_size
@@ -257,17 +245,17 @@ class Qwen3MoeDecoderLayer(nn.Module):
         self,
         cfg: Qwen3MoeConfig,
         layer_id: int,
-        dtype: torch.dtype,
         device: torch.device,
     ) -> None:
         super().__init__()
+        dtype = cfg.dtype
         self.layer_id = layer_id
         self.input_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
-        self.self_attn = Qwen3Attention(cfg, layer_id, dtype, device)
+        self.self_attn = Qwen3Attention(cfg, layer_id, device)
         self.post_attention_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
         self.is_moe = cfg.is_moe_layer(layer_id)
         self.mlp: nn.Module = (
-            Qwen3MoeSparseBlock(cfg, dtype, device)
+            Qwen3MoeSparseBlock(cfg, device)
             if self.is_moe
             else GatedMLP(cfg.hidden_size, cfg.intermediate_size, cfg.tp_size, dtype, device)
         )
@@ -308,24 +296,19 @@ class Qwen3MoeForCausalLM(PyModelBase):
     model: Qwen3Model
     lm_head: ColumnParallelLinear | None
 
-    def __init__(self, config: dict) -> None:
+    def __init__(self, config: dict[str, Any], parallel_config: dict[str, Any], device: torch.device) -> None:
         super().__init__()
-        self.cfg = Qwen3MoeConfig.from_dict(config)
+        self.cfg = Qwen3MoeConfig.from_dict(config, parallel_config)
         self.cfg.validate()
-        dtype = self.resolve_dtype(config.get("dtype") or config.get("torch_dtype"))
-        device = torch.device(config.get("device", "npu"))
-        self.dtype = dtype
-        self.device = device
 
         tp = self.cfg.tp_size
         dp = self.cfg.dp_size
-        if tp * dp != int(config.get("world_size", tp * dp)):
+        if tp * dp != int(parallel_config.get("world_size", tp * dp)):
             raise ValueError("world_size must equal tp_size * dp_size")
         if not 0 <= self.cfg.dp_rank < dp:
             raise ValueError("dp_rank must be in [0, dp_size)")
         self.model = Qwen3Model(  # pyright: ignore[reportIncompatibleVariableOverride]
             self.cfg,
-            dtype,
             device,
             decoder_layer_type=cast(Any, Qwen3MoeDecoderLayer),
         )
@@ -338,18 +321,13 @@ class Qwen3MoeForCausalLM(PyModelBase):
                 self.cfg.vocab_size // tp,
                 tp,
                 gather_output=True,
-                dtype=dtype,
+                dtype=self.cfg.dtype,
                 device=device,
             )
 
-    def load_weights(
-        self,
-        state_dicts: list,
-        tp_rank: int,
-        tp_size: int,
-    ) -> None:
+    def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
         all_weights = ScopedWeightLoader(state_dicts, src_prefixes=("model.", ""))
-        ctx = ParallelLoadContext.from_config(self.cfg, tp_rank, tp_size)
+        ctx = ParallelLoadContext.from_config(self.cfg)
         load_causal_lm_weights(
             self.model,
             None if self.lm_head is None else self.lm_head.weight,

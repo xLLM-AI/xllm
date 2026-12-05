@@ -38,7 +38,6 @@ limitations under the License.
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/kv_cache_store_config.h"
 #include "core/framework/config/load_config.h"
-#include "core/framework/config/model_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/parallel_config_validation.h"
 #include "core/framework/config/scheduler_config.h"
@@ -140,6 +139,7 @@ VLMMaster::VLMMaster(const Options& options)
   const SchedulerConfig& scheduler_config = SchedulerConfig::get_instance();
   const std::string model_type =
       get_model_type(options_.model_path(), options_.backend());
+  options_.validate(model_type);
   options_.enable_mla(should_enable_mla(model_type, options_.backend()));
 #if defined(USE_NPU)
   resolve_npu_kernel_backend(&options_, /*model_component=*/"causal_vlm");
@@ -147,8 +147,6 @@ VLMMaster::VLMMaster(const Options& options)
   CHECK(!options_.enable_disagg_pd() ||
         options_.kv_cache_transfer_mode() != "PULL")
       << "VLM disaggregated PD does not support KV cache PULL.";
-  options_.validate(model_type);
-  validate_layerwise_split_size_startup_config(options_, model_type);
   const bool use_speculative_engine =
       options_.num_speculative_tokens() > 0 &&
       !SpeculativeConfig::is_suffix_algorithm(options_.speculative_algorithm());
@@ -157,13 +155,6 @@ VLMMaster::VLMMaster(const Options& options)
       use_speculative_engine ? EngineType::VLMSSM : EngineType::VLM,
       model_type);
   CHECK(!cp_error.has_value()) << cp_error.value();
-  const std::optional<std::string> speculative_error =
-      ModelConfig::validate_python_speculative_decode(
-          ModelConfig::get_instance().model_impl(),
-          model_type,
-          options_.num_speculative_tokens(),
-          options_.speculative_algorithm());
-  CHECK(!speculative_error.has_value()) << speculative_error.value();
   CHECK(options_.host_blocks_factor() <= 1.0 || !use_speculative_engine ||
         SpeculativeConfig::supports_host_kv_cache(
             options_.speculative_algorithm()))

@@ -78,7 +78,7 @@ namespace npu {
 struct AclGraphTaskUpdateContext;
 }  // namespace npu
 namespace layer {
-struct AttentionMetadata;
+class AttentionMetadata;
 }  // namespace layer
 
 struct LlmAttentionHostInput final {

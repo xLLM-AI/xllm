@@ -266,12 +266,11 @@ class Qwen3_5AttentionTest : public ::testing::Test {
     metadata.slot_mapping = MakeSlotMap(batch_size, seq_len, seq_len);
     metadata.kv_seq_lens = torch::full({batch_size}, seq_len, opts_int);
     metadata.block_table = MakeBlockTable(batch_size, seq_len);
-    metadata.max_query_len = seq_len;
+    metadata.set_query_lengths(std::vector<int32_t>(batch_size, seq_len));
     metadata.max_seq_len = seq_len;
     metadata.total_kv_len = batch_size * seq_len;
     metadata.compute_dtype = "half";
-    metadata.is_prefill = true;
-    metadata.is_chunked_prefill = false;
+    metadata.batch_forward_type = BatchForwardType::PREFILL;
     metadata.is_dummy = false;
     return metadata;
   }
@@ -285,12 +284,11 @@ class Qwen3_5AttentionTest : public ::testing::Test {
     metadata.slot_mapping = MakeSlotMap(batch_size, 1, seq_len);
     metadata.kv_seq_lens = torch::full({batch_size}, seq_len, opts_int);
     metadata.block_table = MakeBlockTable(batch_size, seq_len);
-    metadata.max_query_len = 1;
+    metadata.set_query_lengths(std::vector<int32_t>(batch_size, /*value=*/1));
     metadata.max_seq_len = seq_len;
     metadata.total_kv_len = batch_size * seq_len;
     metadata.compute_dtype = "half";
-    metadata.is_prefill = false;
-    metadata.is_chunked_prefill = false;
+    metadata.batch_forward_type = BatchForwardType::DECODE;
     metadata.is_dummy = false;
     return metadata;
   }

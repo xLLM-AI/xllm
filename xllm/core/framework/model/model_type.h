@@ -34,6 +34,21 @@ inline bool is_glm5_next_family(std::string_view model_type) {
          model_type == "glm5_next_mtp";
 }
 
+inline bool is_glm5_next_target_model_type(std::string_view model_type) {
+  return model_type == "glm5_3_flash" || model_type == "glm5_next" ||
+         model_type == "glm5_next_text";
+}
+
+inline bool is_npu_python_cp_model_type(std::string_view model_type) {
+  return model_type == "qwen3" || model_type == "glm_moe_dsa" ||
+         model_type == "deepseek_v4" ||
+         is_glm5_next_target_model_type(model_type);
+}
+
+inline bool is_qwen3_5_moe_family(std::string_view model_type) {
+  return model_type == "qwen3_5_moe" || model_type == "qwen3_5_moe_text";
+}
+
 inline bool is_qwen3_5_mtp_model_type(std::string_view model_type) {
   return model_type == "qwen3_5_mtp" || model_type == "qwen3_5_moe_mtp";
 }

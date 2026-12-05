@@ -26,6 +26,7 @@ import torch
 if importlib.util.find_spec("xllm.python.kernels_cuda") is None:
     pytest.skip("CUDA kernels are unavailable in this build", allow_module_level=True)
 
+from tests.python.model_config_test_utils import split_parallel_config
 from tests.python.qwen3_5_test_utils import (
     StateDict as _StateDict,
 )
@@ -139,7 +140,7 @@ def test_cuda_decode_uses_cuda_recurrent_kernel(monkeypatch: pytest.MonkeyPatch)
 
 def test_cuda_moe_loads_native_weight_order() -> None:
     cfg = _config(tp_rank=0, moe_tp_rank=1)
-    layer = CudaQwen3_5DecoderLayer(cfg, 0, torch.bfloat16, torch.device("cpu"), MagicMock())
+    layer = CudaQwen3_5DecoderLayer(cfg, 0, torch.device("cpu"), MagicMock())
     tensors = _moe_checkpoint(cfg)
     context = ParallelLoadContext(tp_rank=0, tp_size=2, moe_tp_rank=1, moe_tp_size=2)
     layer.mlp.load_weights(ScopedWeightLoader([_StateDict(tensors)]), context)
@@ -154,6 +155,7 @@ def test_cuda_moe_loads_native_weight_order() -> None:
 
 def test_moe_layer_schedule_matches_config() -> None:
     cfg = _config(
+        dtype=torch.float32,
         num_hidden_layers=4,
         layer_types=["full_attention"] * 4,
         decoder_sparse_step=2,
@@ -165,7 +167,7 @@ def test_moe_layer_schedule_matches_config() -> None:
     assert not cfg.is_moe_layer(2)
     assert not cfg.is_moe_layer(3)
 
-    model = Qwen3_5Model(cfg, torch.float32, torch.device("cpu"))
+    model = Qwen3_5Model(cfg, torch.device("cpu"))
     assert isinstance(model.layers[0].mlp, GatedMLP)
     assert isinstance(model.layers[1].mlp, CudaQwen3_5SparseMoEBlock)
     assert isinstance(model.layers[2].mlp, GatedMLP)
@@ -290,10 +292,11 @@ def test_backend_split_preserves_public_parameter_paths(monkeypatch: pytest.Monk
         "world_size": 1,
         "moe_tp_size": 1,
         "dtype": "float32",
-        "device": "cpu",
     }
 
-    parameter_names = set(dict(Qwen3_5ForCausalLM(config).named_parameters()))
+    parameter_names = set(
+        dict(Qwen3_5ForCausalLM(*split_parallel_config(config), torch.device("cpu")).named_parameters())
+    )
 
     assert "model.layers.0.self_attn.qkv_proj.weight" in parameter_names
     assert "model.layers.0.mlp.gate_up_proj.weight" in parameter_names
@@ -327,9 +330,8 @@ def test_attention_biases_are_loaded() -> None:
         "world_size": 1,
         "moe_tp_size": 1,
         "dtype": "float32",
-        "device": "cpu",
     }
-    model = Qwen3_5ForCausalLM(cfg_values)
+    model = Qwen3_5ForCausalLM(*split_parallel_config(cfg_values), torch.device("cpu"))
     attention_prepare = MagicMock()
     model.model.layers[0].self_attn.o_proj.process_weights_after_loading = attention_prepare
     tensors = {
@@ -353,7 +355,7 @@ def test_attention_biases_are_loaded() -> None:
         "lm_head.weight": torch.zeros(8, 8),
     }
 
-    model.load_weights([_StateDict(tensors)], tp_rank=0, tp_size=1)
+    model.load_weights([_StateDict(tensors)])
 
     expected_qkv_bias = torch.cat(
         (
@@ -400,9 +402,8 @@ def test_model_load_passes_the_complete_parallel_context() -> None:
         "moe_tp_rank": 0,
         "ep_size": 2,
         "ep_rank": 1,
-        "device": "cpu",
     }
-    model = Qwen3_5ForCausalLM(config)
+    model = Qwen3_5ForCausalLM(*split_parallel_config(config), torch.device("cpu"))
     layer_load = MagicMock()
     model.model.layers[0].load_weights = layer_load
     tensors = {
@@ -411,7 +412,7 @@ def test_model_load_passes_the_complete_parallel_context() -> None:
         "lm_head.weight": torch.zeros(8, 8),
     }
 
-    model.load_weights([_StateDict(tensors)], tp_rank=1, tp_size=2)
+    model.load_weights([_StateDict(tensors)])
 
     context = layer_load.call_args.args[1]
     assert context == ParallelLoadContext(
@@ -428,6 +429,7 @@ def test_model_load_passes_the_complete_parallel_context() -> None:
 
 def test_full_attention_layers_share_rotary_table() -> None:
     cfg = _config(
+        dtype=torch.float32,
         num_hidden_layers=2,
         layer_types=["full_attention", "full_attention"],
         num_experts=0,
@@ -437,7 +439,7 @@ def test_full_attention_layers_share_rotary_table() -> None:
         max_position_embeddings=16,
     )
 
-    model = Qwen3_5Model(cfg, torch.float32, torch.device("cpu"))
+    model = Qwen3_5Model(cfg, torch.device("cpu"))
 
     assert model.layers[0].self_attn.rotary is model.rotary
     assert model.layers[1].self_attn.rotary is model.rotary

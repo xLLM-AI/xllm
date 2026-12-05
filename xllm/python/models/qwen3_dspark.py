@@ -16,18 +16,22 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import torch
 
-from xllm.python.layers import ColumnParallelLinear
-from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader, StateDictLike
+from xllm.python.model_loader import ScopedWeightLoader, StateDictLike
 from xllm.python.models.dspark import DSparkForCausalLMBase
 from xllm.python.models.qwen3_dflash import (
     DFlashQwen3Config,
     DFlashQwen3Model,
+    load_draft_lm_head,
 )
+
+if TYPE_CHECKING:
+    from typing_extensions import Self
 
 
 @dataclass
@@ -37,12 +41,10 @@ class Qwen3DSparkConfig(DFlashQwen3Config):
     markov_rank: int = 0
 
     @classmethod
-    def from_dict(cls, d: dict) -> Qwen3DSparkConfig:
-        base = DFlashQwen3Config.from_dict(d)
-        return cls(
-            **base.__dict__,
-            markov_rank=int(d.get("markov_rank", 0)),
-        )
+    def from_dict(cls, d: dict[str, Any], parallel_config: dict[str, Any]) -> Self:
+        cfg = super().from_dict(d, parallel_config)
+        cfg.markov_rank = int(d.get("markov_rank", 0))
+        return cfg
 
     def validate(self) -> None:
         super().validate()
@@ -51,37 +53,26 @@ class Qwen3DSparkConfig(DFlashQwen3Config):
 
 
 class Qwen3DSparkForCausalLM(DSparkForCausalLMBase):
-    def __init__(self, config: dict) -> None:
-        cfg = Qwen3DSparkConfig.from_dict(config)
+    def __init__(self, config: dict[str, Any], parallel_config: dict[str, Any], device: torch.device) -> None:
+        cfg = Qwen3DSparkConfig.from_dict(config, parallel_config)
         cfg.validate()
-        dtype = self.resolve_dtype(config.get("dtype") or config.get("torch_dtype"))
-        device = torch.device(config.get("device", "npu"))
         super().__init__(
             vocab_size=cfg.vocab_size,
             draft_vocab_size=cfg.draft_vocab_size,
             markov_rank=cfg.markov_rank,
-            dtype=dtype,
+            dtype=cfg.dtype,
             device=device,
         )
         self.cfg = cfg
-        self.dtype = dtype
-        self.device = device
-        self.model = DFlashQwen3Model(cfg, dtype, device)
+        self.model = DFlashQwen3Model(cfg, device)
         self.lm_head = None
 
-    def load_weights(self, state_dicts: list[StateDictLike], tp_rank: int, tp_size: int) -> None:
+    def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
         weights = ScopedWeightLoader(state_dicts, src_prefixes=("", "model."))
-        self.model.load_weights(weights, ParallelLoadContext(tp_rank, tp_size))
-        if weights.has("lm_head.weight"):
-            head = ColumnParallelLinear(
-                self.cfg.hidden_size,
-                self.cfg.draft_vocab_size // tp_size,
-                tp_size,
-                gather_output=True,
-                dtype=self.dtype,
-                device=self.device,
-            )
-            weights.load_tensor(head.weight, "lm_head.weight", dim=0, rank=tp_rank, world_size=tp_size)
+        model = cast("DFlashQwen3Model", self.model)
+        model.load_weights(weights)
+        head = load_draft_lm_head(weights, self.cfg, model.norm.weight)
+        if head is not None:
             self.lm_head = head
         weights.load_tensor(self.markov_head.markov_w1.weight, "markov_head.markov_w1.weight")
         weights.load_tensor(self.markov_head.markov_w2.weight, "markov_head.markov_w2.weight")
