@@ -430,6 +430,7 @@ std::shared_ptr<Request> LLMRequestFactory::create(
                          sp.decode_address,
                          call);
   req_state.arrival_time = arrival_time;
+  req_state.retain_first_token = options_->enable_disagg_pd();
   if (!sp.source_xservice_addr.empty()) {
     req_state.response_type = sp.response_type;
     req_state.response_model = sp.response_model;

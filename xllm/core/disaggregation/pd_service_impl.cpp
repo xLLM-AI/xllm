@@ -165,6 +165,7 @@ std::shared_ptr<Request> PDServiceImpl::generate_request(
                          output_callback,
                          batch_output_callback);
   req_state.mm_data = std::move(*media);
+  req_state.retain_first_token = true;
   req_state.include_stop_str_in_output = req.include_stop_str_in_output();
 
   if (json_object) {
