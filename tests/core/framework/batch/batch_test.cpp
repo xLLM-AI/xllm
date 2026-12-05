@@ -927,54 +927,6 @@ TEST(BatchTest, RecordsPrefillStageBeforeAdvancingKvCount) {
   EXPECT_EQ(execution_batch.is_prefilling, (std::vector<uint8_t>{1, 1}));
 }
 
-TEST(BatchTest, ProcessSampleOutputStoresMtpBootstrapEmbedding) {
-  BlockManager::Options options;
-  options.num_blocks(8).block_size(4);
-  BlockManagerImpl manager(options);
-
-  Sequence sequence = make_basic_sequence({1, 2, 3});
-  sequence.add_blocks(BlockType::KV, manager.allocate(1));
-
-  Batch batch(&sequence);
-  (void)batch.prepare_forward_input(ModelArgs(), nullptr);
-
-  SampleOutput output;
-  output.next_tokens = torch::tensor({42}, torch::kInt);
-  output.embeddings = torch::tensor({{3.0f, 4.0f}});
-
-  batch.process_sample_output(output, BatchOutputAction::IMMEDIATE);
-
-  torch::Tensor stored = sequence.get_mtp_bootstrap_embedding();
-  ASSERT_TRUE(stored.defined());
-  EXPECT_TRUE(torch::equal(stored, output.embeddings[0]));
-
-  output.embeddings.fill_(9.0f);
-  EXPECT_TRUE(torch::equal(sequence.get_mtp_bootstrap_embedding(),
-                           torch::tensor({3.0f, 4.0f})));
-}
-
-TEST(BatchTest, ProcessRawOutputStoresMtpBootstrapEmbedding) {
-  BlockManager::Options options;
-  options.num_blocks(8).block_size(4);
-  BlockManagerImpl manager(options);
-
-  Sequence sequence = make_basic_sequence({1, 2, 3});
-  sequence.add_blocks(BlockType::KV, manager.allocate(1));
-
-  Batch batch(&sequence);
-  (void)batch.prepare_forward_input(ModelArgs(), nullptr);
-
-  RawForwardOutput raw_output;
-  raw_output.outputs.push_back(make_raw_sample_output(
-      42, std::nullopt, {}, {}, /*embeddings=*/{3.0f, 4.0f}));
-
-  batch.process_sample_output(raw_output, BatchOutputAction::IMMEDIATE);
-
-  torch::Tensor stored = sequence.get_mtp_bootstrap_embedding();
-  ASSERT_TRUE(stored.defined());
-  EXPECT_TRUE(torch::equal(stored, torch::tensor({3.0f, 4.0f})));
-}
-
 TEST(BatchTest, ProcessRawOutputAccumulatesRequestSpeculativeStats) {
   BlockManager::Options options;
   options.num_blocks(8).block_size(4);
@@ -1352,7 +1304,6 @@ TEST(BatchTest, JsonObjectCommitMismatchSkipsRemainingSampleSlotsAndEmbedding) {
       batch.process_sample_output(raw_output, BatchOutputAction::IMMEDIATE));
 
   EXPECT_EQ(sequence.num_tokens(), original_num_tokens);
-  EXPECT_FALSE(sequence.get_mtp_bootstrap_embedding().defined());
   ASSERT_TRUE(sequence.error_status().has_value());
   EXPECT_TRUE(sequence.finished());
 }
@@ -1414,58 +1365,7 @@ TEST(BatchTest, JsonObjectErrorDiscardsFailedMmEmbeddingWithoutRowShift) {
                            raw_output.outputs[1].mm_embeddings[0]));
 }
 
-TEST(BatchTest, DecodeForwardInputConsumesMtpBootstrap) {
-  BlockManagerPool::Options options;
-  options.num_blocks(8).block_size(4).enable_disagg_pd(true);
-  options.max_seqs_per_batch(1024);
-  options.num_speculative_tokens(1);
-  options.num_embedding_blocks(8);
-  BlockManagerPool manager(options, /*dp_size=*/1);
-
-  Sequence sequence = make_basic_sequence({1, 2, 3});
-  ASSERT_TRUE(manager.allocate(&sequence));
-  ASSERT_GE(sequence.get_embedding_block_id(), 0);
-  sequence.kv_state().set_kv_cache_tokens_num(sequence.num_prompt_tokens());
-  sequence.append_token(Token(42));
-
-  torch::Tensor embedding = torch::tensor({3.0f, 4.0f});
-  sequence.update_mtp_bootstrap_embedding(embedding);
-
-  Batch batch(&sequence);
-  LlmForwardInput forward_input =
-      batch.prepare_forward_input(ModelArgs(), nullptr);
-
-  const auto& embed_params = forward_input.input_params.embedding;
-  EXPECT_EQ(embed_params.mtp_bootstrap_row_idxes, std::vector<int32_t>{0});
-  ASSERT_TRUE(embed_params.mtp_bootstrap_embeddings.defined());
-  EXPECT_TRUE(torch::equal(embed_params.mtp_bootstrap_embeddings,
-                           embedding.unsqueeze(0)));
-  EXPECT_FALSE(sequence.get_mtp_bootstrap_embedding().defined());
-}
-
-TEST(BatchTest, MtpBootstrapPlaceholderUsesSequenceOverlapOption) {
-  ScopedScheduleOverlap global_overlap(/*enabled=*/false);
-  BlockManager::Options options;
-  options.num_blocks(8).block_size(4);
-  BlockManagerImpl manager(options);
-  RequestSamplingParam sampling_param;
-  StoppingChecker stopping_checker;
-  stopping_checker.set_max_generated_tokens(4);
-  Sequence sequence = make_overlap_sequence(
-      {1, 2, 3}, /*seq_capacity=*/16, &sampling_param, &stopping_checker);
-  sequence.add_blocks(BlockType::KV, manager.allocate(/*num_blocks=*/1));
-  sequence.kv_state().set_kv_cache_tokens_num(sequence.num_prompt_tokens());
-  sequence.append_token(Token(/*id=*/-1));
-  sequence.update_mtp_bootstrap_embedding(torch::tensor({3.0f, 4.0f}));
-
-  Batch batch(&sequence);
-  const LlmForwardInput input = batch.prepare_forward_input(ModelArgs());
-
-  EXPECT_TRUE(input.input_params.embedding.mtp_bootstrap_row_idxes.empty());
-  EXPECT_FALSE(input.input_params.embedding.mtp_bootstrap_embeddings.defined());
-}
-
-TEST(BatchTest, DecodeForwardInputMapsSparseMtpBootstrapRows) {
+TEST(BatchTest, DecodeForwardInputMapsSparseEagleDraftInput) {
   BlockManagerPool::Options options;
   options.num_blocks(8).block_size(4).enable_disagg_pd(true);
   options.max_seqs_per_batch(1024);
@@ -1483,18 +1383,23 @@ TEST(BatchTest, DecodeForwardInputMapsSparseMtpBootstrapRows) {
   second.kv_state().set_kv_cache_tokens_num(second.num_prompt_tokens());
   second.append_token(Token(42));
 
-  torch::Tensor embedding = torch::tensor({3.0f, 4.0f});
-  second.update_mtp_bootstrap_embedding(embedding);
+  const EagleDraftInput draft_input{
+      torch::tensor(/*values=*/{43}, /*options=*/torch::kInt),
+      torch::tensor(/*values=*/{{3.0f, 4.0f}}),
+      {}};
+  second.set_eagle_draft_input(draft_input);
 
   Batch batch({&first, &second});
   LlmForwardInput forward_input =
       batch.prepare_forward_input(ModelArgs(), nullptr);
 
   const auto& embed_params = forward_input.input_params.embedding;
-  EXPECT_EQ(embed_params.mtp_bootstrap_row_idxes, std::vector<int32_t>{1});
-  ASSERT_TRUE(embed_params.mtp_bootstrap_embeddings.defined());
-  EXPECT_TRUE(torch::equal(embed_params.mtp_bootstrap_embeddings,
-                           embedding.unsqueeze(0)));
+  EXPECT_EQ(embed_params.eagle_draft_input_indices_, std::vector<int32_t>{1});
+  EXPECT_TRUE(torch::equal(embed_params.eagle_draft_input_.draft_token_ids_,
+                           draft_input.draft_token_ids_));
+  EXPECT_TRUE(torch::equal(embed_params.eagle_draft_input_.draft_hidden_states_,
+                           draft_input.draft_hidden_states_));
+  EXPECT_FALSE(second.eagle_draft_input().defined());
 }
 
 TEST(BatchTest, NativeVlmPrefillSchedulesOnlyVisibleVisionItems) {
@@ -2287,9 +2192,11 @@ TEST(BatchTest, ForwardInputPackedRoundTripPreservesTransportFields) {
   LlmForwardInput input = builder.build_forward_input();
   input.input_params.parallel.dp_global_batch_generations = {3, 7};
   input.input_params.parallel.dp_global_sequence_nums = {1, 0};
-  input.input_params.embedding.mtp_bootstrap_row_idxes = {0};
-  input.input_params.embedding.mtp_bootstrap_embeddings =
-      torch::tensor({{3.0f, 4.0f}});
+  input.input_params.embedding.eagle_draft_input_indices_ = {0};
+  input.input_params.embedding.eagle_draft_input_ = {
+      torch::tensor(/*values=*/{42}, /*options=*/torch::kInt),
+      torch::tensor(/*values=*/{{3.0f, 4.0f}}),
+      {}};
   input.sample_sequence_ids = {"req-packed#0"};
   input.sample_prior_output_rows = {3};
   input.sampling_params.filter_bitmask() =
@@ -2320,7 +2227,7 @@ TEST(BatchTest, ForwardInputPackedRoundTripPreservesTransportFields) {
       find_mapping(round_trip.transfer_kv_infos[0], BlockType::KV);
   EXPECT_EQ(mapping.local_ids, (std::vector<uint64_t>{1}));
   EXPECT_EQ(mapping.remote_ids, (std::vector<uint64_t>{100}));
-  EXPECT_EQ(round_trip.input_params.embedding.mtp_bootstrap_row_idxes,
+  EXPECT_EQ(round_trip.input_params.embedding.eagle_draft_input_indices_,
             std::vector<int32_t>{0});
   EXPECT_EQ(round_trip.input_params.parallel.dp_global_batch_generations,
             (std::vector<uint64_t>{3, 7}));
@@ -2333,12 +2240,15 @@ TEST(BatchTest, ForwardInputPackedRoundTripPreservesTransportFields) {
   EXPECT_TRUE(
       torch::equal(round_trip.sampling_params.filter_bitmask().to(torch::kCPU),
                    input.sampling_params.filter_bitmask()));
-  ASSERT_TRUE(
-      round_trip.input_params.embedding.mtp_bootstrap_embeddings.defined());
-  EXPECT_TRUE(torch::equal(
-      round_trip.input_params.embedding.mtp_bootstrap_embeddings.to(
-          torch::kCPU),
-      torch::tensor({{3.0f, 4.0f}})));
+  const auto& expected = input.input_params.embedding.eagle_draft_input_;
+  const auto& draft_input =
+      round_trip.input_params.embedding.eagle_draft_input_;
+  EXPECT_TRUE(
+      torch::equal(draft_input.draft_token_ids_.to(/*device=*/torch::kCPU),
+                   expected.draft_token_ids_));
+  EXPECT_TRUE(
+      torch::equal(draft_input.draft_hidden_states_.to(/*device=*/torch::kCPU),
+                   expected.draft_hidden_states_));
 }
 
 TEST(BatchTest, NativeDiTShmRoundTripOwnsTensorSourcesAcrossSegmentOverwrite) {
@@ -3555,10 +3465,7 @@ TEST(BatchTest, CancelledOverlapOutputDoesNotUpdateReleasedSequence) {
       }
       EXPECT_EQ(std::vector<int32_t>(cancelled.tokens()), cancelled_tokens);
       EXPECT_EQ(cancelled.kv_cache_tokens_num(), 0u);
-      EXPECT_FALSE(cancelled.get_mtp_bootstrap_embedding().defined());
       EXPECT_EQ(running.tokens().back(), 202);
-      EXPECT_TRUE(torch::equal(running.get_mtp_bootstrap_embedding(),
-                               torch::tensor({3.0f, 4.0f})));
       if (!tensor_output) {
         EXPECT_EQ(stats->num_accepted_draft_tokens_, 2);
         EXPECT_EQ(stats->proposed_tokens, 3);

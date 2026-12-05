@@ -430,6 +430,8 @@ void WorkerService::collect_llm_output(
         safe_to(sample.embeddings,
                 torch::dtype(torch::kFloat32).device(torch::kCPU),
                 /*non_blocking=*/true);
+    cpu_output.sample_output.eagle_draft_input_ =
+        sample.eagle_draft_input_.to(/*device=*/torch::kCPU);
     auto& mm_embeddings = cpu_output.sample_output.mm_embeddings;
     mm_embeddings.clear();
     mm_embeddings.reserve(sample.mm_embeddings.size());
@@ -631,6 +633,8 @@ void WorkerService::collect_vlm_output(
         safe_to(sample.embeddings,
                 torch::dtype(torch::kFloat32).device(torch::kCPU),
                 /*non_blocking=*/true);
+    cpu_output.sample_output.eagle_draft_input_ =
+        sample.eagle_draft_input_.to(/*device=*/torch::kCPU);
     auto& mm_embeddings = cpu_output.sample_output.mm_embeddings;
     mm_embeddings.clear();
     mm_embeddings.reserve(sample.mm_embeddings.size());

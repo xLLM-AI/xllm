@@ -24,6 +24,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/common/macros.h"
+#include "core/framework/speculative/eagle_draft_input.h"
 #include "core/util/tensor_helper.h"
 
 namespace xllm {
@@ -271,6 +272,8 @@ class SampleOutput final {
 
   // [num_seq, ...] LongTensor
   torch::Tensor next_tokens;
+
+  EagleDraftInput eagle_draft_input_;
 
   // [num_seq, ...] FloatTensor
   torch::Tensor logprobs;

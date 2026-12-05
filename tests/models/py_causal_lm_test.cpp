@@ -328,6 +328,7 @@ TEST(PyCausalLMConfigBridgeTest, PreservesBlockDraftWindowEnablement) {
     if (draft_type.empty()) {
       continue;
     }
+    args.draft_vocab_size(args.vocab_size());
     const bool is_dflash2 = draft_type == "dflash2";
     const char* model_type =
         is_dflash2 ? "DFlash2DraftModel" : "DSparkDraftModel";

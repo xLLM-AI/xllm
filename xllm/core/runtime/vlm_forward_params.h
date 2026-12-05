@@ -58,15 +58,11 @@ class VlmForwardInput final {
     inputs.positions_host = positions_host;
     inputs.input_params = input_params.clone();
     inputs.sampling_params = sampling_params;
-    inputs.json_object_errors = json_object_errors;
     return inputs;
   }
 
   VlmForwardInput to(const torch::Device& device,
                      torch::ScalarType dtype) const;
-
-  bool to_contiguous_input_buffer(const torch::Device& device,
-                                  VlmForwardInput& inputs) const;
 
   void copy_metadata_to(VlmForwardInput& inputs) const {
     copy_non_runtime_metadata_to(inputs);
@@ -76,16 +72,7 @@ class VlmForwardInput final {
     inputs.runtime.retained_device_tensors = runtime.retained_device_tensors;
   }
 
-  void copy_non_runtime_metadata_to(VlmForwardInput& inputs) const {
-    inputs.transfer_kv_infos = transfer_kv_infos;
-    inputs.input_host_sample_count = input_host_sample_count;
-    inputs.skip_sampling_for_logits_only = skip_sampling_for_logits_only;
-    inputs.return_selected_hidden = return_selected_hidden;
-    inputs.sample_sequence_ids = sample_sequence_ids;
-    inputs.sample_prior_output_rows = sample_prior_output_rows;
-    inputs.json_object_states = json_object_states;
-    inputs.json_object_state_snapshots = json_object_state_snapshots;
-  }
+  void copy_non_runtime_metadata_to(VlmForwardInput& inputs) const;
 
   void set_host_views(VlmForwardInput& inputs) const {
     inputs.token_ids_host =
@@ -194,10 +181,6 @@ inline LlmForwardInput make_llm_draft_input(const VlmForwardInput& target,
   params.embedding.embedding_ids = source.embedding.embedding_ids;
   params.embedding.request_ids = source.embedding.request_ids;
   params.embedding.extra_token_ids = source.embedding.extra_token_ids;
-  params.embedding.mtp_bootstrap_row_idxes =
-      source.embedding.mtp_bootstrap_row_idxes;
-  params.embedding.mtp_bootstrap_embeddings =
-      source.embedding.mtp_bootstrap_embeddings;
   params.parallel = source.parallel;
   params.expert = source.expert;
   params.graph.attn_mask = source.graph.attn_mask;

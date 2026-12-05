@@ -117,7 +117,7 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl<TargetInput> {
   // prepare inputs for draft model at Decode phase.
   void prepare_draft_inputs(const TargetInput& inputs,
                             LlmForwardInput& draft_inputs,
-                            int32_t position_offset);
+                            int32_t draft_step);
 
   // Build draft-side input from cached target context at decode step start.
   void prepare_draft_extend_inputs(
@@ -142,6 +142,7 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl<TargetInput> {
     torch::Tensor base_kv_seq_lens;
     std::vector<size_t> failed_rows;
     StreamEventPtr ready_event;
+    bool host_context_written_ = false;
   };
 
   struct PendingDraftContext {
@@ -158,10 +159,11 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl<TargetInput> {
   torch::Tensor acquire_accepted_tokens_host_buffer(
       const torch::Tensor& accepted_tokens);
   bool device_target_context_ready_for_batch(const TargetInput& input) const;
+  void write_target_context(PendingTargetContext& context);
   void flush_pending_target_context(size_t keep_latest = 0);
   bool can_use_combined_first_draft() const;
   bool can_prelaunch_next_first_draft(const TargetInput& input) const;
-  void prepare_first_draft_template(TargetInput& metadata_template,
+  void prepare_first_draft_template(const TargetInput& input,
                                     LlmForwardInput& combined_input,
                                     bool wait_for_compute_stream);
   void submit_pending_first_draft(const TargetInput& batch_identity_input,
@@ -224,6 +226,7 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl<TargetInput> {
   mtp_async::DraftPrefixPolicy draft_prefix_policy_ =
       mtp_async::DraftPrefixPolicy::TAIL_REPAIR;
   bool full_target_replay_ = false;
+  const int32_t pd_draft_position_offset_;
 
   CachedDeviceIndices logits_indices_;
 
@@ -245,6 +248,24 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl<TargetInput> {
 #endif
 
  private:
+  struct EagleDraftBatch {
+    EagleDraftInput draft_input_;
+    MtpTopkStatePtr mtp_topk_state_;
+  };
+
+  struct CachedEagleDraftInput {
+    std::string request_id_;
+    size_t batch_index_;
+    std::shared_ptr<const EagleDraftBatch> batch_;
+  };
+
+  void cache_eagle_draft_input(const ModelEmbeddingInput& embedding,
+                               EagleDraftInput draft_input,
+                               MtpTopkStatePtr mtp_topk_state);
+  ForwardOutput take_eagle_draft_output(const ModelEmbeddingInput& embedding,
+                                        bool keep_logits);
+
+  std::unordered_map<int32_t, CachedEagleDraftInput> eagle_draft_inputs_;
   torch::Tensor embedding_placeholder_;
 };
 }  // namespace xllm

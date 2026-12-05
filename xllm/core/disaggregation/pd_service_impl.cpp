@@ -35,8 +35,8 @@ limitations under the License.
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/constrained/json_object_grammar.h"
 #include "core/framework/request/request_output.h"
+#include "core/framework/speculative/eagle_draft_input_codec.h"
 #include "core/kv_cache/manager/kv_cache_manager.h"
-#include "core/util/tensor_codec.h"
 #include "util/utils.h"
 
 namespace xllm {
@@ -327,9 +327,7 @@ void PDServiceImpl::decode_recv_first_generation(
     const proto::DisaggGenerationsRequests* request,
     proto::Status* response,
     const BinaryPayload& attachment) {
-  // TODO: we only support one request generation currently
   for (auto& gen : request->multi_gens()) {
-    // Process the first token from the tokens array
     if (gen.tokens().empty()) {
       response->set_ok(false);
       return;
@@ -352,16 +350,15 @@ void PDServiceImpl::decode_recv_first_generation(
                                 proto_group.ids().end());
       source_mappings.emplace_back(std::move(mapping));
     }
-    torch::Tensor mtp_bootstrap_embedding;
-    if (gen.has_mtp_bootstrap_embedding()) {
-      mtp_bootstrap_embedding =
-          util::proto_to_torch(gen.mtp_bootstrap_embedding(), attachment);
-      if (!mtp_bootstrap_embedding.defined()) {
-        LOG(ERROR) << "Invalid MTP bootstrap embedding, request_id: "
-                   << gen.req_id();
-        response->set_ok(false);
-        return;
-      }
+    EagleDraftInput eagle_draft_input;
+    if (gen.has_eagle_draft_input() &&
+        !decode_eagle_draft_input(gen.eagle_draft_input(),
+                                  &attachment,
+                                  /*num_sequences=*/1,
+                                  eagle_draft_input)) {
+      LOG(ERROR) << "Invalid Eagle draft input, request_id: " << gen.req_id();
+      response->set_ok(/*value=*/false);
+      return;
     }
 
     bool success = scheduler_->decode_recv_first_generation(
@@ -380,7 +377,7 @@ void PDServiceImpl::decode_recv_first_generation(
         std::move(source_mappings),
         gen.dp_size(),
         gen.dp_rank(),
-        std::move(mtp_bootstrap_embedding),
+        std::move(eagle_draft_input),
         gen.num_cached_tokens(),
         gen.mrope_position_delta());
     if (!success) {

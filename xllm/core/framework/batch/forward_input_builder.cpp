@@ -122,8 +122,6 @@ ForwardInputBuilder::ForwardInputBuilder(
       std::all_of(sequences_.begin(), sequences_.end(), [](Sequence* sequence) {
         return sequence != nullptr && sequence->is_graph_warmup();
       });
-  state_.mtp_bootstrap_embeddings.reserve(data.sequences.size());
-  state_.mtp_bootstrap_row_idxes.reserve(data.sequences.size());
   if (args_ != nullptr) {
     use_mrope_ = (args_->rope_scaling_rope_type() == "mrope");
   }
@@ -399,13 +397,10 @@ void ForwardInputBuilder::process_sequences_multithreaded() {
     state_.eplb_decode_token_mask.insert(state_.eplb_decode_token_mask.end(),
                                          state.eplb_decode_token_mask.begin(),
                                          state.eplb_decode_token_mask.end());
-    for (int32_t row_idx : state.mtp_bootstrap_row_idxes) {
-      state_.mtp_bootstrap_row_idxes.emplace_back(row_offset + row_idx);
+    for (auto& context : state.scheduled_eagle_draft_inputs_) {
+      context.batch_index_ += row_offset;
+      state_.scheduled_eagle_draft_inputs_.emplace_back(std::move(context));
     }
-    state_.mtp_bootstrap_embeddings.insert(
-        state_.mtp_bootstrap_embeddings.end(),
-        state.mtp_bootstrap_embeddings.begin(),
-        state.mtp_bootstrap_embeddings.end());
     state_.transfer_kv_infos.insert(state_.transfer_kv_infos.end(),
                                     state.transfer_kv_infos.begin(),
                                     state.transfer_kv_infos.end());
@@ -461,12 +456,9 @@ void ForwardInputBuilder::process_single_sequence(int32_t seq_index,
   const uint32_t n_kv_cache_tokens = sequence->kv_state().kv_cache_tokens_num();
 
   // Validate and calculate sequence lengths
-  CHECK(allowed_max_tokens_[seq_index] > 0);
   const uint32_t q_seq_len =
       std::min(n_tokens - n_kv_cache_tokens, allowed_max_tokens_[seq_index]);
-  const uint32_t padded_q_seq_len = q_seq_len;
-  const uint32_t logical_seq_len = q_seq_len + n_kv_cache_tokens;
-  const uint32_t seq_len = padded_q_seq_len + n_kv_cache_tokens;
+  const uint32_t seq_len = n_kv_cache_tokens + q_seq_len;
 
   // Validation
   CHECK_GE(sequence->kv_state().current_max_tokens_capacity(), seq_len);
@@ -480,7 +472,7 @@ void ForwardInputBuilder::process_single_sequence(int32_t seq_index,
 
   // Update state
   state.max_seq_len = std::max(state.max_seq_len, seq_len);
-  state.q_max_seq_len = std::max(state.q_max_seq_len, padded_q_seq_len);
+  state.q_max_seq_len = std::max(state.q_max_seq_len, q_seq_len);
   state.kv_cache_tokens_nums.emplace_back(n_kv_cache_tokens);
   if (options_.build_execution_batch) {
     state.num_scheduled_tokens.emplace_back(static_cast<int32_t>(q_seq_len));
@@ -490,31 +482,29 @@ void ForwardInputBuilder::process_single_sequence(int32_t seq_index,
         static_cast<uint8_t>(sequence->is_prefill_stage()));
   }
   state.seq_lens.emplace_back(seq_len);
-  state.q_seq_lens.emplace_back(padded_q_seq_len);
+  state.q_seq_lens.emplace_back(q_seq_len);
   // Process multi-modal input
   process_multi_modal_inputs(
       sequence, n_kv_cache_tokens, q_seq_len, seq_index, state_ptr);
   // Process tokens and positions
-  extract_tokens_and_positions(
-      sequence, n_kv_cache_tokens, logical_seq_len, state_ptr);
+  extract_tokens_and_positions(sequence, seq_len, state_ptr);
   if (options_.build_eplb_decode_token_mask) {
     state.eplb_decode_token_mask.insert(
         state.eplb_decode_token_mask.end(),
-        static_cast<size_t>(padded_q_seq_len),
+        static_cast<size_t>(q_seq_len),
         sequence->stage() == SequenceStage::DECODE);
   }
 
   // Setup KV cache
-  setup_kv_cache_info(
-      sequence, n_kv_cache_tokens, seq_len, padded_q_seq_len, state_ptr);
+  setup_kv_cache_info(sequence, seq_len, state_ptr);
 }
 
 void ForwardInputBuilder::extract_tokens_and_positions(
     Sequence* sequence,
-    uint32_t n_kv_cache_tokens,
     uint32_t seq_len,
     BuilderState* state_ptr) {
   BuilderState& state = state_ptr ? *state_ptr : state_;
+  const uint32_t n_kv_cache_tokens = sequence->kv_state().kv_cache_tokens_num();
   const auto& token_ids = sequence->tokens();
   const uint32_t n_tokens = token_ids.size();
   const auto& sample_slots = sequence->sample_slots();
@@ -579,28 +569,11 @@ void ForwardInputBuilder::extract_tokens_and_positions(
     state.extra_token_ids.emplace_back(-1);
     state.embedding_ids.emplace_back(sequence->get_embedding_block_id());
     state.request_ids.emplace_back(sequence->request_id());
-    torch::Tensor mtp_bootstrap = sequence->get_mtp_bootstrap_embedding();
-    if (state.batch_forward_type.is_decode() && mtp_bootstrap.defined()) {
-      CHECK_LT(n_kv_cache_tokens, seq_len)
-          << "MTP bootstrap decode input must contain current token";
-      const int32_t token_id = token_ids[n_kv_cache_tokens];
-      const bool is_fake_token = token_id < 0;
-      if (is_fake_token) {
-        CHECK(sequence->enable_schedule_overlap())
-            << "MTP bootstrap fake token is only allowed with schedule "
-            << "overlap";
-      } else {
-        state.mtp_bootstrap_row_idxes.emplace_back(
-            static_cast<int32_t>(state.embedding_ids.size() - 1));
-        if (mtp_bootstrap.dim() == 1) {
-          state.mtp_bootstrap_embeddings.emplace_back(
-              mtp_bootstrap.unsqueeze(0));
-        } else {
-          CHECK(mtp_bootstrap.dim() == 2 && mtp_bootstrap.size(0) == 1)
-              << "MTP bootstrap embedding should be [hidden] or [1, hidden]";
-          state.mtp_bootstrap_embeddings.emplace_back(mtp_bootstrap);
-        }
-      }
+    if (state.batch_forward_type.is_decode() &&
+        sequence->eagle_draft_input().defined() &&
+        token_ids[n_kv_cache_tokens] >= 0) {
+      state.scheduled_eagle_draft_inputs_.emplace_back(ScheduledEagleDraftInput{
+          static_cast<int32_t>(state.embedding_ids.size() - 1), sequence});
     }
   } else {
     extra_token_id = token_ids[seq_len];
@@ -741,15 +714,14 @@ void ForwardInputBuilder::append_pd_transfer(Sequence* sequence,
 }
 
 void ForwardInputBuilder::setup_kv_cache_info(Sequence* sequence,
-                                              uint32_t n_kv_cache_tokens,
                                               uint32_t seq_len,
-                                              uint32_t q_seq_len,
                                               BuilderState* state_ptr) {
   BuilderState& state = state_ptr ? *state_ptr : state_;
+  auto& kv_state = sequence->kv_state();
+  const uint32_t n_kv_cache_tokens = kv_state.kv_cache_tokens_num();
+  kv_state.incr_kv_cache_tokens_num(seq_len - n_kv_cache_tokens);
 
-  sequence->kv_state().incr_kv_cache_tokens_num(/*size=*/q_seq_len);
-
-  const auto blocks = sequence->kv_state().blocks(BlockType::KV);
+  const auto blocks = kv_state.blocks(/*type=*/BlockType::KV);
   const auto shared_block =
       std::find_if(blocks.begin(), blocks.end(), [](const Block& block) {
         return block.is_valid() && block.manager() != nullptr;
@@ -776,8 +748,8 @@ void ForwardInputBuilder::setup_kv_cache_info(Sequence* sequence,
       }
     }
   }
-  if (sequence->kv_state().has_multi_block_export()) {
-    const auto export_view = sequence->kv_state().multi_block_export_view();
+  if (kv_state.has_multi_block_export()) {
+    const auto export_view = kv_state.multi_block_export_view();
     if (state.multi_block_tables.empty()) {
       state.multi_block_tables.resize(export_view.size());
     }
@@ -806,8 +778,8 @@ void ForwardInputBuilder::setup_kv_cache_info(Sequence* sequence,
     }
   }
 
-  const auto slot_ids = sequence->kv_state().cache_slots(
-      BlockType::KV, n_kv_cache_tokens, seq_len);
+  const auto slot_ids =
+      kv_state.cache_slots(/*type=*/BlockType::KV, n_kv_cache_tokens, seq_len);
   state.new_token_slot_ids.insert(
       state.new_token_slot_ids.end(), slot_ids.begin(), slot_ids.end());
 
@@ -991,16 +963,30 @@ Input ForwardInputBuilder::build_forward_input() {
   input_params.embedding.full_block_lease_epochs =
       std::move(state_.full_block_lease_epochs);
   input_params.embedding.extra_token_ids = std::move(state_.extra_token_ids);
-  if (!state_.mtp_bootstrap_embeddings.empty()) {
-    CHECK_EQ(state_.mtp_bootstrap_row_idxes.size(),
-             state_.mtp_bootstrap_embeddings.size());
-    input_params.embedding.mtp_bootstrap_row_idxes =
-        std::move(state_.mtp_bootstrap_row_idxes);
-    input_params.embedding.mtp_bootstrap_embeddings =
-        torch::cat(state_.mtp_bootstrap_embeddings, /*dim=*/0);
-    for (Sequence* sequence : sequences_) {
-      sequence->clear_mtp_bootstrap_embedding();
+  const auto& scheduled_eagle_draft_inputs =
+      state_.scheduled_eagle_draft_inputs_;
+  auto& embedding = input_params.embedding;
+  if (scheduled_eagle_draft_inputs.size() == 1) {
+    const auto& [batch_index, sequence] = scheduled_eagle_draft_inputs.front();
+    embedding.eagle_draft_input_indices_.emplace_back(batch_index);
+    embedding.eagle_draft_input_ = sequence->take_eagle_draft_input();
+  } else if (!scheduled_eagle_draft_inputs.empty()) {
+    std::vector<torch::Tensor> draft_token_ids, draft_hidden_states,
+        draft_logits;
+    for (const auto& [batch_index, sequence] : scheduled_eagle_draft_inputs) {
+      embedding.eagle_draft_input_indices_.emplace_back(batch_index);
+      auto draft_input = sequence->take_eagle_draft_input();
+      draft_token_ids.emplace_back(std::move(draft_input.draft_token_ids_));
+      draft_hidden_states.emplace_back(
+          std::move(draft_input.draft_hidden_states_));
+      if (draft_input.draft_logits_.defined()) {
+        draft_logits.emplace_back(std::move(draft_input.draft_logits_));
+      }
     }
+    embedding.eagle_draft_input_ = {
+        torch::cat(draft_token_ids),
+        torch::cat(draft_hidden_states),
+        draft_logits.empty() ? torch::Tensor() : torch::cat(draft_logits)};
   }
   input_params.meta.batch_id = batch_id_;
   if (options_.build_eplb_decode_token_mask) {

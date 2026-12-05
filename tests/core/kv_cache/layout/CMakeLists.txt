@@ -109,6 +109,7 @@ cc_test(
   SRCS
     kv_cache_estimation_test.cpp
   DEPS
+    :kv_cache
     :kv_cache_estimation
     :runtime_options_creator
     GTest::gtest_main

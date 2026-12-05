@@ -149,8 +149,8 @@ TEST_F(MtpPrepareNextDraftTest, ConvertsInt64Metadata) {
                            torch::tensor({256, 257}, torch::kInt)));
   EXPECT_TRUE(torch::equal(second->kv_seq_lens.cpu(),
                            torch::tensor({127, 128}, torch::kInt)));
-  EXPECT_TRUE(
-      torch::equal(second->cache_slots.cpu(), torch::zeros({2}, torch::kInt)));
+  EXPECT_TRUE(torch::equal(second->cache_slots.cpu(),
+                           torch::tensor({2560, 1407}, torch::kInt)));
 }
 
 TEST_F(MtpPrepareNextDraftTest, RefreshesSharedSlotsAcrossAcceptanceAndPages) {
@@ -189,7 +189,27 @@ TEST_F(MtpPrepareNextDraftTest, RefreshesSharedSlotsAcrossAcceptanceAndPages) {
         torch::equal(output->shared_cache_slots.cpu(),
                      torch::tensor({250, 251, 416, 411, -1, -1}, torch::kInt)));
 
+    const auto shifted =
+        try_mtp_prepare_next_draft(tokens,
+                                   hidden,
+                                   placeholder,
+                                   positions,
+                                   lengths,
+                                   tables,
+                                   /*block_size=*/4,
+                                   shared_tables,
+                                   /*draft_position_offset=*/-1);
+    ASSERT_TRUE(shifted.has_value());
+    EXPECT_TRUE(torch::equal(shifted->cache_slots.cpu(),
+                             torch::tensor(/*values=*/{45, 46, 87, 86, 1, 0},
+                                           /*options=*/torch::kInt)));
+    EXPECT_TRUE(
+        torch::equal(shifted->shared_cache_slots.cpu(),
+                     torch::tensor(/*values=*/{249, 250, 411, 410, -1, -1},
+                                   /*options=*/torch::kInt)));
+
     positions.fill_(10);
+    lengths.fill_(11);
     const auto out_of_range = try_mtp_prepare_next_draft(tokens,
                                                          hidden,
                                                          placeholder,
@@ -203,6 +223,7 @@ TEST_F(MtpPrepareNextDraftTest, RefreshesSharedSlotsAcrossAcceptanceAndPages) {
         torch::equal(out_of_range->shared_cache_slots.cpu(),
                      torch::tensor({-1, -1, -1, 419, -1, -1}, torch::kInt)));
     positions.copy_(torch::tensor({4, 6, 4}, torch::kInt).to(device));
+    lengths.copy_(torch::tensor({5, 7, 5}, torch::kInt).to(device));
   }
 }
 

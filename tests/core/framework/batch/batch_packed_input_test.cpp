@@ -1195,9 +1195,7 @@ TEST(BatchPackedInputTest, LlmSnapshotTransferMovesSpecExecutionTensors) {
   LlmModelParams owner;
   ModelParamsView params(owner);
   const torch::Tensor values = torch::tensor({1, 2}, torch::kInt32);
-  params.embedding.mtp_bootstrap_embeddings = values;
   params.embedding.extra_token_ids = {3};
-  params.embedding.mtp_bootstrap_row_idxes = {4};
   params.graph.expanded_kv_seq_lens = values;
   params.graph.expanded_block_tables = values;
   params.graph.expanded_paged_kv_indptr = values;
@@ -1215,7 +1213,6 @@ TEST(BatchPackedInputTest, LlmSnapshotTransferMovesSpecExecutionTensors) {
   ModelParamsView converted = params.clone().to(target_device).view();
 
   const std::vector<torch::Tensor> transferred_tensors = {
-      converted.embedding.mtp_bootstrap_embeddings,
       converted.graph.expanded_kv_seq_lens,
       converted.graph.expanded_block_tables,
       converted.graph.expanded_paged_kv_indptr,
@@ -1234,8 +1231,6 @@ TEST(BatchPackedInputTest, LlmSnapshotTransferMovesSpecExecutionTensors) {
   EXPECT_EQ(converted.mtp_topk_state->device(), target_device);
   EXPECT_FALSE(converted.has_multimodal());
   EXPECT_EQ(converted.embedding.extra_token_ids, (std::vector<int32_t>{3}));
-  EXPECT_EQ(converted.embedding.mtp_bootstrap_row_idxes,
-            (std::vector<int32_t>{4}));
   EXPECT_EQ(converted.num_accepted_tokens_host, (std::vector<int64_t>{6}));
   ASSERT_EQ(converted.multi_block_tables.size(), 1u);
   EXPECT_TRUE(converted.multi_block_tables[0].device().is_cpu());

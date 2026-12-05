@@ -86,7 +86,8 @@ void prepare_single_sequence(LlmForwardInput& draft_input,
                                          base_positions,
                                          base_kv_seq_lens,
                                          rebuild_expanded_decode_metadata,
-                                         kBlockSize);
+                                         kBlockSize,
+                                         /*draft_position_offset=*/0);
 }
 
 void prepend_python_model_path() {
@@ -181,7 +182,8 @@ TEST(MtpAsyncInputBuilderTest,
                                            base_positions,
                                            base_lengths,
                                            rebuild,
-                                           kBlockSize);
+                                           kBlockSize,
+                                           /*draft_position_offset=*/0);
 
     // A full acceptance repairs the previous position; a rejection redirects
     // repair beyond the live prefix. Logical padding cannot write read-padding.
