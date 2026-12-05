@@ -40,8 +40,8 @@ sidebar:
 | DeepSeek-V3.2 | ✅ | ✅ | ❌ | 指南待补充 |
 | DeepSeek-V4 | ✅ | ✅ | — | [部署指南 ↗](/zh/cookbook/autoregressive_models/deepseek/deepseek_v4/) |
 | Qwen2 / Qwen2.5 / QwQ | ❌ | ✅ | ✅ | 指南待补充 |
-| Qwen3 | ✅ | ✅ | ✅ | 指南待补充 |
-| Qwen3 MoE | ✅ | ✅ | ✅ | 指南待补充 |
+| Qwen3 | ✅ | ✅ | ✅ | [部署指南 ↗](/zh/cookbook/autoregressive_models/qwen/qwen3/) |
+| Qwen3 MoE | ✅ | ✅ | ✅ | [部署指南 ↗](/zh/cookbook/autoregressive_models/qwen/qwen3/) |
 | Qwen3.5 | ✅ | ✅ | — | [部署指南 ↗](/zh/cookbook/autoregressive_models/qwen/qwen3_5/) |
 | GLM-5 | ✅ | ✅ | ❌ | [部署指南 ↗](/zh/cookbook/autoregressive_models/glm/glm_5/) |
 | GLM-5.1 / GLM-5.2 / GLM-5.3 | ✅ | ✅ | — | [部署指南 ↗](/zh/cookbook/autoregressive_models/glm/glm_5/) |
@@ -63,7 +63,7 @@ sidebar:
 | 模型 / 系列 | Ascend NPU | Cambricon MLU | Hygon DCU | 部署指南 |
 | :--- | :---: | :---: | :---: | :--- |
 | Qwen2.5-VL | ❌ | ✅ | ✅ | 指南待补充 |
-| Qwen3-VL（稠密） | ✅ | ✅ | ✅ | 指南待补充 |
+| Qwen3-VL（稠密） | ✅ | ✅ | ✅ | [部署指南 ↗](/zh/cookbook/autoregressive_models/qwen/qwen3_vl/) |
 | Qwen3-VL MoE | ❌ | ✅ | ✅ | 指南待补充 |
 | GLM-5.3-Flash-VL | ✅ | — | — | [预览版指南 ↗](/zh/cookbook/autoregressive_models/glm/glm_5_3_flash/) |
 
