@@ -138,6 +138,27 @@ void Options::validate(std::string_view model_type) const {
         << "DeepSeek-V4.1 does not support disaggregated PD: the grouped "
            "TOKEN KV (C1/C2) transfer path is not implemented.";
   }
+
+  if (kv_cache_dtype() == "fp8_e4m3") {
+#if defined(USE_CUDA)
+    CHECK(ModelConfig::is_python_model_impl(model_impl))
+        << "Native FP8 KV requires the CUDA Python Executor.";
+    CHECK(!KVCacheConfig::get_instance().enable_vmm_kvcache())
+        << "Native FP8 KV requires resident pages; VMM is not supported.";
+    CHECK(!has_draft_model && num_speculative_tokens() == 0)
+        << "Native FP8 KV requires ordinary autoregressive decoding.";
+    CHECK_EQ(cp_size(), 1) << "Native FP8 KV requires local attention pages.";
+    CHECK_LE(host_blocks_factor(), 1.0)
+        << "Native FP8 KV host offload is not qualified.";
+    CHECK(!enable_kvcache_store())
+        << "Native FP8 KV external stores are not qualified.";
+    CHECK(!enable_disagg_pd())
+        << "Native compressed KV transfer is not qualified for PD "
+           "disaggregation.";
+#else
+    LOG(FATAL) << "Native FP8 KV is supported only on CUDA.";
+#endif
+  }
 }
 
 std::string Options::to_string() const {
