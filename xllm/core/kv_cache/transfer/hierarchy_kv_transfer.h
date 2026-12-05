@@ -36,6 +36,7 @@ limitations under the License.
 namespace xllm {
 
 class KVCacheStore;
+class ProcessGroup;
 
 class HierarchyKVTransfer final {
  public:
@@ -50,6 +51,7 @@ class HierarchyKVTransfer final {
   struct CacheRegistration {
     CacheRole role = CacheRole::TARGET;
     bool enable_mla = false;
+    CacheTensorLayoutContext tensor_layout;
     std::vector<KVCache>* device_kv_caches = nullptr;
     KVCacheShape kv_cache_shape;
     KVCacheCreateOptions create_options;
@@ -58,6 +60,8 @@ class HierarchyKVTransfer final {
   };
 
   struct Options {
+    ProcessGroup* world_group = nullptr;
+    PROPERTY(int32_t, workers_per_dp) = 1;
     PROPERTY(uint32_t, tp_rank);
     PROPERTY(uint32_t, tp_size);
     PROPERTY(int32_t, kv_split_size) = 1;
@@ -113,6 +117,7 @@ class HierarchyKVTransfer final {
     CacheHandle handle = 0;
     CacheRole role = CacheRole::TARGET;
     bool enable_mla = false;
+    CacheTensorLayoutContext tensor_layout;
     std::vector<KVCache>* device_kv_caches = nullptr;
     KVCacheShape kv_cache_shape;
     KVCacheCreateOptions create_options;
@@ -126,9 +131,8 @@ class HierarchyKVTransfer final {
 
   static int32_t domain_group_id(CacheHandle handle, BlockType block_type);
   GroupedCaches build_device_groups(CacheDomain* domain) const;
-  void create_host_cache(
-      CacheDomain* domain,
-      const std::shared_ptr<KVTensorAllocator>& host_allocator);
+  void create_host_cache(CacheDomain* domain,
+                         const HostKVTransferConfig& config);
   HostKVLayout create_host_kv_layout(const CacheDomain& domain) const;
   HostKVRequest make_request(
       const std::vector<BlockTransferInfo>& block_transfer_info) const;

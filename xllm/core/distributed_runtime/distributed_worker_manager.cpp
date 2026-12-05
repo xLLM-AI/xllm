@@ -483,6 +483,8 @@ void DistributedWorkerManager::connect_worker_clients(
       << "Failed to start collective server on address: " << master_node_addr;
 
   const auto worker_addrs_map = collective_service->wait();
+  shares_fabric_host_storage_ =
+      world_size > 1 && collective_service->workers_share_ipc_namespace();
   worker_clients_.reserve(world_size);
   for (int32_t rank = 0; rank < world_size; ++rank) {
     const auto it = worker_addrs_map.find(rank);

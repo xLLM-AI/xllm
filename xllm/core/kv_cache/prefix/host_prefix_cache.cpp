@@ -210,10 +210,9 @@ HostPrefixCache::~HostPrefixCache() {
 }
 
 void HostPrefixCache::reserve_write(Sequence* sequence, size_t num_tokens) {
-  auto* host_manager = host_managers_[sequence->dp_rank()].get();
-  if (host_manager != nullptr &&
-      !host_manager->allocate_sequence(sequence, num_tokens)) {
-    host_manager->release_out_of_window_for_sequence(sequence);
+  auto* host = host_manager(sequence->dp_rank());
+  if (host != nullptr && !host->allocate_sequence(sequence, num_tokens)) {
+    host->release_out_of_window_for_sequence(sequence);
   }
 }
 
@@ -264,7 +263,7 @@ void HostPrefixCache::drain_completions() {
     finalize_host_blocks(result.success,
                          std::move(result.host_blocks),
                          result.block_types,
-                         *host_managers_[result.dp_rank]);
+                         *host_manager(result.dp_rank));
     result.lease.reset();
   }
 }
@@ -325,10 +324,10 @@ void HostPrefixCache::prepare_load(
   const int32_t dp_rank = sequence->dp_rank();
   KVCacheState& hbm_state = sequence->kv_state();
   KVCacheState& host_state = sequence->host_kv_state();
-  const auto* host_manager = host_managers_[dp_rank].get();
+  const auto* host = host_manager(dp_rank);
   const bool already_restoring = is_loading(sequence);
   std::vector<Block> restore_blocks;
-  if (host_manager != nullptr && !already_restoring) {
+  if (host != nullptr && !already_restoring) {
     const size_t host_cached_tokens = host_state.kv_cache_tokens_num();
     const size_t hbm_cached_tokens = hbm_state.kv_cache_tokens_num();
     if (host_cached_tokens > hbm_cached_tokens) {
@@ -347,7 +346,7 @@ void HostPrefixCache::prepare_load(
             restore_blocks.emplace_back(host_block);
             restore_blocks.emplace_back(hbm_block);
           };
-      for (const auto& [type, entry] : host_manager->leaf_entries()) {
+      for (const auto& [type, entry] : host->leaf_entries()) {
         if (type == BlockType::LINEAR) {
           std::vector<Block>* host_blocks = host_state.mutable_blocks(type);
           std::vector<Block>* hbm_blocks = hbm_state.mutable_blocks(type);
@@ -439,7 +438,8 @@ void HostPrefixCache::match(Sequence* sequence) {
 
   KVCacheState& hbm_state = sequence->kv_state();
   KVCacheState& host_state = sequence->host_kv_state();
-  if (host_managers_[dp_rank] == nullptr) {
+  auto* host = host_manager(dp_rank);
+  if (host == nullptr) {
     if (!hbm_state.prefix_cache_matched()) {
       composite->allocate_shared_for_sequence(sequence);
     }
@@ -454,7 +454,7 @@ void HostPrefixCache::match(Sequence* sequence) {
       composite->allocate_shared_for_sequence(sequence);
     }
     if (!host_state.prefix_cache_matched()) {
-      host_managers_[dp_rank]->allocate_shared_for_sequence(sequence);
+      host->allocate_shared_for_sequence(sequence);
     }
     host_state.set_prefix_cache_matched();
 
@@ -486,7 +486,7 @@ void HostPrefixCache::match(Sequence* sequence) {
   }
 
   if (host_state.prefix_cache_matched()) {
-    for (const auto& [type, entry] : host_managers_[dp_rank]->leaf_entries()) {
+    for (const auto& [type, entry] : host->leaf_entries()) {
       if (!entry.supports_prefix_cache) {
         continue;
       }
@@ -494,7 +494,7 @@ void HostPrefixCache::match(Sequence* sequence) {
           ProbeResult{type, entry.leaf, host_state.take_blocks(type)});
     }
   } else {
-    host_probes = host_managers_[dp_rank]->probe_prefix_cache(*sequence);
+    host_probes = host->probe_prefix_cache(*sequence);
   }
 
   const PrefixMatch match = trim_shared_probes(composite->leaf_combination(),
@@ -738,16 +738,15 @@ void HostPrefixCache::save(Sequence* sequence) {
     return;
   }
   const int32_t dp_rank = sequence->dp_rank();
-  const auto* host_manager = host_managers_[dp_rank].get();
-  if (host_manager == nullptr ||
-      !host_manager->options().enable_prefix_cache()) {
+  const auto* host = host_manager(dp_rank);
+  if (host == nullptr || !host->options().enable_prefix_cache()) {
     return;
   }
 
   KVCacheState& hbm_state = sequence->kv_state();
   const size_t completed_tokens = hbm_state.kv_cache_tokens_num();
   KVCacheState& host_state = sequence->host_kv_state();
-  for (const auto& [type, entry] : host_manager->leaf_entries()) {
+  for (const auto& [type, entry] : host->leaf_entries()) {
     std::vector<Block>* hbm_blocks = hbm_state.mutable_blocks(type);
     std::vector<Block>* host_blocks = host_state.mutable_blocks(type);
     const size_t block_size = entry.leaf->block_size();

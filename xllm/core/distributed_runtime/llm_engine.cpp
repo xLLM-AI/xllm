@@ -399,6 +399,8 @@ bool LLMEngine::allocate_kv_cache(
     options.host_num_blocks_by_type(
         build_host_cache_block_counts(kv_cache_cap, host_blocks_factor));
     options.enable_host_offload(true);
+    options.share_fabric_host_storage(
+        distributed_worker_manager_->shares_fabric_host_storage());
   }
 
   const PrefillPolicy prefill_policy(

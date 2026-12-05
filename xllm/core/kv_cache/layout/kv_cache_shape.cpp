@@ -265,6 +265,7 @@ void KVCacheShape::print_shapes() const {
 void KVCacheShape::to_proto(proto::KVCacheShape* proto_shape) const {
   CHECK(proto_shape != nullptr) << "proto_shape must not be nullptr.";
   proto_shape->Clear();
+  proto_shape->set_shared_fabric_host_storage(shared_fabric_host_storage_);
   proto_shape->set_grouped_cache_layout(has_grouped_cache_layout());
   proto_shape->set_kpool_layout(static_cast<int32_t>(kpool_layout_));
   proto_shape->set_shared_slab_count(shared_slab_count_);
@@ -296,6 +297,8 @@ void KVCacheShape::to_proto(proto::KVCacheShape* proto_shape) const {
 
 KVCacheShape KVCacheShape::from_proto(const proto::KVCacheShape& proto_shape) {
   KVCacheShape kv_cache_shape;
+  kv_cache_shape.shared_fabric_host_storage_ =
+      proto_shape.shared_fabric_host_storage();
   CHECK_GE(proto_shape.shared_slab_count(), 0);
   kv_cache_shape.shared_slab_count_ = proto_shape.shared_slab_count();
   CHECK_GE(proto_shape.shared_draft_layers(), 0);

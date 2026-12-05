@@ -33,6 +33,8 @@ struct KVCacheEventScope {
   std::string model_id;
   int32_t dp_rank = 0;
   std::string medium = "gpu";
+  // A shared Host pool is readable by every DP in the engine.
+  int32_t shared_dp_size = 0;
 };
 
 // The cache owns residency; exporters own transport and protocol conversion.
@@ -78,6 +80,7 @@ class KVCacheEventJournal final {
 
   void enqueue(Update update);
   bool apply(Update update);
+  bool apply_rank(const Update& update);
   void append(nlohmann::json event);
 
   const size_t capacity_;
