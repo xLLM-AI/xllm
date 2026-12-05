@@ -287,8 +287,8 @@ export default defineConfig({
 									],
 								},
 								{
-									label: 'MinMax',
-									translations: { 'zh-CN': 'MinMax' },
+									label: 'MiniMax',
+									translations: { 'zh-CN': 'MiniMax' },
 									collapsed: true,
 									items: [
 										{
