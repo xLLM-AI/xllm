@@ -176,12 +176,8 @@ bool SpeculativeEngineBase<TargetEngine>::allocate_kv_cache(
   KVCacheCapacity draft_kv_cache_cap =
       draft_engine_->estimate_kv_cache_capacity(!shared_vmm);
   if (target_kv_cache_cap.shared_slot_bytes() > 0) {
-    const SharedStaticKVCachePlan plan =
-        plan_shared_static_kv_cache(std::move(target_kv_cache_cap),
-                                    std::move(draft_kv_cache_cap),
-                                    engine_->model_args(),
-                                    engine_->dp_local_tp_size_,
-                                    dtype_);
+    const SharedStaticKVCachePlan plan = plan_shared_static_kv_cache(
+        std::move(target_kv_cache_cap), std::move(draft_kv_cache_cap));
     return allocate_target_cache(plan.target) &&
            draft_engine_->allocate_kv_cache(plan.draft,
                                             std::move(transfer_coordinator));
@@ -328,7 +324,7 @@ int64_t SpeculativeEngineBase<TargetEngine>::calculate_kv_cache(
       options_.is_draft_engine() ? 1 : options_.layerwise_split_size();
   if (layerwise_split_size > 1) {
     return estimate_layerwise_split_block_count(
-        model_args_,
+        *target_kv_cache_cap.model_layout(),
         layerwise_split_size,
         target_kv_cache_cap,
         cache_size_in_bytes - linear_cache_size_in_bytes,

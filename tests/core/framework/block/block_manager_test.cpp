@@ -34,6 +34,7 @@ limitations under the License.
 #include "core/kv_cache/block/block_manager_impl.h"
 #include "core/kv_cache/block/linear_state_block_manager.h"
 #include "core/kv_cache/layout/cache_partition_builder.h"
+#include "core/kv_cache/layout/model_cache_layout.h"
 #include "core/kv_cache/manager/block_manager_pool.h"
 #include "core/kv_cache/manager/kv_cache_manager_factory.h"
 #include "framework/model/model_params_view.h"
@@ -186,6 +187,15 @@ ModelArgs make_shared_cache_model_args() {
   return args;
 }
 
+void attach_model_layout(KVCacheCapacity& capacity,
+                         const ModelArgs& args,
+                         int64_t block_size,
+                         CacheLayoutOptions options = {}) {
+  options.block_size = block_size;
+  capacity.model_layout(
+      std::make_shared<const ModelCacheLayout>(args, options));
+}
+
 KVCacheCapacity make_shared_cache_capacity() {
   // Two banks mirror 32-byte Full slices: global group = 64 bytes.
   // Logical IDs and physical slabs have independent capacities.
@@ -200,6 +210,8 @@ KVCacheCapacity make_shared_cache_capacity() {
       .shared_min_slab_count(5)
       .shared_reserved_slab_count(2)
       .shared_linear_state_slots(4);
+  attach_model_layout(
+      capacity, make_shared_cache_model_args(), /*block_size=*/8);
   return capacity;
 }
 
@@ -217,6 +229,7 @@ TEST_F(BlockManagerPoolTest, GroupedFactoryBindsHistoryAndWindowGeometry) {
   BlockManagerPool::Options options;
   // Logical stride includes KV split; the SWA ring uses physical rows.
   options.num_blocks(256).block_size(16).model_id("grouped");
+  attach_model_layout(capacity, args, /*block_size=*/8);
   auto result = KVCacheManagerFactory::create(
       capacity,
       args,
@@ -251,6 +264,7 @@ TEST_F(BlockManagerPoolTest,
   capacity.n_blocks(32).block_size(8).swa_count(32).c1_count(32).c2_count(16);
   BlockManagerPool::Options options;
   options.num_blocks(32).block_size(8).enable_prefix_cache(true);
+  attach_model_layout(capacity, args, /*block_size=*/8);
   auto result = KVCacheManagerFactory::create(
       capacity,
       args,
@@ -263,12 +277,8 @@ TEST_F(BlockManagerPoolTest,
                     /*enable_fair_budget=*/false),
       /*transfer_coordinator=*/nullptr);
   auto& pool = static_cast<BlockManagerPool&>(*result.manager);
-  const auto partitions =
-      build_grouped_cache_partitions(options.model_id(),
-                                     capacity,
-                                     args,
-                                     /*dtype=*/torch::kBFloat16,
-                                     options.block_size());
+  const auto partitions = build_grouped_cache_partitions(
+      options.model_id(), *capacity.model_layout(), options.block_size());
   ASSERT_EQ(partitions.size(), 3u);
   const auto* c1 = partitions[1].find_component(CacheComponentRole::KEY);
   const auto* c2 = partitions[2].find_component(CacheComponentRole::INDEX);
@@ -301,6 +311,7 @@ TEST_F(BlockManagerPoolTest, GroupedFactoryPreservesWindowOnlyDraft) {
   capacity.n_blocks(1).block_size(8).swa_count(16);
   BlockManagerPool::Options options;
   options.num_blocks(1).block_size(8).enable_prefix_cache(false);
+  attach_model_layout(capacity, args, /*block_size=*/8);
   auto result = KVCacheManagerFactory::create(
       capacity,
       args,
@@ -393,6 +404,7 @@ TEST_F(BlockManagerPoolTest, FactoryAllowsNonChunkedPrefillWithoutLinearState) {
       .head_dim(8);
   BlockManagerPool::Options options;
   options.num_blocks(64).block_size(4).enable_prefix_cache(true);
+  attach_model_layout(capacity, model_args, /*block_size=*/4);
   auto result = KVCacheManagerFactory::create(
       capacity,
       model_args,
@@ -430,6 +442,9 @@ TEST_F(BlockManagerPoolTest,
       .enable_prefix_cache(false)
       .enable_linear_state(true)
       .num_speculative_tokens(2);
+  CacheLayoutOptions layout_options;
+  layout_options.num_speculative_tokens = 2;
+  attach_model_layout(capacity, args, /*block_size=*/4, layout_options);
   auto result = KVCacheManagerFactory::create(
       capacity,
       args,
@@ -477,6 +492,7 @@ TEST_F(BlockManagerPoolTest, QwenDraftFullLayerOverridesTargetInterval) {
       .layer_types({"full_attention"});
   BlockManagerPool::Options options;
   options.num_blocks(16).block_size(4).model_id("target::mtp_draft");
+  attach_model_layout(capacity, args, /*block_size=*/4);
   auto result = KVCacheManagerFactory::create(
       capacity,
       args,
@@ -509,6 +525,7 @@ TEST_F(BlockManagerPoolTest, PagedPartitionKeepsSplitStrideAndPoolAccounting) {
   args.n_layers(2).n_heads(2).n_kv_heads(2).head_dim(16);
   BlockManagerPool::Options options;
   options.num_blocks(16).block_size(8).model_id("target");
+  attach_model_layout(capacity, args, /*block_size=*/4);
   auto result = KVCacheManagerFactory::create(
       capacity,
       args,
@@ -587,6 +604,10 @@ TEST_F(BlockManagerPoolTest, MlaKeepsComponentsInOneHistoryPartition) {
         .index_topk_pattern("FSFS");
     BlockManagerPool::Options options;
     options.num_blocks(16).block_size(128).model_id("target");
+    CacheLayoutOptions layout_options;
+    layout_options.kv_cache_dtype = packed_mla ? "int8" : "auto";
+    layout_options.indexer_cache_dtype = "int8";
+    attach_model_layout(capacity, args, /*block_size=*/128, layout_options);
     auto result = KVCacheManagerFactory::create(
         capacity,
         args,
@@ -647,6 +668,14 @@ TEST_F(BlockManagerPoolTest, GlmMtpTailOnlyUsesCheckpointStateWithoutSsmRows) {
       .model_id("target::mtp_draft")
       .enable_prefix_cache(true)
       .enable_linear_state(true);
+  CacheLayoutOptions layout_options;
+  layout_options.block_size = 8;
+  layout_options.kpool_layout = KPoolCacheLayout::COMPRESSED_WITH_TAIL;
+  layout_options.is_draft_engine = true;
+  auto model_layout =
+      ModelCacheLayout(args, layout_options).with_kpool_tail_len(9);
+  capacity.model_layout(
+      std::make_shared<const ModelCacheLayout>(std::move(model_layout)));
   auto result = KVCacheManagerFactory::create(
       capacity,
       args,
@@ -698,6 +727,7 @@ TEST(KVCacheManagerFactoryTest,
   HostCacheValidationOptions host_options;
   host_options.host_blocks_factor = 2.0;
 
+  attach_model_layout(capacity, model_args, /*block_size=*/4);
   EXPECT_DEATH(KVCacheManagerFactory::create(
                    capacity,
                    model_args,
@@ -731,6 +761,7 @@ TEST(KVCacheManagerFactoryTest,
   host_options.supports_host_kv_offload = true;
   host_options.enable_prefix_cache = false;
 
+  attach_model_layout(capacity, model_args, /*block_size=*/4);
   EXPECT_DEATH(KVCacheManagerFactory::create(
                    capacity,
                    model_args,

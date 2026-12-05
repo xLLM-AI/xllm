@@ -19,6 +19,7 @@ limitations under the License.
 
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -31,6 +32,7 @@ limitations under the License.
 #include "core/kv_cache/layout/cache_partition_builder.h"
 #include "core/kv_cache/layout/deepseek_v4_cache_policy.h"
 #include "core/kv_cache/layout/kv_cache_shape.h"
+#include "core/kv_cache/layout/model_cache_layout.h"
 #include "core/kv_cache/layout/static_kv_layout.h"
 #include "core/util/scope_guard.h"
 #include "framework/model/model_args.h"
@@ -105,13 +107,9 @@ TEST(KVCacheEstimationTest, FullKVComponentsMatchResidentBudget) {
     EXPECT_LE(capacity.n_blocks() * options.block_size * args.n_layers() *
                   (bytes_per_token + scale_bytes),
               options.cache_size_in_bytes);
-    const KVCacheShape shape(capacity, args, /*world_size=*/1);
     const auto paged =
         build_paged_cache_partition(CachePartitionId{},
-                                    capacity,
-                                    args,
-                                    shape,
-                                    options.dtype,
+                                    *capacity.model_layout(),
                                     /*token_stride=*/16,
                                     /*enable_prefix_cache=*/true);
     ASSERT_TRUE(paged.has_value());
@@ -1071,8 +1069,8 @@ TEST(KVCacheEstimationTest, SharedStaticPlanPlacesDraftInsideArenaBudget) {
   const KVCacheCapacity draft =
       estimate_kv_cache_capacity(draft_args, make_estimate_options());
 
-  const SharedStaticKVCachePlan plan = plan_shared_static_kv_cache(
-      target, draft, target_args, /*world_size=*/1, torch::kFloat16);
+  const SharedStaticKVCachePlan plan =
+      plan_shared_static_kv_cache(target, draft);
 
   EXPECT_EQ(plan.target.shared_draft_layers(), 2);
   EXPECT_EQ(plan.target.shared_slot_bytes(), 8192);
@@ -1099,10 +1097,8 @@ TEST(KVCacheEstimationTest, SharedStaticDraftPlanRequiresOneHybridWorkingSet) {
   const KVCacheCapacity draft =
       estimate_kv_cache_capacity(draft_args, make_estimate_options());
 
-  EXPECT_DEATH(
-      (void)plan_shared_static_kv_cache(
-          target, draft, target_args, /*world_size=*/1, torch::kFloat16),
-      "budget cannot fit one hybrid sequence");
+  EXPECT_DEATH((void)plan_shared_static_kv_cache(target, draft),
+               "budget cannot fit one hybrid sequence");
 }
 
 TEST(KVCacheEstimationTest, SharedStaticDraftRejectsMismatchedFullRows) {
@@ -1117,10 +1113,8 @@ TEST(KVCacheEstimationTest, SharedStaticDraftRejectsMismatchedFullRows) {
   const KVCacheCapacity draft =
       estimate_kv_cache_capacity(draft_args, make_estimate_options());
 
-  EXPECT_DEATH(
-      (void)plan_shared_static_kv_cache(
-          target, draft, target_args, /*world_size=*/1, torch::kFloat16),
-      "requires the target Full row geometry");
+  EXPECT_DEATH((void)plan_shared_static_kv_cache(target, draft),
+               "requires the target Full row geometry");
 }
 
 TEST(KVCacheEstimationTest, SharedStaticQwen38DraftSharesAllBanksWithGdn) {
@@ -1156,8 +1150,8 @@ TEST(KVCacheEstimationTest, SharedStaticQwen38DraftSharesAllBanksWithGdn) {
   const KVCacheCapacity draft =
       estimate_kv_cache_capacity(draft_args, draft_options);
 
-  const SharedStaticKVCachePlan plan = plan_shared_static_kv_cache(
-      target, draft, target_args, /*world_size=*/2, torch::kBFloat16);
+  const SharedStaticKVCachePlan plan =
+      plan_shared_static_kv_cache(target, draft);
 
   EXPECT_EQ(plan.target.shared_slot_bytes(), 17 * 7864320);
   EXPECT_EQ(plan.target.shared_slab_count(), 139);
@@ -1251,8 +1245,21 @@ TEST(KVCacheEstimationTest, SharedKPoolPlanAlignsStateBeforeBudgeting) {
       SCOPED_TRACE(::testing::Message() << "draft_kpool=" << draft_kpool
                                         << ", draft_slots=" << draft_slots);
       ModelArgs draft_args;
-      draft_args.index_head_dim(64).index_kpool(draft_kpool);
+      draft_args.model_type("glm5_next_mtp")
+          .n_layers(1)
+          .n_heads(1)
+          .head_dim(32)
+          .index_n_heads(1)
+          .index_head_dim(64)
+          .index_kpool(draft_kpool)
+          .index_kpool_compress(true);
+      CacheLayoutOptions layout_options;
+      layout_options.dtype = torch::kBFloat16;
+      layout_options.block_size = 32;
+      layout_options.kpool_layout = KPoolCacheLayout::COMPRESSED_WITH_TAIL;
       KVCacheCapacity draft_cap;
+      draft_cap.model_layout(
+          std::make_shared<ModelCacheLayout>(draft_args, layout_options));
       draft_cap.kpool_layout(KPoolCacheLayout::COMPRESSED_WITH_TAIL)
           .block_size(32)
           .n_layers(1)
@@ -1275,6 +1282,18 @@ TEST(KVCacheEstimationTest, SharedKPoolPlanAlignsStateBeforeBudgeting) {
       EXPECT_EQ(plan.draft.kpool_tail_len(), draft_kpool == 4 ? 16 : 32);
       EXPECT_EQ(plan.draft.kpool_tail_slot_size(),
                 draft_kpool == 4 ? 4096 : 8192);
+      ASSERT_NE(plan.draft.model_layout(), nullptr);
+      ASSERT_TRUE(plan.draft.model_layout()->recurrent_partition().has_value());
+      EXPECT_EQ(plan.draft.model_layout()
+                    ->recurrent_partition()
+                    ->tail_tokens_per_slot(),
+                plan.draft.kpool_tail_len());
+      EXPECT_EQ(plan.draft.model_layout()->kpool_tail_slot_size(),
+                plan.draft.kpool_tail_slot_size());
+      EXPECT_EQ(draft_cap.model_layout()
+                    ->recurrent_partition()
+                    ->tail_tokens_per_slot(),
+                draft_kpool);
       EXPECT_EQ(plan.draft.linear_cache_size_in_bytes(),
                 draft_kpool == 4 ? 16384 : 32768);
       EXPECT_EQ(plan.target.n_blocks(), draft_kpool == 4 ? 3 : 1);
@@ -1289,8 +1308,21 @@ TEST(KVCacheEstimationTest, SharedKPoolPlanAlignsStateBeforeBudgeting) {
 
 TEST(KVCacheEstimationTest, SharedKPoolPlanRejectsInsufficientMemory) {
   ModelArgs draft_args;
-  draft_args.index_kpool(4).index_head_dim(16);
+  draft_args.model_type("glm5_next_mtp")
+      .n_layers(1)
+      .n_heads(1)
+      .head_dim(16)
+      .index_n_heads(1)
+      .index_kpool(4)
+      .index_head_dim(16)
+      .index_kpool_compress(true);
+  CacheLayoutOptions layout_options;
+  layout_options.dtype = torch::kBFloat16;
+  layout_options.block_size = 16;
+  layout_options.kpool_layout = KPoolCacheLayout::COMPRESSED_WITH_TAIL;
   KVCacheCapacity capacity;
+  capacity.model_layout(
+      std::make_shared<ModelCacheLayout>(draft_args, layout_options));
   capacity.block_size(16)
       .slot_size(64)
       .index_slot_size(8)
@@ -2342,5 +2374,134 @@ TEST(KVCacheIndexCacheBytesTest, CompressedTailChargesWholePools) {
             capacity.index_slot_size() * options.block_size);
 }
 #endif
+
+TEST(KVCacheEstimationTest,
+     RetainsValidatedPartitionsWhenCapacityAndModelChange) {
+  ModelArgs args = make_linear_attention_args();
+  args.model_type("qwen3_5");
+  KVCacheEstimateOptions options = make_linear_attention_options();
+  const KVCacheCapacity smaller = estimate_kv_cache_capacity(args, options);
+  options.cache_size_in_bytes *= 2;
+  KVCacheCapacity larger = estimate_kv_cache_capacity(args, options);
+  ASSERT_LT(smaller.n_blocks(), larger.n_blocks());
+  ASSERT_NE(smaller.model_layout(), nullptr);
+  ASSERT_NE(larger.model_layout(), nullptr);
+  EXPECT_EQ(smaller.model_layout()->full_layers(),
+            larger.model_layout()->full_layers());
+  EXPECT_EQ(smaller.model_layout()->linear_layers(),
+            larger.model_layout()->linear_layers());
+  EXPECT_EQ(smaller.slot_size(), larger.slot_size());
+  EXPECT_EQ(smaller.linear_slot_size(), larger.linear_slot_size());
+
+  args.layer_types({"full_attention",
+                    "full_attention",
+                    "full_attention",
+                    "full_attention"})
+      .linear_num_value_heads(0)
+      .head_dim(128);
+  larger.n_blocks(0).num_linear_state_blocks(0).slot_size(0).linear_slot_size(
+      0);
+  const auto paged =
+      build_paged_cache_partition(CachePartitionId{"retained", 0},
+                                  *larger.model_layout(),
+                                  /*token_stride=*/16,
+                                  /*enable_prefix_cache=*/true);
+  const auto recurrent =
+      build_recurrent_cache_partition(CachePartitionId{"retained", 1},
+                                      *larger.model_layout(),
+                                      /*checkpoint_stride=*/32,
+                                      /*enable_prefix_cache=*/true);
+  ASSERT_TRUE(paged.has_value());
+  ASSERT_TRUE(recurrent.has_value());
+  EXPECT_EQ(paged->find_component(CacheComponentRole::KEY)->layers,
+            (std::vector<int32_t>{1, 3}));
+  EXPECT_EQ(recurrent->find_component(CacheComponentRole::SSM)->layers,
+            (std::vector<int32_t>{0, 2}));
+  EXPECT_EQ(recurrent->checkpoint_stride(), 32);
+}
+
+TEST(KVCacheEstimationTest, GroupedOwnershipSurvivesZeroedPoolCounts) {
+  ModelArgs args;
+  args.model_type("deepseek_v4")
+      .n_layers(3)
+      .head_dim(16)
+      .index_head_dim(8)
+      .sliding_window(128)
+      .compress_ratios({1, 4, 128});
+  KVCacheEstimateOptions options;
+  options.dtype = torch::kBFloat16;
+  options.block_size = 128;
+  options.max_seqs_per_batch = 2;
+  options.max_tokens_per_batch = 256;
+  options.cache_size_in_bytes = 16 * 1024 * 1024;
+  KVCacheCapacity capacity = estimate_kv_cache_capacity(args, options);
+  ASSERT_GT(capacity.c4_count(), 0);
+  ASSERT_GT(capacity.c128_count(), 0);
+  capacity.swa_count(0).c4_count(0).c128_count(0);
+  args.compress_ratios({1, 1, 1});
+  const auto partitions = build_grouped_cache_partitions(
+      "retained", *capacity.model_layout(), /*token_stride=*/128);
+  ASSERT_EQ(partitions.size(), 3u);
+  EXPECT_TRUE(partitions[0].is_sliding_window());
+  EXPECT_EQ(partitions[1].compression_ratio(), 4);
+  EXPECT_EQ(partitions[1].find_component(CacheComponentRole::KEY)->layers,
+            std::vector<int32_t>{1});
+  EXPECT_EQ(partitions[2].compression_ratio(), 128);
+  EXPECT_EQ(partitions[2].find_component(CacheComponentRole::KEY)->layers,
+            std::vector<int32_t>{2});
+}
+
+TEST(KVCacheEstimationTest,
+     DirectHeadOverridesRemainDistinctFromTopologyDefaults) {
+  const ModelArgs args = make_standard_args();
+  KVCacheEstimateOptions direct_options = make_estimate_options();
+  const KVCacheCapacity direct =
+      estimate_kv_cache_capacity(args, direct_options);
+  const KVCacheCapacity topology =
+      KVCacheEstimator(args).estimate(direct_options);
+  EXPECT_EQ(direct.slot_size(), 128);
+  EXPECT_EQ(topology.slot_size(), 256);
+  EXPECT_EQ(direct.n_blocks(), 2 * topology.n_blocks());
+  EXPECT_EQ(direct.model_layout()->n_local_kv_heads(), 2);
+  EXPECT_EQ(topology.model_layout()->n_local_kv_heads(), 4);
+}
+
+TEST(KVCacheEstimationTest,
+     UnmigratedHybridBudgetDoesNotInventTypedPartitions) {
+  ModelArgs args = make_linear_attention_args();
+  args.model_type("unmigrated_hybrid");
+  const KVCacheCapacity capacity =
+      estimate_kv_cache_capacity(args, make_linear_attention_options());
+  EXPECT_GT(capacity.n_blocks(), 0);
+  EXPECT_GT(capacity.linear_cache_size_in_bytes(), 0);
+  EXPECT_FALSE(capacity.model_layout()->paged_partition().has_value());
+  EXPECT_FALSE(capacity.model_layout()->recurrent_partition().has_value());
+}
+
+TEST(KVCacheEstimationTest, PrefixBurstKeepsCheckpointRatioOfReusedLayers) {
+  ModelArgs args;
+  args.model_type("deepseek_v41")
+      .n_layers(6)
+      .head_dim(16)
+      .index_head_dim(8)
+      .sliding_window(128)
+      .compress_ratios({0, 0, 2, 4, 1, 1})
+      .kv_source_layer_ids({2, 4});
+  KVCacheEstimateOptions options;
+  options.dtype = torch::kFloat32;
+  options.block_size = 128;
+  options.cache_size_in_bytes = 16 * 1024 * 1024;
+  options.max_seqs_per_batch = 1;
+  options.enable_dp_fair_token_budget = true;
+  options.dp_size = 2;
+  options.instance_role = InstanceRole::PREFILL;
+  options.enable_prefix_cache = true;
+  const KVCacheCapacity capacity = estimate_kv_cache_capacity(args, options);
+  EXPECT_EQ(capacity.swa_count(), 8);
+  EXPECT_EQ(capacity.c4_count(), 0);
+  ASSERT_EQ(capacity.model_layout()->grouped_partitions().size(), 3u);
+  EXPECT_EQ(
+      capacity.model_layout()->grouped_partitions()[2].compression_ratio(), 2);
+}
 
 }  // namespace xllm

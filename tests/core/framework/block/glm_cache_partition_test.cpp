@@ -16,6 +16,7 @@ limitations under the License.
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -24,6 +25,7 @@ limitations under the License.
 #include "core/framework/block/block_manager_test_utils.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/request/sequence.h"
+#include "core/kv_cache/layout/model_cache_layout.h"
 #include "core/kv_cache/manager/block_manager_pool.h"
 #include "core/kv_cache/manager/kv_cache_manager_factory.h"
 #include "core/kv_cache/storage/kv_cache.h"
@@ -117,6 +119,14 @@ TEST_F(GlmCachePartitionTest, HybridPartitionsMatchStorageAndStateGrowth) {
           .enable_prefix_cache(false)
           .enable_linear_state(true)
           .num_speculative_tokens(2);
+      CacheLayoutOptions layout_options;
+      layout_options.block_size = 8;
+      layout_options.num_speculative_tokens = 2;
+      layout_options.kpool_layout = compressed_kpool
+                                        ? KPoolCacheLayout::COMPRESSED_WITH_TAIL
+                                        : KPoolCacheLayout::PACKED;
+      capacity.model_layout(
+          std::make_shared<const ModelCacheLayout>(args, layout_options));
       auto result = KVCacheManagerFactory::create(
           capacity,
           args,
