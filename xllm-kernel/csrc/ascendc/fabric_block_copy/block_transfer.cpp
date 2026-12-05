@@ -277,8 +277,18 @@ SharedHostStorage::SharedHostStorage(int64_t bytes) {
   id_ = shmget(IPC_PRIVATE,
                physical,
                IPC_CREAT | 0600 | SHM_HUGETLB | HUGETLB_FLAG_ENCODE_2MB);
-  TORCH_CHECK(
-      id_ >= 0, "create shared Fabric HugeTLB storage: ", std::strerror(errno));
+  if (id_ < 0) {
+    const int create_error = errno;
+    const char* hint =
+        create_error == EPERM
+            ? ". Grant CAP_IPC_LOCK or run the worker in the group configured "
+              "by vm.hugetlb_shm_group."
+            : "";
+    TORCH_CHECK(false,
+                "create shared Fabric HugeTLB storage: ",
+                std::strerror(create_error),
+                hint);
+  }
   address_ = shmat(id_, nullptr, 0);
   const int attach_error = errno;
   // On Linux peers can attach an IPC_RMID segment while this mapping lives.

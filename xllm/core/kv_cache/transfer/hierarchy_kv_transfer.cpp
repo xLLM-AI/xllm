@@ -366,6 +366,8 @@ void HierarchyKVTransfer::create_host_cache(
     host_options.enable_kv_cache_huge_page_allocator(false);
     if (config.fabric_allocator != nullptr) {
       if (config.fabric_allocator->is_shared()) {
+        // TODO: Include the Draft domain's DCP split rank in the Host sharing
+        // key and verify a Fabric round trip with distinct Draft shards.
         const int32_t split_rank =
             domain->role == CacheRole::TARGET &&
                     is_kv_split_cache_block_type(block_type)
