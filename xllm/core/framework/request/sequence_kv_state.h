@@ -19,6 +19,7 @@ limitations under the License.
 #include <map>
 #include <memory>
 #include <optional>
+#include <ranges>
 #include <utility>
 #include <vector>
 
@@ -98,6 +99,16 @@ class KVCacheState {
   std::vector<Block>* mutable_blocks(BlockType type);
   // Number of blocks held under `type`.
   size_t num_blocks(BlockType type) const;
+  auto block_groups(std::optional<BlockType> excluded_type) const {
+    const CachePartitionId* excluded_partition =
+        excluded_type ? &partition_id(*excluded_type) : nullptr;
+    return composite_blocks_ |
+           std::views::filter([excluded_partition](const auto& group) {
+             return excluded_partition == nullptr ||
+                    group.first != *excluded_partition;
+           }) |
+           std::views::values;
+  }
   // True if the sequence holds any cache-bearing blocks (KV / SWA / C4 / C128).
   // Excludes EMBEDDING, which is a per-sequence resource, not token cache. Used
   // to decide whether an allocation that started from an empty sequence should
