@@ -19,6 +19,7 @@ from __future__ import annotations
 import torch
 import torch_npu
 from xllm_kernel.ops.gemm import grouped_matmul, grouped_matmul_out, has_grouped_matmul_out
+from xllm_kernel.ops.gemm.fractal_nz import pack_fractal_nz
 from xllm_kernel.ops.moe import (
     dequant_swiglu_quant as dequant_swiglu_quant,
 )
@@ -39,7 +40,6 @@ from xllm_kernel.ops.moe import (
     moe_gating_top_k_hash as moe_gating_top_k_hash,
 )
 
-_FRACTAL_NZ_FORMAT = 29
 # The installed torch_npu runtime uses 1 for int8. Keep this named instead of
 # using a magic value at the call site.
 _TORCH_INT8_DTYPE = 1
@@ -190,16 +190,13 @@ def prepare_grouped_moe_weights(
         The two weights in the fractal-NZ format the grouped kernels expect.
     """
     _enable_internal_format()
-    return (
-        torch_npu.npu_format_cast(w13, _FRACTAL_NZ_FORMAT),
-        torch_npu.npu_format_cast(w2, _FRACTAL_NZ_FORMAT),
-    )
+    return pack_fractal_nz(w13), pack_fractal_nz(w2)
 
 
 def format_cast_nz(weight: torch.Tensor) -> torch.Tensor:
     """Cast a single weight tensor to fractal-NZ format."""
     _enable_internal_format()
-    return torch_npu.npu_format_cast(weight, _FRACTAL_NZ_FORMAT)
+    return pack_fractal_nz(weight)
 
 
 def _grouped_moe_impl(
