@@ -631,15 +631,33 @@ class HostKVConnector::HostPlan final : public TransferPlan {
       }
       binding->bind_writeback(
           std::move(blocks),
-          [done = std::move(done), count = data.blocks.size()](bool ran) {
-            done({ran ? Outcome::SUCCEEDED : Outcome::CANCELLED,
-                  ran ? count : 0});
+          [done = std::move(done),
+           coordinator = owner_.transfer_coordinator_,
+           rank = dp_rank,
+           batch = *batch_id,
+           count = data.blocks.size()](bool ran) mutable {
+            if (!ran) {
+              done({Outcome::CANCELLED, 0});
+              return;
+            }
+            CHECK(coordinator);
+            auto receipts = coordinator->wait_for_host_writeback(rank, batch);
+            CHECK(!receipts.empty());
+            folly::collectAll(std::move(receipts))
+                .via(&folly::InlineExecutor::instance())
+                .thenValue([done = std::move(done), count](auto&& results) {
+                  for (const auto& result : results) {
+                    CHECK(result.hasValue() && result.value())
+                        << "Unconfirmed Host KV writeback";
+                  }
+                  done({Outcome::SUCCEEDED, count});
+                });
           });
       return;
     }
-    if (batch_id) {
+    if (!data.restoring.empty()) {
       auto binding = data.binding.lock();
-      if (!binding) {
+      if (batch_id && !binding) {
         done({Outcome::CANCELLED, 0});
         return;
       }
@@ -656,7 +674,9 @@ class HostKVConnector::HostPlan final : public TransferPlan {
         owner_.loading_sequences_.at(row.sequence).mappings.clear();
         row.sequence->take_host_restore_blocks();
       }
-      binding->require_host_restore();
+      if (binding) {
+        binding->require_host_restore();
+      }
     }
     auto& workers_ = owner_.transfer_coordinator_;
     CHECK(workers_);
@@ -704,7 +724,10 @@ KVConnector::BuildResult HostKVConnector::build_transfer_plan(
     TransferOption&& option) {
   if (auto* restore = dynamic_cast<RestoreOption*>(&option)) {
     TransferRequest request(restore->dp_rank);
-    for (Sequence* sequence : restore->batch.sequence_plan().sequences()) {
+    Batch* batch = restore->batch;
+    const size_t num_rows = batch ? batch->size() : 1;
+    for (size_t row = 0; row < num_rows; ++row) {
+      Sequence* sequence = batch ? (*batch)[row] : restore->sequence;
       const auto it = loading_sequences_.find(sequence);
       if (it == loading_sequences_.end() || it->second.mappings.empty()) {
         continue;
@@ -728,9 +751,11 @@ KVConnector::BuildResult HostKVConnector::build_transfer_plan(
                     .second;
       });
     }
-    request.batch_id = restore->batch.batch_id();
-    request.binding = restore->batch.bind_kv_transfers();
-    VLOG(1) << "[HostKV][BatchRestore] batch_id=" << *request.batch_id
+    if (batch) {
+      request.batch_id = batch->batch_id();
+      request.binding = batch->bind_kv_transfers();
+    }
+    VLOG(1) << "[HostKV][Restore] batch_id=" << request.batch_id.value_or(0)
             << " dp_rank=" << request.dp_rank
             << " sequences=" << request.restoring.size()
             << " mappings=" << request.blocks.size();
@@ -777,6 +802,20 @@ void HostKVConnector::start_plan(TransferRequest request) {
   CHECK(status.ok()) << status.message();
 }
 
+HostKVConnector::RestoreOption::RestoreOption(Sequence& sequence)
+    : dp_rank(sequence.dp_rank()), sequence(&sequence) {}
+
+bool HostKVConnector::submit_restore(Sequence& sequence) {
+  auto built = build_transfer_plan(RestoreOption(sequence));
+  CHECK(built.hasValue());
+  if (!*built) {
+    return false;
+  }
+  const auto status = submit(std::move(*built));
+  CHECK(status.ok()) << status.message();
+  return true;
+}
+
 bool HostKVConnector::is_loading(Sequence* sequence) const {
   return loading_sequences_.contains(sequence);
 }
@@ -792,11 +831,13 @@ void HostKVConnector::prepare_prefill_writeback(int32_t dp_rank, Batch& batch) {
     return;
   }
   auto write = std::make_shared<WriteReservation>();
-  for (size_t row = 0; row < batch.sequence_plan().size(); ++row) {
-    const auto [seq, budget] = batch.sequence_plan()[row];
+  const auto& budgets = batch.get_allowed_max_tokens();
+  for (size_t row = 0; row < batch.size(); ++row) {
+    Sequence* seq = batch[row];
     if (!seq->is_prefill_stage() || seq->is_graph_warmup()) {
       continue;
     }
+    const uint32_t budget = budgets[row];
     const auto& device = seq->kv_state();
     auto& staging = seq->host_kv_state();
     const size_t ready = device.kv_cache_tokens_num();

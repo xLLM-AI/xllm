@@ -74,6 +74,7 @@ class BlockManagerPool : public KVCacheManager {
 
   void transfer_blocks(BatchGroup& batches) override;
   void transfer_blocks() override;
+  bool submit_decode_restore(Sequence* sequence) override;
   bool has_pending_async_block_release() const override;
   void begin_prefix_batch() override;
   void prepare_prefix_consumer(Sequence* sequence) override;

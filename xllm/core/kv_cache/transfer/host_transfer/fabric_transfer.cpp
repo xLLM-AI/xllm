@@ -289,8 +289,6 @@ class FabricHostKVTransfer final : public HostKVTransfer {
       // An executor that submits a fused group exposes that group's output
       // when it returns. Only the suffix without layer events remains here.
       copy_through(owner_.layout().num_layers());
-      CHECK_EQ(owner_.offload_stream_.synchronize(), 0)
-          << "Prefill Fabric writeback failed";
       lock_.unlock();
     }
 
@@ -321,6 +319,13 @@ class FabricHostKVTransfer final : public HostKVTransfer {
     CHECK(valid_request(request, /*is_load=*/false));
     return std::make_shared<PrefillWriteback>(
         *this, request, producer, std::move(other));
+  }
+
+  std::shared_ptr<StreamEvent> record_writeback_completion() override {
+    std::lock_guard lock(offload_mutex_);
+    auto event = offload_stream_.record_event();
+    CHECK(event) << "Could not record Fabric D2H completion";
+    return event;
   }
 
   bool offload_impl(const HostKVRequest& request) override {

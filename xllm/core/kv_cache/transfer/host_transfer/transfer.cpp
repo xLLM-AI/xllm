@@ -87,6 +87,11 @@ std::shared_ptr<FabricPrefillWriteback> HostKVTransfer::start_prefill_writeback(
   LOG(FATAL) << "Prefill writeback requires Fabric Host storage";
   return nullptr;
 }
+
+std::shared_ptr<StreamEvent> HostKVTransfer::record_writeback_completion() {
+  LOG(FATAL) << "Prefill writeback requires Fabric Host storage";
+  return nullptr;
+}
 #endif
 
 bool HostKVTransfer::offload(const HostKVRequest& request) {

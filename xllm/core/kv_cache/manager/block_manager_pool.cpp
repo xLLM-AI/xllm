@@ -193,6 +193,10 @@ void BlockManagerPool::transfer_blocks() {
     host_connector_->submit_pending();
   }
 }
+bool BlockManagerPool::submit_decode_restore(Sequence* sequence) {
+  return host_connector_ && host_connector_->submit_restore(*sequence);
+}
+
 bool BlockManagerPool::has_pending_async_block_release() const {
   return host_connector_ && host_connector_->has_pending();
 }

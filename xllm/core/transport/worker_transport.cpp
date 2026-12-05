@@ -140,8 +140,9 @@ void WorkerTransport::transfer_kv_blocks(
   channel_->transfer_kv_blocks(batch_id, block_transfer_info);
 }
 
-bool WorkerTransport::wait_for_kv_blocks_transfer(uint64_t batch_id) {
-  return channel_->wait_for_kv_blocks_transfer(batch_id);
+bool WorkerTransport::wait_for_kv_blocks_transfer(uint64_t batch_id,
+                                                  bool writeback) {
+  return channel_->wait_for_kv_blocks_transfer(batch_id, writeback);
 }
 
 void WorkerTransport::prefetch_from_storage(

@@ -328,15 +328,17 @@ void RpcChannel::transfer_kv_blocks(
       << batch_id;
 }
 
-bool RpcChannel::wait_for_kv_blocks_transfer(uint64_t batch_id) {
+bool RpcChannel::wait_for_kv_blocks_transfer(uint64_t batch_id,
+                                             bool writeback) {
   proto::WaitForKVBlocksTransferRequest request;
   request.set_batch_id(batch_id);
+  request.set_writeback(writeback);
   proto::Status response;
   brpc::Controller controller;
   stub_->WaitForKVBlocksTransfer(&controller, &request, &response, nullptr);
   if (controller.Failed() || !response.ok()) {
-    LOG(ERROR) << "Host KV restore completion RPC failed for batch_id="
-               << batch_id << ": " << controller.ErrorText();
+    LOG(ERROR) << "Host KV completion RPC failed for batch_id=" << batch_id
+               << ": " << controller.ErrorText();
     return false;
   }
   return true;

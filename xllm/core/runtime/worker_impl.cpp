@@ -1153,15 +1153,25 @@ folly::SemiFuture<std::optional<ForwardOutput>> WorkerImpl::step_async_impl(
                         promise = std::move(promise)]() mutable {
     set_hierarchy_layer_synchronizer(input.input_params);
 
+    std::optional<ForwardOutput> output;
     if (enable_schedule_overlap()) {
-      promise.setValue(schedule_overlap_.execute(*this, input));
-      return;
+      output = schedule_overlap_.execute(*this, input);
+    } else {
+      output = this->step(input);
+      observe_execution_memory(input.input_params.meta.is_graph_warmup);
+      if (output.has_value()) {
+        output->is_graph_warmup = input.input_params.meta.is_graph_warmup;
+      }
     }
-    auto output = this->step(input);
-    observe_execution_memory(input.input_params.meta.is_graph_warmup);
-    if (output.has_value()) {
-      output->is_graph_warmup = input.input_params.meta.is_graph_warmup;
+#if defined(USE_NPU)
+    if (!input.input_params.meta.host_writeback.empty() &&
+        !hierarchy_kv_cache_role_.has_value()) {
+      // The enclosing step has enqueued target and draft copies on the same
+      // Fabric stream. This event certifies the worker's full share.
+      hierarchy_kv_transfer_->record_writeback_completion(
+          input.input_params.meta.batch_id);
     }
+#endif
     promise.setValue(std::move(output));
   });
   return future;
@@ -1612,9 +1622,13 @@ uint32_t WorkerImpl::transfer_kv_blocks(
   return 0;
 }
 
-bool WorkerImpl::wait_for_kv_blocks_transfer(uint64_t batch_id) {
-  return hierarchy_kv_transfer_ != nullptr &&
-         hierarchy_kv_transfer_->wait_for_load(batch_id);
+bool WorkerImpl::wait_for_kv_blocks_transfer(uint64_t batch_id,
+                                             bool writeback) {
+  if (!hierarchy_kv_transfer_) {
+    return false;
+  }
+  return writeback ? hierarchy_kv_transfer_->wait_for_writeback(batch_id)
+                   : hierarchy_kv_transfer_->wait_for_load(batch_id);
 }
 
 uint32_t WorkerImpl::transfer_kv_blocks(

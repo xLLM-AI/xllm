@@ -79,10 +79,13 @@ class HostKVConnector final : public KVConnector {
   bool is_loading(Sequence* sequence) const;
   bool cancel_load(Sequence* sequence);
   struct RestoreOption final : TransferOption {
-    RestoreOption(uint32_t rank, Batch& batch) : dp_rank(rank), batch(batch) {}
+    RestoreOption(uint32_t rank, Batch& batch) : dp_rank(rank), batch(&batch) {}
+    explicit RestoreOption(Sequence& sequence);
     uint32_t dp_rank;
-    Batch& batch;
+    Batch* batch = nullptr;
+    Sequence* sequence = nullptr;
   };
+  bool submit_restore(Sequence& sequence);
   void prepare_prefill_writeback(int32_t dp_rank, Batch& batch);
   void submit_pending();
 

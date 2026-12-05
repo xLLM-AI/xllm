@@ -17,6 +17,8 @@ limitations under the License.
 
 #include <gtest/gtest.h>
 
+#include <optional>
+
 #include "core/kv_cache/transfer/kv_transfer_coordinator_base.h"
 
 namespace xllm::test {
@@ -32,6 +34,9 @@ class PrefixCopyRecorder final : public KVTransferCoordinatorBase {
   std::vector<folly::SemiFuture<uint32_t>> transfer_kv_blocks(
       uint32_t dp_rank,
       const std::vector<BlockTransferInfo>& infos) override {
+    if (infos.front().transfer_type == TransferType::H2D) {
+      return transfer_kv_blocks(dp_rank, /*batch_id=*/0, infos);
+    }
     write_dp = dp_rank;
     writes_ = infos;
     return completed(infos.size());
@@ -39,8 +44,9 @@ class PrefixCopyRecorder final : public KVTransferCoordinatorBase {
 
   std::vector<folly::SemiFuture<uint32_t>> transfer_kv_blocks(
       uint32_t dp_rank,
-      uint64_t /*batch_id*/,
+      uint64_t batch_id,
       const std::vector<BlockTransferInfo>& infos) override {
+    load_batch_id = batch_id;
     load_dp = dp_rank;
     loads_ = infos;
     if (delay_load_) {
@@ -64,6 +70,7 @@ class PrefixCopyRecorder final : public KVTransferCoordinatorBase {
 
   int32_t write_dp = -1;
   int32_t load_dp = -1;
+  std::optional<uint64_t> load_batch_id;
 
  private:
   bool delay_load_;

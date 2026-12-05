@@ -120,6 +120,24 @@ KVTransferCoordinator::transfer_kv_blocks(
   return futures;
 }
 
+std::vector<folly::SemiFuture<bool>>
+KVTransferCoordinator::wait_for_host_writeback(uint32_t dp_rank,
+                                               uint64_t batch_id) {
+  const auto& worker_clients =
+      distributed_worker_manager_->get_worker_clients();
+  const auto workers = KVTransferTopology::get_dp_worker_range(
+      worker_clients.size(), options_.dp_size, static_cast<int32_t>(dp_rank));
+  CHECK(workers.has_value()) << "Invalid DP topology for Host KV writeback.";
+  std::vector<folly::SemiFuture<bool>> futures;
+  futures.reserve(workers->count);
+  for (size_t rank = workers->begin; rank < workers->begin + workers->count;
+       ++rank) {
+    futures.emplace_back(
+        worker_clients[rank]->wait_for_host_writeback(batch_id));
+  }
+  return futures;
+}
+
 void KVTransferCoordinator::prefetch_from_storage(
     uint32_t dp_rank,
     std::shared_ptr<const StoragePrefetchRequest> request,
