@@ -1,0 +1,153 @@
+{
+  "head": "1a14ec81b61aa651606924391b0aef0a2f9f98ed",
+  "upstream_base": "0d5231679bd7549b1c6b0e2212773601829407c5",
+  "native_compile_source": "4217f21261a87e3b7820b7a06f630679c23e11c5",
+  "environment": {
+    "python": "3.12.13",
+    "architecture": "aarch64",
+    "container_os": "NAME=\"openEuler\"\nVERSION=\"24.03 (LTS-SP3)\"\nID=\"openEuler\"\nVERSION_ID=\"24.03\"\nPRETTY_NAME=\"openEuler 24.03 (LTS-SP3)\"\nANSI_COLOR=\"0;31\"\n\n",
+    "packages": {
+      "torch_npu": "2.10.0.post4",
+      "triton": "3.5.0",
+      "tilelang": "0.1.4+ubuntu.24.3.cann910",
+      "triton_ascend": "3.2.2",
+      "torch": "2.10.0+cpu",
+      "torchvision": "0.25.0+cpu",
+      "xllm_npu_torch2.10.0": "0.12.0"
+    },
+    "cann": "9.1.0",
+    "driver": "26.1.1"
+  },
+  "hardware": {
+    "model": "Ascend 910B2",
+    "physical_devices_used": 1,
+    "tensor_parallel_size": 1,
+    "hbm_gib": 64,
+    "container_cpu_limit": 16,
+    "container_memory_gib": 96
+  },
+  "wheel": {
+    "source_commit": "1a14ec81b61aa651606924391b0aef0a2f9f98ed",
+    "native_compile_commit": "4217f21261a87e3b7820b7a06f630679c23e11c5",
+    "changed_wheel_members": [
+      "xllm/python/kernels_npu/linear.py",
+      "xllm_npu_torch2_10_0-0.12.0.dist-info/RECORD"
+    ],
+    "all_other_member_crcs_identical": true,
+    "new_sha256": "85b1d2add4e33fac221c81376cbf9da5e3d588210dc61143a663453ad6ca0448"
+  },
+  "upstream_compatibility": {
+    "measured_feature": "1a14ec81b61aa651606924391b0aef0a2f9f98ed",
+    "current_upstream_checked": "acc8952053b30400bed26334b4f792dd9a0b6c8f",
+    "merged_tree": "1025a1beadd7fb713b5a48651388bf9b6e1c31b3",
+    "merge_tree_exit_code": 0,
+    "conflicts": [],
+    "diff_check": "passed",
+    "working_tree_and_index_unchanged": true,
+    "feature_files": [
+      {
+        "path": "xllm/python/models/qwen3.py",
+        "measured_blob": "9938704cbea61c90eff31ea73a26a8f54b381896",
+        "merged_blob": "19fde1907e40b39814c71424ea7b2672b1a1dd91",
+        "diff_from_measured": "diff --git a/xllm/python/models/qwen3.py b/xllm/python/models/qwen3.py\nindex 9938704c..19fde190 100644\n--- a/xllm/python/models/qwen3.py\n+++ b/xllm/python/models/qwen3.py\n@@ -80,6 +80,9 @@ class Qwen3Config:\n     mrope_section: Sequence[int] = ()\n     rope_scaling: dict[str, Any] = field(default_factory=dict)\n \n+    def __post_init__(self) -> None:\n+        self.sliding_window = max(self.sliding_window, 0)\n+\n     @classmethod\n     def from_dict(cls, d: dict) -> Qwen3Config:\n         def pick(*keys: str, default: Any = None) -> Any:\n@@ -109,7 +112,7 @@ class Qwen3Config:\n             max_position_embeddings=int(pick(\"max_position_embeddings\", default=40960)),\n             vocab_size=int(pick(\"vocab_size\", default=151936)),\n             tie_word_embeddings=bool(pick(\"tie_word_embeddings\", default=True)),\n-            sliding_window=int(pick(\"sliding_window\", default=0)),\n+            sliding_window=0 if d.get(\"use_sliding_window\") is False else int(pick(\"sliding_window\", default=0)),\n             attention_bias=bool(pick(\"attention_bias\", default=False)),\n             tp_size=int(pick(\"tp_size\", default=1)),\n             tp_rank=int(pick(\"tp_rank\", default=0)),"
+      },
+      {
+        "path": "xllm/python/models/qwen3_vl.py",
+        "measured_blob": "d168e4a354e6b4982e6ffae2ad8f8c405fe8ba21",
+        "merged_blob": "d168e4a354e6b4982e6ffae2ad8f8c405fe8ba21",
+        "diff_from_measured": ""
+      },
+      {
+        "path": "xllm/python/kernels_npu/linear.py",
+        "measured_blob": "8f50a69278dbdc5ea97067a9d2710fb14eb2322d",
+        "merged_blob": "8f50a69278dbdc5ea97067a9d2710fb14eb2322d",
+        "diff_from_measured": ""
+      },
+      {
+        "path": "xllm/python/kernels_npu/triton/split_qkv_rmsnorm_mrope_opt01.py",
+        "measured_blob": "3843116eaebdc538dc266c052f466ffb543c7159",
+        "merged_blob": "3843116eaebdc538dc266c052f466ffb543c7159",
+        "diff_from_measured": ""
+      }
+    ],
+    "feature_patch_stat_on_new_main": "benchmarks/opt01/README.md                         | 267 +++++++++++\n benchmarks/opt01/RESULTS.md                        | 117 +++++\n benchmarks/opt01/bench_2k2k.py                     | 157 +++++++\n benchmarks/opt01/evidence/README.md                |  29 ++\n benchmarks/opt01/evidence/accuracy_summary.json    | 237 ++++++++++\n benchmarks/opt01/evidence/boundary_checks.json     | 143 ++++++\n benchmarks/opt01/evidence/extended_summary.json    | 493 +++++++++++++++++++++\n benchmarks/opt01/evidence/kernel_checks.json       | 211 +++++++++\n .../opt01/evidence/measured_source_manifest.json   |  60 +++\n benchmarks/opt01/evidence/performance_summary.json | 215 +++++++++\n benchmarks/opt01/evidence/profile_summary.json     | 290 ++++++++++++\n benchmarks/opt01/make_fixtures.py                  |  40 ++\n benchmarks/opt01/opt01_validation_hooks.py         | 209 +++++++++\n benchmarks/opt01/run_accuracy.py                   |  49 ++\n benchmarks/opt01/vlm_workload.py                   | 149 +++++++\n tests/python/test_npu_linear_weight_preparation.py |  93 ++++\n tests/python/test_opt01_mrope_boundaries.py        | 146 ++++++\n tests/python/test_opt01_mrope_dispatch.py          |  75 ++++\n tests/python/test_opt01_mrope_kernel.py            | 142 ++++++\n xllm/python/kernels_npu/linear.py                  |   7 +-\n .../triton/split_qkv_rmsnorm_mrope_opt01.py        | 305 +++++++++++++\n xllm/python/models/qwen3.py                        |  18 +-\n xllm/python/models/qwen3_vl.py                     |  25 ++\n 23 files changed, 3475 insertions(+), 2 deletions(-)",
+    "scope": "Clean merge compatibility and target-source comparison. Current NPU measurements remain attributed to the measured feature/base; no full runtime execution on the newer merged tree is claimed."
+  },
+  "build_generated_dependency_source": {
+    "feature_source": "1a14ec81b61aa651606924391b0aef0a2f9f98ed",
+    "ops_source": "8bd2b014c38fec33ecf14dd33e05e8ad792ec5c8",
+    "catlass_source": "1483c7d245b200c62571a4130e24453bc81c31ed",
+    "nested_tracked_diff": "include/catlass/epilogue/block/block_epilogue_dequant.hpp",
+    "diff_exactly_matches_upstream_build_sh_conversion": true,
+    "changed_occurrences": 11,
+    "generated_arch_headers": [
+      "xllm_ops/x_attention/op_host/xa_arch_config.h",
+      "xllm_ops/x_flash_attention_infer/op_host/xfa_arch_config.h"
+    ],
+    "build_script_sha256": "2a592718e2082fb06816ac606d60120fdcf842560e43094476032334a50b0ef1",
+    "untracked_model_fixtures": "benchmarks/opt01/fixtures/ generated by make_fixtures.py",
+    "note": "Main tracked feature files match installed wheel; nested dirty flag is the upstream SDK build-generated macro adaptation, not an unrecorded OPT-01 code change."
+  },
+  "files": [
+    {
+      "path": "benchmarks/opt01/bench_2k2k.py",
+      "sha256_lf": "c4e68454fe20cba5c3ed2f26455482bd22fa76da35f8622808b0b7e03d48216b"
+    },
+    {
+      "path": "benchmarks/opt01/make_fixtures.py",
+      "sha256_lf": "ed0a2d8259a501f9a9d80112c435f9538808e156b8dfaaf2479bbd192eaae764"
+    },
+    {
+      "path": "benchmarks/opt01/opt01_validation_hooks.py",
+      "sha256_lf": "361862fc78f35fa16609b3004603a16391adfda96b89a844bc26935a6290cdd5"
+    },
+    {
+      "path": "benchmarks/opt01/run_accuracy.py",
+      "sha256_lf": "d6c2565885a3ca1fb6e408af9414c9a44ac0ad7fdfb942dd78702e36dd054416"
+    },
+    {
+      "path": "benchmarks/opt01/vlm_workload.py",
+      "sha256_lf": "7f1427b3a1bbc5c187623ad657fbd4f33242a155ec2caa0abd4233c014951ab6"
+    },
+    {
+      "path": "tests/python/test_npu_linear_weight_preparation.py",
+      "sha256_lf": "82c048719d03c4b20ebb96cb8aa01d1ca1f77a34aea5fedb01b0fa49bf71c2d4"
+    },
+    {
+      "path": "tests/python/test_opt01_mrope_boundaries.py",
+      "sha256_lf": "bfba7c7dd2f0a4d104aa91f967c7ec707f5f44663f18bd4c8479059480afa03f"
+    },
+    {
+      "path": "tests/python/test_opt01_mrope_dispatch.py",
+      "sha256_lf": "7675ff2af1933aee78c8fc4df6dc28635e6597dc8d8c544d9544c2e73f91ca5f"
+    },
+    {
+      "path": "tests/python/test_opt01_mrope_kernel.py",
+      "sha256_lf": "2a080e1439bfa62d6e983391c288987e670c02868ef93ce28a879e6c30dd937e"
+    },
+    {
+      "path": "xllm/python/kernels_npu/linear.py",
+      "sha256_lf": "7d9de3ee40833f182c777f20d579df60c9ea177c4313d687edb56e27b1172473"
+    },
+    {
+      "path": "xllm/python/kernels_npu/triton/split_qkv_rmsnorm_mrope_opt01.py",
+      "sha256_lf": "bf98805cc1702ce306c08b1582924d1db5641fbbc3a24bc54aa2e9aa8985eae6"
+    },
+    {
+      "path": "xllm/python/models/qwen3.py",
+      "sha256_lf": "905d5b3a90f0ce5ee82b95d31a6cd9e9604c7a70e04ee8d69b225e8100c5f864"
+    },
+    {
+      "path": "xllm/python/models/qwen3_vl.py",
+      "sha256_lf": "1767cd98458849b2b198abe8e94632f1e8ff94bd586aa39cecda39869aa32855"
+    }
+  ],
+  "scope": "Exact measured Python source hashes. Documentation/evidence updates do not relabel newer upstream as runtime tested; whole-model TP2/4/8 and torch.compile are not claimed.",
+  "final_precision_controls": {
+    "source_unchanged": true,
+    "temporary_hook_restored_sha256": "1767cd98458849b2b198abe8e94632f1e8ff94bd586aa39cecda39869aa32855",
+    "all98_ABA_equal": true,
+    "original_diagnostic_wrapper_exit": 1,
+    "reason": "Startup forward count assumption; audited against all immutable raw rows and startup log. No numerical comparison/tolerance was excluded or relaxed."
+  }
+}
