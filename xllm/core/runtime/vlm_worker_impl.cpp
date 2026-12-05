@@ -69,14 +69,26 @@ bool VLMWorkerImpl::init_model(ModelContext& context) {
                               canonical_model_registration_name(model_type),
                               implementation) == nullptr &&
                           ModelRegistry::get_model_backend(model_type) == "llm";
-  model_ = text_model ? create_llm_model(context) : create_vlm_model(context);
-  CHECK(model_ != nullptr) << "Failed to create model.";
+  if (text_model) {
+    auto model = create_llm_model(context);
+    CHECK(model != nullptr) << "Failed to create model.";
+    language_model_ = model.get();
+    model_executor_ =
+        std::make_unique<Executor>(model.get(), context, options_);
+    model_ = std::move(model);
+  } else {
+    auto model = create_vlm_model(context);
+    CHECK(model != nullptr) << "Failed to create model.";
+    language_model_ = &model->language_model();
+    model_executor_ =
+        std::make_unique<Executor>(model.get(), context, options_);
+    model_ = std::move(model);
+  }
   if (options_.eplb_worker_config().enabled) {
-    CHECK(model_->supports_eplb())
+    CHECK(language_model_->supports_eplb())
         << "Model does not support EPLB expert weight migration: "
         << model_type;
   }
-  model_executor_ = std::make_unique<Executor>(model_.get(), context, options_);
   model_executor_->set_dp_process_group(
       context.get_parallel_args().dp_local_process_group_);
   initialize_eplb(context);
@@ -164,38 +176,35 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
   };
 
   const auto& sampling_params = input.sampling_params;
+  const bool enable_speculative_decode = options_.enable_speculative_decode();
   const bool has_logits_indices = sampling_params.num_sample_seqs() > 0;
-  ModelOutput model_output;
-  torch::Tensor logits;
-  torch::Tensor lm_head_input_indices;
-  torch::Tensor selected_hidden_from_lm_head;
   if (eplb_executor_ != nullptr) {
     eplb_executor_->start_eplb_step(input.input_params.expert.eplb_info);
   }
-  {
-    ModelParamsView params(input.input_params);
-    model_output = model_executor_->forward(
-        input.token_ids, input.positions, kv_caches_, params);
-    if (has_logits_indices) {
-      lm_head_input_indices =
-          remap_logits_indices(sampling_params.logits_indices(),
-                               params.parallel,
-                               model_output.hidden_states);
-    }
-  }
-
+  ModelParamsView params(input.input_params);
+  auto model_output = model_executor_->forward(
+      input.token_ids, input.positions, kv_caches_, params);
   if (eplb_executor_ != nullptr) {
     eplb_executor_->finish_eplb_step();
   }
-
+  torch::Tensor logits;
+  torch::Tensor lm_head_input_indices;
+  torch::Tensor sample_hidden_states;
   if (has_logits_indices) {
-    if (options_.enable_speculative_decode()) {
-      logits = model_->logits(model_output.hidden_states,
-                              lm_head_input_indices,
-                              selected_hidden_from_lm_head);
-    } else {
-      logits =
-          model_->logits(model_output.hidden_states, lm_head_input_indices);
+    lm_head_input_indices =
+        remap_logits_indices(sampling_params.logits_indices(),
+                             params.parallel,
+                             model_output.hidden_states);
+    if (lm_head_input_indices.device() != model_output.hidden_states.device()) {
+      lm_head_input_indices =
+          lm_head_input_indices.to(model_output.hidden_states.device());
+    }
+    auto logits_input = model_output.hidden_states.index_select(
+        /*dim=*/0, lm_head_input_indices);
+    logits = language_model_->logits_processor(logits_input);
+    if (enable_speculative_decode &&
+        !model_output.aux_hidden_states.defined()) {
+      sample_hidden_states = std::move(logits_input);
     }
   }
 
@@ -231,14 +240,13 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
     output.logits = logits;
   }
 
-  if (options_.enable_speculative_decode()) {
+  if (enable_speculative_decode) {
     output_spec_hidden_states(output.sample_output,
                               model_output,
                               lm_head_input_indices,
-                              selected_hidden_from_lm_head,
+                              std::move(sample_hidden_states),
                               input.input_params.meta,
-                              options_.is_draft_engine(),
-                              /*cp_enabled=*/options_.cp_size() > 1);
+                              options_.is_draft_engine());
   }
 
   output.failed_request_ids = wait_kv_push();
