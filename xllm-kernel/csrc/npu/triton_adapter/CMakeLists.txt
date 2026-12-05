@@ -33,29 +33,30 @@ cc_library(
 )
 
 if(DEFINED ENV{TRITON_BINARY_PATH} AND NOT "$ENV{TRITON_BINARY_PATH}" STREQUAL "")
+  # User-provided bundles are read-only inputs, never compiler output.
   set(TRITON_BIN_PATH "$ENV{TRITON_BINARY_PATH}" CACHE INTERNAL "NPU Triton binaries")
 else()
   set(TRITON_BIN_PATH "${CMAKE_BINARY_DIR}/xllm-kernel/triton_npu/binary"
     CACHE INTERNAL "NPU Triton binaries")
+
+  find_package(Python3 COMPONENTS Interpreter REQUIRED)
+  file(GLOB_RECURSE TRITON_KERNEL_SOURCES CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/kernels/*.py")
+  set(_triton_builder "${PROJECT_SOURCE_DIR}/scripts/build_support/npu_triton.py")
+  set(_triton_stamp "${CMAKE_CURRENT_BINARY_DIR}/binaries.stamp")
+  add_custom_command(
+    OUTPUT "${_triton_stamp}"
+    COMMAND ${CMAKE_COMMAND} -E env
+      "PYTHONPATH=${PROJECT_SOURCE_DIR}:$ENV{PYTHONPATH}"
+      ${Python3_EXECUTABLE} "${_triton_builder}"
+        --source-dir "${CMAKE_CURRENT_SOURCE_DIR}/kernels"
+        --binary-dir "${TRITON_BIN_PATH}"
+    COMMAND ${CMAKE_COMMAND} -E touch "${_triton_stamp}"
+    DEPENDS "${_triton_builder}" ${TRITON_KERNEL_SOURCES}
+    COMMENT "Compiling native NPU Triton kernels"
+    VERBATIM)
+  add_custom_target(triton_npu_binaries DEPENDS "${_triton_stamp}")
+  add_dependencies(triton_adapter triton_npu_binaries)
 endif()
 target_compile_definitions(triton_adapter PUBLIC
   TRITON_BINARY_PATH="${TRITON_BIN_PATH}")
-
-find_package(Python3 COMPONENTS Interpreter REQUIRED)
-file(GLOB_RECURSE TRITON_KERNEL_SOURCES CONFIGURE_DEPENDS
-  "${CMAKE_CURRENT_SOURCE_DIR}/kernels/*.py")
-set(_triton_builder "${PROJECT_SOURCE_DIR}/scripts/build_support/npu_triton.py")
-set(_triton_stamp "${CMAKE_CURRENT_BINARY_DIR}/binaries.stamp")
-add_custom_command(
-  OUTPUT "${_triton_stamp}"
-  COMMAND ${CMAKE_COMMAND} -E env
-    "PYTHONPATH=${PROJECT_SOURCE_DIR}:$ENV{PYTHONPATH}"
-    ${Python3_EXECUTABLE} "${_triton_builder}"
-      --source-dir "${CMAKE_CURRENT_SOURCE_DIR}/kernels"
-      --binary-dir "${TRITON_BIN_PATH}"
-  COMMAND ${CMAKE_COMMAND} -E touch "${_triton_stamp}"
-  DEPENDS "${_triton_builder}" ${TRITON_KERNEL_SOURCES}
-  COMMENT "Compiling native NPU Triton kernels"
-  VERBATIM)
-add_custom_target(triton_npu_binaries DEPENDS "${_triton_stamp}")
-add_dependencies(triton_adapter triton_npu_binaries)

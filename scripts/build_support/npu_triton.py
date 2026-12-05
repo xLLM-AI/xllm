@@ -38,10 +38,17 @@ def _stage_kernel_binaries(cache_dir: Path, binary_dir: Path) -> int:
     if not kernels:
         raise ValueError(f"No Triton NPU binaries were compiled in {cache_dir}")
 
-    binary_dir.mkdir(parents=True, exist_ok=True)
-    for kernel_name, (binary, metadata) in kernels.items():
-        shutil.copy2(binary, binary_dir / f"{kernel_name}.npubin")
-        shutil.copy2(metadata, binary_dir / f"{kernel_name}.json")
+    binary_dir.parent.mkdir(parents=True, exist_ok=True)
+    # Build the complete replacement before discarding the previous bundle.
+    with tempfile.TemporaryDirectory(prefix="npu-triton-bundle-", dir=binary_dir.parent) as directory:
+        bundle_dir = Path(directory) / "binary"
+        bundle_dir.mkdir()
+        for kernel_name, (binary, metadata) in kernels.items():
+            shutil.copy2(binary, bundle_dir / f"{kernel_name}.npubin")
+            shutil.copy2(metadata, bundle_dir / f"{kernel_name}.json")
+        if binary_dir.exists():
+            shutil.rmtree(binary_dir)
+        bundle_dir.replace(binary_dir)
     return len(kernels)
 
 

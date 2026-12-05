@@ -145,7 +145,7 @@ def _stage_triton_npu_runtime_binaries(base_dir: str, extdir: str, device: str) 
         return
 
     env_path = os.environ.get("TRITON_BINARY_PATH")
-    if env_path and os.path.isdir(env_path):
+    if env_path:
         source_dir = env_path
     else:
         source_dir = os.path.join(
