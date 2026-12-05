@@ -38,6 +38,7 @@ limitations under the License.
 #include "core/kv_cache/block/block_manager_impl.h"
 #include "core/kv_cache/block/composite_block_manager.h"
 #include "core/kv_cache/block/sliding_window_block_manager.h"
+#include "core/kv_cache/connector/global_kv_connector.h"
 #include "core/kv_cache/connector/host_kv_connector.h"
 #include "core/kv_cache/manager/kv_cache_manager.h"
 #include "core/kv_cache/storage/vmm_kv_page_allocator.h"
@@ -59,6 +60,9 @@ namespace xllm {
 // the transfer coordinator.
 class CacheTierTestPeer final {
  public:
+  static GlobalKVConnector& global(KVCacheManager& pool) {
+    return *pool.global_kv_connector_;
+  }
   static KVConnector& host_connector(KVCacheManager& pool) {
     return *pool.host_connector_;
   }
@@ -400,6 +404,10 @@ class FakePrefetchCoordinator final : public KVTransferCoordinatorBase {
                      std::shared_ptr<const StoragePrefetchRequest> candidates,
                      PrefetchResult::StopPredicate,
                      LookupDone done) override {
+    if (lookup_error) {
+      done(folly::makeUnexpected(std::string("Store lookup unavailable")));
+      return;
+    }
     if (lookup_hits.empty()) {
       done(std::move(candidates));
       return;
@@ -424,6 +432,7 @@ class FakePrefetchCoordinator final : public KVTransferCoordinatorBase {
                                                std::move(done));
   }
 
+  bool lookup_error = false;
   std::vector<uint8_t> lookup_hits;
 
   uint32_t dp_rank() const { return dp_rank_; }
@@ -3776,6 +3785,49 @@ TEST_F(CacheTierManagerTest, StoreLookupReservesOnlyTheSelectedHostRange) {
   EXPECT_EQ(request->sequences().front()->kv_cache_tokens_num(), 256u);
   EXPECT_EQ(host->num_blocks_in_prefix_cache(), 2u);
   manager.deallocate(request.get());
+}
+
+TEST_F(CacheTierManagerTest,
+       LookupAndReadErrorsPreserveOnlyExistingHostPrefix) {
+  auto options = make_flat_kv_options();
+  options.enable_kvcache_store(true);
+  auto workers = std::make_shared<FakePrefetchCoordinator>(1);
+  KVCacheManager manager(
+      options, 1, nullptr, std::nullopt, std::nullopt, workers);
+  auto* host = CacheTierTestPeer::host_leaves(manager).at(BlockType::KV).leaf;
+  const std::vector<int32_t> tokens(641, 73);
+  seed_host_prefix(host,
+                   std::vector<int32_t>(tokens.begin(), tokens.begin() + 128));
+  const size_t available = host->num_free_blocks();
+
+  for (const bool lookup_error : {true, false}) {
+    SCOPED_TRACE(lookup_error);
+    workers->lookup_error = lookup_error;
+    auto request = make_test_request(tokens);
+    auto& sequence = *request->sequences().front();
+    sequence.set_dp_rank(0);
+    std::optional<Status> status;
+    CacheTierTestPeer::global(manager).prefetch(
+        request, [&](auto, Status result) { status = std::move(result); });
+    manager.drain_prefetch_completions();
+    if (lookup_error) {
+      EXPECT_EQ(workers->result(), nullptr);
+    } else {
+      ASSERT_NE(workers->result(), nullptr);
+      ASSERT_FALSE(status.has_value());
+      ASSERT_EQ(workers->result()->record_batch_result(0, {1, 1}, {1, 1}),
+                PrefetchControl::CONTINUE);
+      workers->result()->mark_worker_failed();
+      workers->result()->mark_worker_ended(0, true, true);
+      manager.drain_prefetch_completions();
+    }
+    ASSERT_TRUE(status.has_value());
+    EXPECT_EQ(status->code(), StatusCode::UNAVAILABLE);
+    EXPECT_EQ(sequence.host_kv_state().kv_cache_tokens_num(), 128u);
+    EXPECT_EQ(host->num_blocks_in_prefix_cache(), 1u);
+    manager.deallocate(request.get());
+    EXPECT_EQ(host->num_free_blocks(), available);
+  }
 }
 
 TEST_F(CacheTierManagerTest, StoreDuplicateWorkerEndAdmitsRequestOnce) {

@@ -21,6 +21,7 @@ limitations under the License.
 
 #include "common/types.h"
 #include "core/kv_cache/layout/kv_cache_shape.h"
+#include "core/kv_cache/transfer/kv_store_backend.h"
 #include "forward_params.h"
 #include "framework/model/causal_lm.h"
 #include "framework/model/model_args.h"
@@ -123,7 +124,7 @@ class Worker {
       const uint64_t batch_id,
       Slice<BlockTransferInfo>& block_transfer_info);
 
-  virtual std::vector<uint8_t> prefetch_kv_blocks(
+  virtual StoreKeyHits prefetch_kv_blocks(
       Slice<BlockTransferInfo>& block_transfer_info);
 
   // Run the model asynchronously.

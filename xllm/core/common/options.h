@@ -214,6 +214,7 @@ class Options {
 
   PROPERTY(bool, enable_kvcache_store) = false;
 
+  PROPERTY(std::string, store_backend) = "mooncake";
   PROPERTY(std::string, store_protocol) = "tcp";
 
   PROPERTY(std::string, store_rdma_devices) = "";

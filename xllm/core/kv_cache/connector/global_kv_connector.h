@@ -28,7 +28,7 @@ class Request;
 
 class GlobalKVConnector final : public KVConnector {
  public:
-  using DoneCallback = std::function<void(std::shared_ptr<Request>)>;
+  using DoneCallback = std::function<void(std::shared_ptr<Request>, Status)>;
   GlobalKVConnector(HostKVConnector& host,
                     std::shared_ptr<KVTransferCoordinatorBase> workers);
   ~GlobalKVConnector() override;

@@ -15,6 +15,7 @@ limitations under the License.
 
 #pragma once
 
+#include <folly/Expected.h>
 #include <folly/futures/Future.h>
 
 #include <cstdint>
@@ -47,8 +48,10 @@ class KVTransferCoordinatorBase {
     return {};
   }
 
-  using LookupDone =
-      std::function<void(std::shared_ptr<const StoragePrefetchRequest>)>;
+  using LookupResult =
+      folly::Expected<std::shared_ptr<const StoragePrefetchRequest>,
+                      std::string>;
+  using LookupDone = std::function<void(LookupResult)>;
   virtual void lookup_prefix(
       uint32_t dp_rank,
       std::shared_ptr<const StoragePrefetchRequest> candidates,

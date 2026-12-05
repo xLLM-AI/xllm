@@ -126,7 +126,7 @@ class RecordingTransferWorker final : public LLMWorkerImpl {
     return transfer_result_;
   }
 
-  std::vector<uint8_t> prefetch_kv_blocks(
+  StoreKeyHits prefetch_kv_blocks(
       Slice<BlockTransferInfo>& block_transfer_info) override {
     ++prefetch_count_;
     return std::vector<uint8_t>(block_transfer_info.size(), /*value=*/1);
@@ -476,9 +476,9 @@ TEST_F(MTPHostOffloadTest, StorePrefetchWithoutHierarchyMisses) {
   worker.replace_transfer_workers(std::move(target), std::move(draft));
   Slice<BlockTransferInfo> transfer_slice(transfer_info);
 
-  const std::vector<uint8_t> hits = worker.prefetch_kv_blocks(transfer_slice);
+  const auto hits = worker.prefetch_kv_blocks(transfer_slice);
 
-  EXPECT_EQ(hits, std::vector<uint8_t>({0}));
+  EXPECT_TRUE(hits.hasError());
   EXPECT_EQ(target_ptr->prefetch_count(), 0U);
   EXPECT_EQ(draft_ptr->prefetch_count(), 0U);
 }

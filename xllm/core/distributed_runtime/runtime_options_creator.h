@@ -108,6 +108,7 @@ inline runtime::Options create_runtime_options(
       .enable_fabric_host_kv(options.enable_fabric_host_kv())
       .enable_fabric_prefill_offload(options.enable_fabric_prefill_offload())
       .enable_kvcache_store(options.enable_kvcache_store())
+      .store_backend(options.store_backend())
       .store_protocol(options.store_protocol())
       .store_rdma_devices(options.store_rdma_devices())
       .store_master_server_address(options.store_master_server_address())

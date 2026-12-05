@@ -28,7 +28,7 @@ limitations under the License.
 namespace xllm {
 
 class DistributedWorkerManager;
-class MooncakeStoreBackend;
+class KVStoreMetadata;
 class ThreadPool;
 namespace runtime {
 struct Options;
@@ -86,7 +86,7 @@ class KVTransferCoordinator final : public KVTransferCoordinatorBase {
   const Options options_;
   std::shared_ptr<DistributedWorkerManager> distributed_worker_manager_;
   std::vector<std::map<BlockType, std::set<std::string>>> store_key_prefixes_;
-  std::unique_ptr<MooncakeStoreBackend> store_metadata_;
+  std::unique_ptr<KVStoreMetadata> store_metadata_;
   std::unique_ptr<ThreadPool> lookup_thread_;
 };
 

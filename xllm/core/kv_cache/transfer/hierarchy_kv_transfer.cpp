@@ -271,6 +271,7 @@ bool HierarchyKVTransfer::finalize_registration() {
     const std::string store_local_hostname = make_store_local_hostname(
         options_.store_local_hostname(), options_.store_worker_id());
     store_config.localhost_name = store_local_hostname;
+    store_config.backend = options_.store_backend();
     store_config.protocol = options_.store_protocol();
     store_config.rdma_devices = options_.store_rdma_devices();
     store_config.metadata_server = options_.store_metadata_server();
@@ -626,7 +627,7 @@ uint32_t HierarchyKVTransfer::transfer_kv_blocks(
   return 0;
 }
 
-std::vector<uint8_t> HierarchyKVTransfer::prefetch_kv_blocks(
+StoreKeyHits HierarchyKVTransfer::prefetch_kv_blocks(
     Slice<BlockTransferInfo>& block_transfer_info) {
   CHECK(registration_finalized_)
       << "Hierarchy KV cache registration is not finalized.";
@@ -636,18 +637,21 @@ std::vector<uint8_t> HierarchyKVTransfer::prefetch_kv_blocks(
       block_transfer_info[0].transfer_type != TransferType::G2H) {
     LOG(ERROR) << "Unsupported prefetch transfer type: "
                << static_cast<uint32_t>(block_transfer_info[0].transfer_type);
-    return std::vector<uint8_t>(block_transfer_info.size(), /*value=*/0);
+    return folly::makeUnexpected(
+        std::string("Unsupported Store prefetch transfer"));
   }
-  std::vector<uint8_t> hits =
-      kv_cache_store_->batch_get_with_status(block_transfer_info);
+  auto hits = kv_cache_store_->batch_get_with_status(block_transfer_info);
+  if (!hits.hasValue()) {
+    return hits;
+  }
   const size_t hit_count =
-      std::count(hits.begin(), hits.end(), static_cast<uint8_t>(1));
+      std::count(hits->begin(), hits->end(), static_cast<uint8_t>(1));
   VLOG(1) << "[Mooncake][PrefetchGet] worker_rank="
           << options_.store_worker_id()
           << ", kv_split_size=" << options_.kv_split_size()
           << ", kv_split_rank=" << options_.kv_split_rank() << ", type="
           << static_cast<int32_t>(block_transfer_info[0].block_type)
-          << ", blocks=" << hits.size() << ", hits=" << hit_count;
+          << ", blocks=" << hits->size() << ", hits=" << hit_count;
   return hits;
 }
 

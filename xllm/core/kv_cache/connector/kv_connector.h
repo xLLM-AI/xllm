@@ -76,7 +76,7 @@ class KVConnector {
    public:
     virtual ~TransferOption() = default;
   };
-  enum class Outcome { SUCCEEDED, INCOMPLETE, CANCELLED };
+  enum class Outcome { SUCCEEDED, INCOMPLETE, CANCELLED, FAILED };
   struct Result {
     Outcome outcome;
     size_t completed_units;

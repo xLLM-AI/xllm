@@ -226,33 +226,39 @@ class WorkerPrefetchSession final
     Slice<BlockTransferInfo> batch_slice =
         Slice<BlockTransferInfo>(request_.transfer_infos)
             .slice(transfer_begin, transfer_end);
-    const std::vector<uint8_t> transfer_hits =
-        worker_->prefetch_kv_blocks(batch_slice);
-    if (transfer_hits.size() != transfer_end - transfer_begin) {
-      fail_and_close(stream_id_);
-      return;
-    }
-    std::fill(gated_hits_.begin() + unit_count, gated_hits_.end(), 0);
-    std::fill(non_gated_hits_.begin() + unit_count, non_gated_hits_.end(), 0);
-    bool gate_complete = true;
-    size_t unit_gated_begin = transfer_begin;
-    for (size_t local = 0; local < unit_count; ++local) {
-      const PrefetchUnit& unit = request_.units[unit_begin + local];
-      const bool gated_hit = std::all_of(
-          transfer_hits.begin() + (unit_gated_begin - transfer_begin),
-          transfer_hits.begin() + (unit.gated_end - transfer_begin),
-          [](uint8_t hit) { return hit != 0; });
-      const bool non_gated_hit =
-          !unit.has_non_gated ||
-          (unit.gated_end < unit.end &&
-           std::all_of(
-               transfer_hits.begin() + (unit.gated_end - transfer_begin),
-               transfer_hits.begin() + (unit.end - transfer_begin),
-               [](uint8_t hit) { return hit != 0; }));
-      gated_hits_[local] = gated_hit ? 1 : 0;
-      non_gated_hits_[local] = non_gated_hit ? 1 : 0;
-      gate_complete = gate_complete && gated_hit;
-      unit_gated_begin = unit.end;
+    const auto transfer_hits = worker_->prefetch_kv_blocks(batch_slice);
+    bool gate_complete = false;
+    butil::IOBuf result;
+    if (!transfer_hits.hasValue()) {
+      LOG(ERROR) << "Global KV prefetch Get failed: " << transfer_hits.error();
+      result.append(&kPrefetchReadError, sizeof(kPrefetchReadError));
+    } else {
+      CHECK_EQ(transfer_hits->size(), transfer_end - transfer_begin);
+      std::fill(gated_hits_.begin() + unit_count, gated_hits_.end(), 0);
+      std::fill(non_gated_hits_.begin() + unit_count, non_gated_hits_.end(), 0);
+      gate_complete = true;
+      size_t unit_gated_begin = transfer_begin;
+      for (size_t local = 0; local < unit_count; ++local) {
+        const PrefetchUnit& unit = request_.units[unit_begin + local];
+        const bool gated_hit = std::all_of(
+            transfer_hits->begin() + (unit_gated_begin - transfer_begin),
+            transfer_hits->begin() + (unit.gated_end - transfer_begin),
+            [](uint8_t hit) { return hit != 0; });
+        const bool non_gated_hit =
+            !unit.has_non_gated ||
+            (unit.gated_end < unit.end &&
+             std::all_of(
+                 transfer_hits->begin() + (unit.gated_end - transfer_begin),
+                 transfer_hits->begin() + (unit.end - transfer_begin),
+                 [](uint8_t hit) { return hit != 0; }));
+        gated_hits_[local] = gated_hit ? 1 : 0;
+        non_gated_hits_[local] = non_gated_hit ? 1 : 0;
+        gate_complete = gate_complete && gated_hit;
+        unit_gated_begin = unit.end;
+      }
+
+      result.append(gated_hits_.data(), gated_hits_.size());
+      result.append(non_gated_hits_.data(), non_gated_hits_.size());
     }
 
     bool close_after_result = false;
@@ -266,9 +272,6 @@ class WorkerPrefetchSession final
       state_ = close_after_result ? State::COMPLETED : State::WAITING_DECISION;
     }
 
-    butil::IOBuf result;
-    result.append(gated_hits_.data(), gated_hits_.size());
-    result.append(non_gated_hits_.data(), non_gated_hits_.size());
     if (brpc::StreamWrite(stream_id_, result) != 0) {
       fail_and_close(stream_id_);
     } else if (close_after_result) {

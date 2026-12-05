@@ -241,9 +241,17 @@ void HostKVConnector::StoreReservation::finish(const PrefetchSummary& summary,
     LOG(ERROR) << "Unconfirmed Store write into Host pages for DP " << rank;
   }
   const size_t units = transfers_->units.size();
-  if (!quiescent || cancelled || summary.gated_hits.size() != units) {
-    state.reset();
-    sequence_.clear_host_cache_match();
+  if (summary.failed || !quiescent || cancelled ||
+      summary.gated_hits.size() != units) {
+    if (summary.failed && quiescent && !cancelled && base_tokens_ > 0) {
+      // An error invalidates every new page, including earlier Get batches.
+      owner_.host_manager(rank)->trim_prefetch_blocks(sequence_, base_tokens_);
+      state.set_kv_cache_tokens_num(base_tokens_);
+      state.set_prefix_cache_matched();
+    } else {
+      state.reset();
+      sequence_.clear_host_cache_match();
+    }
     Block::release(std::move(checkpoint_));
     lease_.reset();
     return;

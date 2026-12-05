@@ -238,6 +238,7 @@ DECLARE_bool(enable_fabric_prefill_offload);
 
 DECLARE_bool(enable_kvcache_store);
 
+DECLARE_string(store_backend);
 DECLARE_string(store_protocol);
 
 DECLARE_string(store_rdma_devices);
