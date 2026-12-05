@@ -235,27 +235,23 @@ TEST(NpuCpCapabilityTest, PythonCpPreservesQwenAndRestrictsGlm) {
       .ep_size(16)
       .instance_role(InstanceRole::PREFILL)
       .enable_graph(false)
-      .speculative_algorithm("MTP");
+      .speculative_algorithm(/*value=*/"MTP")
+      .num_speculative_tokens(/*value=*/2);
   EXPECT_FALSE(validate_context_parallel_config(options,
                                                 /*engine_type=*/EngineType::LLM,
                                                 /*model_type=*/"qwen3")
                    .has_value());
   EXPECT_FALSE(validate_context_parallel_config(options,
-                                                /*engine_type=*/EngineType::SSM,
-                                                /*model_type=*/"qwen3")
-                   .has_value());
-  EXPECT_FALSE(validate_context_parallel_config(options,
-                                                /*engine_type=*/EngineType::SSM,
+                                                /*engine_type=*/EngineType::LLM,
                                                 /*model_type=*/"glm_moe_dsa")
                    .has_value());
 
-  options.speculative_algorithm("DSpark");
-  EXPECT_NE(validate_context_parallel_config(options,
-                                             /*engine_type=*/EngineType::SSM,
-                                             /*model_type=*/"glm_moe_dsa")
-                .value_or("")
-                .find("aux-hidden-capture"),
-            std::string::npos);
+  options.speculative_algorithm(/*value=*/"DSpark")
+      .draft_model_path(/*value=*/"/tmp/draft");
+  EXPECT_TRUE(validate_context_parallel_config(options,
+                                               /*engine_type=*/EngineType::LLM,
+                                               /*model_type=*/"glm_moe_dsa")
+                  .has_value());
 
   options.cp_size(1).instance_role(InstanceRole::DECODE).enable_disagg_pd(true);
   EXPECT_FALSE(validate_context_parallel_config(options,
@@ -361,12 +357,19 @@ TEST(NpuCpCapabilityTest, PythonGlm5NextCapabilityGate) {
                                                 /*model_type=*/"glm5_next")
                    .has_value());
 
-  EXPECT_NE(
-      validate_context_parallel_config(
-          options, /*engine_type=*/EngineType::SSM, /*model_type=*/"glm5_next")
-          .value_or(/*default_value=*/"")
-          .find(/*str=*/"target-side speculative verification"),
-      std::string::npos);
+  options.speculative_algorithm(/*value=*/"MTP")
+      .num_speculative_tokens(/*value=*/2)
+      .draft_model_path(/*value=*/"/tmp/draft");
+  EXPECT_EQ(
+      validate_context_parallel_config(options,
+                                       /*engine_type=*/EngineType::LLM,
+                                       /*model_type=*/"glm5_next"),
+      std::optional<std::string>{
+          /*value=*/
+          "Python GLM-5 Next CP does not support target-side speculative "
+          "verification; run speculation on a cp_size=1 Decode instance"});
+
+  options.num_speculative_tokens(/*value=*/0).draft_model_path(std::nullopt);
 
   execution_config.python_graph_backend("inductor");
   EXPECT_NE(
@@ -498,11 +501,12 @@ TEST(NpuCpCapabilityTest, PythonGlmMtpSupportsCpWithDecodeAclGraph) {
       .cp_size(2)
       .dp_size(1)
       .ep_size(1)
-      .instance_role(InstanceRole::DEFAULT)
-      .enable_graph(true)
-      .speculative_algorithm("MTP");
+      .instance_role(/*value=*/InstanceRole::DEFAULT)
+      .enable_graph(/*value=*/true)
+      .speculative_algorithm(/*value=*/"MTP")
+      .num_speculative_tokens(/*value=*/2);
   EXPECT_FALSE(validate_context_parallel_config(options,
-                                                /*engine_type=*/EngineType::SSM,
+                                                /*engine_type=*/EngineType::LLM,
                                                 /*model_type=*/"glm_moe_dsa")
                    .has_value());
 
@@ -511,7 +515,7 @@ TEST(NpuCpCapabilityTest, PythonGlmMtpSupportsCpWithDecodeAclGraph) {
   options.instance_role(InstanceRole::PREFILL).enable_disagg_pd(true);
   parallel_config.kv_split_size(0);
   EXPECT_FALSE(validate_context_parallel_config(options,
-                                                /*engine_type=*/EngineType::SSM,
+                                                /*engine_type=*/EngineType::LLM,
                                                 /*model_type=*/"glm_moe_dsa")
                    .has_value());
 }

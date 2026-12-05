@@ -25,6 +25,7 @@ limitations under the License.
 
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/speculative_config.h"
+#include "core/framework/model/aux_hidden_capture.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/model/model_type.h"
 #if defined(USE_CUDA)
@@ -250,6 +251,16 @@ std::vector<int32_t> read_capture_layer_ids(
   return reader.parse(model_weights_path + "/config.json")
              ? capture_layers_from_config(reader)
              : std::vector<int32_t>{};
+}
+
+std::vector<int32_t> read_eagle3_capture_layer_ids(
+    const std::string& model_weights_path,
+    int32_t num_layers) {
+  auto layers = read_capture_layer_ids(model_weights_path);
+  if (layers.empty()) {
+    return AuxHiddenCapture::legacy_default_capture_layer_ids(num_layers);
+  }
+  return layers;
 }
 
 }  // namespace xllm

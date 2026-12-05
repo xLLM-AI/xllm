@@ -35,4 +35,8 @@ void apply_block_diffusion_target_config(ModelArgs& args,
 std::vector<int32_t> read_capture_layer_ids(
     const std::string& model_weights_path);
 
+std::vector<int32_t> read_eagle3_capture_layer_ids(
+    const std::string& model_weights_path,
+    int32_t num_layers);
+
 }  // namespace xllm

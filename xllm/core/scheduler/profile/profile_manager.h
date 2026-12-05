@@ -15,8 +15,7 @@ limitations under the License.
 
 #pragma once
 
-#include <concepts>
-#include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -27,7 +26,6 @@ limitations under the License.
 #include "core/common/macros.h"
 #include "core/common/prefill_policy.h"
 #include "core/common/types.h"
-#include "core/distributed_runtime/engine.h"
 #include "core/framework/batch/batch_factory.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/request/request.h"
@@ -35,15 +33,12 @@ limitations under the License.
 #include "core/kv_cache/manager/kv_cache_manager.h"
 #include "core/runtime/options.h"
 #include "core/scheduler/profile/time_predictor.h"
+#include "core/scheduler/scheduler_callbacks.h"
 
 namespace xllm {
-class DistributedWorkerManager;
+class ModelArgs;
 
-class ProfileManager {
- private:
-  using StepCallback = std::function<ForwardOutput(BatchGroup&)>;
-  using ResultCallback = std::function<void(BatchGroup&)>;
-
+class ProfileManager final {
  public:
   struct Options {
     PROPERTY(std::string, model_id);
@@ -93,27 +88,10 @@ class ProfileManager {
     PROPERTY(bool, enable_disagg_pd) = false;
   };
 
-  template <typename TargetEngine>
-    requires requires(TargetEngine* engine, BatchGroup& batch) {
-      static_cast<Engine*>(engine);
-      { engine->step(batch) } -> std::same_as<ForwardOutput>;
-      {
-        engine->collect_step_outputs(batch)
-      } -> std::same_as<std::vector<RawForwardOutput>>;
-    }
-  ProfileManager(TargetEngine* engine,
+  ProfileManager(KVCacheManager* kv_cache_manager,
+                 const ModelArgs* model_args,
                  const Options& options,
-                 std::shared_ptr<DistributedWorkerManager>
-                     distributed_worker_manager = nullptr)
-      : ProfileManager(
-            static_cast<Engine*>(engine),
-            options,
-            [engine](BatchGroup& batch) { return engine->step(batch); },
-            [engine](BatchGroup& batch) {
-              batch.apply_outputs(engine->collect_step_outputs(batch),
-                                  BatchOutputAction::COMMIT_PENDING);
-            },
-            std::move(distributed_worker_manager)) {}
+                 SchedulerCallbacks callbacks);
 
   int32_t get_token_budget();
 
@@ -195,25 +173,14 @@ class ProfileManager {
   std::pair<double, double> copy_block_coefficients() const;
 
  private:
-  friend class ContinuousSchedulerBase;
-
-  ProfileManager(
-      Engine* engine,
-      const Options& options,
-      StepCallback step_callback,
-      ResultCallback result_callback,
-      std::shared_ptr<DistributedWorkerManager> distributed_worker_manager);
-
   std::unique_ptr<TimePredictor> prefill_time_predictor_;
   std::unique_ptr<TimePredictor> decode_time_predictor_;
 
   const Options options_;
   const PrefillPolicy prefill_policy_;
 
-  Engine* engine_;
-  std::shared_ptr<DistributedWorkerManager> distributed_worker_manager_;
-  StepCallback step_callback_;
-  ResultCallback result_callback_;
+  const ModelArgs* model_args_;
+  SchedulerCallbacks callbacks_;
   BatchFactory batch_factory_;
 
   KVCacheManager* kv_cache_manager_;
