@@ -67,6 +67,7 @@ class HostKVTransfer {
       const HostKVRequest& blocks,
       const Stream& producer,
       std::shared_ptr<NPULayerEventRecorder> other_recorder);
+  virtual std::shared_ptr<StreamEvent> record_writeback_completion();
 #endif
   virtual uint32_t layers_per_event() const = 0;
   virtual uint32_t load_event_count() const = 0;
@@ -89,7 +90,6 @@ class HostKVTransfer {
   bool valid_request(const HostKVRequest& request, bool is_load) const;
 
  private:
-
   const HostKVLayout layout_;
 };
 

@@ -109,6 +109,8 @@ class KVCacheManager {
 
   virtual void transfer_blocks(BatchGroup&) {}
   virtual void transfer_blocks() {}
+  // Submit a prepared Host restore that must complete before batch admission.
+  virtual bool submit_decode_restore(Sequence* /*sequence*/) { return false; }
 
   // Managers without storage prefetch admit directly to the ready queue.
   virtual bool has_storage_prefetch() const { return false; }

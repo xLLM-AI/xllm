@@ -121,6 +121,7 @@ message TransferStatus {
 
 message WaitForKVBlocksTransferRequest {
   uint64 batch_id = 1;
+  bool writeback = 2;
 }
 
 message CacheInfo {

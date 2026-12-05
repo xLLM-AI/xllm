@@ -663,8 +663,11 @@ bool SchedulerPolicy::allocate_for_prefill(Sequence* seq,
 }
 
 void SchedulerPolicy::allocate_shared_blocks_for(Sequence* seq,
-                                                 SchedulerState& state) {
-  state.kv_cache_manager->prepare_prefix_consumer(seq);
+                                                 SchedulerState& state,
+                                                 bool in_batch) {
+  if (in_batch) {
+    state.kv_cache_manager->prepare_prefix_consumer(seq);
+  }
   if (!seq->kv_state().has_any_blocks()) {
     state.kv_cache_manager->allocate_shared(seq);
     return;
@@ -724,7 +727,7 @@ void SchedulerPolicy::schedule_decode_restore(SchedulerState& state,
 
   const bool remote_media = sequence->mm_data().spans_only();
   if (remote_media) {
-    allocate_shared_blocks_for(sequence, state);
+    allocate_shared_blocks_for(sequence, state, /*in_batch=*/false);
     // The Decode worker has no pixels or grid for replaying the image prompt.
     if (sequence->kv_cache_tokens_num() < sequence->num_prompt_tokens()) {
       state.kv_cache_manager->deallocate(request.get());
@@ -743,13 +746,20 @@ void SchedulerPolicy::schedule_decode_restore(SchedulerState& state,
     return;
   }
 
+  if (!remote_media) {
+    allocate_shared_blocks_for(sequence, state, /*in_batch=*/false);
+  }
   size_t actual_tokens = 0;
   if (!allocate_for_prefill(sequence,
                             num_tokens,
                             &actual_tokens,
                             state,
-                            /*skip_shared=*/remote_media)) {
+                            /*skip_shared=*/true)) {
     budget.kv_allocation_deferred = true;
+    return;
+  }
+
+  if (state.kv_cache_manager->submit_decode_restore(sequence)) {
     return;
   }
 

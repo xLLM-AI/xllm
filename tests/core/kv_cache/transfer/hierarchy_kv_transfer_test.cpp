@@ -303,7 +303,7 @@ void check_host_restore_after_source_reuse(bool fabric) {
     EXPECT_FALSE(params.meta.requires_host_restore);
     ASSERT_NE(params.parallel.layer_wise_load_synchronizer, nullptr);
     for (uint32_t layer = 0; layer < kLayers; ++layer) {
-      ASSERT_TRUE(params.synchronize_layer(layer));
+      ASSERT_TRUE(params.parallel.synchronize_layer(layer));
     }
   }
   pool.drain_prefetch_completions();
@@ -483,27 +483,33 @@ TEST(HierarchyKVTransferTest, FabricRestoresHybridTargetAndDraftCheckpoints) {
       }
       ASSERT_TRUE(draft_write->record_event(0, device.index()));
       draft_write->finish();
+      transfer.record_writeback_completion(round);
+      ASSERT_TRUE(transfer.wait_for_writeback(round));
     }
     for (auto& slot : slots) {
       slot.fill_(-1);
     }
     ASSERT_EQ(transfer.transfer_kv_blocks(round, restore), restore.size());
-    LlmModelParams input;
-    ModelParamsView params(input);
-    params.meta.batch_id = round;
-    params.meta.requires_host_restore = true;
-    transfer.bind_load_synchronizer(params);
-    ASSERT_TRUE(params.parallel.synchronize_layer(/*layer_idx=*/0));
-    ASSERT_TRUE(params.parallel.synchronize_layer(/*layer_idx=*/1));
-    transfer.bind_load_synchronizer(
-        params, /*role=*/HierarchyKVTransfer::CacheRole::DRAFT);
-    ASSERT_NE(params.parallel.layer_wise_load_synchronizer, nullptr);
-    ASSERT_TRUE(params.parallel.synchronize_layer(/*layer_idx=*/0));
+    if (round == 0) {
+      EXPECT_FALSE(transfer.wait_for_load(round));
+    } else {
+      LlmModelParams input;
+      ModelParamsView params(input);
+      params.meta.batch_id = round;
+      params.meta.requires_host_restore = true;
+      transfer.bind_load_synchronizer(params);
+      ASSERT_TRUE(params.parallel.synchronize_layer(/*layer_idx=*/0));
+      ASSERT_TRUE(params.parallel.synchronize_layer(/*layer_idx=*/1));
+      transfer.bind_load_synchronizer(
+          params, /*role=*/HierarchyKVTransfer::CacheRole::DRAFT);
+      ASSERT_NE(params.parallel.layer_wise_load_synchronizer, nullptr);
+      ASSERT_TRUE(params.parallel.synchronize_layer(/*layer_idx=*/0));
+      ASSERT_TRUE(transfer.wait_for_load(round));
+    }
     for (size_t role = 0; role < slots.size(); ++role) {
       EXPECT_TRUE(torch::equal(slots[role].cpu(), expected[role]))
           << "role=" << role << ", round=" << round;
     }
-    ASSERT_TRUE(transfer.wait_for_load(round));
   }
 }
 

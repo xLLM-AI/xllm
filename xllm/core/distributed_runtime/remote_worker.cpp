@@ -228,6 +228,18 @@ folly::SemiFuture<uint32_t> RemoteWorker::transfer_kv_blocks(
   return future;
 }
 
+folly::SemiFuture<bool> RemoteWorker::wait_for_host_writeback(
+    uint64_t batch_id) {
+  folly::Promise<bool> promise;
+  auto future = promise.getSemiFuture();
+  copy_threadpool_.schedule(
+      [this, batch_id, promise = std::move(promise)]() mutable {
+        promise.setValue(transport_->wait_for_kv_blocks_transfer(
+            batch_id, /*writeback=*/true));
+      });
+  return future;
+}
+
 HostRestoreReceipt RemoteWorker::transfer_kv_blocks(
     const uint64_t batch_id,
     const std::vector<BlockTransferInfo>& block_transfer_info) {

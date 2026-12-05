@@ -1008,6 +1008,17 @@ void WorkerService::TransferBlocks(
     return;
   }
 
+  if (batch_id == 0 && !block_transfer_info.empty() &&
+      block_transfer_info.front().transfer_type == TransferType::H2D) {
+    copy_threadpool_.schedule([this,
+                               blocks = std::move(block_transfer_info),
+                               resp,
+                               done = done_guard.release()] {
+      brpc::ClosureGuard guard(done);
+      resp->set_success_cnt(worker_->transfer_kv_blocks(0, blocks));
+    });
+    return;
+  }
   resp->set_success_cnt(
       worker_->transfer_kv_blocks(batch_id, block_transfer_info));
 }
@@ -1019,10 +1030,11 @@ void WorkerService::WaitForKVBlocksTransfer(
     google::protobuf::Closure* done) {
   copy_threadpool_.schedule([this, controller, req, resp, done]() mutable {
     brpc::ClosureGuard done_guard(done);
-    const bool success = worker_->wait_for_kv_blocks_transfer(req->batch_id());
+    const bool success =
+        worker_->wait_for_kv_blocks_transfer(req->batch_id(), req->writeback());
     resp->set_ok(success);
     if (!success) {
-      controller->SetFailed("Host KV restore copy failed");
+      controller->SetFailed("Host KV copy failed");
     }
   });
 }

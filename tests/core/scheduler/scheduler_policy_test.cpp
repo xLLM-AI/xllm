@@ -646,6 +646,14 @@ class TestableContinuousScheduler final : public ContinuousScheduler<> {
 
   BatchGroup prepare_batch_test() { return prepare_batch(); }
 
+  void wait_for_decode_restore(const std::shared_ptr<Request>& request) {
+    decode_restore_waiting_.push_back({request, absl::Now()});
+  }
+
+  void queue_decode(const std::shared_ptr<Request>& request) {
+    decode_queue_->push(request);
+  }
+
   std::vector<std::shared_ptr<Request>> get_running_requests() {
     return running_requests_;
   }
@@ -1832,6 +1840,69 @@ TEST(SchedulerPolicyTest, UnifiedReclaimsMutuallyBlockedChunksWhenIdle) {
       pool->deallocate(request.get());
     }
   }
+}
+
+TEST(SchedulerPolicyTest, DecodeRestoreWaitsOutsideTheBatch) {
+  auto copies = std::make_shared<test::PrefixCopyRecorder>(/*delay_load=*/true);
+  BlockManagerPool::Options cache;
+  cache.num_blocks(16)
+      .host_num_blocks(32)
+      .block_size(128)
+      .max_seqs_per_batch(4)
+      .enable_prefix_cache(true)
+      .enable_host_offload(true)
+      .share_fabric_host_storage(true);
+  auto manager = std::make_unique<BlockManagerPool>(
+      cache, 2, nullptr, std::nullopt, std::nullopt, copies);
+  auto* pool = manager.get();
+  FakeEngine engine(std::move(manager));
+  auto requests = generate_request(
+      {257, 257, 20}, {2, 2, 2}, std::nullopt, std::nullopt, 512);
+  // Only Host can match this prefix on the destination DP.
+  auto* seed = requests[0]->sequences().front().get();
+  seed->set_dp_rank(1);
+  ASSERT_TRUE(pool->allocate(seed, 256));
+  seed->kv_state().set_kv_cache_tokens_num(256);
+  pool->deallocate(seed);
+  pool->transfer_blocks();
+  pool->drain_prefetch_completions();
+  ASSERT_EQ(copies->writes().size(), 2u);
+
+  auto options = create_scheduler_options(16, 4, 0, 16, 2);
+  options.enable_chunked_prefill(true)
+      .enable_prefix_cache(true)
+      .enable_in_batch_prefix_cache(true)
+      .enable_schedule_overlap(false);
+  TestableContinuousScheduler scheduler(&engine, options);
+  auto* restoring = requests[1]->sequences().front().get();
+  auto* ready = requests[2]->sequences().front().get();
+  restoring->set_dp_rank(0);
+  ready->set_dp_rank(0);
+  ASSERT_TRUE(pool->allocate(ready, 20));
+  ready->kv_state().set_kv_cache_tokens_num(20);
+  ready->append_token(Token(1));
+  requests[1]->set_preempted();
+  scheduler.wait_for_decode_restore(requests[1]);
+
+  auto batch = scheduler.prepare_batch_test();
+  EXPECT_TRUE(batch[0].empty());
+  ASSERT_EQ(copies->load_batch_id, 0u);
+  EXPECT_EQ(copies->load_dp, 0);
+  EXPECT_EQ(copies->loads().size(), 2u);
+  EXPECT_EQ(pool->num_blocks_in_prefix_cache()[0], 0u);
+
+  scheduler.queue_decode(requests[2]);
+  batch = scheduler.prepare_batch_test();
+  EXPECT_EQ(batch[0].get_sequences(), (std::vector<Sequence*>{ready}));
+  EXPECT_EQ(pool->num_blocks_in_prefix_cache()[0], 0u);
+  copies->finish_load();
+  update_requests({requests[2]});
+
+  batch = scheduler.prepare_batch_test();
+  EXPECT_EQ(batch[0].get_sequences(), (std::vector<Sequence*>{restoring}));
+  EXPECT_EQ(restoring->kv_state().kv_cache_tokens_num(), 256u);
+  EXPECT_EQ(pool->num_blocks_in_prefix_cache()[0], 2u);
+  pool->deallocate_without_cache(restoring);
 }
 
 TEST(SchedulerPolicyTest, DecodeRestoreRetrySizesChunkAfterHostMatch) {

@@ -261,7 +261,24 @@ class DeferredOffloadCoordinator final : public KVTransferCoordinatorBase {
     promises_.at(index).setException(std::runtime_error("offload RPC failed"));
   }
 
+  std::vector<folly::SemiFuture<bool>> wait_for_host_writeback(
+      uint32_t /*dp_rank*/,
+      uint64_t /*batch_id*/) override {
+    writeback_receipts_.clear();
+    writeback_receipts_.resize(worker_count_);
+    std::vector<folly::SemiFuture<bool>> futures;
+    for (auto& receipt : writeback_receipts_) {
+      futures.emplace_back(receipt.getSemiFuture());
+    }
+    return futures;
+  }
+
+  void finish_writeback(size_t index) {
+    writeback_receipts_.at(index).setValue(true);
+  }
+
  private:
+  std::vector<folly::Promise<bool>> writeback_receipts_;
   size_t worker_count_ = 1;
   bool empty_results_ = false;
   uint32_t count_ = 0;
@@ -1125,10 +1142,12 @@ TEST_F(CacheTierManagerTest,
 }
 
 TEST_F(CacheTierManagerTest,
-       PrefillWritesPublishAfterForwardAndSaveTheOldLiveSlot) {
+       PrefillWritesPublishAfterAllWorkerReceiptsAndSaveTheOldLiveSlot) {
   auto options = make_flat_kv_linear_options();
   options.layerwise_host_offload(true).linear_state_num_slots(2);
-  BlockManagerPool pool(options);
+  auto coordinator = std::make_shared<DeferredOffloadCoordinator>(2);
+  BlockManagerPool pool(
+      options, 1, nullptr, std::nullopt, std::nullopt, coordinator);
   const auto& host = CacheTierTestPeer::host_leaves(pool);
   const std::vector<int32_t> tokens(257, 31);
   Sequence seq = make_test_sequence(0, tokens);
@@ -1144,7 +1163,8 @@ TEST_F(CacheTierManagerTest,
     BatchGroup batch = BatchFactory(1).create_batches({&seq}, {128});
     pool.transfer_blocks(batch);
     // Input preparation advances the scheduling cursor before the Worker has
-    // written any bytes. Only a real output may publish that chunk's pages.
+    // written any bytes. Neither the placeholder nor the real output
+    // certifies the Host data.
     seq.kv_state().set_kv_cache_tokens_num((chunk + 1) * 128);
     batch[0].process_sample_output(RawForwardOutput{},
                                    BatchOutputAction::RESERVE_PENDING);
@@ -1155,6 +1175,14 @@ TEST_F(CacheTierManagerTest,
               0u);
     batch[0].process_sample_output(RawForwardOutput{},
                                    BatchOutputAction::COMMIT_PENDING);
+    pool.drain_prefetch_completions();
+    EXPECT_EQ(host.at(BlockType::KV).leaf->num_blocks_in_prefix_cache(),
+              chunk * 8);
+    coordinator->finish_writeback(0);
+    pool.drain_prefetch_completions();
+    EXPECT_EQ(host.at(BlockType::KV).leaf->num_blocks_in_prefix_cache(),
+              chunk * 8);
+    coordinator->finish_writeback(1);
     pool.drain_prefetch_completions();
     EXPECT_EQ(host.at(BlockType::KV).leaf->num_blocks_in_prefix_cache(),
               (chunk + 1) * 8);
