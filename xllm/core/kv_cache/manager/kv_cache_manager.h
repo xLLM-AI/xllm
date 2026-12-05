@@ -42,6 +42,7 @@ class VmmKVPageAllocator;
 class KVTransferCoordinatorBase;
 class HostKVConnector;
 class GlobalKVConnector;
+class HierarchyCacheConnector;
 class PrefillRestoreBatch;
 class PrefillRestoreEstimate;
 class PrefillRestoreSources;
@@ -81,6 +82,16 @@ class KVCacheManager {
       std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator =
           nullptr);
 
+  virtual ~KVCacheManager();
+
+  virtual bool allocate(Sequence* sequence);
+  virtual bool allocate(std::vector<Sequence*>& sequences);
+  virtual bool allocate(Sequence* sequence, size_t num_tokens);
+  virtual CacheCapacityStatus check_cache_capacity(
+      const std::vector<KVCacheReservation>& reservations,
+      CacheCapacityCheck check) const;
+  virtual bool try_allocate(Sequence* sequence);
+
   // PD admission reserves destinations without certifying their KV contents.
   virtual bool reserve_pd_receive(Sequence* sequence);
   bool complete_pd_receive(
@@ -96,16 +107,6 @@ class KVCacheManager {
     sequence->kv_state().clear_pd_transfer();
     return true;
   }
-
-  virtual ~KVCacheManager();
-
-  virtual bool allocate(Sequence* sequence);
-  virtual bool allocate(std::vector<Sequence*>& sequences);
-  virtual bool allocate(Sequence* sequence, size_t num_tokens);
-  virtual CacheCapacityStatus check_cache_capacity(
-      const std::vector<KVCacheReservation>& reservations,
-      CacheCapacityCheck check) const;
-  virtual bool try_allocate(Sequence* sequence);
 
   virtual void deallocate(Request* request);
   virtual void deallocate(std::vector<Sequence*>& sequences);
@@ -218,6 +219,7 @@ class KVCacheManager {
   // Global I/O retires before the Host partitions backing its leases.
   std::unique_ptr<HostKVConnector> host_connector_;
   std::unique_ptr<GlobalKVConnector> global_kv_connector_;
+  std::unique_ptr<HierarchyCacheConnector> hierarchy_connector_;
   std::unique_ptr<PrefillRestoreBatch> prefill_restores_;
 };
 

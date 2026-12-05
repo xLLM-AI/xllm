@@ -56,6 +56,7 @@ cc_library(
     :host_kv_connector
     :multi_dp_group_block_manager
     :global_kv_connector
+    :hierarchy_cache_connector
     :block
     :paged_cache_partition
     :recurrent_cache_partition

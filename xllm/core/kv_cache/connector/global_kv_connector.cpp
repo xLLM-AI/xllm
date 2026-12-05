@@ -24,17 +24,6 @@ limitations under the License.
 
 namespace xllm {
 
-class GlobalKVConnector::ReadOption final : public TransferOption {
- public:
-  ReadOption(int32_t rank,
-             std::shared_ptr<Request> request,
-             std::unique_ptr<HostKVConnector::StoreReservation> dest)
-      : rank(rank), request(std::move(request)), dest(std::move(dest)) {}
-  int32_t rank;
-  std::shared_ptr<Request> request;
-  std::unique_ptr<HostKVConnector::StoreReservation> dest;
-};
-
 class GlobalKVConnector::ReadPlan final : public TransferPlan {
  public:
   ReadPlan(GlobalKVConnector& owner, ReadOption&& option)
@@ -126,9 +115,8 @@ class GlobalKVConnector::WritePlan final : public TransferPlan {
 };
 
 GlobalKVConnector::GlobalKVConnector(
-    HostKVConnector& host,
     std::shared_ptr<KVTransferCoordinatorBase> workers)
-    : host_(host), workers_(std::move(workers)) {}
+    : workers_(std::move(workers)) {}
 GlobalKVConnector::~GlobalKVConnector() { shutdown(); }
 
 KVConnector::BuildResult GlobalKVConnector::build_transfer_plan(
@@ -203,114 +191,38 @@ GlobalKVConnector::LookupResult GlobalKVConnector::match_store_prefix(
   return probe.keys.select_present_prefix(present, probe.required_tail_units);
 }
 
-void GlobalKVConnector::prefetch(std::shared_ptr<Request> request,
-                                 DoneCallback done) {
-  if (request->sequences().empty()) {
-    done(std::move(request), Status{});
-    return;
-  }
-  struct Progress {
-    size_t remaining;
-    Status status;
-  };
-  auto progress =
-      std::make_shared<Progress>(Progress{request->sequences().size(), {}});
-  auto finish_sequence =
-      [request, progress, done = std::move(done)](Status status = {}) {
-        if (progress->status.ok() && !status.ok()) {
-          progress->status = std::move(status);
-        }
-        if (--progress->remaining == 0) {
-          done(request, std::move(progress->status));
-        }
-      };
-  for (const auto& row : request->sequences()) {
-    Sequence& sequence = *row;
-    CHECK(!sequence.has_any_blocks())
-        << "Store prefetch requires a request awaiting admission";
-    auto match = std::make_shared<PrefixMatch>(host_.lookup_prefix(
-        sequence, sequence.kv_state().kv_cache_tokens_num()));
-    auto probe = std::make_shared<HostKVConnector::StoreProbe>(
-        host_.store_prefix_keys(sequence, match->tokens()));
-    auto receive = [this,
-                    request,
-                    seq = &sequence,
-                    match,
-                    probe,
-                    finish_sequence](LookupResult lookup) {
-      enqueue_completion([this,
-                          request,
-                          seq,
-                          match,
-                          probe,
-                          lookup = std::move(lookup),
-                          finish_sequence] {
-        if (stopping_.load() || request->finished() || request->cancelled()) {
-          finish_sequence();
-          return;
-        }
-        std::move(*match).mount(*seq);
-        if (!lookup.hasValue()) {
-          finish_sequence({StatusCode::UNAVAILABLE, lookup.error()});
-          return;
-        }
-        const auto& present = *lookup;
-        if (present.units.empty()) {
-          finish_sequence();
-          return;
-        }
-        HostKVConnector::StoreReadOption option(*seq, *probe, present);
-        auto dest = host_.allocate_cache(option);
-        if (!dest.hasValue()) {
-          finish_sequence();
-          return;
-        }
-        std::unique_ptr<HostKVConnector::StoreReservation> reservation(
-            static_cast<HostKVConnector::StoreReservation*>(dest->release()));
-        auto plan = build_transfer_plan(
-            ReadOption(seq->dp_rank(), request, std::move(reservation)));
-        CHECK(plan.hasValue());
-        auto status =
-            submit(std::move(*plan), [finish_sequence](const Result& result) {
-              if (result.outcome == Outcome::FAILED) {
-                finish_sequence(
-                    {StatusCode::UNAVAILABLE, "Global KV Store Get failed"});
-              } else {
-                finish_sequence();
-              }
-            });
-        CHECK(status.ok()) << status.message();
-      });
-    };
-    if (probe->keys.units.empty()) {
-      receive(StoragePrefetchRequest{});
-      continue;
+void GlobalKVConnector::lookup_prefix(
+    uint32_t dp_rank,
+    std::shared_ptr<const HostKVConnector::StoreProbe> probe,
+    PrefetchResult::StopPredicate stop_requested,
+    LookupDone done) {
+  CHECK(lookup_thread_);
+  lookup_thread_->schedule([this,
+                            dp_rank,
+                            probe = std::move(probe),
+                            stop_requested = std::move(stop_requested),
+                            done = std::move(done),
+                            active = lookups_.track(),
+                            timer = Timer()]() mutable {
+    LookupResult result = StoragePrefetchRequest{};
+    if (!stopping_.load() && !stop_requested()) {
+      result = match_store_prefix(dp_rank, *probe);
+      if (result.hasValue() && lookup_timeout_ms_ &&
+          timer.elapsed_milliseconds() >= lookup_timeout_ms_) {
+        result = StoragePrefetchRequest{};
+      }
     }
-    CHECK(lookup_thread_);
-    lookup_thread_->schedule([this,
-                              rank = sequence.dp_rank(),
-                              request,
-                              probe,
-                              receive = std::move(receive),
-                              active = lookups_.track(),
-                              timer = Timer()]() mutable {
-      LookupResult result = StoragePrefetchRequest{};
-      if (!stopping_.load() && !request->finished() && !request->cancelled()) {
-        result = match_store_prefix(rank, *probe);
-        if (result.hasValue() && lookup_timeout_ms_ &&
-            timer.elapsed_milliseconds() >= lookup_timeout_ms_) {
-          result = StoragePrefetchRequest{};
-        }
-      }
-      if (result.hasValue()) {
-        VLOG(1) << "[GlobalKV][Lookup] dp_rank=" << rank
-                << ", candidates=" << probe->keys.units.size()
-                << ", present=" << result->units.size();
-      }
-      receive(std::move(result));
-      active.reset();
-    });
-  }
+    if (result.hasValue()) {
+      VLOG(1) << "[GlobalKV][Lookup] dp_rank=" << dp_rank
+              << ", candidates=" << probe->keys.units.size()
+              << ", present=" << result->units.size();
+    }
+    enqueue_completion(
+        [done = std::move(done), result = std::move(result)]() mutable {
+          done(std::move(result));
+        });
+    active.reset();
+  });
 }
 
 void GlobalKVConnector::shutdown() {

@@ -33,10 +33,20 @@ class ThreadPool;
 
 class GlobalKVConnector final : public KVConnector {
  public:
-  using DoneCallback = std::function<void(std::shared_ptr<Request>, Status)>;
-  GlobalKVConnector(HostKVConnector& host,
-                    std::shared_ptr<KVTransferCoordinatorBase> workers);
+  explicit GlobalKVConnector(
+      std::shared_ptr<KVTransferCoordinatorBase> workers);
   ~GlobalKVConnector() override;
+
+  class ReadOption final : public TransferOption {
+   public:
+    ReadOption(int32_t rank,
+               std::shared_ptr<Request> request,
+               std::unique_ptr<HostKVConnector::StoreReservation> dest)
+        : rank(rank), request(std::move(request)), dest(std::move(dest)) {}
+    int32_t rank;
+    std::shared_ptr<Request> request;
+    std::unique_ptr<HostKVConnector::StoreReservation> dest;
+  };
 
   struct SnapshotOption final : TransferOption {
     SnapshotOption(int32_t rank,
@@ -53,20 +63,24 @@ class GlobalKVConnector final : public KVConnector {
   void initialize_store_lookup(std::unique_ptr<KVStoreMetadata> metadata,
                                std::vector<KeyPrefixes> layouts,
                                uint32_t timeout_ms);
-  void prefetch(std::shared_ptr<Request> request, DoneCallback done);
+  using LookupResult = folly::Expected<StoragePrefetchRequest, std::string>;
+  using LookupDone = std::function<void(LookupResult)>;
+  using KVConnector::lookup_prefix;
+  void lookup_prefix(uint32_t dp_rank,
+                     std::shared_ptr<const HostKVConnector::StoreProbe> probe,
+                     PrefetchResult::StopPredicate stop_requested,
+                     LookupDone done);
   BuildResult build_transfer_plan(TransferOption&& option) override;
   void shutdown();
 
  private:
   friend class GlobalKVConnectorTestPeer;
-  using LookupResult = folly::Expected<StoragePrefetchRequest, std::string>;
+  friend class HierarchyCacheConnector;
   LookupResult match_store_prefix(
       uint32_t dp_rank,
       const HostKVConnector::StoreProbe& probe) const;
-  class ReadOption;
   class ReadPlan;
   class WritePlan;
-  HostKVConnector& host_;
   std::shared_ptr<KVTransferCoordinatorBase> workers_;
   std::unique_ptr<KVStoreMetadata> metadata_;
   std::vector<KeyPrefixes> layouts_;
