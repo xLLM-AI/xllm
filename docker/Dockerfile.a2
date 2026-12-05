@@ -37,6 +37,22 @@ COPY docker/install_runtime.sh /opt/xllm/docker/install_runtime.sh
 RUN bash /opt/xllm/docker/install_runtime.sh
 
 ###################################################################################################
+## [BUILD] ATB customization plugin against the runtime CANN libraries
+###################################################################################################
+FROM runtime-cann AS atb-plugin-builder
+
+ARG XLLM_OPS_COMMIT="c9dca36a0fa48a82b65ce4f08ffa8ac29a782652"
+ARG ATB_SOURCE_COMMIT="3bfee47592d1b4110fc7c5497a9c5c999be5acc5"
+ARG MKI_SOURCE_COMMIT="08404778c18384b82cfd790342b6d3f24ee9b1dd"
+# Match the JSON ABI used by the CANN 9.3 ATB runtime.
+ARG NLOHMANN_JSON_VERSION="3.12.0"
+ARG PYYAML_VERSION="6.0.4"
+ARG ATB_BUILD_JOBS="16"
+
+COPY docker/ascend/build_atb_customize.sh /opt/xllm/docker/build_atb_customize.sh
+RUN bash /opt/xllm/docker/build_atb_customize.sh
+
+###################################################################################################
 ## [RUNTIME 2/3] Python runtime dependencies
 ###################################################################################################
 FROM runtime-cann AS runtime-torch
@@ -81,8 +97,7 @@ RUN pip3 install --no-cache-dir --progress-bar off \
 ###################################################################################################
 FROM runtime-torch AS xllm-runtime
 
-# Runtime component release versions.
-ARG ATB_PLUGIN_RELEASE_TAG="v0.10.0"
+COPY --from=atb-plugin-builder /opt/xllm/atb-customize/ ${ATB_HOME_PATH}/
 
 COPY docker/ascend/install_runtime.sh /opt/xllm/docker/install_runtime.sh
 RUN bash /opt/xllm/docker/install_runtime.sh

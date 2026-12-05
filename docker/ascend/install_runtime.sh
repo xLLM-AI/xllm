@@ -15,19 +15,6 @@
 
 set -euo pipefail
 
-# Keep the plugin download working directory local to this step.
-(
-    mkdir -p /tmp/xllm
-    cd /tmp/xllm
-    wget -q "https://gitcode.com/xLLM-AI/xllm/releases/download/${ATB_PLUGIN_RELEASE_TAG}/ops_customize_aarch64.tar.gz"
-    tar -zxvf ops_customize_aarch64.tar.gz
-    cd output/ops_customize/cxx_abi_1/
-    cp -r configs/* "${ATB_HOME_PATH}/configs/"
-    cp -r include/* "${ATB_HOME_PATH}/include/"
-    cp lib/* "${ATB_HOME_PATH}/lib/"
-    rm -rf /tmp/xllm
-)
-
 cat >> /root/.bashrc <<'EOF'
 export ASCEND_CUSTOM_OPP_PATH=${ASCEND_CUSTOM_OPP_PATH:-${ASCEND_HOME_PATH:-/usr/local/Ascend/ascend-toolkit/latest}/opp/vendors/custom_xllm_math}
 export LD_LIBRARY_PATH=${ASCEND_HOME_PATH:-/usr/local/Ascend/ascend-toolkit/latest}/opp/vendors/custom_xllm_math/op_api/lib/:${LD_LIBRARY_PATH}
