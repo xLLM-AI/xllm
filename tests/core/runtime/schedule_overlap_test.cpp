@@ -650,24 +650,22 @@ TYPED_TEST(ScheduleOverlapTest, MixedConstrainedSequencesAdvancePriorRow) {
 
 TYPED_TEST(ScheduleOverlapTest,
            SamplingHistoryFollowsReorderedSequenceRowsAfterForward) {
-  for (const torch::Device& device :
-       {torch::Device(torch::kCPU),
-        torch::Device(torch::kPrivateUse1, /*index=*/0)}) {
-    SCOPED_TRACE(device.str());
+  const torch::Device device(torch::kPrivateUse1, /*index=*/0);
+  for (const torch::Device& prior_device :
+       {torch::Device(torch::kCPU), device}) {
+    SCOPED_TRACE(prior_device.str() + " -> " + device.str());
     ForwardOutput prior_output;
     prior_output.sample_output.next_tokens =
-        torch::tensor({{2, -1}, {1, 1}}, torch::kInt64).to(device);
+        torch::tensor({{2, -1}, {1, 1}}, torch::kInt64).to(prior_device);
     OverlapTestWorker worker(
         {std::move(prior_output), token_output(7)},
         /*driver=*/true,
         OverlapTestWorker::ContinuationMode::MODEL_MANAGED);
-    if (!device.is_cpu()) {
-      worker.set_output_hook([](ForwardOutput& output, Stream& stream) {
-        auto guard = stream.set_stream_guard();
-        output.ready_event = stream.record_event();
-        CHECK(output.ready_event != nullptr);
-      });
-    }
+    worker.set_output_hook([](ForwardOutput& output, Stream& stream) {
+      auto guard = stream.set_stream_guard();
+      output.ready_event = stream.record_event();
+      CHECK(output.ready_event != nullptr);
+    });
     auto initial_input = step_input<TypeParam>(/*decode=*/false);
     initial_input.input_params.embedding.request_ids = {"first", "second"};
     initial_input.sample_sequence_ids = {"first#0", "second#0"};
@@ -697,18 +695,16 @@ TYPED_TEST(ScheduleOverlapTest,
     auto second = worker.step_async(input);
     const auto output = std::move(second).get();
     ASSERT_TRUE(output.has_value());
-    if (!device.is_cpu()) {
-      ASSERT_NE(output->ready_event, nullptr);
-      ASSERT_FALSE(output->retained_inputs.empty());
-      const auto retained_rows = std::static_pointer_cast<const torch::Tensor>(
-          output->retained_inputs.front());
-      ASSERT_TRUE(retained_rows->device().is_cpu());
-      EXPECT_EQ(retained_rows->scalar_type(), torch::kInt64);
-      EXPECT_TRUE(retained_rows->is_pinned());
-      EXPECT_TRUE(torch::equal(*retained_rows,
-                               torch::tensor({1, 0, -1}, torch::kInt64)));
-      ASSERT_TRUE(output->ready_event->synchronize());
-    }
+    ASSERT_NE(output->ready_event, nullptr);
+    ASSERT_FALSE(output->retained_inputs.empty());
+    const auto retained_rows = std::static_pointer_cast<const torch::Tensor>(
+        output->retained_inputs.front());
+    ASSERT_TRUE(retained_rows->device().is_cpu());
+    EXPECT_EQ(retained_rows->scalar_type(), torch::kInt64);
+    EXPECT_TRUE(retained_rows->is_pinned());
+    EXPECT_TRUE(
+        torch::equal(*retained_rows, torch::tensor({1, 0, -1}, torch::kInt64)));
+    ASSERT_TRUE(output->ready_event->synchronize());
     EXPECT_FALSE(worker.forward_prefix_tokens().defined());
     const SamplingParameters& executed = worker.executed_sampling_params();
     EXPECT_TRUE(torch::equal(

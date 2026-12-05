@@ -464,7 +464,7 @@ TEST(MtpAsyncInputBuilderTest, PybindViewsPreserveGraphMetadataStorage) {
   EXPECT_TRUE(torch::equal(selected.attr("kv_seq_lens").cast<torch::Tensor>(),
                            metadata->expanded_decode.kv_seq_lens));
   EXPECT_EQ(selected.attr(/*key=*/"kv_seq_lens_host_values")
-                .cast<std::vector<int32_t>>(),
+                .cast<std::vector<int64_t>>(),
             metadata->expanded_decode.kv_seq_lens_host_vec);
   EXPECT_TRUE(
       torch::equal(selected.attr("paged_kv_indptr").cast<torch::Tensor>(),

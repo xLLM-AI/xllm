@@ -297,6 +297,13 @@ class WorkerImpl {
   mutable ModelContext context_;
 
  protected:
+  torch::Tensor compute_logits(const torch::Tensor& hidden_states,
+                               const SamplingParameters& sampling_params,
+                               const ParallelInput& parallel,
+                               bool return_selected_hidden,
+                               torch::Tensor& indices,
+                               torch::Tensor& selected_hidden);
+
   void initialize_eplb(const ModelContext& context);
   void prepare_expert_input(ExpertInput& input) const;
 

@@ -64,6 +64,7 @@ class ScopedConfigValue final {
 struct ForwardObservation {
   torch::Tensor hidden_states;
   torch::Tensor logits;
+  MtpTopkStatePtr mtp_topk_state;
   const SamplingParameters* sampling_params = nullptr;
   bool forward_saw_sampling_history = false;
   bool logits_saw_sampling_history = false;
@@ -105,6 +106,7 @@ class CompletionTestModel final : public CausalVLM {
       observation_->on_forward();
     }
     ModelOutput output;
+    output.mtp_topk_state = observation_->mtp_topk_state;
     if (observation_->emit_hidden) {
       output.hidden_states = observation_->hidden_states;
     }
@@ -472,6 +474,53 @@ class WorkerForwardCompletionTest
     EXPECT_EQ(observation->push_synchronizer, transfer->synchronizer());
   }
 
+  template <typename Worker, typename Input>
+  void verify_speculative_outputs(const std::string& backend) {
+    const torch::Device device(torch::kPrivateUse1, /*index=*/0);
+    const ParallelArgs parallel_args(/*rank=*/0,
+                                     /*world_size=*/1,
+                                     /*process_group=*/nullptr);
+    runtime::Options options;
+    options.backend(backend).enable_graph(false).enable_schedule_overlap(
+        std::get<2>(GetParam()));
+    Worker worker(parallel_args, device, options);
+    Device execution_device(device);
+    auto stream = execution_device.get_stream_from_pool();
+    auto observation = std::make_shared<ForwardObservation>();
+    ASSERT_TRUE(
+        initialize_model(worker, parallel_args, device, backend, observation));
+    Input input;
+    {
+      auto guard = stream->set_stream_guard();
+      const auto integers =
+          torch::TensorOptions().dtype(torch::kInt32).device(device);
+      input.token_ids = torch::tensor({2, 7, 4}, integers);
+      input.positions = torch::zeros_like(input.token_ids);
+      input.sampling_params.logits_indices() =
+          torch::tensor({2, 0, 1}, integers.dtype(torch::kLong));
+      observation->logits =
+          torch::zeros({3, 5}, integers.dtype(torch::kFloat32));
+      observation->mtp_topk_state =
+          MtpTopkState::from_tensor(torch::tensor({{3}, {1}, {2}}, integers));
+    }
+    input.input_params.meta.num_sequences = 3;
+    input.input_params.meta.batch_forward_type = BatchForwardType::DECODE;
+    input.return_selected_hidden = true;
+    input.skip_sampling_for_logits_only = true;
+    WorkerImpl& leaf = worker;
+    auto output =
+        leaf.execute_no_sync_on_stream(input, *stream, std::get<1>(GetParam()));
+    ASSERT_EQ(stream->synchronize(), 0);
+    ASSERT_TRUE(output.has_value());
+    ASSERT_TRUE(output->selected_hidden.defined());
+    // Equal row counts still require the non-identity logits permutation.
+    EXPECT_TRUE(torch::equal(output->selected_hidden.to(torch::kCPU),
+                             torch::tensor({{9}, {7}, {12}}, torch::kInt32)));
+    EXPECT_EQ(output->mtp_topk_state, observation->mtp_topk_state);
+    EXPECT_TRUE(torch::equal(output->logits, observation->logits));
+    EXPECT_FALSE(output->sample_output.next_tokens.defined());
+  }
+
  private:
   bool initialize_model(
       WorkerImpl& worker,
@@ -544,6 +593,15 @@ TEST_P(WorkerForwardCompletionTest, PreparesSamplingAfterForwardAndLogits) {
     verify_sampling_history<LLMWorkerImpl, LlmForwardInput>("llm");
   } else {
     verify_sampling_history<VLMWorkerImpl, VlmForwardInput>("vlm");
+  }
+}
+
+TEST_P(WorkerForwardCompletionTest,
+       PreservesSpeculativeHiddenSelectionAndTopkState) {
+  if (std::get<0>(GetParam()) == WorkerKind::LLM) {
+    verify_speculative_outputs<LLMWorkerImpl, LlmForwardInput>("llm");
+  } else {
+    verify_speculative_outputs<VLMWorkerImpl, VlmForwardInput>("vlm");
   }
 }
 

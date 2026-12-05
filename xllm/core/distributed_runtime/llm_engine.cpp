@@ -231,6 +231,10 @@ bool LLMEngine::init_model(MasterStatus master_status,
           options_.speculative_algorithm())) {
     apply_block_diffusion_target_config(args_,
                                         options_.draft_model_path().value());
+  } else if (!options_.is_draft_engine()) {
+    configure_target_capture_layers(args_,
+                                    options_.draft_model_path().value_or(""),
+                                    options_.speculative_algorithm());
   }
 
   LOG(INFO) << "Initializing model with " << args_;

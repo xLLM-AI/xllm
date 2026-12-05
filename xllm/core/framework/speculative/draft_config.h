@@ -35,4 +35,8 @@ void apply_block_diffusion_target_config(ModelArgs& args,
 std::vector<int32_t> read_capture_layer_ids(
     const std::string& model_weights_path);
 
+void configure_target_capture_layers(ModelArgs& args,
+                                     const std::string& draft_model_path,
+                                     std::string_view algorithm);
+
 }  // namespace xllm

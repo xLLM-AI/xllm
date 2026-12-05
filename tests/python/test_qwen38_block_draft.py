@@ -274,6 +274,9 @@ def test_verify_metadata_keeps_previous_accepted_checkpoint(expanded: bool) -> N
         num_accepted_tokens=counts,
         num_accepted_tokens_host_values=(1, 5),
         is_dummy=False,
+        is_prefill=False,
+        is_chunked_prefill=False,
+        num_requests=2,
         max_query_len=2,
     )
     actual = _verify_builder().build(_gdn_input_batch((8, 8)), metadata)
@@ -294,6 +297,9 @@ def test_verify_rejects_query_width_exceeding_checkpoint_stride() -> None:
         num_accepted_tokens=torch.ones(2, dtype=torch.int32),
         num_accepted_tokens_host_values=(1, 1),
         is_dummy=False,
+        is_prefill=False,
+        is_chunked_prefill=False,
+        num_requests=2,
         max_query_len=2,
     )
     with pytest.raises(ValueError, match="checkpoint stride"):
@@ -321,6 +327,9 @@ def test_fixed_verify_routes_to_dense_kernel_without_host_lengths(monkeypatch: p
             num_accepted_tokens=torch.tensor([1, width], dtype=torch.int32),
             num_accepted_tokens_host_values=(),
             is_dummy=False,
+            is_prefill=False,
+            is_chunked_prefill=False,
+            num_requests=2,
             max_query_len=2,
         ),
     )

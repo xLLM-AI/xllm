@@ -25,7 +25,8 @@ namespace xllm {
 // Suffix-based speculative decoding worker.
 // Uses a suffix tree cache to generate draft tokens from previously seen
 // patterns, without requiring a separate draft model.
-class SuffixWorkerImpl : public SpeculativeWorkerImpl<LlmForwardInput> {
+template <typename TargetInput>
+class SuffixWorkerImpl : public SpeculativeWorkerImpl<TargetInput> {
  public:
   SuffixWorkerImpl(const ParallelArgs& parallel_args,
                    const torch::Device& device,
@@ -34,16 +35,21 @@ class SuffixWorkerImpl : public SpeculativeWorkerImpl<LlmForwardInput> {
   ~SuffixWorkerImpl() override = default;
 
  protected:
+  using SpeculativeWorkerImpl<TargetInput>::compute_stream_;
+  using SpeculativeWorkerImpl<TargetInput>::device_;
+  using SpeculativeWorkerImpl<TargetInput>::options_;
+  using SpeculativeWorkerImpl<TargetInput>::enable_schedule_overlap;
+  using SpeculativeWorkerImpl<TargetInput>::finalize_step_output;
+  using SpeculativeWorkerImpl<TargetInput>::prepare_validate_inputs;
+  using SpeculativeWorkerImpl<TargetInput>::run_target_forward;
+
   bool prepare_model_decode_continuation(
-      LlmForwardInput& inputs,
+      TargetInput& inputs,
       const ForwardOutput& prior_output) override;
 
-  std::optional<ForwardOutput> step_prefill(
-      const LlmForwardInput& input) override;
-  std::optional<ForwardOutput> step_decode(
-      const LlmForwardInput& inputs) override;
-  std::optional<ForwardOutput> step_empty(
-      const LlmForwardInput& inputs) override;
+  std::optional<ForwardOutput> step_prefill(const TargetInput& input) override;
+  std::optional<ForwardOutput> step_decode(const TargetInput& inputs) override;
+  std::optional<ForwardOutput> step_empty(const TargetInput& inputs) override;
 
  private:
   SuffixDecodingCache suffix_cache_;

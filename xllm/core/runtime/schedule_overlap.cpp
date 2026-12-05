@@ -146,7 +146,10 @@ torch::Tensor ScheduleOverlap::prepare_sampling_impl(WorkerImpl& worker,
   }
 
   auto stream_guard = worker.compute_stream_->set_stream_guard();
-  const auto& prior_tokens = state_.prior_output().sample_output.next_tokens;
+  // Idle speculative steps may publish host tokens before this rank resumes.
+  const torch::Tensor prior_tokens =
+      state_.prior_output().sample_output.next_tokens.to(
+          sampling.logits_indices().device());
   const bool async_copy = !prior_tokens.device().is_cpu();
   const torch::Tensor host_rows = torch::empty(
       {static_cast<int64_t>(input.sample_prior_output_rows.size())},

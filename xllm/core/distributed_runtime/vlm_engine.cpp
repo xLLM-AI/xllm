@@ -43,6 +43,7 @@ limitations under the License.
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/model/model_type.h"
 #include "core/framework/model_loader/model_loader.h"
+#include "core/framework/speculative/draft_config.h"
 #include "core/kv_cache/layout/kv_cache_capacity.h"
 #include "core/kv_cache/layout/kv_cache_shape.h"
 #include "core/kv_cache/manager/kv_cache_manager_factory.h"
@@ -258,6 +259,17 @@ bool VLMEngine::init_model(MasterStatus master_status,
       LOG(INFO) << "Tokenizer/model vocab differ: tokenizer="
                 << tokenizer_vocab_size << ", model=" << model_vocab_size;
     }
+  }
+
+  if (options_.num_speculative_tokens() > 0 &&
+      SpeculativeConfig::is_block_diffusion_algorithm(
+          options_.speculative_algorithm())) {
+    apply_block_diffusion_target_config(args_,
+                                        options_.draft_model_path().value());
+  } else {
+    configure_target_capture_layers(args_,
+                                    options_.draft_model_path().value_or(""),
+                                    options_.speculative_algorithm());
   }
 
   LOG(INFO) << "Initializing model with " << args_;
