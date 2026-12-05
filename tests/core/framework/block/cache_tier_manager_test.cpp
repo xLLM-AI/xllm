@@ -39,6 +39,7 @@ limitations under the License.
 #include "core/kv_cache/block/composite_block_manager.h"
 #include "core/kv_cache/block/sliding_window_block_manager.h"
 #include "core/kv_cache/connector/global_kv_connector.h"
+#include "core/kv_cache/connector/hierarchy_cache_connector.h"
 #include "core/kv_cache/connector/host_kv_connector.h"
 #include "core/kv_cache/manager/kv_cache_manager.h"
 #include "core/kv_cache/storage/vmm_kv_page_allocator.h"
@@ -61,8 +62,8 @@ namespace xllm {
 // the transfer coordinator.
 class CacheTierTestPeer final {
  public:
-  static GlobalKVConnector& global(KVCacheManager& pool) {
-    return *pool.global_kv_connector_;
+  static HierarchyCacheConnector& hierarchy(KVCacheManager& pool) {
+    return *pool.hierarchy_connector_;
   }
   static KVConnector& host_connector(KVCacheManager& pool) {
     return *pool.host_connector_;
@@ -3779,7 +3780,7 @@ TEST_F(CacheTierManagerTest,
     auto& sequence = *request->sequences().front();
     sequence.set_dp_rank(0);
     std::optional<Status> status;
-    CacheTierTestPeer::global(manager).prefetch(
+    CacheTierTestPeer::hierarchy(manager).prefetch(
         request, [&](auto, Status result) { status = std::move(result); });
     GlobalKVConnectorTestPeer::drain_lookup(manager);
     if (lookup_error) {

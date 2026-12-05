@@ -74,3 +74,18 @@ cc_library(
     Folly::folly
     torch
 )
+
+cc_library(
+  NAME
+    hierarchy_cache_connector
+  HDRS
+    hierarchy_cache_connector.h
+  SRCS
+    hierarchy_cache_connector.cpp
+  DEPS
+    :global_kv_connector
+    :host_kv_connector
+    :request
+    :common
+    glog::glog
+)

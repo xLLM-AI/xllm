@@ -23,6 +23,7 @@ limitations under the License.
 
 #include "core/kv_cache/block/composite_block_manager.h"
 #include "core/kv_cache/connector/global_kv_connector.h"
+#include "core/kv_cache/connector/hierarchy_cache_connector.h"
 #include "core/kv_cache/connector/host_kv_connector.h"
 #include "core/kv_cache/connector/prefill_restore_batch.h"
 #include "core/kv_cache/events/kv_cache_event_publisher.h"
@@ -159,29 +160,15 @@ KVCacheManager::KVCacheManager(
     host_connector_ = std::make_unique<HostKVConnector>(
         *device_blocks_, options_, transfer_coordinator);
     if (options_.enable_kvcache_store() && options_.enable_prefix_cache()) {
-      global_kv_connector_ = std::make_unique<GlobalKVConnector>(
-          *host_connector_, std::move(transfer_coordinator));
-      host_connector_->set_snapshot_callback(
-          [this](int32_t dp_rank,
-                 std::vector<Block> blocks,
-                 const std::vector<BlockType>& types) {
-            auto built = global_kv_connector_->build_transfer_plan(
-                GlobalKVConnector::SnapshotOption(
-                    dp_rank, std::move(blocks), types));
-            CHECK(built.hasValue());
-            const auto status = global_kv_connector_->submit(std::move(*built));
-            CHECK(status.ok()) << status.message();
-          });
+      global_kv_connector_ =
+          std::make_unique<GlobalKVConnector>(std::move(transfer_coordinator));
+      hierarchy_connector_ = std::make_unique<HierarchyCacheConnector>(
+          *host_connector_, *global_kv_connector_);
     }
   }
 }
 
-KVCacheManager::~KVCacheManager() {
-  shutdown_storage_prefetch();
-  if (host_connector_) {
-    host_connector_->set_snapshot_callback({});
-  }
-}
+KVCacheManager::~KVCacheManager() = default;
 
 std::array<KVConnector*, 2> KVCacheManager::connectors() const {
   return {host_connector_.get(), global_kv_connector_.get()};
@@ -960,7 +947,7 @@ void KVCacheManager::trim_host_cache(
 }
 
 bool KVCacheManager::has_storage_prefetch() const {
-  return global_kv_connector_ != nullptr && !options_.instance_is_decode();
+  return hierarchy_connector_ != nullptr && !options_.instance_is_decode();
 }
 
 void KVCacheManager::prefetch_from_storage(std::shared_ptr<Request> request,
@@ -972,7 +959,7 @@ void KVCacheManager::prefetch_from_storage(std::shared_ptr<Request> request,
   for (const auto& sequence : request->sequences()) {
     device_blocks_->assign_rank(sequence.get());
   }
-  global_kv_connector_->prefetch(
+  hierarchy_connector_->prefetch(
       std::move(request),
       [done = std::move(done)](std::shared_ptr<Request> ready, Status status) {
         if (!status.ok()) {
@@ -1000,9 +987,8 @@ void KVCacheManager::drain_prefetch_completions() {
 }
 
 void KVCacheManager::shutdown_storage_prefetch() {
-  if (global_kv_connector_) {
-    host_connector_->finish_transfers();
-    global_kv_connector_->shutdown();
+  if (hierarchy_connector_) {
+    hierarchy_connector_->shutdown();
   }
 }
 
