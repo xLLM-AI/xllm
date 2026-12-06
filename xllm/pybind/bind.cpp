@@ -114,6 +114,7 @@ PYBIND11_MODULE(xllm_export, m) {
       .def_readwrite("transfer_listen_port", &Options::transfer_listen_port_)
       .def_readwrite("disable_ttft_profiling",
                      &Options::disable_ttft_profiling_)
+      .def_readwrite("enable_online_profile", &Options::enable_online_profile_)
       .def_readwrite("profile_backend", &Options::profile_backend_)
       .def_readwrite("profile_dir", &Options::profile_dir_)
       .def_readwrite("enable_graph", &Options::enable_graph_)

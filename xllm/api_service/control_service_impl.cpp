@@ -24,7 +24,6 @@ limitations under the License.
 
 #include "core/common/options.h"
 #include "core/distributed_runtime/master_manager.h"
-#include "core/framework/config/profile_config.h"
 
 namespace xllm {
 
@@ -124,36 +123,22 @@ Status ControlServiceImpl::wakeup(const proto::MasterInfos& request) {
 }
 
 Status ControlServiceImpl::start_profile() {
-  if (!ProfileConfig::get_instance().enable_online_profile()) {
-    LOG(ERROR) << "Profiling is disabled. Start the server with "
-                  "--enable_online_profile=true to use /start_profile.";
-    return Status(StatusCode::UNAVAILABLE,
-                  "Profiling is disabled. Start the server with "
-                  "--enable_online_profile=true.");
-  }
   LOG(INFO) << "Starting profiler.";
-  std::string error_message;
-  if (!master_manager_->start_profile(&error_message)) {
-    LOG(ERROR) << error_message;
-    return Status(StatusCode::UNKNOWN, std::move(error_message));
+  const Status status = master_manager_->start_profile();
+  if (!status.ok()) {
+    LOG(ERROR) << status.message();
+    return status;
   }
   LOG(INFO) << "Profiler started.";
   return Status();
 }
 
 Status ControlServiceImpl::stop_profile() {
-  if (!ProfileConfig::get_instance().enable_online_profile()) {
-    LOG(ERROR) << "Profiling is disabled. Start the server with "
-                  "--enable_online_profile=true to use /stop_profile.";
-    return Status(StatusCode::UNAVAILABLE,
-                  "Profiling is disabled. Start the server with "
-                  "--enable_online_profile=true.");
-  }
   LOG(INFO) << "Stopping profiler.";
-  std::string error_message;
-  if (!master_manager_->stop_profile(&error_message)) {
-    LOG(ERROR) << error_message;
-    return Status(StatusCode::UNKNOWN, std::move(error_message));
+  const Status status = master_manager_->stop_profile();
+  if (!status.ok()) {
+    LOG(ERROR) << status.message();
+    return status;
   }
   LOG(INFO) << "Profiler stopped.";
   return Status();

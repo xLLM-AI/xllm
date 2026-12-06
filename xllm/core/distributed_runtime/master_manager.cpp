@@ -419,14 +419,16 @@ bool MasterManager::unlink_p2p(const std::string& model_id,
       });
 }
 
-bool MasterManager::start_profile(std::string* error_message) {
+Status MasterManager::start_profile() {
   std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
   const MasterHandle master = default_master();
   if (master == nullptr) {
-    if (error_message != nullptr) {
-      *error_message = "No master available to start profiling";
-    }
-    return false;
+    return {StatusCode::UNKNOWN, "No master available to start profiling"};
+  }
+  if (!master->options().enable_online_profile()) {
+    return {StatusCode::UNAVAILABLE,
+            "Profiling is disabled. Start the server with "
+            "--enable_online_profile=true."};
   }
 
   bool started = false;
@@ -435,20 +437,22 @@ bool MasterManager::start_profile(std::string* error_message) {
   } else if (auto* vlm_master = dynamic_cast<VLMMaster*>(master.get())) {
     started = vlm_master->start_profile();
   }
-  if (!started && error_message != nullptr) {
-    *error_message = "Failed to start profiler";
+  if (!started) {
+    return {StatusCode::UNKNOWN, "Failed to start profiler"};
   }
-  return started;
+  return {};
 }
 
-bool MasterManager::stop_profile(std::string* error_message) {
+Status MasterManager::stop_profile() {
   std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
   const MasterHandle master = default_master();
   if (master == nullptr) {
-    if (error_message != nullptr) {
-      *error_message = "No master available to stop profiling";
-    }
-    return false;
+    return {StatusCode::UNKNOWN, "No master available to stop profiling"};
+  }
+  if (!master->options().enable_online_profile()) {
+    return {StatusCode::UNAVAILABLE,
+            "Profiling is disabled. Start the server with "
+            "--enable_online_profile=true."};
   }
 
   bool stopped = false;
@@ -457,10 +461,10 @@ bool MasterManager::stop_profile(std::string* error_message) {
   } else if (auto* vlm_master = dynamic_cast<VLMMaster*>(master.get())) {
     stopped = vlm_master->stop_profile();
   }
-  if (!stopped && error_message != nullptr) {
-    *error_message = "Failed to stop profiler";
+  if (!stopped) {
+    return {StatusCode::UNKNOWN, "Failed to stop profiler"};
   }
-  return stopped;
+  return {};
 }
 
 void MasterManager::shutdown() {

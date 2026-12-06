@@ -237,7 +237,8 @@ class Options {
   // true if disable ttft profiling
   PROPERTY(bool, disable_ttft_profiling) = false;
 
-  // Online timeline profiling backend and trace output directory.
+  // Online timeline profiling control, backend and trace output directory.
+  PROPERTY(bool, enable_online_profile) = false;
   PROPERTY(std::string, profile_backend) = "torch";
   PROPERTY(std::string, profile_dir) = "";
 
