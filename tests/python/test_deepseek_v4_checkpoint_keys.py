@@ -13,6 +13,7 @@
 # limitations under the License.
 
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
 
@@ -74,7 +75,7 @@ def test_dsv4_loader_uses_shared_model_prefix_resolution(monkeypatch: pytest.Mon
     model = SimpleNamespace(cfg=SimpleNamespace(tp_size=1, tp_rank=0))
 
     with pytest.raises(_StopLoading):
-        deepseek_v4.DeepseekV4ForCausalLM.load_weights(model, [], 0, 1)
+        deepseek_v4.DeepseekV4ForCausalLM.load_weights(cast("deepseek_v4.DeepseekV4ForCausalLM", model), [])
 
     assert captured_prefixes == ("", "model.")
 

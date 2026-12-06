@@ -21,10 +21,10 @@ down projection and a residual. The final RMSNorm consumes the last residual.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, fields
 from math import isfinite
-from typing import TYPE_CHECKING, cast
+from typing import Any, cast
 
 import torch
 import torch.nn as nn
@@ -41,7 +41,7 @@ from xllm.python.layers import (
     gather_half_rope_cos_sin,
 )
 from xllm.python.model_executor.forward_context import record_layer_event
-from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader, load_causal_lm_weights
+from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader, StateDictLike, load_causal_lm_weights
 from xllm.python.models.base import PyModelBase
 from xllm.python.models.phi3_checkpoint import (
     Phi3CheckpointConfig,
@@ -49,9 +49,6 @@ from xllm.python.models.phi3_checkpoint import (
     parse_phi3_config,
     shard_phi3_fused_weight,
 )
-
-if TYPE_CHECKING:
-    from xllm_weight_loader import StateDict
 
 
 @dataclass(frozen=True)
@@ -65,6 +62,7 @@ class Phi3Config(Phi3CheckpointConfig):
     tp_rank: int = 0
     dp_size: int = 1
     dp_rank: int = 0
+    dtype: torch.dtype = torch.bfloat16
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -86,7 +84,7 @@ class Phi3Config(Phi3CheckpointConfig):
                 raise ValueError(f"{name} must be a finite positive number")
 
     @classmethod
-    def from_dict(cls, config: dict) -> Phi3Config:
+    def from_dict(cls, config: dict[str, Any], parallel_config: dict[str, Any]) -> Phi3Config:
         normalized = dict(config)
         for target, source in (
             ("num_hidden_layers", "n_layers"),
@@ -102,27 +100,25 @@ class Phi3Config(Phi3CheckpointConfig):
             raise ValueError("Phi-3 requires hidden_act='silu'")
         if config.get("attention_bias", False) or config.get("tie_word_embeddings", False):
             raise ValueError("Phi-3 mini 4K requires bias-free attention and untied embeddings")
-        cp_size = config.get("cp_size", 1)
+        cp_size = parallel_config.get("cp_size", 1)
         if isinstance(cp_size, bool) or not isinstance(cp_size, int) or cp_size != 1:
             raise ValueError("Phi-3 context parallelism requires integer cp_size=1")
         kwargs = {field.name: getattr(dimensions, field.name) for field in fields(Phi3CheckpointConfig)}
-        kwargs.update(
-            {
-                field.name: config[field.name]
-                for field in fields(cls)
-                if config.get(field.name) is not None and field.name not in kwargs
-            }
-        )
-        cfg = cls(**kwargs)
-        world_size = config.get("world_size", cfg.tp_size * cfg.dp_size)
+        for values, names in (
+            (config, ("vocab_size", "rms_norm_eps", "rope_theta", "max_position_embeddings", "sliding_window")),
+            (parallel_config, ("tp_size", "tp_rank", "dp_size", "dp_rank")),
+        ):
+            kwargs.update((name, value) for name in names if (value := values.get(name)) is not None)
+        cfg = cls(dtype=PyModelBase.resolve_dtype(config), **kwargs)
+        world_size = parallel_config.get("world_size", cfg.tp_size * cfg.dp_size)
         if isinstance(world_size, bool) or not isinstance(world_size, int) or world_size != cfg.tp_size * cfg.dp_size:
             raise ValueError("world_size must be an integer equal to tp_size * dp_size")
         return cfg
 
 
 class Phi3MLP(GatedMLP):
-    def __init__(self, cfg: Phi3Config, layer_id: int, dtype: torch.dtype, device: torch.device) -> None:
-        super().__init__(cfg.hidden_size, cfg.intermediate_size, cfg.tp_size, dtype, device)
+    def __init__(self, cfg: Phi3Config, layer_id: int, device: torch.device) -> None:
+        super().__init__(cfg.hidden_size, cfg.intermediate_size, cfg.tp_size, cfg.dtype, device)
         self.cfg = cfg
         self.layer_id = layer_id
 
@@ -142,18 +138,17 @@ class Phi3MLP(GatedMLP):
 
 
 class Phi3Attention(nn.Module):
-    def __init__(self, cfg: Phi3Config, layer_id: int, dtype: torch.dtype, device: torch.device) -> None:
+    def __init__(self, cfg: Phi3Config, layer_id: int, device: torch.device) -> None:
+        dtype = cfg.dtype
         super().__init__()
         self.layer_id = layer_id
-        num_heads = cfg.num_attention_heads // cfg.tp_size
-        num_kv_heads = cfg.num_key_value_heads // cfg.tp_size
         tp = cfg.tp_size
-        self.num_heads = num_heads
-        self.num_kv_heads = num_kv_heads
+        self.num_heads = cfg.num_attention_heads // cfg.tp_size
+        self.num_kv_heads = cfg.num_key_value_heads // cfg.tp_size
         self.cfg = cfg
         self.head_dim = cfg.head_dim
-        self.q_size = num_heads * self.head_dim
-        self.kv_size = num_kv_heads * self.head_dim
+        self.q_size = self.num_heads * self.head_dim
+        self.kv_size = self.num_kv_heads * self.head_dim
 
         self.qkv_proj = ColumnParallelLinear(
             cfg.hidden_size,
@@ -219,15 +214,15 @@ class Phi3DecoderLayer(nn.Module):
         self,
         cfg: Phi3Config,
         layer_id: int,
-        dtype: torch.dtype,
         device: torch.device,
     ) -> None:
+        dtype = cfg.dtype
         super().__init__()
         self.layer_id = layer_id
         self.input_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
-        self.self_attn = Phi3Attention(cfg, layer_id, dtype, device)
+        self.self_attn = Phi3Attention(cfg, layer_id, device)
         self.post_attention_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
-        self.mlp = Phi3MLP(cfg, layer_id, dtype, device)
+        self.mlp = Phi3MLP(cfg, layer_id, device)
 
     def forward(
         self,
@@ -258,7 +253,8 @@ class Phi3DecoderLayer(nn.Module):
 
 
 class Phi3Model(nn.Module):
-    def __init__(self, cfg: Phi3Config, dtype: torch.dtype, device: torch.device) -> None:
+    def __init__(self, cfg: Phi3Config, device: torch.device) -> None:
+        dtype = cfg.dtype
         super().__init__()
         tp = cfg.tp_size
         self.embed_tokens = HiddenParallelEmbedding(
@@ -273,7 +269,7 @@ class Phi3Model(nn.Module):
         )
         self.layers = cast(
             "Sequence[Phi3DecoderLayer]",
-            nn.ModuleList(Phi3DecoderLayer(cfg, i, dtype, device) for i in range(cfg.num_hidden_layers)),
+            nn.ModuleList(Phi3DecoderLayer(cfg, i, device) for i in range(cfg.num_hidden_layers)),
         )
         self.norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
 
@@ -296,35 +292,31 @@ class Phi3Model(nn.Module):
 
 
 class Phi3ForCausalLM(PyModelBase):
-    def __init__(self, config: dict) -> None:
+    def __init__(self, config: dict[str, Any], parallel_config: dict[str, Any], device: torch.device) -> None:
         super().__init__()
-        self.cfg = Phi3Config.from_dict(config)
-        self.dtype = self.resolve_dtype(config.get("dtype") or config.get("torch_dtype"))
-        self.device = torch.device(config.get("device", "cuda"))
-        self.model = Phi3Model(self.cfg, self.dtype, self.device)
+        self.cfg = Phi3Config.from_dict(config, parallel_config)
+        self.model = Phi3Model(self.cfg, device)
         self.lm_head = ColumnParallelLinear(
             self.cfg.hidden_size,
             self.cfg.vocab_size // self.cfg.tp_size,
             self.cfg.tp_size,
             gather_output=True,
-            dtype=self.dtype,
-            device=self.device,
+            dtype=self.cfg.dtype,
+            device=device,
         )
 
-    def load_weights(self, state_dicts: list[StateDict], tp_rank: int, tp_size: int) -> None:
-        if (tp_rank, tp_size) != (self.cfg.tp_rank, self.cfg.tp_size):
-            raise ValueError("weight-loading topology must match the model topology")
+    def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
         self._validate_checkpoint(state_dicts)
         weights = ScopedWeightLoader(state_dicts, src_prefixes=("model.", ""))
         load_causal_lm_weights(
             self.model,
             self.lm_head.weight,
             weights,
-            ParallelLoadContext(tp_rank, tp_size),
+            ParallelLoadContext(self.cfg.tp_rank, self.cfg.tp_size),
             tie_word_embeddings=False,
         )
 
-    def _validate_checkpoint(self, state_dicts: list[StateDict]) -> None:
+    def _validate_checkpoint(self, state_dicts: Sequence[StateDictLike]) -> None:
         """Reject missing, extra, duplicate and malformed tensors before copying."""
         cfg = self.cfg
         shapes: dict[str, tuple[int, ...]] = dict(expected_phi3_shapes(cfg))
@@ -347,7 +339,10 @@ class Phi3ForCausalLM(PyModelBase):
             )
         seen: set[str] = set()
         for state in state_dicts:
-            for name in state.keys():
+            keys = getattr(state, "keys", None)
+            if not callable(keys):
+                raise TypeError("Phi-3 checkpoint state dictionaries must expose tensor names")
+            for name in cast(Callable[[], Iterable[str]], keys)():
                 if name in seen:
                     raise ValueError(f"{name}: duplicate checkpoint weight")
                 if name not in shapes:

@@ -223,13 +223,12 @@ class DeepseekMLATest : public ::testing::Test {
     metadata.slot_mapping =
         torch::arange(1, batch_size * max_query_len + 1, option_int);
 
-    metadata.max_query_len = max_query_len;
+    metadata.set_query_lengths(std::vector<int32_t>(batch_size, max_query_len));
     metadata.max_seq_len = max_seq_len;
     metadata.total_kv_len = batch_size * max_query_len;
     metadata.compute_dtype = "half";
-    metadata.is_prefill = is_prefill;
-    metadata.is_chunked_prefill = false;
-    metadata.is_dummy = false;
+    metadata.batch_forward_type =
+        is_prefill ? BatchForwardType::PREFILL : BatchForwardType::DECODE;
   }
 
   torch::Tensor run_single_test(bool use_fused_mla_qkv,

@@ -21,6 +21,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from tests.python.model_config_test_utils import split_parallel_config
 from xllm.python.attention.backend import LayerCache
 from xllm.python.model_executor.executor import ModelExecutor
 from xllm.python.model_executor.runners.base import ModelExecutionOutput
@@ -80,9 +81,8 @@ def test_qwen3_cuda_graph_preserves_outputs_across_replays(layers_to_capture: tu
         "max_position_embeddings": 128,
         "layers_to_capture": layers_to_capture,
         "dtype": "bfloat16",
-        "device": str(device),
     }
-    model = Qwen3ForCausalLM(config).eval()
+    model = Qwen3ForCausalLM(*split_parallel_config(config), device).eval()
     generator = torch.Generator(device=device).manual_seed(20261020)
     for parameter in model.parameters():
         if parameter.ndim == 1:
@@ -90,8 +90,10 @@ def test_qwen3_cuda_graph_preserves_outputs_across_replays(layers_to_capture: tu
         else:
             parameter.normal_(std=0.02, generator=generator)
     executors = []
-    for backend in ("off", "cudagraphs"):
-        executor = ModelExecutor(model, {**config, "python_graph_backend": backend}, max_seqs_per_batch=4)
+    for enable_graph in (False, True):
+        executor = ModelExecutor(
+            model, *split_parallel_config({"max_seqs_per_batch": 4, **config, "enable_graph": enable_graph})
+        )
         executor.bind_kv_caches(
             [
                 LayerCache(

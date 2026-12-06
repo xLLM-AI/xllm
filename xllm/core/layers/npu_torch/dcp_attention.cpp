@@ -41,7 +41,7 @@ std::pair<torch::Tensor, torch::Tensor> run_local_dcp_cache_attention(
     ProcessGroup& dcp_group) {
   const auto& shard_metadata = *attention_metadata.kv_shard_batch_metadata;
   const auto& query_end_offsets = shard_metadata.query_end_offsets;
-  const auto& local_lengths = attention_metadata.is_chunked_prefill
+  const auto& local_lengths = attention_metadata.is_chunked_prefill()
                                   ? shard_metadata.local_context_lengths
                                   : shard_metadata.local_kv_lengths;
   const int64_t block_size = key_cache.size(1);

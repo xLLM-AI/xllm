@@ -29,7 +29,6 @@ limitations under the License.
 
 #include "core/framework/model/causal_lm.h"
 #include "core/framework/model/causal_vlm.h"
-#include "core/framework/model/model_args.h"
 #include "core/framework/model_context/model_context.h"
 
 namespace xllm {
@@ -38,13 +37,6 @@ class ProcessGroup;
 #if defined(USE_NPU)
 class MegaMoeCommResource;
 #endif
-
-namespace detail {
-int64_t python_mega_moe_max_num_tokens_per_rank(
-    int64_t max_seqs_per_batch,
-    int64_t num_decode_tokens_per_req,
-    int64_t dp_size);
-}  // namespace detail
 
 // Inherits CausalVLM so that ``--backend vlm --model_impl python`` can route a
 // Python VLM (e.g. GLM-5.3-Flash-VL) through the VLM engine while
@@ -98,7 +90,7 @@ class __attribute__((visibility("hidden"))) PyCausalLM : public CausalVLM {
 
   void load_model(std::unique_ptr<ModelLoader> loader) override;
 
-  torch::Device device() const override { return device_; }
+  torch::Device device() const override { return options_.device(); }
   const torch::TensorOptions& options() const override { return options_; }
 
   bool supports_eplb() const override;
@@ -130,36 +122,15 @@ class __attribute__((visibility("hidden"))) PyCausalLM : public CausalVLM {
   static void set_active_instance(PyCausalLM* py_causal_lm);
 
   pybind11::object& python_model() { return py_model_; }
-  const pybind11::object& config_dict() const { return config_dict_; }
-  int64_t cp_size() const { return cp_size_; }
-  int64_t kv_split_size() const { return kv_split_size_; }
-  int64_t kv_split_rank() const { return kv_split_rank_; }
+  const pybind11::object& model_config() const { return model_config_; }
+  const pybind11::object& parallel_config() const { return parallel_config_; }
+  bool has_mega_moe() const;
 
  private:
-  pybind11::dict build_config_dict(const ModelContext& context) const;
-
   void call_draft_method(const char* method, CausalLM& target);
 
-  ModelArgs model_args_;
-  std::string python_model_name_;
   torch::TensorOptions options_;
-  torch::Device device_;
-  bool enable_mla_ = false;
 
-  int64_t tp_size_ = 1;
-  int64_t tp_rank_ = 0;
-  int64_t dp_size_ = 1;
-  int64_t dp_rank_ = 0;
-  int64_t moe_tp_size_ = 1;
-  int64_t moe_tp_rank_ = 0;
-  int64_t ep_size_ = 1;
-  int64_t ep_rank_ = 0;
-  int64_t cp_size_ = 1;
-  int64_t cp_rank_ = 0;
-  int64_t layerwise_split_size_ = 1;
-  int64_t layerwise_split_rank_ = 0;
-  int64_t kv_split_size_ = 1;
-  int64_t kv_split_rank_ = 0;
   ProcessGroup* tp_group_ = nullptr;
   ProcessGroup* dp_group_ = nullptr;
   ProcessGroup* moe_tp_group_ = nullptr;
@@ -170,7 +141,8 @@ class __attribute__((visibility("hidden"))) PyCausalLM : public CausalVLM {
 #endif
 
   pybind11::object py_model_;
-  pybind11::object config_dict_;
+  pybind11::object model_config_;
+  pybind11::object parallel_config_;
   std::unordered_map<int32_t, bool> last_prepare_expert_weight_ok_;
   c10::intrusive_ptr<c10d::Work> eplb_p2p_work_;
 

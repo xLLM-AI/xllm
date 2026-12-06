@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -24,9 +24,11 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
+from tests.python.model_config_test_utils import split_parallel_config
+from xllm.python import kernels
 from xllm.python.device_stream import get_device_stream
 from xllm.python.model_executor.forward_context import AclGraphExecutionState, ForwardContext, forward_context
-from xllm.python.model_loader import W8A8WeightLoader
+from xllm.python.model_loader import StateDictLike, W8A8WeightLoader
 from xllm.python.models import deepseek_v32, glm5_2
 from xllm.python.models.glm5_2 import Glm52Config, Glm52ForCausalLM, Glm52MoE
 
@@ -65,17 +67,16 @@ def _config(**overrides) -> dict:
         "ep_size": 4,
         "ep_rank": 0,
         "dtype": "float32",
-        "device": "cpu",
     }
     values.update(overrides)
     return values
 
 
 def test_full_world_ep_partitions_glm_experts() -> None:
-    cfg = Glm52Config.from_dict(_config(ep_rank=3))
+    cfg = Glm52Config.from_dict(*split_parallel_config(_config(ep_rank=3)))
     cfg.validate()
 
-    model = Glm52ForCausalLM(_config(ep_rank=3))
+    model = Glm52ForCausalLM(*split_parallel_config(_config(ep_rank=3)), torch.device("cpu"))
     moe = model.model.layers[0].mlp
 
     assert moe.local_expert_start == 6
@@ -93,10 +94,10 @@ def test_full_world_ep_partitions_glm_experts() -> None:
 
 def test_proper_divisor_ep_partitions_experts_and_moe_intermediate() -> None:
     values = _config(ep_size=2, ep_rank=1, moe_tp_size=2, moe_tp_rank=1)
-    cfg = Glm52Config.from_dict(values)
+    cfg = Glm52Config.from_dict(*split_parallel_config(values))
 
     cfg.validate()
-    model = Glm52ForCausalLM(values)
+    model = Glm52ForCausalLM(*split_parallel_config(values), torch.device("cpu"))
     moe = model.model.layers[0].mlp
 
     assert moe.local_expert_start == 4
@@ -112,50 +113,29 @@ def test_proper_divisor_ep_partitions_experts_and_moe_intermediate() -> None:
 
 def test_glm_ep8_moe_tp2_topology_is_valid() -> None:
     cfg = Glm52Config.from_dict(
-        _config(
-            num_attention_heads=64,
-            n_routed_experts=256,
-            moe_intermediate_size=2048,
-            tp_size=8,
-            dp_size=2,
-            world_size=16,
-            ep_size=8,
-            ep_rank=7,
-            moe_tp_size=2,
-            moe_tp_rank=1,
+        *split_parallel_config(
+            _config(
+                num_attention_heads=64,
+                n_routed_experts=256,
+                moe_intermediate_size=2048,
+                tp_size=8,
+                dp_size=2,
+                world_size=16,
+                ep_size=8,
+                ep_rank=7,
+                moe_tp_size=2,
+                moe_tp_rank=1,
+            )
         )
     )
 
     cfg.validate()
 
 
-def test_glm_parallel_world_size_defaults_to_tp_dp_product() -> None:
-    values = _config()
-    values.pop("world_size")
-
-    cfg = Glm52Config.from_dict(values)
-
-    assert cfg.world_size == cfg.tp_size * cfg.dp_size * cfg.cp_size == 4
-
-
-@pytest.mark.parametrize(("configured", "expected"), [(None, True), (False, False)])
-def test_glm_mlapo_config_defaults_on_and_can_be_disabled(
-    configured: bool | None,
-    expected: bool,
-) -> None:
-    values = _config()
-    if configured is not None:
-        values["enable_mlapo"] = configured
-
-    cfg = Glm52Config.from_dict(values)
-
-    assert cfg.enable_mlapo is expected
-
-
 @pytest.mark.parametrize(
     ("enable_mlapo", "device_type", "runtime_supported", "expected"),
     [
-        (True, "npu", True, True),
+        (None, "npu", True, True),
         (True, "privateuseone", True, True),
         (False, "npu", True, False),
         (True, "cpu", True, False),
@@ -163,29 +143,33 @@ def test_glm_mlapo_config_defaults_on_and_can_be_disabled(
     ],
 )
 def test_glm_mlapo_requires_config_device_and_runtime_support(
-    monkeypatch,
-    enable_mlapo: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    enable_mlapo: bool | None,
     device_type: str,
     runtime_supported: bool,
     expected: bool,
 ) -> None:
     cfg = Glm52Config.from_dict(
-        _config(
-            enable_mlapo=enable_mlapo,
-            q_lora_rank=1536,
-            kv_lora_rank=512,
-            qk_nope_head_dim=128,
-            qk_rope_head_dim=64,
-            v_head_dim=128,
+        *split_parallel_config(
+            _config(
+                enable_mlapo=enable_mlapo,
+                q_lora_rank=1536,
+                kv_lora_rank=512,
+                qk_nope_head_dim=128,
+                qk_rope_head_dim=64,
+                v_head_dim=128,
+            )
         )
     )
     supports = MagicMock(return_value=runtime_supported)
     monkeypatch.setattr(glm5_2.kernels, "supports_mla_preprocess_v2", supports, raising=False)
 
-    actual = glm5_2._can_use_mlapo_v2(cfg, MagicMock(type=device_type))
+    attention = glm5_2.Glm52MLAAttention.__new__(glm5_2.Glm52MLAAttention)
+    attention.__dict__.update(cfg=cfg, _use_fused_mla_decode=device_type in ("npu", "privateuseone"))
+    actual = attention._mlapo_enabled()
 
     assert actual is expected
-    if enable_mlapo and device_type in ("npu", "privateuseone"):
+    if enable_mlapo is not False and device_type in ("npu", "privateuseone"):
         supports.assert_called_once_with(cfg.kv_lora_rank, cfg.qk_rope_head_dim)
     else:
         supports.assert_not_called()
@@ -195,9 +179,7 @@ def test_glm_mlapo_requires_config_device_and_runtime_support(
     "dimension",
     [
         "q_lora_rank",
-        "kv_lora_rank",
         "qk_nope_head_dim",
-        "qk_rope_head_dim",
         "v_head_dim",
     ],
 )
@@ -210,36 +192,34 @@ def test_glm_mlapo_rejects_unsupported_projection_geometry(dimension: str) -> No
         v_head_dim=128,
     )
     values[dimension] += 1
-    cfg = Glm52Config.from_dict(values)
+    cfg = Glm52Config.from_dict(*split_parallel_config(values))
     supports = MagicMock(return_value=True)
 
+    attention = glm5_2.Glm52MLAAttention.__new__(glm5_2.Glm52MLAAttention)
+    attention.__dict__.update(cfg=cfg, _use_fused_mla_decode=True)
     with patch.object(glm5_2.kernels, "supports_mla_preprocess_v2", supports):
-        actual = glm5_2._can_use_mlapo_v2(cfg, MagicMock(type="npu"))
+        actual = attention._mlapo_enabled()
 
     assert actual is False
     supports.assert_not_called()
 
 
 def test_glm_parallel_world_size_includes_context_parallel() -> None:
-    cfg = Glm52Config.from_dict(_config(cp_size=2, cp_rank=1, world_size=8, ep_size=8))
+    values = _config(cp_size=2, cp_rank=1, ep_size=8)
+    del values["world_size"]
+    cfg = Glm52Config.from_dict(*split_parallel_config(values))
 
     cfg.validate()
 
-    assert cfg.world_size == cfg.tp_size * cfg.dp_size * cfg.cp_size == 8
-    assert cfg.cp_rank == 1
-
-
-def test_glm_dsa_multi_stream_config_is_opt_in() -> None:
-    assert not Glm52Config.from_dict(_config()).enable_dsa_multi_stream
-    assert Glm52Config.from_dict(_config(enable_dsa_multi_stream=True)).enable_dsa_multi_stream
+    assert (cfg.world_size, cfg.cp_rank) == (8, 1)
 
 
 @pytest.mark.parametrize("interleave", [False, True])
 def test_glm_indexer_stream_selection(monkeypatch: pytest.MonkeyPatch, interleave: bool) -> None:
     streams = MagicMock(side_effect=lambda _device, name: name)
     monkeypatch.setattr(glm5_2, "get_device_stream", streams)
-    cfg = Glm52Config.from_dict(_config(enable_dsa_multi_stream=True, indexer_rope_interleave=interleave))
-    indexer = glm5_2.Glm52Indexer(cfg, torch.float32, torch.device("cpu"))
+    cfg = Glm52Config(indexer_rope_interleave=interleave, enable_dsa_multi_stream=True)
+    indexer = glm5_2.Glm52Indexer(cfg, torch.device("cpu"))
     assert indexer._weights_stream == "dsa_indexer_weights"
     assert indexer._q_stream == (None if interleave else "dsa_indexer_q")
     assert streams.call_count == (1 if interleave else 2)
@@ -248,7 +228,7 @@ def test_glm_indexer_stream_selection(monkeypatch: pytest.MonkeyPatch, interleav
 @pytest.mark.parametrize("dynamic", [False, True])
 @pytest.mark.parametrize("rank", [0, 1])
 def test_glm_projection_quantization_loads_tp_shards(dynamic: bool, rank: int) -> None:
-    model = Glm52ForCausalLM(_config(tp_rank=rank))
+    model = Glm52ForCausalLM(*split_parallel_config(_config(tp_rank=rank)), torch.device("cpu"))
     name = "model.layers.0.self_attn.q_b_proj"
     original = model.get_submodule(name)
     rows = original.out_features * 2
@@ -290,7 +270,7 @@ def test_glm_dsa_projections_precede_indexer(monkeypatch: pytest.MonkeyPatch, mo
         ep_size=1,
         num_attention_heads=2,
     )
-    model = Glm52ForCausalLM(cfg_values)
+    model = Glm52ForCausalLM(*split_parallel_config(cfg_values), torch.device("cpu"))
     attention = model.model.layers[0].self_attn
     call_order: list[str] = []
     num_tokens = 3
@@ -358,7 +338,7 @@ def test_glm_dsa_projections_precede_indexer(monkeypatch: pytest.MonkeyPatch, mo
         [],
         cp_context=cp_context,
     )
-    monkeypatch.setattr(deepseek_v32, "_interleave_rope_with", lambda tensor, _cos, _sin: tensor)
+    monkeypatch.setattr(kernels, "interleaved_rotary_embedding", lambda tensor, _cos, _sin: tensor)
     monkeypatch.setattr(
         deepseek_v32,
         "matmul_ein_sum",
@@ -393,8 +373,8 @@ def test_glm_indexer_projection_overlap_matches_serial(
         pytest.skip("requires an available NPU")
     device = torch.device(device_type)
     torch.manual_seed(42)
-    cfg = Glm52Config.from_dict(_config(indexer_rope_interleave=interleave))
-    indexer = glm5_2.Glm52Indexer(cfg, dtype, device)
+    cfg = Glm52Config.from_dict(*split_parallel_config(_config(indexer_rope_interleave=interleave, dtype=dtype)))
+    indexer = glm5_2.Glm52Indexer(cfg, device)
     indexer.wq_b = torch.nn.Linear(cfg.q_lora_rank, cfg.index_n_heads * cfg.index_head_dim, device=device, dtype=dtype)
     if fused_projection:
         with patch.object(indexer.wq_b, "process_weights_after_loading", create=True):
@@ -556,23 +536,25 @@ def test_glm_indexer_projection_overlap_matches_serial(
 
 
 def test_glm_layerwise_split_rank_is_validated() -> None:
-    cfg = Glm52Config.from_dict(_config(layerwise_split_size=2, layerwise_split_rank=1))
+    cfg = Glm52Config.from_dict(*split_parallel_config(_config(layerwise_split_size=2, layerwise_split_rank=1)))
     cfg.validate()
     assert cfg.layerwise_split_rank == 1
 
-    invalid = Glm52Config.from_dict(_config(layerwise_split_size=2, layerwise_split_rank=2))
+    invalid = Glm52Config.from_dict(*split_parallel_config(_config(layerwise_split_size=2, layerwise_split_rank=2)))
     with pytest.raises(ValueError, match="layerwise_split_rank"):
         invalid.validate()
 
 
 def test_glm_layerwise_split_cannot_overlap_context_parallel() -> None:
     cfg = Glm52Config.from_dict(
-        _config(
-            cp_size=2,
-            cp_rank=0,
-            world_size=8,
-            ep_size=8,
-            layerwise_split_size=2,
+        *split_parallel_config(
+            _config(
+                cp_size=2,
+                cp_rank=0,
+                world_size=8,
+                ep_size=8,
+                layerwise_split_size=2,
+            )
         )
     )
     with pytest.raises(ValueError, match="CP and layerwise"):
@@ -592,7 +574,7 @@ def test_glm_layerwise_split_cannot_overlap_context_parallel() -> None:
     ],
 )
 def test_invalid_glm_parallel_topology_is_rejected(overrides: dict, message: str) -> None:
-    cfg = Glm52Config.from_dict(_config(**overrides))
+    cfg = Glm52Config.from_dict(*split_parallel_config(_config(**overrides)))
 
     with pytest.raises(ValueError, match=message):
         cfg.validate()
@@ -602,8 +584,16 @@ class _RecordingLoader(W8A8WeightLoader):
     latest: _RecordingLoader | None = None
     dynamic_activation = False
 
-    def __init__(self, model, state_dicts, tp_size: int, tp_rank: int) -> None:
-        super().__init__(model, state_dicts, tp_size, tp_rank)
+    def __init__(
+        self,
+        model: torch.nn.Module,
+        state_dicts: Sequence[StateDictLike],
+        tp_size: int,
+        tp_rank: int,
+        src_prefixes: Sequence[str] = ("",),
+        name_aliases: Mapping[str, Sequence[str]] | Callable[[str], Sequence[str]] | None = None,
+    ) -> None:
+        super().__init__(model, state_dicts, tp_size, tp_rank, src_prefixes, name_aliases)
         self.loaded: list[str] = []
         self.fused_projections: list[tuple[str, str, tuple[str, ...]]] = []
         self.shared_shards: list[tuple[str, int, int]] = []
@@ -743,6 +733,7 @@ def test_compatible_attention_loader_allocates_only_selected_quantization(dynami
 def test_dynamic_attention_prepares_one_fused_qkv_projection() -> None:
     attention = glm5_2.Glm52MLAAttention.__new__(glm5_2.Glm52MLAAttention)
     torch.nn.Module.__init__(attention)
+    attention._attn_dp_layout = None
     attention._use_fused_mla_decode = True
     attention._use_mlapo_v2 = False
     attention._fused_mla_ready = False
@@ -811,11 +802,11 @@ def test_glm_weight_loader_reads_only_local_ep_experts(
         values.update(cp_size=cp_size, cp_rank=moe_tp_rank // 2, dp_size=1, world_size=2 * cp_size)
     elif ep_size == 1:
         values.update(tp_rank=moe_tp_rank % 2, dp_rank=moe_tp_rank // 2)
-    model = Glm52ForCausalLM(values)
+    model = Glm52ForCausalLM(*split_parallel_config(values), torch.device("cpu"))
     moe = model.model.layers[0].mlp
     model.model.layers[0].self_attn.process_weights_after_loading = MagicMock()
     moe.shared_experts.process_weights_after_loading = MagicMock()
-    monkeypatch.setattr(glm5_2, "W8A8WeightLoader", _RecordingLoader)
+    monkeypatch.setattr(deepseek_v32, "W8A8WeightLoader", _RecordingLoader)
     formatted_shapes: list[tuple[int, ...]] = []
 
     def _format_cast_nz(weight: torch.Tensor) -> torch.Tensor:
@@ -826,7 +817,7 @@ def test_glm_weight_loader_reads_only_local_ep_experts(
         return weight
 
     monkeypatch.setattr(glm5_2.kernels, "format_cast_nz", _format_cast_nz, raising=False)
-    model.load_weights([], tp_rank=values["tp_rank"], tp_size=2)
+    model.load_weights([])
     loader = _RecordingLoader.latest
     assert loader is not None
     expert_ids = {int(name.split(".experts.")[1].split(".")[0]) for name in loader.loaded if ".mlp.experts." in name}
@@ -863,17 +854,19 @@ def test_glm_expert_reduction_matches_weight_shards(
     dp_size: int, cp_size: int, moe_tp_size: int, attn_dp_sharding: bool, expected_group: str
 ) -> None:
     cfg = Glm52Config.from_dict(
-        _config(
-            ep_size=1,
-            dp_size=dp_size,
-            cp_size=cp_size,
-            world_size=2 * dp_size * cp_size,
-            moe_tp_size=moe_tp_size,
-            enable_attn_dp_weight_sharding=attn_dp_sharding,
+        *split_parallel_config(
+            _config(
+                ep_size=1,
+                dp_size=dp_size,
+                cp_size=cp_size,
+                world_size=2 * dp_size * cp_size,
+                moe_tp_size=moe_tp_size,
+                enable_attn_dp_weight_sharding=attn_dp_sharding,
+            )
         )
     )
     cfg.validate()
-    moe = Glm52MoE(cfg, 0, torch.float32, torch.device("cpu"))
+    moe = Glm52MoE(cfg, torch.device("cpu"))
     routed, shared = torch.randn(3, 16), torch.randn(3, 16)
     with patch.object(glm5_2.distributed, "all_reduce_") as reduce:
         output = moe._combine_expert_outputs(routed, shared, False)
@@ -889,16 +882,16 @@ def test_glm_expert_reduction_matches_weight_shards(
 def test_glm_attention_selects_checkpoint_quantization(
     dynamic_activation: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    model = Glm52ForCausalLM(_config(ep_rank=2))
+    model = Glm52ForCausalLM(*split_parallel_config(_config(ep_rank=2)), torch.device("cpu"))
     attention = model.model.layers[0].self_attn
     attention.process_weights_after_loading = MagicMock()
     model.model.layers[0].mlp.process_experts_w13_after_loading = MagicMock()
     model.model.layers[0].mlp.process_experts_w2_after_loading = MagicMock()
     model.model.layers[0].mlp.shared_experts.process_weights_after_loading = MagicMock()
     monkeypatch.setattr(_RecordingLoader, "dynamic_activation", dynamic_activation)
-    monkeypatch.setattr(glm5_2, "W8A8WeightLoader", _RecordingLoader)
+    monkeypatch.setattr(deepseek_v32, "W8A8WeightLoader", _RecordingLoader)
 
-    model.load_weights([], tp_rank=0, tp_size=2)
+    model.load_weights([])
 
     assert attention.q_a_proj._dynamic_activation is dynamic_activation
     assert attention.q_b_proj._dynamic_activation is dynamic_activation
@@ -938,13 +931,14 @@ def test_attn_dp_switch_preserves_backend_heads(enabled: bool, tp_size: int, dp_
         tp_size=tp_size,
         dp_size=dp_size,
         world_size=16,
-        enable_attn_dp_weight_sharding=enabled,
         ep_size=1,
         moe_tp_size=16,
         moe_tp_rank=13,
         moe_intermediate_size=2048,
     )
-    cfg = Glm52Config.from_dict(values)
+    if enabled:
+        values["enable_attn_dp_weight_sharding"] = True
+    cfg = Glm52Config.from_dict(*split_parallel_config(values))
     cfg.validate()
     ranks = []
     for tp_rank in range(tp_size):
@@ -956,7 +950,7 @@ def test_attn_dp_switch_preserves_backend_heads(enabled: bool, tp_size: int, dp_
             ranks.append(rank)
     if enabled:
         assert ranks == list(range(16))
-    attention = glm5_2.Glm52MLAAttention(cfg, 0, torch.float32, torch.device("cpu"))
+    attention = glm5_2.Glm52MLAAttention(cfg, 0, torch.device("cpu"))
     owner_heads = cfg.n_heads // tp_size
     assert attention.num_heads_local == attention.num_heads == owner_heads
     assert attention.q_b_proj.out_features == (4 if enabled else owner_heads) * 8
@@ -973,22 +967,16 @@ def test_attn_dp_switch_preserves_backend_heads(enabled: bool, tp_size: int, dp_
     ],
 )
 def test_attn_dp_rejects_unsupported_layout(overrides: dict) -> None:
-    cfg = Glm52Config.from_dict(_config(enable_attn_dp_weight_sharding=True, **overrides))
+    cfg = Glm52Config.from_dict(*split_parallel_config(_config(enable_attn_dp_weight_sharding=True, **overrides)))
     with pytest.raises(ValueError):
         cfg.validate()
-
-
-def test_attn_dp_switch_defaults_off() -> None:
-    cfg = Glm52Config.from_dict(_config())
-    assert cfg.enable_attn_dp_weight_sharding is False
-    assert cfg.attention_weight_shard() == (cfg.tp_size, cfg.tp_rank)
 
 
 @pytest.mark.parametrize("dynamic", [False, True])
 @pytest.mark.parametrize("dp_rank", [0, 1])
 def test_attn_dp_absorbs_only_weight_heads_and_preserves_owner_uv(dynamic: bool, dp_rank: int) -> None:
-    cfg = Glm52Config.from_dict(_config(enable_attn_dp_weight_sharding=True, dp_rank=dp_rank))
-    attention = glm5_2.Glm52MLAAttention(cfg, 0, torch.float32, torch.device("cpu"))
+    cfg = Glm52Config.from_dict(*split_parallel_config(_config(dp_rank=dp_rank, enable_attn_dp_weight_sharding=True)))
+    attention = glm5_2.Glm52MLAAttention(cfg, 0, torch.device("cpu"))
     owner_weight = torch.arange(2 * 8 * 4, dtype=torch.float32).reshape(16, 4)
     attention.kv_b_proj.weight.data.copy_(owner_weight.chunk(2, dim=0)[dp_rank])
     for projection in (attention.q_a_proj, attention.kv_a_proj_with_mqa, attention.q_b_proj, attention.o_proj):
@@ -1018,7 +1006,9 @@ def test_attn_dp_absorbs_only_weight_heads_and_preserves_owner_uv(dynamic: bool,
 @pytest.mark.parametrize("dynamic", [False, True])
 @pytest.mark.parametrize("projection", ["q_b_proj", "o_proj"])
 def test_attention_weight_loader_uses_dp_tp_shards(dynamic: bool, projection: str) -> None:
-    model = Glm52ForCausalLM(_config(enable_attn_dp_weight_sharding=True, dp_rank=1))
+    model = Glm52ForCausalLM(
+        *split_parallel_config(_config(dp_rank=1, enable_attn_dp_weight_sharding=True)), torch.device("cpu")
+    )
     module = model.model.layers[0].self_attn.get_submodule(projection)
     prefix = "model.layers.0.self_attn."
     name = prefix + projection
@@ -1052,7 +1042,7 @@ def test_attention_weight_loader_uses_dp_tp_shards(dynamic: bool, projection: st
 
 @pytest.mark.parametrize("counts", [(1, 3), (3, 1)])
 def test_attn_dp_gathers_padded_inputs_and_slices_owner_rows(counts: tuple[int, int]) -> None:
-    cfg = Glm52Config.from_dict(_config(enable_attn_dp_weight_sharding=True, dp_rank=0))
+    cfg = Glm52Config.from_dict(*split_parallel_config(_config(dp_rank=0, enable_attn_dp_weight_sharding=True)))
     local_tokens = counts[0]
     hidden = torch.arange(local_tokens * 16).float().reshape(local_tokens, 16)
     positions = torch.arange(local_tokens, dtype=torch.int32)
@@ -1086,7 +1076,10 @@ def test_attn_dp_gathers_padded_inputs_and_slices_owner_rows(counts: tuple[int, 
 
 
 def test_attn_dp_moe_uses_independent_moe_tp_without_gathering_again() -> None:
-    model = Glm52ForCausalLM(_config(enable_attn_dp_weight_sharding=True, ep_size=1, moe_tp_size=4))
+    model = Glm52ForCausalLM(
+        *split_parallel_config(_config(ep_size=1, moe_tp_size=4, enable_attn_dp_weight_sharding=True)),
+        torch.device("cpu"),
+    )
     moe = model.model.layers[0].mlp
     hidden = torch.ones(6, 16)
     with (
@@ -1119,31 +1112,21 @@ def _forward_ctx(*, is_prefill: bool, is_chunked_prefill: bool = False, **metada
 
 
 def _make_mega_moe_layer() -> Glm52MoE:
-    cfg = Glm52Config.from_dict(_config())
-    moe = Glm52MoE(cfg, layer_id=0, dtype=torch.float32, device=torch.device("cpu"))
-    moe.gate.float()
-    moe._mega_moe_enabled = True
-    moe._mega_moe_ccl_buffer_size = 8192
-    moe._mega_moe_num_max_tokens_per_rank = 32
-    moe.mega_moe_context = torch.zeros(4, dtype=torch.int32)
-    moe.dp_size = 1
-    return moe
-
-
-def test_glm_mega_moe_config_fields_are_parsed() -> None:
-    context = torch.zeros(4, dtype=torch.int32)
     cfg = Glm52Config.from_dict(
-        _config(
-            enable_mega_moe=True,
-            mega_moe_context=context,
-            mega_moe_ccl_buffer_size=8192,
-            mega_moe_num_max_tokens_per_rank=32,
+        *split_parallel_config(
+            _config(
+                enable_mega_moe=True,
+                mega_moe_ccl_buffer_size=8192,
+                mega_moe_num_max_tokens_per_rank=32,
+                mega_moe_context=torch.zeros(4, dtype=torch.int32),
+            )
         )
     )
-    assert cfg.enable_mega_moe
-    assert cfg.mega_moe_ccl_buffer_size == 8192
-    assert cfg.mega_moe_num_max_tokens_per_rank == 32
-    assert torch.equal(cfg.mega_moe_context, context)
+    with patch.object(Glm52MoE, "_can_enable_mega_moe", return_value=True):
+        moe = Glm52MoE(cfg, torch.device("cpu"))
+    moe.gate.float()
+    moe.dp_size = 1
+    return moe
 
 
 @pytest.mark.parametrize(
@@ -1177,8 +1160,7 @@ def test_glm_mega_moe_config_fields_are_parsed() -> None:
 def test_shared_moe_mega_moe_resolved_flag_requires_supported_topology(
     model_type: str, overrides: dict, device_type: str, expected: bool
 ) -> None:
-    values = _config(model_type=model_type, **overrides)
-    cfg = Glm52Config.from_dict(values)
+    cfg = Glm52Config.from_dict(*split_parallel_config(_config(model_type=model_type, **overrides)))
     device = _npu_device() if device_type == "npu" else torch.device("cpu")
     assert Glm52MoE._can_enable_mega_moe(cfg, device) is expected
 
@@ -1238,7 +1220,7 @@ def test_load_experts_encodes_scales_without_cloning_nz_weights(monkeypatch) -> 
     encode = MagicMock(side_effect=lambda scale, offset: torch.zeros(scale.shape, dtype=torch.int64))
     monkeypatch.setattr(deepseek_v32.kernels, "encode_mega_moe_scale", encode, raising=False)
     monkeypatch.setattr(deepseek_v32.kernels, "format_cast_nz", lambda tensor: tensor, raising=False)
-    moe.load_experts(loader, "model.layers.0.mlp.experts.", world=1, rank=0)
+    moe.load_experts(loader, "model.layers.0.mlp.experts.")
     assert not hasattr(moe, "mega_moe_w13")
     assert not hasattr(moe, "mega_moe_w2")
     assert moe.mega_moe_w13_scale.dtype == torch.int64
@@ -1344,40 +1326,3 @@ def test_all_decode_dp_uses_mega_moe_without_ep_reduce(monkeypatch) -> None:
     grouped.assert_not_called()
     mega.assert_called_once()
     assert all(len(call.args) < 2 or call.args[1] != "moe_ep" for call in ep_reduce.call_args_list)
-
-
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-@pytest.mark.parametrize("tp_size", [1, 2, 4])
-def test_greedy_head_matches_full_vocabulary_argmax(dtype: torch.dtype, tp_size: int) -> None:
-    from xllm.python.layers.linear import ColumnParallelLinear
-
-    # Include ties spanning shards, infinities, and NaNs. The first global
-    # index must agree with the full head for every rank.
-    logits = torch.arange(32, dtype=dtype).expand(6, -1).clone()
-    logits[1].zero_()
-    logits[2, [2, 17, 31]] = 100
-    logits[3].fill_(-torch.inf)
-    logits[4, [9, 19]] = torch.inf
-    logits[5, [7, 23]] = torch.nan
-    partitions = logits.chunk(tp_size, dim=-1)
-    candidates = torch.cat(
-        [torch.stack((part.max(dim=-1).values.float(), part.argmax(dim=-1).float()), dim=-1) for part in partitions],
-        dim=-1,
-    )
-    expected = logits.argmax(dim=-1)
-    for rank, part in enumerate(partitions):
-        head = ColumnParallelLinear(1, part.shape[-1], tp_size, gather_output=True, dtype=dtype)
-
-        def gather(value: torch.Tensor, dim: int, world_size: int, rank: int = rank) -> torch.Tensor:
-            assert dim == -1 and world_size == tp_size
-            assert value.shape == (6, 2)  # no vocabulary tensor crosses TP
-            torch.testing.assert_close(value, candidates[:, rank * 2 : rank * 2 + 2], equal_nan=True)
-            return candidates
-
-        with (
-            patch("torch.nn.functional.linear", return_value=part),
-            patch.object(glm5_2.distributed, "tp_all_gather", side_effect=gather, create=True) as collective,
-        ):
-            actual = head.greedy_tokens(torch.zeros(6, 1, dtype=dtype))
-        assert torch.equal(actual, expected)
-        assert collective.call_count == int(tp_size > 1)

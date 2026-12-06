@@ -17,8 +17,6 @@ limitations under the License.
 
 #include <glog/logging.h>
 
-#include <boost/algorithm/string/case_conv.hpp>
-
 #include "core/common/prefill_policy.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/kv_cache_config.h"
@@ -57,7 +55,8 @@ void Options::resolve_prefill_options() {
 
 void Options::validate(std::string_view model_type,
                        std::string_view model_impl) {
-  if (ExecutionConfig::get_instance().enable_attn_dp_weight_sharding() &&
+  const auto& execution = ExecutionConfig::get_instance();
+  if (execution.enable_attn_dp_weight_sharding() &&
       ModelConfig::is_python_model_impl(model_impl)) {
     CHECK(is_glm5_2_family(model_type))
         << "--enable_attn_dp_weight_sharding only supports Python GLM MLA "
@@ -65,14 +64,112 @@ void Options::validate(std::string_view model_type,
   }
 }
 
+void Options::validate() const {
+  CHECK_GE(dp_size(), 1) << "dp_size must be greater than or equal to 1";
+  CHECK_GE(cp_size(), 1) << "cp_size must be greater than or equal to 1";
+  if (ModelConfig::is_python_model_impl(
+          ModelConfig::get_instance().model_impl())) {
+    ExecutionConfig::validate_python_graph_dp(
+        dp_size(), ExecutionConfig::get_instance().enable_torch_compile());
+  }
+  const ParallelConfig& parallel_config = ParallelConfig::get_instance();
+  CHECK_GE(parallel_config.kv_split_size(), 0)
+      << "kv_split_size must be nonnegative; 0 follows cp_size";
+  const int32_t layerwise_split_size = parallel_config.layerwise_split_size();
+  CHECK_GE(layerwise_split_size, 1) << "layerwise_split_size must be >= 1";
+  if (layerwise_split_size == 1) {
+    return;
+  }
+  CHECK_EQ(cp_size(), 1)
+      << "layerwise_split_size > 1 does not support context parallelism.";
+  CHECK_LE(parallel_config.kv_split_size(), 1)
+      << "layerwise_split_size > 1 does not support KV split.";
+  CHECK_LE(host_blocks_factor(), 1.0)
+      << "layerwise_split_size > 1 does not support hierarchy host cache.";
+  const int64_t parallel_width =
+      static_cast<int64_t>(dp_size()) * layerwise_split_size;
+  CHECK_GT(nnodes(), 0) << "world_size must be > 0.";
+  CHECK_EQ(nnodes() % parallel_width, 0)
+      << "world_size (" << nnodes()
+      << ") must be divisible by dp_size * layerwise_split_size ("
+      << parallel_width << ").";
+}
+
 void Options::validate(std::string_view model_type) const {
   const auto& model_impl = ModelConfig::get_instance().model_impl();
   validate(model_type, model_impl);
-
+  const int32_t layerwise_split_size =
+      ParallelConfig::get_instance().layerwise_split_size();
+  const bool is_python = ModelConfig::is_python_model_impl(model_impl);
+  const auto& execution = ExecutionConfig::get_instance();
+  if (is_python) {
+    ExecutionConfig::validate_python_graph_model(
+        model_type,
+        layerwise_split_size,
+        execution.enable_graph(),
+        execution.enable_torch_compile());
+  } else if (layerwise_split_size > 1) {
+    CHECK(model_type == "deepseek_v32" || model_type == "glm_moe_dsa")
+        << "layerwise_split_size > 1 is only supported for deepseek_v32 and "
+           "glm_moe_dsa, got "
+        << model_type;
+  }
   const auto& draft_path = draft_model_path();
   const bool has_draft_model = draft_path && !draft_path->empty();
+  if (kv_cache_dtype() == "fp8_e4m3") {
+#if defined(USE_CUDA)
+    CHECK(is_python) << "Native FP8 KV requires the CUDA Python Executor.";
+    CHECK(!execution.enable_torch_compile())
+        << "Native FP8 KV does not support torch.compile.";
+    CHECK(!KVCacheConfig::get_instance().enable_vmm_kvcache())
+        << "Native FP8 KV requires resident pages; VMM is not supported.";
+    CHECK(!has_draft_model && num_speculative_tokens() == 0)
+        << "Native FP8 KV requires ordinary autoregressive decoding.";
+    CHECK_EQ(cp_size(), 1) << "Native FP8 KV requires local attention pages.";
+    CHECK_LE(host_blocks_factor(), 1.0)
+        << "Native FP8 KV host offload is not qualified.";
+    CHECK(!enable_kvcache_store())
+        << "Native FP8 KV external stores are not qualified.";
+    CHECK(!enable_disagg_pd())
+        << "Native compressed KV transfer is not qualified for PD "
+           "disaggregation.";
+#else
+    LOG(FATAL) << "Native FP8 KV is supported only on CUDA.";
+#endif
+  }
+  if (model_type.empty()) {
+    return;
+  }
+  if (model_type == "deepseek_v41") {
+    CHECK(!enable_kvcache_store() && host_blocks_factor() <= 1.0)
+        << "DeepSeek-V4.1 does not support KV cache Store or host offload: "
+           "restore for the grouped KV (C1/C2) is not implemented.";
+    CHECK_EQ(num_speculative_tokens(), 0)
+        << "DeepSeek-V4.1 does not support speculative decoding: grouped KV "
+           "(C1/C2) is not implemented in the speculative path.";
+    CHECK(!enable_disagg_pd())
+        << "DeepSeek-V4.1 does not support disaggregated PD: the grouped "
+           "TOKEN KV (C1/C2) transfer path is not implemented.";
+  }
   const auto& algorithm = speculative_algorithm();
   if (num_speculative_tokens() > 0) {
+    if (is_python && (model_type == "qwen3_5" ||
+                      model_type.starts_with(/*prefix=*/"qwen3_5_"))) {
+      bool supported = false;
+#if defined(USE_NPU)
+      const bool dense_target =
+          model_type == "qwen3_5" || model_type == "qwen3_5_text";
+      supported = num_speculative_tokens() <= 16 &&
+                  ((SpeculativeConfig::is_mtp_algorithm(algorithm) &&
+                    (dense_target || model_type == "qwen3_5_mtp")) ||
+                   (dense_target &&
+                    (SpeculativeConfig::is_dflash2_algorithm(algorithm) ||
+                     SpeculativeConfig::is_dspark_algorithm(algorithm))));
+#endif
+      CHECK(supported)
+          << "Qwen3.5 Python speculative decoding supports dense NPU MTP, "
+             "DFlash2 and DSpark with 1 to 16 speculative tokens only";
+    }
     if (SpeculativeConfig::is_block_diffusion_algorithm(algorithm)) {
       CHECK(Platform::is_npu())
           << algorithm << " block-diffusion draft is not supported on "
@@ -98,66 +195,6 @@ void Options::validate(std::string_view model_type) const {
              enable_probabilistic_draft()) {
     LOG(WARNING)
         << "num_speculative_tokens=0; speculative decoding is disabled.";
-  }
-
-  const int32_t layerwise_split_size =
-      ParallelConfig::get_instance().layerwise_split_size();
-  if (ModelConfig::is_python_model_impl(model_impl) &&
-      (layerwise_split_size > 1 || dp_size() > 1)) {
-    const auto& execution = ExecutionConfig::get_instance();
-    std::string graph_backend =
-        boost::algorithm::to_lower_copy(execution.python_graph_backend());
-    bool eager = graph_backend.empty() || graph_backend == "off" ||
-                 graph_backend == "none" || graph_backend == "0";
-    if (eager && Platform::is_npu() && execution.enable_graph()) {
-      graph_backend = "aclgraph";
-      eager = false;
-    }
-    if (layerwise_split_size > 1) {
-      CHECK_EQ(model_type, "glm_moe_dsa")
-          << "Python layerwise split is supported only for GLM5.2";
-      CHECK(eager) << "Python GLM5.2 layerwise split requires eager execution; "
-                      "graph backend '"
-                   << graph_backend << "' is not supported.";
-    } else {
-      CHECK(eager || graph_backend == "cudagraphs" ||
-            graph_backend == "aclgraph")
-          << "Python data parallel graph execution supports cudagraphs and "
-             "aclgraph only";
-    }
-  }
-
-  if (model_type == "deepseek_v41") {
-    CHECK(!enable_kvcache_store() && host_blocks_factor() <= 1.0)
-        << "DeepSeek-V4.1 does not support KV cache Store or host offload: "
-           "restore for the grouped KV (C1/C2) is not implemented.";
-    CHECK_EQ(num_speculative_tokens(), 0)
-        << "DeepSeek-V4.1 does not support speculative decoding: grouped KV "
-           "(C1/C2) is not implemented in the speculative path.";
-    CHECK(!enable_disagg_pd())
-        << "DeepSeek-V4.1 does not support disaggregated PD: the grouped "
-           "TOKEN KV (C1/C2) transfer path is not implemented.";
-  }
-
-  if (kv_cache_dtype() == "fp8_e4m3") {
-#if defined(USE_CUDA)
-    CHECK(ModelConfig::is_python_model_impl(model_impl))
-        << "Native FP8 KV requires the CUDA Python Executor.";
-    CHECK(!KVCacheConfig::get_instance().enable_vmm_kvcache())
-        << "Native FP8 KV requires resident pages; VMM is not supported.";
-    CHECK(!has_draft_model && num_speculative_tokens() == 0)
-        << "Native FP8 KV requires ordinary autoregressive decoding.";
-    CHECK_EQ(cp_size(), 1) << "Native FP8 KV requires local attention pages.";
-    CHECK_LE(host_blocks_factor(), 1.0)
-        << "Native FP8 KV host offload is not qualified.";
-    CHECK(!enable_kvcache_store())
-        << "Native FP8 KV external stores are not qualified.";
-    CHECK(!enable_disagg_pd())
-        << "Native compressed KV transfer is not qualified for PD "
-           "disaggregation.";
-#else
-    LOG(FATAL) << "Native FP8 KV is supported only on CUDA.";
-#endif
   }
 }
 

@@ -26,7 +26,7 @@ class ProcessGroup;
 }  // namespace xllm
 
 namespace xllm::layer {
-struct AttentionMetadata;
+class AttentionMetadata;
 }  // namespace xllm::layer
 
 namespace xllm::kernel {

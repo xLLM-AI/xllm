@@ -14,9 +14,12 @@
 
 from __future__ import annotations
 
+from typing import cast
+
 import pytest
 import torch
 
+from tests.python.model_config_test_utils import split_parallel_config
 from xllm.python import kernels, registry
 from xllm.python.layers import DFlash2GroupedConv
 from xllm.python.models.qwen3_dflash2 import (
@@ -24,6 +27,7 @@ from xllm.python.models.qwen3_dflash2 import (
     DFlash2Qwen3Config,
     DFlash2Qwen3ForCausalLM,
 )
+from xllm.python.platform import current_platform
 
 
 def _config_dict(**overrides) -> dict:
@@ -40,7 +44,6 @@ def _config_dict(**overrides) -> dict:
         "sliding_window": 8,
         "vocab_size": 8,
         "draft_vocab_size": 8,
-        "num_decode_tokens_per_req": 4,
         "dflash2_conv_group_size": 2,
         "dflash2_conv_kernel_size": 2,
         "dflash2_selector_rank": 2,
@@ -50,14 +53,14 @@ def _config_dict(**overrides) -> dict:
         "dp_size": 1,
         "dp_rank": 0,
         "dtype": "float32",
-        "device": "cpu",
+        "num_decode_tokens_per_req": 4,
     }
     values.update(overrides)
     return values
 
 
-def _config(**overrides) -> DFlash2Qwen3Config:
-    config = DFlash2Qwen3Config.from_dict(_config_dict(**overrides))
+def _config(**overrides: object) -> DFlash2Qwen3Config:
+    config = DFlash2Qwen3Config.from_dict(*split_parallel_config(_config_dict(**overrides)))
     config.validate()
     return config
 
@@ -75,7 +78,7 @@ class _StateDict:
 
 def test_config_accepts_nested_and_reflected_dflash_geometry() -> None:
     reflected = _config()
-    nested_values = _config_dict(
+    nested = _config(
         dflash2_conv_group_size=None,
         dflash2_conv_kernel_size=None,
         dflash2_selector_rank=None,
@@ -87,10 +90,8 @@ def test_config_accepts_nested_and_reflected_dflash_geometry() -> None:
             "selector_top_k": 2,
         },
     )
-    nested = DFlash2Qwen3Config.from_dict(nested_values)
-    nested.validate()
 
-    speculators_values = _config_dict(
+    speculators = _config(
         dflash2_conv_group_size=None,
         dflash2_conv_kernel_size=None,
         dflash2_selector_rank=None,
@@ -100,8 +101,6 @@ def test_config_accepts_nested_and_reflected_dflash_geometry() -> None:
         selector_rank=2,
         selector_top_k=2,
     )
-    speculators = DFlash2Qwen3Config.from_dict(speculators_values)
-    speculators.validate()
 
     assert nested.conv_group_size == reflected.conv_group_size
     assert nested.conv_kernel_size == reflected.conv_kernel_size
@@ -187,7 +186,12 @@ def test_checkpoint_preserves_draft_owned_vocabulary_weights(
         lambda weight: (weight, False),
         raising=False,
     )
-    model = DFlash2Qwen3ForCausalLM(_config_dict())
+    with monkeypatch.context() as platform:
+        platform.setattr(current_platform, "device_type", lambda: "npu")
+        model = cast(
+            "DFlash2Qwen3ForCausalLM",
+            registry.get_model_class("DFlash2DraftModel")(*split_parallel_config(_config_dict()), torch.device("cpu")),
+        )
     tensors = {
         "embed_tokens.weight": torch.full((8, 4), 99.0),
         "lm_head.weight": torch.full((8, 4), 98.0),
@@ -214,7 +218,7 @@ def test_checkpoint_preserves_draft_owned_vocabulary_weights(
         "norm.weight": torch.ones(4),
     }
 
-    model.load_weights([_StateDict(tensors)], tp_rank=0, tp_size=1)
+    model.load_weights([_StateDict(tensors)])
 
     torch.testing.assert_close(model.model.embed_tokens.weight, tensors["embed_tokens.weight"])
     torch.testing.assert_close(model.lm_head.weight, tensors["lm_head.weight"])
@@ -230,9 +234,3 @@ def test_checkpoint_preserves_draft_owned_vocabulary_weights(
         model.model.layers[0].mlp_conv.kernel_projection.weight,
         tensors["layers.0.mlp_conv.kernel_projection.weight"],
     )
-
-
-def test_registry_resolves_dflash2_python_model(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(registry.current_platform, "device_type", lambda: "npu")
-
-    assert registry.get_model_class("DFlash2DraftModel") is DFlash2Qwen3ForCausalLM

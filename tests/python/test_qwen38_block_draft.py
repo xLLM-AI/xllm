@@ -24,6 +24,7 @@ import pytest
 import torch
 import torch.nn as nn
 
+from tests.python.model_config_test_utils import split_parallel_config
 from tests.python.qwen3_5_test_utils import make_linear_config
 from xllm.python import kernels
 from xllm.python.attention.backend import LayerCache
@@ -141,8 +142,8 @@ def _draft_config() -> dict:
 def test_incoai_qwen38_dflash2_geometry() -> None:
     config = _draft_config()
     config.update(
-        sliding_window=2048,
         num_decode_tokens_per_req=8,
+        sliding_window=2048,
         dflash_config={
             "conv_group_size": 16,
             "conv_kernel_size": 2,
@@ -150,14 +151,13 @@ def test_incoai_qwen38_dflash2_geometry() -> None:
             "selector_top_k": 16,
         },
     )
-    cfg = DFlash2Qwen3Config.from_dict(config)
+    cfg = DFlash2Qwen3Config.from_dict(*split_parallel_config(config))
     cfg.validate()
     assert cfg.rope_theta == 10000000
-    assert cfg.head_split() == (32, 8)
 
 
 def test_reflected_legacy_rope_scaling_is_not_an_hf_dictionary() -> None:
-    assert Qwen3Config.from_dict({"rope_scaling": -1}).rope_scaling == {}
+    assert Qwen3Config.from_dict({"rope_scaling": -1}, {}).rope_scaling == {}
 
 
 def test_radixark_qwen38_dspark_preserves_yarn_and_null_window() -> None:
@@ -167,7 +167,7 @@ def test_radixark_qwen38_dspark_preserves_yarn_and_null_window() -> None:
         sliding_window=None,
         rope_scaling={"rope_type": "yarn", "factor": 32.0, "original_max_position_embeddings": 8192},
     )
-    cfg = Qwen3DSparkConfig.from_dict(config)
+    cfg = Qwen3DSparkConfig.from_dict(*split_parallel_config(config))
     cfg.validate()
     assert cfg.sliding_window == 0
     assert cfg.rope_scaling["factor"] == 32.0
@@ -184,7 +184,7 @@ def test_reflected_dspark_rope_matches_hf_rope() -> None:
         rope_scaling_beta_slow=1,
         rope_scaling_attn_factor=0.0,
     )
-    cfg = Qwen3DSparkConfig.from_dict(config)
+    cfg = Qwen3DSparkConfig.from_dict(*split_parallel_config(config))
     cache = RotaryEmbedding(128, 32, cfg.rope_theta, rope_scaling=cfg.rope_scaling).cos_sin_cache
     expected = RotaryEmbedding(
         128,
@@ -268,13 +268,13 @@ def test_verify_metadata_keeps_previous_accepted_checkpoint(expanded: bool) -> N
     states = torch.tensor([1, 2], dtype=torch.int32)
     counts = torch.tensor([1, 5], dtype=torch.int32)
     metadata = SimpleNamespace(
-        slot_mapping=torch.arange(16, dtype=torch.int32),
         q_seq_lens_host=torch.tensor([8, 8], dtype=torch.int32),
         linear_state_indices=states.repeat_interleave(8) if expanded else states,
         num_accepted_tokens=counts,
         num_accepted_tokens_host_values=(1, 5),
-        is_dummy=False,
-        max_query_len=2,
+        is_prefill=False,
+        is_chunked_prefill=False,
+        num_requests=2,
     )
     actual = _verify_builder().build(_gdn_input_batch((8, 8)), metadata)
     assert isinstance(actual, GdnVerifyMetadata)
@@ -288,13 +288,13 @@ def test_verify_metadata_keeps_previous_accepted_checkpoint(expanded: bool) -> N
 
 def test_verify_rejects_query_width_exceeding_checkpoint_stride() -> None:
     metadata = SimpleNamespace(
-        slot_mapping=torch.arange(18, dtype=torch.int32),
         q_seq_lens_host=torch.tensor([9, 9], dtype=torch.int32),
         linear_state_indices=torch.tensor([1, 2], dtype=torch.int32),
         num_accepted_tokens=torch.ones(2, dtype=torch.int32),
         num_accepted_tokens_host_values=(1, 1),
-        is_dummy=False,
-        max_query_len=2,
+        is_prefill=False,
+        is_chunked_prefill=False,
+        num_requests=2,
     )
     with pytest.raises(ValueError, match="checkpoint stride"):
         _verify_builder().build(_gdn_input_batch((9, 9)), metadata)
@@ -315,13 +315,13 @@ def test_fixed_verify_routes_to_dense_kernel_without_host_lengths(monkeypatch: p
     metadata = builder.build(
         _gdn_input_batch((width, width)),
         SimpleNamespace(
-            slot_mapping=torch.arange(2 * width, dtype=torch.int32),
             q_seq_lens_host=None,
             linear_state_indices=states,
             num_accepted_tokens=torch.tensor([1, width], dtype=torch.int32),
             num_accepted_tokens_host_values=(),
-            is_dummy=False,
-            max_query_len=2,
+            is_prefill=False,
+            is_chunked_prefill=False,
+            num_requests=2,
         ),
     )
     verify = MagicMock(return_value=torch.ones(2, width, 1, 128, dtype=torch.bfloat16))

@@ -115,7 +115,7 @@ def test_indexer_query_and_cache_equal_raw_cache_reference(
         index_topk=1,
         indexer_rope_interleave=interleaved,
     )
-    indexer = glm.Glm52Indexer(cfg, torch.bfloat16, torch.device("npu:0"))
+    indexer = glm.Glm52Indexer(cfg, torch.device("npu:0"))
     indexer.wq_b = torch.nn.Linear(128, 4 * 128, bias=False, dtype=torch.bfloat16, device="npu:0")
     hidden = torch.randn(rows, 128, dtype=torch.bfloat16, device="npu:0")
     positions = _positions(rows, 1)
@@ -123,7 +123,8 @@ def test_indexer_query_and_cache_equal_raw_cache_reference(
     reference_coefficients = _reference_coefficients(raw_cache, positions, coefficients)
     cos_sin = ds._select_indexer_query_cos_sin(interleaved, *coefficients, None)
     q = indexer.wq_b(hidden).view(rows, 4, 128)
-    k = indexer.k_norm(indexer.wk(hidden))
+    projected_k = indexer.wk(hidden)
+    k = indexer.k_norm(projected_k)
     expected_q = _reference_indexer_rope(q, reference_coefficients, interleaved)
     expected_k = _reference_indexer_rope(k[:, None, :], reference_coefficients, interleaved).squeeze(1)
     expected_scale = None
@@ -140,7 +141,7 @@ def test_indexer_query_and_cache_equal_raw_cache_reference(
     )
     before = tuple(coefficient.clone() for coefficient in coefficients)
     actual_q = indexer._project_query(hidden, cos_sin)
-    indexer._update_index_cache(hidden, ctx, cos_sin)
+    indexer._update_index_cache(projected_k, ctx, cos_sin)
     torch.testing.assert_close(actual_q, expected_q, rtol=0, atol=0)
     torch.testing.assert_close(actual_q[..., 64:], q[..., 64:], rtol=0, atol=0)
     assert len(written) == 1
@@ -180,8 +181,7 @@ def test_aclgraph_changed_positions_and_alternating_target_draft_buckets(
             index_topk=1,
             indexer_rope_interleave=interleaved,
         )
-        indexer = glm.Glm52Indexer(cfg, torch.bfloat16, torch.device("npu:0"))
-        indexer.wk = torch.nn.Identity()
+        indexer = glm.Glm52Indexer(cfg, torch.device("npu:0"))
         cache = torch.zeros_like(key)
         ctx = SimpleNamespace(
             cp_context=None,
@@ -202,7 +202,7 @@ def test_aclgraph_changed_positions_and_alternating_target_draft_buckets(
             cos_sin = ds._select_indexer_query_cos_sin(interleaved, *coefficients, None)
             value = query.clone()
             for _ in range(consumers):
-                attention_q = ds._interleave_rope_with(value[..., :64], *coefficients[2:])
+                attention_q = kernels.interleaved_rotary_embedding(value[..., :64], *coefficients[2:])
                 if interleaved:
                     value = indexer._apply_interleaved_rope(value, cos_sin)
                 else:

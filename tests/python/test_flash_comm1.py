@@ -269,7 +269,8 @@ def npu_tp() -> tuple[torch.device, int, int]:
     rank = int(os.environ["LOCAL_RANK"])
     device = torch.device("npu", rank)
     torch.npu.set_device(device)
-    group = distributed.init_tp_group(
+    group = distributed.init_process_group(
+        "tp",
         os.environ["MASTER_ADDR"],
         int(os.environ["MASTER_PORT"]) + 7,
         rank,
@@ -277,7 +278,6 @@ def npu_tp() -> tuple[torch.device, int, int]:
         str(device),
         rank,
         world_size,
-        0,
     )
     from xllm.python.distributed.npu.hccl import get_hccl_comm
 

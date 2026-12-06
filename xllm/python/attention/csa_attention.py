@@ -48,10 +48,7 @@ from xllm.python.attention.dsa_metadata import (
     DsaMetadataBuilder,
     build_cache_specs,
 )
-from xllm.python.model_executor.forward_context import (
-    get_forward_context,
-    get_forward_context_or_none,
-)
+from xllm.python.model_executor.forward_context import get_forward_context
 
 if TYPE_CHECKING:
     from xllm.python.attention.backend import AttentionMetadata
@@ -1069,38 +1066,12 @@ def _scatter_by_slot(
     cache_2d = cache.view(-1, value_2d.size(1))
     slots = slot_mapping.reshape(-1).to(torch.long).to(cache.device)
     update_rows = min(slots.size(0), value_2d.size(0))
-    if update_rows <= 0:
-        return
-    valid = slots[:update_rows] >= 0
+    slots = slots[:update_rows]
+    updates = value_2d[:update_rows]
     if cache.device.type == "npu":
-        # Match C++ scatter_by_slot exactly. The dedicated NPU kernel preserves
-        # the cache's storage/layout semantics; Tensor.index_copy_ selects a
-        # different implementation and left the persistent SWA cache invalid
-        # for the first decode step.
         from xllm.python import kernels
 
-        slots_slice = slots[:update_rows]
-        safe_slots = slots_slice.clamp_min(0)
-        updates = value_2d[:update_rows].to(cache.dtype)
-        context = get_forward_context_or_none()
-        if context is not None and context.acl_graph is not None:
-            # Graph padding maps to reserved block 0. Avoid IndexSelect in the
-            # captured path; it is not reliably capturable on NPU.
-            safe_values = updates
-        else:
-            valid_mask = slots_slice.ge(0).unsqueeze(1)
-            old_values = cache_2d.index_select(0, safe_slots)
-            safe_values = torch.where(valid_mask, updates, old_values)
-        kernels.scatter_nd_update(
-            cache_2d,
-            safe_slots.reshape(-1, 1),
-            safe_values,
-        )
+        kernels.scatter_nd_update(cache_2d, slots.view(-1, 1), updates.to(cache.dtype))
         return
-    if not valid.any():
-        return
-    cache_2d.index_copy_(
-        0,
-        slots[:update_rows][valid],
-        value_2d[:update_rows][valid].to(cache.dtype),
-    )
+    valid = slots >= 0
+    cache_2d.index_copy_(0, slots[valid], updates[valid].to(cache.dtype))

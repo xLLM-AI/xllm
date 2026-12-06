@@ -33,7 +33,7 @@ def _indexer(device: torch.device) -> glm5_next.Glm5NextIndexer:
         index_topk=8,
         index_kpool_compress=True,
     )
-    return glm5_next.Glm5NextIndexer(config, 1, torch.bfloat16, device).to(device=device, dtype=torch.bfloat16)
+    return glm5_next.Glm5NextIndexer(config, 1, device).to(device=device, dtype=torch.bfloat16)
 
 
 @pytest.mark.parametrize(

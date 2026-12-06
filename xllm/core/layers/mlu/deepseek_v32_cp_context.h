@@ -26,7 +26,6 @@ limitations under the License.
 
 #include "core/kv_cache/layout/kv_shard_layout.h"
 #include "core/layers/mlu/dcp_batch_metadata.h"
-#include "framework/batch/batch_forward_type.h"
 #include "framework/parallel_state/parallel_state.h"
 #include "framework/parallel_state/process_group.h"
 #include "layers/common/kv_shard_batch_metadata.h"
@@ -58,14 +57,12 @@ inline AttentionMetadata build_local_prefill_attention_metadata(
   seg_q_tokens.reserve(segments.size());
   seg_suffix_k_lens.reserve(segments.size());
 
-  int32_t max_query_len = 0;
   int32_t max_seq_len = 0;
   for (const auto& segment : segments) {
     CHECK_LE(segment.suffix_k_len, segment.ctx_k_len)
         << "deepseek_v32 context parallel expects suffix_k_len <= ctx_k_len.";
     seg_q_tokens.push_back(segment.q_tokens);
     seg_suffix_k_lens.push_back(segment.suffix_k_len);
-    max_query_len = std::max(max_query_len, segment.q_tokens);
     max_seq_len = std::max(max_seq_len, segment.suffix_k_len);
   }
 
@@ -79,7 +76,7 @@ inline AttentionMetadata build_local_prefill_attention_metadata(
   // addressed later through seg_ctx_lens + block_table in the indexer path.
   local_attn_metadata.kv_seq_lens =
       torch::tensor(seg_suffix_k_lens, int32_options).to(device);
-  local_attn_metadata.max_query_len = max_query_len;
+  local_attn_metadata.set_query_lengths(std::move(seg_q_tokens));
   local_attn_metadata.max_seq_len = max_seq_len;
   return local_attn_metadata;
 }
@@ -96,15 +93,16 @@ inline std::vector<int32_t> build_seq_offsets(
   return offsets;
 }
 
+template <typename GetLength>
 inline torch::Tensor build_segment_length_matrix(
     const std::vector<v32_cp::DeepseekV32CPSegment>& segments,
-    int32_t v32_cp::DeepseekV32CPSegment::* length_field,
+    GetLength get_length,
     const torch::Device& device) {
   std::vector<int32_t> values;
   values.reserve(segments.size() * 2);
   for (const auto& segment : segments) {
     values.push_back(0);
-    values.push_back(segment.*length_field);
+    values.push_back(get_length(segment));
   }
 
   auto cpu_options =
@@ -132,7 +130,6 @@ inline torch::Tensor build_segment_ctx_lens_tensor(
 struct DeepseekV32CPContext {
   v32_cp::DeepseekV32CPCommPlan comm_plan;
   AttentionMetadata local_attn_metadata;
-  BatchForwardType batch_forward_type;
   std::vector<v32_cp::DeepseekV32CPSegment> local_segments;
   std::vector<int32_t> seg_q_starts_cpu;
   std::vector<int32_t> req_q_offsets_cpu;
@@ -154,40 +151,20 @@ struct DeepseekV32CPContext {
   ProcessGroup* process_group = nullptr;
 };
 
-inline torch::Tensor map_logical_slots_to_local_kv_shard(
-    const torch::Tensor& logical_slots,
-    int32_t block_size,
-    int32_t kv_split_size,
-    int32_t kv_split_rank) {
-  CHECK_EQ(logical_slots.dim(), 1) << "logical slots must be one-dimensional";
-  const KVShardLayout layout(block_size, kv_split_size, kv_split_rank);
-  return localize_kv_shard_slots(logical_slots, layout);
-}
-
 inline torch::Tensor reorder_by_index(const torch::Tensor& tensor,
                                       const torch::Tensor& reorder_index);
 
 inline std::optional<DeepseekV32CPContext> build_deepseek_v32_cp_context(
-    int32_t cp_size,
     const AttentionMetadata& base_attn_metadata,
-    BatchForwardType batch_forward_type,
     const torch::Tensor& tokens,
-    ProcessGroup* cp_group,
-    int32_t curr_rank,
-    int32_t world_size,
-    std::optional<KVShardLayout> kv_shard_layout = std::nullopt) {
-  if (cp_size <= 1 || world_size <= 1) {
-    return std::nullopt;
-  }
-
-  CHECK(batch_forward_type.no_decode())
+    ProcessGroup& cp_group,
+    const std::optional<KVShardLayout>& kv_shard_layout = std::nullopt) {
+  CHECK(base_attn_metadata.batch_forward_type.no_decode())
       << "Prefill CP requires a prefill-only batch.";
-  CHECK(cp_group != nullptr) << "deepseek_v32 Prefill CP requires cp_group.";
-  CHECK_EQ(cp_size, world_size) << "cp_size must match cp_group world_size.";
   CHECK_EQ(tokens.dim(), 1)
       << "deepseek_v32 context parallel expects 1D tokens.";
-  CHECK_GE(curr_rank, 0) << "curr_rank must be non-negative.";
-  CHECK_LT(curr_rank, world_size) << "curr_rank must be less than world_size.";
+  const int32_t world_size = cp_group.world_size();
+  const int32_t curr_rank = cp_group.rank();
 
   const std::vector<int32_t> q_seq_lens =
       v32_cp::extract_q_seq_lens(base_attn_metadata);
@@ -244,19 +221,22 @@ inline std::optional<DeepseekV32CPContext> build_deepseek_v32_cp_context(
   context.req_q_offsets_cpu = build_seq_offsets(q_seq_lens);
   context.req_ctx_offsets_cpu = build_seq_offsets(ctx_seq_lens);
   context.seg_q_cu_lens_2col = build_segment_length_matrix(
-      local_segments, &v32_cp::DeepseekV32CPSegment::q_tokens, runtime_device);
-  context.seg_suffix_k_cu_lens_2col =
-      build_segment_length_matrix(local_segments,
-                                  &v32_cp::DeepseekV32CPSegment::suffix_k_len,
-                                  runtime_device);
+      local_segments,
+      [](const auto& segment) { return segment.q_tokens; },
+      runtime_device);
+  context.seg_suffix_k_cu_lens_2col = build_segment_length_matrix(
+      local_segments,
+      [](const auto& segment) { return segment.suffix_k_len; },
+      runtime_device);
   context.seg_ctx_k_cu_lens_2col = build_segment_length_matrix(
-      local_segments, &v32_cp::DeepseekV32CPSegment::ctx_k_len, runtime_device);
+      local_segments,
+      [](const auto& segment) { return segment.ctx_k_len; },
+      runtime_device);
   context.seg_ctx_lens_1col =
       build_segment_ctx_lens_tensor(local_segments, runtime_device);
-  context.batch_forward_type = batch_forward_type;
   context.total_tokens = total_tokens;
   context.rank = curr_rank;
-  context.process_group = cp_group;
+  context.process_group = &cp_group;
 
   const auto int64_options =
       torch::TensorOptions().dtype(torch::kInt64).device(torch::kCPU);
@@ -274,9 +254,7 @@ inline std::optional<DeepseekV32CPContext> build_deepseek_v32_cp_context(
     context.local_attn_metadata.slot_mapping =
         reorder_by_index(base_attn_metadata.slot_mapping, local_reorder_index);
     if (kv_shard_layout.has_value()) {
-      if (base_attn_metadata.is_prefill &&
-          !base_attn_metadata.is_chunked_prefill &&
-          !base_attn_metadata.is_dummy) {
+      if (base_attn_metadata.is_prefill() && !base_attn_metadata.is_dummy) {
         auto [sorted_slots, sorted_rows] =
             build_prefill_slot_order(context.gathered_slot_mapping);
         context.sorted_gathered_slot_mapping_int64 =

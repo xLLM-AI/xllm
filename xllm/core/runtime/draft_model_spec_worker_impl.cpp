@@ -36,7 +36,6 @@ limitations under the License.
 #include "core/framework/multimodal/content_hash.h"
 #include "core/framework/parallel_state/process_group.h"
 #include "core/framework/sampling/sampling_params.h"
-#include "core/framework/speculative/draft_config.h"
 #include "core/framework/speculative/embedding_cache.h"
 #include "core/kv_cache/layout/kv_cache_capacity.h"
 #include "core/kv_cache/layout/kv_cache_estimation.h"
@@ -47,7 +46,6 @@ limitations under the License.
 #include "core/platform/npu/device_capture_lock.h"
 #include "core/runtime/vlm_forward_params.h"
 #include "core/util/tensor_helper.h"
-#include "framework/model_loader/model_loader.h"
 #include "models/model_registry.h"
 #include "runtime/llm_worker_impl.h"
 #include "runtime/worker_memory_resources.h"
@@ -269,19 +267,8 @@ bool DraftModelSpecWorkerImpl<TargetInput>::init_model(
         model_weights_path, random_seed, master_status);
   } else {
     CHECK_EQ(draft_impl_->get_status(), WorkerImpl::Status::UNINITIALIZED);
-    const auto& options = draft_impl_->options();
-    auto loader = ModelLoader::create(
-        model_weights_path,
-        options.backend(),
-        build_draft_model_args_adapter(options.speculative_algorithm(),
-                                       options.model_impl()));
-    auto context = draft_impl_->load_model_config(
-        loader->model_args(), loader->quant_args(), /*tokenizer=*/nullptr);
-    result = draft_impl_->WorkerImpl::init_model(std::move(loader),
-                                                 std::move(context),
-                                                 /*tokenizer=*/nullptr,
-                                                 random_seed,
-                                                 master_status);
+    result = draft_impl_->WorkerImpl::init_model(
+        model_weights_path, random_seed, master_status);
   }
   if (impl_->get_status() == WorkerImpl::Status::LOADED) {
     context_ = impl_->context_;

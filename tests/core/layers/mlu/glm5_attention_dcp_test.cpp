@@ -223,13 +223,11 @@ class Batch final {
     m.kv_seq_lens = lens.to(device);
     m.block_table = table.to(device);
     m.slot_mapping = slots.to(device);
-    m.max_query_len = 1;
+    m.set_query_lengths(/*lengths=*/{1});
     m.max_seq_len = history_ + width_;
     m.total_kv_len = lens.sum().item<int32_t>();
     m.compute_dtype = "bfloat16";
-    m.is_prefill = false;
-    m.is_chunked_prefill = false;
-    m.is_dummy = false;
+    m.batch_forward_type = BatchForwardType::DECODE;
     return m;
   }
 

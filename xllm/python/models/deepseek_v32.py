@@ -22,9 +22,10 @@ from __future__ import annotations
 
 import math
 import os
+from collections.abc import Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import Optional
+from typing import TYPE_CHECKING, Any, ClassVar, Optional, cast
 
 import torch
 import torch.nn as nn
@@ -59,12 +60,18 @@ from xllm.python.model_executor.forward_context import (
     record_layer_event,
 )
 from xllm.python.model_loader import (
+    StateDictLike,
     W8A8WeightLoader,
     mla_head_split,
     moe_shard,
 )
 from xllm.python.models.aux_hidden_capture import AuxHiddenCapture
-from xllm.python.models.base import PyModelBase
+from xllm.python.models.base import PyModelBase, pick_config_value
+
+if TYPE_CHECKING:
+    from xllm.python.device_stream import DeviceStream
+    from xllm.python.models.deepseek_v4 import DeepseekV4Config
+    from xllm.python.models.glm5_2 import Glm52Config
 
 _GATE_STREAMS: dict[tuple[str, int | None], torch.npu.Stream] = {}
 
@@ -82,12 +89,6 @@ def _gate_stream(device: torch.device) -> torch.npu.Stream:
         stream = torch.npu.Stream(device=device)
         _GATE_STREAMS[key] = stream
     return stream
-
-
-def _tp_rank_from_device(device: object) -> int:
-    """Local device index from the worker device string ("npu:3" -> 3)."""
-    _, separator, index = str(device).rpartition(":")
-    return int(index) if separator and index.isdecimal() else 0
 
 
 def _create_hadamard_matrix(
@@ -152,11 +153,6 @@ def _expand_interleave_rope_cos_sin(
     cos = torch.cat([half_cos, half_cos], dim=-1).unsqueeze(1).unsqueeze(1)
     sin = torch.cat([half_sin, half_sin], dim=-1).unsqueeze(1).unsqueeze(1)
     return cos, sin
-
-
-def _interleave_rope_with(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-    """Apply interleaved RoPE to ``[T, H, D]`` with precomputed cos/sin."""
-    return kernels.interleaved_rotary_embedding(x, cos, sin)
 
 
 def _select_indexer_query_cos_sin(
@@ -311,21 +307,16 @@ class DeepseekV3Config:
     moe_tp_size: int = 1  # TP for routed MoE experts (equals tp_size when ep_size == 1)
     moe_tp_rank: int = 0
     world_size: int = 1
+    dtype: torch.dtype = torch.bfloat16
 
     @classmethod
-    def from_dict(cls, d: dict) -> DeepseekV3Config:
-        def pick(*keys, default=None):
-            for k in keys:
-                if k in d and d[k] is not None:
-                    return d[k]
-            return default
-
+    def from_dict(cls, d: dict[str, Any], parallel_config: dict[str, Any]) -> DeepseekV3Config:
         rs_raw = d.get("rope_scaling")
         rs = rs_raw if isinstance(rs_raw, dict) else {}
 
         def rpick(*keys, default=None):
             for k in keys:
-                if isinstance(rs, dict) and k in rs and rs[k] is not None:
+                if k in rs and rs[k] is not None:
                     return rs[k]
                 fk = f"rope_scaling_{k}"
                 if fk in d and d[fk] is not None:
@@ -334,58 +325,56 @@ class DeepseekV3Config:
                     return d[k]
             return default
 
-        hidden = int(pick("hidden_size", default=2048))
-        n_heads = int(pick("n_heads", "num_attention_heads", default=128))
+        hidden = int(pick_config_value(d, "hidden_size", default=2048))
+        n_heads = int(pick_config_value(d, "n_heads", "num_attention_heads", default=128))
+        tp_size = int(pick_config_value(parallel_config, "tp_size", default=1))
         return cls(
+            dtype=PyModelBase.resolve_dtype(d),
             hidden_size=hidden,
-            n_layers=int(pick("n_layers", "num_hidden_layers", default=61)),
+            n_layers=int(pick_config_value(d, "n_layers", "num_hidden_layers", default=61)),
             n_heads=n_heads,
-            head_dim=int(pick("head_dim", default=hidden // n_heads)),
-            intermediate_size=int(pick("intermediate_size", default=10240)),
-            vocab_size=int(pick("vocab_size", default=129280)),
-            rms_norm_eps=float(pick("rms_norm_eps", default=1e-6)),
-            rope_theta=float(pick("rope_theta", default=1.0e6)),
-            max_position_embeddings=int(pick("max_position_embeddings", default=4096)),
+            head_dim=int(pick_config_value(d, "head_dim", default=hidden // n_heads)),
+            intermediate_size=int(pick_config_value(d, "intermediate_size", default=10240)),
+            vocab_size=int(pick_config_value(d, "vocab_size", default=129280)),
+            rms_norm_eps=float(pick_config_value(d, "rms_norm_eps", default=1e-6)),
+            rope_theta=float(pick_config_value(d, "rope_theta", default=1.0e6)),
+            max_position_embeddings=int(pick_config_value(d, "max_position_embeddings", default=4096)),
             original_max_position_embeddings=int(rpick("original_max_position_embeddings", default=4096)),
             rope_scaling_factor=float(rpick("factor", "rope_scaling_factor", default=40.0)),
             rope_beta_fast=int(rpick("beta_fast", default=32)),
             rope_beta_slow=int(rpick("beta_slow", default=1)),
             rope_mscale=float(rpick("mscale", default=1.0)),
             rope_mscale_all_dim=float(rpick("mscale_all_dim", default=1.0)),
-            tie_word_embeddings=bool(pick("tie_word_embeddings", default=False)),
-            q_lora_rank=int(pick("q_lora_rank", default=1536)),
-            kv_lora_rank=int(pick("kv_lora_rank", default=512)),
-            index_n_heads=int(pick("index_n_heads", default=64)),
-            index_head_dim=int(pick("index_head_dim", default=128)),
-            index_topk=int(pick("index_topk", default=2048)),
-            qk_nope_head_dim=int(pick("qk_nope_head_dim", default=128)),
-            qk_rope_head_dim=int(pick("qk_rope_head_dim", default=64)),
-            v_head_dim=int(pick("v_head_dim", default=128)),
-            first_k_dense_replace=int(pick("first_k_dense_replace", default=3)),
-            moe_layer_freq=int(pick("moe_layer_freq", default=1)),
-            n_routed_experts=int(pick("n_routed_experts", default=256)),
-            n_shared_experts=int(pick("n_shared_experts", default=1)),
-            num_experts_per_tok=int(pick("num_experts_per_tok", default=8)),
-            n_group=int(pick("n_group", default=8)),
-            topk_group=int(pick("topk_group", default=4)),
-            routed_scaling_factor=float(pick("routed_scaling_factor", default=2.5)),
-            topk_method=str(pick("topk_method", default="noaux_tc")),
-            norm_topk_prob=bool(pick("norm_topk_prob", default=True)),
-            moe_intermediate_size=int(pick("moe_intermediate_size", default=2048)),
-            tp_size=int(pick("tp_size", default=1)),
-            tp_rank=int(pick("tp_rank", default=0)),
-            ep_size=int(pick("ep_size", default=1)),
-            ep_rank=int(pick("ep_rank", default=0)),
-            dp_size=int(pick("dp_size", default=1)),
-            dp_rank=int(pick("dp_rank", default=0)),
-            moe_tp_size=int(pick("moe_tp_size", default=1)),
-            moe_tp_rank=int(pick("moe_tp_rank", default=0)),
-            world_size=int(pick("world_size", default=1)),
+            tie_word_embeddings=bool(pick_config_value(d, "tie_word_embeddings", default=False)),
+            q_lora_rank=int(pick_config_value(d, "q_lora_rank", default=1536)),
+            kv_lora_rank=int(pick_config_value(d, "kv_lora_rank", default=512)),
+            index_n_heads=int(pick_config_value(d, "index_n_heads", default=64)),
+            index_head_dim=int(pick_config_value(d, "index_head_dim", default=128)),
+            index_topk=int(pick_config_value(d, "index_topk", default=2048)),
+            qk_nope_head_dim=int(pick_config_value(d, "qk_nope_head_dim", default=128)),
+            qk_rope_head_dim=int(pick_config_value(d, "qk_rope_head_dim", default=64)),
+            v_head_dim=int(pick_config_value(d, "v_head_dim", default=128)),
+            first_k_dense_replace=int(pick_config_value(d, "first_k_dense_replace", default=3)),
+            moe_layer_freq=int(pick_config_value(d, "moe_layer_freq", default=1)),
+            n_routed_experts=int(pick_config_value(d, "n_routed_experts", default=256)),
+            n_shared_experts=int(pick_config_value(d, "n_shared_experts", default=1)),
+            num_experts_per_tok=int(pick_config_value(d, "num_experts_per_tok", default=8)),
+            n_group=int(pick_config_value(d, "n_group", default=8)),
+            topk_group=int(pick_config_value(d, "topk_group", default=4)),
+            routed_scaling_factor=float(pick_config_value(d, "routed_scaling_factor", default=2.5)),
+            topk_method=str(pick_config_value(d, "topk_method", default="noaux_tc")),
+            norm_topk_prob=bool(pick_config_value(d, "norm_topk_prob", default=True)),
+            moe_intermediate_size=int(pick_config_value(d, "moe_intermediate_size", default=2048)),
+            tp_size=tp_size,
+            tp_rank=int(pick_config_value(parallel_config, "tp_rank", default=0)),
+            ep_size=int(pick_config_value(parallel_config, "ep_size", default=1)),
+            ep_rank=int(pick_config_value(parallel_config, "ep_rank", default=0)),
+            dp_size=int(pick_config_value(parallel_config, "dp_size", default=1)),
+            dp_rank=int(pick_config_value(parallel_config, "dp_rank", default=0)),
+            moe_tp_size=int(pick_config_value(parallel_config, "moe_tp_size", default=1)),
+            moe_tp_rank=int(pick_config_value(parallel_config, "moe_tp_rank", default=0)),
+            world_size=int(pick_config_value(parallel_config, "world_size", default=tp_size)),
         )
-
-    def head_split(self) -> tuple[int, int]:
-        """Per-rank (num_heads_local, num_kv_heads_local=1) — MLA has one latent KV head per rank."""
-        return mla_head_split(self.n_heads, self.tp_size)
 
     def validate(self) -> None:
         if self.ep_size not in (1, self.world_size):
@@ -669,25 +658,25 @@ def _swiglu_with_clamp(x: torch.Tensor, limit: float) -> torch.Tensor:
 
 
 class DeepseekV3MLP(nn.Module):
-    """Dense gated-SiLU FFN (layers < first_k_dense_replace)."""
-
     def __init__(
         self,
-        cfg: DeepseekV3Config,
-        intermediate_size: int,
-        dtype: torch.dtype,
+        cfg: DeepseekV3Config | DeepseekV4Config | Glm52Config,
         device: torch.device,
-        skip_tp_reduce: bool = False,
-        tp_override: Optional[int] = None,
-        swiglu_limit: float = 0.0,
+        *,
+        expert_shard: tuple[int, int] | None = None,
     ) -> None:
         super().__init__()
-        tp = tp_override if tp_override is not None else cfg.tp_size
+        if expert_shard is not None:
+            tp, self.tp_rank = expert_shard
+            intermediate_size = cfg.moe_intermediate_size * cfg.n_shared_experts
+        else:
+            tp, self.tp_rank = cfg.tp_size, cfg.tp_rank
+            intermediate_size = cfg.intermediate_size
         assert intermediate_size % tp == 0, f"intermediate_size {intermediate_size} not divisible by tp {tp}"
         inter_local = intermediate_size // tp
         self.tp = tp
-        self.skip_tp_reduce = skip_tp_reduce
-        self.swiglu_limit = swiglu_limit
+        self.skip_tp_reduce = expert_shard is not None
+        self.swiglu_limit = getattr(cfg, "swiglu_limit", 0.0)
         self.gate_up_proj = W8A8DynamicLinear(cfg.hidden_size, 2 * inter_local, device)
         self.down_proj = W8A8DynamicLinear(
             inter_local,
@@ -699,16 +688,8 @@ class DeepseekV3MLP(nn.Module):
         self.gate_up_proj.process_weights_after_loading()
         self.down_proj.process_weights_after_loading()
 
-    def load_from_checkpoint(
-        self,
-        loader: W8A8WeightLoader,
-        mlp_prefix: str,
-        *,
-        world: int | None = None,
-        rank: int | None = None,
-    ) -> None:
-        """Load a dense W8A8 MLP; ``world``/``rank`` = ``None`` means use the loader's TP."""
-        loader.load_w8a8_mlp(mlp_prefix, world=world, rank=rank)
+    def load_from_checkpoint(self, loader: W8A8WeightLoader, mlp_prefix: str) -> None:
+        loader.load_w8a8_mlp(mlp_prefix, world=self.tp, rank=self.tp_rank)
         self.process_weights_after_loading()
 
     def forward(
@@ -781,14 +762,14 @@ class DeepseekV3MLAAttention(Attention):
 
     def __init__(
         self,
-        cfg: DeepseekV3Config,
+        cfg: DeepseekV3Config | Glm52Config,
         layer_id: int,
-        dtype: torch.dtype,
         device: torch.device,
     ) -> None:
         tp = cfg.tp_size
-        num_heads, _ = cfg.head_split()
+        num_heads, _ = mla_head_split(cfg.n_heads, cfg.tp_size)
         kv_lora = cfg.kv_lora_rank
+        dtype = cfg.dtype
         qk_nope = cfg.qk_nope_head_dim
         qk_rope = cfg.qk_rope_head_dim
         v_head = cfg.v_head_dim
@@ -814,12 +795,12 @@ class DeepseekV3MLAAttention(Attention):
             "npu",
             "privateuseone",
         )
-        self._use_mlapo_v2 = self._mlapo_enabled(cfg, device)
+        self._use_mlapo_v2 = self._mlapo_enabled()
 
         self._fused_mla_ready = False
         self._dynamic_mla_ready = False
 
-        self._init_a_projections(cfg, device)
+        self._init_a_projections(device)
         self.q_b_proj = self._linear_type(cfg.q_lora_rank, num_heads * (qk_nope + qk_rope), device)
         self.o_proj = self._linear_type(
             num_heads * v_head,
@@ -864,24 +845,23 @@ class DeepseekV3MLAAttention(Attention):
                 torch.empty(0, dtype=dtype, device=device),
                 persistent=False,
             )
-        self.indexer = self._make_indexer(cfg, layer_id, dtype, device)
+        self.indexer = self._make_indexer(device)
 
-    def _mlapo_enabled(self, cfg: DeepseekV3Config, device: torch.device) -> bool:
+    def _mlapo_enabled(self) -> bool:
         return (
             self._use_fused_mla_decode
             and os.environ.get("XLLM_ENABLE_MLAPO_V2") == "1"
             and kernels.has_mla_preprocess_v2()
         )
 
-    def _init_a_projections(self, cfg: DeepseekV3Config, device: torch.device) -> None:
+    def _init_a_projections(self, device: torch.device) -> None:
+        cfg = self.cfg
         self.qkv_a_proj = W8A8StaticLinear(
             cfg.hidden_size, cfg.q_lora_rank + cfg.kv_lora_rank + cfg.qk_rope_head_dim, device
         )
 
-    def _make_indexer(
-        self, cfg: DeepseekV3Config, layer_id: int, dtype: torch.dtype, device: torch.device
-    ) -> DeepseekV3Indexer | None:
-        return DeepseekV3Indexer(cfg, dtype, device, layer_id) if cfg.index_topk > 0 else None
+    def _make_indexer(self, device: torch.device) -> DeepseekV3Indexer | None:
+        return DeepseekV3Indexer(self.cfg, device) if self.cfg.index_topk > 0 else None
 
     def process_weights_after_loading(self) -> None:
         projection = self._prepare_a_projection()
@@ -976,7 +956,6 @@ class DeepseekV3MLAAttention(Attention):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         projection = self._a_projection()
         if hidden_scale is not None:
-            self._validate_hidden_scale(hidden, hidden_scale)
             projected = projection.forward_quantized(hidden, hidden_scale.reshape(-1))
         elif projection is None:
             return self._project_separate_a(hidden)
@@ -1020,7 +999,6 @@ class DeepseekV3MLAAttention(Attention):
         hidden_scale: torch.Tensor | None = None,
         slot_mapping_int64: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor | tuple[torch.Tensor, torch.Tensor], torch.Tensor, torch.Tensor]:
-        self._validate_hidden_scale(hidden, hidden_scale)
         projection = self._a_projection()
         assert projection is not None
         if projection._dynamic_activation:
@@ -1130,7 +1108,7 @@ class DeepseekV3MLAAttention(Attention):
     ) -> torch.Tensor | None:
         if self.indexer is None:
             return None
-        return self.indexer.select_qli(hidden, q_c, backend.mla_index_context(self), half_rope_cos, half_rope_sin)
+        return self.indexer.select_qli(hidden, q_c, backend.mla_index_context(self), (half_rope_cos, half_rope_sin))
 
     def _execute_attention(
         self,
@@ -1177,7 +1155,6 @@ class DeepseekV3MLAAttention(Attention):
         hidden_scale: torch.Tensor | None = None,
         slot_mapping_int64: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        self._validate_hidden_scale(hidden, hidden_scale)
         num_tokens = hidden.shape[0]
         backend = get_forward_context().attention_backend
         preprocess = backend.mla_preprocess_context(self) if self._can_fuse_decode() else None
@@ -1208,10 +1185,10 @@ class DeepseekV3MLAAttention(Attention):
         )
         q_nope, q_rope = q.split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
         q_latent = matmul_ein_sum(q_nope, self.W_UK)
-        q_pe = _interleave_rope_with(q_rope, rope_cos, rope_sin)
+        q_pe = kernels.interleaved_rotary_embedding(q_rope, rope_cos, rope_sin)
         k_latent_raw, k_rope_raw = kv.split([self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
         k_latent = self.kv_a_layernorm(k_latent_raw)
-        k_pe = _interleave_rope_with(k_rope_raw.unsqueeze(1), rope_cos, rope_sin)
+        k_pe = kernels.interleaved_rotary_embedding(cast("torch.Tensor", k_rope_raw).unsqueeze(1), rope_cos, rope_sin)
         k_latent_3d = k_latent.view(num_tokens, 1, self.kv_lora_rank)
         k_pe_3d = k_pe.view(num_tokens, 1, self.qk_rope_head_dim)
 
@@ -1240,6 +1217,7 @@ class DeepseekV3MLAAttention(Attention):
         hidden_scale: torch.Tensor | None = None,
         slot_mapping_int64: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        self._validate_hidden_scale(hidden, hidden_scale)
         output, _ = self._forward_with_topk(
             hidden,
             half_rope_cos,
@@ -1255,16 +1233,17 @@ class DeepseekV3MLAAttention(Attention):
 class DeepseekV3Indexer(nn.Module):
     """DeepSeek-V3.2 LightningIndexer with optional INT8 Q/K cache."""
 
-    def __init__(self, cfg: DeepseekV3Config, dtype: torch.dtype, device: torch.device, layer_id: int = 0) -> None:
+    def __init__(self, cfg: DeepseekV3Config | Glm52Config, device: torch.device) -> None:
         super().__init__()
-        self.layer_id = layer_id
-        self.indexer_rope_interleave = self._uses_interleaved_rope(cfg)
-        self._init_streams(cfg, device)
+        self.indexer_rope_interleave = getattr(cfg, "indexer_rope_interleave", False)
+        self._q_stream: DeviceStream | None = None
+        self._weights_stream: DeviceStream | None = None
         self.n_head = cfg.index_n_heads
         self.head_dim = cfg.index_head_dim
         self.rope_dim = cfg.qk_rope_head_dim
         self.topk = cfg.index_topk
-        self._init_projections(cfg, dtype, device)
+        self._init_projections(cfg, device)
+        dtype = cfg.dtype
         self.k_norm = nn.LayerNorm(self.head_dim, eps=1e-6, dtype=dtype, device=device)
         self.register_buffer(
             "hadamard",
@@ -1272,14 +1251,8 @@ class DeepseekV3Indexer(nn.Module):
             persistent=False,
         )
 
-    def _uses_interleaved_rope(self, cfg: DeepseekV3Config) -> bool:
-        return False
-
-    def _init_streams(self, cfg: DeepseekV3Config, device: torch.device) -> None:
-        self._q_stream = None
-        self._weights_stream = None
-
-    def _init_projections(self, cfg: DeepseekV3Config, dtype: torch.dtype, device: torch.device) -> None:
+    def _init_projections(self, cfg: DeepseekV3Config | Glm52Config, device: torch.device) -> None:
+        dtype = cfg.dtype
         self.wq_b = nn.Linear(cfg.q_lora_rank, self.n_head * self.head_dim, bias=False, dtype=dtype, device=device)
         self.wk_weights_proj = nn.Linear(
             cfg.hidden_size,
@@ -1298,48 +1271,6 @@ class DeepseekV3Indexer(nn.Module):
     def _project_weights(self, hidden: torch.Tensor) -> torch.Tensor:
         return F.linear(hidden, self.wk_weights_proj.weight[self.head_dim :])
 
-    def _project_index_inputs(
-        self,
-        hidden: torch.Tensor,
-        cache_hidden: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        if cache_hidden is hidden:
-            return self._project_k_and_weights(hidden)
-        return self._project_key(cache_hidden), self._project_weights(hidden)
-
-    def _pad_q_heads_to_kernel_gsize(
-        self,
-        q: torch.Tensor,
-        q_scale: torch.Tensor,
-        weights: torch.Tensor,
-        required_q_heads: int,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        # aclnnQuantLightningIndexer tiling hard-requires n_heads_q/n_heads_k == 64
-        # (G_SIZE_LIMIT in quant_lightning_indexer_tiling.h; xllm_ops kernel hard-codes
-        # matmul M=256 tile, head_dim=128 and kv_head=1 for DSV3.2/DSV4 shapes). GLM-5.2
-        # is index_n_heads=32 / kv_head=1, so pad Q from 32 to 64 heads to satisfy the
-        # kernel. The score sum_h(w_h * q_h . k) is mathematically unchanged: padded Q
-        # rows are zero, so q_h . k = 0 for h >= n_head; padded weights are zero so those
-        # zero terms cannot contribute even if the kernel processed them differently.
-        pad_heads = required_q_heads - self.n_head
-        if pad_heads == 0:
-            return q, q_scale, weights
-        if pad_heads < 0:
-            raise RuntimeError(f"Indexer expected index_n_heads<={required_q_heads}, got {self.n_head}")
-        q = torch.cat(
-            [q, torch.zeros((q.size(0), pad_heads, q.size(2)), dtype=q.dtype, device=q.device)],
-            dim=1,
-        )
-        q_scale = torch.cat(
-            [q_scale, torch.zeros((q_scale.size(0), pad_heads), dtype=q_scale.dtype, device=q_scale.device)],
-            dim=1,
-        )
-        weights = torch.cat(
-            [weights, torch.zeros((weights.size(0), pad_heads), dtype=weights.dtype, device=weights.device)],
-            dim=1,
-        )
-        return q, q_scale, weights
-
     def _apply_interleaved_rope(
         self,
         value: torch.Tensor,
@@ -1350,21 +1281,21 @@ class DeepseekV3Indexer(nn.Module):
         cos, sin = cos_sin
         cos = cos.view(-1, self.rope_dim)
         sin = sin.view(-1, self.rope_dim)
-        if value.dim() == 2:
-            value = value.view(-1, 1, self.head_dim)
-            kernels.npu_inplace_partial_rotary_mul(value, cos, sin, 0, self.rope_dim)
-            return value.view(-1, self.head_dim)
-        kernels.npu_inplace_partial_rotary_mul(value, cos, sin, 0, self.rope_dim)
+        rope_input = value.unsqueeze(1) if value.ndim == 2 else value
+        kernels.npu_inplace_partial_rotary_mul(rope_input, cos, sin, 0, self.rope_dim)
         return value
+
+    def refresh_key_cache(
+        self, hidden: torch.Tensor, ctx: MlaIndexContext, cos_sin: tuple[torch.Tensor, torch.Tensor]
+    ) -> None:
+        self._update_index_cache(self._project_key(hidden), ctx, cos_sin)
 
     def _update_index_cache(
         self,
-        cache_hidden: torch.Tensor,
+        k: torch.Tensor,
         ctx: MlaIndexContext,
         cos_sin: tuple[torch.Tensor, torch.Tensor],
-        projected_k: torch.Tensor | None = None,
     ) -> None:
-        k = self._project_key(cache_hidden) if projected_k is None else projected_k
         k = self.k_norm(k)
         if self.indexer_rope_interleave:
             k = self._apply_interleaved_rope(k, cos_sin)
@@ -1407,66 +1338,70 @@ class DeepseekV3Indexer(nn.Module):
         q_pe = apply_rotary_half(q_pe, *cos_sin)
         return torch.cat([q_pe, q_nope], dim=-1)
 
-    def _select_qli(
+    def select_qli(
         self,
         hidden: torch.Tensor,
         qr: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
         ctx: MlaIndexContext,
         query_cos_sin: tuple[torch.Tensor, torch.Tensor],
-        key_cos_sin: tuple[torch.Tensor, torch.Tensor],
+        key_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
+        *,
         cache_hidden: torch.Tensor | None = None,
     ) -> torch.Tensor:
         actual_seq_q = ctx.actual_seq_q
         actual_seq_kv = ctx.actual_seq_kv
         cache_hidden = hidden if cache_hidden is None else cache_hidden
-        # Empty CP ranks still update/gather K without launching empty Q or
-        # weights projections.
-        has_queries = ctx.cp_context is None or ctx.cp_context.query_index.numel() != 0
-        if has_queries:
-            if self._weights_stream is not None:
-                self._weights_stream.wait_for_current()
-            with self._weights_stream.activate() if self._weights_stream is not None else nullcontext():
-                k, weights = self._project_index_inputs(hidden, cache_hidden)
-            if self._q_stream is not None:
-                self._q_stream.wait_for_current()
-                with self._q_stream.activate():
-                    q = self._project_query(qr, query_cos_sin)
-            elif self._weights_stream is not None:
-                q = self._project_query(qr, query_cos_sin)
-            if self._weights_stream is not None:
-                # The fused projection also produces K; join before cache
-                # preparation consumes it, keeping the main-path fusion.
-                self._weights_stream.join()
-                self._weights_stream.record_on_current(k)
-                self._weights_stream.record_on_current(weights)
-        else:
-            k = self._project_key(cache_hidden)
-        self._update_index_cache(
-            cache_hidden,
-            ctx,
-            key_cos_sin,
-            projected_k=k,
-        )
-        index_cache = ctx.index_cache
-        index_cache_scale = ctx.index_cache_scale
-        use_quant_indexer = index_cache.dtype == torch.int8 and index_cache_scale is not None
-        index_cache, index_cache_scale, block_table = ctx.materialize_index_cache()
-        if ctx.cp_context is not None and ctx.cp_context.query_index.numel() == 0:
-            # Other ranks still need this rank's keys/cache materialization.
-            # Complete those collectives before skipping empty Q kernels.
+        cp = ctx.cp_context
+        key_rope = query_cos_sin if key_cos_sin is None else key_cos_sin
+        if cp is not None and cp.query_index.numel() == 0:
+            # Other CP ranks wait on the key and cache collectives.
+            self.refresh_key_cache(cache_hidden, ctx, key_rope)
+            index_cache, _, _ = ctx.materialize_index_cache()
             return torch.full(
-                (ctx.cp_context.total_local, index_cache.size(2), self.topk),
+                (cp.total_local, index_cache.size(2), self.topk),
                 -1,
                 dtype=torch.int32,
                 device=hidden.device,
             )
 
-        if self._q_stream is not None:
-            self._q_stream.join()
-            self._q_stream.record_on_current(q)
-        elif self._weights_stream is None:
+        weights_stream = self._weights_stream
+        q_stream = self._q_stream
+        if weights_stream is not None:
+            weights_stream.wait_for_current()
+        with weights_stream.activate() if weights_stream is not None else nullcontext():
+            if cache_hidden is hidden:
+                k, weights = self._project_k_and_weights(hidden)
+            else:
+                k, weights = self._project_key(cache_hidden), self._project_weights(hidden)
+        q = None
+        if q_stream is not None:
+            q_stream.wait_for_current()
+            with q_stream.activate():
+                q = self._project_query(qr, query_cos_sin)
+        elif weights_stream is not None:
             q = self._project_query(qr, query_cos_sin)
+        if weights_stream is not None:
+            # The fused projection also produces K; join before cache
+            # preparation consumes it, keeping the main-path fusion.
+            weights_stream.join()
+            weights_stream.record_on_current(k)
+            weights_stream.record_on_current(weights)
+        self._update_index_cache(k, ctx, key_rope)
+        use_quant_indexer = ctx.index_cache.dtype == torch.int8 and ctx.index_cache_scale is not None
+        index_cache, index_cache_scale, block_table = ctx.materialize_index_cache()
+
+        if q is None:
+            q = self._project_query(qr, query_cos_sin)
+        elif q_stream is not None:
+            q_stream.join()
+            q_stream.record_on_current(q)
         if use_quant_indexer:
+            # QuantLightningIndexer requires 64 query heads per KV head.
+            required_q_heads = index_cache.size(2) * 64
+            pad_heads = required_q_heads - self.n_head
+            if pad_heads < 0:
+                raise RuntimeError(f"Indexer expected index_n_heads<={required_q_heads}, got {self.n_head}")
+
             rotation_scale = self.head_dim**-0.5
             q = torch.matmul(q, self.hadamard) * rotation_scale
             q, q_scale = kernels.dynamic_quant(q)
@@ -1477,14 +1412,26 @@ class DeepseekV3Indexer(nn.Module):
             # xLLM stores one index key per source token.
             cmp_ratio = 1
 
-            required_q_heads = index_cache.size(2) * 64
-            q, q_scale, weights_padded = self._pad_q_heads_to_kernel_gsize(q, q_scale, weights, required_q_heads)
+            if pad_heads:
+                # Zero-padding query heads and their weights preserves the scores.
+                q = torch.cat(
+                    [q, torch.zeros((q.size(0), pad_heads, q.size(2)), dtype=q.dtype, device=q.device)],
+                    dim=1,
+                )
+                q_scale = torch.cat(
+                    [q_scale, torch.zeros((q_scale.size(0), pad_heads), dtype=q_scale.dtype, device=q_scale.device)],
+                    dim=1,
+                )
+                weights = torch.cat(
+                    [weights, torch.zeros((weights.size(0), pad_heads), dtype=weights.dtype, device=weights.device)],
+                    dim=1,
+                )
 
             qli_metadata = ctx.get_quant_indexer_metadata(required_q_heads, self.head_dim, self.topk, cmp_ratio)
             topk = kernels.quant_lightning_indexer(
                 q,
                 index_cache,
-                (weights_padded * weight_scale).to(torch.float16),
+                (weights * weight_scale).to(torch.float16),
                 q_scale,
                 index_cache_scale,
                 qli_metadata,
@@ -1532,37 +1479,22 @@ class DeepseekV3Indexer(nn.Module):
             values,
         )
 
-    def select_qli(
-        self,
-        hidden: torch.Tensor,
-        qr: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
-        ctx: MlaIndexContext,
-        half_rope_cos: torch.Tensor,
-        half_rope_sin: torch.Tensor,
-    ) -> torch.Tensor:
-        cos_sin = (half_rope_cos, half_rope_sin)
-        return self._select_qli(hidden, qr, ctx, cos_sin, cos_sin)
-
 
 class DeepseekV3MoE(nn.Module):
     """EP-aware MoE: experts split across EP ranks, intermediate TP-sharded."""
 
     def __init__(
         self,
-        cfg: DeepseekV3Config,
-        layer_id: int,
-        dtype: torch.dtype,
+        cfg: DeepseekV3Config | Glm52Config,
         device: torch.device,
     ) -> None:
         super().__init__()
         self.cfg = cfg
-        self.layer_id = layer_id
         self.num_experts = cfg.n_routed_experts
         self.topk = cfg.num_experts_per_tok
         self.n_group = cfg.n_group
         self.topk_group = cfg.topk_group
         self.routed_scaling = cfg.routed_scaling_factor
-        self.moe_inter = cfg.moe_intermediate_size
         self.hidden = cfg.hidden_size
         self.ep_size = cfg.ep_size
         self.ep_rank = cfg.ep_rank
@@ -1570,9 +1502,10 @@ class DeepseekV3MoE(nn.Module):
         self.dp_rank = cfg.dp_rank
         self.moe_tp_size = cfg.moe_tp_size
 
-        tp = self._weight_shard()[0]
-        assert self.moe_inter % tp == 0
-        self.inter_local = self.moe_inter // tp
+        self.expert_shard = moe_shard(cfg)
+        tp, _ = self.expert_shard
+        assert cfg.moe_intermediate_size % tp == 0
+        self.inter_local = cfg.moe_intermediate_size // tp
 
         num_local_experts = self.num_experts // max(self.ep_size, 1)
         self.num_local_experts = num_local_experts
@@ -1625,15 +1558,7 @@ class DeepseekV3MoE(nn.Module):
             torch.empty(0, dtype=torch.int64, device=device),
             persistent=False,
         )
-        shared_inter = cfg.moe_intermediate_size * cfg.n_shared_experts
-        self.shared_experts = DeepseekV3MLP(
-            cfg,
-            shared_inter,
-            dtype,
-            device,
-            skip_tp_reduce=True,
-            tp_override=tp,
-        )
+        self.shared_experts = DeepseekV3MLP(cfg, device, expert_shard=self.expert_shard)
         self._expert_parallel_enabled = hasattr(torch, "npu") and device.type in ("npu", "privateuseone")
         self._gate_overlap_enabled = self._expert_parallel_enabled and os.environ.get("XLLM_MOE_GATE_OVERLAP") == "1"
         self._fine_overlap_enabled = self._gate_overlap_enabled and os.environ.get("XLLM_MOE_FINE_OVERLAP") == "1"
@@ -1702,20 +1627,7 @@ class DeepseekV3MoE(nn.Module):
         parameter.data = kernels.format_cast_nz(transposed)
         del transposed
 
-    def process_experts_w13_after_loading(self) -> None:
-        self._format_and_release_expert_weight(self.experts_w13)
-
-    def process_experts_w2_after_loading(self) -> None:
-        self._format_and_release_expert_weight(self.experts_w2)
-
-    def load_experts(
-        self,
-        loader: W8A8WeightLoader,
-        src_prefix: str,
-        *,
-        world: int,
-        rank: int,
-    ) -> None:
+    def load_experts(self, loader: W8A8WeightLoader, src_prefix: str) -> None:
         """Allocate, fill, and format the stacked W8A8 experts, staged w13 then w2.
 
         Chunked staging keeps peak load memory bounded to a small batch of raw
@@ -1724,6 +1636,7 @@ class DeepseekV3MoE(nn.Module):
         symmetric-int8 (zero ``weight_offset``) invariant is asserted here while
         its shard is warm. MegaMoe encodes the retained scales with zero offsets.
         """
+        world, rank = self.expert_shard
         local_experts = list(range(self.local_expert_start, self.local_expert_end))
         self.allocate_experts_w13_for_loading()
         for begin in range(0, len(local_experts), _EXPERT_LOAD_BATCH_SIZE):
@@ -1742,7 +1655,7 @@ class DeepseekV3MoE(nn.Module):
                 self.experts_w13_scale,
                 torch.zeros_like(self.experts_w13_scale),
             )
-        self.process_experts_w13_after_loading()
+        self._format_and_release_expert_weight(self.experts_w13)
 
         self.allocate_experts_w2_for_loading()
         mega_moe_w2_scale = (
@@ -1775,21 +1688,17 @@ class DeepseekV3MoE(nn.Module):
                 mega_moe_w2_scale,
                 torch.zeros_like(mega_moe_w2_scale),
             )
-        self.process_experts_w2_after_loading()
-
-    def _weight_shard(self) -> tuple[int, int]:
-        return moe_shard(self.cfg)
+        self._format_and_release_expert_weight(self.experts_w2)
 
     def load_from_checkpoint(self, loader: W8A8WeightLoader, mlp_prefix: str) -> None:
         """Load this routed-MoE layer: experts, router gate, and shared experts."""
-        world, rank = self._weight_shard()
-        self.load_experts(loader, mlp_prefix + "experts.", world=world, rank=rank)
+        self.load_experts(loader, mlp_prefix + "experts.")
         loader.copy_replicated(mlp_prefix + "gate.weight")
         loader.copy_in(
             mlp_prefix + "e_score_correction_bias",
             loader.get_tensor(mlp_prefix + "gate.e_score_correction_bias"),
         )
-        self.shared_experts.load_from_checkpoint(loader, mlp_prefix + "shared_experts.", world=world, rank=rank)
+        self.shared_experts.load_from_checkpoint(loader, mlp_prefix + "shared_experts.")
 
     def _should_use_mega_moe(self) -> bool:
         if not self._mega_moe_enabled:
@@ -2079,32 +1988,26 @@ class DeepseekV3MoE(nn.Module):
 
 
 class DeepseekV3DecoderLayer(nn.Module):
+    _attention_cls: ClassVar[type[DeepseekV3MLAAttention]] = DeepseekV3MLAAttention
+
     def __init__(
         self,
-        cfg: DeepseekV3Config,
+        cfg: DeepseekV3Config | Glm52Config,
         layer_id: int,
-        dtype: torch.dtype,
         device: torch.device,
     ) -> None:
         super().__init__()
         self.layer_id = layer_id
-        self.input_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
-        self.self_attn = self._make_attention(cfg, layer_id, dtype, device)
-        self.post_attention_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
-        self.mlp = self._make_mlp(cfg, layer_id, dtype, device)
+        self.input_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=cfg.dtype, device=device)
+        self.self_attn = self._attention_cls(cfg, self.layer_id, device)
+        self.post_attention_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=cfg.dtype, device=device)
+        self.mlp = self._make_mlp(cfg, device)
         self._fuse_dense_norm_quant = isinstance(self.mlp, DeepseekV3MLP) and device.type in ("npu", "privateuseone")
 
-    def _make_attention(
-        self, cfg: DeepseekV3Config, layer_id: int, dtype: torch.dtype, device: torch.device
-    ) -> DeepseekV3MLAAttention:
-        return DeepseekV3MLAAttention(cfg, layer_id, dtype, device)
-
-    def _make_mlp(
-        self, cfg: DeepseekV3Config, layer_id: int, dtype: torch.dtype, device: torch.device
-    ) -> DeepseekV3MLP | DeepseekV3MoE:
-        if layer_id < cfg.first_k_dense_replace:
-            return DeepseekV3MLP(cfg, cfg.intermediate_size, dtype, device)
-        return DeepseekV3MoE(cfg, layer_id, dtype, device)
+    def _make_mlp(self, cfg: DeepseekV3Config | Glm52Config, device: torch.device) -> DeepseekV3MLP | DeepseekV3MoE:
+        if self.layer_id < cfg.first_k_dense_replace:
+            return DeepseekV3MLP(cfg, device)
+        return DeepseekV3MoE(cfg, device)
 
     def forward(
         self,
@@ -2178,16 +2081,21 @@ class DeepseekV3DecoderLayer(nn.Module):
 
 
 class DeepseekV3Model(nn.Module):
+    checkpoint_prefixes: ClassVar[tuple[str, ...]] = ("",)
+    checkpoint_aliases: ClassVar[dict[str, tuple[str, ...]] | None] = None
+    shares_target_weights: ClassVar[bool] = False
+    _decoder_cls: ClassVar[type[DeepseekV3DecoderLayer]] = DeepseekV3DecoderLayer
+
     def __init__(
         self,
-        cfg: DeepseekV3Config,
-        dtype: torch.dtype,
+        cfg: DeepseekV3Config | Glm52Config,
         device: torch.device,
     ) -> None:
         super().__init__()
         tp = cfg.tp_size
         assert cfg.hidden_size % tp == 0
         self.cfg = cfg
+        dtype = cfg.dtype
         self.embed_tokens = HiddenParallelEmbedding(
             cfg.vocab_size,
             cfg.hidden_size // tp,
@@ -2195,7 +2103,7 @@ class DeepseekV3Model(nn.Module):
             dtype=dtype,
             device=device,
         )
-        self.layers = nn.ModuleList([self._make_decoder(cfg, i, dtype, device) for i in range(cfg.n_layers)])
+        self.layers = nn.ModuleList([self._decoder_cls(cfg, i, device) for i in range(cfg.n_layers)])
         self.norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
         self.rotary = DeepseekYarnRotaryEmbedding(
             cfg.qk_rope_head_dim,
@@ -2212,13 +2120,8 @@ class DeepseekV3Model(nn.Module):
 
         self.aux_hidden_capture = AuxHiddenCapture(())
 
-    def _make_decoder(
-        self, cfg: DeepseekV3Config, layer_id: int, dtype: torch.dtype, device: torch.device
-    ) -> DeepseekV3DecoderLayer:
-        return DeepseekV3DecoderLayer(cfg, layer_id, dtype, device)
-
-    def _record_layer_event(self, layer_id: int) -> None:
-        record_layer_event(layer_id)
+    def load_remaining_weights(self, loader: W8A8WeightLoader) -> None:
+        loader.copy_shard("lm_head.weight", dim=0)
 
     def _cp_context(self) -> CpContext | None:
         return None
@@ -2255,28 +2158,39 @@ class DeepseekV3Model(nn.Module):
                 hidden, residual, *rope, query_cos_sin, topk, slot_mapping_int64=slot_mapping_int64
             )
             self.aux_hidden_capture.capture_layer(layer_id, hidden, residual, aux)
-            self._record_layer_event(layer_id)
+            record_layer_event(layer_id)
         hidden, _ = self.norm(hidden, residual)
         if cp_context is not None:
             hidden = cp_merge_rows(hidden, cp_context)
         return self.aux_hidden_capture.finalize(hidden, aux)
 
 
-class DeepseekV3ForCausalLM(PyModelBase):
+class DeepseekV3CausalLMBase(PyModelBase):
+    def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
+        model = cast("DeepseekV3Model", self.model)
+        loader = W8A8WeightLoader(
+            self,
+            state_dicts,
+            model.cfg.tp_size,
+            model.cfg.tp_rank,
+            src_prefixes=model.checkpoint_prefixes,
+            name_aliases=model.checkpoint_aliases,
+        )
+        if not model.shares_target_weights:
+            loader.copy_shard("model.embed_tokens.weight", dim=1)
+        self.load_decoder_weights(loader)
+        model.load_remaining_weights(loader)
+
+    def load_decoder_weights(self, loader: W8A8WeightLoader) -> None:
+        raise NotImplementedError
+
+
+class DeepseekV3ForCausalLM(DeepseekV3CausalLMBase):
     """DeepSeek-V3.2 causal LM. Registered under ``model_type='deepseek_v32'``."""
 
-    def __init__(self, config: dict, build_model: bool = True) -> None:
+    def __init__(self, config: dict[str, Any], parallel_config: dict[str, Any], device: torch.device) -> None:
         super().__init__()
-        self.cfg = DeepseekV3Config.from_dict(config)
-        self.cfg.tp_size = int(config.get("tp_size", 1))
-        self.cfg.tp_rank = int(config.get("tp_rank", _tp_rank_from_device(config.get("device", "npu:0"))))
-        self.cfg.ep_size = int(config.get("ep_size", 1))
-        self.cfg.ep_rank = int(config.get("ep_rank", 0))
-        self.cfg.dp_size = int(config.get("dp_size", 1))
-        self.cfg.dp_rank = int(config.get("dp_rank", 0))
-        self.cfg.moe_tp_size = int(config.get("moe_tp_size", 1))
-        self.cfg.moe_tp_rank = int(config.get("moe_tp_rank", 0))
-        self.cfg.world_size = int(config.get("world_size", self.cfg.tp_size))
+        self.cfg = DeepseekV3Config.from_dict(config, parallel_config)
         # C++ computes moe_tp_size = world_size / ep_size, which conflates DP
         # replicas with TP shards when dp > 1.  With ep=1 the expert weights
         # are sharded by tp_size (not moe_tp_size), and the C++-created
@@ -2294,51 +2208,27 @@ class DeepseekV3ForCausalLM(PyModelBase):
                         f"dp_size ({self.cfg.dp_size}) when ep_size > 1"
                     )
                 self.cfg.moe_tp_size = self.cfg.moe_tp_size // self.cfg.dp_size
-        if hasattr(self.cfg, "validate"):
-            self.cfg.validate()
-        dtype = self.resolve_dtype(config.get("dtype") or config.get("torch_dtype"))
-        device = torch.device(config.get("device", "cuda"))
-        self.dtype = dtype
+        self.cfg.validate()
         self.device = device
         tp = self.cfg.tp_size
         assert self.cfg.vocab_size % tp == 0
-        self.model: Optional[nn.Module] = None
         self.lm_head: Optional[nn.Module] = None
-        if build_model:
-            self._build_model()
+        self._build_model()
 
     def _build_model(self) -> None:
         tp = self.cfg.tp_size
-        self.model = DeepseekV3Model(
-            self.cfg,
-            self.dtype,
-            self.device,
-        )
+        self.model = DeepseekV3Model(self.cfg, self.device)
         self.lm_head = ColumnParallelLinear(
             self.cfg.hidden_size,
             self.cfg.vocab_size // tp,
             tp,
             gather_output=True,
-            dtype=self.dtype,
+            dtype=self.cfg.dtype,
             device=self.device,
         )
 
-    def load_weights(
-        self,
-        state_dicts: list,
-        tp_rank: int,
-        tp_size: int,
-        load_lm_head: bool = True,
-        load_embedding: bool = True,
-        loader: Optional[W8A8WeightLoader] = None,
-    ) -> None:
+    def load_decoder_weights(self, loader: W8A8WeightLoader) -> None:
         cfg = self.cfg
-        if loader is None:
-            loader = W8A8WeightLoader(self, state_dicts, cfg.tp_size, cfg.tp_rank)
-
-        if load_embedding:
-            loader.copy_shard("model.embed_tokens.weight", dim=1)
-
         for i in range(cfg.n_layers):
             p = f"model.layers.{i}."
             loader.copy_replicated(p + "input_layernorm.weight")
@@ -2376,5 +2266,3 @@ class DeepseekV3ForCausalLM(PyModelBase):
             self.model.layers[i].mlp.load_from_checkpoint(loader, p + "mlp.")
 
         loader.copy_replicated("model.norm.weight")
-        if load_lm_head:
-            loader.copy_shard("lm_head.weight", dim=0)

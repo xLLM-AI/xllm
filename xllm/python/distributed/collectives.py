@@ -59,7 +59,7 @@ else:
     _cuda_collectives = None
     _all_reduce = dist.all_reduce
 
-_GROUP_NAMES = frozenset(("tp", "dp", "moe_tp", "moe_ep", "cp", "layerwise", "dcp", "attn_dp"))
+_GROUP_NAMES = frozenset(("tp", "dp", "moe_tp", "moe_ep", "cp", "layerwise", "dcp"))
 # ``tp`` and ``moe_tp`` own a contiguous block of global ranks, while ``dp``,
 # ``moe_ep``, ``cp`` and ``dcp`` stride across those blocks. Both layouts follow
 # from how the caller derives a rank within each group, so a group's full
@@ -203,10 +203,6 @@ def _group_memberships(
             for base in range(0, global_world_size, cohort_size)
             for tp_rank in range(group_stride)
         ]
-    if group_name == "attn_dp":
-        if world_size != global_world_size:
-            raise ValueError("attn_dp must cover the full process world")
-        return [list(range(global_world_size))]
     count = global_world_size // world_size
     if group_name in _CONTIGUOUS_GROUPS:
         return [[index * world_size + offset for offset in range(world_size)] for index in range(count)]
@@ -222,15 +218,10 @@ def init_process_group(
     device: str,
     global_rank: int,
     global_world_size: int,
-    group_index: int,
     group_stride: int | None = None,
 ) -> ProcessGroup:
     if group_name not in _GROUP_NAMES:
         raise ValueError(f"unsupported parallel group: {group_name}")
-    if group_name == "attn_dp" and (
-        world_size <= 0 or world_size != global_world_size or rank != global_rank or group_index != 0
-    ):
-        raise ValueError("attn_dp must use the full process world and global rank")
     device_obj = torch.device(device)
     group_key = (group_name, str(device_obj))
     group = _groups.get(group_key)
@@ -243,19 +234,16 @@ def init_process_group(
             )
         return group
 
+    memberships = _group_memberships(group_name, world_size, global_world_size, group_stride)
     _ensure_world(host, port, device_obj, global_rank, global_world_size)
-    if group_name == "attn_dp":
-        return _groups[group_key]
     backend = _backend_for(device_obj)
 
     own = None
-    own_ranks = None
-    memberships = _group_memberships(group_name, world_size, global_world_size, group_stride)
-    for index, ranks in enumerate(memberships):
+    own_ranks: list[int] = []
+    for ranks in memberships:
         candidate = dist.new_group(ranks=ranks, timeout=timedelta(minutes=5), backend=backend)
         if global_rank in ranks:
             own = candidate
-            own_index = index
             own_ranks = ranks
     if own is None or own.rank() != rank:
         raise RuntimeError(
@@ -263,38 +251,11 @@ def init_process_group(
             f"rank {global_rank} of {global_world_size} expected rank {rank} of "
             f"{world_size}, got {None if own is None else own.rank()}"
         )
-    if own_index != group_index:
-        raise RuntimeError(f"derived {group_name} group index {own_index} does not match the caller's {group_index}")
-
-    assert own_ranks is not None
     _groups[group_key] = own
     _group_ranks[group_key] = tuple(own_ranks)
     if _cuda_collectives is not None:
         _cuda_collectives.init_group(own, device_obj, own_ranks, _world_topology)
     return own
-
-
-def init_tp_group(
-    host: str,
-    port: int,
-    rank: int,
-    world_size: int,
-    device: str,
-    global_rank: int,
-    global_world_size: int,
-    group_index: int,
-) -> ProcessGroup:
-    return init_process_group(
-        "tp",
-        host,
-        port,
-        rank,
-        world_size,
-        device,
-        global_rank,
-        global_world_size,
-        group_index,
-    )
 
 
 def get_process_group(device: torch.device, group_name: str) -> ProcessGroup:
@@ -465,12 +426,6 @@ def broadcast_(x: torch.Tensor, src: int, group_name: str = "tp") -> None:
     dist.broadcast(x, src=ranks[src], group=group)
 
 
-def _normalize_gather_dim(x: torch.Tensor, dim: int) -> int:
-    if not -x.ndim <= dim < x.ndim:
-        raise IndexError(f"all-gather dimension {dim} out of range for {x.ndim}-D input")
-    return dim + x.ndim if dim < 0 else dim
-
-
 @torch.library.custom_op("xllm_ops::reduce_scatter", mutates_args=())
 def reduce_scatter(x: torch.Tensor, world_size: int, group_name: str = "tp") -> torch.Tensor:
     """SUM and scatter equal contiguous token blocks in group-rank order."""
@@ -532,7 +487,9 @@ def all_gather(x: torch.Tensor, dim: int, world_size: int, group_name: str = "tp
     group = get_process_group(x.device, group_name)
     if group.size() != world_size:
         raise RuntimeError(f"{group_name} world-size mismatch: expected {world_size}, got {group.size()}")
-    dim = _normalize_gather_dim(x, dim)
+    if not -x.ndim <= dim < x.ndim:
+        raise IndexError(f"all-gather dimension {dim} out of range for {x.ndim}-D input")
+    dim %= x.ndim
     input = _contiguous_gather_input(x)
     # HCCL receives a flat ND buffer; adding rank to a 3-D shape can select NCHW storage.
     gathered = input.new_empty((world_size * input.numel(),)).view(world_size, *input.shape)
@@ -564,7 +521,7 @@ def all_gather_variable(
     local_tokens = token_counts[rank]
     if local_tokens < 0 or local_tokens > x.shape[0]:
         raise RuntimeError(f"invalid local token count {local_tokens} for input with {x.shape[0]} rows")
-    padded_tokens = max(max(token_counts, default=0), 1)
+    padded_tokens = max(max(token_counts), 1)
     padded_shape = list(x.shape)
     padded_shape[0] = padded_tokens
     padded = x.new_zeros(padded_shape)
@@ -690,7 +647,6 @@ def gather_dp_execution_tokens(
 
 __all__ = [
     "init_process_group",
-    "init_tp_group",
     "tp_rank",
     "cp_rank",
     "cp_world_size",

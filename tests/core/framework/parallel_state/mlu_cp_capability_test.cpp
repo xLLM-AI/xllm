@@ -22,10 +22,15 @@ limitations under the License.
 namespace xllm {
 namespace {
 
+const EngineType kLlmEngine = EngineType::LLM;
+const EngineType kSsmEngine = EngineType::SSM;
+const std::string kDeepSeekV4 = "deepseek_v4";
+const std::string kGlm52 = "glm_moe_dsa";
+
 Options make_cp_options(int32_t world_size) {
   Options options;
-  options.nnodes(world_size);
-  options.cp_size(2)
+  options.nnodes(world_size)
+      .cp_size(/*value=*/2)
       .dp_size(1)
       .ep_size(world_size)
       .task_type("generate")
@@ -39,14 +44,12 @@ TEST(MluCpCapabilityTest, AcceptsOrthogonalDeepseekV4TargetAndSuffix) {
   constexpr int32_t kWorldSize = 8;
   const Options options = make_cp_options(kWorldSize);
 
-  EXPECT_FALSE(validate_context_parallel_config(options,
-                                                /*engine_type=*/EngineType::LLM,
-                                                /*model_type=*/"deepseek_v4")
-                   .has_value());
-  EXPECT_FALSE(validate_context_parallel_config(options,
-                                                /*engine_type=*/EngineType::SSM,
-                                                /*model_type=*/"deepseek_v4")
-                   .has_value());
+  EXPECT_FALSE(
+      validate_context_parallel_config(options, kLlmEngine, kDeepSeekV4)
+          .has_value());
+  EXPECT_FALSE(
+      validate_context_parallel_config(options, kSsmEngine, kDeepSeekV4)
+          .has_value());
 }
 
 TEST(MluCpCapabilityTest, SupportsGlmPcpDcpAndRejectsLegacyDraftTargets) {
@@ -55,35 +58,25 @@ TEST(MluCpCapabilityTest, SupportsGlmPcpDcpAndRejectsLegacyDraftTargets) {
   Options glm_options = options;
   glm_options.enable_schedule_overlap(false);
 
-  EXPECT_TRUE(validate_context_parallel_config(options,
-                                               /*engine_type=*/EngineType::LLM,
-                                               /*model_type=*/"deepseek_v32")
+  EXPECT_TRUE(validate_context_parallel_config(
+                  options, kLlmEngine, /*model_type=*/"deepseek_v32")
                   .has_value());
-  EXPECT_FALSE(validate_context_parallel_config(glm_options,
-                                                /*engine_type=*/EngineType::LLM,
-                                                /*model_type=*/"glm_moe_dsa")
+  EXPECT_FALSE(validate_context_parallel_config(glm_options, kLlmEngine, kGlm52)
                    .has_value());
 
   ParallelConfig::get_instance().kv_split_size(kWorldSize);
-  EXPECT_FALSE(validate_context_parallel_config(glm_options,
-                                                /*engine_type=*/EngineType::LLM,
-                                                /*model_type=*/"glm_moe_dsa")
+  EXPECT_FALSE(validate_context_parallel_config(glm_options, kLlmEngine, kGlm52)
                    .has_value());
   ParallelConfig::get_instance().kv_split_size(2);
-  EXPECT_FALSE(validate_context_parallel_config(glm_options,
-                                                /*engine_type=*/EngineType::LLM,
-                                                /*model_type=*/"glm_moe_dsa")
+  EXPECT_FALSE(validate_context_parallel_config(glm_options, kLlmEngine, kGlm52)
                    .has_value());
   ParallelConfig::get_instance().kv_split_size(4);
-  EXPECT_TRUE(validate_context_parallel_config(glm_options,
-                                               /*engine_type=*/EngineType::LLM,
-                                               /*model_type=*/"glm_moe_dsa")
+  EXPECT_TRUE(validate_context_parallel_config(glm_options, kLlmEngine, kGlm52)
                   .has_value());
   ParallelConfig::get_instance().kv_split_size(1);
 
-  EXPECT_TRUE(validate_context_parallel_config(options,
-                                               /*engine_type=*/EngineType::LLM,
-                                               /*model_type=*/"deepseek_v4_mtp")
+  EXPECT_TRUE(validate_context_parallel_config(
+                  options, kLlmEngine, /*model_type=*/"deepseek_v4_mtp")
                   .has_value());
 }
 
@@ -92,30 +85,25 @@ TEST(MluCpCapabilityTest, RejectsUnsupportedTopologyAndAcceptsMtp) {
 
   Options invalid_world = make_cp_options(kWorldSize);
   invalid_world.nnodes(/*value=*/7);
-  EXPECT_TRUE(validate_context_parallel_config(invalid_world,
-                                               /*engine_type=*/EngineType::LLM,
-                                               /*model_type=*/"deepseek_v4")
-                  .has_value());
+  EXPECT_TRUE(
+      validate_context_parallel_config(invalid_world, kLlmEngine, kDeepSeekV4)
+          .has_value());
 
   Options invalid_ep = make_cp_options(kWorldSize);
   invalid_ep.ep_size(4);
-  EXPECT_TRUE(validate_context_parallel_config(invalid_ep,
-                                               /*engine_type=*/EngineType::LLM,
-                                               /*model_type=*/"deepseek_v4")
-                  .has_value());
+  EXPECT_TRUE(
+      validate_context_parallel_config(invalid_ep, kLlmEngine, kDeepSeekV4)
+          .has_value());
 
   Options mtp_options = make_cp_options(kWorldSize);
   mtp_options.speculative_algorithm("MTP");
-  EXPECT_FALSE(validate_context_parallel_config(mtp_options,
-                                                /*engine_type=*/EngineType::SSM,
-                                                /*model_type=*/"glm_moe_dsa")
+  EXPECT_FALSE(validate_context_parallel_config(mtp_options, kSsmEngine, kGlm52)
                    .has_value());
 
   Options invalid_kv_split = make_cp_options(kWorldSize);
   ParallelConfig::get_instance().kv_split_size(2);
-  EXPECT_TRUE(validate_context_parallel_config(invalid_kv_split,
-                                               /*engine_type=*/EngineType::LLM,
-                                               /*model_type=*/"deepseek_v4")
+  EXPECT_TRUE(validate_context_parallel_config(
+                  invalid_kv_split, kLlmEngine, kDeepSeekV4)
                   .has_value());
   ParallelConfig::get_instance().kv_split_size(1);
 }

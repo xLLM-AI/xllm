@@ -287,48 +287,6 @@ void expect_context_lens_shape(const torch::Tensor& context_lens,
   EXPECT_EQ(context_lens.scalar_type(), torch::kInt32);
 }
 
-void expect_topk_prefix_equal(const torch::Tensor& actual,
-                              const torch::Tensor& expected,
-                              const torch::Tensor& actual_context_lens,
-                              const torch::Tensor& expected_context_lens) {
-  torch::Tensor actual_cpu = actual.cpu().to(torch::kInt32);
-  torch::Tensor expected_cpu = expected.cpu().to(torch::kInt32);
-  torch::Tensor actual_context_lens_cpu =
-      actual_context_lens.cpu().to(torch::kInt32);
-  torch::Tensor context_lens_cpu =
-      expected_context_lens.cpu().to(torch::kInt32);
-  ASSERT_EQ(actual_cpu.sizes(), expected_cpu.sizes());
-  ASSERT_EQ(actual_cpu.size(0), context_lens_cpu.size(0));
-  EXPECT_TRUE(torch::equal(actual_context_lens_cpu, context_lens_cpu))
-      << "actual context lens=" << actual_context_lens_cpu
-      << "\nexpected context lens=" << context_lens_cpu;
-  for (int64_t row = 0; row < actual_cpu.size(0); ++row) {
-    const int64_t selected_count = context_lens_cpu[row].item<int32_t>();
-    ASSERT_LE(selected_count, actual_cpu.size(1));
-    if (selected_count == 0) {
-      continue;
-    }
-    torch::Tensor actual_prefix = actual_cpu[row].slice(0, 0, selected_count);
-    torch::Tensor expected_prefix =
-        expected_cpu[row].slice(0, 0, selected_count);
-    if (torch::equal(actual_prefix, expected_prefix)) {
-      continue;
-    }
-    torch::Tensor mismatch = actual_prefix.ne(expected_prefix).nonzero();
-    const int64_t col = mismatch[0][0].item<int64_t>();
-    ADD_FAILURE() << "topk prefix mismatch at row " << row << ", col " << col
-                  << ", actual=" << actual_prefix[col].item<int32_t>()
-                  << ", expected=" << expected_prefix[col].item<int32_t>()
-                  << "\nactual first column=" << actual_cpu.select(1, 0)
-                  << "\nexpected first column=" << expected_cpu.select(1, 0)
-                  << "\nactual context lens=" << actual_context_lens_cpu
-                  << "\nexpected context lens=" << context_lens_cpu
-                  << "\nactual prefix=" << actual_prefix
-                  << "\nexpected prefix=" << expected_prefix;
-    return;
-  }
-}
-
 void expect_topk_prefix_set_equal(const torch::Tensor& actual,
                                   const torch::Tensor& expected,
                                   const torch::Tensor& actual_context_lens,
@@ -565,9 +523,9 @@ class DeepseekV4IndexerTest : public ::testing::Test {
         torch::tensor(c4_slots, torch::TensorOptions().dtype(torch::kInt32))
             .to(device_);
     metadata.dsa_metadata = dsa;
-    metadata.is_prefill = true;
-    metadata.is_chunked_prefill = chunked;
-    metadata.max_query_len = *std::max_element(q_lens.begin(), q_lens.end());
+    metadata.batch_forward_type =
+        chunked ? BatchForwardType::CHUNKED_PREFILL : BatchForwardType::PREFILL;
+    metadata.set_query_lengths({q_lens.begin(), q_lens.end()});
     metadata.max_seq_len = static_cast<int64_t>(total_c4_rows);
     metadata.total_kv_len = total_c4_rows;
     metadata.q_cu_seq_lens = dsa->q_cu_seq_lens;
@@ -921,7 +879,7 @@ TEST_F(DeepseekV4IndexerTest, DecodeReturnsKernelSparseSlots) {
   DeepseekV4IndexerCacheRefs cache_refs = make_cache_refs(metadata, batch_size);
   auto [compressed_sin, compressed_cos] =
       make_compressed_tables(*metadata.dsa_metadata, device_);
-  metadata.is_prefill = false;
+  metadata.batch_forward_type = BatchForwardType::DECODE;
   torch::Tensor x =
       seeded("dsv4.indexer.decode.x", {1, config_.dim}, torch::kBFloat16);
   torch::Tensor qr = seeded(

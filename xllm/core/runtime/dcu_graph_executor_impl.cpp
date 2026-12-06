@@ -169,7 +169,7 @@ DcuGraphPersistentParam::update_prefill_metadata(const torch::Tensor& tokens,
     attn_metadata->slot_mapping = new_cache_slots(padded_num_tokens);
   }
   if (params.attention.device.block_tables.defined() &&
-      (!attn_metadata->is_prefill || args_.enable_mla())) {
+      (!attn_metadata->is_prefill() || args_.enable_mla())) {
     attn_metadata->block_table = block_tables(padded_num_tokens);
   }
 
@@ -371,13 +371,12 @@ ModelParamsView DcuGraphPersistentParam::init_decode_params(
   attn_metadata->kv_seq_lens = decode_params.attention.device.kv_seq_lens;
   attn_metadata->block_table = decode_params.attention.device.block_tables;
   attn_metadata->slot_mapping = decode_params.attention.device.new_cache_slots;
-  attn_metadata->max_query_len = params.meta.q_max_seq_len;
+  attn_metadata->batch_forward_type = BatchForwardType::DECODE;
+  attn_metadata->set_query_lengths(params.attention.host.q_seq_lens);
   attn_metadata->max_seq_len = graph_max_seq_len > 0
                                    ? graph_max_seq_len
                                    : args_.max_position_embeddings();
   attn_metadata->compute_dtype = "float";
-  attn_metadata->is_prefill = false;
-  attn_metadata->is_chunked_prefill = false;
   attn_metadata->is_dummy = (params.meta.q_max_seq_len == 0);
   attn_metadata->is_causal = false;
   attn_metadata->enable_cuda_graph = true;

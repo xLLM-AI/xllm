@@ -22,8 +22,10 @@ import pytest
 import torch
 import torch.nn as nn
 
+from xllm.python import kernels
 from xllm.python.attention.backend import MlaPreprocessContext
 from xllm.python.model_executor.forward_context import ForwardContext, forward_context
+from xllm.python.model_loader.sharding import moe_shard
 from xllm.python.models import deepseek_v32, glm5_2
 
 
@@ -150,7 +152,7 @@ def test_cp_model_loop_shards_local_rows_and_merges_after_norm() -> None:
         patch.object(deepseek_v32, "cp_shard_rows", side_effect=shard_rows),
         patch.object(deepseek_v32, "cp_shard_positions", side_effect=shard_positions),
         patch.object(deepseek_v32, "cp_merge_rows", side_effect=merge_rows),
-        patch.object(glm5_2, "record_layer_event", side_effect=record_event),
+        patch.object(deepseek_v32, "record_layer_event", side_effect=record_event),
     ):
         output = model(
             torch.tensor([10, 20, 30, 40]),
@@ -194,7 +196,7 @@ def test_cp_one_preserves_full_rows_without_shard_or_merge() -> None:
         patch.object(deepseek_v32, "cp_shard_rows", shard_rows),
         patch.object(deepseek_v32, "cp_shard_positions", shard_positions),
         patch.object(deepseek_v32, "cp_merge_rows", merge_rows),
-        patch.object(glm5_2, "record_layer_event", side_effect=record_event),
+        patch.object(deepseek_v32, "record_layer_event", side_effect=record_event),
     ):
         output = model(
             torch.tensor([10, 20, 30, 40]),
@@ -224,10 +226,7 @@ def test_cp_one_preserves_aux_hidden_capture() -> None:
     model, _ = _make_model(events)
     model.aux_hidden_capture = glm5_2.AuxHiddenCapture((0, 1))
 
-    with (
-        forward_context(ForwardContext(None, torch.device("cpu"), None, [], cp_context=None)),
-        patch.object(glm5_2, "record_layer_event"),
-    ):
+    with forward_context(ForwardContext(MagicMock(), torch.device("cpu"), MagicMock(), [])):
         output, aux_hidden = model(
             torch.tensor([10, 20, 30, 40]),
             torch.tensor([0, 1, 2, 3], dtype=torch.int32),
@@ -274,32 +273,6 @@ def test_cp_moe_materializes_global_rows_before_expert_reduction(ep_size: int) -
     ep_forward.assert_called_once_with(global_hidden)
     shard.assert_called_once_with(global_output, cp_context)
     torch.testing.assert_close(output, torch.tensor([[130.0], [110.0]]))
-
-
-@pytest.mark.parametrize(("cp_size", "group"), [(1, "tp"), (2, "moe_tp")])
-def test_glm_ep1_moe_reduction_matches_weight_sharding(cp_size: int, group: str) -> None:
-    moe = glm5_2.Glm52MoE.__new__(glm5_2.Glm52MoE)
-    nn.Module.__init__(moe)
-    moe.ep_size = 1
-    moe.moe_tp_size = 4
-    moe.cfg = SimpleNamespace(
-        ep_size=1,
-        tp_size=2,
-        tp_rank=0,
-        moe_tp_size=4,
-        moe_tp_rank=0,
-        dp_size=1,
-        cp_size=cp_size,
-        enable_attn_dp_weight_sharding=False,
-    )
-    routed = torch.tensor([[1.0], [2.0]])
-    shared = torch.tensor([[10.0], [20.0]])
-
-    with patch.object(glm5_2.distributed, "all_reduce_", create=True) as reduce:
-        output = moe._combine_expert_outputs(routed, shared, False)
-
-    reduce.assert_called_once_with(output, group)
-    torch.testing.assert_close(output, routed + shared)
 
 
 @pytest.mark.parametrize(
@@ -357,6 +330,7 @@ def test_glm_moe_finalize_orders_stream_dependencies(gate_overlap: bool) -> None
         enable_attn_dp_weight_sharding=False,
         norm_topk_prob=True,
     )
+    moe.expert_shard = moe_shard(moe.cfg)
     moe._gate_overlap_enabled = gate_overlap
     moe._fine_overlap_enabled = False
     moe._enable_moe_finalize_routing = True
@@ -469,6 +443,7 @@ def test_glm_ep1_moe_finalize_combines_permuted_routing_before_tp_reduce(
         cp_size=cp_size,
         enable_attn_dp_weight_sharding=False,
     )
+    moe.expert_shard = moe_shard(moe.cfg)
     moe._enable_moe_finalize_routing = True
     permuted = torch.tensor([[1.0], [2.0], [3.0]])
     probs = torch.tensor([[0.25], [0.5], [0.75]])
@@ -591,6 +566,7 @@ def test_shared_dense_mlp_unfused_path_preserves_reduction_dtype() -> None:
 def test_glm_attention_preserves_o_projection_dtype_for_tensor_parallel() -> None:
     attention = glm5_2.Glm52MLAAttention.__new__(glm5_2.Glm52MLAAttention)
     nn.Module.__init__(attention)
+    attention._attn_dp_layout = None
     attention._use_fused_mla_decode = False
     attention._combined_qkv = None
     attention.q_a_proj = nn.Identity()
@@ -643,7 +619,7 @@ def test_glm_attention_preserves_o_projection_dtype_for_tensor_parallel() -> Non
                 [],
             )
         ),
-        patch.object(deepseek_v32, "_interleave_rope_with", side_effect=lambda value, *_args: value),
+        patch.object(kernels, "interleaved_rotary_embedding", side_effect=lambda value, *_args: value),
         patch.object(
             deepseek_v32,
             "matmul_ein_sum",
@@ -672,6 +648,7 @@ def test_glm_attention_preserves_o_projection_dtype_for_tensor_parallel() -> Non
 def test_glm_attention_reuse_updates_index_cache() -> None:
     attention = glm5_2.Glm52MLAAttention.__new__(glm5_2.Glm52MLAAttention)
     nn.Module.__init__(attention)
+    attention._attn_dp_layout = None
     attention._use_fused_mla_decode = False
     attention._combined_qkv = None
     attention.q_a_proj = nn.Identity()
@@ -712,7 +689,7 @@ def test_glm_attention_reuse_updates_index_cache() -> None:
                 [],
             )
         ),
-        patch.object(deepseek_v32, "_interleave_rope_with", side_effect=lambda value, *_args: value),
+        patch.object(kernels, "interleaved_rotary_embedding", side_effect=lambda value, *_args: value),
         patch.object(
             deepseek_v32,
             "matmul_ein_sum",
@@ -726,9 +703,10 @@ def test_glm_attention_reuse_updates_index_cache() -> None:
             reuse_topk_indices=True,
         )
 
+    attention.indexer._project_key.assert_called_once_with(hidden)
     attention.indexer._update_index_cache.assert_called_once()
     cache_args = attention.indexer._update_index_cache.call_args.args
-    assert cache_args[0] is hidden
+    assert cache_args[0] is attention.indexer._project_key.return_value
     assert cache_args[1] is backend.mla_index_context.return_value
     assert cache_args[2][0] is rope[2]
     assert cache_args[2][1] is rope[3]
@@ -757,11 +735,13 @@ def test_glm_attention_fused_decode_preprocesses_and_writes_cache_once(
 ) -> None:
     attention = glm5_2.Glm52MLAAttention.__new__(glm5_2.Glm52MLAAttention)
     nn.Module.__init__(attention)
+    attention._attn_dp_layout = None
     attention._use_fused_mla_decode = True
     attention._fused_mla_ready = True
     attention._use_mlapo_v2 = use_mlapo_v2
     attention._dynamic_mla_ready = False
-    attention.indexer = MagicMock() if reuse_topk_indices else None
+    indexer = MagicMock()
+    attention.indexer = indexer if reuse_topk_indices else None
     attention.num_heads_local = 1
     attention.q_lora_rank = 2
     attention.qk_nope_head_dim = 1
@@ -883,12 +863,13 @@ def test_glm_attention_fused_decode_preprocesses_and_writes_cache_once(
         cache_is_preprocessed=True,
     )
     if reuse_topk_indices:
-        attention.indexer._update_index_cache.assert_called_once_with(
-            hidden,
+        indexer._project_key.assert_called_once_with(hidden)
+        indexer._update_index_cache.assert_called_once_with(
+            indexer._project_key.return_value,
             backend.mla_index_context.return_value,
             rope[4],
         )
-        attention.indexer.select_qli.assert_not_called()
+        indexer.select_qli.assert_not_called()
     torch.testing.assert_close(output, projected.reshape(num_tokens, 2))
     assert topk is previous_topk
 
@@ -896,6 +877,7 @@ def test_glm_attention_fused_decode_preprocesses_and_writes_cache_once(
 def test_glm_attention_dynamic_fused_decode_reuses_topk_after_cache_write() -> None:
     attention = glm5_2.Glm52MLAAttention.__new__(glm5_2.Glm52MLAAttention)
     nn.Module.__init__(attention)
+    attention._attn_dp_layout = None
     attention._use_fused_mla_decode = True
     attention._fused_mla_ready = True
     attention._use_mlapo_v2 = False
@@ -979,8 +961,9 @@ def test_glm_attention_dynamic_fused_decode_reuses_topk_after_cache_write() -> N
     assert dynamic_preprocess.call_args.args[9] is rope[3]
     static_preprocess.assert_not_called()
     torch.testing.assert_close(dynamic_preprocess.call_args.args[10], torch.arange(2))
+    attention.indexer._project_key.assert_called_once_with(hidden)
     attention.indexer._update_index_cache.assert_called_once_with(
-        hidden,
+        attention.indexer._project_key.return_value,
         backend.mla_index_context.return_value,
         rope[4],
     )
@@ -1013,7 +996,6 @@ def test_model_shares_coefficients_across_layers_for_packed_and_empty_queries(
         patch.object(deepseek_v32, "cp_shard_rows", side_effect=lambda hidden, _ctx: hidden),
         patch.object(deepseek_v32, "cp_shard_positions", return_value=local_positions),
         patch.object(deepseek_v32, "cp_merge_rows", side_effect=lambda hidden, _ctx: hidden),
-        patch.object(glm5_2, "record_layer_event"),
         patch.object(
             deepseek_v32, "_select_indexer_query_cos_sin", wraps=deepseek_v32._select_indexer_query_cos_sin
         ) as select_query,

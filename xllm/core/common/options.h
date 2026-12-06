@@ -38,6 +38,7 @@ class Options {
 
   std::string to_string() const;
 
+  void validate() const;
   void validate(std::string_view model_type) const;
   static void validate(std::string_view model_type,
                        std::string_view model_impl);

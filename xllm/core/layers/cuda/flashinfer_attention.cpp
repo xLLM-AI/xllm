@@ -149,9 +149,9 @@ FlashInferAttentionImpl::forward(const AttentionMetadata& attn_metadata,
     xllm::kernel::reshape_paged_cache(reshape_paged_cache_params);
   }
 
-  if (attn_metadata.is_prefill) {
+  if (attn_metadata.is_prefill()) {
     prefill_forward(attn_metadata, query, key, value, output, output_lse);
-  } else if (attn_metadata.is_chunked_prefill) {
+  } else if (attn_metadata.is_chunked_prefill()) {
     chunked_prefill_forward(
         attn_metadata, query, key, output, output_lse, k_cache, v_cache);
   } else {

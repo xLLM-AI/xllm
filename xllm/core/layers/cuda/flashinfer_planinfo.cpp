@@ -135,7 +135,7 @@ void update_chunked_prefill_plan_info(const AttentionMetadata& attn_meta,
   auto page_locked_int_workspace_buffer =
       to_ffi_tensor(workspace.get_page_locked_int_workspace_buffer());
 
-  const bool causal = attn_meta.is_chunked_prefill;
+  const bool causal = attn_meta.is_chunked_prefill();
   const int64_t batch_size = attn_meta.paged_kv_last_page_len.size(/*dim=*/0);
   torch::Tensor qo_indptr_host;
   if (causal) {

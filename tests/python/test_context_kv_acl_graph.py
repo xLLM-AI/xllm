@@ -18,6 +18,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from tests.python.model_config_test_utils import split_parallel_config
 from xllm.python.attention.backend import AttentionBackend, AttentionMetadata, LayerCache
 from xllm.python.model_executor.runners.decode_acl_graph import DecodeAclGraphRunner
 
@@ -32,19 +33,21 @@ def test_real_context_graph_matches_eager_and_preserves_masked_slots(
     monkeypatch.setattr("xllm.python.model_executor.runners.acl_graph._GRAPH_POOL", None)
     torch.manual_seed(23)
     model = Qwen3DSparkForCausalLM(
-        {
-            "hidden_size": 64,
-            "num_hidden_layers": 2,
-            "num_attention_heads": 1,
-            "num_key_value_heads": 1,
-            "head_dim": 64,
-            "intermediate_size": 128,
-            "max_position_embeddings": 32,
-            "vocab_size": 8,
-            "markov_rank": 2,
-            "dtype": "bfloat16",
-            "device": "npu:0",
-        }
+        *split_parallel_config(
+            {
+                "hidden_size": 64,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 1,
+                "num_key_value_heads": 1,
+                "head_dim": 64,
+                "intermediate_size": 128,
+                "max_position_embeddings": 32,
+                "vocab_size": 8,
+                "markov_rank": 2,
+                "dtype": "bfloat16",
+            }
+        ),
+        torch.device("npu:0"),
     )
     with torch.no_grad():
         model.model.fc.load_weight(torch.randn(64, 128), tp_rank=0)

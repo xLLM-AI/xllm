@@ -79,7 +79,8 @@ class SpawnWorkerServer final {
       bool enable_graph_vmm_pool,
       bool enable_prefix_cache,
       bool enable_fia_decode,
-      spawn_worker_protocol::ProfilingOptions profiling_options);
+      spawn_worker_protocol::ProfilingOptions profiling_options,
+      bool enable_torch_compile);
 
   ~SpawnWorkerServer();
 

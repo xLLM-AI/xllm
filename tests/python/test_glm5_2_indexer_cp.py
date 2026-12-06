@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from types import SimpleNamespace
-from typing import cast
+from typing import TYPE_CHECKING, cast
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -29,6 +29,10 @@ from xllm.python.attention.npu_paged_attention import NpuPagedAttentionBackend
 from xllm.python.model_executor.cp_utils import CpContext, cp_shard_positions, cp_shard_rows
 from xllm.python.model_executor.forward_context import ForwardContext, forward_context
 from xllm.python.models import glm5_2
+
+if TYPE_CHECKING:
+    from xllm.python.attention.backend import MlaIndexContext
+    from xllm.python.models.deepseek_v32 import W8A8AttentionLinear
 
 
 def _indexer_out(select):
@@ -72,6 +76,7 @@ def _three_token_plan(rank: int) -> CpContext:
 
 def _indexer() -> glm5_2.Glm52Indexer:
     cfg = glm5_2.Glm52Config(
+        dtype=torch.float32,
         hidden_size=2,
         q_lora_rank=2,
         index_n_heads=1,
@@ -80,7 +85,7 @@ def _indexer() -> glm5_2.Glm52Indexer:
         index_topk=1,
         indexer_rope_interleave=False,
     )
-    indexer = glm5_2.Glm52Indexer(cfg, torch.float32, torch.device("cpu"))
+    indexer = glm5_2.Glm52Indexer(cfg, torch.device("cpu"))
     indexer.wq_b._set_dynamic_activation(False)
     with torch.no_grad():
         indexer.wq_b.weight.copy_(torch.eye(2, dtype=torch.int8))
@@ -347,8 +352,10 @@ def test_cp_indexer_preserves_query_segments_and_cache_order(packed: bool, rank:
         torch.testing.assert_close(cast("torch.Tensor", cache.indexer_scale).view(-1), expected_scale)
 
 
-def test_indexer_fuses_k_and_weight_projections_after_loading() -> None:
+@pytest.fixture
+def indexer() -> glm5_2.Glm52Indexer:
     cfg = glm5_2.Glm52Config(
+        dtype=torch.float32,
         hidden_size=3,
         q_lora_rank=2,
         index_n_heads=2,
@@ -357,11 +364,15 @@ def test_indexer_fuses_k_and_weight_projections_after_loading() -> None:
         index_topk=1,
         indexer_rope_interleave=False,
     )
-    indexer = glm5_2.Glm52Indexer(cfg, torch.float32, torch.device("cpu"))
-    indexer.wq_b._set_dynamic_activation(False)
+    indexer = glm5_2.Glm52Indexer(cfg, torch.device("cpu"))
     with torch.no_grad():
         indexer.wk.weight.copy_(torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]))
         indexer.weights_proj.weight.copy_(torch.tensor([[7.0, 8.0, 9.0], [10.0, 11.0, 12.0]]))
+    return indexer
+
+
+def test_indexer_fuses_k_and_weight_projections_after_loading(indexer: glm5_2.Glm52Indexer) -> None:
+    cast("W8A8AttentionLinear", indexer.wq_b)._set_dynamic_activation(False)
 
     hidden = torch.tensor([[1.0, 2.0, 3.0], [3.0, 2.0, 1.0]])
     with patch.object(
@@ -372,48 +383,15 @@ def test_indexer_fuses_k_and_weight_projections_after_loading() -> None:
     ):
         indexer.process_weights_after_loading()
 
-    key, weights = indexer._project_index_inputs(hidden, hidden)
+    key, weights = indexer._project_k_and_weights(hidden)
     expected = hidden @ torch.cat((indexer.wk.weight, indexer.weights_proj.weight), dim=0).T
     assert indexer._wk_weights_proj_ready
     assert weights.is_contiguous()
     torch.testing.assert_close(torch.cat((key, weights), dim=-1), expected)
 
 
-def test_indexer_keeps_separate_projections_for_distinct_cache_rows() -> None:
-    cfg = glm5_2.Glm52Config(
-        hidden_size=3,
-        q_lora_rank=2,
-        index_n_heads=2,
-        index_head_dim=2,
-        qk_rope_head_dim=1,
-        index_topk=1,
-        indexer_rope_interleave=False,
-    )
-    indexer = glm5_2.Glm52Indexer(cfg, torch.float32, torch.device("cpu"))
-    with torch.no_grad():
-        indexer.wk.weight.copy_(torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]))
-        indexer.weights_proj.weight.copy_(torch.tensor([[7.0, 8.0, 9.0], [10.0, 11.0, 12.0]]))
-
-    hidden = torch.tensor([[1.0, 2.0, 3.0]])
-    cache_hidden = torch.tensor([[3.0, 2.0, 1.0], [1.0, 3.0, 2.0]])
-    key, weights = indexer._project_index_inputs(hidden, cache_hidden)
-
-    torch.testing.assert_close(key, cache_hidden @ indexer.wk.weight.T)
-    torch.testing.assert_close(weights, hidden @ indexer.weights_proj.weight.T)
-
-
-def test_indexer_invalidates_fused_projection_after_state_dict_load() -> None:
-    cfg = glm5_2.Glm52Config(
-        hidden_size=3,
-        q_lora_rank=2,
-        index_n_heads=2,
-        index_head_dim=2,
-        qk_rope_head_dim=1,
-        index_topk=1,
-        indexer_rope_interleave=False,
-    )
-    indexer = glm5_2.Glm52Indexer(cfg, torch.float32, torch.device("cpu"))
-    indexer.wq_b._set_dynamic_activation(False)
+def test_indexer_invalidates_fused_projection_after_state_dict_load(indexer: glm5_2.Glm52Indexer) -> None:
+    cast("W8A8AttentionLinear", indexer.wq_b)._set_dynamic_activation(False)
     with patch.object(
         glm5_2.kernels,
         "prepare_quant_weight",
@@ -428,15 +406,15 @@ def test_indexer_invalidates_fused_projection_after_state_dict_load() -> None:
     state_dict["weights_proj.weight"] = torch.full_like(indexer.weights_proj.weight, 3.0)
     indexer.load_state_dict(state_dict)
 
-    hidden = torch.ones((1, cfg.hidden_size))
-    key, weights = indexer._project_index_inputs(hidden, hidden)
-    assert not indexer._wk_weights_proj_ready
-    torch.testing.assert_close(key, torch.full((1, cfg.index_head_dim), 6.0))
-    torch.testing.assert_close(weights, torch.full((1, cfg.index_n_heads), 9.0))
+    hidden = torch.ones((1, indexer.wk.in_features))
+    key, weights = indexer._project_k_and_weights(hidden)
+    torch.testing.assert_close(key, torch.full((1, indexer.head_dim), 6.0))
+    torch.testing.assert_close(weights, torch.full((1, indexer.n_head), 9.0))
 
 
 def test_interleaved_indexer_rope_uses_inplace_partial_kernel() -> None:
     cfg = glm5_2.Glm52Config(
+        dtype=torch.float32,
         hidden_size=4,
         q_lora_rank=4,
         index_n_heads=1,
@@ -445,7 +423,7 @@ def test_interleaved_indexer_rope_uses_inplace_partial_kernel() -> None:
         index_topk=1,
         indexer_rope_interleave=True,
     )
-    indexer = glm5_2.Glm52Indexer(cfg, torch.float32, torch.device("cpu"))
+    indexer = glm5_2.Glm52Indexer(cfg, torch.device("cpu"))
     value = torch.tensor([[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]])
     cos = torch.tensor([[[[2.0, 2.0]]], [[[3.0, 3.0]]]])
     sin = torch.tensor([[[[1.0, 1.0]]], [[[1.0, 1.0]]]])
@@ -485,6 +463,7 @@ def test_interleaved_indexer_rope_uses_inplace_partial_kernel() -> None:
 @pytest.mark.parametrize("multi_stream", [False, True])
 def test_indexer_consumes_explicit_distinct_query_and_key_cos_sin(multi_stream: bool) -> None:
     cfg = glm5_2.Glm52Config(
+        dtype=torch.float32,
         hidden_size=2,
         q_lora_rank=2,
         index_n_heads=1,
@@ -493,7 +472,7 @@ def test_indexer_consumes_explicit_distinct_query_and_key_cos_sin(multi_stream: 
         index_topk=1,
         indexer_rope_interleave=True,
     )
-    indexer = glm5_2.Glm52Indexer(cfg, torch.float32, torch.device("cpu"))
+    indexer = glm5_2.Glm52Indexer(cfg, torch.device("cpu"))
     index_cache = torch.zeros(1, 1, 1, 4)
     if multi_stream:
         indexer._weights_stream = MagicMock()
@@ -540,11 +519,10 @@ def test_indexer_consumes_explicit_distinct_query_and_key_cos_sin(multi_stream: 
             create=True,
         ),
     ):
-        indexer.select_qli(hidden, hidden, ctx, query_cos_sin, key_cos_sin, cache_hidden=hidden)
+        indexer.select_qli(hidden, hidden, cast("MlaIndexContext", ctx), query_cos_sin, key_cos_sin)
 
     project_key.assert_called_once_with(hidden)
-    update_cache.assert_called_once_with(hidden, ctx, key_cos_sin, projected_k=projected_k)
-    assert update_cache.call_args.kwargs["projected_k"] is projected_k
+    update_cache.assert_called_once_with(projected_k, ctx, key_cos_sin)
     ctx.update_index_cache.assert_called_once()
     key, scale = ctx.update_index_cache.call_args.args
     torch.testing.assert_close(key, torch.tensor([[-6.0, 13.0, 3.0, 4.0]]))

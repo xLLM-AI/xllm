@@ -26,7 +26,6 @@ limitations under the License.
 #include "core/framework/model/model_args.h"
 #include "core/kv_cache/layout/kv_cache_shape.h"
 #include "core/util/tensor_helper.h"
-#include "framework/model_loader/model_loader.h"
 #include "runtime/decode_graph_bucket.h"
 #include "runtime/llm_worker_impl.h"
 #include "runtime/vlm_worker_impl.h"
@@ -88,10 +87,6 @@ void scale_decode_parallel_token_counts(Params& params, int32_t query_width) {
 template void prepare_dummy_input(LlmForwardInput&, const WorkerImpl&);
 template void scale_decode_parallel_token_counts(LlmModelParams&, int32_t);
 template void scale_decode_parallel_token_counts(VlmModelParams&, int32_t);
-
-template <typename TargetInput>
-void SpeculativeWorkerImpl<TargetInput>::apply_target_model_overrides(
-    ModelArgs&) const {}
 
 template <typename TargetInput>
 SpeculativeWorkerImpl<TargetInput>::SpeculativeWorkerImpl(
@@ -186,18 +181,8 @@ bool SpeculativeWorkerImpl<TargetInput>::init_model(
   // Base class only loads the target model.
   bool result = true;
   if (impl_->get_status() == WorkerImpl::Status::UNINITIALIZED) {
-    auto loader =
-        ModelLoader::create(model_weights_path, impl_->options().backend());
-    auto args = loader->model_args();
-    apply_target_model_overrides(args);
-    auto tokenizer = loader->tokenizer();
-    auto context = impl_->load_model_config(
-        std::move(args), loader->quant_args(), tokenizer.get());
-    result = impl_->init_model(std::move(loader),
-                               std::move(context),
-                               std::move(tokenizer),
-                               random_seed,
-                               master_status);
+    result = impl_->WorkerImpl::init_model(
+        model_weights_path, random_seed, master_status);
     if (result) {
       dtype_ = impl_->dtype();
     }

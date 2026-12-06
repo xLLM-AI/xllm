@@ -203,10 +203,30 @@ TEST_F(XllmOpsTest, EmbeddedPythonCollectivesUseTorchDistributed) {
 
   py::module_ collectives =
       py::module_::import("xllm.python.distributed.collectives");
-  py::object group = collectives.attr("init_tp_group")(
-      "127.0.0.1", 0, 0, 1, "cuda:0", 0, 1, 0);
-  py::object ep_group = collectives.attr("init_process_group")(
-      "moe_ep", "127.0.0.1", 0, 0, 1, "cuda:0", 0, 1, 0);
+  const auto init_group = collectives.attr(/*key=*/"init_process_group");
+  const char* host = "127.0.0.1";
+  const char* device_name = "cuda:0";
+  constexpr int32_t port = 0;
+  constexpr int32_t rank = 0;
+  constexpr int32_t world_size = 1;
+  py::object group = init_group(
+      /*group_name=*/"tp",
+      host,
+      port,
+      rank,
+      world_size,
+      device_name,
+      rank,
+      world_size);
+  py::object ep_group = init_group(
+      /*group_name=*/"moe_ep",
+      host,
+      port,
+      rank,
+      world_size,
+      device_name,
+      rank,
+      world_size);
 
   auto options =
       torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA);
@@ -290,7 +310,7 @@ TEST_F(XllmOpsTest, ModelExecutorUsesExplicitRuntimeBatchLimit) {
   py::gil_scoped_acquire gil;
   prepend_python_model_path();
 
-  py::exec(R"PY(
+  py::exec(/*s=*/R"PY(
 import torch
 from unittest.mock import patch
 
@@ -332,11 +352,11 @@ with patch.object(executor_module, "_create_attention_backend", return_value=Fak
     model_executor = executor_module.ModelExecutor(
         FakeModel(),
         {
-            "python_graph_backend": "cudagraphs",
+            "enable_graph": True,
             "max_position_embeddings": 64,
-            "max_seqs_per_batch": 1024,
+            "max_seqs_per_batch": 3,
         },
-        max_seqs_per_batch=3,
+        {},
     )
     assert model_executor.decode_graph_runner.max_batch == 3
 )PY");

@@ -34,9 +34,9 @@ linear / MLP / MoE / YaRN-RoPE / weight-loader primitives from
 from __future__ import annotations
 
 import threading
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from functools import partial
-from typing import Any, Callable, Sequence, TypeVar
+from typing import TYPE_CHECKING, Any, Callable, Sequence, TypeVar, cast
 
 import torch
 import torch.nn as nn
@@ -45,6 +45,9 @@ import torch_npu
 from xllm_kernel.ops.gemm import grouped_matmul
 from xllm_kernel.ops.moe import moe_init_routing_v2, moe_token_unpermute
 
+if TYPE_CHECKING:
+    from xllm.python.attention.csa_attention import DsaAttentionBackend
+
 from xllm.python.attention.backend import LayerCache
 from xllm.python.attention.csa_attention import (
     _CompressedAttentionCacheMapping,
@@ -52,6 +55,8 @@ from xllm.python.attention.csa_attention import (
     _scatter_by_slot,
 )
 from xllm.python.attention.dsa_metadata import DsaMetadata
+from xllm.python.kernels_npu.moe import moe_gating_top_k_hash
+from xllm.python.kernels_npu.normalization import rms_norm_dynamic_quant
 from xllm.python.layers.attention import Attention
 from xllm.python.layers.embedding import HiddenParallelEmbedding
 from xllm.python.layers.layernorm import RMSNorm
@@ -64,14 +69,14 @@ from xllm.python.model_executor.forward_context import (
     record_layer_event,
 )
 from xllm.python.model_executor.v4_cp_context import DeepseekV4CpContext, build_deepseek_v4_cp_context
-from xllm.python.model_loader import W8A8WeightLoader
+from xllm.python.model_loader import StateDictLike, W8A8WeightLoader
 from xllm.python.models.aux_hidden_capture import AuxHiddenCapture
 from xllm.python.models.base import PyModelBase
+from xllm.python.models.base import pick_config_value as _pick
 from xllm.python.models.deepseek_v32 import (
     DeepseekV3MLP,
     DeepseekYarnRotaryEmbedding,
     W8A8DynamicLinear,
-    _tp_rank_from_device,
 )
 
 try:
@@ -115,13 +120,6 @@ _DSV4_COMPRESSOR_PARAMETER_ALIASES = {
         "rms_norm.weight",
     ),
 }
-
-
-def _pick(d: dict, *keys: str, default: Any = None) -> Any:
-    for k in keys:
-        if k in d and d[k] is not None:
-            return d[k]
-    return default
 
 
 def _find_checkpoint_key(loader: W8A8WeightLoader, candidates: Sequence[str]) -> str | None:
@@ -314,7 +312,6 @@ class DeepseekV4Config:
     qk_rope_head_dim: int = 64
     v_head_dim: int = 0
     # DSV4-specific
-    rope_head_dim: int = 64
     o_lora_rank: int = 1024
     o_groups: int = 8
     compress_ratios: list[int] = field(default_factory=list)
@@ -354,10 +351,10 @@ class DeepseekV4Config:
     dp_size: int = 1
     dp_rank: int = 0
     layers_to_capture: tuple[int, ...] = ()
-    capture_pre_hc_head: bool = False
+    dtype: torch.dtype = torch.bfloat16
 
     @classmethod
-    def from_dict(cls: type[_ConfigT], d: dict[str, Any]) -> _ConfigT:
+    def from_dict(cls: type[_ConfigT], d: dict[str, Any], parallel_config: dict[str, Any]) -> _ConfigT:
         rs_raw = d.get("rope_scaling")
         rs = rs_raw if isinstance(rs_raw, dict) else {}
 
@@ -382,7 +379,10 @@ class DeepseekV4Config:
         if len(compress_ratios) < n_layers:
             compress_ratios.extend([1] * (n_layers - len(compress_ratios)))
 
+        tp_size = int(parallel_config.get("tp_size", 1))
+        tp_rank = int(parallel_config.get("tp_rank", 0))
         return cls(
+            dtype=PyModelBase.resolve_dtype(d),
             model_type=_pick(d, "model_type", default=cls.model_type),
             hidden_size=int(_pick(d, "hidden_size", default=cls.hidden_size)),
             n_layers=n_layers,
@@ -406,7 +406,6 @@ class DeepseekV4Config:
             rope_mscale_all_dim=1.0,
             q_lora_rank=int(_pick(d, "q_lora_rank", default=cls.q_lora_rank)),
             qk_rope_head_dim=int(_pick(d, "qk_rope_head_dim", default=64)),
-            rope_head_dim=int(_pick(d, "qk_rope_head_dim", default=64)),
             o_lora_rank=int(_pick(d, "o_lora_rank", default=1024)),
             o_groups=int(_pick(d, "o_groups", default=8)),
             compress_ratios=compress_ratios,
@@ -437,22 +436,18 @@ class DeepseekV4Config:
             n_group=int(_pick(d, "n_group", default=0)),
             topk_group=int(_pick(d, "topk_group", default=0)),
             tie_word_embeddings=bool(_pick(d, "tie_word_embeddings", default=False)),
-            tp_size=int(d.get("tp_size", 1)),
-            tp_rank=int(d.get("tp_rank", _tp_rank_from_device(d.get("device", "npu:0")))),
-            moe_tp_size=int(d.get("moe_tp_size", 1)),
-            moe_tp_rank=int(d.get("moe_tp_rank", 0)),
-            ep_size=int(d.get("ep_size", d.get("tp_size", 1))),
-            ep_rank=int(d.get("ep_rank", d.get("tp_rank", 0))),
-            cp_size=int(d.get("cp_size", 1)),
-            cp_rank=int(d.get("cp_rank", 0)),
-            dp_size=int(d.get("dp_size", 1)),
-            dp_rank=int(d.get("dp_rank", 0)),
-            layers_to_capture=tuple(int(layer_id) for layer_id in d.get("layers_to_capture", [])),
-            capture_pre_hc_head=bool(d.get("capture_pre_hc_head", False)),
+            tp_size=tp_size,
+            tp_rank=tp_rank,
+            moe_tp_size=int(parallel_config.get("moe_tp_size", 1)),
+            moe_tp_rank=int(parallel_config.get("moe_tp_rank", 0)),
+            ep_size=int(parallel_config.get("ep_size", tp_size)),
+            ep_rank=int(parallel_config.get("ep_rank", tp_rank)),
+            cp_size=int(parallel_config.get("cp_size", 1)),
+            cp_rank=int(parallel_config.get("cp_rank", 0)),
+            dp_size=int(parallel_config.get("dp_size", 1)),
+            dp_rank=int(parallel_config.get("dp_rank", 0)),
+            layers_to_capture=tuple(int(layer_id) for layer_id in _pick(d, "layers_to_capture", default=[])),
         )
-
-    def head_split(self) -> tuple[int, int]:
-        return self.n_heads // self.tp_size, 1
 
     # -- aliases so DSV3.2-reused modules (MoE/MLP) read DSV4 config unchanged --
     @property
@@ -479,6 +474,8 @@ class DeepseekV4RotaryEmbedding(nn.Module):
 
     _cache_lock = threading.Lock()
     _cache_by_descriptor: dict[tuple[Any, ...], torch.Tensor] = {}
+
+    cos_sin_cache: torch.Tensor
 
     def __init__(
         self,
@@ -597,9 +594,6 @@ class DeepseekV4HyperConnection(_DeepseekHyperConnection):
     ``hc_dim = hc_mult*hidden``; ``hc_base = [mix_hc]``; ``hc_scale = [3]``.
     """
 
-    def __init__(self, cfg: DeepseekV4Config, dtype: torch.dtype, device: torch.device) -> None:
-        super().__init__(cfg, device)
-
     def hc_pre(
         self,
         x: torch.Tensor,
@@ -661,9 +655,9 @@ class DeepseekV4Attention(Attention):
         self,
         cfg: DeepseekV4Config,
         layer_id: int,
-        dtype: torch.dtype,
         device: torch.device,
     ) -> None:
+        dtype = cfg.dtype
         tp = cfg.tp_size
         num_heads = cfg.n_heads // tp
         head_dim = cfg.head_dim
@@ -678,9 +672,6 @@ class DeepseekV4Attention(Attention):
             causal=cfg.causal,
         )
         self.cfg = cfg
-        self.layer_id = layer_id
-        self.num_heads_local = num_heads
-        self.head_dim = head_dim
         self.rope_head_dim = cfg.qk_rope_head_dim
         self.nope_head_dim = head_dim - cfg.qk_rope_head_dim
         self.kv_lora_rank = cfg.q_lora_rank
@@ -750,7 +741,7 @@ class DeepseekV4Attention(Attention):
         )
         compress_ratio = cfg.compress_ratios[layer_id]
         self.indexer: DeepseekV4Indexer | None = (
-            DeepseekV4Indexer(cfg, dtype, device) if compress_ratio == 4 and cfg.index_topk > 0 else None
+            DeepseekV4Indexer(cfg, device) if compress_ratio == 4 and cfg.index_topk > 0 else None
         )
         # Cmp_kv compressor (separate from the indexer compressor). C++ DSA
         # attention has its own CompressorImpl with head_dim_=512 (attention
@@ -856,8 +847,8 @@ class DeepseekV4Attention(Attention):
         # re-quant). The indexer reuses the same qr + qr_pertoken_scale in
         # build_query, so stash them on the backend for _run_indexer.
         q_a = self.q_a_proj(hidden)
-        qr, qr_pertoken_scale = kernels.rms_norm_dynamic_quant(q_a, self.q_a_layernorm.weight, self.cfg.rms_norm_eps)
-        q = self.q_b_proj.forward_quantized(qr, qr_pertoken_scale).view(num_tokens, self.num_heads_local, self.head_dim)
+        qr, qr_pertoken_scale = rms_norm_dynamic_quant(q_a, self.q_a_layernorm.weight, self.q_a_layernorm.eps)
+        q = self.q_b_proj.forward_quantized(qr, qr_pertoken_scale).view(num_tokens, self.num_heads, self.head_dim)
         q = kernels.rms_norm(q, self.q_rms_gamma, self.cfg.rms_norm_eps)
 
         # The compact Python cache stores half-width per-token cos/sin; expand
@@ -990,7 +981,8 @@ class DeepseekV4Indexer(nn.Module):
     indexer to pick top-k compressed blocks.
     """
 
-    def __init__(self, cfg: DeepseekV4Config, dtype: torch.dtype, device: torch.device) -> None:
+    def __init__(self, cfg: DeepseekV4Config, device: torch.device) -> None:
+        dtype = cfg.dtype
         super().__init__()
         self.cfg = cfg
         self.n_head = cfg.index_n_heads
@@ -1245,32 +1237,28 @@ class DeepseekV4MoE(nn.Module):
     FusedMoEImpl::forward_with_selected_experts.
     """
 
-    def __init__(self, cfg: DeepseekV4Config, layer_id: int, dtype: torch.dtype, device: torch.device) -> None:
+    def __init__(self, cfg: DeepseekV4Config, layer_id: int, device: torch.device) -> None:
+        dtype = cfg.dtype
         super().__init__()
         self.cfg = cfg
-        self.layer_id = layer_id
         self.topk = cfg.n_activated_experts
         self.num_total_experts = cfg.n_routed_experts
         self.routed_scaling = cfg.routed_scaling_factor
-        self.n_hash_layers = cfg.n_hash_layers
         self.hash_layer = 0 <= layer_id < cfg.n_hash_layers
-        self.scoring_func = cfg.scoring_func
+        self.gate_norm_type = {"softmax": 0, "sigmoid": 1}.get(cfg.scoring_func, 2)
         # EP: each rank holds num_experts_per_rank experts (not all).
         # Mirrors C++ FusedMoEImpl (fused_moe.cpp:420-421).
-        # Use ep_size/ep_rank from config dict (set by PyCausalLM::build_config_dict).
         ep_size = cfg.ep_size if cfg.ep_size > 0 else cfg.tp_size
         ep_rank = cfg.ep_rank if cfg.ep_size > 0 else cfg.tp_rank
         # Attention TP and MoE TP are independent under orthogonal CP. C++
         # exposes both process groups; deriving MoE TP from attention TP makes
         # cp=2, ep=8 fail at construction time (attention TP=4, MoE TP=1).
-        self.moe_tp_size = cfg.moe_tp_size
-        self.moe_tp_rank = cfg.moe_tp_rank
+        self.moe_tp_size, self.moe_tp_rank = cfg.moe_tp_size, cfg.moe_tp_rank
         self.dp_size = cfg.dp_size
         self.dp_rank = cfg.dp_rank
         self.num_experts_per_rank = self.num_total_experts // ep_size
         self.start_expert_id = ep_rank * self.num_experts_per_rank
-        inter_local = cfg.moe_intermediate_size // self.moe_tp_size
-        self.inter_local = inter_local
+        self.inter_local = cfg.moe_intermediate_size // self.moe_tp_size
         # DSV4 Flash checkpoints use W4A8_DYNAMIC routed experts.  The packed
         # storage shape is discovered from the checkpoint in load_weights;
         # keep expert tensors empty until then to avoid allocating the W8A8
@@ -1302,7 +1290,6 @@ class DeepseekV4MoE(nn.Module):
 
         # Expert weights — EP sharded: each rank holds num_experts_per_rank experts
         # (not all n_routed_experts). Mirrors C++ FusedMoEImpl (fused_moe.cpp:605-624).
-        nepr = self.num_experts_per_rank
         self.experts_w13 = nn.Parameter(torch.empty(0, dtype=torch.int8, device=device), requires_grad=False)
         self.experts_w2 = nn.Parameter(torch.empty(0, dtype=torch.int8, device=device), requires_grad=False)
         self.register_buffer("experts_w13_scale", torch.empty(0, dtype=torch.float32, device=device))
@@ -1317,17 +1304,7 @@ class DeepseekV4MoE(nn.Module):
         self.register_buffer("experts_w13_scale_bias", torch.empty(0, dtype=torch.float32, device=device))
         self.register_buffer("experts_w2_scale_bias", torch.empty(0, dtype=torch.float32, device=device))
 
-        # Shared expert uses the orthogonal MoE TP group, matching C++
-        # FusedMoEImpl. skip_tp_reduce keeps collective ordering in this class.
-        shared_cfg = replace(cfg, tp_size=self.moe_tp_size, tp_rank=self.moe_tp_rank)
-        self.shared_experts = DeepseekV3MLP(
-            shared_cfg,
-            cfg.moe_intermediate_size * cfg.n_shared_experts,
-            dtype,
-            device,
-            skip_tp_reduce=True,
-            swiglu_limit=cfg.swiglu_limit,
-        )
+        self.shared_experts = DeepseekV3MLP(cfg, device, expert_shard=(self.moe_tp_size, self.moe_tp_rank))
         # C++ applies this optional gate only when its checkpoint weight is
         # present. Keep the module registered so the parameter ownership and
         # forward structure match FusedMoEImpl without changing ungated
@@ -1378,70 +1355,41 @@ class DeepseekV4MoE(nn.Module):
             self.experts_w13_scale.data = self.experts_w13_scale.data.squeeze(-1).contiguous()
             scale_dtype = torch.bfloat16 if self.shared_expert_gate.weight.dtype == torch.bfloat16 else torch.float32
             self.experts_w2_scale.data = self.experts_w2_scale.data.squeeze(-1).to(scale_dtype).contiguous()
-        self.shared_experts.gate_up_proj.process_weights_after_loading()
-        self.shared_experts.down_proj.process_weights_after_loading()
+        self.shared_experts.process_weights_after_loading()
 
     def forward(self, hidden: torch.Tensor, input_ids: torch.Tensor | None = None) -> torch.Tensor:
         local_tokens = hidden.shape[0]
         hidden, scatter_state = dp_gather_tokens(hidden, self.dp_size, self.dp_rank)
 
-        # Prepare input_ids: reshape to 1D + move to hidden's device (C++ :202-216).
-        # Hash-routing token IDs must use the same gathered layout as hidden rows.
         gate_input_ids = None
-        if self.hash_layer and input_ids is not None and input_ids.numel() > 0:
-            flat_ids = input_ids.reshape(-1).to(hidden.device)
-            token_count = flat_ids.size(0)
-            if token_count == local_tokens:
-                ids_for_gate = flat_ids
-            elif token_count > 0 and local_tokens % token_count == 0:
-                repeat_factor = local_tokens // token_count
-                ids_for_gate = flat_ids.repeat_interleave(repeat_factor)
-            else:
-                ids_for_gate = None
-            if ids_for_gate is not None:
-                gate_input_ids, _ = dp_gather_tokens(ids_for_gate, self.dp_size, self.dp_rank)
-
-        # 1) Gate: compute logits + moe_gating_top_k_hash.
-        gate_input = hidden.to(torch.float32)
-        logits = self.gate(gate_input)
-        norm_type = {"softmax": 0, "sigmoid": 1, "sqrtsoftplus": 2}.get(self.scoring_func, 2)
-        renorm = 0 if norm_type == 2 else 1
-
-        if self.hash_layer and hasattr(self, "tid2eid") and gate_input_ids is not None:
-            topk_weights, topk_idx, _ = kernels.moe_gating_top_k_hash(
-                x=logits,
-                k=self.topk,
-                bias=None,
-                input_ids=gate_input_ids,
-                tid2eid=self.tid2eid,
-                k_group=1,
-                group_count=1,
-                routed_scaling_factor=self.routed_scaling,
-                eps=1e-20,
-                group_select_mode=1,
-                renorm=renorm,
-                norm_type=norm_type,
-                out_flag=False,
-            )
-        elif self.hash_layer:
-            raise RuntimeError("DeepSeek-V4 hash gate requires input_ids for routing")
+        if self.hash_layer:
+            if input_ids is None or input_ids.numel() == 0 or local_tokens % input_ids.numel() != 0:
+                raise RuntimeError("DeepSeek-V4 hash gate requires input_ids for routing")
+            # Hash-routing token IDs must use the same gathered layout as hidden rows.
+            ids_for_gate = input_ids.reshape(-1).to(hidden.device)
+            if ids_for_gate.numel() != local_tokens:
+                ids_for_gate = ids_for_gate.repeat_interleave(local_tokens // ids_for_gate.numel())
+            gate_input_ids, _ = dp_gather_tokens(ids_for_gate, self.dp_size, self.dp_rank)
+            bias, tid2eid = None, self.tid2eid
         else:
-            bias = getattr(self, "e_score_correction_bias", None)
-            topk_weights, topk_idx, _ = kernels.moe_gating_top_k_hash(
-                x=logits,
-                k=self.topk,
-                bias=bias,
-                input_ids=None,
-                tid2eid=None,
-                k_group=1,
-                group_count=1,
-                routed_scaling_factor=self.routed_scaling,
-                eps=1e-20,
-                group_select_mode=1,
-                renorm=renorm,
-                norm_type=norm_type,
-                out_flag=False,
-            )
+            bias, tid2eid = self.e_score_correction_bias, None
+
+        logits = self.gate(hidden.to(torch.float32))
+        topk_weights, topk_idx, _ = moe_gating_top_k_hash(
+            x=logits,
+            k=self.topk,
+            bias=bias,
+            input_ids=gate_input_ids,
+            tid2eid=tid2eid,
+            k_group=1,
+            group_count=1,
+            routed_scaling_factor=self.routed_scaling,
+            eps=1e-20,
+            group_select_mode=1,
+            renorm=int(self.gate_norm_type != 2),
+            norm_type=self.gate_norm_type,
+            out_flag=False,
+        )
 
         # 2) EP: zero out non-local expert weights (C++ fused_moe.cpp:843-850).
         ep_size = self.cfg.ep_size if self.cfg.ep_size > 0 else self.cfg.tp_size
@@ -1606,29 +1554,22 @@ class DeepseekV4DecoderLayer(nn.Module):
         self,
         cfg: DeepseekV4Config,
         layer_id: int,
-        dtype: torch.dtype,
         device: torch.device,
     ) -> None:
+        dtype = cfg.dtype
         super().__init__()
-        self.layer_id = layer_id
-        self.hc = DeepseekV4HyperConnection(cfg, dtype, device)
+        self.hc = DeepseekV4HyperConnection(cfg, device)
         self.input_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
-        self.self_attn = DeepseekV4Attention(cfg, layer_id, dtype, device)
+        self.self_attn = DeepseekV4Attention(cfg, layer_id, device)
         self.post_attention_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
         # Dense vs MoE by first_k_dense_replace / moe_layer_freq.
         is_dense = (layer_id < cfg.first_k_dense_replace) or (
             cfg.moe_layer_freq > 1 and layer_id % cfg.moe_layer_freq != 0
         )
         if is_dense:
-            self.mlp = DeepseekV3MLP(
-                cfg,
-                cfg.moe_intermediate_size,
-                dtype,
-                device,
-                swiglu_limit=cfg.swiglu_limit,
-            )
+            self.mlp: nn.Module = DeepseekV3MLP(cfg, device)
         else:
-            self.mlp = DeepseekV4MoE(cfg, layer_id, dtype, device)
+            self.mlp = DeepseekV4MoE(cfg, layer_id, device)
 
     def write_context_kv(
         self,
@@ -1649,11 +1590,10 @@ class DeepseekV4DecoderLayer(nn.Module):
     def forward(
         self,
         hidden: torch.Tensor,
-        residual: torch.Tensor | None,
         positions: torch.Tensor,
         cos_sin_cache: torch.Tensor,
         input_ids: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+    ) -> torch.Tensor:
         # Match DeepseekV4DecoderLayerImpl::forward exactly: HyperConnection
         # selects the 2D sub-input first, then RMSNorm is applied to that input.
         residual_attn = hidden
@@ -1684,21 +1624,18 @@ class DeepseekV4DecoderLayer(nn.Module):
         if cp_ctx is not None and cp_ctx.enabled():
             # Restore CP-local rows before combining with the local residual and gates.
             ffn_output = cp_ctx.shard_rows(ffn_output)
-        hidden = self.hc.hc_post(ffn_output, residual_ffn, post_ffn, comb_ffn)
-        # Native C++ resets its optional residual at the start of every layer.
-        return hidden, None
+        return self.hc.hc_post(ffn_output, residual_ffn, post_ffn, comb_ffn)
 
 
 def _build_rotary_tables(
     cfg: DeepseekV4Config,
-    dtype: torch.dtype,
     device: torch.device,
-) -> tuple[DeepseekV4RotaryEmbedding, DeepseekV4RotaryEmbedding, DeepseekV4RotaryEmbedding]:
+) -> tuple[DeepseekV4RotaryEmbedding, DeepseekV4RotaryEmbedding]:
     # Match the native loader's fallback to max_position_embeddings for the
     # original context length, rather than the nested rope_scaling value.
     # Compressed caches use compress_rope_theta and no mscale amplitude,
     # matching the native C4/C128 cache groups.
-    rotary, compress_rotary_c4, compress_rotary_c128 = (
+    rotary, compress_rotary = (
         DeepseekV4RotaryEmbedding(
             cfg.qk_rope_head_dim,
             cfg.max_position_embeddings,
@@ -1707,18 +1644,17 @@ def _build_rotary_tables(
             cfg.rope_beta_fast,
             cfg.rope_beta_slow,
             cfg.max_position_embeddings,
-            dtype=dtype,
+            dtype=cfg.dtype,
             device=device,
         )
-        for theta in (cfg.rope_theta, cfg.compress_rope_theta, cfg.compress_rope_theta)
+        for theta in (cfg.rope_theta, cfg.compress_rope_theta)
     )
-    return rotary, compress_rotary_c4, compress_rotary_c128
+    return rotary, compress_rotary
 
 
 class _DeepseekV4ForwardSetup:
     rotary: DeepseekV4RotaryEmbedding
-    compress_rotary_c4: DeepseekV4RotaryEmbedding
-    compress_rotary_c128: DeepseekV4RotaryEmbedding
+    compress_rotary: DeepseekV4RotaryEmbedding
 
     def _prepare_dsa_forward(self, backend: Any, metadata: Any, positions: torch.Tensor) -> None:
         graph_mode = bool(getattr(metadata, "dsa_graph_mode", False))
@@ -1731,8 +1667,7 @@ class _DeepseekV4ForwardSetup:
         metadata.dsa_graph_mode = graph_mode
         metadata.dsa_positions = positions
         metadata.dsa_cos_sin = self.rotary.cos_sin_cache
-        metadata.dsa_c4_cos_sin = self.compress_rotary_c4.cos_sin_cache
-        metadata.dsa_c128_cos_sin = self.compress_rotary_c128.cos_sin_cache
+        metadata.dsa_c4_cos_sin = metadata.dsa_c128_cos_sin = self.compress_rotary.cos_sin_cache
         prepare_dsa(metadata)
 
     def _build_cp_context(self, backend: Any, metadata: Any, positions: torch.Tensor) -> DeepseekV4CpContext | None:
@@ -1751,8 +1686,8 @@ class _DeepseekV4ForwardSetup:
         )
         if cp_ctx.enabled():
             cp_ctx.set_global_rope_cache(1, self.rotary.cos_sin_cache)
-            cp_ctx.set_global_rope_cache(4, self.compress_rotary_c4.cos_sin_cache)
-            cp_ctx.set_global_rope_cache(128, self.compress_rotary_c128.cos_sin_cache)
+            cp_ctx.set_global_rope_cache(4, self.compress_rotary.cos_sin_cache)
+            cp_ctx.set_global_rope_cache(128, self.compress_rotary.cos_sin_cache)
             dsa = getattr(metadata, "dsa_metadata", None)
             global_rope_by_ratio = getattr(dsa, "input_rope_by_ratio", {})
             for ratio in (1, 4, 128):
@@ -1766,14 +1701,17 @@ class _DeepseekV4ForwardSetup:
 class DeepseekV4Model(_DeepseekV4ForwardSetup, nn.Module):
     """DeepSeek-V4 transformer body."""
 
-    def __init__(self, cfg: DeepseekV4Config, dtype: torch.dtype, device: torch.device) -> None:
+    capture_pre_hc_head = False
+
+    def __init__(self, cfg: DeepseekV4Config, device: torch.device) -> None:
+        dtype = cfg.dtype
         super().__init__()
         self.cfg = cfg
         tp = cfg.tp_size
         self.embed_tokens = HiddenParallelEmbedding(
             cfg.vocab_size, cfg.hidden_size // tp, tp, dtype=dtype, device=device
         )
-        self.layers = nn.ModuleList([DeepseekV4DecoderLayer(cfg, i, dtype, device) for i in range(cfg.n_layers)])
+        self.layers = nn.ModuleList([DeepseekV4DecoderLayer(cfg, i, device) for i in range(cfg.n_layers)])
         self.norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
         # Model-level HyperConnection head: merges the hc_mult residual streams
         # back into a single hidden vector before the final norm. Unlike the
@@ -1783,7 +1721,7 @@ class DeepseekV4Model(_DeepseekV4ForwardSetup, nn.Module):
         self.hc_head_fn = nn.Parameter(torch.empty(cfg.hc_mult, hc_dim, dtype=torch.float32, device=device))
         self.hc_head_base = nn.Parameter(torch.empty(cfg.hc_mult, dtype=torch.float32, device=device))
         self.hc_head_scale = nn.Parameter(torch.empty(1, dtype=torch.float32, device=device))
-        self.rotary, self.compress_rotary_c4, self.compress_rotary_c128 = _build_rotary_tables(cfg, dtype, device)
+        self.rotary, self.compress_rotary = _build_rotary_tables(cfg, device)
         self.aux_hidden_capture = AuxHiddenCapture(
             cfg.layers_to_capture,
             transform=lambda hidden: hidden.mean(dim=1) if hidden.dim() == 3 else hidden,
@@ -1813,7 +1751,7 @@ class DeepseekV4Model(_DeepseekV4ForwardSetup, nn.Module):
         positions = positions.to(torch.int64).contiguous()
         cos_sin_cache = self.rotary.cos_sin_cache
         context = get_forward_context()
-        backend = context.attention_backend
+        backend = cast("DsaAttentionBackend", context.attention_backend)
         metadata = context.metadata
         self._prepare_dsa_forward(backend, metadata, positions)
         cp_ctx = self._build_cp_context(backend, metadata, positions)
@@ -1825,59 +1763,44 @@ class DeepseekV4Model(_DeepseekV4ForwardSetup, nn.Module):
             positions = cp_ctx.local_positions
         aux_hidden_buffer = self.aux_hidden_capture.create_buffer(hidden)
         hidden = hidden.unsqueeze(1).expand(-1, self.cfg.hc_mult, -1).contiguous()
-        residual: torch.Tensor | None = None
-        select_layer_rope = getattr(backend, "select_dsa_layer_rope", None)
-        if self.layers and select_layer_rope is None:
-            raise RuntimeError("DeepSeek-V4 requires select_dsa_layer_rope")
         for layer_id, layer in enumerate(self.layers):
-            compress_ratio = self.cfg.compress_ratios[layer_id] if layer_id < len(self.cfg.compress_ratios) else 1
-            if compress_ratio == 4:
-                layer_cos_sin_cache = self.compress_rotary_c4.cos_sin_cache
-            elif compress_ratio == 128:
-                layer_cos_sin_cache = self.compress_rotary_c128.cos_sin_cache
+            compress_ratio = self.cfg.compress_ratios[layer_id]
+            if compress_ratio in (4, 128):
+                layer_cos_sin_cache = self.compress_rotary.cos_sin_cache
             else:
                 layer_cos_sin_cache = cos_sin_cache
             # The C++ model updates DSAMetadata::cos/sin for every layer before
             # entering the decoder. Layer 2 is the first C4 layer and must not
             # reuse the ratio-1 RoPE table selected during metadata preparation.
-            select_layer_rope(layer_id, layer_cos_sin_cache, metadata)
-            hidden, residual = layer(
-                hidden,
-                residual,
-                positions,
-                layer_cos_sin_cache,
-                input_ids,
-            )
+            backend.select_dsa_layer_rope(layer_id, layer_cos_sin_cache, metadata)
+            hidden = layer(hidden, positions, layer_cos_sin_cache, input_ids)
             self.aux_hidden_capture.capture_layer(layer_id, hidden, None, aux_hidden_buffer)
             record_layer_event(layer_id)
         if cp_ctx is not None and cp_ctx.enabled():
             hidden = cp_ctx.gather_restore(hidden)
             if aux_hidden_buffer is not None:
                 aux_hidden_buffer = cp_ctx.gather_restore(aux_hidden_buffer)
-        if aux_hidden_buffer is None and self.cfg.capture_pre_hc_head:
+        if aux_hidden_buffer is None and self.capture_pre_hc_head:
             aux_hidden_buffer = hidden.flatten(1)
         # hc_head: merge the hc_mult streams back into a single hidden vector.
-        merged = self._hc_head(residual if residual is not None else hidden)
-        hidden = self.norm(merged, None)
+        hidden = self.norm(self._hc_head(hidden))
         return self.aux_hidden_capture.finalize(hidden, aux_hidden_buffer)
 
 
 class DeepseekV4ForCausalLM(PyModelBase):
     """DeepSeek-V4 causal LM driven by the C++ PyCausalLM bridge."""
 
-    def __init__(self, config: dict) -> None:
+    def __init__(self, config: dict[str, Any], parallel_config: dict[str, Any], device: torch.device) -> None:
         super().__init__()
-        self.cfg = DeepseekV4Config.from_dict(config)
-        dtype = self.resolve_dtype(config.get("dtype") or config.get("torch_dtype"))
-        device = torch.device(config.get("device", "npu:0"))
-        self.model = DeepseekV4Model(self.cfg, dtype, device)
+        self.cfg = DeepseekV4Config.from_dict(config, parallel_config)
+        self.model = DeepseekV4Model(self.cfg, device)
         tp = self.cfg.tp_size
         self.lm_head = ColumnParallelLinear(
             self.cfg.hidden_size,
             self.cfg.vocab_size // tp,
             tp,
             gather_output=True,
-            dtype=dtype,
+            dtype=self.cfg.dtype,
             device=device,
         )
 
@@ -2029,7 +1952,7 @@ class DeepseekV4ForCausalLM(PyModelBase):
         else:
             self._load_dsv4_dense_mlp(loader, checkpoint_prefix, parameter_prefix, mlp)
 
-    def load_weights(self, state_dicts, tp_rank: int, tp_size: int) -> None:
+    def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
         cfg = self.cfg
         loader = W8A8WeightLoader(
             self,
@@ -2430,10 +2353,4 @@ class DeepseekV4ForCausalLM(PyModelBase):
                     pm + "mlp.shared_experts.down_proj.weight_offset",
                     loader.get_tensor(se + shared_down_name + ".weight_offset"),
                 )
-            # NOTE: shared_experts.{gate_up,down}_proj.process_weights_after_loading
-            # is NOT called here. It is called exactly once via
-            # DeepseekV4MoE.process_weights_after_loading (line ~816) at the end of
-            # the per-layer load loop (load_weights line ~1187). Calling it here
-            # too would transpose the weight twice (process_weights is not
-            # idempotent), leaving it in [out, in] layout and tripping quant_matmul
-            # "x1 dim[-1] must match x2 dim[-2], got 4096 vs 512".
+            # The per-layer post-load step transposes the shared weights once.

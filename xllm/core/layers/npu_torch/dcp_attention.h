@@ -23,7 +23,7 @@ class ProcessGroup;
 
 namespace layer {
 
-struct AttentionMetadata;
+class AttentionMetadata;
 
 // Replicated-GQA attention with cache pages striped across the DCP group.
 // The caller validates that group members own the same KV head.

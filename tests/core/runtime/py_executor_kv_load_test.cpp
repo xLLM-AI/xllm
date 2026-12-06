@@ -22,7 +22,6 @@ limitations under the License.
 #include <vector>
 
 #include "core/framework/config/execution_config.h"
-#include "core/framework/config/kv_cache_config.h"
 #include "core/framework/parallel_state/process_group.h"
 #include "core/layers/common/attention_metadata.h"
 #include "core/platform/layer_synchronizer.h"
@@ -69,13 +68,9 @@ class TestLoadSynchronizer final : public LayerSynchronizer {
 TEST(PyExecutorKVLoadTest, PrefillWaitsAtConsumersAndGraphKeepsCompositeFence) {
   py::gil_scoped_acquire gil;
   ExecutionConfig& execution_config = ExecutionConfig::get_instance();
-  KVCacheConfig& cache_config = KVCacheConfig::get_instance();
   const ExecutionConfig previous_execution_config = execution_config;
-  const KVCacheConfig previous_cache_config = cache_config;
-  ScopeGuard restore_config([&] {
-    execution_config = previous_execution_config;
-    cache_config = previous_cache_config;
-  });
+  ScopeGuard restore_config(
+      [&] { execution_config = previous_execution_config; });
   py::dict scope;
   scope["torch"] = py::module_::import("torch");
   const torch::Tensor ready = torch::zeros({3});
@@ -86,17 +81,14 @@ import types
 import unittest.mock
 
 class TestModel:
-    def __init__(self, config: dict) -> None:
-        pass
     def eval(self) -> "TestModel":
         return self
 
 class TestExecutor:
     requires_input_batch_metadata = False
-    def __init__(self, model: object, config: dict, *args: object) -> None:
+    def __init__(self, model, config, parallel_config):
         self.supports_layerwise_kv_load = layerwise
-        executor_configs.append(config.copy())
-        executor_limits.append(args[1])
+        executor_configs.append(config)
     def bind_kv_caches(self, caches: object) -> None:
         pass
     def execute(self, tokens: torch.Tensor, positions: torch.Tensor,
@@ -117,9 +109,8 @@ class TestExecutor:
         return tokens.float().view(-1, 1) + ready[0]
 
 executor_configs = []
-executor_limits = []
 registry = types.ModuleType('xllm.python.registry')
-registry.get_model_class = lambda name: TestModel
+registry.create_model = lambda name, model_config, parallel_config, device, runtime_config: TestModel()
 executor_module = types.ModuleType('xllm.python.model_executor.executor')
 executor_module.ModelExecutor = TestExecutor
 patch = unittest.mock.patch.dict(sys.modules, {
@@ -146,9 +137,8 @@ patch.__enter__()
     ModelContext context(
         parallel, args, QuantArgs(), torch::TensorOptions().device(device));
     PyCausalLM model(context, "test_reload");
-    py::dict model_config = model.config_dict().cast<py::dict>();
+    py::dict model_config = model.model_config().cast<py::dict>();
     model_config["enable_graph_mode_decode_no_padding"] = true;
-    model_config["enable_prefix_cache"] = true;
     model_config["enable_graph_mm_encoder"] = true;
     model_config["mm_encoder_graph_capture_shapes"] = 77;
     std::vector<KVCache> caches;
@@ -156,12 +146,10 @@ patch.__enter__()
       scope["layerwise"] = layerwise;
       execution_config.enable_graph_mm_encoder(!layerwise)
           .mm_encoder_graph_capture_shapes(99);
-      cache_config.enable_prefix_cache(!layerwise);
       const int32_t capture_shapes = layerwise ? 3 : 0;
       runtime::Options options;
       options.enable_graph_mode_decode_no_padding(layerwise)
           .acl_graph_decode_batch_size_limit(layerwise ? 3 : 7)
-          .enable_prefix_cache(layerwise)
           .enable_graph_mm_encoder(layerwise)
           .mm_encoder_graph_capture_shapes(capture_shapes);
       PyExecutorImpl executor(&model, args, device, options);
@@ -172,26 +160,22 @@ patch.__enter__()
                                   .cast<py::dict>();
       EXPECT_EQ(config["enable_graph_mode_decode_no_padding"].cast<bool>(),
                 layerwise);
-      EXPECT_EQ(config["enable_prefix_cache"].cast<bool>(), layerwise);
       EXPECT_EQ(config["enable_graph_mm_encoder"].cast<bool>(), layerwise);
       EXPECT_EQ(config["mm_encoder_graph_capture_shapes"].cast<int32_t>(),
                 capture_shapes);
       EXPECT_TRUE(
           model_config["enable_graph_mode_decode_no_padding"].cast<bool>());
-      EXPECT_TRUE(model_config["enable_prefix_cache"].cast<bool>());
       EXPECT_TRUE(model_config["enable_graph_mm_encoder"].cast<bool>());
       EXPECT_EQ(model_config["mm_encoder_graph_capture_shapes"].cast<int32_t>(),
                 77);
-      EXPECT_EQ(scope["executor_limits"]
-                    .cast<py::list>()[layerwise ? 1 : 0]
-                    .cast<int32_t>(),
+      EXPECT_EQ(config["acl_graph_decode_batch_size_limit"].cast<int32_t>(),
                 layerwise ? 3 : 7);
       for (bool graph : {false, true}) {
         ready.zero_();
         auto load = std::make_shared<TestLoadSynchronizer>(ready);
         LlmModelParams storage;
         storage.attn_metadata = std::make_shared<layer::AttentionMetadata>();
-        storage.attn_metadata->is_prefill = true;
+        storage.attn_metadata->batch_forward_type = BatchForwardType::PREFILL;
         storage.parallel.layer_wise_load_synchronizer = load;
         storage.parallel.layers_per_event = 1;
         storage.enable_graph = graph;
@@ -207,22 +191,18 @@ patch.__enter__()
       }
     }
     execution_config.enable_graph_mm_encoder(true);
-    cache_config.enable_prefix_cache(true);
     runtime::Options offline_options;
     offline_options.enable_offline_inference(true)
-        .enable_prefix_cache(false)
         .enable_graph_mm_encoder(true)
         .mm_encoder_graph_capture_shapes(4);
     PyExecutorImpl offline_executor(&model, args, device, offline_options);
     const py::dict offline_config =
         scope["executor_configs"].cast<py::list>()[2].cast<py::dict>();
     EXPECT_FALSE(offline_config["enable_graph_mm_encoder"].cast<bool>());
-    EXPECT_FALSE(offline_config["enable_prefix_cache"].cast<bool>());
     EXPECT_EQ(offline_config["mm_encoder_graph_capture_shapes"].cast<int32_t>(),
               4);
     EXPECT_TRUE(model_config["enable_graph_mm_encoder"].cast<bool>());
     EXPECT_TRUE(execution_config.enable_graph_mm_encoder());
-    EXPECT_TRUE(cache_config.enable_prefix_cache());
     EXPECT_EQ(execution_config.mm_encoder_graph_capture_shapes(), 99);
   }
   scope["patch"].attr("__exit__")(py::none(), py::none(), py::none());

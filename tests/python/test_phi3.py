@@ -23,6 +23,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from tests.python.model_config_test_utils import split_parallel_config
 from tests.python.phi3_test_utils import StateDict as _StateDict
 from xllm.python import registry
 from xllm.python.models.phi3 import Phi3Config, Phi3ForCausalLM
@@ -38,14 +39,13 @@ _CONFIG = {
     "vocab_size": 16,
     "max_position_embeddings": 32,
     "sliding_window": 8,
-    "device": "cpu",
     "dtype": "float32",
 }
 
 
 def _checkpoint() -> dict[str, torch.Tensor]:
     # Derive only destination names from the model, not the shard expectations.
-    model = Phi3ForCausalLM(_CONFIG)
+    model = Phi3ForCausalLM(*split_parallel_config(_CONFIG), torch.device("cpu"))
     return {
         name: torch.arange(parameter.numel(), dtype=torch.float32).reshape(parameter.shape)
         for name, parameter in model.named_parameters()
@@ -68,7 +68,9 @@ def test_registry_rejects_unvalidated_npu_before_import(monkeypatch: pytest.Monk
 
 
 def test_normalized_engine_dimensions_override_generic_defaults() -> None:
-    cfg = Phi3Config.from_dict({**_CONFIG, "n_heads": 2, "n_kv_heads": 2, "n_layers": 3, "head_dim": 4})
+    cfg = Phi3Config.from_dict(
+        *split_parallel_config({**_CONFIG, "n_heads": 2, "n_kv_heads": 2, "n_layers": 3, "head_dim": 4})
+    )
     assert (cfg.num_attention_heads, cfg.num_key_value_heads, cfg.num_hidden_layers, cfg.head_dim) == (2, 2, 3, 4)
 
 
@@ -96,7 +98,7 @@ def test_normalized_engine_dimensions_override_generic_defaults() -> None:
 )
 def test_rejects_unsupported_configuration(changes: dict[str, object], message: str) -> None:
     with pytest.raises(ValueError, match=message):
-        Phi3Config.from_dict({**_CONFIG, **changes})
+        Phi3Config.from_dict(*split_parallel_config({**_CONFIG, **changes}))
 
 
 @pytest.mark.parametrize("rank", [0, 1])
@@ -106,8 +108,8 @@ def test_production_loader_shards_each_fused_group_and_endpoints(rank: int) -> N
     # Reverse order and split across shards: loading must not depend on file order.
     items = list(reversed(tensors.items()))
     shards = [_StateDict(dict(items[::2])), _StateDict(dict(items[1::2]))]
-    model = Phi3ForCausalLM({**_CONFIG, "tp_size": 2, "tp_rank": rank})
-    model.load_weights(shards, rank, 2)
+    model = Phi3ForCausalLM(*split_parallel_config({**_CONFIG, "tp_size": 2, "tp_rank": rank}), torch.device("cpu"))
+    model.load_weights(shards)
     for name, parameter in model.named_parameters():
         source = tensors[name]
         if name.endswith("qkv_proj.weight"):
@@ -130,16 +132,16 @@ def test_production_loader_shards_each_fused_group_and_endpoints(rank: int) -> N
 
 def test_tp1_consumes_every_weight_exactly() -> None:
     tensors = _checkpoint()
-    model = Phi3ForCausalLM(_CONFIG)
-    model.load_weights([_StateDict(tensors)], 0, 1)
+    model = Phi3ForCausalLM(*split_parallel_config(_CONFIG), torch.device("cpu"))
+    model.load_weights([_StateDict(tensors)])
     for name, parameter in model.named_parameters():
         torch.testing.assert_close(parameter, tensors[name], rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("failure", ["missing", "extra", "shape", "dtype", "duplicate", "topology"])
+@pytest.mark.parametrize("failure", ["missing", "extra", "shape", "dtype", "duplicate"])
 def test_loader_rejects_bad_checkpoint_before_modifying_parameters(failure: str) -> None:
     tensors = _checkpoint()
-    model = Phi3ForCausalLM(_CONFIG)
+    model = Phi3ForCausalLM(*split_parallel_config(_CONFIG), torch.device("cpu"))
     for parameter in model.parameters():
         parameter.data.fill_(42)
     shards = [_StateDict(copy.copy(tensors))]
@@ -156,13 +158,11 @@ def test_loader_rejects_bad_checkpoint_before_modifying_parameters(failure: str)
     elif failure == "dtype":
         shards[0].tensors[key] = tensors[key].to(torch.int32)
         message = re.escape(key) + ": expected floating-point"
-    elif failure == "duplicate":
+    else:
         shards.append(_StateDict({key: tensors[key]}))
         message = re.escape(key) + ": duplicate"
-    else:
-        message = "topology"
     with pytest.raises(ValueError, match=message):
-        model.load_weights(shards, 0, 2 if failure == "topology" else 1)
+        model.load_weights(shards)
     for parameter in model.parameters():
         assert torch.all(parameter == 42)
 
@@ -171,4 +171,4 @@ def test_loader_rejects_bad_checkpoint_before_modifying_parameters(failure: str)
 @pytest.mark.parametrize("value", [0, -1, float("nan"), float("inf"), "invalid", True])
 def test_rejects_invalid_numerical_parameters(field: str, value: object) -> None:
     with pytest.raises(ValueError, match=field):
-        Phi3Config.from_dict({**_CONFIG, field: value})
+        Phi3Config.from_dict(*split_parallel_config({**_CONFIG, field: value}))

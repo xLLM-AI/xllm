@@ -21,13 +21,14 @@ limitations under the License.
 
 #include <algorithm>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "core/framework/config/eplb_config.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/kernel_config.h"
 #include "core/framework/config/model_config.h"
-#include "core/framework/config/speculative_config.h"
+#include "core/framework/model/model_args.h"
 #include "core/framework/model/model_output.h"
 #include "core/framework/model/model_type.h"
 #include "core/framework/model_loader/model_loader.h"
@@ -49,62 +50,45 @@ namespace py = pybind11;
 
 namespace xllm {
 
-namespace detail {
-
-int64_t python_mega_moe_max_num_tokens_per_rank(
-    int64_t max_seqs_per_batch,
-    int64_t num_decode_tokens_per_req,
-    int64_t dp_size) {
-  CHECK_GT(max_seqs_per_batch, 0);
-  CHECK_GT(dp_size, 0);
-
-  // Graph pads sequences before expanding speculative rows; eager also keeps
-  // one dummy row on each empty DP rank. The fixed buffer must cover both.
-  return std::max(
-      util::align_up(max_seqs_per_batch, dp_size) * num_decode_tokens_per_req,
-      max_seqs_per_batch * num_decode_tokens_per_req + dp_size - 1);
-}
-
-}  // namespace detail
-
 PyCausalLM::PyCausalLM(const ModelContext& context,
                        std::string python_model_name)
-    : model_args_(context.get_model_args()),
-      python_model_name_(std::move(python_model_name)),
-      options_(context.get_tensor_options()),
-      device_(context.get_tensor_options().device()),
-      enable_mla_(context.get_model_args().enable_mla()) {
+    : options_(context.get_tensor_options()) {
   ensure_python_interpreter();
 
+  const ModelArgs& model_args = context.get_model_args();
+  const std::string& model_type = model_args.model_type();
+  const auto& execution_config = ExecutionConfig::get_instance();
+  const torch::Device model_device = device();
   const ParallelArgs& parallel_args = context.get_parallel_args();
   tp_group_ = parallel_args.tp_group_;
-  cp_size_ = parallel_args.cp_size();
-  cp_rank_ = parallel_args.cp_rank();
-  layerwise_split_size_ = parallel_args.layerwise_split_size();
-  kv_split_size_ = parallel_args.kv_split_size_effective();
-  kv_split_rank_ = parallel_args.kv_split_rank();
+  const int64_t cp_size = parallel_args.cp_size();
+  const int64_t cp_rank = parallel_args.cp_rank();
+  const int64_t layerwise_split_size = parallel_args.layerwise_split_size();
+  int64_t layerwise_split_rank = 0;
+  const int64_t kv_split_size = parallel_args.kv_split_size_effective();
   // tp_group_ and cp_group_ are already the final, orthogonally-split groups:
   // the collective communicator narrows tp_group_ to world/(dp*cp) and builds a
   // separate cp_group_ over the cp-strided ranks. Read each dimension from its
   // own group instead of carving CP back out of tp_group_. TP and CP are
   // orthogonal: a rank can shard both attention heads (TP) and sequence tokens
   // (CP) at once, so both dimensions may be > 1 simultaneously.
-  tp_size_ = (tp_group_ != nullptr) ? tp_group_->world_size() : 1;
-  tp_rank_ = (tp_group_ != nullptr) ? tp_group_->rank() : 0;
+  const int64_t tp_size = (tp_group_ != nullptr) ? tp_group_->world_size() : 1;
+  const int64_t tp_rank = (tp_group_ != nullptr) ? tp_group_->rank() : 0;
   dp_group_ = parallel_args.dp_local_process_group_;
-  dp_size_ = (dp_group_ != nullptr) ? dp_group_->world_size() : 1;
-  dp_rank_ = (dp_group_ != nullptr) ? dp_group_->rank() : 0;
-  ep_size_ = parallel_args.ep_size();
+  const int64_t dp_size = (dp_group_ != nullptr) ? dp_group_->world_size() : 1;
+  const int64_t dp_rank = (dp_group_ != nullptr) ? dp_group_->rank() : 0;
+  const int64_t ep_size = parallel_args.ep_size();
+  int64_t ep_rank = 0;
 
   CHECK(parallel_args.moe_tp_group_ != nullptr);
   moe_tp_group_ = parallel_args.moe_tp_group_;
-  if (ep_size_ > 1) {
+  if (ep_size > 1) {
     CHECK(parallel_args.moe_ep_group_ != nullptr);
     moe_ep_group_ = parallel_args.moe_ep_group_;
-    ep_rank_ = moe_ep_group_->rank();
+    ep_rank = moe_ep_group_->rank();
   }
-  moe_tp_size_ = moe_tp_group_->world_size();
-  moe_tp_rank_ = moe_tp_group_->rank();
+  const int64_t moe_tp_size = moe_tp_group_->world_size();
+  const int64_t moe_tp_rank = moe_tp_group_->rank();
   const EplbWorkerConfig& eplb_config = parallel_args.eplb_worker_config();
   if (eplb_config.enabled) {
     CHECK(parallel_args.eplb_group_ != nullptr)
@@ -120,27 +104,12 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
 
 #if defined(USE_NPU)
   const auto& kernel_config = KernelConfig::get_instance();
-  const std::string& model_type = model_args_.model_type();
-  const bool is_qwen3_5_mega_moe_model =
-      model_type == "qwen3_5_moe" || model_type == "qwen3_5_moe_text";
   const bool enable_glm_mega_moe =
       kernel_config.enable_mega_moe() && model_type == "glm_moe_dsa" &&
-      ep_size_ > 1 &&
-      EPLBConfig::get_instance().expert_parallel_degree() == 2 &&
+      ep_size > 1 && EPLBConfig::get_instance().expert_parallel_degree() == 2 &&
       !eplb_config.enabled;
   const bool enable_qwen3_5_mega_moe =
-      kernel_config.enable_mega_moe() && is_qwen3_5_mega_moe_model;
-  if (enable_qwen3_5_mega_moe) {
-    CHECK_GT(tp_size_, 1)
-        << "Qwen3.5 MegaMoe token ownership requires attention TP > 1.";
-    CHECK_GT(dp_size_, 1) << "Qwen3.5 MegaMoe token ownership requires DP > 1.";
-    CHECK_EQ(cp_size_, 1)
-        << "Qwen3.5 MegaMoe token ownership requires CP == 1.";
-    CHECK_EQ(moe_tp_size_, 1)
-        << "Qwen3.5 MegaMoe token ownership requires MoE TP == 1.";
-    CHECK_EQ(ep_size_, parallel_args.world_size())
-        << "Qwen3.5 MegaMoe token ownership requires EP == world size.";
-  }
+      kernel_config.enable_mega_moe() && is_qwen3_5_moe_family(model_type);
   const bool enable_mega_moe = enable_glm_mega_moe || enable_qwen3_5_mega_moe;
   if (enable_mega_moe) {
     CHECK(kernel::has_mega_moe()) << "Python MegaMoE requires aclnnMegaMoe.";
@@ -148,23 +117,23 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
     comm_spec.group_name = moe_ep_group_->hccl_comm_name(/*init_comm=*/true);
     comm_spec.hccl_comm = moe_ep_group_->hccl_comm();
     comm_spec.ep_world_size = moe_ep_group_->world_size();
-    comm_spec.device_index = device_.index();
+    comm_spec.device_index = model_device.index();
     const ModelBatchLimits& batch_limits = context.batch_limits();
     const int32_t num_decode_tokens_per_req =
         context.num_decode_tokens_per_req();
     if (enable_qwen3_5_mega_moe) {
-      CHECK_GT(batch_limits.max_tokens_per_batch, 0);
-      CHECK_GT(batch_limits.max_seqs_per_batch, 0);
       comm_spec.max_num_tokens_per_rank = std::max<int64_t>(
           batch_limits.max_tokens_per_batch,
           static_cast<int64_t>(batch_limits.max_seqs_per_batch) *
               num_decode_tokens_per_req);
     } else {
-      comm_spec.max_num_tokens_per_rank =
-          detail::python_mega_moe_max_num_tokens_per_rank(
-              static_cast<int64_t>(batch_limits.max_seqs_per_batch),
-              num_decode_tokens_per_req,
-              dp_size_);
+      const int64_t max_seqs = batch_limits.max_seqs_per_batch;
+      CHECK_GT(max_seqs, 0);
+      // Graph pads before expanding speculative rows; eager pads each empty DP
+      // rank.
+      comm_spec.max_num_tokens_per_rank = std::max(
+          util::align_up(max_seqs, dp_size) * num_decode_tokens_per_req,
+          max_seqs * num_decode_tokens_per_req + dp_size - 1);
     }
     mega_moe_comm_resource_ =
         moe_ep_group_->acquire_mega_moe_comm_resource(comm_spec);
@@ -174,198 +143,157 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
 #endif
 
   py::gil_scoped_acquire gil;
-  const bool is_deepseek_v4 = model_args_.model_type() == "deepseek_v4" ||
-                              model_args_.model_type() == "deepseek_v41";
+  const bool is_deepseek_v4 =
+      model_type == "deepseek_v4" || model_type == "deepseek_v41";
   const bool needs_python_process_group =
-      !is_deepseek_v4 || dp_size_ > 1 || cp_size_ > 1;
+      !is_deepseek_v4 || dp_size > 1 || cp_size > 1;
   if (needs_python_process_group) {
-    py::object init_process_group =
-        py::module_::import("xllm.python.distributed")
-            .attr("init_process_group");
+    const py::object init_group =
+        py::module_::import(/*name=*/"xllm.python.distributed")
+            .attr(/*key=*/"init_process_group");
     CHECK(!parallel_args.python_rendezvous_host_.empty());
     CHECK_GT(parallel_args.python_rendezvous_port_, 0);
     const int32_t global_rank = parallel_args.rank();
     const int32_t global_world_size = parallel_args.world_size();
-    if (!is_deepseek_v4 && tp_size_ > 1) {
-      init_process_group("tp",
-                         parallel_args.python_rendezvous_host_,
-                         parallel_args.python_rendezvous_port_,
-                         tp_rank_,
-                         tp_size_,
-                         c10::str(device_),
-                         global_rank,
-                         global_world_size,
-                         global_rank / tp_size_);
+    const std::string device_name = c10::str(model_device);
+    const auto init_process_group = [&](const char* group_name,
+                                        int64_t rank,
+                                        int64_t size,
+                                        std::optional<int64_t> stride =
+                                            std::nullopt) {
+      init_group(group_name,
+                 parallel_args.python_rendezvous_host_,
+                 parallel_args.python_rendezvous_port_,
+                 rank,
+                 size,
+                 device_name,
+                 global_rank,
+                 global_world_size,
+                 stride);
+    };
+    if (!is_deepseek_v4 && tp_size > 1) {
+      init_process_group(/*group_name=*/"tp", tp_rank, tp_size);
     }
-    if (dp_size_ > 1) {
-      init_process_group("dp",
-                         parallel_args.python_rendezvous_host_,
-                         parallel_args.python_rendezvous_port_,
-                         dp_rank_,
-                         dp_size_,
-                         c10::str(device_),
-                         global_rank,
-                         global_world_size,
-                         global_rank % (global_world_size / dp_size_));
+    if (dp_size > 1) {
+      init_process_group(/*group_name=*/"dp", dp_rank, dp_size);
     }
-    if (!is_deepseek_v4 && moe_tp_size_ > 1) {
-      init_process_group("moe_tp",
-                         parallel_args.python_rendezvous_host_,
-                         parallel_args.python_rendezvous_port_,
-                         moe_tp_rank_,
-                         moe_tp_size_,
-                         c10::str(device_),
-                         global_rank,
-                         global_world_size,
-                         global_rank / moe_tp_size_);
+    if (!is_deepseek_v4 && moe_tp_size > 1) {
+      init_process_group(/*group_name=*/"moe_tp", moe_tp_rank, moe_tp_size);
     }
-    if (!is_deepseek_v4 && ep_size_ > 1) {
-      init_process_group("moe_ep",
-                         parallel_args.python_rendezvous_host_,
-                         parallel_args.python_rendezvous_port_,
-                         ep_rank_,
-                         ep_size_,
-                         c10::str(device_),
-                         global_rank,
-                         global_world_size,
-                         global_rank % moe_tp_size_);
+    if (!is_deepseek_v4 && ep_size > 1) {
+      init_process_group(/*group_name=*/"moe_ep", ep_rank, ep_size);
     }
-    if (cp_size_ > 1) {
-      const int32_t cp_group_index =
-          (global_rank / (cp_size_ * tp_size_)) * tp_size_ +
-          global_rank % tp_size_;
-      init_process_group("cp",
-                         parallel_args.python_rendezvous_host_,
-                         parallel_args.python_rendezvous_port_,
-                         cp_rank_,
-                         cp_size_,
-                         c10::str(device_),
-                         global_rank,
-                         global_world_size,
-                         cp_group_index,
-                         tp_size_);
+    if (cp_size > 1) {
+      init_process_group(/*group_name=*/"cp", cp_rank, cp_size, tp_size);
     }
-    const int32_t kv_split_size = parallel_args.kv_split_size_effective();
-    const bool is_glm_dsa = is_glm5_2_family(model_args_.model_type());
-    if (!is_deepseek_v4 && (cp_size_ == 1 || is_glm_dsa) && kv_split_size > 1) {
+    if (!is_deepseek_v4 && (cp_size == 1 || is_glm5_2_family(model_type)) &&
+        kv_split_size > 1) {
       const parallel_state::ParallelTopology dcp_topology(global_rank,
                                                           global_world_size,
-                                                          dp_size_,
-                                                          ep_size_,
-                                                          cp_size_,
+                                                          dp_size,
+                                                          ep_size,
+                                                          cp_size,
                                                           kv_split_size);
       const auto& dcp = dcp_topology.dcp();
-      const int32_t dcp_group_stride = dcp.ranks[1] - dcp.ranks[0];
-      init_process_group("dcp",
-                         parallel_args.python_rendezvous_host_,
-                         parallel_args.python_rendezvous_port_,
-                         dcp.rank,
-                         kv_split_size,
-                         c10::str(device_),
-                         global_rank,
-                         global_world_size,
-                         dcp.index,
-                         dcp_group_stride);
+      init_process_group(
+          /*group_name=*/"dcp",
+          dcp.rank,
+          kv_split_size,
+          dcp.ranks[1] - dcp.ranks[0]);
     }
-    if (!is_deepseek_v4 && layerwise_split_size_ > 1) {
-      CHECK_EQ(tp_size_ % layerwise_split_size_, 0)
-          << "layerwise_split_size must divide Python attention TP size";
-      const int32_t layerwise_group_index =
-          (global_rank / tp_size_) * (tp_size_ / layerwise_split_size_) +
-          tp_rank_ / layerwise_split_size_;
-      layerwise_split_rank_ = tp_rank_ % layerwise_split_size_;
-      init_process_group("layerwise",
-                         parallel_args.python_rendezvous_host_,
-                         parallel_args.python_rendezvous_port_,
-                         layerwise_split_rank_,
-                         layerwise_split_size_,
-                         c10::str(device_),
-                         global_rank,
-                         global_world_size,
-                         layerwise_group_index);
+    if (!is_deepseek_v4 && layerwise_split_size > 1) {
+      layerwise_split_rank = tp_rank % layerwise_split_size;
+      init_process_group(
+          /*group_name=*/"layerwise",
+          layerwise_split_rank,
+          layerwise_split_size);
     }
   }
+  const std::string& configured_name =
+      python_model_name.empty() ? model_type : python_model_name;
   const std::string module_name =
-      python_model_name_.empty()
-          ? (context.get_model_args().model_type().empty()
-                 ? std::string("Qwen3ForCausalLM")
-                 : context.get_model_args().model_type())
-          : python_model_name_;
+      configured_name.empty() ? "Qwen3ForCausalLM" : configured_name;
   py::module_ registry = py::module_::import("xllm.python.registry");
-  py::object model_cls = registry.attr("get_model_class")(py::str(module_name));
-  config_dict_ = build_config_dict(context);
-  py_model_ = model_cls(config_dict_);
-  py_model_.attr("eval")();
+  py::dict model_config;
+  PyDictVisitor model_visitor(model_config);
+  visit_properties(model_args, model_visitor);
+  model_config.attr(/*key=*/"pop")(/*key=*/"max_concurrent_prefills_per_dp");
+  model_config["dtype"] = options_.dtype().toScalarType();
+  model_config["model_path"] = context.get_model_path();
+  model_config["num_decode_tokens_per_req"] =
+      context.num_decode_tokens_per_req();
+  model_config["requires_kpool_tail_cache"] =
+      uses_compressed_kpool_tail_cache(model_args);
+  py::dict parallel_config;
+  parallel_config["world_size"] = parallel_args.world_size();
+  parallel_config["tp_size"] = tp_size;
+  parallel_config["tp_rank"] = tp_rank;
+  parallel_config["dp_size"] = dp_size;
+  parallel_config["dp_rank"] = dp_rank;
+  parallel_config["cp_size"] = cp_size;
+  parallel_config["cp_rank"] = cp_rank;
+  parallel_config["ep_size"] = ep_size;
+  parallel_config["ep_rank"] = ep_rank;
+  parallel_config["moe_tp_size"] = moe_tp_size;
+  parallel_config["moe_tp_rank"] = moe_tp_rank;
+  parallel_config["kv_split_size"] = kv_split_size;
+  parallel_config["kv_split_rank"] = parallel_args.kv_split_rank();
+  parallel_config["layerwise_split_size"] = layerwise_split_size;
+  parallel_config["layerwise_split_rank"] = layerwise_split_rank;
+  py::dict constructor_config = model_config.attr(/*key=*/"copy")();
+  constructor_config["use_ctc"] = ModelConfig::get_instance().use_ctc();
+  constructor_config["enable_dsa_multi_stream"] =
+      execution_config.enable_dsa_multi_stream();
+  constructor_config["enable_eplb"] = eplb_config.enabled;
+  constructor_config["enable_attn_dp_weight_sharding"] =
+      execution_config.enable_attn_dp_weight_sharding();
+#if defined(USE_NPU)
+  const auto& flash_comm1_options = context.get_flash_comm1_options();
+  constructor_config["enable_flashcomm1"] =
+      flash_comm1_options.enable_flashcomm1;
+  constructor_config["flashcomm1_min_prefill_tokens"] =
+      flash_comm1_options.min_prefill_tokens;
+  constructor_config["enable_mmrs_fusion"] =
+      flash_comm1_options.enable_mmrs_fusion;
+  constructor_config["mmrs_comm_mode"] = flash_comm1_options.mmrs_comm_mode;
+  constructor_config["enable_fused_mc2"] = kernel_config.enable_fused_mc2() > 0;
+  if (is_glm5_next_target_model_type(model_args.model_type())) {
+    parallel_config["expert_parallel_degree"] =
+        EPLBConfig::get_instance().expert_parallel_degree();
+  }
+  if (mega_moe_comm_resource_ != nullptr) {
+    constructor_config["enable_mega_moe"] = true;
+    constructor_config["mega_moe_context"] =
+        mega_moe_comm_resource_->context_tensor();
+    constructor_config["mega_moe_ccl_buffer_size"] =
+        mega_moe_comm_resource_->ccl_buffer_size();
+    constructor_config["mega_moe_num_max_tokens_per_rank"] =
+        mega_moe_comm_resource_->max_num_tokens_per_rank();
+  }
+#endif
+  py_model_ = registry.attr(/*key=*/"get_model_class")(module_name)(
+      constructor_config, parallel_config, model_device);
+  if (model_type == "deepseek_v4" && !context.is_draft_engine() &&
+      context.num_speculative_tokens() > 0) {
+    py_model_.attr(/*key=*/"model").attr(/*key=*/"capture_pre_hc_head") = true;
+  }
+  model_config_ = std::move(model_config);
+  parallel_config_ = std::move(parallel_config);
+  py_model_.attr(/*key=*/"eval")();
 }
 
 PyCausalLM::~PyCausalLM() {
   clear_python_object(py_model_);
-  clear_python_object(config_dict_);
+  clear_python_object(model_config_);
+  clear_python_object(parallel_config_);
 }
 
-py::dict PyCausalLM::build_config_dict(const ModelContext& context) const {
-  const auto& parallel_args = context.get_parallel_args();
-  py::dict d;
-  PyDictVisitor visitor(d);
-  visit_properties(model_args_, visitor);
-  const bool is_draft_engine = context.is_draft_engine();
-  if (is_draft_engine && SpeculativeConfig::is_dflash2_algorithm(
-                             context.speculative_algorithm())) {
-    d["num_decode_tokens_per_req"] = context.num_decode_tokens_per_req();
-  }
-  d["capture_pre_hc_head"] =
-      !is_draft_engine && context.num_speculative_tokens() > 0;
-  visit_properties(parallel_args, visitor);
-  d["dtype"] = dtype_to_string(options_);
-  d["device"] = c10::str(device_);
-  const EplbWorkerConfig& eplb_config = parallel_args.eplb_worker_config();
-  d["enable_eplb"] = eplb_config.enabled;
-  d["redundant_experts_num"] = eplb_config.redundant_experts_num;
-  d["eplb_use_decode_only_load"] = eplb_config.use_decode_only_load;
-  d["use_ctc"] = ModelConfig::get_instance().use_ctc();
-  // Checkpoint directory: python models use it to discover side-car files
-  // shipped with the weights (e.g. optional/quarot.safetensors).
-  d["model_path"] = ModelConfig::get_instance().model();
-  d["tp_size"] = tp_size_;
-  d["tp_rank"] = tp_rank_;
-  d["dp_size"] = dp_size_;
-  d["dp_rank"] = dp_rank_;
-  d["moe_tp_size"] = moe_tp_size_;
-  d["moe_tp_rank"] = moe_tp_rank_;
-  d["ep_size"] = ep_size_;
-  d["ep_rank"] = ep_rank_;
-  d["requires_kpool_tail_cache"] =
-      uses_compressed_kpool_tail_cache(model_args_);
-  // cp_size is a reflected ParallelArgs PROPERTY (already in d), but cp_rank is
-  // a derived member function, so pass it explicitly for the Python executor.
-  d["cp_rank"] = cp_rank_;
-  d["layerwise_split_rank"] = layerwise_split_rank_;
-  const ExecutionConfig& execution_config = ExecutionConfig::get_instance();
-  d["enable_dsa_multi_stream"] = execution_config.enable_dsa_multi_stream();
-  d["enable_attn_dp_weight_sharding"] =
-      execution_config.enable_attn_dp_weight_sharding();
-  d["enable_graph"] = execution_config.enable_graph();
-  d["python_graph_backend"] = execution_config.python_graph_backend();
+bool PyCausalLM::has_mega_moe() const {
 #if defined(USE_NPU)
-  const auto& flash_comm1_options = context.get_flash_comm1_options();
-  d["enable_flashcomm1"] = flash_comm1_options.enable_flashcomm1;
-  d["flashcomm1_min_prefill_tokens"] = flash_comm1_options.min_prefill_tokens;
-  d["enable_mmrs_fusion"] = flash_comm1_options.enable_mmrs_fusion;
-  d["mmrs_comm_mode"] = flash_comm1_options.mmrs_comm_mode;
-  d["enable_fused_mc2"] = KernelConfig::get_instance().enable_fused_mc2() > 0;
-  if (is_glm5_next_target_model_type(model_args_.model_type())) {
-    d["expert_parallel_degree"] =
-        EPLBConfig::get_instance().expert_parallel_degree();
-  }
-  if (mega_moe_comm_resource_ != nullptr) {
-    d["enable_mega_moe"] = true;
-    d["mega_moe_context"] = mega_moe_comm_resource_->context_tensor();
-    d["mega_moe_ccl_buffer_size"] = mega_moe_comm_resource_->ccl_buffer_size();
-    d["mega_moe_num_max_tokens_per_rank"] =
-        mega_moe_comm_resource_->max_num_tokens_per_rank();
-  }
+  return mega_moe_comm_resource_ != nullptr;
+#else
+  return false;
 #endif
-  return d;
 }
 
 void PyCausalLM::load_model(std::unique_ptr<ModelLoader> loader) {
@@ -380,9 +308,7 @@ void PyCausalLM::load_model(std::unique_ptr<ModelLoader> loader) {
         py::cast(PyStateDict(sd.get()), py::return_value_policy::move));
   }
 
-  py_model_.attr("load_weights")(py_state_dicts,
-                                 static_cast<int32_t>(tp_rank_),
-                                 static_cast<int32_t>(tp_size_));
+  py_model_.attr(/*key=*/"load_weights")(py_state_dicts);
 }
 
 ModelOutput PyCausalLM::forward(const torch::Tensor& tokens,

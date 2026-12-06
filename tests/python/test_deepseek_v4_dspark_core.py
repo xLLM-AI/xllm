@@ -47,11 +47,14 @@ def test_dspark_context_kv_writes_real_decoder_layer_cache(
             "model_type": "deepseek_v4_dspark",
             "n_layers": 1,
             "dspark_markov_rank": 4,
-        }
+            "dtype": torch.float32,
+        },
+        {},
     )
-    model = DeepseekV4DSparkModel(config, torch.float32, torch.device("cpu"))
-    model.main_proj = torch.nn.Linear(4, 4, bias=False)
-    model.main_proj.weight.data.copy_(torch.eye(4))
+    model = DeepseekV4DSparkModel(config, torch.device("cpu"))
+    main_proj = torch.nn.Linear(4, 4, bias=False)
+    main_proj.weight.data.copy_(torch.eye(4))
+    model.add_module("main_proj", main_proj)
     model.main_norm = torch.nn.Identity()
     attention = model.layers[0].self_attn
     attention.kv_proj = torch.nn.Linear(4, 4, bias=False)

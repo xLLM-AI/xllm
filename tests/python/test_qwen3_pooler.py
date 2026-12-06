@@ -17,6 +17,7 @@ from __future__ import annotations
 import pytest
 import torch
 
+from tests.python.model_config_test_utils import split_parallel_config
 from xllm.python.models.qwen3 import Qwen3ForCausalLM
 
 
@@ -43,13 +44,12 @@ def config() -> dict[str, object]:
         "vocab_size": 8,
         "max_position_embeddings": 8,
         "dtype": "float32",
-        "device": "cpu",
     }
 
 
 @pytest.fixture
 def model(config: dict[str, object]) -> Qwen3ForCausalLM:
-    return Qwen3ForCausalLM(config)
+    return Qwen3ForCausalLM(*split_parallel_config(config), torch.device("cpu"))
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
@@ -109,11 +109,14 @@ def test_pooling_keeps_generation_logits_unchanged(model: Qwen3ForCausalLM) -> N
 def test_embedding_checkpoint_loads_without_output_head(
     config: dict[str, object], tie_word_embeddings: bool, prefix: str
 ) -> None:
-    model = Qwen3ForCausalLM(config | {"embedding_mode": True, "tie_word_embeddings": tie_word_embeddings})
+    model = Qwen3ForCausalLM(
+        *split_parallel_config(config | {"embedding_mode": True, "tie_word_embeddings": tie_word_embeddings}),
+        torch.device("cpu"),
+    )
     embedding = torch.arange(32, dtype=torch.float32).reshape(8, 4)
     norm = torch.tensor([1.0, 2.0, 3.0, 4.0])
 
-    model.load_weights([_StateDict({f"{prefix}embed_tokens.weight": embedding, f"{prefix}norm.weight": norm})], 0, 1)
+    model.load_weights([_StateDict({f"{prefix}embed_tokens.weight": embedding, f"{prefix}norm.weight": norm})])
 
     assert model.lm_head is None
     torch.testing.assert_close(model.model.embed_tokens.weight, embedding)
@@ -123,20 +126,23 @@ def test_embedding_checkpoint_loads_without_output_head(
 @pytest.mark.parametrize("tp_rank", [0, 1])
 def test_embedding_checkpoint_with_odd_vocab_loads_hidden_shards(config: dict[str, object], tp_rank: int) -> None:
     model = Qwen3ForCausalLM(
-        config
-        | {
-            "embedding_mode": True,
-            "vocab_size": 9,
-            "tp_size": 2,
-            "tp_rank": tp_rank,
-            "n_heads": 2,
-            "n_kv_heads": 2,
-            "head_dim": 2,
-        }
+        *split_parallel_config(
+            config
+            | {
+                "embedding_mode": True,
+                "vocab_size": 9,
+                "tp_size": 2,
+                "tp_rank": tp_rank,
+                "n_heads": 2,
+                "n_kv_heads": 2,
+                "head_dim": 2,
+            }
+        ),
+        torch.device("cpu"),
     )
     embedding = torch.arange(36, dtype=torch.float32).reshape(9, 4)
 
-    model.load_weights([_StateDict({"embed_tokens.weight": embedding, "norm.weight": torch.ones(4)})], tp_rank, 2)
+    model.load_weights([_StateDict({"embed_tokens.weight": embedding, "norm.weight": torch.ones(4)})])
 
     assert model.lm_head is None
     torch.testing.assert_close(model.model.embed_tokens.weight, embedding[:, tp_rank * 2 : (tp_rank + 1) * 2])
@@ -146,14 +152,17 @@ def test_embedding_checkpoint_with_odd_vocab_loads_hidden_shards(config: dict[st
 def test_generation_checkpoint_still_loads_output_head_and_computes_logits(
     config: dict[str, object], tie_word_embeddings: bool
 ) -> None:
-    model = Qwen3ForCausalLM(config | {"embedding_mode": False, "tie_word_embeddings": tie_word_embeddings})
+    model = Qwen3ForCausalLM(
+        *split_parallel_config(config | {"embedding_mode": False, "tie_word_embeddings": tie_word_embeddings}),
+        torch.device("cpu"),
+    )
     embedding = torch.arange(32, dtype=torch.float32).reshape(8, 4)
     head = embedding.flip(0)
     tensors = {"model.embed_tokens.weight": embedding, "model.norm.weight": torch.ones(4)}
     if not tie_word_embeddings:
         tensors["lm_head.weight"] = head
 
-    model.load_weights([_StateDict(tensors)], 0, 1)
+    model.load_weights([_StateDict(tensors)])
 
     assert model.lm_head is not None
     expected_head = embedding if tie_word_embeddings else head
@@ -164,13 +173,13 @@ def test_generation_checkpoint_still_loads_output_head_and_computes_logits(
 
 
 def test_generation_checkpoint_still_requires_untied_output_head(config: dict[str, object]) -> None:
-    model = Qwen3ForCausalLM(config | {"tie_word_embeddings": False})
+    model = Qwen3ForCausalLM(*split_parallel_config(config | {"tie_word_embeddings": False}), torch.device("cpu"))
     state = _StateDict({"model.embed_tokens.weight": torch.zeros(8, 4), "model.norm.weight": torch.ones(4)})
 
     with pytest.raises(KeyError, match="lm_head.weight"):
-        model.load_weights([state], 0, 1)
+        model.load_weights([state])
 
 
 def test_generation_still_requires_vocab_divisible_by_tp(config: dict[str, object]) -> None:
     with pytest.raises(AssertionError):
-        Qwen3ForCausalLM(config | {"vocab_size": 9, "tp_size": 2})
+        Qwen3ForCausalLM(*split_parallel_config(config | {"vocab_size": 9, "tp_size": 2}), torch.device("cpu"))

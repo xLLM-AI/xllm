@@ -61,6 +61,7 @@ cc_library(
     dspark_worker_impl.h
     worker_rendezvous.h
   SRCS
+    options.cpp
     executor.cpp
     json_object_decode_adapter.cpp
     schedule_overlap.cpp

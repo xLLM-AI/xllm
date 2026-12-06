@@ -124,10 +124,9 @@ TEST(Qwen35SharedStateTest, PreservesPrefixAcrossPrefillAndDecodeBranches) {
     const int64_t conv_destination = prefill ? 90 : 300;
     const int64_t ssm_destination = prefill ? 7 : 9;
     AttentionMetadata metadata;
-    metadata.is_dummy = false;
-    metadata.is_prefill = prefill;
-    metadata.max_query_len = length;
-    metadata.q_seq_lens_vec = {length};
+    metadata.batch_forward_type =
+        prefill ? BatchForwardType::PREFILL : BatchForwardType::DECODE;
+    metadata.set_query_lengths({length});
     metadata.q_seq_lens = torch::tensor({length}, options.dtype(torch::kInt32));
     metadata.q_cu_seq_lens =
         torch::tensor({0, length}, options.dtype(torch::kInt32));

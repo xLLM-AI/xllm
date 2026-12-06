@@ -29,6 +29,7 @@ from xllm.python.models import glm5_next
 def _make_attention(tp_size: int = 1, tp_rank: int = 0, bias: bool = False) -> glm5_next.Glm5NextMlaAttention:
     config = glm5_next.Glm5NextConfig(
         hidden_size=32,
+        dtype=torch.float32,
         n_heads=8,
         n_kv_heads=8,
         q_lora_rank=16,
@@ -40,7 +41,7 @@ def _make_attention(tp_size: int = 1, tp_rank: int = 0, bias: bool = False) -> g
         tp_size=tp_size,
         tp_rank=tp_rank,
     )
-    attention = glm5_next.Glm5NextMlaAttention(config, 0, torch.float32, torch.device("cpu"))
+    attention = glm5_next.Glm5NextMlaAttention(config, 0, torch.device("cpu"))
     generator = torch.Generator().manual_seed(42)
     with torch.no_grad():
         for parameter in attention.parameters():
@@ -215,7 +216,7 @@ def real_dsa_weights() -> tuple[glm5_next.Glm5NextConfig, dict[str, torch.Tensor
     from safetensors import safe_open
 
     checkpoint = Path(model_path)
-    config = glm5_next.Glm5NextConfig.from_dict(json.loads((checkpoint / "config.json").read_text()))
+    config = glm5_next.Glm5NextConfig.from_dict(json.loads((checkpoint / "config.json").read_text()), {})
     layer_id = next(index for index in range(config.n_layers) if config.is_dsa(index))
     prefix = f"model.layers.{layer_id}.self_attn."
     names = ("q_a_proj.weight", "kv_a_proj_with_mqa.weight", "q_a_layernorm.weight", "kv_a_layernorm.weight")
@@ -249,10 +250,9 @@ def test_real_qkv_a_projection_and_graph_replay(
         device = torch.device("cpu")
     config, tensors = real_dsa_weights
     config.tp_size = 8
+    config.dtype = torch.bfloat16
     layer_id = next(index for index in range(config.n_layers) if config.is_dsa(index))
-    attention = glm5_next.Glm5NextMlaAttention(config, layer_id, torch.bfloat16, device).to(
-        device=device, dtype=torch.bfloat16
-    )
+    attention = glm5_next.Glm5NextMlaAttention(config, layer_id, device).to(device=device, dtype=torch.bfloat16)
     for name, tensor in tensors.items():
         attention.get_parameter(name).copy_(tensor)
     attention.q_a_proj.resolve_quant(False)

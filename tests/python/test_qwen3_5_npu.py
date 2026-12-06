@@ -207,7 +207,7 @@ def test_npu_decoder_forward_does_not_require_tilelang_compiler(
         linear_key_head_dim=128,
         linear_value_head_dim=128,
     )
-    layer = NpuQwen3_5DecoderLayer(cfg, 0, torch.bfloat16, torch.device("cpu"), MagicMock())
+    layer = NpuQwen3_5DecoderLayer(cfg, 0, torch.device("cpu"), MagicMock())
     hidden = torch.ones(2, cfg.hidden_size, dtype=torch.bfloat16)
     monkeypatch.setattr(layer.input_layernorm, "forward", MagicMock(return_value=hidden))
     monkeypatch.setattr(layer.post_attention_layernorm, "forward", MagicMock(return_value=(hidden, hidden)))
@@ -726,7 +726,7 @@ def test_npu_decode_uses_mega_fusion_boundary(monkeypatch: pytest.MonkeyPatch) -
 
 def test_npu_moe_loads_native_weight_order() -> None:
     cfg = _config(tp_rank=0, moe_tp_rank=1)
-    layer = NpuQwen3_5DecoderLayer(cfg, 0, torch.bfloat16, torch.device("cpu"), MagicMock())
+    layer = NpuQwen3_5DecoderLayer(cfg, 0, torch.device("cpu"), MagicMock())
     tensors = _moe_checkpoint(cfg)
     context = ParallelLoadContext(tp_rank=0, tp_size=2, moe_tp_rank=1, moe_tp_size=2)
     layer.mlp.load_weights(ScopedWeightLoader([_StateDict(tensors)]), context)
@@ -1814,7 +1814,7 @@ def test_npu_moe_rejects_non_bf16_weights() -> None:
 
 def test_npu_moe_partitions_expert_axis_for_ep() -> None:
     cfg = _config(tp_size=4, tp_rank=2, world_size=4, moe_tp_size=1, moe_tp_rank=0, ep_size=4, ep_rank=2)
-    layer = NpuQwen3_5DecoderLayer(cfg, 0, torch.bfloat16, torch.device("cpu"), MagicMock())
+    layer = NpuQwen3_5DecoderLayer(cfg, 0, torch.device("cpu"), MagicMock())
     tensors = _moe_checkpoint(cfg)
     context = ParallelLoadContext(tp_rank=2, tp_size=4, moe_tp_rank=0, moe_tp_size=1, ep_rank=2, ep_size=4)
     layer.mlp.load_weights(ScopedWeightLoader([_StateDict(tensors)]), context)

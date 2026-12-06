@@ -1011,6 +1011,10 @@ void WorkerImpl::prepare_work_before_execute(const Input& input,
       << "failed to wait input metadata ready event on worker prepare stream";
 
   processed_input = input.to(device_, dtype_);
+  if (options_.is_draft_engine() &&
+      ModelConfig::is_python_model_impl(options_.model_impl())) {
+    processed_input.input_params.parallel.dp_global_kv_max_seq_lens.clear();
+  }
   // Packed RPC/SHM inputs may deserialize JSON snapshots during Input::to.
   if (processed_input.json_object_states.empty() &&
       !processed_input.json_object_state_snapshots.empty()) {
@@ -1175,7 +1179,7 @@ bool WorkerImpl::virtual_memory_sleep(MasterStatus master_status) {
   if (master_status == MasterStatus::LIGHT_SLEEP) {
     // only load model weights to host memory.
     auto model_loader =
-        ModelLoader::create(model_weights_path_, options_.backend());
+        ModelLoader::create(context_.get_model_path(), options_.backend());
     model_->lazy_load_model(std::move(model_loader));
   } else if (master_status == MasterStatus::DEEP_SLEEP) {
     // only release model weights from host memory.
@@ -1298,7 +1302,8 @@ bool WorkerImpl::wakeup(const WakeupOptions& options) {
     if (options.master_status == MasterStatus::LIGHT_SLEEP) {
       model_->reload_model_weights();
     } else if (options.master_status == MasterStatus::DEEP_SLEEP) {
-      load_model(ModelLoader::create(model_weights_path_, options_.backend()));
+      load_model(
+          ModelLoader::create(context_.get_model_path(), options_.backend()));
     }
     return true;
   });
@@ -1364,39 +1369,30 @@ bool WorkerImpl::wakeup_from_remote_weights(const WakeupOptions& options) {
 bool WorkerImpl::init_model(const std::string& model_weights_path,
                             int32_t random_seed,
                             MasterStatus master_status) {
-  return residency_state_.initialize(
-      master_status, [this, &model_weights_path, random_seed, master_status]() {
-        device_.set_seed(random_seed);
-        auto loader =
-            ModelLoader::create(model_weights_path, options_.backend());
-        auto tokenizer = loader->tokenizer();
-        auto context = load_model_config(
-            loader->model_args(), loader->quant_args(), tokenizer.get());
-        return init_model_impl(std::move(loader),
-                               std::move(context),
-                               std::move(tokenizer),
-                               master_status);
-      });
-}
-
-bool WorkerImpl::init_model(std::unique_ptr<ModelLoader> loader,
-                            ModelContext context,
-                            std::unique_ptr<Tokenizer> tokenizer,
-                            int32_t random_seed,
-                            MasterStatus master_status) {
-  return residency_state_.initialize(master_status, [&]() {
-    device_.set_seed(random_seed);
-    return init_model_impl(std::move(loader),
-                           std::move(context),
-                           std::move(tokenizer),
-                           master_status);
+  return residency_state_.initialize(master_status, [&] {
+    return init_model_impl(model_weights_path, random_seed, master_status);
   });
 }
 
-ModelContext WorkerImpl::load_model_config(ModelArgs args,
-                                           const QuantArgs& quant_args,
-                                           Tokenizer* tokenizer) {
+bool WorkerImpl::init_model_impl(const std::string& model_weights_path,
+                                 int32_t random_seed,
+                                 MasterStatus master_status) {
+  const bool is_draft = options_.is_draft_engine();
+  ModelArgsAdapter adapt_args;
+  if (is_draft) {
+    adapt_args = build_draft_model_args_adapter(
+        options_.speculative_algorithm(), options_.model_impl());
+  } else if (options_.enable_speculative_decode()) {
+    adapt_args = build_target_model_args_adapter(
+        options_.speculative_algorithm(), options_.draft_model_path());
+  }
+  auto model_loader = ModelLoader::create(
+      model_weights_path, options_.backend(), std::move(adapt_args));
+  ModelArgs args = model_loader->model_args();
+  options_.validate(args.model_type(), parallel_args_);
   validate_shared_kv_cache_config(args, options_, parallel_args_);
+  device_.set_seed(random_seed);
+  auto tokenizer = is_draft ? nullptr : model_loader->tokenizer();
   const bool embedding_mode = options_.task_type() == "embed";
   args.embedding_mode(embedding_mode);
   torch::ScalarType dtype = util::parse_dtype(args.dtype(), device_);
@@ -1415,7 +1411,7 @@ ModelContext WorkerImpl::load_model_config(ModelArgs args,
                    << tokenizer_vocab_size << ", model: " << model_vocab_size;
     }
   }
-  if (options_.enable_speculative_decode() && !options_.is_draft_engine() &&
+  if (options_.enable_speculative_decode() && !is_draft &&
       SpeculativeConfig::is_block_diffusion_algorithm(
           options_.speculative_algorithm())) {
     apply_block_diffusion_target_config(args,
@@ -1429,14 +1425,14 @@ ModelContext WorkerImpl::load_model_config(ModelArgs args,
   ModelContext context(
       parallel_args_,
       args,
-      quant_args,
+      model_loader->quant_args(),
       tensor_options,
       options_.num_speculative_tokens(),
       options_.enable_chunked_prefill(),
       ModelBatchLimits{.max_tokens_per_batch = options_.max_tokens_per_batch(),
                        .max_seqs_per_batch = options_.max_seqs_per_batch()},
       options_.enable_fia_decode(),
-      options_.is_draft_engine(),
+      is_draft,
       options_.speculative_algorithm());
   context.set_model_impl(options_.model_impl());
   context.set_extension_impl(options_.extension_impl());
@@ -1448,15 +1444,7 @@ ModelContext WorkerImpl::load_model_config(ModelArgs args,
   flash_comm1_options.enable_mmrs_fusion = options_.enable_mmrs_fusion();
   flash_comm1_options.mmrs_comm_mode = options_.mmrs_comm_mode();
   context.set_flash_comm1_options(flash_comm1_options);
-
-  return context;
-}
-
-bool WorkerImpl::init_model_impl(std::unique_ptr<ModelLoader> model_loader,
-                                 ModelContext context,
-                                 std::unique_ptr<Tokenizer> tokenizer,
-                                 MasterStatus master_status) {
-  model_weights_path_ = model_loader->model_weights_path();
+  context.set_model_path(model_loader->model_weights_path());
   context_ = std::move(context);
   parallel_args_ = context_.get_parallel_args();
   dtype_ = context_.get_tensor_options().dtype().toScalarType();

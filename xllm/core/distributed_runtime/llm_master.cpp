@@ -37,7 +37,6 @@ limitations under the License.
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/kv_cache_store_config.h"
 #include "core/framework/config/load_config.h"
-#include "core/framework/config/model_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/parallel_config_validation.h"
 #include "core/framework/config/scheduler_config.h"
@@ -74,7 +73,6 @@ LLMMaster::LLMMaster(const Options& options)
       << "Failed to load model args from " << options_.model_path();
   const std::string& model_type = model_args_.model_type();
   options_.validate(model_type);
-  validate_layerwise_split_size_startup_config(options_, model_type);
   options_.enable_mla(model_args_.enable_mla());
   const bool use_ssm_engine = options_.num_speculative_tokens() > 0;
   const EngineType engine_type =
@@ -82,13 +80,6 @@ LLMMaster::LLMMaster(const Options& options)
   const std::optional<std::string> cp_error =
       validate_context_parallel_config(options_, engine_type, model_type);
   CHECK(!cp_error.has_value()) << cp_error.value();
-  const std::optional<std::string> speculative_error =
-      ModelConfig::validate_python_speculative_decode(
-          ModelConfig::get_instance().model_impl(),
-          model_type,
-          options_.num_speculative_tokens(),
-          options_.speculative_algorithm());
-  CHECK(!speculative_error.has_value()) << speculative_error.value();
 
   if (options_.host_blocks_factor() > 1.0) {
     const bool supports_host_offload =

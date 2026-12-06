@@ -99,7 +99,7 @@ torch::Tensor DeepseekV2AttentionImpl::forward_dcp(
   CHECK(!attn_metadata.is_dummy);
   CHECK(dcp_decode_context_ != nullptr);
 
-  if (attn_metadata.is_prefill && hidden_states.size(0) == 0) {
+  if (attn_metadata.is_prefill() && hidden_states.size(/*dim=*/0) == 0) {
     CHECK_EQ(attn_metadata.slot_mapping.numel(), 0)
         << "Empty prefill cannot supply K slots";
     return torch::empty_like(hidden_states);
@@ -107,10 +107,10 @@ torch::Tensor DeepseekV2AttentionImpl::forward_dcp(
 
   const HeadInfo& heads = tp_heads_;
   const bool enable_dcp_decode = !is_prefill_or_chunked_prefill;
-  const bool enable_dcp_chunked_prefill = attn_metadata.is_chunked_prefill;
+  const bool enable_dcp_chunked_prefill = attn_metadata.is_chunked_prefill();
   const bool enable_dcp_paged_attention =
       enable_dcp_decode || enable_dcp_chunked_prefill;
-  const bool enable_dcp_prefill_cache_write = attn_metadata.is_prefill;
+  const bool enable_dcp_prefill_cache_write = attn_metadata.is_prefill();
   AttentionMetadata cache_metadata = attn_metadata;
   const std::shared_ptr<const KVShardBatchMetadata>& shard_metadata =
       attn_metadata.kv_shard_batch_metadata;
@@ -133,7 +133,7 @@ torch::Tensor DeepseekV2AttentionImpl::forward_dcp(
   std::optional<torch::Tensor> k_cache_scale = kv_cache.get_k_cache_scale();
   const bool enable_fused_qkv =
       use_fused_mla_qkv_ && !is_prefill_or_chunked_prefill;
-  const bool use_prompt_rope = attn_metadata.is_prefill;
+  const bool use_prompt_rope = attn_metadata.is_prefill();
   if (!enable_fused_qkv || q_lora_rank_ <= 0) {
     auto query_prep = prep_query(hidden_states);
     q = query_prep.q;
@@ -223,13 +223,10 @@ torch::Tensor DeepseekV2AttentionImpl::forward_dcp(
       selector_metadata.kv_cu_seq_lens = causal_selector.q_cu_seq_lens;
       selector_metadata.kv_seq_lens = causal_selector.local_context_lens;
       selector_metadata.block_table = causal_selector.block_table;
-      selector_metadata.max_query_len = 1;
       selector_metadata.max_seq_len = index_topk_;
       // The decode-view selector does not consume total_kv_len. Keeping this
       // host metadata scalar avoids a device-to-host synchronization here.
       selector_metadata.total_kv_len = 0;
-      selector_metadata.is_prefill = false;
-      selector_metadata.is_chunked_prefill = false;
       candidates = indexer_->forward_dcp_local_prefill(hidden_states,
                                                        q_norm,
                                                        positions,
@@ -324,8 +321,6 @@ torch::Tensor DeepseekV2AttentionImpl::forward_dcp(
 
     AttentionMetadata local_metadata =
         build_mla_attention_metadata(attn_metadata, local_topk.value());
-    local_metadata.is_prefill = false;
-    local_metadata.is_chunked_prefill = false;
 
     torch::Tensor query = q_input;
     const bool gathers_tp_heads = dcp_spans_tp_;

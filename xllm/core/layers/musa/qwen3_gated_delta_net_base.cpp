@@ -496,7 +496,7 @@ std::pair<torch::Tensor, torch::Tensor>
 Qwen3GatedDeltaNetBaseImpl::project_padded_inputs(
     const torch::Tensor& hidden_states,
     const AttentionMetadata& attn_metadata) {
-  if (attn_metadata.is_prefill || attn_metadata.is_chunked_prefill) {
+  if (attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill()) {
     auto [qkvz_flat, ba_flat] = project_flat_inputs(hidden_states);
     return {reshape_qkvz_with_pad(attn_metadata, qkvz_flat),
             reshape_qkvz_with_pad(attn_metadata, ba_flat)};
@@ -595,7 +595,7 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
   torch::Tensor linear_state_base_indices =
       build_linear_state_base_indices(logical_state_indices, checkpoint_stride);
   const bool is_any_prefill =
-      attn_metadata.is_prefill || attn_metadata.is_chunked_prefill;
+      attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill();
   // Exclude chunked-prefill: seq_len==1 chunked batches must not take the fused
   // decode path (that skips process_mixed_qkv while still hitting prefill
   // attn).
@@ -655,7 +655,7 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
         std::optional<torch::Tensor>();
     conv1d_params.initial_state_idx = std::optional<torch::Tensor>();
     conv1d_params.query_start_loc = attn_metadata.q_cu_seq_lens;
-    conv1d_params.max_query_len = attn_metadata.max_query_len;
+    conv1d_params.max_query_len = attn_metadata.max_query_len();
     std::optional<torch::Tensor> conv1d_output_buf = std::nullopt;
     {
       const auto& x_in = conv1d_params.x;
@@ -732,8 +732,9 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
   }
   torch::Tensor core_attn_out;
   torch::Tensor last_recurrent_state;
-  const bool use_mate_gdn_prefill =
-      kEnableMateGdnPrefill && attn_metadata.is_prefill && !checkpointed_decode;
+  const bool use_mate_gdn_prefill = kEnableMateGdnPrefill &&
+                                    attn_metadata.is_prefill() &&
+                                    !checkpointed_decode;
   // Apply chunked or recurrent gated-delta attention and update caches.
   if (use_mate_gdn_prefill) {
     xllm::kernel::musa::MateGatedDeltaRulePrefillParams mate_params;
@@ -749,17 +750,17 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
         xllm::kernel::musa::mate_gated_delta_rule_prefill(mate_params);
     ssm_cache.index_put_({linear_state_base_indices},
                          mate_final_state.to(ssm_cache.dtype()));
-  } else if (!checkpointed_decode && attn_metadata.is_prefill &&
-             !attn_metadata.is_chunked_prefill) {
+  } else if (!checkpointed_decode && attn_metadata.is_prefill() &&
+             !attn_metadata.is_chunked_prefill()) {
     xllm::kernel::ChunkGatedDeltaRuleParams chunk_gated_delta_params;
     chunk_gated_delta_params.q = processed_q;
     chunk_gated_delta_params.k = processed_k;
     chunk_gated_delta_params.v = processed_v;
-    CHECK_GE(attn_metadata.q_seq_lens_vec.size(),
+    CHECK_GE(attn_metadata.q_seq_lens_vec().size(),
              static_cast<size_t>(processed_q.size(0)))
         << "q_seq_lens_vec must be populated for GDN prefill.";
     for (int64_t batch_idx = 0; batch_idx < processed_q.size(0); ++batch_idx) {
-      const int64_t valid_len = attn_metadata.q_seq_lens_vec[batch_idx];
+      const int64_t valid_len = attn_metadata.q_seq_lens_vec()[batch_idx];
       CHECK_GE(valid_len, 0);
       CHECK_LE(valid_len, processed_q.size(1));
       if (valid_len < processed_q.size(1)) {
@@ -827,11 +828,11 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
                                 checkpoint_indices,
                                 input_params.num_accepted_tokens_host,
                                 attn_metadata.q_cu_seq_lens,
-                                attn_metadata.q_seq_lens_vec,
+                                attn_metadata.q_seq_lens_vec(),
                                 fla_ssm_state_layout,
                                 scale);
   } else if (is_any_prefill) {
-    CHECK_GE(attn_metadata.q_seq_lens_vec.size(),
+    CHECK_GE(attn_metadata.q_seq_lens_vec().size(),
              static_cast<size_t>(batch_size))
         << "q_seq_lens_vec must be populated for Qwen3.5 prefill.";
     torch::Tensor initial_state_tensor =
@@ -853,7 +854,7 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
     std::vector<torch::Tensor> final_states;
     final_states.reserve(static_cast<size_t>(batch_size));
     for (int64_t batch_idx = 0; batch_idx < batch_size; ++batch_idx) {
-      const int64_t valid_len = attn_metadata.q_seq_lens_vec[batch_idx];
+      const int64_t valid_len = attn_metadata.q_seq_lens_vec()[batch_idx];
       CHECK_GE(valid_len, 0);
       CHECK_LE(valid_len, processed_q.size(1));
       if (valid_len == 0) {
@@ -1039,17 +1040,17 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::reshape_qkvz_unpad(
     const AttentionMetadata& attn_metadata,
     const torch::Tensor& padded_qkvz) const {
   const bool has_padded_queries =
-      attn_metadata.is_prefill || attn_metadata.is_chunked_prefill;
+      attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill();
   if (!has_padded_queries) {
     return padded_qkvz;
   }
   std::vector<torch::Tensor> valid_batches;
-  const bool has_host_lens = !attn_metadata.q_seq_lens_vec.empty();
-  int64_t bs = has_host_lens
-                   ? static_cast<int64_t>(attn_metadata.q_seq_lens_vec.size())
-                   : attn_metadata.q_seq_lens.size(0);
+  const auto& query_lengths = attn_metadata.q_seq_lens_vec();
+  const bool has_host_lens = !query_lengths.empty();
+  int64_t bs = has_host_lens ? static_cast<int64_t>(query_lengths.size())
+                             : attn_metadata.q_seq_lens.size(/*dim=*/0);
   valid_batches.reserve(bs);
-  int64_t max_len = attn_metadata.max_query_len;
+  int64_t max_len = attn_metadata.max_query_len();
   const auto& ori_seq_lens = attn_metadata.q_seq_lens;
   auto reshaped_qkvz = padded_qkvz.view({bs, max_len, -1});
   // Fallback when host lengths are absent: stage the device q_seq_lens to the
@@ -1059,8 +1060,8 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::reshape_qkvz_unpad(
   const torch::Tensor host_seq_lens =
       has_host_lens ? torch::Tensor() : ori_seq_lens.to(torch::kCPU);
   for (int64_t b = 0; b < bs; ++b) {
-    int64_t ori_len = has_host_lens ? attn_metadata.q_seq_lens_vec[b]
-                                    : host_seq_lens[b].item<int64_t>();
+    int64_t ori_len =
+        has_host_lens ? query_lengths[b] : host_seq_lens[b].item<int64_t>();
     torch::Tensor valid_batch =
         reshaped_qkvz[b].slice(/*dim=*/0, /*start=*/0, ori_len);
     valid_batches.emplace_back(valid_batch);
@@ -1094,14 +1095,14 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::get_linear_state_indices(
 torch::Tensor Qwen3GatedDeltaNetBaseImpl::reshape_qkvz_with_pad(
     const AttentionMetadata& attn_metadata,
     const torch::Tensor& qkvz) const {
-  const bool has_host_lens = !attn_metadata.q_seq_lens_vec.empty();
-  int64_t bs = has_host_lens
-                   ? static_cast<int64_t>(attn_metadata.q_seq_lens_vec.size())
-                   : attn_metadata.q_seq_lens.size(0);
-  int64_t max_len = attn_metadata.max_query_len;
+  const auto& query_lengths = attn_metadata.q_seq_lens_vec();
+  const bool has_host_lens = !query_lengths.empty();
+  int64_t bs = has_host_lens ? static_cast<int64_t>(query_lengths.size())
+                             : attn_metadata.q_seq_lens.size(/*dim=*/0);
+  int64_t max_len = attn_metadata.max_query_len();
   const auto& start_loc = attn_metadata.q_seq_lens;
   const bool need_padding =
-      attn_metadata.is_prefill || attn_metadata.is_chunked_prefill;
+      attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill();
   if (!need_padding) {
     return qkvz.view({bs, -1, qkvz.size(-1)});
   }
@@ -1113,8 +1114,8 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::reshape_qkvz_with_pad(
   const torch::Tensor host_seq_lens =
       has_host_lens ? torch::Tensor() : start_loc.to(torch::kCPU);
   for (int64_t b = 0; b < bs; ++b) {
-    int64_t cur_len = has_host_lens ? attn_metadata.q_seq_lens_vec[b]
-                                    : host_seq_lens[b].item<int64_t>();
+    int64_t cur_len =
+        has_host_lens ? query_lengths[b] : host_seq_lens[b].item<int64_t>();
     torch::Tensor batch =
         qkvz.slice(/*dim=*/0, idx, idx + cur_len).contiguous();
     idx = idx + cur_len;
