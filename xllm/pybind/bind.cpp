@@ -119,6 +119,12 @@ PYBIND11_MODULE(xllm_export, m) {
       .def_readwrite("profile_dir", &Options::profile_dir_)
       .def_readwrite("enable_graph", &Options::enable_graph_)
       .def_readwrite("disable_graph_warmup", &Options::disable_graph_warmup_)
+      .def_readwrite("enable_fia_decode", &Options::enable_fia_decode_)
+      .def_readwrite("enable_graph_vmm_pool", &Options::enable_graph_vmm_pool_)
+      .def_readwrite("enable_graph_mm_encoder",
+                     &Options::enable_graph_mm_encoder_)
+      .def_readwrite("mm_encoder_graph_capture_shapes",
+                     &Options::mm_encoder_graph_capture_shapes_)
       .def_readwrite("acl_graph_decode_batch_size_limit",
                      &Options::acl_graph_decode_batch_size_limit_)
       .def_readwrite("enable_graph_double_buffer",

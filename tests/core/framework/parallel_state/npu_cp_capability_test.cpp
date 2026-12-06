@@ -81,7 +81,7 @@ TEST(NpuCpCapabilityTest, VlmNativeDcpUsesTextDecoderLimits) {
   });
   model_config.model_impl("native");
   parallel_config.kv_split_size(2);
-  execution_config.enable_fia_decode(true);
+  execution_config.enable_fia_decode(/*value=*/false);
   Options options;
   options.nnodes(/*value=*/8);
   options.task_type("generate")
@@ -92,7 +92,8 @@ TEST(NpuCpCapabilityTest, VlmNativeDcpUsesTextDecoderLimits) {
       .npu_kernel_backend("TORCH")
       .enable_eplb(false)
       .expert_parallel_degree(1)
-      .host_blocks_factor(0.0);
+      .host_blocks_factor(0.0)
+      .enable_fia_decode(/*value=*/true);
   EXPECT_EQ(validate_context_parallel_config(options, kVlmEngine, kQwen35Text),
             validate_context_parallel_config(options, kLlmEngine, kQwen35Text));
   EXPECT_EQ(validate_context_parallel_config(options, kVlmEngine, kQwen35Text)
@@ -101,7 +102,18 @@ TEST(NpuCpCapabilityTest, VlmNativeDcpUsesTextDecoderLimits) {
   EXPECT_EQ(validate_context_parallel_config(options, kVlmEngine, kQwen35)
                 .has_value(),
             Platform::is_ascend950());
-  options.enable_disagg_pd(/*value=*/true);
+  options.enable_fia_decode(/*value=*/false);
+  execution_config.enable_fia_decode(/*value=*/true);
+  const std::string expected_error =
+      Platform::is_ascend950() ? "Qwen3.5 DCP is not supported on Ascend950"
+                               : "enable_fia_decode=true";
+  EXPECT_NE(validate_context_parallel_config(options, kVlmEngine, kQwen35Text)
+                .value_or(/*default_value=*/"")
+                .find(expected_error),
+            std::string::npos);
+
+  options.enable_fia_decode(/*value=*/true).enable_disagg_pd(/*value=*/true);
+  execution_config.enable_fia_decode(/*value=*/false);
   EXPECT_TRUE(validate_context_parallel_config(options, kVlmEngine, kQwen35Text)
                   .has_value());
 }

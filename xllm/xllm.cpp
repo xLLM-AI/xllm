@@ -240,6 +240,11 @@ Options create_options(const std::string& instance_name, bool is_local) {
       .profile_dir(profile_config.profile_dir())
       .enable_graph(execution_config.enable_graph())
       .disable_graph_warmup(execution_config.disable_graph_warmup())
+      .enable_fia_decode(execution_config.enable_fia_decode())
+      .enable_graph_vmm_pool(execution_config.enable_graph_vmm_pool())
+      .enable_graph_mm_encoder(execution_config.enable_graph_mm_encoder())
+      .mm_encoder_graph_capture_shapes(
+          execution_config.mm_encoder_graph_capture_shapes())
       .enable_graph_double_buffer(execution_config.enable_graph_double_buffer())
       .acl_graph_decode_batch_size_limit(
           execution_config.acl_graph_decode_batch_size_limit())

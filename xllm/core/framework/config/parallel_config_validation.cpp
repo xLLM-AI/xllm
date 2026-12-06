@@ -82,8 +82,7 @@ std::optional<std::string> validate_context_parallel_config(
         !LoadConfig::get_instance().enable_vmm_weights() &&
         !options.enable_disagg_pd() &&
         options.instance_role() == InstanceRole::DEFAULT &&
-        options.num_speculative_tokens() == 0 &&
-        ExecutionConfig::get_instance().enable_fia_decode() &&
+        options.num_speculative_tokens() == 0 && options.enable_fia_decode() &&
         is_npu_model_dcp_capable(canonical_model_registration_name(model_type));
     if (!supported_runtime) {
       return "Qwen3.5 DCP supports only replicated-GQA local NPU TORCH "
