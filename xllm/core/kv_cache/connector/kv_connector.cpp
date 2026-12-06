@@ -56,6 +56,7 @@ Status KVConnector::submit(Plan plan, OnDone on_done) {
     std::shared_ptr<KVTransferTracker::Completion> active;
     std::atomic_flag reported = ATOMIC_FLAG_INIT;
   };
+  pending_.fetch_add(1, std::memory_order_relaxed);
   auto pending = std::make_shared<Pending>();
   pending->plan = plan;
   pending->on_done = std::move(on_done);
@@ -64,10 +65,12 @@ Status KVConnector::submit(Plan plan, OnDone on_done) {
     CHECK(!pending->reported.test_and_set())
         << "Duplicate KV transfer completion";
     auto active = std::move(pending->active);
-    enqueue_completion([plan = std::move(pending->plan),
-                        on_done = std::move(pending->on_done),
-                        result]() mutable {
+    scheduler_tasks_.post([this,
+                           plan = std::move(pending->plan),
+                           on_done = std::move(pending->on_done),
+                           result]() mutable {
       plan->finish(result);
+      pending_.fetch_sub(1, std::memory_order_relaxed);
       if (on_done) {
         on_done(result);
       }
@@ -76,50 +79,10 @@ Status KVConnector::submit(Plan plan, OnDone on_done) {
   return {};
 }
 
-void KVConnector::set_completion_callback(CompletionCallback callback) {
-  {
-    std::lock_guard lock(mutex_);
-    wake_ = callback;
-    if (completed_.empty()) {
-      return;
-    }
-  }
-  if (callback) {
-    callback();
-  }
+bool KVConnector::has_in_flight_transfers() const {
+  return pending_.load(std::memory_order_relaxed) != 0;
 }
 
-void KVConnector::enqueue_completion(folly::Function<void()> completion) {
-  CompletionCallback wake;
-  {
-    std::lock_guard lock(mutex_);
-    completed_.emplace_back(std::move(completion));
-    wake = wake_;
-  }
-  if (wake) {
-    wake();
-  }
-}
-
-void KVConnector::drain_completions() {
-  std::deque<folly::Function<void()>> completed;
-  {
-    std::lock_guard lock(mutex_);
-    completed.swap(completed_);
-  }
-  for (auto& deliver : completed) {
-    deliver();
-  }
-}
-
-bool KVConnector::has_submitted_transfers() const {
-  std::lock_guard lock(mutex_);
-  return !completed_.empty() || transfers_.has_pending();
-}
-
-void KVConnector::wait_for_transfers() {
-  transfers_.wait();
-  drain_completions();
-}
+void KVConnector::wait_for_transfers() { transfers_.wait(); }
 
 }  // namespace xllm

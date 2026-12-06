@@ -21,6 +21,7 @@ limitations under the License.
 #include <map>
 #include <utility>
 
+#include "core/common/scheduler_task_queue.h"
 #include "core/kv_cache/block/composite_block_manager.h"
 #include "core/kv_cache/connector/global_kv_connector.h"
 #include "core/kv_cache/connector/hierarchy_cache_connector.h"
@@ -69,7 +70,9 @@ KVCacheManager::KVCacheManager(
     const std::optional<PagedCachePartition>& paged_partition,
     const std::optional<RecurrentCachePartition>& recurrent_partition,
     std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator)
-    : page_allocator_(page_allocator), options_(options) {
+    : page_allocator_(page_allocator),
+      options_(options),
+      scheduler_tasks_(std::make_shared<SchedulerTaskQueue>()) {
   CHECK(dp_size > 0) << "dp_size must be greater than 0";
   if (paged_partition || recurrent_partition) {
     CHECK(options_.grouped_partitions().empty());
@@ -158,21 +161,18 @@ KVCacheManager::KVCacheManager(
       page_allocator);
   if (options_.enable_host_offload()) {
     host_connector_ = std::make_unique<HostKVConnector>(
-        *device_blocks_, options_, transfer_coordinator);
+        *scheduler_tasks_, *device_blocks_, options_, transfer_coordinator);
     if (options_.enable_kvcache_store() && options_.enable_prefix_cache()) {
-      global_kv_connector_ =
-          std::make_unique<GlobalKVConnector>(std::move(transfer_coordinator));
+      global_kv_connector_ = std::make_unique<GlobalKVConnector>(
+          *scheduler_tasks_, std::move(transfer_coordinator));
       hierarchy_connector_ = std::make_unique<HierarchyCacheConnector>(
-          *host_connector_, *global_kv_connector_);
+          *scheduler_tasks_, *host_connector_, *global_kv_connector_);
     }
   }
 }
 
 KVCacheManager::~KVCacheManager() = default;
 
-std::array<KVConnector*, 2> KVCacheManager::connectors() const {
-  return {host_connector_.get(), global_kv_connector_.get()};
-}
 void KVCacheManager::transfer_blocks(BatchGroup& batches) {
   if (host_connector_) {
     for (size_t rank = 0; rank < batches.size(); ++rank) {
@@ -968,22 +968,6 @@ void KVCacheManager::prefetch_from_storage(std::shared_ptr<Request> request,
         }
         done(std::move(ready));
       });
-}
-
-void KVCacheManager::set_prefetch_completion_callback(
-    PrefetchCompletionCallback callback) {
-  for (auto* connector : connectors()) {
-    if (connector) {
-      connector->set_completion_callback(callback);
-    }
-  }
-}
-void KVCacheManager::drain_prefetch_completions() {
-  for (auto* connector : connectors()) {
-    if (connector) {
-      connector->drain_completions();
-    }
-  }
 }
 
 void KVCacheManager::shutdown_storage_prefetch() {

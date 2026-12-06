@@ -194,15 +194,6 @@ class PrefetchKVCacheManager final : public KVCacheManager {
     done(std::move(request));
   }
 
-  void drain_prefetch_completions() override {
-    prefetch_pipeline_calls_.fetch_add(1, std::memory_order_relaxed);
-  }
-
-  void set_prefetch_completion_callback(
-      PrefetchCompletionCallback /*callback*/) override {
-    prefetch_pipeline_calls_.fetch_add(1, std::memory_order_relaxed);
-  }
-
   size_t prefetch_pipeline_calls() const {
     return prefetch_pipeline_calls_.load(std::memory_order_relaxed);
   }
@@ -299,7 +290,7 @@ class TestPDServiceImpl final : public PDServiceImpl {
 
 class TestPDScheduler final : public PDScheduler {
  public:
-  using PDScheduler::drain_request_releases;
+  void run_scheduler_tasks() { scheduler_tasks_->run_ready(); }
   std::future<void> enqueue_request_block_release(
       std::shared_ptr<Request> request,
       bool cache_prefix) {
@@ -325,9 +316,9 @@ class TestPDScheduler final : public PDScheduler {
                                     TestPDScheduler* other_owner = nullptr) {
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     do {
-      drain_request_releases();
+      run_scheduler_tasks();
       if (other_owner != nullptr) {
-        other_owner->drain_request_releases();
+        other_owner->run_scheduler_tasks();
       }
       const std::future_status status =
           future.wait_for(std::chrono::milliseconds(1));
@@ -888,7 +879,7 @@ TEST(PDSchedulerTest, QueuedReleaseRetainsRequestUntilOwnerAcknowledges) {
   EXPECT_EQ(completion.wait_for(std::chrono::seconds(0)),
             std::future_status::timeout);
 
-  scheduler.drain_request_releases();
+  scheduler.run_scheduler_tasks();
 
   ASSERT_EQ(completion.wait_for(std::chrono::seconds(0)),
             std::future_status::ready);
@@ -912,7 +903,7 @@ TEST(PDSchedulerTest, QueuedUncachedReleaseDoesNotPublishCompletedPrefix) {
   EXPECT_TRUE(sequence->has_any_blocks());
   EXPECT_EQ(completion.wait_for(std::chrono::seconds(0)),
             std::future_status::timeout);
-  scheduler.drain_request_releases();
+  scheduler.run_scheduler_tasks();
 
   ASSERT_EQ(completion.wait_for(std::chrono::seconds(0)),
             std::future_status::ready);
@@ -1223,7 +1214,7 @@ TEST(PDSchedulerTest, FirstGenerationHandoffUsesInstanceSpeculativeAlgorithm) {
 
     prefill.prefill_send_first_generation();
     prefill.wait_prefill_completion(&decode);
-    prefill.drain_request_releases();
+    prefill.run_scheduler_tasks();
 
     std::shared_ptr<Request> queued;
     ASSERT_TRUE(decode.pop_decode_request_for_test(&queued));
@@ -1523,7 +1514,7 @@ TEST(PDSchedulerTest, PushMovesOnlyMissingPageBeforeDecodeAcceptsOnce) {
   worker->resume.set_value();
   step.get();
   prefill.wait_prefill_completion(&decode);
-  prefill.drain_request_releases();
+  prefill.run_scheduler_tasks();
   ASSERT_EQ(copy_started, std::future_status::ready);
   ASSERT_TRUE(decode.pop_decode_request_for_test(&queued));
   const auto dst =
@@ -2404,7 +2395,7 @@ TEST(PDSchedulerTest, PendingReleaseDoesNotDelayFirstGeneration) {
   EXPECT_EQ(status, std::future_status::ready);
   std::shared_ptr<Request> queued;
   if (status == std::future_status::ready) {
-    prefill.drain_request_releases();
+    prefill.run_scheduler_tasks();
     EXPECT_EQ(HISTOGRAM_server_time_to_first_token_latency_milliseconds.count(),
               server_ttft_count + 1);
     EXPECT_FALSE(remote_healthy->record_server_first_token());

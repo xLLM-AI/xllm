@@ -29,6 +29,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/common/metrics.h"
+#include "core/common/scheduler_task_queue.h"
 #include "core/common/types.h"
 #include "core/distributed_runtime/distributed_worker_manager.h"
 #include "core/distributed_runtime/engine.h"
@@ -82,6 +83,8 @@ ContinuousSchedulerBase::ContinuousSchedulerBase(
 
   kv_cache_manager_ = resource_engine_->kv_cache_manager();
   CHECK(kv_cache_manager_ != nullptr);
+  scheduler_tasks_ = kv_cache_manager_->scheduler_tasks();
+  scheduler_tasks_->set_wakeup([notifier = notifier_] { notifier->notify(); });
   if (kv_cache_manager_->has_storage_prefetch()) {
     kv_cache_prefetcher_ = std::make_unique<KVCachePrefetcher>(
         *kv_cache_manager_,
@@ -90,9 +93,6 @@ ContinuousSchedulerBase::ContinuousSchedulerBase(
         [this](std::shared_ptr<Request> request) {
           return enqueue_ready_request(std::move(request));
         });
-  } else if (kv_cache_manager_->supports_host_cache_restore()) {
-    kv_cache_manager_->set_prefetch_completion_callback(
-        [notifier = notifier_]() { notifier->notify(); });
   }
   scheduler_metrics_ =
       std::make_unique<SchedulerMetrics>(kv_cache_manager_,
@@ -234,6 +234,7 @@ void ContinuousSchedulerBase::populate_heartbeat_request(
 
 ContinuousSchedulerBase::~ContinuousSchedulerBase() {
   notifier_->request_stop();
+  scheduler_tasks_->set_wakeup({});
 
   if (xservice_client_ != nullptr) {
     xservice_client_->clear_heartbeat_callback(
@@ -243,9 +244,8 @@ ContinuousSchedulerBase::~ContinuousSchedulerBase() {
   if (kv_cache_prefetcher_ != nullptr) {
     kv_cache_prefetcher_->shutdown();
   } else if (kv_cache_manager_->supports_host_cache_restore()) {
-    kv_cache_manager_->set_prefetch_completion_callback({});
     kv_cache_manager_->shutdown_storage_prefetch();
-    kv_cache_manager_->drain_prefetch_completions();
+    scheduler_tasks_->run_ready();
   }
   drain_pending_forward();
   running_requests_.clear();
@@ -363,11 +363,9 @@ void ContinuousSchedulerBase::drain_decode_restore_waiting(
 
 BatchGroup ContinuousSchedulerBase::prepare_batch() {
   Timer timer;
-  drain_request_releases();
+  scheduler_tasks_->run_ready();
   if (kv_cache_prefetcher_ != nullptr) {
     kv_cache_prefetcher_->drain();
-  } else if (kv_cache_manager_->supports_host_cache_restore()) {
-    kv_cache_manager_->drain_prefetch_completions();
   }
   kv_cache_manager_->begin_prefix_batch();
   auto state = make_state();

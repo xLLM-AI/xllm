@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <gtest/gtest.h>
 
+#include "core/common/scheduler_task_queue.h"
 #include "core/kv_cache/connector/global_kv_connector.h"
 #include "core/kv_cache/manager/kv_cache_manager.h"
 
@@ -26,7 +27,7 @@ class GlobalKVConnectorTestPeer final {
  public:
   static void drain_lookup(KVCacheManager& manager) {
     manager.global_connector().lookups_.wait();
-    manager.drain_prefetch_completions();
+    manager.scheduler_tasks()->run_ready();
   }
 };
 

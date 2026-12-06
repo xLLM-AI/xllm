@@ -2137,7 +2137,8 @@ TEST(BatchTest, ChunkedPDTransferUsesStepWindow) {
   info.remote_instance_info.dp_size = 1;
   seq.kv_state().start_pd_send(std::move(info));
 
-  DisaggPDConnector connector(nullptr, nullptr);
+  SchedulerTaskQueue scheduler_tasks;
+  DisaggPDConnector connector(scheduler_tasks, nullptr, nullptr);
   Batch batch;
   batch.add(&seq, 8);
   test::submit_pd_push(connector, batch, 1);
@@ -2150,7 +2151,7 @@ TEST(BatchTest, ChunkedPDTransferUsesStepWindow) {
   EXPECT_EQ(mapping.remote_ids, (std::vector<uint64_t>{100, 101}));
   EXPECT_EQ(seq.kv_state().pd_transfer()->next_block_idx(BlockType::KV), 0u);
   batch.process_sample_output(RawForwardOutput{}, BatchOutputAction::IMMEDIATE);
-  connector.drain_completions();
+  scheduler_tasks.run_ready();
   seq.kv_state().pd_transfer()->wait_for_push();
   EXPECT_EQ(seq.kv_state().pd_transfer()->next_block_idx(BlockType::KV), 2u);
 }
@@ -2194,7 +2195,8 @@ TEST(BatchTest, PrefixCacheTransferIgnoresKvCacheCursor) {
   info.remote_instance_info.dp_size = 1;
   seq.kv_state().start_pd_send(std::move(info));
 
-  DisaggPDConnector connector(nullptr, nullptr);
+  SchedulerTaskQueue scheduler_tasks;
+  DisaggPDConnector connector(scheduler_tasks, nullptr, nullptr);
   Batch batch;
   batch.add(&seq, 2);
   test::submit_pd_push(connector, batch, 1);
@@ -2207,7 +2209,7 @@ TEST(BatchTest, PrefixCacheTransferIgnoresKvCacheCursor) {
   EXPECT_EQ(mapping.remote_ids, (std::vector<uint64_t>{100, 101, 102}));
   EXPECT_EQ(seq.kv_state().pd_transfer()->next_block_idx(BlockType::KV), 0u);
   batch.process_sample_output(RawForwardOutput{}, BatchOutputAction::IMMEDIATE);
-  connector.drain_completions();
+  scheduler_tasks.run_ready();
   seq.kv_state().pd_transfer()->wait_for_push();
   EXPECT_EQ(seq.kv_state().pd_transfer()->next_block_idx(BlockType::KV), 2u);
 }
@@ -2248,7 +2250,8 @@ TEST(BatchTest, ForwardInputPreservesTransferInfoAndBatchId) {
   info.remote_instance_info.dp_size = 1;
   seq.kv_state().start_pd_send(std::move(info));
 
-  DisaggPDConnector connector(nullptr, nullptr);
+  SchedulerTaskQueue scheduler_tasks;
+  DisaggPDConnector connector(scheduler_tasks, nullptr, nullptr);
   Batch batch;
   batch.add(&seq, 8);
   test::submit_pd_push(connector, batch, 1);
@@ -2300,7 +2303,8 @@ TEST(BatchTest, ForwardInputPackedRoundTripPreservesTransportFields) {
   info.remote_instance_info.dp_size = 2;
   seq.kv_state().start_pd_send(std::move(info));
 
-  DisaggPDConnector connector(nullptr, nullptr);
+  SchedulerTaskQueue scheduler_tasks;
+  DisaggPDConnector connector(scheduler_tasks, nullptr, nullptr);
   Batch batch;
   batch.add(&seq, 4);
   test::submit_pd_push(connector, batch, 1);

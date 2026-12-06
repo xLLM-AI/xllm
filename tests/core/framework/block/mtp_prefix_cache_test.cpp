@@ -20,6 +20,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "core/common/scheduler_task_queue.h"
 #include "core/framework/batch/batch_group.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/request/request.h"
@@ -399,7 +400,7 @@ TEST(HierarchyMtpPrefixCacheTest, RestoresEveryBlockProvenByStoreHash) {
   ASSERT_EQ(coordinator->queries().size(), 2u);
   EXPECT_FALSE(request_done);
   coordinator->finish_prefetch();
-  pool.drain_prefetch_completions();
+  pool.scheduler_tasks()->run_ready();
   ASSERT_TRUE(request_done);
   pool.allocate_shared(sequence);
   ASSERT_EQ(sequence->kv_cache_tokens_num(), 32u);
@@ -409,7 +410,7 @@ TEST(HierarchyMtpPrefixCacheTest, RestoresEveryBlockProvenByStoreHash) {
   pool.transfer_blocks(batches);
   EXPECT_EQ(coordinator->loads().size(), 2u);
   EXPECT_EQ(sequence->kv_state().num_cached_blocks(BlockType::KV), 0u);
-  pool.drain_prefetch_completions();
+  pool.scheduler_tasks()->run_ready();
   EXPECT_EQ(sequence->kv_state().num_cached_blocks(BlockType::KV), 2u);
   pool.deallocate(sequence);
   pool.transfer_blocks();
@@ -616,7 +617,7 @@ TEST(HierarchyMtpPrefixCacheTest, HostMatchRejectsDifferentNextToken) {
   });
   GlobalKVConnectorTestPeer::drain_lookup(pool);
   coordinator->finish_prefetch();
-  pool.drain_prefetch_completions();
+  pool.scheduler_tasks()->run_ready();
   ASSERT_TRUE(source_done);
   pool.deallocate(source->sequences().front().get());
 
@@ -668,7 +669,7 @@ TEST(TypedMtpPrefixCacheTest, StoreQueriesOnlyCompleteDependencyUnits) {
   ASSERT_EQ(coordinator->queries().size(), 35u);
   EXPECT_FALSE(ready_done);
   coordinator->finish_prefetch();
-  pool.drain_prefetch_completions();
+  pool.scheduler_tasks()->run_ready();
   ASSERT_TRUE(ready_done);
   Sequence* sequence = ready->sequences().front().get();
   pool.allocate_shared(sequence);

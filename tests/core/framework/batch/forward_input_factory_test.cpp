@@ -510,7 +510,8 @@ TYPED_TEST(ForwardInputFactoryTypedTest,
                                 : std::vector<uint64_t>{101};
         const auto local_blocks = sequence.kv_state().blocks(block_type);
         std::vector<Input> inputs;
-        DisaggPDConnector connector(nullptr, nullptr);
+        SchedulerTaskQueue scheduler_tasks;
+        DisaggPDConnector connector(scheduler_tasks, nullptr, nullptr);
         BatchGroup first_chunk(1);
         first_chunk[0].add(&sequence, /*allowed_max_token=*/4);
         test::submit_pd_push(
@@ -526,7 +527,7 @@ TYPED_TEST(ForwardInputFactoryTypedTest,
         EXPECT_EQ(first_mapping.remote_ids, first_remote_ids);
         first_chunk[0].process_sample_output(RawForwardOutput{},
                                              BatchOutputAction::IMMEDIATE);
-        connector.drain_completions();
+        scheduler_tasks.run_ready();
 
         global_config.cp_size(1).kv_split_size(4);
         BatchGroup second_chunk(1);

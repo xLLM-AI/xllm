@@ -112,7 +112,8 @@ PDScheduler::~PDScheduler() {
   // be waiting for block retirement, so keep consuming their commands while
   // another thread stops the producers. Server::stop itself waits for RPCs.
   auto rpc_server = ServerRegistry::get_instance().try_get_server(server_name_);
-  std::thread stop_producers([this, rpc_server] {
+  bool producers_stopped = false;
+  std::thread stop_producers([this, rpc_server, &producers_stopped] {
     if (rpc_server != nullptr) {
       rpc_server->stop();
     }
@@ -128,10 +129,18 @@ PDScheduler::~PDScheduler() {
 
     // The FIFO barrier follows every handoff task. All release producers have
     // stopped when it enqueues the terminal command.
-    prefill_threadpool_.schedule([this] { pd_connector_.finish_producing(); });
+    prefill_threadpool_.schedule([this, &producers_stopped] {
+      scheduler_tasks_->post(
+          [&producers_stopped] { producers_stopped = true; });
+    });
   });
-  pd_connector_.drain_until_stopped();
+  while (!producers_stopped) {
+    scheduler_tasks_->wait_for_work();
+    scheduler_tasks_->run_ready();
+  }
   stop_producers.join();
+  pd_connector_.finish_transfers();
+  scheduler_tasks_->run_ready();
 
   if (rpc_server != nullptr) {
     ServerRegistry::get_instance().unregister_server(server_name_);
@@ -283,7 +292,7 @@ BatchGroup PDScheduler::prepare_batch() {
 
 void PDScheduler::step(const absl::Duration& timeout) {
   ContinuousSchedulerBase::step(timeout);
-  pd_connector_.drain_completions();
+  scheduler_tasks_->run_ready();
   // Send first generation token to decode instance.
   // Always check (not gated on last_step_prefill_) because chunked prefill
   // mode does not set that flag and a chunked prefill may complete at any step.
@@ -639,10 +648,6 @@ void PDScheduler::release_failed_request(
 void PDScheduler::release_request_blocks(std::shared_ptr<Request> request,
                                          bool cache_prefix) {
   pd_connector_.retire(std::move(request), cache_prefix).get();
-}
-
-void PDScheduler::drain_request_releases() {
-  pd_connector_.drain_completions();
 }
 
 bool PDScheduler::release_reservation(const std::string& req_id,

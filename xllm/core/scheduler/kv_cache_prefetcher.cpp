@@ -19,6 +19,7 @@ limitations under the License.
 
 #include <utility>
 
+#include "core/common/scheduler_task_queue.h"
 #include "core/framework/request/request.h"
 #include "core/kv_cache/manager/kv_cache_manager.h"
 #include "core/scheduler/scheduler_notifier.h"
@@ -33,10 +34,7 @@ KVCachePrefetcher::KVCachePrefetcher(
     : manager_(manager),
       admission_mutex_(admission_mutex),
       notifier_(std::move(notifier)),
-      enqueue_ready_request_(std::move(enqueue_ready_request)) {
-  manager_.set_prefetch_completion_callback(
-      [notifier = notifier_]() { notifier->notify(); });
-}
+      enqueue_ready_request_(std::move(enqueue_ready_request)) {}
 
 KVCachePrefetcher::~KVCachePrefetcher() {
   CHECK_EQ(pending_requests_.load(std::memory_order_acquire), 0u)
@@ -58,8 +56,6 @@ size_t KVCachePrefetcher::num_pending_requests() const {
 }
 
 void KVCachePrefetcher::drain() {
-  // Host copy completions can arrive without any Store admission in flight.
-  manager_.drain_prefetch_completions();
   if (num_pending_requests() == 0) {
     return;
   }
@@ -88,7 +84,7 @@ void KVCachePrefetcher::drain() {
     // Release cancelled requests before completion processing so their
     // leases do not linger across prefetch callbacks.
     requests.clear();
-    manager_.drain_prefetch_completions();
+    manager_.scheduler_tasks()->run_ready();
   }
 
   std::deque<std::shared_ptr<Request>> completed;
@@ -116,7 +112,6 @@ void KVCachePrefetcher::drain() {
 }
 
 void KVCachePrefetcher::shutdown() {
-  manager_.set_prefetch_completion_callback({});
   {
     std::lock_guard<std::mutex> lock(admission_mutex_);
     for (const std::shared_ptr<Request>& request : admissions_) {
@@ -129,6 +124,7 @@ void KVCachePrefetcher::shutdown() {
     CHECK_GE(previous, unissued);
   }
   manager_.shutdown_storage_prefetch();
+  manager_.scheduler_tasks()->run_ready();
   drain();
   CHECK_EQ(pending_requests_.load(std::memory_order_acquire), 0u)
       << "KVCachePrefetcher shut down with pending prefetch callbacks";

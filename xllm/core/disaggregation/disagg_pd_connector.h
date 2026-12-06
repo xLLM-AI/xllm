@@ -43,7 +43,8 @@ bool has_rank_preserving_kv_groups(const proto::DisaggResponse& response);
 
 class DisaggPDConnector final : public KVConnector {
  public:
-  DisaggPDConnector(KVCacheManager* cache,
+  DisaggPDConnector(SchedulerTaskQueue& scheduler_tasks,
+                    KVCacheManager* cache,
                     std::shared_ptr<KVTransferCoordinator> transport);
 
   // The scheduler chooses the peer and applies its existing admission policy
@@ -95,8 +96,7 @@ class DisaggPDConnector final : public KVConnector {
   // Keep both the request and its blocks alive until the scheduling thread
   // has actually performed the release. RPC threads can wait for the receipt.
   std::future<void> retire(std::shared_ptr<Request> request, bool cache_prefix);
-  void finish_producing();
-  void drain_until_stopped();
+  void finish_transfers() { wait_for_transfers(); }
 
  private:
   friend class PDSchedulerTestPeer;
@@ -124,8 +124,6 @@ class DisaggPDConnector final : public KVConnector {
   ThreadPool release_thread_{/*num_threads=*/1,
                              /*cpu_binding=*/false,
                              /*pool_name=*/"PDConnector.release"};
-
-  bool producers_stopped_ = false;
 };
 
 }  // namespace xllm

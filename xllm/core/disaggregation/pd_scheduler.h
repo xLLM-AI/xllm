@@ -196,9 +196,10 @@ class PDScheduler : public ContinuousScheduler<> {
                               options,
                               std::move(model_residency_coordinator),
                               std::move(distributed_worker_manager)),
-        pd_connector_(kv_cache_manager_, std::move(kv_transfer_coordinator)),
+        pd_connector_(*scheduler_tasks_,
+                      kv_cache_manager_,
+                      std::move(kv_transfer_coordinator)),
         server_name_("PDServer") {
-    pd_connector_.set_completion_callback([this] { notifier_->notify(); });
     if (!options_.instance_role().has_value()) {
       LOG(FATAL) << "Instance type is not set in disagg pd mode.";
     }
@@ -206,8 +207,6 @@ class PDScheduler : public ContinuousScheduler<> {
 
   BatchGroup prepare_batch() override;
   void release_failed_request(const std::shared_ptr<Request>& request) override;
-
-  void drain_request_releases() override;
 
   void do_permanent_rejection(const std::shared_ptr<Request>& request,
                               int32_t status_code);

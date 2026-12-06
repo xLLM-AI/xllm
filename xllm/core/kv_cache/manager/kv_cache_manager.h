@@ -15,14 +15,12 @@ limitations under the License.
 
 #pragma once
 
-#include <array>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <string>
 #include <vector>
 
-#include "core/kv_cache/connector/kv_connector.h"
 #include "core/kv_cache/events/kv_cache_event_publisher.h"
 #include "core/kv_cache/layout/cache_capacity_snapshot.h"
 #include "core/kv_cache/layout/cache_growth_requirements.h"
@@ -39,6 +37,7 @@ limitations under the License.
 namespace xllm {
 
 class VmmKVPageAllocator;
+class SchedulerTaskQueue;
 class KVTransferCoordinatorBase;
 class HostKVConnector;
 class GlobalKVConnector;
@@ -68,7 +67,6 @@ class KVCacheManager {
   using KVCacheReservation = std::pair<Sequence*, size_t>;
 
   using PrefetchDoneCallback = std::function<void(std::shared_ptr<Request>)>;
-  using PrefetchCompletionCallback = std::function<void()>;
 
   using Options = KVCacheManagerOptions;
 
@@ -142,10 +140,9 @@ class KVCacheManager {
   virtual bool has_storage_prefetch() const;
   virtual void prefetch_from_storage(std::shared_ptr<Request> request,
                                      PrefetchDoneCallback done);
-  virtual void set_prefetch_completion_callback(
-      PrefetchCompletionCallback callback);
-  // Apply transfer results on the scheduler thread before admission.
-  virtual void drain_prefetch_completions();
+  const std::shared_ptr<SchedulerTaskQueue>& scheduler_tasks() const {
+    return scheduler_tasks_;
+  }
   virtual void shutdown_storage_prefetch();
   virtual void publish_prefix(Sequence* sequence);
   virtual void publish_prefix(Sequence* sequence, size_t num_tokens);
@@ -195,8 +192,6 @@ class KVCacheManager {
   }
 
  private:
-  std::array<KVConnector*, 2> connectors() const;
-
   friend class CacheTierTestPeer;
   PrefillRestoreBatch* restore_batch_for(const Sequence& sequence) const;
   bool allocate_device(Sequence* sequence, size_t num_tokens);
@@ -216,6 +211,8 @@ class KVCacheManager {
   std::unique_ptr<MultiDPGroupBlockManager> device_blocks_;
 
  private:
+  // The scheduler runs tasks from this queue while the manager supplies them.
+  std::shared_ptr<SchedulerTaskQueue> scheduler_tasks_;
   // Global I/O retires before the Host partitions backing its leases.
   std::unique_ptr<HostKVConnector> host_connector_;
   std::unique_ptr<GlobalKVConnector> global_kv_connector_;

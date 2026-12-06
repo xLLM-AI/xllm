@@ -21,13 +21,12 @@ limitations under the License.
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <utility>
 
+#include "core/common/scheduler_task_queue.h"
 #include "core/common/types.h"
 #include "core/kv_cache/transfer/kv_transfer_completion.h"
 
@@ -37,7 +36,6 @@ class Sequence;
 
 class KVConnector {
  public:
-  using CompletionCallback = std::function<void()>;
   virtual ~KVConnector() = default;
 
   class PrefixMatch final {
@@ -106,18 +104,18 @@ class KVConnector {
   using BuildResult = folly::Expected<Plan, Status>;
   virtual BuildResult build_transfer_plan(TransferOption&& option) = 0;
   Status submit(Plan plan, OnDone on_done = {});
-  void set_completion_callback(CompletionCallback callback);
-  void drain_completions();
-  bool has_submitted_transfers() const;
 
  protected:
+  explicit KVConnector(SchedulerTaskQueue& scheduler_tasks)
+      : scheduler_tasks_(scheduler_tasks) {}
+  // Worker completion alone does not release the plan's cache reservations.
+  bool has_in_flight_transfers() const;
   void wait_for_transfers();
-  void enqueue_completion(folly::Function<void()> completion);
+
+  SchedulerTaskQueue& scheduler_tasks_;
 
  private:
-  mutable std::mutex mutex_;
-  CompletionCallback wake_;
-  std::deque<folly::Function<void()>> completed_;
+  std::atomic<size_t> pending_{0};
   KVTransferTracker transfers_;
 };
 

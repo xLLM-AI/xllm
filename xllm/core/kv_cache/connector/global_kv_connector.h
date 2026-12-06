@@ -33,8 +33,8 @@ class ThreadPool;
 
 class GlobalKVConnector final : public KVConnector {
  public:
-  explicit GlobalKVConnector(
-      std::shared_ptr<KVTransferCoordinatorBase> workers);
+  GlobalKVConnector(SchedulerTaskQueue& scheduler_tasks,
+                    std::shared_ptr<KVTransferCoordinatorBase> workers);
   ~GlobalKVConnector() override;
 
   class ReadOption final : public TransferOption {
@@ -75,7 +75,6 @@ class GlobalKVConnector final : public KVConnector {
 
  private:
   friend class GlobalKVConnectorTestPeer;
-  friend class HierarchyCacheConnector;
   LookupResult match_store_prefix(
       uint32_t dp_rank,
       const HostKVConnector::StoreProbe& probe) const;

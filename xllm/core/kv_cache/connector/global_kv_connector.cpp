@@ -115,8 +115,9 @@ class GlobalKVConnector::WritePlan final : public TransferPlan {
 };
 
 GlobalKVConnector::GlobalKVConnector(
+    SchedulerTaskQueue& scheduler_tasks,
     std::shared_ptr<KVTransferCoordinatorBase> workers)
-    : workers_(std::move(workers)) {}
+    : KVConnector(scheduler_tasks), workers_(std::move(workers)) {}
 GlobalKVConnector::~GlobalKVConnector() { shutdown(); }
 
 KVConnector::BuildResult GlobalKVConnector::build_transfer_plan(
@@ -217,7 +218,7 @@ void GlobalKVConnector::lookup_prefix(
               << ", candidates=" << probe->keys.units.size()
               << ", present=" << result->units.size();
     }
-    enqueue_completion(
+    scheduler_tasks_.post(
         [done = std::move(done), result = std::move(result)]() mutable {
           done(std::move(result));
         });
@@ -228,7 +229,6 @@ void GlobalKVConnector::lookup_prefix(
 void GlobalKVConnector::shutdown() {
   stopping_.store(true);
   lookups_.wait();
-  drain_completions();
   wait_for_transfers();
 }
 

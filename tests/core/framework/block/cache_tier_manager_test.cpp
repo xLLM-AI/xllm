@@ -33,6 +33,7 @@ limitations under the License.
 #include <vector>
 
 #include "common/global_flags.h"
+#include "core/common/scheduler_task_queue.h"
 #include "core/framework/batch/batch_factory.h"
 #include "core/framework/batch/batch_group.h"
 #include "core/kv_cache/block/block_manager_impl.h"
@@ -100,7 +101,7 @@ class CacheTierTestPeer final {
     BatchGroup batches(/*dp_size=*/1);
     batches[0].add(&sequence, /*allowed_max_token=*/1);
     pool.transfer_blocks(batches);
-    pool.drain_prefetch_completions();
+    pool.scheduler_tasks()->run_ready();
   }
 
   static std::unique_ptr<HostKVConnector> take_host_connector(
@@ -909,7 +910,7 @@ TEST_F(CacheTierManagerTest, VmmOffloadPinsSourcePagesUntilCopyCompletes) {
     EXPECT_EQ(allocator.unmapping_count(), 0u);
 
     coordinator->finish_worker(0, success);
-    pool.drain_prefetch_completions();
+    pool.scheduler_tasks()->run_ready();
     EXPECT_FALSE(pool.has_pending_async_block_release());
     EXPECT_EQ(host_leaf->num_blocks_in_prefix_cache(), success ? 6u : 0u);
     // Seven usable blocks force eviction across both physical pages. The
@@ -1056,7 +1057,7 @@ TEST_F(CacheTierManagerTest,
 
     coordinator->complete(/*success=*/true);
     EXPECT_EQ(device_leaf->num_blocks_in_prefix_cache(), 0u);
-    pool.drain_prefetch_completions();
+    pool.scheduler_tasks()->run_ready();
     EXPECT_EQ(device_leaf->num_blocks_in_prefix_cache(), cancel ? 0u : 6u);
     EXPECT_FALSE(pool.has_pending_async_block_release());
     if (!cancel) {
@@ -1099,11 +1100,11 @@ TEST_F(CacheTierManagerTest,
   EXPECT_EQ(sequence.kv_state().num_cached_blocks(BlockType::KV), 0u);
   // Installing a scheduler wakeup after completion must observe queued work.
   size_t notifications = 0;
-  pool.set_prefetch_completion_callback([&] { ++notifications; });
+  pool.scheduler_tasks()->set_wakeup([&] { ++notifications; });
   EXPECT_EQ(notifications, 1u);
   pool.publish_prefix(&sequence);
   EXPECT_EQ(sequence.kv_state().num_cached_blocks(BlockType::KV), 0u);
-  pool.drain_prefetch_completions();
+  pool.scheduler_tasks()->run_ready();
   EXPECT_EQ(sequence.kv_state().num_cached_blocks(BlockType::KV), 4u);
   pool.deallocate(&sequence);
 }
@@ -1151,7 +1152,7 @@ TEST_F(CacheTierManagerTest,
   ASSERT_EQ(transfer->dispatched_infos().size(), 2u);
   EXPECT_EQ(transfer->dispatched_infos()[0].dst_block_id, a[0].id());
   EXPECT_EQ(transfer->dispatched_infos()[1].dst_block_id, a[1].id());
-  pool.drain_prefetch_completions();
+  pool.scheduler_tasks()->run_ready();
   pool.deallocate_without_cache(&first);
   pool.deallocate_without_cache(&second);
 }
@@ -1183,22 +1184,22 @@ TEST_F(CacheTierManagerTest,
     seq.kv_state().set_kv_cache_tokens_num((chunk + 1) * 128);
     batch[0].process_sample_output(RawForwardOutput{},
                                    BatchOutputAction::RESERVE_PENDING);
-    pool.drain_prefetch_completions();
+    pool.scheduler_tasks()->run_ready();
     EXPECT_EQ(host.at(BlockType::KV).leaf->num_blocks_in_prefix_cache(),
               chunk * 8);
     EXPECT_EQ(host.at(BlockType::LINEAR).leaf->num_blocks_in_prefix_cache(),
               0u);
     batch[0].process_sample_output(RawForwardOutput{},
                                    BatchOutputAction::COMMIT_PENDING);
-    pool.drain_prefetch_completions();
+    pool.scheduler_tasks()->run_ready();
     EXPECT_EQ(host.at(BlockType::KV).leaf->num_blocks_in_prefix_cache(),
               chunk * 8);
     coordinator->finish_writeback(0);
-    pool.drain_prefetch_completions();
+    pool.scheduler_tasks()->run_ready();
     EXPECT_EQ(host.at(BlockType::KV).leaf->num_blocks_in_prefix_cache(),
               chunk * 8);
     coordinator->finish_writeback(1);
-    pool.drain_prefetch_completions();
+    pool.scheduler_tasks()->run_ready();
     EXPECT_EQ(host.at(BlockType::KV).leaf->num_blocks_in_prefix_cache(),
               (chunk + 1) * 8);
     EXPECT_EQ(host.at(BlockType::LINEAR).leaf->num_blocks_in_prefix_cache(),
@@ -1254,7 +1255,7 @@ TEST_F(CacheTierManagerTest, BatchRestoresOnlyItsSequencesAndRetiresEachLease) {
   EXPECT_TRUE(device->allocate_shared(cancel_tokens).empty());
   const size_t held = device->num_used_blocks();
   transfer->complete(true);
-  pool.drain_prefetch_completions();
+  pool.scheduler_tasks()->run_ready();
   EXPECT_EQ(device->num_used_blocks() + 1, held);
   EXPECT_EQ(host->evict_prefix_cache(3), 1u);
   auto restored = device->allocate_shared(keep_tokens);
@@ -1275,7 +1276,7 @@ TEST_F(CacheTierManagerTest, BatchRestoresOnlyItsSequencesAndRetiresEachLease) {
   EXPECT_EQ(transfer->dispatched_infos()[0].dst_block_id,
             later.kv_state().blocks(BlockType::KV)[0].id());
   transfer->complete(true, /*copy_index=*/1);
-  pool.drain_prefetch_completions();
+  pool.scheduler_tasks()->run_ready();
   pool.deallocate_without_cache(&keep);
   pool.deallocate_without_cache(&later);
 }
@@ -1315,14 +1316,14 @@ TEST_F(CacheTierManagerTest, HostRestorePlanRetiresOnceAndCanOutliveItsBatch) {
       connector.submit(abandoned, [&](const auto&) { ++notifications; }).ok());
   EXPECT_EQ(transfers->dispatch_count(), 0u);
   EXPECT_EQ(notifications, 0u);
-  connector.drain_completions();
+  pool.scheduler_tasks()->run_ready();
   EXPECT_EQ(notifications, 1u);
   abandoned.reset();
   auto batches = BatchFactory(1).create_batches({&sequence}, {1});
   pool.transfer_blocks(batches);
   EXPECT_EQ(transfers->dispatch_count(), 1u);
   transfers->complete(true);
-  connector.drain_completions();
+  pool.scheduler_tasks()->run_ready();
   EXPECT_EQ(notifications, 1u);
   pool.deallocate_without_cache(&sequence);
 }
@@ -1357,13 +1358,13 @@ TEST_F(CacheTierManagerTest,
   second[0].add(&sequence, /*allowed_max_token=*/1);
   pool.transfer_blocks(second);
   coordinator->complete(/*success=*/true, /*copy_index=*/0);
-  pool.drain_prefetch_completions();
+  pool.scheduler_tasks()->run_ready();
   pool.publish_prefix(&sequence);
   EXPECT_EQ(sequence.kv_state().num_cached_blocks(BlockType::KV), 0u);
   EXPECT_TRUE(pool.has_pending_async_block_release());
 
   coordinator->complete(/*success=*/true, /*copy_index=*/1);
-  pool.drain_prefetch_completions();
+  pool.scheduler_tasks()->run_ready();
   EXPECT_EQ(sequence.kv_state().num_cached_blocks(BlockType::KV), 4u);
   pool.deallocate(&sequence);
 }
@@ -1400,7 +1401,7 @@ TEST_F(CacheTierManagerTest, VmmRestoreCompletionPublishesOnlyRestoredTokens) {
   // An overlapping schedule can drain H2D completion during that forward.
   sequence.kv_state().set_kv_cache_tokens_num(24);
   coordinator->complete(/*success=*/true);
-  pool.drain_prefetch_completions();
+  pool.scheduler_tasks()->run_ready();
   EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 24u);
   EXPECT_EQ(device_leaf->num_blocks_in_prefix_cache(), 4u);
 
@@ -1494,7 +1495,7 @@ TEST_F(CacheTierManagerTest, VmmChunkGrowthOffloadsEachCompletedBlockOnce) {
     EXPECT_EQ(CacheTierTestPeer::pending_offload_pair_count(pool), 3u);
     pool.transfer_blocks();
     coordinator->finish_worker(0, true);
-    pool.drain_prefetch_completions();
+    pool.scheduler_tasks()->run_ready();
     EXPECT_FALSE(pool.has_pending_async_block_release());
     EXPECT_EQ(CacheTierTestPeer::host_leaves(pool)
                   .at(BlockType::KV)
@@ -1537,7 +1538,7 @@ TEST_F(CacheTierManagerTest, KvEventsPublishHostOnlyAfterSuccessfulCopy) {
       EXPECT_EQ(host_count(), 0);
       coordinator->finish_worker(/*index=*/0, success);
       EXPECT_EQ(host_count(), 0);
-      pool.drain_prefetch_completions();
+      pool.scheduler_tasks()->run_ready();
       EXPECT_EQ(host_count(), success ? 4 : 0);
       EXPECT_FALSE(pool.has_pending_async_block_release());
       evict_device_prefix_cache(pool);
@@ -1564,7 +1565,7 @@ TEST_F(CacheTierManagerTest, EmptyCopyResultsDoNotAdvertiseHostResidency) {
   sequence.kv_state().set_kv_cache_tokens_num(tokens.size());
   pool.deallocate(&sequence);
   pool.transfer_blocks();
-  pool.drain_prefetch_completions();
+  pool.scheduler_tasks()->run_ready();
   const nlohmann::json state = journal->read("", 0);
   ASSERT_EQ(state["events"].size(), 2);
   for (const auto& event : state["events"]) {
@@ -2953,7 +2954,7 @@ TEST_F(CacheTierManagerTest,
         EXPECT_EQ(entry.leaf->num_blocks_in_prefix_cache(), 0u);
       }
       const auto commit_start = std::chrono::steady_clock::now();
-      pool.drain_prefetch_completions();
+      pool.scheduler_tasks()->run_ready();
       const int64_t commit_us =
           std::chrono::duration_cast<std::chrono::microseconds>(
               std::chrono::steady_clock::now() - commit_start)
@@ -3005,9 +3006,9 @@ TEST_F(CacheTierManagerTest,
   EXPECT_EQ(host->num_used_blocks(), 2u);
   EXPECT_TRUE(pool.has_pending_async_block_release());
   size_t notifications = 0;
-  pool.set_prefetch_completion_callback([&] { ++notifications; });
+  pool.scheduler_tasks()->set_wakeup([&] { ++notifications; });
   EXPECT_EQ(notifications, 1u);
-  pool.drain_prefetch_completions();
+  pool.scheduler_tasks()->run_ready();
   EXPECT_EQ(host->num_blocks_in_prefix_cache(), 2u);
   EXPECT_EQ(host->num_used_blocks(), 0u);
   EXPECT_FALSE(pool.has_pending_async_block_release());
@@ -3032,7 +3033,7 @@ TEST_F(CacheTierManagerTest,
   pool.deallocate_without_cache(&sequence);
   pool.transfer_blocks();
   coordinator->finish_worker(0, true);
-  pool.drain_prefetch_completions();
+  pool.scheduler_tasks()->run_ready();
   EXPECT_FALSE(pool.has_pending_async_block_release());
   EXPECT_EQ(device->num_used_blocks(), 1u);
   Block::release(std::move(alias));
@@ -3063,7 +3064,7 @@ TEST_F(CacheTierManagerTest, HostKVConnectorSavesAndLoadsAcrossDeviceReuse) {
   pool.transfer_blocks();
   ASSERT_EQ(transfer->writes().size(), 2u);
   EXPECT_EQ(host->num_blocks_in_prefix_cache(), 0u);
-  pool.drain_prefetch_completions();
+  pool.scheduler_tasks()->run_ready();
   EXPECT_EQ(host->num_blocks_in_prefix_cache(), 2u);
 
   evict_device_prefix_cache(pool);
@@ -3085,7 +3086,7 @@ TEST_F(CacheTierManagerTest, HostKVConnectorSavesAndLoadsAcrossDeviceReuse) {
               transfer->writes()[index].dst_block_id);
   }
   EXPECT_EQ(device->num_blocks_in_prefix_cache(), 0u);
-  pool.drain_prefetch_completions();
+  pool.scheduler_tasks()->run_ready();
   EXPECT_EQ(device->num_blocks_in_prefix_cache(), 2u);
   EXPECT_EQ(host->num_blocks_in_prefix_cache(), 2u);
   pool.deallocate(&consumer);
@@ -3116,7 +3117,7 @@ TEST_F(CacheTierManagerTest,
   ASSERT_EQ(transfer->writes().size(), 1u);
   EXPECT_EQ(transfer->write_dp, 1);
   EXPECT_EQ(host->num_blocks_in_prefix_cache(), 0u);
-  pool.drain_prefetch_completions();
+  pool.scheduler_tasks()->run_ready();
 
   std::vector<int32_t> advertised;
   const auto snapshot = journal->read("", 0, 8, "cpu");
@@ -3141,7 +3142,7 @@ TEST_F(CacheTierManagerTest,
   EXPECT_EQ(host->evict_prefix_cache(1), 0u);
   EXPECT_TRUE(host->allocate(1).empty());
   transfer->finish_load();
-  pool.drain_prefetch_completions();
+  pool.scheduler_tasks()->run_ready();
   ASSERT_EQ(transfer->loads().size(), 1u);
   EXPECT_EQ(transfer->loads()[0].src_block_id,
             transfer->writes()[0].dst_block_id);
@@ -3664,12 +3665,12 @@ TEST_F(CacheTierManagerTest, HostHitIsAdmittedWhileGlobalSnapshotIsPending) {
       source.kv_state().set_kv_cache_tokens_num(tokens.size());
       batch[0].process_sample_output(RawForwardOutput{},
                                      BatchOutputAction::RESERVE_PENDING);
-      manager.drain_prefetch_completions();
+      manager.scheduler_tasks()->run_ready();
       EXPECT_NE(transfers->last_direction, TransferType::H2G);
       batch[0].process_sample_output(RawForwardOutput{},
                                      BatchOutputAction::COMMIT_PENDING);
       manager.deallocate(&source);
-      manager.drain_prefetch_completions();
+      manager.scheduler_tasks()->run_ready();
       EXPECT_NE(transfers->last_direction, TransferType::H2G);
       transfers->finish_writeback(0);
     } else {
@@ -3679,7 +3680,7 @@ TEST_F(CacheTierManagerTest, HostHitIsAdmittedWhileGlobalSnapshotIsPending) {
       EXPECT_EQ(transfers->last_direction, TransferType::D2H);
       transfers->finish_worker(0, true);
     }
-    manager.drain_prefetch_completions();
+    manager.scheduler_tasks()->run_ready();
     EXPECT_EQ(transfers->last_direction, TransferType::H2G);
 
     evict_device_prefix_cache(manager);
@@ -3687,7 +3688,7 @@ TEST_F(CacheTierManagerTest, HostHitIsAdmittedWhileGlobalSnapshotIsPending) {
     bool admitted = false;
     manager.prefetch_from_storage(
         request, [&](auto ready) { admitted = ready == request; });
-    manager.drain_prefetch_completions();
+    manager.scheduler_tasks()->run_ready();
     EXPECT_TRUE(admitted);
     EXPECT_EQ(
         request->sequences().front()->host_kv_state().kv_cache_tokens_num(),
@@ -3698,7 +3699,7 @@ TEST_F(CacheTierManagerTest, HostHitIsAdmittedWhileGlobalSnapshotIsPending) {
     CacheTierTestPeer::dispatch_pending_h2d(manager, *replay);
     EXPECT_EQ(transfers->restored_blocks, 2u);
     transfers->finish_worker(0, true);
-    manager.drain_prefetch_completions();
+    manager.scheduler_tasks()->run_ready();
     EXPECT_FALSE(manager.has_pending_async_block_release());
     manager.deallocate(request.get());
   }
@@ -3723,9 +3724,9 @@ TEST_F(CacheTierManagerTest, StoreLocalHitQueuesCompletionWithoutTransfer) {
   EXPECT_EQ(admissions, 0u);
   EXPECT_FALSE(sequence->host_kv_state().prefix_cache_matched());
   size_t notifications = 0;
-  pool.set_prefetch_completion_callback([&] { ++notifications; });
+  pool.scheduler_tasks()->set_wakeup([&] { ++notifications; });
   EXPECT_EQ(notifications, 1u);
-  pool.drain_prefetch_completions();
+  pool.scheduler_tasks()->run_ready();
   EXPECT_EQ(admissions, 1u);
   EXPECT_TRUE(sequence->host_kv_state().prefix_cache_matched());
   EXPECT_EQ(sequence->kv_cache_tokens_num(), 256u);
@@ -3755,7 +3756,7 @@ TEST_F(CacheTierManagerTest, StoreLookupReservesOnlyTheSelectedHostRange) {
   EXPECT_EQ(host->num_free_blocks() + 2, available);
   EXPECT_EQ(host->num_blocks_in_prefix_cache(), 0u);
   workers->finish_worker(0, 2);
-  manager.drain_prefetch_completions();
+  manager.scheduler_tasks()->run_ready();
   EXPECT_EQ(admissions, 1u);
   EXPECT_EQ(request->sequences().front()->kv_cache_tokens_num(), 256u);
   EXPECT_EQ(host->num_blocks_in_prefix_cache(), 2u);
@@ -3795,7 +3796,7 @@ TEST_F(CacheTierManagerTest,
                 PrefetchControl::CONTINUE);
       workers->result()->mark_worker_failed();
       workers->result()->mark_worker_ended(0, true, true);
-      manager.drain_prefetch_completions();
+      manager.scheduler_tasks()->run_ready();
     }
     ASSERT_TRUE(status.has_value());
     EXPECT_EQ(status->code(), StatusCode::UNAVAILABLE);
@@ -3826,16 +3827,16 @@ TEST_F(CacheTierManagerTest, StoreDuplicateWorkerEndAdmitsRequestOnce) {
   coordinator->finish_worker(/*worker_index=*/0, /*hit_units=*/2);
   coordinator->result()->mark_worker_ended(
       /*worker_index=*/0, /*worker_ok=*/true, /*worker_quiescent=*/true);
-  pool.drain_prefetch_completions();
+  pool.scheduler_tasks()->run_ready();
   EXPECT_EQ(admissions, 0u);
   coordinator->finish_worker(/*worker_index=*/1, /*hit_units=*/2);
   coordinator->result()->mark_worker_ended(
       /*worker_index=*/1, /*worker_ok=*/true, /*worker_quiescent=*/true);
-  pool.drain_prefetch_completions();
+  pool.scheduler_tasks()->run_ready();
   EXPECT_EQ(admissions, 1u);
   coordinator->result()->mark_worker_ended(
       /*worker_index=*/1, /*worker_ok=*/true, /*worker_quiescent=*/true);
-  pool.drain_prefetch_completions();
+  pool.scheduler_tasks()->run_ready();
   EXPECT_EQ(admissions, 1u);
   pool.deallocate(request->sequences().front().get());
 }
@@ -3868,11 +3869,11 @@ TEST_F(CacheTierManagerTest, StoreMultiSequenceRequestWaitsForEveryRank) {
   });
   GlobalKVConnectorTestPeer::drain_lookup(pool);
   EXPECT_EQ(coordinator->dp_rank(), 1u);
-  pool.drain_prefetch_completions();
+  pool.scheduler_tasks()->run_ready();
   EXPECT_EQ(admissions, 0u);
   EXPECT_TRUE(request->sequences()[0]->host_kv_state().prefix_cache_matched());
   coordinator->finish_worker(/*worker_index=*/0, /*hit_units=*/2);
-  pool.drain_prefetch_completions();
+  pool.scheduler_tasks()->run_ready();
   EXPECT_EQ(admissions, 1u);
   EXPECT_TRUE(request->sequences()[1]->host_kv_state().prefix_cache_matched());
   pool.deallocate(request.get());
@@ -3934,7 +3935,7 @@ TEST_F(CacheTierManagerTest, StoragePrefetchTimeoutWaitsForWorkersToEnd) {
   Sequence* sequence = request->sequences().front().get();
   bool completed = false;
   int32_t completion_notifications = 0;
-  pool.set_prefetch_completion_callback(
+  pool.scheduler_tasks()->set_wakeup(
       [&completion_notifications] { ++completion_notifications; });
 
   pool.prefetch_from_storage(
@@ -3969,7 +3970,7 @@ TEST_F(CacheTierManagerTest, StoragePrefetchTimeoutWaitsForWorkersToEnd) {
 
   EXPECT_FALSE(completed);
   EXPECT_EQ(completion_notifications, 2);
-  pool.drain_prefetch_completions();
+  pool.scheduler_tasks()->run_ready();
   EXPECT_TRUE(completed);
   EXPECT_EQ(sequence->host_kv_state().num_blocks(BlockType::KV), 2u);
   EXPECT_EQ(sequence->kv_cache_tokens_num(), 256u);
@@ -4015,7 +4016,7 @@ TEST_F(CacheTierManagerTest, StoragePrefetchPublishesOnlyAfterAllTpWorkersEnd) {
 
   EXPECT_FALSE(completed);
   EXPECT_FALSE(sequence->host_kv_state().prefix_cache_matched());
-  pool.drain_prefetch_completions();
+  pool.scheduler_tasks()->run_ready();
   EXPECT_TRUE(completed);
   EXPECT_FALSE(sequence->kv_state().has_any_blocks());
   EXPECT_TRUE(sequence->host_kv_state().has_any_blocks());
@@ -4068,7 +4069,7 @@ TEST_F(CacheTierManagerTest, CancelledStoragePrefetchReleasesReservedBlocks) {
   coordinator->finish_worker(/*worker_index=*/1, /*hit_units=*/2);
 
   EXPECT_FALSE(completed);
-  pool.drain_prefetch_completions();
+  pool.scheduler_tasks()->run_ready();
   EXPECT_TRUE(completed);
   EXPECT_EQ(host_leaf->num_free_blocks(), free_blocks_before);
   EXPECT_EQ(host_leaf->num_blocks_in_prefix_cache(), cached_blocks_before);
@@ -4092,7 +4093,7 @@ TEST_F(CacheTierManagerTest, CancelledStoragePrefetchReleasesReservedBlocks) {
                              /*worker_ok=*/false,
                              /*worker_quiescent=*/false);
   coordinator->finish_worker(/*worker_index=*/1, /*hit_units=*/2);
-  pool.drain_prefetch_completions();
+  pool.scheduler_tasks()->run_ready();
   EXPECT_TRUE(completed);
   EXPECT_FALSE(sequence->host_kv_state().has_any_blocks());
   EXPECT_EQ(host_leaf->num_free_blocks(), free_blocks_during_write);
@@ -4138,7 +4139,7 @@ TEST_F(CacheTierManagerTest, FailedStoragePrefetchDoesNotPublishHostPrefix) {
   engine->finish_worker(/*worker_index=*/0,
                         /*hit_units=*/0,
                         /*worker_ok=*/false);
-  pool.drain_prefetch_completions();
+  pool.scheduler_tasks()->run_ready();
 
   EXPECT_TRUE(completed);
   EXPECT_EQ(host_leaf->num_used_blocks(), 0u);
@@ -4179,7 +4180,7 @@ TEST_F(CacheTierManagerTest,
   EXPECT_FALSE(completed);
   coordinator->finish_worker(/*worker_index=*/1, /*hit_units=*/1);
   EXPECT_FALSE(completed);
-  pool.drain_prefetch_completions();
+  pool.scheduler_tasks()->run_ready();
   ASSERT_TRUE(completed);
 
   pool.allocate_shared(sequence);
@@ -4227,7 +4228,7 @@ TEST_F(CacheTierManagerTest, TypedStoragePrefetchStopsAtFirstIncompleteUnit) {
   coordinator->finish_worker(/*worker_index=*/1, /*hit_units=*/2);
 
   EXPECT_FALSE(completed);
-  pool.drain_prefetch_completions();
+  pool.scheduler_tasks()->run_ready();
   EXPECT_TRUE(completed);
   EXPECT_FALSE(sequence->host_kv_state().has_any_blocks());
   EXPECT_TRUE(sequence->host_kv_state().prefix_cache_matched());
@@ -4472,7 +4473,7 @@ TEST_F(CacheTierManagerTest,
     } else {
       EXPECT_EQ(engine->result(), nullptr);
     }
-    pool.drain_prefetch_completions();
+    pool.scheduler_tasks()->run_ready();
     ASSERT_TRUE(completed);
     const size_t restored = get_hit ? deepest : 0;
     EXPECT_EQ(sequence->kv_cache_tokens_num(), restored * 128);

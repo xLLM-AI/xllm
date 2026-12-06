@@ -49,6 +49,7 @@ struct HostPrefixWrite {
 class HostKVConnector final : public KVConnector {
  public:
   HostKVConnector(
+      SchedulerTaskQueue& scheduler_tasks,
       MultiDPGroupBlockManager& device_managers,
       const KVCacheManagerOptions& options,
       std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator);

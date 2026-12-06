@@ -74,10 +74,12 @@ void finalize_host_blocks(bool publish,
 }  // namespace
 
 HostKVConnector::HostKVConnector(
+    SchedulerTaskQueue& scheduler_tasks,
     MultiDPGroupBlockManager& device_managers,
     const KVCacheManagerOptions& options,
     std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator)
-    : device_managers_(device_managers),
+    : KVConnector(scheduler_tasks),
+      device_managers_(device_managers),
       transfer_coordinator_(std::move(transfer_coordinator)),
       pending_writes_(device_managers.size()),
       layerwise_host_offload_(options.layerwise_host_offload()) {
@@ -165,6 +167,7 @@ HostKVConnector::~HostKVConnector() {
   // without publishing through their borrowed Sequence pointers.
   loading_sequences_.clear();
   wait_for_transfers();
+  scheduler_tasks_.run_ready();
   for (auto& queue : pending_writes_) {
     std::shared_ptr<HostPrefixWrite> pair;
     while (queue.try_dequeue(pair)) {
@@ -195,7 +198,7 @@ void HostKVConnector::prepare_transfers(
 }
 
 bool HostKVConnector::has_pending() const {
-  if (has_submitted_transfers() ||
+  if (has_in_flight_transfers() ||
       std::any_of(host_restore_leases_.begin(),
                   host_restore_leases_.end(),
                   [](const auto& lease) { return !lease.expired(); })) {

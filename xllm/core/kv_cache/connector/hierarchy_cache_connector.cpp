@@ -25,9 +25,11 @@ limitations under the License.
 
 namespace xllm {
 
-HierarchyCacheConnector::HierarchyCacheConnector(HostKVConnector& host,
-                                                 GlobalKVConnector& global)
-    : host_(host), global_(global) {
+HierarchyCacheConnector::HierarchyCacheConnector(
+    SchedulerTaskQueue& scheduler_tasks,
+    HostKVConnector& host,
+    GlobalKVConnector& global)
+    : scheduler_tasks_(scheduler_tasks), host_(host), global_(global) {
   host_.set_snapshot_callback([this](int32_t dp_rank,
                                      std::vector<Block> blocks,
                                      const std::vector<BlockType>& types) {
@@ -71,7 +73,7 @@ void HierarchyCacheConnector::prefetch(std::shared_ptr<Request> request,
     auto probe = std::make_shared<HostKVConnector::StoreProbe>(
         host_.store_prefix_keys(sequence, match->tokens()));
     if (probe->keys.units.empty()) {
-      global_.enqueue_completion(
+      scheduler_tasks_.post(
           [this, request, seq = &sequence, match, finish_sequence] {
             if (!stopping_ && !request->finished() && !request->cancelled()) {
               std::move(*match).mount(*seq);
@@ -132,8 +134,10 @@ void HierarchyCacheConnector::shutdown() {
   }
   stopping_ = true;
   host_.finish_transfers();
+  scheduler_tasks_.run_ready();
   host_.set_snapshot_callback({});
   global_.shutdown();
+  scheduler_tasks_.run_ready();
 }
 
 }  // namespace xllm

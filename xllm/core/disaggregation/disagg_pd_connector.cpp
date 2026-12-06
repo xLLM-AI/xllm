@@ -146,9 +146,12 @@ void install_push_destination(Request& request,
 }  // namespace
 
 DisaggPDConnector::DisaggPDConnector(
+    SchedulerTaskQueue& scheduler_tasks,
     KVCacheManager* cache,
     std::shared_ptr<KVTransferCoordinator> transport)
-    : cache_(cache), transport_(std::move(transport)) {}
+    : KVConnector(scheduler_tasks),
+      cache_(cache),
+      transport_(std::move(transport)) {}
 
 proto::DisaggPDService_Stub* DisaggPDConnector::channel_for(
     const std::string& address) {
@@ -530,10 +533,10 @@ std::future<void> DisaggPDConnector::retire(std::shared_ptr<Request> request,
                                             bool cache_prefix) {
   std::promise<void> released;
   auto receipt = released.get_future();
-  enqueue_completion([this,
-                      request = std::move(request),
-                      cache_prefix,
-                      released = std::move(released)]() mutable {
+  scheduler_tasks_.post([this,
+                         request = std::move(request),
+                         cache_prefix,
+                         released = std::move(released)]() mutable {
     if (cache_prefix) {
       cache_->deallocate(request.get());
     } else {
@@ -546,29 +549,6 @@ std::future<void> DisaggPDConnector::retire(std::shared_ptr<Request> request,
     released.set_value();
   });
   return receipt;
-}
-
-void DisaggPDConnector::finish_producing() {
-  enqueue_completion([this] { producers_stopped_ = true; });
-}
-
-void DisaggPDConnector::drain_until_stopped() {
-  // RPC handlers may still need the scheduler to deliver a transfer receipt
-  // or retire a reservation before the server can stop.
-  auto wake = std::make_shared<std::atomic<bool>>(false);
-  set_completion_callback([wake] {
-    wake->store(true);
-    wake->notify_one();
-  });
-  while (!producers_stopped_) {
-    wake->store(false);
-    drain_completions();
-    if (!producers_stopped_) {
-      wake->wait(false);
-    }
-  }
-  wait_for_transfers();
-  set_completion_callback({});
 }
 
 }  // namespace xllm

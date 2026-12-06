@@ -24,6 +24,7 @@ namespace xllm {
 
 class GlobalKVConnector;
 class HostKVConnector;
+class SchedulerTaskQueue;
 class Request;
 
 // Composes Host and Store operations for scheduler prefetch and snapshot
@@ -32,13 +33,16 @@ class HierarchyCacheConnector final {
  public:
   using DoneCallback = std::function<void(std::shared_ptr<Request>, Status)>;
 
-  HierarchyCacheConnector(HostKVConnector& host, GlobalKVConnector& global);
+  HierarchyCacheConnector(SchedulerTaskQueue& scheduler_tasks,
+                          HostKVConnector& host,
+                          GlobalKVConnector& global);
   ~HierarchyCacheConnector();
 
   void prefetch(std::shared_ptr<Request> request, DoneCallback done);
   void shutdown();
 
  private:
+  SchedulerTaskQueue& scheduler_tasks_;
   HostKVConnector& host_;
   GlobalKVConnector& global_;
   bool stopping_ = false;
