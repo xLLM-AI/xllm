@@ -81,6 +81,8 @@ import types
 import unittest.mock
 
 class TestModel:
+    def __init__(self, *args: object) -> None:
+        pass
     def eval(self) -> "TestModel":
         return self
 
@@ -110,7 +112,7 @@ class TestExecutor:
 
 executor_configs = []
 registry = types.ModuleType('xllm.python.registry')
-registry.create_model = lambda name, model_config, parallel_config, device, runtime_config: TestModel()
+registry.get_model_class = lambda name: TestModel
 executor_module = types.ModuleType('xllm.python.model_executor.executor')
 executor_module.ModelExecutor = TestExecutor
 patch = unittest.mock.patch.dict(sys.modules, {
