@@ -23,6 +23,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/kv_cache/block/static_kv_block_pool.h"
+#include "core/kv_cache/layout/model_cache_layout.h"
 #include "core/kv_cache/storage/linear_state_slot_table.h"
 #include "core/kv_cache/storage/static_kv_tensor_allocator.h"
 
@@ -494,14 +495,11 @@ StaticSharedTestCache make_static_shared_cache(int64_t n_layers = 2,
       .linear_value_head_dim(2)
       .linear_conv_kernel_dim(3);
   const KVCacheShape shape(capacity, args, /*world_size=*/1);
-  KVCacheCreateOptions options;
-  options.device(torch::kCPU)
-      .dtype(torch::kFloat32)
-      .ssm_dtype(torch::kFloat32)
-      .num_layers(n_layers)
-      .model_type(args.model_type())
-      .enable_linear_attention(true)
-      .full_attention_interval(2);
+  CacheLayoutOptions layout_options;
+  layout_options.dtype = torch::kFloat32;
+  layout_options.block_size = capacity.block_size();
+  KVCacheCreateOptions options(ModelCacheLayout(args, layout_options));
+  options.device(torch::kCPU);
   StaticSharedTestCache cache;
   cache.layout = std::make_shared<StaticKVLayout>(shape, options);
   cache.pool = std::make_unique<StaticKVBlockPool>(32, *cache.layout);

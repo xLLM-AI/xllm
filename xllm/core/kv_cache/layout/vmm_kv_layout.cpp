@@ -18,17 +18,15 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include "core/kv_cache/layout/kv_cache_capacity.h"
-#include "core/kv_cache/layout/kv_cache_layout_policy.h"
 #include "core/kv_cache/layout/kv_cache_shape.h"
 #include "core/kv_cache/layout/model_cache_layout.h"
 
 namespace xllm {
 
-VmmKVLayout::VmmKVLayout(const KVCacheCapacity& capacity,
-                         const ModelArgs& model_args,
-                         int64_t world_size,
-                         torch::ScalarType dtype) {
-  const KVCacheShape shape(capacity, model_args, world_size);
+VmmKVLayout::VmmKVLayout(const KVCacheCapacity& capacity) {
+  const ModelCacheLayout& model_layout = *capacity.model_layout();
+  const torch::ScalarType dtype = model_layout.dtype();
+  const KVCacheShape shape(capacity, model_layout);
   CHECK(shape.has_value_cache_shape());
   CHECK_EQ(capacity.scale_slot_size(), 0)
       << "Virtual memory does not support quantized KV cache";
@@ -37,13 +35,12 @@ VmmKVLayout::VmmKVLayout(const KVCacheCapacity& capacity,
   CHECK(!capacity.enable_indexer_cache_quant() &&
         !shape.has_index_cache_scale_shape())
       << "Virtual memory does not support quantized indexer cache";
-  CHECK(!model_args.index_kpool_compress())
+  CHECK(!model_layout.enable_kpool_cache())
       << "Virtual memory does not support KPool cache";
 #if defined(USE_NPU)
-  CHECK(!use_npu_nz_kv_cache_layout(model_args.model_type()))
+  CHECK(!model_layout.use_npu_nz_layout())
       << "Virtual memory does not support the NPU NZ KV cache layout.";
 #endif
-  const ModelCacheLayout& model_layout = *capacity.model_layout();
   const size_t full_attention_layers = model_layout.full_layers().size();
   const size_t indexer_count = model_layout.indexer_layers().size();
   CHECK_GT(full_attention_layers, 0)

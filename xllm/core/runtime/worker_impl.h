@@ -104,6 +104,7 @@ class WorkerImpl {
   }
 
   KVCacheCreateOptions shared_kv_cache_layout() const;
+  const ModelCacheLayout& cache_layout() const { return *cache_layout_; }
 
   // allocate kv cache. blocking call
   virtual bool allocate_kv_cache(const KVCacheShape& kv_cache_shape);
@@ -441,6 +442,7 @@ class WorkerImpl {
 
   // kv caches
   std::vector<xllm::KVCache> kv_caches_;
+  std::optional<ModelCacheLayout> cache_layout_;
   std::shared_ptr<StaticKVTensorAllocator> static_kv_cache_allocator_;
   std::shared_ptr<LinearStateSlotTable> static_full_block_slots_;
 

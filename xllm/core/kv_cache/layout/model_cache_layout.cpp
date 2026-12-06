@@ -286,6 +286,17 @@ std::vector<bool> resolve_indexer_cache_enabled_layers(const ModelArgs& args) {
 
 ModelCacheLayout::ModelCacheLayout(const ModelArgs& args,
                                    const CacheLayoutOptions& options)
+    : ModelCacheLayout(args, options, /*geometry_only=*/false) {}
+
+ModelCacheLayout ModelCacheLayout::for_storage(
+    const ModelArgs& args,
+    const CacheLayoutOptions& options) {
+  return ModelCacheLayout(args, options, /*geometry_only=*/true);
+}
+
+ModelCacheLayout::ModelCacheLayout(const ModelArgs& args,
+                                   const CacheLayoutOptions& options,
+                                   bool geometry_only)
     : num_layers_(args.n_layers()),
       dtype_(options.dtype),
       ssm_dtype_(args.linear_num_value_heads() > 0
@@ -300,7 +311,19 @@ ModelCacheLayout::ModelCacheLayout(const ModelArgs& args,
       n_local_linear_k_heads_(0),
       n_local_linear_v_heads_(0),
       index_head_dim_(args.index_head_dim()),
+      head_dim_(args.head_dim()),
+      grouped_cache_(is_deepseek_v4_family(args.model_type())),
+      grouped_kv_reuse_(args.model_type() == "deepseek_v41"),
+      enable_linear_attention_(has_linear_attention_layers(args)),
+      enable_indexer_cache_(args.index_n_heads() > 0),
+      enable_kv_cache_quant_(options.kv_cache_dtype == "int8"),
+      enable_kpool_cache_(args.index_kpool_compress()),
+      compress_ratios_(args.compress_ratios()),
+      kv_source_layer_ids_(args.kv_source_layer_ids()),
       budget_sliding_window_(args.sliding_window()) {
+#if defined(USE_NPU)
+  use_npu_nz_layout_ = use_npu_nz_kv_cache_layout(args.model_type());
+#endif
   CHECK_GT(options.world_size, 0) << "world_size must be positive";
   n_local_kv_heads_ = options.n_local_kv_heads.value_or(std::max<int64_t>(
       1, args.n_kv_heads().value_or(args.n_heads()) / options.world_size));
@@ -315,16 +338,24 @@ ModelCacheLayout::ModelCacheLayout(const ModelArgs& args,
                 1, args.linear_num_value_heads() / options.world_size)
           : 0);
   CHECK_GT(block_size_, 0) << "block_size must be positive";
-  CHECK_GT(kv_split_size_, 0) << "Effective KV split must be positive";
-  CHECK_GT(num_layers_, 0);
-  CHECK_LE(num_layers_, std::numeric_limits<int32_t>::max());
-  CHECK_LE(block_size_ * kv_split_size_, std::numeric_limits<int32_t>::max());
+  if (!geometry_only) {
+    CHECK_GT(kv_split_size_, 0) << "Effective KV split must be positive";
+    CHECK_GT(num_layers_, 0);
+    CHECK_LE(num_layers_, std::numeric_limits<int32_t>::max());
+    CHECK_LE(block_size_ * kv_split_size_, std::numeric_limits<int32_t>::max());
+  }
   full_layers_.reserve(static_cast<size_t>(num_layers_));
   linear_layers_.reserve(static_cast<size_t>(num_layers_));
   indexer_layers_.reserve(static_cast<size_t>(num_layers_));
-  const auto indexer_mask = resolve_indexer_cache_enabled_layers(args);
+  indexer_cache_enabled_layers_ = resolve_indexer_cache_enabled_layers(args);
+  const auto& indexer_mask = indexer_cache_enabled_layers_;
   for (int32_t layer = 0; layer < num_layers_; ++layer) {
-    if (!is_full_attention_layer(args, layer)) {
+    const bool linear =
+        geometry_only
+            ? is_linear_attention_layer(
+                  layer, args.full_attention_interval(), args.layer_types())
+            : !is_full_attention_layer(args, layer);
+    if (linear) {
       linear_layers_.emplace_back(layer);
       continue;
     }
@@ -334,8 +365,61 @@ ModelCacheLayout::ModelCacheLayout(const ModelArgs& args,
       indexer_layers_.emplace_back(layer);
     }
   }
+  tensor_layout_context_.block_token_capacity = block_size_;
+  tensor_layout_context_.kv_head_count =
+      args.n_kv_heads().value_or(args.n_heads());
+  tensor_layout_context_.index_head_count = args.index_n_heads();
+  tensor_layout_context_.linear_key_head_count = args.linear_num_key_heads();
+  tensor_layout_context_.linear_value_head_count =
+      args.linear_num_value_heads();
+  tensor_layout_context_.linear_key_head_dim = linear_key_head_dim_;
+  tensor_layout_context_.enable_mla = enable_mla_;
+#if defined(USE_MLU) || defined(USE_ILU)
+  tensor_layout_context_.head_major_layout = true;
+#endif
+  fingerprint_ = args.model_type() + ":" + std::to_string(num_layers_) + ":" +
+                 std::to_string(tensor_layout_context_.kv_head_count) + ":" +
+                 std::to_string(head_dim_) + ":" +
+                 std::to_string(tensor_layout_context_.index_head_count);
+  enable_mla_kv_cache_quant_ =
+      args.enable_mla() &&
+      util::enable_mla_packed_c8(enable_kv_cache_quant_, args.model_type());
+  if (geometry_only && options.mla_packed_c8) {
+    enable_mla_kv_cache_quant_ = *options.mla_packed_c8;
+  }
+  enable_indexer_cache_quant_ = options.indexer_cache_dtype == "int8";
+  if (options.kv_cache_dtype == "fp8_e4m3") {
+    full_kv_dtype_ = CacheScalarType::FLOAT8_E4M3FN;
+  }
+  kpool_layout_ = options.kpool_layout.value_or(
+      Platform::is_npu() ? (uses_compressed_kpool_tail_cache(args)
+                                ? KPoolCacheLayout::COMPRESSED_WITH_TAIL
+                                : KPoolCacheLayout::PACKED)
+                         : default_kpool_layout());
+  if (geometry_only) {
+    linear_conv_state_len_ = options.linear_conv_state_len.value_or(
+        args.linear_conv_kernel_dim() - 1);
+    linear_ssm_checkpoint_stride_ =
+        options.linear_ssm_checkpoint_stride.value_or(1);
+    kpool_tail_len_ = std::max<int64_t>(args.index_kpool(),
+                                        options.kpool_tail_len.value_or(0));
+    // Storage shapes historically resolve state heads from topology even when
+    // no typed recurrent partition has been introduced for the model.
+    n_local_linear_k_heads_ =
+        std::max<int64_t>(1, args.linear_num_key_heads() / options.world_size);
+    n_local_linear_v_heads_ = std::max<int64_t>(
+        1, args.linear_num_value_heads() / options.world_size);
+    if (enable_indexer_cache_ && args.index_kpool_compress() &&
+        kpool_layout_ == KPoolCacheLayout::COMPRESSED_WITH_TAIL) {
+      CHECK_EQ(block_size_ % args.index_kpool(), 0)
+          << "KPool cache block_size must be divisible by index_kpool.";
+    }
+    initialize_storage_geometry(args);
+    return;
+  }
   initialize_costs(args, options);
-  if (is_deepseek_v4_family(args.model_type())) {
+  initialize_storage_geometry(args);
+  if (grouped_cache_) {
     for (const int32_t ratio : args.compress_ratios()) {
       if (ratio > 1) {
         prefix_checkpoint_ratio_ = std::max(prefix_checkpoint_ratio_, ratio);
@@ -426,11 +510,107 @@ ModelCacheLayout::ModelCacheLayout(const ModelArgs& args,
   }
 }
 
+void ModelCacheLayout::initialize_storage_geometry(const ModelArgs& args) {
+  tensor_layout_context_.linear_ssm_checkpoint_stride =
+      linear_ssm_checkpoint_stride_;
+  if (grouped_cache_) {
+    return;
+  }
+  if (enable_mla_kv_cache_quant_) {
+    const int64_t packed_width =
+        mla_packed_c8_row_bytes(args.kv_lora_rank(), args.qk_rope_head_dim());
+    key_block_shape_ = {block_size_, 1, packed_width};
+    value_block_shape_ = key_block_shape_;
+  } else if (enable_mla_) {
+#if defined(USE_NPU)
+    if (use_npu_nz_layout_) {
+      constexpr int64_t kNzAlignment = 16;
+      key_block_shape_ = {
+          util::ceil_div<int64_t>(args.kv_lora_rank(),
+                                  static_cast<int64_t>(kNzAlignment)),
+          block_size_,
+          kNzAlignment};
+      if (args.qk_rope_head_dim() > 0) {
+        value_block_shape_ = std::vector<int64_t>{
+            util::ceil_div<int64_t>(args.qk_rope_head_dim(),
+                                    static_cast<int64_t>(kNzAlignment)),
+            block_size_,
+            kNzAlignment};
+      }
+    } else
+#endif
+    {
+      key_block_shape_ = {block_size_, 1, args.kv_lora_rank()};
+      if (args.qk_rope_head_dim() > 0) {
+        value_block_shape_ =
+            std::vector<int64_t>{block_size_, 1, args.qk_rope_head_dim()};
+      }
+    }
+  } else {
+    key_block_shape_ = {
+        block_size_, n_local_kv_heads_, get_kv_cache_storage_head_dim(args)};
+    value_block_shape_ = key_block_shape_;
+  }
+  if (enable_indexer_cache_) {
+    index_block_multiplier_ =
+        Platform::supports_dsa_indexer_cache_sharding() ? kv_split_size_ : 1;
+    const bool compressed =
+        args.index_kpool_compress() &&
+        kpool_layout_ == KPoolCacheLayout::COMPRESSED_WITH_TAIL;
+    const int64_t tokens =
+        compressed ? block_size_ / args.index_kpool() : block_size_;
+    const int64_t width = args.index_kpool_compress() && !compressed
+                              ? 2 * index_head_dim_ + 1
+                              : index_head_dim_;
+    if (compressed) {
+      kpool_tail_state_shape_ =
+          std::vector<int64_t>{2, kpool_tail_len_, index_head_dim_};
+    }
+    index_block_shape_ = std::vector<int64_t>{tokens, 1, width};
+    tensor_layout_context_.index_block_capacity = tokens;
+  }
+  if (enable_linear_attention_) {
+#if defined(USE_MUSA)
+    conv_state_shape_ = std::vector<int64_t>{
+        linear_key_head_dim_ * n_local_linear_k_heads_ * 2 +
+            linear_value_head_dim_ * n_local_linear_v_heads_,
+        linear_conv_state_len_};
+    ssm_state_shape_ = std::vector<int64_t>{
+        n_local_linear_v_heads_, linear_value_head_dim_, linear_key_head_dim_};
+#else
+    conv_state_shape_ = std::vector<int64_t>{
+        linear_conv_state_len_,
+        linear_key_head_dim_ *
+            (n_local_linear_k_heads_ * 2 + n_local_linear_v_heads_)};
+    ssm_state_shape_ = std::vector<int64_t>{
+        n_local_linear_v_heads_, linear_key_head_dim_, linear_value_head_dim_};
+#endif
+  }
+#if defined(USE_MLU) || defined(USE_ILU)
+  std::swap(key_block_shape_[0], key_block_shape_[1]);
+  if (value_block_shape_) {
+    std::swap((*value_block_shape_)[0], (*value_block_shape_)[1]);
+  }
+  if (index_block_shape_) {
+    std::swap((*index_block_shape_)[0], (*index_block_shape_)[1]);
+  }
+#endif
+#if defined(USE_MLU) || defined(USE_DCU)
+  if (enable_mla_) {
+    key_block_shape_.back() = args.kv_lora_rank() + args.qk_rope_head_dim();
+    value_block_shape_.reset();
+  }
+#endif
+  if (index_block_shape_ && enable_indexer_cache_quant_) {
+    index_scale_block_shape_ = *index_block_shape_;
+    index_scale_block_shape_->pop_back();
+  }
+}
+
 void ModelCacheLayout::initialize_costs(const ModelArgs& args,
                                         const CacheLayoutOptions& options) {
-  if (options.kv_cache_dtype == "fp8_e4m3") {
-    full_kv_dtype_ = CacheScalarType::FLOAT8_E4M3FN;
 #if defined(USE_CUDA)
+  if (options.kv_cache_dtype == "fp8_e4m3") {
     CHECK_EQ(options.kv_split_size, 1)
         << "Native FP8 KV requires local attention pages.";
     CHECK(options.dtype == torch::kBFloat16 ||
@@ -440,8 +620,8 @@ void ModelCacheLayout::initialize_costs(const ModelArgs& args,
     CHECK(args.head_dim() == 128 || args.head_dim() == 256);
     CHECK_EQ(get_kv_cache_storage_head_dim(args), args.head_dim())
         << "Native quantized KV does not support padded head dimensions.";
-#endif
   }
+#endif
   const int64_t dtype_size =
       static_cast<int64_t>(torch::elementSize(options.dtype));
   int64_t cache_dtype_size = dtype_size;
@@ -450,16 +630,6 @@ void ModelCacheLayout::initialize_costs(const ModelArgs& args,
       options.kv_cache_dtype == "fp8_e5m2") {
     cache_dtype_size = 1;
   }
-  enable_indexer_cache_quant_ = options.indexer_cache_dtype == "int8";
-  enable_mla_kv_cache_quant_ =
-      args.enable_mla() &&
-      util::enable_mla_packed_c8(options.kv_cache_dtype == "int8",
-                                 args.model_type());
-  kpool_layout_ = options.kpool_layout.value_or(
-      Platform::is_npu() ? (uses_compressed_kpool_tail_cache(args)
-                                ? KPoolCacheLayout::COMPRESSED_WITH_TAIL
-                                : KPoolCacheLayout::PACKED)
-                         : default_kpool_layout());
   if (args.enable_mla()) {
     if (enable_mla_kv_cache_quant_) {
       slot_size_ =
@@ -559,6 +729,15 @@ void ModelCacheLayout::initialize_costs(const ModelArgs& args,
   }
 }
 
+CacheTensorLayoutContext ModelCacheLayout::tensor_layout_context(
+    int32_t tp_rank,
+    int32_t tp_size) const {
+  CacheTensorLayoutContext result = tensor_layout_context_;
+  result.tp_rank = tp_rank;
+  result.tp_size = tp_size;
+  return result;
+}
+
 int64_t ModelCacheLayout::grouped_block_bytes(
     const PagedCachePartition& partition) const {
   const int32_t key =
@@ -577,6 +756,9 @@ ModelCacheLayout ModelCacheLayout::with_kpool_tail_len(
   result.kpool_tail_len_ = tail_tokens;
   result.kpool_tail_slot_size_ = 2 * static_cast<int64_t>(sizeof(uint16_t)) *
                                  tail_tokens * index_head_dim_;
+  if (result.kpool_tail_state_shape_) {
+    (*result.kpool_tail_state_shape_)[1] = tail_tokens;
+  }
   if (result.recurrent_partition_) {
     const auto& partition = *result.recurrent_partition_;
     RecurrentCachePartition updated(partition.id(),

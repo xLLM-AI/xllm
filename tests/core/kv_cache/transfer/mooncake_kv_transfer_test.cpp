@@ -60,6 +60,13 @@ namespace {
 
 constexpr size_t kScaleBlockBytes = 96 * sizeof(float);
 
+ModelCacheLayout transfer_model_layout(const ModelArgs& args,
+                                       int32_t block_tokens) {
+  CacheLayoutOptions options;
+  options.block_size = std::max<int64_t>(block_tokens, 1);
+  return ModelCacheLayout::for_storage(args, options);
+}
+
 TransferKVInfo make_info(int32_t dst_dp_size,
                          int32_t dst_tp_size,
                          int32_t dst_dp_rank) {
@@ -523,12 +530,13 @@ TEST(MooncakeVmmKVTransferTest,
       caches.emplace_back(std::move(kv_tensors));
     }
   }
-  transfer.configure_cache_layout(make_args(/*rank=*/1,
-                                            /*world_size=*/2,
-                                            /*dp_size=*/1),
-                                  model_args,
-                                  kBlockTokens,
-                                  /*is_spec_draft=*/false);
+  transfer.configure_cache_layout(
+      make_args(/*rank=*/1,
+                /*world_size=*/2,
+                /*dp_size=*/1),
+      transfer_model_layout(model_args, kBlockTokens),
+      kBlockTokens,
+      /*is_spec_draft=*/false);
 
   transfer.register_kv_cache(caches, shape, torch::kBFloat16);
 
@@ -661,12 +669,13 @@ class MooncakeVirtualKVCachePullTest : public testing::Test {
           torch::zeros(shape.index_cache_shape(), torch::kBFloat16);
       caches.emplace_back(std::move(indexed_tensors));
     }
-    transfer_->configure_cache_layout(make_args(/*rank=*/1,
-                                                /*world_size=*/2,
-                                                /*dp_size=*/1),
-                                      model_args,
-                                      kBlockTokens,
-                                      /*is_spec_draft=*/false);
+    transfer_->configure_cache_layout(
+        make_args(/*rank=*/1,
+                  /*world_size=*/2,
+                  /*dp_size=*/1),
+        transfer_model_layout(model_args, kBlockTokens),
+        kBlockTokens,
+        /*is_spec_draft=*/false);
     transfer_->register_kv_cache(caches, shape, torch::kBFloat16);
 
     mapping_.group_id = cache_group_id(BlockType::KV);
@@ -2182,7 +2191,8 @@ NpuMixedTransferCaches register_npu_mixed_transfer_caches(
                             tensors.index_scale});
   ModelArgs model_args;
   model_args.model_type("test").n_layers(2).n_heads(1).head_dim(512);
-  transfer.configure_cache_layout(make_args(0, 1, 1), model_args, 1024, false);
+  transfer.configure_cache_layout(
+      make_args(0, 1, 1), transfer_model_layout(model_args, 1024), 1024, false);
   transfer.register_kv_cache(tensors.caches, KVCacheShape(), torch::kBFloat16);
   return tensors;
 }
@@ -2552,12 +2562,13 @@ TEST(MooncakeKVTransferDefaultTest,
       .linear_num_value_heads(2)
       .linear_key_head_dim(1)
       .linear_value_head_dim(1);
-  transfer.configure_cache_layout(make_args(/*rank=*/0,
-                                            /*world_size=*/1,
-                                            /*dp_size=*/1),
-                                  model_args,
-                                  /*block_token_capacity=*/0,
-                                  /*is_spec_draft=*/false);
+  transfer.configure_cache_layout(
+      make_args(/*rank=*/0,
+                /*world_size=*/1,
+                /*dp_size=*/1),
+      transfer_model_layout(model_args, /*block_token_capacity=*/0),
+      /*block_token_capacity=*/0,
+      /*is_spec_draft=*/false);
 
   proto::KVCacheShape proto_shape;
   for (int64_t dim : {2, 1, 6}) {
@@ -2630,12 +2641,13 @@ TEST(MooncakeKVTransferDefaultTest, RegistersCompressedIndexAndKpoolTail) {
         torch::zeros(shape.kpool_tail_shape(), torch::kBFloat16);
     std::vector<KVCache> caches;
     caches.emplace_back(std::move(tensors));
-    transfer.configure_cache_layout(make_args(/*rank=*/0,
-                                              /*world_size=*/1,
-                                              /*dp_size=*/1),
-                                    args,
-                                    /*block_token_capacity=*/16,
-                                    /*is_spec_draft=*/false);
+    transfer.configure_cache_layout(
+        make_args(/*rank=*/0,
+                  /*world_size=*/1,
+                  /*dp_size=*/1),
+        transfer_model_layout(args, /*block_token_capacity=*/16),
+        /*block_token_capacity=*/16,
+        /*is_spec_draft=*/false);
     transfer.register_kv_cache(caches, shape, torch::kBFloat16);
 
     const auto& manifests = transfer.local_cache_layout_.tensors;
@@ -2699,12 +2711,13 @@ TEST(MooncakeKVTransferDefaultTest, RegistersTp1SpecDraftBesideTp2MainCache) {
   KVCacheCapacity cache_capacity;
   cache_capacity.n_blocks(4).block_size(3);
 
-  transfer.configure_cache_layout(make_args(/*rank=*/0,
-                                            /*world_size=*/2,
-                                            /*dp_size=*/1),
-                                  model_args,
-                                  /*block_token_capacity=*/3,
-                                  /*is_spec_draft=*/false);
+  transfer.configure_cache_layout(
+      make_args(/*rank=*/0,
+                /*world_size=*/2,
+                /*dp_size=*/1),
+      transfer_model_layout(model_args, /*block_token_capacity=*/3),
+      /*block_token_capacity=*/3,
+      /*is_spec_draft=*/false);
   const KVCacheShape main_shape(cache_capacity, model_args, /*world_size=*/2);
   std::vector<KVCache> main_caches;
   main_caches.emplace_back(
@@ -2712,12 +2725,13 @@ TEST(MooncakeKVTransferDefaultTest, RegistersTp1SpecDraftBesideTp2MainCache) {
                      torch::zeros(main_shape.value_cache_shape())});
   transfer.register_kv_cache(main_caches, main_shape, torch::kFloat32);
 
-  transfer.configure_cache_layout(make_args(/*rank=*/0,
-                                            /*world_size=*/1,
-                                            /*dp_size=*/1),
-                                  model_args,
-                                  /*block_token_capacity=*/3,
-                                  /*is_spec_draft=*/true);
+  transfer.configure_cache_layout(
+      make_args(/*rank=*/0,
+                /*world_size=*/1,
+                /*dp_size=*/1),
+      transfer_model_layout(model_args, /*block_token_capacity=*/3),
+      /*block_token_capacity=*/3,
+      /*is_spec_draft=*/true);
   const KVCacheShape draft_shape(cache_capacity, model_args, /*world_size=*/1);
   std::vector<KVCache> draft_caches;
   draft_caches.emplace_back(
@@ -3478,8 +3492,7 @@ TEST(MooncakeKVTransferDefaultTest,
   options.device(torch_device)
       .dtype(torch::kBFloat16)
       .num_layers(1)
-      .model_type("deepseek_v32")
-      .enable_lighting_indexer(true)
+      .enable_indexer_cache(true)
       .enable_indexer_cache_quant(true);
   std::vector<KVCache> caches;
   allocate_kv_caches(caches, shape, options);

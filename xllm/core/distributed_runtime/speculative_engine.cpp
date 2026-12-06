@@ -185,17 +185,8 @@ bool SpeculativeEngineBase<TargetEngine>::allocate_kv_cache(
 
   int64_t shared_vmm_blocks = 0;
   if (shared_vmm) {
-    shared_vmm_layout.emplace(target_kv_cache_cap,
-                              engine_->model_args(),
-                              engine_->dp_local_tp_size_,
-                              dtype_);
-    const int64_t draft_world_size = options_.enable_mtp_draft_body_tp1()
-                                         ? 1
-                                         : draft_engine_->dp_local_tp_size_;
-    VmmKVLayout draft_layout(draft_kv_cache_cap,
-                             draft_engine_->model_args(),
-                             draft_world_size,
-                             draft_engine_->dtype_);
+    shared_vmm_layout.emplace(target_kv_cache_cap);
+    VmmKVLayout draft_layout(draft_kv_cache_cap);
     shared_vmm_layout->append(std::move(draft_layout));
     const int64_t reserved_state_bytes =
         target_kv_cache_cap.linear_cache_size_in_bytes() +

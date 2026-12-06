@@ -70,8 +70,7 @@ class VmmHierarchyKVTransferTest : public ::testing::Test {
     layout_options.block_size = kBlockSize;
     capacity.model_layout(
         std::make_shared<const ModelCacheLayout>(model_args, layout_options));
-    const VmmKVLayout layout(
-        capacity, model_args, /*world_size=*/1, torch::kBFloat16);
+    const VmmKVLayout layout(capacity);
     const int64_t blocks_per_page =
         static_cast<int64_t>(layout.page_layout(page_size_).blocks_per_page());
     ASSERT_GT(blocks_per_page, 2);
@@ -82,14 +81,10 @@ class VmmHierarchyKVTransferTest : public ::testing::Test {
 
     capacity.n_blocks(2 * blocks_per_page);
     const KVCacheShape cache_shape(capacity, model_args, /*world_size=*/1);
-    KVCacheCreateOptions create_options;
+    KVCacheCreateOptions create_options(*capacity.model_layout());
     create_options.device(device_.unwrap())
-        .dtype(torch::kBFloat16)
-        .num_layers(kLayerCount)
         .model_id("host_round_trip")
-        .model_type(model_args.model_type())
         .enable_vmm_kvcache(true)
-        .enable_lighting_indexer(model_args.index_n_heads() > 0)
         .tensor_allocator(create_vmm_kv_tensor_allocator(
             registry_, "host_round_trip", kLayerCount));
     std::vector<KVCache> caches;

@@ -74,16 +74,11 @@ DraftModelSpecWorkerImpl<TargetInput>::build_draft_kv_cache_layout(
   const ModelArgs& args = draft_impl_->context_.get_model_args();
   const int64_t num_layers = args.n_layers();
   KVCacheCreateOptions layout;
-  if (!shape.has_kpool_tail_shape()) {
-    layout = get_kv_cache_create_options(args);
-    layout.indexer_cache_enabled_layers(
-        resolve_indexer_cache_enabled_layers(args));
-  }
   if (shape.shared_draft_layers() > 0) {
     const auto shared = impl_->shared_kv_cache_layout();
     CHECK_EQ(shared.static_layout()->draft_layer_count(), num_layers);
     CHECK(kv_transfer_ == nullptr && !shape.has_grouped_cache_layout() &&
-          !layout.enable_linear_attention() && args.index_n_heads() == 0 &&
+          !shape.has_conv_cache_shape() && args.index_n_heads() == 0 &&
           draft_impl_->options().kv_cache_dtype() != "int8" &&
           draft_impl_->options().indexer_cache_dtype() != "int8")
         << "Static shared draft storage requires ordinary Full-only layers";
@@ -454,7 +449,7 @@ bool DraftModelSpecWorkerImpl<TargetInput>::allocate_pools(
     if (kv_transfer_) {
       kv_transfer_->configure_cache_layout(
           draft_impl_->context_.get_parallel_args(),
-          draft_impl_->context_.get_model_args(),
+          draft_impl_->cache_layout(),
           draft_impl_->options().block_size(),
           true);
       kv_transfer_->register_kv_cache_spec(

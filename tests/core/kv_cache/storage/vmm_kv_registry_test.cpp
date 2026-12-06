@@ -840,9 +840,8 @@ TEST_F(VmmIndexedKVCacheRegistryTest,
       .dtype(torch::kBFloat16)
       .num_layers(3)
       .model_id("indexed")
-      .model_type("glm_moe_dsa")
       .enable_vmm_kvcache(true)
-      .enable_lighting_indexer(true)
+      .enable_indexer_cache(true)
       .indexer_cache_enabled_layers(index_layer_owned)
       .tensor_allocator(allocator);
 

@@ -78,6 +78,7 @@ limitations under the License.
 #include "core/kv_cache/storage/static_kv_tensor_allocator.h"
 #include "core/kv_cache/storage/vmm_kv_tensor_allocator.h"
 #include "core/kv_cache/transfer/vmm_kv_transfer_factory.h"
+#include "core/runtime/worker_cache_layout_creator.h"
 #include "core/runtime/worker_memory_resources.h"
 #include "core/runtime/worker_rendezvous.h"
 #include "framework/model/model_params_view.h"
@@ -375,117 +376,63 @@ void WorkerImpl::allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
   CHECK(model_ != nullptr) << "Model is not initialized.";
   CHECK(kv_caches_.empty()) << "KV caches are already initialized.";
 
-  auto tensor_allocator = layout ? layout->tensor_allocator() : nullptr;
-  const bool has_grouped_cache = kv_cache_shape.has_grouped_cache_layout();
-  if (has_grouped_cache) {
-    CHECK(!::xllm::KVCacheConfig::get_instance().enable_vmm_kvcache())
-        << "Grouped KV cache layout does not support VirtualMemory cache.";
-  }
-  const auto& args = context_.get_model_args();
+  const ModelArgs& args = context_.get_model_args();
   const int64_t num_layers = args.n_layers();
-  KVCacheCreateOptions layout_options =
-      layout ? *layout : get_kv_cache_create_options(args);
-  if (layout == nullptr) {
-    layout_options.indexer_cache_enabled_layers(
-        resolve_indexer_cache_enabled_layers(args));
-  }
-  const bool enable_linear_attention = layout_options.enable_linear_attention();
-  const bool enable_lighting_indexer = args.index_n_heads() > 0;
+  cache_layout_.emplace(create_worker_cache_layout(
+      args, options_, parallel_args_, kv_cache_shape, dtype_));
+  KVCacheCreateOptions create_options(*cache_layout_);
+  create_options.device(device_).model_id(options_.model_id());
+
+  const bool enable_vmm = KVCacheConfig::get_instance().enable_vmm_kvcache();
   const int32_t layerwise_split_size = parallel_args_.layerwise_split_size();
-  std::vector<bool> layer_cache_owned;
   if (layerwise_split_size > 1) {
     const int32_t split_rank = parallel_args_.rank() % layerwise_split_size;
-    layer_cache_owned.reserve(num_layers);
+    std::vector<bool> layer_cache_owned;
+    layer_cache_owned.reserve(static_cast<size_t>(num_layers));
     for (int64_t layer_id = 0; layer_id < num_layers; ++layer_id) {
-      layer_cache_owned.emplace_back(!is_full_attention_layer(args, layer_id) ||
-                                     layer_id % layerwise_split_size ==
-                                         split_rank);
+      const bool full_layer =
+          std::binary_search(cache_layout_->full_layers().begin(),
+                             cache_layout_->full_layers().end(),
+                             layer_id);
+      layer_cache_owned.emplace_back(
+          !full_layer || layer_id % layerwise_split_size == split_rank);
     }
+    create_options.layer_cache_owned(std::move(layer_cache_owned));
   }
-  auto indexer_cache_enabled_layers =
-      std::move(layout_options).indexer_cache_enabled_layers();
-
-  // Check if KV cache quantization is enabled
-  // "auto" (default): cache dtype aligns with model dtype (no quantization)
-  // "int8": enables INT8 quantization
-  const bool enable_kv_cache_quant = options_.kv_cache_dtype() == "int8";
-
-  const bool enable_indexer_cache_quant =
-      options_.indexer_cache_dtype() == "int8";
-  if (enable_lighting_indexer) {
+  if (create_options.enable_indexer_cache()) {
     CHECK_EQ(kv_cache_shape.has_index_cache_scale_shape(),
-             enable_indexer_cache_quant)
+             create_options.enable_indexer_cache_quant())
         << "Indexer cache shape and worker quantization config must agree.";
   }
-
-  if (enable_kv_cache_quant) {
+  if (create_options.enable_kv_cache_quant()) {
 #if !defined(USE_MLU)
-    // GLM-5.2 SFA C8 is the only MLA path plumbed for packed int8 KV cache on
-    // non-MLU backends. Anything else on non-MLU still hard-fails.
-    if (!util::enable_mla_packed_c8(enable_kv_cache_quant, args.model_type())) {
-      LOG(FATAL) << util::kNonMluKvCacheQuantRejectMsg << " got \""
-                 << args.model_type() << "\".";
-    }
+    CHECK(create_options.mla_packed_c8()) << util::kNonMluKvCacheQuantRejectMsg;
 #endif
-    // Check for unsupported scenarios
-    if (options_.enable_disagg_pd()) {
-      LOG(FATAL) << "KV Cache quantization is not supported in PD "
-                    "disaggregation mode.";
-    }
+    CHECK(!options_.enable_disagg_pd())
+        << "KV Cache quantization is not supported in PD disaggregation mode.";
   }
-
-  // Parse mamba_ssm_dtype if specified for linear attention layers.
-  torch::ScalarType ssm_dtype = dtype_;
-  if (enable_linear_attention) {
-    ssm_dtype = resolve_ssm_dtype(args.mamba_ssm_dtype(), dtype_);
-  }
-
-  if (::xllm::KVCacheConfig::get_instance().enable_vmm_kvcache()) {
+  auto tensor_allocator = layout ? layout->tensor_allocator() : nullptr;
+  if (enable_vmm) {
+    CHECK(!cache_layout_->is_grouped())
+        << "Grouped KV cache layout does not support VirtualMemory cache.";
     CHECK(tensor_allocator == nullptr)
         << "Virtual memory KV cache cannot use another tensor allocator.";
     std::vector<bool> kv_layer_owned;
-    if (enable_linear_attention) {
-      kv_layer_owned.reserve(static_cast<size_t>(num_layers));
-      for (int64_t layer_id = 0; layer_id < num_layers; ++layer_id) {
-        kv_layer_owned.emplace_back(
-            !is_linear_attention_layer(layer_id,
-                                       layout_options.full_attention_interval(),
-                                       layout_options.layer_types()));
+    if (create_options.enable_linear_attention()) {
+      kv_layer_owned.resize(static_cast<size_t>(num_layers), false);
+      for (const int32_t layer_id : cache_layout_->full_layers()) {
+        kv_layer_owned[static_cast<size_t>(layer_id)] = true;
       }
     }
     tensor_allocator = create_vmm_kv_tensor_allocator(
         WorkerMemoryResources::get_instance().kv_cache_memory(),
         options_.model_id(),
         num_layers,
-        indexer_cache_enabled_layers,
+        create_options.indexer_cache_enabled_layers(),
         std::move(kv_layer_owned));
   }
-
-  KVCacheCreateOptions create_options;
-  create_options.device(device_)
-      .dtype(options_.kv_cache_dtype() == "fp8_e4m3" ? torch::kFloat8_e4m3fn
-                                                     : dtype_)
-      .conv_dtype(dtype_)
-      .ssm_dtype(ssm_dtype)
-      .num_layers(num_layers)
-      .full_attention_interval(layout_options.full_attention_interval())
-      .layer_types(std::move(layout_options).layer_types())
-      .model_id(options_.model_id())
-      .model_type(args.model_type())
-      .enable_vmm_kvcache(
-          ::xllm::KVCacheConfig::get_instance().enable_vmm_kvcache())
-      .enable_linear_attention(enable_linear_attention)
-      .enable_lighting_indexer(enable_lighting_indexer)
-      .layer_cache_owned(std::move(layer_cache_owned))
-      .indexer_cache_enabled_layers(std::move(indexer_cache_enabled_layers))
-      .enable_kv_cache_quant(enable_kv_cache_quant)
-      .enable_indexer_cache_quant(enable_indexer_cache_quant)
-      .tensor_allocator(std::move(tensor_allocator))
-      .block_size(options_.block_size())
-      .head_dim(args.head_dim())
-      .index_head_dim(args.index_head_dim())
-      .compress_ratios(args.compress_ratios())
-      .kv_source_layer_ids(args.kv_source_layer_ids());
+  create_options.enable_vmm_kvcache(enable_vmm)
+      .tensor_allocator(std::move(tensor_allocator));
 #if defined(USE_NPU)
   create_options.enable_kv_cache_huge_page_allocator(use_huge_page_allocator);
 #endif
@@ -520,7 +467,7 @@ void WorkerImpl::allocate_kv_cache(const KVCacheShape& shape,
 
 void WorkerImpl::register_kv_transfer(const KVCacheShape& kv_cache_shape) {
   kv_transfer_->configure_cache_layout(
-      parallel_args_, context_.get_model_args(), options_.block_size(), false);
+      parallel_args_, *cache_layout_, options_.block_size(), false);
   kv_transfer_->register_kv_cache(kv_caches_, kv_cache_shape, dtype_);
 }
 
@@ -1676,23 +1623,15 @@ void WorkerImpl::register_hierarchy_kv_cache(
 
   HierarchyKVTransfer::CacheRegistration registration;
   registration.role = role;
-  registration.enable_mla = context_.get_model_args().enable_mla();
+  registration.enable_mla = cache_layout_->enable_mla();
   registration.device_kv_caches = &kv_caches_;
   registration.kv_cache_shape = hierarchy_kv_transfer_context_->kv_cache_shape;
   registration.create_options = hierarchy_kv_transfer_context_->create_options;
-  const auto& model = context_.get_model_args();
   const auto& parallel = context_.get_parallel_args();
-  auto& layout = registration.tensor_layout;
-  layout.tp_size =
+  const int32_t tp_size =
       parallel.world_size() / parallel.dp_size() / parallel.cp_size();
-  layout.tp_rank = parallel.rank() % layout.tp_size;
-  layout.kv_head_count = model.n_kv_heads().value_or(model.n_heads());
-  layout.linear_key_head_count = model.linear_num_key_heads();
-  layout.linear_value_head_count = model.linear_num_value_heads();
-  layout.linear_key_head_dim = model.linear_key_head_dim();
-  layout.linear_ssm_checkpoint_stride =
-      registration.kv_cache_shape.linear_ssm_checkpoint_stride();
-  layout.enable_mla = model.enable_mla();
+  registration.tensor_layout =
+      cache_layout_->tensor_layout_context(parallel.rank() % tp_size, tp_size);
   registration.producer_stream = producer_stream;
   registration.store_key_component = hierarchy_kv_cache_store_key_component_;
 

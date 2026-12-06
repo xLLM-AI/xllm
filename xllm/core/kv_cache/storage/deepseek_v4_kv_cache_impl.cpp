@@ -32,24 +32,13 @@ limitations under the License.
 #include <sstream>
 #include <utility>
 
-#include "core/util/tensor_helper.h"
-
-#if defined(USE_NPU)
-#ifdef TORCH_HIGHER_THAN_PTA6
-#include <torch_npu/csrc/core/npu/NPUFormat.h>
-#include <torch_npu/csrc/framework/OpCommand.h>
-#else
-#include <torch_npu/csrc/aten/NPUNativeFunctions.h>
-#include <torch_npu/csrc/framework/utils/OpPreparation.h>
-#endif
-#endif
-
 #include "core/kv_cache/layout/deepseek_v4_cache_policy.h"
 #include "core/kv_cache/layout/kv_cache_shape.h"
 #include "core/kv_cache/storage/host_cache_layout.h"
 #include "core/kv_cache/storage/kv_cache_create_options.h"
 #include "core/kv_cache/storage/kv_cache_tensor_factory.h"
 #include "core/kv_cache/storage/kv_cache_tensors.h"
+#include "core/util/tensor_helper.h"
 #include "platform/platform.h"
 
 namespace xllm {
@@ -449,7 +438,7 @@ DeepSeekV4KVCacheTensors create_dsv4_cache_tensors(
         dims, torch::dtype(dtype).device(create_options.device())));
   };
 
-  if (create_options.model_type() == "deepseek_v41") {
+  if (create_options.grouped_kv_reuse()) {
     const int64_t c1_count = pool_counts[1];
     const int64_t c2_count = pool_counts[2];
     const std::vector<int32_t>& kv_source_layer_ids =

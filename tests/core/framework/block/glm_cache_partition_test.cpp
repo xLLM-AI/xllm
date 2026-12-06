@@ -144,13 +144,12 @@ TEST_F(GlmCachePartitionTest, HybridPartitionsMatchStorageAndStateGrowth) {
       EXPECT_EQ(result.shape.index_cache_shape(),
                 (std::vector<int64_t>{
                     16, compressed_kpool ? 2 : 8, 1, packed_kpool ? 17 : 8}));
-      auto create_options = get_kv_cache_create_options(args);
+      KVCacheCreateOptions create_options(*capacity.model_layout());
       create_options.device(torch::Device("npu:0"))
           .num_layers(4)
-          .model_type(model_type)
           .dtype(torch::kBFloat16)
           .ssm_dtype(torch::kFloat32)
-          .enable_lighting_indexer(true)
+          .enable_indexer_cache(true)
           .indexer_cache_enabled_layers({false, true, false, false});
       KVCache linear(result.shape, create_options, /*layer_id=*/0);
       KVCache indexed(result.shape, create_options, /*layer_id=*/1);

@@ -21,31 +21,42 @@ limitations under the License.
 #include <cstddef>
 #include <utility>
 
-#include "core/framework/model/model_type.h"
+#include "core/framework/config/kv_cache_config.h"
 #include "core/kv_cache/layout/kv_cache_capacity.h"
-#include "core/kv_cache/layout/kv_cache_layout_policy.h"
-#include "core/kv_cache/storage/kv_cache_create_options.h"
-#include "core/platform/platform.h"
-#include "core/util/tensor_helper.h"
-#include "util/utils.h"
 #include "worker.pb.h"
 
 namespace xllm {
 
-KVCacheCreateOptions get_kv_cache_create_options(const ModelArgs& model_args) {
-  KVCacheCreateOptions options;
-  options.enable_linear_attention(has_linear_attention_layers(model_args))
-      .full_attention_interval(model_args.full_attention_interval())
-      .layer_types(model_args.layer_types());
+namespace {
+CacheLayoutOptions storage_layout_options(const KVCacheCapacity& capacity,
+                                          const ModelArgs& model_args,
+                                          int64_t world_size) {
+  CacheLayoutOptions options;
+  options.world_size = world_size;
+  options.block_size = capacity.block_size();
+  options.kv_split_size = capacity.kv_split_size();
+  options.kpool_layout = capacity.kpool_layout();
+  options.mla_packed_c8 = capacity.enable_mla_kv_cache_quant();
+  options.indexer_cache_dtype =
+      capacity.enable_indexer_cache_quant() ? "int8" : "auto";
+  options.linear_conv_state_len = capacity.linear_conv_state_len() > 0
+                                      ? capacity.linear_conv_state_len()
+                                      : model_args.linear_conv_kernel_dim() - 1;
+  options.linear_ssm_checkpoint_stride =
+      std::max<int64_t>(capacity.linear_ssm_checkpoint_stride(), 1);
+  options.kpool_tail_len = capacity.kpool_tail_len();
+  options.enable_prefix_cache =
+      KVCacheConfig::get_instance().enable_prefix_cache();
   return options;
 }
 
-namespace {
-constexpr int32_t kNzAlignment = 16;
-
-int64_t get_local_head_count(int64_t total_head_count, int64_t world_size) {
-  CHECK_GT(world_size, 0) << "world_size must be positive.";
-  return std::max<int64_t>(1, total_head_count / world_size);
+std::vector<int64_t> bind_shape(int64_t count,
+                                const std::vector<int64_t>& unit_shape) {
+  std::vector<int64_t> shape;
+  shape.reserve(unit_shape.size() + 1);
+  shape.emplace_back(count);
+  shape.insert(shape.end(), unit_shape.begin(), unit_shape.end());
+  return shape;
 }
 
 std::vector<int64_t> repeated_field_to_vector(
@@ -62,75 +73,58 @@ void add_shape_to_proto(const std::vector<int64_t>& shape,
   }
 }
 
-void transpose_dim_1_and_2(std::vector<int64_t>* shape) {
-  CHECK(shape != nullptr) << "shape must not be nullptr.";
-  if (shape->size() <= 2) {
-    return;
-  }
-  std::swap((*shape)[1], (*shape)[2]);
-}
-
 }  // namespace
 
-KVCacheShape::KVCacheShape(const KVCacheCapacity& kv_cache_cap,
+KVCacheShape::KVCacheShape(const KVCacheCapacity& capacity,
                            const ModelArgs& model_args,
                            int64_t world_size)
-    : shared_slab_count_(kv_cache_cap.shared_slab_count()),
-      shared_draft_layers_(kv_cache_cap.shared_draft_layers()) {
+    : KVCacheShape(
+          capacity,
+          ModelCacheLayout::for_storage(
+              model_args,
+              storage_layout_options(capacity, model_args, world_size))) {}
+
+KVCacheShape::KVCacheShape(const KVCacheCapacity& capacity,
+                           const ModelCacheLayout& layout)
+    : shared_slab_count_(capacity.shared_slab_count()),
+      shared_draft_layers_(capacity.shared_draft_layers()) {
   CHECK_GE(shared_slab_count_, 0);
   CHECK_GE(shared_draft_layers_, 0);
-  CHECK_GT(world_size, 0) << "world_size must be positive.";
-  CHECK_GT(kv_cache_cap.block_size(), 0) << "block_size must be positive.";
-
-  if (is_deepseek_v4_family(model_args.model_type())) {
+  if (layout.is_grouped()) {
     shape_kind_ = ShapeKind::GROUPED_POOL;
-    init_key_cache_shape(kv_cache_cap, model_args, world_size);
+    key_cache_shape_ = std::vector<int64_t>{
+        capacity.swa_count(),
+        layout.grouped_kv_reuse() ? capacity.c1_count() : capacity.c4_count(),
+        layout.grouped_kv_reuse() ? capacity.c2_count()
+                                  : capacity.c128_count()};
     return;
   }
-
-  kpool_layout_ = model_args.index_kpool_compress()
-                      ? kv_cache_cap.kpool_layout()
-                      : KPoolCacheLayout::PACKED;
-  const bool enable_lighting_indexer = model_args.index_n_heads() > 0;
-  const bool enable_linear_attention = has_linear_attention_layers(model_args);
-  // A model may be BOTH linear-attention (KDA layers need conv/ssm caches)
-  // AND have a lighting indexer (DSA layers need an index cache) — e.g.
-  // glm5_next. The three shape members are independent optionals, and
-  // create_kv_cache_impl dispatches ONE impl per layer (LinearAttention /
-  // Indexed / base), each reading only its own shape, so coexistence here
-  // is harmless. The prior exclusivity CHECK guarded a non-problem.
-
-  const bool mla_packed_c8 = kv_cache_cap.enable_mla_kv_cache_quant();
-  if (mla_packed_c8) {
-    init_mla_packed_c8_shape(kv_cache_cap, model_args);
-  } else {
-    init_key_cache_shape(kv_cache_cap, model_args, world_size);
-    init_value_cache_shape(kv_cache_cap, model_args, world_size);
+  kpool_layout_ = layout.storage_kpool_layout();
+  key_cache_shape_ = bind_shape(capacity.n_blocks(), layout.key_block_shape());
+  if (layout.value_block_shape()) {
+    value_cache_shape_ =
+        bind_shape(capacity.n_blocks(), *layout.value_block_shape());
   }
-
-  if (enable_lighting_indexer) {
-    init_index_cache_shape(kv_cache_cap, model_args);
-    if (model_args.index_kpool_compress() &&
-        kpool_layout_ == KPoolCacheLayout::COMPRESSED_WITH_TAIL) {
-      CHECK_GT(kv_cache_cap.num_linear_state_blocks(), 0);
-      kpool_tail_shape_ =
-          std::vector<int64_t>{kv_cache_cap.num_linear_state_blocks(),
-                               2,
-                               std::max<int64_t>(model_args.index_kpool(),
-                                                 kv_cache_cap.kpool_tail_len()),
-                               model_args.index_head_dim()};
-    }
+  const int64_t index_blocks =
+      capacity.n_blocks() * layout.index_block_multiplier();
+  if (layout.index_block_shape()) {
+    index_cache_shape_ = bind_shape(index_blocks, *layout.index_block_shape());
   }
-
-  if (enable_linear_attention) {
-    init_conv_cache_shape(kv_cache_cap, model_args, world_size);
-    init_ssm_cache_shape(kv_cache_cap, model_args, world_size);
+  if (layout.index_scale_block_shape()) {
+    index_cache_scale_shape_ =
+        bind_shape(index_blocks, *layout.index_scale_block_shape());
   }
-
-  apply_device_layout(model_args);
-
-  if (enable_lighting_indexer && kv_cache_cap.enable_indexer_cache_quant()) {
-    init_index_cache_scale_shape();
+  if (layout.kpool_tail_state_shape()) {
+    CHECK_GT(capacity.num_linear_state_blocks(), 0);
+    kpool_tail_shape_ = bind_shape(capacity.num_linear_state_blocks(),
+                                   *layout.kpool_tail_state_shape());
+  }
+  if (layout.conv_state_shape()) {
+    conv_cache_shape_ = bind_shape(capacity.num_linear_state_blocks(),
+                                   *layout.conv_state_shape());
+    ssm_cache_shape_ = bind_shape(capacity.num_linear_state_blocks() *
+                                      layout.linear_ssm_checkpoint_stride(),
+                                  *layout.ssm_state_shape());
   }
 }
 
@@ -343,213 +337,6 @@ KVCacheShape KVCacheShape::from_proto(const proto::KVCacheShape& proto_shape) {
   return kv_cache_shape;
 }
 
-void KVCacheShape::init_key_cache_shape(const KVCacheCapacity& kv_cache_cap,
-                                        const ModelArgs& model_args,
-                                        int64_t world_size) {
-  if (has_grouped_cache_layout()) {
-    const bool is_v41 = model_args.model_type() == "deepseek_v41";
-    key_cache_shape_ = std::vector<int64_t>{
-        kv_cache_cap.swa_count(),
-        is_v41 ? kv_cache_cap.c1_count() : kv_cache_cap.c4_count(),
-        is_v41 ? kv_cache_cap.c2_count() : kv_cache_cap.c128_count()};
-    return;
-  }
-
-  if (model_args.enable_mla()) {
-#if defined(USE_NPU)
-    if (use_npu_nz_kv_cache_layout(model_args.model_type())) {
-      key_cache_shape_ = std::vector<int64_t>{
-          kv_cache_cap.n_blocks(),
-          util::ceil_div(model_args.kv_lora_rank(), kNzAlignment),
-          kv_cache_cap.block_size(),
-          kNzAlignment};
-      return;
-    }
-#endif
-    key_cache_shape_ = std::vector<int64_t>{kv_cache_cap.n_blocks(),
-                                            kv_cache_cap.block_size(),
-                                            1,
-                                            model_args.kv_lora_rank()};
-    return;
-  }
-
-  const int64_t total_kv_head_count =
-      model_args.n_kv_heads().value_or(model_args.n_heads());
-  const int64_t local_kv_head_count =
-      get_local_head_count(total_kv_head_count, world_size);
-  key_cache_shape_ =
-      std::vector<int64_t>{kv_cache_cap.n_blocks(),
-                           kv_cache_cap.block_size(),
-                           local_kv_head_count,
-                           get_kv_cache_storage_head_dim(model_args)};
-}
-
-void KVCacheShape::init_value_cache_shape(const KVCacheCapacity& kv_cache_cap,
-                                          const ModelArgs& model_args,
-                                          int64_t world_size) {
-  if (model_args.enable_mla()) {
-    if (model_args.qk_rope_head_dim() == 0) {
-      value_cache_shape_.reset();
-      return;
-    }
-#if defined(USE_NPU)
-    if (use_npu_nz_kv_cache_layout(model_args.model_type())) {
-      value_cache_shape_ = std::vector<int64_t>{
-          kv_cache_cap.n_blocks(),
-          util::ceil_div(model_args.qk_rope_head_dim(), kNzAlignment),
-          kv_cache_cap.block_size(),
-          kNzAlignment};
-      return;
-    }
-#endif
-    value_cache_shape_ = std::vector<int64_t>{kv_cache_cap.n_blocks(),
-                                              kv_cache_cap.block_size(),
-                                              1,
-                                              model_args.qk_rope_head_dim()};
-    return;
-  }
-
-  const int64_t total_kv_head_count =
-      model_args.n_kv_heads().value_or(model_args.n_heads());
-  const int64_t local_kv_head_count =
-      get_local_head_count(total_kv_head_count, world_size);
-  value_cache_shape_ =
-      std::vector<int64_t>{kv_cache_cap.n_blocks(),
-                           kv_cache_cap.block_size(),
-                           local_kv_head_count,
-                           get_kv_cache_storage_head_dim(model_args)};
-}
-
-void KVCacheShape::init_mla_packed_c8_shape(const KVCacheCapacity& kv_cache_cap,
-                                            const ModelArgs& model_args) {
-  const int64_t packed_head_dim = mla_packed_c8_row_bytes(
-      model_args.kv_lora_rank(), model_args.qk_rope_head_dim());
-  key_cache_shape_ = std::vector<int64_t>{
-      kv_cache_cap.n_blocks(), kv_cache_cap.block_size(), 1, packed_head_dim};
-  value_cache_shape_ = *key_cache_shape_;
-}
-
-void KVCacheShape::init_index_cache_shape(const KVCacheCapacity& kv_cache_cap,
-                                          const ModelArgs& model_args) {
-  const int64_t replication_factor =
-      Platform::supports_dsa_indexer_cache_sharding()
-          ? kv_cache_cap.kv_split_size()
-          : 1;
-  const int64_t index_block_count =
-      kv_cache_cap.n_blocks() * replication_factor;
-  if (kpool_layout_ == KPoolCacheLayout::COMPRESSED_WITH_TAIL &&
-      model_args.index_kpool_compress()) {
-    CHECK_EQ(kv_cache_cap.block_size() % model_args.index_kpool(), 0)
-        << "KPool cache block_size must be divisible by index_kpool.";
-    index_cache_shape_ = std::vector<int64_t>{
-        index_block_count,
-        kv_cache_cap.block_size() / model_args.index_kpool(),
-        1,
-        model_args.index_head_dim()};
-    return;
-  }
-  // GLM-next kPool packs [k, gate, valid] = index_head_dim*2+1 per token into
-  // the index cache (its Python select_topk reads historical gate/valid from
-  // the cache). Models using the lightning_indexer op (DS V3.2 / glm5.2) keep
-  // only k, so index_kpool_compress (false by default) gates the packed
-  // width without affecting them.
-  const int64_t head_dim = model_args.index_head_dim();
-  const int64_t cache_head_dim =
-      model_args.index_kpool_compress() ? head_dim * 2 + 1 : head_dim;
-  index_cache_shape_ = std::vector<int64_t>{
-      index_block_count, kv_cache_cap.block_size(), 1, cache_head_dim};
-}
-
-void KVCacheShape::init_index_cache_scale_shape() {
-  CHECK(index_cache_shape_.has_value())
-      << "index_cache_shape must be initialized before index cache scale.";
-  CHECK_EQ(index_cache_shape_->size(), 4)
-      << "index_cache_shape must be [blocks, heads, block_size, head_dim].";
-  index_cache_scale_shape_ = std::vector<int64_t>{(*index_cache_shape_)[0],
-                                                  (*index_cache_shape_)[1],
-                                                  (*index_cache_shape_)[2]};
-}
-
-void KVCacheShape::init_conv_cache_shape(const KVCacheCapacity& kv_cache_cap,
-                                         const ModelArgs& model_args,
-                                         int64_t world_size) {
-  const int64_t local_linear_k_head_count =
-      get_local_head_count(model_args.linear_num_key_heads(), world_size);
-  const int64_t local_linear_v_head_count =
-      get_local_head_count(model_args.linear_num_value_heads(), world_size);
-  const int64_t conv_state_len = kv_cache_cap.linear_conv_state_len() > 0
-                                     ? kv_cache_cap.linear_conv_state_len()
-                                     : model_args.linear_conv_kernel_dim() - 1;
-
-#if defined(USE_MUSA)
-  // MUSA causal-conv kernels consume [num_blocks, dim, state_len]. Keep the
-  // framework cache layout identical to the kernel contract.
-  conv_cache_shape_ = std::vector<int64_t>{
-      kv_cache_cap.num_linear_state_blocks(),
-      model_args.linear_key_head_dim() * local_linear_k_head_count * 2 +
-          model_args.linear_value_head_dim() * local_linear_v_head_count,
-      conv_state_len};
-#else
-  conv_cache_shape_ = std::vector<int64_t>{
-      kv_cache_cap.num_linear_state_blocks(),
-      conv_state_len,
-      model_args.linear_key_head_dim() * local_linear_k_head_count * 2 +
-          model_args.linear_key_head_dim() * local_linear_v_head_count};
-#endif
-}
-
-void KVCacheShape::init_ssm_cache_shape(const KVCacheCapacity& kv_cache_cap,
-                                        const ModelArgs& model_args,
-                                        int64_t world_size) {
-  const int64_t local_linear_v_head_count =
-      get_local_head_count(model_args.linear_num_value_heads(), world_size);
-  const int64_t checkpoint_stride =
-      std::max<int64_t>(kv_cache_cap.linear_ssm_checkpoint_stride(), 1);
-#if defined(USE_MUSA)
-  // Mate prefill and fused decode persist MUSA SSM states as [V, K].
-  ssm_cache_shape_ = std::vector<int64_t>{
-      kv_cache_cap.num_linear_state_blocks() * checkpoint_stride,
-      local_linear_v_head_count,
-      model_args.linear_value_head_dim(),
-      model_args.linear_key_head_dim()};
-#else
-  ssm_cache_shape_ = std::vector<int64_t>{
-      kv_cache_cap.num_linear_state_blocks() * checkpoint_stride,
-      local_linear_v_head_count,
-      model_args.linear_key_head_dim(),
-      model_args.linear_value_head_dim()};
-#endif
-}
-
-void KVCacheShape::apply_device_layout(const ModelArgs& model_args) {
-  // default k/v cache layout: [n_blocks, block_size, n_head, head_dim]
-  // => mlu/ilu k/v cache layout: [n_blocks, n_head, block_size, head_dim]
-#if defined(USE_MLU) || defined(USE_ILU)
-  if (key_cache_shape_.has_value()) {
-    transpose_dim_1_and_2(&*key_cache_shape_);
-  }
-  if (value_cache_shape_.has_value()) {
-    transpose_dim_1_and_2(&*value_cache_shape_);
-  }
-  if (index_cache_shape_.has_value()) {
-    transpose_dim_1_and_2(&*index_cache_shape_);
-  }
-#endif
-
-#if defined(USE_MLU) || defined(USE_DCU)
-  if (model_args.enable_mla()) {
-    CHECK(key_cache_shape_.has_value())
-        << "key_cache_shape is not initialized.";
-    CHECK_GE(key_cache_shape_->size(), 4) << "invalid mla key_cache_shape.";
-    (*key_cache_shape_)[3] =
-        model_args.kv_lora_rank() + model_args.qk_rope_head_dim();
-    value_cache_shape_.reset();
-  }
-#else
-  static_cast<void>(model_args);
-#endif
-}
-
 const std::vector<int64_t>& KVCacheShape::empty_shape() {
   static const std::vector<int64_t> kEmptyShape;
   return kEmptyShape;
@@ -568,31 +355,31 @@ KVCacheShape build_speculative_draft_kv_cache_shape(
     return target_kv_cache_shape;
   }
 
-  // Derive the draft layout from its model type and the configured KV dtype.
-  const bool draft_mla_packed_c8 =
-      draft_model_args.enable_mla() &&
-      util::enable_mla_packed_c8(kv_cache_dtype == "int8",
-                                 draft_model_args.model_type());
-  CHECK(!has_linear_attention_layers(draft_model_args) ||
-        draft_capacity.num_linear_state_blocks() > 0)
-      << "Linear drafts require an explicit linear-state capacity.";
-  CHECK(!draft_model_args.index_kpool_compress() ||
-        target_kv_cache_shape.kpool_layout() !=
-            KPoolCacheLayout::COMPRESSED_WITH_TAIL ||
-        target_kv_cache_shape.has_kpool_tail_shape())
-      << "Compressed KPool drafts require a target KPool tail shape.";
+  const bool has_linear_capacity = draft_capacity.num_linear_state_blocks() > 0;
   draft_capacity
       .shared_draft_layers(target_kv_cache_shape.shared_draft_layers())
       .n_blocks(target_kv_cache_shape.key_cache_shape()[0])
       .block_size(block_size)
-      .enable_mla_kv_cache_quant(draft_mla_packed_c8);
-  draft_capacity.kpool_layout(target_kv_cache_shape.kpool_layout());
+      .kpool_layout(target_kv_cache_shape.kpool_layout());
   if (target_kv_cache_shape.has_kpool_tail_shape()) {
     draft_capacity
         .num_linear_state_blocks(target_kv_cache_shape.kpool_tail_shape()[0])
         .kpool_tail_len(target_kv_cache_shape.kpool_tail_shape()[2]);
   }
-  return KVCacheShape(draft_capacity, draft_model_args, draft_world_size);
+  CacheLayoutOptions options = storage_layout_options(
+      draft_capacity, draft_model_args, draft_world_size);
+  options.kv_cache_dtype = kv_cache_dtype;
+  options.mla_packed_c8.reset();
+  const ModelCacheLayout layout =
+      ModelCacheLayout::for_storage(draft_model_args, options);
+  CHECK(!layout.enable_linear_attention() || has_linear_capacity)
+      << "Linear drafts require an explicit linear-state capacity.";
+  CHECK(!layout.enable_kpool_cache() ||
+        target_kv_cache_shape.kpool_layout() !=
+            KPoolCacheLayout::COMPRESSED_WITH_TAIL ||
+        target_kv_cache_shape.has_kpool_tail_shape())
+      << "Compressed KPool drafts require a target KPool tail shape.";
+  return KVCacheShape(draft_capacity, layout);
 }
 
 }  // namespace xllm

@@ -29,6 +29,7 @@ limitations under the License.
 #include "core/kv_cache/layout/vmm_kv_layout.h"
 #include "core/kv_cache/manager/block_manager_pool.h"
 #include "core/kv_cache/storage/host_cache_layout.h"
+#include "core/kv_cache/storage/kv_cache_create_options.h"
 #include "core/kv_cache/storage/vmm_kv_page_allocator_impl.h"
 #include "core/util/tensor_helper.h"
 #include "core/util/tensor_options.h"
@@ -57,7 +58,7 @@ KVCacheManagerFactoryResult KVCacheManagerFactory::create(
         static_cast<int32_t>(prefill_policy.chunk_tokens()));
   }
   const ModelCacheLayout& model_layout = *kv_cache_capacity.model_layout();
-  KVCacheShape shape(kv_cache_capacity, model_args, world_size);
+  KVCacheShape shape(kv_cache_capacity, model_layout);
   shape.set_shared_fabric_host_storage(options.share_fabric_host_storage());
   const int64_t physical_block_size = kv_cache_capacity.block_size();
   if (options.enable_linear_state() && options.enable_prefix_cache() &&
@@ -121,10 +122,7 @@ KVCacheManagerFactoryResult KVCacheManagerFactory::create(
              kv_cache_capacity.num_linear_state_blocks());
     CHECK_EQ(kv_cache_capacity.linear_ssm_checkpoint_stride(),
              options.num_speculative_tokens() + 1);
-    auto create_options = get_kv_cache_create_options(model_args);
-    create_options.num_layers(model_args.n_layers())
-        .dtype(dtype)
-        .ssm_dtype(resolve_ssm_dtype(model_args.mamba_ssm_dtype(), dtype));
+    KVCacheCreateOptions create_options(model_layout);
     auto layout = std::make_shared<StaticKVLayout>(shape, create_options);
     CHECK_EQ(layout->slot_bytes(),
              static_cast<size_t>(kv_cache_capacity.shared_slot_bytes()));
@@ -185,8 +183,7 @@ KVCacheManagerFactoryResult KVCacheManagerFactory::create(
   if (options.enable_vmm_kvcache()) {
     std::optional<VmmKVLayout> component_layout;
     if (shared_vmm_layout == nullptr) {
-      component_layout.emplace(
-          kv_cache_capacity, model_args, world_size, dtype);
+      component_layout.emplace(kv_cache_capacity);
     }
     const VmmKVLayout& tensors =
         shared_vmm_layout == nullptr ? *component_layout : *shared_vmm_layout;

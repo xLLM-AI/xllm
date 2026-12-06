@@ -195,7 +195,7 @@ if(USE_NPU)
   # This case captures and replays six ACL graphs on NPU 0. Running it
   # alongside hundreds of torch_npu test processes can stall graph cleanup.
   set_tests_properties(
-    AclGraphTaskUpdateTest.SpecVerifyPrepareUsesInstanceFiaOption
+    AclGraphTaskUpdateTest.SpecVerifyReplayWithAndWithoutFia
     PROPERTIES RUN_SERIAL TRUE)
 endif()
 

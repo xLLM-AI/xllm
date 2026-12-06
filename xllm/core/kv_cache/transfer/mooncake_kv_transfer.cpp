@@ -180,7 +180,7 @@ void MooncakeKVTransferBase::initialize(int32_t device_id) {
 
 void MooncakeKVTransferBase::configure_cache_layout(
     const ParallelArgs& parallel_args,
-    const ModelArgs& model_args,
+    const ModelCacheLayout& model_layout,
     int32_t block_token_capacity,
     bool is_spec_draft) {
   CHECK_GT(parallel_args.dp_size(), 0);
@@ -208,24 +208,12 @@ void MooncakeKVTransferBase::configure_cache_layout(
   context.coordinates.kv_split_rank = parallel_args.kv_split_rank();
   context.coordinates.kv_split_size = parallel_args.kv_split_size_effective();
 
-  CacheTensorLayoutContext& tensor_layout = context.tensor_layout;
-  tensor_layout.tp_rank = context.coordinates.tp_rank;
-  tensor_layout.tp_size = context.coordinates.tp_size;
-  tensor_layout.block_token_capacity = block_token_capacity;
-  tensor_layout.kv_head_count =
-      model_args.n_kv_heads().value_or(model_args.n_heads());
-  tensor_layout.index_head_count = model_args.index_n_heads();
-  tensor_layout.linear_key_head_count = model_args.linear_num_key_heads();
-  tensor_layout.linear_value_head_count = model_args.linear_num_value_heads();
-  tensor_layout.linear_key_head_dim = model_args.linear_key_head_dim();
-  tensor_layout.enable_mla = model_args.enable_mla();
-#if defined(USE_MLU) || defined(USE_ILU)
-  tensor_layout.head_major_layout = true;
-  context.layout_family = "head_token_dim";
-#else
-  tensor_layout.head_major_layout = false;
-  context.layout_family = "token_head_dim";
-#endif
+  context.tensor_layout = model_layout.tensor_layout_context(
+      context.coordinates.tp_rank, context.coordinates.tp_size);
+  context.tensor_layout.block_token_capacity = block_token_capacity;
+  context.layout_family = context.tensor_layout.head_major_layout
+                              ? "head_token_dim"
+                              : "token_head_dim";
 
 #if defined(USE_NPU)
   context.backend = "npu";
@@ -236,11 +224,7 @@ void MooncakeKVTransferBase::configure_cache_layout(
 #else
   context.backend = "cpu";
 #endif
-  std::ostringstream fingerprint;
-  fingerprint << model_args.model_type() << ":" << model_args.n_layers() << ":"
-              << tensor_layout.kv_head_count << ":" << model_args.head_dim()
-              << ":" << tensor_layout.index_head_count;
-  context.fingerprint = fingerprint.str();
+  context.fingerprint = model_layout.fingerprint();
   context.cluster_id = cluster_id_;
   context.addr = addr_;
   context.listen_port = listen_port_;
