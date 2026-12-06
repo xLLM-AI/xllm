@@ -129,12 +129,6 @@ TEST_P(RuntimeOptionsCreatorTest, UsesResolvedConfigAtConstruction) {
       .kv_split_size(2)
       .layerwise_split_size(4)
       .enable_mm_encoder_dp(true);
-  ExecutionConfig::get_instance()
-      .enable_fia_decode(false)
-      .enable_graph_vmm_pool(true)
-      .enable_graph_mm_encoder(true)
-      .mm_encoder_graph_capture_shapes(12);
-
   const runtime::Options actual = create_runtime_options(options_, {});
   ModelConfig::get_instance().model_impl("");
 
@@ -143,10 +137,52 @@ TEST_P(RuntimeOptionsCreatorTest, UsesResolvedConfigAtConstruction) {
   EXPECT_EQ(actual.kv_split_size(), 2);
   EXPECT_EQ(actual.layerwise_split_size(), 4);
   EXPECT_TRUE(actual.enable_mm_encoder_dp());
-  EXPECT_FALSE(actual.enable_fia_decode());
-  EXPECT_TRUE(actual.enable_graph_vmm_pool());
-  EXPECT_TRUE(actual.enable_graph_mm_encoder());
-  EXPECT_EQ(actual.mm_encoder_graph_capture_shapes(), 12);
+}
+
+TEST_P(RuntimeOptionsCreatorTest,
+       GraphExecutionUsesIndependentInstanceSnapshots) {
+  ExecutionConfig& config = ExecutionConfig::get_instance();
+  config.enable_fia_decode(/*value=*/false)
+      .enable_graph_vmm_pool(/*value=*/true)
+      .enable_graph_mm_encoder(/*value=*/false)
+      .mm_encoder_graph_capture_shapes(/*value=*/8);
+  options_.enable_fia_decode(/*value=*/true)
+      .enable_graph_vmm_pool(/*value=*/false)
+      .enable_graph_mm_encoder(/*value=*/true)
+      .mm_encoder_graph_capture_shapes(/*value=*/12);
+  const runtime::Options first = create_runtime_options(options_, {});
+
+  options_.enable_fia_decode(/*value=*/false)
+      .enable_graph_vmm_pool(/*value=*/true)
+      .enable_graph_mm_encoder(/*value=*/false)
+      .mm_encoder_graph_capture_shapes(/*value=*/0);
+  config.enable_fia_decode(/*value=*/true)
+      .enable_graph_vmm_pool(/*value=*/false)
+      .enable_graph_mm_encoder(/*value=*/true)
+      .mm_encoder_graph_capture_shapes(/*value=*/12);
+  const runtime::Options second = create_runtime_options(options_, {});
+
+  options_.enable_fia_decode(/*value=*/true)
+      .enable_graph_vmm_pool(/*value=*/false)
+      .enable_graph_mm_encoder(/*value=*/true)
+      .mm_encoder_graph_capture_shapes(/*value=*/24);
+  config.mm_encoder_graph_capture_shapes(/*value=*/24);
+  Options default_options;
+  default_options.backend(GetParam());
+  const runtime::Options defaults = create_runtime_options(default_options, {});
+
+  EXPECT_TRUE(first.enable_fia_decode());
+  EXPECT_FALSE(first.enable_graph_vmm_pool());
+  EXPECT_TRUE(first.enable_graph_mm_encoder());
+  EXPECT_EQ(first.mm_encoder_graph_capture_shapes(), 12);
+  EXPECT_FALSE(second.enable_fia_decode());
+  EXPECT_TRUE(second.enable_graph_vmm_pool());
+  EXPECT_FALSE(second.enable_graph_mm_encoder());
+  EXPECT_EQ(second.mm_encoder_graph_capture_shapes(), 0);
+  EXPECT_FALSE(defaults.enable_fia_decode());
+  EXPECT_TRUE(defaults.enable_graph_vmm_pool());
+  EXPECT_FALSE(defaults.enable_graph_mm_encoder());
+  EXPECT_EQ(defaults.mm_encoder_graph_capture_shapes(), 8);
 }
 
 TEST_P(RuntimeOptionsCreatorTest, ConcurrencyLimitUsesInstanceOptions) {

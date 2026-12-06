@@ -89,11 +89,11 @@ inline runtime::Options create_runtime_options(
       .server_idx(options.server_idx())
       .enable_graph(options.enable_graph())
       .enable_torch_compile(execution.enable_torch_compile())
-      .enable_fia_decode(execution.enable_fia_decode())
-      .enable_graph_vmm_pool(execution.enable_graph_vmm_pool())
-      .enable_graph_mm_encoder(execution.enable_graph_mm_encoder())
+      .enable_fia_decode(options.enable_fia_decode())
+      .enable_graph_vmm_pool(options.enable_graph_vmm_pool())
+      .enable_graph_mm_encoder(options.enable_graph_mm_encoder())
       .mm_encoder_graph_capture_shapes(
-          execution.mm_encoder_graph_capture_shapes())
+          options.mm_encoder_graph_capture_shapes())
       .enable_graph_double_buffer(options.enable_graph_double_buffer())
       .acl_graph_decode_batch_size_limit(
           options.acl_graph_decode_batch_size_limit())

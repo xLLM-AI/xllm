@@ -268,6 +268,11 @@ std::string Options::to_string() const {
      << ", profile_dir: " << profile_dir()
      << ", enable_graph: " << enable_graph()
      << ", disable_graph_warmup: " << disable_graph_warmup()
+     << ", enable_fia_decode: " << enable_fia_decode()
+     << ", enable_graph_vmm_pool: " << enable_graph_vmm_pool()
+     << ", enable_graph_mm_encoder: " << enable_graph_mm_encoder()
+     << ", mm_encoder_graph_capture_shapes: "
+     << mm_encoder_graph_capture_shapes()
      << ", enable_graph_double_buffer: " << enable_graph_double_buffer()
      << ", acl_graph_decode_batch_size_limit: "
      << acl_graph_decode_batch_size_limit()
