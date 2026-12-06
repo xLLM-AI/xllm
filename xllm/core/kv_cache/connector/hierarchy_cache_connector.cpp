@@ -19,32 +19,120 @@ limitations under the License.
 
 #include <utility>
 
+#include "core/common/scheduler_task_queue.h"
+#include "core/framework/batch/batch_group.h"
 #include "core/framework/request/request.h"
 #include "core/kv_cache/connector/global_kv_connector.h"
 #include "core/kv_cache/connector/host_kv_connector.h"
+#include "core/util/timer.h"
 
 namespace xllm {
 
 HierarchyCacheConnector::HierarchyCacheConnector(
     SchedulerTaskQueue& scheduler_tasks,
-    HostKVConnector& host,
-    GlobalKVConnector& global)
-    : scheduler_tasks_(scheduler_tasks), host_(host), global_(global) {
-  host_.set_snapshot_callback([this](int32_t dp_rank,
-                                     std::vector<Block> blocks,
-                                     const std::vector<BlockType>& types) {
-    auto plan = global_.build_transfer_plan(
+    std::unique_ptr<HostKVConnector> host,
+    std::unique_ptr<GlobalKVConnector> global)
+    : scheduler_tasks_(scheduler_tasks),
+      host_(std::move(host)),
+      global_(std::move(global)) {
+  if (!global_) {
+    return;
+  }
+  host_->set_snapshot_callback([this](int32_t dp_rank,
+                                      std::vector<Block> blocks,
+                                      const std::vector<BlockType>& types) {
+    auto plan = global_->build_transfer_plan(
         GlobalKVConnector::SnapshotOption(dp_rank, std::move(blocks), types));
     CHECK(plan.hasValue());
-    const auto status = global_.submit(std::move(*plan));
+    const auto status = global_->submit(std::move(*plan));
     CHECK(status.ok()) << status.message();
   });
 }
 
 HierarchyCacheConnector::~HierarchyCacheConnector() { shutdown(); }
 
-void HierarchyCacheConnector::prefetch(std::shared_ptr<Request> request,
-                                       DoneCallback done) {
+void HierarchyCacheConnector::configure_store(KVStoreLookupConfig config) {
+  CHECK(global_);
+  global_->configure_lookup(std::move(config));
+}
+
+void HierarchyCacheConnector::bind_batch(BatchGroup* batches) {
+  if (batches) {
+    for (size_t rank = 0; rank < batches->size(); ++rank) {
+      auto& batch = (*batches)[rank];
+      if (!batch.empty()) {
+        host_->prepare_prefill_writeback(rank, batch);
+        host_->submit_restore(batch, rank);
+      }
+    }
+  }
+  host_->submit_pending();
+}
+
+bool HierarchyCacheConnector::submit_restore(Sequence& sequence) {
+  return host_->submit_restore(sequence);
+}
+
+bool HierarchyCacheConnector::is_restoring(Sequence* sequence) const {
+  return host_->is_loading(sequence);
+}
+
+bool HierarchyCacheConnector::needs_match(Sequence* sequence) const {
+  return host_->needs_match(sequence);
+}
+
+void HierarchyCacheConnector::match_prefix(Sequence& sequence) {
+  host_->lookup_prefix(sequence, sequence.kv_state().kv_cache_tokens_num())
+      .mount(sequence);
+}
+
+HostCacheRestorePoint HierarchyCacheConnector::select_restore(
+    Sequence* sequence,
+    size_t max_copy_units,
+    const PrefillRestoreSources* sources) const {
+  return host_->select_load(sequence, max_copy_units, sources);
+}
+
+void HierarchyCacheConnector::trim_restore(
+    Sequence* sequence,
+    const HostCacheRestorePoint& selected) {
+  host_->trim(sequence, selected);
+}
+
+void HierarchyCacheConnector::release_match(Sequence* sequence) {
+  host_->release_match(sequence);
+}
+
+void HierarchyCacheConnector::prepare_restore(
+    Sequence* sequence,
+    size_t num_tokens,
+    size_t restore_tokens,
+    const std::map<BlockType, size_t>& previous_device_cached_blocks,
+    PrefillRestoreBatch* batch) {
+  host_->prepare_transfers(sequence,
+                           num_tokens,
+                           restore_tokens,
+                           previous_device_cached_blocks,
+                           batch);
+}
+
+void HierarchyCacheConnector::release_sequence(
+    Sequence* sequence,
+    const std::function<void()>& publish_device) {
+  if (!host_->cancel_load(sequence) && publish_device) {
+    publish_device();
+    host_->save(sequence);
+  }
+}
+
+bool HierarchyCacheConnector::has_pending_hbm_release() const {
+  return host_->has_pending_hbm_release();
+}
+
+void HierarchyCacheConnector::prefetch(
+    std::shared_ptr<Request> request,
+    DoneCallback done,
+    const KVCacheLookupExecutor& execute_lookup) {
   if (request->sequences().empty()) {
     done(std::move(request), Status{});
     return;
@@ -68,10 +156,11 @@ void HierarchyCacheConnector::prefetch(std::shared_ptr<Request> request,
     Sequence& sequence = *request_sequence;
     CHECK(!sequence.has_any_blocks())
         << "Store prefetch requires a request awaiting admission";
-    auto match = std::make_shared<KVConnector::PrefixMatch>(host_.lookup_prefix(
-        sequence, sequence.kv_state().kv_cache_tokens_num()));
+    auto match =
+        std::make_shared<KVConnector::PrefixMatch>(host_->lookup_prefix(
+            sequence, sequence.kv_state().kv_cache_tokens_num()));
     auto probe = std::make_shared<HostKVConnector::StoreProbe>(
-        host_.store_prefix_keys(sequence, match->tokens()));
+        host_->store_prefix_keys(sequence, match->tokens()));
     if (probe->keys.units.empty()) {
       scheduler_tasks_.post(
           [this, request, seq = &sequence, match, finish_sequence] {
@@ -83,10 +172,7 @@ void HierarchyCacheConnector::prefetch(std::shared_ptr<Request> request,
       continue;
     }
 
-    global_.lookup_prefix(
-        sequence.dp_rank(),
-        probe,
-        [request] { return request->finished() || request->cancelled(); },
+    auto complete_lookup =
         [this, request, seq = &sequence, match, probe, finish_sequence](
             GlobalKVConnector::LookupResult lookup) {
           if (stopping_ || request->finished() || request->cancelled()) {
@@ -103,17 +189,18 @@ void HierarchyCacheConnector::prefetch(std::shared_ptr<Request> request,
             return;
           }
           HostKVConnector::StoreReadOption option(*seq, *probe, *lookup);
-          auto dest = host_.allocate_cache(option);
+          auto dest = host_->allocate_cache(option);
           if (!dest.hasValue()) {
             finish_sequence();
             return;
           }
           std::unique_ptr<HostKVConnector::StoreReservation> reservation(
               static_cast<HostKVConnector::StoreReservation*>(dest->release()));
-          auto plan = global_.build_transfer_plan(GlobalKVConnector::ReadOption(
-              seq->dp_rank(), request, std::move(reservation)));
+          auto plan =
+              global_->build_transfer_plan(GlobalKVConnector::ReadOption(
+                  seq->dp_rank(), request, std::move(reservation)));
           CHECK(plan.hasValue());
-          const auto status = global_.submit(
+          const auto status = global_->submit(
               std::move(*plan),
               [finish_sequence](const KVConnector::Result& result) {
                 if (result.outcome == KVConnector::Outcome::FAILED) {
@@ -124,19 +211,43 @@ void HierarchyCacheConnector::prefetch(std::shared_ptr<Request> request,
                 }
               });
           CHECK(status.ok()) << status.message();
-        });
+        };
+    const int32_t dp_rank = sequence.dp_rank();
+    auto lookup = [this,
+                   dp_rank,
+                   request,
+                   probe,
+                   complete = std::move(complete_lookup),
+                   active = lookups_.track(),
+                   timer = Timer()]() mutable {
+      GlobalKVConnector::LookupResult result = StoragePrefetchRequest{};
+      if (!request->finished() && !request->cancelled()) {
+        result = global_->match_store_prefix(dp_rank, *probe, timer);
+      }
+      scheduler_tasks_.post([complete = std::move(complete),
+                             result = std::move(result)]() mutable {
+        complete(std::move(result));
+      });
+      active.reset();
+    };
+    if (execute_lookup) {
+      execute_lookup(std::move(lookup));
+    } else {
+      lookup();
+    }
   }
 }
 
 void HierarchyCacheConnector::shutdown() {
-  if (stopping_) {
+  if (stopping_ || !global_) {
     return;
   }
   stopping_ = true;
-  host_.finish_transfers();
+  lookups_.wait();
+  host_->finish_transfers();
   scheduler_tasks_.run_ready();
-  host_.set_snapshot_callback({});
-  global_.shutdown();
+  host_->set_snapshot_callback({});
+  global_->wait_for_io();
   scheduler_tasks_.run_ready();
 }
 

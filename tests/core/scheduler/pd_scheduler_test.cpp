@@ -42,6 +42,7 @@ limitations under the License.
 #include "api_service/openai_json.h"
 #include "common/metrics.h"
 #include "common/options.h"
+#include "core/disaggregation/disagg_pd_connector.h"
 #include "core/disaggregation/pd_service_impl.h"
 #include "core/framework/batch/sampling_input_builder.h"
 #include "core/framework/config/disagg_pd_config.h"
@@ -189,7 +190,8 @@ class PrefetchKVCacheManager final : public KVCacheManager {
   }
 
   void prefetch_from_storage(std::shared_ptr<Request> request,
-                             PrefetchDoneCallback done) override {
+                             PrefetchDoneCallback done,
+                             const KVCacheLookupExecutor&) override {
     prefetch_pipeline_calls_.fetch_add(1, std::memory_order_relaxed);
     done(std::move(request));
   }
@@ -294,7 +296,7 @@ class TestPDScheduler final : public PDScheduler {
   std::future<void> enqueue_request_block_release(
       std::shared_ptr<Request> request,
       bool cache_prefix) {
-    return pd_connector_.retire(std::move(request), cache_prefix);
+    return pd_connector_->retire(std::move(request), cache_prefix);
   }
   using PDScheduler::prepare_batch;
 
@@ -343,7 +345,7 @@ class TestPDScheduler final : public PDScheduler {
   }
 
   bool register_reserved(
-      std::unique_ptr<KVConnector::Reservation> destination) {
+      std::unique_ptr<PDConnector::Reservation> destination) {
     return run_with_releases([&] {
       return register_decode_destination(std::move(destination), "prefill");
     });
@@ -351,7 +353,8 @@ class TestPDScheduler final : public PDScheduler {
 
   // Handoff fixtures can seed shared prefixes, SWA tables or malformed state.
   bool register_prepared(const std::shared_ptr<Request>& request) {
-    return PDSchedulerTestPeer::register_prepared(pd_connector_, request);
+    return PDSchedulerTestPeer::register_prepared(
+        static_cast<DisaggPDConnector&>(*pd_connector_), request);
   }
 
   bool release_reservation(const std::string& req_id,
@@ -437,7 +440,7 @@ class TestPDScheduler final : public PDScheduler {
     decode.cluster_ids = {2};
     decode.addrs = {"decode-worker"};
     int32_t remote_status = 0;
-    const auto status = pd_connector_.reserve_decode(
+    const auto status = pd_connector_->reserve_decode(
         request,
         instance_info_,
         decode,
@@ -447,13 +450,15 @@ class TestPDScheduler final : public PDScheduler {
   }
 
   bool reservations_empty() {
-    return PDSchedulerTestPeer::reservations_empty(pd_connector_);
+    return PDSchedulerTestPeer::reservations_empty(
+        static_cast<DisaggPDConnector&>(*pd_connector_));
   }
 
   void wait_notifications(TestPDScheduler* other_owner = nullptr) {
     std::promise<void> done;
     auto future = done.get_future();
-    PDSchedulerTestPeer::after_remote_releases(pd_connector_, done);
+    PDSchedulerTestPeer::after_remote_releases(
+        static_cast<DisaggPDConnector&>(*pd_connector_), done);
     while (wait_for_ready(future, std::chrono::seconds(5), other_owner) !=
            std::future_status::ready) {
       ADD_FAILURE() << "Reservation release notification did not complete";

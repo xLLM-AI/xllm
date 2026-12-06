@@ -26,6 +26,7 @@ limitations under the License.
 
 #include "core/common/types.h"
 #include "core/disaggregation/cancelled_pd_reservations.h"
+#include "core/disaggregation/pd_connector.h"
 #include "core/kv_cache/connector/kv_connector.h"
 #include "core/util/threadpool.h"
 #include "disagg_pd.pb.h"
@@ -41,34 +42,50 @@ class Sequence;
 
 bool has_rank_preserving_kv_groups(const proto::DisaggResponse& response);
 
-class DisaggPDConnector final : public KVConnector {
+class DisaggPDConnector final : public PDConnector, private KVConnector {
  public:
   DisaggPDConnector(SchedulerTaskQueue& scheduler_tasks,
                     KVCacheManager* cache,
                     std::shared_ptr<KVTransferCoordinator> transport);
 
-  // The scheduler chooses the peer and applies its existing admission policy
-  // to the remote status code. An RPC error may still own a remote reservation.
   Status reserve_decode(Request& request,
                         const InstanceInfo& prefill,
                         const InstanceInfo& decode,
                         bool push,
-                        int32_t& remote_status);
-  void release_remote(Request& request);
+                        int32_t& remote_status) override;
+  PDConnector::Allocation reserve_destination(
+      const std::shared_ptr<Request>& request) override;
+  bool register_destination(
+      std::unique_ptr<PDConnector::Reservation> reservation,
+      const std::string& peer) override;
+  void bind_batch(BatchGroup& batches, uint32_t kv_split_size) override;
   Status send_first_generation(Request& request,
-                               brpc::Controller& controller,
-                               proto::DisaggGenerationsRequests& generations);
-  static void advertise_pull_source(
-      Sequence& sequence,
-      const InstanceInfo& prefill,
-      bool include_linear,
-      proto::DisaggGenerationsRequest& generation);
+                               const InstanceInfo& prefill,
+                               const std::string& transfer_mode,
+                               bool include_linear,
+                               bool requires_bootstrap_hidden) override;
+  bool complete_receive(Request& request,
+                        Sequence& sequence,
+                        const std::string& transfer_mode,
+                        int32_t src_dp_size,
+                        int32_t src_dp_rank,
+                        const std::vector<uint64_t>& src_cluster_ids,
+                        const std::vector<std::string>& src_addrs,
+                        std::vector<KVTransferMapping> mappings) override;
+  void release_remote(Request& request) override;
+  std::shared_ptr<Request> claim(const std::string& id,
+                                 const std::string& reservation) override;
+  std::shared_ptr<Request> cancel(const std::string& id,
+                                  const std::string& reservation) override;
+  std::vector<std::shared_ptr<Request>> detach(
+      const std::string& peer) override;
+  std::future<void> retire(std::shared_ptr<Request> request,
+                           bool cache_prefix) override;
+  void finish_transfers() override { wait_for_transfers(); }
 
-  struct DecodeOption final : AllocationOption {
-    explicit DecodeOption(std::shared_ptr<Request> request)
-        : request(std::move(request)) {}
-    std::shared_ptr<Request> request;
-  };
+ private:
+  friend class PDSchedulerTestPeer;
+
   struct PushOption final : TransferOption {
     PushOption(uint32_t rank, Batch& batch, uint32_t split)
         : dp_rank(rank), batch(batch), kv_split_size(split) {}
@@ -76,30 +93,12 @@ class DisaggPDConnector final : public KVConnector {
     Batch& batch;
     uint32_t kv_split_size;
   };
-  bool pull(PDCacheTransfer& receive,
-            int32_t src_dp_size,
-            int32_t src_dp_rank,
-            const std::vector<uint64_t>& src_cluster_ids,
-            const std::vector<std::string>& src_addrs,
-            int32_t dst_dp_rank,
-            std::vector<KVTransferMapping> mappings);
-  Allocation allocate_cache(AllocationOption& option) override;
   BuildResult build_transfer_plan(TransferOption&& option) override;
-  bool register_destination(
-      std::unique_ptr<KVConnector::Reservation> reservation,
-      const std::string& peer);
-  std::shared_ptr<Request> claim(const std::string& id,
-                                 const std::string& reservation);
-  std::shared_ptr<Request> cancel(const std::string& id,
-                                  const std::string& reservation);
-  std::vector<std::shared_ptr<Request>> detach(const std::string& peer);
-  // Keep both the request and its blocks alive until the scheduling thread
-  // has actually performed the release. RPC threads can wait for the receipt.
-  std::future<void> retire(std::shared_ptr<Request> request, bool cache_prefix);
-  void finish_transfers() { wait_for_transfers(); }
-
- private:
-  friend class PDSchedulerTestPeer;
+  static void advertise_pull_source(
+      Sequence& sequence,
+      const InstanceInfo& prefill,
+      bool include_linear,
+      proto::DisaggGenerationsRequest& generation);
   bool reserve(const std::shared_ptr<Request>& request,
                const std::string& peer);
   class DecodeReservation;

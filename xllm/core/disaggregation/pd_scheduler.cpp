@@ -25,7 +25,7 @@ limitations under the License.
 #include <queue>
 #include <vector>
 
-#include "common/macros.h"
+#include "core/common/scheduler_task_queue.h"
 #include "core/common/types.h"
 #include "core/distributed_runtime/distributed_vmm_coordinator.h"
 #include "core/framework/config/disagg_pd_config.h"
@@ -33,7 +33,6 @@ limitations under the License.
 #include "core/kv_cache/manager/kv_cache_manager.h"
 #include "core/kv_cache/transfer/pd_topology_guard.h"
 #include "core/util/scope_guard.h"
-#include "core/util/tensor_codec.h"
 #include "disagg_pd.pb.h"
 #include "distributed_runtime/engine.h"
 #include "distributed_runtime/xservice_client.h"
@@ -139,7 +138,7 @@ PDScheduler::~PDScheduler() {
     scheduler_tasks_->run_ready();
   }
   stop_producers.join();
-  pd_connector_.finish_transfers();
+  pd_connector_->finish_transfers();
   scheduler_tasks_->run_ready();
 
   if (rpc_server != nullptr) {
@@ -276,17 +275,7 @@ BatchGroup PDScheduler::prepare_batch() {
       options_.kv_cache_transfer_mode() != "PUSH") {
     return batches;
   }
-  for (size_t rank = 0; rank < batches.size(); ++rank) {
-    auto& batch = batches[rank];
-    auto built = pd_connector_.build_transfer_plan(
-        DisaggPDConnector::PushOption(rank, batch, options_.kv_split_size()));
-    CHECK(built.hasValue());
-    if (!*built) {
-      continue;
-    }
-    const auto status = pd_connector_.submit(std::move(*built));
-    CHECK(status.ok()) << status.message();
-  }
+  pd_connector_->bind_batch(batches, options_.kv_split_size());
   return batches;
 }
 
@@ -426,7 +415,7 @@ void PDScheduler::dispatch_requests() {
               << remote_topo.tp_size;
     }
     int32_t remote_status = 0;
-    Status status = pd_connector_.reserve_decode(
+    Status status = pd_connector_->reserve_decode(
         *request,
         instance_info_,
         remote_info,
@@ -491,168 +480,54 @@ void PDScheduler::prefill_send_first_generation() {
     return;
   }
 
-  prefill_threadpool_.schedule([this,
-                                requests = std::move(requests)]() mutable {
-    // send request first token to remote instance
-    // TODO: here we only support one sequence for now.
-    auto fail_request = [this](const std::shared_ptr<Request>& request,
-                               Status status) {
-      release_failed_request(request);
-      output_dispatcher_->process_failed_request(request, status);
-      output_dispatcher_->wait_completion();
-      release_request_blocks(request, /*cache_prefix=*/true);
-    };
-    for (auto& request : requests) {
-      const auto source_operation =
-          request->sequences().front()->kv_state().pd_transfer();
-      const auto source_lease =
-          options_.kv_cache_transfer_mode() == "PULL"
-              ? request->sequences().front()->kv_state().retain_blocks()
-              : nullptr;
-      if (source_operation) {
-        source_operation->wait_for_push();
-      }
-      if (request->cancelled()) {
-        fail_request(
-            request,
-            {StatusCode::CANCELLED, "Request cancelled before decode handoff"});
-        continue;
-      }
-      Timer first_generation_timer;
-      // TODO: support batch request later
-      proto::DisaggGenerationsRequests gens;
-      brpc::Controller cntl;
-      auto gen = gens.mutable_multi_gens()->Add();
-      gen->set_req_id(request->request_id());
-      gen->set_reservation_id(request->state().pd_reservation_id);
-      gen->set_mrope_position_delta(
-          request->sequences().front()->get_mrope_position_delta());
-      gen->set_x_request_id(request->x_request_id());
-      gen->set_x_request_time(request->x_request_time());
-      const size_t num_cached_tokens = request->num_prefix_cache_tokens();
-      if (num_cached_tokens >
-          static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
-        LOG(WARNING) << "Invalid num_cached_tokens on prefill, request_id: "
-                     << request->request_id()
-                     << ", num_cached_tokens: " << num_cached_tokens
-                     << ". Falling back to 0.";
-        gen->set_num_cached_tokens(0);
-      } else {
-        gen->set_num_cached_tokens(static_cast<int32_t>(num_cached_tokens));
-      }
-      if (request->sequences()[0]->first_token().has_value()) {
-        auto token = gen->mutable_tokens()->Add();
-        token->set_token_id(
-            request->sequences()[0]->first_token().value().token_id);
-        token->set_time_to_first_token_latency_seconds(
-            request->sequences()[0]->time_to_first_token_latency_seconds());
-        if (request->sequences()[0]
-                ->first_token()
-                .value()
-                .token_logprob.has_value()) {
-          token->set_logprob(request->sequences()[0]
-                                 ->first_token()
-                                 .value()
-                                 .token_logprob.value());
-          token->set_has_logprob(true);
-        } else {
-          token->set_has_logprob(false);
+  prefill_threadpool_.schedule(
+      [this, requests = std::move(requests)]() mutable {
+        // send request first token to remote instance
+        // TODO: here we only support one sequence for now.
+        auto fail_request = [this](const std::shared_ptr<Request>& request,
+                                   Status status) {
+          release_failed_request(request);
+          output_dispatcher_->process_failed_request(request, status);
+          output_dispatcher_->wait_completion();
+          release_request_blocks(request, /*cache_prefix=*/true);
+        };
+        for (auto& request : requests) {
+          const Status status = pd_connector_->send_first_generation(
+              *request,
+              instance_info_,
+              options_.kv_cache_transfer_mode(),
+              has_linear_attention_layers(engine_->model_args()),
+              options_.num_speculative_tokens() > 0 &&
+                  SpeculativeConfig::requires_bootstrap_hidden(
+                      options_.speculative_algorithm()));
+          if (!status.ok()) {
+            fail_request(request, status);
+            continue;
+          }
+          // Measure the handoff on the original ingress clock. Decode
+          // acknowledges only after restoring KV and accepting the first
+          // output; this includes the acknowledgement's return trip without
+          // comparing clocks on hosts.
+          request->record_server_first_token();
+          output_dispatcher_->wait_completion();
+          pd_connector_->retire(std::move(request), /*cache_prefix=*/true);
         }
-        ADD_VECTOR_TO_PROTO(
-            token->mutable_top_tokens(),
-            request->sequences()[0]->first_token().value().token_top_tokens);
-        ADD_VECTOR_TO_PROTO(
-            token->mutable_top_logprobs(),
-            request->sequences()[0]->first_token().value().token_top_logprobs);
-      }
-      gen->set_kv_cache_transfer_mode(options_.kv_cache_transfer_mode());
-      // PUSH is completed before FirstGeneration. Only native PULL needs
-      // source cache metadata in this request.
-      if (options_.kv_cache_transfer_mode() == "PULL") {
-        pd_connector_.advertise_pull_source(
-            *request->sequences().front(),
-            instance_info_,
-            has_linear_attention_layers(engine_->model_args()),
-            *gen);
-      }
-      if (options_.num_speculative_tokens() > 0 &&
-          SpeculativeConfig::requires_bootstrap_hidden(
-              options_.speculative_algorithm())) {
-        torch::Tensor embedding =
-            request->sequences()[0]->get_mtp_bootstrap_embedding();
-        if (!embedding.defined()) {
-          LOG(ERROR) << "Missing MTP bootstrap embedding, request_id: "
-                     << request->request_id();
-          fail_request(
-              request,
-              {StatusCode::UNKNOWN, "Missing MTP bootstrap embedding"});
-          continue;
-        }
-        torch::Tensor embedding_cpu = safe_to(embedding, torch::kCPU);
-        // Match the large-output attachment threshold; keep small bootstrap
-        // vectors inline to avoid extra IOBuf segments.
-        constexpr size_t kAttachmentThreshold = 64 * 1024;
-        auto* encoded_embedding = gen->mutable_mtp_bootstrap_embedding();
-        const bool use_attachment =
-            embedding_cpu.nbytes() >= kAttachmentThreshold;
-        const bool encoded =
-            use_attachment
-                ? util::torch_to_proto(embedding_cpu,
-                                       encoded_embedding,
-                                       cntl.request_attachment())
-                : util::torch_to_proto(embedding_cpu, encoded_embedding);
-        if (!encoded) {
-          LOG(ERROR) << "Failed to serialize MTP bootstrap embedding, "
-                     << "request_id: " << request->request_id();
-          fail_request(request,
-                       {StatusCode::UNKNOWN,
-                        "Failed to serialize MTP bootstrap embedding"});
-          continue;
-        }
-        request->sequences()[0]->clear_mtp_bootstrap_embedding();
-      }
-      const double prepare_seconds = first_generation_timer.elapsed_seconds();
-
-      Timer rpc_timer;
-      gen->set_upstream_elapsed_seconds(request->end_to_end_latency_seconds());
-      const Status status =
-          pd_connector_.send_first_generation(*request, cntl, gens);
-      const double rpc_seconds = rpc_timer.elapsed_seconds();
-      VLOG(1) << "Prefill first-generation request_id=" << request->request_id()
-              << ", prepare_ms=" << prepare_seconds * 1000.0
-              << ", rpc_ms=" << rpc_seconds * 1000.0 << ", total_ms="
-              << first_generation_timer.elapsed_seconds() * 1000.0;
-
-      if (!status.ok()) {
-        fail_request(request, status);
-        continue;
-      }
-      // Measure the handoff on the original ingress clock. Decode acknowledges
-      // only after restoring KV and accepting the first output; this includes
-      // the acknowledgement's return trip without comparing clocks on hosts.
-      if (source_operation) {
-        source_operation->complete();
-      }
-      request->record_server_first_token();
-      output_dispatcher_->wait_completion();
-      pd_connector_.retire(std::move(request), /*cache_prefix=*/true);
-    }
-  });
+      });
 }
 
 void PDScheduler::release_failed_request(
     const std::shared_ptr<Request>& request) {
-  pd_connector_.release_remote(*request);
+  pd_connector_->release_remote(*request);
 }
 
 void PDScheduler::release_request_blocks(std::shared_ptr<Request> request,
                                          bool cache_prefix) {
-  pd_connector_.retire(std::move(request), cache_prefix).get();
+  pd_connector_->retire(std::move(request), cache_prefix).get();
 }
 
 bool PDScheduler::release_reservation(const std::string& req_id,
                                       const std::string& reservation_id) {
-  auto request = pd_connector_.cancel(req_id, reservation_id);
+  auto request = pd_connector_->cancel(req_id, reservation_id);
   if (!request) {
     return false;
   }
@@ -680,7 +555,7 @@ bool PDScheduler::decode_recv_first_generation(
     int32_t num_cached_tokens,
     int32_t mrope_position_delta) {
   Timer receive_timer;
-  auto request = pd_connector_.claim(req_id, reservation_id);
+  auto request = pd_connector_->claim(req_id, reservation_id);
   if (!request) {
     LOG(WARNING) << "No matching Decode reservation, request_id=" << req_id;
     return false;
@@ -695,9 +570,6 @@ bool PDScheduler::decode_recv_first_generation(
     return false;
   }
   Sequence* sequence = request->sequences()[0].get();
-  // Keep the write lease until every selected worker has returned from PULL,
-  // including failures. Cancellation only withdraws publication permission.
-  const auto receive_operation = sequence->kv_state().pd_transfer();
   if (num_cached_tokens < 0 ||
       static_cast<size_t>(num_cached_tokens) > sequence->num_prompt_tokens()) {
     LOG(WARNING) << "Invalid num_cached_tokens from prefill, request_id: "
@@ -757,26 +629,14 @@ bool PDScheduler::decode_recv_first_generation(
 
   const double prepare_seconds = receive_timer.elapsed_seconds();
 
-  // Pull KV cache only in native PULL mode. Heterogeneous PUSH writes directly
-  // into the final destination tensors before FirstGeneration is sent.
-  if (kv_cache_transfer_mode == "PULL") {
-    Timer pull_timer;
-    if (!pd_connector_.pull(*receive_operation,
-                            src_dp_size,
-                            src_dp_rank,
-                            src_cluster_ids,
-                            src_addrs,
-                            sequence->dp_rank(),
-                            std::move(source_mappings))) {
-      LOG(ERROR) << "Failed to pull KV blocks, request_id: " << req_id;
-      return false;
-    }
-    VLOG(1) << "Decode KV restore request_id=" << req_id
-            << ", pull_ms=" << pull_timer.elapsed_seconds() * 1000.0;
-  }
-
-  if (request->cancelled() ||
-      !kv_cache_manager_->complete_pd_receive(sequence, receive_operation)) {
+  if (!pd_connector_->complete_receive(*request,
+                                       *sequence,
+                                       kv_cache_transfer_mode,
+                                       src_dp_size,
+                                       src_dp_rank,
+                                       src_cluster_ids,
+                                       src_addrs,
+                                       std::move(source_mappings))) {
     return false;
   }
   kv_restored = true;
@@ -841,14 +701,15 @@ void PDScheduler::restore_disaggregated_latency(
   }
 }
 
-KVConnector::Allocation PDScheduler::reserve_decode_destination(
+PDConnector::Allocation PDScheduler::reserve_decode_destination(
     const std::shared_ptr<Request>& request) {
   if (kv_cache_manager_->kv_cache_utilization() >=
       options_.prefill_scheduling_memory_usage_threshold()) {
-    return folly::makeUnexpected(KVConnector::NoAllocation::NO_CAPACITY);
+    return folly::makeUnexpected(
+        Status{StatusCode::RESOURCE_EXHAUSTED,
+               "Decode cache admission threshold reached"});
   }
-  DisaggPDConnector::DecodeOption option(request);
-  return pd_connector_.allocate_cache(option);
+  return pd_connector_->reserve_destination(request);
 }
 
 bool PDScheduler::exceeds_decode_capacity(Sequence* sequence) const {
@@ -904,7 +765,7 @@ bool PDScheduler::unlink_instance(const std::string& instance_name,
                                   const std::vector<uint16_t>& ports,
                                   const int32_t dp_size,
                                   const int32_t src_kv_split_size) {
-  for (auto& request : pd_connector_.detach(instance_name)) {
+  for (auto& request : pd_connector_->detach(instance_name)) {
     release_request_blocks(std::move(request), /*cache_prefix=*/false);
   }
 

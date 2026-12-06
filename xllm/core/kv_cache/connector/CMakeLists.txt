@@ -80,6 +80,7 @@ cc_library(
     hierarchy_cache_connector
   HDRS
     hierarchy_cache_connector.h
+    kv_cache_lookup_executor.h
   SRCS
     hierarchy_cache_connector.cpp
   DEPS

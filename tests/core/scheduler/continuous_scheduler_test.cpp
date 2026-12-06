@@ -82,7 +82,8 @@ class ControllableKVCacheManager final : public KVCacheManager {
   }
 
   void prefetch_from_storage(std::shared_ptr<Request> request,
-                             PrefetchDoneCallback done) override {
+                             PrefetchDoneCallback done,
+                             const KVCacheLookupExecutor&) override {
     prefetch_pipeline_calls_.fetch_add(1, std::memory_order_relaxed);
     ++prefetch_calls_;
     if (prefetch_ready_) {

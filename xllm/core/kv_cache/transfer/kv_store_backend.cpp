@@ -18,6 +18,7 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <utility>
 
 #include "core/framework/model/model_input_types.h"
 #include "core/kv_cache/transfer/mooncake_store_backend.h"
@@ -36,6 +37,57 @@ std::unique_ptr<KVStoreBackend> KVStoreBackend::create(
     return nullptr;
   }
   return backend;
+}
+
+std::unique_ptr<KVStoreMetadata> KVStoreBackend::create_metadata(
+    const KVStoreConnectionConfig& config,
+    std::vector<StoreKeyPrefixes> layouts) {
+  auto backend = create(config, {});
+  if (backend) {
+    backend->set_prefix_layouts(std::move(layouts));
+  }
+  return backend;
+}
+
+void ObjectStoreMetadata::set_prefix_layouts(
+    std::vector<StoreKeyPrefixes> layouts) {
+  layouts_ = std::move(layouts);
+}
+
+StorePrefixMatch ObjectStoreMetadata::lookup_prefix(
+    uint32_t dp_rank,
+    const StoragePrefetchRequest& candidates,
+    size_t required_tail_units) {
+  const auto& blocks = candidates.transfer_infos;
+  const auto& prefixes = layouts_.at(dp_rank);
+  std::vector<std::string> keys;
+  std::vector<size_t> offsets{0};
+  offsets.reserve(blocks.size() + 1);
+  for (const auto& block : blocks) {
+    const auto entries = prefixes.find(block.block_type);
+    if (entries != prefixes.end()) {
+      for (const auto& prefix : entries->second) {
+        keys.emplace_back(make_store_object_key(prefix, block));
+      }
+    }
+    offsets.push_back(keys.size());
+  }
+  std::vector<uint8_t> present(blocks.size(), 0);
+  if (keys.empty()) {
+    return StoragePrefetchRequest{};
+  }
+  auto hits = exists(keys);
+  if (!hits.hasValue()) {
+    return folly::makeUnexpected(std::move(hits).error());
+  }
+  for (size_t i = 0; i < blocks.size(); ++i) {
+    const auto first = hits->begin() + offsets[i];
+    const auto last = hits->begin() + offsets[i + 1];
+    present[i] = first != last && std::all_of(first, last, [](uint8_t status) {
+                   return status == 1;
+                 });
+  }
+  return candidates.select_present_prefix(present, required_tail_units);
 }
 
 std::string make_store_object_key(std::string prefix,

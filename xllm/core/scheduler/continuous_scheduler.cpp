@@ -413,9 +413,6 @@ BatchGroup ContinuousSchedulerBase::prepare_batch() {
       batches.begin(), batches.end(), [](const Batch& b) { return b.empty(); });
   if (!is_batches_empty) {
     COUNTER_ADD(scheduling_latency_seconds, timer.elapsed_seconds());
-    kv_cache_manager_->transfer_blocks(batches);
-  } else {
-    kv_cache_manager_->transfer_blocks();
   }
 
   kv_cache_manager_->bind_prefix_batch(batches);

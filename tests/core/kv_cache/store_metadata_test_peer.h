@@ -18,28 +18,20 @@ limitations under the License.
 #include <gtest/gtest.h>
 
 #include "core/common/scheduler_task_queue.h"
-#include "core/kv_cache/connector/global_kv_connector.h"
 #include "core/kv_cache/manager/kv_cache_manager.h"
+#include "core/kv_cache/transfer/kv_store_backend.h"
 
 namespace xllm {
 
-class GlobalKVConnectorTestPeer final {
- public:
-  static void drain_lookup(KVCacheManager& manager) {
-    manager.global_connector().lookups_.wait();
-    manager.scheduler_tasks()->run_ready();
-  }
-};
-
 namespace test {
-class StoreMetadata final : public KVStoreMetadata {
+class StoreMetadata final : public ObjectStoreMetadata {
  public:
   static StoreMetadata& attach(KVCacheManager& manager,
                                size_t dp_size = 1,
                                size_t shards = 1) {
     auto metadata = std::make_unique<StoreMetadata>();
     auto& result = *metadata;
-    GlobalKVConnector::KeyPrefixes layout;
+    StoreKeyPrefixes layout;
     for (const auto type : {BlockType::KV,
                             BlockType::LINEAR,
                             BlockType::C4,
@@ -50,8 +42,8 @@ class StoreMetadata final : public KVStoreMetadata {
                             std::to_string(shard));
       }
     }
-    manager.global_connector().initialize_store_lookup(
-        std::move(metadata), std::vector(dp_size, layout), /*timeout_ms=*/0);
+    metadata->set_prefix_layouts(std::vector(dp_size, layout));
+    manager.configure_store({std::move(metadata), /*timeout_ms=*/0});
     return result;
   }
   StoreKeyHits exists(const std::vector<std::string>& keys) override {

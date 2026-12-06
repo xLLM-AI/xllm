@@ -32,6 +32,8 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "core/common/scheduler_task_queue.h"
+#include "core/disaggregation/pd_connector.h"
 #include "core/distributed_runtime/worker_model_codec.h"
 #include "core/framework/batch/batch_group.h"
 #include "core/framework/batch/forward_input_builder.h"
@@ -64,7 +66,6 @@ limitations under the License.
 #include "platform/device.h"
 #include "platform/platform.h"
 #include "runtime/dit_forward_params.h"
-#include "tests/core/framework/batch/pd_push_test_utils.h"
 #include "tests/core/framework/sampling/sampling_test_utils.h"
 #include "worker.pb.h"
 
@@ -2138,10 +2139,11 @@ TEST(BatchTest, ChunkedPDTransferUsesStepWindow) {
   seq.kv_state().start_pd_send(std::move(info));
 
   SchedulerTaskQueue scheduler_tasks;
-  DisaggPDConnector connector(scheduler_tasks, nullptr, nullptr);
-  Batch batch;
+  auto connector = PDConnector::create(scheduler_tasks, nullptr, nullptr);
+  BatchGroup batches(1);
+  auto& batch = batches[0];
   batch.add(&seq, 8);
-  test::submit_pd_push(connector, batch, 1);
+  connector->bind_batch(batches, 1);
   LlmForwardInput input = batch.prepare_forward_input(ModelArgs());
 
   ASSERT_EQ(input.transfer_kv_infos.size(), 1u);
@@ -2196,10 +2198,11 @@ TEST(BatchTest, PrefixCacheTransferIgnoresKvCacheCursor) {
   seq.kv_state().start_pd_send(std::move(info));
 
   SchedulerTaskQueue scheduler_tasks;
-  DisaggPDConnector connector(scheduler_tasks, nullptr, nullptr);
-  Batch batch;
+  auto connector = PDConnector::create(scheduler_tasks, nullptr, nullptr);
+  BatchGroup batches(1);
+  auto& batch = batches[0];
   batch.add(&seq, 2);
-  test::submit_pd_push(connector, batch, 1);
+  connector->bind_batch(batches, 1);
   LlmForwardInput input = batch.prepare_forward_input(ModelArgs());
 
   ASSERT_EQ(input.transfer_kv_infos.size(), 1u);
@@ -2251,10 +2254,11 @@ TEST(BatchTest, ForwardInputPreservesTransferInfoAndBatchId) {
   seq.kv_state().start_pd_send(std::move(info));
 
   SchedulerTaskQueue scheduler_tasks;
-  DisaggPDConnector connector(scheduler_tasks, nullptr, nullptr);
-  Batch batch;
+  auto connector = PDConnector::create(scheduler_tasks, nullptr, nullptr);
+  BatchGroup batches(1);
+  auto& batch = batches[0];
   batch.add(&seq, 8);
-  test::submit_pd_push(connector, batch, 1);
+  connector->bind_batch(batches, 1);
   LlmForwardInput input = batch.prepare_forward_input(ModelArgs());
 
   ASSERT_EQ(input.transfer_kv_infos.size(), 1u);
@@ -2304,10 +2308,11 @@ TEST(BatchTest, ForwardInputPackedRoundTripPreservesTransportFields) {
   seq.kv_state().start_pd_send(std::move(info));
 
   SchedulerTaskQueue scheduler_tasks;
-  DisaggPDConnector connector(scheduler_tasks, nullptr, nullptr);
-  Batch batch;
+  auto connector = PDConnector::create(scheduler_tasks, nullptr, nullptr);
+  BatchGroup batches(1);
+  auto& batch = batches[0];
   batch.add(&seq, 4);
-  test::submit_pd_push(connector, batch, 1);
+  connector->bind_batch(batches, 1);
   LlmForwardInput input = batch.prepare_forward_input(ModelArgs());
   input.input_params.parallel.dp_global_batch_generations = {3, 7};
   input.input_params.parallel.dp_global_sequence_nums = {1, 0};

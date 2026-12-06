@@ -29,7 +29,7 @@ limitations under the License.
 
 namespace xllm {
 
-class GlobalKVConnector;
+class KVCacheManager;
 class WorkerServer;
 class ThreadPool;
 class DistributedWorkerManagerTest;
@@ -49,7 +49,7 @@ class DistributedWorkerManager final {
     return worker_clients_;
   }
 
-  void connect_global_kv_store(GlobalKVConnector& connector,
+  void connect_global_kv_store(KVCacheManager& manager,
                                const runtime::Options& options) const;
 
   bool shares_fabric_host_storage() const {

@@ -30,7 +30,8 @@ limitations under the License.
 #include "core/distributed_runtime/worker_server.h"
 #include "core/framework/config/service_config.h"
 #include "core/framework/parallel_state/parallel_args.h"
-#include "core/kv_cache/connector/global_kv_connector.h"
+#include "core/kv_cache/manager/kv_cache_manager.h"
+#include "core/kv_cache/transfer/kv_store_backend.h"
 #include "core/transport/worker_transport.h"
 #include "kv_cache.pb.h"
 #if defined(USE_CUDA) || defined(USE_MLU) || defined(USE_DCU)
@@ -43,12 +44,12 @@ limitations under the License.
 namespace xllm {
 
 void DistributedWorkerManager::connect_global_kv_store(
-    GlobalKVConnector& connector,
+    KVCacheManager& manager,
     const runtime::Options& options) const {
   CHECK(!worker_clients_.empty() &&
         worker_clients_.size() % options.dp_size() == 0);
   const size_t workers_per_dp = worker_clients_.size() / options.dp_size();
-  std::vector<GlobalKVConnector::KeyPrefixes> layouts(options.dp_size());
+  std::vector<StoreKeyPrefixes> layouts(options.dp_size());
   for (size_t rank = 0; rank < worker_clients_.size(); ++rank) {
     proto::StoreKeyLayout layout;
     worker_clients_[rank]->get_store_key_layout(&layout);
@@ -67,9 +68,9 @@ void DistributedWorkerManager::connect_global_kv_store(
   if (config.protocol == "rdma")
     config.rdma_devices = options.store_rdma_devices();
   config.master_server_address = options.store_master_server_address();
-  connector.initialize_store_lookup(KVStoreBackend::create(config, {}),
-                                    std::move(layouts),
-                                    options.prefetch_timeout());
+  manager.configure_store(
+      {KVStoreBackend::create_metadata(config, std::move(layouts)),
+       options.prefetch_timeout()});
 }
 
 DistributedWorkerManager::DistributedWorkerManager(

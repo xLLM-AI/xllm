@@ -224,9 +224,14 @@ folly::SemiFuture<uint32_t> RemoteWorker::transfer_kv_blocks(
     const std::vector<BlockTransferInfo>& block_transfer_info) {
   folly::Promise<uint32_t> promise;
   auto future = promise.getSemiFuture();
-  copy_threadpool_.schedule([this,
-                             block_transfer_info = block_transfer_info,
-                             promise = std::move(promise)]() mutable {
+  auto& executor =
+      !block_transfer_info.empty() &&
+              block_transfer_info.front().transfer_type == TransferType::H2G
+          ? store_threadpool_
+          : copy_threadpool_;
+  executor.schedule([this,
+                     block_transfer_info = block_transfer_info,
+                     promise = std::move(promise)]() mutable {
     transport_->transfer_kv_blocks(block_transfer_info, promise);
   });
   return future;
@@ -279,7 +284,7 @@ void RemoteWorker::prefetch_from_storage(
     const std::shared_ptr<const StoragePrefetchRequest>& request,
     std::shared_ptr<PrefetchResult> result,
     size_t worker_index) {
-  copy_threadpool_.schedule(
+  store_threadpool_.schedule(
       [this, request, result = std::move(result), worker_index]() mutable {
         transport_->prefetch_from_storage(
             *request, std::move(result), worker_index);

@@ -145,6 +145,9 @@ class RemoteWorker : public WorkerClient {
   ThreadPool copy_threadpool_{/*num_threads=*/4,
                               /*cpu_binding=*/false,
                               /*pool_name=*/"RemoteWorker.copy"};
+  ThreadPool store_threadpool_{/*num_threads=*/4,
+                               /*cpu_binding=*/false,
+                               /*pool_name=*/"RemoteWorker.store"};
   ThreadPool threadpool_{/*num_threads=*/1,
                          /*cpu_binding=*/false,
                          /*pool_name=*/"RemoteWorker.request"};

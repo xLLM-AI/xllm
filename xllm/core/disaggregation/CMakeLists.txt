@@ -6,6 +6,7 @@ cc_library(
   HDRS
     cancelled_pd_reservations.h
     disagg_pd_connector.h
+    pd_connector.h
     pd_scheduler.h
     pd_service.h
     pd_service_impl.h

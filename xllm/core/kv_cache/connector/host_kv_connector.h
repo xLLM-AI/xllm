@@ -144,10 +144,11 @@ class HostKVConnector final : public KVConnector {
     Sequence* sequence = nullptr;
   };
   bool submit_restore(Sequence& sequence);
+  void submit_restore(Batch& batch, uint32_t dp_rank);
   void prepare_prefill_writeback(int32_t dp_rank, Batch& batch);
   void submit_pending();
 
-  bool has_pending() const;
+  bool has_pending_hbm_release() const;
 
  private:
   struct SequenceLoad {
@@ -186,6 +187,7 @@ class HostKVConnector final : public KVConnector {
                       WriteReservation& reservation,
                       const Result& result);
   void start_plan(TransferRequest request);
+  bool submit_restore(RestoreOption&& option);
   void prepare_load(
       Sequence* sequence,
       size_t restore_tokens,
@@ -201,6 +203,7 @@ class HostKVConnector final : public KVConnector {
   std::vector<std::unique_ptr<CompositeBlockManager>> host_managers_;
   std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator_;
   std::vector<std::weak_ptr<KVCacheBlockLease>> host_restore_leases_;
+  std::vector<std::weak_ptr<WriteReservation>> host_write_leases_;
   std::unordered_map<Sequence*, SequenceLoad> loading_sequences_;
   std::vector<PendingWriteQueue> pending_writes_;
   const bool layerwise_host_offload_;

@@ -1,4 +1,4 @@
-/* Copyright 2025-2026 The xLLM Authors.
+/* Copyright 2026 The xLLM Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -15,19 +15,12 @@ limitations under the License.
 
 #pragma once
 
-#include <gtest/gtest.h>
+#include <folly/Function.h>
 
-#include "core/disaggregation/disagg_pd_connector.h"
-#include "core/framework/batch/batch.h"
+#include <functional>
 
-namespace xllm::test {
-inline void submit_pd_push(DisaggPDConnector& connector,
-                           Batch& batch,
-                           uint32_t split) {
-  auto plan = connector.build_transfer_plan(
-      DisaggPDConnector::PushOption(0, batch, split));
-  ASSERT_TRUE(plan.hasValue());
-  ASSERT_TRUE(*plan);
-  ASSERT_TRUE(connector.submit(std::move(*plan)).ok());
-}
-}  // namespace xllm::test
+namespace xllm {
+
+using KVCacheLookupExecutor = std::function<void(folly::Function<void()>)>;
+
+}  // namespace xllm

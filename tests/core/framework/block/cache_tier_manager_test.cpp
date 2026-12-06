@@ -67,17 +67,18 @@ class CacheTierTestPeer final {
     return *pool.hierarchy_connector_;
   }
   static KVConnector& host_connector(KVCacheManager& pool) {
-    return *pool.host_connector_;
+    return *pool.hierarchy_connector_->host_;
   }
   static const std::vector<std::unique_ptr<CompositeBlockManager>>&
   host_block_managers(const KVCacheManager& pool) {
-    return pool.host_connector_->host_managers_;
+    return pool.hierarchy_connector_->host_->host_managers_;
   }
 
   static const CompositeBlockManager::LegacyLeafMap& host_leaves(
       const KVCacheManager& pool,
       int32_t dp_rank = 0) {
-    return pool.host_connector_->host_manager(dp_rank)->leaf_entries();
+    return pool.hierarchy_connector_->host_->host_manager(dp_rank)
+        ->leaf_entries();
   }
 
   static std::vector<BlockTransferInfo> pending_load_infos(
@@ -85,7 +86,7 @@ class CacheTierTestPeer final {
       std::optional<int32_t> dp_rank = std::nullopt) {
     std::vector<BlockTransferInfo> infos;
     for (const auto& [sequence, load] :
-         pool.host_connector_->loading_sequences_) {
+         pool.hierarchy_connector_->host_->loading_sequences_) {
       if (!dp_rank || sequence->dp_rank() == *dp_rank) {
         infos.insert(infos.end(), load.mappings.begin(), load.mappings.end());
       }
@@ -106,16 +107,18 @@ class CacheTierTestPeer final {
 
   static std::unique_ptr<HostKVConnector> take_host_connector(
       KVCacheManager& pool) {
-    return std::move(pool.host_connector_);
+    auto hierarchy = std::move(pool.hierarchy_connector_);
+    return std::move(hierarchy->host_);
   }
 
   static void collect_offload_pairs(KVCacheManager& pool, Sequence* sequence) {
-    pool.host_connector_->save(sequence);
+    pool.hierarchy_connector_->host_->save(sequence);
   }
 
   static size_t pending_offload_pair_count(const KVCacheManager& pool) {
     size_t count = 0;
-    for (const auto& queue : pool.host_connector_->pending_writes_) {
+    for (const auto& queue :
+         pool.hierarchy_connector_->host_->pending_writes_) {
       count += queue.size_approx();
     }
     return count;
@@ -123,11 +126,12 @@ class CacheTierTestPeer final {
 
   static size_t pending_offload_pair_count(const KVCacheManager& pool,
                                            int32_t dp_rank) {
-    return pool.host_connector_->pending_writes_.at(dp_rank).size_approx();
+    return pool.hierarchy_connector_->host_->pending_writes_.at(dp_rank)
+        .size_approx();
   }
 
   static void release_pending_offload_pairs(KVCacheManager& pool) {
-    for (auto& queue : pool.host_connector_->pending_writes_) {
+    for (auto& queue : pool.hierarchy_connector_->host_->pending_writes_) {
       std::shared_ptr<HostPrefixWrite> pair;
       while (queue.try_dequeue(pair)) {
         pair.reset();
@@ -138,7 +142,7 @@ class CacheTierTestPeer final {
   static std::vector<HostPrefixWrite> take_offload_pairs(KVCacheManager& pool,
                                                          int32_t dp_rank = 0) {
     std::vector<HostPrefixWrite> snapshot;
-    auto& queue = pool.host_connector_->pending_writes_.at(dp_rank);
+    auto& queue = pool.hierarchy_connector_->host_->pending_writes_.at(dp_rank);
     std::shared_ptr<HostPrefixWrite> pair;
     while (queue.try_dequeue(pair)) {
       if (pair != nullptr) {
@@ -1146,7 +1150,6 @@ TEST_F(CacheTierManagerTest,
   EXPECT_EQ(a[1].id(), b[1].id());
   EXPECT_NE(a[2].id(), b[2].id());
   BatchGroup batch = BatchFactory(1).create_batches({&first, &second}, {1, 1});
-  pool.transfer_blocks(batch);
   pool.bind_prefix_batch(batch);
   ASSERT_EQ(transfer->batch_id(), batch[0].batch_id());
   ASSERT_EQ(transfer->dispatched_infos().size(), 2u);
@@ -3288,7 +3291,7 @@ TEST_F(CacheTierManagerTest, HostKVConnectorShutdownDiscardsUnsubmittedWrites) {
   BlockManager* device =
       CacheTierTestPeer::device_composite(pool)->leaf_of(BlockType::KV);
   auto owner = CacheTierTestPeer::take_host_connector(pool);
-  ASSERT_TRUE(owner->has_pending());
+  ASSERT_TRUE(owner->has_pending_hbm_release());
   owner.reset();
   EXPECT_EQ(device->num_used_blocks(), 0u);
 }
@@ -3750,7 +3753,7 @@ TEST_F(CacheTierManagerTest, StoreLookupReservesOnlyTheSelectedHostRange) {
   manager.prefetch_from_storage(request, [&](auto) { ++admissions; });
   EXPECT_EQ(host->num_free_blocks(), available);
   EXPECT_EQ(workers->result(), nullptr);
-  GlobalKVConnectorTestPeer::drain_lookup(manager);
+  manager.scheduler_tasks()->run_ready();
   ASSERT_NE(workers->result(), nullptr);
   ASSERT_EQ(workers->request().units.size(), 2u);
   EXPECT_EQ(host->num_free_blocks() + 2, available);
@@ -3785,8 +3788,8 @@ TEST_F(CacheTierManagerTest,
     sequence.set_dp_rank(0);
     std::optional<Status> status;
     CacheTierTestPeer::hierarchy(manager).prefetch(
-        request, [&](auto, Status result) { status = std::move(result); });
-    GlobalKVConnectorTestPeer::drain_lookup(manager);
+        request, [&](auto, Status result) { status = std::move(result); }, {});
+    manager.scheduler_tasks()->run_ready();
     if (lookup_error) {
       EXPECT_EQ(workers->result(), nullptr);
     } else {
@@ -3823,7 +3826,7 @@ TEST_F(CacheTierManagerTest, StoreDuplicateWorkerEndAdmitsRequestOnce) {
   size_t admissions = 0;
   pool.prefetch_from_storage(request,
                              [&](std::shared_ptr<Request>) { ++admissions; });
-  GlobalKVConnectorTestPeer::drain_lookup(pool);
+  pool.scheduler_tasks()->run_ready();
   coordinator->finish_worker(/*worker_index=*/0, /*hit_units=*/2);
   coordinator->result()->mark_worker_ended(
       /*worker_index=*/0, /*worker_ok=*/true, /*worker_quiescent=*/true);
@@ -3867,7 +3870,7 @@ TEST_F(CacheTierManagerTest, StoreMultiSequenceRequestWaitsForEveryRank) {
     EXPECT_EQ(ready, request);
     ++admissions;
   });
-  GlobalKVConnectorTestPeer::drain_lookup(pool);
+  pool.scheduler_tasks()->run_ready();
   EXPECT_EQ(coordinator->dp_rank(), 1u);
   pool.scheduler_tasks()->run_ready();
   EXPECT_EQ(admissions, 0u);
@@ -3898,7 +3901,7 @@ TEST_F(CacheTierManagerTest, StoreShutdownWaitsForWritesAndDrainsCancellation) {
   size_t admissions = 0;
   pool.prefetch_from_storage(request,
                              [&](std::shared_ptr<Request>) { ++admissions; });
-  GlobalKVConnectorTestPeer::drain_lookup(pool);
+  pool.scheduler_tasks()->run_ready();
   request->set_cancel();
   std::promise<void> destroying;
   auto teardown = std::async(std::launch::async, [&] {
@@ -3941,7 +3944,7 @@ TEST_F(CacheTierManagerTest, StoragePrefetchTimeoutWaitsForWorkersToEnd) {
   pool.prefetch_from_storage(
       request,
       [&completed](std::shared_ptr<Request> /*request*/) { completed = true; });
-  GlobalKVConnectorTestPeer::drain_lookup(pool);
+  pool.scheduler_tasks()->run_ready();
   ASSERT_NE(coordinator->result(), nullptr);
   EXPECT_EQ(coordinator->request().units.size(), 8u);
   EXPECT_EQ(coordinator->request().batch_count(2), 4u);
@@ -3998,7 +4001,7 @@ TEST_F(CacheTierManagerTest, StoragePrefetchPublishesOnlyAfterAllTpWorkersEnd) {
   pool.prefetch_from_storage(
       request,
       [&completed](std::shared_ptr<Request> /*request*/) { completed = true; });
-  GlobalKVConnectorTestPeer::drain_lookup(pool);
+  pool.scheduler_tasks()->run_ready();
   ASSERT_EQ(coordinator->dp_rank(), 0u);
   ASSERT_EQ(coordinator->request().units.size(), 8u);
   ASSERT_NE(coordinator->result(), nullptr);
@@ -4059,7 +4062,7 @@ TEST_F(CacheTierManagerTest, CancelledStoragePrefetchReleasesReservedBlocks) {
   pool.prefetch_from_storage(
       request,
       [&completed](std::shared_ptr<Request> /*request*/) { completed = true; });
-  GlobalKVConnectorTestPeer::drain_lookup(pool);
+  pool.scheduler_tasks()->run_ready();
   ASSERT_NE(coordinator->result(), nullptr);
   ASSERT_LT(host_leaf->num_free_blocks(), free_blocks_before);
   request->set_cancel();
@@ -4085,7 +4088,7 @@ TEST_F(CacheTierManagerTest, CancelledStoragePrefetchReleasesReservedBlocks) {
   pool.prefetch_from_storage(
       request,
       [&completed](std::shared_ptr<Request> /*request*/) { completed = true; });
-  GlobalKVConnectorTestPeer::drain_lookup(pool);
+  pool.scheduler_tasks()->run_ready();
   const size_t free_blocks_during_write = host_leaf->num_free_blocks();
   ASSERT_LT(free_blocks_during_write, free_blocks_before);
   coordinator->finish_worker(/*worker_index=*/0,
@@ -4104,7 +4107,7 @@ TEST_F(CacheTierManagerTest, CancelledStoragePrefetchReleasesReservedBlocks) {
   pool.prefetch_from_storage(
       request,
       [&completed](std::shared_ptr<Request> /*request*/) { completed = true; });
-  GlobalKVConnectorTestPeer::drain_lookup(pool);
+  pool.scheduler_tasks()->run_ready();
   EXPECT_TRUE(completed);
   const auto& local = request->sequences().front()->host_kv_state();
   EXPECT_TRUE(local.prefix_cache_matched());
@@ -4134,7 +4137,7 @@ TEST_F(CacheTierManagerTest, FailedStoragePrefetchDoesNotPublishHostPrefix) {
   pool.prefetch_from_storage(
       request,
       [&completed](std::shared_ptr<Request> /*request*/) { completed = true; });
-  GlobalKVConnectorTestPeer::drain_lookup(pool);
+  pool.scheduler_tasks()->run_ready();
   ASSERT_NE(engine->result(), nullptr);
   engine->finish_worker(/*worker_index=*/0,
                         /*hit_units=*/0,
@@ -4171,7 +4174,7 @@ TEST_F(CacheTierManagerTest,
   pool.prefetch_from_storage(
       request,
       [&completed](std::shared_ptr<Request> /*request*/) { completed = true; });
-  GlobalKVConnectorTestPeer::drain_lookup(pool);
+  pool.scheduler_tasks()->run_ready();
   ASSERT_NE(coordinator->result(), nullptr);
   EXPECT_EQ(coordinator->request().units.size(), 1u);
   EXPECT_EQ(coordinator->request().units[0].end, 34u);
@@ -4218,7 +4221,7 @@ TEST_F(CacheTierManagerTest, TypedStoragePrefetchStopsAtFirstIncompleteUnit) {
   pool.prefetch_from_storage(
       request,
       [&completed](std::shared_ptr<Request> /*request*/) { completed = true; });
-  GlobalKVConnectorTestPeer::drain_lookup(pool);
+  pool.scheduler_tasks()->run_ready();
   ASSERT_NE(coordinator->result(), nullptr);
   ASSERT_EQ(coordinator->request().units.size(), 2u);
   EXPECT_EQ(coordinator->request().units[1].end, 68u);
@@ -4446,7 +4449,7 @@ TEST_F(CacheTierManagerTest,
     bool completed = false;
     pool.prefetch_from_storage(
         request, [&](std::shared_ptr<Request>) { completed = true; });
-    GlobalKVConnectorTestPeer::drain_lookup(pool);
+    pool.scheduler_tasks()->run_ready();
     int32_t destination = -1;
     if (deepest != 0) {
       ASSERT_NE(engine->result(), nullptr);

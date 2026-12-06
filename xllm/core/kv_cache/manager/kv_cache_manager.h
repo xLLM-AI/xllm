@@ -21,6 +21,7 @@ limitations under the License.
 #include <string>
 #include <vector>
 
+#include "core/kv_cache/connector/kv_cache_lookup_executor.h"
 #include "core/kv_cache/events/kv_cache_event_publisher.h"
 #include "core/kv_cache/layout/cache_capacity_snapshot.h"
 #include "core/kv_cache/layout/cache_growth_requirements.h"
@@ -39,9 +40,8 @@ namespace xllm {
 class VmmKVPageAllocator;
 class SchedulerTaskQueue;
 class KVTransferCoordinatorBase;
-class HostKVConnector;
-class GlobalKVConnector;
 class HierarchyCacheConnector;
+struct KVStoreLookupConfig;
 class PrefillRestoreBatch;
 class PrefillRestoreEstimate;
 class PrefillRestoreSources;
@@ -136,10 +136,12 @@ class KVCacheManager {
       PrefillRestoreEstimate& estimate);
   virtual void trim_host_cache(Sequence* sequence,
                                const HostCacheRestorePoint& selected_restore);
-  GlobalKVConnector& global_connector() { return *global_kv_connector_; }
+  void configure_store(KVStoreLookupConfig config);
   virtual bool has_storage_prefetch() const;
-  virtual void prefetch_from_storage(std::shared_ptr<Request> request,
-                                     PrefetchDoneCallback done);
+  virtual void prefetch_from_storage(
+      std::shared_ptr<Request> request,
+      PrefetchDoneCallback done,
+      const KVCacheLookupExecutor& execute_lookup = {});
   const std::shared_ptr<SchedulerTaskQueue>& scheduler_tasks() const {
     return scheduler_tasks_;
   }
@@ -213,9 +215,6 @@ class KVCacheManager {
  private:
   // The scheduler runs tasks from this queue while the manager supplies them.
   std::shared_ptr<SchedulerTaskQueue> scheduler_tasks_;
-  // Global I/O retires before the Host partitions backing its leases.
-  std::unique_ptr<HostKVConnector> host_connector_;
-  std::unique_ptr<GlobalKVConnector> global_kv_connector_;
   std::unique_ptr<HierarchyCacheConnector> hierarchy_connector_;
   std::unique_ptr<PrefillRestoreBatch> prefill_restores_;
 };

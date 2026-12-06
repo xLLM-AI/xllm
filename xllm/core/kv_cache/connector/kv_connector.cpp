@@ -56,7 +56,6 @@ Status KVConnector::submit(Plan plan, OnDone on_done) {
     std::shared_ptr<KVTransferTracker::Completion> active;
     std::atomic_flag reported = ATOMIC_FLAG_INIT;
   };
-  pending_.fetch_add(1, std::memory_order_relaxed);
   auto pending = std::make_shared<Pending>();
   pending->plan = plan;
   pending->on_done = std::move(on_done);
@@ -65,22 +64,16 @@ Status KVConnector::submit(Plan plan, OnDone on_done) {
     CHECK(!pending->reported.test_and_set())
         << "Duplicate KV transfer completion";
     auto active = std::move(pending->active);
-    scheduler_tasks_.post([this,
-                           plan = std::move(pending->plan),
+    scheduler_tasks_.post([plan = std::move(pending->plan),
                            on_done = std::move(pending->on_done),
                            result]() mutable {
       plan->finish(result);
-      pending_.fetch_sub(1, std::memory_order_relaxed);
       if (on_done) {
         on_done(result);
       }
     });
   });
   return {};
-}
-
-bool KVConnector::has_in_flight_transfers() const {
-  return pending_.load(std::memory_order_relaxed) != 0;
 }
 
 void KVConnector::wait_for_transfers() { transfers_.wait(); }

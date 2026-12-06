@@ -108,14 +108,11 @@ class KVConnector {
  protected:
   explicit KVConnector(SchedulerTaskQueue& scheduler_tasks)
       : scheduler_tasks_(scheduler_tasks) {}
-  // Worker completion alone does not release the plan's cache reservations.
-  bool has_in_flight_transfers() const;
   void wait_for_transfers();
 
   SchedulerTaskQueue& scheduler_tasks_;
 
  private:
-  std::atomic<size_t> pending_{0};
   KVTransferTracker transfers_;
 };
 

@@ -25,6 +25,8 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "core/common/scheduler_task_queue.h"
+#include "core/disaggregation/pd_connector.h"
 #include "core/framework/batch/batch_group.h"
 #include "core/framework/batch/shared_kv_mapping_tracker.h"
 #include "core/framework/config/eplb_config.h"
@@ -44,7 +46,6 @@ limitations under the License.
 #include "core/kv_cache/manager/kv_cache_manager.h"
 #include "core/util/scope_guard.h"
 #include "core/util/tensor_helper.h"
-#include "tests/core/framework/batch/pd_push_test_utils.h"
 #include "worker.pb.h"
 
 namespace xllm {
@@ -511,11 +512,11 @@ TYPED_TEST(ForwardInputFactoryTypedTest,
         const auto local_blocks = sequence.kv_state().blocks(block_type);
         std::vector<Input> inputs;
         SchedulerTaskQueue scheduler_tasks;
-        DisaggPDConnector connector(scheduler_tasks, nullptr, nullptr);
+        auto connector = PDConnector::create(scheduler_tasks, nullptr, nullptr);
         BatchGroup first_chunk(1);
         first_chunk[0].add(&sequence, /*allowed_max_token=*/4);
-        test::submit_pd_push(
-            connector, first_chunk[0], kv_split_size == 0 ? 2 : kv_split_size);
+        connector->bind_batch(first_chunk,
+                              kv_split_size == 0 ? 2 : kv_split_size);
         factory.create_inputs(first_chunk, ModelArgs(), inputs);
         ASSERT_EQ(inputs.size(), 1u);
         ASSERT_EQ(inputs[0].transfer_kv_infos.size(), 1u);
@@ -532,8 +533,8 @@ TYPED_TEST(ForwardInputFactoryTypedTest,
         global_config.cp_size(1).kv_split_size(4);
         BatchGroup second_chunk(1);
         second_chunk[0].add(&sequence, /*allowed_max_token=*/4);
-        test::submit_pd_push(
-            connector, second_chunk[0], kv_split_size == 0 ? 2 : kv_split_size);
+        connector->bind_batch(second_chunk,
+                              kv_split_size == 0 ? 2 : kv_split_size);
         factory.create_inputs(second_chunk, ModelArgs(), inputs);
         ASSERT_EQ(inputs.size(), 1u);
         ASSERT_EQ(inputs[0].transfer_kv_infos.size(), 1u);

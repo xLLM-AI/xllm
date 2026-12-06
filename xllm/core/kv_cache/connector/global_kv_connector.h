@@ -16,10 +16,7 @@ limitations under the License.
 #pragma once
 
 #include <atomic>
-#include <functional>
-#include <map>
 #include <memory>
-#include <set>
 #include <string>
 #include <vector>
 
@@ -29,7 +26,7 @@ limitations under the License.
 namespace xllm {
 
 class Request;
-class ThreadPool;
+class Timer;
 
 class GlobalKVConnector final : public KVConnector {
  public:
@@ -59,33 +56,20 @@ class GlobalKVConnector final : public KVConnector {
     std::vector<BlockType> types;
   };
 
-  using KeyPrefixes = std::map<BlockType, std::set<std::string>>;
-  void initialize_store_lookup(std::unique_ptr<KVStoreMetadata> metadata,
-                               std::vector<KeyPrefixes> layouts,
-                               uint32_t timeout_ms);
-  using LookupResult = folly::Expected<StoragePrefetchRequest, std::string>;
-  using LookupDone = std::function<void(LookupResult)>;
-  using KVConnector::lookup_prefix;
-  void lookup_prefix(uint32_t dp_rank,
-                     std::shared_ptr<const HostKVConnector::StoreProbe> probe,
-                     PrefetchResult::StopPredicate stop_requested,
-                     LookupDone done);
+  void configure_lookup(KVStoreLookupConfig config);
+  using LookupResult = StorePrefixMatch;
+  LookupResult match_store_prefix(uint32_t dp_rank,
+                                  const HostKVConnector::StoreProbe& probe,
+                                  const Timer& timer) const;
   BuildResult build_transfer_plan(TransferOption&& option) override;
-  void shutdown();
+  void wait_for_io();
 
  private:
-  friend class GlobalKVConnectorTestPeer;
-  LookupResult match_store_prefix(
-      uint32_t dp_rank,
-      const HostKVConnector::StoreProbe& probe) const;
   class ReadPlan;
   class WritePlan;
   std::shared_ptr<KVTransferCoordinatorBase> workers_;
   std::unique_ptr<KVStoreMetadata> metadata_;
-  std::vector<KeyPrefixes> layouts_;
   uint32_t lookup_timeout_ms_ = 0;
-  std::unique_ptr<ThreadPool> lookup_thread_;
-  KVTransferTracker lookups_;
   std::atomic<bool> stopping_{false};
 };
 

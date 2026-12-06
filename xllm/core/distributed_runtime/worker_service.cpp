@@ -1066,7 +1066,7 @@ void WorkerService::PrefetchFromStorage(
   }
 
   auto session = std::make_shared<WorkerPrefetchSession>(
-      worker_.get(), &copy_threadpool_, std::move(request), req->batch_size());
+      worker_.get(), &store_threadpool_, std::move(request), req->batch_size());
 
   brpc::StreamId stream_id;
   brpc::StreamOptions stream_options;

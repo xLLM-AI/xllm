@@ -26,7 +26,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "core/disaggregation/disagg_pd_connector.h"
+#include "core/disaggregation/pd_connector.h"
 #include "core/disaggregation/pd_service.h"
 #include "core/distributed_runtime/distributed_worker_manager.h"
 #include "disagg_pd.pb.h"
@@ -139,12 +139,12 @@ class PDScheduler : public ContinuousScheduler<> {
                               bool cache_prefix);
 
   // decode allocate blocks with prefix cache.
-  KVConnector::Allocation reserve_decode_destination(
+  PDConnector::Allocation reserve_decode_destination(
       const std::shared_ptr<Request>& request);
   bool register_decode_destination(
-      std::unique_ptr<KVConnector::Reservation> destination,
+      std::unique_ptr<PDConnector::Reservation> destination,
       const std::string& peer) {
-    return pd_connector_.register_destination(std::move(destination), peer);
+    return pd_connector_->register_destination(std::move(destination), peer);
   }
 
   // Classifies a failed allocation as permanently oversized.
@@ -196,9 +196,9 @@ class PDScheduler : public ContinuousScheduler<> {
                               options,
                               std::move(model_residency_coordinator),
                               std::move(distributed_worker_manager)),
-        pd_connector_(*scheduler_tasks_,
-                      kv_cache_manager_,
-                      std::move(kv_transfer_coordinator)),
+        pd_connector_(PDConnector::create(*scheduler_tasks_,
+                                          kv_cache_manager_,
+                                          std::move(kv_transfer_coordinator))),
         server_name_("PDServer") {
     if (!options_.instance_role().has_value()) {
       LOG(FATAL) << "Instance type is not set in disagg pd mode.";
@@ -237,7 +237,7 @@ class PDScheduler : public ContinuousScheduler<> {
   // info
   void register_instance_info(const std::string& server_name);
 
-  DisaggPDConnector pd_connector_;
+  std::unique_ptr<PDConnector> pd_connector_;
 
   // rpc server for prefill/decode instance
   std::unique_ptr<std::thread> rpc_server_thread_;
