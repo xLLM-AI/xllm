@@ -301,41 +301,36 @@ def _dense_attention(
     fuse_qk: bool = False,
     rainfusion: "MinimaxH3RainfusionRequest | None" = None,
 ) -> torch.Tensor:
-    query = attn.to_q(states).unflatten(-1, (-1, attn.head_dim))
-    key = attn.to_k(states).unflatten(-1, (-1, attn.head_dim))
-    if fuse_qk and rotary is not None and attn.head_dim == 128 and rotary[0].size(-1) == 96:
-        from xllm_kernel.ops.positional_encoding import rms_norm_rotary
+    fuse_rotary = fuse_qk and rotary is not None and attn.head_dim == 128 and rotary[0].size(-1) == 96
 
-        query = rms_norm_rotary(query, attn.norm_q.weight, attn.norm_q.eps, rotary)
-        key = rms_norm_rotary(key, attn.norm_k.weight, attn.norm_k.eps, rotary)
-    else:
-        query, key = attn.norm_q(query), attn.norm_k(key)
-        if rotary is not None:
-            query = _apply_rotary(query, rotary)
-            key = _apply_rotary(key, rotary)
-    value = attn.to_v(states).unflatten(-1, (-1, attn.head_dim))
+    def _normalize(projected: torch.Tensor, norm: nn.Module) -> torch.Tensor:
+        if fuse_rotary:
+            from xllm_kernel.ops.positional_encoding import rms_norm_rotary
+
+            return rms_norm_rotary(projected, norm.weight, norm.eps, rotary)
+        projected = norm(projected)
+        return _apply_rotary(projected, rotary) if rotary is not None else projected
+
+    query = _normalize(attn.to_q(states).unflatten(-1, (-1, attn.head_dim)), attn.norm_q)
     local_heads = query.size(2)
-    head_padding = 0
-    if sp is not None:
-        padded_heads = local_heads + (-local_heads) % sp.size
-        head_padding = padded_heads - local_heads
+    head_padding = (-local_heads) % sp.size if sp is not None else 0
+    async_exchange = sp.async_exchange if isinstance(sp, MiniMaxH3SequenceParallel) else None
+
+    def _exchange(projected: torch.Tensor) -> Callable[[], torch.Tensor]:
         if head_padding:
-            pad = (0, 0, 0, head_padding)
-            query = F.pad(query, pad)
-            key = F.pad(key, pad)
-            value = F.pad(value, pad)
-        async_exchange = sp.async_exchange if isinstance(sp, MiniMaxH3SequenceParallel) else None
+            projected = F.pad(projected, (0, 0, 0, head_padding))
         if async_exchange is not None:
-            query_work = async_exchange(query, True)
-            key_work = async_exchange(key, True)
-            value_work = async_exchange(value, True)
-            query = query_work()
-            key = key_work()
-            value = value_work()
-        else:
-            query = sp.exchange(query, True)
-            key = sp.exchange(key, True)
-            value = sp.exchange(value, True)
+            return async_exchange(projected, True)
+        if sp is not None:
+            return lambda: sp.exchange(projected, True)
+        return lambda: projected
+
+    # Post each ready projection before computing the next one, so Ulysses
+    # communication can overlap the remaining Q/K/V projection kernels.
+    query_work = _exchange(query)
+    key_work = _exchange(_normalize(attn.to_k(states).unflatten(-1, (-1, attn.head_dim)), attn.norm_k))
+    value_work = _exchange(attn.to_v(states).unflatten(-1, (-1, attn.head_dim)))
+    query, key, value = query_work(), key_work(), value_work()
     rows, heads, head_dim = query.shape[1:]
     if live_rows is None:
         live_rows = rows
