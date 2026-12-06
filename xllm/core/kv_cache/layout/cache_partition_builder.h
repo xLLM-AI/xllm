@@ -15,8 +15,6 @@ limitations under the License.
 
 #pragma once
 
-#include <torch/types.h>
-
 #include <optional>
 #include <string>
 #include <vector>
@@ -26,9 +24,7 @@ limitations under the License.
 
 namespace xllm {
 
-class KVCacheCapacity;
-class KVCacheShape;
-class ModelArgs;
+class ModelCacheLayout;
 
 // Model/backend adaptation stays outside the framework-independent partition
 // type. Qwen and GLM hybrids describe Full history and recurrent state
@@ -36,26 +32,18 @@ class ModelArgs;
 // drafts. Grouped attention describes each window/history ID space separately.
 std::optional<PagedCachePartition> build_paged_cache_partition(
     CachePartitionId id,
-    const KVCacheCapacity& capacity,
-    const ModelArgs& model_args,
-    const KVCacheShape& shape,
-    torch::ScalarType dtype,
+    const ModelCacheLayout& layout,
     int32_t token_stride,
     bool enable_prefix_cache);
 
 std::vector<PagedCachePartition> build_grouped_cache_partitions(
     const std::string& model_id,
-    const KVCacheCapacity& capacity,
-    const ModelArgs& model_args,
-    torch::ScalarType dtype,
+    const ModelCacheLayout& layout,
     int32_t token_stride);
 
 std::optional<RecurrentCachePartition> build_recurrent_cache_partition(
     CachePartitionId id,
-    const KVCacheCapacity& capacity,
-    const ModelArgs& model_args,
-    const KVCacheShape& shape,
-    torch::ScalarType dtype,
+    const ModelCacheLayout& layout,
     int32_t checkpoint_stride,
     bool enable_prefix_cache);
 

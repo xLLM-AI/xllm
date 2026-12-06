@@ -24,6 +24,7 @@ limitations under the License.
 #include "core/distributed_runtime/distributed_vmm_coordinator.h"
 #include "core/kv_cache/layout/cache_partition_builder.h"
 #include "core/kv_cache/layout/kv_cache_capacity.h"
+#include "core/kv_cache/layout/model_cache_layout.h"
 #include "core/kv_cache/layout/static_kv_layout.h"
 #include "core/kv_cache/layout/vmm_kv_layout.h"
 #include "core/kv_cache/manager/block_manager_pool.h"
@@ -55,6 +56,7 @@ KVCacheManagerFactoryResult KVCacheManagerFactory::create(
     options.linear_state_chunk_stride(
         static_cast<int32_t>(prefill_policy.chunk_tokens()));
   }
+  const ModelCacheLayout& model_layout = *kv_cache_capacity.model_layout();
   KVCacheShape shape(kv_cache_capacity, model_args, world_size);
   shape.set_shared_fabric_host_storage(options.share_fabric_host_storage());
   const int64_t physical_block_size = kv_cache_capacity.block_size();
@@ -86,9 +88,9 @@ KVCacheManagerFactoryResult KVCacheManagerFactory::create(
   options.num_embedding_blocks(static_cast<uint32_t>(key_cache_shape.front()));
 
   const std::string& model_id = options.model_id();
-  if (shape.has_grouped_cache_layout()) {
+  if (model_layout.is_grouped()) {
     options.grouped_partitions(build_grouped_cache_partitions(
-        model_id, kv_cache_capacity, model_args, dtype, options.block_size()));
+        model_id, model_layout, options.block_size()));
     options.swa_blocks_per_seq(static_cast<uint32_t>(util::ceil_div<int64_t>(
         options.grouped_partitions().front().sliding_window(),
         physical_block_size)));
@@ -167,19 +169,13 @@ KVCacheManagerFactoryResult KVCacheManagerFactory::create(
   if (options.grouped_partitions().empty()) {
     paged_partition =
         build_paged_cache_partition(CachePartitionId{model_id, 0},
-                                    kv_cache_capacity,
-                                    model_args,
-                                    shape,
-                                    dtype,
+                                    model_layout,
                                     options.block_size(),
                                     options.enable_prefix_cache());
     if (options.enable_linear_state()) {
       recurrent_partition = build_recurrent_cache_partition(
           CachePartitionId{model_id, 1},
-          kv_cache_capacity,
-          model_args,
-          shape,
-          dtype,
+          model_layout,
           options.linear_state_chunk_stride(),
           options.enable_prefix_cache() && !options.instance_is_decode());
     }

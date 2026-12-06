@@ -287,10 +287,7 @@ TEST(NativeKVCacheTest, FP8PagesMatchBudgetAndKeepLinearStateDtypes) {
   const KVCacheCapacity capacity = KVCacheEstimator(args).estimate(estimate);
   const KVCacheShape shape(capacity, args, /*world_size=*/1);
   const auto paged = build_paged_cache_partition(CachePartitionId{},
-                                                 capacity,
-                                                 args,
-                                                 shape,
-                                                 estimate.dtype,
+                                                 *capacity.model_layout(),
                                                  estimate.block_size,
                                                  /*enable_prefix_cache=*/true);
   ASSERT_TRUE(paged.has_value());
@@ -303,10 +300,7 @@ TEST(NativeKVCacheTest, FP8PagesMatchBudgetAndKeepLinearStateDtypes) {
   }
   const auto recurrent =
       build_recurrent_cache_partition(CachePartitionId{},
-                                      capacity,
-                                      args,
-                                      shape,
-                                      estimate.dtype,
+                                      *capacity.model_layout(),
                                       /*checkpoint_stride=*/16,
                                       /*enable_prefix_cache=*/true);
   ASSERT_TRUE(recurrent.has_value());

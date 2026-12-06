@@ -23,6 +23,7 @@ limitations under the License.
 #include "core/framework/allocator/virtual_memory/physical_page_pool.h"
 #include "core/kv_cache/layout/kv_cache_capacity.h"
 #include "core/kv_cache/layout/kv_cache_shape.h"
+#include "core/kv_cache/layout/model_cache_layout.h"
 #include "core/kv_cache/layout/vmm_kv_layout.h"
 #include "core/kv_cache/storage/vmm_kv_registry.h"
 #include "core/kv_cache/storage/vmm_kv_tensor_allocator.h"
@@ -65,6 +66,10 @@ class VmmHierarchyKVTransferTest : public ::testing::Test {
 
     KVCacheCapacity capacity;
     capacity.n_blocks(1).block_size(kBlockSize).n_layers(kLayerCount);
+    CacheLayoutOptions layout_options;
+    layout_options.block_size = kBlockSize;
+    capacity.model_layout(
+        std::make_shared<const ModelCacheLayout>(model_args, layout_options));
     const VmmKVLayout layout(
         capacity, model_args, /*world_size=*/1, torch::kBFloat16);
     const int64_t blocks_per_page =

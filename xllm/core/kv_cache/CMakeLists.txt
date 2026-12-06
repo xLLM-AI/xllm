@@ -191,6 +191,31 @@ cc_library(
     glog::glog
 )
 
+# Model adaptation validates unit contents before capacity or tensor creation.
+cc_library(
+  NAME
+    model_cache_layout
+  HDRS
+    layout/model_cache_layout.h
+    layout/cache_layout_types.h
+    layout/kv_cache_layout_policy.h
+    layout/cache_partition_builder.h
+  SRCS
+    layout/model_cache_layout.cpp
+    layout/kv_cache_layout_policy.cpp
+    layout/cache_partition_builder.cpp
+  DEPS
+    :common
+    :config
+    :util
+    :platform
+    :deepseek_v4_cache_policy
+    :paged_cache_partition
+    :recurrent_cache_partition
+    glog::glog
+    torch
+)
+
 cc_library(
   NAME
     kv_cache_estimation
@@ -206,6 +231,7 @@ cc_library(
     :deepseek_v4_cache_policy
     :platform
     :static_kv_layout
+    :model_cache_layout
     glog::glog
     proto::xllm_proto
     torch
@@ -215,7 +241,6 @@ cc_library(
   NAME
     kv_cache
   HDRS
-    layout/cache_partition_builder.h
     layout/cache_layout_builder.h
     layout/cache_layout_types.h
     layout/flashinfer_cache_layout.h
@@ -240,7 +265,6 @@ cc_library(
     storage/linear_state_slot_table.h
     storage/quantized_kv_cache_impl.h
   SRCS
-    layout/cache_partition_builder.cpp
     layout/cache_layout_builder.cpp
     storage/deepseek_v4_kv_cache_impl.cpp
     storage/indexed_kv_cache_impl.cpp
@@ -252,7 +276,6 @@ cc_library(
     layout/vmm_kv_layout.cpp
     storage/kv_tensor_allocator.cpp
     storage/kv_cache_create_options.cpp
-    layout/kv_cache_layout_policy.cpp
     storage/kv_cache_tensor_factory.cpp
     storage/host_cache_layout.cpp
     storage/host_page_aligned_region.cpp

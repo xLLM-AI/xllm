@@ -16,6 +16,7 @@ limitations under the License.
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 
 #include "common/macros.h"
@@ -24,8 +25,12 @@ limitations under the License.
 
 namespace xllm {
 
+class ModelCacheLayout;
+
 class KVCacheCapacity final {
  public:
+  // Validated model contents precede budgeting and survive capacity planning.
+  PROPERTY(std::shared_ptr<const ModelCacheLayout>, model_layout);
   PROPERTY(int64_t, n_blocks) = 0;
   // Logical IDs are independent of the shared arena's physical slabs.
   PROPERTY(int64_t, shared_slot_bytes) = 0;

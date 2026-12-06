@@ -15,13 +15,13 @@ limitations under the License.
 
 #include "core/kv_cache/layout/kv_cache_estimation.h"
 
-#include <c10/core/ScalarType.h>
 #include <glog/logging.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <limits>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -32,15 +32,10 @@ limitations under the License.
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/model/model_type.h"
-#include "core/kv_cache/layout/deepseek_v4_cache_policy.h"
-#include "core/kv_cache/layout/kpool_cache_policy.h"
-#include "core/kv_cache/layout/kv_cache_shape.h"
 #include "core/kv_cache/layout/static_kv_layout.h"
-#include "core/layers/common/dsa_topk_share_plan.h"
 #include "core/platform/platform.h"
 #include "core/runtime/options.h"
 #include "core/util/tensor_helper.h"
-#include "core/util/tensor_options.h"
 #include "framework/model/model_args.h"
 #include "util/pretty_print.h"
 #include "util/utils.h"
@@ -49,69 +44,29 @@ namespace xllm {
 
 namespace {
 
-constexpr int32_t kNzAlignment = 16;
-
-int64_t kpool_tail_slot_size_bytes(int64_t tail_len, int64_t index_head_dim) {
-  return 2 * static_cast<int64_t>(sizeof(uint16_t)) * tail_len * index_head_dim;
-}
-
-int64_t kv_cache_dtype_size(const std::string& kv_cache_dtype,
-                            int64_t model_dtype_size) {
-  if (kv_cache_dtype == "auto") {
-    return model_dtype_size;
+CacheLayoutOptions cache_layout_options(const KVCacheEstimateOptions& options) {
+  if (options.kv_cache_dtype == "fp8_e4m3") {
+    CHECK(!options.enable_shared_kv_cache)
+        << "Shared static storage requires model-dtype Full KV rows.";
   }
-  if (kv_cache_dtype == "int8") {
-    return 1;
+  CacheLayoutOptions layout;
+  layout.dtype = options.dtype;
+  layout.kv_cache_dtype = options.kv_cache_dtype;
+  layout.indexer_cache_dtype = options.indexer_cache_dtype;
+  if (!Platform::is_npu()) {
+    layout.kpool_layout = options.kpool_layout;
   }
-  if (kv_cache_dtype == "fp8_e4m3" || kv_cache_dtype == "fp8_e5m2") {
-    return 1;
-  }
-  return model_dtype_size;
-}
-
-int64_t kv_slot_size(const ModelArgs& model_args,
-                     const KVCacheEstimateOptions& options,
-                     int64_t cache_dtype_size) {
-  if (model_args.enable_mla()) {
-    if (util::enable_mla_packed_c8(options.kv_cache_dtype == "int8",
-                                   model_args.model_type())) {
-      return mla_packed_c8_row_bytes(model_args.kv_lora_rank(),
-                                     model_args.qk_rope_head_dim());
-    }
-#if defined(USE_NPU)
-    if ((model_args.model_type() == "deepseek_v3" ||
-         model_args.model_type() == "deepseek_v3_mtp") &&
-        options.enable_prefix_cache) {
-      return cache_dtype_size *
-             ((model_args.kv_lora_rank() + kNzAlignment - 1) / kNzAlignment +
-              (model_args.qk_rope_head_dim() + kNzAlignment - 1) /
-                  kNzAlignment) *
-             kNzAlignment;
-    }
-#endif
-    return cache_dtype_size *
-           (model_args.kv_lora_rank() + model_args.qk_rope_head_dim());
-  }
-
-  return 2 * cache_dtype_size * get_kv_cache_storage_head_dim(model_args) *
-         options.n_local_kv_heads;
-}
-
-int64_t scale_slot_size(const ModelArgs& model_args,
-                        const KVCacheEstimateOptions& options) {
-  if (options.kv_cache_dtype == "auto" ||
-      options.kv_cache_dtype == "fp8_e4m3") {
-    return 0;
-  }
-  if (model_args.enable_mla()) {
-    // Packed main KV rows already include their per-tile scales.
-    if (util::enable_mla_packed_c8(options.kv_cache_dtype == "int8",
-                                   model_args.model_type())) {
-      return 0;
-    }
-    return sizeof(float);
-  }
-  return 2 * sizeof(float) * options.n_local_kv_heads;
+  layout.block_size = options.block_size;
+  layout.kv_split_size = options.kv_split_size;
+  layout.world_size = options.world_size;
+  layout.n_local_kv_heads = options.n_local_kv_heads;
+  layout.n_local_linear_k_heads = options.n_local_linear_k_heads;
+  layout.n_local_linear_v_heads = options.n_local_linear_v_heads;
+  layout.num_speculative_tokens = options.num_speculative_tokens;
+  layout.is_draft_engine = options.is_draft_engine;
+  layout.enable_prefix_cache = options.enable_prefix_cache;
+  layout.instance_role = options.instance_role;
+  return layout;
 }
 
 int64_t standard_full_cache_block_size_in_bytes(
@@ -129,43 +84,6 @@ int64_t standard_full_cache_block_size_in_bytes(
       indexer_layers * kv_cache_cap.index_block_bytes();
   CHECK_GT(logical_block_bytes, 0) << "logical block bytes must be positive";
   return logical_block_bytes;
-}
-
-bool enable_hybrid_spec_verify(const ModelArgs& model_args,
-                               const KVCacheEstimateOptions& options) {
-  return options.num_speculative_tokens > 0 && !options.is_draft_engine &&
-         options.instance_role != InstanceRole::PREFILL &&
-         (is_qwen3_5_target_model_type(model_args.model_type()) ||
-          is_glm5_next_target_model_type(model_args.model_type()));
-}
-
-int64_t linear_slot_size(const ModelArgs& model_args,
-                         const KVCacheEstimateOptions& options,
-                         int64_t dtype_size) {
-  if (model_args.linear_num_value_heads() <= 0) {
-    return 0;
-  }
-  const int64_t num_speculative_tokens =
-      enable_hybrid_spec_verify(model_args, options)
-          ? options.num_speculative_tokens
-          : 0;
-
-  const int64_t head_k_dim = model_args.linear_key_head_dim();
-  const int64_t head_v_dim = model_args.linear_value_head_dim();
-  const int64_t ssm_dtype_size =
-      resolve_ssm_dtype_size(model_args.mamba_ssm_dtype(), dtype_size);
-
-  const int64_t linear_ssm_slot_size =
-      ssm_dtype_size * options.n_local_linear_v_heads * head_k_dim * head_v_dim;
-  const int64_t linear_conv_state_len =
-      model_args.linear_conv_kernel_dim() - 1 + num_speculative_tokens;
-  const int64_t linear_conv_slot_size =
-      dtype_size *
-      (head_k_dim * options.n_local_linear_k_heads * 2 +
-       head_v_dim * options.n_local_linear_v_heads) *
-      linear_conv_state_len;
-  return linear_conv_slot_size +
-         linear_ssm_slot_size * (num_speculative_tokens + 1);
 }
 
 int64_t max_linear_state_blocks(int64_t cache_size_in_bytes,
@@ -251,11 +169,11 @@ int64_t dsv4_common_unit_bytes(const DeepSeekV4KVCacheEstimateCost& cache_cost,
   return compressed_units * cache_cost.token_unit_bytes;
 }
 
-int64_t dsv4_swa_block_count(const ModelArgs& model_args,
+int64_t dsv4_swa_block_count(const ModelCacheLayout& layout,
                              const KVCacheEstimateOptions& options) {
   const int64_t block_size = options.block_size;
   const int64_t swa_blocks_per_seq =
-      util::ceil_div<int64_t>(model_args.sliding_window(), block_size);
+      util::ceil_div<int64_t>(layout.budget_sliding_window(), block_size);
   const int64_t max_seqs =
       std::max(options.max_seqs_per_batch, static_cast<int64_t>(1));
   int64_t burst_budget =
@@ -275,12 +193,7 @@ int64_t dsv4_swa_block_count(const ModelArgs& model_args,
     }
     if (options.enable_prefix_cache) {
       // Prefix reuse needs the SWA rows of a complete compressed checkpoint.
-      for (const int32_t ratio : model_args.compress_ratios()) {
-        if (ratio > 1) {
-          publish_unit_blocks =
-              std::max(publish_unit_blocks, static_cast<int64_t>(ratio));
-        }
-      }
+      publish_unit_blocks = layout.prefix_checkpoint_ratio();
     }
   }
   const int64_t burst_blocks =
@@ -313,114 +226,65 @@ void set_dsv4_compressed_counts(const DeepSeekV4KVCacheEstimateCost& cache_cost,
 }
 
 DeepSeekV4KVCacheEstimateCost estimate_dsv4_kv_cache_cost(
-    const ModelArgs& model_args,
+    const ModelCacheLayout& layout,
     const KVCacheEstimateOptions& options) {
-  const int64_t block_size = options.block_size;
-  const int64_t head_dim = model_args.head_dim();
-  const int64_t index_head_dim =
-      std::max<int64_t>(model_args.index_head_dim(), 1);
-  const std::vector<int32_t>& compress_ratios = model_args.compress_ratios();
-  const int64_t float32_size = 4;
-  const int64_t dtype_size =
-      static_cast<int64_t>(torch::elementSize(options.dtype));
-
-  DeepSeekV4KVCacheEstimateCost cache_cost;
-  cache_cost.swa_count = dsv4_swa_block_count(model_args, options);
-
-  if (model_args.model_type() == "deepseek_v41") {
-    // Only KV-source layers allocate C1/C2 storage; reuse layers share it.
-    // One allocation unit spans two engine blocks to preserve the C1:C2 ratio.
-    for (const int32_t layer_id : model_args.kv_source_layer_ids()) {
-      const int32_t ratio = compress_ratios[static_cast<size_t>(layer_id)];
-      if (ratio == 1) {
-        ++cache_cost.n_c1_layers;
-      } else if (ratio == 2) {
-        ++cache_cost.n_c2_layers;
-      }
+  DeepSeekV4KVCacheEstimateCost cost;
+  cost.swa_count = dsv4_swa_block_count(layout, options);
+  int64_t c1_bytes = 0;
+  int64_t c2_bytes = 0;
+  int64_t c4_bytes = 0;
+  int64_t c128_bytes = 0;
+  for (const auto& partition : layout.grouped_partitions()) {
+    const int64_t bytes = layout.grouped_block_bytes(partition);
+    if (partition.is_sliding_window()) {
+      cost.swa_bytes_per_block = bytes;
+      continue;
     }
-
-    const int64_t swa_bytes_per_plain_block =
-        block_size * head_dim * dtype_size;
-    const int64_t swa_bytes_per_c2_block =
-        swa_bytes_per_plain_block + 2 * block_size * head_dim * float32_size;
-    cache_cost.swa_bytes_per_block =
-        (model_args.n_layers() - cache_cost.n_c2_layers) *
-            swa_bytes_per_plain_block +
-        cache_cost.n_c2_layers * swa_bytes_per_c2_block;
-    cache_cost.constant_swa_bytes =
-        cache_cost.swa_count * cache_cost.swa_bytes_per_block;
-
-    const int64_t bytes_per_token_block =
-        block_size * (head_dim + index_head_dim) * dtype_size;
-    cache_cost.manager_blocks_per_unit = 2;
-    cache_cost.token_unit_bytes =
-        cache_cost.n_c1_layers * cache_cost.manager_blocks_per_unit *
-            bytes_per_token_block +
-        cache_cost.n_c2_layers * (cache_cost.manager_blocks_per_unit / 2) *
-            bytes_per_token_block;
-    return cache_cost;
-  }
-
-  for (int64_t i = 0; i < model_args.n_layers(); ++i) {
-    const int32_t ratio = i < static_cast<int64_t>(compress_ratios.size())
-                              ? compress_ratios[static_cast<size_t>(i)]
-                              : 1;
-    if (ratio == 4) {
-      ++cache_cost.n_c4_layers;
-    } else if (ratio == 128) {
-      ++cache_cost.n_c128_layers;
+    const int64_t layers = static_cast<int64_t>(
+        partition.find_component(CacheComponentRole::KEY)->layers.size());
+    switch (partition.compression_ratio()) {
+      case 1:
+        cost.n_c1_layers = layers;
+        c1_bytes = bytes;
+        break;
+      case 2:
+        cost.n_c2_layers = layers;
+        c2_bytes = bytes;
+        break;
+      case 4:
+        cost.n_c4_layers = layers;
+        c4_bytes = bytes;
+        break;
+      case 128:
+        cost.n_c128_layers = layers;
+        c128_bytes = bytes;
+        break;
+      default:
+        LOG(FATAL) << "Unsupported compressed cache ratio";
     }
   }
-  const int64_t n_c1_layers =
-      model_args.n_layers() - cache_cost.n_c4_layers - cache_cost.n_c128_layers;
-
-  const int64_t swa_bytes_per_c1_block = block_size * head_dim * dtype_size;
-  const int64_t swa_bytes_per_c4_block =
-      block_size * head_dim * dtype_size +
-      block_size * (2 * head_dim * float32_size) * 2 +
-      block_size * (2 * index_head_dim * float32_size) * 2;
-  const int64_t swa_bytes_per_c128_block =
-      block_size * head_dim * dtype_size +
-      block_size * head_dim * float32_size * 2;
-
-  cache_cost.swa_bytes_per_block =
-      n_c1_layers * swa_bytes_per_c1_block +
-      cache_cost.n_c4_layers * swa_bytes_per_c4_block +
-      cache_cost.n_c128_layers * swa_bytes_per_c128_block;
-  cache_cost.constant_swa_bytes =
-      cache_cost.swa_count * cache_cost.swa_bytes_per_block;
-
-  const DeepSeekV4CachePolicy cache_policy =
-      get_dsv4_cache_policy(options.dtype);
-  const int64_t scale_bytes =
-      cache_policy.has_indexer_cache_scale ? cache_policy.scale_dtype_size : 0;
-  const int64_t bytes_per_c4_block =
-      block_size *
-      (head_dim * dtype_size + index_head_dim * cache_policy.index_dtype_size +
-       scale_bytes);
-  const int64_t bytes_per_c128_block = block_size * head_dim * dtype_size;
-
-  if (cache_cost.n_c4_layers > 0 && cache_cost.n_c128_layers > 0) {
-    cache_cost.token_unit_bytes =
-        32 * cache_cost.n_c4_layers * bytes_per_c4_block +
-        cache_cost.n_c128_layers * bytes_per_c128_block;
-    cache_cost.manager_blocks_per_unit = 128;
-  } else if (cache_cost.n_c4_layers > 0) {
-    cache_cost.token_unit_bytes = cache_cost.n_c4_layers * bytes_per_c4_block;
-    cache_cost.manager_blocks_per_unit = 4;
-  } else if (cache_cost.n_c128_layers > 0) {
-    cache_cost.token_unit_bytes =
-        cache_cost.n_c128_layers * bytes_per_c128_block;
-    cache_cost.manager_blocks_per_unit = 128;
+  cost.constant_swa_bytes = cost.swa_count * cost.swa_bytes_per_block;
+  if (cost.n_c1_layers > 0 || cost.n_c2_layers > 0) {
+    cost.manager_blocks_per_unit = 2;
+    cost.token_unit_bytes = 2 * c1_bytes + c2_bytes;
+  } else if (cost.n_c4_layers > 0 && cost.n_c128_layers > 0) {
+    cost.manager_blocks_per_unit = 128;
+    cost.token_unit_bytes = 32 * c4_bytes + c128_bytes;
+  } else if (cost.n_c4_layers > 0) {
+    cost.manager_blocks_per_unit = 4;
+    cost.token_unit_bytes = c4_bytes;
+  } else if (cost.n_c128_layers > 0) {
+    cost.manager_blocks_per_unit = 128;
+    cost.token_unit_bytes = c128_bytes;
   }
-  return cache_cost;
+  return cost;
 }
 
-void init_dsv4_counts(const ModelArgs& model_args,
+void init_dsv4_counts(const ModelCacheLayout& layout,
                       const KVCacheEstimateOptions& options,
                       KVCacheCapacity& kv_cache_cap) {
   const DeepSeekV4KVCacheEstimateCost cache_cost =
-      estimate_dsv4_kv_cache_cost(model_args, options);
+      estimate_dsv4_kv_cache_cost(layout, options);
   CHECK_GE(kv_cache_cap.cache_size_in_bytes(), cache_cost.constant_swa_bytes)
       << "no memory for the minimum DSV4 SWA cache, required="
       << readable_size(cache_cost.constant_swa_bytes)
@@ -430,12 +294,14 @@ void init_dsv4_counts(const ModelArgs& model_args,
   if (options.draft_model_args != nullptr) {
     CHECK(options.draft_options != nullptr)
         << "DSV4 draft options must be provided with draft model args";
-    CHECK(is_deepseek_v4_family(options.draft_model_args->model_type()))
+    const ModelCacheLayout draft_layout(
+        *options.draft_model_args,
+        cache_layout_options(*options.draft_options));
+    CHECK(draft_layout.is_grouped())
         << "DSV4 speculative kv cache estimation only supports DeepSeek V4 "
            "draft";
     const DeepSeekV4KVCacheEstimateCost draft_cost =
-        estimate_dsv4_kv_cache_cost(*options.draft_model_args,
-                                    *options.draft_options);
+        estimate_dsv4_kv_cache_cost(draft_layout, *options.draft_options);
     const int64_t constant_bytes =
         cache_cost.constant_swa_bytes + draft_cost.constant_swa_bytes;
     CHECK_GE(kv_cache_cap.cache_size_in_bytes(), constant_bytes)
@@ -545,38 +411,26 @@ void init_dsv4_counts(const ModelArgs& model_args,
   kv_cache_cap.n_blocks(std::max<int64_t>(manager_base_blocks, 1));
 }
 
-StaticKVLayoutSpec shared_layout_spec(const ModelArgs& model_args,
-                                      const KVCacheCapacity& capacity,
-                                      torch::ScalarType dtype,
-                                      int64_t local_linear_k_heads,
-                                      int64_t local_linear_v_heads) {
+StaticKVLayoutSpec shared_layout_spec(const ModelCacheLayout& layout) {
   StaticKVLayoutSpec spec;
-  spec.dtype = dtype;
-  spec.ssm_dtype = resolve_ssm_dtype(model_args.mamba_ssm_dtype(), dtype);
+  spec.dtype = layout.dtype();
+  spec.ssm_dtype = layout.ssm_dtype();
   spec.full_row_bytes =
-      static_cast<size_t>(capacity.slot_size() / 2 * capacity.block_size());
-  spec.conv_row_bytes = static_cast<size_t>(
-      torch::elementSize(dtype) * capacity.linear_conv_state_len() *
-      (model_args.linear_key_head_dim() * local_linear_k_heads * 2 +
-       model_args.linear_value_head_dim() * local_linear_v_heads));
-  spec.ssm_row_bytes = static_cast<size_t>(
-      torch::elementSize(spec.ssm_dtype) * local_linear_v_heads *
-      model_args.linear_key_head_dim() * model_args.linear_value_head_dim());
+      static_cast<size_t>(layout.slot_size() / 2 * layout.block_size());
+  spec.conv_row_bytes = static_cast<size_t>(layout.conv_row_bytes());
+  spec.ssm_row_bytes = static_cast<size_t>(layout.ssm_row_bytes());
   spec.checkpoint_stride =
-      static_cast<size_t>(capacity.linear_ssm_checkpoint_stride());
-  spec.full_layer_ids.reserve(capacity.num_full_attention_layers());
-  spec.linear_layer_ids.reserve(capacity.num_linear_attention_layers());
-  for (int64_t layer = 0; layer < capacity.n_layers(); ++layer) {
-    if (is_full_attention_layer(model_args, layer)) {
-      spec.full_layer_ids.emplace_back(layer);
-    } else {
-      spec.linear_layer_ids.emplace_back(layer);
-    }
-  }
+      static_cast<size_t>(layout.linear_ssm_checkpoint_stride());
+  spec.full_layer_ids.reserve(layout.full_layers().size());
+  spec.linear_layer_ids.reserve(layout.linear_layers().size());
+  spec.full_layer_ids.assign(layout.full_layers().begin(),
+                             layout.full_layers().end());
+  spec.linear_layer_ids.assign(layout.linear_layers().begin(),
+                               layout.linear_layers().end());
   return spec;
 }
 
-void init_shared_counts(const ModelArgs& model_args,
+void init_shared_counts(const ModelCacheLayout& model_layout,
                         const KVCacheEstimateOptions& options,
                         KVCacheCapacity* capacity) {
   CHECK_GT(capacity->num_full_attention_layers(), 0);
@@ -590,14 +444,10 @@ void init_shared_counts(const ModelArgs& model_args,
   CHECK_EQ(capacity->index_block_bytes(), 0);
   CHECK_EQ(capacity->scale_slot_size(), 0);
   CHECK_EQ(capacity->kpool_tail_slot_size(), 0);
-  CHECK(!model_args.enable_mla());
-  CHECK_EQ(model_args.linear_key_head_dim(),
-           model_args.linear_value_head_dim());
-  StaticKVLayoutSpec spec = shared_layout_spec(model_args,
-                                               *capacity,
-                                               options.dtype,
-                                               options.n_local_linear_k_heads,
-                                               options.n_local_linear_v_heads);
+  CHECK(!model_layout.enable_mla());
+  CHECK_EQ(model_layout.linear_key_head_dim(),
+           model_layout.linear_value_head_dim());
+  StaticKVLayoutSpec spec = shared_layout_spec(model_layout);
   const StaticKVLayout layout(std::move(spec));
   CHECK_LE(layout.slab_bytes(),
            static_cast<size_t>(std::numeric_limits<int64_t>::max()));
@@ -654,30 +504,15 @@ void init_shared_counts(const ModelArgs& model_args,
       .linear_cache_size_in_bytes(0);
 }
 
-void init_standard_counts(const ModelArgs& model_args,
+void init_standard_counts(const ModelCacheLayout& layout,
                           const KVCacheEstimateOptions& options,
                           KVCacheCapacity* kv_cache_cap) {
-  for (int64_t layer_id = 0; layer_id < kv_cache_cap->n_layers(); ++layer_id) {
-    if (is_full_attention_layer(model_args, layer_id)) {
-      ++kv_cache_cap->num_full_attention_layers();
-    } else {
-      ++kv_cache_cap->num_linear_attention_layers();
-    }
-  }
-
-  if (kv_cache_cap->index_block_bytes() > 0) {
-    int64_t num_indexer_layers = kv_cache_cap->num_full_attention_layers();
-    const std::vector<bool> indexer_layer_mask =
-        resolve_indexer_cache_enabled_layers(model_args);
-    if (!indexer_layer_mask.empty()) {
-      num_indexer_layers = static_cast<int64_t>(std::count(
-          indexer_layer_mask.begin(), indexer_layer_mask.end(), true));
-    }
-    kv_cache_cap->num_indexer_layers(num_indexer_layers);
-  }
+  kv_cache_cap->num_full_attention_layers(layout.full_layers().size())
+      .num_linear_attention_layers(layout.linear_layers().size())
+      .num_indexer_layers(layout.indexer_layers().size());
 
   if (options.enable_shared_kv_cache) {
-    init_shared_counts(model_args, options, kv_cache_cap);
+    init_shared_counts(layout, options, kv_cache_cap);
     return;
   }
 
@@ -727,7 +562,7 @@ void init_standard_counts(const ModelArgs& model_args,
          "state cache";
   if (options.layerwise_split_size > 1) {
     kv_cache_cap->n_blocks(estimate_layerwise_split_block_count(
-        model_args,
+        layout,
         options.layerwise_split_size,
         *kv_cache_cap,
         available_full_cache_size_in_bytes,
@@ -741,11 +576,6 @@ void init_standard_counts(const ModelArgs& model_args,
 
 }  // namespace
 
-KPoolCacheLayout default_kpool_layout() {
-  return Platform::is_mlu() ? KPoolCacheLayout::COMPRESSED_WITH_TAIL
-                            : KPoolCacheLayout::PACKED;
-}
-
 SharedKPoolPlan plan_shared_kpool(KVCacheCapacity target_cap,
                                   KVCacheCapacity draft_cap,
                                   const ModelArgs& draft_args) {
@@ -757,8 +587,10 @@ SharedKPoolPlan plan_shared_kpool(KVCacheCapacity target_cap,
   // slots and verify window instead of its standalone estimate.
   const int64_t draft_tail_len =
       std::max<int64_t>(target_cap.kpool_tail_len(), draft_args.index_kpool());
-  const int64_t draft_tail_slot_size =
-      kpool_tail_slot_size_bytes(draft_tail_len, draft_args.index_head_dim());
+  auto draft_layout = std::make_shared<ModelCacheLayout>(
+      draft_cap.model_layout()->with_kpool_tail_len(draft_tail_len));
+  const int64_t draft_tail_slot_size = draft_layout->kpool_tail_slot_size();
+  draft_cap.model_layout(std::move(draft_layout));
   draft_cap.num_linear_state_blocks(target_cap.num_linear_state_blocks())
       .kpool_tail_len(draft_tail_len)
       .kpool_tail_slot_size(draft_tail_slot_size)
@@ -781,13 +613,8 @@ SharedKPoolPlan plan_shared_kpool(KVCacheCapacity target_cap,
   return {std::move(target_cap), std::move(draft_cap)};
 }
 
-SharedStaticKVCachePlan plan_shared_static_kv_cache(
-    KVCacheCapacity target_cap,
-    KVCacheCapacity draft_cap,
-    const ModelArgs& target_args,
-    int64_t world_size,
-    torch::ScalarType dtype) {
-  CHECK_GT(world_size, 0);
+SharedStaticKVCachePlan plan_shared_static_kv_cache(KVCacheCapacity target_cap,
+                                                    KVCacheCapacity draft_cap) {
   CHECK_GT(target_cap.shared_slot_bytes(), 0);
   CHECK_EQ(target_cap.linear_cache_size_in_bytes(), 0);
   CHECK_EQ(draft_cap.shared_slot_bytes(), 0);
@@ -802,12 +629,7 @@ SharedStaticKVCachePlan plan_shared_static_kv_cache(
       << "Shared draft requires the target Full row geometry";
   const int64_t budget = std::min(target_cap.cache_size_in_bytes(),
                                   draft_cap.cache_size_in_bytes());
-  StaticKVLayoutSpec spec = shared_layout_spec(
-      target_args,
-      target_cap,
-      dtype,
-      std::max<int64_t>(target_args.linear_num_key_heads() / world_size, 1),
-      std::max<int64_t>(target_args.linear_num_value_heads() / world_size, 1));
+  StaticKVLayoutSpec spec = shared_layout_spec(*target_cap.model_layout());
   spec.draft_layer_count = static_cast<size_t>(draft_cap.n_layers());
   const StaticKVLayout layout(std::move(spec));
   const int64_t slab_bytes = static_cast<int64_t>(layout.slab_bytes());
@@ -853,37 +675,23 @@ SharedStaticKVCachePlan plan_shared_static_kv_cache(
   return {std::move(target_cap), std::move(draft_cap)};
 }
 
-std::vector<bool> resolve_indexer_cache_enabled_layers(
-    const ModelArgs& model_args) {
-  if (!Platform::supports_dsa_indexer_cache_elision()) {
-    return {};
-  }
-  return layer::get_dsa_indexer_layer_mask(model_args);
-}
-
 int64_t estimate_layerwise_split_block_count(
-    const ModelArgs& model_args,
+    const ModelCacheLayout& layout,
     int32_t layerwise_split_size,
     const KVCacheCapacity& kv_cache_cap,
     int64_t available_bytes,
     int64_t additional_block_bytes) {
-  const auto indexer_layer_mask =
-      resolve_indexer_cache_enabled_layers(model_args);
   const int64_t kv_bytes_per_block =
       kv_cache_cap.block_size() *
       (kv_cache_cap.slot_size() + kv_cache_cap.scale_slot_size());
   std::vector<int64_t> owned_bytes_by_rank(layerwise_split_size, /*value=*/0);
   const int64_t index_block_bytes = kv_cache_cap.index_block_bytes();
-  const bool all_layers_have_indexer = indexer_layer_mask.empty();
   bool any_indexer_layer = false;
-  for (int64_t layer_id = 0; layer_id < kv_cache_cap.n_layers(); ++layer_id) {
-    if (!is_full_attention_layer(model_args, layer_id)) {
-      continue;
-    }
-    const bool has_indexer =
-        index_block_bytes > 0 &&
-        (all_layers_have_indexer ||
-         indexer_layer_mask[static_cast<size_t>(layer_id)]);
+  for (const int32_t layer_id : layout.full_layers()) {
+    const bool has_indexer = index_block_bytes > 0 &&
+                             std::binary_search(layout.indexer_layers().begin(),
+                                                layout.indexer_layers().end(),
+                                                layer_id);
     any_indexer_layer |= has_indexer;
     owned_bytes_by_rank[layer_id % layerwise_split_size] +=
         kv_bytes_per_block + (has_indexer ? index_block_bytes : 0);
@@ -1000,173 +808,72 @@ KVCacheCapacity KVCacheEstimator::estimate(
   return estimate(std::move(estimate_options));
 }
 
+namespace {
+
+KVCacheCapacity estimate_layout_capacity(
+    std::shared_ptr<const ModelCacheLayout> model_layout,
+    const KVCacheEstimateOptions& options) {
+  KVCacheCapacity kv_cache_cap;
+  kv_cache_cap.cache_size_in_bytes(
+      std::max<int64_t>(options.cache_size_in_bytes, 0));
+  CHECK_GT(kv_cache_cap.cache_size_in_bytes(), 0)
+      << "Available kv cache size must be greater than 0";
+  const ModelCacheLayout& layout = *model_layout;
+  const bool enable_dsv4_estimation = layout.is_grouped();
+  if (options.draft_model_args != nullptr) {
+    CHECK(enable_dsv4_estimation) << "DSV4 speculative kv cache estimation "
+                                     "only supports DeepSeek V4 target";
+  }
+  kv_cache_cap.model_layout(std::move(model_layout))
+      .slot_size(layout.slot_size())
+      .scale_slot_size(layout.scale_slot_size())
+      .full_kv_dtype(layout.full_kv_dtype())
+      .index_slot_size(layout.index_slot_size())
+      .index_block_bytes(layout.index_block_bytes())
+      .kpool_layout(layout.kpool_layout())
+      .enable_indexer_cache_quant(layout.enable_indexer_cache_quant())
+      .enable_mla_kv_cache_quant(layout.enable_mla_kv_cache_quant())
+      .linear_slot_size(layout.linear_slot_size())
+      .linear_conv_state_len(layout.linear_conv_state_len())
+      .linear_ssm_checkpoint_stride(layout.linear_ssm_checkpoint_stride())
+      .kpool_tail_len(layout.kpool_tail_len())
+      .kpool_tail_slot_size(layout.kpool_tail_slot_size())
+      .n_layers(layout.num_layers())
+      .block_size(layout.block_size())
+      .kv_split_size(layout.kv_split_size());
+  if (layout.kpool_tail_slot_size() > 0) {
+    CHECK_EQ(options.layerwise_split_size, 1)
+        << "Compressed KPool requires owned layer caches.";
+  }
+
+  if (enable_dsv4_estimation) {
+    init_dsv4_counts(layout, options, kv_cache_cap);
+  } else {
+    init_standard_counts(layout, options, &kv_cache_cap);
+  }
+  return kv_cache_cap;
+}
+
+}  // namespace
+
 KVCacheCapacity KVCacheEstimator::estimate(
     KVCacheEstimateOptions options) const {
-  CHECK_GT(options.world_size, 0) << "world_size must be positive";
-  const int64_t n_heads = model_args_.n_heads();
-  const int64_t n_kv_heads = model_args_.n_kv_heads().value_or(n_heads);
-  options.n_local_kv_heads =
-      std::max<int64_t>(1, n_kv_heads / options.world_size);
-  if (has_linear_attention_layers(model_args_) &&
-      model_args_.linear_num_value_heads() > 0) {
-    options.n_local_linear_k_heads = std::max<int64_t>(
-        1, model_args_.linear_num_key_heads() / options.world_size);
-    options.n_local_linear_v_heads = std::max<int64_t>(
-        1, model_args_.linear_num_value_heads() / options.world_size);
-  } else {
-    options.n_local_linear_k_heads = 0;
-    options.n_local_linear_v_heads = 0;
-  }
-  return estimate_kv_cache_capacity(model_args_, options);
+  CacheLayoutOptions layout_options = cache_layout_options(options);
+  // Runtime consumers provide topology; the model adapter alone resolves heads.
+  layout_options.n_local_kv_heads.reset();
+  layout_options.n_local_linear_k_heads.reset();
+  layout_options.n_local_linear_v_heads.reset();
+  return estimate_layout_capacity(
+      std::make_shared<ModelCacheLayout>(model_args_, layout_options), options);
 }
 
 KVCacheCapacity estimate_kv_cache_capacity(
     const ModelArgs& model_args,
     const KVCacheEstimateOptions& options) {
-  CHECK_GT(options.kv_split_size, 0) << "Effective KV split must be positive";
-  KVCacheCapacity kv_cache_cap;
-  kv_cache_cap
-      .cache_size_in_bytes(
-          std::max(options.cache_size_in_bytes, static_cast<int64_t>(0)))
-      .block_size(options.block_size);
-  CHECK_GT(kv_cache_cap.cache_size_in_bytes(), 0)
-      << "Available kv cache size must be greater than 0";
-  const bool enable_dsv4_estimation =
-      is_deepseek_v4_family(model_args.model_type());
-  if (options.draft_model_args != nullptr) {
-    CHECK(enable_dsv4_estimation)
-        << "DSV4 speculative kv cache estimation only supports DeepSeek V4 "
-           "target";
-  }
-
-  if (options.kv_cache_dtype == "fp8_e4m3") {
-    kv_cache_cap.full_kv_dtype(CacheScalarType::FLOAT8_E4M3FN);
-    CHECK(!options.enable_shared_kv_cache)
-        << "Shared static storage requires model-dtype Full KV rows.";
-#if defined(USE_CUDA)
-    CHECK_EQ(options.kv_split_size, 1)
-        << "Native FP8 KV requires local attention pages.";
-    CHECK(options.dtype == torch::kBFloat16 ||
-          options.dtype == torch::kFloat16);
-    CHECK(!model_args.enable_mla() && model_args.index_n_heads() == 0)
-        << "Native CUDA KV formats require standard full attention.";
-    CHECK(model_args.head_dim() == 128 || model_args.head_dim() == 256);
-    CHECK_EQ(get_kv_cache_storage_head_dim(model_args), model_args.head_dim())
-        << "Native quantized KV does not support padded head dimensions.";
-#endif
-  }
-  const int64_t dtype_size = static_cast<int64_t>(
-      torch::scalarTypeToTypeMeta(options.dtype).itemsize());
-  const int64_t cache_dtype_size =
-      kv_cache_dtype_size(options.kv_cache_dtype, dtype_size);
-  const bool enable_indexer_cache_quantization =
-      options.indexer_cache_dtype == "int8";
-  KPoolCacheLayout kpool_layout = options.kpool_layout;
-  if (Platform::is_npu()) {
-    kpool_layout = uses_compressed_kpool_tail_cache(model_args)
-                       ? KPoolCacheLayout::COMPRESSED_WITH_TAIL
-                       : KPoolCacheLayout::PACKED;
-  }
-  // Estimation is the only site that also honors the runtime enable_mla
-  // config bit (every other caller has already committed to MLA via model
-  // wiring), so AND it in here rather than pushing it into the helper.
-  const bool enable_mla_kv_cache_quantization =
-      model_args.enable_mla() &&
-      util::enable_mla_packed_c8(options.kv_cache_dtype == "int8",
-                                 model_args.model_type());
-
-  int64_t index_cache_slot_size = 0;
-  int64_t index_cache_block_size = 0;
-  if (model_args.index_n_heads() > 0) {
-    const int64_t index_n_head = 1;
-    const bool uses_compressed_tail =
-        kpool_layout == KPoolCacheLayout::COMPRESSED_WITH_TAIL &&
-        model_args.index_kpool_compress();
-    const bool uses_kpool = model_args.index_kpool_compress();
-    if (uses_kpool) {
-      CHECK(!enable_indexer_cache_quantization)
-          << "KPool cache layouts do not support indexer_cache_dtype=\"int8\".";
-      CHECK_GT(model_args.index_kpool(), 0)
-          << "KPool requires index_kpool > 0.";
-    }
-    const int64_t split_factor = Platform::supports_dsa_indexer_cache_sharding()
-                                     ? options.kv_split_size
-                                     : 1;
-    if (enable_indexer_cache_quantization) {
-      // int8 index cache: one byte per element plus a per-token fp32 scale.
-      index_cache_slot_size =
-          split_factor * (static_cast<int64_t>(sizeof(int8_t)) * index_n_head *
-                              model_args.index_head_dim() +
-                          static_cast<int64_t>(sizeof(float)));
-      index_cache_block_size = index_cache_slot_size * options.block_size;
-    } else if (uses_compressed_tail) {
-      // A compressed block holds block_size / index_kpool whole pools.
-      const int64_t pool_bytes = split_factor * dtype_size * index_n_head *
-                                 model_args.index_head_dim();
-      // The per-token value rounds up; the block charge below stays exact.
-      index_cache_slot_size = (pool_bytes + model_args.index_kpool() - 1) /
-                              model_args.index_kpool();
-      CHECK_EQ(options.block_size % model_args.index_kpool(), 0)
-          << "Index cache block size must hold whole KPool pools.";
-      index_cache_block_size =
-          options.block_size / model_args.index_kpool() * pool_bytes;
-    } else {
-      const int64_t index_width = uses_kpool
-                                      ? 2 * model_args.index_head_dim() + 1
-                                      : model_args.index_head_dim();
-      index_cache_slot_size =
-          split_factor * dtype_size * index_n_head * index_width;
-      index_cache_block_size = index_cache_slot_size * options.block_size;
-    }
-  }
-
-  kv_cache_cap.slot_size(kv_slot_size(model_args, options, cache_dtype_size))
-      .index_slot_size(index_cache_slot_size)
-      .index_block_bytes(index_cache_block_size)
-      .kpool_layout(kpool_layout)
-      .enable_indexer_cache_quant(enable_indexer_cache_quantization)
-      .enable_mla_kv_cache_quant(enable_mla_kv_cache_quantization)
-      .scale_slot_size(scale_slot_size(model_args, options))
-      .linear_slot_size(linear_slot_size(model_args, options, dtype_size))
-      .n_layers(model_args.n_layers())
-      .block_size(options.block_size)
-      .kv_split_size(options.kv_split_size);
-  const int64_t num_speculative_tokens =
-      enable_hybrid_spec_verify(model_args, options)
-          ? options.num_speculative_tokens
-          : 0;
-  kv_cache_cap.linear_conv_state_len(model_args.linear_conv_kernel_dim() - 1 +
-                                     num_speculative_tokens);
-  kv_cache_cap.linear_ssm_checkpoint_stride(num_speculative_tokens + 1);
-  if (model_args.index_kpool_compress() &&
-      kpool_layout == KPoolCacheLayout::COMPRESSED_WITH_TAIL) {
-    CHECK_EQ(options.layerwise_split_size, 1)
-        << "Compressed KPool requires owned layer caches.";
-    CHECK_EQ(options.dtype, torch::kBFloat16);
-    CHECK_EQ(options.block_size % model_args.index_kpool(), 0);
-    if (uses_compressed_kpool_tail_cache(model_args)) {
-      // Preserve one complete pool plus speculative rows that may be rejected.
-      // The verify base token advances the committed sequence and is already
-      // covered by the regular pool tail.
-      kv_cache_cap.kpool_tail_len(model_args.index_kpool() +
-                                  options.num_speculative_tokens);
-    } else {
-      // Preserve the MLU asynchronous handoff window.
-      const int64_t window = options.num_speculative_tokens > 0
-                                 ? 2 * (options.num_speculative_tokens + 1)
-                                 : 0;
-      kv_cache_cap.kpool_tail_len(model_args.index_kpool() + window);
-    }
-    kv_cache_cap.kpool_tail_slot_size(kpool_tail_slot_size_bytes(
-        kv_cache_cap.kpool_tail_len(), model_args.index_head_dim()));
-  }
-
-  if (enable_dsv4_estimation) {
-    init_dsv4_counts(model_args, options, kv_cache_cap);
-  } else {
-    init_standard_counts(model_args, options, &kv_cache_cap);
-  }
-  return kv_cache_cap;
+  return estimate_layout_capacity(
+      std::make_shared<ModelCacheLayout>(model_args,
+                                         cache_layout_options(options)),
+      options);
 }
 
 }  // namespace xllm
