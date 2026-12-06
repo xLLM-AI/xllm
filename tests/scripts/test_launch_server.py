@@ -439,6 +439,47 @@ class NpuRuntimeTest(unittest.TestCase):
         self._assert_bundle_environment(binary.parent)
         self.assertEqual(child_environment, dict(os.environ))
 
+    def test_mindiesd_vendor_registration_is_inherited_before_worker_startup(self) -> None:
+        for selection in ("mindiesd", "npu.mindiesd.laser_attention"):
+            for bundle in (False, True):
+                with self.subTest(selection=selection, bundle=bundle), mock.patch.dict(os.environ):
+                    binary = self._make_binary(self.root / f"{selection}-{bundle}", bundle=bundle)
+                    os.environ["XLLM_KERNEL_OVERRIDE_LASER_ATTENTION"] = selection
+
+                    def register_sdk(name: str) -> None:
+                        self.assertEqual(name, "mindiesd")
+                        os.environ["ASCEND_CUSTOM_OPP_PATH"] = (
+                            f"/mindiesd/vendor:{os.environ['ASCEND_CUSTOM_OPP_PATH']}"
+                        )
+
+                    log_dir = self.root / f"logs-{selection}-{bundle}"
+                    with mock.patch("xllm._npu_runtime.import_module", side_effect=register_sdk):
+                        server = launch_server._start_process([str(binary)], rank=0, log_dir=str(log_dir))
+                    try:
+                        self.assertEqual(server.process.wait(timeout=10), 0)
+                    finally:
+                        launch_server._close_logs([server])
+                    inherited = json.loads((log_dir / "node_0.log").read_text())
+                    self.assertEqual(
+                        inherited["ASCEND_CUSTOM_OPP_PATH"].split(":"),
+                        [
+                            "/mindiesd/vendor",
+                            *([str(binary.parent / "opp/vendors/custom_xllm_math")] if bundle else []),
+                            "/external/vendor",
+                        ],
+                    )
+
+    def test_missing_selected_sdk_fails_before_starting_a_worker(self) -> None:
+        binary = self._make_binary(self.root / "installed")
+        os.environ["XLLM_KERNEL_OVERRIDE_LASER_ATTENTION"] = "mindiesd"
+        with (
+            mock.patch("xllm._npu_runtime.import_module", side_effect=ModuleNotFoundError("mindiesd")),
+            mock.patch.object(launch_server.subprocess, "Popen") as start,
+            self.assertRaises(ModuleNotFoundError),
+        ):
+            launch_server._start_process([str(binary)], rank=0, log_dir=None)
+        start.assert_not_called()
+
     def test_source_launcher_uses_installed_binary_bundle(self) -> None:
         install_root = self.root / "site-packages"
         binary = self._make_binary(install_root / "xllm")

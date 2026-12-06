@@ -8,6 +8,10 @@ import pytest
 
 torch_npu = pytest.importorskip("torch_npu", reason="NPU integration tests require torch_npu")
 
+if os.environ.get("XLLM_KERNEL_OVERRIDE_LASER_ATTENTION") in ("mindiesd", "npu.mindiesd.laser_attention"):
+    # The SDK must register its vendor operators before CANN initializes.
+    import mindiesd  # noqa: F401
+
 from xllm_kernel import initialize
 from xllm_kernel.ops.attention.gdn.mega import has_mega_gdn_mtp_decode_varlen
 from xllm_kernel.ops.attention.mla import has_mla_preprocess_v2

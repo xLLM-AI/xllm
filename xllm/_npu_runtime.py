@@ -20,6 +20,7 @@ from __future__ import annotations
 import ctypes
 import functools
 import os
+from importlib import import_module
 from pathlib import Path
 
 
@@ -29,6 +30,13 @@ def _prepend_env_path(name: str, path: Path) -> None:
     if existing is not None:
         paths.extend(existing.split(os.pathsep))
     os.environ[name] = os.pathsep.join(dict.fromkeys(paths))
+
+
+def _prepare_mindiesd() -> None:
+    if os.environ.get("XLLM_KERNEL_OVERRIDE_LASER_ATTENTION") in ("mindiesd", "npu.mindiesd.laser_attention"):
+        # CANN snapshots custom operator registrations during NPU initialization.
+        # Import the SDK before loading an extension or starting native workers.
+        import_module("mindiesd")
 
 
 def configure_npu_runtime(binary_path: str) -> Path | None:
@@ -47,6 +55,7 @@ def configure_npu_runtime(binary_path: str) -> Path | None:
 
     opp_root = binary.resolve().parent / "opp"
     if not os.path.lexists(opp_root):
+        _prepare_mindiesd()
         return
 
     vendor_root = opp_root / "vendors" / "custom_xllm_math"
@@ -61,6 +70,7 @@ def configure_npu_runtime(binary_path: str) -> Path | None:
 
     _prepend_env_path("LD_LIBRARY_PATH", library_dir)
     _prepend_env_path("ASCEND_CUSTOM_OPP_PATH", vendor_root)
+    _prepare_mindiesd()
     return required_library
 
 

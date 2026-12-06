@@ -133,6 +133,33 @@ Laser 自行处理序列长度与 head dimension 的对齐；用户无需额外�
 该选项提供 dense、非因果注意力，不增加外部 attention mask、dropout 或
 GQA 支持。下述模型和请求限制仍然适用。
 
+### 可选 MindIE-SD 后端
+
+Python 路径可在匹配的 Torch/torch_npu 和 CANN 环境中安装 MindIE-SD，
+并在启动 worker 前选择该后端：
+
+```bash
+python -m pip install --no-deps mindiesd==3.3.1
+export XLLM_KERNEL_OVERRIDE_LASER_ATTENTION=mindiesd
+```
+
+请在启动 xLLM 或导入其 native extension 前设置上述变量。Python launcher 和
+离线 API 会在 NPU 初始化前导入 SDK，确保 CANN 注册其自定义算子。
+如果应用自行初始化 NPU，请先导入 `mindiesd`，再调用 `torch.npu.set_device`
+或 `torch.npu.init`。
+
+该后端在内部处理 SDK 的 FP16 工作区范围保护，用户保持原始模型输入和 attention scale。
+
+保持 `--model_impl=python --dit_laser_attention_enabled=true`。该设置通过 SDK
+的 manual 模式选择 BNSD 布局的 Laser，不受 `MINDIE_SD_FA_TYPE` 影响；
+短序列和硬件平台的分派由 SDK 处理。默认仍使用现有 Ascend-C 后端，
+也可通过 `XLLM_KERNEL_OVERRIDE_LASER_ATTENTION=ascendc` 显式选择。
+选择 MindIE-SD 但未安装 SDK 时，worker 初始化失败；执行错误直接向上传递。
+
+MindIE-SD 3.3.1 在 910B 上的 Laser 路径将 V 转为 FP16，attention 输出保持
+query 的 dtype，中间精度与默认后端不同。输出头和视频 VAE 的精度独立设置；
+需要 FP32 视频 VAE 解码时保持 `--dit_minimax_h3_video_vae_fp16=false`。
+
 ## 生成音视频
 
 在包含 `conditioning.pt` 的目录执行下面的请求。客户端需要安装 PyTorch，
