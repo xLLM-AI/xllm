@@ -52,6 +52,7 @@ def _fused_tp_matmul(
     weight: torch.Tensor,
     *,
     get_comm_name: Callable[[], str],
+    tp_size: int,
     gather_tokens: Callable[[torch.Tensor], torch.Tensor] | None = None,
 ) -> torch.Tensor | None:
     if states.dtype != torch.bfloat16 or torch.is_grad_enabled() or torch.compiler.is_compiling():
@@ -59,9 +60,9 @@ def _fused_tp_matmul(
     tokens = states.numel() // states.size(-1)
     # Matmul-AllReduce pays off at a larger token count than matmul-ReduceScatter.
     min_tokens = 8192 if gather_tokens is None else 4096
-    if tokens < min_tokens or tokens > 65536 or tokens % 2 != 0:
+    if tokens < min_tokens or tokens > 65536 or tokens % tp_size != 0:
         return None
-    expected_input_width = 3584 if gather_tokens is None else 7168
+    expected_input_width = (7168 if gather_tokens is None else 14336) // tp_size
     if weight.shape != (5376, expected_input_width):
         return None
 
@@ -72,7 +73,8 @@ def _fused_tp_matmul(
     if gather_tokens is None:
         output = matmul_all_reduce(matrix, weight.t(), comm_name)
     else:
-        shard = matmul_reduce_scatter(matrix, weight.t(), comm_name, 2, comm_mode=None)
+        # AIV lowers the communication tail of TP4/TP8 FFN shards on 910B.
+        shard = matmul_reduce_scatter(matrix, weight.t(), comm_name, tp_size, comm_mode="aiv" if tp_size > 2 else None)
         output = gather_tokens(shard)
     return output.view(*states.shape[:-1], weight.size(0))
 
@@ -549,8 +551,10 @@ class MiniMaxH3Denoiser(nn.Module):
             comm_name, gather_tokens = tp_collectives
             # Resolve the name on first use, after normal TP operations have initialized HCCL.
             get_comm_name = cache(comm_name)
-            attention_matmul = partial(_fused_tp_matmul, get_comm_name=get_comm_name)
-            ffn_matmul = partial(_fused_tp_matmul, get_comm_name=get_comm_name, gather_tokens=gather_tokens)
+            attention_matmul = partial(_fused_tp_matmul, get_comm_name=get_comm_name, tp_size=tp.size)
+            ffn_matmul = partial(
+                _fused_tp_matmul, get_comm_name=get_comm_name, tp_size=tp.size, gather_tokens=gather_tokens
+            )
         for index, block in enumerate([*model.transformer_blocks, *model.token_refiner.refiner_blocks]):
             is_transformer_block = index < len(model.transformer_blocks)
             attn = block.attn

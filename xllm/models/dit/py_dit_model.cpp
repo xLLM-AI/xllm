@@ -244,7 +244,7 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
       }),
       **pipeline_args);
 #if defined(USE_NPU)
-  if (minimax_h3 && group_size(tp) == 2 &&
+  if (minimax_h3 && group_size(tp) > 1 &&
       py::hasattr(pipeline_, "set_tp_collectives")) {
     pipeline_.attr("set_tp_collectives")(
         py::cpp_function([tp]() {
