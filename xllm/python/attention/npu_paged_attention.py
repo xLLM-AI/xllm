@@ -376,6 +376,10 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         if len(page_sizes) != 1:
             raise RuntimeError("full-attention layers use inconsistent page sizes")
 
+        page_size = page_sizes.pop()
+        if page_size <= 0:
+            raise RuntimeError("full-attention KV page size must be positive")
+
         num_kv_blocks = {key.shape[0] for key, _ in full_attention_caches}
         if len(num_kv_blocks) != 1:
             raise RuntimeError("full-attention layers use inconsistent KV block counts")
@@ -385,7 +389,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         self._shared_full_row_table = None
         self._shared_full_layer_ids = ()
         self._kpool_cache_triton_compatible = tuple(_is_compact_kpool_cache_compatible(cache) for cache in kv_caches)
-        self._page_size = page_sizes.pop()
+        self._page_size = page_size
         # FIA workspace sizing follows the physical cache view passed to the
         # kernel. Shared block ids are translated to rows within that view;
         # the logical arena-unit count is therefore not a valid key dimension.

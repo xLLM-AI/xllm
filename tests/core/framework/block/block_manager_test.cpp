@@ -1050,11 +1050,12 @@ TEST_F(KVCacheManagerTest, DpSelectionCountsEvictablePrefixBlocksAsAvailable) {
 
   Sequence active = make_sequence(0, /*prompt_tokens=*/{1});
   active.set_dp_rank(0);
-  ASSERT_TRUE(pool.try_allocate(&active));
+  ASSERT_TRUE(pool.allocate(&active));
 
   Sequence cached = make_sequence(1, /*prompt_tokens=*/{2, 3, 4});
   cached.set_dp_rank(1);
-  ASSERT_TRUE(pool.try_allocate(&cached));
+  ASSERT_TRUE(pool.allocate(&cached));
+  cached.kv_state().set_kv_cache_tokens_num(cached.num_tokens());
   pool.deallocate(&cached);
 
   const std::vector<size_t> free_blocks = pool.num_free_blocks();
@@ -1125,7 +1126,7 @@ TEST_F(KVCacheManagerTest, EmbeddingBlockCapacityUsesNumEmbeddingBlocks) {
   }
 }
 
-TEST_F(KVCacheManagerTest, TryAllocateKvFailureRollsBackSingleBlock) {
+TEST_F(KVCacheManagerTest, AllocateKvFailureRollsBackSingleBlock) {
   KVCacheManager::Options options;
   options.num_blocks(3).host_num_blocks(0).block_size(1).enable_prefix_cache(
       false);
@@ -1143,15 +1144,15 @@ TEST_F(KVCacheManagerTest, TryAllocateKvFailureRollsBackSingleBlock) {
 
   std::vector<int32_t> huge_prompt(4, 1);
   Sequence fail_seq = make_sequence(0, huge_prompt);
-  EXPECT_FALSE(pool.try_allocate(&fail_seq));
+  EXPECT_FALSE(pool.allocate(&fail_seq));
   EXPECT_FALSE(fail_seq.get_embedding_block_id() >= 0);
 
   // The unified slot must have been rolled back, leaving enough capacity for
   // two new sequences to allocate.
   Sequence seq1 = make_sequence(1, /*prompt_tokens=*/{1});
   Sequence seq2 = make_sequence(2, /*prompt_tokens=*/{2});
-  EXPECT_TRUE(pool.try_allocate(&seq1));
-  EXPECT_TRUE(pool.try_allocate(&seq2));
+  EXPECT_TRUE(pool.allocate(&seq1));
+  EXPECT_TRUE(pool.allocate(&seq2));
   EXPECT_TRUE(seq1.get_embedding_block_id() >= 0);
   EXPECT_TRUE(seq2.get_embedding_block_id() >= 0);
 }
@@ -1178,10 +1179,10 @@ TEST_F(KVCacheManagerTest, SingleBlockCapacityCanBeLowerThanMaxSeqs) {
   Sequence seq2 = make_sequence(2, /*prompt_tokens=*/{3});
   Sequence seq3 = make_sequence(3, /*prompt_tokens=*/{4});
 
-  EXPECT_TRUE(pool.try_allocate(&seq0));
-  EXPECT_TRUE(pool.try_allocate(&seq1));
-  EXPECT_TRUE(pool.try_allocate(&seq2));
-  EXPECT_FALSE(pool.try_allocate(&seq3));
+  EXPECT_TRUE(pool.allocate(&seq0));
+  EXPECT_TRUE(pool.allocate(&seq1));
+  EXPECT_TRUE(pool.allocate(&seq2));
+  EXPECT_FALSE(pool.allocate(&seq3));
 
   EXPECT_TRUE(seq0.get_embedding_block_id() >= 0);
   EXPECT_TRUE(seq1.get_embedding_block_id() >= 0);
@@ -1207,11 +1208,11 @@ TEST_F(KVCacheManagerTest, DpRankSelectionSkipsExhaustedSingleBlockPool) {
   KVCacheManager pool(options, /*dp_size=*/2);
 
   Sequence seq0 = make_sequence(0, /*prompt_tokens=*/{1});
-  ASSERT_TRUE(pool.try_allocate(&seq0));
+  ASSERT_TRUE(pool.allocate(&seq0));
   EXPECT_EQ(seq0.dp_rank(), 0);
 
   Sequence seq1 = make_sequence(1, /*prompt_tokens=*/{2});
-  ASSERT_TRUE(pool.try_allocate(&seq1));
+  ASSERT_TRUE(pool.allocate(&seq1));
   EXPECT_EQ(seq1.dp_rank(), 1);
 }
 
@@ -1234,18 +1235,18 @@ TEST_F(KVCacheManagerTest, SingleBlockExhaustionBehavesLikeKvBlockExhaustion) {
 
   Sequence seq0 = make_sequence(0, /*prompt_tokens=*/{1});
   Sequence seq1 = make_sequence(1, /*prompt_tokens=*/{2});
-  ASSERT_TRUE(pool.try_allocate(&seq0));
-  ASSERT_TRUE(pool.try_allocate(&seq1));
+  ASSERT_TRUE(pool.allocate(&seq0));
+  ASSERT_TRUE(pool.allocate(&seq1));
 
   Sequence retry = make_sequence(2, /*prompt_tokens=*/{3});
-  EXPECT_FALSE(pool.try_allocate(&retry));
+  EXPECT_FALSE(pool.allocate(&retry));
   const int32_t retry_dp_rank = retry.dp_rank();
   ASSERT_TRUE(retry_dp_rank == seq0.dp_rank() ||
               retry_dp_rank == seq1.dp_rank());
 
   Sequence* selected_sequence = retry_dp_rank == seq0.dp_rank() ? &seq0 : &seq1;
   pool.deallocate(selected_sequence);
-  ASSERT_TRUE(pool.try_allocate(&retry));
+  ASSERT_TRUE(pool.allocate(&retry));
   EXPECT_EQ(retry.dp_rank(), retry_dp_rank);
 }
 
@@ -1622,7 +1623,7 @@ TEST_F(KVCacheManagerTest, RpcAdmissionCannotInheritTheSchedulerPrefixScope) {
   pool.publish_prefix(&producer, 8);
   Sequence rpc = make_sequence(1, {1, 2, 3, 4, 5, 6, 7, 8, 10});
   EXPECT_TRUE(std::async(std::launch::async, [&] {
-                return pool.try_allocate(&rpc);
+                return pool.reserve_pd_receive(&rpc);
               }).get());
   EXPECT_EQ(rpc.kv_state().shared_blocks_num(BlockType::KV), 0u);
   EXPECT_NE(rpc.kv_state().blocks(BlockType::KV).front().id(),

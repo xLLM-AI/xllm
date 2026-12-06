@@ -13,30 +13,25 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-import tilelang
 import tilelang.language as T
-
-from .utils import DEFAULT_ASCEND_PASS_CONFIGS, SUPPORTED_SPEC_VERIFY_WIDTHS
+from tilelang import tvm
 
 SYMBOL_NUM_ROWS = T.symbolic("num_rows")
 SYMBOL_TILING_WORDS = T.symbolic("tiling_words")
 
 
-def build_spec_verify_attention_tiling_update_kernel(spec_width: int):
-    if spec_width not in SUPPORTED_SPEC_VERIFY_WIDTHS:
-        raise ValueError(f"unsupported MTP tiling width: {spec_width}")
-
+def build_spec_verify_attention_tiling_update_kernel(dtype: str) -> tvm.tir.PrimFunc:
     @T.prim_func
     def spec_verify_attention_tiling_update(
-        src_kv_seq_lens: T.Tensor((SYMBOL_NUM_ROWS,), "int32"),
-        tiling_data: T.Tensor((SYMBOL_TILING_WORDS,), "int32"),
+        src_kv_seq_lens: T.Tensor((SYMBOL_NUM_ROWS,), dtype),
+        tiling_data: T.Tensor((SYMBOL_TILING_WORDS,), dtype),
         max_kv: T.int32,
         kv_split_length: T.int32,
         max_kv_offset: T.int32,
         kv_split_length_offset: T.int32,
         row_kv_offset: T.int32,
         row_stride: T.int32,
-    ):
+    ) -> None:
         with T.Kernel(1, is_npu=True):
             tiling_data[max_kv_offset] = max_kv
             tiling_data[kv_split_length_offset] = kv_split_length

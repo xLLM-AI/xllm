@@ -40,8 +40,8 @@ struct TilingBufferInfo;
 namespace xllm::npu {
 
 // One extra entry covers a speculative token crossing a block boundary.
-int64_t speculative_verify_block_table_capacity(int64_t max_position_embeddings,
-                                                int64_t block_size);
+int64_t decode_block_table_capacity(int64_t max_position_embeddings,
+                                    int64_t block_size);
 
 int32_t get_mla_capture_kv_seq_len_bucket(const ModelParams& params,
                                           const runtime::Options& options);
@@ -111,6 +111,7 @@ class GraphPersistentParam final {
     }
     return persistent_positions_;
   }
+  const runtime::Options& options() const;
   const torch::Tensor& tiling_data() const { return tiling_data_; }
   std::optional<PagedAttentionPlanDescriptor> paged_attention_plan_descriptor(
       int64_t num_rows) const;

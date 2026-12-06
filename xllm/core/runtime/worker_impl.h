@@ -279,12 +279,18 @@ class WorkerImpl {
   mutable ModelContext context_;
 
  protected:
-  torch::Tensor compute_logits(const torch::Tensor& hidden_states,
+  torch::Tensor compute_logits(const ModelOutput& model_output,
                                const SamplingParameters& sampling_params,
                                const ParallelInput& parallel,
                                bool return_selected_hidden,
                                torch::Tensor& indices,
                                torch::Tensor& selected_hidden);
+
+  void set_hidden_states_for_drafter(SampleOutput& sample_output,
+                                     const ModelOutput& model_output,
+                                     const torch::Tensor& logits_indices,
+                                     const torch::Tensor& lm_head_hidden,
+                                     const BatchInputMeta& meta) const;
 
   void initialize_eplb(const ModelContext& context);
   void prepare_expert_input(ExpertInput& input) const;

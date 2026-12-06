@@ -1338,7 +1338,7 @@ bool WorkerImpl::init_model_impl(const std::string& model_weights_path,
   if (is_draft) {
     adapt_args = build_draft_model_args_adapter(
         options_.speculative_algorithm(), options_.model_impl());
-  } else if (options_.enable_speculative_decode()) {
+  } else if (options_.num_speculative_tokens() > 0) {
     adapt_args = build_target_model_args_adapter(
         options_.speculative_algorithm(), options_.draft_model_path());
   }
@@ -1367,7 +1367,7 @@ bool WorkerImpl::init_model_impl(const std::string& model_weights_path,
                    << tokenizer_vocab_size << ", model: " << model_vocab_size;
     }
   }
-  if (options_.enable_speculative_decode() && !is_draft &&
+  if (options_.num_speculative_tokens() > 0 && !is_draft &&
       SpeculativeConfig::is_block_diffusion_algorithm(
           options_.speculative_algorithm())) {
     apply_block_diffusion_target_config(args,
@@ -1448,7 +1448,7 @@ bool WorkerImpl::init_model_impl(const std::string& model_weights_path,
 }
 
 torch::Tensor WorkerImpl::compute_logits(
-    const torch::Tensor& hidden_states,
+    const ModelOutput& model_output,
     const SamplingParameters& sampling_params,
     const ParallelInput& parallel,
     bool return_selected_hidden,
@@ -1457,16 +1457,16 @@ torch::Tensor WorkerImpl::compute_logits(
   if (sampling_params.num_sample_seqs() == 0) {
     return {};
   }
+  const auto& hidden_states = model_output.hidden_states;
   indices = remap_logits_indices(
       sampling_params.logits_indices(), parallel, hidden_states);
   if (indices.device() != hidden_states.device()) {
     indices =
         indices.to(hidden_states.device(), /*non_blocking=*/false).contiguous();
   }
-  const bool need_selected_hidden =
-      return_selected_hidden ||
-      (options_.cp_size() > 1 && options_.enable_speculative_decode());
-  if (need_selected_hidden) {
+  const bool reuse_lm_head_hidden = options_.num_speculative_tokens() > 0 &&
+                                    !model_output.aux_hidden_states.defined();
+  if (return_selected_hidden || reuse_lm_head_hidden) {
     torch::Tensor logits =
         model_->logits(hidden_states, indices, selected_hidden);
     if (!selected_hidden.defined()) {
@@ -1478,6 +1478,40 @@ torch::Tensor WorkerImpl::compute_logits(
     return logits;
   }
   return model_->logits(hidden_states, indices);
+}
+
+void WorkerImpl::set_hidden_states_for_drafter(
+    SampleOutput& sample_output,
+    const ModelOutput& model_output,
+    const torch::Tensor& logits_indices,
+    const torch::Tensor& lm_head_hidden,
+    const BatchInputMeta& meta) const {
+  const bool is_target_prefill_or_verify =
+      !options_.is_draft_engine() &&
+      (!meta.batch_forward_type.is_decode() || meta.q_max_seq_len > 1);
+  const bool has_aux = model_output.aux_hidden_states.defined();
+  const auto& target_hidden_states =
+      has_aux ? model_output.aux_hidden_states : model_output.hidden_states;
+  torch::Tensor sample_hidden_states;
+  if (logits_indices.defined()) {
+    if (!has_aux) {
+      sample_hidden_states = lm_head_hidden;
+    } else {
+      sample_hidden_states = target_hidden_states.index_select(
+          /*dim=*/0,
+          logits_indices.to(torch::dtype(/*dtype=*/torch::kLong)
+                                .device(target_hidden_states.device())));
+    }
+    CHECK_EQ(sample_hidden_states.dim(), 2);
+    CHECK_EQ(sample_hidden_states.size(/*dim=*/0), logits_indices.numel())
+        << "selected speculative hidden must match logits_indices rows";
+  }
+  if (is_target_prefill_or_verify) {
+    sample_output.embeddings = target_hidden_states;
+    sample_output.selected_embeddings = sample_hidden_states;
+  } else {
+    sample_output.embeddings = sample_hidden_states;
+  }
 }
 
 torch::Tensor WorkerImpl::select_hidden_states_for_embedding(

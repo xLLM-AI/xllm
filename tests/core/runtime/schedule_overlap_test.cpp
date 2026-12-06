@@ -93,7 +93,7 @@ class OverlapTestWorker final : public WorkerImpl {
                     EplbWorkerConfig eplb_config = {})
       : WorkerImpl(parallel_args,
                    torch::Device(torch::kPrivateUse1, /*index=*/0),
-                   options(speculative_decode, eplb_config),
+                   options(eplb_config),
                    /*is_input_release_deferred=*/speculative_decode &&
                        parallel_args.dp_size() > 1),
         outputs_(std::move(outputs)),
@@ -146,11 +146,9 @@ class OverlapTestWorker final : public WorkerImpl {
   }
 
  private:
-  static runtime::Options options(bool speculative_decode,
-                                  EplbWorkerConfig eplb_config) {
+  static runtime::Options options(EplbWorkerConfig eplb_config) {
     runtime::Options options;
     options.enable_schedule_overlap(true);
-    options.enable_speculative_decode(speculative_decode);
     options.eplb_worker_config(eplb_config);
     return options;
   }

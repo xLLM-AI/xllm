@@ -19,7 +19,6 @@ limitations under the License.
 #include <torch/types.h>
 
 #include <cstring>
-#include <iterator>
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <numeric>
@@ -55,15 +54,26 @@ class PackedForwardInput;
 }  // namespace proto
 
 class ForwardInput;
+
 constexpr int32_t kUnknownPackedSampleCount = -1;
 
 namespace detail {
 
+constexpr bool supports_contiguous_input_buffer(
+    [[maybe_unused]] torch::DeviceType device_type) {
+#if defined(USE_CUDA)
+  return device_type == torch::kCUDA;
+#elif defined(USE_NPU) || defined(USE_MLU) || defined(USE_MUSA)
+  return device_type == torch::kPrivateUse1;
+#else
+  return false;
+#endif
+}
+
 bool unpack_from_input_host_buffer(const ForwardInput& input,
-                                   const torch::Device& device,
-                                   torch::ScalarType dtype,
                                    ForwardInput& output,
-                                   bool materialize_device_buffer);
+                                   const torch::Device& device = torch::kCPU,
+                                   torch::ScalarType dtype = torch::kFloat32);
 
 inline torch::Tensor normalize_positions_for_device(
     const torch::Tensor& positions) {
@@ -219,7 +229,6 @@ class ForwardOutput final {
   torch::Tensor next_tokens_host;
   std::optional<std::vector<char>> verify_json_object_mask_;
   std::vector<JsonObjectOutputError> json_object_errors;
-  std::vector<std::string> failed_request_ids;
   // Keep no-sync input tensor handles alive until downstream consumers finish
   // using outputs on the same compute stream. Composite workers append child
   // outputs' retained inputs here. Local runtime handles; not in proto/shm.
@@ -228,12 +237,7 @@ class ForwardOutput final {
   // handle is intentionally not included in proto or shared-memory transport.
   StreamEventPtr ready_event;
   torch::Tensor logits;
-  torch::Tensor embedding;
-  // Selected hidden states matching `logits` layout: [num_selected,
-  // hidden_dim]. Populated when a speculative worker requests the pre-lm_head
-  // hidden (e.g. DSpark's ConfidenceHead), or on the context-parallel
-  // speculative-decode path, where output_spec_hidden_states reuses it instead
-  // of re-selecting the local shard.
+  // Pre-LM-head rows matching the logits when explicitly requested.
   torch::Tensor selected_hidden;
   // Backend-neutral state for the next MTP draft step.
   MtpTopkStatePtr mtp_topk_state;
@@ -247,33 +251,6 @@ class ForwardOutput final {
   DiTForwardOutput dit_forward_output;
 };
 
-inline std::optional<ForwardOutput> make_transfer_failure_output(
-    std::vector<std::string> failed_request_ids) {
-  if (failed_request_ids.empty()) {
-    return std::nullopt;
-  }
-  ForwardOutput output;
-  output.failed_request_ids = std::move(failed_request_ids);
-  return output;
-}
-
-inline void append_failed_request_ids(
-    ForwardOutput& destination,
-    std::vector<std::string>&& failed_request_ids) {
-  if (failed_request_ids.empty()) {
-    return;
-  }
-  if (destination.failed_request_ids.empty()) {
-    destination.failed_request_ids = std::move(failed_request_ids);
-    return;
-  }
-  destination.failed_request_ids.insert(
-      destination.failed_request_ids.end(),
-      std::make_move_iterator(failed_request_ids.begin()),
-      std::make_move_iterator(failed_request_ids.end()));
-  failed_request_ids.clear();
-}
-
 struct RawSampleOutput {
   std::vector<RawToken> tokens;  // num tokens
   // multimodal embedding output for this sequence
@@ -286,7 +263,6 @@ class RawForwardOutput final {
  public:
   std::vector<RawSampleOutput> outputs;  // num seqs
   std::vector<JsonObjectOutputError> json_object_errors;
-  std::vector<std::string> failed_request_ids;
   std::vector<int64_t> expert_load_data;
   int64_t prepared_token = -1;
   // dit output data

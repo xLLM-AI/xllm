@@ -28,7 +28,6 @@ limitations under the License.
 #include "common/metrics.h"
 #include "core/framework/model/model_params.h"
 #include "core/framework/sampling/sampler.h"
-#include "core/framework/speculative/draft_extend_input.h"
 #include "core/kv_cache/storage/kv_cache.h"
 #include "core/kv_cache/transfer/kv_transfer.h"
 #include "core/kv_cache/transfer/kv_transfer_completion.h"
@@ -182,18 +181,17 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
   output.mtp_topk_state = std::move(model_output.mtp_topk_state);
   torch::Tensor lm_head_input_indices;
   torch::Tensor selected_hidden;
-  torch::Tensor logits = compute_logits(
-      model_output.hidden_states,
-      sampling_params,
-      input.input_params.parallel,
-      input.return_selected_hidden || options_.enable_speculative_decode(),
-      lm_head_input_indices,
-      selected_hidden);
+  torch::Tensor logits = compute_logits(model_output,
+                                        sampling_params,
+                                        input.input_params.parallel,
+                                        input.return_selected_hidden,
+                                        lm_head_input_indices,
+                                        selected_hidden);
 
   COUNTER_ADD(execution_latency_seconds_model, timer.elapsed_seconds());
 
   const bool return_model_output = enable_schedule_overlap() || is_driver() ||
-                                   options_.enable_speculative_decode();
+                                   options_.num_speculative_tokens() > 0;
   if (!return_model_output && eplb_executor_ == nullptr) {
     if (sync_policy == ForwardSyncPolicy::LEGACY) {
       const int32_t ret = device_.synchronize_default_stream();
@@ -207,30 +205,32 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
     output.expert_load_data = expert_load_data_;
     output.prepared_token = eplb_executor_->consume_ready_prepare_token();
   }
-  if (has_logits_indices && return_model_output) {
-    output.selected_hidden = selected_hidden;
-    output.logprobs = sampling_params.logprobs();
-    output.max_top_logprobs = sampling_params.max_top_logprobs();
-    if (!input.skip_sampling_for_logits_only) {
-      if (prepare_sampling) {
-        prepare_sampling();
+  if (return_model_output) {
+    if (has_logits_indices) {
+      output.logprobs = sampling_params.logprobs();
+      output.max_top_logprobs = sampling_params.max_top_logprobs();
+      if (!input.skip_sampling_for_logits_only) {
+        if (prepare_sampling) {
+          prepare_sampling();
+        }
+        auto sample_output = sample(logits, sampling_params);
+        COUNTER_ADD(execution_latency_seconds_sampling,
+                    timer.elapsed_seconds());
+
+        output.sample_output = sample_output;
       }
-      auto sample_output = sample(logits, sampling_params);
-      COUNTER_ADD(execution_latency_seconds_sampling, timer.elapsed_seconds());
-
-      output.sample_output = sample_output;
+      output.logits = logits;
     }
-    output.logits = logits;
-  }
-
-  if (options_.enable_speculative_decode()) {
-    output_spec_hidden_states(output.sample_output,
-                              model_output,
-                              lm_head_input_indices,
-                              selected_hidden,
-                              input.input_params.meta,
-                              options_.is_draft_engine(),
-                              /*cp_enabled=*/options_.cp_size() > 1);
+    if (options_.num_speculative_tokens() > 0) {
+      set_hidden_states_for_drafter(output.sample_output,
+                                    model_output,
+                                    lm_head_input_indices,
+                                    selected_hidden,
+                                    input.input_params.meta);
+    }
+    if (input.return_selected_hidden) {
+      output.selected_hidden = std::move(selected_hidden);
+    }
   }
 
   wait_kv_push();

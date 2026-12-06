@@ -43,9 +43,9 @@ std::optional<ForwardOutput> ScheduleOverlap::execute_impl(
     WorkerImpl& worker,
     ForwardInput& input) {
   std::shared_ptr<const void> prior_tokens_owner;
-  if (state_.has_tokens()) {
-    prior_tokens_owner = std::make_shared<torch::Tensor>(
-        state_.prior_output().sample_output.next_tokens);
+  const auto& prior_tokens = state_.prior_output().sample_output.next_tokens;
+  if (prior_tokens.defined()) {
+    prior_tokens_owner = std::make_shared<torch::Tensor>(prior_tokens);
   }
   prepare_continuation_impl(worker, input);
   torch::Tensor sampling_rows;
@@ -86,9 +86,12 @@ void ScheduleOverlap::prepare_continuation_impl(WorkerImpl& worker,
     return;
   }
 
+  const auto& cached_output = state_.prior_output();
+  const bool has_prior_tokens =
+      cached_output.sample_output.next_tokens.defined();
   const bool reuse_tokens =
       input.json_object_states.empty()
-          ? state_.has_tokens()
+          ? has_prior_tokens
           : state_.can_reuse_tokens(input.input_params.embedding.request_ids);
   // Only the continuation runs under this guard. Model execution retains its
   // own stream selection, including composite speculative workers.
@@ -98,7 +101,7 @@ void ScheduleOverlap::prepare_continuation_impl(WorkerImpl& worker,
       << "failed to wait input metadata before overlap continuation";
   const ForwardOutput empty_output;
   const ForwardOutput& prior_output =
-      state_.has_tokens() ? state_.prior_output() : empty_output;
+      has_prior_tokens ? cached_output : empty_output;
   // JSON continuation owns its prior-output dependency. Wait here only for
   // plain token replacement to avoid enqueueing the same event twice.
   if (reuse_tokens && input.json_object_states.empty()) {
@@ -121,9 +124,10 @@ void ScheduleOverlap::prepare_continuation_impl(WorkerImpl& worker,
 
 torch::Tensor ScheduleOverlap::prepare_sampling_impl(WorkerImpl& worker,
                                                      ForwardInput& input) {
+  const auto& cached_tokens = state_.prior_output().sample_output.next_tokens;
   if (input.token_ids.numel() == 0 ||
       !input.input_params.meta.batch_forward_type.has_decode() ||
-      !state_.has_tokens() || input.sample_prior_output_rows.empty()) {
+      !cached_tokens.defined() || input.sample_prior_output_rows.empty()) {
     return {};
   }
   const auto& sampling = input.sampling_params;
@@ -146,8 +150,7 @@ torch::Tensor ScheduleOverlap::prepare_sampling_impl(WorkerImpl& worker,
   auto stream_guard = worker.compute_stream_->set_stream_guard();
   // Idle speculative steps may publish host tokens before this rank resumes.
   const torch::Tensor prior_tokens =
-      state_.prior_output().sample_output.next_tokens.to(
-          sampling.logits_indices().device());
+      cached_tokens.to(sampling.logits_indices().device());
   const bool async_copy = !prior_tokens.device().is_cpu();
   const torch::Tensor host_rows = torch::empty(
       {static_cast<int64_t>(input.sample_prior_output_rows.size())},

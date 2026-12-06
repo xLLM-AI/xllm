@@ -205,7 +205,7 @@ Current support covers ordinary non-PD text inference with prefix caching enable
 | Parameter | Type | Default | Description |
 |:----------|:-----|:--------|:------------|
 | `draft_model` | `string` | `""` | Draft model path. See [MTP](/en/features/mtp/) for MTP usage. |
-| `num_speculative_tokens` | `int32` | `0` | Number of speculative tokens generated per speculative decoding step. |
+| `num_speculative_tokens` | `int32` | `-1` (unset) | Draft tokens per step. If CLI and JSON both leave it unset and a draft model path is provided, DFlash and DFlash2 infer `block_size - 1`, while DSpark uses its checkpoint block size directly. Explicit `0` disables speculative decoding. |
 | `speculative_algorithm` | `string` | `"MTP"` | Speculative decoding algorithm. Supported values: `MTP`, `Eagle3`, `Suffix`, `DFlash`, `DFlash2` (NPU only), `DSpark`. |
 | `speculative_suffix_cache_max_depth` | `int32` | `64` | Maximum suffix-tree depth for suffix speculative decoding. |
 | `speculative_suffix_max_cached_requests` | `int32` | `-1` | Maximum number of globally cached requests for suffix speculation. `-1` means unlimited; `0` disables it. |

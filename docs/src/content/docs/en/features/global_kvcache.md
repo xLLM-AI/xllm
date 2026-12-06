@@ -169,7 +169,7 @@ sequenceDiagram
         Note over PSched,DHBM: Phase 2: allocate Decode destinations first
 
         PSched->>DService: AddNewRequests(prompt metadata)
-        DService->>DBlock: try_allocate(DECODE sequence)
+        DService->>DBlock: reserve_pd_receive(DECODE sequence)
         DBlock->>DHBM: Probe Device Prefix Cache only
         DBlock->>DHBM: Allocate blocks for the missing suffix
         Note over Store,DBlock: DECODE admission does not fetch Host/Mooncake prefix or schedule H2D restore<br/>Store remains enabled for DECODE write-back

@@ -152,6 +152,8 @@ def build_cache_specs(
     n_layers: int,
 ) -> tuple[list[list[DSACacheInfo]], list[DSAGroupInfo]]:
     """Register SWA first, followed by token groups in first-use order."""
+    if sliding_window <= 0:
+        raise ValueError("sliding_window must be positive")
     base_block_size = 128
     swa = (DSA_CACHE_SLIDING_WINDOW, 1, sliding_window)
     groups: dict[tuple[int, int, int], int] = {swa: 0}

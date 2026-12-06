@@ -232,8 +232,6 @@ TEST(OptionsTest, ValidatesNativeFP8BeforeEngineCreation) {
         options.validate(kModelType);
       },
       "VMM");
-  EXPECT_DEATH(options.draft_model_path("draft").validate(kModelType),
-               "ordinary autoregressive decoding");
   EXPECT_DEATH(options.speculative_algorithm("Suffix")
                    .num_speculative_tokens(/*value=*/1)
                    .validate(kModelType),
@@ -253,15 +251,6 @@ TEST(OptionsTest, ValidatesNativeFP8BeforeEngineCreation) {
 #endif
   options.kv_cache_dtype("auto").host_blocks_factor(/*value=*/2.0);
   options.validate(kModelType);
-}
-
-TEST(OptionsTest, SpeculativeTokenCountRemainsNonnegative) {
-  Options options;
-  EXPECT_EQ(options.num_speculative_tokens(), 0);
-  options.num_speculative_tokens(/*value=*/4);
-  EXPECT_EQ(options.num_speculative_tokens(), 4);
-  options.num_speculative_tokens(/*value=*/-1);
-  EXPECT_EQ(options.num_speculative_tokens(), 0);
 }
 
 TEST(OptionsTest, ResolvePrefillAutoAndExplicitChunks) {
@@ -374,7 +363,8 @@ TEST(OptionsTest, ValidatesQwen35PythonSpeculativeDecode) {
 
   options.num_speculative_tokens(/*value=*/16);
 #if defined(USE_NPU)
-  options.validate(/*model_type=*/"qwen3_5_text");
+  options.npu_kernel_backend(/*value=*/"TORCH")
+      .validate(/*model_type=*/"qwen3_5_text");
 #else
   EXPECT_DEATH(options.validate(/*model_type=*/"qwen3_5_text"),
                "supports dense NPU MTP");

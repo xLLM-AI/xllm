@@ -4313,7 +4313,8 @@ TEST(SchedulerPolicyTest,
       const std::shared_ptr<Request>& live = requests[1];
       for (const std::shared_ptr<Request>& request : requests) {
         Sequence* sequence = request->sequences().front().get();
-        ASSERT_TRUE(pool->try_allocate(sequence));
+        ASSERT_TRUE(pool->allocate(sequence));
+        sequence->kv_state().set_kv_cache_tokens_num(sequence->num_tokens());
         sequence->append_token(Token(1));
         ASSERT_FALSE(sequence->is_prefill_stage());
         ASSERT_GT(sequence->kv_state().num_blocks(BlockType::KV), 0u);

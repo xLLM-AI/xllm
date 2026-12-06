@@ -169,7 +169,7 @@ sequenceDiagram
         Note over PSched,DHBM: 阶段二：先在 DECODE 预分配目标 blocks
 
         PSched->>DService: AddNewRequests(prompt metadata)
-        DService->>DBlock: try_allocate(DECODE sequence)
+        DService->>DBlock: reserve_pd_receive(DECODE sequence)
         DBlock->>DHBM: 仅探测 Device Prefix Cache
         DBlock->>DHBM: 为未命中部分分配 Device blocks
         Note over Store,DBlock: DECODE 准入不获取 Host/Mooncake prefix，也不安排 H2D restore<br/>Store 仍为 DECODE 写回保持开启

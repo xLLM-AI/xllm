@@ -47,11 +47,9 @@ std::optional<MtpPrepareDraftPrefixOutput> try_mtp_prepare_draft_prefix(
     const torch::Tensor& base_positions,
     const torch::Tensor& base_kv_seq_lens,
     const torch::Tensor& expanded_block_tables,
-    int64_t block_size,
+    int32_t block_size,
     const torch::Tensor& expanded_shared_block_tables = {});
 
-// Full [B,K+1,H] hidden returns B KV lengths. Compact [2B,H] hidden
-// contains previous/current rows and directly returns 2B KV lengths.
 std::optional<MtpPrepareNextDraftOutput> try_mtp_prepare_next_draft(
     const torch::Tensor& accepted_tokens,
     const torch::Tensor& accepted_embeddings,
@@ -59,7 +57,7 @@ std::optional<MtpPrepareNextDraftOutput> try_mtp_prepare_next_draft(
     const torch::Tensor& base_positions,
     const torch::Tensor& base_kv_seq_lens,
     const torch::Tensor& block_tables,
-    int64_t block_size,
+    int32_t block_size,
     const torch::Tensor& shared_block_tables = {});
 
 }  // namespace xllm::kernel::npu

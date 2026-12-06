@@ -90,46 +90,6 @@ runtime::Options make_runtime_options(double host_blocks_factor) {
   return options;
 }
 
-class RecordingTransferWorker final : public LLMWorkerImpl {
- public:
-  RecordingTransferWorker(const ParallelArgs& parallel_args,
-                          const torch::Device& device,
-                          const runtime::Options& options,
-                          uint32_t transfer_result)
-      : LLMWorkerImpl(parallel_args, device, options),
-        transfer_result_(transfer_result) {}
-
-  uint32_t transfer_kv_blocks(
-      uint64_t /*batch_id*/,
-      const std::vector<BlockTransferInfo>& /*block_transfer_info*/) override {
-    ++vector_transfer_count_;
-    return transfer_result_;
-  }
-
-  uint32_t transfer_kv_blocks(
-      uint64_t /*batch_id*/,
-      Slice<BlockTransferInfo>& /*block_transfer_info*/) override {
-    ++slice_transfer_count_;
-    return transfer_result_;
-  }
-
-  StoreKeyHits prefetch_kv_blocks(
-      Slice<BlockTransferInfo>& block_transfer_info) override {
-    ++prefetch_count_;
-    return std::vector<uint8_t>(block_transfer_info.size(), /*value=*/1);
-  }
-
-  uint32_t vector_transfer_count() const { return vector_transfer_count_; }
-  uint32_t slice_transfer_count() const { return slice_transfer_count_; }
-  uint32_t prefetch_count() const { return prefetch_count_; }
-
- private:
-  uint32_t transfer_result_ = 0;
-  uint32_t vector_transfer_count_ = 0;
-  uint32_t slice_transfer_count_ = 0;
-  uint32_t prefetch_count_ = 0;
-};
-
 class CacheAllocationModel final : public CausalLM {
  public:
   explicit CacheAllocationModel(torch::TensorOptions options)
@@ -384,91 +344,6 @@ TEST(SpeculativeDraftKVCacheShapeTest, ReusesGroupedTargetPoolCounts) {
 
   EXPECT_TRUE(draft_shape.has_grouped_cache_layout());
   EXPECT_EQ(draft_shape.key_cache_shape(), (std::vector<int64_t>{2, 3, 5}));
-}
-
-TEST_F(MTPHostOffloadTest, VectorTransferWithoutHierarchyIsNoop) {
-  constexpr uint64_t kBatchId = 42;
-  const torch::Device device(Platform::type_torch(), /*index=*/0);
-  const ParallelArgs parallel_args(
-      /*rank=*/0, /*world_size=*/1, /*process_group=*/nullptr);
-  const runtime::Options options = make_runtime_options(0.0);
-  TestMTPWorker worker(parallel_args, device, options);
-
-  const std::vector<BlockTransferInfo> transfer_info = {
-      BlockTransferInfo(/*src_block_id=*/1, /*dst_block_id=*/2),
-      BlockTransferInfo(/*src_block_id=*/3, /*dst_block_id=*/4)};
-  auto target = std::make_unique<RecordingTransferWorker>(
-      parallel_args,
-      device,
-      options,
-      static_cast<uint32_t>(transfer_info.size()));
-  auto draft = std::make_unique<RecordingTransferWorker>(
-      parallel_args,
-      device,
-      options,
-      static_cast<uint32_t>(transfer_info.size()));
-  RecordingTransferWorker* target_ptr = target.get();
-  RecordingTransferWorker* draft_ptr = draft.get();
-  worker.replace_transfer_workers(std::move(target), std::move(draft));
-
-  const uint32_t transferred =
-      worker.transfer_kv_blocks(kBatchId, transfer_info);
-
-  EXPECT_EQ(transferred, 0);
-  EXPECT_EQ(target_ptr->vector_transfer_count(), 0);
-  EXPECT_EQ(draft_ptr->vector_transfer_count(), 0);
-}
-
-TEST_F(MTPHostOffloadTest, SliceTransferWithoutHierarchyIsNoop) {
-  constexpr uint64_t kBatchId = 73;
-  const torch::Device device(Platform::type_torch(), /*index=*/0);
-  const ParallelArgs parallel_args(
-      /*rank=*/0, /*world_size=*/1, /*process_group=*/nullptr);
-  const runtime::Options options = make_runtime_options(0.0);
-  TestMTPWorker worker(parallel_args, device, options);
-
-  const std::vector<BlockTransferInfo> transfer_info = {
-      BlockTransferInfo(/*src_block_id=*/5, /*dst_block_id=*/6)};
-  auto target = std::make_unique<RecordingTransferWorker>(
-      parallel_args, device, options, /*transfer_result=*/1);
-  auto draft = std::make_unique<RecordingTransferWorker>(
-      parallel_args, device, options, /*transfer_result=*/0);
-  RecordingTransferWorker* target_ptr = target.get();
-  RecordingTransferWorker* draft_ptr = draft.get();
-  worker.replace_transfer_workers(std::move(target), std::move(draft));
-  Slice<BlockTransferInfo> transfer_slice(transfer_info);
-
-  const uint32_t transferred =
-      worker.transfer_kv_blocks(kBatchId, transfer_slice);
-
-  EXPECT_EQ(transferred, 0);
-  EXPECT_EQ(target_ptr->slice_transfer_count(), 0);
-  EXPECT_EQ(draft_ptr->slice_transfer_count(), 0);
-}
-
-TEST_F(MTPHostOffloadTest, StorePrefetchWithoutHierarchyMisses) {
-  const torch::Device device(Platform::type_torch(), /*index=*/0);
-  const ParallelArgs parallel_args(
-      /*rank=*/0, /*world_size=*/1, /*process_group=*/nullptr);
-  const runtime::Options options = make_runtime_options(0.0);
-  TestMTPWorker worker(parallel_args, device, options);
-
-  const std::vector<BlockTransferInfo> transfer_info = {
-      BlockTransferInfo(/*src_block_id=*/5, /*dst_block_id=*/6)};
-  auto target = std::make_unique<RecordingTransferWorker>(
-      parallel_args, device, options, /*transfer_result=*/1);
-  auto draft = std::make_unique<RecordingTransferWorker>(
-      parallel_args, device, options, /*transfer_result=*/1);
-  RecordingTransferWorker* target_ptr = target.get();
-  RecordingTransferWorker* draft_ptr = draft.get();
-  worker.replace_transfer_workers(std::move(target), std::move(draft));
-  Slice<BlockTransferInfo> transfer_slice(transfer_info);
-
-  const auto hits = worker.prefetch_kv_blocks(transfer_slice);
-
-  EXPECT_TRUE(hits.hasError());
-  EXPECT_EQ(target_ptr->prefetch_count(), 0U);
-  EXPECT_EQ(draft_ptr->prefetch_count(), 0U);
 }
 
 TEST_F(MTPHostOffloadTest, BindsAndReleasesUnifiedTransferOwner) {

@@ -70,6 +70,11 @@ Token token_at_offset(const SampleOutput& output, int64_t offset) {
 
 }  // namespace
 
+void SampleOutput::clear_embeddings() {
+  embeddings = torch::Tensor();
+  selected_embeddings = torch::Tensor();
+}
+
 Token SampleOutput::token_at(int64_t output_idx) const {
   CHECK_EQ(next_tokens.dim(), 1);
   CHECK_GE(output_idx, 0);

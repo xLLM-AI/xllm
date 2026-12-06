@@ -2322,7 +2322,6 @@ TEST(BatchTest, ForwardInputPackedRoundTripPreservesTransportFields) {
   batch.add(&seq, 4);
   connector->bind_batch(batches, 1);
   ForwardInput input = batch.prepare_forward_input(ModelArgs());
-  input.input_params.parallel.dp_global_batch_generations = {3, 7};
   input.input_params.parallel.dp_global_sequence_nums = {1, 0};
   input.input_params.embedding.mtp_bootstrap_row_idxes = {0};
   input.input_params.embedding.mtp_bootstrap_embeddings =
@@ -2359,8 +2358,6 @@ TEST(BatchTest, ForwardInputPackedRoundTripPreservesTransportFields) {
   EXPECT_EQ(mapping.remote_ids, (std::vector<uint64_t>{100}));
   EXPECT_EQ(round_trip.input_params.embedding.mtp_bootstrap_row_idxes,
             std::vector<int32_t>{0});
-  EXPECT_EQ(round_trip.input_params.parallel.dp_global_batch_generations,
-            (std::vector<uint64_t>{3, 7}));
   EXPECT_EQ(round_trip.input_params.parallel.dp_global_sequence_nums,
             (std::vector<int32_t>{1, 0}));
   EXPECT_EQ(round_trip.sample_sequence_ids,
@@ -2498,7 +2495,6 @@ TEST(BatchTest, ForwardOutputProtoRoundTripPreservesJsonObjectErrors) {
   ForwardOutput forward_output;
   forward_output.sample_output.next_tokens = next_tokens;
   forward_output.json_object_errors = errors;
-  forward_output.failed_request_ids = {"request-a", "request-b"};
   proto::LLMForwardResponse proto_output;
   ASSERT_TRUE(encode_llm_output(
       forward_output, speculative_token_stats, &proto_output));
@@ -2520,8 +2516,6 @@ TEST(BatchTest, ForwardOutputProtoRoundTripPreservesJsonObjectErrors) {
   EXPECT_EQ(round_trip.json_object_errors[0].sample_sequence_id, "req-error#0");
   EXPECT_EQ(round_trip.json_object_errors[0].message,
             "missing prior sampled output row");
-  EXPECT_EQ(round_trip.failed_request_ids,
-            (std::vector<std::string>{"request-a", "request-b"}));
 }
 
 TEST(BatchTest, ForwardOutputShmRoundTripPreservesJsonObjectErrors) {
@@ -2546,7 +2540,6 @@ TEST(BatchTest, ForwardOutputShmRoundTripPreservesJsonObjectErrors) {
   ForwardOutput forward_output;
   forward_output.sample_output.next_tokens = next_tokens;
   forward_output.json_object_errors = errors;
-  forward_output.failed_request_ids = {"request-a", "request-b"};
   ASSERT_TRUE(
       writer_manager.llm_output_write(forward_output, speculative_token_stats));
 
@@ -2567,8 +2560,6 @@ TEST(BatchTest, ForwardOutputShmRoundTripPreservesJsonObjectErrors) {
   EXPECT_EQ(round_trip.json_object_errors[0].sample_sequence_id, "req-error#0");
   EXPECT_EQ(round_trip.json_object_errors[0].message,
             "prior token violates json_object grammar");
-  EXPECT_EQ(round_trip.failed_request_ids,
-            (std::vector<std::string>{"request-a", "request-b"}));
 }
 
 TEST(BatchTest, KVCacheEmptySupportsLinearOnlyAndFullOnlyLayouts) {
@@ -4471,7 +4462,6 @@ TEST(BatchTest, JsonObjectErrorFailsOnlyOwningRequestWithoutTokenCommit) {
                          make_raw_sample_output(103, std::nullopt)};
   real_output.json_object_errors = {
       {failed.sample_sequence_id(), "missing prior sampled output row"}};
-  real_output.failed_request_ids = {failed.request_id()};
   batch.process_sample_output(real_output, BatchOutputAction::COMMIT_PENDING);
 
   EXPECT_EQ(failed.num_generated_tokens(), 1u);
@@ -4494,23 +4484,6 @@ TEST(BatchTest, JsonObjectErrorFailsOnlyOwningRequestWithoutTokenCommit) {
 
   SchedulerConfig::get_instance().enable_schedule_overlap(
       old_enable_schedule_overlap);
-}
-
-TEST(BatchTest, TransferFailureWithoutTokensSkipsSampleOutput) {
-  RequestSamplingParam sampling_param;
-  StoppingChecker stopping_checker;
-  Sequence failed = make_overlap_sequence({1, 2, 3},
-                                          /*seq_capacity=*/16,
-                                          &sampling_param,
-                                          &stopping_checker,
-                                          "request-failed");
-  Batch batch(&failed);
-  RawForwardOutput output;
-  output.failed_request_ids = {failed.request_id()};
-  batch.process_sample_output(output, BatchOutputAction::IMMEDIATE);
-  ASSERT_TRUE(failed.error_status().has_value());
-  EXPECT_TRUE(failed.finished());
-  EXPECT_EQ(failed.num_generated_tokens(), 0);
 }
 
 TEST(BatchTest, JsonObjectErrorForUnknownSequenceDies) {

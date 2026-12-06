@@ -90,8 +90,7 @@ class DistributedWorkerManager final {
   explicit DistributedWorkerManager(
       std::vector<std::shared_ptr<WorkerClient>> worker_clients);
 
-  void start_worker_servers(const runtime::Options& options,
-                            const std::string& master_node_addr);
+  void start_worker_servers(const runtime::Options& options);
   void connect_worker_clients(const runtime::Options& options,
                               const std::string& master_node_addr);
   void ensure_link_threadpool();

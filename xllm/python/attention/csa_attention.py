@@ -972,7 +972,7 @@ def _build_prefill_pa_nd_kv(
     Builds a temporary PA_ND format KV cache from the current forward's kv
     tensor, for full prefill attention (no paged cache needed).
     """
-    if kv is None or cu_seqlens is None or cu_seqlens.numel() <= 1 or block_size <= 0:
+    if cu_seqlens.numel() <= 1:
         return torch.empty(0), torch.empty(0)
 
     batch_size = cu_seqlens.numel() - 1

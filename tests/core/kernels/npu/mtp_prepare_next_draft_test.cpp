@@ -18,8 +18,6 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include <torch/torch.h>
 
-#include <vector>
-
 namespace xllm::kernel::npu {
 namespace {
 
@@ -67,7 +65,7 @@ TEST_F(MtpPrepareNextDraftTest, ProducesExpectedOutputsForMixedAcceptance) {
   const torch::Tensor expected_positions =
       torch::tensor({7, 8, 9, 10, 12, 13}, torch::kInt);
   const torch::Tensor expected_kv_seq_lens =
-      torch::tensor({9, 11, 14}, torch::kInt);
+      torch::tensor(/*data=*/{8, 9, 10, 11, 13, 14}, /*options=*/torch::kInt);
   const torch::Tensor expected_slots =
       torch::tensor({47, 48, 91, 90, 134, 133}, torch::kInt);
 
@@ -76,46 +74,17 @@ TEST_F(MtpPrepareNextDraftTest, ProducesExpectedOutputsForMixedAcceptance) {
   EXPECT_TRUE(torch::equal(output->positions.cpu(), expected_positions));
   EXPECT_TRUE(torch::equal(output->kv_seq_lens.cpu(), expected_kv_seq_lens));
   EXPECT_TRUE(torch::equal(output->cache_slots.cpu(), expected_slots));
-
-  // Compact rank-2 inputs carry only previous/current hidden rows. The
-  // rejected-first previous row must still use the placeholder, not row 0.
-  const torch::Tensor compact = torch::stack({accepted_embeddings_cpu[0][2],
-                                              accepted_embeddings_cpu[0][3],
-                                              accepted_embeddings_cpu[1][0],
-                                              accepted_embeddings_cpu[1][1],
-                                              accepted_embeddings_cpu[2][0],
-                                              accepted_embeddings_cpu[2][0]});
-  for (const torch::ScalarType dtype : {torch::kBFloat16, torch::kFloat16}) {
-    const auto compact_output =
-        try_mtp_prepare_next_draft(accepted_tokens_cpu.to(npu_device),
-                                   compact.to(dtype).to(npu_device),
-                                   placeholder_cpu.to(dtype).to(npu_device),
-                                   base_positions_cpu.to(npu_device),
-                                   base_kv_seq_lens_cpu.to(npu_device),
-                                   block_tables_cpu.to(npu_device),
-                                   kBlockSize);
-    ASSERT_TRUE(compact_output.has_value());
-    EXPECT_TRUE(torch::equal(compact_output->token_ids.cpu(), expected_tokens));
-    EXPECT_TRUE(torch::equal(compact_output->embeddings.cpu(),
-                             expected_embeddings.to(dtype)));
-    EXPECT_TRUE(
-        torch::equal(compact_output->positions.cpu(), expected_positions));
-    EXPECT_TRUE(
-        torch::equal(compact_output->cache_slots.cpu(), expected_slots));
-    EXPECT_TRUE(
-        torch::equal(compact_output->kv_seq_lens.cpu(),
-                     torch::tensor({8, 9, 10, 11, 13, 14}, torch::kInt)));
-  }
 }
 
 TEST_F(MtpPrepareNextDraftTest, ConvertsInt64Metadata) {
   const torch::Device device("npu:0");
   const torch::Tensor tokens =
       torch::tensor({{10, 11, 12, 13}}, torch::kLong).to(device);
-  const torch::Tensor hidden = torch::arange(32, torch::kFloat)
-                                   .reshape({2, 16})
-                                   .to(torch::kFloat16)
-                                   .to(device);
+  const torch::Tensor hidden =
+      torch::arange(/*end=*/64, /*options=*/torch::kFloat)
+          .reshape(/*shape=*/{1, 4, 16})
+          .to(/*dtype=*/torch::kFloat16)
+          .to(device);
   const torch::Tensor placeholder = torch::full({16}, -7, hidden.options());
   const torch::Tensor positions = torch::tensor({126}, torch::kLong).to(device);
   const torch::Tensor lengths = torch::tensor({127}, torch::kLong).to(device);
@@ -144,11 +113,12 @@ TEST_F(MtpPrepareNextDraftTest, ConvertsInt64Metadata) {
   EXPECT_TRUE(torch::equal(second->token_ids.cpu(),
                            torch::tensor({10, 10}, torch::kInt)));
   EXPECT_TRUE(torch::equal(second->embeddings[0].cpu(), placeholder.cpu()));
-  EXPECT_TRUE(torch::equal(second->embeddings[1].cpu(), hidden[1].cpu()));
+  EXPECT_TRUE(torch::equal(second->embeddings[1].cpu(), hidden[0][0].cpu()));
   EXPECT_TRUE(torch::equal(second->positions.cpu(),
                            torch::tensor({256, 257}, torch::kInt)));
-  EXPECT_TRUE(torch::equal(second->kv_seq_lens.cpu(),
-                           torch::tensor({127, 128}, torch::kInt)));
+  EXPECT_TRUE(torch::equal(
+      second->kv_seq_lens.cpu(),
+      torch::tensor(/*data=*/{127, 128}, /*options=*/torch::kInt)));
   EXPECT_TRUE(
       torch::equal(second->cache_slots.cpu(), torch::zeros({2}, torch::kInt)));
 }
@@ -168,60 +138,39 @@ TEST_F(MtpPrepareNextDraftTest, RefreshesSharedSlotsAcrossAcceptanceAndPages) {
   const torch::Tensor shared_tables =
       torch::tensor({{60, 62, 64}, {100, 102, 104}, {60, 60, 60}}, torch::kInt)
           .to(device);
-  for (const bool compact : {false, true}) {
-    const torch::Tensor hidden = torch::ones(
-        compact ? std::vector<int64_t>{6, 16} : std::vector<int64_t>{3, 3, 16},
-        tokens.options().dtype(torch::kBFloat16));
-    const torch::Tensor placeholder = torch::zeros({16}, hidden.options());
-    const auto output = try_mtp_prepare_next_draft(tokens,
-                                                   hidden,
-                                                   placeholder,
-                                                   positions,
-                                                   lengths,
-                                                   tables,
-                                                   /*block_size=*/4,
-                                                   shared_tables);
-    ASSERT_TRUE(output.has_value());
-    EXPECT_TRUE(
-        torch::equal(output->cache_slots.cpu(),
-                     torch::tensor({46, 47, 88, 87, 2, 1}, torch::kInt)));
-    EXPECT_TRUE(
-        torch::equal(output->shared_cache_slots.cpu(),
-                     torch::tensor({250, 251, 416, 411, -1, -1}, torch::kInt)));
+  const torch::Tensor hidden = torch::ones(
+      /*size=*/{3, 3, 16}, tokens.options().dtype(/*dtype=*/torch::kBFloat16));
+  const torch::Tensor placeholder =
+      torch::zeros(/*size=*/{16}, hidden.options());
+  const auto output = try_mtp_prepare_next_draft(tokens,
+                                                 hidden,
+                                                 placeholder,
+                                                 positions,
+                                                 lengths,
+                                                 tables,
+                                                 /*block_size=*/4,
+                                                 shared_tables);
+  ASSERT_TRUE(output.has_value());
+  EXPECT_TRUE(torch::equal(
+      output->cache_slots.cpu(),
+      torch::tensor(/*data=*/{46, 47, 88, 87, 2, 1}, /*options=*/torch::kInt)));
+  EXPECT_TRUE(torch::equal(output->shared_cache_slots.cpu(),
+                           torch::tensor(/*data=*/{250, 251, 416, 411, -1, -1},
+                                         /*options=*/torch::kInt)));
 
-    positions.fill_(10);
-    const auto out_of_range = try_mtp_prepare_next_draft(tokens,
-                                                         hidden,
-                                                         placeholder,
-                                                         positions,
-                                                         lengths,
-                                                         tables,
-                                                         /*block_size=*/4,
-                                                         shared_tables);
-    ASSERT_TRUE(out_of_range.has_value());
-    EXPECT_TRUE(
-        torch::equal(out_of_range->shared_cache_slots.cpu(),
-                     torch::tensor({-1, -1, -1, 419, -1, -1}, torch::kInt)));
-    positions.copy_(torch::tensor({4, 6, 4}, torch::kInt).to(device));
-  }
-}
-
-TEST_F(MtpPrepareNextDraftTest, RejectsUnsupportedHostInputs) {
-  const torch::Tensor tokens = torch::tensor({{1, 2}}, torch::kLong);
-  const torch::Tensor embeddings = torch::zeros({1, 2, 16}, torch::kBFloat16);
-  const torch::Tensor placeholder = torch::zeros({16}, torch::kBFloat16);
-  const torch::Tensor positions = torch::tensor({1}, torch::kInt);
-  const torch::Tensor kv_seq_lens = torch::tensor({2}, torch::kInt);
-  const torch::Tensor block_tables = torch::tensor({{0, 1}}, torch::kInt);
-
-  EXPECT_FALSE(try_mtp_prepare_next_draft(tokens,
-                                          embeddings,
-                                          placeholder,
-                                          positions,
-                                          kv_seq_lens,
-                                          block_tables,
-                                          /*block_size=*/4)
-                   .has_value());
+  positions.fill_(/*value=*/10);
+  const auto out_of_range = try_mtp_prepare_next_draft(tokens,
+                                                       hidden,
+                                                       placeholder,
+                                                       positions,
+                                                       lengths,
+                                                       tables,
+                                                       /*block_size=*/4,
+                                                       shared_tables);
+  ASSERT_TRUE(out_of_range.has_value());
+  EXPECT_TRUE(torch::equal(out_of_range->shared_cache_slots.cpu(),
+                           torch::tensor(/*data=*/{-1, -1, -1, 419, -1, -1},
+                                         /*options=*/torch::kInt)));
 }
 
 TEST_F(MtpPrepareNextDraftTest,
@@ -237,55 +186,54 @@ TEST_F(MtpPrepareNextDraftTest,
       torch::tensor({{60, 62, 64}, {60, 60, 60}}, torch::kInt)
           .repeat_interleave(3, /*dim=*/0)
           .to(device);
-  for (const torch::ScalarType token_dtype : {torch::kLong, torch::kInt}) {
-    const torch::Tensor tokens =
-        torch::tensor({{10, 11, -1}, {20, -1, -1}}, torch::kLong)
-            .to(token_dtype)
-            .to(device);
-    positions.copy_(torch::tensor({4, 8}, torch::kInt).to(device));
-    lengths.copy_(torch::tensor({5, 9}, torch::kInt).to(device));
-    const auto output = try_mtp_prepare_draft_prefix(tokens,
+  const auto token_dtype = torch::kInt;
+  const torch::Tensor tokens =
+      torch::tensor(/*data=*/{{10, 11, -1}, {20, -1, -1}}, token_dtype)
+          .to(device);
+  const auto output = try_mtp_prepare_draft_prefix(tokens,
+                                                   positions,
+                                                   lengths,
+                                                   tables,
+                                                   /*block_size=*/4,
+                                                   shared_tables);
+  ASSERT_TRUE(output.has_value());
+  EXPECT_TRUE(
+      torch::equal(output->token_ids.cpu(),
+                   torch::tensor(/*data=*/{10, 11, 0, 20, 0, 0}, token_dtype)));
+  EXPECT_TRUE(
+      torch::equal(output->positions.cpu(),
+                   torch::tensor(/*data=*/{4, 5, 6, 8, 9, 10}, token_dtype)));
+  EXPECT_TRUE(
+      torch::equal(output->kv_seq_lens.cpu(),
+                   torch::tensor(/*data=*/{5, 6, 7, 9, 10, 11}, token_dtype)));
+  EXPECT_TRUE(
+      torch::equal(output->cache_slots.cpu(),
+                   torch::tensor(/*data=*/{44, 45, 46, 0, 1, 2}, token_dtype)));
+  EXPECT_TRUE(torch::equal(
+      output->shared_cache_slots.cpu(),
+      torch::tensor(/*data=*/{248, 249, 250, -1, -1, -1}, token_dtype)));
+  EXPECT_TRUE(torch::equal(output->logits_indices.cpu(),
+                           torch::tensor(/*data=*/{1, 3}, token_dtype)));
+
+  positions.fill_(/*value=*/1);
+  lengths.fill_(/*value=*/12);
+  tokens.fill_(/*value=*/-1);
+  tokens.select(/*dim=*/1, /*index=*/0).fill_(/*value=*/42);
+  const auto boundary = try_mtp_prepare_draft_prefix(tokens,
                                                      positions,
                                                      lengths,
                                                      tables,
                                                      /*block_size=*/4,
                                                      shared_tables);
-    ASSERT_TRUE(output.has_value());
-    EXPECT_TRUE(
-        torch::equal(output->token_ids.cpu(),
-                     torch::tensor({10, 11, 0, 20, 0, 0}, torch::kInt)));
-    EXPECT_TRUE(torch::equal(output->positions.cpu(),
-                             torch::tensor({4, 5, 6, 8, 9, 10}, torch::kInt)));
-    EXPECT_TRUE(torch::equal(output->kv_seq_lens.cpu(),
-                             torch::tensor({5, 6, 7, 9, 10, 11}, torch::kInt)));
-    EXPECT_TRUE(
-        torch::equal(output->cache_slots.cpu(),
-                     torch::tensor({44, 45, 46, 0, 1, 2}, torch::kInt)));
-    EXPECT_TRUE(
-        torch::equal(output->shared_cache_slots.cpu(),
-                     torch::tensor({248, 249, 250, -1, -1, -1}, torch::kInt)));
-    EXPECT_TRUE(torch::equal(output->logits_indices.cpu(),
-                             torch::tensor({1, 3}, torch::kInt)));
-
-    positions.fill_(1);
-    lengths.fill_(12);
-    tokens.fill_(-1);
-    tokens.select(/*dim=*/1, /*index=*/0).fill_(42);
-    const auto boundary = try_mtp_prepare_draft_prefix(tokens,
-                                                       positions,
-                                                       lengths,
-                                                       tables,
-                                                       /*block_size=*/4,
-                                                       shared_tables);
-    ASSERT_TRUE(boundary.has_value());
-    EXPECT_TRUE(torch::equal(boundary->cache_slots.cpu(),
-                             torch::tensor({51, 0, 0, 3, 0, 0}, torch::kInt)));
-    EXPECT_TRUE(
-        torch::equal(boundary->shared_cache_slots.cpu(),
-                     torch::tensor({259, -1, -1, -1, -1, -1}, torch::kInt)));
-    EXPECT_TRUE(torch::equal(boundary->logits_indices.cpu(),
-                             torch::tensor({0, 3}, torch::kInt)));
-  }
+  ASSERT_TRUE(boundary.has_value());
+  EXPECT_TRUE(
+      torch::equal(boundary->cache_slots.cpu(),
+                   torch::tensor(/*data=*/{51, 0, 0, 3, 0, 0}, token_dtype)));
+  EXPECT_TRUE(torch::equal(
+      boundary->shared_cache_slots.cpu(),
+      torch::tensor(/*data=*/{259, -1, -1, -1, -1, -1}, token_dtype)));
+  EXPECT_TRUE(torch::equal(boundary->logits_indices.cpu(),
+                           torch::tensor(/*data=*/{0, 3}, token_dtype)));
 }
 
 }  // namespace

@@ -37,7 +37,6 @@ struct ForwardInputFactoryOptions {
   ForwardInputOptions input_options;
   int64_t max_tokens_per_batch = 0;
   bool enable_graph = false;
-  bool enable_dp_global_json_object_active = false;
   // Requires acknowledgment after every target worker accepts the input.
   bool enable_shared_kv_cache_deltas = false;
 };
@@ -73,10 +72,8 @@ class ForwardInputFactory final {
     std::vector<int32_t> dp_token_counts;
     std::vector<int32_t> dp_sequence_counts;
     std::vector<int32_t> dp_kv_max_seq_lens;
-    std::vector<int32_t> dp_global_json_object_active;
     std::vector<int32_t> dp_is_decode;
     BatchForwardType batch_forward_type;
-    bool has_non_empty_batch = false;
     bool all_non_empty_batches_are_decode = true;
     bool is_graph_warmup = false;
   };
@@ -90,9 +87,6 @@ class ForwardInputFactory final {
   ForwardInputFactoryOptions options_;
   std::vector<std::unique_ptr<SharedKVMappingTracker>>
       dp_shared_kv_mapping_trackers_;
-  std::vector<std::vector<int32_t>> dp_batch_embedding_ids_;
-  std::vector<std::vector<std::string>> dp_batch_request_ids_;
-  std::vector<uint64_t> dp_batch_generations_;
   std::unique_ptr<ThreadPool> threadpool_;
   EplbController* eplb_controller_ = nullptr;  // Owned by the engine.
 };

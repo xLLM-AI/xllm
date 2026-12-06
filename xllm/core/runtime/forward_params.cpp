@@ -151,10 +151,6 @@ bool add_attention_to_plan(const Attention& source,
                   target.device.paged_kv_indices) &&
          plan.add(source.device.paged_kv_last_page_len,
                   target.device.paged_kv_last_page_len) &&
-         plan.add(source.device.new_cache_slot_offsets,
-                  target.device.new_cache_slot_offsets) &&
-         plan.add(source.device.kv_cache_start_offsets,
-                  target.device.kv_cache_start_offsets) &&
          plan.add(source.device.kv_cache_tokens_nums,
                   target.device.kv_cache_tokens_nums) &&
          plan.add(source.device.history_compressed_kv,
@@ -270,20 +266,9 @@ ForwardInput prepare_forward_input(const ForwardInput& source,
                                    const torch::Device& device,
                                    torch::ScalarType dtype) {
   const bool is_vlm = source.has_multimodal();
-#if defined(USE_CUDA)
-  const bool supports_input_buffer = device.type() == torch::kCUDA;
-#elif defined(USE_MLU) || defined(USE_MUSA) || defined(USE_NPU)
-  const bool supports_input_buffer = device.type() == torch::kPrivateUse1;
-#else
-  constexpr bool supports_input_buffer = false;
-#endif
-  const bool use_contiguous_input_buffer =
-      supports_input_buffer &&
-      ExecutionConfig::get_instance().use_contiguous_input_buffer();
   if (source.runtime.input_host_buffer_has_layout) {
     ForwardInput target;
-    if (detail::unpack_from_input_host_buffer(
-            source, device, dtype, target, use_contiguous_input_buffer)) {
+    if (detail::unpack_from_input_host_buffer(source, target, device, dtype)) {
       if (target.runtime.device_tensors_ready) {
         if (is_vlm) {
           target.runtime.input_host_buffer_has_layout = false;
@@ -294,7 +279,8 @@ ForwardInput prepare_forward_input(const ForwardInput& source,
     }
   }
 
-  if (use_contiguous_input_buffer) {
+  if (detail::supports_contiguous_input_buffer(device.type()) &&
+      ExecutionConfig::get_instance().use_contiguous_input_buffer()) {
     ForwardInput target;
     if (materialize_contiguous_input(source, device, target)) {
       return target;

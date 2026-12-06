@@ -82,7 +82,6 @@ void ExpandedDecodeMetadataBuilder::populate_expanded_layout(
   const auto& expanded_kv_seq_lens = target.graph.expanded_kv_seq_lens;
   const auto& expanded_block_tables = target.graph.expanded_block_tables;
   const auto& host_lengths = target.graph.expanded_kv_seq_lens_vec;
-  CHECK_GT(block_size, 0);
   CHECK(expanded_kv_seq_lens.defined());
   CHECK(expanded_block_tables.defined());
   CHECK_EQ(expanded_kv_seq_lens.dim(), 1);

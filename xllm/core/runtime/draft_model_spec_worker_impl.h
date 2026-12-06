@@ -24,9 +24,9 @@ limitations under the License.
 #include <tuple>
 #include <vector>
 
+#include "core/framework/config/speculative_config.h"
 #include "core/framework/speculative/draft_vocab_mapping.h"
 #include "core/framework/speculative/embedding_cache.h"
-#include "core/framework/speculative/mtp_async_state.h"
 #include "runtime/speculative_worker_impl.h"
 
 namespace xllm {
@@ -89,6 +89,9 @@ class DraftModelSpecWorkerImpl : public SpeculativeWorkerImpl {
   // expanded-attention metadata use this size, not the physical block size.
   int32_t logical_block_size() const;
 
+  void write_target_prefill_context(const ForwardInput& input,
+                                    ForwardOutput& output);
+
   void update_decode_step_input(
       ForwardInput& input,
       const std::vector<EmbeddingCache::DecodeState>& last_states) const;
@@ -133,8 +136,7 @@ class DraftModelSpecWorkerImpl : public SpeculativeWorkerImpl {
   std::unique_ptr<EmbeddingCache> embedding_cache_;
 
   DraftVocabMapping draft_vocab_;
-  mtp_async::TargetSpecVerifyMode target_verify_mode_ =
-      mtp_async::TargetSpecVerifyMode::GENERIC;
+  TargetVerifyMode target_verify_mode_ = TargetVerifyMode::GENERIC;
 
  private:
   bool use_orthogonal_cp_consensus() const;

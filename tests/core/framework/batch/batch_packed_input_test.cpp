@@ -623,11 +623,8 @@ TEST(BatchPackedInputTest, PackedProtoLazyUnpackPreservesLinearReadWriteIds) {
   EXPECT_TRUE(lazy_input.runtime.input_host_buffer_has_layout);
 
   ForwardInput unpacked_input;
-  ASSERT_TRUE(detail::unpack_from_input_host_buffer(lazy_input,
-                                                    torch::Device(torch::kCPU),
-                                                    torch::kFloat32,
-                                                    unpacked_input,
-                                                    false));
+  ASSERT_TRUE(
+      detail::unpack_from_input_host_buffer(lazy_input, unpacked_input));
   EXPECT_TRUE(unpacked_input.input_params.meta.requires_host_restore);
   const auto& writeback = unpacked_input.input_params.meta.host_writeback;
   ASSERT_EQ(writeback.size(), 2u);
@@ -668,20 +665,10 @@ void expect_repeated_unpack_replaces_multi_block_tables(bool is_multimodal) {
   ForwardInput lazy_input;
   ASSERT_TRUE(lazy_input.from_packed_proto(packed_input));
   ForwardInput first_input;
-  ASSERT_TRUE(detail::unpack_from_input_host_buffer(
-      lazy_input,
-      torch::Device(torch::kCPU),
-      torch::kFloat32,
-      first_input,
-      /*materialize_device_buffer=*/false));
+  ASSERT_TRUE(detail::unpack_from_input_host_buffer(lazy_input, first_input));
   ASSERT_EQ(first_input.input_params.multi_block_tables.size(), 2u);
   ForwardInput second_input;
-  ASSERT_TRUE(detail::unpack_from_input_host_buffer(
-      first_input,
-      torch::Device(torch::kCPU),
-      torch::kFloat32,
-      second_input,
-      /*materialize_device_buffer=*/false));
+  ASSERT_TRUE(detail::unpack_from_input_host_buffer(first_input, second_input));
   ASSERT_EQ(second_input.input_params.multi_block_tables.size(), 2u);
   for (size_t index = 0; index < 2; ++index) {
     EXPECT_TRUE(
@@ -746,12 +733,7 @@ void expect_packed_sample_count_hint(bool is_multimodal) {
   ASSERT_TRUE(lazy.from_packed_proto(packed));
   EXPECT_EQ(lazy.input_host_sample_count, kUnknownPackedSampleCount);
   ForwardInput unpacked;
-  ASSERT_TRUE(detail::unpack_from_input_host_buffer(
-      lazy,
-      torch::Device(torch::kCPU),
-      torch::kFloat32,
-      unpacked,
-      /*materialize_device_buffer=*/false));
+  ASSERT_TRUE(detail::unpack_from_input_host_buffer(lazy, unpacked));
   EXPECT_EQ(unpacked.input_host_sample_count, 2);
 
   ForwardInput empty;
@@ -778,12 +760,7 @@ void expect_packed_sample_count_mismatch_rejected(bool is_multimodal) {
   EXPECT_DEATH(
       {
         ForwardInput unpacked;
-        detail::unpack_from_input_host_buffer(
-            lazy,
-            torch::Device(torch::kCPU),
-            torch::kFloat32,
-            unpacked,
-            /*materialize_device_buffer=*/false);
+        detail::unpack_from_input_host_buffer(lazy, unpacked);
       },
       "Packed sample count does not match the sampling sequence count");
 }
@@ -1030,11 +1007,8 @@ TEST(BatchPackedInputTest, PackedProtoLazyUnpackRestoresDoSample) {
   EXPECT_TRUE(lazy_input.runtime.input_host_buffer_has_layout);
 
   ForwardInput unpacked_input;
-  ASSERT_TRUE(detail::unpack_from_input_host_buffer(lazy_input,
-                                                    torch::Device(torch::kCPU),
-                                                    torch::kFloat32,
-                                                    unpacked_input,
-                                                    false));
+  ASSERT_TRUE(
+      detail::unpack_from_input_host_buffer(lazy_input, unpacked_input));
   EXPECT_EQ(unpacked_input.sampling_params.sampling_mode(),
             SamplingMode::RANDOM);
   ASSERT_TRUE(unpacked_input.sampling_params.logits_indices().defined());

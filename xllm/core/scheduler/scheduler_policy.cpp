@@ -45,17 +45,9 @@ inline size_t maybe_align_cp_chunk_tokens(size_t num_tokens,
                                           int32_t kv_split_size,
                                           int32_t logical_block_size,
                                           size_t remaining_in_seq) {
-  if (kv_split_size <= 1) {
-    return num_tokens;
-  }
-  if (logical_block_size <= 0 || num_tokens == 0) {
-    return num_tokens;
-  }
-  if (num_tokens >= remaining_in_seq) {
-    return num_tokens;
-  }
   const size_t kv_term = static_cast<size_t>(logical_block_size);
-  if (num_tokens < kv_term) {
+  if (kv_split_size <= 1 || num_tokens >= remaining_in_seq ||
+      num_tokens < kv_term) {
     return num_tokens;
   }
   return (num_tokens / kv_term) * kv_term;

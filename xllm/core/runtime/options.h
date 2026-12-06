@@ -90,9 +90,6 @@ class Options {
 
   PROPERTY(int32_t, speculative_suffix_max_cached_requests) = -1;
 
-  // enable speculative decode
-  PROPERTY(bool, enable_speculative_decode) = false;
-
   PROPERTY(bool, enable_mtp_draft_body_tp1) = false;
 
   PROPERTY(bool, is_draft_engine) = false;

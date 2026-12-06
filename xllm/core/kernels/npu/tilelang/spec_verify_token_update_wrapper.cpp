@@ -20,7 +20,6 @@ limitations under the License.
 #include <array>
 #include <cstdint>
 #include <limits>
-#include <utility>
 
 #include "core/kernels/npu/tilelang/dispatch_registry.h"
 #include "core/kernels/npu/tilelang/tilelang_ops_api.h"
@@ -46,13 +45,10 @@ void check_tokens(const torch::Tensor& tokens, torch::ScalarType dtype) {
 
 }  // namespace
 
-bool has_spec_verify_token_update_specialization(int64_t spec_width) {
-  if (spec_width <= 0 || !std::in_range<int32_t>(spec_width)) {
-    return false;
-  }
-  const auto specialization = make_spec_verify_token_update_specialization(
-      SpecVerifyTokenUpdateSpecWidth{static_cast<int32_t>(spec_width)});
-  return find_spec_verify_token_update_kernel_entry(specialization) != nullptr;
+bool has_decode_token_update_kernel(int32_t q_len) {
+  return find_spec_verify_token_update_kernel_entry(
+             make_spec_verify_token_update_specialization(
+                 SpecVerifyTokenUpdateSpecWidth{q_len})) != nullptr;
 }
 
 void spec_verify_token_update(const torch::Tensor& base_tokens,

@@ -42,7 +42,6 @@ limitations under the License.
 #include "core/framework/config/model_config.h"
 #include "core/framework/model/aux_hidden_capture.h"
 #include "core/framework/model/seq_lens.h"
-#include "core/framework/speculative/draft_extend_input.h"
 #include "core/util/tensor_helper.h"
 #include "runtime/forward_params.h"
 #include "runtime/llm_worker_impl.h"
@@ -241,7 +240,7 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_empty(
     // Sync the target forward before its staged input can be reused.
     compute_stream_->synchronize();
     if (output.has_value()) {
-      clear_all_output_embeddings(output.value());
+      output->sample_output.clear_embeddings();
     }
     return output;
   }
@@ -265,7 +264,7 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_empty(
           *impl_, validate_input, target_forward_input, prepare_stream_.get())
           .value();
   compute_stream_->synchronize();
-  clear_all_output_embeddings(output);
+  output.sample_output.clear_embeddings();
   return output;
 }
 
@@ -344,9 +343,9 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_prefill(
   }
 
   if (input.sampling_params.num_sample_seqs() > 0) {
-    prepare_first_draft_inputs(*embedding_cache_, input, output);
+    this->write_target_prefill_context(input, output);
   } else {
-    clear_all_output_embeddings(output);
+    output.sample_output.clear_embeddings();
   }
 
   return finalize_step_output(std::move(output));
@@ -354,15 +353,15 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_prefill(
 
 std::optional<ForwardOutput> DFlashWorkerImpl::step_decode(
     const ForwardInput& raw_input) {
-  ForwardInput input = raw_input.clone();
-
   CHECK(embedding_cache_ != nullptr)
       << "DFlash embedding cache is not allocated";
-
-  std::vector<EmbeddingCache::DecodeState> last_states =
-      embedding_cache_->read_decode_states(
-          input.input_params.embedding.embedding_ids,
-          input.input_params.embedding.request_ids);
+  const auto& params = raw_input.input_params;
+  CHECK_EQ(params.embedding.embedding_ids.size(),
+           static_cast<size_t>(params.meta.num_sequences))
+      << "DFlash decode embedding ids must match sequence count";
+  const auto last_states = embedding_cache_->read_decode_states(
+      params.embedding.embedding_ids, params.embedding.request_ids);
+  ForwardInput input = raw_input.clone();
   update_decode_step_input(input, last_states);
   c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();
   if (input.sampling_params.min_token_positions().defined()) {
@@ -470,7 +469,6 @@ std::optional<ForwardOutput> DFlashWorkerImpl::finalize_verify(
       DecodeTokenInput token_input;
       token_input.req_id = seq_id;
       token_input.position_offset = token_idx;
-      token_input.append_token = false;
       append_decode_token(batch_ctx, token_input, block_size, buf);
       accepted_idxes.emplace_back(row_offset + token_idx);
     }
@@ -583,7 +581,7 @@ void DFlashWorkerImpl::prepare_query_inputs(ForwardInput& query_input) {
     const int32_t num_logits = num_requests * num_speculative_tokens;
     const auto& draft_query_indices = draft_logits_indices_.get(
         num_logits, [&]() { return build_draft_logits_indices(num_requests); });
-    build_decode_input(query_input, buf, device_);
+    build_decode_input(query_input, buf);
     sampling.logits_indices() = draft_query_indices;
   }
   if (query_input.skip_sampling_for_logits_only) {

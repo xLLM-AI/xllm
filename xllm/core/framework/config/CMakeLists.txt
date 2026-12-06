@@ -36,6 +36,7 @@ cc_library(
     dit_config.cpp
     eplb_config.cpp
     execution_config.cpp
+    help_formatter.cpp
     kernel_config.cpp
     kv_cache_store_config.cpp
     load_config.cpp

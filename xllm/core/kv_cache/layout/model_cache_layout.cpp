@@ -286,7 +286,9 @@ std::vector<bool> resolve_indexer_cache_enabled_layers(const ModelArgs& args) {
 
 ModelCacheLayout::ModelCacheLayout(const ModelArgs& args,
                                    const CacheLayoutOptions& options)
-    : ModelCacheLayout(args, options, /*geometry_only=*/false) {}
+    : ModelCacheLayout(args,
+                       options,
+                       /*geometry_only=*/false) {}
 
 ModelCacheLayout ModelCacheLayout::for_storage(
     const ModelArgs& args,
@@ -321,28 +323,27 @@ ModelCacheLayout::ModelCacheLayout(const ModelArgs& args,
       compress_ratios_(args.compress_ratios()),
       kv_source_layer_ids_(args.kv_source_layer_ids()),
       budget_sliding_window_(args.sliding_window()) {
+  CHECK_GT(options.world_size, 0) << "world_size must be positive";
 #if defined(USE_NPU)
   use_npu_nz_layout_ = use_npu_nz_kv_cache_layout(args.model_type());
 #endif
-  CHECK_GT(options.world_size, 0) << "world_size must be positive";
   n_local_kv_heads_ = options.n_local_kv_heads.value_or(std::max<int64_t>(
       1, args.n_kv_heads().value_or(args.n_heads()) / options.world_size));
+  const bool has_linear_heads =
+      enable_linear_attention_ && args.linear_num_value_heads() > 0;
   n_local_linear_k_heads_ = options.n_local_linear_k_heads.value_or(
-      has_linear_attention_layers(args) && args.linear_num_value_heads() > 0
+      has_linear_heads
           ? std::max<int64_t>(1,
                               args.linear_num_key_heads() / options.world_size)
           : 0);
   n_local_linear_v_heads_ = options.n_local_linear_v_heads.value_or(
-      has_linear_attention_layers(args) && args.linear_num_value_heads() > 0
+      has_linear_heads
           ? std::max<int64_t>(
                 1, args.linear_num_value_heads() / options.world_size)
           : 0);
-  CHECK_GT(block_size_, 0) << "block_size must be positive";
   if (!geometry_only) {
-    CHECK_GT(kv_split_size_, 0) << "Effective KV split must be positive";
     CHECK_GT(num_layers_, 0);
     CHECK_LE(num_layers_, std::numeric_limits<int32_t>::max());
-    CHECK_LE(block_size_ * kv_split_size_, std::numeric_limits<int32_t>::max());
   }
   full_layers_.reserve(static_cast<size_t>(num_layers_));
   linear_layers_.reserve(static_cast<size_t>(num_layers_));
@@ -522,7 +523,6 @@ void ModelCacheLayout::initialize_storage_geometry(const ModelArgs& args) {
     key_block_shape_ = {block_size_, 1, packed_width};
     value_block_shape_ = key_block_shape_;
   } else if (enable_mla_) {
-#if defined(USE_NPU)
     if (use_npu_nz_layout_) {
       constexpr int64_t kNzAlignment = 16;
       key_block_shape_ = {
@@ -537,9 +537,7 @@ void ModelCacheLayout::initialize_storage_geometry(const ModelArgs& args) {
             block_size_,
             kNzAlignment};
       }
-    } else
-#endif
-    {
+    } else {
       key_block_shape_ = {block_size_, 1, args.kv_lora_rank()};
       if (args.qk_rope_head_dim() > 0) {
         value_block_shape_ =
@@ -636,18 +634,20 @@ void ModelCacheLayout::initialize_costs(const ModelArgs& args,
           mla_packed_c8_row_bytes(args.kv_lora_rank(), args.qk_rope_head_dim());
     } else {
 #if defined(USE_NPU)
-      if ((args.model_type() == "deepseek_v3" ||
-           args.model_type() == "deepseek_v3_mtp") &&
-          options.enable_prefix_cache) {
+      const bool use_nz_prefix_cache =
+          is_deepseek_v3_family(args.model_type()) &&
+          options.enable_prefix_cache;
+#else
+      constexpr bool use_nz_prefix_cache = false;
+#endif
+      if (use_nz_prefix_cache) {
         constexpr int64_t kNzAlignment = 16;
         slot_size_ =
             cache_dtype_size *
             ((args.kv_lora_rank() + kNzAlignment - 1) / kNzAlignment +
              (args.qk_rope_head_dim() + kNzAlignment - 1) / kNzAlignment) *
             kNzAlignment;
-      } else
-#endif
-      {
+      } else {
         slot_size_ =
             cache_dtype_size * (args.kv_lora_rank() + args.qk_rope_head_dim());
       }

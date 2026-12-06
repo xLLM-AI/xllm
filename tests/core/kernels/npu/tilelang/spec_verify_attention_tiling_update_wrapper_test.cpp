@@ -16,7 +16,6 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include <torch/torch.h>
 
-#include <limits>
 #include <vector>
 
 #include "core/kernels/npu/tilelang/tilelang_ops_api.h"
@@ -40,10 +39,9 @@ class TileLangSpecVerifyAttentionTilingUpdateTest : public ::testing::Test {
  protected:
   torch::Tensor run_update(
       const std::vector<int32_t>& kv_seq_lens,
-      int64_t spec_width,
-      int64_t block_size,
-      int64_t max_kv_seq_len,
-      int64_t kv_split_core_count,
+      int32_t block_size,
+      int32_t max_kv_seq_len,
+      uint32_t kv_split_core_count,
       const PagedAttentionTilingLayout& layout = atb_v1_layout()) const {
     torch::Tensor tiling_data = torch::full({layout.buffer_words}, -1, i32_);
     tiling_data[layout.kv_split_core_count_offset] = kv_split_core_count;
@@ -51,7 +49,6 @@ class TileLangSpecVerifyAttentionTilingUpdateTest : public ::testing::Test {
     spec_verify_attention_tiling_update(kv_seq_lens_tensor,
                                         tiling_data,
                                         layout,
-                                        spec_width,
                                         block_size,
                                         max_kv_seq_len,
                                         kv_split_core_count);
@@ -74,35 +71,18 @@ class TileLangSpecVerifyAttentionTilingUpdateTest : public ::testing::Test {
       torch::TensorOptions().dtype(torch::kInt32).device(device_);
 };
 
-TEST_F(TileLangSpecVerifyAttentionTilingUpdateTest,
-       ReportsCompiledWidthsAndRuntimeBlockSizes) {
-  for (const int64_t spec_width : {4, 5, 6}) {
-    for (const int64_t block_size : {7, 16, 32, 48, 64, 128, 256}) {
-      EXPECT_TRUE(has_spec_verify_attention_tiling_update_specialization(
-          spec_width, block_size));
-      EXPECT_EQ(
-          has_spec_verify_graph_update_specialization(spec_width, block_size),
-          block_size % custom_paged_attention_block_alignment() == 0);
-    }
-  }
-  for (const int64_t spec_width : {3, 7}) {
-    EXPECT_FALSE(has_spec_verify_attention_tiling_update_specialization(
-        spec_width, /*block_size=*/128));
-    EXPECT_FALSE(has_spec_verify_graph_update_specialization(
-        spec_width, /*block_size=*/128));
-  }
-  EXPECT_FALSE(has_spec_verify_attention_tiling_update_specialization(
-      /*spec_width=*/0, /*block_size=*/128));
-  EXPECT_FALSE(has_spec_verify_attention_tiling_update_specialization(
-      /*spec_width=*/4, /*block_size=*/0));
-  EXPECT_FALSE(has_spec_verify_attention_tiling_update_specialization(
-      std::numeric_limits<int64_t>::max(), /*block_size=*/128));
+TEST(SpecVerifyGraphUpdateTest, RequiresTokenWidthAndBlockAlignment) {
+  EXPECT_TRUE(supports_acl_graph_speculative_verify_replay(
+      /*q_len=*/4, /*block_size=*/16));
+  EXPECT_FALSE(supports_acl_graph_speculative_verify_replay(
+      /*q_len=*/4, /*block_size=*/7));
+  EXPECT_FALSE(supports_acl_graph_speculative_verify_replay(
+      /*q_len=*/7, /*block_size=*/16));
 }
 
 TEST_F(TileLangSpecVerifyAttentionTilingUpdateTest, UpdatesDynamicKvLengths) {
-  const std::vector<int32_t> kv_seq_lens = {125, 126, 127, 128, 129, 190};
+  const std::vector<int32_t> kv_seq_lens = {125, 126, 127, 128, 129, 130, 190};
   const torch::Tensor result = run_update(kv_seq_lens,
-                                          /*spec_width=*/6,
                                           /*block_size=*/128,
                                           /*max_kv_seq_len=*/190,
                                           /*kv_split_core_count=*/2);
@@ -115,37 +95,9 @@ TEST_F(TileLangSpecVerifyAttentionTilingUpdateTest, UpdatesDynamicKvLengths) {
 }
 
 TEST_F(TileLangSpecVerifyAttentionTilingUpdateTest,
-       SupportsMtp3ThroughMtp5Widths) {
-  struct WidthCase {
-    const char* name;
-    int64_t spec_width;
-    std::vector<int32_t> kv_seq_lens;
-    int32_t expected_max_kv_seq_len;
-    int32_t expected_split_length;
-  };
-  const std::vector<WidthCase> test_cases = {
-      {"mtp3", 4, {125, 126, 127, 128}, 128, 128},
-      {"mtp4", 5, {125, 126, 127, 128, 129}, 129, 256},
-      {"mtp5", 6, {125, 126, 127, 128, 129, 130}, 130, 256},
-  };
-
-  for (const WidthCase& test_case : test_cases) {
-    SCOPED_TRACE(test_case.name);
-    const torch::Tensor result = run_update(test_case.kv_seq_lens,
-                                            test_case.spec_width,
-                                            /*block_size=*/128,
-                                            test_case.expected_max_kv_seq_len,
-                                            /*kv_split_core_count=*/1);
-    EXPECT_EQ(result[22].item<int32_t>(), test_case.expected_max_kv_seq_len);
-    EXPECT_EQ(result[23].item<int32_t>(), test_case.expected_split_length);
-    expect_rows(result, test_case.kv_seq_lens, atb_v1_layout());
-  }
-}
-
-TEST_F(TileLangSpecVerifyAttentionTilingUpdateTest,
        SupportsRuntimeKvCacheBlockSizes) {
   struct BlockSizeCase {
-    int64_t block_size;
+    int32_t block_size;
     int32_t expected_split_length;
   };
   const std::vector<BlockSizeCase> test_cases = {
@@ -162,7 +114,6 @@ TEST_F(TileLangSpecVerifyAttentionTilingUpdateTest,
   for (const BlockSizeCase& test_case : test_cases) {
     SCOPED_TRACE(::testing::Message() << "block_size=" << test_case.block_size);
     const torch::Tensor result = run_update(kv_seq_lens,
-                                            /*spec_width=*/4,
                                             test_case.block_size,
                                             /*max_kv_seq_len=*/190,
                                             /*kv_split_core_count=*/2);
@@ -174,7 +125,6 @@ TEST_F(TileLangSpecVerifyAttentionTilingUpdateTest,
 TEST_F(TileLangSpecVerifyAttentionTilingUpdateTest,
        PreservesTemplateKvCorePartitioning) {
   const torch::Tensor result = run_update({5022, 5023, 5024, 5025},
-                                          /*spec_width=*/4,
                                           /*block_size=*/128,
                                           /*max_kv_seq_len=*/5025,
                                           /*kv_split_core_count=*/6);
@@ -189,7 +139,6 @@ TEST_F(TileLangSpecVerifyAttentionTilingUpdateTest,
   const std::vector<int32_t> kv_seq_lens = {
       125, 126, 127, 128, 205, 206, 207, 208};
   const torch::Tensor result = run_update(kv_seq_lens,
-                                          /*spec_width=*/4,
                                           /*block_size=*/128,
                                           /*max_kv_seq_len=*/208,
                                           /*kv_split_core_count=*/2);
@@ -211,7 +160,6 @@ TEST_F(TileLangSpecVerifyAttentionTilingUpdateTest,
                                           /*tiling_key=*/7};
   const std::vector<int32_t> kv_seq_lens = {301, 302, 303, 350};
   const torch::Tensor result = run_update(kv_seq_lens,
-                                          /*spec_width=*/4,
                                           /*block_size=*/48,
                                           /*max_kv_seq_len=*/350,
                                           /*kv_split_core_count=*/2,

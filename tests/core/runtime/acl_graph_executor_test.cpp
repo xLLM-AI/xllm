@@ -949,7 +949,6 @@ TEST(AclGraphPersistentParamTest, SpecVerifyMetadataUsesTokenCapacity) {
   options.max_seqs_per_batch(10);
   options.max_tokens_per_batch(64);
   options.num_speculative_tokens(2);
-  options.enable_speculative_decode(true);
   options.is_draft_engine(false);
 
   const torch::Device device("npu:0");
@@ -1012,7 +1011,6 @@ TEST_P(HybridSpecVerifyPaddingTest, MetadataCoversBucketPadding) {
   options.max_seqs_per_batch(4);
   options.max_tokens_per_batch(64);
   options.num_speculative_tokens(kSpecWidth - 1);
-  options.enable_speculative_decode(true);
   options.is_draft_engine(false);
 
   const torch::Device device("npu:0");
@@ -1116,7 +1114,6 @@ TEST(AclGraphPersistentParamTest,
   options.max_seqs_per_batch(4);
   options.max_tokens_per_batch(16);
   options.num_speculative_tokens(kSpecWidth - 1);
-  options.enable_speculative_decode(true);
   options.is_draft_engine(false);
 
   const torch::Device device("npu:0");
@@ -1339,7 +1336,6 @@ TEST(AclGraphPersistentParamTest, SpecVerifyGraphUpdateSupportsRuntimeBatch) {
   options.max_seqs_per_batch(4);
   options.max_tokens_per_batch(16);
   options.num_speculative_tokens(kSpecWidth - 1);
-  options.enable_speculative_decode(true);
   options.is_draft_engine(false);
 
   const torch::Device device("npu:0");
@@ -1426,19 +1422,6 @@ TEST(AclGraphPersistentParamTest, SpecVerifyGraphUpdateSupportsRuntimeBatch) {
   EXPECT_TRUE(
       torch::equal(persistent_param.persistent_positions(kNumTokens).cpu(),
                    positions.cpu()));
-}
-
-TEST(AclGraphExecutorHybridTest, KvCacheSupportsLinearOnlyLayers) {
-  auto conv_cache = torch::zeros({4, 32, 3}, torch::dtype(torch::kFloat32));
-  auto ssm_cache = torch::zeros({4, 8, 64, 64}, torch::dtype(torch::kFloat32));
-  KVCache linear_only_cache(
-      LinearAttentionKVCacheTensors{conv_cache, ssm_cache});
-
-  EXPECT_FALSE(linear_only_cache.empty());
-  EXPECT_TRUE(linear_only_cache.get_conv_cache().defined());
-  EXPECT_TRUE(linear_only_cache.get_ssm_cache().defined());
-  EXPECT_FALSE(linear_only_cache.get_k_cache().defined());
-  EXPECT_FALSE(linear_only_cache.get_v_cache().defined());
 }
 
 TEST(AclGraphPersistentParamTest, DecodeUpdatesEplbMaskWithoutSpecAttention) {

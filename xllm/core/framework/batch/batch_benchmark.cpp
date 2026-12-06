@@ -94,7 +94,7 @@ namespace {
 // local resolves to the deprecated one. Sinking the value into a non-const
 // parameter first selects the supported overload.
 template <typename T>
-inline BENCHMARK_ALWAYS_INLINE void do_not_optimize(T value) {
+[[gnu::always_inline]] inline void do_not_optimize(T value) {
   benchmark::DoNotOptimize(value);
 }
 
@@ -361,7 +361,6 @@ void BM_ForwardInput_FromPackedProto(benchmark::State& state) {
   const ForwardInput forward_input = build_decode_forward_input(batch_size);
   proto::PackedForwardInput packed_input;
   CHECK(forward_input.to_packed_proto(&packed_input));
-  const torch::Device cpu(torch::kCPU);
 
   for (auto _ : state) {
     // WorkerService::ExecuteLLMModel: proto -> lazily unpacked ForwardInput
@@ -371,12 +370,8 @@ void BM_ForwardInput_FromPackedProto(benchmark::State& state) {
     // ... which the worker materialises into individual host tensors before
     // the (device-only, not benchmarked) H2D copy.
     ForwardInput unpacked_input;
-    const bool ok = detail::unpack_from_input_host_buffer(
-        lazy_input,
-        cpu,
-        torch::kFloat32,
-        unpacked_input,
-        /*materialize_device_buffer=*/false);
+    const bool ok =
+        detail::unpack_from_input_host_buffer(lazy_input, unpacked_input);
     do_not_optimize(ok);
     do_not_optimize(unpacked_input.token_ids.data_ptr());
   }

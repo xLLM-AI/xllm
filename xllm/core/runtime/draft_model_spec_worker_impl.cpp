@@ -257,7 +257,7 @@ bool DraftModelSpecWorkerImpl::init_model(const std::string& model_weights_path,
   }
   if (impl_->get_status() == WorkerImpl::Status::LOADED) {
     context_ = impl_->context_;
-    target_verify_mode_ = mtp_async::classify_target_spec_verify_mode(
+    target_verify_mode_ = SpeculativeConfig::classify_target_spec_verify_mode(
         context_.get_model_args().model_type(),
         ModelConfig::is_python_model_impl(context_.get_model_impl()));
   }
@@ -602,6 +602,29 @@ std::vector<int32_t> DraftModelSpecWorkerImpl::read_accepted_prefix_lengths(
   return std::vector<int32_t>(params.meta.num_sequences, /*value=*/1);
 }
 
+void DraftModelSpecWorkerImpl::write_target_prefill_context(
+    const ForwardInput& input,
+    ForwardOutput& output) {
+  c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();
+  auto& sample = output.sample_output;
+  if (!output.next_tokens_host.defined()) {
+    CHECK(sample.next_tokens.defined() && sample.next_tokens.dim() == 1)
+        << "prefill target tokens must be a 1D tensor";
+    output.next_tokens_host =
+        to_cpu_contiguous(sample.next_tokens, /*dtype=*/torch::kInt64);
+  }
+  const torch::Tensor& sample_hidden_states = sample.selected_embeddings;
+  embedding_cache_->write_prefill_target_context(
+      input.input_params.embedding.embedding_ids,
+      input.input_params.embedding.request_ids,
+      tensor_slice<int64_t>(output.next_tokens_host),
+      sample_hidden_states,
+      input.sampling_params.logits_indices(),
+      input.host_positions());
+  sample.embeddings = sample_hidden_states.detach();
+  sample.selected_embeddings = torch::Tensor();
+}
+
 int32_t DraftModelSpecWorkerImpl::logical_block_size() const {
   return options_.block_size() * parallel_args_.kv_split_size_effective();
 }
@@ -610,13 +633,10 @@ void DraftModelSpecWorkerImpl::update_decode_step_input(
     ForwardInput& input,
     const std::vector<EmbeddingCache::DecodeState>& last_states) const {
   const bool enable_cache_correction = this->enable_schedule_overlap();
-  const bool chunked_verify =
-      target_verify_mode_ != mtp_async::TargetSpecVerifyMode::GENERIC;
+  const bool chunked_verify = target_verify_mode_ != TargetVerifyMode::GENERIC;
   const bool positions_decoupled =
       !impl_->context_.get_model_args().rope_scaling_mrope_section().empty();
   const int32_t num_sequences = input.input_params.meta.num_sequences;
-  CHECK_EQ(last_states.size(), static_cast<std::size_t>(num_sequences))
-      << "decode context state count mismatch";
 
   std::vector<int32_t> token_ids_vec;
   std::vector<int32_t> positions_vec;
@@ -641,12 +661,10 @@ void DraftModelSpecWorkerImpl::update_decode_step_input(
   for (int32_t seq_id = 0; seq_id < num_sequences; ++seq_id) {
     const EmbeddingCache::DecodeState& state = last_states[seq_id];
     const int32_t input_token_id = input_token_ids[seq_id];
-    const bool input_is_fake_token = input_token_id < 0;
     const bool rewrite_fake_token =
-        enable_cache_correction && input_is_fake_token;
-    const bool use_cache_correction = rewrite_fake_token && state.valid;
+        enable_cache_correction && input_token_id < 0;
     const int32_t position_offset =
-        use_cache_correction ? state.position_offset : 0;
+        rewrite_fake_token && state.valid ? state.position_offset : 0;
     int32_t current_position = input_positions[seq_id] + position_offset;
     int32_t current_kv_len =
         input.input_params.attention.host.kv_seq_lens[seq_id] + position_offset;

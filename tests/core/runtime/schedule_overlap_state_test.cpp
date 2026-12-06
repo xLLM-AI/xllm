@@ -44,9 +44,7 @@ TEST(ScheduleOverlapStateTest, ConsumedOutputRemainsAvailableForContinuation) {
   ForwardOutput consumed = state.consume();
   ASSERT_TRUE(consumed.sample_output.next_tokens.defined());
   EXPECT_EQ(consumed.sample_output.next_tokens.item<int64_t>(), 7);
-  EXPECT_TRUE(state.has_tokens());
   EXPECT_TRUE(state.prior_output().sample_output.next_tokens.defined());
-  EXPECT_EQ(state.request_ids(), (std::vector<std::string>{"request"}));
   EXPECT_EQ(state.sample_sequence_ids(),
             (std::vector<std::string>{"sequence"}));
 
@@ -55,7 +53,6 @@ TEST(ScheduleOverlapStateTest, ConsumedOutputRemainsAvailableForContinuation) {
   consumed = state.consume();
   EXPECT_EQ(consumed.sample_output.next_tokens.item<int64_t>(), 9);
   EXPECT_EQ(state.prior_output().sample_output.next_tokens.item<int64_t>(), 9);
-  EXPECT_EQ(state.request_ids(), (std::vector<std::string>{"next_request"}));
   EXPECT_EQ(state.sample_sequence_ids(),
             (std::vector<std::string>{"next_sequence"}));
 }
@@ -75,7 +72,6 @@ TEST(ScheduleOverlapStateTest, MissingRequestIdsPreserveLegacyContinuation) {
                              /*retain_tokenless_output=*/false);
   ASSERT_TRUE(state.record(token_output(7), {}, {"sequence"}));
   EXPECT_TRUE(state.can_reuse_tokens({"request"}));
-  EXPECT_TRUE(state.can_reuse_tokens({}));
 
   ASSERT_TRUE(state.record(token_output(9), {"request"}, {"sequence"}));
   EXPECT_TRUE(state.can_reuse_tokens({}));
@@ -87,8 +83,6 @@ TEST(ScheduleOverlapStateTest, RequestChurnRetainsMatchingContinuation) {
   ASSERT_TRUE(state.record(
       token_output(7), {"", "old_request", "retained_request"}, {"sequence"}));
   EXPECT_TRUE(state.can_reuse_tokens({"", "new_request", "retained_request"}));
-  EXPECT_TRUE(state.can_reuse_tokens(
-      {"new_request", "new_request", "retained_request"}));
   EXPECT_FALSE(state.can_reuse_tokens({"", "new_request", "other_request"}));
 }
 
@@ -119,7 +113,6 @@ TEST(ScheduleOverlapStateTest,
   ASSERT_EQ(next_status, std::future_status::ready);
   ASSERT_TRUE(next_record.get());
   EXPECT_EQ(state.prior_output().sample_output.next_tokens.item<int64_t>(), 9);
-  EXPECT_EQ(state.request_ids(), (std::vector<std::string>{"next_request"}));
   EXPECT_EQ(state.sample_sequence_ids(),
             (std::vector<std::string>{"next_sequence"}));
 }
@@ -131,14 +124,12 @@ TEST(ScheduleOverlapStateTest, EmptyPublicationClearsPriorContinuation) {
     ASSERT_TRUE(
         state.record(token_output(7), {"prior_request"}, {"prior_sequence"}));
     (void)state.consume();
-    ASSERT_TRUE(state.has_tokens());
+    ASSERT_TRUE(state.prior_output().sample_output.next_tokens.defined());
     ASSERT_TRUE(state.record(std::nullopt, {"request"}, {"sequence"}));
 
     const ForwardOutput consumed = state.consume();
     EXPECT_FALSE(consumed.sample_output.next_tokens.defined());
-    EXPECT_FALSE(state.has_tokens());
     EXPECT_FALSE(state.prior_output().sample_output.next_tokens.defined());
-    EXPECT_TRUE(state.request_ids().empty());
     EXPECT_TRUE(state.sample_sequence_ids().empty());
   }
 }
@@ -168,8 +159,7 @@ TEST(ScheduleOverlapStateTest, FiltersOrdinaryTokenlessOutputFromPublication) {
   const ForwardOutput consumed = state.consume();
   EXPECT_FALSE(consumed.expert_load_data.defined());
   EXPECT_EQ(consumed.prepared_token, -1);
-  EXPECT_FALSE(state.has_tokens());
-  EXPECT_TRUE(state.request_ids().empty());
+  EXPECT_FALSE(state.prior_output().sample_output.next_tokens.defined());
   EXPECT_TRUE(state.sample_sequence_ids().empty());
 }
 
@@ -187,7 +177,6 @@ TEST(ScheduleOverlapStateTest, RetainsTokenlessOutputWhenRequested) {
   EXPECT_TRUE(torch::equal(consumed.expert_load_data,
                            torch::tensor({3, 5}, torch::kInt64)));
   EXPECT_EQ(consumed.prepared_token, 11);
-  EXPECT_EQ(state.request_ids(), (std::vector<std::string>{"request"}));
   EXPECT_EQ(state.sample_sequence_ids(),
             (std::vector<std::string>{"sequence"}));
 }
@@ -251,10 +240,8 @@ TEST(ScheduleOverlapStateTest,
     EXPECT_FALSE(
         state.record(token_output(9), {"new_request"}, {"new_sequence"}));
 
-    EXPECT_TRUE(state.has_tokens());
     EXPECT_EQ(state.prior_output().sample_output.next_tokens.item<int64_t>(),
               7);
-    EXPECT_EQ(state.request_ids(), (std::vector<std::string>{"prior_request"}));
     EXPECT_EQ(state.sample_sequence_ids(),
               (std::vector<std::string>{"prior_sequence"}));
     EXPECT_FALSE(weak_owner.expired());

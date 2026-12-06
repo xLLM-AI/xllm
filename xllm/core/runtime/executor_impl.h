@@ -38,7 +38,6 @@ class ProcessGroup;
 struct SpecVerifyGraphTaskSignal {
   int64_t linear_state_id = 0;
   int64_t num_accepted_tokens = 1;
-  int64_t spec_width = 0;
   int64_t block_table_width = 0;
   int64_t max_kv_seq_len = 0;
 };

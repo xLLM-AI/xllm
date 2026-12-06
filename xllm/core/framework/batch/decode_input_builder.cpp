@@ -16,6 +16,7 @@ limitations under the License.
 #include "core/framework/batch/decode_input_builder.h"
 
 #include <glog/logging.h>
+#include <torch/torch.h>
 
 #include <limits>
 
@@ -99,6 +100,7 @@ void prepare_decode_buffers(DecodeBuildBuffers& buffers,
                             bool emit_kv_len,
                             bool emit_block_tables,
                             bool emit_token) {
+  buffers.emit_token_ = emit_token;
   buffers.emit_kv_len = emit_kv_len;
   buffers.emit_block_tables = emit_block_tables;
   buffers.build_execution_batch = ctx.build_execution_batch;
@@ -151,35 +153,31 @@ void append_decode_token(const DecodeBatchContext& ctx,
   CHECK_GE(model_position, 0) << "invalid decode model position";
   CHECK_GE(cache_position, 0) << "invalid decode cache position";
 
-  Slice<int32_t> flat_block_table_slice;
-  int32_t cache_slot = 0;
-  if (!ctx.multi_block_tables.empty()) {
-    flat_block_table_slice =
-        ctx.multi_block_tables.front()[static_cast<size_t>(token_input.req_id)];
+  const size_t request_id = static_cast<size_t>(token_input.req_id);
+  const size_t request_stride = static_cast<size_t>(ctx.block_table_stride);
+  const size_t request_offset = request_id * request_stride;
+  const bool use_ring_table = !ctx.multi_block_tables.empty();
+  const Slice<int32_t> flat_block_table_slice =
+      use_ring_table ? ctx.multi_block_tables.front()[request_id]
+                     : ctx.block_tables.slice(request_offset,
+                                              request_offset + request_stride);
+  int32_t cache_slot;
+  if (token_input.cache_slot_override) {
+    cache_slot = *token_input.cache_slot_override;
+  } else if (use_ring_table) {
     cache_slot = util::compute_slot_mapping</*Ring=*/true>(
         flat_block_table_slice, cache_position, block_size);
   } else {
-    const size_t request_stride = static_cast<size_t>(ctx.block_table_stride);
-    const size_t request_offset =
-        static_cast<size_t>(token_input.req_id) * request_stride;
-    flat_block_table_slice =
-        ctx.block_tables.slice(request_offset, request_offset + request_stride);
     cache_slot = util::compute_slot_mapping</*Ring=*/false>(
         flat_block_table_slice, cache_position, block_size);
   }
-  if (token_input.cache_slot_override) {
-    cache_slot = *token_input.cache_slot_override;
-  }
 
-  if (token_input.append_token) {
+  if (buf.emit_token_) {
     buf.out_token_ids.emplace_back(token_input.token_id);
   }
   buf.out_positions.emplace_back(model_position);
   buf.out_new_cache_slots.emplace_back(cache_slot);
   if (!ctx.shared_full_block_tables.empty()) {
-    const size_t request_stride = static_cast<size_t>(ctx.block_table_stride);
-    const size_t request_offset =
-        static_cast<size_t>(token_input.req_id) * request_stride;
     const Slice<int32_t> final_pages = ctx.shared_full_block_tables.slice(
         request_offset, request_offset + request_stride);
     // Padding rows and explicit padding overrides must not write the finite
@@ -212,7 +210,7 @@ void append_decode_token(const DecodeBatchContext& ctx,
     buf.out_kv_seq_lens.emplace_back(kv_seq_len);
   }
   if (buf.emit_block_tables) {
-    if (!ctx.multi_block_tables.empty()) {
+    if (use_ring_table) {
       for (size_t m = 0; m < ctx.multi_block_tables.size(); ++m) {
         const Slice<int32_t>& block_table_slice =
             ctx.multi_block_tables[m][token_input.req_id];
@@ -263,18 +261,25 @@ std::pair<int32_t, int32_t> resolve_token_with_position_offset(
 }
 
 void set_token_position_tensors(ForwardInput& input,
-                                const std::vector<int32_t>& token_ids,
-                                const std::vector<int32_t>& positions) {
-  input.runtime.device_tensors_ready = false;
-  input.token_ids_host = make_pinned_cpu_tensor(token_ids);
-  input.positions_host = make_pinned_cpu_tensor(positions);
-  input.token_ids = safe_to(input.token_ids_host,
-                            input.token_ids.options(),
-                            /*non_blocking=*/true);
+                                const DecodeBuildBuffers& buf) {
+  const auto& mrope_positions = buf.out_mrope_positions_;
+  if (mrope_positions.empty()) {
+    input.positions_host = make_pinned_cpu_tensor(buf.out_positions);
+  } else {
+    input.positions_host =
+        make_pinned_cpu_tensor(mrope_positions)
+            .view({3, static_cast<int64_t>(buf.out_positions.size())});
+  }
+  if (buf.emit_token_) {
+    input.token_ids_host = make_pinned_cpu_tensor(buf.out_token_ids);
+    input.token_ids = safe_to(input.token_ids_host,
+                              input.token_ids.options(),
+                              /*non_blocking=*/true);
+  }
   input.positions = safe_to(input.positions_host,
                             input.positions.options(),
                             /*non_blocking=*/true);
-  input.runtime.device_tensors_ready = true;
+  input.runtime.device_tensors_ready = buf.emit_token_;
 }
 
 DecodeBuildBuffers expand_decode_inputs(const ForwardInput& input,
@@ -381,12 +386,10 @@ void build_decode_metadata(Params& input_params, DecodeBuildBuffers& buf) {
 
 template void build_decode_metadata(ModelParams&, DecodeBuildBuffers&);
 
-void build_decode_input(ForwardInput& input,
-                        DecodeBuildBuffers& buf,
-                        const torch::Device& target_device) {
-  set_token_position_tensors(input, buf.out_token_ids, buf.out_positions);
+void build_decode_input(ForwardInput& input, DecodeBuildBuffers& buf) {
+  set_token_position_tensors(input, buf);
   build_decode_metadata(input.input_params, buf);
-  input.input_params.attention.rebuild_device_buffer(target_device);
+  input.input_params.attention.rebuild_device_buffer(input.positions.device());
 }
 
 }  // namespace xllm

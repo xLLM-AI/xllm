@@ -151,6 +151,9 @@ void ParallelConfig::initialize() {
   if (const auto& json_config = config::get_parsed_json_config()) {
     from_json(*json_config);
   }
+  CHECK_GT(cp_size_, 0) << "cp_size must be positive";
+  CHECK_GE(kv_split_size_, 0)
+      << "kv_split_size must be nonnegative; 0 follows cp_size";
 }
 
 }  // namespace xllm

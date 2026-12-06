@@ -17,7 +17,6 @@ limitations under the License.
 
 #include <algorithm>
 
-#include "common/global_flags.h"
 #include "core/common/types.h"
 #include "core/framework/batch/decode_input_builder.h"
 #include "core/framework/config/speculative_config.h"
@@ -43,16 +42,10 @@ void prepare_dummy_input(ForwardInput& input, const WorkerImpl& worker) {
     return;
   }
   const auto& options = worker.options();
-  const int32_t num_speculative_tokens = options.num_speculative_tokens();
-  int32_t query_width = num_speculative_tokens + 1;
-  if (options.is_draft_engine()) {
-    const auto& algorithm = options.speculative_algorithm();
-    if (SpeculativeConfig::is_dspark_algorithm(algorithm)) {
-      query_width = num_speculative_tokens;
-    } else if (SpeculativeConfig::is_eagle_family(algorithm)) {
-      query_width = 1;
-    }
-  }
+  const int32_t query_width = SpeculativeConfig::num_decode_tokens_per_req(
+      options.num_speculative_tokens(),
+      options.speculative_algorithm(),
+      options.is_draft_engine());
   if (query_width == 1 && input.token_ids.defined() &&
       input.token_ids.numel() != 0) {
     return;
@@ -270,7 +263,7 @@ std::optional<ForwardOutput> SpeculativeWorkerImpl::finalize_step_output(
     const std::vector<JsonObjectGrammarState>& json_object_states) const {
   if (!this->enable_schedule_overlap() && !this->is_driver() &&
       !this->options_.eplb_worker_config().enabled) {
-    return make_transfer_failure_output(std::move(output.failed_request_ids));
+    return std::nullopt;
   }
   if (verify_output) {
     return finalize_verify_output(
@@ -317,7 +310,7 @@ void SpeculativeWorkerImpl::prepare_validate_inputs(
           buf.out_token_ids.begin() + sequence_index * num_val_tokens + 1);
     }
   }
-  build_decode_input(validate_input, buf, device_);
+  build_decode_input(validate_input, buf);
 
   validate_input.sampling_params.logits_indices() =
       arange_indices(validate_input.token_ids.numel(), device_);

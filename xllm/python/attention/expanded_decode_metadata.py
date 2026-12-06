@@ -81,7 +81,7 @@ def resolve_expanded_decode_metadata(
     host_values = list(host_values_source) if host_values_source is not None else None
     if host_values is not None and len(host_values) != sequence_count:
         raise RuntimeError("expanded decode kv_seq_lens_host_values must contain one value per sequence")
-    if host_values and block_size > 0:
+    if host_values:
         if min(host_values) < 0:
             raise RuntimeError("expanded decode host KV lengths must be non-negative")
         if max(max(host_values), 1) > block_table.shape[1] * block_size:
@@ -97,7 +97,7 @@ def resolve_expanded_decode_metadata(
     if last_page_lens.device.type == "cpu":
         if not bool(torch.all(last_page_lens >= 1)):
             raise RuntimeError("expanded decode last-page lengths must be positive")
-        if block_size > 0 and not bool(torch.all(last_page_lens <= block_size)):
+        if not bool(torch.all(last_page_lens <= block_size)):
             raise RuntimeError("expanded decode last-page lengths must not exceed block size")
     return ExpandedDecodeMetadata(
         kv_seq_lens=kv_seq_lens.to(torch.int32),

@@ -68,6 +68,7 @@ class ScopedConfigValue final {
 
 struct ForwardObservation {
   torch::Tensor hidden_states;
+  torch::Tensor aux_hidden_states_;
   torch::Tensor logits;
   MtpTopkStatePtr mtp_topk_state;
   const SamplingParameters* sampling_params = nullptr;
@@ -111,6 +112,7 @@ class CompletionTestModel final : public CausalVLM {
       observation_->on_forward();
     }
     ModelOutput output;
+    output.aux_hidden_states = observation_->aux_hidden_states_;
     output.mtp_topk_state = observation_->mtp_topk_state;
     if (observation_->emit_hidden) {
       output.hidden_states = observation_->hidden_states;
@@ -336,7 +338,6 @@ class WorkerForwardCompletionTest
     options.backend(backend);
     options.enable_schedule_overlap(overlap_enabled);
     options.enable_graph(false);
-    options.enable_speculative_decode(false);
     Worker worker(parallel_args, device, options);
     Device execution_device(device);
     std::unique_ptr<Stream> stream = execution_device.get_stream_from_pool();
@@ -414,7 +415,6 @@ class WorkerForwardCompletionTest
     options.backend(backend);
     options.enable_schedule_overlap(std::get<2>(GetParam()));
     options.enable_graph(false);
-    options.enable_speculative_decode(false);
     Worker worker(parallel_args, device, options);
     Device execution_device(device);
     std::unique_ptr<Stream> stream = execution_device.get_stream_from_pool();
@@ -502,7 +502,6 @@ class WorkerForwardCompletionTest
     options.backend(backend)
         .enable_schedule_overlap(std::get<2>(GetParam()))
         .enable_graph(false)
-        .enable_speculative_decode(false)
         .enable_disagg_pd(true)
         .instance_role(InstanceRole::PREFILL)
         .block_size(4);
@@ -547,11 +546,8 @@ class WorkerForwardCompletionTest
     EXPECT_EQ(result.wait_for(std::chrono::milliseconds(50)),
               std::future_status::timeout);
     transfer->finish({});
-    std::optional<ForwardOutput> output = result.get();
+    result.get();
     EXPECT_EQ(stream->synchronize(), 0);
-    if (output.has_value()) {
-      EXPECT_TRUE(output->failed_request_ids.empty());
-    }
     EXPECT_EQ(transfer->calls(), 1);
     ASSERT_NE(transfer->synchronizer(), nullptr);
     EXPECT_EQ(transfer->synchronizer()->get_event_size(), 1u);
@@ -565,8 +561,10 @@ class WorkerForwardCompletionTest
                                      /*world_size=*/1,
                                      /*process_group=*/nullptr);
     runtime::Options options;
-    options.backend(backend).enable_graph(false).enable_schedule_overlap(
-        std::get<2>(GetParam()));
+    options.backend(backend)
+        .enable_graph(/*value=*/false)
+        .enable_schedule_overlap(std::get<2>(GetParam()))
+        .num_speculative_tokens(/*value=*/1);
     Worker worker(parallel_args, device, options);
     Device execution_device(device);
     auto stream = execution_device.get_stream_from_pool();
@@ -603,6 +601,26 @@ class WorkerForwardCompletionTest
     EXPECT_EQ(output->mtp_topk_state, observation->mtp_topk_state);
     EXPECT_TRUE(torch::equal(output->logits, observation->logits));
     EXPECT_FALSE(output->sample_output.next_tokens.defined());
+    EXPECT_EQ(output->sample_output.embeddings.data_ptr(),
+              output->selected_hidden.data_ptr());
+
+    {
+      auto guard = stream->set_stream_guard();
+      observation->aux_hidden_states_ =
+          torch::tensor({{11}, {12}, {13}}, input.token_ids.options());
+    }
+    input.input_params.meta.batch_forward_type = BatchForwardType::PREFILL;
+    input.return_selected_hidden = false;
+    output =
+        leaf.execute_no_sync_on_stream(input, *stream, std::get<1>(GetParam()));
+    ASSERT_EQ(stream->synchronize(), 0);
+    ASSERT_TRUE(output.has_value());
+    EXPECT_FALSE(output->selected_hidden.defined());
+    EXPECT_EQ(output->sample_output.embeddings.data_ptr(),
+              observation->aux_hidden_states_.data_ptr());
+    EXPECT_TRUE(torch::equal(
+        output->sample_output.selected_embeddings.to(/*device=*/torch::kCPU),
+        torch::tensor({{13}, {11}, {12}}, /*options=*/torch::kInt32)));
   }
 
  private:

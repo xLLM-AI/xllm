@@ -35,18 +35,16 @@ EmbeddingCache::EmbeddingCache(int32_t total_nums, Retention retention)
 void EmbeddingCache::write_prefill_target_context(
     const std::vector<int32_t>& ids,
     const std::vector<std::string>& request_ids,
-    const torch::Tensor& next_tokens,
+    Slice<int64_t> next_tokens,
     const torch::Tensor& embeddings,
     const torch::Tensor& logits_indices,
     const torch::Tensor& target_positions) {
-  CHECK(next_tokens.defined()) << "prefill target tokens are undefined";
   CHECK(embeddings.defined()) << "prefill target embeddings are undefined";
-  CHECK_EQ(next_tokens.dim(), 1) << "prefill target tokens should be [batch]";
   CHECK_EQ(embeddings.dim(), 2)
       << "prefill target embeddings should be [batch, hidden]";
-  CHECK_EQ(next_tokens.size(0), static_cast<int64_t>(ids.size()))
+  CHECK_EQ(next_tokens.size(), ids.size())
       << "prefill target token count mismatch";
-  CHECK(request_ids.empty() || request_ids.size() == ids.size())
+  CHECK_EQ(request_ids.size(), ids.size())
       << "prefill target request id count mismatch";
   CHECK_EQ(embeddings.size(0), static_cast<int64_t>(ids.size()))
       << "prefill target embedding count mismatch";
@@ -58,31 +56,26 @@ void EmbeddingCache::write_prefill_target_context(
     selected_positions = target_positions;
     if (selected_positions.size(1) != static_cast<int64_t>(ids.size())) {
       CHECK(logits_indices.defined());
+      CHECK_EQ(logits_indices.numel(), static_cast<int64_t>(ids.size()));
       torch::Tensor position_idxes = logits_indices.to(
           torch::dtype(torch::kLong).device(selected_positions.device()));
       selected_positions =
           selected_positions.index_select(/*dim=*/1, position_idxes);
     }
-    CHECK_EQ(selected_positions.size(1), static_cast<int64_t>(ids.size()));
     selected_positions = selected_positions.to(
         torch::TensorOptions().dtype(torch::kInt32).device(torch::kCPU));
   }
 
-  const torch::Tensor next_tokens_cpu =
-      to_cpu_contiguous(next_tokens, torch::kInt64);
-  const int64_t* next_tokens_data = next_tokens_cpu.const_data_ptr<int64_t>();
-  const int32_t num_ids = static_cast<int32_t>(ids.size());
-  for (int32_t i = 0; i < num_ids; ++i) {
-    const int64_t token = next_tokens_data[i];
+  const size_t num_ids = ids.size();
+  for (size_t i = 0; i < num_ids; ++i) {
+    const int64_t token = next_tokens[i];
     CHECK_GE(token, 0) << "prefill target token should be valid";
     CHECK_LE(token, static_cast<int64_t>(std::numeric_limits<int32_t>::max()))
         << "prefill target token overflow";
 
     DecodeTail tail;
     auto& [request_id, state] = tail;
-    if (!request_ids.empty()) {
-      request_id = request_ids[i];
-    }
+    request_id = request_ids[i];
     state.valid = true;
     state.token_id = static_cast<int32_t>(token);
     if (retention_ != Retention::TOKENS_ONLY) {

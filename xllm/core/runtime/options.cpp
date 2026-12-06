@@ -17,6 +17,8 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include <limits>
+
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/speculative_config.h"
@@ -29,6 +31,8 @@ limitations under the License.
 namespace xllm::runtime {
 
 void Options::validate_startup() const {
+  CHECK_LT(num_speculative_tokens(), std::numeric_limits<int32_t>::max())
+      << "num_speculative_tokens must leave room for the target token";
   CHECK(!enable_kvcache_store() || host_blocks_factor() > 1.0)
       << "KV cache Store requires Host cache blocks.";
 }

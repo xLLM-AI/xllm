@@ -66,14 +66,12 @@ struct StaticGraphTaskSignature {
 class AclGraph {
  public:
   AclGraph(GraphPersistentParam& persistent_param,
-           c10::DeviceIndex device_index,
            const c10_npu::NPUStream& capture_stream);
 
   ~AclGraph();
 
   // Capture computation graph for given bucket num_tokens
   void capture(CausalLM* model,
-               const runtime::Options& options,
                const torch::Tensor& tokens,
                const torch::Tensor& positions,
                const ModelParams& params,
@@ -133,8 +131,7 @@ class AclGraph {
   torch::Tensor graph_paged_attention_tiling_data_;
   std::optional<kernel::npu::PagedAttentionTilingLayout>
       spec_verify_paged_attention_tiling_layout_;
-  int64_t spec_verify_block_size_ = 0;
-  int64_t spec_verify_kv_split_core_count_ = 0;
+  uint32_t num_kv_split_cores_ = 0;
 };
 
 // Executor implementation using ACL graph optimization

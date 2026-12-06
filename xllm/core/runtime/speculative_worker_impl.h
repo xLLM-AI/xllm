@@ -83,7 +83,7 @@ class SpeculativeWorkerImpl : public WorkerImpl {
                         const torch::Device& device,
                         const runtime::Options& options,
                         runtime::Options target_options,
-                        WorkerType worker_type = WorkerType::LLM);
+                        WorkerType worker_type);
 
  public:
   // initialize model, cache manager. blocking call

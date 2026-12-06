@@ -35,7 +35,6 @@ limitations under the License.
 #include "layers/cuda/flashinfer_workspace.h"
 #endif
 #include "core/framework/sampling/sampler.h"
-#include "core/framework/speculative/draft_extend_input.h"
 #include "models/model_registry.h"
 #include "runtime/executor.h"
 #include "util/env_var.h"
@@ -227,7 +226,7 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
 
   torch::Tensor lm_head_input_indices;
   torch::Tensor selected_hidden;
-  torch::Tensor logits = compute_logits(model_output.hidden_states,
+  torch::Tensor logits = compute_logits(model_output,
                                         sampling_params,
                                         input.input_params.parallel,
                                         input.return_selected_hidden,
@@ -242,10 +241,9 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
 
   const bool return_model_output = enable_schedule_overlap() || driver_ ||
                                    dp_driver_ ||
-                                   options_.enable_speculative_decode();
+                                   options_.num_speculative_tokens() > 0;
   if (return_model_output) {
     if (sampling_params.num_sample_seqs() > 0) {
-      output.selected_hidden = selected_hidden;
       output.logprobs = sampling_params.logprobs();
       output.max_top_logprobs = sampling_params.max_top_logprobs();
       if (!input.skip_sampling_for_logits_only) {
@@ -268,14 +266,15 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
       output.logits = logits;
     }
 
-    if (options_.enable_speculative_decode()) {
-      output_spec_hidden_states(output.sample_output,
-                                model_output,
-                                lm_head_input_indices,
-                                selected_hidden,
-                                input.input_params.meta,
-                                options_.is_draft_engine(),
-                                /*cp_enabled=*/options_.cp_size() > 1);
+    if (options_.num_speculative_tokens() > 0) {
+      set_hidden_states_for_drafter(output.sample_output,
+                                    model_output,
+                                    lm_head_input_indices,
+                                    selected_hidden,
+                                    input.input_params.meta);
+    }
+    if (input.return_selected_hidden) {
+      output.selected_hidden = std::move(selected_hidden);
     }
   }
 

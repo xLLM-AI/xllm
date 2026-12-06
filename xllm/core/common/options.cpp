@@ -17,6 +17,8 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include <limits>
+
 #include "core/common/prefill_policy.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/kv_cache_config.h"
@@ -71,13 +73,20 @@ void Options::validate() const {
       << "\". Supported values are exactly \"auto\" and \"int8\".";
   CHECK_GE(dp_size(), 1) << "dp_size must be greater than or equal to 1";
   CHECK_GE(cp_size(), 1) << "cp_size must be greater than or equal to 1";
+  CHECK_GE(kv_split_size(), 0)
+      << "kv_split_size must be nonnegative; 0 follows cp_size";
+  CHECK_GT(block_size(), 0) << "block_size must be positive";
+  CHECK_LE(static_cast<int64_t>(block_size()) * kv_split_size_effective(),
+           std::numeric_limits<int32_t>::max())
+      << "logical KV block size must fit in int32_t";
+  CHECK(cp_size() == 1 || num_speculative_tokens() == 0 ||
+        !SpeculativeConfig::is_eagle3_algorithm(speculative_algorithm()))
+      << "EAGLE-3 speculative decoding does not support context parallelism.";
   if (ModelConfig::is_python_model_impl(
           ModelConfig::get_instance().model_impl())) {
     ExecutionConfig::validate_python_graph_dp(dp_size(),
                                               enable_torch_compile());
   }
-  CHECK_GE(kv_split_size(), 0)
-      << "kv_split_size must be nonnegative; 0 follows cp_size";
   CHECK_GE(layerwise_split_size(), 1) << "layerwise_split_size must be >= 1";
   if (layerwise_split_size() == 1) {
     return;
@@ -121,7 +130,7 @@ void Options::validate(std::string_view model_type) const {
         << "Native FP8 KV does not support torch.compile.";
     CHECK(!KVCacheConfig::get_instance().enable_vmm_kvcache())
         << "Native FP8 KV requires resident pages; VMM is not supported.";
-    CHECK(!has_draft_model && num_speculative_tokens() == 0)
+    CHECK_EQ(num_speculative_tokens(), 0)
         << "Native FP8 KV requires ordinary autoregressive decoding.";
     CHECK_EQ(cp_size(), 1) << "Native FP8 KV requires local attention pages.";
     CHECK_LE(host_blocks_factor(), 1.0)
@@ -139,18 +148,29 @@ void Options::validate(std::string_view model_type) const {
     return;
   }
   if (model_type == "deepseek_v41") {
-    CHECK(!enable_kvcache_store() && host_blocks_factor() <= 1.0)
-        << "DeepSeek-V4.1 does not support KV cache Store or host offload: "
-           "restore for the grouped KV (C1/C2) is not implemented.";
     CHECK_EQ(num_speculative_tokens(), 0)
         << "DeepSeek-V4.1 does not support speculative decoding: grouped KV "
            "(C1/C2) is not implemented in the speculative path.";
+    CHECK(!enable_kvcache_store() && host_blocks_factor() <= 1.0)
+        << "DeepSeek-V4.1 does not support KV cache Store or host offload: "
+           "restore for the grouped KV (C1/C2) is not implemented.";
     CHECK(!enable_disagg_pd())
         << "DeepSeek-V4.1 does not support disaggregated PD: the grouped "
            "TOKEN KV (C1/C2) transfer path is not implemented.";
   }
   const auto& algorithm = speculative_algorithm();
   if (num_speculative_tokens() > 0) {
+#if defined(USE_NPU)
+    if (SpeculativeConfig::is_eagle_family(algorithm)) {
+      CHECK(npu_kernel_backend() == "TORCH" ||
+            SpeculativeConfig::classify_target_spec_verify_mode(
+                model_type, is_python) != TargetVerifyMode::EXPANDED_VERIFY)
+          << "Expanded speculative verification requires the NPU Torch "
+             "backend, "
+          << "model_type=" << model_type
+          << ", backend=" << npu_kernel_backend();
+    }
+#endif
     if (is_python && (model_type == "qwen3_5" ||
                       model_type.starts_with(/*prefix=*/"qwen3_5_"))) {
       bool supported = false;

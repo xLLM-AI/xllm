@@ -21,66 +21,25 @@ limitations under the License.
 #include <string>
 
 #include "core/common/types.h"
-#include "core/distributed_runtime/spawn_worker_protocol.h"
-#include "core/framework/eplb/eplb_options.h"
 
 namespace xllm {
 
 class WorkerServer;
+class WorkerType;
+
+namespace runtime {
+class Options;
+}
 
 class SpawnWorkerServer final {
  public:
-  explicit SpawnWorkerServer(
-      const std::string& master_node_addr,
-      int32_t local_rank,
-      int32_t global_rank,
-      int32_t world_size,
-      int32_t device_idx,
-      int32_t block_size,
-      const std::string& indexer_cache_dtype,
-      int32_t max_tokens_per_batch,
-      int32_t max_seqs_per_batch,
-      bool enable_shm,
-      uint64_t input_shm_size,
-      uint64_t output_shm_size,
-      bool is_local,
-      const std::string& task_type,
-      const std::string& worker_type,
-      bool enable_speculative_decode,
-      int32_t num_speculative_tokens,
-      const std::string& speculative_algorithm,
-      const std::string& communication_backend,
-      const std::string& npu_kernel_backend,
-      const std::string& rank_tablefile,
-      bool enable_graph,
-      bool enable_graph_mode_decode_no_padding,
-      bool enable_prefill_piecewise_graph,
-      int32_t max_tokens_for_graph_mode,
-      int64_t max_encoder_cache_size,
-      int32_t dp_size,
-      int32_t ep_size,
-      int32_t cp_size,
-      int32_t kv_split_size,
-      int32_t tp_size,
-      int32_t sp_size,
-      int32_t cfg_size,
-      int32_t vae_size,
-      int32_t text_encoder_tp_size,
-      const InstanceRole& instance_role,
-      bool enable_mtp_draft_body_tp1,
-      bool enable_probabilistic_draft,
-      const std::string& model_impl,
-      const std::string& extension_impl,
-      EplbWorkerConfig eplb_worker_config,
-      spawn_worker_protocol::PrefillConfig prefill_config,
-      bool enable_graph_double_buffer,
-      int32_t acl_graph_decode_batch_size_limit,
-      spawn_worker_protocol::TopologyConfig topology_config,
-      bool enable_graph_vmm_pool,
-      bool enable_prefix_cache,
-      bool enable_fia_decode,
-      spawn_worker_protocol::ProfilingOptions profiling_options,
-      bool enable_torch_compile);
+  SpawnWorkerServer(int32_t local_rank,
+                    int32_t global_rank,
+                    int32_t device_idx,
+                    WorkerType worker_type,
+                    const runtime::Options& options,
+                    const std::string& communication_backend,
+                    const std::string& rank_tablefile);
 
   ~SpawnWorkerServer();
 

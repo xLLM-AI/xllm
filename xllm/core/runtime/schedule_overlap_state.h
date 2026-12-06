@@ -62,11 +62,9 @@ class ScheduleOverlapState final {
   // These accessors are for the single producer thread that executes the next
   // overlapped step. They borrow state owned by this object.
   const ForwardOutput& prior_output() const { return prior_output_; }
-  const std::vector<std::string>& request_ids() const { return request_ids_; }
   const std::vector<std::string>& sample_sequence_ids() const {
     return sample_sequence_ids_;
   }
-  bool has_tokens() const { return has_tokens_; }
 
   // Returns whether the cached output can provide continuation tokens for the
   // current request set. The request matching and token availability are one
@@ -80,17 +78,10 @@ class ScheduleOverlapState final {
     std::vector<std::shared_ptr<const void>> owners;
   };
 
-  bool has_output() const {
-    return has_tokens_ || retain_tokenless_output_ ||
-           !prior_output_.json_object_errors.empty() ||
-           !prior_output_.failed_request_ids.empty();
-  }
+  bool has_output() const;
 
   void retire_prior_inputs();
   void retire_deferred_inputs(bool wait);
-  void update_prior_output(std::optional<ForwardOutput> output,
-                           std::vector<std::string> request_ids,
-                           std::vector<std::string> sample_sequence_ids);
 
   const bool publish_to_host_;
   const bool retain_tokenless_output_;
@@ -100,7 +91,6 @@ class ScheduleOverlapState final {
   ForwardOutput prior_output_;
   std::vector<std::string> request_ids_;
   std::vector<std::string> sample_sequence_ids_;
-  bool has_tokens_ = false;
   bool pending_ = false;
   bool shutting_down_ = false;
   std::optional<DeferredRelease> deferred_release_;
