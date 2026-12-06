@@ -205,7 +205,7 @@ RemotePrefixLoader::RemotePrefixLoader(
     std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator)
     : host_cache_(host_cache),
       transfer_coordinator_(std::move(transfer_coordinator)),
-      prefetch_disabled_(host_cache.host_managers_.size(), false) {}
+      prefetch_disabled_(host_cache.device_managers_.size(), false) {}
 
 RemotePrefixLoader::~RemotePrefixLoader() { shutdown(); }
 
@@ -256,7 +256,7 @@ void RemotePrefixLoader::quarantine(PrefetchOperation& operation) {
 void RemotePrefixLoader::complete(PrefetchCompletion completion) {
   PrefetchOperation& operation = completion.operation;
   Sequence* sequence = operation.sequence;
-  auto* host_manager = host_cache_.host_managers_[sequence->dp_rank()].get();
+  auto* host_manager = host_cache_.host_manager(sequence->dp_rank());
   KVCacheState& host_state = sequence->host_kv_state();
   const PrefetchSummary& summary = completion.summary;
   if (!completion.workers_quiescent) {
@@ -337,12 +337,11 @@ void RemotePrefixLoader::prefetch(std::shared_ptr<Request> request,
         << "Mooncake prefetch admission requires an empty Sequence state.";
 
     const int32_t dp_rank = sequence->dp_rank();
-    if (prefetch_disabled_[dp_rank] ||
-        host_cache_.host_managers_[dp_rank] == nullptr) {
+    auto* host_manager = host_cache_.host_manager(dp_rank);
+    if (prefetch_disabled_[dp_rank] || host_manager == nullptr) {
       finish_sequence();
       continue;
     }
-    auto* host_manager = host_cache_.host_managers_[dp_rank].get();
     const CompositeBlockManager::LeafCombination combination =
         host_manager->leaf_combination();
     const CompositeBlockManager::LegacyLeafMap& host_leaves =

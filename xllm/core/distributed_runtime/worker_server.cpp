@@ -23,6 +23,7 @@ limitations under the License.
 #include <glog/logging.h>
 #include <signal.h>
 #include <spawn.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <torch/torch.h>
 #include <unistd.h>
@@ -30,6 +31,7 @@ limitations under the License.
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
+#include <fstream>
 #include <iterator>
 #include <memory>
 #include <utility>
@@ -153,6 +155,16 @@ void WorkerServer::create_server(const runtime::Options& options,
   proto::AddressInfo addr_info;
   addr_info.set_address(worker_server_addr);
   addr_info.set_global_rank(worker_global_rank);
+#if defined(USE_NPU)
+  if (options.enable_fabric_host_kv() && !options.enable_kvcache_store()) {
+    std::string boot_id;
+    std::ifstream boot("/proc/sys/kernel/random/boot_id");
+    CHECK(std::getline(boot, boot_id) && !boot_id.empty());
+    struct stat ipc{};
+    PCHECK(stat("/proc/self/ns/ipc", &ipc) == 0);
+    addr_info.set_ipc_namespace(boot_id + "/" + std::to_string(ipc.st_ino));
+  }
+#endif
   proto::CommUniqueIdList uids;
   if (!sync_master_node(master_node_addr, addr_info, uids)) {
     LOG(WARNING) << "Worker#" << worker_global_rank

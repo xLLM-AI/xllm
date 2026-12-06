@@ -1642,7 +1642,9 @@ WorkerImpl::create_hierarchy_kv_transfer() {
       options_.cp_size() == 1 ? dp_local_rank / kv_split_size
                               : dp_local_rank % (dp_local_size / kv_split_size);
   HierarchyKVTransfer::Options transfer_options;
-  transfer_options.tp_rank(worker_id % tp_size)
+  transfer_options.world_group = parallel_args.process_group_;
+  transfer_options.workers_per_dp(dp_local_size)
+      .tp_rank(worker_id % tp_size)
       .tp_size(tp_size)
       .kv_split_size(kv_split_size)
       .kv_split_rank(parallel_args.kv_split_rank())
@@ -1691,6 +1693,19 @@ void WorkerImpl::register_hierarchy_kv_cache(
   registration.device_kv_caches = &kv_caches_;
   registration.kv_cache_shape = hierarchy_kv_transfer_context_->kv_cache_shape;
   registration.create_options = hierarchy_kv_transfer_context_->create_options;
+  const auto& model = context_.get_model_args();
+  const auto& parallel = context_.get_parallel_args();
+  auto& layout = registration.tensor_layout;
+  layout.tp_size =
+      parallel.world_size() / parallel.dp_size() / parallel.cp_size();
+  layout.tp_rank = parallel.rank() % layout.tp_size;
+  layout.kv_head_count = model.n_kv_heads().value_or(model.n_heads());
+  layout.linear_key_head_count = model.linear_num_key_heads();
+  layout.linear_value_head_count = model.linear_num_value_heads();
+  layout.linear_key_head_dim = model.linear_key_head_dim();
+  layout.linear_ssm_checkpoint_stride =
+      registration.kv_cache_shape.linear_ssm_checkpoint_stride();
+  layout.enable_mla = model.enable_mla();
   registration.producer_stream = producer_stream;
   registration.store_key_component = hierarchy_kv_cache_store_key_component_;
 

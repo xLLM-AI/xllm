@@ -56,6 +56,7 @@ KVCacheManagerFactoryResult KVCacheManagerFactory::create(
         static_cast<int32_t>(prefill_policy.chunk_tokens()));
   }
   KVCacheShape shape(kv_cache_capacity, model_args, world_size);
+  shape.set_shared_fabric_host_storage(options.share_fabric_host_storage());
   const int64_t physical_block_size = kv_cache_capacity.block_size();
   if (options.enable_linear_state() && options.enable_prefix_cache() &&
       !options.instance_is_decode()) {
