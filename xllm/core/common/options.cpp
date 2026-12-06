@@ -65,6 +65,9 @@ void Options::validate(std::string_view model_type,
 }
 
 void Options::validate() const {
+  CHECK(indexer_cache_dtype() == "auto" || indexer_cache_dtype() == "int8")
+      << "Invalid indexer_cache_dtype=\"" << indexer_cache_dtype()
+      << "\". Supported values are exactly \"auto\" and \"int8\".";
   CHECK_GE(dp_size(), 1) << "dp_size must be greater than or equal to 1";
   CHECK_GE(cp_size(), 1) << "cp_size must be greater than or equal to 1";
   if (ModelConfig::is_python_model_impl(
@@ -248,6 +251,7 @@ std::string Options::to_string() const {
      << ", enable_disagg_pd: " << enable_disagg_pd()
      << ", disable_log_stats: " << disable_log_stats()
      << ", kv_cache_dtype: " << kv_cache_dtype()
+     << ", indexer_cache_dtype: " << indexer_cache_dtype()
      << ", kv_cache_transfer_mode: " << kv_cache_transfer_mode()
      << ", etcd_addr: " << etcd_addr().value_or("null")
      << ", etcd_namespace: " << etcd_namespace().value_or("null")

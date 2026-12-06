@@ -313,6 +313,9 @@ class Options {
   // "int8": Enables INT8 quantization. Only supported on MLU backend.
   PROPERTY(std::string, kv_cache_dtype) = "auto";
 
+  // Indexer keys use the model dtype ("auto") or INT8 with per-token scales.
+  PROPERTY(std::string, indexer_cache_dtype) = "auto";
+
   // Capacity of the scheduler request queue.
   PROPERTY(int32_t, request_queue_size) = 100000;
 

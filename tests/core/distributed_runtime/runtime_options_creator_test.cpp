@@ -124,7 +124,6 @@ TEST_P(RuntimeOptionsCreatorTest, PreservesDisaggregatedPdIdentity) {
 
 TEST_P(RuntimeOptionsCreatorTest, UsesResolvedConfigAtConstruction) {
   ModelConfig::get_instance().model_impl("python");
-  KVCacheConfig::get_instance().indexer_cache_dtype("int8");
   ParallelConfig::get_instance()
       .kv_split_size(2)
       .layerwise_split_size(4)
@@ -133,10 +132,34 @@ TEST_P(RuntimeOptionsCreatorTest, UsesResolvedConfigAtConstruction) {
   ModelConfig::get_instance().model_impl("");
 
   EXPECT_EQ(actual.model_impl(), "python");
-  EXPECT_EQ(actual.indexer_cache_dtype(), "int8");
   EXPECT_EQ(actual.kv_split_size(), 2);
   EXPECT_EQ(actual.layerwise_split_size(), 4);
   EXPECT_TRUE(actual.enable_mm_encoder_dp());
+}
+
+TEST_P(RuntimeOptionsCreatorTest,
+       IndexerCacheDtypeUsesIndependentInstanceSnapshots) {
+  KVCacheConfig& config = KVCacheConfig::get_instance();
+  config.indexer_cache_dtype(/*value=*/"int8");
+  options_.indexer_cache_dtype(/*value=*/"auto");
+  const runtime::Options ordinary = create_runtime_options(options_, {});
+
+  Options quantized_options;
+  quantized_options.backend(GetParam()).indexer_cache_dtype(/*value=*/"int8");
+  config.indexer_cache_dtype(/*value=*/"auto");
+  const runtime::Options quantized =
+      create_runtime_options(quantized_options, {});
+
+  options_.indexer_cache_dtype(/*value=*/"int8");
+  quantized_options.indexer_cache_dtype(/*value=*/"auto");
+  config.indexer_cache_dtype(/*value=*/"int8");
+  Options default_options;
+  default_options.backend(GetParam());
+  const runtime::Options defaults = create_runtime_options(default_options, {});
+
+  EXPECT_EQ(ordinary.indexer_cache_dtype(), "auto");
+  EXPECT_EQ(quantized.indexer_cache_dtype(), "int8");
+  EXPECT_EQ(defaults.indexer_cache_dtype(), "auto");
 }
 
 TEST_P(RuntimeOptionsCreatorTest,
