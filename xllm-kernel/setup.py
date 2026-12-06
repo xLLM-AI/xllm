@@ -20,6 +20,7 @@ if (npu_spec := find_spec("torch_npu")) is not None:
     ascend_root = Path(os.environ.get("NPU_HOME_PATH") or os.environ["ASCEND_HOME_PATH"])
     atb_root = Path(os.environ["ATB_HOME_PATH"])
     ascendc_vendor = Path("xllm_kernel/ascendc_opp/xllm_kernel")
+    compiler_launcher = f"-DCMAKE_CXX_COMPILER_LAUNCHER={shutil.which('ccache') or ''}"
 
     class NpuBuildExtension(BuildExtension):
         def build_extensions(self) -> None:
@@ -35,6 +36,7 @@ if (npu_spec := find_spec("torch_npu")) is not None:
                     "-B",
                     str(build),
                     f"-DCMAKE_INSTALL_PREFIX={prefix}",
+                    compiler_launcher,
                     f"-DCMAKE_CXX_FLAGS=-D_GLIBCXX_USE_CXX11_ABI={int(_C._GLIBCXX_USE_CXX11_ABI)}",
                 ],
                 check=True,
@@ -72,6 +74,7 @@ if (npu_spec := find_spec("torch_npu")) is not None:
                     "-B",
                     str(build),
                     "-DCMAKE_BUILD_TYPE=Release",
+                    compiler_launcher,
                     f"-DCMAKE_PREFIX_PATH={cmake_prefix_path}",
                     f"-DTORCH_NPU_ROOT={npu_root}",
                     f"-DASCEND_CANN_PACKAGE_PATH={ascend_root}",
