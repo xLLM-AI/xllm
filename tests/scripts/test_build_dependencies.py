@@ -58,15 +58,8 @@ class BuildDependenciesTest(unittest.TestCase):
         self.assertNotIn("xxhash-header", missing)
         self.assertIn("xxhash-library", missing)
 
-    def test_yalantinglibs_uses_mooncake_install_prefix(self) -> None:
-        with mock.patch.dict(os.environ):
-            os.environ.pop("YALANTINGLIBS_PREFIX", None)
-            dependencies = utils._get_required_dependency_files()
-
-        self.assertEqual(
-            dependencies["yalantinglibs"],
-            ["/usr/local/lib/cmake/yalantinglibs/config.cmake"],
-        )
+    def test_yalantinglibs_is_provided_by_mooncake(self) -> None:
+        self.assertNotIn("yalantinglibs", utils._get_required_dependency_files())
 
     def test_missing_dependencies_run_mooncake_dependencies(self) -> None:
         with mock.patch.object(utils, "_run_shell_command", return_value=True) as run:
@@ -85,7 +78,6 @@ class BuildDependenciesTest(unittest.TestCase):
             mock.patch.object(utils, "_run_shell_command") as run,
             mock.patch.object(utils, "_get_required_dependency_files", return_value={}),
             mock.patch.object(utils, "_export_mooncake_go_path", return_value=True),
-            mock.patch.object(utils, "_export_cmake_prefix_paths"),
         ):
             utils._ensure_prebuild_dependencies_installed(
                 "/repo",
@@ -216,7 +208,6 @@ class BuildDependenciesTest(unittest.TestCase):
             mock.patch.object(utils, "_get_required_dependency_files", return_value={}),
             mock.patch.object(utils, "_export_mooncake_go_proxy"),
             mock.patch.object(utils, "_export_mooncake_go_path", return_value=True),
-            mock.patch.object(utils, "_export_cmake_prefix_paths"),
         ):
             utils._ensure_prebuild_dependencies_installed(
                 "/repo",

@@ -15,6 +15,10 @@ limitations under the License.
 
 #include "core/kv_cache/transfer/mooncake_store_backend.h"
 
+#pragma push_macro("BLOCK_SIZE")
+#include <Mooncake/mooncake-store/include/real_client.h>
+#pragma pop_macro("BLOCK_SIZE")
+
 #include <glog/logging.h>
 
 #include <algorithm>
@@ -56,7 +60,7 @@ bool MooncakeStoreBackend::init(const KVStoreConnectionConfig& config,
       client_ptr_.reset();
       return false;
     }
-    rep_config_.replica_num = config.replica_num;
+    replica_num_ = config.replica_num;
     registered_ranges_.reserve(unique->size());
     for (const StoreBufferRange& range : *unique) {
       const int register_result =
@@ -103,8 +107,10 @@ std::vector<uint8_t> MooncakeStoreBackend::batch_put(
   }
 
   try {
+    mooncake::ReplicateConfig rep_config;
+    rep_config.replica_num = static_cast<size_t>(replica_num_);
     const std::vector<int> results = client_ptr_->batch_put_from_multi_buffers(
-        keys, all_buffers, all_sizes, rep_config_);
+        keys, all_buffers, all_sizes, rep_config);
     if (results.size() > keys.size()) {
       LOG(ERROR) << "Mooncake Put returned extra result items.";
     }

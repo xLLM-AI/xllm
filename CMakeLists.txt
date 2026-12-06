@@ -322,6 +322,9 @@ find_package(Boost REQUIRED COMPONENTS serialization)
 find_package(Threads REQUIRED)
 # find all dependencies from vcpkg
 set(GFLAGS_USE_TARGET_NAMESPACE TRUE)
+if(USE_NPU)
+  include(shared_logging)
+endif()
 find_package(gflags CONFIG REQUIRED)
 find_package(glog CONFIG REQUIRED)
 find_package(folly CONFIG REQUIRED)
@@ -352,7 +355,8 @@ if(Python_EXECUTABLE AND NOT Python3_EXECUTABLE)
     set(Python3_EXECUTABLE "${Python_EXECUTABLE}")
 endif()
 find_package(Python3 COMPONENTS Interpreter Development.Module REQUIRED)
-find_package(pybind11 CONFIG REQUIRED)
+# Mooncake defines the shared pybind11 targets from its pinned dependency.
+set(PYBIND11_FINDPYTHON ON)
 
 if (USE_CXX11_ABI)
   # only use jemalloc if using the new C++-11 ABI
@@ -786,6 +790,21 @@ endif()
 # Configure third_party first so xllm can link against real CMake targets.
 
 add_subdirectory(third_party)
+# Record the configured runtime libraries, including SONAMEs for versioned
+# shared dependencies. Python packaging consumes the actual CMake targets.
+set(MOONCAKE_RUNTIME_LIBRARIES "")
+foreach(runtime_target asio_shared mooncake_common transfer_engine mooncake_store
+                       ascend_transport ascend_allocator glog::glog ${GFLAGS_TARGET})
+  if(TARGET ${runtime_target})
+    get_target_property(runtime_type ${runtime_target} TYPE)
+    if(runtime_type STREQUAL "SHARED_LIBRARY")
+      string(APPEND MOONCAKE_RUNTIME_LIBRARIES
+        "$<TARGET_SONAME_FILE_NAME:${runtime_target}>\t$<TARGET_FILE:${runtime_target}>\n")
+    endif()
+  endif()
+endforeach()
+file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/mooncake_runtime_libraries.txt"
+     CONTENT "${MOONCAKE_RUNTIME_LIBRARIES}")
 # Record the configured HA backends for packaging; Python must not reinterpret
 # CMake command-line options or stale build outputs.
 if(CMAKE_RUNTIME_OUTPUT_DIRECTORY)

@@ -105,18 +105,19 @@ This target uses the same inference dependencies as the release target.
 
 ## Build a development image
 
-Initialize the pinned build-dependency submodules before building A2, A3 or
-CUDA development images:
+Initialize the pinned Mooncake source before building A2, A3 or CUDA
+development images:
 
 ```bash
+git submodule sync -- third_party/Mooncake
 git submodule update --init third_party/Mooncake
-git -C third_party/Mooncake submodule update --init extern/yalantinglibs
 ```
 
-Development builds install yalantinglibs, msgpack-cxx, zstd, liburing, xxHash
+Development builds install msgpack-cxx, zstd, liburing, xxHash
 and the Go toolchain through `docker/install_mooncake_dependencies.sh`. Go follows
-`GOVER` in the pinned `third_party/Mooncake/dependencies.sh`; yalantinglibs uses
-the pinned submodule. BuildKit mounts these sources only during installation.
+`GOVER` in the pinned `third_party/Mooncake/dependencies.sh`. Mooncake fetches
+its pinned yalantinglibs dependency during CMake configuration. BuildKit mounts
+the Mooncake sources only during installation.
 A fresh development container already satisfies the dependency checks used by
 `setup.py`.
 
@@ -139,4 +140,4 @@ Other component versions remain build arguments in the Dockerfiles.
 
 The Docker-specific installer is `docker/install_mooncake_dependencies.sh`.
 Use `--ensure-go` to install only the required Go toolchain. Source builds continue
-to use the unchanged `scripts/build_support/install_dependencies.sh` when needed.
+to use `scripts/build_support/install_dependencies.sh` when needed.

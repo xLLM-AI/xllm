@@ -354,10 +354,6 @@ def _is_dependency_installed(candidate_files: list[str]) -> bool:
     return any(os.path.isfile(file_path) for file_path in normalized_candidates)
 
 
-def _get_yalantinglibs_prefix() -> str:
-    return os.path.abspath(os.path.expanduser(os.getenv("YALANTINGLIBS_PREFIX", "/usr/local")))
-
-
 def _get_mooncake_source_dir(script_path: str) -> str:
     return os.path.join(script_path, "third_party", "Mooncake")
 
@@ -452,7 +448,6 @@ def _ensure_git_safe_directory_or_exit(directory: str) -> None:
 
 
 def _get_required_dependency_files() -> dict[str, list[str]]:
-    install_prefix = _get_yalantinglibs_prefix()
     library_dirs = [
         "/usr/lib",
         "/usr/lib64",
@@ -469,15 +464,6 @@ def _get_required_dependency_files() -> dict[str, list[str]]:
         )
 
     return {
-        "yalantinglibs": [
-            os.path.join(
-                install_prefix,
-                "lib",
-                "cmake",
-                "yalantinglibs",
-                "config.cmake",
-            ),
-        ],
         "zstd-header": [
             "/usr/include/zstd.h",
             "/usr/local/include/zstd.h",
@@ -509,31 +495,6 @@ def _collect_missing_dependencies(
         if not _is_dependency_installed(normalized_candidates):
             missing[name] = normalized_candidates
     return missing
-
-
-def _export_cmake_prefix_paths(prefix_paths: list[str]) -> None:
-    existing = os.environ.get("CMAKE_PREFIX_PATH", "")
-    merged_paths: list[str] = []
-
-    for path in existing.split(os.pathsep):
-        if not path:
-            continue
-        normalized_path = os.path.abspath(os.path.expanduser(path))
-        if normalized_path and normalized_path not in merged_paths:
-            merged_paths.append(normalized_path)
-
-    for path in prefix_paths:
-        if not path:
-            continue
-        normalized_path = os.path.abspath(os.path.expanduser(path))
-        if normalized_path and normalized_path not in merged_paths:
-            merged_paths.append(normalized_path)
-
-    if not merged_paths:
-        return
-
-    os.environ["CMAKE_PREFIX_PATH"] = os.pathsep.join(merged_paths)
-    logger.info(f"✅ Export CMAKE_PREFIX_PATH to environment: {os.environ['CMAKE_PREFIX_PATH']}")
 
 
 def _run_dependencies_script_or_exit(script_path: str) -> None:
@@ -570,14 +531,12 @@ def _ensure_prebuild_dependencies_installed(
 ) -> None:
     dependency_files = _get_required_dependency_files()
     if force_install:
-        os.environ["YALANTINGLIBS_PREFIX"] = _get_yalantinglibs_prefix()
         _run_dependencies_script_or_exit(script_path)
     missing_dependencies = _collect_missing_dependencies(dependency_files)
     if missing_dependencies:
         logger.error("Missing third-party build dependencies: %s", ", ".join(sorted(missing_dependencies)))
         _print_manual_check_commands([f"cd {script_path}", _MOONCAKE_DEPENDENCIES_COMMAND])
         sys.exit(1)
-    _export_cmake_prefix_paths([_get_yalantinglibs_prefix()])
 
 
 def ensure_mooncake_go_toolchain(script_path: str, install: bool = False) -> None:

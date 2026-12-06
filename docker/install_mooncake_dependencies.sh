@@ -26,7 +26,6 @@ esac
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 MOONCAKE_SOURCE_DIR="${MOONCAKE_SOURCE_DIR:-${SCRIPT_DIR}/../third_party/Mooncake}"
-INSTALL_PREFIX=$(python3 -c 'import os; print(os.path.abspath(os.path.expanduser(os.getenv("YALANTINGLIBS_PREFIX", "/usr/local"))))')
 MULTIARCH=$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("MULTIARCH") or "")')
 LIBRARY_DIRS=(/usr/lib /usr/lib64 /usr/local/lib /usr/local/lib64)
 if [ -n "$MULTIARCH" ]; then
@@ -102,26 +101,6 @@ install_msgpack() {
     install -m 0644 "$WORK_DIR/msgpack/include/msgpack.hpp" /usr/local/include/msgpack.hpp
 }
 
-install_yalantinglibs() {
-    if [ -f "$INSTALL_PREFIX/lib/cmake/yalantinglibs/config.cmake" ]; then
-        echo "yalantinglibs is already installed at $INSTALL_PREFIX"
-        return
-    fi
-    local source="$MOONCAKE_SOURCE_DIR/extern/yalantinglibs"
-    if [ ! -f "$source/CMakeLists.txt" ]; then
-        echo "Initialize the pinned Mooncake/extern/yalantinglibs submodule first" >&2
-        exit 1
-    fi
-    echo "Installing the pinned yalantinglibs at $INSTALL_PREFIX"
-    cmake -S "$source" -B "$WORK_DIR/yalantinglibs" \
-        -DCMAKE_INSTALL_PREFIX="$INSTALL_PREFIX" \
-        -DBUILD_EXAMPLES=OFF -DBUILD_BENCHMARK=OFF -DBUILD_UNIT_TESTS=OFF \
-        -DYLT_ENABLE_IBV=ON
-    cmake --build "$WORK_DIR/yalantinglibs" \
-        --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-${VCPKG_BUILD_JOBS:-$(nproc)}}"
-    cmake --install "$WORK_DIR/yalantinglibs"
-}
-
 go_version() {
     local output
     output=$("$1" version 2>/dev/null) || return 1
@@ -176,6 +155,5 @@ if [ "${1:-}" = --ensure-go ]; then
 else
     install_system_dependencies
     install_msgpack
-    install_yalantinglibs
     system_dependencies_ready && header_exists msgpack.hpp
 fi
