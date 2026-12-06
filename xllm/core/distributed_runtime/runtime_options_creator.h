@@ -23,7 +23,6 @@ limitations under the License.
 #include "core/common/options.h"
 #include "core/framework/config/eplb_config.h"
 #include "core/framework/config/execution_config.h"
-#include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/runtime/options.h"
@@ -46,7 +45,7 @@ inline runtime::Options create_runtime_options(
       .backend(options.backend())
       .max_memory_utilization(options.max_memory_utilization())
       .enable_prefix_cache(options.enable_prefix_cache())
-      .indexer_cache_dtype(KVCacheConfig::get_instance().indexer_cache_dtype())
+      .indexer_cache_dtype(options.indexer_cache_dtype())
       .task_type(options.task_type())
       .npu_kernel_backend(options.npu_kernel_backend())
       .master_node_addr(options.master_node_addr())

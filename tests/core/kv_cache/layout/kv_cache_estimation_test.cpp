@@ -2232,13 +2232,12 @@ TEST_P(DcpIndexerEstimationTest, RuntimeDtypeControlsCapacityAndScaleLayout) {
 
   ModelArgs model_args = make_standard_args();
   model_args.index_n_heads(1).index_head_dim(16);
-  runtime::Options ordinary_options;
-  ordinary_options.block_size(16)
-      .indexer_cache_dtype("auto")
-      .kv_split_size(GetParam())
-      .cp_size(4);
-  runtime::Options quantized_options = ordinary_options;
-  quantized_options.indexer_cache_dtype("int8");
+  Options ordinary_options;
+  ordinary_options.block_size(/*value=*/16)
+      .indexer_cache_dtype(/*value=*/"auto")
+      .cp_size(/*value=*/4);
+  Options quantized_options = ordinary_options;
+  quantized_options.indexer_cache_dtype(/*value=*/"int8");
   KVCacheEstimateContext context;
   context.dtype = torch::kFloat16;
   context.world_size = 1;
@@ -2246,12 +2245,19 @@ TEST_P(DcpIndexerEstimationTest, RuntimeDtypeControlsCapacityAndScaleLayout) {
 
   for (const bool global_quantized : {false, true}) {
     SCOPED_TRACE(global_quantized);
+    config.indexer_cache_dtype(global_quantized ? "auto" : "int8");
+    runtime::Options ordinary_runtime =
+        create_runtime_options(ordinary_options, {});
+    ordinary_runtime.kv_split_size(GetParam());
+    runtime::Options quantized_runtime =
+        create_runtime_options(quantized_options, {});
+    quantized_runtime.kv_split_size(GetParam());
     config.indexer_cache_dtype(global_quantized ? "int8" : "auto");
     ParallelConfig::get_instance().kv_split_size(8).cp_size(8);
     const KVCacheCapacity ordinary =
-        KVCacheEstimator(model_args).estimate(ordinary_options, context);
+        KVCacheEstimator(model_args).estimate(ordinary_runtime, context);
     const KVCacheCapacity quantized =
-        KVCacheEstimator(model_args).estimate(quantized_options, context);
+        KVCacheEstimator(model_args).estimate(quantized_runtime, context);
     EXPECT_EQ(ordinary.index_slot_size(), 32 * expected_factor());
     EXPECT_EQ(ordinary.kv_split_size(), effective_kv_split_size());
     EXPECT_EQ(quantized.index_slot_size(), 20 * expected_factor());

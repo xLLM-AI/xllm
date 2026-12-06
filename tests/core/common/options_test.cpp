@@ -17,14 +17,57 @@ limitations under the License.
 
 #include <gtest/gtest.h>
 
+#include <cstdint>
+#include <string>
+
 #include "core/common/prefill_policy.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/model_config.h"
+#include "core/framework/config/parallel_config.h"
 #include "core/platform/platform.h"
+#include "core/util/scope_guard.h"
 
 namespace xllm {
 namespace {
+
+TEST(OptionsTest, IndexerCacheDtypeValidatesInstanceInput) {
+  KVCacheConfig& cache_config = KVCacheConfig::get_instance();
+  ModelConfig& model_config = ModelConfig::get_instance();
+  ParallelConfig& parallel_config = ParallelConfig::get_instance();
+  const std::string previous_dtype = cache_config.indexer_cache_dtype();
+  const std::string previous_model_impl = model_config.model_impl();
+  const int32_t previous_kv_split = parallel_config.kv_split_size();
+  const int32_t previous_layerwise_split =
+      parallel_config.layerwise_split_size();
+  ScopeGuard restore([&] {
+    cache_config.indexer_cache_dtype(previous_dtype);
+    model_config.model_impl(previous_model_impl);
+    parallel_config.kv_split_size(previous_kv_split)
+        .layerwise_split_size(previous_layerwise_split);
+  });
+  model_config.model_impl(/*value=*/"native");
+  parallel_config.kv_split_size(/*value=*/1).layerwise_split_size(/*value=*/1);
+
+  struct DtypeCase {
+    const char* instance_dtype;
+    const char* global_dtype;
+  };
+  constexpr DtypeCase kValidCases[] = {{"auto", "int8"}, {"int8", "auto"}};
+  Options options;
+  for (const DtypeCase& test_case : kValidCases) {
+    SCOPED_TRACE(test_case.instance_dtype);
+    cache_config.indexer_cache_dtype(test_case.global_dtype);
+    options.indexer_cache_dtype(test_case.instance_dtype).validate();
+    EXPECT_EQ(cache_config.indexer_cache_dtype(), test_case.global_dtype);
+  }
+
+  for (const char* dtype : {"", "fp8", "INT8", " int8 "}) {
+    SCOPED_TRACE(dtype);
+    EXPECT_DEATH(options.indexer_cache_dtype(dtype).validate(),
+                 "indexer_cache_dtype.*auto.*int8");
+  }
+}
 
 TEST(OptionsTest, ValidatesNativeFP8BeforeEngineCreation) {
   constexpr std::string_view kModelType = "qwen3_5";

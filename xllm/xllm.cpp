@@ -262,6 +262,7 @@ Options create_options(const std::string& instance_name, bool is_local) {
       .input_shm_size(execution_config.input_shm_size())
       .output_shm_size(execution_config.output_shm_size())
       .kv_cache_dtype(kv_cache_config.kv_cache_dtype())
+      .indexer_cache_dtype(kv_cache_config.indexer_cache_dtype())
 
       .is_local(is_local);
 
