@@ -40,6 +40,8 @@ class CommChannel {
 
   virtual bool allocate_kv_cache(const KVCacheShape& kv_cache_shape) = 0;
 
+  virtual void get_store_key_layout(proto::StoreKeyLayout* layout) = 0;
+
   virtual bool get_cache_info(uint64_t& cluster_id,
                               std::string& addr,
                               uint16_t& port) = 0;

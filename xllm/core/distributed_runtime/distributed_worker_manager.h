@@ -29,6 +29,7 @@ limitations under the License.
 
 namespace xllm {
 
+class GlobalKVConnector;
 class WorkerServer;
 class ThreadPool;
 class DistributedWorkerManagerTest;
@@ -47,6 +48,9 @@ class DistributedWorkerManager final {
   const std::vector<std::shared_ptr<WorkerClient>>& get_worker_clients() const {
     return worker_clients_;
   }
+
+  void connect_global_kv_store(GlobalKVConnector& connector,
+                               const runtime::Options& options) const;
 
   bool shares_fabric_host_storage() const {
     return shares_fabric_host_storage_;

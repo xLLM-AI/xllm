@@ -29,8 +29,9 @@ limitations under the License.
 namespace xllm {
 
 namespace proto {
+class StoreKeyLayout;
 class KVCacheShape;
-}
+}  // namespace proto
 
 class KVCacheShape final {
  public:

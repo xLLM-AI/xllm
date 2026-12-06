@@ -28,6 +28,10 @@ limitations under the License.
 
 namespace xllm {
 
+void WorkerClient::get_store_key_layout(proto::StoreKeyLayout* layout) {
+  worker_->get_store_key_layout(layout);
+}
+
 void WorkerClient::get_cache_info(uint64_t& cluster_id,
                                   std::string& addr,
                                   uint16_t& port) {

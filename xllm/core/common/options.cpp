@@ -256,6 +256,7 @@ std::string Options::to_string() const {
      << ", prefetch_timeout: " << prefetch_timeout()
      << ", prefetch_batch_size: " << prefetch_batch_size()
      << ", layers_wise_copy_batchs: " << layers_wise_copy_batchs()
+     << ", store_backend: " << store_backend()
      << ", store_protocol: " << store_protocol()
      << ", store_rdma_devices: " << store_rdma_devices()
      << ", store_master_server_address: " << store_master_server_address()

@@ -34,6 +34,10 @@ namespace proto {
 class PrefetchRequest;
 }  // namespace proto
 
+// Successful batches always contain two nonempty bitmaps. A single error
+// byte reports a failed Get after the worker has stopped writing its buffers.
+inline constexpr uint8_t kPrefetchReadError = 0xff;
+
 enum class PrefetchControl : uint8_t {
   CONTINUE = 0,
   STOP = 1,
@@ -79,6 +83,54 @@ class StoragePrefetchRequest final {
                        });
   }
 
+  size_t readable_unit_count(size_t count, size_t required_tail) const {
+    if (!required_tail) {
+      return count;
+    }
+    // The Host prefix already covers the window preceding this range.
+    size_t consecutive = required_tail;
+    size_t last = 0;
+    for (size_t i = 0; i < count; ++i) {
+      consecutive = units[i].end > units[i].gated_end ? consecutive + 1 : 0;
+      if (consecutive >= required_tail) {
+        last = i + 1;
+      }
+    }
+    return last;
+  }
+
+  StoragePrefetchRequest select_present_prefix(
+      const std::vector<uint8_t>& present,
+      size_t required_tail) const {
+    CHECK_EQ(present.size(), transfer_infos.size());
+    StoragePrefetchRequest selected;
+    size_t begin = 0;
+    for (const auto& unit : units) {
+      const auto gate = present.begin() + unit.gated_end;
+      if (std::find(present.begin() + begin, gate, 0) != gate) break;
+      auto& output = selected.transfer_infos;
+      output.insert(output.end(),
+                    transfer_infos.begin() + begin,
+                    transfer_infos.begin() + unit.gated_end);
+      const size_t gated_end = output.size();
+      const auto end = present.begin() + unit.end;
+      if (std::find(gate, end, 0) == end) {
+        output.insert(output.end(),
+                      transfer_infos.begin() + unit.gated_end,
+                      transfer_infos.begin() + unit.end);
+      }
+      // Retain the optional miss even if none of its destinations are sent.
+      selected.units.push_back({gated_end, output.size(), unit.has_non_gated});
+      begin = unit.end;
+    }
+    selected.units.resize(
+        selected.readable_unit_count(selected.units.size(), required_tail));
+    const size_t end = selected.units.empty() ? 0 : selected.units.back().end;
+    selected.transfer_infos.erase(selected.transfer_infos.begin() + end,
+                                  selected.transfer_infos.end());
+    return selected;
+  }
+
   size_t unit_count() const { return units.size(); }
 
   size_t batch_count(size_t batch_size) const {
@@ -97,6 +149,7 @@ struct PrefetchSummary final {
   // inside that prefix.
   std::vector<uint8_t> gated_hits;
   std::vector<uint8_t> non_gated_hits;
+  bool failed = false;
 };
 
 class PrefetchResult final {
@@ -273,6 +326,7 @@ class PrefetchResult final {
 
       // A failed worker cannot certify even the prefix it reported earlier.
       // Preserve the fail-closed behavior of the previous bitmap protocol.
+      summary.failed = failed_;
       if (!failed_) {
         summary.gated_hits.assign(unit_count_, 1);
         summary.non_gated_hits.assign(unit_count_, 1);

@@ -30,7 +30,9 @@ limitations under the License.
 #include "core/distributed_runtime/worker_server.h"
 #include "core/framework/config/service_config.h"
 #include "core/framework/parallel_state/parallel_args.h"
+#include "core/kv_cache/connector/global_kv_connector.h"
 #include "core/transport/worker_transport.h"
+#include "kv_cache.pb.h"
 #if defined(USE_CUDA) || defined(USE_MLU) || defined(USE_DCU)
 #include "core/platform/numa_utils.h"
 #endif
@@ -39,6 +41,36 @@ limitations under the License.
 #include "server/xllm_server_registry.h"
 
 namespace xllm {
+
+void DistributedWorkerManager::connect_global_kv_store(
+    GlobalKVConnector& connector,
+    const runtime::Options& options) const {
+  CHECK(!worker_clients_.empty() &&
+        worker_clients_.size() % options.dp_size() == 0);
+  const size_t workers_per_dp = worker_clients_.size() / options.dp_size();
+  std::vector<GlobalKVConnector::KeyPrefixes> layouts(options.dp_size());
+  for (size_t rank = 0; rank < worker_clients_.size(); ++rank) {
+    proto::StoreKeyLayout layout;
+    worker_clients_[rank]->get_store_key_layout(&layout);
+    auto& prefixes = layouts[rank / workers_per_dp];
+    for (const auto& entry : layout.entries()) {
+      prefixes[static_cast<BlockType>(entry.block_type())].insert(
+          entry.key_prefix());
+    }
+  }
+  KVStoreConnectionConfig config;
+  config.localhost_name = make_store_local_hostname(
+      options.store_local_hostname(), worker_clients_.size());
+  config.metadata_server = options.store_metadata_server();
+  config.backend = options.store_backend();
+  config.protocol = options.store_protocol();
+  if (config.protocol == "rdma")
+    config.rdma_devices = options.store_rdma_devices();
+  config.master_server_address = options.store_master_server_address();
+  connector.initialize_store_lookup(KVStoreBackend::create(config, {}),
+                                    std::move(layouts),
+                                    options.prefetch_timeout());
+}
 
 DistributedWorkerManager::DistributedWorkerManager(
     const runtime::Options& options)

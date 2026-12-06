@@ -18,7 +18,7 @@ limitations under the License.
 #include <algorithm>
 #include <optional>
 
-#include "core/kv_cache/manager/block_manager_pool.h"
+#include "core/kv_cache/manager/kv_cache_manager.h"
 
 namespace xllm::test {
 
@@ -29,7 +29,7 @@ inline bool contains_checkpoint(const BlockManager* leaf, const XXH3Key& hash) {
 }
 
 inline std::optional<CachePartitionCapacity> recurrent_capacity(
-    const BlockManagerPool& pool) {
+    const KVCacheManager& pool) {
   const auto snapshot = pool.capacity_snapshot(/*dp_rank=*/0);
   if (!snapshot) {
     return std::nullopt;

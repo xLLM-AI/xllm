@@ -84,6 +84,7 @@ cc_library(
     kv_transfer.h
     kv_transfer_coordinator_base.h
     vmm_kv_transfer_provider.h
+    kv_store_backend.h
     kv_cache_store.h
     mooncake_store_backend.h
     host_transfer/layout.h
@@ -98,6 +99,7 @@ cc_library(
   SRCS
     kv_transfer.cpp
     kv_transport_codec.cpp
+    kv_store_backend.cpp
     kv_cache_store.cpp
     mooncake_store_backend.cpp
     host_transfer/layout.cpp

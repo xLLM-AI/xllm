@@ -335,7 +335,6 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
       params.attn_metadata;
   if (!attn_metadata) {
     const layer::AttentionMetadataBuildOptions build_options{
-        .materialize_linear_state_validity = false,
         .materialize_fia_attn_mask_ = false};
     attn_metadata = std::make_shared<layer::AttentionMetadata>(
         layer::AttentionMetadataBuilder::build(params,

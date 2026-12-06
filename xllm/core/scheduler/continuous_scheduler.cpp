@@ -244,6 +244,7 @@ ContinuousSchedulerBase::~ContinuousSchedulerBase() {
     kv_cache_prefetcher_->shutdown();
   } else if (kv_cache_manager_->supports_host_cache_restore()) {
     kv_cache_manager_->set_prefetch_completion_callback({});
+    kv_cache_manager_->shutdown_storage_prefetch();
     kv_cache_manager_->drain_prefetch_completions();
   }
   if (pending_step_.has_value()) {

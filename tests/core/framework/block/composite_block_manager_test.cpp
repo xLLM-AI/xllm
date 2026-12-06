@@ -39,7 +39,6 @@ limitations under the License.
 #include "core/kv_cache/block/sliding_window_block_manager.h"
 #include "core/kv_cache/block/static_kv_block_pool.h"
 #include "core/kv_cache/layout/static_kv_layout.h"
-#include "core/kv_cache/manager/block_manager_pool.h"
 #include "core/kv_cache/manager/kv_cache_manager.h"
 #include "core/kv_cache/storage/vmm_kv_page_allocator.h"
 #include "core/util/utils.h"
@@ -1684,14 +1683,14 @@ TEST(CompositeBlockManagerTest, DecodeRoleLinearDefaultStrideDoesNotAbort) {
 TEST(CompositeBlockManagerTest,
      VirtualMemoryPoolUsesInjectedAllocatorForEveryDpRank) {
   TestVmmKVPageAllocator allocator(/*dp_size=*/2);
-  BlockManagerPool::Options options;
+  KVCacheManager::Options options;
   options.num_blocks(8)
       .block_size(4)
       .enable_vmm_kvcache(true)
       .virtual_block_bytes(16)
       .model_id(kInjectedCacheModel);
   {
-    BlockManagerPool pool(options, /*dp_size=*/2, &allocator);
+    KVCacheManager pool(options, /*dp_size=*/2, &allocator);
     pool.reserve_virtual_memory_padding_blocks();
     ASSERT_EQ(allocator.allocation_requests.size(), 2u);
     EXPECT_EQ(allocator.allocation_requests[0],
@@ -1987,14 +1986,14 @@ TEST(CompositeBlockManagerTest,
 
 TEST(CompositeBlockManagerTest, VirtualMemoryPoolReusesCompletedPromptPrefix) {
   TestVmmKVPageAllocator allocator(/*dp_size=*/1);
-  BlockManagerPool::Options options;
+  KVCacheManager::Options options;
   options.num_blocks(8)
       .block_size(4)
       .enable_vmm_kvcache(true)
       .enable_prefix_cache(true)
       .virtual_block_bytes(16)
       .model_id(kPrefixCacheModel);
-  BlockManagerPool pool(options, /*dp_size=*/1, &allocator);
+  KVCacheManager pool(options, /*dp_size=*/1, &allocator);
   const std::vector<int32_t> tokens = {1, 2, 3, 4, 5, 6, 7, 8, 9};
   Sequence producer = MakeTestSequence(0, tokens);
   ASSERT_TRUE(pool.allocate(&producer));
@@ -2024,7 +2023,7 @@ TEST(CompositeBlockManagerTest,
                            /*block_size=*/kBaseBlockSize,
                            /*window_size=*/128,
                            /*max_seqs_per_batch=*/4);
-  BlockManagerPool::Options options;
+  KVCacheManager::Options options;
   options.num_blocks(composite_options.num_blocks())
       .block_size(composite_options.block_size())
       .swa_blocks_per_seq(composite_options.swa_blocks_per_seq())
@@ -2033,7 +2032,7 @@ TEST(CompositeBlockManagerTest,
       .max_seqs_per_batch(composite_options.max_seqs_per_batch())
       .grouped_partitions(composite_options.grouped_partitions())
       .enable_prefix_cache(false);
-  BlockManagerPool pool(options);
+  KVCacheManager pool(options);
 
   Sequence fits = MakeTestSequence(0, std::vector<int32_t>(49152, 1));
   Sequence exceeds_c128 = MakeTestSequence(1, std::vector<int32_t>(49153, 1));
@@ -2048,13 +2047,13 @@ TEST(CompositeBlockManagerTest,
 TEST(CompositeBlockManagerTest,
      TotalCapacityExcludesVirtualMemoryPaddingBlock) {
   TestVmmKVPageAllocator allocator(/*dp_size=*/1);
-  BlockManagerPool::Options options;
+  KVCacheManager::Options options;
   options.num_blocks(8)
       .block_size(4)
       .enable_vmm_kvcache(true)
       .virtual_block_bytes(16)
       .model_id("capacity-boundary");
-  BlockManagerPool pool(options, /*dp_size=*/1, &allocator);
+  KVCacheManager pool(options, /*dp_size=*/1, &allocator);
   pool.reserve_virtual_memory_padding_blocks();
 
   Sequence fits = MakeTestSequence(0, std::vector<int32_t>(28, 1));
@@ -2069,9 +2068,9 @@ TEST(CompositeBlockManagerTest,
 
 TEST(CompositeBlockManagerTest,
      CacheCapacityCheckSeparatesCapacityFromCurrentHeadroom) {
-  BlockManagerPool::Options options;
+  KVCacheManager::Options options;
   options.num_blocks(8).block_size(4).enable_prefix_cache(false);
-  BlockManagerPool pool(options);
+  KVCacheManager pool(options);
   Sequence occupant = MakeTestSequence(0, std::vector<int32_t>(12, 1));
   Sequence candidate = MakeTestSequence(1, std::vector<int32_t>(28, 1));
   candidate.set_dp_rank(0);
@@ -2095,9 +2094,9 @@ TEST(CompositeBlockManagerTest,
 
 TEST(CompositeBlockManagerTest,
      CacheCapacityCheckPreservesDecodeHeadroomPerResourcePool) {
-  BlockManagerPool::Options options;
+  KVCacheManager::Options options;
   options.num_blocks(16).block_size(1).enable_prefix_cache(false);
-  BlockManagerPool pool(options);
+  KVCacheManager pool(options);
   Sequence decode = MakeTestSequence(0, std::vector<int32_t>(10, 1));
   Sequence candidate = MakeTestSequence(1, std::vector<int32_t>(5, 1));
   candidate.set_dp_rank(0);
@@ -2115,9 +2114,9 @@ TEST(CompositeBlockManagerTest,
 }
 
 TEST(CompositeBlockManagerTest, CacheCapacityCheckKeepsReservationsRankLocal) {
-  BlockManagerPool::Options options;
+  KVCacheManager::Options options;
   options.num_blocks(8).block_size(4).enable_prefix_cache(false);
-  BlockManagerPool pool(options, /*dp_size=*/2);
+  KVCacheManager pool(options, /*dp_size=*/2);
   Sequence admitted = MakeTestSequence(0, std::vector<int32_t>(16, 1));
   Sequence candidate = MakeTestSequence(1, std::vector<int32_t>(16, 1));
   admitted.set_dp_rank(0);
@@ -2142,13 +2141,13 @@ TEST(CompositeBlockManagerTest, CacheCapacityCheckKeepsReservationsRankLocal) {
 
 TEST(CompositeBlockManagerTest,
      CacheCapacityCheckWaitsForRequiredRecurrentState) {
-  BlockManagerPool::Options options;
+  KVCacheManager::Options options;
   options.num_blocks(16)
       .block_size(4)
       .enable_prefix_cache(false)
       .enable_linear_state(true)
       .linear_state_num_slots(2);
-  BlockManagerPool pool(options);
+  KVCacheManager pool(options);
   Sequence occupant = MakeTestSequence(0, std::vector<int32_t>(8, 1));
   Sequence candidate = MakeTestSequence(1, std::vector<int32_t>(8, 2));
   candidate.set_dp_rank(0);
@@ -2167,14 +2166,14 @@ TEST(CompositeBlockManagerTest,
 
 TEST(CompositeBlockManagerTest,
      CacheCapacityCheckDoesNotRequireOptionalRecurrentCheckpoint) {
-  BlockManagerPool::Options options;
+  KVCacheManager::Options options;
   options.num_blocks(16)
       .block_size(4)
       .enable_prefix_cache(true)
       .enable_linear_state(true)
       .linear_state_chunk_stride(4)
       .linear_state_num_slots(2);
-  BlockManagerPool pool(options);
+  KVCacheManager pool(options);
   Sequence sequence = MakeTestSequence(0, std::vector<int32_t>(12, 1));
   ASSERT_TRUE(pool.allocate(&sequence, /*num_tokens=*/4));
   sequence.kv_state().set_kv_cache_tokens_num(4);
@@ -2201,7 +2200,7 @@ TEST(CompositeBlockManagerTest,
      CacheCapacityCheckDoesNotReserveWindowHistoryAcrossChunks) {
   const std::vector<CacheComponent> components = {
       {CacheComponentRole::KEY, CacheScalarType::BFLOAT16, {0}}};
-  BlockManagerPool::Options options;
+  KVCacheManager::Options options;
   options.num_blocks(32)
       .block_size(4)
       .swa_num_blocks(3)
@@ -2209,7 +2208,7 @@ TEST(CompositeBlockManagerTest,
       .enable_prefix_cache(false)
       .grouped_partitions({PagedCachePartition(
           {"window-admission", 0}, 4, false, components, 1, 4)});
-  BlockManagerPool pool(options);
+  KVCacheManager pool(options);
   Sequence sequence = MakeTestSequence(0, std::vector<int32_t>(64, 1));
   sequence.set_dp_rank(0);
   EXPECT_EQ(pool.check_cache_capacity({{&sequence, 64}},
@@ -2224,13 +2223,13 @@ TEST(CompositeBlockManagerTest,
 TEST(CompositeBlockManagerTest,
      VirtualMemoryAdmissionTracksLiveGrowthPerDpRank) {
   TestVmmKVPageAllocator allocator(/*dp_size=*/2, /*max_pages_per_dp=*/3);
-  BlockManagerPool::Options options;
+  KVCacheManager::Options options;
   options.num_blocks(8)
       .block_size(4)
       .enable_vmm_kvcache(true)
       .virtual_block_bytes(16)
       .model_id(kInjectedCacheModel);
-  BlockManagerPool pool(options, /*dp_size=*/2, &allocator);
+  KVCacheManager pool(options, /*dp_size=*/2, &allocator);
 
   EXPECT_EQ(pool.admission_capacity(/*dp_rank=*/0), 0u);
   EXPECT_EQ(pool.admission_capacity(/*dp_rank=*/1), 0u);
@@ -2255,9 +2254,9 @@ TEST(CompositeBlockManagerTest,
 
 TEST(CompositeBlockManagerTest,
      PhysicalPoolRetainsConfiguredAdmissionCapacity) {
-  BlockManagerPool::Options options;
+  KVCacheManager::Options options;
   options.num_blocks(8).block_size(4).enable_prefix_cache(false);
-  BlockManagerPool pool(options, /*dp_size=*/2);
+  KVCacheManager pool(options, /*dp_size=*/2);
 
   EXPECT_EQ(pool.admission_capacity(/*dp_rank=*/0), pool.num_blocks());
   EXPECT_EQ(pool.admission_capacity(/*dp_rank=*/1), pool.num_blocks());
@@ -3173,14 +3172,14 @@ TEST_P(LinearStateWindowTest, OverlapPrefillKeepsOnlyLiveAndCheckpointBlocks) {
 
 TEST_P(LinearStateWindowTest, PoolReleasesCancelledSequenceBeforeResults) {
   for (const bool discard : {false, true}) {
-    BlockManagerPool::Options options;
+    KVCacheManager::Options options;
     options.num_blocks(32)
         .block_size(2)
         .enable_linear_state(true)
         .linear_state_chunk_stride(4)
         .linear_state_num_slots(8)
         .enable_prefix_cache(GetParam());
-    BlockManagerPool pool(options, 1);
+    KVCacheManager pool(options, 1);
     Sequence sequence = make_sequence(0, std::vector<int32_t>(13, 7));
     ASSERT_TRUE(pool.allocate(&sequence, 4));
     std::vector<Batch> first_batch(1);
@@ -3479,7 +3478,7 @@ TEST_F(SharedKVCacheBlockTest, EmbeddingShortagePreservesSharedCheckpoints) {
 }
 
 TEST_F(SharedKVCacheBlockTest, SharedPoolsRemainIndependentAcrossDpRanks) {
-  BlockManagerPool::Options options;
+  KVCacheManager::Options options;
   options.num_blocks(4)
       .block_size(2)
       .enable_linear_state(true)
@@ -3487,7 +3486,7 @@ TEST_F(SharedKVCacheBlockTest, SharedPoolsRemainIndependentAcrossDpRanks) {
       .linear_state_num_slots(4)
       .enable_shared_kv_cache(true)
       .enable_prefix_cache(false);
-  BlockManagerPool pool(options, /*dp_size=*/2);
+  KVCacheManager pool(options, /*dp_size=*/2);
   Sequence sequence = MakeTestSequence(/*index=*/0, {1, 2, 3, 4});
   sequence.set_dp_rank(0);
   ASSERT_TRUE(pool.allocate(&sequence, /*num_tokens=*/4));
@@ -3498,7 +3497,7 @@ TEST_F(SharedKVCacheBlockTest, SharedPoolsRemainIndependentAcrossDpRanks) {
 }
 
 TEST_F(SharedKVCacheBlockTest, AdmissionReservesTheLiveLinearSlot) {
-  BlockManagerPool::Options options;
+  KVCacheManager::Options options;
   options.num_blocks(4)
       .block_size(2)
       .enable_linear_state(true)
@@ -3506,7 +3505,7 @@ TEST_F(SharedKVCacheBlockTest, AdmissionReservesTheLiveLinearSlot) {
       .linear_state_num_slots(4)
       .enable_shared_kv_cache(true)
       .enable_prefix_cache(false);
-  BlockManagerPool pool(options);
+  KVCacheManager pool(options);
   Sequence sequence = MakeTestSequence(/*index=*/0, {1, 2, 3, 4, 5});
   EXPECT_EQ(pool.check_cache_capacity({{&sequence, 4}},
                                       CacheCapacityCheck::TOTAL_CAPACITY),
@@ -3517,7 +3516,7 @@ TEST_F(SharedKVCacheBlockTest, AdmissionReservesTheLiveLinearSlot) {
 }
 
 TEST_F(SharedKVCacheBlockTest, AggregateAdmissionCountsEveryLinearSlot) {
-  BlockManagerPool::Options options;
+  KVCacheManager::Options options;
   options.num_blocks(6)
       .block_size(2)
       .enable_linear_state(true)
@@ -3525,7 +3524,7 @@ TEST_F(SharedKVCacheBlockTest, AggregateAdmissionCountsEveryLinearSlot) {
       .linear_state_num_slots(6)
       .enable_shared_kv_cache(true)
       .enable_prefix_cache(false);
-  BlockManagerPool pool(options);
+  KVCacheManager pool(options);
   Sequence first = MakeTestSequence(/*index=*/0, {1, 2, 3, 4});
   Sequence second = MakeTestSequence(/*index=*/1, {1, 2, 3, 4});
   const std::vector<KVCacheManager::KVCacheReservation> reservations = {
@@ -3539,7 +3538,7 @@ TEST_F(SharedKVCacheBlockTest,
        CacheCapacityCheckCountsStateAndRemainingPromptInSharedPool) {
   for (const uint32_t state_slots : {1u, 4u}) {
     SCOPED_TRACE(state_slots);
-    BlockManagerPool::Options options;
+    KVCacheManager::Options options;
     options.num_blocks(2 * (4 + state_slots))
         .block_size(2)
         .enable_linear_state(true)
@@ -3547,7 +3546,7 @@ TEST_F(SharedKVCacheBlockTest,
         .enable_shared_kv_cache(true)
         .shared_linear_state_slots(state_slots)
         .enable_prefix_cache(false);
-    BlockManagerPool pool(options);
+    KVCacheManager pool(options);
     Sequence first = MakeTestSequence(0, std::vector<int32_t>(8, 1));
     Sequence second = MakeTestSequence(1, std::vector<int32_t>(8, 2));
     first.set_dp_rank(0);
@@ -3737,7 +3736,7 @@ TEST_F(SharedKVCacheBlockTest, CachedStateSlotsServeFullBlocks) {
 }
 
 TEST_F(SharedKVCacheBlockTest, AdmissionCountsSlotsPerBlockType) {
-  BlockManagerPool::Options options;
+  KVCacheManager::Options options;
   options.num_blocks(17)
       .block_size(2)
       .enable_linear_state(true)
@@ -3746,7 +3745,7 @@ TEST_F(SharedKVCacheBlockTest, AdmissionCountsSlotsPerBlockType) {
       .enable_shared_kv_cache(true)
       .shared_linear_state_slots(2)
       .enable_prefix_cache(false);
-  BlockManagerPool pool(options);
+  KVCacheManager pool(options);
   Sequence first = MakeTestSequence(/*index=*/0, {1, 2, 3, 4});
   Sequence second = MakeTestSequence(/*index=*/1, {1, 2, 3, 4});
   EXPECT_EQ(pool.check_cache_capacity({{&first, 28}},
@@ -4557,10 +4556,10 @@ const CachePartitionCapacity& capacity_for(
 }  // namespace
 
 TEST(CompositeBlockManagerTest, CacheSnapshotsAreReadOnlyAndRankLocal) {
-  BlockManagerPool::Options options;
+  KVCacheManager::Options options;
   options.num_blocks(8).block_size(4).enable_prefix_cache(true).model_id(
       "snapshot-rank");
-  BlockManagerPool pool(options, /*dp_size=*/2);
+  KVCacheManager pool(options, /*dp_size=*/2);
   const KVCacheManager& cache = pool;
   Sequence sequence = MakeTestSequence(0, std::vector<int32_t>(32, 7));
   const CachePartitionId id{"snapshot-rank", 0};
@@ -4611,13 +4610,13 @@ TEST(CompositeBlockManagerTest, CacheSnapshotsPreserveEveryPartitionIdentity) {
   const CachePartitionId coarse{"snapshot-model", 9};
   const std::vector<CacheComponent> components = {
       {CacheComponentRole::KEY, CacheScalarType::BFLOAT16, {0}}};
-  BlockManagerPool::Options options;
+  KVCacheManager::Options options;
   options.num_blocks(16)
       .block_size(4)
       .enable_prefix_cache(false)
       .grouped_partitions({PagedCachePartition(coarse, 8, false, components),
                            PagedCachePartition(fine, 4, false, components)});
-  BlockManagerPool pool(options);
+  KVCacheManager pool(options);
   const KVCacheManager& cache = pool;
   Sequence sequence = MakeTestSequence(0, std::vector<int32_t>(64, 7));
   const auto initial = cache.cache_growth_requirements(sequence,
@@ -4717,14 +4716,14 @@ TEST(CompositeBlockManagerTest,
 }
 
 TEST(CompositeBlockManagerTest, CacheSnapshotsIncludeSequenceResources) {
-  BlockManagerPool::Options options;
+  KVCacheManager::Options options;
   options.num_blocks(16)
       .block_size(4)
       .enable_prefix_cache(false)
       .num_speculative_tokens(2)
       .num_embedding_blocks(3)
       .max_seqs_per_batch(2);
-  BlockManagerPool pool(options);
+  KVCacheManager pool(options);
   Sequence sequence = MakeTestSequence(0, std::vector<int32_t>(32, 7));
   const auto requirements = pool.cache_growth_requirements(sequence,
                                                            /*num_tokens=*/16,
@@ -4748,13 +4747,13 @@ TEST(CompositeBlockManagerTest, CacheSnapshotsIncludeSequenceResources) {
 
 TEST(CompositeBlockManagerTest, VirtualSnapshotSeparatesLogicalAndLiveBounds) {
   TestVmmKVPageAllocator allocator(/*dp_size=*/2, /*max_pages_per_dp=*/3);
-  BlockManagerPool::Options options;
+  KVCacheManager::Options options;
   options.num_blocks(8)
       .block_size(4)
       .enable_vmm_kvcache(true)
       .virtual_block_bytes(16)
       .model_id("snapshot-virtual");
-  BlockManagerPool pool(options, /*dp_size=*/2, &allocator);
+  KVCacheManager pool(options, /*dp_size=*/2, &allocator);
   const KVCacheManager& cache = pool;
   const auto before = cache.capacity_snapshot(/*dp_rank=*/0);
   ASSERT_TRUE(before.has_value());

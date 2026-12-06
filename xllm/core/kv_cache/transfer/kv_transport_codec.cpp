@@ -29,6 +29,9 @@ bool valid_block_type(int32_t value) { return proto::BlockType_IsValid(value); }
 
 bool valid_block_id(int32_t value) { return value >= 0; }
 
+bool valid_destination(TransferType direction, int32_t id) {
+  return direction == TransferType::H2G ? id == -1 : valid_block_id(id);
+}
 bool valid_prefetch_source_id(int32_t value) {
   // Store GET addresses its source by hash; -1 denotes no local source block.
   return value == -1 || valid_block_id(value);
@@ -51,7 +54,9 @@ bool proto_to_block_transfer_info(
   for (const proto::BlockTransferInfo& pb_info :
        pb_block_transfer_info.transfer_infos()) {
     if (!valid_block_id(pb_info.src_block_id()) ||
-        !valid_block_id(pb_info.dst_block_id()) ||
+        !valid_destination(
+            static_cast<TransferType>(pb_block_transfer_info.transfer_type()),
+            pb_info.dst_block_id()) ||
         pb_info.hash_key().size() != XXH3_128BITS_HASH_VALUE_LEN ||
         !valid_block_type(pb_info.block_type())) {
       return false;
@@ -89,7 +94,7 @@ bool block_transfer_info_to_proto(
 
     if (!valid_transfer_type(static_cast<int32_t>(info.transfer_type)) ||
         !valid_block_id(info.src_block_id) ||
-        !valid_block_id(info.dst_block_id) ||
+        !valid_destination(info.transfer_type, info.dst_block_id) ||
         !valid_block_type(static_cast<int32_t>(info.block_type))) {
       return false;
     }

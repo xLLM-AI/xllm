@@ -551,6 +551,9 @@ class HostKVConnector::SlotReservation final : public Reservation {
 };
 KVConnector::Allocation HostKVConnector::allocate_cache(
     AllocationOption& option) {
+  if (auto* read = dynamic_cast<StoreReadOption*>(&option)) {
+    return reserve_store_read(*read);
+  }
   auto* write = dynamic_cast<WriteRequest*>(&option);
   if (!write) {
     return folly::makeUnexpected(NoAllocation::UNSUPPORTED);
@@ -774,7 +777,7 @@ KVConnector::BuildResult HostKVConnector::build_transfer_plan(
         pages.sources[i].id(),
         pages.host_blocks[i].id(),
         pages.host_blocks[i].get_immutable_hash_value(),
-        TransferType::D2H2G,
+        TransferType::D2H,
         pages.block_types[i]);
   }
   return Plan(std::make_shared<HostPlan>(*this, std::move(*request)));
@@ -783,10 +786,17 @@ KVConnector::BuildResult HostKVConnector::build_transfer_plan(
 void HostKVConnector::complete_write(int32_t dp_rank,
                                      WriteReservation& write,
                                      const Result& result) {
+  std::vector<Block> snapshot;
+  if (result.outcome == Outcome::SUCCEEDED && snapshot_callback_) {
+    snapshot = write.host_blocks;
+  }
   finalize_host_blocks(result.outcome == Outcome::SUCCEEDED,
                        std::move(write.host_blocks),
                        write.block_types,
                        *host_manager(dp_rank));
+  if (!snapshot.empty()) {
+    snapshot_callback_(dp_rank, std::move(snapshot), write.block_types);
+  }
 }
 
 void HostKVConnector::start_plan(TransferRequest request) {

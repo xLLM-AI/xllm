@@ -1544,7 +1544,7 @@ uint32_t WorkerImpl::transfer_kv_blocks(
     const std::vector<BlockTransferInfo>& block_transfer_info) {
   if (hierarchy_kv_transfer_ != nullptr) {
     if (!block_transfer_info.empty() &&
-        block_transfer_info.front().transfer_type == TransferType::D2H2G) {
+        block_transfer_info.front().transfer_type == TransferType::D2H) {
       // Schedule-overlap can deliver the D2H RPC before the preceding forward
       // task has enqueued its kernels. Queue D2H on the same single-threaded
       // worker executor so it runs after that forward; the hierarchy transfer
@@ -1631,6 +1631,7 @@ WorkerImpl::create_hierarchy_kv_transfer() {
       .layers_wise_copy_batchs(options_.layers_wise_copy_batchs())
       .enable_mla(options_.enable_mla())
       .enable_kvcache_store(options_.enable_kvcache_store())
+      .store_backend(options_.store_backend())
       .store_protocol(options_.store_protocol())
       .store_rdma_devices(options_.store_rdma_devices())
       .store_master_server_address(options_.store_master_server_address())
@@ -1714,10 +1715,11 @@ void WorkerImpl::set_hierarchy_layer_synchronizer(Params& input_params) {
   }
 }
 
-std::vector<uint8_t> WorkerImpl::prefetch_kv_blocks(
+StoreKeyHits WorkerImpl::prefetch_kv_blocks(
     Slice<BlockTransferInfo>& block_transfer_info) {
   if (hierarchy_kv_transfer_ == nullptr) {
-    return std::vector<uint8_t>(block_transfer_info.size(), /*value=*/0);
+    return folly::makeUnexpected(
+        std::string("Store prefetch has no Host cache"));
   }
   return hierarchy_kv_transfer_->prefetch_kv_blocks(block_transfer_info);
 }

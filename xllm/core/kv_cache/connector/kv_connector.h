@@ -76,7 +76,7 @@ class KVConnector {
    public:
     virtual ~TransferOption() = default;
   };
-  enum class Outcome { SUCCEEDED, INCOMPLETE, CANCELLED };
+  enum class Outcome { SUCCEEDED, INCOMPLETE, CANCELLED, FAILED };
   struct Result {
     Outcome outcome;
     size_t completed_units;
@@ -112,16 +112,12 @@ class KVConnector {
 
  protected:
   void wait_for_transfers();
+  void enqueue_completion(folly::Function<void()> completion);
 
  private:
-  struct Completed {
-    Plan plan;
-    OnDone deliver;
-    Result result;
-  };
   mutable std::mutex mutex_;
   CompletionCallback wake_;
-  std::deque<Completed> completed_;
+  std::deque<folly::Function<void()>> completed_;
   KVTransferTracker transfers_;
 };
 

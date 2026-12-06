@@ -113,7 +113,7 @@ class RecordingTransferWorker final : public LLMWorkerImpl {
     return transfer_result_;
   }
 
-  std::vector<uint8_t> prefetch_kv_blocks(
+  StoreKeyHits prefetch_kv_blocks(
       Slice<BlockTransferInfo>& block_transfer_info) override {
     ++prefetch_count_;
     return std::vector<uint8_t>(block_transfer_info.size(), /*value=*/1);
@@ -467,9 +467,9 @@ TEST_F(MTPHostOffloadTest, StorePrefetchWithoutHierarchyMisses) {
   worker.replace_transfer_workers(std::move(target), std::move(draft));
   Slice<BlockTransferInfo> transfer_slice(transfer_info);
 
-  const std::vector<uint8_t> hits = worker.prefetch_kv_blocks(transfer_slice);
+  const auto hits = worker.prefetch_kv_blocks(transfer_slice);
 
-  EXPECT_EQ(hits, std::vector<uint8_t>({0}));
+  EXPECT_TRUE(hits.hasError());
   EXPECT_EQ(target_ptr->prefetch_count(), 0U);
   EXPECT_EQ(draft_ptr->prefetch_count(), 0U);
 }
@@ -608,7 +608,7 @@ TEST_F(MTPHostOffloadTest, UnifiedTransferRoundTripUsesSharedSynchronizer) {
 
   BlockTransferInfo offload_info(kSourceBlockId, /*dst_block_id=*/0);
   offload_info.block_type = BlockType::KV;
-  offload_info.transfer_type = TransferType::D2H2G;
+  offload_info.transfer_type = TransferType::D2H;
   EXPECT_EQ(worker.transfer_kv_blocks(kBatchId, {offload_info}), 1U);
 
   BlockTransferInfo load_info(/*src_block_id=*/0, kDestinationBlockId);
@@ -677,7 +677,7 @@ TEST_F(MTPHostOffloadTest, D2HUsesSpeculativeWorkerExecutor) {
 
   BlockTransferInfo offload_info(kSourceBlockId, /*dst_block_id=*/0);
   offload_info.block_type = BlockType::KV;
-  offload_info.transfer_type = TransferType::D2H2G;
+  offload_info.transfer_type = TransferType::D2H;
   std::future<uint32_t> transfer_future =
       std::async(std::launch::async, [&worker, offload_info]() {
         return worker.transfer_kv_blocks(kBatchId, {offload_info});
@@ -745,7 +745,7 @@ TEST_F(MTPHostOffloadTest, Dsv4DraftSkipsUnsupportedCompressedBlockTypes) {
 
     offload_info.emplace_back(kSourceBlockId, /*dst_block_id=*/0);
     offload_info.back().block_type = block_type;
-    offload_info.back().transfer_type = TransferType::D2H2G;
+    offload_info.back().transfer_type = TransferType::D2H;
     load_info.emplace_back(/*src_block_id=*/0, kDestinationBlockId);
     load_info.back().block_type = block_type;
     load_info.back().transfer_type = TransferType::H2D;
