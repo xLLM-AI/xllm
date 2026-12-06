@@ -29,7 +29,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/framework/parallel_state/process_group.h"
-#include "core/kv_cache/layout/cache_layout_builder.h"
+#include "core/kv_cache/storage/cache_layout_builder.h"
 #include "core/kv_cache/storage/kv_cache.h"
 #include "core/kv_cache/storage/tensor_byte_size.h"
 #include "core/kv_cache/transfer/host_transfer/transfer_utils.h"

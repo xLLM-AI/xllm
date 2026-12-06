@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "core/kv_cache/layout/cache_layout_builder.h"
+#include "core/kv_cache/storage/cache_layout_builder.h"
 
 #include <algorithm>
 #include <limits>

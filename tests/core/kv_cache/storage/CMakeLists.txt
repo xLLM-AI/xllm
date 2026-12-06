@@ -2,6 +2,25 @@ include(cc_test)
 
 cc_test(
   NAME
+    cache_layout_builder_test
+  CPU_ONLY
+  SRCS
+    cache_layout_builder_test.cpp
+  DEPS
+    :kv_cache
+    :common_layers
+    GTest::gtest_main
+)
+target_link_libraries(cache_layout_builder_test
+                      PUBLIC
+                      Python::Python
+                      $<$<BOOL:${USE_NPU}>:ascendcl>
+                      $<$<BOOL:${USE_NPU}>:hccl>
+                      $<$<BOOL:${USE_NPU}>:c_sec>
+                      $<$<BOOL:${USE_NPU}>:nnopbase>)
+
+cc_test(
+  NAME
     linear_state_restore_test
   CPU_ONLY
   SRCS
@@ -36,6 +55,7 @@ cc_test(
     kv_cache_test.cpp
   DEPS
     :kv_cache
+    :kv_cache_estimation
     :static_kv_tensor_allocator
     GTest::gtest_main
 )
