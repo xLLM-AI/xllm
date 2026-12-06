@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Run with four idle NPUs: torchrun --standalone --nproc_per_node=4 -m pytest -q -s tests/python/test_minimax_h3_output.py."""
+"""Run with four or eight idle NPUs using torchrun and XLLM_TEST_NPU=1."""
 
 import os
 from collections.abc import Iterator
@@ -24,12 +24,13 @@ import torch.distributed as dist
 from diffusers import MiniMaxH3Transformer3DModel
 
 from scripts.logger import logger
+from xllm.python.dit.models.transformers import minimax_h3
 from xllm.python.dit.models.transformers.minimax_h3 import MiniMaxH3Denoiser, PackedConditioning, PackedLayout
 from xllm.python.dit.parallel import SequenceParallel, TensorParallel
 
 pytestmark = pytest.mark.skipif(
-    os.environ.get("XLLM_TEST_NPU") != "1" or os.environ.get("WORLD_SIZE") != "4",
-    reason="requires torchrun with four idle NPUs",
+    os.environ.get("XLLM_TEST_NPU") != "1" or os.environ.get("WORLD_SIZE") not in {"4", "8"},
+    reason="requires torchrun with four or eight idle NPUs",
 )
 
 
@@ -51,22 +52,35 @@ def _gather(tensor: torch.Tensor, group: dist.ProcessGroup, axis: int) -> torch.
 
 
 @pytest.fixture(scope="module")
-def parallel_groups() -> Iterator[tuple[dist.ProcessGroup, dist.ProcessGroup]]:
+def distributed_world() -> Iterator[None]:
     import torch_npu  # noqa: F401
 
     torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
     dist.init_process_group("hccl")
+    yield
+    dist.destroy_process_group()
+
+
+@pytest.fixture(scope="module", params=(1, 2, 4, 8))
+def parallel_groups(
+    request: pytest.FixtureRequest, distributed_world: None
+) -> tuple[dist.ProcessGroup, dist.ProcessGroup]:
+    tp_size = int(request.param)
+    world = dist.get_world_size()
+    if world % tp_size:
+        pytest.skip("TP size must divide the available NPU count")
     rank = dist.get_rank()
-    for ranks in ([0, 1], [2, 3]):
+    for start in range(0, world, tp_size):
+        ranks = list(range(start, start + tp_size))
         group = dist.new_group(ranks)
         if rank in ranks:
             tp_group = group
-    for ranks in ([0, 2], [1, 3]):
+    for offset in range(tp_size):
+        ranks = list(range(offset, world, tp_size))
         group = dist.new_group(ranks)
         if rank in ranks:
             sp_group = group
-    yield tp_group, sp_group
-    dist.destroy_process_group()
+    return tp_group, sp_group
 
 
 @pytest.mark.parametrize("dual_timestep", [False, True])
@@ -76,11 +90,16 @@ def test_output_heads_preserve_packed_rows(
     tmp_path: Path,
     media_layout: str,
     dual_timestep: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # The shared test runtime owns kernel policy. Compare topology with real
+    # Torch NPU operators; service tests cover the fused H3 execution path.
+    monkeypatch.setattr(minimax_h3, "_supports_fused_block", lambda _device: False)
     tp_group, sp_group = parallel_groups
     device = torch.device("npu", int(os.environ["LOCAL_RANK"]))
     tp_inputs: list[tuple[int, ...]] = []
     sp_inputs: list[torch.Tensor] = []
+    sp_exchanges: list[bool] = []
 
     def tp_gather(tensor: torch.Tensor) -> torch.Tensor:
         tp_inputs.append(tuple(tensor.shape))
@@ -94,14 +113,20 @@ def test_output_heads_preserve_packed_rows(
         dist.all_reduce(tensor, group=tp_group)
         return tensor
 
-    def unused_exchange(tensor: torch.Tensor, scatter_heads: bool) -> torch.Tensor:
-        raise AssertionError("Output heads must not exchange attention heads")
+    def exchange(tensor: torch.Tensor, scatter_heads: bool) -> torch.Tensor:
+        sp_exchanges.append(scatter_heads)
+        scatter_axis, gather_axis = (2, 1) if scatter_heads else (1, 2)
+        size = dist.get_world_size(sp_group)
+        packed = torch.stack([part.contiguous() for part in tensor.chunk(size, dim=scatter_axis)])
+        received = torch.empty_like(packed)
+        dist.all_to_all_single(received, packed, group=sp_group)
+        return torch.cat(list(received.unbind(0)), dim=gather_axis).contiguous()
 
-    tp = TensorParallel(dist.get_rank(tp_group), 2, reduce, tp_gather)
-    sp = SequenceParallel(dist.get_rank(sp_group), 2, sp_gather, unused_exchange)
+    tp = TensorParallel(dist.get_rank(tp_group), dist.get_world_size(tp_group), reduce, tp_gather)
+    sp = SequenceParallel(dist.get_rank(sp_group), dist.get_world_size(sp_group), sp_gather, exchange)
     torch.manual_seed(37)
     reference = MiniMaxH3Transformer3DModel(
-        num_attention_heads=4,
+        num_attention_heads=8,
         attention_head_dim=32,
         hidden_size=128,
         num_layers=1,
@@ -121,13 +146,14 @@ def test_output_heads_preserve_packed_rows(
     for name in ("proj_out", "audio_proj_out"):
         loaded = getattr(denoiser.model, name)
         for parameter in ("weight", "bias"):
-            expected = tensors[f"{name}.{parameter}"].chunk(2)[tp.rank]
+            expected = tensors[f"{name}.{parameter}"].chunk(tp.size)[tp.rank]
             torch.testing.assert_close(getattr(loaded, parameter).cpu(), expected, rtol=0, atol=0)
         assert loaded.weight.dtype == torch.float32
     reference.proj_out.to(device)
     reference.audio_proj_out.to(device)
 
-    rows, padded_rows, local_rows = 113, 128, 64
+    rows, padded_rows = 113, 128
+    local_rows = padded_rows // sp.size
     indices = torch.arange(rows, device=device)
     if media_layout == "audio_first":
         audio_indices, video_indices = indices[7:47], indices[47:]
@@ -168,6 +194,32 @@ def test_output_heads_preserve_packed_rows(
         )
         assert result.dtype == torch.float32
     assert len(sp_inputs) == 1
-    assert sp_inputs[0].shape == (1, local_rows, 12)
+    video_channels = expected[0].size(-1) // tp.size
+    audio_channels = expected[1].size(-1) // tp.size
+    assert sp_inputs[0].shape == (1, local_rows, video_channels + audio_channels)
     assert sp_inputs[0].dtype == torch.float32
-    assert tp_inputs[-2:] == [(1, video_indices.numel(), 8), (1, audio_indices.numel(), 4)]
+    assert tp_inputs[-2:] == [(1, video_indices.numel(), video_channels), (1, audio_indices.numel(), audio_channels)]
+    assert not sp_exchanges
+
+    unsharded = MiniMaxH3Denoiser(
+        str(tmp_path),
+        [_TensorShard(tensors)],
+        device,
+        TensorParallel(0, 1, lambda value: value, lambda value: value),
+        SequenceParallel(0, 1, lambda value: value, lambda value, scatter_heads: value),
+    )
+    prompt = torch.randn(1, layout.text_indices.numel(), 5120, device=device)
+    video = torch.randn(1, video_indices.numel(), reference.proj_out.out_features, device=device)
+    audio = torch.randn(1, audio_indices.numel(), reference.audio_proj_out.out_features, device=device)
+    times = torch.tensor([0.73, 0.18] if dual_timestep else [0.73], device=device)
+    with torch.no_grad():
+        conditioning = denoiser.prepare_conditioning(prompt, layout)
+        local_conditioning = unsharded.prepare_conditioning(prompt, layout)
+        predictions = denoiser(video, audio, times, timesteps, conditioning)
+        local_predictions = unsharded(video, audio, times, timesteps, local_conditioning)
+    for modality, prediction, target in zip(("video", "audio"), predictions, local_predictions, strict=True):
+        # BF16 matmuls can use different reduction orders across TP layouts.
+        torch.testing.assert_close(prediction, target, rtol=2e-2, atol=1e-2)
+        logger.info(
+            f"rank={dist.get_rank()} TP{tp.size}/SP{sp.size} {modality} prediction max_abs={(prediction - target).abs().max().item():.8g}"
+        )

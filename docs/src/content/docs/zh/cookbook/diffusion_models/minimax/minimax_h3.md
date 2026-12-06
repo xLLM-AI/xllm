@@ -109,9 +109,21 @@ VAE 保持 FP32，每张参与的 NPU 都会加载完整的视频 VAE 权重，�
 `--dit_laser_attention_enabled=true`，默认值为 `false`。继续使用本文说明的
 checkpoint、文本条件、请求字段及并行配置；启用 Laser 不会运行文本编码器。
 
-Python 路径使用四卡 TP2/SP2/VAE4 配置，并设置
-`--model_impl=python --dit_laser_attention_enabled=true`。
+Python 路径设置 `--model_impl=python --dit_laser_attention_enabled=true`。
+FL2VA 在四卡或八卡上接受满足 `TP * SP = --nnodes` 的 TP/SP 分解，要求
+CFG1、DP1 和 `--vae_size=--nnodes`，checkpoint 维度仍须满足上文的整除条件。
 Worker 从同一版本的 xllm-kernel 加载 Laser Attention。
+
+| 卡数 | `--tp_size` | `--sp_size` | `--vae_size` |
+| --- | --- | --- | --- |
+| 四卡 | `2` | `2` | `4` |
+| 四卡 | `4` | `1` | `4` |
+| 八卡 | `2` | `4` | `8` |
+| 八卡 | `4` | `2` | `8` |
+| 八卡 | `8` | `1` | `8` |
+
+TP1 在每张 NPU 上保留完整 Transformer；标准 BF16 权重本身约占 61.7 GiB，
+还需为 VAE 和激活预留 HBM。
 
 H3 对有效长度至少为 2,048、head dimension 不超过 128 的 self-attention
 选择 Laser，短序列使用现有 dense attention 算子。H3 会排除 SP padding，
@@ -192,9 +204,10 @@ TP 大于 1 且关闭 Cache-DiT 时，权重驻留的 Python eager 路径先计�
 再在每次 denoiser 调用中合并为一次 gather，保持 FP32 SiLU 和 BF16 调制的运算顺序。
 开启 Cache-DiT 时仍逐层计算 AdaLN，跳过的 block 不会被额外预计算。
 
-`--model_impl=python` 可启用 Cache-DiT 1.5.1。T2VA 支持四卡和八卡，Ref2VA 支持 4、8 或 16
-张昇腾 A3 NPU。各卡数分别使用 TP2/SP2/VAE4、TP2/SP4/VAE8 和 TP2/SP8/VAE16。A2/A3
-Docker 镜像构建时安装此依赖，版本由 `CACHE_DIT_VERSION` 构建参数控制。
+`--model_impl=python` 可启用 Cache-DiT 1.5.1，T2VA 支持上表中的 Python FL2VA 配置。
+Ref2VA 支持 4、8 或 16 张昇腾 A3 NPU，分别使用 TP2/SP2/VAE4、TP2/SP4/VAE8 和
+TP2/SP8/VAE16。A2/A3 Docker 镜像构建时安装此依赖，版本由 `CACHE_DIT_VERSION`
+构建参数控制。
 
 保持 `--enable_graph=false --enable_rolling_load=false`。
 Cache-DiT 是近似计算：命中时使用缓存残差或 Taylor 外推替代中间 blocks。

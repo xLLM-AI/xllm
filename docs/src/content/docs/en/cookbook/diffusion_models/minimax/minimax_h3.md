@@ -119,9 +119,23 @@ To enable Laser on Ascend NPUs, change the service argument above to
 checkpoint, text conditioning, request fields and parallel layout described
 in this recipe; enabling Laser does not run the text encoder.
 
-For the Python pipeline, use the four-NPU TP2/SP2/VAE4 layout with
+For the Python pipeline, set
 `--model_impl=python --dit_laser_attention_enabled=true`.
-The worker loads Laser Attention from the matching xllm-kernel package.
+FL2VA accepts TP/SP decompositions on four or eight NPUs with
+`TP * SP = --nnodes`, CFG1, DP1, and `--vae_size=--nnodes`. Checkpoint dimensions
+must satisfy the divisibility requirements above. The worker loads Laser
+Attention from the matching xllm-kernel package.
+
+| NPUs | `--tp_size` | `--sp_size` | `--vae_size` |
+| --- | --- | --- | --- |
+| Four | `2` | `2` | `4` |
+| Four | `4` | `1` | `4` |
+| Eight | `2` | `4` | `8` |
+| Eight | `4` | `2` | `8` |
+| Eight | `8` | `1` | `8` |
+
+TP1 keeps the full Transformer on each NPU. Its standard BF16 weights alone
+occupy about 61.7 GiB; allow additional HBM for the VAE and activations.
 
 H3 selects Laser for self-attention with at least 2,048 live tokens and a
 head dimension no greater than 128. Short sequences use the existing dense
@@ -208,10 +222,10 @@ pipeline computes each block's local AdaLN projection and gathers them together
 once per denoiser call. The FP32 SiLU and BF16 modulation order are preserved.
 Cache-DiT keeps per-block AdaLN so skipped blocks do not perform extra projections.
 
-With `--model_impl=python`, optional Cache-DiT 1.5.1 supports T2VA on four or
-eight NPUs and Ref2VA on four, eight, or 16 Ascend A3 NPUs. Use TP2 with SP2/VAE4,
-SP4/VAE8, or SP8/VAE16, respectively. The A2/A3 Docker images install the
-dependency using the `CACHE_DIT_VERSION` build argument.
+With `--model_impl=python`, optional Cache-DiT 1.5.1 supports T2VA with the
+Python FL2VA layouts above. Ref2VA supports four, eight, or 16 Ascend A3 NPUs
+with TP2 and SP2/VAE4, SP4/VAE8, or SP8/VAE16, respectively. The A2/A3 Docker
+images install the dependency using the `CACHE_DIT_VERSION` build argument.
 
 Keep `--enable_graph=false --enable_rolling_load=false`.
 Cache-DiT is approximate: skipped middle blocks use cached residuals or Taylor
