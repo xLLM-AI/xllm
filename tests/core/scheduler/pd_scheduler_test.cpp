@@ -1469,6 +1469,8 @@ TEST(PDSchedulerTest, PushMovesOnlyMissingPageBeforeDecodeAcceptsOnce) {
   auto local = make_request({1, 2, 3, 4});
   local->state().decode_address = "decode";
   local->state().arrival_time = std::chrono::steady_clock::now();
+  const int64_t server_ttft_count =
+      HISTOGRAM_server_time_to_first_token_latency_milliseconds.count();
   local->state().output_func = [](const RequestOutput&) { return true; };
   ASSERT_TRUE(prefill.reserve_decode(
       *local, butil::endpoint2str(server.listen_address()).c_str()));
@@ -1508,7 +1510,8 @@ TEST(PDSchedulerTest, PushMovesOnlyMissingPageBeforeDecodeAcceptsOnce) {
   std::shared_ptr<Request> queued;
   if (copy_started == std::future_status::ready) {
     EXPECT_EQ(sequence->kv_state().num_blocks(BlockType::KV), 2u);
-    EXPECT_FALSE(local->server_ttft_seconds().has_value());
+    EXPECT_EQ(HISTOGRAM_server_time_to_first_token_latency_milliseconds.count(),
+              server_ttft_count);
     EXPECT_FALSE(decode.pop_decode_request_for_test(&queued));
   }
   worker->resume.set_value();
@@ -1524,7 +1527,8 @@ TEST(PDSchedulerTest, PushMovesOnlyMissingPageBeforeDecodeAcceptsOnce) {
   EXPECT_EQ(worker->destination_pages.at(shared_page), 17);
   EXPECT_EQ(worker->destination_pages.at(dst[1].id()), 23);
   EXPECT_EQ(queued->sequences().front()->tokens().back(), 42);
-  EXPECT_TRUE(local->server_ttft_seconds().has_value());
+  EXPECT_EQ(HISTOGRAM_server_time_to_first_token_latency_milliseconds.count(),
+            server_ttft_count + 1);
   EXPECT_EQ(sequence->kv_state().num_blocks(BlockType::KV), 0u);
   EXPECT_FALSE(recv_first_generation(
       &decode, {}, 0, 0.1, 0.0, local->state().pd_reservation_id));
