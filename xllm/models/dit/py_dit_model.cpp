@@ -189,23 +189,24 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
         }
       });
     }
-    if (config.dit_sp_communication_overlap()) {
-      pipeline_args["sp_exchange_async"] = py::cpp_function(
-          [sp](const torch::Tensor& input, bool scatter_heads) {
-            const int32_t scatter_dim = scatter_heads ? 2 : 1;
-            const int32_t gather_dim = scatter_heads ? 1 : 2;
-            std::function<torch::Tensor()> work;
-            {
-              py::gil_scoped_release release;
-              work = parallel_state::all_to_all_4D(
-                  input, scatter_dim, gather_dim, /*async_ops=*/true, sp);
-            }
-            return py::cpp_function([work = std::move(work)]() mutable {
-              py::gil_scoped_release release;
-              return work();
-            });
+  }
+  if (minimax_h3 && group_size(sp) > 1 &&
+      config.dit_sp_communication_overlap()) {
+    pipeline_args["sp_exchange_async"] =
+        py::cpp_function([sp](const torch::Tensor& input, bool scatter_heads) {
+          const int32_t scatter_dim = scatter_heads ? 2 : 1;
+          const int32_t gather_dim = scatter_heads ? 1 : 2;
+          std::function<torch::Tensor()> work;
+          {
+            py::gil_scoped_release release;
+            work = parallel_state::all_to_all_4D(
+                input, scatter_dim, gather_dim, /*async_ops=*/true, sp);
+          }
+          return py::cpp_function([work = std::move(work)]() mutable {
+            py::gil_scoped_release release;
+            return work();
           });
-    }
+        });
   }
   pipeline_ = pipeline_class(
       c10::str(device()),

@@ -15,7 +15,7 @@
 """Run with four or eight idle NPUs using torchrun and XLLM_TEST_NPU=1."""
 
 import os
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
@@ -24,8 +24,10 @@ import torch.distributed as dist
 from diffusers import MiniMaxH3Transformer3DModel
 
 from scripts.logger import logger
+from xllm.python.dit.models.transformers import minimax_h3
 from xllm.python.dit.models.transformers.minimax_h3 import (
     MiniMaxH3Denoiser,
+    MiniMaxH3SequenceParallel,
     PackedLayout,
     _forward_block,
 )
@@ -75,13 +77,18 @@ def parallel_groups() -> Iterator[tuple[dist.ProcessGroup, dist.ProcessGroup]]:
     dist.destroy_process_group()
 
 
+@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("dual_timestep", [False, True])
 def test_batched_adaln_preserves_modulation_blocks_and_predictions(
     parallel_groups: tuple[dist.ProcessGroup, dist.ProcessGroup],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     dual_timestep: bool,
+    asynchronous: bool,
 ) -> None:
+    # The tiny model cannot enter the 5376-wide fused block. Keep the shared
+    # test kernel policy while exercising real projections and collectives.
+    monkeypatch.setattr(minimax_h3, "_supports_fused_block", lambda _device: False)
     tp_group, sp_group = parallel_groups
     device = torch.device("npu", int(os.environ["LOCAL_RANK"]))
     gathers: list[tuple[int, ...]] = []
@@ -105,8 +112,30 @@ def test_batched_adaln_preserves_modulation_blocks_and_predictions(
         dist.all_to_all_single(received, packed, group=sp_group)
         return torch.cat(list(received.unbind(0)), dim=gather_axis).contiguous()
 
+    async_calls: list[bool] = []
+
+    def async_exchange(tensor: torch.Tensor, scatter_heads: bool) -> Callable[[], torch.Tensor]:
+        async_calls.append(scatter_heads)
+        scatter_axis, gather_axis = (2, 1) if scatter_heads else (1, 2)
+        size = dist.get_world_size(sp_group)
+        packed = torch.stack([part.contiguous() for part in tensor.chunk(size, dim=scatter_axis)])
+        received = torch.empty_like(packed)
+        work = dist.all_to_all_single(received, packed, group=sp_group, async_op=True)
+
+        def finish() -> torch.Tensor:
+            work.wait()
+            return torch.cat(list(received.unbind(0)), dim=gather_axis).contiguous()
+
+        return finish
+
     tp = TensorParallel(dist.get_rank(tp_group), 2, reduce, tp_gather)
-    sp = SequenceParallel(dist.get_rank(sp_group), dist.get_world_size(sp_group), sp_gather, exchange)
+    sp = MiniMaxH3SequenceParallel(
+        dist.get_rank(sp_group),
+        dist.get_world_size(sp_group),
+        sp_gather,
+        exchange,
+        async_exchange=async_exchange if asynchronous else None,
+    )
     torch.manual_seed(41)
     reference = MiniMaxH3Transformer3DModel(
         num_attention_heads=8,
@@ -185,6 +214,14 @@ def test_batched_adaln_preserves_modulation_blocks_and_predictions(
         assert (times.numel(), 2304) not in gathers
         for value, target in zip(predictions, eager_predictions):
             torch.testing.assert_close(value, target, rtol=0, atol=0)
+
+        assert bool(async_calls) == asynchronous
+        if asynchronous:
+            denoiser._sp = SequenceParallel(sp.rank, sp.size, sp_gather, exchange)
+            synchronous_predictions = denoiser(video, audio, times, timesteps, conditioning)
+            denoiser._sp = sp
+            for value, target in zip(predictions, synchronous_predictions, strict=True):
+                torch.testing.assert_close(value, target, rtol=0, atol=0)
 
         from xllm.python.dit.cache_dit.adapters.minimax_h3 import MiniMaxH3CacheStack
         from xllm.python.dit.cache_dit.runtime import CacheDiTRuntime
