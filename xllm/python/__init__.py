@@ -70,6 +70,7 @@ def initialize_runtime() -> None:
     elif current_platform.is_npu():
         xllm_kernel = _load_kernel_package()
 
+        from xllm_kernel.ops.attention.dsa.indexer import has_cann_indexer_operators
         from xllm_kernel.ops.attention.gdn.mega import has_mega_gdn_mtp_decode_varlen
         from xllm_kernel.ops.attention.mla import has_mla_preprocess_v2
         from xllm_kernel.ops.attention.msa import has_minimax_m3_sparse_attention
@@ -110,7 +111,7 @@ def initialize_runtime() -> None:
                 "quant_lightning_indexer",
                 "quant_lightning_indexer_metadata",
                 "scatter_nd_update",
-                "pool_key_indexer",
+                *(("pool_key_indexer",) if has_cann_indexer_operators() else ()),
                 "quant_matmul",
                 "quant_matmul_out",
                 "quantize_per_tensor",

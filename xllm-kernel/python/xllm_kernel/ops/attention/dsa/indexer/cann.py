@@ -4,13 +4,13 @@
 import cann_ops_transformer
 
 from xllm_kernel.ops.attention.dsa.indexer import CANN_BINDINGS, CANN_OPERATIONS
+from xllm_kernel.ops.attention.dsa.indexer._cann_exports import MISSING_OPERATORS
 from xllm_kernel.platform import PlatformEnum
 from xllm_kernel.registry import register_kernel
 
-_missing = [name for _, name, _ in CANN_BINDINGS if not hasattr(cann_ops_transformer, name)]
-if _missing:
+if MISSING_OPERATORS:
     raise ImportError(
-        f"Installed cann_ops_transformer is missing required operators: {', '.join(_missing)}. "
+        f"Installed cann_ops_transformer is missing required operators: {', '.join(MISSING_OPERATORS)}. "
         "Use the CANN 9.3 environment supplied by the Ascend images."
     )
 

@@ -75,6 +75,13 @@ _CANN_OPERATIONS = {operation.contract.operation: operation for operation in CAN
 OPERATIONS = (*ASCENDC_OPERATIONS, *LIGHTNING_INDEXER_OPERATIONS, *CANN_OPERATIONS)
 
 
+def has_cann_indexer_operators() -> bool:
+    """Return whether the installed cann_ops_transformer exports this family's operators."""
+    from xllm_kernel.ops.attention.dsa.indexer._cann_exports import MISSING_OPERATORS
+
+    return not MISSING_OPERATORS
+
+
 def quant_lightning_indexer(
     query: torch.Tensor,
     key: torch.Tensor,
