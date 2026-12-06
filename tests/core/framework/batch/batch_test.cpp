@@ -927,6 +927,27 @@ TEST(BatchTest, RecordsPrefillStageBeforeAdvancingKvCount) {
   EXPECT_EQ(execution_batch.is_prefilling, (std::vector<uint8_t>{1, 1}));
 }
 
+namespace {
+
+TEST(BatchTest, ConsumesRestoreRequirementWhenBuildingInput) {
+  BlockManager::Options options;
+  options.num_blocks(4).block_size(4);
+  BlockManagerImpl manager(options);
+  Sequence sequence = make_basic_sequence({1, 2, 3, 4});
+  sequence.add_blocks(BlockType::KV, manager.allocate(2));
+  Batch batch({&sequence});
+  batch.set_batch_id();
+  batch.bind_kv_transfers().lock()->require_host_restore();
+  const LlmForwardInput input = batch.prepare_forward_input(ModelArgs());
+  EXPECT_EQ(input.input_params.meta.batch_id, batch.batch_id());
+  EXPECT_TRUE(input.input_params.meta.requires_host_restore);
+  sequence.append_token(Token(/*id=*/5));
+  EXPECT_FALSE(batch.prepare_forward_input(ModelArgs())
+                   .input_params.meta.requires_host_restore);
+}
+
+}  // namespace
+
 TEST(BatchTest, ProcessSampleOutputStoresMtpBootstrapEmbedding) {
   BlockManager::Options options;
   options.num_blocks(8).block_size(4);

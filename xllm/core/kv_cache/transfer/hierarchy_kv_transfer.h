@@ -15,6 +15,7 @@ limitations under the License.
 
 #pragma once
 
+#include <condition_variable>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -103,12 +104,20 @@ class HierarchyKVTransfer final {
       uint64_t batch_id,
       const std::vector<BlockTransferInfo>& block_transfer_info);
   bool wait_for_load(uint64_t batch_id);
+  bool wait_for_writeback(uint64_t batch_id);
   uint32_t transfer_kv_blocks(uint64_t batch_id,
                               Slice<BlockTransferInfo>& block_transfer_info);
   std::vector<uint8_t> prefetch_kv_blocks(
       Slice<BlockTransferInfo>& block_transfer_info);
   void bind_load_synchronizer(ModelParamsView& params,
                               CacheRole role = CacheRole::TARGET);
+#if defined(USE_NPU)
+  std::shared_ptr<FabricPrefillWriteback> start_prefill_writeback(
+      CacheRole role,
+      ModelParamsView& params,
+      const Stream& producer);
+  void record_writeback_completion(uint64_t batch_id);
+#endif
 
  private:
   using CacheHandle = uint32_t;
@@ -155,6 +164,8 @@ class HierarchyKVTransfer final {
       load_synchronizers_;
   std::unordered_map<uint64_t, std::shared_ptr<LayerSynchronizer>>
       load_completion_synchronizers_;
+  std::condition_variable writeback_recorded_;
+  std::unordered_map<uint64_t, std::shared_ptr<StreamEvent>> writeback_events_;
 };
 
 }  // namespace xllm

@@ -227,7 +227,8 @@ class WorkerImpl {
       const uint64_t batch_id,
       const std::vector<BlockTransferInfo>& block_transfer_info);
 
-  virtual bool wait_for_kv_blocks_transfer(uint64_t batch_id);
+  virtual bool wait_for_kv_blocks_transfer(uint64_t batch_id,
+                                           bool writeback = false);
 
   virtual uint32_t transfer_kv_blocks(
       const uint64_t batch_id,
@@ -347,6 +348,10 @@ class WorkerImpl {
   torch::Tensor remap_logits_indices(const torch::Tensor& logits_indices,
                                      const ParallelInput& parallel_input,
                                      const torch::Tensor& hidden_states) const;
+  ModelOutput forward_model(const torch::Tensor& tokens,
+                            const torch::Tensor& positions,
+                            ModelParamsView& params);
+
   // Prepare (reset/restore/direct-read) the recurrent slots on the caller's
   // current stream. Overlap callers must use compute_stream_ after the
   // preceding forward.

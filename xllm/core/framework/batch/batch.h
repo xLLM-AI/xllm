@@ -56,6 +56,9 @@ class Batch final {
 
   uint64_t batch_id() const { return state_.batch_id(); }
 
+  std::weak_ptr<BatchKVTransfers> bind_kv_transfers() {
+    return state_.bind_kv_transfers();
+  }
   void retain_prefix_producer(std::shared_ptr<KVCacheBlockLease> lease) {
     state_.retain_prefix_producer(std::move(lease));
   }

@@ -28,6 +28,7 @@ limitations under the License.
 #include "core/kv_cache/storage/kv_cache_create_options.h"
 #include "core/kv_cache/transfer/kv_cache_store.h"
 #include "core/platform/layer_synchronizer.h"
+#include "core/platform/stream_event.h"
 #include "core/util/tensor_helper.h"
 
 #if defined(USE_NPU)
@@ -313,6 +314,7 @@ void HierarchyKVTransfer::shutdown() {
   std::lock_guard<std::mutex> lock(mutex_);
   load_synchronizers_.clear();
   load_completion_synchronizers_.clear();
+  writeback_events_.clear();
 }
 
 int32_t HierarchyKVTransfer::domain_group_id(CacheHandle handle,
@@ -522,6 +524,14 @@ uint32_t HierarchyKVTransfer::transfer_kv_blocks(
       HostKVLoadHandle handle = host_kv_transfer_->prepare_load(request);
       CHECK(handle.synchronizer != nullptr)
           << "Missing Host restore synchronizer at batch_id=" << batch_id;
+      if (batch_id == 0) {
+        CHECK(host_kv_transfer_->load(request, handle) &&
+              handle.synchronizer->synchronize_all())
+            << "Standalone Host KV restore failed";
+        VLOG(1) << "[HostKV][StandaloneRestoreComplete] mappings="
+                << block_transfer_info.size();
+        return static_cast<uint32_t>(block_transfer_info.size());
+      }
       {
         std::lock_guard<std::mutex> lock(mutex_);
         const auto [it, inserted] =
@@ -646,6 +656,62 @@ uint32_t HierarchyKVTransfer::offload(
             << ", success=" << put_count;
   }
   return static_cast<uint32_t>(block_transfer_info.size());
+}
+
+#if defined(USE_NPU)
+std::shared_ptr<FabricPrefillWriteback>
+HierarchyKVTransfer::start_prefill_writeback(CacheRole role,
+                                             ModelParamsView& params,
+                                             const Stream& producer) {
+  const auto domain = std::find_if(
+      cache_domains_.begin(),
+      cache_domains_.end(),
+      [role](const CacheDomain& cached) { return cached.role == role; });
+  CHECK(domain != cache_domains_.end());
+  HostKVRequest request;
+  auto& mappings = request.target_mappings;
+  mappings.reserve(params.meta.host_writeback.size());
+  for (const auto& block : params.meta.host_writeback) {
+    if (domain->host_caches_by_type.contains(block.type)) {
+      mappings.emplace_back(
+          HostKVMapping{domain_group_id(domain->handle, block.type),
+                        block.host_block,
+                        block.device_block,
+                        block.type == BlockType::LINEAR});
+    }
+  }
+  if (mappings.empty()) {
+    return nullptr;
+  }
+  return host_kv_transfer_->start_prefill_writeback(
+      request, producer, params.parallel.layer_synchronizer);
+}
+
+void HierarchyKVTransfer::record_writeback_completion(uint64_t batch_id) {
+  auto event = host_kv_transfer_->record_writeback_completion();
+  {
+    std::lock_guard lock(mutex_);
+    CHECK(writeback_events_.emplace(batch_id, std::move(event)).second)
+        << "Duplicate Host KV writeback completion for batch_id=" << batch_id;
+  }
+  writeback_recorded_.notify_all();
+}
+#endif
+
+bool HierarchyKVTransfer::wait_for_writeback(uint64_t batch_id) {
+  std::shared_ptr<StreamEvent> event;
+  {
+    std::unique_lock lock(mutex_);
+    // The DP driver's result can precede another worker's final submission.
+    writeback_recorded_.wait(
+        lock, [&] { return writeback_events_.contains(batch_id); });
+    event = std::move(writeback_events_.extract(batch_id).mapped());
+  }
+  device_.set_device();
+  CHECK(event->synchronize())
+      << "Fabric D2H completion failed for batch_id=" << batch_id;
+  VLOG(1) << "[HostKV][PrefillWritebackComplete] batch_id=" << batch_id;
+  return true;
 }
 
 void HierarchyKVTransfer::bind_load_synchronizer(ModelParamsView& params,

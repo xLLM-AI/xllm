@@ -46,6 +46,7 @@ class KVCacheStoreConfig final {
          "layers_wise_copy_batchs",
          "host_blocks_factor",
          "enable_fabric_host_kv",
+         "enable_fabric_prefill_offload",
          "enable_kvcache_store",
          "store_protocol",
          "store_rdma_devices",
@@ -64,6 +65,7 @@ class KVCacheStoreConfig final {
 
   PROPERTY(double, host_blocks_factor) = 0.0;
   PROPERTY(bool, enable_fabric_host_kv) = false;
+  PROPERTY(bool, enable_fabric_prefill_offload) = true;
 
   PROPERTY(bool, enable_kvcache_store) = false;
 

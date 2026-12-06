@@ -402,6 +402,7 @@ TEST(HierarchyMtpPrefixCacheTest, RestoresEveryBlockProvenByStoreHash) {
   ASSERT_EQ(sequence->kv_cache_tokens_num(), 32u);
   ASSERT_TRUE(pool.allocate(sequence, tokens.size()));
   BatchGroup batches(1);
+  batches[0].add(sequence, /*allowed_max_token=*/1);
   pool.transfer_blocks(batches);
   EXPECT_EQ(coordinator->loads().size(), 2u);
   EXPECT_EQ(sequence->kv_state().num_cached_blocks(BlockType::KV), 0u);

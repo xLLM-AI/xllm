@@ -220,8 +220,8 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
 
   // call model executor forward to get hidden states
   ModelParamsView execution_params(input.input_params);
-  auto model_output = model_executor_->forward(
-      input.token_ids, input.positions, kv_caches_, execution_params);
+  auto model_output =
+      forward_model(input.token_ids, input.positions, execution_params);
   if (eplb_executor_ != nullptr) {
     eplb_executor_->finish_eplb_step();
   }

@@ -79,6 +79,21 @@ bool HostKVTransfer::load(const HostKVRequest& request,
   return success;
 }
 
+#if defined(USE_NPU)
+std::shared_ptr<FabricPrefillWriteback> HostKVTransfer::start_prefill_writeback(
+    const HostKVRequest&,
+    const Stream&,
+    std::shared_ptr<NPULayerEventRecorder>) {
+  LOG(FATAL) << "Prefill writeback requires Fabric Host storage";
+  return nullptr;
+}
+
+std::shared_ptr<StreamEvent> HostKVTransfer::record_writeback_completion() {
+  LOG(FATAL) << "Prefill writeback requires Fabric Host storage";
+  return nullptr;
+}
+#endif
+
 bool HostKVTransfer::offload(const HostKVRequest& request) {
   if (!valid_request(request, /*is_load=*/false)) {
     return false;

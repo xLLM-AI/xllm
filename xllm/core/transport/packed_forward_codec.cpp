@@ -99,7 +99,7 @@ constexpr PackedInputDomain packed_input_domain() {
   return PackedInputDomain::LLM;
 }
 constexpr uint64_t kPackedInputMagic = 0x584c4c4d494e5032;
-constexpr uint16_t kPackedInputSchemaVersion = 14;
+constexpr uint16_t kPackedInputSchemaVersion = 15;
 constexpr uint32_t kPackedInputHeaderBytes = 40;
 
 struct RawInputLayoutHeader final {
@@ -2272,6 +2272,14 @@ inline void deserialize_forward_input_payload(
   read_data(context, input_params.meta.q_max_seq_len);
   read_data(context, input_params.meta.batch_id);
   read_data(context, input_params.meta.requires_host_restore);
+  uint64_t writeback_count;
+  read_data(context, writeback_count);
+  input_params.meta.host_writeback.resize(writeback_count);
+  for (auto& block : input_params.meta.host_writeback) {
+    read_data(context, block.device_block);
+    read_data(context, block.host_block);
+    read_data(context, block.type);
+  }
   read_data(context, input_params.meta.is_graph_warmup);
   read_data(context, input_params.meta.execution_batch.num_reqs);
   read_data(context, input_params.meta.execution_batch.num_tokens);
@@ -2622,6 +2630,13 @@ inline void serialize_forward_input_sections(
   write_data(context.descriptor, input_params.meta.q_max_seq_len);
   write_data(context.descriptor, input_params.meta.batch_id);
   write_data(context.descriptor, input_params.meta.requires_host_restore);
+  write_data(context.descriptor,
+             static_cast<uint64_t>(input_params.meta.host_writeback.size()));
+  for (const auto& block : input_params.meta.host_writeback) {
+    write_data(context.descriptor, block.device_block);
+    write_data(context.descriptor, block.host_block);
+    write_data(context.descriptor, block.type);
+  }
   write_data(context.descriptor, input_params.meta.is_graph_warmup);
   write_data(context.descriptor, input_params.meta.execution_batch.num_reqs);
   write_data(context.descriptor, input_params.meta.execution_batch.num_tokens);
