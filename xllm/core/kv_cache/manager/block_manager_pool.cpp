@@ -200,11 +200,12 @@ BlockManagerPool::~BlockManagerPool() = default;
 
 void BlockManagerPool::initialize_host_cache(
     std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator) {
-  const size_t dp_size = block_managers_.size();
+  const size_t host_pool_count =
+      options_.share_fabric_host_storage() ? 1 : block_managers_.size();
   std::vector<std::unique_ptr<CompositeBlockManager>> host_managers;
-  host_managers.reserve(dp_size);
+  host_managers.reserve(host_pool_count);
 
-  for (size_t i = 0; i < dp_size; ++i) {
+  for (size_t i = 0; i < host_pool_count; ++i) {
     CompositeBlockManager::PartitionMap host_partitions;
     auto* composite = block_managers_[i].get();
     const CompositeBlockManager::LeafCombination combination =
@@ -241,6 +242,9 @@ void BlockManagerPool::initialize_host_cache(
       if (host_options.event_journal()) {
         KVCacheEventScope scope = host_options.event_scope();
         scope.medium = "cpu";
+        if (options_.share_fabric_host_storage()) {
+          scope.shared_dp_size = static_cast<int32_t>(block_managers_.size());
+        }
         host_options.event_scope(scope);
       }
 

@@ -24,20 +24,25 @@ void submit(const at::Tensor& buffer,
 }
 
 TORCH_LIBRARY_FRAGMENT(xllm_kernel, m) {
+  m.class_<SharedHostStorage>("FabricSharedHostStorage")
+      .def(torch::init<int64_t>())
+      .def("handle", &SharedHostStorage::handle);
   m.class_<HostPool>("FabricHostPool")
       .def(torch::init<int64_t,
                        int64_t,
                        int64_t,
                        int64_t,
                        int64_t,
-                       const std::string&>(),
+                       const std::string&,
+                       int64_t>(),
            "",
            {torch::arg("device"),
             torch::arg("block_bytes"),
             torch::arg("block_num"),
             torch::arg("numa_node"),
             torch::arg("page_bytes"),
-            torch::arg("allocation") = std::string("hugetlb")})
+            torch::arg("allocation") = std::string("hugetlb"),
+            torch::arg("shared_handle") = -1})
       .def("tensor", &HostPool::tensor)
       .def("block_bytes", &HostPool::block_bytes)
       .def("block_num", &HostPool::block_num)

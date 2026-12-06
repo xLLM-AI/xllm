@@ -109,6 +109,10 @@ class HostPrefixCache final {
     std::shared_ptr<KVCacheBlockLease> lease;
   };
 
+  CompositeBlockManager* host_manager(int32_t dp_rank) const {
+    return host_managers_[host_managers_.size() == 1 ? 0 : dp_rank].get();
+  }
+
   friend class CacheTierTestPeer;
   friend class RemotePrefixLoader;
   void submit_loads(int32_t dp_rank, uint64_t batch_id);

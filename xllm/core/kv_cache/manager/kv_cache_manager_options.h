@@ -55,6 +55,7 @@ class KVCacheManagerOptions final {
   // Host prefix-cache offload (host_blocks_factor > 1). Wraps composite
   // leaves in ConcurrentBlockManagerImpl so the async D2H offload callback
   // can free blocks off-thread safely.
+  PROPERTY(bool, share_fabric_host_storage) = false;
   PROPERTY(bool, enable_host_offload) = false;
   PROPERTY(bool, enable_vmm_kvcache) = false;
   PROPERTY(bool, enable_shared_kv_cache) = false;
