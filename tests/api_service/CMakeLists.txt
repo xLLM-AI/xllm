@@ -109,6 +109,17 @@ cc_test(
     GTest::gtest_main
 )
 
+# Master construction needs a visible device and the normal NPU test runtime.
+cc_test(
+  NAME
+    control_profile_test
+  SRCS
+    control_profile_test.cpp
+  DEPS
+    api_service
+    GTest::gtest_main
+)
+
 cc_test(
   NAME
     mm_service_utils_test

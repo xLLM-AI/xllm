@@ -80,9 +80,9 @@ class MasterManager final {
                   const std::vector<std::string>& remote_addrs,
                   std::string* error_message);
 
-  // Starts or stops profiling on the current default master.
-  bool start_profile(std::string* error_message);
-  bool stop_profile(std::string* error_message);
+  // Starts or stops profiling when enabled by the current default master.
+  Status start_profile();
+  Status stop_profile();
 
   // Releases all registered masters. Manager-owned masters are destroyed after
   // the registry is detached, allowing their destructors to stop worker
