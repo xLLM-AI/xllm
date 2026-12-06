@@ -260,7 +260,7 @@ class MiniMaxH3Pipeline:
         gather_tokens: Callable[[torch.Tensor], torch.Tensor],
     ) -> None:
         if (
-            self._tp.size != 2
+            self._tp.size not in (2, 4, 8)
             or self._device.type != "npu"
             or not torch.npu.get_device_name(self._device).startswith("Ascend910B")
         ):
