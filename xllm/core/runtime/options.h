@@ -267,6 +267,11 @@ struct Options {
   // if the model supports multiple version or there are multiple models.
   PROPERTY(int64_t, server_idx) = 0;
 
+  // Online timeline profiling backend and trace output directory.
+  PROPERTY(std::string, profile_backend) = "torch";
+
+  PROPERTY(std::string, profile_dir) = "";
+
   // enable CUDA graph/ACL graph for performance optimization
   PROPERTY(bool, enable_graph) = false;
   PROPERTY(bool, enable_fia_decode) = false;

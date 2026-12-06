@@ -108,7 +108,8 @@ SpawnWorkerServer::SpawnWorkerServer(
     spawn_worker_protocol::TopologyConfig topology_config,
     bool enable_graph_vmm_pool,
     bool enable_prefix_cache,
-    bool enable_fia_decode) {
+    bool enable_fia_decode,
+    spawn_worker_protocol::ProfilingOptions profiling_options) {
   // TODO: pass whole xllm::runtime::Options here from main process.
   xllm::runtime::Options runner_options;
   const std::string backend = get_backend_from_worker_type(worker_type);
@@ -132,6 +133,8 @@ SpawnWorkerServer::SpawnWorkerServer(
   runner_options.block_size(kv_cache_config.block_size())
       .indexer_cache_dtype(indexer_cache_dtype)
       .backend(backend)
+      .profile_backend(std::move(profiling_options.backend))
+      .profile_dir(std::move(profiling_options.directory))
       .model_impl(model_impl)
       .extension_impl(extension_impl)
       .eplb_worker_config(std::move(eplb_worker_config))

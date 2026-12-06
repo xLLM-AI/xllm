@@ -78,6 +78,8 @@ DiTMaster::DiTMaster(const Options& options) : Master(options) {
           options_.max_tokens_per_chunk_for_prefill())
       .enable_offline_inference(options_.enable_offline_inference())
       .disable_log_stats(options_.disable_log_stats())
+      .profile_backend(options_.profile_backend())
+      .profile_dir(options_.profile_dir())
       .spawn_worker_path(options_.spawn_worker_path())
       .enable_shm(options_.enable_shm())
       .input_shm_size(options_.input_shm_size() * 1024 * 1024)

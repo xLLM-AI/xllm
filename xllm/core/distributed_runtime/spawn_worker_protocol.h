@@ -57,7 +57,34 @@ inline constexpr int32_t kEnablePrefixCacheArgumentIndex =
     kEnableGraphVmmPoolArgumentIndex + 1;
 inline constexpr int32_t kEnableFiaDecodeArgumentIndex =
     kEnablePrefixCacheArgumentIndex + 1;
+inline constexpr int32_t kProfileBackendArgumentIndex =
+    kEnableFiaDecodeArgumentIndex + 1;
+inline constexpr int32_t kProfileDirectoryArgumentIndex =
+    kProfileBackendArgumentIndex + 1;
 inline constexpr char kDefaultIndexerCacheDtype[] = "auto";
+
+struct ProfilingOptions {
+  std::string backend = "torch";
+  std::string directory;
+};
+
+inline std::optional<ProfilingOptions> parse_profiling_options(
+    int32_t argc,
+    char* const argv[]) {
+  if (argv == nullptr || argc < kMinimumArgumentCount) {
+    return std::nullopt;
+  }
+  if (argc <= kProfileBackendArgumentIndex) {
+    return ProfilingOptions{};
+  }
+  if (argc <= kProfileDirectoryArgumentIndex ||
+      argv[kProfileBackendArgumentIndex] == nullptr ||
+      argv[kProfileDirectoryArgumentIndex] == nullptr) {
+    return std::nullopt;
+  }
+  return ProfilingOptions{.backend = argv[kProfileBackendArgumentIndex],
+                          .directory = argv[kProfileDirectoryArgumentIndex]};
+}
 
 inline std::optional<bool> parse_fia_decode(int32_t argc, char* const argv[]) {
   if (argv == nullptr || argc < kMinimumArgumentCount) {

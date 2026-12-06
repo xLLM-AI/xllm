@@ -50,7 +50,6 @@ limitations under the License.
 #include "core/framework/config/kv_cache_store_config_validation.h"
 #include "core/framework/config/load_config.h"
 #include "core/framework/config/model_config.h"
-#include "core/framework/config/profile_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/eplb/eplb_utils.h"
@@ -1193,15 +1192,15 @@ bool WorkerImpl::sleep(MasterStatus master_status, uint64_t transition_id) {
 }
 
 bool WorkerImpl::start_profile() {
-  const auto& cfg = ProfileConfig::get_instance();
-  LOG(INFO) << "Starting profiling with backend: " << cfg.profile_backend();
+  const std::string& profile_backend = options_.profile_backend();
+  LOG(INFO) << "Starting profiling with backend: " << profile_backend;
 #if defined(USE_NPU)
-  if (cfg.profile_backend() != "ascend" && cfg.profile_backend() != "torch") {
+  if (profile_backend != "ascend" && profile_backend != "torch") {
     LOG(ERROR) << "NPU profiling requires --profile_backend=torch or ascend.";
     return false;
   }
-  const std::string profile_dir = cfg.profile_dir();
-  const bool use_torch = cfg.profile_backend() == "torch";
+  const std::string profile_dir = options_.profile_dir();
+  const bool use_torch = profile_backend == "torch";
   folly::Promise<bool> promise;
   auto future = promise.getSemiFuture();
   threadpool_.schedule(
@@ -1219,11 +1218,11 @@ bool WorkerImpl::start_profile() {
       });
   return std::move(future).get();
 #elif defined(USE_CUDA)
-  if (cfg.profile_backend() == "cuda") {
+  if (profile_backend == "cuda") {
     // Capture-range only; requires the server to run under nsys.
     return CudaProfiler::get_instance().start();
   }
-  LOG(ERROR) << "Unsupported CUDA profiling backend: " << cfg.profile_backend();
+  LOG(ERROR) << "Unsupported CUDA profiling backend: " << profile_backend;
   return false;
 #elif defined(USE_DCU) || defined(USE_MUSA)
   // Default "torch" backend records in-process via Kineto. CPU-op capture uses
@@ -1242,14 +1241,14 @@ bool WorkerImpl::start_profile() {
 }
 
 bool WorkerImpl::stop_profile() {
-  const auto& cfg = ProfileConfig::get_instance();
-  LOG(INFO) << "Stopping profiling with backend: " << cfg.profile_backend();
+  const std::string& profile_backend = options_.profile_backend();
+  LOG(INFO) << "Stopping profiling with backend: " << profile_backend;
 #if defined(USE_NPU)
-  if (cfg.profile_backend() != "ascend" && cfg.profile_backend() != "torch") {
+  if (profile_backend != "ascend" && profile_backend != "torch") {
     LOG(ERROR) << "NPU profiling requires --profile_backend=torch or ascend.";
     return false;
   }
-  const bool use_torch = cfg.profile_backend() == "torch";
+  const bool use_torch = profile_backend == "torch";
   folly::Promise<bool> promise;
   auto future = promise.getSemiFuture();
   threadpool_.schedule(
@@ -1264,13 +1263,13 @@ bool WorkerImpl::stop_profile() {
       });
   return std::move(future).get();
 #elif defined(USE_CUDA)
-  if (cfg.profile_backend() == "cuda") {
+  if (profile_backend == "cuda") {
     return CudaProfiler::get_instance().stop();
   }
-  LOG(ERROR) << "Unsupported CUDA profiling backend: " << cfg.profile_backend();
+  LOG(ERROR) << "Unsupported CUDA profiling backend: " << profile_backend;
   return false;
 #elif defined(USE_DCU) || defined(USE_MUSA)
-  const std::string profile_dir = cfg.profile_dir();
+  const std::string profile_dir = options_.profile_dir();
   const int32_t rank = parallel_args_.rank();
   folly::Promise<bool> promise;
   auto future = promise.getSemiFuture();
