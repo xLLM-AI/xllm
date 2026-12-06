@@ -18,7 +18,11 @@ from __future__ import annotations
 
 import torch
 from xllm_kernel.ops.attention import dsa as _dsa_attention
-from xllm_kernel.ops.attention.dsa.indexer import lightning_indexer, lightning_indexer_out
+from xllm_kernel.ops.attention.dsa.indexer import (
+    has_cann_indexer_operators,
+    lightning_indexer,
+    lightning_indexer_out,
+)
 from xllm_kernel.ops.attention.dsa.indexer import pool_key_indexer as _pool_key_indexer
 from xllm_kernel.ops.attention.dsa.indexer import (
     quant_lightning_indexer as quant_lightning_indexer,
@@ -32,7 +36,13 @@ from xllm_kernel.ops.attention.dsa.indexer import (
 
 
 def supports_pool_key_indexer(head_dim: int, topk: int, pool_size: int) -> bool:
-    return head_dim == 128 and 1 <= pool_size <= 128 and 1 <= topk <= 8192 and topk % pool_size == 0
+    return (
+        has_cann_indexer_operators()
+        and head_dim == 128
+        and 1 <= pool_size <= 128
+        and 1 <= topk <= 8192
+        and topk % pool_size == 0
+    )
 
 
 def pool_key_indexer(
