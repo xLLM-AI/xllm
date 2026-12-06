@@ -41,9 +41,10 @@ limitations under the License.
 #include "core/kv_cache/block/composite_block_manager.h"
 #include "core/kv_cache/block/static_kv_block_pool.h"
 #include "core/kv_cache/layout/static_kv_layout.h"
-#include "core/kv_cache/manager/block_manager_pool.h"
+#include "core/kv_cache/manager/kv_cache_manager.h"
 #include "core/util/scope_guard.h"
 #include "core/util/tensor_helper.h"
+#include "tests/core/framework/batch/pd_push_test_utils.h"
 #include "worker.pb.h"
 
 namespace xllm {
@@ -509,8 +510,11 @@ TYPED_TEST(ForwardInputFactoryTypedTest,
                                 : std::vector<uint64_t>{101};
         const auto local_blocks = sequence.kv_state().blocks(block_type);
         std::vector<Input> inputs;
+        DisaggPDConnector connector(nullptr, nullptr);
         BatchGroup first_chunk(1);
         first_chunk[0].add(&sequence, /*allowed_max_token=*/4);
+        test::submit_pd_push(
+            connector, first_chunk[0], kv_split_size == 0 ? 2 : kv_split_size);
         factory.create_inputs(first_chunk, ModelArgs(), inputs);
         ASSERT_EQ(inputs.size(), 1u);
         ASSERT_EQ(inputs[0].transfer_kv_infos.size(), 1u);
@@ -520,10 +524,15 @@ TYPED_TEST(ForwardInputFactoryTypedTest,
             first_mapping.local_ids,
             std::vector<uint64_t>{static_cast<uint64_t>(local_blocks[0].id())});
         EXPECT_EQ(first_mapping.remote_ids, first_remote_ids);
+        first_chunk[0].process_sample_output(RawForwardOutput{},
+                                             BatchOutputAction::IMMEDIATE);
+        connector.drain_completions();
 
         global_config.cp_size(1).kv_split_size(4);
         BatchGroup second_chunk(1);
         second_chunk[0].add(&sequence, /*allowed_max_token=*/4);
+        test::submit_pd_push(
+            connector, second_chunk[0], kv_split_size == 0 ? 2 : kv_split_size);
         factory.create_inputs(second_chunk, ModelArgs(), inputs);
         ASSERT_EQ(inputs.size(), 1u);
         ASSERT_EQ(inputs[0].transfer_kv_infos.size(), 1u);
@@ -965,14 +974,14 @@ TEST(ForwardInputFactoryTest, KeepsOneInputPerDpRankForContextParallelism) {
 }
 
 TEST(ForwardInputFactoryTest, TracksEmbeddingGenerationAcrossBatchSteps) {
-  BlockManagerPool::Options manager_options;
+  KVCacheManager::Options manager_options;
   manager_options.num_blocks(8)
       .block_size(4)
       .num_embedding_blocks(8)
       .num_speculative_tokens(1)
       .max_seqs_per_batch(8);
-  BlockManagerPool first_manager(manager_options);
-  BlockManagerPool second_manager(manager_options);
+  KVCacheManager first_manager(manager_options);
+  KVCacheManager second_manager(manager_options);
   Sequence first = make_sequence({1, 2}, "request-a");
   Sequence second = make_sequence({3, 4}, "request-b");
   ASSERT_TRUE(first_manager.allocate(&first));

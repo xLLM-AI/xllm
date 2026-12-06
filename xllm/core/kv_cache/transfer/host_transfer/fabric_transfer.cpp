@@ -28,6 +28,9 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "core/framework/parallel_state/process_group.h"
+#include "core/kv_cache/layout/cache_layout_builder.h"
+#include "core/kv_cache/storage/kv_cache.h"
 #include "core/kv_cache/storage/tensor_byte_size.h"
 #include "core/kv_cache/transfer/host_transfer/transfer_utils.h"
 #include "core/platform/device.h"
@@ -61,6 +64,7 @@ struct FabricTensorTransfer {
   int64_t device_block_stride;
   int64_t units_per_block;
   int64_t max_pairs;
+  bool write_owner;
   torch::jit::Object transfer;
   torch::Tensor buffer;
   StreamEventPtr h2d_done;
@@ -128,7 +132,8 @@ class FabricHostKVTransfer final : public HostKVTransfer {
       for (const auto& layer : group.layers) {
         for (const auto& [role, tensor] : layer.device_roles) {
           const auto& host = group.host_roles.at(role);
-          auto host_pool = allocator.pool(host);
+          const auto& binding = allocator.binding(host);
+          auto host_pool = binding.pool;
           const int64_t unit_bytes =
               host_pool.run_method("block_bytes").toInt();
           const int64_t unit_elements = unit_bytes / tensor.element_size();
@@ -164,6 +169,7 @@ class FabricHostKVTransfer final : public HostKVTransfer {
                tensor.stride(0) / unit_elements,
                units_per_block,
                max_pairs,
+               binding.write_owner,
                std::move(transfer),
                device_pool.run_method("tensor").toTensor(),
                {},
@@ -205,7 +211,7 @@ class FabricHostKVTransfer final : public HostKVTransfer {
     for (int64_t layer = range.begin; layer < range.end; ++layer) {
       for (auto& binding : layers_[layer]) {
         const auto group = groups.find(binding.group_id);
-        if (group != groups.end()) {
+        if (group != groups.end() && (load || binding.write_owner)) {
           binding.submit(group->second, stream, load);
         }
       }
@@ -240,6 +246,88 @@ class FabricHostKVTransfer final : public HostKVTransfer {
     return true;
   }
 
+  // The model may expose each layer, a group of layers, or only the forward
+  // boundary. Copy each group on the first event which certifies its contents.
+  class PrefillWriteback final : public FabricPrefillWriteback {
+   public:
+    PrefillWriteback(FabricHostKVTransfer& owner,
+                     const HostKVRequest& request,
+                     const Stream& producer,
+                     std::shared_ptr<NPULayerEventRecorder> other)
+        : owner_(owner),
+          lock_(owner.offload_mutex_),
+          producer_(producer),
+          other_(std::move(other)) {
+      GroupedHostKVMappings checkpoints;
+      for (const auto& block : request.target_mappings) {
+        (block.before_forward ? checkpoints : output_)[block.group_id]
+            .emplace_back(block);
+      }
+      if (!checkpoints.empty()) {
+        // The old checkpoint may still be the live write slot of this chunk.
+        // Fence the copy in both directions before any model kernel overwrites
+        // it.
+        const auto guard = owner_.offload_stream_.set_stream_guard();
+        owner_.offload_stream_.wait_stream(producer_);
+        owner_.copy_range(
+            checkpoints, {0, owner_.layout().num_layers()}, false);
+        const auto copied = owner_.offload_stream_.record_event();
+        CHECK(copied && producer_.wait_event(copied))
+            << "Could not fence the old Host checkpoint before Prefill";
+      }
+    }
+
+    bool record_event(int64_t layer, int32_t device) override {
+      if (other_ && !other_->record_event(layer, device)) {
+        return false;
+      }
+      copy_through(layer + 1);
+      return true;
+    }
+
+    void finish() override {
+      // An executor that submits a fused group exposes that group's output
+      // when it returns. Only the suffix without layer events remains here.
+      copy_through(owner_.layout().num_layers());
+      lock_.unlock();
+    }
+
+   private:
+    void copy_through(int64_t end) {
+      if (output_.empty() || end <= next_layer_) {
+        return;
+      }
+      CHECK_LE(end, owner_.layout().num_layers());
+      const auto guard = owner_.offload_stream_.set_stream_guard();
+      owner_.offload_stream_.wait_stream(producer_);
+      owner_.copy_range(output_, {next_layer_, end}, false);
+      next_layer_ = end;
+    }
+
+    FabricHostKVTransfer& owner_;
+    std::unique_lock<std::mutex> lock_;
+    const Stream& producer_;
+    std::shared_ptr<NPULayerEventRecorder> other_;
+    GroupedHostKVMappings output_;
+    int64_t next_layer_ = 0;
+  };
+
+  std::shared_ptr<FabricPrefillWriteback> start_prefill_writeback(
+      const HostKVRequest& request,
+      const Stream& producer,
+      std::shared_ptr<NPULayerEventRecorder> other) override {
+    CHECK(valid_request(request, /*is_load=*/false));
+    return std::make_shared<PrefillWriteback>(
+        *this, request, producer, std::move(other));
+  }
+
+  std::shared_ptr<StreamEvent> record_writeback_completion() override {
+    std::lock_guard lock(offload_mutex_);
+    auto event = offload_stream_.record_event();
+    CHECK(event) << "Could not record Fabric D2H completion";
+    return event;
+  }
+
   bool offload_impl(const HostKVRequest& request) override {
     std::lock_guard lock(offload_mutex_);
     const auto guard = offload_stream_.set_stream_guard();
@@ -265,11 +353,90 @@ class FabricHostKVTransfer final : public HostKVTransfer {
 
 }  // namespace
 
-FabricHostAllocator::FabricHostAllocator(int32_t device_index)
-    : device_index_(device_index) {
+FabricHostAllocator::FabricHostAllocator(int32_t device_index,
+                                         ProcessGroup* world_group,
+                                         int32_t workers_per_dp)
+    : device_index_(device_index),
+      world_group_(world_group),
+      workers_per_dp_(workers_per_dp) {
   pybind11::gil_scoped_acquire gil;
   pybind11::module_::import("xllm_kernel.ops.kv_cache.fabric_block_copy")
       .attr("_load_binding")();
+}
+
+void FabricHostAllocator::set_shard_layout(
+    const CacheTensorLayoutContext& context,
+    int32_t split_rank,
+    BlockType type,
+    const std::vector<KVCache*>& layers) {
+  split_rank_ = split_rank;
+  tp_owners_.clear();
+  for (const auto* layer : layers) {
+    for (const auto& [role, tensor] : layer->get_block_type_tensors(type)) {
+      if (tp_owners_.count(role)) continue;
+      KVCacheTensor component{role, tensor};
+      std::string error;
+      CHECK(describe_cache_tensor(context, &component, &error))
+          << KVCacheTensorRole(role).to_string() << ": " << error;
+      // A packed component can contain several replica groups. Their intervals
+      // all contain this TP rank, so their largest start owns the whole row.
+      int32_t owner = 0;
+      for (const auto& span : component.shard_descriptor->spans) {
+        owner = std::max(owner, span.owner_tp_rank);
+      }
+      tp_owners_.emplace(role, owner);
+    }
+  }
+}
+
+std::pair<int64_t, bool> FabricHostAllocator::share_storage(int32_t tp_owner,
+                                                            int64_t bytes) {
+  const auto device = world_group_->device();
+  const auto local =
+      torch::tensor({int64_t{tp_owner}, int64_t{split_rank_}, bytes},
+                    torch::kInt64)
+          .to(device);
+  const auto placement = world_group_->allgather_base_sync(local).cpu();
+  const auto ranks = placement.accessor<int64_t, 2>();
+  const int rank = world_group_->rank();
+  const int world = world_group_->world_size();
+  auto handles = torch::empty({world}, torch::kInt64);
+  if (rank == 0) {
+    std::map<std::pair<int64_t, int64_t>, int64_t> shards;
+    auto ids = handles.accessor<int64_t, 1>();
+    for (int i = 0; i < world; ++i) {
+      CHECK_EQ(ranks[i][2], bytes)
+          << "Inconsistent Fabric Host allocation size";
+      auto [it, inserted] = shards.try_emplace({ranks[i][0], ranks[i][1]});
+      if (inserted) {
+        auto storage = make_fabric_object("FabricSharedHostStorage", bytes);
+        it->second = storage.run_method("handle").toInt();
+        storage_owners_.emplace_back(std::move(storage));
+      }
+      ids[i] = it->second;
+    }
+  }
+  auto device_handles = handles.to(device);
+  world_group_->broadcast(device_handles);
+  handles = device_handles.cpu();
+  const auto ids = handles.accessor<int64_t, 1>();
+  const int dp_start = rank - rank % workers_per_dp_;
+  bool write_owner = true;
+  for (int i = dp_start; i < rank; ++i) {
+    if (ids[i] == ids[rank]) {
+      write_owner = false;
+      break;
+    }
+  }
+  return {ids[rank], write_owner};
+}
+
+void FabricHostAllocator::finish_registration() {
+  if (is_shared()) {
+    // Peers now own their mappings, including shards not used by rank zero.
+    world_group_->barrier();
+    storage_owners_.clear();
+  }
 }
 
 torch::Tensor FabricHostAllocator::allocate(KVCacheTensorRole role,
@@ -287,19 +454,29 @@ torch::Tensor FabricHostAllocator::allocate(KVCacheTensorRole role,
     // unit per history row so device and Host slots can have different strides.
     blocks *= shape[2];
   }
+  const auto [shared_handle, write_owner] =
+      is_shared()
+          ? share_storage(tp_owners_.at(role), static_cast<int64_t>(bytes))
+          : std::pair<int64_t, bool>{-1, true};
   auto pool = make_fabric_object("FabricHostPool",
                                  device_index_,
                                  static_cast<int64_t>(bytes) / blocks,
                                  blocks,
                                  /*numa_node=*/-1,
                                  kHugePageBytes,
-                                 "hugetlb");
+                                 "hugetlb",
+                                 shared_handle);
+  if (is_shared()) {
+    VLOG(1) << "Shared Fabric Host KV: rank=" << world_group_->rank()
+            << ", component=" << role.to_string() << ", bytes=" << bytes
+            << ", shmid=" << shared_handle << ", write_owner=" << write_owner;
+  }
   auto tensor = pool.run_method("tensor").toTensor().view(dtype).view(shape);
-  pools_.emplace(tensor.data_ptr(), std::move(pool));
+  pools_.emplace(tensor.data_ptr(), Binding{std::move(pool), write_owner});
   return tensor;
 }
 
-const torch::jit::Object& FabricHostAllocator::pool(
+const FabricHostAllocator::Binding& FabricHostAllocator::binding(
     const torch::Tensor& host) const {
   return pools_.at(host.data_ptr());
 }

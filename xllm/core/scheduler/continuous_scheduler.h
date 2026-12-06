@@ -277,6 +277,7 @@ class ContinuousSchedulerBase : public Scheduler {
   bool step_with_schedule_overlap(const absl::Duration& timeout);
 
   void complete_pending_step();
+  void drain_pending_forward();
 
   void refresh_sequences_from_requests(
       const std::vector<std::shared_ptr<Request>>& requests,

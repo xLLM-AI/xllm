@@ -24,7 +24,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/distributed_runtime/engine.h"
-#include "core/kv_cache/manager/block_manager_pool.h"
+#include "core/kv_cache/manager/kv_cache_manager.h"
 #include "core/scheduler/continuous_scheduler.h"
 
 namespace xllm {
@@ -40,12 +40,12 @@ class TestTokenizer final : public Tokenizer {
 class FiniteGenerationEngine final : public Engine {
  public:
   explicit FiniteGenerationEngine(bool overlap) : overlap_(overlap) {
-    BlockManagerPool::Options options;
+    KVCacheManager::Options options;
     options.num_blocks(64)
         .block_size(4)
         .max_seqs_per_batch(1)
         .enable_prefix_cache(false);
-    kv_cache_manager_ = std::make_unique<BlockManagerPool>(options);
+    kv_cache_manager_ = std::make_unique<KVCacheManager>(options);
     tokenizer_ = std::make_unique<TestTokenizer>();
   }
 

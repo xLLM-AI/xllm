@@ -18,6 +18,7 @@ limitations under the License.
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <future>
 #include <limits>
 #include <memory>
 #include <utility>
@@ -29,6 +30,13 @@ limitations under the License.
 
 namespace xllm {
 namespace {
+
+void submit_completed_push(PDCacheTransfer& transfer,
+                           const PDCacheTransfer::Chunk& chunk) {
+  std::promise<void> done;
+  transfer.submit_push(chunk, done.get_future().share());
+  done.set_value();
+}
 
 TEST(PDCacheTransferTest,
      CancelledReceiveRetainsEveryTypedPartitionUntilLastUser) {
@@ -171,6 +179,8 @@ TEST(PDCacheTransferTest, PushResendsPartialTailAndAdvancesOnlyStableBlocks) {
                                    static_cast<uint64_t>(blocks[1].id())}));
   EXPECT_EQ(first.info.mappings.front().remote_ids,
             (std::vector<uint64_t>{100, 101}));
+  EXPECT_EQ(operation.next_block_idx(BlockType::KV), 0u);
+  submit_completed_push(operation, first);
   EXPECT_EQ(operation.next_block_idx(BlockType::KV), 1u);
   auto tail = prepare(7);
   ASSERT_EQ(tail.info.mappings.size(), 1u);
@@ -182,6 +192,8 @@ TEST(PDCacheTransferTest, PushResendsPartialTailAndAdvancesOnlyStableBlocks) {
   ASSERT_EQ(last.info.mappings.size(), 1u);
   EXPECT_EQ(last.info.mappings.front().remote_ids,
             (std::vector<uint64_t>{101, 102}));
+  EXPECT_EQ(operation.next_block_idx(BlockType::KV), 1u);
+  submit_completed_push(operation, last);
   EXPECT_EQ(operation.next_block_idx(BlockType::KV), 3u);
   auto prior = prepare(8);
   ASSERT_EQ(prior.info.mappings.size(), 1u);
@@ -220,6 +232,7 @@ TEST(PDCacheTransferTest, PushStartsAfterRemotePrefixAcrossKvSplitRanks) {
     EXPECT_EQ(chunk.info.mappings.front().remote_ids,
               rank_local ? std::vector<uint64_t>({100, 101})
                          : std::vector<uint64_t>({100, 101, 102, 103}));
+    submit_completed_push(operation, chunk);
     EXPECT_EQ(operation.next_block_idx(BlockType::KV), 3u);
   }
 }
@@ -268,6 +281,7 @@ TEST(PDCacheTransferTest, PushPreservesGroupedTablesAndSequenceScopedSlots) {
             std::vector<uint64_t>{static_cast<uint64_t>(linear.back().id())});
   EXPECT_EQ(chunk.info.mappings[4].local_ids,
             std::vector<uint64_t>{static_cast<uint64_t>(embedding[0].id())});
+  submit_completed_push(operation, chunk);
   EXPECT_EQ(operation.next_block_idx(BlockType::SWA), 3u);
   EXPECT_EQ(operation.next_block_idx(BlockType::C4), 3u);
   EXPECT_EQ(operation.next_block_idx(BlockType::C128), 3u);
@@ -313,7 +327,10 @@ TEST(PDCacheTransferTest, RetiredPushDoesNotAdvanceOrProduceAnotherChunk) {
     info.mappings = {
         {.group_id = cache_group_id(BlockType::KV), .remote_ids = {100, 101}}};
     PDCacheTransfer operation(std::move(info));
-    operation.build_push(groups, /*seq_len=*/4, /*kv_split_size=*/1, nullptr);
+    submit_completed_push(
+        operation,
+        operation.build_push(
+            groups, /*seq_len=*/4, /*kv_split_size=*/1, nullptr));
     ASSERT_EQ(operation.next_block_idx(BlockType::KV), 1u);
     if (cancelled) {
       operation.cancel();

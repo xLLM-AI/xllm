@@ -14,17 +14,27 @@
 
 include(cc_library)
 
-# Scheduler and engine consumers depend on request operations, not pool leaves.
 cc_library(
   NAME
-    kv_cache_manager_interface
+    kv_cache_manager_options
   HDRS
-    kv_cache_manager.h
+    kv_cache_manager_options.h
   DEPS
-    :batch
-    :cache_allocation_snapshots
-    :cache_restore
-    :pd_cache_transfer
+    :kv_cache_block_types
+    :paged_cache_partition
+    :common
+)
+
+cc_library(
+  NAME
+    multi_dp_group_block_manager
+  HDRS
+    multi_dp_group_block_manager.h
+  SRCS
+    multi_dp_group_block_manager.cpp
+  DEPS
+    :composite_block_manager
+    :block
     :request
 )
 
@@ -33,14 +43,20 @@ cc_library(
   NAME
     kv_cache_manager
   HDRS
-    kv_cache_manager_options.h
-    block_manager_pool.h
+    kv_cache_manager.h
   SRCS
-    block_manager_pool.cpp
+    kv_cache_manager.cpp
   DEPS
-    :kv_cache_manager_interface
+    :batch
+    :kv_connector
+    :cache_allocation_snapshots
+    :pd_cache_transfer
+    :kv_cache_manager_options
     :composite_block_manager
-    :prefix_cache_reuse
+    :host_kv_connector
+    :multi_dp_group_block_manager
+    :global_kv_connector
+    :hierarchy_cache_connector
     :block
     :paged_cache_partition
     :recurrent_cache_partition

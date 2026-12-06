@@ -398,7 +398,7 @@ TEST(ConcurrentBlockManagerTest, SharedBlockRefCountRacesAcrossThreads) {
 // exactly that alias set on finish
 // (CompositeBlockManager::deallocate_for_sequence calls
 // leaf->deallocate(kv_state.blocks(...))), then destroys the alias OUTSIDE the
-// manager lock (BlockManagerPool::deallocate -> sequence->reset()). The racing
+// manager lock (KVCacheManager::deallocate -> sequence->reset()). The racing
 // dec on a cached block's ref_count is the root-cause window: a lost decrement
 // leaves the block is_shared() with no logical owner.
 //

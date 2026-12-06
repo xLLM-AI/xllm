@@ -27,8 +27,7 @@ limitations under the License.
 namespace xllm {
 
 // Remembers cancelled reservation identities so a delayed AddNewRequests cannot
-// resurrect them. The scheduler serializes access with its waiting-request
-// lock.
+// resurrect them. The connector serializes access with its reservation lock.
 class CancelledPDReservations final {
  public:
   using Clock = std::chrono::steady_clock;

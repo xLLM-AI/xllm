@@ -31,7 +31,7 @@ limitations under the License.
 #include "core/framework/request/sequence.h"
 #include "core/kv_cache/layout/kv_cache_capacity.h"
 #include "core/kv_cache/layout/kv_cache_shape.h"
-#include "core/kv_cache/manager/block_manager_pool.h"
+#include "core/kv_cache/manager/kv_cache_manager.h"
 #include "core/kv_cache/transfer/kv_transfer_coordinator_base.h"
 #include "framework/model/model_args.h"
 #include "platform/device.h"
@@ -108,7 +108,7 @@ TEST(HierarchyKVTransferTest, RoundTripPublishesStrategyLayerReadyGranularity) {
 
   BlockTransferInfo offload_info(kSourceBlockId, /*dst_block_id=*/0);
   offload_info.block_type = BlockType::KV;
-  offload_info.transfer_type = TransferType::D2H2G;
+  offload_info.transfer_type = TransferType::D2H;
   EXPECT_EQ(transfer.transfer_kv_blocks(kBatchId, {offload_info}), 1U);
 
   BlockTransferInfo load_info(/*src_block_id=*/0, kDestinationBlockId);
@@ -220,18 +220,18 @@ void check_host_restore_after_source_reuse(bool fabric) {
   HierarchyKVTransfer transfer(
       transfer_options, device.unwrap(), stream.get(), &caches, shape, create);
   auto adapter = std::make_shared<DirectHierarchyTransfer>(transfer);
-  BlockManagerPool::Options options;
+  KVCacheManager::Options options;
   options.num_blocks(kBlockCount)
       .host_num_blocks(2 * kBlockCount)
       .block_size(kBlockSize)
       .enable_prefix_cache(true)
       .enable_host_offload(true);
-  BlockManagerPool pool(options,
-                        /*dp_size=*/1,
-                        /*page_allocator=*/nullptr,
-                        std::nullopt,
-                        std::nullopt,
-                        adapter);
+  KVCacheManager pool(options,
+                      /*dp_size=*/1,
+                      /*page_allocator=*/nullptr,
+                      std::nullopt,
+                      std::nullopt,
+                      adapter);
   RequestSamplingParam sampling;
   StoppingChecker stopping;
   stopping.set_max_generated_tokens(16);
@@ -295,6 +295,17 @@ void check_host_restore_after_source_reuse(bool fabric) {
   BatchGroup batches(/*dp_size=*/1);
   batches[0].add(&restored, /*allowed_max_token=*/1);
   pool.transfer_blocks(batches);
+  {
+    auto forward = batches[0].prepare_forward_input(model_args);
+    ModelParamsView params(forward.input_params);
+    ASSERT_TRUE(params.meta.requires_host_restore);
+    transfer.bind_load_synchronizer(params);
+    EXPECT_FALSE(params.meta.requires_host_restore);
+    ASSERT_NE(params.parallel.layer_wise_load_synchronizer, nullptr);
+    for (uint32_t layer = 0; layer < kLayers; ++layer) {
+      ASSERT_TRUE(params.parallel.synchronize_layer(layer));
+    }
+  }
   pool.drain_prefetch_completions();
   EXPECT_EQ(restored.kv_state().num_cached_blocks(BlockType::KV), 2u);
   for (size_t layer = 0; layer < caches.size(); ++layer) {
@@ -417,7 +428,7 @@ TEST(HierarchyKVTransferTest, FabricRestoresHybridTargetAndDraftCheckpoints) {
       target[0].get_conv_cache().view({kSlots, 3 + kDraftWidth, -1}),
       target[0].get_ssm_cache().view({kSlots, 1 + kDraftWidth, -1})};
   const std::vector<int64_t> committed_rows{1, 1, 1, 1, 3, 1};
-  for (uint64_t round = 0; round < 2; ++round) {
+  for (uint64_t round = 0; round < 3; ++round) {
     std::vector<torch::Tensor> expected;
     for (size_t role = 0; role < slots.size(); ++role) {
       auto& slot = slots[role];
@@ -438,32 +449,67 @@ TEST(HierarchyKVTransferTest, FabricRestoresHybridTargetAndDraftCheckpoints) {
     for (const auto type : {BlockType::KV, BlockType::LINEAR}) {
       auto& write = backup.emplace_back(2, 5);
       write.block_type = type;
-      write.transfer_type = TransferType::D2H2G;
+      write.transfer_type = TransferType::D2H;
       auto& read = restore.emplace_back(5, 0);
       read.block_type = type;
       read.transfer_type = TransferType::H2D;
     }
-    ASSERT_EQ(transfer.transfer_kv_blocks(round, backup), backup.size());
+    if (round < 2) {
+      ASSERT_EQ(transfer.transfer_kv_blocks(round, backup), backup.size());
+    } else {
+      LlmModelParams input;
+      ModelParamsView params(input);
+      params.meta.host_writeback = {{2, 5, BlockType::KV},
+                                    {2, 5, BlockType::LINEAR}};
+      // The next forward changes the live recurrent slot and produces fresh
+      // target/draft attention KV. Their snapshots have opposite dependencies.
+      for (size_t role = 0; role < 4; ++role) {
+        slots[role][2].zero_();
+      }
+      auto target_write = transfer.start_prefill_writeback(
+          HierarchyKVTransfer::CacheRole::TARGET, params, *stream);
+      slots[4][2].fill_(-7);
+      slots[5][2].fill_(-7);
+      ASSERT_TRUE(target_write->record_event(0, device.index()));
+      for (size_t role = 0; role < 2; ++role) {
+        slots[role][2].copy_(expected[role][0]);
+      }
+      ASSERT_TRUE(target_write->record_event(1, device.index()));
+      target_write->finish();
+      auto draft_write = transfer.start_prefill_writeback(
+          HierarchyKVTransfer::CacheRole::DRAFT, params, *stream);
+      for (size_t role = 2; role < 4; ++role) {
+        slots[role][2].copy_(expected[role][0]);
+      }
+      ASSERT_TRUE(draft_write->record_event(0, device.index()));
+      draft_write->finish();
+      transfer.record_writeback_completion(round);
+      ASSERT_TRUE(transfer.wait_for_writeback(round));
+    }
     for (auto& slot : slots) {
       slot.fill_(-1);
     }
     ASSERT_EQ(transfer.transfer_kv_blocks(round, restore), restore.size());
-    LlmModelParams input;
-    ModelParamsView params(input);
-    params.meta.batch_id = round;
-    params.meta.requires_host_restore = true;
-    transfer.bind_load_synchronizer(params);
-    ASSERT_TRUE(params.parallel.synchronize_layer(/*layer_idx=*/0));
-    ASSERT_TRUE(params.parallel.synchronize_layer(/*layer_idx=*/1));
-    transfer.bind_load_synchronizer(
-        params, /*role=*/HierarchyKVTransfer::CacheRole::DRAFT);
-    ASSERT_NE(params.parallel.layer_wise_load_synchronizer, nullptr);
-    ASSERT_TRUE(params.parallel.synchronize_layer(/*layer_idx=*/0));
+    if (round == 0) {
+      EXPECT_FALSE(transfer.wait_for_load(round));
+    } else {
+      LlmModelParams input;
+      ModelParamsView params(input);
+      params.meta.batch_id = round;
+      params.meta.requires_host_restore = true;
+      transfer.bind_load_synchronizer(params);
+      ASSERT_TRUE(params.parallel.synchronize_layer(/*layer_idx=*/0));
+      ASSERT_TRUE(params.parallel.synchronize_layer(/*layer_idx=*/1));
+      transfer.bind_load_synchronizer(
+          params, /*role=*/HierarchyKVTransfer::CacheRole::DRAFT);
+      ASSERT_NE(params.parallel.layer_wise_load_synchronizer, nullptr);
+      ASSERT_TRUE(params.parallel.synchronize_layer(/*layer_idx=*/0));
+      ASSERT_TRUE(transfer.wait_for_load(round));
+    }
     for (size_t role = 0; role < slots.size(); ++role) {
       EXPECT_TRUE(torch::equal(slots[role].cpu(), expected[role]))
           << "role=" << role << ", round=" << round;
     }
-    ASSERT_TRUE(transfer.wait_for_load(round));
   }
 }
 
@@ -510,7 +556,7 @@ TEST(HierarchyKVTransferTest, FabricTransfersMoreThanOneBlockTable) {
   for (int32_t id = 0; id < kBlocks; ++id) {
     auto& backup = write.emplace_back(id, id + 1);
     backup.block_type = BlockType::KV;
-    backup.transfer_type = TransferType::D2H2G;
+    backup.transfer_type = TransferType::D2H;
     auto& restore = read.emplace_back(id + 1, kBlocks - 1 - id);
     restore.block_type = BlockType::KV;
     restore.transfer_type = TransferType::H2D;
@@ -625,7 +671,7 @@ TEST_P(HierarchyIndexerTransferTest,
 
   BlockTransferInfo offload_info(kSourceBlockId, /*dst_block_id=*/0);
   offload_info.block_type = BlockType::KV;
-  offload_info.transfer_type = TransferType::D2H2G;
+  offload_info.transfer_type = TransferType::D2H;
   ASSERT_EQ(transfer.transfer_kv_blocks(kBatchId, {offload_info}), 1U);
 
   index_cache.index({source_pages}).fill_(-1);
@@ -699,7 +745,7 @@ TEST(HierarchyKVTransferTest, RejectsMixedOffloadBatchBeforeSubmission) {
 
   BlockTransferInfo d2h_info(/*src_block_id=*/0, /*dst_block_id=*/0);
   d2h_info.block_type = BlockType::KV;
-  d2h_info.transfer_type = TransferType::D2H2G;
+  d2h_info.transfer_type = TransferType::D2H;
   BlockTransferInfo h2d_info(/*src_block_id=*/0, /*dst_block_id=*/1);
   h2d_info.block_type = BlockType::KV;
   h2d_info.transfer_type = TransferType::H2D;

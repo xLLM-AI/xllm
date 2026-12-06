@@ -204,12 +204,12 @@ class VlmAttentionDeviceInput final {
 };
 
 enum class TransferType : uint8_t {
-  G2H = 0,    // global memory(KVCache store) to host memory(DRAM)
-  H2D = 1,    // host memory(DRAM) to device memory(HBM)
-  D2G = 2,    // device memory(HBM) to global memory(KVCache store)
-  G2D = 3,    // global memory(KVCache store) to device memory(HBM)
-  D2H2G = 4,  // device memory(HBM) to host memory(DRAM) to global
-              // memory(KVCache store)
+  G2H = 0,  // global memory(KVCache store) to host memory(DRAM)
+  H2D = 1,  // host memory(DRAM) to device memory(HBM)
+  D2G = 2,  // device memory(HBM) to global memory(KVCache store)
+  G2D = 3,  // global memory(KVCache store) to device memory(HBM)
+  D2H = 4,  // device memory to host memory
+  H2G = 5,  // host memory to global store
 };
 
 class BlockTransferInfo final {
@@ -318,6 +318,12 @@ inline void fill_request_layout(
   util::fill_query_start_loc(starts, batch.num_scheduled_tokens);
 }
 
+struct HostWritebackBlock {
+  int32_t device_block;
+  int32_t host_block;
+  BlockType type;
+};
+
 class BatchInputMeta {
  public:
   BatchForwardType batch_forward_type;
@@ -329,6 +335,7 @@ class BatchInputMeta {
   ExecutionBatchMetadata execution_batch;
   uint64_t batch_id = 0;
   bool requires_host_restore = false;
+  std::vector<HostWritebackBlock> host_writeback;
   bool is_graph_warmup = false;
 };
 
@@ -440,7 +447,7 @@ class ParallelInput final {
 #elif defined(USE_DCU)
   std::shared_ptr<DCULayerSynchronizerImpl> layer_synchronizer = nullptr;
 #elif defined(USE_NPU)
-  std::shared_ptr<NPULayerSynchronizerImpl> layer_synchronizer = nullptr;
+  std::shared_ptr<NPULayerEventRecorder> layer_synchronizer = nullptr;
 #endif
   uint32_t layers_per_event = std::numeric_limits<uint32_t>::max();
   std::shared_ptr<LayerSynchronizer> layer_wise_load_synchronizer = nullptr;

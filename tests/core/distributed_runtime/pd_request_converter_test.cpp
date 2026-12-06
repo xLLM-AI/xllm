@@ -49,12 +49,8 @@ TEST(PDRequestConverterTest, DecodeMatchesPrefillImagePrefixHashes) {
   EXPECT_TRUE(decode_media->spans_only());
   auto hashes = [&](const MMData& media) {
     std::vector<XXH3Key> result;
-    extend_prefix_hashes(BlockHasherType::MM,
-                         media,
-                         prefill.state().prompt_tokens,
-                         /*block_size=*/2,
-                         /*boundary_blocks=*/3,
-                         result);
+    extend_prefix_hashes(
+        media, prefill.state().prompt_tokens, /*block_size=*/2, result);
     return result;
   };
   const auto expected = hashes(prefill.state().mm_data);

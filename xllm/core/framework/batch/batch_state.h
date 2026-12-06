@@ -17,6 +17,7 @@ limitations under the License.
 #pragma once
 
 #include <atomic>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <unordered_map>
@@ -35,7 +36,64 @@ struct ModelArgs;
 class SharedKVMappingTracker;
 constexpr uint64_t UNINITIALIZED_BATCH_ID = 0x0;
 
-// maintains scheduling invariants and forward resources across model domains.
+// The batch owns the binding. A plan can be built before the batch is
+// dispatched without keeping an abandoned forward alive.
+class BatchKVTransfers final {
+ public:
+  using Done = std::function<void(bool)>;
+  ~BatchKVTransfers() {
+    if (push_done_) {
+      CHECK(!submitted_) << "Forward retired with outstanding P/D writes";
+      push_done_(false);
+    }
+    if (done_) {
+      CHECK(!submitted_) << "Forward retired with outstanding Host writes";
+      done_(false);
+    }
+  }
+  void bind_writeback(std::vector<HostWritebackBlock> blocks, Done done) {
+    CHECK(!done_);
+    blocks_ = std::move(blocks);
+    done_ = std::move(done);
+  }
+  void bind_push(std::vector<TransferKVInfo> mappings,
+                 std::function<void()> commit,
+                 Done done) {
+    CHECK(!push_done_);
+    push_ = std::move(mappings);
+    push_done_ = std::move(done);
+    commit_push_ = std::move(commit);
+  }
+  std::vector<TransferKVInfo> take_push() { return std::move(push_); }
+  std::vector<HostWritebackBlock> take_blocks() { return std::move(blocks_); }
+  void require_host_restore() { restore_ = true; }
+  bool take_host_restore() { return std::exchange(restore_, false); }
+  void submit() {
+    submitted_ = true;
+    if (auto commit = std::exchange(commit_push_, {})) {
+      commit();
+    }
+  }
+  void complete() {
+    submit();
+    if (auto done = std::exchange(push_done_, {})) {
+      done(true);
+    }
+    if (auto done = std::exchange(done_, {})) {
+      done(true);
+    }
+  }
+
+ private:
+  std::vector<HostWritebackBlock> blocks_;
+  Done done_;
+  std::vector<TransferKVInfo> push_;
+  Done push_done_;
+  std::function<void()> commit_push_;
+  bool submitted_ = false;
+  bool restore_ = false;
+};
+
 class BatchState final {
  public:
   void reserve(size_t sequence_count, size_t input_embedding_count);
@@ -48,6 +106,12 @@ class BatchState final {
   }
   uint64_t batch_id() const { return batch_id_; }
 
+  std::weak_ptr<BatchKVTransfers> bind_kv_transfers() {
+    if (!kv_transfers_) {
+      kv_transfers_ = std::make_shared<BatchKVTransfers>();
+    }
+    return kv_transfers_;
+  }
   bool empty() const { return sequence_plan_.empty(); }
   const BatchSequencePlan& sequence_plan() const { return sequence_plan_; }
 
@@ -84,6 +148,7 @@ class BatchState final {
   std::shared_ptr<PrefixCacheProducer> prefix_producer_;
   BatchForwardType batch_forward_type_;
   uint64_t batch_id_ = UNINITIALIZED_BATCH_ID;
+  std::shared_ptr<BatchKVTransfers> kv_transfers_;
 };
 
 }  // namespace xllm

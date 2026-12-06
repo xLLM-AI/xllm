@@ -15,6 +15,7 @@ limitations under the License.
 
 #pragma once
 
+#include <condition_variable>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -29,13 +30,18 @@ limitations under the License.
 #include "core/kv_cache/storage/kv_cache.h"
 #include "core/kv_cache/storage/kv_cache_create_options.h"
 #include "core/kv_cache/transfer/host_transfer/transfer.h"
+#include "core/kv_cache/transfer/kv_store_backend.h"
 #include "framework/model/model_params_view.h"
 #include "platform/device.h"
 #include "util/threadpool.h"
 
 namespace xllm {
 
+namespace proto {
+class StoreKeyLayout;
+}
 class KVCacheStore;
+class ProcessGroup;
 
 class HierarchyKVTransfer final {
  public:
@@ -50,6 +56,7 @@ class HierarchyKVTransfer final {
   struct CacheRegistration {
     CacheRole role = CacheRole::TARGET;
     bool enable_mla = false;
+    CacheTensorLayoutContext tensor_layout;
     std::vector<KVCache>* device_kv_caches = nullptr;
     KVCacheShape kv_cache_shape;
     KVCacheCreateOptions create_options;
@@ -58,6 +65,8 @@ class HierarchyKVTransfer final {
   };
 
   struct Options {
+    ProcessGroup* world_group = nullptr;
+    PROPERTY(int32_t, workers_per_dp) = 1;
     PROPERTY(uint32_t, tp_rank);
     PROPERTY(uint32_t, tp_size);
     PROPERTY(int32_t, kv_split_size) = 1;
@@ -70,6 +79,7 @@ class HierarchyKVTransfer final {
     PROPERTY(uint32_t, layers_wise_copy_batchs) = 1;
     PROPERTY(bool, enable_mla) = false;
     PROPERTY(bool, enable_kvcache_store) = false;
+    PROPERTY(std::string, store_backend) = "mooncake";
     PROPERTY(std::string, store_protocol) = "rdma";
     PROPERTY(std::string, store_rdma_devices) = "";
     PROPERTY(std::string, store_master_server_address) = "";
@@ -91,6 +101,7 @@ class HierarchyKVTransfer final {
   void register_cache(CacheRegistration registration);
   bool finalize_registration();
   void shutdown();
+  void get_store_key_layout(proto::StoreKeyLayout* layout) const;
   [[nodiscard]] bool registration_finalized() const {
     return registration_finalized_;
   }
@@ -99,12 +110,20 @@ class HierarchyKVTransfer final {
       uint64_t batch_id,
       const std::vector<BlockTransferInfo>& block_transfer_info);
   bool wait_for_load(uint64_t batch_id);
+  bool wait_for_writeback(uint64_t batch_id);
   uint32_t transfer_kv_blocks(uint64_t batch_id,
                               Slice<BlockTransferInfo>& block_transfer_info);
-  std::vector<uint8_t> prefetch_kv_blocks(
+  StoreKeyHits prefetch_kv_blocks(
       Slice<BlockTransferInfo>& block_transfer_info);
   void bind_load_synchronizer(ModelParamsView& params,
                               CacheRole role = CacheRole::TARGET);
+#if defined(USE_NPU)
+  std::shared_ptr<FabricPrefillWriteback> start_prefill_writeback(
+      CacheRole role,
+      ModelParamsView& params,
+      const Stream& producer);
+  void record_writeback_completion(uint64_t batch_id);
+#endif
 
  private:
   using CacheHandle = uint32_t;
@@ -113,6 +132,7 @@ class HierarchyKVTransfer final {
     CacheHandle handle = 0;
     CacheRole role = CacheRole::TARGET;
     bool enable_mla = false;
+    CacheTensorLayoutContext tensor_layout;
     std::vector<KVCache>* device_kv_caches = nullptr;
     KVCacheShape kv_cache_shape;
     KVCacheCreateOptions create_options;
@@ -126,9 +146,8 @@ class HierarchyKVTransfer final {
 
   static int32_t domain_group_id(CacheHandle handle, BlockType block_type);
   GroupedCaches build_device_groups(CacheDomain* domain) const;
-  void create_host_cache(
-      CacheDomain* domain,
-      const std::shared_ptr<KVTensorAllocator>& host_allocator);
+  void create_host_cache(CacheDomain* domain,
+                         const HostKVTransferConfig& config);
   HostKVLayout create_host_kv_layout(const CacheDomain& domain) const;
   HostKVRequest make_request(
       const std::vector<BlockTransferInfo>& block_transfer_info) const;
@@ -151,6 +170,8 @@ class HierarchyKVTransfer final {
       load_synchronizers_;
   std::unordered_map<uint64_t, std::shared_ptr<LayerSynchronizer>>
       load_completion_synchronizers_;
+  std::condition_variable writeback_recorded_;
+  std::unordered_map<uint64_t, std::shared_ptr<StreamEvent>> writeback_events_;
 };
 
 }  // namespace xllm

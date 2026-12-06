@@ -138,8 +138,7 @@ TEST_F(WorkerHierarchyKVTransferTest, DisabledHostCacheKeepsTransferUnbound) {
       BlockTransferInfo(/*src_block_id=*/0, /*dst_block_id=*/1)};
   EXPECT_EQ(worker.transfer_kv_blocks(/*batch_id=*/1, transfer_info), 0U);
   Slice<BlockTransferInfo> transfer_slice(transfer_info);
-  EXPECT_EQ(worker.prefetch_kv_blocks(transfer_slice),
-            std::vector<uint8_t>({0}));
+  EXPECT_TRUE(worker.prefetch_kv_blocks(transfer_slice).hasError());
 }
 
 TEST_F(WorkerHierarchyKVTransferTest, RequiredRestoreRejectsMissingManager) {

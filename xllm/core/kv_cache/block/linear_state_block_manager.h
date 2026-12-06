@@ -87,7 +87,6 @@ class HostLinearStateBlockManager final : public BlockManagerImpl {
  public:
   explicit HostLinearStateBlockManager(BlockManager::Options options);
 
-  bool allocate_for_prefetch(Sequence* seq, size_t num_tokens) override;
   void trim_prefetch_blocks(Sequence& seq, size_t max_hit_tokens) override;
 };
 

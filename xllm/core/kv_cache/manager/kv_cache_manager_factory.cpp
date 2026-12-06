@@ -26,7 +26,7 @@ limitations under the License.
 #include "core/kv_cache/layout/kv_cache_capacity.h"
 #include "core/kv_cache/layout/static_kv_layout.h"
 #include "core/kv_cache/layout/vmm_kv_layout.h"
-#include "core/kv_cache/manager/block_manager_pool.h"
+#include "core/kv_cache/manager/kv_cache_manager.h"
 #include "core/kv_cache/storage/host_cache_layout.h"
 #include "core/kv_cache/storage/vmm_kv_page_allocator_impl.h"
 #include "core/util/tensor_helper.h"
@@ -56,6 +56,7 @@ KVCacheManagerFactoryResult KVCacheManagerFactory::create(
         static_cast<int32_t>(prefill_policy.chunk_tokens()));
   }
   KVCacheShape shape(kv_cache_capacity, model_args, world_size);
+  shape.set_shared_fabric_host_storage(options.share_fabric_host_storage());
   const int64_t physical_block_size = kv_cache_capacity.block_size();
   if (options.enable_linear_state() && options.enable_prefix_cache() &&
       !options.instance_is_decode()) {
@@ -225,12 +226,12 @@ KVCacheManagerFactoryResult KVCacheManagerFactory::create(
         << "Host cache requires a KV cache transfer coordinator";
   }
   auto manager =
-      std::make_unique<BlockManagerPool>(options,
-                                         dp_size,
-                                         page_allocator,
-                                         paged_partition,
-                                         recurrent_partition,
-                                         std::move(transfer_coordinator));
+      std::make_unique<KVCacheManager>(options,
+                                       dp_size,
+                                       page_allocator,
+                                       paged_partition,
+                                       recurrent_partition,
+                                       std::move(transfer_coordinator));
 
   return KVCacheManagerFactoryResult{std::move(manager), std::move(shape)};
 }

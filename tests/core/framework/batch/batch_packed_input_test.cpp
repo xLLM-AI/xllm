@@ -623,6 +623,8 @@ TEST(BatchPackedInputTest, PackedProtoLazyUnpackPreservesLinearReadWriteIds) {
   LlmForwardInput input = builder.build_forward_input();
   ASSERT_EQ(input.input_params.meta.num_sequences, 2);
   input.input_params.meta.requires_host_restore = true;
+  input.input_params.meta.host_writeback = {{3, 7, BlockType::LINEAR},
+                                            {4, 8, BlockType::KV}};
   input.input_params.embedding.linear_state_ids = {7, 8};
   input.input_params.embedding.linear_state_indices =
       torch::tensor({7, 8}, torch::kInt32);
@@ -645,6 +647,14 @@ TEST(BatchPackedInputTest, PackedProtoLazyUnpackPreservesLinearReadWriteIds) {
                                                     unpacked_input,
                                                     false));
   EXPECT_TRUE(unpacked_input.input_params.meta.requires_host_restore);
+  const auto& writeback = unpacked_input.input_params.meta.host_writeback;
+  ASSERT_EQ(writeback.size(), 2u);
+  EXPECT_EQ(writeback[0].device_block, 3);
+  EXPECT_EQ(writeback[0].host_block, 7);
+  EXPECT_EQ(writeback[0].type, BlockType::LINEAR);
+  EXPECT_EQ(writeback[1].device_block, 4);
+  EXPECT_EQ(writeback[1].host_block, 8);
+  EXPECT_EQ(writeback[1].type, BlockType::KV);
   EXPECT_EQ(unpacked_input.input_params.embedding.linear_state_ids,
             std::vector<int32_t>({7, 8}));
   EXPECT_EQ(unpacked_input.input_params.embedding.linear_state_read_ids,

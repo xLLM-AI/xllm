@@ -40,6 +40,8 @@ class CommChannel {
 
   virtual bool allocate_kv_cache(const KVCacheShape& kv_cache_shape) = 0;
 
+  virtual void get_store_key_layout(proto::StoreKeyLayout* layout) = 0;
+
   virtual bool get_cache_info(uint64_t& cluster_id,
                               std::string& addr,
                               uint16_t& port) = 0;
@@ -96,7 +98,8 @@ class CommChannel {
       const uint64_t batch_id,
       const std::vector<BlockTransferInfo>& block_transfer_info) = 0;
 
-  virtual bool wait_for_kv_blocks_transfer(uint64_t batch_id) = 0;
+  virtual bool wait_for_kv_blocks_transfer(uint64_t batch_id,
+                                           bool writeback = false) = 0;
 
   virtual void prefetch_from_storage(const StoragePrefetchRequest& request,
                                      std::shared_ptr<PrefetchResult> result,

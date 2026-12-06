@@ -30,8 +30,9 @@ limitations under the License.
 namespace xllm {
 
 namespace proto {
+class StoreKeyLayout;
 class KVCacheShape;
-}
+}  // namespace proto
 
 // SFA C8 packed-row constants. One physical row per token holds
 // [int8 nope | bf16 rope | fp32 per-tile scale]; kernel fixes tile=128 and
@@ -96,12 +97,19 @@ class KVCacheShape final {
     return shape_kind_ == ShapeKind::GROUPED_POOL;
   }
 
+  void set_shared_fabric_host_storage(bool shared) {
+    shared_fabric_host_storage_ = shared;
+  }
+  bool shared_fabric_host_storage() const {
+    return shared_fabric_host_storage_;
+  }
   void print_shapes() const;
 
   void to_proto(proto::KVCacheShape* proto_shape) const;
   static KVCacheShape from_proto(const proto::KVCacheShape& proto_shape);
 
  private:
+  bool shared_fabric_host_storage_ = false;
   enum class ShapeKind : int8_t {
     NORMAL = 0,
     GROUPED_POOL = 1,

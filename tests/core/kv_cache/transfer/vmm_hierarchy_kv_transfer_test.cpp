@@ -129,7 +129,7 @@ class VmmHierarchyKVTransferTest : public ::testing::Test {
                                  create_options);
     BlockTransferInfo offload_info(source_block_id, kHostBlockId);
     offload_info.block_type = BlockType::KV;
-    offload_info.transfer_type = TransferType::D2H2G;
+    offload_info.transfer_type = TransferType::D2H;
     ASSERT_EQ(transfer.transfer_kv_blocks(kBatchId, {offload_info}), 1U);
 
     // Only one logical page group fits: reload must reuse the released backing

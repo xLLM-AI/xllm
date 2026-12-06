@@ -34,6 +34,11 @@ limitations under the License.
 namespace xllm {
 class ForwardInputEncoding;
 
+struct HostRestoreReceipt {
+  folly::SemiFuture<folly::Unit> accepted;
+  folly::SemiFuture<uint32_t> completed;
+};
+
 // Light client for call local thread worker,
 // which just a wrapper of worker instance.
 class WorkerClient {
@@ -51,6 +56,8 @@ class WorkerClient {
   virtual folly::SemiFuture<bool> start_profile_async();
 
   virtual folly::SemiFuture<bool> stop_profile_async();
+
+  virtual void get_store_key_layout(proto::StoreKeyLayout* layout);
 
   virtual void get_cache_info(uint64_t& cluster_id,
                               std::string& addr,
@@ -92,7 +99,9 @@ class WorkerClient {
   virtual folly::SemiFuture<uint32_t> transfer_kv_blocks(
       const std::vector<BlockTransferInfo>& block_transfer_info);
 
-  virtual folly::SemiFuture<uint32_t> transfer_kv_blocks(
+  virtual folly::SemiFuture<bool> wait_for_host_writeback(uint64_t batch_id);
+
+  virtual HostRestoreReceipt transfer_kv_blocks(
       const uint64_t batch_id,
       const std::vector<BlockTransferInfo>& block_transfer_info);
 

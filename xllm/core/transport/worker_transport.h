@@ -48,6 +48,8 @@ class WorkerTransport final {
 
   bool allocate_kv_cache(const KVCacheShape& kv_cache_shape);
 
+  void get_store_key_layout(proto::StoreKeyLayout* layout);
+
   bool get_cache_info(uint64_t& cluster_id, std::string& addr, uint16_t& port);
 
   bool link_cluster(const std::vector<uint64_t>& cluster_ids,
@@ -100,7 +102,7 @@ class WorkerTransport final {
       const uint64_t batch_id,
       const std::vector<BlockTransferInfo>& block_transfer_info);
 
-  bool wait_for_kv_blocks_transfer(uint64_t batch_id);
+  bool wait_for_kv_blocks_transfer(uint64_t batch_id, bool writeback = false);
 
   void prefetch_from_storage(const StoragePrefetchRequest& request,
                              std::shared_ptr<PrefetchResult> result,

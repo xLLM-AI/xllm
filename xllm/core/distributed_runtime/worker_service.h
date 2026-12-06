@@ -94,6 +94,10 @@ class WorkerService : public proto::DistributeWorker {
                            proto::Status* resp,
                            google::protobuf::Closure* done) override;
 
+  void GetStoreKeyLayout(::google::protobuf::RpcController* controller,
+                         const proto::Empty* req,
+                         proto::StoreKeyLayout* resp,
+                         ::google::protobuf::Closure* done) override;
   void GetCacheInfo(::google::protobuf::RpcController* controller,
                     const proto::Empty* req,
                     proto::CacheInfo* resp,

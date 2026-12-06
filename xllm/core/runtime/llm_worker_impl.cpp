@@ -198,15 +198,12 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
 #endif
 #if defined(USE_NPU) || defined(USE_MLU) || defined(USE_DCU)
       input.input_params.parallel.layer_synchronizer = layer_synchronizer;
-      auto request_ids =
-          KVTransfer::unique_request_ids(input.transfer_kv_infos);
 
       return KVTransferCompletion(
           kv_transfer_->push_kv_blocks_async(input.transfer_kv_infos,
                                              context_.get_parallel_args(),
                                              layer_synchronizer,
-                                             options_.is_draft_engine()),
-          std::move(request_ids));
+                                             options_.is_draft_engine()));
 #endif
     }
     return KVTransferCompletion{};
@@ -220,13 +217,14 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
 
   // call model executor forward to get hidden states
   ModelParamsView execution_params(input.input_params);
-  auto model_output = model_executor_->forward(
-      input.token_ids, input.positions, kv_caches_, execution_params);
+  auto model_output =
+      forward_model(input.token_ids, input.positions, execution_params);
   if (eplb_executor_ != nullptr) {
     eplb_executor_->finish_eplb_step();
   }
   if (!model_output.hidden_states.defined()) {
-    return make_transfer_failure_output(wait_kv_push());
+    wait_kv_push();
+    return std::nullopt;
   }
 
   torch::Tensor logits;
@@ -322,12 +320,12 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
     int ret = device_.synchronize_default_stream();
     CHECK_EQ(ret, 0) << "synchronize_default_stream failed";
   }
-  output.failed_request_ids = wait_kv_push();
+  wait_kv_push();
   if (!return_model_output) {
     if (sync_policy == ForwardSyncPolicy::LEGACY && eplb_executor_ != nullptr) {
       return output;
     }
-    return make_transfer_failure_output(std::move(output.failed_request_ids));
+    return std::nullopt;
   }
   if (sync_policy == ForwardSyncPolicy::NO_SYNC) {
     finalize_no_sync_output(output, input, completion);

@@ -42,6 +42,7 @@ struct HostKVMapping {
   int32_t group_id = -1;
   int64_t host_block_id = -1;
   int64_t device_block_id = -1;
+  bool before_forward = false;
 };
 
 struct HostKVRequest {

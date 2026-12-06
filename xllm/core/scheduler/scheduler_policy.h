@@ -183,7 +183,9 @@ class SchedulerPolicy {
                             SchedulerState& state,
                             bool skip_shared = false,
                             bool reserve_full_prompt = false);
-  void allocate_shared_blocks_for(Sequence* seq, SchedulerState& state);
+  void allocate_shared_blocks_for(Sequence* seq,
+                                  SchedulerState& state,
+                                  bool in_batch = true);
   void schedule_decode_restore(SchedulerState& state, ScheduleBudget& budget);
   bool has_pending_block_release(const SchedulerState& state) const;
 
@@ -339,6 +341,7 @@ class UnifiedPolicy : public SchedulerPolicy {
   size_t get_needed_copy_block_num(
       const std::vector<std::shared_ptr<Request>>& requests,
       const std::vector<size_t>& per_request_copy_units,
+      const PrefillRestoreEstimate& estimate,
       double full_h2d_transfer_time,
       double full_restore_exec_time,
       size_t full_copy_units,

@@ -21,6 +21,7 @@ limitations under the License.
 
 #include "common/types.h"
 #include "core/kv_cache/layout/kv_cache_shape.h"
+#include "core/kv_cache/transfer/kv_store_backend.h"
 #include "forward_params.h"
 #include "framework/model/causal_lm.h"
 #include "framework/model/model_args.h"
@@ -72,6 +73,8 @@ class Worker {
   // allocate kv cache. blocking call
   bool allocate_kv_cache(const KVCacheShape& kv_cache_shape);
 
+  void get_store_key_layout(proto::StoreKeyLayout* layout);
+
   void get_cache_info(uint64_t& cluster_id, std::string& addr, uint16_t& port);
 
   bool link_cluster(const std::vector<uint64_t>& cluster_ids,
@@ -114,13 +117,14 @@ class Worker {
       const uint64_t batch_id,
       const std::vector<BlockTransferInfo>& block_transfer_info);
 
-  virtual bool wait_for_kv_blocks_transfer(uint64_t batch_id);
+  virtual bool wait_for_kv_blocks_transfer(uint64_t batch_id,
+                                           bool writeback = false);
 
   virtual uint32_t transfer_kv_blocks(
       const uint64_t batch_id,
       Slice<BlockTransferInfo>& block_transfer_info);
 
-  virtual std::vector<uint8_t> prefetch_kv_blocks(
+  virtual StoreKeyHits prefetch_kv_blocks(
       Slice<BlockTransferInfo>& block_transfer_info);
 
   // Run the model asynchronously.
