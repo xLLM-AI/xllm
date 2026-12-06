@@ -17,7 +17,7 @@ limitations under the License.
 
 #include <glog/logging.h>
 
-#include "core/kv_cache/layout/kv_cache_layout_policy.h"
+#include "core/framework/model/model_type.h"
 #include "core/kv_cache/layout/kv_cache_shape.h"
 #include "core/kv_cache/storage/tensor_byte_size.h"
 #include "core/util/utils.h"
@@ -30,7 +30,6 @@ limitations under the License.
 #include <torch_npu/csrc/aten/NPUNativeFunctions.h>
 #include <torch_npu/csrc/framework/utils/OpPreparation.h>
 #endif
-#include "core/framework/model/model_type.h"
 #endif
 
 namespace xllm {
@@ -162,14 +161,14 @@ KVCacheTensors create_kv_cache_tensors(
     return tensors;
   }
   CHECK(!create_options.enable_vmm_kvcache() ||
-        !use_npu_nz_kv_cache_layout(create_options.model_type()))
+        !create_options.use_npu_nz_layout())
       << "Virtual memory does not support the NPU NZ KV cache layout.";
   const bool mla_packed_c8 = create_options.mla_packed_c8();
   // The factory rejects NZ + virtual memory before any tensor is created.
   // Keep the model-selected descriptor here so non-VM DeepSeek caches retain
   // FRACTAL_NZ, while supported virtual-memory caches select ND naturally.
   const aclFormat npu_format_type =
-      get_npu_kv_cache_format(create_options.model_type());
+      get_npu_kv_cache_format(create_options.use_npu_nz_layout());
   auto allocate = [&](KVCacheTensorRole role,
                       const std::vector<int64_t>& shape,
                       torch::ScalarType dtype) -> torch::Tensor {
@@ -226,7 +225,7 @@ IndexedKVCacheTensors create_indexed_kv_cache_tensors(
     CHECK_EQ(create_options.dtype(), torch::kBFloat16);
 #if defined(USE_NPU)
     const aclFormat npu_format_type =
-        get_npu_kv_cache_format(create_options.model_type());
+        get_npu_kv_cache_format(create_options.use_npu_nz_layout());
     tensors.kpool_tail =
         alloc_npu_zeroed_tensor(kv_cache_shape.kpool_tail_shape(),
                                 torch::kBFloat16,
@@ -270,7 +269,7 @@ IndexedKVCacheTensors create_indexed_kv_cache_tensors(
   // Keep INDEX's descriptor consistent with the main KV tensors. NZ + virtual
   // memory is rejected before reaching this allocation path.
   const aclFormat npu_format_type =
-      get_npu_kv_cache_format(create_options.model_type());
+      get_npu_kv_cache_format(create_options.use_npu_nz_layout());
   if (create_options.tensor_allocator() != nullptr) {
     tensors.index_cache = at_npu::native::npu_format_cast(
         alloc_cache_tensor(KVCacheTensorRole::INDEX,
@@ -435,9 +434,8 @@ LinearAttentionKVCacheTensors create_linear_attention_kv_cache_tensors(
 }
 
 #if defined(USE_NPU)
-aclFormat get_npu_kv_cache_format(const std::string& model_type) {
-  return use_npu_nz_kv_cache_layout(model_type) ? ACL_FORMAT_FRACTAL_NZ
-                                                : ACL_FORMAT_ND;
+aclFormat get_npu_kv_cache_format(bool use_nz_layout) {
+  return use_nz_layout ? ACL_FORMAT_FRACTAL_NZ : ACL_FORMAT_ND;
 }
 #endif
 

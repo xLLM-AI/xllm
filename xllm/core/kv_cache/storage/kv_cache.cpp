@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include <algorithm>
 #include <map>
 #include <numeric>
 #include <sstream>
@@ -25,7 +26,6 @@ limitations under the License.
 #include <vector>
 
 #include "core/framework/model/model_type.h"
-#include "core/kv_cache/layout/kv_cache_layout_policy.h"
 #include "core/kv_cache/layout/static_kv_layout.h"
 #include "core/kv_cache/storage/deepseek_v4_kv_cache_impl.h"
 #include "core/kv_cache/storage/indexed_kv_cache_impl.h"
@@ -55,11 +55,10 @@ std::unique_ptr<KVCacheImpl> create_kv_cache_impl(
       << util::kNonMluKvCacheQuantRejectMsg;
 #endif
 
+  const auto& linear_layers = create_options.linear_layer_ids();
   const bool is_linear_layer =
-      create_options.enable_linear_attention() &&
-      is_linear_attention_layer(layer_id,
-                                create_options.full_attention_interval(),
-                                create_options.layer_types());
+      std::find(linear_layers.begin(), linear_layers.end(), layer_id) !=
+      linear_layers.end();
   if (is_linear_layer) {
     return std::make_unique<LinearAttentionKVCacheImpl>(kv_cache_shape,
                                                         create_options);
@@ -67,17 +66,17 @@ std::unique_ptr<KVCacheImpl> create_kv_cache_impl(
 
   // Packed main KV storage still honors per-layer indexer ownership.
   if (mla_packed_c8) {
-    CHECK(create_options.enable_lighting_indexer())
+    CHECK(create_options.enable_indexer_cache())
         << "SFA C8 packed KV cache requires an indexer (index_n_heads > 0).";
   }
 
   if (create_options.enable_kv_cache_quant() &&
-      !create_options.enable_lighting_indexer()) {
+      !create_options.enable_indexer_cache()) {
     return std::make_unique<QuantizedKVCacheImpl>(kv_cache_shape,
                                                   create_options);
   }
 
-  bool enable_indexer_cache = create_options.enable_lighting_indexer();
+  bool enable_indexer_cache = create_options.enable_indexer_cache();
   const std::vector<bool>& indexer_cache_enabled_layers =
       create_options.indexer_cache_enabled_layers();
   if (!indexer_cache_enabled_layers.empty()) {
@@ -113,7 +112,7 @@ std::unique_ptr<KVCacheImpl> create_host_kv_cache_impl(
   CHECK(!create_options.mla_packed_c8())
       << "Host KV cache offload does not support the SFA C8 packed layout; "
          "set --host_blocks_factor=0 or --kv_cache_dtype=auto.";
-  if (is_deepseek_v4_family(create_options.model_type())) {
+  if (create_options.grouped_cache()) {
     return std::make_unique<DeepSeekV4KVCacheImpl>(
         kv_cache_shape, create_options, type, layer_count);
   }
@@ -123,7 +122,7 @@ std::unique_ptr<KVCacheImpl> create_host_kv_cache_impl(
       return std::make_unique<LinearAttentionKVCacheImpl>(
           kv_cache_shape, create_options, type, layer_count);
     case BlockType::KV:
-      if (create_options.enable_lighting_indexer()) {
+      if (create_options.enable_indexer_cache()) {
         return std::make_unique<IndexedKVCacheImpl>(
             kv_cache_shape, create_options, type, layer_count);
       }
@@ -156,7 +155,7 @@ KVCache create_layerwise_scratch_cache(
   KVCacheCreateOptions scratch_options = create_options;
   scratch_options.indexer_cache_enabled_layers(std::vector<bool>{});
   scratch_options.layer_cache_owned(std::vector<bool>{});
-  scratch_options.enable_linear_attention(false);
+  scratch_options.linear_layer_ids(std::vector<int32_t>{});
   return KVCache(kv_cache_shape,
                  scratch_options,
                  /*layer_id=*/0);
@@ -433,7 +432,7 @@ void allocate_kv_caches(std::vector<KVCache>& kv_caches,
         << "Layer cache ownership mask must match num_layers.";
   }
 
-  if (is_deepseek_v4_family(create_options.model_type())) {
+  if (create_options.grouped_cache()) {
     std::vector<int32_t> layer_compress_ratios;
     layer_compress_ratios.reserve(static_cast<size_t>(num_layers));
     std::map<std::pair<int32_t, BlockType>, std::string> ratio_shape_summaries;

@@ -42,6 +42,7 @@ cc_library(
     py_attention_metadata.h
     $<$<BOOL:${USE_DCU}>:dcu_graph_executor_impl.h>
     worker.h
+    worker_cache_layout_creator.h
     worker_impl.h
     worker_residency_state.h
     llm_worker_impl.h
@@ -81,6 +82,7 @@ cc_library(
     py_attention_metadata.cpp
     $<$<BOOL:${USE_DCU}>:dcu_graph_executor_impl.cpp>
     worker.cpp
+    worker_cache_layout_creator.cpp
     worker_impl.cpp
     worker_rendezvous.cpp
     llm_worker_impl.cpp

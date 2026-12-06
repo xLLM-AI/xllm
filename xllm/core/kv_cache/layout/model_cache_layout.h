@@ -77,6 +77,11 @@ struct CacheLayoutOptions {
   int64_t num_speculative_tokens = 0;
   bool is_draft_engine = false;
   bool enable_prefix_cache = false;
+  // Explicit storage metadata used by shape-only boundary callers.
+  std::optional<bool> mla_packed_c8;
+  std::optional<int64_t> linear_conv_state_len;
+  std::optional<int64_t> linear_ssm_checkpoint_stride;
+  std::optional<int64_t> kpool_tail_len;
   InstanceRole instance_role = InstanceRole::DEFAULT;
 };
 
@@ -87,6 +92,15 @@ class ModelCacheLayout final {
  public:
   ModelCacheLayout(const ModelArgs& model_args,
                    const CacheLayoutOptions& options);
+
+  // Shape-only callers supply already selected state lengths and packing.
+  // They share the geometry rules without requesting a capacity estimate.
+  static ModelCacheLayout for_storage(const ModelArgs& model_args,
+                                      const CacheLayoutOptions& options);
+
+  CacheTensorLayoutContext tensor_layout_context(int32_t tp_rank,
+                                                 int32_t tp_size) const;
+  const std::string& fingerprint() const { return fingerprint_; }
 
   ModelCacheLayout with_kpool_tail_len(int64_t tail_tokens) const;
   int64_t grouped_block_bytes(const PagedCachePartition& partition) const;
@@ -115,7 +129,49 @@ class ModelCacheLayout final {
   const std::optional<RecurrentCachePartition>& recurrent_partition() const {
     return recurrent_partition_;
   }
-  bool is_grouped() const { return !grouped_partitions_.empty(); }
+  bool is_grouped() const { return grouped_cache_; }
+  bool grouped_kv_reuse() const { return grouped_kv_reuse_; }
+  bool use_npu_nz_layout() const { return use_npu_nz_layout_; }
+  bool enable_linear_attention() const { return enable_linear_attention_; }
+  bool enable_indexer_cache() const { return enable_indexer_cache_; }
+  bool enable_kv_cache_quant() const { return enable_kv_cache_quant_; }
+  bool enable_kpool_cache() const { return enable_kpool_cache_; }
+  KPoolCacheLayout storage_kpool_layout() const {
+    return enable_kpool_cache_ ? kpool_layout_ : KPoolCacheLayout::PACKED;
+  }
+  int64_t head_dim() const { return head_dim_; }
+  int64_t index_head_dim() const { return index_head_dim_; }
+  const std::vector<int32_t>& compress_ratios() const {
+    return compress_ratios_;
+  }
+  const std::vector<int32_t>& kv_source_layer_ids() const {
+    return kv_source_layer_ids_;
+  }
+  const std::vector<bool>& indexer_cache_enabled_layers() const {
+    return indexer_cache_enabled_layers_;
+  }
+  const std::vector<int64_t>& key_block_shape() const {
+    return key_block_shape_;
+  }
+  const std::optional<std::vector<int64_t>>& value_block_shape() const {
+    return value_block_shape_;
+  }
+  const std::optional<std::vector<int64_t>>& index_block_shape() const {
+    return index_block_shape_;
+  }
+  const std::optional<std::vector<int64_t>>& index_scale_block_shape() const {
+    return index_scale_block_shape_;
+  }
+  const std::optional<std::vector<int64_t>>& conv_state_shape() const {
+    return conv_state_shape_;
+  }
+  const std::optional<std::vector<int64_t>>& ssm_state_shape() const {
+    return ssm_state_shape_;
+  }
+  const std::optional<std::vector<int64_t>>& kpool_tail_state_shape() const {
+    return kpool_tail_state_shape_;
+  }
+  int64_t index_block_multiplier() const { return index_block_multiplier_; }
   std::optional<CacheScalarType> full_kv_dtype() const {
     return full_kv_dtype_;
   }
@@ -139,6 +195,10 @@ class ModelCacheLayout final {
   bool enable_mla_kv_cache_quant() const { return enable_mla_kv_cache_quant_; }
 
  private:
+  ModelCacheLayout(const ModelArgs& model_args,
+                   const CacheLayoutOptions& options,
+                   bool geometry_only);
+  void initialize_storage_geometry(const ModelArgs& model_args);
   void initialize_costs(const ModelArgs& model_args,
                         const CacheLayoutOptions& options);
   int64_t num_layers_ = 0;
@@ -153,6 +213,27 @@ class ModelCacheLayout final {
   int64_t n_local_linear_k_heads_;
   int64_t n_local_linear_v_heads_;
   int64_t index_head_dim_ = 0;
+  int64_t head_dim_ = 0;
+  bool grouped_cache_ = false;
+  bool grouped_kv_reuse_ = false;
+  bool use_npu_nz_layout_ = false;
+  bool enable_linear_attention_ = false;
+  bool enable_indexer_cache_ = false;
+  bool enable_kv_cache_quant_ = false;
+  bool enable_kpool_cache_ = false;
+  std::vector<int32_t> compress_ratios_;
+  std::vector<int32_t> kv_source_layer_ids_;
+  std::vector<bool> indexer_cache_enabled_layers_;
+  std::vector<int64_t> key_block_shape_;
+  std::optional<std::vector<int64_t>> value_block_shape_;
+  std::optional<std::vector<int64_t>> index_block_shape_;
+  std::optional<std::vector<int64_t>> index_scale_block_shape_;
+  std::optional<std::vector<int64_t>> conv_state_shape_;
+  std::optional<std::vector<int64_t>> ssm_state_shape_;
+  std::optional<std::vector<int64_t>> kpool_tail_state_shape_;
+  int64_t index_block_multiplier_ = 1;
+  CacheTensorLayoutContext tensor_layout_context_;
+  std::string fingerprint_;
   int64_t budget_sliding_window_ = 0;
   int32_t prefix_checkpoint_ratio_ = 0;
   std::unordered_map<int32_t, int64_t> grouped_block_bytes_;

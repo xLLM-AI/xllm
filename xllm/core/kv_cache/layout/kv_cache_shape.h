@@ -24,8 +24,6 @@ limitations under the License.
 
 #include "core/kv_cache/layout/kv_cache_capacity.h"
 #include "core/kv_cache/layout/model_cache_layout.h"
-#include "core/kv_cache/storage/kv_cache_create_options.h"
-#include "core/util/tensor_helper.h"
 #include "framework/model/model_args.h"
 
 namespace xllm {
@@ -38,6 +36,10 @@ class KVCacheShape final {
  public:
   KVCacheShape() = default;
 
+  KVCacheShape(const KVCacheCapacity& capacity,
+               const ModelCacheLayout& model_layout);
+
+  // Explicit shape-only boundary adapter for callers with model arguments.
   KVCacheShape(const KVCacheCapacity& kv_cache_cap,
                const ModelArgs& model_args,
                int64_t world_size);
@@ -85,25 +87,6 @@ class KVCacheShape final {
     GROUPED_POOL = 1,
   };
 
-  void init_key_cache_shape(const KVCacheCapacity& kv_cache_cap,
-                            const ModelArgs& model_args,
-                            int64_t world_size);
-  void init_value_cache_shape(const KVCacheCapacity& kv_cache_cap,
-                              const ModelArgs& model_args,
-                              int64_t world_size);
-  void init_index_cache_shape(const KVCacheCapacity& kv_cache_cap,
-                              const ModelArgs& model_args);
-  void init_mla_packed_c8_shape(const KVCacheCapacity& kv_cache_cap,
-                                const ModelArgs& model_args);
-  void init_index_cache_scale_shape();
-  void init_conv_cache_shape(const KVCacheCapacity& kv_cache_cap,
-                             const ModelArgs& model_args,
-                             int64_t world_size);
-  void init_ssm_cache_shape(const KVCacheCapacity& kv_cache_cap,
-                            const ModelArgs& model_args,
-                            int64_t world_size);
-  void apply_device_layout(const ModelArgs& model_args);
-
   static const std::vector<int64_t>& empty_shape();
 
  private:
@@ -133,7 +116,5 @@ KVCacheShape build_speculative_draft_kv_cache_shape(
     int64_t block_size,
     int64_t draft_world_size,
     const std::string& kv_cache_dtype);
-
-KVCacheCreateOptions get_kv_cache_create_options(const ModelArgs& model_args);
 
 }  // namespace xllm

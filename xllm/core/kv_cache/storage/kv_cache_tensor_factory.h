@@ -57,7 +57,7 @@ inline void fill_kpool_tail_gate_sentinel(const torch::Tensor& kpool_tail) {
 }
 
 #if defined(USE_NPU)
-aclFormat get_npu_kv_cache_format(const std::string& model_type);
+aclFormat get_npu_kv_cache_format(bool use_nz_layout);
 
 // Allocate an NPU tensor from the huge-page device allocator. The returned
 // tensor owns the ACL allocation and carries the requested NPU format.

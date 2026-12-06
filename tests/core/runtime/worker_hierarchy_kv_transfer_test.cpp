@@ -28,6 +28,7 @@ limitations under the License.
 #include "core/platform/platform.h"
 #include "core/runtime/llm_worker_impl.h"
 #include "core/runtime/options.h"
+#include "core/runtime/worker_cache_layout_creator.h"
 
 namespace xllm {
 namespace {
@@ -54,16 +55,14 @@ KVCacheShape make_cache_shape(const ModelArgs& model_args) {
 
 KVCacheCreateOptions make_create_options(const torch::Device& device) {
   KVCacheCreateOptions create_options;
-  create_options.device(device)
-      .dtype(torch::kFloat32)
-      .num_layers(kLayerCount)
-      .model_type("test_model");
+  create_options.device(device).dtype(torch::kFloat32).num_layers(kLayerCount);
   return create_options;
 }
 
 runtime::Options make_runtime_options(double host_blocks_factor) {
   runtime::Options options;
   options.model_id("test_model")
+      .block_size(kBlockSize)
       .host_blocks_factor(host_blocks_factor)
       .world_size(1)
       .dp_size(1)
@@ -88,6 +87,11 @@ class TestHierarchyWorker final : public LLMWorkerImpl {
 
   void initialize_hierarchy_cache(const KVCacheShape& cache_shape,
                                   const KVCacheCreateOptions& create_options) {
+    cache_layout_.emplace(create_worker_cache_layout(context_.get_model_args(),
+                                                     options_,
+                                                     parallel_args_,
+                                                     cache_shape,
+                                                     dtype_));
     allocate_kv_caches(kv_caches_, cache_shape, create_options);
     init_hierarchy_kv_transfer(cache_shape, create_options);
   }

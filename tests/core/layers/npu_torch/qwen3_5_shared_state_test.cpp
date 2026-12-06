@@ -104,8 +104,7 @@ TEST(Qwen35SharedStateTest, PreservesPrefixAcrossPrefillAndDecodeBranches) {
       .dtype(torch::kBFloat16)
       .ssm_dtype(torch::kFloat32)
       .num_layers(2)
-      .enable_linear_attention(true)
-      .layer_types(args.layer_types())
+      .linear_layer_ids({1})
       .tensor_allocator(arena)
       .static_layout(layout)
       .linear_state_slot_table(slots);

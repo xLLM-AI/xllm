@@ -43,18 +43,14 @@ TEST(VmmKVLayoutTest, CombinesDifferentTargetAndDraftTensorWidths) {
   KVCacheCapacity target_capacity;
   target_capacity.n_blocks(128).block_size(128).n_layers(8);
   attach_model_layout(target_capacity, target_args);
-  VmmKVLayout layout(
-      target_capacity, target_args, /*world_size=*/1, torch::kBFloat16);
+  VmmKVLayout layout(target_capacity);
 
   ModelArgs draft_args;
   draft_args.n_layers(1).head_dim(128).n_heads(1).n_kv_heads(1);
   KVCacheCapacity draft_capacity;
   draft_capacity.n_blocks(128).block_size(128).n_layers(1);
   attach_model_layout(draft_capacity, draft_args);
-  VmmKVLayout draft_layout(draft_capacity,
-                           draft_args,
-                           /*world_size=*/1,
-                           torch::kBFloat16);
+  VmmKVLayout draft_layout(draft_capacity);
   layout.append(std::move(draft_layout));
 
   // One group covers 64 shared block IDs: four pages per target tensor
@@ -85,8 +81,7 @@ TEST(VmmKVLayoutTest, CountsHybridTargetAndFullAttentionDraftLayers) {
       .n_layers(8)
       .num_linear_state_blocks(8);
   attach_model_layout(target_capacity, target_args);
-  VmmKVLayout layout(
-      target_capacity, target_args, /*world_size=*/1, torch::kBFloat16);
+  VmmKVLayout layout(target_capacity);
   EXPECT_EQ(layout.physical_pages(kPageSize), 4U);
 
   // MTP's sole layer uses paged attention despite the target's interval.
@@ -96,10 +91,7 @@ TEST(VmmKVLayoutTest, CountsHybridTargetAndFullAttentionDraftLayers) {
   KVCacheCapacity draft_capacity;
   draft_capacity.n_blocks(128).block_size(128).n_layers(1);
   attach_model_layout(draft_capacity, draft_args);
-  VmmKVLayout draft_layout(draft_capacity,
-                           draft_args,
-                           /*world_size=*/1,
-                           torch::kBFloat16);
+  VmmKVLayout draft_layout(draft_capacity);
   layout.append(std::move(draft_layout));
 
   EXPECT_EQ(layout.physical_pages(kPageSize), 18U);
@@ -125,13 +117,13 @@ TEST(VmmKVLayoutTest, SparseIndexerOwnershipChangesPagesWithoutChangingBlocks) {
   KVCacheCapacity capacity;
   capacity.n_blocks(128).block_size(128).n_layers(4);
   attach_model_layout(capacity, args);
-  VmmKVLayout sparse(capacity, args, /*world_size=*/1, torch::kBFloat16);
+  VmmKVLayout sparse(capacity);
   // 128 blocks per group: 32 key pages + 4 rotary + 4 index pages.
   EXPECT_EQ(sparse.physical_pages(kPageSize), 40u);
   EXPECT_EQ(sparse.block_capacity(40, kPageSize), 128u);
   args.index_topk_pattern("FFFF");
   attach_model_layout(capacity, args);
-  VmmKVLayout dense(capacity, args, /*world_size=*/1, torch::kBFloat16);
+  VmmKVLayout dense(capacity);
   EXPECT_EQ(dense.physical_pages(kPageSize), 44u);
   EXPECT_EQ(dense.block_capacity(40, kPageSize), 0u);
 }

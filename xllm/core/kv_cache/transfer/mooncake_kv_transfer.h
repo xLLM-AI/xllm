@@ -36,7 +36,7 @@ class MooncakeKVTransferBase : public KVTransfer {
   void initialize(int32_t device_id) override;
 
   void configure_cache_layout(const ParallelArgs& parallel_args,
-                              const ModelArgs& model_args,
+                              const ModelCacheLayout& model_layout,
                               int32_t block_token_capacity,
                               bool is_spec_draft) override;
 

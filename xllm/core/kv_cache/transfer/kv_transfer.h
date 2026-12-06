@@ -23,9 +23,9 @@ limitations under the License.
 #include <vector>
 
 #include "common/types.h"
+#include "core/kv_cache/layout/model_cache_layout.h"
 #include "core/kv_cache/storage/kv_cache.h"
 #include "core/kv_cache/transfer/vmm_kv_transfer_provider.h"
-#include "framework/model/model_args.h"
 #if defined(USE_NPU)
 #include "platform/npu/npu_layer_synchronizer.h"
 #endif
@@ -112,7 +112,7 @@ class KVTransfer {
   virtual void free_kv_cache() {};
 
   virtual void configure_cache_layout(const ParallelArgs& parallel_args,
-                                      const ModelArgs& model_args,
+                                      const ModelCacheLayout& model_layout,
                                       int32_t block_token_capacity,
                                       bool is_spec_draft) {}
 

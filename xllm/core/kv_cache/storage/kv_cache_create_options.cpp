@@ -15,12 +15,30 @@ limitations under the License.
 
 #include "core/kv_cache/storage/kv_cache_create_options.h"
 
-#include "core/framework/model/model_type.h"
+#include "core/kv_cache/layout/model_cache_layout.h"
 
 namespace xllm {
 
-bool KVCacheCreateOptions::mla_packed_c8() const {
-  return util::enable_mla_packed_c8(enable_kv_cache_quant(), model_type());
-}
+KVCacheCreateOptions::KVCacheCreateOptions(const ModelCacheLayout& layout)
+    : dtype_(layout.full_kv_dtype() == CacheScalarType::FLOAT8_E4M3FN
+                 ? torch::kFloat8_e4m3fn
+                 : layout.dtype()),
+      conv_dtype_(layout.dtype()),
+      ssm_dtype_(layout.ssm_dtype()),
+      num_layers_(layout.num_layers()),
+      linear_layer_ids_(layout.linear_layers()),
+      enable_indexer_cache_(layout.enable_indexer_cache()),
+      use_npu_nz_layout_(layout.use_npu_nz_layout()),
+      grouped_cache_(layout.is_grouped()),
+      grouped_kv_reuse_(layout.grouped_kv_reuse()),
+      indexer_cache_enabled_layers_(layout.indexer_cache_enabled_layers()),
+      enable_kv_cache_quant_(layout.enable_kv_cache_quant()),
+      mla_packed_c8_(layout.enable_mla_kv_cache_quant()),
+      enable_indexer_cache_quant_(layout.enable_indexer_cache_quant()),
+      block_size_(layout.block_size()),
+      head_dim_(layout.head_dim()),
+      index_head_dim_(layout.index_head_dim()),
+      compress_ratios_(layout.compress_ratios()),
+      kv_source_layer_ids_(layout.kv_source_layer_ids()) {}
 
 }  // namespace xllm

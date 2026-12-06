@@ -71,8 +71,7 @@ TEST(HierarchyKVTransferTest, RoundTripPublishesStrategyLayerReadyGranularity) {
   KVCacheCreateOptions create_options;
   create_options.device(device.unwrap())
       .dtype(torch::kFloat32)
-      .num_layers(kLayerCount)
-      .model_type("test_model");
+      .num_layers(kLayerCount);
   std::vector<KVCache> caches;
   allocate_kv_caches(caches, cache_shape, create_options);
   ASSERT_EQ(caches.size(), static_cast<size_t>(kLayerCount));
@@ -205,10 +204,7 @@ void check_host_restore_after_source_reuse(bool fabric) {
   capacity.n_blocks(kBlockCount).block_size(kBlockSize);
   const KVCacheShape shape(capacity, model_args, /*world_size=*/1);
   KVCacheCreateOptions create;
-  create.device(device.unwrap())
-      .dtype(torch::kFloat32)
-      .num_layers(kLayers)
-      .model_type("test_model");
+  create.device(device.unwrap()).dtype(torch::kFloat32).num_layers(kLayers);
   std::vector<KVCache> caches;
   allocate_kv_caches(caches, shape, create);
   HierarchyKVTransfer::Options transfer_options;
@@ -390,16 +386,12 @@ TEST(HierarchyKVTransferTest, FabricRestoresHybridTargetAndDraftCheckpoints) {
   options.device(device.unwrap())
       .dtype(torch::kBFloat16)
       .ssm_dtype(torch::kFloat32)
-      .model_type(args.model_type())
       .num_layers(2)
-      .enable_linear_attention(true)
-      .full_attention_interval(2)
-      .layer_types({"linear_attention", "full_attention"});
+      .linear_layer_ids({0});
   std::vector<KVCache> target, draft;
   allocate_kv_caches(target, shape, options);
   auto draft_options = options;
-  draft_options.num_layers(1).enable_linear_attention(false).layer_types(
-      {"full_attention"});
+  draft_options.num_layers(1).linear_layer_ids(std::vector<int32_t>{});
   allocate_kv_caches(draft, shape, draft_options);
   HierarchyKVTransfer::Options transfer_options;
   transfer_options.host_blocks_factor(2.0)
@@ -534,10 +526,7 @@ TEST(HierarchyKVTransferTest, FabricTransfersMoreThanOneBlockTable) {
       .head_dim(4);
   const KVCacheShape shape(capacity, args, 1);
   KVCacheCreateOptions options;
-  options.device(device.unwrap())
-      .dtype(torch::kBFloat16)
-      .num_layers(1)
-      .model_type(args.model_type());
+  options.device(device.unwrap()).dtype(torch::kBFloat16).num_layers(1);
   std::vector<KVCache> caches;
   allocate_kv_caches(caches, shape, options);
   HierarchyKVTransfer::Options transfer_options;
@@ -612,8 +601,7 @@ TEST_P(HierarchyIndexerTransferTest,
   create_options.device(device.unwrap())
       .dtype(torch::kBFloat16)
       .num_layers(1)
-      .model_type("test_model")
-      .enable_lighting_indexer(true)
+      .enable_indexer_cache(true)
       .enable_indexer_cache_quant(true);
   std::vector<KVCache> caches;
   allocate_kv_caches(caches, cache_shape, create_options);
@@ -726,10 +714,7 @@ TEST(HierarchyKVTransferTest, RejectsMixedOffloadBatchBeforeSubmission) {
       .head_dim(8);
   const KVCacheShape cache_shape(capacity, model_args, /*world_size=*/1);
   KVCacheCreateOptions create_options;
-  create_options.device(device.unwrap())
-      .dtype(torch::kFloat32)
-      .num_layers(1)
-      .model_type("test_model");
+  create_options.device(device.unwrap()).dtype(torch::kFloat32).num_layers(1);
   std::vector<KVCache> caches;
   allocate_kv_caches(caches, cache_shape, create_options);
 

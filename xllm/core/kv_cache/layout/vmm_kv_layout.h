@@ -26,16 +26,12 @@ limitations under the License.
 namespace xllm {
 
 class KVCacheCapacity;
-class ModelArgs;
 
 // Tensors sharing one scheduler block ID space. A speculative pair combines
 // its target and draft tensors before calculating their physical page budget.
 class VmmKVLayout final {
  public:
-  VmmKVLayout(const KVCacheCapacity& capacity,
-              const ModelArgs& model_args,
-              int64_t world_size,
-              torch::ScalarType dtype);
+  explicit VmmKVLayout(const KVCacheCapacity& capacity);
 
   void append(VmmKVLayout layout);
 

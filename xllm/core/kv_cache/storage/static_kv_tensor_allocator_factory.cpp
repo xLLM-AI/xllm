@@ -15,9 +15,9 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include <algorithm>
 #include <utility>
 
-#include "core/kv_cache/layout/kv_cache_layout_policy.h"
 #include "core/kv_cache/layout/kv_cache_shape.h"
 #include "core/kv_cache/layout/vmm_kv_page_layout.h"
 #include "core/kv_cache/storage/kv_cache_create_options.h"
@@ -34,7 +34,7 @@ StaticKVLayoutSpec make_layout_spec(const KVCacheShape& shape,
         !shape.has_index_cache_scale_shape() && !shape.has_kpool_tail_shape())
       << "Static shared storage supports ordinary Full and Conv/SSM caches";
   CHECK(!options.enable_vmm_kvcache());
-  CHECK(!options.enable_lighting_indexer());
+  CHECK(!options.enable_indexer_cache());
   CHECK(!options.enable_kv_cache_quant() &&
         !options.enable_indexer_cache_quant());
   CHECK(options.layer_cache_owned().empty());
@@ -70,11 +70,11 @@ StaticKVLayoutSpec make_layout_spec(const KVCacheShape& shape,
   spec.full_layer_ids.reserve(static_cast<size_t>(options.num_layers()));
   spec.linear_layer_ids.reserve(static_cast<size_t>(options.num_layers()));
   for (int64_t layer_id = 0; layer_id < options.num_layers(); ++layer_id) {
-    auto& layers =
-        is_linear_attention_layer(
-            layer_id, options.full_attention_interval(), options.layer_types())
-            ? spec.linear_layer_ids
-            : spec.full_layer_ids;
+    auto& layers = std::find(options.linear_layer_ids().begin(),
+                             options.linear_layer_ids().end(),
+                             layer_id) != options.linear_layer_ids().end()
+                       ? spec.linear_layer_ids
+                       : spec.full_layer_ids;
     layers.emplace_back(layer_id);
   }
   return spec;
