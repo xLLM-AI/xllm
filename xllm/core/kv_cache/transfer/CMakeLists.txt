@@ -133,3 +133,17 @@ cc_library(
     $<$<BOOL:${USE_DCU}>:hip::host>
     $<$<BOOL:${USE_MLU}>:mlu_kernels>
 )
+
+cc_library(
+  NAME
+    vmm_kv_transfer_factory
+  HDRS
+    vmm_kv_transfer_factory.h
+  SRCS
+    vmm_kv_transfer_factory.cpp
+  DEPS
+    :vmm_kv_cache_storage
+    :global_virtual_memory_region
+    :kv_cache_memory_interfaces
+    glog::glog
+)
