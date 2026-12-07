@@ -148,6 +148,8 @@ class SpeculativeWorkerImpl : public WorkerImpl {
     return false;
   }
 
+  virtual void prepare_target_input(TargetInput& input);
+
   // Algorithm-specific virtual methods for subclasses to implement
   virtual std::optional<ForwardOutput> step_prefill(
       const TargetInput& input) = 0;
@@ -155,6 +157,11 @@ class SpeculativeWorkerImpl : public WorkerImpl {
       const TargetInput& inputs) = 0;
   virtual std::optional<ForwardOutput> step_empty(
       const TargetInput& inputs) = 0;
+
+  std::optional<ForwardOutput> finalize_step_output(
+      ForwardOutput output,
+      std::optional<SampleOutput> verify_output = std::nullopt,
+      const std::vector<JsonObjectGrammarState>& json_object_states = {}) const;
 
   ForwardOutput run_target_forward(const TargetInput& input);
 

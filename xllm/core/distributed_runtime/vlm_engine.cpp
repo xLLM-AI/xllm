@@ -267,6 +267,13 @@ bool VLMEngine::init_model(MasterStatus master_status,
     }
   }
 
+  if (options_.num_speculative_tokens() > 0 &&
+      SpeculativeConfig::is_block_diffusion_algorithm(
+          options_.speculative_algorithm())) {
+    apply_block_diffusion_target_config(args_,
+                                        options_.draft_model_path().value());
+  }
+
   LOG(INFO) << "Initializing model with " << args_;
   LOG(INFO) << "Initializing model with quant args: "
             << model_loader->quant_args();

@@ -132,11 +132,6 @@ class DraftModelSpecWorkerImpl : public SpeculativeWorkerImpl<TargetInput> {
       const typename SpeculativeWorkerImpl<TargetInput>::TargetModelParams&
           params) const;
 
-  std::optional<ForwardOutput> finalize_step_output(
-      ForwardOutput output,
-      std::optional<SampleOutput> verify_output = std::nullopt,
-      const std::vector<JsonObjectGrammarState>& json_object_states = {}) const;
-
   void broadcast_spec_tokens(torch::Tensor& tokens) const;
   void maybe_broadcast_spec_tokens(torch::Tensor& tokens,
                                    SamplingMode sampling_mode) const;

@@ -58,7 +58,6 @@ class VlmForwardInput final {
     inputs.positions_host = positions_host;
     inputs.input_params = input_params.clone();
     inputs.sampling_params = sampling_params;
-    inputs.json_object_errors = json_object_errors;
     return inputs;
   }
 
@@ -85,6 +84,7 @@ class VlmForwardInput final {
     inputs.sample_prior_output_rows = sample_prior_output_rows;
     inputs.json_object_states = json_object_states;
     inputs.json_object_state_snapshots = json_object_state_snapshots;
+    inputs.json_object_errors = json_object_errors;
   }
 
   void set_host_views(VlmForwardInput& inputs) const {

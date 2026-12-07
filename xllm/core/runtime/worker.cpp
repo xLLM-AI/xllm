@@ -67,13 +67,37 @@ Worker::Worker(const ParallelArgs& parallel_args,
             parallel_args, device, options, worker_type);
       }
     } else if (SpeculativeConfig::is_dflash_algorithm(algorithm)) {
-      impl_ = new DFlashWorkerImpl(parallel_args, device, options);
+      if (worker_type == WorkerType::VLM) {
+        impl_ = new DFlashWorkerImpl<VlmForwardInput>(
+            parallel_args, device, options);
+      } else {
+        impl_ = new DFlashWorkerImpl<LlmForwardInput>(
+            parallel_args, device, options);
+      }
     } else if (SpeculativeConfig::is_dflash2_algorithm(algorithm)) {
-      impl_ = new DFlash2WorkerImpl(parallel_args, device, options);
+      if (worker_type == WorkerType::VLM) {
+        impl_ = new DFlash2WorkerImpl<VlmForwardInput>(
+            parallel_args, device, options);
+      } else {
+        impl_ = new DFlash2WorkerImpl<LlmForwardInput>(
+            parallel_args, device, options);
+      }
     } else if (SpeculativeConfig::is_dspark_algorithm(algorithm)) {
-      impl_ = new DSparkWorkerImpl(parallel_args, device, options);
+      if (worker_type == WorkerType::VLM) {
+        impl_ = new DSparkWorkerImpl<VlmForwardInput>(
+            parallel_args, device, options);
+      } else {
+        impl_ = new DSparkWorkerImpl<LlmForwardInput>(
+            parallel_args, device, options);
+      }
     } else if (SpeculativeConfig::is_suffix_algorithm(algorithm)) {
-      impl_ = new SuffixWorkerImpl(parallel_args, device, options);
+      if (worker_type == WorkerType::VLM) {
+        impl_ = new SuffixWorkerImpl<VlmForwardInput>(
+            parallel_args, device, options);
+      } else {
+        impl_ = new SuffixWorkerImpl<LlmForwardInput>(
+            parallel_args, device, options);
+      }
     } else if (SpeculativeConfig::is_mtp_algorithm(algorithm)) {
       if (worker_type == WorkerType::VLM) {
         impl_ = new MTPWorkerImpl<VlmForwardInput>(

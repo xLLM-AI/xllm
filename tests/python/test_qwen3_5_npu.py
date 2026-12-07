@@ -908,6 +908,7 @@ def test_npu_mtp_gdn_accepts_padded_graph_rows() -> None:
     result = builder.build(_input_batch(54, (2,) * 22), metadata)
 
     assert isinstance(result, GdnVerifyMetadata)
+    assert result.query_width == width
     assert result.packed_state_indices is not None
     torch.testing.assert_close(result.state_indices, state_indices)
     assert result.num_accepted_tokens is accepted
@@ -930,7 +931,9 @@ def test_npu_mtp_gdn_accepts_padded_graph_rows() -> None:
             -1,
         ),
     )
-    torch.testing.assert_close(result.packed_to_dense, torch.cat((torch.arange(44), torch.arange(44, 64, 2))))
+    dense_positions = torch.arange(32 * width).view(32, width)
+    expected_positions = torch.cat((dense_positions[:22, :2].flatten(), dense_positions[22:, 0]))
+    torch.testing.assert_close(result.packed_to_dense, expected_positions)
 
 
 def test_npu_mtp_gdn_rejects_unsupported_checkpoint_width() -> None:

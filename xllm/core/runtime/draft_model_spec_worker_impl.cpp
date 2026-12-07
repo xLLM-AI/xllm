@@ -639,23 +639,6 @@ DraftModelSpecWorkerImpl<TargetInput>::read_accepted_prefix_lengths(
 }
 
 template <typename TargetInput>
-std::optional<ForwardOutput>
-DraftModelSpecWorkerImpl<TargetInput>::finalize_step_output(
-    ForwardOutput output,
-    std::optional<SampleOutput> verify_output,
-    const std::vector<JsonObjectGrammarState>& json_object_states) const {
-  if (!this->enable_schedule_overlap() && !this->is_driver() &&
-      !this->options_.eplb_worker_config().enabled) {
-    return make_transfer_failure_output(std::move(output.failed_request_ids));
-  }
-  if (verify_output) {
-    return finalize_verify_output(
-        std::move(output), std::move(*verify_output), json_object_states);
-  }
-  return output;
-}
-
-template <typename TargetInput>
 int32_t DraftModelSpecWorkerImpl<TargetInput>::logical_block_size() const {
   return options_.block_size() * parallel_args_.kv_split_size_effective();
 }

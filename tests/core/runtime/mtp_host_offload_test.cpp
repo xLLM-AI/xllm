@@ -329,12 +329,12 @@ class TestMTPWorker final : public MTPWorkerImpl<LlmForwardInput> {
   }
 };
 
-class TestDFlashWorker final : public DFlashWorkerImpl {
+class TestDFlashWorker final : public DFlashWorkerImpl<LlmForwardInput> {
  public:
   TestDFlashWorker(const ParallelArgs& parallel_args,
                    const torch::Device& device,
                    const runtime::Options& options)
-      : DFlashWorkerImpl(parallel_args, device, options) {}
+      : DFlashWorkerImpl<LlmForwardInput>(parallel_args, device, options) {}
 
   void replace_transfer_workers(std::unique_ptr<LLMWorkerImpl> target,
                                 std::unique_ptr<LLMWorkerImpl> draft) {

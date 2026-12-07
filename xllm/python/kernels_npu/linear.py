@@ -42,9 +42,9 @@ def prepare_row_parallel_weight(
     """Lay out a row-parallel weight for the NPU matmul kernels.
 
     The matmul kernels read ``[K, N]`` in the fractal-NZ format, so the
-    checkpoint layout is transposed and cast. A weight still on the host is
-    returned untouched: the format cast needs device memory and runs after the
-    weight is moved.
+    checkpoint layout is transposed and cast when private formats are enabled.
+    Host weights and runtimes without private formats keep the checkpoint
+    layout for the ordinary linear path.
 
     Args:
         weight: Row-parallel weight of shape ``[N, K]``.
@@ -53,6 +53,9 @@ def prepare_row_parallel_weight(
         The weight and whether it was transposed to ``[K, N]``.
     """
     if weight.device.type == "cpu":
+        return weight, False
+    # Avoid TransData when the runtime would discard the requested NZ format.
+    if torch_npu._C._npu_getOption("ALLOW_INTERNAL_FORMAT") != b"enable":
         return weight, False
     transposed = weight.transpose(0, 1).contiguous()
     return torch_npu.npu_format_cast(transposed, _FRACTAL_NZ_FORMAT), True

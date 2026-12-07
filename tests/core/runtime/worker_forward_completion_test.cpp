@@ -25,6 +25,7 @@ limitations under the License.
 #include <optional>
 #include <string>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -38,7 +39,11 @@ limitations under the License.
 #include "core/kv_cache/layout/kv_cache_capacity.h"
 #include "core/kv_cache/layout/kv_cache_shape.h"
 #include "core/kv_cache/transfer/kv_transfer.h"
+#include "core/layers/common/attention_metadata.h"
+#include "core/layers/common/attention_metadata_builder.h"
 #include "core/platform/device.h"
+#include "core/platform/npu/npu_layer_synchronizer.h"
+#include "core/runtime/dflash_worker_impl.h"
 #include "core/runtime/llm_worker_impl.h"
 #include "core/runtime/vlm_worker_impl.h"
 #include "models/model_registry.h"
@@ -64,6 +69,7 @@ class ScopedConfigValue final {
 struct ForwardObservation {
   torch::Tensor hidden_states;
   torch::Tensor logits;
+  MtpTopkStatePtr mtp_topk_state;
   const SamplingParameters* sampling_params = nullptr;
   bool forward_saw_sampling_history = false;
   bool logits_saw_sampling_history = false;
@@ -105,6 +111,7 @@ class CompletionTestModel final : public CausalVLM {
       observation_->on_forward();
     }
     ModelOutput output;
+    output.mtp_topk_state = observation_->mtp_topk_state;
     if (observation_->emit_hidden) {
       output.hidden_states = observation_->hidden_states;
     }
@@ -228,6 +235,89 @@ class PushTestWorker final : public Worker {
 };
 
 enum class WorkerKind : int8_t { LLM, VLM };
+
+template <typename Input>
+class DFlashInputTestWorker final : public DFlashWorkerImpl<Input> {
+ public:
+  using DFlashWorkerImpl<Input>::DFlashWorkerImpl;
+  using DFlashWorkerImpl<Input>::prepare_target_input;
+
+  void set_hybrid_target_context(ModelContext context) {
+    context.set_model_impl("python");
+    this->impl_->context_ = std::move(context);
+    this->target_is_hybrid_recurrent_ = true;
+  }
+};
+
+TEST(DFlashInputPaddingTest,
+     IdleBlockTargetsRetainGraphCompatibleVerificationMetadata) {
+  const auto verify_padding = []<typename Input>(const std::string& algorithm,
+                                                 bool graph_enabled) {
+    const std::string backend =
+        std::is_same_v<Input, VlmForwardInput> ? "vlm" : "llm";
+    SCOPED_TRACE(backend);
+    const torch::Device device(torch::kPrivateUse1, /*index=*/0);
+    ParallelArgs parallel_args(
+        /*rank=*/0, /*world_size=*/2, /*process_group=*/nullptr);
+    parallel_args.dp_size(2);
+    runtime::Options options;
+    options.backend(backend)
+        .model_impl("python")
+        .enable_graph(graph_enabled)
+        .speculative_algorithm(algorithm)
+        .num_speculative_tokens(7)
+        .block_size(128);
+    DFlashInputTestWorker<Input> worker(parallel_args, device, options);
+    ModelArgs args;
+    args.layer_types({"linear_attention", "full_attention"});
+    worker.set_hybrid_target_context(
+        ModelContext(parallel_args,
+                     args,
+                     QuantArgs{},
+                     torch::TensorOptions().device(device)));
+    for (const bool is_decode : {false, true}) {
+      SCOPED_TRACE(is_decode ? "decode" : "prefill");
+      Input input;
+      input.token_ids = torch::empty(
+          {0}, torch::TensorOptions().dtype(torch::kInt32).device(device));
+      input.positions = torch::empty_like(input.token_ids);
+      input.input_params.meta.batch_forward_type =
+          is_decode ? BatchForwardType::DECODE
+                    : BatchForwardType::CHUNKED_PREFILL;
+      input.input_params.parallel.dp_global_token_nums = {0, 8};
+      input.input_params.parallel.dp_is_decode =
+          is_decode ? std::vector<int32_t>{1, 1} : std::vector<int32_t>{0, 0};
+
+      worker.prepare_target_input(input);
+      const auto metadata = layer::AttentionMetadataBuilder::build(
+          ModelParamsView(input.input_params), /*enable_mla=*/false);
+      EXPECT_EQ(input.input_params.meta.num_sequences, 0);
+      EXPECT_EQ(input.token_ids.numel(), 8);
+      EXPECT_TRUE(torch::all(metadata.slot_mapping == -1).item<bool>());
+      if (graph_enabled && is_decode) {
+        EXPECT_TRUE(metadata.batch_forward_type.is_decode());
+        ASSERT_TRUE(metadata.expanded_decode.block_table.defined());
+        EXPECT_EQ(metadata.expanded_decode.block_table.size(/*dim=*/0), 8);
+        EXPECT_TRUE(torch::equal(metadata.expanded_decode.kv_seq_lens_host,
+                                 torch::arange(
+                                     /*start=*/1, /*end=*/9, torch::kInt32)));
+      } else {
+        EXPECT_TRUE(metadata.batch_forward_type.is_chunked_prefill());
+        EXPECT_FALSE(metadata.expanded_decode.block_table.defined());
+      }
+    }
+  };
+  for (const std::string algorithm : {"DFlash2", "DSpark"}) {
+    SCOPED_TRACE(algorithm);
+    for (const bool graph_enabled : {false, true}) {
+      SCOPED_TRACE(graph_enabled ? "graph" : "eager");
+      verify_padding.template operator()<LlmForwardInput>(algorithm,
+                                                          graph_enabled);
+      verify_padding.template operator()<VlmForwardInput>(algorithm,
+                                                          graph_enabled);
+    }
+  }
+}
 
 using CompletionCase = std::tuple<WorkerKind, ForwardCompletion, bool>;
 
@@ -468,6 +558,53 @@ class WorkerForwardCompletionTest
     EXPECT_EQ(observation->push_synchronizer, transfer->synchronizer());
   }
 
+  template <typename Worker, typename Input>
+  void verify_speculative_outputs(const std::string& backend) {
+    const torch::Device device(torch::kPrivateUse1, /*index=*/0);
+    const ParallelArgs parallel_args(/*rank=*/0,
+                                     /*world_size=*/1,
+                                     /*process_group=*/nullptr);
+    runtime::Options options;
+    options.backend(backend).enable_graph(false).enable_schedule_overlap(
+        std::get<2>(GetParam()));
+    Worker worker(parallel_args, device, options);
+    Device execution_device(device);
+    auto stream = execution_device.get_stream_from_pool();
+    auto observation = std::make_shared<ForwardObservation>();
+    ASSERT_TRUE(
+        initialize_model(worker, parallel_args, device, backend, observation));
+    Input input;
+    {
+      auto guard = stream->set_stream_guard();
+      const auto integers =
+          torch::TensorOptions().dtype(torch::kInt32).device(device);
+      input.token_ids = torch::tensor({2, 7, 4}, integers);
+      input.positions = torch::zeros_like(input.token_ids);
+      input.sampling_params.logits_indices() =
+          torch::tensor({2, 0, 1}, integers.dtype(torch::kLong));
+      observation->logits =
+          torch::zeros({3, 5}, integers.dtype(torch::kFloat32));
+      observation->mtp_topk_state =
+          MtpTopkState::from_tensor(torch::tensor({{3}, {1}, {2}}, integers));
+    }
+    input.input_params.meta.num_sequences = 3;
+    input.input_params.meta.batch_forward_type = BatchForwardType::DECODE;
+    input.return_selected_hidden = true;
+    input.skip_sampling_for_logits_only = true;
+    WorkerImpl& leaf = worker;
+    auto output =
+        leaf.execute_no_sync_on_stream(input, *stream, std::get<1>(GetParam()));
+    ASSERT_EQ(stream->synchronize(), 0);
+    ASSERT_TRUE(output.has_value());
+    ASSERT_TRUE(output->selected_hidden.defined());
+    // Equal row counts still require the non-identity logits permutation.
+    EXPECT_TRUE(torch::equal(output->selected_hidden.to(torch::kCPU),
+                             torch::tensor({{9}, {7}, {12}}, torch::kInt32)));
+    EXPECT_EQ(output->mtp_topk_state, observation->mtp_topk_state);
+    EXPECT_TRUE(torch::equal(output->logits, observation->logits));
+    EXPECT_FALSE(output->sample_output.next_tokens.defined());
+  }
+
  private:
   bool initialize_model(
       WorkerImpl& worker,
@@ -540,6 +677,15 @@ TEST_P(WorkerForwardCompletionTest, PreparesSamplingAfterForwardAndLogits) {
     verify_sampling_history<LLMWorkerImpl, LlmForwardInput>("llm");
   } else {
     verify_sampling_history<VLMWorkerImpl, VlmForwardInput>("vlm");
+  }
+}
+
+TEST_P(WorkerForwardCompletionTest,
+       PreservesSpeculativeHiddenSelectionAndTopkState) {
+  if (std::get<0>(GetParam()) == WorkerKind::LLM) {
+    verify_speculative_outputs<LLMWorkerImpl, LlmForwardInput>("llm");
+  } else {
+    verify_speculative_outputs<VLMWorkerImpl, VlmForwardInput>("vlm");
   }
 }
 

@@ -29,6 +29,7 @@ limitations under the License.
 #include <utility>
 
 #include "core/framework/config/kv_cache_config.h"
+#include "core/framework/model/aux_hidden_capture.h"
 #include "core/framework/model/causal_lm.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/model/model_type.h"
@@ -104,6 +105,58 @@ TEST_F(HFModelLoaderBackendTest, ReadsSpeculatorsCaptureLayerBoundaries) {
       << R"json({"mask_token_id":1,"eagle_aux_hidden_state_layer_ids":[0]})json";
   EXPECT_DEATH(apply_block_diffusion_target_config(args, model_path_.string()),
                "Embedding capture");
+}
+
+#if defined(USE_NPU)
+TEST_F(HFModelLoaderBackendTest, EagleTargetCaptureUsesCheckpointBoundaries) {
+  std::ofstream(model_path_ / "config.json")
+      << R"json({"eagle_aux_hidden_state_layer_ids":[2,32,61]})json";
+  const auto adapt_args = build_target_model_args_adapter(
+      /*algorithm=*/"Eagle3", model_path_.string());
+  ASSERT_TRUE(adapt_args);
+  JsonReader target_config;
+  for (const char* model_type : {"qwen3_5_text", "qwen3_5"}) {
+    ModelArgs args;
+    args.model_type(model_type).n_layers(64).hidden_size(8);
+    adapt_args(args, target_config);
+    EXPECT_EQ(args.layers_to_capture(), (std::vector<int32_t>{1, 31, 60}));
+    EXPECT_EQ(AuxHiddenCapture::aux_hidden_dim(args), 24);
+  }
+}
+
+TEST_F(HFModelLoaderBackendTest, EagleTargetCaptureDefaultsAndExplicitLayers) {
+  std::ofstream(model_path_ / "config.json") << "{}";
+  const auto adapt_args = build_target_model_args_adapter(
+      /*algorithm=*/"Eagle3", model_path_.string());
+  ASSERT_TRUE(adapt_args);
+  JsonReader target_config;
+  ModelArgs args;
+  args.n_layers(32).hidden_size(8);
+  adapt_args(args, target_config);
+  EXPECT_EQ(args.layers_to_capture(), (std::vector<int32_t>{1, 15, 28}));
+  EXPECT_EQ(AuxHiddenCapture::aux_hidden_dim(args), 24);
+
+  args.layers_to_capture({2, 7});
+  adapt_args(args, target_config);
+  EXPECT_EQ(args.layers_to_capture(), (std::vector<int32_t>{2, 7}));
+  EXPECT_EQ(AuxHiddenCapture::aux_hidden_dim(args), 16);
+}
+#endif
+
+TEST_F(HFModelLoaderBackendTest, BlockTargetCaptureRequiresCheckpointLayers) {
+  std::ofstream(model_path_ / "config.json")
+      << R"json({"mask_token_id":1,"target_layer_ids":[5,19,33,47,61]})json";
+  ModelArgs args;
+  args.n_layers(64).hidden_size(8).vocab_size(2).layers_to_capture({0});
+  apply_block_diffusion_target_config(args, model_path_.string());
+  EXPECT_EQ(args.layers_to_capture(),
+            (std::vector<int32_t>{5, 19, 33, 47, 61}));
+  EXPECT_EQ(AuxHiddenCapture::aux_hidden_dim(args), 40);
+
+  std::ofstream(model_path_ / "config.json")
+      << R"json({"mask_token_id":1})json";
+  EXPECT_DEATH(apply_block_diffusion_target_config(args, model_path_.string()),
+               "requires.*target_layer_ids");
 }
 
 TEST_F(HFModelLoaderBackendTest, ExplicitVlmAndTextLoadersCanCoexist) {
