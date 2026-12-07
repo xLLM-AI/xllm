@@ -86,6 +86,8 @@ def initialize_runtime() -> None:
 
         from scripts.logger import logger
 
+        is_a3 = torch.npu.get_device_name().startswith("Ascend910_93")
+        mega_moe_available = has_mega_moe()
         prepared = xllm_kernel.initialize(
             device="npu",
             operations=(
@@ -108,7 +110,7 @@ def initialize_runtime() -> None:
                     )
                     # npu-smi can report only "910" on A3. Match the CSA2 worker
                     # using the actual SoC name from the active Torch device.
-                    if torch.npu.get_device_name().startswith("Ascend910_93")
+                    if is_a3
                     else ()
                 ),
                 *(("hc_pre_delayed",) if has_hc_pre_delayed() else ()),
@@ -142,7 +144,12 @@ def initialize_runtime() -> None:
                 "moe_token_unpermute",
                 "moe_finalize_routing",
                 *(MOE_DISTRIBUTE_OPERATIONS if has_moe_distribute() else ()),
-                *(("mega_moe",) if has_mega_moe() else ()),
+                *(("mega_moe",) if mega_moe_available else ()),
+                *(
+                    ("transformer_mega_moe",)
+                    if mega_moe_available and is_a3 and find_spec("cann_ops_transformer") is not None
+                    else ()
+                ),
                 *HCCL_OPERATIONS,
                 *(("matmul_reduce_scatter",) if has_matmul_reduce_scatter() else ()),
                 *(FUSED_MOE_GMM1_OPERATIONS if has_fused_moe_gmm1() else ()),
