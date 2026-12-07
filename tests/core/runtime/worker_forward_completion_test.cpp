@@ -39,6 +39,7 @@ limitations under the License.
 #include "core/kv_cache/layout/kv_cache_shape.h"
 #include "core/kv_cache/transfer/kv_transfer.h"
 #include "core/platform/device.h"
+#include "core/platform/npu/npu_layer_synchronizer.h"
 #include "core/runtime/llm_worker_impl.h"
 #include "core/runtime/vlm_worker_impl.h"
 #include "models/model_registry.h"

@@ -29,6 +29,7 @@ limitations under the License.
 #include <utility>
 
 #include "core/framework/config/kv_cache_config.h"
+#include "core/framework/model/aux_hidden_capture.h"
 #include "core/framework/model/causal_lm.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/model/model_type.h"
