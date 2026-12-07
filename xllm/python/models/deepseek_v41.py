@@ -909,15 +909,17 @@ class DeepseekV41MegaMoE(DeepseekV4MoE):
 
         weights = []
         for bank in (self.experts_w13, self.experts_w2):
-            # The list ABI takes a separate 2-D NZ descriptor per expert.
-            # W4A8 keeps two INT4 values in each INT8 element of that descriptor.
-            experts = bank.detach().transpose(1, 2) if self.w4a8_dynamic else bank.detach()
-            weights.append(
-                [
+            if self.w4a8_dynamic:
+                # The W4A8 ABI keeps two INT4 values in each INT8 element.
+                experts = [
                     torch_npu.npu_format_cast(weight.contiguous(), torch_npu.Format.FRACTAL_NZ)
-                    for weight in experts.unbind()
+                    for weight in bank.detach().transpose(1, 2).unbind()
                 ]
-            )
+            else:
+                # Pack the W8A8 expert bank before taking per-expert NZ views.
+                packed = torch_npu.npu_format_cast(bank.detach(), torch_npu.Format.FRACTAL_NZ)
+                experts = list(packed.unbind())
+            weights.append(experts)
             bank.data = bank.new_empty(0)
         self._expert_weights = (weights[0], weights[1])
         self._routed_args = {
