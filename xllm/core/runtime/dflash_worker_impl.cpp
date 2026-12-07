@@ -575,7 +575,7 @@ void DFlashWorkerImpl<TargetInput>::prepare_validate_inputs(
           ModelParamsView(input_params), options_.block_size());
     }
 #endif
-  } else {
+  } else if constexpr (std::is_same_v<TargetInput, LlmForwardInput>) {
     // These scheduler placeholders are request rows. The non-recurrent
     // target verifies physical token rows and does not consume linear state.
     validate_input.input_params.clear_linear_attention_state();
