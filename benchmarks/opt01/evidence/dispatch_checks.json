@@ -1,0 +1,54 @@
+{
+  "status": "passed",
+  "results": [
+    {
+      "case": "tp1",
+      "fused_selected": true
+    },
+    {
+      "case": "flat_model_args",
+      "fused_selected": true
+    },
+    {
+      "case": "tp2",
+      "fused_selected": true
+    },
+    {
+      "case": "tp4",
+      "fused_selected": true
+    },
+    {
+      "case": "tp8",
+      "fused_selected": true
+    },
+    {
+      "case": "disabled",
+      "fused_selected": false
+    },
+    {
+      "case": "fp16",
+      "fused_selected": false
+    },
+    {
+      "case": "cpu",
+      "fused_selected": false
+    },
+    {
+      "case": "head_dim64",
+      "fused_selected": false
+    },
+    {
+      "case": "different_heads",
+      "fused_selected": false
+    },
+    {
+      "case": "different_sections",
+      "fused_selected": false
+    },
+    {
+      "case": "different_layout",
+      "fused_selected": false
+    }
+  ],
+  "measured_source": "1a14ec81b61aa651606924391b0aef0a2f9f98ed"
+}

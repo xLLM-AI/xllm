@@ -1,0 +1,709 @@
+{
+  "source": "1a14ec81b61aa651606924391b0aef0a2f9f98ed",
+  "seed": 91003,
+  "groups": [
+    {
+      "label": "vl",
+      "model": "Qwen3-VL-8B-Instruct",
+      "variant": "current_a",
+      "cases": [
+        {
+          "dataset": "mm_bench",
+          "subset": "mm_bench_cn",
+          "index": 132,
+          "target": "A",
+          "canonical_input_sha256": "6a2671caa77d534916dd77b68ac486bda170a80236a377639795ad5aa7f471bd"
+        },
+        {
+          "dataset": "mm_bench",
+          "subset": "mm_bench_cn",
+          "index": 196,
+          "target": "B",
+          "canonical_input_sha256": "4f66f5bf7d82c7652504af3beac2d8df401a53094f0bf988aac358230a28333a"
+        },
+        {
+          "dataset": "mm_bench",
+          "subset": "mm_bench_cn",
+          "index": 218,
+          "target": "A",
+          "canonical_input_sha256": "37a425d80bbd5de6601fc87ab1b23972a4942be4265db83cae5074ed41247139"
+        },
+        {
+          "dataset": "mm_bench",
+          "subset": "mm_bench_cn",
+          "index": 318,
+          "target": "A",
+          "canonical_input_sha256": "239b10c44541638cd80b39d88db15815815910fed77a369fadd1a81dbd3a94fb"
+        },
+        {
+          "dataset": "mm_bench",
+          "subset": "mm_bench_cn",
+          "index": 573,
+          "target": "B",
+          "canonical_input_sha256": "b123a7900be2706ce0ca20d808c2434c95b1d7a7a90c883df8b3975475f1a7db"
+        },
+        {
+          "dataset": "mm_bench",
+          "subset": "mm_bench_cn",
+          "index": 1070,
+          "target": "D",
+          "canonical_input_sha256": "f504a85b4cc2770b32681e80efefc7486ecf4bbb6c5075ed7e6f726656e8a1c0"
+        },
+        {
+          "dataset": "mm_bench",
+          "subset": "mm_bench_cn",
+          "index": 1287,
+          "target": "A",
+          "canonical_input_sha256": "597061eeee745d6be7e773198d52eb312b0bea0b19194865555ed9bb039ec8b6"
+        },
+        {
+          "dataset": "mm_bench",
+          "subset": "mm_bench_cn",
+          "index": 1296,
+          "target": "B",
+          "canonical_input_sha256": "eedb6f93832b352a7fc0b45421883d0c7b2b2b3a298f71d9672302d08478d611"
+        },
+        {
+          "dataset": "mm_bench",
+          "subset": "mm_bench_cn",
+          "index": 1389,
+          "target": "B",
+          "canonical_input_sha256": "2e53a5f2704ce17e6c740fc785c4ae2091f4d2d886e22959c8c38b28cb1388dd"
+        },
+        {
+          "dataset": "mm_bench",
+          "subset": "mm_bench_cn",
+          "index": 1526,
+          "target": "B",
+          "canonical_input_sha256": "a16f25763442218e48bf15d120d61e0a88009d712a0b350580cead4ecaf923a5"
+        },
+        {
+          "dataset": "mm_bench",
+          "subset": "mm_bench_cn",
+          "index": 2056,
+          "target": "B",
+          "canonical_input_sha256": "3c89524d3ef071c6ca562bc4c0a1415e70afb5d56cdc9d9ce8a067b82fd8e644"
+        },
+        {
+          "dataset": "mm_bench",
+          "subset": "mm_bench_cn",
+          "index": 2694,
+          "target": "C",
+          "canonical_input_sha256": "31f7675772276369bea70b13ab6b12ab2bcfeb6b96c40a4df6577fcff02b585d"
+        },
+        {
+          "dataset": "mm_bench",
+          "subset": "mm_bench_cn",
+          "index": 2778,
+          "target": "D",
+          "canonical_input_sha256": "c33bdaff7b89573bec3f422900e9a430f203f05118546c924ec41bf822e492a7"
+        },
+        {
+          "dataset": "mm_bench",
+          "subset": "mm_bench_cn",
+          "index": 3113,
+          "target": "B",
+          "canonical_input_sha256": "b4c890899469a823aa94b0ff0b237ebc1905baa9317483b1af2afb8dc8c7874a"
+        },
+        {
+          "dataset": "mm_bench",
+          "subset": "mm_bench_cn",
+          "index": 3151,
+          "target": "D",
+          "canonical_input_sha256": "d2b82cc80fb2877160f3d86cf7c4191706501849dfa9b4039076119459f73d10"
+        },
+        {
+          "dataset": "mm_bench",
+          "subset": "mm_bench_cn",
+          "index": 3305,
+          "target": "B",
+          "canonical_input_sha256": "4f32d14e4a8943a24848cdcb8fb3c0c1d20b458f68d760310c53c18b9cee7cd2"
+        },
+        {
+          "dataset": "mm_bench",
+          "subset": "mm_bench_cn",
+          "index": 3320,
+          "target": "C",
+          "canonical_input_sha256": "f538ad60d968c56d1a0a5ce3f6dead3da7aedff6e8203e912f9f5e126c3dd1d3"
+        },
+        {
+          "dataset": "mm_bench",
+          "subset": "mm_bench_cn",
+          "index": 3603,
+          "target": "D",
+          "canonical_input_sha256": "f28157ff149129618f27775c240b29557380389cf429af2b57a6a9840fe81c7a"
+        },
+        {
+          "dataset": "mm_bench",
+          "subset": "mm_bench_cn",
+          "index": 4095,
+          "target": "C",
+          "canonical_input_sha256": "2df6e1e438e7be88d66ffe2f5bfcf11aefbf5a83668d84abd07c03fd89e6ef3c"
+        },
+        {
+          "dataset": "mm_bench",
+          "subset": "mm_bench_cn",
+          "index": 4235,
+          "target": "C",
+          "canonical_input_sha256": "b9425e945355aebb4a6c9b22e9e9972563b8757c559791be97aebbc0335fa90e"
+        },
+        {
+          "dataset": "mm_bench",
+          "subset": "mm_bench_en",
+          "index": 392,
+          "target": "A",
+          "canonical_input_sha256": "890bc5697682f1ec2ba2a01cefbf9257386a37031fc5ac7577ba23872b3dcdfe"
+        },
+        {
+          "dataset": "mm_bench",
+          "subset": "mm_bench_en",
+          "index": 574,
+          "target": "D",
+          "canonical_input_sha256": "aa2c0840f2eaa4ffce1810905c6fa9d1bca11978a91cf246a9ca6555765b2e92"
+        },
+        {
+          "dataset": "mm_bench",
+          "subset": "mm_bench_en",
+          "index": 697,
+          "target": "B",
+          "canonical_input_sha256": "95ae1e38d415b43b305c5a97a2e4379265a6ea28d118d4662c76c3b8827c7dad"
+        },
+        {
+          "dataset": "mm_bench",
+          "subset": "mm_bench_en",
+          "index": 930,
+          "target": "D",
+          "canonical_input_sha256": "0546a6431ceac7ecaa567571656f4c3d1169b722edc3901625d93b31097cfac0"
+        },
+        {
+          "dataset": "mm_bench",
+          "subset": "mm_bench_en",
+          "index": 1238,
+          "target": "A",
+          "canonical_input_sha256": "adf40f54f0cc810cb5fd5893d480fd563d1d92088e83982ce882cbbfb5dd9d87"
+        },
+        {
+          "dataset": "mm_bench",
+          "subset": "mm_bench_en",
+          "index": 1337,
+          "target": "B",
+          "canonical_input_sha256": "edcf6ac6d4e0483cc111da0f8a0e6bd0dea40792337b30397960df6e3c663343"
+        },
+        {
+          "dataset": "mm_bench",
+          "subset": "mm_bench_en",
+          "index": 1387,
+          "target": "B",
+          "canonical_input_sha256": "0a50db5712c1ccb93b6f7f05905770ce09019c6f9f34f0bfb54bb814fa51a902"
+        },
+        {
+          "dataset": "mm_bench",
+          "subset": "mm_bench_en",
+          "index": 1522,
+          "target": "C",
+          "canonical_input_sha256": "6d1a4515f4e595fd33a6c548ab73e60376fa329489f8fd81025ce67d6e2d4643"
+        },
+        {
+          "dataset": "mm_bench",
+          "subset": "mm_bench_en",
+          "index": 1721,
+          "target": "D",
+          "canonical_input_sha256": "3b620ce5b69c76dc5791957733b8787ae2272f66fc5e3b2535b0e6ee82887836"
+        },
+        {
+          "dataset": "mm_bench",
+          "subset": "mm_bench_en",
+          "index": 1819,
+          "target": "A",
+          "canonical_input_sha256": "8083d7904913d23539013d7e69d5bd61a37257f45d6ed1ba1cd73f9713c9bc0f"
+        },
+        {
+          "dataset": "mm_bench",
+          "subset": "mm_bench_en",
+          "index": 2239,
+          "target": "D",
+          "canonical_input_sha256": "700183e637e5dac7170fccd49f2706be30f5b561e71ca2b9b8d40200a116a14a"
+        },
+        {
+          "dataset": "mm_bench",
+          "subset": "mm_bench_en",
+          "index": 2245,
+          "target": "B",
+          "canonical_input_sha256": "7afe3f1de9be07625ded56a00f5ae781bda50fbe2d03e2cfe13490f86ebbd647"
+        },
+        {
+          "dataset": "mm_bench",
+          "subset": "mm_bench_en",
+          "index": 2655,
+          "target": "C",
+          "canonical_input_sha256": "849315dc06155de02950bbfeca73d0c11817552c4b7769afba570bed728409b7"
+        },
+        {
+          "dataset": "mm_bench",
+          "subset": "mm_bench_en",
+          "index": 2786,
+          "target": "A",
+          "canonical_input_sha256": "7350ff06c401b562d804024cc42f142033d9cf5860de72d2ec1ffc03798e3c83"
+        },
+        {
+          "dataset": "mm_bench",
+          "subset": "mm_bench_en",
+          "index": 2823,
+          "target": "C",
+          "canonical_input_sha256": "e963bc21482035100cb6986a987a88887bdbca3995c9aed7a012043d4c258ccc"
+        },
+        {
+          "dataset": "mm_bench",
+          "subset": "mm_bench_en",
+          "index": 2916,
+          "target": "A",
+          "canonical_input_sha256": "a2b994cb6823f5a3928d1fc082116bdf802324446d480e90b7a1d7224aaa8a13"
+        },
+        {
+          "dataset": "mm_bench",
+          "subset": "mm_bench_en",
+          "index": 3574,
+          "target": "D",
+          "canonical_input_sha256": "d47803276826f05a1a869cc0d12a14bb18eef6aa5ad2bdd226a20df029a2bde3"
+        },
+        {
+          "dataset": "mm_bench",
+          "subset": "mm_bench_en",
+          "index": 3722,
+          "target": "B",
+          "canonical_input_sha256": "d769c49abf9f1f35f956a8886ada07c2fcd4e6b31d859add9170e30f5ea09af3"
+        },
+        {
+          "dataset": "mm_bench",
+          "subset": "mm_bench_en",
+          "index": 3780,
+          "target": "B",
+          "canonical_input_sha256": "c2bec782cfc26d0ce788409cc164a2377ae4caa5881882e6709cc5a5eae36487"
+        },
+        {
+          "dataset": "mm_bench",
+          "subset": "mm_bench_en",
+          "index": 4072,
+          "target": "A",
+          "canonical_input_sha256": "fae97dedc73784b7c51cae5a0b34e3dad777980f2109f79f8b2bc73e0d9eab61"
+        },
+        {
+          "dataset": "gsm8k",
+          "subset": "gsm8k_main",
+          "index": 62,
+          "target": "25000",
+          "canonical_input_sha256": "c4d16aaf16851062c8da129b8b5a8472355b916fca6116589600be3f71948a14"
+        },
+        {
+          "dataset": "gsm8k",
+          "subset": "gsm8k_main",
+          "index": 87,
+          "target": "9360",
+          "canonical_input_sha256": "b11ab8c410a29a924e8a4a2b165a5d2c1f33790b4494fb4aeb17f5919df810b6"
+        },
+        {
+          "dataset": "gsm8k",
+          "subset": "gsm8k_main",
+          "index": 93,
+          "target": "36",
+          "canonical_input_sha256": "28c70c5cebeff4f0e5f730abccec7cdbe98387e443d8d0377c8db85409c52b83"
+        },
+        {
+          "dataset": "gsm8k",
+          "subset": "gsm8k_main",
+          "index": 119,
+          "target": "95200",
+          "canonical_input_sha256": "3283067f5e21a3cb1b68b18442dbca813ade6e647745f5051a5764a75028ab44"
+        },
+        {
+          "dataset": "gsm8k",
+          "subset": "gsm8k_main",
+          "index": 236,
+          "target": "31",
+          "canonical_input_sha256": "03d516c6062f5b817cfd327fc55e43ba75a0fb40a1d4ffbfb07477cc2276eb44"
+        },
+        {
+          "dataset": "gsm8k",
+          "subset": "gsm8k_main",
+          "index": 241,
+          "target": "6",
+          "canonical_input_sha256": "572e21be79df81e028798775677fc6c512e587a33c25468a1c0388b442476681"
+        },
+        {
+          "dataset": "gsm8k",
+          "subset": "gsm8k_main",
+          "index": 255,
+          "target": "192",
+          "canonical_input_sha256": "ca5d70af5ebae634920fc35cc538a4a73ec243ff42f498732e2042093760e8bf"
+        },
+        {
+          "dataset": "gsm8k",
+          "subset": "gsm8k_main",
+          "index": 283,
+          "target": "68",
+          "canonical_input_sha256": "3cef837b77ca5ac5523af95c8372435e725f23f86a8283763e659ee3394cf066"
+        },
+        {
+          "dataset": "gsm8k",
+          "subset": "gsm8k_main",
+          "index": 380,
+          "target": "803",
+          "canonical_input_sha256": "c974db8a2c1a8a6ae2487aed93034fe1c2b218b4becce9a98013da5fbc26bf25"
+        },
+        {
+          "dataset": "gsm8k",
+          "subset": "gsm8k_main",
+          "index": 423,
+          "target": "8",
+          "canonical_input_sha256": "2741bc29f551848bc3eb346b9b808fc5d3e3b2f5a0ca784fe1769e3221f85249"
+        },
+        {
+          "dataset": "gsm8k",
+          "subset": "gsm8k_main",
+          "index": 434,
+          "target": "5",
+          "canonical_input_sha256": "7f63bb3d5a8a6e3a944b9b4fc219904a061d453299caadd2c635f1f319009b75"
+        },
+        {
+          "dataset": "gsm8k",
+          "subset": "gsm8k_main",
+          "index": 443,
+          "target": "59",
+          "canonical_input_sha256": "87f711e1f60381f8fe44b7ec0a0591754be4fd5a9e492c50e59d8882db96d75e"
+        },
+        {
+          "dataset": "gsm8k",
+          "subset": "gsm8k_main",
+          "index": 510,
+          "target": "525",
+          "canonical_input_sha256": "cd72c31b077693aa54aee1dee7e90f5a0d3af34f0015ba0d01cb5be470e6b3cd"
+        },
+        {
+          "dataset": "gsm8k",
+          "subset": "gsm8k_main",
+          "index": 607,
+          "target": "10",
+          "canonical_input_sha256": "f42681f7b2ca640fc4f186b86df0f5605be6ab209113ced592825ad518270fa0"
+        },
+        {
+          "dataset": "gsm8k",
+          "subset": "gsm8k_main",
+          "index": 700,
+          "target": "135",
+          "canonical_input_sha256": "cebee88f57fd6fbc9d811eb42b8ec7f3b530cd403bc977148c120d086ff57200"
+        },
+        {
+          "dataset": "gsm8k",
+          "subset": "gsm8k_main",
+          "index": 814,
+          "target": "11",
+          "canonical_input_sha256": "42a9148f4e6ffc7a250bc46948d10529f5a537d921af039d21b2134d82b4420b"
+        },
+        {
+          "dataset": "gsm8k",
+          "subset": "gsm8k_main",
+          "index": 821,
+          "target": "35",
+          "canonical_input_sha256": "c629d8616a967fc08036073f15a448a272fbffb9efaa8db0ebc95ec93740b2ce"
+        },
+        {
+          "dataset": "gsm8k",
+          "subset": "gsm8k_main",
+          "index": 852,
+          "target": "123",
+          "canonical_input_sha256": "e27a3b9d1a33f4d88bc51cc8dd37e115986422cb2e0ad997e6a589bb735f9a6f"
+        },
+        {
+          "dataset": "gsm8k",
+          "subset": "gsm8k_main",
+          "index": 894,
+          "target": "26",
+          "canonical_input_sha256": "3e5db83001fd26cea12d585ba9c839fba12ced3dc0cfa14282187fa6332a4625"
+        },
+        {
+          "dataset": "gsm8k",
+          "subset": "gsm8k_main",
+          "index": 901,
+          "target": "1",
+          "canonical_input_sha256": "5f0566bc0158affa96a2fb446e4eaad66dcf500f44f3f7058fe6e88bee941b27"
+        },
+        {
+          "dataset": "gsm8k",
+          "subset": "gsm8k_main",
+          "index": 956,
+          "target": "1",
+          "canonical_input_sha256": "aba47878ab14cd287a552541440f8e0bc6f2d7b2be8c37783c2d32d746c1fb07"
+        },
+        {
+          "dataset": "gsm8k",
+          "subset": "gsm8k_main",
+          "index": 1046,
+          "target": "189",
+          "canonical_input_sha256": "2ca2c0b8e8ce18efed3ba4899ef81f13803a1c8026f2c247ebf1bd8d51a2dc89"
+        },
+        {
+          "dataset": "gsm8k",
+          "subset": "gsm8k_main",
+          "index": 1082,
+          "target": "2",
+          "canonical_input_sha256": "3668edb0b8384bd778d66624e6586ad3573d9ade4a0740df15ca124656689c1a"
+        },
+        {
+          "dataset": "gsm8k",
+          "subset": "gsm8k_main",
+          "index": 1084,
+          "target": "20",
+          "canonical_input_sha256": "556f7ccf9a99d71ba2f73b03b38692a6c2fe25723c6d345f302f2e512f15f5e4"
+        },
+        {
+          "dataset": "gsm8k",
+          "subset": "gsm8k_main",
+          "index": 1176,
+          "target": "2",
+          "canonical_input_sha256": "4240f91c45681633d875d00ad6ac953d11558f6d0916611cb77a5d900c480452"
+        },
+        {
+          "dataset": "gsm8k",
+          "subset": "gsm8k_main",
+          "index": 1183,
+          "target": "11",
+          "canonical_input_sha256": "bac01c60b9881ff09865ece6ab83a56d72e7d6222eb29d374d26652e3377312e"
+        },
+        {
+          "dataset": "gsm8k",
+          "subset": "gsm8k_main",
+          "index": 1226,
+          "target": "90",
+          "canonical_input_sha256": "2dbe614cf085cfcd93c8dd76c93cd47efa47cadf0143c7abd4af9e889b634857"
+        },
+        {
+          "dataset": "gsm8k",
+          "subset": "gsm8k_main",
+          "index": 1288,
+          "target": "34",
+          "canonical_input_sha256": "dbe6bdba71ee41ab6126f8b8c702f66271b7f62d9187b64a37dffc80e5792e57"
+        }
+      ]
+    },
+    {
+      "label": "dense",
+      "model": "Qwen3-8B",
+      "variant": "current_dense_a",
+      "cases": [
+        {
+          "dataset": "gsm8k",
+          "subset": "gsm8k_main",
+          "index": 37,
+          "target": "2",
+          "canonical_input_sha256": "227c801fdd4b0c519802813e042bc4faf43d0289e4c515639b3e77d0d9f124db"
+        },
+        {
+          "dataset": "gsm8k",
+          "subset": "gsm8k_main",
+          "index": 86,
+          "target": "22",
+          "canonical_input_sha256": "75fbaaa89685632756e37b2cc1bc65b189fae5d4910fd090322a970d63e99d9d"
+        },
+        {
+          "dataset": "gsm8k",
+          "subset": "gsm8k_main",
+          "index": 173,
+          "target": "18000",
+          "canonical_input_sha256": "77d653238f24cb2832fdeaf8726ee4754ae1d30cb8acc578916baef1316b0a15"
+        },
+        {
+          "dataset": "gsm8k",
+          "subset": "gsm8k_main",
+          "index": 184,
+          "target": "25",
+          "canonical_input_sha256": "01a4873d4a7562f2f680e1a00224a6aefd8bbb488a4590da53d480e44046bdcf"
+        },
+        {
+          "dataset": "gsm8k",
+          "subset": "gsm8k_main",
+          "index": 203,
+          "target": "31",
+          "canonical_input_sha256": "912566362d505c99120461d5efb6e7baa22ff1a1d2e3869f1a5ef855680b8048"
+        },
+        {
+          "dataset": "gsm8k",
+          "subset": "gsm8k_main",
+          "index": 304,
+          "target": "3200",
+          "canonical_input_sha256": "2de6959c0423cb71aa052552ce13866896be37c012f92f02768ed874af8acb2e"
+        },
+        {
+          "dataset": "gsm8k",
+          "subset": "gsm8k_main",
+          "index": 357,
+          "target": "2",
+          "canonical_input_sha256": "85a7d8591b21a2948acd2313e312e66bf1fc35d7b08fcb498960707f7abf7530"
+        },
+        {
+          "dataset": "gsm8k",
+          "subset": "gsm8k_main",
+          "index": 409,
+          "target": "168000",
+          "canonical_input_sha256": "a7c4c11befcea5ce12b09de8c788696192bb58501c94c3b754056ee7538292c3"
+        },
+        {
+          "dataset": "gsm8k",
+          "subset": "gsm8k_main",
+          "index": 427,
+          "target": "150",
+          "canonical_input_sha256": "47519a14d19ed0cba86b8b3ee380b75aa299267e7576906d750e5383f246dbb9"
+        },
+        {
+          "dataset": "gsm8k",
+          "subset": "gsm8k_main",
+          "index": 439,
+          "target": "17",
+          "canonical_input_sha256": "1b82074681bba486ccf0ee321a3614b287387c0825a3c9d44319dc55599cac06"
+        },
+        {
+          "dataset": "gsm8k",
+          "subset": "gsm8k_main",
+          "index": 450,
+          "target": "4",
+          "canonical_input_sha256": "971c022eb2b31dcddea1bfb6f0211f44810f96593fa75dbc8d43d70fe3d3908b"
+        },
+        {
+          "dataset": "gsm8k",
+          "subset": "gsm8k_main",
+          "index": 488,
+          "target": "6",
+          "canonical_input_sha256": "aaafa698163621e37c15970d0d1498e7d4362b92282ab690fe758daa56c7b003"
+        },
+        {
+          "dataset": "gsm8k",
+          "subset": "gsm8k_main",
+          "index": 494,
+          "target": "21",
+          "canonical_input_sha256": "5fe9a5bae812cd815d54513833d0849e88ab6f5abbd1bcfac494adafafc74062"
+        },
+        {
+          "dataset": "gsm8k",
+          "subset": "gsm8k_main",
+          "index": 510,
+          "target": "525",
+          "canonical_input_sha256": "cd72c31b077693aa54aee1dee7e90f5a0d3af34f0015ba0d01cb5be470e6b3cd"
+        },
+        {
+          "dataset": "gsm8k",
+          "subset": "gsm8k_main",
+          "index": 539,
+          "target": "35",
+          "canonical_input_sha256": "a324d573dc7d23cfcc9758e8f560d59de8c527a27a80263c68823a5bf6a922c6"
+        },
+        {
+          "dataset": "gsm8k",
+          "subset": "gsm8k_main",
+          "index": 580,
+          "target": "500",
+          "canonical_input_sha256": "2c88a3999adeee663b7a7ae25d8daf31698e086f77fcbd9c80695ca56a533580"
+        },
+        {
+          "dataset": "gsm8k",
+          "subset": "gsm8k_main",
+          "index": 598,
+          "target": "69",
+          "canonical_input_sha256": "a909ad0603e32cc078102255b00badbf806fd0c8cd545413ee3d6d4effaf400e"
+        },
+        {
+          "dataset": "gsm8k",
+          "subset": "gsm8k_main",
+          "index": 641,
+          "target": "262500",
+          "canonical_input_sha256": "41d893b3f6f091bfccfebe6629293cc46618e170fd02f29153483447cd78cc87"
+        },
+        {
+          "dataset": "gsm8k",
+          "subset": "gsm8k_main",
+          "index": 652,
+          "target": "75",
+          "canonical_input_sha256": "852c40caa08eff06ebbad175595f121e96c673245c891223821b05c8ed93cd16"
+        },
+        {
+          "dataset": "gsm8k",
+          "subset": "gsm8k_main",
+          "index": 790,
+          "target": "108",
+          "canonical_input_sha256": "8e735a53327bbcdf2dc7bda5406459a6e7fdf86134d4309f542c58f2fc9d0469"
+        },
+        {
+          "dataset": "gsm8k",
+          "subset": "gsm8k_main",
+          "index": 880,
+          "target": "10",
+          "canonical_input_sha256": "d563106edeb542229f416c6dbff28f52c7e9c4f4f46d904fcadcb49134129492"
+        },
+        {
+          "dataset": "gsm8k",
+          "subset": "gsm8k_main",
+          "index": 923,
+          "target": "2",
+          "canonical_input_sha256": "3a099ed1b1006213c186e377583beea4b12828d07a832e356fd4da2e383d19f0"
+        },
+        {
+          "dataset": "gsm8k",
+          "subset": "gsm8k_main",
+          "index": 932,
+          "target": "24",
+          "canonical_input_sha256": "dc3a07c1d2c528916f7d645f34023f1f0f856603308adc152282f116c45a68e4"
+        },
+        {
+          "dataset": "gsm8k",
+          "subset": "gsm8k_main",
+          "index": 958,
+          "target": "40",
+          "canonical_input_sha256": "cb16e94df2932a6438f0f9d537f57d462b50b070ffd40691c534f645b096be54"
+        },
+        {
+          "dataset": "gsm8k",
+          "subset": "gsm8k_main",
+          "index": 1001,
+          "target": "2",
+          "canonical_input_sha256": "27375e6e8b20b8c181f335b350f26878abf29519dd905a870b534e0eb864f110"
+        },
+        {
+          "dataset": "gsm8k",
+          "subset": "gsm8k_main",
+          "index": 1030,
+          "target": "24",
+          "canonical_input_sha256": "ed9d5e2c2562a3e7f5fc666779c4a7c5be35f3d8b1b0845604c6cd20a968fa09"
+        },
+        {
+          "dataset": "gsm8k",
+          "subset": "gsm8k_main",
+          "index": 1060,
+          "target": "31",
+          "canonical_input_sha256": "e3bcd29b8a9a4f830314c81a13ca1ee5c8aad280fe873e419edeca5aeb583625"
+        },
+        {
+          "dataset": "gsm8k",
+          "subset": "gsm8k_main",
+          "index": 1105,
+          "target": "40",
+          "canonical_input_sha256": "55e19dd0e3f36fd826a24eb0948eb5b693b1280465b19bd6c07a7847201cf795"
+        },
+        {
+          "dataset": "gsm8k",
+          "subset": "gsm8k_main",
+          "index": 1183,
+          "target": "11",
+          "canonical_input_sha256": "bac01c60b9881ff09865ece6ab83a56d72e7d6222eb29d374d26652e3377312e"
+        },
+        {
+          "dataset": "gsm8k",
+          "subset": "gsm8k_main",
+          "index": 1306,
+          "target": "2",
+          "canonical_input_sha256": "fc975eb35d9da3c41ddfbe12f60e24210b139256ac514626594d099474a54190"
+        }
+      ]
+    }
+  ],
+  "scope": "All 28 VL and 30 dense GSM answer/score differences; 40 deterministic balanced MMBench score differences (10 per CN/EN and A-win/B-win cell). Does not replace full scores or establish every batched difference cause.",
+  "sequential_graph": true,
+  "direct_attention_graph": false
+}

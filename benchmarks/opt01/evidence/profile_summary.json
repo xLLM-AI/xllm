@@ -1,0 +1,239 @@
+{
+  "source": "1a14ec81b61aa651606924391b0aef0a2f9f98ed",
+  "scope": "one warmed real-image prefill per variant, 1714 input tokens and one output token; separate from 2048/2048 timing series",
+  "variants": {
+    "a": {
+      "raw_path": "profiles_profile_a/xllm_npu_15851_K3OCNS/PROF_000001_20261203124330629_00015851PREEQINK/mindstudio_profiler_output/op_summary_20261203124614.csv",
+      "raw_sha256": "14b8353971311dc7eed08278f5c1b0ac3b61e997141ba724073834ad69767278",
+      "total_task_rows": 1476,
+      "groups": {
+        "RmsNorm": {
+          "count": 73,
+          "duration_us": 2248.649000000001,
+          "example_names": [
+            "RmsNorm"
+          ],
+          "input_shape_examples": [
+            "\"1714,4096;4096\"",
+            "\"54848,128;128\"",
+            "\"13712,128;128\""
+          ]
+        },
+        "RopeWithSinCosCache": {
+          "count": 36,
+          "duration_us": 8505.89,
+          "example_names": [
+            "aclnnRopeWithSinCosCacheV2_RoepWithSinCosCacheAICore_RopeWithSinCosCache"
+          ],
+          "input_shape_examples": [
+            "\"3,1714;7020544;1755136;262144,128\""
+          ]
+        },
+        "_split_qkv_rmsnorm_mrope_kernel": {
+          "count": 0,
+          "duration_us": 0
+        },
+        "_prepare_kernel": {
+          "count": 0,
+          "duration_us": 0
+        },
+        "AddRmsNorm": {
+          "count": 72,
+          "duration_us": 4524.027999999998,
+          "example_names": [
+            "aclnnAddRmsNorm_AddRmsNorm_AddRmsNorm"
+          ],
+          "input_shape_examples": [
+            "\"1714,4096;1714,4096;4096\""
+          ]
+        },
+        "Slice": {
+          "count": 221,
+          "duration_us": 2118.1060000000007,
+          "example_names": [
+            "aclnnInplaceCopy_SliceAiCore_Slice",
+            "aclnnIndexPutImpl_SliceAiCore_Slice"
+          ],
+          "input_shape_examples": [
+            "\"784,48,72;3;3\"",
+            "\"784,16,128;3;3\"",
+            "\"196,16384;2;2\""
+          ]
+        },
+        "FusedInferAttentionScore": {
+          "count": 63,
+          "duration_us": 12901.971999999998,
+          "example_names": [
+            "FusedInferAttentionScore"
+          ],
+          "input_shape_examples": [
+            "\"784,16,128;784,16,128;784,16,128;;;1;1;;;;;;;;;;;;;;;;;;;;;;;;\"",
+            "\"1714,32,128;1714,8,128;1714,8,128;;2048,2048;1;1;;;;;;;;;;;;;;;;;;;;;;;;\""
+          ]
+        },
+        "LayerNormV3": {
+          "count": 58,
+          "duration_us": 1277.941,
+          "example_names": [
+            "aclnnLayerNormWithImplMode_LayerNormV3WithImplMode_LayerNormV3"
+          ],
+          "input_shape_examples": [
+            "\"784,1152;1152;1152\"",
+            "\"196,4608;4608;4608\""
+          ]
+        },
+        "RotaryPositionEmbedding": {
+          "count": 54,
+          "duration_us": 947.0349999999999,
+          "example_names": [
+            "aclnnRotaryPositionEmbeddingV2_RotaryPositionEmbedding_RotaryPositionEmbedding"
+          ],
+          "input_shape_examples": [
+            "\"1,784,16,72;1,784,1,72;1,784,1,72\""
+          ]
+        }
+      },
+      "request": {
+        "kind": "capture",
+        "case": "long",
+        "round": 1,
+        "concurrency": 1,
+        "ttft_median_ms": 210.62729693949223,
+        "wave_ms": 211.75977308303118,
+        "requests": [
+          {
+            "tt_first_text_ms": 210.62729693949223,
+            "elapsed_ms": 210.8042179606855,
+            "text": "A",
+            "usage": {
+              "completion_tokens": 1,
+              "prompt_tokens": 1714,
+              "total_tokens": 1715
+            },
+            "finish_reason": "length",
+            "payload_sha256": "97478fe217f9a85ceeac30c3de0319b6ab4e6667d781bfac1702652233c059f5"
+          }
+        ]
+      }
+    },
+    "b": {
+      "raw_path": "profiles_profile_b/xllm_npu_16264_AvtViK/PROF_000001_20261203124442076_00016264LGQMRKQH/mindstudio_profiler_output/op_summary_20261203124617.csv",
+      "raw_sha256": "ba8206fe3009a97f14eac8e2e68f48f472465adc8a1943c1a275a16d9de797bd",
+      "total_task_rows": 1297,
+      "groups": {
+        "RmsNorm": {
+          "count": 1,
+          "duration_us": 33.66,
+          "example_names": [
+            "RmsNorm"
+          ],
+          "input_shape_examples": [
+            "\"1714,4096;4096\""
+          ]
+        },
+        "RopeWithSinCosCache": {
+          "count": 0,
+          "duration_us": 0
+        },
+        "_split_qkv_rmsnorm_mrope_kernel": {
+          "count": 36,
+          "duration_us": 2210.243,
+          "example_names": [
+            "_split_qkv_rmsnorm_mrope_kernel"
+          ],
+          "input_shape_examples": [
+            "\"1714,6144;128\""
+          ]
+        },
+        "_prepare_kernel": {
+          "count": 1,
+          "duration_us": 21.581,
+          "example_names": [
+            "_prepare_kernel"
+          ],
+          "input_shape_examples": [
+            "\"262144,128;3,1714;64\""
+          ]
+        },
+        "AddRmsNorm": {
+          "count": 72,
+          "duration_us": 4447.311,
+          "example_names": [
+            "aclnnAddRmsNorm_AddRmsNorm_AddRmsNorm"
+          ],
+          "input_shape_examples": [
+            "\"1714,4096;1714,4096;4096\""
+          ]
+        },
+        "Slice": {
+          "count": 113,
+          "duration_us": 1086.9980000000003,
+          "example_names": [
+            "aclnnInplaceCopy_SliceAiCore_Slice",
+            "aclnnIndexPutImpl_SliceAiCore_Slice"
+          ],
+          "input_shape_examples": [
+            "\"784,48,72;3;3\"",
+            "\"784,16,128;3;3\"",
+            "\"196,16384;2;2\""
+          ]
+        },
+        "FusedInferAttentionScore": {
+          "count": 63,
+          "duration_us": 12722.457999999999,
+          "example_names": [
+            "FusedInferAttentionScore"
+          ],
+          "input_shape_examples": [
+            "\"784,16,128;784,16,128;784,16,128;;;1;1;;;;;;;;;;;;;;;;;;;;;;;;\"",
+            "\"1714,32,128;1714,8,128;1714,8,128;;2048,2048;1;1;;;;;;;;;;;;;;;;;;;;;;;;\""
+          ]
+        },
+        "LayerNormV3": {
+          "count": 58,
+          "duration_us": 1298.3600000000004,
+          "example_names": [
+            "aclnnLayerNormWithImplMode_LayerNormV3WithImplMode_LayerNormV3"
+          ],
+          "input_shape_examples": [
+            "\"784,1152;1152;1152\"",
+            "\"196,4608;4608;4608\""
+          ]
+        },
+        "RotaryPositionEmbedding": {
+          "count": 54,
+          "duration_us": 1045.9800000000002,
+          "example_names": [
+            "aclnnRotaryPositionEmbeddingV2_RotaryPositionEmbedding_RotaryPositionEmbedding"
+          ],
+          "input_shape_examples": [
+            "\"1,784,16,72;1,784,1,72;1,784,1,72\""
+          ]
+        }
+      },
+      "request": {
+        "kind": "capture",
+        "case": "long",
+        "round": 1,
+        "concurrency": 1,
+        "ttft_median_ms": 198.33555119112134,
+        "wave_ms": 199.365705717355,
+        "requests": [
+          {
+            "tt_first_text_ms": 198.33555119112134,
+            "elapsed_ms": 198.50104209035635,
+            "text": "A",
+            "usage": {
+              "completion_tokens": 1,
+              "prompt_tokens": 1714,
+              "total_tokens": 1715
+            },
+            "finish_reason": "length",
+            "payload_sha256": "97478fe217f9a85ceeac30c3de0319b6ab4e6667d781bfac1702652233c059f5"
+          }
+        ]
+      }
+    }
+  },
+  "identical_payload_sha256": "97478fe217f9a85ceeac30c3de0319b6ab4e6667d781bfac1702652233c059f5"
+}

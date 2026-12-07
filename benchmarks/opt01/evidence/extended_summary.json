@@ -1,0 +1,390 @@
+{
+  "source": "1a14ec81b61aa651606924391b0aef0a2f9f98ed",
+  "scope": "Separate instrumented real-image 2048/2048 A/B/A; decoder event sums exclude vision/LM-head/queue. C32 is total over a 32-request wave.",
+  "configurations": [
+    {
+      "variant": "a",
+      "concurrency": 1,
+      "waves": [
+        {
+          "phase": "c1_i1",
+          "decoder_prefill_device_ms": 140.021484375,
+          "decoder_forward_calls": 1,
+          "tokens": 2048,
+          "peak_allocated_mib": 53353.74951171875,
+          "peak_reserved_mib": 53814.0,
+          "sampled_device_used_peak_mib_lower_bound": 54579.4453125,
+          "output_tokens_per_second": 57.765078614692754
+        },
+        {
+          "phase": "c1_i2",
+          "decoder_prefill_device_ms": 140.03900146484375,
+          "decoder_forward_calls": 1,
+          "tokens": 2048,
+          "peak_allocated_mib": 53353.74951171875,
+          "peak_reserved_mib": 53814.0,
+          "sampled_device_used_peak_mib_lower_bound": 54579.9453125,
+          "output_tokens_per_second": 57.96887660346774
+        },
+        {
+          "phase": "c1_i3",
+          "decoder_prefill_device_ms": 140.1593017578125,
+          "decoder_forward_calls": 1,
+          "tokens": 2048,
+          "peak_allocated_mib": 53353.74951171875,
+          "peak_reserved_mib": 53814.0,
+          "sampled_device_used_peak_mib_lower_bound": 54580.15625,
+          "output_tokens_per_second": 57.93901488504463
+        }
+      ],
+      "decoder_prefill_device_ms": {
+        "median": 140.03900146484375,
+        "min": 140.021484375,
+        "max": 140.1593017578125
+      },
+      "peak_allocated_mib": {
+        "median": 53353.74951171875,
+        "min": 53353.74951171875,
+        "max": 53353.74951171875
+      },
+      "peak_reserved_mib": {
+        "median": 53814.0,
+        "min": 53814.0,
+        "max": 53814.0
+      },
+      "sampled_device_used_peak_mib_lower_bound": {
+        "median": 54579.9453125,
+        "min": 54579.4453125,
+        "max": 54580.15625
+      },
+      "output_tokens_per_second": {
+        "median": 57.93901488504463,
+        "min": 57.765078614692754,
+        "max": 57.96887660346774
+      }
+    },
+    {
+      "variant": "a",
+      "concurrency": 32,
+      "waves": [
+        {
+          "phase": "c32_i1",
+          "decoder_prefill_device_ms": 4279.092254638672,
+          "decoder_forward_calls": 9,
+          "tokens": 65536,
+          "peak_allocated_mib": 54220.54638671875,
+          "peak_reserved_mib": 54554.0,
+          "sampled_device_used_peak_mib_lower_bound": 55320.05859375,
+          "output_tokens_per_second": 909.4162687261098
+        },
+        {
+          "phase": "c32_i2",
+          "decoder_prefill_device_ms": 4281.720733642578,
+          "decoder_forward_calls": 9,
+          "tokens": 65536,
+          "peak_allocated_mib": 54220.54638671875,
+          "peak_reserved_mib": 54554.0,
+          "sampled_device_used_peak_mib_lower_bound": 55319.9609375,
+          "output_tokens_per_second": 917.803658331218
+        },
+        {
+          "phase": "c32_i3",
+          "decoder_prefill_device_ms": 4267.729522705078,
+          "decoder_forward_calls": 9,
+          "tokens": 65536,
+          "peak_allocated_mib": 54220.54638671875,
+          "peak_reserved_mib": 54554.0,
+          "sampled_device_used_peak_mib_lower_bound": 55319.99609375,
+          "output_tokens_per_second": 923.2799798842822
+        }
+      ],
+      "decoder_prefill_device_ms": {
+        "median": 4279.092254638672,
+        "min": 4267.729522705078,
+        "max": 4281.720733642578
+      },
+      "peak_allocated_mib": {
+        "median": 54220.54638671875,
+        "min": 54220.54638671875,
+        "max": 54220.54638671875
+      },
+      "peak_reserved_mib": {
+        "median": 54554.0,
+        "min": 54554.0,
+        "max": 54554.0
+      },
+      "sampled_device_used_peak_mib_lower_bound": {
+        "median": 55319.99609375,
+        "min": 55319.9609375,
+        "max": 55320.05859375
+      },
+      "output_tokens_per_second": {
+        "median": 917.803658331218,
+        "min": 909.4162687261098,
+        "max": 923.2799798842822
+      }
+    },
+    {
+      "variant": "b",
+      "concurrency": 1,
+      "waves": [
+        {
+          "phase": "c1_i1",
+          "decoder_prefill_device_ms": 128.71200561523438,
+          "decoder_forward_calls": 1,
+          "tokens": 2048,
+          "peak_allocated_mib": 53354.25048828125,
+          "peak_reserved_mib": 53814.0,
+          "sampled_device_used_peak_mib_lower_bound": 54580.33203125,
+          "output_tokens_per_second": 57.96647893874543
+        },
+        {
+          "phase": "c1_i2",
+          "decoder_prefill_device_ms": 129.15777587890625,
+          "decoder_forward_calls": 1,
+          "tokens": 2048,
+          "peak_allocated_mib": 53354.25048828125,
+          "peak_reserved_mib": 53814.0,
+          "sampled_device_used_peak_mib_lower_bound": 54580.59765625,
+          "output_tokens_per_second": 57.996523786314775
+        },
+        {
+          "phase": "c1_i3",
+          "decoder_prefill_device_ms": 128.5,
+          "decoder_forward_calls": 1,
+          "tokens": 2048,
+          "peak_allocated_mib": 53354.25048828125,
+          "peak_reserved_mib": 53814.0,
+          "sampled_device_used_peak_mib_lower_bound": 54580.4453125,
+          "output_tokens_per_second": 58.18232056818409
+        }
+      ],
+      "decoder_prefill_device_ms": {
+        "median": 128.71200561523438,
+        "min": 128.5,
+        "max": 129.15777587890625
+      },
+      "peak_allocated_mib": {
+        "median": 53354.25048828125,
+        "min": 53354.25048828125,
+        "max": 53354.25048828125
+      },
+      "peak_reserved_mib": {
+        "median": 53814.0,
+        "min": 53814.0,
+        "max": 53814.0
+      },
+      "sampled_device_used_peak_mib_lower_bound": {
+        "median": 54580.4453125,
+        "min": 54580.33203125,
+        "max": 54580.59765625
+      },
+      "output_tokens_per_second": {
+        "median": 57.996523786314775,
+        "min": 57.96647893874543,
+        "max": 58.18232056818409
+      }
+    },
+    {
+      "variant": "b",
+      "concurrency": 32,
+      "waves": [
+        {
+          "phase": "c32_i1",
+          "decoder_prefill_device_ms": 4032.5918884277344,
+          "decoder_forward_calls": 9,
+          "tokens": 65536,
+          "peak_allocated_mib": 54222.54736328125,
+          "peak_reserved_mib": 54554.0,
+          "sampled_device_used_peak_mib_lower_bound": 55320.53125,
+          "output_tokens_per_second": 910.4805674916531
+        },
+        {
+          "phase": "c32_i2",
+          "decoder_prefill_device_ms": 4049.2171325683594,
+          "decoder_forward_calls": 9,
+          "tokens": 65536,
+          "peak_allocated_mib": 54222.54736328125,
+          "peak_reserved_mib": 54554.0,
+          "sampled_device_used_peak_mib_lower_bound": 55320.43359375,
+          "output_tokens_per_second": 917.1125413656083
+        },
+        {
+          "phase": "c32_i3",
+          "decoder_prefill_device_ms": 4058.3665313720703,
+          "decoder_forward_calls": 9,
+          "tokens": 65536,
+          "peak_allocated_mib": 54222.54736328125,
+          "peak_reserved_mib": 54554.0,
+          "sampled_device_used_peak_mib_lower_bound": 55320.7109375,
+          "output_tokens_per_second": 913.2157164990203
+        }
+      ],
+      "decoder_prefill_device_ms": {
+        "median": 4049.2171325683594,
+        "min": 4032.5918884277344,
+        "max": 4058.3665313720703
+      },
+      "peak_allocated_mib": {
+        "median": 54222.54736328125,
+        "min": 54222.54736328125,
+        "max": 54222.54736328125
+      },
+      "peak_reserved_mib": {
+        "median": 54554.0,
+        "min": 54554.0,
+        "max": 54554.0
+      },
+      "sampled_device_used_peak_mib_lower_bound": {
+        "median": 55320.53125,
+        "min": 55320.43359375,
+        "max": 55320.7109375
+      },
+      "output_tokens_per_second": {
+        "median": 913.2157164990203,
+        "min": 910.4805674916531,
+        "max": 917.1125413656083
+      }
+    },
+    {
+      "variant": "a2",
+      "concurrency": 1,
+      "waves": [
+        {
+          "phase": "c1_i1",
+          "decoder_prefill_device_ms": 140.08070373535156,
+          "decoder_forward_calls": 1,
+          "tokens": 2048,
+          "peak_allocated_mib": 53353.74951171875,
+          "peak_reserved_mib": 53814.0,
+          "sampled_device_used_peak_mib_lower_bound": 54580.34375,
+          "output_tokens_per_second": 57.341227784538056
+        },
+        {
+          "phase": "c1_i2",
+          "decoder_prefill_device_ms": 139.9810028076172,
+          "decoder_forward_calls": 1,
+          "tokens": 2048,
+          "peak_allocated_mib": 53353.74951171875,
+          "peak_reserved_mib": 53814.0,
+          "sampled_device_used_peak_mib_lower_bound": 54580.19140625,
+          "output_tokens_per_second": 57.17011592932677
+        },
+        {
+          "phase": "c1_i3",
+          "decoder_prefill_device_ms": 140.09918212890625,
+          "decoder_forward_calls": 1,
+          "tokens": 2048,
+          "peak_allocated_mib": 53353.74951171875,
+          "peak_reserved_mib": 53814.0,
+          "sampled_device_used_peak_mib_lower_bound": 54580.26953125,
+          "output_tokens_per_second": 56.81744184118361
+        }
+      ],
+      "decoder_prefill_device_ms": {
+        "median": 140.08070373535156,
+        "min": 139.9810028076172,
+        "max": 140.09918212890625
+      },
+      "peak_allocated_mib": {
+        "median": 53353.74951171875,
+        "min": 53353.74951171875,
+        "max": 53353.74951171875
+      },
+      "peak_reserved_mib": {
+        "median": 53814.0,
+        "min": 53814.0,
+        "max": 53814.0
+      },
+      "sampled_device_used_peak_mib_lower_bound": {
+        "median": 54580.26953125,
+        "min": 54580.19140625,
+        "max": 54580.34375
+      },
+      "output_tokens_per_second": {
+        "median": 57.17011592932677,
+        "min": 56.81744184118361,
+        "max": 57.341227784538056
+      }
+    },
+    {
+      "variant": "a2",
+      "concurrency": 32,
+      "waves": [
+        {
+          "phase": "c32_i1",
+          "decoder_prefill_device_ms": 4269.195709228516,
+          "decoder_forward_calls": 9,
+          "tokens": 65536,
+          "peak_allocated_mib": 54220.54638671875,
+          "peak_reserved_mib": 54554.0,
+          "sampled_device_used_peak_mib_lower_bound": 55320.44921875,
+          "output_tokens_per_second": 903.2346147913505
+        },
+        {
+          "phase": "c32_i2",
+          "decoder_prefill_device_ms": 4266.196685791016,
+          "decoder_forward_calls": 9,
+          "tokens": 65536,
+          "peak_allocated_mib": 54220.54638671875,
+          "peak_reserved_mib": 54554.0,
+          "sampled_device_used_peak_mib_lower_bound": 55320.51953125,
+          "output_tokens_per_second": 918.8787180827161
+        },
+        {
+          "phase": "c32_i3",
+          "decoder_prefill_device_ms": 4285.596984863281,
+          "decoder_forward_calls": 9,
+          "tokens": 65536,
+          "peak_allocated_mib": 54220.54638671875,
+          "peak_reserved_mib": 54554.0,
+          "sampled_device_used_peak_mib_lower_bound": 55320.4296875,
+          "output_tokens_per_second": 919.3752807056935
+        }
+      ],
+      "decoder_prefill_device_ms": {
+        "median": 4269.195709228516,
+        "min": 4266.196685791016,
+        "max": 4285.596984863281
+      },
+      "peak_allocated_mib": {
+        "median": 54220.54638671875,
+        "min": 54220.54638671875,
+        "max": 54220.54638671875
+      },
+      "peak_reserved_mib": {
+        "median": 54554.0,
+        "min": 54554.0,
+        "max": 54554.0
+      },
+      "sampled_device_used_peak_mib_lower_bound": {
+        "median": 55320.44921875,
+        "min": 55320.4296875,
+        "max": 55320.51953125
+      },
+      "output_tokens_per_second": {
+        "median": 918.8787180827161,
+        "min": 903.2346147913505,
+        "max": 919.3752807056935
+      }
+    }
+  ],
+  "identical_payload_sha256": "abc438ee1218eaff9b321f9ab11984f15929c29ddeb14ff700a874cc556bc75e",
+  "direct_attention": {
+    "functional_run_layer_calls": 1188,
+    "functional_requested_layer_calls": 1008,
+    "functional_startup_layer_calls": 180,
+    "controlled_requested_layer_calls": 2448,
+    "controlled_startup_layer_calls": 180,
+    "total_layer_calls": 3816,
+    "total_requested_layer_calls": 3456,
+    "max_abs_q_k_v_attention": [
+      0,
+      0,
+      0,
+      0
+    ],
+    "all_startup_rows_also_checked": true,
+    "count_audit": "precision_control_summary.json"
+  }
+}
