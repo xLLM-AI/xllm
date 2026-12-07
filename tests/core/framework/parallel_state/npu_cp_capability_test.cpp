@@ -41,22 +41,22 @@ const std::string kQwen35Text = "qwen3_5_text";
 
 TEST(NpuCpCapabilityTest, VlmTextDecoderRetainsLlmCpCapabilityChecks) {
   ModelConfig& model_config = ModelConfig::get_instance();
-  ParallelConfig& parallel_config = ParallelConfig::get_instance();
   ExecutionConfig& execution_config = ExecutionConfig::get_instance();
   const std::string original_impl = model_config.model_impl();
-  const int32_t original_split = parallel_config.kv_split_size();
   const ExecutionConfig original_execution_config = execution_config;
   ScopeGuard restore([&] {
     model_config.model_impl(original_impl);
-    parallel_config.kv_split_size(original_split);
     execution_config = original_execution_config;
   });
   model_config.model_impl("python");
-  parallel_config.kv_split_size(1);
   execution_config.enable_graph(/*value=*/false);
   Options options;
   options.nnodes(/*value=*/4);
-  options.task_type("generate").cp_size(2).dp_size(1).ep_size(1);
+  options.task_type("generate")
+      .cp_size(/*value=*/2)
+      .kv_split_size(/*value=*/1)
+      .dp_size(1)
+      .ep_size(1);
   EXPECT_FALSE(validate_context_parallel_config(options, kVlmEngine, kQwen3)
                    .has_value());
   options.dp_size(2);
@@ -69,23 +69,20 @@ TEST(NpuCpCapabilityTest, VlmTextDecoderRetainsLlmCpCapabilityChecks) {
 
 TEST(NpuCpCapabilityTest, VlmNativeDcpUsesTextDecoderLimits) {
   ModelConfig& model_config = ModelConfig::get_instance();
-  ParallelConfig& parallel_config = ParallelConfig::get_instance();
   ExecutionConfig& execution_config = ExecutionConfig::get_instance();
   const std::string original_impl = model_config.model_impl();
-  const int32_t original_split = parallel_config.kv_split_size();
   const bool original_fia = execution_config.enable_fia_decode();
   ScopeGuard restore([&] {
     model_config.model_impl(original_impl);
-    parallel_config.kv_split_size(original_split);
     execution_config.enable_fia_decode(original_fia);
   });
   model_config.model_impl("native");
-  parallel_config.kv_split_size(2);
   execution_config.enable_fia_decode(/*value=*/false);
   Options options;
   options.nnodes(/*value=*/8);
   options.task_type("generate")
-      .cp_size(1)
+      .cp_size(/*value=*/1)
+      .kv_split_size(/*value=*/2)
       .dp_size(1)
       .ep_size(1)
       .is_local(true)
@@ -120,18 +117,16 @@ TEST(NpuCpCapabilityTest, VlmNativeDcpUsesTextDecoderLimits) {
 
 TEST(NpuCpCapabilityTest, PythonDcpRejectsCrossDpGroupsBeforePcpEarlyReturn) {
   ModelConfig& model_config = ModelConfig::get_instance();
-  ParallelConfig& parallel_config = ParallelConfig::get_instance();
   const std::string original_model_impl = model_config.model_impl();
-  const int32_t original_kv_split_size = parallel_config.kv_split_size();
-  ScopeGuard config_guard([&] {
-    model_config.model_impl(original_model_impl);
-    parallel_config.kv_split_size(original_kv_split_size);
-  });
+  ScopeGuard config_guard(
+      [&] { model_config.model_impl(original_model_impl); });
   model_config.model_impl("python");
-  parallel_config.kv_split_size(2);
   Options options;
   options.nnodes(/*value=*/8);
-  options.cp_size(1).dp_size(2).instance_role(InstanceRole::DECODE);
+  options.cp_size(/*value=*/1)
+      .kv_split_size(/*value=*/2)
+      .dp_size(2)
+      .instance_role(InstanceRole::DECODE);
 
   const std::optional<std::string> error =
       validate_context_parallel_config(options, kLlmEngine, kGlm52);
@@ -145,10 +140,10 @@ TEST(NpuCpCapabilityTest, PythonDcpRejectsCrossDpGroupsBeforePcpEarlyReturn) {
   EXPECT_FALSE(validate_context_parallel_config(options, kLlmEngine, kGlm52)
                    .has_value());
   options.dp_size(2);
-  parallel_config.kv_split_size(1);
+  options.kv_split_size(/*value=*/1);
   EXPECT_FALSE(validate_context_parallel_config(options, kLlmEngine, kGlm52)
                    .has_value());
-  parallel_config.kv_split_size(2);
+  options.kv_split_size(/*value=*/2);
   model_config.model_impl("native");
   EXPECT_TRUE(validate_context_parallel_config(options, kLlmEngine, kGlm52)
                   .has_value());
@@ -157,24 +152,21 @@ TEST(NpuCpCapabilityTest, PythonDcpRejectsCrossDpGroupsBeforePcpEarlyReturn) {
 TEST(NpuCpCapabilityTest, PythonCpAllowsAclGraphAndRejectsTorchCompile) {
   ExecutionConfig& execution_config = ExecutionConfig::get_instance();
   ModelConfig& model_config = ModelConfig::get_instance();
-  ParallelConfig& parallel_config = ParallelConfig::get_instance();
   const ExecutionConfig original_execution_config = execution_config;
   const std::string original_model_impl = model_config.model_impl();
-  const int32_t original_kv_split_size = parallel_config.kv_split_size();
   ScopeGuard config_guard([&] {
-    parallel_config.kv_split_size(original_kv_split_size);
     model_config.model_impl(original_model_impl);
     execution_config = original_execution_config;
   });
   execution_config.enable_torch_compile(/*value=*/true)
       .enable_graph(/*value=*/false);
   model_config.model_impl("python");
-  parallel_config.kv_split_size(1);
 
   Options options;
   options.nnodes(/*value=*/16);
   options.task_type("generate")
-      .cp_size(4)
+      .cp_size(/*value=*/4)
+      .kv_split_size(/*value=*/1)
       .dp_size(1)
       .ep_size(16)
       .instance_role(/*value=*/InstanceRole::PREFILL)
@@ -199,23 +191,20 @@ TEST(NpuCpCapabilityTest, PythonCpAllowsAclGraphAndRejectsTorchCompile) {
 TEST(NpuCpCapabilityTest, PythonCpPreservesQwenAndRestrictsGlm) {
   ExecutionConfig& execution_config = ExecutionConfig::get_instance();
   ModelConfig& model_config = ModelConfig::get_instance();
-  ParallelConfig& parallel_config = ParallelConfig::get_instance();
   const ExecutionConfig original_execution_config = execution_config;
   const std::string original_model_impl = model_config.model_impl();
-  const int32_t original_kv_split_size = parallel_config.kv_split_size();
   ScopeGuard config_guard([&] {
-    parallel_config.kv_split_size(original_kv_split_size);
     model_config.model_impl(original_model_impl);
     execution_config = original_execution_config;
   });
   execution_config.enable_graph(/*value=*/false);
   model_config.model_impl("python");
-  parallel_config.kv_split_size(1);
 
   Options options;
   options.nnodes(/*value=*/16);
   options.task_type("generate")
-      .cp_size(4)
+      .cp_size(/*value=*/4)
+      .kv_split_size(/*value=*/1)
       .dp_size(1)
       .ep_size(16)
       .instance_role(InstanceRole::PREFILL)
@@ -248,20 +237,20 @@ TEST(NpuCpCapabilityTest, PythonCpPreservesQwenAndRestrictsGlm) {
   EXPECT_FALSE(validate_context_parallel_config(options, kLlmEngine, kGlm52)
                    .has_value());
 
-  parallel_config.kv_split_size(2);
+  options.kv_split_size(/*value=*/2);
   EXPECT_FALSE(validate_context_parallel_config(options, kLlmEngine, kQwen3)
                    .has_value());
   EXPECT_FALSE(validate_context_parallel_config(options, kLlmEngine, kGlm52)
                    .has_value());
 
-  parallel_config.kv_split_size(1);
+  options.kv_split_size(/*value=*/1);
   EXPECT_NE(validate_context_parallel_config(
                 options, kLlmEngine, /*model_type=*/"glm_moe_dsa_mtp")
                 .value_or("")
                 .find("model_type=glm_moe_dsa_mtp"),
             std::string::npos);
 
-  parallel_config.kv_split_size(3);
+  options.kv_split_size(/*value=*/3);
   EXPECT_NE(validate_context_parallel_config(options, kLlmEngine, kGlm52)
                 .value_or(std::string{})
                 .find(/*str=*/"positive divisor of cp_size"),
@@ -271,27 +260,24 @@ TEST(NpuCpCapabilityTest, PythonCpPreservesQwenAndRestrictsGlm) {
 TEST(NpuCpCapabilityTest, PythonGlm5NextCapabilityGate) {
   ExecutionConfig& execution_config = ExecutionConfig::get_instance();
   ModelConfig& model_config = ModelConfig::get_instance();
-  ParallelConfig& parallel_config = ParallelConfig::get_instance();
   SchedulerConfig& scheduler_config = SchedulerConfig::get_instance();
   const ExecutionConfig original_execution_config = execution_config;
   const std::string original_model_impl = model_config.model_impl();
-  const int32_t original_kv_split_size = parallel_config.kv_split_size();
   const bool original_mix_batch = scheduler_config.enable_mix_batch();
   ScopeGuard config_guard([&] {
     scheduler_config.enable_mix_batch(original_mix_batch);
-    parallel_config.kv_split_size(original_kv_split_size);
     model_config.model_impl(original_model_impl);
     execution_config = original_execution_config;
   });
   model_config.model_impl("python");
   execution_config.enable_graph(/*value=*/false);
-  parallel_config.kv_split_size(1);
   scheduler_config.enable_mix_batch(false);
 
   Options options;
   options.nnodes(/*value=*/8);
   options.task_type("generate")
-      .cp_size(2)
+      .cp_size(/*value=*/2)
+      .kv_split_size(/*value=*/1)
       .dp_size(1)
       .ep_size(1)
       .instance_role(InstanceRole::PREFILL)
@@ -345,12 +331,12 @@ TEST(NpuCpCapabilityTest, PythonGlm5NextCapabilityGate) {
             std::string::npos);
   options.expert_parallel_degree(1).ep_size(1);
 
-  parallel_config.kv_split_size(2);
+  options.kv_split_size(/*value=*/2);
   EXPECT_NE(validate_context_parallel_config(options, kLlmEngine, kGlm5Next)
                 .value_or(std::string{})
                 .find(/*str=*/"kv_split_size == 1"),
             std::string::npos);
-  parallel_config.kv_split_size(1);
+  options.kv_split_size(/*value=*/1);
 
   options.enable_chunked_prefill(/*value=*/true);
   EXPECT_NE(validate_context_parallel_config(options, kLlmEngine, kGlm5Next)
@@ -407,12 +393,13 @@ TEST(NpuCpCapabilityTest, PythonGlmMtpSupportsCpWithDecodeAclGraph) {
   });
   model_config.model_impl("python");
   execution_config.enable_graph(/*value=*/true);
-  parallel_config.cp_size(2).kv_split_size(2);
+  parallel_config.cp_size(/*value=*/1).kv_split_size(/*value=*/3);
 
   Options options;
   options.nnodes(/*value=*/16);
   options.task_type("generate")
-      .cp_size(2)
+      .cp_size(/*value=*/2)
+      .kv_split_size(/*value=*/2)
       .dp_size(1)
       .ep_size(1)
       .instance_role(InstanceRole::DEFAULT)
@@ -424,7 +411,18 @@ TEST(NpuCpCapabilityTest, PythonGlmMtpSupportsCpWithDecodeAclGraph) {
   // The automatic KV split follows CP and uses the same DCP owners during
   // prefill, target verification and draft decoding.
   options.instance_role(InstanceRole::PREFILL).enable_disagg_pd(true);
-  parallel_config.kv_split_size(0);
+  options.kv_split_size(/*value=*/0);
+  EXPECT_EQ(options.kv_split_size_effective(), 2);
+  EXPECT_FALSE(validate_context_parallel_config(options, kSsmEngine, kGlm52)
+                   .has_value());
+
+  options.cp_size(/*value=*/4);
+  EXPECT_EQ(options.kv_split_size_effective(), 4);
+  EXPECT_FALSE(validate_context_parallel_config(options, kSsmEngine, kGlm52)
+                   .has_value());
+
+  options.kv_split_size(/*value=*/1);
+  EXPECT_EQ(options.kv_split_size_effective(), 1);
   EXPECT_FALSE(validate_context_parallel_config(options, kSsmEngine, kGlm52)
                    .has_value());
 }

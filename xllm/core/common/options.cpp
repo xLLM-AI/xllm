@@ -78,7 +78,7 @@ void Options::validate() const {
                                               enable_torch_compile());
   }
   const ParallelConfig& parallel_config = ParallelConfig::get_instance();
-  CHECK_GE(parallel_config.kv_split_size(), 0)
+  CHECK_GE(kv_split_size(), 0)
       << "kv_split_size must be nonnegative; 0 follows cp_size";
   const int32_t layerwise_split_size = parallel_config.layerwise_split_size();
   CHECK_GE(layerwise_split_size, 1) << "layerwise_split_size must be >= 1";
@@ -87,7 +87,7 @@ void Options::validate() const {
   }
   CHECK_EQ(cp_size(), 1)
       << "layerwise_split_size > 1 does not support context parallelism.";
-  CHECK_LE(parallel_config.kv_split_size(), 1)
+  CHECK_LE(kv_split_size(), 1)
       << "layerwise_split_size > 1 does not support KV split.";
   CHECK_LE(host_blocks_factor(), 1.0)
       << "layerwise_split_size > 1 does not support hierarchy host cache.";
@@ -247,6 +247,7 @@ std::string Options::to_string() const {
      << ", instance_role: " << instance_role().to_string()
      << ", transfer_listen_port: " << transfer_listen_port()
      << ", nnodes: " << nnodes() << ", node_rank: " << node_rank()
+     << ", kv_split_size: " << kv_split_size()
      << ", enable_schedule_overlap: " << enable_schedule_overlap()
      << ", enable_disagg_pd: " << enable_disagg_pd()
      << ", disable_log_stats: " << disable_log_stats()

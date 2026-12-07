@@ -52,7 +52,7 @@ inline runtime::Options create_runtime_options(
       .dp_size(options.dp_size())
       .ep_size(options.ep_size())
       .cp_size(options.cp_size())
-      .kv_split_size(ParallelConfig::get_instance().kv_split_size())
+      .kv_split_size(options.kv_split_size())
       .layerwise_split_size(
           ParallelConfig::get_instance().layerwise_split_size())
       .enable_mm_encoder_dp(

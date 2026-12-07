@@ -69,6 +69,41 @@ TEST(OptionsTest, IndexerCacheDtypeValidatesInstanceInput) {
   }
 }
 
+TEST(OptionsTest, KvSplitValidationUsesInstanceTopology) {
+  ModelConfig& model = ModelConfig::get_instance();
+  ParallelConfig& parallel = ParallelConfig::get_instance();
+  const ModelConfig previous_model = model;
+  const ParallelConfig previous_parallel = parallel;
+  ScopeGuard restore([&] {
+    model = previous_model;
+    parallel = previous_parallel;
+  });
+  model.model_impl(/*value=*/"native");
+  parallel.cp_size(/*value=*/8)
+      .kv_split_size(/*value=*/-1)
+      .layerwise_split_size(/*value=*/1);
+  Options options;
+  options.validate();
+  EXPECT_EQ(options.kv_split_size_effective(), 1);
+  options.cp_size(/*value=*/4).kv_split_size(/*value=*/0);
+  options.validate();
+  EXPECT_EQ(options.kv_split_size_effective(), 4);
+  options.cp_size(/*value=*/2);
+  EXPECT_EQ(options.kv_split_size_effective(), 2);
+  options.kv_split_size(/*value=*/1);
+  EXPECT_EQ(options.kv_split_size_effective(), 1);
+
+  parallel.kv_split_size(/*value=*/1);
+  EXPECT_DEATH(options.kv_split_size(/*value=*/-1).validate(),
+               "kv_split_size must be nonnegative");
+  parallel.layerwise_split_size(/*value=*/2).kv_split_size(/*value=*/8);
+  options.nnodes(/*value=*/2).cp_size(/*value=*/1).kv_split_size(/*value=*/0);
+  options.validate();
+  parallel.kv_split_size(/*value=*/1);
+  EXPECT_DEATH(options.kv_split_size(/*value=*/2).validate(),
+               "layerwise_split_size > 1 does not support KV split");
+}
+
 TEST(OptionsTest, PythonExecutionChecksUseInstanceGraphSettings) {
   ExecutionConfig& execution = ExecutionConfig::get_instance();
   ModelConfig& model = ModelConfig::get_instance();
