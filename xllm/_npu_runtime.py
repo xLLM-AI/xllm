@@ -21,6 +21,7 @@ import ctypes
 import functools
 import os
 from importlib import import_module
+from importlib.util import find_spec
 from pathlib import Path
 
 
@@ -33,7 +34,10 @@ def _prepend_env_path(name: str, path: Path) -> None:
 
 
 def _prepare_mindiesd() -> None:
-    if os.environ.get("XLLM_KERNEL_OVERRIDE_LASER_ATTENTION") in ("mindiesd", "npu.mindiesd.laser_attention"):
+    selection = os.environ.get("XLLM_KERNEL_OVERRIDE_LASER_ATTENTION")
+    if selection in ("mindiesd", "npu.mindiesd.laser_attention") or (
+        not selection and find_spec("mindiesd") is not None
+    ):
         # CANN snapshots custom operator registrations during NPU initialization.
         # Import the SDK before loading an extension or starting native workers.
         import_module("mindiesd")

@@ -133,17 +133,12 @@ Laser 自行处理序列长度与 head dimension 的对齐；用户无需额外�
 该选项提供 dense、非因果注意力，不增加外部 attention mask、dropout 或
 GQA 支持。下述模型和请求限制仍然适用。
 
-### 可选 MindIE-SD 后端
+### MindIE-SD 后端
 
 使用本仓库 A2/A3 Dockerfile 构建的镜像已包含 MindIE-SD 3.3.1。
-Python 路径在启动 worker 前选择该后端：
+Python 路径启用 Laser 后默认使用 MindIE-SD，无需通过环境变量指定后端。
 
-```bash
-export XLLM_KERNEL_OVERRIDE_LASER_ATTENTION=mindiesd
-```
-
-请在启动 xLLM 或导入其 native extension 前设置上述变量。Python launcher 和
-离线 API 会在 NPU 初始化前导入 SDK，确保 CANN 注册其自定义算子。
+Python launcher 和离线 API 会在 NPU 初始化前导入 SDK，确保 CANN 注册其自定义算子。
 如果应用自行初始化 NPU，请先导入 `mindiesd`，再调用 `torch.npu.set_device`
 或 `torch.npu.init`。
 
@@ -151,12 +146,12 @@ export XLLM_KERNEL_OVERRIDE_LASER_ATTENTION=mindiesd
 
 保持 `--model_impl=python --dit_laser_attention_enabled=true`。该设置通过 SDK
 的 manual 模式选择 BNSD 布局的 Laser，不受 `MINDIE_SD_FA_TYPE` 影响；
-短序列和硬件平台的分派由 SDK 处理。默认仍使用现有 Ascend-C 后端，
-也可通过 `XLLM_KERNEL_OVERRIDE_LASER_ATTENTION=ascendc` 显式选择。
-选择 MindIE-SD 但未安装 SDK 时，worker 初始化失败；执行错误直接向上传递。
+短序列和硬件平台的分派由 SDK 处理。原 Ascend-C 后端仍可选，
+在启动 xLLM 或导入其 native extension 前设置
+`XLLM_KERNEL_OVERRIDE_LASER_ATTENTION=ascendc` 即可选择；执行错误直接向上传递。
 
 MindIE-SD 3.3.1 在 910B 上的 Laser 路径将 V 转为 FP16，attention 输出保持
-query 的 dtype，中间精度与默认后端不同。输出头和视频 VAE 的精度独立设置；
+query 的 dtype，中间精度与原 Ascend-C 后端不同。输出头和视频 VAE 的精度独立设置；
 需要 FP32 视频 VAE 解码时保持 `--dit_minimax_h3_video_vae_fp16=false`。
 
 ## 生成音视频

@@ -8,7 +8,13 @@ import pytest
 
 torch_npu = pytest.importorskip("torch_npu", reason="NPU integration tests require torch_npu")
 
-if os.environ.get("XLLM_KERNEL_OVERRIDE_LASER_ATTENTION") in ("mindiesd", "npu.mindiesd.laser_attention"):
+# Register the packaged Ascend-C vendor before CANN initializes.
+from xllm_kernel import _ascendc_opp  # noqa: F401
+
+if (os.environ.get("XLLM_KERNEL_OVERRIDE_LASER_ATTENTION") or "mindiesd") in (
+    "mindiesd",
+    "npu.mindiesd.laser_attention",
+) and find_spec("mindiesd") is not None:
     # The SDK must register its vendor operators before CANN initializes.
     import mindiesd  # noqa: F401
 

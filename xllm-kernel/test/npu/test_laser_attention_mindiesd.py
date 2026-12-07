@@ -14,8 +14,9 @@ from xllm_kernel.platform import current_platform
 pytestmark = pytest.mark.skipif(
     not current_platform.is_npu()
     or find_spec("mindiesd") is None
-    or os.environ.get("XLLM_KERNEL_OVERRIDE_LASER_ATTENTION") not in ("mindiesd", "npu.mindiesd.laser_attention"),
-    reason="requires an NPU, mindiesd and XLLM_KERNEL_OVERRIDE_LASER_ATTENTION=mindiesd before startup",
+    or (os.environ.get("XLLM_KERNEL_OVERRIDE_LASER_ATTENTION") or "mindiesd")
+    not in ("mindiesd", "npu.mindiesd.laser_attention"),
+    reason="requires an NPU and mindiesd without an override selecting another backend",
 )
 
 _Attention = Callable[[torch.Tensor, torch.Tensor, torch.Tensor, float], torch.Tensor]
