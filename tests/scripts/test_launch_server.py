@@ -125,6 +125,9 @@ class NpuRuntimeTest(unittest.TestCase):
         )
         environment.start()
         self.addCleanup(environment.stop)
+        sdk = mock.patch("xllm._npu_runtime.find_spec", return_value=None)
+        sdk.start()
+        self.addCleanup(sdk.stop)
 
     def _make_binary(self, package_dir: Path, *, bundle: bool = True) -> Path:
         package_dir.mkdir(parents=True, exist_ok=True)
@@ -438,6 +441,67 @@ class NpuRuntimeTest(unittest.TestCase):
         child_environment = json.loads((log_dir / "node_1.log").read_text(encoding="utf-8"))
         self._assert_bundle_environment(binary.parent)
         self.assertEqual(child_environment, dict(os.environ))
+
+    def test_mindiesd_vendor_registration_is_inherited_before_worker_startup(self) -> None:
+        for selection in (None, "", "mindiesd", "npu.mindiesd.laser_attention"):
+            for bundle in (False, True):
+                with self.subTest(selection=selection, bundle=bundle), mock.patch.dict(os.environ):
+                    binary = self._make_binary(self.root / f"{selection}-{bundle}", bundle=bundle)
+                    if selection is not None:
+                        os.environ["XLLM_KERNEL_OVERRIDE_LASER_ATTENTION"] = selection
+
+                    def register_sdk(name: str) -> None:
+                        self.assertEqual(name, "mindiesd")
+                        os.environ["ASCEND_CUSTOM_OPP_PATH"] = (
+                            f"/mindiesd/vendor:{os.environ['ASCEND_CUSTOM_OPP_PATH']}"
+                        )
+
+                    log_dir = self.root / f"logs-{selection}-{bundle}"
+                    with (
+                        mock.patch("xllm._npu_runtime.find_spec", return_value=object()),
+                        mock.patch("xllm._npu_runtime.import_module", side_effect=register_sdk),
+                    ):
+                        server = launch_server._start_process([str(binary)], rank=0, log_dir=str(log_dir))
+                    try:
+                        self.assertEqual(server.process.wait(timeout=10), 0)
+                    finally:
+                        launch_server._close_logs([server])
+                    inherited = json.loads((log_dir / "node_0.log").read_text())
+                    self.assertEqual(
+                        inherited["ASCEND_CUSTOM_OPP_PATH"].split(":"),
+                        [
+                            "/mindiesd/vendor",
+                            *([str(binary.parent / "opp/vendors/custom_xllm_math")] if bundle else []),
+                            "/external/vendor",
+                        ],
+                    )
+
+    def test_ascendc_override_does_not_register_mindiesd(self) -> None:
+        binary = self._make_binary(self.root / "installed")
+        for selection in ("ascendc", "npu.ascendc.laser_attention"):
+            with self.subTest(selection=selection), mock.patch.dict(os.environ):
+                os.environ["XLLM_KERNEL_OVERRIDE_LASER_ATTENTION"] = selection
+                with (
+                    mock.patch("xllm._npu_runtime.find_spec", return_value=object()),
+                    mock.patch("xllm._npu_runtime.import_module") as load,
+                ):
+                    configure_npu_runtime(str(binary))
+                load.assert_not_called()
+
+    def test_unloadable_default_or_selected_sdk_fails_before_starting_a_worker(self) -> None:
+        binary = self._make_binary(self.root / "installed")
+        for selection in (None, "mindiesd"):
+            with self.subTest(selection=selection), mock.patch.dict(os.environ):
+                if selection is not None:
+                    os.environ["XLLM_KERNEL_OVERRIDE_LASER_ATTENTION"] = selection
+                with (
+                    mock.patch("xllm._npu_runtime.find_spec", return_value=object()),
+                    mock.patch("xllm._npu_runtime.import_module", side_effect=ModuleNotFoundError("mindiesd")),
+                    mock.patch.object(launch_server.subprocess, "Popen") as start,
+                    self.assertRaises(ModuleNotFoundError),
+                ):
+                    launch_server._start_process([str(binary)], rank=0, log_dir=None)
+                start.assert_not_called()
 
     def test_source_launcher_uses_installed_binary_bundle(self) -> None:
         install_root = self.root / "site-packages"

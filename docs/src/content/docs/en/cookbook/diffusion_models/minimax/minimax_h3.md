@@ -147,6 +147,32 @@ This option provides dense, non-causal attention. It does not add support for
 external attention masks, dropout or grouped-query attention. The model and
 request limitations below still apply.
 
+### MindIE-SD backend
+
+Images built from this repository's A2/A3 Dockerfiles include MindIE-SD 3.3.1.
+The Python pipeline uses MindIE-SD by default when Laser is enabled; no backend
+environment override is needed.
+
+The Python launcher and offline API import the SDK before NPU initialization, so
+CANN can register its custom operators.
+If your application initializes NPUs itself, import `mindiesd` before calling
+`torch.npu.set_device` or `torch.npu.init`.
+
+The backend protects the SDK's FP16 workspace range internally. Keep the
+original model inputs and attention scale.
+
+Keep `--model_impl=python --dit_laser_attention_enabled=true`. This selects
+MindIE-SD's manual Laser implementation in BNSD layout independently of
+`MINDIE_SD_FA_TYPE`; the SDK owns short-sequence and platform dispatch.
+The original Ascend-C backend remains available. To select it, set
+`XLLM_KERNEL_OVERRIDE_LASER_ATTENTION=ascendc` before launching xLLM or importing
+its native extension. Execution errors propagate.
+
+The MindIE-SD 3.3.1 Laser path on 910B converts V to FP16 and returns attention
+in the query dtype. Its intermediate precision differs from the original
+Ascend-C backend. Output-head and video VAE precision are separate settings; retain
+`--dit_minimax_h3_video_vae_fp16=false` for FP32 video VAE decoding.
+
 ## Generate video and audio
 
 Run this request from the directory containing `conditioning.pt`. The client

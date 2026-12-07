@@ -21,6 +21,12 @@ OPERATION = Operation(
             requires=("torch_npu",),
             implementations=("npu.ascendc.laser_attention",),
         ),
+        BackendModule(
+            module="xllm_kernel.ops.attention.laser.mindiesd",
+            platform=PlatformEnum.NPU,
+            requires=("torch_npu", "mindiesd"),
+            implementations=("npu.mindiesd.laser_attention",),
+        ),
     ),
 )
 OPERATIONS = (OPERATION,)
