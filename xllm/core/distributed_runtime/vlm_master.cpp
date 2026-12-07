@@ -286,7 +286,7 @@ VLMMaster::VLMMaster(const Options& options)
       .nnodes(options_.nnodes())
       .dp_size(options_.dp_size())
       .cp_size(options_.cp_size())
-      .kv_split_size(ParallelConfig::get_instance().kv_split_size_effective())
+      .kv_split_size(options_.kv_split_size_effective())
       .enable_mix_batch(scheduler_config.enable_mix_batch())
       .prefill_scheduling_memory_usage_threshold(
           scheduler_config.prefill_scheduling_memory_usage_threshold())

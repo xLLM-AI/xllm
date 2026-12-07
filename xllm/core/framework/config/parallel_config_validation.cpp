@@ -20,7 +20,6 @@ limitations under the License.
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/load_config.h"
 #include "core/framework/config/model_config.h"
-#include "core/framework/config/parallel_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/model/model_type.h"
 #include "core/framework/parallel_state/parallel_topology.h"
@@ -36,8 +35,7 @@ std::optional<std::string> validate_context_parallel_config(
   const int32_t global_world_size = options.nnodes();
   const int32_t cp_size = options.cp_size();
   const int32_t dp_size = options.dp_size();
-  const int32_t kv_split =
-      ParallelConfig::get_instance().kv_split_size_effective();
+  const int32_t kv_split = options.kv_split_size_effective();
 
   if (cp_size == 1) {
     if (!Platform::is_npu() || kv_split == 1) {

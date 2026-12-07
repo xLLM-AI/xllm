@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <gtest/gtest.h>
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -124,17 +125,42 @@ TEST_P(RuntimeOptionsCreatorTest, PreservesDisaggregatedPdIdentity) {
 
 TEST_P(RuntimeOptionsCreatorTest, UsesResolvedConfigAtConstruction) {
   ModelConfig::get_instance().model_impl("python");
-  ParallelConfig::get_instance()
-      .kv_split_size(2)
-      .layerwise_split_size(4)
-      .enable_mm_encoder_dp(true);
+  ParallelConfig::get_instance().layerwise_split_size(4).enable_mm_encoder_dp(
+      true);
   const runtime::Options actual = create_runtime_options(options_, {});
   ModelConfig::get_instance().model_impl("");
 
   EXPECT_EQ(actual.model_impl(), "python");
-  EXPECT_EQ(actual.kv_split_size(), 2);
   EXPECT_EQ(actual.layerwise_split_size(), 4);
   EXPECT_TRUE(actual.enable_mm_encoder_dp());
+}
+
+TEST_P(RuntimeOptionsCreatorTest, KvSplitUsesIndependentInstanceSnapshots) {
+  ParallelConfig& config = ParallelConfig::get_instance();
+  for (const int32_t kv_split_size : {0, 1, 2}) {
+    SCOPED_TRACE(kv_split_size);
+    config.kv_split_size(/*value=*/8).cp_size(/*value=*/8);
+    options_.kv_split_size(kv_split_size).cp_size(/*value=*/4);
+    const runtime::Options first = create_runtime_options(options_, {});
+
+    config.kv_split_size(/*value=*/2).cp_size(/*value=*/2);
+    options_.kv_split_size(/*value=*/4).cp_size(/*value=*/8);
+    const runtime::Options second = create_runtime_options(options_, {});
+
+    options_.kv_split_size(/*value=*/1).cp_size(/*value=*/1);
+    config.kv_split_size(/*value=*/16).cp_size(/*value=*/16);
+
+    EXPECT_EQ(first.kv_split_size(), kv_split_size);
+    EXPECT_EQ(first.cp_size(), 4);
+    EXPECT_EQ(second.kv_split_size(), 4);
+    EXPECT_EQ(second.cp_size(), 8);
+  }
+
+  Options default_options;
+  default_options.backend(GetParam()).cp_size(/*value=*/4);
+  const runtime::Options defaults = create_runtime_options(default_options, {});
+  EXPECT_EQ(defaults.kv_split_size(), 1);
+  EXPECT_EQ(defaults.cp_size(), 4);
 }
 
 TEST_P(RuntimeOptionsCreatorTest,

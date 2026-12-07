@@ -2257,6 +2257,7 @@ TEST_P(DcpIndexerEstimationTest, RuntimeDtypeControlsCapacityAndScaleLayout) {
   Options ordinary_options;
   ordinary_options.block_size(/*value=*/16)
       .indexer_cache_dtype(/*value=*/"auto")
+      .kv_split_size(GetParam())
       .cp_size(/*value=*/4);
   Options quantized_options = ordinary_options;
   quantized_options.indexer_cache_dtype(/*value=*/"int8");
@@ -2268,14 +2269,12 @@ TEST_P(DcpIndexerEstimationTest, RuntimeDtypeControlsCapacityAndScaleLayout) {
   for (const bool global_quantized : {false, true}) {
     SCOPED_TRACE(global_quantized);
     config.indexer_cache_dtype(global_quantized ? "auto" : "int8");
-    runtime::Options ordinary_runtime =
-        create_runtime_options(ordinary_options, {});
-    ordinary_runtime.kv_split_size(GetParam());
-    runtime::Options quantized_runtime =
-        create_runtime_options(quantized_options, {});
-    quantized_runtime.kv_split_size(GetParam());
-    config.indexer_cache_dtype(global_quantized ? "int8" : "auto");
     ParallelConfig::get_instance().kv_split_size(8).cp_size(8);
+    const runtime::Options ordinary_runtime =
+        create_runtime_options(ordinary_options, {});
+    const runtime::Options quantized_runtime =
+        create_runtime_options(quantized_options, {});
+    config.indexer_cache_dtype(global_quantized ? "int8" : "auto");
     const KVCacheCapacity ordinary =
         KVCacheEstimator(model_args).estimate(ordinary_runtime, context);
     const KVCacheCapacity quantized =

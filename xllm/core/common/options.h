@@ -172,6 +172,13 @@ class Options {
 
   PROPERTY(int32_t, cp_size) = 1;
 
+  // KV-cache shard width; 0 follows cp_size, 1 disables sharding.
+  PROPERTY(int32_t, kv_split_size) = 1;
+
+  [[nodiscard]] int32_t kv_split_size_effective() const noexcept {
+    return kv_split_size_ > 0 ? kv_split_size_ : cp_size_;
+  }
+
   PROPERTY(int32_t, ep_size) = 1;
 
   PROPERTY(int32_t, tp_size) = 1;
