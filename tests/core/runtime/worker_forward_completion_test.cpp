@@ -38,9 +38,12 @@ limitations under the License.
 #include "core/kv_cache/layout/kv_cache_capacity.h"
 #include "core/kv_cache/layout/kv_cache_shape.h"
 #include "core/kv_cache/transfer/kv_transfer.h"
+#include "core/layers/common/attention_metadata.h"
+#include "core/layers/common/attention_metadata_builder.h"
 #include "core/platform/device.h"
 #include "core/platform/npu/npu_layer_synchronizer.h"
 #include "core/runtime/llm_worker_impl.h"
+#include "core/runtime/speculative_worker_impl.h"
 #include "core/runtime/vlm_worker_impl.h"
 #include "models/model_registry.h"
 
@@ -231,6 +234,60 @@ class PushTestWorker final : public Worker {
 };
 
 enum class WorkerKind : int8_t { LLM, VLM };
+
+TEST(SpeculativeInputPaddingTest,
+     IdleBlockTargetsRetainGraphCompatibleVerificationMetadata) {
+  const auto verify_padding = []<typename Worker, typename Input>(
+                                  const std::string& backend,
+                                  const std::string& algorithm) {
+    const torch::Device device(torch::kPrivateUse1, /*index=*/0);
+    ParallelArgs parallel_args(
+        /*rank=*/0, /*world_size=*/2, /*process_group=*/nullptr);
+    parallel_args.dp_size(2);
+    runtime::Options options;
+    options.backend(backend)
+        .model_impl("python")
+        .enable_graph(true)
+        .speculative_algorithm(algorithm)
+        .num_speculative_tokens(7)
+        .block_size(128);
+    Worker worker(parallel_args, device, options);
+    ModelArgs args;
+    args.layer_types({"linear_attention", "full_attention"});
+    worker.context_ = ModelContext(parallel_args,
+                                   args,
+                                   QuantArgs{},
+                                   torch::TensorOptions().device(device));
+    worker.context_.set_model_impl("python");
+    Input input;
+    input.token_ids = torch::empty(
+        {0}, torch::TensorOptions().dtype(torch::kInt32).device(device));
+    input.positions = torch::empty_like(input.token_ids);
+    input.input_params.meta.batch_forward_type = BatchForwardType::DECODE;
+    input.input_params.parallel.dp_global_token_nums = {0, 8};
+    input.input_params.parallel.dp_is_decode = {1, 1};
+
+    prepare_dummy_input(input, worker);
+    const auto metadata = layer::AttentionMetadataBuilder::build(
+        ModelParamsView(input.input_params), /*enable_mla=*/false);
+    EXPECT_TRUE(metadata.batch_forward_type.is_decode());
+    EXPECT_EQ(input.input_params.meta.num_sequences, 0);
+    EXPECT_EQ(input.token_ids.numel(), 8);
+    ASSERT_TRUE(metadata.expanded_decode.block_table.defined());
+    EXPECT_EQ(metadata.expanded_decode.block_table.size(/*dim=*/0), 8);
+    EXPECT_TRUE(torch::equal(metadata.expanded_decode.kv_seq_lens_host,
+                             torch::arange(
+                                 /*start=*/1, /*end=*/9, torch::kInt32)));
+    EXPECT_TRUE(torch::all(metadata.slot_mapping == -1).item<bool>());
+  };
+  for (const std::string algorithm : {"DFlash2", "DSpark"}) {
+    SCOPED_TRACE(algorithm);
+    verify_padding.template operator()<LLMWorkerImpl, LlmForwardInput>(
+        "llm", algorithm);
+    verify_padding.template operator()<VLMWorkerImpl, VlmForwardInput>(
+        "vlm", algorithm);
+  }
+}
 
 using CompletionCase = std::tuple<WorkerKind, ForwardCompletion, bool>;
 
