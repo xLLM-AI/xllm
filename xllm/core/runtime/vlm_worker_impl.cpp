@@ -176,7 +176,8 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
   }
 
   if (!model_output.hidden_states.defined()) {
-    return make_transfer_failure_output(wait_kv_push());
+    wait_kv_push();
+    return std::nullopt;
   }
   ForwardOutput output;
   output.mtp_topk_state = std::move(model_output.mtp_topk_state);
