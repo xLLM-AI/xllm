@@ -150,11 +150,9 @@ request limitations below still apply.
 ### Optional MindIE-SD backend
 
 Images built from this repository's A2/A3 Dockerfiles include MindIE-SD 3.3.1.
-For the Python pipeline, install it only if missing from your matching
-Torch/torch_npu and CANN environment, then select it before starting the workers:
+For the Python pipeline, select the backend before starting the workers:
 
 ```bash
-python -m pip install --no-deps mindiesd==3.3.1
 export XLLM_KERNEL_OVERRIDE_LASER_ATTENTION=mindiesd
 ```
 
