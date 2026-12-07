@@ -6,7 +6,7 @@ from xllm_kernel.registry import register_kernel
 
 if current_platform.is_npu():
     from xllm_kernel.ops.engram import TRITON_OPERATIONS
-    from xllm_kernel.ops.engram._triton.engram import (
+    from xllm_kernel.ops.engram._triton.deepseek_v41_engram import (
         engram_gate,
         hash_rows,
         lookup_int8,

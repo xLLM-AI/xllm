@@ -18,9 +18,7 @@ from tilelang.cache import get_cache_dir
 from xllm_kernel.ops.attention.dsv41._tilelang import (
     c2_pool_norm as c2,
 )
-from xllm_kernel.ops.attention.dsv41._tilelang import (
-    index_key_transform as key,
-)
+from xllm_kernel.ops.attention.dsv41.indexer._tilelang import index_key_transform as key
 from xllm_kernel.ops.kv_cache._tilelang import deepseek_v41_swa_rope_cache as swa
 from xllm_kernel.ops.positional_encoding._tilelang import deepseek_v41_partial_rope as rope
 from xllm_kernel.ops.quantization._tilelang import deepseek_v41_index_query_quant as query
