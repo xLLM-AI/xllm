@@ -32,7 +32,7 @@ export MODEL_DIR="/path/to/DeepSeek-V4.1-Flash-1017-w8a8"
 
 Run the following in the same shell. The launcher starts 16 local ranks and assigns ports 8000–8015. DP4 gives each group four tensor-parallel ranks. EP spans all 16 ranks.
 
-On A3 with CANN 9.3, `--enable_mega_moe=true` selects CANN MegaMoE for the target. The kernel can compute the routed and shared experts together, including the W4A8 checkpoint's INT4 routed weights and INT8 shared weights. With `--enable_mega_moe=false`, W8A8 can use `--enable_fused_mc2=1` for DispatchFFNCombine.
+On A3 with CANN 9.3, `--enable_mega_moe=true` selects CANN MegaMoE for the target. The kernel can compute the routed and shared experts together, including the W4A8 checkpoint's INT4 routed weights and INT8 shared weights. For W8A8, set `--enable_fused_mc2=1` to use DispatchFFNCombine in the embedded draft. With `--enable_mega_moe=false`, this flag also selects DispatchFFNCombine for the W8A8 target.
 
 ```bash
 export HCCL_OP_EXPANSION_MODE=AIV
@@ -53,7 +53,7 @@ xllm serve "$MODEL_DIR" \
   --enable_mega_moe=true --enable_fused_mc2=0 --enable_engram_host_offload=true \
   --kv_cache_dtype=auto --indexer_cache_dtype=int8 --block_size=128 \
   --max_memory_utilization=0.90 --max_cache_size=2147483648 \
-  --max_tokens_per_batch=16384 --max_tokens_per_chunk_for_prefill=4096 \
+  --max_tokens_per_batch=8192 --max_tokens_per_chunk_for_prefill=4096 \
   --max_seqs_per_batch=64 --max_concurrent_requests=32 \
   --enable_chunked_prefill=true --enable_mix_batch=false --enable_prefill_piecewise_graph=false \
   --enable_prefix_cache=true --enable_swa_bounded_replay=true

@@ -32,7 +32,7 @@ export MODEL_DIR="/path/to/DeepSeek-V4.1-Flash-1017-w8a8"
 
 在同一个终端执行以下命令。启动器在本机拉起 16 个 rank，使用 8000–8015 端口。DP4 下每组有 4 个张量并行 rank，EP 跨全部 16 个 rank。
 
-在使用 CANN 9.3 的 A3 上，`--enable_mega_moe=true` 为 target 启用 CANN MegaMoE，可在同一次调用中计算 routed 和 shared expert，包括 W4A8 权重中的 INT4 routed expert 和 INT8 shared expert。关闭 `--enable_mega_moe` 时，W8A8 可用 `--enable_fused_mc2=1` 选择 DispatchFFNCombine。
+在使用 CANN 9.3 的 A3 上，`--enable_mega_moe=true` 为 target 启用 CANN MegaMoE，可在同一次调用中计算 routed 和 shared expert，包括 W4A8 权重中的 INT4 routed expert 和 INT8 shared expert。部署 W8A8 时，将 `--enable_fused_mc2` 设置为 `1`，让内置 draft 使用 DispatchFFNCombine。关闭 `--enable_mega_moe` 时，该参数也会为 W8A8 target 选择 DispatchFFNCombine。
 
 ```bash
 export HCCL_OP_EXPANSION_MODE=AIV
@@ -53,7 +53,7 @@ xllm serve "$MODEL_DIR" \
   --enable_mega_moe=true --enable_fused_mc2=0 --enable_engram_host_offload=true \
   --kv_cache_dtype=auto --indexer_cache_dtype=int8 --block_size=128 \
   --max_memory_utilization=0.90 --max_cache_size=2147483648 \
-  --max_tokens_per_batch=16384 --max_tokens_per_chunk_for_prefill=4096 \
+  --max_tokens_per_batch=8192 --max_tokens_per_chunk_for_prefill=4096 \
   --max_seqs_per_batch=64 --max_concurrent_requests=32 \
   --enable_chunked_prefill=true --enable_mix_batch=false --enable_prefill_piecewise_graph=false \
   --enable_prefix_cache=true --enable_swa_bounded_replay=true
