@@ -19,11 +19,17 @@ if (os.environ.get("XLLM_KERNEL_OVERRIDE_LASER_ATTENTION") or "mindiesd") in (
     import mindiesd  # noqa: F401
 
 from xllm_kernel import initialize
+from xllm_kernel.ops.attention.dsv41 import ASCENDC_OPERATIONS as V41_ASCENDC_OPERATIONS
+from xllm_kernel.ops.attention.dsv41 import TILELANG_OPERATIONS as V41_TILELANG_OPERATIONS
+from xllm_kernel.ops.attention.dsv41 import TRITON_OPERATIONS as V41_TRITON_OPERATIONS
 from xllm_kernel.ops.attention.gdn.mega import has_mega_gdn_mtp_decode_varlen
 from xllm_kernel.ops.attention.mla import has_mla_preprocess_v2
 from xllm_kernel.ops.collectives import HCCL_OPERATIONS, has_matmul_reduce_scatter
+from xllm_kernel.ops.engram import OPERATIONS as ENGRAM_OPERATIONS
 from xllm_kernel.ops.gemm import has_grouped_matmul_out
+from xllm_kernel.ops.hyper_connection import has_hc_pre_delayed
 from xllm_kernel.ops.moe import FUSED_MOE_GMM1_OPERATIONS, has_fused_moe_gmm1
+from xllm_kernel.ops.normalization import has_rms_norm_cast
 
 
 @pytest.fixture
@@ -38,6 +44,7 @@ def _prepare_kernels() -> None:
         torch_npu.npu.set_device(int(os.environ["LOCAL_RANK"]))
     # Initialize CANN before kernel registration loads TileLang's TVM.
     torch_npu.npu.init()
+    v41_ascendc = V41_ASCENDC_OPERATIONS if torch_npu.npu.get_device_name().startswith("Ascend910_93") else ()
     initialize(
         device="npu",
         operations=(
@@ -46,6 +53,7 @@ def _prepare_kernels() -> None:
             "fused_add_gemma_rms_norm",
             "gemma_rms_norm",
             "rms_norm_gated",
+            *(("rms_norm_cast",) if has_rms_norm_cast() else ()),
             "inplace_partial_rotary_mul",
             "apply_rotary_embedding",
             "apply_qk_rotary",
@@ -55,6 +63,8 @@ def _prepare_kernels() -> None:
             "rms_norm_dynamic_quant",
             "hc_pre",
             "hc_post",
+            *(op.contract.operation for op in (*v41_ascendc, *V41_TRITON_OPERATIONS, *ENGRAM_OPERATIONS)),
+            *(("hc_pre_delayed",) if has_hc_pre_delayed() else ()),
             "fused_recurrent_gated_delta_rule",
             "fused_sigmoid_gating_delta_rule_update",
             "fused_qkvzba_split_reshape_cat",
@@ -95,6 +105,7 @@ def _prepare_kernels() -> None:
             *(
                 (
                     "shared_full_indices_out",
+                    *(op.contract.operation for op in V41_TILELANG_OPERATIONS),
                     "sfa_dcp_remap_out",
                     "split_qkv_rmsnorm_mrope",
                     "fused_gdn_gating",
