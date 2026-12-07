@@ -47,6 +47,7 @@ def _runner(
     enable_mega_moe_token_mask: bool = False,
     kv_capacity_mode: Literal["host", "device"] | None = None,
     max_capture_tokens: int | None = None,
+    fixed_dp_graph_layout: bool = False,
 ) -> DecodeAclGraphRunner:
     attention_backend = SimpleNamespace(page_size=4, is_mla=False, create_graph_block_tables=lambda *_: ())
     model = nn.Identity()
@@ -62,6 +63,7 @@ def _runner(
         enable_graph_mode_decode_no_padding=enable_graph_mode_decode_no_padding,
         enable_mega_moe_token_mask=enable_mega_moe_token_mask,
         kv_capacity_mode=kv_capacity_mode,
+        fixed_dp_graph_layout=fixed_dp_graph_layout,
     )
 
 
@@ -109,6 +111,57 @@ def _capacity_metadata(rows: int, kv_length: int = 1, query_width: int = 1, page
             kv_seq_lens_host_values=metadata.kv_seq_lens_host_values,
         )
     return metadata
+
+
+def test_fixed_dp_verify_reuses_capture_when_a_rank_becomes_empty() -> None:
+    runner = _runner(max_batch=32, dp_size=2, num_decode_tokens_per_req=6, fixed_dp_graph_layout=True)
+
+    def capture(*_args: object, graph_key: tuple[object, ...], **_kwargs: object) -> None:
+        runner._graphs[graph_key] = AclGraphEntry()
+
+    keys = []
+    with (
+        patch("xllm.python.model_executor.runners.decode_acl_graph.dist.is_initialized", return_value=True),
+        patch("xllm.python.distributed.all_gather") as gather,
+        patch("xllm.python.distributed.all_reduce_") as reduce,
+        patch.object(runner, "_prepare_graph_entry", side_effect=capture) as prepare,
+    ):
+        for rows, is_dummy in ((12, False), (6, True), (12, False)):
+            metadata = _capacity_metadata(rows, kv_length=1 if is_dummy else 8)
+            metadata.num_requests = rows // 6
+            metadata.is_dummy = is_dummy
+            metadata.q_seq_lens_host = torch.ones(rows, dtype=torch.int32)
+            metadata.q_cu_seq_lens = torch.arange(1, rows + 1, dtype=torch.int32)
+            metadata.dp_execution_token_counts = (rows, 12)
+            metadata.dp_is_decode = (1, 1)
+            tokens = torch.arange(rows, dtype=torch.int32)
+            prepared = runner.prepare_execution(tokens, metadata)
+            assert prepared is not None
+            keys.append(runner.warmup(tokens, tokens, metadata, preparation=prepared))
+            runner._synchronize_dp_graph_execute(tokens)
+        assert prepare.call_count == 1
+        gather.assert_not_called()
+        reduce.assert_not_called()
+    assert keys[0] == keys[1] == keys[2]
+
+
+def test_target_graph_key_is_independent_of_kv_length_with_device_lengths() -> None:
+    runner = _runner(max_batch=32, max_model_len=32, dp_size=2, fixed_dp_graph_layout=True)
+    backend = cast("SimpleNamespace", runner.attention_backend)
+    backend.uses_full_kv_graph_tables = True
+    backend.graph_token_capacity_granularity = 8
+    tokens = torch.arange(6, dtype=torch.int32)
+    keys = []
+    for kv_length in (8, 24):
+        metadata = _capacity_metadata(6, kv_length=kv_length)
+        metadata.dp_execution_token_counts = (6, 6)
+        metadata.dp_is_decode = (1, 1)
+        metadata.dp_global_kv_max_seq_lens = (kv_length, 1)
+        prepared = runner.prepare_execution(tokens, metadata)
+        assert prepared is not None
+        keys.append(runner._resolve_graph_key(tokens, prepared, None, None))
+
+    assert keys[0] == keys[1]
 
 
 def test_shared_gdn_verify_admission_uses_bound_model_capability() -> None:
@@ -369,6 +422,54 @@ def _request_key(
     return runner._request_graph_key(input_ids, preparation)
 
 
+@pytest.mark.parametrize("phase", ["is_prefill", "is_chunked_prefill"])
+def test_non_causal_graph_rejects_prefill(phase: str) -> None:
+    runner = _non_causal_runner()
+    metadata = _non_causal_metadata(torch.zeros(1, 2, dtype=torch.int32))
+    tokens = torch.arange(2, dtype=torch.int32)
+    assert runner.prepare_execution(tokens, metadata) is not None
+    setattr(metadata, phase, True)
+    assert runner.prepare_execution(tokens, metadata) is None
+    assert not runner._graphs
+
+
+@pytest.mark.parametrize("width", [3, 5])
+def test_fixed_draft_graph_uses_configured_width_without_reading_query_lengths(width: int) -> None:
+    backend = _FakeNonCausalAttentionBackend()
+    runner = DecodeAclGraphRunner(
+        nn.Identity(),
+        backend,
+        torch.device("cpu"),
+        max_batch=2 * width,
+        max_model_len=16,
+        num_decode_tokens_per_req=width + 1,
+        private_swa_window=True,
+    )
+    table = torch.tensor([[2, 3], [5, 7]], dtype=torch.int32)
+    metadata = _non_causal_metadata(table, width)
+    metadata.block_table = None
+    metadata.slot_mapping = None
+    metadata.multi_block_tables = (table,)
+    # A meta tensor has a shape but cannot service item() or tolist().
+    metadata.q_seq_lens = torch.empty(2, dtype=torch.int32, device="meta")
+    metadata.q_cu_seq_lens_host_values = [width, 2 * width]
+    tokens = torch.arange(2 * width, dtype=torch.int32)
+
+    metadata.max_query_len = width - 1
+    assert runner.prepare_execution(tokens, metadata) is None
+    metadata.max_query_len = width
+    preparation = runner.prepare_execution(tokens, metadata)
+    assert preparation is not None
+    assert preparation.metadata.block_table is table
+    assert preparation.padded_batch_size == tokens.numel()
+    assert runner.prepare_execution(tokens[:-1], metadata) is None
+    entry = runner._allocate_entry(tokens, preparation)
+    runner._fill_entry(entry, tokens, tokens, preparation.metadata, None, decode_metadata=None)
+    assert entry.static_metadata.block_table.tolist() == [[2, 3, 2, 3], [5, 7, 5, 7]]
+    assert entry.static_input_ids.numel() == 2 * width
+    assert entry.static_metadata.q_seq_lens.tolist() == [width, width]
+
+
 @pytest.mark.parametrize("dp_rank,sequence_count", [(0, 1), (1, 3)])
 def test_dspark_dp_graph_uses_group_wide_complete_blocks(dp_rank: int, sequence_count: int) -> None:
     runner = _non_causal_runner(max_sequences=8, dp_size=2, dp_rank=dp_rank)
@@ -621,7 +722,6 @@ def test_dspark_graph_capacity_does_not_use_model_maximum() -> None:
     runner.max_model_len = 1_048_576
     runner.attention_backend.logical_page_size = 128
     input_ids = torch.arange(2, dtype=torch.int32)
-    positions = input_ids.clone()
     metadata = _non_causal_metadata(torch.zeros(1, 128, dtype=torch.int32))
     metadata.kv_seq_lens.fill_(15 * 128)
     metadata.kv_seq_lens_host_values = [15 * 128]
@@ -1375,9 +1475,14 @@ def test_capture_preserves_live_state_until_first_replay(
         assert metadata.num_accepted_tokens.tolist() == [width, 1]
 
 
-@pytest.mark.parametrize("dp_size", [1, 2])
-def test_fill_entry_refreshes_mega_moe_mask_in_place(dp_size: int) -> None:
-    runner = _runner(max_batch=8 * dp_size, dp_size=dp_size, enable_mega_moe_token_mask=True)
+@pytest.mark.parametrize(("dp_size", "fixed_layout"), [(1, False), (2, False), (2, True)])
+def test_fill_entry_refreshes_mega_moe_mask_in_place(dp_size: int, fixed_layout: bool) -> None:
+    runner = _runner(
+        max_batch=8 * dp_size,
+        dp_size=dp_size,
+        enable_mega_moe_token_mask=True,
+        fixed_dp_graph_layout=fixed_layout,
+    )
     input_ids = torch.arange(4, dtype=torch.int32)
     positions = torch.arange(4, dtype=torch.int32)
     metadata = _metadata(torch.arange(4, dtype=torch.int32))
@@ -1391,8 +1496,9 @@ def test_fill_entry_refreshes_mega_moe_mask_in_place(dp_size: int) -> None:
         "xllm.python.model_executor.runners.decode_acl_graph.kernels.update_decode_graph_metadata",
         create=True,
     ):
-        for remote_count in (3, 1):
-            metadata.dp_execution_token_counts = (4, remote_count)[:dp_size]
+        for remote_count in (3, 0):
+            metadata.dp_execution_token_counts = (4, max(1, remote_count))[:dp_size]
+            metadata.raw_dp_execution_token_counts = (4, remote_count)[:dp_size]
             runner._fill_entry(
                 entry,
                 input_ids,
@@ -1403,7 +1509,8 @@ def test_fill_entry_refreshes_mega_moe_mask_in_place(dp_size: int) -> None:
             )
             expected = [True] * 4 + [False] * 4
             if dp_size == 2:
-                expected += [True] * remote_count + [False] * (8 - remote_count)
+                active = remote_count if fixed_layout else max(1, remote_count)
+                expected += [True] * active + [False] * (8 - active)
             assert mask.tolist() == expected
             assert entry.static_metadata.mega_moe_token_mask.data_ptr() == data_ptr
 
@@ -1870,6 +1977,19 @@ def test_capture_token_limit_bounds_graph_admission() -> None:
         for rows, expected in ((8, True), (16, True), (24, False)):
             metadata = _metadata(torch.arange(rows, dtype=torch.int32))
             assert (runner.prepare_execution(torch.arange(rows), metadata) is not None) is expected
+
+
+def test_loaded_mc2_window_bounds_request_graph_on_all_dp_ranks() -> None:
+    # At width five the larger DP group's five requests round up to eight (40 token rows).
+    runner = _non_causal_runner(max_sequences=64, dp_size=2)
+    small_rank = _non_causal_metadata(torch.ones(1, 2, dtype=torch.int32), query_width=5)
+    small_rank.dp_is_decode = [True, True]
+    small_rank.dp_execution_token_counts = [5, 25]
+    tokens = torch.arange(5)
+    for limit, admitted in ((40, True), (39, False)):
+        runner.model.graph_capture_token_limit = limit
+        runner.bind_layer_caches([])
+        assert (runner.prepare_execution(tokens, small_rank) is not None) is admitted
 
 
 def test_decode_rejects_mismatched_linear_state_indices_without_cache_probe() -> None:

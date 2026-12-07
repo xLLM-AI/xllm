@@ -34,6 +34,7 @@ limitations under the License.
 
 #include "core/common/metrics.h"
 #include "core/framework/batch/shared_kv_mapping_tracker.h"
+#include "core/framework/config/kv_cache_config.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/model/model_params_view.h"
 #include "core/framework/multimodal/mm_visitor.h"
@@ -80,6 +81,10 @@ ForwardInputBuilder::ForwardInputBuilder(
       thread_pool_(thread_pool),
       batch_id_(data.batch_id),
       shared_kv_mapping_tracker_(mapping_tracker) {
+  build_swa_replay_ = options_.build_execution_batch && args_ != nullptr &&
+                      !data.forward_type.is_decode() &&
+                      KVCacheConfig::get_instance().uses_swa_bounded_replay(
+                          args_->model_type());
   const size_t reserve_size = 1024;
   size_t token_reserve = 0;
   size_t block_reserve = 0;
@@ -262,6 +267,11 @@ void ForwardInputBuilder::process_sequences_multithreaded() {
       append(state_.num_scheduled_tokens, state.num_scheduled_tokens);
       append(state_.num_computed_tokens, state.num_computed_tokens);
       append(state_.is_prefilling, state.is_prefilling);
+      auto& replay = state_.swa_replay;
+      append(replay.encoder_starts, state.swa_replay.encoder_starts);
+      append(replay.encoder_ends, state.swa_replay.encoder_ends);
+      append(replay.engram_history, state.swa_replay.engram_history);
+      append(replay.decoder_starts, state.swa_replay.decoder_starts);
     }
     append(state_.new_token_slot_ids, state.new_token_slot_ids);
     const int32_t row_offset =
@@ -342,6 +352,29 @@ void ForwardInputBuilder::process_single_sequence(int32_t seq_index,
   }
   state.seq_lens.emplace_back(seq_len);
   state.q_seq_lens.emplace_back(q_seq_len);
+  if (build_swa_replay_) {
+    const auto start = kv_state.swa_replay_start();
+    const bool replay =
+        start.has_value() && n_kv_cache_tokens < kv_state.shared_tokens_num();
+    auto& input = state.swa_replay;
+    const uint32_t window = static_cast<uint32_t>(args_->sliding_window());
+    input.decoder_starts.push_back(
+        sequence->is_prefill_stage()
+            ? static_cast<int32_t>(n_tokens - std::min(n_tokens, window))
+            : -1);
+    input.encoder_starts.push_back(replay ? static_cast<int32_t>(*start) : -1);
+    input.encoder_ends.push_back(
+        replay ? static_cast<int32_t>(kv_state.shared_tokens_num()) : 0);
+    if (!args_->engram_layer_ids().empty()) {
+      const auto token_ids = sequence->tokens();
+      const int32_t width = args_->engram_max_ngram_size() - 1;
+      for (int32_t shift = width; shift > 0; --shift) {
+        const int64_t pos = static_cast<int64_t>(n_kv_cache_tokens) - shift;
+        input.engram_history.push_back(replay && pos >= 0 ? token_ids[pos]
+                                                          : -1);
+      }
+    }
+  }
   MMData& mm_data = sequence->mutable_mm_data();
   if (sequence->stage() != SequenceStage::DECODE && mm_data.valid()) {
     UpdateMMItemScheduleStateVisitor visitor(
@@ -579,13 +612,17 @@ void ForwardInputBuilder::setup_kv_cache_info(Sequence* sequence,
       }
     }
   }
-  std::array<Slice<Block>, kMultiBlockExportOrder.size()> grouped_blocks;
+  std::array<Slice<Block>, kMultiBlockExportOrder.size() + 1> grouped_blocks;
   size_t group_count = 0;
   for (const BlockType type : kMultiBlockExportOrder) {
     const auto group = kv_state.blocks(type);
     if (!group.empty()) {
       grouped_blocks[group_count++] = group;
     }
+  }
+  if (const auto window = kv_state.request_local_window_blocks();
+      !window.empty()) {
+    grouped_blocks[group_count++] = window;
   }
   if (group_count != 0) {
     if (state.multi_block_tables.empty()) {
@@ -707,6 +744,15 @@ Input ForwardInputBuilder::build_forward_input() {
         static_cast<int64_t>(state_.flatten_tokens_vec.size());
     execution_batch.num_computed_tokens = std::move(state_.num_computed_tokens);
     execution_batch.is_prefilling = std::move(state_.is_prefilling);
+    auto& replay = state_.swa_replay;
+    if (std::none_of(replay.encoder_starts.begin(),
+                     replay.encoder_starts.end(),
+                     [](int32_t start) { return start >= 0; })) {
+      replay.encoder_starts.clear();
+      replay.encoder_ends.clear();
+      replay.engram_history.clear();
+    }
+    execution_batch.swa_replay = std::move(replay);
   }
   input_params.attention.device.kv_seq_lens = make_cpu_tensor(state_.seq_lens);
   input_params.attention.device.kv_cache_tokens_nums =

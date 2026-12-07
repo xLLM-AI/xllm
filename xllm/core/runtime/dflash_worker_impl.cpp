@@ -42,6 +42,7 @@ limitations under the License.
 #include "core/framework/batch/decode_input_builder.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/model/aux_hidden_capture.h"
+#include "core/framework/model/model_type.h"
 #include "core/framework/model/seq_lens.h"
 #include "core/framework/speculative/draft_extend_input.h"
 #include "core/util/tensor_helper.h"
@@ -103,11 +104,16 @@ bool DFlashWorkerImpl<TargetInput>::prepare_draft_metadata(
       !params.multi_block_tables.empty() ||
       (meta.num_sequences == 0 && !draft_impl_->kv_caches().empty() &&
        draft_impl_->kv_caches().front().get_swa_cache().defined());
-  meta.q_max_seq_len = grouped_kv ? 1 : num_decode_tokens_per_req;
-  if (grouped_kv) {
+  const bool private_swa_draft =
+      draft_impl_->context_.get_model_args().model_type() ==
+      kDeepseekV41DSparkModelType;
+  // The private SWA graph consumes one table row for the entire draft block.
+  if (grouped_kv && !private_swa_draft) {
+    meta.q_max_seq_len = 1;
     meta.actual_num_sequences *= num_decode_tokens_per_req;
     return false;
   }
+  meta.q_max_seq_len = num_decode_tokens_per_req;
   return prepare_draft_padding_tokens(query_input);
 }
 
@@ -569,6 +575,10 @@ void DFlashWorkerImpl<TargetInput>::prepare_validate_inputs(
           ModelParamsView(input_params), options_.block_size());
     }
 #endif
+  } else {
+    // These scheduler placeholders are request rows. The non-recurrent
+    // target verifies physical token rows and does not consume linear state.
+    validate_input.input_params.clear_linear_attention_state();
   }
   validate_input.runtime.metadata_ready_event =
       prepare_stream_->record_event_or_sync();

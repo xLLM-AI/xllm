@@ -18,6 +18,7 @@ limitations under the License.
 #include <cstdint>
 #include <nlohmann/json_fwd.hpp>
 #include <string>
+#include <string_view>
 #include <utility>
 
 #include "core/common/macros.h"
@@ -42,6 +43,10 @@ class KVCacheConfig final {
   void initialize();
   void validate();
 
+  bool uses_swa_bounded_replay(std::string_view model_type) const {
+    return enable_swa_bounded_replay() && model_type == "deepseek_v41";
+  }
+
   [[nodiscard]] static const OptionCategory& option_category() {
     static const OptionCategory kOptionCategory = {
         "KV CACHE OPTIONS",
@@ -51,6 +56,7 @@ class KVCacheConfig final {
          "kv_cache_dtype",
          "indexer_cache_dtype",
          "enable_prefix_cache",
+         "enable_swa_bounded_replay",
          "kv_events_config",
          "enable_in_batch_prefix_cache",
          "max_linear_state_cache_slots",
@@ -75,6 +81,7 @@ class KVCacheConfig final {
   PROPERTY(std::string, indexer_cache_dtype) = "auto";
 
   PROPERTY(bool, enable_prefix_cache) = true;
+  PROPERTY(bool, enable_swa_bounded_replay) = true;
   PROPERTY(std::string, kv_events_config);
 
   PROPERTY(bool, enable_in_batch_prefix_cache) = false;

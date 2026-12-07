@@ -42,6 +42,7 @@ std::tuple<torch::Tensor, torch::Tensor> apply_npu_dispatch_ffn_combine(
     const std::string& group,
     int64_t max_output_size,
     double swiglu_limit,
+    int64_t world_size,
     const std::optional<torch::Tensor>& output,
     const std::optional<torch::Tensor>& expert_token_nums) {
   TORCH_CHECK(has_dispatch_ffn_combine(),
@@ -141,6 +142,7 @@ std::tuple<torch::Tensor, torch::Tensor> apply_npu_dispatch_ffn_combine(
                group_ptr,
                max_output_size,
                swiglu_limit,
+               world_size,
                out,
                expert_token_nums_out);
 

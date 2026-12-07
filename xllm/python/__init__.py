@@ -61,19 +61,28 @@ def initialize_runtime() -> None:
         _load_kernel_package().initialize(device="cuda", operations=operations)
         backend_name = "xllm.python.kernels_cuda"
     elif current_platform.is_npu():
+        import torch
+
         xllm_kernel = _load_kernel_package()
 
+        from xllm_kernel.ops.attention.dsv41 import ASCENDC_OPERATIONS as V41_ASCENDC_OPERATIONS
+        from xllm_kernel.ops.attention.dsv41 import TILELANG_OPERATIONS as V41_TILELANG_OPERATIONS
+        from xllm_kernel.ops.attention.dsv41 import TRITON_OPERATIONS as V41_TRITON_OPERATIONS
         from xllm_kernel.ops.attention.gdn.mega import has_mega_gdn_mtp_decode_varlen
         from xllm_kernel.ops.attention.mla import has_mla_preprocess_v2
         from xllm_kernel.ops.collectives import HCCL_OPERATIONS, has_matmul_reduce_scatter
+        from xllm_kernel.ops.engram import OPERATIONS as ENGRAM_OPERATIONS
         from xllm_kernel.ops.gemm import has_grouped_matmul_out
+        from xllm_kernel.ops.hyper_connection import has_hc_pre_delayed
         from xllm_kernel.ops.moe import (
             FUSED_MOE_GMM1_OPERATIONS,
             MOE_DISTRIBUTE_OPERATIONS,
+            has_dispatch_ffn_combine,
             has_fused_moe_gmm1,
             has_mega_moe,
             has_moe_distribute,
         )
+        from xllm_kernel.ops.normalization import has_rms_norm_cast
 
         from scripts.logger import logger
 
@@ -87,8 +96,22 @@ def initialize_runtime() -> None:
                 "fused_add_gemma_rms_norm",
                 "rms_norm_gated",
                 "rms_norm_dynamic_quant",
+                *(("rms_norm_cast",) if has_rms_norm_cast() else ()),
                 "hc_pre",
                 "hc_post",
+                *(op.contract.operation for op in (*V41_TRITON_OPERATIONS, *ENGRAM_OPERATIONS)),
+                *(
+                    (
+                        "sparse_flash_mla",
+                        "sparse_flash_mla_metadata",
+                        *(op.contract.operation for op in V41_ASCENDC_OPERATIONS),
+                    )
+                    # npu-smi can report only "910" on A3. Match the CSA2 worker
+                    # using the actual SoC name from the active Torch device.
+                    if torch.npu.get_device_name().startswith("Ascend910_93")
+                    else ()
+                ),
+                *(("hc_pre_delayed",) if has_hc_pre_delayed() else ()),
                 "l2_norm",
                 "matmul_ein_sum",
                 "matmul_ein_sum_out",
@@ -111,6 +134,7 @@ def initialize_runtime() -> None:
                 *(("grouped_matmul_out",) if has_grouped_matmul_out() else ()),
                 *(("mla_preprocess_v2",) if has_mla_preprocess_v2() else ()),
                 "dequant_swiglu_quant",
+                *(("dispatch_ffn_combine",) if has_dispatch_ffn_combine() else ()),
                 "moe_gating_top_k_hash",
                 "moe_gating_top_k_softmax",
                 "moe_gating_top_k",
@@ -149,6 +173,7 @@ def initialize_runtime() -> None:
                 *(
                     (
                         "shared_full_indices_out",
+                        *(op.contract.operation for op in V41_TILELANG_OPERATIONS),
                         "sfa_dcp_remap_out",
                         "split_qkv_rmsnorm_mrope",
                         "fused_gdn_gating",

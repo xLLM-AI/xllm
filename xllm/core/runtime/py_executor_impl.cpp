@@ -39,6 +39,7 @@ limitations under the License.
 #include "core/layers/common/attention_metadata.h"
 #include "core/layers/common/attention_metadata_builder.h"
 #include "core/platform/platform.h"
+#include "core/runtime/graph_execution_input.h"
 #include "core/runtime/py_attention_metadata.h"
 #include "core/util/pybind_helper.h"
 #include "models/llm/py_causal_lm.h"
@@ -194,7 +195,9 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
                                const runtime::Options& options)
     : py_causal_lm_(dynamic_cast<PyCausalLM*>(model)),
       device_(device),
-      enable_mla_(args.enable_mla()) {
+      enable_mla_(args.enable_mla()),
+      is_deepseek_v41_(is_deepseek_v41_family(args.model_type())),
+      is_deepseek_v41_draft_(args.model_type() == kDeepseekV41DSparkModelType) {
   CHECK(py_causal_lm_ != nullptr) << "PyExecutorImpl requires PyCausalLM";
   if (options.backend() == "vlm" && options.max_encoder_cache_size() > 0) {
     encoder_cache_ = std::make_unique<EncoderCache>(
@@ -216,6 +219,7 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
   py::dict executor_config =
       py_causal_lm_->model_config().attr(/*key=*/"copy")();
   executor_config["kv_cache_dtype"] = options.kv_cache_dtype();
+  executor_config["indexer_cache_dtype"] = options.indexer_cache_dtype();
   executor_config["enable_mega_moe"] = py_causal_lm_->has_mega_moe();
   executor_config["enable_graph"] = options.enable_graph();
   executor_config["enable_torch_compile"] = options.enable_torch_compile();
@@ -308,10 +312,43 @@ std::optional<bool> PyExecutorImpl::write_context_kv(
   py::gil_scoped_acquire gil;
   PyCausalLM::set_active_instance(py_causal_lm_);
   bind_kv_caches(kv_caches);
+  torch::Tensor context_hidden = target_hidden;
+  torch::Tensor context_positions = positions;
+  torch::Tensor context_slots = slots;
+  const auto& replay_starts =
+      params.meta.execution_batch.swa_replay.decoder_starts;
+  if (is_deepseek_v41_draft_ && !replay_starts.empty() &&
+      !params.meta.batch_forward_type.is_decode()) {
+    const auto& query_lengths = params.attention.host.q_seq_lens;
+    const auto& kv_lengths = params.attention.host.kv_seq_lens;
+    CHECK_EQ(query_lengths.size(), replay_starts.size());
+    CHECK_EQ(kv_lengths.size(), replay_starts.size());
+    std::vector<int64_t> tail_rows;
+    int64_t end = 0;
+    for (size_t seq = 0; seq < replay_starts.size(); ++seq) {
+      end += query_lengths[seq];
+      const int32_t keep = std::clamp(
+          kv_lengths[seq] - replay_starts[seq], 0, query_lengths[seq]);
+      for (int64_t row = end - keep; row < end; ++row) {
+        tail_rows.emplace_back(row);
+      }
+    }
+    CHECK_EQ(end, positions.numel());
+    if (tail_rows.empty()) {
+      return true;
+    }
+    if (tail_rows.size() != static_cast<size_t>(end)) {
+      const torch::Tensor rows =
+          torch::tensor(tail_rows, torch::kLong).to(positions.device());
+      context_hidden = target_hidden.index_select(0, rows);
+      context_positions = positions.index_select(0, rows);
+      context_slots = slots.index_select(0, rows);
+    }
+  }
   py::object output = py_executor_.attr(/*key=*/"write_context_kv")(
-      target_hidden,
-      positions,
-      slots,
+      context_hidden,
+      context_positions,
+      context_slots,
       py_layer_synchronizer(params),
       params.meta.batch_forward_type.is_decode());
   return output.cast<bool>();
@@ -334,8 +371,11 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
   std::shared_ptr<layer::AttentionMetadata> attn_metadata =
       params.attn_metadata;
   if (!attn_metadata) {
-    const layer::AttentionMetadataBuildOptions build_options{
+    layer::AttentionMetadataBuildOptions build_options{
         .materialize_fia_attn_mask_ = false};
+    if (params.meta.batch_forward_type.is_decode() && is_deepseek_v41_) {
+      build_options.dummy_query_rows = tokens.size(0);
+    }
     attn_metadata = std::make_shared<layer::AttentionMetadata>(
         layer::AttentionMetadataBuilder::build(params,
                                                enable_mla_,

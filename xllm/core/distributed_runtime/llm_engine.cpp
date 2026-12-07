@@ -387,6 +387,12 @@ bool LLMEngine::allocate_kv_cache(
     options.linear_state_num_slots(
         static_cast<int32_t>(kv_cache_cap.num_linear_state_blocks()));
   }
+  if (!is_draft_engine &&
+      kv_cache_config.uses_swa_bounded_replay(args_.model_type())) {
+    CHECK_GT(kv_cache_cap.c1_count(), 0);
+    CHECK_GT(kv_cache_cap.c2_count(), 0);
+    options.enable_swa_bounded_replay(true);
+  }
 
   if (is_draft_engine &&
       SpeculativeConfig::is_mtp_algorithm(options_.speculative_algorithm())) {

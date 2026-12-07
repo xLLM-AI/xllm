@@ -52,7 +52,8 @@ class KVCacheState {
   // optional and exists only for worker/export callers still using BlockType.
   void bind_partition(const CachePartitionId& id,
                       CacheRetention retention,
-                      std::optional<BlockType> legacy_type = std::nullopt);
+                      std::optional<BlockType> legacy_type = std::nullopt,
+                      bool request_local_window = false);
   SequenceCacheView view(const CachePartitionId& id) const;
   Slice<Block> blocks(const CachePartitionId& id) const;
   size_t num_blocks(const CachePartitionId& id) const;
@@ -136,6 +137,9 @@ class KVCacheState {
   // Number of shared tokens for this sequence. Sequence-level: the value is the
   // same across block types, so it takes no BlockType.
   size_t shared_tokens_num() const;
+  void set_shared_tokens_num(size_t tokens) { exact_shared_tokens_ = tokens; }
+  std::optional<size_t> swa_replay_start() const { return swa_replay_start_; }
+  void set_swa_replay_start(size_t start) { swa_replay_start_ = start; }
 
   // Prefix-cache cursor in units of this BlockType's blocks. It starts at the
   // actual logical reach returned by this state/type's probe (not the common
@@ -154,6 +158,7 @@ class KVCacheState {
 
   size_t current_max_tokens_capacity() const;
 
+  Slice<Block> request_local_window_blocks() const;
   bool has_multi_block_export() const;
 
   // Per-sequence embedding-row block (BlockType::EMBEDDING): returns the
@@ -200,6 +205,8 @@ class KVCacheState {
 
   // Compatibility bindings do not own resources and are copied on fork.
   std::map<BlockType, CachePartitionId> legacy_bindings_;
+  // Exports the request-owned decoder SWA pages in a separate worker table.
+  std::optional<CachePartitionId> request_local_window_partition_id_;
   std::map<CachePartitionId, CacheRetention> retentions_;
 
   // Sorted identities keep allocation/release traversal deterministic. Worker
@@ -213,6 +220,8 @@ class KVCacheState {
   std::map<CachePartitionId, size_t> block_sizes_;
 
   std::shared_ptr<PDCacheTransfer> pd_transfer_;
+  std::optional<size_t> exact_shared_tokens_;
+  std::optional<size_t> swa_replay_start_;
 
   // Mounted recurrent restore boundary survives live-vector compaction.
   std::map<CachePartitionId, size_t> restore_tokens_;

@@ -189,6 +189,16 @@ TEST(OptionsTest, SpeculativeTokenCountRemainsNonnegative) {
   EXPECT_EQ(options.num_speculative_tokens(), 0);
 }
 
+TEST(OptionsTest, RejectsNativeV41BoundedReplayAtStartup) {
+  EXPECT_DEATH(
+      {
+        KVCacheConfig::get_instance().enable_swa_bounded_replay(true);
+        ModelConfig::get_instance().model_impl("native");
+        Options{}.validate("deepseek_v41");
+      },
+      "SWA bounded replay requires the Python model");
+}
+
 TEST(OptionsTest, ResolvePrefillAutoAndExplicitChunks) {
   Options default_options;
   default_options.resolve_prefill_options();

@@ -1451,11 +1451,87 @@ TEST(CompositeBlockManagerTest,
   manager.deallocate_for_sequence(&sequence);
 }
 
+TEST(CompositeBlockManagerTest, WindowOnlyDraftKeepsRequestLocalPages) {
+  auto opts = MakeCompositeOptions(128, kBaseBlockSize, 128, 4);
+  opts.grouped_partitions(
+          test::grouped_cache_partitions(kBaseBlockSize, 128, {}))
+      .enable_prefix_cache(true);
+  CompositeBlockManager manager(build_composite_partitions(opts), opts);
+
+  const std::vector<int32_t> prompt(257, 7);
+  Sequence first = MakeTestSequence(0, prompt);
+  ASSERT_TRUE(manager.allocate_sequence(&first, prompt.size()));
+  first.kv_state().set_kv_cache_tokens_num(prompt.size());
+  manager.publish_prefix(&first);
+
+  Sequence second = MakeTestSequence(1, prompt);
+  manager.allocate_shared_for_sequence(&second);
+  EXPECT_EQ(second.kv_cache_tokens_num(), 0u);
+  ASSERT_TRUE(manager.allocate_sequence(&second, prompt.size()));
+  const auto first_window = first.kv_state().blocks(BlockType::SWA);
+  const auto second_window = second.kv_state().blocks(BlockType::SWA);
+  ASSERT_EQ(first_window.size(), 3u);
+  ASSERT_EQ(second_window.size(), 3u);
+  EXPECT_NE(first_window[2].id(), second_window[2].id());
+}
+
 // DSV4 D-side (instance_is_decode=true) should skip the SWA leaf's prefix
 // cache entirely: no shared blocks on SWA even when the same prompt was
 // previously seeded. C4 / C128 continue to hit because the role predicate
 // only masks SWA / LINEAR / EMBEDDING on the DECODE side. This is the mirror of
 // Dsv4PrefixCacheHitOnRepeatedPrefix under the DECODE role.
+TEST(CompositeBlockManagerTest, RestoredPrefixKeepsDecoderWindowRequestLocal) {
+  auto opts = MakeCompositeOptions(128, kBaseBlockSize, 128, 4);
+  opts.grouped_partitions(test::grouped_cache_partitions(
+                              kBaseBlockSize, 128, {{1, true}, {2, true}}))
+      .enable_prefix_cache(true)
+      .enable_swa_bounded_replay(true)
+      .num_speculative_tokens(5);
+  CompositeBlockManager manager(build_composite_partitions(opts), opts);
+
+  std::vector<int32_t> prompt(769, 7);
+  Sequence a = MakeTestSequence(0, prompt);
+  ASSERT_TRUE(manager.allocate_sequence(&a, prompt.size()));
+  a.kv_state().set_kv_cache_tokens_num(prompt.size());
+  manager.publish_prefix(&a);
+
+  prompt.back() = 8;
+  Sequence b = MakeTestSequence(1, prompt);
+  manager.allocate_shared_for_sequence(&b);
+  ASSERT_EQ(b.kv_cache_tokens_num(), 512u);
+  ASSERT_FALSE(b.kv_state().swa_replay_start().has_value());
+  ASSERT_TRUE(manager.allocate_sequence(&b, 640));
+  const auto a_encoder = a.kv_state().blocks(BlockType::SWA);
+  const auto b_encoder = b.kv_state().blocks(BlockType::SWA);
+  ASSERT_GT(a_encoder.size(), 3u);
+  ASSERT_GT(b_encoder.size(), 3u);
+  ASSERT_TRUE(b_encoder[3].is_valid());
+  EXPECT_EQ(b_encoder[3].id(), a_encoder[3].id());
+
+  // The private table skips restored history and starts allocating at token
+  // 512.
+  const auto decoder = b.kv_state().request_local_window_blocks();
+  ASSERT_EQ(decoder.size(), 5u);
+  for (size_t i = 0; i < 4; ++i) {
+    EXPECT_FALSE(decoder[i].is_valid());
+  }
+  ASSERT_TRUE(decoder[4].is_valid());
+  const int32_t b_page = decoder[4].id();
+  for (const Block& block : a.kv_state().request_local_window_blocks()) {
+    EXPECT_NE(block.id(), b_page);
+  }
+  const BlockManager* decoder_pool = decoder[4].manager();
+  const size_t free_before = decoder_pool->num_free_blocks();
+  const size_t a_pages =
+      a.kv_state().view(decoder_pool->partition_id()).resident_blocks;
+  ASSERT_GT(a_pages, 0u);
+  manager.deallocate_for_sequence(&a);
+  EXPECT_EQ(decoder_pool->num_free_blocks(), free_before + a_pages);
+  b.kv_state().set_kv_cache_tokens_num(640);
+  ASSERT_TRUE(manager.allocate_sequence(&b, prompt.size()));
+  EXPECT_EQ(b.kv_state().blocks(decoder_pool->partition_id())[4].id(), b_page);
+}
+
 TEST(CompositeBlockManagerTest, DecodeRoleSkipsSwaPrefixCache) {
   const uint32_t base_num_blocks = 4096;
   const uint32_t window_size = 4 * kBaseBlockSize;
@@ -4375,12 +4451,12 @@ TEST_F(SharedSlabKVCacheBlockTest,
   Block::release(std::move(pinned));
 }
 
-TEST(CompositeBlockManagerTest, V41DefaultPrefixCacheDemotesInsteadOfAbort) {
+TEST(CompositeBlockManagerTest, V41PrefixCacheKeepsPrefillRolePolicy) {
   const uint32_t window_size = 4 * kBaseBlockSize;
   BlockManager::Options opts =
       MakeCompositeOptions(4096, kBaseBlockSize, window_size, 4);
   opts.grouped_partitions(test::grouped_cache_partitions(
-      kBaseBlockSize, window_size, {{2, false}, {1, false}}));
+      kBaseBlockSize, window_size, {{1, true}, {2, true}}));
 
   for (const bool is_decode : {false, true}) {
     SCOPED_TRACE(is_decode);
@@ -4390,10 +4466,12 @@ TEST(CompositeBlockManagerTest, V41DefaultPrefixCacheDemotesInsteadOfAbort) {
          {BlockType::SWA, BlockType::C1, BlockType::C2}) {
       const BlockManager* leaf = manager.leaf_of(type);
       ASSERT_NE(leaf, nullptr);
-      EXPECT_FALSE(leaf->options().enable_prefix_cache());
+      EXPECT_EQ(leaf->options().enable_prefix_cache(), !is_decode);
     }
     EXPECT_EQ(manager.leaf_combination(),
-              CompositeBlockManager::LeafCombination::UNSUPPORTED);
+              is_decode
+                  ? CompositeBlockManager::LeafCombination::UNSUPPORTED
+                  : CompositeBlockManager::LeafCombination::SWA_COMPRESSED);
   }
 }
 

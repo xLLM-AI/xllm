@@ -147,9 +147,16 @@ void Options::validate(std::string_view model_type) const {
     CHECK(!enable_kvcache_store() && host_blocks_factor() <= 1.0)
         << "DeepSeek-V4.1 does not support KV cache Store or host offload: "
            "restore for the grouped KV (C1/C2) is not implemented.";
-    CHECK_EQ(num_speculative_tokens(), 0)
-        << "DeepSeek-V4.1 does not support speculative decoding: grouped KV "
-           "(C1/C2) is not implemented in the speculative path.";
+    if (KVCacheConfig::get_instance().uses_swa_bounded_replay(model_type)) {
+      CHECK(is_python)
+          << "DeepSeek-V4.1 SWA bounded replay requires the Python model.";
+    }
+    if (num_speculative_tokens() > 0 || has_draft_model) {
+      CHECK(is_python &&
+            SpeculativeConfig::is_dspark_algorithm(speculative_algorithm()))
+          << "DeepSeek-V4.1 speculative decoding requires the Python DSpark "
+             "model.";
+    }
     CHECK(!enable_disagg_pd())
         << "DeepSeek-V4.1 does not support disaggregated PD: the grouped "
            "TOKEN KV (C1/C2) transfer path is not implemented.";

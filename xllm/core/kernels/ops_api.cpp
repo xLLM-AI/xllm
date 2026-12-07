@@ -1195,6 +1195,7 @@ std::tuple<torch::Tensor, torch::Tensor> dispatch_ffn_combine(
                                              params.group,
                                              params.max_output_size,
                                              params.swiglu_limit,
+                                             params.world_size,
                                              params.output,
                                              params.expert_token_nums);
 #else

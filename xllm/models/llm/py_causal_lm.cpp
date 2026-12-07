@@ -27,6 +27,7 @@ limitations under the License.
 #include "core/framework/config/eplb_config.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/kernel_config.h"
+#include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/model/model_output.h"
@@ -38,12 +39,14 @@ limitations under the License.
 #include "core/framework/state_dict/state_dict.h"
 #include "core/kernels/ops_api.h"
 #include "core/kv_cache/layout/kpool_cache_policy.h"
+#include "core/platform/platform.h"
 #include "core/util/pybind_helper.h"
 #include "core/util/utils.h"
 #include "models/py_model_helper.h"
 
 #if defined(USE_NPU)
 #include "core/framework/parallel_state/mega_moe_comm_resource.h"
+#include "core/framework/quantization/quant_args.h"
 #endif
 
 namespace py = pybind11;
@@ -104,13 +107,22 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
 
 #if defined(USE_NPU)
   const auto& kernel_config = KernelConfig::get_instance();
+  const auto& quant_method = context.get_quant_args().quant_method();
   const bool enable_glm_mega_moe =
       kernel_config.enable_mega_moe() && model_type == "glm_moe_dsa" &&
       ep_size > 1 && EPLBConfig::get_instance().expert_parallel_degree() == 2 &&
       !eplb_config.enabled;
   const bool enable_qwen3_5_mega_moe =
       kernel_config.enable_mega_moe() && is_qwen3_5_moe_family(model_type);
-  const bool enable_mega_moe = enable_glm_mega_moe || enable_qwen3_5_mega_moe;
+  const bool enable_v41_mega_moe =
+      kernel_config.enable_mega_moe() && model_type == "deepseek_v41" &&
+      !context.is_draft_engine() && model_device.is_privateuseone() &&
+      Platform::is_ascend_a3() && moe_tp_size == 1 && ep_size > 1 &&
+      ep_size == dp_size * tp_size && !eplb_config.enabled &&
+      (quant_method == "ascend" || quant_method == kQuantMethodAscendInt4 ||
+       quant_method == kQuantMethodAscendInt8);
+  const bool enable_mega_moe =
+      enable_glm_mega_moe || enable_qwen3_5_mega_moe || enable_v41_mega_moe;
   if (enable_mega_moe) {
     CHECK(kernel::has_mega_moe()) << "Python MegaMoE requires aclnnMegaMoe.";
     MegaMoeCommSpec comm_spec;
@@ -121,7 +133,14 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
     const ModelBatchLimits& batch_limits = context.batch_limits();
     const int32_t num_decode_tokens_per_req =
         context.num_decode_tokens_per_req();
-    if (enable_qwen3_5_mega_moe) {
+    if (enable_v41_mega_moe) {
+      const int64_t max_tokens = std::max<int64_t>(
+          batch_limits.max_tokens_per_batch,
+          static_cast<int64_t>(batch_limits.max_seqs_per_batch) *
+              num_decode_tokens_per_req);
+      comm_spec.max_num_tokens_per_rank =
+          util::align_up(max_tokens, tp_size) / tp_size;
+    } else if (enable_qwen3_5_mega_moe) {
       comm_spec.max_num_tokens_per_rank = std::max<int64_t>(
           batch_limits.max_tokens_per_batch,
           static_cast<int64_t>(batch_limits.max_seqs_per_batch) *
@@ -143,10 +162,24 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
 #endif
 
   py::gil_scoped_acquire gil;
-  const bool is_deepseek_v4 =
-      model_type == "deepseek_v4" || model_type == "deepseek_v41";
+  const bool is_v41 = is_deepseek_v41_family(model_type);
+  const bool is_deepseek_v4 = model_type == "deepseek_v4" || is_v41;
+  const bool needs_decode_tp_group =
+      is_v41 && tp_size == 4 && context.npu_python_graph_backend().has_value();
+#if defined(USE_NPU)
+  const bool enable_engram_host_offload =
+      model_type == "deepseek_v41" && model_device.is_privateuseone() &&
+      !model_args.engram_layer_ids().empty() &&
+      (quant_method == "ascend" || quant_method == kQuantMethodAscendInt4 ||
+       quant_method == kQuantMethodAscendInt8) &&
+      ModelConfig::get_instance().enable_engram_host_offload();
+#else
+  constexpr bool enable_engram_host_offload = false;
+#endif
+  const bool needs_engram_tp = tp_size > 1 && enable_engram_host_offload;
   const bool needs_python_process_group =
-      !is_deepseek_v4 || dp_size > 1 || cp_size > 1;
+      !is_deepseek_v4 || needs_decode_tp_group || dp_size > 1 || cp_size > 1 ||
+      needs_engram_tp;
   if (needs_python_process_group) {
     const py::object init_group =
         py::module_::import(/*name=*/"xllm.python.distributed")
@@ -171,8 +204,11 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
                  global_world_size,
                  stride);
     };
-    if (!is_deepseek_v4 && tp_size > 1) {
+    if ((!is_deepseek_v4 && tp_size > 1) || needs_decode_tp_group) {
       init_process_group(/*group_name=*/"tp", tp_rank, tp_size);
+    }
+    if (needs_engram_tp) {
+      init_process_group(/*group_name=*/"engram_tp", tp_rank, tp_size);
     }
     if (dp_size > 1) {
       init_process_group(/*group_name=*/"dp", dp_rank, dp_size);
@@ -224,6 +260,8 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
       context.num_decode_tokens_per_req();
   model_config["requires_kpool_tail_cache"] =
       uses_compressed_kpool_tail_cache(model_args);
+  model_config["enable_swa_bounded_replay"] =
+      KVCacheConfig::get_instance().uses_swa_bounded_replay(model_type);
   py::dict parallel_config;
   parallel_config["world_size"] = parallel_args.world_size();
   parallel_config["tp_size"] = tp_size;
@@ -241,6 +279,7 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
   parallel_config["layerwise_split_size"] = layerwise_split_size;
   parallel_config["layerwise_split_rank"] = layerwise_split_rank;
   py::dict constructor_config = model_config.attr(/*key=*/"copy")();
+  constructor_config["enable_engram_host_offload"] = enable_engram_host_offload;
   constructor_config["use_ctc"] = ModelConfig::get_instance().use_ctc();
   constructor_config["enable_dsa_multi_stream"] =
       execution_config.enable_dsa_multi_stream();
@@ -257,7 +296,12 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
       flash_comm1_options.enable_mmrs_fusion;
   constructor_config["mmrs_comm_mode"] = flash_comm1_options.mmrs_comm_mode;
   constructor_config["enable_fused_mc2"] = kernel_config.enable_fused_mc2() > 0;
-  if (is_glm5_next_target_model_type(model_args.model_type())) {
+  if (is_v41 && kernel_config.enable_fused_mc2() == 1 &&
+      parallel_args.mc2_group_ != nullptr) {
+    constructor_config["v41_mc2_comm_name"] =
+        parallel_args.mc2_group_->hccl_comm_name(/*init_comm=*/false);
+  }
+  if (is_glm5_next_target_model_type(model_type)) {
     parallel_config["expert_parallel_degree"] =
         EPLBConfig::get_instance().expert_parallel_degree();
   }

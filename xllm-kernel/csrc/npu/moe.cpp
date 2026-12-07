@@ -94,7 +94,8 @@ torch::Tensor dispatch_ffn_combine(const torch::Tensor& x,
                                    const torch::Tensor& active_mask,
                                    std::string group,
                                    int64_t max_output_size,
-                                   double swiglu_limit) {
+                                   double swiglu_limit,
+                                   int64_t world_size) {
   const torch::DeviceGuard guard(x.device());
   auto output = torch::empty_like(x);
   auto counts = torch::empty({weight1.size(0)}, expert_ids.options());
@@ -115,6 +116,7 @@ torch::Tensor dispatch_ffn_combine(const torch::Tensor& x,
                    group_name,
                    max_output_size,
                    swiglu_limit,
+                   world_size,
                    output,
                    counts);
   return output;
@@ -372,7 +374,8 @@ TORCH_LIBRARY_FRAGMENT(xllm_kernel, m) {
   m.def(
       "dispatch_ffn_combine(Tensor x, Tensor weight1, Tensor weight2, Tensor "
       "expert_ids, Tensor scale1, Tensor scale2, Tensor probs, Tensor "
-      "active_mask, str group, int max_output_size, float swiglu_limit) -> "
+      "active_mask, str group, int max_output_size, float swiglu_limit, "
+      "int world_size) -> "
       "Tensor");
   m.def("prepare_ascendc_moe() -> bool", TORCH_FN(prepare_ascendc_moe));
   m.def(

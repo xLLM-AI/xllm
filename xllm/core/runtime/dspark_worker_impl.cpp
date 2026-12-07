@@ -53,7 +53,6 @@ DSparkWorkerImpl<TargetInput>::run_decode_draft(
   query_input.skip_sampling_for_logits_only = true;
   prepare_query_inputs(query_input);
 
-  const torch::Tensor anchors = anchor_token_ids(input);
   const int32_t num_speculative_tokens = options_.num_speculative_tokens();
 
   const ForwardOutput draft_output =
@@ -65,10 +64,19 @@ DSparkWorkerImpl<TargetInput>::run_decode_draft(
       {-1, num_speculative_tokens, draft_output.logits.size(/*dim=*/-1)});
   const bool probabilistic = options_.enable_probabilistic_draft();
   auto sampling = input.sampling_params;
+  // The draft forward has already selected the logits for these rows.
+  sampling.logits_indices() = torch::Tensor();
   prepare_draft_sampling(probabilistic, sampling);
   sampling = sampling.to(base_logits.device(), base_logits.scalar_type());
 
   const int64_t num_reqs = base_logits.size(/*dim=*/0);
+  // The first draft query in each row carries its corrected anchor.
+  const torch::Tensor anchors = draft_forward_input.token_ids
+                                    .slice(/*dim=*/0,
+                                           /*start=*/0,
+                                           num_reqs * num_speculative_tokens,
+                                           num_speculative_tokens)
+                                    .to(torch::kLong);
   const int64_t draft_vocab_size = base_logits.size(/*dim=*/-1);
   auto token_ids =
       torch::empty({num_reqs, num_speculative_tokens}, anchors.options());

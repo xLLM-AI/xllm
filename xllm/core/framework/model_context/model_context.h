@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -132,6 +133,14 @@ class ModelContext {
     model_impl_ = model_impl;
   }
 
+  // Effective NPU backend for this worker. An eager worker has no backend.
+  const std::optional<std::string>& npu_python_graph_backend() const {
+    return npu_python_graph_backend_;
+  }
+  void set_npu_python_graph_backend(std::string backend) {
+    npu_python_graph_backend_ = std::move(backend);
+  }
+
   const std::string& get_extension_impl() const { return extension_impl_; }
   void set_extension_impl(std::string extension_impl) {
     extension_impl_ = std::move(extension_impl);
@@ -146,6 +155,7 @@ class ModelContext {
       model_id_;  // Model identifier for VirtualMemory multi-model support
   std::string model_path_;
   std::string model_impl_;
+  std::optional<std::string> npu_python_graph_backend_;
   std::string extension_impl_;
   ModelArgs model_args_;
   int32_t num_speculative_tokens_ = 0;

@@ -34,6 +34,15 @@ _MOE_QUANT_BUFFER_NAMES = [
 ]
 
 
+@pytest.mark.parametrize(("window", "rows"), [("32", 250), ("64", 614), ("200", 2161), ("512", 5711), (None, 2161)])
+def test_fused_mc2_dispatch_window(window: str | None, rows: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    if window is None:
+        monkeypatch.delenv("HCCL_BUFFSIZE", raising=False)
+    else:
+        monkeypatch.setenv("HCCL_BUFFSIZE", window)
+    assert deepseek_v4_module._dispatch_ffn_combine_row_limit(hidden_size=5120, topk=6) == rows
+
+
 class _StubDeepseekV4MoE(torch.nn.Module):
     def __init__(
         self,
@@ -53,6 +62,7 @@ class _StubDeepseekV4MoE(torch.nn.Module):
         self.start_expert_id = start_expert_id
         self.num_experts_per_rank = num_experts_per_rank
         self.w4a8_dynamic = False
+        self.pretranspose_w8a8_weights = False
         self.process_calls = 0
         for name in ("experts_w13", "experts_w2"):
             self.register_parameter(
