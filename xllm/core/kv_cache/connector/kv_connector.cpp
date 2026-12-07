@@ -64,9 +64,9 @@ Status KVConnector::submit(Plan plan, OnDone on_done) {
     CHECK(!pending->reported.test_and_set())
         << "Duplicate KV transfer completion";
     auto active = std::move(pending->active);
-    enqueue_completion([plan = std::move(pending->plan),
-                        on_done = std::move(pending->on_done),
-                        result]() mutable {
+    scheduler_tasks_.post([plan = std::move(pending->plan),
+                           on_done = std::move(pending->on_done),
+                           result]() mutable {
       plan->finish(result);
       if (on_done) {
         on_done(result);
@@ -76,50 +76,6 @@ Status KVConnector::submit(Plan plan, OnDone on_done) {
   return {};
 }
 
-void KVConnector::set_completion_callback(CompletionCallback callback) {
-  {
-    std::lock_guard lock(mutex_);
-    wake_ = callback;
-    if (completed_.empty()) {
-      return;
-    }
-  }
-  if (callback) {
-    callback();
-  }
-}
-
-void KVConnector::enqueue_completion(folly::Function<void()> completion) {
-  CompletionCallback wake;
-  {
-    std::lock_guard lock(mutex_);
-    completed_.emplace_back(std::move(completion));
-    wake = wake_;
-  }
-  if (wake) {
-    wake();
-  }
-}
-
-void KVConnector::drain_completions() {
-  std::deque<folly::Function<void()>> completed;
-  {
-    std::lock_guard lock(mutex_);
-    completed.swap(completed_);
-  }
-  for (auto& deliver : completed) {
-    deliver();
-  }
-}
-
-bool KVConnector::has_submitted_transfers() const {
-  std::lock_guard lock(mutex_);
-  return !completed_.empty() || transfers_.has_pending();
-}
-
-void KVConnector::wait_for_transfers() {
-  transfers_.wait();
-  drain_completions();
-}
+void KVConnector::wait_for_transfers() { transfers_.wait(); }
 
 }  // namespace xllm

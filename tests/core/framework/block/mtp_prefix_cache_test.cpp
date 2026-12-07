@@ -20,6 +20,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "core/common/scheduler_task_queue.h"
 #include "core/framework/batch/batch_group.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/request/request.h"
@@ -395,11 +396,11 @@ TEST(HierarchyMtpPrefixCacheTest, RestoresEveryBlockProvenByStoreHash) {
     EXPECT_EQ(completed, request);
     request_done = true;
   });
-  GlobalKVConnectorTestPeer::drain_lookup(pool);
+  pool.scheduler_tasks()->run_ready();
   ASSERT_EQ(coordinator->queries().size(), 2u);
   EXPECT_FALSE(request_done);
   coordinator->finish_prefetch();
-  pool.drain_prefetch_completions();
+  pool.scheduler_tasks()->run_ready();
   ASSERT_TRUE(request_done);
   pool.allocate_shared(sequence);
   ASSERT_EQ(sequence->kv_cache_tokens_num(), 32u);
@@ -409,7 +410,7 @@ TEST(HierarchyMtpPrefixCacheTest, RestoresEveryBlockProvenByStoreHash) {
   pool.transfer_blocks(batches);
   EXPECT_EQ(coordinator->loads().size(), 2u);
   EXPECT_EQ(sequence->kv_state().num_cached_blocks(BlockType::KV), 0u);
-  pool.drain_prefetch_completions();
+  pool.scheduler_tasks()->run_ready();
   EXPECT_EQ(sequence->kv_state().num_cached_blocks(BlockType::KV), 2u);
   pool.deallocate(sequence);
   pool.transfer_blocks();
@@ -431,7 +432,7 @@ TEST(HierarchyMtpPrefixCacheTest, StoreDoesNotQueryWithoutNextToken) {
     request_done = true;
   });
   EXPECT_TRUE(coordinator->queries().empty());
-  GlobalKVConnectorTestPeer::drain_lookup(pool);
+  pool.scheduler_tasks()->run_ready();
   EXPECT_TRUE(request_done);
   pool.deallocate(request->sequences().front().get());
 }
@@ -614,9 +615,9 @@ TEST(HierarchyMtpPrefixCacheTest, HostMatchRejectsDifferentNextToken) {
     EXPECT_EQ(completed, source);
     source_done = true;
   });
-  GlobalKVConnectorTestPeer::drain_lookup(pool);
+  pool.scheduler_tasks()->run_ready();
   coordinator->finish_prefetch();
-  pool.drain_prefetch_completions();
+  pool.scheduler_tasks()->run_ready();
   ASSERT_TRUE(source_done);
   pool.deallocate(source->sequences().front().get());
 
@@ -653,7 +654,7 @@ TEST(TypedMtpPrefixCacheTest, StoreQueriesOnlyCompleteDependencyUnits) {
     exact_done = true;
   });
   EXPECT_TRUE(coordinator->queries().empty());
-  GlobalKVConnectorTestPeer::drain_lookup(pool);
+  pool.scheduler_tasks()->run_ready();
   EXPECT_TRUE(exact_done);
   pool.deallocate(exact->sequences().front().get());
 
@@ -663,12 +664,12 @@ TEST(TypedMtpPrefixCacheTest, StoreQueriesOnlyCompleteDependencyUnits) {
     EXPECT_EQ(completed, ready);
     ready_done = true;
   });
-  GlobalKVConnectorTestPeer::drain_lookup(pool);
+  pool.scheduler_tasks()->run_ready();
   // One C128 checkpoint, 32 C4 blocks, and its two-block SWA window.
   ASSERT_EQ(coordinator->queries().size(), 35u);
   EXPECT_FALSE(ready_done);
   coordinator->finish_prefetch();
-  pool.drain_prefetch_completions();
+  pool.scheduler_tasks()->run_ready();
   ASSERT_TRUE(ready_done);
   Sequence* sequence = ready->sequences().front().get();
   pool.allocate_shared(sequence);

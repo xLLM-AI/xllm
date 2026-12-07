@@ -19,9 +19,13 @@ limitations under the License.
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
+
+#include "core/kv_cache/transfer/prefetch_result.h"
 
 namespace xllm {
 
@@ -58,10 +62,35 @@ struct StoreBuffer {
 // buffers.
 using StoreKeyHits = folly::Expected<std::vector<uint8_t>, std::string>;
 
+using StoreKeyPrefixes = std::map<BlockType, std::set<std::string>>;
+using StorePrefixMatch = folly::Expected<StoragePrefetchRequest, std::string>;
+
 class KVStoreMetadata {
  public:
   virtual ~KVStoreMetadata() = default;
+  virtual StorePrefixMatch lookup_prefix(
+      uint32_t dp_rank,
+      const StoragePrefetchRequest& candidates,
+      size_t required_tail_units) = 0;
+};
+
+struct KVStoreLookupConfig {
+  std::unique_ptr<KVStoreMetadata> metadata;
+  uint32_t timeout_ms = 0;
+};
+
+class ObjectStoreMetadata : public KVStoreMetadata {
+ public:
+  void set_prefix_layouts(std::vector<StoreKeyPrefixes> layouts);
+  StorePrefixMatch lookup_prefix(uint32_t dp_rank,
+                                 const StoragePrefetchRequest& candidates,
+                                 size_t required_tail_units) final;
+
+ protected:
   virtual StoreKeyHits exists(const std::vector<std::string>& keys) = 0;
+
+ private:
+  std::vector<StoreKeyPrefixes> layouts_;
 };
 
 class KVStoreIO {
@@ -78,11 +107,14 @@ class KVStoreIO {
       const std::vector<size_t>& indices) = 0;
 };
 
-class KVStoreBackend : public KVStoreMetadata, public KVStoreIO {
+class KVStoreBackend : public ObjectStoreMetadata, public KVStoreIO {
  public:
   static std::unique_ptr<KVStoreBackend> create(
       const KVStoreConnectionConfig& config,
       const std::vector<StoreBufferRange>& ranges);
+  static std::unique_ptr<KVStoreMetadata> create_metadata(
+      const KVStoreConnectionConfig& config,
+      std::vector<StoreKeyPrefixes> layouts);
 };
 
 }  // namespace xllm

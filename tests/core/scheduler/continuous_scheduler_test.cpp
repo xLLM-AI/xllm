@@ -23,6 +23,7 @@
 
 #include "core/common/metrics.h"
 #include "core/common/rate_limiter.h"
+#include "core/common/scheduler_task_queue.h"
 #include "core/common/types.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/model_config.h"
@@ -81,7 +82,8 @@ class ControllableKVCacheManager final : public KVCacheManager {
   }
 
   void prefetch_from_storage(std::shared_ptr<Request> request,
-                             PrefetchDoneCallback done) override {
+                             PrefetchDoneCallback done,
+                             const KVCacheLookupExecutor&) override {
     prefetch_pipeline_calls_.fetch_add(1, std::memory_order_relaxed);
     ++prefetch_calls_;
     if (prefetch_ready_) {
@@ -102,23 +104,7 @@ class ControllableKVCacheManager final : public KVCacheManager {
   void set_host_cache_enabled(bool enabled) { host_cache_ = enabled; }
 
   void complete_host_copy() {
-    completed_host_copy_.store(true);
-    if (completion_callback_) {
-      completion_callback_();
-    }
-  }
-
-  void drain_prefetch_completions() override {
-    prefetch_pipeline_calls_.fetch_add(1, std::memory_order_relaxed);
-    if (completed_host_copy_.exchange(false)) {
-      pending_async_release_.store(false);
-    }
-  }
-
-  void set_prefetch_completion_callback(
-      PrefetchCompletionCallback callback) override {
-    prefetch_pipeline_calls_.fetch_add(1, std::memory_order_relaxed);
-    completion_callback_ = std::move(callback);
+    scheduler_tasks()->post([this] { pending_async_release_.store(false); });
   }
 
   void set_prefetch_ready(bool ready) {
@@ -142,9 +128,7 @@ class ControllableKVCacheManager final : public KVCacheManager {
 
  private:
   std::atomic<bool> pending_async_release_{false};
-  std::atomic<bool> completed_host_copy_{false};
   bool host_cache_ = false;
-  PrefetchCompletionCallback completion_callback_;
   bool uses_virtual_memory_ = false;
   bool enable_storage_prefetch_ = true;
   bool prefetch_ready_ = true;

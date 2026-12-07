@@ -155,8 +155,8 @@ LLMMaster::LLMMaster(const Options& options)
     }
     if (auto* manager = engine->kv_cache_manager();
         manager && manager->has_storage_prefetch()) {
-      distributed_worker_manager_->connect_global_kv_store(
-          manager->global_connector(), engine_options);
+      distributed_worker_manager_->connect_global_kv_store(*manager,
+                                                           engine_options);
     }
     model_args_ = engine->model_args();
     if (options_.enable_service_routing()) {

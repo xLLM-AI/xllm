@@ -214,6 +214,9 @@ class WorkerService : public proto::DistributeWorker {
   ThreadPool copy_threadpool_{/*num_threads=*/5,
                               /*cpu_binding=*/false,
                               /*pool_name=*/"WorkerService.copy"};
+  ThreadPool store_threadpool_{/*num_threads=*/5,
+                               /*cpu_binding=*/false,
+                               /*pool_name=*/"WorkerService.store"};
 };
 
 }  // namespace xllm

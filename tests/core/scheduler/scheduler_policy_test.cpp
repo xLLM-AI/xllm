@@ -33,6 +33,7 @@ limitations under the License.
 #include <vector>
 
 #include "continuous_scheduler.h"
+#include "core/common/scheduler_task_queue.h"
 #include "core/common/types.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/kv_cache_config.h"
@@ -1524,7 +1525,7 @@ TEST(SchedulerPolicyTest, AdmitsTwoHostRestoresWithFourDevicePages) {
     seed->kv_state().set_kv_cache_tokens_num(256);
     pool->deallocate(seed);
     pool->transfer_blocks();
-    pool->drain_prefetch_completions();
+    pool->scheduler_tasks()->run_ready();
     ASSERT_EQ(copies->writes().size(), 2u);
 
     SchedulerOptions options =
@@ -1573,7 +1574,7 @@ TEST(SchedulerPolicyTest, AdmitsTwoHostRestoresWithFourDevicePages) {
     EXPECT_EQ(first[0].id(), second[0].id());
     EXPECT_EQ(first[1].id(), second[1].id());
     EXPECT_NE(first[2].id(), second[2].id());
-    pool->drain_prefetch_completions();
+    pool->scheduler_tasks()->run_ready();
   }
 }
 
@@ -1864,7 +1865,7 @@ TEST(SchedulerPolicyTest, DecodeRestoreWaitsOutsideTheBatch) {
   seed->kv_state().set_kv_cache_tokens_num(256);
   pool->deallocate(seed);
   pool->transfer_blocks();
-  pool->drain_prefetch_completions();
+  pool->scheduler_tasks()->run_ready();
   ASSERT_EQ(copies->writes().size(), 2u);
 
   auto options = create_scheduler_options(16, 4, 0, 16, 2);

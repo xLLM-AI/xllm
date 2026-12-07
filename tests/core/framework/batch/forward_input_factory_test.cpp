@@ -25,6 +25,8 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "core/common/scheduler_task_queue.h"
+#include "core/disaggregation/pd_connector.h"
 #include "core/framework/batch/batch_group.h"
 #include "core/framework/batch/shared_kv_mapping_tracker.h"
 #include "core/framework/config/eplb_config.h"
@@ -509,8 +511,12 @@ TYPED_TEST(ForwardInputFactoryTypedTest,
                                 : std::vector<uint64_t>{101};
         const auto local_blocks = sequence.kv_state().blocks(block_type);
         std::vector<Input> inputs;
+        SchedulerTaskQueue scheduler_tasks;
+        auto connector = PDConnector::create(scheduler_tasks, nullptr, nullptr);
         BatchGroup first_chunk(1);
         first_chunk[0].add(&sequence, /*allowed_max_token=*/4);
+        connector->bind_batch(first_chunk,
+                              kv_split_size == 0 ? 2 : kv_split_size);
         factory.create_inputs(first_chunk, ModelArgs(), inputs);
         ASSERT_EQ(inputs.size(), 1u);
         ASSERT_EQ(inputs[0].transfer_kv_infos.size(), 1u);
@@ -520,10 +526,15 @@ TYPED_TEST(ForwardInputFactoryTypedTest,
             first_mapping.local_ids,
             std::vector<uint64_t>{static_cast<uint64_t>(local_blocks[0].id())});
         EXPECT_EQ(first_mapping.remote_ids, first_remote_ids);
+        first_chunk[0].process_sample_output(RawForwardOutput{},
+                                             BatchOutputAction::IMMEDIATE);
+        scheduler_tasks.run_ready();
 
         global_config.cp_size(1).kv_split_size(4);
         BatchGroup second_chunk(1);
         second_chunk[0].add(&sequence, /*allowed_max_token=*/4);
+        connector->bind_batch(second_chunk,
+                              kv_split_size == 0 ? 2 : kv_split_size);
         factory.create_inputs(second_chunk, ModelArgs(), inputs);
         ASSERT_EQ(inputs.size(), 1u);
         ASSERT_EQ(inputs[0].transfer_kv_infos.size(), 1u);

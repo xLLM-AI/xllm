@@ -21,6 +21,7 @@ limitations under the License.
 #include <map>
 #include <utility>
 
+#include "core/common/scheduler_task_queue.h"
 #include "core/kv_cache/block/composite_block_manager.h"
 #include "core/kv_cache/connector/global_kv_connector.h"
 #include "core/kv_cache/connector/hierarchy_cache_connector.h"
@@ -69,7 +70,9 @@ KVCacheManager::KVCacheManager(
     const std::optional<PagedCachePartition>& paged_partition,
     const std::optional<RecurrentCachePartition>& recurrent_partition,
     std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator)
-    : page_allocator_(page_allocator), options_(options) {
+    : page_allocator_(page_allocator),
+      options_(options),
+      scheduler_tasks_(std::make_shared<SchedulerTaskQueue>()) {
   CHECK(dp_size > 0) << "dp_size must be greater than 0";
   if (paged_partition || recurrent_partition) {
     CHECK(options_.grouped_partitions().empty());
@@ -157,50 +160,39 @@ KVCacheManager::KVCacheManager(
       options_.num_embedding_blocks(),
       page_allocator);
   if (options_.enable_host_offload()) {
-    host_connector_ = std::make_unique<HostKVConnector>(
-        *device_blocks_, options_, transfer_coordinator);
+    auto host = std::make_unique<HostKVConnector>(
+        *scheduler_tasks_, *device_blocks_, options_, transfer_coordinator);
+    std::unique_ptr<GlobalKVConnector> global;
     if (options_.enable_kvcache_store() && options_.enable_prefix_cache()) {
-      global_kv_connector_ =
-          std::make_unique<GlobalKVConnector>(std::move(transfer_coordinator));
-      hierarchy_connector_ = std::make_unique<HierarchyCacheConnector>(
-          *host_connector_, *global_kv_connector_);
+      global = std::make_unique<GlobalKVConnector>(
+          *scheduler_tasks_, std::move(transfer_coordinator));
     }
+    hierarchy_connector_ = std::make_unique<HierarchyCacheConnector>(
+        *scheduler_tasks_, std::move(host), std::move(global));
   }
 }
 
 KVCacheManager::~KVCacheManager() = default;
 
-std::array<KVConnector*, 2> KVCacheManager::connectors() const {
-  return {host_connector_.get(), global_kv_connector_.get()};
-}
 void KVCacheManager::transfer_blocks(BatchGroup& batches) {
-  if (host_connector_) {
-    for (size_t rank = 0; rank < batches.size(); ++rank) {
-      auto& batch = batches[rank];
-      host_connector_->prepare_prefill_writeback(rank, batch);
-      auto built = host_connector_->build_transfer_plan(
-          HostKVConnector::RestoreOption(rank, batch));
-      CHECK(built.hasValue());
-      if (*built) {
-        const auto status = host_connector_->submit(std::move(*built));
-        CHECK(status.ok()) << status.message();
-      }
-    }
-    host_connector_->submit_pending();
+  if (hierarchy_connector_) {
+    hierarchy_connector_->bind_batch(&batches);
   }
 }
 void KVCacheManager::transfer_blocks() {
-  if (host_connector_) {
-    host_connector_->submit_pending();
+  if (hierarchy_connector_) {
+    hierarchy_connector_->bind_batch(nullptr);
   }
 }
 bool KVCacheManager::submit_decode_restore(Sequence* sequence) {
-  return host_connector_ && host_connector_->submit_restore(*sequence);
+  return hierarchy_connector_ &&
+         hierarchy_connector_->submit_restore(*sequence);
 }
 
 bool KVCacheManager::has_pending_async_block_release() const {
   // A Global Put pins only Host memory. Device admission can proceed.
-  return host_connector_ && host_connector_->has_pending();
+  return hierarchy_connector_ &&
+         hierarchy_connector_->has_pending_hbm_release();
 }
 
 int32_t KVCacheManager::select_dp_rank() const {
@@ -228,12 +220,10 @@ void KVCacheManager::deallocate(Sequence* sequence) {
     return;
   }
   int32_t dp_rank = device_blocks_->assign_rank(sequence);
-  if (host_connector_) {
-    const bool cancelled_restore = host_connector_->cancel_load(sequence);
-    if (!cancelled_restore) {
+  if (hierarchy_connector_) {
+    hierarchy_connector_->release_sequence(sequence, [&] {
       device_blocks_->at(dp_rank).publish_prefix(sequence);
-      host_connector_->save(sequence);
-    }
+    });
     sequence->reset();
     return;
   }
@@ -259,7 +249,7 @@ bool KVCacheManager::allocate(std::vector<Sequence*>& sequences) {
 
 bool KVCacheManager::allocate(Sequence* sequence, size_t num_tokens) {
   CHECK(sequence != nullptr);
-  if (!host_connector_) {
+  if (!hierarchy_connector_) {
     return allocate_device(sequence, num_tokens);
   }
   const int32_t dp_rank = device_blocks_->assign_rank(sequence);
@@ -271,7 +261,7 @@ bool KVCacheManager::allocate(Sequence* sequence, size_t num_tokens) {
   const std::map<BlockType, size_t> previous_cached_blocks =
       device_state.num_cached_blocks();
   const bool cache_prefix =
-      !host_connector_->is_loading(sequence) &&
+      !hierarchy_connector_->is_restoring(sequence) &&
       restore_tokens == device_state.kv_cache_tokens_num();
   auto* batch = restore_tokens > device_state.kv_cache_tokens_num()
                     ? restore_batch_for(*sequence)
@@ -281,10 +271,10 @@ bool KVCacheManager::allocate(Sequence* sequence, size_t num_tokens) {
       batch ? batch->allocate(*sequence, device, num_tokens)
             : device.allocate_sequence(sequence, num_tokens, cache_prefix);
   if (!allocated) {
-    host_connector_->release_match(sequence);
+    hierarchy_connector_->release_match(sequence);
     return false;
   }
-  host_connector_->prepare_transfers(
+  hierarchy_connector_->prepare_restore(
       sequence, num_tokens, restore_tokens, previous_cached_blocks, batch);
   return true;
 }
@@ -640,7 +630,7 @@ void KVCacheManager::begin_prefix_batch() {
     return;
   }
   CHECK(prefix_batch_leases_.empty());
-  if (host_connector_) {
+  if (hierarchy_connector_) {
     prefill_restores_ = std::make_unique<PrefillRestoreBatch>();
   }
   prefix_batch_leases_.reserve(device_blocks_->size());
@@ -675,6 +665,7 @@ void KVCacheManager::prepare_prefix_consumer(Sequence* sequence) {
 }
 
 void KVCacheManager::bind_prefix_batch(BatchGroup& batches) {
+  transfer_blocks(batches);
   if (prefix_batch_leases_.empty()) {
     return;
   }
@@ -687,18 +678,15 @@ void KVCacheManager::bind_prefix_batch(BatchGroup& batches) {
 }
 
 void KVCacheManager::allocate_shared(Sequence* sequence) {
-  if (host_connector_) {
-    if (host_connector_->needs_match(sequence)) {
+  if (hierarchy_connector_) {
+    if (hierarchy_connector_->needs_match(sequence)) {
       auto& device = device_blocks_->at(device_blocks_->assign_rank(sequence));
       const bool prefill = sequence->stage() != SequenceStage::DECODE;
       if (!sequence->kv_state().prefix_cache_matched()) {
         device.allocate_shared_for_sequence(sequence);
       }
       if (prefill) {
-        host_connector_
-            ->lookup_prefix(*sequence,
-                            sequence->kv_state().kv_cache_tokens_num())
-            .mount(*sequence);
+        hierarchy_connector_->match_prefix(*sequence);
       }
     }
     return;
@@ -717,7 +705,7 @@ void KVCacheManager::allocate_shared(Sequence* sequence) {
 }
 
 void KVCacheManager::publish_prefix(Sequence* sequence) {
-  if (host_connector_ && host_connector_->is_loading(sequence)) {
+  if (hierarchy_connector_ && hierarchy_connector_->is_restoring(sequence)) {
     return;
   }
   if (!options_.enable_prefix_cache()) {
@@ -728,7 +716,7 @@ void KVCacheManager::publish_prefix(Sequence* sequence) {
 }
 
 void KVCacheManager::publish_prefix(Sequence* sequence, size_t num_tokens) {
-  if (host_connector_ && host_connector_->is_loading(sequence)) {
+  if (hierarchy_connector_ && hierarchy_connector_->is_restoring(sequence)) {
     return;
   }
   CHECK(sequence != nullptr);
@@ -871,9 +859,9 @@ bool KVCacheManager::exceeds_decode_capacity(Sequence* sequence) const {
 
 void KVCacheManager::deallocate_without_cache(Sequence* sequence) {
   DCHECK(sequence != nullptr);
-  if (host_connector_) {
+  if (hierarchy_connector_) {
     device_blocks_->assign_rank(sequence);
-    host_connector_->cancel_load(sequence);
+    hierarchy_connector_->release_sequence(sequence);
   }
   sequence->reset();
 }
@@ -894,19 +882,20 @@ void KVCacheManager::reserve_virtual_memory_padding_blocks() {
 }
 
 bool KVCacheManager::needs_shared_reprobe(Sequence* sequence) const {
-  return host_connector_ ? host_connector_->needs_match(sequence)
-                         : sequence->kv_state().num_blocks(BlockType::KV) == 0;
+  return hierarchy_connector_
+             ? hierarchy_connector_->needs_match(sequence)
+             : sequence->kv_state().num_blocks(BlockType::KV) == 0;
 }
 
 bool KVCacheManager::supports_host_cache_restore() const {
-  return host_connector_ != nullptr;
+  return hierarchy_connector_ != nullptr;
 }
 
 HostCacheRestorePoint KVCacheManager::select_host_cache_restore(
     Sequence* sequence,
     size_t max_copy_units,
     const PrefillRestoreSources* sources) {
-  if (!host_connector_) {
+  if (!hierarchy_connector_) {
     const size_t units = sequence->host_cache_copy_units();
     if (units && units <= max_copy_units) {
       return {sequence->kv_cache_tokens_num(), units};
@@ -914,7 +903,7 @@ HostCacheRestorePoint KVCacheManager::select_host_cache_restore(
     return {sequence->kv_state().kv_cache_tokens_num(), 0};
   }
   device_blocks_->assign_rank(sequence);
-  return host_connector_->select_load(
+  return hierarchy_connector_->select_restore(
       sequence,
       max_copy_units,
       sources ? sources : restore_batch_for(*sequence));
@@ -925,7 +914,7 @@ HostCacheRestorePoint KVCacheManager::estimate_host_cache_restore(
     PrefillRestoreEstimate& estimate) {
   const auto full = select_host_cache_restore(
       sequence, std::numeric_limits<size_t>::max(), &estimate);
-  if (host_connector_ &&
+  if (hierarchy_connector_ &&
       full.restore_target_tokens > sequence->kv_state().kv_cache_tokens_num()) {
     estimate.offer(*sequence,
                    device_blocks_->at(sequence->dp_rank()),
@@ -937,21 +926,29 @@ HostCacheRestorePoint KVCacheManager::estimate_host_cache_restore(
 void KVCacheManager::trim_host_cache(
     Sequence* sequence,
     const HostCacheRestorePoint& selected_restore) {
-  if (!host_connector_) {
+  if (!hierarchy_connector_) {
     sequence->set_host_cache_restore(selected_restore.restore_target_tokens,
                                      selected_restore.copy_units);
     return;
   }
   device_blocks_->assign_rank(sequence);
-  host_connector_->trim(sequence, selected_restore);
+  hierarchy_connector_->trim_restore(sequence, selected_restore);
 }
 
 bool KVCacheManager::has_storage_prefetch() const {
-  return hierarchy_connector_ != nullptr && !options_.instance_is_decode();
+  return hierarchy_connector_ && hierarchy_connector_->has_store() &&
+         !options_.instance_is_decode();
 }
 
-void KVCacheManager::prefetch_from_storage(std::shared_ptr<Request> request,
-                                           PrefetchDoneCallback done) {
+void KVCacheManager::configure_store(KVStoreLookupConfig config) {
+  CHECK(has_storage_prefetch());
+  hierarchy_connector_->configure_store(std::move(config));
+}
+
+void KVCacheManager::prefetch_from_storage(
+    std::shared_ptr<Request> request,
+    PrefetchDoneCallback done,
+    const KVCacheLookupExecutor& execute_lookup) {
   if (!has_storage_prefetch()) {
     done(std::move(request));
     return;
@@ -967,23 +964,8 @@ void KVCacheManager::prefetch_from_storage(std::shared_ptr<Request> request,
                      << ready->request_id() << ": " << status.message();
         }
         done(std::move(ready));
-      });
-}
-
-void KVCacheManager::set_prefetch_completion_callback(
-    PrefetchCompletionCallback callback) {
-  for (auto* connector : connectors()) {
-    if (connector) {
-      connector->set_completion_callback(callback);
-    }
-  }
-}
-void KVCacheManager::drain_prefetch_completions() {
-  for (auto* connector : connectors()) {
-    if (connector) {
-      connector->drain_completions();
-    }
-  }
+      },
+      execute_lookup);
 }
 
 void KVCacheManager::shutdown_storage_prefetch() {

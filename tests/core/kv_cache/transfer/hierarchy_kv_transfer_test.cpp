@@ -17,6 +17,8 @@ limitations under the License.
 
 #include <gtest/gtest.h>
 
+#include "core/common/scheduler_task_queue.h"
+
 #if defined(USE_NPU)
 #include <acl/acl.h>
 #endif
@@ -261,7 +263,7 @@ void check_host_restore_after_source_reuse(bool fabric) {
   pool.deallocate(&source);
   pool.transfer_blocks();
   EXPECT_TRUE(pool.has_pending_async_block_release());
-  pool.drain_prefetch_completions();
+  pool.scheduler_tasks()->run_ready();
   EXPECT_FALSE(pool.has_pending_async_block_release());
 
   // Allocate the full usable device pool, evicting source prefixes, then
@@ -302,7 +304,7 @@ void check_host_restore_after_source_reuse(bool fabric) {
       ASSERT_TRUE(params.parallel.synchronize_layer(layer));
     }
   }
-  pool.drain_prefetch_completions();
+  pool.scheduler_tasks()->run_ready();
   EXPECT_EQ(restored.kv_state().num_cached_blocks(BlockType::KV), 2u);
   for (size_t layer = 0; layer < caches.size(); ++layer) {
     for (size_t block = 0; block < 2; ++block) {

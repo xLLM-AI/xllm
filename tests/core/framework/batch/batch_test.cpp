@@ -32,6 +32,8 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "core/common/scheduler_task_queue.h"
+#include "core/disaggregation/pd_connector.h"
 #include "core/distributed_runtime/worker_model_codec.h"
 #include "core/framework/batch/batch_group.h"
 #include "core/framework/batch/forward_input_builder.h"
@@ -2136,19 +2138,23 @@ TEST(BatchTest, ChunkedPDTransferUsesStepWindow) {
   info.remote_instance_info.dp_size = 1;
   seq.kv_state().start_pd_send(std::move(info));
 
-  std::vector<Sequence*> sequences = {&seq};
-  std::vector<uint32_t> budgets = {8};
-  const BatchInputData batch_input_data{
-      sequences, budgets, {}, {}, 0, BatchForwardType::PREFILL};
-  ForwardInputBuilder builder(batch_input_data, nullptr);
-
-  LlmForwardInput input = builder.build_forward_input();
+  SchedulerTaskQueue scheduler_tasks;
+  auto connector = PDConnector::create(scheduler_tasks, nullptr, nullptr);
+  BatchGroup batches(1);
+  auto& batch = batches[0];
+  batch.add(&seq, 8);
+  connector->bind_batch(batches, 1);
+  LlmForwardInput input = batch.prepare_forward_input(ModelArgs());
 
   ASSERT_EQ(input.transfer_kv_infos.size(), 1u);
   const KVTransferMapping& mapping =
       find_mapping(input.transfer_kv_infos[0], BlockType::KV);
   EXPECT_EQ(mapping.local_ids, (std::vector<uint64_t>{1, 2}));
   EXPECT_EQ(mapping.remote_ids, (std::vector<uint64_t>{100, 101}));
+  EXPECT_EQ(seq.kv_state().pd_transfer()->next_block_idx(BlockType::KV), 0u);
+  batch.process_sample_output(RawForwardOutput{}, BatchOutputAction::IMMEDIATE);
+  scheduler_tasks.run_ready();
+  seq.kv_state().pd_transfer()->wait_for_push();
   EXPECT_EQ(seq.kv_state().pd_transfer()->next_block_idx(BlockType::KV), 2u);
 }
 
@@ -2191,24 +2197,27 @@ TEST(BatchTest, PrefixCacheTransferIgnoresKvCacheCursor) {
   info.remote_instance_info.dp_size = 1;
   seq.kv_state().start_pd_send(std::move(info));
 
-  std::vector<Sequence*> sequences = {&seq};
-  std::vector<uint32_t> budgets = {2};
-  const BatchInputData batch_input_data{
-      sequences, budgets, {}, {}, 0, BatchForwardType::PREFILL};
-  ForwardInputBuilder builder(batch_input_data, nullptr);
-
-  LlmForwardInput input = builder.build_forward_input();
+  SchedulerTaskQueue scheduler_tasks;
+  auto connector = PDConnector::create(scheduler_tasks, nullptr, nullptr);
+  BatchGroup batches(1);
+  auto& batch = batches[0];
+  batch.add(&seq, 2);
+  connector->bind_batch(batches, 1);
+  LlmForwardInput input = batch.prepare_forward_input(ModelArgs());
 
   ASSERT_EQ(input.transfer_kv_infos.size(), 1u);
   const KVTransferMapping& mapping =
       find_mapping(input.transfer_kv_infos[0], BlockType::KV);
   EXPECT_EQ(mapping.local_ids, (std::vector<uint64_t>{1, 2, 3}));
   EXPECT_EQ(mapping.remote_ids, (std::vector<uint64_t>{100, 101, 102}));
+  EXPECT_EQ(seq.kv_state().pd_transfer()->next_block_idx(BlockType::KV), 0u);
+  batch.process_sample_output(RawForwardOutput{}, BatchOutputAction::IMMEDIATE);
+  scheduler_tasks.run_ready();
+  seq.kv_state().pd_transfer()->wait_for_push();
   EXPECT_EQ(seq.kv_state().pd_transfer()->next_block_idx(BlockType::KV), 2u);
 }
 
 TEST(BatchTest, ForwardInputPreservesTransferInfoAndBatchId) {
-  const uint64_t batch_id = 42;
   BlockManager::Options options;
   options.num_blocks(8).block_size(4);
   BlockManagerImpl manager(options);
@@ -2244,24 +2253,23 @@ TEST(BatchTest, ForwardInputPreservesTransferInfoAndBatchId) {
   info.remote_instance_info.dp_size = 1;
   seq.kv_state().start_pd_send(std::move(info));
 
-  std::vector<Sequence*> sequences = {&seq};
-  std::vector<uint32_t> budgets = {8};
-  const BatchInputData batch_input_data{
-      sequences, budgets, {}, {}, batch_id, BatchForwardType::PREFILL};
-  ForwardInputBuilder builder(batch_input_data, nullptr);
-
-  LlmForwardInput input = builder.build_forward_input();
+  SchedulerTaskQueue scheduler_tasks;
+  auto connector = PDConnector::create(scheduler_tasks, nullptr, nullptr);
+  BatchGroup batches(1);
+  auto& batch = batches[0];
+  batch.add(&seq, 8);
+  connector->bind_batch(batches, 1);
+  LlmForwardInput input = batch.prepare_forward_input(ModelArgs());
 
   ASSERT_EQ(input.transfer_kv_infos.size(), 1u);
   const KVTransferMapping& mapping =
       find_mapping(input.transfer_kv_infos[0], BlockType::KV);
   EXPECT_EQ(mapping.local_ids, (std::vector<uint64_t>{1, 2}));
   EXPECT_EQ(mapping.remote_ids, (std::vector<uint64_t>{100, 101}));
-  EXPECT_EQ(input.input_params.meta.batch_id, batch_id);
+  EXPECT_EQ(input.input_params.meta.batch_id, batch.batch_id());
 }
 
 TEST(BatchTest, ForwardInputPackedRoundTripPreservesTransportFields) {
-  const uint64_t batch_id = 43;
   BlockManager::Options options;
   options.num_blocks(8).block_size(4);
   BlockManagerImpl manager(options);
@@ -2299,13 +2307,13 @@ TEST(BatchTest, ForwardInputPackedRoundTripPreservesTransportFields) {
   info.remote_instance_info.dp_size = 2;
   seq.kv_state().start_pd_send(std::move(info));
 
-  std::vector<Sequence*> sequences = {&seq};
-  std::vector<uint32_t> budgets = {4};
-  const BatchInputData batch_input_data{
-      sequences, budgets, {}, {}, batch_id, BatchForwardType::PREFILL};
-  ForwardInputBuilder builder(batch_input_data, nullptr);
-
-  LlmForwardInput input = builder.build_forward_input();
+  SchedulerTaskQueue scheduler_tasks;
+  auto connector = PDConnector::create(scheduler_tasks, nullptr, nullptr);
+  BatchGroup batches(1);
+  auto& batch = batches[0];
+  batch.add(&seq, 4);
+  connector->bind_batch(batches, 1);
+  LlmForwardInput input = batch.prepare_forward_input(ModelArgs());
   input.input_params.parallel.dp_global_batch_generations = {3, 7};
   input.input_params.parallel.dp_global_sequence_nums = {1, 0};
   input.input_params.embedding.mtp_bootstrap_row_idxes = {0};
@@ -2333,7 +2341,7 @@ TEST(BatchTest, ForwardInputPackedRoundTripPreservesTransportFields) {
   LlmForwardInput round_trip;
   reader_manager.input_read(round_trip, torch::Device(torch::kCPU));
 
-  EXPECT_EQ(round_trip.input_params.meta.batch_id, batch_id);
+  EXPECT_EQ(round_trip.input_params.meta.batch_id, batch.batch_id());
   EXPECT_TRUE(round_trip.input_params.meta.is_graph_warmup);
   EXPECT_TRUE(equal(round_trip.token_ids, std::vector<int32_t>({1, 2, 3, 4})));
   ASSERT_EQ(round_trip.transfer_kv_infos.size(), 1u);

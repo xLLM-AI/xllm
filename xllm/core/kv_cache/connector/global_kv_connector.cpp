@@ -20,7 +20,7 @@ limitations under the License.
 #include <algorithm>
 
 #include "core/framework/request/request.h"
-#include "core/util/threadpool.h"
+#include "core/util/timer.h"
 
 namespace xllm {
 
@@ -115,9 +115,10 @@ class GlobalKVConnector::WritePlan final : public TransferPlan {
 };
 
 GlobalKVConnector::GlobalKVConnector(
+    SchedulerTaskQueue& scheduler_tasks,
     std::shared_ptr<KVTransferCoordinatorBase> workers)
-    : workers_(std::move(workers)) {}
-GlobalKVConnector::~GlobalKVConnector() { shutdown(); }
+    : KVConnector(scheduler_tasks), workers_(std::move(workers)) {}
+GlobalKVConnector::~GlobalKVConnector() { wait_for_io(); }
 
 KVConnector::BuildResult GlobalKVConnector::build_transfer_plan(
     TransferOption&& option) {
@@ -145,90 +146,28 @@ KVConnector::BuildResult GlobalKVConnector::build_transfer_plan(
       std::make_shared<WritePlan>(*this, *snapshot, std::move(mappings)));
 }
 
-void GlobalKVConnector::initialize_store_lookup(
-    std::unique_ptr<KVStoreMetadata> metadata,
-    std::vector<KeyPrefixes> layouts,
-    uint32_t timeout_ms) {
-  CHECK(metadata) << "Failed to initialize Store prefix lookup";
-  metadata_ = std::move(metadata);
-  layouts_ = std::move(layouts);
-  lookup_timeout_ms_ = timeout_ms;
-  lookup_thread_ = std::make_unique<ThreadPool>(1, false, "GlobalKV.lookup");
+void GlobalKVConnector::configure_lookup(KVStoreLookupConfig config) {
+  CHECK(config.metadata) << "Failed to initialize Store prefix lookup";
+  metadata_ = std::move(config.metadata);
+  lookup_timeout_ms_ = config.timeout_ms;
 }
 
 GlobalKVConnector::LookupResult GlobalKVConnector::match_store_prefix(
     uint32_t dp_rank,
-    const HostKVConnector::StoreProbe& probe) const {
-  const auto& blocks = probe.keys.transfer_infos;
-  const auto& prefixes = layouts_.at(dp_rank);
-  std::vector<std::string> keys;
-  std::vector<size_t> offsets{0};
-  offsets.reserve(blocks.size() + 1);
-  for (const auto& block : blocks) {
-    const auto entries = prefixes.find(block.block_type);
-    if (entries != prefixes.end()) {
-      for (const auto& prefix : entries->second) {
-        keys.emplace_back(make_store_object_key(prefix, block));
-      }
-    }
-    offsets.push_back(keys.size());
-  }
-  std::vector<uint8_t> present(blocks.size(), 0);
-  if (keys.empty()) {
+    const HostKVConnector::StoreProbe& probe,
+    const Timer& timer) const {
+  CHECK(metadata_);
+  auto result =
+      metadata_->lookup_prefix(dp_rank, probe.keys, probe.required_tail_units);
+  if (result.hasValue() && lookup_timeout_ms_ &&
+      timer.elapsed_milliseconds() >= lookup_timeout_ms_) {
     return StoragePrefetchRequest{};
   }
-  auto hits = metadata_->exists(keys);
-  if (!hits.hasValue()) {
-    return folly::makeUnexpected(std::move(hits).error());
-  }
-  for (size_t i = 0; i < blocks.size(); ++i) {
-    const auto first = hits->begin() + offsets[i];
-    const auto last = hits->begin() + offsets[i + 1];
-    present[i] = first != last && std::all_of(first, last, [](uint8_t status) {
-                   return status == 1;
-                 });
-  }
-  return probe.keys.select_present_prefix(present, probe.required_tail_units);
+  return result;
 }
 
-void GlobalKVConnector::lookup_prefix(
-    uint32_t dp_rank,
-    std::shared_ptr<const HostKVConnector::StoreProbe> probe,
-    PrefetchResult::StopPredicate stop_requested,
-    LookupDone done) {
-  CHECK(lookup_thread_);
-  lookup_thread_->schedule([this,
-                            dp_rank,
-                            probe = std::move(probe),
-                            stop_requested = std::move(stop_requested),
-                            done = std::move(done),
-                            active = lookups_.track(),
-                            timer = Timer()]() mutable {
-    LookupResult result = StoragePrefetchRequest{};
-    if (!stopping_.load() && !stop_requested()) {
-      result = match_store_prefix(dp_rank, *probe);
-      if (result.hasValue() && lookup_timeout_ms_ &&
-          timer.elapsed_milliseconds() >= lookup_timeout_ms_) {
-        result = StoragePrefetchRequest{};
-      }
-    }
-    if (result.hasValue()) {
-      VLOG(1) << "[GlobalKV][Lookup] dp_rank=" << dp_rank
-              << ", candidates=" << probe->keys.units.size()
-              << ", present=" << result->units.size();
-    }
-    enqueue_completion(
-        [done = std::move(done), result = std::move(result)]() mutable {
-          done(std::move(result));
-        });
-    active.reset();
-  });
-}
-
-void GlobalKVConnector::shutdown() {
+void GlobalKVConnector::wait_for_io() {
   stopping_.store(true);
-  lookups_.wait();
-  drain_completions();
   wait_for_transfers();
 }
 

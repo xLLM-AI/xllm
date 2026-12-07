@@ -37,91 +37,47 @@ constexpr std::chrono::seconds kKVTransferWaitTimeout{60};
 }  // namespace
 
 KVTransferCompletion::KVTransferCompletion(
-    folly::SemiFuture<std::vector<std::string>> future,
-    std::vector<std::string> request_ids)
-    : future_(std::move(future).via(&folly::InlineExecutor::instance())),
-      request_ids_(std::move(request_ids)) {}
+    folly::SemiFuture<std::vector<std::string>> future)
+    : future_(std::move(future).via(&folly::InlineExecutor::instance())) {}
 
 KVTransferCompletion::~KVTransferCompletion() {
   CHECK(!future_.valid())
       << "pending KV transfers must finish before source blocks are released";
 }
 
-std::vector<std::string> KVTransferCompletion::wait(
-    const std::array<ProcessGroup*, 2>& groups,
-    const Device& device) {
+void KVTransferCompletion::wait(const std::array<ProcessGroup*, 2>& groups,
+                                const Device& device) {
   if (!future_.valid()) {
-    return {};
+    return;
   }
   auto future = std::move(future_);
   // Timed SemiFuture waits detach deferred callbacks; retain an eager future.
-  const bool timed_out = !future.wait(kKVTransferWaitTimeout).isReady();
-  if (timed_out) {
-    CHECK(future.wait(kKVTransferWaitTimeout).isReady())
-        << "KV cache push did not finish after timeout";
-  }
+  CHECK(future.wait(kKVTransferWaitTimeout).isReady())
+      << "P/D PUSH completion timed out";
   auto result = std::move(future).getTry();
-  if (result.hasException()) {
-    LOG(ERROR) << "KV cache transfer future failed: "
-               << result.exception().what();
-  }
-  std::vector<std::string> canonical_request_ids = std::move(request_ids_);
-  if (canonical_request_ids.empty()) {
-    return {};
-  }
-  std::sort(canonical_request_ids.begin(), canonical_request_ids.end());
-  const bool all_failed = timed_out || !result.hasValue();
-  auto& local_failed_request_ids =
-      all_failed ? canonical_request_ids : result.value();
-  if (!all_failed) {
-    std::sort(local_failed_request_ids.begin(), local_failed_request_ids.end());
-  }
-  const auto locally_failed = [&](const std::string& request_id) {
-    return all_failed || std::binary_search(local_failed_request_ids.begin(),
-                                            local_failed_request_ids.end(),
-                                            request_id);
-  };
-
-  // Only TP/CP replicas share a request set; DP groups carry unrelated batches.
-  std::array<ProcessGroup*, 2> active_groups{};
-  size_t num_groups = 0;
-  for (ProcessGroup* group : groups) {
-    if (group != nullptr && group->world_size() > 1 &&
-        std::find(active_groups.begin(),
-                  active_groups.begin() + num_groups,
-                  group) == active_groups.begin() + num_groups) {
-      active_groups[num_groups++] = group;
+  CHECK(result.hasValue()) << "Unconfirmed P/D PUSH write: "
+                           << result.exception().what();
+  CHECK(result.value().empty())
+      << "P/D PUSH write failed for " << result.value().front();
+  // Only the output driver returns the sampled token. It must also observe
+  // completion from every TP/CP writer before it may return that token.
+  torch::Tensor ready;
+  ProcessGroup* previous = nullptr;
+  for (auto* group : groups) {
+    if (!group || group->world_size() <= 1 || group == previous) {
+      continue;
     }
-  }
-  if (num_groups == 0) {
-    std::vector<std::string> failed_request_ids;
-    for (const std::string& request_id : canonical_request_ids) {
-      if (locally_failed(request_id)) {
-        failed_request_ids.emplace_back(request_id);
-      }
+    if (!ready.defined()) {
+      ready = torch::ones(
+          {1},
+          torch::TensorOptions().dtype(torch::kInt32).device(device.unwrap()));
     }
-    return failed_request_ids;
+    group->allreduce(ready);
+    previous = group;
   }
-
-  torch::Tensor bitmap_host = torch::zeros(
-      {static_cast<int64_t>(canonical_request_ids.size())}, torch::kInt32);
-  auto* bitmap_data = bitmap_host.data_ptr<int32_t>();
-  for (size_t index = 0; index < canonical_request_ids.size(); ++index) {
-    bitmap_data[index] = locally_failed(canonical_request_ids[index]);
+  if (ready.defined()) {
+    (void)ready.to(torch::kCPU);
   }
-  torch::Tensor bitmap = bitmap_host.to(device);
-  for (size_t group_index = 0; group_index < num_groups; ++group_index) {
-    active_groups[group_index]->allreduce(bitmap);
-  }
-  bitmap_host = bitmap.to(torch::kCPU);
-  bitmap_data = bitmap_host.data_ptr<int32_t>();
-  std::vector<std::string> failed_request_ids;
-  for (size_t index = 0; index < canonical_request_ids.size(); ++index) {
-    if (bitmap_data[index] != 0) {
-      failed_request_ids.emplace_back(canonical_request_ids[index]);
-    }
-  }
-  return failed_request_ids;
 }
 
 class KVTransferTracker::State final {

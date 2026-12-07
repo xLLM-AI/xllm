@@ -662,12 +662,16 @@ void ModelCacheLayout::initialize_costs(const ModelArgs& args,
                            ? sizeof(float)
                            : 2 * sizeof(float) * n_local_kv_heads_;
   }
-  const bool verify = options.num_speculative_tokens > 0 &&
-                      !options.is_draft_engine &&
-                      options.instance_role != InstanceRole::PREFILL &&
-                      (is_qwen3_5_target_model_type(args.model_type()) ||
-                       is_glm5_next_target_model_type(args.model_type()));
-  const int64_t verify_tokens = verify ? options.num_speculative_tokens : 0;
+  const bool qwen_target = is_qwen3_5_target_model_type(args.model_type());
+  // On A2/A3, Qwen GDN prefill uses the checkpoint stride to select BF16
+  // gate rounding. Match the mixed engine's layout on the Prefill peer.
+  const bool uses_speculative_layout =
+      options.num_speculative_tokens > 0 && !options.is_draft_engine &&
+      (options.instance_role == InstanceRole::PREFILL
+           ? qwen_target && Platform::is_npu() && !Platform::is_ascend950()
+           : qwen_target || is_glm5_next_target_model_type(args.model_type()));
+  const int64_t verify_tokens =
+      uses_speculative_layout ? options.num_speculative_tokens : 0;
   linear_conv_state_len_ = args.linear_conv_kernel_dim() - 1 + verify_tokens;
   linear_ssm_checkpoint_stride_ = verify_tokens + 1;
   if (args.linear_num_value_heads() > 0) {

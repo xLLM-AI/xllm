@@ -103,8 +103,6 @@ class ForwardInputBuilder final {
     std::vector<int32_t> eplb_decode_token_mask;
     std::vector<int32_t> mtp_bootstrap_row_idxes;
     std::vector<torch::Tensor> mtp_bootstrap_embeddings;
-    std::vector<TransferKVInfo> transfer_kv_infos;
-    std::vector<std::shared_ptr<KVCacheBlockLease>> transfer_leases;
     std::vector<MMData> scheduled_mm_data_vec;
 
     // for flashinfer
@@ -132,9 +130,6 @@ class ForwardInputBuilder final {
 
   void handle_sampling_parameters(Sequence* sequence,
                                   BuilderState* state_ptr = nullptr);
-  void append_pd_transfer(Sequence* sequence,
-                          uint32_t seq_len,
-                          BuilderState& state);
   void setup_kv_cache_info(Sequence* sequence,
                            uint32_t n_kv_cache_tokens,
                            uint32_t seq_len,

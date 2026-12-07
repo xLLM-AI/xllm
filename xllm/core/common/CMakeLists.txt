@@ -32,6 +32,7 @@ cc_library(
     options.h
     prefill_policy.h
     rate_limiter.h
+    scheduler_task_queue.h
     types.h
     flash_comm1_context.h
   SRCS

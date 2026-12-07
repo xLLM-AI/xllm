@@ -74,10 +74,12 @@ void finalize_host_blocks(bool publish,
 }  // namespace
 
 HostKVConnector::HostKVConnector(
+    SchedulerTaskQueue& scheduler_tasks,
     MultiDPGroupBlockManager& device_managers,
     const KVCacheManagerOptions& options,
     std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator)
-    : device_managers_(device_managers),
+    : KVConnector(scheduler_tasks),
+      device_managers_(device_managers),
       transfer_coordinator_(std::move(transfer_coordinator)),
       pending_writes_(device_managers.size()),
       layerwise_host_offload_(options.layerwise_host_offload()) {
@@ -165,6 +167,7 @@ HostKVConnector::~HostKVConnector() {
   // without publishing through their borrowed Sequence pointers.
   loading_sequences_.clear();
   wait_for_transfers();
+  scheduler_tasks_.run_ready();
   for (auto& queue : pending_writes_) {
     std::shared_ptr<HostPrefixWrite> pair;
     while (queue.try_dequeue(pair)) {
@@ -194,11 +197,12 @@ void HostKVConnector::prepare_transfers(
            sequence->is_prefill_stage());
 }
 
-bool HostKVConnector::has_pending() const {
-  if (has_submitted_transfers() ||
-      std::any_of(host_restore_leases_.begin(),
-                  host_restore_leases_.end(),
-                  [](const auto& lease) { return !lease.expired(); })) {
+bool HostKVConnector::has_pending_hbm_release() const {
+  const auto alive = [](const auto& lease) { return !lease.expired(); };
+  if (std::any_of(
+          host_restore_leases_.begin(), host_restore_leases_.end(), alive) ||
+      std::any_of(
+          host_write_leases_.begin(), host_write_leases_.end(), alive)) {
     return true;
   }
   return std::any_of(pending_writes_.begin(),
@@ -800,6 +804,9 @@ void HostKVConnector::complete_write(int32_t dp_rank,
 }
 
 void HostKVConnector::start_plan(TransferRequest request) {
+  std::erase_if(host_write_leases_,
+                [](const auto& lease) { return lease.expired(); });
+  host_write_leases_.emplace_back(request.write);
   auto built = build_transfer_plan(std::move(request));
   CHECK(built.hasValue());
   auto plan = std::static_pointer_cast<const HostPlan>(*built);
@@ -816,7 +823,15 @@ HostKVConnector::RestoreOption::RestoreOption(Sequence& sequence)
     : dp_rank(sequence.dp_rank()), sequence(&sequence) {}
 
 bool HostKVConnector::submit_restore(Sequence& sequence) {
-  auto built = build_transfer_plan(RestoreOption(sequence));
+  return submit_restore(RestoreOption(sequence));
+}
+
+void HostKVConnector::submit_restore(Batch& batch, uint32_t dp_rank) {
+  submit_restore(RestoreOption(dp_rank, batch));
+}
+
+bool HostKVConnector::submit_restore(RestoreOption&& option) {
+  auto built = build_transfer_plan(std::move(option));
   CHECK(built.hasValue());
   if (!*built) {
     return false;

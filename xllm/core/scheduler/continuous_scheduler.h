@@ -143,7 +143,6 @@ class ContinuousSchedulerBase : public Scheduler {
           nullptr);
 
   void clear_mtp_bootstrap(Request* request);
-  virtual void drain_request_releases() {}
   void populate_heartbeat_request(
       xllm_service::proto::HeartbeatRequest& request,
       bool include_virtual_memory_info);
@@ -186,6 +185,7 @@ class ContinuousSchedulerBase : public Scheduler {
   KVCacheManager* kv_cache_manager_;
 
   std::shared_ptr<SchedulerNotifier> notifier_;
+  std::shared_ptr<SchedulerTaskQueue> scheduler_tasks_;
 
   // a thread safe queue of requests, bounded by options_.request_queue_size()
   // the schedule owns the requests and manages their lifetimes.
@@ -277,6 +277,7 @@ class ContinuousSchedulerBase : public Scheduler {
   bool step_with_schedule_overlap(const absl::Duration& timeout);
 
   void complete_pending_step();
+  void drain_pending_forward();
 
   void refresh_sequences_from_requests(
       const std::vector<std::shared_ptr<Request>>& requests,
