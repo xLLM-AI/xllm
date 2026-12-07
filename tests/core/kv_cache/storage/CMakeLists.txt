@@ -75,11 +75,13 @@ if(USE_NPU)
       static_kv_tensor_allocator_npu_test.cpp
     DEPS
       :static_kv_tensor_allocator
+      :kv_cache_block
       GTest::gtest_main
   )
   set_tests_properties(
     StaticKVTensorAllocatorNpuTest.KeepsDenseNdViewsInOnePhysicalArena
     StaticKVTensorAllocatorNpuTest.InitializesFreshFullPairsWithoutChangingScratchOrPrefixes
+    StaticKVTensorAllocatorNpuTest.ForwardLeaseProtectsPrefixStorageUntilRetirementAndReuse
     PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE
   )
 

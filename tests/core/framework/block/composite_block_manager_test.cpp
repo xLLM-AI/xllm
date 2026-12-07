@@ -3944,6 +3944,105 @@ TEST_F(SharedSlabKVCacheBlockTest, FailedGrowthPreservesExistingStateMappings) {
 }
 
 TEST_F(SharedSlabKVCacheBlockTest,
+       FailedRestoreGrowthCanRetryAndReleaseEverySlab) {
+  const BlockManager::Options options =
+      slab_options(/*num_allocatable_slabs=*/8, /*enable_prefix_cache=*/true);
+  CompositeBlockManager manager(build_composite_partitions(options), options);
+  BlockManager& full = *manager.leaf_of(BlockType::KV);
+  BlockManager& linear = *manager.leaf_of(BlockType::LINEAR);
+  const std::shared_ptr<StaticKVBlockPool>& pool =
+      full.options().shared_block_pool();
+  const size_t initial_free_bytes = manager.num_free_blocks();
+  const size_t initial_full_blocks = full.num_free_blocks();
+  const size_t initial_linear_blocks = linear.num_free_blocks();
+  const std::vector<int32_t> tokens = {1, 2, 3, 4, 5, 6, 7};
+  Sequence source = MakeTestSequence(/*index=*/0, tokens);
+  ASSERT_TRUE(manager.allocate_sequence(&source, /*num_tokens=*/4));
+  source.kv_state().set_kv_cache_tokens_num(4);
+  ASSERT_TRUE(manager.allocate_sequence(&source, /*num_tokens=*/6));
+  source.kv_state().set_kv_cache_tokens_num(6);
+  ASSERT_EQ(linear.num_blocks_in_prefix_cache(), 1u);
+
+  Sequence restored = MakeTestSequence(/*index=*/1, tokens);
+  manager.allocate_shared_for_sequence(&restored);
+  KVCacheState& state = restored.kv_state();
+  ASSERT_EQ(state.kv_cache_tokens_num(), 4u);
+  ASSERT_EQ(state.shared_blocks_num(BlockType::KV), 2u);
+  ASSERT_EQ(state.shared_blocks_num(BlockType::LINEAR), 1u);
+  const int32_t checkpoint_id = restored.get_linear_state_slot_id();
+  std::vector<int32_t> full_ids;
+  std::vector<int32_t> full_rows;
+  full_ids.reserve(state.num_blocks(BlockType::KV));
+  for (const Block& block : state.blocks(BlockType::KV)) {
+    full_ids.emplace_back(block.id());
+    pool->append_full_block_rows(block.id(), &full_rows);
+  }
+  std::vector<int32_t> checkpoint_rows;
+  pool->append_linear_state_rows(checkpoint_id, &checkpoint_rows);
+  const auto published = state.num_cached_blocks();
+
+  // The source keeps its live state and checkpoint pinned. Full growth fits
+  // its remaining KV row, but restoring a shared state needs a private slot.
+  const size_t pressure_count = linear.num_free_blocks();
+  ASSERT_GT(pressure_count, 0u);
+  std::vector<Block> pressure = linear.allocate(pressure_count);
+  ASSERT_EQ(pressure.size(), pressure_count);
+  ASSERT_GT(full.num_free_blocks(), 0u);
+  ASSERT_EQ(linear.num_free_blocks(), 0u);
+  const size_t used_bytes = manager.num_used_blocks();
+  const size_t free_bytes = manager.num_free_blocks();
+  const size_t cached_blocks = manager.num_blocks_in_prefix_cache();
+  EXPECT_FALSE(manager.allocate_sequence(&restored, /*num_tokens=*/6));
+  ASSERT_EQ(state.num_blocks(BlockType::KV), full_ids.size());
+  ASSERT_EQ(state.num_blocks(BlockType::LINEAR), 1u);
+  std::vector<int32_t> unchanged_rows;
+  for (size_t index = 0; index < full_ids.size(); ++index) {
+    EXPECT_EQ(state.blocks(BlockType::KV)[index].id(), full_ids[index]);
+    pool->append_full_block_rows(full_ids[index], &unchanged_rows);
+  }
+  EXPECT_EQ(unchanged_rows, full_rows);
+  EXPECT_EQ(restored.get_linear_state_slot_id(), checkpoint_id);
+  unchanged_rows.clear();
+  pool->append_linear_state_rows(checkpoint_id, &unchanged_rows);
+  EXPECT_EQ(unchanged_rows, checkpoint_rows);
+  EXPECT_EQ(state.num_cached_blocks(), published);
+  EXPECT_EQ(state.kv_cache_tokens_num(), 4u);
+  EXPECT_EQ(manager.num_used_blocks(), used_bytes);
+  EXPECT_EQ(manager.num_free_blocks(), free_bytes);
+  EXPECT_EQ(manager.num_blocks_in_prefix_cache(), cached_blocks);
+
+  Block::release(std::move(pressure));
+  ASSERT_TRUE(manager.allocate_sequence(&restored, /*num_tokens=*/6));
+  EXPECT_NE(restored.get_linear_state_slot_id(), checkpoint_id);
+  EXPECT_EQ(state.blocks(BlockType::LINEAR).front().id(), checkpoint_id);
+  state.set_kv_cache_tokens_num(6);
+  manager.deallocate_for_sequence(&source);
+  manager.deallocate_for_sequence(&restored);
+  EXPECT_EQ(manager.num_used_blocks(), 0u);
+
+  Sequence repeated = MakeTestSequence(/*index=*/2, tokens);
+  manager.allocate_shared_for_sequence(&repeated);
+  EXPECT_EQ(repeated.kv_cache_tokens_num(), 4u);
+  EXPECT_EQ(repeated.get_linear_state_slot_id(), checkpoint_id);
+  ASSERT_EQ(repeated.kv_state().num_blocks(BlockType::KV), full_ids.size());
+  for (size_t index = 0; index < full_ids.size(); ++index) {
+    EXPECT_EQ(repeated.kv_state().blocks(BlockType::KV)[index].id(),
+              full_ids[index]);
+  }
+  manager.deallocate_for_sequence(&repeated, /*cache_prefix=*/false);
+  EXPECT_EQ(manager.num_used_blocks(), 0u);
+  const size_t full_cached_blocks = full.num_blocks_in_prefix_cache();
+  EXPECT_GT(full_cached_blocks, 0u);
+  EXPECT_EQ(full.evict_prefix_cache(full_cached_blocks), full_cached_blocks);
+  EXPECT_EQ(linear.evict_prefix_cache(linear.num_blocks_in_prefix_cache()), 1u);
+  EXPECT_EQ(manager.num_blocks_in_prefix_cache(), 0u);
+  EXPECT_EQ(manager.num_used_blocks(), 0u);
+  EXPECT_EQ(manager.num_free_blocks(), initial_free_bytes);
+  EXPECT_EQ(full.num_free_blocks(), initial_full_blocks);
+  EXPECT_EQ(linear.num_free_blocks(), initial_linear_blocks);
+}
+
+TEST_F(SharedSlabKVCacheBlockTest,
        FinalAliasKeepsSlabsPinnedAcrossCacheEviction) {
   const BlockManager::Options options =
       slab_options(/*num_allocatable_slabs=*/3, /*enable_prefix_cache=*/true);
