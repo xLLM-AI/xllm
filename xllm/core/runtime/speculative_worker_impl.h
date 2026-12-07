@@ -148,6 +148,8 @@ class SpeculativeWorkerImpl : public WorkerImpl {
     return false;
   }
 
+  virtual void prepare_target_input(TargetInput& input);
+
   // Algorithm-specific virtual methods for subclasses to implement
   virtual std::optional<ForwardOutput> step_prefill(
       const TargetInput& input) = 0;

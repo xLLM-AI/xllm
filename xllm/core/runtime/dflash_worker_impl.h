@@ -62,6 +62,8 @@ class DFlashWorkerImpl : public DraftModelSpecWorkerImpl<TargetInput> {
   using DraftModelSpecWorkerImpl<TargetInput>::step_no_sync;
   using DraftModelSpecWorkerImpl<TargetInput>::update_decode_step_input;
 
+  void prepare_target_input(TargetInput& input) override;
+
   std::optional<ForwardOutput> step_prefill(const TargetInput& input) override;
 
   std::optional<ForwardOutput> step_decode(const TargetInput& input) override;

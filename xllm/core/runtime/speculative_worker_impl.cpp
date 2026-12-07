@@ -18,16 +18,13 @@ limitations under the License.
 #include <algorithm>
 
 #include "common/global_flags.h"
-#include "core/common/constants.h"
 #include "core/common/types.h"
 #include "core/framework/batch/decode_input_builder.h"
-#include "core/framework/config/model_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/constrained/json_object_grammar.h"
 #include "core/framework/eplb/eplb_utils.h"
 #include "core/framework/model/model_args.h"
 #include "core/kv_cache/layout/kv_cache_shape.h"
-#include "core/layers/common/expanded_decode_metadata_builder.h"
 #include "core/util/tensor_helper.h"
 #include "runtime/decode_graph_bucket.h"
 #include "runtime/llm_worker_impl.h"
@@ -47,14 +44,6 @@ void prepare_dummy_input(Input& input, const WorkerImpl& worker) {
     return;
   }
   const auto& options = worker.options();
-#if defined(USE_NPU)
-  const bool python_block_decode =
-      options.enable_graph() &&
-      ModelConfig::is_python_model_impl(options.model_impl()) &&
-      SpeculativeConfig::is_block_diffusion_algorithm(
-          options.speculative_algorithm()) &&
-      params.meta.batch_forward_type.is_decode();
-#endif
   const int32_t num_speculative_tokens = options.num_speculative_tokens();
   int32_t query_width = num_speculative_tokens + 1;
   if (options.is_draft_engine()) {
@@ -83,32 +72,8 @@ void prepare_dummy_input(Input& input, const WorkerImpl& worker) {
     params.attention.host.kv_cache_tokens_nums = {0};
     params.attention.host.new_cache_slots.assign(query_width,
                                                  /*value=*/-1);
-#if defined(USE_NPU)
-    if (python_block_decode) {
-      // Idle verification ranks must enter the same graph collectives as
-      // active ranks. Chunked-prefill metadata instead selects eager execution.
-      DecodeBuildBuffers buffers;
-      buffers.out_block_table_stride = 1;
-      buffers.out_q_seq_lens = {query_width};
-      buffers.out_kv_seq_lens = {query_width};
-      buffers.out_new_cache_slots.assign(query_width, kPadSlotId);
-      buffers.out_block_tables = {kPaddingBlockId};
-      buffers.out_paged_kv_indptr = {0, 1};
-      buffers.out_paged_kv_indices = {kPaddingBlockId};
-      buffers.out_paged_kv_last_page_len = {query_width};
-      build_decode_metadata(params, buffers);
-      params.meta.num_sequences = 0;
-    }
-#endif
     params.attention.rebuild_device_buffer(
         context.get_tensor_options().device());
-#if defined(USE_NPU)
-    if (python_block_decode &&
-        has_linear_attention_layers(context.get_model_args())) {
-      layer::ExpandedDecodeMetadataBuilder::update_expanded_decode_metadata(
-          ModelParamsView(params), options.block_size());
-    }
-#endif
   }
 }
 
@@ -134,7 +99,7 @@ SpeculativeWorkerImpl<TargetInput>::SpeculativeWorkerImpl(
     : WorkerImpl(parallel_args, device, options, parallel_args.dp_size() > 1) {
   target_options.enable_schedule_overlap(/*enable_schedule_overlap=*/false);
   auto prepare_input = [this](TargetInput& input) {
-    ::xllm::prepare_dummy_input(input, *impl_);
+    prepare_target_input(input);
 #if defined(USE_NPU)
     if (!impl_->uses_npu_dp_ep_padding()) {
       return;
@@ -192,6 +157,12 @@ SpeculativeWorkerImpl<TargetInput>::SpeculativeWorkerImpl(
     LOG(FATAL) << "Unsupported speculative worker type: "
                << worker_type.to_string();
   }
+}
+
+template <typename TargetInput>
+void SpeculativeWorkerImpl<TargetInput>::prepare_target_input(
+    TargetInput& input) {
+  ::xllm::prepare_dummy_input(input, *impl_);
 }
 
 template <typename TargetInput>

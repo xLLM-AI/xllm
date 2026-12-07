@@ -203,6 +203,46 @@ bool DFlashWorkerImpl<TargetInput>::init_model(
 }
 
 template <typename TargetInput>
+void DFlashWorkerImpl<TargetInput>::prepare_target_input(TargetInput& input) {
+#if defined(USE_NPU)
+  const bool idle_decode =
+      input.input_params.meta.num_sequences == 0 &&
+      input.input_params.meta.batch_forward_type.is_decode();
+#endif
+  SpeculativeWorkerImpl<TargetInput>::prepare_target_input(input);
+#if defined(USE_NPU)
+  auto& params = input.input_params;
+  const auto& target_options = impl_->options();
+  if (!idle_decode || !params.meta.batch_forward_type.is_chunked_prefill() ||
+      !target_options.enable_graph() ||
+      !ModelConfig::is_python_model_impl(target_options.model_impl())) {
+    return;
+  }
+
+  // Generic multi-token padding selects chunked prefill. Idle block targets
+  // must instead join the active ranks' decode-graph collectives.
+  const int32_t query_width = params.meta.q_max_seq_len;
+  DecodeBuildBuffers buffers;
+  buffers.out_block_table_stride = 1;
+  buffers.out_q_seq_lens = {query_width};
+  buffers.out_kv_seq_lens = {query_width};
+  buffers.out_new_cache_slots.assign(query_width, kPadSlotId);
+  buffers.out_block_tables = {kPaddingBlockId};
+  buffers.out_paged_kv_indptr = {0, 1};
+  buffers.out_paged_kv_indices = {kPaddingBlockId};
+  buffers.out_paged_kv_last_page_len = {query_width};
+  build_decode_metadata(params, buffers);
+  params.meta.num_sequences = 0;
+  params.attention.rebuild_device_buffer(
+      impl_->context_.get_tensor_options().device());
+  if (target_is_hybrid_recurrent_) {
+    layer::ExpandedDecodeMetadataBuilder::update_expanded_decode_metadata(
+        ModelParamsView(params), target_options.block_size());
+  }
+#endif
+}
+
+template <typename TargetInput>
 std::optional<ForwardOutput> DFlashWorkerImpl<TargetInput>::step_empty(
     const TargetInput& input) {
   if (!input.input_params.meta.batch_forward_type.is_decode()) {
