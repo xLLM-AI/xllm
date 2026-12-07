@@ -17,7 +17,6 @@ limitations under the License.
 
 #include "core/common/types.h"
 #include "core/framework/config/eplb_config.h"
-#include "core/framework/config/execution_config.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/load_config.h"
 #include "core/framework/config/model_config.h"
@@ -174,7 +173,7 @@ std::optional<std::string> validate_context_parallel_config(
                "; supported models are qwen3, glm_moe_dsa, deepseek_v4, "
                "glm5_next, glm5_next_text and glm5_3_flash.";
       }
-      if (ExecutionConfig::get_instance().enable_torch_compile()) {
+      if (options.enable_torch_compile()) {
         return "Python model-side CP requires enable_torch_compile=false";
       }
       const bool is_glm5_next = is_glm5_next_target_model_type(model_type);

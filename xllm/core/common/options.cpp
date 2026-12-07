@@ -65,6 +65,8 @@ void Options::validate(std::string_view model_type,
 }
 
 void Options::validate() const {
+  CHECK(!enable_graph() || !enable_torch_compile())
+      << "enable_graph and enable_torch_compile cannot be enabled together";
   CHECK(indexer_cache_dtype() == "auto" || indexer_cache_dtype() == "int8")
       << "Invalid indexer_cache_dtype=\"" << indexer_cache_dtype()
       << "\". Supported values are exactly \"auto\" and \"int8\".";
@@ -72,8 +74,8 @@ void Options::validate() const {
   CHECK_GE(cp_size(), 1) << "cp_size must be greater than or equal to 1";
   if (ModelConfig::is_python_model_impl(
           ModelConfig::get_instance().model_impl())) {
-    ExecutionConfig::validate_python_graph_dp(
-        dp_size(), ExecutionConfig::get_instance().enable_torch_compile());
+    ExecutionConfig::validate_python_graph_dp(dp_size(),
+                                              enable_torch_compile());
   }
   const ParallelConfig& parallel_config = ParallelConfig::get_instance();
   CHECK_GE(parallel_config.kv_split_size(), 0)
@@ -104,13 +106,11 @@ void Options::validate(std::string_view model_type) const {
   const int32_t layerwise_split_size =
       ParallelConfig::get_instance().layerwise_split_size();
   const bool is_python = ModelConfig::is_python_model_impl(model_impl);
-  const auto& execution = ExecutionConfig::get_instance();
   if (is_python) {
-    ExecutionConfig::validate_python_graph_model(
-        model_type,
-        layerwise_split_size,
-        execution.enable_graph(),
-        execution.enable_torch_compile());
+    ExecutionConfig::validate_python_graph_model(model_type,
+                                                 layerwise_split_size,
+                                                 enable_graph(),
+                                                 enable_torch_compile());
   } else if (layerwise_split_size > 1) {
     CHECK(model_type == "deepseek_v32" || model_type == "glm_moe_dsa")
         << "layerwise_split_size > 1 is only supported for deepseek_v32 and "
@@ -122,7 +122,7 @@ void Options::validate(std::string_view model_type) const {
   if (kv_cache_dtype() == "fp8_e4m3") {
 #if defined(USE_CUDA)
     CHECK(is_python) << "Native FP8 KV requires the CUDA Python Executor.";
-    CHECK(!execution.enable_torch_compile())
+    CHECK(!enable_torch_compile())
         << "Native FP8 KV does not support torch.compile.";
     CHECK(!KVCacheConfig::get_instance().enable_vmm_kvcache())
         << "Native FP8 KV requires resident pages; VMM is not supported.";
@@ -272,6 +272,7 @@ std::string Options::to_string() const {
      << ", profile_backend: " << profile_backend()
      << ", profile_dir: " << profile_dir()
      << ", enable_graph: " << enable_graph()
+     << ", enable_torch_compile: " << enable_torch_compile()
      << ", disable_graph_warmup: " << disable_graph_warmup()
      << ", enable_fia_decode: " << enable_fia_decode()
      << ", enable_graph_vmm_pool: " << enable_graph_vmm_pool()

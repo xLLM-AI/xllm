@@ -166,8 +166,8 @@ TEST(NpuCpCapabilityTest, PythonCpAllowsAclGraphAndRejectsTorchCompile) {
     model_config.model_impl(original_model_impl);
     execution_config = original_execution_config;
   });
-  execution_config.enable_torch_compile(/*value=*/false)
-      .enable_graph(/*value=*/true);
+  execution_config.enable_torch_compile(/*value=*/true)
+      .enable_graph(/*value=*/false);
   model_config.model_impl("python");
   parallel_config.kv_split_size(1);
 
@@ -177,15 +177,19 @@ TEST(NpuCpCapabilityTest, PythonCpAllowsAclGraphAndRejectsTorchCompile) {
       .cp_size(4)
       .dp_size(1)
       .ep_size(16)
-      .instance_role(/*value=*/InstanceRole::PREFILL);
+      .instance_role(/*value=*/InstanceRole::PREFILL)
+      .enable_graph(/*value=*/true)
+      .enable_torch_compile(/*value=*/false);
   EXPECT_FALSE(validate_context_parallel_config(options, kLlmEngine, kGlm52)
                    .has_value());
 
-  execution_config.enable_graph(/*value=*/false);
+  options.enable_graph(/*value=*/false);
+  execution_config.enable_graph(/*value=*/true);
   EXPECT_FALSE(validate_context_parallel_config(options, kLlmEngine, kGlm52)
                    .has_value());
 
-  execution_config.enable_torch_compile(/*value=*/true);
+  options.enable_torch_compile(/*value=*/true);
+  execution_config.enable_torch_compile(/*value=*/false);
   EXPECT_NE(validate_context_parallel_config(options, kLlmEngine, kGlm52)
                 .value_or(std::string{})
                 .find(/*str=*/"enable_torch_compile=false"),
