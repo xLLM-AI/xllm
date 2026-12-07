@@ -28,6 +28,7 @@ limitations under the License.
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -4245,6 +4246,161 @@ TEST_F(CacheTierManagerTest, TypedLayoutSupportsStoragePrefetch) {
                       /*transfer_coordinator=*/nullptr);
   EXPECT_EQ(CacheTierTestPeer::host_leaves(pool).size(), 3u);
 }
+
+namespace {
+
+enum class HostRestoreStrategy : uint8_t {
+  DENSE,
+  RECURRENT,
+  GROUPED,
+};
+
+class CacheRestoreLifecycleTest
+    : public CacheTierManagerTest,
+      public ::testing::WithParamInterface<HostRestoreStrategy> {};
+
+TEST_P(CacheRestoreLifecycleTest,
+       CancelledRestoreRetiresBeforeReplacementPrefixBecomesReusable) {
+  const HostRestoreStrategy strategy = GetParam();
+  KVCacheManager::Options options;
+  size_t restore_tokens = 256;
+  switch (strategy) {
+    case HostRestoreStrategy::DENSE:
+      options = make_flat_kv_options();
+      break;
+    case HostRestoreStrategy::RECURRENT:
+      options = make_flat_kv_linear_options();
+      break;
+    case HostRestoreStrategy::GROUPED:
+      options = make_typed_cache_options();
+      restore_tokens = 16384;
+      break;
+  }
+  auto transfers = std::make_shared<RecordingHostRestoreCoordinator>(
+      /*deferred=*/true);
+  KVCacheManager pool(options,
+                      /*dp_size=*/1,
+                      /*page_allocator=*/nullptr,
+                      std::nullopt,
+                      std::nullopt,
+                      transfers);
+  auto* device = CacheTierTestPeer::device_composite(pool);
+  const auto& host = CacheTierTestPeer::host_leaves(pool);
+  std::unordered_map<BlockType, size_t> device_free;
+  std::unordered_map<BlockType, size_t> host_free;
+  const size_t reuse_tokens =
+      strategy == HostRestoreStrategy::RECURRENT ? 384 : restore_tokens;
+  const std::vector<int32_t> tokens(reuse_tokens + 1, 101);
+  const std::vector<int32_t> host_tokens(restore_tokens + 1, 101);
+  for (const auto& [type, entry] : device->leaf_entries()) {
+    device_free.emplace(type, entry.leaf->num_free_blocks());
+    host_free.emplace(type, host.at(type).leaf->num_free_blocks());
+    seed_host_prefix(host.at(type).leaf, host_tokens);
+  }
+  Sequence sequence = make_test_sequence(/*index=*/0, tokens);
+  size_t completed_copies = 0;
+  ScopeGuard finish_copies([&] {
+    for (; completed_copies < transfers->dispatch_count(); ++completed_copies) {
+      transfers->complete(/*success=*/true, completed_copies);
+    }
+    pool.drain_prefetch_completions();
+  });
+  ASSERT_TRUE(allocate_with_host_cache_budget(
+      &pool, &sequence, tokens.size(), std::numeric_limits<size_t>::max()));
+  ASSERT_FALSE(CacheTierTestPeer::pending_load_infos(pool).empty());
+  CacheTierTestPeer::dispatch_pending_h2d(pool, sequence);
+  ASSERT_EQ(transfers->dispatch_count(), 1u);
+  std::unordered_map<BlockType, std::unordered_set<int32_t>>
+      retired_destinations;
+  for (const auto& info : transfers->dispatched_infos()) {
+    retired_destinations[info.block_type].insert(info.dst_block_id);
+  }
+  ASSERT_EQ(retired_destinations.size(), device->leaf_entries().size());
+  pool.deallocate_without_cache(&sequence);
+  EXPECT_FALSE(sequence.has_any_blocks());
+  EXPECT_TRUE(pool.has_pending_async_block_release());
+  for (const auto& [type, entry] : device->leaf_entries()) {
+    SCOPED_TRACE(static_cast<int32_t>(type));
+    EXPECT_GT(entry.leaf->num_used_blocks(), 0u);
+    EXPECT_EQ(entry.leaf->num_blocks_in_prefix_cache(), 0u);
+  }
+
+  ASSERT_TRUE(allocate_with_host_cache_budget(
+      &pool, &sequence, tokens.size(), std::numeric_limits<size_t>::max()));
+  CacheTierTestPeer::dispatch_pending_h2d(pool, sequence);
+  ASSERT_EQ(transfers->dispatch_count(), 2u);
+  for (const auto& info : transfers->dispatched_infos()) {
+    SCOPED_TRACE(static_cast<int32_t>(info.block_type));
+    EXPECT_FALSE(
+        retired_destinations.at(info.block_type).contains(info.dst_block_id));
+  }
+  transfers->complete(/*success=*/true, /*copy_index=*/0);
+  ++completed_copies;
+  pool.drain_prefetch_completions();
+  pool.publish_prefix(&sequence);
+  for (const auto& [type, entry] : device->leaf_entries()) {
+    SCOPED_TRACE(static_cast<int32_t>(type));
+    EXPECT_EQ(entry.leaf->num_blocks_in_prefix_cache(), 0u);
+  }
+
+  transfers->complete(/*success=*/true, /*copy_index=*/1);
+  ++completed_copies;
+  pool.drain_prefetch_completions();
+  EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), restore_tokens);
+  EXPECT_FALSE(pool.has_pending_async_block_release());
+  if (strategy == HostRestoreStrategy::RECURRENT) {
+    // A restored state remains writable. Forward must reach a new checkpoint
+    // before the next growth can publish a reusable recurrent prefix.
+    sequence.kv_state().set_kv_cache_tokens_num(reuse_tokens);
+    ASSERT_TRUE(device->allocate_sequence(&sequence, tokens.size()));
+  }
+  Sequence reused = make_test_sequence(/*index=*/1, tokens);
+  pool.allocate_shared(&reused);
+  EXPECT_EQ(reused.kv_state().kv_cache_tokens_num(), reuse_tokens);
+  EXPECT_TRUE(CacheTierTestPeer::pending_load_infos(pool).empty());
+  for (const auto& [type, entry] : device->leaf_entries()) {
+    SCOPED_TRACE(static_cast<int32_t>(type));
+    const Slice<Block> blocks = reused.kv_state().blocks(type);
+    EXPECT_GT(count_valid_blocks(blocks), 0u);
+    for (const Block& block : blocks) {
+      if (!block.is_valid()) {
+        continue;
+      }
+      EXPECT_FALSE(retired_destinations.at(type).contains(block.id()));
+    }
+  }
+  pool.deallocate_without_cache(&reused);
+  pool.deallocate_without_cache(&sequence);
+  for (const auto& [type, entry] : device->leaf_entries()) {
+    SCOPED_TRACE(static_cast<int32_t>(type));
+    EXPECT_EQ(entry.leaf->num_used_blocks(), 0u);
+    EXPECT_EQ(host.at(type).leaf->num_used_blocks(), 0u);
+    entry.leaf->evict_prefix_cache(entry.leaf->num_blocks_in_prefix_cache());
+    host.at(type).leaf->evict_prefix_cache(
+        host.at(type).leaf->num_blocks_in_prefix_cache());
+    EXPECT_EQ(entry.leaf->num_free_blocks(), device_free.at(type));
+    EXPECT_EQ(host.at(type).leaf->num_free_blocks(), host_free.at(type));
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(SupportedStrategies,
+                         CacheRestoreLifecycleTest,
+                         ::testing::Values(HostRestoreStrategy::DENSE,
+                                           HostRestoreStrategy::RECURRENT,
+                                           HostRestoreStrategy::GROUPED),
+                         [](const auto& info) {
+                           switch (info.param) {
+                             case HostRestoreStrategy::DENSE:
+                               return "Dense";
+                             case HostRestoreStrategy::RECURRENT:
+                               return "Recurrent";
+                             case HostRestoreStrategy::GROUPED:
+                               return "Grouped";
+                           }
+                           return "";
+                         });
+
+}  // namespace
 
 TEST_F(CacheTierManagerTest, FlatKvLinearLayoutBuildsKvAndLinearHostLeaves) {
   KVCacheManager pool(make_flat_kv_linear_options(),

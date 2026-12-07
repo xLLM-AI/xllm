@@ -29,8 +29,11 @@ limitations under the License.
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <utility>
 #include <vector>
 
+#include "core/kv_cache/block/block_manager_impl.h"
+#include "core/kv_cache/prefix/prefix_cache_producer.h"
 #include "core/kv_cache/storage/static_kv_tensor_allocator.h"
 #include "core/util/tensor_helper.h"
 
@@ -257,6 +260,154 @@ TEST(StaticKVTensorAllocatorNpuTest,
     EXPECT_TRUE(views.conv[layer][conv_row].eq(31).all().item<bool>());
     EXPECT_TRUE(
         views.ssm[layer].narrow(0, ssm_row, 2).eq(43).all().item<bool>());
+  }
+}
+
+TEST(StaticKVTensorAllocatorNpuTest,
+     ForwardLeaseProtectsPrefixStorageUntilRetirementAndReuse) {
+  uint32_t device_count = 0;
+  ASSERT_EQ(aclrtGetDeviceCount(&device_count), ACL_SUCCESS);
+  if (device_count == 0) {
+    GTEST_SKIP() << "An NPU is required to verify shared arena lifetimes.";
+  }
+  const torch::Device device("npu:0");
+  for (const bool complete_forward : {false, true}) {
+    SCOPED_TRACE(complete_forward);
+    StaticKVLayoutSpec spec;
+    spec.num_slots = 8;
+    spec.num_slabs = 20;
+    spec.full_row_bytes = 16;
+    spec.conv_row_bytes = 8;
+    spec.ssm_row_bytes = 32;
+    spec.checkpoint_stride = 2;
+    spec.dtype = torch::kBFloat16;
+    spec.ssm_dtype = torch::kFloat32;
+    spec.full_layer_ids = {0, 2};
+    spec.linear_layer_ids = {1, 3};
+    const StaticKVLayout layout(spec);
+    StaticKVTensorAllocator allocator(layout, device);
+    const NpuCacheViews views = allocate_views(allocator, spec, device);
+    auto block_pool = std::make_shared<StaticKVBlockPool>(
+        static_cast<uint32_t>(spec.num_slots), layout);
+    BlockManager::Options options;
+    options.num_blocks(static_cast<uint32_t>(spec.num_slots))
+        .block_size(4)
+        .enable_prefix_cache(true)
+        .shared_block_pool(block_pool);
+    BlockManagerImpl history(options);
+    options.block_type(BlockType::LINEAR).enable_prefix_cache(false);
+    BlockManagerImpl recurrent(options);
+    const size_t initial_free_bytes = block_pool->num_free_slots();
+    auto source = history.allocate(/*num_blocks=*/1);
+    auto live = history.allocate(/*num_blocks=*/1);
+    auto state = recurrent.allocate(/*num_blocks=*/1);
+    ASSERT_EQ(source.size(), 1U);
+    ASSERT_EQ(live.size(), 1U);
+    ASSERT_EQ(state.size(), 1U);
+    const int32_t source_id = source.front().id();
+    const int32_t source_page = block_pool->final_full_page(source_id);
+    const int32_t live_page = block_pool->final_full_page(live.front().id());
+    std::vector<int32_t> source_rows{source_id};
+    std::vector<uint64_t> source_epochs;
+    block_pool->append_full_block_rows(source_id, &source_rows, &source_epochs);
+    allocator.initialize_full_blocks(source_rows, source_epochs);
+    for (size_t layer = 0; layer < views.keys.size(); ++layer) {
+      views.keys[layer][source_page].fill_(17);
+      views.values[layer][source_page].fill_(19);
+      views.keys[layer][live_page].fill_(23);
+      views.values[layer][live_page].fill_(29);
+    }
+    std::vector<int32_t> state_rows;
+    block_pool->append_linear_state_rows(state.front().id(), &state_rows);
+    for (size_t layer = 0; layer < views.conv.size(); ++layer) {
+      views.conv[layer][state_rows[2 * layer]].fill_(31);
+      views.ssm[layer]
+          .narrow(/*dim=*/0, /*start=*/state_rows[2 * layer + 1], /*length=*/2)
+          .fill_(37);
+    }
+
+    const std::vector<int32_t> tokens(4, 7);
+    const std::vector<int32_t> live_tokens(4, 11);
+    history.cache(live_tokens, live);
+    auto producer = std::make_shared<PrefixCacheProducer>(
+        PrefixCacheProducer::new_domain(), /*step=*/1);
+    auto lease = std::make_shared<KVCacheBlockLease>(
+        source, std::vector<std::shared_ptr<KVCacheBlockLease>>{}, producer);
+    history.cache(tokens,
+                  source,
+                  /*existed_shared_blocks_num=*/0,
+                  MMData(),
+                  {},
+                  producer);
+    lease->submit_forward();
+    Block::release(std::move(source));
+    const size_t pinned_free_bytes = block_pool->num_free_slots();
+    EXPECT_EQ(history.capacity_snapshot().used_blocks, 2U);
+    EXPECT_TRUE(history.allocate_shared(tokens).empty());
+    EXPECT_EQ(history.evict_prefix_cache(/*num_blocks=*/1), 0U);
+    EXPECT_FALSE(
+        allocator.needs_full_block_initialization(source_rows, source_epochs));
+    if (complete_forward) {
+      lease->complete_forward();
+      auto matched = history.allocate_shared(tokens);
+      ASSERT_EQ(matched.size(), 1U);
+      EXPECT_EQ(matched.front().id(), source_id);
+      Block::release(std::move(matched));
+      EXPECT_EQ(history.evict_prefix_cache(/*num_blocks=*/1), 0U);
+    }
+    for (size_t layer = 0; layer < views.keys.size(); ++layer) {
+      EXPECT_TRUE(views.keys[layer][source_page].eq(17).all().item<bool>());
+      EXPECT_TRUE(views.values[layer][source_page].eq(19).all().item<bool>());
+    }
+    EXPECT_EQ(block_pool->num_free_slots(), pinned_free_bytes);
+    lease.reset();
+    EXPECT_EQ(producer->aborted(), !complete_forward);
+    if (!complete_forward) {
+      EXPECT_TRUE(history.allocate_shared(tokens).empty());
+    }
+    EXPECT_EQ(history.capacity_snapshot().used_blocks, 1U);
+    EXPECT_EQ(history.evict_prefix_cache(/*num_blocks=*/1), 1U);
+    EXPECT_GT(block_pool->num_free_slots(), pinned_free_bytes);
+
+    auto reused = history.allocate(/*num_blocks=*/1);
+    ASSERT_EQ(reused.size(), 1U);
+    ASSERT_EQ(reused.front().id(), source_id);
+    const int32_t reused_page = block_pool->final_full_page(source_id);
+    EXPECT_EQ(reused_page, source_page);
+    std::vector<int32_t> reused_rows{source_id};
+    std::vector<uint64_t> reused_epochs;
+    block_pool->append_full_block_rows(source_id, &reused_rows, &reused_epochs);
+    ASSERT_EQ(reused_epochs.size(), 1U);
+    ASSERT_EQ(source_epochs.size(), 1U);
+    EXPECT_GT(reused_epochs.front(), source_epochs.front());
+    EXPECT_TRUE(
+        allocator.needs_full_block_initialization(reused_rows, reused_epochs));
+    allocator.initialize_full_blocks(reused_rows, reused_epochs);
+    for (size_t layer = 0; layer < views.keys.size(); ++layer) {
+      EXPECT_TRUE(views.keys[layer][reused_page].eq(0).all().item<bool>());
+      EXPECT_TRUE(views.values[layer][reused_page].eq(0).all().item<bool>());
+      EXPECT_TRUE(views.keys[layer][live_page].eq(23).all().item<bool>());
+      EXPECT_TRUE(views.values[layer][live_page].eq(29).all().item<bool>());
+    }
+    for (size_t layer = 0; layer < views.conv.size(); ++layer) {
+      EXPECT_TRUE(
+          views.conv[layer][state_rows[2 * layer]].eq(31).all().item<bool>());
+      EXPECT_TRUE(views.ssm[layer]
+                      .narrow(/*dim=*/0,
+                              /*start=*/state_rows[2 * layer + 1],
+                              /*length=*/2)
+                      .eq(37)
+                      .all()
+                      .item<bool>());
+    }
+    Block::release(std::move(reused));
+    Block::release(std::move(live));
+    Block::release(std::move(state));
+    EXPECT_EQ(history.evict_prefix_cache(/*num_blocks=*/1), 1U);
+    EXPECT_EQ(history.num_blocks_in_prefix_cache(), 0U);
+    EXPECT_EQ(history.capacity_snapshot().used_blocks, 0U);
+    EXPECT_EQ(recurrent.capacity_snapshot().used_blocks, 0U);
+    EXPECT_EQ(block_pool->num_free_slots(), initial_free_bytes);
   }
 }
 
