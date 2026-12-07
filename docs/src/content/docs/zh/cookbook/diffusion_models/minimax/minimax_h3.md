@@ -135,7 +135,8 @@ GQA 支持。下述模型和请求限制仍然适用。
 
 ### 可选 MindIE-SD 后端
 
-Python 路径可在匹配的 Torch/torch_npu 和 CANN 环境中安装 MindIE-SD，
+使用本仓库 A2/A3 Dockerfile 构建的镜像已包含 MindIE-SD 3.3.1。
+Python 路径仅需在尚未安装的匹配 Torch/torch_npu 和 CANN 环境中安装，
 并在启动 worker 前选择该后端：
 
 ```bash

@@ -149,8 +149,9 @@ request limitations below still apply.
 
 ### Optional MindIE-SD backend
 
-For the Python pipeline, install MindIE-SD in the matching Torch/torch_npu
-and CANN environment, then select it before starting the workers:
+Images built from this repository's A2/A3 Dockerfiles include MindIE-SD 3.3.1.
+For the Python pipeline, install it only if missing from your matching
+Torch/torch_npu and CANN environment, then select it before starting the workers:
 
 ```bash
 python -m pip install --no-deps mindiesd==3.3.1
