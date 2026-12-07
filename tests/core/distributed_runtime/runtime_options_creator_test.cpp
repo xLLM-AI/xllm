@@ -166,43 +166,52 @@ TEST_P(RuntimeOptionsCreatorTest,
        GraphExecutionUsesIndependentInstanceSnapshots) {
   ExecutionConfig& config = ExecutionConfig::get_instance();
   config.enable_fia_decode(/*value=*/false)
+      .enable_torch_compile(/*value=*/true)
       .enable_graph_vmm_pool(/*value=*/true)
       .enable_graph_mm_encoder(/*value=*/false)
       .mm_encoder_graph_capture_shapes(/*value=*/8);
   options_.enable_fia_decode(/*value=*/true)
+      .enable_torch_compile(/*value=*/false)
       .enable_graph_vmm_pool(/*value=*/false)
       .enable_graph_mm_encoder(/*value=*/true)
       .mm_encoder_graph_capture_shapes(/*value=*/12);
   const runtime::Options first = create_runtime_options(options_, {});
 
   options_.enable_fia_decode(/*value=*/false)
+      .enable_torch_compile(/*value=*/true)
       .enable_graph_vmm_pool(/*value=*/true)
       .enable_graph_mm_encoder(/*value=*/false)
       .mm_encoder_graph_capture_shapes(/*value=*/0);
   config.enable_fia_decode(/*value=*/true)
+      .enable_torch_compile(/*value=*/false)
       .enable_graph_vmm_pool(/*value=*/false)
       .enable_graph_mm_encoder(/*value=*/true)
       .mm_encoder_graph_capture_shapes(/*value=*/12);
   const runtime::Options second = create_runtime_options(options_, {});
 
   options_.enable_fia_decode(/*value=*/true)
+      .enable_torch_compile(/*value=*/false)
       .enable_graph_vmm_pool(/*value=*/false)
       .enable_graph_mm_encoder(/*value=*/true)
       .mm_encoder_graph_capture_shapes(/*value=*/24);
-  config.mm_encoder_graph_capture_shapes(/*value=*/24);
+  config.enable_torch_compile(/*value=*/true)
+      .mm_encoder_graph_capture_shapes(/*value=*/24);
   Options default_options;
   default_options.backend(GetParam());
   const runtime::Options defaults = create_runtime_options(default_options, {});
 
   EXPECT_TRUE(first.enable_fia_decode());
+  EXPECT_FALSE(first.enable_torch_compile());
   EXPECT_FALSE(first.enable_graph_vmm_pool());
   EXPECT_TRUE(first.enable_graph_mm_encoder());
   EXPECT_EQ(first.mm_encoder_graph_capture_shapes(), 12);
   EXPECT_FALSE(second.enable_fia_decode());
+  EXPECT_TRUE(second.enable_torch_compile());
   EXPECT_TRUE(second.enable_graph_vmm_pool());
   EXPECT_FALSE(second.enable_graph_mm_encoder());
   EXPECT_EQ(second.mm_encoder_graph_capture_shapes(), 0);
   EXPECT_FALSE(defaults.enable_fia_decode());
+  EXPECT_FALSE(defaults.enable_torch_compile());
   EXPECT_TRUE(defaults.enable_graph_vmm_pool());
   EXPECT_FALSE(defaults.enable_graph_mm_encoder());
   EXPECT_EQ(defaults.mm_encoder_graph_capture_shapes(), 8);

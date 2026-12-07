@@ -69,15 +69,82 @@ TEST(OptionsTest, IndexerCacheDtypeValidatesInstanceInput) {
   }
 }
 
+TEST(OptionsTest, PythonExecutionChecksUseInstanceGraphSettings) {
+  ExecutionConfig& execution = ExecutionConfig::get_instance();
+  ModelConfig& model = ModelConfig::get_instance();
+  ParallelConfig& parallel = ParallelConfig::get_instance();
+  const ExecutionConfig previous_execution = execution;
+  const ModelConfig previous_model = model;
+  const ParallelConfig previous_parallel = parallel;
+  ScopeGuard restore([&] {
+    execution = previous_execution;
+    model = previous_model;
+    parallel = previous_parallel;
+  });
+  model.model_impl(/*value=*/"python");
+  parallel.kv_split_size(/*value=*/1).layerwise_split_size(/*value=*/1);
+  execution.enable_graph(/*value=*/false)
+      .enable_torch_compile(/*value=*/true)
+      .enable_attn_dp_weight_sharding(/*value=*/false);
+  Options options;
+  options.dp_size(/*value=*/2).enable_graph(/*value=*/true);
+  options.validate();
+
+  options.enable_graph(/*value=*/false).enable_torch_compile(/*value=*/true);
+  execution.enable_torch_compile(/*value=*/false);
+  EXPECT_DEATH(options.validate(),
+               "Python data parallel execution does not support torch.compile");
+  options.dp_size(/*value=*/1).enable_graph(/*value=*/true);
+  EXPECT_DEATH(
+      options.validate(),
+      "enable_graph and enable_torch_compile cannot be enabled together");
+
+  parallel.layerwise_split_size(/*value=*/2);
+  options.nnodes(/*value=*/2)
+      .enable_graph(/*value=*/false)
+      .enable_torch_compile(/*value=*/false);
+  execution.enable_graph(/*value=*/true);
+  options.validate(/*model_type=*/"glm_moe_dsa");
+  execution.enable_graph(/*value=*/false).enable_torch_compile(/*value=*/true);
+  options.validate(/*model_type=*/"glm_moe_dsa");
+
+  options.enable_graph(/*value=*/true);
+  execution.enable_torch_compile(/*value=*/false);
+  EXPECT_DEATH(options.validate(/*model_type=*/"glm_moe_dsa"),
+               "layerwise split requires eager execution");
+  options.enable_graph(/*value=*/false).enable_torch_compile(/*value=*/true);
+  EXPECT_DEATH(options.validate(/*model_type=*/"glm_moe_dsa"),
+               "layerwise split requires eager execution");
+#if defined(USE_NPU)
+  parallel.layerwise_split_size(/*value=*/1);
+  options.enable_torch_compile(/*value=*/false);
+  execution.enable_torch_compile(/*value=*/true);
+  options.validate(/*model_type=*/"glm_moe_dsa_mtp");
+  options.enable_torch_compile(/*value=*/true);
+  execution.enable_torch_compile(/*value=*/false);
+  EXPECT_DEATH(options.validate(/*model_type=*/"glm_moe_dsa_mtp"),
+               "Python NPU GLM MTP does not support torch.compile");
+#endif
+}
+
 TEST(OptionsTest, ValidatesNativeFP8BeforeEngineCreation) {
   constexpr std::string_view kModelType = "qwen3_5";
   Options options;
   options.kv_cache_dtype("fp8_e4m3");
 #if defined(USE_CUDA)
+  ExecutionConfig& execution = ExecutionConfig::get_instance();
+  const bool previous_compile = execution.enable_torch_compile();
+  ScopeGuard restore_compile(
+      [&] { execution.enable_torch_compile(previous_compile); });
+  execution.enable_torch_compile(/*value=*/true);
   auto& model_config = ModelConfig::get_instance();
   const std::string original_impl = model_config.model_impl();
   model_config.model_impl("py");
   options.validate(kModelType);
+  execution.enable_torch_compile(/*value=*/false);
+  EXPECT_DEATH(
+      options.enable_torch_compile(/*value=*/true).validate(kModelType),
+      "Native FP8 KV does not support torch.compile");
   EXPECT_DEATH(
       {
         model_config.model_impl("cpp");

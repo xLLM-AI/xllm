@@ -22,7 +22,6 @@ limitations under the License.
 
 #include "core/common/options.h"
 #include "core/framework/config/eplb_config.h"
-#include "core/framework/config/execution_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/runtime/options.h"
@@ -34,7 +33,6 @@ namespace xllm {
 inline runtime::Options create_runtime_options(
     const Options& options,
     std::vector<torch::Device> devices) {
-  const auto& execution = ExecutionConfig::get_instance();
   runtime::Options engine_options;
   engine_options.model_path(options.model_path())
       .model_id(options.model_id())
@@ -87,7 +85,7 @@ inline runtime::Options create_runtime_options(
       .enable_service_routing(options.enable_service_routing())
       .server_idx(options.server_idx())
       .enable_graph(options.enable_graph())
-      .enable_torch_compile(execution.enable_torch_compile())
+      .enable_torch_compile(options.enable_torch_compile())
       .enable_fia_decode(options.enable_fia_decode())
       .enable_graph_vmm_pool(options.enable_graph_vmm_pool())
       .enable_graph_mm_encoder(options.enable_graph_mm_encoder())
