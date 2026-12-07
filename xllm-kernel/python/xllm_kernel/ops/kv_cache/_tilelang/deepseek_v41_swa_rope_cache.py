@@ -18,8 +18,8 @@ from typing import Any
 
 import tilelang.language as T
 
-from xllm_kernel.ops.positional_encoding._tilelang.v41_partial_rope import MAX_TOKENS, ROPE_WIDTH
-from xllm_kernel.ops.positional_encoding._tilelang.v41_partial_rope import PASS_CONFIGS as ROPE_PASS_CONFIGS
+from xllm_kernel.ops.positional_encoding._tilelang.deepseek_v41_partial_rope import MAX_TOKENS, ROPE_WIDTH
+from xllm_kernel.ops.positional_encoding._tilelang.deepseek_v41_partial_rope import PASS_CONFIGS as ROPE_PASS_CONFIGS
 
 MAX_CACHE_ROWS = 1 << 21
 PASS_CONFIGS = {
