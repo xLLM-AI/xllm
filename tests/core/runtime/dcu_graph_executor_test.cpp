@@ -215,7 +215,8 @@ Params MakeDecodeParams(const torch::Device& device,
   CHECK_GT(num_tokens, 0);
   CHECK_GT(kv_len, 0);
 
-  Params p = [] { return ModelInputSnapshot(LlmModelParams()).view(); }();
+  LlmModelParams p_owner;
+  Params p(p_owner);
 
   p.meta.batch_forward_type = BatchForwardType::DECODE;
   p.meta.num_sequences = num_tokens;
@@ -264,14 +265,15 @@ Params MakeDecodeParams(const torch::Device& device,
       torch::arange(0, num_tokens * kv_len, iopt);
   p.attention.device.paged_kv_last_page_len = torch::ones({num_tokens}, iopt);
 
-  return p;
+  return p.clone();
 }
 
 ModelParamsView MakePrefillParams(const torch::Device& device,
                                   int32_t num_tokens) {
   CHECK_GT(num_tokens, 0);
 
-  ModelParamsView p = ModelInputSnapshot(LlmModelParams()).view();
+  LlmModelParams p_owner;
+  ModelParamsView p(p_owner);
 
   p.meta.batch_forward_type = BatchForwardType::PREFILL;
   p.meta.num_sequences = 1;
@@ -301,7 +303,7 @@ ModelParamsView MakePrefillParams(const torch::Device& device,
   p.attention.device.paged_kv_indices = torch::arange(0, num_tokens, iopt);
   p.attention.device.paged_kv_last_page_len = torch::tensor({1}, iopt);
 
-  return p;
+  return p.clone();
 }
 
 std::vector<KVCache> MakeKvCaches(const torch::Device& device,

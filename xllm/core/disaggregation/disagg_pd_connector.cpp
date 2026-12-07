@@ -372,7 +372,7 @@ Status DisaggPDConnector::send_first_generation(
   }
   request.state().decode_rpc_address.clear();
   if (source_operation) {
-    source_operation->complete();
+    source_operation->retire();
   }
   return {};
 }
@@ -409,20 +409,24 @@ void DisaggPDConnector::advertise_pull_source(
     proto::DisaggGenerationsRequest& generation) {
   ADD_VECTOR_TO_PROTO(generation.mutable_cluster_ids(), prefill.cluster_ids);
   ADD_VECTOR_TO_PROTO(generation.mutable_addrs(), prefill.addrs);
-  if (sequence.kv_state().has_multi_block_export()) {
-    const auto export_view = sequence.kv_state().multi_block_export_view();
-    for (const auto& [block_type, blocks_ptr] : export_view) {
+  const auto& kv = sequence.kv_state();
+  if (kv.has_multi_block_export()) {
+    for (const BlockType block_type : kMultiBlockExportOrder) {
+      const auto blocks = kv.blocks(block_type);
+      if (blocks.empty()) {
+        continue;
+      }
       proto::KVTransferGroup* group = generation.add_source_groups();
       group->set_group_id(cache_group_id(block_type));
-      group->mutable_ids()->Reserve(blocks_ptr->size());
-      for (const Block& block : *blocks_ptr) {
+      group->mutable_ids()->Reserve(blocks.size());
+      for (const Block& block : blocks) {
         if (block.is_valid()) {
           group->add_ids(static_cast<uint64_t>(block.id()));
         }
       }
     }
   } else {
-    const Slice<Block> blocks = sequence.kv_state().blocks(BlockType::KV);
+    const Slice<Block> blocks = kv.blocks(/*type=*/BlockType::KV);
     proto::KVTransferGroup* group = generation.add_source_groups();
     group->set_group_id(cache_group_id(BlockType::KV));
     group->mutable_ids()->Reserve(blocks.size());

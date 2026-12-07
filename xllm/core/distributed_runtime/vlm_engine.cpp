@@ -116,6 +116,7 @@ VLMEngine::VLMEngine(
     std::shared_ptr<DistributedWorkerManager> distributed_worker_manager)
     : options_(options),
       distributed_worker_manager_(std::move(distributed_worker_manager)) {
+  options_.validate_startup();
   auto master_node_addr = options.master_node_addr().value_or("");
   CHECK(!master_node_addr.empty())
       << " VLM need to set master node addr, Please set --master_node_addr.";

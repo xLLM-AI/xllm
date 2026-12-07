@@ -683,7 +683,7 @@ class CancelledOverlapEngine final : public FakeEngine {
       for (Sequence* sequence : batch.get_sequences()) {
         EXPECT_TRUE(sequence->cancelled());
         EXPECT_FALSE(sequence->has_any_blocks());
-        EXPECT_FALSE(sequence->has_linear_state_slot());
+        EXPECT_LT(sequence->get_linear_state_slot_id(), 0);
         EXPECT_EQ(sequence->kv_cache_tokens_num(), 0u);
         RawSampleOutput sample;
         RawToken token;
@@ -931,8 +931,8 @@ TEST(ContinuousSchedulerTest, DecodeLinearKeepsIndependentInBatchState) {
   ASSERT_EQ(batches.front().size(), 2u);
   Sequence* first_sequence = first_request->sequences().front().get();
   Sequence* second_sequence = second_request->sequences().front().get();
-  ASSERT_TRUE(first_sequence->has_linear_state_slot());
-  ASSERT_TRUE(second_sequence->has_linear_state_slot());
+  ASSERT_GE(first_sequence->get_linear_state_slot_id(), 0);
+  ASSERT_GE(second_sequence->get_linear_state_slot_id(), 0);
   EXPECT_NE(first_sequence->get_linear_state_slot_id(),
             second_sequence->get_linear_state_slot_id());
 }
@@ -1477,7 +1477,7 @@ TEST(ContinuousSchedulerTest,
       EXPECT_EQ(engine.kv_cache_manager()->num_free_blocks().front(),
                 free_blocks);
       EXPECT_FALSE(request->sequences().front()->has_any_blocks());
-      EXPECT_FALSE(request->sequences().front()->has_linear_state_slot());
+      EXPECT_LT(request->sequences().front()->get_linear_state_slot_id(), 0);
     }
   }
 }
@@ -2039,14 +2039,6 @@ TEST(ContinuousSchedulerFactoryTest,
   EXPECT_EQ(forward_input.input_params.meta.num_sequences, 1);
   EXPECT_EQ(batches[0].get_allowed_max_tokens()[0],
             opt.max_tokens_per_chunk_for_prefill());
-}
-
-TEST(SchedulerFactoryTest, PDChunkedPrefillUsesPD) {
-  SchedulerOptions opt = create_scheduler_options(10000, 256, 2, 1024, 1);
-  opt.enable_disagg_pd() = true;
-  opt.enable_chunked_prefill() = true;
-
-  EXPECT_EQ(select_scheduler_kind(opt), SchedulerKind::PD);
 }
 
 TEST(KVCacheManagerTest, AllocateFailureRollsBackSharedPrefixBlocks) {

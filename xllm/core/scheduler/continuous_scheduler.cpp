@@ -24,8 +24,8 @@ limitations under the License.
 #include <chrono>
 #include <cstdint>
 #include <iterator>
-#include <limits>
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include "core/common/metrics.h"
@@ -81,6 +81,17 @@ ContinuousSchedulerBase::ContinuousSchedulerBase(
   CHECK(step_callback_);
   CHECK(result_callback_);
 
+  int64_t reserved_tokens = options_.num_speculative_tokens();
+  if (options_.enable_schedule_overlap()) {
+    const bool reserve_bonus_token =
+        reserved_tokens > 0 &&
+        SpeculativeConfig::is_mtp_algorithm(options_.speculative_algorithm());
+    reserved_tokens = reserved_tokens * 2 + reserve_bonus_token;
+    CHECK(std::in_range<int32_t>(reserved_tokens))
+        << "Speculative token budget overflows with schedule overlap.";
+  }
+  min_speculative_tokens_required_ = static_cast<int32_t>(reserved_tokens);
+
   kv_cache_manager_ = resource_engine_->kv_cache_manager();
   CHECK(kv_cache_manager_ != nullptr);
   scheduler_tasks_ = kv_cache_manager_->scheduler_tasks();
@@ -122,7 +133,7 @@ ContinuousSchedulerBase::ContinuousSchedulerBase(
       .max_concurrent_requests(options.max_concurrent_requests())
       .max_global_tpot_ms(options.max_global_tpot_ms())
       .max_global_ttft_ms(options.max_global_ttft_ms())
-      .instance_role(options.instance_role().value_or(InstanceRole::DEFAULT))
+      .instance_role(options.instance_role())
       .enable_profile_token_budget(options.enable_profile_token_budget());
   profile_manager_ = std::unique_ptr<ProfileManager>(
       new ProfileManager(resource_engine_,
@@ -167,25 +178,9 @@ ContinuousSchedulerBase::ContinuousSchedulerBase(
   }
 
   instance_info_.name = options_.instance_name().value_or("");
-  instance_info_.type = options_.instance_role().value().to_string();
+  instance_info_.type = options_.instance_role().to_string();
   instance_info_.dp_size = options.dp_size();
   instance_info_.kv_split_size = options_.kv_split_size();
-
-  const int32_t num_speculative_tokens = options_.num_speculative_tokens();
-  if (options_.enable_schedule_overlap()) {
-    const bool reserve_bonus_token =
-        num_speculative_tokens > 0 &&
-        SpeculativeConfig::is_mtp_algorithm(options_.speculative_algorithm());
-    if (reserve_bonus_token) {
-      CHECK_LE(num_speculative_tokens,
-               (std::numeric_limits<int32_t>::max() - 1) / 2);
-    }
-    // MTP needs N pending tokens and N+1 next-draft tokens for the bonus.
-    min_speculative_tokens_required_ =
-        num_speculative_tokens * 2 + static_cast<int32_t>(reserve_bonus_token);
-  } else {
-    min_speculative_tokens_required_ = num_speculative_tokens;
-  }
 }
 
 void ContinuousSchedulerBase::populate_heartbeat_request(
@@ -320,28 +315,15 @@ void ContinuousSchedulerBase::create_queues(const Options& options) {
   }
 }
 
-void ContinuousSchedulerBase::clear_mtp_bootstrap(Request* request) {
-  if (!options_.enable_disagg_pd() || options_.num_speculative_tokens() <= 0 ||
-      request == nullptr || request->sequences().empty()) {
-    return;
-  }
-  Sequence* sequence = request->sequences()[0].get();
-  if (sequence == nullptr) {
-    return;
-  }
-  sequence->clear_mtp_bootstrap_embedding();
-}
-
 void ContinuousSchedulerBase::drain_decode_restore_waiting(
     std::vector<std::shared_ptr<Request>>& finished) {
   const absl::Time now = absl::Now();
   for (auto it = decode_restore_waiting_.begin();
        it != decode_restore_waiting_.end();) {
     std::shared_ptr<Request>& request = it->request;
-    CHECK(request != nullptr);
     request->update_connection_status();
     if (request->finished() || request->cancelled()) {
-      clear_mtp_bootstrap(request.get());
+      clear_mtp_bootstrap(*request, options_);
       kv_cache_manager_->deallocate(request.get());
       finished.emplace_back(request);
       it = decode_restore_waiting_.erase(it);
@@ -352,7 +334,7 @@ void ContinuousSchedulerBase::drain_decode_restore_waiting(
       continue;
     }
 
-    clear_mtp_bootstrap(request.get());
+    clear_mtp_bootstrap(*request, options_);
     kv_cache_manager_->deallocate(request.get());
     output_dispatcher_->process_failed_request(
         request,
@@ -385,11 +367,10 @@ BatchGroup ContinuousSchedulerBase::prepare_batch() {
   budget.latency_budget = options_.max_global_tpot_ms();
   budget.num_preempted_requests = 0;
   if (options_.enable_dp_fair_token_budget() && options_.dp_size() > 1 &&
-      options_.instance_role().has_value() &&
-      options_.instance_role().value() == InstanceRole::PREFILL) {
+      options_.instance_role() == InstanceRole::PREFILL) {
     const int32_t dp_size = options_.dp_size();
     int64_t per_group_cap = prefill_policy_.per_dp_group(
-        options_.dp_size(), options_.instance_role().value());
+        options_.dp_size(), options_.instance_role());
     per_group_cap =
         std::min(std::max<int64_t>(1, per_group_cap),
                  static_cast<int64_t>(budget.remaining_token_budget));

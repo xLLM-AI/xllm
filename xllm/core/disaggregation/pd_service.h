@@ -15,9 +15,6 @@ limitations under the License.
 
 #pragma once
 
-#include <memory>
-
-#include "common/macros.h"
 #include "core/disaggregation/pd_service_impl.h"
 #include "disagg_pd.pb.h"
 
@@ -25,11 +22,8 @@ namespace xllm {
 
 class PDService : public proto::DisaggPDService {
  public:
-  explicit PDService(PDScheduler* scheduler,
-                     Engine* engine,
+  explicit PDService(PDScheduler& scheduler,
                      PDServiceOptions response_options = {});
-  PDService() = default;
-  ~PDService() override = default;
 
   // for decode recv prefill request
   void AddNewRequests(::google::protobuf::RpcController* controller,
@@ -58,11 +52,8 @@ class PDService : public proto::DisaggPDService {
                           proto::ReleaseReservationResponse* response,
                           ::google::protobuf::Closure* done) override;
 
- protected:
-  std::unique_ptr<PDServiceImpl> pd_service_impl_;
-
  private:
-  DISALLOW_COPY_AND_ASSIGN(PDService);
+  PDServiceImpl pd_service_impl_;
 };
 
 }  // namespace xllm

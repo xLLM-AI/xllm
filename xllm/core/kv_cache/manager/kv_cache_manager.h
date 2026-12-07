@@ -97,7 +97,7 @@ class KVCacheManager {
       const std::shared_ptr<PDCacheTransfer>& expected_operation) {
     if (sequence->kv_state().pd_transfer() != expected_operation ||
         !expected_operation || !expected_operation->receiving() ||
-        !expected_operation->complete()) {
+        !expected_operation->retire()) {
       return false;
     }
     sequence->kv_state().set_kv_cache_tokens_num(

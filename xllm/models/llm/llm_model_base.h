@@ -54,7 +54,7 @@ class LlmModelImplBase : public torch::nn::Module {
                               torch::Tensor positions,
                               std::vector<KVCache>& kv_caches,
                               const ModelParamsView& input_params) {
-    auto local_params = input_params.clone().view();
+    auto local_params = input_params.clone();
     return forward_impl(tokens, positions, kv_caches, local_params);
   }
 

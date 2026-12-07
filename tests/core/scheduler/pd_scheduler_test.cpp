@@ -21,6 +21,7 @@ limitations under the License.
 #include <torch/torch.h>
 #include <unistd.h>
 
+#include <array>
 #include <atomic>
 #include <barrier>
 #include <chrono>
@@ -73,6 +74,12 @@ class XServiceClientTestPeer final {
     auto client = std::unique_ptr<XServiceClient>(new XServiceClient());
     client->master_xservice_addr_ = std::move(address);
     return client;
+  }
+
+  static std::string set_master_address(std::string address) {
+    auto* client = XServiceClient::get_instance();
+    std::unique_lock lock(client->mutex_);
+    return std::exchange(client->master_xservice_addr_, std::move(address));
   }
 
   static bool set_initialized(bool initialized) {
@@ -284,12 +291,6 @@ class FakeEngine final : public Engine {
   ModelArgs model_args_;
 };
 
-class TestPDServiceImpl final : public PDServiceImpl {
- public:
-  using PDServiceImpl::generate_request;
-  using PDServiceImpl::PDServiceImpl;
-};
-
 class TestPDScheduler final : public PDScheduler {
  public:
   void run_scheduler_tasks() { scheduler_tasks_->run_ready(); }
@@ -307,7 +308,6 @@ class TestPDScheduler final : public PDScheduler {
       std::shared_ptr<KVTransferCoordinator> transfer_coordinator = nullptr)
       : PDScheduler(engine,
                     options,
-                    SkipRuntimeStart{},
                     /*distributed_worker_manager=*/nullptr,
                     /*model_residency_coordinator=*/nullptr,
                     std::move(transfer_coordinator)) {}
@@ -344,6 +344,22 @@ class TestPDScheduler final : public PDScheduler {
     return result.get();
   }
 
+  std::shared_ptr<Request> admit_decode_request(
+      PDServiceImpl& service,
+      const proto::DisaggRequest& request) {
+    proto::DisaggRequests requests;
+    *requests.add_reqs() = request;
+    proto::DisaggResponses responses;
+    run_with_releases(
+        [&] { service.decode_recv_new_requests(&requests, &responses); });
+    if (responses.resps_size() != 1 ||
+        responses.resps(/*index=*/0).status_code() != 200) {
+      ADD_FAILURE() << responses.ShortDebugString();
+      return nullptr;
+    }
+    return pd_connector_->claim(request.req_id(), request.reservation_id());
+  }
+
   bool register_reserved(
       std::unique_ptr<PDConnector::Reservation> destination) {
     return run_with_releases([&] {
@@ -373,13 +389,9 @@ class TestPDScheduler final : public PDScheduler {
   bool decode_recv_first_generation(
       const std::string& req_id,
       const std::string& reservation_id,
-      int64_t token_id,
-      bool has_logprob,
-      float logprob,
+      const Token& first_token,
       double time_to_first_token_latency_seconds,
       double upstream_elapsed_seconds,
-      std::vector<int64_t> top_tokens,
-      std::vector<float> top_logprobs,
       const std::string& kv_cache_transfer_mode,
       std::vector<uint64_t> src_cluster_ids,
       std::vector<std::string> src_addrs,
@@ -392,13 +404,9 @@ class TestPDScheduler final : public PDScheduler {
       return PDScheduler::decode_recv_first_generation(
           req_id,
           reservation_id,
-          token_id,
-          has_logprob,
-          logprob,
+          first_token,
           time_to_first_token_latency_seconds,
           upstream_elapsed_seconds,
-          std::move(top_tokens),
-          std::move(top_logprobs),
           kv_cache_transfer_mode,
           std::move(src_cluster_ids),
           std::move(src_addrs),
@@ -419,7 +427,8 @@ class TestPDScheduler final : public PDScheduler {
   void start_idle_runtime() {
     server_name_ = "PDShutdownTest";
     auto server = ServerRegistry::get_instance().register_server(server_name_);
-    auto service = std::make_shared<PDService>();
+    struct IdlePDService final : proto::DisaggPDService {};
+    auto service = std::make_shared<IdlePDService>();
     CHECK(server->start(service, "127.0.0.1:0", "PDShutdownTest"));
     rpc_server_thread_ = std::make_unique<std::thread>(
         [server, service = std::move(service)] { server->run(); });
@@ -579,17 +588,17 @@ class DelayedReservationService final : public proto::DisaggPDService {
     const auto& gen = request->multi_gens(0);
     CHECK_EQ(gen.tokens_size(), 1);
     CHECK_EQ(gen.kv_cache_transfer_mode(), "PUSH");
-    const auto& token = gen.tokens(0);
+    const auto& wire_token = *gen.tokens().begin();
+    Token token(wire_token.token_id());
+    if (wire_token.has_logprob()) {
+      token.logprob = wire_token.logprob();
+    }
     response->set_ok(scheduler_->decode_recv_first_generation(
         gen.req_id(),
         gen.reservation_id(),
-        token.token_id(),
-        token.has_logprob(),
-        token.logprob(),
-        token.time_to_first_token_latency_seconds(),
+        token,
+        wire_token.time_to_first_token_latency_seconds(),
         gen.upstream_elapsed_seconds(),
-        /*top_tokens=*/{},
-        /*top_logprobs=*/{},
         gen.kv_cache_transfer_mode(),
         /*src_cluster_ids=*/{},
         /*src_addrs=*/{},
@@ -793,13 +802,9 @@ bool recv_first_generation(TestPDScheduler* scheduler,
   return scheduler->decode_recv_first_generation(
       "req",
       reservation_id,
-      /*token_id=*/42,
-      /*has_logprob=*/false,
-      /*logprob=*/0.0f,
+      Token(/*id=*/42),
       time_to_first_token_latency_seconds,
       upstream_elapsed_seconds,
-      /*top_tokens=*/{},
-      /*top_logprobs=*/{},
       /*kv_cache_transfer_mode=*/"PUSH",
       /*src_cluster_ids=*/{},
       /*src_addrs=*/{},
@@ -1184,7 +1189,7 @@ TEST(PDSchedulerTest, FirstGenerationHandoffUsesInstanceSpeculativeAlgorithm) {
     remote_sequence->kv_state().set_kv_cache_tokens_num(4);
     ASSERT_TRUE(decode.register_reserved(std::move(*remote_destination)));
 
-    PDService service(&decode, &decode_engine);
+    PDService service(decode);
     brpc::Server server;
     ASSERT_EQ(server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE), 0);
     ASSERT_EQ(server.Start("127.0.0.1:0", nullptr), 0);
@@ -1249,11 +1254,10 @@ TEST(PDSchedulerTest,
   ASSERT_TRUE(engine.kv_cache_manager()->reserve_pd_receive(sequence));
   const auto operation = sequence->kv_state().pd_transfer();
   ASSERT_NE(operation, nullptr);
-  EXPECT_TRUE(operation->pending());
   EXPECT_EQ(sequence->kv_state().kv_cache_tokens_num(), 0u);
   ASSERT_TRUE(scheduler.register_prepared(request));
   const auto before_worker_returns = [&] {
-    EXPECT_TRUE(operation->pending());
+    EXPECT_EQ(sequence->kv_state().pd_transfer(), operation);
     EXPECT_EQ(sequence->num_tokens(), 4u);
     EXPECT_EQ(sequence->kv_state().kv_cache_tokens_num(), 0u);
     EXPECT_EQ(engine.kv_cache_manager()->num_used_blocks(),
@@ -1269,13 +1273,9 @@ TEST(PDSchedulerTest,
   ASSERT_TRUE(scheduler.decode_recv_first_generation(
       "req",
       /*reservation_id=*/"",
-      /*token_id=*/42,
-      /*has_logprob=*/false,
-      /*logprob=*/0.0f,
+      Token(/*id=*/42),
       /*time_to_first_token_latency_seconds=*/0.1,
       /*upstream_elapsed_seconds=*/0.0,
-      /*top_tokens=*/{},
-      /*top_logprobs=*/{},
       /*kv_cache_transfer_mode=*/"PULL",
       /*src_cluster_ids=*/{1, 2},
       /*src_addrs=*/{"remote-0", "remote-1"},
@@ -1284,7 +1284,6 @@ TEST(PDSchedulerTest,
       /*src_dp_rank=*/0));
   EXPECT_EQ(first_worker->pull_calls_, 1);
   EXPECT_EQ(last_worker->pull_calls_, 1);
-  EXPECT_FALSE(operation->pending());
   EXPECT_EQ(sequence->kv_state().pd_transfer(), nullptr);
   EXPECT_EQ(sequence->kv_state().kv_cache_tokens_num(), 4u);
   EXPECT_EQ(sequence->num_tokens(), 5u);
@@ -1315,7 +1314,7 @@ TEST(PDSchedulerTest, CancelledPullRetainsDestinationsUntilEveryWorkerReturns) {
     EXPECT_FALSE(sequence->has_any_blocks());
     EXPECT_EQ(pool->num_used_blocks(), (std::vector<size_t>{2}));
     ASSERT_FALSE(operation.expired());
-    EXPECT_FALSE(operation.lock()->pending());
+    EXPECT_FALSE(operation.lock()->complete());
   };
   last_worker->on_pull = [&] {
     EXPECT_FALSE(operation.expired());
@@ -1327,13 +1326,9 @@ TEST(PDSchedulerTest, CancelledPullRetainsDestinationsUntilEveryWorkerReturns) {
   EXPECT_FALSE(scheduler.decode_recv_first_generation(
       "req",
       /*reservation_id=*/"",
-      /*token_id=*/42,
-      /*has_logprob=*/false,
-      /*logprob=*/0.0f,
+      Token(/*id=*/42),
       /*time_to_first_token_latency_seconds=*/0.1,
       /*upstream_elapsed_seconds=*/0.0,
-      /*top_tokens=*/{},
-      /*top_logprobs=*/{},
       /*kv_cache_transfer_mode=*/"PULL",
       /*src_cluster_ids=*/{1, 2},
       /*src_addrs=*/{"remote-0", "remote-1"},
@@ -1377,13 +1372,9 @@ TEST(PDSchedulerTest, GroupedPullAlignsActiveSwaSuffix) {
   ASSERT_TRUE(scheduler.decode_recv_first_generation(
       "req",
       /*reservation_id=*/"",
-      /*token_id=*/42,
-      /*has_logprob=*/false,
-      /*logprob=*/0.0f,
+      Token(/*id=*/42),
       /*time_to_first_token_latency_seconds=*/0.1,
       /*upstream_elapsed_seconds=*/0.0,
-      /*top_tokens=*/{},
-      /*top_logprobs=*/{},
       /*kv_cache_transfer_mode=*/"PULL",
       /*src_cluster_ids=*/{1},
       /*src_addrs=*/{"remote"},
@@ -1458,7 +1449,7 @@ TEST(PDSchedulerTest, PushMovesOnlyMissingPageBeforeDecodeAcceptsOnce) {
   worker->destination_pages.at(shared_page) = 17;
   pool->deallocate(seed.get());
 
-  PDService service(&decode, &decode_engine);
+  PDService service(decode);
   brpc::Server server;
   ASSERT_EQ(server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE), 0);
   ASSERT_EQ(server.Start("127.0.0.1:0", nullptr), 0);
@@ -1563,13 +1554,9 @@ TEST(PDSchedulerTest, FailedPullReleasesBlocksWithoutEnqueueingDecode) {
   EXPECT_FALSE(scheduler.decode_recv_first_generation(
       "req",
       /*reservation_id=*/"",
-      /*token_id=*/42,
-      /*has_logprob=*/false,
-      /*logprob=*/0.0f,
+      Token(/*id=*/42),
       /*time_to_first_token_latency_seconds=*/0.1,
       /*upstream_elapsed_seconds=*/0.0,
-      /*top_tokens=*/{},
-      /*top_logprobs=*/{},
       /*kv_cache_transfer_mode=*/"PULL",
       /*src_cluster_ids=*/{1, 2},
       /*src_addrs=*/{"remote-0", "remote-1"},
@@ -1737,7 +1724,7 @@ TEST(PDSchedulerTest, DecodeRetainsFirstTokenWithGlobalPdDisabled) {
       [initialized] { XServiceClientTestPeer::set_initialized(initialized); });
   FakeEngine engine(/*num_blocks=*/8, /*block_size=*/2);
   TestPDScheduler scheduler(&engine, make_decode_options());
-  TestPDServiceImpl service(&scheduler, &engine);
+  PDServiceImpl service(scheduler);
   proto::DisaggRequest wire_request;
   wire_request.set_req_id("decode-first-token");
   wire_request.add_prompt_tokens(1);
@@ -1751,7 +1738,7 @@ TEST(PDSchedulerTest, DecodeRetainsFirstTokenWithGlobalPdDisabled) {
   wire_request.set_eos_token_id(7);
   wire_request.set_logprobs(true);
   wire_request.set_top_logprobs(2);
-  auto request = service.generate_request(wire_request);
+  auto request = scheduler.admit_decode_request(service, wire_request);
   ASSERT_NE(request, nullptr);
 
   Sequence& sequence = *request->sequences().front();
@@ -1781,7 +1768,7 @@ TEST(PDSchedulerTest, DecodeBuildsMinimumLengthLogitsBias) {
   FakeEngine engine(/*num_blocks=*/8, /*block_size=*/2);
   PDScheduler::Options options = make_decode_options();
   TestPDScheduler scheduler(&engine, options);
-  TestPDServiceImpl service(&scheduler, &engine);
+  PDServiceImpl service(scheduler);
   for (const uint32_t minimum : {0u, 3u}) {
     SCOPED_TRACE(minimum);
     proto::DisaggRequest wire_request;
@@ -1797,7 +1784,7 @@ TEST(PDSchedulerTest, DecodeBuildsMinimumLengthLogitsBias) {
     wire_request.set_repetition_penalty(1.0f);
     wire_request.set_eos_token_id(7);
     wire_request.add_all_stop_token_ids(7);
-    auto request = service.generate_request(wire_request);
+    auto request = scheduler.admit_decode_request(service, wire_request);
     ASSERT_NE(request, nullptr);
     EXPECT_EQ(request->state().sampling_param.min_tokens, minimum);
 
@@ -1864,7 +1851,7 @@ TEST(PDSchedulerTest, DecodeOutputCallbacksOutliveRpcService) {
   TestPDScheduler scheduler(&engine, make_decode_options());
   std::shared_ptr<Request> request;
   {
-    auto rpc_service = std::make_unique<TestPDServiceImpl>(&scheduler, &engine);
+    auto rpc_service = std::make_unique<PDServiceImpl>(scheduler);
     proto::DisaggRequest wire_request;
     wire_request.set_req_id("retained");
     wire_request.set_service_req_id("service-retained");
@@ -1878,7 +1865,7 @@ TEST(PDSchedulerTest, DecodeOutputCallbacksOutliveRpcService) {
     wire_request.set_vocab_size(8);
     wire_request.set_repetition_penalty(1.0f);
     wire_request.set_eos_token_id(7);
-    request = rpc_service->generate_request(wire_request);
+    request = scheduler.admit_decode_request(*rpc_service, wire_request);
     ASSERT_NE(request, nullptr);
   }
 
@@ -1912,7 +1899,7 @@ TEST(PDSchedulerTest, DecodeRejectsMalformedMetadataBeforeKvAllocation) {
   TestPDScheduler scheduler(&engine, make_options());
   PDServiceOptions options;
   options.enable_response_formatting = true;
-  PDServiceImpl service(&scheduler, &engine, options);
+  PDServiceImpl service(scheduler, options);
   for (int32_t invalid_field = 0; invalid_field < 4; ++invalid_field) {
     proto::DisaggRequests requests;
     auto* request = requests.add_reqs();
@@ -1955,9 +1942,14 @@ class PDServiceResponseTest : public ::testing::TestWithParam<
 
 TEST_P(PDServiceResponseTest, DecodeFormatsResponseWithInstanceConfiguration) {
   const auto& [backend, stream, response_kind] = GetParam();
+  const std::string service_address = "127.0.0.1:1";
+  const auto previous_address =
+      XServiceClientTestPeer::set_master_address(service_address);
   const bool initialized = XServiceClientTestPeer::set_initialized(true);
-  ScopeGuard restore_client(
-      [initialized] { XServiceClientTestPeer::set_initialized(initialized); });
+  ScopeGuard restore_client([&] {
+    XServiceClientTestPeer::set_initialized(initialized);
+    XServiceClientTestPeer::set_master_address(previous_address);
+  });
   FakeEngine engine(/*num_blocks=*/8, /*block_size=*/2);
   TestPDScheduler scheduler(&engine, make_decode_options());
   Options options;
@@ -1965,15 +1957,13 @@ TEST_P(PDServiceResponseTest, DecodeFormatsResponseWithInstanceConfiguration) {
       .enable_disagg_pd(true)
       .tool_call_parser("qwen25")
       .reasoning_parser("qwen3");
-  TestPDServiceImpl service(
-      &scheduler,
-      &engine,
-      make_pd_service_options(options, engine.model_args()));
+  PDServiceImpl service(scheduler,
+                        make_pd_service_options(options, engine.model_args()));
 
   proto::DisaggRequest wire_request;
   wire_request.set_req_id("decode-response");
   wire_request.set_service_req_id("service-response");
-  wire_request.set_source_xservice_addr("127.0.0.1:1");
+  wire_request.set_source_xservice_addr(service_address);
   wire_request.set_model("model");
   wire_request.add_prompt_tokens(1);
   wire_request.set_seq_capacity(16);
@@ -1998,7 +1988,7 @@ TEST_P(PDServiceResponseTest, DecodeFormatsResponseWithInstanceConfiguration) {
           ->mutable_fields())["enable_thinking"]
         .set_bool_value(false);
   }
-  auto request = service.generate_request(wire_request);
+  auto request = scheduler.admit_decode_request(service, wire_request);
   ASSERT_NE(request, nullptr);
   const auto& formatter = request->state().response_formatter;
   ASSERT_TRUE(formatter);
@@ -3124,16 +3114,18 @@ TEST(PDSchedulerTest, DecodeEmitsFirstTokenAsynchronouslyBeforeAnyDecodeStep) {
     sequence->kv_state().set_kv_cache_tokens_num(sequence->num_prompt_tokens());
     ASSERT_TRUE(scheduler.register_prepared(request));
     received = std::async(std::launch::async, [&scheduler] {
+      const std::array<int64_t, 1> top_tokens{42};
+      const std::array<float, 1> top_logprobs{-0.25F};
+      Token token(top_tokens.front());
+      token.logprob = top_logprobs.front();
+      token.top_tokens = {top_tokens.data(), top_tokens.size()};
+      token.top_logprobs = {top_logprobs.data(), top_logprobs.size()};
       return scheduler.PDScheduler::decode_recv_first_generation(
           "req",
           "",
-          /*token_id=*/42,
-          /*has_logprob=*/true,
-          /*logprob=*/-0.25F,
+          token,
           /*time_to_first_token_latency_seconds=*/0.1,
           /*upstream_elapsed_seconds=*/0,
-          /*top_tokens=*/{42},
-          /*top_logprobs=*/{-0.25F},
           "PUSH",
           {},
           {},

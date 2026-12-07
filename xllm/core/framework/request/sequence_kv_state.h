@@ -47,14 +47,6 @@ class KVCacheState {
   size_t kv_cache_tokens_num() const { return kv_cache_tokens_num_; }
   void set_kv_cache_tokens_num(size_t num);
   void incr_kv_cache_tokens_num(size_t num);
-  // Advance kv_cache_tokens_num_ to `new_target` if it grows the counter. No-op
-  // when `new_target <= kv_cache_tokens_num_`. CHECK-fails when `new_target`
-  // exceeds current_max_tokens_capacity() -- callers must clamp before calling.
-  // CHECK-fails when the counter is already past capacity (drift detection).
-  // Used by the host-cache H2D restore path in HostKVConnector
-  // where the "up to" semantics naturally arise from mismatched host/device
-  // counters.
-  void incr_kv_cache_tokens_num_up_to(size_t new_target);
 
   // Register layout identity before mounting resources. A legacy binding is
   // optional and exists only for worker/export callers still using BlockType.
@@ -64,9 +56,6 @@ class KVCacheState {
   SequenceCacheView view(const CachePartitionId& id) const;
   Slice<Block> blocks(const CachePartitionId& id) const;
   size_t num_blocks(const CachePartitionId& id) const;
-  std::vector<int32_t> cache_slots(const CachePartitionId& id,
-                                   int32_t pos_start,
-                                   int32_t pos_end) const;
   void add_blocks(const CachePartitionId& id, const std::vector<Block>& blocks);
   void mount_composite_shared(const CachePartitionId& id,
                               std::vector<Block>&& blocks);
@@ -112,15 +101,11 @@ class KVCacheState {
   void set_prefix_cache_matched(bool matched = true) {
     prefix_cache_matched_ = matched;
   }
-  // token <-> physical slot mapping for `type` (paged attention). CHECKs the
-  // type is present.
-  std::vector<int32_t> cache_slots(BlockType type,
-                                   int32_t pos_start,
-                                   int32_t pos_end);
+  void append_flat_kv_slots(size_t first_token,
+                            std::vector<int32_t>& slots) const;
 
   void add_blocks(BlockType type, const std::vector<Block>& new_blocks);
-  void add_shared_blocks(BlockType type,
-                         std::vector<Block>&& blocks,
+  void add_shared_blocks(std::vector<Block>&& blocks,
                          size_t current_total_num_tokens);
   // Composite mount for DSV4 admission: install the (possibly gap-containing)
   // shared block vector for `type` at logical positions [0, blocks.size()).
@@ -169,13 +154,6 @@ class KVCacheState {
 
   size_t current_max_tokens_capacity() const;
 
-  // Groups exported to the worker's multi_block_tables, in the fixed
-  // kMultiBlockExportOrder. Each pair is (type, &blocks); only types currently
-  // present in the map are returned. Empty for the flat KV path.
-  std::vector<std::pair<BlockType, const std::vector<Block>*>>
-  multi_block_export_view() const;
-  // True when this sequence holds any multi_block_tables-exported group
-  // (SWA / C4 / C128).
   bool has_multi_block_export() const;
 
   // Per-sequence embedding-row block (BlockType::EMBEDDING): returns the

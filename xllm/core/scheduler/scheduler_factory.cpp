@@ -23,14 +23,6 @@ limitations under the License.
 
 namespace xllm {
 
-SchedulerKind select_scheduler_kind(const SchedulerOptions& options) {
-  if (options.enable_disagg_pd()) {
-    return SchedulerKind::PD;
-  }
-
-  return SchedulerKind::CONTINUOUS;
-}
-
 std::unique_ptr<DiTScheduler> create_dit_scheduler(
     DiTEngine* engine,
     DiTScheduler::Options options) {

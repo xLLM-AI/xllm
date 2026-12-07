@@ -129,7 +129,8 @@ TEST(Qwen35SharedStateTest, PreservesPrefixAcrossPrefillAndDecodeBranches) {
     metadata.q_seq_lens = torch::tensor({length}, options.dtype(torch::kInt32));
     metadata.q_cu_seq_lens =
         torch::tensor({0, length}, options.dtype(torch::kInt32));
-    ModelParamsView params = ModelInputSnapshot(LlmModelParams()).view();
+    LlmModelParams params_owner;
+    ModelParamsView params(params_owner);
     params.meta.batch_forward_type =
         prefill ? BatchForwardType::PREFILL : BatchForwardType::DECODE;
     params.embedding.linear_state_ids = {write_slot};

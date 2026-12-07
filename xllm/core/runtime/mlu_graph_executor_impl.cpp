@@ -111,14 +111,6 @@ int64_t extra_rows_of(const xllm::mlu::GraphLayout& layout) {
          layout.tokens_per_request / layout.attention_row_query_len;
 }
 
-xllm::GraphExecutionInput<xllm::ModelParamsView> prepare_graph_input(
-    const xllm::ModelParamsView& params,
-    int64_t padding_num_tokens) {
-  xllm::GraphExecutionInput<xllm::ModelParamsView> graph_input(params);
-  graph_input.pad_dp_token_counts(static_cast<int32_t>(padding_num_tokens));
-  return graph_input;
-}
-
 enum class GraphAction : int8_t { EAGER, CAPTURE, REPLAY };
 
 // Compare fields directly so hash collisions cannot split DP graph actions.
@@ -128,7 +120,6 @@ constexpr int64_t kGraphPacketSize = 32;
 GraphAction agree_graph_action(const xllm::mlu::GraphPlan* plan,
                                bool cache_hit,
                                xllm::ProcessGroup* dp_group,
-                               const torch::Device& device,
                                xllm::mlu::GraphActionWorkspace& workspace) {
   if (dp_group == nullptr || dp_group->world_size() <= 1) {
     return plan == nullptr
@@ -138,10 +129,10 @@ GraphAction agree_graph_action(const xllm::mlu::GraphPlan* plan,
   if (!workspace.input_device.defined()) {
     const auto options = torch::TensorOptions().dtype(torch::kInt64);
     workspace.input_host = torch::empty({kGraphPacketSize}, options);
-    workspace.input_device =
-        torch::empty({kGraphPacketSize}, options.device(device));
+    const auto device_options = options.device(dp_group->device());
+    workspace.input_device = torch::empty({kGraphPacketSize}, device_options);
     workspace.output_device = torch::empty(
-        {dp_group->world_size(), kGraphPacketSize}, options.device(device));
+        {dp_group->world_size(), kGraphPacketSize}, device_options);
     workspace.output_host =
         torch::empty({dp_group->world_size(), kGraphPacketSize}, options);
   }
@@ -447,8 +438,9 @@ void MluGraph::prepare_model_graph_metadata(CausalLM* model,
   if (!model_graph_metadata_state_) {
     model_graph_metadata_state_ = model->create_graph_forward_metadata_state();
   }
-  auto graph_input =
-      prepare_graph_input(params, plan_.layout.padded_num_tokens);
+  GraphExecutionInput graph_input(params);
+  graph_input.pad_dp_token_counts(
+      static_cast<int32_t>(plan_.layout.padded_num_tokens));
   ModelParamsView& graph_params = graph_input.mutable_params();
   // Captured metadata must use bucket-shaped tensors.
   const ModelParamsView& captured = params_.value();
@@ -557,7 +549,7 @@ void MluGraph::update_input_buffer(CausalLM* model,
                                    const ModelParamsView& params,
                                    bool is_init) {
   if (is_init) {
-    params_.emplace(params.to(persistent_param_->tokens_.device()).view());
+    params_.emplace(params.to(persistent_param_->tokens_.device()));
 
     ModelParamsView& graph_params = params_.value();
     graph_params.enable_graph = true;
@@ -727,7 +719,7 @@ ModelOutput MluGraphExecutorImpl::run(const torch::Tensor& tokens,
        std::find(token_nums.begin(), token_nums.end(), 0) != token_nums.end());
   if (!skip_dp_agreement) {
     action = agree_graph_action(
-        plan, existing != nullptr, dp_group_, device_, graph_action_workspace_);
+        plan, existing != nullptr, dp_group_, graph_action_workspace_);
   }
   if (action == GraphAction::EAGER) {
     if (plan == nullptr) {
@@ -748,8 +740,9 @@ ModelOutput MluGraphExecutorImpl::run(const torch::Tensor& tokens,
       persistent_param_ =
           std::make_unique<GraphPersistentParam>(args_, device_, options_);
     }
-    auto graph_input =
-        prepare_graph_input(params, plan->layout.padded_num_tokens);
+    GraphExecutionInput graph_input(params);
+    graph_input.pad_dp_token_counts(
+        static_cast<int32_t>(plan->layout.padded_num_tokens));
     auto graph = std::make_unique<MluGraph>(persistent_param_.get(), *plan);
     graph->update_input_buffer(
         model_, tokens, positions, graph_input.params(), true);

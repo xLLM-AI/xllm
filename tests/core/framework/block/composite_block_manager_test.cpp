@@ -1974,8 +1974,7 @@ TEST(CompositeBlockManagerTest,
   ASSERT_EQ(manager->num_used_blocks(), 0u);
 
   KVCacheState state;
-  state.add_shared_blocks(
-      BlockType::KV, manager->allocate_shared(tokens), tokens.size());
+  state.add_shared_blocks(manager->allocate_shared(tokens), tokens.size());
   ASSERT_EQ(state.num_blocks(BlockType::KV), 1u);
   EXPECT_EQ(manager->num_used_blocks(), 1u);
   EXPECT_EQ(state.kv_cache_tokens_num(), 4u);
@@ -3642,7 +3641,7 @@ TEST_F(SharedKVCacheBlockTest, PaddingSlotIsNeverAllocatedInAnyGroup) {
   std::unordered_set<int32_t> slots;
   for (const Block& block : linear) {
     std::vector<int32_t> state_slots;
-    pool->append_linear_state_slots(block.id(), &state_slots);
+    pool->append_linear_state_slots(block.id(), state_slots);
     ASSERT_EQ(state_slots.size(), 2u);
     EXPECT_EQ(state_slots.front(), block.id());
     for (const int32_t slot : state_slots) {
@@ -3652,7 +3651,7 @@ TEST_F(SharedKVCacheBlockTest, PaddingSlotIsNeverAllocatedInAnyGroup) {
   }
   EXPECT_EQ(manager.num_free_blocks(), 0u);
   std::vector<int32_t> padding_slots;
-  pool->append_linear_state_slots(0, &padding_slots);
+  pool->append_linear_state_slots(/*state_id=*/0, padding_slots);
   EXPECT_EQ(padding_slots, std::vector<int32_t>(2, 0));
   linear.clear();
   std::vector<Block> full =
@@ -3684,7 +3683,7 @@ TEST_F(SharedKVCacheBlockTest, LinearStateTakesNonContiguousGroupSlots) {
       .manager()
       ->options()
       .shared_block_pool()
-      ->append_linear_state_slots(linear.front().id(), &state_slots);
+      ->append_linear_state_slots(linear.front().id(), state_slots);
   ASSERT_EQ(state_slots.size(), 2u);
   EXPECT_EQ(state_slots[0], hole);
   EXPECT_NE(state_slots[1], hole + 1);
@@ -3791,7 +3790,7 @@ TEST_F(SharedKVCacheBlockTest, ConcurrentGroupSlotsNeverOverlap) {
   }
   for (const Block& block : linear) {
     std::vector<int32_t> state_slots;
-    pool->append_linear_state_slots(block.id(), &state_slots);
+    pool->append_linear_state_slots(block.id(), state_slots);
     ASSERT_EQ(state_slots.size(), 3u);
     for (const int32_t slot : state_slots) {
       EXPECT_GE(slot, 1);
@@ -3928,14 +3927,14 @@ TEST_F(SharedSlabKVCacheBlockTest, FailedGrowthPreservesExistingStateMappings) {
   const std::shared_ptr<StaticKVBlockPool>& pool =
       manager.leaf_of(BlockType::KV)->options().shared_block_pool();
   std::vector<int32_t> before;
-  pool->append_linear_state_rows(linear_id, &before);
+  pool->append_linear_state_slots(linear_id, before);
   EXPECT_FALSE(manager.allocate_sequence(&sequence, /*num_tokens=*/6));
   EXPECT_EQ(sequence.kv_state().num_blocks(BlockType::KV), 1u);
   EXPECT_EQ(sequence.kv_state().num_blocks(BlockType::LINEAR), 1u);
   EXPECT_EQ(sequence.kv_state().blocks(BlockType::KV)[0].id(), full_id);
   EXPECT_EQ(sequence.get_linear_state_slot_id(), linear_id);
   std::vector<int32_t> after;
-  pool->append_linear_state_rows(linear_id, &after);
+  pool->append_linear_state_slots(linear_id, after);
   EXPECT_EQ(after, before);
   EXPECT_EQ(manager.num_used_blocks(), 208u);
   manager.deallocate_for_sequence(&sequence);
@@ -3978,7 +3977,7 @@ TEST_F(SharedSlabKVCacheBlockTest,
     pool->append_full_block_rows(block.id(), &full_rows);
   }
   std::vector<int32_t> checkpoint_rows;
-  pool->append_linear_state_rows(checkpoint_id, &checkpoint_rows);
+  pool->append_linear_state_slots(checkpoint_id, checkpoint_rows);
   const auto published = state.num_cached_blocks();
 
   // The source keeps its live state and checkpoint pinned. Full growth fits
@@ -4003,7 +4002,7 @@ TEST_F(SharedSlabKVCacheBlockTest,
   EXPECT_EQ(unchanged_rows, full_rows);
   EXPECT_EQ(restored.get_linear_state_slot_id(), checkpoint_id);
   unchanged_rows.clear();
-  pool->append_linear_state_rows(checkpoint_id, &unchanged_rows);
+  pool->append_linear_state_slots(checkpoint_id, unchanged_rows);
   EXPECT_EQ(unchanged_rows, checkpoint_rows);
   EXPECT_EQ(state.num_cached_blocks(), published);
   EXPECT_EQ(state.kv_cache_tokens_num(), 4u);
@@ -4441,14 +4440,10 @@ TEST(CompositeBlockManagerTest,
   ASSERT_TRUE(manager.allocate_sequence(&seq, 17));
   EXPECT_EQ(seq.kv_state().view(first).resident_blocks, 5u);
   EXPECT_EQ(seq.kv_state().view(second).resident_blocks, 3u);
-  seq.kv_state().truncate_blocks(first, 2);
-  EXPECT_EQ(first_leaf->num_used_blocks(), 2u);
-  EXPECT_EQ(second_leaf->num_used_blocks(), 3u);
-  EXPECT_EQ(seq.kv_state().blocks(second)[0].id(), second_id);
-  ASSERT_TRUE(manager.allocate_sequence(&seq, 17));
   Block::release(seq.kv_state().take_blocks(first));
   EXPECT_EQ(first_leaf->num_used_blocks(), 0u);
   EXPECT_EQ(second_leaf->num_used_blocks(), 3u);
+  EXPECT_EQ(seq.kv_state().blocks(second)[0].id(), second_id);
   manager.deallocate_for_sequence(&seq, false);
   EXPECT_EQ(second_leaf->num_used_blocks(), 0u);
   EXPECT_EQ(first_leaf->num_free_blocks(), 15u);
@@ -4585,8 +4580,6 @@ TEST(CompositeBlockManagerTest, LegacyBindingMovesHandlesAndForkKeepsIdentity) {
   const CachePartitionId& id = *options.partition_id();
   EXPECT_EQ(seq.kv_state().num_blocks(id), 2u);
   EXPECT_EQ(seq.kv_state().num_cached_blocks(id), 1u);
-  EXPECT_EQ(seq.kv_state().cache_slots(id, 0, 8),
-            seq.kv_state().cache_slots(BlockType::KV, 0, 8));
   KVCacheState fork = seq.kv_state();
   seq.reset();
   EXPECT_EQ(fork.num_blocks(id), 2u);

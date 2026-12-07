@@ -64,35 +64,13 @@ TEST(PDCacheTransferTest,
       Slice<PDCacheTransfer::BlockGroup>(),
       state.retain_blocks());
   auto physical_write = operation;
-  operation->cancel();
+  ASSERT_TRUE(operation->retire());
   state.reset();
-  EXPECT_FALSE(operation->complete());
+  EXPECT_FALSE(operation->retire());
   operation.reset();
   EXPECT_EQ(manager.num_free_blocks(), initial_free - 2);
   EXPECT_EQ(manager.allocate(initial_free).size(), 0u);
 
-  physical_write.reset();
-  EXPECT_EQ(manager.num_free_blocks(), initial_free);
-}
-
-TEST(PDCacheTransferTest,
-     CompletionRetainsDestinationUntilEveryTransferUserRetires) {
-  BlockManager::Options options;
-  options.num_blocks(4).block_size(4).enable_prefix_cache(false);
-  BlockManagerImpl manager(options);
-  const size_t initial_free = manager.num_free_blocks();
-  KVCacheState state;
-  state.add_blocks(BlockType::KV, manager.allocate(/*num_blocks=*/1));
-  auto operation = std::make_shared<PDCacheTransfer>(
-      /*target_tokens=*/4,
-      Slice<PDCacheTransfer::BlockGroup>(),
-      state.retain_blocks());
-  auto physical_write = operation;
-  state.reset();
-  EXPECT_TRUE(operation->complete());
-  EXPECT_FALSE(operation->complete());
-  operation.reset();
-  EXPECT_EQ(manager.num_free_blocks(), initial_free - 1);
   physical_write.reset();
   EXPECT_EQ(manager.num_free_blocks(), initial_free);
 }
@@ -179,26 +157,22 @@ TEST(PDCacheTransferTest, PushResendsPartialTailAndAdvancesOnlyStableBlocks) {
                                    static_cast<uint64_t>(blocks[1].id())}));
   EXPECT_EQ(first.info.mappings.front().remote_ids,
             (std::vector<uint64_t>{100, 101}));
-  EXPECT_EQ(operation.next_block_idx(BlockType::KV), 0u);
+  EXPECT_EQ(prepare(/*seq_len=*/4).info.mappings.front().remote_ids,
+            std::vector<uint64_t>{100});
   submit_completed_push(operation, first);
-  EXPECT_EQ(operation.next_block_idx(BlockType::KV), 1u);
   auto tail = prepare(7);
   ASSERT_EQ(tail.info.mappings.size(), 1u);
   EXPECT_EQ(tail.info.mappings.front().local_ids,
             std::vector<uint64_t>{static_cast<uint64_t>(blocks[1].id())});
   EXPECT_EQ(tail.info.mappings.front().remote_ids, std::vector<uint64_t>{101});
-  EXPECT_EQ(operation.next_block_idx(BlockType::KV), 1u);
   auto last = prepare(12);
   ASSERT_EQ(last.info.mappings.size(), 1u);
   EXPECT_EQ(last.info.mappings.front().remote_ids,
             (std::vector<uint64_t>{101, 102}));
-  EXPECT_EQ(operation.next_block_idx(BlockType::KV), 1u);
   submit_completed_push(operation, last);
-  EXPECT_EQ(operation.next_block_idx(BlockType::KV), 3u);
   auto prior = prepare(8);
   ASSERT_EQ(prior.info.mappings.size(), 1u);
   EXPECT_TRUE(prior.info.mappings.front().local_ids.empty());
-  EXPECT_EQ(operation.next_block_idx(BlockType::KV), 3u);
 }
 
 TEST(PDCacheTransferTest, PushStartsAfterRemotePrefixAcrossKvSplitRanks) {
@@ -219,7 +193,6 @@ TEST(PDCacheTransferTest, PushStartsAfterRemotePrefixAcrossKvSplitRanks) {
                         : std::vector<uint64_t>{100, 101, 102, 103, 104, 105},
          .remote_shared_num = 1}};
     PDCacheTransfer operation(std::move(info));
-    EXPECT_EQ(operation.next_block_idx(BlockType::KV), 1u);
     auto chunk =
         operation.build_push(groups,
                              /*seq_len=*/12,
@@ -232,8 +205,6 @@ TEST(PDCacheTransferTest, PushStartsAfterRemotePrefixAcrossKvSplitRanks) {
     EXPECT_EQ(chunk.info.mappings.front().remote_ids,
               rank_local ? std::vector<uint64_t>({100, 101})
                          : std::vector<uint64_t>({100, 101, 102, 103}));
-    submit_completed_push(operation, chunk);
-    EXPECT_EQ(operation.next_block_idx(BlockType::KV), 3u);
   }
 }
 
@@ -281,10 +252,6 @@ TEST(PDCacheTransferTest, PushPreservesGroupedTablesAndSequenceScopedSlots) {
             std::vector<uint64_t>{static_cast<uint64_t>(linear.back().id())});
   EXPECT_EQ(chunk.info.mappings[4].local_ids,
             std::vector<uint64_t>{static_cast<uint64_t>(embedding[0].id())});
-  submit_completed_push(operation, chunk);
-  EXPECT_EQ(operation.next_block_idx(BlockType::SWA), 3u);
-  EXPECT_EQ(operation.next_block_idx(BlockType::C4), 3u);
-  EXPECT_EQ(operation.next_block_idx(BlockType::C128), 3u);
 }
 
 TEST(PDCacheTransferTest, PushSessionDoesNotRetainCompletedChunkResources) {
@@ -311,7 +278,6 @@ TEST(PDCacheTransferTest, PushSessionDoesNotRetainCompletedChunkResources) {
   chunk = PDCacheTransfer::Chunk();
   EXPECT_TRUE(lease.expired());
   EXPECT_EQ(manager.num_free_blocks(), initial_free);
-  EXPECT_TRUE(operation.pending());
 }
 
 TEST(PDCacheTransferTest, RetiredPushDoesNotAdvanceOrProduceAnotherChunk) {
@@ -321,29 +287,20 @@ TEST(PDCacheTransferTest, RetiredPushDoesNotAdvanceOrProduceAnotherChunk) {
   const std::vector<Block> blocks = manager.allocate(/*num_blocks=*/2);
   const std::vector<PDCacheTransfer::BlockGroup> groups = {
       {BlockType::KV, blocks}};
-  for (const bool cancelled : {false, true}) {
-    SCOPED_TRACE(cancelled);
-    TransferKVInfo info;
-    info.mappings = {
-        {.group_id = cache_group_id(BlockType::KV), .remote_ids = {100, 101}}};
-    PDCacheTransfer operation(std::move(info));
-    submit_completed_push(
-        operation,
-        operation.build_push(
-            groups, /*seq_len=*/4, /*kv_split_size=*/1, nullptr));
-    ASSERT_EQ(operation.next_block_idx(BlockType::KV), 1u);
-    if (cancelled) {
-      operation.cancel();
-    } else {
-      EXPECT_TRUE(operation.complete());
-    }
-    EXPECT_FALSE(operation.complete());
-    auto chunk = operation.build_push(
-        groups, /*seq_len=*/8, /*kv_split_size=*/1, nullptr);
-    EXPECT_TRUE(chunk.info.mappings.empty());
-    EXPECT_EQ(chunk.lease, nullptr);
-    EXPECT_EQ(operation.next_block_idx(BlockType::KV), 1u);
-  }
+  TransferKVInfo info;
+  info.mappings = {{.group_id = cache_group_id(/*type=*/BlockType::KV),
+                    .remote_ids = {100, 101}}};
+  PDCacheTransfer operation(std::move(info));
+  submit_completed_push(
+      operation,
+      operation.build_push(
+          groups, /*seq_len=*/4, /*kv_split_size=*/1, /*lease=*/nullptr));
+
+  ASSERT_TRUE(operation.retire());
+  auto chunk = operation.build_push(
+      groups, /*seq_len=*/8, /*kv_split_size=*/1, /*lease=*/nullptr);
+  EXPECT_TRUE(chunk.info.mappings.empty());
+  EXPECT_EQ(chunk.lease, nullptr);
 }
 
 }  // namespace

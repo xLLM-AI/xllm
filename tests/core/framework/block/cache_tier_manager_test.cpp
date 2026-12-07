@@ -630,7 +630,6 @@ TEST_F(CacheTierManagerTest,
   ASSERT_TRUE(pool.reserve_pd_receive(&sequence));
   const auto operation = sequence.kv_state().pd_transfer();
   ASSERT_NE(operation, nullptr);
-  EXPECT_TRUE(operation->pending());
   EXPECT_EQ(operation->target_tokens(), tokens.size());
   EXPECT_EQ(sequence.kv_state().num_blocks(BlockType::KV), 5u);
   EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 256u);
@@ -638,7 +637,6 @@ TEST_F(CacheTierManagerTest,
   EXPECT_EQ(pool.num_blocks_in_prefix_cache(), (std::vector<size_t>{2}));
 
   EXPECT_TRUE(pool.complete_pd_receive(&sequence, operation));
-  EXPECT_FALSE(operation->pending());
   EXPECT_EQ(sequence.kv_state().pd_transfer(), nullptr);
   EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), tokens.size());
   EXPECT_FALSE(pool.complete_pd_receive(&sequence, operation));
@@ -667,7 +665,7 @@ TEST_F(CacheTierManagerTest,
   }
   pool.deallocate(&sequence);
   EXPECT_FALSE(sequence.has_any_blocks());
-  EXPECT_FALSE(cancelled->pending());
+  EXPECT_FALSE(cancelled->complete());
   EXPECT_EQ(pool.num_used_blocks(), (std::vector<size_t>{3}));
   EXPECT_FALSE(pool.complete_pd_receive(&sequence, cancelled));
 
@@ -678,13 +676,13 @@ TEST_F(CacheTierManagerTest,
     EXPECT_FALSE(old_ids.contains(block.id()));
   }
   EXPECT_FALSE(pool.complete_pd_receive(&sequence, cancelled));
-  EXPECT_TRUE(current->pending());
+  EXPECT_EQ(sequence.kv_state().pd_transfer(), current);
   EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 0u);
   EXPECT_EQ(pool.num_used_blocks(), (std::vector<size_t>{6}));
   cancelled.reset();
   EXPECT_EQ(pool.num_used_blocks(), (std::vector<size_t>{3}));
   pool.deallocate_without_cache(&sequence);
-  EXPECT_FALSE(current->pending());
+  EXPECT_FALSE(current->complete());
   EXPECT_EQ(pool.num_blocks_in_prefix_cache(), (std::vector<size_t>{0}));
   current.reset();
   EXPECT_EQ(pool.num_free_blocks(), free_before);
@@ -747,8 +745,8 @@ TEST_F(CacheTierManagerTest, SharedHostPrefixCopiesEveryPrivateDestination) {
                                    info.dst_block_id == device_blocks[i].id();
                           }),
             expected_copies)
-            << "Unexpected Host restore count for sequence "
-            << sequence->seq_id() << ", logical block " << i;
+            << "Unexpected Host restore count for device block "
+            << device_blocks[i].id() << ", logical block " << i;
       }
     }
 
@@ -2094,7 +2092,7 @@ TEST_F(CacheTierManagerTest, ExistingBlocksSkipHostCacheRematch) {
   ASSERT_TRUE(allocate_with_host_cache_budget(
       &pool, &sequence, /*num_tokens=*/1024, /*max_copy_units=*/4));
   EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 512u);
-  sequence.kv_state().incr_kv_cache_tokens_num_up_to(/*new_target=*/1024);
+  sequence.kv_state().set_kv_cache_tokens_num(/*num=*/1024);
   CacheTierTestPeer::dispatch_pending_h2d(pool, sequence);
   pool.publish_prefix(&sequence);
 
@@ -2154,7 +2152,7 @@ TEST_F(CacheTierManagerTest, ExistingBlocksSkipHbmPrefixRematch) {
   Sequence sequence = make_test_sequence(/*index=*/0, tokens);
 
   ASSERT_TRUE(pool.allocate(&sequence, /*num_tokens=*/1024));
-  sequence.kv_state().incr_kv_cache_tokens_num_up_to(/*new_target=*/768);
+  sequence.kv_state().set_kv_cache_tokens_num(/*num=*/768);
 
   CompositeBlockManager* device = CacheTierTestPeer::device_composite(pool);
   seed_host_prefix(device->leaf_entries().at(BlockType::KV).leaf,
@@ -4307,7 +4305,7 @@ TEST_P(CacheRestoreLifecycleTest,
     for (; completed_copies < transfers->dispatch_count(); ++completed_copies) {
       transfers->complete(/*success=*/true, completed_copies);
     }
-    pool.drain_prefetch_completions();
+    pool.scheduler_tasks()->run_ready();
   });
   ASSERT_TRUE(allocate_with_host_cache_budget(
       &pool, &sequence, tokens.size(), std::numeric_limits<size_t>::max()));
@@ -4340,7 +4338,7 @@ TEST_P(CacheRestoreLifecycleTest,
   }
   transfers->complete(/*success=*/true, /*copy_index=*/0);
   ++completed_copies;
-  pool.drain_prefetch_completions();
+  pool.scheduler_tasks()->run_ready();
   pool.publish_prefix(&sequence);
   for (const auto& [type, entry] : device->leaf_entries()) {
     SCOPED_TRACE(static_cast<int32_t>(type));
@@ -4349,7 +4347,7 @@ TEST_P(CacheRestoreLifecycleTest,
 
   transfers->complete(/*success=*/true, /*copy_index=*/1);
   ++completed_copies;
-  pool.drain_prefetch_completions();
+  pool.scheduler_tasks()->run_ready();
   EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), restore_tokens);
   EXPECT_FALSE(pool.has_pending_async_block_release());
   if (strategy == HostRestoreStrategy::RECURRENT) {

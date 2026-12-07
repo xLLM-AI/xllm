@@ -20,7 +20,6 @@ limitations under the License.
 #include <cmath>
 #include <cstdlib>
 #include <memory>
-#include <optional>
 #include <string>
 #include <vector>
 
@@ -248,7 +247,8 @@ class FakeAttnCausalLM final : public CausalLM {
 };
 
 ModelParamsView MakeDecodeParams(const torch::Device& device) {
-  ModelParamsView p = ModelInputSnapshot(LlmModelParams()).view();
+  LlmModelParams p_owner;
+  ModelParamsView p(p_owner);
   p.meta.batch_forward_type = BatchForwardType::DECODE;
   p.meta.num_sequences = 1;
   p.meta.kv_max_seq_len = 4;
@@ -270,14 +270,15 @@ ModelParamsView MakeDecodeParams(const torch::Device& device) {
   p.attention.device.paged_kv_indices = torch::tensor({0, 1, 2, 3}, iopt);
   p.attention.device.paged_kv_last_page_len = torch::tensor({1}, iopt);
 
-  return p;
+  return p.clone();
 }
 
 ModelParamsView MakeBatchDecodeParams(const torch::Device& device,
                                       int32_t num_sequences) {
   CHECK_GT(num_sequences, 0);
 
-  ModelParamsView p = ModelInputSnapshot(LlmModelParams()).view();
+  LlmModelParams p_owner;
+  ModelParamsView p(p_owner);
   p.meta.batch_forward_type = BatchForwardType::DECODE;
   p.meta.num_sequences = num_sequences;
   p.meta.kv_max_seq_len = 1;
@@ -299,14 +300,15 @@ ModelParamsView MakeBatchDecodeParams(const torch::Device& device,
   p.attention.device.paged_kv_indices = torch::arange(0, num_sequences, iopt);
   p.attention.device.paged_kv_last_page_len =
       torch::ones({num_sequences}, iopt);
-  return p;
+  return p.clone();
 }
 
 ModelParamsView MakePrefillParams(const torch::Device& device,
                                   int32_t num_tokens) {
   CHECK_GT(num_tokens, 0);
 
-  ModelParamsView p = ModelInputSnapshot(LlmModelParams()).view();
+  LlmModelParams p_owner;
+  ModelParamsView p(p_owner);
   p.meta.batch_forward_type = BatchForwardType::PREFILL;
   p.meta.num_sequences = 1;
   p.meta.kv_max_seq_len = num_tokens;
@@ -328,7 +330,7 @@ ModelParamsView MakePrefillParams(const torch::Device& device,
   p.attention.device.paged_kv_indices = torch::arange(0, num_tokens, iopt);
   p.attention.device.paged_kv_last_page_len = torch::tensor({1}, iopt);
 
-  return p;
+  return p.clone();
 }
 
 std::vector<KVCache> MakeKvCaches(const torch::Device& device,
@@ -388,7 +390,8 @@ runtime::Options make_test_runtime_options(int64_t max_seqs_per_batch) {
 }
 
 ModelParamsView make_multi_sequence_decode_params(const torch::Device& device) {
-  ModelParamsView p = ModelInputSnapshot(LlmModelParams()).view();
+  LlmModelParams p_owner;
+  ModelParamsView p(p_owner);
   p.meta.batch_forward_type = BatchForwardType::DECODE;
   p.meta.num_sequences = 2;
   p.meta.kv_max_seq_len = 9;
@@ -406,7 +409,7 @@ ModelParamsView make_multi_sequence_decode_params(const torch::Device& device) {
   p.attention.device.paged_kv_indptr = torch::tensor({0, 1, 3}, iopt);
   p.attention.device.paged_kv_indices = torch::tensor({2, 4, 6}, iopt);
   p.attention.device.paged_kv_last_page_len = torch::tensor({1, 2}, iopt);
-  return p;
+  return p.clone();
 }
 
 TEST(CudaGraphExecutorTest, DecodeMetadataFastPathUpdatesPersistentBuffers) {
@@ -427,23 +430,8 @@ TEST(CudaGraphExecutorTest, DecodeMetadataFastPathUpdatesPersistentBuffers) {
   torch::Tensor tokens = torch::tensor({10, 11}, iopt);
   torch::Tensor positions = torch::tensor({20, 21}, iopt);
   ModelParamsView params = make_multi_sequence_decode_params(device);
-  std::vector<KVCache> kv = MakeKvCaches(device,
-                                         /*num_pages=*/16,
-                                         /*page_size=*/1,
-                                         /*num_kv_heads=*/1,
-                                         /*head_dim=*/128);
-
-  std::optional<ModelParamsView> updated =
-      persistent.update(tokens,
-                        kv[0].get_k_cache(),
-                        kv[0].get_v_cache(),
-                        positions,
-                        params,
-                        /*padded_num_tokens=*/4,
-                        /*return_capture_params=*/true);
-
-  ASSERT_TRUE(updated.has_value());
-  ASSERT_TRUE(updated->attn_metadata);
+  const auto metadata =
+      persistent.update(tokens, positions, params, /*padded_num_tokens=*/4);
 
   EXPECT_TRUE(
       torch::equal(persistent.persistent_tokens(/*actual_tokens=*/4).cpu(),
@@ -459,35 +447,35 @@ TEST(CudaGraphExecutorTest, DecodeMetadataFastPathUpdatesPersistentBuffers) {
       torch::tensor({4, 5, 0, 0}, torch::dtype(torch::kInt32))));
 
   EXPECT_TRUE(torch::equal(
-      updated->attn_metadata->q_cu_seq_lens.cpu(),
+      metadata->q_cu_seq_lens.cpu(),
       torch::tensor({0, 1, 2, 3, 4}, torch::dtype(torch::kInt32))));
   EXPECT_TRUE(torch::equal(
-      updated->attn_metadata->kv_cu_seq_lens.cpu(),
+      metadata->kv_cu_seq_lens.cpu(),
       torch::tensor({0, 4, 9, 9, 9}, torch::dtype(torch::kInt32))));
   EXPECT_TRUE(
-      torch::equal(updated->attn_metadata->kv_seq_lens.cpu(),
+      torch::equal(metadata->kv_seq_lens.cpu(),
                    torch::tensor({4, 5, 0, 0}, torch::dtype(torch::kInt32))));
   EXPECT_TRUE(
-      torch::equal(updated->attn_metadata->slot_mapping.cpu(),
+      torch::equal(metadata->slot_mapping.cpu(),
                    torch::tensor({5, 7, -1, -1}, torch::dtype(torch::kInt32))));
   EXPECT_TRUE(torch::equal(
-      updated->attn_metadata->paged_kv_indptr.cpu(),
+      metadata->paged_kv_indptr.cpu(),
       torch::tensor({0, 1, 3, 3, 3}, torch::dtype(torch::kInt32))));
   EXPECT_TRUE(
-      torch::equal(updated->attn_metadata->paged_kv_indices
+      torch::equal(metadata->paged_kv_indices
                        .slice(/*dim=*/0,
                               /*start=*/0,
                               /*end=*/3)
                        .cpu(),
                    torch::tensor({2, 4, 6}, torch::dtype(torch::kInt32))));
   EXPECT_TRUE(
-      torch::equal(updated->attn_metadata->paged_kv_last_page_len.cpu(),
+      torch::equal(metadata->paged_kv_last_page_len.cpu(),
                    torch::tensor({1, 2, 1, 1}, torch::dtype(torch::kInt32))));
-  ASSERT_TRUE(updated->attn_metadata->qo_indptr.has_value());
+  ASSERT_TRUE(metadata->qo_indptr.has_value());
   EXPECT_TRUE(torch::equal(
-      updated->attn_metadata->qo_indptr.value().cpu(),
+      metadata->qo_indptr.value().cpu(),
       torch::tensor({0, 1, 2, 3, 4}, torch::dtype(torch::kInt32))));
-  EXPECT_TRUE(torch::equal(updated->attn_metadata->block_table.cpu(),
+  EXPECT_TRUE(torch::equal(metadata->block_table.cpu(),
                            params.attention.device.block_tables.cpu()));
 }
 
@@ -511,26 +499,13 @@ TEST(CudaGraphExecutorTest, DecodeMetadataFastPathUpdatesLinearStateIndices) {
   ModelParamsView params = make_multi_sequence_decode_params(device);
   params.embedding.linear_state_ids = {8, 6};
   params.embedding.linear_state_indices = torch::tensor({8, 6}, iopt);
-  std::vector<KVCache> kv = MakeKvCaches(device,
-                                         /*num_pages=*/16,
-                                         /*page_size=*/1,
-                                         /*num_kv_heads=*/1,
-                                         /*head_dim=*/128);
-
-  std::optional<ModelParamsView> updated =
-      persistent.update(tokens,
-                        kv[0].get_k_cache(),
-                        kv[0].get_v_cache(),
-                        positions,
-                        params,
-                        /*padded_num_tokens=*/4,
-                        /*return_capture_params=*/true);
-
-  ASSERT_TRUE(updated.has_value());
+  auto capture_params = params.clone();
+  persistent.update(
+      tokens, positions, params, /*padded_num_tokens=*/4, &capture_params);
   EXPECT_TRUE(torch::equal(
       persistent.persistent_linear_state_indices(/*actual_batch_size=*/2).cpu(),
       torch::tensor({8, 6}, torch::dtype(torch::kInt32))));
-  EXPECT_TRUE(torch::equal(updated->embedding.linear_state_indices.cpu(),
+  EXPECT_TRUE(torch::equal(capture_params.embedding.linear_state_indices.cpu(),
                            torch::tensor({8, 6}, torch::dtype(torch::kInt32))));
 }
 
@@ -563,33 +538,10 @@ TEST(CudaGraphExecutorTest, DecodeMetadataFastPathFallbackMatchesLegacyPath) {
   ASSERT_FALSE(
       fallback_params.attention.device.new_cache_slots.is_contiguous());
 
-  std::vector<KVCache> kv = MakeKvCaches(device,
-                                         /*num_pages=*/16,
-                                         /*page_size=*/1,
-                                         /*num_kv_heads=*/1,
-                                         /*head_dim=*/128);
-
-  std::optional<ModelParamsView> fast_updated =
-      fast_path_persistent.update(tokens,
-                                  kv[0].get_k_cache(),
-                                  kv[0].get_v_cache(),
-                                  positions,
-                                  fast_params,
-                                  /*padded_num_tokens=*/4,
-                                  /*return_capture_params=*/true);
-  std::optional<ModelParamsView> fallback_updated =
-      fallback_persistent.update(tokens,
-                                 kv[0].get_k_cache(),
-                                 kv[0].get_v_cache(),
-                                 positions,
-                                 fallback_params,
-                                 /*padded_num_tokens=*/4,
-                                 /*return_capture_params=*/true);
-
-  ASSERT_TRUE(fast_updated.has_value());
-  ASSERT_TRUE(fallback_updated.has_value());
-  ASSERT_TRUE(fast_updated->attn_metadata);
-  ASSERT_TRUE(fallback_updated->attn_metadata);
+  const auto fast_metadata = fast_path_persistent.update(
+      tokens, positions, fast_params, /*padded_num_tokens=*/4);
+  const auto fallback_metadata = fallback_persistent.update(
+      tokens, positions, fallback_params, /*padded_num_tokens=*/4);
 
   EXPECT_TRUE(torch::equal(
       fast_path_persistent.persistent_tokens(/*actual_tokens=*/4).cpu(),
@@ -607,31 +559,24 @@ TEST(CudaGraphExecutorTest, DecodeMetadataFastPathFallbackMatchesLegacyPath) {
           .cpu(),
       fallback_persistent.persistent_kv_seq_lens_delta(/*actual_batch_size=*/4)
           .cpu()));
-  EXPECT_TRUE(torch::equal(fast_updated->attn_metadata->kv_seq_lens.cpu(),
-                           fallback_updated->attn_metadata->kv_seq_lens.cpu()));
-  EXPECT_TRUE(
-      torch::equal(fast_updated->attn_metadata->q_cu_seq_lens.cpu(),
-                   fallback_updated->attn_metadata->q_cu_seq_lens.cpu()));
-  EXPECT_TRUE(
-      torch::equal(fast_updated->attn_metadata->kv_cu_seq_lens.cpu(),
-                   fallback_updated->attn_metadata->kv_cu_seq_lens.cpu()));
-  EXPECT_TRUE(
-      torch::equal(fast_updated->attn_metadata->slot_mapping.cpu(),
-                   fallback_updated->attn_metadata->slot_mapping.cpu()));
-  EXPECT_TRUE(
-      torch::equal(fast_updated->attn_metadata->paged_kv_indptr.cpu(),
-                   fallback_updated->attn_metadata->paged_kv_indptr.cpu()));
-  EXPECT_TRUE(
-      torch::equal(fast_updated->attn_metadata->paged_kv_indices.cpu(),
-                   fallback_updated->attn_metadata->paged_kv_indices.cpu()));
-  EXPECT_TRUE(torch::equal(
-      fast_updated->attn_metadata->paged_kv_last_page_len.cpu(),
-      fallback_updated->attn_metadata->paged_kv_last_page_len.cpu()));
-  ASSERT_TRUE(fast_updated->attn_metadata->qo_indptr.has_value());
-  ASSERT_TRUE(fallback_updated->attn_metadata->qo_indptr.has_value());
-  EXPECT_TRUE(
-      torch::equal(fast_updated->attn_metadata->qo_indptr.value().cpu(),
-                   fallback_updated->attn_metadata->qo_indptr.value().cpu()));
+  EXPECT_TRUE(torch::equal(fast_metadata->kv_seq_lens.cpu(),
+                           fallback_metadata->kv_seq_lens.cpu()));
+  EXPECT_TRUE(torch::equal(fast_metadata->q_cu_seq_lens.cpu(),
+                           fallback_metadata->q_cu_seq_lens.cpu()));
+  EXPECT_TRUE(torch::equal(fast_metadata->kv_cu_seq_lens.cpu(),
+                           fallback_metadata->kv_cu_seq_lens.cpu()));
+  EXPECT_TRUE(torch::equal(fast_metadata->slot_mapping.cpu(),
+                           fallback_metadata->slot_mapping.cpu()));
+  EXPECT_TRUE(torch::equal(fast_metadata->paged_kv_indptr.cpu(),
+                           fallback_metadata->paged_kv_indptr.cpu()));
+  EXPECT_TRUE(torch::equal(fast_metadata->paged_kv_indices.cpu(),
+                           fallback_metadata->paged_kv_indices.cpu()));
+  EXPECT_TRUE(torch::equal(fast_metadata->paged_kv_last_page_len.cpu(),
+                           fallback_metadata->paged_kv_last_page_len.cpu()));
+  ASSERT_TRUE(fast_metadata->qo_indptr.has_value());
+  ASSERT_TRUE(fallback_metadata->qo_indptr.has_value());
+  EXPECT_TRUE(torch::equal(fast_metadata->qo_indptr.value().cpu(),
+                           fallback_metadata->qo_indptr.value().cpu()));
 }
 
 TEST(CudaGraphExecutorTest, BatchDecodeCaptureAndReplay) {

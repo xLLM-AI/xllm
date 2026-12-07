@@ -38,7 +38,6 @@ using c10::musa::MUSAStream;
 #include <cstdint>
 #include <memory>
 #include <optional>
-#include <unordered_map>
 #include <vector>
 
 #include "core/common/macros.h"
@@ -64,18 +63,12 @@ class MusaGraphPersistentParam final {
 
   ~MusaGraphPersistentParam() = default;
 
-  // Update persistent tensors with new input data
-  // Return native capture input with persistent buffer references when
-  // return_capture_params is true. padded_num_tokens must then be > 0.
-  // Otherwise, only update persistent buffers and return std::nullopt.
-
-  std::optional<ModelParamsView> update(const torch::Tensor& tokens,
-                                        const torch::Tensor& k_cache,
-                                        const torch::Tensor& v_cache,
-                                        const torch::Tensor& positions,
-                                        const ModelParamsView& params,
-                                        uint32_t padded_num_tokens = 0,
-                                        bool return_capture_params = false);
+  std::shared_ptr<layer::AttentionMetadata> update(
+      const torch::Tensor& tokens,
+      const torch::Tensor& positions,
+      const ModelParamsView& params,
+      uint32_t padded_num_tokens,
+      ModelParamsView* capture_params = nullptr);
 
   // Getter methods for persistent tensors
   torch::Tensor persistent_tokens(uint32_t actual_tokens) const {
@@ -196,17 +189,13 @@ class MusaGraphPersistentParam final {
   }
 
  private:
-  template <typename Params>
   bool can_use_llm_decode_fast_path(const torch::Tensor& tokens,
                                     const torch::Tensor& positions,
-                                    const Params& params) const;
-  template <typename Params>
+                                    const ModelParamsView& params) const;
   void update_llm_decode_metadata_fast_path(const torch::Tensor& tokens,
                                             const torch::Tensor& positions,
-                                            const Params& params,
-                                            uint32_t padded_num_tokens,
-                                            int64_t actual_batch_size,
-                                            int64_t actual_num_tokens);
+                                            const ModelParamsView& params,
+                                            uint32_t padded_num_tokens);
 
   const ModelArgs& args_;
   const torch::Device& device_;
@@ -287,7 +276,7 @@ class MusaGraph final {
   // When attention.host paged-KV mirrors are populated (normal LLM-engine
   // path), copies CPU->pinned host directly and avoids per-step D2H sync.
   void refresh_persistent_paged_kv_host_mirrors(
-      const std::shared_ptr<layer::AttentionMetadata>& attn_metadata);
+      layer::AttentionMetadata& attn_metadata);
 
   // Reference to persistent parameters (shared across multiple MusaGraph
   // instances).
@@ -375,9 +364,6 @@ class MusaGraphExecutorImpl final : public ExecutorImpl {
                   std::vector<KVCache>& kv_caches,
                   const ModelParamsView& params) override;
 
-  static std::optional<std::pair<torch::Tensor, torch::Tensor>>
-  find_first_full_attention_cache(const std::vector<KVCache>& kv_caches);
-
  private:
   // not own
   CausalLM* model_;
@@ -403,9 +389,8 @@ class MusaGraphExecutorImpl final : public ExecutorImpl {
       const torch::Tensor& hidden_states,
       uint32_t n_tokens) const;
 
-  void prepare_graph_embedding(
-      const torch::Tensor& tokens,
-      GraphExecutionInput<ModelParamsView>& graph_input) const;
+  void prepare_graph_embedding(const torch::Tensor& tokens,
+                               GraphExecutionInput& graph_input) const;
 
   // Get the MUSA-compatible capture stream for the current thread.
   // Each thread automatically gets its own high-priority capture stream

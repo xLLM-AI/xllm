@@ -22,13 +22,8 @@ limitations under the License.
 
 namespace xllm {
 
-PDService::PDService(PDScheduler* scheduler,
-                     Engine* engine,
-                     PDServiceOptions response_options)
-    : pd_service_impl_(
-          std::make_unique<PDServiceImpl>(scheduler,
-                                          engine,
-                                          std::move(response_options))) {}
+PDService::PDService(PDScheduler& scheduler, PDServiceOptions response_options)
+    : pd_service_impl_(scheduler, std::move(response_options)) {}
 
 void PDService::ReleaseReservation(
     ::google::protobuf::RpcController* /*controller*/,
@@ -36,7 +31,7 @@ void PDService::ReleaseReservation(
     proto::ReleaseReservationResponse* response,
     ::google::protobuf::Closure* done) {
   brpc::ClosureGuard done_guard(done);
-  pd_service_impl_->release_reservation(request, response);
+  pd_service_impl_.release_reservation(request, response);
 }
 
 void PDService::AddNewRequests(
@@ -45,19 +40,17 @@ void PDService::AddNewRequests(
     proto::DisaggResponses* response,
     ::google::protobuf::Closure* done) {
   brpc::ClosureGuard done_guard(done);
-  // try to allocate blocks for new requests
-  pd_service_impl_->decode_recv_new_requests(request, response);
+  pd_service_impl_.decode_recv_new_requests(request, response);
 }
 
 void PDService::FirstGeneration(::google::protobuf::RpcController* controller,
                                 const proto::DisaggGenerationsRequests* request,
                                 proto::Status* response,
                                 ::google::protobuf::Closure* done) {
-  // Receive first token from Prefill, schedule the request to running queue
   brpc::ClosureGuard done_guard(done);
   const auto* cntl = static_cast<brpc::Controller*>(controller);
   const BinaryPayload attachment(cntl->request_attachment());
-  pd_service_impl_->decode_recv_first_generation(request, response, attachment);
+  pd_service_impl_.decode_recv_first_generation(request, response, attachment);
 }
 
 void PDService::LinkInstance(::google::protobuf::RpcController* /*controller*/,
@@ -65,7 +58,7 @@ void PDService::LinkInstance(::google::protobuf::RpcController* /*controller*/,
                              proto::Status* response,
                              ::google::protobuf::Closure* done) {
   brpc::ClosureGuard done_guard(done);
-  pd_service_impl_->link_instance(request, response);
+  pd_service_impl_.link_instance(request, response);
 }
 
 void PDService::UnlinkInstance(
@@ -74,7 +67,7 @@ void PDService::UnlinkInstance(
     proto::Status* response,
     ::google::protobuf::Closure* done) {
   brpc::ClosureGuard done_guard(done);
-  pd_service_impl_->unlink_instance(request, response);
+  pd_service_impl_.unlink_instance(request, response);
 }
 
 }  // namespace xllm

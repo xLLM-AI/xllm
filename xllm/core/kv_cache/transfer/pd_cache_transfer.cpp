@@ -61,8 +61,6 @@ void append_virtual_kv_cache_global_offsets(
       layer.index_offsets.reserve(remote_idxs.size());
     }
     for (size_t remote_idx : remote_idxs) {
-      CHECK_LT(remote_idx, full_layer.k_offsets.size());
-      CHECK_LT(remote_idx, full_layer.v_offsets.size());
       layer.k_offsets.emplace_back(full_layer.k_offsets[remote_idx]);
       layer.v_offsets.emplace_back(full_layer.v_offsets[remote_idx]);
       if (!full_layer.index_offsets.empty()) {
@@ -77,7 +75,7 @@ void append_virtual_kv_cache_global_offsets(
 }  // namespace
 
 PDCacheTransfer::PDCacheTransfer(TransferKVInfo info)
-    : direction_(Direction::SEND), target_tokens_(0), info_(std::move(info)) {
+    : state_(State::SENDING), target_tokens_(0), info_(std::move(info)) {
   next_block_indices_.reserve(info_.mappings.size());
   for (const KVTransferMapping& mapping : info_.mappings) {
     next_block_indices_.emplace(mapping.group_id, mapping.remote_shared_num);
@@ -87,7 +85,7 @@ PDCacheTransfer::PDCacheTransfer(TransferKVInfo info)
 PDCacheTransfer::PDCacheTransfer(size_t target_tokens,
                                  Slice<BlockGroup> groups,
                                  std::shared_ptr<KVCacheBlockLease> lease)
-    : direction_(Direction::RECEIVE),
+    : state_(State::RECEIVING),
       target_tokens_(target_tokens),
       lease_(std::move(lease)) {
   destination_ids_.reserve(groups.size());
@@ -109,27 +107,16 @@ PDCacheTransfer::PDCacheTransfer(size_t target_tokens,
   }
 }
 
-bool PDCacheTransfer::complete() {
-  if (!pending()) {
+bool PDCacheTransfer::retire() {
+  if (state_ == State::SEND_RETIRED || state_ == State::RECEIVE_RETIRED) {
     return false;
   }
-  state_ = State::COMPLETE;
+  state_ = receiving() ? State::RECEIVE_RETIRED : State::SEND_RETIRED;
   return true;
 }
 
-void PDCacheTransfer::cancel() {
-  if (pending()) {
-    state_ = State::CANCELLED;
-  }
-}
-
-size_t PDCacheTransfer::next_block_idx(BlockType type) const {
-  const auto it = next_block_indices_.find(cache_group_id(type));
-  return it == next_block_indices_.end() ? 0 : it->second;
-}
-
 bool PDCacheTransfer::prepare_pull(std::vector<KVTransferMapping> mappings) {
-  if (!receiving() || !pending()) {
+  if (state_ != State::RECEIVING) {
     return false;
   }
   for (KVTransferMapping& mapping : mappings) {
@@ -180,7 +167,7 @@ PDCacheTransfer::Chunk PDCacheTransfer::build_push(
     uint32_t seq_len,
     uint32_t kv_split_size,
     std::shared_ptr<KVCacheBlockLease> lease) const {
-  if (receiving() || !pending()) {
+  if (state_ != State::SENDING) {
     return {};
   }
   const TransferKVInfo& full_info = info_;
@@ -194,7 +181,6 @@ PDCacheTransfer::Chunk PDCacheTransfer::build_push(
   info.rank_local_mapping = full_info.rank_local_mapping;
   info.dp_rank = full_info.dp_rank;
   info.remote_instance_info = full_info.remote_instance_info;
-  info.dst_virtual_kv_cache_layer_global_offsets.clear();
 
   for (const KVTransferMapping& full_mapping : full_info.mappings) {
     const std::optional<BlockType> block_type =
@@ -252,7 +238,8 @@ PDCacheTransfer::Chunk PDCacheTransfer::build_push(
 
     const bool is_flat_kv = block_type.value() == BlockType::KV;
     const bool uses_kv_split = is_kv_split_cache_block_type(block_type.value());
-    const size_t next_transfer_idx = next_block_idx(block_type.value());
+    const size_t next_transfer_idx =
+        next_block_indices_.at(full_mapping.group_id);
     const size_t win_end =
         static_cast<size_t>(util::ceil_div(seq_len, block_size));
     const size_t map_end = std::min(win_end, local_ids.size());

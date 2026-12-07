@@ -356,14 +356,13 @@ void DraftModelSpecWorkerImpl<TargetInput>::prepare_hierarchy_kv_transfers() {
       hierarchy_kv_transfer_ ? hierarchy_kv_transfer_ : target_transfer;
   if (unified_transfer == nullptr) {
     unified_transfer =
-        draft_transfer ? draft_transfer : impl_->create_hierarchy_kv_transfer();
+        draft_transfer ? draft_transfer
+                       : impl_->create_hierarchy_kv_transfer(*compute_stream_);
   }
 
   if (target_transfer == nullptr) {
-    impl_->bind_hierarchy_kv_transfer(unified_transfer,
-                                      HierarchyKVTransfer::CacheRole::TARGET,
-                                      compute_stream_.get(),
-                                      /*store_key_component=*/"main");
+    impl_->bind_hierarchy_kv_transfer(
+        unified_transfer, /*role=*/HierarchyKVTransfer::CacheRole::TARGET);
   } else {
     CHECK_EQ(target_transfer.get(), unified_transfer.get())
         << "Speculative target worker hierarchy KV cache transfer changed "
@@ -394,7 +393,6 @@ void DraftModelSpecWorkerImpl<TargetInput>::prepare_hierarchy_kv_transfers() {
     draft_impl_->bind_hierarchy_kv_transfer(
         unified_transfer,
         HierarchyKVTransfer::CacheRole::DRAFT,
-        compute_stream_.get(),
         std::move(store_key_component));
   } else {
     CHECK_EQ(draft_transfer.get(), unified_transfer.get())
@@ -416,7 +414,7 @@ void DraftModelSpecWorkerImpl<TargetInput>::finalize_hierarchy_kv_transfers() {
   CHECK(hierarchy_kv_transfer_ != nullptr)
       << "Speculative hierarchy KV cache transfer is not prepared.";
   if (!hierarchy_kv_transfer_->registration_finalized()) {
-    CHECK(hierarchy_kv_transfer_->finalize_registration());
+    hierarchy_kv_transfer_->finalize_registration();
   }
 }
 

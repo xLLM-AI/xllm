@@ -62,29 +62,17 @@ class PDCacheTransfer final {
   void wait_for_push() const;
   bool prepare_pull(std::vector<KVTransferMapping> mappings);
 
-  bool complete();
-  void cancel();
-  bool pending() const { return state_ == State::PENDING; }
-  bool receiving() const { return direction_ == Direction::RECEIVE; }
+  bool retire();
+  bool receiving() const {
+    return state_ == State::RECEIVING || state_ == State::RECEIVE_RETIRED;
+  }
   size_t target_tokens() const { return target_tokens_; }
   const TransferKVInfo& info() const { return info_; }
-  size_t next_block_idx(BlockType type) const;
 
  private:
-  enum class Direction : uint8_t {
-    SEND,
-    RECEIVE,
-  };
-
-  enum class State : uint8_t {
-    PENDING,
-    COMPLETE,
-    CANCELLED,
-  };
-
-  const Direction direction_;
+  enum class State { SENDING, RECEIVING, SEND_RETIRED, RECEIVE_RETIRED };
+  State state_;
   const size_t target_tokens_;
-  State state_ = State::PENDING;
   TransferKVInfo info_;
   std::unordered_map<int32_t, size_t> next_block_indices_;
   std::unordered_map<int32_t, std::vector<int32_t>> destination_ids_;

@@ -319,7 +319,7 @@ TEST(StaticKVTensorAllocatorTest, FreeGroupsReuseFullConvAndSsmBytes) {
   const auto linear = pool.allocate(/*num_blocks=*/1, BlockType::LINEAR);
   ASSERT_EQ(linear.size(), 1);
   std::vector<int32_t> rows;
-  pool.append_linear_state_rows(linear.front(), &rows);
+  pool.append_linear_state_slots(linear.front(), rows);
   for (size_t layer = 0; layer < views.conv.size(); ++layer) {
     const torch::Tensor conv = views.conv[layer][rows[2 * layer]];
     const torch::Tensor ssm = views.ssm[layer].narrow(
@@ -390,7 +390,7 @@ TEST(StaticKVTensorAllocatorTest,
     views.values[layer][prefix_page].fill_(43);
   }
   std::vector<int32_t> state_rows;
-  pool.append_linear_state_rows(linear.front(), &state_rows);
+  pool.append_linear_state_slots(linear.front(), state_rows);
   for (size_t layer = 0; layer < views.conv.size(); ++layer) {
     views.conv[layer][state_rows[2 * layer]].fill_(47);
     views.ssm[layer].narrow(0, state_rows[2 * layer + 1], 2).fill_(53);
@@ -498,7 +498,7 @@ TEST(StaticKVTensorAllocatorTest,
     views.values[layer][prefix_page].fill_(67);
   }
   std::vector<int32_t> state_rows;
-  pool.append_linear_state_rows(linear.front(), &state_rows);
+  pool.append_linear_state_slots(linear.front(), state_rows);
   for (size_t layer = 0; layer < views.conv.size(); ++layer) {
     views.conv[layer][state_rows[2 * layer]].fill_(71);
     views.ssm[layer].narrow(0, state_rows[2 * layer + 1], 2).fill_(73);

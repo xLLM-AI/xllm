@@ -101,7 +101,7 @@ class Glm5NextModelImpl final
     CHECK(hidden_states.dim() == 3 && hidden_states.size(1) == hc_mult_)
         << "GLM5-Next expects [tokens, hc_mult, hidden] input embeddings.";
 
-    auto modified_input_params = input_params.clone().view();
+    auto modified_input_params = input_params.clone();
     std::vector<int32_t>& dp_token_nums =
         modified_input_params.parallel.dp_global_token_nums;
     std::replace(dp_token_nums.begin(), dp_token_nums.end(), 0, 1);

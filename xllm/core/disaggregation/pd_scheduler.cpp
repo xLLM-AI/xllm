@@ -146,12 +146,12 @@ PDScheduler::~PDScheduler() {
   }
 }
 
-void PDScheduler::initialize_rpc_server(const std::string& server_name) {
+void PDScheduler::initialize_rpc_server() {
   // wait rpc server initialized
-  auto rpc_server = ServerRegistry::get_instance().get_server(server_name);
+  auto rpc_server = ServerRegistry::get_instance().get_server(server_name_);
   while (!rpc_server || !rpc_server->has_initialized()) {
     absl::SleepFor(absl::Milliseconds(100));
-    rpc_server = ServerRegistry::get_instance().get_server(server_name);
+    rpc_server = ServerRegistry::get_instance().get_server(server_name_);
   }
   // connect to master service
   xservice_client_ = XServiceClient::get_instance();
@@ -168,12 +168,12 @@ void PDScheduler::initialize_rpc_server(const std::string& server_name) {
   xservice_client_->clear_heartbeat_callback(previous_registration);
 }
 
-void PDScheduler::register_instance_info(const std::string& server_name) {
+void PDScheduler::register_instance_info() {
   // register instance info
   instance_info_.name = xservice_client_->get_instance_name();
-  auto rpc_server = ServerRegistry::get_instance().get_server(server_name);
+  auto rpc_server = ServerRegistry::get_instance().get_server(server_name_);
   instance_info_.rpc_address = rpc_server->listen_address();
-  instance_info_.type = options_.instance_role().value().to_string();
+  instance_info_.type = options_.instance_role().to_string();
   LOG(INFO) << "Instance info: instance name = " << instance_info_.name
             << ", instance rpc_address = " << instance_info_.rpc_address
             << ", instance type = " << instance_info_.type;
@@ -259,7 +259,7 @@ void PDScheduler::profile_tpot() {
 
 void PDScheduler::start_rpc_server(PDServiceOptions response_options) {
   auto service =
-      std::make_unique<PDService>(this, engine_, std::move(response_options));
+      std::make_unique<PDService>(*this, std::move(response_options));
   const int32_t port = ::xllm::DisaggPDConfig::get_instance().disagg_pd_port();
   auto rpc_server =
       ServerRegistry::get_instance().register_server(server_name_);
@@ -498,7 +498,7 @@ void PDScheduler::prefill_send_first_generation() {
               options_.kv_cache_transfer_mode(),
               has_linear_attention_layers(engine_->model_args()),
               options_.num_speculative_tokens() > 0 &&
-                  SpeculativeConfig::requires_bootstrap_hidden(
+                  SpeculativeConfig::is_eagle_family(
                       options_.speculative_algorithm()));
           if (!status.ok()) {
             fail_request(request, status);
@@ -538,13 +538,9 @@ bool PDScheduler::release_reservation(const std::string& req_id,
 bool PDScheduler::decode_recv_first_generation(
     const std::string& req_id,
     const std::string& reservation_id,
-    int64_t token_id,
-    bool has_logprob,
-    float logprob,
+    const Token& first_token,
     double time_to_first_token_latency_seconds,
     double upstream_elapsed_seconds,
-    std::vector<int64_t> top_tokens,
-    std::vector<float> top_logprobs,
     const std::string& kv_cache_transfer_mode,
     std::vector<uint64_t> src_cluster_ids,
     std::vector<std::string> src_addrs,
@@ -560,16 +556,21 @@ bool PDScheduler::decode_recv_first_generation(
     LOG(WARNING) << "No matching Decode reservation, request_id=" << req_id;
     return false;
   }
-  auto& sequences = request->sequences();
   bool kv_restored = false;
   ScopeGuard release_unqueued_blocks([this, &request, &kv_restored] {
     release_request_blocks(std::move(request), kv_restored);
   });
-  if (sequences.empty() || sequences[0] == nullptr) {
+  if (!first_token.validate()) {
+    LOG(ERROR) << "Invalid first token in Decode handoff, request_id: "
+               << req_id;
+    return false;
+  }
+  const auto& sequences = request->sequences();
+  if (sequences.empty() || !sequences.front()) {
     LOG(ERROR) << "Request has no valid sequences, request_id: " << req_id;
     return false;
   }
-  Sequence* sequence = request->sequences()[0].get();
+  Sequence* sequence = sequences.front().get();
   if (num_cached_tokens < 0 ||
       static_cast<size_t>(num_cached_tokens) > sequence->num_prompt_tokens()) {
     LOG(WARNING) << "Invalid num_cached_tokens from prefill, request_id: "
@@ -580,20 +581,10 @@ bool PDScheduler::decode_recv_first_generation(
   }
   request->record_num_prefix_cache_tokens(
       static_cast<size_t>(num_cached_tokens));
-  const bool requires_bootstrap_hidden =
-      options_.num_speculative_tokens() > 0 &&
-      SpeculativeConfig::requires_bootstrap_hidden(
-          options_.speculative_algorithm());
-  if (requires_bootstrap_hidden) {
-    const int32_t slot_id = sequence->get_embedding_block_id();
-    if (slot_id < 0) {
+  if (options_.num_speculative_tokens() > 0 &&
+      SpeculativeConfig::is_eagle_family(options_.speculative_algorithm())) {
+    if (sequence->get_embedding_block_id() < 0) {
       LOG(ERROR) << "Invalid MTP bootstrap slot, request_id: " << req_id;
-      return false;
-    }
-    if (token_id < 0 ||
-        token_id > static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
-      LOG(ERROR) << "Invalid MTP bootstrap token, request_id: " << req_id
-                 << ", token_id: " << token_id;
       return false;
     }
     if (!mtp_bootstrap_embedding.defined()) {
@@ -605,20 +596,6 @@ bool PDScheduler::decode_recv_first_generation(
   }
 
   sequence->set_mrope_position_delta(mrope_position_delta);
-  Token first_token(token_id);
-  if (has_logprob) {
-    first_token.logprob = logprob;
-    if (!top_tokens.empty() && !top_logprobs.empty()) {
-      // NOTE: slice vector here, to avoid copy
-      // so we need keep the vector `top_tokens` and `top_logprobs` lifetime
-      first_token.top_tokens = top_tokens;
-      first_token.top_logprobs = top_logprobs;
-    }
-  }
-  // Decode owns the complete stream for both HTTP and brpc, including the
-  // received first token and its logprobs.
-
-  // update latency metrics
   restore_disaggregated_latency(request.get(),
                                 time_to_first_token_latency_seconds,
                                 upstream_elapsed_seconds);
@@ -640,7 +617,6 @@ bool PDScheduler::decode_recv_first_generation(
     return false;
   }
   kv_restored = true;
-  // TODO: we only support one sequence for currently.
   // Heterogeneous TP now restores the Prefill KV/linear state before Decode,
   // so its first token follows the same overlap protocol as every other PD
   // transfer path.  Appending the real token here bypasses last_step_token and

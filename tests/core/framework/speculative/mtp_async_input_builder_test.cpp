@@ -233,7 +233,8 @@ TEST(MtpAsyncInputBuilderTest, RefreshesSharedVerifierPrefixSlots) {
 }
 
 TEST(MtpAsyncInputBuilderTest, KeepsGenericPagedMetadataSeparate) {
-  ModelParamsView params = ModelInputSnapshot(LlmModelParams()).view();
+  LlmModelParams params_owner;
+  ModelParamsView params(params_owner);
   params.attention.device.paged_kv_indptr = torch::tensor({0, 1}, torch::kInt);
   params.attention.device.paged_kv_indices = torch::tensor({99}, torch::kInt);
   params.attention.device.paged_kv_last_page_len =
@@ -374,7 +375,8 @@ TEST(MtpAsyncInputBuilderTest, PybindViewExposesLinearStateReadAndWriteSlots) {
   metadata->batch_forward_type = BatchForwardType::PREFILL;
   metadata->is_dummy = true;
 
-  ModelParamsView params = ModelInputSnapshot(LlmModelParams()).view();
+  LlmModelParams params_owner;
+  ModelParamsView params(params_owner);
   params.embedding.linear_state_ids = {3, 7};
   params.embedding.linear_state_indices = torch::tensor({3, 7}, torch::kInt);
   params.embedding.linear_state_read_ids = {2, 6};
@@ -427,7 +429,8 @@ TEST(MtpAsyncInputBuilderTest, PybindViewsPreserveGraphMetadataStorage) {
   runner.attr("attention_backend") = types.attr("SimpleNamespace")(
       py::arg("page_size") = kBlockSize, py::arg("is_mla") = false);
 
-  ModelParamsView params = ModelInputSnapshot(LlmModelParams()).view();
+  LlmModelParams params_owner;
+  ModelParamsView params(params_owner);
   params.meta.num_sequences = 6;
   params.parallel.dp_global_token_nums = {6, 0};
   params.parallel = params.parallel.to(torch::Device(torch::kCPU));

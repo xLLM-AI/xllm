@@ -24,28 +24,6 @@ limitations under the License.
 
 namespace xllm {
 
-namespace {
-// Empty block list returned by read views when a BlockType is absent from the
-// map. Static so the returned Slice / reference stays valid.
-const std::vector<Block>& empty_blocks() {
-  static const std::vector<Block> kEmpty;
-  return kEmpty;
-}
-
-void try_replace_unique_blocks(std::vector<Block>&& matched_shared_blocks,
-                               uint32_t* num_owned_shared_blocks,
-                               std::vector<Block>* owned_blocks) {
-  uint32_t num_matched_shared_blocks = matched_shared_blocks.size();
-  if (*num_owned_shared_blocks < num_matched_shared_blocks) {
-    CHECK_GE(owned_blocks->size(), num_matched_shared_blocks);
-    std::move(matched_shared_blocks.begin(),
-              matched_shared_blocks.begin() + num_matched_shared_blocks,
-              owned_blocks->begin());
-    *num_owned_shared_blocks = num_matched_shared_blocks;
-  }
-}
-}  // namespace
-
 const CachePartitionId& KVCacheState::partition_id(BlockType type) const {
   const auto it = legacy_bindings_.find(type);
   return it == legacy_bindings_.end() ? legacy_cache_partition_id(type)
@@ -160,25 +138,9 @@ void KVCacheState::incr_kv_cache_tokens_num(size_t num) {
   kv_cache_tokens_num_ += num;
 }
 
-void KVCacheState::incr_kv_cache_tokens_num_up_to(size_t new_target) {
-  const size_t capacity = current_max_tokens_capacity();
-  // Drift check: the counter was already advanced past capacity by an earlier
-  // call. Failing here loudly names the producer instead of silently letting
-  // the drift propagate to forward_input_builder's CHECK.
-  CHECK_LE(kv_cache_tokens_num_, capacity)
-      << "kv_cache_tokens_num_ drifted past capacity: " << kv_cache_tokens_num_
-      << " > " << capacity;
-  CHECK_LE(new_target, capacity)
-      << "incr_kv_cache_tokens_num_up_to target above capacity: " << new_target
-      << " > " << capacity;
-  if (new_target > kv_cache_tokens_num_) {
-    kv_cache_tokens_num_ = new_target;
-  }
-}
-
 Slice<Block> KVCacheState::blocks(const CachePartitionId& id) const {
   const auto it = composite_blocks_.find(id);
-  return it == composite_blocks_.end() ? Slice<Block>(empty_blocks())
+  return it == composite_blocks_.end() ? Slice<Block>{}
                                        : Slice<Block>(it->second);
 }
 
@@ -202,24 +164,19 @@ bool KVCacheState::has_any_blocks() const {
   });
 }
 
-std::vector<int32_t> KVCacheState::cache_slots(const CachePartitionId& id,
-                                               int32_t pos_start,
-                                               int32_t pos_end) const {
+void KVCacheState::append_flat_kv_slots(size_t first_token,
+                                        std::vector<int32_t>& slots) const {
+  const auto& id = partition_id(/*type=*/BlockType::KV);
   const auto it = composite_blocks_.find(id);
   CHECK(it != composite_blocks_.end() && !it->second.empty())
       << "no cache blocks available";
   const std::vector<Block>& bs = it->second;
-
-  std::vector<int32_t> slots;
-  slots.reserve(pos_end - pos_start);
-
   const size_t block_size = block_sizes_.at(id);
-  for (int32_t i = pos_start; i < pos_end; ++i) {
-    const int32_t block_id = bs[i / block_size].id();
-    const int32_t block_offset = i % block_size;
+  for (size_t token = first_token; token < kv_cache_tokens_num_; ++token) {
+    const int32_t block_id = bs[token / block_size].id();
+    const int32_t block_offset = token % block_size;
     slots.push_back(block_id * block_size + block_offset);
   }
-  return slots;
 }
 
 void KVCacheState::add_blocks(const CachePartitionId& id,
@@ -322,58 +279,45 @@ size_t KVCacheState::shared_tokens_num() const {
   return 0;
 }
 
-void KVCacheState::add_shared_blocks(BlockType type,
-                                     std::vector<Block>&& shared_blocks,
+void KVCacheState::add_shared_blocks(std::vector<Block>&& shared_blocks,
                                      size_t current_total_num_tokens) {
-  const CachePartitionId& id = writable_partition_id(type);
   if (shared_blocks.empty()) {
     return;
   }
+  const auto& id = writable_partition_id(/*type=*/BlockType::KV);
   remember_block_size(id, shared_blocks);
   const size_t num_hit_blocks = shared_blocks.size();
-  std::vector<Block>& bs = composite_blocks_[id];
-  uint32_t& shared = num_owned_shared_blocks_[id];
-  // The number of matched blocks may be fewer than the number of blocks held by
-  // the sequence itself. In this case, try to replace the blocks computed by
-  // the sequence with blocks from the prefix_cache and release the computed
-  // blocks to save kv_cache as much as possible.
-  if (num_hit_blocks <= bs.size()) {
-    try_replace_unique_blocks(std::move(shared_blocks), &shared, &bs);
-    num_cached_blocks_[id] = std::max(num_cached_blocks(type), num_hit_blocks);
+  auto& blocks = composite_blocks_[id];
+  auto& shared = num_owned_shared_blocks_[id];
+  auto& cached = num_cached_blocks_[id];
+  if (num_hit_blocks <= blocks.size()) {
+    if (shared < num_hit_blocks) {
+      std::move(shared_blocks.begin(), shared_blocks.end(), blocks.begin());
+      shared = num_hit_blocks;
+    }
+    cached = std::max(cached, num_hit_blocks);
     return;
   }
 
-  bs.clear();
-  shared = num_hit_blocks;
-  bs = std::move(shared_blocks);
+  const size_t block_size = shared_blocks.front().size();
+  const size_t matched_tokens = num_hit_blocks * block_size;
+  const bool exact_match = matched_tokens == current_total_num_tokens;
+  const size_t prefix_tokens =
+      exact_match ? DenseCacheRestore(block_size)
+                        .prefix_tokens(num_hit_blocks, current_total_num_tokens)
+                  : matched_tokens;
+  CHECK_LT(prefix_tokens, current_total_num_tokens);
 
-  // update the kv cache position
-  const size_t block_size = bs.front().size();
-  size_t num_shared_tokens = num_hit_blocks * block_size;
-  // It is possible that num_shared_tokens == current_total_num_tokens,
-  // indicating that the exact same prompt has been received again. In this
-  // case, it becomes necessary to adjust the kv cache position to the
-  // previous token, allowing the model proceed. While the shared blocks
-  // should be immutable ideally, but it remains safe to regenerate the kv
-  // cache in this context, given the utiliztion of the exact same token.
-  if (num_shared_tokens == current_total_num_tokens) {
-    num_shared_tokens =
-        DenseCacheRestore(block_size)
-            .prefix_tokens(num_hit_blocks, current_total_num_tokens);
-    if (shared > 0) {
-      shared--;
-      Block& released = bs.back();
-      released.manager()->release(std::span<Block>(&released, /*size=*/1));
-      bs.pop_back();
-    }
+  blocks = std::move(shared_blocks);
+  if (exact_match) {
+    // Recompute the last prompt token without retaining the matched tail block.
+    Block& released = blocks.back();
+    released.manager()->release(std::span<Block>(&released, /*size=*/1));
+    blocks.pop_back();
   }
-  CHECK_LT(num_shared_tokens, current_total_num_tokens);
-  // `shared` may be one block shorter than the raw match after the
-  // exact-repeat pop above. Only the retained prefix is mounted on this
-  // sequence, so it is also the cache insertion cursor.
-  num_cached_blocks_[id] = shared;
-  // update the kv cache position
-  kv_cache_tokens_num_ = num_shared_tokens;
+  shared = blocks.size();
+  cached = shared;
+  kv_cache_tokens_num_ = prefix_tokens;
 }
 
 void KVCacheState::mount_composite_shared(const CachePartitionId& id,
@@ -444,19 +388,6 @@ size_t KVCacheState::current_max_tokens_capacity() const {
   return capacity;
 }
 
-std::vector<std::pair<BlockType, const std::vector<Block>*>>
-KVCacheState::multi_block_export_view() const {
-  std::vector<std::pair<BlockType, const std::vector<Block>*>> result;
-  result.reserve(kMultiBlockExportOrder.size());
-  for (const BlockType type : kMultiBlockExportOrder) {
-    const auto it = composite_blocks_.find(partition_id(type));
-    if (it != composite_blocks_.end() && !it->second.empty()) {
-      result.emplace_back(type, &it->second);
-    }
-  }
-  return result;
-}
-
 bool KVCacheState::has_multi_block_export() const {
   return std::ranges::any_of(kMultiBlockExportOrder, [this](BlockType type) {
     return num_blocks(type) != 0;
@@ -523,7 +454,7 @@ std::shared_ptr<KVCacheBlockLease> KVCacheState::retain_blocks() const {
 
 void KVCacheState::reset() {
   if (pd_transfer_) {
-    pd_transfer_->cancel();
+    pd_transfer_->retire();
     pd_transfer_.reset();
   }
   prefix_producer_.reset();
@@ -548,11 +479,6 @@ std::vector<Block>* KVCacheState::mutable_blocks(BlockType type) {
 }
 size_t KVCacheState::num_blocks(BlockType type) const {
   return num_blocks(partition_id(type));
-}
-std::vector<int32_t> KVCacheState::cache_slots(BlockType type,
-                                               int32_t pos_start,
-                                               int32_t pos_end) {
-  return cache_slots(partition_id(type), pos_start, pos_end);
 }
 void KVCacheState::add_blocks(BlockType type,
                               const std::vector<Block>& blocks) {

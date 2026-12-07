@@ -166,8 +166,7 @@ void SchedulerPolicy::drain_request_queue(
     }
     if (!state.enable_prefix_cache &&
         !(state.options.enable_disagg_pd() &&
-          state.options.instance_role().has_value() &&
-          state.options.instance_role().value() != InstanceRole::DECODE)) {
+          state.options.instance_role() != InstanceRole::DECODE)) {
       queued->expand_sequences(/*force=*/false);
     }
 
@@ -202,7 +201,7 @@ bool SchedulerPolicy::collect_terminal(
     state.release_failed_request(request);
   }
   clear_kv_allocation_failures(request.get());
-  clear_mtp_bootstrap(request.get(), state);
+  clear_mtp_bootstrap(*request, state.options);
   state.kv_cache_manager->deallocate(request.get());
   finished.emplace_back(std::move(request));
   return true;
@@ -404,7 +403,7 @@ SchedulerPolicy::schedule_one_prefill_request(
       state.release_failed_request(request);
     }
     clear_kv_allocation_failures(request.get());
-    clear_mtp_bootstrap(request.get(), state);
+    clear_mtp_bootstrap(*request, state.options);
     state.kv_cache_manager->deallocate(request.get());
     state.output_dispatcher->process_failed_request(
         request,
@@ -714,16 +713,13 @@ bool SchedulerPolicy::has_pending_block_release(
 void SchedulerPolicy::schedule_decode_restore(SchedulerState& state,
                                               ScheduleBudget& budget) {
   if (budget.kv_allocation_deferred || state.decode_restore_waiting.empty() ||
-      has_pending_block_release(state) || budget_exhausted(budget)) {
+      budget_exhausted(budget) || has_pending_block_release(state)) {
     return;
   }
 
   DecodeRestoreEntry& entry = state.decode_restore_waiting.front();
   const std::shared_ptr<Request>& request = entry.request;
-  CHECK(request != nullptr);
-  CHECK_EQ(request->sequences().size(), 1u);
   Sequence* sequence = request->sequences().front().get();
-  CHECK(sequence != nullptr);
 
   const bool remote_media = sequence->mm_data().spans_only();
   if (remote_media) {
@@ -741,8 +737,7 @@ void SchedulerPolicy::schedule_decode_restore(SchedulerState& state,
   }
   const size_t num_tokens =
       compute_prefill_tokens(sequence, budget.remaining_token_budget, state);
-  if (num_tokens == 0 || num_tokens > budget.remaining_token_budget ||
-      budget.remaining_seq_budget == 0) {
+  if (num_tokens == 0 || num_tokens > budget.remaining_token_budget) {
     return;
   }
 
@@ -833,8 +828,7 @@ void SchedulerPolicy::schedule_decode_from_queue(
       }
       double seq_estimate_latency = 0;
       if (options_.enable_latency_aware_schedule() &&
-          !(options_.instance_role().has_value() &&
-            options_.instance_role().value() == InstanceRole::PREFILL)) {
+          options_.instance_role() != InstanceRole::PREFILL) {
         seq_estimate_latency =
             is_prefill ? state.profile_manager->predict_step_time(
                              sequence->kv_cache_tokens_num() + num_tokens,
@@ -959,34 +953,25 @@ void SchedulerPolicy::schedule_decode_from_queue(
   }
 }
 
-bool SchedulerPolicy::should_wait_for_decode_restore(
-    const std::shared_ptr<Request>& request,
-    const SchedulerState& state) const {
-  if (!state.options.enable_disagg_pd() ||
-      !state.options.instance_role().has_value() ||
-      state.options.instance_role().value() != InstanceRole::DECODE ||
-      !state.enable_prefix_cache || state.options.enable_schedule_overlap() ||
-      !state.kv_cache_manager->supports_host_cache_restore() ||
-      request == nullptr || request->sequences().size() != 1) {
-    return false;
-  }
-
-  return state.options.num_speculative_tokens() == 0 ||
-         SpeculativeConfig::is_mtp_algorithm(
-             state.options.speculative_algorithm());
-}
-
 void SchedulerPolicy::enqueue_decode_restore(
     const std::shared_ptr<Request>& request,
     SchedulerState& state) {
-  const bool should_wait = should_wait_for_decode_restore(request, state);
+  const auto& options = state.options;
+  const bool single_sequence = request->sequences().size() == 1;
+  const bool should_wait =
+      single_sequence && options.enable_disagg_pd() &&
+      options.instance_role() == InstanceRole::DECODE &&
+      state.enable_prefix_cache && !options.enable_schedule_overlap() &&
+      state.kv_cache_manager->supports_host_cache_restore() &&
+      (options.num_speculative_tokens() == 0 ||
+       SpeculativeConfig::is_mtp_algorithm(options.speculative_algorithm()));
   if (should_wait) {
-    clear_mtp_bootstrap(request.get(), state);
+    clear_mtp_bootstrap(*request, state.options);
   }
   state.kv_cache_manager->deallocate(request.get());
   request->set_preempted();
-  if (should_wait || (request->state().mm_data.spans_only() &&
-                      request->sequences().size() == 1)) {
+  if (should_wait ||
+      (single_sequence && request->state().mm_data.spans_only())) {
     state.decode_restore_waiting.emplace_back(
         DecodeRestoreEntry{request, absl::Now()});
     return;
@@ -1048,7 +1033,7 @@ void SchedulerPolicy::handle_abnormal_decode_request(
     // Reject only a permanent token-budget or static-capacity limit.
     queue->pop_top();
     clear_kv_allocation_failures(request.get());
-    clear_mtp_bootstrap(request.get(), state);
+    clear_mtp_bootstrap(*request, state.options);
     state.kv_cache_manager->deallocate(request.get());
     if (budget_exhausted) {
       state.output_dispatcher->process_failed_request(
@@ -1081,7 +1066,7 @@ void SchedulerPolicy::handle_unschedulable_head(
       state.release_failed_request(request);
     }
     clear_kv_allocation_failures(request.get());
-    clear_mtp_bootstrap(request.get(), state);
+    clear_mtp_bootstrap(*request, state.options);
     state.kv_cache_manager->deallocate(request.get());
     if (blocks_exhausted) {
       LOG(ERROR) << "Request prompt is too long, no enough memory to schedule "
@@ -1171,18 +1156,14 @@ void SchedulerPolicy::cache_in_batch_prefix(
   }
 }
 
-void SchedulerPolicy::clear_mtp_bootstrap(Request* request,
-                                          const SchedulerState& state) {
-  if (!state.options.enable_disagg_pd() ||
-      state.options.num_speculative_tokens() <= 0 || request == nullptr ||
-      request->sequences().empty()) {
+void clear_mtp_bootstrap(Request& request, const SchedulerOptions& options) {
+  if (!options.enable_disagg_pd() || options.num_speculative_tokens() <= 0 ||
+      request.sequences().empty()) {
     return;
   }
-  Sequence* sequence = request->sequences()[0].get();
-  if (sequence == nullptr) {
-    return;
+  if (Sequence* sequence = request.sequences().front().get()) {
+    sequence->clear_mtp_bootstrap_embedding();
   }
-  sequence->clear_mtp_bootstrap_embedding();
 }
 
 // =============================================================================
@@ -1214,8 +1195,8 @@ BatchMode create_batch_mode(const SchedulerOptions& options) {
   // PD PREFILL instance: always use exclusive batch (PrefillFirstPolicy).
   // Prefill instances never have local decode requests, so mix batch is
   // meaningless and PrefillFirstPolicy gives cleaner chunk_queue priority.
-  if (options.enable_disagg_pd() && options.instance_role().has_value() &&
-      options.instance_role().value() == InstanceRole::PREFILL) {
+  if (options.enable_disagg_pd() &&
+      options.instance_role() == InstanceRole::PREFILL) {
     mode.enable_mix_batch = false;
   }
 

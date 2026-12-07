@@ -28,6 +28,11 @@ limitations under the License.
 
 namespace xllm::runtime {
 
+void Options::validate_startup() const {
+  CHECK(!enable_kvcache_store() || host_blocks_factor() > 1.0)
+      << "KV cache Store requires Host cache blocks.";
+}
+
 void Options::validate(std::string_view model_type,
                        const ParallelArgs& parallel_args) const {
   if (!ModelConfig::is_python_model_impl(model_impl())) {

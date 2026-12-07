@@ -147,7 +147,8 @@ KVCache make_kv_cache(const torch::Device& device) {
 ModelParamsView make_input_params(int32_t num_sequences,
                                   const std::vector<int32_t>& q_lens,
                                   const torch::Device& device) {
-  ModelParamsView params = ModelInputSnapshot(LlmModelParams()).view();
+  LlmModelParams params_owner;
+  ModelParamsView params(params_owner);
   params.meta.num_sequences = num_sequences;
 
   params.attention.host.q_seq_lens = q_lens;
@@ -159,7 +160,7 @@ ModelParamsView make_input_params(int32_t num_sequences,
   }
   params.embedding.linear_state_indices = torch::tensor(
       state_indices, torch::TensorOptions().dtype(torch::kLong).device(device));
-  return params;
+  return params.clone();
 }
 
 }  // namespace

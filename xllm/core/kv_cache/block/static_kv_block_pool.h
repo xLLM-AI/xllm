@@ -51,15 +51,12 @@ class StaticKVBlockPool final {
   // Physical slots of a recurrent state in Linear group order. Negative ids
   // stay sentinels in every group.
   void append_linear_state_slots(int32_t state_id,
-                                 std::vector<int32_t>* slots) const;
+                                 std::vector<int32_t>& slots) const;
   // Full-layer order; KEY and VALUE use the same row through adjacent views.
   void append_full_block_rows(
       int32_t block_id,
       std::vector<int32_t>* rows,
       std::vector<uint64_t>* lease_epochs = nullptr) const;
-  // Linear-layer order: Conv row, then the first SSM checkpoint row.
-  void append_linear_state_rows(int32_t state_id,
-                                std::vector<int32_t>* rows) const;
   // Append [logical id, physical rows...] only for newer allocations. The
   // caller owns consumer epochs; reading mappings never consumes pool state.
   void append_changed_rows(BlockType type,
