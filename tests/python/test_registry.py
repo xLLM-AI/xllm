@@ -18,6 +18,7 @@ from importlib.util import find_spec
 from unittest.mock import Mock
 
 import pytest
+import torch
 
 from xllm.python import registry
 
@@ -52,27 +53,27 @@ def test_glm5_next_text_and_vl_registry_entries_are_distinct(monkeypatch: pytest
 
 
 @pytest.mark.skipif(
-    not registry.current_platform.is_npu() or find_spec("tilelang") is None, reason="requires NPU and TileLang"
+    not registry.current_platform.is_npu()
+    or not torch.npu.is_available()
+    or not torch.npu.get_device_name().startswith("Ascend910_93")
+    or find_spec("cann_ops_transformer") is None,
+    reason="requires the CANN operator package on Ascend A3",
 )
-def test_runtime_registration_leaves_cann_available_for_nz_weights() -> None:
-    # Start a fresh worker because both compilers keep a process-wide TVM registry.
+def test_runtime_initializes_without_optional_v41_cann_operators() -> None:
+    # Runtime bindings are process-wide. Probe the missing operators in a fresh worker.
     script = """
-import sys
+import cann_ops_transformer
 import torch
-import torch_npu
 from xllm import xllm_export
 from xllm.python import initialize_runtime
-from xllm_kernel.ops.attention.dsa import has_sfa_dcp_remap_out
-from xllm_kernel.ops.attention.dsv41 import ASCENDC_OPERATIONS
+from xllm_kernel.ops.attention.mla import has_prepared_sparse_flash_mla
 
+torch.npu.init()
+cann_ops_transformer.sparse_flash_mla = None
+cann_ops_transformer.npu_mega_moe = None
 initialize_runtime()
-assert has_sfa_dcp_remap_out()
-if torch.npu.get_device_name().startswith("Ascend910_93"):
-    for operation in ASCENDC_OPERATIONS:
-        assert operation.get_prepared().function is getattr(torch.ops.xllm_kernel, operation.contract.operation).default
-assert "tilelang" not in sys.modules
-weight = torch.arange(32 * 64, dtype=torch.int32).to(torch.int8).reshape(1, 32, 64)
-packed = torch_npu.npu_format_cast(weight.npu(), 29)
-torch.testing.assert_close(packed.cpu(), weight)
+from xllm.python.attention.sfa_dcp_backend import SfaDcpAttentionBackend
+
+assert not has_prepared_sparse_flash_mla()
 """
     subprocess.run([sys.executable, "-c", script], check=True)

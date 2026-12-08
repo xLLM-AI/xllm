@@ -36,7 +36,6 @@ struct AttentionMetadataBuildOptions {
   bool materialize_fia_attn_mask_ = true;
   bool skip_cu_seq_lens = false;
   std::optional<KVShardLayout> kv_shard_layout;
-  int64_t dummy_query_rows = 1;
 };
 
 // Builder class for AttentionMetadata to avoid circular dependency.

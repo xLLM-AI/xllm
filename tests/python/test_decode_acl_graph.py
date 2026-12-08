@@ -367,8 +367,8 @@ class _FakeNonCausalAttentionBackend:
     is_mla = False
 
     @staticmethod
-    def prepare_metadata(metadata: SimpleNamespace, *, device_kv_lengths: bool) -> SimpleNamespace:
-        assert device_kv_lengths
+    def prepare_metadata(metadata: SimpleNamespace, *, device_kv_lengths: bool = False) -> SimpleNamespace:
+        del device_kv_lengths
         return SimpleNamespace(
             actual_seq_q=list(metadata.q_cu_seq_lens_host_values),
             actual_seq_kv=list(metadata.kv_seq_lens_host_values),

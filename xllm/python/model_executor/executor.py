@@ -98,7 +98,7 @@ def _create_attention_backend(
                 candidate_block_size=int(config.get("candidate_block_size", 8)),
                 max_model_len=serving_len,
                 quant_mode=cast("DeepseekV41Attention", first_attention).quant_mode,
-                graph_backend="aclgraph" if config.get("enable_graph", False) else None,
+                enable_graph=bool(config.get("enable_graph", False)),
                 private_swa_window=(model_type == "deepseek_v41_dspark" and _decode_batch_width(config) > 1),
                 dp_rank=int(parallel_config.get("dp_rank", 0)),
                 decoder_swa_start_layer=max(kv_sources) if config.get("enable_swa_bounded_replay") else None,

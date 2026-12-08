@@ -196,7 +196,6 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
     : py_causal_lm_(dynamic_cast<PyCausalLM*>(model)),
       device_(device),
       enable_mla_(args.enable_mla()),
-      is_deepseek_v41_(is_deepseek_v41_family(args.model_type())),
       is_deepseek_v41_draft_(args.model_type() == kDeepseekV41DSparkModelType) {
   CHECK(py_causal_lm_ != nullptr) << "PyExecutorImpl requires PyCausalLM";
   if (options.backend() == "vlm" && options.max_encoder_cache_size() > 0) {
@@ -371,17 +370,13 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
   std::shared_ptr<layer::AttentionMetadata> attn_metadata =
       params.attn_metadata;
   if (!attn_metadata) {
-    layer::AttentionMetadataBuildOptions build_options{
-        .materialize_fia_attn_mask_ = false};
-    if (params.meta.batch_forward_type.is_decode() && is_deepseek_v41_) {
-      build_options.dummy_query_rows = tokens.size(0);
-    }
     attn_metadata = std::make_shared<layer::AttentionMetadata>(
-        layer::AttentionMetadataBuilder::build(params,
-                                               enable_mla_,
-                                               /*attn_mask=*/std::nullopt,
-                                               device_,
-                                               build_options));
+        layer::AttentionMetadataBuilder::build(
+            params,
+            enable_mla_,
+            /*attn_mask=*/std::nullopt,
+            device_,
+            {.materialize_fia_attn_mask_ = false}));
   }
   const auto& kv_load_synchronizer =
       params.parallel.layer_wise_load_synchronizer;

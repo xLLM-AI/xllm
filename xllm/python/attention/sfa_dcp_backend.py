@@ -21,7 +21,6 @@ from typing import TYPE_CHECKING
 
 import torch
 from torch.distributed import ProcessGroup
-from xllm_kernel.ops.attention.dsa import SFA_DCP_REMAP_TOPK, prepare_sfa_dcp_remap_out
 
 from xllm.python.attention.backend import (
     AttentionMetadata,
@@ -103,8 +102,6 @@ class SfaDcpAttentionBackend(NpuPagedAttentionBackend):
             self._dcp_group.size(),
             self._dcp_group.rank(),
         )
-        if self.device.type == "npu" and self._index_topk == SFA_DCP_REMAP_TOPK:
-            prepare_sfa_dcp_remap_out()
         self._impl = AscendSFADCPImpl(
             self._dcp_group,
             scale=self.scale,

@@ -219,15 +219,13 @@ def test_dspark_swa_context_graph_preserves_padding_and_matches_eager(
     }
     (tmp_path / "quant_model_description.json").write_text(json.dumps(quant_description), encoding="utf-8")
     torch.manual_seed(41)
-    model = DeepseekV41DSparkForCausalLM(
-        {
-            **_DSV41_FORWARD_CONFIG,
-            "model_path": str(tmp_path),
-            "num_nextn_predict_layers": 2,
-            "device": str(device),
-            "dtype": "bfloat16",
-        }
-    )
+    config = {
+        **_DSV41_FORWARD_CONFIG,
+        "model_path": str(tmp_path),
+        "num_nextn_predict_layers": 2,
+        "dtype": "bfloat16",
+    }
+    model = DeepseekV41DSparkForCausalLM(*split_parallel_config(config), device)
     assert len(model.model.layers) == 2
     assert model.model.main_proj.in_features == 2 * model.cfg.hidden_size
     target = PyModelBase()
@@ -308,17 +306,9 @@ def test_csa2_plan_rejects_invalid_source_layouts(
         CSA2LayerPlan.build(n_layers, ratios, kv_sources, index_sources)
 
 
-def _tiny_model() -> DeepseekV41Model:
-    return DeepseekV41Model(
-        DeepseekV41Config.from_dict(*split_parallel_config({**_DSV41_TINY_CONFIG, "dtype": torch.float32})),
-        torch.device("cpu"),
-    )
-
-
 def test_moe_bias_vl_shifts_only_visual_tokens() -> None:
-    cfg = DeepseekV41Config.from_dict(*split_parallel_config(_DSV41_TINY_CONFIG))
-    model = _tiny_model()
-    moe = model.layers[2].mlp
+    cfg = DeepseekV41Config.from_dict(*split_parallel_config({**_DSV41_TINY_CONFIG, "dtype": torch.float32}))
+    moe = dq.DeepseekV41MoE(cfg, torch.device("cpu"))
 
     moe.gate_bias_vl_loaded = True
     with torch.no_grad():
@@ -626,19 +616,21 @@ def _make_ascend_lm(
 
 
 def test_ascend_projection_labels_and_checkpoint_method(tmp_path: Path) -> None:
-    config = {**_DSV41_ASCEND_CONFIG, "device": "cpu", "dtype": "float32", "model_path": str(tmp_path)}
+    config = {**_DSV41_ASCEND_CONFIG, "dtype": "float32", "model_path": str(tmp_path)}
+    model_config, parallel_config = split_parallel_config(config)
+    device = torch.device("cpu")
     (tmp_path / "config.json").write_text(json.dumps({"quantization_config": {"quant_method": "ascend"}}))
-    assert DeepseekV41ForCausalLM(config).quant_mode == V41_QUANT_ASCEND
+    assert DeepseekV41ForCausalLM(model_config, parallel_config, device).quant_mode == V41_QUANT_ASCEND
     labels = {"layers.0.attn.wq_a.weight": "w8a8_dynamic", "layers.0.attn.wkv.weight": "float"}
     sidecar = tmp_path / "quant_model_description.json"
     sidecar.write_text(json.dumps(labels))
-    attention = DeepseekV41ForCausalLM(config).model.layers[0].self_attn
+    attention = DeepseekV41ForCausalLM(model_config, parallel_config, device).model.layers[0].self_attn
     assert isinstance(attention.q_a_proj, dq.W8A8DynamicLinear)
     assert isinstance(attention.kv_proj, torch.nn.Linear)
     labels["layers.0.attn.wkv.weight"] = "unknown"
     sidecar.write_text(json.dumps(labels))
     with pytest.raises(ValueError, match="layers.0.attn.wkv.weight"):
-        DeepseekV41ForCausalLM(config)
+        DeepseekV41ForCausalLM(model_config, parallel_config, device)
 
 
 def _ascend_tensors(omit_attn_offsets: bool = False, *, config: dict | None = None) -> dict[str, torch.Tensor]:
@@ -966,6 +958,7 @@ def _make_csa2_backend(
 ) -> Csa2AttentionBackend:
     return Csa2AttentionBackend(
         num_heads=cfg.n_heads,
+        attn_head_dim=cfg.head_dim,
         sliding_window=cfg.sliding_window,
         device=device or torch.device("cpu"),
         dtype=torch.float32,
@@ -990,7 +983,7 @@ def _make_csa2_backend(
 
 @pytest.mark.parametrize("width", [1, 3, 5])
 def test_csa2_prepares_private_and_committed_queries_of_the_same_width(width: int) -> None:
-    cfg = DeepseekV41DSparkConfig.from_dict(_DSV41_FORWARD_CONFIG)
+    cfg = DeepseekV41DSparkConfig.from_dict(*split_parallel_config(_DSV41_FORWARD_CONFIG))
     private = _make_csa2_backend(cfg, private_swa_window=True)
     committed = _make_csa2_backend(cfg)
     # Private rows are per request. Target verification already expanded its page tables per query.
@@ -1180,7 +1173,7 @@ def test_decoder_bounded_replay_keeps_full_source_rows_and_sample_addresses(enab
         "enable_swa_bounded_replay": enabled,
     }
     device = torch.device("cpu")
-    lm = DeepseekV41ForCausalLM(config)
+    lm = DeepseekV41ForCausalLM(*split_parallel_config(config), device)
     _random_init_v41(lm)
     backend = _make_csa2_backend(lm.cfg, device, decoder_swa_start_layer=4 if enabled else None)
     caches = _allocate_v41_layer_caches(lm.cfg, 2, torch.float32, device, reserve_token_sink=True)
@@ -1758,26 +1751,23 @@ def test_engram_token_map_normalization_chain() -> None:
     assert normalize_token_text(" ") == " "
 
 
-@pytest.mark.parametrize("has_legacy_file", [False, True])
-def test_engram_initializes_from_checkpoint_tokenizer(tmp_path: Path, has_legacy_file: bool) -> None:
+def test_engram_initializes_from_checkpoint_tokenizer(tmp_path: Path) -> None:
     from tokenizers import Tokenizer, models
 
     vocab = {f"word{i}": i for i in range(16)}
     vocab["WORD0"] = 16
     Tokenizer(models.WordLevel(vocab)).save(str(tmp_path / "tokenizer.json"))
     legacy_file = tmp_path / "engram_hash_state.bin"
-    if has_legacy_file:
-        legacy_file.write_bytes(b"obsolete")
+    legacy_file.write_bytes(b"obsolete")
     config = {**_DSV41_TINY_CONFIG, "vocab_size": len(vocab), "model_path": str(tmp_path)}
 
-    model = DeepseekV41Model(DeepseekV41Config.from_dict(config), torch.float32, torch.device("cpu"), config=config)
+    model = DeepseekV41Model(
+        DeepseekV41Config.from_dict(*split_parallel_config(config)), torch.device("cpu"), config=config
+    )
     state = model.engram_hash
     assert state is not None
     assert state.token_map.tolist() == [*range(16), 0]
-    if has_legacy_file:
-        assert legacy_file.read_bytes() == b"obsolete"
-    else:
-        assert not legacy_file.exists()
+    assert legacy_file.read_bytes() == b"obsolete"
 
 
 def test_engram_embedding_tp_sharding_nondivisible() -> None:
@@ -2412,7 +2402,7 @@ def test_graph_tables_preserve_logical_swa_and_token_capacity(max_model_len: int
         assert table.shape == (2, (max_model_len + tokens_per_block - 1) // tokens_per_block)
 
 
-def test_native_target_graph_reuses_tables_across_kv_lengths() -> None:
+def test_native_target_graph_refreshes_tables_across_kv_lengths() -> None:
     # Use the production A3 cache layout with CPU metadata so this also runs in CI.
     backend = Csa2AttentionBackend(
         compress_ratios=[1, 2, 0],
@@ -2461,18 +2451,12 @@ def test_native_target_graph_reuses_tables_across_kv_lengths() -> None:
         kv_seq_lens=torch.ones(8, dtype=torch.int32),
     )
     prepared = backend.prepare_metadata(static)
-    keys = []
     for anchor in (2047, 30161, 127):
         positions = inputs + anchor
         pages = (anchor + 6 + 127) // 128
         ring = torch.tensor([[11, 12, 13]], dtype=torch.int32)
         c1 = torch.arange(40, 40 + pages, dtype=torch.int32).unsqueeze(0)
-        metadata = SimpleNamespace(
-            multi_block_tables=(ring, c1, c1[:, : (pages + 1) // 2], ring + 10),
-            dp_global_kv_max_seq_lens=(0, anchor, 0, 0),
-        )
-        key, _, _ = runner._resolve_graph_key(inputs, metadata, 8, None, None, None)
-        keys.append(key)
+        metadata = SimpleNamespace(multi_block_tables=(ring, c1, c1[:, : (pages + 1) // 2], ring + 10))
         runner._fill_dsa_block_tables(static, metadata, inputs.numel())
         static.dsa_positions[:6].copy_(positions)
         static.kv_seq_lens[:6].copy_(positions + 1)
@@ -2483,7 +2467,6 @@ def test_native_target_graph_reuses_tables_across_kv_lengths() -> None:
             expected = (first_page + positions // 128 % 3) * 128 + positions % 128
             assert slots.tolist() == [*expected.tolist(), -1, -1]
         assert dsa.block_tables[0][0].data_ptr() == tables[1].data_ptr()
-    assert keys[0] == keys[1] == keys[2]
     metadata.multi_block_tables = tuple(table[:1, :0] for table in tables)
     runner._fill_dsa_block_tables(static, metadata, inputs.numel())
     assert backend._build_prepared_graph_metadata(static, prepared).seq_lens.tolist() == [0] * 8
@@ -2491,7 +2474,7 @@ def test_native_target_graph_reuses_tables_across_kv_lengths() -> None:
 
 @pytest.mark.parametrize("decoder_swa_start_layer", [None, 4])
 def test_csa2_graph_metadata_reuses_tables_with_live_positions_and_lengths(decoder_swa_start_layer: int | None) -> None:
-    cfg = DeepseekV41Config.from_dict(_DSV41_FORWARD_CONFIG)
+    cfg = DeepseekV41Config.from_dict(*split_parallel_config(_DSV41_FORWARD_CONFIG))
     backend = _make_csa2_backend(cfg, decoder_swa_start_layer=decoder_swa_start_layer)
     page = cfg.sliding_window
     tables = backend.create_graph_block_tables(2, 2 * page, 2)
@@ -2573,7 +2556,9 @@ def test_attention_extras_preserve_sink_tp_layout(
 
 @npu_only
 def test_prefill_swa_pack_reuses_page_layout_across_distinct_layer_caches() -> None:
-    cfg = DeepseekV41Config.from_dict(dict(_DSV41_FORWARD_CONFIG, head_dim=512, window_size=128))
+    cfg = DeepseekV41Config.from_dict(
+        *split_parallel_config({**_DSV41_FORWARD_CONFIG, "head_dim": 512, "window_size": 128})
+    )
     backend = _make_csa2_backend(cfg)
     lengths = [21, 129, 3, 1]
     metadata = SimpleNamespace(

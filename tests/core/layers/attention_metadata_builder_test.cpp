@@ -81,6 +81,24 @@ TEST(AttentionMetadataBuilderTest, LinearDecodeDoesNotRequirePrefillLengths) {
   EXPECT_FALSE(metadata.chunk_indices.defined());
 }
 
+TEST(AttentionMetadataBuilderTest, DummyDecodeKeepsPhysicalTokenWidth) {
+  LlmModelParams owner;
+  ModelParamsView params(owner);
+  params.meta.batch_forward_type = BatchForwardType::DECODE;
+  for (const int32_t num_tokens : {1, 5, 6}) {
+    SCOPED_TRACE(num_tokens);
+    params.meta.execution_batch.num_tokens = num_tokens;
+    const AttentionMetadata metadata =
+        AttentionMetadataBuilder::build(params,
+                                        /*enable_mla=*/true,
+                                        /*attn_mask=*/std::nullopt,
+                                        torch::Device(torch::kCPU));
+    EXPECT_TRUE(metadata.is_dummy);
+    EXPECT_EQ(metadata.slot_mapping.numel(), num_tokens);
+    EXPECT_TRUE(metadata.slot_mapping.eq(-1).all().item<bool>());
+  }
+}
+
 TEST(AttentionMetadataBuilderTest, PreservesSharedFullFinalAddresses) {
   ModelParamsView params = make_params();
   const torch::Tensor final_pages =

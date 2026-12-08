@@ -372,7 +372,11 @@ AttentionMetadata build_common_attention_metadata(
              "undefined";
       options = options.device(device.value());
     }
-    const int64_t rows = build_options.dummy_query_rows;
+    // A dummy decode can carry several physical tokens without any requests.
+    const int64_t rows =
+        forward_type.is_decode()
+            ? std::max<int64_t>(params.meta.execution_batch.num_tokens, 1)
+            : 1;
     attn_metadata.slot_mapping = torch::full({rows}, kPadSlotId, options);
     attn_metadata.q_cu_seq_lens = torch::arange(rows + 1, options);
     attn_metadata.kv_cu_seq_lens = torch::arange(rows + 1, options);

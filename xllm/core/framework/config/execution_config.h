@@ -28,12 +28,6 @@ namespace xllm {
 
 class JsonReader;
 
-#if defined(USE_NPU)
-inline constexpr char kDefaultPythonGraphBackend[] = "aclgraph";
-#else
-inline constexpr char kDefaultPythonGraphBackend[] = "off";
-#endif
-
 // Resolved decode geometry shared by scheduler profiling and graph warmup.
 struct DecodeGraphWarmupConfig {
   int32_t num_speculative_tokens = 0;

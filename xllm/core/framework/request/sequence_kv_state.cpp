@@ -402,11 +402,9 @@ Slice<Block> KVCacheState::request_local_window_blocks() const {
 }
 
 bool KVCacheState::has_multi_block_export() const {
-  return (request_local_window_partition_id_ &&
-          num_blocks(*request_local_window_partition_id_) != 0) ||
-         std::ranges::any_of(kMultiBlockExportOrder, [this](BlockType type) {
-           return num_blocks(type) != 0;
-         });
+  return std::ranges::any_of(kMultiBlockExportOrder, [this](BlockType type) {
+    return num_blocks(type) != 0;
+  });
 }
 
 int32_t KVCacheState::get_embedding_block_id() const {

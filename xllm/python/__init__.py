@@ -69,6 +69,7 @@ def initialize_runtime() -> None:
         from xllm_kernel.ops.attention.dsv41 import TILELANG_OPERATIONS as V41_TILELANG_OPERATIONS
         from xllm_kernel.ops.attention.dsv41 import TRITON_OPERATIONS as V41_TRITON_OPERATIONS
         from xllm_kernel.ops.attention.gdn.mega import has_mega_gdn_mtp_decode_varlen
+        from xllm_kernel.ops.attention.mla import CANN_BINDINGS as MLA_CANN_BINDINGS
         from xllm_kernel.ops.attention.mla import has_mla_preprocess_v2
         from xllm_kernel.ops.collectives import HCCL_OPERATIONS, has_matmul_reduce_scatter
         from xllm_kernel.ops.engram import OPERATIONS as ENGRAM_OPERATIONS
@@ -82,12 +83,21 @@ def initialize_runtime() -> None:
             has_mega_moe,
             has_moe_distribute,
         )
+        from xllm_kernel.ops.moe.mega import CANN_BINDINGS as MEGA_MOE_CANN_BINDINGS
         from xllm_kernel.ops.normalization import has_rms_norm_cast
 
         from scripts.logger import logger
 
         is_a3 = torch.npu.get_device_name().startswith("Ascend910_93")
         mega_moe_available = has_mega_moe()
+        cann_mla_ops = ()
+        cann_mega_moe_ops = ()
+        if is_a3 and find_spec("cann_ops_transformer") is not None:
+            cann = importlib.import_module("cann_ops_transformer")
+            if all(callable(getattr(cann, name, None)) for _, name, _ in MLA_CANN_BINDINGS):
+                cann_mla_ops = ("sparse_flash_mla", "sparse_flash_mla_metadata")
+            if mega_moe_available and all(callable(getattr(cann, name, None)) for _, name, _ in MEGA_MOE_CANN_BINDINGS):
+                cann_mega_moe_ops = ("transformer_mega_moe",)
         prepared = xllm_kernel.initialize(
             device="npu",
             operations=(
@@ -102,17 +112,8 @@ def initialize_runtime() -> None:
                 "hc_pre",
                 "hc_post",
                 *(op.contract.operation for op in (*V41_TRITON_OPERATIONS, *ENGRAM_OPERATIONS)),
-                *(
-                    (
-                        "sparse_flash_mla",
-                        "sparse_flash_mla_metadata",
-                        *(op.contract.operation for op in V41_ASCENDC_OPERATIONS),
-                    )
-                    # npu-smi can report only "910" on A3. Match the CSA2 worker
-                    # using the actual SoC name from the active Torch device.
-                    if is_a3
-                    else ()
-                ),
+                *cann_mla_ops,
+                *(op.contract.operation for op in V41_ASCENDC_OPERATIONS if is_a3),
                 *(("hc_pre_delayed",) if has_hc_pre_delayed() else ()),
                 "l2_norm",
                 "matmul_ein_sum",
@@ -145,11 +146,7 @@ def initialize_runtime() -> None:
                 "moe_finalize_routing",
                 *(MOE_DISTRIBUTE_OPERATIONS if has_moe_distribute() else ()),
                 *(("mega_moe",) if mega_moe_available else ()),
-                *(
-                    ("transformer_mega_moe",)
-                    if mega_moe_available and is_a3 and find_spec("cann_ops_transformer") is not None
-                    else ()
-                ),
+                *cann_mega_moe_ops,
                 *HCCL_OPERATIONS,
                 *(("matmul_reduce_scatter",) if has_matmul_reduce_scatter() else ()),
                 *(FUSED_MOE_GMM1_OPERATIONS if has_fused_moe_gmm1() else ()),

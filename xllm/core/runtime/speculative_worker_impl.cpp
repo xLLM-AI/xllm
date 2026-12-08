@@ -199,7 +199,7 @@ bool SpeculativeWorkerImpl<TargetInput>::init_model(
       dtype_ = impl_->dtype();
       const auto& model_context = impl_->context_;
       if (is_deepseek_v41_family(model_context.get_model_args().model_type()) &&
-          model_context.npu_python_graph_backend() == "aclgraph") {
+          model_context.enable_npu_python_graph()) {
         target_verify_phase_ = BatchForwardType::DECODE;
       }
     }

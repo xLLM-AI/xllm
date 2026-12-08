@@ -35,7 +35,6 @@ limitations under the License.
 #include "core/platform/platform.h"
 #include "core/runtime/llm_worker_impl.h"
 #include "core/runtime/options.h"
-#include "core/runtime/speculative_worker_impl.h"
 #include "core/runtime/vlm_worker_impl.h"
 #include "core/util/scope_guard.h"
 #include "models/model_registry.h"
@@ -340,35 +339,6 @@ TEST_F(EplbWorkerOptionsTest,
     EXPECT_EQ(parallel_context.enable_fia_decode(), enable_fia_decode);
     EXPECT_EQ(draft_context.enable_fia_decode(), !enable_fia_decode);
     EXPECT_EQ(quant_context.enable_fia_decode(), !enable_fia_decode);
-  }
-}
-
-TEST_F(EplbWorkerOptionsTest, EmptyVerifyShardPreservesSelectedPhase) {
-  ParallelArgs parallel(
-      /*rank=*/0, /*world_size=*/16, /*process_group=*/nullptr);
-  parallel.dp_size(4);
-  ModelContext target(parallel,
-                      ModelArgs{},
-                      QuantArgs{},
-                      torch::TensorOptions().device(torch::kCPU),
-                      /*num_speculative_tokens=*/5);
-  target.set_model_impl("python");
-  for (const BatchForwardType phase :
-       {BatchForwardType::DECODE, BatchForwardType::CHUNKED_PREFILL}) {
-    LlmForwardInput input;
-    input.input_params.meta.batch_forward_type = BatchForwardType::DECODE;
-    prepare_dummy_input(input, target, phase);
-    const auto& params = input.input_params;
-    EXPECT_EQ(input.token_ids.numel(), 6);
-    EXPECT_EQ(params.meta.num_sequences, 0);
-    EXPECT_EQ(params.meta.execution_batch.num_reqs, 0);
-    EXPECT_EQ(params.meta.execution_batch.num_tokens, 6);
-    EXPECT_EQ(params.meta.batch_forward_type.value(), phase.value());
-    EXPECT_EQ(params.meta.q_max_seq_len, phase.is_decode() ? 0 : 6);
-    if (phase.is_chunked_prefill()) {
-      EXPECT_EQ(params.attention.host.new_cache_slots,
-                std::vector<int32_t>(6, -1));
-    }
   }
 }
 

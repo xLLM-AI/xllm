@@ -48,7 +48,14 @@ CANN_OPERATIONS = tuple(
     for name, _, mutates in CANN_BINDINGS
 )
 _CANN_OPERATIONS = {operation.contract.operation: operation for operation in CANN_OPERATIONS}
+
 OPERATIONS = (MLA_PREPROCESS_V2_OPERATION, *CANN_OPERATIONS)
+
+
+def has_prepared_sparse_flash_mla() -> bool:
+    return all(
+        _CANN_OPERATIONS[name].prepared is not None for name in ("sparse_flash_mla", "sparse_flash_mla_metadata")
+    )
 
 
 @cache

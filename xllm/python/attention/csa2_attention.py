@@ -422,7 +422,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         candidate_block_size: int,
         max_model_len: int = 0,
         quant_mode: str = V41_QUANT_NONE,
-        graph_backend: str | None = None,
+        enable_graph: bool = False,
         private_swa_window: bool = False,
         dp_rank: int = 0,
         decoder_swa_start_layer: int | None = None,
@@ -453,6 +453,8 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         self.uses_a3_cache_precision = device.type in ("npu", "privateuseone") and torch.npu.get_device_name(
             device
         ).startswith("Ascend910_93")
+        if self.uses_a3_cache_precision and not mla.has_prepared_sparse_flash_mla():
+            raise RuntimeError("DeepSeek-V4.1 on A3 requires the CANN SparseFlashMla and metadata operators.")
         self._rope_swap_offsets = None
         if self.uses_a3_cache_precision and dtype == torch.bfloat16 and rope_head_dim == 64:
             from xllm_kernel.ops.attention.dsv41.tilelang import prepare_v41_kernels
@@ -495,12 +497,12 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             f"{self.graph_token_capacity_granularity} ({granularity_source})"
         )
 
-        if graph_backend == "aclgraph" and not self.moe_graph_capturable:
+        if enable_graph and not self.moe_graph_capturable:
             logger.warning(
                 f"DeepSeek-V4.1 quant_mode={quant_mode} serves the torch MoE, which no ACL graph "
                 "can capture; decode-graph admission is disabled and decode stays eager"
             )
-        elif graph_backend == "aclgraph" and self.graph_token_capacity_granularity <= 0:
+        elif enable_graph and self.graph_token_capacity_granularity <= 0:
             raise RuntimeError(
                 "DeepSeek-V4.1 ACL-graph serving needs a static committed-row capacity, but "
                 "XLLM_V41_GRAPH_CAPACITY_GRANULARITY is unset/empty and max_model_len was not "

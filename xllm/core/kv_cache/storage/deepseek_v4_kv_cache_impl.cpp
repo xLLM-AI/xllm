@@ -15,8 +15,6 @@ limitations under the License.
 
 #include "core/kv_cache/storage/deepseek_v4_kv_cache_impl.h"
 
-#include "core/framework/model/model_type.h"
-
 #if defined(USE_NPU)
 #ifdef TORCH_HIGHER_THAN_PTA6
 #include <torch_npu/csrc/core/npu/NPUFormat.h>
@@ -146,8 +144,7 @@ DeepSeekV4KVCacheImpl::DeepSeekV4KVCacheImpl(
           DeepSeekV4StateCache::from_split(tensors.compress_index_kv_state,
                                            tensors.compress_index_score_state)),
 #endif
-      compressed_block_type_(tensors.compressed_block_type),
-      export_swa_for_transfer_(tensors.export_swa_for_transfer) {
+      compressed_block_type_(tensors.compressed_block_type) {
 }
 
 DeepSeekV4KVCacheImpl::DeepSeekV4KVCacheImpl(
@@ -302,12 +299,9 @@ torch::Tensor DeepSeekV4KVCacheImpl::get_compress_index_state() const {
 std::vector<KVCacheTensor> DeepSeekV4KVCacheImpl::get_cache_tensors() const {
   std::vector<KVCacheTensor> tensors;
   tensors.reserve(8);
-  auto add_tensor = [this, &tensors](KVCacheTensorRole role,
-                                     const torch::Tensor& tensor,
-                                     BlockType block_type) {
-    if (block_type == BlockType::SWA && !export_swa_for_transfer_) {
-      return;
-    }
+  auto add_tensor = [&tensors](KVCacheTensorRole role,
+                               const torch::Tensor& tensor,
+                               BlockType block_type) {
     if (tensor.defined() && tensor.numel() > 0) {
       tensors.emplace_back(
           KVCacheTensor{role, tensor, cache_group_id(block_type)});
@@ -347,8 +341,7 @@ BlockTypeTensorMap DeepSeekV4KVCacheImpl::get_block_type_tensors(
   BlockTypeTensorMap tensor_map;
   switch (type) {
     case BlockType::SWA:
-      if (export_swa_for_transfer_ && swa_cache_.defined() &&
-          swa_cache_.numel() > 0) {
+      if (swa_cache_.defined() && swa_cache_.numel() > 0) {
         tensor_map.emplace(KVCacheTensorRole::SWA, swa_cache_);
       }
       break;
@@ -458,10 +451,6 @@ DeepSeekV4KVCacheTensors create_dsv4_cache_tensors(
                   static_cast<int32_t>(layer_idx)) != kv_source_layer_ids.end();
 
     DeepSeekV4KVCacheTensors tensors;
-    const int64_t decoder_start = create_options.decoder_swa_start_layer();
-    if (decoder_start >= 0 && layer_idx >= decoder_start) {
-      tensors.export_swa_for_transfer = false;
-    }
     const bool is_c1_source = is_kv_source_layer && compress_ratio == 1;
     const bool is_c2_source = is_kv_source_layer && compress_ratio == 2;
     if (is_c1_source || is_c2_source) {

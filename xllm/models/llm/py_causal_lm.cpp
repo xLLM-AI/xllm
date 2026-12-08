@@ -165,7 +165,7 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
   const bool is_v41 = is_deepseek_v41_family(model_type);
   const bool is_deepseek_v4 = model_type == "deepseek_v4" || is_v41;
   const bool needs_decode_tp_group =
-      is_v41 && tp_size == 4 && context.npu_python_graph_backend().has_value();
+      is_v41 && tp_size == 4 && context.enable_npu_python_graph();
 #if defined(USE_NPU)
   const bool enable_engram_host_offload =
       model_type == "deepseek_v41" && model_device.is_privateuseone() &&

@@ -420,13 +420,6 @@ void WorkerImpl::allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
   }
   create_options.enable_vmm_kvcache(enable_vmm)
       .tensor_allocator(std::move(tensor_allocator));
-  if (KVCacheConfig::get_instance().uses_swa_bounded_replay(
-          args.model_type())) {
-    const auto& sources = args.kv_source_layer_ids();
-    CHECK(!sources.empty());
-    create_options.decoder_swa_start_layer(
-        *std::max_element(sources.begin(), sources.end()));
-  }
 #if defined(USE_NPU)
   create_options.enable_kv_cache_huge_page_allocator(use_huge_page_allocator);
 #endif
@@ -1409,10 +1402,9 @@ bool WorkerImpl::init_model_impl(const std::string& model_weights_path,
       is_draft,
       options_.speculative_algorithm());
   context.set_model_impl(options_.model_impl());
-  if (Platform::is_npu() && options_.enable_graph() &&
-      ModelConfig::is_python_model_impl(options_.model_impl())) {
-    context.set_npu_python_graph_backend(kDefaultPythonGraphBackend);
-  }
+  context.set_enable_npu_python_graph(
+      Platform::is_npu() && options_.enable_graph() &&
+      ModelConfig::is_python_model_impl(options_.model_impl()));
   context.set_extension_impl(options_.extension_impl());
   context.set_model_id(options_.model_id());
   FlashComm1Options flash_comm1_options;
