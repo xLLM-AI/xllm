@@ -37,7 +37,7 @@ limitations under the License.
 #include "core/kv_cache/layout/model_cache_layout.h"
 #include "core/kv_cache/manager/kv_cache_manager.h"
 #include "core/kv_cache/manager/kv_cache_manager_factory.h"
-#include "framework/model/model_params_view.h"
+#include "framework/model/model_params.h"
 #include "framework/request/incremental_decoder.h"
 
 namespace xllm {

@@ -118,7 +118,7 @@ void check_live_slots(const std::vector<int32_t>& live_slots,
 
 const MegaGdnPrefillIndicesCache& get_or_build_prefill_indices(
     const AttentionMetadata& attn_metadata,
-    const ModelParamsView& input_params,
+    const ModelParams& input_params,
     int64_t checkpoint_stride,
     int64_t num_slots,
     const torch::Device& device) {
@@ -275,7 +275,7 @@ torch::Tensor Qwen3_5GatedDeltaNetImpl::forward(
     const torch::Tensor& hidden_states,
     const AttentionMetadata& attn_metadata,
     KVCache& kv_cache,
-    const ModelParamsView& input_params) {
+    const ModelParams& input_params) {
   if (attn_metadata.is_dummy) {
     return torch::zeros_like(hidden_states);
   }

@@ -20,16 +20,14 @@ limitations under the License.
 #include <algorithm>
 #include <vector>
 
-#include "core/framework/model/llm_model_params.h"
-#include "core/framework/model/model_params_view.h"
+#include "core/framework/model/model_params.h"
 #include "core/framework/model/seq_lens.h"
-#include "core/framework/model/vlm_model_params.h"
 #include "core/util/tensor_helper.h"
 
 namespace xllm::layer {
 
 template <typename Source>
-void ExpandedDecodeMetadataBuilder::populate(ModelParamsView target,
+void ExpandedDecodeMetadataBuilder::populate(ModelParams& target,
                                              const Source& source,
                                              int32_t block_size) {
   const torch::Tensor& source_block_tables =
@@ -79,7 +77,7 @@ void ExpandedDecodeMetadataBuilder::populate(ModelParamsView target,
 }
 
 void ExpandedDecodeMetadataBuilder::populate_expanded_layout(
-    ModelParamsView target,
+    ModelParams& target,
     int32_t block_size) {
   const auto& expanded_kv_seq_lens = target.graph.expanded_kv_seq_lens;
   const auto& expanded_block_tables = target.graph.expanded_block_tables;
@@ -126,7 +124,7 @@ void ExpandedDecodeMetadataBuilder::populate_expanded_layout(
 }
 
 ExpandedDecodeMetadata ExpandedDecodeMetadataBuilder::build(
-    const ModelParamsView& params) {
+    const ModelParams& params) {
   ExpandedDecodeMetadata metadata;
   const auto& host_lengths = params.graph.expanded_kv_seq_lens_vec;
   if (host_lengths.empty()) {
@@ -148,15 +146,12 @@ ExpandedDecodeMetadata ExpandedDecodeMetadataBuilder::build(
   return metadata;
 }
 
-template void ExpandedDecodeMetadataBuilder::populate(ModelParamsView,
-                                                      const LlmModelParams&,
-                                                      int32_t);
-template void ExpandedDecodeMetadataBuilder::populate(ModelParamsView,
-                                                      const VlmModelParams&,
+template void ExpandedDecodeMetadataBuilder::populate(ModelParams&,
+                                                      const ModelParams&,
                                                       int32_t);
 
 void ExpandedDecodeMetadataBuilder::reset_expanded_decode_metadata(
-    ModelParamsView target) {
+    ModelParams& target) {
   target.graph.expanded_kv_seq_lens = torch::Tensor();
   target.graph.expanded_block_tables = torch::Tensor();
   target.graph.expanded_paged_kv_indptr = torch::Tensor();
@@ -167,7 +162,7 @@ void ExpandedDecodeMetadataBuilder::reset_expanded_decode_metadata(
 }
 
 bool ExpandedDecodeMetadataBuilder::update_expanded_decode_host_metadata(
-    ModelParamsView target) {
+    ModelParams& target) {
   reset_expanded_decode_metadata(target);
   if (target.attention.host.q_seq_lens.empty() ||
       target.attention.host.kv_seq_lens.empty()) {
@@ -190,7 +185,7 @@ bool ExpandedDecodeMetadataBuilder::update_expanded_decode_host_metadata(
 }
 
 void ExpandedDecodeMetadataBuilder::update_expanded_decode_metadata(
-    ModelParamsView target,
+    ModelParams& target,
     int32_t block_size) {
   if (!update_expanded_decode_host_metadata(target)) {
     return;

@@ -30,7 +30,7 @@ limitations under the License.
 #include "core/framework/config/kernel_config.h"
 #include "core/framework/model/dit_model_output.h"
 #include "core/framework/model/dit_model_params.h"
-#include "core/framework/model/model_params_view.h"
+#include "core/framework/model/model_params.h"
 #include "core/framework/model_context/model_context.h"
 #include "core/framework/model_loader/dit_model_loader.h"
 #include "core/framework/multimodal/mm_input.h"
@@ -541,15 +541,15 @@ class JoyImageEditPlusPipelineImpl : public torch::nn::Module,
     return images;
   }
 
-  VlmModelParams build_text_encoder_input(const torch::Tensor& tokens,
-                                          const MMData& mm_data) {
+  ModelParams build_text_encoder_input(const torch::Tensor& tokens,
+                                       const MMData& mm_data) {
     CHECK_LE(tokens.numel(), std::numeric_limits<int32_t>::max())
         << "JoyImageEditPlus Qwen3-VL prompt is too long";
     const int32_t sequence_length = static_cast<int32_t>(tokens.numel());
     CHECK_GT(sequence_length, 0)
         << "JoyImageEditPlus Qwen3-VL prompt must not be empty";
 
-    VlmModelParams params;
+    ModelParams params(/*is_multimodal=*/true);
     params.meta.num_sequences = 1;
     params.meta.actual_num_sequences = 1;
     params.meta.q_max_seq_len = sequence_length;
@@ -582,10 +582,10 @@ class JoyImageEditPlusPipelineImpl : public torch::nn::Module,
         << "JoyImageEditPlus failed to gather Qwen3-VL encoder inputs";
     mm_batch.to(tokens.device());
 
-    VlmModelParams multimodal_params;
-    multimodal_params.multimodal.mm_data = mm_batch;
-    MMDict multimodal_embeddings = text_encoder_->get_multimodal_embeddings(
-        ModelParamsView(multimodal_params));
+    ModelParams multimodal_params(/*is_multimodal=*/true);
+    multimodal_params.multimodal->mm_data = mm_batch;
+    MMDict multimodal_embeddings =
+        text_encoder_->get_multimodal_embeddings(multimodal_params);
     EncoderOutputScatterVisitor output_scatter(multimodal_embeddings);
     CHECK(mm_batch.foreach (output_scatter));
     CHECK(output_scatter.finish())
@@ -599,9 +599,9 @@ class JoyImageEditPlusPipelineImpl : public torch::nn::Module,
     CHECK(mm_batch.foreach (embedding_gather));
     CHECK(embedding_gather.finish(mm_batch))
         << "JoyImageEditPlus failed to gather Qwen3-VL embeddings";
-    params.multimodal.mm_data = std::move(mm_batch);
+    params.multimodal->mm_data = std::move(mm_batch);
     params.embedding.input_embedding =
-        text_encoder_->get_input_embeddings(tokens, ModelParamsView(params));
+        text_encoder_->get_input_embeddings(tokens, params);
     return params;
   }
 
@@ -651,12 +651,9 @@ class JoyImageEditPlusPipelineImpl : public torch::nn::Module,
         torch::tensor(token_ids, torch::TensorOptions().dtype(torch::kInt32))
             .to(device_);
     positions = positions.to(device_);
-    VlmModelParams input_params = build_text_encoder_input(tokens, mm_data);
-    ModelOutput model_output =
-        text_encoder_->forward(tokens,
-                               positions,
-                               text_encoder_empty_kv_caches_,
-                               ModelParamsView(input_params));
+    ModelParams input_params = build_text_encoder_input(tokens, mm_data);
+    ModelOutput model_output = text_encoder_->forward(
+        tokens, positions, text_encoder_empty_kv_caches_, input_params);
     CHECK(model_output.residual.defined())
         << "JoyImageEditPlus requires Qwen3-VL pre-norm hidden states from "
            "the TORCH backend.";

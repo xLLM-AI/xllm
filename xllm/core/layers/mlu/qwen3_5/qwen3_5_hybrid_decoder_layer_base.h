@@ -21,7 +21,7 @@ limitations under the License.
 #include <string>
 
 #include "core/kv_cache/storage/kv_cache.h"
-#include "framework/model/model_params_view.h"
+#include "framework/model/model_params.h"
 #include "framework/state_dict/state_dict.h"
 #include "layers/common/attention_metadata.h"
 
@@ -43,7 +43,7 @@ class Qwen3HybridDecoderLayerModule : public torch::nn::Module {
                                 torch::Tensor& positions,
                                 const AttentionMetadata& attn_metadata,
                                 KVCache& kv_cache,
-                                const ModelParamsView& input_params,
+                                const ModelParams& input_params,
                                 const torch::Tensor& mrope_cos_sin = {}) = 0;
   virtual torch::Tensor build_mrope_cos_sin(
       const torch::Tensor& positions) const {

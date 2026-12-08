@@ -30,7 +30,7 @@ BaseExecutorImpl::BaseExecutorImpl(CausalLM* model,
 ModelOutput BaseExecutorImpl::run(const torch::Tensor& tokens,
                                   const torch::Tensor& positions,
                                   std::vector<KVCache>& kv_caches,
-                                  const ModelParamsView& params) {
+                                  ModelParams& params) {
   COUNTER_INC(num_model_execution_total_eager);
   return model_->forward(tokens, positions, kv_caches, params);
 }

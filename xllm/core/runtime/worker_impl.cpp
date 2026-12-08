@@ -81,7 +81,7 @@ limitations under the License.
 #include "core/runtime/worker_cache_layout_creator.h"
 #include "core/runtime/worker_memory_resources.h"
 #include "core/runtime/worker_rendezvous.h"
-#include "framework/model/model_params_view.h"
+#include "framework/model/model_params.h"
 #include "runtime/forward_params.h"
 #if defined(USE_NPU)
 #include "layers/npu/loader/rolling_weight_buffer.h"
@@ -129,7 +129,7 @@ struct LinearStateInputRows {
 };
 
 LinearStateInputRows prepare_linear_state_mask_input(
-    const ModelParamsView& input_params) {
+    ModelParams& input_params) {
 #if defined(USE_MLU)
   const std::vector<int32_t>& cached_tokens =
       input_params.attention.host.kv_cache_tokens_nums;
@@ -683,7 +683,7 @@ torch::Tensor WorkerImpl::remap_logits_indices(
 
 ModelOutput WorkerImpl::forward_model(const torch::Tensor& tokens,
                                       const torch::Tensor& positions,
-                                      ModelParamsView& params) {
+                                      ModelParams& params) {
 #if defined(USE_NPU)
   if (!params.meta.host_writeback.empty()) {
     CHECK(hierarchy_kv_transfer_ != nullptr);
@@ -708,7 +708,7 @@ ModelOutput WorkerImpl::forward_model(const torch::Tensor& tokens,
   return model_executor_->forward(tokens, positions, kv_caches_, params);
 }
 
-void WorkerImpl::prepare_linear_state_cache(const ModelParamsView& params) {
+void WorkerImpl::prepare_linear_state_cache(ModelParams& params) {
 #if defined(USE_NPU) || defined(USE_MLU) || defined(USE_CUDA) || \
     defined(USE_MUSA)
   bool reads_distinct_state = false;
@@ -729,37 +729,35 @@ void WorkerImpl::prepare_linear_state_cache(const ModelParamsView& params) {
 #endif
 }
 
-template <typename Input>
-void WorkerImpl::prepare_schedule_overlap(const Input& input) {
+void WorkerImpl::prepare_schedule_overlap(const ForwardInput& input) {
 #if defined(USE_NPU) || defined(USE_MLU) || defined(USE_CUDA) || \
     defined(USE_MUSA)
   if (has_request_state_cache()) {
     c10::StreamGuard compute_guard = compute_stream_->set_stream_guard();
     CHECK(compute_stream_->wait_event(input.runtime.metadata_ready_event))
         << "failed to wait input metadata ready event on compute stream";
-    prepare_linear_state_cache(ModelParamsView(input.input_params));
+    prepare_linear_state_cache(input.input_params);
   }
 #else
   (void)input;
 #endif
 }
 
-template <typename Input>
 void WorkerImpl::finalize_no_sync_output(ForwardOutput& output,
-                                         const Input& input,
+                                         const ForwardInput& input,
                                          ForwardCompletion completion) {
   if (completion == ForwardCompletion::CALLER_RETAINS_INPUT) {
     return;
   }
-  output.retained_inputs.emplace_back(std::make_shared<Input>(input.clone()));
+  output.retained_inputs.emplace_back(
+      std::make_shared<ForwardInput>(input.clone()));
   if (completion == ForwardCompletion::RECORD_EVENT) {
     output.ready_event = device_.current_stream()->record_event_or_sync();
   }
 }
 
-template <typename Input>
 std::optional<ForwardOutput> WorkerImpl::step_for_schedule_overlap_impl(
-    const Input& input,
+    const ForwardInput& input,
     const std::function<void()>& prepare_sampling) {
   prepare_schedule_overlap(input);
   // Composite workers own their phase dispatch in step(). Leaf workers
@@ -771,7 +769,7 @@ std::optional<ForwardOutput> WorkerImpl::step_for_schedule_overlap_impl(
 }
 
 std::optional<ForwardOutput> WorkerImpl::step_for_schedule_overlap(
-    const LlmForwardInput& input,
+    const ForwardInput& input,
     const std::function<void()>& prepare_sampling) {
   return step_for_schedule_overlap_impl(input, prepare_sampling);
 }
@@ -800,7 +798,7 @@ DpEpPaddingData WorkerImpl::build_dp_ep_padding_data(
   return padding.build();
 }
 
-void WorkerImpl::prepare_dp_ep_padding(const ModelParamsView& params) const {
+void WorkerImpl::prepare_dp_ep_padding(ModelParams& params) const {
   const auto& meta = params.meta;
   params.parallel.dp_ep_padding_data = build_dp_ep_padding_data(
       params.parallel.dp_global_token_nums,
@@ -844,7 +842,7 @@ folly::SemiFuture<std::optional<ForwardOutput>> WorkerImpl::step_async(
 }
 
 std::optional<ForwardOutput> WorkerImpl::execute_no_sync_on_stream(
-    const LlmForwardInput& /*input*/,
+    const ForwardInput& /*input*/,
     Stream& /*compute_stream*/,
     ForwardCompletion /*completion*/,
     const std::function<void()>& /*prepare_sampling*/) {
@@ -852,8 +850,7 @@ std::optional<ForwardOutput> WorkerImpl::execute_no_sync_on_stream(
   return std::nullopt;
 }
 
-template <typename Input>
-void build_dummy_forward_input(Input& input,
+void build_dummy_forward_input(ForwardInput& input,
                                int32_t query_width,
                                const ModelContext& context) {
   const torch::Device device = context.get_tensor_options().device();
@@ -878,8 +875,7 @@ void build_dummy_forward_input(Input& input,
   }
 }
 
-template <typename Input>
-void WorkerImpl::prepare_dummy_input(Input& input) {
+void WorkerImpl::prepare_dummy_input(ForwardInput& input) {
   const auto& params = input.input_params;
   if (params.meta.num_sequences == 0 &&
       (!input.token_ids.defined() || input.token_ids.numel() == 0) &&
@@ -889,10 +885,6 @@ void WorkerImpl::prepare_dummy_input(Input& input) {
     build_dummy_forward_input(input, /*query_width=*/1, context_);
   }
 }
-
-// Inline worker hooks call these specializations from other translation units.
-template void WorkerImpl::prepare_dummy_input(LlmForwardInput& input);
-template void WorkerImpl::prepare_dummy_input(VlmForwardInput& input);
 
 std::shared_ptr<const JsonObjectGrammar> WorkerImpl::ensure_json_object_grammar(
     bool reasoning_enabled) {
@@ -919,8 +911,7 @@ std::shared_ptr<const JsonObjectGrammar> WorkerImpl::ensure_json_object_grammar(
   return *grammar;
 }
 
-template <typename Input>
-void WorkerImpl::restore_json_object_states(Input& input) {
+void WorkerImpl::restore_json_object_states(ForwardInput& input) {
   std::vector<JsonObjectGrammarState> states;
   states.reserve(input.json_object_state_snapshots.size());
   for (const auto& snapshot : input.json_object_state_snapshots) {
@@ -942,9 +933,8 @@ void WorkerImpl::restore_json_object_states(Input& input) {
   input.json_object_state_snapshots.clear();
 }
 
-template <typename Input>
-void WorkerImpl::prepare_work_before_execute(const Input& input,
-                                             Input& processed_input,
+void WorkerImpl::prepare_work_before_execute(const ForwardInput& input,
+                                             ForwardInput& processed_input,
                                              Stream* prepare_stream,
                                              bool record_ready_event) {
   if (!input.json_object_state_snapshots.empty()) {
@@ -976,7 +966,8 @@ void WorkerImpl::prepare_work_before_execute(const Input& input,
       ModelConfig::is_python_model_impl(options_.model_impl())) {
     processed_input.input_params.parallel.dp_global_kv_max_seq_lens.clear();
   }
-  // Packed RPC/SHM inputs may deserialize JSON snapshots during Input::to.
+  // Packed RPC/SHM inputs may deserialize JSON snapshots during
+  // ForwardInput::to.
   if (processed_input.json_object_states.empty() &&
       !processed_input.json_object_state_snapshots.empty()) {
     restore_json_object_states(processed_input);
@@ -1010,33 +1001,32 @@ void WorkerImpl::prepare_work_before_execute(const Input& input,
     }
 #if defined(USE_NPU) || defined(USE_MLU) || defined(USE_CUDA) || \
     defined(USE_MUSA)
-    ModelParamsView execution_params(params);
 #if defined(USE_NPU)
     const auto& meta = params.meta;
     if (context_.get_model_args().enable_mla() &&
         (meta.batch_forward_type.is_chunked_prefill() ||
          (meta.batch_forward_type.is_decode() && meta.q_max_seq_len > 1))) {
-      prepare_mla_prefixcache_inputs(execution_params);
+      prepare_mla_prefixcache_inputs(params);
     }
 
     if (owns_npu_parallel_input_prepare() && uses_npu_dp_ep_padding()) {
-      prepare_dp_ep_padding(execution_params);
+      prepare_dp_ep_padding(params);
     }
-    prepare_expert_input(execution_params.expert);
+    prepare_expert_input(params.expert);
 #endif
 
     if (has_request_state_cache()) {
-      const auto rows = prepare_linear_state_mask_input(execution_params);
+      const auto rows = prepare_linear_state_mask_input(params);
       if (rows.empty_shard) {
-        execution_params.linear_state_validity_mask.clear();
+        params.linear_state_validity_mask.clear();
       } else {
-        execution_params.linear_state_validity_mask =
+        params.linear_state_validity_mask =
             build_linear_state_mask(rows.cached_tokens, rows.active_rows);
       }
       // Overlap restores in the worker thread on compute_stream_, after the
       // preceding chunk finishes writing its live slots.
       if (!enable_schedule_overlap()) {
-        prepare_linear_state_cache(execution_params);
+        prepare_linear_state_cache(params);
       }
     }
 #if defined(USE_NPU)
@@ -1044,7 +1034,7 @@ void WorkerImpl::prepare_work_before_execute(const Input& input,
       model_executor_->prepare_graph_input(processed_input.token_ids,
                                            processed_input.positions,
                                            kv_caches_,
-                                           execution_params);
+                                           params);
     }
 #endif
 #endif
@@ -1069,10 +1059,9 @@ void WorkerImpl::observe_execution_memory(bool is_warmup) {
   PhysicalPagePool::get_instance().observe_execution_memory();
 }
 
-template <typename Input>
 folly::SemiFuture<std::optional<ForwardOutput>> WorkerImpl::step_async_impl(
-    const Input& input) {
-  Input input_on_device;
+    const ForwardInput& input) {
+  ForwardInput input_on_device;
 
   prepare_work_before_execute(input, input_on_device);
 
@@ -1711,9 +1700,8 @@ void WorkerImpl::set_hierarchy_layer_synchronizer(Params& input_params) {
       << "Missing Host restore manager at batch_id="
       << input_params.meta.batch_id;
   if (hierarchy_kv_transfer_ != nullptr) {
-    ModelParamsView execution_params(input_params);
     hierarchy_kv_transfer_->bind_load_synchronizer(
-        execution_params,
+        input_params,
         hierarchy_kv_cache_role_.value_or(
             HierarchyKVTransfer::CacheRole::TARGET));
   }
@@ -1753,8 +1741,7 @@ void WorkerImpl::init_hierarchy_kv_transfer(
   register_hierarchy_kv_cache(*hierarchy_kv_transfer_);
 }
 #if defined(USE_NPU)
-void WorkerImpl::prepare_mla_prefixcache_inputs(
-    const ModelParamsView& input_params) {
+void WorkerImpl::prepare_mla_prefixcache_inputs(ModelParams& input_params) {
   const bool has_prefixcache_metadata =
       input_params.meta.num_sequences > 0 &&
       input_params.attention.device.kv_cache_tokens_nums.defined() &&
@@ -1801,65 +1788,15 @@ void WorkerImpl::prepare_mla_prefixcache_inputs(
 #endif
 
 folly::SemiFuture<std::optional<ForwardOutput>> WorkerImpl::step_async(
-    const LlmForwardInput& input) {
+    const ForwardInput& input) {
   return step_async_impl(input);
 }
 
-folly::SemiFuture<std::optional<ForwardOutput>> WorkerImpl::step_async(
-    const VlmForwardInput& input) {
-  return step_async_impl(input);
-}
-
-std::optional<ForwardOutput> WorkerImpl::step(
-    const LlmForwardInput& /*input*/) {
-  LOG(FATAL) << "LLM input requires an LLM worker";
+std::optional<ForwardOutput> WorkerImpl::step(const ForwardInput& /*input*/) {
+  LOG(FATAL) << "ForwardInput is not supported by this worker";
   return std::nullopt;
 }
 
-std::optional<ForwardOutput> WorkerImpl::step(
-    const VlmForwardInput& /*input*/) {
-  LOG(FATAL) << "VLM input requires a VLM worker";
-  return std::nullopt;
-}
-
-std::optional<ForwardOutput> WorkerImpl::execute_no_sync_on_stream(
-    const VlmForwardInput& /*input*/,
-    Stream& /*compute_stream*/,
-    ForwardCompletion /*completion*/,
-    const std::function<void()>& /*prepare_sampling*/) {
-  LOG(FATAL) << "execute_no_sync_on_stream is not supported by this worker";
-  return std::nullopt;
-}
-
-std::optional<ForwardOutput> WorkerImpl::step_for_schedule_overlap(
-    const VlmForwardInput& input,
-    const std::function<void()>& prepare_sampling) {
-  return step_for_schedule_overlap_impl(input, prepare_sampling);
-}
-
-template void build_dummy_forward_input(LlmForwardInput&,
-                                        int32_t,
-                                        const ModelContext&);
-template void build_dummy_forward_input(VlmForwardInput&,
-                                        int32_t,
-                                        const ModelContext&);
-template void WorkerImpl::set_hierarchy_layer_synchronizer(LlmModelParams&);
-template void WorkerImpl::set_hierarchy_layer_synchronizer(VlmModelParams&);
-template void WorkerImpl::prepare_schedule_overlap(const LlmForwardInput&);
-template void WorkerImpl::prepare_schedule_overlap(const VlmForwardInput&);
-template void WorkerImpl::finalize_no_sync_output(ForwardOutput&,
-                                                  const LlmForwardInput&,
-                                                  ForwardCompletion);
-template void WorkerImpl::finalize_no_sync_output(ForwardOutput&,
-                                                  const VlmForwardInput&,
-                                                  ForwardCompletion);
-template void WorkerImpl::prepare_work_before_execute(const LlmForwardInput&,
-                                                      LlmForwardInput&,
-                                                      Stream*,
-                                                      bool);
-template void WorkerImpl::prepare_work_before_execute(const VlmForwardInput&,
-                                                      VlmForwardInput&,
-                                                      Stream*,
-                                                      bool);
+template void WorkerImpl::set_hierarchy_layer_synchronizer(ModelParams&);
 
 }  // namespace xllm

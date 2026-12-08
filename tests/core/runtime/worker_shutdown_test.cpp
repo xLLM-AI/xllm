@@ -60,7 +60,7 @@ class ShutdownTestWorker final : public WorkerImpl {
 
  protected:
   std::optional<ForwardOutput> step_for_schedule_overlap(
-      const LlmForwardInput& /*input*/,
+      const ForwardInput& /*input*/,
       const std::function<void()>& prepare_sampling = {}) override {
     if (prepare_sampling) {
       prepare_sampling();
@@ -88,8 +88,8 @@ class ShutdownTestWorker final : public WorkerImpl {
   std::promise<void> second_step_entered_;
 };
 
-LlmForwardInput empty_input() {
-  LlmForwardInput input;
+ForwardInput empty_input() {
+  ForwardInput input;
   input.token_ids = torch::empty({0}, torch::kInt32);
   return input;
 }

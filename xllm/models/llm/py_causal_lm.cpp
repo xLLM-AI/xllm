@@ -314,7 +314,7 @@ void PyCausalLM::load_model(std::unique_ptr<ModelLoader> loader) {
 ModelOutput PyCausalLM::forward(const torch::Tensor& tokens,
                                 const torch::Tensor& positions,
                                 std::vector<KVCache>& kv_caches,
-                                const ModelParamsView& parameters) {
+                                const ModelParams& parameters) {
   LOG(FATAL) << "PyCausalLM::forward() must not be called directly. "
              << "Python model forward goes through PyExecutorImpl.";
   return ModelOutput(torch::Tensor());

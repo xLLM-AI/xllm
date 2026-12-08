@@ -50,7 +50,7 @@ class EplbLoadTestModel final : public CausalLM {
   ModelOutput forward(const torch::Tensor& tokens,
                       const torch::Tensor& /*positions*/,
                       std::vector<KVCache>& /*kv_caches*/,
-                      const ModelParamsView& parameters) override {
+                      const ModelParams& parameters) override {
     updates_at_forward = updates.load();
     if (parameters.expert.expert_load_data.defined()) {
       parameters.expert.expert_load_data.fill_(7);
@@ -118,9 +118,21 @@ class EplbInitWorkerBase final : public Worker {
         .n_layers(3)
         .first_k_dense_replace(1)
         .n_routed_experts(4);
-    return this->load_model_config(std::move(args),
-                                   QuantArgs{},
-                                   /*tokenizer=*/nullptr);
+    const auto& options = this->options();
+    ModelContext context(
+        this->parallel_args_,
+        args,
+        QuantArgs{},
+        torch::TensorOptions().dtype(torch::kFloat32).device(this->device_),
+        options.num_speculative_tokens(),
+        options.enable_chunked_prefill(),
+        ModelBatchLimits{.max_tokens_per_batch = options.max_tokens_per_batch(),
+                         .max_seqs_per_batch = options.max_seqs_per_batch()},
+        options.enable_fia_decode(),
+        options.is_draft_engine(),
+        options.speculative_algorithm());
+    context.set_model_impl(options.model_impl());
+    return context;
   }
 
   const torch::Tensor& expert_load_data() const {
@@ -395,8 +407,8 @@ TEST_F(EplbWorkerOptionsTest, ModelImplementationFollowsTargetAndDraftOptions) {
           is_python ? std::vector<int32_t>{0} : std::vector<int32_t>{0, 1, 2};
       EXPECT_EQ(batch.query_start_loc, expected_starts);
     };
-    verify_dummy_input.template operator()<LlmForwardInput>(target_context);
-    verify_dummy_input.template operator()<VlmForwardInput>(derived_context);
+    verify_dummy_input.template operator()<ForwardInput>(target_context);
+    verify_dummy_input.template operator()<ForwardInput>(derived_context);
   }
 }
 
@@ -469,9 +481,7 @@ TYPED_TEST(EplbWorkerInitializationTest,
   if (Platform::device_count() < 1) {
     GTEST_SKIP() << "An accelerator is required for worker execution.";
   }
-  using Input = std::conditional_t<std::is_same_v<TypeParam, LLMWorkerImpl>,
-                                   LlmForwardInput,
-                                   VlmForwardInput>;
+  using Input = ForwardInput;
   const torch::Device device(Platform::type_torch(), /*index=*/0);
   const ParallelArgs parallel_args(/*rank=*/0,
                                    /*world_size=*/1,
@@ -488,7 +498,7 @@ TYPED_TEST(EplbWorkerInitializationTest,
     worker.disable_result_driver();
     Device execution_device(device);
     auto stream = execution_device.get_stream_from_pool();
-    Input input;
+    Input input(/*is_multimodal=*/std::is_same_v<TypeParam, VLMWorkerImpl>);
     input.token_ids = torch::tensor({1}, torch::kInt32);
     input.positions = torch::zeros_like(input.token_ids);
     input.input_params.meta.num_sequences = 1;
@@ -533,7 +543,7 @@ TYPED_TEST(EplbWorkerInitializationTest,
     EXPECT_EQ(worker.model().updates_at_forward, 0);
     EXPECT_EQ(worker.model().updates.load(), 1);
     if constexpr (std::is_same_v<TypeParam, VLMWorkerImpl>) {
-      input = Input{};
+      input = Input(/*is_multimodal=*/true);
       output = execute();
       ASSERT_TRUE(output.has_value());
       ASSERT_TRUE(output->expert_load_data.defined());

@@ -30,7 +30,7 @@ limitations under the License.
 
 #include "core/common/macros.h"
 #include "core/framework/model/causal_lm.h"
-#include "core/framework/model/model_params_view.h"
+#include "core/framework/model/model_params.h"
 #include "core/kv_cache/storage/kv_cache.h"
 #include "core/runtime/acl_graph_persistent_param.h"
 #include "executor_impl.h"
@@ -76,7 +76,7 @@ class AclGraph {
                const runtime::Options& options,
                const torch::Tensor& tokens,
                const torch::Tensor& positions,
-               const ModelParamsView& params,
+               const ModelParams& params,
                std::vector<KVCache>& kv_cache,
                uint32_t bucket_num_tokens,
                c10_npu::MempoolId_t graph_pool);
@@ -86,12 +86,12 @@ class AclGraph {
                      const torch::Tensor& tokens,
                      const torch::Tensor& positions,
                      std::vector<KVCache>& kv_cache,
-                     const ModelParamsView& params);
+                     const ModelParams& params);
 
   void prepare_replay_inputs(const torch::Tensor& tokens,
                              const torch::Tensor& positions,
                              std::vector<KVCache>& kv_cache,
-                             const ModelParamsView& params);
+                             const ModelParams& params);
 
   void prepare_static_mtp_graph_tasks(const StaticGraphTaskSignature& signature,
                                       const c10_npu::NPUStream& signal_stream);
@@ -101,10 +101,10 @@ class AclGraph {
   void make_current_stream_wait_for_graph(aclrtStream current_stream);
   void prepare_model_graph_metadata(CausalLM* model,
                                     const torch::Tensor& positions,
-                                    ModelParamsView& params);
-  void update_spec_verify_attention_tiling(const ModelParamsView& params);
+                                    ModelParams& params);
+  void update_spec_verify_attention_tiling(const ModelParams& params);
 
-  void replay_and_update_task_params(const ModelParamsView& params,
+  void replay_and_update_task_params(const ModelParams& params,
                                      bool update_causal_conv1d_tasks);
 
   // NPUGraph with mempool for managing temporary tensors during forward pass
@@ -152,12 +152,12 @@ class AclGraphExecutorImpl final : public ExecutorImpl {
   ModelOutput run(const torch::Tensor& tokens,
                   const torch::Tensor& positions,
                   std::vector<KVCache>& kv_caches,
-                  const ModelParamsView& params) override;
+                  ModelParams& params) override;
 
   void prepare_graph_input(const torch::Tensor& tokens,
                            const torch::Tensor& positions,
                            std::vector<KVCache>& kv_caches,
-                           const ModelParamsView& params) override;
+                           const ModelParams& params) override;
 
   void prepare_static_mtp_graph_tasks(const SpecVerifyGraphTaskSignal& signal,
                                       const Stream& signal_stream) override;
@@ -188,10 +188,10 @@ class AclGraphExecutorImpl final : public ExecutorImpl {
   int32_t next_replay_slot_ = 0;
   int32_t last_started_replay_slot_ = -1;
 
-  bool supports_graph_input(const ModelParamsView& params) const;
+  bool supports_graph_input(const ModelParams& params) const;
 
   uint64_t get_graph_key(uint32_t bucket_num_tokens,
-                         const ModelParamsView& params) const;
+                         const ModelParams& params) const;
 
   std::optional<uint64_t> find_spec_verify_attention_plan_class(
       uint64_t lookup_key);

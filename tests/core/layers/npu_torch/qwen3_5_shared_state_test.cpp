@@ -20,7 +20,7 @@ limitations under the License.
 #include <memory>
 #include <vector>
 
-#include "core/framework/model/model_params_view.h"
+#include "core/framework/model/model_params.h"
 #include "core/framework/parallel_state/process_group.h"
 #include "core/framework/state_dict/state_dict.h"
 #include "core/kv_cache/layout/kv_cache_capacity.h"
@@ -129,8 +129,7 @@ TEST(Qwen35SharedStateTest, PreservesPrefixAcrossPrefillAndDecodeBranches) {
     metadata.q_seq_lens = torch::tensor({length}, options.dtype(torch::kInt32));
     metadata.q_cu_seq_lens =
         torch::tensor({0, length}, options.dtype(torch::kInt32));
-    LlmModelParams params_owner;
-    ModelParamsView params(params_owner);
+    ModelParams params;
     params.meta.batch_forward_type =
         prefill ? BatchForwardType::PREFILL : BatchForwardType::DECODE;
     params.embedding.linear_state_ids = {write_slot};

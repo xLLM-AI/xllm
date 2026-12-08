@@ -22,13 +22,13 @@ limitations under the License.
 #include "core/common/constants.h"
 #include "core/framework/model/seq_lens.h"
 #include "dsa_metadata.h"
-#include "framework/model/model_params_view.h"
+#include "framework/model/model_params.h"
 
 namespace xllm::layer {
 
 namespace {
 
-torch::Device infer_metadata_device(const ModelParamsView& params,
+torch::Device infer_metadata_device(const ModelParams& params,
                                     const torch::Tensor& positions) {
   if (positions.defined()) {
     return positions.device();
@@ -68,7 +68,7 @@ torch::Tensor pad_block_table(const torch::Tensor& block_table,
 }  // namespace
 
 AttentionMetadata DSAMetadataBuilder::build(
-    const ModelParamsView& params,
+    const ModelParams& params,
     const torch::Tensor& positions,
     const std::vector<std::vector<DSACacheInfo>>& caches_info,
     const std::vector<DSAGroupInfo>& group_infos) {
@@ -86,7 +86,7 @@ AttentionMetadata DSAMetadataBuilder::build(
 }
 
 void DSAMetadataBuilder::build_dsa_fields(
-    const ModelParamsView& params,
+    const ModelParams& params,
     const torch::Tensor& positions,
     const std::vector<std::vector<DSACacheInfo>>& caches_info,
     const std::vector<DSAGroupInfo>& group_infos,

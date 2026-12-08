@@ -153,7 +153,7 @@ torch::Tensor DeepseekV4DecoderLayerImpl::forward(
     torch::Tensor& positions,
     const AttentionMetadata& attn_metadata,
     KVCache& kv_cache,
-    const ModelParamsView& input_params,
+    const ModelParams& input_params,
     const std::optional<torch::Tensor>& input_ids) {
   (void)positions;
 

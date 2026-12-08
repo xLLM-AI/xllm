@@ -99,8 +99,7 @@ TEST(HierarchyKVTransferTest, RoundTripPublishesStrategyLayerReadyGranularity) {
   transfer.finalize_registration();
 
   GTEST_FLAG_SET(death_test_style, "threadsafe");
-  LlmModelParams missing_storage;
-  ModelParamsView missing(missing_storage);
+  ModelParams missing;
   missing.meta.batch_id = kBatchId;
   missing.meta.requires_host_restore = true;
   EXPECT_DEATH(transfer.bind_load_synchronizer(missing),
@@ -116,8 +115,8 @@ TEST(HierarchyKVTransferTest, RoundTripPublishesStrategyLayerReadyGranularity) {
   load_info.transfer_type = TransferType::H2D;
   EXPECT_EQ(transfer.transfer_kv_blocks(kBatchId, {load_info}), 1U);
 
-  LlmModelParams input_storage;
-  ModelParamsView input_params(input_storage);
+  ModelParams input_storage;
+  ModelParams& input_params = input_storage;
   input_params.meta.batch_id = kBatchId;
   input_params.meta.requires_host_restore = true;
   transfer.bind_load_synchronizer(input_params);
@@ -296,7 +295,7 @@ void check_host_restore_after_source_reuse(bool fabric) {
   pool.transfer_blocks(batches);
   {
     auto forward = batches[0].prepare_forward_input(model_args);
-    ModelParamsView params(forward.input_params);
+    ModelParams& params = forward.input_params;
     ASSERT_TRUE(params.meta.requires_host_restore);
     transfer.bind_load_synchronizer(params);
     EXPECT_FALSE(params.meta.requires_host_restore);
@@ -450,8 +449,8 @@ TEST(HierarchyKVTransferTest, FabricRestoresHybridTargetAndDraftCheckpoints) {
     if (round < 2) {
       ASSERT_EQ(transfer.transfer_kv_blocks(round, backup), backup.size());
     } else {
-      LlmModelParams input;
-      ModelParamsView params(input);
+      ModelParams input;
+      ModelParams& params = input;
       params.meta.host_writeback = {{2, 5, BlockType::KV},
                                     {2, 5, BlockType::LINEAR}};
       // The next forward changes the live recurrent slot and produces fresh
@@ -486,8 +485,8 @@ TEST(HierarchyKVTransferTest, FabricRestoresHybridTargetAndDraftCheckpoints) {
     if (round == 0) {
       EXPECT_FALSE(transfer.wait_for_load(round));
     } else {
-      LlmModelParams input;
-      ModelParamsView params(input);
+      ModelParams input;
+      ModelParams& params = input;
       params.meta.batch_id = round;
       params.meta.requires_host_restore = true;
       transfer.bind_load_synchronizer(params);
@@ -671,8 +670,8 @@ TEST_P(HierarchyIndexerTransferTest,
   load_info.block_type = BlockType::KV;
   load_info.transfer_type = TransferType::H2D;
   ASSERT_EQ(transfer.transfer_kv_blocks(kBatchId, {load_info}), 1U);
-  LlmModelParams input_storage;
-  ModelParamsView input_params(input_storage);
+  ModelParams input_storage;
+  ModelParams& input_params = input_storage;
   input_params.meta.batch_id = kBatchId;
   input_params.meta.requires_host_restore = true;
   transfer.bind_load_synchronizer(input_params);

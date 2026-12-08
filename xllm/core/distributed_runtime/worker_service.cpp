@@ -41,7 +41,6 @@ limitations under the License.
 #include "core/util/tensor_helper.h"
 #include "runtime/dit_forward_params.h"
 #include "runtime/forward_params.h"
-#include "runtime/vlm_forward_params.h"
 #include "util/timer.h"
 
 namespace xllm {
@@ -478,7 +477,7 @@ void WorkerService::collect_llm_output(
 }
 
 void WorkerService::step_llm_model(
-    LlmForwardInput& input,
+    ForwardInput& input,
     ForwardOutput& cpu_output,
     std::vector<SpeculativeTokenStats>& speculative_token_stats) {
   speculative_token_stats.clear();
@@ -523,8 +522,9 @@ void WorkerService::poll_llm_shm(
           ? InputDeviceMaterializationPolicy::DEFER_TO_WORKER_PREPARE
           : InputDeviceMaterializationPolicy::MATERIALIZE_ON_READ;
   while (true) {
-    LlmForwardInput input;
-    if (!input_shm_manager_->input_read(input, device_, policy)) {
+    ForwardInput input;
+    if (!input_shm_manager_->input_read(input, device_, policy) ||
+        input.has_multimodal()) {
       break;
     }
     Timer timer;
@@ -558,7 +558,7 @@ void WorkerService::ExecuteLLMModel(
       controller->SetFailed("LLM requires a packed input payload");
       return;
     }
-    LlmForwardInput input;
+    ForwardInput input;
     // The native reader checks schema, layout, and domain before preparation.
     const auto& attachment =
         static_cast<brpc::Controller*>(controller)->request_attachment();
@@ -566,7 +566,7 @@ void WorkerService::ExecuteLLMModel(
         attachment.empty()
             ? input.from_packed_proto(request->packed_input())
             : input.from_packed_attachment(request->packed_input(), attachment);
-    if (!decoded) {
+    if (!decoded || input.has_multimodal()) {
       controller->SetFailed("Invalid LLM input domain, schema, or layout");
       return;
     }
@@ -673,7 +673,7 @@ void WorkerService::collect_vlm_output(
 }
 
 void WorkerService::step_vlm_model(
-    VlmForwardInput& input,
+    ForwardInput& input,
     ForwardOutput& cpu_output,
     std::vector<SpeculativeTokenStats>& speculative_token_stats) {
   speculative_token_stats.clear();
@@ -715,8 +715,9 @@ void WorkerService::poll_vlm_shm(
           ? InputDeviceMaterializationPolicy::DEFER_TO_WORKER_PREPARE
           : InputDeviceMaterializationPolicy::MATERIALIZE_ON_READ;
   while (true) {
-    VlmForwardInput input;
-    if (!input_shm_manager_->input_read(input, device_, policy)) {
+    ForwardInput input(/*is_multimodal=*/true);
+    if (!input_shm_manager_->input_read(input, device_, policy) ||
+        !input.has_multimodal()) {
       break;
     }
     Timer timer;
@@ -750,7 +751,7 @@ void WorkerService::ExecuteVLMModel(
       controller->SetFailed("VLM requires a packed input payload");
       return;
     }
-    VlmForwardInput input;
+    ForwardInput input(/*is_multimodal=*/true);
     // The native reader checks schema, layout, and domain before preparation.
     const auto& attachment =
         static_cast<brpc::Controller*>(controller)->request_attachment();
@@ -758,7 +759,7 @@ void WorkerService::ExecuteVLMModel(
         attachment.empty()
             ? input.from_packed_proto(request->packed_input())
             : input.from_packed_attachment(request->packed_input(), attachment);
-    if (!decoded) {
+    if (!decoded || !input.has_multimodal()) {
       controller->SetFailed("Invalid VLM input domain, schema, or layout");
       return;
     }

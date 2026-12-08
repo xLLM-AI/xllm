@@ -48,11 +48,11 @@ TEST(NativeLibraryIntegrationTest, CreatesTheRegisteredExecutorSubclass) {
   ASSERT_NE(executor, nullptr);
   const torch::Tensor tokens = torch::tensor({1, 2}, torch::kInt64);
   std::vector<KVCache> kv_caches;
-  LlmModelParams params;
+  ModelParams params;
   const ModelOutput output = executor->run(tokens,
                                            /*positions=*/torch::Tensor{},
                                            kv_caches,
-                                           ModelParamsView(params));
+                                           params);
   EXPECT_TRUE(output.hidden_states.equal(tokens));
   EXPECT_TRUE(ExtensionRegistry::get_instance().has_implementation("custom",
                                                                    "executor"));

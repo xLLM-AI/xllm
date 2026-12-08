@@ -28,7 +28,7 @@ limitations under the License.
 #include "core/kv_cache/storage/kv_cache_tensors.h"
 #include "core/util/tensor_helper.h"
 #include "framework/model/model_args.h"
-#include "framework/model/model_params_view.h"
+#include "framework/model/model_params.h"
 #include "framework/parallel_state/parallel_state.h"
 #include "framework/quantization/quant_args.h"
 #include "framework/state_dict/state_dict.h"
@@ -242,12 +242,11 @@ class Qwen3_5GatedDeltaNetTest : public ::testing::Test {
     return KVCache(LinearAttentionKVCacheTensors{conv_cache, ssm_cache});
   }
 
-  ModelParamsView MakeSpecVerifyInputParams(
-      std::vector<int64_t> accepted_lengths,
-      int64_t q_max_seq_len = 2) {
+  ModelParams MakeSpecVerifyInputParams(std::vector<int64_t> accepted_lengths,
+                                        int64_t q_max_seq_len = 2) {
     auto opts_int = torch::dtype(torch::kInt32).device(device_);
-    LlmModelParams input_params_owner;
-    ModelParamsView input_params(input_params_owner);
+    ModelParams input_params_owner;
+    ModelParams& input_params = input_params_owner;
     input_params.meta.batch_forward_type = BatchForwardType::DECODE;
     input_params.meta.q_max_seq_len = q_max_seq_len;
     input_params.num_accepted_tokens =
@@ -261,10 +260,9 @@ class Qwen3_5GatedDeltaNetTest : public ::testing::Test {
     return input_params.clone();
   }
 
-  void ExpectSpecVerifySsmCheckpointsWritten(
-      const KVCache& kv_cache,
-      const ModelParamsView& input_params,
-      int64_t q_max_seq_len) {
+  void ExpectSpecVerifySsmCheckpointsWritten(const KVCache& kv_cache,
+                                             const ModelParams& input_params,
+                                             int64_t q_max_seq_len) {
     std::vector<int64_t> checkpoint_rows;
     checkpoint_rows.reserve(input_params.embedding.linear_state_ids.size() *
                             static_cast<size_t>(q_max_seq_len));
@@ -335,8 +333,8 @@ TEST_F(Qwen3_5GatedDeltaNetTest, PrefillForward) {
   auto hidden = MakeHidden(num_tokens);
   auto metadata = MakePrefillMetadata(batch_size, seq_len);
 
-  LlmModelParams input_params_owner;
-  ModelParamsView input_params(input_params_owner);
+  ModelParams input_params_owner;
+  ModelParams& input_params = input_params_owner;
   input_params.embedding.linear_state_ids = {1};
 
   auto output = layer->forward(hidden, metadata, kv_cache_, input_params);
@@ -360,8 +358,8 @@ TEST_F(Qwen3_5GatedDeltaNetTest, PrefillStoresSsmStateAtCheckpointGroupBase) {
   auto hidden = MakeHidden(kSequenceLength);
   auto metadata = MakePrefillMetadata(/*batch_size=*/1, kSequenceLength);
   auto spec_kv_cache = MakeSpecVerifyKvCache(kCheckpointStride);
-  LlmModelParams input_params_owner;
-  ModelParamsView input_params(input_params_owner);
+  ModelParams input_params_owner;
+  ModelParams& input_params = input_params_owner;
   input_params.embedding.linear_state_ids = {kStateId};
 
   layer->forward(hidden, metadata, spec_kv_cache, input_params);
@@ -386,8 +384,8 @@ TEST_F(Qwen3_5GatedDeltaNetTest, DecodeForward) {
   auto hidden = MakeHidden(num_tokens);
   auto metadata = MakeDecodeMetadata(batch_size);
 
-  LlmModelParams input_params_owner;
-  ModelParamsView input_params(input_params_owner);
+  ModelParams input_params_owner;
+  ModelParams& input_params = input_params_owner;
   input_params.embedding.linear_state_ids = {1, 2};
 
   auto output = layer->forward(hidden, metadata, kv_cache_, input_params);

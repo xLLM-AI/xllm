@@ -30,7 +30,7 @@ limitations under the License.
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/model/causal_lm.h"
 #include "core/framework/model/model_args.h"
-#include "core/framework/model/model_params_view.h"
+#include "core/framework/model/model_params.h"
 #include "core/layers/cuda/attention.h"
 #include "core/layers/cuda/flashinfer_workspace.h"
 #include "core/platform/device.h"
@@ -182,7 +182,7 @@ class FakeAttnCausalLM final : public CausalLM {
   ModelOutput forward(const torch::Tensor& tokens,
                       const torch::Tensor& positions,
                       std::vector<KVCache>& kv_caches,
-                      const ModelParamsView& params) override {
+                      const ModelParams& params) override {
     (void)positions;
     CHECK(!kv_caches.empty());
 
@@ -246,9 +246,9 @@ class FakeAttnCausalLM final : public CausalLM {
   std::unique_ptr<layer::AttentionImpl> attn_;
 };
 
-ModelParamsView MakeDecodeParams(const torch::Device& device) {
-  LlmModelParams p_owner;
-  ModelParamsView p(p_owner);
+ModelParams MakeDecodeParams(const torch::Device& device) {
+  ModelParams p_owner;
+  ModelParams& p = p_owner;
   p.meta.batch_forward_type = BatchForwardType::DECODE;
   p.meta.num_sequences = 1;
   p.meta.kv_max_seq_len = 4;
@@ -273,12 +273,12 @@ ModelParamsView MakeDecodeParams(const torch::Device& device) {
   return p.clone();
 }
 
-ModelParamsView MakeBatchDecodeParams(const torch::Device& device,
-                                      int32_t num_sequences) {
+ModelParams MakeBatchDecodeParams(const torch::Device& device,
+                                  int32_t num_sequences) {
   CHECK_GT(num_sequences, 0);
 
-  LlmModelParams p_owner;
-  ModelParamsView p(p_owner);
+  ModelParams p_owner;
+  ModelParams& p = p_owner;
   p.meta.batch_forward_type = BatchForwardType::DECODE;
   p.meta.num_sequences = num_sequences;
   p.meta.kv_max_seq_len = 1;
@@ -303,12 +303,11 @@ ModelParamsView MakeBatchDecodeParams(const torch::Device& device,
   return p.clone();
 }
 
-ModelParamsView MakePrefillParams(const torch::Device& device,
-                                  int32_t num_tokens) {
+ModelParams MakePrefillParams(const torch::Device& device, int32_t num_tokens) {
   CHECK_GT(num_tokens, 0);
 
-  LlmModelParams p_owner;
-  ModelParamsView p(p_owner);
+  ModelParams p_owner;
+  ModelParams& p = p_owner;
   p.meta.batch_forward_type = BatchForwardType::PREFILL;
   p.meta.num_sequences = 1;
   p.meta.kv_max_seq_len = num_tokens;
@@ -389,9 +388,9 @@ runtime::Options make_test_runtime_options(int64_t max_seqs_per_batch) {
   return options;
 }
 
-ModelParamsView make_multi_sequence_decode_params(const torch::Device& device) {
-  LlmModelParams p_owner;
-  ModelParamsView p(p_owner);
+ModelParams make_multi_sequence_decode_params(const torch::Device& device) {
+  ModelParams p_owner;
+  ModelParams& p = p_owner;
   p.meta.batch_forward_type = BatchForwardType::DECODE;
   p.meta.num_sequences = 2;
   p.meta.kv_max_seq_len = 9;
@@ -429,7 +428,7 @@ TEST(CudaGraphExecutorTest, DecodeMetadataFastPathUpdatesPersistentBuffers) {
       torch::TensorOptions().dtype(torch::kInt32).device(device);
   torch::Tensor tokens = torch::tensor({10, 11}, iopt);
   torch::Tensor positions = torch::tensor({20, 21}, iopt);
-  ModelParamsView params = make_multi_sequence_decode_params(device);
+  ModelParams params = make_multi_sequence_decode_params(device);
   const auto metadata =
       persistent.update(tokens, positions, params, /*padded_num_tokens=*/4);
 
@@ -496,7 +495,7 @@ TEST(CudaGraphExecutorTest, DecodeMetadataFastPathUpdatesLinearStateIndices) {
       torch::TensorOptions().dtype(torch::kInt32).device(device);
   torch::Tensor tokens = torch::tensor({10, 11}, iopt);
   torch::Tensor positions = torch::tensor({20, 21}, iopt);
-  ModelParamsView params = make_multi_sequence_decode_params(device);
+  ModelParams params = make_multi_sequence_decode_params(device);
   params.embedding.linear_state_ids = {8, 6};
   params.embedding.linear_state_indices = torch::tensor({8, 6}, iopt);
   auto capture_params = params.clone();
@@ -529,8 +528,8 @@ TEST(CudaGraphExecutorTest, DecodeMetadataFastPathFallbackMatchesLegacyPath) {
       torch::TensorOptions().dtype(torch::kInt32).device(device);
   torch::Tensor tokens = torch::tensor({10, 11, 12}, iopt);
   torch::Tensor positions = torch::tensor({20, 21, 22}, iopt);
-  ModelParamsView fast_params = MakeBatchDecodeParams(device, 3);
-  ModelParamsView fallback_params = MakeBatchDecodeParams(device, 3);
+  ModelParams fast_params = MakeBatchDecodeParams(device, 3);
+  ModelParams fallback_params = MakeBatchDecodeParams(device, 3);
   torch::Tensor new_cache_slots_base =
       torch::tensor({0, 99, 1, 88, 2, 77}, iopt).view({3, 2});
   fallback_params.attention.device.new_cache_slots =
@@ -687,7 +686,7 @@ TEST(CudaGraphExecutorTest, BatchDecodePaddedBucket100CaptureAndReplay) {
       torch::TensorOptions().dtype(torch::kInt32).device(device);
   torch::Tensor tokens = torch::arange(1, kActualBatchSize + 1, iopt);
   torch::Tensor positions = torch::zeros({kActualBatchSize}, iopt);
-  ModelParamsView params = MakeBatchDecodeParams(device, kActualBatchSize);
+  ModelParams params = MakeBatchDecodeParams(device, kActualBatchSize);
 
   std::vector<KVCache> kv = MakeKvCaches(device,
                                          /*num_pages=*/kActualBatchSize,
@@ -761,7 +760,7 @@ TEST(CudaGraphExecutorTest, BatchDecodeNoPaddingBucket100CaptureAndReplay) {
       torch::TensorOptions().dtype(torch::kInt32).device(device);
   torch::Tensor tokens = torch::arange(1, kActualBatchSize + 1, iopt);
   torch::Tensor positions = torch::zeros({kActualBatchSize}, iopt);
-  ModelParamsView params = MakeBatchDecodeParams(device, kActualBatchSize);
+  ModelParams params = MakeBatchDecodeParams(device, kActualBatchSize);
 
   std::vector<KVCache> kv = MakeKvCaches(device,
                                          /*num_pages=*/kActualBatchSize,

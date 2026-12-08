@@ -29,7 +29,7 @@ limitations under the License.
 #include "core/framework/config/load_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/model/model_args.h"
-#include "core/framework/model/model_params_view.h"
+#include "core/framework/model/model_params.h"
 #include "core/kv_cache/transfer/kv_transfer_completion.h"
 #if defined(USE_CUDA) || defined(USE_ILU) || defined(USE_MUSA)
 #include "layers/cuda/flashinfer_workspace.h"
@@ -46,10 +46,9 @@ namespace xllm {
 
 namespace {
 
-void wait_input_ready_events(const LlmForwardInput& input,
-                             const Stream& stream) {
+void wait_input_ready_events(const ForwardInput& input, const Stream& stream) {
   CHECK(stream.wait_event(input.runtime.metadata_ready_event))
-      << "failed to wait LlmForwardInput metadata ready event";
+      << "failed to wait ForwardInput metadata ready event";
 }
 
 }  // namespace
@@ -122,7 +121,7 @@ bool LLMWorkerImpl::init_model(ModelContext& context) {
 bool LLMWorkerImpl::write_context_kv(const torch::Tensor& target_hidden,
                                      const torch::Tensor& positions,
                                      const torch::Tensor& slots,
-                                     const ModelParamsView& params) {
+                                     const ModelParams& params) {
   if (const auto written = model_executor_->write_context_kv(
           target_hidden, positions, slots, kv_caches_, params);
       written.has_value()) {
@@ -144,7 +143,7 @@ void LLMWorkerImpl::prepare_static_mtp_graph_tasks(
 #endif
 
 std::optional<ForwardOutput> LLMWorkerImpl::execute_no_sync_on_stream(
-    const LlmForwardInput& input,
+    const ForwardInput& input,
     Stream& compute_stream,
     ForwardCompletion completion,
     const std::function<void()>& prepare_sampling) {
@@ -154,14 +153,14 @@ std::optional<ForwardOutput> LLMWorkerImpl::execute_no_sync_on_stream(
   return step_internal(input, sync_policy, completion, prepare_sampling);
 }
 
-std::optional<ForwardOutput> LLMWorkerImpl::step(const LlmForwardInput& input) {
+std::optional<ForwardOutput> LLMWorkerImpl::step(const ForwardInput& input) {
   std::unique_ptr<Stream> stream = device_.current_stream();
   wait_input_ready_events(input, *stream);
   return step_internal(input, ForwardSyncPolicy::LEGACY);
 }
 
 std::optional<ForwardOutput> LLMWorkerImpl::step_for_schedule_overlap(
-    const LlmForwardInput& input,
+    const ForwardInput& input,
     const std::function<void()>& prepare_sampling) {
   prepare_schedule_overlap(input);
   return execute_no_sync_on_stream(input,
@@ -171,7 +170,7 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_for_schedule_overlap(
 }
 
 std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
-    const LlmForwardInput& input,
+    const ForwardInput& input,
     ForwardSyncPolicy sync_policy,
     ForwardCompletion completion,
     const std::function<void()>& prepare_sampling) {
@@ -216,9 +215,8 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
   }
 
   // call model executor forward to get hidden states
-  ModelParamsView execution_params(input.input_params);
   auto model_output =
-      forward_model(input.token_ids, input.positions, execution_params);
+      forward_model(input.token_ids, input.positions, input.input_params);
   if (eplb_executor_ != nullptr) {
     eplb_executor_->finish_eplb_step();
   }
@@ -231,7 +229,7 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
   torch::Tensor selected_hidden;
   torch::Tensor logits = compute_logits(model_output.hidden_states,
                                         sampling_params,
-                                        execution_params.parallel,
+                                        input.input_params.parallel,
                                         input.return_selected_hidden,
                                         lm_head_input_indices,
                                         selected_hidden);

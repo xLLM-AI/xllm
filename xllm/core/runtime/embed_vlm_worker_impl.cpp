@@ -25,7 +25,7 @@ limitations under the License.
 #include "common/metrics.h"
 #include "core/framework/config/model_config.h"
 #include "core/kv_cache/storage/kv_cache.h"
-#include "framework/model/model_params_view.h"
+#include "framework/model/model_params.h"
 #include "models/model_registry.h"
 #include "options.h"
 #include "util/timer.h"
@@ -49,7 +49,7 @@ bool EmbedVLMWorkerImpl::init_model(ModelContext& context) {
 }
 
 std::optional<ForwardOutput> EmbedVLMWorkerImpl::step(
-    const VlmForwardInput& input) {
+    const ForwardInput& input) {
   torch::DeviceGuard device_guard(device_);
   auto ret = device_.synchronize_default_stream();
 
@@ -62,9 +62,8 @@ std::optional<ForwardOutput> EmbedVLMWorkerImpl::step(
   auto params = input.input_params.to(device_);
   auto sampling_params = input.sampling_params.to(device_, dtype_);
 
-  ModelParamsView execution_params(params);
   auto model_output = model_executor_->forward(
-      flatten_tokens, flatten_positions, kv_caches_, execution_params);
+      flatten_tokens, flatten_positions, kv_caches_, params);
   ret = device_.synchronize_default_stream();
   COUNTER_ADD(execution_latency_seconds_model, timer.elapsed_seconds());
 

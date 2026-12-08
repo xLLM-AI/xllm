@@ -478,10 +478,10 @@ class OxygenvlmForConditionalGenerationImpl : public torch::nn::Module {
         register_module("language_model", OxygenForCausalLM(context));
   }
 
-  void prepare_encoder_input(const ModelParamsView& input_params,
+  void prepare_encoder_input(const ModelParams& input_params,
                              std::optional<OxygenImageInputs>& image_inputs,
                              std::optional<OxygenVideoInputs>& video_inputs) {
-    const auto& mm_data = input_params.multimodal().mm_data;
+    const auto& mm_data = input_params.multimodal->mm_data;
     torch::Tensor pixel_values;
     if (const auto& res = mm_data.get<torch::Tensor>("pixel_values"))
       pixel_values = res.value();
@@ -505,7 +505,7 @@ class OxygenvlmForConditionalGenerationImpl : public torch::nn::Module {
       video_inputs = OxygenVideoInputs{pixel_values_videos, video_grid_thw};
   }
 
-  MMDict get_multimodal_embeddings(const ModelParamsView& input_params) {
+  MMDict get_multimodal_embeddings(const ModelParams& input_params) {
     std::optional<OxygenImageInputs> image_input;
     std::optional<OxygenVideoInputs> video_input;
     prepare_encoder_input(input_params, image_input, video_input);
@@ -557,8 +557,8 @@ class OxygenvlmForConditionalGenerationImpl : public torch::nn::Module {
     return inputs_embeds;
   }
   torch::Tensor get_input_embeddings(const torch::Tensor input_ids,
-                                     const ModelParamsView& input_params) {
-    const auto& mm_data = input_params.multimodal().mm_data;
+                                     const ModelParams& input_params) {
+    const auto& mm_data = input_params.multimodal->mm_data;
     auto inputs_embeds = language_model_->get_input_embeddings(input_ids);
     auto merge_modality = [&](const std::string& embed_key,
                               const std::string& mask_key) {
@@ -578,7 +578,7 @@ class OxygenvlmForConditionalGenerationImpl : public torch::nn::Module {
   ModelOutput forward(const torch::Tensor& tokens,
                       const torch::Tensor& positions,
                       std::vector<KVCache>& kv_caches,
-                      const ModelParamsView& input_params) {
+                      const ModelParams& input_params) {
     return language_model_->forward(tokens, positions, kv_caches, input_params);
   }
 

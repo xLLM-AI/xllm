@@ -23,7 +23,7 @@ class BatchInputMeta;
 
 class SampleOutput;
 struct ModelOutput;
-class LlmForwardInput;
+class ForwardInput;
 class ForwardOutput;
 class EmbeddingCache;
 

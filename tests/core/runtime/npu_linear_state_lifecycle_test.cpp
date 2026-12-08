@@ -27,7 +27,7 @@ limitations under the License.
 
 #include "framework/config/model_config.h"
 #include "framework/model/model_args.h"
-#include "framework/model/model_params_view.h"
+#include "framework/model/model_params.h"
 #include "framework/model_context/model_context.h"
 #include "framework/parallel_state/parallel_args.h"
 #include "framework/quantization/quant_args.h"
@@ -79,7 +79,7 @@ StateSnapshot clone_states(const StateSnapshot& states) {
 }
 
 void apply_reference(StateSnapshot& states,
-                     const LlmModelParams& params,
+                     const ModelParams& params,
                      int64_t stride,
                      bool reads_distinct_state) {
   if (reads_distinct_state) {
@@ -175,7 +175,7 @@ class LifecycleWorker final : public LLMWorkerImpl {
     CHECK_EQ(compute_stream_->synchronize(), 0);
   }
 
-  void prepare_input(const LlmForwardInput& input, LlmForwardInput& processed) {
+  void prepare_input(const ForwardInput& input, ForwardInput& processed) {
     if (enable_schedule_overlap()) {
       prepare_work_before_execute(input, processed);
     } else {
@@ -186,7 +186,7 @@ class LifecycleWorker final : public LLMWorkerImpl {
     }
   }
 
-  void run(LlmForwardInput& input) {
+  void run(ForwardInput& input) {
     if (enable_schedule_overlap()) {
       step_for_schedule_overlap(input);
     } else {
@@ -195,13 +195,13 @@ class LifecycleWorker final : public LLMWorkerImpl {
     }
   }
 
-  void prepare_state(LlmModelParams& params) {
+  void prepare_state(ModelParams& params) {
     auto stream_guard = compute_stream_->set_stream_guard();
-    prepare_linear_state_cache(ModelParamsView(params));
+    prepare_linear_state_cache(params);
   }
 
   std::optional<ForwardOutput> execute_no_sync_on_stream(
-      const LlmForwardInput& input,
+      const ForwardInput& input,
       Stream& compute_stream,
       ForwardCompletion /*completion*/,
       const std::function<void()>& prepare_sampling = {}) override {
@@ -269,12 +269,12 @@ class NpuLinearStateLifecycleTest
     ModelConfig::get_instance().model_impl(previous_model_impl_);
   }
 
-  LlmForwardInput prepare(
+  ForwardInput prepare(
       std::vector<int32_t> write_ids,
       std::vector<int32_t> read_ids,
       std::vector<int32_t> cached_tokens,
       BatchForwardType forward_type = BatchForwardType::PREFILL) {
-    LlmForwardInput input;
+    ForwardInput input;
     const int32_t rows = static_cast<int32_t>(write_ids.size());
     input.token_ids = torch::ones({rows}, torch::kInt32);
     input.positions = torch::zeros_like(input.token_ids);
@@ -286,7 +286,7 @@ class NpuLinearStateLifecycleTest
         std::move(cached_tokens);
     input.input_params.embedding.linear_state_ids = std::move(write_ids);
     input.input_params.embedding.linear_state_read_ids = std::move(read_ids);
-    LlmForwardInput processed;
+    ForwardInput processed;
     worker_->prepare_input(input, processed);
     EXPECT_EQ(processed.input_params.embedding.linear_state_ids,
               input.input_params.embedding.linear_state_ids);
@@ -295,7 +295,7 @@ class NpuLinearStateLifecycleTest
     return processed;
   }
 
-  void run(LlmForwardInput& input, const std::vector<int64_t>& expected_mask) {
+  void run(ForwardInput& input, const std::vector<int64_t>& expected_mask) {
     apply_reference(
         reference_, input.input_params, stride_, reads_distinct_state_);
     expected_.push_back(clone_states(reference_));
@@ -331,7 +331,7 @@ class NpuLinearStateLifecycleTest
 };
 
 TEST_P(NpuLinearStateLifecycleTest, PreservesReusedColdSlots) {
-  std::vector<LlmForwardInput> inputs;
+  std::vector<ForwardInput> inputs;
   inputs.reserve(2);
   for (int32_t request = 0; request < 2; ++request) {
     inputs.push_back(prepare({3}, {3}, {0}));
@@ -341,7 +341,7 @@ TEST_P(NpuLinearStateLifecycleTest, PreservesReusedColdSlots) {
 }
 
 TEST_P(NpuLinearStateLifecycleTest, PreparesMixedRows) {
-  LlmForwardInput input = prepare({1, 2, 3, 5}, {4, 2, 3, 5}, {0, 512, 0, 0});
+  ForwardInput input = prepare({1, 2, 3, 5}, {4, 2, 3, 5}, {0, 512, 0, 0});
   run(input, {1, 1, 0, 0});
   verify();
 }
@@ -356,7 +356,7 @@ TEST_P(NpuLinearStateLifecycleTest, PreparesNineChunksInOrder) {
                    {chunk * 512},
                    BatchForwardType::CHUNKED_PREFILL);
   };
-  std::vector<LlmForwardInput> inputs;
+  std::vector<ForwardInput> inputs;
   inputs.reserve(kChunks);
   inputs.push_back(prepare_chunk(0));
   for (int32_t chunk = 0; chunk < kChunks; ++chunk) {
@@ -372,48 +372,48 @@ TEST_P(NpuLinearStateLifecycleTest, PreparesNineChunksInOrder) {
 }
 
 TEST_P(NpuLinearStateLifecycleTest, PreservesWarmInPlaceState) {
-  LlmForwardInput input = prepare({2}, {2}, {2046}, BatchForwardType::DECODE);
+  ForwardInput input = prepare({2}, {2}, {2046}, BatchForwardType::DECODE);
   run(input, {1});
   verify();
 }
 
 TEST_P(NpuLinearStateLifecycleTest, RotatesDecodeSlots) {
-  LlmForwardInput input = prepare({2}, {1}, {2050}, BatchForwardType::DECODE);
+  ForwardInput input = prepare({2}, {1}, {2050}, BatchForwardType::DECODE);
   run(input, {1});
   verify();
 }
 
 TEST_P(NpuLinearStateLifecycleTest, PreservesPaddingSlot) {
-  LlmForwardInput input = prepare({2, 0}, {2, 0}, {0, 128});
+  ForwardInput input = prepare({2, 0}, {2, 0}, {0, 128});
   run(input, {0, 0});
   verify();
 }
 
 TEST_P(NpuLinearStateLifecycleTest, DefaultsMissingReadIdsToWriteIds) {
-  LlmForwardInput input = prepare({2}, {}, {0});
+  ForwardInput input = prepare({2}, {}, {0});
   run(input, {0});
   verify();
 }
 
 TEST_P(NpuLinearStateLifecycleTest, PreservesColdSlotsDuringPrepare) {
-  LlmForwardInput first = prepare({2}, {2}, {0});
+  ForwardInput first = prepare({2}, {2}, {0});
   if (overlap_) {
-    LlmForwardInput second = prepare({2}, {2}, {0});
+    ForwardInput second = prepare({2}, {2}, {0});
     run(first, {0});
     run(second, {0});
   } else {
     run(first, {0});
-    LlmForwardInput second = prepare({2}, {2}, {0});
+    ForwardInput second = prepare({2}, {2}, {0});
     run(second, {0});
   }
   verify();
 }
 
 TEST_P(NpuLinearStateLifecycleTest, PreparesExpandedSpeculativeRows) {
-  LlmForwardInput input = prepare({2, 3},
-                                  {1, 3},
-                                  {2048, 0},
-                                  /*forward_type=*/BatchForwardType::DECODE);
+  ForwardInput input = prepare({2, 3},
+                               {1, 3},
+                               {2048, 0},
+                               /*forward_type=*/BatchForwardType::DECODE);
   input.input_params.linear_state_validity_mask = {1, 1, 1, 0, 0, 0};
   worker_->prepare_state(input.input_params);
   run(input, {1, 1, 1, 0, 0, 0});
@@ -421,7 +421,7 @@ TEST_P(NpuLinearStateLifecycleTest, PreparesExpandedSpeculativeRows) {
 }
 
 TEST_P(NpuLinearStateLifecycleTest, EmptyShardDoesNotTouchCache) {
-  LlmModelParams params;
+  ModelParams params;
   params.embedding.linear_state_ids = {2};
   params.embedding.linear_state_read_ids = {2};
   worker_->prepare_state(params);

@@ -13,10 +13,10 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-// Hop 4 of the request path: Batch -> LlmForwardInput -> worker -> output.
+// Hop 4 of the request path: Batch -> ForwardInput -> worker -> output.
 //
 // Once the scheduler has built a Batch, LLMEngine::step turns it into a
-// LlmForwardInput (ForwardInputBuilder), serialises that for the remote worker
+// ForwardInput (ForwardInputBuilder), serialises that for the remote worker
 // (packed proto), the worker unpacks it before the H2D copy, and after the
 // model + sampler have run the worker serialises the sampled tokens back
 // (proto::LLMForwardResponse), which the engine turns into a RawForwardOutput
@@ -38,8 +38,8 @@ limitations under the License.
 //                                            swept over prompt length.
 //   * BM_Batch_PrepareForwardInput_Decode  - ForwardInputBuilder for N decode
 //                                            sequences.
-//   * BM_ForwardInput_ToPackedProto   - engine side: LlmForwardInput -> proto.
-//   * BM_ForwardInput_FromPackedProto - worker side: proto -> LlmForwardInput
+//   * BM_ForwardInput_ToPackedProto   - engine side: ForwardInput -> proto.
+//   * BM_ForwardInput_FromPackedProto - worker side: proto -> ForwardInput
 //                                       (lazy) -> unpacked host tensors.
 //   * BM_ForwardOutput_ToProto        - worker side: sampled tensors -> proto.
 //   * BM_ForwardOutput_FromProto      - engine side: proto -> RawForwardOutput.
@@ -239,7 +239,7 @@ class DecodeBatchFixture final {
   Batch batch_;
 };
 
-LlmForwardInput build_decode_forward_input(size_t batch_size) {
+ForwardInput build_decode_forward_input(size_t batch_size) {
   SequenceFixture sequence_fixture;
   KVCacheManager& pool = shared_kv_cache_manager();
   DecodeBatchFixture fixture(sequence_fixture, &pool, batch_size);
@@ -291,7 +291,7 @@ void BM_KVCacheManager_AllocateRelease(benchmark::State& state) {
 }
 
 // --------------------------------------------------------------------------
-// Engine side: Batch -> LlmForwardInput -> packed proto
+// Engine side: Batch -> ForwardInput -> packed proto
 // --------------------------------------------------------------------------
 
 void BM_Batch_PrepareForwardInput_Prefill(benchmark::State& state) {
@@ -309,7 +309,7 @@ void BM_Batch_PrepareForwardInput_Prefill(benchmark::State& state) {
     // iteration builds the same full prefill.
     sequence->kv_state().set_kv_cache_tokens_num(0);
     Batch batch(sequence.get());
-    LlmForwardInput forward_input =
+    ForwardInput forward_input =
         batch.prepare_forward_input(args, &thread_pool);
     do_not_optimize(forward_input.token_ids.data_ptr());
   }
@@ -329,7 +329,7 @@ void BM_Batch_PrepareForwardInput_Decode(benchmark::State& state) {
 
   for (auto _ : state) {
     fixture.rewind_kv_cache();
-    LlmForwardInput forward_input =
+    ForwardInput forward_input =
         fixture.batch().prepare_forward_input(args, &thread_pool);
     do_not_optimize(forward_input.token_ids.data_ptr());
   }
@@ -339,7 +339,7 @@ void BM_Batch_PrepareForwardInput_Decode(benchmark::State& state) {
 
 void BM_ForwardInput_ToPackedProto(benchmark::State& state) {
   const size_t batch_size = static_cast<size_t>(state.range(0));
-  const LlmForwardInput forward_input = build_decode_forward_input(batch_size);
+  const ForwardInput forward_input = build_decode_forward_input(batch_size);
   proto::PackedForwardInput packed_input;
 
   for (auto _ : state) {
@@ -353,24 +353,24 @@ void BM_ForwardInput_ToPackedProto(benchmark::State& state) {
 }
 
 // --------------------------------------------------------------------------
-// Worker side: packed proto -> LlmForwardInput (host tensors)
+// Worker side: packed proto -> ForwardInput (host tensors)
 // --------------------------------------------------------------------------
 
 void BM_ForwardInput_FromPackedProto(benchmark::State& state) {
   const size_t batch_size = static_cast<size_t>(state.range(0));
-  const LlmForwardInput forward_input = build_decode_forward_input(batch_size);
+  const ForwardInput forward_input = build_decode_forward_input(batch_size);
   proto::PackedForwardInput packed_input;
   CHECK(forward_input.to_packed_proto(&packed_input));
   const torch::Device cpu(torch::kCPU);
 
   for (auto _ : state) {
-    // WorkerService::ExecuteLLMModel: proto -> lazily unpacked LlmForwardInput
+    // WorkerService::ExecuteLLMModel: proto -> lazily unpacked ForwardInput
     // ...
-    LlmForwardInput lazy_input;
+    ForwardInput lazy_input;
     CHECK(lazy_input.from_packed_proto(packed_input));
     // ... which the worker materialises into individual host tensors before
     // the (device-only, not benchmarked) H2D copy.
-    LlmForwardInput unpacked_input;
+    ForwardInput unpacked_input;
     const bool ok = detail::unpack_from_input_host_buffer(
         lazy_input,
         cpu,

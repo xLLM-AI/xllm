@@ -159,7 +159,7 @@ class HybridConv1dMockLM final : public CausalLM {
   ModelOutput forward(const torch::Tensor& tokens,
                       const torch::Tensor& positions,
                       std::vector<KVCache>& kv_caches,
-                      const ModelParamsView& params) override {
+                      const ModelParams& params) override {
     const int64_t num_tokens = tokens.size(0);
     auto token_emb = torch::embedding(token_embedding_table_, tokens);
     auto pos_emb = torch::embedding(pos_embedding_table_, positions);
@@ -463,7 +463,7 @@ class AclGraphTaskUpdateTest : public ::testing::Test {
     return cloned;
   }
 
-  void populate_query_start_loc(LlmModelParams& params) {
+  void populate_query_start_loc(ModelParams& params) {
     const auto& q_seq_lens = params.attention.host.q_seq_lens;
     params.parallel.query_start_loc.clear();
     params.parallel.query_start_loc.reserve(q_seq_lens.size() + 1);
@@ -563,7 +563,7 @@ class AclGraphTaskUpdateTest : public ::testing::Test {
     graph_exec->run({capture_fi.token_ids},
                     {capture_fi.positions},
                     kv_graph,
-                    {ModelParamsView(capture_fi.input_params)});
+                    capture_fi.input_params);
     ASSERT_TRUE(model_->saw_causal_conv_and_fia_graph_tasks());
     EXPECT_EQ(model_->captured_fia_batch_size(), expected_bucket);
 
@@ -580,11 +580,11 @@ class AclGraphTaskUpdateTest : public ::testing::Test {
     auto graph_out = graph_exec->run({replay_fi.token_ids},
                                      {replay_fi.positions},
                                      kv_graph,
-                                     {ModelParamsView(replay_fi.input_params)});
+                                     replay_fi.input_params);
     auto eager_out = model_->forward({replay_fi.token_ids},
                                      {replay_fi.positions},
                                      kv_eager,
-                                     {ModelParamsView(replay_fi.input_params)});
+                                     replay_fi.input_params);
 
     const int64_t real_tokens = static_cast<int64_t>(replay_batch_size);
     ASSERT_EQ(graph_out.hidden_states.size(0), real_tokens);
@@ -602,7 +602,7 @@ class AclGraphTaskUpdateTest : public ::testing::Test {
         << (eager_real - graph_real).abs().max().item<float>();
   }
 
-  void setup_spec_verify_input(LlmForwardInput& fi,
+  void setup_spec_verify_input(ForwardInput& fi,
                                int32_t num_sequences,
                                int32_t num_spec_tokens) {
     int32_t total_tokens = num_sequences * num_spec_tokens;
@@ -685,7 +685,7 @@ class AclGraphTaskUpdateTest : public ::testing::Test {
     fi.input_params.graph.expanded_block_tables = std::move(expanded_bt);
     fi.input_params.graph.expanded_kv_seq_lens_vec = std::move(expanded_kv_vec);
     layer::ExpandedDecodeMetadataBuilder::populate_expanded_layout(
-        ModelParamsView(fi.input_params), kBlockSize);
+        fi.input_params, kBlockSize);
 
     std::vector<int32_t> q_cu_vec;
     q_cu_vec.reserve(static_cast<size_t>(num_sequences + 1));
@@ -740,19 +740,13 @@ TEST_F(AclGraphTaskUpdateTest, CaptureReplayVsEagerDecodeBranch) {
     for (int32_t step = 0; step < 3; ++step) {
       SCOPED_TRACE(step);
       if (step == 2) {
-        graph_exec->prepare_graph_input(input.token_ids,
-                                        input.positions,
-                                        kv_graph,
-                                        ModelParamsView(input.input_params));
+        graph_exec->prepare_graph_input(
+            input.token_ids, input.positions, kv_graph, input.input_params);
       }
-      auto eager_out = model_->forward(input.token_ids,
-                                       input.positions,
-                                       kv_eager,
-                                       ModelParamsView(input.input_params));
-      auto graph_out = graph_exec->run(input.token_ids,
-                                       input.positions,
-                                       kv_graph,
-                                       ModelParamsView(input.input_params));
+      auto eager_out = model_->forward(
+          input.token_ids, input.positions, kv_eager, input.input_params);
+      auto graph_out = graph_exec->run(
+          input.token_ids, input.positions, kv_graph, input.input_params);
       EXPECT_TRUE(torch::allclose(eager_out.hidden_states.to(torch::kFloat32),
                                   graph_out.hidden_states.to(torch::kFloat32),
                                   /*rtol=*/1e-2,
@@ -793,21 +787,19 @@ TEST_F(AclGraphTaskUpdateTest, DcpReplayUpdatesZeroShardAcrossBlockBoundary) {
   graph_exec->run(capture_input.token_ids,
                   capture_input.positions,
                   kv_graph,
-                  ModelParamsView(capture_input.input_params));
+                  capture_input.input_params);
 
   reset_sequences();
   auto replay_input = make_input(/*prompt_size=*/128, /*token_seed=*/300);
   auto kv_eager = clone_kv_caches(kv_graph);
-  const ModelOutput graph_output =
-      graph_exec->run(replay_input.token_ids,
-                      replay_input.positions,
-                      kv_graph,
-                      ModelParamsView(replay_input.input_params));
-  const ModelOutput eager_output =
-      model_->forward(replay_input.token_ids,
-                      replay_input.positions,
-                      kv_eager,
-                      ModelParamsView(replay_input.input_params));
+  const ModelOutput graph_output = graph_exec->run(replay_input.token_ids,
+                                                   replay_input.positions,
+                                                   kv_graph,
+                                                   replay_input.input_params);
+  const ModelOutput eager_output = model_->forward(replay_input.token_ids,
+                                                   replay_input.positions,
+                                                   kv_eager,
+                                                   replay_input.input_params);
 
   EXPECT_TRUE(torch::allclose(eager_output.hidden_states.to(torch::kFloat32),
                               graph_output.hidden_states.to(torch::kFloat32),
@@ -831,20 +823,18 @@ TEST_F(AclGraphTaskUpdateTest,
   populate_query_start_loc(forward_input.input_params);
 
   auto kv_eager = create_hybrid_kv_caches();
-  auto eager_out = shared_workspace_model->forward(
-      {forward_input.token_ids},
-      {forward_input.positions},
-      kv_eager,
-      {ModelParamsView(forward_input.input_params)});
+  auto eager_out = shared_workspace_model->forward({forward_input.token_ids},
+                                                   {forward_input.positions},
+                                                   kv_eager,
+                                                   forward_input.input_params);
 
   auto kv_graph = create_hybrid_kv_caches();
   auto graph_exec = std::make_unique<npu::AclGraphExecutorImpl>(
       shared_workspace_model.get(), model_args_, *device_, options_);
-  auto graph_out =
-      graph_exec->run({forward_input.token_ids},
-                      {forward_input.positions},
-                      kv_graph,
-                      {ModelParamsView(forward_input.input_params)});
+  auto graph_out = graph_exec->run({forward_input.token_ids},
+                                   {forward_input.positions},
+                                   kv_graph,
+                                   forward_input.input_params);
 
   EXPECT_EQ(shared_workspace_model->fia_graph_task_count(), 2);
   EXPECT_TRUE(torch::allclose(eager_out.hidden_states.to(torch::kFloat32),
@@ -874,20 +864,18 @@ TEST_F(AclGraphTaskUpdateTest,
   populate_query_start_loc(forward_input.input_params);
 
   auto kv_eager = create_hybrid_kv_caches();
-  auto eager_out =
-      non_qwen_model->forward({forward_input.token_ids},
-                              {forward_input.positions},
-                              kv_eager,
-                              {ModelParamsView(forward_input.input_params)});
+  auto eager_out = non_qwen_model->forward({forward_input.token_ids},
+                                           {forward_input.positions},
+                                           kv_eager,
+                                           forward_input.input_params);
 
   auto kv_graph = create_hybrid_kv_caches();
   auto graph_exec = std::make_unique<npu::AclGraphExecutorImpl>(
       non_qwen_model.get(), non_qwen_args, *device_, options_);
-  auto graph_out =
-      graph_exec->run({forward_input.token_ids},
-                      {forward_input.positions},
-                      kv_graph,
-                      {ModelParamsView(forward_input.input_params)});
+  auto graph_out = graph_exec->run({forward_input.token_ids},
+                                   {forward_input.positions},
+                                   kv_graph,
+                                   forward_input.input_params);
 
   EXPECT_TRUE(non_qwen_model->saw_causal_conv_graph_task());
   EXPECT_FALSE(non_qwen_model->saw_fia_graph_task());
@@ -919,11 +907,10 @@ TEST_F(AclGraphTaskUpdateTest,
   setup_spec_verify_input(forward_input, kNumSequences, kNumSpecTokens);
 
   auto kv_eager = create_hybrid_kv_caches();
-  auto eager_out =
-      pa_model->forward(forward_input.token_ids,
-                        forward_input.positions,
-                        kv_eager,
-                        ModelParamsView(forward_input.input_params));
+  auto eager_out = pa_model->forward(forward_input.token_ids,
+                                     forward_input.positions,
+                                     kv_eager,
+                                     forward_input.input_params);
 
   auto kv_graph = create_hybrid_kv_caches();
   auto graph_exec = std::make_unique<npu::AclGraphExecutorImpl>(
@@ -931,7 +918,7 @@ TEST_F(AclGraphTaskUpdateTest,
   auto graph_out = graph_exec->run(forward_input.token_ids,
                                    forward_input.positions,
                                    kv_graph,
-                                   ModelParamsView(forward_input.input_params));
+                                   forward_input.input_params);
 
   EXPECT_TRUE(pa_model->saw_causal_conv_graph_task());
   EXPECT_FALSE(pa_model->saw_fia_graph_task());
@@ -953,23 +940,19 @@ TEST_F(AclGraphTaskUpdateTest,
   auto graph_exec = std::make_unique<npu::AclGraphExecutorImpl>(
       model_.get(), model_args_, *device_, options_);
 
-  auto out1 = graph_exec->run({fi1.token_ids},
-                              {fi1.positions},
-                              kv_graph,
-                              {ModelParamsView(fi1.input_params)});
+  auto out1 = graph_exec->run(
+      {fi1.token_ids}, {fi1.positions}, kv_graph, fi1.input_params);
 
   auto kv_eager1 = create_hybrid_kv_caches();
-  auto eager1 = model_->forward({fi1.token_ids},
-                                {fi1.positions},
-                                kv_eager1,
-                                {ModelParamsView(fi1.input_params)});
+  auto eager1 = model_->forward(
+      {fi1.token_ids}, {fi1.positions}, kv_eager1, fi1.input_params);
   EXPECT_TRUE(torch::allclose(out1.hidden_states.to(torch::kFloat32),
                               eager1.hidden_states.to(torch::kFloat32),
                               /*rtol=*/1e-2,
                               /*atol=*/1e-2))
       << "Run 1: graph vs eager mismatch";
 
-  reset_sequences();
+  // Keep the first slots allocated so replay receives different cache indices.
   std::vector<std::vector<int32_t>> prompts_run2 = {
       {10, 20, 30, 40, 50, 60, 70, 80}, {11, 22}};
   auto batch2 =
@@ -983,10 +966,8 @@ TEST_F(AclGraphTaskUpdateTest,
       << "linear_state_ids (cache_indices) must differ between runs";
 
   auto out1_saved = out1.hidden_states.clone();
-  auto out2 = graph_exec->run({fi2.token_ids},
-                              {fi2.positions},
-                              kv_graph,
-                              {ModelParamsView(fi2.input_params)});
+  auto out2 = graph_exec->run(
+      {fi2.token_ids}, {fi2.positions}, kv_graph, fi2.input_params);
 
   EXPECT_FALSE(torch::allclose(out1_saved.to(torch::kFloat32),
                                out2.hidden_states.to(torch::kFloat32),
@@ -1026,14 +1007,14 @@ TEST_F(AclGraphTaskUpdateTest, CaptureReplayVsEagerSpecVerifyBranch) {
             static_cast<size_t>(kNumSequences));
 
   auto kv_eager = create_hybrid_kv_caches();
-  auto eager_out = model_->forward(
-      fi.token_ids, fi.positions, kv_eager, ModelParamsView(fi.input_params));
+  auto eager_out =
+      model_->forward(fi.token_ids, fi.positions, kv_eager, fi.input_params);
 
   auto kv_graph = create_hybrid_kv_caches();
   auto graph_exec = std::make_unique<npu::AclGraphExecutorImpl>(
       model_.get(), model_args_, *device_, options_);
-  auto graph_out = graph_exec->run(
-      fi.token_ids, fi.positions, kv_graph, ModelParamsView(fi.input_params));
+  auto graph_out =
+      graph_exec->run(fi.token_ids, fi.positions, kv_graph, fi.input_params);
 
   EXPECT_EQ(eager_out.hidden_states.sizes(), graph_out.hidden_states.sizes());
   EXPECT_TRUE(torch::allclose(eager_out.hidden_states.to(torch::kFloat32),
@@ -1078,7 +1059,7 @@ TEST_F(AclGraphTaskUpdateTest, SpecVerifyReplayWithAndWithoutFia) {
       graph_exec->run(forward_input.token_ids,
                       forward_input.positions,
                       kv_graph,
-                      ModelParamsView(forward_input.input_params));
+                      forward_input.input_params);
       ASSERT_TRUE(fia_model->saw_causal_conv_and_fia_graph_tasks());
       const torch::Tensor& captured_block_tables =
           fia_model->captured_spec_verify_block_tables();
@@ -1117,16 +1098,14 @@ TEST_F(AclGraphTaskUpdateTest, SpecVerifyReplayWithAndWithoutFia) {
         }
         graph_exec->prepare_static_mtp_graph_tasks(replay_signal,
                                                    signal_stream);
-        auto graph_out =
-            graph_exec->run(forward_input.token_ids,
-                            forward_input.positions,
-                            kv_graph,
-                            ModelParamsView(forward_input.input_params));
-        auto eager_out =
-            fia_model->forward(forward_input.token_ids,
-                               forward_input.positions,
-                               kv_eager,
-                               ModelParamsView(forward_input.input_params));
+        auto graph_out = graph_exec->run(forward_input.token_ids,
+                                         forward_input.positions,
+                                         kv_graph,
+                                         forward_input.input_params);
+        auto eager_out = fia_model->forward(forward_input.token_ids,
+                                            forward_input.positions,
+                                            kv_eager,
+                                            forward_input.input_params);
 
         EXPECT_TRUE(captured_block_tables.is_contiguous());
         EXPECT_EQ(captured_block_tables.data_ptr(),

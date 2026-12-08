@@ -20,7 +20,7 @@ limitations under the License.
 #include <utility>
 
 #include "core/transport/rpc_channel.h"
-#include "runtime/vlm_forward_params.h"
+#include "runtime/forward_params.h"
 #include "util/net.h"
 
 namespace xllm {
@@ -55,7 +55,7 @@ ShmChannel::ShmChannel(int32_t dp_group,
 }
 
 void ShmChannel::execute_llm_model_async(
-    const LlmForwardInput& input,
+    const ForwardInput& input,
     folly::Promise<std::optional<RawForwardOutput>>& promise,
     ForwardInputEncoding* encoding) {
   if (enable_shm_) {
@@ -110,7 +110,7 @@ void ShmChannel::execute_dit_model_async(
 }
 
 void ShmChannel::execute_vlm_model_async(
-    const VlmForwardInput& input,
+    const ForwardInput& input,
     folly::Promise<std::optional<RawForwardOutput>>& promise,
     ForwardInputEncoding* encoding) {
   if (enable_shm_) {

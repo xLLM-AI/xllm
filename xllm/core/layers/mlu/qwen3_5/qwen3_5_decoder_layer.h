@@ -22,7 +22,7 @@ limitations under the License.
 
 #include "core/kv_cache/storage/kv_cache.h"
 #include "framework/model/model_args.h"
-#include "framework/model/model_params_view.h"
+#include "framework/model/model_params.h"
 #include "framework/model_context/model_context.h"
 #include "framework/parallel_state/parallel_args.h"
 #include "framework/state_dict/state_dict.h"
@@ -49,7 +49,7 @@ class Qwen3_5DecoderLayerImpl final : public Qwen3HybridDecoderLayerModule {
                         torch::Tensor& positions,
                         const AttentionMetadata& attn_metadata,
                         KVCache& kv_cache,
-                        const ModelParamsView& input_params,
+                        const ModelParams& input_params,
                         const torch::Tensor& mrope_cos_sin = {}) override;
 
  private:
@@ -58,7 +58,7 @@ class Qwen3_5DecoderLayerImpl final : public Qwen3HybridDecoderLayerModule {
       torch::Tensor& input,
       std::optional<torch::Tensor>& residual);
 
-  torch::Tensor run_moe(torch::Tensor x, const ModelParamsView& input_params);
+  torch::Tensor run_moe(torch::Tensor x, const ModelParams& input_params);
 
   std::string layer_type_;
   Qwen3_5Attention full_attention_{nullptr};

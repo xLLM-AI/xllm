@@ -20,7 +20,7 @@ limitations under the License.
 #include <variant>
 
 #include "absl/container/inlined_vector.h"
-#include "core/framework/model/model_params_view.h"
+#include "core/framework/model/model_params.h"
 #include "core/runtime/options.h"
 
 namespace xllm::mlu {
@@ -89,7 +89,7 @@ class MluGraphPlanner final {
  public:
   explicit MluGraphPlanner(GraphPlannerConfig config);
 
-  GraphDecision plan(int64_t tokens, const ModelParamsView& params) const;
+  GraphDecision plan(int64_t tokens, const ModelParams& params) const;
 
  private:
   GraphPlannerConfig config_;

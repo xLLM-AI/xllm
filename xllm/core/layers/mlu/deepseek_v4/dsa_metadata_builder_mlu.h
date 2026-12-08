@@ -21,7 +21,7 @@ limitations under the License.
 #include <vector>
 
 namespace xllm {
-class ModelParamsView;
+class ModelParams;
 struct DSACacheInfo;
 struct DSAGroupInfo;
 
@@ -34,7 +34,7 @@ struct DSAMetadata;
 class DSAMetadataBuilderMlu final {
  public:
   static AttentionMetadata build(
-      const ModelParamsView& params,
+      const ModelParams& params,
       const torch::Tensor& positions,
       const std::vector<std::vector<DSACacheInfo>>& caches_info,
       const std::vector<DSAGroupInfo>& group_infos,
@@ -43,7 +43,7 @@ class DSAMetadataBuilderMlu final {
  private:
   // Build DSA-specific fields into dsa_metadata.
   static void build_dsa_fields(
-      const ModelParamsView& params,
+      const ModelParams& params,
       const AttentionMetadata& attn_metadata,
       const torch::Tensor& positions,
       const std::vector<std::vector<DSACacheInfo>>& caches_info,

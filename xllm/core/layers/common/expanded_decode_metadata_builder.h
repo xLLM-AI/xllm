@@ -20,28 +20,27 @@ limitations under the License.
 #include "core/layers/common/attention_metadata.h"
 
 namespace xllm {
-class ModelParamsView;
+class ModelParams;
 
 namespace layer {
 
 class ExpandedDecodeMetadataBuilder final {
  public:
   template <typename Source>
-  static void populate(ModelParamsView target,
+  static void populate(ModelParams& target,
                        const Source& source,
                        int32_t block_size);
 
-  static void populate_expanded_layout(ModelParamsView target,
-                                       int32_t block_size);
+  static void populate_expanded_layout(ModelParams& target, int32_t block_size);
 
-  static void reset_expanded_decode_metadata(ModelParamsView target);
+  static void reset_expanded_decode_metadata(ModelParams& target);
 
-  static bool update_expanded_decode_host_metadata(ModelParamsView target);
+  static bool update_expanded_decode_host_metadata(ModelParams& target);
 
-  static void update_expanded_decode_metadata(ModelParamsView target,
+  static void update_expanded_decode_metadata(ModelParams& target,
                                               int32_t block_size);
 
-  static ExpandedDecodeMetadata build(const ModelParamsView& params);
+  static ExpandedDecodeMetadata build(const ModelParams& params);
 };
 
 }  // namespace layer

@@ -26,27 +26,24 @@ limitations under the License.
 #include "core/framework/sampling/sampler.h"
 #include "core/framework/sampling/sampling_params.h"
 #include "core/util/tensor_helper.h"
+#include "runtime/forward_params.h"
 #include "runtime/llm_worker_impl.h"
-#include "runtime/vlm_forward_params.h"
 #include "util/timer.h"
 #include "util/utils.h"
 
 namespace xllm {
 
-template <typename TargetInput>
-torch::Tensor DSparkWorkerImpl<TargetInput>::build_draft_logits_indices(
+torch::Tensor DSparkWorkerImpl::build_draft_logits_indices(
     int32_t num_reqs) const {
   const int64_t num_logits =
       static_cast<int64_t>(num_reqs) * options_.num_speculative_tokens();
   return arange_indices(num_logits, device_);
 }
 
-template <typename TargetInput>
-std::pair<torch::Tensor, torch::Tensor>
-DSparkWorkerImpl<TargetInput>::run_decode_draft(
-    const TargetInput& input,
-    TargetInput& validate_input,
-    LlmForwardInput& draft_forward_input) {
+std::pair<torch::Tensor, torch::Tensor> DSparkWorkerImpl::run_decode_draft(
+    const ForwardInput& input,
+    ForwardInput& validate_input,
+    ForwardInput& draft_forward_input) {
   Timer draft_timer;
 
   auto query_input = make_draft_query_input(input);
@@ -118,8 +115,5 @@ DSparkWorkerImpl<TargetInput>::run_decode_draft(
               draft_timer.elapsed_seconds());
   return {std::move(token_ids), std::move(draft_logits)};
 }
-
-template class DSparkWorkerImpl<LlmForwardInput>;
-template class DSparkWorkerImpl<VlmForwardInput>;
 
 }  // namespace xllm

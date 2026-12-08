@@ -152,7 +152,7 @@ TEST_F(WorkerHierarchyKVTransferTest, RequiredRestoreRejectsMissingManager) {
                              device_->unwrap(),
                              make_runtime_options(/*host_blocks_factor=*/0.0),
                              model_args);
-  LlmModelParams params;
+  ModelParams params;
   params.meta.batch_id = 91;
   worker.set_hierarchy_layer_synchronizer(params);
   EXPECT_EQ(params.parallel.layer_wise_load_synchronizer, nullptr);

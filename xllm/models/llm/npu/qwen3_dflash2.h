@@ -243,7 +243,7 @@ class DFlash2Qwen3ModelImpl final
   ModelOutput forward(torch::Tensor tokens,
                       torch::Tensor positions,
                       std::vector<KVCache>& kv_caches,
-                      const ModelParamsView& input_params) override {
+                      const ModelParams& input_params) override {
     auto local_params = input_params.clone();
     if (!local_params.attn_metadata) {
       auto metadata = std::make_shared<layer::AttentionMetadata>(
@@ -344,7 +344,7 @@ class DFlash2Qwen3ModelImpl final
                                const torch::Tensor& positions,
                                const torch::Tensor& device_cache_slots,
                                std::vector<KVCache>& kv_caches,
-                               const ModelParamsView& input_params) {
+                               const ModelParams& input_params) {
     const int64_t num_layers = static_cast<int64_t>(layers_.size());
     CHECK_EQ(static_cast<int64_t>(kv_caches.size()), num_layers);
     CHECK_EQ(device_cache_slots.numel(), target_hidden.size(0));
@@ -444,7 +444,7 @@ class DFlash2Qwen3ForCausalLMImpl final
                                const torch::Tensor& positions,
                                const torch::Tensor& device_cache_slots,
                                std::vector<KVCache>& kv_caches,
-                               const ModelParamsView& input_params) {
+                               const ModelParams& input_params) {
     return model_->write_context_kv(
         target_hidden, positions, device_cache_slots, kv_caches, input_params);
   }

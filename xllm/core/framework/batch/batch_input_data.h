@@ -21,7 +21,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/framework/batch/batch_forward_type.h"
-#include "core/framework/model/model_params_view.h"
+#include "core/framework/model/model_params.h"
 #include "core/framework/multimodal/mm_data.h"
 #include "core/framework/request/sequence.h"
 
@@ -38,6 +38,7 @@ struct ForwardInputOptions {
   bool build_execution_batch = false;
   bool enable_json_object_output = true;
   bool build_eplb_decode_token_mask = false;
+  bool is_multimodal = false;
 };
 
 // Non-owning per-forward view. Its sequence plan, owning batch and requests

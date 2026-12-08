@@ -28,14 +28,13 @@ limitations under the License.
 #include <numeric>
 #include <span>
 #include <thread>
-#include <type_traits>
 #include <utility>
 #include <vector>
 
 #include "core/common/metrics.h"
 #include "core/framework/batch/shared_kv_mapping_tracker.h"
 #include "core/framework/model/model_args.h"
-#include "core/framework/model/model_params_view.h"
+#include "core/framework/model/model_params.h"
 #include "core/framework/multimodal/mm_visitor.h"
 #include "core/framework/request/sequence.h"
 #include "core/framework/sampling/sampling_params.h"
@@ -650,8 +649,7 @@ void ForwardInputBuilder::setup_kv_cache_info(Sequence* sequence,
   state.block_tables_vec.emplace_back(std::move(block_ids));
 }
 
-template <typename Input>
-Input ForwardInputBuilder::build_forward_input() {
+ForwardInput ForwardInputBuilder::build_forward_input() {
   const auto sequence_count = static_cast<int32_t>(sequences_.size());
   if (use_multithread_) {
     process_sequences_multithreaded();
@@ -676,7 +674,7 @@ Input ForwardInputBuilder::build_forward_input() {
         << "EPLB decode mask must align with flattened tokens.";
   }
 
-  Input forward_input;
+  ForwardInput forward_input(options_.is_multimodal);
 
   forward_input.token_ids = make_cpu_tensor(state_.flatten_tokens_vec);
   forward_input.token_ids_host = forward_input.token_ids;
@@ -748,12 +746,12 @@ Input ForwardInputBuilder::build_forward_input() {
       make_cpu_tensor(state_.paged_kv_last_page_len);
 #endif
 
-  if constexpr (std::is_same_v<Input, VlmForwardInput>) {
+  if (options_.is_multimodal) {
     std::vector<MMData> batch_mm_data_vec = mm_data_vec_;
     batch_mm_data_vec.insert(batch_mm_data_vec.end(),
                              state_.scheduled_mm_data_vec.begin(),
                              state_.scheduled_mm_data_vec.end());
-    input_params.multimodal.mm_data.batch(batch_mm_data_vec);
+    input_params.multimodal->mm_data.batch(batch_mm_data_vec);
   }
 
   util::pad_2d_vector(state_.block_tables_vec, /*pad_value=*/0);
@@ -849,10 +847,5 @@ Input ForwardInputBuilder::build_forward_input() {
 
   return forward_input;
 }
-
-template LlmForwardInput
-ForwardInputBuilder::build_forward_input<LlmForwardInput>();
-template VlmForwardInput
-ForwardInputBuilder::build_forward_input<VlmForwardInput>();
 
 }  // namespace xllm

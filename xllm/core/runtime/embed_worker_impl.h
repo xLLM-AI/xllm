@@ -22,7 +22,7 @@ limitations under the License.
 #include "forward_params.h"
 #include "framework/model/causal_lm.h"
 #include "framework/model/model_args.h"
-#include "framework/model/model_params_view.h"
+#include "framework/model/model_params.h"
 #include "framework/quantization/quant_args.h"
 #include "framework/state_dict/state_dict.h"
 #include "options.h"
@@ -41,7 +41,7 @@ class EmbedWorkerImpl : public WorkerImpl {
   // initialize model, cache manager. blocking call
   bool init_model(ModelContext& context) override;
 
-  std::optional<ForwardOutput> step(const LlmForwardInput& input) override;
+  std::optional<ForwardOutput> step(const ForwardInput& input) override;
 };
 
 }  // namespace xllm

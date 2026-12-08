@@ -25,7 +25,7 @@ limitations under the License.
 
 #include "core/framework/speculative/mtp_async_state.h"
 #include "core/layers/common/expanded_decode_metadata_builder.h"
-#include "core/runtime/vlm_forward_params.h"
+#include "core/runtime/forward_params.h"
 
 namespace xllm::mtp_async {
 namespace {
@@ -56,7 +56,7 @@ torch::Tensor build_shared_cache_slots(const torch::Tensor& shared_block_tables,
 }
 }  // namespace
 
-void prepare_draft_prefix_from_target(LlmForwardInput& draft_input,
+void prepare_draft_prefix_from_target(ForwardInput& draft_input,
                                       const torch::Tensor& accepted_tokens,
                                       const torch::Tensor& target_hidden,
                                       const torch::Tensor& base_positions,
@@ -152,7 +152,7 @@ void prepare_draft_prefix_from_target(LlmForwardInput& draft_input,
 
 template <typename Source>
 void prepare_next_draft_from_accepted_state(
-    LlmForwardInput& draft_input,
+    ForwardInput& draft_input,
     const Source& block_table_source,
     const torch::Tensor& accepted_tokens,
     const torch::Tensor& accepted_embeddings,
@@ -192,7 +192,7 @@ void prepare_next_draft_from_accepted_state(
       }
       if (rebuild_expanded_decode_metadata) {
         layer::ExpandedDecodeMetadataBuilder::populate(
-            ModelParamsView(draft_input.input_params),
+            draft_input.input_params,
             block_table_source.input_params,
             block_size);
       }
@@ -254,24 +254,13 @@ void prepare_next_draft_from_accepted_state(
 #if defined(USE_NPU)
   if (rebuild_expanded_decode_metadata) {
     layer::ExpandedDecodeMetadataBuilder::populate(
-        ModelParamsView(draft_input.input_params),
-        block_table_source.input_params,
-        block_size);
+        draft_input.input_params, block_table_source.input_params, block_size);
   }
 #endif
 }
 
-template void prepare_next_draft_from_accepted_state(LlmForwardInput&,
-                                                     const LlmForwardInput&,
-                                                     const torch::Tensor&,
-                                                     const torch::Tensor&,
-                                                     const torch::Tensor&,
-                                                     const torch::Tensor&,
-                                                     const torch::Tensor&,
-                                                     bool,
-                                                     int32_t);
-template void prepare_next_draft_from_accepted_state(LlmForwardInput&,
-                                                     const VlmForwardInput&,
+template void prepare_next_draft_from_accepted_state(ForwardInput&,
+                                                     const ForwardInput&,
                                                      const torch::Tensor&,
                                                      const torch::Tensor&,
                                                      const torch::Tensor&,

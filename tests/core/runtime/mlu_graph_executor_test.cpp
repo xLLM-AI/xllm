@@ -30,7 +30,7 @@ limitations under the License.
 #include "core/framework/config/execution_config.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/model/model_output.h"
-#include "core/framework/model/model_params_view.h"
+#include "core/framework/model/model_params.h"
 #include "core/kv_cache/storage/kv_cache.h"
 #include "core/runtime/mlu_graph_planner.h"
 #include "mlu_graph_executor_impl.h"
@@ -128,7 +128,7 @@ class MockCausalLM : public CausalLM {
   ModelOutput forward(const torch::Tensor& tokens,
                       const torch::Tensor& positions,
                       std::vector<KVCache>& kv_caches,
-                      const ModelParamsView& params) override {
+                      const ModelParams& params) override {
     (void)tokens;
     (void)positions;
     (void)kv_caches;
@@ -197,7 +197,7 @@ class MluGraphExecutorTest : public ::testing::Test {
     rebuild_impl();
   }
 
-  LlmForwardInput prepare_inputs(int32_t batch_size, uint64_t seed) {
+  ForwardInput prepare_inputs(int32_t batch_size, uint64_t seed) {
     Device device(tensor_options_.device());
     device.set_seed(seed);
     const int64_t max_seq_len = model_args_.max_position_embeddings();
@@ -218,7 +218,7 @@ class MluGraphExecutorTest : public ::testing::Test {
     auto input_embedding =
         torch::randn({batch_size, model_args_.hidden_size()}, tensor_options_) *
         0.1;
-    LlmModelParams input_params;
+    ModelParams input_params;
     input_params.meta.batch_forward_type = BatchForwardType::DECODE;
     input_params.meta.num_sequences = batch_size;
     input_params.meta.kv_max_seq_len = 1;
@@ -234,7 +234,7 @@ class MluGraphExecutorTest : public ::testing::Test {
     input_params.embedding.input_embedding = input_embedding;
 
     kv_caches_.resize(batch_size);
-    LlmForwardInput input;
+    ForwardInput input;
     input.token_ids = token_ids;
     input.positions = positions;
     input.input_params = std::move(input_params);
@@ -264,25 +264,22 @@ TEST_F(MluGraphExecutorTest, DifferentBatchSizes) {
   const std::vector<uint32_t> batch_sizes = {1, 3, 13, 21, 65};
   for (auto batch_size : batch_sizes) {
     auto forward_input = prepare_inputs(batch_size, 1);
-    auto eager_model_output =
-        base_impl_->run({forward_input.token_ids},
-                        {forward_input.positions},
-                        kv_caches_,
-                        {ModelParamsView(forward_input.input_params)});
+    auto eager_model_output = base_impl_->run({forward_input.token_ids},
+                                              {forward_input.positions},
+                                              kv_caches_,
+                                              forward_input.input_params);
     auto eager_output = eager_model_output.hidden_states;
 
-    auto graph_model_output =
-        impl_->run({forward_input.token_ids},
-                   {forward_input.positions},
-                   kv_caches_,
-                   {ModelParamsView(forward_input.input_params)});
+    auto graph_model_output = impl_->run({forward_input.token_ids},
+                                         {forward_input.positions},
+                                         kv_caches_,
+                                         forward_input.input_params);
     auto graph_output = graph_model_output.hidden_states;
 
-    auto replay_model_output =
-        impl_->run({forward_input.token_ids},
-                   {forward_input.positions},
-                   kv_caches_,
-                   {ModelParamsView(forward_input.input_params)});
+    auto replay_model_output = impl_->run({forward_input.token_ids},
+                                          {forward_input.positions},
+                                          kv_caches_,
+                                          forward_input.input_params);
     auto replay_output = replay_model_output.hidden_states;
 
     CHECK_EQ(eager_output.sizes(), graph_output.sizes());
@@ -299,18 +296,16 @@ TEST_F(MluGraphExecutorTest, MluGraphExecutorVsBaseExecutorImplMultipleRuns) {
   int32_t batch_size = 5;
   int32_t seed = 42;
   auto forward_input = prepare_inputs(batch_size, seed);
-  auto eager_model_output =
-      base_impl_->run({forward_input.token_ids},
-                      {forward_input.positions},
-                      kv_caches_,
-                      {ModelParamsView(forward_input.input_params)});
+  auto eager_model_output = base_impl_->run({forward_input.token_ids},
+                                            {forward_input.positions},
+                                            kv_caches_,
+                                            forward_input.input_params);
   auto eager_output = eager_model_output.hidden_states;
 
-  auto graph_model_output =
-      impl_->run({forward_input.token_ids},
-                 {forward_input.positions},
-                 kv_caches_,
-                 {ModelParamsView(forward_input.input_params)});
+  auto graph_model_output = impl_->run({forward_input.token_ids},
+                                       {forward_input.positions},
+                                       kv_caches_,
+                                       forward_input.input_params);
   auto graph_output = graph_model_output.hidden_states;
 
   CHECK_EQ(eager_output.sizes(), graph_output.sizes());
@@ -329,18 +324,16 @@ TEST_F(MluGraphExecutorTest, MluGraphExecutorVsBaseExecutorImplMultipleRuns) {
       1e-6));
 
   for (int i = 0; i < num_runs; ++i) {
-    auto base_model_output =
-        base_impl_->run({base_forward_input.token_ids},
-                        {base_forward_input.positions},
-                        kv_caches_,
-                        {ModelParamsView(base_forward_input.input_params)});
+    auto base_model_output = base_impl_->run({base_forward_input.token_ids},
+                                             {base_forward_input.positions},
+                                             kv_caches_,
+                                             base_forward_input.input_params);
     auto base_output = base_model_output.hidden_states;
 
-    auto replay_model_output =
-        impl_->run({replay_forward_input.token_ids},
-                   {replay_forward_input.positions},
-                   kv_caches_,
-                   {ModelParamsView(replay_forward_input.input_params)});
+    auto replay_model_output = impl_->run({replay_forward_input.token_ids},
+                                          {replay_forward_input.positions},
+                                          kv_caches_,
+                                          replay_forward_input.input_params);
     auto replay_output = replay_model_output.hidden_states;
     base_forward_input.input_params.embedding.input_embedding = base_output;
     replay_forward_input.input_params.embedding.input_embedding = replay_output;
@@ -363,27 +356,24 @@ TEST_F(MluGraphExecutorTest, DraftDecodeFallsBackToEager) {
   const uint64_t seed = 7;
   auto forward_input = prepare_inputs(batch_size, seed);
 
-  auto eager_model_output =
-      base_impl_->run({forward_input.token_ids},
-                      {forward_input.positions},
-                      kv_caches_,
-                      {ModelParamsView(forward_input.input_params)});
+  auto eager_model_output = base_impl_->run({forward_input.token_ids},
+                                            {forward_input.positions},
+                                            kv_caches_,
+                                            forward_input.input_params);
   auto eager_output = eager_model_output.hidden_states;
 
-  auto first_impl_output =
-      impl_
-          ->run({forward_input.token_ids},
-                {forward_input.positions},
-                kv_caches_,
-                {ModelParamsView(forward_input.input_params)})
-          .hidden_states;
-  auto second_impl_output =
-      impl_
-          ->run({forward_input.token_ids},
-                {forward_input.positions},
-                kv_caches_,
-                {ModelParamsView(forward_input.input_params)})
-          .hidden_states;
+  auto first_impl_output = impl_
+                               ->run({forward_input.token_ids},
+                                     {forward_input.positions},
+                                     kv_caches_,
+                                     forward_input.input_params)
+                               .hidden_states;
+  auto second_impl_output = impl_
+                                ->run({forward_input.token_ids},
+                                      {forward_input.positions},
+                                      kv_caches_,
+                                      forward_input.input_params)
+                                .hidden_states;
 
   torch_mlu::synchronize();
   EXPECT_TRUE(torch::allclose(eager_output, first_impl_output, 1e-5, 1e-6));
@@ -402,11 +392,10 @@ TEST_F(MluGraphExecutorTest, DraftEagerDoesNotExposeAuxWhenDisabled) {
   const uint64_t seed = 17;
   auto forward_input = prepare_inputs(batch_size, seed);
 
-  ModelOutput output =
-      impl_->run({forward_input.token_ids},
-                 {forward_input.positions},
-                 kv_caches_,
-                 {ModelParamsView(forward_input.input_params)});
+  ModelOutput output = impl_->run({forward_input.token_ids},
+                                  {forward_input.positions},
+                                  kv_caches_,
+                                  forward_input.input_params);
 
   EXPECT_FALSE(output.aux_hidden_states.defined());
   EXPECT_EQ(model_->forward_cnt(), 1);
@@ -429,11 +418,10 @@ TEST_F(MluGraphExecutorTest, DraftEagerPreservesTypedTopkWhenAuxIsDisabled) {
   const uint64_t seed = 23;
   auto forward_input = prepare_inputs(batch_size, seed);
 
-  ModelOutput output =
-      impl_->run({forward_input.token_ids},
-                 {forward_input.positions},
-                 kv_caches_,
-                 {ModelParamsView(forward_input.input_params)});
+  ModelOutput output = impl_->run({forward_input.token_ids},
+                                  {forward_input.positions},
+                                  kv_caches_,
+                                  forward_input.input_params);
 
   EXPECT_EQ(output.mtp_topk_state.get(), expected_state.get());
   EXPECT_FALSE(output.aux_hidden_states.defined());
@@ -448,20 +436,18 @@ TEST_F(MluGraphExecutorTest, TargetDecodeCapturesThenReplays) {
   const uint64_t seed = 11;
   auto forward_input = prepare_inputs(batch_size, seed);
 
-  auto first_impl_output =
-      impl_
-          ->run({forward_input.token_ids},
-                {forward_input.positions},
-                kv_caches_,
-                {ModelParamsView(forward_input.input_params)})
-          .hidden_states;
-  auto second_impl_output =
-      impl_
-          ->run({forward_input.token_ids},
-                {forward_input.positions},
-                kv_caches_,
-                {ModelParamsView(forward_input.input_params)})
-          .hidden_states;
+  auto first_impl_output = impl_
+                               ->run({forward_input.token_ids},
+                                     {forward_input.positions},
+                                     kv_caches_,
+                                     forward_input.input_params)
+                               .hidden_states;
+  auto second_impl_output = impl_
+                                ->run({forward_input.token_ids},
+                                      {forward_input.positions},
+                                      kv_caches_,
+                                      forward_input.input_params)
+                                .hidden_states;
 
   torch_mlu::synchronize();
   EXPECT_TRUE(
@@ -483,15 +469,14 @@ TEST_F(MluGraphExecutorTest, SpecVerifyFallsBackAndNonSpecStillCaptures) {
                                ->run({spec_input.token_ids},
                                      {spec_input.positions},
                                      kv_caches_,
-                                     {ModelParamsView(spec_input.input_params)})
+                                     spec_input.input_params)
                                .hidden_states;
-  auto second_spec_output =
-      impl_
-          ->run({spec_input.token_ids},
-                {spec_input.positions},
-                kv_caches_,
-                {ModelParamsView(spec_input.input_params)})
-          .hidden_states;
+  auto second_spec_output = impl_
+                                ->run({spec_input.token_ids},
+                                      {spec_input.positions},
+                                      kv_caches_,
+                                      spec_input.input_params)
+                                .hidden_states;
 
   torch_mlu::synchronize();
   EXPECT_TRUE(
@@ -499,20 +484,18 @@ TEST_F(MluGraphExecutorTest, SpecVerifyFallsBackAndNonSpecStillCaptures) {
   EXPECT_EQ(model_->forward_cnt(), start_cnt + 2);
 
   auto decode_input = prepare_inputs(batch_size, /*seed=*/14);
-  auto first_decode_output =
-      impl_
-          ->run({decode_input.token_ids},
-                {decode_input.positions},
-                kv_caches_,
-                {ModelParamsView(decode_input.input_params)})
-          .hidden_states;
-  auto second_decode_output =
-      impl_
-          ->run({decode_input.token_ids},
-                {decode_input.positions},
-                kv_caches_,
-                {ModelParamsView(decode_input.input_params)})
-          .hidden_states;
+  auto first_decode_output = impl_
+                                 ->run({decode_input.token_ids},
+                                       {decode_input.positions},
+                                       kv_caches_,
+                                       decode_input.input_params)
+                                 .hidden_states;
+  auto second_decode_output = impl_
+                                  ->run({decode_input.token_ids},
+                                        {decode_input.positions},
+                                        kv_caches_,
+                                        decode_input.input_params)
+                                  .hidden_states;
 
   torch_mlu::synchronize();
   EXPECT_TRUE(
@@ -537,13 +520,13 @@ TEST_F(MluGraphExecutorTest, LargeDecodeBucketCapturesThenReplays) {
                           ->run({forward_input.token_ids},
                                 {forward_input.positions},
                                 kv_caches_,
-                                {ModelParamsView(forward_input.input_params)})
+                                forward_input.input_params)
                           .hidden_states;
   auto second_output = impl_
                            ->run({forward_input.token_ids},
                                  {forward_input.positions},
                                  kv_caches_,
-                                 {ModelParamsView(forward_input.input_params)})
+                                 forward_input.input_params)
                            .hidden_states;
 
   torch_mlu::synchronize();
@@ -571,15 +554,14 @@ TEST_F(MluGraphExecutorTest, RoundedBucketRespectsInstanceTokenLimit) {
                             ->run({forward_input.token_ids},
                                   {forward_input.positions},
                                   kv_caches_,
-                                  {ModelParamsView(forward_input.input_params)})
+                                  forward_input.input_params)
                             .hidden_states;
-    auto second_output =
-        impl_
-            ->run({forward_input.token_ids},
-                  {forward_input.positions},
-                  kv_caches_,
-                  {ModelParamsView(forward_input.input_params)})
-            .hidden_states;
+    auto second_output = impl_
+                             ->run({forward_input.token_ids},
+                                   {forward_input.positions},
+                                   kv_caches_,
+                                   forward_input.input_params)
+                             .hidden_states;
 
     torch_mlu::synchronize();
     EXPECT_TRUE(torch::allclose(first_output, second_output, 1e-5, 1e-6));
@@ -606,13 +588,13 @@ TEST_F(MluGraphExecutorTest, OverPersistentGraphRowCapacityFallsBackToEager) {
                           ->run({forward_input.token_ids},
                                 {forward_input.positions},
                                 kv_caches_,
-                                {ModelParamsView(forward_input.input_params)})
+                                forward_input.input_params)
                           .hidden_states;
   auto second_output = impl_
                            ->run({forward_input.token_ids},
                                  {forward_input.positions},
                                  kv_caches_,
-                                 {ModelParamsView(forward_input.input_params)})
+                                 forward_input.input_params)
                            .hidden_states;
 
   torch_mlu::synchronize();
@@ -625,7 +607,7 @@ TEST_F(MluGraphExecutorTest, LinearStatePaddingTailUsesPaddingId) {
   ::xllm::mlu::GraphPersistentParam param(
       model_args_, tensor_options_.device(), options_);
 
-  LlmForwardInput first_input = prepare_inputs(/*batch_size=*/4, /*seed=*/83);
+  ForwardInput first_input = prepare_inputs(/*batch_size=*/4, /*seed=*/83);
   first_input.input_params.embedding.linear_state_ids = {10, 20, 30, 40};
   first_input.input_params.embedding.linear_state_indices =
       torch::tensor(first_input.input_params.embedding.linear_state_ids,
@@ -635,16 +617,15 @@ TEST_F(MluGraphExecutorTest, LinearStatePaddingTailUsesPaddingId) {
   first_plan.layout.num_reqs = 4;
   first_plan.layout.padded_num_reqs = 4;
   first_plan.layout.padded_num_tokens = 4;
-  ModelParamsView graph_params =
-      ModelParamsView(first_input.input_params).clone();
+  ModelParams graph_params = first_input.input_params.clone();
   param.bind_buffers(graph_params, first_plan);
   param.update_input_buffer(first_input.token_ids,
                             first_input.positions,
-                            ModelParamsView(first_input.input_params),
+                            first_input.input_params,
                             graph_params,
                             first_plan);
 
-  LlmForwardInput second_input = prepare_inputs(/*batch_size=*/3, /*seed=*/89);
+  ForwardInput second_input = prepare_inputs(/*batch_size=*/3, /*seed=*/89);
   second_input.input_params.embedding.linear_state_ids = {11, 21, 31};
   second_input.input_params.embedding.linear_state_indices =
       torch::tensor(second_input.input_params.embedding.linear_state_ids,
@@ -654,7 +635,7 @@ TEST_F(MluGraphExecutorTest, LinearStatePaddingTailUsesPaddingId) {
   second_plan.layout.num_reqs = 3;
   param.update_input_buffer(second_input.token_ids,
                             second_input.positions,
-                            ModelParamsView(second_input.input_params),
+                            second_input.input_params,
                             graph_params,
                             second_plan);
 
@@ -676,28 +657,25 @@ TEST_F(MluGraphExecutorTest, PrefillThenDecodeCapturesAndReplays) {
   prefill_input.input_params.meta.batch_forward_type =
       BatchForwardType::PREFILL;
 
-  ModelOutput prefill_output =
-      impl_->run({prefill_input.token_ids},
-                 {prefill_input.positions},
-                 kv_caches_,
-                 {ModelParamsView(prefill_input.input_params)});
+  ModelOutput prefill_output = impl_->run({prefill_input.token_ids},
+                                          {prefill_input.positions},
+                                          kv_caches_,
+                                          prefill_input.input_params);
 
   const uint64_t decode_seed = 29;
   auto decode_input = prepare_inputs(batch_size, decode_seed);
-  auto first_decode_output =
-      impl_
-          ->run({decode_input.token_ids},
-                {decode_input.positions},
-                kv_caches_,
-                {ModelParamsView(decode_input.input_params)})
-          .hidden_states;
-  auto second_decode_output =
-      impl_
-          ->run({decode_input.token_ids},
-                {decode_input.positions},
-                kv_caches_,
-                {ModelParamsView(decode_input.input_params)})
-          .hidden_states;
+  auto first_decode_output = impl_
+                                 ->run({decode_input.token_ids},
+                                       {decode_input.positions},
+                                       kv_caches_,
+                                       decode_input.input_params)
+                                 .hidden_states;
+  auto second_decode_output = impl_
+                                  ->run({decode_input.token_ids},
+                                        {decode_input.positions},
+                                        kv_caches_,
+                                        decode_input.input_params)
+                                  .hidden_states;
 
   torch_mlu::synchronize();
   EXPECT_TRUE(prefill_output.hidden_states.defined());
@@ -720,13 +698,13 @@ TEST_F(MluGraphExecutorTest, EqualDpDecodePadsToTpGraphSize) {
                           ->run({forward_input.token_ids},
                                 {forward_input.positions},
                                 kv_caches_,
-                                {ModelParamsView(forward_input.input_params)})
+                                forward_input.input_params)
                           .hidden_states;
   auto second_output = impl_
                            ->run({forward_input.token_ids},
                                  {forward_input.positions},
                                  kv_caches_,
-                                 {ModelParamsView(forward_input.input_params)})
+                                 forward_input.input_params)
                            .hidden_states;
 
   torch_mlu::synchronize();
@@ -750,13 +728,13 @@ TEST_F(MluGraphExecutorTest, UnevenDpDecodePadsToTpGraphSize) {
                           ->run({forward_input.token_ids},
                                 {forward_input.positions},
                                 kv_caches_,
-                                {ModelParamsView(forward_input.input_params)})
+                                forward_input.input_params)
                           .hidden_states;
   auto second_output = impl_
                            ->run({forward_input.token_ids},
                                  {forward_input.positions},
                                  kv_caches_,
-                                 {ModelParamsView(forward_input.input_params)})
+                                 forward_input.input_params)
                            .hidden_states;
 
   torch_mlu::synchronize();
@@ -781,13 +759,13 @@ TEST_F(MluGraphExecutorTest, MtpSeqLensCapacityUsesSpecFactor) {
                           ->run({forward_input.token_ids},
                                 {forward_input.positions},
                                 kv_caches_,
-                                {ModelParamsView(forward_input.input_params)})
+                                forward_input.input_params)
                           .hidden_states;
   auto second_output = impl_
                            ->run({forward_input.token_ids},
                                  {forward_input.positions},
                                  kv_caches_,
-                                 {ModelParamsView(forward_input.input_params)})
+                                 forward_input.input_params)
                            .hidden_states;
 
   torch_mlu::synchronize();
@@ -807,16 +785,14 @@ TEST_F(MluGraphExecutorTest, MtpSeqLensCapacityIncludesGraphPadding) {
   auto forward_input = prepare_inputs(/*batch_size=*/24, /*seed=*/73);
 
   EXPECT_NO_THROW({
-    ModelOutput first_output =
-        impl_->run({forward_input.token_ids},
-                   {forward_input.positions},
-                   kv_caches_,
-                   {ModelParamsView(forward_input.input_params)});
-    ModelOutput second_output =
-        impl_->run({forward_input.token_ids},
-                   {forward_input.positions},
-                   kv_caches_,
-                   {ModelParamsView(forward_input.input_params)});
+    ModelOutput first_output = impl_->run({forward_input.token_ids},
+                                          {forward_input.positions},
+                                          kv_caches_,
+                                          forward_input.input_params);
+    ModelOutput second_output = impl_->run({forward_input.token_ids},
+                                           {forward_input.positions},
+                                           kv_caches_,
+                                           forward_input.input_params);
 
     torch_mlu::synchronize();
     EXPECT_TRUE(torch::allclose(
@@ -839,13 +815,13 @@ TEST_F(MluGraphExecutorTest, DpDummyFallsBackToEager) {
                           ->run({forward_input.token_ids},
                                 {forward_input.positions},
                                 kv_caches_,
-                                {ModelParamsView(forward_input.input_params)})
+                                forward_input.input_params)
                           .hidden_states;
   auto second_output = impl_
                            ->run({forward_input.token_ids},
                                  {forward_input.positions},
                                  kv_caches_,
-                                 {ModelParamsView(forward_input.input_params)})
+                                 forward_input.input_params)
                            .hidden_states;
 
   torch_mlu::synchronize();
@@ -869,13 +845,13 @@ TEST_F(MluGraphExecutorTest, DpUnevenDecodeFallsBackToEager) {
                           ->run({forward_input.token_ids},
                                 {forward_input.positions},
                                 kv_caches_,
-                                {ModelParamsView(forward_input.input_params)})
+                                forward_input.input_params)
                           .hidden_states;
   auto second_output = impl_
                            ->run({forward_input.token_ids},
                                  {forward_input.positions},
                                  kv_caches_,
-                                 {ModelParamsView(forward_input.input_params)})
+                                 forward_input.input_params)
                            .hidden_states;
 
   torch_mlu::synchronize();
@@ -896,7 +872,7 @@ TEST_F(MluGraphExecutorTest, DpDummyDoesNotPoisonGraphCache) {
   impl_->run({dummy_input.token_ids},
              {dummy_input.positions},
              kv_caches_,
-             {ModelParamsView(dummy_input.input_params)});
+             dummy_input.input_params);
 
   auto decode_input = prepare_inputs(batch_size, 41);
   decode_input.input_params.parallel.dp_global_token_nums = {batch_size,
@@ -907,13 +883,13 @@ TEST_F(MluGraphExecutorTest, DpDummyDoesNotPoisonGraphCache) {
                           ->run({decode_input.token_ids},
                                 {decode_input.positions},
                                 kv_caches_,
-                                {ModelParamsView(decode_input.input_params)})
+                                decode_input.input_params)
                           .hidden_states;
   auto second_decode = impl_
                            ->run({decode_input.token_ids},
                                  {decode_input.positions},
                                  kv_caches_,
-                                 {ModelParamsView(decode_input.input_params)})
+                                 decode_input.input_params)
                            .hidden_states;
 
   torch_mlu::synchronize();
@@ -936,7 +912,7 @@ TEST_F(MluGraphExecutorTest, DpUnevenDecodeDoesNotPoisonGraphCache) {
   impl_->run({uneven_input.token_ids},
              {uneven_input.positions},
              kv_caches_,
-             {ModelParamsView(uneven_input.input_params)});
+             uneven_input.input_params);
 
   auto decode_input = prepare_inputs(batch_size, 53);
   decode_input.input_params.parallel.dp_global_token_nums = {batch_size,
@@ -947,13 +923,13 @@ TEST_F(MluGraphExecutorTest, DpUnevenDecodeDoesNotPoisonGraphCache) {
                           ->run({decode_input.token_ids},
                                 {decode_input.positions},
                                 kv_caches_,
-                                {ModelParamsView(decode_input.input_params)})
+                                decode_input.input_params)
                           .hidden_states;
   auto second_decode = impl_
                            ->run({decode_input.token_ids},
                                  {decode_input.positions},
                                  kv_caches_,
-                                 {ModelParamsView(decode_input.input_params)})
+                                 decode_input.input_params)
                            .hidden_states;
 
   torch_mlu::synchronize();

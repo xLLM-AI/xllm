@@ -27,14 +27,12 @@ limitations under the License.
 #include "core/platform/stream.h"
 #include "core/runtime/decode_input_placeholders.h"
 #include "core/runtime/forward_params.h"
-#include "core/runtime/vlm_forward_params.h"
 #include "core/util/tensor_helper.h"
 
 namespace xllm {
 
-template <typename Input>
 void JsonObjectDecodeAdapter::advance_constraints(
-    Input& input,
+    ForwardInput& input,
     const ForwardOutput& prior_output,
     const std::vector<std::string>& prior_sample_sequence_ids,
     const torch::Device& device,
@@ -141,8 +139,7 @@ void JsonObjectDecodeAdapter::advance_constraints(
       build_json_object_filter_bitmask(input.json_object_states, device);
 }
 
-template <typename Input>
-void JsonObjectDecodeAdapter::sanitize_error_inputs(Input& input) {
+void JsonObjectDecodeAdapter::sanitize_error_inputs(ForwardInput& input) {
   if (input.json_object_errors.empty() || !input.token_ids.defined()) {
     return;
   }
@@ -162,18 +159,7 @@ void JsonObjectDecodeAdapter::sanitize_error_inputs(Input& input) {
 }
 
 void JsonObjectDecodeAdapter::prepare(
-    LlmForwardInput& input,
-    const ForwardOutput& prior_output,
-    const std::vector<std::string>& prior_sample_sequence_ids,
-    const torch::Device& device,
-    Stream& compute_stream) {
-  advance_constraints(
-      input, prior_output, prior_sample_sequence_ids, device, compute_stream);
-  sanitize_error_inputs(input);
-}
-
-void JsonObjectDecodeAdapter::prepare(
-    VlmForwardInput& input,
+    ForwardInput& input,
     const ForwardOutput& prior_output,
     const std::vector<std::string>& prior_sample_sequence_ids,
     const torch::Device& device,

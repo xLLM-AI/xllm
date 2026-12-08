@@ -18,9 +18,7 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <cstring>
-#include <type_traits>
 
-#include "core/runtime/vlm_forward_params.h"
 #include "core/util/utils.h"
 
 namespace xllm {
@@ -168,8 +166,8 @@ bool add_attention_to_plan(const Attention& source,
                   target.device.ring_cache_seqlen);
 }
 
-template <typename Source, typename Target>
-void copy_forward_request_metadata(const Source& source, Target& target) {
+void copy_forward_request_metadata(const ForwardInput& source,
+                                   ForwardInput& target) {
   target.transfer_kv_infos = source.transfer_kv_infos;
   target.skip_sampling_for_logits_only = source.skip_sampling_for_logits_only;
   target.return_selected_hidden = source.return_selected_hidden;
@@ -180,8 +178,7 @@ void copy_forward_request_metadata(const Source& source, Target& target) {
   target.json_object_errors = source.json_object_errors;
 }
 
-template <typename Input>
-void copy_forward_metadata(const Input& source, Input& target) {
+void copy_forward_metadata(const ForwardInput& source, ForwardInput& target) {
   copy_forward_request_metadata(source, target);
   target.input_host_sample_count = source.input_host_sample_count;
   target.runtime.cache_lease = source.runtime.cache_lease;
@@ -196,8 +193,7 @@ torch::Tensor cpu_view(const torch::Tensor& tensor) {
                                                       : torch::Tensor();
 }
 
-template <typename Input>
-void set_host_views(const Input& source, Input& target) {
+void set_host_views(const ForwardInput& source, ForwardInput& target) {
   target.token_ids_host = source.token_ids_host.defined()
                               ? source.token_ids_host
                               : cpu_view(source.token_ids);
@@ -206,14 +202,13 @@ void set_host_views(const Input& source, Input& target) {
                               : cpu_view(source.positions);
 }
 
-template <typename Input>
-bool materialize_contiguous_input(const Input& source,
+bool materialize_contiguous_input(const ForwardInput& source,
                                   const torch::Device& device,
-                                  Input& target) {
+                                  ForwardInput& target) {
   const auto& source_params = source.input_params;
-  if constexpr (std::is_same_v<Input, VlmForwardInput>) {
-    if (source_params.multimodal.mm_data.valid() ||
-        !source_params.multimodal.deep_stacks.empty()) {
+  if (source.has_multimodal()) {
+    if (source_params.multimodal->mm_data.valid() ||
+        !source_params.multimodal->deep_stacks.empty()) {
       return false;
     }
   }
@@ -271,17 +266,14 @@ bool materialize_contiguous_input(const Input& source,
   return true;
 }
 
-template <typename Input>
-Input prepare_forward_input(const Input& source,
-                            const torch::Device& device,
-                            torch::ScalarType dtype) {
-  constexpr bool is_vlm = std::is_same_v<Input, VlmForwardInput>;
+ForwardInput prepare_forward_input(const ForwardInput& source,
+                                   const torch::Device& device,
+                                   torch::ScalarType dtype) {
+  const bool is_vlm = source.has_multimodal();
 #if defined(USE_CUDA)
   const bool supports_input_buffer = device.type() == torch::kCUDA;
-#elif defined(USE_MLU) || defined(USE_MUSA)
+#elif defined(USE_MLU) || defined(USE_MUSA) || defined(USE_NPU)
   const bool supports_input_buffer = device.type() == torch::kPrivateUse1;
-#elif defined(USE_NPU)
-  constexpr bool supports_input_buffer = true;
 #else
   constexpr bool supports_input_buffer = false;
 #endif
@@ -289,11 +281,11 @@ Input prepare_forward_input(const Input& source,
       supports_input_buffer &&
       ExecutionConfig::get_instance().use_contiguous_input_buffer();
   if (source.runtime.input_host_buffer_has_layout) {
-    Input target;
+    ForwardInput target;
     if (detail::unpack_from_input_host_buffer(
             source, device, dtype, target, use_contiguous_input_buffer)) {
       if (target.runtime.device_tensors_ready) {
-        if constexpr (is_vlm) {
+        if (is_vlm) {
           target.runtime.input_host_buffer_has_layout = false;
         }
         return target;
@@ -303,13 +295,13 @@ Input prepare_forward_input(const Input& source,
   }
 
   if (use_contiguous_input_buffer) {
-    Input target;
+    ForwardInput target;
     if (materialize_contiguous_input(source, device, target)) {
       return target;
     }
   }
 
-  Input target;
+  ForwardInput target;
   set_host_views(source, target);
   target.token_ids =
       safe_to(source.host_token_ids(), device, /*non_blocking=*/true);
@@ -320,7 +312,7 @@ Input prepare_forward_input(const Input& source,
   copy_forward_metadata(source, target);
   target.runtime.input_host_buffer = source.runtime.input_host_buffer;
   target.runtime.device_input_buffer = source.runtime.device_input_buffer;
-  if constexpr (!is_vlm) {
+  if (!is_vlm) {
     target.runtime.input_host_buffer_has_layout =
         source.runtime.input_host_buffer_has_layout;
   }
@@ -328,8 +320,8 @@ Input prepare_forward_input(const Input& source,
   return target;
 }
 
-template <typename Input>
-void copy_forward_clone_fields(const Input& source, Input& target) {
+void copy_forward_clone_fields(const ForwardInput& source,
+                               ForwardInput& target) {
   target.runtime = source.runtime;
   copy_forward_request_metadata(source, target);
   target.input_host_sample_count = source.input_host_sample_count;
@@ -340,7 +332,7 @@ void copy_forward_clone_fields(const Input& source, Input& target) {
   target.sampling_params = source.sampling_params;
 }
 
-void clear_independent_draft_mapping(LlmAttentionInput& attention,
+void clear_independent_draft_mapping(AttentionInput& attention,
                                      bool shared_full_cache) {
   if (!shared_full_cache) {
     attention.host.shared_full_block_table = torch::Tensor();
@@ -352,98 +344,44 @@ void clear_independent_draft_mapping(LlmAttentionInput& attention,
 
 }  // namespace
 
-LlmForwardInput LlmForwardInput::clone() const {
-  LlmForwardInput target;
+ForwardInput ForwardInput::clone() const {
+  ForwardInput target;
   copy_forward_clone_fields(*this, target);
   target.input_params = input_params.clone();
   return target;
 }
 
-LlmForwardInput LlmForwardInput::to(const torch::Device& device,
-                                    torch::ScalarType dtype) const {
+ForwardInput ForwardInput::to(const torch::Device& device,
+                              torch::ScalarType dtype) const {
   if (runtime.device_tensors_ready) {
-    return clone();
-  }
-  return prepare_forward_input(*this, device, dtype);
-}
-
-VlmForwardInput VlmForwardInput::clone() const {
-  VlmForwardInput target;
-  copy_forward_clone_fields(*this, target);
-  target.input_params = input_params.clone();
-  return target;
-}
-
-VlmForwardInput VlmForwardInput::to(const torch::Device& device,
-                                    torch::ScalarType dtype) const {
-  if (runtime.device_tensors_ready) {
-    auto target = clone();
-    target.runtime.input_host_buffer_has_layout = false;
+    ForwardInput target = clone();
+    if (has_multimodal()) {
+      target.runtime.input_host_buffer_has_layout = false;
+    }
     return target;
   }
   return prepare_forward_input(*this, device, dtype);
 }
 
-LlmForwardInput make_llm_draft_input(const LlmForwardInput& target,
-                                     bool shared_full_cache) {
-  LlmForwardInput draft = target.clone();
-  draft.input_params.clear_linear_attention_state();
-  clear_independent_draft_mapping(draft.input_params.attention,
-                                  shared_full_cache);
-  return draft;
-}
-
-LlmForwardInput make_llm_draft_input(const VlmForwardInput& target,
-                                     bool shared_full_cache) {
-  CHECK(!target.runtime.input_host_buffer_has_layout ||
+ForwardInput make_llm_draft_input(const ForwardInput& target,
+                                  bool shared_full_cache) {
+  CHECK(!target.has_multimodal() ||
+        !target.runtime.input_host_buffer_has_layout ||
         target.runtime.device_tensors_ready)
       << "Cannot create an LLM draft input from an unmaterialized packed VLM "
          "input.";
-  LlmForwardInput draft;
-  draft.token_ids = target.token_ids;
-  draft.positions = target.positions;
-  draft.token_ids_host = target.token_ids_host;
-  draft.positions_host = target.positions_host;
-  auto& params = draft.input_params;
-  const auto& source = target.input_params;
-  params.meta = source.meta;
-  detail::copy_attention_host_input(source.attention.host,
-                                    params.attention.host);
-  detail::copy_attention_device_input(source.attention.device,
-                                      params.attention.device);
-  clear_independent_draft_mapping(params.attention, shared_full_cache);
-  params.attention.attention_host_buffer =
-      source.attention.attention_host_buffer;
-  params.attention.attention_device_buffer =
-      source.attention.attention_device_buffer;
-  params.attention.attention_buffer_bytes =
-      source.attention.attention_buffer_bytes;
-  params.attention.attention_buffer_capacity =
-      source.attention.attention_buffer_capacity;
-  params.attention.attention_buffer_owner =
-      source.attention.attention_buffer_owner;
-  params.embedding.input_embedding = source.embedding.input_embedding;
-  params.embedding.embedding_ids = source.embedding.embedding_ids;
-  params.embedding.request_ids = source.embedding.request_ids;
-  params.embedding.extra_token_ids = source.embedding.extra_token_ids;
-  params.embedding.mtp_bootstrap_row_idxes =
-      source.embedding.mtp_bootstrap_row_idxes;
-  params.embedding.mtp_bootstrap_embeddings =
-      source.embedding.mtp_bootstrap_embeddings;
-  params.parallel = source.parallel;
-  params.expert = source.expert;
-  params.graph = source.graph;
-  params.multi_block_tables = source.multi_block_tables;
-  params.prefill_without_cache = source.prefill_without_cache;
-  params.num_accepted_tokens = source.num_accepted_tokens;
-  params.mtp_topk_state = source.mtp_topk_state;
-  params.num_accepted_tokens_host = source.num_accepted_tokens_host;
-  params.attn_metadata = source.attn_metadata;
-  params.enable_graph = source.enable_graph;
-  draft.sampling_params = target.sampling_params;
-  copy_forward_request_metadata(target, draft);
-  draft.runtime = target.runtime;
-  draft.runtime.input_host_buffer_has_layout = false;
+  ForwardInput draft = target.clone();
+  draft.input_params.multimodal.reset();
+  if (target.has_multimodal()) {
+    draft.input_params.embedding.linear_state_slot_rows.clear();
+    draft.input_params.embedding.full_block_slot_rows.clear();
+    draft.input_params.embedding.full_block_lease_epochs.clear();
+    draft.input_host_sample_count = kUnknownPackedSampleCount;
+    draft.runtime.input_host_buffer_has_layout = false;
+  }
+  draft.input_params.clear_linear_attention_state();
+  clear_independent_draft_mapping(draft.input_params.attention,
+                                  shared_full_cache);
   return draft;
 }
 

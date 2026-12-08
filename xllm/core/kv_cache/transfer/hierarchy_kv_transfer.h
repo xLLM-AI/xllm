@@ -31,7 +31,7 @@ limitations under the License.
 #include "core/kv_cache/storage/kv_cache_create_options.h"
 #include "core/kv_cache/transfer/host_transfer/transfer.h"
 #include "core/kv_cache/transfer/kv_store_backend.h"
-#include "framework/model/model_params_view.h"
+#include "framework/model/model_params.h"
 #include "platform/device.h"
 #include "util/threadpool.h"
 
@@ -107,12 +107,12 @@ class HierarchyKVTransfer final {
                               Slice<BlockTransferInfo>& block_transfer_info);
   StoreKeyHits prefetch_kv_blocks(
       Slice<BlockTransferInfo>& block_transfer_info);
-  void bind_load_synchronizer(ModelParamsView& params,
+  void bind_load_synchronizer(ModelParams& params,
                               CacheRole role = CacheRole::TARGET);
 #if defined(USE_NPU)
   std::shared_ptr<FabricPrefillWriteback> start_prefill_writeback(
       CacheRole role,
-      ModelParamsView& params,
+      ModelParams& params,
       const Stream& producer);
   void record_writeback_completion(uint64_t batch_id);
 #endif

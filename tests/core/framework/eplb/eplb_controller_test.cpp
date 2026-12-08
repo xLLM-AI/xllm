@@ -30,8 +30,8 @@ limitations under the License.
 
 #include "core/framework/config/eplb_config.h"
 #include "core/framework/model/model_args.h"
+#include "core/runtime/forward_params.h"
 #include "core/runtime/options.h"
-#include "core/runtime/vlm_forward_params.h"
 
 namespace xllm {
 namespace {
@@ -47,7 +47,7 @@ class EplbControllerTest : public testing::Test {
   const EPLBConfig previous_config_ = EPLBConfig::get_instance();
 };
 
-using EplbInputs = testing::Types<LlmForwardInput, VlmForwardInput>;
+using EplbInputs = testing::Types<ForwardInput>;
 TYPED_TEST_SUITE(EplbControllerTest, EplbInputs);
 
 ModelArgs make_model_args() {
@@ -178,8 +178,9 @@ TYPED_TEST(EplbControllerTest, ActivatesOnlyAfterAllWorkersPrepare) {
     results.reserve(2);
     for (int32_t rank = 0; rank < 2; ++rank) {
       RawForwardOutput output;
-      output.expert_load_data = rank == 0 ? std::vector<int64_t>{100, 100}
-                                          : std::vector<int64_t>{1, 1};
+      // Worker counters are cumulative across physical expert slots.
+      output.expert_load_data = rank == 0 ? std::vector<int64_t>{100, 200}
+                                          : std::vector<int64_t>{1, 2};
       output.prepared_token = rank == 0 ? first_token : second_token;
       results.emplace_back(std::optional<RawForwardOutput>(std::move(output)));
     }

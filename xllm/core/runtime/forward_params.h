@@ -33,8 +33,7 @@ limitations under the License.
 #include "core/framework/config/execution_config.h"
 #include "core/framework/constrained/json_object_grammar.h"
 #include "core/framework/constrained/json_object_output_error.h"
-#include "core/framework/model/llm_model_params.h"
-#include "core/framework/model/model_params_view.h"
+#include "core/framework/model/model_params.h"
 #include "core/framework/multimodal/embedding_output.h"
 #include "core/framework/multimodal/mm_batch_data.h"
 #include "core/framework/multimodal/mm_data.h"
@@ -55,15 +54,15 @@ namespace proto {
 class PackedForwardInput;
 }  // namespace proto
 
-class LlmForwardInput;
+class ForwardInput;
 constexpr int32_t kUnknownPackedSampleCount = -1;
 
 namespace detail {
 
-bool unpack_from_input_host_buffer(const LlmForwardInput& input,
+bool unpack_from_input_host_buffer(const ForwardInput& input,
                                    const torch::Device& device,
                                    torch::ScalarType dtype,
-                                   LlmForwardInput& output,
+                                   ForwardInput& output,
                                    bool materialize_device_buffer);
 
 inline torch::Tensor normalize_positions_for_device(
@@ -141,13 +140,14 @@ class WorkerType {
 };
 
 // Inputs for forward execution
-class LlmForwardInput final {
+class ForwardInput final {
  public:
-  LlmForwardInput() = default;
-  LlmForwardInput(const LlmForwardInput&) = delete;
-  LlmForwardInput& operator=(const LlmForwardInput&) = delete;
-  LlmForwardInput(LlmForwardInput&&) = default;
-  LlmForwardInput& operator=(LlmForwardInput&&) = default;
+  ForwardInput() = default;
+  explicit ForwardInput(bool is_multimodal) : input_params(is_multimodal) {}
+  ForwardInput(const ForwardInput&) = delete;
+  ForwardInput& operator=(const ForwardInput&) = delete;
+  ForwardInput(ForwardInput&&) = default;
+  ForwardInput& operator=(ForwardInput&&) = default;
 
   bool to_packed_proto(proto::PackedForwardInput* packed_forward_input) const;
   bool from_packed_proto(const proto::PackedForwardInput& packed_forward_input);
@@ -158,9 +158,10 @@ class LlmForwardInput final {
   bool from_packed_attachment(const proto::PackedForwardInput& metadata,
                               const butil::IOBuf& attachment);
 
-  LlmForwardInput clone() const;
-  LlmForwardInput to(const torch::Device& device,
-                     torch::ScalarType dtype) const;
+  bool has_multimodal() const { return input_params.multimodal.has_value(); }
+
+  ForwardInput clone() const;
+  ForwardInput to(const torch::Device& device, torch::ScalarType dtype) const;
 
   const torch::Tensor& host_token_ids() const {
     return token_ids_host.defined() ? token_ids_host : token_ids;
@@ -176,7 +177,7 @@ class LlmForwardInput final {
   torch::Tensor positions;
   torch::Tensor token_ids_host;
   torch::Tensor positions_host;
-  mutable LlmModelParams input_params;
+  mutable ModelParams input_params;
   SamplingParameters sampling_params;
   std::vector<std::string> sample_sequence_ids;
   std::vector<int32_t> sample_prior_output_rows;
@@ -199,6 +200,9 @@ class LlmForwardInput final {
   int32_t input_host_sample_count = kUnknownPackedSampleCount;
   ForwardRuntimeState runtime;
 };
+
+ForwardInput make_llm_draft_input(const ForwardInput& target,
+                                  bool shared_full_cache = false);
 
 // output after forward execution
 class ForwardOutput final {

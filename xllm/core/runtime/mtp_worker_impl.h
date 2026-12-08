@@ -34,8 +34,7 @@ namespace xllm {
 // MTP (Multi-Token Prediction) speculative worker.
 // Uses a draft model to generate proposals, then validates with target model.
 // Eagle3WorkerImpl inherits from this class.
-template <typename TargetInput>
-class MTPWorkerImpl : public DraftModelSpecWorkerImpl<TargetInput> {
+class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
  public:
   MTPWorkerImpl(const ParallelArgs& parallel_args,
                 const torch::Device& device,
@@ -59,39 +58,21 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl<TargetInput> {
                   MasterStatus master_status) override;
 
  protected:
-  using typename SpeculativeWorkerImpl<TargetInput>::TargetModelParams;
-  using DraftModelSpecWorkerImpl<TargetInput>::compute_stream_;
-  using DraftModelSpecWorkerImpl<TargetInput>::context_;
-  using DraftModelSpecWorkerImpl<TargetInput>::device_;
-  using DraftModelSpecWorkerImpl<TargetInput>::draft_impl_;
-  using DraftModelSpecWorkerImpl<TargetInput>::dtype_;
-  using DraftModelSpecWorkerImpl<TargetInput>::embedding_cache_;
-  using DraftModelSpecWorkerImpl<TargetInput>::impl_;
-  using DraftModelSpecWorkerImpl<TargetInput>::options_;
-  using DraftModelSpecWorkerImpl<TargetInput>::parallel_args_;
-  using DraftModelSpecWorkerImpl<TargetInput>::prepare_stream_;
-  using DraftModelSpecWorkerImpl<TargetInput>::target_verify_mode_;
-  using DraftModelSpecWorkerImpl<TargetInput>::enable_schedule_overlap;
-  using DraftModelSpecWorkerImpl<TargetInput>::finalize_step_output;
-  using DraftModelSpecWorkerImpl<TargetInput>::maybe_broadcast_spec_tokens;
-  using DraftModelSpecWorkerImpl<TargetInput>::logical_block_size;
-  using DraftModelSpecWorkerImpl<TargetInput>::update_decode_step_input;
-
-  std::optional<ForwardOutput> step_prefill(const TargetInput& input) override;
-  std::optional<ForwardOutput> step_decode(const TargetInput& inputs) override;
-  std::optional<ForwardOutput> step_empty(const TargetInput& inputs) override;
+  std::optional<ForwardOutput> step_prefill(const ForwardInput& input) override;
+  std::optional<ForwardOutput> step_decode(const ForwardInput& inputs) override;
+  std::optional<ForwardOutput> step_empty(const ForwardInput& inputs) override;
 
   struct ForwardInputs {
-    TargetInput target_forward_input;
-    std::vector<LlmForwardInput> draft_forward_inputs;
+    ForwardInput target_forward_input;
+    std::vector<ForwardInput> draft_forward_inputs;
   };
 
   void finalize_forward(ForwardOutput& output, ForwardInputs forward_inputs);
 
   std::optional<ForwardOutput> run_validate(
-      const TargetInput& input,
+      const ForwardInput& input,
       std::vector<ForwardOutput>& draft_outputs,
-      TargetInput& validate_input,
+      ForwardInput& validate_input,
       ForwardInputs forward_inputs);
 
   virtual void check_draft_input_embedding(const torch::Tensor& /*embedding*/,
@@ -103,27 +84,27 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl<TargetInput> {
       const KVCacheShape& target_kv_cache_shape) const override;
 
   // prepare inputs for draft model at Prefill phase.
-  void prepare_prefill_inputs(const TargetInput& inputs,
-                              LlmForwardInput& prefill_inputs);
+  void prepare_prefill_inputs(const ForwardInput& inputs,
+                              ForwardInput& prefill_inputs);
   std::optional<int64_t> verify_replay_block_table_width(
-      const TargetInput& input) const;
+      const ForwardInput& input) const;
   EmbeddingCache::Retention embedding_retention() const override;
   // Prepare target validate input from cached target context.
-  void prepare_validate_inputs(const TargetInput& inputs,
-                               TargetInput& validate_inputs);
+  void prepare_validate_inputs(const ForwardInput& inputs,
+                               ForwardInput& validate_inputs);
   void prepare_static_mtp_graph_tasks_before_final_draft(
-      const TargetInput& input);
+      const ForwardInput& input);
 
   // prepare inputs for draft model at Decode phase.
-  void prepare_draft_inputs(const TargetInput& inputs,
-                            LlmForwardInput& draft_inputs,
+  void prepare_draft_inputs(const ForwardInput& inputs,
+                            ForwardInput& draft_inputs,
                             int32_t position_offset);
 
   // Build draft-side input from cached target context at decode step start.
   void prepare_draft_extend_inputs(
-      const TargetInput& base_input,
+      const ForwardInput& base_input,
       const std::vector<EmbeddingCache::DecodeState>& last_states,
-      LlmForwardInput& extend_input,
+      ForwardInput& extend_input,
       bool force_two_rows = false,
       bool wait_for_compute_stream = true);
 
@@ -152,28 +133,28 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl<TargetInput> {
     std::vector<int32_t> raw_dp_global_token_nums;
     std::vector<uint64_t> dp_global_batch_generations;
     std::optional<ForwardOutput> output;
-    LlmForwardInput prepared_input;
+    ForwardInput prepared_input;
   };
 
   torch::Tensor acquire_accepted_tokens_host_buffer(
       const torch::Tensor& accepted_tokens);
-  bool device_target_context_ready_for_batch(const TargetInput& input) const;
+  bool device_target_context_ready_for_batch(const ForwardInput& input) const;
   void flush_pending_target_context(size_t keep_latest = 0);
   bool can_use_combined_first_draft() const;
-  bool can_prelaunch_next_first_draft(const TargetInput& input) const;
-  void prepare_first_draft_template(TargetInput& metadata_template,
-                                    LlmForwardInput& combined_input,
+  bool can_prelaunch_next_first_draft(const ForwardInput& input) const;
+  void prepare_first_draft_template(ForwardInput& metadata_template,
+                                    ForwardInput& combined_input,
                                     bool wait_for_compute_stream);
-  void submit_pending_first_draft(const TargetInput& batch_identity_input,
-                                  LlmForwardInput draft_input);
-  bool pending_draft_context_matches(const TargetInput& input) const;
+  void submit_pending_first_draft(const ForwardInput& batch_identity_input,
+                                  ForwardInput draft_input);
+  bool pending_draft_context_matches(const ForwardInput& input) const;
 
   bool uses_verifier_conditioned_draft_prefix() const;
   void prepare_draft_prefix(
-      const TargetInput& input,
+      const ForwardInput& input,
       const std::vector<EmbeddingCache::DecodeState>& bootstrap_states,
-      LlmForwardInput& draft_input);
-  void retain_draft_prefix(const TargetInput& input,
+      ForwardInput& draft_input);
+  void retain_draft_prefix(const ForwardInput& input,
                            const torch::Tensor& accepted_tokens,
                            const torch::Tensor& target_hidden_states,
                            const torch::Tensor& base_positions,

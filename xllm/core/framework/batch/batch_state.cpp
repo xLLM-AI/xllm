@@ -170,15 +170,15 @@ BatchInputData BatchState::prepare_batch_input() {
           batch_forward_type_};
 }
 
-template <typename Input>
-Input BatchState::build_forward_input(const BatchInputData& data,
-                                      const ModelArgs& args,
-                                      ThreadPool* thread_pool,
-                                      ForwardInputOptions options,
-                                      SharedKVMappingTracker* mapping_tracker) {
+ForwardInput BatchState::build_forward_input(
+    const BatchInputData& data,
+    const ModelArgs& args,
+    ThreadPool* thread_pool,
+    ForwardInputOptions options,
+    SharedKVMappingTracker* mapping_tracker) {
   ForwardInputBuilder builder(
       data, &args, options, thread_pool, mapping_tracker);
-  auto input = builder.build_forward_input<Input>();
+  auto input = builder.build_forward_input();
 
   if (input.runtime.cache_lease) {
     std::vector<std::shared_ptr<KVCacheBlockLease>> leases;
@@ -199,18 +199,5 @@ Input BatchState::build_forward_input(const BatchInputData& data,
   input.runtime.cache_lease = forward_cache_lease_;
   return input;
 }
-
-template LlmForwardInput BatchState::build_forward_input<LlmForwardInput>(
-    const BatchInputData&,
-    const ModelArgs&,
-    ThreadPool*,
-    ForwardInputOptions,
-    SharedKVMappingTracker*);
-template VlmForwardInput BatchState::build_forward_input<VlmForwardInput>(
-    const BatchInputData&,
-    const ModelArgs&,
-    ThreadPool*,
-    ForwardInputOptions,
-    SharedKVMappingTracker*);
 
 }  // namespace xllm

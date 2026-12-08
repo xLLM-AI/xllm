@@ -22,25 +22,23 @@ namespace xllm {
 namespace {
 
 TEST(GraphExecutionInputTest, BorrowsUnchangedModelInput) {
-  LlmModelParams source;
+  ModelParams source;
   source.parallel.dp_global_token_nums = {4, 4};
-  ModelParamsView source_view(source);
-  GraphExecutionInput input(source_view);
+  GraphExecutionInput input(source);
 
   input.pad_dp_token_counts(4);
 
-  EXPECT_EQ(&input.params(), &source_view);
+  EXPECT_EQ(&input.params(), &source);
 }
 
 TEST(GraphExecutionInputTest, ReusesDetachedMetadataForFurtherPreparation) {
-  LlmModelParams source;
+  ModelParams source;
   source.parallel.dp_global_token_nums = {1, 2};
   source.attention.host.kv_seq_lens = {3, 5};
-  ModelParamsView source_view(source);
-  GraphExecutionInput input(source_view);
+  GraphExecutionInput input(source);
 
   input.pad_dp_token_counts(4);
-  ModelParamsView& prepared = input.mutable_params();
+  ModelParams& prepared = input.mutable_params();
   const int32_t* token_counts = prepared.parallel.dp_global_token_nums.data();
   prepared.attention.host.kv_seq_lens.front() = 7;
   input.pad_dp_token_counts(8);
@@ -53,15 +51,14 @@ TEST(GraphExecutionInputTest, ReusesDetachedMetadataForFurtherPreparation) {
   EXPECT_EQ(source.attention.host.kv_seq_lens.front(), 3);
 }
 
-TEST(GraphExecutionInputTest, DetachedViewRetainsOwnerAfterAdapterDestruction) {
-  ModelParamsView captured = [] {
-    LlmModelParams source;
+TEST(GraphExecutionInputTest, SnapshotSurvivesAdapterDestruction) {
+  ModelParams captured = [] {
+    ModelParams source;
     source.attention.host.kv_seq_lens = {5, 9};
     source.embedding.input_embedding = torch::ones({2, 3});
-    ModelParamsView source_view(source);
-    GraphExecutionInput input(source_view);
+    GraphExecutionInput input(source);
     input.mutable_params().attention.host.kv_seq_lens.front() = 7;
-    return input.params();
+    return input.params().clone();
   }();
 
   EXPECT_EQ(captured.attention.host.kv_seq_lens, std::vector<int32_t>({7, 9}));
@@ -69,11 +66,10 @@ TEST(GraphExecutionInputTest, DetachedViewRetainsOwnerAfterAdapterDestruction) {
 }
 
 TEST(GraphExecutionInputTest, SharesTensorStorageWhileIsolatingTensorHandles) {
-  VlmModelParams source;
+  ModelParams source(/*is_multimodal=*/true);
   source.embedding.input_embedding = torch::ones({1, 3});
-  ModelParamsView source_view(source);
-  GraphExecutionInput input(source_view);
-  ModelParamsView& prepared = input.mutable_params();
+  GraphExecutionInput input(source);
+  ModelParams& prepared = input.mutable_params();
 
   prepared.embedding.input_embedding.fill_(2);
   prepared.embedding.input_embedding = torch::zeros({1, 3});

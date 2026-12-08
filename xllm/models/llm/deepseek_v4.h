@@ -63,8 +63,7 @@ inline torch::Tensor maybe_to_device(const torch::Tensor& tensor,
   return tensor.to(device);
 }
 
-inline bool deepseek_v4_uses_acl_graph(
-    const xllm::ModelParamsView& input_params) {
+inline bool deepseek_v4_uses_acl_graph(const xllm::ModelParams& input_params) {
 #if defined(USE_NPU)
   return ::xllm::ExecutionConfig::get_instance().enable_graph() &&
          input_params.enable_graph;
@@ -75,7 +74,7 @@ inline bool deepseek_v4_uses_acl_graph(
 }
 
 inline void deepseek_v4_clamp_multi_block_tables(
-    ModelParamsView& input_params,
+    ModelParams& input_params,
     size_t registered_group_count) {
   // multi_block_tables follows SWA/C4/C128 export order. The DSpark draft
   // registers only the SWA prefix, while its input is copied from the
@@ -429,7 +428,7 @@ inline void build_deepseek_v4_cache_config(
 
 inline void build_dcp_local_seq_lens(
     layer::DSAMetadata& dsa,
-    ModelParamsView& params,
+    ModelParams& params,
     const layer::v4_cp::DeepseekV4CpContext& cp_ctx,
     const torch::Device& fallback_device) {
   std::vector<int32_t> local_q = cp_ctx.local_q_seq_lens;
@@ -463,7 +462,7 @@ inline void build_dcp_local_seq_lens(
   dsa.max_seq_len = local_kv_max;
 }
 
-inline void normalize_graph_metadata_input_params(ModelParamsView& params) {
+inline void normalize_graph_metadata_input_params(ModelParams& params) {
   const int64_t actual_metadata_rows =
       std::max<int64_t>(params.meta.actual_num_sequences, 0);
   int64_t padded_metadata_rows = actual_metadata_rows;
@@ -489,10 +488,9 @@ inline void normalize_graph_metadata_input_params(ModelParamsView& params) {
   params.meta.actual_num_sequences = static_cast<int32_t>(actual_metadata_rows);
 }
 
-inline void fill_empty_dp_rank_graph_metadata_input_params(
-    ModelParamsView& params,
-    int32_t group_count,
-    int32_t min_kv_len) {
+inline void fill_empty_dp_rank_graph_metadata_input_params(ModelParams& params,
+                                                           int32_t group_count,
+                                                           int32_t min_kv_len) {
   params.attn_metadata = nullptr;
   const int64_t metadata_batch_size =
       std::max<int64_t>(params.meta.num_sequences, 1);
@@ -709,7 +707,7 @@ class DeepseekV4ModelImpl
 
   void prepare_graph_forward_metadata(ModelGraphMetadataState* state,
                                       const torch::Tensor& positions,
-                                      ModelParamsView& input_params) {
+                                      ModelParams& input_params) {
     auto* deepseek_v4_state =
         dynamic_cast<DeepseekV4GraphMetadataState*>(state);
     CHECK(deepseek_v4_state != nullptr)
@@ -758,7 +756,7 @@ class DeepseekV4ModelImpl
   ModelOutput forward(torch::Tensor tokens,
                       torch::Tensor positions,
                       std::vector<KVCache>& kv_caches,
-                      const ModelParamsView& input_params) override {
+                      const ModelParams& input_params) override {
     torch::NoGradGuard no_grad;
     const bool acl_graph_forward = deepseek_v4_uses_acl_graph(input_params);
     if (acl_graph_forward) {
@@ -1175,7 +1173,7 @@ class DeepseekV4ModelImpl
  private:
   std::shared_ptr<layer::AttentionMetadata>
   build_attention_metadata_for_forward(const torch::Tensor& positions,
-                                       const ModelParamsView& input_params) {
+                                       const ModelParams& input_params) {
     auto modified_input_params = input_params.clone();
     deepseek_v4_clamp_multi_block_tables(modified_input_params,
                                          group_infos_.size());
@@ -1189,7 +1187,7 @@ class DeepseekV4ModelImpl
   }
 
   void fill_empty_dp_rank_input_params(
-      ModelParamsView& params,
+      ModelParams& params,
       const std::vector<KVCache>* kv_caches = nullptr) const {
     const bool is_chunked_prefill =
         params.meta.batch_forward_type.is_chunked_prefill();
@@ -1318,7 +1316,7 @@ class DeepseekV4ModelImpl
   // (global_q_cu_seq_lens) and from start_pos, which stays global below.
   void rebuild_cp_local_query_metadata(
       layer::DSAMetadata& dsa,
-      ModelParamsView& params,
+      ModelParams& params,
       const layer::v4_cp::DeepseekV4CpContext& cp_ctx,
       std::unordered_map<int32_t, layer::DeepseekV4RotaryEmbedding::CosSinPair>&
           input_rope_by_ratio) const {
@@ -1349,7 +1347,7 @@ class DeepseekV4ModelImpl
   }
 
   void build_precomputed_metadata(layer::DSAMetadata& dsa,
-                                  const ModelParamsView& params) const {
+                                  const ModelParams& params) const {
     layer::build_deepseek_v4_sparse_metadata(
         dsa,
         model_args_,
@@ -1430,7 +1428,7 @@ class DeepseekV4ForCausalLMImpl
 
   void prepare_graph_forward_metadata(ModelGraphMetadataState* state,
                                       const torch::Tensor& positions,
-                                      ModelParamsView& input_params) {
+                                      ModelParams& input_params) {
     this->model_->prepare_graph_forward_metadata(
         state, positions, input_params);
   }

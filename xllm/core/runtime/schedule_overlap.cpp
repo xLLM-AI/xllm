@@ -21,8 +21,8 @@ limitations under the License.
 #include <algorithm>
 #include <utility>
 
+#include "core/runtime/forward_params.h"
 #include "core/runtime/json_object_decode_adapter.h"
-#include "core/runtime/vlm_forward_params.h"
 #include "core/runtime/worker_impl.h"
 #if defined(USE_NPU)
 #include "core/kernels/npu/xllm_ops/xllm_ops_api.h"
@@ -39,9 +39,9 @@ ScheduleOverlap::ScheduleOverlap(bool is_driver,
              /*retain_tokenless_output=*/enable_eplb,
              retire_unconsumed_inputs) {}
 
-template <typename Input>
-std::optional<ForwardOutput> ScheduleOverlap::execute_impl(WorkerImpl& worker,
-                                                           Input& input) {
+std::optional<ForwardOutput> ScheduleOverlap::execute_impl(
+    WorkerImpl& worker,
+    ForwardInput& input) {
   std::shared_ptr<const void> prior_tokens_owner;
   if (state_.has_tokens()) {
     prior_tokens_owner = std::make_shared<torch::Tensor>(
@@ -79,9 +79,8 @@ std::optional<ForwardOutput> ScheduleOverlap::execute_impl(WorkerImpl& worker,
   return output;
 }
 
-template <typename Input>
 void ScheduleOverlap::prepare_continuation_impl(WorkerImpl& worker,
-                                                Input& input) {
+                                                ForwardInput& input) {
   if (input.token_ids.numel() == 0 ||
       !input.input_params.meta.batch_forward_type.has_decode()) {
     return;
@@ -120,9 +119,8 @@ void ScheduleOverlap::prepare_continuation_impl(WorkerImpl& worker,
   }
 }
 
-template <typename Input>
 torch::Tensor ScheduleOverlap::prepare_sampling_impl(WorkerImpl& worker,
-                                                     Input& input) {
+                                                     ForwardInput& input) {
   if (input.token_ids.numel() == 0 ||
       !input.input_params.meta.batch_forward_type.has_decode() ||
       !state_.has_tokens() || input.sample_prior_output_rows.empty()) {
@@ -167,8 +165,7 @@ torch::Tensor ScheduleOverlap::prepare_sampling_impl(WorkerImpl& worker,
   return async_copy ? host_rows : torch::Tensor{};
 }
 
-template <typename Input>
-void ScheduleOverlap::complete_step_impl(Input& input,
+void ScheduleOverlap::complete_step_impl(ForwardInput& input,
                                          Stream& compute_stream,
                                          std::optional<ForwardOutput>& output) {
   if (output.has_value()) {
@@ -188,12 +185,7 @@ void ScheduleOverlap::complete_step_impl(Input& input,
 }
 
 std::optional<ForwardOutput> ScheduleOverlap::execute(WorkerImpl& worker,
-                                                      LlmForwardInput& input) {
-  return execute_impl(worker, input);
-}
-
-std::optional<ForwardOutput> ScheduleOverlap::execute(WorkerImpl& worker,
-                                                      VlmForwardInput& input) {
+                                                      ForwardInput& input) {
   return execute_impl(worker, input);
 }
 
@@ -201,9 +193,8 @@ ForwardOutput ScheduleOverlap::consume() { return state_.consume(); }
 
 void ScheduleOverlap::shutdown() { state_.shutdown(); }
 
-template <typename Input>
 void ScheduleOverlap::replace_tokens(
-    Input& input,
+    ForwardInput& input,
     const ForwardOutput& prior_output,
     [[maybe_unused]] bool use_graph_decode_input) {
 #if defined(USE_NPU)

@@ -24,7 +24,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/framework/model/model_output.h"
-#include "core/framework/model/model_params_view.h"
+#include "core/framework/model/model_params.h"
 #include "core/framework/model_context/model_context.h"
 #include "core/kv_cache/storage/kv_cache.h"
 #include "core/layers/common/attention_metadata.h"
@@ -53,7 +53,7 @@ class LlmModelImplBase : public torch::nn::Module {
   virtual ModelOutput forward(torch::Tensor tokens,
                               torch::Tensor positions,
                               std::vector<KVCache>& kv_caches,
-                              const ModelParamsView& input_params) {
+                              const ModelParams& input_params) {
     auto local_params = input_params.clone();
     return forward_impl(tokens, positions, kv_caches, local_params);
   }
@@ -232,7 +232,7 @@ class LlmForCausalLMImplBase : public torch::nn::Module {
   virtual ModelOutput forward(const torch::Tensor& tokens,
                               const torch::Tensor& positions,
                               std::vector<KVCache>& kv_caches,
-                              const ModelParamsView& input_params) {
+                              const ModelParams& input_params) {
     return model_->forward(tokens, positions, kv_caches, input_params);
   }
 

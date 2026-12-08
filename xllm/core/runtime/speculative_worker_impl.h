@@ -20,7 +20,6 @@ limitations under the License.
 #include <span>
 #include <string>
 #include <string_view>
-#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -34,8 +33,7 @@ namespace xllm {
 
 class JsonObjectGrammarState;
 
-template <typename Input>
-void prepare_dummy_input(Input& input, const WorkerImpl& worker);
+void prepare_dummy_input(ForwardInput& input, const WorkerImpl& worker);
 
 template <typename Params>
 void scale_decode_parallel_token_counts(Params& params, int32_t query_width);
@@ -45,7 +43,7 @@ ForwardOutput finalize_verify_output(
     SampleOutput val_output,
     const std::vector<JsonObjectGrammarState>& json_object_states);
 
-template <typename BaseWorker, typename Input, typename PrepareInput>
+template <typename BaseWorker, typename PrepareInput>
 class SpeculativeModelWorkerImpl final : public BaseWorker {
  public:
   template <typename... Args>
@@ -57,7 +55,9 @@ class SpeculativeModelWorkerImpl final : public BaseWorker {
  protected:
   using BaseWorker::prepare_model_input;
 
-  void prepare_model_input(Input& input) override { prepare_input_(input); }
+  void prepare_model_input(ForwardInput& input) override {
+    prepare_input_(input);
+  }
 
   bool owns_npu_parallel_input_prepare() const override { return false; }
   bool can_prepare_without_compute_stream_wait() const override {
@@ -72,12 +72,8 @@ class SpeculativeModelWorkerImpl final : public BaseWorker {
 // Provides common logic: target model management, step dispatch, and
 // sampling parameter updates. Subclasses implement algorithm-specific
 // draft generation and validation (MTP, Eagle3, Suffix, DFlash, etc.).
-template <typename TargetInput>
 class SpeculativeWorkerImpl : public WorkerImpl {
  public:
-  using TargetModelParams = std::remove_reference_t<
-      decltype(std::declval<TargetInput&>().input_params)>;
-
   ~SpeculativeWorkerImpl() override;
 
   void drain_pending_execution() override;
@@ -134,7 +130,7 @@ class SpeculativeWorkerImpl : public WorkerImpl {
       bool reasoning_enabled) override;
 
   // Common step dispatch: prefill / decode / empty
-  std::optional<ForwardOutput> step(const TargetInput& input) override;
+  std::optional<ForwardOutput> step(const ForwardInput& input) override;
 
   folly::SemiFuture<bool> pull_kv_blocks_async(
       const uint64_t src_cluster_id,
@@ -148,25 +144,25 @@ class SpeculativeWorkerImpl : public WorkerImpl {
     return false;
   }
 
-  virtual void prepare_target_input(TargetInput& input);
+  virtual void prepare_target_input(ForwardInput& input);
 
   // Algorithm-specific virtual methods for subclasses to implement
   virtual std::optional<ForwardOutput> step_prefill(
-      const TargetInput& input) = 0;
+      const ForwardInput& input) = 0;
   virtual std::optional<ForwardOutput> step_decode(
-      const TargetInput& inputs) = 0;
+      const ForwardInput& inputs) = 0;
   virtual std::optional<ForwardOutput> step_empty(
-      const TargetInput& inputs) = 0;
+      const ForwardInput& inputs) = 0;
 
   std::optional<ForwardOutput> finalize_step_output(
       ForwardOutput output,
       std::optional<SampleOutput> verify_output = std::nullopt,
       const std::vector<JsonObjectGrammarState>& json_object_states = {}) const;
 
-  ForwardOutput run_target_forward(const TargetInput& input);
+  ForwardOutput run_target_forward(const ForwardInput& input);
 
-  void prepare_validate_inputs(const TargetInput& inputs,
-                               TargetInput& validate_inputs,
+  void prepare_validate_inputs(const ForwardInput& inputs,
+                               ForwardInput& validate_inputs,
                                bool expand_decode_metadata_per_token,
                                std::span<const int32_t> host_draft_tokens = {});
 

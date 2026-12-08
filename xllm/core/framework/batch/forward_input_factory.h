@@ -22,7 +22,6 @@ limitations under the License.
 
 #include "core/framework/batch/batch_input_data.h"
 #include "core/runtime/forward_params.h"
-#include "core/runtime/vlm_forward_params.h"
 
 namespace xllm {
 
@@ -45,7 +44,6 @@ struct ForwardInputFactoryOptions {
 
 // One engine-owned instance retains rank identities and reuses preparation
 // threads across scheduler steps. Calls must be serialized by its owner.
-template <typename Input>
 class ForwardInputFactory final {
  public:
   explicit ForwardInputFactory(ForwardInputFactoryOptions options);
@@ -59,7 +57,7 @@ class ForwardInputFactory final {
   // Returns whether this step contains graph warmup input.
   bool create_inputs(BatchGroup& batches,
                      const ModelArgs& model_args,
-                     std::vector<Input>& inputs);
+                     std::vector<ForwardInput>& inputs);
 
   // Call only after every TP/CP worker has successfully accepted its DP input.
   void acknowledge_shared_kv_cache();
@@ -71,7 +69,7 @@ class ForwardInputFactory final {
 
  private:
   struct PreparationState {
-    std::vector<Input> inputs;
+    std::vector<ForwardInput> inputs;
     std::vector<int32_t> dp_token_counts;
     std::vector<int32_t> dp_sequence_counts;
     std::vector<int32_t> dp_kv_max_seq_lens;

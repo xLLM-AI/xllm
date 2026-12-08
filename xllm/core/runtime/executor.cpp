@@ -55,7 +55,7 @@ void Executor::clear_multimodal_cache() { impl_->clear_multimodal_cache(); }
 ModelOutput Executor::forward(const torch::Tensor& tokens,
                               const torch::Tensor& positions,
                               std::vector<KVCache>& kv_caches,
-                              const ModelParamsView& params) {
+                              ModelParams& params) {
   return impl_->run(tokens, positions, kv_caches, params);
 }
 
@@ -64,7 +64,7 @@ std::optional<bool> ExecutorImpl::write_context_kv(
     const torch::Tensor& /*positions*/,
     const torch::Tensor& /*slots*/,
     std::vector<KVCache>& /*kv_caches*/,
-    const ModelParamsView& /*params*/) {
+    const ModelParams& /*params*/) {
   return std::nullopt;
 }
 
@@ -73,7 +73,7 @@ std::optional<bool> Executor::write_context_kv(
     const torch::Tensor& positions,
     const torch::Tensor& slots,
     std::vector<KVCache>& kv_caches,
-    const ModelParamsView& params) {
+    const ModelParams& params) {
   return impl_->write_context_kv(
       target_hidden, positions, slots, kv_caches, params);
 }
@@ -81,7 +81,7 @@ std::optional<bool> Executor::write_context_kv(
 void Executor::prepare_graph_input(const torch::Tensor& tokens,
                                    const torch::Tensor& positions,
                                    std::vector<KVCache>& kv_caches,
-                                   const ModelParamsView& params) {
+                                   const ModelParams& params) {
   impl_->prepare_graph_input(tokens, positions, kv_caches, params);
 }
 

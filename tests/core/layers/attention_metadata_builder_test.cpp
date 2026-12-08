@@ -21,16 +21,16 @@ limitations under the License.
 #include <memory>
 
 #include "core/framework/batch/batch_forward_type.h"
-#include "core/framework/model/model_params_view.h"
+#include "core/framework/model/model_params.h"
 #include "core/layers/common/attention_metadata.h"
 #include "core/layers/common/expanded_decode_metadata_builder.h"
 
 namespace xllm::layer {
 namespace {
 
-ModelParamsView make_params() {
-  LlmModelParams params_owner;
-  ModelParamsView params(params_owner);
+ModelParams make_params() {
+  ModelParams params_owner;
+  ModelParams& params = params_owner;
   params.meta.batch_forward_type = BatchForwardType::PREFILL;
   params.meta.num_sequences = 3;
   params.meta.q_max_seq_len = 1;
@@ -82,7 +82,7 @@ TEST(AttentionMetadataBuilderTest, LinearDecodeDoesNotRequirePrefillLengths) {
 }
 
 TEST(AttentionMetadataBuilderTest, PreservesSharedFullFinalAddresses) {
-  ModelParamsView params = make_params();
+  ModelParams params = make_params();
   const torch::Tensor final_pages =
       torch::tensor({{120, 60}, {122, 124}, {126, 60}}, torch::kInt32);
   const torch::Tensor final_slots =
@@ -112,7 +112,7 @@ TEST(AttentionMetadataBuilderTest, PreservesSharedFullFinalAddresses) {
 }
 
 TEST(AttentionMetadataBuilderTest, PreservesExpandedSharedFullFinalAddresses) {
-  ModelParamsView params = make_params();
+  ModelParams params = make_params();
   params.meta.batch_forward_type = BatchForwardType::DECODE;
   params.meta.q_max_seq_len = 2;
   params.meta.num_sequences = 2;
@@ -148,7 +148,7 @@ TEST(AttentionMetadataBuilderTest, PreservesExpandedSharedFullFinalAddresses) {
 }
 
 TEST(AttentionMetadataBuilderTest, MaterializesCanonicalInitialStateMask) {
-  ModelParamsView params = make_params();
+  ModelParams params = make_params();
 
   AttentionMetadata metadata =
       AttentionMetadataBuilder::build(params, /*enable_mla=*/false);
@@ -161,7 +161,7 @@ TEST(AttentionMetadataBuilderTest, MaterializesCanonicalInitialStateMask) {
 }
 
 TEST(AttentionMetadataBuilderTest, DoesNotDeriveValidityFromContextOrSlot) {
-  ModelParamsView params = make_params();
+  ModelParams params = make_params();
   params.embedding.linear_state_indices = torch::tensor({0, 0, 0}, torch::kInt);
   params.attention.device.kv_cache_tokens_nums =
       torch::tensor({9, 0, 11}, torch::kInt);
@@ -175,7 +175,7 @@ TEST(AttentionMetadataBuilderTest, DoesNotDeriveValidityFromContextOrSlot) {
 }
 
 TEST(AttentionMetadataBuilderTest, MaterializesChunkedPrefillMask) {
-  ModelParamsView params = make_params();
+  ModelParams params = make_params();
   params.meta.batch_forward_type = BatchForwardType::CHUNKED_PREFILL;
 
   AttentionMetadata metadata =
@@ -187,7 +187,7 @@ TEST(AttentionMetadataBuilderTest, MaterializesChunkedPrefillMask) {
 }
 
 TEST(AttentionMetadataBuilderTest, SkipsNativeMasksOnRequest) {
-  ModelParamsView params = make_params();
+  ModelParams params = make_params();
   const AttentionMetadataBuildOptions build_options{
       .materialize_linear_state_validity = false,
       .materialize_fia_attn_mask_ = false};
@@ -203,7 +203,7 @@ TEST(AttentionMetadataBuilderTest, SkipsNativeMasksOnRequest) {
 }
 
 TEST(AttentionMetadataBuilderTest, DecodeDoesNotMaterializeInitialStateMask) {
-  ModelParamsView params = make_params();
+  ModelParams params = make_params();
   params.meta.batch_forward_type = BatchForwardType::DECODE;
 
   AttentionMetadata metadata =
@@ -213,7 +213,7 @@ TEST(AttentionMetadataBuilderTest, DecodeDoesNotMaterializeInitialStateMask) {
 }
 
 TEST(AttentionMetadataBuilderTest, IgnoresTransportIdsWithoutLinearStateOps) {
-  ModelParamsView params = make_params();
+  ModelParams params = make_params();
   params.embedding.linear_state_ids = {-1, -1, -1};
   params.embedding.linear_state_indices =
       torch::tensor({-1, -1, -1}, torch::kInt);
@@ -226,8 +226,8 @@ TEST(AttentionMetadataBuilderTest, IgnoresTransportIdsWithoutLinearStateOps) {
 }
 
 TEST(AttentionMetadataBuilderTest, MaterializesColdMaskForDummyShard) {
-  LlmModelParams params_owner;
-  ModelParamsView params(params_owner);
+  ModelParams params_owner;
+  ModelParams& params = params_owner;
   params.meta.batch_forward_type = BatchForwardType::CHUNKED_PREFILL;
   params.meta.num_sequences = 0;
   params.meta.q_max_seq_len = 0;
@@ -258,8 +258,8 @@ TEST(AttentionMetadataBuilderTest, MaterializesColdMaskForDummyShard) {
 
 #if defined(USE_MUSA)
 TEST(AttentionMetadataBuilderTest, BuildsMusaMetadataWithCommonBuilder) {
-  LlmModelParams params_owner;
-  ModelParamsView params(params_owner);
+  ModelParams params_owner;
+  ModelParams& params = params_owner;
   params.meta.batch_forward_type = BatchForwardType::DECODE;
   params.meta.num_sequences = 2;
   params.meta.q_max_seq_len = 1;

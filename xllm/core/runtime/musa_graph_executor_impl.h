@@ -42,7 +42,7 @@ using c10::musa::MUSAStream;
 
 #include "core/common/macros.h"
 #include "core/framework/model/causal_lm.h"
-#include "core/framework/model/model_params_view.h"
+#include "core/framework/model/model_params.h"
 #include "core/kernels/musa/llm_decode_metadata_update.h"
 #include "core/kv_cache/storage/kv_cache.h"
 #include "core/runtime/executor_impl.h"
@@ -66,9 +66,9 @@ class MusaGraphPersistentParam final {
   std::shared_ptr<layer::AttentionMetadata> update(
       const torch::Tensor& tokens,
       const torch::Tensor& positions,
-      const ModelParamsView& params,
+      const ModelParams& params,
       uint32_t padded_num_tokens,
-      ModelParamsView* capture_params = nullptr);
+      ModelParams* capture_params = nullptr);
 
   // Getter methods for persistent tensors
   torch::Tensor persistent_tokens(uint32_t actual_tokens) const {
@@ -191,10 +191,10 @@ class MusaGraphPersistentParam final {
  private:
   bool can_use_llm_decode_fast_path(const torch::Tensor& tokens,
                                     const torch::Tensor& positions,
-                                    const ModelParamsView& params) const;
+                                    const ModelParams& params) const;
   void update_llm_decode_metadata_fast_path(const torch::Tensor& tokens,
                                             const torch::Tensor& positions,
-                                            const ModelParamsView& params,
+                                            const ModelParams& params,
                                             uint32_t padded_num_tokens);
 
   const ModelArgs& args_;
@@ -242,7 +242,7 @@ class MusaGraph final {
                const runtime::Options& options,
                const torch::Tensor& tokens,
                const torch::Tensor& positions,
-               const ModelParamsView& params,
+               const ModelParams& params,
                std::vector<KVCache>& kv_cache,
                uint32_t bucket_num_tokens,
                const c10::musa::MempoolId_t& pool);
@@ -252,7 +252,7 @@ class MusaGraph final {
   ModelOutput replay(const torch::Tensor& tokens,
                      const torch::Tensor& positions,
                      std::vector<KVCache>& kv_cache,
-                     const ModelParamsView& params);
+                     const ModelParams& params);
 
   // Get the hidden states from the last capture
   torch::Tensor get_hidden_states(uint32_t actual_num_tokens) const {
@@ -362,7 +362,7 @@ class MusaGraphExecutorImpl final : public ExecutorImpl {
   ModelOutput run(const torch::Tensor& tokens,
                   const torch::Tensor& positions,
                   std::vector<KVCache>& kv_caches,
-                  const ModelParamsView& params) override;
+                  ModelParams& params) override;
 
  private:
   // not own

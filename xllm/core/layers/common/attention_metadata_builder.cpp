@@ -30,7 +30,7 @@ limitations under the License.
 #include "core/framework/model/seq_lens.h"
 #include "core/layers/common/expanded_decode_metadata_builder.h"
 #include "framework/model/model_args.h"
-#include "framework/model/model_params_view.h"
+#include "framework/model/model_params.h"
 #include "layers/common/attention_metadata.h"
 
 namespace xllm::layer {
@@ -84,7 +84,7 @@ torch::Tensor to_int32_contiguous(const torch::Tensor& tensor) {
 
 void populate_fa3_attention_metadata(
     AttentionMetadata& attn_metadata,
-    const ModelParamsView& params,
+    const ModelParams& params,
     const std::optional<torch::Tensor>& attn_mask,
     bool skip_cu_seq_lens) {
   if (!skip_cu_seq_lens) {
@@ -154,7 +154,7 @@ void populate_fa3_attention_metadata(
 #endif
 
 void materialize_linear_state_validity(
-    const ModelParamsView& params,
+    const ModelParams& params,
     const std::optional<torch::Device>& device,
     const AttentionMetadataBuildOptions& build_options,
     AttentionMetadata& attn_metadata) {
@@ -210,7 +210,7 @@ void materialize_linear_state_validity(
 }
 
 AttentionMetadata build_common_attention_metadata(
-    const ModelParamsView& params,
+    const ModelParams& params,
     bool enable_mla,
     const std::string& compute_dtype,
     const std::optional<torch::Device>& device,
@@ -219,7 +219,7 @@ AttentionMetadata build_common_attention_metadata(
   AttentionMetadata attn_metadata;
   const auto forward_type = params.meta.batch_forward_type;
   attn_metadata.batch_forward_type = forward_type;
-  attn_metadata.is_causal = params.attention.host.is_causal_;
+  attn_metadata.is_causal = params.attention.host.is_causal;
   attn_metadata.is_dummy = params.meta.q_max_seq_len == 0;
 #if defined(USE_MUSA)
   if (params.attn_metadata != nullptr) {
@@ -461,7 +461,7 @@ void AttentionMetadata::use_query_layout(const AttentionMetadata& source) {
 }
 
 AttentionMetadata AttentionMetadataBuilder::build(
-    const ModelParamsView& params,
+    const ModelParams& params,
     bool enable_mla,
     const std::optional<torch::Tensor>& attn_mask,
     const std::optional<torch::Device>& device,
@@ -471,7 +471,7 @@ AttentionMetadata AttentionMetadataBuilder::build(
 }
 
 AttentionMetadata AttentionMetadataBuilder::build(
-    const ModelParamsView& params,
+    const ModelParams& params,
     bool enable_mla,
     const std::string& compute_dtype,
     const std::optional<torch::Tensor>& attn_mask,

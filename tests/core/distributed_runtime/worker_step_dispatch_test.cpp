@@ -26,7 +26,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "core/runtime/vlm_forward_params.h"
+#include "core/runtime/forward_params.h"
 
 namespace xllm {
 namespace {
@@ -62,16 +62,13 @@ class RecordingStepWorker final : public WorkerClient {
   explicit RecordingStepWorker(int64_t worker_id) : worker_id_(worker_id) {}
 
   folly::SemiFuture<std::optional<RawForwardOutput>> step_remote_async(
-      const LlmForwardInput& input,
+      const ForwardInput& input,
       std::shared_ptr<ForwardInputEncoding> encoding) override {
-    ++llm_step_calls_;
-    return record_step(input, std::move(encoding));
-  }
-
-  folly::SemiFuture<std::optional<RawForwardOutput>> step_remote_async(
-      const VlmForwardInput& input,
-      std::shared_ptr<ForwardInputEncoding> encoding) override {
-    ++vlm_step_calls_;
+    if (input.has_multimodal()) {
+      ++vlm_step_calls_;
+    } else {
+      ++llm_step_calls_;
+    }
     return record_step(input, std::move(encoding));
   }
 
@@ -133,10 +130,18 @@ class RecordingStepWorker final : public WorkerClient {
   int64_t worker_id_;
 };
 
-template <typename Input>
-class WorkerStepDispatchTest : public ::testing::Test {
+class WorkerStepDispatchTest : public ::testing::TestWithParam<bool> {
  protected:
   void SetUp() override { GTEST_FLAG_SET(death_test_style, "threadsafe"); }
+
+  std::vector<ForwardInput> make_inputs(size_t count) {
+    std::vector<ForwardInput> inputs;
+    inputs.reserve(count);
+    for (size_t index = 0; index < count; ++index) {
+      inputs.emplace_back(GetParam());
+    }
+    return inputs;
+  }
 
   void make_workers(uint32_t count) {
     workers_.reserve(count);
@@ -148,8 +153,8 @@ class WorkerStepDispatchTest : public ::testing::Test {
     }
   }
 
-  static auto result_getter() {
-    if constexpr (std::is_same_v<Input, LlmForwardInput>) {
+  auto result_getter() {
+    if (!GetParam()) {
       return &WorkerClient::get_last_llm_step_result_async;
     } else {
       return &WorkerClient::get_last_vlm_step_result_async;
@@ -158,27 +163,21 @@ class WorkerStepDispatchTest : public ::testing::Test {
 
   void expect_calls(uint32_t rank, int32_t steps, int32_t results) {
     const auto& worker = recordings_[rank];
-    EXPECT_EQ(worker->llm_step_calls_,
-              (std::is_same_v<Input, LlmForwardInput> ? steps : 0));
-    EXPECT_EQ(worker->vlm_step_calls_,
-              (std::is_same_v<Input, VlmForwardInput> ? steps : 0));
-    EXPECT_EQ(worker->llm_result_calls_,
-              (std::is_same_v<Input, LlmForwardInput> ? results : 0));
-    EXPECT_EQ(worker->vlm_result_calls_,
-              (std::is_same_v<Input, VlmForwardInput> ? results : 0));
+    EXPECT_EQ(worker->llm_step_calls_, (!GetParam() ? steps : 0));
+    EXPECT_EQ(worker->vlm_step_calls_, (GetParam() ? steps : 0));
+    EXPECT_EQ(worker->llm_result_calls_, (!GetParam() ? results : 0));
+    EXPECT_EQ(worker->vlm_result_calls_, (GetParam() ? results : 0));
   }
 
   std::vector<std::shared_ptr<WorkerClient>> workers_;
   std::vector<std::shared_ptr<RecordingStepWorker>> recordings_;
 };
 
-using StepInputs = ::testing::Types<LlmForwardInput, VlmForwardInput>;
-TYPED_TEST_SUITE(WorkerStepDispatchTest, StepInputs);
+INSTANTIATE_TEST_SUITE_P(InputModes, WorkerStepDispatchTest, ::testing::Bool());
 
-TYPED_TEST(WorkerStepDispatchTest,
-           SharesFullDpInputAndEncodingAcrossTpCpWorkers) {
+TEST_P(WorkerStepDispatchTest, SharesFullDpInputAndEncodingAcrossTpCpWorkers) {
   this->make_workers(/*count=*/6);
-  std::vector<TypeParam> inputs(2);
+  auto inputs = make_inputs(2);
   inputs[0].token_ids = torch::tensor({11, 12, 13}, torch::kInt32);
   inputs[1].token_ids = torch::tensor({21, 22, 23, 24}, torch::kInt32);
   auto results =
@@ -200,9 +199,9 @@ TYPED_TEST(WorkerStepDispatchTest,
   EXPECT_NE(this->recordings_[0]->encoding_, this->recordings_[3]->encoding_);
 }
 
-TYPED_TEST(WorkerStepDispatchTest, AvoidsEncodingCacheForSingleWorkerGroups) {
+TEST_P(WorkerStepDispatchTest, AvoidsEncodingCacheForSingleWorkerGroups) {
   this->make_workers(/*count=*/2);
-  std::vector<TypeParam> inputs(2);
+  auto inputs = make_inputs(2);
   const auto results =
       dispatch_worker_step(this->workers_, inputs, /*workers_per_dp_rank=*/1);
   ASSERT_EQ(results.size(), 2u);
@@ -210,10 +209,9 @@ TYPED_TEST(WorkerStepDispatchTest, AvoidsEncodingCacheForSingleWorkerGroups) {
   EXPECT_EQ(this->recordings_[1]->encoding_, nullptr);
 }
 
-TYPED_TEST(WorkerStepDispatchTest,
-           DispatchesEmptyRanksAndPreservesAbsentOutputs) {
+TEST_P(WorkerStepDispatchTest, DispatchesEmptyRanksAndPreservesAbsentOutputs) {
   this->make_workers(/*count=*/4);
-  std::vector<TypeParam> inputs(2);
+  auto inputs = make_inputs(2);
   inputs[0].token_ids = torch::tensor({11, 12}, torch::kInt32);
   this->recordings_[2]->absent_output_ = true;
   this->recordings_[3]->absent_output_ = true;
@@ -229,7 +227,7 @@ TYPED_TEST(WorkerStepDispatchTest,
   }
 }
 
-TYPED_TEST(WorkerStepDispatchTest, RetainsWorkerOrderForReversedRpcCompletion) {
+TEST_P(WorkerStepDispatchTest, RetainsWorkerOrderForReversedRpcCompletion) {
   this->make_workers(/*count=*/4);
   for (const auto& worker : this->recordings_) {
     worker->pending_ =
@@ -240,7 +238,7 @@ TYPED_TEST(WorkerStepDispatchTest, RetainsWorkerOrderForReversedRpcCompletion) {
       this->recordings_[rank]->pending_->setValue(output_for_worker(rank));
     }
   };
-  std::vector<TypeParam> inputs(2);
+  auto inputs = make_inputs(2);
   auto results =
       dispatch_worker_step(this->workers_, inputs, /*workers_per_dp_rank=*/2);
   ASSERT_EQ(results.size(), 4u);
@@ -252,33 +250,33 @@ TYPED_TEST(WorkerStepDispatchTest, RetainsWorkerOrderForReversedRpcCompletion) {
   }
 }
 
-TYPED_TEST(WorkerStepDispatchTest, RejectsInputCountThatDoesNotMatchTopology) {
+TEST_P(WorkerStepDispatchTest, RejectsInputCountThatDoesNotMatchTopology) {
   this->make_workers(/*count=*/4);
-  std::vector<TypeParam> inputs(3);
+  auto inputs = make_inputs(3);
   EXPECT_DEATH(dispatch_worker_step(this->workers_,
                                     inputs,
                                     /*workers_per_dp_rank=*/2),
                "Check failed");
 }
 
-TYPED_TEST(WorkerStepDispatchTest, RejectsRpcFailureOnNonDriverWorker) {
+TEST_P(WorkerStepDispatchTest, RejectsRpcFailureOnNonDriverWorker) {
   this->make_workers(/*count=*/4);
   this->recordings_[1]->rpc_failure_ = true;
-  std::vector<TypeParam> inputs(2);
+  auto inputs = make_inputs(2);
   EXPECT_DEATH(dispatch_worker_step(this->workers_,
                                     inputs,
                                     /*workers_per_dp_rank=*/2),
                "Failed to execute model, worker RPC failed");
 }
 
-TYPED_TEST(WorkerStepDispatchTest, CollectsDriversWithTheFullTpCpStride) {
+TEST_P(WorkerStepDispatchTest, CollectsDriversWithTheFullTpCpStride) {
   this->make_workers(/*count=*/6);
   this->recordings_[1]->rpc_failure_ = true;
   this->recordings_[2]->rpc_failure_ = true;
   this->recordings_[4]->rpc_failure_ = true;
   this->recordings_[5]->rpc_failure_ = true;
   auto results = collect_worker_step_results(
-      this->workers_, /*stride=*/3, TestFixture::result_getter());
+      this->workers_, /*stride=*/3, result_getter());
   ASSERT_EQ(results.size(), 2u);
   EXPECT_EQ(results[0].value()->prepared_token, 0);
   EXPECT_EQ(results[1].value()->prepared_token, 3);
@@ -289,11 +287,10 @@ TYPED_TEST(WorkerStepDispatchTest, CollectsDriversWithTheFullTpCpStride) {
   }
 }
 
-TYPED_TEST(WorkerStepDispatchTest,
-           CollectsAllShardOutputsWithoutConsumingThem) {
+TEST_P(WorkerStepDispatchTest, CollectsAllShardOutputsWithoutConsumingThem) {
   this->make_workers(/*count=*/4);
   auto results = collect_worker_step_results(
-      this->workers_, /*stride=*/1, TestFixture::result_getter());
+      this->workers_, /*stride=*/1, result_getter());
   ASSERT_EQ(results.size(), 4u);
   for (uint32_t rank = 0; rank < 4; ++rank) {
     this->expect_calls(rank, /*steps=*/0, /*results=*/1);
@@ -303,25 +300,25 @@ TYPED_TEST(WorkerStepDispatchTest,
   }
 }
 
-TYPED_TEST(WorkerStepDispatchTest, RejectsMissingCollectedDriverOutput) {
+TEST_P(WorkerStepDispatchTest, RejectsMissingCollectedDriverOutput) {
   this->make_workers(/*count=*/4);
   this->recordings_[2]->absent_output_ = true;
   EXPECT_DEATH(collect_worker_step_results(
-                   this->workers_, /*stride=*/2, TestFixture::result_getter()),
+                   this->workers_, /*stride=*/2, result_getter()),
                "Failed to get last step results, result has no value");
 }
 
-TYPED_TEST(WorkerStepDispatchTest, RejectsCollectedDriverRpcFailure) {
+TEST_P(WorkerStepDispatchTest, RejectsCollectedDriverRpcFailure) {
   this->make_workers(/*count=*/4);
   this->recordings_[2]->rpc_failure_ = true;
   EXPECT_DEATH(collect_worker_step_results(
-                   this->workers_, /*stride=*/2, TestFixture::result_getter()),
+                   this->workers_, /*stride=*/2, result_getter()),
                "Failed to get last step results, result has no value");
 }
 
-TYPED_TEST(WorkerStepDispatchTest, HasNoOutputsOnAnEngineWithoutWorkers) {
+TEST_P(WorkerStepDispatchTest, HasNoOutputsOnAnEngineWithoutWorkers) {
   auto results = collect_worker_step_results(
-      this->workers_, /*stride=*/0, TestFixture::result_getter());
+      this->workers_, /*stride=*/0, result_getter());
   EXPECT_TRUE(results.empty());
 }
 

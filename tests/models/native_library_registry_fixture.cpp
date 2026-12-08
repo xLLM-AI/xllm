@@ -33,7 +33,7 @@ class NativeLibraryExecutor final : public ExecutorImpl {
   ModelOutput run(const torch::Tensor& tokens,
                   const torch::Tensor& /*positions*/,
                   std::vector<KVCache>& /*kv_caches*/,
-                  const ModelParamsView& /*params*/) override {
+                  ModelParams& /*params*/) override {
     return ModelOutput(tokens);
   }
 };

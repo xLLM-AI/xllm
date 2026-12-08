@@ -57,7 +57,7 @@ namespace py = pybind11;
 namespace xllm {
 namespace {
 
-py::object py_layer_synchronizer(const ModelParamsView& params) {
+py::object py_layer_synchronizer(const ModelParams& params) {
 #if defined(USE_NPU)
   if (const auto& synchronizer = params.parallel.layer_synchronizer) {
     return py::cast(synchronizer);
@@ -68,7 +68,7 @@ py::object py_layer_synchronizer(const ModelParamsView& params) {
   return py::none();
 }
 
-py::object mtp_topk_indices(const ModelParamsView& params) {
+py::object mtp_topk_indices(const ModelParams& params) {
   if (params.mtp_topk_state != nullptr) {
     const auto tensor = params.mtp_topk_state->as_tensor();
     CHECK(tensor.has_value())
@@ -303,7 +303,7 @@ std::optional<bool> PyExecutorImpl::write_context_kv(
     const torch::Tensor& positions,
     const torch::Tensor& slots,
     std::vector<KVCache>& kv_caches,
-    const ModelParamsView& params) {
+    const ModelParams& params) {
   torch::NoGradGuard no_grad;
   py::gil_scoped_acquire gil;
   PyCausalLM::set_active_instance(py_causal_lm_);
@@ -326,7 +326,7 @@ void PyExecutorImpl::clear_multimodal_cache() {
 ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
                                 const torch::Tensor& positions,
                                 std::vector<KVCache>& kv_caches,
-                                const ModelParamsView& params) {
+                                ModelParams& params) {
   torch::NoGradGuard no_grad;
   PyCausalLM::set_active_instance(py_causal_lm_);
 
@@ -385,8 +385,8 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
 
   // Full encoder outputs belong to the MM items; the shared gather selects
   // this step's chunk rows and builds modality masks before Python merges them.
-  if (params.has_multimodal() && params.multimodal().mm_data.valid()) {
-    auto& mm_data = params.multimodal().mm_data;
+  if (params.has_multimodal() && params.multimodal->mm_data.valid()) {
+    auto& mm_data = params.multimodal->mm_data;
     if (encoder_cache_) {
       EncoderCacheLookupVisitor lookup(encoder_cache_.get());
       CHECK(mm_data.foreach (lookup));

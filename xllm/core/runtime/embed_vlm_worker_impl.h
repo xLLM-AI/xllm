@@ -17,7 +17,7 @@ limitations under the License.
 
 #include <optional>
 
-#include "core/runtime/vlm_forward_params.h"
+#include "core/runtime/forward_params.h"
 #include "runtime/worker_impl.h"
 
 namespace xllm {
@@ -32,7 +32,7 @@ class EmbedVLMWorkerImpl final : public WorkerImpl {
 
   bool init_model(ModelContext& context) override;
 
-  std::optional<ForwardOutput> step(const VlmForwardInput& input) override;
+  std::optional<ForwardOutput> step(const ForwardInput& input) override;
 };
 
 }  // namespace xllm

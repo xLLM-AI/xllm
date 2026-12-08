@@ -57,7 +57,7 @@ constexpr uint64_t kMlaGraphKeyMask = 1ull << 62;
 constexpr uint64_t kMlaGraphKeyPayloadMask = (1ull << 62) - 1;
 
 std::optional<StaticGraphTaskSignature> make_static_graph_task_signature(
-    const ModelParamsView& params) {
+    const ModelParams& params) {
   if (params.parallel.query_start_loc.size() != 2 ||
       params.embedding.linear_state_ids.size() != 1 ||
       params.num_accepted_tokens_host.size() != 1) {
@@ -81,7 +81,7 @@ StaticGraphTaskSignature make_static_graph_task_signature(
   };
 }
 
-void reset_capture_linear_state_to_padding(ModelParamsView& params) {
+void reset_capture_linear_state_to_padding(ModelParams& params) {
   if (params.embedding.linear_state_ids.empty()) {
     return;
   }
@@ -106,7 +106,7 @@ void reset_capture_linear_state_to_padding(ModelParamsView& params) {
 
 bool is_qwen3_5_dp_graph_step_supported(const ModelArgs& args,
                                         const runtime::Options& options,
-                                        const ModelParamsView& params) {
+                                        const ModelParams& params) {
   const std::vector<int32_t>& dp_token_nums =
       params.parallel.dp_global_token_nums;
   if (!is_qwen3_5_target_model_type(args.model_type()) ||
@@ -131,7 +131,7 @@ bool is_qwen3_5_dp_graph_step_supported(const ModelArgs& args,
 }
 
 std::optional<StaticGraphTaskSignature> static_mtp_graph_task_signature(
-    const ModelParamsView& params,
+    const ModelParams& params,
     uint32_t bucket_num_tokens,
     const runtime::Options& options) {
   const int64_t spec_width = params.meta.q_max_seq_len;
@@ -235,7 +235,7 @@ std::pair<torch::Tensor, torch::Tensor> find_attention_plan_kv_cache(
 
 std::optional<std::array<const void*, 11>> spec_verify_input_addresses(
     const torch::Tensor& positions,
-    const ModelParamsView& params) {
+    const ModelParams& params) {
   // The graph key fixes tensor view shapes; this address list protects their
   // backing storage. Fixed-capacity packed buffers keep the corresponding
   // strides stable across replay generations.
@@ -265,7 +265,7 @@ ModelOutput forward_eager(CausalLM* model,
                           const torch::Tensor& tokens,
                           const torch::Tensor& positions,
                           std::vector<KVCache>& kv_cache,
-                          const ModelParamsView& params) {
+                          const ModelParams& params) {
   GraphExecutionInput input(params);
   if (params.enable_graph || params.attn_metadata != nullptr) {
     auto& eager_params = input.mutable_params();
@@ -303,7 +303,7 @@ void AclGraph::capture(CausalLM* model,
                        const runtime::Options& options,
                        const torch::Tensor& tokens,
                        const torch::Tensor& positions,
-                       const ModelParamsView& params,
+                       const ModelParams& params,
                        std::vector<KVCache>& kv_cache,
                        uint32_t bucket_num_tokens,
                        c10_npu::MempoolId_t graph_pool) {
@@ -339,10 +339,9 @@ void AclGraph::capture(CausalLM* model,
                                                /*skip_token_update=*/false,
                                                /*for_capture=*/true);
 
-  // Use the returned ModelParamsView for graph capture
-  CHECK(graph_params.has_value())
-      << "update() should return ModelParamsView when "
-         "return_capture_params=true";
+  // Use the returned ModelParams for graph capture
+  CHECK(graph_params.has_value()) << "update() should return ModelParams when "
+                                     "return_capture_params=true";
   if (model->is_hybrid_linear_attention()) {
     reset_capture_linear_state_to_padding(graph_params.value());
   }
@@ -492,7 +491,7 @@ void AclGraph::capture(CausalLM* model,
   static_graph_task_signature_ = static_graph_task_signature;
 }
 
-void AclGraph::replay_and_update_task_params(const ModelParamsView& params,
+void AclGraph::replay_and_update_task_params(const ModelParams& params,
                                              bool update_causal_conv1d_tasks) {
   auto& causal_conv1d_tasks = graph_task_context_->causal_conv1d_tasks;
   auto& fused_infer_attention_tasks =
@@ -686,7 +685,7 @@ void AclGraph::make_current_stream_wait_for_graph(aclrtStream current_stream) {
 
 void AclGraph::prepare_model_graph_metadata(CausalLM* model,
                                             const torch::Tensor& positions,
-                                            ModelParamsView& params) {
+                                            ModelParams& params) {
   CHECK(model != nullptr) << "ACL graph model must not be null";
   if (!model->requires_graph_forward_metadata()) {
     return;
@@ -702,8 +701,7 @@ void AclGraph::prepare_model_graph_metadata(CausalLM* model,
       << "model graph metadata preparation did not populate attn_metadata";
 }
 
-void AclGraph::update_spec_verify_attention_tiling(
-    const ModelParamsView& params) {
+void AclGraph::update_spec_verify_attention_tiling(const ModelParams& params) {
   kernel::npu::tilelang::spec_verify_attention_tiling_update(
       params.graph.expanded_kv_seq_lens,
       graph_paged_attention_tiling_data_,
@@ -718,7 +716,7 @@ ModelOutput AclGraph::replay(CausalLM* model,
                              const torch::Tensor& tokens,
                              const torch::Tensor& positions,
                              std::vector<KVCache>& kv_cache,
-                             const ModelParamsView& params) {
+                             const ModelParams& params) {
   const uint32_t actual_num_tokens =
       static_cast<uint32_t>(tokens.size(/*dim=*/0));
   CHECK_LE(actual_num_tokens, num_tokens_)
@@ -744,7 +742,8 @@ ModelOutput AclGraph::replay(CausalLM* model,
   const bool can_use_prepared_inputs =
       replay_inputs_prepared && params.graph.input_tokens_override.defined() &&
       !needs_graph_metadata;
-  std::optional<ModelParamsView> graph_params;
+  std::optional<ModelParams> graph_params;
+  const ModelParams* spec_verify_params = nullptr;
   if (graph_paged_attention_tiling_data_.defined()) {
     if (spec_verify_input_addresses(positions, params) !=
         spec_verify_input_addresses_at_capture_) {
@@ -757,8 +756,9 @@ ModelOutput AclGraph::replay(CausalLM* model,
     // Raw TileLang launches require an explicit metadata refresh.
     persistent_param_.update_spec_verify_inputs(positions, params);
     update_spec_verify_attention_tiling(params);
-    graph_params.emplace(params);
+    spec_verify_params = &params;
     if (!params.num_accepted_tokens.defined()) {
+      graph_params.emplace(params.clone());
       graph_params->num_accepted_tokens_host.assign(params.meta.num_sequences,
                                                     /*value=*/1);
     }
@@ -779,7 +779,7 @@ ModelOutput AclGraph::replay(CausalLM* model,
                                  /*update_paged_attention_plan=*/
                                  !has_fia_tasks);
     if (updated_graph_params.has_value()) {
-      graph_params.emplace(*updated_graph_params);
+      graph_params.emplace(std::move(*updated_graph_params));
     }
     if (needs_graph_metadata) {
       CHECK(graph_params.has_value())
@@ -807,14 +807,16 @@ ModelOutput AclGraph::replay(CausalLM* model,
   if (graph_task_context_ == nullptr) {
     graph_.replay();
   } else {
-    CHECK(graph_params.has_value())
+    const ModelParams* replay_params =
+        graph_params ? &*graph_params : spec_verify_params;
+    CHECK(replay_params != nullptr)
         << "ACL graph task updates require the current model parameters";
     const bool use_static_graph_tasks =
         static_tasks_signaled &&
         static_graph_task_signature_ ==
-            make_static_graph_task_signature(*graph_params);
+            make_static_graph_task_signature(*replay_params);
     replay_and_update_task_params(
-        graph_params.value(),
+        *replay_params,
         /*update_causal_conv1d_tasks=*/!use_static_graph_tasks);
   }
   make_current_stream_wait_for_graph(stream);
@@ -828,7 +830,7 @@ ModelOutput AclGraph::replay(CausalLM* model,
 void AclGraph::prepare_replay_inputs(const torch::Tensor& tokens,
                                      const torch::Tensor& positions,
                                      std::vector<KVCache>& kv_cache,
-                                     const ModelParamsView& params) {
+                                     const ModelParams& params) {
   const uint32_t actual_num_tokens =
       static_cast<uint32_t>(tokens.size(/*dim=*/0));
   CHECK_LE(actual_num_tokens, num_tokens_)
@@ -889,7 +891,7 @@ AclGraphExecutorImpl::AclGraphExecutorImpl(CausalLM* model,
 }
 
 bool AclGraphExecutorImpl::supports_graph_input(
-    const ModelParamsView& params) const {
+    const ModelParams& params) const {
   if (!params.meta.batch_forward_type.is_decode() || args_.n_layers() == 1) {
     return false;
   }
@@ -897,7 +899,7 @@ bool AclGraphExecutorImpl::supports_graph_input(
     return true;
   }
   if (!model_->is_hybrid_linear_attention() || options_.cp_size() > 1 ||
-      !params.attention.host.is_causal_) {
+      !params.attention.host.is_causal) {
     return false;
   }
 
@@ -913,7 +915,7 @@ bool AclGraphExecutorImpl::supports_graph_input(
 ModelOutput AclGraphExecutorImpl::run(const torch::Tensor& tokens,
                                       const torch::Tensor& positions,
                                       std::vector<KVCache>& kv_caches,
-                                      const ModelParamsView& params) {
+                                      ModelParams& params) {
   auto run_eager = [&]() {
     return forward_eager(model_, tokens, positions, kv_caches, params);
   };
@@ -1212,7 +1214,7 @@ ModelOutput AclGraphExecutorImpl::run(const torch::Tensor& tokens,
 void AclGraphExecutorImpl::prepare_graph_input(const torch::Tensor& tokens,
                                                const torch::Tensor& positions,
                                                std::vector<KVCache>& kv_caches,
-                                               const ModelParamsView& params) {
+                                               const ModelParams& params) {
   if (graph_slot_count_ <= 1 || model_->requires_graph_forward_metadata() ||
       model_->is_hybrid_linear_attention() || !supports_graph_input(params) ||
       !is_qwen3_5_dp_graph_step_supported(args_, options_, params)) {
@@ -1321,9 +1323,8 @@ AclGraphExecutorImpl::find_spec_verify_attention_plan_class(
   return it->second;
 }
 
-uint64_t AclGraphExecutorImpl::get_graph_key(
-    uint32_t bucket_num_tokens,
-    const ModelParamsView& params) const {
+uint64_t AclGraphExecutorImpl::get_graph_key(uint32_t bucket_num_tokens,
+                                             const ModelParams& params) const {
   if (params.meta.q_max_seq_len > 1) {
     const auto num_tokens = params.graph.expanded_kv_seq_lens_vec.size();
     const auto num_requests = params.attention.host.q_seq_lens.size();

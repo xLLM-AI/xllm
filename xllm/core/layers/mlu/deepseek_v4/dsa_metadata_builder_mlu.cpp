@@ -26,7 +26,7 @@ limitations under the License.
 #include "core/common/constants.h"
 #include "core/framework/model/seq_lens.h"
 #include "core/util/tensor_helper.h"
-#include "framework/model/model_params_view.h"
+#include "framework/model/model_params.h"
 #include "layers/common/attention_metadata.h"
 #include "layers/common/attention_metadata_builder.h"
 #include "layers/common/dsa_metadata.h"
@@ -153,7 +153,7 @@ torch::Tensor build_decode_slot_mapping(const torch::Tensor& cache_block_table,
 }  // namespace
 
 AttentionMetadata DSAMetadataBuilderMlu::build(
-    const ModelParamsView& params,
+    const ModelParams& params,
     const torch::Tensor& positions,
     const std::vector<std::vector<DSACacheInfo>>& caches_info,
     const std::vector<DSAGroupInfo>& group_infos,
@@ -188,7 +188,7 @@ AttentionMetadata DSAMetadataBuilderMlu::build(
 }
 
 void DSAMetadataBuilderMlu::build_dsa_fields(
-    const ModelParamsView& params,
+    const ModelParams& params,
     const AttentionMetadata& attn_metadata,
     const torch::Tensor& positions,
     const std::vector<std::vector<DSACacheInfo>>& caches_info,

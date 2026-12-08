@@ -24,7 +24,7 @@ limitations under the License.
 #include "core/transport/worker_transport.h"
 #include "framework/model/causal_lm.h"
 #include "framework/model/model_args.h"
-#include "framework/model/model_params_view.h"
+#include "framework/model/model_params.h"
 #include "framework/quantization/quant_args.h"
 #include "framework/state_dict/state_dict.h"
 #include "runtime/executor.h"
@@ -98,15 +98,11 @@ class RemoteWorker : public WorkerClient {
 
   // Run the model and return the output.
   folly::SemiFuture<std::optional<RawForwardOutput>> step_remote_async(
-      const LlmForwardInput& inputs,
+      const ForwardInput& inputs,
       std::shared_ptr<ForwardInputEncoding> encoding = nullptr) override;
 
   folly::SemiFuture<std::optional<RawForwardOutput>> step_remote_async(
       const DiTForwardInput& inputs) override;
-
-  folly::SemiFuture<std::optional<RawForwardOutput>> step_remote_async(
-      const VlmForwardInput& inputs,
-      std::shared_ptr<ForwardInputEncoding> encoding = nullptr) override;
 
   folly::SemiFuture<folly::Unit> process_group_test_async() override;
 

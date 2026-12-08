@@ -22,11 +22,11 @@ limitations under the License.
 
 namespace xllm {
 
-class ModelParamsView;
+class ModelParams;
 
 namespace layer {
 
-void fill_dsv4_empty_dp_params(ModelParamsView& params,
+void fill_dsv4_empty_dp_params(ModelParams& params,
                                const std::vector<DSAGroupInfo>& group_infos,
                                int64_t sliding_window);
 

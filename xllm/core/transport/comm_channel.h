@@ -29,7 +29,7 @@ limitations under the License.
 #include "runtime/forward_params.h"
 
 namespace xllm {
-class VlmForwardInput;
+class ForwardInput;
 class ForwardInputEncoding;
 
 class CommChannel {
@@ -72,7 +72,7 @@ class CommChannel {
       const std::vector<KVTransferMapping>& mappings) = 0;
 
   virtual void execute_llm_model_async(
-      const LlmForwardInput& input,
+      const ForwardInput& input,
       folly::Promise<std::optional<RawForwardOutput>>& promise,
       ForwardInputEncoding* encoding = nullptr) = 0;
 
@@ -81,7 +81,7 @@ class CommChannel {
       folly::Promise<std::optional<RawForwardOutput>>& promise) = 0;
 
   virtual void execute_vlm_model_async(
-      const VlmForwardInput& input,
+      const ForwardInput& input,
       folly::Promise<std::optional<RawForwardOutput>>& promise,
       ForwardInputEncoding* encoding = nullptr) = 0;
 

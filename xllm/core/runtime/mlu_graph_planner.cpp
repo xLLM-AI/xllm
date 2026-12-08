@@ -44,7 +44,7 @@ int64_t get_bucket_num_tokens(int64_t num_tokens,
 
 bool allows_graph_mode(const xllm::runtime::Options& options,
                        xllm::mlu::GraphContextPolicy context_policy,
-                       const xllm::ModelParamsView& params) {
+                       const xllm::ModelParams& params) {
   if (!params.meta.batch_forward_type.is_decode()) {
     return false;
   }
@@ -85,7 +85,7 @@ int64_t get_graph_dp_tokens(int64_t actual_tokens,
 }
 
 bool supports_ordinary_graph(const xllm::runtime::Options& options,
-                             const xllm::ModelParamsView& params) {
+                             const xllm::ModelParams& params) {
   const auto& token_nums = params.parallel.dp_global_token_nums;
   if (options.is_draft_engine() ||
       std::find(token_nums.begin(), token_nums.end(), /*value=*/0) !=
@@ -106,7 +106,7 @@ bool supports_ordinary_graph(const xllm::runtime::Options& options,
 }
 
 bool supports_grouped_graph(const xllm::runtime::Options& options,
-                            const xllm::ModelParamsView& params) {
+                            const xllm::ModelParams& params) {
   if (options.cp_size() > 1 || params.meta.q_max_seq_len <= 0 ||
       params.meta.num_sequences <= 0 || params.prefill_without_cache) {
     return false;
@@ -133,7 +133,7 @@ bool supports_grouped_graph(const xllm::runtime::Options& options,
          params.attention.device.new_cache_slots.defined();
 }
 
-bool supports_graph_history(const xllm::ModelParamsView& params,
+bool supports_graph_history(const xllm::ModelParams& params,
                             int64_t graph_max_kv_seq_len,
                             int32_t block_size) {
   if (!params.attention.device.block_tables.defined()) {
@@ -150,7 +150,7 @@ bool supports_graph_history(const xllm::ModelParamsView& params,
 
 std::optional<GraphLayout> get_graph_layout(
     int64_t tokens,
-    const xllm::ModelParamsView& params,
+    const xllm::ModelParams& params,
     const xllm::runtime::Options& options,
     bool grouped,
     bool state_required) {
@@ -294,7 +294,7 @@ MluGraphPlanner::MluGraphPlanner(GraphPlannerConfig config)
 }
 
 GraphDecision MluGraphPlanner::plan(int64_t tokens,
-                                    const ModelParamsView& params) const {
+                                    const ModelParams& params) const {
   const runtime::Options& options = config_.options;
   if (!allows_graph_mode(options, config_.context_policy_, params)) {
     return EagerReason::NON_DECODE;

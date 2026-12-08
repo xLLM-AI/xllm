@@ -21,7 +21,7 @@ limitations under the License.
 #include "core/framework/model/model_output.h"
 #include "core/framework/sampling/sampling_params.h"
 #include "core/framework/speculative/embedding_cache.h"
-#include "runtime/vlm_forward_params.h"
+#include "runtime/forward_params.h"
 
 namespace xllm {
 
@@ -94,10 +94,7 @@ void prepare_first_draft_inputs(EmbeddingCache& embedding_cache,
 }
 
 template void prepare_first_draft_inputs(EmbeddingCache&,
-                                         const LlmForwardInput&,
-                                         ForwardOutput&);
-template void prepare_first_draft_inputs(EmbeddingCache&,
-                                         const VlmForwardInput&,
+                                         const ForwardInput&,
                                          ForwardOutput&);
 
 }  // namespace xllm

@@ -28,11 +28,10 @@ class OxygenModelImpl : public QWen3ModelImpl {
   ModelOutput forward(torch::Tensor tokens,
                       torch::Tensor positions,
                       std::vector<KVCache>& kv_caches,
-                      const ModelParamsView& input_params) override {
+                      const ModelParams& input_params) override {
     const bool use_deepstack = input_params.has_multimodal() &&
-                               !input_params.multimodal().deep_stacks.empty();
-    ModelParamsView& input_params_new =
-        const_cast<ModelParamsView&>(input_params);
+                               !input_params.multimodal->deep_stacks.empty();
+    ModelParams input_params_new = input_params.clone();
     std::vector<torch::Tensor> deep_stacks;
 
     if (tokens.numel() == 0) {
@@ -47,8 +46,8 @@ class OxygenModelImpl : public QWen3ModelImpl {
       h = embed_tokens_(tokens);
     }
     if (use_deepstack) {
-      deep_stacks = input_params.multimodal()
-                        .deep_stacks;  // [num_deepstack, hidden_size]
+      deep_stacks =
+          input_params.multimodal->deep_stacks;  // [num_deepstack, hidden_size]
     }
 
     auto& dp_token_nums = input_params_new.parallel.dp_global_token_nums;

@@ -21,7 +21,7 @@ limitations under the License.
 #include <algorithm>
 #include <utility>
 
-#include "core/framework/model/model_params_view.h"
+#include "core/framework/model/model_params.h"
 #include "core/layers/common/attention_metadata.h"
 #include "core/util/pybind_helper.h"
 #include "core/util/tensor_helper.h"
@@ -210,7 +210,7 @@ const layer::ExpandedDecodeMetadata& PyExpandedDecodeMetadataView::metadata()
 
 PyAttentionMetadataView::PyAttentionMetadataView(
     std::shared_ptr<layer::AttentionMetadata> metadata,
-    const ModelParamsView& params)
+    ModelParams& params)
     : metadata_(std::move(metadata)),
       num_requests_(params.meta.execution_batch.num_reqs > 0
                         ? params.meta.execution_batch.num_reqs

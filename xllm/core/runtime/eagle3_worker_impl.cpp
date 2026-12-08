@@ -22,19 +22,16 @@ limitations under the License.
 
 namespace xllm {
 
-template <typename TargetInput>
-Eagle3WorkerImpl<TargetInput>::Eagle3WorkerImpl(
-    const ParallelArgs& parallel_args,
-    const torch::Device& device,
-    const runtime::Options& options,
-    WorkerType worker_type)
-    : MTPWorkerImpl<TargetInput>(
+Eagle3WorkerImpl::Eagle3WorkerImpl(const ParallelArgs& parallel_args,
+                                   const torch::Device& device,
+                                   const runtime::Options& options,
+                                   WorkerType worker_type)
+    : MTPWorkerImpl(
           parallel_args,
           device,
           options,
           [&options] {
-            auto draft_opts =
-                MTPWorkerImpl<TargetInput>::draft_options(options);
+            auto draft_opts = MTPWorkerImpl::draft_options(options);
             draft_opts.enable_graph(/*enable_graph=*/false)
                 .enable_graph_mode_decode_no_padding(
                     /*enable_graph_mode_decode_no_padding=*/false)
@@ -49,13 +46,9 @@ Eagle3WorkerImpl<TargetInput>::Eagle3WorkerImpl(
          "(cp_size > 1).";
 }
 
-template <typename TargetInput>
-Eagle3WorkerImpl<TargetInput>::~Eagle3WorkerImpl() {
-  this->drain_pending_execution();
-}
+Eagle3WorkerImpl::~Eagle3WorkerImpl() { this->drain_pending_execution(); }
 
-template <typename TargetInput>
-int64_t Eagle3WorkerImpl<TargetInput>::get_embedding_placeholder_size() const {
+int64_t Eagle3WorkerImpl::get_embedding_placeholder_size() const {
   const auto& args = context_.get_model_args();
   constexpr int64_t kDefaultCaptureLayers = 3;
   return args.layers_to_capture().empty()
@@ -63,8 +56,7 @@ int64_t Eagle3WorkerImpl<TargetInput>::get_embedding_placeholder_size() const {
              : AuxHiddenCapture::aux_hidden_dim(args);
 }
 
-template <typename TargetInput>
-void Eagle3WorkerImpl<TargetInput>::check_draft_input_embedding(
+void Eagle3WorkerImpl::check_draft_input_embedding(
     const torch::Tensor& embedding,
     const std::string& phase) const {
   if (!embedding.defined()) {
@@ -99,8 +91,5 @@ void Eagle3WorkerImpl<TargetInput>::check_draft_input_embedding(
       << ". Check that the target model captures its aux hidden-state layers "
          "for Eagle3.";
 }
-
-template class Eagle3WorkerImpl<LlmForwardInput>;
-template class Eagle3WorkerImpl<VlmForwardInput>;
 
 }  // namespace xllm

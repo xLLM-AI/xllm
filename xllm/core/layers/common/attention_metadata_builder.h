@@ -25,7 +25,7 @@ limitations under the License.
 
 namespace xllm {
 struct ModelArgs;
-class ModelParamsView;
+class ModelParams;
 
 namespace layer {
 
@@ -50,18 +50,18 @@ class AttentionMetadataBuilder {
   static bool build_linear_prefill(AttentionMetadata& attn_metadata,
                                    int64_t block_size);
 
-  // Build AttentionMetadata from ModelParamsView with default compute_dtype
+  // Build AttentionMetadata from ModelParams with default compute_dtype
   // ("float").
   static AttentionMetadata build(
-      const ModelParamsView& params,
+      const ModelParams& params,
       bool enable_mla,
       const std::optional<torch::Tensor>& attn_mask = {},
       const std::optional<torch::Device>& device = std::nullopt,
       const AttentionMetadataBuildOptions& build_options = {});
 
-  // Build AttentionMetadata from ModelParamsView with specified compute_dtype.
+  // Build AttentionMetadata from ModelParams with specified compute_dtype.
   static AttentionMetadata build(
-      const ModelParamsView& params,
+      const ModelParams& params,
       bool enable_mla,
       const std::string& compute_dtype,
       const std::optional<torch::Tensor>& attn_mask = {},

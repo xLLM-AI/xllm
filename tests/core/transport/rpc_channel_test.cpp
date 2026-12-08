@@ -28,7 +28,7 @@ limitations under the License.
 
 #include "core/distributed_runtime/remote_worker.h"
 #include "core/transport/worker_transport.h"
-#include "runtime/vlm_forward_params.h"
+#include "runtime/forward_params.h"
 
 namespace xllm {
 namespace {
@@ -232,7 +232,7 @@ class RpcChannelTest : public ::testing::Test {
 };
 
 TEST_F(RpcChannelTest, RoutesLLMInputToItsOwnRpc) {
-  LlmForwardInput input;
+  ForwardInput input;
   folly::Promise<std::optional<RawForwardOutput>> promise;
   auto future = promise.getSemiFuture();
   channel_.execute_llm_model_async(input, promise);
@@ -278,7 +278,7 @@ TEST_F(RpcChannelTest, RestoreAcknowledgesRegistrationBeforeCopyCompletion) {
   auto restored = worker.transfer_kv_blocks(/*batch_id=*/73, {info});
   ASSERT_EQ(registration_requested.wait_for(std::chrono::seconds(5)),
             std::future_status::ready);
-  LlmForwardInput input;
+  ForwardInput input;
   auto forward = worker.step_remote_async(input);
   EXPECT_EQ(completion_requested.wait_for(std::chrono::milliseconds(50)),
             std::future_status::timeout);
@@ -302,7 +302,7 @@ TEST_F(RpcChannelTest, RejectsCompletionForAnUnregisteredRestore) {
 }
 
 TEST_F(RpcChannelTest, RoutesVLMInputToItsOwnRpc) {
-  VlmForwardInput input;
+  ForwardInput input(/*is_multimodal=*/true);
   folly::Promise<std::optional<RawForwardOutput>> promise;
   auto future = promise.getSemiFuture();
   channel_.execute_vlm_model_async(input, promise);

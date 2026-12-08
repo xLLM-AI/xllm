@@ -30,7 +30,7 @@ limitations under the License.
 #include "core/framework/batch/batch_output_handler.h"
 #include "core/framework/batch/batch_state.h"
 #include "core/framework/request/request.h"
-#include "core/runtime/vlm_forward_params.h"
+#include "core/runtime/forward_params.h"
 
 namespace xllm {
 
@@ -69,8 +69,7 @@ class Batch final {
 
   Sequence* operator[](size_t index) const;
 
-  template <typename Input = LlmForwardInput>
-  Input prepare_forward_input(
+  ForwardInput prepare_forward_input(
       const ModelArgs& args,
       ThreadPool* thread_pool = nullptr,
       ForwardInputOptions options = {},

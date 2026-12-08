@@ -42,10 +42,10 @@ namespace {
 
 constexpr int32_t kBlockSize = 4;
 
-LlmForwardInput make_draft_input(int64_t batch_size,
-                                 int64_t hidden_size,
-                                 int64_t query_width = 2) {
-  LlmForwardInput input;
+ForwardInput make_draft_input(int64_t batch_size,
+                              int64_t hidden_size,
+                              int64_t query_width = 2) {
+  ForwardInput input;
   input.token_ids = torch::zeros({batch_size * query_width}, torch::kInt);
   input.positions = torch::zeros({batch_size * query_width}, torch::kInt);
   input.input_params.embedding.input_embedding =
@@ -55,9 +55,9 @@ LlmForwardInput make_draft_input(int64_t batch_size,
   return input;
 }
 
-LlmForwardInput make_block_table_source(const torch::Tensor& block_tables,
-                                        std::vector<int32_t> kv_seq_lens) {
-  LlmForwardInput input;
+ForwardInput make_block_table_source(const torch::Tensor& block_tables,
+                                     std::vector<int32_t> kv_seq_lens) {
+  ForwardInput input;
   input.input_params.attention.device.block_tables = block_tables;
   input.input_params.attention.host.block_tables = block_tables;
   input.input_params.attention.host.kv_seq_lens = std::move(kv_seq_lens);
@@ -65,8 +65,8 @@ LlmForwardInput make_block_table_source(const torch::Tensor& block_tables,
   return input;
 }
 
-void prepare_single_sequence(LlmForwardInput& draft_input,
-                             const LlmForwardInput& block_table_source,
+void prepare_single_sequence(ForwardInput& draft_input,
+                             const ForwardInput& block_table_source,
                              int32_t base_kv_seq_len,
                              bool rebuild_expanded_decode_metadata = true) {
   const torch::Tensor accepted_tokens = torch::tensor({{42, -1}}, torch::kLong);
@@ -99,11 +99,10 @@ void prepend_python_model_path() {
 }
 
 TEST(MtpAsyncInputBuilderTest, BuildsExpandedMetadataAcrossBlockBoundary) {
-  LlmForwardInput draft_input = make_draft_input(/*batch_size=*/1,
-                                                 /*hidden_size=*/2);
+  ForwardInput draft_input = make_draft_input(/*batch_size=*/1,
+                                              /*hidden_size=*/2);
   const torch::Tensor block_tables = torch::tensor({{10, 11}}, torch::kInt);
-  LlmForwardInput block_table_source =
-      make_block_table_source(block_tables, {5});
+  ForwardInput block_table_source = make_block_table_source(block_tables, {5});
 
   prepare_single_sequence(
       draft_input, block_table_source, /*base_kv_seq_len=*/5);
@@ -122,15 +121,14 @@ TEST(MtpAsyncInputBuilderTest, BuildsExpandedMetadataAcrossBlockBoundary) {
 }
 
 TEST(MtpAsyncInputBuilderTest, CanSkipExpandedMetadataRebuild) {
-  LlmForwardInput draft_input = make_draft_input(/*batch_size=*/1,
-                                                 /*hidden_size=*/2);
+  ForwardInput draft_input = make_draft_input(/*batch_size=*/1,
+                                              /*hidden_size=*/2);
   const torch::Tensor template_block_tables =
       torch::tensor({{90, 91}, {90, 91}}, torch::kInt);
   draft_input.input_params.attention.device.block_tables =
       template_block_tables;
   const torch::Tensor block_tables = torch::tensor({{10, 11}}, torch::kInt);
-  LlmForwardInput block_table_source =
-      make_block_table_source(block_tables, {5});
+  ForwardInput block_table_source = make_block_table_source(block_tables, {5});
 
   prepare_single_sequence(draft_input,
                           block_table_source,
@@ -149,7 +147,7 @@ TEST(MtpAsyncInputBuilderTest,
       torch::tensor({{10, 11, 12}, {20, 21, 22}, {0, 0, 0}}, torch::kInt);
   const torch::Tensor shared_tables =
       torch::tensor({{60, 62, 64}, {100, 102, 104}, {60, 60, 60}}, torch::kInt);
-  LlmForwardInput source;
+  ForwardInput source;
   source.input_params.attention.device.block_tables = logical_tables;
   source.input_params.attention.host.block_tables = logical_tables;
   source.input_params.attention.device.shared_full_block_table = shared_tables;
@@ -163,8 +161,7 @@ TEST(MtpAsyncInputBuilderTest,
   const torch::Tensor base_lengths = torch::tensor({5, 7, 5}, torch::kInt);
 
   for (const bool rebuild : {false, true}) {
-    LlmForwardInput draft =
-        make_draft_input(/*batch_size=*/3, /*hidden_size=*/2);
+    ForwardInput draft = make_draft_input(/*batch_size=*/3, /*hidden_size=*/2);
     auto& attention = draft.input_params.attention.device;
     attention.block_tables = logical_tables.repeat_interleave(2, /*dim=*/0);
     attention.shared_full_block_table =
@@ -201,9 +198,9 @@ TEST(MtpAsyncInputBuilderTest,
 }
 
 TEST(MtpAsyncInputBuilderTest, RefreshesSharedVerifierPrefixSlots) {
-  LlmForwardInput draft = make_draft_input(/*batch_size=*/2,
-                                           /*hidden_size=*/2,
-                                           /*query_width=*/3);
+  ForwardInput draft = make_draft_input(/*batch_size=*/2,
+                                        /*hidden_size=*/2,
+                                        /*query_width=*/3);
   auto& attention = draft.input_params.attention.device;
   const torch::Tensor logical_tables =
       torch::tensor({{10, 11}, {0, 0}}, torch::kInt);
@@ -233,8 +230,8 @@ TEST(MtpAsyncInputBuilderTest, RefreshesSharedVerifierPrefixSlots) {
 }
 
 TEST(MtpAsyncInputBuilderTest, KeepsGenericPagedMetadataSeparate) {
-  LlmModelParams params_owner;
-  ModelParamsView params(params_owner);
+  ModelParams params_owner;
+  ModelParams& params = params_owner;
   params.attention.device.paged_kv_indptr = torch::tensor({0, 1}, torch::kInt);
   params.attention.device.paged_kv_indices = torch::tensor({99}, torch::kInt);
   params.attention.device.paged_kv_last_page_len =
@@ -258,11 +255,10 @@ TEST(MtpAsyncInputBuilderTest, KeepsGenericPagedMetadataSeparate) {
 }
 
 TEST(MtpAsyncInputBuilderTest, SupportsMaximumBlockTableWidth) {
-  LlmForwardInput draft_input = make_draft_input(/*batch_size=*/1,
-                                                 /*hidden_size=*/2);
+  ForwardInput draft_input = make_draft_input(/*batch_size=*/1,
+                                              /*hidden_size=*/2);
   const torch::Tensor block_tables = torch::tensor({{10, 11}}, torch::kInt);
-  LlmForwardInput block_table_source =
-      make_block_table_source(block_tables, {8});
+  ForwardInput block_table_source = make_block_table_source(block_tables, {8});
 
   prepare_single_sequence(
       draft_input, block_table_source, /*base_kv_seq_len=*/8);
@@ -277,11 +273,10 @@ TEST(MtpAsyncInputBuilderTest, SupportsMaximumBlockTableWidth) {
 }
 
 TEST(MtpAsyncInputBuilderTest, RejectsPageCountBeyondBlockTableWidth) {
-  LlmForwardInput draft_input = make_draft_input(/*batch_size=*/1,
-                                                 /*hidden_size=*/2);
+  ForwardInput draft_input = make_draft_input(/*batch_size=*/1,
+                                              /*hidden_size=*/2);
   const torch::Tensor block_tables = torch::tensor({{10, 11}}, torch::kInt);
-  LlmForwardInput block_table_source =
-      make_block_table_source(block_tables, {9});
+  ForwardInput block_table_source = make_block_table_source(block_tables, {9});
 
   EXPECT_DEATH(prepare_single_sequence(
                    draft_input, block_table_source, /*base_kv_seq_len=*/9),
@@ -292,8 +287,8 @@ TEST(MtpAsyncInputBuilderTest, PybindViewUsesBatchPhaseForChunkedPrefill) {
   auto metadata = std::make_shared<layer::AttentionMetadata>();
   metadata->batch_forward_type = BatchForwardType::DECODE;
   metadata->set_query_lengths(/*lengths=*/{2});
-  LlmModelParams storage;
-  PyAttentionMetadataView view(metadata, ModelParamsView(storage));
+  ModelParams storage;
+  PyAttentionMetadataView view(metadata, storage);
   EXPECT_FALSE(view.is_chunked_prefill());
   metadata->batch_forward_type = BatchForwardType::MIXED;
   EXPECT_TRUE(view.is_chunked_prefill());
@@ -323,8 +318,8 @@ TEST(MtpAsyncInputBuilderTest, PybindViewOwnsGlobalDpKvMaxSequenceLengths) {
   for (const std::vector<int32_t>& expected : histories) {
     py::object py_metadata;
     {
-      LlmModelParams storage;
-      ModelParamsView params(storage);
+      ModelParams storage;
+      ModelParams& params = storage;
       params.parallel.dp_global_token_nums = {expected[0] == 0 ? 0 : 1,
                                               expected[1] == 0 ? 0 : 1};
       params.parallel.dp_global_kv_max_seq_lens = expected;
@@ -375,8 +370,8 @@ TEST(MtpAsyncInputBuilderTest, PybindViewExposesLinearStateReadAndWriteSlots) {
   metadata->batch_forward_type = BatchForwardType::PREFILL;
   metadata->is_dummy = true;
 
-  LlmModelParams params_owner;
-  ModelParamsView params(params_owner);
+  ModelParams params_owner;
+  ModelParams& params = params_owner;
   params.embedding.linear_state_ids = {3, 7};
   params.embedding.linear_state_indices = torch::tensor({3, 7}, torch::kInt);
   params.embedding.linear_state_read_ids = {2, 6};
@@ -429,8 +424,8 @@ TEST(MtpAsyncInputBuilderTest, PybindViewsPreserveGraphMetadataStorage) {
   runner.attr("attention_backend") = types.attr("SimpleNamespace")(
       py::arg("page_size") = kBlockSize, py::arg("is_mla") = false);
 
-  LlmModelParams params_owner;
-  ModelParamsView params(params_owner);
+  ModelParams params_owner;
+  ModelParams& params = params_owner;
   params.meta.num_sequences = 6;
   params.parallel.dp_global_token_nums = {6, 0};
   params.parallel = params.parallel.to(torch::Device(torch::kCPU));
@@ -510,8 +505,7 @@ TEST(MtpAsyncInputBuilderNpuTest,
       tokens, positions, lengths, tables, kBlockSize, shared_tables);
   ASSERT_TRUE(prepared.has_value());
 
-  LlmForwardInput draft =
-      make_draft_input(/*batch_size=*/2, kHiddenSize, kWidth);
+  ForwardInput draft = make_draft_input(/*batch_size=*/2, kHiddenSize, kWidth);
   auto& attention = draft.input_params.attention.device;
   attention.block_tables = tables;
   attention.shared_full_block_table = shared_tables;

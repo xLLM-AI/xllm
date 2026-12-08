@@ -28,12 +28,12 @@ limitations under the License.
 
 namespace xllm {
 
-template <typename TargetInput>
-class DFlashWorkerImpl : public DraftModelSpecWorkerImpl<TargetInput> {
+class DFlashWorkerImpl : public DraftModelSpecWorkerImpl {
  public:
   DFlashWorkerImpl(const ParallelArgs& parallel_args,
                    const torch::Device& device,
-                   const runtime::Options& options);
+                   const runtime::Options& options,
+                   WorkerType worker_type = WorkerType::LLM);
 
   ~DFlashWorkerImpl() override;
 
@@ -42,69 +42,49 @@ class DFlashWorkerImpl : public DraftModelSpecWorkerImpl<TargetInput> {
                   MasterStatus master_status) override;
 
  protected:
-  using DraftModelSpecWorkerImpl<TargetInput>::compute_stream_;
-  using DraftModelSpecWorkerImpl<TargetInput>::context_;
-  using DraftModelSpecWorkerImpl<TargetInput>::device_;
-  using DraftModelSpecWorkerImpl<TargetInput>::draft_impl_;
-  using DraftModelSpecWorkerImpl<TargetInput>::draft_vocab_;
-  using DraftModelSpecWorkerImpl<TargetInput>::embedding_cache_;
-  using DraftModelSpecWorkerImpl<TargetInput>::impl_;
-  using DraftModelSpecWorkerImpl<TargetInput>::kv_transfer_;
-  using DraftModelSpecWorkerImpl<TargetInput>::options_;
-  using DraftModelSpecWorkerImpl<TargetInput>::parallel_args_;
-  using DraftModelSpecWorkerImpl<TargetInput>::prepare_stream_;
-  using DraftModelSpecWorkerImpl<TargetInput>::drain_pending_execution;
-  using DraftModelSpecWorkerImpl<TargetInput>::finalize_step_output;
-  using DraftModelSpecWorkerImpl<TargetInput>::maybe_broadcast_spec_tokens;
-  using DraftModelSpecWorkerImpl<TargetInput>::prepare_verify_token_ids;
-  using DraftModelSpecWorkerImpl<TargetInput>::read_accepted_prefix_lengths;
-  using DraftModelSpecWorkerImpl<TargetInput>::run_draft_forward;
-  using DraftModelSpecWorkerImpl<TargetInput>::step_no_sync;
-  using DraftModelSpecWorkerImpl<TargetInput>::update_decode_step_input;
+  void prepare_target_input(ForwardInput& input) override;
 
-  void prepare_target_input(TargetInput& input) override;
+  std::optional<ForwardOutput> step_prefill(const ForwardInput& input) override;
 
-  std::optional<ForwardOutput> step_prefill(const TargetInput& input) override;
+  std::optional<ForwardOutput> step_decode(const ForwardInput& input) override;
 
-  std::optional<ForwardOutput> step_decode(const TargetInput& input) override;
-
-  std::optional<ForwardOutput> step_empty(const TargetInput& input) override;
+  std::optional<ForwardOutput> step_empty(const ForwardInput& input) override;
 
   virtual std::optional<ForwardOutput> run_draft_and_verify(
-      const TargetInput& input);
+      const ForwardInput& input);
 
   virtual std::pair<torch::Tensor, torch::Tensor> run_decode_draft(
-      const TargetInput& input,
-      TargetInput& validate_input,
-      LlmForwardInput& draft_forward_input);
+      const ForwardInput& input,
+      ForwardInput& validate_input,
+      ForwardInput& draft_forward_input);
 
   ForwardOutput run_target_forward(const torch::Tensor& draft_token_ids,
-                                   TargetInput& validate_input,
-                                   TargetInput& target_forward_input);
-  std::optional<ForwardOutput> finalize_verify(const TargetInput& input,
+                                   ForwardInput& validate_input,
+                                   ForwardInput& target_forward_input);
+  std::optional<ForwardOutput> finalize_verify(const ForwardInput& input,
                                                ForwardOutput target_output,
                                                SampleOutput val_output);
 
-  virtual bool prepare_draft_padding_tokens(LlmForwardInput& query_input);
+  virtual bool prepare_draft_padding_tokens(ForwardInput& query_input);
   virtual torch::Tensor build_draft_logits_indices(int32_t num_requests) const;
 
-  LlmForwardInput make_draft_query_input(const TargetInput& input) const;
-  void prepare_query_inputs(LlmForwardInput& query_input);
-  void prepare_validate_inputs(const TargetInput& input,
-                               TargetInput& validate_input);
+  ForwardInput make_draft_query_input(const ForwardInput& input) const;
+  void prepare_query_inputs(ForwardInput& query_input);
+  void prepare_validate_inputs(const ForwardInput& input,
+                               ForwardInput& validate_input);
 
  private:
-  torch::Tensor draft_positions_host(const TargetInput& input) const;
+  torch::Tensor draft_positions_host(const ForwardInput& input) const;
 
-  bool prepare_draft_metadata(LlmForwardInput& query_input);
+  bool prepare_draft_metadata(ForwardInput& query_input);
 
-  void write_context_kv(const TargetInput& input,
+  void write_context_kv(const ForwardInput& input,
                         const torch::Tensor& context_hidden,
                         const torch::Tensor& positions_device,
                         const torch::Tensor& new_cache_slots_device);
 
  protected:
-  torch::Tensor anchor_token_ids(const TargetInput& input) const;
+  torch::Tensor anchor_token_ids(const ForwardInput& input) const;
 
   int64_t expected_context_hidden_size_ = 0;
   // Whether the target model owns recurrent (linear attention) layers.

@@ -109,7 +109,7 @@ folly::SemiFuture<bool> DiTWorkerImpl::init_model_async(
 }
 
 std::optional<ForwardOutput> DiTWorkerImpl::step(
-    const LlmForwardInput& /*inputs*/) {
+    const ForwardInput& /*inputs*/) {
   LOG(FATAL) << "DiT worker requires native DiTForwardInput";
   return std::nullopt;
 }

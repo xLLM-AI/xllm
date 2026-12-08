@@ -104,7 +104,7 @@ bool WorkerTransport::pull_kv_blocks(
 }
 
 void WorkerTransport::execute_llm_model_async(
-    const LlmForwardInput& input,
+    const ForwardInput& input,
     folly::Promise<std::optional<RawForwardOutput>>& promise,
     ForwardInputEncoding* encoding) {
   channel_->execute_llm_model_async(input, promise, encoding);
@@ -117,7 +117,7 @@ void WorkerTransport::execute_dit_model_async(
 }
 
 void WorkerTransport::execute_vlm_model_async(
-    const VlmForwardInput& input,
+    const ForwardInput& input,
     folly::Promise<std::optional<RawForwardOutput>>& promise,
     ForwardInputEncoding* encoding) {
   channel_->execute_vlm_model_async(input, promise, encoding);
