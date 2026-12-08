@@ -620,8 +620,7 @@ TYPED_TEST(ForwardCacheLeaseTest, TransferAndForwardCanCompleteInEitherOrder) {
   }
 }
 
-TYPED_TEST(ForwardCacheLeaseTest,
-           PDSourceLeasePinsEveryPartitionAfterSequenceReset) {
+TEST(BatchTest, PDPlanPinsEveryPartitionAfterSequenceReset) {
   for (const bool grouped : {false, true}) {
     SCOPED_TRACE(grouped);
     const std::vector<BlockType> types =
@@ -649,11 +648,16 @@ TYPED_TEST(ForwardCacheLeaseTest,
       managers.emplace_back(std::move(manager));
     }
     sequence.kv_state().start_pd_send(std::move(info));
-    TypeParam prepared;
+    SchedulerTaskQueue scheduler_tasks;
+    auto connector = PDConnector::create(scheduler_tasks, nullptr, nullptr);
+    ForwardInput prepared;
+    ForwardInput cloned;
     {
-      Batch batch(&sequence);
+      BatchGroup batches(/*dp_size=*/1);
+      auto& batch = batches[0];
+      batch.add(&sequence);
+      connector->bind_batch(batches, /*kv_split_size=*/1);
       prepared = batch.prepare_forward_input(ModelArgs());
-      ASSERT_NE(prepared.runtime.cache_lease, nullptr);
       ASSERT_EQ(prepared.transfer_kv_infos.size(), 1u);
       ASSERT_EQ(prepared.transfer_kv_infos.front().mappings.size(),
                 types.size());
@@ -663,25 +667,25 @@ TYPED_TEST(ForwardCacheLeaseTest,
         EXPECT_EQ(mapping.local_ids.size(), 1u);
         EXPECT_EQ(mapping.remote_ids.size(), 1u);
       }
+      cloned = prepared.clone();
       sequence.reset();
+      for (const auto& manager : managers) {
+        EXPECT_EQ(manager->num_free_blocks(), 2u);
+      }
     }
+    // Abandoning the batch queues plan retirement on the scheduler.
     for (const auto& manager : managers) {
       EXPECT_EQ(manager->num_free_blocks(), 2u);
     }
-    auto clone = prepared.clone();
-    prepared = TypeParam();
-    for (const auto& manager : managers) {
-      EXPECT_EQ(manager->num_free_blocks(), 2u);
-    }
-    clone = TypeParam();
+    scheduler_tasks.run_ready();
+    // Input copies do not extend the lifetime of a cancelled transfer plan.
     for (const auto& manager : managers) {
       EXPECT_EQ(manager->num_free_blocks(), 3u);
     }
   }
 }
 
-TYPED_TEST(ForwardCacheLeaseTest,
-           ThreadedPDInputKeepsEachSourceLeaseThroughRuntimeClones) {
+TEST(BatchTest, ThreadedPDPlanRetainsSourcesAfterInputClonesAreReleased) {
   constexpr uint32_t kQueryTokens = 32768;
   ScopedPrefillChunkStride chunk_stride(kQueryTokens);
   BlockManager::Options options;
@@ -703,42 +707,45 @@ TYPED_TEST(ForwardCacheLeaseTest,
     info.mappings.emplace_back(make_mapping(BlockType::KV, {100 + index}));
     sequence->kv_state().start_pd_send(std::move(info));
   }
+  SchedulerTaskQueue scheduler_tasks;
+  auto connector = PDConnector::create(scheduler_tasks, nullptr, nullptr);
   ThreadPool thread_pool(/*num_threads=*/2);
-  TypeParam prepared;
-  {
-    Batch batch;
-    batch.add(&first, kQueryTokens);
-    batch.add(&second, kQueryTokens);
-    // Two sequences and 65536 scheduled query tokens select the parallel build.
-    prepared = batch.prepare_forward_input(ModelArgs(), &thread_pool);
-    ASSERT_EQ(prepared.token_ids.numel(), 2 * kQueryTokens);
-    ASSERT_EQ(prepared.transfer_kv_infos.size(), sequences.size());
-    ASSERT_NE(prepared.runtime.cache_lease, nullptr);
-    std::array<bool, 2> seen = {false, false};
-    for (const TransferKVInfo& info : prepared.transfer_kv_infos) {
-      ASSERT_TRUE(info.request_id == "threaded-pd-0" ||
-                  info.request_id == "threaded-pd-1");
-      const size_t index = info.request_id == "threaded-pd-0" ? 0 : 1;
-      EXPECT_FALSE(seen[index]);
-      seen[index] = true;
-      const auto& mapping = find_mapping(info, BlockType::KV);
-      EXPECT_EQ(mapping.local_ids, std::vector<uint64_t>{source_ids[index]});
-      EXPECT_EQ(mapping.remote_ids, std::vector<uint64_t>{100 + index});
-    }
-    EXPECT_TRUE(seen[0]);
-    EXPECT_TRUE(seen[1]);
-    first.reset();
-    second.reset();
+  BatchGroup batches(/*dp_size=*/1);
+  auto& batch = batches[0];
+  batch.add(&first, kQueryTokens);
+  batch.add(&second, kQueryTokens);
+  connector->bind_batch(batches, /*kv_split_size=*/1);
+  // Two sequences and 65536 scheduled query tokens select the parallel build.
+  ForwardInput prepared =
+      batch.prepare_forward_input(ModelArgs(), &thread_pool);
+  ASSERT_EQ(prepared.token_ids.numel(), 2 * kQueryTokens);
+  ASSERT_EQ(prepared.transfer_kv_infos.size(), sequences.size());
+  std::array<bool, 2> seen = {false, false};
+  for (const TransferKVInfo& info : prepared.transfer_kv_infos) {
+    ASSERT_TRUE(info.request_id == "threaded-pd-0" ||
+                info.request_id == "threaded-pd-1");
+    const size_t index = info.request_id == "threaded-pd-0" ? 0 : 1;
+    EXPECT_FALSE(seen[index]);
+    seen[index] = true;
+    const auto& mapping = find_mapping(info, BlockType::KV);
+    EXPECT_EQ(mapping.local_ids, std::vector<uint64_t>{source_ids[index]});
+    EXPECT_EQ(mapping.remote_ids, std::vector<uint64_t>{100 + index});
   }
-  EXPECT_EQ(manager.num_free_blocks(), initial_free - sequences.size());
+  EXPECT_TRUE(seen[0]);
+  EXPECT_TRUE(seen[1]);
   auto clone = prepared.clone();
-  prepared = TypeParam();
+  first.reset();
+  second.reset();
+  prepared = ForwardInput();
+  clone = ForwardInput();
   EXPECT_EQ(manager.num_free_blocks(), initial_free - sequences.size());
-  clone = TypeParam();
+  batch.process_sample_output(RawForwardOutput(), BatchOutputAction::IMMEDIATE);
+  EXPECT_EQ(manager.num_free_blocks(), initial_free - sequences.size());
+  scheduler_tasks.run_ready();
   EXPECT_EQ(manager.num_free_blocks(), initial_free);
 }
 
-TYPED_TEST(ForwardCacheLeaseTest, PDSourceLeaseRetiresOnForwardCompletion) {
+TEST(BatchTest, PDPlanRetiresSourcesAfterForwardCompletion) {
   for (const bool overlap : {false, true}) {
     SCOPED_TRACE(overlap);
     BlockManager::Options options;
@@ -751,23 +758,27 @@ TYPED_TEST(ForwardCacheLeaseTest, PDSourceLeaseRetiresOnForwardCompletion) {
     info.remote_instance_info.dp_size = 1;
     info.mappings.emplace_back(make_mapping(BlockType::KV, {100}));
     sequence.kv_state().start_pd_send(std::move(info));
-    Batch batch(&sequence);
+    SchedulerTaskQueue scheduler_tasks;
+    auto connector = PDConnector::create(scheduler_tasks, nullptr, nullptr);
+    BatchGroup batches(/*dp_size=*/1);
+    auto& batch = batches[0];
+    batch.add(&sequence);
+    connector->bind_batch(batches, /*kv_split_size=*/1);
     auto prepared = batch.prepare_forward_input(ModelArgs());
-    ASSERT_NE(prepared.runtime.cache_lease, nullptr);
     ASSERT_EQ(prepared.transfer_kv_infos.size(), 1u);
-    std::weak_ptr<KVCacheBlockLease> lease = prepared.runtime.cache_lease;
-    prepared = TypeParam();
+    prepared = ForwardInput();
     sequence.reset();
     if (overlap) {
       batch.process_sample_output(RawForwardOutput(),
                                   BatchOutputAction::RESERVE_PENDING);
-      EXPECT_FALSE(lease.expired());
+      scheduler_tasks.run_ready();
       EXPECT_EQ(manager.num_free_blocks(), 2u);
     }
     batch.process_sample_output(RawForwardOutput(),
                                 overlap ? BatchOutputAction::COMMIT_PENDING
                                         : BatchOutputAction::IMMEDIATE);
-    EXPECT_TRUE(lease.expired());
+    EXPECT_EQ(manager.num_free_blocks(), 2u);
+    scheduler_tasks.run_ready();
     EXPECT_EQ(manager.num_free_blocks(), 3u);
   }
 }
