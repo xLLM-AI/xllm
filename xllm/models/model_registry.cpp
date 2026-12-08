@@ -832,8 +832,7 @@ std::unique_ptr<DiTModel> create_dit_model(const DiTModelContext& context) {
   }
   if (python_impl) {
     if (wan_i2v && python_npu) {
-      CHECK(!config.dit_laser_attention_enabled() &&
-            !config.dit_sparse_attention_enabled() &&
+      CHECK(!config.dit_sparse_attention_enabled() &&
             !ExecutionConfig::get_instance().enable_graph() &&
             !LoadConfig::get_instance().enable_rolling_load())
           << "Python Wan2.1 I2V requires dense eager execution";

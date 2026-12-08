@@ -44,6 +44,28 @@ attention heads, and TP must divide the FFN width. Set CFG, DP, VAE, and text
 encoder TP to 1. The VAE encodes the full spatial extent in FP32; only the
 driver performs decoding after denoising.
 
+## Laser Attention
+
+Set `--dit_laser_attention_enabled=true` for the Python implementation.
+Workers load the backend from the matching xllm-kernel package. MindIE-SD
+Laser is selected by default when the SDK is installed; the A2/A3 Docker
+images include MindIE-SD 3.3.1. To select it explicitly, set
+`XLLM_KERNEL_OVERRIDE_LASER_ATTENTION=mindiesd`. Without the SDK, the default
+is the built-in Ascend-C backend.
+
+Laser is used for video self-attention with at least 2,048 live tokens;
+MindIE-SD further selects its supported operator for the input shape. Text
+and CLIP image cross-attention, and short sequences, continue to use
+`npu_fusion_attention`. Sequence-parallel padding is removed before attention
+and restored afterward. The backend handles internal alignment and input-range
+scaling, so no manual padding or scaling is required.
+
+This remains dense, non-causal attention and can be combined with Cache-DiT
+below. Keep `--dit_sparse_attention_enabled=false`, `--enable_graph=false`,
+and `--enable_rolling_load=false`. The standard Python launcher and offline
+API import the SDK before NPU initialization. Applications that initialize
+the NPU themselves must `import mindiesd` first.
+
 ## Request contract
 
 `POST /v1/video/generation` uses the existing video generation protocol:
