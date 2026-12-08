@@ -234,7 +234,7 @@ KV 扩展 service，不解释其消息。schema 仍包含 KV 消息，因此当�
 权重加载并隐式启用 manual loader。两者默认为 `false`，可以独立启用：仅启用
 KV VMM 时继续使用配置的权重加载器，仅启用权重 VMM 时继续使用物理 KV Cache。
 任一开关启用后都会初始化共享 VMM 资源，并应用 VMM 配置；两者同时启用时共享
-物理页池和页预算。模型休眠、唤醒和 fork 需要 `enable_vmm_weights=true`。权重 VMM 目前仅支持 LLM 后端。仅启用权重 VMM 时要求 `vmm_elastic=true`，避免固定权重页池占用物理 KV Cache 所需的显存。
+物理页池和页预算。模型休眠、唤醒和 fork 需要 `enable_vmm_weights=true`。权重 VMM 支持 LLM 后端，以及 VLM 后端的 Python 模型。仅启用权重 VMM 时要求 `vmm_elastic=true`，避免固定权重页池占用物理 KV Cache 所需的显存。
 
 任一 VMM 开关启用且 `nnodes > 1` 时，rank 0 在 `worker_memory_master_node_addr`
 监听，收集各 worker 的内存 RPC 服务地址。各 worker 在此注册自己的服务地址，

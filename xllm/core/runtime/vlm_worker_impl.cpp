@@ -26,6 +26,7 @@ limitations under the License.
 
 #include "common/macros.h"
 #include "common/metrics.h"
+#include "core/framework/config/load_config.h"
 #include "core/framework/model/model_params.h"
 #include "core/framework/sampling/sampler.h"
 #include "core/kv_cache/storage/kv_cache.h"
@@ -59,15 +60,7 @@ bool VLMWorkerImpl::init_model(ModelContext& context) {
   // initialize model
   context.set_encoder_embedding_mode(false);
   const std::string& model_type = context.get_model_args().model_type();
-  const std::string& implementation = context.get_extension_impl().empty()
-                                          ? context.get_model_impl()
-                                          : context.get_extension_impl();
-  // A model type may register both a text decoder and a vision wrapper.
-  const bool text_model = ModelRegistry::get_causalvlm_factory(
-                              canonical_model_registration_name(model_type),
-                              implementation) == nullptr &&
-                          ModelRegistry::get_model_backend(model_type) == "llm";
-  model_ = text_model ? create_llm_model(context) : create_vlm_model(context);
+  model_ = create_decoder_model(context);
   CHECK(model_ != nullptr) << "Failed to create model.";
   if (options_.eplb_worker_config().enabled) {
     CHECK(model_->supports_eplb())
@@ -118,6 +111,8 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
     ForwardSyncPolicy sync_policy,
     ForwardCompletion completion,
     const std::function<void()>& prepare_sampling) {
+  MULTI_MODEL_STEP_LOCK(LoadConfig::get_instance().enable_vmm_weights());
+
   Timer timer;
   const bool empty_shard =
       input.input_params.meta.num_sequences == 0 &&

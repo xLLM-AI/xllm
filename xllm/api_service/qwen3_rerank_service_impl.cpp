@@ -17,13 +17,13 @@ limitations under the License.
 
 #include <utility>
 
-#include "distributed_runtime/llm_master.h"
+#include "api_service/generation_master.h"
 #include "framework/request/request_params.h"
 
 namespace xllm {
 
 Qwen3RerankServiceImpl::Qwen3RerankServiceImpl(
-    LLMMaster* master,
+    Master* master,
     const std::vector<std::string>& models,
     std::shared_ptr<MasterManager> master_manager)
     : RerankServiceImpl(master, models, std::move(master_manager)) {}
@@ -33,7 +33,7 @@ void Qwen3RerankServiceImpl::process_async_impl(
   const auto& rpc_request = call->request();
   const auto& model = rpc_request.model();
   auto master = get_model_master(model);
-  if (master == nullptr) {
+  if (!master) {
     call->finish_with_error(StatusCode::UNKNOWN, "Model not supported");
     return;
   }

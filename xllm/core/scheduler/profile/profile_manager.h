@@ -50,6 +50,8 @@ class ProfileManager {
 
     PROPERTY(std::string, model_impl);
 
+    PROPERTY(bool, model_is_resident) = true;
+
     PROPERTY(bool, enable_graph) = false;
 
     PROPERTY(bool, disable_graph_warmup) = false;

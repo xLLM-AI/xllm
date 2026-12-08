@@ -307,6 +307,12 @@ size_t VmmKVBlockManager::num_blocks_in_prefix_cache() const {
   return prefix_cache_ ? prefix_cache_->num_blocks() : 0;
 }
 
+size_t VmmKVBlockManager::evict_prefix_cache(size_t num_blocks) {
+  std::lock_guard<std::mutex> cache_lock(prefix_cache_mtx_);
+  AUTO_COUNTER(prefix_cache_latency_seconds_evict);
+  return prefix_cache_ ? prefix_cache_->evict(num_blocks) : 0;
+}
+
 size_t VmmKVBlockManager::num_free_blocks() const {
   size_t resident_free_blocks;
   {

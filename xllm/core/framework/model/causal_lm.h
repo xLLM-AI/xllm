@@ -66,6 +66,10 @@ class CausalLM : public torch::nn::Module, public Model {
   // An empty key keeps the runtime's default executor selection.
   virtual std::string executor_type() const { return {}; }
 
+  virtual bool supports_tensor_weight_storage() const { return false; }
+
+  virtual std::vector<torch::Tensor> weight_parameters() { return {}; }
+
   // tokens: [num_tokens]
   // positions: [num_tokens]
   // returns: [num_tokens, hidden_size]

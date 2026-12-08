@@ -746,6 +746,19 @@ std::unique_ptr<CausalLM> create_llm_model(const ModelContext& context) {
   return nullptr;
 }
 
+std::unique_ptr<CausalLM> create_decoder_model(const ModelContext& context) {
+  const std::string& model_type = context.get_model_args().model_type();
+  const std::string& implementation = context.get_extension_impl().empty()
+                                          ? context.get_model_impl()
+                                          : context.get_extension_impl();
+  // A model type may register both a text decoder and a vision wrapper.
+  const bool text_model = ModelRegistry::get_causalvlm_factory(
+                              canonical_model_registration_name(model_type),
+                              implementation) == nullptr &&
+                          ModelRegistry::get_model_backend(model_type) == "llm";
+  return text_model ? create_llm_model(context) : create_vlm_model(context);
+}
+
 std::unique_ptr<CausalVLM> create_vlm_model(const ModelContext& context) {
   if (!validate_implementation_selection(context)) {
     return nullptr;

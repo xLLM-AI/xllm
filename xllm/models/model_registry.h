@@ -245,6 +245,8 @@ std::unique_ptr<CausalLM> create_llm_model(const ModelContext& context);
 
 std::unique_ptr<CausalVLM> create_vlm_model(const ModelContext& context);
 
+std::unique_ptr<CausalLM> create_decoder_model(const ModelContext& context);
+
 std::unique_ptr<DiTModel> create_dit_model(const DiTModelContext& context);
 
 // Macro to register a model with the ModelRegistry

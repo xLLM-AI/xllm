@@ -25,7 +25,7 @@ class MasterManager;
 
 class Qwen3RerankServiceImpl final : public RerankServiceImpl {
  public:
-  Qwen3RerankServiceImpl(LLMMaster* master,
+  Qwen3RerankServiceImpl(Master* master,
                          const std::vector<std::string>& models,
                          std::shared_ptr<MasterManager> master_manager);
 

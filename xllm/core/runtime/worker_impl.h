@@ -382,6 +382,12 @@ class WorkerImpl {
 
   WorkerResidencyState residency_state_;
 
+  void bind_tensor_weight_storage();
+  void release_model();
+  bool uses_tensor_weight_storage_ = false;
+  bool release_model_after_kv_init_ = false;
+  std::unique_ptr<ModelLoader> sleeping_model_loader_;
+
   void restore_json_object_states(ForwardInput& input);
   std::optional<ForwardOutput> step_for_schedule_overlap_impl(
       const ForwardInput& input,

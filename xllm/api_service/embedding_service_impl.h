@@ -35,7 +35,7 @@ using EmbeddingCall =
 // a class to handle completion requests
 class EmbeddingServiceImpl final : public APIServiceImpl<EmbeddingCall> {
  public:
-  EmbeddingServiceImpl(LLMMaster* master,
+  EmbeddingServiceImpl(Master* master,
                        const std::vector<std::string>& models,
                        std::shared_ptr<MasterManager> master_manager);
 

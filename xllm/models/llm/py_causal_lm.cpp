@@ -296,6 +296,12 @@ bool PyCausalLM::has_mega_moe() const {
 #endif
 }
 
+std::vector<torch::Tensor> PyCausalLM::weight_parameters() {
+  py::gil_scoped_acquire gil;
+  return py::list(py_model_.attr("parameters")())
+      .cast<std::vector<torch::Tensor>>();
+}
+
 void PyCausalLM::load_model(std::unique_ptr<ModelLoader> loader) {
   const auto& state_dicts = loader->get_state_dicts();
   load_d2t(state_dicts);

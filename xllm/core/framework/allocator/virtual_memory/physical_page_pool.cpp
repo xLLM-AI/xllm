@@ -98,7 +98,12 @@ void PhysicalPagePool::init(const torch::Device& device,
   all_page_ptrs_.resize(num_pages, nullptr);
   page_allocated_.resize(num_pages, false);
   page_active_.resize(num_pages, false);
-  free_memory_query_ = [this]() { return Device(device_).try_free_memory(); };
+  free_memory_query_ = [this]() {
+    // Control RPCs can grow the pool on a thread without a device context.
+    const Device device(device_);
+    device.set_device();
+    return device.try_free_memory();
+  };
   allocator_memory_query_ = [this]() {
     return Device(device_).allocator_memory_stats();
   };

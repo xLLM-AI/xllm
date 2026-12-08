@@ -278,7 +278,7 @@ commits physical handles only for active KV mappings and weight reservations.
 Idle KV pages are unmapped and their backing is released after their last block
 is returned; live pages, the padding block, weights, and transfer leases remain
 pinned. Only the consumers enabled by the two VMM flags use these pages.
-`vmm_elastic=false` uses a fixed, eagerly resident VMM arena. Weight VMM currently supports the LLM backend. Weight-only VMM requires `vmm_elastic=true`; a fixed weight pool would consume the memory needed by the physical KV Cache.
+`vmm_elastic=false` uses a fixed, eagerly resident VMM arena. Weight VMM supports the LLM backend and Python models on the VLM backend. Weight-only VMM requires `vmm_elastic=true`; a fixed weight pool would consume the memory needed by the physical KV Cache.
 
 Elastic VMM ignores `max_memory_utilization` for startup sizing, virtual arena
 reservation, and physical growth, including explicitly configured values such

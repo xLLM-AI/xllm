@@ -20,10 +20,10 @@ limitations under the License.
 #include <algorithm>
 #include <string>
 
+#include "api_service/generation_master.h"
 #include "api_service/openai_batch.h"
 #include "common/instance_name.h"
 #include "core/common/types.h"
-#include "distributed_runtime/llm_master.h"
 #include "distributed_runtime/master_manager.h"
 #include "embedding_output_builder.h"
 #include "framework/request/request_params.h"
@@ -89,7 +89,7 @@ bool send_result_to_client_brpc(std::shared_ptr<EmbeddingCall> call,
 }  // namespace
 
 EmbeddingServiceImpl::EmbeddingServiceImpl(
-    LLMMaster* master,
+    Master* master,
     const std::vector<std::string>& models,
     std::shared_ptr<MasterManager> master_manager)
     : APIServiceImpl(models), master_manager_(std::move(master_manager)) {
@@ -103,9 +103,8 @@ void EmbeddingServiceImpl::process_async_impl(
   const auto& rpc_request = call->request();
   // check if model is supported
   const auto& model = rpc_request.model();
-  auto master =
-      std::dynamic_pointer_cast<LLMMaster>(master_manager_->find_master(model));
-  if (master == nullptr) {
+  auto master = GenerationMaster::from(master_manager_->find_master(model));
+  if (!master) {
     call->finish_with_error(StatusCode::NOT_FOUND,
                             "The model `" + model + "` does not exist.",
                             "model");
@@ -116,6 +115,14 @@ void EmbeddingServiceImpl::process_async_impl(
     call->finish_with_error(
         StatusCode::INVALID_ARGUMENT,
         "dimensions is not supported by this embedding backend.");
+    return;
+  }
+
+  if (!master->supports_text_embeddings()) {
+    call->finish_with_error(
+        StatusCode::INVALID_ARGUMENT,
+        "Text embeddings require --task=embed and pooled output; disable "
+        "--enable_return_mm_full_embeddings or use the messages protocol.");
     return;
   }
 
@@ -170,7 +177,7 @@ void EmbeddingServiceImpl::process_async_impl(
     RequestParams params(
         rpc_request, call->get_x_request_id(), call->get_x_request_time());
     params.request_id += "-" + std::to_string(index);
-    std::optional<std::vector<int>> tokens;
+    std::optional<std::vector<int32_t>> tokens;
     if (!input.token_ids().empty()) {
       tokens.emplace(input.token_ids().begin(), input.token_ids().end());
     }

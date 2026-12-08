@@ -30,6 +30,7 @@ limitations under the License.
 
 #include "common/metrics.h"
 #include "core/common/message.h"
+#include "core/common/scheduler_task_queue.h"
 #include "core/disaggregation/pd_service_impl.h"
 #include "core/distributed_runtime/engine_dispatch.h"
 #include "core/distributed_runtime/kv_transfer_coordinator.h"
@@ -145,9 +146,12 @@ VLMMaster::VLMMaster(const Options& options)
 #endif
   options_.validate(model_type);
   options_.enable_mla(should_enable_mla(model_type, options_.backend()));
+  const bool is_python_model = ModelConfig::is_python_model_impl(
+      ModelConfig::get_instance().model_impl());
   CHECK(!options_.enable_disagg_pd() ||
-        options_.kv_cache_transfer_mode() == "PUSH")
-      << "Disaggregated VLM requires KV cache PUSH.";
+        options_.kv_cache_transfer_mode() == "PUSH" ||
+        (is_python_model && options_.kv_cache_transfer_mode() == "PULL"))
+      << "Disaggregated VLM PULL requires a Python model implementation.";
   const bool use_speculative_engine =
       options_.num_speculative_tokens() > 0 &&
       !SpeculativeConfig::is_suffix_algorithm(options_.speculative_algorithm());
@@ -162,6 +166,12 @@ VLMMaster::VLMMaster(const Options& options)
       << "Host KV cache requires ordinary generation or model-based "
          "speculative decoding.";
 
+  if (is_python_model && !use_speculative_engine &&
+      (options_.task_type() == "embed" || options_.task_type() == "mm_embed")) {
+    options_.enable_schedule_overlap(false);
+    LOG(WARNING) << "Disable schedule overlap for embedding tasks.";
+  }
+
   runtime::Options engine_options = create_runtime_options(options_, devices_);
   engine_options.max_encoder_cache_size(options_.max_encoder_cache_size())
       .max_processor_cache_items(options_.max_processor_cache_items());
@@ -169,12 +179,12 @@ VLMMaster::VLMMaster(const Options& options)
   if (use_speculative_engine) {
     CHECK(
         !options_.enable_disagg_pd() ||
-        (Platform::is_npu() &&
-         ModelConfig::is_python_model_impl(engine_options.model_impl()) &&
+        (Platform::is_npu() && is_python_model &&
          SpeculativeConfig::is_mtp_algorithm(options_.speculative_algorithm())))
-        << "Disaggregated speculative VLM requires Python MTP with NPU PUSH.";
-    CHECK(!options_.enable_service_routing() || options_.enable_disagg_pd())
-        << "Speculative VLM service routing requires disaggregated PD.";
+        << "Disaggregated speculative VLM requires Python NPU MTP.";
+    CHECK(!options_.enable_service_routing() || options_.enable_disagg_pd() ||
+          is_python_model)
+        << "Co-located speculative VLM routing requires a Python model.";
     engine_options.draft_model_path(options_.draft_model_path())
         .num_speculative_tokens(options_.num_speculative_tokens())
         .speculative_algorithm(options_.speculative_algorithm())
@@ -787,6 +797,22 @@ bool VLMMaster::sleep() {
   if (vlm_engine_ == nullptr) {
     LOG(ERROR) << "Sleep is not supported for speculative engines.";
     return false;
+  }
+  if (ModelConfig::is_python_model_impl(
+          ModelConfig::get_instance().model_impl()) &&
+      LoadConfig::get_instance().enable_vmm_weights() &&
+      KVCacheConfig::get_instance().enable_vmm_kvcache()) {
+    auto* cache = vlm_engine_->kv_cache_manager();
+    std::promise<bool> completion;
+    auto cleared = completion.get_future();
+    cache->scheduler_tasks()->post(
+        [cache, completion = std::move(completion)]() mutable {
+          completion.set_value(cache->evict_device_prefix_cache());
+        });
+    if (!cleared.get()) {
+      LOG(ERROR) << "Cannot suspend KV pages with live prefix-cache aliases.";
+      return false;
+    }
   }
   return model_residency_coordinator_->sleep(master_status_);
 }
