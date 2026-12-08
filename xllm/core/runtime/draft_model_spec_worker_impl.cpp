@@ -44,7 +44,7 @@ limitations under the License.
 #include "core/kv_cache/transfer/hierarchy_kv_transfer.h"
 #include "core/kv_cache/transfer/mooncake_kv_transfer.h"
 #include "core/platform/npu/device_capture_lock.h"
-#include "core/runtime/vlm_forward_params.h"
+#include "core/runtime/forward_params.h"
 #include "core/util/tensor_helper.h"
 #include "models/model_registry.h"
 #include "runtime/llm_worker_impl.h"
@@ -67,9 +67,7 @@ ParallelArgs configure_draft_parallel_args(ParallelArgs parallel_args) {
   return parallel_args;
 }
 
-template <typename TargetInput>
-KVCacheCreateOptions
-DraftModelSpecWorkerImpl<TargetInput>::build_draft_kv_cache_layout(
+KVCacheCreateOptions DraftModelSpecWorkerImpl::build_draft_kv_cache_layout(
     const KVCacheShape& shape) const {
   const ModelArgs& args = draft_impl_->context_.get_model_args();
   const int64_t num_layers = args.n_layers();
@@ -93,9 +91,8 @@ DraftModelSpecWorkerImpl<TargetInput>::build_draft_kv_cache_layout(
 }
 
 #if defined(USE_NPU)
-template <typename TargetInput>
-void DraftModelSpecWorkerImpl<TargetInput>::prepare_draft_padding(
-    LlmModelParams& params,
+void DraftModelSpecWorkerImpl::prepare_draft_padding(
+    ModelParams& params,
     bool acquire_graph_capture_lock) {
   if (!draft_impl_->uses_npu_dp_ep_padding()) {
     return;
@@ -197,15 +194,14 @@ KVCacheEstimateOptions make_kv_cache_estimate_options(
 
 }  // namespace
 
-template <typename TargetInput>
-DraftModelSpecWorkerImpl<TargetInput>::DraftModelSpecWorkerImpl(
+DraftModelSpecWorkerImpl::DraftModelSpecWorkerImpl(
     const ParallelArgs& parallel_args,
     const torch::Device& device,
     const runtime::Options& options,
     WorkerType worker_type,
     const ParallelArgs& draft_parallel_args,
     const runtime::Options& draft_opts)
-    : SpeculativeWorkerImpl<TargetInput>(
+    : SpeculativeWorkerImpl(
           parallel_args,
           device,
           options,
@@ -218,16 +214,14 @@ DraftModelSpecWorkerImpl<TargetInput>::DraftModelSpecWorkerImpl(
           }(),
           worker_type),
       draft_impl_([&] {
-        auto prepare_input = [this](LlmForwardInput& input) {
+        auto prepare_input = [this](ForwardInput& input) {
           ::xllm::prepare_dummy_input(input, *draft_impl_);
 #if defined(USE_NPU)
           prepare_draft_padding(input.input_params);
 #endif
         };
         return std::make_unique<
-            SpeculativeModelWorkerImpl<LLMWorkerImpl,
-                                       LlmForwardInput,
-                                       decltype(prepare_input)>>(
+            SpeculativeModelWorkerImpl<LLMWorkerImpl, decltype(prepare_input)>>(
             std::move(prepare_input),
             draft_parallel_args,
             device,
@@ -236,8 +230,7 @@ DraftModelSpecWorkerImpl<TargetInput>::DraftModelSpecWorkerImpl(
       }()) {
 }
 
-template <typename TargetInput>
-DraftModelSpecWorkerImpl<TargetInput>::~DraftModelSpecWorkerImpl() {
+DraftModelSpecWorkerImpl::~DraftModelSpecWorkerImpl() {
   drain_pending_execution();
   // Stop asynchronous transfers before draft_impl_ releases its KV cache.
   if (hierarchy_kv_transfer_ != nullptr) {
@@ -245,20 +238,17 @@ DraftModelSpecWorkerImpl<TargetInput>::~DraftModelSpecWorkerImpl() {
   }
 }
 
-template <typename TargetInput>
-void DraftModelSpecWorkerImpl<TargetInput>::drain_pending_execution() {
-  SpeculativeWorkerImpl<TargetInput>::drain_pending_execution();
+void DraftModelSpecWorkerImpl::drain_pending_execution() {
+  SpeculativeWorkerImpl::drain_pending_execution();
   draft_impl_->drain_pending_execution();
 }
 
-template <typename TargetInput>
-bool DraftModelSpecWorkerImpl<TargetInput>::init_model(
-    const std::string& model_weights_path,
-    int32_t random_seed,
-    MasterStatus master_status) {
+bool DraftModelSpecWorkerImpl::init_model(const std::string& model_weights_path,
+                                          int32_t random_seed,
+                                          MasterStatus master_status) {
   bool result;
   if (impl_->get_status() == WorkerImpl::Status::UNINITIALIZED) {
-    result = SpeculativeWorkerImpl<TargetInput>::init_model(
+    result = SpeculativeWorkerImpl::init_model(
         model_weights_path, random_seed, master_status);
   } else {
     CHECK_EQ(draft_impl_->get_status(), WorkerImpl::Status::UNINITIALIZED);
@@ -289,8 +279,7 @@ bool DraftModelSpecWorkerImpl<TargetInput>::init_model(
   return result;
 }
 
-template <typename TargetInput>
-KVCacheShape DraftModelSpecWorkerImpl<TargetInput>::draft_kv_cache_shape(
+KVCacheShape DraftModelSpecWorkerImpl::draft_kv_cache_shape(
     const KVCacheShape& target_kv_cache_shape) const {
   const ParallelArgs& draft_parallel_args =
       draft_impl_->context_.get_parallel_args();
@@ -311,9 +300,8 @@ KVCacheShape DraftModelSpecWorkerImpl<TargetInput>::draft_kv_cache_shape(
       options_.kv_cache_dtype());
 }
 
-template <typename TargetInput>
 std::tuple<int64_t, int64_t>
-DraftModelSpecWorkerImpl<TargetInput>::estimate_kv_cache_capacity() {
+DraftModelSpecWorkerImpl::estimate_kv_cache_capacity() {
   const auto [target_cache_bytes, target_total_bytes] =
       impl_->estimate_kv_cache_capacity();
   const auto [draft_cache_bytes, draft_total_bytes] =
@@ -344,8 +332,7 @@ DraftModelSpecWorkerImpl<TargetInput>::estimate_kv_cache_capacity() {
   return {capacity.cache_size_in_bytes(), total_memory};
 }
 
-template <typename TargetInput>
-void DraftModelSpecWorkerImpl<TargetInput>::prepare_hierarchy_kv_transfers() {
+void DraftModelSpecWorkerImpl::prepare_hierarchy_kv_transfers() {
   if (options_.host_blocks_factor() <= 1.0) {
     return;
   }
@@ -405,8 +392,7 @@ void DraftModelSpecWorkerImpl<TargetInput>::prepare_hierarchy_kv_transfers() {
   }
 }
 
-template <typename TargetInput>
-void DraftModelSpecWorkerImpl<TargetInput>::finalize_hierarchy_kv_transfers() {
+void DraftModelSpecWorkerImpl::finalize_hierarchy_kv_transfers() {
   if (options_.host_blocks_factor() <= 1.0) {
     return;
   }
@@ -418,14 +404,12 @@ void DraftModelSpecWorkerImpl<TargetInput>::finalize_hierarchy_kv_transfers() {
   }
 }
 
-template <typename TargetInput>
-EmbeddingCache::Retention
-DraftModelSpecWorkerImpl<TargetInput>::embedding_retention() const {
+EmbeddingCache::Retention DraftModelSpecWorkerImpl::embedding_retention()
+    const {
   return EmbeddingCache::Retention::TOKENS_ONLY;
 }
 
-template <typename TargetInput>
-bool DraftModelSpecWorkerImpl<TargetInput>::allocate_pools(
+bool DraftModelSpecWorkerImpl::allocate_pools(
     const KVCacheShape& kv_cache_shape,
     absl::FunctionRef<bool(WorkerImpl&, const KVCacheShape&)> allocate) {
   const WorkerImpl::Status target_status = impl_->get_status();
@@ -474,9 +458,8 @@ bool DraftModelSpecWorkerImpl<TargetInput>::allocate_pools(
   return target_allocated;
 }
 
-template <typename TargetInput>
-std::optional<ForwardOutput> DraftModelSpecWorkerImpl<TargetInput>::step(
-    const TargetInput& input) {
+std::optional<ForwardOutput> DraftModelSpecWorkerImpl::step(
+    const ForwardInput& input) {
   if (draft_impl_->uses_shared_static_kv_cache()) {
     const auto& embedding = input.input_params.embedding;
     // Decode can execute draft before target. Initialize their common leases
@@ -486,11 +469,10 @@ std::optional<ForwardOutput> DraftModelSpecWorkerImpl<TargetInput>::step(
                                          embedding.full_block_lease_epochs,
                                          *compute_stream_);
   }
-  return SpeculativeWorkerImpl<TargetInput>::step(input);
+  return SpeculativeWorkerImpl::step(input);
 }
 
-template <typename TargetInput>
-bool DraftModelSpecWorkerImpl<TargetInput>::allocate_kv_cache(
+bool DraftModelSpecWorkerImpl::allocate_kv_cache(
     const KVCacheShape& kv_cache_shape) {
   prepare_hierarchy_kv_transfers();
   return allocate_pools(kv_cache_shape,
@@ -500,8 +482,7 @@ bool DraftModelSpecWorkerImpl<TargetInput>::allocate_kv_cache(
 }
 
 #if defined(USE_NPU) || defined(USE_MLU)
-template <typename TargetInput>
-bool DraftModelSpecWorkerImpl<TargetInput>::allocate_kv_cache_with_transfer(
+bool DraftModelSpecWorkerImpl::allocate_kv_cache_with_transfer(
     const KVCacheShape& kv_cache_shape) {
   prepare_hierarchy_kv_transfers();
   if (kv_transfer_ == nullptr) {
@@ -519,17 +500,14 @@ bool DraftModelSpecWorkerImpl<TargetInput>::allocate_kv_cache_with_transfer(
 }
 #endif
 
-template <typename TargetInput>
-bool DraftModelSpecWorkerImpl<TargetInput>::use_orthogonal_cp_consensus()
-    const {
+bool DraftModelSpecWorkerImpl::use_orthogonal_cp_consensus() const {
   return parallel_args_.cp_size() > 1 && parallel_args_.tp_group_ != nullptr &&
          parallel_args_.cp_group_ != nullptr &&
          parallel_args_.cp_group_ != parallel_args_.tp_group_;
 }
 
 // TP covers one CP shard. Broadcast along both axes within the DP replica.
-template <typename TargetInput>
-void DraftModelSpecWorkerImpl<TargetInput>::broadcast_spec_tokens(
+void DraftModelSpecWorkerImpl::broadcast_spec_tokens(
     torch::Tensor& tokens) const {
   if (use_orthogonal_cp_consensus()) {
     sync_sampling_tensor(tokens, parallel_args_.tp_group_);
@@ -543,8 +521,7 @@ void DraftModelSpecWorkerImpl<TargetInput>::broadcast_spec_tokens(
                            : parallel_args_.process_group_);
 }
 
-template <typename TargetInput>
-void DraftModelSpecWorkerImpl<TargetInput>::maybe_broadcast_spec_tokens(
+void DraftModelSpecWorkerImpl::maybe_broadcast_spec_tokens(
     torch::Tensor& tokens,
     SamplingMode sampling_mode) const {
   if (use_orthogonal_cp_consensus() ||
@@ -555,16 +532,14 @@ void DraftModelSpecWorkerImpl<TargetInput>::maybe_broadcast_spec_tokens(
   }
 }
 
-template <typename TargetInput>
-bool DraftModelSpecWorkerImpl<TargetInput>::prepare_model_decode_continuation(
-    TargetInput& /*inputs*/,
+bool DraftModelSpecWorkerImpl::prepare_model_decode_continuation(
+    ForwardInput& /*inputs*/,
     const ForwardOutput& /*prior_output*/) {
   return true;
 }
 
-template <typename TargetInput>
-void DraftModelSpecWorkerImpl<TargetInput>::prepare_verify_token_ids(
-    TargetInput& validate_input,
+void DraftModelSpecWorkerImpl::prepare_verify_token_ids(
+    ForwardInput& validate_input,
     const torch::Tensor& draft_token_ids) {
   const auto num_val_tokens = draft_token_ids.size(/*dim=*/1) + 1;
   validate_input.token_ids
@@ -574,13 +549,10 @@ void DraftModelSpecWorkerImpl<TargetInput>::prepare_verify_token_ids(
   validate_input.runtime.device_tensors_ready = true;
 }
 
-template <typename TargetInput>
-template <typename Input>
-std::optional<ForwardOutput>
-DraftModelSpecWorkerImpl<TargetInput>::step_no_sync(
+std::optional<ForwardOutput> DraftModelSpecWorkerImpl::step_no_sync(
     WorkerImpl& worker,
-    const Input& input,
-    Input& processed_input,
+    const ForwardInput& input,
+    ForwardInput& processed_input,
     Stream* prepare_stream,
     WorkerImpl::ForwardCompletion completion) {
   Stream& compute_stream = *compute_stream_;
@@ -595,19 +567,16 @@ DraftModelSpecWorkerImpl<TargetInput>::step_no_sync(
       processed_input, compute_stream, completion);
 }
 
-template <typename TargetInput>
-std::optional<ForwardOutput>
-DraftModelSpecWorkerImpl<TargetInput>::run_draft_forward(
-    const LlmForwardInput& input,
-    LlmForwardInput& draft_forward_input,
+std::optional<ForwardOutput> DraftModelSpecWorkerImpl::run_draft_forward(
+    const ForwardInput& input,
+    ForwardInput& draft_forward_input,
     Stream* prepare_stream) {
   return step_no_sync(*draft_impl_, input, draft_forward_input, prepare_stream);
 }
 
-template <typename TargetInput>
-ForwardOutput DraftModelSpecWorkerImpl<TargetInput>::run_target_forward(
-    const TargetInput& validate_input,
-    TargetInput& target_forward_input,
+ForwardOutput DraftModelSpecWorkerImpl::run_target_forward(
+    const ForwardInput& validate_input,
+    ForwardInput& target_forward_input,
     Stream* prepare_stream) {
   auto output =
       step_no_sync(*impl_, validate_input, target_forward_input, prepare_stream)
@@ -623,11 +592,8 @@ ForwardOutput DraftModelSpecWorkerImpl<TargetInput>::run_target_forward(
   return output;
 }
 
-template <typename TargetInput>
-std::vector<int32_t>
-DraftModelSpecWorkerImpl<TargetInput>::read_accepted_prefix_lengths(
-    const typename SpeculativeWorkerImpl<TargetInput>::TargetModelParams&
-        params) const {
+std::vector<int32_t> DraftModelSpecWorkerImpl::read_accepted_prefix_lengths(
+    const ModelParams& params) const {
   const auto& embedding = params.embedding;
   if (embedding_cache_ && !embedding.embedding_ids.empty()) {
     return embedding_cache_->read_accepted_prefix_lengths(
@@ -636,14 +602,12 @@ DraftModelSpecWorkerImpl<TargetInput>::read_accepted_prefix_lengths(
   return std::vector<int32_t>(params.meta.num_sequences, /*value=*/1);
 }
 
-template <typename TargetInput>
-int32_t DraftModelSpecWorkerImpl<TargetInput>::logical_block_size() const {
+int32_t DraftModelSpecWorkerImpl::logical_block_size() const {
   return options_.block_size() * parallel_args_.kv_split_size_effective();
 }
 
-template <typename TargetInput>
-void DraftModelSpecWorkerImpl<TargetInput>::update_decode_step_input(
-    TargetInput& input,
+void DraftModelSpecWorkerImpl::update_decode_step_input(
+    ForwardInput& input,
     const std::vector<EmbeddingCache::DecodeState>& last_states) const {
   const bool enable_cache_correction = this->enable_schedule_overlap();
   const bool chunked_verify =
@@ -734,27 +698,5 @@ void DraftModelSpecWorkerImpl<TargetInput>::update_decode_step_input(
   input.runtime.input_host_buffer_has_layout = false;
   input.runtime.device_tensors_ready = false;
 }
-
-template std::optional<ForwardOutput> DraftModelSpecWorkerImpl<
-    LlmForwardInput>::step_no_sync(WorkerImpl&,
-                                   const LlmForwardInput&,
-                                   LlmForwardInput&,
-                                   Stream*,
-                                   WorkerImpl::ForwardCompletion);
-template std::optional<ForwardOutput> DraftModelSpecWorkerImpl<
-    VlmForwardInput>::step_no_sync(WorkerImpl&,
-                                   const LlmForwardInput&,
-                                   LlmForwardInput&,
-                                   Stream*,
-                                   WorkerImpl::ForwardCompletion);
-template std::optional<ForwardOutput> DraftModelSpecWorkerImpl<
-    VlmForwardInput>::step_no_sync(WorkerImpl&,
-                                   const VlmForwardInput&,
-                                   VlmForwardInput&,
-                                   Stream*,
-                                   WorkerImpl::ForwardCompletion);
-
-template class DraftModelSpecWorkerImpl<LlmForwardInput>;
-template class DraftModelSpecWorkerImpl<VlmForwardInput>;
 
 }  // namespace xllm

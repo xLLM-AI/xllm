@@ -20,8 +20,7 @@ limitations under the License.
 
 namespace xllm {
 
-template <typename TargetInput>
-class Eagle3WorkerImpl final : public MTPWorkerImpl<TargetInput> {
+class Eagle3WorkerImpl final : public MTPWorkerImpl {
  public:
   Eagle3WorkerImpl(const ParallelArgs& parallel_args,
                    const torch::Device& device,
@@ -34,9 +33,6 @@ class Eagle3WorkerImpl final : public MTPWorkerImpl<TargetInput> {
   int64_t get_embedding_placeholder_size() const override;
 
  protected:
-  using MTPWorkerImpl<TargetInput>::context_;
-  using MTPWorkerImpl<TargetInput>::draft_impl_;
-
   void check_draft_input_embedding(const torch::Tensor& embedding,
                                    const std::string& phase) const override;
 };

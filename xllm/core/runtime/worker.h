@@ -34,7 +34,7 @@ limitations under the License.
 #include "util/threadpool.h"
 
 namespace xllm {
-class VlmForwardInput;
+class ForwardInput;
 
 class Worker {
  public:
@@ -129,13 +129,10 @@ class Worker {
 
   // Run the model asynchronously.
   folly::SemiFuture<std::optional<ForwardOutput>> step_async(
-      const LlmForwardInput& inputs);
+      const ForwardInput& inputs);
 
   folly::SemiFuture<std::optional<ForwardOutput>> step_async(
       const DiTForwardInput& inputs);
-
-  folly::SemiFuture<std::optional<ForwardOutput>> step_async(
-      const VlmForwardInput& inputs);
 
   folly::SemiFuture<folly::Unit> process_group_test_async();
 

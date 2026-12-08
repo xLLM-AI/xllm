@@ -147,7 +147,7 @@ KVCache make_kv_cache(const torch::Device& device) {
 ModelParamsView make_input_params(int32_t num_sequences,
                                   const std::vector<int32_t>& q_lens,
                                   const torch::Device& device) {
-  LlmModelParams params_owner;
+  ModelParams params_owner;
   ModelParamsView params(params_owner);
   params.meta.num_sequences = num_sequences;
 

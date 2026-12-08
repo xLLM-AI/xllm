@@ -25,7 +25,6 @@ limitations under the License.
 #include <memory>
 #include <optional>
 #include <string>
-#include <type_traits>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -127,9 +126,7 @@ void check_mtp_decode_states(
 
 }  // namespace
 
-template <typename TargetInput>
-runtime::Options MTPWorkerImpl<TargetInput>::draft_options(
-    const runtime::Options& options) {
+runtime::Options MTPWorkerImpl::draft_options(const runtime::Options& options) {
   runtime::Options draft_options = options;
   if (KVCacheConfig::get_instance().enable_vmm_kvcache()) {
     draft_options.model_id(options.model_id() + "::mtp_draft");
@@ -141,25 +138,22 @@ runtime::Options MTPWorkerImpl<TargetInput>::draft_options(
   return draft_options;
 }
 
-template <typename TargetInput>
-MTPWorkerImpl<TargetInput>::MTPWorkerImpl(const ParallelArgs& parallel_args,
-                                          const torch::Device& device,
-                                          const runtime::Options& options,
-                                          WorkerType worker_type)
-    : MTPWorkerImpl<TargetInput>(
-          parallel_args,
-          device,
-          options,
-          MTPWorkerImpl<TargetInput>::draft_options(options),
-          worker_type) {}
+MTPWorkerImpl::MTPWorkerImpl(const ParallelArgs& parallel_args,
+                             const torch::Device& device,
+                             const runtime::Options& options,
+                             WorkerType worker_type)
+    : MTPWorkerImpl(parallel_args,
+                    device,
+                    options,
+                    MTPWorkerImpl::draft_options(options),
+                    worker_type) {}
 
-template <typename TargetInput>
-MTPWorkerImpl<TargetInput>::MTPWorkerImpl(const ParallelArgs& parallel_args,
-                                          const torch::Device& device,
-                                          const runtime::Options& options,
-                                          const runtime::Options& draft_opts,
-                                          WorkerType worker_type)
-    : DraftModelSpecWorkerImpl<TargetInput>(
+MTPWorkerImpl::MTPWorkerImpl(const ParallelArgs& parallel_args,
+                             const torch::Device& device,
+                             const runtime::Options& options,
+                             const runtime::Options& draft_opts,
+                             WorkerType worker_type)
+    : DraftModelSpecWorkerImpl(
           parallel_args,
           device,
           options,
@@ -192,17 +186,12 @@ MTPWorkerImpl<TargetInput>::MTPWorkerImpl(const ParallelArgs& parallel_args,
           }()),
           draft_opts) {}
 
-template <typename TargetInput>
-MTPWorkerImpl<TargetInput>::~MTPWorkerImpl() {
-  this->drain_pending_execution();
-}
+MTPWorkerImpl::~MTPWorkerImpl() { this->drain_pending_execution(); }
 
-template <typename TargetInput>
-bool MTPWorkerImpl<TargetInput>::init_model(
-    const std::string& model_weights_path,
-    int32_t random_seed,
-    MasterStatus master_status) {
-  if (!DraftModelSpecWorkerImpl<TargetInput>::init_model(
+bool MTPWorkerImpl::init_model(const std::string& model_weights_path,
+                               int32_t random_seed,
+                               MasterStatus master_status) {
+  if (!DraftModelSpecWorkerImpl::init_model(
           model_weights_path, random_seed, master_status)) {
     return false;
   }
@@ -253,34 +242,28 @@ bool MTPWorkerImpl<TargetInput>::init_model(
   return true;
 }
 
-template <typename TargetInput>
-int64_t MTPWorkerImpl<TargetInput>::get_embedding_placeholder_size() const {
+int64_t MTPWorkerImpl::get_embedding_placeholder_size() const {
   return mtp_hidden_state_width(impl_->context_.get_model_args());
 }
 
-template <typename TargetInput>
-KVCacheShape MTPWorkerImpl<TargetInput>::draft_kv_cache_shape(
+KVCacheShape MTPWorkerImpl::draft_kv_cache_shape(
     const KVCacheShape& target_kv_cache_shape) const {
   if (options_.enable_mtp_draft_body_tp1() ||
       KVCacheConfig::get_instance().enable_vmm_kvcache() ||
       target_kv_cache_shape.shared_draft_layers() > 0) {
-    return DraftModelSpecWorkerImpl<TargetInput>::draft_kv_cache_shape(
+    return DraftModelSpecWorkerImpl::draft_kv_cache_shape(
         target_kv_cache_shape);
   }
   return target_kv_cache_shape;
 }
 
-template <typename TargetInput>
-EmbeddingCache::Retention MTPWorkerImpl<TargetInput>::embedding_retention()
-    const {
+EmbeddingCache::Retention MTPWorkerImpl::embedding_retention() const {
   return full_target_replay_ ? EmbeddingCache::Retention::REPLAY
                              : EmbeddingCache::Retention::LAST_TWO;
 }
 
-template <typename TargetInput>
-std::optional<int64_t>
-MTPWorkerImpl<TargetInput>::verify_replay_block_table_width(
-    const TargetInput& input) const {
+std::optional<int64_t> MTPWorkerImpl::verify_replay_block_table_width(
+    const ForwardInput& input) const {
 #if defined(USE_NPU)
   const torch::Tensor& block_tables =
       input.input_params.attention.host.block_tables;
@@ -327,10 +310,8 @@ MTPWorkerImpl<TargetInput>::verify_replay_block_table_width(
 #endif
 }
 
-template <typename TargetInput>
-void MTPWorkerImpl<TargetInput>::finalize_forward(
-    ForwardOutput& output,
-    ForwardInputs forward_inputs) {
+void MTPWorkerImpl::finalize_forward(ForwardOutput& output,
+                                     ForwardInputs forward_inputs) {
   if (enable_schedule_overlap()) {
     output.retained_inputs.emplace_back(
         std::make_shared<ForwardInputs>(std::move(forward_inputs)));
@@ -342,9 +323,8 @@ void MTPWorkerImpl<TargetInput>::finalize_forward(
                    << ret;
 }
 
-template <typename TargetInput>
-std::optional<ForwardOutput> MTPWorkerImpl<TargetInput>::step_empty(
-    const TargetInput& input) {
+std::optional<ForwardOutput> MTPWorkerImpl::step_empty(
+    const ForwardInput& input) {
   const bool use_prelaunched_first_draft =
       input.input_params.meta.batch_forward_type.is_decode() &&
       can_use_combined_first_draft() && pending_draft_context_matches(input);
@@ -364,7 +344,7 @@ std::optional<ForwardOutput> MTPWorkerImpl<TargetInput>::step_empty(
   if (!input.input_params.meta.batch_forward_type.is_decode()) {
     ForwardInputs forward_inputs;
     forward_inputs.draft_forward_inputs.resize(/*count=*/1);
-    LlmForwardInput draft_input =
+    ForwardInput draft_input =
         make_llm_draft_input(input, draft_impl_->uses_shared_static_kv_cache());
     auto output = this->step_no_sync(*impl_,
                                      input,
@@ -397,7 +377,7 @@ std::optional<ForwardOutput> MTPWorkerImpl<TargetInput>::step_empty(
           std::move(pending_draft_context_.prepared_input);
       pending_draft_context_ = PendingDraftContext();
     } else {
-      LlmForwardInput draft_extend_input = make_llm_draft_input(
+      ForwardInput draft_extend_input = make_llm_draft_input(
           input, draft_impl_->uses_shared_static_kv_cache());
       scale_decode_parallel_token_counts(draft_extend_input.input_params,
                                          replay_width);
@@ -409,7 +389,7 @@ std::optional<ForwardOutput> MTPWorkerImpl<TargetInput>::step_empty(
     }
 
     for (int32_t i = 1; i < num_speculative_tokens; ++i) {
-      LlmForwardInput draft_input = make_llm_draft_input(
+      ForwardInput draft_input = make_llm_draft_input(
           input, draft_impl_->uses_shared_static_kv_cache());
       draft_outputs.emplace_back(
           this->run_draft_forward(draft_input,
@@ -418,7 +398,7 @@ std::optional<ForwardOutput> MTPWorkerImpl<TargetInput>::step_empty(
               .value());
     }
 
-    TargetInput new_input = input.clone();
+    ForwardInput new_input = input.clone();
     scale_decode_parallel_token_counts(new_input.input_params,
                                        num_speculative_tokens + 1);
     auto output = this->step_no_sync(*impl_,
@@ -433,7 +413,7 @@ std::optional<ForwardOutput> MTPWorkerImpl<TargetInput>::step_empty(
     clear_all_output_embeddings(output);
     finalize_forward(output, std::move(forward_inputs));
     if (can_prelaunch_next_first_draft(input)) {
-      LlmForwardInput next_first_draft_input = make_llm_draft_input(
+      ForwardInput next_first_draft_input = make_llm_draft_input(
           input, draft_impl_->uses_shared_static_kv_cache());
       scale_parallel_token_counts(next_first_draft_input.input_params.parallel,
                                   replay_width);
@@ -443,9 +423,8 @@ std::optional<ForwardOutput> MTPWorkerImpl<TargetInput>::step_empty(
   }
 }
 
-template <typename TargetInput>
-std::optional<ForwardOutput> MTPWorkerImpl<TargetInput>::step_prefill(
-    const TargetInput& input) {
+std::optional<ForwardOutput> MTPWorkerImpl::step_prefill(
+    const ForwardInput& input) {
   flush_pending_target_context();
   if (uses_verifier_conditioned_draft_prefix()) {
     for (const int32_t embedding_id :
@@ -468,7 +447,7 @@ std::optional<ForwardOutput> MTPWorkerImpl<TargetInput>::step_prefill(
               target_timer.elapsed_seconds());
 
   // MTP path that depends on hidden states.
-  LlmForwardInput prefill_input;
+  ForwardInput prefill_input;
   prepare_prefill_inputs(input, prefill_input);
 
   // prepare input for draft model
@@ -543,10 +522,8 @@ std::optional<ForwardOutput> MTPWorkerImpl<TargetInput>::step_prefill(
   return finalize_step_output(std::move(output));
 }
 
-template <typename TargetInput>
-void MTPWorkerImpl<TargetInput>::prepare_prefill_inputs(
-    const TargetInput& input,
-    LlmForwardInput& prefill_input) {
+void MTPWorkerImpl::prepare_prefill_inputs(const ForwardInput& input,
+                                           ForwardInput& prefill_input) {
   c10::StreamGuard stream_guard = prepare_stream_->set_stream_guard();
   prefill_input =
       make_llm_draft_input(input, draft_impl_->uses_shared_static_kv_cache());
@@ -591,10 +568,9 @@ void MTPWorkerImpl<TargetInput>::prepare_prefill_inputs(
       prepare_stream_->record_event_or_sync();
 }
 
-template <typename TargetInput>
-std::optional<ForwardOutput> MTPWorkerImpl<TargetInput>::step_decode(
-    const TargetInput& raw_input) {
-  TargetInput input = raw_input.clone();
+std::optional<ForwardOutput> MTPWorkerImpl::step_decode(
+    const ForwardInput& raw_input) {
+  ForwardInput input = raw_input.clone();
   if (target_verify_mode_ != TargetSpecVerifyMode::GENERIC) {
     input.token_ids_host = clone_host_tensor(input.token_ids_host);
     input.positions_host = clone_host_tensor(input.positions_host);
@@ -661,8 +637,8 @@ std::optional<ForwardOutput> MTPWorkerImpl<TargetInput>::step_decode(
     }
   }
   std::vector<ForwardOutput> draft_outputs;
-  LlmForwardInput current_draft_input, next_step_input;
-  TargetInput validate_input;
+  ForwardInput current_draft_input, next_step_input;
+  ForwardInput validate_input;
   ForwardInputs forward_inputs;
   forward_inputs.draft_forward_inputs.resize(num_speculative_tokens);
   // Records before the validate tail so its phases stay out of this window.
@@ -700,7 +676,7 @@ std::optional<ForwardOutput> MTPWorkerImpl<TargetInput>::step_decode(
     }
   }
 
-  TargetInput metadata_template = input.clone();
+  ForwardInput metadata_template = input.clone();
   if (use_prelaunched_first_draft) {
     // The first draft was fully prepared and submitted by the preceding
     // run_validate(). Host metadata is corrected below after the accepted-token
@@ -882,11 +858,10 @@ std::optional<ForwardOutput> MTPWorkerImpl<TargetInput>::step_decode(
       input, draft_outputs, validate_input, std::move(forward_inputs));
 }
 
-template <typename TargetInput>
-std::optional<ForwardOutput> MTPWorkerImpl<TargetInput>::run_validate(
-    const TargetInput& input,
+std::optional<ForwardOutput> MTPWorkerImpl::run_validate(
+    const ForwardInput& input,
     std::vector<ForwardOutput>& draft_outputs,
-    TargetInput& validate_input,
+    ForwardInput& validate_input,
     ForwardInputs forward_inputs) {
   Timer target_timer;
   const int64_t num_val_tokens =
@@ -961,13 +936,13 @@ std::optional<ForwardOutput> MTPWorkerImpl<TargetInput>::run_validate(
   const int32_t batch_size = input.input_params.meta.num_sequences;
 
   const bool prelaunch_next_first_draft = can_prelaunch_next_first_draft(input);
-  LlmForwardInput next_first_draft_input;
+  ForwardInput next_first_draft_input;
   if (prelaunch_next_first_draft) {
     // This input is independent of the accepted token.  Prepare it on the
     // auxiliary stream while target verification is still executing; the
     // compute stream consumes it through a device-side event after rejection
     // sampling, with no host synchronization.
-    TargetInput next_metadata_template = input.clone();
+    ForwardInput next_metadata_template = input.clone();
     prepare_first_draft_template(next_metadata_template,
                                  next_first_draft_input,
                                  /*wait_for_compute_stream=*/false);
@@ -992,7 +967,7 @@ std::optional<ForwardOutput> MTPWorkerImpl<TargetInput>::run_validate(
       // can have three axes and a prompt-dependent offset, so they cannot
       // determine how many output tokens have already been committed.
       torch::Tensor first_positions;
-      if constexpr (std::is_same_v<TargetInput, VlmForwardInput>) {
+      if (validate_input.has_multimodal()) {
         const torch::Tensor& lengths =
             validate_input.input_params.attention.device.kv_seq_lens;
         if (lengths.numel() == batch_size) {
@@ -1200,8 +1175,7 @@ std::optional<ForwardOutput> MTPWorkerImpl<TargetInput>::run_validate(
                               input.json_object_states);
 }
 
-template <typename TargetInput>
-torch::Tensor MTPWorkerImpl<TargetInput>::acquire_accepted_tokens_host_buffer(
+torch::Tensor MTPWorkerImpl::acquire_accepted_tokens_host_buffer(
     const torch::Tensor& accepted_tokens) {
   const int64_t required_capacity = accepted_tokens.numel();
   CHECK_GT(required_capacity, 0) << "accepted tokens must not be empty";
@@ -1253,18 +1227,15 @@ torch::Tensor MTPWorkerImpl<TargetInput>::acquire_accepted_tokens_host_buffer(
       .view(accepted_tokens.sizes());
 }
 
-template <typename TargetInput>
-bool MTPWorkerImpl<TargetInput>::device_target_context_ready_for_batch(
-    const TargetInput& input) const {
+bool MTPWorkerImpl::device_target_context_ready_for_batch(
+    const ForwardInput& input) const {
   return device_context_ready_embedding_ids_ ==
              input.input_params.embedding.embedding_ids &&
          device_context_ready_request_ids_ ==
              input.input_params.embedding.request_ids;
 }
 
-template <typename TargetInput>
-void MTPWorkerImpl<TargetInput>::flush_pending_target_context(
-    size_t keep_latest) {
+void MTPWorkerImpl::flush_pending_target_context(size_t keep_latest) {
   while (pending_target_context_queue_.size() > keep_latest) {
     PendingTargetContext pending =
         std::move(pending_target_context_queue_.front());
@@ -1280,9 +1251,7 @@ void MTPWorkerImpl<TargetInput>::flush_pending_target_context(
   }
 }
 
-template <typename TargetInput>
-bool MTPWorkerImpl<TargetInput>::uses_verifier_conditioned_draft_prefix()
-    const {
+bool MTPWorkerImpl::uses_verifier_conditioned_draft_prefix() const {
 #if defined(USE_NPU)
   return draft_prefix_policy_ ==
              mtp_async::DraftPrefixPolicy::VERIFIER_CONDITIONED_FIRST_PASS &&
@@ -1297,9 +1266,8 @@ bool MTPWorkerImpl<TargetInput>::uses_verifier_conditioned_draft_prefix()
 #endif
 }
 
-template <typename TargetInput>
-void MTPWorkerImpl<TargetInput>::retain_draft_prefix(
-    const TargetInput& input,
+void MTPWorkerImpl::retain_draft_prefix(
+    const ForwardInput& input,
     const torch::Tensor& accepted_tokens,
     const torch::Tensor& target_hidden_states,
     const torch::Tensor& base_positions,
@@ -1343,11 +1311,10 @@ void MTPWorkerImpl<TargetInput>::retain_draft_prefix(
   }
 }
 
-template <typename TargetInput>
-void MTPWorkerImpl<TargetInput>::prepare_draft_prefix(
-    const TargetInput& input,
+void MTPWorkerImpl::prepare_draft_prefix(
+    const ForwardInput& input,
     const std::vector<EmbeddingCache::DecodeState>& bootstrap_states,
-    LlmForwardInput& draft_input) {
+    ForwardInput& draft_input) {
   const auto& embedding = input.input_params.embedding;
   const int32_t batch_size = input.input_params.meta.num_sequences;
   const int32_t width = options_.num_speculative_tokens() + 1;
@@ -1470,8 +1437,7 @@ void MTPWorkerImpl<TargetInput>::prepare_draft_prefix(
       compute_stream_->record_event_or_sync();
 }
 
-template <typename TargetInput>
-bool MTPWorkerImpl<TargetInput>::can_use_combined_first_draft() const {
+bool MTPWorkerImpl::can_use_combined_first_draft() const {
 #if defined(USE_NPU)
   if (!enable_schedule_overlap() ||
       draft_impl_->get_status() == WorkerImpl::Status::UNINITIALIZED) {
@@ -1490,9 +1456,8 @@ bool MTPWorkerImpl<TargetInput>::can_use_combined_first_draft() const {
 #endif
 }
 
-template <typename TargetInput>
-bool MTPWorkerImpl<TargetInput>::can_prelaunch_next_first_draft(
-    const TargetInput& input) const {
+bool MTPWorkerImpl::can_prelaunch_next_first_draft(
+    const ForwardInput& input) const {
   if (uses_verifier_conditioned_draft_prefix()) {
     // A verifier-conditioned prefix is the next admitted draft-0 forward,
     // including its LM head and current sampling controls. Do not submit the
@@ -1524,10 +1489,9 @@ bool MTPWorkerImpl<TargetInput>::can_prelaunch_next_first_draft(
   return device_target_context_ready_for_batch(input);
 }
 
-template <typename TargetInput>
-void MTPWorkerImpl<TargetInput>::prepare_first_draft_template(
-    TargetInput& metadata_template,
-    LlmForwardInput& combined_input,
+void MTPWorkerImpl::prepare_first_draft_template(
+    ForwardInput& metadata_template,
+    ForwardInput& combined_input,
     bool wait_for_compute_stream) {
   // Clone host tensors before mutating the shallow-copied template.
   metadata_template.token_ids_host =
@@ -1537,9 +1501,9 @@ void MTPWorkerImpl<TargetInput>::prepare_first_draft_template(
   const int32_t next_draft_token_advance =
       options_.num_speculative_tokens() + 1;
   int32_t* template_positions =
-      metadata_template.positions_host.template data_ptr<int32_t>();
+      metadata_template.positions_host.data_ptr<int32_t>();
   int32_t* template_tokens =
-      metadata_template.token_ids_host.template data_ptr<int32_t>();
+      metadata_template.token_ids_host.data_ptr<int32_t>();
   auto& template_kv_lens =
       metadata_template.input_params.attention.host.kv_seq_lens;
   const int32_t num_sequences =
@@ -1564,10 +1528,9 @@ void MTPWorkerImpl<TargetInput>::prepare_first_draft_template(
                               wait_for_compute_stream);
 }
 
-template <typename TargetInput>
-void MTPWorkerImpl<TargetInput>::submit_pending_first_draft(
-    const TargetInput& batch_identity_input,
-    LlmForwardInput draft_input) {
+void MTPWorkerImpl::submit_pending_first_draft(
+    const ForwardInput& batch_identity_input,
+    ForwardInput draft_input) {
   CHECK(!pending_draft_context_.output.has_value())
       << "MTP first-draft prelaunch was not consumed";
   pending_draft_context_.embedding_ids =
@@ -1588,9 +1551,8 @@ void MTPWorkerImpl<TargetInput>::submit_pending_first_draft(
       << "failed to prelaunch next MTP first draft";
 }
 
-template <typename TargetInput>
-bool MTPWorkerImpl<TargetInput>::pending_draft_context_matches(
-    const TargetInput& input) const {
+bool MTPWorkerImpl::pending_draft_context_matches(
+    const ForwardInput& input) const {
   return pending_draft_context_.output.has_value() &&
          pending_draft_context_.embedding_ids ==
              input.input_params.embedding.embedding_ids &&
@@ -1606,10 +1568,8 @@ bool MTPWorkerImpl<TargetInput>::pending_draft_context_matches(
              input.input_params.parallel.dp_global_batch_generations;
 }
 
-template <typename TargetInput>
-void MTPWorkerImpl<TargetInput>::prepare_validate_inputs(
-    const TargetInput& input,
-    TargetInput& validate_input) {
+void MTPWorkerImpl::prepare_validate_inputs(const ForwardInput& input,
+                                            ForwardInput& validate_input) {
   c10::StreamGuard stream_guard = prepare_stream_->set_stream_guard();
   validate_input = input.clone();
   validate_input.json_object_states.clear();
@@ -1697,7 +1657,7 @@ void MTPWorkerImpl<TargetInput>::prepare_validate_inputs(
     expanded_shared_full_pages.assign(
         static_cast<size_t>(total_num_val_tokens * shared_full_page_width),
         input_params.attention.host.shared_full_read_padding_page);
-    const int32_t* source = shared_full_source.template data_ptr<int32_t>();
+    const int32_t* source = shared_full_source.data_ptr<int32_t>();
     for (int64_t row = 0; row < total_num_val_tokens; ++row) {
       std::memcpy(
           expanded_shared_full_pages.data() + row * shared_full_page_width,
@@ -1849,10 +1809,8 @@ void MTPWorkerImpl<TargetInput>::prepare_validate_inputs(
       prepare_stream_->record_event_or_sync();
 }
 
-template <typename TargetInput>
-void MTPWorkerImpl<TargetInput>::
-    prepare_static_mtp_graph_tasks_before_final_draft(
-        const TargetInput& input) {
+void MTPWorkerImpl::prepare_static_mtp_graph_tasks_before_final_draft(
+    const ForwardInput& input) {
 #if defined(USE_NPU)
   const auto& params = input.input_params;
   const auto& embedding = params.embedding;
@@ -1888,11 +1846,10 @@ void MTPWorkerImpl<TargetInput>::
 #endif
 }
 
-template <typename TargetInput>
-void MTPWorkerImpl<TargetInput>::prepare_draft_extend_inputs(
-    const TargetInput& base_input,
+void MTPWorkerImpl::prepare_draft_extend_inputs(
+    const ForwardInput& base_input,
     const std::vector<EmbeddingCache::DecodeState>& last_states,
-    LlmForwardInput& extend_input,
+    ForwardInput& extend_input,
     bool force_two_rows,
     bool wait_for_compute_stream) {
   c10::StreamGuard stream_guard = prepare_stream_->set_stream_guard();
@@ -2192,11 +2149,9 @@ void MTPWorkerImpl<TargetInput>::prepare_draft_extend_inputs(
       prepare_stream_->record_event_or_sync();
 }
 
-template <typename TargetInput>
-void MTPWorkerImpl<TargetInput>::prepare_draft_inputs(
-    const TargetInput& input,
-    LlmForwardInput& draft_input,
-    int32_t position_offset) {
+void MTPWorkerImpl::prepare_draft_inputs(const ForwardInput& input,
+                                         ForwardInput& draft_input,
+                                         int32_t position_offset) {
   c10::StreamGuard stream_guard = prepare_stream_->set_stream_guard();
   draft_input =
       make_llm_draft_input(input, draft_impl_->uses_shared_static_kv_cache());
@@ -2266,8 +2221,5 @@ void MTPWorkerImpl<TargetInput>::prepare_draft_inputs(
   draft_input.runtime.metadata_ready_event =
       prepare_stream_->record_event_or_sync();
 }
-
-template class MTPWorkerImpl<LlmForwardInput>;
-template class MTPWorkerImpl<VlmForwardInput>;
 
 }  // namespace xllm

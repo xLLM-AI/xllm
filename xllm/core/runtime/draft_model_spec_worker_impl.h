@@ -34,13 +34,11 @@ namespace xllm {
 ParallelArgs configure_draft_parallel_args(ParallelArgs parallel_args);
 
 class LLMWorkerImpl;
-class LlmForwardInput;
-class VlmForwardInput;
+class ForwardInput;
 
 // Base for draft-model speculative workers (MTP, DFlash/DSpark); Suffix has no
 // draft model and derives from SpeculativeWorkerImpl directly.
-template <typename TargetInput>
-class DraftModelSpecWorkerImpl : public SpeculativeWorkerImpl<TargetInput> {
+class DraftModelSpecWorkerImpl : public SpeculativeWorkerImpl {
  public:
   ~DraftModelSpecWorkerImpl() override;
 
@@ -52,7 +50,7 @@ class DraftModelSpecWorkerImpl : public SpeculativeWorkerImpl<TargetInput> {
 
   bool allocate_kv_cache(const KVCacheShape& kv_cache_shape) override;
 
-  std::optional<ForwardOutput> step(const TargetInput& input) override;
+  std::optional<ForwardOutput> step(const ForwardInput& input) override;
 
 #if defined(USE_NPU) || defined(USE_MLU)
   bool allocate_kv_cache_with_transfer(
@@ -62,19 +60,8 @@ class DraftModelSpecWorkerImpl : public SpeculativeWorkerImpl<TargetInput> {
  protected:
   // Derived step_* paths build their own draft inputs.
   bool prepare_model_decode_continuation(
-      TargetInput& inputs,
+      ForwardInput& inputs,
       const ForwardOutput& prior_output) override;
-
-  using SpeculativeWorkerImpl<TargetInput>::compute_stream_;
-  using SpeculativeWorkerImpl<TargetInput>::context_;
-  using SpeculativeWorkerImpl<TargetInput>::device_;
-  using SpeculativeWorkerImpl<TargetInput>::dtype_;
-  using SpeculativeWorkerImpl<TargetInput>::hierarchy_kv_transfer_;
-  using SpeculativeWorkerImpl<TargetInput>::impl_;
-  using SpeculativeWorkerImpl<TargetInput>::kv_transfer_;
-  using SpeculativeWorkerImpl<TargetInput>::options_;
-  using SpeculativeWorkerImpl<TargetInput>::parallel_args_;
-  using SpeculativeWorkerImpl<TargetInput>::set_hierarchy_kv_transfer;
 
   DraftModelSpecWorkerImpl(const ParallelArgs& parallel_args,
                            const torch::Device& device,
@@ -103,34 +90,32 @@ class DraftModelSpecWorkerImpl : public SpeculativeWorkerImpl<TargetInput> {
   int32_t logical_block_size() const;
 
   void update_decode_step_input(
-      TargetInput& input,
+      ForwardInput& input,
       const std::vector<EmbeddingCache::DecodeState>& last_states) const;
 
   // Caller holds the compute stream after waiting for the validate metadata.
-  void prepare_verify_token_ids(TargetInput& validate_input,
+  void prepare_verify_token_ids(ForwardInput& validate_input,
                                 const torch::Tensor& draft_token_ids);
 
-  template <typename Input>
   std::optional<ForwardOutput> step_no_sync(
       WorkerImpl& worker,
-      const Input& input,
-      Input& processed_input,
+      const ForwardInput& input,
+      ForwardInput& processed_input,
       Stream* prepare_stream,
       WorkerImpl::ForwardCompletion completion =
           WorkerImpl::ForwardCompletion::CALLER_RETAINS_INPUT);
 
   std::optional<ForwardOutput> run_draft_forward(
-      const LlmForwardInput& input,
-      LlmForwardInput& draft_forward_input,
+      const ForwardInput& input,
+      ForwardInput& draft_forward_input,
       Stream* prepare_stream = nullptr);
 
-  ForwardOutput run_target_forward(const TargetInput& validate_input,
-                                   TargetInput& target_forward_input,
+  ForwardOutput run_target_forward(const ForwardInput& validate_input,
+                                   ForwardInput& target_forward_input,
                                    Stream* prepare_stream = nullptr);
 
   std::vector<int32_t> read_accepted_prefix_lengths(
-      const typename SpeculativeWorkerImpl<TargetInput>::TargetModelParams&
-          params) const;
+      const ModelParams& params) const;
 
   void broadcast_spec_tokens(torch::Tensor& tokens) const;
   void maybe_broadcast_spec_tokens(torch::Tensor& tokens,
@@ -141,7 +126,7 @@ class DraftModelSpecWorkerImpl : public SpeculativeWorkerImpl<TargetInput> {
   KVCacheCreateOptions build_draft_kv_cache_layout(
       const KVCacheShape& shape) const;
 #if defined(USE_NPU)
-  void prepare_draft_padding(LlmModelParams& params,
+  void prepare_draft_padding(ModelParams& params,
                              bool acquire_graph_capture_lock = false);
   DpEpPaddingCache dp_ep_padding_cache_{2};
 #endif

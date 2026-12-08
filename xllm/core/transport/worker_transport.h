@@ -30,7 +30,7 @@ limitations under the License.
 
 namespace xllm {
 class CommChannel;
-class VlmForwardInput;
+class ForwardInput;
 class ForwardInputEncoding;
 
 // Owns worker communication resources and selects the model payload route.
@@ -77,7 +77,7 @@ class WorkerTransport final {
                       const std::vector<KVTransferMapping>& mappings);
 
   void execute_llm_model_async(
-      const LlmForwardInput& input,
+      const ForwardInput& input,
       folly::Promise<std::optional<RawForwardOutput>>& promise,
       ForwardInputEncoding* encoding = nullptr);
 
@@ -86,7 +86,7 @@ class WorkerTransport final {
       folly::Promise<std::optional<RawForwardOutput>>& promise);
 
   void execute_vlm_model_async(
-      const VlmForwardInput& input,
+      const ForwardInput& input,
       folly::Promise<std::optional<RawForwardOutput>>& promise,
       ForwardInputEncoding* encoding = nullptr);
 

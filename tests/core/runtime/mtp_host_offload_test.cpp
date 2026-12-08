@@ -287,15 +287,12 @@ class ImmediateHierarchyTransferTestWorker final
   uint32_t vector_transfer_count_ = 0;
 };
 
-class TestMTPWorker final : public MTPWorkerImpl<LlmForwardInput> {
+class TestMTPWorker final : public MTPWorkerImpl {
  public:
   TestMTPWorker(const ParallelArgs& parallel_args,
                 const torch::Device& device,
                 const runtime::Options& options)
-      : MTPWorkerImpl<LlmForwardInput>(parallel_args,
-                                       device,
-                                       options,
-                                       WorkerType::LLM) {}
+      : MTPWorkerImpl(parallel_args, device, options, WorkerType::LLM) {}
 
   void replace_transfer_workers(std::unique_ptr<LLMWorkerImpl> target,
                                 std::unique_ptr<LLMWorkerImpl> draft) {
@@ -329,12 +326,12 @@ class TestMTPWorker final : public MTPWorkerImpl<LlmForwardInput> {
   }
 };
 
-class TestDFlashWorker final : public DFlashWorkerImpl<LlmForwardInput> {
+class TestDFlashWorker final : public DFlashWorkerImpl {
  public:
   TestDFlashWorker(const ParallelArgs& parallel_args,
                    const torch::Device& device,
                    const runtime::Options& options)
-      : DFlashWorkerImpl<LlmForwardInput>(parallel_args, device, options) {}
+      : DFlashWorkerImpl(parallel_args, device, options) {}
 
   void replace_transfer_workers(std::unique_ptr<LLMWorkerImpl> target,
                                 std::unique_ptr<LLMWorkerImpl> draft) {
@@ -616,14 +613,14 @@ TEST_F(MTPHostOffloadTest, UnifiedTransferRoundTripUsesSharedSynchronizer) {
   load_info.transfer_type = TransferType::H2D;
   EXPECT_EQ(worker.transfer_kv_blocks(kBatchId, {load_info}), 1U);
 
-  LlmModelParams target_input_params;
+  ModelParams target_input_params;
   target_input_params.meta.batch_id = kBatchId;
   target_input_params.meta.requires_host_restore = true;
   worker.set_hierarchy_layer_synchronizer(target_input_params);
   EXPECT_FALSE(target_input_params.meta.requires_host_restore);
   ASSERT_NE(target_input_params.parallel.layer_wise_load_synchronizer, nullptr);
 
-  LlmModelParams draft_input_params = target_input_params.clone();
+  ModelParams draft_input_params = target_input_params.clone();
   draft_ptr->set_hierarchy_layer_synchronizer(draft_input_params);
   EXPECT_FALSE(draft_input_params.meta.requires_host_restore);
   ASSERT_NE(draft_input_params.parallel.layer_wise_load_synchronizer, nullptr);
@@ -756,7 +753,7 @@ TEST_F(MTPHostOffloadTest, Dsv4DraftSkipsUnsupportedCompressedBlockTypes) {
             block_types.size());
   EXPECT_EQ(worker.transfer_kv_blocks(kBatchId, load_info), block_types.size());
 
-  LlmModelParams target_input_params;
+  ModelParams target_input_params;
   target_input_params.meta.batch_id = kBatchId;
   target_input_params.meta.requires_host_restore = true;
   worker.set_hierarchy_layer_synchronizer(target_input_params);
@@ -764,7 +761,7 @@ TEST_F(MTPHostOffloadTest, Dsv4DraftSkipsUnsupportedCompressedBlockTypes) {
   for (uint32_t layer_index = 0; layer_index < 3; ++layer_index) {
     ASSERT_TRUE(target_input_params.parallel.synchronize_layer(layer_index));
   }
-  LlmModelParams draft_input_params = target_input_params.clone();
+  ModelParams draft_input_params = target_input_params.clone();
   draft_ptr->set_hierarchy_layer_synchronizer(draft_input_params);
   EXPECT_FALSE(draft_input_params.meta.requires_host_restore);
   ASSERT_TRUE(draft_input_params.parallel.synchronize_layer(/*layer_idx=*/0));

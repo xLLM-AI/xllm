@@ -32,8 +32,7 @@ limitations under the License.
 
 namespace xllm {
 
-template <typename Input>
-void prepare_dummy_input(Input& input, const WorkerImpl& worker) {
+void prepare_dummy_input(ForwardInput& input, const WorkerImpl& worker) {
   auto& params = input.input_params;
   const auto& context = worker.context_;
   const auto& parallel = context.get_parallel_args();
@@ -84,21 +83,16 @@ void scale_decode_parallel_token_counts(Params& params, int32_t query_width) {
       params.expert.eplb_decode_token_mask, query_width);
 }
 
-template void prepare_dummy_input(LlmForwardInput&, const WorkerImpl&);
-template void prepare_dummy_input(VlmForwardInput&, const WorkerImpl&);
-template void scale_decode_parallel_token_counts(LlmModelParams&, int32_t);
-template void scale_decode_parallel_token_counts(VlmModelParams&, int32_t);
+template void scale_decode_parallel_token_counts(ModelParams&, int32_t);
 
-template <typename TargetInput>
-SpeculativeWorkerImpl<TargetInput>::SpeculativeWorkerImpl(
-    const ParallelArgs& parallel_args,
-    const torch::Device& device,
-    const runtime::Options& options,
-    runtime::Options target_options,
-    WorkerType worker_type)
+SpeculativeWorkerImpl::SpeculativeWorkerImpl(const ParallelArgs& parallel_args,
+                                             const torch::Device& device,
+                                             const runtime::Options& options,
+                                             runtime::Options target_options,
+                                             WorkerType worker_type)
     : WorkerImpl(parallel_args, device, options, parallel_args.dp_size() > 1) {
   target_options.enable_schedule_overlap(/*enable_schedule_overlap=*/false);
-  auto prepare_input = [this](TargetInput& input) {
+  auto prepare_input = [this](ForwardInput& input) {
     prepare_target_input(input);
 #if defined(USE_NPU)
     if (!impl_->uses_npu_dp_ep_padding()) {
@@ -140,9 +134,7 @@ SpeculativeWorkerImpl<TargetInput>::SpeculativeWorkerImpl(
   };
   auto make_impl = [&]<typename BaseWorker>() {
     return std::make_unique<
-        SpeculativeModelWorkerImpl<BaseWorker,
-                                   TargetInput,
-                                   decltype(prepare_input)>>(
+        SpeculativeModelWorkerImpl<BaseWorker, decltype(prepare_input)>>(
         std::move(prepare_input),
         parallel_args,
         device,
@@ -159,14 +151,11 @@ SpeculativeWorkerImpl<TargetInput>::SpeculativeWorkerImpl(
   }
 }
 
-template <typename TargetInput>
-void SpeculativeWorkerImpl<TargetInput>::prepare_target_input(
-    TargetInput& input) {
+void SpeculativeWorkerImpl::prepare_target_input(ForwardInput& input) {
   ::xllm::prepare_dummy_input(input, *impl_);
 }
 
-template <typename TargetInput>
-SpeculativeWorkerImpl<TargetInput>::~SpeculativeWorkerImpl() {
+SpeculativeWorkerImpl::~SpeculativeWorkerImpl() {
   drain_pending_execution();
   // Draft-model subclasses shut down the shared transfer's threadpool first
   // (see ~DraftModelSpecWorkerImpl); this base only releases refs.
@@ -174,17 +163,14 @@ SpeculativeWorkerImpl<TargetInput>::~SpeculativeWorkerImpl() {
   clear_hierarchy_kv_transfer();
 }
 
-template <typename TargetInput>
-void SpeculativeWorkerImpl<TargetInput>::drain_pending_execution() {
+void SpeculativeWorkerImpl::drain_pending_execution() {
   WorkerImpl::drain_pending_execution();
   impl_->drain_pending_execution();
 }
 
-template <typename TargetInput>
-bool SpeculativeWorkerImpl<TargetInput>::init_model(
-    const std::string& model_weights_path,
-    int32_t random_seed,
-    MasterStatus master_status) {
+bool SpeculativeWorkerImpl::init_model(const std::string& model_weights_path,
+                                       int32_t random_seed,
+                                       MasterStatus master_status) {
   // Base class only loads the target model.
   bool result = true;
   if (impl_->get_status() == WorkerImpl::Status::UNINITIALIZED) {
@@ -197,30 +183,25 @@ bool SpeculativeWorkerImpl<TargetInput>::init_model(
   return result;
 }
 
-template <typename TargetInput>
-bool SpeculativeWorkerImpl<TargetInput>::allocate_kv_cache(
+bool SpeculativeWorkerImpl::allocate_kv_cache(
     const KVCacheShape& kv_cache_shape) {
   return impl_->allocate_kv_cache(kv_cache_shape);
 }
 
 #if defined(USE_NPU)
-template <typename TargetInput>
-bool SpeculativeWorkerImpl<TargetInput>::allocate_kv_cache_with_transfer(
+bool SpeculativeWorkerImpl::allocate_kv_cache_with_transfer(
     const KVCacheShape& kv_cache_shape) {
   return impl_->allocate_kv_cache_with_transfer(kv_cache_shape);
 }
 #endif
 
-template <typename TargetInput>
 std::shared_ptr<const JsonObjectGrammar>
-SpeculativeWorkerImpl<TargetInput>::ensure_json_object_grammar(
-    bool reasoning_enabled) {
+SpeculativeWorkerImpl::ensure_json_object_grammar(bool reasoning_enabled) {
   return impl_->ensure_json_object_grammar(reasoning_enabled);
 }
 
-template <typename TargetInput>
-std::optional<ForwardOutput> SpeculativeWorkerImpl<TargetInput>::step(
-    const TargetInput& input) {
+std::optional<ForwardOutput> SpeculativeWorkerImpl::step(
+    const ForwardInput& input) {
   auto& mutable_params = input.input_params;
   set_hierarchy_layer_synchronizer(mutable_params);
   const bool is_decode = mutable_params.meta.batch_forward_type.is_decode();
@@ -247,7 +228,7 @@ std::optional<ForwardOutput> SpeculativeWorkerImpl<TargetInput>::step(
     if (is_decode && !run_speculative_decode) {
       // Realign a non-speculative decode rank to EMPTY so every rank agrees
       // on the batch type. Only this branch needs its own copy.
-      TargetInput aligned_input = input.clone();
+      ForwardInput aligned_input = input.clone();
       aligned_input.input_params.meta.batch_forward_type =
           BatchForwardType::EMPTY;
       return step_empty(aligned_input);
@@ -261,9 +242,8 @@ std::optional<ForwardOutput> SpeculativeWorkerImpl<TargetInput>::step(
   return step_prefill(input);
 }
 
-template <typename TargetInput>
-ForwardOutput SpeculativeWorkerImpl<TargetInput>::run_target_forward(
-    const TargetInput& input) {
+ForwardOutput SpeculativeWorkerImpl::run_target_forward(
+    const ForwardInput& input) {
   return impl_->step_async(input).get().value();
 }
 
@@ -284,9 +264,7 @@ ForwardOutput finalize_verify_output(
   return target_output;
 }
 
-template <typename TargetInput>
-std::optional<ForwardOutput>
-SpeculativeWorkerImpl<TargetInput>::finalize_step_output(
+std::optional<ForwardOutput> SpeculativeWorkerImpl::finalize_step_output(
     ForwardOutput output,
     std::optional<SampleOutput> verify_output,
     const std::vector<JsonObjectGrammarState>& json_object_states) const {
@@ -301,13 +279,12 @@ SpeculativeWorkerImpl<TargetInput>::finalize_step_output(
   return output;
 }
 
-template <typename TargetInput>
-void SpeculativeWorkerImpl<TargetInput>::prepare_validate_inputs(
-    const TargetInput& input,
-    TargetInput& validate_input,
+void SpeculativeWorkerImpl::prepare_validate_inputs(
+    const ForwardInput& input,
+    ForwardInput& validate_input,
     bool expand_decode_metadata_per_token,
     std::span<const int32_t> host_draft_tokens) {
-  TargetInput host_input = input.clone();
+  ForwardInput host_input = input.clone();
   host_input.runtime.metadata_ready_event.reset();
   std::vector<JsonObjectGrammarState> json_states =
       std::move(host_input.json_object_states);
@@ -347,8 +324,5 @@ void SpeculativeWorkerImpl<TargetInput>::prepare_validate_inputs(
 
   scale_decode_parallel_token_counts(input_params, num_val_tokens);
 }
-
-template class SpeculativeWorkerImpl<LlmForwardInput>;
-template class SpeculativeWorkerImpl<VlmForwardInput>;
 
 }  // namespace xllm

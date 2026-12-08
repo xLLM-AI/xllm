@@ -267,7 +267,7 @@ TEST_F(DeepseekV2SparseMoEBlockTest, PlanExecEnablesAll2AllOnlyForDecode) {
   auto block = create_block();
   DeepseekV2SparseMoEBlockTestPeer::set_enable_deep_ep(*block, true);
 
-  LlmModelParams decode_params_owner;
+  ModelParams decode_params_owner;
   ModelParamsView decode_params(decode_params_owner);
   decode_params.parallel.dp_global_token_nums = {1, 1};
   decode_params.parallel.dp_is_decode = {1, 1};
@@ -275,7 +275,7 @@ TEST_F(DeepseekV2SparseMoEBlockTest, PlanExecEnablesAll2AllOnlyForDecode) {
   EXPECT_TRUE(decode_cfg.enable_all2all);
   EXPECT_FALSE(decode_cfg.need_dp_gather);
 
-  LlmModelParams mixed_params_owner;
+  ModelParams mixed_params_owner;
   ModelParamsView mixed_params(mixed_params_owner);
   mixed_params.parallel.dp_global_token_nums = {2, 1};
   mixed_params.parallel.dp_is_decode = {0, 1};
@@ -288,7 +288,7 @@ TEST_F(DeepseekV2SparseMoEBlockTest, PlanExecSetsDpGatherWhenAll2AllOff) {
   set_tp_dp_ctx(/*world_size=*/4, /*dp_size=*/2, /*tp_size=*/2, /*ep_size=*/4);
   auto block = create_block();
 
-  LlmModelParams input_params_owner;
+  ModelParams input_params_owner;
   ModelParamsView input_params(input_params_owner);
   input_params.parallel.dp_global_token_nums = {3, 1};
   input_params.parallel.dp_is_decode = {0, 0};
@@ -302,7 +302,7 @@ TEST_F(DeepseekV2SparseMoEBlockTest, PrepInDpGatherBuildsLocalSkip) {
   set_tp_dp_ctx(/*world_size=*/4, /*dp_size=*/2, /*tp_size=*/2, /*ep_size=*/4);
   auto block = create_block();
 
-  LlmModelParams input_params_owner;
+  ModelParams input_params_owner;
   ModelParamsView input_params(input_params_owner);
   input_params.parallel.dp_global_token_nums = {3, 1};
   auto attn_out =
@@ -330,7 +330,7 @@ TEST_F(DeepseekV2SparseMoEBlockTest, GatherInDpGatherRebuildsGlobalTokens) {
   set_tp_dp_ctx(/*world_size=*/4, /*dp_size=*/2, /*tp_size=*/2, /*ep_size=*/4);
   auto block = create_block();
 
-  LlmModelParams input_params_owner;
+  ModelParams input_params_owner;
   ModelParamsView input_params(input_params_owner);
   input_params.parallel.dp_global_token_nums = {3, 1};
   DeepseekV2SparseMoEBlockImpl::PrepOut prep;
@@ -354,7 +354,7 @@ TEST_F(DeepseekV2SparseMoEBlockTest, PrepInAll2AllPadsTpShardInput) {
   auto block = create_block();
   DeepseekV2SparseMoEBlockTestPeer::set_enable_deep_ep(*block, true);
 
-  LlmModelParams input_params_owner;
+  ModelParams input_params_owner;
   ModelParamsView input_params(input_params_owner);
   input_params.parallel.dp_global_token_nums = {1, 1};
   input_params.parallel.dp_is_decode = {1, 1};
@@ -378,7 +378,7 @@ TEST_F(DeepseekV2SparseMoEBlockTest, PrepInUsesProvidedExecCfg) {
   set_tp_dp_ctx(/*world_size=*/4, /*dp_size=*/2, /*tp_size=*/2, /*ep_size=*/4);
   auto block = create_block();
 
-  LlmModelParams input_params_owner;
+  ModelParams input_params_owner;
   ModelParamsView input_params(input_params_owner);
   input_params.parallel.dp_global_token_nums = {3, 1};
   input_params.parallel.dp_is_decode = {0, 0};
@@ -404,7 +404,7 @@ TEST_F(DeepseekV2SparseMoEBlockTest, MergeOutTpPadGathersAndUnpads) {
   set_tp_ctx(/*world_size=*/2, /*ep_size=*/2);
   auto block = create_block();
 
-  LlmModelParams input_params_owner;
+  ModelParams input_params_owner;
   ModelParamsView input_params(input_params_owner);
   DeepseekV2SparseMoEBlockImpl::PrepOut prep;
   prep.need_tp_pad = true;
@@ -424,7 +424,7 @@ TEST_F(DeepseekV2SparseMoEBlockTest, MergeOutDpGatherSlicesLocalTokens) {
   set_tp_dp_ctx(/*world_size=*/4, /*dp_size=*/2, /*tp_size=*/2, /*ep_size=*/4);
   auto block = create_block();
 
-  LlmModelParams input_params_owner;
+  ModelParams input_params_owner;
   ModelParamsView input_params(input_params_owner);
   input_params.parallel.dp_global_token_nums = {3, 1};
   DeepseekV2SparseMoEBlockImpl::PrepOut prep;

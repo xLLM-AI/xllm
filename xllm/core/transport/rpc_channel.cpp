@@ -26,7 +26,7 @@ limitations under the License.
 #include "core/distributed_runtime/worker_model_codec.h"
 #include "core/kv_cache/transfer/kv_transport_codec.h"
 #include "core/runtime/forward_input_encoding.h"
-#include "runtime/vlm_forward_params.h"
+#include "runtime/forward_params.h"
 
 namespace xllm {
 
@@ -260,7 +260,7 @@ bool RpcChannel::pull_kv_blocks(
 }
 
 void RpcChannel::execute_llm_model_async(
-    const LlmForwardInput& input,
+    const ForwardInput& input,
     folly::Promise<std::optional<RawForwardOutput>>& promise,
     ForwardInputEncoding* encoding) {
   execute_llm_model_with_brpc(input, promise, encoding);
@@ -613,7 +613,7 @@ bool RpcChannel::get_last_vlm_step_result_async(
 }
 
 bool RpcChannel::execute_llm_model_with_brpc(
-    const LlmForwardInput& input,
+    const ForwardInput& input,
     folly::Promise<std::optional<RawForwardOutput>>& promise,
     ForwardInputEncoding* encoding) {
   proto::LLMForwardRequest request;
@@ -625,7 +625,7 @@ bool RpcChannel::execute_llm_model_with_brpc(
                : input.to_packed_attachment(request.mutable_packed_input(),
                                             done->cntl.request_attachment());
   if (!encoded) {
-    LOG(ERROR) << "Failed to pack LlmForwardInput for remote execution";
+    LOG(ERROR) << "Failed to pack ForwardInput for remote execution";
     promise.setValue(std::optional<RawForwardOutput>{});
     return false;
   }
@@ -691,14 +691,14 @@ void ExecuteDITModelClosure::Run() {
 }
 
 void RpcChannel::execute_vlm_model_async(
-    const VlmForwardInput& input,
+    const ForwardInput& input,
     folly::Promise<std::optional<RawForwardOutput>>& promise,
     ForwardInputEncoding* encoding) {
   execute_vlm_model_with_brpc(input, promise, encoding);
 }
 
 bool RpcChannel::execute_vlm_model_with_brpc(
-    const VlmForwardInput& input,
+    const ForwardInput& input,
     folly::Promise<std::optional<RawForwardOutput>>& promise,
     ForwardInputEncoding* encoding) {
   proto::VLMForwardRequest request;
@@ -710,7 +710,7 @@ bool RpcChannel::execute_vlm_model_with_brpc(
                : input.to_packed_attachment(request.mutable_packed_input(),
                                             done->cntl.request_attachment());
   if (!encoded) {
-    LOG(ERROR) << "Failed to pack VlmForwardInput for remote execution";
+    LOG(ERROR) << "Failed to pack ForwardInput for remote execution";
     promise.setValue(std::optional<RawForwardOutput>{});
     return false;
   }

@@ -21,30 +21,17 @@ limitations under the License.
 
 namespace xllm {
 
-template <typename TargetInput>
-class DSparkWorkerImpl final : public DFlashWorkerImpl<TargetInput> {
+class DSparkWorkerImpl final : public DFlashWorkerImpl {
  public:
-  using DFlashWorkerImpl<TargetInput>::DFlashWorkerImpl;
+  using DFlashWorkerImpl::DFlashWorkerImpl;
 
  protected:
   torch::Tensor build_draft_logits_indices(int32_t num_requests) const override;
 
-  using DFlashWorkerImpl<TargetInput>::draft_impl_;
-  using DFlashWorkerImpl<TargetInput>::draft_vocab_;
-  using DFlashWorkerImpl<TargetInput>::options_;
-  using DFlashWorkerImpl<TargetInput>::prepare_stream_;
-  using DFlashWorkerImpl<TargetInput>::anchor_token_ids;
-  using DFlashWorkerImpl<TargetInput>::maybe_broadcast_spec_tokens;
-  using DFlashWorkerImpl<TargetInput>::make_draft_query_input;
-  using DFlashWorkerImpl<TargetInput>::prepare_query_inputs;
-  using DFlashWorkerImpl<TargetInput>::prepare_validate_inputs;
-  using DFlashWorkerImpl<TargetInput>::run_draft_forward;
-  using DFlashWorkerImpl<TargetInput>::device_;
-
   std::pair<torch::Tensor, torch::Tensor> run_decode_draft(
-      const TargetInput& input,
-      TargetInput& validate_input,
-      LlmForwardInput& draft_forward_input) override;
+      const ForwardInput& input,
+      ForwardInput& validate_input,
+      ForwardInput& draft_forward_input) override;
 };
 
 }  // namespace xllm

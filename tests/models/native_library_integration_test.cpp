@@ -48,7 +48,7 @@ TEST(NativeLibraryIntegrationTest, CreatesTheRegisteredExecutorSubclass) {
   ASSERT_NE(executor, nullptr);
   const torch::Tensor tokens = torch::tensor({1, 2}, torch::kInt64);
   std::vector<KVCache> kv_caches;
-  LlmModelParams params;
+  ModelParams params;
   const ModelOutput output = executor->run(tokens,
                                            /*positions=*/torch::Tensor{},
                                            kv_caches,

@@ -172,11 +172,11 @@ class WorkerService : public proto::DistributeWorker {
   friend class WorkerServiceOutputTest;
 
   void step_llm_model(
-      LlmForwardInput& input,
+      ForwardInput& input,
       ForwardOutput& cpu_output,
       std::vector<SpeculativeTokenStats>& speculative_token_stats);
   void step_vlm_model(
-      VlmForwardInput& input,
+      ForwardInput& input,
       ForwardOutput& cpu_output,
       std::vector<SpeculativeTokenStats>& speculative_token_stats);
   void step_dit_model(const DiTForwardInput& input, ForwardOutput& cpu_output);

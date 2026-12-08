@@ -174,7 +174,7 @@ ModelParamsView make_c128_params(BatchForwardType batch_forward_type,
                                  const std::vector<int32_t>& q_cu_lens,
                                  const std::vector<int32_t>& kv_cu_lens,
                                  const torch::Tensor& block_table) {
-  LlmModelParams params_owner;
+  ModelParams params_owner;
   ModelParamsView params(params_owner);
   params.meta.batch_forward_type = batch_forward_type;
   params.meta.num_sequences = num_sequences;

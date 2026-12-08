@@ -35,11 +35,11 @@ limitations under the License.
 namespace xllm {
 namespace {
 
-using VlmInputFactory = ForwardInputFactory<VlmForwardInput>;
+using VlmInputFactory = ForwardInputFactory;
 
-class VlmForwardInputFactoryTest : public ::testing::Test {
+class MultimodalForwardInputFactoryTest : public ::testing::Test {
  protected:
-  VlmForwardInputFactoryTest() {
+  MultimodalForwardInputFactoryTest() {
     stopping_checker_.set_max_generated_tokens(/*max_generated_tokens=*/8);
   }
 
@@ -67,12 +67,12 @@ class VlmForwardInputFactoryTest : public ::testing::Test {
                     params);
   }
 
-  void expect_packed_metadata(const VlmForwardInput& input) {
+  void expect_packed_metadata(const ForwardInput& input) {
     proto::PackedForwardInput packed;
     ASSERT_TRUE(input.to_packed_proto(&packed));
-    VlmForwardInput lazy;
+    ForwardInput lazy(/*is_multimodal=*/true);
     ASSERT_TRUE(lazy.from_packed_proto(packed));
-    const VlmForwardInput decoded =
+    const ForwardInput decoded =
         lazy.to(torch::Device(torch::kCPU), torch::kFloat32);
     EXPECT_EQ(decoded.input_params.parallel.dp_global_batch_generations,
               input.input_params.parallel.dp_global_batch_generations);
@@ -99,7 +99,8 @@ class ScopedGraphMode final {
   bool previous_value_;
 };
 
-TEST_F(VlmForwardInputFactoryTest, PreservesMixedRankTypesAndDpMetadata) {
+TEST_F(MultimodalForwardInputFactoryTest,
+       PreservesMixedRankTypesAndDpMetadata) {
   BlockManager::Options manager_options;
   manager_options.num_blocks(8).block_size(4);
   BlockManagerImpl manager(manager_options);
@@ -114,6 +115,7 @@ TEST_F(VlmForwardInputFactoryTest, PreservesMixedRankTypesAndDpMetadata) {
   batches[0].add(&prefill);
   batches[1].add(&decode);
   ForwardInputFactoryOptions options;
+  options.input_options.is_multimodal = true;
   options.dp_size = 2;
   options.enable_dp_global_json_object_active = true;
   options.input_options.build_eplb_decode_token_mask = true;
@@ -126,7 +128,7 @@ TEST_F(VlmForwardInputFactoryTest, PreservesMixedRankTypesAndDpMetadata) {
                              EplbControllerConfig{.enabled = true});
   VlmInputFactory factory(options);
   factory.set_eplb_controller(controller.get());
-  std::vector<VlmForwardInput> inputs;
+  std::vector<ForwardInput> inputs;
   factory.create_inputs(batches, ModelArgs(), inputs);
 
   ASSERT_EQ(inputs.size(), 2u);
@@ -153,7 +155,8 @@ TEST_F(VlmForwardInputFactoryTest, PreservesMixedRankTypesAndDpMetadata) {
   }
 }
 
-TEST_F(VlmForwardInputFactoryTest, EmptyRankUsesInstanceGraphDecodeOption) {
+TEST_F(MultimodalForwardInputFactoryTest,
+       EmptyRankUsesInstanceGraphDecodeOption) {
   for (const bool enable_graph : {false, true}) {
     SCOPED_TRACE(enable_graph);
     for (const bool is_decode : {false, true}) {
@@ -171,11 +174,12 @@ TEST_F(VlmForwardInputFactoryTest, EmptyRankUsesInstanceGraphDecodeOption) {
       BatchGroup batches(2);
       batches[1].add(&sequence);
       ForwardInputFactoryOptions options;
+      options.input_options.is_multimodal = true;
       options.dp_size = 2;
       options.enable_graph = enable_graph;
       VlmInputFactory factory(options);
       options.enable_graph = !enable_graph;
-      std::vector<VlmForwardInput> inputs;
+      std::vector<ForwardInput> inputs;
       factory.create_inputs(batches, ModelArgs(), inputs);
 
       ASSERT_EQ(inputs.size(), 2u);
@@ -198,13 +202,14 @@ TEST_F(VlmForwardInputFactoryTest, EmptyRankUsesInstanceGraphDecodeOption) {
   }
 }
 
-TEST_F(VlmForwardInputFactoryTest, AllEmptyGroupClearsPreviousInputs) {
+TEST_F(MultimodalForwardInputFactoryTest, AllEmptyGroupClearsPreviousInputs) {
   ScopedGraphMode graph_mode(/*enabled=*/false);
   ForwardInputFactoryOptions options;
+  options.input_options.is_multimodal = true;
   options.dp_size = 2;
   options.enable_graph = true;
   VlmInputFactory factory(options);
-  std::vector<VlmForwardInput> inputs(1);
+  std::vector<ForwardInput> inputs(1);
   inputs[0].token_ids = torch::tensor({42}, torch::kInt32);
   BatchGroup batches(2);
   factory.create_inputs(batches, ModelArgs(), inputs);
@@ -220,7 +225,7 @@ TEST_F(VlmForwardInputFactoryTest, AllEmptyGroupClearsPreviousInputs) {
   }
 }
 
-TEST_F(VlmForwardInputFactoryTest,
+TEST_F(MultimodalForwardInputFactoryTest,
        TracksRemoteBatchIdentityAtEqualTokenCounts) {
   KVCacheManager::Options manager_options;
   manager_options.num_blocks(8)
@@ -240,6 +245,7 @@ TEST_F(VlmForwardInputFactoryTest,
   ASSERT_TRUE(replacement_manager.allocate(&replacement));
   ASSERT_TRUE(second_manager.allocate(&moved_slot));
   ForwardInputFactoryOptions options;
+  options.input_options.is_multimodal = true;
   options.dp_size = 2;
   VlmInputFactory factory(options);
   auto prepare = [&](Sequence& remote) {
@@ -248,7 +254,7 @@ TEST_F(VlmForwardInputFactoryTest,
     BatchGroup batches(2);
     batches[0].add(&first);
     batches[1].add(&remote);
-    std::vector<VlmForwardInput> inputs;
+    std::vector<ForwardInput> inputs;
     factory.create_inputs(batches, ModelArgs{}, inputs);
     return inputs;
   };
@@ -301,7 +307,7 @@ TEST_F(VlmForwardInputFactoryTest,
       replaced_generations[1]);
 
   BatchGroup empty_batches(2);
-  std::vector<VlmForwardInput> empty_inputs;
+  std::vector<ForwardInput> empty_inputs;
   factory.create_inputs(empty_batches, ModelArgs{}, empty_inputs);
   ASSERT_EQ(empty_inputs.size(), 2u);
   const auto empty_generations =
@@ -325,7 +331,8 @@ TEST_F(VlmForwardInputFactoryTest,
   }
 }
 
-TEST_F(VlmForwardInputFactoryTest, PropagatesWarmupToEmptyRanksAndClearsIt) {
+TEST_F(MultimodalForwardInputFactoryTest,
+       PropagatesWarmupToEmptyRanksAndClearsIt) {
   for (const uint32_t active_rank : {0u, 1u}) {
     SCOPED_TRACE(active_rank);
     BlockManager::Options manager_options;
@@ -336,12 +343,13 @@ TEST_F(VlmForwardInputFactoryTest, PropagatesWarmupToEmptyRanksAndClearsIt) {
     warmup.kv_state().set_kv_cache_tokens_num(2);
     warmup.append_token(Token(3));
     ForwardInputFactoryOptions options;
+    options.input_options.is_multimodal = true;
     options.dp_size = 2;
     options.enable_graph = true;
     VlmInputFactory factory(options);
     BatchGroup batches(2);
     batches[active_rank].add(&warmup);
-    std::vector<VlmForwardInput> inputs;
+    std::vector<ForwardInput> inputs;
     EXPECT_TRUE(factory.create_inputs(batches, ModelArgs{}, inputs));
     ASSERT_EQ(inputs.size(), 2u);
     for (const auto& input : inputs) {
@@ -354,7 +362,7 @@ TEST_F(VlmForwardInputFactoryTest, PropagatesWarmupToEmptyRanksAndClearsIt) {
     request.add_blocks(BlockType::KV, manager.allocate(/*num_blocks=*/1));
     BatchGroup serving_batches(2);
     serving_batches[1 - active_rank].add(&request);
-    std::vector<VlmForwardInput> serving_inputs;
+    std::vector<ForwardInput> serving_inputs;
     EXPECT_FALSE(
         factory.create_inputs(serving_batches, ModelArgs{}, serving_inputs));
     for (const auto& input : serving_inputs) {

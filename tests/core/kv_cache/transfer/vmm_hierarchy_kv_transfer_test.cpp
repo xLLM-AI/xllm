@@ -152,7 +152,7 @@ class VmmHierarchyKVTransferTest : public ::testing::Test {
     load_info.block_type = BlockType::KV;
     load_info.transfer_type = TransferType::H2D;
     ASSERT_EQ(transfer.transfer_kv_blocks(kBatchId, {load_info}), 1U);
-    LlmModelParams input_params_owner;
+    ModelParams input_params_owner;
     ModelParamsView input_params(input_params_owner);
     input_params.meta.batch_id = kBatchId;
     transfer.bind_load_synchronizer(input_params);

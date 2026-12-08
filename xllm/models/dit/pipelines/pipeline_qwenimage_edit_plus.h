@@ -313,10 +313,10 @@ class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
     return position_ids.reshape({3, -1}).contiguous();
   }
 
-  VlmModelParams build_qwen_vl_input_params(const torch::Tensor& tokens,
-                                            const torch::Tensor& attention_mask,
-                                            MMBatchData mm_batch) {
-    VlmModelParams params;
+  ModelParams build_qwen_vl_input_params(const torch::Tensor& tokens,
+                                         const torch::Tensor& attention_mask,
+                                         MMBatchData mm_batch) {
+    ModelParams params(/*is_multimodal=*/true);
     CHECK(attention_mask.defined() && attention_mask.dim() == 2)
         << "QwenImageEditPlus text encoder requires a [B, S] attention mask";
     int64_t batch_size = attention_mask.size(0);
@@ -362,8 +362,8 @@ class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
       return params;
     }
 
-    VlmModelParams mm_params;
-    mm_params.multimodal.mm_data = MMBatchData::to(mm_batch, tokens.device());
+    ModelParams mm_params(/*is_multimodal=*/true);
+    mm_params.multimodal->mm_data = MMBatchData::to(mm_batch, tokens.device());
     MMDict multimodal_embeds =
         text_encoder_->get_multimodal_embeddings(ModelParamsView(mm_params));
 
@@ -385,7 +385,7 @@ class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
     MMDict embedding_data;
     embedding_data["image|embedding"] = image_embeddings;
     embedding_data["image|mask"] = image_mask;
-    params.multimodal.mm_data = MMBatchData(MMType::IMAGE, embedding_data);
+    params.multimodal->mm_data = MMBatchData(MMType::IMAGE, embedding_data);
 
     params.embedding.input_embedding =
         text_encoder_->get_input_embeddings(tokens, ModelParamsView(params));
@@ -626,7 +626,7 @@ class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
     MMBatchData mm_batch(std::move(mm_data_list));
 
     std::vector<KVCache> kv_caches(text_encoder_args.n_layers());
-    VlmModelParams input_params = build_qwen_vl_input_params(
+    ModelParams input_params = build_qwen_vl_input_params(
         tokens_flat, attention_mask, std::move(mm_batch));
 #if defined(USE_DCU)
     input_params.graph.use_dense_flash_attention = true;

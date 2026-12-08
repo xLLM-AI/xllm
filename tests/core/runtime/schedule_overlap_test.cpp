@@ -130,7 +130,7 @@ class OverlapTestWorker final : public WorkerImpl {
 
  protected:
   bool prepare_model_decode_continuation(
-      LlmForwardInput& input,
+      ForwardInput& input,
       const ForwardOutput& prior_output) override {
     if (continuation_mode_ == ContinuationMode::CUSTOM_REBUILD) {
       input.token_ids =
@@ -139,20 +139,8 @@ class OverlapTestWorker final : public WorkerImpl {
     return continuation_mode_ != ContinuationMode::DEFAULT_REPLACEMENT;
   }
 
-  bool prepare_model_decode_continuation(
-      VlmForwardInput& /*input*/,
-      const ForwardOutput& /*prior_output*/) override {
-    return continuation_mode_ != ContinuationMode::DEFAULT_REPLACEMENT;
-  }
-
   std::optional<ForwardOutput> step_for_schedule_overlap(
-      const LlmForwardInput& input,
-      const std::function<void()>& prepare_sampling = {}) override {
-    return execute(input, prepare_sampling);
-  }
-
-  std::optional<ForwardOutput> step_for_schedule_overlap(
-      const VlmForwardInput& input,
+      const ForwardInput& input,
       const std::function<void()>& prepare_sampling = {}) override {
     return execute(input, prepare_sampling);
   }
@@ -231,10 +219,7 @@ class GraphPreparationTestWorker final : public WorkerImpl {
   bool preparation_held_capture_lock() const { return capture_lock_held_; }
 
  protected:
-  void prepare_model_input(LlmForwardInput& /*input*/) override {
-    observe_capture_lock();
-  }
-  void prepare_model_input(VlmForwardInput& /*input*/) override {
+  void prepare_model_input(ForwardInput& /*input*/) override {
     observe_capture_lock();
   }
 
@@ -275,14 +260,14 @@ TEST(ScheduleOverlapTest, PreparationUsesInstanceGraphMode) {
             .enable_graph_double_buffer(!double_buffer);
         EXPECT_EQ(worker.can_prepare_without_compute_stream_wait(),
                   enable_graph && double_buffer);
-        LlmForwardInput llm_input;
-        worker.prepare_work_before_execute(LlmForwardInput(),
+        ForwardInput llm_input;
+        worker.prepare_work_before_execute(ForwardInput(),
                                            llm_input,
                                            /*prepare_stream=*/nullptr,
                                            /*record_ready_event=*/false);
         EXPECT_EQ(worker.preparation_held_capture_lock(), enable_graph);
-        VlmForwardInput vlm_input;
-        worker.prepare_work_before_execute(VlmForwardInput(),
+        ForwardInput vlm_input(/*is_multimodal=*/true);
+        worker.prepare_work_before_execute(ForwardInput(/*is_multimodal=*/true),
                                            vlm_input,
                                            /*prepare_stream=*/nullptr,
                                            /*record_ready_event=*/false);
@@ -344,7 +329,7 @@ void expect_rejected_json_continuation(torch::Tensor prior_tokens) {
 template <typename Input>
 class ScheduleOverlapTest : public ::testing::Test {};
 
-using ForwardInputTypes = ::testing::Types<LlmForwardInput, VlmForwardInput>;
+using ForwardInputTypes = ::testing::Types<ForwardInput>;
 TYPED_TEST_SUITE(ScheduleOverlapTest, ForwardInputTypes);
 
 TEST(ScheduleOverlapContinuationTest,
@@ -354,21 +339,20 @@ TEST(ScheduleOverlapContinuationTest,
                             token_output(/*token_id=*/41)},
                            /*driver=*/true,
                            OverlapTestWorker::ContinuationMode::CUSTOM_REBUILD);
-  auto first = worker.step_async(step_input<LlmForwardInput>(/*decode=*/false));
+  auto first = worker.step_async(step_input<ForwardInput>(/*decode=*/false));
   ASSERT_TRUE(std::move(first).get().has_value());
   ASSERT_EQ(worker.get_last_step_result()
                 .sample_output.next_tokens.template item<int64_t>(),
             17);
 
-  auto second =
-      worker.step_async(step_input<LlmForwardInput>(/*decode=*/false));
+  auto second = worker.step_async(step_input<ForwardInput>(/*decode=*/false));
   ASSERT_TRUE(std::move(second).get().has_value());
   EXPECT_EQ(worker.executed_tokens().template item<int32_t>(), 7);
   ASSERT_EQ(worker.get_last_step_result()
                 .sample_output.next_tokens.template item<int64_t>(),
             23);
 
-  auto third = worker.step_async(step_input<LlmForwardInput>(/*decode=*/true));
+  auto third = worker.step_async(step_input<ForwardInput>(/*decode=*/true));
   ASSERT_TRUE(std::move(third).get().has_value());
   EXPECT_EQ(worker.executed_tokens().template item<int32_t>(), 23);
   EXPECT_EQ(worker.get_last_step_result()

@@ -1066,7 +1066,7 @@ TEST(Glm5NextKPoolIndexerTest, VerifyGraphRejectsAndResumesFromRestoredTail) {
 TEST(Glm5NextKPoolIndexerTest,
      SpeculativeInputRowsRetainLogicalRequestOwnership) {
   torch::Device device(Platform::type_torch(), 0);
-  LlmForwardInput input;
+  ForwardInput input;
   input.token_ids_host = torch::tensor({11, 22}, torch::kInt32);
   input.positions_host = torch::tensor({6, 9}, torch::kInt32);
   auto& params = input.input_params;

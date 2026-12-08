@@ -46,10 +46,9 @@ namespace xllm {
 
 namespace {
 
-void wait_input_ready_events(const LlmForwardInput& input,
-                             const Stream& stream) {
+void wait_input_ready_events(const ForwardInput& input, const Stream& stream) {
   CHECK(stream.wait_event(input.runtime.metadata_ready_event))
-      << "failed to wait LlmForwardInput metadata ready event";
+      << "failed to wait ForwardInput metadata ready event";
 }
 
 }  // namespace
@@ -144,7 +143,7 @@ void LLMWorkerImpl::prepare_static_mtp_graph_tasks(
 #endif
 
 std::optional<ForwardOutput> LLMWorkerImpl::execute_no_sync_on_stream(
-    const LlmForwardInput& input,
+    const ForwardInput& input,
     Stream& compute_stream,
     ForwardCompletion completion,
     const std::function<void()>& prepare_sampling) {
@@ -154,14 +153,14 @@ std::optional<ForwardOutput> LLMWorkerImpl::execute_no_sync_on_stream(
   return step_internal(input, sync_policy, completion, prepare_sampling);
 }
 
-std::optional<ForwardOutput> LLMWorkerImpl::step(const LlmForwardInput& input) {
+std::optional<ForwardOutput> LLMWorkerImpl::step(const ForwardInput& input) {
   std::unique_ptr<Stream> stream = device_.current_stream();
   wait_input_ready_events(input, *stream);
   return step_internal(input, ForwardSyncPolicy::LEGACY);
 }
 
 std::optional<ForwardOutput> LLMWorkerImpl::step_for_schedule_overlap(
-    const LlmForwardInput& input,
+    const ForwardInput& input,
     const std::function<void()>& prepare_sampling) {
   prepare_schedule_overlap(input);
   return execute_no_sync_on_stream(input,
@@ -171,7 +170,7 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_for_schedule_overlap(
 }
 
 std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
-    const LlmForwardInput& input,
+    const ForwardInput& input,
     ForwardSyncPolicy sync_policy,
     ForwardCompletion completion,
     const std::function<void()>& prepare_sampling) {

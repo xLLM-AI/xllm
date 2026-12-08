@@ -43,16 +43,16 @@ class LLMWorkerImpl : public WorkerImpl {
   // initialize model, cache manager. blocking call
   bool init_model(ModelContext& context) override;
 
-  std::optional<ForwardOutput> step(const LlmForwardInput& input) override;
+  std::optional<ForwardOutput> step(const ForwardInput& input) override;
 
   std::optional<ForwardOutput> execute_no_sync_on_stream(
-      const LlmForwardInput& input,
+      const ForwardInput& input,
       Stream& compute_stream,
       ForwardCompletion completion,
       const std::function<void()>& prepare_sampling = {}) override;
 
   std::optional<ForwardOutput> step_internal(
-      const LlmForwardInput& input,
+      const ForwardInput& input,
       ForwardSyncPolicy sync_policy = ForwardSyncPolicy::LEGACY,
       ForwardCompletion completion = ForwardCompletion::CALLER_MANAGED,
       const std::function<void()>& prepare_sampling = {});
@@ -64,7 +64,7 @@ class LLMWorkerImpl : public WorkerImpl {
 
  protected:
   std::optional<ForwardOutput> step_for_schedule_overlap(
-      const LlmForwardInput& input,
+      const ForwardInput& input,
       const std::function<void()>& prepare_sampling = {}) override;
 
  public:

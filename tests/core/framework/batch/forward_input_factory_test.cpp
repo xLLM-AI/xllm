@@ -51,9 +51,6 @@ limitations under the License.
 namespace xllm {
 namespace {
 
-using LlmInputFactory = ForwardInputFactory<LlmForwardInput>;
-using VlmInputFactory = ForwardInputFactory<VlmForwardInput>;
-
 RequestSamplingParam& test_sampling_params() {
   static RequestSamplingParam params;
   return params;
@@ -107,17 +104,18 @@ Batch make_batch(Sequence* sequence) {
   return batch;
 }
 
-LlmInputFactory make_factory(uint32_t dp_size,
-                             uint32_t cp_size = 1,
-                             int64_t max_tokens_per_batch = 0,
-                             bool enable_dp_global_json_object_active = false) {
+ForwardInputFactory make_factory(
+    uint32_t dp_size,
+    uint32_t cp_size = 1,
+    int64_t max_tokens_per_batch = 0,
+    bool enable_dp_global_json_object_active = false) {
   ForwardInputFactoryOptions options;
   options.dp_size = dp_size;
   options.cp_size = cp_size;
   options.max_tokens_per_batch = max_tokens_per_batch;
   options.enable_dp_global_json_object_active =
       enable_dp_global_json_object_active;
-  return LlmInputFactory(options);
+  return ForwardInputFactory(options);
 }
 
 class ScopedGraphMode final {
@@ -285,21 +283,20 @@ TEST(SharedKVMappingTrackerTest,
   EXPECT_EQ(reused_full_rows.size(), 3u);
 }
 
-template <typename Factory>
+template <typename Mode>
 class ForwardInputFactoryTypedTest : public ::testing::Test {
  protected:
-  using Input = std::conditional_t<std::is_same_v<Factory, LlmInputFactory>,
-                                   LlmForwardInput,
-                                   VlmForwardInput>;
+  using Input = ForwardInput;
   using FactoryOptions = ForwardInputFactoryOptions;
 
-  void create_inputs(Factory& factory,
+  void create_inputs(ForwardInputFactory& factory,
                      BatchGroup& batches,
                      const ModelArgs& args,
                      std::vector<Input>& inputs) {
     factory.create_inputs(batches, args, inputs);
     ASSERT_EQ(inputs.size(), batches.size());
     for (const auto& input : inputs) {
+      EXPECT_EQ(input.has_multimodal(), Mode::value);
       proto::PackedForwardInput packed;
       ASSERT_TRUE(input.to_packed_proto(&packed));
       Input lazy;
@@ -316,12 +313,12 @@ class ForwardInputFactoryTypedTest : public ::testing::Test {
   }
 };
 
-using InputFactories = ::testing::Types<LlmInputFactory, VlmInputFactory>;
+using InputFactories = ::testing::Types<std::false_type, std::true_type>;
 TYPED_TEST_SUITE(ForwardInputFactoryTypedTest, InputFactories);
 
 TYPED_TEST(ForwardInputFactoryTypedTest,
            OptionalMetadataFollowsIndependentInstancePolicies) {
-  using Factory = TypeParam;
+  using Factory = ForwardInputFactory;
   using Input = typename TestFixture::Input;
   EPLBConfig& eplb_config = EPLBConfig::get_instance();
   ServiceConfig& service_config = ServiceConfig::get_instance();
@@ -341,6 +338,7 @@ TYPED_TEST(ForwardInputFactoryTypedTest,
       service_config.enable_json_object_output(!enable_json);
       eplb_config.enable_eplb(!enable_eplb);
       ForwardInputFactoryOptions options;
+      options.input_options.is_multimodal = TypeParam::value;
       options.dp_size = 2;
       options.input_options.enable_json_object_output = enable_json;
       options.input_options.build_eplb_decode_token_mask = enable_eplb;
@@ -408,17 +406,19 @@ TYPED_TEST(ForwardInputFactoryTypedTest,
 
 TYPED_TEST(ForwardInputFactoryTypedTest,
            ExecutionBatchFollowsInstancePolicyDespiteGlobalModelChanges) {
-  using Factory = TypeParam;
+  using Factory = ForwardInputFactory;
   using Input = typename TestFixture::Input;
   ModelConfig& model_config = ModelConfig::get_instance();
   const std::string previous_model_impl = model_config.model_impl();
   ScopeGuard restore_model_impl(
       [&] { model_config.model_impl(previous_model_impl); });
   ForwardInputFactoryOptions python_options;
+  python_options.input_options.is_multimodal = TypeParam::value;
   python_options.dp_size = 2;
   python_options.input_options.build_execution_batch = true;
   Factory python_factory(python_options);
   ForwardInputFactoryOptions native_options;
+  native_options.input_options.is_multimodal = TypeParam::value;
   native_options.dp_size = 2;
   Factory native_factory(native_options);
 
@@ -462,7 +462,7 @@ TYPED_TEST(ForwardInputFactoryTypedTest,
 
 TYPED_TEST(ForwardInputFactoryTypedTest,
            KvTransferUsesInstanceShardWidthForFlatAndGroupedCaches) {
-  using Factory = TypeParam;
+  using Factory = ForwardInputFactory;
   using Input = typename TestFixture::Input;
   ParallelConfig& global_config = ParallelConfig::get_instance();
   const int32_t previous_cp_size = global_config.cp_size();
@@ -480,6 +480,7 @@ TYPED_TEST(ForwardInputFactoryTypedTest,
         SCOPED_TRACE(rank_local_mapping);
         global_config.cp_size(4).kv_split_size(0);
         ForwardInputFactoryOptions factory_options;
+        factory_options.input_options.is_multimodal = TypeParam::value;
         factory_options.cp_size = 2;
         factory_options.input_options.kv_split_size = kv_split_size;
         Factory factory(factory_options);
@@ -552,12 +553,12 @@ TYPED_TEST(ForwardInputFactoryTypedTest,
 TEST(ForwardInputFactoryTest, RejectsNegativeKvSplitBeforePreparingInputs) {
   ForwardInputFactoryOptions options;
   options.input_options.kv_split_size = -1;
-  EXPECT_DEATH({ LlmInputFactory factory(options); }, "kv_split_size");
+  EXPECT_DEATH({ ForwardInputFactory factory(options); }, "kv_split_size");
 }
 
 TYPED_TEST(ForwardInputFactoryTypedTest,
            SharedMappingsRequireAcknowledgmentAndResetWithWorkerStorage) {
-  using Factory = TypeParam;
+  using Factory = ForwardInputFactory;
   using Input = typename TestFixture::Input;
   using FactoryOptions = typename TestFixture::FactoryOptions;
   const auto options = make_publication_block_options();
@@ -575,6 +576,7 @@ TYPED_TEST(ForwardInputFactoryTypedTest,
                     "linear_attention",
                     "full_attention"});
   FactoryOptions factory_options;
+  factory_options.input_options.is_multimodal = TypeParam::value;
   factory_options.enable_shared_kv_cache_deltas = true;
   Factory factory(factory_options);
   std::vector<Input> inputs;
@@ -619,7 +621,7 @@ TYPED_TEST(ForwardInputFactoryTypedTest,
   EXPECT_TRUE(torch::equal(
       inputs[0].input_params.attention.host.shared_full_slot_mapping,
       final_slots));
-  const LlmForwardInput draft = make_llm_draft_input(inputs[0]);
+  const ForwardInput draft = make_llm_draft_input(inputs[0]);
   EXPECT_FALSE(
       draft.input_params.attention.host.shared_full_block_table.defined());
   EXPECT_FALSE(
@@ -630,7 +632,7 @@ TYPED_TEST(ForwardInputFactoryTypedTest,
       draft.input_params.attention.device.shared_full_slot_mapping.defined());
   EXPECT_TRUE(torch::equal(draft.input_params.attention.host.block_tables,
                            inputs[0].input_params.attention.host.block_tables));
-  const LlmForwardInput shared_draft =
+  const ForwardInput shared_draft =
       make_llm_draft_input(inputs[0], /*shared_full_cache=*/true);
   EXPECT_TRUE(torch::equal(
       shared_draft.input_params.attention.host.shared_full_block_table,
@@ -646,7 +648,9 @@ TYPED_TEST(ForwardInputFactoryTypedTest,
   EXPECT_EQ(inputs[0].input_params.embedding.linear_state_slot_rows,
             linear_rows);
 
-  Factory snapshot_factory(FactoryOptions{});
+  FactoryOptions snapshot_options;
+  snapshot_options.input_options.is_multimodal = TypeParam::value;
+  Factory snapshot_factory(snapshot_options);
   prepare(snapshot_factory);
   EXPECT_EQ(inputs[0].input_params.embedding.full_block_slot_rows, full_rows);
   snapshot_factory.acknowledge_shared_kv_cache();
@@ -659,7 +663,7 @@ TYPED_TEST(ForwardInputFactoryTypedTest,
 TYPED_TEST(ForwardInputFactoryTypedTest,
            SharedMappingAcknowledgmentKeepsDpAndEmptyRankCursorsIndependent) {
   ScopedGraphMode graph_mode(true);
-  using Factory = TypeParam;
+  using Factory = ForwardInputFactory;
   using Input = typename TestFixture::Input;
   using FactoryOptions = typename TestFixture::FactoryOptions;
   const auto options = make_publication_block_options();
@@ -687,8 +691,9 @@ TYPED_TEST(ForwardInputFactoryTypedTest,
                     "linear_attention",
                     "full_attention"});
   FactoryOptions factory_options;
+  factory_options.input_options.is_multimodal = TypeParam::value;
   factory_options.dp_size = 2;
-  if constexpr (std::is_same_v<Factory, LlmInputFactory>) {
+  if constexpr (!TypeParam::value) {
     factory_options.cp_size = 2;
   }
   factory_options.enable_shared_kv_cache_deltas = true;
@@ -752,7 +757,7 @@ TEST(ForwardInputFactoryTest, AggregatesDpMetadataAndMixedForwardTypes) {
       /*cp_size=*/1,
       /*max_tokens_per_batch=*/0,
       /*enable_dp_global_json_object_active=*/true);
-  std::vector<LlmForwardInput> inputs;
+  std::vector<ForwardInput> inputs;
   factory.create_inputs(batches, ModelArgs(), inputs);
 
   ASSERT_EQ(inputs.size(), 2u);
@@ -799,7 +804,7 @@ TEST(ForwardInputFactoryTest, DpMetadataIsIndependentAcrossRanksAndCalls) {
       /*cp_size=*/1,
       /*max_tokens_per_batch=*/0,
       /*enable_dp_global_json_object_active=*/true);
-  std::vector<LlmForwardInput> inputs;
+  std::vector<ForwardInput> inputs;
   factory.create_inputs(batches, ModelArgs(), inputs);
 
   ASSERT_EQ(inputs.size(), 3u);
@@ -853,7 +858,7 @@ TEST(ForwardInputFactoryTest, DpMetadataIsIndependentAcrossRanksAndCalls) {
   expect_first_rank_metadata();
 
   BatchGroup empty_batches(3);
-  std::vector<LlmForwardInput> next_inputs;
+  std::vector<ForwardInput> next_inputs;
   factory.create_inputs(empty_batches, ModelArgs(), next_inputs);
   ASSERT_EQ(next_inputs.size(), 3u);
   for (const auto& input : next_inputs) {
@@ -901,9 +906,9 @@ TEST(ForwardInputFactoryTest, EmptyRanksUseInstanceGraphDecodeOption) {
       ForwardInputFactoryOptions options;
       options.dp_size = 2;
       options.enable_graph = enable_graph;
-      LlmInputFactory factory(options);
+      ForwardInputFactory factory(options);
       options.enable_graph = !enable_graph;
-      std::vector<LlmForwardInput> inputs;
+      std::vector<ForwardInput> inputs;
       factory.create_inputs(batches, ModelArgs(), inputs);
 
       ASSERT_EQ(inputs.size(), 2u);
@@ -930,7 +935,7 @@ TEST(ForwardInputFactoryTest, PropagatesGraphWarmupAndHandlesAllEmptyGroup) {
   BatchGroup warmup_batches(2);
   warmup_batches[0] = make_batch(&warmup);
   auto factory = make_factory(/*dp_size=*/2);
-  std::vector<LlmForwardInput> warmup_inputs;
+  std::vector<ForwardInput> warmup_inputs;
   const bool warmup_is_graph_warmup =
       factory.create_inputs(warmup_batches, ModelArgs(), warmup_inputs);
   EXPECT_TRUE(warmup_is_graph_warmup);
@@ -939,7 +944,7 @@ TEST(ForwardInputFactoryTest, PropagatesGraphWarmupAndHandlesAllEmptyGroup) {
   }
 
   BatchGroup empty_batches(2);
-  std::vector<LlmForwardInput> empty_inputs;
+  std::vector<ForwardInput> empty_inputs;
   const bool empty_is_graph_warmup =
       factory.create_inputs(empty_batches, ModelArgs(), empty_inputs);
   EXPECT_FALSE(empty_is_graph_warmup);
@@ -967,7 +972,7 @@ TEST(ForwardInputFactoryTest, KeepsOneInputPerDpRankForContextParallelism) {
   batches[0] = make_batch(&first);
   batches[1] = make_batch(&second);
   auto factory = make_factory(/*dp_size=*/2, /*cp_size=*/3);
-  std::vector<LlmForwardInput> inputs;
+  std::vector<ForwardInput> inputs;
   factory.create_inputs(batches, ModelArgs(), inputs);
 
   ASSERT_EQ(inputs.size(), 2u);
@@ -992,7 +997,7 @@ TEST(ForwardInputFactoryTest, TracksEmbeddingGenerationAcrossBatchSteps) {
   auto factory = make_factory(/*dp_size=*/1);
   BatchGroup first_batches(1);
   first_batches[0] = make_batch(&first);
-  std::vector<LlmForwardInput> first_inputs;
+  std::vector<ForwardInput> first_inputs;
   factory.create_inputs(first_batches, ModelArgs(), first_inputs);
   ASSERT_EQ(
       first_inputs[0].input_params.parallel.dp_global_batch_generations.size(),
@@ -1003,7 +1008,7 @@ TEST(ForwardInputFactoryTest, TracksEmbeddingGenerationAcrossBatchSteps) {
 
   BatchGroup second_batches(1);
   second_batches[0] = make_batch(&second);
-  std::vector<LlmForwardInput> second_inputs;
+  std::vector<ForwardInput> second_inputs;
   factory.create_inputs(second_batches, ModelArgs(), second_inputs);
   EXPECT_GT(
       second_inputs[0].input_params.parallel.dp_global_batch_generations[0],
@@ -1021,9 +1026,10 @@ TYPED_TEST(ForwardInputFactoryTypedTest, EnforcesDeepseekV4BatchTokenBudget) {
 
   ModelArgs args;
   args.model_type("deepseek_v4");
-  using Factory = TypeParam;
+  using Factory = ForwardInputFactory;
   using Input = typename TestFixture::Input;
   ForwardInputFactoryOptions options;
+  options.input_options.is_multimodal = TypeParam::value;
   options.max_tokens_per_batch = 3;
   Factory factory(options);
   std::vector<Input> inputs;
@@ -1044,7 +1050,7 @@ TEST(ForwardInputFactoryTest, PreparationAdvancesSequenceKvCursor) {
   BatchGroup batches(1);
   batches[0] = make_batch(&sequence);
   auto factory = make_factory(/*dp_size=*/1);
-  std::vector<LlmForwardInput> inputs;
+  std::vector<ForwardInput> inputs;
   factory.create_inputs(batches, ModelArgs(), inputs);
   EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 3u);
 }

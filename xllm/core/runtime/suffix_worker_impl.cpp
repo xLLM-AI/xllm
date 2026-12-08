@@ -17,7 +17,6 @@ limitations under the License.
 
 #include <c10/core/StreamGuard.h>
 
-#include <type_traits>
 #include <utility>
 
 #include "common/metrics.h"
@@ -25,30 +24,26 @@ limitations under the License.
 #include "core/framework/sampling/sampling_params.h"
 #include "core/framework/speculative/rejection_sampler.h"
 #include "core/util/tensor_helper.h"
-#include "runtime/vlm_forward_params.h"
+#include "runtime/forward_params.h"
 #include "util/slice.h"
 #include "util/timer.h"
 
 namespace xllm {
 
-template <typename TargetInput>
-SuffixWorkerImpl<TargetInput>::SuffixWorkerImpl(
-    const ParallelArgs& parallel_args,
-    const torch::Device& device,
-    const runtime::Options& options)
-    : SpeculativeWorkerImpl<TargetInput>(
-          parallel_args,
-          device,
-          options,
-          options,
-          std::is_same_v<TargetInput, VlmForwardInput> ? WorkerType::VLM
-                                                       : WorkerType::LLM),
+SuffixWorkerImpl::SuffixWorkerImpl(const ParallelArgs& parallel_args,
+                                   const torch::Device& device,
+                                   const runtime::Options& options,
+                                   WorkerType worker_type)
+    : SpeculativeWorkerImpl(parallel_args,
+                            device,
+                            options,
+                            options,
+                            worker_type),
       suffix_cache_(options_.speculative_suffix_cache_max_depth(),
                     options_.speculative_suffix_max_cached_requests()) {}
 
-template <typename TargetInput>
-bool SuffixWorkerImpl<TargetInput>::prepare_model_decode_continuation(
-    TargetInput& inputs,
+bool SuffixWorkerImpl::prepare_model_decode_continuation(
+    ForwardInput& inputs,
     const ForwardOutput& prior_output) {
   auto& input_params = inputs.input_params;
   const int32_t num_sequences = input_params.meta.num_sequences;
@@ -88,15 +83,14 @@ bool SuffixWorkerImpl<TargetInput>::prepare_model_decode_continuation(
   return true;
 }
 
-template <typename TargetInput>
-std::optional<ForwardOutput> SuffixWorkerImpl<TargetInput>::step_empty(
-    const TargetInput& input) {
+std::optional<ForwardOutput> SuffixWorkerImpl::step_empty(
+    const ForwardInput& input) {
   if (!input.input_params.meta.batch_forward_type.is_decode()) {
     auto output = this->impl_->step(input);
     output->sample_output.embeddings = torch::Tensor();
     return output;
   } else {
-    TargetInput new_input = input.clone();
+    ForwardInput new_input = input.clone();
     scale_decode_parallel_token_counts(new_input.input_params,
                                        options_.num_speculative_tokens() + 1);
 
@@ -106,9 +100,8 @@ std::optional<ForwardOutput> SuffixWorkerImpl<TargetInput>::step_empty(
   }
 }
 
-template <typename TargetInput>
-std::optional<ForwardOutput> SuffixWorkerImpl<TargetInput>::step_prefill(
-    const TargetInput& input) {
+std::optional<ForwardOutput> SuffixWorkerImpl::step_prefill(
+    const ForwardInput& input) {
   ForwardOutput output;
   {
     AUTO_COUNTER(speculative_execution_latency_seconds_target);
@@ -162,9 +155,8 @@ std::optional<ForwardOutput> SuffixWorkerImpl<TargetInput>::step_prefill(
   return finalize_step_output(std::move(output));
 }
 
-template <typename TargetInput>
-std::optional<ForwardOutput> SuffixWorkerImpl<TargetInput>::step_decode(
-    const TargetInput& input) {
+std::optional<ForwardOutput> SuffixWorkerImpl::step_decode(
+    const ForwardInput& input) {
   const int32_t num_speculative_tokens = options_.num_speculative_tokens();
   const int32_t num_sequences = input.input_params.meta.num_sequences;
   const int32_t num_val_tokens = num_speculative_tokens + 1;
@@ -211,7 +203,7 @@ std::optional<ForwardOutput> SuffixWorkerImpl<TargetInput>::step_decode(
         fallback_token);
   }
 
-  TargetInput validate_input;
+  ForwardInput validate_input;
   {
     c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();
     CHECK(compute_stream_->wait_event(input.runtime.metadata_ready_event))
@@ -280,8 +272,5 @@ std::optional<ForwardOutput> SuffixWorkerImpl<TargetInput>::step_decode(
                               std::move(val_output),
                               input.json_object_states);
 }
-
-template class SuffixWorkerImpl<LlmForwardInput>;
-template class SuffixWorkerImpl<VlmForwardInput>;
 
 }  // namespace xllm

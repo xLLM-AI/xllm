@@ -22,7 +22,7 @@ namespace xllm {
 namespace {
 
 TEST(GraphExecutionInputTest, BorrowsUnchangedModelInput) {
-  LlmModelParams source;
+  ModelParams source;
   source.parallel.dp_global_token_nums = {4, 4};
   ModelParamsView source_view(source);
   GraphExecutionInput input(source_view);
@@ -33,7 +33,7 @@ TEST(GraphExecutionInputTest, BorrowsUnchangedModelInput) {
 }
 
 TEST(GraphExecutionInputTest, ReusesDetachedMetadataForFurtherPreparation) {
-  LlmModelParams source;
+  ModelParams source;
   source.parallel.dp_global_token_nums = {1, 2};
   source.attention.host.kv_seq_lens = {3, 5};
   ModelParamsView source_view(source);
@@ -55,7 +55,7 @@ TEST(GraphExecutionInputTest, ReusesDetachedMetadataForFurtherPreparation) {
 
 TEST(GraphExecutionInputTest, DetachedViewRetainsOwnerAfterAdapterDestruction) {
   ModelParamsView captured = [] {
-    LlmModelParams source;
+    ModelParams source;
     source.attention.host.kv_seq_lens = {5, 9};
     source.embedding.input_embedding = torch::ones({2, 3});
     ModelParamsView source_view(source);
@@ -69,7 +69,7 @@ TEST(GraphExecutionInputTest, DetachedViewRetainsOwnerAfterAdapterDestruction) {
 }
 
 TEST(GraphExecutionInputTest, SharesTensorStorageWhileIsolatingTensorHandles) {
-  VlmModelParams source;
+  ModelParams source(/*is_multimodal=*/true);
   source.embedding.input_embedding = torch::ones({1, 3});
   ModelParamsView source_view(source);
   GraphExecutionInput input(source_view);

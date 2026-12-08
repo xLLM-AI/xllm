@@ -463,7 +463,7 @@ class AclGraphTaskUpdateTest : public ::testing::Test {
     return cloned;
   }
 
-  void populate_query_start_loc(LlmModelParams& params) {
+  void populate_query_start_loc(ModelParams& params) {
     const auto& q_seq_lens = params.attention.host.q_seq_lens;
     params.parallel.query_start_loc.clear();
     params.parallel.query_start_loc.reserve(q_seq_lens.size() + 1);
@@ -602,7 +602,7 @@ class AclGraphTaskUpdateTest : public ::testing::Test {
         << (eager_real - graph_real).abs().max().item<float>();
   }
 
-  void setup_spec_verify_input(LlmForwardInput& fi,
+  void setup_spec_verify_input(ForwardInput& fi,
                                int32_t num_sequences,
                                int32_t num_spec_tokens) {
     int32_t total_tokens = num_sequences * num_spec_tokens;
@@ -969,7 +969,7 @@ TEST_F(AclGraphTaskUpdateTest,
                               /*atol=*/1e-2))
       << "Run 1: graph vs eager mismatch";
 
-  reset_sequences();
+  // Keep the first slots allocated so replay receives different cache indices.
   std::vector<std::vector<int32_t>> prompts_run2 = {
       {10, 20, 30, 40, 50, 60, 70, 80}, {11, 22}};
   auto batch2 =

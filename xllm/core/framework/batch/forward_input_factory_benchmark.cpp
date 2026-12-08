@@ -176,7 +176,7 @@ class BatchGroupFixture final {
     }
   }
 
-  void validate(const std::vector<LlmForwardInput>& inputs,
+  void validate(const std::vector<ForwardInput>& inputs,
                 bool is_graph_warmup,
                 Workload workload) const {
     CHECK(!is_graph_warmup);
@@ -268,11 +268,11 @@ void benchmark_create_inputs(benchmark::State& state, Workload workload) {
   const size_t prompt_tokens = static_cast<size_t>(state.range(2));
   ForwardInputFactoryOptions options;
   options.dp_size = dp_size;
-  ForwardInputFactory<LlmForwardInput> factory(options);
+  ForwardInputFactory factory(options);
   BatchGroupFixture fixture(
       dp_size, sequences_per_rank, prompt_tokens, workload);
   const ModelArgs model_args{};
-  std::vector<LlmForwardInput> inputs;
+  std::vector<ForwardInput> inputs;
   bool is_graph_warmup = false;
 
   // Warm the thread pool and validate the repeated-call fixture before timing.
@@ -286,7 +286,7 @@ void benchmark_create_inputs(benchmark::State& state, Workload workload) {
     state.PauseTiming();
     // Production passes a fresh output vector. Release reused storage while
     // timing is paused so allocator cleanup is excluded from the measurement.
-    std::vector<LlmForwardInput>().swap(inputs);
+    std::vector<ForwardInput>().swap(inputs);
     fixture.restore();
     state.ResumeTiming();
     is_graph_warmup =

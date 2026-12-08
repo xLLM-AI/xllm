@@ -27,7 +27,6 @@ limitations under the License.
 #include "core/common/types.h"
 #include "core/framework/config/execution_config.h"
 #include "core/runtime/forward_params.h"
-#include "core/runtime/vlm_forward_params.h"
 #include "core/transport/shared_memory_transport.h"
 #include "worker.pb.h"
 
@@ -90,15 +89,14 @@ class SharedMemoryInputTest : public ::testing::Test {
   bool previous_contiguous_ = false;
 };
 
-using TokenInputTypes = ::testing::Types<LlmForwardInput, VlmForwardInput>;
+using TokenInputTypes = ::testing::Types<ForwardInput>;
 
 TYPED_TEST_SUITE(SharedMemoryInputTest, TokenInputTypes);
 
 template <typename Input>
 class SharedMemoryFullLeaseInputTest : public SharedMemoryInputTest<Input> {};
 
-using SharedFullLeaseInputTypes =
-    ::testing::Types<LlmForwardInput, VlmForwardInput>;
+using SharedFullLeaseInputTypes = ::testing::Types<ForwardInput>;
 TYPED_TEST_SUITE(SharedMemoryFullLeaseInputTest, SharedFullLeaseInputTypes);
 
 TYPED_TEST(SharedMemoryFullLeaseInputTest,
@@ -332,16 +330,17 @@ TYPED_TEST(SharedMemoryInputTest,
       torch::equal(decoded.positions, torch::tensor({0, 1}, torch::kInt32)));
 }
 
-using VlmSharedMemoryInputTest = SharedMemoryInputTest<VlmForwardInput>;
+using VlmSharedMemoryInputTest = SharedMemoryInputTest<ForwardInput>;
 
 TEST_F(VlmSharedMemoryInputTest,
        PackedVisualPayloadSurvivesSourceAndProtoRelease) {
   const auto expected = torch::arange(12, torch::kFloat32).reshape({3, 4});
-  VlmForwardInput lazy;
+  ForwardInput lazy(/*is_multimodal=*/true);
   {
-    VlmForwardInput source = make_input<VlmForwardInput>({});
+    ForwardInput source = make_input<ForwardInput>({});
+    source.input_params.multimodal.emplace();
     auto pixels = expected.clone();
-    source.input_params.multimodal.mm_data.batch({MMData(
+    source.input_params.multimodal->mm_data.batch({MMData(
         MMType::IMAGE,
         MMItemVec{MMDataItem(MMType::IMAGE, {{"pixel_values", pixels}})})});
     proto::PackedForwardInput packed;
@@ -349,10 +348,10 @@ TEST_F(VlmSharedMemoryInputTest,
     pixels.zero_();
     ASSERT_TRUE(lazy.from_packed_proto(packed));
   }
-  const VlmForwardInput decoded =
+  const ForwardInput decoded =
       lazy.to(torch::Device(torch::kCPU), torch::kFloat32);
   const auto pixels =
-      decoded.input_params.multimodal.mm_data.get<torch::Tensor>(
+      decoded.input_params.multimodal->mm_data.get<torch::Tensor>(
           "pixel_values");
   ASSERT_TRUE(pixels.has_value());
   EXPECT_TRUE(torch::equal(*pixels, expected));
@@ -368,21 +367,22 @@ TEST_F(VlmSharedMemoryInputTest,
   SharedMemoryTransport reader(
       name, /*size=*/1 << 20, creator, ForwardType::RAW_INPUT);
   {
-    VlmForwardInput source = make_input<VlmForwardInput>({});
+    ForwardInput source = make_input<ForwardInput>({});
+    source.input_params.multimodal.emplace();
     auto pixels = expected.clone();
-    source.input_params.multimodal.mm_data.batch({MMData(
+    source.input_params.multimodal->mm_data.batch({MMData(
         MMType::IMAGE,
         MMItemVec{MMDataItem(MMType::IMAGE, {{"pixel_values", pixels}})})});
     ASSERT_TRUE(writer.input_write(source));
     pixels.zero_();
   }
-  VlmForwardInput decoded;
+  ForwardInput decoded(/*is_multimodal=*/true);
   ASSERT_TRUE(reader.input_read(
       decoded,
       torch::Device(torch::kCPU),
       InputDeviceMaterializationPolicy::DEFER_TO_WORKER_PREPARE));
   const auto pixels =
-      decoded.input_params.multimodal.mm_data.get<torch::Tensor>(
+      decoded.input_params.multimodal->mm_data.get<torch::Tensor>(
           "pixel_values");
   ASSERT_TRUE(pixels.has_value());
   EXPECT_TRUE(torch::equal(*pixels, expected));

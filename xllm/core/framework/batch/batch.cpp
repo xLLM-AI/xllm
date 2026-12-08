@@ -47,27 +47,16 @@ std::vector<Sequence*> Batch::get_sequences() const {
   return state_.sequence_plan().sequences();
 }
 
-template <typename Input>
-Input Batch::prepare_forward_input(const ModelArgs& args,
-                                   ThreadPool* thread_pool,
-                                   ForwardInputOptions options,
-                                   SharedKVMappingTracker* mapping_tracker) {
+ForwardInput Batch::prepare_forward_input(
+    const ModelArgs& args,
+    ThreadPool* thread_pool,
+    ForwardInputOptions options,
+    SharedKVMappingTracker* mapping_tracker) {
   const auto data = state_.prepare_batch_input();
   output_handler_.prepare(data);
-  return state_.build_forward_input<Input>(
+  return state_.build_forward_input(
       data, args, thread_pool, options, mapping_tracker);
 }
-
-template LlmForwardInput Batch::prepare_forward_input<LlmForwardInput>(
-    const ModelArgs&,
-    ThreadPool*,
-    ForwardInputOptions,
-    SharedKVMappingTracker*);
-template VlmForwardInput Batch::prepare_forward_input<VlmForwardInput>(
-    const ModelArgs&,
-    ThreadPool*,
-    ForwardInputOptions,
-    SharedKVMappingTracker*);
 
 void Batch::process_sample_output(const RawForwardOutput& output,
                                   BatchOutputAction action) {

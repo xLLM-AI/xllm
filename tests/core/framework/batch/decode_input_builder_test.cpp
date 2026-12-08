@@ -26,18 +26,17 @@ limitations under the License.
 #include "core/framework/model/model_params_view.h"
 #include "core/layers/common/attention_metadata.h"
 #include "core/runtime/forward_params.h"
-#include "core/runtime/vlm_forward_params.h"
 #include "core/util/scope_guard.h"
 #include "core/util/tensor_helper.h"
 
 namespace xllm {
 namespace {
 
-LlmForwardInput make_forward_input(const torch::Tensor& token_ids,
-                                   const torch::Tensor& positions,
-                                   const torch::Tensor& block_tables,
-                                   const std::vector<int32_t>& kv_seq_lens) {
-  LlmForwardInput input;
+ForwardInput make_forward_input(const torch::Tensor& token_ids,
+                                const torch::Tensor& positions,
+                                const torch::Tensor& block_tables,
+                                const std::vector<int32_t>& kv_seq_lens) {
+  ForwardInput input;
   input.input_params.meta.num_sequences =
       static_cast<int32_t>(positions.numel());
   input.token_ids_host = token_ids;
@@ -47,19 +46,19 @@ LlmForwardInput make_forward_input(const torch::Tensor& token_ids,
   return input;
 }
 
-LlmForwardInput make_multiblock_forward_input(
+ForwardInput make_multiblock_forward_input(
     const torch::Tensor& token_ids,
     const torch::Tensor& positions,
     const std::vector<torch::Tensor>& multi_block_tables,
     const std::vector<int32_t>& kv_seq_lens) {
-  LlmForwardInput input = make_forward_input(
+  ForwardInput input = make_forward_input(
       token_ids, positions, /*block_tables=*/torch::Tensor(), kv_seq_lens);
   input.input_params.multi_block_tables = multi_block_tables;
   return input;
 }
 
 struct TwoRequestDecodeTest : testing::Test {
-  LlmForwardInput input = make_forward_input(
+  ForwardInput input = make_forward_input(
       torch::tensor(/*values=*/{10, 20}, /*options=*/torch::kInt),
       torch::tensor(/*values=*/{4, 8}, /*options=*/torch::kInt),
       torch::tensor(/*values=*/{{0, 1, 2}, {3, 4, 5}},
@@ -67,8 +66,8 @@ struct TwoRequestDecodeTest : testing::Test {
       /*kv_seq_lens=*/{5, 9});
 };
 
-LlmForwardInput make_shared_forward_input() {
-  LlmForwardInput input =
+ForwardInput make_shared_forward_input() {
+  ForwardInput input =
       make_forward_input(torch::tensor({10, 20}, torch::kInt),
                          torch::tensor({3, 7}, torch::kInt),
                          torch::tensor({{1, 2, 3}, {4, 5, 6}}, torch::kInt),
@@ -100,7 +99,7 @@ TEST_F(TwoRequestDecodeTest, AppendDecodeRowBuildsSlotsAndKvGeometry) {
   EXPECT_EQ(buf.out_paged_kv_indices, std::vector<int32_t>({0, 1, 3, 4, 5}));
   EXPECT_EQ(buf.out_paged_kv_last_page_len, std::vector<int32_t>({2, 3}));
 
-  LlmModelParams params;
+  ModelParams params;
   build_decode_metadata(params, buf);
   EXPECT_TRUE(params.meta.batch_forward_type.is_decode());
   EXPECT_EQ(params.meta.q_max_seq_len, 1);
@@ -111,7 +110,7 @@ TEST(DecodeInputBuilderTest, PreservesRequestGroupsAndAbsoluteHistory) {
   const std::string model_impl = model_config.model_impl();
   ScopeGuard restore_model_impl([&] { model_config.model_impl(model_impl); });
   model_config.model_impl("cpp");
-  LlmForwardInput input =
+  ForwardInput input =
       make_forward_input(torch::Tensor(),
                          torch::tensor({40, 80}, torch::kInt),
                          torch::tensor({{0, 1, 2}, {3, 4, 5}}, torch::kInt),
@@ -138,7 +137,7 @@ TEST(DecodeInputBuilderTest, PreservesRequestGroupsAndAbsoluteHistory) {
         4,
         buffers);
   }
-  LlmModelParams params;
+  ModelParams params;
   params.meta.actual_num_sequences = 2;
   build_decode_metadata(params, buffers);
   const auto& batch = params.meta.execution_batch;
@@ -157,7 +156,7 @@ TEST_F(TwoRequestDecodeTest,
   model_config.model_impl("python");
   DecodeBuildBuffers buffers = expand_decode_inputs(
       input, /*num_decode_tokens_per_req=*/2, /*block_size=*/4);
-  LlmModelParams params;
+  ModelParams params;
   build_decode_metadata(params, buffers);
   EXPECT_EQ(params.meta.num_sequences, 4);
   EXPECT_TRUE(params.meta.execution_batch.query_start_loc.empty());
@@ -168,7 +167,7 @@ TEST(DecodeInputBuilderTest,
      VerifyRowsPreserveFinalTargetAndLogicalDraftPages) {
   for (const bool retain_query_blocks : {false, true}) {
     SCOPED_TRACE(retain_query_blocks);
-    LlmForwardInput input = make_shared_forward_input();
+    ForwardInput input = make_shared_forward_input();
     DecodeBuildBuffers buffers =
         expand_decode_inputs(input,
                              /*num_decode_tokens_per_req=*/2,
@@ -196,11 +195,10 @@ TEST(DecodeInputBuilderTest,
 }
 
 TEST(DecodeInputBuilderTest, VerifyPaddingNeverWritesFiniteReadPage) {
-  LlmForwardInput input =
-      make_forward_input(torch::tensor({0}, torch::kInt),
-                         torch::tensor({0}, torch::kInt),
-                         torch::tensor({{0, 0}}, torch::kInt),
-                         {1});
+  ForwardInput input = make_forward_input(torch::tensor({0}, torch::kInt),
+                                          torch::tensor({0}, torch::kInt),
+                                          torch::tensor({{0, 0}}, torch::kInt),
+                                          {1});
   input.input_params.attention.host.shared_full_block_table =
       torch::tensor({{60, 60}}, torch::kInt);
   input.input_params.attention.host.shared_full_slot_mapping =
@@ -220,7 +218,7 @@ TEST(DecodeInputBuilderTest, VerifyPaddingNeverWritesFiniteReadPage) {
 TEST(DecodeInputBuilderTest, PaddingOverridesSuppressFinalWrites) {
   for (const int32_t padding_slot : {kPaddingBlockId, kPadSlotId}) {
     SCOPED_TRACE(padding_slot);
-    LlmForwardInput input = make_shared_forward_input();
+    ForwardInput input = make_shared_forward_input();
     const DecodeBatchContext context = make_decode_batch_context(input);
     DecodeBuildBuffers buffers;
     prepare_decode_buffers(buffers,
@@ -245,9 +243,8 @@ TEST(DecodeInputBuilderTest, PaddingOverridesSuppressFinalWrites) {
 }
 
 TEST(DecodeInputBuilderTest, DraftSlotsUpdateWithoutRebuildingPageTables) {
-  const LlmForwardInput target = make_shared_forward_input();
-  LlmForwardInput input =
-      make_llm_draft_input(target, /*shared_full_cache=*/true);
+  const ForwardInput target = make_shared_forward_input();
+  ForwardInput input = make_llm_draft_input(target, /*shared_full_cache=*/true);
   const torch::Tensor original_pages =
       input.input_params.attention.host.shared_full_block_table;
   input.input_params.attention.host.shared_full_slot_mapping =
@@ -280,7 +277,7 @@ TEST(DecodeInputBuilderTest, DraftSlotsUpdateWithoutRebuildingPageTables) {
 }
 
 TEST(DecodeInputBuilderTest, VlmVerifyRowsPreserveVisionState) {
-  VlmForwardInput input;
+  ForwardInput input(/*is_multimodal=*/true);
   input.input_params.meta.num_sequences = 2;
   input.token_ids_host = torch::tensor({10, 20}, torch::kInt);
   input.positions_host = torch::tensor({4, 8}, torch::kInt);
@@ -288,10 +285,10 @@ TEST(DecodeInputBuilderTest, VlmVerifyRowsPreserveVisionState) {
       torch::tensor({{0, 1, 2}, {3, 4, 5}}, torch::kInt);
   input.input_params.attention.host.kv_seq_lens = {5, 9};
   const torch::Tensor pixels = torch::tensor({{1.0f, 2.0f}});
-  input.input_params.multimodal.mm_data.batch(
+  input.input_params.multimodal->mm_data.batch(
       {MMData(MMType::IMAGE, MMDict{{"pixel_values", pixels}})});
   const torch::Tensor deep_stack = torch::tensor({{3.0f, 4.0f}});
-  input.input_params.multimodal.deep_stacks = {deep_stack};
+  input.input_params.multimodal->deep_stacks = {deep_stack};
 
   DecodeBuildBuffers buf = expand_decode_inputs(
       input, /*num_decode_tokens_per_req=*/1, /*block_size=*/4);
@@ -300,11 +297,11 @@ TEST(DecodeInputBuilderTest, VlmVerifyRowsPreserveVisionState) {
   EXPECT_EQ(input.input_params.attention.host.q_seq_lens,
             std::vector<int32_t>({1, 1}));
   const auto retained_pixels =
-      input.input_params.multimodal.mm_data.get<torch::Tensor>("pixel_values");
+      input.input_params.multimodal->mm_data.get<torch::Tensor>("pixel_values");
   ASSERT_TRUE(retained_pixels.has_value());
   EXPECT_TRUE(torch::equal(*retained_pixels, pixels));
-  ASSERT_EQ(input.input_params.multimodal.deep_stacks.size(), 1u);
-  EXPECT_EQ(input.input_params.multimodal.deep_stacks.front().data_ptr(),
+  ASSERT_EQ(input.input_params.multimodal->deep_stacks.size(), 1u);
+  EXPECT_EQ(input.input_params.multimodal->deep_stacks.front().data_ptr(),
             deep_stack.data_ptr());
 }
 
@@ -327,7 +324,7 @@ TEST(DecodeInputBuilderTest, NonCausalTokensShareFullQueryKvLength) {
   const std::vector<int32_t> kv_seq_lens = {5, 9};
   const std::vector<torch::Tensor> multi_block_tables = {
       torch::tensor({{0, 1, 2}, {3, 4, 5}}, torch::kInt)};
-  LlmForwardInput input =
+  ForwardInput input =
       make_multiblock_forward_input(torch::tensor({10, 20}, torch::kInt),
                                     torch::tensor({4, 8}, torch::kInt),
                                     multi_block_tables,

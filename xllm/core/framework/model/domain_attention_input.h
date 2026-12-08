@@ -459,11 +459,11 @@ Owner attention_to(const Owner& source, const torch::Device& device) {
 }
 }  // namespace detail
 
-class LlmAttentionInput final {
+class AttentionInput final {
  public:
   using BufferReusePolicy = AttentionBufferReusePolicy;
   using PackedIntInput = PackedAttentionIntInput;
-  LlmAttentionInput to(const torch::Device& target) const {
+  AttentionInput to(const torch::Device& target) const {
     return detail::attention_to(*this, target);
   }
   bool rebuild_device_buffer(
@@ -477,35 +477,8 @@ class LlmAttentionInput final {
                                       const torch::Device& target) {
     AttentionInputView(*this).reserve_device_buffer_capacity(bytes, target);
   }
-  LlmAttentionHostInput host;
-  LlmAttentionDeviceInput device;
-  torch::Tensor attention_host_buffer;
-  torch::Tensor attention_device_buffer;
-  uint64_t attention_buffer_bytes = 0;
-  uint64_t attention_buffer_capacity = 0;
-  std::shared_ptr<int> attention_buffer_owner = std::make_shared<int>(0);
-};
-
-class VlmAttentionInput final {
- public:
-  using BufferReusePolicy = AttentionBufferReusePolicy;
-  using PackedIntInput = PackedAttentionIntInput;
-  VlmAttentionInput to(const torch::Device& target) const {
-    return detail::attention_to(*this, target);
-  }
-  bool rebuild_device_buffer(
-      const torch::Device& target,
-      const std::vector<PackedIntInput>& extra = {},
-      BufferReusePolicy policy = BufferReusePolicy::COPY_ON_WRITE) {
-    return AttentionInputView(*this).rebuild_device_buffer(
-        target, extra, policy);
-  }
-  void reserve_device_buffer_capacity(uint64_t bytes,
-                                      const torch::Device& target) {
-    AttentionInputView(*this).reserve_device_buffer_capacity(bytes, target);
-  }
-  VlmAttentionHostInput host;
-  VlmAttentionDeviceInput device;
+  AttentionHostInput host;
+  AttentionDeviceInput device;
   torch::Tensor attention_host_buffer;
   torch::Tensor attention_device_buffer;
   uint64_t attention_buffer_bytes = 0;

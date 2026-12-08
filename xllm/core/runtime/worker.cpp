@@ -38,11 +38,11 @@ limitations under the License.
 #include "runtime/eagle3_worker_impl.h"
 #include "runtime/embed_vlm_worker_impl.h"
 #include "runtime/embed_worker_impl.h"
+#include "runtime/forward_params.h"
 #include "runtime/llm_worker_impl.h"
 #include "runtime/mm_embed_vlm_worker_impl.h"
 #include "runtime/mtp_worker_impl.h"
 #include "runtime/suffix_worker_impl.h"
-#include "runtime/vlm_forward_params.h"
 #include "runtime/vlm_worker_impl.h"
 #include "util/timer.h"
 
@@ -59,53 +59,18 @@ Worker::Worker(const ParallelArgs& parallel_args,
     const std::string& algorithm = options.speculative_algorithm();
     LOG(INFO) << "Speculative decode is enabled, algorithm: " << algorithm;
     if (SpeculativeConfig::is_eagle3_algorithm(algorithm)) {
-      if (worker_type == WorkerType::VLM) {
-        impl_ = new Eagle3WorkerImpl<VlmForwardInput>(
-            parallel_args, device, options, worker_type);
-      } else {
-        impl_ = new Eagle3WorkerImpl<LlmForwardInput>(
-            parallel_args, device, options, worker_type);
-      }
+      impl_ = new Eagle3WorkerImpl(parallel_args, device, options, worker_type);
     } else if (SpeculativeConfig::is_dflash_algorithm(algorithm)) {
-      if (worker_type == WorkerType::VLM) {
-        impl_ = new DFlashWorkerImpl<VlmForwardInput>(
-            parallel_args, device, options);
-      } else {
-        impl_ = new DFlashWorkerImpl<LlmForwardInput>(
-            parallel_args, device, options);
-      }
+      impl_ = new DFlashWorkerImpl(parallel_args, device, options, worker_type);
     } else if (SpeculativeConfig::is_dflash2_algorithm(algorithm)) {
-      if (worker_type == WorkerType::VLM) {
-        impl_ = new DFlash2WorkerImpl<VlmForwardInput>(
-            parallel_args, device, options);
-      } else {
-        impl_ = new DFlash2WorkerImpl<LlmForwardInput>(
-            parallel_args, device, options);
-      }
+      impl_ =
+          new DFlash2WorkerImpl(parallel_args, device, options, worker_type);
     } else if (SpeculativeConfig::is_dspark_algorithm(algorithm)) {
-      if (worker_type == WorkerType::VLM) {
-        impl_ = new DSparkWorkerImpl<VlmForwardInput>(
-            parallel_args, device, options);
-      } else {
-        impl_ = new DSparkWorkerImpl<LlmForwardInput>(
-            parallel_args, device, options);
-      }
+      impl_ = new DSparkWorkerImpl(parallel_args, device, options, worker_type);
     } else if (SpeculativeConfig::is_suffix_algorithm(algorithm)) {
-      if (worker_type == WorkerType::VLM) {
-        impl_ = new SuffixWorkerImpl<VlmForwardInput>(
-            parallel_args, device, options);
-      } else {
-        impl_ = new SuffixWorkerImpl<LlmForwardInput>(
-            parallel_args, device, options);
-      }
+      impl_ = new SuffixWorkerImpl(parallel_args, device, options, worker_type);
     } else if (SpeculativeConfig::is_mtp_algorithm(algorithm)) {
-      if (worker_type == WorkerType::VLM) {
-        impl_ = new MTPWorkerImpl<VlmForwardInput>(
-            parallel_args, device, options, worker_type);
-      } else {
-        impl_ = new MTPWorkerImpl<LlmForwardInput>(
-            parallel_args, device, options, worker_type);
-      }
+      impl_ = new MTPWorkerImpl(parallel_args, device, options, worker_type);
     } else {
       LOG(FATAL) << "Unsupported speculative decoding algorithm: " << algorithm;
     }
@@ -192,7 +157,7 @@ std::tuple<int64_t, int64_t> Worker::estimate_kv_cache_capacity() {
 }
 
 folly::SemiFuture<std::optional<ForwardOutput>> Worker::step_async(
-    const VlmForwardInput& inputs) {
+    const ForwardInput& inputs) {
   return impl_->step_async(inputs);
 }
 
@@ -206,11 +171,6 @@ const bool Worker::is_driver() { return impl_->is_driver(); }
 folly::SemiFuture<std::tuple<int64_t, int64_t>>
 Worker::estimate_kv_cache_capacity_async() {
   return impl_->estimate_kv_cache_capacity_async();
-}
-
-folly::SemiFuture<std::optional<ForwardOutput>> Worker::step_async(
-    const LlmForwardInput& inputs) {
-  return impl_->step_async(inputs);
 }
 
 folly::SemiFuture<folly::Unit> Worker::process_group_test_async() {

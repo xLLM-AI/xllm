@@ -19,7 +19,7 @@ limitations under the License.
 #include <functional>
 #include <optional>
 
-#include "core/runtime/vlm_forward_params.h"
+#include "core/runtime/forward_params.h"
 #include "runtime/worker_impl.h"
 
 namespace xllm {
@@ -41,24 +41,24 @@ class VLMWorkerImpl : public WorkerImpl {
   // initialize model, cache manager. blocking call
   bool init_model(ModelContext& context) override;
 
-  std::optional<ForwardOutput> step(const VlmForwardInput& input) override;
+  std::optional<ForwardOutput> step(const ForwardInput& input) override;
 
  protected:
   bool virtual_memory_sleep(MasterStatus master_status) override;
 
   std::optional<ForwardOutput> step_for_schedule_overlap(
-      const VlmForwardInput& input,
+      const ForwardInput& input,
       const std::function<void()>& prepare_sampling = {}) override;
 
  private:
   std::optional<ForwardOutput> execute_no_sync_on_stream(
-      const VlmForwardInput& input,
+      const ForwardInput& input,
       Stream& compute_stream,
       ForwardCompletion completion,
       const std::function<void()>& prepare_sampling = {}) override;
 
   std::optional<ForwardOutput> step_internal(
-      const VlmForwardInput& input,
+      const ForwardInput& input,
       ForwardSyncPolicy sync_policy = ForwardSyncPolicy::LEGACY,
       ForwardCompletion completion = ForwardCompletion::CALLER_MANAGED,
       const std::function<void()>& prepare_sampling = {});

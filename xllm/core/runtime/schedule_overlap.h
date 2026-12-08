@@ -23,7 +23,7 @@ namespace xllm {
 
 class Stream;
 class WorkerImpl;
-class VlmForwardInput;
+class ForwardInput;
 
 // Coordinates one overlap step on the worker's FIFO execution thread. It owns
 // continuation provenance, stream dependencies and host publication while the
@@ -36,28 +36,21 @@ class ScheduleOverlap final {
 
   // Runs the complete overlap protocol using the worker's current execution
   // resources and model-specific hooks.
-  std::optional<ForwardOutput> execute(WorkerImpl& worker,
-                                       LlmForwardInput& input);
-  std::optional<ForwardOutput> execute(WorkerImpl& worker,
-                                       VlmForwardInput& input);
+  std::optional<ForwardOutput> execute(WorkerImpl& worker, ForwardInput& input);
 
   // May be called by the host consumer concurrently with the execution thread.
   ForwardOutput consume();
   void shutdown();
 
  private:
-  template <typename Input>
-  std::optional<ForwardOutput> execute_impl(WorkerImpl& worker, Input& input);
-  template <typename Input>
-  void prepare_continuation_impl(WorkerImpl& worker, Input& input);
-  template <typename Input>
-  torch::Tensor prepare_sampling_impl(WorkerImpl& worker, Input& input);
-  template <typename Input>
-  void complete_step_impl(Input& input,
+  std::optional<ForwardOutput> execute_impl(WorkerImpl& worker,
+                                            ForwardInput& input);
+  void prepare_continuation_impl(WorkerImpl& worker, ForwardInput& input);
+  torch::Tensor prepare_sampling_impl(WorkerImpl& worker, ForwardInput& input);
+  void complete_step_impl(ForwardInput& input,
                           Stream& compute_stream,
                           std::optional<ForwardOutput>& output);
-  template <typename Input>
-  static void replace_tokens(Input& input,
+  static void replace_tokens(ForwardInput& input,
                              const ForwardOutput& prior_output,
                              bool use_graph_decode_input);
 

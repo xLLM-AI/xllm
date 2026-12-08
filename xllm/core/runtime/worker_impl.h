@@ -45,7 +45,7 @@ limitations under the License.
 #include "framework/tokenizer/tokenizer.h"
 #include "options.h"
 #include "platform/device.h"
-#include "runtime/vlm_forward_params.h"
+#include "runtime/forward_params.h"
 #include "util/threadpool.h"
 #if defined(USE_NPU)
 #include "core/framework/model_loader/weight/mooncake_weight_transfer.h"
@@ -58,8 +58,7 @@ class WorkerRendezvous;
 class StaticKVTensorAllocator;
 class LinearStateSlotTable;
 
-template <typename Input>
-void build_dummy_forward_input(Input& input,
+void build_dummy_forward_input(ForwardInput& input,
                                int32_t query_width,
                                const ModelContext& context);
 
@@ -140,9 +139,8 @@ class WorkerImpl {
   virtual bool link_p2p(const std::string& remote_addr);
   virtual bool unlink_p2p(const std::string& remote_addr);
 
-  template <typename Input>
-  void prepare_work_before_execute(const Input& input,
-                                   Input& processed_input,
+  void prepare_work_before_execute(const ForwardInput& input,
+                                   ForwardInput& processed_input,
                                    Stream* prepare_stream = nullptr,
                                    bool record_ready_event = true);
   // Prepare shared mappings and new block contents on the owning stream.
@@ -169,8 +167,7 @@ class WorkerImpl {
 
   virtual std::optional<ForwardOutput> step(const DiTForwardInput& inputs);
 
-  virtual std::optional<ForwardOutput> step(const LlmForwardInput& inputs);
-  virtual std::optional<ForwardOutput> step(const VlmForwardInput& inputs);
+  virtual std::optional<ForwardOutput> step(const ForwardInput& inputs);
 
   enum class ForwardCompletion : int8_t {
     CALLER_MANAGED = 0,
@@ -179,12 +176,7 @@ class WorkerImpl {
   };
 
   virtual std::optional<ForwardOutput> execute_no_sync_on_stream(
-      const LlmForwardInput& input,
-      Stream& compute_stream,
-      ForwardCompletion completion,
-      const std::function<void()>& prepare_sampling = {});
-  virtual std::optional<ForwardOutput> execute_no_sync_on_stream(
-      const VlmForwardInput& input,
+      const ForwardInput& input,
       Stream& compute_stream,
       ForwardCompletion completion,
       const std::function<void()>& prepare_sampling = {});
@@ -260,9 +252,7 @@ class WorkerImpl {
   // Run the model on the given input. async call
   // the future returns a successful status with no meaningful value
   virtual folly::SemiFuture<std::optional<ForwardOutput>> step_async(
-      const LlmForwardInput& inputs);
-  virtual folly::SemiFuture<std::optional<ForwardOutput>> step_async(
-      const VlmForwardInput& inputs);
+      const ForwardInput& inputs);
 
   virtual folly::SemiFuture<std::optional<ForwardOutput>> step_async(
       const DiTForwardInput& inputs);
@@ -299,10 +289,7 @@ class WorkerImpl {
   void initialize_eplb(const ModelContext& context);
   void prepare_expert_input(ExpertInput& input) const;
 
-  virtual void prepare_model_input(LlmForwardInput& input) {
-    prepare_dummy_input(input);
-  }
-  virtual void prepare_model_input(VlmForwardInput& input) {
+  virtual void prepare_model_input(ForwardInput& input) {
     prepare_dummy_input(input);
   }
 
@@ -319,34 +306,25 @@ class WorkerImpl {
   // Leaf workers invoke prepare_sampling after forward and logits, immediately
   // before sampling. Composite workers invoke it before their phase dispatch.
   virtual std::optional<ForwardOutput> step_for_schedule_overlap(
-      const LlmForwardInput& input,
+      const ForwardInput& input,
       const std::function<void()>& prepare_sampling = {});
-  virtual std::optional<ForwardOutput> step_for_schedule_overlap(
-      const VlmForwardInput& input,
-      const std::function<void()>& prepare_sampling = {});
+
   // Orders linear-state restoration after input preparation on the compute
   // stream. Leaf workers use this before their no-sync forward; composite
   // workers use it before their regular step dispatch.
-  template <typename Input>
-  void prepare_schedule_overlap(const Input& input);
+  void prepare_schedule_overlap(const ForwardInput& input);
   // Keep no-sync inputs alive until their compute stream work is complete.
   // Overlap callers request an event; composite callers retire the ownership
   // through their own completion path.
-  template <typename Input>
   void finalize_no_sync_output(ForwardOutput& output,
-                               const Input& input,
+                               const ForwardInput& input,
                                ForwardCompletion completion);
 
   // Return true when the model rebuilds this input in place or manages its
   // continuation in step(). Return false without changing the input to use
   // the coordinator's ordinary token replacement.
   virtual bool prepare_model_decode_continuation(
-      LlmForwardInput& /*input*/,
-      const ForwardOutput& /*prior_output*/) {
-    return false;
-  }
-  virtual bool prepare_model_decode_continuation(
-      VlmForwardInput& /*input*/,
+      ForwardInput& /*input*/,
       const ForwardOutput& /*prior_output*/) {
     return false;
   }
@@ -398,17 +376,13 @@ class WorkerImpl {
 
   WorkerResidencyState residency_state_;
 
-  template <typename Input>
-  void restore_json_object_states(Input& input);
-  template <typename Input>
+  void restore_json_object_states(ForwardInput& input);
   std::optional<ForwardOutput> step_for_schedule_overlap_impl(
-      const Input& input,
+      const ForwardInput& input,
       const std::function<void()>& prepare_sampling);
-  template <typename Input>
   folly::SemiFuture<std::optional<ForwardOutput>> step_async_impl(
-      const Input& input);
-  template <typename Input>
-  void prepare_dummy_input(Input& input);
+      const ForwardInput& input);
+  void prepare_dummy_input(ForwardInput& input);
 #if defined(USE_NPU)
   void prepare_mla_prefixcache_inputs(const ModelParamsView& input_params);
 #endif

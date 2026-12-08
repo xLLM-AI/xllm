@@ -27,7 +27,6 @@ limitations under the License.
 #include "core/framework/batch/batch_input_data.h"
 #include "core/framework/batch/batch_sequence_plan.h"
 #include "core/runtime/forward_params.h"
-#include "core/runtime/vlm_forward_params.h"
 #include "core/util/threadpool.h"
 
 namespace xllm {
@@ -126,12 +125,12 @@ class BatchState final {
   void submit_forward();
   // Called only after a real forward result, never its overlap placeholder.
   void complete_forward();
-  template <typename Input = LlmForwardInput>
-  Input build_forward_input(const BatchInputData& data,
-                            const ModelArgs& args,
-                            ThreadPool* thread_pool,
-                            ForwardInputOptions options,
-                            SharedKVMappingTracker* mapping_tracker = nullptr);
+  ForwardInput build_forward_input(
+      const BatchInputData& data,
+      const ModelArgs& args,
+      ThreadPool* thread_pool,
+      ForwardInputOptions options,
+      SharedKVMappingTracker* mapping_tracker = nullptr);
 
  private:
   void update_forward_type(Sequence* sequence);

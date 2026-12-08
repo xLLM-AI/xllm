@@ -215,7 +215,7 @@ Params MakeDecodeParams(const torch::Device& device,
   CHECK_GT(num_tokens, 0);
   CHECK_GT(kv_len, 0);
 
-  LlmModelParams p_owner;
+  ModelParams p_owner;
   Params p(p_owner);
 
   p.meta.batch_forward_type = BatchForwardType::DECODE;
@@ -272,7 +272,7 @@ ModelParamsView MakePrefillParams(const torch::Device& device,
                                   int32_t num_tokens) {
   CHECK_GT(num_tokens, 0);
 
-  LlmModelParams p_owner;
+  ModelParams p_owner;
   ModelParamsView p(p_owner);
 
   p.meta.batch_forward_type = BatchForwardType::PREFILL;

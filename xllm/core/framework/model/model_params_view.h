@@ -16,23 +16,17 @@ limitations under the License.
 
 #pragma once
 #include <memory>
-#include <type_traits>
 #include <utility>
-#include <variant>
 
-#include "core/framework/model/llm_model_params.h"
-#include "core/framework/model/vlm_model_params.h"
+#include "core/framework/model/model_params.h"
 namespace xllm {
 class ModelParamsView final {
  private:
-  std::shared_ptr<void> snapshot_owner_;
-  std::variant<LlmModelParams*, VlmModelParams*> native_owner_;
+  std::shared_ptr<ModelParams> snapshot_owner_;
+  ModelParams* native_owner_;
 
  public:
-  template <typename Owner>
-    requires(std::is_same_v<Owner, LlmModelParams> ||
-             std::is_same_v<Owner, VlmModelParams>)
-  explicit ModelParamsView(Owner& owner)
+  explicit ModelParamsView(ModelParams& owner)
       : native_owner_(&owner),
         meta(owner.meta),
         attention(owner.attention),
@@ -54,13 +48,10 @@ class ModelParamsView final {
   ModelParamsView& operator=(ModelParamsView&&) = delete;
   ModelParamsView clone() const;
   ModelParamsView to(const torch::Device& device) const;
-  bool has_multimodal() const {
-    return std::holds_alternative<VlmModelParams*>(native_owner_);
-  }
+  bool has_multimodal() const { return native_owner_->multimodal.has_value(); }
   VlmVisionInput& multimodal() const {
-    const auto* owner = std::get_if<VlmModelParams*>(&native_owner_);
-    CHECK(owner != nullptr) << "vision input requires VLM parameters";
-    return (*owner)->multimodal;
+    CHECK(has_multimodal()) << "vision input requires VLM parameters";
+    return *native_owner_->multimodal;
   }
   bool record_layer(uint32_t layer_idx, const torch::Device& device) const {
 #if defined(USE_NPU)
@@ -96,9 +87,8 @@ class ModelParamsView final {
   bool& enable_graph;
 
  private:
-  template <typename Owner>
-  static ModelParamsView own(Owner params) {
-    auto owner = std::make_shared<Owner>(std::move(params));
+  static ModelParamsView own(ModelParams params) {
+    auto owner = std::make_shared<ModelParams>(std::move(params));
     ModelParamsView view(*owner);
     view.snapshot_owner_ = std::move(owner);
     return view;
@@ -106,13 +96,11 @@ class ModelParamsView final {
 };
 
 inline ModelParamsView ModelParamsView::to(const torch::Device& device) const {
-  return std::visit(
-      [&device](const auto* owner) { return own(owner->to(device)); },
-      native_owner_);
+  return own(native_owner_->to(device));
 }
 
 inline ModelParamsView ModelParamsView::clone() const {
-  return std::visit([](const auto* owner) { return own(owner->clone()); },
-                    native_owner_);
+  return own(native_owner_->clone());
 }
+
 }  // namespace xllm

@@ -98,15 +98,11 @@ class RemoteWorker : public WorkerClient {
 
   // Run the model and return the output.
   folly::SemiFuture<std::optional<RawForwardOutput>> step_remote_async(
-      const LlmForwardInput& inputs,
+      const ForwardInput& inputs,
       std::shared_ptr<ForwardInputEncoding> encoding = nullptr) override;
 
   folly::SemiFuture<std::optional<RawForwardOutput>> step_remote_async(
       const DiTForwardInput& inputs) override;
-
-  folly::SemiFuture<std::optional<RawForwardOutput>> step_remote_async(
-      const VlmForwardInput& inputs,
-      std::shared_ptr<ForwardInputEncoding> encoding = nullptr) override;
 
   folly::SemiFuture<folly::Unit> process_group_test_async() override;
 

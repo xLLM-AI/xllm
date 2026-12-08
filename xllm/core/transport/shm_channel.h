@@ -67,7 +67,7 @@ class ShmChannel final : public CommChannel {
                       const std::vector<KVTransferMapping>& mappings) override;
 
   void execute_llm_model_async(
-      const LlmForwardInput& input,
+      const ForwardInput& input,
       folly::Promise<std::optional<RawForwardOutput>>& promise,
       ForwardInputEncoding* encoding = nullptr) override;
 
@@ -76,7 +76,7 @@ class ShmChannel final : public CommChannel {
       folly::Promise<std::optional<RawForwardOutput>>& promise) override;
 
   void execute_vlm_model_async(
-      const VlmForwardInput& input,
+      const ForwardInput& input,
       folly::Promise<std::optional<RawForwardOutput>>& promise,
       ForwardInputEncoding* encoding = nullptr) override;
 

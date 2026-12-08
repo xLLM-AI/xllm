@@ -31,10 +31,8 @@ limitations under the License.
 
 namespace xllm {
 
-class LlmForwardInput;
-class VlmForwardInput;
-class LlmModelParams;
-class VlmModelParams;
+class ForwardInput;
+class ModelParams;
 
 struct DecodeBuildBuffers {
   std::vector<int32_t> out_token_ids;
@@ -89,8 +87,7 @@ struct DecodeTokenInput {
   std::optional<int32_t> cache_slot_override;
 };
 
-template <typename Input>
-DecodeBatchContext make_decode_batch_context(const Input& input);
+DecodeBatchContext make_decode_batch_context(const ForwardInput& input);
 
 void append_decode_token(const DecodeBatchContext& ctx,
                          const DecodeTokenInput& token_input,
@@ -113,9 +110,8 @@ void update_kv_lengths_and_slots(Params& params, DecodeBuildBuffers& buf) {
   }
 }
 
-template <typename Input>
 DecodeBuildBuffers expand_decode_inputs(
-    const Input& input,
+    const ForwardInput& input,
     int32_t num_decode_tokens_per_req,
     int32_t block_size,
     bool retain_query_blocks = false,
@@ -124,13 +120,11 @@ DecodeBuildBuffers expand_decode_inputs(
 template <typename Params>
 void build_decode_metadata(Params& input_params, DecodeBuildBuffers& buf);
 
-template <typename Input>
-void set_token_position_tensors(Input& input,
+void set_token_position_tensors(ForwardInput& input,
                                 const std::vector<int32_t>& token_ids,
                                 const std::vector<int32_t>& positions);
 
-template <typename Input>
-void build_decode_input(Input& input,
+void build_decode_input(ForwardInput& input,
                         DecodeBuildBuffers& buf,
                         const torch::Device& target_device);
 

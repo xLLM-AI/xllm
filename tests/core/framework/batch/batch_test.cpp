@@ -515,7 +515,7 @@ TEST(BatchStateTest, ExecutionLeaseUsesOwningPoolInsteadOfGlobalVmmFlag) {
 template <typename Input>
 class ForwardCacheLeaseTest : public ::testing::Test {};
 
-using CacheLeaseInputs = ::testing::Types<LlmForwardInput, VlmForwardInput>;
+using CacheLeaseInputs = ::testing::Types<ForwardInput>;
 TYPED_TEST_SUITE(ForwardCacheLeaseTest, CacheLeaseInputs);
 
 TYPED_TEST(ForwardCacheLeaseTest,
@@ -534,7 +534,7 @@ TYPED_TEST(ForwardCacheLeaseTest,
   TypeParam prepared;
   {
     Batch batch(&sequence);
-    prepared = batch.template prepare_forward_input<TypeParam>(ModelArgs());
+    prepared = batch.prepare_forward_input(ModelArgs());
     ASSERT_NE(prepared.runtime.cache_lease, nullptr);
     sequence.reset();
   }
@@ -573,8 +573,7 @@ TYPED_TEST(ForwardCacheLeaseTest,
     sequence.retain_host_restore_blocks(
         {sequence.kv_state().blocks(BlockType::KV)[0]});
     Batch batch(&sequence);
-    auto prepared =
-        batch.template prepare_forward_input<TypeParam>(ModelArgs());
+    auto prepared = batch.prepare_forward_input(ModelArgs());
     std::weak_ptr<KVCacheBlockLease> lease = prepared.runtime.cache_lease;
     prepared = TypeParam();
     sequence.reset();
@@ -605,8 +604,7 @@ TYPED_TEST(ForwardCacheLeaseTest, TransferAndForwardCanCompleteInEitherOrder) {
     auto transfer = sequence.retain_host_restore_blocks(
         {sequence.kv_state().blocks(BlockType::KV)[0]});
     Batch batch(&sequence);
-    auto prepared =
-        batch.template prepare_forward_input<TypeParam>(ModelArgs());
+    auto prepared = batch.prepare_forward_input(ModelArgs());
     prepared = TypeParam();
     sequence.reset();
     if (transfer_first) {
@@ -654,7 +652,7 @@ TYPED_TEST(ForwardCacheLeaseTest,
     TypeParam prepared;
     {
       Batch batch(&sequence);
-      prepared = batch.template prepare_forward_input<TypeParam>(ModelArgs());
+      prepared = batch.prepare_forward_input(ModelArgs());
       ASSERT_NE(prepared.runtime.cache_lease, nullptr);
       ASSERT_EQ(prepared.transfer_kv_infos.size(), 1u);
       ASSERT_EQ(prepared.transfer_kv_infos.front().mappings.size(),
@@ -712,8 +710,7 @@ TYPED_TEST(ForwardCacheLeaseTest,
     batch.add(&first, kQueryTokens);
     batch.add(&second, kQueryTokens);
     // Two sequences and 65536 scheduled query tokens select the parallel build.
-    prepared = batch.template prepare_forward_input<TypeParam>(ModelArgs(),
-                                                               &thread_pool);
+    prepared = batch.prepare_forward_input(ModelArgs(), &thread_pool);
     ASSERT_EQ(prepared.token_ids.numel(), 2 * kQueryTokens);
     ASSERT_EQ(prepared.transfer_kv_infos.size(), sequences.size());
     ASSERT_NE(prepared.runtime.cache_lease, nullptr);
@@ -755,8 +752,7 @@ TYPED_TEST(ForwardCacheLeaseTest, PDSourceLeaseRetiresOnForwardCompletion) {
     info.mappings.emplace_back(make_mapping(BlockType::KV, {100}));
     sequence.kv_state().start_pd_send(std::move(info));
     Batch batch(&sequence);
-    auto prepared =
-        batch.template prepare_forward_input<TypeParam>(ModelArgs());
+    auto prepared = batch.prepare_forward_input(ModelArgs());
     ASSERT_NE(prepared.runtime.cache_lease, nullptr);
     ASSERT_EQ(prepared.transfer_kv_infos.size(), 1u);
     std::weak_ptr<KVCacheBlockLease> lease = prepared.runtime.cache_lease;
@@ -795,8 +791,7 @@ TYPED_TEST(ForwardCacheLeaseTest, AbandonedPreparedPrefixConsumerRecomputes) {
     abandoned[0].add(&producer);
     abandoned[0].add(&consumer);
     pool.bind_prefix_batch(abandoned);
-    auto input =
-        abandoned[0].template prepare_forward_input<TypeParam>(ModelArgs());
+    auto input = abandoned[0].prepare_forward_input(ModelArgs());
     EXPECT_EQ(input.token_ids.numel(), 10);
     EXPECT_EQ(consumer.kv_cache_tokens_num(), 9u);
   }
@@ -811,8 +806,7 @@ TYPED_TEST(ForwardCacheLeaseTest, AbandonedPreparedPrefixConsumerRecomputes) {
   BatchGroup retried(/*dp_size=*/1);
   retried[0].add(&consumer);
   pool.bind_prefix_batch(retried);
-  auto input =
-      retried[0].template prepare_forward_input<TypeParam>(ModelArgs());
+  auto input = retried[0].prepare_forward_input(ModelArgs());
   EXPECT_EQ(input.token_ids.numel(), 9);
 }
 
@@ -836,7 +830,7 @@ TYPED_TEST(ForwardCacheLeaseTest,
   first[0].add(&producer);
   first[0].add(&sibling);
   pool.bind_prefix_batch(first);
-  auto input = first[0].template prepare_forward_input<TypeParam>(ModelArgs());
+  auto input = first[0].prepare_forward_input(ModelArgs());
   ASSERT_EQ(input.token_ids.numel(), 10);
   Device device(torch::Device(torch::kPrivateUse1, /*index=*/0));
   auto compute = device.get_stream_from_pool();
@@ -862,7 +856,7 @@ TYPED_TEST(ForwardCacheLeaseTest,
   BatchGroup second(/*dp_size=*/1);
   second[0].add(&consumer);
   pool.bind_prefix_batch(second);
-  auto next = second[0].template prepare_forward_input<TypeParam>(ModelArgs());
+  auto next = second[0].prepare_forward_input(ModelArgs());
   ASSERT_EQ(next.token_ids.numel(), 1);
   storage.index_copy_(
       /*dim=*/0,
@@ -915,7 +909,7 @@ TEST(BatchTest, RecordsPrefillStageBeforeAdvancingKvCount) {
   ASSERT_TRUE(final_chunk.is_prefill_stage());
 
   Batch batch({&full_prefill, &final_chunk});
-  LlmForwardInput forward_input = batch.prepare_forward_input(
+  ForwardInput forward_input = batch.prepare_forward_input(
       ModelArgs(), nullptr, {.build_execution_batch = true});
 
   const auto& execution_batch = forward_input.input_params.meta.execution_batch;
@@ -940,7 +934,7 @@ TEST(BatchTest, ConsumesRestoreRequirementWhenBuildingInput) {
   Batch batch({&sequence});
   batch.set_batch_id();
   batch.bind_kv_transfers().lock()->require_host_restore();
-  const LlmForwardInput input = batch.prepare_forward_input(ModelArgs());
+  const ForwardInput input = batch.prepare_forward_input(ModelArgs());
   EXPECT_EQ(input.input_params.meta.batch_id, batch.batch_id());
   EXPECT_TRUE(input.input_params.meta.requires_host_restore);
   sequence.append_token(Token(/*id=*/5));
@@ -1455,7 +1449,7 @@ TEST(BatchTest, DecodeForwardInputConsumesMtpBootstrap) {
   sequence.update_mtp_bootstrap_embedding(embedding);
 
   Batch batch(&sequence);
-  LlmForwardInput forward_input =
+  ForwardInput forward_input =
       batch.prepare_forward_input(ModelArgs(), nullptr);
 
   const auto& embed_params = forward_input.input_params.embedding;
@@ -1482,7 +1476,7 @@ TEST(BatchTest, MtpBootstrapPlaceholderUsesSequenceOverlapOption) {
   sequence.update_mtp_bootstrap_embedding(torch::tensor({3.0f, 4.0f}));
 
   Batch batch(&sequence);
-  const LlmForwardInput input = batch.prepare_forward_input(ModelArgs());
+  const ForwardInput input = batch.prepare_forward_input(ModelArgs());
 
   EXPECT_TRUE(input.input_params.embedding.mtp_bootstrap_row_idxes.empty());
   EXPECT_FALSE(input.input_params.embedding.mtp_bootstrap_embeddings.defined());
@@ -1510,7 +1504,7 @@ TEST(BatchTest, DecodeForwardInputMapsSparseMtpBootstrapRows) {
   second.update_mtp_bootstrap_embedding(embedding);
 
   Batch batch({&first, &second});
-  LlmForwardInput forward_input =
+  ForwardInput forward_input =
       batch.prepare_forward_input(ModelArgs(), nullptr);
 
   const auto& embed_params = forward_input.input_params.embedding;
@@ -1540,14 +1534,15 @@ TEST(BatchTest, NativeVlmPrefillSchedulesOnlyVisibleVisionItems) {
   Batch batch;
   batch.add(&sequence, /*allowed_max_token=*/3);
 
-  VlmForwardInput input =
-      batch.prepare_forward_input<VlmForwardInput>(ModelArgs(), nullptr);
+  ForwardInput input = batch.prepare_forward_input(
+      ModelArgs(), /*thread_pool=*/nullptr, {.is_multimodal = true});
 
+  ASSERT_TRUE(input.has_multimodal());
   EXPECT_TRUE(input.input_params.meta.batch_forward_type.is_prefill());
   EXPECT_EQ(input.input_params.meta.num_sequences, 1);
   EXPECT_TRUE(equal(input.token_ids, std::vector<int32_t>{10, 11, 12}));
   EXPECT_TRUE(equal(input.positions, std::vector<int32_t>{0, 1, 2}));
-  const MMBatchData& vision = input.input_params.multimodal.mm_data;
+  const MMBatchData& vision = input.input_params.multimodal->mm_data;
   ASSERT_TRUE(vision.valid());
   ASSERT_EQ(vision.mm_data_vec().size(), 1u);
   const MMData& scheduled_data = vision.mm_data_vec().front();
@@ -1577,15 +1572,16 @@ TEST(BatchTest, NativeVlmDecodeKeepsDomainWithoutVisionPayload) {
   sequence.append_token(Token(13));
   Batch batch({&sequence});
 
-  VlmForwardInput input =
-      batch.prepare_forward_input<VlmForwardInput>(ModelArgs(), nullptr);
+  ForwardInput input = batch.prepare_forward_input(
+      ModelArgs(), /*thread_pool=*/nullptr, {.is_multimodal = true});
 
+  ASSERT_TRUE(input.has_multimodal());
   EXPECT_TRUE(input.input_params.meta.batch_forward_type.is_decode());
   EXPECT_EQ(input.input_params.meta.num_sequences, 1);
   EXPECT_TRUE(equal(input.token_ids, std::vector<int32_t>{13}));
   EXPECT_TRUE(equal(input.positions, std::vector<int32_t>{3}));
-  EXPECT_FALSE(input.input_params.multimodal.mm_data.valid());
-  EXPECT_TRUE(input.input_params.multimodal.mm_data.mm_data_vec().empty());
+  EXPECT_FALSE(input.input_params.multimodal->mm_data.valid());
+  EXPECT_TRUE(input.input_params.multimodal->mm_data.mm_data_vec().empty());
   EXPECT_TRUE(sequence.mm_data().valid());
 }
 
@@ -1602,16 +1598,18 @@ TEST(BatchTest, NativeVlmChunkRetainsAllMropePositionAxes) {
   sequence.set_mrope_positions(cached_positions);
   ModelArgs args;
   args.rope_scaling_rope_type("mrope");
-  VlmForwardInput input;
+  ForwardInput input(/*is_multimodal=*/true);
   {
     Batch batch;
     batch.add(&sequence, /*allowed_max_token=*/2);
-    input = batch.prepare_forward_input<VlmForwardInput>(args, nullptr);
+    input = batch.prepare_forward_input(
+        args, /*thread_pool=*/nullptr, {.is_multimodal = true});
   }
   sequence.set_mrope_positions(torch::Tensor());
 
   const torch::Tensor expected_positions =
       torch::tensor({{1, 2}, {11, 12}, {21, 22}}, torch::kInt);
+  ASSERT_TRUE(input.has_multimodal());
   EXPECT_TRUE(input.input_params.meta.batch_forward_type.is_chunked_prefill());
   EXPECT_TRUE(equal(input.token_ids, std::vector<int32_t>{11, 12}));
   EXPECT_EQ(input.positions.dim(), 2);
@@ -1698,7 +1696,7 @@ TEST(BatchTest, Basic) {
   Batch batch({&seq1, &seq2, &seq3});
   // allowed chunk size 4
   batch.add(&seq4, 4);
-  LlmForwardInput forward_input =
+  ForwardInput forward_input =
       batch.prepare_forward_input(ModelArgs(), nullptr);
 
   // check num tokens in kv cache
@@ -1824,7 +1822,7 @@ TEST(BatchTest, SampleRequestInjectsAllMatchedSlots) {
   seq.add_blocks(BlockType::KV, manager.allocate(2));
 
   Batch batch({&seq});
-  LlmForwardInput forward_input =
+  ForwardInput forward_input =
       batch.prepare_forward_input(ModelArgs(), nullptr);
 
   const auto& sampling_params_out = forward_input.sampling_params;
@@ -1879,7 +1877,7 @@ TEST(BatchTest, JsonObjectSampleSequenceIdsFollowSamplingRows) {
   second.add_blocks(BlockType::KV, manager.allocate(1));
 
   Batch batch({&second, &first});
-  LlmForwardInput forward_input =
+  ForwardInput forward_input =
       batch.prepare_forward_input(ModelArgs(), nullptr);
 
   EXPECT_EQ(forward_input.sample_sequence_ids,
@@ -1903,8 +1901,7 @@ TEST(BatchTest, JsonObjectSampleSequenceIdsFollowSamplingRows) {
   fake_output.outputs = {make_raw_sample_output(-1, std::nullopt),
                          make_raw_sample_output(-2, std::nullopt)};
   batch.process_sample_output(fake_output, BatchOutputAction::RESERVE_PENDING);
-  LlmForwardInput next_input =
-      batch.prepare_forward_input(ModelArgs(), nullptr);
+  ForwardInput next_input = batch.prepare_forward_input(ModelArgs(), nullptr);
   EXPECT_EQ(next_input.sample_prior_output_rows, std::vector<int32_t>({0, 1}));
 }
 
@@ -1969,8 +1966,7 @@ TEST(BatchTest, ReorderedMtpAcceptedRowsCommitToOwningSequences) {
   plain.add_blocks(BlockType::KV, manager.allocate(1));
 
   Batch batch({&plain, &constrained});
-  LlmForwardInput first_input =
-      batch.prepare_forward_input(ModelArgs(), nullptr);
+  ForwardInput first_input = batch.prepare_forward_input(ModelArgs(), nullptr);
   EXPECT_EQ(
       first_input.sample_sequence_ids,
       std::vector<std::string>({"req-plain-chain#1", "req-json-chain#0"}));
@@ -1984,8 +1980,7 @@ TEST(BatchTest, ReorderedMtpAcceptedRowsCommitToOwningSequences) {
   fake_output.outputs = {make_raw_sample_output(-1, std::nullopt),
                          make_raw_sample_output(-2, std::nullopt)};
   batch.process_sample_output(fake_output, BatchOutputAction::RESERVE_PENDING);
-  LlmForwardInput commit_input =
-      batch.prepare_forward_input(ModelArgs(), nullptr);
+  ForwardInput commit_input = batch.prepare_forward_input(ModelArgs(), nullptr);
   EXPECT_EQ(
       commit_input.sample_sequence_ids,
       std::vector<std::string>({"req-plain-chain#1", "req-json-chain#0"}));
@@ -2088,7 +2083,7 @@ TEST(BatchTest, JsonObjectMetadataIsSkippedWhenDisabled) {
   sequence.add_blocks(BlockType::KV, manager.allocate(1));
 
   Batch batch({&sequence});
-  LlmForwardInput forward_input = batch.prepare_forward_input(
+  ForwardInput forward_input = batch.prepare_forward_input(
       ModelArgs(), nullptr, {.enable_json_object_output = false});
 
   EXPECT_TRUE(forward_input.json_object_states.empty());
@@ -2144,7 +2139,7 @@ TEST(BatchTest, ChunkedPDTransferUsesStepWindow) {
   auto& batch = batches[0];
   batch.add(&seq, 8);
   connector->bind_batch(batches, 1);
-  LlmForwardInput input = batch.prepare_forward_input(ModelArgs());
+  ForwardInput input = batch.prepare_forward_input(ModelArgs());
 
   ASSERT_EQ(input.transfer_kv_infos.size(), 1u);
   const KVTransferMapping& mapping =
@@ -2204,7 +2199,7 @@ TEST(BatchTest, PrefixCacheTransferIgnoresKvCacheCursor) {
   auto& batch = batches[0];
   batch.add(&seq, 2);
   connector->bind_batch(batches, 1);
-  LlmForwardInput input = batch.prepare_forward_input(ModelArgs());
+  ForwardInput input = batch.prepare_forward_input(ModelArgs());
 
   ASSERT_EQ(input.transfer_kv_infos.size(), 1u);
   const KVTransferMapping& mapping =
@@ -2261,7 +2256,7 @@ TEST(BatchTest, ForwardInputPreservesTransferInfoAndBatchId) {
   auto& batch = batches[0];
   batch.add(&seq, 8);
   connector->bind_batch(batches, 1);
-  LlmForwardInput input = batch.prepare_forward_input(ModelArgs());
+  ForwardInput input = batch.prepare_forward_input(ModelArgs());
 
   ASSERT_EQ(input.transfer_kv_infos.size(), 1u);
   const KVTransferMapping& mapping =
@@ -2315,7 +2310,7 @@ TEST(BatchTest, ForwardInputPackedRoundTripPreservesTransportFields) {
   auto& batch = batches[0];
   batch.add(&seq, 4);
   connector->bind_batch(batches, 1);
-  LlmForwardInput input = batch.prepare_forward_input(ModelArgs());
+  ForwardInput input = batch.prepare_forward_input(ModelArgs());
   input.input_params.parallel.dp_global_batch_generations = {3, 7};
   input.input_params.parallel.dp_global_sequence_nums = {1, 0};
   input.input_params.embedding.mtp_bootstrap_row_idxes = {0};
@@ -2340,7 +2335,7 @@ TEST(BatchTest, ForwardInputPackedRoundTripPreservesTransportFields) {
 
   ASSERT_TRUE(writer_manager.input_write(input));
 
-  LlmForwardInput round_trip;
+  ForwardInput round_trip;
   reader_manager.input_read(round_trip, torch::Device(torch::kCPU));
 
   EXPECT_EQ(round_trip.input_params.meta.batch_id, batch.batch_id());
@@ -2669,7 +2664,7 @@ TEST(BatchTest, SampleRequestKeepsThreadedForwardBuilderOffsetsStable) {
                                         BatchForwardType::PREFILL};
   ForwardInputBuilder builder(batch_input_data, &args, {}, &thread_pool);
 
-  LlmForwardInput forward_input = builder.build_forward_input();
+  ForwardInput forward_input = builder.build_forward_input();
 
   const std::vector<int32_t> expected_logits_indices = {1, 3, 4, 6};
   EXPECT_TRUE(equal(forward_input.sampling_params.logits_indices(),
@@ -2725,7 +2720,7 @@ TEST(BatchTest, ThreadedMropeIgnoresEmptyTailPartitions) {
                                         BatchForwardType::PREFILL};
   ForwardInputBuilder builder(batch_input_data, &args, {}, &thread_pool);
 
-  LlmForwardInput forward_input;
+  ForwardInput forward_input;
   ASSERT_NO_THROW({ forward_input = builder.build_forward_input(); });
   EXPECT_EQ(forward_input.input_params.meta.num_sequences,
             static_cast<int32_t>(kSequenceCount));
@@ -2791,7 +2786,7 @@ TEST(BatchTest, DecodeEmbeddingAndLinearStateIdsAreIndependentSlots) {
                                         BatchForwardType::DECODE};
   ForwardInputBuilder builder(batch_input_data, &args);
 
-  LlmForwardInput forward_input = builder.build_forward_input();
+  ForwardInput forward_input = builder.build_forward_input();
 
   ASSERT_EQ(forward_input.input_params.embedding.embedding_ids.size(), 1u);
   ASSERT_EQ(forward_input.input_params.embedding.linear_state_ids.size(), 1u);
@@ -2853,7 +2848,7 @@ TEST(BatchTest, SharedArenaPublishesLinearGroupSlotsForReadAndWriteStates) {
                                         1,
                                         BatchForwardType::DECODE};
   ForwardInputBuilder builder(batch_input_data, &args);
-  LlmForwardInput forward_input = builder.build_forward_input();
+  ForwardInput forward_input = builder.build_forward_input();
 
   const auto& embedding = forward_input.input_params.embedding;
   EXPECT_EQ(embedding.linear_state_ids, std::vector<int32_t>({4}));
@@ -2916,7 +2911,7 @@ TEST(BatchTest, ThreadedSharedSlabBuilderKeepsFullLeaseRowsAligned) {
                     "linear_attention",
                     "full_attention"});
   SharedKVMappingTracker mapping_tracker;
-  const LlmForwardInput input =
+  const ForwardInput input =
       batch.prepare_forward_input(args, &thread_pool, {}, &mapping_tracker);
   const auto& embedding = input.input_params.embedding;
   ASSERT_EQ(embedding.full_block_slot_rows.size(), 9u);
@@ -2945,7 +2940,7 @@ TEST(BatchTest, ThreadedSharedSlabBuilderKeepsFullLeaseRowsAligned) {
   mapping_tracker.begin();
   first.kv_state().set_kv_cache_tokens_num(0);
   second.kv_state().set_kv_cache_tokens_num(kQueryTokens);
-  const LlmForwardInput unchanged =
+  const ForwardInput unchanged =
       batch.prepare_forward_input(args, &thread_pool, {}, &mapping_tracker);
   EXPECT_TRUE(unchanged.input_params.embedding.full_block_slot_rows.empty());
   EXPECT_TRUE(unchanged.input_params.embedding.full_block_lease_epochs.empty());
@@ -2963,7 +2958,7 @@ TEST(BatchTest, ThreadedSharedSlabBuilderKeepsFullLeaseRowsAligned) {
   mapping_tracker.begin();
   first.kv_state().set_kv_cache_tokens_num(0);
   second.kv_state().set_kv_cache_tokens_num(kQueryTokens);
-  const LlmForwardInput reused_write =
+  const ForwardInput reused_write =
       batch.prepare_forward_input(args, &thread_pool, {}, &mapping_tracker);
   const auto& reused_embedding = reused_write.input_params.embedding;
   EXPECT_TRUE(reused_embedding.full_block_slot_rows.empty());
@@ -2992,7 +2987,7 @@ TEST(BatchTest, SequenceOwnsReadAndWriteSlotsWithoutBatchAliases) {
   batch->add(&sequence, 4);
   ModelArgs args;
   args.model_type("qwen3_5").layer_types({"linear_attention"});
-  LlmForwardInput input = batch->prepare_forward_input(args);
+  ForwardInput input = batch->prepare_forward_input(args);
   ASSERT_EQ(input.input_params.embedding.linear_state_read_ids.size(), 1u);
   EXPECT_FALSE(
       (input.input_params.attention.host.kv_cache_tokens_nums.front() == 0 &&
@@ -3078,7 +3073,7 @@ TEST(BatchTest, ColdPrefillResetsButShortPromptDecodeDoesNotReset) {
   args.model_type("qwen3_5").layer_types({"linear_attention"});
   Batch prefill;
   prefill.add(&sequence, 3);
-  LlmForwardInput prefill_input = prefill.prepare_forward_input(args, nullptr);
+  ForwardInput prefill_input = prefill.prepare_forward_input(args, nullptr);
   ASSERT_EQ(prefill_input.input_params.embedding.linear_state_read_ids.size(),
             1u);
   EXPECT_TRUE(
@@ -3092,7 +3087,7 @@ TEST(BatchTest, ColdPrefillResetsButShortPromptDecodeDoesNotReset) {
   sequence.append_token(Token(/*id=*/4));
   Batch decode;
   decode.add(&sequence, 1);
-  LlmForwardInput decode_input = decode.prepare_forward_input(args, nullptr);
+  ForwardInput decode_input = decode.prepare_forward_input(args, nullptr);
   ASSERT_EQ(decode_input.input_params.embedding.linear_state_read_ids.size(),
             1u);
   EXPECT_FALSE(
@@ -3193,7 +3188,7 @@ TEST(BatchTest, ThreadedPrefillPreservesChunkSlicesAndFinalSamplingOffset) {
     Batch batch;
     batch.add(&first_sequence, kQueryTokens);
     batch.add(&second_sequence, kQueryTokens);
-    LlmForwardInput forward_input = batch.prepare_forward_input(
+    ForwardInput forward_input = batch.prepare_forward_input(
         ModelArgs(),
         thread_pool,
         {.build_execution_batch = true, .build_eplb_decode_token_mask = true});
@@ -3274,7 +3269,7 @@ TEST(BatchTest, DecodeKeepsSingleTailWithoutRestore) {
   batch.add(&sequence, 1);
   ModelArgs args;
   args.model_type("qwen3_5").layer_types({"linear_attention"});
-  LlmForwardInput input = batch.prepare_forward_input(args, nullptr);
+  ForwardInput input = batch.prepare_forward_input(args, nullptr);
   ASSERT_EQ(input.input_params.embedding.linear_state_read_ids.size(), 1u);
   EXPECT_FALSE(
       (input.input_params.attention.host.kv_cache_tokens_nums.front() == 0 &&
@@ -3303,7 +3298,7 @@ TEST(BatchTest, DecodeDestinationIsOwnedOnlyBySequence) {
   batch->add(&sequence, 1);
   ModelArgs args;
   args.model_type("qwen3_5").layer_types({"linear_attention"});
-  LlmForwardInput input = batch->prepare_forward_input(args, nullptr);
+  ForwardInput input = batch->prepare_forward_input(args, nullptr);
   ASSERT_EQ(input.input_params.embedding.linear_state_read_ids.size(), 1u);
   EXPECT_EQ(input.input_params.embedding.linear_state_ids.front(), output_id);
   EXPECT_TRUE(manager.allocate(1).empty());
@@ -3355,7 +3350,7 @@ TEST(BatchTest, OverlapRawAcceptanceKeepsSingleLinearSlot) {
   ASSERT_TRUE(manager.allocate_sequence(&sequence, sequence.num_tokens() + 6));
   Batch second;
   second.add(&sequence, 1);
-  LlmForwardInput second_input = second.prepare_forward_input(args, nullptr);
+  ForwardInput second_input = second.prepare_forward_input(args, nullptr);
   ASSERT_EQ(sequence.kv_state().num_blocks(BlockType::LINEAR), 1u);
   EXPECT_EQ(second_input.input_params.embedding.linear_state_read_ids.front(),
             first_output_id);
@@ -3376,7 +3371,7 @@ TEST(BatchTest, OverlapRawAcceptanceKeepsSingleLinearSlot) {
   ASSERT_TRUE(manager.allocate_sequence(&sequence, sequence.num_tokens() + 6));
   Batch third;
   third.add(&sequence, 1);
-  LlmForwardInput third_input = third.prepare_forward_input(args, nullptr);
+  ForwardInput third_input = third.prepare_forward_input(args, nullptr);
   EXPECT_EQ(sequence.kv_state().num_blocks(BlockType::LINEAR), 1u);
   EXPECT_EQ(third_input.input_params.embedding.linear_state_read_ids.front(),
             source_id);
@@ -3688,8 +3683,7 @@ TEST(BatchTest, ThreadedInputBuildKeepsLinearOwnershipInSequences) {
   ThreadPool thread_pool(/*num_threads=*/2);
   ModelArgs args;
   args.layer_types({"linear_attention"});
-  LlmForwardInput forward_input =
-      batch->prepare_forward_input(args, &thread_pool);
+  ForwardInput forward_input = batch->prepare_forward_input(args, &thread_pool);
 
   ASSERT_EQ(forward_input.input_params.embedding.linear_state_read_ids.size(),
             2u);
@@ -3717,7 +3711,7 @@ TEST(BatchTest, ThreadedInputBuildKeepsLinearOwnershipInSequences) {
 }
 
 TEST(BatchTest, SharedMemoryRoundTripPreservesLinearStateIds) {
-  LlmForwardInput forward_input;
+  ForwardInput forward_input;
   auto int_options = torch::TensorOptions()
                          .dtype(torch::kInt)
                          .device(torch::kCPU)
@@ -3782,7 +3776,7 @@ TEST(BatchTest, SharedMemoryRoundTripPreservesLinearStateIds) {
       shm_name, 1 << 20, is_reader_creator, ForwardType::RAW_INPUT);
   ASSERT_TRUE(writer_manager.input_write(forward_input));
 
-  LlmForwardInput from_shm;
+  ForwardInput from_shm;
   reader_manager.input_read(from_shm, torch::Device(torch::kCPU));
   EXPECT_EQ(from_shm.input_params.embedding.linear_state_ids,
             std::vector<int32_t>({4, 6}));
@@ -3807,14 +3801,14 @@ TEST(BatchTest, SharedMemoryRoundTripPreservesLinearStateIds) {
   forward_input.input_params.embedding.linear_state_ids.clear();
   ASSERT_TRUE(writer_manager.input_write(forward_input));
 
-  LlmForwardInput legacy_from_shm;
+  ForwardInput legacy_from_shm;
   reader_manager.input_read(legacy_from_shm, torch::Device(torch::kCPU));
   EXPECT_EQ(legacy_from_shm.input_params.embedding.linear_state_ids,
             std::vector<int32_t>({-1, -1}));
 }
 
 TEST(BatchTest, SharedMemoryRoundTripPreservesEmptyRankTensors) {
-  LlmForwardInput forward_input;
+  ForwardInput forward_input;
   auto int_options = torch::TensorOptions()
                          .dtype(torch::kInt)
                          .device(torch::kCPU)
@@ -3843,7 +3837,7 @@ TEST(BatchTest, SharedMemoryRoundTripPreservesEmptyRankTensors) {
       shm_name, 1 << 20, is_reader_creator, ForwardType::RAW_INPUT);
   ASSERT_TRUE(writer_manager.input_write(forward_input));
 
-  LlmForwardInput from_shm;
+  ForwardInput from_shm;
   reader_manager.input_read(from_shm, torch::Device(torch::kCPU));
 
   EXPECT_TRUE(from_shm.token_ids.defined());

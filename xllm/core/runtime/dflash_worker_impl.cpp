@@ -22,7 +22,6 @@ limitations under the License.
 #include <numeric>
 #include <optional>
 #include <string>
-#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -45,17 +44,16 @@ limitations under the License.
 #include "core/framework/model/seq_lens.h"
 #include "core/framework/speculative/draft_extend_input.h"
 #include "core/util/tensor_helper.h"
+#include "runtime/forward_params.h"
 #include "runtime/llm_worker_impl.h"
-#include "runtime/vlm_forward_params.h"
 #include "util/timer.h"
 #include "util/utils.h"
 
 namespace xllm {
 
-template <typename TargetInput>
-torch::Tensor DFlashWorkerImpl<TargetInput>::draft_positions_host(
-    const TargetInput& input) const {
-  if constexpr (std::is_same_v<TargetInput, LlmForwardInput>) {
+torch::Tensor DFlashWorkerImpl::draft_positions_host(
+    const ForwardInput& input) const {
+  if (!input.has_multimodal()) {
     return input.host_positions();
   } else {
     // Draft RoPE follows logical token positions, independently of target
@@ -75,11 +73,10 @@ torch::Tensor DFlashWorkerImpl<TargetInput>::draft_positions_host(
   }
 }
 
-template <typename TargetInput>
-LlmForwardInput DFlashWorkerImpl<TargetInput>::make_draft_query_input(
-    const TargetInput& input) const {
-  LlmForwardInput query_input = make_llm_draft_input(input);
-  if constexpr (std::is_same_v<TargetInput, VlmForwardInput>) {
+ForwardInput DFlashWorkerImpl::make_draft_query_input(
+    const ForwardInput& input) const {
+  ForwardInput query_input = make_llm_draft_input(input);
+  if (input.has_multimodal()) {
     query_input.positions_host = draft_positions_host(input);
     query_input.positions = query_input.positions_host;
     query_input.runtime.device_tensors_ready = false;
@@ -87,9 +84,7 @@ LlmForwardInput DFlashWorkerImpl<TargetInput>::make_draft_query_input(
   return query_input;
 }
 
-template <typename TargetInput>
-bool DFlashWorkerImpl<TargetInput>::prepare_draft_metadata(
-    LlmForwardInput& query_input) {
+bool DFlashWorkerImpl::prepare_draft_metadata(ForwardInput& query_input) {
   auto& params = query_input.input_params;
   auto& meta = params.meta;
   params.attn_metadata.reset();
@@ -111,9 +106,7 @@ bool DFlashWorkerImpl<TargetInput>::prepare_draft_metadata(
   return prepare_draft_padding_tokens(query_input);
 }
 
-template <typename TargetInput>
-bool DFlashWorkerImpl<TargetInput>::prepare_draft_padding_tokens(
-    LlmForwardInput& query_input) {
+bool DFlashWorkerImpl::prepare_draft_padding_tokens(ForwardInput& query_input) {
   if (!ModelConfig::is_python_model_impl(options_.model_impl())) {
     return false;
   }
@@ -157,17 +150,15 @@ bool DFlashWorkerImpl<TargetInput>::prepare_draft_padding_tokens(
   return true;
 }
 
-template <typename TargetInput>
-DFlashWorkerImpl<TargetInput>::DFlashWorkerImpl(
-    const ParallelArgs& parallel_args,
-    const torch::Device& device,
-    const runtime::Options& options)
-    : DraftModelSpecWorkerImpl<TargetInput>(
+DFlashWorkerImpl::DFlashWorkerImpl(const ParallelArgs& parallel_args,
+                                   const torch::Device& device,
+                                   const runtime::Options& options,
+                                   WorkerType worker_type)
+    : DraftModelSpecWorkerImpl(
           parallel_args,
           device,
           options,
-          std::is_same_v<TargetInput, VlmForwardInput> ? WorkerType::VLM
-                                                       : WorkerType::LLM,
+          worker_type,
           configure_draft_parallel_args(parallel_args),
           [&options] {
             runtime::Options draft_opts = options;
@@ -180,18 +171,15 @@ DFlashWorkerImpl<TargetInput>::DFlashWorkerImpl(
             return draft_opts;
           }()) {}
 
-template <typename TargetInput>
-DFlashWorkerImpl<TargetInput>::~DFlashWorkerImpl() {
+DFlashWorkerImpl::~DFlashWorkerImpl() {
   // Keep launch-thread-owned context alive until queued execution completes.
   drain_pending_execution();
 }
 
-template <typename TargetInput>
-bool DFlashWorkerImpl<TargetInput>::init_model(
-    const std::string& model_weights_path,
-    int32_t random_seed,
-    MasterStatus master_status) {
-  const bool result = DraftModelSpecWorkerImpl<TargetInput>::init_model(
+bool DFlashWorkerImpl::init_model(const std::string& model_weights_path,
+                                  int32_t random_seed,
+                                  MasterStatus master_status) {
+  const bool result = DraftModelSpecWorkerImpl::init_model(
       model_weights_path, random_seed, master_status);
   if (draft_impl_->get_status() == WorkerImpl::Status::LOADED) {
     const auto& target_args = impl_->context_.get_model_args();
@@ -202,14 +190,13 @@ bool DFlashWorkerImpl<TargetInput>::init_model(
   return result;
 }
 
-template <typename TargetInput>
-void DFlashWorkerImpl<TargetInput>::prepare_target_input(TargetInput& input) {
+void DFlashWorkerImpl::prepare_target_input(ForwardInput& input) {
 #if defined(USE_NPU)
   const bool idle_decode =
       input.input_params.meta.num_sequences == 0 &&
       input.input_params.meta.batch_forward_type.is_decode();
 #endif
-  SpeculativeWorkerImpl<TargetInput>::prepare_target_input(input);
+  SpeculativeWorkerImpl::prepare_target_input(input);
 #if defined(USE_NPU)
   auto& params = input.input_params;
   const auto& target_options = impl_->options();
@@ -242,11 +229,10 @@ void DFlashWorkerImpl<TargetInput>::prepare_target_input(TargetInput& input) {
 #endif
 }
 
-template <typename TargetInput>
-std::optional<ForwardOutput> DFlashWorkerImpl<TargetInput>::step_empty(
-    const TargetInput& input) {
+std::optional<ForwardOutput> DFlashWorkerImpl::step_empty(
+    const ForwardInput& input) {
   if (!input.input_params.meta.batch_forward_type.is_decode()) {
-    TargetInput target_forward_input;
+    ForwardInput target_forward_input;
     std::optional<ForwardOutput> output = step_no_sync(
         *impl_, input, target_forward_input, prepare_stream_.get());
     // Active prefill ranks write the draft context KV without a draft forward.
@@ -260,20 +246,20 @@ std::optional<ForwardOutput> DFlashWorkerImpl<TargetInput>::step_empty(
     return output;
   }
 
-  LlmForwardInput query_input = make_draft_query_input(input);
+  ForwardInput query_input = make_draft_query_input(input);
   if (!prepare_draft_metadata(query_input)) {
     auto& meta = query_input.input_params.meta;
     meta.batch_forward_type = BatchForwardType::DECODE;
     meta.num_sequences *=
         draft_impl_->context_.num_decode_tokens_per_req() / meta.q_max_seq_len;
   }
-  LlmForwardInput draft_forward_input;
+  ForwardInput draft_forward_input;
   run_draft_forward(query_input, draft_forward_input, prepare_stream_.get());
 
-  TargetInput validate_input = input.clone();
+  ForwardInput validate_input = input.clone();
   scale_decode_parallel_token_counts(validate_input.input_params,
                                      options_.num_speculative_tokens() + 1);
-  TargetInput target_forward_input;
+  ForwardInput target_forward_input;
   auto output =
       step_no_sync(
           *impl_, validate_input, target_forward_input, prepare_stream_.get())
@@ -283,10 +269,9 @@ std::optional<ForwardOutput> DFlashWorkerImpl<TargetInput>::step_empty(
   return output;
 }
 
-template <typename TargetInput>
-std::optional<ForwardOutput> DFlashWorkerImpl<TargetInput>::step_prefill(
-    const TargetInput& input) {
-  TargetInput target_forward_input;
+std::optional<ForwardOutput> DFlashWorkerImpl::step_prefill(
+    const ForwardInput& input) {
+  ForwardInput target_forward_input;
   ForwardOutput output;
   {
     AUTO_COUNTER(speculative_execution_latency_seconds_target);
@@ -347,7 +332,7 @@ std::optional<ForwardOutput> DFlashWorkerImpl<TargetInput>::step_prefill(
     AUTO_COUNTER(speculative_execution_latency_seconds_draft);
     c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();
     torch::Tensor positions_device = target_forward_input.positions;
-    if constexpr (std::is_same_v<TargetInput, VlmForwardInput>) {
+    if (input.has_multimodal()) {
       positions_device =
           positions_host.to(target_forward_input.positions.options(),
                             /*non_blocking=*/true);
@@ -367,10 +352,9 @@ std::optional<ForwardOutput> DFlashWorkerImpl<TargetInput>::step_prefill(
   return finalize_step_output(std::move(output));
 }
 
-template <typename TargetInput>
-std::optional<ForwardOutput> DFlashWorkerImpl<TargetInput>::step_decode(
-    const TargetInput& raw_input) {
-  TargetInput input = raw_input.clone();
+std::optional<ForwardOutput> DFlashWorkerImpl::step_decode(
+    const ForwardInput& raw_input) {
+  ForwardInput input = raw_input.clone();
 
   CHECK(embedding_cache_ != nullptr)
       << "DFlash embedding cache is not allocated";
@@ -391,14 +375,13 @@ std::optional<ForwardOutput> DFlashWorkerImpl<TargetInput>::step_decode(
   return run_draft_and_verify(input);
 }
 
-template <typename TargetInput>
-std::optional<ForwardOutput>
-DFlashWorkerImpl<TargetInput>::run_draft_and_verify(const TargetInput& input) {
-  TargetInput validate_input;
-  LlmForwardInput draft_forward_input;
+std::optional<ForwardOutput> DFlashWorkerImpl::run_draft_and_verify(
+    const ForwardInput& input) {
+  ForwardInput validate_input;
+  ForwardInput draft_forward_input;
   const auto [draft_token_ids, draft_logits] =
       run_decode_draft(input, validate_input, draft_forward_input);
-  TargetInput target_forward_input;
+  ForwardInput target_forward_input;
   auto target =
       run_target_forward(draft_token_ids, validate_input, target_forward_input);
   Timer validation_timer;
@@ -409,12 +392,10 @@ DFlashWorkerImpl<TargetInput>::run_draft_and_verify(const TargetInput& input) {
   return finalize_verify(input, std::move(target), std::move(sample));
 }
 
-template <typename TargetInput>
-std::pair<torch::Tensor, torch::Tensor>
-DFlashWorkerImpl<TargetInput>::run_decode_draft(
-    const TargetInput& input,
-    TargetInput& validate_input,
-    LlmForwardInput& draft_forward_input) {
+std::pair<torch::Tensor, torch::Tensor> DFlashWorkerImpl::run_decode_draft(
+    const ForwardInput& input,
+    ForwardInput& validate_input,
+    ForwardInput& draft_forward_input) {
   Timer draft_timer;
 
   auto query_input = make_draft_query_input(input);
@@ -434,11 +415,10 @@ DFlashWorkerImpl<TargetInput>::run_decode_draft(
           {}};
 }
 
-template <typename TargetInput>
-ForwardOutput DFlashWorkerImpl<TargetInput>::run_target_forward(
+ForwardOutput DFlashWorkerImpl::run_target_forward(
     const torch::Tensor& draft_token_ids,
-    TargetInput& validate_input,
-    TargetInput& target_forward_input) {
+    ForwardInput& validate_input,
+    ForwardInput& target_forward_input) {
   Timer target_timer;
   CHECK(
       compute_stream_->wait_event(validate_input.runtime.metadata_ready_event))
@@ -447,18 +427,16 @@ ForwardOutput DFlashWorkerImpl<TargetInput>::run_target_forward(
   validate_input.runtime.metadata_ready_event =
       compute_stream_->record_event_or_sync();
 
-  auto target_output =
-      DraftModelSpecWorkerImpl<TargetInput>::run_target_forward(
-          validate_input, target_forward_input, prepare_stream_.get());
+  auto target_output = DraftModelSpecWorkerImpl::run_target_forward(
+      validate_input, target_forward_input, prepare_stream_.get());
   COUNTER_ADD(speculative_execution_latency_seconds_target,
               target_timer.elapsed_seconds());
 
   return target_output;
 }
 
-template <typename TargetInput>
-std::optional<ForwardOutput> DFlashWorkerImpl<TargetInput>::finalize_verify(
-    const TargetInput& input,
+std::optional<ForwardOutput> DFlashWorkerImpl::finalize_verify(
+    const ForwardInput& input,
     ForwardOutput target_output,
     SampleOutput val_output) {
   maybe_broadcast_spec_tokens(val_output.next_tokens,
@@ -474,13 +452,12 @@ std::optional<ForwardOutput> DFlashWorkerImpl<TargetInput>::finalize_verify(
   const int32_t token_width = accepted_tokens.size(/*dim=*/1);
   const size_t capacity = accepted_tokens.numel();
   DecodeBuildBuffers buf;
-  prepare_decode_buffers(
-      buf,
-      batch_ctx,
-      capacity,
-      /*emit_kv_len=*/std::is_same_v<TargetInput, VlmForwardInput>,
-      /*emit_block_tables=*/false,
-      /*emit_token=*/false);
+  prepare_decode_buffers(buf,
+                         batch_ctx,
+                         capacity,
+                         /*emit_kv_len=*/input.has_multimodal(),
+                         /*emit_block_tables=*/false,
+                         /*emit_token=*/false);
   std::vector<int64_t> accepted_idxes;
   accepted_idxes.reserve(capacity);
   const int64_t* tokens = accepted_tokens.const_data_ptr<int64_t>();
@@ -506,7 +483,7 @@ std::optional<ForwardOutput> DFlashWorkerImpl<TargetInput>::finalize_verify(
         embeddings.flatten(/*start_dim=*/0, /*end_dim=*/1)
             .index_select(/*dim=*/0, accepted_index);
     torch::Tensor positions_device;
-    if constexpr (std::is_same_v<TargetInput, VlmForwardInput>) {
+    if (input.has_multimodal()) {
       for (int32_t& length : buf.out_kv_seq_lens) {
         --length;
       }
@@ -534,9 +511,8 @@ std::optional<ForwardOutput> DFlashWorkerImpl<TargetInput>::finalize_verify(
                               input.json_object_states);
 }
 
-template <typename TargetInput>
-torch::Tensor DFlashWorkerImpl<TargetInput>::anchor_token_ids(
-    const TargetInput& input) const {
+torch::Tensor DFlashWorkerImpl::anchor_token_ids(
+    const ForwardInput& input) const {
   const int32_t batch_size = input.input_params.meta.num_sequences;
   CHECK(input.token_ids_host.defined())
       << "block drafts require host token ids for the anchor.";
@@ -546,12 +522,10 @@ torch::Tensor DFlashWorkerImpl<TargetInput>::anchor_token_ids(
       .to(draft_impl_->device(), torch::kLong);
 }
 
-template <typename TargetInput>
-void DFlashWorkerImpl<TargetInput>::prepare_validate_inputs(
-    const TargetInput& input,
-    TargetInput& validate_input) {
+void DFlashWorkerImpl::prepare_validate_inputs(const ForwardInput& input,
+                                               ForwardInput& validate_input) {
   c10::StreamGuard stream_guard = prepare_stream_->set_stream_guard();
-  SpeculativeWorkerImpl<TargetInput>::prepare_validate_inputs(
+  SpeculativeWorkerImpl::prepare_validate_inputs(
       input, validate_input, !target_is_hybrid_recurrent_);
   validate_input.input_params.embedding.input_embedding = torch::Tensor();
   if (target_is_hybrid_recurrent_) {
@@ -574,8 +548,7 @@ void DFlashWorkerImpl<TargetInput>::prepare_validate_inputs(
       prepare_stream_->record_event_or_sync();
 }
 
-template <typename TargetInput>
-torch::Tensor DFlashWorkerImpl<TargetInput>::build_draft_logits_indices(
+torch::Tensor DFlashWorkerImpl::build_draft_logits_indices(
     int32_t num_reqs) const {
   const int32_t query_width = draft_impl_->context_.num_decode_tokens_per_req();
   const int32_t num_candidates = options_.num_speculative_tokens();
@@ -585,9 +558,7 @@ torch::Tensor DFlashWorkerImpl<TargetInput>::build_draft_logits_indices(
       .reshape(/*shape=*/{-1});
 }
 
-template <typename TargetInput>
-void DFlashWorkerImpl<TargetInput>::prepare_query_inputs(
-    LlmForwardInput& query_input) {
+void DFlashWorkerImpl::prepare_query_inputs(ForwardInput& query_input) {
   c10::StreamGuard stream_guard = prepare_stream_->set_stream_guard();
   auto& sampling = query_input.sampling_params;
   query_input.runtime.device_tensors_ready = false;
@@ -638,9 +609,8 @@ void DFlashWorkerImpl<TargetInput>::prepare_query_inputs(
   query_input.runtime.device_tensors_ready = true;
 }
 
-template <typename TargetInput>
-void DFlashWorkerImpl<TargetInput>::write_context_kv(
-    const TargetInput& input,
+void DFlashWorkerImpl::write_context_kv(
+    const ForwardInput& input,
     const torch::Tensor& context_hidden,
     const torch::Tensor& positions_device,
     const torch::Tensor& new_cache_slots_device) {
@@ -705,8 +675,5 @@ void DFlashWorkerImpl<TargetInput>::write_context_kv(
       draft_impl_->context_.get_parallel_args().kv_transfer_groups(), device_);
 #endif
 }
-
-template class DFlashWorkerImpl<LlmForwardInput>;
-template class DFlashWorkerImpl<VlmForwardInput>;
 
 }  // namespace xllm

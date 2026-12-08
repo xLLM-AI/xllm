@@ -30,7 +30,7 @@ limitations under the License.
 #include "worker.pb.h"
 
 namespace xllm {
-class VlmForwardInput;
+class ForwardInput;
 
 class Stream;
 
@@ -123,19 +123,10 @@ class SharedMemoryTransport final {
   // Every rank in a DP group must select the same transport before execution.
   static bool can_write_input(const DiTForwardInput& input,
                               size_t segment_size);
-  static bool can_write_input(const VlmForwardInput& input,
-                              size_t segment_size);
-  static bool can_write_input(const LlmForwardInput& input,
-                              size_t segment_size);
+  static bool can_write_input(const ForwardInput& input, size_t segment_size);
 
-  bool input_write(const VlmForwardInput& input);
-  bool input_read(VlmForwardInput& input,
-                  const torch::Device& device,
-                  InputDeviceMaterializationPolicy policy =
-                      InputDeviceMaterializationPolicy::MATERIALIZE_ON_READ);
-
-  bool input_write(const LlmForwardInput& input);
-  bool input_read(LlmForwardInput& input,
+  bool input_write(const ForwardInput& input);
+  bool input_read(ForwardInput& input,
                   const torch::Device& device,
                   InputDeviceMaterializationPolicy policy =
                       InputDeviceMaterializationPolicy::MATERIALIZE_ON_READ);

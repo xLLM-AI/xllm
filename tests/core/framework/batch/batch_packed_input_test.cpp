@@ -42,29 +42,12 @@ limitations under the License.
 #include "core/kv_cache/block/block_manager_impl.h"
 #include "core/runtime/dit_forward_params.h"
 #include "core/runtime/forward_params.h"
-#include "core/runtime/vlm_forward_params.h"
 #include "core/transport/shared_memory_transport.h"
 #include "worker.pb.h"
 
 namespace xllm {
 
 namespace {
-
-static_assert(!std::is_same_v<decltype(LlmAttentionInput::host),
-                              decltype(VlmAttentionInput::host)> &&
-                  !std::is_same_v<decltype(LlmAttentionInput::device),
-                                  decltype(VlmAttentionInput::device)>,
-              "Each domain must declare its own attention storage types");
-static_assert(
-    !std::is_assignable_v<decltype(LlmAttentionInput::host)&,
-                          const decltype(VlmAttentionInput::host)&> &&
-        !std::is_assignable_v<decltype(VlmAttentionInput::host)&,
-                              const decltype(LlmAttentionInput::host)&> &&
-        !std::is_assignable_v<decltype(LlmAttentionInput::device)&,
-                              const decltype(VlmAttentionInput::device)&> &&
-        !std::is_assignable_v<decltype(VlmAttentionInput::device)&,
-                              const decltype(LlmAttentionInput::device)&>,
-    "Cross-domain attention copies must be explicit");
 
 class ScopedContiguousInputBuffer final {
  public:
@@ -137,9 +120,9 @@ TEST(SharedMemoryShutdownTest, CancellationDoesNotPublishOrConsumeInput) {
 }
 
 TEST(BatchPackedInputTest, ModelInputConversionPreservesValidityMask) {
-  LlmModelParams input_params;
+  ModelParams input_params;
   input_params.linear_state_validity_mask = {0, 1, 1, 0};
-  LlmModelParams converted = input_params.to(torch::Device(torch::kCPU));
+  ModelParams converted = input_params.to(torch::Device(torch::kCPU));
   EXPECT_EQ(converted.linear_state_validity_mask,
             std::vector<int64_t>({0, 1, 1, 0}));
 }
@@ -209,8 +192,8 @@ uint64_t read_packed_uint64(const std::string& payload, size_t offset) {
   return value;
 }
 
-VlmForwardInput make_vlm_transport_input() {
-  VlmForwardInput input;
+ForwardInput make_vlm_transport_input() {
+  ForwardInput input(/*is_multimodal=*/true);
   input.token_ids = torch::tensor({11, 23}, torch::kInt32);
   input.positions = torch::tensor({{0, 1}, {2, 3}, {4, 5}}, torch::kInt32);
   input.input_params.meta.num_sequences = 1;
@@ -222,19 +205,19 @@ VlmForwardInput make_vlm_transport_input() {
   input.input_params.attention.host.new_cache_slots = {3, 4};
   input.input_params.attention.host.block_tables =
       torch::tensor({{7, 9}}, torch::kInt32);
-  input.input_params.multimodal.mm_data.batch({MMData(
+  input.input_params.multimodal->mm_data.batch({MMData(
       MMType::IMAGE,
       MMDict{{"pixel_values", torch::tensor({{1.5F, 2.5F}})},
              {"image_grid_thw", torch::tensor({{1, 2, 2}}, torch::kInt64)}})});
-  input.input_params.multimodal.deep_stacks = {torch::tensor({{3.5F, 4.5F}}),
-                                               torch::tensor({{5.5F, 6.5F}})};
+  input.input_params.multimodal->deep_stacks = {torch::tensor({{3.5F, 4.5F}}),
+                                                torch::tensor({{5.5F, 6.5F}})};
   input.sampling_params.logits_indices() = torch::tensor({1}, torch::kInt32);
   input.sample_sequence_ids = {"vlm#0"};
   input.sample_prior_output_rows = {-1};
   return input;
 }
 
-void expect_vlm_transport_input(const VlmForwardInput& input) {
+void expect_vlm_transport_input(const ForwardInput& input) {
   EXPECT_TRUE(
       torch::equal(input.token_ids, torch::tensor({11, 23}, torch::kInt32)));
   EXPECT_TRUE(torch::equal(
@@ -246,24 +229,24 @@ void expect_vlm_transport_input(const VlmForwardInput& input) {
   EXPECT_EQ(input.sample_sequence_ids, (std::vector<std::string>{"vlm#0"}));
   EXPECT_EQ(input.sample_prior_output_rows, (std::vector<int32_t>{-1}));
   const auto pixels =
-      input.input_params.multimodal.mm_data.get<torch::Tensor>("pixel_values");
-  const auto grid = input.input_params.multimodal.mm_data.get<torch::Tensor>(
+      input.input_params.multimodal->mm_data.get<torch::Tensor>("pixel_values");
+  const auto grid = input.input_params.multimodal->mm_data.get<torch::Tensor>(
       "image_grid_thw");
   ASSERT_TRUE(pixels.has_value());
   ASSERT_TRUE(grid.has_value());
   EXPECT_TRUE(torch::equal(*pixels, torch::tensor({{1.5F, 2.5F}})));
   EXPECT_TRUE(torch::equal(*grid, torch::tensor({{1, 2, 2}}, torch::kInt64)));
-  ASSERT_EQ(input.input_params.multimodal.deep_stacks.size(), 2u);
-  EXPECT_TRUE(torch::equal(input.input_params.multimodal.deep_stacks[0],
+  ASSERT_EQ(input.input_params.multimodal->deep_stacks.size(), 2u);
+  EXPECT_TRUE(torch::equal(input.input_params.multimodal->deep_stacks[0],
                            torch::tensor({{3.5F, 4.5F}})));
-  EXPECT_TRUE(torch::equal(input.input_params.multimodal.deep_stacks[1],
+  EXPECT_TRUE(torch::equal(input.input_params.multimodal->deep_stacks[1],
                            torch::tensor({{5.5F, 6.5F}})));
 }
 
 template <typename Input>
 class NoncontiguousSharedMemoryInputTest : public ::testing::Test {};
 
-using TokenInputTypes = ::testing::Types<LlmForwardInput, VlmForwardInput>;
+using TokenInputTypes = ::testing::Types<ForwardInput>;
 
 TYPED_TEST_SUITE(NoncontiguousSharedMemoryInputTest, TokenInputTypes);
 
@@ -355,9 +338,9 @@ bool tensor_equals_vector(const torch::Tensor& tensor,
 
 TEST(BatchPackedInputTest, PackedCopyKeepsStagingAliveAfterSourceRelease) {
   ScopedContiguousInputBuffer contiguous_input_buffer(/*enabled=*/false);
-  LlmForwardInput lazy_input;
+  ForwardInput lazy_input;
   {
-    LlmForwardInput source;
+    ForwardInput source;
     source.token_ids = torch::tensor({11, 23}, torch::kInt32);
     source.positions = torch::tensor({0, 1}, torch::kInt32);
     source.input_params.meta.num_sequences = 1;
@@ -373,12 +356,12 @@ TEST(BatchPackedInputTest, PackedCopyKeepsStagingAliveAfterSourceRelease) {
 
   ASSERT_TRUE(lazy_input.runtime.input_host_buffer.defined());
   const void* staging_data = lazy_input.runtime.input_host_buffer.data_ptr();
-  LlmForwardInput copied_input = lazy_input.clone();
-  lazy_input = LlmForwardInput();
+  ForwardInput copied_input = lazy_input.clone();
+  lazy_input = ForwardInput();
 
-  LlmForwardInput materialized_input =
+  ForwardInput materialized_input =
       copied_input.to(torch::Device(torch::kCPU), torch::kFloat32);
-  copied_input = LlmForwardInput();
+  copied_input = ForwardInput();
 
   EXPECT_EQ(materialized_input.runtime.input_host_buffer.data_ptr(),
             staging_data);
@@ -396,28 +379,27 @@ TEST(BatchPackedInputTest, PackedCopyKeepsStagingAliveAfterSourceRelease) {
 #if defined(USE_NPU)
 namespace {
 
-template <typename Input>
-void expect_preparation_reuses_only_pinned_payload() {
+void expect_preparation_reuses_only_pinned_payload(bool is_multimodal) {
   ScopedContiguousInputBuffer contiguous_input_buffer(/*enabled=*/true);
   const torch::Device device(torch::kPrivateUse1, 0);
-  Input source;
+  ForwardInput source(is_multimodal);
   source.token_ids = torch::tensor({11, 23}, torch::kInt32);
   source.positions = torch::tensor({0, 1}, torch::kInt32);
   source.input_params.multi_block_tables = {
       torch::tensor({{3, 7}}, torch::kInt32)};
   proto::PackedForwardInput packed_input;
   ASSERT_TRUE(source.to_packed_proto(&packed_input));
-  Input lazy_input;
+  ForwardInput lazy_input;
   ASSERT_TRUE(lazy_input.from_packed_proto(packed_input));
   ASSERT_TRUE(lazy_input.runtime.input_host_buffer.is_pinned());
   const void* pinned_data = lazy_input.runtime.input_host_buffer.data_ptr();
-  Input prepared = lazy_input.to(device, torch::kFloat32);
+  ForwardInput prepared = lazy_input.to(device, torch::kFloat32);
   EXPECT_EQ(prepared.runtime.input_host_buffer.data_ptr(), pinned_data);
-  lazy_input = Input();
+  lazy_input = ForwardInput();
   EXPECT_TRUE(torch::equal(prepared.token_ids.cpu(), source.token_ids));
   EXPECT_TRUE(torch::equal(prepared.positions_host, source.positions));
 
-  Input unpinned_input;
+  ForwardInput unpinned_input;
   ASSERT_TRUE(unpinned_input.from_packed_proto(packed_input));
   torch::Tensor unpinned_buffer =
       torch::empty(unpinned_input.runtime.input_host_buffer.sizes(),
@@ -427,10 +409,10 @@ void expect_preparation_reuses_only_pinned_payload() {
   unpinned_input.runtime.input_host_buffer = std::move(unpinned_buffer);
   const void* unpinned_data =
       unpinned_input.runtime.input_host_buffer.data_ptr();
-  Input staged = unpinned_input.to(device, torch::kFloat32);
+  ForwardInput staged = unpinned_input.to(device, torch::kFloat32);
   EXPECT_NE(staged.runtime.input_host_buffer.data_ptr(), unpinned_data);
   EXPECT_TRUE(staged.runtime.input_host_buffer.is_pinned());
-  unpinned_input = Input();
+  unpinned_input = ForwardInput();
   EXPECT_TRUE(torch::equal(staged.token_ids.cpu(), source.token_ids));
   EXPECT_TRUE(torch::equal(staged.positions_host, source.positions));
   ASSERT_EQ(staged.input_params.multi_block_tables.size(), 1u);
@@ -441,17 +423,17 @@ void expect_preparation_reuses_only_pinned_payload() {
 }  // namespace
 
 TEST(BatchPackedInputTest, LlmPreparationReusesOnlyPinnedPayload) {
-  expect_preparation_reuses_only_pinned_payload<LlmForwardInput>();
+  expect_preparation_reuses_only_pinned_payload(/*is_multimodal=*/false);
 }
 
 TEST(BatchPackedInputTest, VlmPreparationReusesOnlyPinnedPayload) {
-  expect_preparation_reuses_only_pinned_payload<VlmForwardInput>();
+  expect_preparation_reuses_only_pinned_payload(/*is_multimodal=*/true);
 }
 
 TEST(BatchPackedInputTest, MaterializedShmReadRebindsTaggedTensorArena) {
   ScopedContiguousInputBuffer contiguous_input_buffer(/*enabled=*/true);
   const torch::Device device(torch::kPrivateUse1, 0);
-  LlmForwardInput source;
+  ForwardInput source;
   source.token_ids = torch::tensor({11, 23}, torch::kInt32);
   source.positions = torch::tensor({0, 1}, torch::kInt32);
   source.input_params.meta.num_sequences = 1;
@@ -469,7 +451,7 @@ TEST(BatchPackedInputTest, MaterializedShmReadRebindsTaggedTensorArena) {
   const uint64_t arena_offset =
       read_packed_uint64(packed_input.payload(), /*offset=*/24);
 
-  LlmForwardInput materialized_input;
+  ForwardInput materialized_input;
   {
     const std::string shm_name = SharedMemoryTransport::create_unique_name(
         "batch_test_materialized_tagged_input",
@@ -504,7 +486,7 @@ TEST(BatchPackedInputTest, MaterializedShmReadRebindsTaggedTensorArena) {
     EXPECT_EQ(materialized_input.token_ids.device(), device);
     EXPECT_EQ(materialized_input.positions.device(), device);
 
-    LlmForwardInput overwrite_input = source.clone();
+    ForwardInput overwrite_input = source.clone();
     overwrite_input.token_ids = torch::tensor({91, 92}, torch::kInt32);
     overwrite_input.positions = torch::tensor({4, 5}, torch::kInt32);
     ASSERT_TRUE(writer_manager.input_write(overwrite_input));
@@ -537,11 +519,11 @@ TEST(BatchPackedInputTest, MaterializedShmReadRebindsTaggedTensorArena) {
 
 TEST(BatchPackedInputTest, CpuPreparationAndReadyCopyRetainExecutionSources) {
   ScopedContiguousInputBuffer contiguous_input_buffer(/*enabled=*/false);
-  LlmForwardInput prepared_input;
+  ForwardInput prepared_input;
   const void* retained_data = nullptr;
   const void* buffer_data = nullptr;
   {
-    LlmForwardInput source;
+    ForwardInput source;
     source.token_ids = torch::tensor({11, 23}, torch::kInt32);
     source.positions = torch::tensor({0, 1}, torch::kInt32);
     source.runtime.device_input_buffer = torch::tensor({7, 9}, torch::kUInt8);
@@ -555,9 +537,9 @@ TEST(BatchPackedInputTest, CpuPreparationAndReadyCopyRetainExecutionSources) {
     prepared_input = source.to(torch::Device(torch::kCPU), torch::kFloat32);
   }
 
-  LlmForwardInput ready_copy =
+  ForwardInput ready_copy =
       prepared_input.to(torch::Device(torch::kCPU), torch::kFloat32);
-  prepared_input = LlmForwardInput();
+  prepared_input = ForwardInput();
 
   ASSERT_EQ(ready_copy.runtime.retained_device_tensors.size(), 1u);
   EXPECT_EQ(ready_copy.runtime.device_input_buffer.data_ptr(), buffer_data);
@@ -620,7 +602,7 @@ TEST(BatchPackedInputTest, PackedProtoLazyUnpackPreservesLinearReadWriteIds) {
       sequences, budgets, {}, {}, 1, BatchForwardType::DECODE};
   ForwardInputBuilder builder(batch_input_data, nullptr);
 
-  LlmForwardInput input = builder.build_forward_input();
+  ForwardInput input = builder.build_forward_input();
   ASSERT_EQ(input.input_params.meta.num_sequences, 2);
   input.input_params.meta.requires_host_restore = true;
   input.input_params.meta.host_writeback = {{3, 7, BlockType::LINEAR},
@@ -635,12 +617,12 @@ TEST(BatchPackedInputTest, PackedProtoLazyUnpackPreservesLinearReadWriteIds) {
   proto::PackedForwardInput packed_input;
   ASSERT_TRUE(input.to_packed_proto(&packed_input));
 
-  LlmForwardInput lazy_input;
+  ForwardInput lazy_input;
   ASSERT_TRUE(lazy_input.from_packed_proto(packed_input));
   EXPECT_TRUE(lazy_input.input_params.embedding.linear_state_read_ids.empty());
   EXPECT_TRUE(lazy_input.runtime.input_host_buffer_has_layout);
 
-  LlmForwardInput unpacked_input;
+  ForwardInput unpacked_input;
   ASSERT_TRUE(detail::unpack_from_input_host_buffer(lazy_input,
                                                     torch::Device(torch::kCPU),
                                                     torch::kFloat32,
@@ -675,18 +657,17 @@ TEST(BatchPackedInputTest, PackedProtoLazyUnpackPreservesLinearReadWriteIds) {
 
 namespace {
 
-template <typename Input>
-void expect_repeated_unpack_replaces_multi_block_tables() {
+void expect_repeated_unpack_replaces_multi_block_tables(bool is_multimodal) {
   ScopedContiguousInputBuffer contiguous_input_buffer(/*enabled=*/false);
-  Input source;
+  ForwardInput source(is_multimodal);
   source.input_params.multi_block_tables = {
       torch::tensor({{3, 7}}, torch::kInt32),
       torch::tensor({{11, 13}}, torch::kInt32)};
   proto::PackedForwardInput packed_input;
   ASSERT_TRUE(source.to_packed_proto(&packed_input));
-  Input lazy_input;
+  ForwardInput lazy_input;
   ASSERT_TRUE(lazy_input.from_packed_proto(packed_input));
-  Input first_input;
+  ForwardInput first_input;
   ASSERT_TRUE(detail::unpack_from_input_host_buffer(
       lazy_input,
       torch::Device(torch::kCPU),
@@ -694,7 +675,7 @@ void expect_repeated_unpack_replaces_multi_block_tables() {
       first_input,
       /*materialize_device_buffer=*/false));
   ASSERT_EQ(first_input.input_params.multi_block_tables.size(), 2u);
-  Input second_input;
+  ForwardInput second_input;
   ASSERT_TRUE(detail::unpack_from_input_host_buffer(
       first_input,
       torch::Device(torch::kCPU),
@@ -717,19 +698,18 @@ void expect_repeated_unpack_replaces_multi_block_tables() {
 }  // namespace
 
 TEST(BatchPackedInputTest, RepeatedLlmUnpackReplacesMultiBlockTables) {
-  expect_repeated_unpack_replaces_multi_block_tables<LlmForwardInput>();
+  expect_repeated_unpack_replaces_multi_block_tables(/*is_multimodal=*/false);
 }
 
 TEST(BatchPackedInputTest, RepeatedVlmUnpackReplacesMultiBlockTables) {
-  expect_repeated_unpack_replaces_multi_block_tables<VlmForwardInput>();
+  expect_repeated_unpack_replaces_multi_block_tables(/*is_multimodal=*/true);
 }
 
 namespace {
 
-template <typename Input>
-void expect_packed_sample_count_hint() {
+void expect_packed_sample_count_hint(bool is_multimodal) {
   ScopedContiguousInputBuffer contiguous_input_buffer(/*enabled=*/false);
-  Input source;
+  ForwardInput source(is_multimodal);
   source.sampling_params.logits_indices() =
       torch::tensor({0, 1}, torch::kInt32);
   source.sampling_params.do_sample() =
@@ -738,7 +718,7 @@ void expect_packed_sample_count_hint() {
   ASSERT_TRUE(source.to_packed_proto(&packed));
   ASSERT_TRUE(packed.has_sample_count());
   EXPECT_EQ(packed.sample_count(), 2);
-  Input lazy;
+  ForwardInput lazy;
   ASSERT_TRUE(lazy.from_packed_proto(packed));
   EXPECT_EQ(lazy.input_host_sample_count, 2);
   EXPECT_EQ(lazy.clone().input_host_sample_count, 2);
@@ -765,7 +745,7 @@ void expect_packed_sample_count_hint() {
   packed.clear_sample_count();
   ASSERT_TRUE(lazy.from_packed_proto(packed));
   EXPECT_EQ(lazy.input_host_sample_count, kUnknownPackedSampleCount);
-  Input unpacked;
+  ForwardInput unpacked;
   ASSERT_TRUE(detail::unpack_from_input_host_buffer(
       lazy,
       torch::Device(torch::kCPU),
@@ -774,7 +754,7 @@ void expect_packed_sample_count_hint() {
       /*materialize_device_buffer=*/false));
   EXPECT_EQ(unpacked.input_host_sample_count, 2);
 
-  Input empty;
+  ForwardInput empty;
   ASSERT_TRUE(empty.to_packed_proto(&packed));
   ASSERT_TRUE(lazy.from_packed_proto(packed));
   EXPECT_EQ(lazy.input_host_sample_count, 0);
@@ -783,10 +763,9 @@ void expect_packed_sample_count_hint() {
   EXPECT_FALSE(packed.has_sample_count());
 }
 
-template <typename Input>
-void expect_packed_sample_count_mismatch_rejected() {
+void expect_packed_sample_count_mismatch_rejected(bool is_multimodal) {
   ScopedContiguousInputBuffer contiguous_input_buffer(/*enabled=*/false);
-  Input source;
+  ForwardInput source(is_multimodal);
   source.sampling_params.logits_indices() =
       torch::tensor({0, 1}, torch::kInt32);
   source.sampling_params.do_sample() =
@@ -794,11 +773,11 @@ void expect_packed_sample_count_mismatch_rejected() {
   proto::PackedForwardInput packed;
   ASSERT_TRUE(source.to_packed_proto(&packed));
   packed.set_sample_count(1);
-  Input lazy;
+  ForwardInput lazy;
   ASSERT_TRUE(lazy.from_packed_proto(packed));
   EXPECT_DEATH(
       {
-        Input unpacked;
+        ForwardInput unpacked;
         detail::unpack_from_input_host_buffer(
             lazy,
             torch::Device(torch::kCPU),
@@ -810,14 +789,14 @@ void expect_packed_sample_count_mismatch_rejected() {
 }
 
 TEST(SharedMemoryShutdownTest, CancelsIdleReadsForEveryInputDomain) {
-  expect_input_read_cancellation<LlmForwardInput>("llm");
-  expect_input_read_cancellation<VlmForwardInput>("vlm");
+  expect_input_read_cancellation<ForwardInput>("llm");
+  expect_input_read_cancellation<ForwardInput>("vlm");
   expect_input_read_cancellation<DiTForwardInput>("dit");
 }
 
 TEST(BatchPackedInputTest, NativeDomainsRejectUnsupportedPackedSchemas) {
-  LlmForwardInput llm_source;
-  VlmForwardInput vlm_source;
+  ForwardInput llm_source;
+  ForwardInput vlm_source(/*is_multimodal=*/true);
   DiTForwardInput dit_source;
   std::vector<proto::PackedForwardInput> packed_inputs(3);
   ASSERT_TRUE(llm_source.to_packed_proto(&packed_inputs[0]));
@@ -833,8 +812,8 @@ TEST(BatchPackedInputTest, NativeDomainsRejectUnsupportedPackedSchemas) {
       payload[9] = '\0';
       proto::PackedForwardInput unsupported_input;
       unsupported_input.set_payload(std::move(payload));
-      LlmForwardInput llm_input;
-      VlmForwardInput vlm_input;
+      ForwardInput llm_input;
+      ForwardInput vlm_input(/*is_multimodal=*/true);
       DiTForwardInput dit_input;
       EXPECT_FALSE(llm_input.from_packed_proto(unsupported_input));
       EXPECT_FALSE(vlm_input.from_packed_proto(unsupported_input));
@@ -847,34 +826,52 @@ TEST(BatchPackedInputTest, NativeDomainsRejectUnsupportedPackedSchemas) {
 }
 
 TEST(BatchPackedInputTest, NativeVlmDecodeKeepsDomainWithoutVisionData) {
-  VlmForwardInput source;
+  ForwardInput source(/*is_multimodal=*/true);
   source.token_ids = torch::tensor({29}, torch::kInt32);
   source.positions = torch::tensor({9}, torch::kInt32);
   source.input_params.meta.batch_forward_type = BatchForwardType::DECODE;
   proto::PackedForwardInput payload;
   ASSERT_TRUE(source.to_packed_proto(&payload));
-  VlmForwardInput lazy_input;
+  ForwardInput lazy_input;
   ASSERT_TRUE(lazy_input.from_packed_proto(payload));
+  ASSERT_TRUE(lazy_input.has_multimodal());
   const auto prepared =
       lazy_input.to(torch::Device(torch::kCPU), torch::kFloat32);
   EXPECT_TRUE(prepared.input_params.meta.batch_forward_type.is_decode());
-  EXPECT_FALSE(prepared.input_params.multimodal.mm_data.valid());
+  EXPECT_FALSE(prepared.input_params.multimodal->mm_data.valid());
   EXPECT_TRUE(torch::equal(prepared.token_ids.cpu(), source.token_ids));
-  LlmForwardInput llm_input;
+  ForwardInput llm_input;
   DiTForwardInput dit_input;
-  EXPECT_FALSE(llm_input.from_packed_proto(payload));
+  ASSERT_TRUE(llm_input.from_packed_proto(payload));
+  EXPECT_TRUE(llm_input.has_multimodal());
   EXPECT_FALSE(dit_input.from_packed_proto(payload));
-  payload.mutable_payload()->at(10) = 1;
+  payload.mutable_payload()->at(10) = 3;
   EXPECT_FALSE(lazy_input.from_packed_proto(payload));
 }
 
+TEST(BatchPackedInputTest, PackedDecodeReplacesMultimodalIdentity) {
+  ScopedContiguousInputBuffer contiguous_input_buffer(/*enabled=*/true);
+  ForwardInput source;
+  source.token_ids = torch::tensor({7}, torch::kInt32);
+  source.positions = torch::tensor({3}, torch::kInt32);
+  source.input_params.meta.batch_forward_type = BatchForwardType::DECODE;
+  proto::PackedForwardInput payload;
+  ASSERT_TRUE(source.to_packed_proto(&payload));
+  ForwardInput decoded(/*is_multimodal=*/true);
+  ASSERT_TRUE(decoded.from_packed_proto(payload));
+  EXPECT_FALSE(decoded.has_multimodal());
+  const ForwardInput prepared =
+      decoded.to(torch::Device(torch::kCPU), torch::kFloat32);
+  EXPECT_FALSE(prepared.has_multimodal());
+  EXPECT_TRUE(prepared.token_ids.device().is_cpu());
+  EXPECT_TRUE(torch::equal(prepared.token_ids, source.token_ids));
+}
+
 TEST(BatchPackedInputTest, BorrowedExecutionViewUpdatesNativeMetadata) {
-  static_assert(!std::is_copy_constructible_v<LlmForwardInput>);
-  static_assert(!std::is_copy_constructible_v<VlmForwardInput>);
-  static_assert(!std::is_copy_constructible_v<LlmModelParams>);
-  static_assert(!std::is_copy_constructible_v<VlmModelParams>);
+  static_assert(!std::is_copy_constructible_v<ForwardInput>);
+  static_assert(!std::is_copy_constructible_v<ModelParams>);
   static_assert(!std::is_default_constructible_v<ModelParamsView>);
-  LlmModelParams owner;
+  ModelParams owner;
   owner.attention.host.kv_seq_lens = {2};
   ModelParamsView view(owner);
   EXPECT_EQ(view.attention.host.kv_seq_lens.data(),
@@ -966,21 +963,21 @@ TEST(BatchPackedInputTest, NativeDiTPackedProtoRejectsMalformedPayloads) {
 }  // namespace
 
 TEST(BatchPackedInputTest, LlmPackedSampleCountAvoidsMaterialization) {
-  expect_packed_sample_count_hint<LlmForwardInput>();
+  expect_packed_sample_count_hint(/*is_multimodal=*/false);
 }
 
 TEST(BatchPackedInputTest, VlmPackedSampleCountAvoidsMaterialization) {
-  expect_packed_sample_count_hint<VlmForwardInput>();
+  expect_packed_sample_count_hint(/*is_multimodal=*/true);
 }
 
 TEST(BatchPackedInputDeathTest, LlmPackedSampleCountMustMatchPayload) {
   GTEST_FLAG_SET(death_test_style, "threadsafe");
-  expect_packed_sample_count_mismatch_rejected<LlmForwardInput>();
+  expect_packed_sample_count_mismatch_rejected(/*is_multimodal=*/false);
 }
 
 TEST(BatchPackedInputDeathTest, VlmPackedSampleCountMustMatchPayload) {
   GTEST_FLAG_SET(death_test_style, "threadsafe");
-  expect_packed_sample_count_mismatch_rejected<VlmForwardInput>();
+  expect_packed_sample_count_mismatch_rejected(/*is_multimodal=*/true);
 }
 
 TEST(BatchPackedInputTest, PackedProtoLazyUnpackRestoresDoSample) {
@@ -1021,7 +1018,7 @@ TEST(BatchPackedInputTest, PackedProtoLazyUnpackRestoresDoSample) {
       sequences, budgets, {}, {}, 1, BatchForwardType::DECODE};
   ForwardInputBuilder builder(batch_input_data, nullptr);
 
-  LlmForwardInput input = builder.build_forward_input();
+  ForwardInput input = builder.build_forward_input();
   // A single temperature=1.0 sequence builds a uniform RANDOM batch, which
   // carries no do_sample (only mixed batches do); the packed roundtrip must
   // still restore the sampling mode and the per-sequence fields below.
@@ -1042,12 +1039,12 @@ TEST(BatchPackedInputTest, PackedProtoLazyUnpackRestoresDoSample) {
   proto::PackedForwardInput packed_input;
   ASSERT_TRUE(input.to_packed_proto(&packed_input));
 
-  LlmForwardInput lazy_input;
+  ForwardInput lazy_input;
   ASSERT_TRUE(lazy_input.from_packed_proto(packed_input));
   EXPECT_FALSE(lazy_input.sampling_params.logits_indices().defined());
   EXPECT_TRUE(lazy_input.runtime.input_host_buffer_has_layout);
 
-  LlmForwardInput unpacked_input;
+  ForwardInput unpacked_input;
   ASSERT_TRUE(detail::unpack_from_input_host_buffer(lazy_input,
                                                     torch::Device(torch::kCPU),
                                                     torch::kFloat32,
@@ -1076,7 +1073,7 @@ TEST(BatchPackedInputTest, PackedProtoLazyUnpackRestoresDoSample) {
 
 TEST(BatchPackedInputTest, PackedProtoRejectsLegacyTokenLayout) {
   ScopedContiguousInputBuffer contiguous_input_buffer(/*enabled=*/false);
-  LlmForwardInput input;
+  ForwardInput input;
   input.token_ids = torch::tensor({11, 23}, torch::kInt32);
   input.positions = torch::tensor({0, 1}, torch::kInt32);
   input.input_params.meta.num_sequences = 1;
@@ -1099,7 +1096,7 @@ TEST(BatchPackedInputTest, PackedProtoRejectsLegacyTokenLayout) {
   proto::PackedForwardInput legacy_input;
   legacy_input.set_payload(std::move(legacy_payload));
 
-  LlmForwardInput lazy_input;
+  ForwardInput lazy_input;
   EXPECT_FALSE(lazy_input.from_packed_proto(legacy_input));
   EXPECT_FALSE(lazy_input.runtime.input_host_buffer.defined());
 
@@ -1115,14 +1112,14 @@ TEST(BatchPackedInputTest, PackedTokenDecoderRejectsNativeDiTDomain) {
   proto::PackedForwardInput packed_input;
   ASSERT_TRUE(input.to_packed_proto(&packed_input));
 
-  LlmForwardInput token_input;
+  ForwardInput token_input;
   EXPECT_FALSE(token_input.from_packed_proto(packed_input));
   EXPECT_FALSE(token_input.runtime.input_host_buffer.defined());
 }
 
 TEST(BatchPackedInputTest, NativeVlmPackedCopyRetainsVisionAndMrope) {
   ScopedContiguousInputBuffer contiguous_input_buffer(/*enabled=*/false);
-  VlmForwardInput lazy_input;
+  ForwardInput lazy_input(/*is_multimodal=*/true);
   {
     auto source = make_vlm_transport_input();
     proto::PackedForwardInput payload;
@@ -1133,17 +1130,17 @@ TEST(BatchPackedInputTest, NativeVlmPackedCopyRetainsVisionAndMrope) {
   }
   ASSERT_TRUE(lazy_input.runtime.input_host_buffer_has_layout);
   auto copied_input = lazy_input.clone();
-  lazy_input = VlmForwardInput();
+  lazy_input = ForwardInput(/*is_multimodal=*/true);
   const auto prepared =
       copied_input.to(torch::Device(torch::kCPU), torch::kFloat32);
-  copied_input = VlmForwardInput();
+  copied_input = ForwardInput(/*is_multimodal=*/true);
   EXPECT_TRUE(prepared.runtime.device_tensors_ready);
   expect_vlm_transport_input(prepared);
 }
 
 TEST(BatchPackedInputTest, NativeVlmSharedMemoryRetainsVisionAfterOverwrite) {
   ScopedContiguousInputBuffer contiguous_input_buffer(/*enabled=*/false);
-  VlmForwardInput lazy_input;
+  ForwardInput lazy_input(/*is_multimodal=*/true);
   {
     const std::string shm_name =
         SharedMemoryTransport::create_unique_name("batch_test_native_vlm",
@@ -1163,7 +1160,7 @@ TEST(BatchPackedInputTest, NativeVlmSharedMemoryRetainsVisionAfterOverwrite) {
         torch::Device(torch::kCPU),
         InputDeviceMaterializationPolicy::DEFER_TO_WORKER_PREPARE);
     source.token_ids = torch::tensor({91, 92}, torch::kInt32);
-    source.input_params.multimodal.deep_stacks.clear();
+    source.input_params.multimodal->deep_stacks.clear();
     ASSERT_TRUE(writer.input_write(source));
   }
   const auto prepared =
@@ -1174,9 +1171,9 @@ TEST(BatchPackedInputTest, NativeVlmSharedMemoryRetainsVisionAfterOverwrite) {
 TEST(BatchPackedInputTest,
      SnapshotViewRetainsDomainAndIndependentHostMetadata) {
   const auto snapshot_view = [] {
-    VlmModelParams owner;
+    ModelParams owner(/*is_multimodal=*/true);
     owner.attention.host.kv_seq_lens = {2};
-    owner.multimodal.deep_stacks = {torch::tensor({1.0F, 3.0F})};
+    owner.multimodal->deep_stacks = {torch::tensor({1.0F, 3.0F})};
     ModelParamsView borrowed(owner);
     auto retained = borrowed.clone();
     borrowed.attention.host.kv_seq_lens[0] = 9;
@@ -1191,7 +1188,7 @@ TEST(BatchPackedInputTest,
 }
 
 TEST(BatchPackedInputTest, LlmModelInputTransferMovesSpecExecutionTensors) {
-  LlmModelParams owner;
+  ModelParams owner;
   ModelParamsView params(owner);
   const torch::Tensor values = torch::tensor({1, 2}, torch::kInt32);
   params.embedding.mtp_bootstrap_embeddings = values;
@@ -1254,6 +1251,7 @@ TEST(BatchPackedInputTest, VlmDraftConversionExcludesTargetOnlyState) {
       torch::tensor({17}, torch::kInt32);
   target.input_params.linear_state_validity_mask = {0};
   auto draft = make_llm_draft_input(target);
+  EXPECT_FALSE(draft.has_multimodal());
   EXPECT_TRUE(torch::equal(draft.token_ids, target.token_ids));
   EXPECT_TRUE(torch::equal(draft.positions, target.positions));
   EXPECT_TRUE(draft.input_params.embedding.linear_state_ids.empty());
@@ -1280,7 +1278,7 @@ TEST(BatchPackedInputTest, SharedVlmDraftRetainsFinalFullPageMetadata) {
   attention.device.shared_full_block_table = table;
   attention.device.shared_full_slot_mapping = slots;
   attention.host.shared_full_read_padding_page = 17;
-  const LlmForwardInput shared =
+  const ForwardInput shared =
       make_llm_draft_input(target, /*shared_full_cache=*/true);
   EXPECT_TRUE(torch::equal(
       shared.input_params.attention.host.shared_full_block_table, table));
@@ -1292,7 +1290,7 @@ TEST(BatchPackedInputTest, SharedVlmDraftRetainsFinalFullPageMetadata) {
       shared.input_params.attention.device.shared_full_slot_mapping, slots));
   EXPECT_EQ(shared.input_params.attention.host.shared_full_read_padding_page,
             17);
-  const LlmForwardInput independent = make_llm_draft_input(target);
+  const ForwardInput independent = make_llm_draft_input(target);
   EXPECT_FALSE(independent.input_params.attention.host.shared_full_block_table
                    .defined());
   EXPECT_FALSE(independent.input_params.attention.device
@@ -1301,7 +1299,7 @@ TEST(BatchPackedInputTest, SharedVlmDraftRetainsFinalFullPageMetadata) {
 
 TEST(BatchPackedInputTest, NativeVlmReadyCopyRetainsRuntimeLifetime) {
   ScopedContiguousInputBuffer contiguous_input_buffer(/*enabled=*/false);
-  VlmForwardInput prepared;
+  ForwardInput prepared(/*is_multimodal=*/true);
   {
     auto source = make_vlm_transport_input();
     source.runtime.retained_device_tensors = {
@@ -1311,7 +1309,7 @@ TEST(BatchPackedInputTest, NativeVlmReadyCopyRetainsRuntimeLifetime) {
   }
   const auto ready_copy =
       prepared.to(torch::Device(torch::kCPU), torch::kFloat32);
-  prepared = VlmForwardInput();
+  prepared = ForwardInput(/*is_multimodal=*/true);
   EXPECT_EQ(ready_copy.runtime.kv_slot_layout,
             KvSlotLayout::NPU_CP_RECOVERED_PHYSICAL);
   ASSERT_EQ(ready_copy.runtime.retained_device_tensors.size(), 1u);
@@ -1557,7 +1555,7 @@ TEST(BatchPackedInputTest, PackedProtoLazyToPreservesJsonMetadata) {
   const BatchInputData batch_input_data{
       sequences, allowed_max_tokens, {}, {}, 2, BatchForwardType::DECODE};
   ForwardInputBuilder builder(batch_input_data, nullptr);
-  LlmForwardInput input = builder.build_forward_input();
+  ForwardInput input = builder.build_forward_input();
 
   JsonObjectGrammar grammar({"{", "}", "stop"}, /*stop_token_ids=*/{2});
   JsonObjectGrammarState state = grammar.initial_state();
@@ -1569,12 +1567,12 @@ TEST(BatchPackedInputTest, PackedProtoLazyToPreservesJsonMetadata) {
   proto::PackedForwardInput packed_input;
   ASSERT_TRUE(input.to_packed_proto(&packed_input));
 
-  LlmForwardInput lazy_input;
+  ForwardInput lazy_input;
   ASSERT_TRUE(lazy_input.from_packed_proto(packed_input));
   EXPECT_TRUE(lazy_input.runtime.input_host_buffer_has_layout);
   EXPECT_TRUE(lazy_input.json_object_state_snapshots.empty());
 
-  const LlmForwardInput materialized_input =
+  const ForwardInput materialized_input =
       lazy_input.to(torch::Device(torch::kCPU), torch::kFloat32);
   ASSERT_EQ(materialized_input.json_object_state_snapshots.size(), 1u);
   EXPECT_EQ(materialized_input.json_object_state_snapshots[0].token_ids,

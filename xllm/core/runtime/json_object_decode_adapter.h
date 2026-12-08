@@ -23,35 +23,27 @@ limitations under the License.
 namespace xllm {
 
 class ForwardOutput;
-class LlmForwardInput;
+class ForwardInput;
 class Stream;
-class VlmForwardInput;
 
 // Adapts prior runtime output to JSON constraints and makes failed rows safe
 // before decode tokens are replaced or rebuilt.
 class JsonObjectDecodeAdapter final {
  public:
-  static void prepare(LlmForwardInput& input,
-                      const ForwardOutput& prior_output,
-                      const std::vector<std::string>& prior_sample_sequence_ids,
-                      const torch::Device& device,
-                      Stream& compute_stream);
-  static void prepare(VlmForwardInput& input,
+  static void prepare(ForwardInput& input,
                       const ForwardOutput& prior_output,
                       const std::vector<std::string>& prior_sample_sequence_ids,
                       const torch::Device& device,
                       Stream& compute_stream);
 
  private:
-  template <typename Input>
   static void advance_constraints(
-      Input& input,
+      ForwardInput& input,
       const ForwardOutput& prior_output,
       const std::vector<std::string>& prior_sample_sequence_ids,
       const torch::Device& device,
       Stream& compute_stream);
-  template <typename Input>
-  static void sanitize_error_inputs(Input& input);
+  static void sanitize_error_inputs(ForwardInput& input);
 };
 
 }  // namespace xllm

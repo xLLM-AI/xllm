@@ -197,7 +197,7 @@ class MluGraphExecutorTest : public ::testing::Test {
     rebuild_impl();
   }
 
-  LlmForwardInput prepare_inputs(int32_t batch_size, uint64_t seed) {
+  ForwardInput prepare_inputs(int32_t batch_size, uint64_t seed) {
     Device device(tensor_options_.device());
     device.set_seed(seed);
     const int64_t max_seq_len = model_args_.max_position_embeddings();
@@ -218,7 +218,7 @@ class MluGraphExecutorTest : public ::testing::Test {
     auto input_embedding =
         torch::randn({batch_size, model_args_.hidden_size()}, tensor_options_) *
         0.1;
-    LlmModelParams input_params;
+    ModelParams input_params;
     input_params.meta.batch_forward_type = BatchForwardType::DECODE;
     input_params.meta.num_sequences = batch_size;
     input_params.meta.kv_max_seq_len = 1;
@@ -234,7 +234,7 @@ class MluGraphExecutorTest : public ::testing::Test {
     input_params.embedding.input_embedding = input_embedding;
 
     kv_caches_.resize(batch_size);
-    LlmForwardInput input;
+    ForwardInput input;
     input.token_ids = token_ids;
     input.positions = positions;
     input.input_params = std::move(input_params);
@@ -625,7 +625,7 @@ TEST_F(MluGraphExecutorTest, LinearStatePaddingTailUsesPaddingId) {
   ::xllm::mlu::GraphPersistentParam param(
       model_args_, tensor_options_.device(), options_);
 
-  LlmForwardInput first_input = prepare_inputs(/*batch_size=*/4, /*seed=*/83);
+  ForwardInput first_input = prepare_inputs(/*batch_size=*/4, /*seed=*/83);
   first_input.input_params.embedding.linear_state_ids = {10, 20, 30, 40};
   first_input.input_params.embedding.linear_state_indices =
       torch::tensor(first_input.input_params.embedding.linear_state_ids,
@@ -644,7 +644,7 @@ TEST_F(MluGraphExecutorTest, LinearStatePaddingTailUsesPaddingId) {
                             graph_params,
                             first_plan);
 
-  LlmForwardInput second_input = prepare_inputs(/*batch_size=*/3, /*seed=*/89);
+  ForwardInput second_input = prepare_inputs(/*batch_size=*/3, /*seed=*/89);
   second_input.input_params.embedding.linear_state_ids = {11, 21, 31};
   second_input.input_params.embedding.linear_state_indices =
       torch::tensor(second_input.input_params.embedding.linear_state_ids,

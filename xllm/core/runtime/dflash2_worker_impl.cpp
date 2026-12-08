@@ -29,18 +29,16 @@ limitations under the License.
 #include "core/framework/sampling/sampling_params.h"
 #include "core/framework/speculative/rejection_sampler.h"
 #include "core/util/tensor_helper.h"
+#include "runtime/forward_params.h"
 #include "runtime/llm_worker_impl.h"
-#include "runtime/vlm_forward_params.h"
 #include "util/timer.h"
 
 namespace xllm {
 
-template <typename TargetInput>
-bool DFlash2WorkerImpl<TargetInput>::init_model(
-    const std::string& model_weights_path,
-    int32_t random_seed,
-    MasterStatus master_status) {
-  const bool result = DFlashWorkerImpl<TargetInput>::init_model(
+bool DFlash2WorkerImpl::init_model(const std::string& model_weights_path,
+                                   int32_t random_seed,
+                                   MasterStatus master_status) {
+  const bool result = DFlashWorkerImpl::init_model(
       model_weights_path, random_seed, master_status);
   if (result && draft_impl_->get_status() == WorkerImpl::Status::LOADED) {
     CHECK(!target_is_hybrid_recurrent_ || impl_->options().enable_graph())
@@ -58,11 +56,10 @@ bool DFlash2WorkerImpl<TargetInput>::init_model(
   return result;
 }
 
-template <typename TargetInput>
-std::optional<ForwardOutput>
-DFlash2WorkerImpl<TargetInput>::run_draft_and_verify(const TargetInput& input) {
-  TargetInput validate_input;
-  LlmForwardInput draft_forward_input;
+std::optional<ForwardOutput> DFlash2WorkerImpl::run_draft_and_verify(
+    const ForwardInput& input) {
+  ForwardInput validate_input;
+  ForwardInput draft_forward_input;
   torch::Tensor draft_token_ids;
   torch::Tensor draft_logprobs;
   torch::Tensor draft_token_logprobs;
@@ -165,7 +162,7 @@ DFlash2WorkerImpl<TargetInput>::run_draft_and_verify(const TargetInput& input) {
     COUNTER_ADD(speculative_execution_latency_seconds_draft,
                 draft_timer.elapsed_seconds());
   }
-  TargetInput target_forward_input;
+  ForwardInput target_forward_input;
   auto target =
       run_target_forward(draft_token_ids, validate_input, target_forward_input);
   Timer validation_timer;
@@ -201,8 +198,5 @@ DFlash2WorkerImpl<TargetInput>::run_draft_and_verify(const TargetInput& input) {
               validation_timer.elapsed_seconds());
   return finalize_verify(input, std::move(target), std::move(sample));
 }
-
-template class DFlash2WorkerImpl<LlmForwardInput>;
-template class DFlash2WorkerImpl<VlmForwardInput>;
 
 }  // namespace xllm

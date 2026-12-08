@@ -31,7 +31,7 @@ limitations under the License.
 #include "framework/batch/batch_group.h"
 #include "framework/tokenizer/tokenizer.h"
 #include "framework/tokenizer/tokenizer_args.h"
-#include "runtime/vlm_forward_params.h"
+#include "runtime/forward_params.h"
 
 namespace xllm {
 
@@ -107,7 +107,7 @@ class VLMEngine : public Engine {
   std::shared_ptr<DistributedWorkerManager> distributed_worker_manager_ =
       nullptr;
 
-  std::unique_ptr<ForwardInputFactory<VlmForwardInput>> forward_input_factory_;
+  std::unique_ptr<ForwardInputFactory> forward_input_factory_;
   std::unique_ptr<EplbController> eplb_controller_;
   std::mutex profile_mutex_;
   int64_t initial_weight_reservation_bytes_ = 0;

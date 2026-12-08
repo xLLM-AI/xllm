@@ -57,10 +57,9 @@ constexpr const char* PROMPT_TEMPLATE_ENCODE_PREFIX =
 constexpr const char* PROMPT_TEMPLATE_ENCODE_SUFFIX =
     "<|im_end|>\n<|im_start|>assistant\n";
 
-inline VlmModelParams build_longcat_prefill_params(
-    const torch::Tensor& positions,
-    const torch::Device& device) {
-  VlmModelParams params;
+inline ModelParams build_longcat_prefill_params(const torch::Tensor& positions,
+                                                const torch::Device& device) {
+  ModelParams params(/*is_multimodal=*/true);
   const int64_t seq_len = positions.dim() == 1 || positions.dim() == 2
                               ? positions.size(/*dim=*/-1)
                               : positions.numel();
@@ -567,7 +566,7 @@ class LongCatImagePipelineImpl : public torch::nn::Module {
     const auto& text_encoder_args = context_.get_model_args("text_encoder");
     std::vector<KVCache> kv_caches(text_encoder_args.n_layers());
 
-    VlmModelParams input_params =
+    ModelParams input_params =
         build_longcat_input_params(tokens_flat, positions_2d, attention_mask);
     auto model_output = text_encoder_->forward(
         tokens_flat, positions_2d, kv_caches, ModelParamsView(input_params));
@@ -647,12 +646,11 @@ class LongCatImagePipelineImpl : public torch::nn::Module {
   std::string prompt_template_encode_prefix_;
   std::string prompt_template_encode_suffix_;
 
-  // Build VlmModelParams for LongCat-Image text encoding
-  VlmModelParams build_longcat_input_params(
-      const torch::Tensor& tokens,
-      const torch::Tensor& positions,
-      const torch::Tensor& attention_mask) {
-    VlmModelParams params =
+  // Build ModelParams for LongCat-Image text encoding
+  ModelParams build_longcat_input_params(const torch::Tensor& tokens,
+                                         const torch::Tensor& positions,
+                                         const torch::Tensor& attention_mask) {
+    ModelParams params =
         build_longcat_prefill_params(positions, tokens.device());
 
     // Let Qwen2_5_VL build multimodal-aware embeddings from tokens and params.

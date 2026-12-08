@@ -19,7 +19,7 @@ limitations under the License.
 
 #include "core/framework/config/execution_config.h"
 #include "core/platform/stream.h"
-#include "core/runtime/vlm_forward_params.h"
+#include "core/runtime/forward_params.h"
 
 namespace xllm {
 SharedMemoryTransport::SharedMemoryTransport(const std::string& name,
@@ -84,27 +84,13 @@ bool SharedMemoryTransport::input_write(const DiTForwardInput& input) {
   return true;
 }
 
-bool SharedMemoryTransport::can_write_input(const LlmForwardInput& input,
+bool SharedMemoryTransport::can_write_input(const ForwardInput& input,
                                             size_t segment_size) {
   return segment_size >= sizeof(ControlMetadata) &&
          PackedForwardCodec::can_write_input(
              input, segment_size - sizeof(ControlMetadata));
 }
-bool SharedMemoryTransport::input_write(const LlmForwardInput& input) {
-  if (!codec().input_write(input)) {
-    return false;
-  }
-  publish();
-  return true;
-}
-
-bool SharedMemoryTransport::can_write_input(const VlmForwardInput& input,
-                                            size_t segment_size) {
-  return segment_size >= sizeof(ControlMetadata) &&
-         PackedForwardCodec::can_write_input(
-             input, segment_size - sizeof(ControlMetadata));
-}
-bool SharedMemoryTransport::input_write(const VlmForwardInput& input) {
+bool SharedMemoryTransport::input_write(const ForwardInput& input) {
   if (!codec().input_write(input)) {
     return false;
   }
@@ -117,14 +103,7 @@ bool SharedMemoryTransport::input_read(DiTForwardInput& input) {
 }
 
 bool SharedMemoryTransport::input_read(
-    LlmForwardInput& input,
-    const torch::Device& device,
-    InputDeviceMaterializationPolicy policy) {
-  return wait_for_input() && codec().input_read(input, device, policy);
-}
-
-bool SharedMemoryTransport::input_read(
-    VlmForwardInput& input,
+    ForwardInput& input,
     const torch::Device& device,
     InputDeviceMaterializationPolicy policy) {
   return wait_for_input() && codec().input_read(input, device, policy);

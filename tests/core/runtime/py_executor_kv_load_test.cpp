@@ -173,7 +173,7 @@ patch.__enter__()
       for (bool graph : {false, true}) {
         ready.zero_();
         auto load = std::make_shared<TestLoadSynchronizer>(ready);
-        LlmModelParams storage;
+        ModelParams storage;
         storage.attn_metadata = std::make_shared<layer::AttentionMetadata>();
         storage.attn_metadata->batch_forward_type = BatchForwardType::PREFILL;
         storage.parallel.layer_wise_load_synchronizer = load;

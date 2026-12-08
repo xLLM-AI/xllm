@@ -31,7 +31,6 @@ limitations under the License.
 #include "core/framework/multimodal/mm_data.h"
 #include "core/framework/request/sequence.h"
 #include "core/runtime/forward_params.h"
-#include "core/runtime/vlm_forward_params.h"
 #include "core/util/threadpool.h"
 
 namespace xllm {
@@ -47,8 +46,7 @@ class ForwardInputBuilder final {
                       ThreadPool* thread_pool = nullptr,
                       SharedKVMappingTracker* mapping_tracker = nullptr);
 
-  template <typename Input = LlmForwardInput>
-  Input build_forward_input();
+  ForwardInput build_forward_input();
 
  private:
   // Core building methods
@@ -122,7 +120,7 @@ class ForwardInputBuilder final {
                            uint32_t q_seq_len,
                            BuilderState& state);
 
-  // Input data
+  // ForwardInput data
   const std::vector<Sequence*>& sequences_;
   const std::vector<uint32_t>& allowed_max_tokens_;
   const std::vector<torch::Tensor>& input_embeddings_vec_;

@@ -23,7 +23,7 @@ limitations under the License.
 
 namespace xllm {
 class Stream;
-class VlmForwardInput;
+class ForwardInput;
 
 enum class InputDeviceMaterializationPolicy : int8_t {
   MATERIALIZE_ON_READ = 0,
@@ -39,18 +39,16 @@ class PackedForwardCodec final {
                               Stream* stream = nullptr)
       : data_(data), capacity_(capacity < 0 ? 0 : capacity), stream_(stream) {}
 
-  static bool can_write_input(const LlmForwardInput& input, size_t capacity);
-  static bool can_write_input(const VlmForwardInput& input, size_t capacity);
+  static bool can_write_input(const ForwardInput& input, size_t capacity);
+
   static bool can_write_input(const DiTForwardInput& input, size_t capacity);
-  bool input_write(const LlmForwardInput& input);
-  bool input_write(const VlmForwardInput& input);
+  bool input_write(const ForwardInput& input);
+
   bool input_write(const DiTForwardInput& input);
-  bool input_read(LlmForwardInput& input,
+  bool input_read(ForwardInput& input,
                   const torch::Device& device,
                   InputDeviceMaterializationPolicy policy);
-  bool input_read(VlmForwardInput& input,
-                  const torch::Device& device,
-                  InputDeviceMaterializationPolicy policy);
+
   bool input_read(DiTForwardInput& input);
   bool write_token_output(const ForwardOutput& output,
                           const std::vector<SpeculativeTokenStats>& stats,
@@ -60,10 +58,8 @@ class PackedForwardCodec final {
   bool dit_output_read(RawForwardOutput& output);
 
  private:
-  template <typename Input>
-  bool write_token_input(const Input& input);
-  template <typename Input>
-  bool read_token_input(Input& input,
+  bool write_token_input(const ForwardInput& input);
+  bool read_token_input(ForwardInput& input,
                         const torch::Device& device,
                         InputDeviceMaterializationPolicy policy);
   void* base_address() const { return data_; }

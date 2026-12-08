@@ -247,7 +247,7 @@ class FakeAttnCausalLM final : public CausalLM {
 };
 
 ModelParamsView MakeDecodeParams(const torch::Device& device) {
-  LlmModelParams p_owner;
+  ModelParams p_owner;
   ModelParamsView p(p_owner);
   p.meta.batch_forward_type = BatchForwardType::DECODE;
   p.meta.num_sequences = 1;
@@ -277,7 +277,7 @@ ModelParamsView MakeBatchDecodeParams(const torch::Device& device,
                                       int32_t num_sequences) {
   CHECK_GT(num_sequences, 0);
 
-  LlmModelParams p_owner;
+  ModelParams p_owner;
   ModelParamsView p(p_owner);
   p.meta.batch_forward_type = BatchForwardType::DECODE;
   p.meta.num_sequences = num_sequences;
@@ -307,7 +307,7 @@ ModelParamsView MakePrefillParams(const torch::Device& device,
                                   int32_t num_tokens) {
   CHECK_GT(num_tokens, 0);
 
-  LlmModelParams p_owner;
+  ModelParams p_owner;
   ModelParamsView p(p_owner);
   p.meta.batch_forward_type = BatchForwardType::PREFILL;
   p.meta.num_sequences = 1;
@@ -390,7 +390,7 @@ runtime::Options make_test_runtime_options(int64_t max_seqs_per_batch) {
 }
 
 ModelParamsView make_multi_sequence_decode_params(const torch::Device& device) {
-  LlmModelParams p_owner;
+  ModelParams p_owner;
   ModelParamsView p(p_owner);
   p.meta.batch_forward_type = BatchForwardType::DECODE;
   p.meta.num_sequences = 2;

@@ -20,7 +20,6 @@ cc_library(
     forward_params.h
     forward_runtime_state.h
     dit_forward_params.h
-    vlm_forward_params.h
     executor.h
     json_object_decode_adapter.h
     decode_input_placeholders.h

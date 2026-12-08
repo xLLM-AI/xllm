@@ -128,7 +128,7 @@ TEST(VlmExecutorImplTest, ExecutorSelectionFollowsModelContext) {
                                    /*process_group=*/nullptr);
   const torch::Tensor tokens = torch::tensor({1, 2}, torch::kInt32);
   const torch::Tensor positions = torch::tensor({3, 4}, torch::kInt32);
-  VlmModelParams params;
+  ModelParams params(/*is_multimodal=*/true);
   ModelParamsView view(params);
   std::vector<KVCache> caches;
   for (const std::string implementation : {"native", "python", "py", ""}) {
@@ -187,7 +187,7 @@ TEST(VlmExecutorImplTest, RoutingUsesIndependentInstanceGraphModes) {
       torch::tensor({{10, 20, 30}, {40, 50, 60}, {70, 80, 90}}, torch::kInt32);
   const torch::Tensor expected =
       torch::tensor({11, 22, 33}, torch::kInt32).unsqueeze(/*dim=*/1);
-  VlmModelParams params;
+  ModelParams params(/*is_multimodal=*/true);
   params.meta.batch_forward_type = BatchForwardType::DECODE;
   params.meta.q_max_seq_len = 1;
   params.meta.num_sequences = 3;
@@ -232,7 +232,7 @@ TEST(VlmExecutorImplTest, RoutingUsesIndependentInstanceGraphModes) {
     EXPECT_EQ(model.encoder_calls, 0);
     EXPECT_EQ(model.embedding_calls, 0);
 
-    VlmModelParams prefill_params;
+    ModelParams prefill_params(/*is_multimodal=*/true);
     prefill_params.meta.batch_forward_type = BatchForwardType::PREFILL;
     prefill_params.meta.num_sequences = 1;
     prefill_params.meta.q_max_seq_len = 3;

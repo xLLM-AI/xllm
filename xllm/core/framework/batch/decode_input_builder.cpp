@@ -23,13 +23,11 @@ limitations under the License.
 #include "core/framework/model/model_input_types.h"
 #include "core/framework/model/seq_lens.h"
 #include "core/runtime/forward_params.h"
-#include "core/runtime/vlm_forward_params.h"
 #include "core/util/tensor_helper.h"
 
 namespace xllm {
 
-template <typename Input>
-DecodeBatchContext make_decode_batch_context(const Input& input) {
+DecodeBatchContext make_decode_batch_context(const ForwardInput& input) {
   DecodeBatchContext ctx;
   ctx.num_requests = input.input_params.meta.num_sequences;
   // A built execution batch keeps {0} even when it contains no requests.
@@ -264,8 +262,7 @@ std::pair<int32_t, int32_t> resolve_token_with_position_offset(
   return {token_id, position_offset};
 }
 
-template <typename Input>
-void set_token_position_tensors(Input& input,
+void set_token_position_tensors(ForwardInput& input,
                                 const std::vector<int32_t>& token_ids,
                                 const std::vector<int32_t>& positions) {
   input.runtime.device_tensors_ready = false;
@@ -280,18 +277,7 @@ void set_token_position_tensors(Input& input,
   input.runtime.device_tensors_ready = true;
 }
 
-template void set_token_position_tensors(LlmForwardInput&,
-                                         const std::vector<int32_t>&,
-                                         const std::vector<int32_t>&);
-template void set_token_position_tensors(VlmForwardInput&,
-                                         const std::vector<int32_t>&,
-                                         const std::vector<int32_t>&);
-
-template DecodeBatchContext make_decode_batch_context(const LlmForwardInput&);
-template DecodeBatchContext make_decode_batch_context(const VlmForwardInput&);
-
-template <typename Input>
-DecodeBuildBuffers expand_decode_inputs(const Input& input,
+DecodeBuildBuffers expand_decode_inputs(const ForwardInput& input,
                                         int32_t num_decode_tokens_per_req,
                                         int32_t block_size,
                                         bool retain_query_blocks,
@@ -336,17 +322,6 @@ DecodeBuildBuffers expand_decode_inputs(const Input& input,
   }
   return buf;
 }
-
-template DecodeBuildBuffers expand_decode_inputs(const LlmForwardInput&,
-                                                 int32_t,
-                                                 int32_t,
-                                                 bool,
-                                                 std::optional<int32_t>);
-template DecodeBuildBuffers expand_decode_inputs(const VlmForwardInput&,
-                                                 int32_t,
-                                                 int32_t,
-                                                 bool,
-                                                 std::optional<int32_t>);
 
 template <typename Params>
 void build_decode_metadata(Params& input_params, DecodeBuildBuffers& buf) {
@@ -404,23 +379,14 @@ void build_decode_metadata(Params& input_params, DecodeBuildBuffers& buf) {
   }
 }
 
-template void build_decode_metadata(LlmModelParams&, DecodeBuildBuffers&);
-template void build_decode_metadata(VlmModelParams&, DecodeBuildBuffers&);
+template void build_decode_metadata(ModelParams&, DecodeBuildBuffers&);
 
-template <typename Input>
-void build_decode_input(Input& input,
+void build_decode_input(ForwardInput& input,
                         DecodeBuildBuffers& buf,
                         const torch::Device& target_device) {
   set_token_position_tensors(input, buf.out_token_ids, buf.out_positions);
   build_decode_metadata(input.input_params, buf);
   input.input_params.attention.rebuild_device_buffer(target_device);
 }
-
-template void build_decode_input(LlmForwardInput&,
-                                 DecodeBuildBuffers&,
-                                 const torch::Device&);
-template void build_decode_input(VlmForwardInput&,
-                                 DecodeBuildBuffers&,
-                                 const torch::Device&);
 
 }  // namespace xllm

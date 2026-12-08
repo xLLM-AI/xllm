@@ -15,28 +15,39 @@ limitations under the License.
 
 #pragma once
 
-#include <utility>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <vector>
 
 #include "core/framework/model/domain_attention_input.h"
 #include "core/util/tensor_helper.h"
 
 namespace xllm {
 
-class LlmModelParams final {
+class ModelParams final {
  public:
-  LlmModelParams() = default;
-  LlmModelParams& operator=(const LlmModelParams&) = delete;
-  LlmModelParams(LlmModelParams&&) = default;
-  LlmModelParams& operator=(LlmModelParams&&) = default;
+  ModelParams() = default;
+  explicit ModelParams(bool is_multimodal) {
+    if (is_multimodal) {
+      multimodal.emplace();
+    }
+  }
+  ModelParams& operator=(const ModelParams&) = delete;
+  ModelParams(ModelParams&&) = default;
+  ModelParams& operator=(ModelParams&&) = default;
 
-  LlmModelParams clone() const { return *this; }
+  ModelParams clone() const { return *this; }
 
-  LlmModelParams to(const torch::Device& device) const {
-    LlmModelParams params;
+  ModelParams to(const torch::Device& device) const {
+    ModelParams params;
     params.meta = meta;
     params.attention = attention.to(device);
     params.embedding = embedding.to(device);
     params.parallel = parallel.to(device);
+    if (multimodal.has_value()) {
+      params.multimodal = multimodal->to(device);
+    }
     params.expert = expert.to(device);
     params.graph = graph.to(device);
     params.linear_state_validity_mask = linear_state_validity_mask;
@@ -66,9 +77,11 @@ class LlmModelParams final {
   }
 
   BatchInputMeta meta;
-  LlmAttentionInput attention;
+  AttentionInput attention;
   EmbeddingInput embedding;
   ParallelInput parallel;
+  // Presence identifies a VLM, including decode steps without visual data.
+  std::optional<VlmVisionInput> multimodal;
   ExpertInput expert;
   GraphInput graph;
   std::vector<torch::Tensor> multi_block_tables;
@@ -81,7 +94,7 @@ class LlmModelParams final {
   bool enable_graph = false;
 
  private:
-  LlmModelParams(const LlmModelParams&) = default;
+  ModelParams(const ModelParams&) = default;
 };
 
 }  // namespace xllm

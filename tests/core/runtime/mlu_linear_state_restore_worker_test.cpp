@@ -55,7 +55,7 @@ class LinearStateRestoreWorker final : public WorkerImpl {
 
   bool init_model(ModelContext& /*context*/) override { return true; }
 
-  std::optional<ForwardOutput> step(const LlmForwardInput& /*input*/) override {
+  std::optional<ForwardOutput> step(const ForwardInput& /*input*/) override {
     return std::nullopt;
   }
 
@@ -157,14 +157,14 @@ class OverlapLinearStateRestoreWorker final : public LLMWorkerImpl {
     }
   }
 
-  std::optional<ForwardOutput> run_overlap_forward(const LlmForwardInput& input,
+  std::optional<ForwardOutput> run_overlap_forward(const ForwardInput& input,
                                                    int64_t destination_slot) {
     forward_destination_slot_ = destination_slot;
     return step_for_schedule_overlap(input);
   }
 
   std::optional<ForwardOutput> execute_no_sync_on_stream(
-      const LlmForwardInput& /*input*/,
+      const ForwardInput& /*input*/,
       Stream& compute_stream,
       ForwardCompletion completion,
       const std::function<void()>& prepare_sampling = {}) override {
@@ -249,7 +249,7 @@ TEST(MluLinearStateRestoreWorkerTest,
       LinearAttentionKVCacheTensors{second.conv, second.ssm});
   worker.set_kv_caches(std::move(kv_caches));
 
-  LlmForwardInput input;
+  ForwardInput input;
   input.token_ids = torch::ones(
       {4}, torch::TensorOptions().dtype(torch::kInt32).device(device));
   input.positions = torch::zeros_like(input.token_ids);
@@ -268,7 +268,7 @@ TEST(MluLinearStateRestoreWorkerTest,
   // before the worker restores them on its separate preparation stream.
   Device(device).synchronize_default_stream();
   input.runtime.metadata_ready_event = model_stream->record_event();
-  LlmForwardInput processed_input;
+  ForwardInput processed_input;
   worker.prepare_work_before_execute(input, processed_input);
   ASSERT_NE(processed_input.runtime.metadata_ready_event, nullptr);
   ASSERT_TRUE(
@@ -314,7 +314,7 @@ TEST(MluLinearStateRestoreWorkerTest,
   kv_caches.emplace_back(LinearAttentionKVCacheTensors{cache.conv, cache.ssm});
   worker.set_kv_caches(std::move(kv_caches));
 
-  LlmForwardInput input;
+  ForwardInput input;
   input.token_ids = torch::ones(
       {6}, torch::TensorOptions().dtype(torch::kInt32).device(device));
   input.positions = torch::zeros_like(input.token_ids);
@@ -328,7 +328,7 @@ TEST(MluLinearStateRestoreWorkerTest,
   Device xllm_device(device);
   input.runtime.metadata_ready_event =
       xllm_device.current_stream()->record_event();
-  LlmForwardInput processed_input;
+  ForwardInput processed_input;
   worker.prepare_work_before_execute(input, processed_input);
 
   EXPECT_EQ(processed_input.input_params.linear_state_validity_mask,
@@ -392,7 +392,7 @@ TEST(MluLinearStateRestoreWorkerTest,
       LinearAttentionKVCacheTensors{second.conv, second.ssm});
   worker.set_kv_caches(std::move(kv_caches));
 
-  LlmForwardInput input;
+  ForwardInput input;
   input.input_params.meta.batch_id = 43;
   input.input_params.embedding.linear_state_ids = {1, 2, 3, 5};
   input.input_params.embedding.linear_state_read_ids = {

@@ -29,7 +29,7 @@ namespace xllm::layer {
 namespace {
 
 ModelParamsView make_params() {
-  LlmModelParams params_owner;
+  ModelParams params_owner;
   ModelParamsView params(params_owner);
   params.meta.batch_forward_type = BatchForwardType::PREFILL;
   params.meta.num_sequences = 3;
@@ -226,7 +226,7 @@ TEST(AttentionMetadataBuilderTest, IgnoresTransportIdsWithoutLinearStateOps) {
 }
 
 TEST(AttentionMetadataBuilderTest, MaterializesColdMaskForDummyShard) {
-  LlmModelParams params_owner;
+  ModelParams params_owner;
   ModelParamsView params(params_owner);
   params.meta.batch_forward_type = BatchForwardType::CHUNKED_PREFILL;
   params.meta.num_sequences = 0;
@@ -258,7 +258,7 @@ TEST(AttentionMetadataBuilderTest, MaterializesColdMaskForDummyShard) {
 
 #if defined(USE_MUSA)
 TEST(AttentionMetadataBuilderTest, BuildsMusaMetadataWithCommonBuilder) {
-  LlmModelParams params_owner;
+  ModelParams params_owner;
   ModelParamsView params(params_owner);
   params.meta.batch_forward_type = BatchForwardType::DECODE;
   params.meta.num_sequences = 2;

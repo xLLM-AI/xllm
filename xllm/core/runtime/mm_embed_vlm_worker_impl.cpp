@@ -47,7 +47,7 @@ bool MMEmbedVLMWorkerImpl::init_model(ModelContext& context) {
 }
 
 std::optional<ForwardOutput> MMEmbedVLMWorkerImpl::step(
-    const VlmForwardInput& input) {
+    const ForwardInput& input) {
   torch::DeviceGuard device_guard(device_);
   auto ret = device_.synchronize_default_stream();
 
@@ -86,7 +86,8 @@ std::optional<ForwardOutput> MMEmbedVLMWorkerImpl::step(
   SampleOutput sample_output;
   // Group the flattened per-image embeddings by sequence, using each sequence's
   // image count from the host-side mm_data. Outer = sequence, inner = images.
-  const auto& mm_data_vec = input.input_params.multimodal.mm_data.mm_data_vec();
+  const auto& mm_data_vec =
+      input.input_params.multimodal->mm_data.mm_data_vec();
   sample_output.mm_embeddings.reserve(mm_data_vec.size());
   size_t image_idx = 0;
   for (const auto& seq_mm_data : mm_data_vec) {

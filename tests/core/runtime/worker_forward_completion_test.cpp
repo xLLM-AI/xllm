@@ -236,11 +236,10 @@ class PushTestWorker final : public Worker {
 
 enum class WorkerKind : int8_t { LLM, VLM };
 
-template <typename Input>
-class DFlashInputTestWorker final : public DFlashWorkerImpl<Input> {
+class DFlashInputTestWorker final : public DFlashWorkerImpl {
  public:
-  using DFlashWorkerImpl<Input>::DFlashWorkerImpl;
-  using DFlashWorkerImpl<Input>::prepare_target_input;
+  using DFlashWorkerImpl::DFlashWorkerImpl;
+  using DFlashWorkerImpl::prepare_target_input;
 
   void set_hybrid_target_context(ModelContext context) {
     context.set_model_impl("python");
@@ -251,10 +250,10 @@ class DFlashInputTestWorker final : public DFlashWorkerImpl<Input> {
 
 TEST(DFlashInputPaddingTest,
      IdleBlockTargetsRetainGraphCompatibleVerificationMetadata) {
-  const auto verify_padding = []<typename Input>(const std::string& algorithm,
-                                                 bool graph_enabled) {
-    const std::string backend =
-        std::is_same_v<Input, VlmForwardInput> ? "vlm" : "llm";
+  const auto verify_padding = [](const std::string& algorithm,
+                                 bool graph_enabled,
+                                 bool is_multimodal) {
+    const std::string backend = is_multimodal ? "vlm" : "llm";
     SCOPED_TRACE(backend);
     const torch::Device device(torch::kPrivateUse1, /*index=*/0);
     ParallelArgs parallel_args(
@@ -267,7 +266,11 @@ TEST(DFlashInputPaddingTest,
         .speculative_algorithm(algorithm)
         .num_speculative_tokens(7)
         .block_size(128);
-    DFlashInputTestWorker<Input> worker(parallel_args, device, options);
+    DFlashInputTestWorker worker(
+        parallel_args,
+        device,
+        options,
+        is_multimodal ? WorkerType::VLM : WorkerType::LLM);
     ModelArgs args;
     args.layer_types({"linear_attention", "full_attention"});
     worker.set_hybrid_target_context(
@@ -277,7 +280,7 @@ TEST(DFlashInputPaddingTest,
                      torch::TensorOptions().device(device)));
     for (const bool is_decode : {false, true}) {
       SCOPED_TRACE(is_decode ? "decode" : "prefill");
-      Input input;
+      ForwardInput input(is_multimodal);
       input.token_ids = torch::empty(
           {0}, torch::TensorOptions().dtype(torch::kInt32).device(device));
       input.positions = torch::empty_like(input.token_ids);
@@ -311,10 +314,8 @@ TEST(DFlashInputPaddingTest,
     SCOPED_TRACE(algorithm);
     for (const bool graph_enabled : {false, true}) {
       SCOPED_TRACE(graph_enabled ? "graph" : "eager");
-      verify_padding.template operator()<LlmForwardInput>(algorithm,
-                                                          graph_enabled);
-      verify_padding.template operator()<VlmForwardInput>(algorithm,
-                                                          graph_enabled);
+      verify_padding(algorithm, graph_enabled, /*is_multimodal=*/false);
+      verify_padding(algorithm, graph_enabled, /*is_multimodal=*/true);
     }
   }
 }
@@ -346,7 +347,7 @@ class WorkerForwardCompletionTest
         initialize_model(worker, parallel_args, device, backend, observation));
 
     auto owner_released = std::make_shared<std::atomic<bool>>(false);
-    Input input;
+    Input input(/*is_multimodal=*/backend == "vlm");
     {
       auto guard = stream->set_stream_guard();
       input.token_ids = torch::tensor(
@@ -422,7 +423,7 @@ class WorkerForwardCompletionTest
     ASSERT_TRUE(
         initialize_model(worker, parallel_args, device, backend, observation));
 
-    Input input;
+    Input input(/*is_multimodal=*/backend == "vlm");
     torch::Tensor prior_tokens;
     {
       auto guard = stream->set_stream_guard();
@@ -523,7 +524,7 @@ class WorkerForwardCompletionTest
         capacity, worker.context_.get_model_args(), /*world_size=*/1);
     ASSERT_TRUE(worker.allocate_registered_cache(shape, transfer));
     EXPECT_EQ(transfer->registered_layers(), 1);
-    Input input;
+    Input input(/*is_multimodal=*/backend == "vlm");
     {
       auto guard = stream->set_stream_guard();
       input.token_ids = torch::tensor(
@@ -573,7 +574,7 @@ class WorkerForwardCompletionTest
     auto observation = std::make_shared<ForwardObservation>();
     ASSERT_TRUE(
         initialize_model(worker, parallel_args, device, backend, observation));
-    Input input;
+    Input input(/*is_multimodal=*/backend == "vlm");
     {
       auto guard = stream->set_stream_guard();
       const auto integers =
@@ -666,62 +667,62 @@ class WorkerForwardCompletionTest
 
 TEST_P(WorkerForwardCompletionTest, HonorsCompletionAndRetainsInputOwners) {
   if (std::get<0>(GetParam()) == WorkerKind::LLM) {
-    verify_completion<LLMWorkerImpl, LlmForwardInput>("llm");
+    verify_completion<LLMWorkerImpl, ForwardInput>("llm");
   } else {
-    verify_completion<VLMWorkerImpl, VlmForwardInput>("vlm");
+    verify_completion<VLMWorkerImpl, ForwardInput>("vlm");
   }
 }
 
 TEST_P(WorkerForwardCompletionTest, PreparesSamplingAfterForwardAndLogits) {
   if (std::get<0>(GetParam()) == WorkerKind::LLM) {
-    verify_sampling_history<LLMWorkerImpl, LlmForwardInput>("llm");
+    verify_sampling_history<LLMWorkerImpl, ForwardInput>("llm");
   } else {
-    verify_sampling_history<VLMWorkerImpl, VlmForwardInput>("vlm");
+    verify_sampling_history<VLMWorkerImpl, ForwardInput>("vlm");
   }
 }
 
 TEST_P(WorkerForwardCompletionTest,
        PreservesSpeculativeHiddenSelectionAndTopkState) {
   if (std::get<0>(GetParam()) == WorkerKind::LLM) {
-    verify_speculative_outputs<LLMWorkerImpl, LlmForwardInput>("llm");
+    verify_speculative_outputs<LLMWorkerImpl, ForwardInput>("llm");
   } else {
-    verify_speculative_outputs<VLMWorkerImpl, VlmForwardInput>("vlm");
+    verify_speculative_outputs<VLMWorkerImpl, ForwardInput>("vlm");
   }
 }
 
 TEST_P(WorkerForwardCompletionTest, WaitsForKVPushBeforeReturning) {
   if (std::get<0>(GetParam()) == WorkerKind::LLM) {
-    verify_kv_push<LLMWorkerImpl, LlmForwardInput>("llm",
-                                                   /*emit_hidden=*/true,
-                                                   /*non_driver=*/false);
+    verify_kv_push<LLMWorkerImpl, ForwardInput>("llm",
+                                                /*emit_hidden=*/true,
+                                                /*non_driver=*/false);
   } else {
-    verify_kv_push<VLMWorkerImpl, VlmForwardInput>("vlm",
-                                                   /*emit_hidden=*/true,
-                                                   /*non_driver=*/false);
+    verify_kv_push<VLMWorkerImpl, ForwardInput>("vlm",
+                                                /*emit_hidden=*/true,
+                                                /*non_driver=*/false);
   }
 }
 
 TEST_P(WorkerForwardCompletionTest, NonDriverWaitsForKVPush) {
   if (std::get<0>(GetParam()) == WorkerKind::LLM) {
-    verify_kv_push<LLMWorkerImpl, LlmForwardInput>("llm",
-                                                   /*emit_hidden=*/true,
-                                                   /*non_driver=*/true);
+    verify_kv_push<LLMWorkerImpl, ForwardInput>("llm",
+                                                /*emit_hidden=*/true,
+                                                /*non_driver=*/true);
   } else {
-    verify_kv_push<VLMWorkerImpl, VlmForwardInput>("vlm",
-                                                   /*emit_hidden=*/true,
-                                                   /*non_driver=*/true);
+    verify_kv_push<VLMWorkerImpl, ForwardInput>("vlm",
+                                                /*emit_hidden=*/true,
+                                                /*non_driver=*/true);
   }
 }
 
 TEST_P(WorkerForwardCompletionTest, WaitsForKVPushWithoutHiddenOutput) {
   if (std::get<0>(GetParam()) == WorkerKind::LLM) {
-    verify_kv_push<LLMWorkerImpl, LlmForwardInput>("llm",
-                                                   /*emit_hidden=*/false,
-                                                   /*non_driver=*/false);
+    verify_kv_push<LLMWorkerImpl, ForwardInput>("llm",
+                                                /*emit_hidden=*/false,
+                                                /*non_driver=*/false);
   } else {
-    verify_kv_push<VLMWorkerImpl, VlmForwardInput>("vlm",
-                                                   /*emit_hidden=*/false,
-                                                   /*non_driver=*/false);
+    verify_kv_push<VLMWorkerImpl, ForwardInput>("vlm",
+                                                /*emit_hidden=*/false,
+                                                /*non_driver=*/false);
   }
 }
 

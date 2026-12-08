@@ -20,10 +20,9 @@ limitations under the License.
 #include <algorithm>
 #include <vector>
 
-#include "core/framework/model/llm_model_params.h"
+#include "core/framework/model/model_params.h"
 #include "core/framework/model/model_params_view.h"
 #include "core/framework/model/seq_lens.h"
-#include "core/framework/model/vlm_model_params.h"
 #include "core/util/tensor_helper.h"
 
 namespace xllm::layer {
@@ -149,10 +148,7 @@ ExpandedDecodeMetadata ExpandedDecodeMetadataBuilder::build(
 }
 
 template void ExpandedDecodeMetadataBuilder::populate(ModelParamsView,
-                                                      const LlmModelParams&,
-                                                      int32_t);
-template void ExpandedDecodeMetadataBuilder::populate(ModelParamsView,
-                                                      const VlmModelParams&,
+                                                      const ModelParams&,
                                                       int32_t);
 
 void ExpandedDecodeMetadataBuilder::reset_expanded_decode_metadata(

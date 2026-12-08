@@ -36,7 +36,7 @@ limitations under the License.
 
 #include "core/framework/config/execution_config.h"
 #include "core/transport/shared_memory_transport.h"
-#include "runtime/vlm_forward_params.h"
+#include "runtime/forward_params.h"
 #include "util/net.h"
 #include "worker.pb.h"
 
@@ -227,7 +227,7 @@ TEST_F(WorkerTransportTest, ReadsLlmOutputWithoutRpcExecution) {
   ASSERT_TRUE(writer_->llm_output_write(source, {}));
   OutputPromise promise;
   auto future = promise.getSemiFuture();
-  channel_->execute_llm_model_async(LlmForwardInput(), promise);
+  channel_->execute_llm_model_async(ForwardInput(), promise);
   const auto output = std::move(future).get();
   ASSERT_TRUE(output.has_value());
   ASSERT_EQ(output->outputs.size(), 1);
@@ -241,7 +241,8 @@ TEST_F(WorkerTransportTest, ReadsVlmOutputWithoutRpcExecution) {
   ASSERT_TRUE(writer_->vlm_output_write(source, {}));
   OutputPromise promise;
   auto future = promise.getSemiFuture();
-  channel_->execute_vlm_model_async(VlmForwardInput(), promise);
+  channel_->execute_vlm_model_async(ForwardInput(/*is_multimodal=*/true),
+                                    promise);
   const auto output = std::move(future).get();
   ASSERT_TRUE(output.has_value());
   ASSERT_EQ(output->outputs.size(), 1);
@@ -271,7 +272,7 @@ TEST_F(WorkerTransportTest, DifferentHostUsesRpcWithoutWaitingForSharedOutput) {
       address_, /*rank=*/0, /*dp_local_tp_size=*/1, options_);
   OutputPromise promise;
   auto future = promise.getSemiFuture();
-  channel_->execute_llm_model_async(LlmForwardInput(), promise);
+  channel_->execute_llm_model_async(ForwardInput(), promise);
   const auto output = std::move(future).get();
   ASSERT_TRUE(output.has_value());
   EXPECT_EQ(service_.execution_count(), 1);
@@ -284,7 +285,7 @@ TEST_F(WorkerTransportTest, DisabledSharedMemoryUsesRpcOnSameHost) {
       address_, /*rank=*/0, /*dp_local_tp_size=*/1, options_);
   OutputPromise promise;
   auto future = promise.getSemiFuture();
-  channel_->execute_llm_model_async(LlmForwardInput(), promise);
+  channel_->execute_llm_model_async(ForwardInput(), promise);
   EXPECT_TRUE(std::move(future).get().has_value());
   EXPECT_EQ(service_.execution_count(), 1);
 }
@@ -295,7 +296,7 @@ TEST_F(WorkerTransportTest, InputWriteFailureFallsBackBeforePublishingRequest) {
   use_driver_channel();
   OutputPromise promise;
   auto future = promise.getSemiFuture();
-  channel_->execute_llm_model_async(LlmForwardInput(), promise);
+  channel_->execute_llm_model_async(ForwardInput(), promise);
   const auto output = std::move(future).get();
   ASSERT_TRUE(output.has_value());
   ASSERT_EQ(output->outputs.size(), 1);
@@ -316,17 +317,18 @@ TEST_F(WorkerTransportTest, InputWriteFailureFallsBackBeforePublishingRequest) {
 }
 
 TEST_F(WorkerTransportTest, LlmOverflowFallsBackForEveryRankAndStaysOnBrpc) {
-  LlmForwardInput oversized;
+  ForwardInput oversized;
   oversized.token_ids = torch::zeros({kInputBytes * 2}, torch::kInt32);
   expect_group_input_fallback(
-      oversized, LlmForwardInput(), &WorkerTransport::execute_llm_model_async);
+      oversized, ForwardInput(), &WorkerTransport::execute_llm_model_async);
 }
 
 TEST_F(WorkerTransportTest, VlmOverflowFallsBackForEveryRankAndStaysOnBrpc) {
-  VlmForwardInput oversized;
+  ForwardInput oversized(/*is_multimodal=*/true);
   oversized.token_ids = torch::zeros({kInputBytes * 2}, torch::kInt32);
-  expect_group_input_fallback(
-      oversized, VlmForwardInput(), &WorkerTransport::execute_vlm_model_async);
+  expect_group_input_fallback(oversized,
+                              ForwardInput(/*is_multimodal=*/true),
+                              &WorkerTransport::execute_vlm_model_async);
 }
 
 TEST_F(WorkerTransportTest, DitOverflowFallsBackForEveryRankAndStaysOnBrpc) {
@@ -339,10 +341,11 @@ TEST_F(WorkerTransportTest, DitOverflowFallsBackForEveryRankAndStaysOnBrpc) {
 TEST_F(WorkerTransportTest, DecodeFailureDoesNotReexecuteAndNextReadRecovers) {
   const std::array<std::function<void(OutputPromise&)>, 3> execute = {
       [this](OutputPromise& promise) {
-        channel_->execute_llm_model_async(LlmForwardInput(), promise);
+        channel_->execute_llm_model_async(ForwardInput(), promise);
       },
       [this](OutputPromise& promise) {
-        channel_->execute_vlm_model_async(VlmForwardInput(), promise);
+        channel_->execute_vlm_model_async(ForwardInput(/*is_multimodal=*/true),
+                                          promise);
       },
       [this](OutputPromise& promise) {
         channel_->execute_dit_model_async(DiTForwardInput(), promise);
@@ -373,12 +376,12 @@ TEST_F(WorkerTransportTest, DecodeFailureDoesNotReexecuteAndNextReadRecovers) {
 }
 
 TEST_F(WorkerTransportTest, InputPreflightMatchesExactPackedSize) {
-  LlmForwardInput llm_input;
+  ForwardInput llm_input;
   llm_input.token_ids =
       torch::arange(8, torch::kInt32).reshape({2, 4}).transpose(0, 1);
   ASSERT_FALSE(llm_input.token_ids.is_contiguous());
   ASSERT_NO_FATAL_FAILURE(expect_input_capacity(llm_input));
-  VlmForwardInput vlm_input;
+  ForwardInput vlm_input(/*is_multimodal=*/true);
   vlm_input.positions =
       torch::arange(8, torch::kInt64).reshape({2, 4}).transpose(0, 1);
   ASSERT_NO_FATAL_FAILURE(expect_input_capacity(vlm_input));

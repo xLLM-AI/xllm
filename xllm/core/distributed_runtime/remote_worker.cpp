@@ -26,7 +26,7 @@ limitations under the License.
 #include <utility>
 
 #include "core/framework/config/service_config.h"
-#include "runtime/vlm_forward_params.h"
+#include "runtime/forward_params.h"
 
 namespace xllm {
 
@@ -121,7 +121,7 @@ RemoteWorker::estimate_kv_cache_capacity_async() {
 
 folly::SemiFuture<std::optional<RawForwardOutput>>
 RemoteWorker::step_remote_async(
-    const LlmForwardInput& input,
+    const ForwardInput& input,
     std::shared_ptr<ForwardInputEncoding> encoding) {
   folly::Promise<std::optional<RawForwardOutput>> promise;
   auto future = promise.getSemiFuture();
@@ -129,7 +129,11 @@ RemoteWorker::step_remote_async(
                         input = input.clone(),
                         encoding = std::move(encoding),
                         promise = std::move(promise)]() mutable {
-    transport_->execute_llm_model_async(input, promise, encoding.get());
+    if (input.has_multimodal()) {
+      transport_->execute_vlm_model_async(input, promise, encoding.get());
+    } else {
+      transport_->execute_llm_model_async(input, promise, encoding.get());
+    }
   });
   return future;
 }
@@ -142,21 +146,6 @@ RemoteWorker::step_remote_async(const DiTForwardInput& input) {
       [this, input = input, promise = std::move(promise)]() mutable {
         transport_->execute_dit_model_async(input, promise);
       });
-  return future;
-}
-
-folly::SemiFuture<std::optional<RawForwardOutput>>
-RemoteWorker::step_remote_async(
-    const VlmForwardInput& input,
-    std::shared_ptr<ForwardInputEncoding> encoding) {
-  folly::Promise<std::optional<RawForwardOutput>> promise;
-  auto future = promise.getSemiFuture();
-  threadpool_.schedule([this,
-                        input = input.clone(),
-                        encoding = std::move(encoding),
-                        promise = std::move(promise)]() mutable {
-    transport_->execute_vlm_model_async(input, promise, encoding.get());
-  });
   return future;
 }
 

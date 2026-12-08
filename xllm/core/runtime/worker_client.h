@@ -110,18 +110,14 @@ class WorkerClient {
       std::shared_ptr<PrefetchResult> result,
       size_t worker_index);
 
-  // Remote execution path: send LlmForwardInput transport payload and decode
+  // Remote execution path: send ForwardInput transport payload and decode
   // worker response as RawForwardOutput for distributed engine handling.
   virtual folly::SemiFuture<std::optional<RawForwardOutput>> step_remote_async(
-      const LlmForwardInput& inputs,
+      const ForwardInput& inputs,
       std::shared_ptr<ForwardInputEncoding> encoding = nullptr);
 
   virtual folly::SemiFuture<std::optional<RawForwardOutput>> step_remote_async(
       const DiTForwardInput& inputs);
-
-  virtual folly::SemiFuture<std::optional<RawForwardOutput>> step_remote_async(
-      const VlmForwardInput& inputs,
-      std::shared_ptr<ForwardInputEncoding> encoding = nullptr);
 
   virtual folly::SemiFuture<folly::Unit> process_group_test_async();
 

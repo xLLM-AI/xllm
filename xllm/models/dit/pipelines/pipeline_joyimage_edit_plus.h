@@ -541,15 +541,15 @@ class JoyImageEditPlusPipelineImpl : public torch::nn::Module,
     return images;
   }
 
-  VlmModelParams build_text_encoder_input(const torch::Tensor& tokens,
-                                          const MMData& mm_data) {
+  ModelParams build_text_encoder_input(const torch::Tensor& tokens,
+                                       const MMData& mm_data) {
     CHECK_LE(tokens.numel(), std::numeric_limits<int32_t>::max())
         << "JoyImageEditPlus Qwen3-VL prompt is too long";
     const int32_t sequence_length = static_cast<int32_t>(tokens.numel());
     CHECK_GT(sequence_length, 0)
         << "JoyImageEditPlus Qwen3-VL prompt must not be empty";
 
-    VlmModelParams params;
+    ModelParams params(/*is_multimodal=*/true);
     params.meta.num_sequences = 1;
     params.meta.actual_num_sequences = 1;
     params.meta.q_max_seq_len = sequence_length;
@@ -582,8 +582,8 @@ class JoyImageEditPlusPipelineImpl : public torch::nn::Module,
         << "JoyImageEditPlus failed to gather Qwen3-VL encoder inputs";
     mm_batch.to(tokens.device());
 
-    VlmModelParams multimodal_params;
-    multimodal_params.multimodal.mm_data = mm_batch;
+    ModelParams multimodal_params(/*is_multimodal=*/true);
+    multimodal_params.multimodal->mm_data = mm_batch;
     MMDict multimodal_embeddings = text_encoder_->get_multimodal_embeddings(
         ModelParamsView(multimodal_params));
     EncoderOutputScatterVisitor output_scatter(multimodal_embeddings);
@@ -599,7 +599,7 @@ class JoyImageEditPlusPipelineImpl : public torch::nn::Module,
     CHECK(mm_batch.foreach (embedding_gather));
     CHECK(embedding_gather.finish(mm_batch))
         << "JoyImageEditPlus failed to gather Qwen3-VL embeddings";
-    params.multimodal.mm_data = std::move(mm_batch);
+    params.multimodal->mm_data = std::move(mm_batch);
     params.embedding.input_embedding =
         text_encoder_->get_input_embeddings(tokens, ModelParamsView(params));
     return params;
@@ -651,7 +651,7 @@ class JoyImageEditPlusPipelineImpl : public torch::nn::Module,
         torch::tensor(token_ids, torch::TensorOptions().dtype(torch::kInt32))
             .to(device_);
     positions = positions.to(device_);
-    VlmModelParams input_params = build_text_encoder_input(tokens, mm_data);
+    ModelParams input_params = build_text_encoder_input(tokens, mm_data);
     ModelOutput model_output =
         text_encoder_->forward(tokens,
                                positions,

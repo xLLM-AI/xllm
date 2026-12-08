@@ -31,7 +31,6 @@ limitations under the License.
 #include "core/kv_cache/transfer/prefetch_result.h"
 #include "core/runtime/forward_input_encoding.h"
 #include "core/runtime/forward_params.h"
-#include "core/runtime/vlm_forward_params.h"
 #include "core/transport/packed_forward_codec.h"
 #include "core/transport/shared_memory_transport.h"
 #include "core/util/tensor_codec.h"
@@ -40,9 +39,8 @@ limitations under the License.
 namespace xllm {
 namespace {
 
-template <typename Input>
-void expect_shared_forward_encoding() {
-  Input input;
+void expect_shared_forward_encoding(bool is_multimodal) {
+  ForwardInput input(is_multimodal);
   input.token_ids = torch::arange(32768, torch::kInt32);
   input.positions = torch::tensor({0, 1}, torch::kInt32);
   proto::PackedForwardInput expected_metadata;
@@ -83,11 +81,11 @@ void expect_shared_forward_encoding() {
 }
 
 TEST(TransportCodecTest, LlmFanoutSharesEncodedBlocksAcrossConcurrentWorkers) {
-  expect_shared_forward_encoding<LlmForwardInput>();
+  expect_shared_forward_encoding(/*is_multimodal=*/false);
 }
 
 TEST(TransportCodecTest, VlmFanoutSharesEncodedBlocksAcrossConcurrentWorkers) {
-  expect_shared_forward_encoding<VlmForwardInput>();
+  expect_shared_forward_encoding(/*is_multimodal=*/true);
 }
 
 TEST(TransportCodecTest, RejectsTruncatedPackedInputBuffers) {
@@ -95,8 +93,8 @@ TEST(TransportCodecTest, RejectsTruncatedPackedInputBuffers) {
        ++capacity) {
     std::vector<char> bytes(capacity > 0 ? capacity : 0);
     PackedForwardCodec codec(bytes.data(), capacity);
-    LlmForwardInput llm;
-    VlmForwardInput vlm;
+    ForwardInput llm;
+    ForwardInput vlm(/*is_multimodal=*/true);
     DiTForwardInput dit;
     EXPECT_FALSE(codec.input_read(
         llm,
@@ -110,8 +108,8 @@ TEST(TransportCodecTest, RejectsTruncatedPackedInputBuffers) {
   }
   uint64_t payload_size = 1;
   PackedForwardCodec codec(&payload_size, sizeof(payload_size));
-  LlmForwardInput llm;
-  VlmForwardInput vlm;
+  ForwardInput llm;
+  ForwardInput vlm(/*is_multimodal=*/true);
   DiTForwardInput dit;
   EXPECT_FALSE(codec.input_read(
       llm,
@@ -129,8 +127,8 @@ TEST(TransportCodecTest, RejectsStructurallyTruncatedPackedInputs) {
   const uint64_t payload_size = 1;
   std::memcpy(bytes.data(), &payload_size, sizeof(payload_size));
   PackedForwardCodec codec(bytes.data(), bytes.size());
-  LlmForwardInput llm;
-  VlmForwardInput vlm;
+  ForwardInput llm;
+  ForwardInput vlm(/*is_multimodal=*/true);
   DiTForwardInput dit;
   EXPECT_FALSE(codec.input_read(
       llm,
@@ -145,13 +143,13 @@ TEST(TransportCodecTest, RejectsStructurallyTruncatedPackedInputs) {
 
 TEST(TransportCodecTest, RejectsEncodingIntoNegativeCapacity) {
   PackedForwardCodec codec(nullptr, -1);
-  EXPECT_FALSE(codec.input_write(LlmForwardInput{}));
-  EXPECT_FALSE(codec.input_write(VlmForwardInput{}));
+  EXPECT_FALSE(codec.input_write(ForwardInput{}));
+  EXPECT_FALSE(codec.input_write(ForwardInput(/*is_multimodal=*/true)));
   EXPECT_FALSE(codec.input_write(DiTForwardInput{}));
 }
 
 TEST(TransportCodecTest, PackedBufferMatchesRpcPayloadWithoutShmControl) {
-  LlmForwardInput input;
+  ForwardInput input;
   input.token_ids = torch::arange(32, torch::kInt32);
   proto::PackedForwardInput expected;
   ASSERT_TRUE(input.to_packed_proto(&expected));

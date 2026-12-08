@@ -421,8 +421,8 @@ void expect_rpc_rejection(runtime::Options options,
 
 void make_packed_inputs(
     std::array<proto::PackedForwardInput, 3>& packed_inputs) {
-  LlmForwardInput llm_input;
-  VlmForwardInput vlm_input;
+  ForwardInput llm_input;
+  ForwardInput vlm_input(/*is_multimodal=*/true);
   DiTForwardInput dit_input;
   ASSERT_TRUE(llm_input.to_packed_proto(&packed_inputs[0]));
   ASSERT_TRUE(vlm_input.to_packed_proto(&packed_inputs[1]));
@@ -552,12 +552,11 @@ class WorkerServiceInputLifetimeTest : public ::testing::Test {
   bool previous_contiguous_ = false;
 };
 
-template <typename Input>
-void expect_deferred_input_rebuilds_owned_host_views() {
+void expect_deferred_input_rebuilds_owned_host_views(bool is_multimodal) {
   const torch::Tensor expected_tokens = torch::tensor({11, 12}, torch::kInt32);
   const torch::Tensor expected_positions = torch::tensor({3, 4}, torch::kInt32);
   const torch::Tensor expected_blocks = torch::tensor({{7, 8}}, torch::kInt32);
-  Input input;
+  ForwardInput input;
   {
     const std::string name =
         "worker_deferred_input_" + std::to_string(getpid()) + "_" +
@@ -569,7 +568,7 @@ void expect_deferred_input_rebuilds_owned_host_views() {
     SharedMemoryTransport reader(
         name, /*size=*/1 << 20, is_creator, ForwardType::RAW_INPUT);
     ASSERT_FALSE(is_creator);
-    Input source;
+    ForwardInput source(is_multimodal);
     source.token_ids = expected_tokens;
     source.positions = expected_positions;
     source.input_params.attention.device.block_tables = expected_blocks;
@@ -598,7 +597,7 @@ void expect_deferred_input_rebuilds_owned_host_views() {
   // The next SHM request has overwritten the segment and both mappings have
   // gone away before the Worker prepares this input.
   const auto prepared = input.to(torch::Device(torch::kCPU), torch::kFloat32);
-  input = Input();
+  input = ForwardInput();
   EXPECT_TRUE(torch::equal(prepared.token_ids_host, expected_tokens));
   EXPECT_TRUE(torch::equal(prepared.positions_host, expected_positions));
   EXPECT_TRUE(torch::equal(prepared.input_params.attention.host.block_tables,
@@ -607,12 +606,12 @@ void expect_deferred_input_rebuilds_owned_host_views() {
 
 TEST_F(WorkerServiceInputLifetimeTest,
        DeferredLlmPreparationRebuildsOwnedHostViewsAfterShmOverwrite) {
-  expect_deferred_input_rebuilds_owned_host_views<LlmForwardInput>();
+  expect_deferred_input_rebuilds_owned_host_views(/*is_multimodal=*/false);
 }
 
 TEST_F(WorkerServiceInputLifetimeTest,
        DeferredVlmPreparationRebuildsOwnedHostViewsAfterShmOverwrite) {
-  expect_deferred_input_rebuilds_owned_host_views<VlmForwardInput>();
+  expect_deferred_input_rebuilds_owned_host_views(/*is_multimodal=*/true);
 }
 
 TEST(WorkerServiceShutdownTest, JoinsIdleShmPollingThreadForEveryBackend) {

@@ -39,10 +39,9 @@ namespace xllm {
 
 namespace {
 
-void wait_input_ready_events(const VlmForwardInput& input,
-                             const Stream& stream) {
+void wait_input_ready_events(const ForwardInput& input, const Stream& stream) {
   CHECK(stream.wait_event(input.runtime.metadata_ready_event))
-      << "failed to wait VlmForwardInput metadata ready event";
+      << "failed to wait ForwardInput metadata ready event";
 }
 
 }  // namespace
@@ -88,14 +87,14 @@ bool VLMWorkerImpl::virtual_memory_sleep(MasterStatus master_status) {
   return WorkerImpl::virtual_memory_sleep(master_status);
 }
 
-std::optional<ForwardOutput> VLMWorkerImpl::step(const VlmForwardInput& input) {
+std::optional<ForwardOutput> VLMWorkerImpl::step(const ForwardInput& input) {
   std::unique_ptr<Stream> stream = device_.current_stream();
   wait_input_ready_events(input, *stream);
   return step_internal(input, ForwardSyncPolicy::LEGACY);
 }
 
 std::optional<ForwardOutput> VLMWorkerImpl::step_for_schedule_overlap(
-    const VlmForwardInput& input,
+    const ForwardInput& input,
     const std::function<void()>& prepare_sampling) {
   prepare_schedule_overlap(input);
   return execute_no_sync_on_stream(input,
@@ -105,7 +104,7 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_for_schedule_overlap(
 }
 
 std::optional<ForwardOutput> VLMWorkerImpl::execute_no_sync_on_stream(
-    const VlmForwardInput& input,
+    const ForwardInput& input,
     Stream& compute_stream,
     ForwardCompletion completion,
     const std::function<void()>& prepare_sampling) {
@@ -116,7 +115,7 @@ std::optional<ForwardOutput> VLMWorkerImpl::execute_no_sync_on_stream(
 }
 
 std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
-    const VlmForwardInput& input,
+    const ForwardInput& input,
     ForwardSyncPolicy sync_policy,
     ForwardCompletion completion,
     const std::function<void()>& prepare_sampling) {

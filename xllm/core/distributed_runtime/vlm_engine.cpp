@@ -53,8 +53,8 @@ limitations under the License.
 #include "framework/model/model_args.h"
 #include "framework/parallel_state/parallel_state.h"
 #include "platform/platform.h"
+#include "runtime/forward_params.h"
 #include "runtime/llm_worker_impl.h"
-#include "runtime/vlm_forward_params.h"
 #include "runtime/worker.h"
 #include "util/env_var.h"
 #include "util/pretty_print.h"
@@ -141,26 +141,26 @@ VLMEngine::VLMEngine(
   process_group_test();
 
   forward_input_factory_ =
-      std::make_unique<ForwardInputFactory<VlmForwardInput>>(
-          ForwardInputFactoryOptions{
-              .dp_size = dp_size_,
-              .cp_size = static_cast<uint32_t>(options_.cp_size()),
-              .input_options = {.kv_split_size = options_.kv_split_size(),
-                                .build_execution_batch =
-                                    ModelConfig::is_python_model_impl(
-                                        options_.model_impl()),
-                                .enable_json_object_output =
-                                    options_.enable_json_object_output(),
-                                .build_eplb_decode_token_mask =
-                                    options_.eplb_worker_config().enabled},
-              .max_tokens_per_batch =
-                  static_cast<int64_t>(options_.max_tokens_per_batch()),
-              .enable_graph = options_.enable_graph(),
-              .enable_dp_global_json_object_active =
-                  dp_size_ > 1 && !options_.is_draft_engine() &&
-                  options_.num_speculative_tokens() > 0,
-              .enable_shared_kv_cache_deltas =
-                  KVCacheConfig::get_instance().enable_shared_kv_cache()});
+      std::make_unique<ForwardInputFactory>(ForwardInputFactoryOptions{
+          .dp_size = dp_size_,
+          .cp_size = static_cast<uint32_t>(options_.cp_size()),
+          .input_options = {.kv_split_size = options_.kv_split_size(),
+                            .build_execution_batch =
+                                ModelConfig::is_python_model_impl(
+                                    options_.model_impl()),
+                            .enable_json_object_output =
+                                options_.enable_json_object_output(),
+                            .build_eplb_decode_token_mask =
+                                options_.eplb_worker_config().enabled,
+                            .is_multimodal = true},
+          .max_tokens_per_batch =
+              static_cast<int64_t>(options_.max_tokens_per_batch()),
+          .enable_graph = options_.enable_graph(),
+          .enable_dp_global_json_object_active =
+              dp_size_ > 1 && !options_.is_draft_engine() &&
+              options_.num_speculative_tokens() > 0,
+          .enable_shared_kv_cache_deltas =
+              KVCacheConfig::get_instance().enable_shared_kv_cache()});
 }
 
 void VLMEngine::process_group_test() {
@@ -473,7 +473,7 @@ ForwardOutput VLMEngine::step(BatchGroup& batch) {
       << "Split DP batch failed with dp_size as " << dp_size_
       << " and actual batch size as " << batch.size() << ".";
 
-  std::vector<VlmForwardInput> forward_inputs;
+  std::vector<ForwardInput> forward_inputs;
   const bool is_graph_warmup =
       forward_input_factory_->create_inputs(batch, args_, forward_inputs);
   if (eplb_controller_ != nullptr) {

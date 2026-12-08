@@ -81,27 +81,7 @@ namespace layer {
 class AttentionMetadata;
 }  // namespace layer
 
-struct LlmAttentionHostInput final {
-  std::vector<int32_t> kpool_query_lens;
-  std::vector<int32_t> q_seq_lens;
-  std::vector<int32_t> q_cu_seq_lens;
-  std::vector<int32_t> kv_seq_lens;
-  std::vector<int32_t> kv_cu_seq_lens;
-  std::vector<int32_t> new_cache_slots;
-  std::vector<int32_t> kv_cache_tokens_nums;
-  std::vector<int32_t> ring_cur_seqlen;
-  std::vector<int32_t> ring_cache_seqlen;
-  torch::Tensor block_tables;
-  torch::Tensor shared_full_block_table;
-  torch::Tensor shared_full_slot_mapping;
-  int32_t shared_full_read_padding_page = 0;
-
-  bool is_causal = true;
-  const int32_t* graph_q_seq_lens_data = nullptr;
-  const int32_t* graph_kv_seq_lens_data = nullptr;
-};
-
-struct VlmAttentionHostInput final {
+struct AttentionHostInput final {
   std::vector<int32_t> kpool_query_lens;
   std::vector<int32_t> q_seq_lens;
   std::vector<int32_t> q_cu_seq_lens;
@@ -152,7 +132,7 @@ Input attention_device_to(const Input& source, const torch::Device& device) {
 }
 }  // namespace detail
 
-class LlmAttentionDeviceInput final {
+class AttentionDeviceInput final {
  public:
   torch::Tensor q_seq_lens;
   torch::Tensor kv_seq_lens;
@@ -173,32 +153,7 @@ class LlmAttentionDeviceInput final {
   torch::Tensor ring_cur_seqlen;
   torch::Tensor ring_cache_seqlen;
 
-  LlmAttentionDeviceInput to(const torch::Device& device) const {
-    return detail::attention_device_to(*this, device);
-  }
-};
-
-class VlmAttentionDeviceInput final {
- public:
-  torch::Tensor q_seq_lens;
-  torch::Tensor kv_seq_lens;
-  torch::Tensor q_cu_seq_lens;
-  torch::Tensor new_cache_slots;
-  torch::Tensor block_tables;
-  torch::Tensor shared_full_block_table;
-  torch::Tensor shared_full_slot_mapping;
-  torch::Tensor paged_kv_indptr;
-  torch::Tensor paged_kv_indices;
-  torch::Tensor paged_kv_last_page_len;
-  torch::Tensor new_cache_slot_offsets;
-  torch::Tensor kv_cache_start_offsets;
-  torch::Tensor kv_cache_tokens_nums;
-  torch::Tensor history_compressed_kv;
-  torch::Tensor history_k_rope;
-  torch::Tensor ring_cur_seqlen;
-  torch::Tensor ring_cache_seqlen;
-
-  VlmAttentionDeviceInput to(const torch::Device& device) const {
+  AttentionDeviceInput to(const torch::Device& device) const {
     return detail::attention_device_to(*this, device);
   }
 };
