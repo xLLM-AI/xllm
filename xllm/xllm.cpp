@@ -197,6 +197,8 @@ Options create_options(const std::string& instance_name, bool is_local) {
       .dp_size(parallel_config.dp_size())
       .cp_size(parallel_config.cp_size())
       .kv_split_size(parallel_config.kv_split_size())
+      .layerwise_split_size(parallel_config.layerwise_split_size())
+      .enable_mm_encoder_dp(parallel_config.enable_mm_encoder_dp())
       .ep_size(parallel_config.ep_size())
       .tp_size(static_cast<int32_t>(parallel_config.tp_size()))
       .sp_size(static_cast<int32_t>(parallel_config.sp_size()))

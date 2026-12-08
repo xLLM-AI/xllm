@@ -22,7 +22,6 @@ limitations under the License.
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/load_config.h"
 #include "core/framework/config/model_config.h"
-#include "core/framework/config/parallel_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/model/model_type.h"
 #include "core/platform/platform.h"
@@ -77,12 +76,10 @@ void Options::validate() const {
     ExecutionConfig::validate_python_graph_dp(dp_size(),
                                               enable_torch_compile());
   }
-  const ParallelConfig& parallel_config = ParallelConfig::get_instance();
   CHECK_GE(kv_split_size(), 0)
       << "kv_split_size must be nonnegative; 0 follows cp_size";
-  const int32_t layerwise_split_size = parallel_config.layerwise_split_size();
-  CHECK_GE(layerwise_split_size, 1) << "layerwise_split_size must be >= 1";
-  if (layerwise_split_size == 1) {
+  CHECK_GE(layerwise_split_size(), 1) << "layerwise_split_size must be >= 1";
+  if (layerwise_split_size() == 1) {
     return;
   }
   CHECK_EQ(cp_size(), 1)
@@ -92,7 +89,7 @@ void Options::validate() const {
   CHECK_LE(host_blocks_factor(), 1.0)
       << "layerwise_split_size > 1 does not support hierarchy host cache.";
   const int64_t parallel_width =
-      static_cast<int64_t>(dp_size()) * layerwise_split_size;
+      static_cast<int64_t>(dp_size()) * layerwise_split_size();
   CHECK_GT(nnodes(), 0) << "world_size must be > 0.";
   CHECK_EQ(nnodes() % parallel_width, 0)
       << "world_size (" << nnodes()
@@ -103,15 +100,13 @@ void Options::validate() const {
 void Options::validate(std::string_view model_type) const {
   const auto& model_impl = ModelConfig::get_instance().model_impl();
   validate(model_type, model_impl);
-  const int32_t layerwise_split_size =
-      ParallelConfig::get_instance().layerwise_split_size();
   const bool is_python = ModelConfig::is_python_model_impl(model_impl);
   if (is_python) {
     ExecutionConfig::validate_python_graph_model(model_type,
-                                                 layerwise_split_size,
+                                                 layerwise_split_size(),
                                                  enable_graph(),
                                                  enable_torch_compile());
-  } else if (layerwise_split_size > 1) {
+  } else if (layerwise_split_size() > 1) {
     CHECK(model_type == "deepseek_v32" || model_type == "glm_moe_dsa")
         << "layerwise_split_size > 1 is only supported for deepseek_v32 and "
            "glm_moe_dsa, got "
@@ -248,6 +243,8 @@ std::string Options::to_string() const {
      << ", transfer_listen_port: " << transfer_listen_port()
      << ", nnodes: " << nnodes() << ", node_rank: " << node_rank()
      << ", kv_split_size: " << kv_split_size()
+     << ", layerwise_split_size: " << layerwise_split_size()
+     << ", enable_mm_encoder_dp: " << enable_mm_encoder_dp()
      << ", enable_schedule_overlap: " << enable_schedule_overlap()
      << ", enable_disagg_pd: " << enable_disagg_pd()
      << ", disable_log_stats: " << disable_log_stats()

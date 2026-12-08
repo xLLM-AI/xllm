@@ -125,14 +125,43 @@ TEST_P(RuntimeOptionsCreatorTest, PreservesDisaggregatedPdIdentity) {
 
 TEST_P(RuntimeOptionsCreatorTest, UsesResolvedConfigAtConstruction) {
   ModelConfig::get_instance().model_impl("python");
-  ParallelConfig::get_instance().layerwise_split_size(4).enable_mm_encoder_dp(
-      true);
   const runtime::Options actual = create_runtime_options(options_, {});
   ModelConfig::get_instance().model_impl("");
 
   EXPECT_EQ(actual.model_impl(), "python");
-  EXPECT_EQ(actual.layerwise_split_size(), 4);
-  EXPECT_TRUE(actual.enable_mm_encoder_dp());
+}
+
+TEST_P(RuntimeOptionsCreatorTest,
+       ParallelExecutionUsesIndependentInstanceSnapshots) {
+  ParallelConfig& config = ParallelConfig::get_instance();
+  config.layerwise_split_size(/*value=*/1)
+      .enable_mm_encoder_dp(/*value=*/false);
+  options_.layerwise_split_size(/*value=*/2)
+      .enable_mm_encoder_dp(/*value=*/true);
+  const runtime::Options first = create_runtime_options(options_, {});
+
+  Options second_options;
+  second_options.backend(GetParam())
+      .layerwise_split_size(/*value=*/1)
+      .enable_mm_encoder_dp(/*value=*/false);
+  config.layerwise_split_size(/*value=*/4).enable_mm_encoder_dp(/*value=*/true);
+  const runtime::Options second = create_runtime_options(second_options, {});
+
+  options_.layerwise_split_size(/*value=*/4)
+      .enable_mm_encoder_dp(/*value=*/false);
+  second_options.layerwise_split_size(/*value=*/2)
+      .enable_mm_encoder_dp(/*value=*/true);
+  config.layerwise_split_size(/*value=*/8).enable_mm_encoder_dp(/*value=*/true);
+  Options default_options;
+  default_options.backend(GetParam());
+  const runtime::Options defaults = create_runtime_options(default_options, {});
+
+  EXPECT_EQ(first.layerwise_split_size(), 2);
+  EXPECT_TRUE(first.enable_mm_encoder_dp());
+  EXPECT_EQ(second.layerwise_split_size(), 1);
+  EXPECT_FALSE(second.enable_mm_encoder_dp());
+  EXPECT_EQ(defaults.layerwise_split_size(), 1);
+  EXPECT_FALSE(defaults.enable_mm_encoder_dp());
 }
 
 TEST_P(RuntimeOptionsCreatorTest, KvSplitUsesIndependentInstanceSnapshots) {

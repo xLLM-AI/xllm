@@ -175,6 +175,12 @@ class Options {
   // KV-cache shard width; 0 follows cp_size, 1 disables sharding.
   PROPERTY(int32_t, kv_split_size) = 1;
 
+  // Layer-owner KV cache group size within each attention TP group.
+  PROPERTY(int32_t, layerwise_split_size) = 1;
+
+  // Distribute multimodal encoder work within each language-model TP group.
+  PROPERTY(bool, enable_mm_encoder_dp) = false;
+
   [[nodiscard]] int32_t kv_split_size_effective() const noexcept {
     return kv_split_size_ > 0 ? kv_split_size_ : cp_size_;
   }
