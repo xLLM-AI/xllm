@@ -42,6 +42,24 @@ python -m xllm.launch_server serve --binary-path="$XLLM_BINARY" \
 CFG、DP、VAE 和文本编码器 TP 均设为 1。VAE 使用 FP32 完整空间编码，
 去噪后仅 driver 执行解码。
 
+## Laser Attention
+
+Python 组图设置 `--dit_laser_attention_enabled=true` 可启用 Laser Attention。
+Worker 从同一版本的 xllm-kernel 加载后端；安装 MindIE-SD 时默认选择
+MindIE-SD Laser。本仓库 A2/A3 Docker 镜像包含 MindIE-SD 3.3.1。
+如需显式指定，可设置 `XLLM_KERNEL_OVERRIDE_LASER_ATTENTION=mindiesd`；
+未安装 SDK 时，默认选择内置 Ascend-C 后端。
+
+Laser 用于有效长度至少为 2,048 的视频 self-attention，MindIE-SD 会进一步按
+输入形状选择其支持的算子。文本和 CLIP 图像 cross-attention、短序列继续使用
+`npu_fusion_attention`。SP padding 在 attention 前移除，计算后恢复；后端负责
+算子内部的维度对齐及数值范围处理，无需手动 padding 或缩放。
+
+该选项仍使用 dense、非因果注意力，可与下文的 Cache-DiT 组合使用。
+保持 `--dit_sparse_attention_enabled=false`、`--enable_graph=false` 和
+`--enable_rolling_load=false`。使用标准 Python launcher 或离线 API 启动时，
+SDK 会在 NPU 初始化前导入；自行初始化 NPU 的应用需要先 `import mindiesd`。
+
 ## 请求约定
 
 `POST /v1/video/generation` 使用现有视频生成协议：

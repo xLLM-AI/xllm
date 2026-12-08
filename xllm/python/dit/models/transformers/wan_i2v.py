@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import torch
@@ -21,6 +21,8 @@ from diffusers.models.modeling_outputs import Transformer2DModelOutput
 from diffusers.models.transformers.transformer_wan import WanAttention, WanRotaryPosEmbed, WanTransformerBlock
 from torch.nn import functional as F
 
+from scripts.logger import logger
+from xllm.python import _load_kernel_package
 from xllm.python.dit.parallel import (
     ParallelLinear,
     ParallelRMSNorm,
@@ -30,6 +32,8 @@ from xllm.python.dit.parallel import (
     load_component_weights,
 )
 
+_LaserAttention = Callable[[torch.Tensor, torch.Tensor, torch.Tensor, float], torch.Tensor]
+
 
 def _apply_rotary(states: torch.Tensor, rotary: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
     cos, sin = rotary
@@ -38,7 +42,12 @@ def _apply_rotary(states: torch.Tensor, rotary: tuple[torch.Tensor, torch.Tensor
 
 
 def _attention(
-    query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, live_rows: int | None = None
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    live_rows: int | None = None,
+    *,
+    laser: _LaserAttention | None = None,
 ) -> torch.Tensor:
     query_rows, heads, head_dim = query.shape[1:]
     padding = 0
@@ -46,22 +55,28 @@ def _attention(
         # Restore the padded rows after attention for the inverse SP exchange.
         padding = query_rows - live_rows
         query, key, value = (tensor[:, :live_rows] for tensor in (query, key, value))
-    output = torch.ops.npu.npu_fusion_attention(
-        query.transpose(1, 2),
-        key.transpose(1, 2),
-        value.transpose(1, 2),
-        head_num=heads,
-        input_layout="BNSD",
-        scale=head_dim**-0.5,
-        pre_tockens=65535,
-        next_tockens=65535,
-    )[0].transpose(1, 2)
+    if laser is not None and query.size(1) >= 2048:
+        output = laser(query.transpose(1, 2), key.transpose(1, 2), value.transpose(1, 2), head_dim**-0.5).transpose(
+            1, 2
+        )
+    else:
+        output = torch.ops.npu.npu_fusion_attention(
+            query.transpose(1, 2),
+            key.transpose(1, 2),
+            value.transpose(1, 2),
+            head_num=heads,
+            input_layout="BNSD",
+            scale=head_dim**-0.5,
+            pre_tockens=65535,
+            next_tockens=65535,
+        )[0].transpose(1, 2)
     return F.pad(output, (0, 0, 0, 0, 0, padding)) if padding else output
 
 
 class _WanAttentionProcessor:
-    def __init__(self, sp: SequenceParallel) -> None:
+    def __init__(self, sp: SequenceParallel, laser: _LaserAttention | None = None) -> None:
         self._sp = sp
+        self._laser = laser
         self.live_rows = 0
 
     def __call__(
@@ -90,7 +105,7 @@ class _WanAttentionProcessor:
             query = self._sp.exchange(query.contiguous(), True)
             key = self._sp.exchange(key.contiguous(), True)
             value = self._sp.exchange(value.contiguous(), True)
-            output = _attention(query, key, value, self.live_rows)
+            output = _attention(query, key, value, self.live_rows, laser=self._laser)
             output = self._sp.exchange(output, False)
         else:
             output = _attention(query, key, value)
@@ -248,6 +263,8 @@ def load_transformer(
     device: torch.device,
     tp: TensorParallel,
     sp: SequenceParallel,
+    *,
+    laser_attention_enabled: bool = False,
 ) -> WanI2VTransformer:
     config = WanI2VTransformer.load_config(path)
     if (
@@ -265,6 +282,15 @@ def load_transformer(
         raise ValueError("Python Wan I2V requires the dense Wan2.1-I2V-14B checkpoint")
     if config["num_attention_heads"] % (tp.size * sp.size) or config["ffn_dim"] % tp.size:
         raise ValueError("Wan attention heads and feed-forward width must be divisible by the TP/SP topology")
+    laser = None
+    if laser_attention_enabled:
+        prepared = _load_kernel_package().initialize(
+            device="npu", execution_mode="eager", operations=("laser_attention",)
+        )
+        from xllm_kernel.ops.attention.laser import laser_attention
+
+        laser = laser_attention
+        logger.info("Wan self-attention kernel: %s", prepared["laser_attention"].spec.name)
     with torch.device("meta"):
         model = WanI2VTransformer.from_config(config)
     model._sp = sp
@@ -276,7 +302,7 @@ def load_transformer(
             attn.norm_q = ParallelRMSNorm(attn.norm_q, tp)
             attn.norm_k = ParallelRMSNorm(attn.norm_k, tp)
             attn.heads //= tp.size
-            attn.set_processor(_WanAttentionProcessor(sp))
+            attn.set_processor(_WanAttentionProcessor(sp, laser))
         block.attn2.add_k_proj = ParallelLinear(block.attn2.add_k_proj, tp)
         block.attn2.add_v_proj = ParallelLinear(block.attn2.add_v_proj, tp)
         block.attn2.norm_added_k = ParallelRMSNorm(block.attn2.norm_added_k, tp)

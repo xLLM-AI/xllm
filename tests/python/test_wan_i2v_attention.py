@@ -1,0 +1,107 @@
+# Copyright 2026 The xLLM Authors. Licensed under Apache-2.0.
+"""Exercise Wan attention with the real MindIE-SD operator on an idle NPU."""
+
+import os
+from collections.abc import Callable
+from typing import Any
+
+import pytest
+import torch
+from diffusers.models.transformers.transformer_wan import WanAttention
+from torch.nn import functional as F
+
+from xllm.python.dit.models.transformers.wan_i2v import _attention, _WanAttentionProcessor
+from xllm.python.dit.parallel import SequenceParallel
+
+pytestmark = pytest.mark.skipif(os.environ.get("XLLM_TEST_NPU") != "1", reason="requires an idle NPU")
+
+
+@pytest.fixture
+def mindiesd_laser(monkeypatch: pytest.MonkeyPatch) -> tuple[Callable, list[tuple[int, ...]]]:
+    mindiesd = pytest.importorskip("mindiesd")
+    from mindiesd.layers import _custom_ops
+
+    calls: list[tuple[int, ...]] = []
+    native = _custom_ops.laser_attention
+
+    def track_laser(query: torch.Tensor, *args: Any, **kwargs: Any) -> Any:
+        calls.append(tuple(query.shape))
+        return native(query, *args, **kwargs)
+
+    monkeypatch.setattr(_custom_ops, "laser_attention", track_laser)
+
+    # The shared Python test policy omits opt-in Laser. Use the real SDK here;
+    # service tests exercise the worker's prepared xllm-kernel backend.
+    def laser(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, scale: float) -> torch.Tensor:
+        return mindiesd.attention_forward(
+            query,
+            key,
+            value,
+            scale=scale,
+            head_first=True,
+            opt_mode="manual",
+            op_type="ascend_laser_attention",
+            layout="BNSD",
+            use_env_override=False,
+        )
+
+    return laser, calls
+
+
+@pytest.mark.parametrize(
+    ("tokens", "padding", "dtype"),
+    [
+        (63, 0, torch.bfloat16),
+        (63, 4041, torch.bfloat16),
+        (4096, 0, torch.bfloat16),
+        (4099, 5, torch.bfloat16),
+        (4099, 0, torch.float16),
+    ],
+)
+def test_laser_attention_excludes_sp_padding(
+    mindiesd_laser: tuple[Callable, list[tuple[int, ...]]], tokens: int, padding: int, dtype: torch.dtype
+) -> None:
+    laser, calls = mindiesd_laser
+    generator = torch.Generator().manual_seed(31)
+    inputs = [torch.randn(1, tokens, 2, 128, generator=generator).to(dtype) for _ in range(3)]
+    expected = F.scaled_dot_product_attention(*(tensor.transpose(1, 2).float() for tensor in inputs)).transpose(1, 2)
+    # Nonzero padded keys/values make accidental inclusion observable.
+    padded = [F.pad(tensor, (0, 0, 0, 0, 0, padding), value=20).npu() for tensor in inputs]
+    with torch.no_grad():
+        actual = _attention(*padded, tokens, laser=laser).cpu()
+    assert actual.shape == (1, tokens + padding, 2, 128)
+    assert actual.dtype == dtype
+    torch.testing.assert_close(actual[:, :tokens].float(), expected, atol=0.003, rtol=0.02)
+    assert actual[:, tokens:].count_nonzero() == 0
+    assert len(calls) == int(tokens >= 4000)
+
+
+def _identity(tensor: torch.Tensor) -> torch.Tensor:
+    return tensor
+
+
+def _exchange(tensor: torch.Tensor, scatter_heads: bool) -> torch.Tensor:
+    return tensor
+
+
+def test_processor_uses_laser_only_for_self_attention(
+    mindiesd_laser: tuple[Callable, list[tuple[int, ...]]],
+) -> None:
+    laser, calls = mindiesd_laser
+    torch.manual_seed(31)
+    sp = SequenceParallel(0, 1, _identity, _exchange)
+    attn = WanAttention(dim=128, heads=1, dim_head=128, added_kv_proj_dim=128).to(device="npu:0", dtype=torch.bfloat16)
+    dense_processor = _WanAttentionProcessor(sp)
+    laser_processor = _WanAttentionProcessor(sp, laser)
+    dense_processor.live_rows = laser_processor.live_rows = 4099
+    states = torch.randn(1, 4104, 128, device="npu:0", dtype=torch.bfloat16)
+    context = torch.randn(1, 769, 128, device="npu:0", dtype=torch.bfloat16)
+    with torch.no_grad():
+        expected_self = dense_processor(attn, states)
+        actual_self = laser_processor(attn, states)
+        torch.testing.assert_close(actual_self, expected_self, atol=0.004, rtol=0.02)
+        assert len(calls) == 1
+        expected_cross = dense_processor(attn, states, context)
+        actual_cross = laser_processor(attn, states, context)
+        torch.testing.assert_close(actual_cross, expected_cross, atol=0, rtol=0)
+        assert len(calls) == 1

@@ -80,6 +80,7 @@ class WanI2VPipeline:
         self._is_driver = is_driver
         self._tp = TensorParallel(tp_rank, tp_size, tp_reduce, tp_gather)
         self._sp = SequenceParallel(sp_rank, sp_size, sp_gather, sp_exchange)
+        self._laser_attention_enabled = laser_attention_enabled
         self._components: dict[str, Any] = {}
         self._cache_reduce_mean: Callable[[torch.Tensor], torch.Tensor] | None = None
         self._cache_runtimes: dict[str, Any] = {}
@@ -101,7 +102,9 @@ class WanI2VPipeline:
 
     def load_component(self, name: str, path: str, shards: Sequence[StateDictShard]) -> None:
         if name == "transformer":
-            component = load_transformer(path, shards, self._device, self._tp, self._sp)
+            component = load_transformer(
+                path, shards, self._device, self._tp, self._sp, laser_attention_enabled=self._laser_attention_enabled
+            )
         elif name == "text_encoder":
             config = UMT5Config.from_pretrained(path, local_files_only=True)
             config._attn_implementation = "eager"
