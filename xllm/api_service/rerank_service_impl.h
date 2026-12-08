@@ -19,10 +19,12 @@ limitations under the License.
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "api_service/api_service_impl.h"
 #include "api_service/call.h"
+#include "api_service/generation_master.h"
 #include "api_service/non_stream_call.h"
 #include "rerank.pb.h"
 
@@ -91,14 +93,15 @@ struct RerankContext {
 
 class RerankServiceImpl : public APIServiceImpl<RerankCall> {
  public:
-  RerankServiceImpl(LLMMaster* master,
+  RerankServiceImpl(Master* master,
                     const std::vector<std::string>& models,
                     std::shared_ptr<MasterManager> master_manager);
 
   virtual void process_async_impl(std::shared_ptr<RerankCall> call);
 
  protected:
-  std::shared_ptr<LLMMaster> get_model_master(const std::string& model) const;
+  std::optional<GenerationMaster> get_model_master(
+      const std::string& model) const;
 
   DISALLOW_COPY_AND_ASSIGN(RerankServiceImpl);
   std::shared_ptr<MasterManager> master_manager_;

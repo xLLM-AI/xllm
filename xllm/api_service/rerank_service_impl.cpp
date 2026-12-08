@@ -20,9 +20,9 @@ limitations under the License.
 #include <string>
 #include <utility>
 
+#include "api_service/generation_master.h"
 #include "common/instance_name.h"
 #include "core/common/types.h"
-#include "distributed_runtime/llm_master.h"
 #include "distributed_runtime/master_manager.h"
 #include "framework/request/request_params.h"
 #include "util/utils.h"
@@ -80,7 +80,7 @@ void RerankContext::finalize() {
 }
 
 RerankServiceImpl::RerankServiceImpl(
-    LLMMaster* master,
+    Master* master,
     const std::vector<std::string>& models,
     std::shared_ptr<MasterManager> master_manager)
     : APIServiceImpl(models), master_manager_(std::move(master_manager)) {
@@ -88,21 +88,20 @@ RerankServiceImpl::RerankServiceImpl(
   CHECK(master_manager_ != nullptr);
 }
 
-std::shared_ptr<LLMMaster> RerankServiceImpl::get_model_master(
+std::optional<GenerationMaster> RerankServiceImpl::get_model_master(
     const std::string& model) const {
-  return std::dynamic_pointer_cast<LLMMaster>(
-      master_manager_->find_master(model));
+  return GenerationMaster::from(master_manager_->find_master(model));
 }
 
 void RerankServiceImpl::process_async_impl(std::shared_ptr<RerankCall> call) {
   const auto& rpc_request = call->request();
   const auto& model = rpc_request.model();
   auto master = get_model_master(model);
-  if (master == nullptr) {
+  if (!master) {
     call->finish_with_error(StatusCode::UNKNOWN, "Model not supported");
     return;
   }
-  if (master->options().task_type() != "embed") {
+  if (!master->supports_text_embeddings()) {
     call->finish_with_error(StatusCode::UNKNOWN,
                             "Model does not support embedding output");
     return;

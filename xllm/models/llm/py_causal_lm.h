@@ -89,6 +89,10 @@ class __attribute__((visibility("hidden"))) PyCausalLM : public CausalVLM {
 
   void load_model(std::unique_ptr<ModelLoader> loader) override;
 
+  bool supports_tensor_weight_storage() const override { return true; }
+
+  std::vector<torch::Tensor> weight_parameters() override;
+
   torch::Device device() const override { return options_.device(); }
   const torch::TensorOptions& options() const override { return options_; }
 

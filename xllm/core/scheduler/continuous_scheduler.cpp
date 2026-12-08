@@ -113,6 +113,8 @@ ContinuousSchedulerBase::ContinuousSchedulerBase(
 
   ProfileManager::Options profile_manager_options;
   profile_manager_options.model_id(options.model_id())
+      .model_is_resident(model_residency_coordinator_ == nullptr ||
+                         !model_residency_coordinator_->is_suspended())
       .model_impl(options.model_impl())
       .enable_graph(options.enable_graph())
       .disable_graph_warmup(options.disable_graph_warmup())

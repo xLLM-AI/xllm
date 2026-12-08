@@ -24,6 +24,7 @@ limitations under the License.
 #include "core/distributed_runtime/master.h"
 #include "core/distributed_runtime/master_factory.h"
 #include "core/distributed_runtime/vlm_master.h"
+#include "core/framework/config/model_config.h"
 
 namespace xllm {
 
@@ -157,10 +158,14 @@ bool MasterManager::fork_master(const Options& options,
 
   std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
   const MasterHandle primary_master = default_master();
-  auto* llm_master = dynamic_cast<LLMMaster*>(primary_master.get());
-  if (llm_master == nullptr) {
+  const bool is_python_vlm =
+      dynamic_cast<VLMMaster*>(primary_master.get()) != nullptr &&
+      ModelConfig::is_python_model_impl(
+          ModelConfig::get_instance().model_impl());
+  if (dynamic_cast<LLMMaster*>(primary_master.get()) == nullptr &&
+      !is_python_vlm) {
     if (error_message != nullptr) {
-      *error_message = "fork master only supports LLM master";
+      *error_message = "fork master requires an LLM or Python VLM master";
     }
     return false;
   }
@@ -180,7 +185,7 @@ bool MasterManager::fork_master(const Options& options,
     }
   }
 
-  auto master = fork_llm_master(llm_master, options);
+  auto master = fork_generation_master(*primary_master, options);
   if (master == nullptr) {
     if (error_message != nullptr) {
       *error_message = "Failed to fork master: " + options.model_id();
@@ -190,8 +195,12 @@ bool MasterManager::fork_master(const Options& options,
 
   // A forked master may start in a sleeping state. Reserve the sleeping
   // sentinel before publishing it so requests cannot race initialization.
-  if (master->is_sleeping() &&
-      !master->get_rate_limiter()->try_set_sleeping()) {
+  const bool is_sleeping = dispatch_generation_master(
+      master.get(),
+      "Forked master does not support generation",
+      error_message,
+      [](auto* generation_master) { return generation_master->is_sleeping(); });
+  if (is_sleeping && !master->get_rate_limiter()->try_set_sleeping()) {
     const int32_t num_requests =
         master->get_rate_limiter()->get_num_concurrent_requests();
     LOG(ERROR) << "Cannot sleep model " << options.model_id() << " with "

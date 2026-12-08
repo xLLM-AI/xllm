@@ -17,6 +17,7 @@ limitations under the License.
 #pragma once
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <string>
@@ -111,6 +112,7 @@ class RequestParams final {
   std::string request_id;
   std::string service_request_id = "";
   std::string source_xservice_addr = "";
+  std::shared_ptr<ServiceOutputFormatter> response_formatter;
   proto::CompletionResponseType response_type = proto::CHAT_COMPLETION;
   std::string response_model;
   std::vector<proto::Tool> response_tools;

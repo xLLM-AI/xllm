@@ -471,7 +471,6 @@ void DistributedWorkerManager::start_worker_servers(
   worker_servers_.reserve(devices.size());
   for (int32_t i = 0; i < each_node_ranks; ++i) {
     const int32_t rank = i + base_rank;
-    worker_server_options.server_idx(rank);
 
 #if defined(USE_CUDA) || defined(USE_MLU) || defined(USE_DCU)
     const bool use_spawn_worker =

@@ -23,6 +23,7 @@ limitations under the License.
 #include <optional>
 
 #include "common/metrics.h"
+#include "core/framework/config/load_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/kv_cache/storage/kv_cache.h"
 #include "framework/model/model_params.h"
@@ -41,7 +42,9 @@ bool EmbedVLMWorkerImpl::init_model(ModelContext& context) {
   CHECK(model_ == nullptr) << "Model is already initialized.";
 
   context.set_encoder_embedding_mode(false);
-  model_ = create_vlm_model(context);
+  model_ = ModelConfig::is_python_model_impl(context.get_model_impl())
+               ? create_decoder_model(context)
+               : create_vlm_model(context);
   CHECK(model_ != nullptr) << "Failed to create model.";
   model_executor_ = std::make_unique<Executor>(model_.get(), context, options_);
 
@@ -50,7 +53,12 @@ bool EmbedVLMWorkerImpl::init_model(ModelContext& context) {
 
 std::optional<ForwardOutput> EmbedVLMWorkerImpl::step(
     const ForwardInput& input) {
+  MULTI_MODEL_STEP_LOCK(LoadConfig::get_instance().enable_vmm_weights());
+
   torch::DeviceGuard device_guard(device_);
+  std::unique_ptr<Stream> stream = device_.current_stream();
+  CHECK(stream->wait_event(input.runtime.metadata_ready_event))
+      << "failed to wait embedding input metadata ready event";
   auto ret = device_.synchronize_default_stream();
 
   Timer timer;

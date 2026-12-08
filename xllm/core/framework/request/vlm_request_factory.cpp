@@ -366,6 +366,7 @@ std::shared_ptr<Request> VLMRequestFactory::build_request(
   }
   req_state.include_stop_str_in_output = sp.include_stop_str_in_output;
   if (!sp.source_xservice_addr.empty()) {
+    req_state.response_formatter = sp.response_formatter;
     req_state.response_type = sp.response_type;
     req_state.response_model = sp.response_model;
     req_state.response_tools = sp.response_tools;
