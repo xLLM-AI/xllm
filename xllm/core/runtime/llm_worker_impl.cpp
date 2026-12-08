@@ -215,9 +215,8 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
   }
 
   // call model executor forward to get hidden states
-  ModelParams& execution_params = input.input_params;
   auto model_output =
-      forward_model(input.token_ids, input.positions, execution_params);
+      forward_model(input.token_ids, input.positions, input.input_params);
   if (eplb_executor_ != nullptr) {
     eplb_executor_->finish_eplb_step();
   }
@@ -230,7 +229,7 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
   torch::Tensor selected_hidden;
   torch::Tensor logits = compute_logits(model_output.hidden_states,
                                         sampling_params,
-                                        execution_params.parallel,
+                                        input.input_params.parallel,
                                         input.return_selected_hidden,
                                         lm_head_input_indices,
                                         selected_hidden);

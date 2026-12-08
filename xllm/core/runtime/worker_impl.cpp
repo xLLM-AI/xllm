@@ -1001,33 +1001,32 @@ void WorkerImpl::prepare_work_before_execute(const ForwardInput& input,
     }
 #if defined(USE_NPU) || defined(USE_MLU) || defined(USE_CUDA) || \
     defined(USE_MUSA)
-    ModelParams& execution_params = params;
 #if defined(USE_NPU)
     const auto& meta = params.meta;
     if (context_.get_model_args().enable_mla() &&
         (meta.batch_forward_type.is_chunked_prefill() ||
          (meta.batch_forward_type.is_decode() && meta.q_max_seq_len > 1))) {
-      prepare_mla_prefixcache_inputs(execution_params);
+      prepare_mla_prefixcache_inputs(params);
     }
 
     if (owns_npu_parallel_input_prepare() && uses_npu_dp_ep_padding()) {
-      prepare_dp_ep_padding(execution_params);
+      prepare_dp_ep_padding(params);
     }
-    prepare_expert_input(execution_params.expert);
+    prepare_expert_input(params.expert);
 #endif
 
     if (has_request_state_cache()) {
-      const auto rows = prepare_linear_state_mask_input(execution_params);
+      const auto rows = prepare_linear_state_mask_input(params);
       if (rows.empty_shard) {
-        execution_params.linear_state_validity_mask.clear();
+        params.linear_state_validity_mask.clear();
       } else {
-        execution_params.linear_state_validity_mask =
+        params.linear_state_validity_mask =
             build_linear_state_mask(rows.cached_tokens, rows.active_rows);
       }
       // Overlap restores in the worker thread on compute_stream_, after the
       // preceding chunk finishes writing its live slots.
       if (!enable_schedule_overlap()) {
-        prepare_linear_state_cache(execution_params);
+        prepare_linear_state_cache(params);
       }
     }
 #if defined(USE_NPU)
@@ -1035,7 +1034,7 @@ void WorkerImpl::prepare_work_before_execute(const ForwardInput& input,
       model_executor_->prepare_graph_input(processed_input.token_ids,
                                            processed_input.positions,
                                            kv_caches_,
-                                           execution_params);
+                                           params);
     }
 #endif
 #endif
@@ -1701,9 +1700,8 @@ void WorkerImpl::set_hierarchy_layer_synchronizer(Params& input_params) {
       << "Missing Host restore manager at batch_id="
       << input_params.meta.batch_id;
   if (hierarchy_kv_transfer_ != nullptr) {
-    ModelParams& execution_params = input_params;
     hierarchy_kv_transfer_->bind_load_synchronizer(
-        execution_params,
+        input_params,
         hierarchy_kv_cache_role_.value_or(
             HierarchyKVTransfer::CacheRole::TARGET));
   }

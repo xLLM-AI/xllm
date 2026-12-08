@@ -62,9 +62,8 @@ std::optional<ForwardOutput> EmbedVLMWorkerImpl::step(
   auto params = input.input_params.to(device_);
   auto sampling_params = input.sampling_params.to(device_, dtype_);
 
-  ModelParams& execution_params = params;
   auto model_output = model_executor_->forward(
-      flatten_tokens, flatten_positions, kv_caches_, execution_params);
+      flatten_tokens, flatten_positions, kv_caches_, params);
   ret = device_.synchronize_default_stream();
   COUNTER_ADD(execution_latency_seconds_model, timer.elapsed_seconds());
 

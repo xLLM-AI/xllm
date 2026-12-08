@@ -64,9 +64,8 @@ std::optional<ForwardOutput> EmbedWorkerImpl::step(const ForwardInput& input) {
   auto sampling_params = input.sampling_params.to(device_, dtype_);
 
   // call model executor forward to get hidden states
-  ModelParams& execution_params = params;
   auto model_output = model_executor_->forward(
-      flatten_tokens, flatten_positions, kv_caches_, execution_params);
+      flatten_tokens, flatten_positions, kv_caches_, params);
 
   COUNTER_ADD(execution_latency_seconds_model, timer.elapsed_seconds());
 
