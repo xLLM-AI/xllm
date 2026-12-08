@@ -39,6 +39,7 @@ limitations under the License.
 #include "core/layers/common/attention_metadata.h"
 #include "core/layers/common/attention_metadata_builder.h"
 #include "core/platform/platform.h"
+#include "core/runtime/graph_execution_input.h"
 #include "core/runtime/py_attention_metadata.h"
 #include "core/util/pybind_helper.h"
 #include "models/llm/py_causal_lm.h"
@@ -216,6 +217,7 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
   py::dict executor_config =
       py_causal_lm_->model_config().attr(/*key=*/"copy")();
   executor_config["kv_cache_dtype"] = options.kv_cache_dtype();
+  executor_config["indexer_cache_dtype"] = options.indexer_cache_dtype();
   executor_config["enable_mega_moe"] = py_causal_lm_->has_mega_moe();
   executor_config["enable_graph"] = options.enable_graph();
   executor_config["enable_torch_compile"] = options.enable_torch_compile();
@@ -334,14 +336,13 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
   std::shared_ptr<layer::AttentionMetadata> attn_metadata =
       params.attn_metadata;
   if (!attn_metadata) {
-    const layer::AttentionMetadataBuildOptions build_options{
-        .materialize_fia_attn_mask_ = false};
     attn_metadata = std::make_shared<layer::AttentionMetadata>(
-        layer::AttentionMetadataBuilder::build(params,
-                                               enable_mla_,
-                                               /*attn_mask=*/std::nullopt,
-                                               device_,
-                                               build_options));
+        layer::AttentionMetadataBuilder::build(
+            params,
+            enable_mla_,
+            /*attn_mask=*/std::nullopt,
+            device_,
+            {.materialize_fia_attn_mask_ = false}));
   }
   const auto& kv_load_synchronizer =
       params.parallel.layer_wise_load_synchronizer;

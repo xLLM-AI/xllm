@@ -55,6 +55,10 @@ void Options::resolve_prefill_options() {
 
 void Options::validate(std::string_view model_type,
                        std::string_view model_impl) {
+  if (model_type == kDeepseekV41DSparkModelType) {
+    CHECK(ModelConfig::is_python_model_impl(model_impl))
+        << "DeepSeek-V4.1 DSpark requires the Python model implementation.";
+  }
   const auto& execution = ExecutionConfig::get_instance();
   if (execution.enable_attn_dp_weight_sharding() &&
       ModelConfig::is_python_model_impl(model_impl)) {
@@ -147,9 +151,16 @@ void Options::validate(std::string_view model_type) const {
     CHECK(!enable_kvcache_store() && host_blocks_factor() <= 1.0)
         << "DeepSeek-V4.1 does not support KV cache Store or host offload: "
            "restore for the grouped KV (C1/C2) is not implemented.";
-    CHECK_EQ(num_speculative_tokens(), 0)
-        << "DeepSeek-V4.1 does not support speculative decoding: grouped KV "
-           "(C1/C2) is not implemented in the speculative path.";
+    if (KVCacheConfig::get_instance().enable_swa_bounded_replay()) {
+      CHECK(is_python)
+          << "DeepSeek-V4.1 SWA bounded replay requires the Python model.";
+    }
+    if (num_speculative_tokens() > 0 || has_draft_model) {
+      CHECK(is_python &&
+            SpeculativeConfig::is_dspark_algorithm(speculative_algorithm()))
+          << "DeepSeek-V4.1 speculative decoding requires the Python DSpark "
+             "model.";
+    }
     CHECK(!enable_disagg_pd())
         << "DeepSeek-V4.1 does not support disaggregated PD: the grouped "
            "TOKEN KV (C1/C2) transfer path is not implemented.";

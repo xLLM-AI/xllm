@@ -386,7 +386,7 @@ void WorkerImpl::allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
     }
     create_options.layer_cache_owned(std::move(layer_cache_owned));
   }
-  if (create_options.enable_indexer_cache()) {
+  if (create_options.enable_indexer_cache() && !cache_layout_->is_grouped()) {
     CHECK_EQ(kv_cache_shape.has_index_cache_scale_shape(),
              create_options.enable_indexer_cache_quant())
         << "Indexer cache shape and worker quantization config must agree.";
@@ -1402,6 +1402,7 @@ bool WorkerImpl::init_model_impl(const std::string& model_weights_path,
       is_draft,
       options_.speculative_algorithm());
   context.set_model_impl(options_.model_impl());
+  context.set_enable_graph(options_.enable_graph());
   context.set_extension_impl(options_.extension_impl());
   context.set_model_id(options_.model_id());
   FlashComm1Options flash_comm1_options;

@@ -37,6 +37,7 @@ limitations under the License.
 #include "core/framework/parallel_state/parallel_args.h"
 #include "core/framework/parallel_state/process_group.h"
 #include "core/framework/quantization/quant_args.h"
+#include "core/util/json_reader.h"
 #include "core/util/scope_guard.h"
 
 namespace py = pybind11;
@@ -126,6 +127,36 @@ ModelContext make_bridge_model_context(const char* model_type,
       /*enable_fia_decode=*/false,
       is_draft_engine,
       std::move(speculative_algorithm));
+}
+
+TEST(PyCausalLMConfigBridgeTest, AscendCheckpointCreatesEngramOffloadGroup) {
+  ModelArgs args;
+  args.engram_layer_ids({1});
+  const auto base = make_bridge_model_context("deepseek_v41", args);
+  auto parallel = base.get_parallel_args();
+  ProcessGroup tp(0, 2, torch::Device(torch::kCPU));
+  parallel.tp_group_ = &tp;
+  JsonReader checkpoint;
+  ASSERT_TRUE(checkpoint.parse_text(
+      R"({"quantization_config":{"quant_method":"ascend"}})"));
+  QuantArgs quant;
+  ASSERT_TRUE(load_quant_cfg(checkpoint, quant));
+  ModelContext context(
+      parallel,
+      base.get_model_args(),
+      quant,
+      torch::TensorOptions().device(torch::Device(torch::kPrivateUse1, 0)));
+  py::gil_scoped_acquire gil;
+  py::object distributed = py::module_::import("xllm.python.distributed");
+  py::object original = distributed.attr("init_process_group");
+  std::vector<std::string> groups;
+  distributed.attr("init_process_group") = py::cpp_function(
+      [&](const std::string& name, py::args) { groups.push_back(name); });
+  ScopeGuard restore(
+      [&] { distributed.attr("init_process_group") = original; });
+  PyCausalLM model(context, kBridgeTestModelType);
+  EXPECT_TRUE(model.config_dict()["enable_engram_host_offload"].cast<bool>());
+  EXPECT_EQ(groups, std::vector<std::string>{"engram_tp"});
 }
 
 TEST(PyCausalLMConfigBridgeTest,

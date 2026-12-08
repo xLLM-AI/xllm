@@ -85,6 +85,14 @@ class DFlashWorkerImpl : public DraftModelSpecWorkerImpl<TargetInput> {
                                                ForwardOutput target_output,
                                                SampleOutput val_output);
 
+  virtual bool uses_request_row_draft_kv() const { return false; }
+  virtual bool prepare_context_kv_write(const TargetInput&,
+                                        torch::Tensor&,
+                                        torch::Tensor&,
+                                        torch::Tensor&) const {
+    return true;
+  }
+
   virtual bool prepare_draft_padding_tokens(LlmForwardInput& query_input);
   virtual torch::Tensor build_draft_logits_indices(int32_t num_requests) const;
 

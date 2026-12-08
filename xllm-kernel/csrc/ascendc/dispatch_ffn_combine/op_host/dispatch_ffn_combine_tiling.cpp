@@ -20,7 +20,6 @@
 #include <vector>
 
 #include "common/error/tiling_error_log.h"
-#include "hcom_topo_info.h"
 #include "register/op_def_registry.h"
 #include "register/tilingdata_base.h"
 #include "tiling/tiling_api.h"
@@ -38,6 +37,8 @@ constexpr uint32_t ATTR_MAX_OUTPUT_SIZE_INDEX = 1;
 constexpr uint32_t ATTR_IS_TRANS_B = 2;
 constexpr uint32_t ATTR_WEIGHT_NZ = 3;
 constexpr uint32_t ATTR_SWIGLU_LIMIT = 4;
+constexpr uint32_t ATTR_WORLD_SIZE_INDEX = 5;
+constexpr int64_t kMaxWorldSize = 768;
 constexpr uint64_t INIT_TILINGKEY = 1000000;
 constexpr uint64_t TILINGKEY_TRANS_B = 1U;
 constexpr uint64_t TILINGKEY_WEIGHT_NZ = 10;
@@ -121,9 +122,13 @@ static ge::graphStatus DispatchFFNCombineCheckAttrAndSetTiling(
   info.isWeightNz = *weight_nz;
   info.swigluLimit = swiglu_limit != nullptr ? *swiglu_limit : 0.0f;
 
-  int64_t rankSize;
-  (void)ge::HcomTopoInfo::Instance().GetGroupRankSize(groupPtr, rankSize);
-  info.worldSize = rankSize;
+  const auto* world_size =
+      attrs->GetAttrPointer<int64_t>(ATTR_WORLD_SIZE_INDEX);
+  OP_TILING_CHECK(
+      world_size == nullptr || *world_size <= 0 || *world_size > kMaxWorldSize,
+      OP_LOGE(K_INNER_DEBUG, "Invalid EP world size for %s.", groupPtr),
+      return ge::GRAPH_FAILED);
+  info.worldSize = static_cast<uint32_t>(*world_size);
 
   OP_LOGD(K_INNER_DEBUG, "maxOutputSize=%d ", info.maxOutputSize);
   OP_LOGD(K_INNER_DEBUG, "rankSize=%d ", info.worldSize);

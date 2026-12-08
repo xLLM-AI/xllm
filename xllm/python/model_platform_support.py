@@ -31,6 +31,7 @@ MODEL_PLATFORM_SUPPORT: dict[str, dict[str, bool]] = {
     "deepseek_v4_mtp": {"cuda": False, "npu": True},
     "deepseek_v4_dspark": {"cuda": False, "npu": True},
     "deepseek_v41": {"cuda": False, "npu": True},
+    "deepseek_v41_dspark": {"cuda": False, "npu": True},
     "glm5_2": {"cuda": False, "npu": True},
     "glm5_2_mtp": {"cuda": False, "npu": True},
     "glm5_next": {"cuda": False, "npu": True},
@@ -43,4 +44,4 @@ MODEL_PLATFORM_SUPPORT: dict[str, dict[str, bool]] = {
 
 
 def is_deepseek_v4_model(model_type: str) -> bool:
-    return model_type in ("deepseek_v4", "deepseek_v41", "deepseek_v4_dspark", "deepseek_v4_mtp")
+    return model_type in ("deepseek_v4", "deepseek_v41", "deepseek_v41_dspark", "deepseek_v4_dspark", "deepseek_v4_mtp")

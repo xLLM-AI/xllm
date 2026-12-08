@@ -39,6 +39,7 @@ xLLM uses gflags to manage service startup parameters. `--model <PATH>` is the o
 | `model` | `string` | `""` | Hugging Face model name or model path. |
 | `backend` | `string` | `""` | Backend model type: `llm` for text-only models, `vlm` for multimodal models, or `dit` for diffusion models. |
 | `task` | `string` | `"generate"` | Model task, for example `generate`, `embed`, or `mm_embed`. |
+| `enable_engram_host_offload` | `bool` | `true` | Store DeepSeek-V4.1 Ascend INT8 Engram tables in host memory shared by local DP peers. Prefer huge pages and prefetch the TP-gathered embeddings on an auxiliary stream. |
 | `enable_return_embedding_modality_tags` | `bool` | `false` | Whether full sequence embeddings include per-token modality tags. |
 | `limit_image_per_prompt` | `int32` | `8` | Maximum number of images per prompt. Only applies to multimodal models. |
 | `max_encoder_cache_size` | `int64` | `0` | Maximum GPU/NPU memory size in MB for the encoder cache per worker. `0` disables the encoder cache. |
@@ -73,6 +74,7 @@ xLLM uses gflags to manage service startup parameters. `--model <PATH>` is the o
 | `kv_cache_dtype` | `string` | `"auto"` | KV Cache format. `auto` aligns with model dtype; `int8` retains its existing MLU/NPU support. CUDA Python Executor on SM90 additionally supports resident `fp8_e4m3` pages; GDN states retain their original dtypes. Native FP8 uses FA3 for packed prefill and XQA for decode, with block sizes of 16, 32, 64 or 128. Native FP8 requires VMM to be disabled. The checkpoint's `config.json` can provide fixed, positive normal FP32 dequantization scales in `quantization_config.kv_cache_scales` (for example, `{"k": 0.125, "v": 0.5}`). Each omitted scale defaults to 1.0. |
 | `indexer_cache_dtype` | `string` | `"auto"` | Indexer cache dtype for models with an indexer cache. Supported values are `auto` and `int8`. `auto` aligns with model dtype and disables indexer cache quantization. `int8` enables INT8 indexer cache quantization. |
 | `enable_prefix_cache` | `bool` | `true` | Whether to enable prefix cache in the block manager. See [Prefix Cache](/en/features/prefix_cache/). |
+| `enable_swa_bounded_replay` | `bool` | `true` | Run DeepSeek-V4.1 Python decoder prefill on each request's prompt tail with local device KV. With prefix caching enabled, also replay the encoder window when Block KV hits and SWA KV misses. |
 | `kv_events_config` | `string` | `""` | KV residency event publisher configuration as a JSON object string. An empty string disables reporting. See the fields and example below. |
 | `enable_in_batch_prefix_cache` | `bool` | `false` | Whether to cache admitted prefill full blocks into the prefix cache so that later requests in the same batch can share them. |
 | `max_linear_state_cache_slots` | `int64` | `0` | Maximum number of active linear-attention state cache slots. `0` derives an automatic capacity from the available KV Cache budget. |
@@ -234,6 +236,7 @@ Current support covers ordinary non-PD text inference with prefix caching enable
 |:----------|:-----|:--------|:------------|
 | `extension_impl` | `string` | `""` | Native extension implementation family for registered components, including models and executors. An empty value preserves normal selection. The selected family must be registered; components without registrations in that family keep their normal selection. |
 | `enable_graph` | `bool` | `false` | Whether to enable graph execution for the decode phase to reduce kernel-launch overhead and device idle time. Supports CUDA Graph, ACL Graph (NPU), MLU Graph, and DCU Graph. See [Graph Mode](/en/features/graph_mode/). |
+| `python_graph_backend` | `string` | `aclgraph` (NPU), `off` (other platforms) | Selects the Python graph backend. On NPU, ACL Graph runs decode with eager prefill. If an existing NPU launch command only sets `--python_graph_backend=aclgraph`, add `--enable_graph=true`. With the switch omitted, execution stays eager. |
 | `disable_graph_warmup` | `bool` | `false` | Skip startup graph warmup and online VLM image warmup. Image-capable VLM services without disaggregated PD otherwise finish synthetic image requests before accepting traffic: a square using the model's image size (448 pixels when unspecified), 896×896, 1344×1792 and 1792×1344 (width×height). The model's normal image processor handles resizing; untested shapes can still have first-use costs. |
 | `enable_graph_double_buffer` | `bool` | `true` | Whether to enable double-buffered ACL graph persistent params and graph instances for NPU schedule-overlap decode. |
 | `enable_graph_mode_decode_no_padding` | `bool` | `false` | Whether decode graph capture uses the actual `num_tokens` instead of a padded shape. |

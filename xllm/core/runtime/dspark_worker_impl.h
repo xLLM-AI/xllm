@@ -27,9 +27,17 @@ class DSparkWorkerImpl final : public DFlashWorkerImpl<TargetInput> {
   using DFlashWorkerImpl<TargetInput>::DFlashWorkerImpl;
 
  protected:
+  void prepare_target_input(TargetInput& input) override;
+  bool uses_request_row_draft_kv() const override;
+  bool prepare_context_kv_write(const TargetInput& input,
+                                torch::Tensor& hidden,
+                                torch::Tensor& positions,
+                                torch::Tensor& slots) const override;
+
   torch::Tensor build_draft_logits_indices(int32_t num_requests) const override;
 
   using DFlashWorkerImpl<TargetInput>::draft_impl_;
+  using DFlashWorkerImpl<TargetInput>::impl_;
   using DFlashWorkerImpl<TargetInput>::draft_vocab_;
   using DFlashWorkerImpl<TargetInput>::options_;
   using DFlashWorkerImpl<TargetInput>::prepare_stream_;
@@ -45,6 +53,9 @@ class DSparkWorkerImpl final : public DFlashWorkerImpl<TargetInput> {
       const TargetInput& input,
       TargetInput& validate_input,
       LlmForwardInput& draft_forward_input) override;
+
+ private:
+  friend class DSparkInputPaddingTest;
 };
 
 }  // namespace xllm

@@ -12,9 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import subprocess
+import sys
+from importlib.util import find_spec
 from unittest.mock import Mock
 
 import pytest
+import torch
 
 from xllm.python import registry
 
@@ -46,3 +50,30 @@ def test_glm5_next_text_and_vl_registry_entries_are_distinct(monkeypatch: pytest
 
     assert text_cls.__name__ == "Glm5NextForCausalLM"
     assert vl_cls.__name__ == "Glm5NextVLModel"
+
+
+@pytest.mark.skipif(
+    not registry.current_platform.is_npu()
+    or not torch.npu.is_available()
+    or not torch.npu.get_device_name().startswith("Ascend910_93")
+    or find_spec("cann_ops_transformer") is None,
+    reason="requires the CANN operator package on Ascend A3",
+)
+def test_runtime_initializes_without_optional_v41_cann_operators() -> None:
+    # Runtime bindings are process-wide. Probe the missing operators in a fresh worker.
+    script = """
+import cann_ops_transformer
+import torch
+from xllm import xllm_export
+from xllm.python import initialize_runtime
+from xllm_kernel.ops.attention.mla import has_prepared_sparse_flash_mla
+
+torch.npu.init()
+cann_ops_transformer.sparse_flash_mla = None
+cann_ops_transformer.npu_mega_moe = None
+initialize_runtime()
+from xllm.python.attention.sfa_dcp_backend import SfaDcpAttentionBackend
+
+assert not has_prepared_sparse_flash_mla()
+"""
+    subprocess.run([sys.executable, "-c", script], check=True)

@@ -33,9 +33,8 @@ limitations under the License.
 namespace xllm {
 
 template <typename Input>
-void prepare_dummy_input(Input& input, const WorkerImpl& worker) {
+void prepare_dummy_input(Input& input, const ModelContext& context) {
   auto& params = input.input_params;
-  const auto& context = worker.context_;
   const auto& parallel = context.get_parallel_args();
   if (params.meta.num_sequences != 0 ||
       params.meta.batch_forward_type.is_empty() ||
@@ -43,23 +42,18 @@ void prepare_dummy_input(Input& input, const WorkerImpl& worker) {
        parallel.mapping_data().empty())) {
     return;
   }
-  const auto& options = worker.options();
-  const int32_t num_speculative_tokens = options.num_speculative_tokens();
-  int32_t query_width = num_speculative_tokens + 1;
-  if (options.is_draft_engine()) {
-    const auto& algorithm = options.speculative_algorithm();
-    if (SpeculativeConfig::is_dspark_algorithm(algorithm)) {
-      query_width = num_speculative_tokens;
-    } else if (SpeculativeConfig::is_eagle_family(algorithm)) {
-      query_width = 1;
-    }
-  }
+  const int32_t query_width = context.num_decode_tokens_per_req();
   if (query_width == 1 && input.token_ids.defined() &&
       input.token_ids.numel() != 0) {
     return;
   }
   build_dummy_forward_input(input, query_width, context);
   if (query_width > 1) {
+    if (has_linear_attention_layers(context.get_model_args())) {
+      params.num_accepted_tokens_host = {1};
+      params.num_accepted_tokens =
+          torch::ones({1}, input.token_ids.options().dtype(torch::kInt32));
+    }
     params.meta.batch_forward_type = BatchForwardType::CHUNKED_PREFILL;
     params.meta.q_max_seq_len = query_width;
     params.meta.kv_max_seq_len = query_width;
@@ -84,8 +78,8 @@ void scale_decode_parallel_token_counts(Params& params, int32_t query_width) {
       params.expert.eplb_decode_token_mask, query_width);
 }
 
-template void prepare_dummy_input(LlmForwardInput&, const WorkerImpl&);
-template void prepare_dummy_input(VlmForwardInput&, const WorkerImpl&);
+template void prepare_dummy_input(LlmForwardInput&, const ModelContext&);
+template void prepare_dummy_input(VlmForwardInput&, const ModelContext&);
 template void scale_decode_parallel_token_counts(LlmModelParams&, int32_t);
 template void scale_decode_parallel_token_counts(VlmModelParams&, int32_t);
 
@@ -162,7 +156,7 @@ SpeculativeWorkerImpl<TargetInput>::SpeculativeWorkerImpl(
 template <typename TargetInput>
 void SpeculativeWorkerImpl<TargetInput>::prepare_target_input(
     TargetInput& input) {
-  ::xllm::prepare_dummy_input(input, *impl_);
+  ::xllm::prepare_dummy_input(input, impl_->context_);
 }
 
 template <typename TargetInput>

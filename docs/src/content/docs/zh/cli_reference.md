@@ -39,6 +39,7 @@ xLLM 使用 gflags 管理服务启动参数。`--model <PATH>` 是唯一必填�
 | `model` | `string` | `""` | Hugging Face 模型名称或模型路径。 |
 | `backend` | `string` | `""` | 后端模型类型；`llm` 表示纯文本模型，`vlm` 表示多模态模型，`dit` 表示扩散模型。 |
 | `task` | `string` | `"generate"` | 模型任务类型，例如 `generate`、`embed`、`mm_embed`。 |
+| `enable_engram_host_offload` | `bool` | `true` | 将 DeepSeek-V4.1 Ascend INT8 Engram 权重表存放在主存，由同节点 DP 组共享。优先使用大页，在辅助流查表并提前发起 TP AllGather。 |
 | `enable_return_embedding_modality_tags` | `bool` | `false` | 是否在完整序列 embedding 中返回每个 token 的 modality tag。 |
 | `limit_image_per_prompt` | `int32` | `8` | 每个 prompt 允许的最大图片数量，仅用于多模态模型。 |
 | `max_encoder_cache_size` | `int64` | `0` | 每个 worker 的 encoder cache 最大显存大小，单位 MB；`0` 表示禁用 encoder cache。 |
@@ -73,6 +74,7 @@ xLLM 使用 gflags 管理服务启动参数。`--model <PATH>` 是唯一必填�
 | `kv_cache_dtype` | `string` | `"auto"` | KV Cache 格式。`auto` 与模型 dtype 对齐；`int8` 保留已有 MLU/NPU 支持。SM90 的 CUDA Python Executor 另支持 `fp8_e4m3` 常驻页；GDN 状态保留原 dtype。原生 FP8 使用 FA3 执行打包 Prefill、使用 XQA 执行 Decode，支持 16、32、64 或 128 的块大小，要求关闭 VMM。 模型可在 `config.json` 的 `quantization_config.kv_cache_scales` 中提供固定反量化 Scale（FP32 正规正数），例如 `{"k": 0.125, "v": 0.5}`。K、V 各自缺省为 1.0。 |
 | `indexer_cache_dtype` | `string` | `"auto"` | 带 indexer cache 的模型所使用的 indexer cache 数据类型。支持 `auto` 和 `int8`；`auto` 表示与模型 dtype 对齐且不量化，`int8` 表示启用 INT8 indexer cache 量化。 |
 | `enable_prefix_cache` | `bool` | `true` | 是否在 block manager 中启用 prefix cache；详见 [Prefix Cache](/zh/features/prefix_cache/)。 |
+| `enable_swa_bounded_replay` | `bool` | `true` | KV 位于本机设备时，DeepSeek-V4.1 Python decoder prefill 只计算每条请求的提示词尾窗。开启 prefix cache 后，Block KV 命中且 SWA KV 缺失时也会回放 encoder 窗口。 |
 | `kv_events_config` | `string` | `""` | KV 驻留事件发布配置，为 JSON 对象字符串；空字符串禁用上报。JSON 字段和示例见下文。 |
 | `enable_in_batch_prefix_cache` | `bool` | `false` | 是否将已准入的 prefill 完整 block 缓存进 prefix cache，使同一 batch 内的后续请求可以共享。 |
 | `max_linear_state_cache_slots` | `int64` | `0` | linear-attention state cache 的最大活跃槽位数；`0` 表示根据可用 KV Cache 预算自动推导容量。 |
@@ -234,6 +236,7 @@ xLLM 使用 gflags 管理服务启动参数。`--model <PATH>` 是唯一必填�
 |:---------|:-----|:-------|:---------|
 | `extension_impl` | `string` | `""` | 为模型、执行器等注册组件选择原生扩展实现族；空值保留原有选择方式。所选实现族必须已注册；该实现族未注册的组件继续使用原有选择方式。 |
 | `enable_graph` | `bool` | `false` | 是否在 decode 阶段启用图执行以降低 kernel launch 开销和设备空闲时间；支持 CUDA Graph、ACL Graph（NPU）、MLU Graph 和 DCU Graph，详见 [图执行](/zh/features/graph_mode/)。 |
+| `python_graph_backend` | `string` | NPU 为 `aclgraph`，其他平台为 `off` | 选择 Python 图后端。NPU 上 ACL Graph 用于 decode，prefill 走 eager。如果旧启动命令只设置了 `--python_graph_backend=aclgraph`，请补上 `--enable_graph=true`。省略开关时走 eager。 |
 | `disable_graph_warmup` | `bool` | `false` | 跳过启动 graph 预热及在线 VLM 图像预热。否则，支持图像且未启用 PD 分离的 VLM 服务会在接收请求前完成多条合成图像请求：采用模型图像尺寸的正方形（未指定时边长为 448 像素）、896×896、1344×1792 和 1792×1344（宽×高）。使用模型正常的图像处理器缩放；未覆盖的 shape 仍可能存在首次执行开销。 |
 | `enable_graph_double_buffer` | `bool` | `true` | 是否为 NPU schedule-overlap decode 启用双缓冲 ACL graph 持久化参数与 graph 实例。 |
 | `enable_graph_mode_decode_no_padding` | `bool` | `false` | decode 阶段是否按实际 `num_tokens` 捕获 graph，而不是按 padding 后 shape 捕获。 |

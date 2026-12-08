@@ -39,7 +39,11 @@ const CachePartitionId& KVCacheState::writable_partition_id(BlockType type) {
 
 void KVCacheState::bind_partition(const CachePartitionId& id,
                                   CacheRetention retention,
-                                  std::optional<BlockType> legacy_type) {
+                                  std::optional<BlockType> legacy_type,
+                                  bool request_local_window) {
+  if (request_local_window) {
+    request_local_window_partition_id_ = id;
+  }
   if (legacy_type.has_value()) {
     const CachePartitionId previous = partition_id(*legacy_type);
     if (!(previous == id)) {
@@ -257,6 +261,9 @@ size_t KVCacheState::shared_blocks_num(const CachePartitionId& id) const {
 }
 
 size_t KVCacheState::shared_tokens_num() const {
+  if (exact_shared_tokens_.has_value()) {
+    return *exact_shared_tokens_;
+  }
   // Shared token count is a sequence-level value: shared_blocks * block_size
   // is the same across cache-bearing block types by construction (composite
   // trim keeps every leaf aligned to a common safe_hit). Read it off any type
@@ -388,6 +395,12 @@ size_t KVCacheState::current_max_tokens_capacity() const {
   return capacity;
 }
 
+Slice<Block> KVCacheState::request_local_window_blocks() const {
+  return request_local_window_partition_id_
+             ? blocks(*request_local_window_partition_id_)
+             : Slice<Block>();
+}
+
 bool KVCacheState::has_multi_block_export() const {
   return std::ranges::any_of(kMultiBlockExportOrder, [this](BlockType type) {
     return num_blocks(type) != 0;
@@ -469,6 +482,9 @@ void KVCacheState::reset() {
   }
   composite_blocks_.clear();
   block_sizes_.clear();
+  exact_shared_tokens_.reset();
+  swa_replay_start_.reset();
+  request_local_window_partition_id_.reset();
 }
 
 Slice<Block> KVCacheState::blocks(BlockType type) const {

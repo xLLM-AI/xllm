@@ -35,7 +35,7 @@ namespace xllm {
 class JsonObjectGrammarState;
 
 template <typename Input>
-void prepare_dummy_input(Input& input, const WorkerImpl& worker);
+void prepare_dummy_input(Input& input, const ModelContext& context);
 
 template <typename Params>
 void scale_decode_parallel_token_counts(Params& params, int32_t query_width);

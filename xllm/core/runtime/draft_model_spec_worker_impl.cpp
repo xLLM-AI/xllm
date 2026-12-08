@@ -219,7 +219,7 @@ DraftModelSpecWorkerImpl<TargetInput>::DraftModelSpecWorkerImpl(
           worker_type),
       draft_impl_([&] {
         auto prepare_input = [this](LlmForwardInput& input) {
-          ::xllm::prepare_dummy_input(input, *draft_impl_);
+          ::xllm::prepare_dummy_input(input, draft_impl_->context_);
 #if defined(USE_NPU)
           prepare_draft_padding(input.input_params);
 #endif

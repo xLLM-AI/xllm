@@ -77,6 +77,7 @@ class ForwardInputBuilder final {
     std::vector<int32_t> num_scheduled_tokens;
     std::vector<int32_t> num_computed_tokens;
     std::vector<uint8_t> is_prefilling;
+    SwaReplayInput swa_replay;
     std::vector<int32_t> seq_lens;
     std::vector<int32_t> q_seq_lens;
 
@@ -135,6 +136,7 @@ class ForwardInputBuilder final {
   // Configuration
   const bool use_mrope_;
   bool use_multithread_ = false;
+  bool build_swa_replay_ = false;
   ForwardInputOptions options_;
 
   // thread pool for multithreaded processing, not owned

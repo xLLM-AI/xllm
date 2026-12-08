@@ -103,11 +103,12 @@ bool DFlashWorkerImpl<TargetInput>::prepare_draft_metadata(
       !params.multi_block_tables.empty() ||
       (meta.num_sequences == 0 && !draft_impl_->kv_caches().empty() &&
        draft_impl_->kv_caches().front().get_swa_cache().defined());
-  meta.q_max_seq_len = grouped_kv ? 1 : num_decode_tokens_per_req;
-  if (grouped_kv) {
+  if (grouped_kv && !uses_request_row_draft_kv()) {
+    meta.q_max_seq_len = 1;
     meta.actual_num_sequences *= num_decode_tokens_per_req;
     return false;
   }
+  meta.q_max_seq_len = num_decode_tokens_per_req;
   return prepare_draft_padding_tokens(query_input);
 }
 
@@ -569,6 +570,10 @@ void DFlashWorkerImpl<TargetInput>::prepare_validate_inputs(
           ModelParamsView(input_params), options_.block_size());
     }
 #endif
+  } else if constexpr (std::is_same_v<TargetInput, LlmForwardInput>) {
+    // These scheduler placeholders are request rows. The non-recurrent
+    // target verifies physical token rows and does not consume linear state.
+    validate_input.input_params.clear_linear_attention_state();
   }
   validate_input.runtime.metadata_ready_event =
       prepare_stream_->record_event_or_sync();
@@ -653,6 +658,12 @@ void DFlashWorkerImpl<TargetInput>::write_context_kv(
       << "DFlash context hidden must already be on the compute device.";
 
   c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();
+  torch::Tensor hidden = context_hidden;
+  torch::Tensor positions = positions_device;
+  torch::Tensor slots = new_cache_slots_device;
+  if (!prepare_context_kv_write(input, hidden, positions, slots)) {
+    return;
+  }
   if (auto& load_synchronizer =
           input.input_params.parallel.layer_wise_load_synchronizer) {
     draft_impl_->set_hierarchy_layer_synchronizer(input.input_params);
@@ -683,10 +694,8 @@ void DFlashWorkerImpl<TargetInput>::write_context_kv(
   }();
 #endif
 
-  CHECK(draft_impl_->write_context_kv(context_hidden,
-                                      positions_device,
-                                      new_cache_slots_device,
-                                      ModelParamsView(input.input_params)))
+  CHECK(draft_impl_->write_context_kv(
+      hidden, positions, slots, ModelParamsView(input.input_params)))
       << "DFlash context-KV scatter failed (layer_synchronizer record_event "
          "returned false); PD-PUSH transfer would deadlock.";
 

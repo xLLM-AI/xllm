@@ -130,6 +130,29 @@ void adapt_mtp_args(ModelArgs& args, [[maybe_unused]] bool is_python_model) {
 
 void adapt_dspark_args(ModelArgs& args,
                        [[maybe_unused]] const JsonReader& config) {
+#if defined(USE_NPU)
+  if (args.model_type() == "deepseek_v41") {
+    const int32_t num_draft_layers = args.num_nextn_predict_layers();
+    CHECK_GT(num_draft_layers, 0)
+        << "DeepSeek-V4.1 DSpark requires at least one draft layer.";
+    args.n_routed_experts(
+        config.value_or<int32_t>("text_config.dspark_n_routed_experts", 128));
+    args.num_experts_per_tok(
+        config.value_or<int32_t>("text_config.dspark_num_experts_per_tok", 3));
+    args.n_activated_experts(args.num_experts_per_tok());
+    args.kv_source_layer_ids({});
+    args.index_source_layer_ids({});
+    args.candidate_source_layer_id(-1);
+    args.engram_layer_ids({});
+    args.engram_num_embeddings({});
+    args.first_k_dense_replace(0);
+    args.n_layers(num_draft_layers);
+    args.n_hash_layers(0);
+    args.compress_ratios(std::vector<int32_t>(num_draft_layers, 0));
+    args.model_type(std::string(kDeepseekV41DSparkModelType));
+    return;
+  }
+#endif
   if (is_deepseek_v4_family(args.model_type())) {
     args.model_type(/*value=*/"deepseek_v4_dspark");
 #if defined(USE_NPU)
@@ -153,7 +176,8 @@ std::vector<int32_t> capture_layers_from_config(const JsonReader& reader) {
       reader.value_or<std::vector<int32_t>>(
           std::vector<std::string>{"dspark_target_layer_ids",
                                    "target_layer_ids",
-                                   "dflash_config.target_layer_ids"},
+                                   "dflash_config.target_layer_ids",
+                                   "text_config.dspark_target_layer_ids"},
           std::vector<int32_t>{});
   if (!capture_layer_ids.empty()) {
     return capture_layer_ids;
@@ -232,9 +256,12 @@ void apply_block_diffusion_target_config(ModelArgs& args,
   const std::string config_path = draft_model_path + "/config.json";
   CHECK(reader.parse(config_path))
       << "Failed to parse block-diffusion draft config: " << config_path;
-  const int32_t mask_token_id = reader.value_or<int32_t>(
-      {"dflash_config.mask_token_id", "mask_token_id", "dspark_noise_token_id"},
-      /*default=*/-1);
+  const int32_t mask_token_id =
+      reader.value_or<int32_t>({"dflash_config.mask_token_id",
+                                "mask_token_id",
+                                "dspark_noise_token_id",
+                                "text_config.dspark_noise_token_id"},
+                               /*default=*/-1);
   CHECK_GE(mask_token_id, 0)
       << "Block-diffusion draft config requires mask_token_id, "
          "dflash_config.mask_token_id, or dspark_noise_token_id.";

@@ -44,6 +44,7 @@ limitations under the License.
 #include "core/platform/device.h"
 #include "core/platform/npu/npu_layer_synchronizer.h"
 #include "core/runtime/dflash_worker_impl.h"
+#include "core/runtime/dspark_worker_impl.h"
 #include "core/runtime/llm_worker_impl.h"
 #include "core/runtime/vlm_worker_impl.h"
 #include "models/model_registry.h"
@@ -242,9 +243,13 @@ class DFlashInputTestWorker final : public DFlashWorkerImpl<Input> {
   using DFlashWorkerImpl<Input>::DFlashWorkerImpl;
   using DFlashWorkerImpl<Input>::prepare_target_input;
 
+  void set_target_context(ModelContext context) {
+    this->impl_->context_ = std::move(context);
+  }
+
   void set_hybrid_target_context(ModelContext context) {
     context.set_model_impl("python");
-    this->impl_->context_ = std::move(context);
+    set_target_context(std::move(context));
     this->target_is_hybrid_recurrent_ = true;
   }
 };
@@ -274,7 +279,8 @@ TEST(DFlashInputPaddingTest,
         ModelContext(parallel_args,
                      args,
                      QuantArgs{},
-                     torch::TensorOptions().device(device)));
+                     torch::TensorOptions().device(device),
+                     options.num_speculative_tokens()));
     for (const bool is_decode : {false, true}) {
       SCOPED_TRACE(is_decode ? "decode" : "prefill");
       Input input;
@@ -318,6 +324,63 @@ TEST(DFlashInputPaddingTest,
     }
   }
 }
+
+}  // namespace
+
+class DSparkInputPaddingTest : public ::testing::Test {
+ protected:
+  static void prepare_target_input(DSparkWorkerImpl<LlmForwardInput>& worker,
+                                   ModelContext context,
+                                   LlmForwardInput& input) {
+    worker.impl_->context_ = std::move(context);
+    worker.prepare_target_input(input);
+  }
+};
+
+TEST_F(DSparkInputPaddingTest, IdleV41TargetUsesPhysicalDecodeTokens) {
+  const torch::Device device(torch::kPrivateUse1, /*index=*/0);
+  ParallelArgs parallel(
+      /*rank=*/0, /*world_size=*/16, /*process_group=*/nullptr);
+  parallel.dp_size(4);
+  runtime::Options options;
+  options.backend("llm")
+      .model_impl("python")
+      .enable_graph(true)
+      .speculative_algorithm("DSpark")
+      .num_speculative_tokens(5)
+      .block_size(128);
+  DSparkWorkerImpl<LlmForwardInput> worker(parallel, device, options);
+  ModelArgs args;
+  args.model_type("deepseek_v41");
+  ModelContext context(parallel,
+                       args,
+                       QuantArgs{},
+                       torch::TensorOptions().device(device),
+                       /*num_speculative_tokens=*/5);
+  context.set_model_impl("python");
+  context.set_enable_graph(true);
+
+  LlmForwardInput input;
+  input.input_params.meta.batch_forward_type = BatchForwardType::DECODE;
+  input.input_params.parallel.dp_global_token_nums = {0, 6, 6, 6};
+  prepare_target_input(worker, std::move(context), input);
+
+  const auto& batch = input.input_params.meta.execution_batch;
+  EXPECT_TRUE(input.input_params.meta.batch_forward_type.is_decode());
+  EXPECT_EQ(batch.num_reqs, 0);
+  EXPECT_EQ(batch.num_tokens, 6);
+  EXPECT_EQ(input.token_ids.numel(), 6);
+  const auto metadata = layer::AttentionMetadataBuilder::build(
+      ModelParamsView(input.input_params),
+      /*enable_mla=*/true,
+      std::nullopt,
+      device);
+  EXPECT_TRUE(metadata.is_dummy);
+  EXPECT_EQ(metadata.slot_mapping.numel(), 6);
+  EXPECT_TRUE(metadata.slot_mapping.eq(-1).all().item<bool>());
+}
+
+namespace {
 
 using CompletionCase = std::tuple<WorkerKind, ForwardCompletion, bool>;
 

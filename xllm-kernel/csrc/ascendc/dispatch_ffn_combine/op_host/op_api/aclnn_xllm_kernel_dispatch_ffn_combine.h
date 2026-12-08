@@ -38,6 +38,7 @@ extern "C" {
  * @param [in] probs: The probabilities tensor.
  * @param [in] group: string identifying the communication domain name.
  * @param [in] maxOutputSize: The maximum output size.
+ * @param [in] worldSize: The number of ranks in the EP communicator.
  * @param [out] out: result of computation + communication; same dtype as input.
  * @param [out] workspaceSize: workspace size to allocate on the NPU device
  * side.
@@ -57,6 +58,7 @@ aclnnXllmKernelDispatchFFNCombineGetWorkspaceSize(
     const char* group,
     int64_t maxOutputSize,
     double swigluLimit,
+    int64_t worldSize,
     const aclTensor* out,
     const aclTensor* expertTokenNums,
     uint64_t* workspaceSize,

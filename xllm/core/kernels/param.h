@@ -1431,6 +1431,7 @@ struct DispatchFFNCombineParams {
   std::string group;
   int64_t max_output_size = 0;
   double swiglu_limit = 0.0;
+  int64_t world_size = 0;
   // Optional preallocated outputs. If absent, wrapper allocates them.
   std::optional<torch::Tensor> output = std::nullopt;
   std::optional<torch::Tensor> expert_token_nums = std::nullopt;
