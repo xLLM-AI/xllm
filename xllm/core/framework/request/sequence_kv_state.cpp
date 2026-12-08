@@ -284,40 +284,49 @@ void KVCacheState::add_shared_blocks(std::vector<Block>&& shared_blocks,
   if (shared_blocks.empty()) {
     return;
   }
-  const auto& id = writable_partition_id(/*type=*/BlockType::KV);
-  remember_block_size(id, shared_blocks);
-  const size_t num_hit_blocks = shared_blocks.size();
-  auto& blocks = composite_blocks_[id];
-  auto& shared = num_owned_shared_blocks_[id];
-  auto& cached = num_cached_blocks_[id];
-  if (num_hit_blocks <= blocks.size()) {
-    if (shared < num_hit_blocks) {
-      std::move(shared_blocks.begin(), shared_blocks.end(), blocks.begin());
-      shared = num_hit_blocks;
-    }
-    cached = std::max(cached, num_hit_blocks);
+  const size_t block_size = shared_blocks.front().size();
+  const size_t prefix_tokens =
+      DenseCacheRestore(block_size)
+          .prefix_tokens(shared_blocks.size(), current_total_num_tokens);
+  if (prefix_tokens <= kv_cache_tokens_num_) {
+    Block::release(std::move(shared_blocks));
     return;
   }
 
-  const size_t block_size = shared_blocks.front().size();
-  const size_t matched_tokens = num_hit_blocks * block_size;
-  const bool exact_match = matched_tokens == current_total_num_tokens;
-  const size_t prefix_tokens =
-      exact_match ? DenseCacheRestore(block_size)
-                        .prefix_tokens(num_hit_blocks, current_total_num_tokens)
-                  : matched_tokens;
-  CHECK_LT(prefix_tokens, current_total_num_tokens);
-
-  blocks = std::move(shared_blocks);
-  if (exact_match) {
-    // Recompute the last prompt token without retaining the matched tail block.
-    Block& released = blocks.back();
-    released.manager()->release(std::span<Block>(&released, /*size=*/1));
-    blocks.pop_back();
+  const auto& id = writable_partition_id(/*type=*/BlockType::KV);
+  remember_block_size(id, shared_blocks);
+  auto& blocks = composite_blocks_[id];
+  auto& shared = num_owned_shared_blocks_[id];
+  const size_t num_shared_blocks = prefix_tokens / block_size;
+  if (blocks.empty()) {
+    if (num_shared_blocks < shared_blocks.size()) {
+      Block& tail = shared_blocks.back();
+      tail.manager()->release(std::span<Block>(&tail, /*count=*/1));
+      shared_blocks.pop_back();
+    }
+    blocks = std::move(shared_blocks);
+  } else {
+    const size_t replacement_end = std::min(num_shared_blocks, blocks.size());
+    // Capacity may extend beyond readable KV. Replace only the newly reusable
+    // prefix, keeping the private tail available for the next forward.
+    for (size_t index = shared; index < replacement_end; ++index) {
+      Block& block = blocks[index];
+      if (BlockManager* manager = block.manager()) {
+        manager->release(std::span<Block>(&block, /*count=*/1));
+      }
+      block = std::move(shared_blocks[index]);
+    }
+    blocks.reserve(std::max(blocks.size(), num_shared_blocks));
+    for (size_t index = blocks.size(); index < num_shared_blocks; ++index) {
+      blocks.emplace_back(std::move(shared_blocks[index]));
+    }
   }
-  shared = blocks.size();
-  cached = shared;
+  shared = num_shared_blocks;
+  num_cached_blocks_[id] = std::max(num_cached_blocks(id), num_shared_blocks);
   kv_cache_tokens_num_ = prefix_tokens;
+  // Release duplicate prefix aliases and the matched prompt tail that must be
+  // recomputed. Cache-only ownership must stop counting as active usage.
+  Block::release(std::move(shared_blocks));
 }
 
 void KVCacheState::mount_composite_shared(const CachePartitionId& id,

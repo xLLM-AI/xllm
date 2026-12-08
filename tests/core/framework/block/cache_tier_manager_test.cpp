@@ -665,7 +665,7 @@ TEST_F(CacheTierManagerTest,
   }
   pool.deallocate(&sequence);
   EXPECT_FALSE(sequence.has_any_blocks());
-  EXPECT_FALSE(cancelled->complete());
+  EXPECT_FALSE(cancelled->retire());
   EXPECT_EQ(pool.num_used_blocks(), (std::vector<size_t>{3}));
   EXPECT_FALSE(pool.complete_pd_receive(&sequence, cancelled));
 
@@ -682,7 +682,7 @@ TEST_F(CacheTierManagerTest,
   cancelled.reset();
   EXPECT_EQ(pool.num_used_blocks(), (std::vector<size_t>{3}));
   pool.deallocate_without_cache(&sequence);
-  EXPECT_FALSE(current->complete());
+  EXPECT_FALSE(current->retire());
   EXPECT_EQ(pool.num_blocks_in_prefix_cache(), (std::vector<size_t>{0}));
   current.reset();
   EXPECT_EQ(pool.num_free_blocks(), free_before);
