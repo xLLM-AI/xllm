@@ -27,6 +27,7 @@ limitations under the License.
 #include <string>
 #include <system_error>
 
+#include "core/common/global_flags.h"
 #include "core/framework/config/disagg_pd_config.h"
 #include "core/framework/config/distributed_config.h"
 #include "core/framework/config/dit_config.h"
@@ -140,14 +141,6 @@ JsonReader load_json_file(const std::string& config_path) {
   JsonReader reader;
   if (!config_path.empty()) {
     reader.parse(config_path);
-  }
-  return reader;
-}
-
-JsonReader parse_json_string(std::string_view config_json) {
-  JsonReader reader;
-  if (!config_json.empty()) {
-    reader.parse_text(std::string(config_json));
   }
   return reader;
 }

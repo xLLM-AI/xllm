@@ -24,43 +24,6 @@ limitations under the License.
 #include <utility>
 
 namespace xllm {
-namespace {
-
-bool has_request_overlap(const std::vector<std::string>& current_request_ids,
-                         const std::vector<std::string>& prior_request_ids) {
-  if (current_request_ids.empty() || prior_request_ids.empty()) {
-    return true;
-  }
-  const auto first_current = std::find_if(
-      current_request_ids.begin(),
-      current_request_ids.end(),
-      [](const std::string& request_id) { return !request_id.empty(); });
-  if (first_current == current_request_ids.end()) {
-    return false;
-  }
-  // Stable decode batches usually match before a lookup table is needed.
-  if (std::find(prior_request_ids.begin(),
-                prior_request_ids.end(),
-                *first_current) != prior_request_ids.end()) {
-    return true;
-  }
-
-  std::unordered_set<std::string_view> prior_requests;
-  prior_requests.reserve(prior_request_ids.size());
-  for (const std::string& request_id : prior_request_ids) {
-    if (!request_id.empty()) {
-      prior_requests.emplace(request_id);
-    }
-  }
-  return std::any_of(std::next(first_current),
-                     current_request_ids.end(),
-                     [&prior_requests](const std::string& request_id) {
-                       return !request_id.empty() &&
-                              prior_requests.contains(request_id);
-                     });
-}
-
-}  // namespace
 
 ScheduleOverlapState::ScheduleOverlapState(bool publish_to_host,
                                            bool retain_tokenless_output,
@@ -79,6 +42,11 @@ ScheduleOverlapState::~ScheduleOverlapState() {
     CHECK(prior_output_.ready_event->synchronize())
         << "failed to retire final asynchronous overlap input";
   }
+}
+
+bool ScheduleOverlapState::has_output() const {
+  return prior_output_.sample_output.next_tokens.defined() ||
+         retain_tokenless_output_ || !prior_output_.json_object_errors.empty();
 }
 
 bool ScheduleOverlapState::record(
@@ -104,9 +72,14 @@ bool ScheduleOverlapState::record(
       return false;
     }
   }
-  update_prior_output(std::move(output),
-                      std::move(request_ids),
-                      std::move(sample_sequence_ids));
+  prior_output_ = output ? std::move(*output) : ForwardOutput();
+  if (output && has_output()) {
+    request_ids_ = std::move(request_ids);
+    sample_sequence_ids_ = std::move(sample_sequence_ids);
+  } else {
+    request_ids_.clear();
+    sample_sequence_ids_.clear();
+  }
   if (publish_to_host_) {
     pending_ = true;
     condition_.notify_all();
@@ -137,7 +110,30 @@ void ScheduleOverlapState::shutdown() {
 bool ScheduleOverlapState::can_reuse_tokens(
     const std::vector<std::string>& request_ids) const {
   std::lock_guard<std::mutex> lock(mutex_);
-  return has_tokens_ && has_request_overlap(request_ids, request_ids_);
+  const bool has_prior_tokens =
+      prior_output_.sample_output.next_tokens.defined();
+  if (!has_prior_tokens || request_ids.empty() || request_ids_.empty()) {
+    return has_prior_tokens;
+  }
+  const auto first_request = std::ranges::find_if(
+      request_ids, [](const std::string& id) { return !id.empty(); });
+  const bool has_first_request = first_request != request_ids.end();
+  if (!has_first_request ||
+      std::ranges::find(request_ids_, *first_request) != request_ids_.end()) {
+    return has_first_request;
+  }
+  std::unordered_set<std::string_view> prior_requests;
+  prior_requests.reserve(request_ids_.size());
+  for (const auto& id : request_ids_) {
+    if (!id.empty()) {
+      prior_requests.emplace(id);
+    }
+  }
+  return std::any_of(std::next(first_request),
+                     request_ids.end(),
+                     [&prior_requests](const std::string& id) {
+                       return prior_requests.contains(id);
+                     });
 }
 
 void ScheduleOverlapState::retire_prior_inputs() {
@@ -172,21 +168,6 @@ void ScheduleOverlapState::retire_deferred_inputs(bool wait) {
   CHECK(complete || !wait) << "failed to retire deferred overlap input";
   if (complete) {
     deferred_release_.reset();
-  }
-}
-
-void ScheduleOverlapState::update_prior_output(
-    std::optional<ForwardOutput> output,
-    std::vector<std::string> request_ids,
-    std::vector<std::string> sample_sequence_ids) {
-  prior_output_ =
-      output.has_value() ? std::move(output.value()) : ForwardOutput();
-  request_ids_ = std::move(request_ids);
-  sample_sequence_ids_ = std::move(sample_sequence_ids);
-  has_tokens_ = prior_output_.sample_output.next_tokens.defined();
-  if (!output.has_value() || !has_output()) {
-    request_ids_.clear();
-    sample_sequence_ids_.clear();
   }
 }
 

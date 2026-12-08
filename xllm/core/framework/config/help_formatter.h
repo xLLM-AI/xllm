@@ -22,53 +22,13 @@ limitations under the License.
 #include <string>
 #include <vector>
 
-#include "core/framework/config/disagg_pd_config.h"
-#include "core/framework/config/distributed_config.h"
-#include "core/framework/config/dit_config.h"
-#include "core/framework/config/eplb_config.h"
-#include "core/framework/config/execution_config.h"
-#include "core/framework/config/kernel_config.h"
-#include "core/framework/config/kv_cache_config.h"
-#include "core/framework/config/kv_cache_store_config.h"
-#include "core/framework/config/load_config.h"
-#include "core/framework/config/model_config.h"
 #include "core/framework/config/option_category.h"
-#include "core/framework/config/parallel_config.h"
-#include "core/framework/config/profile_config.h"
-#include "core/framework/config/scheduler_config.h"
-#include "core/framework/config/service_config.h"
-#include "core/framework/config/speculative_config.h"
 
 namespace xllm {
 
 class HelpFormatter {
  public:
-  [[nodiscard]] static const std::vector<OptionCategory>& option_categories() {
-    static const OptionCategory kConfigOptionCategory = {
-        "CONFIG OPTIONS",
-        {"config_json_file",
-         "enable_dump_config_json",
-         "dump_config_json_file"}};
-    static const std::vector<OptionCategory> kOptionCategories = {
-        kConfigOptionCategory,
-        ServiceConfig::option_category(),
-        ModelConfig::option_category(),
-        LoadConfig::option_category(),
-        KVCacheConfig::option_category(),
-        KVCacheStoreConfig::option_category(),
-        SchedulerConfig::option_category(),
-        ParallelConfig::option_category(),
-        EPLBConfig::option_category(),
-        DistributedConfig::option_category(),
-        DisaggPDConfig::option_category(),
-        SpeculativeConfig::option_category(),
-        ProfileConfig::option_category(),
-        ExecutionConfig::option_category(),
-        KernelConfig::option_category(),
-        DiTConfig::option_category(),
-    };
-    return kOptionCategories;
-  }
+  [[nodiscard]] static const std::vector<OptionCategory>& option_categories();
 
   static std::string generate_help() {
     std::ostringstream oss;

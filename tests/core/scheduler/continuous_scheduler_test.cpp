@@ -895,13 +895,15 @@ TEST(EnginePrefixCacheTest, FullAttentionDecodeStillReusesKvPrefixes) {
   const std::vector<int32_t> prompt{1, 2, 3, 4, 5, 6, 7, 8};
   auto first_request = generate_request_with_prompt_tokens(prompt, 4, 32);
   Sequence* first_sequence = first_request->sequences().front().get();
-  ASSERT_TRUE(pool->try_allocate(first_sequence));
+  ASSERT_TRUE(pool->allocate(first_sequence));
+  first_sequence->kv_state().set_kv_cache_tokens_num(
+      first_sequence->num_tokens());
   pool->publish_prefix(first_sequence);
   EXPECT_GT(pool->num_blocks_in_prefix_cache().front(), 0u);
 
   auto second_request = generate_request_with_prompt_tokens(prompt, 4, 32);
   Sequence* second_sequence = second_request->sequences().front().get();
-  ASSERT_TRUE(pool->try_allocate(second_sequence));
+  ASSERT_TRUE(pool->allocate(second_sequence));
   EXPECT_GT(second_sequence->kv_state().shared_tokens_num(), 0u);
   EXPECT_EQ(second_sequence->kv_state().blocks(BlockType::KV).front().id(),
             first_sequence->kv_state().blocks(BlockType::KV).front().id());
@@ -1741,7 +1743,8 @@ TEST(ContinuousSchedulerTest, DecodeResumesAfterRestoringImagePromptCache) {
   Sequence* sequence = request->sequences().front().get();
   sequence->mutable_mm_data().mark_spans_only();
   auto* pool = engine.kv_cache_manager();
-  ASSERT_TRUE(pool->try_allocate(sequence));
+  ASSERT_TRUE(pool->allocate(sequence));
+  sequence->kv_state().set_kv_cache_tokens_num(sequence->num_tokens());
   sequence->append_token(Token(42));
   pool->deallocate(sequence);
   ASSERT_EQ(sequence->kv_cache_tokens_num(), 0u);
@@ -2120,14 +2123,6 @@ TEST(ContinuousSchedulerTest,
 
 TEST(ContinuousSchedulerTest,
      PDDecodeBestOfNExpandsAndSharesPromptViaPrefixCache) {
-  // Disagg PD decode instance flow:
-  //   1. request arrives from the prefill instance with kv_cache_tokens_num
-  //      already advanced (try_allocate + append_token(first_token)).
-  //   2. ContinuousScheduler::prepare_batch must short-circuit the waiting
-  //      queue and push directly into running_requests_.
-  //   3. handle_running_requests must trigger expand_sequences(true) and
-  //      cache(seq[0]) so the expanded seq[1..best_of-1] can hit the
-  //      shared prompt blocks via prefix cache.
   SchedulerOptions opt = create_scheduler_options(1024, 16, 0, 1024, 1);
   auto engine =
       std::make_unique<FakeEngine>(32, 4, /*enable_prefix_cache=*/true);
@@ -2144,8 +2139,8 @@ TEST(ContinuousSchedulerTest,
                                                kBestOf);
 
   Sequence* seq0 = request->sequences()[0].get();
-  ASSERT_TRUE(kv_cache_manager->try_allocate(seq0));
-  ASSERT_EQ(seq0->kv_state().kv_cache_tokens_num(), seq0->num_prompt_tokens());
+  ASSERT_TRUE(kv_cache_manager->allocate(seq0));
+  seq0->kv_state().set_kv_cache_tokens_num(seq0->num_prompt_tokens());
   Token first(42);
   seq0->append_token(first);
 
@@ -2187,8 +2182,8 @@ TEST(ContinuousSchedulerTest, PDDecodeBestOfOneSkipsExpansionAndShares) {
       std::make_unique<TestableContinuousScheduler>(engine.get(), opt);
   KVCacheManager* kv_cache_manager = engine->kv_cache_manager();
 
-  ASSERT_TRUE(kv_cache_manager->try_allocate(seq0));
-  ASSERT_EQ(seq0->kv_state().kv_cache_tokens_num(), seq0->num_prompt_tokens());
+  ASSERT_TRUE(kv_cache_manager->allocate(seq0));
+  seq0->kv_state().set_kv_cache_tokens_num(seq0->num_prompt_tokens());
   Token first(42);
   seq0->append_token(first);
 

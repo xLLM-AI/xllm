@@ -95,7 +95,7 @@ DistributedWorkerManager::DistributedWorkerManager(
     ready.store(false, std::memory_order_relaxed);
   }
 
-  start_worker_servers(options, master_node_addr);
+  start_worker_servers(options);
   if (options.node_rank() == 0) {
     connect_worker_clients(options, master_node_addr);
     start_health_checks();
@@ -396,8 +396,7 @@ void setup_numa_affinity_and_isolation(
 }  // namespace
 
 void DistributedWorkerManager::start_worker_servers(
-    const runtime::Options& options,
-    const std::string& master_node_addr) {
+    const runtime::Options& options) {
   const auto& devices = options.devices();
 
 #if defined(USE_CUDA) || defined(USE_MLU) || defined(USE_DCU)
@@ -491,7 +490,6 @@ void DistributedWorkerManager::start_worker_servers(
 
     worker_servers_.emplace_back(
         std::make_unique<WorkerServer>(i,
-                                       master_node_addr,
                                        worker_ready_[i],
                                        parallel_args,
                                        devices[i],

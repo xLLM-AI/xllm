@@ -31,8 +31,6 @@ class MtpPrepareNextDraftKernel(TilelangKernel):
         {"variant_key": name, "preparation_mode": mode}
         for mode, name in (
             (0, "full_hidden"),
-            (1, "compact_hidden"),
-            (2, "verifier_prefix"),
             (3, "verifier_prefix_int32"),
         )
     ]

@@ -140,11 +140,11 @@ VLMMaster::VLMMaster(const Options& options)
   const SchedulerConfig& scheduler_config = SchedulerConfig::get_instance();
   const std::string model_type =
       get_model_type(options_.model_path(), options_.backend());
-  options_.validate(model_type);
-  options_.enable_mla(should_enable_mla(model_type, options_.backend()));
 #if defined(USE_NPU)
   resolve_npu_kernel_backend(&options_, /*model_component=*/"causal_vlm");
 #endif
+  options_.validate(model_type);
+  options_.enable_mla(should_enable_mla(model_type, options_.backend()));
   CHECK(!options_.enable_disagg_pd() ||
         options_.kv_cache_transfer_mode() == "PUSH")
       << "Disaggregated VLM requires KV cache PUSH.";

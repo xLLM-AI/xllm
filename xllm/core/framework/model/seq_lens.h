@@ -192,7 +192,6 @@ template <bool Ring>
 inline int32_t compute_slot_mapping(const Slice<int32_t>& block_table,
                                     int64_t pos,
                                     int64_t block_size) {
-  CHECK_GT(block_size, 0);
   const int32_t slot = slot_for_position<Ring>(
       block_table, pos, block_size, static_cast<int64_t>(block_table.size()));
   CHECK_NE(slot, kPadSlotId)

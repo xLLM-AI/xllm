@@ -205,7 +205,6 @@ TEST_F(EplbWorkerOptionsTest,
     runtime::Options options;
     options.backend("llm")
         .enable_graph(false)
-        .enable_speculative_decode(true)
         .num_speculative_tokens(4)
         .eplb_worker_config(config);
     runtime::Options draft_options = options;
@@ -263,7 +262,6 @@ TEST_F(EplbWorkerOptionsTest,
   runtime::Options target_options;
   target_options.backend("llm")
       .enable_graph(false)
-      .enable_speculative_decode(true)
       .num_speculative_tokens(4)
       .max_tokens_per_batch(17)
       .max_seqs_per_batch(5);
@@ -439,7 +437,6 @@ TYPED_TEST(EplbWorkerInitializationTest,
     runtime::Options target_options;
     target_options.backend("llm")
         .enable_graph(false)
-        .enable_speculative_decode(true)
         .num_speculative_tokens(4)
         .eplb_worker_config(config);
     runtime::Options draft_options = target_options;

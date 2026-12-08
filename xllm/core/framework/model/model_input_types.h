@@ -121,8 +121,6 @@ Input attention_device_to(const Input& source, const torch::Device& device) {
   out.paged_kv_indptr = safe_to(source.paged_kv_indptr, device);
   out.paged_kv_indices = safe_to(source.paged_kv_indices, device);
   out.paged_kv_last_page_len = safe_to(source.paged_kv_last_page_len, device);
-  out.new_cache_slot_offsets = safe_to(source.new_cache_slot_offsets, device);
-  out.kv_cache_start_offsets = safe_to(source.kv_cache_start_offsets, device);
   out.kv_cache_tokens_nums = safe_to(source.kv_cache_tokens_nums, device);
   out.history_compressed_kv = safe_to(source.history_compressed_kv, device);
   out.history_k_rope = safe_to(source.history_k_rope, device);
@@ -145,8 +143,6 @@ class AttentionDeviceInput final {
   torch::Tensor paged_kv_indptr;
   torch::Tensor paged_kv_indices;
   torch::Tensor paged_kv_last_page_len;
-  torch::Tensor new_cache_slot_offsets;
-  torch::Tensor kv_cache_start_offsets;
   torch::Tensor kv_cache_tokens_nums;
   torch::Tensor history_compressed_kv;
   torch::Tensor history_k_rope;
@@ -233,15 +229,6 @@ class BlockTransferInfo final {
     other.src_block_id = -1;
     other.dst_block_id = -1;
     return *this;
-  }
-
-  std::string to_string() const {
-    std::string rt = ", has_key:";
-    for (int32_t i = 0; i < 16; ++i) {
-      rt += std::to_string(static_cast<int64_t>(hash_key[i])) + " ";
-    }
-    return std::to_string(src_block_id) + "->" + std::to_string(dst_block_id) +
-           ", " + std::to_string(static_cast<uint32_t>(transfer_type)) + rt;
   }
 };
 
@@ -381,16 +368,9 @@ class ParallelInput final {
   // Attention/FFN paths may need the padded counts, while lm_head output
   // compaction must skip true empty DP ranks.
   std::vector<int32_t> raw_dp_global_token_nums;
-  // Per-DP-shard generation derived from the local batch identity. Every shard
-  // receives the full vector so speculative prelaunch reuse decisions remain
-  // collective-order consistent when any shard changes its batch.
-  std::vector<uint64_t> dp_global_batch_generations;
   // max kv seq len of all dp shards. Graph key generation uses this so empty
   // DP decode ranks pick the same graph as ranks with real decode tokens.
   std::vector<int32_t> dp_global_kv_max_seq_lens;
-  // Replicated per-DP-shard JSON grammar presence for collective-safe MTP
-  // prelaunch admission. Missing metadata disables the prelaunch.
-  std::vector<int32_t> dp_global_json_object_active;
   std::vector<int32_t> dp_is_decode;
   // Persistent int8 mask for real MegaMoE rows in a captured graph bucket.
   torch::Tensor mega_active_mask;
@@ -424,9 +404,7 @@ class ParallelInput final {
     out.dp_global_token_nums = dp_global_token_nums;
     out.dp_global_sequence_nums = dp_global_sequence_nums;
     out.raw_dp_global_token_nums = raw_dp_global_token_nums;
-    out.dp_global_batch_generations = dp_global_batch_generations;
     out.dp_global_kv_max_seq_lens = dp_global_kv_max_seq_lens;
-    out.dp_global_json_object_active = dp_global_json_object_active;
     out.dp_is_decode = dp_is_decode;
     out.mega_active_mask = mega_active_mask;
     out.dp_ep_padding_data = dp_ep_padding_data;

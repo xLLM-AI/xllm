@@ -91,7 +91,6 @@ TEST(MluGraphCapacityTest, GroupedRowsCoverRoundedRequests) {
   runtime::Options options;
   options.max_seqs_per_batch(33)
       .num_speculative_tokens(2)
-      .enable_speculative_decode(true)
       .enable_graph_mode_decode_no_padding(false)
       .speculative_algorithm("mtp");
   EXPECT_EQ(mlu::get_graph_token_capacity(
@@ -576,7 +575,6 @@ TEST_F(MluGraphExecutorTest, OverPersistentGraphRowCapacityFallsBackToEager) {
   ExecutionConfig::get_instance().max_tokens_for_graph_mode(1);
   options_.is_draft_engine(false);
   options_.max_tokens_for_graph_mode(128).max_seqs_per_batch(1);
-  options_.enable_speculative_decode(false);
   rebuild_impl();
 
   const int32_t batch_size = 2;
@@ -747,7 +745,6 @@ TEST_F(MluGraphExecutorTest, UnevenDpDecodePadsToTpGraphSize) {
 TEST_F(MluGraphExecutorTest, MtpSeqLensCapacityUsesSpecFactor) {
   options_.is_draft_engine(false);
   options_.num_speculative_tokens(1);
-  options_.enable_speculative_decode(true);
   options_.max_seqs_per_batch(2);
   rebuild_impl();
 
@@ -775,7 +772,6 @@ TEST_F(MluGraphExecutorTest, MtpSeqLensCapacityUsesSpecFactor) {
 TEST_F(MluGraphExecutorTest, MtpSeqLensCapacityIncludesGraphPadding) {
   options_.is_draft_engine(false);
   options_.num_speculative_tokens(2);
-  options_.enable_speculative_decode(true);
   options_.max_seqs_per_batch(8);
   rebuild_impl();
 

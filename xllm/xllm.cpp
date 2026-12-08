@@ -86,7 +86,13 @@ void initialize_configs() {
   const auto flag_inputs = config::FlagInputSnapshot::capture();
   auto scheduler_input = scheduler_config_input_from_flags(flag_inputs);
   auto eplb_input = eplb_config_input_from_flags(flag_inputs);
-  if (const auto& json_config = config::get_parsed_json_config()) {
+  const auto& json_config = config::get_parsed_json_config();
+  ParallelConfig& parallel_config = ParallelConfig::get_instance();
+  parallel_config.initialize();
+  KVCacheConfig::get_instance().initialize(parallel_config);
+  auto speculative_config =
+      config::build_speculative_config(flag_inputs, json_config);
+  if (json_config) {
     merge_scheduler_config_json(scheduler_input, *json_config);
     merge_eplb_config_json(eplb_input, *json_config);
   }
@@ -97,15 +103,13 @@ void initialize_configs() {
   EPLBConfig::get_instance().initialize(eplb_input);
   ExecutionConfig::get_instance().initialize();
   KernelConfig::get_instance().initialize();
-  KVCacheConfig::get_instance().initialize();
   KVCacheStoreConfig::get_instance().initialize();
   LoadConfig::get_instance().initialize();
   ModelConfig::get_instance().initialize();
-  ParallelConfig::get_instance().initialize();
   ProfileConfig::get_instance().initialize();
   SchedulerConfig::get_instance().initialize(scheduler_input);
   ServiceConfig::get_instance().initialize();
-  SpeculativeConfig::get_instance().initialize();
+  SpeculativeConfig::get_instance() = std::move(speculative_config);
 }
 
 Options create_options(const std::string& instance_name, bool is_local) {
@@ -126,11 +130,6 @@ Options create_options(const std::string& instance_name, bool is_local) {
   const ExecutionConfig& execution_config = ExecutionConfig::get_instance();
   const KernelConfig& kernel_config = KernelConfig::get_instance();
   const DiTConfig& dit_config = DiTConfig::get_instance();
-
-#if !defined(USE_NPU)
-  CHECK(!speculative_config.enable_mtp_draft_body_tp1())
-      << "enable_mtp_draft_body_tp1 is only supported on the NPU backend";
-#endif
 
   Options options;
 #if defined(USE_NPU)

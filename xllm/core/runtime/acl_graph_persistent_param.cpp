@@ -32,7 +32,6 @@ limitations under the License.
 #include "core/common/global_flags.h"
 #include "core/framework/config/kernel_config.h"
 #include "core/framework/config/speculative_config.h"
-#include "core/kernels/npu/tilelang/tilelang_ops_api.h"
 #include "core/layers/common/expanded_decode_metadata_builder.h"
 #include "core/runtime/decode_graph_bucket.h"
 #include "core/util/utils.h"
@@ -75,7 +74,7 @@ float get_dp_ep_all2all_buffer_factor(int64_t length) {
 
 int32_t get_mla_capture_kv_seq_len_bucket(const ModelParams& params,
                                           const runtime::Options& options) {
-  const int32_t block_size = std::max<int32_t>(options.block_size(), 1);
+  const int32_t block_size = options.block_size();
   int32_t capture_kv_len =
       std::max<int32_t>(params.meta.kv_max_seq_len, block_size);
   if (!params.parallel.dp_global_kv_max_seq_lens.empty()) {
@@ -94,8 +93,8 @@ int32_t get_mla_capture_kv_seq_len_bucket(const ModelParams& params,
 }
 
 // GraphPersistentParam implementation
-int64_t speculative_verify_block_table_capacity(int64_t max_position_embeddings,
-                                                int64_t block_size) {
+int64_t decode_block_table_capacity(int64_t max_position_embeddings,
+                                    int64_t block_size) {
   CHECK_GT(max_position_embeddings, 0);
   return util::ceil_div(max_position_embeddings, block_size) + 1;
 }
@@ -174,7 +173,7 @@ GraphPersistentParam::GraphPersistentParam(const ModelArgs& args,
   // Block table tensors with maximum possible size
   const int64_t block_size = options.block_size();
   const int64_t max_block_table_len =
-      speculative_verify_block_table_capacity(max_seq_len, block_size);
+      decode_block_table_capacity(max_seq_len, block_size);
   persistent_block_tables_ =
       torch::zeros({metadata_capacity, max_block_table_len},
                    torch::dtype(torch::kInt).device(device));
@@ -405,6 +404,10 @@ void GraphPersistentParam::replace_capture_dp_ep_padding(
   dst.post_lmhead_gather_indices(
       slice_like_source(persistent_dp_ep_padding_.post_lmhead_gather_indices(),
                         src.post_lmhead_gather_indices()));
+}
+
+const runtime::Options& GraphPersistentParam::options() const {
+  return options_;
 }
 
 GraphPersistentParam::~GraphPersistentParam() {
@@ -1527,11 +1530,7 @@ GraphPersistentParam::classify_spec_verify_paged_attention_plan(
     return std::nullopt;
   }
   const int64_t num_rows = params.graph.expanded_kv_seq_lens.numel();
-  const int64_t spec_width = params.meta.q_max_seq_len;
-  if (!kernel::npu::tilelang::
-          has_spec_verify_attention_tiling_update_specialization(
-              spec_width, options_.block_size()) ||
-      num_rows % spec_width != 0) {
+  if (num_rows != std::ssize(params.graph.expanded_kv_seq_lens_vec)) {
     return std::nullopt;
   }
 

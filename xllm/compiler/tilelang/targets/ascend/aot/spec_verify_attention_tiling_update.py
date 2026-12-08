@@ -20,11 +20,6 @@ from xllm.python.kernels_npu.tilelang import (
 from xllm.python.kernels_npu.tilelang import (
     utils as tilelang_utils,
 )
-from xllm.python.kernels_npu.tilelang.spec_verify_attention_tiling_update import (
-    DEFAULT_ASCEND_PASS_CONFIGS,
-    SUPPORTED_SPEC_VERIFY_WIDTHS,
-    build_spec_verify_attention_tiling_update_kernel,
-)
 
 from ....common.spec import DispatchField, TilelangKernel, register_kernel
 
@@ -33,21 +28,13 @@ DEPENDENCY_MODULES = (kernel_impl, tilelang_utils)
 
 @register_kernel
 class SpecVerifyAttentionTilingUpdateKernel(TilelangKernel):
-    DISPATCH_SCHEMA = [
-        DispatchField("spec_width", "int32"),
-    ]
-    SPECIALIZATIONS = [
-        {
-            "variant_key": f"attn_tiling_w{spec_width}",
-            "spec_width": spec_width,
-        }
-        for spec_width in SUPPORTED_SPEC_VERIFY_WIDTHS
-    ]
+    DISPATCH_SCHEMA = [DispatchField("dtype", "dtype")]
+    SPECIALIZATIONS = [{"variant_key": "int32", "dtype": "int32"}]
 
     @staticmethod
-    def generate_source(spec_width: int) -> str:
+    def generate_source(dtype: str) -> str:
         tilelang.disable_cache()
-        kernel = build_spec_verify_attention_tiling_update_kernel(spec_width)
-        with tilelang.tvm.transform.PassContext(opt_level=3, config=DEFAULT_ASCEND_PASS_CONFIGS):
+        kernel = kernel_impl.build_spec_verify_attention_tiling_update_kernel(dtype)
+        with tilelang.tvm.transform.PassContext(opt_level=3, config=tilelang_utils.DEFAULT_ASCEND_PASS_CONFIGS):
             lowered = tilelang.engine.lower(kernel)
         return lowered.kernel_source

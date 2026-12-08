@@ -58,64 +58,39 @@ void update_sequence_embedding(Sequence* seq, const torch::Tensor& embedding) {
 
 void fail_requests(const std::vector<Sequence*>& sequences,
                    const RawForwardOutput& raw_output) {
-  if (raw_output.json_object_errors.empty() &&
-      raw_output.failed_request_ids.empty()) {
+  if (raw_output.json_object_errors.empty()) {
     return;
   }
 
-  struct RequestFailure {
-    Status status;
-    bool matched = false;
-  };
-  std::unordered_map<std::string, RequestFailure> request_errors;
-  request_errors.reserve(raw_output.json_object_errors.size() +
-                         raw_output.failed_request_ids.size());
-  if (!raw_output.json_object_errors.empty()) {
-    std::unordered_map<std::string, Sequence*> sequences_by_sample_id;
-    sequences_by_sample_id.reserve(sequences.size());
-    for (Sequence* sequence : sequences) {
-      const bool inserted =
-          sequences_by_sample_id
-              .emplace(sequence->sample_sequence_id(), sequence)
-              .second;
-      CHECK(inserted) << "duplicate sampled sequence id in batch: "
-                      << sequence->sample_sequence_id();
-    }
-
-    for (const JsonObjectOutputError& error : raw_output.json_object_errors) {
-      const auto sequence_iter =
-          sequences_by_sample_id.find(error.sample_sequence_id);
-      CHECK(sequence_iter != sequences_by_sample_id.end())
-          << "json_object output error references unknown sampled sequence id: "
-          << error.sample_sequence_id;
-
-      request_errors.try_emplace(
-          sequence_iter->second->request_id(),
-          RequestFailure{Status(StatusCode::UNKNOWN,
-                                "json_object constrained decoding failed for " +
-                                    error.sample_sequence_id + ": " +
-                                    error.message)});
-    }
-  }
-  for (const std::string& request_id : raw_output.failed_request_ids) {
-    request_errors.try_emplace(
-        request_id,
-        RequestFailure{Status(StatusCode::UNKNOWN, "KV cache push failed")});
-  }
+  std::unordered_map<std::string, Sequence*> sequences_by_sample_id;
+  sequences_by_sample_id.reserve(sequences.size());
   for (Sequence* sequence : sequences) {
-    auto error = request_errors.find(sequence->request_id());
-    if (error == request_errors.end()) {
-      continue;
-    }
-    error->second.matched = true;
-    if (!sequence->cancelled()) {
-      sequence->fail(error->second.status);
-    }
+    const bool inserted =
+        sequences_by_sample_id.emplace(sequence->sample_sequence_id(), sequence)
+            .second;
+    CHECK(inserted) << "duplicate sampled sequence id in batch: "
+                    << sequence->sample_sequence_id();
   }
-  for (const auto& [request_id, error] : request_errors) {
-    if (!error.matched) {
-      LOG(ERROR) << "KV cache push failure references unknown request_id: "
-                 << request_id;
+
+  std::unordered_map<std::string, Status> request_errors;
+  request_errors.reserve(raw_output.json_object_errors.size());
+  for (const auto& error : raw_output.json_object_errors) {
+    const auto sequence_iter =
+        sequences_by_sample_id.find(error.sample_sequence_id);
+    CHECK(sequence_iter != sequences_by_sample_id.end())
+        << "json_object output error references unknown sampled sequence id: "
+        << error.sample_sequence_id;
+    request_errors.try_emplace(
+        sequence_iter->second->request_id(),
+        Status(/*code=*/StatusCode::UNKNOWN,
+               "json_object constrained decoding failed for " +
+                   error.sample_sequence_id + ": " + error.message));
+  }
+
+  for (Sequence* sequence : sequences) {
+    const auto error = request_errors.find(sequence->request_id());
+    if (error != request_errors.end() && !sequence->cancelled()) {
+      sequence->fail(error->second);
     }
   }
 }

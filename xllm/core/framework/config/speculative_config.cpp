@@ -15,18 +15,23 @@ limitations under the License.
 
 #include "core/framework/config/speculative_config.h"
 
+#include <gflags/gflags.h>
 #include <glog/logging.h>
 
 #include <algorithm>
 #include <filesystem>
-#include <vector>
+#include <limits>
 
-#include "core/common/global_flags.h"
+#include "core/framework/config/config_input.h"
 #include "core/framework/config/config_utils.h"
+#include "core/framework/model/model_type.h"
 
 DEFINE_string(draft_model, "", "draft hf model path to the model file.");
 
-DEFINE_int32(num_speculative_tokens, 0, "Number of speculative tokens.");
+DEFINE_int32(num_speculative_tokens,
+             -1,
+             "Number of speculative tokens. -1 leaves the setting unset. "
+             "Block diffusion can infer the count from the draft checkpoint.");
 
 DEFINE_string(speculative_algorithm,
               "MTP",
@@ -53,6 +58,18 @@ DEFINE_bool(enable_mtp_draft_body_tp1,
             "while keeping the draft LMHead on the target TP group.");
 
 namespace xllm {
+namespace {
+
+constexpr char kDraftModel[] = "draft_model";
+constexpr char kNumSpeculativeTokens[] = "num_speculative_tokens";
+constexpr char kSpeculativeAlgorithm[] = "speculative_algorithm";
+constexpr char kSuffixCacheMaxDepth[] = "speculative_suffix_cache_max_depth";
+constexpr char kSuffixMaxCachedRequests[] =
+    "speculative_suffix_max_cached_requests";
+constexpr char kEnableProbabilisticDraft[] = "enable_probabilistic_draft";
+constexpr char kEnableMtpDraftBodyTp1[] = "enable_mtp_draft_body_tp1";
+
+}  // namespace
 
 bool SpeculativeConfig::is_dflash_family(std::string_view algorithm) {
   return is_dflash_algorithm(algorithm) || is_dflash2_algorithm(algorithm);
@@ -93,27 +110,50 @@ bool SpeculativeConfig::supports_host_kv_cache(std::string_view algorithm) {
   return is_eagle_family(algorithm) || is_block_diffusion_algorithm(algorithm);
 }
 
-void SpeculativeConfig::from_flags() {
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(draft_model);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(num_speculative_tokens);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(speculative_algorithm);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(speculative_suffix_cache_max_depth);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(speculative_suffix_max_cached_requests);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_probabilistic_draft);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_mtp_draft_body_tp1);
+TargetVerifyMode SpeculativeConfig::classify_target_spec_verify_mode(
+    std::string_view model_type,
+    bool is_python_model) {
+  if (is_qwen3_5_target_model_type(model_type)) {
+    return TargetVerifyMode::EXPANDED_VERIFY;
+  }
+  if (is_glm5_next_target_model_type(model_type)) {
+    return is_python_model ? TargetVerifyMode::EXPANDED_VERIFY
+                           : TargetVerifyMode::CAUSAL_CHUNKED_PREFILL;
+  }
+  if (is_python_model &&
+      (model_type == "deepseek_v32" || model_type == "deepseek_v4" ||
+       model_type == "deepseek_v4_dspark" || model_type == "glm_moe_dsa")) {
+    return TargetVerifyMode::EXPANDED_VERIFY;
+  }
+  if (model_type == "mimo") {
+    return TargetVerifyMode::CAUSAL_CHUNKED_PREFILL;
+  }
+  return TargetVerifyMode::GENERIC;
 }
 
-void SpeculativeConfig::from_json(const JsonReader& json) {
-  XLLM_CONFIG_ASSIGN_FROM_JSON(draft_model);
+SpeculativeConfig& SpeculativeConfig::get_instance() {
+  static SpeculativeConfig config;
+  return config;
+}
+
+void SpeculativeConfig::validate() const {
+  CHECK_LT(num_speculative_tokens(), std::numeric_limits<int32_t>::max())
+      << "num_speculative_tokens must leave room for the target token";
   if (num_speculative_tokens() == 0) {
-    num_speculative_tokens(json.value_or<int32_t>(
-        /*key=*/"num_speculative_tokens", /*default_value=*/0));
+    return;
   }
-  XLLM_CONFIG_ASSIGN_FROM_JSON(speculative_algorithm);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(speculative_suffix_cache_max_depth);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(speculative_suffix_max_cached_requests);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(enable_probabilistic_draft);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(enable_mtp_draft_body_tp1);
+  const std::string& algorithm = speculative_algorithm();
+  const bool is_eagle_family_algorithm = is_eagle_family(algorithm);
+  CHECK(is_eagle_family_algorithm || is_block_diffusion_algorithm(algorithm) ||
+        is_suffix_algorithm(algorithm))
+      << "Unsupported speculative decoding algorithm: " << algorithm;
+  if (enable_probabilistic_draft()) {
+    CHECK(is_eagle_family_algorithm || is_dspark_algorithm(algorithm) ||
+          is_dflash2_algorithm(algorithm))
+        << algorithm
+        << " does not support enable_probabilistic_draft. Supported: MTP, "
+           "DSpark, DFlash2, Eagle3.";
+  }
 }
 
 void SpeculativeConfig::append_config_json(
@@ -121,8 +161,11 @@ void SpeculativeConfig::append_config_json(
   const SpeculativeConfig default_config;
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, draft_model);
-  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
-      config_json, default_config, num_speculative_tokens);
+  if (num_speculative_tokens() != 0 ||
+      (!draft_model().empty() &&
+       is_block_diffusion_algorithm(speculative_algorithm()))) {
+    config_json[kNumSpeculativeTokens] = num_speculative_tokens();
+  }
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, speculative_algorithm);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
@@ -135,46 +178,99 @@ void SpeculativeConfig::append_config_json(
       config_json, default_config, enable_mtp_draft_body_tp1);
 }
 
-SpeculativeConfig& SpeculativeConfig::get_instance() {
-  static SpeculativeConfig config;
+namespace config {
+namespace {
+
+void from_cli(SpeculativeConfig& config) {
+  config.draft_model(FLAGS_draft_model)
+      .num_speculative_tokens(FLAGS_num_speculative_tokens)
+      .speculative_algorithm(FLAGS_speculative_algorithm)
+      .speculative_suffix_cache_max_depth(
+          FLAGS_speculative_suffix_cache_max_depth)
+      .speculative_suffix_max_cached_requests(
+          FLAGS_speculative_suffix_max_cached_requests)
+      .enable_probabilistic_draft(FLAGS_enable_probabilistic_draft)
+      .enable_mtp_draft_body_tp1(FLAGS_enable_mtp_draft_body_tp1);
+}
+
+void from_json(SpeculativeConfig& config,
+               const JsonReader& json,
+               const FlagInputSnapshot& flags) {
+  const auto read = [&]<typename T>(const char* name, const T& current) {
+    return flags.is_specified(name) ? current : json.value_or<T>(name, current);
+  };
+  config.draft_model(read(kDraftModel, config.draft_model()))
+      .speculative_algorithm(
+          read(kSpeculativeAlgorithm, config.speculative_algorithm()))
+      .speculative_suffix_cache_max_depth(read(
+          kSuffixCacheMaxDepth, config.speculative_suffix_cache_max_depth()))
+      .speculative_suffix_max_cached_requests(
+          read(kSuffixMaxCachedRequests,
+               config.speculative_suffix_max_cached_requests()))
+      .enable_probabilistic_draft(
+          read(kEnableProbabilisticDraft, config.enable_probabilistic_draft()))
+      .enable_mtp_draft_body_tp1(
+          read(kEnableMtpDraftBodyTp1, config.enable_mtp_draft_body_tp1()));
+  if (config.num_speculative_tokens() == -1) {
+    config.num_speculative_tokens(
+        json.value_or<int32_t>(kNumSpeculativeTokens, /*default_value=*/-1));
+  }
+}
+
+void from_draft_config(SpeculativeConfig& config) {
+  const std::string& algorithm = config.speculative_algorithm();
+  if (config.num_speculative_tokens() != -1 || config.draft_model().empty() ||
+      !SpeculativeConfig::is_block_diffusion_algorithm(algorithm)) {
+    return;
+  }
+  const auto checkpoint = load_json_file(
+      (std::filesystem::path(config.draft_model()) / "config.json").string());
+  const bool is_dspark = SpeculativeConfig::is_dspark_algorithm(algorithm);
+  static const std::string kDsparkBlockSizeKeys[] = {
+      "dspark_block_size",
+      "dspark_config.block_size",
+      "transformer_layer_config.dspark_block_size",
+      "transformer_layer_config.dspark_config.block_size",
+      "block_size",
+      "transformer_layer_config.block_size"};
+  static const std::string kDflashBlockSizeKeys[] = {
+      "dflash_config.block_size",
+      "dflash2_block_size",
+      "block_size",
+      "transformer_layer_config.dflash_config.block_size",
+      "transformer_layer_config.dflash2_block_size",
+      "transformer_layer_config.block_size"};
+  const auto& block_size_keys =
+      is_dspark ? kDsparkBlockSizeKeys : kDflashBlockSizeKeys;
+  for (const auto& key : block_size_keys) {
+    if (const auto block_size = checkpoint.value<int32_t>(key)) {
+      CHECK_GT(*block_size, 0) << key << " must be positive";
+      config.num_speculative_tokens(is_dspark ? *block_size : *block_size - 1);
+      return;
+    }
+  }
+}
+
+}  // namespace
+
+SpeculativeConfig build_speculative_config(
+    const FlagInputSnapshot& flags,
+    const std::optional<JsonReader>& json) {
+  SpeculativeConfig config;
+  from_cli(config);
+  if (json) {
+    from_json(config, *json, flags);
+  }
+#if !defined(USE_NPU)
+  CHECK(!config.enable_mtp_draft_body_tp1())
+      << "enable_mtp_draft_body_tp1 is only supported on the NPU backend";
+#endif
+  from_draft_config(config);
+  config.num_speculative_tokens(
+      std::max(/*a=*/0, config.num_speculative_tokens()));
+  config.validate();
   return config;
 }
 
-void SpeculativeConfig::initialize() {
-  from_flags();
-  if (const auto& json_config = config::get_parsed_json_config()) {
-    from_json(*json_config);
-  }
-  num_speculative_tokens(std::max<int32_t>(/*a=*/0, num_speculative_tokens()));
-  if (num_speculative_tokens() == 0 && !draft_model().empty() &&
-      is_block_diffusion_algorithm(speculative_algorithm())) {
-    const auto checkpoint = config::load_json_file(
-        (std::filesystem::path(draft_model()) / "config.json").string());
-    const int32_t block_size = checkpoint.value_or<int32_t>(
-        std::vector<std::string>{
-            "dflash_config.block_size",
-            "block_size",
-            "dflash2_block_size",
-            "dspark_block_size",
-            "transformer_layer_config.dflash_config.block_size",
-            "transformer_layer_config.block_size",
-            "transformer_layer_config.dflash2_block_size",
-            "transformer_layer_config.dspark_block_size"},
-        /*default_value=*/0);
-    num_speculative_tokens(std::max<int32_t>(/*a=*/0, block_size));
-  }
-  validate();
-}
-
-void SpeculativeConfig::validate() const {
-  if (num_speculative_tokens() > 0 && enable_probabilistic_draft()) {
-    const std::string& algorithm = speculative_algorithm();
-    CHECK(is_eagle_family(algorithm) || is_dspark_algorithm(algorithm) ||
-          is_dflash2_algorithm(algorithm))
-        << algorithm
-        << " does not support enable_probabilistic_draft. Supported: MTP, "
-           "DSpark, DFlash2, Eagle3.";
-  }
-}
-
+}  // namespace config
 }  // namespace xllm

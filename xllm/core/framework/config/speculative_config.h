@@ -24,16 +24,18 @@ limitations under the License.
 #include <string_view>
 
 #include "core/common/macros.h"
-#include "core/framework/config/option_category.h"
 
 namespace xllm {
 
-class JsonReader;
+enum class TargetVerifyMode {
+  GENERIC,
+  CAUSAL_CHUNKED_PREFILL,
+  EXPANDED_VERIFY,
+};
 
 class SpeculativeConfig final {
  public:
   SpeculativeConfig() = default;
-  ~SpeculativeConfig() = default;
 
   static SpeculativeConfig& get_instance();
 
@@ -86,24 +88,13 @@ class SpeculativeConfig final {
   // Aux-capture drafts share the target's KV layout, so they are included.
   static bool supports_host_kv_cache(std::string_view algorithm);
 
-  void from_flags();
-  void from_json(const JsonReader& json);
-  void append_config_json(nlohmann::ordered_json& config_json) const;
-  void initialize();
+  static TargetVerifyMode classify_target_spec_verify_mode(
+      std::string_view model_type,
+      bool is_python_model);
+
   void validate() const;
 
-  [[nodiscard]] static const OptionCategory& option_category() {
-    static const OptionCategory kOptionCategory = {
-        "SPECULATIVE OPTIONS",
-        {"draft_model",
-         "num_speculative_tokens",
-         "speculative_algorithm",
-         "speculative_suffix_cache_max_depth",
-         "speculative_suffix_max_cached_requests",
-         "enable_probabilistic_draft",
-         "enable_mtp_draft_body_tp1"}};
-    return kOptionCategory;
-  }
+  void append_config_json(nlohmann::ordered_json& config_json) const;
 
   PROPERTY(std::string, draft_model);
 
@@ -119,5 +110,15 @@ class SpeculativeConfig final {
 
   PROPERTY(bool, enable_mtp_draft_body_tp1) = false;
 };
+
+class JsonReader;
+
+namespace config {
+class FlagInputSnapshot;
+
+[[nodiscard]] SpeculativeConfig build_speculative_config(
+    const FlagInputSnapshot& flags,
+    const std::optional<JsonReader>& json);
+}  // namespace config
 
 }  // namespace xllm

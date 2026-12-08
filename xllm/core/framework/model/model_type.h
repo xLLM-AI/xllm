@@ -20,6 +20,10 @@ limitations under the License.
 
 namespace xllm {
 
+inline bool is_deepseek_v3_family(std::string_view model_type) {
+  return model_type == "deepseek_v3" || model_type == "deepseek_v3_mtp";
+}
+
 inline bool is_deepseek_v4_family(std::string_view model_type) {
   return model_type == "deepseek_v4" || model_type == "deepseek_v41" ||
          model_type == "deepseek_v4_dspark" || model_type == "deepseek_v4_mtp";
@@ -47,6 +51,11 @@ inline bool is_npu_python_cp_model_type(std::string_view model_type) {
 
 inline bool is_qwen3_5_moe_family(std::string_view model_type) {
   return model_type == "qwen3_5_moe" || model_type == "qwen3_5_moe_text";
+}
+
+inline bool is_qwen3_5_target_model_type(std::string_view model_type) {
+  return model_type == "qwen3_5" || model_type == "qwen3_5_text" ||
+         is_qwen3_5_moe_family(model_type);
 }
 
 inline bool is_qwen3_5_mtp_model_type(std::string_view model_type) {

@@ -18,7 +18,6 @@ limitations under the License.
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <string>
-#include <string_view>
 #include <type_traits>
 
 #include "core/util/json_reader.h"
@@ -26,8 +25,6 @@ limitations under the License.
 namespace xllm::config {
 
 JsonReader load_json_file(const std::string& config_path);
-
-JsonReader parse_json_string(std::string_view config_json);
 
 const std::optional<JsonReader>& get_parsed_json_config();
 

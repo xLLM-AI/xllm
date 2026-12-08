@@ -156,9 +156,7 @@ VLMEngine::VLMEngine(
           .max_tokens_per_batch =
               static_cast<int64_t>(options_.max_tokens_per_batch()),
           .enable_graph = options_.enable_graph(),
-          .enable_dp_global_json_object_active =
-              dp_size_ > 1 && !options_.is_draft_engine() &&
-              options_.num_speculative_tokens() > 0,
+
           .enable_shared_kv_cache_deltas =
               KVCacheConfig::get_instance().enable_shared_kv_cache()});
 }

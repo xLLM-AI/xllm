@@ -69,12 +69,8 @@ int32_t get_decode_sequence_count(const Input& input) {
     return 0;
   }
   Input unpacked_input;
-  const bool unpacked = detail::unpack_from_input_host_buffer(
-      input,
-      torch::Device(torch::kCPU),
-      torch::kFloat32,
-      unpacked_input,
-      /*materialize_device_buffer=*/false);
+  const bool unpacked =
+      detail::unpack_from_input_host_buffer(input, unpacked_input);
   return unpacked ? static_cast<int32_t>(
                         unpacked_input.sampling_params.num_sample_seqs())
                   : 0;
@@ -422,7 +418,6 @@ void WorkerService::collect_llm_output(
     std::vector<SpeculativeTokenStats>& stats) {
   cpu_output.prepared_token = output.prepared_token;
   cpu_output.json_object_errors = output.json_object_errors;
-  cpu_output.failed_request_ids = output.failed_request_ids;
   const auto& sample = output.sample_output;
   auto copy_output_to_host = [&]() {
     // Every D2H, including expert data, runs under the selected output stream.
@@ -624,7 +619,6 @@ void WorkerService::collect_vlm_output(
     std::vector<SpeculativeTokenStats>& stats) {
   cpu_output.prepared_token = output.prepared_token;
   cpu_output.json_object_errors = output.json_object_errors;
-  cpu_output.failed_request_ids = output.failed_request_ids;
   const auto& sample = output.sample_output;
   auto copy_output_to_host = [&]() {
     // Every D2H, including expert data, runs under the selected output stream.

@@ -26,6 +26,7 @@ limitations under the License.
 namespace xllm {
 
 class JsonReader;
+class ParallelConfig;
 
 class KVCacheConfig final {
  public:
@@ -39,8 +40,8 @@ class KVCacheConfig final {
   void from_flags();
   void from_json(const JsonReader& json);
   void append_config_json(nlohmann::ordered_json& config_json) const;
-  void initialize();
-  void validate();
+  void initialize(const ParallelConfig& parallel);
+  void validate() const;
 
   [[nodiscard]] static const OptionCategory& option_category() {
     static const OptionCategory kOptionCategory = {

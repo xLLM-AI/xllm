@@ -1313,8 +1313,7 @@ TEST(PDSchedulerTest, CancelledPullRetainsDestinationsUntilEveryWorkerReturns) {
     pool->deallocate_without_cache(sequence);
     EXPECT_FALSE(sequence->has_any_blocks());
     EXPECT_EQ(pool->num_used_blocks(), (std::vector<size_t>{2}));
-    ASSERT_FALSE(operation.expired());
-    EXPECT_FALSE(operation.lock()->complete());
+    EXPECT_FALSE(operation.expired());
   };
   last_worker->on_pull = [&] {
     EXPECT_FALSE(operation.expired());
@@ -2097,7 +2096,7 @@ TEST(PDSchedulerTest, TemporaryDecodeBlockPressureIsNotPermanent) {
   TestPDScheduler scheduler(&engine, make_options());
   KVCacheManager* block_manager = engine.kv_cache_manager();
   std::shared_ptr<Request> holder = make_request({1, 2, 3, 4, 5, 6});
-  ASSERT_TRUE(block_manager->try_allocate(holder->sequences()[0].get()));
+  ASSERT_TRUE(block_manager->allocate(holder->sequences()[0].get()));
   std::shared_ptr<Request> request = make_request({7, 8});
   Sequence* sequence = request->sequences()[0].get();
 
@@ -2120,7 +2119,7 @@ TEST(PDSchedulerTest, DecodeAllocationUsesInstanceMemoryThreshold) {
     FakeEngine engine(/*num_blocks=*/8, /*block_size=*/2);
     KVCacheManager* block_manager = engine.kv_cache_manager();
     auto holder = make_request({1, 2, 3, 4});
-    ASSERT_TRUE(block_manager->try_allocate(holder->sequences()[0].get()));
+    ASSERT_TRUE(block_manager->allocate(holder->sequences()[0].get()));
     const double utilization = block_manager->kv_cache_utilization();
     ASSERT_GT(utilization, 0.0);
     ASSERT_LT(utilization, 1.0);

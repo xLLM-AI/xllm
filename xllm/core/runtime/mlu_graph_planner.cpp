@@ -51,7 +51,7 @@ bool allows_graph_mode(const xllm::runtime::Options& options,
   if (options.is_draft_engine()) {
     return true;
   }
-  if (options.enable_speculative_decode() &&
+  if (options.num_speculative_tokens() > 0 &&
       xllm::SpeculativeConfig::is_mtp_algorithm(
           options.speculative_algorithm()) &&
       context_policy != xllm::mlu::GraphContextPolicy::MAX_CONTEXT) {
@@ -236,7 +236,6 @@ std::optional<GraphLayout> get_graph_layout(
 namespace xllm::mlu {
 
 int64_t get_block_capacity(int64_t max_kv_seq_len, int32_t block_size) {
-  CHECK_GT(block_size, 0);
   return (max_kv_seq_len + block_size - 1) / block_size;
 }
 

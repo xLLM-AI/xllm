@@ -39,12 +39,7 @@ Eagle3WorkerImpl::Eagle3WorkerImpl(const ParallelArgs& parallel_args,
                     /*enable_prefill_piecewise_graph=*/false);
             return draft_opts;
           }(),
-          worker_type) {
-  // Context parallelism does not expose the auxiliary hidden states.
-  CHECK_LE(parallel_args.cp_size(), 1)
-      << "EAGLE-3 speculative decoding does not support context parallelism "
-         "(cp_size > 1).";
-}
+          worker_type) {}
 
 Eagle3WorkerImpl::~Eagle3WorkerImpl() { this->drain_pending_execution(); }
 
@@ -58,7 +53,7 @@ int64_t Eagle3WorkerImpl::get_embedding_placeholder_size() const {
 
 void Eagle3WorkerImpl::check_draft_input_embedding(
     const torch::Tensor& embedding,
-    const std::string& phase) const {
+    std::string_view phase) const {
   if (!embedding.defined()) {
     CHECK_NE(phase, "prefill")
         << "Eagle3 prefill requires verifier aux hidden-state embeddings. "

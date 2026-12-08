@@ -34,7 +34,6 @@ struct PackedAttentionIntInput {
   torch::Tensor* host_view = nullptr;
   torch::Tensor* device_view = nullptr;
   const torch::Tensor* request_tensor = nullptr;
-  int32_t num_tokens_per_request = 0;
 };
 
 class AttentionHostInputView final {
@@ -90,8 +89,6 @@ class AttentionDeviceInputView final {
         paged_kv_indptr(owner.paged_kv_indptr),
         paged_kv_indices(owner.paged_kv_indices),
         paged_kv_last_page_len(owner.paged_kv_last_page_len),
-        new_cache_slot_offsets(owner.new_cache_slot_offsets),
-        kv_cache_start_offsets(owner.kv_cache_start_offsets),
         kv_cache_tokens_nums(owner.kv_cache_tokens_nums),
         history_compressed_kv(owner.history_compressed_kv),
         history_k_rope(owner.history_k_rope),
@@ -108,8 +105,6 @@ class AttentionDeviceInputView final {
   torch::Tensor& paged_kv_indptr;
   torch::Tensor& paged_kv_indices;
   torch::Tensor& paged_kv_last_page_len;
-  torch::Tensor& new_cache_slot_offsets;
-  torch::Tensor& kv_cache_start_offsets;
   torch::Tensor& kv_cache_tokens_nums;
   torch::Tensor& history_compressed_kv;
   torch::Tensor& history_k_rope;
@@ -146,8 +141,6 @@ class AttentionInputView final {
       uint64_t offset = 0;
       uint64_t bytes = 0;
       uint64_t aligned_bytes = 0;
-      int64_t num_tokens_per_request = 0;
-      int64_t num_requests = 0;
       size_t bytes_per_request = 0;
     };
 
@@ -190,24 +183,27 @@ class AttentionInputView final {
               host_target,
               target);
     };
-    auto add_tensor = [&entries](const torch::Tensor& source,
-                                 torch::Tensor* host_target,
-                                 torch::Tensor* target,
-                                 int64_t num_tokens_per_request = 0) {
-      const int64_t out_numel =
-          source.numel() *
-          (num_tokens_per_request > 0 ? num_tokens_per_request : 1);
-      if (out_numel == 0) {
+    auto add_tensor = [this, &entries](
+                          const torch::Tensor& source,
+                          torch::Tensor* host_target,
+                          torch::Tensor* target,
+                          bool repeat_block_table_by_query = false) {
+      if (source.numel() == 0) {
         return;
       }
-      std::vector<int64_t> sizes = num_tokens_per_request > 0
+      int64_t out_numel = source.numel();
+      size_t bytes_per_request = 0;
+      if (repeat_block_table_by_query) {
+        CHECK_EQ(source.size(/*dim=*/0), host.q_seq_lens.size())
+            << "packed request rows must match the query lengths";
+        const int64_t block_table_columns = source.size(/*dim=*/1);
+        out_numel = host.q_cu_seq_lens.back() * block_table_columns;
+        bytes_per_request =
+            static_cast<size_t>(block_table_columns) * source.element_size();
+      }
+      std::vector<int64_t> sizes = repeat_block_table_by_query
                                        ? std::vector<int64_t>{out_numel}
                                        : source.sizes().vec();
-      const int64_t num_reqs = num_tokens_per_request > 0 ? source.size(0) : 0;
-      const size_t bytes_per_request =
-          num_tokens_per_request > 0
-              ? static_cast<size_t>(source.size(1)) * source.element_size()
-              : 0;
       entries.emplace_back(Entry{
           .source = source.data_ptr(),
           .sizes = std::move(sizes),
@@ -215,8 +211,6 @@ class AttentionInputView final {
           .host_target = host_target,
           .target = target,
           .bytes = static_cast<uint64_t>(out_numel * source.element_size()),
-          .num_tokens_per_request = num_tokens_per_request,
-          .num_requests = num_reqs,
           .bytes_per_request = bytes_per_request});
     };
     auto add_cpu_tensor = [&add_tensor, &tensor_sources](
@@ -235,7 +229,7 @@ class AttentionInputView final {
         add_tensor(tensor_sources.back(),
                    extra.host_view,
                    extra.device_view,
-                   extra.num_tokens_per_request);
+                   /*repeat_block_table_by_query=*/true);
         continue;
       }
       CHECK(extra.values != nullptr);
@@ -258,10 +252,6 @@ class AttentionInputView final {
     add_cpu_tensor(device.paged_kv_indices, &device.paged_kv_indices);
     add_cpu_tensor(device.paged_kv_last_page_len,
                    &device.paged_kv_last_page_len);
-    add_cpu_tensor(device.new_cache_slot_offsets,
-                   &device.new_cache_slot_offsets);
-    add_cpu_tensor(device.kv_cache_start_offsets,
-                   &device.kv_cache_start_offsets);
     add_cpu_tensor(device.history_compressed_kv, &device.history_compressed_kv);
     add_cpu_tensor(device.history_k_rope, &device.history_k_rope);
     if (entries.empty()) {
@@ -293,16 +283,14 @@ class AttentionInputView final {
     auto* host_base = static_cast<char*>(attention_host_buffer.data_ptr());
     for (const auto& entry : entries) {
       char* dst = host_base + entry.offset;
-      if (entry.num_tokens_per_request > 0) {
-        const auto* src = static_cast<const char*>(entry.source);
-        for (int64_t req_idx = 0; req_idx < entry.num_requests; ++req_idx) {
-          const char* request_data =
-              src + static_cast<size_t>(req_idx) * entry.bytes_per_request;
-          for (int64_t repeat = 0; repeat < entry.num_tokens_per_request;
-               ++repeat) {
+      if (entry.bytes_per_request > 0) {
+        const auto* request_data = static_cast<const char*>(entry.source);
+        for (const int32_t query_length : host.q_seq_lens) {
+          for (int32_t repeat = 0; repeat < query_length; ++repeat) {
             std::memcpy(dst, request_data, entry.bytes_per_request);
             dst += entry.bytes_per_request;
           }
+          request_data += entry.bytes_per_request;
         }
       } else {
         std::memcpy(dst, entry.source, entry.bytes);
@@ -404,47 +392,6 @@ class AttentionInputView final {
 };
 
 namespace detail {
-template <typename Source, typename Target>
-void copy_attention_host_input(const Source& source, Target& target) {
-  target.kpool_query_lens = source.kpool_query_lens;
-  target.q_seq_lens = source.q_seq_lens;
-  target.q_cu_seq_lens = source.q_cu_seq_lens;
-  target.kv_seq_lens = source.kv_seq_lens;
-  target.kv_cu_seq_lens = source.kv_cu_seq_lens;
-  target.new_cache_slots = source.new_cache_slots;
-  target.kv_cache_tokens_nums = source.kv_cache_tokens_nums;
-  target.ring_cur_seqlen = source.ring_cur_seqlen;
-  target.ring_cache_seqlen = source.ring_cache_seqlen;
-  target.block_tables = source.block_tables;
-  target.shared_full_block_table = source.shared_full_block_table;
-  target.shared_full_slot_mapping = source.shared_full_slot_mapping;
-  target.shared_full_read_padding_page = source.shared_full_read_padding_page;
-  target.is_causal = source.is_causal;
-  target.graph_q_seq_lens_data = source.graph_q_seq_lens_data;
-  target.graph_kv_seq_lens_data = source.graph_kv_seq_lens_data;
-}
-
-template <typename Source, typename Target>
-void copy_attention_device_input(const Source& source, Target& target) {
-  target.q_seq_lens = source.q_seq_lens;
-  target.kv_seq_lens = source.kv_seq_lens;
-  target.q_cu_seq_lens = source.q_cu_seq_lens;
-  target.new_cache_slots = source.new_cache_slots;
-  target.block_tables = source.block_tables;
-  target.shared_full_block_table = source.shared_full_block_table;
-  target.shared_full_slot_mapping = source.shared_full_slot_mapping;
-  target.paged_kv_indptr = source.paged_kv_indptr;
-  target.paged_kv_indices = source.paged_kv_indices;
-  target.paged_kv_last_page_len = source.paged_kv_last_page_len;
-  target.new_cache_slot_offsets = source.new_cache_slot_offsets;
-  target.kv_cache_start_offsets = source.kv_cache_start_offsets;
-  target.kv_cache_tokens_nums = source.kv_cache_tokens_nums;
-  target.history_compressed_kv = source.history_compressed_kv;
-  target.history_k_rope = source.history_k_rope;
-  target.ring_cur_seqlen = source.ring_cur_seqlen;
-  target.ring_cache_seqlen = source.ring_cache_seqlen;
-}
-
 template <typename Owner>
 Owner attention_to(const Owner& source, const torch::Device& device) {
   Owner output;

@@ -602,29 +602,6 @@ bool KVCacheManager::reserve_pd_receive(Sequence* sequence) {
   return true;
 }
 
-bool KVCacheManager::try_allocate(Sequence* sequence) {
-  int32_t dp_rank = device_blocks_->assign_rank(sequence);
-
-  // Composite path: prefix-share + grow via the leaves, then advance the token
-  // counter (try_allocate admits the full prompt up front).
-  auto& composite = device_blocks_->at(dp_rank);
-  composite.allocate_shared_for_sequence(sequence);
-  if (!composite.allocate_sequence(sequence, sequence->num_tokens())) {
-    composite.deallocate_for_sequence(sequence);
-    return false;
-  }
-  // add_shared_blocks (called inside allocate_shared_for_sequence) may have
-  // already advanced kv_cache_tokens_num_ to num_shared_tokens on a prefix hit.
-  // Only increment the remaining delta so the total reaches tokens().size().
-  const size_t already_counted = sequence->kv_state().kv_cache_tokens_num();
-  const size_t total_tokens = sequence->tokens().size();
-  if (total_tokens > already_counted) {
-    sequence->kv_state().incr_kv_cache_tokens_num(total_tokens -
-                                                  already_counted);
-  }
-  return true;
-}
-
 void KVCacheManager::begin_prefix_batch() {
   if (!options_.enable_prefix_cache()) {
     return;

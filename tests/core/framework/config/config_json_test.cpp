@@ -35,6 +35,19 @@ limitations under the License.
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/config/service_config.h"
+#include "core/framework/config/speculative_config.h"
+
+namespace xllm::config {
+namespace {
+
+JsonReader parse_json_string(std::string_view config_json) {
+  JsonReader reader;
+  EXPECT_TRUE(reader.parse_text(std::string(config_json)));
+  return reader;
+}
+
+}  // namespace
+}  // namespace xllm::config
 
 namespace xllm {
 namespace {
@@ -140,83 +153,6 @@ TEST(ExecutionConfigTest, AttnDpCommandLineFlagOverridesJson) {
   EXPECT_TRUE(execution_config.enable_attn_dp_weight_sharding());
 }
 
-class ConfigJsonFileFlagGuard final {
- public:
-  explicit ConfigJsonFileFlagGuard(const std::string& config_json_file)
-      : old_config_json_file_(FLAGS_config_json_file) {
-    FLAGS_config_json_file = config_json_file;
-  }
-
-  ~ConfigJsonFileFlagGuard() { FLAGS_config_json_file = old_config_json_file_; }
-
- private:
-  std::string old_config_json_file_;
-};
-
-class DumpConfigJsonFlagGuard final {
- public:
-  explicit DumpConfigJsonFlagGuard(const std::string& dump_config_json_file)
-      : old_enable_dump_config_json_(FLAGS_enable_dump_config_json),
-        old_dump_config_json_file_(FLAGS_dump_config_json_file) {
-    FLAGS_dump_config_json_file = dump_config_json_file;
-  }
-
-  ~DumpConfigJsonFlagGuard() {
-    FLAGS_enable_dump_config_json = old_enable_dump_config_json_;
-    FLAGS_dump_config_json_file = old_dump_config_json_file_;
-  }
-
- private:
-  bool old_enable_dump_config_json_;
-  std::string old_dump_config_json_file_;
-};
-
-class CpSizeFlagGuard final {
- public:
-  CpSizeFlagGuard() : old_cp_size_(FLAGS_cp_size) {}
-  ~CpSizeFlagGuard() { FLAGS_cp_size = old_cp_size_; }
-
- private:
-  int32_t old_cp_size_;
-};
-
-class ConfigFlagGuard final {
- public:
-  ConfigFlagGuard()
-      : old_block_size_(FLAGS_block_size),
-        old_max_memory_utilization_(FLAGS_max_memory_utilization),
-        old_enable_prefix_cache_(FLAGS_enable_prefix_cache),
-        old_max_tokens_per_batch_(FLAGS_max_tokens_per_batch),
-        old_max_seqs_per_batch_(FLAGS_max_seqs_per_batch),
-        old_model_impl_(FLAGS_model_impl),
-        old_python_model_path_(FLAGS_python_model_path),
-        old_disable_graph_warmup_(FLAGS_disable_graph_warmup),
-        old_enable_fia_decode_(FLAGS_enable_fia_decode) {}
-
-  ~ConfigFlagGuard() {
-    FLAGS_block_size = old_block_size_;
-    FLAGS_max_memory_utilization = old_max_memory_utilization_;
-    FLAGS_enable_prefix_cache = old_enable_prefix_cache_;
-    FLAGS_max_tokens_per_batch = old_max_tokens_per_batch_;
-    FLAGS_max_seqs_per_batch = old_max_seqs_per_batch_;
-    FLAGS_model_impl = old_model_impl_;
-    FLAGS_python_model_path = old_python_model_path_;
-    FLAGS_disable_graph_warmup = old_disable_graph_warmup_;
-    FLAGS_enable_fia_decode = old_enable_fia_decode_;
-  }
-
- private:
-  int32_t old_block_size_;
-  double old_max_memory_utilization_;
-  bool old_enable_prefix_cache_;
-  int32_t old_max_tokens_per_batch_;
-  int32_t old_max_seqs_per_batch_;
-  std::string old_model_impl_;
-  std::string old_python_model_path_;
-  bool old_disable_graph_warmup_;
-  bool old_enable_fia_decode_;
-};
-
 class StartupConfigGuard final {
  public:
   StartupConfigGuard()
@@ -292,7 +228,7 @@ std::filesystem::path config_test_file_path() {
 
 TEST(ConfigJsonTest, FromJsonUsesParsedOverrides) {
   const JsonReader json = config::parse_json_string(kInlineConfig);
-  ConfigFlagGuard flag_guard;
+  google::FlagSaver flag_saver;
   const std::string old_python_model_path = FLAGS_python_model_path;
 
   ModelConfig model_config;
@@ -333,12 +269,6 @@ TEST(ConfigJsonTest, FromJsonUsesParsedOverrides) {
 
   EXPECT_EQ(kv_cache_config.kv_cache_dtype(), "auto");
   EXPECT_EQ(kv_cache_config.indexer_cache_dtype(), "auto");
-}
-
-TEST(ExecutionConfigTest, GraphWarmupIsEnabledByDefault) {
-  const ExecutionConfig execution_config;
-
-  EXPECT_FALSE(execution_config.disable_graph_warmup());
 }
 
 TEST(KVCacheConfigTest, ElasticDefaultsRemainImplicitInSerializedConfig) {
@@ -438,12 +368,6 @@ TEST(KVCacheConfigTest, ExplicitDefaultStartupTimeoutOverridesJson) {
       config::parse_json_string(R"json({"vmm_startup_timeout_ms":45000})json"));
   config.validate();
   EXPECT_EQ(config.vmm_startup_timeout_ms(), 120000);
-}
-
-TEST(KVCacheConfigValidationTest, AcceptsPositiveStartupTimeout) {
-  KVCacheConfig config;
-  config.vmm_startup_timeout_ms(/*value=*/1);
-  config.validate();
 }
 
 TEST(KVCacheConfigValidationTest, RejectsNonpositiveStartupTimeout) {
@@ -570,7 +494,7 @@ TEST(KVCacheConfigValidationTest, RejectsUnsupportedIndexerCacheDtypes) {
 }
 
 TEST(ConfigJsonTest, ParallelConfigHandlesKvSplitSize) {
-  CpSizeFlagGuard flag_guard;
+  google::FlagSaver flag_saver;
   const JsonReader json = config::parse_json_string(
       R"json({"cp_size": 1, "kv_split_size": 2})json");
   ParallelConfig parallel_config;
@@ -626,12 +550,7 @@ TEST(ConfigJsonTest, RegistersExplicitFiaDecodeCommandLineOption) {
 }
 
 TEST(ConfigJsonTest, LoadJsonFileReadsConfigFixture) {
-  // The fixture sets more keys than ConfigFlagGuard restores, and from_json
-  // writes every resolved value back into its FLAGS_ global. FlagSaver reverts
-  // all of those writes so this fixture cannot leak flag state (values or the
-  // is_default bit) into later tests when GoogleTest shuffles the order.
   google::FlagSaver flag_saver;
-  ConfigFlagGuard flag_guard;
   const std::filesystem::path config_path = config_test_file_path();
   ASSERT_TRUE(std::filesystem::exists(config_path)) << config_path;
 
@@ -675,15 +594,15 @@ TEST(ConfigJsonTest, LoadJsonFileReadsConfigFixture) {
 }
 
 TEST(ConfigJsonTest, InitializeLoadsConfigJsonFileFromFlag) {
-  ConfigFlagGuard config_flag_guard;
+  google::FlagSaver flag_saver;
   const std::filesystem::path config_path =
       std::filesystem::temp_directory_path() / "xllm_config_json_test.json";
   write_config_file(config_path, kInlineConfig);
 
-  ConfigJsonFileFlagGuard flag_guard(config_path.string());
+  FLAGS_config_json_file = config_path.string();
 
   KVCacheConfig kv_cache_config;
-  kv_cache_config.initialize();
+  kv_cache_config.initialize(ParallelConfig{});
 
   SchedulerConfig scheduler_config;
   scheduler_config.initialize();
@@ -695,16 +614,16 @@ TEST(ConfigJsonTest, InitializeLoadsConfigJsonFileFromFlag) {
 }
 
 TEST(ConfigJsonTest, InitializeReusesCachedConfigJsonForSameFile) {
-  ConfigFlagGuard config_flag_guard;
+  google::FlagSaver flag_saver;
   const std::filesystem::path config_path =
       std::filesystem::temp_directory_path() /
       "xllm_config_json_test_cached.json";
   write_config_file(config_path, kInlineConfig);
 
-  ConfigJsonFileFlagGuard flag_guard(config_path.string());
+  FLAGS_config_json_file = config_path.string();
 
   KVCacheConfig kv_cache_config;
-  kv_cache_config.initialize();
+  kv_cache_config.initialize(ParallelConfig{});
 
   write_config_file(config_path, kUpdatedConfig);
 
@@ -718,15 +637,16 @@ TEST(ConfigJsonTest, InitializeReusesCachedConfigJsonForSameFile) {
 }
 
 TEST(ConfigJsonTest, MalformedJsonFileKeepsFlagDefaults) {
+  google::FlagSaver flag_saver;
   const std::filesystem::path config_path =
       std::filesystem::temp_directory_path() /
       "xllm_config_json_test_malformed.json";
   write_config_file(config_path, kMalformedConfig);
 
-  ConfigJsonFileFlagGuard flag_guard(config_path.string());
+  FLAGS_config_json_file = config_path.string();
 
   KVCacheConfig kv_cache_config;
-  kv_cache_config.initialize();
+  kv_cache_config.initialize(ParallelConfig{});
 
   SchedulerConfig scheduler_config;
   scheduler_config.initialize();
@@ -738,15 +658,16 @@ TEST(ConfigJsonTest, MalformedJsonFileKeepsFlagDefaults) {
 }
 
 TEST(ConfigJsonTest, MissingJsonFileKeepsFlagDefaults) {
+  google::FlagSaver flag_saver;
   const std::filesystem::path config_path =
       std::filesystem::temp_directory_path() /
       "xllm_config_json_test_missing.json";
   std::filesystem::remove(config_path);
 
-  ConfigJsonFileFlagGuard flag_guard(config_path.string());
+  FLAGS_config_json_file = config_path.string();
 
   KVCacheConfig kv_cache_config;
-  kv_cache_config.initialize();
+  kv_cache_config.initialize(ParallelConfig{});
 
   KVCacheStoreConfig kv_cache_store_config;
   kv_cache_store_config.initialize();
@@ -803,12 +724,6 @@ TEST(ConfigPrecedenceTest, CommandLineFlagOverridesJson) {
 
 TEST(ConfigPrecedenceTest, JsonOverridesDefaultWhenFlagUnspecified) {
   google::FlagSaver flag_saver;
-
-  // None of these flags are specified on the command line, so JSON must win
-  // over the compiled-in defaults.
-  ASSERT_FALSE(config::is_flag_specified("block_size"));
-  ASSERT_FALSE(config::is_flag_specified("enable_prefix_cache"));
-  ASSERT_FALSE(config::is_flag_specified("max_seqs_per_batch"));
 
   const JsonReader json = config::parse_json_string(kInlineConfig);
 
@@ -903,7 +818,7 @@ TEST(ConfigPrecedenceTest, InitializeAppliesCliOverConfigOverDefault) {
   FLAGS_config_json_file = config_path.string();
 
   KVCacheConfig kv_cache_config;
-  kv_cache_config.initialize();
+  kv_cache_config.initialize(ParallelConfig{});
 
   SchedulerConfig scheduler_config;
   scheduler_config.initialize();
@@ -914,6 +829,82 @@ TEST(ConfigPrecedenceTest, InitializeAppliesCliOverConfigOverDefault) {
   EXPECT_EQ(scheduler_config.chunked_match_frequency(), 2);  // Default
 
   std::filesystem::remove(config_path);
+}
+
+TEST(SpeculativeConfigTest, ClassifiesClosedTargetSpecVerifyPolicy) {
+  struct TestCase {
+    std::string_view model_type;
+    TargetVerifyMode native_mode;
+    TargetVerifyMode python_mode;
+  };
+  using Mode = TargetVerifyMode;
+  const TestCase test_cases[] = {
+      {"qwen3_5_moe_text", Mode::EXPANDED_VERIFY, Mode::EXPANDED_VERIFY},
+      {"deepseek_v4", Mode::GENERIC, Mode::EXPANDED_VERIFY},
+      {"mimo", Mode::CAUSAL_CHUNKED_PREFILL, Mode::CAUSAL_CHUNKED_PREFILL},
+      {"glm5_next", Mode::CAUSAL_CHUNKED_PREFILL, Mode::EXPANDED_VERIFY},
+      {"qwen3_5_moe_mtp", Mode::GENERIC, Mode::GENERIC},
+  };
+
+  for (const auto& test_case : test_cases) {
+    SCOPED_TRACE(test_case.model_type);
+    EXPECT_EQ(SpeculativeConfig::classify_target_spec_verify_mode(
+                  test_case.model_type, /*is_python_model=*/false),
+              test_case.native_mode);
+    EXPECT_EQ(SpeculativeConfig::classify_target_spec_verify_mode(
+                  test_case.model_type, /*is_python_model=*/true),
+              test_case.python_mode);
+  }
+}
+
+TEST(SpeculativeConfigTest, ExplicitTokensOverrideCheckpoint) {
+  google::FlagSaver flag_saver;
+  const auto dir =
+      std::filesystem::temp_directory_path() / "xllm_speculative_tokens_test";
+  std::filesystem::create_directories(dir);
+  const auto checkpoint = dir / "config.json";
+  const auto config_path = dir / "startup.json";
+  write_config_file(checkpoint,
+                    /*config_json=*/R"({"dflash_config":{"block_size":8}})");
+  write_config_file(config_path,
+                    /*config_json=*/R"({"num_speculative_tokens":3})");
+
+  FLAGS_config_json_file.clear();
+  FLAGS_draft_model = dir.string();
+  FLAGS_num_speculative_tokens = -1;
+  FLAGS_speculative_algorithm = "MTP";
+  const auto load = [] {
+    return config::build_speculative_config(
+        config::FlagInputSnapshot::capture(), config::get_parsed_json_config());
+  };
+  auto config = load();
+  EXPECT_EQ(config.num_speculative_tokens(), 0);
+
+  FLAGS_speculative_algorithm = "DFlash2";
+  config = load();
+  EXPECT_EQ(config.num_speculative_tokens(), 7);
+
+  FLAGS_speculative_algorithm = "DSpark";
+  config = load();
+  EXPECT_EQ(config.num_speculative_tokens(), 0);
+  write_config_file(checkpoint, /*config_json=*/R"({"dspark_block_size":5})");
+  config = load();
+  EXPECT_EQ(config.num_speculative_tokens(), 5);
+
+  FLAGS_config_json_file = config_path.string();
+  config = load();
+  EXPECT_EQ(config.num_speculative_tokens(), 3);
+  google::SetCommandLineOption(/*name=*/"num_speculative_tokens",
+                               /*value=*/"0");
+  config = load();
+  EXPECT_EQ(config.num_speculative_tokens(), 0);
+  nlohmann::ordered_json resolved;
+  config.append_config_json(resolved);
+  EXPECT_EQ(resolved.at(/*key=*/"num_speculative_tokens"), 0);
+
+  std::filesystem::remove(config_path);
+  std::filesystem::remove(checkpoint);
+  std::filesystem::remove(dir);
 }
 
 TEST(VirtualMemoryConfigTest, JsonLoadsAndExportsIndependentMemoryModes) {
@@ -1087,7 +1078,8 @@ TEST(ConfigJsonTest, DumpStartupConfigSkipsWhenDisabled) {
       std::filesystem::temp_directory_path() /
       "xllm_dump_config_json_test_disabled.json";
   std::filesystem::remove(dump_path);
-  DumpConfigJsonFlagGuard flag_guard(dump_path.string());
+  google::FlagSaver flag_saver;
+  FLAGS_dump_config_json_file = dump_path.string();
   FLAGS_enable_dump_config_json = false;
 
   config::dump_startup_config();
@@ -1100,7 +1092,8 @@ TEST(ConfigJsonTest, DumpStartupConfigWritesNonDefaultValuesOnly) {
       std::filesystem::temp_directory_path() /
       "xllm_dump_config_json_test_non_default.json";
   std::filesystem::remove(dump_path);
-  DumpConfigJsonFlagGuard flag_guard(dump_path.string());
+  google::FlagSaver flag_saver;
+  FLAGS_dump_config_json_file = dump_path.string();
   StartupConfigGuard startup_config_guard;
 
   ModelConfig::get_instance().model_impl("python").python_model_path(

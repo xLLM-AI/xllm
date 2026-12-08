@@ -89,9 +89,8 @@ void validate_shared_kv_cache_config(const ModelArgs& args,
           is_qwen3_5_target_model_type(model_type) || mtp_draft)
         << "Shared Python KV cache requires a supported Qwen hybrid target "
            "or full-attention MTP draft.";
-    const bool speculative = options.enable_speculative_decode() ||
-                             options.num_speculative_tokens() > 0 ||
-                             options.is_draft_engine();
+    const bool speculative =
+        options.num_speculative_tokens() > 0 || options.is_draft_engine();
     CHECK(
         !speculative ||
         (SpeculativeConfig::is_mtp_algorithm(options.speculative_algorithm()) &&
@@ -104,8 +103,7 @@ void validate_shared_kv_cache_config(const ModelArgs& args,
     CHECK(model_type == "qwen3_next" ||
           is_qwen3_5_target_model_type(model_type))
         << "Shared native KV cache requires a supported Qwen hybrid model.";
-    CHECK(!options.enable_speculative_decode() &&
-          options.num_speculative_tokens() == 0 && !options.is_draft_engine() &&
+    CHECK(options.num_speculative_tokens() == 0 && !options.is_draft_engine() &&
           !options.enable_graph())
         << "Shared native KV cache requires ordinary eager decoding.";
   }

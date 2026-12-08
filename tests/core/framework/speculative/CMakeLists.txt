@@ -19,6 +19,7 @@ if(USE_NPU)
       mtp_async_input_builder_test.cpp
     DEPS
       :runtime
+      :common_layers
       :models
       GTest::gtest_main
       torch
@@ -33,25 +34,6 @@ if(USE_NPU)
                         hccl
                         c_sec
                         nnopbase)
-endif()
-
-cc_test(
-  NAME
-    mtp_async_state_test
-  SRCS
-    mtp_async_state_test.cpp
-    "${PROJECT_SOURCE_DIR}/xllm/core/framework/speculative/mtp_async_state.cpp"
-  DEPS
-    :sampler
-    :speculative
-    torch
-    proto::xllm_proto
-    glog::glog
-    GTest::gtest_main
-)
-if(EXISTS "$ENV{PYTORCH_INSTALL_PATH}/../torch.libs")
-  target_link_options(mtp_async_state_test PRIVATE
-    "-Wl,-rpath-link,$ENV{PYTORCH_INSTALL_PATH}/../torch.libs")
 endif()
 
 cc_test(

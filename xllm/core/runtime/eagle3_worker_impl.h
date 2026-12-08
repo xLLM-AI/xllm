@@ -15,7 +15,8 @@ limitations under the License.
 
 #pragma once
 
-#include "forward_params.h"
+#include <string_view>
+
 #include "runtime/mtp_worker_impl.h"
 
 namespace xllm {
@@ -34,7 +35,7 @@ class Eagle3WorkerImpl final : public MTPWorkerImpl {
 
  protected:
   void check_draft_input_embedding(const torch::Tensor& embedding,
-                                   const std::string& phase) const override;
+                                   std::string_view phase) const override;
 };
 
 }  // namespace xllm

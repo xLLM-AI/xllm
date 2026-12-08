@@ -21,7 +21,6 @@ limitations under the License.
 
 #include "common/metrics.h"
 #include "core/framework/batch/decode_input_builder.h"
-#include "core/framework/sampling/sampling_params.h"
 #include "core/framework/speculative/rejection_sampler.h"
 #include "core/util/tensor_helper.h"
 #include "runtime/forward_params.h"
@@ -77,7 +76,7 @@ bool SuffixWorkerImpl::prepare_model_decode_continuation(
     append_decode_token(batch_ctx, token_input, block_size, buf);
   }
 
-  set_token_position_tensors(inputs, buf.out_token_ids, buf.out_positions);
+  set_token_position_tensors(inputs, buf);
   update_kv_lengths_and_slots(input_params, buf);
   input_params.attention.rebuild_device_buffer(device_.unwrap());
   return true;
@@ -87,7 +86,7 @@ std::optional<ForwardOutput> SuffixWorkerImpl::step_empty(
     const ForwardInput& input) {
   if (!input.input_params.meta.batch_forward_type.is_decode()) {
     auto output = this->impl_->step(input);
-    output->sample_output.embeddings = torch::Tensor();
+    output->sample_output.clear_embeddings();
     return output;
   } else {
     ForwardInput new_input = input.clone();
@@ -95,7 +94,7 @@ std::optional<ForwardOutput> SuffixWorkerImpl::step_empty(
                                        options_.num_speculative_tokens() + 1);
 
     auto output = run_target_forward(new_input);
-    output.sample_output.embeddings = torch::Tensor();
+    output.sample_output.clear_embeddings();
     return output;
   }
 }
@@ -151,7 +150,7 @@ std::optional<ForwardOutput> SuffixWorkerImpl::step_prefill(
     }
   }
 
-  output.sample_output.embeddings = torch::Tensor();
+  output.sample_output.clear_embeddings();
   return finalize_step_output(std::move(output));
 }
 

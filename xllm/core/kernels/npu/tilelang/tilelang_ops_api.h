@@ -49,26 +49,18 @@ void spec_verify_token_update(const torch::Tensor& base_tokens,
                               const std::vector<torch::Tensor>& draft_tokens,
                               torch::Tensor& persistent_tokens);
 
-bool has_spec_verify_token_update_specialization(int64_t spec_width);
-
-bool has_spec_verify_attention_tiling_update_specialization(int64_t spec_width,
-                                                            int64_t block_size);
-
-bool has_spec_verify_graph_update_specialization(int64_t spec_width,
-                                                 int64_t block_size);
+bool has_decode_token_update_kernel(int32_t q_len);
 
 // Update only replay-varying fields in graph-owned CustomPagedAttention tiling
 // storage on the current NPU stream: max KV length, KV split length, and
-// per-row KV lengths. `layout` must describe a recognized ATB tiling schema;
-// `spec_width` equals the MTP depth plus one.
+// per-row KV lengths. `layout` must describe a recognized ATB tiling schema.
 void spec_verify_attention_tiling_update(
     const torch::Tensor& src_kv_seq_lens,
     torch::Tensor& tiling_data,
     const PagedAttentionTilingLayout& layout,
-    int64_t spec_width,
-    int64_t block_size,
-    int64_t max_kv_seq_len,
-    int64_t kv_split_core_count);
+    int32_t block_size,
+    int32_t max_kv_seq_len,
+    uint32_t kv_split_core_count);
 
 //
 // Return whether the packed allowed-token mask can use the TileLang fast path.

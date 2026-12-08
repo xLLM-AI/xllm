@@ -128,14 +128,14 @@ TEST(DecodeInputBuilderTest, PreservesRequestGroupsAndAbsoluteHistory) {
                          context,
                          3,
                          /*emit_kv_len=*/true,
-                         /*emit_block_tables=*/true);
+                         /*emit_block_tables=*/true,
+                         /*emit_token=*/false);
   for (const auto& [sequence, offset] :
        {std::pair{0, 0}, std::pair{0, 1}, std::pair{1, 0}}) {
-    append_decode_token(
-        context,
-        {.req_id = sequence, .position_offset = offset, .append_token = false},
-        4,
-        buffers);
+    append_decode_token(context,
+                        {.req_id = sequence, .position_offset = offset},
+                        /*block_size=*/4,
+                        buffers);
   }
   ModelParams params;
   params.meta.actual_num_sequences = 2;
@@ -255,13 +255,13 @@ TEST(DecodeInputBuilderTest, DraftSlotsUpdateWithoutRebuildingPageTables) {
                          context,
                          /*num_tokens=*/2,
                          /*emit_kv_len=*/true,
-                         /*emit_block_tables=*/false);
+                         /*emit_block_tables=*/false,
+                         /*emit_token=*/false);
   for (int32_t request = 0; request < 2; ++request) {
-    append_decode_token(
-        context,
-        {.req_id = request, .position_offset = 1, .append_token = false},
-        /*block_size=*/4,
-        buffers);
+    append_decode_token(context,
+                        {.req_id = request, .position_offset = 1},
+                        /*block_size=*/4,
+                        buffers);
   }
   update_kv_lengths_and_slots(input.input_params, buffers);
 

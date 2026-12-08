@@ -13,8 +13,6 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "core/framework/speculative/mtp_async_input_builder.h"
-
 #include <gtest/gtest.h>
 #include <pybind11/embed.h>
 #include <pybind11/stl.h>
@@ -28,65 +26,27 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "core/kernels/npu/tilelang/mtp_prepare_next_draft.h"
+#include "core/framework/model/model_params.h"
 #include "core/kernels/xllm_torch_ops.h"
 #include "core/layers/common/attention_metadata.h"
 #include "core/layers/common/expanded_decode_metadata_builder.h"
-#include "core/runtime/forward_params.h"
 #include "core/runtime/py_attention_metadata.h"
 
 namespace py = pybind11;
 
-namespace xllm::mtp_async {
+namespace xllm {
 namespace {
 
 constexpr int32_t kBlockSize = 4;
 
-ForwardInput make_draft_input(int64_t batch_size,
-                              int64_t hidden_size,
-                              int64_t query_width = 2) {
-  ForwardInput input;
-  input.token_ids = torch::zeros({batch_size * query_width}, torch::kInt);
-  input.positions = torch::zeros({batch_size * query_width}, torch::kInt);
-  input.input_params.embedding.input_embedding =
-      torch::zeros({batch_size * query_width, hidden_size}, torch::kFloat32);
-  input.input_params.attention.device.kv_seq_lens =
-      torch::zeros({batch_size * query_width}, torch::kInt);
-  return input;
-}
-
-ForwardInput make_block_table_source(const torch::Tensor& block_tables,
-                                     std::vector<int32_t> kv_seq_lens) {
-  ForwardInput input;
-  input.input_params.attention.device.block_tables = block_tables;
-  input.input_params.attention.host.block_tables = block_tables;
-  input.input_params.attention.host.kv_seq_lens = std::move(kv_seq_lens);
-  input.input_params.multi_block_tables.emplace_back(torch::zeros({1}));
-  return input;
-}
-
-void prepare_single_sequence(ForwardInput& draft_input,
-                             const ForwardInput& block_table_source,
-                             int32_t base_kv_seq_len,
-                             bool rebuild_expanded_decode_metadata = true) {
-  const torch::Tensor accepted_tokens = torch::tensor({{42, -1}}, torch::kLong);
-  const torch::Tensor accepted_embeddings =
-      torch::tensor({{{1.0F, 2.0F}, {3.0F, 4.0F}}});
-  const torch::Tensor embedding_placeholder = torch::zeros({2});
-  const torch::Tensor base_positions =
-      torch::tensor({base_kv_seq_len - 2}, torch::kInt);
-  const torch::Tensor base_kv_seq_lens =
-      torch::tensor({base_kv_seq_len - 1}, torch::kInt);
-
-  prepare_next_draft_from_accepted_state(draft_input,
-                                         block_table_source,
-                                         accepted_tokens,
-                                         accepted_embeddings,
-                                         embedding_placeholder,
-                                         base_positions,
-                                         base_kv_seq_lens,
-                                         rebuild_expanded_decode_metadata,
-                                         kBlockSize);
+void populate_expanded_kv_metadata(ModelParams& draft, int32_t kv_seq_len) {
+  ModelParams source;
+  source.attention.device.block_tables =
+      torch::tensor(/*data=*/{{10, 11}}, /*options=*/torch::kInt);
+  source.attention.host.kv_seq_lens = {kv_seq_len};
+  draft.attention.device.kv_seq_lens =
+      torch::tensor({kv_seq_len - 1, kv_seq_len}, /*options=*/torch::kInt);
+  layer::ExpandedDecodeMetadataBuilder::populate(draft, source, kBlockSize);
 }
 
 void prepend_python_model_path() {
@@ -99,134 +59,20 @@ void prepend_python_model_path() {
 }
 
 TEST(MtpAsyncInputBuilderTest, BuildsExpandedMetadataAcrossBlockBoundary) {
-  ForwardInput draft_input = make_draft_input(/*batch_size=*/1,
-                                              /*hidden_size=*/2);
-  const torch::Tensor block_tables = torch::tensor({{10, 11}}, torch::kInt);
-  ForwardInput block_table_source = make_block_table_source(block_tables, {5});
+  ModelParams draft;
 
-  prepare_single_sequence(
-      draft_input, block_table_source, /*base_kv_seq_len=*/5);
+  populate_expanded_kv_metadata(draft, /*kv_seq_len=*/5);
 
-  const auto& attention = draft_input.input_params.attention.device;
-  EXPECT_TRUE(torch::equal(draft_input.input_params.graph.expanded_kv_seq_lens,
+  const auto& attention = draft.attention.device;
+  EXPECT_TRUE(torch::equal(draft.graph.expanded_kv_seq_lens,
                            torch::tensor({4, 5}, torch::kInt)));
-  EXPECT_EQ(draft_input.input_params.graph.expanded_kv_seq_lens_vec,
-            (std::vector<int32_t>{4, 5}));
+  EXPECT_EQ(draft.graph.expanded_kv_seq_lens_vec, (std::vector<int32_t>{4, 5}));
   EXPECT_TRUE(torch::equal(attention.paged_kv_indptr,
                            torch::tensor({0, 1, 3}, torch::kInt)));
   EXPECT_TRUE(torch::equal(attention.paged_kv_indices,
                            torch::tensor({10, 10, 11}, torch::kInt)));
   EXPECT_TRUE(torch::equal(attention.paged_kv_last_page_len,
                            torch::tensor({4, 1}, torch::kInt)));
-}
-
-TEST(MtpAsyncInputBuilderTest, CanSkipExpandedMetadataRebuild) {
-  ForwardInput draft_input = make_draft_input(/*batch_size=*/1,
-                                              /*hidden_size=*/2);
-  const torch::Tensor template_block_tables =
-      torch::tensor({{90, 91}, {90, 91}}, torch::kInt);
-  draft_input.input_params.attention.device.block_tables =
-      template_block_tables;
-  const torch::Tensor block_tables = torch::tensor({{10, 11}}, torch::kInt);
-  ForwardInput block_table_source = make_block_table_source(block_tables, {5});
-
-  prepare_single_sequence(draft_input,
-                          block_table_source,
-                          /*base_kv_seq_len=*/5,
-                          /*rebuild_expanded_decode_metadata=*/false);
-
-  EXPECT_TRUE(
-      torch::equal(draft_input.input_params.attention.device.block_tables,
-                   template_block_tables));
-  EXPECT_FALSE(draft_input.input_params.graph.expanded_kv_seq_lens.defined());
-}
-
-TEST(MtpAsyncInputBuilderTest,
-     RefreshesSharedRepairSlotsFromAcceptedDeviceState) {
-  const torch::Tensor logical_tables =
-      torch::tensor({{10, 11, 12}, {20, 21, 22}, {0, 0, 0}}, torch::kInt);
-  const torch::Tensor shared_tables =
-      torch::tensor({{60, 62, 64}, {100, 102, 104}, {60, 60, 60}}, torch::kInt);
-  ForwardInput source;
-  source.input_params.attention.device.block_tables = logical_tables;
-  source.input_params.attention.host.block_tables = logical_tables;
-  source.input_params.attention.device.shared_full_block_table = shared_tables;
-  source.input_params.attention.host.shared_full_block_table = shared_tables;
-  source.input_params.attention.host.kv_seq_lens = {8, 8, 6};
-  const torch::Tensor accepted_tokens =
-      torch::tensor({{10, 11, 12}, {20, -1, -1}, {30, -1, -1}}, torch::kLong);
-  const torch::Tensor hidden = torch::ones({3, 3, 2});
-  const torch::Tensor placeholder = torch::zeros({2});
-  const torch::Tensor base_positions = torch::tensor({4, 6, 4}, torch::kInt);
-  const torch::Tensor base_lengths = torch::tensor({5, 7, 5}, torch::kInt);
-
-  for (const bool rebuild : {false, true}) {
-    ForwardInput draft = make_draft_input(/*batch_size=*/3, /*hidden_size=*/2);
-    auto& attention = draft.input_params.attention.device;
-    attention.block_tables = logical_tables.repeat_interleave(2, /*dim=*/0);
-    attention.shared_full_block_table =
-        shared_tables.repeat_interleave(2, /*dim=*/0);
-    attention.shared_full_slot_mapping = torch::full({6}, -1, torch::kInt);
-    const torch::Tensor template_shared_table =
-        attention.shared_full_block_table;
-
-    prepare_next_draft_from_accepted_state(draft,
-                                           source,
-                                           accepted_tokens,
-                                           hidden,
-                                           placeholder,
-                                           base_positions,
-                                           base_lengths,
-                                           rebuild,
-                                           kBlockSize);
-
-    // A full acceptance repairs the previous position; a rejection redirects
-    // repair beyond the live prefix. Logical padding cannot write read-padding.
-    EXPECT_TRUE(
-        torch::equal(attention.new_cache_slots,
-                     torch::tensor({46, 47, 88, 87, 2, 1}, torch::kInt)));
-    EXPECT_TRUE(
-        torch::equal(attention.shared_full_slot_mapping,
-                     torch::tensor({250, 251, 416, 411, -1, -1}, torch::kInt)));
-    EXPECT_TRUE(torch::equal(attention.shared_full_block_table,
-                             shared_tables.repeat_interleave(2, /*dim=*/0)));
-    if (!rebuild) {
-      EXPECT_EQ(attention.shared_full_block_table.data_ptr(),
-                template_shared_table.data_ptr());
-    }
-  }
-}
-
-TEST(MtpAsyncInputBuilderTest, RefreshesSharedVerifierPrefixSlots) {
-  ForwardInput draft = make_draft_input(/*batch_size=*/2,
-                                        /*hidden_size=*/2,
-                                        /*query_width=*/3);
-  auto& attention = draft.input_params.attention.device;
-  const torch::Tensor logical_tables =
-      torch::tensor({{10, 11}, {0, 0}}, torch::kInt);
-  const torch::Tensor shared_tables =
-      torch::tensor({{60, 62}, {60, 60}}, torch::kInt);
-  attention.block_tables = logical_tables.repeat_interleave(3, /*dim=*/0);
-  attention.shared_full_block_table =
-      shared_tables.repeat_interleave(3, /*dim=*/0);
-  attention.shared_full_slot_mapping = torch::full({6}, -1, torch::kInt);
-  draft.sampling_params.logits_indices() = torch::zeros({2}, torch::kInt);
-
-  prepare_draft_prefix_from_target(
-      draft,
-      torch::tensor({{10, 11, -1}, {20, -1, -1}}, torch::kLong),
-      torch::ones({2, 3, 2}),
-      torch::tensor({4, 4}, torch::kInt),
-      torch::tensor({5, 5}, torch::kInt),
-      kBlockSize);
-
-  EXPECT_TRUE(torch::equal(attention.new_cache_slots,
-                           torch::tensor({44, 45, 46, 0, 1, 2}, torch::kInt)));
-  EXPECT_TRUE(
-      torch::equal(attention.shared_full_slot_mapping,
-                   torch::tensor({248, 249, 250, -1, -1, -1}, torch::kInt)));
-  EXPECT_TRUE(torch::equal(draft.sampling_params.logits_indices(),
-                           torch::tensor({1, 3}, torch::kInt)));
 }
 
 TEST(MtpAsyncInputBuilderTest, KeepsGenericPagedMetadataSeparate) {
@@ -255,15 +101,11 @@ TEST(MtpAsyncInputBuilderTest, KeepsGenericPagedMetadataSeparate) {
 }
 
 TEST(MtpAsyncInputBuilderTest, SupportsMaximumBlockTableWidth) {
-  ForwardInput draft_input = make_draft_input(/*batch_size=*/1,
-                                              /*hidden_size=*/2);
-  const torch::Tensor block_tables = torch::tensor({{10, 11}}, torch::kInt);
-  ForwardInput block_table_source = make_block_table_source(block_tables, {8});
+  ModelParams draft;
 
-  prepare_single_sequence(
-      draft_input, block_table_source, /*base_kv_seq_len=*/8);
+  populate_expanded_kv_metadata(draft, /*kv_seq_len=*/8);
 
-  const auto& attention = draft_input.input_params.attention.device;
+  const auto& attention = draft.attention.device;
   EXPECT_TRUE(torch::equal(attention.paged_kv_indptr,
                            torch::tensor({0, 2, 4}, torch::kInt)));
   EXPECT_TRUE(torch::equal(attention.paged_kv_indices,
@@ -273,13 +115,9 @@ TEST(MtpAsyncInputBuilderTest, SupportsMaximumBlockTableWidth) {
 }
 
 TEST(MtpAsyncInputBuilderTest, RejectsPageCountBeyondBlockTableWidth) {
-  ForwardInput draft_input = make_draft_input(/*batch_size=*/1,
-                                              /*hidden_size=*/2);
-  const torch::Tensor block_tables = torch::tensor({{10, 11}}, torch::kInt);
-  ForwardInput block_table_source = make_block_table_source(block_tables, {9});
+  ModelParams draft;
 
-  EXPECT_DEATH(prepare_single_sequence(
-                   draft_input, block_table_source, /*base_kv_seq_len=*/9),
+  EXPECT_DEATH(populate_expanded_kv_metadata(draft, /*kv_seq_len=*/9),
                "KV length exceeds block-table capacity");
 }
 
@@ -483,70 +321,5 @@ TEST(MtpAsyncInputBuilderTest, PybindViewsPreserveGraphMetadataStorage) {
   EXPECT_EQ(view_slots.item<int32_t>(), 1408);
 }
 
-TEST(MtpAsyncInputBuilderNpuTest,
-     PreparesInt32VerifierPrefixWithoutCopyingHidden) {
-  const torch::Device device("npu:0");
-  constexpr int64_t kWidth = 5;
-  constexpr int64_t kHiddenSize = 16;
-  const torch::Tensor tokens =
-      torch::tensor({{10, 11, -1, -1, -1}, {20, -1, -1, -1, -1}}, torch::kInt)
-          .to(device);
-  const torch::Tensor positions = torch::tensor({4, 8}, torch::kInt).to(device);
-  const torch::Tensor lengths = torch::tensor({5, 9}, torch::kInt).to(device);
-  const torch::Tensor tables =
-      torch::tensor({{10, 11, 12, 13}, {0, 0, 0, 0}}, torch::kInt)
-          .repeat_interleave(kWidth, /*dim=*/0)
-          .to(device);
-  const torch::Tensor shared_tables =
-      torch::tensor({{60, 62, 64, 66}, {60, 60, 60, 60}}, torch::kInt)
-          .repeat_interleave(kWidth, /*dim=*/0)
-          .to(device);
-  const auto prepared = kernel::npu::try_mtp_prepare_draft_prefix(
-      tokens, positions, lengths, tables, kBlockSize, shared_tables);
-  ASSERT_TRUE(prepared.has_value());
-
-  ForwardInput draft = make_draft_input(/*batch_size=*/2, kHiddenSize, kWidth);
-  auto& attention = draft.input_params.attention.device;
-  attention.block_tables = tables;
-  attention.shared_full_block_table = shared_tables;
-  attention.shared_full_slot_mapping =
-      torch::full({2 * kWidth}, -1, tokens.options());
-  draft.sampling_params.logits_indices() = torch::zeros({2}, tokens.options());
-  const torch::Tensor hidden =
-      torch::arange(2 * kWidth * kHiddenSize, torch::kFloat)
-          .reshape({2, kWidth, kHiddenSize})
-          .to(tokens.options().dtype(torch::kBFloat16));
-
-  prepare_draft_prefix_from_target(
-      draft, tokens, hidden, positions, lengths, kBlockSize);
-
-  EXPECT_TRUE(torch::equal(
-      draft.token_ids.cpu(),
-      torch::tensor({10, 11, 0, 0, 0, 20, 0, 0, 0, 0}, torch::kInt)));
-  EXPECT_TRUE(torch::equal(
-      draft.positions.cpu(),
-      torch::tensor({4, 5, 6, 7, 8, 8, 9, 10, 11, 12}, torch::kInt)));
-  EXPECT_TRUE(torch::equal(
-      attention.kv_seq_lens.cpu(),
-      torch::tensor({5, 6, 7, 8, 9, 9, 10, 11, 12, 13}, torch::kInt)));
-  EXPECT_TRUE(torch::equal(
-      attention.new_cache_slots.cpu(),
-      torch::tensor({44, 45, 46, 47, 48, 0, 1, 2, 3, 0}, torch::kInt)));
-  EXPECT_TRUE(
-      torch::equal(attention.shared_full_slot_mapping.cpu(),
-                   torch::tensor({248, 249, 250, 251, 256, -1, -1, -1, -1, -1},
-                                 torch::kInt)));
-  EXPECT_TRUE(torch::equal(draft.sampling_params.logits_indices().cpu(),
-                           torch::tensor({1, 5}, torch::kInt)));
-  EXPECT_TRUE(
-      torch::equal(draft.input_params.embedding.input_embedding.cpu(),
-                   hidden.flatten(/*start_dim=*/0, /*end_dim=*/1).cpu()));
-  EXPECT_EQ(draft.input_params.embedding.input_embedding.data_ptr(),
-            hidden.data_ptr());
-  EXPECT_EQ(attention.shared_full_block_table.data_ptr(),
-            shared_tables.data_ptr());
-  EXPECT_TRUE(draft.runtime.device_tensors_ready);
-}
-
 }  // namespace
-}  // namespace xllm::mtp_async
+}  // namespace xllm

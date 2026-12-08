@@ -55,7 +55,7 @@ Worker::Worker(const ParallelArgs& parallel_args,
   CHECK(extension_impl.empty() ||
         ExtensionRegistry::get_instance().has_implementation(extension_impl))
       << "Unknown extension implementation: " << extension_impl;
-  if (options.enable_speculative_decode()) {
+  if (options.num_speculative_tokens() > 0) {
     const std::string& algorithm = options.speculative_algorithm();
     LOG(INFO) << "Speculative decode is enabled, algorithm: " << algorithm;
     if (SpeculativeConfig::is_eagle3_algorithm(algorithm)) {

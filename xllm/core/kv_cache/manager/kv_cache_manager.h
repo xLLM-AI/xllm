@@ -88,7 +88,6 @@ class KVCacheManager {
   virtual CacheCapacityStatus check_cache_capacity(
       const std::vector<KVCacheReservation>& reservations,
       CacheCapacityCheck check) const;
-  virtual bool try_allocate(Sequence* sequence);
 
   // PD admission reserves destinations without certifying their KV contents.
   virtual bool reserve_pd_receive(Sequence* sequence);

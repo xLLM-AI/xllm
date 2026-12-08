@@ -45,10 +45,8 @@ template <typename TargetEngine>
 SpeculativeEngineBase<TargetEngine>::SpeculativeEngineBase(
     const runtime::Options& options)
     : options_(options) {
-  runtime::Options dist_options = options;
-  dist_options.enable_speculative_decode(true);
   distributed_worker_manager_ =
-      std::make_shared<DistributedWorkerManager>(dist_options);
+      std::make_shared<DistributedWorkerManager>(options);
 
   engine_ =
       std::make_unique<TargetEngine>(options_, distributed_worker_manager_);
@@ -63,7 +61,6 @@ SpeculativeEngineBase<TargetEngine>::SpeculativeEngineBase(
     draft_engine_options.model_path(options_.draft_model_path().value())
         .devices(options.devices())
         .backend("llm")
-        .enable_speculative_decode(/*enable_speculative_decode=*/false)
         .enable_graph(/*enable_graph=*/false)
         .is_draft_engine(true);
     if (KVCacheConfig::get_instance().enable_vmm_kvcache()) {

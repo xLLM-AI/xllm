@@ -29,13 +29,10 @@ limitations under the License.
 #include "core/framework/request/stopping_checker.h"
 #include "core/framework/sampling/sampling_params.h"
 #include "core/kv_cache/block/block_manager_impl.h"
-#include "core/kv_cache/manager/kv_cache_manager.h"
 #include "worker.pb.h"
 
 namespace xllm {
 namespace {
-
-using VlmInputFactory = ForwardInputFactory;
 
 class MultimodalForwardInputFactoryTest : public ::testing::Test {
  protected:
@@ -74,8 +71,6 @@ class MultimodalForwardInputFactoryTest : public ::testing::Test {
     ASSERT_TRUE(lazy.from_packed_proto(packed));
     const ForwardInput decoded =
         lazy.to(torch::Device(torch::kCPU), torch::kFloat32);
-    EXPECT_EQ(decoded.input_params.parallel.dp_global_batch_generations,
-              input.input_params.parallel.dp_global_batch_generations);
     EXPECT_EQ(decoded.input_params.meta.is_graph_warmup,
               input.input_params.meta.is_graph_warmup);
   }
@@ -117,7 +112,6 @@ TEST_F(MultimodalForwardInputFactoryTest,
   ForwardInputFactoryOptions options;
   options.input_options.is_multimodal = true;
   options.dp_size = 2;
-  options.enable_dp_global_json_object_active = true;
   options.input_options.build_eplb_decode_token_mask = true;
   ModelArgs model_args;
   model_args.n_layers(1).n_routed_experts(4);
@@ -126,7 +120,7 @@ TEST_F(MultimodalForwardInputFactoryTest,
                              /*worker_num=*/2,
                              /*ep_size=*/2,
                              EplbControllerConfig{.enabled = true});
-  VlmInputFactory factory(options);
+  ForwardInputFactory factory(options);
   factory.set_eplb_controller(controller.get());
   std::vector<ForwardInput> inputs;
   factory.create_inputs(batches, ModelArgs(), inputs);
@@ -149,8 +143,6 @@ TEST_F(MultimodalForwardInputFactoryTest,
     EXPECT_EQ(parallel.raw_dp_global_token_nums, (std::vector<int32_t>{3, 1}));
     EXPECT_EQ(parallel.dp_global_sequence_nums, (std::vector<int32_t>{1, 1}));
     EXPECT_EQ(parallel.dp_global_kv_max_seq_lens, (std::vector<int32_t>{3, 3}));
-    EXPECT_EQ(parallel.dp_global_json_object_active,
-              (std::vector<int32_t>{0, 0}));
     EXPECT_EQ(parallel.dp_is_decode, (std::vector<int32_t>{0, 1}));
   }
 }
@@ -177,7 +169,7 @@ TEST_F(MultimodalForwardInputFactoryTest,
       options.input_options.is_multimodal = true;
       options.dp_size = 2;
       options.enable_graph = enable_graph;
-      VlmInputFactory factory(options);
+      ForwardInputFactory factory(options);
       options.enable_graph = !enable_graph;
       std::vector<ForwardInput> inputs;
       factory.create_inputs(batches, ModelArgs(), inputs);
@@ -195,8 +187,6 @@ TEST_F(MultimodalForwardInputFactoryTest,
         EXPECT_EQ(input.input_params.parallel.dp_is_decode,
                   (std::vector<int32_t>{enable_graph && is_decode ? 1 : 0,
                                         is_decode ? 1 : 0}));
-        EXPECT_TRUE(
-            input.input_params.parallel.dp_global_json_object_active.empty());
       }
     }
   }
@@ -208,7 +198,7 @@ TEST_F(MultimodalForwardInputFactoryTest, AllEmptyGroupClearsPreviousInputs) {
   options.input_options.is_multimodal = true;
   options.dp_size = 2;
   options.enable_graph = true;
-  VlmInputFactory factory(options);
+  ForwardInputFactory factory(options);
   std::vector<ForwardInput> inputs(1);
   inputs[0].token_ids = torch::tensor({42}, torch::kInt32);
   BatchGroup batches(2);
@@ -222,112 +212,6 @@ TEST_F(MultimodalForwardInputFactoryTest, AllEmptyGroupClearsPreviousInputs) {
               (std::vector<int32_t>{0, 0}));
     EXPECT_EQ(input.input_params.parallel.dp_is_decode,
               (std::vector<int32_t>{0, 0}));
-  }
-}
-
-TEST_F(MultimodalForwardInputFactoryTest,
-       TracksRemoteBatchIdentityAtEqualTokenCounts) {
-  KVCacheManager::Options manager_options;
-  manager_options.num_blocks(8)
-      .block_size(4)
-      .num_embedding_blocks(8)
-      .num_speculative_tokens(1)
-      .max_seqs_per_batch(8);
-  KVCacheManager first_manager(manager_options);
-  KVCacheManager second_manager(manager_options);
-  KVCacheManager replacement_manager(manager_options);
-  Sequence first = make_sequence({1, 2}, "first");
-  Sequence second = make_sequence({3, 4}, "second");
-  Sequence replacement = make_sequence({3, 4}, "replacement");
-  Sequence moved_slot = make_sequence({3, 4}, "replacement");
-  ASSERT_TRUE(first_manager.allocate(&first));
-  ASSERT_TRUE(second_manager.allocate(&second));
-  ASSERT_TRUE(replacement_manager.allocate(&replacement));
-  ASSERT_TRUE(second_manager.allocate(&moved_slot));
-  ForwardInputFactoryOptions options;
-  options.input_options.is_multimodal = true;
-  options.dp_size = 2;
-  VlmInputFactory factory(options);
-  auto prepare = [&](Sequence& remote) {
-    first.kv_state().set_kv_cache_tokens_num(0);
-    remote.kv_state().set_kv_cache_tokens_num(0);
-    BatchGroup batches(2);
-    batches[0].add(&first);
-    batches[1].add(&remote);
-    std::vector<ForwardInput> inputs;
-    factory.create_inputs(batches, ModelArgs{}, inputs);
-    return inputs;
-  };
-
-  auto first_inputs = prepare(second);
-  ASSERT_EQ(first_inputs.size(), 2u);
-  const auto generations =
-      first_inputs[0].input_params.parallel.dp_global_batch_generations;
-  ASSERT_EQ(generations.size(), 2u);
-  EXPECT_GE(generations[0], 1u);
-  EXPECT_GE(generations[1], 1u);
-  auto repeated_inputs = prepare(second);
-  for (const auto& input : repeated_inputs) {
-    EXPECT_EQ(input.input_params.parallel.dp_global_batch_generations,
-              generations);
-  }
-
-  auto replaced_inputs = prepare(replacement);
-  ASSERT_EQ(replaced_inputs.size(), 2u);
-  EXPECT_EQ(replaced_inputs[1].input_params.embedding.embedding_ids,
-            first_inputs[1].input_params.embedding.embedding_ids);
-  const auto replaced_generations =
-      replaced_inputs[0].input_params.parallel.dp_global_batch_generations;
-  ASSERT_EQ(replaced_generations.size(), 2u);
-  EXPECT_EQ(replaced_generations[0], generations[0]);
-  EXPECT_GT(replaced_generations[1], generations[1]);
-  EXPECT_EQ(replaced_inputs[0].input_params.embedding.request_ids,
-            first_inputs[0].input_params.embedding.request_ids);
-  for (const auto& input : replaced_inputs) {
-    EXPECT_EQ(input.input_params.parallel.dp_global_token_nums,
-              first_inputs[0].input_params.parallel.dp_global_token_nums);
-    EXPECT_EQ(input.input_params.parallel.dp_global_batch_generations,
-              replaced_generations);
-    expect_packed_metadata(input);
-  }
-  replaced_inputs[1].input_params.parallel.dp_global_batch_generations[0] = 99;
-  EXPECT_EQ(
-      replaced_inputs[0].input_params.parallel.dp_global_batch_generations,
-      replaced_generations);
-  EXPECT_EQ(first_inputs[0].input_params.parallel.dp_global_batch_generations,
-            generations);
-
-  auto moved_inputs = prepare(moved_slot);
-  EXPECT_EQ(moved_inputs[1].input_params.embedding.request_ids,
-            replaced_inputs[1].input_params.embedding.request_ids);
-  EXPECT_NE(moved_inputs[1].input_params.embedding.embedding_ids,
-            replaced_inputs[1].input_params.embedding.embedding_ids);
-  EXPECT_GT(
-      moved_inputs[0].input_params.parallel.dp_global_batch_generations[1],
-      replaced_generations[1]);
-
-  BatchGroup empty_batches(2);
-  std::vector<ForwardInput> empty_inputs;
-  factory.create_inputs(empty_batches, ModelArgs{}, empty_inputs);
-  ASSERT_EQ(empty_inputs.size(), 2u);
-  const auto empty_generations =
-      empty_inputs[0].input_params.parallel.dp_global_batch_generations;
-  ASSERT_EQ(empty_generations.size(), 2u);
-  EXPECT_GT(empty_generations[0], replaced_generations[0]);
-  EXPECT_GT(empty_generations[1], replaced_generations[1]);
-  for (const auto& input : empty_inputs) {
-    EXPECT_EQ(input.input_params.parallel.dp_global_batch_generations,
-              empty_generations);
-    expect_packed_metadata(input);
-  }
-  auto restored_inputs = prepare(replacement);
-  for (const auto& input : restored_inputs) {
-    ASSERT_EQ(input.input_params.parallel.dp_global_batch_generations.size(),
-              2u);
-    EXPECT_GT(input.input_params.parallel.dp_global_batch_generations[0],
-              empty_generations[0]);
-    EXPECT_GT(input.input_params.parallel.dp_global_batch_generations[1],
-              empty_generations[1]);
   }
 }
 
@@ -346,7 +230,7 @@ TEST_F(MultimodalForwardInputFactoryTest,
     options.input_options.is_multimodal = true;
     options.dp_size = 2;
     options.enable_graph = true;
-    VlmInputFactory factory(options);
+    ForwardInputFactory factory(options);
     BatchGroup batches(2);
     batches[active_rank].add(&warmup);
     std::vector<ForwardInput> inputs;

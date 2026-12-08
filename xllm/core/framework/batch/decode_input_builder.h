@@ -37,6 +37,7 @@ class ModelParams;
 struct DecodeBuildBuffers {
   std::vector<int32_t> out_token_ids;
   std::vector<int32_t> out_positions;
+  std::vector<int32_t> out_mrope_positions_;
   std::vector<int32_t> out_kv_seq_lens;
   std::vector<int32_t> out_q_seq_lens;
   std::vector<int32_t> out_new_cache_slots;
@@ -50,6 +51,7 @@ struct DecodeBuildBuffers {
   std::vector<int32_t> out_num_scheduled_tokens;
   int32_t last_req_id = -1;
   int32_t out_block_table_stride = 0;
+  bool emit_token_ = true;
   bool emit_kv_len = true;
   bool emit_block_tables = true;
   bool build_execution_batch = false;
@@ -82,7 +84,6 @@ struct DecodeTokenInput {
   int32_t req_id = 0;
   int32_t token_id = 0;
   int32_t position_offset = 0;
-  bool append_token = true;
   std::optional<int32_t> kv_len_offset;
   std::optional<int32_t> cache_slot_override;
 };
@@ -121,11 +122,8 @@ template <typename Params>
 void build_decode_metadata(Params& input_params, DecodeBuildBuffers& buf);
 
 void set_token_position_tensors(ForwardInput& input,
-                                const std::vector<int32_t>& token_ids,
-                                const std::vector<int32_t>& positions);
+                                const DecodeBuildBuffers& buf);
 
-void build_decode_input(ForwardInput& input,
-                        DecodeBuildBuffers& buf,
-                        const torch::Device& target_device);
+void build_decode_input(ForwardInput& input, DecodeBuildBuffers& buf);
 
 }  // namespace xllm

@@ -1040,6 +1040,7 @@ TEST_F(AclGraphTaskUpdateTest, SpecVerifyReplayWithAndWithoutFia) {
     execution_config.enable_fia_decode(!enable_fia_decode);
     for (const int32_t spec_width : std::vector<int32_t>{4, 5, 6}) {
       SCOPED_TRACE("spec_width=" + std::to_string(spec_width));
+      options_.num_speculative_tokens(spec_width - 1);
       reset_sequences();
       auto fia_model =
           std::make_unique<HybridConv1dMockLM>(graph_args, *device_);
@@ -1079,7 +1080,6 @@ TEST_F(AclGraphTaskUpdateTest, SpecVerifyReplayWithAndWithoutFia) {
               forward_input.input_params.embedding.linear_state_ids.front(),
           .num_accepted_tokens =
               forward_input.input_params.num_accepted_tokens_host.front(),
-          .spec_width = spec_width,
           .block_table_width =
               forward_input.input_params.attention.device.block_tables.size(1),
           .max_kv_seq_len = expanded_kv_seq_lens.back(),

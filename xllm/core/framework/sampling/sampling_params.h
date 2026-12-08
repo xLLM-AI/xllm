@@ -269,6 +269,8 @@ class SampleOutput final {
   Token token_at(int64_t output_idx) const;
   Token token_at(int64_t output_idx, int64_t token_idx) const;
 
+  void clear_embeddings();
+
   // [num_seq, ...] LongTensor
   torch::Tensor next_tokens;
 

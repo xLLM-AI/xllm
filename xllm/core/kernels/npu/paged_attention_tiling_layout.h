@@ -79,7 +79,10 @@ inline constexpr int64_t custom_paged_attention_tiling_capacity_words() {
   return 1024 * 256;
 }
 
-inline constexpr int64_t custom_paged_attention_block_alignment() { return 16; }
+inline constexpr bool is_custom_paged_attention_block_size_aligned(
+    int32_t block_size) {
+  return block_size % 16 == 0;
+}
 
 // Recognize the current CustomPagedAttention host-tiling schema and expose
 // only the fields needed by graph replay. These offsets mirror the adapter ABI
@@ -98,7 +101,6 @@ parse_custom_paged_attention_tiling_layout(
   constexpr int64_t kKvSplitLengthOffset = 23;
   constexpr int64_t kKvSplitCoreCountOffset = 24;
   constexpr int64_t kRowKvSeqLenFieldOffset = 1;
-  constexpr int64_t kMinimumHeaderWords = kKvSplitCoreCountOffset + 1;
   constexpr int64_t kAtbV1HeaderWords = 44;
   constexpr int64_t kAtbV1RowStrideWords = 17;
 
@@ -109,7 +111,6 @@ parse_custom_paged_attention_tiling_layout(
   const int64_t row_stride_words = tiling_words[kRowStrideWordsOffset];
   if (header_words != kAtbV1HeaderWords ||
       row_stride_words != kAtbV1RowStrideWords ||
-      header_words < kMinimumHeaderWords ||
       header_words > static_cast<int64_t>(tiling_words.size())) {
     return std::nullopt;
   }
