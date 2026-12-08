@@ -4688,4 +4688,198 @@ TEST(BatchTest, OverlapMTPReplacementKeepsCompositeKvBlocks) {
       old_enable_schedule_overlap);
 }
 
+namespace {
+
+KVCacheManager::Options prefix_rematch_options() {
+  KVCacheManager::Options options;
+  options.num_blocks(32).block_size(4).enable_prefix_cache(true);
+  return options;
+}
+
+void expect_private_tail_write(Sequence& sequence, int32_t private_block_id) {
+  ASSERT_EQ(sequence.kv_cache_tokens_num(), 8u);
+  Batch batch(&sequence);
+  const auto input = batch.prepare_forward_input(ModelArgs());
+  EXPECT_TRUE(torch::equal(input.token_ids, torch::tensor({9, 10, 11, 12})));
+  EXPECT_TRUE(torch::equal(input.positions, torch::tensor({8, 9, 10, 11})));
+  EXPECT_TRUE(torch::equal(input.input_params.attention.device.new_cache_slots,
+                           torch::tensor({private_block_id * 4,
+                                          private_block_id * 4 + 1,
+                                          private_block_id * 4 + 2,
+                                          private_block_id * 4 + 3})));
+
+  auto storage = torch::full({128}, -1, torch::kInt32);
+  storage.index_copy_(
+      /*dim=*/0,
+      input.input_params.attention.device.new_cache_slots.to(torch::kInt64),
+      input.token_ids);
+  EXPECT_TRUE(torch::equal(storage.narrow(/*dim=*/0, private_block_id * 4, 4),
+                           torch::tensor({9, 10, 11, 12})));
+  batch.process_sample_output(RawForwardOutput(), BatchOutputAction::IMMEDIATE);
+}
+
+void expect_prefix_pool_reclaimed(KVCacheManager& pool) {
+  EXPECT_EQ(pool.num_used_blocks(), std::vector<size_t>{0});
+  Sequence replacement = make_basic_sequence(std::vector<int32_t>(124, 99));
+  ASSERT_TRUE(pool.allocate(&replacement, /*num_tokens=*/124));
+  EXPECT_EQ(pool.num_free_blocks(), std::vector<size_t>{0});
+  pool.deallocate_without_cache(&replacement);
+  EXPECT_EQ(pool.num_free_blocks(), std::vector<size_t>{31});
+  EXPECT_EQ(pool.num_used_blocks(), std::vector<size_t>{0});
+}
+
+}  // namespace
+
+TEST(PrefixRematchTest, AdvancesReservedSequenceToLongerCompletedPrefix) {
+  const std::vector<int32_t> tokens = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+  for (size_t completed_tokens : {4u, 6u}) {
+    SCOPED_TRACE(completed_tokens);
+    KVCacheManager pool(prefix_rematch_options());
+    Sequence consumer = make_basic_sequence(tokens);
+    Sequence producer = make_basic_sequence(tokens);
+    ASSERT_TRUE(pool.allocate(&consumer, /*num_tokens=*/12));
+    ASSERT_TRUE(pool.allocate(&producer, /*num_tokens=*/12));
+    consumer.kv_state().set_kv_cache_tokens_num(completed_tokens);
+    // Retain a cache alias while the rematch replaces existing block handles.
+    pool.publish_prefix(&consumer);
+    const int32_t cached_first_block =
+        consumer.kv_state().blocks(BlockType::KV)[0].id();
+    const int32_t private_tail =
+        consumer.kv_state().blocks(BlockType::KV)[2].id();
+    producer.kv_state().set_kv_cache_tokens_num(8);
+    pool.publish_prefix(&producer);
+
+    pool.allocate_shared(&consumer);
+    EXPECT_EQ(consumer.kv_cache_tokens_num(), 8u);
+    EXPECT_EQ(consumer.kv_state().shared_blocks_num(BlockType::KV), 2u);
+    ASSERT_EQ(consumer.kv_state().num_blocks(BlockType::KV), 3u);
+    EXPECT_EQ(consumer.kv_state().blocks(BlockType::KV)[0].id(),
+              cached_first_block);
+    EXPECT_EQ(consumer.kv_state().blocks(BlockType::KV)[1].id(),
+              producer.kv_state().blocks(BlockType::KV)[1].id());
+    EXPECT_EQ(consumer.kv_state().blocks(BlockType::KV)[2].id(), private_tail);
+    pool.allocate_shared(&consumer);
+    expect_private_tail_write(consumer, private_tail);
+
+    pool.deallocate_without_cache(&consumer);
+    pool.deallocate_without_cache(&producer);
+    expect_prefix_pool_reclaimed(pool);
+  }
+}
+
+TEST(PrefixRematchTest, WholePromptHitRetainsReservedPrivateTail) {
+  KVCacheManager pool(prefix_rematch_options());
+  const std::vector<int32_t> tokens = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+  Sequence consumer = make_basic_sequence(tokens);
+  Sequence producer = make_basic_sequence(tokens);
+  ASSERT_TRUE(pool.allocate(&consumer, /*num_tokens=*/12));
+  ASSERT_TRUE(pool.allocate(&producer, /*num_tokens=*/12));
+  consumer.kv_state().set_kv_cache_tokens_num(4);
+  const int32_t private_tail =
+      consumer.kv_state().blocks(BlockType::KV)[2].id();
+  producer.kv_state().set_kv_cache_tokens_num(12);
+  pool.publish_prefix(&producer);
+
+  pool.allocate_shared(&consumer);
+  EXPECT_EQ(consumer.kv_cache_tokens_num(), 8u);
+  EXPECT_EQ(consumer.kv_state().shared_blocks_num(BlockType::KV), 2u);
+  ASSERT_EQ(consumer.kv_state().num_blocks(BlockType::KV), 3u);
+  EXPECT_EQ(consumer.kv_state().blocks(BlockType::KV)[0].id(),
+            producer.kv_state().blocks(BlockType::KV)[0].id());
+  EXPECT_EQ(consumer.kv_state().blocks(BlockType::KV)[1].id(),
+            producer.kv_state().blocks(BlockType::KV)[1].id());
+  EXPECT_EQ(consumer.kv_state().blocks(BlockType::KV)[2].id(), private_tail);
+  EXPECT_NE(private_tail, producer.kv_state().blocks(BlockType::KV)[2].id());
+  expect_private_tail_write(consumer, private_tail);
+
+  pool.deallocate_without_cache(&consumer);
+  pool.deallocate_without_cache(&producer);
+  expect_prefix_pool_reclaimed(pool);
+}
+
+TEST(PrefixRematchTest, ShorterHitPreservesProgressAndPartialPrivateBlock) {
+  KVCacheManager pool(prefix_rematch_options());
+  const std::vector<int32_t> tokens = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+  Sequence consumer = make_basic_sequence(tokens);
+  Sequence producer = make_basic_sequence(tokens);
+  ASSERT_TRUE(pool.allocate(&consumer, /*num_tokens=*/12));
+  ASSERT_TRUE(pool.allocate(&producer, /*num_tokens=*/12));
+  consumer.kv_state().set_kv_cache_tokens_num(6);
+  const int32_t private_first =
+      consumer.kv_state().blocks(BlockType::KV)[0].id();
+  const int32_t partial_block =
+      consumer.kv_state().blocks(BlockType::KV)[1].id();
+  const int32_t private_tail =
+      consumer.kv_state().blocks(BlockType::KV)[2].id();
+  producer.kv_state().set_kv_cache_tokens_num(4);
+  pool.publish_prefix(&producer);
+
+  pool.allocate_shared(&consumer);
+  EXPECT_EQ(consumer.kv_cache_tokens_num(), 6u);
+  ASSERT_EQ(consumer.kv_state().shared_blocks_num(BlockType::KV), 0u);
+  EXPECT_EQ(consumer.kv_state().num_cached_blocks(BlockType::KV), 0u);
+  ASSERT_EQ(consumer.kv_state().num_blocks(BlockType::KV), 3u);
+  EXPECT_EQ(consumer.kv_state().blocks(BlockType::KV)[0].id(), private_first);
+  EXPECT_EQ(consumer.kv_state().blocks(BlockType::KV)[1].id(), partial_block);
+  EXPECT_EQ(consumer.kv_state().blocks(BlockType::KV)[2].id(), private_tail);
+
+  Batch batch(&consumer);
+  const auto input = batch.prepare_forward_input(ModelArgs());
+  EXPECT_TRUE(
+      torch::equal(input.positions, torch::tensor({6, 7, 8, 9, 10, 11})));
+  EXPECT_TRUE(torch::equal(input.input_params.attention.device.new_cache_slots,
+                           torch::tensor({partial_block * 4 + 2,
+                                          partial_block * 4 + 3,
+                                          private_tail * 4,
+                                          private_tail * 4 + 1,
+                                          private_tail * 4 + 2,
+                                          private_tail * 4 + 3})));
+  auto storage = torch::full({128}, -1, torch::kInt32);
+  storage.index_copy_(
+      /*dim=*/0,
+      input.input_params.attention.device.new_cache_slots.to(torch::kInt64),
+      input.token_ids);
+  EXPECT_TRUE(torch::equal(storage.narrow(/*dim=*/0, partial_block * 4, 4),
+                           torch::tensor({-1, -1, 7, 8})));
+  EXPECT_TRUE(torch::equal(storage.narrow(/*dim=*/0, private_tail * 4, 4),
+                           torch::tensor({9, 10, 11, 12})));
+  batch.process_sample_output(RawForwardOutput(), BatchOutputAction::IMMEDIATE);
+
+  pool.deallocate_without_cache(&consumer);
+  pool.deallocate_without_cache(&producer);
+  expect_prefix_pool_reclaimed(pool);
+}
+
+TEST(PrefixRematchTest, EqualHitPreservesPrivateBlocksAndCursors) {
+  KVCacheManager pool(prefix_rematch_options());
+  const std::vector<int32_t> tokens = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+  Sequence consumer = make_basic_sequence(tokens);
+  Sequence producer = make_basic_sequence(tokens);
+  ASSERT_TRUE(pool.allocate(&consumer, /*num_tokens=*/12));
+  ASSERT_TRUE(pool.allocate(&producer, /*num_tokens=*/12));
+  consumer.kv_state().set_kv_cache_tokens_num(8);
+  const int32_t private_first =
+      consumer.kv_state().blocks(BlockType::KV)[0].id();
+  const int32_t private_second =
+      consumer.kv_state().blocks(BlockType::KV)[1].id();
+  const int32_t private_tail =
+      consumer.kv_state().blocks(BlockType::KV)[2].id();
+  producer.kv_state().set_kv_cache_tokens_num(8);
+  pool.publish_prefix(&producer);
+
+  pool.allocate_shared(&consumer);
+  EXPECT_EQ(consumer.kv_cache_tokens_num(), 8u);
+  ASSERT_EQ(consumer.kv_state().shared_blocks_num(BlockType::KV), 0u);
+  EXPECT_EQ(consumer.kv_state().num_cached_blocks(BlockType::KV), 0u);
+  ASSERT_EQ(consumer.kv_state().num_blocks(BlockType::KV), 3u);
+  EXPECT_EQ(consumer.kv_state().blocks(BlockType::KV)[0].id(), private_first);
+  EXPECT_EQ(consumer.kv_state().blocks(BlockType::KV)[1].id(), private_second);
+  EXPECT_EQ(consumer.kv_state().blocks(BlockType::KV)[2].id(), private_tail);
+  expect_private_tail_write(consumer, private_tail);
+
+  pool.deallocate_without_cache(&consumer);
+  pool.deallocate_without_cache(&producer);
+  expect_prefix_pool_reclaimed(pool);
+}
+
 }  // namespace xllm
