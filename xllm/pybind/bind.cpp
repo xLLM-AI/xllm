@@ -103,6 +103,8 @@ PYBIND11_MODULE(xllm_export, m) {
       .def_readwrite("dp_size", &Options::dp_size_)
       .def_readwrite("cp_size", &Options::cp_size_)
       .def_readwrite("kv_split_size", &Options::kv_split_size_)
+      .def_readwrite("layerwise_split_size", &Options::layerwise_split_size_)
+      .def_readwrite("enable_mm_encoder_dp", &Options::enable_mm_encoder_dp_)
       .def_readwrite("ep_size", &Options::ep_size_)
       .def_readwrite("instance_name", &Options::instance_name_)
       .def_readwrite("enable_disagg_pd", &Options::enable_disagg_pd_)

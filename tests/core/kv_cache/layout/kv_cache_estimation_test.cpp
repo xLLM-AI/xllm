@@ -282,12 +282,10 @@ TEST(KVCacheEstimationTest, RuntimeLayerwiseBudgetsIgnoreGlobalSplit) {
   });
 
   ModelArgs model_args = make_standard_args();
-  runtime::Options split_options;
-  split_options.block_size(16).tp_size(2).layerwise_split_size(2);
-  runtime::Options unsplit_options = split_options;
-  unsplit_options.layerwise_split_size(1);
-  runtime::Options draft_options = split_options;
-  draft_options.is_draft_engine(true);
+  Options split_options;
+  split_options.block_size(/*value=*/16).layerwise_split_size(/*value=*/2);
+  Options unsplit_options = split_options;
+  unsplit_options.layerwise_split_size(/*value=*/1);
 
   KVCacheEstimateContext context;
   context.dtype = torch::kFloat16;
@@ -299,15 +297,22 @@ TEST(KVCacheEstimationTest, RuntimeLayerwiseBudgetsIgnoreGlobalSplit) {
   for (const int32_t global_split_size : {1, 4}) {
     SCOPED_TRACE(global_split_size);
     config.layerwise_split_size(global_split_size);
+    runtime::Options split_runtime = create_runtime_options(split_options, {});
+    split_runtime.tp_size(/*value=*/2);
+    runtime::Options unsplit_runtime =
+        create_runtime_options(unsplit_options, {});
+    unsplit_runtime.tp_size(/*value=*/2);
+    runtime::Options draft_runtime = split_runtime;
+    draft_runtime.is_draft_engine(/*value=*/true);
     const KVCacheCapacity split =
-        KVCacheEstimator(model_args).estimate(split_options, context);
+        KVCacheEstimator(model_args).estimate(split_runtime, context);
     const KVCacheCapacity unsplit =
-        KVCacheEstimator(model_args).estimate(unsplit_options, context);
+        KVCacheEstimator(model_args).estimate(unsplit_runtime, context);
     const KVCacheCapacity draft =
-        KVCacheEstimator(model_args).estimate(draft_options, context);
+        KVCacheEstimator(model_args).estimate(draft_runtime, context);
     const KVCacheCapacity multimodal =
         KVCacheEstimator(model_args)
-            .estimate(split_options, multimodal_context);
+            .estimate(split_runtime, multimodal_context);
 
     // A full-attention layer costs 2048 bytes per block. Split ranks retain
     // two owned layers and one scratch layer; unsplit paths retain all four.

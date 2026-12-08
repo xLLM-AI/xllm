@@ -34,20 +34,13 @@ namespace {
 TEST(OptionsTest, IndexerCacheDtypeValidatesInstanceInput) {
   KVCacheConfig& cache_config = KVCacheConfig::get_instance();
   ModelConfig& model_config = ModelConfig::get_instance();
-  ParallelConfig& parallel_config = ParallelConfig::get_instance();
   const std::string previous_dtype = cache_config.indexer_cache_dtype();
   const std::string previous_model_impl = model_config.model_impl();
-  const int32_t previous_kv_split = parallel_config.kv_split_size();
-  const int32_t previous_layerwise_split =
-      parallel_config.layerwise_split_size();
   ScopeGuard restore([&] {
     cache_config.indexer_cache_dtype(previous_dtype);
     model_config.model_impl(previous_model_impl);
-    parallel_config.kv_split_size(previous_kv_split)
-        .layerwise_split_size(previous_layerwise_split);
   });
   model_config.model_impl(/*value=*/"native");
-  parallel_config.kv_split_size(/*value=*/1).layerwise_split_size(/*value=*/1);
 
   struct DtypeCase {
     const char* instance_dtype;
@@ -96,12 +89,56 @@ TEST(OptionsTest, KvSplitValidationUsesInstanceTopology) {
   parallel.kv_split_size(/*value=*/1);
   EXPECT_DEATH(options.kv_split_size(/*value=*/-1).validate(),
                "kv_split_size must be nonnegative");
-  parallel.layerwise_split_size(/*value=*/2).kv_split_size(/*value=*/8);
-  options.nnodes(/*value=*/2).cp_size(/*value=*/1).kv_split_size(/*value=*/0);
+  parallel.kv_split_size(/*value=*/8);
+  options.nnodes(/*value=*/2)
+      .cp_size(/*value=*/1)
+      .kv_split_size(/*value=*/0)
+      .layerwise_split_size(/*value=*/2);
   options.validate();
   parallel.kv_split_size(/*value=*/1);
   EXPECT_DEATH(options.kv_split_size(/*value=*/2).validate(),
                "layerwise_split_size > 1 does not support KV split");
+}
+
+TEST(OptionsTest, LayerwiseSplitValidationUsesInstanceTopologyAndNativeModel) {
+  ModelConfig& model = ModelConfig::get_instance();
+  ParallelConfig& parallel = ParallelConfig::get_instance();
+  const std::string previous_model_impl = model.model_impl();
+  const int32_t previous_layerwise_split = parallel.layerwise_split_size();
+  ScopeGuard restore([&] {
+    model.model_impl(previous_model_impl);
+    parallel.layerwise_split_size(previous_layerwise_split);
+  });
+  model.model_impl(/*value=*/"native");
+  parallel.layerwise_split_size(/*value=*/0);
+  Options options;
+  options.nnodes(/*value=*/8)
+      .dp_size(/*value=*/2)
+      .host_blocks_factor(/*value=*/1.0);
+  for (const int32_t split : {1, 2, 4}) {
+    SCOPED_TRACE(split);
+    options.layerwise_split_size(split).validate();
+  }
+
+  parallel.layerwise_split_size(/*value=*/1);
+  for (const int32_t split : {0, -1}) {
+    SCOPED_TRACE(split);
+    EXPECT_DEATH(options.layerwise_split_size(split).validate(),
+                 "layerwise_split_size must be >= 1");
+  }
+  options.layerwise_split_size(/*value=*/2);
+  EXPECT_DEATH(options.cp_size(/*value=*/2).validate(),
+               "does not support context parallelism");
+  EXPECT_DEATH(options.host_blocks_factor(/*value=*/1.5).validate(),
+               "does not support hierarchy host cache");
+  EXPECT_DEATH(options.dp_size(/*value=*/3).validate(),
+               "must be divisible by dp_size \\* layerwise_split_size");
+  for (const char* model_type : {"deepseek_v32", "glm_moe_dsa"}) {
+    SCOPED_TRACE(model_type);
+    options.validate(model_type);
+  }
+  EXPECT_DEATH(options.validate(/*model_type=*/"qwen3"),
+               "only supported for deepseek_v32 and glm_moe_dsa");
 }
 
 TEST(OptionsTest, PythonExecutionChecksUseInstanceGraphSettings) {
@@ -110,14 +147,14 @@ TEST(OptionsTest, PythonExecutionChecksUseInstanceGraphSettings) {
   ParallelConfig& parallel = ParallelConfig::get_instance();
   const ExecutionConfig previous_execution = execution;
   const ModelConfig previous_model = model;
-  const ParallelConfig previous_parallel = parallel;
+  const int32_t previous_layerwise_split = parallel.layerwise_split_size();
   ScopeGuard restore([&] {
     execution = previous_execution;
     model = previous_model;
-    parallel = previous_parallel;
+    parallel.layerwise_split_size(previous_layerwise_split);
   });
   model.model_impl(/*value=*/"python");
-  parallel.kv_split_size(/*value=*/1).layerwise_split_size(/*value=*/1);
+  parallel.layerwise_split_size(/*value=*/1);
   execution.enable_graph(/*value=*/false)
       .enable_torch_compile(/*value=*/true)
       .enable_attn_dp_weight_sharding(/*value=*/false);
@@ -134,14 +171,16 @@ TEST(OptionsTest, PythonExecutionChecksUseInstanceGraphSettings) {
       options.validate(),
       "enable_graph and enable_torch_compile cannot be enabled together");
 
-  parallel.layerwise_split_size(/*value=*/2);
   options.nnodes(/*value=*/2)
+      .layerwise_split_size(/*value=*/2)
       .enable_graph(/*value=*/false)
       .enable_torch_compile(/*value=*/false);
   execution.enable_graph(/*value=*/true);
   options.validate(/*model_type=*/"glm_moe_dsa");
   execution.enable_graph(/*value=*/false).enable_torch_compile(/*value=*/true);
   options.validate(/*model_type=*/"glm_moe_dsa");
+  EXPECT_DEATH(options.validate(/*model_type=*/"deepseek_v32"),
+               "Python layerwise split is supported only for GLM5.2");
 
   options.enable_graph(/*value=*/true);
   execution.enable_torch_compile(/*value=*/false);
@@ -151,8 +190,9 @@ TEST(OptionsTest, PythonExecutionChecksUseInstanceGraphSettings) {
   EXPECT_DEATH(options.validate(/*model_type=*/"glm_moe_dsa"),
                "layerwise split requires eager execution");
 #if defined(USE_NPU)
-  parallel.layerwise_split_size(/*value=*/1);
-  options.enable_torch_compile(/*value=*/false);
+  parallel.layerwise_split_size(/*value=*/2);
+  options.layerwise_split_size(/*value=*/1)
+      .enable_torch_compile(/*value=*/false);
   execution.enable_torch_compile(/*value=*/true);
   options.validate(/*model_type=*/"glm_moe_dsa_mtp");
   options.enable_torch_compile(/*value=*/true);
