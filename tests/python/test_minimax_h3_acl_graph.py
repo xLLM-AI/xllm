@@ -23,7 +23,7 @@ pytest.importorskip("diffusers", reason="requires the MiniMax-H3 model component
 
 from diffusers import MiniMaxH3Transformer3DModel
 
-from xllm.python.dit.acl_graph import DiTAclGraphRunner
+from xllm.python.dit.graph import DiTAclGraphRunner
 from xllm.python.dit.models.transformers import minimax_h3
 from xllm.python.dit.models.transformers.minimax_h3 import MiniMaxH3Denoiser
 from xllm.python.dit.parallel import SequenceParallel, TensorParallel

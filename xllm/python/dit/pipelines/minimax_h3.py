@@ -25,7 +25,7 @@ from diffusers import MiniMaxH3Scheduler
 from scripts.logger import logger
 from xllm.python.device_stream import get_device_stream
 from xllm.python.dit import ComponentLoad
-from xllm.python.dit.acl_graph import DiTAclGraphRunner
+from xllm.python.dit.graph import DiTAclGraphRunner
 from xllm.python.dit.models.transformers.minimax_h3 import AUDIO_CHANNELS as _AUDIO_CHANNELS
 from xllm.python.dit.models.transformers.minimax_h3 import (
     MiniMaxH3Denoiser,

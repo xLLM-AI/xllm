@@ -18,7 +18,7 @@ from dataclasses import dataclass
 import pytest
 import torch
 
-from xllm.python.dit.acl_graph import DiTAclGraphRunner
+from xllm.python.dit.graph import DiTAclGraphRunner
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("XLLM_TEST_NPU") != "1", reason="requires an explicitly selected idle NPU"
