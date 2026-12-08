@@ -29,6 +29,7 @@ from typing import cast
 
 import pytest
 import torch
+from xllm_kernel.ops.attention.gdn.mega import shared_linear_state_indices_out
 from xllm_kernel.ops.kv_cache import reshape_paged_cache, shared_full_indices_out
 
 torch_npu = pytest.importorskip("torch_npu", reason="requires the real NPU backend")
@@ -192,12 +193,12 @@ def test_shared_linear_index_fusion_refreshes_rows_and_ids(groups: int, batch: i
         rows.copy_(torch.tensor(row_values, dtype=torch.int32, device=device))
         ids.copy_(torch.tensor(logical_ids, dtype=torch.int32, device=device))
         if captured is None:
-            torch.ops.xllm_ops.shared_linear_state_indices_out(ids, rows, output)
+            shared_linear_state_indices_out(ids, rows, output)
             if graph:
                 torch.npu.synchronize()
                 captured = torch.npu.NPUGraph()
                 with torch.npu.graph(captured):
-                    torch.ops.xllm_ops.shared_linear_state_indices_out(ids, rows, output)
+                    shared_linear_state_indices_out(ids, rows, output)
         else:
             captured.replay()
         torch.npu.synchronize()
@@ -308,7 +309,7 @@ def test_shared_linear_index_fusion_preserves_empty_output_guards() -> None:
     rows = torch.zeros((4, 8), dtype=torch.int32, device=device)
     ids = torch.empty(0, dtype=torch.int32, device=device)
     storage, output = _guarded_shared_indices((2, 0, 2), device)
-    torch.ops.xllm_ops.shared_linear_state_indices_out(ids, rows, output)
+    shared_linear_state_indices_out(ids, rows, output)
     torch.npu.synchronize()
     _assert_guarded_shared_indices(storage, torch.empty((2, 0, 2), dtype=torch.int32))
 

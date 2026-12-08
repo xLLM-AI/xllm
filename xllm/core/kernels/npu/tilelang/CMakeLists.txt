@@ -120,18 +120,8 @@ set(TILELANG_KERNEL_SRCS)
 set(TILELANG_KERNEL_PRIVATE_DEFINITIONS)
 
 tilelang_register_runtime_kernel(
-  NAME shared_linear_state_indices
-  WRAPPER_SRCS shared_linear_state_indices_wrapper.cpp
-)
-
-tilelang_register_runtime_kernel(
   NAME apply_token_bitmask
   WRAPPER_SRCS apply_token_bitmask_wrapper.cpp
-)
-
-tilelang_register_runtime_kernel(
-  NAME rope
-  WRAPPER_SRCS rope_wrapper.cpp
 )
 
 tilelang_register_runtime_kernel(
@@ -165,11 +155,6 @@ tilelang_register_runtime_kernel(
 )
 
 tilelang_register_runtime_kernel(
-  NAME chunk_gated_delta_rule_fwd_h
-  WRAPPER_SRCS chunk_gated_delta_rule_fwd_h_wrapper.cpp
-)
-
-tilelang_register_runtime_kernel(
   NAME causal_conv1d_decode
   WRAPPER_SRCS causal_conv1d_decode_wrapper.cpp
 )
@@ -177,11 +162,6 @@ tilelang_register_runtime_kernel(
 tilelang_register_runtime_kernel(
   NAME causal_conv1d
   WRAPPER_SRCS causal_conv1d_wrapper.cpp
-)
-
-tilelang_register_runtime_kernel(
-  NAME fused_sigmoid_gating_delta_rule
-  WRAPPER_SRCS fused_sigmoid_gating_delta_rule_wrapper.cpp
 )
 
 cc_library(
