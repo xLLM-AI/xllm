@@ -129,12 +129,9 @@ void adapt_mtp_args(ModelArgs& args, [[maybe_unused]] bool is_python_model) {
 }
 
 void adapt_dspark_args(ModelArgs& args,
-                       [[maybe_unused]] const JsonReader& config,
-                       [[maybe_unused]] bool is_python_model) {
+                       [[maybe_unused]] const JsonReader& config) {
 #if defined(USE_NPU)
   if (args.model_type() == "deepseek_v41") {
-    CHECK(is_python_model)
-        << "DeepSeek-V4.1 DSpark requires the Python model implementation.";
     const int32_t num_draft_layers = args.num_nextn_predict_layers();
     CHECK_GT(num_draft_layers, 0)
         << "DeepSeek-V4.1 DSpark requires at least one draft layer.";
@@ -246,7 +243,7 @@ ModelArgsAdapter build_draft_model_args_adapter(std::string_view algorithm,
     if (is_mtp) {
       adapt_mtp_args(args, is_python_model);
     } else if (is_dspark) {
-      adapt_dspark_args(args, config, is_python_model);
+      adapt_dspark_args(args, config);
     } else if (dflash_model_type) {
       args.model_type(dflash_model_type);
     }

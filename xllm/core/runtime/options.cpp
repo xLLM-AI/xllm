@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include "core/common/options.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/speculative_config.h"
@@ -35,10 +36,12 @@ void Options::validate_startup() const {
 
 void Options::validate(std::string_view model_type,
                        const ParallelArgs& parallel_args) const {
+  if (is_draft_engine()) {
+    ::xllm::Options::validate(model_type, model_impl());
+  }
   if (!ModelConfig::is_python_model_impl(model_impl())) {
     return;
   }
-  const ExecutionConfig& execution_config = ExecutionConfig::get_instance();
   const int32_t layerwise_split_size = parallel_args.layerwise_split_size();
   ExecutionConfig::validate_python_graph_model(
       model_type, layerwise_split_size, enable_graph(), enable_torch_compile());
@@ -65,9 +68,6 @@ void Options::validate(std::string_view model_type,
   if (!is_draft_engine()) {
     return;
   }
-  CHECK(!execution_config.enable_attn_dp_weight_sharding() ||
-        is_glm5_2_family(model_type))
-      << "--enable_attn_dp_weight_sharding only supports Python GLM MLA models";
 
 #if defined(USE_NPU)
   if (parallel_args.cp_size() > 1) {

@@ -199,6 +199,12 @@ TEST(OptionsTest, RejectsNativeV41BoundedReplayAtStartup) {
       "SWA bounded replay requires the Python model");
 }
 
+TEST(OptionsTest, V41DSparkDraftRequiresPython) {
+  Options::validate("deepseek_v41_dspark", "python");
+  EXPECT_DEATH(Options::validate("deepseek_v41_dspark", "native"),
+               "DeepSeek-V4.1 DSpark requires the Python model implementation");
+}
+
 TEST(OptionsTest, ResolvePrefillAutoAndExplicitChunks) {
   Options default_options;
   default_options.resolve_prefill_options();

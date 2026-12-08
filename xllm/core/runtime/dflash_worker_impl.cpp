@@ -214,6 +214,19 @@ void DFlashWorkerImpl<TargetInput>::prepare_target_input(TargetInput& input) {
   const bool idle_decode =
       input.input_params.meta.num_sequences == 0 &&
       input.input_params.meta.batch_forward_type.is_decode();
+  const auto& target_context = impl_->context_;
+  if (idle_decode && target_context.enable_npu_python_graph() &&
+      is_deepseek_v41_family(target_context.get_model_args().model_type()) &&
+      target_context.num_decode_tokens_per_req() > 1) {
+    const auto& parallel = target_context.get_parallel_args();
+    if (parallel.dp_size() > 1 || parallel.ep_size() > 1 ||
+        !parallel.mapping_data().empty()) {
+      // V4.1 verification uses physical token rows on the empty shard too.
+      build_dummy_forward_input(
+          input, target_context.num_decode_tokens_per_req(), target_context);
+    }
+    return;
+  }
 #endif
   SpeculativeWorkerImpl<TargetInput>::prepare_target_input(input);
 #if defined(USE_NPU)
@@ -663,6 +676,43 @@ void DFlashWorkerImpl<TargetInput>::write_context_kv(
       << "DFlash context hidden must already be on the compute device.";
 
   c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();
+  torch::Tensor hidden = context_hidden;
+  torch::Tensor positions = positions_device;
+  torch::Tensor slots = new_cache_slots_device;
+  const auto& params = input.input_params;
+  const auto& replay_starts =
+      params.meta.execution_batch.swa_replay.decoder_starts;
+  if (!replay_starts.empty() &&
+      draft_impl_->context_.get_model_args().model_type() ==
+          kDeepseekV41DSparkModelType &&
+      !params.meta.batch_forward_type.is_decode()) {
+    const auto& query_lengths = params.attention.host.q_seq_lens;
+    const auto& kv_lengths = params.attention.host.kv_seq_lens;
+    CHECK_EQ(query_lengths.size(), replay_starts.size());
+    CHECK_EQ(kv_lengths.size(), replay_starts.size());
+    std::vector<int64_t> tail_rows;
+    tail_rows.reserve(positions.numel());
+    int64_t end = 0;
+    for (size_t seq = 0; seq < replay_starts.size(); ++seq) {
+      end += query_lengths[seq];
+      const int32_t keep = std::clamp(
+          kv_lengths[seq] - replay_starts[seq], 0, query_lengths[seq]);
+      for (int64_t row = end - keep; row < end; ++row) {
+        tail_rows.emplace_back(row);
+      }
+    }
+    CHECK_EQ(end, positions.numel());
+    if (tail_rows.empty()) {
+      return;
+    }
+    if (tail_rows.size() != static_cast<size_t>(end)) {
+      const torch::Tensor rows =
+          async_h2d_tensor(tail_rows, positions.device());
+      hidden = context_hidden.index_select(0, rows);
+      positions = positions_device.index_select(0, rows);
+      slots = new_cache_slots_device.index_select(0, rows);
+    }
+  }
   if (auto& load_synchronizer =
           input.input_params.parallel.layer_wise_load_synchronizer) {
     draft_impl_->set_hierarchy_layer_synchronizer(input.input_params);
@@ -693,10 +743,8 @@ void DFlashWorkerImpl<TargetInput>::write_context_kv(
   }();
 #endif
 
-  CHECK(draft_impl_->write_context_kv(context_hidden,
-                                      positions_device,
-                                      new_cache_slots_device,
-                                      ModelParamsView(input.input_params)))
+  CHECK(draft_impl_->write_context_kv(
+      hidden, positions, slots, ModelParamsView(input.input_params)))
       << "DFlash context-KV scatter failed (layer_synchronizer record_event "
          "returned false); PD-PUSH transfer would deadlock.";
 

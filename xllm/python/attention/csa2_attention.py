@@ -513,7 +513,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         self._kv_caches: list[LayerCache] = []
         self.uses_device_length_indexer = False
         self.uses_full_kv_graph_tables = False
-        self._private_swa_window = private_swa_window
+        self.private_swa_window = private_swa_window
         self.dp_rank = dp_rank
         self._metadata: Any | None = None
         self._v41_shared: CSA2SharedRuntime | None = None
@@ -598,9 +598,9 @@ class Csa2AttentionBackend(DsaAttentionBackend):
     def prepare_metadata(self, metadata: Any, *, device_kv_lengths: bool = False) -> _PreparedCsa2Attention:
         """Bind the decode graph's persistent grouped tables."""
         del device_kv_lengths
-        tables = (metadata.block_table,) if self._private_swa_window else tuple(metadata.multi_block_tables)
+        tables = (metadata.block_table,) if self.private_swa_window else tuple(metadata.multi_block_tables)
         # Committed verification is flattened to one query per physical table row.
-        width = metadata.max_query_len if self._private_swa_window else 1
+        width = metadata.max_query_len if self.private_swa_window else 1
         if width is None or width <= 0:
             raise ValueError("private SWA pages require a uniform positive query width")
         if len(tables) != len(self.group_infos) or any(
@@ -676,7 +676,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
 
     def _build_dsa_metadata_for_forward(self, metadata: Any) -> DsaMetadata:
         prepared = getattr(metadata, "prepared_attention_state", None)
-        if isinstance(prepared, _PreparedCsa2Attention) and self._private_swa_window:
+        if isinstance(prepared, _PreparedCsa2Attention) and self.private_swa_window:
             query = self._graph_query(prepared)
             lengths = metadata.kv_seq_lens
             dsa = DsaMetadata(
@@ -926,7 +926,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         ctx_lens = dsa.seq_lens
 
         shared = self._shared_runtime()
-        if self._private_swa_window:
+        if self.private_swa_window:
             return self._fused_private_swa(q, kv, layer, dsa, mapping, shared)
         if (
             self.uses_a3_cache_precision

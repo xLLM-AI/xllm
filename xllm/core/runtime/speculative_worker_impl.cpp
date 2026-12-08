@@ -24,7 +24,6 @@ limitations under the License.
 #include "core/framework/constrained/json_object_grammar.h"
 #include "core/framework/eplb/eplb_utils.h"
 #include "core/framework/model/model_args.h"
-#include "core/framework/model/model_type.h"
 #include "core/kv_cache/layout/kv_cache_shape.h"
 #include "core/util/tensor_helper.h"
 #include "runtime/decode_graph_bucket.h"
@@ -34,9 +33,7 @@ limitations under the License.
 namespace xllm {
 
 template <typename Input>
-void prepare_dummy_input(Input& input,
-                         const ModelContext& context,
-                         BatchForwardType multi_query_phase) {
+void prepare_dummy_input(Input& input, const ModelContext& context) {
   auto& params = input.input_params;
   const auto& parallel = context.get_parallel_args();
   if (params.meta.num_sequences != 0 ||
@@ -51,13 +48,13 @@ void prepare_dummy_input(Input& input,
     return;
   }
   build_dummy_forward_input(input, query_width, context);
-  if (query_width > 1 && multi_query_phase.is_chunked_prefill()) {
+  if (query_width > 1) {
     if (has_linear_attention_layers(context.get_model_args())) {
       params.num_accepted_tokens_host = {1};
       params.num_accepted_tokens =
           torch::ones({1}, input.token_ids.options().dtype(torch::kInt32));
     }
-    params.meta.batch_forward_type = multi_query_phase;
+    params.meta.batch_forward_type = BatchForwardType::CHUNKED_PREFILL;
     params.meta.q_max_seq_len = query_width;
     params.meta.kv_max_seq_len = query_width;
     params.embedding.input_embedding = torch::Tensor();
@@ -81,12 +78,8 @@ void scale_decode_parallel_token_counts(Params& params, int32_t query_width) {
       params.expert.eplb_decode_token_mask, query_width);
 }
 
-template void prepare_dummy_input(LlmForwardInput&,
-                                  const ModelContext&,
-                                  BatchForwardType);
-template void prepare_dummy_input(VlmForwardInput&,
-                                  const ModelContext&,
-                                  BatchForwardType);
+template void prepare_dummy_input(LlmForwardInput&, const ModelContext&);
+template void prepare_dummy_input(VlmForwardInput&, const ModelContext&);
 template void scale_decode_parallel_token_counts(LlmModelParams&, int32_t);
 template void scale_decode_parallel_token_counts(VlmModelParams&, int32_t);
 
@@ -163,11 +156,7 @@ SpeculativeWorkerImpl<TargetInput>::SpeculativeWorkerImpl(
 template <typename TargetInput>
 void SpeculativeWorkerImpl<TargetInput>::prepare_target_input(
     TargetInput& input) {
-  const BatchForwardType multi_query_phase =
-      input.input_params.meta.batch_forward_type.is_decode()
-          ? target_verify_phase_
-          : BatchForwardType(BatchForwardType::CHUNKED_PREFILL);
-  ::xllm::prepare_dummy_input(input, impl_->context_, multi_query_phase);
+  ::xllm::prepare_dummy_input(input, impl_->context_);
 }
 
 template <typename TargetInput>
@@ -197,11 +186,6 @@ bool SpeculativeWorkerImpl<TargetInput>::init_model(
         model_weights_path, random_seed, master_status);
     if (result) {
       dtype_ = impl_->dtype();
-      const auto& model_context = impl_->context_;
-      if (is_deepseek_v41_family(model_context.get_model_args().model_type()) &&
-          model_context.enable_npu_python_graph()) {
-        target_verify_phase_ = BatchForwardType::DECODE;
-      }
     }
   }
   return result;

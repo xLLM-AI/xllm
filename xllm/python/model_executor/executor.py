@@ -284,7 +284,6 @@ class ModelExecutor:
         device = first_parameter.device
         model_type = config.get("model_type")
         decode_width = _decode_batch_width(config)
-        private_swa_window = model_type == "deepseek_v41_dspark" and decode_width > 1
         self.attention_backend = _create_attention_backend(
             first_attention,
             device,
@@ -332,14 +331,14 @@ class ModelExecutor:
                 execution_model,
                 self.attention_backend,
                 device,
-                max_local_seqs * _decode_batch_width(config) * dp_size,
+                max_local_seqs * decode_width * dp_size,
                 int(config["max_position_embeddings"]),
                 dp_size,
                 dp_rank,
                 num_decode_tokens_per_req=int(config.get("num_decode_tokens_per_req", 1)),
                 enable_mega_moe_token_mask=bool(config.get("enable_mega_moe", False)),
                 enable_graph_mode_decode_no_padding=bool(config.get("enable_graph_mode_decode_no_padding", False)),
-                private_swa_window=private_swa_window,
+                private_swa_window=getattr(self.attention_backend, "private_swa_window", False),
                 kv_capacity_mode=config.get("kv_capacity_mode"),
                 fixed_dp_graph_layout=(dp_size > 1 and model_type == "deepseek_v41" and decode_width > 1),
             )

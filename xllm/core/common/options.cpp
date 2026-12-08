@@ -55,6 +55,10 @@ void Options::resolve_prefill_options() {
 
 void Options::validate(std::string_view model_type,
                        std::string_view model_impl) {
+  if (model_type == kDeepseekV41DSparkModelType) {
+    CHECK(ModelConfig::is_python_model_impl(model_impl))
+        << "DeepSeek-V4.1 DSpark requires the Python model implementation.";
+  }
   const auto& execution = ExecutionConfig::get_instance();
   if (execution.enable_attn_dp_weight_sharding() &&
       ModelConfig::is_python_model_impl(model_impl)) {
