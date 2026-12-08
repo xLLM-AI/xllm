@@ -1,403 +1,140 @@
 ---
-title: "昇腾 TileLang 算子开发"
+title: "Ascend NPU 上的 TileLang Kernel 开发"
 ---
-本文说明在 xLLM 中新增或修改 Ascend TileLang kernel 的开发方式。示例全程使用当前的 `rope` kernel。
 
-相关目录：
+本文使用生产路径中的 `fused_gdn_gating` 介绍 Ascend TileLang AOT 开发方式。构建和测试命令应在 NPU 容器内、仓库根目录执行。
 
-- TileLang DSL/JIT 实现：`xllm/xllm/python/kernels_npu/tilelang`
-- AOT 描述：`xllm/xllm/compiler/tilelang/targets/ascend/aot`
-- NPU runtime wrapper：`xllm/xllm/core/kernels/npu/tilelang`
+## 1. 定位实现
 
-构建和测试应在 NPU 容器中执行。
+实现分为四层：
 
-## 1. 先判断修改类型
+| 层次 | 文件 |
+| --- | --- |
+| 共享 TileLang DSL | `xllm-kernel/python/xllm_kernel/ops/attention/gdn/_tilelang/_fused_gdn_gating.py` |
+| AOT 设置和 Python 精度验证 | `xllm/python/kernels_npu/tilelang/fused_gdn_gating.py` |
+| AOT 描述 | `xllm/compiler/tilelang/targets/ascend/aot/fused_gdn_gating.py` |
+| C++ runtime wrapper | `xllm/core/kernels/npu/tilelang/fused_gdn_gating_wrapper.cpp` |
 
-- 新增 `specialization`
-  - 给现有 kernel 增加一组新的编译参数组合
-  - 仍复用同一个 wrapper、同一套 runtime dispatch 字段和同一套 C ABI
-  - 典型动作是修改 `DISPATCH_SCHEMA` 或 `SPECIALIZATIONS`
-- 新增 `kernel`
-  - 新增一个新的逻辑算子
-  - 典型动作是新增 Python kernel 文件、wrapper C++ 文件和一条 CMake 接线
+`xllm_kernel.ops.attention.gdn.tilelang` 中的 Python runtime adapter 使用 JIT 编译，xLLM C++ runtime 使用 AOT 目标文件和生成的 registry。两条路径共享 DSL，但构建流程不同。
 
-对 `rope` 来说：
+原有的 `rope`、`shared_linear_state_indices`、`fused_sigmoid_gating_delta_rule` 和 `chunk_gated_delta_rule_fwd_h` AOT 实现已移除。新增 kernel 或 specialization 时，应参考仍在使用的描述文件。
 
-- 给 `SPECIALIZATIONS` 增加一项 `{"variant_key": "...", "head_dim": ..., "rope_dim": ..., "dtype": ...}`，这是新增 `specialization`
-- 新增一个新的 `xxx_wrapper.cpp` 对外接口，这是新增 `kernel`
+## 2. 确定修改范围
 
-## 2. 开发顺序
+如果 kernel、wrapper ABI 和 runtime dispatch 字段不变，只增加编译参数组合，则新增 **specialization**：修改 `SPECIALIZATIONS` 并重新生成 registry。
 
-推荐按下面顺序开发：
+如果引入新的算子，则新增 **kernel**：先实现 DSL 和 AOT 描述，生成 registry，再添加 wrapper 和 CMake 注册。
 
-1. 在 `python/kernels_npu/tilelang/rope.py` 中实现 TileLang DSL/JIT kernel
-2. 在 `compiler/tilelang/targets/ascend/aot/rope.py` 中实现 `generate_source(...)`
-3. 在 AOT descriptor 中声明 `DISPATCH_SCHEMA` 和 `SPECIALIZATIONS`
-4. 先生成一次 `registry.inc` 并查看内容
-5. 再写或修改 wrapper 里的 runtime specialization 构造逻辑
-6. 接入 CMake 并运行测试
+先实现并验证 Python kernel，再编写 C++ dispatch。精度和支持的形状应在负责该契约的边界验证。Wrapper 应传递现有 tensor 存储的指针，所需布局由 kernel 或调用者处理。
 
-这个顺序的重点是：
+## 3. 定义 AOT 描述
 
-- 先把 kernel 本身实现出来
-- 再把 runtime dispatch schema 固定下来
-- 最后根据生成出来的 `registry.inc` 写 wrapper
+描述类继承 `TilelangKernel`，使用 `@register_kernel`，并声明：
 
-## 3. 编写 Python Kernel
+- `DISPATCH_SCHEMA`：runtime dispatch 使用的带类型字段；
+- `SPECIALIZATIONS`：编译参数组合，每项包含唯一的 `variant_key`；
+- `generate_source(...)`：将 DSL 降低为 Ascend-C 源码；
+- `DEPENDENCY_MODULES`：源码变化时需要使构建缓存失效的依赖模块。
 
-以 `rope` 为例，Python 侧分成两个文件：
+`fused_gdn_gating` 的 dispatch 字段是 `batch_size`、`num_heads` 和 `dtype`，variant 名称如 `bs2_nh32_bf16`。描述文件同时导入共享 DSL 和仓库内的 AOT 设置，两者都应列入 `DEPENDENCY_MODULES`。
 
-- `python/kernels_npu/tilelang/rope.py`
-  - `build_rope_kernel(...)`：DSL kernel 实现
-  - `rope_in_place_kernel_jit(...)`：Python JIT 入口
-- `compiler/tilelang/targets/ascend/aot/rope.py`
-  - `generate_source(...)`：AOT 导出
-  - `RopeKernel`：注册 kernel，并声明 dispatch schema 与编译实例
-
-### 3.1 实现 `build_rope_kernel(...)`
-
-`build_rope_kernel(...)` 才是 TileLang kernel 的实现主体。这里负责写：
-
-- `@T.prim_func`
-- 输入输出张量 shape
-- `with T.Kernel(...)` 下的并行任务组织
-- UB 分配和实际计算逻辑
-
-DSL 文件的精简骨架如下：
+当前 lowering 的核心调用如下：
 
 ```python
-def build_rope_kernel(
-    head_dim: int,
-    rope_dim: int,
-    vec_core_num: int,
-    ub_buffer_bytes: int,
-):
-    task_num = vec_core_num
-    m_num = vec_core_num // 2
-
-    @T.prim_func
-    def rope_in_place_kernel(...):
-        with T.Kernel(m_num, is_npu=True) as (cid, vid):
-            task_id = cid * 2 + vid
-            ...
-
-    return rope_in_place_kernel
+tilelang.disable_cache()
+tilelang_kernel = build_fused_gdn_gating_kernel(
+    batch_size=batch_size,
+    compile_max_batch=DEFAULT_MAX_BATCH,
+    num_heads=num_heads,
+    vec_core_num=MAX_VEC_CORE_NUM,
+)
+with tilelang.tvm.transform.PassContext(opt_level=3, config=GDN_GATING_PASS_CONFIGS):
+    kernel = tilelang.engine.lower(tilelang_kernel)
+return kernel.kernel_source
 ```
 
-这里的 `head_dim`、`rope_dim` 是这一组实现真正依赖的编译参数。
+扩展时沿用现有描述文件的导入和校验。Runtime ABI 必须与 lowering 对齐：每个 runtime 参数都应参与 kernel 计算，否则应从接口移除。
 
-`rope` 这类 vector kernel 还要遵守当前 AOT 使用方式下的固定任务约定。当前路径是 AOT 编译，kernel launch 的 `block_num` 会在编译时固定下来，因此：
+编译期 dispatch 字段与 runtime 维度职责不同。这个 kernel 根据已编译的 batch-size specialization 选择 launch 配置，同时在 runtime 传入实际 batch 长度。修改这些值前，应同时检查描述文件和 wrapper。
 
-- 运行时输入 shape 不影响 kernel launch 的 `block_num`
-- 运行时输入 shape 只影响固定任务之间的 workload 切分
+## 4. 生成并检查产物
 
-当前 `rope.py` 的约定是：
+构建镜像需要提供完整的 TileLang Ascend 安装。Launcher 默认查找已安装的包；只有选择另一套完整安装时才设置 `TL_ROOT`。
 
-```python
-task_num = vec_core_num
-m_num = vec_core_num // 2
-
-with T.Kernel(m_num, is_npu=True) as (cid, vid):
-    task_id = cid * 2 + vid
-```
-
-这表示：
-
-- `cid` 范围是 `[0, vec_core_num // 2)`
-- `vid` 范围是 `[0, 2)`
-- 总任务数固定为 `task_num = vec_core_num`
-
-因此，`rope.py` 在推导单个 specialization 的编译 token 数时，也按固定任务数计算：
-
-```python
-max_rows_num_in_ub = _derive_max_rows_num_in_ub(...)
-compile_num_tokens = task_num * max_rows_num_in_ub
-```
-
-### 3.2 实现 AOT `generate_source(...)`
-
-`generate_source(...)` 位于 `compiler/tilelang/targets/ascend/aot/rope.py`，负责把独立 DSL
-子库中的 TileLang kernel lower 成最终源码。AOT 文件只描述 specialization、ABI 和 lowering，
-不得复制 `T.prim_func` body。
-
-对 `rope` 来说，核心逻辑如下：
-
-```python
-@staticmethod
-def generate_source(head_dim: int, rope_dim: int, dtype: str) -> str:
-    vec_core_num = detect_vec_core_num()
-    tilelang_kernel = build_rope_kernel(
-        head_dim=head_dim,
-        rope_dim=rope_dim,
-        vec_core_num=vec_core_num,
-        ub_buffer_bytes=FIXED_UB_BUFFER_BYTES,
-    )
-    with tilelang.tvm.transform.PassContext(...):
-        kernel = tilelang.engine.lower(tilelang_kernel)
-    return kernel.kernel_source
-```
-
-这里的规则是：
-
-- `generate_source(...)` 的输入来自当前这组 `SPECIALIZATIONS`
-- `generate_source(...)` 内部调用 `build_rope_kernel(...)`
-- 返回值是 lower 后的源码字符串
-
-### 3.3 声明 `DISPATCH_SCHEMA` 与 `SPECIALIZATIONS`
-
-当 kernel 实现和导出层写完后，再通过 `@register_kernel` 类把它接入框架。
-
-AOT `rope.py` 当前的最小模板如下：
-
-```python
-from ....common.spec import DispatchField, TilelangKernel, register_kernel
-from xllm.python.kernels_npu.tilelang.rope import build_rope_kernel
-
-@register_kernel
-class RopeKernel(TilelangKernel):
-    DISPATCH_SCHEMA = [
-        DispatchField("head_dim", "int32"),
-        DispatchField("rope_dim", "int32"),
-        DispatchField("dtype", "dtype"),
-    ]
-    SPECIALIZATIONS = [
-        {
-            "variant_key": "hd128_rd128_bf16",
-            "head_dim": 128,
-            "rope_dim": 128,
-            "dtype": "bf16",
-        },
-        {
-            "variant_key": "hd576_rd64_bf16",
-            "head_dim": 576,
-            "rope_dim": 64,
-            "dtype": "bf16",
-        },
-    ]
-
-    @staticmethod
-    def generate_source(head_dim: int, rope_dim: int, dtype: str) -> str:
-        ...
-```
-
-这里要分清楚两个概念：
-
-- `DISPATCH_SCHEMA`
-  - 定义 runtime specialization 的字段名、顺序和类型
-  - 是 C++ 侧 specialization struct、builder 和查表接口的单一真相源
-- `SPECIALIZATIONS`
-  - 表示要实际编译出的实例集合
-  - 每一项都对应一个 variant
-
-规则如下：
-
-- `DISPATCH_SCHEMA` 中每个字段都必须出现在每一项 `SPECIALIZATIONS` 里
-- `SPECIALIZATIONS` 中可以有额外字段，这些字段会传给 `generate_source(...)`，但不会进入 runtime dispatch schema
-- `variant_key` 是这一组 specialization 的唯一标识
-- `DISPATCH_SCHEMA` 和 `SPECIALIZATIONS` 必须与 runtime specialization 一一对应
-
-对 `rope` 来说，runtime dispatch 维度是：
-
-- `head_dim`
-- `rope_dim`
-- `dtype`
-
-所以这三个字段必须同时出现在：
-
-- `DISPATCH_SCHEMA`
-- 每一项 `SPECIALIZATIONS`
-
-xLLM 的 `setup.py` 构建和测试命令使用 `--device npu` 选择 NPU 后端。与之不同，TileLang 的 `compile-kernels` 命令使用 `--device a2` 或 `a3` 选择 Ascend 架构并解析 `bisheng_arch`。
-
-### 3.4 查看生成的 Ascend-C 源码
-
-在调试 `build_rope_kernel(...)` 的实现细节，或者比较不同 kernel 写法对最终代码生成的影响时，建议通过公共入口 `compile-kernels` 重新生成产物，再查看对应 specialization 的 Ascend-C 源码。
-
-对 `rope` 来说，可以先固定：
-
-- `head_dim=576`
-- `rope_dim=64`
-- `dtype=bf16`
-
-然后重新生成 `rope` 的编译产物：
+使用独立目录生成调试产物：
 
 ```bash
 python xllm/compiler/tilelang_launcher.py compile-kernels \
   --target ascend \
-  --device a3 \
-  --output-root /tmp/tilelang_debug \
-  --kernels rope \
+  --device a2 \
+  --output-root .tmp/tilelang_debug \
+  --kernels fused_gdn_gating \
   --force
 ```
 
-这里建议带上 `--force`，保证源码和 object 会按当前修改重新生成，不直接命中旧 cache。
+目标平台是 `a3` 或 `a5` 时相应替换 `a2`。此命令编译所选 kernel 已注册的 specialization。
 
-这里把 `--output-root` 指到独立的调试目录 `/tmp/tilelang_debug`，这样当前命令只会在这个目录下生成 `rope` 的调试产物，不会和主构建目录里的其他 kernel 产物混在一起。
+重点检查：
 
-执行后，可以直接查看对应 specialization 的源码中的入口函数、UB 分配和向量计算逻辑：
+- `.tmp/tilelang_debug/targets/ascend/fused_gdn_gating/bs2_nh32_bf16/fused_gdn_gating_bs2_nh32_bf16_kernel.cpp`：生成的 Ascend-C 源码；
+- `.tmp/tilelang_debug/targets/ascend/fused_gdn_gating/registry.inc`：runtime dispatch 类型、条目及导出 ABI；
+- `.tmp/tilelang_debug/targets/ascend/fused_gdn_gating/manifest.json`：目标文件路径和完整 variant 记录。
 
-```bash
-sed -n '1,200p' \
-  /tmp/tilelang_debug/targets/ascend/rope/hd576_rd64_bf16/rope_hd576_rd64_bf16_kernel.cpp
+比较代码生成结果时，先保存修改前的源码，修改 DSL 后用 `--force` 重新生成，再比较两份源码。调试产物应与主构建目录分开。
 
-rg -n 'extern "C"|__global__|alloc_ub|alloc_shared|g_tilingKey' \
-  /tmp/tilelang_debug/targets/ascend/rope/hd576_rd64_bf16/rope_hd576_rd64_bf16_kernel.cpp
-```
+## 5. 接入 C++ Wrapper
 
-如果要比较两种 kernel 写法的差异，做法是保持 specialization 不变，在修改前后各执行一次 `compile-kernels --force`，再对生成的 `.cpp` 做 diff：
-
-```bash
-cp /tmp/tilelang_debug/targets/ascend/rope/hd576_rd64_bf16/rope_hd576_rd64_bf16_kernel.cpp \
-  /tmp/rope_before.cpp
-
-diff -u /tmp/rope_before.cpp \
-  /tmp/tilelang_debug/targets/ascend/rope/hd576_rd64_bf16/rope_hd576_rd64_bf16_kernel.cpp
-```
-
-这样可以把“specialization 变化”和“kernel 实现变化”分开看。
-
-执行后，可以重点查看这些文件：
-
-- `/tmp/tilelang_debug/targets/ascend/rope/hd576_rd64_bf16/rope_hd576_rd64_bf16_kernel.cpp`
-- `/tmp/tilelang_debug/targets/ascend/rope/registry.inc`
-- `/tmp/tilelang_debug/targets/ascend/rope/manifest.json`
-
-这三类文件分别对应：
-
-- 某个 specialization 的最终 Ascend-C 源码
-- wrapper 会直接包含的 runtime dispatch 接口
-- 当前 kernel 的全部编译产物记录
-
-调试顺序建议是：
-
-1. 先执行 `compile-kernels --force` 重新生成当前 kernel 的产物
-2. 查看对应 specialization 的 `.cpp`，分析代码生成结果
-3. 再看 `registry.inc` 和 `manifest.json` 是否符合预期
-4. 最后通过 `rope_wrapper_test` 看完整接入后的结果和性能
-
-## 4. 修改 Wrapper
-
-新增 `kernel` 时，需要新增 wrapper。新增 `specialization` 时，只有 runtime specialization 语义变化，才需要同步修改 wrapper。
-
-对 `rope_wrapper.cpp` 来说，人工需要保留的内容是：
-
-- tensor shape、dtype、layout 校验
-- 把输入整理成 `x_rows / sin_rows / cos_rows`
-- 从 tensor 构造 runtime specialization
-- 组装 launch 参数并调用 `entry->fn(...)`
-
-### 4.1 `registry.inc` 会自动生成什么
-
-`registry.inc` 由 Python 侧的 `DISPATCH_SCHEMA`、`SPECIALIZATIONS` 和导出出来的 Ascend-C ABI 自动生成。
-
-对 `rope` 来说，生成内容包括：
-
-- `RopeSpecialization`
-- `RopeHeadDim`
-- `RopeRopeDim`
-- `RopeDType`
-- `RopeKernelFn`
-- `make_rope_specialization(...)`
-- `find_rope_kernel_entry(...)`
-- `available_rope_variant_keys()`
-
-对 `rope_wrapper.cpp` 来说，`registry.inc` 会直接提供 `RopeSpecialization`、`operator==(...)`、`RopeKernelFn` 等 dispatch 相关定义。`dtype` 转换统一使用公共函数 `to_tilelang_dtype(...)`。
-
-### 4.2 wrapper 里真正要写的东西
-
-`rope_wrapper.cpp` 中最关键的人工逻辑，是从 tensor 构造 runtime specialization。当前写法如下：
+在 `xllm/core/kernels/npu/tilelang/tilelang_ops_api.h` 声明公开接口。Wrapper 通过 CMake 定义的宏包含生成的 registry：
 
 ```cpp
-RopeSpecialization build_runtime_specialization(const torch::Tensor& x_rows) {
-  return make_rope_specialization(
-      RopeHeadDim{static_cast<int32_t>(x_rows.stride(0))},
-      RopeRopeDim{static_cast<int32_t>(x_rows.size(1))},
-      RopeDType{to_tilelang_dtype(x_rows.scalar_type())});
-}
+#ifndef XLLM_TL_FUSED_GDN_GATING_REGISTRY_INC
+#error "XLLM_TL_FUSED_GDN_GATING_REGISTRY_INC is not defined"
+#endif
+
+#include XLLM_TL_FUSED_GDN_GATING_REGISTRY_INC
 ```
 
-对 `rope` 而言：
+Specialization 类型、kernel 函数类型、构造函数、查找函数和可用 variant 名称由 registry 生成。使用 `make_fused_gdn_gating_specialization(...)` 和 `find_fused_gdn_gating_kernel_entry(...)`，不要手写重复定义。Dtype 转换使用共享的 `to_tilelang_dtype(...)`。
 
-- `head_dim` 对应 `x_rows.stride(0)`，也就是 kernel 使用的 `x_stride`
-- `rope_dim` 对应 `x_rows.size(1)`
-- `dtype` 对应 `x_rows.scalar_type()`
+Wrapper 负责输入检查、选择支持的 specialization、分配输出、获取 NPU stream 和发起 launch。参数顺序必须与 DSL 生成的 ABI 一致。执行阶段的意外失败应遵循现有 runtime 的失败处理契约。
 
-运行时路径是：
-
-1. wrapper 把输入整理成 `x_rows / sin_rows / cos_rows`
-2. `build_runtime_specialization(...)` 从 `x_rows` 构造 specialization
-3. `find_rope_kernel_entry(...)` 在静态 registry 中精确匹配
-4. 命中后通过 `entry->fn(...)` 调用实际编译出来的符号
-
-当前查找策略是线性扫描加精确匹配。只要 `head_dim`、`rope_dim`、`dtype` 有一个不一致，就不会命中。
-
-所以新增 `specialization` 时，要重点核对的是：
-
-- Python 侧 `DISPATCH_SCHEMA` 的字段语义
-- Python 侧 `SPECIALIZATIONS` 的字段值
-- wrapper 里 `build_runtime_specialization(...)` 构造出的字段值
-
-这三者必须完全对齐。
-
-### 4.3 先生成并查看 `registry.inc`
-
-在写或修改 wrapper 之前，先生成一次 `registry.inc` 并查看内容。重点看：
-
-- 生成出来的 `RopeSpecialization` 字段顺序是否符合预期
-- 生成出来的字段包装类型名是否符合预期
-- `make_rope_specialization(...)` 的参数顺序是什么
-- 生成出来的 entry symbol 名称是什么
-
-`registry.inc` 是 wrapper 的直接契约，先看它，再写 wrapper。
-
-## 5. 修改 CMake
-
-新增 `kernel` 时，在 `xllm/xllm/core/kernels/npu/tilelang/CMakeLists.txt` 中接入这个 kernel。
-
-CMake 接入统一通过高层 helper 完成：
-
-- `tilelang_register_runtime_kernel(NAME <kernel> WRAPPER_SRCS <srcs...>)`
-
-以 `rope` 为例，最小模板如下：
+在 `xllm/core/kernels/npu/tilelang/CMakeLists.txt` 注册 wrapper：
 
 ```cmake
 tilelang_register_runtime_kernel(
-  NAME rope
-  WRAPPER_SRCS rope_wrapper.cpp
+  NAME fused_gdn_gating
+  WRAPPER_SRCS fused_gdn_gating_wrapper.cpp
 )
 ```
 
-这条 helper 会完成：
-
-- 按 `TILELANG_GENERATED_ROOT/targets/ascend/<kernel>/manifest.json` 推导 manifest 路径
-- 导入 manifest
-- 把该 kernel 的 wrapper source 和 compiled objects 加入 `tilelang_kernels`
-- 自动追加 `XLLM_TL_<KERNEL>_REGISTRY_INC=...` compile definition
-
-因此，新增一个 runtime kernel 时，CMake 侧主要就是两件事：
-
-1. 保证 Python 侧已经能生成该 kernel 的 manifest
-2. 在 `tilelang` 的 CMakeLists 里新增一条 `tilelang_register_runtime_kernel(...)`
-
-日常新增 kernel 时，直接在 CMake 中增加一条 `tilelang_register_runtime_kernel(...)`。`tilelang_import_kernel_manifest(...)` 作为这条高层 helper 的实现基础，保留在底层。
+CMake 读取 `manifest.json`、链接目标文件并定义 registry include 宏。还应接入生产调用者；仅有描述文件和 wrapper 不代表已有 runtime 执行路径。
 
 ## 6. 验证
 
-推荐按下面顺序验证：
-
-1. 先编译 TileLang kernel，并查看生成的 `registry.inc`
-2. 再跑完整的 wrapper 测试
-
-常用命令：
+先检查语法：
 
 ```bash
-python xllm/compiler/tilelang_launcher.py compile-kernels \
-  --target ascend \
-  --device a3 \
-  --output-root build/cmake.linux-aarch64-cpython-311/xllm/compiler/tilelang \
-  --kernels rope
-
-python setup.py test --test-name rope_wrapper_test --device npu
+python -m py_compile \
+  xllm/python/kernels_npu/tilelang/fused_gdn_gating.py \
+  xllm/compiler/tilelang/targets/ascend/aot/fused_gdn_gating.py
 ```
 
-第一条命令用于生成 `manifest.json`、`registry.inc` 和 object；第二条命令用于验证完整接入路径。
+直接导出源码并运行 Python 精度验证时，使用模块方式执行：
+
+```bash
+cd xllm
+PYTHONPATH="$PWD:$PWD/..:$PWD/../xllm-kernel/python" \
+  python -m compiler.tilelang.targets.ascend.aot.fused_gdn_gating \
+  --output ../.tmp/fused_gdn_gating.cpp --ref-num-heads-list 16 32 48 64 128
+```
+
+只生成源码而不执行 NPU 精度验证时，传入 `--skip-ref-check`。执行前确保输出目录存在。
+
+回到仓库根目录构建安装，然后运行对应 wrapper 测试：
+
+```bash
+python setup.py install --device npu
+python setup.py test --test-name fused_gdn_gating_wrapper_test --device npu
+```
+
+执行设备测试前先确认所选 NPU 空闲。测试应通过生产入口覆盖支持的形状、精度和 runtime dispatch 行为。修改 C++ 文件后，使用仓库 `.clang-format` 和 clang-format 20.1.6 格式化。

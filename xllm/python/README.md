@@ -184,9 +184,9 @@ pytest process has its own initialization state.
 ### Build time: `setup.py` and AOT compilation
 
 On NPU, `setup.py build` runs TileLang AOT compilation before the C++ build.
-AOT adapters import DSL modules such as `kernels_npu.tilelang.rope`. Python
-executes the parent packages first, but none initializes the runtime on this
-path. The build then compiles the engine, stages Python packages and platform
+AOT adapters import DSL modules such as
+`kernels_npu.tilelang.fused_gdn_gating`. Python executes the parent packages
+first, but none initializes the runtime on this path. The build then compiles the engine, stages Python packages and platform
 resources, and builds `export_module`. `bdist_wheel` packages the staged files.
 
 The NPU package must defer semantic imports here: modules such as `activation`

@@ -163,7 +163,7 @@ NPU 初始化按照 `_EXPORTS` 导入语义模块并发布函数。CUDA 在导�
 ### 构建阶段：`setup.py` 与 AOT 编译
 
 NPU 的 `setup.py build` 在 C++ 构建前执行 TileLang AOT 编译。AOT 适配器导入
-`kernels_npu.tilelang.rope` 等 DSL 模块，Python 会先执行父包，但这条路径不会初始化
+`kernels_npu.tilelang.fused_gdn_gating` 等 DSL 模块，Python 会先执行父包，但这条路径不会初始化
 runtime。随后构建引擎、暂存 Python 包及平台资源，再构建 `export_module`。
 `bdist_wheel` 将暂存产物打包。
 
