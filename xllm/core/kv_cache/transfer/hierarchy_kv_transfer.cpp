@@ -600,7 +600,7 @@ uint32_t HierarchyKVTransfer::offload(
 #if defined(USE_NPU)
 std::shared_ptr<FabricPrefillWriteback>
 HierarchyKVTransfer::start_prefill_writeback(CacheRole role,
-                                             ModelParamsView& params,
+                                             ModelParams& params,
                                              const Stream& producer) {
   const auto domain = std::find_if(
       cache_domains_.begin(),
@@ -653,7 +653,7 @@ bool HierarchyKVTransfer::wait_for_writeback(uint64_t batch_id) {
   return true;
 }
 
-void HierarchyKVTransfer::bind_load_synchronizer(ModelParamsView& params,
+void HierarchyKVTransfer::bind_load_synchronizer(ModelParams& params,
                                                  CacheRole role) {
   CHECK(registration_finalized_)
       << "Hierarchy KV cache registration is not finalized.";

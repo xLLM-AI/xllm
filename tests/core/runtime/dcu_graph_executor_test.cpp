@@ -32,7 +32,7 @@ limitations under the License.
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/model/causal_lm.h"
 #include "core/framework/model/model_args.h"
-#include "core/framework/model/model_params_view.h"
+#include "core/framework/model/model_params.h"
 #include "core/kv_cache/storage/kv_cache.h"
 #include "core/platform/device.h"
 #include "core/runtime/dcu_graph_executor_impl.h"
@@ -128,7 +128,7 @@ class FakeSimpleCausalLM final : public CausalLM {
   ModelOutput forward(const torch::Tensor& tokens,
                       const torch::Tensor& positions,
                       std::vector<KVCache>& kv_caches,
-                      const ModelParamsView& params) override {
+                      const ModelParams& params) override {
     (void)kv_caches;
     if (params.enable_graph) {
       captured_token_rows_ = tokens.size(0);
@@ -208,7 +208,7 @@ runtime::Options MakeRuntimeOptions(int32_t max_seqs_per_batch = 8) {
   return options;
 }
 
-template <typename Params = ModelParamsView>
+template <typename Params = ModelParams>
 Params MakeDecodeParams(const torch::Device& device,
                         int32_t num_tokens,
                         int32_t kv_len = 4) {
@@ -268,12 +268,11 @@ Params MakeDecodeParams(const torch::Device& device,
   return p.clone();
 }
 
-ModelParamsView MakePrefillParams(const torch::Device& device,
-                                  int32_t num_tokens) {
+ModelParams MakePrefillParams(const torch::Device& device, int32_t num_tokens) {
   CHECK_GT(num_tokens, 0);
 
   ModelParams p_owner;
-  ModelParamsView p(p_owner);
+  ModelParams& p = p_owner;
 
   p.meta.batch_forward_type = BatchForwardType::PREFILL;
   p.meta.num_sequences = 1;

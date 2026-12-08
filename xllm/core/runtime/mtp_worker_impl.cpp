@@ -1333,7 +1333,7 @@ void MTPWorkerImpl::prepare_draft_prefix(
     params.clear_linear_attention_state();
     params.mtp_topk_state.reset();
     layer::ExpandedDecodeMetadataBuilder::reset_expanded_decode_metadata(
-        ModelParamsView(params));
+        params);
     const DecodeBatchContext batch_context = make_decode_batch_context(input);
     const int32_t block_size = logical_block_size();
     const int64_t kv_capacity = std::min<int64_t>(
@@ -1605,7 +1605,7 @@ void MTPWorkerImpl::prepare_validate_inputs(const ForwardInput& input,
 #if defined(USE_NPU)
   if (replay_block_table_width) {
     layer::ExpandedDecodeMetadataBuilder::update_expanded_decode_host_metadata(
-        ModelParamsView(input_params));
+        input_params);
     CHECK_EQ(input_params.graph.expanded_kv_seq_lens_vec.size(),
              static_cast<size_t>(total_num_val_tokens));
   }
@@ -1762,7 +1762,7 @@ void MTPWorkerImpl::prepare_validate_inputs(const ForwardInput& input,
     input_params.graph.expanded_block_tables = expanded_block_tables_flat.view(
         {total_num_val_tokens, verify_block_table_width});
     layer::ExpandedDecodeMetadataBuilder::populate_expanded_layout(
-        ModelParamsView(input_params), logical_block_size);
+        input_params, logical_block_size);
     input_params.graph.input_tokens_override = validate_input.token_ids;
   } else {
     std::vector<PackedAttentionIntInput> extra_int_inputs;
@@ -1793,7 +1793,7 @@ void MTPWorkerImpl::prepare_validate_inputs(const ForwardInput& input,
         .rebuild_device_buffer(device_, extra_int_inputs);
     if (use_expanded_attention) {
       layer::ExpandedDecodeMetadataBuilder::update_expanded_decode_metadata(
-          ModelParamsView(input_params), logical_block_size);
+          input_params, logical_block_size);
     }
   }
   if (!expanded_shared_full_pages.empty()) {

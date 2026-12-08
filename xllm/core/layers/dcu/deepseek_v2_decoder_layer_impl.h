@@ -21,7 +21,7 @@ limitations under the License.
 
 #include "core/kv_cache/storage/kv_cache.h"
 #include "framework/model/model_args.h"
-#include "framework/model/model_params_view.h"
+#include "framework/model/model_params.h"
 #include "framework/model_context/model_context.h"
 #include "framework/parallel_state/parallel_args.h"
 #include "framework/state_dict/state_dict.h"
@@ -48,7 +48,7 @@ class DeepseekV2DecoderLayerImpl final : public torch::nn::Module {
                         torch::Tensor& positions,
                         const AttentionMetadata& attn_metadata,
                         KVCache& kv_cache,
-                        const ModelParamsView& input_params);
+                        const ModelParams& input_params);
 
  private:
   DeepseekV2Attention attention_{nullptr};

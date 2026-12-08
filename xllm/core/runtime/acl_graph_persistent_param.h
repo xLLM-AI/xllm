@@ -24,7 +24,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/framework/model/model_args.h"
-#include "core/framework/model/model_params_view.h"
+#include "core/framework/model/model_params.h"
 #include "core/kernels/npu/paged_attention_tiling_layout.h"
 #include "core/runtime/options.h"
 
@@ -43,7 +43,7 @@ namespace xllm::npu {
 int64_t speculative_verify_block_table_capacity(int64_t max_position_embeddings,
                                                 int64_t block_size);
 
-int32_t get_mla_capture_kv_seq_len_bucket(const ModelParamsView& params,
+int32_t get_mla_capture_kv_seq_len_bucket(const ModelParams& params,
                                           const runtime::Options& options);
 
 struct PagedAttentionPlanDescriptor {
@@ -78,24 +78,23 @@ class GraphPersistentParam final {
   // for_capture must stay false so dynamic host metadata uses actual lengths.
   // update_paged_attention_plan can be disabled when FIA graph tasks replace
   // the paged-attention task for the current graph.
-  std::optional<ModelParamsView> update(
-      const torch::Tensor& tokens,
-      const torch::Tensor& k_cache,
-      const torch::Tensor& v_cache,
-      const torch::Tensor& positions,
-      const ModelParamsView& params,
-      uint32_t padded_num_tokens,
-      bool return_capture_params = false,
-      bool skip_token_update = false,
-      bool for_capture = false,
-      bool update_paged_attention_plan = true);
+  std::optional<ModelParams> update(const torch::Tensor& tokens,
+                                    const torch::Tensor& k_cache,
+                                    const torch::Tensor& v_cache,
+                                    const torch::Tensor& positions,
+                                    const ModelParams& params,
+                                    uint32_t padded_num_tokens,
+                                    bool return_capture_params = false,
+                                    bool skip_token_update = false,
+                                    bool for_capture = false,
+                                    bool update_paged_attention_plan = true);
 
   void update_tokens(const torch::Tensor& tokens,
-                     const ModelParamsView& params,
+                     const ModelParams& params,
                      uint32_t padded_num_tokens);
 
   void update_spec_verify_inputs(const torch::Tensor& positions,
-                                 const ModelParamsView& params);
+                                 const ModelParams& params);
 
   // Getter methods for persistent tensors
   torch::Tensor persistent_tokens(uint32_t actual_tokens = 0) const {
@@ -119,7 +118,7 @@ class GraphPersistentParam final {
   classify_spec_verify_paged_attention_plan(int64_t num_tokens,
                                             const torch::Tensor& k_cache,
                                             const torch::Tensor& v_cache,
-                                            const ModelParamsView& params);
+                                            const ModelParams& params);
   torch::Tensor hidden_states(uint32_t actual_tokens = 0) const {
     if (actual_tokens > 0) {
       return hidden_states_.slice(
@@ -148,7 +147,7 @@ class GraphPersistentParam final {
   // Initialize ATB context and custom paged attention operation.
   void initialize_paged_attention_plan_context(const torch::Device& device);
 
-  int64_t update_eplb_decode_token_mask(const ModelParamsView& input_params,
+  int64_t update_eplb_decode_token_mask(const ModelParams& input_params,
                                         uint32_t padded_num_tokens);
 
   void plan_paged_attention_tiling(const torch::Tensor& k_cache,
@@ -161,7 +160,7 @@ class GraphPersistentParam final {
                                    bool copy_to_device = true);
 
   torch::Tensor expanded_block_tables_for_graph(
-      const ModelParamsView& input_params,
+      const ModelParams& input_params,
       uint32_t padded_num_tokens) const;
 
   const ModelArgs& args_;

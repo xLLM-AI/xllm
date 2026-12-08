@@ -20,7 +20,7 @@ limitations under the License.
 #include <unordered_set>
 
 #include "core/framework/model/model_output.h"
-#include "core/framework/model/model_params_view.h"
+#include "core/framework/model/model_params.h"
 #include "core/framework/multimodal/mposition.h"
 #include "core/layers/common/attention_metadata_builder.h"
 #include "core/layers/common/lm_head.h"
@@ -44,7 +44,6 @@ limitations under the License.
 #include "core/layers/qwen3_5_decoder_layer.h"
 #include "core/layers/qwen3_vision_layer.h"
 #include "models/llm/llm_model_base.h"
-#include "models/vlm/qwen3_vl.h"
 #endif
 
 namespace xllm {
@@ -104,7 +103,7 @@ class Qwen3_5ModelImpl final
   ModelOutput forward(torch::Tensor tokens,
                       torch::Tensor positions,
                       std::vector<KVCache>& kv_caches,
-                      const ModelParamsView& input_params) override {
+                      const ModelParams& input_params) override {
     if (dp_size_ > 1) {
       if (tokens.numel() == 0) {
         tokens = torch::tensor({1}).to(torch::kInt32).to(tokens.device());
@@ -145,7 +144,7 @@ class Qwen3_5ModelImpl final
  private:
   int32_t dp_size_ = 1;
   layer::Qwen3NextRMSNorm rms_norm_{nullptr};
-  layer::AttentionMetadata get_attention_metadata(const ModelParamsView& params,
+  layer::AttentionMetadata get_attention_metadata(const ModelParams& params,
                                                   const torch::Tensor& h) {
 #if defined(USE_MLU)
     constexpr int64_t prefill_block_size =

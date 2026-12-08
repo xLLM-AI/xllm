@@ -29,7 +29,7 @@ limitations under the License.
 #include "core/framework/config/load_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/model/model_args.h"
-#include "core/framework/model/model_params_view.h"
+#include "core/framework/model/model_params.h"
 #include "core/kv_cache/transfer/kv_transfer_completion.h"
 #if defined(USE_CUDA) || defined(USE_ILU) || defined(USE_MUSA)
 #include "layers/cuda/flashinfer_workspace.h"
@@ -121,7 +121,7 @@ bool LLMWorkerImpl::init_model(ModelContext& context) {
 bool LLMWorkerImpl::write_context_kv(const torch::Tensor& target_hidden,
                                      const torch::Tensor& positions,
                                      const torch::Tensor& slots,
-                                     const ModelParamsView& params) {
+                                     const ModelParams& params) {
   if (const auto written = model_executor_->write_context_kv(
           target_hidden, positions, slots, kv_caches_, params);
       written.has_value()) {
@@ -215,7 +215,7 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
   }
 
   // call model executor forward to get hidden states
-  ModelParamsView execution_params(input.input_params);
+  ModelParams& execution_params = input.input_params;
   auto model_output =
       forward_model(input.token_ids, input.positions, execution_params);
   if (eplb_executor_ != nullptr) {

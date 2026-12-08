@@ -41,7 +41,7 @@ class RecordingModel final : public CausalLM {
   ModelOutput forward(const torch::Tensor&,
                       const torch::Tensor&,
                       std::vector<KVCache>&,
-                      const ModelParamsView&) override {
+                      const ModelParams&) override {
     return {};
   }
 

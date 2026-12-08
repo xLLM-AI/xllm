@@ -50,7 +50,7 @@ class EplbLoadTestModel final : public CausalLM {
   ModelOutput forward(const torch::Tensor& tokens,
                       const torch::Tensor& /*positions*/,
                       std::vector<KVCache>& /*kv_caches*/,
-                      const ModelParamsView& parameters) override {
+                      const ModelParams& parameters) override {
     updates_at_forward = updates.load();
     if (parameters.expert.expert_load_data.defined()) {
       parameters.expert.expert_load_data.fill_(7);

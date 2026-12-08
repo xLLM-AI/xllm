@@ -27,7 +27,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/framework/model/model_output.h"
-#include "core/framework/model/model_params_view.h"
+#include "core/framework/model/model_params.h"
 #include "core/framework/model/moe_execution_input.h"
 #include "core/framework/model_context/model_context.h"
 #include "core/framework/model_loader/hf_model_loader.h"
@@ -222,8 +222,8 @@ class MiniMaxM2ModelImpl : public torch::nn::Module {
   ModelOutput forward(torch::Tensor tokens,
                       torch::Tensor positions,
                       std::vector<KVCache>& kv_caches,
-                      const ModelParamsView& input_params) {
-    ModelParamsView modified_input_params = input_params.clone();
+                      const ModelParams& input_params) {
+    ModelParams modified_input_params = input_params.clone();
     torch::Tensor h;
     if (input_params.embedding.input_embedding.defined()) {
       h = input_params.embedding.input_embedding;
@@ -274,7 +274,7 @@ class MiniMaxM2ModelImpl : public torch::nn::Module {
   }
 
  private:
-  layer::AttentionMetadata get_attention_metadata(const ModelParamsView& params,
+  layer::AttentionMetadata get_attention_metadata(const ModelParams& params,
                                                   const torch::Tensor& h) {
     if (params.meta.q_max_seq_len == 0) {
       return layer::AttentionMetadataBuilder::build(params, enable_mla_);

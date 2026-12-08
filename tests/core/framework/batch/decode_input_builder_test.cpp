@@ -23,7 +23,7 @@ limitations under the License.
 
 #include "core/common/constants.h"
 #include "core/framework/config/model_config.h"
-#include "core/framework/model/model_params_view.h"
+#include "core/framework/model/model_params.h"
 #include "core/layers/common/attention_metadata.h"
 #include "core/runtime/forward_params.h"
 #include "core/util/scope_guard.h"

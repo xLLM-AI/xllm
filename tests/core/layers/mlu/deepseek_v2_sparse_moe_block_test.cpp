@@ -25,7 +25,7 @@ limitations under the License.
 #include <utility>
 
 #include "framework/model/model_args.h"
-#include "framework/model/model_params_view.h"
+#include "framework/model/model_params.h"
 #include "framework/parallel_state/parallel_args.h"
 #include "framework/quantization/quant_args.h"
 #include "framework/state_dict/state_dict.h"
@@ -267,16 +267,14 @@ TEST_F(DeepseekV2SparseMoEBlockTest, PlanExecEnablesAll2AllOnlyForDecode) {
   auto block = create_block();
   DeepseekV2SparseMoEBlockTestPeer::set_enable_deep_ep(*block, true);
 
-  ModelParams decode_params_owner;
-  ModelParamsView decode_params(decode_params_owner);
+  ModelParams decode_params;
   decode_params.parallel.dp_global_token_nums = {1, 1};
   decode_params.parallel.dp_is_decode = {1, 1};
   auto decode_cfg = block->plan_exec(decode_params);
   EXPECT_TRUE(decode_cfg.enable_all2all);
   EXPECT_FALSE(decode_cfg.need_dp_gather);
 
-  ModelParams mixed_params_owner;
-  ModelParamsView mixed_params(mixed_params_owner);
+  ModelParams mixed_params;
   mixed_params.parallel.dp_global_token_nums = {2, 1};
   mixed_params.parallel.dp_is_decode = {0, 1};
   auto mixed_cfg = block->plan_exec(mixed_params);
@@ -289,7 +287,7 @@ TEST_F(DeepseekV2SparseMoEBlockTest, PlanExecSetsDpGatherWhenAll2AllOff) {
   auto block = create_block();
 
   ModelParams input_params_owner;
-  ModelParamsView input_params(input_params_owner);
+  ModelParams& input_params = input_params_owner;
   input_params.parallel.dp_global_token_nums = {3, 1};
   input_params.parallel.dp_is_decode = {0, 0};
 
@@ -303,7 +301,7 @@ TEST_F(DeepseekV2SparseMoEBlockTest, PrepInDpGatherBuildsLocalSkip) {
   auto block = create_block();
 
   ModelParams input_params_owner;
-  ModelParamsView input_params(input_params_owner);
+  ModelParams& input_params = input_params_owner;
   input_params.parallel.dp_global_token_nums = {3, 1};
   auto attn_out =
       mat(/*rows=*/4, {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f});
@@ -331,7 +329,7 @@ TEST_F(DeepseekV2SparseMoEBlockTest, GatherInDpGatherRebuildsGlobalTokens) {
   auto block = create_block();
 
   ModelParams input_params_owner;
-  ModelParamsView input_params(input_params_owner);
+  ModelParams& input_params = input_params_owner;
   input_params.parallel.dp_global_token_nums = {3, 1};
   DeepseekV2SparseMoEBlockImpl::PrepOut prep;
   prep.ffn_in = mat(/*rows=*/2, {11.0f, 22.0f, 33.0f, 44.0f});
@@ -355,7 +353,7 @@ TEST_F(DeepseekV2SparseMoEBlockTest, PrepInAll2AllPadsTpShardInput) {
   DeepseekV2SparseMoEBlockTestPeer::set_enable_deep_ep(*block, true);
 
   ModelParams input_params_owner;
-  ModelParamsView input_params(input_params_owner);
+  ModelParams& input_params = input_params_owner;
   input_params.parallel.dp_global_token_nums = {1, 1};
   input_params.parallel.dp_is_decode = {1, 1};
   auto attn_out = mat(/*rows=*/3, {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f});
@@ -379,7 +377,7 @@ TEST_F(DeepseekV2SparseMoEBlockTest, PrepInUsesProvidedExecCfg) {
   auto block = create_block();
 
   ModelParams input_params_owner;
-  ModelParamsView input_params(input_params_owner);
+  ModelParams& input_params = input_params_owner;
   input_params.parallel.dp_global_token_nums = {3, 1};
   input_params.parallel.dp_is_decode = {0, 0};
   auto planned_cfg = block->plan_exec(input_params);
@@ -405,7 +403,7 @@ TEST_F(DeepseekV2SparseMoEBlockTest, MergeOutTpPadGathersAndUnpads) {
   auto block = create_block();
 
   ModelParams input_params_owner;
-  ModelParamsView input_params(input_params_owner);
+  ModelParams& input_params = input_params_owner;
   DeepseekV2SparseMoEBlockImpl::PrepOut prep;
   prep.need_tp_pad = true;
   prep.pad_info = {.original_tokens = 3, .padded_tokens = 4, .active = true};
@@ -425,7 +423,7 @@ TEST_F(DeepseekV2SparseMoEBlockTest, MergeOutDpGatherSlicesLocalTokens) {
   auto block = create_block();
 
   ModelParams input_params_owner;
-  ModelParamsView input_params(input_params_owner);
+  ModelParams& input_params = input_params_owner;
   input_params.parallel.dp_global_token_nums = {3, 1};
   DeepseekV2SparseMoEBlockImpl::PrepOut prep;
   prep.skip_local = mat(/*rows=*/3, {11.0f, 22.0f, 33.0f, 44.0f, 55.0f, 66.0f});

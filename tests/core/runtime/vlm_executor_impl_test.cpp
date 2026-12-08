@@ -39,18 +39,17 @@ class RoutingTestModel final : public CausalVLM {
   ModelOutput forward(const torch::Tensor& tokens,
                       const torch::Tensor& positions,
                       std::vector<KVCache>& /*kv_caches*/,
-                      const ModelParamsView& /*params*/) override {
+                      const ModelParams& /*params*/) override {
     return ModelOutput((tokens + positions).unsqueeze(/*dim=*/1));
   }
 
-  MMDict encode(const ModelParamsView& /*params*/) override {
+  MMDict encode(const ModelParams& /*params*/) override {
     ++encoder_calls;
     return {};
   }
 
-  torch::Tensor get_input_embeddings(
-      const torch::Tensor& tokens,
-      const ModelParamsView& /*params*/) override {
+  torch::Tensor get_input_embeddings(const torch::Tensor& tokens,
+                                     ModelParams& /*params*/) override {
     ++embedding_calls;
     return tokens.unsqueeze(/*dim=*/1);
   }
@@ -88,7 +87,7 @@ class RoutingTestExecutor final : public ExecutorImpl {
   ModelOutput run(const torch::Tensor& tokens,
                   const torch::Tensor& positions,
                   std::vector<KVCache>& kv_caches,
-                  const ModelParamsView& params) override {
+                  ModelParams& params) override {
     ++model_->executor_runs;
     return model_->forward(tokens, positions, kv_caches, params);
   }
@@ -96,7 +95,7 @@ class RoutingTestExecutor final : public ExecutorImpl {
   void prepare_graph_input(const torch::Tensor& /*tokens*/,
                            const torch::Tensor& positions,
                            std::vector<KVCache>& /*kv_caches*/,
-                           const ModelParamsView& /*params*/) override {
+                           const ModelParams& /*params*/) override {
     ++model_->graph_prepares;
     model_->prepared_positions = positions;
   }
@@ -129,7 +128,7 @@ TEST(VlmExecutorImplTest, ExecutorSelectionFollowsModelContext) {
   const torch::Tensor tokens = torch::tensor({1, 2}, torch::kInt32);
   const torch::Tensor positions = torch::tensor({3, 4}, torch::kInt32);
   ModelParams params(/*is_multimodal=*/true);
-  ModelParamsView view(params);
+  ModelParams& view = params;
   std::vector<KVCache> caches;
   for (const std::string implementation : {"native", "python", "py", ""}) {
     const bool is_python = ModelConfig::is_python_model_impl(implementation);
@@ -191,7 +190,7 @@ TEST(VlmExecutorImplTest, RoutingUsesIndependentInstanceGraphModes) {
   params.meta.batch_forward_type = BatchForwardType::DECODE;
   params.meta.q_max_seq_len = 1;
   params.meta.num_sequences = 3;
-  ModelParamsView view(params);
+  ModelParams& view = params;
   ModelArgs args;
   args.rope_scaling_rope_type("mrope");
 
@@ -238,7 +237,7 @@ TEST(VlmExecutorImplTest, RoutingUsesIndependentInstanceGraphModes) {
     prefill_params.meta.q_max_seq_len = 3;
     prefill_params.attention.host.q_seq_lens = {3};
     prefill_params.attention.host.kv_seq_lens = {3};
-    ModelParamsView prefill_view(prefill_params);
+    ModelParams& prefill_view = prefill_params;
     const ModelOutput output =
         executor.run(tokens, positions[0], caches, prefill_view);
     EXPECT_TRUE(torch::equal(output.hidden_states, expected));

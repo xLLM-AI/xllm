@@ -81,7 +81,7 @@ limitations under the License.
 #include "core/runtime/worker_cache_layout_creator.h"
 #include "core/runtime/worker_memory_resources.h"
 #include "core/runtime/worker_rendezvous.h"
-#include "framework/model/model_params_view.h"
+#include "framework/model/model_params.h"
 #include "runtime/forward_params.h"
 #if defined(USE_NPU)
 #include "layers/npu/loader/rolling_weight_buffer.h"
@@ -129,7 +129,7 @@ struct LinearStateInputRows {
 };
 
 LinearStateInputRows prepare_linear_state_mask_input(
-    const ModelParamsView& input_params) {
+    ModelParams& input_params) {
 #if defined(USE_MLU)
   const std::vector<int32_t>& cached_tokens =
       input_params.attention.host.kv_cache_tokens_nums;
@@ -683,7 +683,7 @@ torch::Tensor WorkerImpl::remap_logits_indices(
 
 ModelOutput WorkerImpl::forward_model(const torch::Tensor& tokens,
                                       const torch::Tensor& positions,
-                                      ModelParamsView& params) {
+                                      ModelParams& params) {
 #if defined(USE_NPU)
   if (!params.meta.host_writeback.empty()) {
     CHECK(hierarchy_kv_transfer_ != nullptr);
@@ -708,7 +708,7 @@ ModelOutput WorkerImpl::forward_model(const torch::Tensor& tokens,
   return model_executor_->forward(tokens, positions, kv_caches_, params);
 }
 
-void WorkerImpl::prepare_linear_state_cache(const ModelParamsView& params) {
+void WorkerImpl::prepare_linear_state_cache(ModelParams& params) {
 #if defined(USE_NPU) || defined(USE_MLU) || defined(USE_CUDA) || \
     defined(USE_MUSA)
   bool reads_distinct_state = false;
@@ -736,7 +736,7 @@ void WorkerImpl::prepare_schedule_overlap(const ForwardInput& input) {
     c10::StreamGuard compute_guard = compute_stream_->set_stream_guard();
     CHECK(compute_stream_->wait_event(input.runtime.metadata_ready_event))
         << "failed to wait input metadata ready event on compute stream";
-    prepare_linear_state_cache(ModelParamsView(input.input_params));
+    prepare_linear_state_cache(input.input_params);
   }
 #else
   (void)input;
@@ -798,7 +798,7 @@ DpEpPaddingData WorkerImpl::build_dp_ep_padding_data(
   return padding.build();
 }
 
-void WorkerImpl::prepare_dp_ep_padding(const ModelParamsView& params) const {
+void WorkerImpl::prepare_dp_ep_padding(ModelParams& params) const {
   const auto& meta = params.meta;
   params.parallel.dp_ep_padding_data = build_dp_ep_padding_data(
       params.parallel.dp_global_token_nums,
@@ -1001,7 +1001,7 @@ void WorkerImpl::prepare_work_before_execute(const ForwardInput& input,
     }
 #if defined(USE_NPU) || defined(USE_MLU) || defined(USE_CUDA) || \
     defined(USE_MUSA)
-    ModelParamsView execution_params(params);
+    ModelParams& execution_params = params;
 #if defined(USE_NPU)
     const auto& meta = params.meta;
     if (context_.get_model_args().enable_mla() &&
@@ -1701,7 +1701,7 @@ void WorkerImpl::set_hierarchy_layer_synchronizer(Params& input_params) {
       << "Missing Host restore manager at batch_id="
       << input_params.meta.batch_id;
   if (hierarchy_kv_transfer_ != nullptr) {
-    ModelParamsView execution_params(input_params);
+    ModelParams& execution_params = input_params;
     hierarchy_kv_transfer_->bind_load_synchronizer(
         execution_params,
         hierarchy_kv_cache_role_.value_or(
@@ -1743,8 +1743,7 @@ void WorkerImpl::init_hierarchy_kv_transfer(
   register_hierarchy_kv_cache(*hierarchy_kv_transfer_);
 }
 #if defined(USE_NPU)
-void WorkerImpl::prepare_mla_prefixcache_inputs(
-    const ModelParamsView& input_params) {
+void WorkerImpl::prepare_mla_prefixcache_inputs(ModelParams& input_params) {
   const bool has_prefixcache_metadata =
       input_params.meta.num_sequences > 0 &&
       input_params.attention.device.kv_cache_tokens_nums.defined() &&

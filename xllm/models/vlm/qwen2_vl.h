@@ -332,8 +332,8 @@ class Qwen2_VLForConditionalGenerationImpl : public torch::nn::Module {
         register_module("language_model", QWen2ForCausalLM(context));
   }
 
-  MMDict get_multimodal_embeddings(const ModelParamsView& input_params) {
-    const auto& mm_data = input_params.multimodal().mm_data;
+  MMDict get_multimodal_embeddings(const ModelParams& input_params) {
+    const auto& mm_data = input_params.multimodal->mm_data;
     auto pixel_values = mm_data.get<torch::Tensor>(/*key=*/"pixel_values")
                             .value_or(torch::Tensor());
     auto image_grid_thw = mm_data.get<torch::Tensor>(/*key=*/"image_grid_thw")
@@ -359,8 +359,8 @@ class Qwen2_VLForConditionalGenerationImpl : public torch::nn::Module {
   }
 
   torch::Tensor get_input_embeddings(const torch::Tensor input_ids,
-                                     const ModelParamsView& input_params) {
-    const auto& mm_data = input_params.multimodal().mm_data;
+                                     const ModelParams& input_params) {
+    const auto& mm_data = input_params.multimodal->mm_data;
     auto inputs_embeds = language_model_->get_input_embeddings(input_ids);
     auto merge_modality = [&](const std::string& embed_key,
                               const std::string& mask_key) {
@@ -380,7 +380,7 @@ class Qwen2_VLForConditionalGenerationImpl : public torch::nn::Module {
   ModelOutput forward(const torch::Tensor& tokens,
                       const torch::Tensor& positions,
                       std::vector<KVCache>& kv_caches,
-                      const ModelParamsView& input_params) {
+                      const ModelParams& input_params) {
     return language_model_->forward(tokens, positions, kv_caches, input_params);
   }
 

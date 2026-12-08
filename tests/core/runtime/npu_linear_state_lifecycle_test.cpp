@@ -27,7 +27,7 @@ limitations under the License.
 
 #include "framework/config/model_config.h"
 #include "framework/model/model_args.h"
-#include "framework/model/model_params_view.h"
+#include "framework/model/model_params.h"
 #include "framework/model_context/model_context.h"
 #include "framework/parallel_state/parallel_args.h"
 #include "framework/quantization/quant_args.h"
@@ -197,7 +197,7 @@ class LifecycleWorker final : public LLMWorkerImpl {
 
   void prepare_state(ModelParams& params) {
     auto stream_guard = compute_stream_->set_stream_guard();
-    prepare_linear_state_cache(ModelParamsView(params));
+    prepare_linear_state_cache(params);
   }
 
   std::optional<ForwardOutput> execute_no_sync_on_stream(

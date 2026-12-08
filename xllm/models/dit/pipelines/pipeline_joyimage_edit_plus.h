@@ -30,7 +30,7 @@ limitations under the License.
 #include "core/framework/config/kernel_config.h"
 #include "core/framework/model/dit_model_output.h"
 #include "core/framework/model/dit_model_params.h"
-#include "core/framework/model/model_params_view.h"
+#include "core/framework/model/model_params.h"
 #include "core/framework/model_context/model_context.h"
 #include "core/framework/model_loader/dit_model_loader.h"
 #include "core/framework/multimodal/mm_input.h"
@@ -584,8 +584,8 @@ class JoyImageEditPlusPipelineImpl : public torch::nn::Module,
 
     ModelParams multimodal_params(/*is_multimodal=*/true);
     multimodal_params.multimodal->mm_data = mm_batch;
-    MMDict multimodal_embeddings = text_encoder_->get_multimodal_embeddings(
-        ModelParamsView(multimodal_params));
+    MMDict multimodal_embeddings =
+        text_encoder_->get_multimodal_embeddings(multimodal_params);
     EncoderOutputScatterVisitor output_scatter(multimodal_embeddings);
     CHECK(mm_batch.foreach (output_scatter));
     CHECK(output_scatter.finish())
@@ -601,7 +601,7 @@ class JoyImageEditPlusPipelineImpl : public torch::nn::Module,
         << "JoyImageEditPlus failed to gather Qwen3-VL embeddings";
     params.multimodal->mm_data = std::move(mm_batch);
     params.embedding.input_embedding =
-        text_encoder_->get_input_embeddings(tokens, ModelParamsView(params));
+        text_encoder_->get_input_embeddings(tokens, params);
     return params;
   }
 
@@ -652,11 +652,8 @@ class JoyImageEditPlusPipelineImpl : public torch::nn::Module,
             .to(device_);
     positions = positions.to(device_);
     ModelParams input_params = build_text_encoder_input(tokens, mm_data);
-    ModelOutput model_output =
-        text_encoder_->forward(tokens,
-                               positions,
-                               text_encoder_empty_kv_caches_,
-                               ModelParamsView(input_params));
+    ModelOutput model_output = text_encoder_->forward(
+        tokens, positions, text_encoder_empty_kv_caches_, input_params);
     CHECK(model_output.residual.defined())
         << "JoyImageEditPlus requires Qwen3-VL pre-norm hidden states from "
            "the TORCH backend.";

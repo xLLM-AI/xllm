@@ -53,17 +53,16 @@ class __attribute__((visibility("hidden"))) PyCausalLM : public CausalVLM {
   ModelOutput forward(const torch::Tensor& tokens,
                       const torch::Tensor& positions,
                       std::vector<KVCache>& kv_caches,
-                      const ModelParamsView& parameters) override;
+                      const ModelParams& parameters) override;
 
-  MMDict encode(const ModelParamsView& parameters) override {
+  MMDict encode(const ModelParams& parameters) override {
     LOG(FATAL) << "PyCausalLM::encode must not be called directly; "
                << "PyExecutorImpl drives the Python model's encode via pybind.";
     return MMDict{};
   }
 
-  torch::Tensor get_input_embeddings(
-      const torch::Tensor& input_ids,
-      const ModelParamsView& input_params) override {
+  torch::Tensor get_input_embeddings(const torch::Tensor& input_ids,
+                                     ModelParams& input_params) override {
     LOG(FATAL) << "PyCausalLM::get_input_embeddings must not be called "
                << "directly; PyExecutorImpl drives it via pybind.";
     return torch::Tensor();

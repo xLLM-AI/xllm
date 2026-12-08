@@ -176,7 +176,7 @@ torch::Tensor Glm5NextDecoderLayerImpl::forward(
     torch::Tensor& positions,
     const AttentionMetadata& attn_metadata,
     KVCache& kv_cache,
-    const ModelParamsView& input_params,
+    const ModelParams& input_params,
     DsaTopkRelay* topk_relay) {
   residual = std::nullopt;
 

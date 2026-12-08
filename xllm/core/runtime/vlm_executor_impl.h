@@ -27,7 +27,7 @@ limitations under the License.
 #include "framework/model/causal_lm.h"
 #include "framework/model/causal_vlm.h"
 #include "framework/model/model_output.h"
-#include "framework/model/model_params_view.h"
+#include "framework/model/model_params.h"
 #include "runtime/executor_impl.h"
 #include "runtime/options.h"
 
@@ -46,16 +46,16 @@ class VlmExecutorImpl : public ExecutorImpl {
   ModelOutput run(const torch::Tensor& tokens,
                   const torch::Tensor& positions,
                   std::vector<KVCache>& kv_caches,
-                  const ModelParamsView& params) override;
+                  ModelParams& params) override;
 
   void prepare_graph_input(const torch::Tensor& tokens,
                            const torch::Tensor& positions,
                            std::vector<KVCache>& kv_caches,
-                           const ModelParamsView& params) override;
+                           const ModelParams& params) override;
 
   void set_dp_process_group(ProcessGroup* group) override;
 
-  virtual MMDict encode(const ModelParamsView& params);
+  virtual MMDict encode(const ModelParams& params);
 
   // not own
   CausalVLM* model_;

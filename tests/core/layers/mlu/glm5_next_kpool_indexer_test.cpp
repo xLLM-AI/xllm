@@ -1099,7 +1099,7 @@ TEST(Glm5NextKPoolIndexerTest,
   params.enable_graph = false;
   params.attention.rebuild_device_buffer(device);
   auto ready_owner = params.to(device);
-  ModelParamsView ready(ready_owner);
+  ModelParams& ready = ready_owner;
   AttentionMetadata metadata =
       AttentionMetadataBuilder::build(ready, true, {}, device);
   prepare_glm5_next_kpool_metadata(metadata, device);

@@ -25,7 +25,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/framework/model/causal_lm.h"
-#include "core/framework/model/model_params_view.h"
+#include "core/framework/model/model_params.h"
 #include "core/kv_cache/storage/kv_cache.h"
 #include "core/runtime/executor_impl.h"
 #include "core/runtime/executor_impl_factory.h"
@@ -41,12 +41,12 @@ class GraphPersistentParam final {
 
   ~GraphPersistentParam() = default;
 
-  void bind_buffers(ModelParamsView& graph_params, const GraphPlan& plan);
+  void bind_buffers(ModelParams& graph_params, const GraphPlan& plan);
 
   void update_input_buffer(const torch::Tensor& tokens,
                            const torch::Tensor& positions,
-                           const ModelParamsView& params,
-                           ModelParamsView& graph_params,
+                           const ModelParams& params,
+                           ModelParams& graph_params,
                            const GraphPlan& plan);
 
   std::size_t get_persistent_tensor_bytes() const;
@@ -93,16 +93,15 @@ class MluGraph final {
   void update_input_buffer(CausalLM* model,
                            const torch::Tensor& tokens,
                            const torch::Tensor& positions,
-                           const ModelParamsView& params,
+                           const ModelParams& params,
                            bool is_init = false);
 
-  void prepare_model_graph_metadata(CausalLM* model,
-                                    const ModelParamsView& params);
+  void prepare_model_graph_metadata(CausalLM* model, const ModelParams& params);
 
  private:
   ModelOutput persistent_output() const;
 
-  std::optional<ModelParamsView> params_;
+  std::optional<ModelParams> params_;
   GraphPlan plan_;
   bool enable_aux_hidden_states_ = false;
   torch_mlu::MLUGraph graph_;
@@ -126,13 +125,13 @@ class MluGraphExecutorImpl final : public ExecutorImpl {
   ModelOutput run(const torch::Tensor& tokens,
                   const torch::Tensor& positions,
                   std::vector<KVCache>& kv_caches,
-                  const ModelParamsView& params) override;
+                  ModelParams& params) override;
 
  private:
   ModelOutput run_eager(const torch::Tensor& tokens,
                         const torch::Tensor& positions,
                         std::vector<KVCache>& kv_caches,
-                        const ModelParamsView& params);
+                        const ModelParams& params);
   void log_memory_after_capture();
 
   CausalLM* model_;  // not owned

@@ -109,7 +109,7 @@ struct Fa3AttentionMetadata {
 // reused by all layers. This avoids redundant computation and memory allocation
 // for metadata that is identical across layers (e.g., sequence lengths, paged
 // KV cache indices, plan_info). Use
-// AttentionMetadataBuilder to build instances from ModelParamsView.
+// AttentionMetadataBuilder to build instances from ModelParams.
 class AttentionMetadata {
  public:
   void set_query_lengths(std::vector<int32_t> lengths);

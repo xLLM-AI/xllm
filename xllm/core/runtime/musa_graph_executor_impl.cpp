@@ -131,7 +131,7 @@ bool is_cpu_int32_tensor(const torch::Tensor& tensor) {
   return tensor.scalar_type() == torch::kInt32;
 }
 
-bool has_llm_decode_host_metadata(const ModelParamsView& params) {
+bool has_llm_decode_host_metadata(const ModelParams& params) {
   if (params.attention.host.kv_seq_lens.empty() || !params.attn_metadata) {
     return false;
   }
@@ -146,7 +146,7 @@ struct IndexedTensorSnapshot {
   torch::Tensor rows;
 };
 
-torch::Tensor get_linear_state_snapshot_indices(const ModelParamsView& params,
+torch::Tensor get_linear_state_snapshot_indices(const ModelParams& params,
                                                 const torch::Device& device) {
   if (params.embedding.linear_state_indices.defined()) {
     return params.embedding.linear_state_indices.to(
@@ -276,7 +276,7 @@ MusaGraphPersistentParam::MusaGraphPersistentParam(
 bool MusaGraphPersistentParam::can_use_llm_decode_fast_path(
     const torch::Tensor& tokens,
     const torch::Tensor& positions,
-    const ModelParamsView& params) const {
+    const ModelParams& params) const {
   if (!params.meta.batch_forward_type.is_decode()) {
     return false;
   }
@@ -299,7 +299,7 @@ bool MusaGraphPersistentParam::can_use_llm_decode_fast_path(
 void MusaGraphPersistentParam::update_llm_decode_metadata_fast_path(
     const torch::Tensor& tokens,
     const torch::Tensor& positions,
-    const ModelParamsView& params,
+    const ModelParams& params,
     uint32_t padded_num_tokens) {
   const int64_t actual_num_tokens = tokens.size(/*dim=*/0);
   const int64_t actual_batch_size = params.meta.actual_num_sequences > 0
@@ -448,9 +448,9 @@ size_t MusaGraphPersistentParam::get_persistent_tensor_bytes() const {
 std::shared_ptr<layer::AttentionMetadata> MusaGraphPersistentParam::update(
     const torch::Tensor& tokens,
     const torch::Tensor& positions,
-    const ModelParamsView& params,
+    const ModelParams& params,
     uint32_t padded_num_tokens,
-    ModelParamsView* capture_params) {
+    ModelParams* capture_params) {
   const bool use_llm_decode_fast_path =
       can_use_llm_decode_fast_path(tokens, positions, params);
   const auto& device_metadata = params.attention.device;
@@ -1002,7 +1002,7 @@ bool MusaGraph::capture(CausalLM* model,
                         const runtime::Options& options,
                         const torch::Tensor& tokens,
                         const torch::Tensor& positions,
-                        const ModelParamsView& params,
+                        const ModelParams& params,
                         std::vector<KVCache>& kv_cache,
                         uint32_t bucket_num_tokens,
                         const c10::musa::MempoolId_t& pool) {
@@ -1199,7 +1199,7 @@ bool MusaGraph::capture(CausalLM* model,
 ModelOutput MusaGraph::replay(const torch::Tensor& tokens,
                               const torch::Tensor& positions,
                               std::vector<KVCache>& kv_cache,
-                              const ModelParamsView& params) {
+                              const ModelParams& params) {
   const uint32_t actual_num_tokens = tokens.size(0);
   CHECK_LE(actual_num_tokens, padded_num_tokens_)
       << "num_tokens mismatch: expected <= " << padded_num_tokens_ << ", got "
@@ -1351,7 +1351,7 @@ void MusaGraphExecutorImpl::prepare_graph_embedding(
 ModelOutput MusaGraphExecutorImpl::run(const torch::Tensor& tokens,
                                        const torch::Tensor& positions,
                                        std::vector<KVCache>& kv_caches,
-                                       const ModelParamsView& params) {
+                                       ModelParams& params) {
   torch::NoGradGuard no_grad;
   const bool is_prefill = params.meta.batch_forward_type.is_prefill();
   const bool is_decode = params.meta.batch_forward_type.is_decode();
@@ -1420,7 +1420,7 @@ ModelOutput MusaGraphExecutorImpl::run(const torch::Tensor& tokens,
 
     GraphExecutionInput graph_input(params);
     prepare_graph_embedding(tokens, graph_input);
-    const ModelParamsView& graph_params = graph_input.params();
+    const ModelParams& graph_params = graph_input.params();
 
     auto it = graphs_.find(bucket_num_tokens);
 

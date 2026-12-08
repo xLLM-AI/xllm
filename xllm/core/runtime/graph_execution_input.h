@@ -23,7 +23,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/framework/model/model_args.h"
-#include "core/framework/model/model_params_view.h"
+#include "core/framework/model/model_params.h"
 #include "core/layers/common/attention_metadata.h"
 
 namespace xllm {
@@ -34,20 +34,20 @@ inline constexpr auto kGraphAttentionCacheDtype = torch::kBFloat16;
 
 class GraphExecutionInput final {
  public:
-  explicit GraphExecutionInput(const ModelParamsView& source);
-  GraphExecutionInput(ModelParamsView&&) = delete;
+  explicit GraphExecutionInput(const ModelParams& source);
+  GraphExecutionInput(ModelParams&&) = delete;
   GraphExecutionInput(const GraphExecutionInput&) = delete;
 
-  const ModelParamsView& params() const;
-  ModelParamsView& mutable_params();
+  const ModelParams& params() const;
+  ModelParams& mutable_params();
   void pad_dp_token_counts(int32_t token_count);
 
  private:
-  const ModelParamsView& source_;
-  std::optional<ModelParamsView> owned_params_;
+  const ModelParams& source_;
+  std::optional<ModelParams> owned_params_;
 };
 
-void fill_persistent_graph_cu_seq_lens(const ModelParamsView& params,
+void fill_persistent_graph_cu_seq_lens(const ModelParams& params,
                                        int64_t actual_batch_size,
                                        int64_t actual_num_tokens,
                                        int64_t padded_num_tokens,
@@ -57,7 +57,7 @@ void fill_persistent_graph_cu_seq_lens(const ModelParamsView& params,
 void validate_graph_attention_cache(const std::vector<KVCache>& kv_caches);
 
 std::shared_ptr<layer::AttentionMetadata> build_graph_attention_metadata(
-    const ModelParamsView& params,
+    const ModelParams& params,
     const ModelArgs& args);
 
 }  // namespace xllm

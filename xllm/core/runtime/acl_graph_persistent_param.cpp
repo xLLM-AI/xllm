@@ -73,7 +73,7 @@ float get_dp_ep_all2all_buffer_factor(int64_t length) {
 
 }  // namespace
 
-int32_t get_mla_capture_kv_seq_len_bucket(const ModelParamsView& params,
+int32_t get_mla_capture_kv_seq_len_bucket(const ModelParams& params,
                                           const runtime::Options& options) {
   const int32_t block_size = std::max<int32_t>(options.block_size(), 1);
   int32_t capture_kv_len =
@@ -447,7 +447,7 @@ void GraphPersistentParam::set_aux_hidden_states(const torch::Tensor& value) {
 }
 
 int64_t GraphPersistentParam::update_eplb_decode_token_mask(
-    const ModelParamsView& input_params,
+    const ModelParams& input_params,
     uint32_t padded_num_tokens) {
   persistent_eplb_decode_token_mask_.fill_(false);
   if (!input_params.expert.eplb_decode_token_mask.defined()) {
@@ -504,7 +504,7 @@ int64_t GraphPersistentParam::update_eplb_decode_token_mask(
 }
 
 torch::Tensor GraphPersistentParam::expanded_block_tables_for_graph(
-    const ModelParamsView& input_params,
+    const ModelParams& input_params,
     uint32_t padded_num_tokens) const {
   CHECK_LE(padded_num_tokens, persistent_expanded_block_tables_.size(0));
   const int64_t active_width = input_params.graph.expanded_block_tables.size(1);
@@ -522,7 +522,7 @@ torch::Tensor GraphPersistentParam::expanded_block_tables_for_graph(
 }
 
 void GraphPersistentParam::update_tokens(const torch::Tensor& tokens,
-                                         const ModelParamsView& params,
+                                         const ModelParams& params,
                                          uint32_t padded_num_tokens) {
   const uint32_t actual_num_tokens = tokens.size(/*dim=*/0);
   const bool has_token_override = params.graph.input_tokens_override.defined();
@@ -549,7 +549,7 @@ void GraphPersistentParam::update_tokens(const torch::Tensor& tokens,
 
 void GraphPersistentParam::update_spec_verify_inputs(
     const torch::Tensor& positions,
-    const ModelParamsView& params) {
+    const ModelParams& params) {
   const int64_t total_tokens = params.graph.input_tokens_override.numel();
   CHECK_EQ(positions.numel(), total_tokens);
   const int64_t batch_size = params.meta.num_sequences;
@@ -603,12 +603,12 @@ void GraphPersistentParam::update_spec_verify_inputs(
       .copy_(params.graph.expanded_block_tables, true);
 }
 
-std::optional<ModelParamsView> GraphPersistentParam::update(
+std::optional<ModelParams> GraphPersistentParam::update(
     const torch::Tensor& tokens,
     const torch::Tensor& k_cache,
     const torch::Tensor& v_cache,
     const torch::Tensor& positions,
-    const ModelParamsView& params,
+    const ModelParams& params,
     uint32_t padded_num_tokens,
     bool return_capture_params,
     bool skip_token_update,
@@ -1052,13 +1052,13 @@ std::optional<ModelParamsView> GraphPersistentParam::update(
     }
   }
 
-  // Return ModelParamsView with persistent buffer references if requested.
+  // Return ModelParams with persistent buffer references if requested.
   // Capture uses bucketed DeepSeekV2-family MLA host lengths to size ATB
   // tiling/workspace. Replay uses the same stable hostData addresses, but
   // refreshes them with the actual per-step lengths above before graph replay.
   if (return_capture_params) {
-    std::optional<ModelParamsView> graph_params =
-        std::make_optional<ModelParamsView>(params.clone());
+    std::optional<ModelParams> graph_params =
+        std::make_optional<ModelParams>(params.clone());
     // Set persistent buffers in graph_params.
     graph_params->attention.device.kv_seq_lens =
         kv_seq_lens_.slice(/*dim=*/0, /*start=*/0, /*end=*/padded_batch_size);
@@ -1519,7 +1519,7 @@ GraphPersistentParam::classify_spec_verify_paged_attention_plan(
     int64_t num_tokens,
     const torch::Tensor& k_cache,
     const torch::Tensor& v_cache,
-    const ModelParamsView& params) {
+    const ModelParams& params) {
   if (params.graph.expanded_kv_seq_lens_vec.empty() ||
       !params.graph.expanded_kv_seq_lens.defined() ||
       !params.graph.expanded_block_tables.defined() || !k_cache.defined() ||

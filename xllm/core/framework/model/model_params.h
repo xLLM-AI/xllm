@@ -68,6 +68,25 @@ class ModelParams final {
     return params;
   }
 
+  bool has_multimodal() const { return multimodal.has_value(); }
+  bool record_layer(uint32_t layer_idx, const torch::Device& device) const {
+#if defined(USE_NPU)
+    if (parallel.layer_synchronizer) {
+      return parallel.layer_synchronizer->record_event(layer_idx,
+                                                       device.index());
+    }
+#elif defined(USE_MLU) || defined(USE_DCU)
+    if (parallel.layer_synchronizer != nullptr) {
+      return parallel.layer_synchronizer->record_current(layer_idx,
+                                                         device.index());
+    }
+#else
+    (void)layer_idx;
+    (void)device;
+#endif
+    return true;
+  }
+
   void clear_linear_attention_state() {
     embedding.linear_state_ids.clear();
     embedding.linear_state_indices = torch::Tensor();

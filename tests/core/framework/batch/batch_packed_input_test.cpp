@@ -37,7 +37,7 @@ limitations under the License.
 #include "core/framework/config/execution_config.h"
 #include "core/framework/constrained/json_object_grammar.h"
 #include "core/framework/model/dit_model_params.h"
-#include "core/framework/model/model_params_view.h"
+#include "core/framework/model/model_params.h"
 #include "core/framework/request/stopping_checker.h"
 #include "core/kv_cache/block/block_manager_impl.h"
 #include "core/runtime/dit_forward_params.h"
@@ -867,22 +867,6 @@ TEST(BatchPackedInputTest, PackedDecodeReplacesMultimodalIdentity) {
   EXPECT_TRUE(torch::equal(prepared.token_ids, source.token_ids));
 }
 
-TEST(BatchPackedInputTest, BorrowedExecutionViewUpdatesNativeMetadata) {
-  static_assert(!std::is_copy_constructible_v<ForwardInput>);
-  static_assert(!std::is_copy_constructible_v<ModelParams>);
-  static_assert(!std::is_default_constructible_v<ModelParamsView>);
-  ModelParams owner;
-  owner.attention.host.kv_seq_lens = {2};
-  ModelParamsView view(owner);
-  EXPECT_EQ(view.attention.host.kv_seq_lens.data(),
-            owner.attention.host.kv_seq_lens.data());
-  view.attention.host.kv_seq_lens[0] = 7;
-  EXPECT_EQ(owner.attention.host.kv_seq_lens[0], 7);
-  view.graph.input_tokens_override = torch::tensor({13}, torch::kInt32);
-  EXPECT_TRUE(torch::equal(owner.graph.input_tokens_override,
-                           torch::tensor({13}, torch::kInt32)));
-}
-
 TEST(BatchPackedInputTest, NativeDiTPackedProtoRejectsMalformedPayloads) {
   DiTForwardInput input;
   input.model_params.batch_size = 1;
@@ -901,16 +885,17 @@ TEST(BatchPackedInputTest, NativeDiTPackedProtoRejectsMalformedPayloads) {
       read_packed_uint64(packed_input.payload(), /*offset=*/32);
 
   std::vector<std::pair<std::string, std::string>> malformed_payloads;
-  malformed_payloads.reserve(13);
+  malformed_payloads.reserve(14);
   malformed_payloads.emplace_back("empty", "");
   malformed_payloads.emplace_back("truncated header",
                                   packed_input.payload().substr(0, 39));
   malformed_payloads.emplace_back("unknown version", packed_input.payload());
   malformed_payloads.back().second[8] = 127;
+  malformed_payloads.emplace_back("zero domain", packed_input.payload());
+  malformed_payloads.back().second[10] = 0;
   malformed_payloads.emplace_back("token domain", packed_input.payload());
   malformed_payloads.back().second[10] = 1;
-  malformed_payloads.emplace_back("reserved VLM domain",
-                                  packed_input.payload());
+  malformed_payloads.emplace_back("VLM domain", packed_input.payload());
   malformed_payloads.back().second[10] = 2;
   malformed_payloads.emplace_back("unsupported domain", packed_input.payload());
   malformed_payloads.back().second[10] = 3;
@@ -1104,6 +1089,23 @@ TEST(BatchPackedInputTest, PackedProtoRejectsLegacyTokenLayout) {
   EXPECT_FALSE(dit_input.from_packed_proto(legacy_input));
 }
 
+TEST(BatchPackedInputTest, PackedTokenDecoderRejectsNonTokenDomains) {
+  for (const bool is_multimodal : {false, true}) {
+    ForwardInput input(is_multimodal);
+    input.token_ids = torch::tensor({7}, torch::kInt32);
+    input.positions = torch::tensor({0}, torch::kInt32);
+    proto::PackedForwardInput packed_input;
+    ASSERT_TRUE(input.to_packed_proto(&packed_input));
+    for (const uint8_t domain : {0, 3, 4, 127}) {
+      auto invalid_input = packed_input;
+      (*invalid_input.mutable_payload())[10] = static_cast<char>(domain);
+      ForwardInput decoded;
+      EXPECT_FALSE(decoded.from_packed_proto(invalid_input));
+      EXPECT_FALSE(decoded.runtime.input_host_buffer.defined());
+    }
+  }
+}
+
 TEST(BatchPackedInputTest, PackedTokenDecoderRejectsNativeDiTDomain) {
   DiTForwardInput input;
   input.model_params.batch_size = 1;
@@ -1168,28 +1170,24 @@ TEST(BatchPackedInputTest, NativeVlmSharedMemoryRetainsVisionAfterOverwrite) {
   expect_vlm_transport_input(prepared);
 }
 
-TEST(BatchPackedInputTest,
-     SnapshotViewRetainsDomainAndIndependentHostMetadata) {
-  const auto snapshot_view = [] {
+TEST(BatchPackedInputTest, SnapshotRetainsDomainAndIndependentHostMetadata) {
+  const auto snapshot = [] {
     ModelParams owner(/*is_multimodal=*/true);
     owner.attention.host.kv_seq_lens = {2};
     owner.multimodal->deep_stacks = {torch::tensor({1.0F, 3.0F})};
-    ModelParamsView borrowed(owner);
-    auto retained = borrowed.clone();
-    borrowed.attention.host.kv_seq_lens[0] = 9;
+    auto retained = owner.clone();
+    owner.attention.host.kv_seq_lens[0] = 9;
     return retained;
   }();
-  EXPECT_EQ(snapshot_view.attention.host.kv_seq_lens,
-            (std::vector<int32_t>{2}));
-  EXPECT_TRUE(snapshot_view.has_multimodal());
-  ASSERT_EQ(snapshot_view.multimodal().deep_stacks.size(), 1u);
-  EXPECT_TRUE(torch::equal(snapshot_view.multimodal().deep_stacks[0],
+  EXPECT_EQ(snapshot.attention.host.kv_seq_lens, (std::vector<int32_t>{2}));
+  EXPECT_TRUE(snapshot.has_multimodal());
+  ASSERT_EQ(snapshot.multimodal->deep_stacks.size(), 1u);
+  EXPECT_TRUE(torch::equal(snapshot.multimodal->deep_stacks[0],
                            torch::tensor({1.0F, 3.0F})));
 }
 
 TEST(BatchPackedInputTest, LlmModelInputTransferMovesSpecExecutionTensors) {
-  ModelParams owner;
-  ModelParamsView params(owner);
+  ModelParams params;
   const torch::Tensor values = torch::tensor({1, 2}, torch::kInt32);
   params.embedding.mtp_bootstrap_embeddings = values;
   params.embedding.extra_token_ids = {3};
@@ -1208,7 +1206,7 @@ TEST(BatchPackedInputTest, LlmModelInputTransferMovesSpecExecutionTensors) {
   params.mtp_topk_state = MtpTopkState::from_tensor(values);
 
   const torch::Device target_device("meta");
-  ModelParamsView converted = params.to(target_device);
+  ModelParams converted = params.to(target_device);
 
   const std::vector<torch::Tensor> transferred_tensors = {
       converted.embedding.mtp_bootstrap_embeddings,

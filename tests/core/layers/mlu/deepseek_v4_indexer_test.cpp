@@ -29,7 +29,7 @@ limitations under the License.
 
 #include "common/global_flags.h"
 #include "core/util/linalg.h"
-#include "framework/model/model_params_view.h"
+#include "framework/model/model_params.h"
 #include "framework/state_dict/state_dict.h"
 #include "layers/mlu/deepseek_v4/dsa_metadata_builder_mlu.h"
 #include "layers/mlu/deepseek_v4_ref_utils.h"
@@ -169,13 +169,12 @@ int32_t max_seq_len(const std::vector<int32_t>& cu_lens) {
   return lens.empty() ? 0 : *std::max_element(lens.begin(), lens.end());
 }
 
-ModelParamsView make_c128_params(BatchForwardType batch_forward_type,
-                                 int32_t num_sequences,
-                                 const std::vector<int32_t>& q_cu_lens,
-                                 const std::vector<int32_t>& kv_cu_lens,
-                                 const torch::Tensor& block_table) {
-  ModelParams params_owner;
-  ModelParamsView params(params_owner);
+ModelParams make_c128_params(BatchForwardType batch_forward_type,
+                             int32_t num_sequences,
+                             const std::vector<int32_t>& q_cu_lens,
+                             const std::vector<int32_t>& kv_cu_lens,
+                             const torch::Tensor& block_table) {
+  ModelParams params;
   params.meta.batch_forward_type = batch_forward_type;
   params.meta.num_sequences = num_sequences;
   params.meta.actual_num_sequences = num_sequences;
@@ -205,7 +204,7 @@ AttentionMetadata build_c128_metadata(BatchForwardType batch_forward_type,
                                       const std::vector<int32_t>& kv_cu_lens,
                                       const torch::Tensor& block_table,
                                       int32_t block_size) {
-  ModelParamsView params = make_c128_params(
+  ModelParams params = make_c128_params(
       batch_forward_type, num_sequences, q_cu_lens, kv_cu_lens, block_table);
   torch::Tensor positions = torch::arange(q_cu_lens.back(), torch::kInt32);
   std::vector<std::vector<DSACacheInfo>> caches_info = {
@@ -321,12 +320,11 @@ void expect_topk_prefix_set_equal(const torch::Tensor& actual,
 }  // namespace
 
 TEST(DeepseekV4DSAMetadataBuilderTest, SyncsPrefillSeqLensToAttentionMetadata) {
-  ModelParamsView params =
-      make_c128_params(BatchForwardType::PREFILL,
-                       /*num_sequences=*/2,
-                       /*q_cu_lens=*/{0, 9, 17},
-                       /*kv_cu_lens=*/{0, 9, 17},
-                       torch::empty({0, 0}, torch::kInt32));
+  ModelParams params = make_c128_params(BatchForwardType::PREFILL,
+                                        /*num_sequences=*/2,
+                                        /*q_cu_lens=*/{0, 9, 17},
+                                        /*kv_cu_lens=*/{0, 9, 17},
+                                        torch::empty({0, 0}, torch::kInt32));
 
   torch::Tensor positions = torch::arange(17, torch::kInt32);
   AttentionMetadata metadata = DSAMetadataBuilderMlu::build(

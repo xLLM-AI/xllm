@@ -28,7 +28,7 @@ limitations under the License.
 #include "core/transport/shared_memory_transport.h"
 #include "distributed_runtime/worker_service.h"
 #include "framework/model/model_args.h"
-#include "framework/model/model_params_view.h"
+#include "framework/model/model_params.h"
 #include "runtime/executor.h"
 #include "runtime/forward_params.h"
 #include "runtime/options.h"

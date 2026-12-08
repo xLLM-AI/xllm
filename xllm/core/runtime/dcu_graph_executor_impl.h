@@ -33,7 +33,7 @@ limitations under the License.
 
 #include "core/framework/model/causal_lm.h"
 #include "core/framework/model/model_args.h"
-#include "core/framework/model/model_params_view.h"
+#include "core/framework/model/model_params.h"
 #include "core/kv_cache/storage/kv_cache.h"
 #include "core/runtime/executor_impl.h"
 #include "core/runtime/executor_impl_factory.h"
@@ -82,31 +82,31 @@ class DcuGraphPersistentParam final {
  private:
   friend class DcuGraph;
 
-  ModelParamsView init_prefill_params(const torch::Tensor& tokens,
-                                      const torch::Tensor& positions,
-                                      const ModelParamsView& params,
-                                      uint32_t padded_num_tokens);
+  ModelParams init_prefill_params(const torch::Tensor& tokens,
+                                  const torch::Tensor& positions,
+                                  const ModelParams& params,
+                                  uint32_t padded_num_tokens);
 
   std::shared_ptr<layer::AttentionMetadata> update_prefill_metadata(
       const torch::Tensor& tokens,
       const torch::Tensor& positions,
-      const ModelParamsView& params,
+      const ModelParams& params,
       uint32_t padded_num_tokens);
 
-  ModelParamsView init_decode_params(const torch::Tensor& tokens,
-                                     const torch::Tensor& positions,
-                                     const ModelParamsView& params,
-                                     uint32_t padded_num_tokens,
-                                     uint32_t graph_max_seq_len);
+  ModelParams init_decode_params(const torch::Tensor& tokens,
+                                 const torch::Tensor& positions,
+                                 const ModelParams& params,
+                                 uint32_t padded_num_tokens,
+                                 uint32_t graph_max_seq_len);
 
   void update_decode_input_buffer(const torch::Tensor& tokens,
                                   const torch::Tensor& positions,
-                                  const ModelParamsView& params,
+                                  const ModelParams& params,
                                   uint32_t padded_num_tokens);
 
   uint32_t copy_input_buffers(const torch::Tensor& tokens,
                               const torch::Tensor& positions,
-                              const ModelParamsView& params,
+                              const ModelParams& params,
                               uint32_t padded_num_tokens);
 
   torch::Tensor q_seq_lens_values(uint32_t size) const {
@@ -185,7 +185,7 @@ class DcuGraph final {
                const runtime::Options& options,
                const torch::Tensor& tokens,
                const torch::Tensor& positions,
-               const ModelParamsView& params,
+               const ModelParams& params,
                std::vector<KVCache>& kv_cache,
                uint32_t bucket_num_tokens,
                const at::hip::MempoolId_t& pool,
@@ -194,7 +194,7 @@ class DcuGraph final {
 
   torch::Tensor replay(const torch::Tensor& tokens,
                        const torch::Tensor& positions,
-                       const ModelParamsView& params);
+                       const ModelParams& params);
 
  private:
   at::cuda::CUDAGraph graph_;
@@ -220,7 +220,7 @@ class DcuGraphExecutorImpl final : public ExecutorImpl {
   ModelOutput run(const torch::Tensor& tokens,
                   const torch::Tensor& positions,
                   std::vector<KVCache>& kv_caches,
-                  const ModelParamsView& params) override;
+                  ModelParams& params) override;
 
  private:
   uint32_t get_graph_max_seq_len(uint32_t kv_max_seq_len) const;

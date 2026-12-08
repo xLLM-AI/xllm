@@ -231,7 +231,7 @@ TEST(MtpAsyncInputBuilderTest, RefreshesSharedVerifierPrefixSlots) {
 
 TEST(MtpAsyncInputBuilderTest, KeepsGenericPagedMetadataSeparate) {
   ModelParams params_owner;
-  ModelParamsView params(params_owner);
+  ModelParams& params = params_owner;
   params.attention.device.paged_kv_indptr = torch::tensor({0, 1}, torch::kInt);
   params.attention.device.paged_kv_indices = torch::tensor({99}, torch::kInt);
   params.attention.device.paged_kv_last_page_len =
@@ -288,7 +288,7 @@ TEST(MtpAsyncInputBuilderTest, PybindViewUsesBatchPhaseForChunkedPrefill) {
   metadata->batch_forward_type = BatchForwardType::DECODE;
   metadata->set_query_lengths(/*lengths=*/{2});
   ModelParams storage;
-  PyAttentionMetadataView view(metadata, ModelParamsView(storage));
+  PyAttentionMetadataView view(metadata, storage);
   EXPECT_FALSE(view.is_chunked_prefill());
   metadata->batch_forward_type = BatchForwardType::MIXED;
   EXPECT_TRUE(view.is_chunked_prefill());
@@ -319,7 +319,7 @@ TEST(MtpAsyncInputBuilderTest, PybindViewOwnsGlobalDpKvMaxSequenceLengths) {
     py::object py_metadata;
     {
       ModelParams storage;
-      ModelParamsView params(storage);
+      ModelParams& params = storage;
       params.parallel.dp_global_token_nums = {expected[0] == 0 ? 0 : 1,
                                               expected[1] == 0 ? 0 : 1};
       params.parallel.dp_global_kv_max_seq_lens = expected;
@@ -371,7 +371,7 @@ TEST(MtpAsyncInputBuilderTest, PybindViewExposesLinearStateReadAndWriteSlots) {
   metadata->is_dummy = true;
 
   ModelParams params_owner;
-  ModelParamsView params(params_owner);
+  ModelParams& params = params_owner;
   params.embedding.linear_state_ids = {3, 7};
   params.embedding.linear_state_indices = torch::tensor({3, 7}, torch::kInt);
   params.embedding.linear_state_read_ids = {2, 6};
@@ -425,7 +425,7 @@ TEST(MtpAsyncInputBuilderTest, PybindViewsPreserveGraphMetadataStorage) {
       py::arg("page_size") = kBlockSize, py::arg("is_mla") = false);
 
   ModelParams params_owner;
-  ModelParamsView params(params_owner);
+  ModelParams& params = params_owner;
   params.meta.num_sequences = 6;
   params.parallel.dp_global_token_nums = {6, 0};
   params.parallel = params.parallel.to(torch::Device(torch::kCPU));

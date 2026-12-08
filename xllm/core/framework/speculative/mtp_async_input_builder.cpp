@@ -192,7 +192,7 @@ void prepare_next_draft_from_accepted_state(
       }
       if (rebuild_expanded_decode_metadata) {
         layer::ExpandedDecodeMetadataBuilder::populate(
-            ModelParamsView(draft_input.input_params),
+            draft_input.input_params,
             block_table_source.input_params,
             block_size);
       }
@@ -254,9 +254,7 @@ void prepare_next_draft_from_accepted_state(
 #if defined(USE_NPU)
   if (rebuild_expanded_decode_metadata) {
     layer::ExpandedDecodeMetadataBuilder::populate(
-        ModelParamsView(draft_input.input_params),
-        block_table_source.input_params,
-        block_size);
+        draft_input.input_params, block_table_source.input_params, block_size);
   }
 #endif
 }

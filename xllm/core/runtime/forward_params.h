@@ -34,7 +34,6 @@ limitations under the License.
 #include "core/framework/constrained/json_object_grammar.h"
 #include "core/framework/constrained/json_object_output_error.h"
 #include "core/framework/model/model_params.h"
-#include "core/framework/model/model_params_view.h"
 #include "core/framework/multimodal/embedding_output.h"
 #include "core/framework/multimodal/mm_batch_data.h"
 #include "core/framework/multimodal/mm_data.h"

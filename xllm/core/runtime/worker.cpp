@@ -29,7 +29,7 @@ limitations under the License.
 #include "core/common/extension_registry.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/kv_cache/storage/kv_cache.h"
-#include "framework/model/model_params_view.h"
+#include "framework/model/model_params.h"
 #include "framework/state_dict/state_dict.h"
 #include "runtime/dflash2_worker_impl.h"
 #include "runtime/dflash_worker_impl.h"

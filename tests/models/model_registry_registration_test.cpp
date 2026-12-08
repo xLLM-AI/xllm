@@ -35,7 +35,7 @@ class RegistryTestModel final : public CausalVLM {
   ModelOutput forward(const torch::Tensor& /*tokens*/,
                       const torch::Tensor& /*positions*/,
                       std::vector<KVCache>& /*kv_caches*/,
-                      const ModelParamsView& /*parameters*/) override {
+                      const ModelParams& /*parameters*/) override {
     return {};
   }
 
@@ -56,11 +56,10 @@ class RegistryTestModel final : public CausalVLM {
 
   void update_expert_weight(int32_t /*layer_id*/) override {}
 
-  MMDict encode(const ModelParamsView& /*parameters*/) override { return {}; }
+  MMDict encode(const ModelParams& /*parameters*/) override { return {}; }
 
-  torch::Tensor get_input_embeddings(
-      const torch::Tensor& /*input_ids*/,
-      const ModelParamsView& /*input_params*/) override {
+  torch::Tensor get_input_embeddings(const torch::Tensor& /*input_ids*/,
+                                     ModelParams& /*input_params*/) override {
     return {};
   }
 

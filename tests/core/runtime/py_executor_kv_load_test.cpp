@@ -179,10 +179,8 @@ patch.__enter__()
         storage.parallel.layer_wise_load_synchronizer = load;
         storage.parallel.layers_per_event = 1;
         storage.enable_graph = graph;
-        const ModelOutput output = executor.run(torch::tensor({3}),
-                                                torch::tensor({0}),
-                                                caches,
-                                                ModelParamsView(storage));
+        const ModelOutput output = executor.run(
+            torch::tensor({3}), torch::tensor({0}), caches, storage);
         EXPECT_EQ(load->waited(),
                   (layerwise ? std::vector<int64_t>{0, 1}
                              : std::vector<int64_t>{0, 1, 2}));

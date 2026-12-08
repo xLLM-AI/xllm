@@ -224,7 +224,7 @@ void DFlashWorkerImpl::prepare_target_input(ForwardInput& input) {
       impl_->context_.get_tensor_options().device());
   if (target_is_hybrid_recurrent_) {
     layer::ExpandedDecodeMetadataBuilder::update_expanded_decode_metadata(
-        ModelParamsView(params), target_options.block_size());
+        params, target_options.block_size());
   }
 #endif
 }
@@ -540,7 +540,7 @@ void DFlashWorkerImpl::prepare_validate_inputs(const ForwardInput& input,
 #if defined(USE_NPU)
     if (impl_->options().enable_graph()) {
       layer::ExpandedDecodeMetadataBuilder::update_expanded_decode_metadata(
-          ModelParamsView(input_params), options_.block_size());
+          input_params, options_.block_size());
     }
 #endif
   }
@@ -656,7 +656,7 @@ void DFlashWorkerImpl::write_context_kv(
   CHECK(draft_impl_->write_context_kv(context_hidden,
                                       positions_device,
                                       new_cache_slots_device,
-                                      ModelParamsView(input.input_params)))
+                                      input.input_params))
       << "DFlash context-KV scatter failed (layer_synchronizer record_event "
          "returned false); PD-PUSH transfer would deadlock.";
 

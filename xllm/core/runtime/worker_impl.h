@@ -37,7 +37,7 @@ limitations under the License.
 #include "executor.h"
 #include "forward_params.h"
 #include "framework/model/causal_lm.h"
-#include "framework/model/model_params_view.h"
+#include "framework/model/model_params.h"
 #include "framework/model_context/model_context.h"
 #include "framework/parallel_state/parallel_args.h"
 #include "framework/parallel_state/parallel_state.h"
@@ -155,7 +155,7 @@ class WorkerImpl {
       bool is_prefill) const;
 
   bool uses_npu_dp_ep_padding() const;
-  void prepare_dp_ep_padding(const ModelParamsView& params) const;
+  void prepare_dp_ep_padding(ModelParams& params) const;
 #endif
 
   // False on composites where only leaf workers consume parallel metadata.
@@ -335,12 +335,12 @@ class WorkerImpl {
                                      const torch::Tensor& hidden_states) const;
   ModelOutput forward_model(const torch::Tensor& tokens,
                             const torch::Tensor& positions,
-                            ModelParamsView& params);
+                            ModelParams& params);
 
   // Prepare (reset/restore/direct-read) the recurrent slots on the caller's
   // current stream. Overlap callers must use compute_stream_ after the
   // preceding forward.
-  void prepare_linear_state_cache(const ModelParamsView& params);
+  void prepare_linear_state_cache(ModelParams& params);
 
   void init_hierarchy_kv_transfer(
       const KVCacheShape& kv_cache_shape,
@@ -384,7 +384,7 @@ class WorkerImpl {
       const ForwardInput& input);
   void prepare_dummy_input(ForwardInput& input);
 #if defined(USE_NPU)
-  void prepare_mla_prefixcache_inputs(const ModelParamsView& input_params);
+  void prepare_mla_prefixcache_inputs(ModelParams& input_params);
 #endif
 
  protected:

@@ -28,7 +28,7 @@ limitations under the License.
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/model/dit_model_output.h"
 #include "core/framework/model/dit_model_params.h"
-#include "core/framework/model/model_params_view.h"
+#include "core/framework/model/model_params.h"
 #include "core/framework/model/seq_lens.h"
 #include "core/framework/model_context/model_context.h"
 #include "core/framework/model_loader/dit_model_loader.h"
@@ -358,14 +358,14 @@ class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
         tokens.eq(context_.get_model_args("text_encoder").image_token_id());
     if (image_mask.sum().item<int64_t>() == 0) {
       params.embedding.input_embedding =
-          text_encoder_->get_input_embeddings(tokens, ModelParamsView(params));
+          text_encoder_->get_input_embeddings(tokens, params);
       return params;
     }
 
     ModelParams mm_params(/*is_multimodal=*/true);
     mm_params.multimodal->mm_data = MMBatchData::to(mm_batch, tokens.device());
     MMDict multimodal_embeds =
-        text_encoder_->get_multimodal_embeddings(ModelParamsView(mm_params));
+        text_encoder_->get_multimodal_embeddings(mm_params);
 
     auto image_embedding_value = multimodal_embeds.find("image|embedding");
     CHECK(image_embedding_value != multimodal_embeds.end())
@@ -388,7 +388,7 @@ class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
     params.multimodal->mm_data = MMBatchData(MMType::IMAGE, embedding_data);
 
     params.embedding.input_embedding =
-        text_encoder_->get_input_embeddings(tokens, ModelParamsView(params));
+        text_encoder_->get_input_embeddings(tokens, params);
     return params;
   }
 #endif
@@ -631,10 +631,8 @@ class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
 #if defined(USE_DCU)
     input_params.graph.use_dense_flash_attention = true;
 #endif
-    auto model_output = text_encoder_->forward(tokens_flat,
-                                               positions_packed,
-                                               kv_caches,
-                                               ModelParamsView(input_params));
+    auto model_output = text_encoder_->forward(
+        tokens_flat, positions_packed, kv_caches, input_params);
     torch::Tensor hidden_states_flat = model_output.hidden_states;
     int64_t hidden_size = hidden_states_flat.size(-1);
     torch::Tensor padded_hidden_states_flat =

@@ -535,7 +535,7 @@ class LongCatImageEditPipelineImpl : public torch::nn::Module {
     ModelParams input_params = build_longcat_input_params(
         tokens_flat, positions_2d, attention_mask, mm_batch);
     auto model_output = text_encoder_->forward(
-        tokens_flat, positions_2d, kv_caches, ModelParamsView(input_params));
+        tokens_flat, positions_2d, kv_caches, input_params);
     torch::Tensor hidden_states_flat = model_output.hidden_states;
 
     int64_t hidden_size = hidden_states_flat.size(-1);
@@ -801,11 +801,10 @@ class LongCatImageEditPipelineImpl : public torch::nn::Module {
     // (may be needed by multimodal processing)
     params.attn_metadata = std::make_shared<layer::AttentionMetadata>(
         layer::AttentionMetadataBuilder::build(
-            ModelParamsView(params),
-            context_.get_model_args("text_encoder").enable_mla()));
+            params, context_.get_model_args("text_encoder").enable_mla()));
     params.attn_metadata->is_causal = true;
     params.embedding.input_embedding =
-        text_encoder_->get_input_embeddings(tokens, ModelParamsView(params));
+        text_encoder_->get_input_embeddings(tokens, params);
     if (attention_mask.defined() && attention_mask.size(0) > 0) {
       params.graph.attn_mask = attention_mask.view({-1}).to(torch::kFloat32);
     }

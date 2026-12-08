@@ -30,7 +30,7 @@ limitations under the License.
 #include "core/kv_cache/events/kv_cache_event_publisher.h"
 #include "core/kv_cache/layout/static_kv_layout.h"
 #include "core/kv_cache/storage/vmm_kv_page_allocator.h"
-#include "framework/model/model_params_view.h"
+#include "framework/model/model_params.h"
 #include "util/utils.h"
 
 namespace xllm {

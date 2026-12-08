@@ -50,8 +50,8 @@ class DeepseekV32ModelImpl : public DeepseekV2ModelImpl {
   ModelOutput forward(const torch::Tensor& tokens,
                       const torch::Tensor& positions,
                       std::vector<KVCache>& kv_caches,
-                      const ModelParamsView& input_params) {
-    ModelParamsView modified_input_params = input_params.clone();
+                      const ModelParams& input_params) {
+    ModelParams modified_input_params = input_params.clone();
     if (!modified_input_params.attn_metadata) {
       modified_input_params.attn_metadata =
           std::make_shared<layer::AttentionMetadata>(

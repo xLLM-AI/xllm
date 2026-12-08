@@ -89,8 +89,7 @@ inline bool is_aligned_for_cuda_zero_copy(const void* ptr) {
 }
 
 // Domain values are stable across the forward-input migrations.
-// TOKEN selects either token domain when reading; it is never written.
-enum class PackedInputDomain : uint8_t { TOKEN = 0, LLM = 1, VLM = 2, DIT = 4 };
+enum class PackedInputDomain : uint8_t { LLM = 1, VLM = 2, DIT = 4 };
 
 PackedInputDomain packed_input_domain(const ForwardInput& input) {
   return input.has_multimodal() ? PackedInputDomain::VLM
@@ -112,7 +111,6 @@ struct RawInputLayoutHeader final {
 // allocating pinned or device buffers.
 bool read_input_layout(const char* payload,
                        uint64_t payload_size,
-                       PackedInputDomain expected_domain,
                        RawInputLayoutHeader& layout) {
   if (payload_size < kPackedInputHeaderBytes ||
       payload_size >
@@ -139,10 +137,9 @@ bool read_input_layout(const char* payload,
     read(flags);
     read(layout.header_bytes);
     if (version != kPackedInputSchemaVersion ||
-        (expected_domain == PackedInputDomain::TOKEN
-             ? domain != static_cast<uint8_t>(PackedInputDomain::LLM) &&
-                   domain != static_cast<uint8_t>(PackedInputDomain::VLM)
-             : domain != static_cast<uint8_t>(expected_domain)) ||
+        (domain != static_cast<uint8_t>(PackedInputDomain::LLM) &&
+         domain != static_cast<uint8_t>(PackedInputDomain::VLM) &&
+         domain != static_cast<uint8_t>(PackedInputDomain::DIT)) ||
         flags != 0 || layout.header_bytes != kPackedInputHeaderBytes) {
       return false;
     }
@@ -162,6 +159,14 @@ bool read_input_layout(const char* payload,
     return false;
   }
   return true;
+}
+
+bool read_token_input_layout(const char* payload,
+                             uint64_t payload_size,
+                             RawInputLayoutHeader& layout) {
+  return read_input_layout(payload, payload_size, layout) &&
+         (layout.domain == PackedInputDomain::LLM ||
+          layout.domain == PackedInputDomain::VLM);
 }
 
 struct RawInputSectionCursor final {
@@ -2094,8 +2099,8 @@ bool deserialize_dit_input_payload(const char* payload,
                                    uint64_t payload_size,
                                    DiTForwardInput& input) {
   RawInputLayoutHeader layout;
-  if (!read_input_layout(
-          payload, payload_size, PackedInputDomain::DIT, layout)) {
+  if (!read_input_layout(payload, payload_size, layout) ||
+      layout.domain != PackedInputDomain::DIT) {
     return false;
   }
   DiTDescriptorValidator validator(payload + layout.header_bytes,
@@ -2238,8 +2243,7 @@ inline void deserialize_forward_input_payload(
     bool materialize_device_buffer = true) {
   const char* payload_base = buffer;
   RawInputLayoutHeader layout;
-  CHECK(read_input_layout(
-      payload_base, buffer_size, PackedInputDomain::TOKEN, layout))
+  CHECK(read_token_input_layout(payload_base, buffer_size, layout))
       << "Invalid token input domain, schema, or layout";
   buffer = payload_base + layout.header_bytes;
 
@@ -2513,8 +2517,7 @@ bool packed_proto_to_forward_input_impl(
     header_data = header;
   }
   RawInputLayoutHeader layout;
-  if (!read_input_layout(
-          header_data, payload_size, PackedInputDomain::TOKEN, layout)) {
+  if (!read_token_input_layout(header_data, payload_size, layout)) {
     return false;
   }
   if (packed_forward_input.has_sample_count() &&
@@ -3136,10 +3139,9 @@ bool unpack_native_input_host_buffer(const ForwardInput& input,
   }
 
   RawInputLayoutHeader layout;
-  if (!read_input_layout(
+  if (!read_token_input_layout(
           static_cast<const char*>(input.runtime.input_host_buffer.data_ptr()),
           input.runtime.input_host_buffer.numel(),
-          PackedInputDomain::TOKEN,
           layout)) {
     return false;
   }
@@ -3399,8 +3401,7 @@ bool PackedForwardCodec::read_token_input(
     return false;
   }
   RawInputLayoutHeader layout;
-  if (!read_input_layout(
-          data_ptr, total_size, PackedInputDomain::TOKEN, layout)) {
+  if (!read_token_input_layout(data_ptr, total_size, layout)) {
     return false;
   }
   bool materialize_device_buffer = false;

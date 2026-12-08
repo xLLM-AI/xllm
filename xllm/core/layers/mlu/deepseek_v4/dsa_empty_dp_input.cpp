@@ -19,11 +19,11 @@ limitations under the License.
 #include <cstdint>
 
 #include "core/util/utils.h"
-#include "framework/model/model_params_view.h"
+#include "framework/model/model_params.h"
 
 namespace xllm::layer {
 
-void fill_dsv4_empty_dp_params(ModelParamsView& params,
+void fill_dsv4_empty_dp_params(ModelParams& params,
                                const std::vector<DSAGroupInfo>& group_infos,
                                int64_t sliding_window) {
   int64_t dummy_kv_len = std::max<int64_t>(sliding_window, /*b=*/1);

@@ -89,7 +89,7 @@ class QWen3ModelImpl : public LlmModelImplBase<layer::Qwen3DecoderLayer> {
   ModelOutput forward(torch::Tensor tokens,
                       torch::Tensor positions,
                       std::vector<KVCache>& kv_caches,
-                      const ModelParamsView& input_params) override {
+                      const ModelParams& input_params) override {
     auto local_params = input_params.clone();
     if (tokens.numel() == 0) {
       tokens = torch::tensor({1}).to(torch::kInt32).to(tokens.device());
@@ -134,7 +134,7 @@ class QWen3ModelImpl : public LlmModelImplBase<layer::Qwen3DecoderLayer> {
       }
 
       if (local_params.has_multimodal()) {
-        const auto& deep_stacks = local_params.multimodal().deep_stacks;
+        const auto& deep_stacks = local_params.multimodal->deep_stacks;
         if (i < deep_stacks.size()) {
           h = h + deep_stacks[i];
         }

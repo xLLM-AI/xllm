@@ -26,14 +26,14 @@ limitations under the License.
 
 namespace xllm {
 
-GraphExecutionInput::GraphExecutionInput(const ModelParamsView& source)
+GraphExecutionInput::GraphExecutionInput(const ModelParams& source)
     : source_(source) {}
 
-const ModelParamsView& GraphExecutionInput::params() const {
+const ModelParams& GraphExecutionInput::params() const {
   return owned_params_ ? *owned_params_ : source_;
 }
 
-ModelParamsView& GraphExecutionInput::mutable_params() {
+ModelParams& GraphExecutionInput::mutable_params() {
   if (!owned_params_) {
     owned_params_.emplace(source_.clone());
   }
@@ -53,7 +53,7 @@ void GraphExecutionInput::pad_dp_token_counts(int32_t token_count) {
   std::fill(padded_counts.begin(), padded_counts.end(), token_count);
 }
 
-void fill_persistent_graph_cu_seq_lens(const ModelParamsView& params,
+void fill_persistent_graph_cu_seq_lens(const ModelParams& params,
                                        int64_t actual_batch_size,
                                        int64_t actual_num_tokens,
                                        int64_t padded_num_tokens,
@@ -98,7 +98,7 @@ void validate_graph_attention_cache(const std::vector<KVCache>& kv_caches) {
 }
 
 std::shared_ptr<layer::AttentionMetadata> build_graph_attention_metadata(
-    const ModelParamsView& params,
+    const ModelParams& params,
     const ModelArgs& args) {
   const layer::AttentionMetadataBuildOptions build_options{.skip_cu_seq_lens =
                                                                true};

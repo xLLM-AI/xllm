@@ -26,7 +26,7 @@ limitations under the License.
 
 #include "common/macros.h"
 #include "common/metrics.h"
-#include "core/framework/model/model_params_view.h"
+#include "core/framework/model/model_params.h"
 #include "core/framework/sampling/sampler.h"
 #include "core/framework/speculative/draft_extend_input.h"
 #include "core/kv_cache/storage/kv_cache.h"
@@ -166,7 +166,7 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
     eplb_executor_->start_eplb_step(input.input_params.expert.eplb_info);
   }
   {
-    ModelParamsView params(input.input_params);
+    ModelParams& params = input.input_params;
     model_output = forward_model(input.token_ids, input.positions, params);
   }
 

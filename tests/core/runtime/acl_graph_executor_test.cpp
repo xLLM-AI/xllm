@@ -89,14 +89,13 @@ class AclGraphExecutorTestEnvironment : public ::testing::Environment {
 namespace xllm {
 
 TEST(DeepseekV4MetadataInputTest, KeepsOnlyDraftRegisteredBlockTables) {
-  ModelParams target_input_params_owner;
-  ModelParamsView target_input_params(target_input_params_owner);
+  ModelParams target_input_params;
   target_input_params.multi_block_tables = {
       torch::tensor({{10}}, torch::kInt32),
       torch::tensor({{20}}, torch::kInt32),
       torch::tensor({{30}}, torch::kInt32)};
 
-  ModelParamsView draft_input_params = target_input_params.clone();
+  ModelParams draft_input_params = target_input_params.clone();
   deepseek_v4_clamp_multi_block_tables(draft_input_params,
                                        /*registered_group_count=*/1);
 
@@ -108,7 +107,7 @@ TEST(DeepseekV4MetadataInputTest, KeepsOnlyDraftRegisteredBlockTables) {
 
 TEST(DeepseekV4MetadataInputTest, PreservesMatchingTargetBlockTables) {
   ModelParams input_params_owner;
-  ModelParamsView input_params(input_params_owner);
+  ModelParams& input_params = input_params_owner;
   input_params.multi_block_tables = {torch::tensor({{10}}, torch::kInt32),
                                      torch::tensor({{20}}, torch::kInt32),
                                      torch::tensor({{30}}, torch::kInt32)};
@@ -225,7 +224,7 @@ class SimpleCausalLM : public CausalLM {
   ModelOutput forward(const torch::Tensor& tokens,
                       const torch::Tensor& positions,
                       std::vector<KVCache>& kv_caches,
-                      const ModelParamsView& params) override {
+                      const ModelParams& params) override {
     ++forward_count_;
     last_forward_enabled_graph_ = params.enable_graph;
     last_forward_had_attn_metadata_ = params.attn_metadata != nullptr;
@@ -432,7 +431,7 @@ TEST_F(AclGraphExecutorTest, GraphSlotsUseInstanceDoubleBufferOption) {
   auto batch = CreateTestBatch();
   auto input = batch->prepare_forward_input(model_args_, nullptr);
   input = input.to(*device_, /*dtype=*/torch::kFloat32);
-  const ModelParamsView params(input.input_params);
+  ModelParams& params = input.input_params;
   const torch::Tensor eager_output =
       model_->forward(input.token_ids, input.positions, kv_caches_, params)
           .hidden_states.clone();
@@ -474,7 +473,7 @@ TEST_F(AclGraphExecutorTest, PreservesAuxHiddenStatesAcrossGraphReplay) {
   model_->return_aux_hidden_states_ = true;
   options_.enable_graph_aux_hidden_states(/*value=*/true);
 
-  const ModelParamsView params(forward_input.input_params);
+  ModelParams& params = forward_input.input_params;
   ModelOutput eager_output = model_->forward(
       forward_input.token_ids, forward_input.positions, kv_caches_, params);
   npu::AclGraphExecutorImpl graph_executor(
@@ -543,7 +542,7 @@ TEST(DeepseekV4ModelTest, ReturnsPreHcHiddenStatesForMtp) {
   const torch::Tensor positions =
       torch::zeros({1}, torch::dtype(torch::kInt).device(device));
   ModelParams input_params_owner;
-  ModelParamsView input_params(input_params_owner);
+  ModelParams& input_params = input_params_owner;
   input_params.meta.num_sequences = 1;
   input_params.embedding.input_embedding = pre_hc_hidden;
   input_params.attn_metadata = std::make_shared<layer::AttentionMetadata>();
@@ -604,7 +603,7 @@ TEST_F(AclGraphExecutorTest, DifferentBatchSizes) {
 
     auto forward_input = batch->prepare_forward_input(model_args_, nullptr);
     forward_input = forward_input.to(*device_, torch::kFloat32);
-    const ModelParamsView params(forward_input.input_params);
+    ModelParams& params = forward_input.input_params;
     const auto output = graph_executor.run(
         forward_input.token_ids, forward_input.positions, kv_caches_, params);
     if (double_buffer) {
@@ -625,10 +624,8 @@ TEST_F(AclGraphExecutorTest, DifferentBatchSizes) {
   const std::vector<size_t> replay_order = {2, 0, 1};
   for (size_t index : replay_order) {
     const ForwardInput& input = captured_inputs[index];
-    const auto output = graph_executor.run(input.token_ids,
-                                           input.positions,
-                                           kv_caches_,
-                                           ModelParamsView(input.input_params));
+    const auto output = graph_executor.run(
+        input.token_ids, input.positions, kv_caches_, input.input_params);
     EXPECT_TRUE(torch::allclose(output.hidden_states,
                                 captured_outputs[index],
                                 /*rtol=*/1e-5,
@@ -680,16 +677,14 @@ TEST_F(AclGraphExecutorTest, DecodeBatchSizeThresholdFallsBackToEager) {
   npu::AclGraphExecutorImpl graph_executor(
       model_.get(), model_args_, *device_, options_);
 
-  auto eager_out =
-      npu_executor->run({forward_input.token_ids},
-                        {forward_input.positions},
-                        kv_caches_,
-                        {ModelParamsView(forward_input.input_params)});
-  auto graph_out =
-      graph_executor.run({forward_input.token_ids},
-                         {forward_input.positions},
-                         kv_caches_,
-                         {ModelParamsView(forward_input.input_params)});
+  auto eager_out = npu_executor->run({forward_input.token_ids},
+                                     {forward_input.positions},
+                                     kv_caches_,
+                                     forward_input.input_params);
+  auto graph_out = graph_executor.run({forward_input.token_ids},
+                                      {forward_input.positions},
+                                      kv_caches_,
+                                      forward_input.input_params);
 
   EXPECT_EQ(graph_out.hidden_states.size(0),
             batch_size * (options_.num_speculative_tokens() + 1));
@@ -710,11 +705,10 @@ TEST_F(AclGraphExecutorTest, DecodeBatchSizeThresholdFallsBackToEager) {
   const double fallbacks_before =
       COUNTER_num_model_execution_total_eager.get_value();
   for (int32_t step = 0; step < 3; ++step) {
-    const ModelOutput output =
-        at_limit.run(forward_input.token_ids,
-                     forward_input.positions,
-                     kv_caches_,
-                     ModelParamsView(forward_input.input_params));
+    const ModelOutput output = at_limit.run(forward_input.token_ids,
+                                            forward_input.positions,
+                                            kv_caches_,
+                                            forward_input.input_params);
     EXPECT_TRUE(torch::allclose(eager_out.hidden_states,
                                 output.hidden_states,
                                 /*rtol=*/1e-5,
@@ -768,25 +762,22 @@ TEST_F(AclGraphExecutorTest, NoPaddingBucketCapturesOnlyForWarmup) {
   npu::AclGraphExecutorImpl graph_executor(
       model_.get(), model_args_, *device_, options_);
 
-  auto eager_out =
-      npu_executor->run({forward_input.token_ids},
-                        {forward_input.positions},
-                        kv_caches_,
-                        {ModelParamsView(forward_input.input_params)});
-  auto graph_out =
-      graph_executor.run({forward_input.token_ids},
-                         {forward_input.positions},
-                         kv_caches_,
-                         {ModelParamsView(forward_input.input_params)});
+  auto eager_out = npu_executor->run({forward_input.token_ids},
+                                     {forward_input.positions},
+                                     kv_caches_,
+                                     forward_input.input_params);
+  auto graph_out = graph_executor.run({forward_input.token_ids},
+                                      {forward_input.positions},
+                                      kv_caches_,
+                                      forward_input.input_params);
   EXPECT_FALSE(model_->last_forward_enabled_graph_);
   EXPECT_FALSE(model_->last_forward_had_attn_metadata_);
 
   forward_input.input_params.meta.is_graph_warmup = true;
-  auto warmup_graph_out =
-      graph_executor.run({forward_input.token_ids},
-                         {forward_input.positions},
-                         kv_caches_,
-                         {ModelParamsView(forward_input.input_params)});
+  auto warmup_graph_out = graph_executor.run({forward_input.token_ids},
+                                             {forward_input.positions},
+                                             kv_caches_,
+                                             forward_input.input_params);
 
   execution_config.enable_graph_mode_decode_no_padding(old_decode_no_padding);
   execution_config.acl_graph_decode_batch_size_limit(
@@ -813,7 +804,7 @@ TEST_F(AclGraphExecutorTest, MatchesEagerAcrossCaptureAndReplay) {
   auto batch = CreateTestBatch();
   auto input =
       batch->prepare_forward_input(model_args_).to(*device_, torch::kFloat32);
-  ModelParamsView params(input.input_params);
+  ModelParams& params = input.input_params;
   BaseExecutorImpl eager_executor(
       model_.get(), model_args_, *device_, options_);
   npu::AclGraphExecutorImpl graph_executor(
@@ -874,12 +865,12 @@ TEST_F(AclGraphExecutorTest, BatchInputCarriesLinearStateIds) {
   forward_input = forward_input.to(*device_, torch::kFloat32);
   npu::GraphPersistentParam persistent_param(model_args_, *device_, options_);
   const auto& cache = first_full_attention_cache(kv_caches_);
-  std::optional<ModelParamsView> params_for_capture =
+  std::optional<ModelParams> params_for_capture =
       persistent_param.update(forward_input.token_ids,
                               cache.get_k_cache(),
                               cache.get_v_cache(),
                               forward_input.positions,
-                              ModelParamsView(forward_input.input_params),
+                              forward_input.input_params,
                               /*padded_num_tokens=*/2,
                               /*return_capture_params=*/true);
   ASSERT_TRUE(params_for_capture.has_value());
@@ -915,7 +906,7 @@ TEST(AclGraphPersistentParamTest, PaddingUsesInstanceOptionsForLmHead) {
   npu::GraphPersistentParam exact_draft(args, device, exact_options);
 
   ModelParams params_owner;
-  ModelParamsView params(params_owner);
+  ModelParams& params = params_owner;
   params.meta.batch_forward_type = BatchForwardType::DECODE;
   params.meta.num_sequences = 3;
   params.attention.host.q_seq_lens = {1, 1, 1};
@@ -970,7 +961,7 @@ TEST(AclGraphPersistentParamTest, SpecVerifyMetadataUsesTokenCapacity) {
   const torch::Tensor tokens = torch::arange(kValidateRows, int_options);
   const torch::Tensor positions = torch::arange(kValidateRows, int_options);
   ModelParams params_owner;
-  ModelParamsView params(params_owner);
+  ModelParams& params = params_owner;
   params.meta.batch_forward_type = BatchForwardType::DECODE;
   params.meta.num_sequences = kValidateRows;
   params.attention.host.q_seq_lens.assign(kValidateRows, 1);
@@ -1035,7 +1026,7 @@ TEST_P(HybridSpecVerifyPaddingTest, MetadataCoversBucketPadding) {
   const torch::Tensor tokens = torch::arange(kActualNumTokens, int_options);
   const torch::Tensor positions = torch::arange(kActualNumTokens, int_options);
   ModelParams params_owner;
-  ModelParamsView params(params_owner);
+  ModelParams& params = params_owner;
   params.meta.batch_forward_type = BatchForwardType::DECODE;
   params.meta.num_sequences = kNumSequences;
   params.meta.q_max_seq_len = kSpecWidth;
@@ -1137,7 +1128,7 @@ TEST(AclGraphPersistentParamTest,
       /*is_hybrid_linear_attention=*/true);
 
   ModelParams params_owner;
-  ModelParamsView params(params_owner);
+  ModelParams& params = params_owner;
   params.meta.batch_forward_type = BatchForwardType::DECODE;
   params.meta.num_sequences = 1;
   params.meta.q_max_seq_len = kSpecWidth;
@@ -1359,7 +1350,7 @@ TEST(AclGraphPersistentParamTest, SpecVerifyGraphUpdateSupportsRuntimeBatch) {
       /*is_hybrid_linear_attention=*/true);
 
   ModelParams params_owner;
-  ModelParamsView params(params_owner);
+  ModelParams& params = params_owner;
   params.meta.batch_forward_type = BatchForwardType::DECODE;
   params.meta.num_sequences = kBatchSize;
   params.meta.q_max_seq_len = kSpecWidth;
@@ -1424,8 +1415,8 @@ TEST(AclGraphPersistentParamTest, SpecVerifyGraphUpdateSupportsRuntimeBatch) {
   params.graph.expanded_block_tables =
       expanded_block_tables_flat.view({kNumTokens, 2});
 
-  ModelParamsView detached_params = params.clone();
-  AttentionInputView detached_attention = detached_params.attention;
+  ModelParams detached_params = params.clone();
+  AttentionInput& detached_attention = detached_params.attention;
   ASSERT_TRUE(detached_attention.rebuild_device_buffer(device));
   EXPECT_NE(params.attention.attention_device_buffer.data_ptr(),
             detached_attention.attention_device_buffer.data_ptr());
@@ -1464,7 +1455,7 @@ TEST(AclGraphPersistentParamTest, DecodeUpdatesEplbMaskWithoutSpecAttention) {
       args, torch::Device(torch::kCPU), options);
 
   ModelParams params_owner;
-  ModelParamsView params(params_owner);
+  ModelParams& params = params_owner;
   params.meta.batch_forward_type = BatchForwardType::DECODE;
   params.meta.num_sequences = 2;
   params.attention.host.q_seq_lens = {1, 1};
@@ -1474,7 +1465,7 @@ TEST(AclGraphPersistentParamTest, DecodeUpdatesEplbMaskWithoutSpecAttention) {
   torch::Tensor tokens = torch::tensor({1, 2}, torch::kInt);
   torch::Tensor positions = torch::tensor({0, 1}, torch::kInt);
 
-  std::optional<ModelParamsView> capture_params =
+  std::optional<ModelParams> capture_params =
       persistent_params.update(tokens,
                                torch::Tensor(),
                                torch::Tensor(),
@@ -1522,7 +1513,7 @@ TEST(AclGraphPersistentParamTest, DecodePadsEachDpRankEplbMaskIndependently) {
       args, torch::Device(torch::kCPU), options);
 
   ModelParams params_owner;
-  ModelParamsView params(params_owner);
+  ModelParams& params = params_owner;
   params.meta.batch_forward_type = BatchForwardType::DECODE;
   params.meta.num_sequences = 3;
   params.attention.host.q_seq_lens = {1, 1, 1};
@@ -1533,7 +1524,7 @@ TEST(AclGraphPersistentParamTest, DecodePadsEachDpRankEplbMaskIndependently) {
   torch::Tensor tokens = torch::tensor({1, 2, 3}, torch::kInt);
   torch::Tensor positions = torch::tensor({0, 1, 2}, torch::kInt);
 
-  std::optional<ModelParamsView> capture_params =
+  std::optional<ModelParams> capture_params =
       persistent_params.update(tokens,
                                torch::Tensor(),
                                torch::Tensor(),
@@ -1568,18 +1559,16 @@ TEST_F(AclGraphExecutorTest, GraphExecutorUsesFirstFullAttentionKvCache) {
       LinearAttentionKVCacheTensors{conv_cache, ssm_cache});
   hybrid_kv_caches.emplace_back(KVCacheTensors{full_k, full_v});
 
-  auto eager_model_output =
-      model_->forward({forward_input.token_ids},
-                      {forward_input.positions},
-                      hybrid_kv_caches,
-                      {ModelParamsView(forward_input.input_params)});
+  auto eager_model_output = model_->forward({forward_input.token_ids},
+                                            {forward_input.positions},
+                                            hybrid_kv_caches,
+                                            forward_input.input_params);
   npu::AclGraphExecutorImpl graph_executor(
       model_.get(), model_args_, *device_, options_);
-  auto graph_model_output =
-      graph_executor.run({forward_input.token_ids},
-                         {forward_input.positions},
-                         hybrid_kv_caches,
-                         {ModelParamsView(forward_input.input_params)});
+  auto graph_model_output = graph_executor.run({forward_input.token_ids},
+                                               {forward_input.positions},
+                                               hybrid_kv_caches,
+                                               forward_input.input_params);
 
   EXPECT_TRUE(torch::allclose(eager_model_output.hidden_states,
                               graph_model_output.hidden_states,

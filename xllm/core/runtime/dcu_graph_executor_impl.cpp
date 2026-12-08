@@ -136,7 +136,7 @@ DcuGraphPersistentParam::DcuGraphPersistentParam(
 std::shared_ptr<layer::AttentionMetadata>
 DcuGraphPersistentParam::update_prefill_metadata(const torch::Tensor& tokens,
                                                  const torch::Tensor& positions,
-                                                 const ModelParamsView& params,
+                                                 const ModelParams& params,
                                                  uint32_t padded_num_tokens) {
   auto attn_metadata = build_graph_attention_metadata(params, args_);
   const uint32_t padding_needed =
@@ -217,10 +217,10 @@ DcuGraphPersistentParam::update_prefill_metadata(const torch::Tensor& tokens,
   return attn_metadata;
 }
 
-ModelParamsView DcuGraphPersistentParam::init_prefill_params(
+ModelParams DcuGraphPersistentParam::init_prefill_params(
     const torch::Tensor& tokens,
     const torch::Tensor& positions,
-    const ModelParamsView& params,
+    const ModelParams& params,
     uint32_t padded_num_tokens) {
   auto attn_metadata =
       update_prefill_metadata(tokens, positions, params, padded_num_tokens);
@@ -250,7 +250,7 @@ ModelParamsView DcuGraphPersistentParam::init_prefill_params(
 uint32_t DcuGraphPersistentParam::copy_input_buffers(
     const torch::Tensor& tokens,
     const torch::Tensor& positions,
-    const ModelParamsView& params,
+    const ModelParams& params,
     uint32_t padded_num_tokens) {
   const uint32_t actual_num_tokens =
       static_cast<uint32_t>(tokens.size(/*dim=*/0));
@@ -315,7 +315,7 @@ uint32_t DcuGraphPersistentParam::copy_input_buffers(
 void DcuGraphPersistentParam::update_decode_input_buffer(
     const torch::Tensor& tokens,
     const torch::Tensor& positions,
-    const ModelParamsView& params,
+    const ModelParams& params,
     uint32_t padded_num_tokens) {
   const uint32_t padding_needed =
       copy_input_buffers(tokens, positions, params, padded_num_tokens);
@@ -338,10 +338,10 @@ void DcuGraphPersistentParam::update_decode_input_buffer(
                  kv_seq_lens_);
 }
 
-ModelParamsView DcuGraphPersistentParam::init_decode_params(
+ModelParams DcuGraphPersistentParam::init_decode_params(
     const torch::Tensor& tokens,
     const torch::Tensor& positions,
-    const ModelParamsView& params,
+    const ModelParams& params,
     uint32_t padded_num_tokens,
     uint32_t graph_max_seq_len) {
   update_decode_input_buffer(tokens, positions, params, padded_num_tokens);
@@ -449,7 +449,7 @@ void DcuGraph::capture(CausalLM* model,
                        const runtime::Options& options,
                        const torch::Tensor& tokens,
                        const torch::Tensor& positions,
-                       const ModelParamsView& params,
+                       const ModelParams& params,
                        std::vector<KVCache>& kv_cache,
                        uint32_t bucket_num_tokens,
                        const at::hip::MempoolId_t& pool,
@@ -545,7 +545,7 @@ void DcuGraph::capture(CausalLM* model,
 
 torch::Tensor DcuGraph::replay(const torch::Tensor& tokens,
                                const torch::Tensor& positions,
-                               const ModelParamsView& params) {
+                               const ModelParams& params) {
   const uint32_t actual_num_tokens =
       static_cast<uint32_t>(tokens.size(/*dim=*/0));
 
@@ -662,7 +662,7 @@ DcuStream DcuGraphExecutorImpl::get_capture_stream(
 ModelOutput DcuGraphExecutorImpl::run(const torch::Tensor& tokens,
                                       const torch::Tensor& positions,
                                       std::vector<KVCache>& kv_caches,
-                                      const ModelParamsView& params) {
+                                      ModelParams& params) {
   const bool is_prefill = params.meta.batch_forward_type.is_prefill();
   const bool is_decode = params.meta.batch_forward_type.is_decode() &&
                          params.meta.q_max_seq_len <= 1;

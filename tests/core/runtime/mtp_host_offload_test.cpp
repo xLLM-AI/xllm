@@ -26,7 +26,7 @@ limitations under the License.
 
 #include "core/framework/model/causal_lm.h"
 #include "core/framework/model/model_args.h"
-#include "core/framework/model/model_params_view.h"
+#include "core/framework/model/model_params.h"
 #include "core/framework/model_loader/model_loader.h"
 #include "core/framework/parallel_state/parallel_args.h"
 #include "core/kv_cache/layout/kv_cache_capacity.h"
@@ -138,7 +138,7 @@ class CacheAllocationModel final : public CausalLM {
   ModelOutput forward(const torch::Tensor& /*tokens*/,
                       const torch::Tensor& /*positions*/,
                       std::vector<KVCache>& /*kv_caches*/,
-                      const ModelParamsView& /*parameters*/) override {
+                      const ModelParams& /*parameters*/) override {
     ADD_FAILURE() << "Cache allocation must not execute the model.";
     return {};
   }

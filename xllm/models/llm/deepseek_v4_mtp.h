@@ -62,10 +62,10 @@ class DeepseekV4MultiTokenPredictorLayerImpl
                         torch::Tensor positions,
                         layer::AttentionMetadata& attn_metadata,
                         KVCache& kv_cache,
-                        const ModelParamsView& input_params,
+                        const ModelParams& input_params,
                         torch::Tensor tokens,
                         torch::Tensor* aux_hidden_states) {
-    ModelParamsView modified_input_params = input_params.clone();
+    ModelParams modified_input_params = input_params.clone();
     modified_input_params.embedding.input_embedding = previous_hidden_states;
     std::optional<torch::Tensor> residual;
     return MtpDecoderLayerImplBase<layer::DeepseekV4DecoderLayer>::forward(
@@ -190,7 +190,7 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
   ModelOutput forward(torch::Tensor tokens,
                       torch::Tensor positions,
                       std::vector<KVCache>& kv_caches,
-                      const ModelParamsView& input_params) {
+                      const ModelParams& input_params) {
     torch::NoGradGuard no_grad;
 
     const bool acl_graph_forward = deepseek_v4_uses_acl_graph(input_params);
@@ -381,7 +381,7 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
 
   void prepare_graph_forward_metadata(ModelGraphMetadataState* state,
                                       const torch::Tensor& positions,
-                                      ModelParamsView& input_params) {
+                                      ModelParams& input_params) {
     auto* dsa_state = dynamic_cast<DeepseekV4GraphMetadataState*>(state);
     CHECK(dsa_state != nullptr)
         << "[DeepseekV4Mtp] received incompatible graph metadata state";
@@ -460,7 +460,7 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
     }
   }
 
-  void fill_empty_dp_rank_input_params(ModelParamsView& params) const {
+  void fill_empty_dp_rank_input_params(ModelParams& params) const {
     auto cpu_int_options = torch::TensorOptions()
                                .dtype(torch::kInt32)
                                .device(torch::kCPU)
@@ -501,7 +501,7 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
 
   std::shared_ptr<layer::AttentionMetadata>
   build_attention_metadata_for_forward(const torch::Tensor& positions,
-                                       const ModelParamsView& input_params) {
+                                       const ModelParams& input_params) {
     auto modified_input_params = input_params.clone();
     auto& dp_token_nums = modified_input_params.parallel.dp_global_token_nums;
     std::replace(dp_token_nums.begin(), dp_token_nums.end(), 0, 1);
@@ -518,7 +518,7 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
 
   void prepare_for_forward(layer::AttentionMetadata& attn_metadata,
                            const torch::Device& runtime_device,
-                           const ModelParamsView& input_params,
+                           const ModelParams& input_params,
                            bool pack_metadata = true,
                            bool build_rope = true) const {
     CHECK(attn_metadata.dsa_metadata)
@@ -552,7 +552,7 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
   // the kv extent has to shrink even though the replica is full.
   void rebuild_cp_local_query_metadata(
       layer::DSAMetadata& dsa,
-      ModelParamsView& params,
+      ModelParams& params,
       layer::v4_cp::DeepseekV4CpContext& cp_ctx) const {
     build_dcp_local_seq_lens(dsa, params, cp_ctx, device_);
 
@@ -581,7 +581,7 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
   }
 
   void build_precomputed_metadata(layer::DSAMetadata& dsa,
-                                  const ModelParamsView& params) const {
+                                  const ModelParams& params) const {
     const bool is_prefill = params.meta.q_max_seq_len > 1;
     layer::build_deepseek_v4_sparse_metadata(
         dsa, model_args_, dp_local_tp_size_, is_prefill);
@@ -689,7 +689,7 @@ class DeepseekV4MtpForCausalLMImpl final
 
   void prepare_graph_forward_metadata(ModelGraphMetadataState* state,
                                       const torch::Tensor& positions,
-                                      ModelParamsView& input_params) {
+                                      ModelParams& input_params) {
     this->model_->prepare_graph_forward_metadata(
         state, positions, input_params);
   }

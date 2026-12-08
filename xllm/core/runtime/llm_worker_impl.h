@@ -60,7 +60,7 @@ class LLMWorkerImpl : public WorkerImpl {
   bool write_context_kv(const torch::Tensor& target_hidden,
                         const torch::Tensor& positions,
                         const torch::Tensor& slots,
-                        const ModelParamsView& params);
+                        const ModelParams& params);
 
  protected:
   std::optional<ForwardOutput> step_for_schedule_overlap(

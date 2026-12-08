@@ -27,14 +27,14 @@ namespace xllm::mlu::model {
 // Keep captured device tensor addresses stable across graph replays.
 class Glm5NextGraphMetadataState final : public ModelGraphMetadataState {
  public:
-  void prepare(const torch::Tensor& positions, ModelParamsView& params);
+  void prepare(const torch::Tensor& positions, ModelParams& params);
 
  private:
   std::shared_ptr<layer::AttentionMetadata> metadata_;
 };
 
 inline void Glm5NextGraphMetadataState::prepare(const torch::Tensor& positions,
-                                                ModelParamsView& params) {
+                                                ModelParams& params) {
   const auto& attention = params.attention.device;
   const size_t graph_rows = attention.kv_seq_lens.numel();
   if (!params.embedding.linear_state_ids.empty() &&

@@ -26,7 +26,7 @@ limitations under the License.
 #include <vector>
 
 #include "framework/model/model_args.h"
-#include "framework/model/model_params_view.h"
+#include "framework/model/model_params.h"
 #include "framework/parallel_state/parallel_args.h"
 #include "framework/quantization/quant_args.h"
 #include "framework/state_dict/state_dict.h"
@@ -57,10 +57,9 @@ class DeepseekV4SparseMoEBlockTestPeer {
     block.enable_deep_ep_ = enable_deep_ep;
   }
 
-  static std::vector<int32_t> row_dp_tokens(
-      DeepseekV4SparseMoEBlockImpl& block,
-      int64_t hidden_rows,
-      const ModelParamsView& input_params) {
+  static std::vector<int32_t> row_dp_tokens(DeepseekV4SparseMoEBlockImpl& block,
+                                            int64_t hidden_rows,
+                                            const ModelParams& input_params) {
     return block.get_row_dp_tokens(hidden_rows, input_params);
   }
 };
@@ -281,8 +280,7 @@ TEST_F(DeepseekV4SparseMoEBlockTest, NeedGatherOnlyForDpEp) {
 TEST_F(DeepseekV4SparseMoEBlockTest, ConvertsModelTokensToRowTokens) {
   set_dp_ep_ctx(/*dp_size=*/2, /*with_dp_group=*/true);
   DeepseekV4SparseMoEBlock block = create_block();
-  ModelParams input_params_owner;
-  ModelParamsView input_params(input_params_owner);
+  ModelParams input_params;
   input_params.parallel.dp_global_token_nums = {3, 1};
 
   std::vector<int32_t> row_tokens =
@@ -304,10 +302,8 @@ TEST_F(DeepseekV4SparseMoEBlockTest, LoadStateDictAcceptsUnprefixedMoeKeys) {
   torch::Tensor expected = raw_moe->forward_experts(
       hidden_states, /*enable_all2all_communication=*/false, route);
   ModelParams input_params;
-  torch::Tensor actual = block->forward_selected(hidden_states,
-                                                 route.reduce_weight,
-                                                 route.expert_id,
-                                                 ModelParamsView(input_params));
+  torch::Tensor actual = block->forward_selected(
+      hidden_states, route.reduce_weight, route.expert_id, input_params);
 
   sync_dev();
   test::verify_tensor_close(actual, expected, 1e-3, 1e-4);
@@ -323,10 +319,8 @@ TEST_F(DeepseekV4SparseMoEBlockTest, SelectedRouteMergesSharedAndRouted) {
   torch::Tensor hidden_states = make_hidden({4, model_args_.hidden_size()});
   FusedMoEImpl::RouteInfo route = route_for(raw_moe, hidden_states);
   ModelParams input_params;
-  torch::Tensor actual = block->forward_selected(hidden_states,
-                                                 route.reduce_weight,
-                                                 route.expert_id,
-                                                 ModelParamsView(input_params));
+  torch::Tensor actual = block->forward_selected(
+      hidden_states, route.reduce_weight, route.expert_id, input_params);
   torch::Tensor expected = raw_moe->forward_experts(
       hidden_states, /*enable_all2all_communication=*/false, route);
 
@@ -352,7 +346,7 @@ TEST_F(DeepseekV4SparseMoEBlockTest, SelectedRouteRestores3DShape) {
 
   ModelParams input_params;
   torch::Tensor actual = block->forward_selected(
-      hidden_states, topk_weights, topk_ids, ModelParamsView(input_params));
+      hidden_states, topk_weights, topk_ids, input_params);
 
   sync_dev();
   EXPECT_EQ(actual.sizes(), hidden_states.sizes());
@@ -366,7 +360,7 @@ TEST_F(DeepseekV4SparseMoEBlockTest, SelectedRouteRejectsInvalidTopkShape) {
 
   ModelParams input_params;
   EXPECT_ANY_THROW(block->forward_selected(
-      hidden_states, topk_weights, topk_ids, ModelParamsView(input_params)));
+      hidden_states, topk_weights, topk_ids, input_params));
 }
 
 TEST_F(DeepseekV4SparseMoEBlockTest, SelectedRouteRequiresDpTokensForGather) {
@@ -377,10 +371,9 @@ TEST_F(DeepseekV4SparseMoEBlockTest, SelectedRouteRequiresDpTokensForGather) {
   torch::Tensor topk_ids = torch::zeros({2, 2}, options_.dtype(torch::kInt64));
 
   ModelParams input_params;
-  EXPECT_DEATH(
-      block->forward_selected(
-          hidden_states, topk_weights, topk_ids, ModelParamsView(input_params)),
-      "dp_global_token_nums is empty");
+  EXPECT_DEATH(block->forward_selected(
+                   hidden_states, topk_weights, topk_ids, input_params),
+               "dp_global_token_nums is empty");
 }
 
 }  // namespace layer

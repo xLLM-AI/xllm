@@ -95,7 +95,7 @@ class CompletionTestModel final : public CausalVLM {
   ModelOutput forward(const torch::Tensor& tokens,
                       const torch::Tensor& /*positions*/,
                       std::vector<KVCache>& /*kv_caches*/,
-                      const ModelParamsView& parameters) override {
+                      const ModelParams& parameters) override {
     observation_->forward_saw_sampling_history =
         observation_->sampling_params != nullptr &&
         observation_->sampling_params->prefix_tokens().defined();
@@ -140,11 +140,10 @@ class CompletionTestModel final : public CausalVLM {
 
   void update_expert_weight(int32_t /*layer_id*/) override {}
 
-  MMDict encode(const ModelParamsView& /*parameters*/) override { return {}; }
+  MMDict encode(const ModelParams& /*parameters*/) override { return {}; }
 
-  torch::Tensor get_input_embeddings(
-      const torch::Tensor& /*input_ids*/,
-      const ModelParamsView& /*input_params*/) override {
+  torch::Tensor get_input_embeddings(const torch::Tensor& /*input_ids*/,
+                                     ModelParams& /*input_params*/) override {
     return {};
   }
 
@@ -293,7 +292,7 @@ TEST(DFlashInputPaddingTest,
 
       worker.prepare_target_input(input);
       const auto metadata = layer::AttentionMetadataBuilder::build(
-          ModelParamsView(input.input_params), /*enable_mla=*/false);
+          input.input_params, /*enable_mla=*/false);
       EXPECT_EQ(input.input_params.meta.num_sequences, 0);
       EXPECT_EQ(input.token_ids.numel(), 8);
       EXPECT_TRUE(torch::all(metadata.slot_mapping == -1).item<bool>());

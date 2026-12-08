@@ -263,7 +263,7 @@ GraphPersistentParam::GraphPersistentParam(const ModelArgs& args,
       {graph_tokens_capacity}, kPaddingLinearStateId, int_tensor_options);
 }
 
-void GraphPersistentParam::bind_buffers(ModelParamsView& graph_params,
+void GraphPersistentParam::bind_buffers(ModelParams& graph_params,
                                         const GraphPlan& plan) {
   const GraphLayout& layout = plan.layout;
   const int64_t num_seqs =
@@ -298,8 +298,8 @@ void GraphPersistentParam::bind_buffers(ModelParamsView& graph_params,
 
 void GraphPersistentParam::update_input_buffer(const torch::Tensor& tokens,
                                                const torch::Tensor& positions,
-                                               const ModelParamsView& params,
-                                               ModelParamsView& graph_params,
+                                               const ModelParams& params,
+                                               ModelParams& graph_params,
                                                const GraphPlan& plan) {
   const GraphLayout& layout = plan.layout;
   const int64_t extra_rows = extra_rows_of(layout);
@@ -430,7 +430,7 @@ MluGraph::MluGraph(GraphPersistentParam* persistent_param, GraphPlan plan)
     : plan_(std::move(plan)), persistent_param_(persistent_param) {}
 
 void MluGraph::prepare_model_graph_metadata(CausalLM* model,
-                                            const ModelParamsView& params) {
+                                            const ModelParams& params) {
   if (!model->requires_graph_forward_metadata()) {
     return;
   }
@@ -441,9 +441,9 @@ void MluGraph::prepare_model_graph_metadata(CausalLM* model,
   GraphExecutionInput graph_input(params);
   graph_input.pad_dp_token_counts(
       static_cast<int32_t>(plan_.layout.padded_num_tokens));
-  ModelParamsView& graph_params = graph_input.mutable_params();
+  ModelParams& graph_params = graph_input.mutable_params();
   // Captured metadata must use bucket-shaped tensors.
-  const ModelParamsView& captured = params_.value();
+  const ModelParams& captured = params_.value();
   graph_params.attention.device.q_seq_lens =
       captured.attention.device.q_seq_lens;
   graph_params.attention.device.kv_seq_lens =
@@ -546,12 +546,12 @@ ModelOutput MluGraph::replay() {
 void MluGraph::update_input_buffer(CausalLM* model,
                                    const torch::Tensor& tokens,
                                    const torch::Tensor& positions,
-                                   const ModelParamsView& params,
+                                   const ModelParams& params,
                                    bool is_init) {
   if (is_init) {
     params_.emplace(params.to(persistent_param_->tokens_.device()));
 
-    ModelParamsView& graph_params = params_.value();
+    ModelParams& graph_params = params_.value();
     graph_params.enable_graph = true;
     graph_params.meta.num_sequences =
         plan_.layout.padded_num_tokens / plan_.layout.attention_row_query_len;
@@ -629,7 +629,7 @@ void MluGraphExecutorImpl::set_dp_process_group(ProcessGroup* group) {
 ModelOutput MluGraphExecutorImpl::run_eager(const torch::Tensor& tokens,
                                             const torch::Tensor& positions,
                                             std::vector<KVCache>& kv_caches,
-                                            const ModelParamsView& params) {
+                                            const ModelParams& params) {
   COUNTER_INC(num_model_execution_total_eager);
   ModelOutput result = model_->forward(tokens, positions, kv_caches, params);
   ModelOutput output =
@@ -699,7 +699,7 @@ void MluGraphExecutorImpl::log_memory_after_capture() {
 ModelOutput MluGraphExecutorImpl::run(const torch::Tensor& tokens,
                                       const torch::Tensor& positions,
                                       std::vector<KVCache>& kv_caches,
-                                      const ModelParamsView& params) {
+                                      ModelParams& params) {
   const int64_t actual_tokens = tokens.size(0);
   GraphDecision decision = planner_->plan(actual_tokens, params);
   const GraphPlan* plan = std::get_if<GraphPlan>(&decision);

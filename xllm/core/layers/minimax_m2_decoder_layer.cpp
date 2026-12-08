@@ -88,7 +88,7 @@ torch::Tensor MiniMaxM2DecoderLayerImpl::forward(
     torch::Tensor& positions,
     const AttentionMetadata& attn_metadata,
     KVCache& kv_cache,
-    const ModelParamsView& input_params) {
+    const ModelParams& input_params) {
   if (x.numel() == 0) {
     return moe_->forward(x, input_params);
   }

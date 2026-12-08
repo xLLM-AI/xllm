@@ -204,7 +204,7 @@ CudaGraphPersistentParam::CudaGraphPersistentParam(
 bool CudaGraphPersistentParam::can_use_llm_decode_fast_path(
     const torch::Tensor& tokens,
     const torch::Tensor& positions,
-    const ModelParamsView& params) const {
+    const ModelParams& params) const {
   if (!params.meta.batch_forward_type.is_decode() ||
       params.embedding.input_embedding.defined()) {
     return false;
@@ -225,7 +225,7 @@ bool CudaGraphPersistentParam::can_use_llm_decode_fast_path(
 void CudaGraphPersistentParam::update_llm_decode_metadata_fast_path(
     const torch::Tensor& tokens,
     const torch::Tensor& positions,
-    const ModelParamsView& params,
+    const ModelParams& params,
     uint32_t padded_num_tokens) {
   const int64_t actual_num_tokens = tokens.size(/*dim=*/0);
   const int64_t actual_batch_size = params.meta.num_sequences;
@@ -319,9 +319,9 @@ size_t CudaGraphPersistentParam::get_persistent_tensor_bytes() const {
 std::shared_ptr<layer::AttentionMetadata> CudaGraphPersistentParam::update(
     const torch::Tensor& tokens,
     const torch::Tensor& positions,
-    const ModelParamsView& params,
+    const ModelParams& params,
     uint32_t padded_num_tokens,
-    ModelParamsView* capture_params) {
+    ModelParams* capture_params) {
   const int64_t actual_batch_size = params.meta.num_sequences;
   CHECK_GE(actual_batch_size, 0);
   const bool use_llm_decode_fast_path =
@@ -644,7 +644,7 @@ bool CudaGraph::capture(CausalLM* model,
                         const runtime::Options& options,
                         const torch::Tensor& tokens,
                         const torch::Tensor& positions,
-                        const ModelParamsView& params,
+                        const ModelParams& params,
                         std::vector<KVCache>& kv_cache,
                         uint32_t bucket_num_tokens,
                         const at::cuda::MempoolId_t& pool,
@@ -795,7 +795,7 @@ bool CudaGraph::capture(CausalLM* model,
 ModelOutput CudaGraph::replay(const torch::Tensor& tokens,
                               const torch::Tensor& positions,
                               std::vector<KVCache>& kv_cache,
-                              const ModelParamsView& params) {
+                              const ModelParams& params) {
   const uint32_t actual_num_tokens = tokens.size(0);
   CHECK_LE(actual_num_tokens, padded_num_tokens_)
       << "num_tokens mismatch: expected <= " << padded_num_tokens_ << ", got "
@@ -1102,7 +1102,7 @@ ModelOutput CudaGraphExecutorImpl::attach_aux_hidden_states_if_needed(
 ModelOutput CudaGraphExecutorImpl::run(const torch::Tensor& tokens,
                                        const torch::Tensor& positions,
                                        std::vector<KVCache>& kv_caches,
-                                       const ModelParamsView& params) {
+                                       ModelParams& params) {
   const bool is_prefill = params.meta.batch_forward_type.is_prefill();
   const bool is_decode = params.meta.batch_forward_type.is_decode() &&
                          params.meta.q_max_seq_len <= 1;

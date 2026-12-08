@@ -129,7 +129,7 @@ SpeculativeWorkerImpl::SpeculativeWorkerImpl(const ParallelArgs& parallel_args,
         return;
       }
     }
-    impl_->prepare_dp_ep_padding(ModelParamsView(params));
+    impl_->prepare_dp_ep_padding(params);
 #endif
   };
   auto make_impl = [&]<typename BaseWorker>() {

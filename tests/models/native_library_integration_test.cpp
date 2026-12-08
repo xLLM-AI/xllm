@@ -52,7 +52,7 @@ TEST(NativeLibraryIntegrationTest, CreatesTheRegisteredExecutorSubclass) {
   const ModelOutput output = executor->run(tokens,
                                            /*positions=*/torch::Tensor{},
                                            kv_caches,
-                                           ModelParamsView(params));
+                                           params);
   EXPECT_TRUE(output.hidden_states.equal(tokens));
   EXPECT_TRUE(ExtensionRegistry::get_instance().has_implementation("custom",
                                                                    "executor"));

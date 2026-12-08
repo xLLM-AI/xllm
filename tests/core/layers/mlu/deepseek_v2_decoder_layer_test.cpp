@@ -26,7 +26,7 @@ limitations under the License.
 #include "core/framework/config/kv_cache_config.h"
 #include "core/kv_cache/storage/kv_cache.h"
 #include "framework/model/model_args.h"
-#include "framework/model/model_params_view.h"
+#include "framework/model/model_params.h"
 #include "framework/model_context/model_context.h"
 #include "framework/parallel_state/parallel_args.h"
 #include "framework/quantization/quant_args.h"
@@ -53,7 +53,7 @@ TEST(DeepseekV2DecoderLayerInterfaceTest, ForwardKeepsModelInputParamsConst) {
       torch::Tensor&,
       const AttentionMetadata&,
       KVCache&,
-      const ModelParamsView&,
+      const ModelParams&,
       const std::optional<torch::Tensor>&,
       DsaTopkRelay*);
 
@@ -68,7 +68,7 @@ TEST(DeepseekV2DecoderLayerInterfaceTest, MtpForwardExposesTypedStateOutput) {
       torch::Tensor&,
       const AttentionMetadata&,
       KVCache&,
-      const ModelParamsView&,
+      const ModelParams&,
       const std::optional<torch::Tensor>&,
       const std::optional<DsaTopkState>&,
       std::optional<DsaTopkState>&);
@@ -98,7 +98,7 @@ class DeepseekV2DecoderLayerTestPeer {
       DeepseekV2DecoderLayerImpl& decoder,
       torch::Tensor x,
       const torch::Tensor& residual,
-      const ModelParamsView& input_params,
+      const ModelParams& input_params,
       DeepseekV2AttentionImpl::PostAttnLayout attn_layout,
       bool need_dp_gather,
       bool enable_moe_all2all) {
@@ -111,7 +111,7 @@ class DeepseekV2DecoderLayerTestPeer {
   static torch::Tensor restore_ffn_output(DeepseekV2DecoderLayerImpl& decoder,
                                           torch::Tensor x,
                                           const Carrier& carrier,
-                                          const ModelParamsView& input_params) {
+                                          const ModelParams& input_params) {
     (void)input_params;
     return decoder.restore_ffn_output(x, carrier);
   }
@@ -766,9 +766,9 @@ class DeepseekV2DecoderLayerTest : public ::testing::Test {
     decoder->set_context_parallel_context(&cp_ctx_);
   }
 
-  ModelParamsView build_prefill_params(int64_t batch_size, int64_t seq_len) {
+  ModelParams build_prefill_params(int64_t batch_size, int64_t seq_len) {
     ModelParams input_params_owner;
-    ModelParamsView input_params(input_params_owner);
+    ModelParams& input_params = input_params_owner;
     input_params.meta.batch_forward_type = BatchForwardType::PREFILL;
     input_params.meta.num_sequences = batch_size;
     input_params.meta.q_max_seq_len = seq_len;
@@ -1074,7 +1074,7 @@ TEST_P(DeepseekV2DecoderCarrierTest,
   auto* tp_pg_raw = init_env(tc);
   auto decoder = make_decoder(/*layer_id=*/0);
   ModelParams input_params_owner;
-  ModelParamsView input_params(input_params_owner);
+  ModelParams& input_params = input_params_owner;
   input_params.parallel.dp_global_token_nums = tc.dp_global_token_nums;
   set_tp_full_tokens(tc);
 
@@ -1119,7 +1119,7 @@ TEST_F(DeepseekV2DecoderLayerTest, BuildPostAttnCarrierPackedLocal) {
   cp_pg_->set_allgather_outputs({expected_local_norm, remote_norm});
 
   ModelParams input_params_owner;
-  ModelParamsView input_params(input_params_owner);
+  ModelParams& input_params = input_params_owner;
   auto carrier = DeepseekV2DecoderLayerTestPeer::build_post_attn_carrier(
       *decoder,
       attn_out,
@@ -1140,7 +1140,7 @@ TEST_F(DeepseekV2DecoderLayerTest, BuildPostAttnCarrierPackedLocal) {
 TEST_F(DeepseekV2DecoderLayerTest, RestoreFfnOutputReplicated) {
   auto decoder = make_decoder(/*layer_id=*/0);
   ModelParams input_params_owner;
-  ModelParamsView input_params(input_params_owner);
+  ModelParams& input_params = input_params_owner;
 
   auto attn_out = torch::tensor(
       {{1.0f, 2.0f}, {3.0f, 4.0f}},
@@ -1187,7 +1187,7 @@ TEST_F(DeepseekV2DecoderLayerTest, RestoreFfnOutputPackedLocal) {
       std::vector<torch::Tensor>{expected_local_norm, remote_norm});
 
   ModelParams input_params_owner;
-  ModelParamsView input_params(input_params_owner);
+  ModelParams& input_params = input_params_owner;
   auto carrier = DeepseekV2DecoderLayerTestPeer::build_post_attn_carrier(
       *decoder,
       attn_out,
@@ -1365,7 +1365,7 @@ TEST_F(DeepseekV2DecoderLayerTest, ForwardMixedDpMoEReturnsLocalSlice) {
       torch::TensorOptions().dtype(torch::kInt32).device(options_.device()));
 
   ModelParams input_params_owner;
-  ModelParamsView input_params(input_params_owner);
+  ModelParams& input_params = input_params_owner;
   input_params.meta.batch_forward_type = BatchForwardType::PREFILL;
   input_params.meta.num_sequences = 2;
   input_params.meta.q_max_seq_len = 1;
@@ -1783,7 +1783,7 @@ TEST_F(DeepseekV2DecoderTopkShareTest,
   constexpr int64_t kSeqLen = 1;
   constexpr int64_t kBlockSize = 16;
   KVCacheConfig::get_instance().block_size(kBlockSize);
-  ModelParamsView input_params = build_prefill_params(kBatchSize, kSeqLen);
+  ModelParams input_params = build_prefill_params(kBatchSize, kSeqLen);
   input_params.meta.batch_forward_type = BatchForwardType::DECODE;
   AttentionMetadata attn_metadata =
       AttentionMetadataBuilder::build(input_params, /*enable_mla=*/true);

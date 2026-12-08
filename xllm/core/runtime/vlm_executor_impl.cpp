@@ -43,7 +43,7 @@ VlmExecutorImpl::VlmExecutorImpl(CausalLM* model,
   }
 }
 
-MMDict VlmExecutorImpl::encode(const ModelParamsView& params) {
+MMDict VlmExecutorImpl::encode(const ModelParams& params) {
   return model_->encode(params);
 }
 
@@ -59,9 +59,9 @@ void VlmExecutorImpl::clear_multimodal_cache() {
 ModelOutput VlmExecutorImpl::run(const torch::Tensor& tokens,
                                  const torch::Tensor& positions,
                                  std::vector<KVCache>& kv_caches,
-                                 const ModelParamsView& params) {
+                                 ModelParams& params) {
   torch::NoGradGuard no_grad;
-  auto& mm_data = params.multimodal().mm_data;
+  auto& mm_data = params.multimodal->mm_data;
 
   // Decode uses identical mRoPE rows and lets the graph embed persistent
   // tokens.
@@ -115,7 +115,7 @@ ModelOutput VlmExecutorImpl::run(const torch::Tensor& tokens,
 void VlmExecutorImpl::prepare_graph_input(const torch::Tensor& tokens,
                                           const torch::Tensor& positions,
                                           std::vector<KVCache>& kv_caches,
-                                          const ModelParamsView& params) {
+                                          const ModelParams& params) {
   // Decode-only double-buffer graph prewarm. A prefill-only graph executor
   // must not prewarm decode slots. The worker gates this on decode-phase input.
   if (llm_executor_ && options_.enable_graph()) {
