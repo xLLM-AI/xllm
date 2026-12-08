@@ -151,7 +151,7 @@ void Options::validate(std::string_view model_type) const {
     CHECK(!enable_kvcache_store() && host_blocks_factor() <= 1.0)
         << "DeepSeek-V4.1 does not support KV cache Store or host offload: "
            "restore for the grouped KV (C1/C2) is not implemented.";
-    if (KVCacheConfig::get_instance().uses_swa_bounded_replay(model_type)) {
+    if (KVCacheConfig::get_instance().enable_swa_bounded_replay()) {
       CHECK(is_python)
           << "DeepSeek-V4.1 SWA bounded replay requires the Python model.";
     }

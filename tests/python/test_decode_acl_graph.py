@@ -444,6 +444,7 @@ def test_fixed_draft_graph_uses_configured_width_without_reading_query_lengths(w
         max_model_len=16,
         num_decode_tokens_per_req=width + 1,
         private_swa_window=True,
+        fixed_dp_graph_layout=True,
     )
     table = torch.tensor([[2, 3], [5, 7]], dtype=torch.int32)
     metadata = _non_causal_metadata(table, width)
@@ -1509,8 +1510,7 @@ def test_fill_entry_refreshes_mega_moe_mask_in_place(dp_size: int, fixed_layout:
             )
             expected = [True] * 4 + [False] * 4
             if dp_size == 2:
-                active = remote_count if fixed_layout else max(1, remote_count)
-                expected += [True] * active + [False] * (8 - active)
+                expected += [True] * remote_count + [False] * (8 - remote_count)
             assert mask.tolist() == expected
             assert entry.static_metadata.mega_moe_token_mask.data_ptr() == data_ptr
 

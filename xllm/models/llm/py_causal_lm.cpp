@@ -27,7 +27,6 @@ limitations under the License.
 #include "core/framework/config/eplb_config.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/kernel_config.h"
-#include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/model/model_output.h"
@@ -165,7 +164,7 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
   const bool is_v41 = is_deepseek_v41_family(model_type);
   const bool is_deepseek_v4 = model_type == "deepseek_v4" || is_v41;
   const bool needs_decode_tp_group =
-      is_v41 && tp_size == 4 && context.enable_npu_python_graph();
+      is_v41 && tp_size == 4 && Platform::is_npu() && context.enable_graph();
 #if defined(USE_NPU)
   const bool enable_engram_host_offload =
       model_type == "deepseek_v41" && model_device.is_privateuseone() &&
@@ -260,8 +259,6 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
       context.num_decode_tokens_per_req();
   model_config["requires_kpool_tail_cache"] =
       uses_compressed_kpool_tail_cache(model_args);
-  model_config["enable_swa_bounded_replay"] =
-      KVCacheConfig::get_instance().uses_swa_bounded_replay(model_type);
   py::dict parallel_config;
   parallel_config["world_size"] = parallel_args.world_size();
   parallel_config["tp_size"] = tp_size;

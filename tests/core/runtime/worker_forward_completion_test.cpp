@@ -44,6 +44,7 @@ limitations under the License.
 #include "core/platform/device.h"
 #include "core/platform/npu/npu_layer_synchronizer.h"
 #include "core/runtime/dflash_worker_impl.h"
+#include "core/runtime/dspark_worker_impl.h"
 #include "core/runtime/llm_worker_impl.h"
 #include "core/runtime/vlm_worker_impl.h"
 #include "models/model_registry.h"
@@ -324,7 +325,19 @@ TEST(DFlashInputPaddingTest,
   }
 }
 
-TEST(DFlashInputPaddingTest, IdleV41TargetUsesPhysicalDecodeTokens) {
+}  // namespace
+
+class DSparkInputPaddingTest : public ::testing::Test {
+ protected:
+  static void prepare_target_input(DSparkWorkerImpl<LlmForwardInput>& worker,
+                                   ModelContext context,
+                                   LlmForwardInput& input) {
+    worker.impl_->context_ = std::move(context);
+    worker.prepare_target_input(input);
+  }
+};
+
+TEST_F(DSparkInputPaddingTest, IdleV41TargetUsesPhysicalDecodeTokens) {
   const torch::Device device(torch::kPrivateUse1, /*index=*/0);
   ParallelArgs parallel(
       /*rank=*/0, /*world_size=*/16, /*process_group=*/nullptr);
@@ -336,7 +349,7 @@ TEST(DFlashInputPaddingTest, IdleV41TargetUsesPhysicalDecodeTokens) {
       .speculative_algorithm("DSpark")
       .num_speculative_tokens(5)
       .block_size(128);
-  DFlashInputTestWorker<LlmForwardInput> worker(parallel, device, options);
+  DSparkWorkerImpl<LlmForwardInput> worker(parallel, device, options);
   ModelArgs args;
   args.model_type("deepseek_v41");
   ModelContext context(parallel,
@@ -345,13 +358,12 @@ TEST(DFlashInputPaddingTest, IdleV41TargetUsesPhysicalDecodeTokens) {
                        torch::TensorOptions().device(device),
                        /*num_speculative_tokens=*/5);
   context.set_model_impl("python");
-  context.set_enable_npu_python_graph(true);
-  worker.set_target_context(std::move(context));
+  context.set_enable_graph(true);
 
   LlmForwardInput input;
   input.input_params.meta.batch_forward_type = BatchForwardType::DECODE;
   input.input_params.parallel.dp_global_token_nums = {0, 6, 6, 6};
-  worker.prepare_target_input(input);
+  prepare_target_input(worker, std::move(context), input);
 
   const auto& batch = input.input_params.meta.execution_batch;
   EXPECT_TRUE(input.input_params.meta.batch_forward_type.is_decode());
@@ -367,6 +379,8 @@ TEST(DFlashInputPaddingTest, IdleV41TargetUsesPhysicalDecodeTokens) {
   EXPECT_EQ(metadata.slot_mapping.numel(), 6);
   EXPECT_TRUE(metadata.slot_mapping.eq(-1).all().item<bool>());
 }
+
+namespace {
 
 using CompletionCase = std::tuple<WorkerKind, ForwardCompletion, bool>;
 

@@ -17,12 +17,16 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <utility>
+#include <vector>
 
 #include "common/metrics.h"
 #include "core/common/types.h"
+#include "core/framework/config/model_config.h"
+#include "core/framework/model/model_type.h"
 #include "core/framework/sampling/sampler.h"
 #include "core/framework/sampling/sampling_params.h"
 #include "core/util/tensor_helper.h"
@@ -32,6 +36,77 @@ limitations under the License.
 #include "util/utils.h"
 
 namespace xllm {
+
+template <typename TargetInput>
+void DSparkWorkerImpl<TargetInput>::prepare_target_input(TargetInput& input) {
+#if defined(USE_NPU)
+  const bool idle_decode =
+      input.input_params.meta.num_sequences == 0 &&
+      input.input_params.meta.batch_forward_type.is_decode();
+  const auto& target_context = impl_->context_;
+  if (idle_decode && target_context.enable_graph() &&
+      ModelConfig::is_python_model_impl(target_context.get_model_impl()) &&
+      is_deepseek_v41_family(target_context.get_model_args().model_type()) &&
+      target_context.num_decode_tokens_per_req() > 1) {
+    const auto& parallel = target_context.get_parallel_args();
+    if (parallel.dp_size() > 1 || parallel.ep_size() > 1 ||
+        !parallel.mapping_data().empty()) {
+      // V4.1 verification uses physical token rows on the empty shard too.
+      build_dummy_forward_input(
+          input, target_context.num_decode_tokens_per_req(), target_context);
+    }
+    return;
+  }
+#endif
+  DFlashWorkerImpl<TargetInput>::prepare_target_input(input);
+}
+
+template <typename TargetInput>
+bool DSparkWorkerImpl<TargetInput>::uses_request_row_draft_kv() const {
+  return draft_impl_->context_.get_model_args().model_type() ==
+         kDeepseekV41DSparkModelType;
+}
+
+template <typename TargetInput>
+bool DSparkWorkerImpl<TargetInput>::prepare_context_kv_write(
+    const TargetInput& input,
+    torch::Tensor& hidden,
+    torch::Tensor& positions,
+    torch::Tensor& slots) const {
+  const auto& params = input.input_params;
+  const auto& replay_starts =
+      params.meta.execution_batch.swa_replay.decoder_starts;
+  if (replay_starts.empty() || params.meta.batch_forward_type.is_decode() ||
+      !uses_request_row_draft_kv()) {
+    return true;
+  }
+  const auto& query_lengths = params.attention.host.q_seq_lens;
+  const auto& kv_lengths = params.attention.host.kv_seq_lens;
+  CHECK_EQ(query_lengths.size(), replay_starts.size());
+  CHECK_EQ(kv_lengths.size(), replay_starts.size());
+  std::vector<int64_t> tail_rows;
+  tail_rows.reserve(positions.numel());
+  int64_t end = 0;
+  for (size_t seq = 0; seq < replay_starts.size(); ++seq) {
+    end += query_lengths[seq];
+    const int32_t keep =
+        std::clamp(kv_lengths[seq] - replay_starts[seq], 0, query_lengths[seq]);
+    for (int64_t row = end - keep; row < end; ++row) {
+      tail_rows.emplace_back(row);
+    }
+  }
+  CHECK_EQ(end, positions.numel());
+  if (tail_rows.empty()) {
+    return false;
+  }
+  if (tail_rows.size() != static_cast<size_t>(end)) {
+    const torch::Tensor rows = async_h2d_tensor(tail_rows, positions.device());
+    hidden = hidden.index_select(0, rows);
+    positions = positions.index_select(0, rows);
+    slots = slots.index_select(0, rows);
+  }
+  return true;
+}
 
 template <typename TargetInput>
 torch::Tensor DSparkWorkerImpl<TargetInput>::build_draft_logits_indices(

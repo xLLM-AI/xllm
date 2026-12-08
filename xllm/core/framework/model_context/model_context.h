@@ -132,11 +132,8 @@ class ModelContext {
     model_impl_ = model_impl;
   }
 
-  // Effective NPU backend for this worker. An eager worker has no backend.
-  bool enable_npu_python_graph() const { return enable_npu_python_graph_; }
-  void set_enable_npu_python_graph(bool enabled) {
-    enable_npu_python_graph_ = enabled;
-  }
+  bool enable_graph() const { return enable_graph_; }
+  void set_enable_graph(bool enabled) { enable_graph_ = enabled; }
 
   const std::string& get_extension_impl() const { return extension_impl_; }
   void set_extension_impl(std::string extension_impl) {
@@ -152,7 +149,7 @@ class ModelContext {
       model_id_;  // Model identifier for VirtualMemory multi-model support
   std::string model_path_;
   std::string model_impl_;
-  bool enable_npu_python_graph_ = false;
+  bool enable_graph_ = false;
   std::string extension_impl_;
   ModelArgs model_args_;
   int32_t num_speculative_tokens_ = 0;

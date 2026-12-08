@@ -248,9 +248,9 @@ def test_dspark_swa_context_graph_preserves_padding_and_matches_eager(
         max_batch=4,
         max_model_len=128,
         num_decode_tokens_per_req=4,
-        private_swa_window=True,
     )
     runner.bind_layer_caches(caches)
+    assert runner.captures_kv_writes
     runner._capture_kv_write_variants(SimpleNamespace(q_seq_lens=torch.ones(1, dtype=torch.int32)))
     for actual, expected in zip(caches, reference_caches, strict=True):
         torch.testing.assert_close(actual.swa, expected.swa, rtol=0, atol=0)

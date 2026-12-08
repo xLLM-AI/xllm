@@ -178,8 +178,8 @@ class DecodeAclGraphRunner(AclGraphRunner):
         self.max_model_len = max_model_len
         self.num_decode_tokens_per_req = num_decode_tokens_per_req
         self._private_swa_window = private_swa_window
-        self._fixed_dp_graph_layout = fixed_dp_graph_layout or self._private_swa_window
-        self.captures_kv_writes = False
+        self._fixed_dp_graph_layout = fixed_dp_graph_layout
+        self._graph_context_kv_writer: Callable[..., torch.Tensor] | None = None
         self._max_capture_tokens: int | None = getattr(model, "graph_capture_token_limit", None)
         self._enable_decode_no_padding = enable_graph_mode_decode_no_padding
         # New exact shapes can arrive while native input preparation copies
@@ -217,10 +217,17 @@ class DecodeAclGraphRunner(AclGraphRunner):
         # Compressed-tail signature is fixed after bind; cache it once instead
         # of rescanning every layer cache on each decode step.
         self._uses_compressed_kpool_tail = any(is_compact_kpool_tail(cache.kpool_tail) for cache in layer_caches)
-        self.captures_kv_writes = self._private_swa_window or (
-            all(cache.key is not None and cache.value is not None and cache.swa is None for cache in layer_caches)
+        self._graph_context_kv_writer = getattr(self.model, "write_context_kv_graph", None)
+        if (
+            self._graph_context_kv_writer is None
             and getattr(self.model, "context_projection_weight", None) is not None
-        )
+            and all(cache.key is not None and cache.value is not None and cache.swa is None for cache in layer_caches)
+        ):
+            self._graph_context_kv_writer = self.model.write_context_kv
+
+    @property
+    def captures_kv_writes(self) -> bool:
+        return self._graph_context_kv_writer is not None
 
     @torch.inference_mode()
     def _capture_kv_write_variants(self, metadata: AttentionMetadata) -> None:
@@ -231,11 +238,10 @@ class DecodeAclGraphRunner(AclGraphRunner):
         if not missing_rows:
             return
         weight = cast("torch.Tensor", self.model.context_projection_weight)
-        write_context_kv = cast("Callable[..., torch.Tensor]", self.model.write_context_kv)
+        write_context_kv = self._graph_context_kv_writer
+        assert write_context_kv is not None
 
         def write(entry: AclGraphEntry) -> torch.Tensor:
-            if self._private_swa_window:
-                return write_context_kv(*entry.static_tensor_inputs, self.layer_caches, None, graph_mode=True)
             return write_context_kv(*entry.static_tensor_inputs, self.layer_caches, None)
 
         caller_stream = torch.npu.current_stream(self.device)
@@ -1461,12 +1467,9 @@ class DecodeAclGraphRunner(AclGraphRunner):
         if static_metadata.mega_moe_token_mask is not None:
             if self.dp_size == 1:
                 counts = (0 if getattr(metadata, "is_dummy", False) else batch_size,)
-            elif self._fixed_dp_graph_layout:
-                # DP alignment gives empty ranks physical rows for attention.
-                # MegaMoE must not dispatch those rows to the experts.
-                counts = metadata.raw_dp_execution_token_counts
             else:
-                counts = metadata.dp_execution_token_counts
+                # Expert routing excludes the dummy rows added for attention collectives.
+                counts = metadata.raw_dp_execution_token_counts
             self._fill_mega_moe_token_mask(entry, counts)
         if decode_metadata is None:
             block_table = cast("torch.Tensor", metadata.block_table)

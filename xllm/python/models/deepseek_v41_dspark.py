@@ -80,6 +80,18 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
     def context_projection_weight(self) -> torch.Tensor:
         return self.main_proj.weight
 
+    def write_context_kv_graph(
+        self,
+        target_hidden: torch.Tensor,
+        positions: torch.Tensor,
+        cache_slots: torch.Tensor,
+        kv_caches: list[LayerCacheInput],
+        layer_synchronizer: LayerSynchronizer | None,
+    ) -> torch.Tensor | None:
+        return self.write_context_kv(
+            target_hidden, positions, cache_slots, kv_caches, layer_synchronizer, graph_mode=True
+        )
+
     def pack_context_wkv(self) -> None:
         projections = [layer.self_attn.kv_proj for layer in self.layers]
         if len(projections) <= 1 or not all(isinstance(proj, nn.Linear) for proj in projections):

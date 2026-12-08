@@ -40,6 +40,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/common/types.h"
+#include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/model_loader/hf_model_args.h"
 #include "core/framework/state_dict/safetensors/safetensors.h"
@@ -408,6 +409,9 @@ bool HFModelLoader::load_args(const std::string& backend,
   if (transform_model_args) {
     transform_model_args(args_, checkpoint_config);
   }
+  args_.enable_swa_bounded_replay(
+      args_.model_type() == "deepseek_v41" &&
+      KVCacheConfig::get_instance().enable_swa_bounded_replay());
 
   return true;
 }

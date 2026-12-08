@@ -70,98 +70,6 @@ _INDEXER_QUERY_TILE = 256
 _PARTIAL_ROPE_MAX_TOKENS = 4096
 
 
-def _sparse_flash_mla_metadata(
-    cu_seqlens_q: torch.Tensor,
-    seqused_kv: torch.Tensor,
-    seqused_cmp_kv: torch.Tensor | None,
-    cmp_residual_kv: torch.Tensor | None,
-    num_heads_q: int,
-    head_dim: int,
-    max_seqlen_q: int,
-    max_seqlen_kv: int,
-    max_seqlen_cmp_kv: int,
-    cmp_topk: int,
-    cmp_ratio: int,
-    window_size: int,
-    ori_topk_length: torch.Tensor | None = None,
-    ori_topk: int = 0,
-) -> torch.Tensor:
-    return mla.sparse_flash_mla_metadata(
-        num_heads_q,
-        1,
-        head_dim,
-        cu_seqlens_q=cu_seqlens_q,
-        seqused_ori_kv=seqused_kv,
-        seqused_cmp_kv=seqused_cmp_kv,
-        cmp_residual_kv=cmp_residual_kv,
-        ori_topk_length=ori_topk_length,
-        batch_size=seqused_kv.numel(),
-        max_seqlen_q=max_seqlen_q,
-        max_seqlen_ori_kv=max_seqlen_kv,
-        max_seqlen_cmp_kv=max_seqlen_cmp_kv,
-        ori_topk=ori_topk,
-        cmp_topk=cmp_topk,
-        cmp_ratio=cmp_ratio,
-        ori_mask_mode=0 if ori_topk else 4,
-        cmp_mask_mode=3 if cmp_ratio else 0,
-        ori_win_left=window_size - 1,
-        ori_win_right=0,
-        layout_q="TND",
-        layout_kv="PA_BBND",
-        has_ori_kv=True,
-        has_cmp_kv=bool(cmp_ratio),
-    )
-
-
-def _sparse_flash_mla(
-    q: torch.Tensor,
-    kv: torch.Tensor,
-    block_table: torch.Tensor,
-    cu_seqlens_q: torch.Tensor,
-    seqused_kv: torch.Tensor,
-    cmp_kv: torch.Tensor | None,
-    cmp_block_table: torch.Tensor | None,
-    cmp_indices: torch.Tensor | None,
-    seqused_cmp_kv: torch.Tensor | None,
-    cmp_residual_kv: torch.Tensor | None,
-    sinks: torch.Tensor | None,
-    metadata: torch.Tensor,
-    softmax_scale: float,
-    cmp_ratio: int,
-    window_size: int,
-    ori_sparse_indices: torch.Tensor | None = None,
-    ori_topk_length: torch.Tensor | None = None,
-) -> torch.Tensor:
-    if sinks is None:
-        # CANN A3 requires a sink tensor. -inf contributes no softmax mass.
-        sinks = torch.full((q.size(1),), -float("inf"), dtype=torch.float32, device=q.device)
-    output, _ = mla.sparse_flash_mla(
-        q,
-        ori_kv=kv,
-        cmp_kv=cmp_kv,
-        ori_sparse_indices=ori_sparse_indices,
-        cmp_sparse_indices=cmp_indices,
-        ori_block_table=block_table,
-        cmp_block_table=cmp_block_table,
-        cu_seqlens_q=cu_seqlens_q,
-        seqused_ori_kv=seqused_kv,
-        seqused_cmp_kv=seqused_cmp_kv,
-        cmp_residual_kv=cmp_residual_kv,
-        ori_topk_length=ori_topk_length,
-        sinks=sinks,
-        metadata=metadata,
-        softmax_scale=softmax_scale,
-        cmp_ratio=cmp_ratio,
-        ori_mask_mode=0 if ori_sparse_indices is not None else 4,
-        cmp_mask_mode=3 if cmp_ratio else 0,
-        ori_win_left=window_size - 1,
-        ori_win_right=0,
-        layout_q="TND",
-        layout_kv="PA_BBND",
-    )
-    return output
-
-
 @dataclass
 class _SwaGroupMetadata:
     slot_mapping: torch.Tensor
@@ -1107,7 +1015,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             max_kv_len = table.size(1) * cache.size(1) if dsa.is_acl_graph else dsa.max_seq_len
         cu_seqlens_q = dsa.actual_seq_lengths_query
         if shared.swa_metadata is None:
-            shared.swa_metadata = _sparse_flash_mla_metadata(
+            shared.swa_metadata = mla.sparse_swa_mla_metadata(
                 cu_seqlens_q,
                 seq_lens,
                 None,
@@ -1119,10 +1027,10 @@ class Csa2AttentionBackend(DsaAttentionBackend):
                 max_seqlen_cmp_kv=0,
                 cmp_topk=0,
                 cmp_ratio=0,
-                window_size=self.sliding_window,
+                sliding_window=self.sliding_window,
             )
         sinks = layer.attn_sink.float() if layer.attn_sink_loaded else None
-        output = _sparse_flash_mla(
+        output = mla.sparse_swa_mla(
             q,
             attention_kv,
             attention_table,
@@ -1137,7 +1045,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             metadata=shared.swa_metadata,
             softmax_scale=self.scale,
             cmp_ratio=0,
-            window_size=self.sliding_window,
+            sliding_window=self.sliding_window,
         )
         if packed_prefill:
             slots, kv = shared.last_swa_writes(slots, kv, cache.numel() // self.head_dim)
@@ -1172,7 +1080,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             # Current queries read their temporary KV alongside the committed ring.
             cache = q.new_empty((batch, block_table.size(1) * block_size, self.head_dim))
             topk_width = positions.size(-1)
-            tiling = _sparse_flash_mla_metadata(
+            tiling = mla.sparse_swa_mla_metadata(
                 dsa.actual_seq_lengths_query,
                 sequence_lengths,
                 None,
@@ -1193,7 +1101,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
 
         pack_private_swa(ring, kv, metadata.history_slots, metadata.cache)
         sinks = layer.attn_sink.float() if layer.attn_sink_loaded else None
-        return _sparse_flash_mla(
+        return mla.sparse_swa_mla(
             q,
             metadata.cache.view(-1, ring.size(1), 1, self.head_dim),
             metadata.block_table,
@@ -1243,7 +1151,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         cu_seqlens_q = dsa.actual_seq_lengths_query
         metadata = shared.compressed_mla_metadata.get(ratio)
         if metadata is None:
-            metadata = _sparse_flash_mla_metadata(
+            metadata = mla.sparse_swa_mla_metadata(
                 cu_seqlens_q,
                 swa_lens,
                 cmp_lens,
@@ -1259,7 +1167,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             )
             shared.compressed_mla_metadata[ratio] = metadata
         sinks = layer.attn_sink.float() if layer.attn_sink_loaded else None
-        return _sparse_flash_mla(
+        return mla.sparse_swa_mla(
             q,
             swa,
             swa_table,
