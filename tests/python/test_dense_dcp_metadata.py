@@ -73,12 +73,12 @@ def _metadata(slots: list[int]) -> SimpleNamespace:
         kv_cu_seq_lens=torch.arange(num_tokens + 1, dtype=torch.int32),
         q_cu_seq_lens=torch.arange(num_tokens + 1, dtype=torch.int32),
         linear_state_indices=None,
-        expanded_decode_metadata=None,
         multi_block_tables=(),
         new_cache_slots_host_values=list(range(num_tokens)),
         is_prefill=False,
         is_chunked_prefill=False,
         is_mixed=False,
+        max_query_len=1,
     )
 
 
@@ -111,7 +111,6 @@ def test_eager_runner_exposes_upstream_slots_without_copying() -> None:
         ("local_slot_mapping", torch.tensor([0.0, 1.0]), TypeError),
         ("kv_split_size", 4, RuntimeError),
         ("kv_split_rank", 0, RuntimeError),
-        ("expanded_decode_metadata", object(), NotImplementedError),
     ],
 )
 def test_builder_rejects_invalid_upstream_metadata_before_updating(
@@ -210,27 +209,30 @@ def test_graph_builder_rejects_prefill_before_mutating_buffers(field: str) -> No
     assert persistent.local_slot_mapping.tolist() == [-1, -1]
 
 
-def test_dummy_execution_token_does_not_require_a_logical_request() -> None:
+@pytest.mark.parametrize("query_width", [1, 4])
+def test_dummy_graph_keeps_request_width(query_width: int) -> None:
+    tokens = torch.zeros(query_width, dtype=torch.int32)
     batch = InputBatch.from_runtime(
-        torch.zeros(1, dtype=torch.int32),
-        torch.zeros(1, dtype=torch.int32),
+        tokens,
+        tokens,
         SimpleNamespace(
             num_reqs=0,
-            num_tokens=1,
+            num_tokens=query_width,
             num_scheduled_tokens=[],
             num_computed_tokens=[],
             query_start_loc=[0],
             is_prefilling=[],
         ),
     )
-    metadata = _metadata([-1])
+    metadata = _metadata([-1] * query_width)
+    metadata.max_query_len = query_width
+    metadata.block_table = metadata.block_table[:1]
     builder = _builder()
-    assert builder.build(batch, metadata).local_slot_mapping is metadata.local_slot_mapping
+    padded_tokens = torch.zeros(2 * query_width, dtype=torch.int32)
     padded_batch = batch.bind_graph_inputs(
-        torch.zeros(4, dtype=torch.int32),
-        torch.zeros(4, dtype=torch.int32),
-        torch.tensor([False, True, True, True]),
+        padded_tokens, padded_tokens, torch.arange(padded_tokens.numel()) >= query_width
     )
     persistent = builder.allocate_persistent(padded_batch, metadata)
     builder.update_persistent(persistent, padded_batch, metadata)
-    assert persistent.local_slot_mapping.tolist() == [-1] * 4
+    assert persistent.query_seq_ends == [query_width, 2 * query_width]
+    assert persistent.local_kv_lengths == [0, 0]

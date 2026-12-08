@@ -287,7 +287,7 @@ class KdaLinearAttentionMixin:
                 else:
                     cu_seqlens = torch.arange(num_seqs + 1, dtype=torch.int32, device=device)
             else:
-                cu_seqlens = torch.tensor([0, seq_len], dtype=torch.int32, device=device)
+                cu_seqlens = torch.arange(0, (num_seqs + 1) * seq_len, seq_len, dtype=torch.int32, device=device)
             # Plain decode hot path: fuse the safe-gate into the
             # kernel when the model handed a raw projection (``_gate_kwargs``
             # / ``g_raw_tnd``); else keep the python-materialized gate.
@@ -411,10 +411,8 @@ class KdaLinearAttentionMixin:
         if num_seqs == 0 or mixed_qkv.shape[0] != 1 or mixed_qkv.shape[2] % num_seqs:
             raise ValueError("KDA checkpoint decode requires uniform rows per sequence")
         rows_per_seq = mixed_qkv.shape[2] // num_seqs
-        if idx.numel() == mixed_qkv.shape[2]:
-            idx = idx.reshape(num_seqs, rows_per_seq)[:, 0].contiguous()
-        elif idx.numel() != num_seqs:
-            raise ValueError("KDA checkpoint decode requires state indices for each request or token")
+        if idx.numel() != num_seqs:
+            raise ValueError("KDA checkpoint decode requires one state index per request")
         in_graph = in_acl_graph()
         q_seq_lens_host = getattr(metadata, "q_seq_lens_host", None)
         if (

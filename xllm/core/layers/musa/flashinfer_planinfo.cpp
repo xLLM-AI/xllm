@@ -205,7 +205,7 @@ void update_chunked_prefill_plan_info(const AttentionMetadata& attn_meta,
         attn_meta.enable_cuda_graph,
         head_dim,
         head_dim,
-        /*causal=*/true,
+        /*causal=*/attn_meta.is_chunked_prefill() || attn_meta.is_causal,
         sliding_window,
         /*paged=*/true);
   } catch (const std::exception& e) {

@@ -120,7 +120,8 @@ void batch_chunked_prefill(const std::string& uri,
                            std::optional<torch::Tensor> qo_indptr,
                            const torch::Tensor& paged_kv_indptr_host,
                            const torch::Tensor& paged_kv_indices_host,
-                           const torch::Tensor& paged_kv_last_page_len_host) {
+                           const torch::Tensor& paged_kv_last_page_len_host,
+                           bool causal) {
   VLOG(kGraphExecutorLogVerboseLevel) << "plan_info: " << plan_info;
 
   // The mate FlashInfer FFI in this build requires CPU (kDLCPU) paged_kv
@@ -165,7 +166,7 @@ void batch_chunked_prefill(const std::string& uri,
       to_ffi_tensor(output),
       output_lse.has_value() ? to_ffi_tensor(output_lse.value())
                              : ffi::Optional<ffi::Tensor>(),
-      /*mask_mode_code=*/1,
+      /*mask_mode_code=*/causal ? 1 : 0,
       /*kv_layout_code=*/0,
       sliding_window - 1,
       support_pdl(),

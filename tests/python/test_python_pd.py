@@ -60,8 +60,6 @@ class _IndexHistory:
                 tail=self.kpool_tail,
                 tail_read_indices=torch.tensor([1], dtype=torch.int32, device=positions.device),
                 tail_write_indices=torch.tensor([1], dtype=torch.int32, device=positions.device),
-                query_lens=[1],
-                query_lens_device=torch.tensor([1], dtype=torch.int32, device=positions.device),
             ),
         )
 
@@ -116,7 +114,7 @@ def test_pd_kpool_decode_uses_transferred_history(prompt_length: int, graph_mode
         context = ForwardContext(
             attention_backend=history,
             device=torch.device("cpu"),
-            metadata=MagicMock(spec=AttentionMetadata),
+            metadata=MagicMock(spec=AttentionMetadata, q_seq_lens_host=torch.tensor([1])),
             layer_caches=[],
             execution_state=AclGraphExecutionState({}) if graph_mode else None,
         )

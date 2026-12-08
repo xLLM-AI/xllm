@@ -78,14 +78,13 @@ inline void append_indptr(std::vector<int32_t>& cumulative_lens,
 // length would read the zero-filled dummy block-table rows.
 inline void pad_uniform_decode_lens(std::vector<int32_t>& q_seq_lens,
                                     std::vector<int32_t>& kv_seq_lens,
-                                    size_t num_tokens_padded,
-                                    int32_t num_speculative_tokens) {
-  if (q_seq_lens.empty() && kv_seq_lens.empty()) {
+                                    size_t padded_requests) {
+  if (padded_requests == 0 || q_seq_lens.empty()) {
     return;
   }
-  q_seq_lens.resize(q_seq_lens.size() + num_tokens_padded,
-                    num_speculative_tokens + 1);
-  kv_seq_lens.resize(kv_seq_lens.size() + num_tokens_padded, /*value=*/0);
+  const int32_t query_width = q_seq_lens.front();
+  q_seq_lens.resize(q_seq_lens.size() + padded_requests, query_width);
+  kv_seq_lens.resize(kv_seq_lens.size() + padded_requests, /*value=*/0);
 }
 
 inline void fill_query_start_loc(const torch::Tensor& seq_lens,

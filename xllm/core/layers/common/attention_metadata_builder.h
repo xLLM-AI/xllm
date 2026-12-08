@@ -47,7 +47,7 @@ class AttentionMetadataBuilder {
                                            int64_t chunk_size);
 
   // Build convolution scheduling and chunk indices for linear attention.
-  static bool build_linear_prefill(AttentionMetadata& attn_metadata,
+  static void build_linear_prefill(AttentionMetadata& attn_metadata,
                                    int64_t block_size);
 
   // Build AttentionMetadata from ModelParams with default compute_dtype

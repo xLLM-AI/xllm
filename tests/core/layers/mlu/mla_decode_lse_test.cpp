@@ -74,7 +74,6 @@ TEST(MluMlaDecodeLseTest, ReturnsFloat32NaturalLogNormalizer) {
   metadata.slot_mapping = torch::full({1}, -1, int_options);
   metadata.max_seq_len = kContextLength;
   metadata.compute_dtype = "float";
-  metadata.batch_forward_type = BatchForwardType::DECODE;
   torch::Tensor unused_key = torch::empty({1, 1, kHeadSize}, options);
   torch::Tensor unused_value;
 
@@ -150,7 +149,6 @@ TEST(MluMlaDecodeLseTest, ArtificialShardMergeMatchesFullCacheDecode) {
     metadata.slot_mapping = torch::full({1}, -1, int_options);
     metadata.max_seq_len = context_length;
     metadata.compute_dtype = "float";
-    metadata.batch_forward_type = BatchForwardType::DECODE;
     torch::Tensor query_input = query.clone();
     torch::Tensor unused_key = torch::empty({1, 1, kHeadSize}, options);
     torch::Tensor unused_value;
@@ -223,7 +221,6 @@ TEST(MluMlaDecodeLseTest, SupportsInt8CacheAndUnequalBatchContexts) {
   metadata.slot_mapping = torch::full({kBatchSize}, -1, int_options);
   metadata.max_seq_len = 4;
   metadata.compute_dtype = "float";
-  metadata.batch_forward_type = BatchForwardType::DECODE;
   torch::Tensor unused_key = torch::empty({kBatchSize, 1, kHeadSize}, options);
   torch::Tensor unused_value;
 

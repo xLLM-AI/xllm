@@ -571,7 +571,6 @@ AttentionMetadata create_decode_metadata(const torch::TensorOptions& options) {
   metadata.max_seq_len = 1;
   metadata.total_kv_len = 1;
   metadata.compute_dtype = "half";
-  metadata.batch_forward_type = BatchForwardType::DECODE;
   return metadata;
 }
 
@@ -596,7 +595,6 @@ AttentionMetadata create_batch_decode_metadata(
   metadata.max_seq_len = 1;
   metadata.total_kv_len = batch_size;
   metadata.compute_dtype = "half";
-  metadata.batch_forward_type = BatchForwardType::DECODE;
   return metadata;
 }
 
@@ -613,7 +611,7 @@ AttentionMetadata create_prefill_metadata(const torch::TensorOptions& options,
   metadata.max_seq_len = seq_len;
   metadata.total_kv_len = seq_len;
   metadata.compute_dtype = "half";
-  metadata.batch_forward_type = BatchForwardType::PREFILL;
+  metadata.use_ragged_kv_ = true;
   return metadata;
 }
 
@@ -633,7 +631,7 @@ AttentionMetadata create_chunked_metadata(const torch::TensorOptions& options,
   metadata.max_seq_len = ctx_len;
   metadata.total_kv_len = ctx_len;
   metadata.compute_dtype = "half";
-  metadata.batch_forward_type = BatchForwardType::CHUNKED_PREFILL;
+  metadata.use_paged_prefill_ = true;
   return metadata;
 }
 

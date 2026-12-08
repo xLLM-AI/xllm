@@ -368,8 +368,9 @@ DeepseekV2AttentionImpl::ForwardResult DeepseekV2AttentionImpl::forward(
     KVCache& kv_cache,
     const v32_cp::DeepseekV32CPContext* cp_ctx,
     DsaTopkTransfer* topk_transfer) {
-  bool is_prefill_or_chunked_prefill =
-      attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill();
+  bool is_prefill_or_chunked_prefill = attn_metadata.is_prefill() ||
+                                       attn_metadata.is_chunked_prefill() ||
+                                       attn_metadata.max_query_len() > 1;
   if (cp_ctx != nullptr && !use_kpool_indexer_ &&
       (has_indexer_ ||
        (topk_transfer != nullptr && topk_transfer->input() != nullptr))) {

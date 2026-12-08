@@ -227,8 +227,6 @@ torch::Tensor CompressorImpl::forward_decode(
     hadamard_matrix = hadamard_matrix_;
   }
 
-  // The MLU backend expands spec tokens into the batch dimension during MTP
-  // inference, so K selection (K > 0) is not needed here.
   xllm::kernel::mlu::fused_compress_single_kv(
       /*kv=*/kv_pack,
       /*score=*/score_pack,
@@ -264,9 +262,8 @@ torch::Tensor CompressorImpl::forward(
     const torch::Tensor& compressed_cos_table,
     std::optional<torch::Tensor> projected_kv,
     std::optional<torch::Tensor> projected_score) {
-  const bool is_prefill =
-      attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill();
-  if (is_prefill) {
+  if (attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill() ||
+      attn_metadata.max_query_len() > 1) {
     return forward_prefill(attn_metadata,
                            hidden_states,
                            kv_cache,

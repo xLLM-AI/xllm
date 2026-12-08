@@ -106,23 +106,27 @@ void DSAMetadataBuilder::build_dsa_fields(
   dsa.actual_seq_lengths_kv = kv_lens;
 
   torch::Tensor q_lens;
-  if (static_cast<int32_t>(host_lens.q_seq_lens.size()) == batch_size) {
+  if (!host_lens.q_seq_lens.empty()) {
+    CHECK_EQ(static_cast<int64_t>(host_lens.q_seq_lens.size()), batch_size);
     q_lens_vec = host_lens.q_seq_lens;
     q_lens = torch::tensor(q_lens_vec, int_options);
-  } else if (params.meta.batch_forward_type.no_decode()) {
+  } else if (params.meta.batch_forward_type.is_prefill() ||
+             (params.meta.batch_forward_type.is_chunked_prefill() &&
+              params.meta.q_max_seq_len == 0)) {
     q_lens_vec = host_lens.kv_seq_lens;
     q_lens = kv_lens;
   } else {
-    q_lens_vec.assign(batch_size, 1);
-    q_lens = torch::ones(/*size=*/{batch_size}, int_options);
+    const int32_t query_width = std::max(params.meta.q_max_seq_len, /*b=*/1);
+    q_lens_vec.assign(batch_size, query_width);
+    q_lens = torch::full(/*size=*/{batch_size}, query_width, int_options);
   }
   dsa.actual_seq_lengths_query = util::make_query_start_loc(q_lens);
   dsa.seq_lens_q = q_lens;
   if (kv_lens.numel() > 0) {
     dsa.kv_cu_seq_lens = util::make_query_start_loc(kv_lens);
   }
-  dsa.max_query_len = std::max<int64_t>(params.meta.q_max_seq_len,
-                                        util::max_len(host_lens.q_seq_lens));
+  dsa.max_query_len =
+      std::max<int64_t>(params.meta.q_max_seq_len, util::max_len(q_lens_vec));
   dsa.max_seq_len = std::max<int64_t>(params.meta.kv_max_seq_len,
                                       util::max_len(host_lens.kv_seq_lens));
   if (positions.defined()) {

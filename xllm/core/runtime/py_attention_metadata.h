@@ -24,7 +24,6 @@ limitations under the License.
 
 namespace xllm::layer {
 class AttentionMetadata;
-struct ExpandedDecodeMetadata;
 }  // namespace xllm::layer
 
 namespace xllm {
@@ -32,24 +31,6 @@ namespace xllm {
 class ModelParams;
 
 void register_attention_metadata_views(pybind11::module_& module);
-
-class PyExpandedDecodeMetadataView final {
- public:
-  explicit PyExpandedDecodeMetadataView(
-      std::shared_ptr<layer::AttentionMetadata> metadata);
-
-  pybind11::object kv_seq_lens() const;
-  pybind11::object block_table() const;
-  pybind11::object paged_kv_indptr() const;
-  pybind11::object paged_kv_indices() const;
-  pybind11::object paged_kv_last_page_len() const;
-  const std::vector<int64_t>& kv_seq_lens_host_values() const;
-
- private:
-  const layer::ExpandedDecodeMetadata& metadata() const;
-
-  std::shared_ptr<layer::AttentionMetadata> metadata_;
-};
 
 class PyAttentionMetadataView final {
  public:
@@ -72,6 +53,7 @@ class PyAttentionMetadataView final {
   const std::vector<int32_t>& kv_seq_lens_host_values() const;
   const std::vector<int32_t>& new_cache_slots_host_values() const;
   pybind11::object q_seq_lens_host() const;
+  pybind11::object uniform_query_shape() const;
   pybind11::list multi_block_tables() const;
   pybind11::object block_table() const;
   pybind11::object shared_full_block_table() const;
@@ -82,14 +64,12 @@ class PyAttentionMetadataView final {
   pybind11::object linear_state_read_indices() const;
   pybind11::object num_accepted_tokens() const;
   const std::vector<int64_t>& num_accepted_tokens_host_values() const;
-  const std::vector<int32_t>& kpool_query_lens() const;
   pybind11::object has_initial_state() const;
   const std::vector<int32_t>& dp_execution_token_counts() const;
   const std::vector<int32_t>& raw_dp_execution_token_counts() const;
   const std::vector<int32_t>& dp_global_kv_max_seq_lens() const;
   const std::vector<int32_t>& dp_is_decode() const;
   pybind11::object q_seq_lens() const;
-  pybind11::object expanded_decode_metadata() const;
   int64_t max_query_len() const;
   int64_t max_seq_len() const;
   pybind11::object prepared_attention_state() const;
@@ -124,6 +104,8 @@ class PyAttentionMetadataView final {
   int32_t num_requests_;
   torch::Tensor kv_seq_lens_host_;
   torch::Tensor q_seq_lens_host_;
+  bool mixed_ = false;
+  bool chunked_prefill_ = false;
   std::vector<int32_t> new_cache_slots_host_values_;
   std::vector<torch::Tensor> multi_block_tables_;
   torch::Tensor shared_full_block_table_;

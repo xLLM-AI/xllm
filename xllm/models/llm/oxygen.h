@@ -61,7 +61,8 @@ class OxygenModelImpl : public QWen3ModelImpl {
 
     auto& attn_metadata = *(input_params_new.attn_metadata);
     bool only_prefill =
-        (attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill());
+        (attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill() ||
+         attn_metadata.max_query_len() > 1);
     if (positions.dim() == 2 && only_prefill && !mrope_section_.empty()) {
       std::tie(attn_metadata.mrope_cos, attn_metadata.mrope_sin) =
           apply_mrope(positions);

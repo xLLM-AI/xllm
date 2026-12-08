@@ -155,55 +155,36 @@ std::optional<GraphLayout> get_graph_layout(
     bool grouped,
     bool state_required) {
   const auto& q_seq_lens = params.attention.host.q_seq_lens;
-  if (tokens <= 0 || q_seq_lens.empty()) {
-    return std::nullopt;
-  }
-  const auto& spans = params.attention.host.kpool_query_lens;
-  const int64_t tokens_per_request =
-      spans.empty() ? q_seq_lens.front() : spans.front();
-  if (tokens_per_request <= 0 || tokens % tokens_per_request != 0) {
+  if (q_seq_lens.empty()) {
     return std::nullopt;
   }
   GraphLayout layout;
-  layout.tokens_per_request = tokens_per_request;
-  layout.attention_row_query_len = q_seq_lens.front();
-  if (layout.attention_row_query_len <= 0 ||
-      params.meta.q_max_seq_len != layout.attention_row_query_len ||
-      tokens_per_request % layout.attention_row_query_len != 0 ||
-      static_cast<int64_t>(q_seq_lens.size()) !=
-          tokens / layout.attention_row_query_len) {
-    return std::nullopt;
-  }
-  if (!std::all_of(
-          q_seq_lens.begin(), q_seq_lens.end(), [&layout](int32_t len) {
-            return len == layout.attention_row_query_len;
-          })) {
-    return std::nullopt;
-  }
-  layout.num_reqs = tokens / tokens_per_request;
-  if (!spans.empty() &&
-      (static_cast<int64_t>(spans.size()) != layout.num_reqs ||
-       !std::all_of(
-           spans.begin(), spans.end(), [tokens_per_request](int32_t span) {
-             return span == tokens_per_request;
-           }))) {
+  const int64_t tokens_per_request = q_seq_lens.front();
+  layout.num_reqs = static_cast<int64_t>(q_seq_lens.size());
+  if (tokens_per_request <= 0 ||
+      tokens != layout.num_reqs * tokens_per_request ||
+      params.meta.num_sequences != layout.num_reqs ||
+      params.meta.q_max_seq_len != tokens_per_request ||
+      !std::all_of(q_seq_lens.begin(),
+                   q_seq_lens.end(),
+                   [tokens_per_request](int32_t len) {
+                     return len == tokens_per_request;
+                   })) {
     return std::nullopt;
   }
   const auto& state_ids = params.embedding.linear_state_ids;
-  if (grouped && (((state_required || !state_ids.empty()) &&
-                   static_cast<int64_t>(state_ids.size()) != layout.num_reqs) ||
-                  (layout.attention_row_query_len > 1 &&
-                   params.num_accepted_tokens.defined() &&
-                   params.num_accepted_tokens.numel() != layout.num_reqs))) {
+  if (grouped &&
+      (((state_required || !state_ids.empty()) &&
+        static_cast<int64_t>(state_ids.size()) != layout.num_reqs) ||
+       (tokens_per_request > 1 && params.num_accepted_tokens.defined() &&
+        params.num_accepted_tokens.numel() != layout.num_reqs))) {
     return std::nullopt;
   }
   const auto& attention = params.attention.device;
-  const int64_t num_attention_sequences =
-      static_cast<int64_t>(q_seq_lens.size());
   if (grouped &&
-      (attention.q_seq_lens.numel() != num_attention_sequences ||
-       attention.kv_seq_lens.numel() != num_attention_sequences ||
-       attention.block_tables.size(/*dim=*/0) != num_attention_sequences ||
+      (attention.q_seq_lens.numel() != layout.num_reqs ||
+       attention.kv_seq_lens.numel() != layout.num_reqs ||
+       attention.block_tables.size(/*dim=*/0) != layout.num_reqs ||
        attention.new_cache_slots.numel() != tokens ||
        (params.embedding.linear_state_indices.defined() &&
         params.embedding.linear_state_indices.numel() != layout.num_reqs))) {
@@ -247,9 +228,7 @@ std::size_t GraphKeyHash::operator()(const GraphKey& key) const {
   };
   hash_value(key.padded_num_tokens);
   hash_value(key.padded_num_reqs);
-  hash_value(key.attention_row_query_len);
   hash_value(key.has_input_embedding);
-  hash_value(key.grouped);
   for (int64_t column_count : key.multi_block_table_column_counts) {
     hash_value(column_count);
   }
@@ -327,9 +306,7 @@ GraphDecision MluGraphPlanner::plan(int64_t tokens,
   GraphKey key;
   key.padded_num_tokens = layout->padded_num_tokens;
   key.padded_num_reqs = layout->padded_num_reqs;
-  key.attention_row_query_len = layout->attention_row_query_len;
   key.has_input_embedding = params.embedding.input_embedding.defined();
-  key.grouped = grouped;
   key.multi_block_table_column_counts.reserve(params.multi_block_tables.size());
   for (const torch::Tensor& table : params.multi_block_tables) {
     CHECK_EQ(table.dim(), 2);
@@ -342,7 +319,7 @@ GraphDecision MluGraphPlanner::plan(int64_t tokens,
                               ? 1
                               : 0)
                    : 0;
-  return GraphPlan{*layout, std::move(key), capacity, main_columns};
+  return GraphPlan{*layout, std::move(key), capacity, main_columns, grouped};
 }
 
 }  // namespace xllm::mlu

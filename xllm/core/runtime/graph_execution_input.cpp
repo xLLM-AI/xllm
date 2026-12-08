@@ -53,31 +53,55 @@ void GraphExecutionInput::pad_dp_token_counts(int32_t token_count) {
   std::fill(padded_counts.begin(), padded_counts.end(), token_count);
 }
 
+void stage_graph_tokens(const torch::Tensor& tokens,
+                        const torch::Tensor& positions,
+                        int64_t padded_num_tokens,
+                        torch::Tensor& dst_tokens,
+                        torch::Tensor& dst_positions) {
+  const int64_t num_tokens = tokens.size(/*dim=*/0);
+  dst_tokens.narrow(/*dim=*/0, /*start=*/0, num_tokens)
+      .copy_(tokens, /*non_blocking=*/true);
+  dst_positions.narrow(/*dim=*/0, /*start=*/0, num_tokens)
+      .copy_(positions, /*non_blocking=*/true);
+  if (padded_num_tokens > num_tokens) {
+    dst_tokens.slice(/*dim=*/0, num_tokens, padded_num_tokens).zero_();
+    dst_positions.slice(/*dim=*/0, num_tokens, padded_num_tokens).zero_();
+  }
+}
+
+torch::Tensor graph_decode_query_offsets(
+    const torch::Tensor& unit_width_offsets,
+    absl::flat_hash_map<int32_t, torch::Tensor>& offsets_by_width,
+    int64_t num_tokens,
+    int64_t num_requests) {
+  if (num_requests == 0) {
+    return unit_width_offsets;
+  }
+  const int32_t query_width = num_tokens / num_requests;
+  const torch::Tensor* offsets = &unit_width_offsets;
+  if (query_width > 1) {
+    auto it = offsets_by_width.find(query_width);
+    if (it == offsets_by_width.end()) {
+      it = offsets_by_width
+               .emplace(query_width, unit_width_offsets * query_width)
+               .first;
+    }
+    offsets = &it->second;
+  }
+  return offsets->narrow(/*dim=*/0, /*start=*/0, num_requests + 1);
+}
+
 void fill_persistent_graph_cu_seq_lens(const ModelParams& params,
                                        int64_t actual_batch_size,
-                                       int64_t actual_num_tokens,
-                                       int64_t padded_num_tokens,
+                                       int64_t padded_batch_size,
                                        torch::Tensor& q_cu_seq_lens,
                                        torch::Tensor& kv_cu_seq_lens) {
-  VLOG(kGraphExecutorLogVerboseLevel)
-      << "cumsum q_seq_lens into persistent buffer: src shape="
-      << params.attention.device.q_seq_lens.sizes()
-      << ", rows=" << actual_batch_size;
   util::fill_query_start_loc(
       params.attention.device.q_seq_lens, actual_batch_size, q_cu_seq_lens);
-
-  VLOG(kGraphExecutorLogVerboseLevel)
-      << "cumsum kv_seq_lens into persistent buffer: src shape="
-      << params.attention.device.kv_seq_lens.sizes()
-      << ", rows=" << actual_batch_size;
   util::fill_query_start_loc(
       params.attention.device.kv_seq_lens, actual_batch_size, kv_cu_seq_lens);
-
-  if (params.meta.batch_forward_type.is_decode() &&
-      params.meta.q_max_seq_len <= 1 && padded_num_tokens > actual_num_tokens) {
-    util::pad_query_start_loc(
-        kv_cu_seq_lens, actual_batch_size + 1, padded_num_tokens + 1);
-  }
+  util::pad_query_start_loc(
+      kv_cu_seq_lens, actual_batch_size + 1, padded_batch_size + 1);
 }
 
 void validate_graph_attention_cache(const std::vector<KVCache>& kv_caches) {

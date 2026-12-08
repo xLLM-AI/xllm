@@ -758,7 +758,6 @@ class AttentionMetadata(ExecutionMetadataSource, Protocol):
     dsa_c128_cos_sin: torch.Tensor | None
     dsa_graph_block_table_cols: int
     dsa_graph_mode: bool
-    kpool_query_lens: Sequence[int]
     raw_dp_execution_token_counts: Sequence[int]
     # Host-planned logical KV lengths, including the query; empty ranks keep zero.
     dp_global_kv_max_seq_lens: Sequence[int]
@@ -867,10 +866,6 @@ class AttentionBackend(ABC):
         max_block_columns: int,
     ) -> tuple[torch.Tensor, ...]:
         return ()
-
-    @property
-    def supports_paged_decode_with_checkpoints(self) -> bool:
-        return False
 
     def prepare_metadata(self, metadata: AttentionMetadata) -> object:
         """Build private Host metadata without changing an active forward."""

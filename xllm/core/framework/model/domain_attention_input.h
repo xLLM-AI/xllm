@@ -33,15 +33,13 @@ struct PackedAttentionIntInput {
   const std::vector<int32_t>* values = nullptr;
   torch::Tensor* host_view = nullptr;
   torch::Tensor* device_view = nullptr;
-  const torch::Tensor* request_tensor = nullptr;
 };
 
 class AttentionHostInputView final {
  public:
   template <typename Owner>
   explicit AttentionHostInputView(Owner& owner)
-      : kpool_query_lens(owner.kpool_query_lens),
-        q_seq_lens(owner.q_seq_lens),
+      : q_seq_lens(owner.q_seq_lens),
         q_cu_seq_lens(owner.q_cu_seq_lens),
         kv_seq_lens(owner.kv_seq_lens),
         kv_cu_seq_lens(owner.kv_cu_seq_lens),
@@ -57,7 +55,6 @@ class AttentionHostInputView final {
         graph_q_seq_lens_data(owner.graph_q_seq_lens_data),
         graph_kv_seq_lens_data(owner.graph_kv_seq_lens_data) {}
 
-  std::vector<int32_t>& kpool_query_lens;
   std::vector<int32_t>& q_seq_lens;
   std::vector<int32_t>& q_cu_seq_lens;
   std::vector<int32_t>& kv_seq_lens;
@@ -141,7 +138,6 @@ class AttentionInputView final {
       uint64_t offset = 0;
       uint64_t bytes = 0;
       uint64_t aligned_bytes = 0;
-      size_t bytes_per_request = 0;
     };
 
     auto align_up = [](uint64_t value, uint64_t alignment) {
@@ -183,35 +179,19 @@ class AttentionInputView final {
               host_target,
               target);
     };
-    auto add_tensor = [this, &entries](
-                          const torch::Tensor& source,
-                          torch::Tensor* host_target,
-                          torch::Tensor* target,
-                          bool repeat_block_table_by_query = false) {
+    auto add_tensor = [this, &entries](const torch::Tensor& source,
+                                       torch::Tensor* host_target,
+                                       torch::Tensor* target) {
       if (source.numel() == 0) {
         return;
       }
-      int64_t out_numel = source.numel();
-      size_t bytes_per_request = 0;
-      if (repeat_block_table_by_query) {
-        CHECK_EQ(source.size(/*dim=*/0), host.q_seq_lens.size())
-            << "packed request rows must match the query lengths";
-        const int64_t block_table_columns = source.size(/*dim=*/1);
-        out_numel = host.q_cu_seq_lens.back() * block_table_columns;
-        bytes_per_request =
-            static_cast<size_t>(block_table_columns) * source.element_size();
-      }
-      std::vector<int64_t> sizes = repeat_block_table_by_query
-                                       ? std::vector<int64_t>{out_numel}
-                                       : source.sizes().vec();
-      entries.emplace_back(Entry{
-          .source = source.data_ptr(),
-          .sizes = std::move(sizes),
-          .dtype = source.scalar_type(),
-          .host_target = host_target,
-          .target = target,
-          .bytes = static_cast<uint64_t>(out_numel * source.element_size()),
-          .bytes_per_request = bytes_per_request});
+      entries.emplace_back(
+          Entry{.source = source.data_ptr(),
+                .sizes = source.sizes().vec(),
+                .dtype = source.scalar_type(),
+                .host_target = host_target,
+                .target = target,
+                .bytes = static_cast<uint64_t>(source.nbytes())});
     };
     auto add_cpu_tensor = [&add_tensor, &tensor_sources](
                               const torch::Tensor& tensor,
@@ -224,14 +204,6 @@ class AttentionInputView final {
     };
 
     for (const PackedIntInput& extra : extra_int_inputs) {
-      if (extra.request_tensor != nullptr) {
-        tensor_sources.emplace_back(extra.request_tensor->contiguous());
-        add_tensor(tensor_sources.back(),
-                   extra.host_view,
-                   extra.device_view,
-                   /*repeat_block_table_by_query=*/true);
-        continue;
-      }
       CHECK(extra.values != nullptr);
       add_int_vector(*extra.values, extra.host_view, extra.device_view);
     }
@@ -283,18 +255,7 @@ class AttentionInputView final {
     auto* host_base = static_cast<char*>(attention_host_buffer.data_ptr());
     for (const auto& entry : entries) {
       char* dst = host_base + entry.offset;
-      if (entry.bytes_per_request > 0) {
-        const auto* request_data = static_cast<const char*>(entry.source);
-        for (const int32_t query_length : host.q_seq_lens) {
-          for (int32_t repeat = 0; repeat < query_length; ++repeat) {
-            std::memcpy(dst, request_data, entry.bytes_per_request);
-            dst += entry.bytes_per_request;
-          }
-          request_data += entry.bytes_per_request;
-        }
-      } else {
-        std::memcpy(dst, entry.source, entry.bytes);
-      }
+      std::memcpy(dst, entry.source, entry.bytes);
       if (entry.aligned_bytes > entry.bytes) {
         std::memset(host_base + entry.offset + entry.bytes,
                     0,

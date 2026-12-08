@@ -61,8 +61,8 @@ bool SuffixWorkerImpl::prepare_model_decode_continuation(
   prepare_decode_buffers(buf,
                          batch_ctx,
                          static_cast<size_t>(num_sequences),
-                         /*emit_kv_len=*/true,
                          /*emit_block_tables=*/false);
+  buf.out_kv_seq_lens.reserve(batch_ctx.num_requests);
 
   for (int32_t seq_id = 0; seq_id < num_sequences; ++seq_id) {
     const auto [token_id, position_offset] =
@@ -74,6 +74,7 @@ bool SuffixWorkerImpl::prepare_model_decode_continuation(
     token_input.token_id = token_id;
     token_input.position_offset = position_offset;
     append_decode_token(batch_ctx, token_input, block_size, buf);
+    append_decode_request(batch_ctx, seq_id, block_size, buf);
   }
 
   set_token_position_tensors(inputs, buf);
@@ -207,10 +208,7 @@ std::optional<ForwardOutput> SuffixWorkerImpl::step_decode(
     c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();
     CHECK(compute_stream_->wait_event(input.runtime.metadata_ready_event))
         << "failed to wait Suffix input metadata ready event";
-    prepare_validate_inputs(input,
-                            validate_input,
-                            /*expand_decode_metadata_per_token=*/true,
-                            draft_tokens_flat);
+    prepare_validate_inputs(input, validate_input, draft_tokens_flat);
     validate_input.runtime.metadata_ready_event =
         compute_stream_->record_event_or_sync();
   }

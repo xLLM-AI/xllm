@@ -33,7 +33,6 @@ limitations under the License.
 #include "core/common/constants.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/model_config.h"
-#include "core/framework/config/speculative_config.h"
 #include "core/framework/eplb/eplb_utils.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/model/model_type.h"
@@ -49,7 +48,6 @@ limitations under the License.
 #include "core/framework/speculative/mtp_json_object_state.h"
 #include "core/framework/speculative/rejection_sampler.h"
 #include "core/layers/common/dsa_topk_share_plan.h"
-#include "core/layers/common/expanded_decode_metadata_builder.h"
 #include "core/platform/platform.h"
 #include "core/util/tensor_helper.h"
 #include "runtime/llm_worker_impl.h"
@@ -60,7 +58,7 @@ limitations under the License.
 namespace xllm {
 
 namespace {
-constexpr int64_t kMaxSpecVerifyGraphUpdateBlockTableWidth = (1 << 15) - 1;
+constexpr int64_t kMaxBoundDecodeBlockTableWidth = (1 << 15) - 1;
 
 // The pageable memcpy avoids launching an ATen copy team on every TP rank.
 void snapshot_host_tensor(torch::Tensor& tensor) {
@@ -224,7 +222,6 @@ bool MTPWorkerImpl::init_model(const std::string& model_weights_path,
         device_.unwrap().is_privateuseone() && parallel_args_.dp_size() == 1;
     use_verified_draft_prefix_ =
         qwen3_5_torch_draft &&
-        target_verify_mode_ == TargetVerifyMode::EXPANDED_VERIFY &&
         ModelConfig::is_python_model_impl(context_.get_model_impl()) &&
         parallel_args_.dp_size() == 1 && parallel_args_.cp_size() == 1 &&
         parallel_args_.kv_split_size_effective() == 1 &&
@@ -249,8 +246,7 @@ bool MTPWorkerImpl::init_model(const std::string& model_weights_path,
                       : is_qwen3_5_target_model_type(target_type);
       CHECK(native_models && compatible_target)
           << "Incompatible draft context update: target=" << target_type
-          << ", draft=" << draft_model_type
-          << ", verify_mode=" << static_cast<int32_t>(target_verify_mode_);
+          << ", draft=" << draft_model_type;
     }
 #endif
     const int64_t placeholder_size = get_embedding_placeholder_size();
@@ -292,11 +288,10 @@ std::optional<int64_t> MTPWorkerImpl::decode_graph_block_table_capacity(
   const auto& target_options = impl_->options();
   if (!target_options.enable_graph() ||
       !target_options.enable_graph_mode_decode_no_padding() ||
-      ModelConfig::is_python_model_impl(context_.get_model_impl()) ||
-      target_verify_mode_ != TargetVerifyMode::EXPANDED_VERIFY ||
+      !impl_->get_causal_lm()->is_hybrid_linear_attention() ||
       !kernel::npu::is_custom_paged_attention_block_size_aligned(
           options_.block_size()) ||
-      !kernel::npu::tilelang::has_decode_token_update_kernel(
+      !kernel::npu::tilelang::has_uniform_decode_token_packing(
           options_.num_speculative_tokens() + 1)) {
     return std::nullopt;
   }
@@ -321,7 +316,7 @@ std::optional<int64_t> MTPWorkerImpl::decode_graph_block_table_capacity(
     CHECK_LE(block_tables.size(/*dim=*/1), block_table_width)
         << "block table width exceeds the model position capacity";
   }
-  if (block_table_width > kMaxSpecVerifyGraphUpdateBlockTableWidth) {
+  if (block_table_width > kMaxBoundDecodeBlockTableWidth) {
     return std::nullopt;
   }
   const auto& shared_full_table =
@@ -579,21 +574,6 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_decode(
       << "MTP decode request/embedding count mismatch";
   CHECK_GE(raw_input.token_ids_host.numel(), num_sequences)
       << "MTP decode token/state count mismatch";
-#if defined(USE_NPU)
-  if (target_verify_mode_ == TargetVerifyMode::EXPANDED_VERIFY) {
-    const auto& attention = raw_params.attention.host;
-    CHECK(attention.block_tables.defined() ||
-          !raw_params.multi_block_tables.empty())
-        << "missing model-managed block tables for spec verify";
-    const auto& shared_full_table = attention.shared_full_block_table;
-    if (shared_full_table.defined()) {
-      CHECK_EQ(shared_full_table.dim(), 2);
-      CHECK_EQ(shared_full_table.size(/*dim=*/0),
-               raw_params.meta.num_sequences);
-      CHECK_EQ(shared_full_table.scalar_type(), torch::kInt32);
-    }
-  }
-#endif
   if (use_verified_draft_prefix_) {
     CHECK(raw_params.multi_block_tables.empty());
   }
@@ -635,7 +615,11 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_decode(
   const bool validate_decode_states =
       defer_host_decode_update || !raw_params.meta.is_graph_warmup;
   ForwardInput input = raw_input.clone();
-  if (target_verify_mode_ != TargetVerifyMode::GENERIC) {
+  if (graph_block_table_capacity || defer_host_decode_update ||
+      !embedding.linear_state_ids.empty() ||
+      impl_->get_causal_lm()->is_hybrid_linear_attention() ||
+      (context_.get_model_args().index_n_heads() > 0 &&
+       ModelConfig::is_python_model_impl(context_.get_model_impl()))) {
     snapshot_host_tensor(input.token_ids_host);
     snapshot_host_tensor(input.positions_host);
     auto& host = input.input_params.attention.host;
@@ -722,6 +706,7 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_decode(
           torch::full_like(input.token_ids_host, /*fill_value=*/-1);
     }
     update_decode_step_input(input, states);
+    correct_target_decode_positions(input);
     return states;
   };
 
@@ -738,12 +723,6 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_decode(
         c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();
         prepare_draft_from_pending_target(current_draft_input,
                                           input.input_params);
-#if defined(USE_NPU)
-        layer::ExpandedDecodeMetadataBuilder::populate(
-            current_draft_input.input_params,
-            input.input_params,
-            logical_block_size());
-#endif
       }
     }
   }
@@ -755,8 +734,7 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_decode(
   for (int32_t draft_idx = 0; draft_idx < num_speculative_tokens; ++draft_idx) {
     const bool is_final_draft = draft_idx == num_speculative_tokens - 1;
     if (is_final_draft && graph_block_table_capacity) {
-      prepare_static_mtp_graph_tasks_before_final_draft(
-          input, *graph_block_table_capacity);
+      prepare_decode_graph_tasks_before_final_draft(input);
     }
     if (reuse_mtp_topk_state) {
       current_draft_input.input_params.mtp_topk_state = mtp_topk_state;
@@ -895,7 +873,7 @@ std::optional<ForwardOutput> MTPWorkerImpl::run_validate(
         graph_token_ids_ =
             torch::empty({capacity}, target_decode_input.token_ids.options());
       }
-      kernel::npu::tilelang::spec_verify_token_update(
+      kernel::npu::tilelang::pack_uniform_decode_tokens(
           target_decode_input.token_ids, draft_token_steps, graph_token_ids_);
       target_decode_input.token_ids = graph_token_ids_.narrow(
           /*dim=*/0, /*start=*/0, target_decode_input.token_ids.numel());
@@ -925,7 +903,6 @@ std::optional<ForwardOutput> MTPWorkerImpl::run_validate(
   const bool has_min_token_positions =
       input.sampling_params.min_token_positions().defined();
   const bool is_vlm = input.has_multimodal();
-  const bool chunked_verify = target_verify_mode_ != TargetVerifyMode::GENERIC;
   torch::Tensor first_positions;
   if (retain_device_context || (has_min_token_positions && !is_vlm)) {
     first_positions =
@@ -934,12 +911,8 @@ std::optional<ForwardOutput> MTPWorkerImpl::run_validate(
   }
   torch::Tensor request_kv_seq_lens;
   if (retain_device_context || (has_min_token_positions && is_vlm)) {
-    const auto& lengths =
+    request_kv_seq_lens =
         target_decode_input.input_params.attention.device.kv_seq_lens;
-    request_kv_seq_lens = chunked_verify
-                              ? lengths
-                              : lengths.view({batch_size, num_val_tokens})
-                                    .select(/*dim=*/1, /*index=*/0);
   }
 
   SampleOutput val_output;
@@ -955,7 +928,7 @@ std::optional<ForwardOutput> MTPWorkerImpl::run_validate(
         // mRoPE coordinates cannot count committed text and visual tokens.
         verify_params.min_tokens_remaining() =
             verify_params.min_token_positions() -
-            (request_kv_seq_lens - (chunked_verify ? num_val_tokens : 1));
+            (request_kv_seq_lens - num_val_tokens);
       } else {
         verify_params.min_tokens_remaining() =
             verify_params.min_token_positions() - first_positions;
@@ -996,9 +969,7 @@ std::optional<ForwardOutput> MTPWorkerImpl::run_validate(
       base_positions = use_verified_draft_prefix_
                            ? clone_contiguous_detached_tensor(first_positions)
                            : first_positions.contiguous();
-      base_kv_seq_lens = chunked_verify
-                             ? request_kv_seq_lens - (num_val_tokens - 1)
-                             : request_kv_seq_lens.contiguous();
+      base_kv_seq_lens = request_kv_seq_lens - (num_val_tokens - 1);
     }
 
     if (use_verified_draft_prefix_) {
@@ -1226,8 +1197,6 @@ ForwardInput MTPWorkerImpl::prepare_draft_prefix(
   {
     auto& params = draft_input.input_params;
     params.mtp_topk_state.reset();
-    layer::ExpandedDecodeMetadataBuilder::reset_expanded_decode_metadata(
-        params);
     const int64_t kv_capacity = std::min<int64_t>(
         static_cast<int64_t>(batch_context.block_table_stride) * block_size,
         std::numeric_limits<int32_t>::max());
@@ -1236,8 +1205,9 @@ ForwardInput MTPWorkerImpl::prepare_draft_prefix(
     prepare_decode_buffers(buffers,
                            batch_context,
                            static_cast<size_t>(token_count),
-                           /*emit_kv_len=*/true,
-                           /*emit_block_tables=*/true);
+                           /*emit_block_tables=*/false);
+    buffers.out_q_seq_lens.assign(batch_size, width);
+    buffers.out_kv_seq_lens.reserve(batch_size);
     for (int32_t seq_id = 0; seq_id < batch_size; ++seq_id) {
       const int64_t raw_kv_seq_len = batch_context.kv_seq_lens[seq_id];
       CHECK_GT(raw_kv_seq_len, 0);
@@ -1259,22 +1229,22 @@ ForwardInput MTPWorkerImpl::prepare_draft_prefix(
               batch_context.positions[seq_id] > 0)
             << "Draft prefix bootstrap requires the preceding target position";
       }
-      CHECK_LE(std::max(raw_kv_seq_len + width - 1, cached_upper), kv_capacity)
+      const int64_t host_upper =
+          std::max(raw_kv_seq_len + width - 1, cached_upper);
+      CHECK_LE(host_upper, kv_capacity)
           << "Verifier-conditioned draft prefix exceeds the reserved KV "
              "capacity";
+      buffers.out_kv_seq_lens.emplace_back(host_upper);
       for (int32_t row = 0; row < width; ++row) {
-        const int64_t host_upper = std::max(raw_kv_seq_len + row, cached_upper);
         DecodeTokenInput token_input;
         token_input.req_id = seq_id;
         token_input.position_offset = row;
-        token_input.kv_len_offset =
-            static_cast<int32_t>(host_upper - raw_kv_seq_len);
         append_decode_token(batch_context, token_input, block_size, buffers);
       }
     }
     build_decode_input(draft_input, buffers);
     CHECK(params.attention.device.block_tables.defined());
-    CHECK_EQ(params.attention.device.block_tables.size(/*dim=*/0), token_count);
+    CHECK_EQ(params.attention.device.block_tables.size(/*dim=*/0), batch_size);
     scale_parallel_token_counts(params.parallel, width);
     draft_input.runtime.metadata_ready_event =
         prepare_stream_->record_event_or_sync();
@@ -1352,15 +1322,9 @@ ForwardInput MTPWorkerImpl::prepare_draft_prefix(
       verifier_kv_seq_lens.to(/*dtype=*/torch::kLong).view({batch_size, 1}) +
       offsets;
   const torch::Tensor cache_positions = prefix_kv_lengths - 1;
-  const auto request_tables = [batch_size, width](const torch::Tensor& tables) {
-    return tables.defined()
-               ? tables.view({batch_size, width, tables.size(/*dim=*/1)})
-                     .select(/*dim=*/1, /*index=*/0)
-               : tables;
-  };
   auto [cache_slots, shared_cache_slots] =
-      decode_cache_slots(request_tables(attention.block_tables),
-                         request_tables(attention.shared_full_block_table),
+      decode_cache_slots(attention.block_tables,
+                         attention.shared_full_block_table,
                          cache_positions,
                          block_size);
   set_draft_device_tensors(
@@ -1369,8 +1333,8 @@ ForwardInput MTPWorkerImpl::prepare_draft_prefix(
            draft_input.token_ids.options()),
        .positions_ =
            prefix_positions.flatten().to(draft_input.positions.options()),
-       .kv_seq_lens_ =
-           prefix_kv_lengths.flatten().to(attention.kv_seq_lens.options()),
+       .kv_seq_lens_ = prefix_kv_lengths.select(/*dim=*/1, width - 1)
+                           .to(attention.kv_seq_lens.options()),
        .cache_slots_ = std::move(cache_slots),
        .shared_cache_slots_ = std::move(shared_cache_slots)});
   const torch::Tensor lengths =
@@ -1542,73 +1506,36 @@ ForwardInput MTPWorkerImpl::prepare_decode_inputs(
     const ForwardInput& input,
     std::optional<int64_t> graph_block_table_capacity) {
   c10::StreamGuard stream_guard = prepare_stream_->set_stream_guard();
-#if defined(USE_NPU)
-  const bool use_expanded_attention =
-      target_verify_mode_ == TargetVerifyMode::EXPANDED_VERIFY;
-  const auto& source_attention = input.input_params.attention.host;
-  const auto& shared_full_source = source_attention.shared_full_block_table;
-  torch::Tensor packed_shared_full_table;
-  if (use_expanded_attention && shared_full_source.defined()) {
-    const int64_t active_width = shared_full_source.size(/*dim=*/1);
-    const int64_t packed_width =
-        graph_block_table_capacity.value_or(active_width);
-    if (active_width == packed_width) {
-      packed_shared_full_table = shared_full_source;
-    } else {
-      packed_shared_full_table = torch::constant_pad_nd(
-          shared_full_source,
-          /*pad=*/{0, packed_width - active_width},
-          source_attention.shared_full_read_padding_page);
-    }
-  }
-#endif
   ForwardInput target_decode_input = input.clone();
   target_decode_input.json_object_states.clear();
   target_decode_input.json_object_state_snapshots.clear();
   target_decode_input.runtime.metadata_ready_event.reset();
   target_decode_input.skip_sampling_for_logits_only = true;
   auto& input_params = target_decode_input.input_params;
+  input_params.attn_metadata.reset();
   input_params.embedding.input_embedding = torch::Tensor();
   const int32_t num_sequences = input_params.meta.num_sequences;
   const int32_t num_val_tokens = options_.num_speculative_tokens() + 1;
   const int32_t total_num_val_tokens = num_sequences * num_val_tokens;
   const int32_t logical_block_size = this->logical_block_size();
-  const bool chunked_verify = target_verify_mode_ != TargetVerifyMode::GENERIC;
 #if defined(USE_NPU)
   const auto& linear_state_ids = input_params.embedding.linear_state_ids;
   const bool pack_linear_state_ids =
       !linear_state_ids.empty() &&
       ModelConfig::is_python_model_impl(context_.get_model_impl());
-  if (pack_linear_state_ids && !use_expanded_attention) {
+  if (pack_linear_state_ids) {
     CHECK_EQ(linear_state_ids.size(), static_cast<size_t>(num_sequences));
   }
-  torch::Tensor expanded_shared_full_flat;
-  const PackedAttentionIntInput shared_full_input{
-      .device_view = &expanded_shared_full_flat,
-      .request_tensor = &packed_shared_full_table};
 #endif
   DecodeBuildBuffers buf =
-      expand_decode_inputs(input,
-                           num_val_tokens,
-                           logical_block_size,
-                           /*retain_query_blocks=*/chunked_verify);
+      expand_decode_inputs(input, num_val_tokens, logical_block_size);
 
-  if (impl_->has_request_state_cache()) {
-    input_params.attention.host.kpool_query_lens.assign(num_sequences,
-                                                        num_val_tokens);
-  }
-
+  const bool has_request_state = impl_->has_request_state_cache();
   if (!graph_block_table_capacity) {
     input_params.graph.input_tokens_override.reset();
     set_token_position_tensors(target_decode_input, buf);
   }
   build_decode_metadata(input_params, buf);
-#if defined(USE_NPU)
-  if (graph_block_table_capacity) {
-    layer::ExpandedDecodeMetadataBuilder::update_expanded_decode_host_metadata(
-        input_params);
-  }
-#endif
 
   auto& decode_sampling_params = target_decode_input.sampling_params;
   clear_all_sampling_fields(decode_sampling_params);
@@ -1629,9 +1556,11 @@ ForwardInput MTPWorkerImpl::prepare_decode_inputs(
   scale_decode_parallel_token_counts(input_params, num_val_tokens);
 
   std::vector<int32_t> accepted_prefix_lengths;
-  if (chunked_verify) {
-    accepted_prefix_lengths =
-        this->read_accepted_prefix_lengths(input.input_params);
+  const bool uses_recurrent_state =
+      !input_params.embedding.linear_state_ids.empty() ||
+      impl_->get_causal_lm()->is_hybrid_linear_attention() || has_request_state;
+  if (graph_block_table_capacity || uses_recurrent_state) {
+    accepted_prefix_lengths = read_accepted_prefix_lengths(input.input_params);
     input_params.num_accepted_tokens_host.assign(
         accepted_prefix_lengths.begin(), accepted_prefix_lengths.end());
     if (!graph_block_table_capacity) {
@@ -1642,7 +1571,7 @@ ForwardInput MTPWorkerImpl::prepare_decode_inputs(
 
 #if defined(USE_NPU)
   auto& block_tables = input_params.attention.host.block_tables;
-  if (use_expanded_attention && !block_tables.defined()) {
+  if (!block_tables.defined()) {
     const int64_t block_table_capacity =
         graph_block_table_capacity
             ? *graph_block_table_capacity
@@ -1651,7 +1580,7 @@ ForwardInput MTPWorkerImpl::prepare_decode_inputs(
                   logical_block_size);
     const int64_t row_capacity =
         std::max(num_sequences, options_.max_seqs_per_batch());
-    auto& control_block_tables = spec_verify_control_block_table_buffer_;
+    auto& control_block_tables = decode_control_block_table_buffer_;
     if (!control_block_tables.defined() ||
         control_block_tables.size(/*dim=*/0) < row_capacity ||
         control_block_tables.size(/*dim=*/1) < block_table_capacity) {
@@ -1667,108 +1596,67 @@ ForwardInput MTPWorkerImpl::prepare_decode_inputs(
   }
   if (graph_block_table_capacity) {
     AttentionInputView attention(input_params.attention);
-    const int64_t active_block_table_width =
-        attention.host.block_tables.size(1);
-    const int64_t graph_block_table_columns = *graph_block_table_capacity;
-    if (active_block_table_width != graph_block_table_columns) {
-      torch::Tensor padded_block_tables = torch::zeros(
-          {num_sequences, graph_block_table_columns},
-          attention.host.block_tables.options().device(torch::kCPU));
-      padded_block_tables.narrow(1, 0, active_block_table_width)
-          .copy_(attention.host.block_tables);
-      attention.host.block_tables = std::move(padded_block_tables);
-    }
-
-    const bool initialize_stable_buffer =
-        !spec_verify_attention_host_buffer_.defined();
-    attention.attention_host_buffer = spec_verify_attention_host_buffer_;
-    attention.attention_device_buffer = spec_verify_attention_device_buffer_;
+    attention.attention_host_buffer = decode_graph_attention_host_buffer_;
+    attention.attention_device_buffer = decode_graph_attention_device_buffer_;
     attention.attention_buffer_capacity =
-        initialize_stable_buffer ? 0 : attention.attention_host_buffer.numel();
-    attention.attention_buffer_owner = spec_verify_attention_buffer_owner_;
+        decode_graph_attention_host_buffer_.defined()
+            ? decode_graph_attention_host_buffer_.numel()
+            : 0;
+    attention.attention_buffer_owner = decode_graph_attention_buffer_owner_;
 
-    torch::Tensor expanded_block_tables_flat;
-    const std::vector<int32_t> empty_shared_full_pages;
-    const std::vector<PackedAttentionIntInput> extra_int_inputs{
+    auto pad_table = [graph_block_table_capacity](torch::Tensor& table,
+                                                  int32_t padding_page) {
+      const int64_t missing_columns =
+          *graph_block_table_capacity - table.size(/*dim=*/1);
+      if (missing_columns > 0) {
+        table = torch::constant_pad_nd(
+            table, /*pad=*/{0, missing_columns}, padding_page);
+      }
+    };
+    pad_table(attention.host.block_tables, /*padding_page=*/0);
+    if (attention.host.shared_full_block_table.defined()) {
+      pad_table(attention.host.shared_full_block_table,
+                attention.host.shared_full_read_padding_page);
+    }
+    const std::vector<PackedAttentionIntInput> packed_inputs = {
         {&buf.out_token_ids,
          &target_decode_input.token_ids_host,
          &target_decode_input.token_ids},
         {&buf.out_positions,
          &target_decode_input.positions_host,
          &target_decode_input.positions},
-        {&accepted_prefix_lengths, nullptr, &input_params.num_accepted_tokens},
-        {&input_params.graph.expanded_kv_seq_lens_vec,
-         nullptr,
-         &input_params.graph.expanded_kv_seq_lens},
-        {.device_view = &expanded_block_tables_flat,
-         .request_tensor = &attention.host.block_tables},
-        packed_shared_full_table.defined()
-            ? shared_full_input
-            : PackedAttentionIntInput{.values = &empty_shared_full_pages}};
+        {&accepted_prefix_lengths, nullptr, &input_params.num_accepted_tokens}};
+    const bool initialize = !attention.attention_host_buffer.defined();
     attention.rebuild_device_buffer(
         device_,
-        extra_int_inputs,
-        initialize_stable_buffer ? AttentionBufferReusePolicy::GROWABLE
-                                 : AttentionBufferReusePolicy::FIXED_CAPACITY);
-    if (initialize_stable_buffer) {
-      // Source views are part of the explicit replay contract. Reserve enough
-      // packed storage for any configured decode batch before the first graph
-      // captures their addresses, so a later larger batch cannot relocate the
-      // buffer and invalidate an already captured variant.
-      const uint64_t max_sequences =
-          static_cast<uint64_t>(options_.max_seqs_per_batch());
-      const uint64_t batch_scale =
-          (max_sequences + static_cast<uint64_t>(num_sequences) - 1) /
-          static_cast<uint64_t>(num_sequences);
-      const uint64_t reserve_capacity =
-          attention.attention_buffer_bytes * batch_scale;
-      if (reserve_capacity > attention.attention_buffer_capacity) {
-        attention.reserve_device_buffer_capacity(reserve_capacity, device_);
+        packed_inputs,
+        initialize ? AttentionBufferReusePolicy::GROWABLE
+                   : AttentionBufferReusePolicy::FIXED_CAPACITY);
+    if (initialize) {
+      const uint64_t capacity =
+          attention.attention_buffer_bytes *
+          util::ceil_div(options_.max_seqs_per_batch(), num_sequences);
+      if (capacity > attention.attention_buffer_capacity) {
+        attention.reserve_device_buffer_capacity(capacity, device_);
         attention.rebuild_device_buffer(
             device_,
-            extra_int_inputs,
-            AttentionBufferReusePolicy::FIXED_CAPACITY);
+            packed_inputs,
+            /*reuse_policy=*/AttentionBufferReusePolicy::FIXED_CAPACITY);
       }
     }
-    spec_verify_attention_host_buffer_ = attention.attention_host_buffer;
-    spec_verify_attention_device_buffer_ = attention.attention_device_buffer;
-    input_params.graph.expanded_block_tables = expanded_block_tables_flat.view(
-        {total_num_val_tokens, graph_block_table_columns});
-    layer::ExpandedDecodeMetadataBuilder::populate_expanded_layout(
-        input_params, logical_block_size);
+    decode_graph_attention_host_buffer_ = attention.attention_host_buffer;
+    decode_graph_attention_device_buffer_ = attention.attention_device_buffer;
     input_params.graph.input_tokens_override = target_decode_input.token_ids;
   } else {
     std::vector<PackedAttentionIntInput> extra_int_inputs;
-    std::vector<int32_t> expanded_linear_state_ids;
     if (pack_linear_state_ids) {
-      const auto* packed_linear_state_ids = &linear_state_ids;
-      if (!use_expanded_attention) {
-        expanded_linear_state_ids.reserve(total_num_val_tokens);
-        for (int32_t state_id : linear_state_ids) {
-          expanded_linear_state_ids.insert(
-              expanded_linear_state_ids.end(), num_val_tokens, state_id);
-        }
-        packed_linear_state_ids = &expanded_linear_state_ids;
-      }
       extra_int_inputs.push_back(
-          {packed_linear_state_ids,
+          {&linear_state_ids,
            nullptr,
            &input_params.embedding.linear_state_indices});
     }
-    if (packed_shared_full_table.defined()) {
-      extra_int_inputs.push_back(shared_full_input);
-    }
     AttentionInputView(input_params.attention)
         .rebuild_device_buffer(device_, extra_int_inputs);
-    if (use_expanded_attention) {
-      layer::ExpandedDecodeMetadataBuilder::update_expanded_decode_metadata(
-          input_params, logical_block_size);
-    }
-  }
-  if (expanded_shared_full_flat.defined()) {
-    input_params.attention.device.shared_full_block_table =
-        expanded_shared_full_flat.view(
-            {total_num_val_tokens, packed_shared_full_table.size(/*dim=*/1)});
   }
 #else
   input_params.attention.rebuild_device_buffer(device_);
@@ -1779,9 +1667,8 @@ ForwardInput MTPWorkerImpl::prepare_decode_inputs(
   return target_decode_input;
 }
 
-void MTPWorkerImpl::prepare_static_mtp_graph_tasks_before_final_draft(
-    const ForwardInput& input,
-    int64_t graph_block_table_capacity) {
+void MTPWorkerImpl::prepare_decode_graph_tasks_before_final_draft(
+    const ForwardInput& input) {
 #if defined(USE_NPU)
   if (auto* llm_target = dynamic_cast<LLMWorkerImpl*>(impl_.get())) {
     const auto& params = input.input_params;
@@ -1795,17 +1682,15 @@ void MTPWorkerImpl::prepare_static_mtp_graph_tasks_before_final_draft(
     const auto accepted_prefix_lengths =
         this->read_accepted_prefix_lengths(params);
     const int64_t num_speculative_tokens = options_.num_speculative_tokens();
-    const SpecVerifyGraphTaskSignal signal{
+    const DecodeGraphTaskSignal signal{
         .linear_state_id = embedding.linear_state_ids.front(),
         .num_accepted_tokens = accepted_prefix_lengths.front(),
-        .block_table_width = graph_block_table_capacity,
         .max_kv_seq_len = kv_seq_lens.front() + num_speculative_tokens,
     };
-    llm_target->prepare_static_mtp_graph_tasks(signal, *compute_stream_);
+    llm_target->prepare_decode_graph_tasks(signal, *compute_stream_);
   }
 #else
   (void)input;
-  (void)graph_block_table_capacity;
 #endif
 }
 
@@ -1854,7 +1739,6 @@ ForwardInput MTPWorkerImpl::prepare_draft_extend_inputs(
     prepare_decode_buffers(buffers,
                            batch_ctx,
                            static_cast<size_t>(num_tokens),
-                           /*emit_kv_len=*/true,
                            /*emit_block_tables=*/true);
     embeddings.reserve(num_tokens);
     if (batch_ctx.num_rope_axes == 3) {
@@ -1886,8 +1770,7 @@ ForwardInput MTPWorkerImpl::prepare_draft_extend_inputs(
         DecodeTokenInput token_input;
         token_input.req_id = seq_id;
         token_input.token_id = valid ? state.replay_token_ids[replay_id] : 0;
-        token_input.position_offset =
-            valid ? replay_id - span : -batch_ctx.positions[seq_id];
+        token_input.position_offset = valid ? replay_id - span : 0;
         if (!valid) {
           token_input.cache_slot_override = pad_slot_id;
         }
@@ -1914,12 +1797,10 @@ ForwardInput MTPWorkerImpl::prepare_draft_extend_inputs(
           valid_rows.emplace_back(valid ? 1 : 0);
         }
       }
+      append_decode_request(batch_ctx, seq_id, block_size, buffers);
     }
     build_decode_input(extend_input, buffers);
-    if (draft_impl_->has_request_state_cache()) {
-      input_params.attention.host.kpool_query_lens.assign(
-          batch_ctx.num_requests, uniform_width);
-    } else {
+    if (!draft_impl_->has_request_state_cache()) {
       input_params.num_accepted_tokens = torch::Tensor();
       input_params.num_accepted_tokens_host.clear();
     }
@@ -1954,38 +1835,34 @@ ForwardInput MTPWorkerImpl::prepare_draft_extend_inputs(
         prepare_stream_->record_event_or_sync();
     return extend_input;
   }
-  const std::string_view target_model_type =
+  const std::string_view model_type =
       impl_->context_.get_model_args().model_type();
-  const bool use_uniform_two_rows =
+  const bool repair_partial =
+      dp_enabled ||
+      (Platform::is_npu() && (is_qwen3_5_target_model_type(model_type) ||
+                              is_glm5_next_target_model_type(model_type)));
+  const bool include_previous =
       use_placeholder || dp_enabled ||
-      (Platform::is_npu() &&
-       // Recurrent targets require a uniform verification width.
-       (is_qwen3_5_target_model_type(target_model_type) ||
-        is_glm5_next_target_model_type(target_model_type)) &&
-       std::any_of(last_states.begin(),
-                   last_states.end(),
-                   [](const EmbeddingCache::DecodeState& state) {
-                     return state.all_draft_accepted;
-                   }));
+      std::any_of(last_states.begin(),
+                  last_states.end(),
+                  [](const EmbeddingCache::DecodeState& state) {
+                    return state.all_draft_accepted;
+                  });
+  const int32_t query_width = include_previous ? uniform_width : 1;
 
   DecodeBatchContext batch_ctx = make_decode_batch_context(base_input);
   DecodeBuildBuffers buf;
   prepare_decode_buffers(buf,
                          batch_ctx,
-                         static_cast<size_t>(num_sequences) * 2,
-                         /*emit_kv_len=*/true,
+                         static_cast<size_t>(num_sequences) * query_width,
                          /*emit_block_tables=*/true);
   std::vector<torch::Tensor> expanded_embeddings;
-  std::vector<int32_t> selected_row_idx;
   if (!use_placeholder) {
-    expanded_embeddings.reserve(num_sequences * 2);
-  }
-  if (!use_uniform_two_rows) {
-    selected_row_idx.reserve(num_sequences);
+    expanded_embeddings.reserve(num_sequences * query_width);
   }
 
   static const EmbeddingCache::DecodeState placeholder_state;
-  constexpr std::optional<int32_t> kPlaceholderCacheSlot = 0;
+  const int32_t placeholder_slot = Platform::is_mlu() ? kPadSlotId : 0;
   const int32_t position_advance =
       advance_step ? options_.num_speculative_tokens() + 1 : 0;
 
@@ -2018,35 +1895,18 @@ ForwardInput MTPWorkerImpl::prepare_draft_extend_inputs(
     const bool has_context = state.valid && state.token_id == token_id;
     const auto& embedding =
         has_context ? state.embedding : placeholder_state.embedding;
-    if (use_uniform_two_rows || (has_context && state.all_draft_accepted)) {
-      const bool has_previous = has_context && state.prev_token_id >= 0;
+    if (include_previous) {
+      const bool has_previous = has_context && state.prev_token_id >= 0 &&
+                                (repair_partial || state.all_draft_accepted);
       add_row(has_previous ? state.prev_token_id : token_id,
-              /*position_offset=*/-1,
+              has_previous ? -1 : 0,
               has_previous ? state.prev_embedding : embedding,
-              /*cache_slot_override=*/
-              has_previous ? std::nullopt : kPlaceholderCacheSlot);
+              has_previous ? std::nullopt
+                           : std::optional<int32_t>(placeholder_slot));
     }
 
-    if (!use_uniform_two_rows) {
-      selected_row_idx.emplace_back(
-          static_cast<int32_t>(buf.out_positions.size()));
-    }
     add_row(token_id, /*position_offset=*/0, embedding);
-  }
-
-  if (draft_impl_->has_request_state_cache()) {
-    auto& spans = input_params.attention.host.kpool_query_lens;
-    if (use_uniform_two_rows) {
-      spans.assign(num_sequences, uniform_width);
-    } else {
-      spans.clear();
-      spans.reserve(num_sequences);
-      int32_t begin = 0;
-      for (const int32_t selected : selected_row_idx) {
-        spans.emplace_back(selected + 1 - begin);
-        begin = selected + 1;
-      }
-    }
+    append_decode_request(batch_ctx, seq_id, block_size, buf);
   }
 
   const int32_t num_query_tokens =
@@ -2059,7 +1919,6 @@ ForwardInput MTPWorkerImpl::prepare_draft_extend_inputs(
                                 /*phase=*/"decode extend");
   }
 
-  const int32_t query_width = num_query_tokens / num_sequences;
   if (dp_enabled) {
     scale_decode_parallel_token_counts(input_params, query_width);
   } else {
@@ -2077,14 +1936,11 @@ ForwardInput MTPWorkerImpl::prepare_draft_extend_inputs(
                               /*acquire_graph_capture_lock=*/true);
 #endif
 
-  if (use_uniform_two_rows) {
+  if (include_previous) {
     set_uniform_logits_indices();
   } else {
-    const auto idx_options =
-        sampling.logits_indices().defined()
-            ? sampling.logits_indices().options()
-            : torch::dtype(/*dtype=*/torch::kInt).device(device_);
-    sampling.logits_indices() = async_h2d_tensor(selected_row_idx, idx_options);
+    sampling.logits_indices() = torch::arange(
+        num_sequences, torch::dtype(/*dtype=*/torch::kInt).device(device_));
   }
   extend_input.runtime.metadata_ready_event =
       prepare_stream_->record_event_or_sync();
@@ -2113,9 +1969,7 @@ ForwardInput MTPWorkerImpl::prepare_draft_inputs(const ForwardInput& input,
   auto& input_params = draft_input.input_params;
   input_params.embedding.input_embedding = torch::Tensor();
   const int32_t num_sequences = input_params.meta.num_sequences;
-  if (draft_impl_->has_request_state_cache()) {
-    input_params.attention.host.kpool_query_lens.assign(num_sequences, 1);
-  } else {
+  if (!draft_impl_->has_request_state_cache()) {
     input_params.num_accepted_tokens = torch::Tensor();
     input_params.num_accepted_tokens_host.clear();
   }
@@ -2125,23 +1979,20 @@ ForwardInput MTPWorkerImpl::prepare_draft_inputs(const ForwardInput& input,
   prepare_decode_buffers(buf,
                          batch_ctx,
                          static_cast<size_t>(num_sequences),
-                         /*emit_kv_len=*/true,
                          /*emit_block_tables=*/false,
                          /*emit_token=*/false);
+  buf.out_kv_seq_lens.reserve(batch_ctx.num_requests);
 
   for (int32_t seq_id = 0; seq_id < num_sequences; ++seq_id) {
     DecodeTokenInput token_input;
     token_input.req_id = seq_id;
     token_input.position_offset = position_offset;
     append_decode_token(batch_ctx, token_input, logical_block_size, buf);
+    append_decode_request(batch_ctx, seq_id, logical_block_size, buf);
   }
 
   set_token_position_tensors(draft_input, buf);
   update_kv_lengths_and_slots(input_params, buf);
-  if (target_verify_mode_ == TargetVerifyMode::EXPANDED_VERIFY) {
-    input_params.attention.host.q_cu_seq_lens =
-        util::cu_num_tokens(input_params.attention.host.q_seq_lens);
-  }
   input_params.attention.rebuild_device_buffer(device_);
 #if defined(USE_NPU)
   // Later draft steps share the B cache variant.

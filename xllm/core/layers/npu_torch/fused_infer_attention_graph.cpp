@@ -34,7 +34,9 @@ torch::Tensor xllm::layer::detail::run_fused_infer_attention_graph(
     const std::vector<int64_t>& actual_seq_lengths_kv,
     double scale,
     const ProcessGroup* dcp_group,
-    torch::Tensor& output) {
+    torch::Tensor& output,
+    torch::Tensor mask,
+    int64_t sliding_window) {
   CHECK(graph_context != nullptr && graph_context->capturing)
       << "FIA graph update can only be registered during capture";
   const int32_t dcp_size = dcp_group ? dcp_group->world_size() : 1;
@@ -56,6 +58,8 @@ torch::Tensor xllm::layer::detail::run_fused_infer_attention_graph(
                                                       key.size(/*dim=*/1))
                            : actual_seq_lengths_kv,
       .scale = scale,
+      .sliding_window_ = sliding_window,
+      .masked_ = mask.defined(),
       .softmax_lse_flag = softmax_lse_flag,
   };
   torch::Tensor workspace = graph_context->fused_infer_attention_workspace;
@@ -73,7 +77,9 @@ torch::Tensor xllm::layer::detail::run_fused_infer_attention_graph(
             actual_seq_lengths,
             workspace_signature.actual_seq_lengths_kv,
             scale,
-            softmax_lse_flag);
+            softmax_lse_flag,
+            mask,
+            sliding_window);
     CHECK(workspace.defined()) << "FIA graph workspace must be defined";
     graph_context->fused_infer_attention_workspace_signature =
         std::move(workspace_signature);
@@ -99,7 +105,9 @@ torch::Tensor xllm::layer::detail::run_fused_infer_attention_graph(
                                                           scale,
                                                           workspace,
                                                           output,
-                                                          softmax_lse);
+                                                          softmax_lse,
+                                                          mask,
+                                                          sliding_window);
   c10_npu::NPUTaskGroupHandle handle = c10_npu::graph_task_group_end(stream);
 
   xllm::npu::FusedInferAttentionGraphTask task;
@@ -109,6 +117,7 @@ torch::Tensor xllm::layer::detail::run_fused_infer_attention_graph(
   task.key = key;
   task.value = value;
   task.block_table = block_table;
+  task.mask_ = std::move(mask);
   task.dcp_size = dcp_size;
   task.dcp_rank = dcp_group ? dcp_group->rank() : 0;
   task.capture_order = graph_context->next_capture_order++;

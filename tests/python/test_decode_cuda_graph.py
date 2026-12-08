@@ -63,8 +63,11 @@ def test_cuda_graph_output_snapshots_preserve_structure_and_ownership(kind: str)
 
 
 @pytest.mark.parametrize("layers_to_capture", [(), (1, 0)])
+@pytest.mark.parametrize("query_width", [1, 4])
 @torch.inference_mode()
-def test_qwen3_cuda_graph_preserves_outputs_across_replays(layers_to_capture: tuple[int, ...]) -> None:
+def test_qwen3_cuda_graph_preserves_outputs_across_replays(
+    layers_to_capture: tuple[int, ...], query_width: int
+) -> None:
     if not current_platform.is_cuda() or not torch.cuda.is_available():
         pytest.skip("requires a CUDA device")
     pytest.importorskip("flashinfer")
@@ -92,7 +95,15 @@ def test_qwen3_cuda_graph_preserves_outputs_across_replays(layers_to_capture: tu
     executors = []
     for enable_graph in (False, True):
         executor = ModelExecutor(
-            model, *split_parallel_config({"max_seqs_per_batch": 4, **config, "enable_graph": enable_graph})
+            model,
+            *split_parallel_config(
+                {
+                    "max_seqs_per_batch": 4,
+                    **config,
+                    "enable_graph": enable_graph,
+                    "num_decode_tokens_per_req": query_width,
+                }
+            ),
         )
         executor.bind_kv_caches(
             [
@@ -110,12 +121,19 @@ def test_qwen3_cuda_graph_preserves_outputs_across_replays(layers_to_capture: tu
     retained: list[tuple[torch.Tensor, torch.Tensor]] = []
     for step, requests in enumerate(((0, 1, 2), (0,), (2, 0), (1, 2, 0), (2, 1, 0))):
         batch_size = len(requests)
-        tokens = torch.tensor([11 + request + step for request in requests], dtype=torch.int32, device=device)
-        positions = torch.tensor([lengths[request] for request in requests], dtype=torch.int32, device=device)
+        offsets = torch.arange(query_width, dtype=torch.int32, device=device)
+        tokens = (
+            torch.tensor([11 + request + step for request in requests], dtype=torch.int32, device=device)[:, None]
+            + offsets
+        ).flatten()
+        positions = (
+            torch.tensor([lengths[request] for request in requests], dtype=torch.int32, device=device)[:, None]
+            + offsets
+        ).flatten()
         cumulative_lengths = [0]
         per_seq_lengths = []
         for request in requests:
-            lengths[request] += 1
+            lengths[request] += query_width
             cumulative_lengths.append(cumulative_lengths[-1] + lengths[request])
             per_seq_lengths.append(lengths[request])
         # Give each request a separate reversed physical page; rows may reorder.
@@ -123,12 +141,14 @@ def test_qwen3_cuda_graph_preserves_outputs_across_replays(layers_to_capture: tu
         metadata = SimpleNamespace(
             is_prefill=False,
             is_chunked_prefill=False,
-            slot_mapping=pages * 128 + positions,
+            max_query_len=query_width,
+            qo_indptr=torch.arange(0, query_width * batch_size + 1, query_width, dtype=torch.int32, device=device),
+            slot_mapping=pages.repeat_interleave(query_width) * 128 + positions,
             kv_cu_seq_lens=torch.tensor(cumulative_lengths, dtype=torch.int32, device=device),
             kv_seq_lens_host=torch.tensor(per_seq_lengths, dtype=torch.int32),
             paged_kv_indptr=torch.arange(batch_size + 1, dtype=torch.int32, device=device),
             paged_kv_indices=pages,
-            paged_kv_last_page_len=positions + 1,
+            paged_kv_last_page_len=torch.tensor(per_seq_lengths, dtype=torch.int32, device=device),
         )
         assert graph_runner.can_execute(tokens, metadata)
         expected = executors[0].execute(tokens, positions, metadata)
@@ -136,15 +156,17 @@ def test_qwen3_cuda_graph_preserves_outputs_across_replays(layers_to_capture: tu
         if layers_to_capture:
             assert isinstance(expected, tuple) and isinstance(actual, tuple)
             assert len(actual) == 2
-            assert actual[1].shape == (batch_size, config["hidden_size"] * len(layers_to_capture))
+            assert actual[1].shape == (batch_size * query_width, config["hidden_size"] * len(layers_to_capture))
             pairs = zip(actual, expected)
         else:
             assert isinstance(expected, torch.Tensor) and isinstance(actual, torch.Tensor)
             pairs = [(actual, expected)]
         for result, reference in pairs:
-            assert result.shape[0] == batch_size
+            assert result.shape[0] == batch_size * query_width
             assert torch.isfinite(result).all()
-            torch.testing.assert_close(result, reference, rtol=0, atol=0)
+            torch.testing.assert_close(
+                result, reference, rtol=0 if query_width == 1 else 1e-2, atol=0 if query_width == 1 else 1e-3
+            )
             retained.append((result, reference.clone()))
     # Reusing the same bucket must not overwrite either previously returned tensor.
     for result, reference in retained:

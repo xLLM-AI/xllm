@@ -109,7 +109,6 @@ def test_mla_index_cache_update_replays_dynamic_valid_rows(
             kv_seq_lens=torch.ones(4, dtype=torch.int32, device=npu_device),
             kv_seq_lens_host_values=[1] * 4,
             q_cu_seq_lens=None,
-            expanded_decode_metadata=None,
             is_prefill=False,
             is_chunked_prefill=False,
             has_kv_shard=False,

@@ -23,7 +23,7 @@ bool is_acl_graph_decode_capture_allowed(uint32_t batch_size,
                                          uint32_t max_batch_size,
                                          uint32_t dp_size,
                                          bool is_graph_warmup,
-                                         int32_t num_decode_tokens_per_req) {
+                                         uint32_t num_tokens) {
   if (batch_size == 0 || dp_size == 0) {
     return false;
   }
@@ -49,17 +49,13 @@ bool is_acl_graph_decode_capture_allowed(uint32_t batch_size,
     }
   }
 
-  // No-padding MTP warmup also captures compatibility buckets in token rows.
-  if (num_decode_tokens_per_req <= 1 ||
-      batch_size > max_full_local_batch_size) {
+  if (num_tokens <= batch_size || batch_size > max_full_local_batch_size) {
     return false;
   }
-  const uint64_t token_batch_size =
-      static_cast<uint64_t>(batch_size) * num_decode_tokens_per_req;
+  const uint32_t query_width = num_tokens / batch_size;
   const uint64_t max_token_batch_size =
-      static_cast<uint64_t>(max_full_local_batch_size) *
-      num_decode_tokens_per_req;
-  return is_acl_graph_compatibility_batch_size(token_batch_size,
+      static_cast<uint64_t>(max_full_local_batch_size) * query_width;
+  return is_acl_graph_compatibility_batch_size(num_tokens,
                                                max_token_batch_size);
 }
 

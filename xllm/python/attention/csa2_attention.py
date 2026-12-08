@@ -356,14 +356,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         ctx = layer._csa2_ctx
         if ctx is None:
             raise RuntimeError(f"DeepSeek-V4.1 layer {layer_id} ran without its CSA2 context")
-        if dsa.is_acl_graph:
-            # Decode-graph contract: one token row per sequence. The host list
-            # is a capture-stable constant, so never sync-read the device
-            # tensor inside the captured stream (aclrtMemcpy on a captured
-            # stream fails with 107030).
-            q_lens = [1] * dsa.seq_lens_q.numel()
-        else:
-            q_lens = dsa.seq_lens_q_host
+        q_lens = dsa.seq_lens_q_host
         ctx_lens = dsa.seq_lens
 
         if self._v41_shared is None:

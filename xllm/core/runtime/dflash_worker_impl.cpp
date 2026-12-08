@@ -34,7 +34,6 @@ limitations under the License.
 #endif
 #if defined(USE_NPU)
 #include "core/kv_cache/transfer/kv_transfer_completion.h"
-#include "core/layers/common/expanded_decode_metadata_builder.h"
 #endif
 #include "core/common/constants.h"
 #include "core/common/types.h"
@@ -102,16 +101,9 @@ bool DFlashWorkerImpl::prepare_draft_metadata(ForwardInput& query_input) {
     meta.actual_num_sequences *= num_decode_tokens_per_req;
     return false;
   }
-  return prepare_draft_padding_tokens(query_input);
-}
-
-bool DFlashWorkerImpl::prepare_draft_padding_tokens(ForwardInput& query_input) {
   if (!ModelConfig::is_python_model_impl(options_.model_impl())) {
     return false;
   }
-  auto& params = query_input.input_params;
-  auto& meta = params.meta;
-  const int32_t num_decode_tokens_per_req = meta.q_max_seq_len;
   std::replace(params.parallel.dp_global_token_nums.begin(),
                params.parallel.dp_global_token_nums.end(),
                /*old_value=*/0,
@@ -187,45 +179,6 @@ bool DFlashWorkerImpl::init_model(const std::string& model_weights_path,
         AuxHiddenCapture::aux_hidden_dim(target_args);
   }
   return result;
-}
-
-void DFlashWorkerImpl::prepare_target_input(ForwardInput& input) {
-#if defined(USE_NPU)
-  const bool idle_decode =
-      input.input_params.meta.num_sequences == 0 &&
-      input.input_params.meta.batch_forward_type.is_decode();
-#endif
-  SpeculativeWorkerImpl::prepare_target_input(input);
-#if defined(USE_NPU)
-  auto& params = input.input_params;
-  const auto& target_options = impl_->options();
-  if (!idle_decode || !params.meta.batch_forward_type.is_chunked_prefill() ||
-      !target_options.enable_graph() ||
-      !ModelConfig::is_python_model_impl(target_options.model_impl())) {
-    return;
-  }
-
-  // Generic multi-token padding selects chunked prefill. Idle block targets
-  // must instead join the active ranks' decode-graph collectives.
-  const int32_t query_width = params.meta.q_max_seq_len;
-  DecodeBuildBuffers buffers;
-  buffers.out_block_table_stride = 1;
-  buffers.out_q_seq_lens = {query_width};
-  buffers.out_kv_seq_lens = {query_width};
-  buffers.out_new_cache_slots.assign(query_width, kPadSlotId);
-  buffers.out_block_tables = {kPaddingBlockId};
-  buffers.out_paged_kv_indptr = {0, 1};
-  buffers.out_paged_kv_indices = {kPaddingBlockId};
-  buffers.out_paged_kv_last_page_len = {query_width};
-  build_decode_metadata(params, buffers);
-  params.meta.num_sequences = 0;
-  params.attention.rebuild_device_buffer(
-      impl_->context_.get_tensor_options().device());
-  if (target_is_hybrid_recurrent_) {
-    layer::ExpandedDecodeMetadataBuilder::update_expanded_decode_metadata(
-        params, target_options.block_size());
-  }
-#endif
 }
 
 std::optional<ForwardOutput> DFlashWorkerImpl::step_empty(
@@ -363,6 +316,10 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_decode(
       params.embedding.embedding_ids, params.embedding.request_ids);
   ForwardInput input = raw_input.clone();
   update_decode_step_input(input, last_states);
+  if (!params.embedding.linear_state_ids.empty() ||
+      impl_->get_causal_lm()->is_hybrid_linear_attention()) {
+    correct_target_decode_positions(input);
+  }
   c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();
   if (input.sampling_params.min_token_positions().defined()) {
     const torch::Tensor logical_positions = draft_positions_host(input).to(
@@ -454,11 +411,15 @@ std::optional<ForwardOutput> DFlashWorkerImpl::finalize_verify(
   prepare_decode_buffers(buf,
                          batch_ctx,
                          capacity,
-                         /*emit_kv_len=*/input.has_multimodal(),
                          /*emit_block_tables=*/false,
                          /*emit_token=*/false);
   std::vector<int64_t> accepted_idxes;
   accepted_idxes.reserve(capacity);
+  const bool use_cache_positions = input.has_multimodal();
+  std::vector<int32_t> cache_positions;
+  if (use_cache_positions) {
+    cache_positions.reserve(capacity);
+  }
   const int64_t* tokens = accepted_tokens.const_data_ptr<int64_t>();
   for (int32_t seq_id = 0; seq_id < batch_ctx.num_requests; ++seq_id) {
     const int64_t row_offset = static_cast<int64_t>(seq_id) * token_width;
@@ -469,7 +430,11 @@ std::optional<ForwardOutput> DFlashWorkerImpl::finalize_verify(
       DecodeTokenInput token_input;
       token_input.req_id = seq_id;
       token_input.position_offset = token_idx;
-      append_decode_token(batch_ctx, token_input, block_size, buf);
+      const int32_t cache_position =
+          append_decode_token(batch_ctx, token_input, block_size, buf);
+      if (use_cache_positions) {
+        cache_positions.emplace_back(cache_position);
+      }
       accepted_idxes.emplace_back(row_offset + token_idx);
     }
   }
@@ -481,12 +446,8 @@ std::optional<ForwardOutput> DFlashWorkerImpl::finalize_verify(
         embeddings.flatten(/*start_dim=*/0, /*end_dim=*/1)
             .index_select(/*dim=*/0, accepted_index);
     torch::Tensor positions_device;
-    if (input.has_multimodal()) {
-      for (int32_t& length : buf.out_kv_seq_lens) {
-        --length;
-      }
-      positions_device =
-          async_h2d_tensor(buf.out_kv_seq_lens, device_.unwrap());
+    if (use_cache_positions) {
+      positions_device = async_h2d_tensor(cache_positions, device_.unwrap());
     } else {
       positions_device = async_h2d_tensor(buf.out_positions, device_.unwrap());
     }
@@ -523,8 +484,7 @@ torch::Tensor DFlashWorkerImpl::anchor_token_ids(
 void DFlashWorkerImpl::prepare_validate_inputs(const ForwardInput& input,
                                                ForwardInput& validate_input) {
   c10::StreamGuard stream_guard = prepare_stream_->set_stream_guard();
-  SpeculativeWorkerImpl::prepare_validate_inputs(
-      input, validate_input, !target_is_hybrid_recurrent_);
+  SpeculativeWorkerImpl::prepare_validate_inputs(input, validate_input);
   validate_input.input_params.embedding.input_embedding = torch::Tensor();
   if (target_is_hybrid_recurrent_) {
     auto& input_params = validate_input.input_params;
@@ -535,12 +495,6 @@ void DFlashWorkerImpl::prepare_validate_inputs(const ForwardInput& input,
     input_params.num_accepted_tokens =
         torch::tensor(accepted_prefix_lengths,
                       validate_input.token_ids.options().dtype(torch::kInt32));
-#if defined(USE_NPU)
-    if (impl_->options().enable_graph()) {
-      layer::ExpandedDecodeMetadataBuilder::update_expanded_decode_metadata(
-          input_params, options_.block_size());
-    }
-#endif
   }
   validate_input.runtime.metadata_ready_event =
       prepare_stream_->record_event_or_sync();
@@ -570,14 +524,13 @@ void DFlashWorkerImpl::prepare_query_inputs(ForwardInput& query_input) {
     const int32_t num_requests = input_params.meta.num_sequences;
     const int32_t num_decode_tokens_per_req =
         draft_impl_->context_.num_decode_tokens_per_req();
-    DecodeBuildBuffers buf = expand_decode_inputs(
-        query_input,
-        num_decode_tokens_per_req,
-        draft_impl_->options().block_size(),
-        /*retain_query_blocks=*/input_params.meta.q_max_seq_len > 1,
-        context_.get_model_args()
-            .speculative_args()
-            .block_diffusion_mask_token_id());
+    DecodeBuildBuffers buf =
+        expand_decode_inputs(query_input,
+                             num_decode_tokens_per_req,
+                             draft_impl_->options().block_size(),
+                             context_.get_model_args()
+                                 .speculative_args()
+                                 .block_diffusion_mask_token_id());
     const int32_t num_logits = num_requests * num_speculative_tokens;
     const auto& draft_query_indices = draft_logits_indices_.get(
         num_logits, [&]() { return build_draft_logits_indices(num_requests); });

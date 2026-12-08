@@ -106,7 +106,6 @@ def _metadata(
         q_cu_host_values=None,
         q_cu_seq_lens=q_cu_seq_lens,
         q_seq_lens=(torch.tensor(query_lengths, dtype=torch.int32) if query_lengths is not None else None),
-        expanded_decode_metadata=None,
         is_prefill=is_prefill,
         is_chunked_prefill=is_chunked_prefill,
         is_mixed=is_mixed,

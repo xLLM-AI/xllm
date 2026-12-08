@@ -282,53 +282,19 @@ For a candidate budget of `K`, the current producers use:
 
 The worker retains responsibility for the execution role and sampling indices.
 
-`execution_batch.num_scheduled_tokens` preserves logical request widths when
-attention has expanded to single-token rows. Target verification derives the
-request groups from host query lengths or the configured width to pad complete requests.
-Block draft graphs derive their query width from `max_query_len` and validate
-the Host query boundaries once before capture or replay.
+Decode metadata carries one query length, KV length and block-table row per
+request. Query tokens, positions and cache write slots stay packed in token order.
+The attention backend uses the query lengths to map tokens to their requests.
 
 ### Decode graph preparation
 
-`DecodeAclGraphRunner` handles ordinary, expanded verification and request-row
-multi-token decode through the same entry allocation and replay path. The call
-sequence is `prepare_execution` → `warmup` → `execute`. Admission returns `None` for an
-unsupported layout before graph capture or replay starts. An admitted
-step returns `DecodeAclGraphPreparation`, which borrows the normalized attention
-metadata, records the padded physical token count, and retains any resolved
-expanded/KV metadata. The executor passes this result to both later calls and
-keeps it local to that execution; callers must prepare again after scheduler
-metadata changes.
+`DecodeAclGraphRunner` derives the uniform width from the request count and
+validates host query boundaries before capture or replay. It pads to whole
+requests. Graph keys include the query width, padded token count and KV capacity.
 
-The runner's `max_batch` always counts physical token rows, including every
-query token of a multi-token request. The executor rounds the per-rank request
-budget before expanding it to token capacity. Request-row graph keys include the
-padded token count, query width and page capacity; DP padding preserves complete
-requests. Their KV tables retain one row per request; token-row decode keeps
-its existing per-token KV representation. Request-row layouts can serve either
-causal or non-causal attention. Both layouts share graph preparation,
-capture, replay and DP coordination, with layout-specific buffer filling.
-
-Python draft decode metadata keeps both prefill flags false, including for
-multi-token requests. The native metadata can retain kernel-routing flags;
-the Python metadata view removes that convention at the bridge. Request
-admission uses host query boundaries and the KV tensor shapes to resolve the
-layout without reading query lengths back from the device.
-`DecodeAclGraphPreparation` retains the padded token count and request page
-capacity. One runner can capture both KV row layouts, with buffer and output
-ownership attached to each graph entry. Attention mask semantics stay
-with the attention layer and backend. Genuine prefill and chunked prefill
-remain separate phases and are rejected by the decode graph runner.
-
-The runner owns its KV capacity tiers and uses `is_graph_warmup` to select
-startup pre-capture. Request-row decode pre-captures power-of-two capacity tiers
-covering the full model context. The minimum profile context and query lookahead
-are shared by runtime bucket selection and startup tiers; DP ranks capture
-model-wide tiers in the same order before their local shape. Token-row decode
-keeps its existing capacity tiers and startup-only capture rules. The existing
-`disable_graph_warmup` option skips synthetic startup warmup and retains lazy
-capture from real requests. Context KV writes use eager execution for buckets
-that startup warmup did not capture.
+The executor passes the same `DecodeAclGraphPreparation` from `prepare_execution`
+to `warmup` and `execute` for the current forward. The backend owns causal masking
+and cache addressing. `disable_graph_warmup` skips synthetic startup capture.
 
 ## Adding an operator
 

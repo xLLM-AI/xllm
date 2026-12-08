@@ -30,8 +30,9 @@ struct PagedAttentionTilingLayout {
   int64_t header_words = 0;
   int64_t row_stride_words = 0;
   int64_t max_kv_seq_len_offset = 0;
-  int64_t kv_split_length_offset = 0;
-  int64_t kv_split_core_count_offset = 0;
+  int64_t mask_capacity_word_idx_ = 0;
+  int64_t request_mask_word_idx_ = 0;
+  int64_t request_mask_high_word_idx_ = 0;
   int64_t row_kv_seq_len_offset = 0;
   uint32_t tiling_key = 0;
 };
@@ -41,19 +42,18 @@ inline std::optional<int64_t> paged_attention_tiling_required_words(
     int64_t num_rows) {
   if (layout.buffer_words <= 0 || layout.header_words <= 0 ||
       layout.row_stride_words <= 0 || num_rows <= 0 ||
-      layout.max_kv_seq_len_offset < 0 || layout.kv_split_length_offset < 0 ||
-      layout.kv_split_core_count_offset < 0 ||
+      layout.max_kv_seq_len_offset < 0 || layout.mask_capacity_word_idx_ < 0 ||
       layout.row_kv_seq_len_offset < layout.header_words ||
+      layout.request_mask_word_idx_ < layout.row_kv_seq_len_offset ||
       num_rows > (std::numeric_limits<int64_t>::max() -
-                  layout.row_kv_seq_len_offset - 1) /
+                  layout.request_mask_word_idx_ - 1) /
                      layout.row_stride_words) {
     return std::nullopt;
   }
-  const int64_t words = layout.row_kv_seq_len_offset +
+  const int64_t words = layout.request_mask_word_idx_ +
                         (num_rows - 1) * layout.row_stride_words + 1;
   if (layout.max_kv_seq_len_offset >= layout.buffer_words ||
-      layout.kv_split_length_offset >= layout.buffer_words ||
-      layout.kv_split_core_count_offset >= layout.buffer_words ||
+      layout.mask_capacity_word_idx_ >= layout.buffer_words ||
       words > layout.buffer_words) {
     return std::nullopt;
   }
@@ -66,8 +66,9 @@ inline bool operator==(const PagedAttentionTilingLayout& lhs,
          lhs.header_words == rhs.header_words &&
          lhs.row_stride_words == rhs.row_stride_words &&
          lhs.max_kv_seq_len_offset == rhs.max_kv_seq_len_offset &&
-         lhs.kv_split_length_offset == rhs.kv_split_length_offset &&
-         lhs.kv_split_core_count_offset == rhs.kv_split_core_count_offset &&
+         lhs.mask_capacity_word_idx_ == rhs.mask_capacity_word_idx_ &&
+         lhs.request_mask_word_idx_ == rhs.request_mask_word_idx_ &&
+         lhs.request_mask_high_word_idx_ == rhs.request_mask_high_word_idx_ &&
          lhs.row_kv_seq_len_offset == rhs.row_kv_seq_len_offset &&
          lhs.tiling_key == rhs.tiling_key;
 }
@@ -98,8 +99,9 @@ parse_custom_paged_attention_tiling_layout(
   constexpr int64_t kHeaderWordsOffset = 17;
   constexpr int64_t kRowStrideWordsOffset = 18;
   constexpr int64_t kMaxKvSeqLenOffset = 22;
-  constexpr int64_t kKvSplitLengthOffset = 23;
-  constexpr int64_t kKvSplitCoreCountOffset = 24;
+  constexpr int64_t kMaskCapacityOffset = 13;
+  constexpr int64_t kRequestMaskLowWordIdx = 14;
+  constexpr int64_t kRequestMaskHighWordIdx = 10;
   constexpr int64_t kRowKvSeqLenFieldOffset = 1;
   constexpr int64_t kAtbV1HeaderWords = 44;
   constexpr int64_t kAtbV1RowStrideWords = 17;
@@ -120,8 +122,9 @@ parse_custom_paged_attention_tiling_layout(
   layout.header_words = header_words;
   layout.row_stride_words = row_stride_words;
   layout.max_kv_seq_len_offset = kMaxKvSeqLenOffset;
-  layout.kv_split_length_offset = kKvSplitLengthOffset;
-  layout.kv_split_core_count_offset = kKvSplitCoreCountOffset;
+  layout.mask_capacity_word_idx_ = kMaskCapacityOffset;
+  layout.request_mask_word_idx_ = header_words + kRequestMaskLowWordIdx;
+  layout.request_mask_high_word_idx_ = header_words + kRequestMaskHighWordIdx;
   layout.row_kv_seq_len_offset = header_words + kRowKvSeqLenFieldOffset;
   layout.tiling_key = tiling_words[kTilingKeyOffset];
   return layout;

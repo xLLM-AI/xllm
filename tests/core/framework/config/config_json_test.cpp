@@ -831,32 +831,6 @@ TEST(ConfigPrecedenceTest, InitializeAppliesCliOverConfigOverDefault) {
   std::filesystem::remove(config_path);
 }
 
-TEST(SpeculativeConfigTest, ClassifiesClosedTargetSpecVerifyPolicy) {
-  struct TestCase {
-    std::string_view model_type;
-    TargetVerifyMode native_mode;
-    TargetVerifyMode python_mode;
-  };
-  using Mode = TargetVerifyMode;
-  const TestCase test_cases[] = {
-      {"qwen3_5_moe_text", Mode::EXPANDED_VERIFY, Mode::EXPANDED_VERIFY},
-      {"deepseek_v4", Mode::GENERIC, Mode::EXPANDED_VERIFY},
-      {"mimo", Mode::CAUSAL_CHUNKED_PREFILL, Mode::CAUSAL_CHUNKED_PREFILL},
-      {"glm5_next", Mode::CAUSAL_CHUNKED_PREFILL, Mode::EXPANDED_VERIFY},
-      {"qwen3_5_moe_mtp", Mode::GENERIC, Mode::GENERIC},
-  };
-
-  for (const auto& test_case : test_cases) {
-    SCOPED_TRACE(test_case.model_type);
-    EXPECT_EQ(SpeculativeConfig::classify_target_spec_verify_mode(
-                  test_case.model_type, /*is_python_model=*/false),
-              test_case.native_mode);
-    EXPECT_EQ(SpeculativeConfig::classify_target_spec_verify_mode(
-                  test_case.model_type, /*is_python_model=*/true),
-              test_case.python_mode);
-  }
-}
-
 TEST(SpeculativeConfigTest, ExplicitTokensOverrideCheckpoint) {
   google::FlagSaver flag_saver;
   const auto dir =

@@ -72,8 +72,8 @@ ForwardInput make_shared_forward_input() {
                          torch::tensor({3, 7}, torch::kInt),
                          torch::tensor({{1, 2, 3}, {4, 5, 6}}, torch::kInt),
                          {4, 8});
-  input.input_params.attention.host.shared_full_block_table =
-      torch::tensor({{120, 122, 124}, {180, 182, 184}}, torch::kInt);
+  input.input_params.attention.host.shared_full_block_table = torch::tensor(
+      {{120, 122, 124}, {180, 182, 184}}, /*options=*/torch::kInt);
   return input;
 }
 
@@ -84,12 +84,13 @@ TEST_F(TwoRequestDecodeTest, AppendDecodeRowBuildsSlotsAndKvGeometry) {
   prepare_decode_buffers(buf,
                          ctx,
                          2,
-                         /*emit_kv_len=*/true,
                          /*emit_block_tables=*/true);
   append_decode_token(
       ctx, {.req_id = 0, .token_id = 10, .position_offset = 1}, 4, buf);
+  append_decode_request(ctx, /*request_id=*/0, /*block_size=*/4, buf);
   append_decode_token(
       ctx, {.req_id = 1, .token_id = -2, .position_offset = 2}, 4, buf);
+  append_decode_request(ctx, /*request_id=*/1, /*block_size=*/4, buf);
 
   EXPECT_EQ(buf.out_token_ids, std::vector<int32_t>({10, -2}));
   EXPECT_EQ(buf.out_positions, std::vector<int32_t>({5, 10}));
@@ -127,24 +128,27 @@ TEST(DecodeInputBuilderTest, PreservesRequestGroupsAndAbsoluteHistory) {
   prepare_decode_buffers(buffers,
                          context,
                          3,
-                         /*emit_kv_len=*/true,
                          /*emit_block_tables=*/true,
                          /*emit_token=*/false);
-  for (const auto& [sequence, offset] :
-       {std::pair{0, 0}, std::pair{0, 1}, std::pair{1, 0}}) {
-    append_decode_token(context,
-                        {.req_id = sequence, .position_offset = offset},
-                        /*block_size=*/4,
-                        buffers);
-  }
+  append_decode_token(context, {.req_id = 0}, /*block_size=*/4, buffers);
+  append_decode_request(context, /*request_id=*/0, /*block_size=*/4, buffers);
+  append_decode_token(context, {.req_id = 1}, /*block_size=*/4, buffers);
+  append_decode_token(context,
+                      {.req_id = 1, .position_offset = 1},
+                      /*block_size=*/4,
+                      buffers);
+  append_decode_request(context, /*request_id=*/1, /*block_size=*/4, buffers);
   ModelParams params;
   params.meta.actual_num_sequences = 2;
   build_decode_metadata(params, buffers);
-  const auto& batch = params.meta.execution_batch;
-  EXPECT_EQ(batch.num_reqs, 2);
-  EXPECT_EQ(batch.num_tokens, 3);
-  EXPECT_EQ(batch.num_scheduled_tokens, std::vector<int32_t>({2, 1}));
-  EXPECT_EQ(batch.query_start_loc, std::vector<int32_t>({0, 2, 3}));
+  const std::vector<int32_t> query_lengths{1, 2};
+  const std::vector<int32_t> kv_lengths{5, 10};
+  const std::vector<int32_t> query_offsets{0, 1, 3};
+  EXPECT_EQ(params.attention.host.q_seq_lens, query_lengths);
+  EXPECT_EQ(params.attention.host.kv_seq_lens, kv_lengths);
+  EXPECT_EQ(params.attention.host.block_tables.size(/*dim=*/0),
+            kv_lengths.size());
+  EXPECT_EQ(params.meta.execution_batch.query_start_loc, query_offsets);
 }
 
 TEST_F(TwoRequestDecodeTest,
@@ -158,40 +162,29 @@ TEST_F(TwoRequestDecodeTest,
       input, /*num_decode_tokens_per_req=*/2, /*block_size=*/4);
   ModelParams params;
   build_decode_metadata(params, buffers);
-  EXPECT_EQ(params.meta.num_sequences, 4);
+  EXPECT_EQ(params.meta.num_sequences, 2);
   EXPECT_TRUE(params.meta.execution_batch.query_start_loc.empty());
   EXPECT_TRUE(params.meta.execution_batch.num_scheduled_tokens.empty());
 }
 
 TEST(DecodeInputBuilderTest,
      VerifyRowsPreserveFinalTargetAndLogicalDraftPages) {
-  for (const bool retain_query_blocks : {false, true}) {
-    SCOPED_TRACE(retain_query_blocks);
-    ForwardInput input = make_shared_forward_input();
-    DecodeBuildBuffers buffers =
-        expand_decode_inputs(input,
-                             /*num_decode_tokens_per_req=*/2,
-                             /*block_size=*/4,
-                             retain_query_blocks);
-    EXPECT_EQ(buffers.out_new_cache_slots,
-              std::vector<int32_t>({7, 8, 23, 24}));
+  ForwardInput input = make_shared_forward_input();
+  DecodeBuildBuffers buffers =
+      expand_decode_inputs(input,
+                           /*num_decode_tokens_per_req=*/2,
+                           /*block_size=*/4);
+  EXPECT_EQ(buffers.out_new_cache_slots, (std::vector<int32_t>{7, 8, 23, 24}));
 
-    build_decode_metadata(input.input_params, buffers);
-    const torch::Tensor expected_pages =
-        retain_query_blocks
-            ? torch::tensor({{120, 122, 124}, {180, 182, 184}}, torch::kInt)
-            : torch::tensor({{120, 122, 124},
-                             {120, 122, 124},
-                             {180, 182, 184},
-                             {180, 182, 184}},
-                            torch::kInt);
-    EXPECT_TRUE(
-        torch::equal(input.input_params.attention.host.shared_full_block_table,
-                     expected_pages));
-    EXPECT_EQ(tensor_to_vector<int32_t>(
-                  input.input_params.attention.host.shared_full_slot_mapping),
-              std::vector<int32_t>({483, 488, 731, 736}));
-  }
+  build_decode_metadata(input.input_params, buffers);
+  const torch::Tensor expected_pages = torch::tensor(
+      {{120, 122, 124}, {180, 182, 184}}, /*options=*/torch::kInt);
+  EXPECT_TRUE(
+      torch::equal(input.input_params.attention.host.shared_full_block_table,
+                   expected_pages));
+  EXPECT_EQ(tensor_to_vector<int32_t>(
+                input.input_params.attention.host.shared_full_slot_mapping),
+            (std::vector<int32_t>{483, 488, 731, 736}));
 }
 
 TEST(DecodeInputBuilderTest, VerifyPaddingNeverWritesFiniteReadPage) {
@@ -224,7 +217,6 @@ TEST(DecodeInputBuilderTest, PaddingOverridesSuppressFinalWrites) {
     prepare_decode_buffers(buffers,
                            context,
                            /*num_tokens=*/1,
-                           /*emit_kv_len=*/true,
                            /*emit_block_tables=*/true);
     append_decode_token(context,
                         {.req_id = 0,
@@ -232,6 +224,7 @@ TEST(DecodeInputBuilderTest, PaddingOverridesSuppressFinalWrites) {
                          .cache_slot_override = padding_slot},
                         /*block_size=*/4,
                         buffers);
+    append_decode_request(context, /*request_id=*/0, /*block_size=*/4, buffers);
     build_decode_metadata(input.input_params, buffers);
 
     EXPECT_EQ(input.input_params.attention.host.new_cache_slots,
@@ -254,7 +247,6 @@ TEST(DecodeInputBuilderTest, DraftSlotsUpdateWithoutRebuildingPageTables) {
   prepare_decode_buffers(buffers,
                          context,
                          /*num_tokens=*/2,
-                         /*emit_kv_len=*/true,
                          /*emit_block_tables=*/false,
                          /*emit_token=*/false);
   for (int32_t request = 0; request < 2; ++request) {
@@ -262,6 +254,7 @@ TEST(DecodeInputBuilderTest, DraftSlotsUpdateWithoutRebuildingPageTables) {
                         {.req_id = request, .position_offset = 1},
                         /*block_size=*/4,
                         buffers);
+    append_decode_request(context, request, /*block_size=*/4, buffers);
   }
   update_kv_lengths_and_slots(input.input_params, buffers);
 
@@ -305,21 +298,6 @@ TEST(DecodeInputBuilderTest, VlmVerifyRowsPreserveVisionState) {
             deep_stack.data_ptr());
 }
 
-TEST_F(TwoRequestDecodeTest, FlatExpansionCommitsOneRowPerToken) {
-  DecodeBuildBuffers buf = expand_decode_inputs(
-      input, /*num_decode_tokens_per_req=*/2, /*block_size=*/4);
-
-  EXPECT_EQ(buf.out_token_ids, std::vector<int32_t>({10, -1, 20, -1}));
-  EXPECT_EQ(buf.out_positions, std::vector<int32_t>({4, 5, 8, 9}));
-  EXPECT_EQ(buf.out_new_cache_slots, std::vector<int32_t>({4, 5, 20, 21}));
-
-  build_decode_metadata(input.input_params, buf);
-  EXPECT_EQ(tensor_to_vector<int32_t>(
-                input.input_params.attention.device.paged_kv_indptr),
-            std::vector<int32_t>({0, 2, 4, 7, 10}));
-  EXPECT_EQ(input.input_params.meta.num_sequences, 4);
-}
-
 TEST(DecodeInputBuilderTest, NonCausalTokensShareFullQueryKvLength) {
   const std::vector<int32_t> kv_seq_lens = {5, 9};
   const std::vector<torch::Tensor> multi_block_tables = {
@@ -332,18 +310,13 @@ TEST(DecodeInputBuilderTest, NonCausalTokensShareFullQueryKvLength) {
   input.input_params.attention.host.is_causal = false;
   DecodeBuildBuffers buf = expand_decode_inputs(
       input, /*num_decode_tokens_per_req=*/3, /*block_size=*/4);
-  EXPECT_EQ(buf.out_kv_seq_lens, std::vector<int32_t>({7, 7, 7, 11, 11, 11}));
+  EXPECT_EQ(buf.out_kv_seq_lens, (std::vector<int32_t>{7, 11}));
   EXPECT_EQ(buf.out_positions, std::vector<int32_t>({4, 5, 6, 8, 9, 10}));
-  ASSERT_EQ(buf.out_multi_block_tables.size(), 1);
-  ASSERT_EQ(buf.out_multi_block_tables[0].size(), 6);
-  EXPECT_EQ(buf.out_multi_block_tables[0][0], std::vector<int32_t>({0, 1, 2}));
-  EXPECT_EQ(buf.out_multi_block_tables[0][3], std::vector<int32_t>({3, 4, 5}));
-
   build_decode_metadata(input.input_params, buf);
-  EXPECT_EQ(input.input_params.meta.num_sequences, 6);
+  EXPECT_EQ(input.input_params.meta.num_sequences, 2);
   EXPECT_TRUE(input.input_params.meta.batch_forward_type.is_decode());
   EXPECT_EQ(input.input_params.attention.host.q_cu_seq_lens,
-            std::vector<int32_t>({0, 1, 2, 3, 4, 5, 6}));
+            (std::vector<int32_t>{0, 3, 6}));
 }
 
 TEST(DecodeInputBuilderTest, ResolveTokenWithPositionOffset) {

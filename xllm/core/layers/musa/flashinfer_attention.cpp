@@ -43,28 +43,6 @@ bool is_fa3_shape_supported(int64_t head_size,
   return head_size == 256 && (gqa_ratio == 6 || gqa_ratio == 8);
 }
 
-AttentionMetadata build_expanded_decode_metadata(
-    const AttentionMetadata& attn_metadata) {
-  AttentionMetadata decode_meta = attn_metadata;
-  const ExpandedDecodeMetadata& expanded = attn_metadata.expanded_decode;
-  const int64_t expanded_batch = expanded.paged_kv_indptr.size(0) - 1;
-  const torch::Device expanded_device = expanded.paged_kv_indptr.device();
-  const torch::TensorOptions expanded_int_options =
-      torch::TensorOptions().dtype(torch::kInt32).device(expanded_device);
-  decode_meta.paged_kv_indptr = expanded.paged_kv_indptr;
-  decode_meta.paged_kv_indices = expanded.paged_kv_indices;
-  decode_meta.paged_kv_last_page_len = expanded.paged_kv_last_page_len;
-  decode_meta.block_table = expanded.block_table;
-  decode_meta.kv_seq_lens = expanded.kv_seq_lens;
-  decode_meta.qo_indptr =
-      torch::arange(0, expanded_batch + 1, expanded_int_options);
-  // Host mirrors live under fa3_metadata after the common metadata move.
-  decode_meta.fa3_metadata.paged_kv_indptr_host = torch::Tensor();
-  decode_meta.fa3_metadata.paged_kv_indices_host = torch::Tensor();
-  decode_meta.fa3_metadata.paged_kv_last_page_len_host = torch::Tensor();
-  return decode_meta;
-}
-
 // Eager causal + padding attention fallback when custom mask is used (e.g.
 // LongCat text encoder). FlashInfer's custom mask path gives wrong token-0
 // output; this path matches diffusers.
@@ -189,9 +167,7 @@ FlashInferAttentionImpl::forward(const AttentionMetadata& attn_metadata,
   if (attn_metadata.is_prefill()) {
     prefill_forward(
         attn_metadata, query, key, value, output, output_lse, k_cache, v_cache);
-  } else if ((attn_metadata.batch_forward_type.is_chunked_prefill() ||
-              attn_metadata.batch_forward_type.is_mixed()) &&
-             !attn_metadata.expanded_decode.block_table.defined() &&
+  } else if (attn_metadata.is_chunked_prefill() &&
              (!attn_metadata.plan_info ||
               attn_metadata.plan_info->uri.find(/*s=*/"batch_decode") ==
                   std::string::npos)) {
@@ -294,7 +270,7 @@ void FlashInferAttentionImpl::prefill_forward(
           << "FA3 paged prefill requires int32 block_table";
       CHECK(attn_metadata.block_table.is_contiguous())
           << "FA3 paged prefill requires contiguous block_table";
-      CHECK_EQ(attn_metadata.block_table.size(0),
+      CHECK_EQ(attn_metadata.block_table.size(/*dim=*/0),
                attn_metadata.kv_seq_lens.numel())
           << "FA3 paged prefill batch metadata mismatch";
 
@@ -308,7 +284,7 @@ void FlashInferAttentionImpl::prefill_forward(
       const torch::Tensor cu_seqlens_k_new =
           attn_metadata.kv_cu_seq_lens.contiguous();
       const int32_t batch_size =
-          static_cast<int32_t>(attn_metadata.block_table.size(0));
+          static_cast<int32_t>(attn_metadata.block_table.size(/*dim=*/0));
       torch::Tensor scheduler_metadata;
       if (fa3_metadata.share_fa3_scheduler_metadata &&
           fa3_metadata.fa3_scheduler_metadata.defined()) {
@@ -517,7 +493,8 @@ void FlashInferAttentionImpl::chunked_prefill_forward(
       attn_metadata.qo_indptr,
       fa3_metadata.paged_kv_indptr_host,
       fa3_metadata.paged_kv_indices_host,
-      fa3_metadata.paged_kv_last_page_len_host);
+      fa3_metadata.paged_kv_last_page_len_host,
+      /*causal=*/attn_metadata.is_chunked_prefill() || attn_metadata.is_causal);
 }
 
 void FlashInferAttentionImpl::decoder_forward(
@@ -528,14 +505,6 @@ void FlashInferAttentionImpl::decoder_forward(
     std::optional<torch::Tensor>& output_lse,
     const torch::Tensor& k_cache,
     const torch::Tensor& v_cache) {
-  std::optional<AttentionMetadata> expanded_decode_meta;
-  if (attn_metadata.expanded_decode.block_table.defined()) {
-    expanded_decode_meta = build_expanded_decode_metadata(attn_metadata);
-  }
-  const AttentionMetadata& decode_attn =
-      expanded_decode_meta.has_value() ? *expanded_decode_meta : attn_metadata;
-  // Keep FA3 scheduler sharing on the original metadata so layer-to-layer
-  // reuse still works when decode_attn is an expanded copy.
   const Fa3AttentionMetadata& fa3_metadata = attn_metadata.fa3_metadata;
   // Match the graph executor default while allowing an explicit FA3 override.
   {
@@ -557,19 +526,24 @@ void FlashInferAttentionImpl::decoder_forward(
         is_fa3_shape_supported(head_size_, num_heads_, num_kv_heads_);
     const bool default_to_fa3 = fa3_shape_supported && gqa_ratio == 8;
     const bool use_fa3 = fa3_setting < 0 ? default_to_fa3 : fa3_setting == 1;
-    if (use_fa3 && fa3_shape_supported) {
-      CHECK(decode_attn.block_table.defined())
+    if (use_fa3 && fa3_shape_supported &&
+        (attn_metadata.is_causal || attn_metadata.max_query_len() == 1) &&
+        (!attn_metadata.enable_cuda_graph ||
+         attn_metadata.max_query_len() == 1 ||
+         fa3_metadata.share_fa3_scheduler_metadata)) {
+      CHECK(attn_metadata.block_table.defined())
           << "FA3 decode requires block_table (rectangular page_table)";
-      const int64_t batch_size = decode_attn.block_table.size(0);
+      const int64_t batch_size = attn_metadata.block_table.size(/*dim=*/0);
 
       // seqused_k = per-seq kv length (NOT cumulative). attn_metadata
       // already keeps it under `kv_seq_lens`; if undefined fall back to
       // torch::diff of the cumulative form.
-      torch::Tensor seqused_k = decode_attn.kv_seq_lens;
+      torch::Tensor seqused_k = attn_metadata.kv_seq_lens;
       if (!seqused_k.defined() || seqused_k.numel() == 0) {
-        CHECK(decode_attn.kv_cu_seq_lens.defined())
+        CHECK(attn_metadata.kv_cu_seq_lens.defined())
             << "FA3 decode requires kv_seq_lens or kv_cu_seq_lens";
-        seqused_k = torch::diff(decode_attn.kv_cu_seq_lens).to(torch::kInt32);
+        seqused_k = torch::diff(attn_metadata.kv_cu_seq_lens)
+                        .to(/*dtype=*/torch::kInt32);
       } else if (seqused_k.scalar_type() != torch::kInt32) {
         seqused_k = seqused_k.to(torch::kInt32);
       }
@@ -578,15 +552,13 @@ void FlashInferAttentionImpl::decoder_forward(
       // page_table: native rectangular block_table built by the input builder
       // from allocated KV blocks. Unused slots are
       // -1; graph mode reuses persistent_block_tables_ updated each step.
-      const torch::Tensor page_table = decode_attn.block_table;
+      const torch::Tensor page_table = attn_metadata.block_table;
 
       // Use the exact host-side KV length for scheduler partitioning.
       const int32_t max_seqlen_k =
-          static_cast<int32_t>(decode_attn.max_seq_len);
+          static_cast<int32_t>(attn_metadata.max_seq_len);
       const int32_t max_seqlen_q =
-          expanded_decode_meta
-              ? 1
-              : std::max<int64_t>(attn_metadata.max_query_len(), /*b=*/1);
+          std::max<int64_t>(attn_metadata.max_query_len(), /*b=*/1);
       CHECK_GT(max_seqlen_k, 0)
           << "FA3 decode requires attn_metadata.max_seq_len > 0";
 
@@ -601,9 +573,10 @@ void FlashInferAttentionImpl::decoder_forward(
         scheduler_metadata = fa3_metadata.fa3_scheduler_metadata;
       }
       const torch::Tensor cu_seqlens_q =
-          decode_attn.qo_indptr.has_value() && decode_attn.qo_indptr->defined()
-              ? *decode_attn.qo_indptr
-              : decode_attn.q_cu_seq_lens;
+          attn_metadata.qo_indptr.has_value() &&
+                  attn_metadata.qo_indptr->defined()
+              ? *attn_metadata.qo_indptr
+              : attn_metadata.q_cu_seq_lens;
       if (!scheduler_metadata.defined()) {
         scheduler_metadata = xllm::kernel::musa::fa3_decode_scheduler_metadata(
             query.device(),
@@ -666,6 +639,24 @@ void FlashInferAttentionImpl::decoder_forward(
     }
   }
 
+  if (attn_metadata.max_query_len() > 1) {
+    if (attn_metadata.enable_cuda_graph) {
+      xllm::kernel::musa::uniform_paged_attention(query,
+                                                  k_cache,
+                                                  v_cache,
+                                                  attn_metadata.block_table,
+                                                  attn_metadata.kv_seq_lens,
+                                                  attn_metadata.is_causal,
+                                                  sliding_window_,
+                                                  scale_,
+                                                  output);
+      return;
+    }
+    chunked_prefill_forward(
+        attn_metadata, query, key, output, output_lse, k_cache, v_cache);
+    return;
+  }
+
   // Get block_size from k_cache if defined and has proper dimensions,
   // otherwise use a default value (for prefill without KV cache, e.g., LongCat)
   int64_t block_size = 1;
@@ -673,14 +664,14 @@ void FlashInferAttentionImpl::decoder_forward(
     block_size = k_cache.size(1);
   }
 
-  if (decode_attn.enable_cuda_graph) {
-    CHECK(decode_attn.plan_info->plan_info.defined())
+  if (attn_metadata.enable_cuda_graph) {
+    CHECK(attn_metadata.plan_info->plan_info.defined())
         << "plan_info plan_info should not be null when enable_cuda_graph is "
            "true";
     VLOG(kGraphExecutorLogVerboseLevel)
         << "no need to update plan_info for CUDA graph";
   } else {
-    musa::flashinfer::update_decode_plan_info(decode_attn,
+    musa::flashinfer::update_decode_plan_info(attn_metadata,
                                               query.scalar_type(),
                                               key.scalar_type(),
                                               output.scalar_type(),
@@ -691,16 +682,16 @@ void FlashInferAttentionImpl::decoder_forward(
                                               sliding_window_);
   }
 
-  xllm::kernel::musa::batch_decode(decode_attn.plan_info->uri,
-                                   decode_attn.plan_info->plan_info,
+  xllm::kernel::musa::batch_decode(attn_metadata.plan_info->uri,
+                                   attn_metadata.plan_info->plan_info,
                                    float_workspace_buffer_,
                                    int_workspace_buffer_,
                                    query,
                                    k_cache,
                                    v_cache,
-                                   decode_attn.paged_kv_indptr,
-                                   decode_attn.paged_kv_indices,
-                                   decode_attn.paged_kv_last_page_len,
+                                   attn_metadata.paged_kv_indptr,
+                                   attn_metadata.paged_kv_indices,
+                                   attn_metadata.paged_kv_last_page_len,
                                    sliding_window_,
                                    scale_,
                                    output,

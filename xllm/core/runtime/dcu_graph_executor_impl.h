@@ -18,6 +18,7 @@ limitations under the License.
 #include <ATen/hip/HIPContext.h>
 #include <ATen/hip/HIPGeneratorImpl.h>
 #include <ATen/hip/HIPGraph.h>
+#include <absl/container/flat_hash_map.h>
 #include <c10/hip/HIPCachingAllocator.h>
 #include <c10/hip/HIPGuard.h>
 #include <c10/hip/HIPStream.h>
@@ -28,6 +29,7 @@ limitations under the License.
 #include <memory>
 #include <optional>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -136,11 +138,6 @@ class DcuGraphPersistentParam final {
                           : paged_kv_last_page_len_;
   }
 
-  torch::Tensor decode_qo_indptr(uint32_t batch_size) const {
-    return batch_size > 0 ? decode_qo_indptr_.slice(0, 0, batch_size + 1)
-                          : decode_qo_indptr_;
-  }
-
  private:
   ModelArgs args_;
   torch::Device device_;
@@ -162,7 +159,6 @@ class DcuGraphPersistentParam final {
   torch::Tensor paged_kv_indptr_;
   torch::Tensor paged_kv_indices_;
   torch::Tensor paged_kv_last_page_len_;
-  torch::Tensor decode_qo_indptr_;
 
   // optional embedding
   torch::Tensor input_embeds_;
@@ -225,9 +221,6 @@ class DcuGraphExecutorImpl final : public ExecutorImpl {
  private:
   uint32_t get_graph_max_seq_len(uint32_t kv_max_seq_len) const;
 
-  uint32_t get_graph_shape_id(uint32_t bucket_num_tokens,
-                              uint32_t graph_max_seq_len) const;
-
   ModelOutput attach_aux_hidden_states_if_needed(
       const torch::Tensor& hidden_states,
       uint32_t n_tokens) const;
@@ -242,7 +235,9 @@ class DcuGraphExecutorImpl final : public ExecutorImpl {
   torch::Device device_;
   runtime::Options options_;
 
-  std::unordered_map<uint32_t, std::unique_ptr<DcuGraph>> graphs_;
+  absl::flat_hash_map<std::tuple<uint32_t, uint32_t, uint32_t>,
+                      std::unique_ptr<DcuGraph>>
+      graphs_;
 
   std::unordered_map<uint32_t, std::unique_ptr<DcuGraph>> prefill_graphs_;
 

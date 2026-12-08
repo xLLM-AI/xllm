@@ -94,7 +94,9 @@ AttentionMetadata make_prefill_metadata(
   if (block_table.has_value()) {
     attn_metadata.block_table = *block_table;
   }
-  attn_metadata.batch_forward_type = batch_forward_type;
+  attn_metadata.use_ragged_kv_ = batch_forward_type.is_prefill();
+  attn_metadata.use_paged_prefill_ =
+      batch_forward_type.is_chunked_prefill() || batch_forward_type.is_mixed();
   attn_metadata.set_query_lengths(q_seq_lens);
   return attn_metadata;
 }
@@ -182,22 +184,6 @@ TEST(DeepseekV32CPUtilsTest,
   EXPECT_EQ(extract_segment_suffix_k_lens(segments),
             (std::vector<int32_t>{2, 16}));
   EXPECT_EQ(extract_segment_ctx_lens(segments), (std::vector<int32_t>{2, 16}));
-}
-
-TEST(DeepseekV32CPUtilsTest, BuildContextFailsFastForDecodeBatches) {
-  auto attn_metadata = make_prefill_metadata({8}, {8}, std::nullopt);
-  auto tokens = torch::arange(8, torch::TensorOptions().dtype(torch::kInt64));
-  xllm::layer::test::MockProcessGroup process_group(torch::kCPU,
-                                                    /*rank=*/0,
-                                                    /*world_size=*/2);
-
-  for (const BatchForwardType batch_type :
-       {BatchForwardType::DECODE, BatchForwardType::MIXED}) {
-    attn_metadata.batch_forward_type = batch_type;
-    EXPECT_DEATH(
-        build_deepseek_v32_cp_context(attn_metadata, tokens, process_group),
-        "Prefill CP requires a prefill-only batch");
-  }
 }
 
 TEST(DeepseekV32CPUtilsTest,

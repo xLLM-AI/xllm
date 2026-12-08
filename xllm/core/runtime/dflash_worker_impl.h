@@ -42,8 +42,6 @@ class DFlashWorkerImpl : public DraftModelSpecWorkerImpl {
                   MasterStatus master_status) override;
 
  protected:
-  void prepare_target_input(ForwardInput& input) override;
-
   std::optional<ForwardOutput> step_prefill(const ForwardInput& input) override;
 
   std::optional<ForwardOutput> step_decode(const ForwardInput& input) override;
@@ -65,7 +63,6 @@ class DFlashWorkerImpl : public DraftModelSpecWorkerImpl {
                                                ForwardOutput target_output,
                                                SampleOutput val_output);
 
-  virtual bool prepare_draft_padding_tokens(ForwardInput& query_input);
   virtual torch::Tensor build_draft_logits_indices(int32_t num_requests) const;
 
   ForwardInput make_draft_query_input(const ForwardInput& input) const;

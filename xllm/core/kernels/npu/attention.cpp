@@ -147,6 +147,7 @@ void batch_decode_acl_graph(const torch::Tensor& query,
                             const torch::Tensor& block_table,
                             const torch::Tensor& seq_lens,
                             const torch::Tensor& tiling_data,
+                            const torch::Tensor& mask,
                             torch::Tensor& output) {
   int64_t head_size = query.size(-1);
   int64_t num_heads = query.size(-2);
@@ -162,6 +163,7 @@ void batch_decode_acl_graph(const torch::Tensor& query,
                                   block_table,
                                   seq_lens,
                                   tiling_data,
+                                  mask,
                                   o);
 }
 

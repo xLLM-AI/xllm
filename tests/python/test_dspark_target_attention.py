@@ -128,7 +128,6 @@ def _make_slot(batch: int, rows: int, device: torch.device, *, packed: bool) -> 
         is_prefill=False,
         is_chunked_prefill=False,
         has_kv_shard=False,
-        expanded_decode_metadata=None,
     )
     metadata.prepared_attention_state = backend.prepare_metadata(metadata)
     context = ForwardContext(backend, device, metadata, caches, execution_state=AclGraphExecutionState({}))

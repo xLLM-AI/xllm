@@ -227,8 +227,7 @@ class DeepseekMLATest : public ::testing::Test {
     metadata.max_seq_len = max_seq_len;
     metadata.total_kv_len = batch_size * max_query_len;
     metadata.compute_dtype = "half";
-    metadata.batch_forward_type =
-        is_prefill ? BatchForwardType::PREFILL : BatchForwardType::DECODE;
+    metadata.use_ragged_kv_ = is_prefill;
   }
 
   torch::Tensor run_single_test(bool use_fused_mla_qkv,

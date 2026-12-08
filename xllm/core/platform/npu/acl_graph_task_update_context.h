@@ -65,6 +65,8 @@ class FusedInferAttentionWorkspaceSignature {
   std::vector<int64_t> actual_seq_lengths;
   std::vector<int64_t> actual_seq_lengths_kv;
   double scale;
+  int64_t sliding_window_ = 0;
+  bool masked_ = false;
   bool softmax_lse_flag = false;
 
   bool operator==(const FusedInferAttentionWorkspaceSignature&) const = default;
@@ -77,6 +79,7 @@ struct FusedInferAttentionGraphTask {
   torch::Tensor key;
   torch::Tensor value;
   torch::Tensor block_table;
+  torch::Tensor mask_;
   int32_t dcp_size = 1;
   int32_t dcp_rank = 0;
   uint64_t capture_order = 0;

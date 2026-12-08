@@ -31,9 +31,8 @@ from xllm.python.model_executor.runners.decode_acl_graph import (
 def test_linear_verify_state_pads_accepted_counts_and_indices_for_bucket_tail() -> None:
     counts = (3, 1)
     entry = SimpleNamespace(
-        batch_size=20,
         static_metadata=SimpleNamespace(
-            num_requests=5,
+            max_query_len=4,
             linear_state_indices=torch.full((5,), 7, dtype=torch.int32),
             num_accepted_tokens=torch.full((5,), 5, dtype=torch.int32),
             num_accepted_tokens_host_values=(9, 9),
@@ -44,43 +43,18 @@ def test_linear_verify_state_pads_accepted_counts_and_indices_for_bucket_tail() 
         SimpleNamespace(
             num_accepted_tokens=torch.tensor(counts, dtype=torch.int32),
             num_accepted_tokens_host_values=tuple(counts),
+            linear_state_indices=torch.tensor([5, 9], dtype=torch.int32),
         ),
-        torch.empty(8, dtype=torch.int32),
-        torch.tensor([5, 9], dtype=torch.int32),
     )
     assert entry.static_metadata.linear_state_indices.tolist() == [5, 9, 0, 0, 0]
     assert entry.static_metadata.num_accepted_tokens.tolist() == [*counts, 1, 1, 1]
     assert entry.static_metadata.num_accepted_tokens_host_values == (*counts, 1, 1, 1)
 
 
-@pytest.mark.parametrize("counts", [(0, 1), (1, 5)])
-def test_linear_verify_state_rejects_counts_outside_verify_width(counts: tuple[int, ...]) -> None:
-    entry = SimpleNamespace(
-        batch_size=20,
-        static_metadata=SimpleNamespace(
-            num_requests=5,
-            linear_state_indices=torch.zeros(5, dtype=torch.int32),
-            num_accepted_tokens=torch.ones(5, dtype=torch.int32),
-            num_accepted_tokens_host_values=(),
-        ),
-    )
-    with pytest.raises(ValueError, match=r"in \[1, verify width\]"):
-        DecodeAclGraphRunner._fill_linear_verify_state(
-            entry,
-            SimpleNamespace(
-                num_accepted_tokens=torch.tensor(counts, dtype=torch.int32),
-                num_accepted_tokens_host_values=tuple(counts),
-            ),
-            torch.empty(8, dtype=torch.int32),
-            torch.tensor([5, 9], dtype=torch.int32),
-        )
-
-
 def test_linear_verify_state_requires_sequence_scoped_accepted_counts() -> None:
     entry = SimpleNamespace(
-        batch_size=20,
         static_metadata=SimpleNamespace(
-            num_requests=5,
+            max_query_len=4,
             linear_state_indices=torch.zeros(5, dtype=torch.int32),
             num_accepted_tokens=torch.zeros(5, dtype=torch.int32),
             num_accepted_tokens_host_values=(),
@@ -89,30 +63,11 @@ def test_linear_verify_state_requires_sequence_scoped_accepted_counts() -> None:
     with pytest.raises(ValueError, match="sequence-scoped"):
         DecodeAclGraphRunner._fill_linear_verify_state(
             entry,
-            SimpleNamespace(num_accepted_tokens=torch.ones(3, dtype=torch.int32)),
-            torch.empty(8, dtype=torch.int32),
-            torch.tensor([5, 9], dtype=torch.int32),
+            SimpleNamespace(
+                num_accepted_tokens=torch.ones(3, dtype=torch.int32),
+                linear_state_indices=torch.tensor([5, 9], dtype=torch.int32),
+            ),
         )
-
-
-def test_linear_verify_state_accepts_row_expanded_state_indices() -> None:
-    entry = SimpleNamespace(
-        batch_size=12,
-        static_metadata=SimpleNamespace(
-            num_requests=4,
-            linear_state_indices=torch.full((4,), 7, dtype=torch.int32),
-            num_accepted_tokens=torch.full((4,), 5, dtype=torch.int32),
-            num_accepted_tokens_host_values=(9,),
-        ),
-    )
-    DecodeAclGraphRunner._fill_linear_verify_state(
-        entry,
-        SimpleNamespace(num_accepted_tokens=torch.tensor([2], dtype=torch.int32)),
-        torch.empty(3, dtype=torch.int32),
-        torch.tensor([8, 8, 8], dtype=torch.int32),
-    )
-    assert entry.static_metadata.linear_state_indices.tolist() == [8, 0, 0, 0]
-    assert entry.static_metadata.num_accepted_tokens.tolist() == [2, 1, 1, 1]
 
 
 def _dsa_metadata(tables: tuple = (), *, dummy: bool = True) -> SimpleNamespace:
@@ -127,7 +82,6 @@ def _dsa_metadata(tables: tuple = (), *, dummy: bool = True) -> SimpleNamespace:
         kv_cu_seq_lens=torch.tensor([0, 1], dtype=torch.int32),
         q_cu_seq_lens=torch.tensor([0, 1], dtype=torch.int32),
         linear_state_indices=None,
-        expanded_decode_metadata=None,
         multi_block_tables=tables,
         new_cache_slots_host_values=[] if dummy else [301],
         is_prefill=False,
@@ -167,19 +121,6 @@ def _dsa_runner(**backend_overrides: object) -> DecodeAclGraphRunner:
     )
 
 
-def test_empty_dp_shard_normalizes_reserved_graph_tables() -> None:
-    runner = _dsa_runner()
-    metadata = _dsa_metadata()
-
-    view = runner._normalize_dsa_metadata(metadata)
-    assert view is not metadata
-    assert tuple(view.block_table.shape) == (1, 1)
-    assert view.slot_mapping.tolist() == [0]
-    assert [tuple(table.shape) for table in view.multi_block_tables] == [(1, 1)] * 3
-    assert view.kv_seq_lens_host_values == [1]
-    assert view.is_dummy is True
-
-
 def test_empty_dp_shard_normalized_entry_fills_and_keeps_table_zero() -> None:
     runner = _dsa_runner()
     input_ids = torch.tensor([1], dtype=torch.int32)
@@ -187,7 +128,10 @@ def test_empty_dp_shard_normalized_entry_fills_and_keeps_table_zero() -> None:
     metadata = runner._normalize_dsa_metadata(_dsa_metadata())
 
     decode_metadata = runner._decode_metadata(metadata)
-    entry = runner._allocate_entry(input_ids, DecodeAclGraphPreparation(metadata, 4, decode_metadata=decode_metadata))
+    entry = runner._allocate_entry(
+        input_ids, DecodeAclGraphPreparation(metadata, 4, padded_num_requests=4, decode_metadata=decode_metadata)
+    )
+    entry.static_metadata.new_cache_slots_host_values = [99]
     with patch("xllm.python.model_executor.runners.decode_acl_graph.kernels.update_decode_graph_metadata", create=True):
         runner._fill_entry(
             entry,
@@ -198,6 +142,7 @@ def test_empty_dp_shard_normalized_entry_fills_and_keeps_table_zero() -> None:
             decode_metadata=decode_metadata,
         )
 
+    assert entry.static_metadata.new_cache_slots_host_values == []
     for table in entry.static_metadata.multi_block_tables:
         assert torch.all(table == 0)
 
@@ -219,32 +164,30 @@ def test_token_capacity_bucket_uses_group_maximum() -> None:
 
 def test_busy_dsa_rank_fills_graph_without_flat_scheduler_slots() -> None:
     runner = _dsa_runner()
-    input_ids = torch.tensor([1], dtype=torch.int32)
+    input_ids = torch.arange(4, dtype=torch.int32)
     manager_table = torch.tensor([[3]], dtype=torch.int32)
     metadata = _dsa_metadata((manager_table,) * 3, dummy=False)
     metadata.new_cache_slots_host_values = []
-    metadata.slot_mapping = torch.empty(0, dtype=torch.int32)
+    metadata.q_seq_lens_host = torch.tensor([4], dtype=torch.int32)
+    metadata.dp_execution_token_counts = (4, 4)
 
-    metadata = runner._normalize_dsa_metadata(metadata)
-    assert runner._effective_slot_mapping(metadata, 1, torch.device("cpu")).tolist() == [0]
-
+    preparation = runner.prepare_execution(input_ids, metadata)
+    assert preparation is not None
     positions = torch.zeros_like(input_ids)
-    decode_metadata = runner._decode_metadata(metadata)
-    entry = runner._allocate_entry(input_ids, DecodeAclGraphPreparation(metadata, 4, decode_metadata=decode_metadata))
+    decode_metadata = preparation.decode_metadata
+    entry = runner._allocate_entry(input_ids, preparation)
     with patch("xllm.python.model_executor.runners.decode_acl_graph.kernels.update_decode_graph_metadata", create=True):
         runner._fill_entry(
             entry,
             input_ids,
             positions,
-            metadata,
+            preparation.metadata,
             input_embedding=None,
             decode_metadata=decode_metadata,
         )
     assert entry.static_metadata.new_cache_slots_host_values == []
-    zero_row = [0] * 5
-    expected = [[3, 0, 0, 0, 0], zero_row, zero_row, zero_row]
     for table in entry.static_metadata.multi_block_tables:
-        assert table.tolist() == expected
+        assert table.tolist() == [[3, 0, 0, 0, 0]]
 
 
 @pytest.mark.parametrize("has_manager_tables", [False, True])
@@ -262,6 +205,3 @@ def test_non_dsa_rank_still_requires_a_flat_slot_source(has_manager_tables: bool
 
     with pytest.raises(RuntimeError, match="one scheduler cache slot per token"):
         runner._effective_slot_mapping(metadata, 1, torch.device("cpu"))
-    entry = SimpleNamespace(static_metadata=SimpleNamespace(new_cache_slots_host_values=[7]))
-    with pytest.raises(RuntimeError, match="one host cache slot per token"):
-        runner._fill_new_cache_slots_host_metadata(entry, metadata, 1)

@@ -170,32 +170,41 @@ torch::Tensor make_kpool_rows(const torch::Tensor& starts, int64_t tokens) {
 }
 
 std::shared_ptr<KPoolBatchMetadata> make_kpool_batch_metadata(
-    const AttentionMetadata& metadata,
-    const torch::Device& device,
-    const torch::Tensor& graph_rows) {
+    const AttentionMetadata& metadata) {
   auto batch = std::make_shared<KPoolBatchMetadata>();
+  const auto device = metadata.block_table.device();
   const auto options =
       torch::TensorOptions().dtype(torch::kInt64).device(device);
   const bool graph = metadata.enable_cuda_graph;
-  batch->q_seq_lens = metadata.kpool_query_lens;
-  if (batch->q_seq_lens.empty()) {
-    if (graph && metadata.q_seq_lens_vec().empty()) {
-      batch->q_seq_lens.assign(graph_rows.numel(), 1);
-    } else {
-      batch->q_seq_lens = resolve_seq_lens(metadata.q_seq_lens_vec(),
-                                           metadata.q_seq_lens,
-                                           /*what=*/"KPool q lengths");
-    }
+  if (graph) {
+    batch->q_seq_lens = metadata.q_seq_lens_vec();
+    CHECK(!batch->q_seq_lens.empty())
+        << "KPool graph requires host query lengths";
+  } else {
+    batch->q_seq_lens = resolve_seq_lens(metadata.q_seq_lens_vec(),
+                                         metadata.q_seq_lens,
+                                         /*what=*/"KPool q lengths");
   }
   const int64_t requests = static_cast<int64_t>(batch->q_seq_lens.size());
+  batch->block_table = metadata.block_table;
+  batch->tail_indices = metadata.linear_state_indices;
+  CHECK_EQ(batch->block_table.size(/*dim=*/0), requests);
+  if (batch->tail_indices.defined()) {
+    CHECK_EQ(batch->tail_indices.numel(), requests);
+  }
+  if (!graph) {
+    batch->kv_seq_lens = resolve_seq_lens(metadata.kv_seq_lens_vec,
+                                          metadata.kv_seq_lens,
+                                          /*name=*/"KPool KV lengths");
+    CHECK_EQ(std::ssize(batch->kv_seq_lens), requests);
+    batch->max_kv_len = util::max_len(batch->kv_seq_lens);
+  }
   std::vector<int64_t> offsets;
   util::fill_query_start_loc(offsets, batch->q_seq_lens);
   const int64_t tokens = offsets.back();
   if (graph) {
-    // The ordinary graph path has live cumulative query offsets. Explicit
-    // speculative grouping is prepared before capture, or has uniform spans.
-    if (metadata.kpool_query_lens.empty() && metadata.q_cu_seq_lens.defined() &&
-        metadata.q_cu_seq_lens.numel() == requests + 1) {
+    if (metadata.q_cu_seq_lens.defined()) {
+      CHECK_EQ(metadata.q_cu_seq_lens.numel(), requests + 1);
       batch->query_starts = metadata.q_cu_seq_lens.to(torch::kInt64);
     } else {
       const int32_t width = batch->q_seq_lens.front();
@@ -210,43 +219,14 @@ std::shared_ptr<KPoolBatchMetadata> make_kpool_batch_metadata(
     batch->query_starts = make_cpu_tensor(offsets).to(device);
     batch->row_batch = make_row_batch(batch->q_seq_lens, device);
   }
-  batch->block_table = metadata.block_table;
-  batch->tail_indices = metadata.linear_state_indices;
-  const bool expanded = metadata.block_table.defined() &&
-                        metadata.block_table.size(0) != requests;
-  if (expanded) {
-    CHECK_GE(metadata.block_table.size(0), tokens);
-    batch->block_table = metadata.block_table.index_select(
-        0, batch->query_starts.narrow(0, 0, requests));
-  }
-  if (batch->tail_indices.defined()) {
-    CHECK_GE(batch->tail_indices.numel(), requests);
-    batch->tail_indices = batch->tail_indices.narrow(0, 0, requests);
-  }
-  if (!graph) {
-    batch->kv_seq_lens = resolve_seq_lens(
-        metadata.kv_seq_lens_vec, metadata.kv_seq_lens, "KPool KV lengths");
-    if (expanded) {
-      std::vector<int32_t> logical_lens;
-      logical_lens.reserve(requests);
-      for (int64_t row = 0; row < requests; ++row) {
-        logical_lens.emplace_back(batch->kv_seq_lens.at(offsets[row + 1] - 1));
-      }
-      batch->kv_seq_lens = std::move(logical_lens);
-    }
-    batch->max_kv_len = util::max_len(batch->kv_seq_lens);
-  }
   return batch;
 }
 
 }  // namespace
 
-void prepare_glm5_next_kpool_metadata(AttentionMetadata& metadata,
-                                      const torch::Device& device) {
+void prepare_glm5_next_kpool_metadata(AttentionMetadata& metadata) {
   metadata.kpool_batch_metadata =
-      metadata.is_dummy
-          ? nullptr
-          : make_kpool_batch_metadata(metadata, device, metadata.kv_seq_lens);
+      metadata.is_dummy ? nullptr : make_kpool_batch_metadata(metadata);
 }
 
 torch::Tensor glm5_next_kpool_select(const torch::Tensor& query,
@@ -649,22 +629,17 @@ Glm5NextKPoolIndexerImpl::Execution Glm5NextKPoolIndexerImpl::prepare_execution(
   execution.graph_decode = metadata.enable_cuda_graph;
   execution.batch = metadata.kpool_batch_metadata;
   if (!execution.batch) {
-    execution.batch =
-        make_kpool_batch_metadata(metadata, positions.device(), positions);
+    execution.batch = make_kpool_batch_metadata(metadata);
   }
   if (execution.graph_decode && metadata.kpool_batch_metadata) {
     auto batch = std::make_shared<KPoolBatchMetadata>(*execution.batch);
     const int64_t tokens = positions.numel();
     const int64_t requests = static_cast<int64_t>(batch->q_seq_lens.size());
-    if (metadata.kpool_query_lens.empty() && metadata.q_cu_seq_lens.defined() &&
-        metadata.q_cu_seq_lens.numel() == requests + 1) {
-      batch->query_starts = metadata.q_cu_seq_lens.to(torch::kInt64);
-    }
     batch->block_table = metadata.block_table;
-    if (batch->block_table.defined() &&
-        batch->block_table.size(0) != requests) {
-      batch->block_table = batch->block_table.index_select(
-          0, batch->query_starts.narrow(0, 0, requests));
+    CHECK_EQ(batch->block_table.size(/*dim=*/0), requests);
+    if (metadata.q_cu_seq_lens.defined()) {
+      CHECK_EQ(metadata.q_cu_seq_lens.numel(), requests + 1);
+      batch->query_starts = metadata.q_cu_seq_lens.to(/*dtype=*/torch::kInt64);
     }
     batch->row_batch = make_kpool_rows(batch->query_starts, tokens);
     execution.batch = std::move(batch);
@@ -750,7 +725,7 @@ std::tuple<torch::Tensor, torch::Tensor> Glm5NextKPoolIndexerImpl::forward(
   const Execution execution = prepare_execution(attn_metadata, positions);
   CHECK_EQ(execution.batch->row_batch.numel(), positions.numel());
   CHECK(execution.batch->tail_indices.defined());
-  if (attn_metadata.batch_forward_type.is_decode() &&
+  if (!attn_metadata.is_prefill() && !attn_metadata.is_chunked_prefill() &&
       attn_metadata.max_query_len() > 1) {
     CHECK_LE(util::max_len(execution.batch->q_seq_lens),
              tail_cache.size(2) - index_kpool_)

@@ -149,9 +149,8 @@ void batch_decode(const torch::Tensor& query,
                   float scale,
                   bool return_lse,
                   int64_t kv_cache_quant_bit_size,
-                  const std::optional<torch::Tensor>& cu_seq_q,
-                  int64_t max_seq_q,
                   const std::optional<torch::Tensor>& sink) {
+  const int64_t query_width = query.size(/*dim=*/1);
   tmo::torch_api::single_query_cached_kv_attn(
       query,
       k_cache,
@@ -173,8 +172,8 @@ void batch_decode(const torch::Tensor& query,
       scale,
       return_lse,
       kv_cache_quant_bit_size,
-      cu_seq_q,
-      max_seq_q,
+      /*cu_seq_q=*/std::nullopt,
+      /*max_seq_q=*/query_width > 1 ? query_width : -1,
       sink);
 }
 

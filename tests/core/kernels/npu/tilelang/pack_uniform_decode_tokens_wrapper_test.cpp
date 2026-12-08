@@ -23,7 +23,7 @@ limitations under the License.
 namespace xllm::kernel::npu::tilelang {
 namespace {
 
-class TileLangSpecVerifyTokenUpdateTest : public ::testing::Test {
+class TileLangPackUniformDecodeTokensTest : public ::testing::Test {
  protected:
   const torch::Device device_{"npu:0"};
   const torch::TensorOptions i32_ =
@@ -32,55 +32,55 @@ class TileLangSpecVerifyTokenUpdateTest : public ::testing::Test {
       torch::TensorOptions().dtype(torch::kInt64).device(device_);
 };
 
-TEST_F(TileLangSpecVerifyTokenUpdateTest, PacksSupportedWidthsAndZerosTail) {
+TEST_F(TileLangPackUniformDecodeTokensTest, PacksSupportedWidthsAndZerosTail) {
   struct TokenPackingCase {
-    std::vector<int32_t> base_tokens;
-    std::vector<int64_t> draft_tokens;
-    std::vector<int32_t> expected;
+    std::vector<int32_t> base_tokens_;
+    std::vector<int64_t> next_tokens_by_step_;
+    std::vector<int32_t> expected_;
   };
   const std::vector<TokenPackingCase> test_cases = {
       {/*base_tokens=*/{42, -1, -1, -1},
-       /*draft_tokens=*/{1, 2, 3},
+       /*next_tokens_by_step=*/{1, 2, 3},
        /*expected=*/{42, 1, 2, 3, 0, 0, 0, 0}},
       {/*base_tokens=*/{42, -1, -1, -1, -1},
-       /*draft_tokens=*/{1, 2, 3, 4},
+       /*next_tokens_by_step=*/{1, 2, 3, 4},
        /*expected=*/{42, 1, 2, 3, 4, 0, 0, 0}},
       {/*base_tokens=*/{42, -1, -1, -1, -1, -1},
-       /*draft_tokens=*/{1, 2, 3, 4, 5},
+       /*next_tokens_by_step=*/{1, 2, 3, 4, 5},
        /*expected=*/{42, 1, 2, 3, 4, 5, 0, 0}},
   };
 
   for (const TokenPackingCase& test_case : test_cases) {
     SCOPED_TRACE(::testing::Message()
-                 << "spec_width=" << test_case.base_tokens.size());
-    std::vector<torch::Tensor> draft_tokens;
-    draft_tokens.reserve(test_case.draft_tokens.size());
-    for (const int64_t token : test_case.draft_tokens) {
-      draft_tokens.emplace_back(torch::tensor({token}, i64_));
+                 << "query_width=" << test_case.base_tokens_.size());
+    std::vector<torch::Tensor> next_tokens_by_step;
+    next_tokens_by_step.reserve(test_case.next_tokens_by_step_.size());
+    for (const int64_t token : test_case.next_tokens_by_step_) {
+      next_tokens_by_step.emplace_back(torch::tensor({token}, i64_));
     }
     torch::Tensor persistent_tokens = torch::full({8}, -1, i32_);
 
-    spec_verify_token_update(torch::tensor(test_case.base_tokens, i32_),
-                             draft_tokens,
-                             persistent_tokens);
+    pack_uniform_decode_tokens(torch::tensor(test_case.base_tokens_, i32_),
+                               next_tokens_by_step,
+                               persistent_tokens);
 
-    EXPECT_TRUE(torch::equal(
-        persistent_tokens.cpu(),
-        torch::tensor(test_case.expected, torch::dtype(torch::kInt32))));
+    EXPECT_TRUE(torch::equal(persistent_tokens.cpu(),
+                             torch::tensor(test_case.expected_)));
   }
 }
 
-TEST_F(TileLangSpecVerifyTokenUpdateTest, PacksMultipleSequencesRowMajor) {
+TEST_F(TileLangPackUniformDecodeTokensTest, PacksMultipleSequencesRowMajor) {
   const torch::Tensor base_tokens =
       torch::tensor({42, -1, -2, -3, 84, -1, -2, -3}, i32_);
-  std::vector<torch::Tensor> draft_tokens = {
+  std::vector<torch::Tensor> next_tokens_by_step = {
       torch::tensor({1, 11}, i64_),
       torch::tensor({2, 12}, i64_),
       torch::tensor({3, 13}, i64_),
   };
   torch::Tensor persistent_tokens = torch::full({8}, -1, i32_);
 
-  spec_verify_token_update(base_tokens, draft_tokens, persistent_tokens);
+  pack_uniform_decode_tokens(
+      base_tokens, next_tokens_by_step, persistent_tokens);
 
   EXPECT_TRUE(torch::equal(
       persistent_tokens.cpu(),

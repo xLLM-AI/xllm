@@ -63,7 +63,8 @@ class DeepseekV32ModelImpl : public DeepseekV2ModelImpl {
     }
     auto& attn_metadata = *modified_input_params.attn_metadata;
     std::optional<layer::v32_cp::DeepseekV32CPContext> cp_ctx;
-    if (cp_group_ != nullptr && attn_metadata.batch_forward_type.no_decode()) {
+    if (cp_group_ != nullptr &&
+        input_params.meta.batch_forward_type.no_decode()) {
       cp_ctx = layer::v32_cp::build_deepseek_v32_cp_context(
           attn_metadata, tokens, *cp_group_, cp_kv_shard_layout());
     }

@@ -45,25 +45,19 @@ torch::Tensor greedy_prefix_verify(const torch::Tensor& draft,
 // persistent_tokens is updated in place. The batch-1 variant performs an
 // eight-int32 vector store and clears its unused tail, so the destination must
 // provide at least eight elements.
-void spec_verify_token_update(const torch::Tensor& base_tokens,
-                              const std::vector<torch::Tensor>& draft_tokens,
-                              torch::Tensor& persistent_tokens);
+void pack_uniform_decode_tokens(
+    const torch::Tensor& base_tokens,
+    const std::vector<torch::Tensor>& next_tokens_by_step,
+    torch::Tensor& persistent_tokens);
 
-bool has_decode_token_update_kernel(int32_t q_len);
+bool has_uniform_decode_token_packing(int32_t q_len);
 
-// Update only replay-varying fields in graph-owned CustomPagedAttention tiling
-// storage on the current NPU stream: max KV length, KV split length, and
-// per-row KV lengths. `layout` must describe a recognized ATB tiling schema.
-void spec_verify_attention_tiling_update(
+void decode_paged_attention_tiling_update(
     const torch::Tensor& src_kv_seq_lens,
     torch::Tensor& tiling_data,
     const PagedAttentionTilingLayout& layout,
-    int32_t block_size,
-    int32_t max_kv_seq_len,
-    uint32_t kv_split_core_count);
+    int32_t max_kv_seq_len);
 
-//
-// Return whether the packed allowed-token mask can use the TileLang fast path.
 bool can_apply_token_bitmask_inplace(const torch::Tensor& logits,
                                      const torch::Tensor& bitmask);
 

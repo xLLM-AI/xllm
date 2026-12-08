@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <algorithm>
 
+#include "core/common/constants.h"
 #include "core/common/types.h"
 #include "core/framework/batch/decode_input_builder.h"
 #include "core/framework/config/speculative_config.h"
@@ -51,32 +52,46 @@ void prepare_dummy_input(ForwardInput& input, const WorkerImpl& worker) {
     return;
   }
   build_dummy_forward_input(input, query_width, context);
-  if (query_width > 1) {
+  if (query_width == 1) {
+    return;
+  }
+  params.embedding.input_embedding = torch::Tensor();
+  params.embedding.linear_state_indices =
+      params.embedding.linear_state_indices.narrow(
+          /*dim=*/0, /*start=*/0, /*length=*/1);
+  params.attn_metadata.reset();
+  params.attention = {};
+  if (params.meta.batch_forward_type.is_decode()) {
+    DecodeBuildBuffers buffers;
+    buffers.out_block_table_stride = 1;
+    buffers.out_q_seq_lens = {query_width};
+    buffers.out_kv_seq_lens = {query_width};
+    buffers.out_new_cache_slots.assign(query_width, kPadSlotId);
+    buffers.out_block_tables = {kPaddingBlockId};
+    buffers.out_paged_kv_indptr = {0, 1};
+    buffers.out_paged_kv_indices = {kPaddingBlockId};
+    buffers.out_paged_kv_last_page_len = {query_width};
+    build_decode_metadata(params, buffers);
+    params.meta.num_sequences = 0;
+  } else {
     params.meta.batch_forward_type = BatchForwardType::CHUNKED_PREFILL;
     params.meta.q_max_seq_len = query_width;
     params.meta.kv_max_seq_len = query_width;
-    params.embedding.input_embedding = torch::Tensor();
-    params.attn_metadata.reset();
-    params.attention = {};
     params.attention.host.q_seq_lens = {query_width};
     params.attention.host.q_cu_seq_lens = {0, query_width};
     params.attention.host.kv_seq_lens = {query_width};
     params.attention.host.kv_cache_tokens_nums = {0};
-    params.attention.host.new_cache_slots.assign(query_width,
-                                                 /*value=*/-1);
-    params.attention.rebuild_device_buffer(
-        context.get_tensor_options().device());
+    params.attention.host.new_cache_slots.assign(query_width, kPadSlotId);
   }
+  params.attention.rebuild_device_buffer(context.get_tensor_options().device());
 }
 
-template <typename Params>
-void scale_decode_parallel_token_counts(Params& params, int32_t query_width) {
+void scale_decode_parallel_token_counts(ModelParams& params,
+                                        int32_t query_width) {
   scale_parallel_token_counts(params.parallel, query_width);
   params.expert.eplb_decode_token_mask = eplb::expand_decode_token_mask(
       params.expert.eplb_decode_token_mask, query_width);
 }
-
-template void scale_decode_parallel_token_counts(ModelParams&, int32_t);
 
 SpeculativeWorkerImpl::SpeculativeWorkerImpl(const ParallelArgs& parallel_args,
                                              const torch::Device& device,
@@ -86,7 +101,7 @@ SpeculativeWorkerImpl::SpeculativeWorkerImpl(const ParallelArgs& parallel_args,
     : WorkerImpl(parallel_args, device, options, parallel_args.dp_size() > 1) {
   target_options.enable_schedule_overlap(/*enable_schedule_overlap=*/false);
   auto prepare_input = [this](ForwardInput& input) {
-    prepare_target_input(input);
+    ::xllm::prepare_dummy_input(input, *impl_);
 #if defined(USE_NPU)
     if (!impl_->uses_npu_dp_ep_padding()) {
       return;
@@ -142,10 +157,6 @@ SpeculativeWorkerImpl::SpeculativeWorkerImpl(const ParallelArgs& parallel_args,
     LOG(FATAL) << "Unsupported speculative worker type: "
                << worker_type.to_string();
   }
-}
-
-void SpeculativeWorkerImpl::prepare_target_input(ForwardInput& input) {
-  ::xllm::prepare_dummy_input(input, *impl_);
 }
 
 SpeculativeWorkerImpl::~SpeculativeWorkerImpl() {
@@ -272,10 +283,62 @@ std::optional<ForwardOutput> SpeculativeWorkerImpl::finalize_step_output(
   return output;
 }
 
+int32_t SpeculativeWorkerImpl::logical_block_size() const {
+  return options_.block_size() * parallel_args_.kv_split_size_effective();
+}
+
+void SpeculativeWorkerImpl::correct_target_decode_positions(
+    ForwardInput& input) const {
+  auto& attention = input.input_params.attention.host;
+  const torch::Tensor& block_tables = attention.block_tables;
+  const int64_t num_requests_with_blocks =
+      block_tables.defined() && block_tables.dim() == 2
+          ? block_tables.size(/*dim=*/0)
+          : 0;
+  const int32_t verify_lens = options_.num_speculative_tokens() + 1;
+  const int32_t allocated_kv_len =
+      num_requests_with_blocks == 0
+          ? 0
+          : static_cast<int32_t>(block_tables.size(/*dim=*/1)) *
+                logical_block_size();
+  const int32_t max_valid_position = allocated_kv_len - verify_lens;
+  const bool positions_decoupled =
+      !impl_->context_.get_model_args().rope_scaling_mrope_section().empty();
+  auto* positions = input.positions_host.mutable_data_ptr<int32_t>();
+
+  for (int32_t seq_id = 0; seq_id < input.input_params.meta.num_sequences;
+       ++seq_id) {
+    int32_t& position = positions[seq_id];
+    int32_t& kv_len = attention.kv_seq_lens[seq_id];
+    int32_t expected_kv_len = positions_decoupled ? kv_len : position + 1;
+    if (seq_id < num_requests_with_blocks && position > max_valid_position) {
+      CHECK_GE(max_valid_position, 0)
+          << "decode context block table is too small for validation, "
+          << "seq_id=" << seq_id << ", allocated_kv_len=" << allocated_kv_len
+          << ", verify_lens=" << verify_lens;
+      CHECK_LE(position - max_valid_position, verify_lens)
+          << "decode context position exceeds allocated blocks, seq_id="
+          << seq_id << ", current_position=" << position
+          << ", current_kv_len=" << kv_len
+          << ", allocated_kv_len=" << allocated_kv_len;
+      position = max_valid_position;
+      expected_kv_len = position + 1;
+      kv_len = std::min(kv_len, expected_kv_len);
+    }
+    if (kv_len < expected_kv_len) {
+      CHECK_LE(expected_kv_len - kv_len, verify_lens)
+          << "decode context kv_len lag is too large, seq_id=" << seq_id
+          << ", current_position=" << position << ", current_kv_len=" << kv_len;
+      kv_len = expected_kv_len;
+    } else if (kv_len > expected_kv_len) {
+      position = kv_len - 1;
+    }
+  }
+}
+
 void SpeculativeWorkerImpl::prepare_validate_inputs(
     const ForwardInput& input,
     ForwardInput& validate_input,
-    bool expand_decode_metadata_per_token,
     std::span<const int32_t> host_draft_tokens) {
   ForwardInput host_input = input.clone();
   host_input.runtime.metadata_ready_event.reset();
@@ -294,11 +357,8 @@ void SpeculativeWorkerImpl::prepare_validate_inputs(
   validate_input.skip_sampling_for_logits_only = true;
   auto& input_params = validate_input.input_params;
   const int32_t num_val_tokens = options_.num_speculative_tokens() + 1;
-  DecodeBuildBuffers buf = expand_decode_inputs(
-      input,
-      num_val_tokens,
-      options_.block_size(),
-      /*retain_query_blocks=*/!expand_decode_metadata_per_token);
+  DecodeBuildBuffers buf =
+      expand_decode_inputs(input, num_val_tokens, options_.block_size());
   if (!host_draft_tokens.empty()) {
     const int32_t num_draft_tokens = num_val_tokens - 1;
     for (int32_t sequence_index = 0;

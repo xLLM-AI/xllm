@@ -16,9 +16,9 @@ cc_test(
 
 cc_test(
   NAME
-    spec_verify_token_update_wrapper_test
+    pack_uniform_decode_tokens_wrapper_test
   SRCS
-    spec_verify_token_update_wrapper_test.cpp
+    pack_uniform_decode_tokens_wrapper_test.cpp
   DEPS
     :tilelang_kernels
     torch
@@ -29,19 +29,15 @@ cc_test(
 
 cc_test(
   NAME
-    spec_verify_attention_tiling_update_wrapper_test
+    decode_paged_attention_tiling_update_wrapper_test
   SRCS
-    spec_verify_attention_tiling_update_wrapper_test.cpp
+    decode_paged_attention_tiling_update_wrapper_test.cpp
   DEPS
     :tilelang_kernels
     torch
     GTest::gtest_main
     glog::glog
     unified_dlog
-)
-
-target_compile_definitions(spec_verify_attention_tiling_update_wrapper_test PRIVATE
-  XLLM_TEST_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
 )
 
 cc_test(

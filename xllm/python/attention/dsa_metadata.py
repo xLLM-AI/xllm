@@ -282,11 +282,15 @@ class DsaMetadataBuilder:
         max_seq_len: int = 0,
     ) -> DsaMetadata:
         batch_size = len(kv_seq_lens)
-        if q_seq_lens is None or len(q_seq_lens) != batch_size:
-            q_lens = list(kv_seq_lens) if is_prefill or is_chunked_prefill else [1] * batch_size
+        if q_seq_lens is None:
+            if (is_prefill and not is_chunked_prefill) or (is_chunked_prefill and not max_query_len):
+                q_lens = list(kv_seq_lens)
+            else:
+                q_lens = [max(max_query_len, 1)] * batch_size
         else:
             q_lens = list(q_seq_lens)
-
+            if len(q_lens) != batch_size:
+                raise ValueError("DSA requires one query length per KV row")
         dsa = self._build_seq_lengths(
             kv_seq_lens,
             q_lens,

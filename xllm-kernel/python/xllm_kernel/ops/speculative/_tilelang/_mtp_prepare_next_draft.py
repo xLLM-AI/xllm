@@ -73,12 +73,12 @@ def build_mtp_prepare_next_draft_kernel(preparation_mode: int) -> tvm.tir.PrimFu
         base_lengths = T.match_buffer(base_lengths_handle, (T.max(batch_size, 1),), "int32")
         table = T.match_buffer(
             table_handle,
-            (batch_size * (speculative_width if is_verifier_prefix else 1) * table_columns,),
+            (batch_size * table_columns,),
             "int32",
         )
         shared_table = T.match_buffer(
             shared_table_handle,
-            (batch_size * (speculative_width if is_verifier_prefix else 1) * table_columns,),
+            (batch_size * table_columns,),
             "int32",
         )
         output_tokens = T.match_buffer(
@@ -89,7 +89,7 @@ def build_mtp_prepare_next_draft_kernel(preparation_mode: int) -> tvm.tir.PrimFu
             output_positions_handle, (batch_size * (speculative_width if is_verifier_prefix else 2),), "int32"
         )
         output_lengths = T.match_buffer(
-            output_lengths_handle, (batch_size * (speculative_width if is_verifier_prefix else 2),), "int32"
+            output_lengths_handle, (T.max(batch_size * (1 if is_verifier_prefix else 2), 1),), "int32"
         )
         output_slots = T.match_buffer(
             output_slots_handle, (batch_size * (speculative_width if is_verifier_prefix else 2),), "int32"
@@ -114,14 +114,13 @@ def build_mtp_prepare_next_draft_kernel(preparation_mode: int) -> tvm.tir.PrimFu
                             output_row = row * speculative_width + step
                             output_tokens[output_row] = T.max(token, 0)
                             output_positions[output_row] = base_positions[row] + step
-                            output_lengths[output_row] = base_lengths[row] + step
                             cache_position = base_lengths[row] + step - 1
                             column = T.max(cache_position, 0) // block_size
                             output_slots[output_row] = 0
                             if use_shared_table != 0:
                                 output_shared_slots[output_row] = -1
                             if cache_position >= 0 and column < table_columns:
-                                table_index = row * speculative_width * table_columns + column
+                                table_index = row * table_columns + column
                                 block_id = table[table_index]
                                 if block_id >= 0:
                                     output_slots[output_row] = block_id * block_size + cache_position % block_size
@@ -131,6 +130,7 @@ def build_mtp_prepare_next_draft_kernel(preparation_mode: int) -> tvm.tir.PrimFu
                                         output_shared_slots[output_row] = (
                                             page * block_size + cache_position % block_size
                                         )
+                        output_lengths[row] = base_lengths[row] + speculative_width - 1
                         output_logits_indices[row] = row * speculative_width + accepted - 1
             else:
                 hidden_tile = T.alloc_ub((32768,), "uint16")

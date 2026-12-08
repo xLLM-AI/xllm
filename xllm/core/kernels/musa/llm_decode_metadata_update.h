@@ -42,6 +42,7 @@ struct LlmDecodeMetadataUpdateParams {
   int64_t actual_num_tokens;
   int64_t padded_num_tokens;
   int64_t actual_batch_size;
+  int64_t padded_num_requests_;
   int64_t actual_indices_size;
   int64_t max_indices_size_for_graph_capacity;
 };
@@ -70,6 +71,7 @@ struct LlmDecodeMetadataHostUpdateParams {
   int64_t actual_num_tokens;
   int64_t padded_num_tokens;
   int64_t actual_batch_size;
+  int64_t padded_num_requests_;
   int64_t actual_indices_size;
 };
 

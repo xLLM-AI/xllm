@@ -42,9 +42,8 @@ bool DFlash2WorkerImpl::init_model(const std::string& model_weights_path,
       model_weights_path, random_seed, master_status);
   if (result && draft_impl_->get_status() == WorkerImpl::Status::LOADED) {
     CHECK(!target_is_hybrid_recurrent_ || impl_->options().enable_graph())
-        << "DFlash2 with a hybrid recurrent target requires ACL Graph: the "
-           "expanded spec-verify replay path preserves the accepted GDN "
-           "checkpoint, while eager validation is not lossless.";
+        << "DFlash2 requires ACL Graph to preserve hybrid recurrent target "
+           "checkpoints.";
     if (options_.enable_probabilistic_draft()) {
       const ModelArgs& draft_args = draft_impl_->context_.get_model_args();
       const ModelArgs& target_args = impl_->context_.get_model_args();

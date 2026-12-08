@@ -29,25 +29,12 @@ limitations under the License.
 #include "core/framework/model/model_params.h"
 #include "core/kernels/xllm_torch_ops.h"
 #include "core/layers/common/attention_metadata.h"
-#include "core/layers/common/expanded_decode_metadata_builder.h"
 #include "core/runtime/py_attention_metadata.h"
 
 namespace py = pybind11;
 
 namespace xllm {
 namespace {
-
-constexpr int32_t kBlockSize = 4;
-
-void populate_expanded_kv_metadata(ModelParams& draft, int32_t kv_seq_len) {
-  ModelParams source;
-  source.attention.device.block_tables =
-      torch::tensor(/*data=*/{{10, 11}}, /*options=*/torch::kInt);
-  source.attention.host.kv_seq_lens = {kv_seq_len};
-  draft.attention.device.kv_seq_lens =
-      torch::tensor({kv_seq_len - 1, kv_seq_len}, /*options=*/torch::kInt);
-  layer::ExpandedDecodeMetadataBuilder::populate(draft, source, kBlockSize);
-}
 
 void prepend_python_model_path() {
   std::filesystem::path repo_root(__FILE__);
@@ -56,80 +43,6 @@ void prepend_python_model_path() {
   }
   py::list sys_path = py::module_::import("sys").attr("path");
   sys_path.attr("insert")(0, repo_root.string());
-}
-
-TEST(MtpAsyncInputBuilderTest, BuildsExpandedMetadataAcrossBlockBoundary) {
-  ModelParams draft;
-
-  populate_expanded_kv_metadata(draft, /*kv_seq_len=*/5);
-
-  const auto& attention = draft.attention.device;
-  EXPECT_TRUE(torch::equal(draft.graph.expanded_kv_seq_lens,
-                           torch::tensor({4, 5}, torch::kInt)));
-  EXPECT_EQ(draft.graph.expanded_kv_seq_lens_vec, (std::vector<int32_t>{4, 5}));
-  EXPECT_TRUE(torch::equal(attention.paged_kv_indptr,
-                           torch::tensor({0, 1, 3}, torch::kInt)));
-  EXPECT_TRUE(torch::equal(attention.paged_kv_indices,
-                           torch::tensor({10, 10, 11}, torch::kInt)));
-  EXPECT_TRUE(torch::equal(attention.paged_kv_last_page_len,
-                           torch::tensor({4, 1}, torch::kInt)));
-}
-
-TEST(MtpAsyncInputBuilderTest, KeepsGenericPagedMetadataSeparate) {
-  ModelParams params_owner;
-  ModelParams& params = params_owner;
-  params.attention.device.paged_kv_indptr = torch::tensor({0, 1}, torch::kInt);
-  params.attention.device.paged_kv_indices = torch::tensor({99}, torch::kInt);
-  params.attention.device.paged_kv_last_page_len =
-      torch::tensor({1}, torch::kInt);
-  params.graph.expanded_kv_seq_lens =
-      torch::tensor(/*data=*/{3, 4}, /*options=*/torch::kInt);
-  params.graph.expanded_block_tables =
-      torch::tensor(/*data=*/{{10}, {10}}, /*options=*/torch::kInt);
-  params.graph.expanded_kv_seq_lens_vec = {3, 4};
-  layer::ExpandedDecodeMetadataBuilder::populate_expanded_layout(params,
-                                                                 kBlockSize);
-
-  EXPECT_TRUE(torch::equal(params.attention.device.paged_kv_indptr,
-                           torch::tensor({0, 1}, torch::kInt)));
-  EXPECT_TRUE(torch::equal(params.attention.device.paged_kv_indices,
-                           torch::tensor({99}, torch::kInt)));
-  EXPECT_TRUE(torch::equal(params.graph.expanded_paged_kv_indptr,
-                           torch::tensor({0, 1, 2}, torch::kInt)));
-  EXPECT_TRUE(torch::equal(params.graph.expanded_paged_kv_indices,
-                           torch::tensor({10, 10}, torch::kInt)));
-}
-
-TEST(MtpAsyncInputBuilderTest, SupportsMaximumBlockTableWidth) {
-  ModelParams draft;
-
-  populate_expanded_kv_metadata(draft, /*kv_seq_len=*/8);
-
-  const auto& attention = draft.attention.device;
-  EXPECT_TRUE(torch::equal(attention.paged_kv_indptr,
-                           torch::tensor({0, 2, 4}, torch::kInt)));
-  EXPECT_TRUE(torch::equal(attention.paged_kv_indices,
-                           torch::tensor({10, 11, 10, 11}, torch::kInt)));
-  EXPECT_TRUE(torch::equal(attention.paged_kv_last_page_len,
-                           torch::tensor({3, 4}, torch::kInt)));
-}
-
-TEST(MtpAsyncInputBuilderTest, RejectsPageCountBeyondBlockTableWidth) {
-  ModelParams draft;
-
-  EXPECT_DEATH(populate_expanded_kv_metadata(draft, /*kv_seq_len=*/9),
-               "KV length exceeds block-table capacity");
-}
-
-TEST(MtpAsyncInputBuilderTest, PybindViewUsesBatchPhaseForChunkedPrefill) {
-  auto metadata = std::make_shared<layer::AttentionMetadata>();
-  metadata->batch_forward_type = BatchForwardType::DECODE;
-  metadata->set_query_lengths(/*lengths=*/{2});
-  ModelParams storage;
-  PyAttentionMetadataView view(metadata, storage);
-  EXPECT_FALSE(view.is_chunked_prefill());
-  metadata->batch_forward_type = BatchForwardType::MIXED;
-  EXPECT_TRUE(view.is_chunked_prefill());
 }
 
 TEST(MtpAsyncInputBuilderTest, PybindViewOwnsGlobalDpKvMaxSequenceLengths) {
@@ -205,7 +118,7 @@ TEST(MtpAsyncInputBuilderTest, PybindViewExposesLinearStateReadAndWriteSlots) {
   }
 
   auto metadata = std::make_shared<layer::AttentionMetadata>();
-  metadata->batch_forward_type = BatchForwardType::PREFILL;
+  metadata->use_ragged_kv_ = true;
   metadata->is_dummy = true;
 
   ModelParams params_owner;
@@ -240,56 +153,11 @@ TEST(MtpAsyncInputBuilderTest, PybindViewsPreserveGraphMetadataStorage) {
     register_attention_metadata_views(main_module);
   }
 
-  auto metadata = std::make_shared<layer::AttentionMetadata>();
-  metadata->slot_mapping = torch::arange(4, torch::kInt);
-  metadata->expanded_decode.kv_seq_lens =
-      torch::tensor({3, 4, 7, 8}, torch::kInt);
-  metadata->expanded_decode.block_table =
-      torch::tensor({{10, 11}, {10, 11}, {20, 21}, {20, 21}}, torch::kInt);
-  metadata->expanded_decode.paged_kv_indptr =
-      torch::tensor({0, 1, 2, 4, 6}, torch::kInt);
-  metadata->expanded_decode.paged_kv_indices =
-      torch::tensor({10, 10, 20, 21, 20, 21}, torch::kInt);
-  metadata->expanded_decode.paged_kv_last_page_len =
-      torch::tensor({3, 4, 3, 4}, torch::kInt);
-  metadata->expanded_decode.kv_seq_lens_host_vec = {3, 4, 7, 8};
-
-  py::module_ runner_module = py::module_::import(
-      "xllm.python.model_executor.runners.decode_acl_graph");
-  py::object runner_class = runner_module.attr("DecodeAclGraphRunner");
-  py::object runner = runner_class.attr("__new__")(runner_class);
-  py::module_ types = py::module_::import("types");
-  runner.attr("attention_backend") = types.attr("SimpleNamespace")(
-      py::arg("page_size") = kBlockSize, py::arg("is_mla") = false);
-
   ModelParams params_owner;
   ModelParams& params = params_owner;
   params.meta.num_sequences = 6;
   params.parallel.dp_global_token_nums = {6, 0};
   params.parallel = params.parallel.to(torch::Device(torch::kCPU));
-  py::object py_metadata = py::cast(PyAttentionMetadataView(metadata, params));
-  EXPECT_EQ(py_metadata.attr("dp_execution_token_counts")
-                .cast<std::vector<int32_t>>(),
-            (std::vector<int32_t>{6, 1}));
-  py::object expanded_view =
-      py::module_::import(
-          /*name=*/"xllm.python.attention.expanded_decode_metadata")
-          .attr(/*key=*/"resolve_expanded_decode_metadata")(
-              py_metadata, py::arg("block_size") = kBlockSize);
-  py::object selected =
-      runner.attr("_decode_metadata")(py_metadata, expanded_view);
-
-  EXPECT_TRUE(torch::equal(selected.attr("block_table").cast<torch::Tensor>(),
-                           metadata->expanded_decode.block_table));
-  EXPECT_TRUE(torch::equal(selected.attr("kv_seq_lens").cast<torch::Tensor>(),
-                           metadata->expanded_decode.kv_seq_lens));
-  EXPECT_EQ(selected.attr(/*key=*/"kv_seq_lens_host_values")
-                .cast<std::vector<int64_t>>(),
-            metadata->expanded_decode.kv_seq_lens_host_vec);
-  EXPECT_TRUE(
-      torch::equal(selected.attr("paged_kv_indptr").cast<torch::Tensor>(),
-                   metadata->expanded_decode.paged_kv_indptr));
-
   // Sparse graph views borrow the final arena tensors without Host/CSR data.
   const torch::Tensor table = torch::tensor({{10, 11}}, torch::kInt);
   const torch::Tensor lengths = torch::tensor({128}, torch::kInt);

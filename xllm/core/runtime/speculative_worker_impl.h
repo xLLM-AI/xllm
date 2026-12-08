@@ -35,8 +35,8 @@ class JsonObjectGrammarState;
 
 void prepare_dummy_input(ForwardInput& input, const WorkerImpl& worker);
 
-template <typename Params>
-void scale_decode_parallel_token_counts(Params& params, int32_t query_width);
+void scale_decode_parallel_token_counts(ModelParams& params,
+                                        int32_t query_width);
 
 ForwardOutput finalize_verify_output(
     ForwardOutput target_output,
@@ -144,7 +144,8 @@ class SpeculativeWorkerImpl : public WorkerImpl {
     return false;
   }
 
-  virtual void prepare_target_input(ForwardInput& input);
+  int32_t logical_block_size() const;
+  void correct_target_decode_positions(ForwardInput& input) const;
 
   // Algorithm-specific virtual methods for subclasses to implement
   virtual std::optional<ForwardOutput> step_prefill(
@@ -163,7 +164,6 @@ class SpeculativeWorkerImpl : public WorkerImpl {
 
   void prepare_validate_inputs(const ForwardInput& inputs,
                                ForwardInput& validate_inputs,
-                               bool expand_decode_metadata_per_token,
                                std::span<const int32_t> host_draft_tokens = {});
 
  protected:

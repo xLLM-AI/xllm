@@ -21,6 +21,7 @@ limitations under the License.
 #include <cstdint>
 #include <mutex>
 #include <optional>
+#include <unordered_map>
 #include <vector>
 
 #include "core/framework/model/model_args.h"
@@ -93,8 +94,8 @@ class GraphPersistentParam final {
                      const ModelParams& params,
                      uint32_t padded_num_tokens);
 
-  void update_spec_verify_inputs(const torch::Tensor& positions,
-                                 const ModelParams& params);
+  void update_bound_decode_inputs(const torch::Tensor& positions,
+                                  const ModelParams& params);
 
   // Getter methods for persistent tensors
   torch::Tensor persistent_tokens(uint32_t actual_tokens = 0) const {
@@ -112,14 +113,14 @@ class GraphPersistentParam final {
     return persistent_positions_;
   }
   const runtime::Options& options() const;
+  bool uses_fia_decode(int32_t query_width) const;
   const torch::Tensor& tiling_data() const { return tiling_data_; }
   std::optional<PagedAttentionPlanDescriptor> paged_attention_plan_descriptor(
       int64_t num_rows) const;
-  std::optional<PagedAttentionPlanDescriptor>
-  classify_spec_verify_paged_attention_plan(int64_t num_tokens,
-                                            const torch::Tensor& k_cache,
-                                            const torch::Tensor& v_cache,
-                                            const ModelParams& params);
+  std::optional<PagedAttentionPlanDescriptor> classify_paged_decode_plan(
+      const torch::Tensor& k_cache,
+      const torch::Tensor& v_cache,
+      const ModelParams& params);
   torch::Tensor hidden_states(uint32_t actual_tokens = 0) const {
     if (actual_tokens > 0) {
       return hidden_states_.slice(
@@ -157,12 +158,7 @@ class GraphPersistentParam final {
                                    const torch::Tensor& kv_seq_lens,
                                    const std::vector<int32_t>& host_kv_seq_lens,
                                    int64_t num_tokens,
-                                   bool expanded_decode,
                                    bool copy_to_device = true);
-
-  torch::Tensor expanded_block_tables_for_graph(
-      const ModelParams& input_params,
-      uint32_t padded_num_tokens) const;
 
   const ModelArgs& args_;
   const torch::Device& device_;
@@ -178,7 +174,6 @@ class GraphPersistentParam final {
   torch::Tensor persistent_block_tables_;
   torch::Tensor persistent_new_cache_slots_default_;
   torch::Tensor persistent_block_tables_default_;
-  torch::Tensor persistent_expanded_block_tables_;
   // When q_seq_lens contains values greater than 1(chunked prefill mode or
   // speculative decode mode), the mask needs to be passed to the attention
   // operation
@@ -190,7 +185,6 @@ class GraphPersistentParam final {
   torch::Tensor q_seq_lens_;
   torch::Tensor kv_seq_lens_;
   torch::Tensor seq_lens_default_;
-  torch::Tensor expanded_kv_seq_lens_;
   std::vector<int32_t> persistent_host_q_seq_lens_;
   std::vector<int32_t> persistent_host_kv_seq_lens_;
   std::vector<int32_t> capture_host_q_seq_lens_;
@@ -212,6 +206,8 @@ class GraphPersistentParam final {
   // ATB context and operation for paged attention plan
   atb::Context* context_for_plan_;
   atb::Operation* custom_pa_op_for_plan_;
+  atb::Operation* grouped_pa_op_for_plan_ = nullptr;
+  std::unordered_map<int32_t, torch::Tensor> grouped_decode_masks_;
   aclrtStream stream_for_plan_;
 
   // Persistent paged attention tiling tensor on device
@@ -227,6 +223,7 @@ class GraphPersistentParam final {
   // Flag indicating whether the model uses hybrid linear attention
   // (e.g., Qwen3.5/Next with gated delta net layers)
   bool is_hybrid_linear_attention_;
+  const bool supports_fia_decode_;
   // Flag indicating whether MLA graph capture uses KV length bucketing.
   bool supports_mla_graph_kv_bucketing_;
 

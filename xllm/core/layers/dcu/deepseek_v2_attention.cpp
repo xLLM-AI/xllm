@@ -307,8 +307,9 @@ torch::Tensor DeepseekV2AttentionImpl::forward(
     const torch::Tensor& hidden_states,
     const AttentionMetadata& attn_metadata,
     KVCache& kv_cache) {
-  const bool use_prefill_attention =
-      attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill();
+  const bool use_prefill_attention = attn_metadata.is_prefill() ||
+                                     attn_metadata.is_chunked_prefill() ||
+                                     attn_metadata.max_query_len() > 1;
   CHECK_EQ(positions.numel(), hidden_states.size(0))
       << "DCU DeepSeek-V2 position/token mismatch, positions: "
       << positions.sizes() << ", hidden_states: " << hidden_states.sizes()

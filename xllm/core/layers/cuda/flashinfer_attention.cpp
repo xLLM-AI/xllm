@@ -315,7 +315,8 @@ void FlashInferAttentionImpl::decoder_forward(
                                    output,
                                    output_lse,
                                    decode_use_tensor_core_,
-                                   attn_metadata.qo_indptr);
+                                   attn_metadata.qo_indptr,
+                                   attn_metadata.is_causal);
 }
 
 }  // namespace layer

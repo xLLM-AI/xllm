@@ -40,7 +40,7 @@ def _graph_owners() -> list[object]:
     return []
 
 
-@pytest.mark.parametrize("rows", [2, 8], ids=["two-rows", "eight-expanded-rows"])
+@pytest.mark.parametrize("rows", [2, 8], ids=["two-rows", "eight-rows"])
 @pytest.mark.parametrize("prefill", [False, True], ids=["decode", "draft-prefill"])
 @torch.inference_mode()
 def test_fia_capacity_graphs_preserve_full_context_across_tiers(
@@ -154,7 +154,6 @@ def _assert_fia_capacity_graphs(
         is_prefill=False,
         is_chunked_prefill=False,
         has_kv_shard=False,
-        expanded_decode_metadata=None,
     )
     metadata.prepared_attention_state = backend.prepare_metadata(metadata, device_kv_lengths=True)
     runner = DecodeAclGraphRunner(

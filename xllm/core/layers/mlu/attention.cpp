@@ -89,7 +89,9 @@ std::tuple<torch::Tensor, std::optional<torch::Tensor>> AttentionImpl::forward(
   std::optional<torch::Tensor> k_cache_scale = kv_cache.get_k_cache_scale();
   std::optional<torch::Tensor> v_cache_scale = kv_cache.get_v_cache_scale();
 
-  bool skip_process_cache = enable_mla && (only_prefill || use_fused_mla_qkv_);
+  const bool skip_process_cache =
+      enable_mla &&
+      (only_prefill || use_fused_mla_qkv_ || attn_metadata.max_query_len() > 1);
   if (!skip_process_cache) {
     xllm::kernel::ReshapePagedCacheParams reshape_paged_cache_params;
     reshape_paged_cache_params.key = key.view({-1, num_kv_heads, head_size_});
@@ -270,11 +272,13 @@ void AttentionImpl::decoder_forward(
   }
 
   int64_t head_size_v = enable_mla_ ? v_head_dim_ : head_size_;
-  query = query.view({-1, 1, num_heads_, head_size_});
-  output = output.view({-1, 1, num_heads_, head_size_v});
+  const int64_t query_width =
+      query.size(/*dim=*/0) / attn_metadata.block_table.size(/*dim=*/0);
+  query = query.view({-1, query_width, num_heads_, head_size_});
+  output = output.view({-1, query_width, num_heads_, head_size_v});
 
   if (return_lse) {
-    output_lse = torch::empty({query.size(0), num_heads_, 1},
+    output_lse = torch::empty({query.size(/*dim=*/0), num_heads_, query_width},
                               query.options().dtype(torch::kFloat32));
   }
 
@@ -307,6 +311,10 @@ void AttentionImpl::decoder_forward(
                                   scale_,
                                   return_lse,
                                   kv_cache_quant_bit_size);
+  if (return_lse && query_width > 1) {
+    output_lse = output_lse->transpose(/*dim0=*/1, /*dim1=*/2)
+                     .reshape({-1, num_heads_, 1});
+  }
 }
 
 }  // namespace layer

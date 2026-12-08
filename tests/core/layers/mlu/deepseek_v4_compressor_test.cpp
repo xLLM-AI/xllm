@@ -312,12 +312,9 @@ class DeepseekV4CompressorTest : public ::testing::Test {
                                                  compressed_blocks,
                                                  int_options_)
                   : compressed_slot_mapping;
-    attn_metadata.batch_forward_type = is_decode ? BatchForwardType::DECODE
-                                       : has_prefix
-                                           ? BatchForwardType::CHUNKED_PREFILL
-                                           : BatchForwardType::PREFILL;
-    attn_metadata.is_causal =
-        attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill();
+    attn_metadata.use_ragged_kv_ = !has_prefix;
+    attn_metadata.use_paged_prefill_ = !is_decode && has_prefix;
+    attn_metadata.is_causal = !is_decode;
     attn_metadata.set_query_lengths({static_cast<int32_t>(q_len)});
     attn_metadata.max_seq_len = max_kv_len;
     attn_metadata.total_kv_len = total_kv_len;

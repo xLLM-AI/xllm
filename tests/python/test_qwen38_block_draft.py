@@ -263,13 +263,12 @@ def test_prefill_accepts_native_slot_cumulative_ends(end_only: bool) -> None:
             _verify_builder().build(_gdn_input_batch((2, 3)), metadata)
 
 
-@pytest.mark.parametrize("expanded", [False, True])
-def test_verify_metadata_keeps_previous_accepted_checkpoint(expanded: bool) -> None:
+def test_verify_metadata_keeps_previous_accepted_checkpoint() -> None:
     states = torch.tensor([1, 2], dtype=torch.int32)
     counts = torch.tensor([1, 5], dtype=torch.int32)
     metadata = SimpleNamespace(
         q_seq_lens_host=torch.tensor([8, 8], dtype=torch.int32),
-        linear_state_indices=states.repeat_interleave(8) if expanded else states,
+        linear_state_indices=states,
         num_accepted_tokens=counts,
         num_accepted_tokens_host_values=(1, 5),
         is_prefill=False,
@@ -279,11 +278,8 @@ def test_verify_metadata_keeps_previous_accepted_checkpoint(expanded: bool) -> N
     actual = _verify_builder().build(_gdn_input_batch((8, 8)), metadata)
     assert isinstance(actual, GdnVerifyMetadata)
     assert actual.query_width == 8
-    torch.testing.assert_close(actual.state_indices, states)
-    torch.testing.assert_close(actual.num_accepted_tokens, counts)
-    if not expanded:
-        assert actual.num_accepted_tokens is counts
-        assert actual.state_indices is states
+    assert actual.state_indices is states
+    assert actual.num_accepted_tokens is counts
 
 
 def test_verify_rejects_query_width_exceeding_checkpoint_stride() -> None:
