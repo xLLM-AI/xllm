@@ -13,14 +13,13 @@
 # limitations under the License.
 
 import torch
-from diffusers.models.transformers.transformer_wan import WanTransformerBlock
 from torch import nn
 
-from xllm.python.dit.models.transformers.wan_i2v import _finish_first_block
+from xllm.python.dit.models.transformers.wan_i2v import WanI2VBlock
 
 
 class WanI2VCacheBlock(nn.Module):
-    def __init__(self, block: WanTransformerBlock, first: bool) -> None:
+    def __init__(self, block: WanI2VBlock, first: bool) -> None:
         super().__init__()
         self.block = block
         self._first = first
@@ -39,7 +38,7 @@ class WanI2VCacheBlock(nn.Module):
         if self._first and shared_first_block is not None:
             # CFG's first self-attention is shared and has already run once.
             states, modulation = shared_first_block
-            return _finish_first_block(self.block, states, encoder_hidden_states, modulation)
+            return self.block.finish(states, encoder_hidden_states, modulation)
         return self.block(hidden_states, encoder_hidden_states, timestep_proj, rotary)
 
 

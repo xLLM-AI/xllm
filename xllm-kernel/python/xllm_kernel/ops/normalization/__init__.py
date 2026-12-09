@@ -24,6 +24,26 @@ RMS_NORM_CONTRACT = OpContract("rms_norm", 1, (), False, "fp32_norm_cast")
 L2_NORM_CONTRACT = OpContract("l2_norm", 1, (), False, "fp32_sum_squares_eps_rsqrt_cast")
 INDEXED_ADALN_CONTRACT = OpContract("indexed_adaln", 1, (), True, "fp32_rms_norm_bf16_stage_rounding")
 INDEXED_GATED_RESIDUAL_CONTRACT = OpContract("indexed_gated_residual", 1, (), False, "bf16_mul_then_add")
+WAN_LAYER_NORM_MODULATION_CONTRACT = OpContract(
+    "wan_layer_norm_modulation", 1, (), False, "fp32_layer_norm_scale_shift_bf16_output"
+)
+WAN_GATED_RESIDUAL_CONTRACT = OpContract("wan_gated_residual", 1, (), False, "fp32_mul_then_add_bf16_output")
+
+WAN_LAYER_NORM_MODULATION_OPERATION, WAN_GATED_RESIDUAL_OPERATION = (
+    Operation(
+        contract,
+        (
+            BackendModule(
+                module="xllm_kernel.ops.normalization.triton",
+                platform=PlatformEnum.NPU,
+                requires=("torch_npu", "triton"),
+                implementations=(f"npu.triton.{contract.operation}",),
+            ),
+        ),
+        include_by_default=False,
+    )
+    for contract in (WAN_LAYER_NORM_MODULATION_CONTRACT, WAN_GATED_RESIDUAL_CONTRACT)
+)
 
 L2_NORM_OPERATION = Operation(
     L2_NORM_CONTRACT,
@@ -160,6 +180,8 @@ OPERATIONS = (
     L2_NORM_OPERATION,
     INDEXED_ADALN_OPERATION,
     INDEXED_GATED_RESIDUAL_OPERATION,
+    WAN_LAYER_NORM_MODULATION_OPERATION,
+    WAN_GATED_RESIDUAL_OPERATION,
 )
 
 
