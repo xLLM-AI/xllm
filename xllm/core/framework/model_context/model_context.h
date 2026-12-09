@@ -109,6 +109,12 @@ class ModelContext {
 
   bool enable_fia_decode() const { return enable_fia_decode_; }
 
+  bool enable_dsa_multi_stream() const { return enable_dsa_multi_stream_; }
+
+  void set_enable_dsa_multi_stream(bool enabled) {
+    enable_dsa_multi_stream_ = enabled;
+  }
+
   const ModelBatchLimits& batch_limits() const { return batch_limits_; }
 
   ModelContext with_parallel_args(const ParallelArgs& parallel_args) const;
@@ -153,6 +159,7 @@ class ModelContext {
   bool is_draft_engine_ = false;
   bool enable_chunked_prefill_ = true;
   bool enable_fia_decode_ = false;
+  bool enable_dsa_multi_stream_ = false;
   ModelBatchLimits batch_limits_;
   QuantArgs quant_args_;
   ParallelArgs parallel_args_;

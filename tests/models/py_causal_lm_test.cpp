@@ -29,6 +29,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/framework/config/eplb_config.h"
+#include "core/framework/config/execution_config.h"
 #include "core/framework/config/kernel_config.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/model/model_type.h"
@@ -158,6 +159,44 @@ TEST(PyCausalLMConfigBridgeTest,
                   .cast<bool>());
   EXPECT_FALSE(disabled_model.python_model()
                    .attr(/*key=*/"config")[/*key=*/"enable_eplb"]
+                   .cast<bool>());
+}
+
+TEST(PyCausalLMConfigBridgeTest, PreservesDsaMultiStreamAcrossContextCopies) {
+  ExecutionConfig& global_config = ExecutionConfig::get_instance();
+  const bool previous_enabled = global_config.enable_dsa_multi_stream();
+  ScopeGuard restore_config(
+      [&] { global_config.enable_dsa_multi_stream(previous_enabled); });
+
+  for (const bool enabled : {false, true}) {
+    SCOPED_TRACE(enabled);
+    global_config.enable_dsa_multi_stream(!enabled);
+    ModelContext context = make_bridge_model_context(kBridgeTestModelType);
+    context.set_enable_dsa_multi_stream(enabled);
+    const ModelContext copied_context = context;
+    const ModelContext parallel_context =
+        copied_context.with_parallel_args(context.get_parallel_args());
+    const ModelContext quantized_context =
+        parallel_context.with_quant_args(QuantArgs{});
+    context.set_enable_dsa_multi_stream(!enabled);
+
+    PyCausalLM model(quantized_context, kBridgeTestModelType);
+    global_config.enable_dsa_multi_stream(enabled);
+    py::gil_scoped_acquire gil;
+    EXPECT_EQ(model.python_model()
+                  .attr(/*key=*/"config")[/*key=*/"enable_dsa_multi_stream"]
+                  .cast<bool>(),
+              enabled);
+  }
+
+  global_config.enable_dsa_multi_stream(/*value=*/true);
+  const ModelContext default_context =
+      make_bridge_model_context(kBridgeTestModelType);
+  PyCausalLM default_model(default_context, kBridgeTestModelType);
+  global_config.enable_dsa_multi_stream(/*value=*/false);
+  py::gil_scoped_acquire gil;
+  EXPECT_FALSE(default_model.python_model()
+                   .attr(/*key=*/"config")[/*key=*/"enable_dsa_multi_stream"]
                    .cast<bool>());
 }
 

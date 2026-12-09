@@ -284,6 +284,7 @@ class Options {
   PROPERTY(bool, enable_graph) = false;
 
   PROPERTY(bool, enable_torch_compile) = false;
+  PROPERTY(bool, enable_dsa_multi_stream) = false;
   PROPERTY(bool, enable_fia_decode) = false;
   // use VMM-backed memory pools for graph captures across shapes
   PROPERTY(bool, enable_graph_vmm_pool) = true;

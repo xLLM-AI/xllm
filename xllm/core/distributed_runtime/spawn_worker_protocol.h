@@ -56,7 +56,10 @@ inline constexpr int32_t kProfileDirectoryArgumentIndex =
     kProfileBackendArgumentIndex + 1;
 inline constexpr int32_t kEnableTorchCompileArgumentIndex =
     kProfileDirectoryArgumentIndex + 1;
-inline constexpr int32_t kArgumentCount = kEnableTorchCompileArgumentIndex + 1;
+inline constexpr int32_t kEnableDsaMultiStreamArgumentIndex =
+    kEnableTorchCompileArgumentIndex + 1;
+inline constexpr int32_t kArgumentCount =
+    kEnableDsaMultiStreamArgumentIndex + 1;
 
 inline std::optional<bool> parse_bool(std::string_view text) {
   if (text != "0" && text != "1") {

@@ -262,6 +262,8 @@ class Options {
   PROPERTY(bool, enable_graph) = false;
   // Compile Python model execution with torch.compile.
   PROPERTY(bool, enable_torch_compile) = false;
+  // Overlap projections within the Python GLM DSA indexer.
+  PROPERTY(bool, enable_dsa_multi_stream) = false;
   // skip synthetic graph warmup while retaining lazy graph capture
   PROPERTY(bool, disable_graph_warmup) = false;
   // Use FIA for NPU decode attention.
