@@ -33,6 +33,8 @@ from xllm.python.dit.parallel import (
 )
 
 _LaserAttention = Callable[[torch.Tensor, torch.Tensor, torch.Tensor, float], torch.Tensor]
+_NormModulation = Callable[[torch.Tensor, torch.Tensor, torch.Tensor, float], torch.Tensor]
+_GatedResidual = Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]
 
 
 def _apply_rotary(states: torch.Tensor, rotary: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
@@ -115,17 +117,64 @@ class _WanAttentionProcessor:
         return attn.to_out[1](attn.to_out[0](output.flatten(-2)))
 
 
-def _finish_first_block(
-    block: WanTransformerBlock,
-    states: torch.Tensor,
-    context: torch.Tensor,
-    ffn_modulation: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
-) -> torch.Tensor:
-    shift, scale, gate = ffn_modulation
-    normalized = block.norm2(states.float()).type_as(states)
-    states = states + block.attn2(normalized, context, None, None)
-    normalized = (block.norm3(states.float()) * (1 + scale) + shift).type_as(states)
-    return (states.float() + block.ffn(normalized).float() * gate).type_as(states)
+class WanI2VBlock(torch.nn.Module):
+    """Wan2.1 block with shared CFG preparation and startup-bound arithmetic."""
+
+    def __init__(
+        self,
+        block: WanTransformerBlock,
+        norm_modulation: _NormModulation,
+        gated_residual: _GatedResidual,
+    ) -> None:
+        super().__init__()
+        # Retain the checkpoint's module names, Parameter objects and dtypes.
+        self.norm1 = block.norm1
+        self.attn1 = block.attn1
+        self.norm2 = block.norm2
+        self.attn2 = block.attn2
+        self.norm3 = block.norm3
+        self.ffn = block.ffn
+        self.scale_shift_table = block.scale_shift_table
+        self._norm_modulation = norm_modulation
+        self._gated_residual = gated_residual
+        self._cross_attn_norm = not isinstance(self.norm2, torch.nn.Identity)
+
+    def prepare_self_attention(
+        self,
+        states: torch.Tensor,
+        timestep_proj: torch.Tensor,
+        rotary: tuple[torch.Tensor, torch.Tensor],
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+        shift, scale, gate, ffn_shift, ffn_scale, ffn_gate = (self.scale_shift_table + timestep_proj.float()).chunk(
+            6, dim=1
+        )
+        normalized = self._norm_modulation(states, scale, shift, self.norm1.eps)
+        attention = self.attn1(normalized, None, None, rotary)
+        states = self._gated_residual(states, attention, gate)
+        return states, (ffn_shift, ffn_scale, ffn_gate)
+
+    def finish(
+        self,
+        states: torch.Tensor,
+        context: torch.Tensor,
+        ffn_modulation: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    ) -> torch.Tensor:
+        shift, scale, gate = ffn_modulation
+        normalized = self.norm2(states.float()).type_as(states) if self._cross_attn_norm else states
+        # Keep the BF16 cross-attention residual boundary before norm3.
+        states = states + self.attn2(normalized, context, None, None)
+        normalized = self._norm_modulation(states, scale, shift, self.norm3.eps)
+        return self._gated_residual(states, self.ffn(normalized), gate)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        encoder_hidden_states: torch.Tensor,
+        timestep_proj: torch.Tensor,
+        rotary: tuple[torch.Tensor, torch.Tensor],
+    ) -> torch.Tensor:
+        states, modulation = self.prepare_self_attention(hidden_states, timestep_proj, rotary)
+        return self.finish(states, encoder_hidden_states, modulation)
 
 
 class WanI2VTransformer(WanTransformer3DModel):
@@ -182,16 +231,8 @@ class WanI2VTransformer(WanTransformer3DModel):
             block_inputs = states
             first = self.blocks[0]
             first.attn1.processor.live_rows = live_rows
-            shift, scale, gate, ffn_shift, ffn_scale, ffn_gate = (
-                first.scale_shift_table + timestep_proj.float()
-            ).chunk(6, dim=1)
             # The two CFG branches first diverge at the first block's cross-attention.
-            normalized = (first.norm1(states.float()) * (1 + scale) + shift).type_as(states)
-            attention = first.attn1(normalized, None, None, rotary)
-            states = (states.float() + attention * gate).type_as(states)
-            del normalized, attention
-            modulation = (ffn_shift, ffn_scale, ffn_gate)
-            shared_first_block = (states, modulation)
+            shared_first_block = first.prepare_self_attention(states, timestep_proj, rotary)
             positive = self._run_blocks(
                 block_inputs,
                 context,
@@ -244,7 +285,7 @@ class WanI2VTransformer(WanTransformer3DModel):
         else:
             if shared_first_block is not None:
                 states, modulation = shared_first_block
-                states = _finish_first_block(self.blocks[0], states, context, modulation)
+                states = self.blocks[0].finish(states, context, modulation)
             for index in range(start, len(self.blocks)):
                 block = self.blocks[index]
                 block.attn1.processor.live_rows = live_rows
@@ -282,17 +323,22 @@ def load_transformer(
         raise ValueError("Python Wan I2V requires the dense Wan2.1-I2V-14B checkpoint")
     if config["num_attention_heads"] % (tp.size * sp.size) or config["ffn_dim"] % tp.size:
         raise ValueError("Wan attention heads and feed-forward width must be divisible by the TP/SP topology")
+    operations = ("wan_layer_norm_modulation", "wan_gated_residual")
+    if laser_attention_enabled:
+        operations += ("laser_attention",)
+    prepared = _load_kernel_package().initialize(device="npu", execution_mode="eager", operations=operations)
+    norm_modulation = prepared["wan_layer_norm_modulation"].function
+    gated_residual = prepared["wan_gated_residual"].function
+    logger.info("Wan block kernels: %s", {name: prepared[name].spec.name for name in operations[:2]})
     laser = None
     if laser_attention_enabled:
-        prepared = _load_kernel_package().initialize(
-            device="npu", execution_mode="eager", operations=("laser_attention",)
-        )
         from xllm_kernel.ops.attention.laser import laser_attention
 
         laser = laser_attention
         logger.info("Wan self-attention kernel: %s", prepared["laser_attention"].spec.name)
     with torch.device("meta"):
         model = WanI2VTransformer.from_config(config)
+    model.blocks = torch.nn.ModuleList(WanI2VBlock(block, norm_modulation, gated_residual) for block in model.blocks)
     model._sp = sp
     for block in model.blocks:
         for attn in (block.attn1, block.attn2):
