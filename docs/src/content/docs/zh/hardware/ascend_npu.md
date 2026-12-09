@@ -140,6 +140,7 @@ curl http://127.0.0.1:8010/v1/models
 ## 平台说明
 
 - 示例使用 HCCL、`--block_size=128`、共享内存、Chunked Prefill、调度重叠和图执行。修改这些设置前，请先查看对应模型的部署配方。
+- 在昇腾 910C 上，当所有专家都在本 rank，且 token 到专家的路由数小于专家数时，BF16 MoE 的分组矩阵乘使用 CANN 稀疏专家计数。Python 版 Qwen3.5 系列加载器将满足对齐要求的 BF16 专家权重转换为 FRACTAL_NZ 布局。两项优化均自动启用。
 - 同时运行多个独立服务时，分别配置 Master 地址、服务端口范围、日志目录和 HCCL 基础端口。
 - 多机 NPU 部署还可能需要 `--rank_tablefile`。网络和 rank table 准备见 [多机部署](/zh/basic_usage/multi_machine/)，启动命令使用上文的统一启动器。
 - Kernel 开发见 [昇腾 NPU TileLang Kernel 开发](/zh/dev_guide/tilelang_ascend_kernel_dev/)。

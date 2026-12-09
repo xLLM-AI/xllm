@@ -140,6 +140,7 @@ The model list should include `Qwen3-8B`, as set by `--model_id`. Use that ID in
 ## Platform notes
 
 - The example uses HCCL, `--block_size=128`, shared memory, chunked prefill, schedule overlap, and graph execution. Check the model recipe before changing these settings.
+- On Ascend 910C, the grouped BF16 MoE path uses sparse CANN expert counts when all experts are local and the number of token-to-expert routes is smaller than the number of experts. The Python Qwen3.5-family loader packs aligned BF16 expert weights in FRACTAL_NZ for grouped matmul. Both optimizations are automatic.
 - For multiple independent services, use separate master addresses, service port ranges, log directories, and HCCL base ports.
 - Multi-machine NPU deployments may also require `--rank_tablefile`. See [Multi-Machine Deployment](/en/basic_usage/multi_machine/) for network and rank-table preparation, and use the unified launcher described above.
 - Kernel development is covered in [TileLang Kernel Development on Ascend NPU](/en/dev_guide/tilelang_ascend_kernel_dev/).
