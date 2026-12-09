@@ -325,7 +325,7 @@ def load_transformer(
         raise ValueError("Wan attention heads and feed-forward width must be divisible by the TP/SP topology")
     operations = ("wan_layer_norm_modulation", "wan_gated_residual")
     if device.type == "npu" and tp.size == 1:
-        operations += ("rms_norm",)
+        operations += ("wan_rms_norm",)
     if laser_attention_enabled:
         operations += ("laser_attention",)
     prepared = _load_kernel_package().initialize(device="npu", execution_mode="eager", operations=operations)
@@ -334,9 +334,9 @@ def load_transformer(
     logger.info("Wan block kernels: %s", {name: prepared[name].spec.name for name in operations[:2]})
     rms_norm = None
     laser = None
-    if "rms_norm" in operations:
-        rms_norm = prepared["rms_norm"].function
-        logger.info("Wan RMSNorm kernel: %s", prepared["rms_norm"].spec.name)
+    if "wan_rms_norm" in operations:
+        rms_norm = prepared["wan_rms_norm"].function
+        logger.info("Wan RMSNorm kernel: %s", prepared["wan_rms_norm"].spec.name)
     if laser_attention_enabled:
         from xllm_kernel.ops.attention.laser import laser_attention
 

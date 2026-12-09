@@ -5,7 +5,6 @@ import os
 
 import pytest
 import torch
-from xllm_kernel.ops.normalization import prepare_rms_norm
 
 from xllm.python.dit.parallel import ParallelRMSNorm, TensorParallel
 
@@ -21,15 +20,21 @@ def _identity(states: torch.Tensor) -> torch.Tensor:
 def test_wan_fused_rms_norm_preserves_weight_precision(
     tokens: int, magnitude: float, weight_dtype: torch.dtype
 ) -> None:
+    from xllm_kernel.ops.normalization._wan_rms_norm_triton import wan_rms_norm
+
     generator = torch.Generator().manual_seed(42)
     states = (torch.randn(1, tokens, 5120, generator=generator) * magnitude).bfloat16()
     weight = torch.randn(5120, generator=generator).to(weight_dtype)
     expected = torch.nn.functional.rms_norm(states.float(), (5120,), weight.float(), 1e-6).bfloat16()
     group = TensorParallel(0, 1, _identity, _identity)
-    binding = prepare_rms_norm()
-    norm = ParallelRMSNorm(torch.nn.RMSNorm(5120, eps=1e-6), group, rms_norm=binding.function)
+    base = torch.nn.RMSNorm(5120, eps=1e-6)
+    norm = ParallelRMSNorm(base, group, rms_norm=wan_rms_norm)
     norm.load_state_dict({"weight": weight.npu()}, assign=True)
-    actual = norm(states.npu()).cpu()
+    reference = ParallelRMSNorm(base, group)
+    reference.load_state_dict(norm.state_dict(), assign=True)
+    device_states = states.npu()
+    actual = norm(device_states).cpu()
+    torch.testing.assert_close(actual, reference(device_states).cpu(), rtol=0, atol=0)
     assert actual.dtype == states.dtype
     assert norm.weight.dtype == weight_dtype
     assert set(norm.state_dict()) == {"weight"}

@@ -74,9 +74,9 @@ def test_wan_cache_lifecycle_and_cfg_isolation(do_cfg: bool, device_name: str) -
     sp = SequenceParallel(0, 1, _identity, _exchange)
     model._sp = sp
     if device.type == "npu":
-        from xllm_kernel.ops.normalization import prepare_rms_norm
+        from xllm_kernel.ops.normalization._wan_rms_norm_triton import wan_rms_norm
 
-        rms_norm = prepare_rms_norm().function
+        rms_norm = wan_rms_norm
         tp = TensorParallel(0, 1, _identity, _identity)
         for block in model.blocks:
             for attn in (block.attn1, block.attn2):

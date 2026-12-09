@@ -27,9 +27,11 @@ if current_platform.is_npu():
         INDEXED_GATED_RESIDUAL_CONTRACT,
         WAN_GATED_RESIDUAL_CONTRACT,
         WAN_LAYER_NORM_MODULATION_CONTRACT,
+        WAN_RMS_NORM_CONTRACT,
     )
     from xllm_kernel.ops.normalization._triton.wan_gated_residual import wan_gated_residual
     from xllm_kernel.ops.normalization._triton.wan_layer_norm_modulation import wan_layer_norm_modulation
+    from xllm_kernel.ops.normalization._wan_rms_norm_triton import wan_rms_norm
 
     register_kernel(
         name="npu.triton.wan_layer_norm_modulation",
@@ -52,6 +54,16 @@ if current_platform.is_npu():
         binding="python",
         contract=WAN_GATED_RESIDUAL_CONTRACT,
     )(wan_gated_residual)
+    register_kernel(
+        name="npu.triton.wan_rms_norm",
+        platform=PlatformEnum.NPU,
+        execution_modes=("eager",),
+        input_domain="Contiguous BF16 NPU [1, tokens, width], BF16/FP32 weight; eager ATen FP32 statistics.",
+        solution="triton",
+        variant="jit",
+        binding="python",
+        contract=WAN_RMS_NORM_CONTRACT,
+    )(wan_rms_norm)
 
     @triton.jit
     def _round_to_bf16(values: tl.tensor) -> tl.tensor:
