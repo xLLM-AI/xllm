@@ -28,7 +28,14 @@ from xllm.python.attention.backend import AttentionBackend, LayerCache, detect_s
 from xllm.python.attention.csa_attention import DsaAttentionBackend
 from xllm.python.attention.dsa_metadata import DsaMetadataBuilder, build_cache_specs
 from xllm.python.attention.npu_paged_attention import NpuPagedAttentionBackend
-from xllm.python.model_executor.runners.acl_graph import AclGraphEntry, AclGraphRunner, StaticGraphAttentionMetadata
+from xllm.python.model_executor.forward_context import AclGraphTask, FiaRebindInputs
+from xllm.python.model_executor.runners.acl_graph import (
+    AclGraphEntry,
+    AclGraphRunner,
+    StaticGraphAttentionMetadata,
+    _prepared_rebind,
+    _refresh_task,
+)
 from xllm.python.model_executor.runners.decode_acl_graph import (
     DecodeAclGraphPreparation,
     DecodeAclGraphRunner,
@@ -1855,3 +1862,58 @@ def test_request_admission_rejects_invalid_host_lengths(field: str, value: list[
     metadata = _non_causal_metadata(torch.zeros(2, 2, dtype=torch.int32))
     setattr(metadata, field, value)
     assert runner.prepare_execution(torch.arange(4, dtype=torch.int32), metadata) is None
+
+
+def _rebind_task(update: Mock, rebind: FiaRebindInputs | None) -> AclGraphTask:
+    return AclGraphTask(event=Mock(), handle=object(), update=update, rebind=rebind)
+
+
+def _rebind_inputs(key: torch.Tensor | None = None) -> FiaRebindInputs:
+    tensor = torch.zeros(1)
+    key = tensor if key is None else key
+    return FiaRebindInputs(
+        query=tensor,
+        key=key,
+        value=tensor,
+        attention_out=tensor,
+        softmax_lse=tensor,
+        block_table=tensor,
+        actual_seq_lengths=[1],
+        actual_seq_lengths_kv=[8],
+        scale=0.5,
+        num_heads=2,
+        num_key_value_heads=1,
+        block_size=128,
+        workspace=tensor,
+    )
+
+
+def test_task_refresh_prepares_once_and_rebinds_every_layer() -> None:
+    # Each layer reads its own key, which is the address the launch must bind.
+    keys = [torch.zeros(1) for _ in range(3)]
+    tasks = [_rebind_task(Mock(), _rebind_inputs(key)) for key in keys]
+    with (
+        patch.object(torch.ops.xllm_kernel, "fused_infer_attention_decode_rebind_prepare", return_value=7) as prepare,
+        patch.object(torch.ops.xllm_kernel, "fused_infer_attention_decode_rebind_launch") as launch,
+    ):
+        token = _prepared_rebind(tasks)
+        for task in tasks:
+            _refresh_task(token, task)
+
+    assert prepare.call_count == 1
+    assert launch.call_count == len(tasks)
+    assert [call.args[0] for call in launch.call_args_list] == [7] * len(tasks)
+    assert [call.args[2].data_ptr() for call in launch.call_args_list] == [key.data_ptr() for key in keys]
+    assert all(task.update.call_count == 0 for task in tasks)
+
+
+def test_task_refresh_falls_back_when_a_layer_cannot_rebind() -> None:
+    tasks = [_rebind_task(Mock(), _rebind_inputs()), _rebind_task(Mock(), None)]
+    with patch.object(torch.ops.xllm_kernel, "fused_infer_attention_decode_rebind_prepare") as prepare:
+        token = _prepared_rebind(tasks)
+        for task in tasks:
+            _refresh_task(token, task)
+
+    assert token is None
+    assert prepare.call_count == 0
+    assert all(task.update.call_count == 1 for task in tasks)

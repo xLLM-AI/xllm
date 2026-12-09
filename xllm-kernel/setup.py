@@ -141,6 +141,7 @@ if (npu_spec := find_spec("torch_npu")) is not None:
                 "csrc/npu/collectives.cpp",
                 "csrc/npu/cp_context.cpp",
                 "csrc/npu/decode_graph_metadata.cpp",
+                "csrc/npu/fused_infer_attention_graph_rebind.cpp",
                 "csrc/npu/gamma_add_rms_norm.cpp",
                 "csrc/npu/gdn.cpp",
                 "csrc/npu/grouped_matmul.cpp",

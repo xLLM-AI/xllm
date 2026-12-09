@@ -165,6 +165,49 @@ class AclGraphEntry:
         self.layer_shared_cache: dict[object, object] = {}
 
 
+def _prepared_rebind(graph_tasks: list[AclGraphTask]) -> int | None:
+    """Prepare one executor for this step, or None when a task cannot rebind.
+
+    Refreshing a captured task runs the operator's host-side preparation, and
+    every layer of a step passes the same lengths, workspace and block table, so
+    one preparation serves all of them.
+    """
+    shared = graph_tasks[0].rebind if graph_tasks else None
+    if shared is None or any(task.rebind is None for task in graph_tasks):
+        return None
+    token = torch.ops.xllm_kernel.fused_infer_attention_decode_rebind_prepare(
+        shared.query,
+        shared.key,
+        shared.value,
+        shared.block_table,
+        shared.actual_seq_lengths,
+        shared.actual_seq_lengths_kv,
+        shared.scale,
+        shared.num_heads,
+        shared.num_key_value_heads,
+        shared.block_size,
+        shared.workspace,
+        shared.attention_out,
+        shared.softmax_lse,
+    )
+    # Zero means the operator refused a reusable executor for this step.
+    return token or None
+
+
+def _refresh_task(token: int | None, task: AclGraphTask) -> None:
+    if token is None:
+        task.update()
+        return
+    torch.ops.xllm_kernel.fused_infer_attention_decode_rebind_launch(
+        token,
+        task.rebind.query,
+        task.rebind.key,
+        task.rebind.value,
+        task.rebind.attention_out,
+        task.rebind.softmax_lse,
+    )
+
+
 class AclGraphRunner(BaseRunner):
     """Shared device operations; subclasses own input storage and cache policy."""
 
@@ -446,9 +489,10 @@ class AclGraphRunner(BaseRunner):
         graph_tasks: list[AclGraphTask],
     ) -> None:
         """Write new parameters into captured tasks; their replay still waits for `_release_graph_tasks`."""
+        token = _prepared_rebind(graph_tasks)
         for task in graph_tasks:
             torch.npu.graph_task_update_begin(stream, task.handle)
-            task.update()
+            _refresh_task(token, task)
             torch.npu.graph_task_update_end(stream)
 
     @staticmethod

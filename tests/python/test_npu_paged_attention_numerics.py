@@ -1138,9 +1138,6 @@ def test_ordinary_draft_graph_reads_growing_kv_prefix(
             q_seq_lens=torch.ones(rows, dtype=torch.int32, device=device),
             q_cu_seq_lens=torch.arange(rows + 1, dtype=torch.int32, device=device),
             q_cu_seq_lens_host_values=list(range(rows + 1)),
-            paged_kv_indptr=indptr,
-            paged_kv_indices=indices,
-            paged_kv_last_page_len=last_page,
             slot_mapping=torch.full((rows,), -1, dtype=torch.int32, device=device),
             linear_state_indices=None,
         )

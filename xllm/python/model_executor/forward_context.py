@@ -108,10 +108,35 @@ class KVLoadContext:
 
 
 @dataclass(frozen=True, slots=True)
+class FiaRebindInputs:
+    """One captured attention task's addresses, plus the parameters its step shares.
+
+    Every layer of a decode step passes the same lengths, workspace and block
+    table, so one prepared executor serves all of them and a layer only has to
+    rebind these addresses.
+    """
+
+    query: torch.Tensor
+    key: torch.Tensor
+    value: torch.Tensor
+    attention_out: torch.Tensor
+    softmax_lse: torch.Tensor
+    block_table: torch.Tensor
+    actual_seq_lengths: list[int]
+    actual_seq_lengths_kv: list[int]
+    scale: float
+    num_heads: int
+    num_key_value_heads: int
+    block_size: int
+    workspace: torch.Tensor
+
+
+@dataclass(frozen=True, slots=True)
 class AclGraphTask:
     event: object
     handle: object
     update: Callable[[], object]
+    rebind: FiaRebindInputs | None = None
 
 
 @dataclass(slots=True)
@@ -168,7 +193,13 @@ class AclGraphCaptureContext:
     stream: object
     tasks: list[AclGraphTask]
 
-    def capture_task(self, update: Callable[..., object], *args: object, **kwargs: object) -> None:
+    def capture_task(
+        self,
+        update: Callable[..., object],
+        *args: object,
+        rebind: FiaRebindInputs | None = None,
+        **kwargs: object,
+    ) -> None:
         update = partial(update, *args, **kwargs)
         event = torch.npu.ExternalEvent()
         event.wait(self.stream)
@@ -178,7 +209,7 @@ class AclGraphCaptureContext:
             update()
         finally:
             handle = torch.npu.graph_task_group_end(self.stream)
-        self.tasks.append(AclGraphTask(event, handle, update))
+        self.tasks.append(AclGraphTask(event, handle, update, rebind))
 
 
 @dataclass(slots=True)
