@@ -30,6 +30,7 @@ limitations under the License.
 #include "core/kv_cache/prefix/block_hasher.h"
 #include "core/kv_cache/prefix/prefix_cache_entry.h"
 #include "core/kv_cache/prefix/prefix_cache_producer.h"
+#include "core/kv_cache/prefix/prefix_cache_publication.h"
 #include "util/hash_util.h"
 #include "util/slice.h"
 
@@ -48,14 +49,7 @@ class PrefixCache {
   explicit PrefixCache(uint32_t block_size, size_t num_lookahead_tokens = 0)
       : block_size_(block_size), num_lookahead_tokens_(num_lookahead_tokens) {}
 
-  virtual ~PrefixCache() {
-    if (event_journal_) {
-      for (const auto& [hash, node] : cached_blocks_) {
-        event_journal_->remove(event_scope_,
-                               KVCacheEventJournal::encode_hash(hash.data));
-      }
-    }
-  };
+  virtual ~PrefixCache() = default;
 
   void set_event_sink(std::shared_ptr<KVCacheEventJournal> journal,
                       KVCacheEventScope scope) {
@@ -91,9 +85,14 @@ class PrefixCache {
       const Slice<XXH3Key>& block_hashes = {},
       const std::shared_ptr<PrefixCacheProducer>& producer = {});
 
-  // Insert already-hashed blocks (hash stamped by the caller).
+  // Event data, when present, follows the same block order and moves into each
+  // new publication. Empty data retains metadata lookup for existing copies.
+  // Insert already-hashed blocks (hash stamped by the caller). Completed
+  // copies may supply one metadata record per block, independently of the
+  // source tier's event publication. Empty metadata reuses journal content.
   size_t insert(Slice<Block> blocks,
-                const std::shared_ptr<PrefixCacheProducer>& producer = {});
+                const std::shared_ptr<PrefixCacheProducer>& producer = {},
+                std::vector<PrefixCacheEventData> event_data = {});
 
   bool contains(
       const XXH3Key& hash,
@@ -126,9 +125,17 @@ class PrefixCache {
 
   std::shared_ptr<KVCacheEventJournal> event_journal_;
   KVCacheEventScope event_scope_;
-  struct Node {
+  class Node final {
+   public:
+    ~Node() {
+      if (publication) {
+        publication->remove();
+      }
+    }
+
     Block block;
     std::shared_ptr<PrefixCacheProducer> producer;
+    std::shared_ptr<PrefixCachePublication> publication;
     std::optional<XXH3Key> parent;
     std::optional<XXH3Key> dependency;
     bool chain_known = false;

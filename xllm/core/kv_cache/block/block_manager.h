@@ -42,6 +42,7 @@ limitations under the License.
 #include "core/kv_cache/layout/history_growth_plan.h"
 #include "core/kv_cache/layout/paged_cache_partition.h"
 #include "core/kv_cache/prefix/prefix_cache_entry.h"
+#include "core/kv_cache/prefix/prefix_cache_publication.h"
 #include "util/timer.h"
 
 namespace xllm {
@@ -159,7 +160,8 @@ class BlockManager {
       const MMData& mm_data = MMData(),
       const Slice<XXH3Key>& block_hashes = {},
       const std::shared_ptr<PrefixCacheProducer>& producer = {}) = 0;
-  virtual void cache(const std::vector<Block>& blocks) = 0;
+  virtual void cache(const std::vector<Block>& blocks,
+                     std::vector<PrefixCacheEventData> event_data = {}) = 0;
 
   virtual size_t num_blocks_in_prefix_cache() const = 0;
   // The composite reclaims across groups without holding another leaf lock.

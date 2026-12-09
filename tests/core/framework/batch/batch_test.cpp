@@ -46,6 +46,7 @@ limitations under the License.
 #include "core/kv_cache/block/block_manager_impl.h"
 #include "core/kv_cache/block/composite_block_manager.h"
 #include "core/kv_cache/block/concurrent_block_manager_impl.h"
+#include "core/kv_cache/events/kv_cache_event_journal.h"
 #include "core/kv_cache/layout/static_kv_layout.h"
 #include "core/kv_cache/manager/kv_cache_manager.h"
 #include "core/kv_cache/prefix/block_hasher.h"
@@ -780,6 +781,52 @@ TEST(BatchTest, PDPlanRetiresSourcesAfterForwardCompletion) {
     EXPECT_EQ(manager.num_free_blocks(), 2u);
     scheduler_tasks.run_ready();
     EXPECT_EQ(manager.num_free_blocks(), 3u);
+  }
+}
+
+TEST(BatchTest, PrefixEventsFollowForwardCompletion) {
+  for (const bool overlap : {false, true}) {
+    SCOPED_TRACE(overlap);
+    auto journal = std::make_shared<KVCacheEventJournal>();
+    const auto initial = journal->read("", 0);
+    KVCacheManager::Options options;
+    options.num_blocks(16)
+        .block_size(4)
+        .enable_prefix_cache(true)
+        .event_journal(journal);
+    KVCacheManager pool(options, /*dp_size=*/1);
+    Sequence producer = make_basic_sequence({1, 2, 3, 4, 5, 6, 7, 8, 9});
+    Sequence consumer = make_basic_sequence({1, 2, 3, 4, 5, 6, 7, 8, 10});
+    pool.begin_prefix_batch();
+    ASSERT_TRUE(pool.allocate(&producer, /*num_tokens=*/9));
+    pool.prepare_prefix_consumer(&producer);
+    pool.publish_prefix(&producer, /*num_tokens=*/8);
+    pool.prepare_prefix_consumer(&consumer);
+    pool.allocate_shared(&consumer);
+    ASSERT_EQ(consumer.kv_cache_tokens_num(), 8u);
+    ASSERT_TRUE(pool.allocate(&consumer, /*num_tokens=*/9));
+    BatchGroup batches(/*dp_size=*/1);
+    batches[0].add(&producer);
+    batches[0].add(&consumer);
+    pool.bind_prefix_batch(batches);
+    const auto input = batches[0].prepare_forward_input(ModelArgs());
+    EXPECT_EQ(input.token_ids.numel(), 10);
+    EXPECT_TRUE(journal->read("", 0)["events"].empty());
+    if (overlap) {
+      batches[0].process_sample_output(RawForwardOutput(),
+                                       BatchOutputAction::RESERVE_PENDING);
+      EXPECT_TRUE(journal->read("", 0)["events"].empty());
+    }
+    batches[0].process_sample_output(RawForwardOutput(),
+                                     overlap ? BatchOutputAction::COMMIT_PENDING
+                                             : BatchOutputAction::IMMEDIATE);
+    const auto events =
+        journal->read(initial["epoch"], initial["cursor"])["events"];
+    ASSERT_EQ(events.size(), 2u);
+    EXPECT_EQ(events[0]["token_ids"], nlohmann::json({1, 2, 3, 4}));
+    EXPECT_EQ(events[1]["token_ids"], nlohmann::json({5, 6, 7, 8}));
+    pool.deallocate_without_cache(&producer);
+    pool.deallocate_without_cache(&consumer);
   }
 }
 

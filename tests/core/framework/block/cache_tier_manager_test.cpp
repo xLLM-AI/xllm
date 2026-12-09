@@ -44,6 +44,7 @@ limitations under the License.
 #include "core/kv_cache/connector/hierarchy_cache_connector.h"
 #include "core/kv_cache/connector/host_kv_connector.h"
 #include "core/kv_cache/manager/kv_cache_manager.h"
+#include "core/kv_cache/prefix/prefix_cache_producer.h"
 #include "core/kv_cache/storage/vmm_kv_page_allocator.h"
 #include "core/kv_cache/transfer/kv_transfer_coordinator_base.h"
 #include "core/kv_cache/transfer/pd_cache_transfer.h"
@@ -1547,6 +1548,121 @@ TEST_F(CacheTierManagerTest, KvEventsPublishHostOnlyAfterSuccessfulCopy) {
       EXPECT_EQ(journal->read("", 0)["events"].size(), success ? 4 : 0);
     }
   }
+}
+
+TEST_F(CacheTierManagerTest,
+       HostEventsCarryMetadataBeforeDeviceProducerCompletes) {
+  for (bool layerwise : {false, true}) {
+    SCOPED_TRACE(layerwise);
+    auto journal = std::make_shared<KVCacheEventJournal>();
+    const auto initial = journal->read("", 0);
+    auto coordinator =
+        std::make_shared<DeferredOffloadCoordinator>(/*worker_count=*/2);
+    KVCacheManager::Options options = make_flat_kv_options();
+    options.block_size(4).layerwise_host_offload(layerwise).event_journal(
+        journal);
+    KVCacheManager pool(options,
+                        /*dp_size=*/1,
+                        /*page_allocator=*/nullptr,
+                        std::nullopt,
+                        std::nullopt,
+                        coordinator);
+    const std::vector<int32_t> tokens{1, 2, 3, 4, 5, 6, 7, 8, 9};
+    Sequence sequence = make_test_sequence(/*index=*/0, tokens);
+    ASSERT_TRUE(pool.allocate(&sequence, /*num_tokens=*/8));
+    auto producer = std::make_shared<PrefixCacheProducer>(
+        PrefixCacheProducer::new_domain(), /*step=*/1);
+    sequence.kv_state().set_prefix_producer(producer);
+    BatchGroup batch = BatchFactory(1).create_batches({&sequence}, {8});
+    if (layerwise) {
+      pool.transfer_blocks(batch);
+    }
+    sequence.kv_state().set_kv_cache_tokens_num(8);
+    pool.publish_prefix(&sequence);
+    producer->submit();
+    EXPECT_TRUE(journal->read("", 0)["events"].empty());
+    if (layerwise) {
+      // Exercise receipt completion independently of the producer callback:
+      // confirmed Host bytes need no published Device event to be advertised.
+      const auto transfers = batch[0].bind_kv_transfers().lock();
+      ASSERT_NE(transfers, nullptr);
+      transfers->complete();
+    } else {
+      CacheTierTestPeer::collect_offload_pairs(pool, &sequence);
+      pool.transfer_blocks();
+    }
+    if (layerwise) {
+      coordinator->finish_writeback(/*index=*/0);
+    } else {
+      coordinator->finish_worker(/*index=*/0, /*success=*/true);
+    }
+    pool.scheduler_tasks()->run_ready();
+    EXPECT_TRUE(journal->read("", 0)["events"].empty());
+    if (layerwise) {
+      coordinator->finish_writeback(/*index=*/1);
+    } else {
+      coordinator->finish_worker(/*index=*/1, /*success=*/true);
+    }
+    pool.scheduler_tasks()->run_ready();
+    const nlohmann::json host =
+        journal->read(initial["epoch"], initial["cursor"])["events"];
+    ASSERT_TRUE(journal->enabled());
+    ASSERT_EQ(host.size(), 2u);
+    EXPECT_EQ(host[0]["medium"], "cpu");
+    EXPECT_EQ(host[0]["token_ids"], (std::vector<int32_t>{1, 2, 3, 4}));
+    EXPECT_EQ(host[0]["block_index"], 0u);
+    EXPECT_EQ(host[0]["parent_hash"], "");
+    EXPECT_EQ(host[1]["medium"], "cpu");
+    EXPECT_EQ(host[1]["token_ids"], (std::vector<int32_t>{5, 6, 7, 8}));
+    EXPECT_EQ(host[1]["block_index"], 1u);
+    EXPECT_EQ(host[1]["parent_hash"], host[0]["block_hash"]);
+
+    producer->complete();
+    const nlohmann::json both =
+        journal->read(initial["epoch"], initial["cursor"])["events"];
+    ASSERT_TRUE(journal->enabled());
+    ASSERT_EQ(both.size(), 4u);
+    for (const auto& event : both) {
+      const size_t index = event["block_index"].get<size_t>();
+      EXPECT_EQ(event["block_hash"], host[index]["block_hash"]);
+      EXPECT_EQ(event["parent_hash"], host[index]["parent_hash"]);
+      EXPECT_EQ(event["token_ids"], host[index]["token_ids"]);
+    }
+    pool.deallocate_without_cache(&sequence);
+  }
+}
+
+TEST_F(CacheTierManagerTest,
+       FailedHostCopyDoesNotPublishPendingDeviceMetadata) {
+  auto journal = std::make_shared<KVCacheEventJournal>();
+  auto coordinator = std::make_shared<DeferredOffloadCoordinator>();
+  KVCacheManager::Options options = make_flat_kv_options();
+  options.block_size(4).event_journal(journal);
+  KVCacheManager pool(options,
+                      /*dp_size=*/1,
+                      /*page_allocator=*/nullptr,
+                      std::nullopt,
+                      std::nullopt,
+                      coordinator);
+  const std::vector<int32_t> tokens{1, 2, 3, 4, 5};
+  Sequence sequence = make_test_sequence(/*index=*/0, tokens);
+  ASSERT_TRUE(pool.allocate(&sequence, /*num_tokens=*/4));
+  auto producer = std::make_shared<PrefixCacheProducer>(
+      PrefixCacheProducer::new_domain(), /*step=*/1);
+  sequence.kv_state().set_prefix_producer(producer);
+  sequence.kv_state().set_kv_cache_tokens_num(4);
+  pool.publish_prefix(&sequence);
+  CacheTierTestPeer::collect_offload_pairs(pool, &sequence);
+  pool.transfer_blocks();
+  coordinator->finish_worker(/*index=*/0, /*success=*/false);
+  pool.scheduler_tasks()->run_ready();
+  EXPECT_TRUE(journal->read("", 0)["events"].empty());
+  producer->complete();
+  const nlohmann::json events = journal->read("", 0)["events"];
+  ASSERT_TRUE(journal->enabled());
+  ASSERT_EQ(events.size(), 1u);
+  EXPECT_EQ(events[0]["medium"], "gpu");
+  pool.deallocate_without_cache(&sequence);
 }
 
 TEST_F(CacheTierManagerTest, EmptyCopyResultsDoNotAdvertiseHostResidency) {

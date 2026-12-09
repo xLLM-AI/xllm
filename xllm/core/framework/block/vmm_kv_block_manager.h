@@ -83,7 +83,8 @@ class VmmKVBlockManager final : public BlockManager {
       const MMData& mm_data = MMData(),
       const Slice<XXH3Key>& block_hashes = {},
       const std::shared_ptr<PrefixCacheProducer>& producer = {}) override;
-  void cache(const std::vector<Block>& blocks) override;
+  void cache(const std::vector<Block>& blocks,
+             std::vector<PrefixCacheEventData> event_data = {}) override;
 
   size_t num_blocks_in_prefix_cache() const override;
 

@@ -21,6 +21,7 @@ cc_library(
   SRCS
     block.cpp
   DEPS
+    :prefix_cache_producer
     :common
     glog::glog
     torch

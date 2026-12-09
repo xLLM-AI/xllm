@@ -199,12 +199,18 @@ size_t PrefixCache::insert(
         const size_t begin = block_idx * block_size_;
         std::vector<int32_t> tokens(token_ids.begin() + begin,
                                     token_ids.begin() + begin + block_size_);
-        event_journal_->store(
+        new_node->publication = std::make_shared<PrefixCachePublication>(
+            event_journal_,
             event_scope_,
             KVCacheEventJournal::encode_hash(token_hash_key.data),
-            std::move(parent),
-            std::move(tokens),
-            static_cast<uint32_t>(block_idx));
+            PrefixCacheEventData{std::move(parent),
+                                 std::move(tokens),
+                                 static_cast<uint32_t>(block_idx)});
+        if (producer) {
+          producer->track_publication(new_node->publication);
+        } else {
+          new_node->publication->publish();
+        }
       }
     }
   }
@@ -215,9 +221,9 @@ size_t PrefixCache::insert(
   return n_tokens;
 }
 
-size_t PrefixCache::insert(
-    Slice<Block> blocks,
-    const std::shared_ptr<PrefixCacheProducer>& producer) {
+size_t PrefixCache::insert(Slice<Block> blocks,
+                           const std::shared_ptr<PrefixCacheProducer>& producer,
+                           std::vector<PrefixCacheEventData> event_data) {
   const int64_t now = absl::ToUnixMicros(absl::Now());
   DNodeList node_list;
   XXH3Key token_hash_key;
@@ -251,9 +257,23 @@ size_t PrefixCache::insert(
       cached_blocks_.emplace(std::make_pair(token_hash_key, new_node));
 
       if (event_journal_ && event_journal_->enabled()) {
-        event_journal_->store_copy(
-            event_scope_,
-            KVCacheEventJournal::encode_hash(token_hash_key.data));
+        std::string hash =
+            KVCacheEventJournal::encode_hash(token_hash_key.data);
+        if (!event_data.empty() && !event_data[i].tokens.empty()) {
+          new_node->publication = std::make_shared<PrefixCachePublication>(
+              event_journal_,
+              event_scope_,
+              std::move(hash),
+              std::move(event_data[i]));
+        } else {
+          new_node->publication = std::make_shared<PrefixCachePublication>(
+              event_journal_, event_scope_, std::move(hash));
+        }
+        if (producer) {
+          producer->track_publication(new_node->publication);
+        } else {
+          new_node->publication->publish();
+        }
       }
     }
   }
@@ -307,10 +327,6 @@ PrefixCache::Node* PrefixCache::evict_node(Node* node) {
   const XXH3Key hash(node->block.get_immutable_hash_value());
   cached_blocks_.erase(hash);
   cached_block_ids_.erase(node->block.id());
-  if (event_journal_ && event_journal_->enabled()) {
-    event_journal_->remove(event_scope_,
-                           KVCacheEventJournal::encode_hash(hash.data));
-  }
   delete node;
   return next;
 }
