@@ -118,46 +118,6 @@ TEST(LinearStateSlotTableTest, ValidatesAllRowsBeforeFilteringChanges) {
   EXPECT_DEATH(table.update({1, -1, 0, 1, 0, 0}), "entry");
 }
 
-TEST(LinearStateRestoreTest, BuildsColdMaskForUncachedRow) {
-  EXPECT_EQ(build_linear_state_mask(/*cached_tokens=*/{0}, /*active_rows=*/1),
-            std::vector<int64_t>({0}));
-}
-
-TEST(LinearStateRestoreTest, BuildsWarmMaskForCachedRow) {
-  EXPECT_EQ(build_linear_state_mask(/*cached_tokens=*/{8}, /*active_rows=*/1),
-            std::vector<int64_t>({1}));
-}
-
-TEST(LinearStateRestoreTest, BuildsMixedWarmMask) {
-  EXPECT_EQ(
-      build_linear_state_mask(/*cached_tokens=*/{0, 8, -1}, /*active_rows=*/3),
-      std::vector<int64_t>({0, 1, 0}));
-}
-
-TEST(LinearStateRestoreTest, RepeatsLogicalRowsForActiveRows) {
-  EXPECT_EQ(build_linear_state_mask(/*cached_tokens=*/{0, 8},
-                                    /*active_rows=*/6),
-            std::vector<int64_t>({0, 0, 0, 1, 1, 1}));
-}
-
-TEST(LinearStateRestoreTest, RejectsEmptyCachedTokens) {
-  EXPECT_DEATH(build_linear_state_mask(/*cached_tokens=*/{},
-                                       /*active_rows=*/1),
-               "cached_tokens must not be empty");
-}
-
-TEST(LinearStateRestoreTest, RejectsNonPositiveActiveRows) {
-  EXPECT_DEATH(build_linear_state_mask(/*cached_tokens=*/{0},
-                                       /*active_rows=*/0),
-               "active_rows must be positive");
-}
-
-TEST(LinearStateRestoreTest, RejectsNonDivisibleActiveRows) {
-  EXPECT_DEATH(build_linear_state_mask(/*cached_tokens=*/{0, 8},
-                                       /*active_rows=*/3),
-               "logical rows must evenly divide active rows");
-}
-
 struct LinearStateTestCache {
   std::vector<KVCache> kv_caches;
   torch::Tensor conv_cache;

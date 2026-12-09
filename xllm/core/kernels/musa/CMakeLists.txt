@@ -17,6 +17,7 @@ set(_TORCH_MUSA_KERNEL_HDRS
 
 set(_TORCH_MUSA_KERNEL_SRCS
   attention_decode.cpp
+  uniform_paged_attention.cu
   attention_prefill.cpp
   gdn_decode.cu
   gdn_prefill.cpp

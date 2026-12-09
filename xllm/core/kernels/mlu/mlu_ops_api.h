@@ -162,8 +162,6 @@ void batch_decode(const torch::Tensor& query,
                   float scale,
                   bool return_lse,
                   int64_t kv_cache_quant_bit_size,
-                  const std::optional<torch::Tensor>& cu_seq_q = std::nullopt,
-                  int64_t max_seq_q = -1,
                   const std::optional<torch::Tensor>& sink = std::nullopt);
 
 void update_out_and_lse(

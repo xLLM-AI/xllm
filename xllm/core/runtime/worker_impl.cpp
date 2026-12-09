@@ -122,83 +122,43 @@ class ScopedAtenLoadThreads {
 
 #if defined(USE_NPU) || defined(USE_MLU) || defined(USE_CUDA) || \
     defined(USE_MUSA)
-struct LinearStateInputRows {
-  std::vector<int32_t> cached_tokens;
-  int64_t active_rows = 0;
-  bool empty_shard = false;
-};
-
-LinearStateInputRows prepare_linear_state_mask_input(
-    ModelParams& input_params) {
+void prepare_linear_state_mask(ModelParams& input_params) {
+  auto& mask = input_params.linear_state_validity_mask;
+  mask.clear();
+  const auto& cached_tokens = input_params.attention.host.kv_cache_tokens_nums;
+  const auto& query_lengths = input_params.attention.host.q_seq_lens;
 #if defined(USE_MLU)
-  const std::vector<int32_t>& cached_tokens =
-      input_params.attention.host.kv_cache_tokens_nums;
-  const std::vector<int32_t>& host_q_seq_lens =
-      input_params.attention.host.q_seq_lens;
-  const int64_t sequence_rows = static_cast<int64_t>(cached_tokens.size());
-  const int64_t active_rows =
-      input_params.attention.host.kpool_query_lens.empty()
-          ? static_cast<int64_t>(host_q_seq_lens.size())
-          : static_cast<int64_t>(
-                input_params.attention.host.kpool_query_lens.size());
-  const int64_t slot_rows =
-      static_cast<int64_t>(input_params.embedding.linear_state_ids.size());
-
-  // A data-parallel worker may receive an empty shard during graph warmup.
-  if (sequence_rows == 0 && active_rows == 0 && slot_rows == 0) {
-    input_params.embedding.linear_state_ids = {kPaddingLinearStateId};
-    return {{}, 0, /*empty_shard=*/true};
+  auto& state_ids = input_params.embedding.linear_state_ids;
+  if (cached_tokens.empty() && query_lengths.empty() && state_ids.empty()) {
+    state_ids = {kPaddingLinearStateId};
+    return;
   }
-
-  CHECK(sequence_rows > 0 && active_rows > 0 &&
-        active_rows % sequence_rows == 0)
-      << "invalid MLU linear-state input row counts: sequence_rows="
-      << sequence_rows << ", active_rows=" << active_rows
-      << ", slot_rows=" << slot_rows;
-  // Spec verification expands rows but keeps a sequence-scoped validity mask.
-  CHECK(slot_rows == active_rows ||
-        (slot_rows == sequence_rows &&
-         input_params.meta.batch_forward_type.is_decode() &&
-         input_params.meta.q_max_seq_len > 1))
-      << "invalid MLU linear-state slot layout: sequence_rows=" << sequence_rows
-      << ", active_rows=" << active_rows << ", slot_rows=" << slot_rows;
-  return {cached_tokens, active_rows, /*empty_shard=*/false};
+  CHECK_EQ(query_lengths.size(), state_ids.size());
 #else
-  // Dummy shards have no linear-state metadata.
   if (input_params.meta.q_max_seq_len == 0 ||
       input_params.meta.num_sequences == 0) {
-    return {{}, 0, /*empty_shard=*/true};
+    return;
   }
-  const std::vector<int32_t>& host_q_seq_lens =
-      input_params.attention.host.q_seq_lens;
-  const int64_t num_reqs = host_q_seq_lens.empty()
-                               ? input_params.meta.num_sequences
-                               : static_cast<int64_t>(host_q_seq_lens.size());
-
-#if defined(USE_NPU) || defined(USE_MUSA)
-  util::fill_query_start_loc(
-      input_params.parallel.query_start_loc,
-      Slice<int32_t>(host_q_seq_lens, static_cast<size_t>(num_reqs)));
 #endif
-
-  const std::vector<int32_t>& cached_tokens =
-      input_params.attention.host.kv_cache_tokens_nums;
   CHECK(!cached_tokens.empty())
-      << "linear-state input requires host kv cache token counts";
-  int64_t active_rows = num_reqs;
+      << "linear-state input requires host KV cache token counts";
 #if defined(USE_MUSA)
-  // Decode graph padding has query rows for the bucket but recurrent-state
-  // metadata only for real sequences. Spec-verify intentionally expands each
-  // logical row, so retain its repeated-row mask behavior.
-  const int64_t cached_row_count = static_cast<int64_t>(cached_tokens.size());
-  if (input_params.meta.batch_forward_type.is_decode() &&
-      input_params.meta.q_max_seq_len <= 1 && num_reqs > cached_row_count) {
-    active_rows = cached_row_count;
+  const bool padded_decode = input_params.meta.batch_forward_type.is_decode();
+#else
+  constexpr bool padded_decode = false;
+#endif
+  CHECK(padded_decode ? cached_tokens.size() <= query_lengths.size()
+                      : cached_tokens.size() == query_lengths.size());
+#if defined(USE_NPU) || defined(USE_MUSA)
+  util::fill_query_start_loc(input_params.parallel.query_start_loc,
+                             Slice<int32_t>(query_lengths));
+#endif
+  mask.reserve(cached_tokens.size());
+  for (int32_t count : cached_tokens) {
+    mask.emplace_back(count > 0);
   }
-#endif
-  return {cached_tokens, active_rows, /*empty_shard=*/false};
-#endif
 }
+
 #endif
 
 bool is_dp_driver(const ParallelArgs& parallel_args) {
@@ -1016,13 +976,7 @@ void WorkerImpl::prepare_work_before_execute(const ForwardInput& input,
 #endif
 
     if (has_request_state_cache()) {
-      const auto rows = prepare_linear_state_mask_input(params);
-      if (rows.empty_shard) {
-        params.linear_state_validity_mask.clear();
-      } else {
-        params.linear_state_validity_mask =
-            build_linear_state_mask(rows.cached_tokens, rows.active_rows);
-      }
+      prepare_linear_state_mask(params);
       // Overlap restores in the worker thread on compute_stream_, after the
       // preceding chunk finishes writing its live slots.
       if (!enable_schedule_overlap()) {

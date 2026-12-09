@@ -48,11 +48,9 @@ struct DecodeBuildBuffers {
   std::vector<int32_t> out_paged_kv_indices;
   std::vector<int32_t> out_paged_kv_last_page_len;
   std::vector<std::vector<std::vector<int32_t>>> out_multi_block_tables;
-  std::vector<int32_t> out_num_scheduled_tokens;
-  int32_t last_req_id = -1;
   int32_t out_block_table_stride = 0;
   bool emit_token_ = true;
-  bool emit_kv_len = true;
+  size_t request_token_start_ = 0;
   bool emit_block_tables = true;
   bool build_execution_batch = false;
 };
@@ -76,7 +74,6 @@ struct DecodeBatchContext {
 void prepare_decode_buffers(DecodeBuildBuffers& buffers,
                             const DecodeBatchContext& ctx,
                             size_t num_tokens,
-                            bool emit_kv_len,
                             bool emit_block_tables,
                             bool emit_token = true);
 
@@ -84,16 +81,20 @@ struct DecodeTokenInput {
   int32_t req_id = 0;
   int32_t token_id = 0;
   int32_t position_offset = 0;
-  std::optional<int32_t> kv_len_offset;
   std::optional<int32_t> cache_slot_override;
 };
 
 DecodeBatchContext make_decode_batch_context(const ForwardInput& input);
 
-void append_decode_token(const DecodeBatchContext& ctx,
-                         const DecodeTokenInput& token_input,
-                         int32_t block_size,
-                         DecodeBuildBuffers& buf);
+int32_t append_decode_token(const DecodeBatchContext& ctx,
+                            const DecodeTokenInput& token_input,
+                            int32_t block_size,
+                            DecodeBuildBuffers& buf);
+
+void append_decode_request(const DecodeBatchContext& ctx,
+                           int32_t request_id,
+                           int32_t block_size,
+                           DecodeBuildBuffers& buf);
 
 std::pair<int32_t, int32_t> resolve_token_with_position_offset(
     int32_t input_token_id,
@@ -115,11 +116,9 @@ DecodeBuildBuffers expand_decode_inputs(
     const ForwardInput& input,
     int32_t num_decode_tokens_per_req,
     int32_t block_size,
-    bool retain_query_blocks = false,
     std::optional<int32_t> mask_token_id = std::nullopt);
 
-template <typename Params>
-void build_decode_metadata(Params& input_params, DecodeBuildBuffers& buf);
+void build_decode_metadata(ModelParams& input_params, DecodeBuildBuffers& buf);
 
 void set_token_position_tensors(ForwardInput& input,
                                 const DecodeBuildBuffers& buf);

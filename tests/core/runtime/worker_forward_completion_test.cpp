@@ -240,7 +240,9 @@ enum class WorkerKind : int8_t { LLM, VLM };
 class DFlashInputTestWorker final : public DFlashWorkerImpl {
  public:
   using DFlashWorkerImpl::DFlashWorkerImpl;
-  using DFlashWorkerImpl::prepare_target_input;
+  void prepare_dummy(ForwardInput& input) {
+    ::xllm::prepare_dummy_input(input, *impl_);
+  }
 
   void set_hybrid_target_context(ModelContext context) {
     context.set_model_impl("python");
@@ -252,7 +254,6 @@ class DFlashInputTestWorker final : public DFlashWorkerImpl {
 TEST(DFlashInputPaddingTest,
      IdleBlockTargetsRetainGraphCompatibleVerificationMetadata) {
   const auto verify_padding = [](const std::string& algorithm,
-                                 bool graph_enabled,
                                  bool is_multimodal) {
     const std::string backend = is_multimodal ? "vlm" : "llm";
     SCOPED_TRACE(backend);
@@ -263,7 +264,6 @@ TEST(DFlashInputPaddingTest,
     runtime::Options options;
     options.backend(backend)
         .model_impl("python")
-        .enable_graph(graph_enabled)
         .speculative_algorithm(algorithm)
         .num_speculative_tokens(7)
         .block_size(128);
@@ -292,32 +292,26 @@ TEST(DFlashInputPaddingTest,
       input.input_params.parallel.dp_is_decode =
           is_decode ? std::vector<int32_t>{1, 1} : std::vector<int32_t>{0, 0};
 
-      worker.prepare_target_input(input);
+      worker.prepare_dummy(input);
       const auto metadata = layer::AttentionMetadataBuilder::build(
           input.input_params, /*enable_mla=*/false);
       EXPECT_EQ(input.input_params.meta.num_sequences, 0);
       EXPECT_EQ(input.token_ids.numel(), 8);
       EXPECT_TRUE(torch::all(metadata.slot_mapping == -1).item<bool>());
-      if (graph_enabled && is_decode) {
-        EXPECT_TRUE(metadata.batch_forward_type.is_decode());
-        ASSERT_TRUE(metadata.expanded_decode.block_table.defined());
-        EXPECT_EQ(metadata.expanded_decode.block_table.size(/*dim=*/0), 8);
-        EXPECT_TRUE(torch::equal(metadata.expanded_decode.kv_seq_lens_host,
-                                 torch::arange(
-                                     /*start=*/1, /*end=*/9, torch::kInt32)));
+      if (is_decode) {
+        EXPECT_FALSE(metadata.is_prefill() || metadata.is_chunked_prefill());
+        ASSERT_TRUE(metadata.block_table.defined());
+        EXPECT_EQ(metadata.block_table.size(/*dim=*/0), 1);
+        EXPECT_EQ(metadata.kv_seq_lens_host_vec, (std::vector<int64_t>{8}));
       } else {
-        EXPECT_TRUE(metadata.batch_forward_type.is_chunked_prefill());
-        EXPECT_FALSE(metadata.expanded_decode.block_table.defined());
+        EXPECT_TRUE(metadata.is_chunked_prefill());
       }
     }
   };
   for (const std::string algorithm : {"DFlash2", "DSpark"}) {
     SCOPED_TRACE(algorithm);
-    for (const bool graph_enabled : {false, true}) {
-      SCOPED_TRACE(graph_enabled ? "graph" : "eager");
-      verify_padding(algorithm, graph_enabled, /*is_multimodal=*/false);
-      verify_padding(algorithm, graph_enabled, /*is_multimodal=*/true);
-    }
+    verify_padding(algorithm, /*is_multimodal=*/false);
+    verify_padding(algorithm, /*is_multimodal=*/true);
   }
 }
 

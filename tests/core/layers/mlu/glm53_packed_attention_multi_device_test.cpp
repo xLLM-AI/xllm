@@ -66,7 +66,7 @@ std::pair<torch::Tensor, torch::Tensor> packed_local_attention(
                       /*enable_lighting_indexer=*/true,
                       /*enable_mla=*/true);
   AttentionMetadata metadata{};
-  metadata.batch_forward_type = BatchForwardType::CHUNKED_PREFILL;
+  metadata.use_paged_prefill_ = true;
   metadata.compute_dtype = "half";
   metadata.max_seq_len = 2048;
   metadata.block_table = topk.block_tables();

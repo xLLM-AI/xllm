@@ -95,7 +95,6 @@ def _prepared_metadata() -> SimpleNamespace:
         q_cu_seq_lens=torch.arange(1, 5, dtype=torch.int32),
         q_cu_seq_lens_host_values=[1, 2, 3, 4],
         q_seq_lens=torch.ones(4, dtype=torch.int32),
-        expanded_decode_metadata=None,
         has_kv_shard=False,
         is_prefill=False,
         is_chunked_prefill=False,
@@ -382,7 +381,6 @@ def test_graph_prepare_keeps_valid_indexer_pages_for_padded_lanes(prepared_backe
         kv_seq_lens_host_values=None,
         q_cu_seq_lens=None,
         q_seq_lens=None,
-        expanded_decode_metadata=None,
         is_prefill=False,
         is_chunked_prefill=False,
     )
@@ -397,64 +395,34 @@ def test_graph_prepare_keeps_valid_indexer_pages_for_padded_lanes(prepared_backe
     assert torch.equal(expanded[0, :4], torch.tensor([4, 5, 6, 7], dtype=torch.int32))
 
 
-@pytest.mark.parametrize("first_kv_len", [3, 511])
-@pytest.mark.parametrize("graph_mode,chunked", [(True, False), (False, True)])
-def test_prepare_uses_expanded_rows_for_mtp_verify(
-    prepared_backend: SfaDcpAttentionBackend, first_kv_len: int, chunked: bool, graph_mode: bool
-) -> None:
+@pytest.mark.parametrize("graph_mode", [False, True])
+def test_dcp_verify_uses_request_block_tables(prepared_backend: SfaDcpAttentionBackend, graph_mode: bool) -> None:
     backend = prepared_backend
-    captured: dict[str, object] = {}
-
-    class _Builder:
-        @staticmethod
-        def build(**kwargs: object) -> SimpleNamespace:
-            captured.update(kwargs)
-            return SimpleNamespace(dcp_context=SimpleNamespace())
-
-    backend._builder = _Builder()
+    backend._builder = MagicMock()
+    block_table = torch.tensor([[10, 11], [20, 21]], dtype=torch.int32)
+    lengths = [512, 516]
     metadata = SimpleNamespace(
-        slot_mapping=torch.arange(4, dtype=torch.int32),
-        block_table=torch.tensor([[10, 11], [20, 21]], dtype=torch.int32),
-        kv_seq_lens=torch.tensor([first_kv_len + 1, first_kv_len + 5], dtype=torch.int32),
-        kv_seq_lens_host_values=[first_kv_len + 1, first_kv_len + 5],
+        slot_mapping=torch.arange(8, dtype=torch.int32),
+        block_table=block_table,
+        kv_seq_lens=torch.tensor(lengths, dtype=torch.int32),
+        kv_seq_lens_host_values=lengths,
         q_cu_seq_lens=None,
-        q_seq_lens=None,
-        expanded_decode_metadata=SimpleNamespace(
-            enabled=True,
-            kv_seq_lens=torch.tensor([first_kv_len + offset for offset in (0, 1, 4, 5)], dtype=torch.int32),
-            block_table=torch.tensor([[10, 11], [10, 11], [20, 21], [20, 21]], dtype=torch.int32),
-            paged_kv_indptr=torch.tensor([0, 1, 2, 3, 4] if first_kv_len == 3 else [0, 1, 2, 4, 6], dtype=torch.int32),
-            paged_kv_indices=torch.tensor(
-                [10, 10, 20, 20] if first_kv_len == 3 else [10, 10, 20, 21, 20, 21], dtype=torch.int32
-            ),
-            paged_kv_last_page_len=torch.tensor(
-                [3, 4, 7, 8] if first_kv_len == 3 else [511, 512, 3, 4], dtype=torch.int32
-            ),
-            paged_attention_tiling_data=None,
-            kv_seq_lens_host=None,
-            kv_seq_lens_host_values=[first_kv_len + offset for offset in (0, 1, 4, 5)],
-        ),
+        q_seq_lens=torch.tensor([4, 4], dtype=torch.int32),
+        max_query_len=4,
         is_prefill=False,
-        is_chunked_prefill=chunked,
+        is_chunked_prefill=False,
         has_kv_shard=False,
     )
 
     with forward_context(_cpu_context(AclGraphExecutionState({}))):
         backend.prepare(metadata, graph_mode=graph_mode)
 
-    assert captured["num_reqs"] == 4
-    assert captured["num_input_tokens"] == 4
-    lengths = captured["seq_lens"].tolist()
-    blocks = captured["block_table"].tolist()
-    assert list(zip(lengths, blocks, strict=True)) == [
-        (first_kv_len, [10, 11]),
-        (first_kv_len + 1, [10, 11]),
-        (first_kv_len + 4, [20, 21]),
-        (first_kv_len + 5, [20, 21]),
-    ]
-    assert backend._mla_max_seqlen_k == (1024 if graph_mode else first_kv_len + 5)
-
-    assert captured["num_prefills"] == 0
+    arguments = backend._builder.build.call_args.kwargs
+    assert arguments["num_reqs"] == 2
+    assert arguments["num_input_tokens"] == 8
+    assert arguments["num_prefills"] == 0
+    torch.testing.assert_close(arguments["block_table"], block_table)
+    assert arguments["seq_lens"].tolist() == lengths
 
 
 def test_bind_kv_caches_accepts_missing_nope_rope_cache() -> None:
@@ -527,7 +495,6 @@ def test_execute_mla_nope_accepts_none_q_pe_and_k_pe() -> None:
         kv_seq_lens_host_values=None,
         q_cu_seq_lens=None,
         q_seq_lens=None,
-        expanded_decode_metadata=None,
         is_prefill=False,
         is_chunked_prefill=False,
     )
@@ -604,7 +571,6 @@ def test_gather_index_history_dcp_covers_tokens_in_one_logical_page() -> None:
         kv_seq_lens_host_values=None,
         q_cu_seq_lens=None,
         q_seq_lens=None,
-        expanded_decode_metadata=None,
         is_prefill=True,
         is_chunked_prefill=False,
         has_kv_shard=False,
@@ -668,7 +634,6 @@ def test_cp_prefill_writes_global_rows_to_kv2_owners(
         is_prefill=False,
         is_chunked_prefill=True,
         has_kv_shard=False,
-        expanded_decode_metadata=None,
     )
     backend.prepare(metadata)
     global_key = torch.arange(sum(query_lengths) * 4, dtype=torch.float32).view(-1, 1, 4)

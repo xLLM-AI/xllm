@@ -250,12 +250,17 @@ torch::Tensor npu_fused_infer_attention_decode_get_max_workspace(
     const std::vector<int64_t>& actual_seq_lengths,
     const std::vector<int64_t>& actual_seq_lengths_kv,
     double scale,
-    bool softmax_lse_flag) {
+    bool softmax_lse_flag,
+    const torch::Tensor& mask,
+    int64_t sliding_window) {
   std::vector<c10::SymInt> actual_seq_lengths_sym =
       to_sym_ints(actual_seq_lengths);
   std::vector<c10::SymInt> actual_seq_lengths_kv_sym =
       to_sym_ints(actual_seq_lengths_kv);
   const std::optional<torch::Tensor> none_tensor = std::nullopt;
+  const auto atten_mask =
+      mask.defined() ? std::make_optional(mask) : std::nullopt;
+  const int64_t sparse_mode = sliding_window > 0 ? 4 : (atten_mask ? 3 : 0);
   const at::OptionalSymIntArrayRef none_int_array = std::nullopt;
 
   return at_npu::native::custom_ops::
@@ -264,7 +269,7 @@ torch::Tensor npu_fused_infer_attention_decode_get_max_workspace(
           key,
           value,
           none_tensor,
-          none_tensor,
+          atten_mask,
           actual_seq_lengths_sym,
           actual_seq_lengths_kv_sym,
           none_tensor,
@@ -289,11 +294,11 @@ torch::Tensor npu_fused_infer_attention_decode_get_max_workspace(
           none_tensor,
           /*num_heads=*/query.size(/*dim=*/1),
           scale,
-          INT32_MAX,
+          sliding_window > 0 ? sliding_window - 1 : INT32_MAX,
           /*next_tokens=*/0,
           "TND",
           /*num_key_value_heads=*/key.size(/*dim=*/-1) / query.size(/*dim=*/-1),
-          /*sparse_mode=*/0,
+          sparse_mode,
           /*inner_precise=*/0,
           /*block_size=*/key.size(/*dim=*/1),
           /*antiquant_mode=*/0,
@@ -312,12 +317,17 @@ void npu_fused_infer_attention_decode_out(
     double scale,
     const torch::Tensor& workspace,
     torch::Tensor& output,
-    torch::Tensor& softmax_lse) {
+    torch::Tensor& softmax_lse,
+    const torch::Tensor& mask,
+    int64_t sliding_window) {
   std::vector<c10::SymInt> actual_seq_lengths_sym =
       to_sym_ints(actual_seq_lengths);
   std::vector<c10::SymInt> actual_seq_lengths_kv_sym =
       to_sym_ints(actual_seq_lengths_kv);
   const std::optional<torch::Tensor> none_tensor = std::nullopt;
+  const auto atten_mask =
+      mask.defined() ? std::make_optional(mask) : std::nullopt;
+  const int64_t sparse_mode = sliding_window > 0 ? 4 : (atten_mask ? 3 : 0);
   const at::OptionalSymIntArrayRef none_int_array = std::nullopt;
   const std::optional<at::Tensor> workspace_tensor = workspace;
   const std::array<at::Tensor, 2> outputs = {output, softmax_lse};
@@ -330,7 +340,7 @@ void npu_fused_infer_attention_decode_out(
           key,
           value,
           none_tensor,
-          none_tensor,
+          atten_mask,
           actual_seq_lengths_sym,
           actual_seq_lengths_kv_sym,
           none_tensor,
@@ -355,11 +365,11 @@ void npu_fused_infer_attention_decode_out(
           none_tensor,
           /*num_heads=*/query.size(/*dim=*/1),
           scale,
-          INT32_MAX,
+          sliding_window > 0 ? sliding_window - 1 : INT32_MAX,
           /*next_tokens=*/0,
           "TND",
           /*num_key_value_heads=*/key.size(/*dim=*/-1) / query.size(/*dim=*/-1),
-          /*sparse_mode=*/0,
+          sparse_mode,
           /*inner_precise=*/0,
           /*block_size=*/key.size(/*dim=*/1),
           /*antiquant_mode=*/0,

@@ -102,8 +102,9 @@ void run_decode(torch::Tensor& q,
                 bool return_lse) {
   output_lse = std::nullopt;
   if (return_lse) {
-    output_lse = torch::empty({q.size(0), q.size(2), 1},
-                              q.options().dtype(torch::kFloat32));
+    output_lse =
+        torch::empty({q.size(/*dim=*/0), q.size(/*dim=*/2), q.size(/*dim=*/1)},
+                     q.options().dtype(/*dtype=*/torch::kFloat32));
   }
   xllm::kernel::mlu::batch_decode(q,
                                   cache,
@@ -124,8 +125,6 @@ void run_decode(torch::Tensor& q,
                                   scale,
                                   return_lse,
                                   /*kv_cache_quant_bit_size=*/-1,
-                                  std::nullopt,
-                                  /*max_seq_q=*/-1,
                                   sink);
 }
 
@@ -480,29 +479,22 @@ DeepseekV4AttentionImpl::forward(
       layer_tensor(dsa.slot_mappings, layer_id_, mapping.ori_cache_idx);
 
   torch::Tensor swa_cache = kv_cache.get_swa_cache();
-  torch::Tensor ori_cache_for_attn;
-  torch::Tensor ori_table_rows;
-  torch::Tensor ori_context_lens;
-  int64_t ori_max_context_len = 0;
-  if (is_prefill || is_chunked_prefill) {
-    write_cache(kv, swa_cache, ori_slot);
-    ori_cache_for_attn = swa_cache;
+  write_cache(kv, swa_cache, ori_slot);
+  const bool is_prefill_attention = is_prefill || is_chunked_prefill;
+  const int64_t query_width =
+      is_prefill_attention ? 1 : attn_metadata.max_query_len();
+  auto ori_context_lens = attn_metadata.kv_seq_lens;
+  if (is_prefill_attention) {
     ori_context_lens = query_positions + 1;
-    ori_max_context_len = attn_metadata.max_seq_len;
-    ori_table_rows =
+    ori_block_table =
         torch::repeat_interleave(ori_block_table, attn_metadata.q_seq_lens, 0);
     if (cp_context != nullptr) {
-      ori_table_rows = mlu_v4_cp::shard_rows(ori_table_rows, *cp_context);
+      ori_block_table = mlu_v4_cp::shard_rows(ori_block_table, *cp_context);
     }
-  } else {
-    write_cache(kv, swa_cache, ori_slot);
-    ori_cache_for_attn = swa_cache;
-    ori_context_lens = dsa.input_positions + 1;
-    ori_max_context_len = attn_metadata.max_seq_len;
-    ori_table_rows = ori_block_table;
   }
 
-  torch::Tensor q_decode = q.unsqueeze(1).contiguous();
+  auto q_decode = q.contiguous().view(
+      {-1, query_width, q.size(/*dim=*/1), q.size(/*dim=*/2)});
   torch::Tensor ori_out = torch::empty_like(q_decode);
   std::optional<torch::Tensor> ori_lse;
   const bool has_cmp_context =
@@ -511,20 +503,23 @@ DeepseekV4AttentionImpl::forward(
   run_decode(q_decode,
              ori_out,
              ori_lse,
-             ori_cache_for_attn,
-             ori_table_rows,
+             swa_cache,
+             ori_block_table,
              ori_context_lens,
-             ori_max_context_len,
+             attn_metadata.max_seq_len,
              sliding_window_ > 0 ? sliding_window_ : 1,
              scale_,
              attn_sink_loaded_ ? std::optional<torch::Tensor>(attn_sink_)
                                : std::nullopt,
              has_cmp_context);
 
-  torch::Tensor merged_out = ori_out;
+  q_decode = q_decode.view({-1, 1, q.size(/*dim=*/1), q.size(/*dim=*/2)});
+  auto merged_out = ori_out.view_as(q_decode);
   torch::Tensor merged_lse;
   if (has_cmp_context) {
-    merged_lse = ori_lse.value();
+    merged_lse = query_width == 1 ? *ori_lse
+                                  : ori_lse->transpose(/*dim0=*/1, /*dim1=*/2)
+                                        .reshape({-1, q.size(/*dim=*/1), 1});
   }
 
   if (compress_ratio_ == 4 || compress_ratio_ == 128) {

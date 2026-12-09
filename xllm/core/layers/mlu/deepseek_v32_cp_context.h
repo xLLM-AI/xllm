@@ -159,8 +159,6 @@ inline std::optional<DeepseekV32CPContext> build_deepseek_v32_cp_context(
     const torch::Tensor& tokens,
     ProcessGroup& cp_group,
     const std::optional<KVShardLayout>& kv_shard_layout = std::nullopt) {
-  CHECK(base_attn_metadata.batch_forward_type.no_decode())
-      << "Prefill CP requires a prefill-only batch.";
   CHECK_EQ(tokens.dim(), 1)
       << "deepseek_v32 context parallel expects 1D tokens.";
   const int32_t world_size = cp_group.world_size();

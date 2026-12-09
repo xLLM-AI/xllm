@@ -44,22 +44,29 @@ int64_t get_decode_graph_token_bucket(int64_t num_tokens,
          kGraphTokenStep;
 }
 
+uint32_t get_decode_graph_token_bucket(uint32_t num_tokens,
+                                       uint32_t num_requests,
+                                       bool enable_no_padding) {
+  if (enable_no_padding) {
+    return num_tokens;
+  }
+  const uint32_t bucket =
+      get_decode_graph_token_bucket(num_tokens, /*enable_no_padding=*/false);
+  if (num_requests == 0) {
+    return bucket;
+  }
+  const uint32_t query_width = num_tokens / num_requests;
+  return (bucket / query_width + (bucket % query_width != 0)) * query_width;
+}
+
 std::vector<int32_t> get_decode_graph_dp_token_counts(
     const std::vector<int32_t>& token_counts,
     int32_t graph_token_count) {
-  if (token_counts.empty()) {
-    return {};
-  }
   std::vector<int32_t> padded_counts = token_counts;
   for (int32_t& token_count : padded_counts) {
     token_count = token_count > 0 ? graph_token_count : 1;
   }
   return padded_counts;
-}
-
-int64_t get_decode_graph_dp_layout_token_count(int32_t dp_size,
-                                               int32_t graph_token_count) {
-  return static_cast<int64_t>(dp_size) * graph_token_count;
 }
 
 }  // namespace xllm::runtime

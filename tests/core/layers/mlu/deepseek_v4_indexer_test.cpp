@@ -522,8 +522,8 @@ class DeepseekV4IndexerTest : public ::testing::Test {
         torch::tensor(c4_slots, torch::TensorOptions().dtype(torch::kInt32))
             .to(device_);
     metadata.dsa_metadata = dsa;
-    metadata.batch_forward_type =
-        chunked ? BatchForwardType::CHUNKED_PREFILL : BatchForwardType::PREFILL;
+    metadata.use_ragged_kv_ = !(chunked);
+    metadata.use_paged_prefill_ = chunked;
     metadata.set_query_lengths({q_lens.begin(), q_lens.end()});
     metadata.max_seq_len = static_cast<int64_t>(total_c4_rows);
     metadata.total_kv_len = total_c4_rows;
@@ -878,7 +878,8 @@ TEST_F(DeepseekV4IndexerTest, DecodeReturnsKernelSparseSlots) {
   DeepseekV4IndexerCacheRefs cache_refs = make_cache_refs(metadata, batch_size);
   auto [compressed_sin, compressed_cos] =
       make_compressed_tables(*metadata.dsa_metadata, device_);
-  metadata.batch_forward_type = BatchForwardType::DECODE;
+  metadata.use_ragged_kv_ = false;
+  metadata.use_paged_prefill_ = false;
   torch::Tensor x =
       seeded("dsv4.indexer.decode.x", {1, config_.dim}, torch::kBFloat16);
   torch::Tensor qr = seeded(

@@ -22,13 +22,6 @@ limitations under the License.
 
 namespace xllm {
 
-// Convert logical sequence KV cursors to the warm/cold state mask consumed by
-// active linear-attention rows. Data-parallel expansion keeps each logical
-// row contiguous in the execution batch.
-std::vector<int64_t> build_linear_state_mask(
-    const std::vector<int32_t>& cached_tokens,
-    int64_t active_rows);
-
 // Publish the batch's recurrent-state slot rows to shared static storage
 // before any layer resolves a state id.
 void update_linear_state_slots(const std::vector<KVCache>& kv_caches,

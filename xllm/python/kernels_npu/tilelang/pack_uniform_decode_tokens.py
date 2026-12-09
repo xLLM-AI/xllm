@@ -16,27 +16,28 @@
 
 import tilelang
 import tilelang.language as T
+import tvm
 
-from .utils import DEFAULT_ASCEND_PASS_CONFIGS, SUPPORTED_SPEC_VERIFY_WIDTHS
+from .utils import SUPPORTED_PACKED_DECODE_WIDTHS
 
 SYMBOL_BUFFER_CAPACITY = T.symbolic("buffer_capacity")
 
 
-def build_spec_verify_token_update_kernel(spec_width: int):
-    if spec_width not in SUPPORTED_SPEC_VERIFY_WIDTHS:
-        raise ValueError(f"unsupported speculative verify width: {spec_width}")
+def build_pack_uniform_decode_tokens_kernel(query_width: int) -> tvm.tir.PrimFunc:
+    if query_width not in SUPPORTED_PACKED_DECODE_WIDTHS:
+        raise ValueError(f"unsupported decode token packing width: {query_width}")
 
     @T.prim_func
-    def spec_verify_token_update(
+    def pack_uniform_decode_tokens(
         base_tokens: T.Tensor((SYMBOL_BUFFER_CAPACITY,), "int32"),
-        draft_token_0: T.Tensor((SYMBOL_BUFFER_CAPACITY,), "int64"),
-        draft_token_1: T.Tensor((SYMBOL_BUFFER_CAPACITY,), "int64"),
-        draft_token_2: T.Tensor((SYMBOL_BUFFER_CAPACITY,), "int64"),
-        draft_token_3: T.Tensor((SYMBOL_BUFFER_CAPACITY,), "int64"),
-        draft_token_4: T.Tensor((SYMBOL_BUFFER_CAPACITY,), "int64"),
+        step_token_0: T.Tensor((SYMBOL_BUFFER_CAPACITY,), "int64"),
+        step_token_1: T.Tensor((SYMBOL_BUFFER_CAPACITY,), "int64"),
+        step_token_2: T.Tensor((SYMBOL_BUFFER_CAPACITY,), "int64"),
+        step_token_3: T.Tensor((SYMBOL_BUFFER_CAPACITY,), "int64"),
+        step_token_4: T.Tensor((SYMBOL_BUFFER_CAPACITY,), "int64"),
         persistent_tokens: T.Tensor((SYMBOL_BUFFER_CAPACITY,), "int32"),
         batch_size: T.int32,
-    ):
+    ) -> None:
         with T.Kernel(1, is_npu=True) as (_, vid):
             if batch_size == 1:
                 if vid == 0:
@@ -47,15 +48,15 @@ def build_spec_verify_token_update_kernel(spec_width: int):
                         # observes stale token values.
                         packed_ub = T.alloc_ub((8,), "int32")
                         packed_ub[0] = base_tokens[0]
-                        packed_ub[1] = T.Cast("int32", draft_token_0[0])
-                        packed_ub[2] = T.Cast("int32", draft_token_1[0])
-                        packed_ub[3] = T.Cast("int32", draft_token_2[0])
-                        if spec_width >= 5:
-                            packed_ub[4] = T.Cast("int32", draft_token_3[0])
+                        packed_ub[1] = T.Cast("int32", step_token_0[0])
+                        packed_ub[2] = T.Cast("int32", step_token_1[0])
+                        packed_ub[3] = T.Cast("int32", step_token_2[0])
+                        if query_width >= 5:
+                            packed_ub[4] = T.Cast("int32", step_token_3[0])
                         else:
                             packed_ub[4] = 0
-                        if spec_width >= 6:
-                            packed_ub[5] = T.Cast("int32", draft_token_4[0])
+                        if query_width >= 6:
+                            packed_ub[5] = T.Cast("int32", step_token_4[0])
                         else:
                             packed_ub[5] = 0
                         packed_ub[6] = 0
@@ -63,14 +64,14 @@ def build_spec_verify_token_update_kernel(spec_width: int):
                         T.copy(packed_ub, persistent_tokens[0])
             else:
                 for batch_idx in T.serial(batch_size):
-                    output_offset = batch_idx * spec_width
+                    output_offset = batch_idx * query_width
                     persistent_tokens[output_offset] = base_tokens[output_offset]
-                    persistent_tokens[output_offset + 1] = T.Cast("int32", draft_token_0[batch_idx])
-                    persistent_tokens[output_offset + 2] = T.Cast("int32", draft_token_1[batch_idx])
-                    persistent_tokens[output_offset + 3] = T.Cast("int32", draft_token_2[batch_idx])
-                    if spec_width >= 5:
-                        persistent_tokens[output_offset + 4] = T.Cast("int32", draft_token_3[batch_idx])
-                    if spec_width >= 6:
-                        persistent_tokens[output_offset + 5] = T.Cast("int32", draft_token_4[batch_idx])
+                    persistent_tokens[output_offset + 1] = T.Cast("int32", step_token_0[batch_idx])
+                    persistent_tokens[output_offset + 2] = T.Cast("int32", step_token_1[batch_idx])
+                    persistent_tokens[output_offset + 3] = T.Cast("int32", step_token_2[batch_idx])
+                    if query_width >= 5:
+                        persistent_tokens[output_offset + 4] = T.Cast("int32", step_token_3[batch_idx])
+                    if query_width >= 6:
+                        persistent_tokens[output_offset + 5] = T.Cast("int32", step_token_4[batch_idx])
 
-    return spec_verify_token_update
+    return pack_uniform_decode_tokens

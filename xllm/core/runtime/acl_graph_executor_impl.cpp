@@ -24,6 +24,7 @@ limitations under the License.
 #include <torch_npu/csrc/core/npu/NPUStream.h>
 
 #include <algorithm>
+#include <optional>
 #include <utility>
 
 #include "core/framework/config/speculative_config.h"
@@ -50,11 +51,8 @@ limitations under the License.
 namespace xllm::npu {
 
 namespace {
-constexpr uint64_t kSpecVerifyGraphKeyMask = 1ull << 63;
-constexpr uint64_t kSpecVerifyBucketMask = (1ull << 16) - 1;
-constexpr uint64_t kSpecVerifyFieldMask = (1ull << 16) - 1;
-constexpr uint64_t kSpecVerifyExpandedBlockMask = (1ull << 15) - 1;
-constexpr size_t kMaxStaticMtpGraphVariantsPerSlot = 16;
+constexpr uint64_t kDecodeGraphKeyMask = 1ull << 63;
+constexpr size_t kMaxStaticTaskGraphVariantsPerSlot = 16;
 constexpr uint64_t kMlaGraphKeyMask = 1ull << 62;
 constexpr uint64_t kMlaGraphKeyPayloadMask = (1ull << 62) - 1;
 
@@ -122,7 +120,7 @@ bool is_qwen3_5_dp_graph_step_supported(const ModelArgs& args,
          });
 }
 
-std::optional<StaticGraphTaskSignature> static_mtp_graph_task_signature(
+std::optional<StaticGraphTaskSignature> static_decode_task_signature(
     const ModelParams& params,
     uint32_t bucket_num_tokens,
     const runtime::Options& options) {
@@ -168,29 +166,22 @@ uint64_t paged_attention_plan_bucket(int64_t max_kv, int64_t block_size) {
   return paged_attention_plan_bucket_unchecked(max_kv, block_size);
 }
 
-uint64_t grouped_decode_graph_key(uint32_t bucket_num_tokens,
-                                  uint64_t num_tokens,
-                                  uint64_t num_requests,
-                                  uint64_t request_page_columns = 0,
-                                  uint64_t token_page_columns = 0) {
-  const uint64_t query_width = num_tokens / num_requests;
-  const uint64_t tail_tokens = bucket_num_tokens % query_width;
-  const uint64_t padded_num_requests =
-      bucket_num_tokens / query_width + static_cast<uint64_t>(tail_tokens != 0);
-  // The native token bucket may end with a shorter padding request.
-  if (request_page_columns == 0) {
-    const uint64_t key = kSpecVerifyGraphKeyMask | (padded_num_requests << 32) |
-                         bucket_num_tokens;
-    return tail_tokens == 0 ? key : mix_graph_key(key, tail_tokens);
-  }
-  CHECK_LE(bucket_num_tokens, kSpecVerifyBucketMask);
-  CHECK_LE(padded_num_requests, kSpecVerifyFieldMask);
-  CHECK_LE(request_page_columns, kSpecVerifyFieldMask);
-  CHECK_LE(token_page_columns, kSpecVerifyExpandedBlockMask);
-  const uint64_t key = kSpecVerifyGraphKeyMask | (token_page_columns << 48) |
-                       (request_page_columns << 32) |
-                       (padded_num_requests << 16) | bucket_num_tokens;
-  return tail_tokens == 0 ? key : mix_graph_key(key, tail_tokens);
+uint64_t decode_graph_key(uint32_t bucket_num_tokens, uint32_t query_width) {
+  const uint32_t bucket_num_requests = bucket_num_tokens / query_width;
+  return kDecodeGraphKeyMask |
+         (static_cast<uint64_t>(bucket_num_requests) << 32) | bucket_num_tokens;
+}
+
+bool uses_bound_paged_decode_inputs(CausalLM& model,
+                                    const ModelParams& params,
+                                    uint32_t num_tokens) {
+  const int32_t query_width = params.meta.q_max_seq_len;
+  return model.is_hybrid_linear_attention() && query_width > 1 &&
+         params.graph.input_tokens_override.defined() &&
+         params.graph.input_tokens_override.numel() == num_tokens &&
+         std::cmp_equal(
+             num_tokens,
+             static_cast<int64_t>(params.meta.num_sequences) * query_width);
 }
 
 uint64_t build_graph_task_key(uint64_t base_key,
@@ -200,7 +191,7 @@ uint64_t build_graph_task_key(uint64_t base_key,
                       signature.num_accepted_tokens,
                       signature.query_start_loc_begin,
                       signature.query_start_loc_end) |
-         kSpecVerifyGraphKeyMask;
+         kDecodeGraphKeyMask;
 }
 
 std::pair<torch::Tensor, torch::Tensor> find_attention_plan_kv_cache(
@@ -216,13 +207,13 @@ std::pair<torch::Tensor, torch::Tensor> find_attention_plan_kv_cache(
   return {torch::Tensor(), torch::Tensor()};
 }
 
-std::optional<std::array<const void*, 11>> spec_verify_input_addresses(
+std::optional<std::array<const void*, 9>> bound_decode_input_addresses(
     const torch::Tensor& positions,
     const ModelParams& params) {
   // The graph key fixes tensor view shapes; this address list protects their
   // backing storage. Fixed-capacity packed buffers keep the corresponding
   // strides stable across replay generations.
-  const std::array<const torch::Tensor*, 11> sources = {
+  const std::array<const torch::Tensor*, 9> sources = {
       &params.graph.input_tokens_override,
       &positions,
       &params.attention.device.q_seq_lens,
@@ -231,10 +222,8 @@ std::optional<std::array<const void*, 11>> spec_verify_input_addresses(
       &params.attention.device.block_tables,
       &params.embedding.linear_state_indices,
       &params.embedding.linear_state_read_indices,
-      &params.attention.device.q_cu_seq_lens,
-      &params.graph.expanded_kv_seq_lens,
-      &params.graph.expanded_block_tables};
-  std::array<const void*, 11> addresses;
+      &params.attention.device.q_cu_seq_lens};
+  std::array<const void*, 9> addresses;
   for (size_t i = 0; i < sources.size(); ++i) {
     if (!sources[i]->defined()) {
       return std::nullopt;
@@ -294,8 +283,12 @@ void AclGraph::capture(CausalLM* model,
   CHECK_GE(bucket_num_tokens, actual_num_tokens);
   num_tokens_ = bucket_num_tokens;
   const auto& options = persistent_param_.options();
+  const bool use_fia_decode =
+      persistent_param_.uses_fia_decode(params.meta.q_max_seq_len);
   const auto static_graph_task_signature =
-      static_mtp_graph_task_signature(params, bucket_num_tokens, options);
+      use_fia_decode
+          ? std::nullopt
+          : static_decode_task_signature(params, bucket_num_tokens, options);
 
   auto& tensor_options = model->options();
 
@@ -329,30 +322,22 @@ void AclGraph::capture(CausalLM* model,
     reset_capture_linear_state_to_padding(graph_params.value());
   }
   const bool can_update_paged_attention =
-      model->is_hybrid_linear_attention() && params.meta.q_max_seq_len > 1 &&
-      params.graph.input_tokens_override.defined() &&
-      actual_num_tokens == bucket_num_tokens &&
-      actual_num_tokens == static_cast<uint32_t>(params.meta.num_sequences) *
-                               params.meta.q_max_seq_len;
-  const auto spec_verify_attention_plan =
+      !use_fia_decode &&
+      uses_bound_paged_decode_inputs(*model, params, bucket_num_tokens);
+  const auto paged_decode_plan =
       can_update_paged_attention
-          ? persistent_param_.paged_attention_plan_descriptor(actual_num_tokens)
+          ? persistent_param_.paged_attention_plan_descriptor(
+                params.attention.host.kv_seq_lens.size())
           : std::nullopt;
-  if (spec_verify_attention_plan) {
-    num_kv_split_cores_ =
-        spec_verify_attention_plan->normalized_tiling
-            [spec_verify_attention_plan->layout.kv_split_core_count_offset];
-    if (num_kv_split_cores_ != 0) {
-      spec_verify_input_addresses_at_capture_ =
-          spec_verify_input_addresses(positions, params);
-    }
+  if (paged_decode_plan) {
+    bound_decode_input_addresses_at_capture_ =
+        bound_decode_input_addresses(positions, params);
   }
-  if (spec_verify_input_addresses_at_capture_) {
+  if (bound_decode_input_addresses_at_capture_) {
     graph_input_tokens_ = params.graph.input_tokens_override;
-    spec_verify_paged_attention_tiling_layout_ =
-        spec_verify_attention_plan->layout;
-    const int64_t paged_attention_tiling_words = static_cast<int64_t>(
-        spec_verify_attention_plan->normalized_tiling.size());
+    paged_decode_tiling_layout_ = paged_decode_plan->layout;
+    const int64_t paged_attention_tiling_words =
+        static_cast<int64_t>(paged_decode_plan->normalized_tiling.size());
     CHECK_LE(paged_attention_tiling_words,
              persistent_param_.tiling_data().numel());
     graph_paged_attention_tiling_data_ =
@@ -362,8 +347,6 @@ void AclGraph::capture(CausalLM* model,
     // by every graph variant and can be overwritten while another variant is
     // still replaying.
     graph_params->graph.tiling_data = graph_paged_attention_tiling_data_;
-    graph_params->graph.expanded_tiling_data =
-        graph_paged_attention_tiling_data_;
   }
   prepare_model_graph_metadata(
       model,
@@ -373,10 +356,10 @@ void AclGraph::capture(CausalLM* model,
     // Raw TileLang launches are not replayed by the captured ACL graph. Run
     // the initial tiling update on the producer stream and let the existing
     // stream synchronization complete it before capture begins.
-    update_spec_verify_attention_tiling(graph_params.value());
+    update_paged_decode_tiling(graph_params.value());
   }
 
-  if (model->is_hybrid_linear_attention()) {
+  if (model->is_hybrid_linear_attention() || use_fia_decode) {
     graph_task_context_ = std::make_shared<AclGraphTaskUpdateContext>();
     graph_task_context_->begin_capture();
     graph_params->graph.acl_graph_task_update_context = graph_task_context_;
@@ -501,11 +484,9 @@ void AclGraph::replay_and_update_task_params(const ModelParams& params,
   size_t graph_batch_size = 0;
   if (has_fused_infer_attention_tasks) {
     const auto& first_task = fused_infer_attention_tasks.front();
-    graph_batch_size = static_cast<size_t>(first_task.query.size(/*dim=*/0));
-    const auto& token_kv_lengths = params.graph.expanded_kv_seq_lens_vec;
-    kv_lengths = first_task.dcp_size > 1 || token_kv_lengths.empty()
-                     ? params.attention.host.kv_seq_lens
-                     : token_kv_lengths;
+    graph_batch_size =
+        static_cast<size_t>(first_task.block_table.size(/*dim=*/0));
+    kv_lengths = params.attention.host.kv_seq_lens;
     CHECK_LE(kv_lengths.size(), graph_batch_size)
         << "FIA graph update KV lengths exceed captured query tokens";
   }
@@ -519,7 +500,10 @@ void AclGraph::replay_and_update_task_params(const ModelParams& params,
   }
   std::vector<int64_t> actual_seq_lengths_kv;
   if (has_fused_infer_attention_tasks) {
-    actual_seq_lengths_kv.resize(graph_batch_size, /*value=*/1);
+    const auto& signature =
+        *graph_task_context_->fused_infer_attention_workspace_signature;
+    actual_seq_lengths_kv.resize(graph_batch_size,
+                                 signature.actual_seq_lengths.front());
     std::copy(
         kv_lengths.begin(), kv_lengths.end(), actual_seq_lengths_kv.begin());
     const auto& first_task = fused_infer_attention_tasks.front();
@@ -567,7 +551,9 @@ void AclGraph::replay_and_update_task_params(const ModelParams& params,
             signature.scale,
             graph_task_context_->fused_infer_attention_workspace,
             task.output,
-            task.softmax_lse);
+            task.softmax_lse,
+            task.mask_,
+            signature.sliding_window_);
         c10_npu::graph_task_update_end(update_stream);
         task.event->record(update_stream);
       };
@@ -678,14 +664,12 @@ void AclGraph::prepare_model_graph_metadata(CausalLM* model,
       << "model graph metadata preparation did not populate attn_metadata";
 }
 
-void AclGraph::update_spec_verify_attention_tiling(const ModelParams& params) {
-  kernel::npu::tilelang::spec_verify_attention_tiling_update(
-      params.graph.expanded_kv_seq_lens,
+void AclGraph::update_paged_decode_tiling(const ModelParams& params) {
+  kernel::npu::tilelang::decode_paged_attention_tiling_update(
+      params.attention.device.kv_seq_lens,
       graph_paged_attention_tiling_data_,
-      spec_verify_paged_attention_tiling_layout_.value(),
-      persistent_param_.options().block_size(),
-      params.meta.kv_max_seq_len,
-      num_kv_split_cores_);
+      paged_decode_tiling_layout_.value(),
+      params.meta.kv_max_seq_len);
 }
 
 ModelOutput AclGraph::replay(CausalLM* model,
@@ -719,20 +703,16 @@ ModelOutput AclGraph::replay(CausalLM* model,
       replay_inputs_prepared && params.graph.input_tokens_override.defined() &&
       !needs_graph_metadata;
   std::optional<ModelParams> graph_params;
-  const ModelParams* spec_verify_params = nullptr;
   if (graph_paged_attention_tiling_data_.defined()) {
-    if (spec_verify_input_addresses(positions, params) !=
-        spec_verify_input_addresses_at_capture_) {
-      LOG_FIRST_N(ERROR, 1)
-          << "Falling back to eager speculative verification because graph "
-             "input source storage moved after capture.";
+    if (bound_decode_input_addresses(positions, params) !=
+        bound_decode_input_addresses_at_capture_) {
+      LOG_FIRST_N(ERROR, 1) << "Falling back to eager decode because graph "
+                               "input source storage moved after capture.";
       COUNTER_INC(num_model_execution_total_eager);
       return forward_eager(model, tokens, positions, kv_cache, params);
     }
-    // Raw TileLang launches require an explicit metadata refresh.
-    persistent_param_.update_spec_verify_inputs(positions, params);
-    update_spec_verify_attention_tiling(params);
-    spec_verify_params = &params;
+    persistent_param_.update_bound_decode_inputs(positions, params);
+    update_paged_decode_tiling(params);
     if (!params.num_accepted_tokens.defined()) {
       graph_params.emplace(params.clone());
       graph_params->num_accepted_tokens_host.assign(params.meta.num_sequences,
@@ -783,16 +763,13 @@ ModelOutput AclGraph::replay(CausalLM* model,
   if (graph_task_context_ == nullptr) {
     graph_.replay();
   } else {
-    const ModelParams* replay_params =
-        graph_params ? &*graph_params : spec_verify_params;
-    CHECK(replay_params != nullptr)
-        << "ACL graph task updates require the current model parameters";
+    const ModelParams& replay_params = graph_params ? *graph_params : params;
     const bool use_static_graph_tasks =
         static_tasks_signaled &&
         static_graph_task_signature_ ==
-            make_static_graph_task_signature(*replay_params);
+            make_static_graph_task_signature(replay_params);
     replay_and_update_task_params(
-        *replay_params,
+        replay_params,
         /*update_causal_conv1d_tasks=*/!use_static_graph_tasks);
   }
   make_current_stream_wait_for_graph(stream);
@@ -824,7 +801,7 @@ void AclGraph::prepare_replay_inputs(const torch::Tensor& tokens,
   replay_inputs_prepared_.store(true, std::memory_order_release);
 }
 
-void AclGraph::prepare_static_mtp_graph_tasks(
+void AclGraph::prepare_decode_graph_tasks(
     const StaticGraphTaskSignature& signature,
     const c10_npu::NPUStream& signal_stream) {
   if (static_graph_task_signature_ != signature ||
@@ -874,20 +851,13 @@ bool AclGraphExecutorImpl::supports_graph_input(
   if (params.meta.q_max_seq_len <= 1) {
     return true;
   }
-  if (!model_->is_hybrid_linear_attention() || options_.cp_size() > 1 ||
-      !params.attention.host.is_causal ||
-      (params.graph.input_tokens_override.defined() &&
-       (!kernel::npu::is_custom_paged_attention_block_size_aligned(
-            options_.block_size()) ||
-        !kernel::npu::tilelang::has_decode_token_update_kernel(
-            params.meta.q_max_seq_len)))) {
+  if (options_.cp_size() > 1 || !params.attention.host.is_causal) {
     return false;
   }
 
   const auto& query_lengths = params.attention.host.q_seq_lens;
-  const auto num_tokens = params.graph.expanded_kv_seq_lens_vec.size();
   return !query_lengths.empty() &&
-         num_tokens == query_lengths.size() * params.meta.q_max_seq_len &&
+         query_lengths.size() == params.attention.host.kv_seq_lens.size() &&
          std::ranges::all_of(query_lengths, [&](int32_t length) {
            return length == params.meta.q_max_seq_len;
          });
@@ -906,7 +876,6 @@ ModelOutput AclGraphExecutorImpl::run(const torch::Tensor& tokens,
     COUNTER_INC(num_model_execution_total_eager);
     return run_eager();
   }
-  const bool has_query_groups = params.meta.q_max_seq_len > 1;
   if (model_->supports_mla_graph_kv_bucketing() &&
       options_.num_speculative_tokens() > 0 && !options_.is_draft_engine() &&
       SpeculativeConfig::is_eagle3_algorithm(
@@ -939,7 +908,7 @@ ModelOutput AclGraphExecutorImpl::run(const torch::Tensor& tokens,
     return run_eager();
   }
 
-  if (!has_query_groups && dp_token_nums.size() > 1) {
+  if (dp_token_nums.size() > 1) {
     if (params.parallel.dp_is_decode.size() !=
         params.parallel.dp_global_token_nums.size()) {
       LOG_FIRST_N(WARNING, 1)
@@ -973,9 +942,9 @@ ModelOutput AclGraphExecutorImpl::run(const torch::Tensor& tokens,
   const uint32_t n_tokens = tokens.size(/*dim=*/0);
   const uint32_t max_local_num_tokens =
       dp_token_nums.size() > 1 ? util::max(dp_token_nums) : n_tokens;
-  const uint32_t local_batch_size = n_tokens / num_decode_tokens_per_req_;
-  const uint32_t max_local_batch_size =
-      max_local_num_tokens / num_decode_tokens_per_req_;
+  const uint32_t query_width = std::max(params.meta.q_max_seq_len, /*b=*/1);
+  const uint32_t local_batch_size = n_tokens / query_width;
+  const uint32_t max_local_batch_size = max_local_num_tokens / query_width;
 
   // Large decode batches create too many/too large ACL graphs and may OOM.
   // Fall back to eager mode when batch size exceeds the safety threshold.
@@ -995,10 +964,10 @@ ModelOutput AclGraphExecutorImpl::run(const torch::Tensor& tokens,
     return run_eager();
   }
 
-  const uint32_t bucket_num_tokens =
-      static_cast<uint32_t>(runtime::get_decode_graph_token_bucket(
-          max_local_num_tokens,
-          options_.enable_graph_mode_decode_no_padding()));
+  const uint32_t bucket_num_tokens = runtime::get_decode_graph_token_bucket(
+      max_local_num_tokens,
+      max_local_batch_size,
+      options_.enable_graph_mode_decode_no_padding());
 
   const auto max_seq_len = args_.max_position_embeddings();
   if (params.meta.kv_max_seq_len > max_seq_len) {
@@ -1024,61 +993,55 @@ ModelOutput AclGraphExecutorImpl::run(const torch::Tensor& tokens,
   auto& active_slot = graph_slots_[slot_idx];
   auto& active_persistent_param = *active_slot.persistent_param;
 
-  std::optional<StaticGraphTaskSignature> static_mtp_signature;
-  if (has_query_groups && params.graph.input_tokens_override.defined()) {
+  std::optional<StaticGraphTaskSignature> static_task_signature;
+  if (!active_persistent_param.uses_fia_decode(params.meta.q_max_seq_len) &&
+      uses_bound_paged_decode_inputs(*model_, params, bucket_num_tokens)) {
     uint64_t attention_plan_class = 0;
-    const auto& kv_lengths = params.graph.expanded_kv_seq_lens_vec;
+    const auto& kv_lengths = params.attention.host.kv_seq_lens;
     const uint64_t lookup_key =
         mix_graph_key(graph_key,
                       paged_attention_plan_bucket(std::ranges::max(kv_lengths),
                                                   options_.block_size()));
-    if (auto plan_class = find_spec_verify_attention_plan_class(lookup_key)) {
+    if (auto plan_class = find_paged_decode_plan_class(lookup_key)) {
       attention_plan_class = *plan_class;
     } else {
       // Cold path for a previously unseen KV block bucket. Run ATB Setup to
       // classify its immutable tiling plan, then reuse any graph already
       // captured for that plan class.
       auto [k_cache, v_cache] = find_attention_plan_kv_cache(kv_caches);
-      auto descriptor =
-          active_persistent_param.classify_spec_verify_paged_attention_plan(
-              n_tokens, k_cache, v_cache, params);
+      auto descriptor = active_persistent_param.classify_paged_decode_plan(
+          k_cache, v_cache, params);
       if (!descriptor.has_value()) {
         LOG_FIRST_N(ERROR, 1)
-            << "Falling back to eager speculative verification because the "
+            << "Falling back to eager decode because the "
                "paged-attention tiling layout cannot be classified safely.";
         COUNTER_INC(num_model_execution_total_eager);
         return run_eager();
       }
       std::lock_guard<std::mutex> lock(graph_slots_mutex_);
-      auto descriptor_it =
-          std::find(spec_verify_attention_plan_descriptors_.begin(),
-                    spec_verify_attention_plan_descriptors_.end(),
-                    descriptor.value());
-      if (descriptor_it == spec_verify_attention_plan_descriptors_.end()) {
-        spec_verify_attention_plan_descriptors_.push_back(
-            std::move(descriptor.value()));
-        attention_plan_class = spec_verify_attention_plan_descriptors_.size();
+      auto descriptor_it = std::find(paged_decode_plan_descriptors_.begin(),
+                                     paged_decode_plan_descriptors_.end(),
+                                     descriptor.value());
+      if (descriptor_it == paged_decode_plan_descriptors_.end()) {
+        paged_decode_plan_descriptors_.push_back(std::move(descriptor.value()));
+        attention_plan_class = paged_decode_plan_descriptors_.size();
       } else {
         attention_plan_class =
-            static_cast<uint64_t>(
-                std::distance(spec_verify_attention_plan_descriptors_.begin(),
-                              descriptor_it)) +
+            static_cast<uint64_t>(std::distance(
+                paged_decode_plan_descriptors_.begin(), descriptor_it)) +
             1;
       }
-      auto [it, inserted] = spec_verify_attention_plan_classes_.emplace(
-          lookup_key, attention_plan_class);
+      auto [it, inserted] =
+          paged_decode_plan_classes_.emplace(lookup_key, attention_plan_class);
       CHECK(inserted || it->second == attention_plan_class)
           << "paged-attention plan class changed for one KV block bucket";
       attention_plan_class = it->second;
     }
-    if (!options_.enable_fia_decode() ||
-        !is_qwen3_5_target_model_type(args_.model_type())) {
-      graph_key = mix_graph_key(graph_key, attention_plan_class);
-    }
-    static_mtp_signature =
-        static_mtp_graph_task_signature(params, bucket_num_tokens, options_);
-    if (static_mtp_signature) {
-      graph_key = build_graph_task_key(graph_key, *static_mtp_signature);
+    graph_key = mix_graph_key(graph_key, attention_plan_class);
+    static_task_signature =
+        static_decode_task_signature(params, bucket_num_tokens, options_);
+    if (static_task_signature) {
+      graph_key = build_graph_task_key(graph_key, *static_task_signature);
     }
   }
 
@@ -1114,7 +1077,8 @@ ModelOutput AclGraphExecutorImpl::run(const torch::Tensor& tokens,
     return result;
   }
 
-  if (!has_query_groups && options_.enable_graph_mode_decode_no_padding()) {
+  if (options_.enable_graph_mode_decode_no_padding() &&
+      !params.graph.input_tokens_override.defined()) {
     const uint32_t dp_size =
         static_cast<uint32_t>(std::max<int32_t>(1, options_.dp_size()));
     const uint32_t max_graph_batch_size =
@@ -1126,7 +1090,7 @@ ModelOutput AclGraphExecutorImpl::run(const torch::Tensor& tokens,
                                              max_graph_batch_size,
                                              dp_size,
                                              params.meta.is_graph_warmup,
-                                             num_decode_tokens_per_req_)) {
+                                             max_local_num_tokens)) {
       LOG_FIRST_N(WARNING, 1)
           << "Falling back to eager mode because no ACL graph was prewarmed "
              "for no-padding decode batch_size="
@@ -1164,14 +1128,15 @@ ModelOutput AclGraphExecutorImpl::run(const torch::Tensor& tokens,
 
   {
     std::lock_guard<std::mutex> lock(graph_slots_mutex_);
-    if (static_mtp_signature) {
-      while (active_slot.static_mtp_graph_keys.size() >=
-             kMaxStaticMtpGraphVariantsPerSlot) {
-        const uint64_t evicted_key = active_slot.static_mtp_graph_keys.front();
-        active_slot.static_mtp_graph_keys.pop_front();
+    if (static_task_signature) {
+      while (active_slot.static_task_graph_keys_.size() >=
+             kMaxStaticTaskGraphVariantsPerSlot) {
+        const uint64_t evicted_key =
+            active_slot.static_task_graph_keys_.front();
+        active_slot.static_task_graph_keys_.pop_front();
         active_slot.graphs.erase(evicted_key);
       }
-      active_slot.static_mtp_graph_keys.push_back(graph_key);
+      active_slot.static_task_graph_keys_.push_back(graph_key);
     }
     // shared_ptr keeps a replay/prepare that already left the map alive if a
     // later capture evicts this static variant.
@@ -1218,9 +1183,11 @@ void AclGraphExecutorImpl::prepare_graph_input(const torch::Tensor& tokens,
   if (graph_num_tokens == 0) {
     return;
   }
-  const uint32_t bucket_num_tokens =
-      static_cast<uint32_t>(runtime::get_decode_graph_token_bucket(
-          graph_num_tokens, options_.enable_graph_mode_decode_no_padding()));
+  const uint32_t query_width = std::max(params.meta.q_max_seq_len, /*b=*/1);
+  const uint32_t bucket_num_tokens = runtime::get_decode_graph_token_bucket(
+      graph_num_tokens,
+      graph_num_tokens / query_width,
+      options_.enable_graph_mode_decode_no_padding());
   const uint64_t graph_key = get_graph_key(bucket_num_tokens, params);
 
   std::shared_ptr<AclGraph> graph;
@@ -1245,24 +1212,20 @@ void AclGraphExecutorImpl::prepare_graph_input(const torch::Tensor& tokens,
   graph->prepare_replay_inputs(tokens, positions, kv_caches, params);
 }
 
-void AclGraphExecutorImpl::prepare_static_mtp_graph_tasks(
-    const SpecVerifyGraphTaskSignal& signal,
+void AclGraphExecutorImpl::prepare_decode_graph_tasks(
+    const DecodeGraphTaskSignal& signal,
     const Stream& signal_stream) {
   if (options_.enable_fia_decode() || !model_->is_hybrid_linear_attention() ||
-      graph_slot_count_ != 1 || signal.block_table_width < 1 ||
-      signal.block_table_width > kSpecVerifyExpandedBlockMask ||
-      signal.max_kv_seq_len < 1) {
+      graph_slot_count_ != 1 || signal.max_kv_seq_len < 1) {
     return;
   }
   const uint32_t num_tokens = static_cast<uint32_t>(num_decode_tokens_per_req_);
-  const uint64_t width = static_cast<uint64_t>(signal.block_table_width);
-  const uint64_t packed_key = grouped_decode_graph_key(
-      num_tokens, num_tokens, /*num_requests=*/1, width, width);
+  const uint64_t packed_key = decode_graph_key(num_tokens, num_tokens);
   const uint64_t lookup_key =
       mix_graph_key(packed_key,
                     paged_attention_plan_bucket(signal.max_kv_seq_len,
                                                 options_.block_size()));
-  auto attention_plan_class = find_spec_verify_attention_plan_class(lookup_key);
+  auto attention_plan_class = find_paged_decode_plan_class(lookup_key);
   if (!attention_plan_class.has_value()) {
     return;
   }
@@ -1285,15 +1248,14 @@ void AclGraphExecutorImpl::prepare_static_mtp_graph_tasks(
     }
     graph = it->second;
   }
-  graph->prepare_static_mtp_graph_tasks(signature, *signal_stream.get_stream());
+  graph->prepare_decode_graph_tasks(signature, *signal_stream.get_stream());
 }
 
-std::optional<uint64_t>
-AclGraphExecutorImpl::find_spec_verify_attention_plan_class(
+std::optional<uint64_t> AclGraphExecutorImpl::find_paged_decode_plan_class(
     uint64_t lookup_key) {
   std::lock_guard<std::mutex> lock(graph_slots_mutex_);
-  auto it = spec_verify_attention_plan_classes_.find(lookup_key);
-  if (it == spec_verify_attention_plan_classes_.end()) {
+  auto it = paged_decode_plan_classes_.find(lookup_key);
+  if (it == paged_decode_plan_classes_.end()) {
     return std::nullopt;
   }
   return it->second;
@@ -1301,30 +1263,13 @@ AclGraphExecutorImpl::find_spec_verify_attention_plan_class(
 
 uint64_t AclGraphExecutorImpl::get_graph_key(uint32_t bucket_num_tokens,
                                              const ModelParams& params) const {
-  if (params.meta.q_max_seq_len > 1) {
-    const auto num_tokens = params.graph.expanded_kv_seq_lens_vec.size();
-    const auto num_requests = params.attention.host.q_seq_lens.size();
-    if (params.graph.input_tokens_override.defined()) {
-      CHECK(params.attention.device.block_tables.defined());
-      CHECK(params.graph.expanded_block_tables.defined());
-      return grouped_decode_graph_key(
-          bucket_num_tokens,
-          num_tokens,
-          num_requests,
-          static_cast<uint64_t>(
-              params.attention.device.block_tables.size(/*dim=*/1)),
-          static_cast<uint64_t>(
-              params.graph.expanded_block_tables.size(/*dim=*/1)));
-    }
-    return grouped_decode_graph_key(
-        bucket_num_tokens, num_tokens, num_requests);
-  }
-  if (model_->supports_mla_graph_kv_bucketing()) {
+  const uint32_t query_width = std::max(params.meta.q_max_seq_len, /*b=*/1);
+  if (query_width == 1 && model_->supports_mla_graph_kv_bucketing()) {
     const int32_t capture_kv_seq_len_bucket =
         get_mla_capture_kv_seq_len_bucket(params, options_);
     return get_mla_graph_key(bucket_num_tokens, capture_kv_seq_len_bucket);
   }
-  return bucket_num_tokens;
+  return decode_graph_key(bucket_num_tokens, query_width);
 }
 
 }  // namespace xllm::npu

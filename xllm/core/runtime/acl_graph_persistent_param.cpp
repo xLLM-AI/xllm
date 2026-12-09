@@ -32,7 +32,6 @@ limitations under the License.
 #include "core/common/global_flags.h"
 #include "core/framework/config/kernel_config.h"
 #include "core/framework/config/speculative_config.h"
-#include "core/layers/common/expanded_decode_metadata_builder.h"
 #include "core/runtime/decode_graph_bucket.h"
 #include "core/util/utils.h"
 
@@ -119,6 +118,8 @@ GraphPersistentParam::GraphPersistentParam(const ModelArgs& args,
       custom_pa_op_for_plan_(nullptr),
       stream_for_plan_(nullptr),
       is_hybrid_linear_attention_(is_hybrid_linear_attention),
+      supports_fia_decode_(is_qwen3_5_target_model_type(args.model_type()) ||
+                           is_qwen3_5_mtp_model_type(args.model_type())),
       supports_mla_graph_kv_bucketing_(supports_mla_graph_kv_bucketing) {
   const int64_t max_tokens_per_batch = options.max_tokens_per_batch();
   const int64_t metadata_capacity =
@@ -159,8 +160,6 @@ GraphPersistentParam::GraphPersistentParam(const ModelArgs& args,
   kv_seq_lens_ = torch::zeros({metadata_capacity},
                               torch::dtype(torch::kInt).device(device));
   seq_lens_default_ = torch::ones({metadata_capacity}, q_seq_lens_.options());
-  expanded_kv_seq_lens_ = torch::zeros(
-      {max_tokens_per_batch}, torch::dtype(torch::kInt).device(device));
   if (supports_mla_graph_kv_bucketing_) {
     persistent_host_q_seq_lens_.assign(static_cast<size_t>(metadata_capacity),
                                        1);
@@ -179,9 +178,6 @@ GraphPersistentParam::GraphPersistentParam(const ModelArgs& args,
                    torch::dtype(torch::kInt).device(device));
   persistent_block_tables_default_ =
       torch::zeros({metadata_capacity, max_block_table_len},
-                   torch::dtype(torch::kInt).device(device));
-  persistent_expanded_block_tables_ =
-      torch::zeros({max_graph_tokens_, max_block_table_len},
                    torch::dtype(torch::kInt).device(device));
 
   torch::Dtype dtype = util::parse_dtype(args.dtype(), device);
@@ -257,6 +253,14 @@ GraphPersistentParam::GraphPersistentParam(const ModelArgs& args,
 }
 
 namespace {
+void copy_graph_prefix(const torch::Tensor& destination,
+                       const torch::Tensor& source,
+                       int64_t rows) {
+  destination.narrow(/*dim=*/0, /*start=*/0, rows)
+      .copy_(source.narrow(/*dim=*/0, /*start=*/0, rows),
+             /*non_blocking=*/true);
+}
+
 // Copy src into a pre-allocated persistent buffer. The buffer must already be
 // large enough (allocated in GraphPersistentParam constructor).
 void copy_into_persistent(torch::Tensor& persistent, const torch::Tensor& src) {
@@ -285,9 +289,7 @@ int64_t get_graph_lm_head_index_length(const torch::Tensor& src,
   if (dp_size > 1) {
     // DP padding lays out every shard at the graph width. Keep the lm-head
     // index view at that dense length even when the raw valid rows shrink.
-    const int64_t graph_length =
-        runtime::get_decode_graph_dp_layout_token_count(
-            dp_size, static_cast<int32_t>(padded_tokens));
+    const int64_t graph_length = static_cast<int64_t>(dp_size) * padded_tokens;
     CHECK_GE(graph_length, src.size(0))
         << "lm-head graph layout is smaller than raw index tensor";
     return graph_length;
@@ -415,6 +417,9 @@ GraphPersistentParam::~GraphPersistentParam() {
     atb::DestroyOperation(custom_pa_op_for_plan_);
     custom_pa_op_for_plan_ = nullptr;
   }
+  if (grouped_pa_op_for_plan_ != nullptr) {
+    atb::DestroyOperation(grouped_pa_op_for_plan_);
+  }
   if (stream_for_plan_ != nullptr) {
     aclrtDestroyStream(stream_for_plan_);
     stream_for_plan_ = nullptr;
@@ -506,24 +511,6 @@ int64_t GraphPersistentParam::update_eplb_decode_token_mask(
   return required_capacity;
 }
 
-torch::Tensor GraphPersistentParam::expanded_block_tables_for_graph(
-    const ModelParams& input_params,
-    uint32_t padded_num_tokens) const {
-  CHECK_LE(padded_num_tokens, persistent_expanded_block_tables_.size(0));
-  const int64_t active_width = input_params.graph.expanded_block_tables.size(1);
-  CHECK_LE(active_width, persistent_expanded_block_tables_.size(1));
-  if (input_params.graph.input_tokens_override.defined()) {
-    // Stable verify graph keys include the active width. Pack rows into the
-    // same preallocated storage so narrowing the width cannot leave a strided
-    // table, and capture and producer-stream refresh use identical addresses.
-    return persistent_expanded_block_tables_.view({-1})
-        .narrow(0, 0, static_cast<int64_t>(padded_num_tokens) * active_width)
-        .view({static_cast<int64_t>(padded_num_tokens), active_width});
-  }
-  // Generic graphs key only on token shape and retain their fixed row stride.
-  return persistent_expanded_block_tables_.narrow(0, 0, padded_num_tokens);
-}
-
 void GraphPersistentParam::update_tokens(const torch::Tensor& tokens,
                                          const ModelParams& params,
                                          uint32_t padded_num_tokens) {
@@ -536,11 +523,7 @@ void GraphPersistentParam::update_tokens(const torch::Tensor& tokens,
         << "graph token override is shorter than actual decode tokens";
   }
   if (actual_num_tokens > 0) {
-    persistent_tokens_.slice(/*dim=*/0, /*start=*/0, /*end=*/actual_num_tokens)
-        .copy_(graph_tokens.slice(/*dim=*/0,
-                                  /*start=*/0,
-                                  /*end=*/actual_num_tokens),
-               /*non_blocking=*/true);
+    copy_graph_prefix(persistent_tokens_, graph_tokens, actual_num_tokens);
   }
   if (padded_num_tokens > actual_num_tokens) {
     persistent_tokens_
@@ -550,7 +533,7 @@ void GraphPersistentParam::update_tokens(const torch::Tensor& tokens,
   }
 }
 
-void GraphPersistentParam::update_spec_verify_inputs(
+void GraphPersistentParam::update_bound_decode_inputs(
     const torch::Tensor& positions,
     const ModelParams& params) {
   const int64_t total_tokens = params.graph.input_tokens_override.numel();
@@ -563,47 +546,37 @@ void GraphPersistentParam::update_spec_verify_inputs(
   CHECK_GE(attention.block_tables.size(0), batch_size);
   CHECK_GE(attention.q_cu_seq_lens.numel(), batch_size + 1);
   CHECK_GE(params.embedding.linear_state_indices.numel(), batch_size);
-  CHECK_GE(params.graph.expanded_kv_seq_lens.numel(), total_tokens);
-  CHECK_GE(params.graph.expanded_block_tables.size(0), total_tokens);
 
   const int64_t block_table_len = attention.block_tables.size(1);
   CHECK_LE(block_table_len, persistent_block_tables_.size(1));
 
-  persistent_positions_.narrow(0, 0, total_tokens).copy_(positions, true);
-  q_seq_lens_.narrow(0, 0, batch_size)
-      .copy_(attention.q_seq_lens.narrow(0, 0, batch_size), true);
-  kv_seq_lens_.narrow(0, 0, batch_size)
-      .copy_(attention.kv_seq_lens.narrow(0, 0, batch_size), true);
-  persistent_new_cache_slots_.narrow(0, 0, total_tokens)
-      .copy_(attention.new_cache_slots.narrow(0, 0, total_tokens), true);
-  persistent_block_tables_.narrow(0, 0, batch_size)
-      .narrow(1, 0, block_table_len)
-      .copy_(attention.block_tables.narrow(0, 0, batch_size), true);
-  persistent_linear_state_indices_.narrow(0, 0, batch_size)
-      .copy_(params.embedding.linear_state_indices.narrow(0, 0, batch_size),
-             true);
+  copy_graph_prefix(persistent_positions_, positions, total_tokens);
+  copy_graph_prefix(q_seq_lens_, attention.q_seq_lens, batch_size);
+  copy_graph_prefix(kv_seq_lens_, attention.kv_seq_lens, batch_size);
+  copy_graph_prefix(
+      persistent_new_cache_slots_, attention.new_cache_slots, total_tokens);
+  copy_graph_prefix(
+      persistent_block_tables_.narrow(/*dim=*/1, /*start=*/0, block_table_len),
+      attention.block_tables,
+      batch_size);
+  copy_graph_prefix(persistent_linear_state_indices_,
+                    params.embedding.linear_state_indices,
+                    batch_size);
   const torch::Tensor& read_indices =
       params.embedding.linear_state_read_indices.defined()
           ? params.embedding.linear_state_read_indices
           : params.embedding.linear_state_indices;
-  persistent_linear_state_read_indices_.narrow(0, 0, batch_size)
-      .copy_(read_indices.narrow(0, 0, batch_size), true);
-  auto accepted_tokens = persistent_num_accepted_tokens_.narrow(
-      /*dim=*/0, /*start=*/0, batch_size);
+  copy_graph_prefix(
+      persistent_linear_state_read_indices_, read_indices, batch_size);
   if (params.num_accepted_tokens.defined()) {
-    accepted_tokens.copy_(params.num_accepted_tokens.narrow(
-                              /*dim=*/0, /*start=*/0, batch_size),
-                          /*non_blocking=*/true);
+    copy_graph_prefix(persistent_num_accepted_tokens_,
+                      params.num_accepted_tokens,
+                      batch_size);
   } else {
-    accepted_tokens.fill_(/*value=*/1);
+    persistent_num_accepted_tokens_.narrow(/*dim=*/0, /*start=*/0, batch_size)
+        .fill_(/*value=*/1);
   }
-  q_cu_seq_lens_.narrow(0, 0, batch_size + 1)
-      .copy_(attention.q_cu_seq_lens.narrow(0, 0, batch_size + 1), true);
-  expanded_kv_seq_lens_.narrow(0, 0, total_tokens)
-      .copy_(params.graph.expanded_kv_seq_lens.narrow(0, 0, total_tokens),
-             true);
-  expanded_block_tables_for_graph(params, total_tokens)
-      .copy_(params.graph.expanded_block_tables, true);
+  copy_graph_prefix(q_cu_seq_lens_, attention.q_cu_seq_lens, batch_size + 1);
 }
 
 std::optional<ModelParams> GraphPersistentParam::update(
@@ -619,81 +592,25 @@ std::optional<ModelParams> GraphPersistentParam::update(
     bool update_paged_attention_plan) {
   CHECK_GT(padded_num_tokens, 0) << "padded_num_tokens must be > 0";
   const uint32_t actual_num_tokens = tokens.size(0);
-  const bool is_target_verify = params.meta.q_max_seq_len > 1;
-  CHECK(params.meta.batch_forward_type.is_decode() &&
-        (!is_target_verify || is_hybrid_linear_attention_))
-      << "ACL graph persistent param only supports single-token decode or "
-         "hybrid spec verify";
-  int64_t actual_batch_size = 0;
-  if (is_target_verify) {
-    actual_batch_size = params.meta.num_sequences > 0
-                            ? params.meta.num_sequences
-                            : params.meta.actual_num_sequences;
-  } else if (params.meta.num_sequences != 0) {
-    actual_batch_size = actual_num_tokens / num_decode_tokens_per_req_;
-  }
-  const int32_t q_max_seq_len = std::max<int32_t>(params.meta.q_max_seq_len, 1);
-  const int64_t padded_batch_size =
-      is_target_verify ? (padded_num_tokens + q_max_seq_len - 1) / q_max_seq_len
-                       : padded_num_tokens;
-  const int32_t padding_tail_query_length =
-      is_target_verify
-          ? static_cast<int32_t>(padded_num_tokens -
-                                 (padded_batch_size - 1) * q_max_seq_len)
-          : 1;
-  const bool is_empty_dp_decode_rank =
-      !is_target_verify && params.meta.num_sequences == 0 &&
-      actual_num_tokens > 0 &&
-      params.parallel.dp_global_token_nums.size() > 1 &&
-      params.attention.host.kv_seq_lens.empty() &&
-      params.attention.host.q_seq_lens.empty();
+  const int32_t q_max_seq_len = std::max(params.meta.q_max_seq_len, /*b=*/1);
+  const bool use_fia_decode = uses_fia_decode(q_max_seq_len);
   const int64_t actual_seq_len_rows =
-      is_empty_dp_decode_rank
-          ? 0
-          : (is_target_verify ? actual_batch_size : actual_num_tokens);
-
-  CHECK_GE(params.attention.host.kv_seq_lens.size(),
-           static_cast<size_t>(actual_seq_len_rows))
-      << "kv_seq_lens host size is smaller than required graph rows";
-  CHECK_GE(params.attention.host.q_seq_lens.size(),
-           static_cast<size_t>(actual_seq_len_rows))
-      << "q_seq_lens host size is smaller than required graph rows";
+      std::ssize(params.attention.host.q_seq_lens);
+  const int64_t actual_batch_size = params.meta.num_sequences > 0
+                                        ? params.meta.num_sequences
+                                        : params.meta.actual_num_sequences;
+  const int64_t padded_batch_size = padded_num_tokens / q_max_seq_len;
   const auto& q_cu_seq_lens = params.attention.device.q_cu_seq_lens;
-  const bool has_q_cu_seq_lens = q_cu_seq_lens.defined() &&
-                                 q_cu_seq_lens.dim() > 0 &&
-                                 q_cu_seq_lens.numel() > 0;
-  const int64_t required_q_cu_seq_lens =
-      actual_seq_len_rows + (is_target_verify ? 1 : 0);
-  if (has_q_cu_seq_lens) {
-    CHECK_GE(q_cu_seq_lens.numel(), required_q_cu_seq_lens)
-        << "q_cu_seq_lens does not have enough entries for ACL graph execution";
-  }
-
-  const auto& graph = params.graph;
-  const bool use_expanded_spec_decode_attention =
-      !graph.expanded_kv_seq_lens_vec.empty();
-  CHECK(!is_target_verify || use_expanded_spec_decode_attention)
-      << "hybrid spec-verify ACL graph requires expanded decode attention "
-         "input";
-  torch::Tensor expanded_block_tables;
-  if (use_expanded_spec_decode_attention) {
-    CHECK_EQ(graph.expanded_kv_seq_lens_vec.size(),
-             static_cast<size_t>(actual_num_tokens))
-        << "expanded kv seq lens size must match validate tokens";
-    CHECK(graph.expanded_kv_seq_lens.defined())
-        << "expanded spec-verify kv seq lens must be defined";
-    CHECK_EQ(graph.expanded_kv_seq_lens.numel(),
-             static_cast<int64_t>(actual_num_tokens))
-        << "expanded kv seq lens tensor size must match validate tokens";
-    CHECK(graph.expanded_block_tables.defined())
-        << "expanded spec-verify block tables must be defined";
-    CHECK_EQ(graph.expanded_block_tables.dim(), 2)
-        << "expanded block tables must be 2D";
-    CHECK_EQ(graph.expanded_block_tables.size(/*dim=*/0),
-             static_cast<int64_t>(actual_num_tokens))
-        << "expanded block table rows must match validate tokens";
-    expanded_block_tables =
-        expanded_block_tables_for_graph(params, padded_num_tokens);
+  const bool input_has_query_start_loc =
+      q_cu_seq_lens.defined() &&
+      q_cu_seq_lens.numel() == actual_seq_len_rows + 1;
+  const bool graph_has_query_start_loc =
+      input_has_query_start_loc || is_hybrid_linear_attention_;
+  const bool has_accepted_tokens = params.num_accepted_tokens.defined();
+  CHECK_EQ(std::ssize(params.attention.host.kv_seq_lens), actual_seq_len_rows);
+  CHECK_LE(actual_seq_len_rows, padded_batch_size);
+  if (supports_mla_graph_kv_bucketing_) {
+    CHECK_LE(padded_batch_size, std::ssize(persistent_host_kv_seq_lens_));
   }
 
   // Copy data from input parameters to persistent graph tensors.
@@ -723,19 +640,17 @@ std::optional<ModelParams> GraphPersistentParam::update(
         source->numel() > 0) {
       const int64_t copy_len =
           std::min(actual_seq_len_rows, source->size(/*dim=*/0));
-      destination->slice(/*dim=*/0, /*start=*/0, /*end=*/copy_len)
-          .copy_(source->slice(/*dim=*/0, /*start=*/0, /*end=*/copy_len),
-                 /*non_blocking=*/true);
+      copy_graph_prefix(*destination, *source, copy_len);
     }
   }
-  if (is_target_verify && padded_batch_size > actual_seq_len_rows) {
+  if (q_max_seq_len > 1 && padded_batch_size > actual_seq_len_rows) {
     q_seq_lens_
         .slice(/*dim=*/0,
                /*start=*/actual_seq_len_rows,
                /*end=*/padded_batch_size)
         .fill_(q_max_seq_len);
-    q_seq_lens_.select(/*dim=*/0, padded_batch_size - 1)
-        .fill_(padding_tail_query_length);
+    kv_seq_lens_.slice(/*dim=*/0, actual_seq_len_rows, padded_batch_size)
+        .fill_(q_max_seq_len);
   }
 
   persistent_new_cache_slots_.copy_(persistent_new_cache_slots_default_,
@@ -748,11 +663,9 @@ std::optional<ModelParams> GraphPersistentParam::update(
         std::min<int64_t>(static_cast<int64_t>(actual_num_tokens),
                           params.attention.device.new_cache_slots.size(0));
     if (slot_copy_len > 0) {
-      persistent_new_cache_slots_
-          .slice(/*dim=*/0, /*start=*/0, /*end=*/slot_copy_len)
-          .copy_(params.attention.device.new_cache_slots.slice(
-                     /*dim=*/0, /*start=*/0, /*end=*/slot_copy_len),
-                 /*non_blocking=*/true);
+      copy_graph_prefix(persistent_new_cache_slots_,
+                        params.attention.device.new_cache_slots,
+                        slot_copy_len);
     }
   }
   if (!params.embedding.linear_state_ids.empty()) {
@@ -761,11 +674,9 @@ std::optional<ModelParams> GraphPersistentParam::update(
         static_cast<int64_t>(params.embedding.linear_state_ids.size()));
     if (linear_copy_len > 0) {
       if (params.embedding.linear_state_indices.defined()) {
-        persistent_linear_state_indices_
-            .slice(/*dim=*/0, /*start=*/0, /*end=*/linear_copy_len)
-            .copy_(params.embedding.linear_state_indices.slice(
-                       /*dim=*/0, /*start=*/0, /*end=*/linear_copy_len),
-                   /*non_blocking=*/true);
+        copy_graph_prefix(persistent_linear_state_indices_,
+                          params.embedding.linear_state_indices,
+                          linear_copy_len);
       } else {
         persistent_linear_state_indices_
             .slice(/*dim=*/0, /*start=*/0, /*end=*/linear_copy_len)
@@ -787,8 +698,8 @@ std::optional<ModelParams> GraphPersistentParam::update(
           params.embedding.linear_state_read_indices.defined()
               ? params.embedding.linear_state_read_indices
               : persistent_linear_state_indices_;
-      persistent_linear_state_read_indices_.narrow(0, 0, linear_copy_len)
-          .copy_(read_indices.narrow(0, 0, linear_copy_len), true);
+      copy_graph_prefix(
+          persistent_linear_state_read_indices_, read_indices, linear_copy_len);
     }
     if (padded_batch_size > actual_batch_size) {
       persistent_linear_state_read_indices_
@@ -796,23 +707,13 @@ std::optional<ModelParams> GraphPersistentParam::update(
           .fill_(kPaddingLinearStateId);
     }
   }
-  if (is_target_verify) {
-    if (params.num_accepted_tokens.defined()) {
-      persistent_num_accepted_tokens_
-          .narrow(/*dim=*/0, /*start=*/0, actual_batch_size)
-          .copy_(params.num_accepted_tokens.narrow(
-                     /*dim=*/0, /*start=*/0, actual_batch_size),
-                 /*non_blocking=*/true);
-      if (padded_batch_size > actual_batch_size) {
-        persistent_num_accepted_tokens_
-            .slice(/*dim=*/0, actual_batch_size, padded_batch_size)
-            .fill_(/*value=*/1);
-      }
-    } else {
-      persistent_num_accepted_tokens_
-          .narrow(/*dim=*/0, /*start=*/0, padded_batch_size)
-          .fill_(/*value=*/1);
-    }
+  if (has_accepted_tokens) {
+    copy_graph_prefix(persistent_num_accepted_tokens_,
+                      params.num_accepted_tokens,
+                      actual_batch_size);
+    persistent_num_accepted_tokens_
+        .slice(/*dim=*/0, actual_batch_size, padded_batch_size)
+        .fill_(/*value=*/1);
   }
 
   if (persistent_block_tables_default_.defined() &&
@@ -874,47 +775,27 @@ std::optional<ModelParams> GraphPersistentParam::update(
         .copy_(embedding, /*non_blocking=*/true);
   }
   q_cu_seq_lens_.copy_(q_cu_seq_lens_default_, /*non_blocking=*/true);
-  if (has_q_cu_seq_lens) {
-    const bool use_hybrid_query_start_loc = is_hybrid_linear_attention_;
-    if (use_hybrid_query_start_loc && !is_target_verify) {
-      q_cu_seq_lens_
-          .slice(/*dim=*/0, /*start=*/1, /*end=*/actual_seq_len_rows + 1)
-          .copy_(q_cu_seq_lens.slice(
-                     /*dim=*/0, /*start=*/0, /*end=*/actual_seq_len_rows),
-                 /*non_blocking=*/true);
-    } else {
-      q_cu_seq_lens_
-          .slice(/*dim=*/0,
-                 /*start=*/0,
-                 /*end=*/required_q_cu_seq_lens)
-          .copy_(q_cu_seq_lens.slice(
-                     /*dim=*/0, /*start=*/0, /*end=*/required_q_cu_seq_lens),
-                 /*non_blocking=*/true);
-    }
+  if (q_cu_seq_lens.defined() && q_cu_seq_lens.numel() > 0) {
+    const int64_t query_offset_count =
+        actual_seq_len_rows + input_has_query_start_loc;
+    const int64_t start =
+        graph_has_query_start_loc && !input_has_query_start_loc;
+    q_cu_seq_lens_.narrow(/*dim=*/0, start, query_offset_count)
+        .copy_(q_cu_seq_lens.narrow(/*dim=*/0, /*start=*/0, query_offset_count),
+               /*non_blocking=*/true);
     if (padded_batch_size > actual_seq_len_rows) {
-      int32_t offset =
-          is_empty_dp_decode_rank ? 0 : static_cast<int32_t>(actual_num_tokens);
-      std::vector<int32_t> padded_q_cu_seq_lens;
-      padded_q_cu_seq_lens.reserve(padded_batch_size - actual_seq_len_rows);
-      const int32_t padding_q_len = is_target_verify ? q_max_seq_len : 1;
-      for (int64_t i = actual_seq_len_rows; i < padded_batch_size; ++i) {
-        offset += padding_q_len;
-        padded_q_cu_seq_lens.emplace_back(offset);
-      }
-      const int64_t padding_start =
-          actual_seq_len_rows + (use_hybrid_query_start_loc ? 1 : 0);
-      const int64_t padding_end =
-          padded_batch_size + (use_hybrid_query_start_loc ? 1 : 0);
-      q_cu_seq_lens_
-          .slice(/*dim=*/0,
-                 /*start=*/padding_start,
-                 /*end=*/padding_end)
-          .copy_(torch::tensor(padded_q_cu_seq_lens, torch::kInt).to(device_),
-                 /*non_blocking=*/true);
+      auto padded_offsets = q_cu_seq_lens_.narrow(
+          /*dim=*/0,
+          actual_seq_len_rows + graph_has_query_start_loc,
+          padded_batch_size - actual_seq_len_rows);
+      torch::arange_out(padded_offsets,
+                        (actual_seq_len_rows + 1) * q_max_seq_len,
+                        (padded_batch_size + 1) * q_max_seq_len,
+                        q_max_seq_len);
     }
   }
 
-  if (is_hybrid_linear_attention_ && !is_target_verify) {
+  if (is_hybrid_linear_attention_ && q_max_seq_len == 1 && !use_fia_decode) {
     const auto& kv_seq_lens = params.attention.device.kv_seq_lens;
     const int64_t num_decode_tokens = kv_seq_lens.size(/*dim=*/0);
     const int64_t max_mask_kv_len = persistent_mask_.size(/*dim=*/1);
@@ -947,86 +828,41 @@ std::optional<ModelParams> GraphPersistentParam::update(
                /*non_blocking=*/true);
   }
 
-  std::vector<int32_t> padded_kv_seq_lens_vec(
-      static_cast<size_t>(padded_batch_size), 1);
-  std::vector<int32_t> padded_q_seq_lens_vec(
-      static_cast<size_t>(padded_batch_size),
-      is_target_verify ? q_max_seq_len : 1);
-  for (int64_t i = 0; i < actual_seq_len_rows; ++i) {
-    padded_kv_seq_lens_vec[static_cast<size_t>(i)] =
-        params.attention.host.kv_seq_lens[static_cast<size_t>(i)];
-    padded_q_seq_lens_vec[static_cast<size_t>(i)] =
-        params.attention.host.q_seq_lens[static_cast<size_t>(i)];
-  }
-  if (padded_batch_size > actual_seq_len_rows) {
-    padded_q_seq_lens_vec.back() = padding_tail_query_length;
-  }
-  std::vector<int32_t> expanded_kv_seq_lens_vec;
-  if (use_expanded_spec_decode_attention) {
-    expanded_kv_seq_lens_vec = graph.expanded_kv_seq_lens_vec;
-    expanded_kv_seq_lens_
-        .slice(/*dim=*/0, /*start=*/0, /*end=*/actual_num_tokens)
-        .copy_(graph.expanded_kv_seq_lens, /*non_blocking=*/true);
-    if (padded_num_tokens > actual_num_tokens) {
-      expanded_kv_seq_lens_vec.resize(padded_num_tokens, /*value=*/1);
-      expanded_kv_seq_lens_
-          .slice(/*dim=*/0,
-                 /*start=*/actual_num_tokens,
-                 /*end=*/padded_num_tokens)
-          .fill_(/*value=*/1);
-    }
-    expanded_block_tables.zero_();
-    expanded_block_tables
-        .slice(/*dim=*/0, /*start=*/0, /*end=*/actual_num_tokens)
-        .slice(
-            /*dim=*/1, /*start=*/0, graph.expanded_block_tables.size(/*dim=*/1))
-        .copy_(graph.expanded_block_tables, /*non_blocking=*/true);
-  }
+  const auto& host_lengths = params.attention.host;
   if (supports_mla_graph_kv_bucketing_) {
-    CHECK_LE(static_cast<size_t>(padded_batch_size),
-             persistent_host_kv_seq_lens_.size())
-        << "padded_batch_size exceeds persistent host seq lens capacity";
-    std::copy(padded_kv_seq_lens_vec.begin(),
-              padded_kv_seq_lens_vec.end(),
-              persistent_host_kv_seq_lens_.begin());
-    std::copy(padded_q_seq_lens_vec.begin(),
-              padded_q_seq_lens_vec.end(),
-              persistent_host_q_seq_lens_.begin());
+    const auto update_host_lengths = [&](const std::vector<int32_t>& source,
+                                         std::vector<int32_t>& destination) {
+      const auto end =
+          std::copy(source.begin(), source.end(), destination.begin());
+      std::fill(end, destination.begin() + padded_batch_size, q_max_seq_len);
+    };
+    update_host_lengths(host_lengths.kv_seq_lens, persistent_host_kv_seq_lens_);
+    update_host_lengths(host_lengths.q_seq_lens, persistent_host_q_seq_lens_);
   }
 
   if (tiling_data_.defined() && update_paged_attention_plan &&
-      k_cache.defined() && v_cache.defined() && k_cache.numel() > 0 &&
-      v_cache.numel() > 0) {
-    const torch::Tensor block_tables =
-        use_expanded_spec_decode_attention
-            ? expanded_block_tables
-            : persistent_block_tables_.slice(
-                  /*dim=*/0, /*start=*/0, /*end=*/padded_batch_size);
-    const auto& host_kv_seq_lens = use_expanded_spec_decode_attention
-                                       ? expanded_kv_seq_lens_vec
-                                       : padded_kv_seq_lens_vec;
-    const auto& kv_seq_lens = use_expanded_spec_decode_attention
-                                  ? expanded_kv_seq_lens_
-                                  : kv_seq_lens_;
+      !use_fia_decode && k_cache.defined() && v_cache.defined() &&
+      k_cache.numel() > 0 && v_cache.numel() > 0) {
+    std::vector<int32_t> padded_lengths(padded_batch_size, q_max_seq_len);
+    std::copy(host_lengths.kv_seq_lens.begin(),
+              host_lengths.kv_seq_lens.end(),
+              padded_lengths.begin());
     std::lock_guard<std::mutex> lock(paged_attention_plan_mutex_);
     plan_paged_attention_tiling(
         k_cache,
         v_cache,
-        block_tables,
-        kv_seq_lens.slice(
-            /*dim=*/0,
-            /*start=*/0,
-            /*end=*/static_cast<int64_t>(host_kv_seq_lens.size())),
-        host_kv_seq_lens,
-        padded_num_tokens,
-        use_expanded_spec_decode_attention);
+        persistent_block_tables_.narrow(
+            /*dim=*/0, /*start=*/0, padded_batch_size),
+        kv_seq_lens_.narrow(/*dim=*/0, /*start=*/0, padded_batch_size),
+        padded_lengths,
+        padded_num_tokens);
   }
 
   // Update persistent dp/cp ep padding buffers. For capture this ensures
   // stable device addresses are recorded by the graph; for replay this
   // refreshes the data at those same addresses before graph_.replay().
   const int32_t dp_layout_size =
-      !is_target_verify && params.parallel.dp_global_token_nums.size() > 1
+      q_max_seq_len == 1 && params.parallel.dp_global_token_nums.size() > 1
           ? std::max<int32_t>(options_.dp_size(), 1)
           : 1;
   update_persistent_dp_ep_padding(
@@ -1068,13 +904,13 @@ std::optional<ModelParams> GraphPersistentParam::update(
     graph_params->attention.device.q_seq_lens =
         q_seq_lens_.slice(/*dim=*/0, /*start=*/0, /*end=*/padded_batch_size);
     graph_params->meta.actual_num_sequences =
-        is_empty_dp_decode_rank ? 0 : static_cast<int32_t>(actual_num_tokens);
+        static_cast<int32_t>(actual_seq_len_rows);
     if (supports_mla_graph_kv_bucketing_) {
       std::vector<int32_t> capture_host_kv_seq_lens_vec =
           persistent_host_kv_seq_lens_;
       std::vector<int32_t> capture_host_q_seq_lens_vec =
           persistent_host_q_seq_lens_;
-      const bool use_mla_capture_host_lens = for_capture && !is_target_verify;
+      const bool use_mla_capture_host_lens = for_capture && q_max_seq_len == 1;
       if (use_mla_capture_host_lens) {
         const int32_t capture_kv_seq_len =
             get_mla_capture_kv_seq_len_bucket(params, options_);
@@ -1115,11 +951,12 @@ std::optional<ModelParams> GraphPersistentParam::update(
                                      : persistent_host_q_seq_lens_)
               .data();
     } else {
-      graph_params->attention.host.kv_seq_lens = padded_kv_seq_lens_vec;
-      graph_params->attention.host.q_seq_lens = padded_q_seq_lens_vec;
+      graph_params->attention.host.kv_seq_lens.resize(padded_batch_size,
+                                                      q_max_seq_len);
+      graph_params->attention.host.q_seq_lens.resize(padded_batch_size,
+                                                     q_max_seq_len);
     }
     graph_params->meta.num_sequences = static_cast<int32_t>(padded_batch_size);
-    graph_params->meta.batch_forward_type = params.meta.batch_forward_type;
     graph_params->enable_graph = true;
     if (graph_params->parallel.dp_global_token_nums.size() > 1) {
       graph_params->parallel.dp_global_token_nums = std::vector<int32_t>(
@@ -1158,60 +995,30 @@ std::optional<ModelParams> GraphPersistentParam::update(
       graph_params->linear_state_validity_mask.resize(
           static_cast<size_t>(padded_batch_size), 0);
     }
-    if (!params.attention.host.kpool_query_lens.empty()) {
-      graph_params->attention.host.kpool_query_lens =
-          params.attention.host.kpool_query_lens;
-      int64_t covered_tokens =
-          std::accumulate(graph_params->attention.host.kpool_query_lens.begin(),
-                          graph_params->attention.host.kpool_query_lens.end(),
-                          int64_t{0});
-      CHECK_EQ(covered_tokens, actual_num_tokens)
-          << "KPool query spans must cover every graph input token";
-      while (covered_tokens < padded_num_tokens) {
-        const int32_t padding_span = static_cast<int32_t>(std::min<int64_t>(
-            q_max_seq_len, padded_num_tokens - covered_tokens));
-        graph_params->attention.host.kpool_query_lens.emplace_back(
-            padding_span);
-        covered_tokens += padding_span;
-      }
-      CHECK_EQ(graph_params->attention.host.kpool_query_lens.size(),
-               static_cast<size_t>(padded_batch_size))
-          << "KPool graph spans must align with padded state rows";
+    if (auto mask = grouped_decode_masks_.find(q_max_seq_len);
+        mask != grouped_decode_masks_.end()) {
+      graph_params->graph.paged_attention_mask = mask->second;
     }
-
-    // Keep the capture contract aligned with replay: the expanded decoder does
-    // not consume graph.attn_mask, so do not capture a stale persistent mask.
-    if (is_target_verify) {
-      graph_params->graph.attn_mask = torch::Tensor();
-    } else if (is_hybrid_linear_attention_) {
+    if (is_hybrid_linear_attention_ && q_max_seq_len == 1) {
       graph_params->graph.attn_mask = persistent_mask_.slice(
           /*dim=*/0, /*start=*/0, /*end=*/padded_num_tokens);
     }
-    graph_params->graph.tiling_data = tiling_data_;
+    graph_params->graph.tiling_data =
+        use_fia_decode ? torch::Tensor() : tiling_data_;
     // Set persistent embedding if available
     if (params.embedding.input_embedding.defined()) {
       graph_params->embedding.input_embedding = persistent_embedding_.slice(
           /*dim=*/0, /*start=*/0, /*end=*/padded_num_tokens);
     }
-    if (is_target_verify) {
+    if (has_accepted_tokens) {
       graph_params->num_accepted_tokens = persistent_num_accepted_tokens_.slice(
           /*dim=*/0, /*start=*/0, /*end=*/padded_batch_size);
-    }
-    if (use_expanded_spec_decode_attention) {
-      graph_params->graph.expanded_kv_seq_lens = expanded_kv_seq_lens_.slice(
-          /*dim=*/0, /*start=*/0, /*end=*/padded_num_tokens);
-      graph_params->graph.expanded_block_tables = expanded_block_tables;
-      graph_params->graph.expanded_kv_seq_lens_vec =
-          std::move(expanded_kv_seq_lens_vec);
-      layer::ExpandedDecodeMetadataBuilder::populate_expanded_layout(
-          *graph_params, options_.block_size());
-      graph_params->graph.expanded_tiling_data = tiling_data_;
     }
     if (q_cu_seq_lens.defined()) {
       graph_params->attention.device.q_cu_seq_lens = q_cu_seq_lens_.slice(
           /*dim=*/0,
           /*start=*/0,
-          /*end=*/padded_batch_size + (is_hybrid_linear_attention_ ? 1 : 0));
+          /*end=*/padded_batch_size + graph_has_query_start_loc);
     }
 
     // Replace dp/cp ep padding with slices of persistent buffers so that
@@ -1233,23 +1040,23 @@ std::optional<ModelParams> GraphPersistentParam::update(
     }
 
     auto& qsl = graph_params->parallel.query_start_loc;
-    qsl.clear();
-    qsl.reserve(static_cast<size_t>(padded_batch_size) + 1);
-    qsl.emplace_back(0);
-    for (int64_t i = 0; i < padded_batch_size; ++i) {
-      qsl.emplace_back(qsl.back() +
-                       padded_q_seq_lens_vec[static_cast<size_t>(i)]);
+    qsl.reserve(padded_batch_size + 1);
+    util::fill_query_start_loc(qsl, Slice<int32_t>(host_lengths.q_seq_lens));
+    for (int64_t i = actual_seq_len_rows; i < padded_batch_size; ++i) {
+      qsl.emplace_back(qsl.back() + q_max_seq_len);
     }
 
-    if (is_target_verify) {
+    if (graph_has_query_start_loc) {
+      graph_params->attention.host.q_cu_seq_lens.assign(qsl.begin(), qsl.end());
+    }
+    if (has_accepted_tokens) {
       if (!params.num_accepted_tokens_host.empty()) {
         const int64_t copy_size = std::min<int64_t>(
             actual_batch_size, params.num_accepted_tokens_host.size());
         graph_params->num_accepted_tokens_host.assign(
             params.num_accepted_tokens_host.begin(),
             params.num_accepted_tokens_host.begin() + copy_size);
-      } else if (params.num_accepted_tokens.defined() &&
-                 actual_batch_size > 0) {
+      } else if (actual_batch_size > 0) {
         torch::Tensor nat_host = params.num_accepted_tokens.to(torch::kCPU)
                                      .to(torch::kLong)
                                      .contiguous();
@@ -1265,6 +1072,17 @@ std::optional<ModelParams> GraphPersistentParam::update(
     return graph_params;
   }
   return std::nullopt;
+}
+
+bool GraphPersistentParam::uses_fia_decode(int32_t query_width) const {
+  constexpr int64_t kMaxAtbGroupedPageElements = 128 * 128;
+  constexpr int64_t kMaxAtbGroupedHeadDim = 256;
+  const int64_t head_dim = args_.head_dim();
+  return supports_fia_decode_ &&
+         (options_.enable_fia_decode() ||
+          (query_width > 1 &&
+           (head_dim > kMaxAtbGroupedHeadDim ||
+            options_.block_size() * head_dim > kMaxAtbGroupedPageElements)));
 }
 
 void GraphPersistentParam::initialize_paged_attention_plan_context(
@@ -1322,7 +1140,11 @@ void GraphPersistentParam::initialize_paged_attention_plan_context(
   status = atb::CreateOperation(pa_op_param, &custom_pa_op_for_plan_);
   CHECK_EQ(status, atb::NO_ERROR)
       << "Failed to create custom paged attention operation";
-  CHECK_NE(custom_pa_op_for_plan_, nullptr) << "custom_pa_op_for_plan_ is null";
+  pa_op_param.maskType = atb::infer::PagedAttentionParam::MASK_TYPE_SPEC;
+  pa_op_param.calcType = atb::infer::PagedAttentionParam::CALC_TYPE_SPEC;
+  status = atb::CreateOperation(pa_op_param, &grouped_pa_op_for_plan_);
+  CHECK_EQ(status, atb::NO_ERROR)
+      << "Failed to create grouped paged attention operation for tiling";
 }
 
 namespace {
@@ -1518,32 +1340,32 @@ void parse_pa_host_tiling_buffer(const uint8_t* host_tiling_buffer,
 }  // namespace
 
 std::optional<PagedAttentionPlanDescriptor>
-GraphPersistentParam::classify_spec_verify_paged_attention_plan(
-    int64_t num_tokens,
-    const torch::Tensor& k_cache,
-    const torch::Tensor& v_cache,
-    const ModelParams& params) {
-  if (params.graph.expanded_kv_seq_lens_vec.empty() ||
-      !params.graph.expanded_kv_seq_lens.defined() ||
-      !params.graph.expanded_block_tables.defined() || !k_cache.defined() ||
-      !v_cache.defined() || k_cache.numel() == 0 || v_cache.numel() == 0) {
+GraphPersistentParam::classify_paged_decode_plan(const torch::Tensor& k_cache,
+                                                 const torch::Tensor& v_cache,
+                                                 const ModelParams& params) {
+  if (grouped_pa_op_for_plan_ == nullptr || !k_cache.defined() ||
+      !v_cache.defined() ||
+      !kernel::npu::is_custom_paged_attention_block_size_aligned(
+          options_.block_size())) {
     return std::nullopt;
   }
-  const int64_t num_rows = params.graph.expanded_kv_seq_lens.numel();
-  if (num_rows != std::ssize(params.graph.expanded_kv_seq_lens_vec)) {
+  const auto& host_lengths = params.attention.host.kv_seq_lens;
+  const auto& device_lengths = params.attention.device.kv_seq_lens;
+  const int64_t requests = std::ssize(host_lengths);
+  if (requests == 0) {
     return std::nullopt;
   }
 
   std::lock_guard<std::mutex> lock(paged_attention_plan_mutex_);
-  plan_paged_attention_tiling(k_cache,
-                              v_cache,
-                              params.graph.expanded_block_tables,
-                              params.graph.expanded_kv_seq_lens,
-                              params.graph.expanded_kv_seq_lens_vec,
-                              num_tokens,
-                              /*expanded_decode=*/true,
-                              /*copy_to_device=*/false);
-  return paged_attention_plan_descriptor(num_rows);
+  plan_paged_attention_tiling(
+      k_cache,
+      v_cache,
+      persistent_block_tables_.narrow(/*dim=*/0, /*start=*/0, requests),
+      device_lengths,
+      host_lengths,
+      params.graph.input_tokens_override.numel(),
+      /*copy_to_device=*/false);
+  return paged_attention_plan_descriptor(requests);
 }
 
 std::optional<PagedAttentionPlanDescriptor>
@@ -1566,9 +1388,10 @@ GraphPersistentParam::paged_attention_plan_descriptor(int64_t num_rows) const {
        ++i) {
     const bool dynamic_kv_length =
         i == layout->max_kv_seq_len_offset ||
-        i == layout->kv_split_length_offset ||
         (i >= layout->row_kv_seq_len_offset &&
-         (i - layout->row_kv_seq_len_offset) % layout->row_stride_words == 0);
+         (i - layout->row_kv_seq_len_offset) % layout->row_stride_words == 0) ||
+        (i >= layout->request_mask_word_idx_ &&
+         (i - layout->request_mask_word_idx_) % layout->row_stride_words == 0);
     if (dynamic_kv_length) {
       descriptor.normalized_tiling[static_cast<size_t>(i)] = 0;
     }
@@ -1583,8 +1406,9 @@ void GraphPersistentParam::plan_paged_attention_tiling(
     const torch::Tensor& kv_seq_lens,
     const std::vector<int32_t>& host_kv_seq_lens,
     int64_t num_tokens,
-    bool expanded_decode,
     bool copy_to_device) {
+  const int64_t num_requests = std::ssize(host_kv_seq_lens);
+  const int64_t query_width = num_tokens / num_requests;
   atb::Tensor atb_k_cache = atb::at_tensor_to_atb_tensor(k_cache);
   atb::Tensor atb_v_cache = atb::at_tensor_to_atb_tensor(v_cache);
   atb::Tensor atb_block_tables = atb::at_tensor_to_atb_tensor(block_tables);
@@ -1609,49 +1433,72 @@ void GraphPersistentParam::plan_paged_attention_tiling(
                        static_cast<uint64_t>(num_head_) *
                        static_cast<uint64_t>(head_dim_) * sizeof(uint16_t);
 
-  atb::VariantPack custom_variantPack;
-  if (is_hybrid_linear_attention_) {
-    atb::Tensor atb_mask = atb::at_tensor_to_atb_tensor(persistent_mask_);
-    custom_variantPack.inTensors = {atb_query,
-                                    atb_k_cache,
-                                    atb_v_cache,
-                                    atb_block_tables,
-                                    atb_context_lens,
-                                    atb_mask,
-                                    atb_tiling_data};
+  atb::VariantPack variant;
+  variant.inTensors = {
+      atb_query, atb_k_cache, atb_v_cache, atb_block_tables, atb_context_lens};
+  variant.outTensors = {atb_query};
+  atb::Operation* operation = custom_pa_op_for_plan_;
+  torch::Tensor host_q_lengths;
+  if (query_width > 1) {
+    operation = grouped_pa_op_for_plan_;
+    auto [it, inserted] = grouped_decode_masks_.try_emplace(query_width);
+    if (inserted) {
+      const int64_t capacity = util::ceil_div(args_.max_position_embeddings(),
+                                              k_cache.size(/*dim=*/1)) *
+                               k_cache.size(/*dim=*/1);
+      const auto index_options =
+          k_cache.options().dtype(/*dtype=*/torch::kInt32);
+      const auto columns = torch::arange(capacity, index_options);
+      const auto boundary = torch::arange(
+          capacity - query_width + 1, capacity + 1, index_options);
+      it->second = torch::zeros({query_width, capacity}, k_cache.options())
+                       .masked_fill_(columns >= boundary.unsqueeze(/*dim=*/1),
+                                     /*value=*/-9984.0f);
+    }
+    variant.inTensors.push_back(atb::at_tensor_to_atb_tensor(it->second));
+    variant.inTensors.push_back(atb_tiling_data);
+    host_q_lengths = torch::full(
+        {num_requests}, query_width, torch::dtype(/*dtype=*/torch::kInt32));
+    variant.inTensors.push_back(atb::at_tensor_to_atb_tensor(host_q_lengths));
   } else {
-    custom_variantPack.inTensors = {atb_query,
-                                    atb_k_cache,
-                                    atb_v_cache,
-                                    atb_block_tables,
-                                    atb_context_lens,
-                                    atb_tiling_data};
+    if (is_hybrid_linear_attention_) {
+      variant.inTensors.push_back(
+          atb::at_tensor_to_atb_tensor(persistent_mask_));
+    }
+    variant.inTensors.push_back(atb_tiling_data);
   }
-  custom_variantPack.outTensors.push_back(atb_query);
 
-  uint64_t custom_workspace_size = 0;
-  atb::Status status = custom_pa_op_for_plan_->Setup(
-      custom_variantPack, custom_workspace_size, context_for_plan_);
+  uint64_t workspace_size = 0;
+  const atb::Status status =
+      operation->Setup(variant, workspace_size, context_for_plan_);
   CHECK_EQ(status, atb::NO_ERROR)
       << "Failed to setup custom paged attention operation for tiling";
-  paged_attention_plan_workspace_size_ = custom_workspace_size;
+  paged_attention_plan_workspace_size_ = workspace_size;
 
   atb::customize::TilingBufferInfo tiling_buffer_info =
       atb::customize::GetHostTilingBufferFromCustomPagedAttentionOperation(
-          custom_pa_op_for_plan_);
-
-  CHECK_NE(tiling_buffer_info.tilingBuffer, nullptr)
-      << "Tiling buffer is null after setup";
-  CHECK_GT(tiling_buffer_info.tilingBufferSize, 0)
-      << "Tiling buffer size is zero";
-
-  if (expanded_decode) {
+          operation);
+  CHECK(tiling_buffer_info.tilingBuffer);
+  CHECK_GT(tiling_buffer_info.tilingBufferSize, 0);
+  if (query_width > 1) {
     const size_t word_count =
         static_cast<size_t>(tiling_buffer_info.tilingBufferSize) /
         sizeof(uint32_t);
-    const auto* words =
-        reinterpret_cast<const uint32_t*>(tiling_buffer_info.tilingBuffer);
+    auto* words = reinterpret_cast<uint32_t*>(tiling_buffer_info.tilingBuffer);
     paged_attention_tiling_template_.assign(words, words + word_count);
+    const auto layout = kernel::npu::parse_custom_paged_attention_tiling_layout(
+        paged_attention_tiling_template_);
+    CHECK(layout && kernel::npu::paged_attention_tiling_required_words(
+                        *layout, num_requests))
+        << "Invalid grouped paged attention tiling layout";
+    const int64_t capacity = words[layout->mask_capacity_word_idx_];
+    for (int64_t request = 0; request < num_requests; ++request) {
+      words[layout->request_mask_high_word_idx_ +
+            request * layout->row_stride_words] = 0;
+      words[layout->request_mask_word_idx_ +
+            request * layout->row_stride_words] =
+          capacity - host_kv_seq_lens[request];
+    }
   }
 
   if (VLOG_IS_ON(kGraphExecutorLogVerboseLevel)) {

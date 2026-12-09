@@ -37,7 +37,7 @@ from xllm.python.kernels_npu.triton.dcp_packed_a2a import (
     pack_dcp_output_lse,
     packed_send_shape,
 )
-from xllm.python.model_executor.forward_context import get_execution_buffer, get_execution_context
+from xllm.python.model_executor.forward_context import get_execution_buffer, get_execution_context, in_acl_graph
 
 if TYPE_CHECKING:
     from xllm.python.layers.attention import Attention
@@ -103,7 +103,7 @@ class DenseDcpAttentionBackend(NpuPagedAttentionBackend):
         value = v.view(num_tokens, self.num_kv_heads, self.head_dim).contiguous()
 
         query_gather: AllGatherContext | None = None
-        if dcp_metadata.is_chunked_prefill or not dcp_metadata.is_prefill:
+        if dcp_metadata.merge_current_chunk or not dcp_metadata.is_prefill:
             query_gather = start_all_gather(query, dim=1, group=self._dcp_group)
 
         reshape_paged_cache(
@@ -122,7 +122,7 @@ class DenseDcpAttentionBackend(NpuPagedAttentionBackend):
 
         gathered_query = finish_all_gather(query_gather)
         current_output = current_lse = None
-        if dcp_metadata.is_chunked_prefill:
+        if dcp_metadata.merge_current_chunk:
             current_output, current_lse = self._run_current_chunk_attention(gathered_query, key, value, dcp_metadata)
             local_head_start = self._dcp_group.rank() * self.num_heads
             local_head_end = local_head_start + self.num_heads
@@ -132,10 +132,10 @@ class DenseDcpAttentionBackend(NpuPagedAttentionBackend):
                 num_tokens,
                 self.num_heads * self._dcp_group.size(),
             )[:, local_head_start:local_head_end]
-            if not dcp_metadata.has_context:
+            if not dcp_metadata.has_context and not in_acl_graph():
                 return current_output.reshape(num_tokens, self.num_heads * self.head_dim)
 
-        if dcp_metadata.has_local_context or not dcp_metadata.is_chunked_prefill:
+        if dcp_metadata.has_local_context or not dcp_metadata.merge_current_chunk or in_acl_graph():
             context_output, context_lse = self._fia.run(
                 gathered_query,
                 key_cache,
@@ -212,5 +212,5 @@ class DenseDcpAttentionBackend(NpuPagedAttentionBackend):
             scale=self.scale,
             input_layout="TND",
             num_key_value_heads=self.num_kv_heads,
-            softmax_lse_flag=metadata.is_chunked_prefill,
+            softmax_lse_flag=metadata.merge_current_chunk,
         )

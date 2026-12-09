@@ -57,21 +57,14 @@ def _get_graph_pool() -> tuple[int, int]:
 @dataclass(slots=True)
 class StaticGraphAttentionMetadata:
     slot_mapping: torch.Tensor
-    paged_kv_indptr: torch.Tensor
-    paged_kv_indices: torch.Tensor
-    paged_kv_last_page_len: torch.Tensor
-    qo_indptr: torch.Tensor | None = None
     q_cu_seq_lens: torch.Tensor | None = None
     q_cu_seq_lens_host_values: list[int] | None = None
-    kv_cu_seq_lens: torch.Tensor | None = None
     kv_seq_lens_host: torch.Tensor | None = None
     kv_seq_lens_host_values: list[int] | None = None
     fia_workspace_kv_length: int | None = None
     fixed_graph_kv_bound: bool = False
     q_seq_lens_host: torch.Tensor | None = None
     new_cache_slots_host_values: list[int] | None = None
-    paged_kv_indptr_host: torch.Tensor | None = None
-    paged_kv_last_page_len_host: torch.Tensor | None = None
     block_table: torch.Tensor | None = None
     shared_full_block_table: torch.Tensor | None = None
     shared_full_slot_mapping: torch.Tensor | None = None
@@ -86,8 +79,6 @@ class StaticGraphAttentionMetadata:
     dp_execution_token_counts: Sequence[int] = ()
     dp_is_decode: tuple[int, ...] = ()
     q_seq_lens: torch.Tensor | None = None
-    kpool_query_lens: tuple[int, ...] = ()
-    kpool_query_lens_device: torch.Tensor | None = None
     is_prefill: bool = False
     is_chunked_prefill: bool = False
     mega_moe_token_mask: torch.Tensor | None = None

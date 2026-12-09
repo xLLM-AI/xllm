@@ -135,13 +135,14 @@ torch::Tensor MiniMaxM2AttentionImpl::forward(
   if (position_ids.dim() == 2) {
     position_ids = position_ids[0];
   }
-  rotary_emb_->forward(
-      q_heads,
-      k_heads,
-      position_ids,
-      attn_metadata.q_cu_seq_lens,
-      attn_metadata.max_query_len(),
-      attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill());
+  rotary_emb_->forward(q_heads,
+                       k_heads,
+                       position_ids,
+                       attn_metadata.q_cu_seq_lens,
+                       attn_metadata.max_query_len(),
+                       attn_metadata.is_prefill() ||
+                           attn_metadata.is_chunked_prefill() ||
+                           attn_metadata.max_query_len() > 1);
 
   torch::Tensor q_flat = q_heads.reshape({num_tokens, q_size_}).contiguous();
   torch::Tensor k_flat = k_heads.reshape({num_tokens, kv_size_}).contiguous();

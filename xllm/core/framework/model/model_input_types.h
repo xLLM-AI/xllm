@@ -82,7 +82,6 @@ class AttentionMetadata;
 }  // namespace layer
 
 struct AttentionHostInput final {
-  std::vector<int32_t> kpool_query_lens;
   std::vector<int32_t> q_seq_lens;
   std::vector<int32_t> q_cu_seq_lens;
   std::vector<int32_t> kv_seq_lens;
@@ -454,16 +453,12 @@ class GraphInput final {
  public:
   torch::Tensor attn_mask;
   torch::Tensor tiling_data;
+#if defined(USE_NPU)
+  torch::Tensor paged_attention_mask;
+#endif
 #if defined(USE_DCU)
   bool use_dense_flash_attention = false;
 #endif
-  torch::Tensor expanded_kv_seq_lens;
-  torch::Tensor expanded_block_tables;
-  torch::Tensor expanded_paged_kv_indptr;
-  torch::Tensor expanded_paged_kv_indices;
-  torch::Tensor expanded_paged_kv_last_page_len;
-  torch::Tensor expanded_tiling_data;
-  std::vector<int32_t> expanded_kv_seq_lens_vec;
 #if defined(USE_NPU)
   std::shared_ptr<npu::AclGraphTaskUpdateContext> acl_graph_task_update_context;
 #endif
@@ -473,19 +468,13 @@ class GraphInput final {
     GraphInput out;
     out.attn_mask = safe_to(attn_mask, device, true);
     out.tiling_data = safe_to(tiling_data, device, true);
+#if defined(USE_NPU)
+    out.paged_attention_mask =
+        safe_to(paged_attention_mask, device, /*non_blocking=*/true);
+#endif
 #if defined(USE_DCU)
     out.use_dense_flash_attention = use_dense_flash_attention;
 #endif
-    out.expanded_kv_seq_lens = safe_to(expanded_kv_seq_lens, device, true);
-    out.expanded_block_tables = safe_to(expanded_block_tables, device, true);
-    out.expanded_paged_kv_indptr =
-        safe_to(expanded_paged_kv_indptr, device, true);
-    out.expanded_paged_kv_indices =
-        safe_to(expanded_paged_kv_indices, device, true);
-    out.expanded_paged_kv_last_page_len =
-        safe_to(expanded_paged_kv_last_page_len, device, true);
-    out.expanded_tiling_data = safe_to(expanded_tiling_data, device, true);
-    out.expanded_kv_seq_lens_vec = expanded_kv_seq_lens_vec;
 #if defined(USE_NPU)
     out.acl_graph_task_update_context = acl_graph_task_update_context;
 #endif

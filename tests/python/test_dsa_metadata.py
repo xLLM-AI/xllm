@@ -173,8 +173,7 @@ def test_build_token_group_slot_commits_at_later_boundary() -> None:
     assert dsa.slot_mappings[1][0].tolist() == [20 * 128 + 32]
 
 
-def test_build_swa_group_uses_scheduler_resolved_slots_for_expanded_decode() -> None:
-    """Expanded MTP decode preserves the scheduler's ring-buffer slot order."""
+def test_build_swa_group_uses_scheduler_resolved_slots_for_verify() -> None:
     builder, _, _ = _make_builder()
     swa_bt = torch.tensor([[10], [11]], dtype=torch.int32)
     token4_bt = torch.tensor([[20], [21]], dtype=torch.int32)

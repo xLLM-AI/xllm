@@ -41,16 +41,7 @@ SHARED_FULL_INDICES_OUT_OPERATION = Operation(
 UPDATE_DECODE_GRAPH_METADATA_CONTRACT = OpContract(
     "update_decode_graph_metadata",
     1,
-    (
-        "dst_tokens",
-        "dst_positions",
-        "dst_slot_mapping",
-        "dst_kv_seq_lens",
-        "dst_kv_seq_lens_delta",
-        "dst_paged_kv_indptr",
-        "dst_paged_kv_indices",
-        "dst_paged_kv_last_page_len",
-    ),
+    ("dst_tokens", "dst_positions", "dst_slot_mapping", "dst_kv_seq_lens"),
     True,
     "decode_metadata",
 )
@@ -149,41 +140,13 @@ def update_decode_graph_metadata(
     positions: torch.Tensor,
     slot_mapping: torch.Tensor,
     kv_seq_lens: torch.Tensor,
-    paged_kv_indptr: torch.Tensor,
-    paged_kv_indices: torch.Tensor,
-    paged_kv_last_page_len: torch.Tensor,
     dst_tokens: torch.Tensor,
     dst_positions: torch.Tensor,
     dst_slot_mapping: torch.Tensor,
     dst_kv_seq_lens: torch.Tensor,
-    dst_kv_seq_lens_delta: torch.Tensor,
-    dst_paged_kv_indptr: torch.Tensor,
-    dst_paged_kv_indices: torch.Tensor,
-    dst_paged_kv_last_page_len: torch.Tensor,
-    padded_num_tokens: int,
 ) -> torch.Tensor:
-    """Refresh static decode input buffers and return the original dst_tokens.
-
-    Padding writes zero tokens and positions, slot -1 and last-page length 1.
-    Cumulative lengths and CSR indptr repeat terminal values over padded rows.
-    """
     return UPDATE_DECODE_GRAPH_METADATA_OPERATION.get_prepared().function(
-        tokens,
-        positions,
-        slot_mapping,
-        kv_seq_lens,
-        paged_kv_indptr,
-        paged_kv_indices,
-        paged_kv_last_page_len,
-        dst_tokens,
-        dst_positions,
-        dst_slot_mapping,
-        dst_kv_seq_lens,
-        dst_kv_seq_lens_delta,
-        dst_paged_kv_indptr,
-        dst_paged_kv_indices,
-        dst_paged_kv_last_page_len,
-        padded_num_tokens,
+        tokens, positions, slot_mapping, kv_seq_lens, dst_tokens, dst_positions, dst_slot_mapping, dst_kv_seq_lens
     )
 
 

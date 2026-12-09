@@ -1001,10 +1001,10 @@ TEST_P(HybridSpecVerifyPaddingTest, MetadataCoversBucketPadding) {
   constexpr int64_t kNumSequences = 4;
   const int32_t kSpecWidth = GetParam();
   const int64_t kActualNumTokens = kNumSequences * kSpecWidth;
-  const int64_t kBucketNumTokens =
+  const int64_t token_bucket =
       runtime::get_decode_graph_token_bucket(kActualNumTokens, false);
-  const int64_t kMetadataRows =
-      (kBucketNumTokens + kSpecWidth - 1) / kSpecWidth;
+  const int64_t kMetadataRows = (token_bucket + kSpecWidth - 1) / kSpecWidth;
+  const int64_t kBucketNumTokens = kMetadataRows * kSpecWidth;
 
   runtime::Options options;
   options.block_size(4);
@@ -1045,23 +1045,6 @@ TEST_P(HybridSpecVerifyPaddingTest, MetadataCoversBucketPadding) {
   params.embedding.linear_state_read_indices =
       torch::tensor(params.embedding.linear_state_read_ids, int_options);
   params.linear_state_validity_mask.assign(kNumSequences, 1);
-  // Hybrid spec verify consumes token-wise expanded metadata: one row per
-  // (sequence, draft token) with kv_seq_lens growing inside each sequence.
-  constexpr int64_t kKvLen = 20;
-  std::vector<int32_t> expanded_kv_seq_lens_vec;
-  expanded_kv_seq_lens_vec.reserve(kActualNumTokens);
-  for (int64_t seq = 0; seq < kNumSequences; ++seq) {
-    for (int64_t token = 0; token < kSpecWidth; ++token) {
-      expanded_kv_seq_lens_vec.emplace_back(
-          static_cast<int32_t>(kKvLen - kSpecWidth + token + 1));
-    }
-  }
-  params.graph.expanded_kv_seq_lens =
-      torch::tensor(expanded_kv_seq_lens_vec, int_options);
-  params.graph.expanded_kv_seq_lens_vec = expanded_kv_seq_lens_vec;
-  params.graph.expanded_block_tables =
-      torch::zeros({kActualNumTokens, 2}, int_options);
-
   auto capture_params =
       persistent_param.update(tokens,
                               torch::Tensor(),
@@ -1077,8 +1060,6 @@ TEST_P(HybridSpecVerifyPaddingTest, MetadataCoversBucketPadding) {
   expected_validity.resize(static_cast<size_t>(kMetadataRows), 0);
   std::vector<int32_t> expected_query_lengths(
       static_cast<size_t>(kMetadataRows), kSpecWidth);
-  expected_query_lengths.back() =
-      static_cast<int32_t>(kBucketNumTokens - (kMetadataRows - 1) * kSpecWidth);
   EXPECT_EQ(capture_params->embedding.linear_state_ids, expected_state_ids);
   EXPECT_EQ(capture_params->linear_state_validity_mask, expected_validity);
   EXPECT_TRUE(torch::equal(capture_params->embedding.linear_state_indices.cpu(),
@@ -1098,138 +1079,6 @@ TEST_P(HybridSpecVerifyPaddingTest, MetadataCoversBucketPadding) {
 INSTANTIATE_TEST_SUITE_P(VerifyWidths,
                          HybridSpecVerifyPaddingTest,
                          ::testing::Values(3, 5));
-
-TEST(AclGraphPersistentParamTest,
-     GenericSpecVerifyCaptureKeepsPersistentBlockTableWidth) {
-  constexpr int32_t kSpecWidth = 6;
-  constexpr int64_t kActiveBlockTableWidth = 5;
-  ModelArgs args;
-  args.model_type("deepseek_v4");
-  args.dtype("float32");
-  args.hidden_size(8);
-  args.max_position_embeddings(32);
-
-  runtime::Options options;
-  options.block_size(4);
-  options.max_seqs_per_batch(4);
-  options.max_tokens_per_batch(16);
-  options.num_speculative_tokens(kSpecWidth - 1);
-  options.is_draft_engine(false);
-
-  const torch::Device device("npu:0");
-  const auto int_options = torch::dtype(torch::kInt).device(device);
-  ::xllm::npu::GraphPersistentParam persistent_param(
-      args,
-      device,
-      options,
-      /*is_hybrid_linear_attention=*/true);
-
-  ModelParams params_owner;
-  ModelParams& params = params_owner;
-  params.meta.batch_forward_type = BatchForwardType::DECODE;
-  params.meta.num_sequences = 1;
-  params.meta.q_max_seq_len = kSpecWidth;
-  params.attention.host.q_seq_lens = {kSpecWidth};
-  params.attention.host.kv_seq_lens = {20};
-  params.attention.device.q_seq_lens = torch::tensor({kSpecWidth}, int_options);
-  params.attention.device.kv_seq_lens = torch::tensor({20}, int_options);
-  params.attention.device.new_cache_slots =
-      torch::arange(kSpecWidth, int_options);
-  params.attention.device.block_tables =
-      torch::zeros({1, kActiveBlockTableWidth}, int_options);
-  params.attention.device.q_cu_seq_lens =
-      torch::tensor({0, kSpecWidth}, int_options);
-  params.embedding.linear_state_indices = torch::tensor({1}, int_options);
-  params.num_accepted_tokens = torch::tensor({1}, int_options);
-  params.graph.expanded_kv_seq_lens =
-      torch::tensor({15, 16, 17, 18, 19, 20}, int_options);
-  params.graph.expanded_kv_seq_lens_vec = {15, 16, 17, 18, 19, 20};
-  params.graph.expanded_block_tables =
-      torch::arange(kSpecWidth * kActiveBlockTableWidth, int_options)
-          .view({kSpecWidth, kActiveBlockTableWidth});
-
-  const auto tokens = torch::arange(kSpecWidth, int_options);
-  const auto positions = torch::arange(kSpecWidth, int_options);
-  auto generic = persistent_param.update(tokens,
-                                         torch::Tensor(),
-                                         torch::Tensor(),
-                                         positions,
-                                         params,
-                                         kSpecWidth,
-                                         true);
-  ASSERT_TRUE(generic.has_value());
-  constexpr int64_t capacity = 9;
-  EXPECT_EQ(generic->graph.expanded_block_tables.size(0), kSpecWidth);
-  EXPECT_EQ(generic->graph.expanded_block_tables.size(1), capacity);
-  EXPECT_TRUE(generic->graph.expanded_block_tables.is_contiguous());
-  EXPECT_TRUE(torch::equal(
-      generic->graph.expanded_block_tables.narrow(1, 0, kActiveBlockTableWidth),
-      params.graph.expanded_block_tables));
-  EXPECT_EQ(
-      generic->graph.expanded_block_tables
-          .narrow(1, kActiveBlockTableWidth, capacity - kActiveBlockTableWidth)
-          .count_nonzero()
-          .item<int64_t>(),
-      0);
-  const void* persistent_storage =
-      generic->graph.expanded_block_tables.data_ptr();
-
-  params.graph.input_tokens_override = tokens;
-  auto stable = persistent_param.update(tokens,
-                                        torch::Tensor(),
-                                        torch::Tensor(),
-                                        positions,
-                                        params,
-                                        kSpecWidth,
-                                        true);
-  ASSERT_TRUE(stable.has_value());
-  EXPECT_EQ(stable->graph.expanded_block_tables.size(0), kSpecWidth);
-  EXPECT_EQ(stable->graph.expanded_block_tables.size(1),
-            kActiveBlockTableWidth);
-  EXPECT_TRUE(stable->graph.expanded_block_tables.is_contiguous());
-  EXPECT_EQ(stable->graph.expanded_block_tables.data_ptr(), persistent_storage);
-  EXPECT_TRUE(torch::equal(stable->graph.expanded_block_tables,
-                           params.graph.expanded_block_tables));
-
-  for (int32_t replay_index = 0; replay_index < 2; ++replay_index) {
-    params.graph.expanded_block_tables.add_(1);
-    params.attention.device.block_tables.add_(/*other=*/1);
-    params.attention.device.new_cache_slots.add_(/*other=*/1);
-    persistent_param.update_spec_verify_inputs(positions, params);
-    EXPECT_EQ(stable->graph.expanded_block_tables.data_ptr(),
-              persistent_storage);
-    EXPECT_TRUE(torch::equal(stable->graph.expanded_block_tables,
-                             params.graph.expanded_block_tables));
-    EXPECT_TRUE(
-        torch::equal(stable->attention.device.block_tables.narrow(
-                         /*dim=*/1, /*start=*/0, kActiveBlockTableWidth),
-                     params.attention.device.block_tables));
-    EXPECT_TRUE(torch::equal(stable->attention.device.new_cache_slots,
-                             params.attention.device.new_cache_slots));
-  }
-
-  params.graph.input_tokens_override = torch::Tensor();
-  auto generic_replay = persistent_param.update(tokens,
-                                                torch::Tensor(),
-                                                torch::Tensor(),
-                                                positions,
-                                                params,
-                                                kSpecWidth,
-                                                true);
-  ASSERT_TRUE(generic_replay.has_value());
-  EXPECT_TRUE(generic_replay->graph.expanded_block_tables.is_contiguous());
-  EXPECT_EQ(generic_replay->graph.expanded_block_tables.data_ptr(),
-            persistent_storage);
-  EXPECT_TRUE(torch::equal(generic_replay->graph.expanded_block_tables.narrow(
-                               1, 0, kActiveBlockTableWidth),
-                           params.graph.expanded_block_tables));
-  EXPECT_EQ(
-      generic_replay->graph.expanded_block_tables
-          .narrow(1, kActiveBlockTableWidth, capacity - kActiveBlockTableWidth)
-          .count_nonzero()
-          .item<int64_t>(),
-      0);
-}
 
 TEST(AclGraphPersistentParamTest, AuxHiddenStatesUseGraphTokenCapacity) {
   ModelArgs args;
@@ -1362,21 +1211,15 @@ TEST(AclGraphPersistentParamTest, SpecVerifyGraphUpdateSupportsRuntimeBatch) {
       101, 102, 103, 104, 201, 202, 203, 204};
   std::vector<int32_t> linear_state_indices = {3, 4};
   std::vector<int32_t> accepted_tokens = {2, 3};
-  std::vector<int32_t> expanded_kv_seq_lens = {17, 18, 19, 20, 27, 28, 29, 30};
-  std::vector<int32_t> expanded_block_tables = {
-      0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
   torch::Tensor token_ids_host;
   torch::Tensor position_ids_host;
   torch::Tensor token_ids;
   torch::Tensor positions;
-  torch::Tensor expanded_block_tables_flat;
   const std::vector<AttentionInputView::PackedIntInput> extra_int_inputs = {
       {&token_values, &token_ids_host, &token_ids},
       {&position_values, &position_ids_host, &positions},
       {&linear_state_indices, nullptr, &params.embedding.linear_state_indices},
-      {&accepted_tokens, nullptr, &params.num_accepted_tokens},
-      {&expanded_kv_seq_lens, nullptr, &params.graph.expanded_kv_seq_lens},
-      {&expanded_block_tables, nullptr, &expanded_block_tables_flat}};
+      {&accepted_tokens, nullptr, &params.num_accepted_tokens}};
   auto stable_buffer_owner = std::make_shared<int>(0);
   params.attention.attention_buffer_owner = stable_buffer_owner;
   ASSERT_TRUE(params.attention.rebuild_device_buffer(
@@ -1408,16 +1251,13 @@ TEST(AclGraphPersistentParamTest, SpecVerifyGraphUpdateSupportsRuntimeBatch) {
   EXPECT_TRUE(torch::equal(position_ids_host, torch::tensor(position_values)));
 
   params.graph.input_tokens_override = token_ids;
-  params.graph.expanded_block_tables =
-      expanded_block_tables_flat.view({kNumTokens, 2});
-
   ModelParams detached_params = params.clone();
   AttentionInput& detached_attention = detached_params.attention;
   ASSERT_TRUE(detached_attention.rebuild_device_buffer(device));
   EXPECT_NE(params.attention.attention_device_buffer.data_ptr(),
             detached_attention.attention_device_buffer.data_ptr());
 
-  persistent_param.update_spec_verify_inputs(positions, params);
+  persistent_param.update_bound_decode_inputs(positions, params);
 
   EXPECT_TRUE(
       torch::equal(persistent_param.persistent_positions(kNumTokens).cpu(),

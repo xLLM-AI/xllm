@@ -135,27 +135,6 @@ std::tuple<torch::Tensor, torch::Tensor> torch_recurrent_gated_delta_rule(
   return std::make_tuple(core_attn_out, last_recurrent_state);
 }
 
-// Host-side equivalent of expand_sequence_tensor_to_batch for a small int
-// vector. Used for num_accepted_tokens in the spec-verify loops so we avoid a
-// per-GDN-layer device->host copy + implicit stream sync (the host values are
-// already available in ModelParams::num_accepted_tokens_host).
-std::vector<int64_t> expand_accepted_tokens(const std::vector<int64_t>& src,
-                                            int64_t target_batch) {
-  if (src.empty()) {
-    return std::vector<int64_t>(target_batch, /*value=*/1);
-  }
-  const int64_t source = static_cast<int64_t>(src.size());
-  CHECK_EQ(target_batch % source, 0)
-      << "num_accepted_tokens cannot expand from " << source << " to "
-      << target_batch;
-  const int64_t repeat = target_batch / source;
-  std::vector<int64_t> out(static_cast<size_t>(target_batch));
-  for (int64_t j = 0; j < target_batch; ++j) {
-    out[static_cast<size_t>(j)] = src[static_cast<size_t>(j / repeat)];
-  }
-  return out;
-}
-
 int64_t get_checkpoint_stride(const torch::Tensor& conv_cache,
                               const torch::Tensor& ssm_cache) {
   if (!conv_cache.defined() || !ssm_cache.defined() ||
@@ -178,41 +157,17 @@ torch::Tensor build_linear_state_base_indices(
   return logical_state_indices * checkpoint_stride;
 }
 
-torch::Tensor expand_sequence_tensor_to_batch(const torch::Tensor& tensor,
-                                              int64_t target_batch,
-                                              const char* tensor_name) {
-  CHECK(tensor.defined()) << tensor_name << " must be defined";
-  CHECK_EQ(tensor.dim(), 1) << tensor_name << " must be a 1D tensor.";
-  const int64_t source_batch = tensor.size(0);
-  if (source_batch == target_batch) {
-    return tensor.contiguous();
-  }
-  CHECK_GT(source_batch, 0) << tensor_name << " must not be empty.";
-  CHECK_EQ(target_batch % source_batch, 0)
-      << tensor_name << " cannot be expanded from " << source_batch << " to "
-      << target_batch;
-  const int64_t repeat_count = target_batch / source_batch;
-  return tensor.unsqueeze(1)
-      .expand({source_batch, repeat_count})
-      .reshape({target_batch})
-      .contiguous();
-}
-
-torch::Tensor causal_conv1d_update(
-    const torch::Tensor& mixed_qkv,
-    torch::Tensor& conv_cache,
-    const torch::Tensor& logical_state_indices,
-    const std::vector<int64_t>& num_accepted_host,
-    const torch::Tensor& q_cu_seq_lens,
-    const torch::Tensor& conv_weight,
-    int32_t conv_kernel_size) {
+torch::Tensor causal_conv1d_update(const torch::Tensor& mixed_qkv,
+                                   torch::Tensor& conv_cache,
+                                   const torch::Tensor& logical_state_indices,
+                                   const torch::Tensor& accepted_offsets,
+                                   const torch::Tensor& conv_weight,
+                                   int32_t conv_kernel_size) {
   const int64_t batch_size = mixed_qkv.size(0);
   const int64_t dim = mixed_qkv.size(1);
   const int64_t seq_len = mixed_qkv.size(2);
   // conv_cache layout: [num_blocks, dim, state_len].
   const int64_t expanded_state_len = conv_cache.size(2);
-  CHECK_EQ(q_cu_seq_lens.numel(), batch_size + 1)
-      << "spec conv q_cu_seq_lens must be cumulative.";
   CHECK_EQ(expanded_state_len, conv_kernel_size - 1 + seq_len - 1)
       << "unexpected speculative conv cache len, expected "
       << (conv_kernel_size - 1 + seq_len - 1) << ", got " << expanded_state_len;
@@ -232,179 +187,91 @@ torch::Tensor causal_conv1d_update(
   CHECK_EQ(weight.size(1), conv_kernel_size)
       << "spec conv weight width mismatch";
 
-  auto state_indices =
-      expand_sequence_tensor_to_batch(
-          logical_state_indices, batch_size, "logical_state_indices")
-          .to(mixed_qkv.device(), torch::kLong)
-          .contiguous();
-  const std::vector<int64_t> accepted_host =
-      expand_accepted_tokens(num_accepted_host, batch_size);
-
-  auto x_f32 = mixed_qkv.to(torch::kFloat32);
-  auto weight_f32 = weight.to(torch::kFloat32);
-  auto output_f32 = torch::empty_like(x_f32);
-  auto next_states =
-      torch::empty({batch_size, dim, expanded_state_len}, conv_cache.options());
+  const auto state_indices = logical_state_indices.to(/*dtype=*/torch::kLong);
   const int64_t history_len = conv_kernel_size - 1;
   const int64_t old_prefix_len = expanded_state_len - seq_len;
-
-  for (int64_t seq_idx = 0; seq_idx < batch_size; ++seq_idx) {
-    const int64_t accepted_count = accepted_host[static_cast<size_t>(seq_idx)];
-    CHECK_GE(accepted_count, 1)
-        << "num_accepted_tokens must be >= 1 for spec verify";
-    CHECK_LE(accepted_count, seq_len)
-        << "num_accepted_tokens must be <= validate token count";
-    const int64_t accepted_offset = accepted_count - 1;
-
-    auto cache_idx = state_indices.select(0, seq_idx).reshape({1});
-    auto full_state = conv_cache.index_select(/*dim=*/0, cache_idx)
-                          .select(/*dim=*/0, 0)
-                          .to(torch::kFloat32)
-                          .contiguous();
-    auto history =
-        full_state.narrow(/*dim=*/-1, accepted_offset, history_len).clone();
-
-    for (int64_t token_idx = 0; token_idx < seq_len; ++token_idx) {
-      auto x_t = x_f32.select(0, seq_idx).select(1, token_idx);
-      auto window = torch::cat({history, x_t.unsqueeze(-1)}, /*dim=*/-1);
-      auto token_out = (window * weight_f32).sum(/*dim=*/-1);
-      token_out = torch::silu(token_out);
-      output_f32.select(0, seq_idx).select(1, token_idx).copy_(token_out);
-      history =
-          window.narrow(/*dim=*/-1, /*start=*/1, history_len).contiguous();
-    }
-
-    auto next_state =
-        torch::zeros({dim, expanded_state_len}, conv_cache.options());
-    if (old_prefix_len > 0) {
-      next_state.narrow(/*dim=*/-1, /*start=*/0, /*length=*/old_prefix_len)
-          .copy_(full_state
-                     .narrow(/*dim=*/-1,
-                             /*start=*/accepted_offset + 1,
-                             /*length=*/old_prefix_len)
-                     .to(conv_cache.scalar_type()));
-    }
-    next_state.narrow(/*dim=*/-1, /*start=*/old_prefix_len, /*length=*/seq_len)
-        .copy_(mixed_qkv.select(0, seq_idx).to(conv_cache.scalar_type()));
-    next_states.select(0, seq_idx).copy_(next_state);
-  }
-
-  conv_cache.index_copy_(/*dim=*/0, state_indices, next_states);
-  auto output = output_f32.to(mixed_qkv.scalar_type());
-  return output;
+  const auto full_state = conv_cache.index_select(/*dim=*/0, state_indices);
+  const auto history_indices =
+      accepted_offsets.view({batch_size, 1, 1}) +
+      torch::arange(history_len, accepted_offsets.options());
+  const auto history = full_state.gather(
+      /*dim=*/-1, history_indices.expand({batch_size, dim, history_len}));
+  const auto prefix_state =
+      history.narrow(/*dim=*/-1, /*start=*/1, old_prefix_len);
+  conv_cache.index_copy_(
+      /*dim=*/0,
+      state_indices,
+      torch::cat({prefix_state, mixed_qkv.to(conv_cache.scalar_type())},
+                 /*dim=*/-1));
+  const auto windows =
+      torch::cat({history.to(/*dtype=*/torch::kFloat32),
+                  mixed_qkv.to(/*dtype=*/torch::kFloat32)},
+                 /*dim=*/-1)
+          .unfold(/*dimension=*/-1, conv_kernel_size, /*step=*/1);
+  return torch::silu((windows * weight.to(/*dtype=*/torch::kFloat32)
+                                    .view({1, dim, 1, conv_kernel_size}))
+                         .sum(/*dim=*/-1))
+      .to(mixed_qkv.scalar_type());
 }
 
-torch::Tensor gated_delta_rule_update(
-    torch::Tensor query,
-    torch::Tensor key,
-    torch::Tensor value,
-    torch::Tensor g,
-    torch::Tensor beta,
-    torch::Tensor& ssm_cache,
-    const torch::Tensor& checkpoint_indices,
-    const std::vector<int64_t>& num_accepted_host,
-    const torch::Tensor& cu_seq_lens,
-    const std::vector<int32_t>& q_seq_lens_vec,
-    bool fla_ssm_state_layout,
-    double scale) {
-  const auto device = value.device();
-  const int64_t batch_size = value.size(0);
-  const int64_t seq_len = value.size(1);
-  CHECK_EQ(cu_seq_lens.numel(), batch_size + 1)
-      << "GDN spec verify cu_seq_lens must be cumulative.";
-  CHECK_EQ(q_seq_lens_vec.size(), static_cast<size_t>(batch_size))
-      << "GDN spec verify q_seq_lens_vec must be per sequence.";
-  for (int64_t batch_idx = 0; batch_idx < batch_size; ++batch_idx) {
-    CHECK_EQ(q_seq_lens_vec[batch_idx], seq_len)
-        << "Qwen3.5 spec verify fused recurrent path expects dense "
-           "same-length validate tokens.";
-  }
-
+torch::Tensor gated_delta_rule_update(torch::Tensor query,
+                                      torch::Tensor key,
+                                      torch::Tensor value,
+                                      torch::Tensor g,
+                                      torch::Tensor beta,
+                                      torch::Tensor& ssm_cache,
+                                      const torch::Tensor& checkpoint_indices,
+                                      const torch::Tensor& accepted_offsets) {
   const int64_t value_num_heads = value.size(-2);
   CHECK_EQ(ssm_cache.size(1), value_num_heads)
       << "GDN spec verify ssm cache head mismatch";
-  if (fla_ssm_state_layout) {
-    CHECK_EQ(ssm_cache.size(2), key.size(-1))
-        << "GDN spec verify ssm cache key dim mismatch";
-    CHECK_EQ(ssm_cache.size(3), value.size(-1))
-        << "GDN spec verify ssm cache value dim mismatch";
-  } else {
-    CHECK_EQ(ssm_cache.size(2), value.size(-1))
-        << "GDN spec verify legacy ssm cache value dim mismatch";
-    CHECK_EQ(ssm_cache.size(3), key.size(-1))
-        << "GDN spec verify legacy ssm cache key dim mismatch";
-  }
+  CHECK_EQ(ssm_cache.size(/*dim=*/2), value.size(/*dim=*/-1));
+  CHECK_EQ(ssm_cache.size(/*dim=*/3), key.size(/*dim=*/-1));
 
-  auto checkpoint_indices_long =
-      checkpoint_indices.to(device, torch::kLong).contiguous();
-  const std::vector<int64_t> accepted_host =
-      expand_accepted_tokens(num_accepted_host, batch_size);
+  const auto checkpoints = checkpoint_indices.to(/*dtype=*/torch::kLong);
+  const auto initial_indices =
+      checkpoints.gather(/*dim=*/1, accepted_offsets.unsqueeze(/*dim=*/1))
+          .squeeze(/*dim=*/1);
+  auto state = ssm_cache.index_select(/*dim=*/0, initial_indices)
+                   .to(/*dtype=*/torch::kFloat32)
+                   .transpose(/*dim0=*/-1, /*dim1=*/-2);
 
+  constexpr double kL2Epsilon = 1e-6;
+  const float scale =
+      1.0f / std::sqrt(static_cast<float>(query.size(/*dim=*/-1)));
+  const auto queries =
+      repeat_tensor_heads(
+          l2norm(query, /*dim=*/-1, kL2Epsilon).to(/*dtype=*/torch::kFloat32),
+          value_num_heads,
+          /*head_dim=*/2) *
+      scale;
+  const auto keys = repeat_tensor_heads(
+      l2norm(key, /*dim=*/-1, kL2Epsilon).to(/*dtype=*/torch::kFloat32),
+      value_num_heads,
+      /*head_dim=*/2);
+  const auto values = value.to(/*dtype=*/torch::kFloat32);
+  const auto decay = g.to(/*dtype=*/torch::kFloat32).exp();
+  const auto update = beta.to(/*dtype=*/torch::kFloat32);
   auto output = torch::empty_like(value);
-  const double l2_eps = 1e-6;
-  for (int64_t seq_idx = 0; seq_idx < batch_size; ++seq_idx) {
-    const int64_t accepted_count = accepted_host[static_cast<size_t>(seq_idx)];
-    CHECK_GE(accepted_count, 1)
-        << "num_accepted_tokens must be >= 1 for spec verify";
-    CHECK_LE(accepted_count, seq_len)
-        << "num_accepted_tokens must be <= validate token count";
+  const int64_t query_width = value.size(/*dim=*/1);
+  for (int64_t token_idx = 0; token_idx < query_width; ++token_idx) {
+    const auto k_t = keys.select(/*dim=*/1, token_idx).unsqueeze(/*dim=*/-1);
+    const auto q_t = queries.select(/*dim=*/1, token_idx).unsqueeze(/*dim=*/-1);
+    state = state * decay.select(/*dim=*/1, token_idx)
+                        .unsqueeze(/*dim=*/-1)
+                        .unsqueeze(/*dim=*/-1);
+    const auto memory = (state * k_t).sum(/*dim=*/-2);
+    const auto delta =
+        (values.select(/*dim=*/1, token_idx) - memory) *
+        update.select(/*dim=*/1, token_idx).unsqueeze(/*dim=*/-1);
+    state = state + k_t * delta.unsqueeze(/*dim=*/-2);
+    output.select(/*dim=*/1, token_idx).copy_((state * q_t).sum(/*dim=*/-2));
 
-    auto init_state_index = checkpoint_indices_long.select(0, seq_idx)
-                                .select(0, accepted_count - 1)
-                                .reshape({1});
-    // The fused GDN kernels persist the recurrent state transposed relative to
-    // the [HV, K, V] layout used by the reference recurrence.
-    const bool transpose_state = fla_ssm_state_layout;
-    auto recurrent_state = ssm_cache.index_select(/*dim=*/0, init_state_index)
-                               .to(torch::kFloat32)
-                               .contiguous();
-    if (transpose_state) {
-      recurrent_state = recurrent_state.transpose(-1, -2).contiguous();
-    }
-
-    for (int64_t token_idx = 0; token_idx < seq_len; ++token_idx) {
-      auto q_t = query.select(0, seq_idx).select(0, token_idx).unsqueeze(0);
-      auto k_t = key.select(0, seq_idx).select(0, token_idx).unsqueeze(0);
-      auto v_t = value.select(0, seq_idx)
-                     .select(0, token_idx)
-                     .unsqueeze(0)
-                     .to(torch::kFloat32);
-      q_t = l2norm(q_t, /*dim=*/-1, /*eps=*/l2_eps).to(torch::kFloat32);
-      k_t = l2norm(k_t, /*dim=*/-1, /*eps=*/l2_eps).to(torch::kFloat32);
-      q_t = repeat_tensor_heads(q_t, value_num_heads, /*head_dim=*/1) *
-            static_cast<float>(scale);
-      k_t = repeat_tensor_heads(k_t, value_num_heads, /*head_dim=*/1);
-
-      auto g_t = g.select(0, seq_idx)
-                     .select(0, token_idx)
-                     .to(torch::kFloat32)
-                     .view({1, value_num_heads, 1, 1});
-      auto beta_t = beta.select(0, seq_idx)
-                        .select(0, token_idx)
-                        .to(torch::kFloat32)
-                        .view({1, value_num_heads, 1});
-
-      recurrent_state = recurrent_state * g_t.exp();
-      auto kv_mem = (recurrent_state * k_t.unsqueeze(-1)).sum(/*dim=*/-2);
-      auto delta = (v_t - kv_mem) * beta_t;
-      recurrent_state =
-          recurrent_state + k_t.unsqueeze(-1) * delta.unsqueeze(-2);
-      auto token_out = (recurrent_state * q_t.unsqueeze(-1)).sum(/*dim=*/-2);
-      output.select(0, seq_idx)
-          .select(0, token_idx)
-          .copy_(token_out.select(0, 0).to(output.scalar_type()));
-
-      auto store_index = checkpoint_indices_long.select(0, seq_idx)
-                             .select(0, token_idx)
-                             .reshape({1});
-      torch::Tensor state_to_store =
-          transpose_state ? recurrent_state.transpose(-1, -2).contiguous()
-                          : recurrent_state;
-      ssm_cache.index_copy_(
-          /*dim=*/0, store_index, state_to_store.to(ssm_cache.scalar_type()));
-    }
+    ssm_cache.index_copy_(
+        /*dim=*/0,
+        checkpoints.select(/*dim=*/1, token_idx),
+        state.transpose(/*dim0=*/-1, /*dim1=*/-2).to(ssm_cache.scalar_type()));
   }
-
   return output;
 }
 
@@ -501,7 +368,10 @@ Qwen3GatedDeltaNetBaseImpl::project_padded_inputs(
     return {reshape_qkvz_with_pad(attn_metadata, qkvz_flat),
             reshape_qkvz_with_pad(attn_metadata, ba_flat)};
   }
-  return project_decode_inputs(hidden_states);
+  auto [qkvz, gating] = project_decode_inputs(hidden_states);
+  const int64_t query_width = attn_metadata.max_query_len();
+  return {qkvz.reshape({-1, query_width, qkvz.size(/*dim=*/-1)}),
+          gating.reshape({-1, query_width, gating.size(/*dim=*/-1)})};
 }
 
 torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
@@ -594,6 +464,23 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
       input_params.meta.batch_forward_type.is_decode();
   torch::Tensor linear_state_base_indices =
       build_linear_state_base_indices(logical_state_indices, checkpoint_stride);
+  torch::Tensor accepted_offsets;
+  if (checkpointed_decode) {
+    const auto index_options =
+        logical_state_indices.options().dtype(/*dtype=*/torch::kInt64);
+    torch::Tensor accepted = input_params.num_accepted_tokens;
+    if (!accepted.defined() && !input_params.num_accepted_tokens_host.empty()) {
+      accepted =
+          torch::tensor(input_params.num_accepted_tokens_host, index_options);
+    }
+    CHECK_EQ(logical_state_indices.numel(), batch_size);
+    if (accepted.defined()) {
+      CHECK_EQ(accepted.numel(), batch_size);
+      accepted_offsets = accepted.to(index_options) - 1;
+    } else {
+      accepted_offsets = torch::zeros({batch_size}, index_options);
+    }
+  }
   const bool is_any_prefill =
       attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill();
   // Exclude chunked-prefill: seq_len==1 chunked batches must not take the fused
@@ -640,8 +527,7 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
     mixed_qkv = causal_conv1d_update(pre_conv_mixed_qkv,
                                      conv_cache,
                                      logical_state_indices,
-                                     input_params.num_accepted_tokens_host,
-                                     attn_metadata.q_cu_seq_lens,
+                                     accepted_offsets,
                                      conv_weight,
                                      conv_kernel_size_);
   } else {
@@ -807,30 +693,18 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
         {linear_state_base_indices},
         last_recurrent_state.transpose(-1, -2).to(ssm_cache.dtype()));
   } else if (checkpointed_decode) {
-    torch::Tensor spec_linear_state_base_indices =
-        expand_sequence_tensor_to_batch(
-            linear_state_base_indices, batch_size, "linear_state_base_indices");
-    torch::Tensor step_offsets =
-        torch::arange(seq_len,
-                      torch::TensorOptions()
-                          .dtype(spec_linear_state_base_indices.dtype())
-                          .device(device));
-    torch::Tensor checkpoint_indices =
-        spec_linear_state_base_indices.unsqueeze(1) + step_offsets;
-    double scale = 1.0 / std::sqrt(static_cast<float>(processed_q.size(-1)));
-    core_attn_out =
-        gated_delta_rule_update(processed_q,
-                                processed_k,
-                                processed_v,
-                                g,
-                                beta,
-                                ssm_cache,
-                                checkpoint_indices,
-                                input_params.num_accepted_tokens_host,
-                                attn_metadata.q_cu_seq_lens,
-                                attn_metadata.q_seq_lens_vec(),
-                                fla_ssm_state_layout,
-                                scale);
+    const auto step_offsets =
+        torch::arange(seq_len, linear_state_base_indices.options());
+    const auto checkpoint_indices =
+        linear_state_base_indices.unsqueeze(/*dim=*/1) + step_offsets;
+    core_attn_out = gated_delta_rule_update(processed_q,
+                                            processed_k,
+                                            processed_v,
+                                            g,
+                                            beta,
+                                            ssm_cache,
+                                            checkpoint_indices,
+                                            accepted_offsets);
   } else if (is_any_prefill) {
     CHECK_GE(attn_metadata.q_seq_lens_vec().size(),
              static_cast<size_t>(batch_size))

@@ -174,14 +174,12 @@ torch::Tensor update_decode_graph_metadata(
     torch::Tensor& dst_kv_seq_lens_delta,
     torch::Tensor& dst_paged_kv_indptr,
     torch::Tensor& dst_paged_kv_indices,
-    torch::Tensor& dst_paged_kv_last_page_len,
-    int64_t padded_num_tokens) {
-  CHECK(tokens.defined()) << "tokens must be defined";
+    torch::Tensor& dst_paged_kv_last_page_len) {
+  CHECK(tokens.defined() && tokens.is_cuda()) << "tokens must be a CUDA tensor";
   const torch::Device device = tokens.device();
   const auto check_int32_cuda = [&device](const torch::Tensor& tensor,
                                           const char* name) {
     CHECK(tensor.defined()) << name << " must be defined";
-    CHECK(tensor.is_cuda()) << name << " must be a CUDA tensor";
     CHECK_EQ(tensor.device(), device) << name << " must be on " << device;
     CHECK_EQ(tensor.scalar_type(), torch::kInt32)
         << name << " must have dtype int32";
@@ -207,21 +205,20 @@ torch::Tensor update_decode_graph_metadata(
   const int64_t actual_num_tokens = tokens.numel();
   const int64_t actual_batch_size = paged_kv_last_page_len.numel();
   const int64_t actual_indices_size = paged_kv_indices.numel();
-  CHECK_EQ(actual_num_tokens, actual_batch_size)
-      << "decode graph requires one token per sequence";
+  const int64_t padded_num_tokens = dst_tokens.numel();
+  const int64_t padded_num_requests = dst_paged_kv_last_page_len.numel();
   CHECK_GE(padded_num_tokens, actual_num_tokens);
+  CHECK_GE(padded_num_requests, actual_batch_size);
   CHECK_GE(positions.numel(), actual_num_tokens);
   CHECK_GE(slot_mapping.numel(), actual_num_tokens);
   CHECK_GE(kv_seq_lens.numel(), actual_batch_size + 1);
   CHECK_GE(paged_kv_indptr.numel(), actual_batch_size + 1);
-  CHECK_GE(dst_tokens.numel(), padded_num_tokens);
   CHECK_GE(dst_positions.numel(), padded_num_tokens);
   CHECK_GE(dst_slot_mapping.numel(), padded_num_tokens);
-  CHECK_GE(dst_kv_seq_lens.numel(), padded_num_tokens + 1);
-  CHECK_GE(dst_kv_seq_lens_delta.numel(), padded_num_tokens);
-  CHECK_GE(dst_paged_kv_indptr.numel(), padded_num_tokens + 1);
+  CHECK_GE(dst_kv_seq_lens.numel(), padded_num_requests + 1);
+  CHECK_GE(dst_kv_seq_lens_delta.numel(), padded_num_requests);
+  CHECK_GE(dst_paged_kv_indptr.numel(), padded_num_requests + 1);
   CHECK_GE(dst_paged_kv_indices.numel(), actual_indices_size);
-  CHECK_GE(dst_paged_kv_last_page_len.numel(), padded_num_tokens);
 
   xllm::kernel::cuda::LlmDecodeMetadataUpdateParams params{
       .src_tokens = tokens.data_ptr<int32_t>(),
@@ -243,6 +240,7 @@ torch::Tensor update_decode_graph_metadata(
       .actual_num_tokens = actual_num_tokens,
       .padded_num_tokens = padded_num_tokens,
       .actual_batch_size = actual_batch_size,
+      .padded_num_requests_ = padded_num_requests,
       .actual_indices_size = actual_indices_size,
   };
   const cudaStream_t stream =
@@ -286,13 +284,14 @@ TORCH_LIBRARY(xllm_ops, m) {
       "reshape_paged_cache(Tensor slot_mapping, Tensor keys, Tensor values, "
       "Tensor(a!) key_cache, Tensor(b!) value_cache) -> Tensor");
   m.def(
+      /*schema=*/
       "update_decode_graph_metadata(Tensor tokens, Tensor positions, Tensor "
       "slot_mapping, Tensor kv_seq_lens, Tensor paged_kv_indptr, Tensor "
       "paged_kv_indices, Tensor paged_kv_last_page_len, Tensor(a!) dst_tokens, "
       "Tensor(b!) dst_positions, Tensor(c!) dst_slot_mapping, Tensor(d!) "
       "dst_kv_seq_lens, Tensor(e!) dst_kv_seq_lens_delta, Tensor(f!) "
       "dst_paged_kv_indptr, Tensor(g!) dst_paged_kv_indices, Tensor(h!) "
-      "dst_paged_kv_last_page_len, int padded_num_tokens) -> Tensor(a!)");
+      "dst_paged_kv_last_page_len) -> Tensor(a!)");
 }
 
 TORCH_LIBRARY_IMPL(xllm_ops, CUDA, m) {

@@ -114,22 +114,21 @@ class Glm5NextModelImpl final
                                                      /*attn_mask=*/std::nullopt,
                                                      /*device=*/device_));
     }
-    // Conv owns its schedule; layers share the configured KDA chunk indices.
-    // Verification rows reuse decode metadata, so prefill scheduling would
-    // rewrite the chunk indices the captured graph holds.
-    if (layer::AttentionMetadataBuilder::build_linear_prefill(
-            *modified_input_params.attn_metadata,
-            kernel::mlu::kCausalConv1dPrefillBlockSize)) {
+    const layer::AttentionMetadata& attn_metadata =
+        *modified_input_params.attn_metadata;
+    if (attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill()) {
+      constexpr auto conv_chunk_size =
+          kernel::mlu::kCausalConv1dPrefillBlockSize;
+      layer::AttentionMetadataBuilder::build_linear_prefill(
+          *modified_input_params.attn_metadata, conv_chunk_size);
       const int64_t kda_chunk_size = kernel::mlu::kda_prefill_chunk_size();
-      if (kda_chunk_size != kernel::mlu::kCausalConv1dPrefillBlockSize) {
+      if (kda_chunk_size != conv_chunk_size) {
         modified_input_params.attn_metadata->chunk_indices =
             layer::AttentionMetadataBuilder::build_chunk_indices(
                 modified_input_params.attn_metadata->q_cu_seq_lens,
                 kda_chunk_size);
       }
     }
-    const layer::AttentionMetadata& attn_metadata =
-        *modified_input_params.attn_metadata;
 
     std::optional<torch::Tensor> residual;
     layer::DsaTopkRelay topk_relay;

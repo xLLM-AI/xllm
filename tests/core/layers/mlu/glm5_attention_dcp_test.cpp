@@ -227,7 +227,6 @@ class Batch final {
     m.max_seq_len = history_ + width_;
     m.total_kv_len = lens.sum().item<int32_t>();
     m.compute_dtype = "bfloat16";
-    m.batch_forward_type = BatchForwardType::DECODE;
     return m;
   }
 

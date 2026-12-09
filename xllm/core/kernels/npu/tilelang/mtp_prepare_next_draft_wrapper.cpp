@@ -178,9 +178,9 @@ std::optional<MtpPrepareDraftPrefixOutput> try_mtp_prepare_draft_prefix(
     const torch::Tensor& accepted_tokens,
     const torch::Tensor& base_positions,
     const torch::Tensor& base_kv_seq_lens,
-    const torch::Tensor& expanded_block_tables,
+    const torch::Tensor& block_tables,
     int32_t block_size,
-    const torch::Tensor& expanded_shared_block_tables) {
+    const torch::Tensor& shared_block_tables) {
   if (!accepted_tokens.defined() || accepted_tokens.dim() != 2 ||
       accepted_tokens.numel() == 0) {
     return std::nullopt;
@@ -189,15 +189,13 @@ std::optional<MtpPrepareDraftPrefixOutput> try_mtp_prepare_draft_prefix(
   if (device.type() != c10::DeviceType::PrivateUse1 ||
       !is_on_device(base_positions, device) ||
       !is_on_device(base_kv_seq_lens, device) ||
-      !is_on_device(expanded_block_tables, device) ||
-      expanded_block_tables.dim() != 2 ||
+      !is_on_device(block_tables, device) || block_tables.dim() != 2 ||
       accepted_tokens.scalar_type() != torch::kInt ||
       base_positions.scalar_type() != torch::kInt ||
       base_kv_seq_lens.scalar_type() != torch::kInt ||
-      expanded_block_tables.scalar_type() != torch::kInt ||
+      block_tables.scalar_type() != torch::kInt ||
       !accepted_tokens.is_contiguous() || !base_positions.is_contiguous() ||
-      !base_kv_seq_lens.is_contiguous() ||
-      !expanded_block_tables.is_contiguous()) {
+      !base_kv_seq_lens.is_contiguous() || !block_tables.is_contiguous()) {
     return std::nullopt;
   }
   const int64_t batch_size = accepted_tokens.size(0);
@@ -205,17 +203,16 @@ std::optional<MtpPrepareDraftPrefixOutput> try_mtp_prepare_draft_prefix(
   const int64_t rows = accepted_tokens.numel();
   if (width < 2 || width > 17 || base_positions.numel() != batch_size ||
       base_kv_seq_lens.numel() != batch_size ||
-      expanded_block_tables.size(/*dim=*/0) != rows ||
-      expanded_block_tables.size(/*dim=*/1) == 0 ||
-      expanded_block_tables.numel() > kMaxOffset) {
+      block_tables.size(/*dim=*/0) != batch_size ||
+      block_tables.size(/*dim=*/1) == 0 || block_tables.numel() > kMaxOffset) {
     return std::nullopt;
   }
-  const bool use_shared_table = expanded_shared_block_tables.defined();
+  const bool use_shared_table = shared_block_tables.defined();
   if (use_shared_table &&
-      (expanded_shared_block_tables.device() != device ||
-       expanded_shared_block_tables.scalar_type() != torch::kInt ||
-       expanded_shared_block_tables.sizes() != expanded_block_tables.sizes() ||
-       !expanded_shared_block_tables.is_contiguous())) {
+      (shared_block_tables.device() != device ||
+       shared_block_tables.scalar_type() != torch::kInt ||
+       shared_block_tables.sizes() != block_tables.sizes() ||
+       !shared_block_tables.is_contiguous())) {
     return std::nullopt;
   }
 
@@ -230,14 +227,14 @@ std::optional<MtpPrepareDraftPrefixOutput> try_mtp_prepare_draft_prefix(
   MtpPrepareDraftPrefixOutput output{
       .token_ids = torch::empty({rows}, int_options),
       .positions = torch::empty({rows}, int_options),
-      .kv_seq_lens = torch::empty({rows}, int_options),
+      .kv_seq_lens = torch::empty({batch_size}, int_options),
       .cache_slots = torch::empty({rows}, int_options),
       .shared_cache_slots = use_shared_table ? torch::empty({rows}, int_options)
                                              : torch::Tensor(),
       .logits_indices = torch::empty({batch_size}, int_options),
   };
   const torch::Tensor& shared_table =
-      use_shared_table ? expanded_shared_block_tables : expanded_block_tables;
+      use_shared_table ? shared_block_tables : block_tables;
   const torch::Tensor& shared_slots =
       use_shared_table ? output.shared_cache_slots : output.cache_slots;
   aclrtStream stream = c10_npu::getCurrentNPUStream(device.index()).stream();
@@ -248,7 +245,7 @@ std::optional<MtpPrepareDraftPrefixOutput> try_mtp_prepare_draft_prefix(
             static_cast<uint8_t*>(accepted_tokens.data_ptr()),
             static_cast<uint8_t*>(base_positions.data_ptr()),
             static_cast<uint8_t*>(base_kv_seq_lens.data_ptr()),
-            static_cast<uint8_t*>(expanded_block_tables.data_ptr()),
+            static_cast<uint8_t*>(block_tables.data_ptr()),
             static_cast<uint8_t*>(shared_table.data_ptr()),
             static_cast<uint8_t*>(output.token_ids.data_ptr()),
             static_cast<uint8_t*>(output.token_ids.data_ptr()),
@@ -260,7 +257,7 @@ std::optional<MtpPrepareDraftPrefixOutput> try_mtp_prepare_draft_prefix(
             static_cast<int32_t>(batch_size),
             static_cast<int32_t>(width),
             /*hidden_size=*/1,
-            static_cast<int32_t>(expanded_block_tables.size(1)),
+            static_cast<int32_t>(block_tables.size(/*dim=*/1)),
             block_size,
             /*copy_cores=*/1,
             static_cast<int32_t>(use_shared_table),

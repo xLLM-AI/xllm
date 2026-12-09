@@ -1166,13 +1166,6 @@ TEST(BatchPackedInputTest, LlmModelInputTransferMovesSpecExecutionTensors) {
   params.embedding.mtp_bootstrap_embeddings = values;
   params.embedding.extra_token_ids = {3};
   params.embedding.mtp_bootstrap_row_idxes = {4};
-  params.graph.expanded_kv_seq_lens = values;
-  params.graph.expanded_block_tables = values;
-  params.graph.expanded_paged_kv_indptr = values;
-  params.graph.expanded_paged_kv_indices = values;
-  params.graph.expanded_paged_kv_last_page_len = values;
-  params.graph.expanded_tiling_data = values;
-  params.graph.expanded_kv_seq_lens_vec = {5};
   params.graph.input_tokens_override = values;
   params.multi_block_tables = {values};
   params.num_accepted_tokens = values;
@@ -1184,12 +1177,6 @@ TEST(BatchPackedInputTest, LlmModelInputTransferMovesSpecExecutionTensors) {
 
   const std::vector<torch::Tensor> transferred_tensors = {
       converted.embedding.mtp_bootstrap_embeddings,
-      converted.graph.expanded_kv_seq_lens,
-      converted.graph.expanded_block_tables,
-      converted.graph.expanded_paged_kv_indptr,
-      converted.graph.expanded_paged_kv_indices,
-      converted.graph.expanded_paged_kv_last_page_len,
-      converted.graph.expanded_tiling_data,
       converted.graph.input_tokens_override,
       converted.num_accepted_tokens};
   for (const auto& tensor : transferred_tensors) {
@@ -1207,8 +1194,6 @@ TEST(BatchPackedInputTest, LlmModelInputTransferMovesSpecExecutionTensors) {
   ASSERT_EQ(converted.multi_block_tables.size(), 1u);
   EXPECT_TRUE(converted.multi_block_tables[0].device().is_cpu());
   EXPECT_TRUE(torch::equal(converted.multi_block_tables[0], values));
-  converted.graph.expanded_kv_seq_lens_vec[0] = 9;
-  EXPECT_EQ(params.graph.expanded_kv_seq_lens_vec, (std::vector<int32_t>{5}));
   EXPECT_TRUE(params.num_accepted_tokens.device().is_cpu());
   EXPECT_TRUE(params.mtp_topk_state->device().is_cpu());
 }

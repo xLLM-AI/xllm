@@ -93,7 +93,6 @@ TEST(DcpIndexerCandidateTest,
   metadata.kv_seq_lens = torch::tensor({9, 9}, torch::kInt32);
   metadata.block_table = torch::tensor({{5, 6}, {9, 10}}, torch::kInt32);
   metadata.slot_mapping = torch::tensor({4, 5}, torch::kInt32);
-  metadata.batch_forward_type = BatchForwardType::DECODE;
 
   const KVShardCausalSelectorMetadata selector =
       build_kv_shard_causal_selector_metadata(metadata, layout);
@@ -110,7 +109,7 @@ TEST(DcpIndexerCandidateTest, BuildsRequestedPrefillCausalSelector) {
   metadata.kv_cu_seq_lens = torch::tensor({0, 3}, torch::kInt32);
   metadata.block_table = torch::tensor({{5}}, torch::kInt32);
   metadata.slot_mapping = torch::tensor({20, 21, 22}, torch::kInt32);
-  metadata.batch_forward_type = BatchForwardType::PREFILL;
+  metadata.use_ragged_kv_ = true;
 
   const KVShardCausalSelectorMetadata selector =
       build_kv_shard_causal_selector_metadata(metadata, layout);
@@ -133,9 +132,8 @@ TEST(DcpIndexerCandidateTest,
     metadata.kv_seq_lens = torch::tensor({3}, torch::kInt32);
     metadata.block_table = torch::tensor({{5}}, torch::kInt32);
     metadata.slot_mapping = torch::tensor({20, 21, 22}, torch::kInt32);
-    metadata.batch_forward_type = is_prefill
-                                      ? BatchForwardType::PREFILL
-                                      : BatchForwardType::CHUNKED_PREFILL;
+    metadata.use_ragged_kv_ = is_prefill;
+    metadata.use_paged_prefill_ = !is_prefill;
 
     const auto shard_metadata = build_kv_shard_batch_metadata(metadata, layout);
 
@@ -155,7 +153,7 @@ TEST(DcpIndexerCandidateTest,
 
 TEST(DcpIndexerCandidateTest, SharedBuilderAcceptsRepeatedValidPrefillSlots) {
   AttentionMetadata metadata{};
-  metadata.batch_forward_type = BatchForwardType::PREFILL;
+  metadata.use_ragged_kv_ = true;
   metadata.slot_mapping = torch::tensor({2, 2, -1, -1}, torch::kInt32);
   const KVShardLayout layout(
       /*physical_block_size=*/2, /*dcp_size=*/2, /*dcp_rank=*/1);
@@ -168,7 +166,7 @@ TEST(DcpIndexerCandidateTest, SharedBuilderAcceptsRepeatedValidPrefillSlots) {
 
 TEST(DcpIndexerCandidateTest, MluPrefillSortAllowsRepeatedPadding) {
   AttentionMetadata metadata{};
-  metadata.batch_forward_type = BatchForwardType::PREFILL;
+  metadata.use_ragged_kv_ = true;
   metadata.slot_mapping = torch::tensor({3, -1, 2, -1}, torch::kInt32);
   auto [sorted_slots, sorted_rows] =
       build_prefill_slot_order(metadata.slot_mapping);

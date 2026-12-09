@@ -24,7 +24,6 @@ limitations under the License.
 
 #include "core/framework/config/config_input.h"
 #include "core/framework/config/config_utils.h"
-#include "core/framework/model/model_type.h"
 
 DEFINE_string(draft_model, "", "draft hf model path to the model file.");
 
@@ -108,27 +107,6 @@ std::size_t SpeculativeConfig::num_lookahead_tokens(
 
 bool SpeculativeConfig::supports_host_kv_cache(std::string_view algorithm) {
   return is_eagle_family(algorithm) || is_block_diffusion_algorithm(algorithm);
-}
-
-TargetVerifyMode SpeculativeConfig::classify_target_spec_verify_mode(
-    std::string_view model_type,
-    bool is_python_model) {
-  if (is_qwen3_5_target_model_type(model_type)) {
-    return TargetVerifyMode::EXPANDED_VERIFY;
-  }
-  if (is_glm5_next_target_model_type(model_type)) {
-    return is_python_model ? TargetVerifyMode::EXPANDED_VERIFY
-                           : TargetVerifyMode::CAUSAL_CHUNKED_PREFILL;
-  }
-  if (is_python_model &&
-      (model_type == "deepseek_v32" || model_type == "deepseek_v4" ||
-       model_type == "deepseek_v4_dspark" || model_type == "glm_moe_dsa")) {
-    return TargetVerifyMode::EXPANDED_VERIFY;
-  }
-  if (model_type == "mimo") {
-    return TargetVerifyMode::CAUSAL_CHUNKED_PREFILL;
-  }
-  return TargetVerifyMode::GENERIC;
 }
 
 SpeculativeConfig& SpeculativeConfig::get_instance() {

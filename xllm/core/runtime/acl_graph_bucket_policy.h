@@ -45,6 +45,6 @@ bool is_acl_graph_decode_capture_allowed(uint32_t batch_size,
                                          uint32_t max_batch_size,
                                          uint32_t dp_size,
                                          bool is_graph_warmup,
-                                         int32_t num_decode_tokens_per_req);
+                                         uint32_t num_tokens);
 
 }  // namespace xllm::npu

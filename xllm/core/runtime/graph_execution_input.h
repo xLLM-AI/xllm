@@ -15,6 +15,7 @@ limitations under the License.
 
 #pragma once
 
+#include <absl/container/flat_hash_map.h>
 #include <torch/torch.h>
 
 #include <cstdint>
@@ -47,10 +48,21 @@ class GraphExecutionInput final {
   std::optional<ModelParams> owned_params_;
 };
 
+void stage_graph_tokens(const torch::Tensor& tokens,
+                        const torch::Tensor& positions,
+                        int64_t padded_num_tokens,
+                        torch::Tensor& dst_tokens,
+                        torch::Tensor& dst_positions);
+
+torch::Tensor graph_decode_query_offsets(
+    const torch::Tensor& unit_width_offsets,
+    absl::flat_hash_map<int32_t, torch::Tensor>& offsets_by_width,
+    int64_t num_tokens,
+    int64_t num_requests);
+
 void fill_persistent_graph_cu_seq_lens(const ModelParams& params,
                                        int64_t actual_batch_size,
-                                       int64_t actual_num_tokens,
-                                       int64_t padded_num_tokens,
+                                       int64_t padded_batch_size,
                                        torch::Tensor& q_cu_seq_lens,
                                        torch::Tensor& kv_cu_seq_lens);
 

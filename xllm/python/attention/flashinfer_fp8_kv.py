@@ -34,6 +34,8 @@ if TYPE_CHECKING:
 
 
 class FlashInferFp8KVBackend(FlashInferBackend):
+    _paged_query_backend = "fa3"
+
     def __init__(
         self,
         num_heads: int,
@@ -81,7 +83,7 @@ class FlashInferFp8KVBackend(FlashInferBackend):
         self._prefill_paged_wrapper = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
             workspace,
             "NHD",
-            backend="fa3",
+            backend=self._paged_query_backend,
         )
 
     def bind_kv_caches(self, kv_caches: list[LayerCache]) -> None:
@@ -123,13 +125,13 @@ class FlashInferFp8KVBackend(FlashInferBackend):
     def prepare(self, metadata: AttentionMetadata, *, graph_mode: bool = False) -> None:
         self._metadata = metadata
         self._active_xqa_plan = None
-        if metadata.is_prefill or metadata.is_chunked_prefill:
-            query_indptr = metadata.qo_indptr if metadata.qo_indptr is not None else metadata.q_cu_seq_lens
-            self._prefill_paged_wrapper.plan(
+        if metadata.is_prefill or metadata.is_chunked_prefill or getattr(metadata, "max_query_len", 1) > 1:
+            wrapper, query_indptr, kv_indptr, last_page = self._paged_query_plan_inputs(metadata, graph_mode)
+            wrapper.plan(
                 query_indptr,
-                metadata.paged_kv_indptr,
+                kv_indptr,
                 metadata.paged_kv_indices,
-                metadata.paged_kv_last_page_len,
+                last_page,
                 self.num_heads,
                 self.num_kv_heads,
                 self.head_dim,
@@ -141,6 +143,7 @@ class FlashInferFp8KVBackend(FlashInferBackend):
                 kv_data_type=torch.float8_e4m3fn,
                 o_data_type=self.dtype,
             )
+            self._active_paged_wrapper = wrapper
             return
 
         batch_size = metadata.paged_kv_last_page_len.numel()
@@ -158,9 +161,9 @@ class FlashInferFp8KVBackend(FlashInferBackend):
         metadata = self._metadata
         if metadata is None:
             raise RuntimeError("Native KV prepare() was not called")
-        prefill = metadata.is_prefill or metadata.is_chunked_prefill
-        decode_plan = None if prefill else self._active_xqa_plan
-        if not prefill and decode_plan is None:
+        paged_query = metadata.is_prefill or metadata.is_chunked_prefill or getattr(metadata, "max_query_len", 1) > 1
+        decode_plan = None if paged_query else self._active_xqa_plan
+        if not paged_query and decode_plan is None:
             raise RuntimeError("XQA decode plan must be prepared before writing KV")
         key = k.view(-1, self.num_kv_heads, self.head_dim)
         value = v.view(-1, self.num_kv_heads, self.head_dim)
@@ -174,7 +177,7 @@ class FlashInferFp8KVBackend(FlashInferBackend):
             output = decode_plan.run(query, pages, self._decode_workspace, self.scale, *self._fixed_scales)
         else:
             query = quantize_query_fp8(query, 1.0)
-            output = self._prefill_paged_wrapper.run(
+            output = self._active_paged_wrapper.run(
                 query, pages, k_scale=self._fixed_scales[0], v_scale=self._fixed_scales[1], q_scale=1.0
             )
         return output.view(-1, self.num_heads * self.head_dim)

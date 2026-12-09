@@ -107,7 +107,8 @@ torch::Tensor DeepseekV2AttentionImpl::forward_dcp(
 
   const HeadInfo& heads = tp_heads_;
   const bool enable_dcp_decode = !is_prefill_or_chunked_prefill;
-  const bool enable_dcp_chunked_prefill = attn_metadata.is_chunked_prefill();
+  const bool enable_dcp_chunked_prefill =
+      is_prefill_or_chunked_prefill && !attn_metadata.is_prefill();
   const bool enable_dcp_paged_attention =
       enable_dcp_decode || enable_dcp_chunked_prefill;
   const bool enable_dcp_prefill_cache_write = attn_metadata.is_prefill();

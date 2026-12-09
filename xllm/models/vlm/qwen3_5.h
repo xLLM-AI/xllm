@@ -157,8 +157,10 @@ class Qwen3_5ModelImpl final
                                                /*enable_mla=*/false,
                                                /*attn_mask=*/{},
                                                h.device());
-    layer::AttentionMetadataBuilder::build_linear_prefill(attn_metadata,
-                                                          prefill_block_size);
+    if (attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill()) {
+      layer::AttentionMetadataBuilder::build_linear_prefill(attn_metadata,
+                                                            prefill_block_size);
+    }
     return attn_metadata;
   }
 };

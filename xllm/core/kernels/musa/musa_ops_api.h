@@ -89,7 +89,8 @@ void batch_chunked_prefill(
     std::optional<torch::Tensor> qo_indptr = std::nullopt,
     const torch::Tensor& paged_kv_indptr_host = torch::Tensor(),
     const torch::Tensor& paged_kv_indices_host = torch::Tensor(),
-    const torch::Tensor& paged_kv_last_page_len_host = torch::Tensor());
+    const torch::Tensor& paged_kv_last_page_len_host = torch::Tensor(),
+    bool causal = true);
 
 void batch_decode(const std::string& uri,
                   ffi::Array<int64_t> plan_info,
@@ -105,6 +106,16 @@ void batch_decode(const std::string& uri,
                   double sm_scale,
                   torch::Tensor output,
                   std::optional<torch::Tensor>& output_lse);
+
+void uniform_paged_attention(const torch::Tensor& query,
+                             const torch::Tensor& key_cache,
+                             const torch::Tensor& value_cache,
+                             const torch::Tensor& page_table,
+                             const torch::Tensor& kv_lens,
+                             bool causal,
+                             int64_t sliding_window,
+                             double scale,
+                             torch::Tensor& output);
 
 void fa3_decode(const torch::Tensor& query,
                 const torch::Tensor& k_cache,

@@ -40,15 +40,14 @@ struct MtpPrepareDraftPrefixOutput {
   torch::Tensor logits_indices;
 };
 
-// Each source sequence owns width identical rows in the expanded tables.
 // Hidden states are not copied; the caller retains its verifier hidden view.
 std::optional<MtpPrepareDraftPrefixOutput> try_mtp_prepare_draft_prefix(
     const torch::Tensor& accepted_tokens,
     const torch::Tensor& base_positions,
     const torch::Tensor& base_kv_seq_lens,
-    const torch::Tensor& expanded_block_tables,
+    const torch::Tensor& block_tables,
     int32_t block_size,
-    const torch::Tensor& expanded_shared_block_tables = {});
+    const torch::Tensor& shared_block_tables = {});
 
 std::optional<MtpPrepareNextDraftOutput> try_mtp_prepare_next_draft(
     const torch::Tensor& accepted_tokens,

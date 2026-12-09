@@ -214,10 +214,8 @@ class Qwen2AttentionTest : public ::testing::Test {
     metadata.max_seq_len = max_seq_len;
     metadata.total_kv_len = batch_size * seq_len;
     metadata.compute_dtype = "half";
-    metadata.batch_forward_type = is_chunked_prefill
-                                      ? BatchForwardType::CHUNKED_PREFILL
-                                  : is_prefill ? BatchForwardType::PREFILL
-                                               : BatchForwardType::DECODE;
+    metadata.use_ragged_kv_ = is_prefill && !is_chunked_prefill;
+    metadata.use_paged_prefill_ = is_chunked_prefill;
 
     return metadata;
   }
@@ -349,7 +347,7 @@ TEST_F(Qwen2AttentionTest, MixedSequenceLengthTest) {
   metadata.set_query_lengths(seq_lens);
   metadata.max_seq_len = model_args_.max_position_embeddings();
   metadata.compute_dtype = "half";
-  metadata.batch_forward_type = BatchForwardType::PREFILL;
+  metadata.use_ragged_kv_ = true;
 
   auto output = qwen2_attention(positions, hidden_states, metadata, kv_cache_);
   xllm::Device device(options_.device());
@@ -600,7 +598,7 @@ TEST_F(Qwen2AttentionTest, QuantizedKVCacheChunkedPrefillTest) {
   history_metadata.max_seq_len = max_seq_len;
   history_metadata.total_kv_len = batch_size * history_len;
   history_metadata.compute_dtype = "half";
-  history_metadata.batch_forward_type = BatchForwardType::PREFILL;
+  history_metadata.use_ragged_kv_ = true;
 
   auto history_output = qwen2_attention(history_positions,
                                         history_hidden_states,
@@ -639,7 +637,7 @@ TEST_F(Qwen2AttentionTest, QuantizedKVCacheChunkedPrefillTest) {
   metadata.max_seq_len = max_seq_len;
   metadata.total_kv_len = batch_size * total_seq_len;
   metadata.compute_dtype = "half";
-  metadata.batch_forward_type = BatchForwardType::CHUNKED_PREFILL;
+  metadata.use_paged_prefill_ = true;
 
   // First forward
   auto output =

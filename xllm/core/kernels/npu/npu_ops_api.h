@@ -99,7 +99,9 @@ torch::Tensor npu_fused_infer_attention_decode_get_max_workspace(
     const std::vector<int64_t>& actual_seq_lengths,
     const std::vector<int64_t>& actual_seq_lengths_kv,
     double scale,
-    bool softmax_lse_flag = false);
+    bool softmax_lse_flag = false,
+    const torch::Tensor& mask = {},
+    int64_t sliding_window = 0);
 
 void npu_fused_infer_attention_decode_out(
     const torch::Tensor& query,
@@ -111,7 +113,9 @@ void npu_fused_infer_attention_decode_out(
     double scale,
     const torch::Tensor& workspace,
     torch::Tensor& output,
-    torch::Tensor& softmax_lse);
+    torch::Tensor& softmax_lse,
+    const torch::Tensor& mask = {},
+    int64_t sliding_window = 0);
 
 void npu_fused_infer_attention_decode_out_cached(
     const torch::Tensor& query,
@@ -133,6 +137,7 @@ void batch_decode_acl_graph(const torch::Tensor& query,
                             const torch::Tensor& block_table,
                             const torch::Tensor& seq_lens,
                             const torch::Tensor& tiling_data,
+                            const torch::Tensor& mask,
                             torch::Tensor& output);
 
 torch::Tensor matmul(const torch::Tensor& a,

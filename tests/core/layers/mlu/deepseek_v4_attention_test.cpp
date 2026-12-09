@@ -788,7 +788,9 @@ class DeepseekV4AttentionTest : public ::testing::Test {
       const std::shared_ptr<DSAMetadata>& dsa,
       BatchForwardType phase) const {
     AttentionMetadata attn_metadata;
-    attn_metadata.batch_forward_type = phase;
+    attn_metadata.use_ragged_kv_ = phase.is_prefill();
+    attn_metadata.use_paged_prefill_ =
+        phase.is_chunked_prefill() || phase.is_mixed();
     attn_metadata.q_cu_seq_lens = dsa->q_cu_seq_lens;
     attn_metadata.kv_cu_seq_lens = dsa->kv_cu_seq_lens;
     attn_metadata.q_seq_lens = dsa->q_seq_lens;

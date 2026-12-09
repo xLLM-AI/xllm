@@ -19,6 +19,7 @@ limitations under the License.
 #include <torch/torch.h>
 #include <torch_npu/csrc/core/npu/NPUStream.h>
 
+#include <cmath>
 #include <cstdlib>
 #include <deque>
 #include <memory>
@@ -41,7 +42,6 @@ limitations under the License.
 #include "core/kv_cache/storage/kv_cache.h"
 #include "core/kv_cache/storage/linear_state_restore.h"
 #include "core/layers/common/attention_metadata_builder.h"
-#include "core/layers/common/expanded_decode_metadata_builder.h"
 #include "core/layers/npu_torch/attention.h"
 #include "core/platform/npu/acl_graph_task_update_context.h"
 #include "core/platform/stream.h"
@@ -97,10 +97,10 @@ constexpr int64_t kMaxSeqLen = 256;
 constexpr int64_t kVocabSize = 1000;
 constexpr int64_t kNumBlocks = 100;
 constexpr int64_t kBlockSize = 128;
-constexpr int64_t kAttentionNumHeads = 8;
+constexpr int64_t kAttentionNumHeads = 16;
 constexpr int64_t kAttentionNumKvHeads = 1;
-constexpr int64_t kAttentionHeadDim = 256;
-constexpr double kAttentionScale = 1.0 / 16.0;
+constexpr int64_t kAttentionHeadDim = kHiddenSize / kAttentionNumHeads;
+const double kAttentionScale = 1.0 / std::sqrt(kAttentionHeadDim);
 
 constexpr torch::ScalarType kDtype = torch::kFloat16;
 
@@ -168,8 +168,9 @@ class HybridConv1dMockLM final : public CausalLM {
     auto graph_context = params.graph.acl_graph_task_update_context;
     const bool register_graph_task =
         graph_context != nullptr && graph_context->capturing;
-    if (register_graph_task && !params.graph.expanded_kv_seq_lens_vec.empty()) {
-      captured_spec_verify_block_tables_ = params.graph.expanded_block_tables;
+    if (register_graph_task && params.meta.batch_forward_type.is_decode() &&
+        params.meta.q_max_seq_len > 1) {
+      captured_spec_verify_block_tables_ = params.attention.device.block_tables;
     }
 
     layer::AttentionMetadataBuildOptions metadata_build_options;
@@ -275,7 +276,7 @@ class HybridConv1dMockLM final : public CausalLM {
                                                    /*attn_mask=*/std::nullopt,
                                                    device_,
                                                    metadata_build_options);
-        torch::Tensor query = hidden.to(torch::kBFloat16).contiguous();
+        torch::Tensor query = hidden.contiguous();
         torch::Tensor key = query
                                 .slice(/*dim=*/1,
                                        /*start=*/0,
@@ -448,7 +449,7 @@ class AclGraphTaskUpdateTest : public ::testing::Test {
 
     auto k_cache = torch::zeros(
         {kNumBlocks, kBlockSize, kAttentionNumKvHeads, kAttentionHeadDim},
-        torch::dtype(torch::kBFloat16).device(*device_));
+        torch::dtype(kDtype).device(*device_));
     auto v_cache = torch::zeros_like(k_cache);
     kv_caches.emplace_back(KVCacheTensors{k_cache, v_cache});
     return kv_caches;
@@ -613,8 +614,11 @@ class AclGraphTaskUpdateTest : public ::testing::Test {
 
     fi.input_params.attention.host.q_seq_lens.assign(
         static_cast<size_t>(num_sequences), num_spec_tokens);
-    fi.input_params.linear_state_validity_mask = build_linear_state_mask(
-        fi.input_params.attention.host.kv_cache_tokens_nums, num_sequences);
+    auto& mask = fi.input_params.linear_state_validity_mask;
+    mask.clear();
+    for (int32_t count : fi.input_params.attention.host.kv_cache_tokens_nums) {
+      mask.emplace_back(count > 0);
+    }
 
     fi.input_params.num_accepted_tokens_host.assign(
         static_cast<size_t>(num_sequences), 1);
@@ -635,18 +639,6 @@ class AclGraphTaskUpdateTest : public ::testing::Test {
     }
     fi.token_ids = torch::tensor(token_ids_vec, torch::kInt32).to(*device_);
     fi.positions = torch::tensor(positions_vec, torch::kInt32).to(*device_);
-
-    std::vector<int32_t> expanded_kv_vec;
-    expanded_kv_vec.reserve(static_cast<size_t>(total_tokens));
-    for (int32_t s = 0; s < num_sequences; ++s) {
-      int32_t kv_len =
-          fi.input_params.attention.host.kv_seq_lens[static_cast<size_t>(s)];
-      for (int32_t t = 0; t < num_spec_tokens; ++t) {
-        expanded_kv_vec.push_back(kv_len + t + 1);
-      }
-    }
-    fi.input_params.graph.expanded_kv_seq_lens =
-        torch::tensor(expanded_kv_vec, torch::kInt32).to(*device_);
 
     torch::Tensor host_block_tables =
         fi.input_params.attention.host.block_tables.contiguous();
@@ -672,20 +664,11 @@ class AclGraphTaskUpdateTest : public ::testing::Test {
     fi.input_params.attention.host.new_cache_slots =
         std::move(expanded_cache_slots);
 
-    auto block_tables = fi.input_params.attention.device.block_tables;
-    int64_t block_table_stride = block_tables.size(1);
-    auto expanded_bt =
-        torch::zeros({static_cast<int64_t>(total_tokens), block_table_stride},
-                     block_tables.options());
-    for (int32_t s = 0; s < num_sequences; ++s) {
-      for (int32_t t = 0; t < num_spec_tokens; ++t) {
-        expanded_bt[s * num_spec_tokens + t] = block_tables[s];
-      }
+    for (int32_t& length : fi.input_params.attention.host.kv_seq_lens) {
+      length += num_spec_tokens;
     }
-    fi.input_params.graph.expanded_block_tables = std::move(expanded_bt);
-    fi.input_params.graph.expanded_kv_seq_lens_vec = std::move(expanded_kv_vec);
-    layer::ExpandedDecodeMetadataBuilder::populate_expanded_layout(
-        fi.input_params, kBlockSize);
+    fi.input_params.meta.kv_max_seq_len =
+        std::ranges::max(fi.input_params.attention.host.kv_seq_lens);
 
     std::vector<int32_t> q_cu_vec;
     q_cu_vec.reserve(static_cast<size_t>(num_sequences + 1));
@@ -893,8 +876,7 @@ TEST_F(AclGraphTaskUpdateTest,
              .item<float>();
 }
 
-TEST_F(AclGraphTaskUpdateTest,
-       Qwen35OptOutKeepsPagedAttentionForExpandedSpecVerify) {
+TEST_F(AclGraphTaskUpdateTest, Qwen35RunsGroupedPagedAttentionForVerification) {
   constexpr int32_t kNumSequences = 2;
   constexpr int32_t kNumSpecTokens = 4;
   auto pa_model = std::make_unique<HybridConv1dMockLM>(
@@ -1042,8 +1024,8 @@ TEST_F(AclGraphTaskUpdateTest, SpecVerifyReplayWithAndWithoutFia) {
       SCOPED_TRACE("spec_width=" + std::to_string(spec_width));
       options_.num_speculative_tokens(spec_width - 1);
       reset_sequences();
-      auto fia_model =
-          std::make_unique<HybridConv1dMockLM>(graph_args, *device_);
+      auto fia_model = std::make_unique<HybridConv1dMockLM>(
+          graph_args, *device_, enable_fia_decode);
       auto batch = create_decode_batch(/*batch_size=*/1);
       ASSERT_FALSE(batch->empty());
 
@@ -1061,28 +1043,23 @@ TEST_F(AclGraphTaskUpdateTest, SpecVerifyReplayWithAndWithoutFia) {
                       forward_input.positions,
                       kv_graph,
                       forward_input.input_params);
-      ASSERT_TRUE(fia_model->saw_causal_conv_and_fia_graph_tasks());
+      ASSERT_TRUE(fia_model->saw_causal_conv_graph_task());
+      ASSERT_EQ(fia_model->saw_fia_graph_task(), enable_fia_decode);
       const torch::Tensor& captured_block_tables =
           fia_model->captured_spec_verify_block_tables();
       ASSERT_TRUE(captured_block_tables.defined());
       ASSERT_TRUE(captured_block_tables.is_contiguous());
-      EXPECT_EQ(captured_block_tables.sizes(),
-                forward_input.input_params.graph.expanded_block_tables.sizes());
+      EXPECT_EQ(captured_block_tables.size(/*dim=*/0), 1);
       const void* captured_block_table_storage =
           captured_block_tables.data_ptr();
 
       forward_input.input_params.meta.is_graph_warmup = false;
-      const auto& expanded_kv_seq_lens =
-          forward_input.input_params.graph.expanded_kv_seq_lens_vec;
-      ASSERT_EQ(expanded_kv_seq_lens.size(), static_cast<size_t>(spec_width));
-      const SpecVerifyGraphTaskSignal signal{
+      const DecodeGraphTaskSignal signal{
           .linear_state_id =
               forward_input.input_params.embedding.linear_state_ids.front(),
           .num_accepted_tokens =
               forward_input.input_params.num_accepted_tokens_host.front(),
-          .block_table_width =
-              forward_input.input_params.attention.device.block_tables.size(1),
-          .max_kv_seq_len = expanded_kv_seq_lens.back(),
+          .max_kv_seq_len = forward_input.input_params.meta.kv_max_seq_len,
       };
 
       Stream signal_stream(*device_);
@@ -1096,8 +1073,7 @@ TEST_F(AclGraphTaskUpdateTest, SpecVerifyReplayWithAndWithoutFia) {
         if (spec_width == 5 && replay_index == 0) {
           ++replay_signal.num_accepted_tokens;
         }
-        graph_exec->prepare_static_mtp_graph_tasks(replay_signal,
-                                                   signal_stream);
+        graph_exec->prepare_decode_graph_tasks(replay_signal, signal_stream);
         auto graph_out = graph_exec->run(forward_input.token_ids,
                                          forward_input.positions,
                                          kv_graph,
@@ -1107,14 +1083,14 @@ TEST_F(AclGraphTaskUpdateTest, SpecVerifyReplayWithAndWithoutFia) {
                                             kv_eager,
                                             forward_input.input_params);
 
-        EXPECT_TRUE(captured_block_tables.is_contiguous());
         EXPECT_EQ(captured_block_tables.data_ptr(),
                   captured_block_table_storage);
+        const auto& request_tables =
+            forward_input.input_params.attention.device.block_tables;
         EXPECT_TRUE(torch::equal(
-            captured_block_tables,
-            forward_input.input_params.graph.expanded_block_tables));
-        EXPECT_EQ(eager_out.hidden_states.sizes(),
-                  graph_out.hidden_states.sizes());
+            captured_block_tables.narrow(
+                /*dim=*/1, /*start=*/0, request_tables.size(/*dim=*/1)),
+            request_tables));
         EXPECT_TRUE(torch::allclose(eager_out.hidden_states.to(torch::kFloat32),
                                     graph_out.hidden_states.to(torch::kFloat32),
                                     /*rtol=*/1e-2,

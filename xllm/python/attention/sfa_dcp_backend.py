@@ -120,7 +120,7 @@ class SfaDcpAttentionBackend(NpuPagedAttentionBackend):
         *,
         graph_mode: bool = False,
     ) -> None:
-        expanded_metadata = self._prepare(metadata, graph_mode=graph_mode)
+        self._prepare(metadata, graph_mode=graph_mode)
         self._sfa_metadata = None
         if self._kv_layout is None or self._builder is None:
             return
@@ -136,7 +136,7 @@ class SfaDcpAttentionBackend(NpuPagedAttentionBackend):
                 self._mla_max_seqlen_k = prepared.block_table.shape[1] * self.logical_page_size
         else:
             slot_mapping = metadata.slot_mapping
-            kv_seq_lens = expanded_metadata.kv_seq_lens if expanded_metadata is not None else metadata.kv_seq_lens
+            kv_seq_lens = metadata.kv_seq_lens
         block_table = self._block_table_i32
         if block_table is None:
             raise RuntimeError("SFA DCP requires a block table.")
@@ -163,10 +163,6 @@ class SfaDcpAttentionBackend(NpuPagedAttentionBackend):
             )
         self._expanded_indexer_block_table = expanded
 
-        # Speculative verification expands each request into one row per
-        # proposed token.  Use the same expanded row layout as the parent
-        # paged-attention backend; reading the outer metadata here would build
-        # a DCP context with fewer requests than local slots and query rows.
         num_reqs = int(block_table.shape[0])
         num_input_tokens = int(local_slots.numel())
         seq_lens = kv_seq_lens.to(dtype=torch.int32)[:num_reqs]
@@ -178,7 +174,7 @@ class SfaDcpAttentionBackend(NpuPagedAttentionBackend):
             )
 
         num_prefills = 0
-        if not graph_mode and expanded_metadata is None and (metadata.is_prefill or metadata.is_chunked_prefill):
+        if not graph_mode and (metadata.is_prefill or metadata.is_chunked_prefill):
             num_prefills = num_reqs
 
         if isinstance(prepared, _PreparedMlaAttention) and num_prefills == 0:

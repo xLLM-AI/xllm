@@ -240,12 +240,12 @@ class DsaAttentionBackend(AttentionBackend):
             row_count = max(
                 len(kv_seq_lens),
                 len(q_seq_lens or ()),
-                int(positions.numel()),
                 1,
             )
-            dummy_kv_len = max(self.index_topk, self.sliding_window, 1)
+            if not q_seq_lens:
+                q_seq_lens = [max(max_query_len, 1)] * row_count
+            dummy_kv_len = max(self.index_topk, self.sliding_window, max(q_seq_lens))
             kv_seq_lens = [dummy_kv_len] * row_count
-            q_seq_lens = [1] * row_count
             host_device = kv_seq_lens_host.device if kv_seq_lens_host is not None else torch.device("cpu")
             multi_block_tables = self._build_empty_dp_block_tables(
                 multi_block_tables,

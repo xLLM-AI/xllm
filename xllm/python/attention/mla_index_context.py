@@ -17,7 +17,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from dataclasses import dataclass, fields
 from typing import Protocol
 
@@ -40,8 +39,6 @@ class KPoolIndexContext:
     tail: torch.Tensor
     tail_read_indices: torch.Tensor | None
     tail_write_indices: torch.Tensor | None
-    query_lens: Sequence[int] = ()
-    query_lens_device: torch.Tensor | None = None
     triton_compatible: bool = False
 
 
@@ -53,7 +50,6 @@ class MlaIndexContextBuilder(Protocol):
         *,
         layer_cache: object,
         io_indices: tuple[torch.Tensor | None, torch.Tensor | None],
-        metadata: object,
         triton_compatible: bool,
     ) -> object | None: ...
 
@@ -76,7 +72,6 @@ class KPoolMlaIndexContextBuilder:
         *,
         layer_cache: object,
         io_indices: tuple[torch.Tensor | None, torch.Tensor | None],
-        metadata: object,
         triton_compatible: bool,
     ) -> KPoolIndexContext | None:
         tail = getattr(layer_cache, "kpool_tail", None)
@@ -87,8 +82,6 @@ class KPoolMlaIndexContextBuilder:
             tail=tail,
             tail_read_indices=read_indices,
             tail_write_indices=write_indices,
-            query_lens=tuple(getattr(metadata, "kpool_query_lens", ())),
-            query_lens_device=getattr(metadata, "kpool_query_lens_device", None),
             triton_compatible=triton_compatible,
         )
 

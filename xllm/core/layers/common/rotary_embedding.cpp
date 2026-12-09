@@ -173,9 +173,11 @@ void MRotaryEmbeddingImpl::forward(torch::Tensor& q,
     return;
   }
 
-  bool only_prefill =
-      (attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill());
-  if (!only_prefill || mrope_section_.empty()) {
+  const bool apply_mrope =
+      !mrope_section_.empty() &&
+      (attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill() ||
+       (positions.dim() == 2 && attn_metadata.max_query_len() > 1));
+  if (!apply_mrope) {
     torch::Tensor position_ids = positions;
     if (positions.dim() == 2) {
       position_ids = positions[0];
@@ -188,9 +190,9 @@ void MRotaryEmbeddingImpl::forward(torch::Tensor& q,
                                         attn_metadata.is_prefill());
   }
 
+  CHECK(attn_metadata.mrope_cos.defined() && attn_metadata.mrope_sin.defined());
   int64_t num_tokens = positions.size(-1);
   mrope_cu_seq_lens_[1] = num_tokens;
-  CHECK(attn_metadata.mrope_cos.defined() && attn_metadata.mrope_sin.defined());
   xllm::kernel::RotaryParams rotary_params;
   rotary_params.q = q;
   rotary_params.k = k;

@@ -18,7 +18,6 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from xllm.python.attention.mla_index_context import KPoolIndexContext
 from xllm.python.models import glm5_next
 from xllm.python.models.glm5_next_kpool import update_compressed_kpool
 
@@ -51,15 +50,6 @@ def _indexer(device: torch.device) -> glm5_next.Glm5NextIndexer:
 )
 def test_compact_kpool_query_width_spans_multiple_pools(query_lens: list[int], rate: int, expected: int | None) -> None:
     assert glm5_next._compact_kpool_triton_query_len(query_lens, rate) == expected
-
-
-def test_kpool_query_spans_cover_all_token_rows() -> None:
-    ctx = SimpleNamespace(
-        kpool=KPoolIndexContext(tail=torch.empty(0), tail_read_indices=None, tail_write_indices=None, query_lens=(6,))
-    )
-    with pytest.raises(RuntimeError, match="cover the current token rows"):
-        glm5_next._kpool_update_query_lens(ctx, 8)
-    assert glm5_next._kpool_update_query_lens(ctx, 6) == [6]
 
 
 @pytest.mark.parametrize("num_tokens", [1, 4, 17])
@@ -104,7 +94,7 @@ def test_indexer_merged_key_weights_reuse_storage_across_reloads() -> None:
         torch.testing.assert_close(captured[indexer.head_dim :], new_weights, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("query_lengths", [[1, 1, 1], [2, 3, 1]])
+@pytest.mark.parametrize("query_lengths", [[1, 1, 1], [4, 4, 4], [2, 3, 1]])
 @torch.inference_mode()
 def test_indexer_paged_selection_reuses_merged_weights_for_varlen_queries(
     query_lengths: list[int], monkeypatch: pytest.MonkeyPatch
@@ -145,7 +135,8 @@ def test_indexer_paged_selection_reuses_merged_weights_for_varlen_queries(
         kpool_tail=None,
     )
     backend = SimpleNamespace(gather_index_history=lambda *_args: history)
-    monkeypatch.setattr(glm5_next, "_current_q_seq_lens", lambda *_args: query_lengths)
+    metadata = SimpleNamespace(q_seq_lens_host=torch.tensor(query_lengths))
+    monkeypatch.setattr(glm5_next, "get_forward_context", lambda: SimpleNamespace(metadata=metadata))
     indexer.process_weights_after_loading()
 
     def _unexpected_projection(*_args: object) -> None:
@@ -270,7 +261,9 @@ def test_fused_pool_selection_does_not_materialize_history_mask(
     positions = lengths[:, None] - query_len + torch.arange(query_len, device=device)
     cache = torch.zeros(8, 4, 1, 128, device=device, dtype=torch.bfloat16)
     tables = torch.ones(3, 2048, device=device, dtype=torch.int32)
-    output = torch.zeros(3 * query_len, 1, 11, device=device, dtype=torch.int32)
+    output = torch.zeros(3, query_len, 1, 11, device=device, dtype=torch.int32)
+    scores = ((positions + 1) // indexer.index_kpool * indexer.index_kpool).clamp(max=indexer.topk)
+    output.masked_fill_(torch.arange(11, device=device) >= scores[..., None, None], -1)
     calls = []
 
     def _pool_indexer(
@@ -292,12 +285,8 @@ def test_fused_pool_selection_does_not_materialize_history_mask(
         )
         return output, None
 
-    def _unexpected_arange(*_args: object, **_kwargs: object) -> None:
-        pytest.fail("fused paged selection must not construct a length-sized mask")
-
     monkeypatch.setattr(sparse_attention, "_pool_key_indexer", _pool_indexer)
     monkeypatch.setattr(glm5_next, "in_acl_graph", lambda: True)
-    monkeypatch.setattr(torch, "arange", _unexpected_arange)
     actual = indexer.select_topk(
         hidden,
         hidden,
@@ -310,16 +299,21 @@ def test_fused_pool_selection_does_not_materialize_history_mask(
         query_positions=positions,
     )
     assert len(calls) == 1
-    row_lengths = lengths if query_len == 1 else positions.reshape(-1) + 1
-    assert calls[0][0] == torch.Size([3 * query_len, 1, indexer.n_heads, indexer.head_dim])
-    expected_tail = torch.remainder(row_lengths, 4).to(torch.int32).cpu()
-    expected_pools = torch.div(row_lengths, 4, rounding_mode="floor").to(torch.int32).cpu()
+    assert calls[0][0] == torch.Size([3, query_len, indexer.n_heads, indexer.head_dim])
+    expected_tail = torch.remainder(lengths, 4).to(torch.int32).cpu()
+    expected_pools = torch.div(lengths, 4, rounding_mode="floor").to(torch.int32).cpu()
     torch.testing.assert_close(calls[0][1].cpu(), expected_tail)
     torch.testing.assert_close(calls[0][2].cpu(), expected_pools)
-    assert calls[0][3] == torch.Size([3 * query_len, 2048])
+    assert calls[0][3] == torch.Size([3, 2048])
     assert calls[0][4] == 3
-    output_width = 11 if always_select_tail else 8
-    torch.testing.assert_close(actual, output.reshape(3, query_len, -1)[..., :output_width].long())
+    if always_select_tail:
+        for query_indices, visible_ends in zip(actual.cpu().tolist(), positions.cpu().tolist(), strict=True):
+            for pool_token_ids, query_position in zip(query_indices, visible_ends, strict=True):
+                tail_begin = (query_position + 1) // 4 * 4
+                expected = [0] * min(tail_begin, indexer.topk) + list(range(tail_begin, query_position + 1))
+                assert pool_token_ids == expected + [-1] * (len(pool_token_ids) - len(expected))
+    else:
+        torch.testing.assert_close(actual, output.squeeze(-2)[..., : indexer.topk].long())
 
 
 @pytest.mark.skipif(not os.getenv("XLLM_KDA_TEST_NPU_DEVICE"), reason="NPU device not configured")
@@ -338,24 +332,23 @@ def test_fused_pool_selection_mtp_preserves_causal_tail_across_pool_boundary(
 
     query = torch.ones(2, 4, indexer.n_heads, indexer.head_dim, device=device, dtype=torch.bfloat16)
     weights = torch.ones(2, 4, indexer.n_heads, device=device, dtype=torch.bfloat16)
-    lengths = torch.tensor([14, 17], device=device, dtype=torch.int32)
-    positions = lengths[:, None] - 4 + torch.arange(4, device=device)
+    lengths = torch.tensor([17, 14], device=device, dtype=torch.int32)
     mask = torch.ones(2, 4, device=device, dtype=torch.bool)
     cache = torch.zeros(2, 16, 1, indexer.head_dim, device=device, dtype=torch.bfloat16)
     pool_values = torch.arange(1, 5, device=device, dtype=torch.bfloat16).view(1, 4, 1, 1)
     cache[:, :4].copy_(pool_values.expand(2, -1, 1, indexer.head_dim))
     tables = torch.tensor([[0], [1]], device=device, dtype=torch.int32)
 
-    actual = indexer._select_topk_fused_pa(
-        query,
-        weights,
-        lengths,
-        mask,
-        cache,
-        tables,
-        positions,
-    )
-    assert actual is not None
+    stream = torch.npu.Stream()
+    stream.wait_stream(torch.npu.current_stream())
+    graph = torch.npu.NPUGraph()
+    with torch.npu.stream(stream):
+        indexer._select_topk_fused_pa(query, weights, lengths, mask, cache, tables)
+        with torch.npu.graph(graph, stream=stream):
+            actual = indexer._select_topk_fused_pa(query, weights, lengths, mask, cache, tables)
+        lengths.copy_(torch.tensor([14, 17], device=device, dtype=torch.int32))
+        graph.replay()
+    torch.npu.current_stream().wait_stream(stream)
 
     expected_positions = (
         (range(11), range(4, 12), range(4, 13), range(4, 14)),

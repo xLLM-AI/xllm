@@ -20,30 +20,28 @@ limitations under the License.
 
 #include <limits>
 
-#include "acl/acl.h"
 #include "core/kernels/npu/tilelang/dispatch_registry.h"
 #include "core/kernels/npu/tilelang/tilelang_ops_api.h"
 
-#ifndef XLLM_TL_SPEC_VERIFY_ATTENTION_TILING_UPDATE_REGISTRY_INC
-#error "XLLM_TL_SPEC_VERIFY_ATTENTION_TILING_UPDATE_REGISTRY_INC is not defined"
+#ifndef XLLM_TL_DECODE_PAGED_ATTENTION_TILING_UPDATE_REGISTRY_INC
+#error \
+    "XLLM_TL_DECODE_PAGED_ATTENTION_TILING_UPDATE_REGISTRY_INC is not defined"
 #endif
 
 namespace xllm::kernel::npu::tilelang {
 namespace {
-#include XLLM_TL_SPEC_VERIFY_ATTENTION_TILING_UPDATE_REGISTRY_INC
+#include XLLM_TL_DECODE_PAGED_ATTENTION_TILING_UPDATE_REGISTRY_INC
 
-static_assert(kSpecVerifyAttentionTilingUpdateRegistry.size() == 1);
-static_assert(kSpecVerifyAttentionTilingUpdateRegistry.front().spec.dtype ==
+static_assert(kDecodePagedAttentionTilingUpdateRegistry.size() == 1);
+static_assert(kDecodePagedAttentionTilingUpdateRegistry.front().spec.dtype ==
               TilelangDType::kInt32);
 }  // namespace
 
-void spec_verify_attention_tiling_update(
+void decode_paged_attention_tiling_update(
     const torch::Tensor& src_kv_seq_lens,
     torch::Tensor& tiling_data,
     const PagedAttentionTilingLayout& layout,
-    int32_t block_size,
-    int32_t max_kv_seq_len,
-    uint32_t kv_split_core_count) {
+    int32_t max_kv_seq_len) {
   CHECK_EQ(src_kv_seq_lens.device().type(), c10::DeviceType::PrivateUse1);
   CHECK_EQ(tiling_data.device(), src_kv_seq_lens.device())
       << "attention tiling source and destination must be on the same NPU";
@@ -56,31 +54,26 @@ void spec_verify_attention_tiling_update(
       << "attention tiling layout cannot represent " << num_rows << " rows";
   CHECK_GE(tiling_data.numel(), layout.buffer_words);
   for (const int64_t offset : {layout.max_kv_seq_len_offset,
-                               layout.kv_split_length_offset,
+                               layout.mask_capacity_word_idx_,
                                layout.row_kv_seq_len_offset,
+                               layout.request_mask_word_idx_,
                                layout.row_stride_words}) {
     CHECK_LE(offset, std::numeric_limits<int32_t>::max());
   }
   CHECK_GT(max_kv_seq_len, 0);
-  CHECK_GT(kv_split_core_count, 0);
   CHECK_LE(num_rows, std::numeric_limits<int32_t>::max());
-  const int64_t num_kv_blocks = 1 + (max_kv_seq_len - 1) / block_size;
-  const int64_t kv_split_length =
-      ((num_kv_blocks + kv_split_core_count - 1) / kv_split_core_count) *
-      block_size;
-  CHECK_LE(kv_split_length, std::numeric_limits<int32_t>::max());
   CHECK(src_kv_seq_lens.is_contiguous());
   CHECK(tiling_data.is_contiguous());
-  aclrtStream stream =
+  const auto stream =
       c10_npu::getCurrentNPUStream(src_kv_seq_lens.device().index()).stream();
-  kSpecVerifyAttentionTilingUpdateRegistry.front().fn(
+  kDecodePagedAttentionTilingUpdateRegistry.front().fn(
       reinterpret_cast<uint8_t*>(const_cast<void*>(src_kv_seq_lens.data_ptr())),
       reinterpret_cast<uint8_t*>(tiling_data.data_ptr()),
       max_kv_seq_len,
-      static_cast<int32_t>(kv_split_length),
       static_cast<int32_t>(layout.max_kv_seq_len_offset),
-      static_cast<int32_t>(layout.kv_split_length_offset),
+      static_cast<int32_t>(layout.mask_capacity_word_idx_),
       static_cast<int32_t>(layout.row_kv_seq_len_offset),
+      static_cast<int32_t>(layout.request_mask_word_idx_),
       static_cast<int32_t>(layout.row_stride_words),
       num_rows,
       tiling_data.numel(),

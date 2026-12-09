@@ -578,12 +578,6 @@ TEST(DecodeGraphBucketTest, UsesSharedWidthForActiveDpShards) {
   EXPECT_EQ(runtime::get_decode_graph_dp_token_counts(
                 {16, 16, 20, 12, 16, 16, 12, 20}, 32),
             (std::vector<int32_t>{32, 32, 32, 32, 32, 32, 32, 32}));
-  EXPECT_EQ(runtime::get_decode_graph_dp_layout_token_count(
-                /*dp_size=*/8, /*graph_token_count=*/32),
-            256);
-  EXPECT_EQ(runtime::get_decode_graph_dp_layout_token_count(
-                /*dp_size=*/8, /*graph_token_count=*/4),
-            32);
 }
 
 TEST(DecodeGraphWarmupPlanTest, UsesLocalDpBatchesAndKeepsPartialBatch) {

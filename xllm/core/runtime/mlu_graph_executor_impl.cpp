@@ -106,15 +106,10 @@ xllm::ModelOutput make_graph_output(const torch::Tensor& hidden_states,
   return xllm::ModelOutput(hidden_states);
 }
 
-int64_t extra_rows_of(const xllm::mlu::GraphLayout& layout) {
-  return (layout.padded_num_reqs - layout.num_reqs) *
-         layout.tokens_per_request / layout.attention_row_query_len;
-}
-
 enum class GraphAction : int8_t { EAGER, CAPTURE, REPLAY };
 
 // Compare fields directly so hash collisions cannot split DP graph actions.
-constexpr int64_t kGraphPacketFields = 12;
+constexpr int64_t kGraphPacketFields = 10;
 constexpr int64_t kGraphPacketSize = 32;
 
 GraphAction agree_graph_action(const xllm::mlu::GraphPlan* plan,
@@ -145,15 +140,13 @@ GraphAction agree_graph_action(const xllm::mlu::GraphPlan* plan,
     packet[1] = cache_hit ? 1 : 0;
     packet[2] = plan->layout.padded_num_tokens;
     packet[3] = plan->layout.padded_num_reqs;
-    packet[4] = plan->layout.tokens_per_request;
-    packet[5] = plan->layout.attention_row_query_len;
-    packet[6] = plan->layout.cache_pad_slot;
-    packet[7] = plan->history_capacity;
-    packet[8] = plan->main_block_table_columns;
-    packet[9] = plan->key.has_input_embedding;
-    packet[10] =
+    packet[4] = plan->layout.cache_pad_slot;
+    packet[5] = plan->history_capacity;
+    packet[6] = plan->main_block_table_columns;
+    packet[7] = plan->key.has_input_embedding;
+    packet[8] =
         static_cast<int64_t>(plan->key.multi_block_table_column_counts.size());
-    packet[11] = plan->key.grouped;
+    packet[9] = plan->grouped;
     std::copy(plan->key.multi_block_table_column_counts.begin(),
               plan->key.multi_block_table_column_counts.end(),
               packet + kGraphPacketFields);
@@ -266,8 +259,7 @@ GraphPersistentParam::GraphPersistentParam(const ModelArgs& args,
 void GraphPersistentParam::bind_buffers(ModelParams& graph_params,
                                         const GraphPlan& plan) {
   const GraphLayout& layout = plan.layout;
-  const int64_t num_seqs =
-      layout.padded_num_tokens / layout.attention_row_query_len;
+  const int64_t num_seqs = layout.padded_num_reqs;
   auto& attention = graph_params.attention.device;
   attention.q_seq_lens = q_seq_lens_.slice(0, 0, num_seqs);
   attention.q_cu_seq_lens = torch::Tensor();
@@ -302,7 +294,7 @@ void GraphPersistentParam::update_input_buffer(const torch::Tensor& tokens,
                                                ModelParams& graph_params,
                                                const GraphPlan& plan) {
   const GraphLayout& layout = plan.layout;
-  const int64_t extra_rows = extra_rows_of(layout);
+  const int64_t extra_rows = layout.padded_num_reqs - layout.num_reqs;
   const int32_t dim = use_mrope_ ? 1 : 0;
   const auto copy_rows = [](const torch::Tensor& dst,
                             const torch::Tensor& src,
@@ -333,20 +325,11 @@ void GraphPersistentParam::update_input_buffer(const torch::Tensor& tokens,
   auto& host = graph_params.attention.host;
   host.q_seq_lens = params.attention.host.q_seq_lens;
   host.kv_seq_lens = params.attention.host.kv_seq_lens;
-  host.kpool_query_lens = params.attention.host.kpool_query_lens;
-  util::pad_uniform_decode_lens(host.q_seq_lens,
-                                host.kv_seq_lens,
-                                extra_rows,
-                                layout.attention_row_query_len - 1);
-  if (!host.kpool_query_lens.empty()) {
-    host.kpool_query_lens.resize(layout.padded_num_reqs,
-                                 layout.tokens_per_request);
-  }
-
+  util::pad_uniform_decode_lens(host.q_seq_lens, host.kv_seq_lens, extra_rows);
   auto& attention = graph_params.attention.device;
   copy_rows(attention.q_seq_lens,
             params.attention.device.q_seq_lens,
-            layout.attention_row_query_len);
+            layout.padded_num_tokens / layout.padded_num_reqs);
   copy_rows(attention.kv_seq_lens, params.attention.device.kv_seq_lens, 0);
 
   copy_rows(attention.new_cache_slots,
@@ -394,7 +377,7 @@ void GraphPersistentParam::update_input_buffer(const torch::Tensor& tokens,
     graph_params.num_accepted_tokens_host = params.num_accepted_tokens_host;
     graph_params.num_accepted_tokens_host.resize(layout.padded_num_reqs, 1);
   }
-  if (plan.key.grouped) {
+  if (plan.grouped) {
     for (std::size_t i = 0; i < graph_params.multi_block_tables.size(); ++i) {
       copy_rows(
           graph_params.multi_block_tables[i], params.multi_block_tables[i], 0);
@@ -456,8 +439,6 @@ void MluGraph::prepare_model_graph_metadata(CausalLM* model,
       captured.attention.device.block_tables;
   graph_params.attention.host.q_seq_lens = captured.attention.host.q_seq_lens;
   graph_params.attention.host.kv_seq_lens = captured.attention.host.kv_seq_lens;
-  graph_params.attention.host.kpool_query_lens =
-      captured.attention.host.kpool_query_lens;
   graph_params.embedding.linear_state_indices =
       captured.embedding.linear_state_indices;
   graph_params.num_accepted_tokens = captured.num_accepted_tokens;
@@ -553,27 +534,27 @@ void MluGraph::update_input_buffer(CausalLM* model,
 
     ModelParams& graph_params = params_.value();
     graph_params.enable_graph = true;
-    graph_params.meta.num_sequences =
-        plan_.layout.padded_num_tokens / plan_.layout.attention_row_query_len;
+    graph_params.meta.num_sequences = plan_.layout.padded_num_reqs;
     if (plan_.history_capacity > 0) {
       graph_params.meta.kv_max_seq_len = plan_.history_capacity;
     }
     graph_params.attn_metadata.reset();
     graph_params.num_accepted_tokens =
-        plan_.key.grouped && plan_.layout.attention_row_query_len > 1 &&
+        plan_.grouped &&
+                plan_.layout.padded_num_tokens > plan_.layout.padded_num_reqs &&
                 !params.embedding.linear_state_ids.empty()
             ? torch::empty(
                   {plan_.layout.padded_num_reqs},
                   torch::dtype(/*dtype=*/torch::kInt32).device(tokens.device()))
             : torch::Tensor();
     graph_params.num_accepted_tokens_host.clear();
-    if (plan_.key.grouped) {
+    if (plan_.grouped) {
       graph_params.multi_block_tables.clear();
       graph_params.multi_block_tables.reserve(params.multi_block_tables.size());
       for (const torch::Tensor& table : params.multi_block_tables) {
-        graph_params.multi_block_tables.emplace_back(torch::empty(
-            {table.size(0) + extra_rows_of(plan_.layout), table.size(1)},
-            table.options()));
+        graph_params.multi_block_tables.emplace_back(
+            torch::empty({plan_.layout.padded_num_reqs, table.size(/*dim=*/1)},
+                         table.options()));
       }
     }
 
@@ -759,9 +740,7 @@ ModelOutput MluGraphExecutorImpl::run(const torch::Tensor& tokens,
     graphs_[plan->key] = std::move(graph);
 
     LOG(INFO) << "MLU graph captured: padded_num_reqs="
-              << plan->layout.padded_num_reqs
-              << ", tokens_per_request=" << plan->layout.tokens_per_request
-              << ", grouped=" << plan->key.grouped
+              << plan->layout.padded_num_reqs << ", grouped=" << plan->grouped
               << ", draft=" << options_.is_draft_engine()
               << ", padded_num_tokens=" << plan->layout.padded_num_tokens;
     log_memory_after_capture();

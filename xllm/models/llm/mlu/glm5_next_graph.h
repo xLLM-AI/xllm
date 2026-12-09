@@ -52,8 +52,7 @@ inline void Glm5NextGraphMetadataState::prepare(const torch::Tensor& positions,
     // Zero sizes the workspace from the static block-table width.
     metadata_->max_seq_len = 0;
     params.attn_metadata = metadata_;
-    layer::prepare_glm5_next_kpool_metadata(*params.attn_metadata,
-                                            positions.device());
+    layer::prepare_glm5_next_kpool_metadata(*params.attn_metadata);
     return;
   }
   params.attn_metadata = metadata_;

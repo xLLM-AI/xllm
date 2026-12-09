@@ -30,7 +30,6 @@ limitations under the License.
 #include "core/common/types.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/model_config.h"
-#include "core/framework/config/speculative_config.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/model/model_type.h"
 #include "core/framework/multimodal/content_hash.h"
@@ -257,9 +256,6 @@ bool DraftModelSpecWorkerImpl::init_model(const std::string& model_weights_path,
   }
   if (impl_->get_status() == WorkerImpl::Status::LOADED) {
     context_ = impl_->context_;
-    target_verify_mode_ = SpeculativeConfig::classify_target_spec_verify_mode(
-        context_.get_model_args().model_type(),
-        ModelConfig::is_python_model_impl(context_.get_model_impl()));
   }
   if (result && draft_impl_->get_status() == WorkerImpl::Status::LOADED) {
     auto& draft_model = *draft_impl_->get_causal_lm();
@@ -625,94 +621,37 @@ void DraftModelSpecWorkerImpl::write_target_prefill_context(
   sample.selected_embeddings = torch::Tensor();
 }
 
-int32_t DraftModelSpecWorkerImpl::logical_block_size() const {
-  return options_.block_size() * parallel_args_.kv_split_size_effective();
-}
-
 void DraftModelSpecWorkerImpl::update_decode_step_input(
     ForwardInput& input,
     const std::vector<EmbeddingCache::DecodeState>& last_states) const {
-  const bool enable_cache_correction = this->enable_schedule_overlap();
-  const bool chunked_verify = target_verify_mode_ != TargetVerifyMode::GENERIC;
-  const bool positions_decoupled =
-      !impl_->context_.get_model_args().rope_scaling_mrope_section().empty();
+  const bool enable_overlap = enable_schedule_overlap();
   const int32_t num_sequences = input.input_params.meta.num_sequences;
-
-  std::vector<int32_t> token_ids_vec;
-  std::vector<int32_t> positions_vec;
-  std::vector<int32_t> kv_seq_lens_vec;
-  token_ids_vec.reserve(num_sequences);
-  positions_vec.reserve(num_sequences);
-  kv_seq_lens_vec.reserve(static_cast<std::size_t>(num_sequences));
-
   const Slice<int32_t> input_token_ids = tensor_slice(input.token_ids_host);
   const Slice<int32_t> input_positions = tensor_slice(input.positions_host);
-  const torch::Tensor& block_tables =
-      input.input_params.attention.host.block_tables;
-  const bool clamp_active =
-      chunked_verify && block_tables.defined() && block_tables.dim() == 2;
-  const int32_t verify_lens = options_.num_speculative_tokens() + 1;
-  const int32_t allocated_kv_len =
-      clamp_active
-          ? static_cast<int32_t>(block_tables.size(1)) * logical_block_size()
-          : 0;
-  const int32_t max_valid_position = allocated_kv_len - verify_lens;
+  const auto host_options = torch::TensorOptions()
+                                .dtype(/*dtype=*/torch::kInt32)
+                                .device(/*device=*/torch::kCPU)
+                                .pinned_memory(/*pinned_memory=*/true);
+  auto tokens = torch::empty({num_sequences}, host_options);
+  auto positions = torch::empty({num_sequences}, host_options);
+  auto* token_data = tokens.mutable_data_ptr<int32_t>();
+  auto* position_data = positions.mutable_data_ptr<int32_t>();
+  auto& kv_seq_lens = input.input_params.attention.host.kv_seq_lens;
 
   for (int32_t seq_id = 0; seq_id < num_sequences; ++seq_id) {
-    const EmbeddingCache::DecodeState& state = last_states[seq_id];
-    const int32_t input_token_id = input_token_ids[seq_id];
-    const bool rewrite_fake_token =
-        enable_cache_correction && input_token_id < 0;
-    const int32_t position_offset =
-        rewrite_fake_token && state.valid ? state.position_offset : 0;
-    int32_t current_position = input_positions[seq_id] + position_offset;
-    int32_t current_kv_len =
-        input.input_params.attention.host.kv_seq_lens[seq_id] + position_offset;
-    int32_t expected_kv_len =
-        positions_decoupled ? current_kv_len : current_position + 1;
-    if (clamp_active && seq_id < block_tables.size(0)) {
-      if (current_position > max_valid_position) {
-        CHECK_GE(max_valid_position, 0)
-            << "decode context block table is too small for validation, "
-            << "seq_id=" << seq_id << ", allocated_kv_len=" << allocated_kv_len
-            << ", verify_lens=" << verify_lens;
-        CHECK_LE(current_position - max_valid_position, verify_lens)
-            << "decode context position exceeds allocated blocks, seq_id="
-            << seq_id << ", current_position=" << current_position
-            << ", current_kv_len=" << current_kv_len
-            << ", allocated_kv_len=" << allocated_kv_len;
-        current_position = max_valid_position;
-        expected_kv_len = current_position + 1;
-        current_kv_len = std::min(current_kv_len, expected_kv_len);
-      }
-    }
-    if (chunked_verify) {
-      if (current_kv_len < expected_kv_len) {
-        CHECK_LE(expected_kv_len - current_kv_len, verify_lens)
-            << "decode context kv_len lag is too large, seq_id=" << seq_id
-            << ", current_position=" << current_position
-            << ", current_kv_len=" << current_kv_len;
-        current_kv_len = expected_kv_len;
-      } else if (current_kv_len > expected_kv_len) {
-        // The first decode can carry the prompt KV length with position zero.
-        current_position = current_kv_len - 1;
-      }
-    } else {
-      CHECK_EQ(expected_kv_len, current_kv_len)
-          << "decode context position/kv_len mismatch, seq_id=" << seq_id
-          << ", current_position=" << current_position
-          << ", current_kv_len=" << current_kv_len;
-    }
-
-    token_ids_vec.emplace_back(rewrite_fake_token ? state.token_id
-                                                  : input_token_id);
-    positions_vec.emplace_back(current_position);
-    kv_seq_lens_vec.emplace_back(current_kv_len);
+    const auto& state = last_states[seq_id];
+    const int32_t token = input_token_ids[seq_id];
+    const bool replace_placeholder = enable_overlap && token < 0;
+    const int32_t offset =
+        replace_placeholder && state.valid ? state.position_offset : 0;
+    token_data[seq_id] = replace_placeholder ? state.token_id : token;
+    position_data[seq_id] = input_positions[seq_id] + offset;
+    kv_seq_lens[seq_id] += offset;
   }
 
-  input.token_ids_host = make_pinned_cpu_tensor(token_ids_vec);
-  input.positions_host = make_pinned_cpu_tensor(positions_vec);
-  input.input_params.attention.host.kv_seq_lens = std::move(kv_seq_lens_vec);
+  kv_seq_lens.resize(num_sequences);
+  input.token_ids_host = std::move(tokens);
+  input.positions_host = std::move(positions);
   input.runtime.input_host_buffer_has_layout = false;
   input.runtime.device_tensors_ready = false;
 }

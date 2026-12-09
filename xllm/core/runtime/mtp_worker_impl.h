@@ -80,9 +80,7 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
   ForwardInput prepare_decode_inputs(
       const ForwardInput& input,
       std::optional<int64_t> graph_block_table_capacity);
-  void prepare_static_mtp_graph_tasks_before_final_draft(
-      const ForwardInput& input,
-      int64_t graph_block_table_capacity);
+  void prepare_decode_graph_tasks_before_final_draft(const ForwardInput& input);
 
   ForwardInput prepare_draft_inputs(const ForwardInput& input,
                                     int32_t draft_idx);
@@ -103,7 +101,7 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
   // Model-managed KV layouts do not publish a primary block table. Expanded
   // verification still needs a zero-filled host control table, so retain one
   // pinned allocation and expose a row view for each batch.
-  torch::Tensor spec_verify_control_block_table_buffer_;
+  torch::Tensor decode_control_block_table_buffer_;
 
   struct DraftPrefixContext {
     std::string request_id;
@@ -129,10 +127,10 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
   // Stable-address sources consumed by the target ACL graph's leading input
   // update. The existing H2D preparation overlaps with the final draft, so no
   // extra graph-external D2D launch is introduced.
-  torch::Tensor spec_verify_attention_host_buffer_;
-  torch::Tensor spec_verify_attention_device_buffer_;
+  torch::Tensor decode_graph_attention_host_buffer_;
+  torch::Tensor decode_graph_attention_device_buffer_;
   torch::Tensor graph_token_ids_;
-  std::shared_ptr<int> spec_verify_attention_buffer_owner_ =
+  std::shared_ptr<int> decode_graph_attention_buffer_owner_ =
       std::make_shared<int>(0);
 
   // Stable validate-sampling controls for the common single-sequence greedy

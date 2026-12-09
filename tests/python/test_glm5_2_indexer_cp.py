@@ -118,7 +118,6 @@ def _backend_and_metadata(
         kv_seq_lens_host_values=[3],
         q_cu_seq_lens=torch.tensor([0, 3]),
         q_seq_lens=torch.tensor([3]),
-        expanded_decode_metadata=None,
         is_prefill=True,
         is_chunked_prefill=False,
         is_mixed=False,

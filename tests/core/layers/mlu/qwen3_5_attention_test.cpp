@@ -270,7 +270,7 @@ class Qwen3_5AttentionTest : public ::testing::Test {
     metadata.max_seq_len = seq_len;
     metadata.total_kv_len = batch_size * seq_len;
     metadata.compute_dtype = "half";
-    metadata.batch_forward_type = BatchForwardType::PREFILL;
+    metadata.use_ragged_kv_ = true;
     return metadata;
   }
 
@@ -287,7 +287,6 @@ class Qwen3_5AttentionTest : public ::testing::Test {
     metadata.max_seq_len = seq_len;
     metadata.total_kv_len = batch_size * seq_len;
     metadata.compute_dtype = "half";
-    metadata.batch_forward_type = BatchForwardType::DECODE;
     return metadata;
   }
 

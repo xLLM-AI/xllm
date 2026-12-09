@@ -246,11 +246,7 @@ class Qwen3_5GdnMetadataBuilder:
         read_indices = read_indices.to(device=device, dtype=torch.int32).contiguous()
         write_indices = write_indices.to(device=device, dtype=torch.int32).contiguous()
         is_prefill = metadata.is_prefill or metadata.is_chunked_prefill
-        if (
-            not is_prefill
-            and self._checkpoint_stride > 1
-            and input_batch.num_tokens_after_padding > metadata.num_requests
-        ):
+        if not is_prefill and self._checkpoint_stride > 1:
             return self._with_shared_verify_indices(
                 self._build_verify(input_batch, metadata, write_indices),
                 persistent_metadata if isinstance(persistent_metadata, GdnVerifyMetadata) else None,
@@ -259,8 +255,6 @@ class Qwen3_5GdnMetadataBuilder:
             # Captured decode graphs index their whole padded bucket.
             if read_indices.numel() != input_batch.num_tokens_after_padding or read_indices.numel() == 0:
                 raise ValueError("Qwen3.5 GDN decode requires one state slot per token")
-            if self._checkpoint_stride != 1:
-                raise ValueError("Qwen3.5 MegaGdnDecode requires one SSM row per Conv slot")
             if self._shared_layout is None:
                 return GdnDecodeMetadata(self._state_caches, read_indices, write_indices)
             persistent_decode = persistent_metadata if isinstance(persistent_metadata, GdnDecodeMetadata) else None
@@ -450,19 +444,17 @@ class Qwen3_5GdnMetadataBuilder:
         width = self._checkpoint_stride
         if not 2 <= width <= 17:
             raise ValueError("Qwen3.5 MegaGdnMtpDecode requires 2 to 17 checkpoints per state slot")
+        batch_size = metadata.num_requests
+        if state_indices.numel() != batch_size:
+            raise ValueError("Qwen3.5 MTP requires one state slot per request")
         accepted = metadata.num_accepted_tokens
         accepted_host = tuple(getattr(metadata, "num_accepted_tokens_host_values", ()))
-        # Prepared pipeline inputs keep attention at BS one-query rows and
-        # recurrent state at B rows. Their accepted counts are updated on the
-        # execution stream, so retain the final Device views without reading
-        # them on the Host or allocating graph-time index tensors.
-        if not accepted_host and state_indices.numel() * width == input_batch.num_tokens_after_padding:
+        if not accepted_host and batch_size * width == input_batch.num_tokens_after_padding:
             if accepted is None:
                 accepted = torch.ones_like(state_indices)
             if (
-                state_indices.numel() == 0
-                or accepted.ndim != 1
-                or accepted.numel() != state_indices.numel()
+                accepted.ndim != 1
+                or accepted.numel() != batch_size
                 or accepted.dtype != torch.int32
                 or accepted.device != state_indices.device
                 or not accepted.is_contiguous()
@@ -478,26 +470,20 @@ class Qwen3_5GdnMetadataBuilder:
         ):
             raise ValueError("Qwen3.5 MTP requires sequence-scoped CPU query lengths")
         lengths = query_lengths_host.tolist()
-        if not lengths or any(length <= 0 or length > width for length in lengths):
+        if len(lengths) != batch_size or any(length <= 0 or length > width for length in lengths):
             raise ValueError("Qwen3.5 MTP query lengths must be in [1, checkpoint stride]")
         token_count = sum(lengths)
         # Bound graph metadata includes dummy rows from its static input bucket.
         if token_count != input_batch.num_tokens_after_padding:
             raise ValueError("Qwen3.5 MTP query lengths must cover every packed token")
-        batch_size = len(lengths)
-        if state_indices.numel() == token_count:
-            # The C++ Python bridge can expand one logical state ID over all
-            # tokens of its request. Graph entries own sequence-scoped storage.
-            starts = torch.tensor(list(accumulate(lengths, initial=0))[:-1], device=state_indices.device)
-            state_indices = state_indices.index_select(0, starts)
-        elif state_indices.numel() != batch_size:
-            raise ValueError("Qwen3.5 MTP requires one state slot per request or packed token")
         if accepted is None:
             accepted = torch.ones_like(state_indices)
             accepted_host = (1,) * batch_size
         if accepted.ndim != 1 or accepted.numel() != batch_size:
             raise ValueError("Qwen3.5 MTP accepted counts must be sequence-scoped")
-        if len(accepted_host) != batch_size or any(count < 1 or count > width for count in accepted_host):
+        if accepted_host and (
+            len(accepted_host) != batch_size or any(count < 1 or count > width for count in accepted_host)
+        ):
             raise ValueError("Qwen3.5 MTP accepted counts must be in [1, checkpoint stride]")
         packed_to_dense = None
         if any(length != width for length in lengths):

@@ -39,8 +39,6 @@ int64_t get_graph_token_capacity(const runtime::Options& options,
 struct GraphLayout {
   int64_t num_reqs = 0;
   int64_t padded_num_reqs = 0;
-  int64_t tokens_per_request = 1;
-  int64_t attention_row_query_len = 1;
   int64_t padded_num_tokens = 0;
   int64_t cache_pad_slot = 0;
 };
@@ -48,9 +46,7 @@ struct GraphLayout {
 struct GraphKey {
   int64_t padded_num_tokens = 0;
   int64_t padded_num_reqs = 0;
-  int64_t attention_row_query_len = 1;
   bool has_input_embedding = false;
-  bool grouped = false;
   absl::InlinedVector<int64_t, 3> multi_block_table_column_counts;
 
   friend bool operator==(const GraphKey&, const GraphKey&) = default;
@@ -74,6 +70,7 @@ struct GraphPlan {
   GraphKey key;
   int64_t history_capacity = 0;
   int64_t main_block_table_columns = 0;
+  bool grouped = false;
 };
 
 using GraphDecision = std::variant<GraphPlan, EagerReason>;

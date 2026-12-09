@@ -69,8 +69,8 @@ class LLMWorkerImpl : public WorkerImpl {
 
  public:
 #if defined(USE_NPU)
-  void prepare_static_mtp_graph_tasks(const SpecVerifyGraphTaskSignal& signal,
-                                      const Stream& signal_stream);
+  void prepare_decode_graph_tasks(const DecodeGraphTaskSignal& signal,
+                                  const Stream& signal_stream);
 #endif
 };
 

@@ -330,7 +330,7 @@ class DeepseekV4DecoderLayerTest : public ::testing::Test {
     dsa->caches_info = &caches_info_;
 
     AttentionMetadata metadata;
-    metadata.batch_forward_type = BatchForwardType::PREFILL;
+    metadata.use_ragged_kv_ = true;
     metadata.q_cu_seq_lens = dsa->q_cu_seq_lens;
     metadata.kv_cu_seq_lens = dsa->kv_cu_seq_lens;
     metadata.q_seq_lens = dsa->q_seq_lens;

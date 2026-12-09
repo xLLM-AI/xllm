@@ -31,18 +31,6 @@ void npu_paged_attention(const at::Tensor& query,
                          const at::Tensor& context_lens,
                          at::Tensor& out);
 
-void npu_chunked_paged_attention(const at::Tensor& query,
-                                 const at::Tensor& key_cache,
-                                 const at::Tensor& value_cache,
-                                 int64_t num_kv_heads,
-                                 int64_t num_heads,
-                                 double scale_value,
-                                 const at::Tensor& block_table,
-                                 const at::Tensor& context_lens,
-                                 const at::Tensor& mask,
-                                 const at::Tensor& q_lens,
-                                 at::Tensor& out);
-
 // Custom paged attention for ACL graph execution
 // This variant avoids .to(kCPU) operations that break ACL graph capture
 void npu_custom_paged_attention(const at::Tensor& query,
@@ -54,6 +42,7 @@ void npu_custom_paged_attention(const at::Tensor& query,
                                 const at::Tensor& block_table,
                                 const at::Tensor& context_lens,
                                 const at::Tensor& tiling_data,
+                                const at::Tensor& mask,
                                 at::Tensor& out);
 
 void npu_reshape_and_cache(const at::Tensor& key,

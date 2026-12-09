@@ -25,7 +25,8 @@ namespace xllm {
 
 Executor::Executor(CausalLM* model,
                    const ModelContext& context,
-                   const runtime::Options& options) {
+                   const runtime::Options& options)
+    : model_(*model) {
   std::string executor_type = model->executor_type();
   if (executor_type.empty()) {
     if (ModelConfig::is_python_model_impl(context.get_model_impl())) {
@@ -68,14 +69,18 @@ std::optional<bool> ExecutorImpl::write_context_kv(
   return std::nullopt;
 }
 
-std::optional<bool> Executor::write_context_kv(
-    const torch::Tensor& target_hidden,
-    const torch::Tensor& positions,
-    const torch::Tensor& slots,
-    std::vector<KVCache>& kv_caches,
-    const ModelParams& params) {
-  return impl_->write_context_kv(
-      target_hidden, positions, slots, kv_caches, params);
+bool Executor::write_context_kv(const torch::Tensor& target_hidden,
+                                const torch::Tensor& positions,
+                                const torch::Tensor& slots,
+                                std::vector<KVCache>& kv_caches,
+                                const ModelParams& params) {
+  if (const auto written = impl_->write_context_kv(
+          target_hidden, positions, slots, kv_caches, params)) {
+    return *written;
+  }
+  return model_
+      .write_context_kv(target_hidden, positions, slots, kv_caches, params)
+      .hidden_states.defined();
 }
 
 void Executor::prepare_graph_input(const torch::Tensor& tokens,
@@ -85,14 +90,13 @@ void Executor::prepare_graph_input(const torch::Tensor& tokens,
   impl_->prepare_graph_input(tokens, positions, kv_caches, params);
 }
 
-void ExecutorImpl::prepare_static_mtp_graph_tasks(
-    const SpecVerifyGraphTaskSignal& /*signal*/,
+void ExecutorImpl::prepare_decode_graph_tasks(
+    const DecodeGraphTaskSignal& /*signal*/,
     const Stream& /*signal_stream*/) {}
 
-void Executor::prepare_static_mtp_graph_tasks(
-    const SpecVerifyGraphTaskSignal& signal,
-    const Stream& signal_stream) {
-  impl_->prepare_static_mtp_graph_tasks(signal, signal_stream);
+void Executor::prepare_decode_graph_tasks(const DecodeGraphTaskSignal& signal,
+                                          const Stream& signal_stream) {
+  impl_->prepare_decode_graph_tasks(signal, signal_stream);
 }
 
 }  // namespace xllm

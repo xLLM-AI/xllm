@@ -164,8 +164,7 @@ class IndexerTest : public ::testing::Test {
     metadata.max_seq_len = max_seq_len;
     metadata.total_kv_len = batch_size * max_query_len;
     metadata.compute_dtype = "bfloat16";
-    metadata.batch_forward_type =
-        is_prefill ? BatchForwardType::PREFILL : BatchForwardType::DECODE;
+    metadata.use_ragged_kv_ = is_prefill;
   }
 
   void populate_chunked_attention_metadata(AttentionMetadata& metadata,
@@ -219,7 +218,7 @@ class IndexerTest : public ::testing::Test {
     metadata.max_seq_len = total_len;
     metadata.total_kv_len = batch_size * total_len;
     metadata.compute_dtype = "bfloat16";
-    metadata.batch_forward_type = BatchForwardType::CHUNKED_PREFILL;
+    metadata.use_paged_prefill_ = true;
   }
 
   struct TestConfig {

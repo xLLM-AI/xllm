@@ -91,8 +91,8 @@ class AclGraph {
                              std::vector<KVCache>& kv_cache,
                              const ModelParams& params);
 
-  void prepare_static_mtp_graph_tasks(const StaticGraphTaskSignature& signature,
-                                      const c10_npu::NPUStream& signal_stream);
+  void prepare_decode_graph_tasks(const StaticGraphTaskSignature& signature,
+                                  const c10_npu::NPUStream& signal_stream);
 
  private:
   void make_graph_wait_for_current_stream(aclrtStream current_stream);
@@ -100,7 +100,7 @@ class AclGraph {
   void prepare_model_graph_metadata(CausalLM* model,
                                     const torch::Tensor& positions,
                                     ModelParams& params);
-  void update_spec_verify_attention_tiling(const ModelParams& params);
+  void update_paged_decode_tiling(const ModelParams& params);
 
   void replay_and_update_task_params(const ModelParams& params,
                                      bool update_causal_conv1d_tasks);
@@ -125,13 +125,12 @@ class AclGraph {
   std::atomic<bool> static_tasks_signaled_{false};
   bool first_hybrid_replay_after_capture_ = false;
   std::optional<StaticGraphTaskSignature> static_graph_task_signature_;
-  std::optional<std::array<const void*, 11>>
-      spec_verify_input_addresses_at_capture_;
+  std::optional<std::array<const void*, 9>>
+      bound_decode_input_addresses_at_capture_;
   torch::Tensor graph_input_tokens_;
   torch::Tensor graph_paged_attention_tiling_data_;
   std::optional<kernel::npu::PagedAttentionTilingLayout>
-      spec_verify_paged_attention_tiling_layout_;
-  uint32_t num_kv_split_cores_ = 0;
+      paged_decode_tiling_layout_;
 };
 
 // Executor implementation using ACL graph optimization
@@ -156,8 +155,8 @@ class AclGraphExecutorImpl final : public ExecutorImpl {
                            std::vector<KVCache>& kv_caches,
                            const ModelParams& params) override;
 
-  void prepare_static_mtp_graph_tasks(const SpecVerifyGraphTaskSignal& signal,
-                                      const Stream& signal_stream) override;
+  void prepare_decode_graph_tasks(const DecodeGraphTaskSignal& signal,
+                                  const Stream& signal_stream) override;
 
  private:
   // not own
@@ -173,13 +172,12 @@ class AclGraphExecutorImpl final : public ExecutorImpl {
     c10_npu::MempoolId_t graph_pool{0, 0};
     std::optional<c10_npu::NPUStream> graph_capture_stream;
     absl::flat_hash_map<uint64_t, std::shared_ptr<AclGraph>> graphs;
-    std::deque<uint64_t> static_mtp_graph_keys;
+    std::deque<uint64_t> static_task_graph_keys_;
     bool is_prepared = false;
   };
   std::array<GraphSlot, 2> graph_slots_;
-  absl::flat_hash_map<uint64_t, uint64_t> spec_verify_attention_plan_classes_;
-  std::vector<PagedAttentionPlanDescriptor>
-      spec_verify_attention_plan_descriptors_;
+  absl::flat_hash_map<uint64_t, uint64_t> paged_decode_plan_classes_;
+  std::vector<PagedAttentionPlanDescriptor> paged_decode_plan_descriptors_;
   std::mutex graph_slots_mutex_;
   int32_t graph_slot_count_ = 2;
   int32_t next_replay_slot_ = 0;
@@ -190,8 +188,7 @@ class AclGraphExecutorImpl final : public ExecutorImpl {
   uint64_t get_graph_key(uint32_t bucket_num_tokens,
                          const ModelParams& params) const;
 
-  std::optional<uint64_t> find_spec_verify_attention_plan_class(
-      uint64_t lookup_key);
+  std::optional<uint64_t> find_paged_decode_plan_class(uint64_t lookup_key);
 };
 REGISTER_EXECUTOR("npu", AclGraphExecutorImpl);
 

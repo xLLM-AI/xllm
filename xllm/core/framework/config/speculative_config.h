@@ -27,12 +27,6 @@ limitations under the License.
 
 namespace xllm {
 
-enum class TargetVerifyMode {
-  GENERIC,
-  CAUSAL_CHUNKED_PREFILL,
-  EXPANDED_VERIFY,
-};
-
 class SpeculativeConfig final {
  public:
   SpeculativeConfig() = default;
@@ -87,10 +81,6 @@ class SpeculativeConfig final {
 
   // Aux-capture drafts share the target's KV layout, so they are included.
   static bool supports_host_kv_cache(std::string_view algorithm);
-
-  static TargetVerifyMode classify_target_spec_verify_mode(
-      std::string_view model_type,
-      bool is_python_model);
 
   void validate() const;
 

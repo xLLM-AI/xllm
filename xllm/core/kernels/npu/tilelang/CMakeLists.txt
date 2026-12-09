@@ -130,8 +130,8 @@ tilelang_register_runtime_kernel(
 )
 
 tilelang_register_runtime_kernel(
-  NAME spec_verify_attention_tiling_update
-  WRAPPER_SRCS spec_verify_attention_tiling_update_wrapper.cpp
+  NAME decode_paged_attention_tiling_update
+  WRAPPER_SRCS decode_paged_attention_tiling_update_wrapper.cpp
 )
 
 tilelang_register_runtime_kernel(
@@ -140,8 +140,8 @@ tilelang_register_runtime_kernel(
 )
 
 tilelang_register_runtime_kernel(
-  NAME spec_verify_token_update
-  WRAPPER_SRCS spec_verify_token_update_wrapper.cpp
+  NAME pack_uniform_decode_tokens
+  WRAPPER_SRCS pack_uniform_decode_tokens_wrapper.cpp
 )
 
 tilelang_register_runtime_kernel(

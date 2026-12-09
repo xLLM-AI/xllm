@@ -160,17 +160,6 @@ void Options::validate(std::string_view model_type) const {
   }
   const auto& algorithm = speculative_algorithm();
   if (num_speculative_tokens() > 0) {
-#if defined(USE_NPU)
-    if (SpeculativeConfig::is_eagle_family(algorithm)) {
-      CHECK(npu_kernel_backend() == "TORCH" ||
-            SpeculativeConfig::classify_target_spec_verify_mode(
-                model_type, is_python) != TargetVerifyMode::EXPANDED_VERIFY)
-          << "Expanded speculative verification requires the NPU Torch "
-             "backend, "
-          << "model_type=" << model_type
-          << ", backend=" << npu_kernel_backend();
-    }
-#endif
     if (is_python && (model_type == "qwen3_5" ||
                       model_type.starts_with(/*prefix=*/"qwen3_5_"))) {
       bool supported = false;

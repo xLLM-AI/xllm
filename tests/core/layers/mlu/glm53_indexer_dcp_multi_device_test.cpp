@@ -193,9 +193,8 @@ AttentionMetadata make_metadata(const Pages& pages,
       std::vector<int32_t>(pages.batch(), pages.query()));
   metadata.max_seq_len = pages.history() + pages.query();
   metadata.total_kv_len = pages.batch() * metadata.max_seq_len;
-  metadata.batch_forward_type = pages.history() > 0
-                                    ? BatchForwardType::CHUNKED_PREFILL
-                                    : BatchForwardType::PREFILL;
+  metadata.use_ragged_kv_ = !(pages.history() > 0);
+  metadata.use_paged_prefill_ = pages.history() > 0;
   metadata.compute_dtype = "bfloat16";
   return metadata;
 }
@@ -938,7 +937,7 @@ void run_edges(int32_t rank,
   const auto ints = options.dtype(torch::kInt32);
   AttentionMetadata prefill{};
   prefill.slot_mapping = torch::full({rows}, /*fill_value=*/-1, ints);
-  prefill.batch_forward_type = BatchForwardType::PREFILL;
+  prefill.use_ragged_kv_ = true;
   AttentionMetadata selector{};
   selector.q_cu_seq_lens = torch::arange(rows + 1, ints);
   selector.kv_cu_seq_lens = selector.q_cu_seq_lens;

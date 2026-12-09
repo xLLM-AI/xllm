@@ -64,28 +64,6 @@ int32_t discover_num_slots(const std::vector<KVCache>& kv_caches) {
 
 }  // namespace
 
-std::vector<int64_t> build_linear_state_mask(
-    const std::vector<int32_t>& cached_tokens,
-    int64_t active_rows) {
-  CHECK(!cached_tokens.empty()) << "cached_tokens must not be empty";
-  CHECK_GT(active_rows, 0) << "active_rows must be positive";
-  const int64_t logical_rows = static_cast<int64_t>(cached_tokens.size());
-  CHECK_EQ(active_rows % logical_rows, 0)
-      << "logical rows must evenly divide active rows, logical_rows="
-      << logical_rows << ", active_rows=" << active_rows;
-
-  const int64_t repeat_count = active_rows / logical_rows;
-  std::vector<int64_t> warm_mask;
-  warm_mask.reserve(static_cast<size_t>(active_rows));
-  for (int32_t num_tokens : cached_tokens) {
-    const int64_t is_warm = num_tokens > 0 ? 1 : 0;
-    for (int64_t repeat_idx = 0; repeat_idx < repeat_count; ++repeat_idx) {
-      warm_mask.emplace_back(is_warm);
-    }
-  }
-  return warm_mask;
-}
-
 void update_linear_state_slots(const std::vector<KVCache>& kv_caches,
                                const std::vector<int32_t>& rows) {
   if (rows.empty()) {

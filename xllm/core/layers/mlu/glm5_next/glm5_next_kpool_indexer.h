@@ -34,8 +34,7 @@ limitations under the License.
 namespace xllm::layer {
 
 // Prepare request grouping before KPool execution or graph capture.
-void prepare_glm5_next_kpool_metadata(AttentionMetadata& metadata,
-                                      const torch::Device& device);
+void prepare_glm5_next_kpool_metadata(AttentionMetadata& metadata);
 
 struct Glm5NextKPoolSelection final {
   torch::Tensor physical_slots;

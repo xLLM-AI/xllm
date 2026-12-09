@@ -611,146 +611,9 @@ class Glm5NextKdaAttention(Attention):
         return o
 
 
-def _current_q_seq_lens(num_seqs: int, num_tokens: int) -> list[int]:
-    """Per-sequence query lengths of the current forward's varlen batch.
-
-    The engine flattens every batch to ``[1, T, ...]``; the real sequence
-    boundaries live in the attention metadata's ``q_cu_seq_lens`` (cumulative
-    offsets, same source the KDA layers use).
-    """
-    q_cu = get_forward_context().metadata.q_cu_seq_lens
-    if q_cu is None:
-        raise RuntimeError(
-            f"varlen batch without q_cu_seq_lens: cannot split num_tokens={num_tokens} across num_seqs={num_seqs}"
-        )
-    ends = q_cu[1:].cpu().tolist()
-    if len(ends) != num_seqs or ends[-1] != num_tokens:
-        raise RuntimeError(
-            f"q_cu_seq_lens does not describe this batch: ends={ends}, num_seqs={num_seqs}, num_tokens={num_tokens}"
-        )
-    return [ends[0]] + [ends[i] - ends[i - 1] for i in range(1, len(ends))]
-
-
-# Forward-context cache key for the request-level KPool query spans shared by
-# every full indexer layer of one forward.
 _KPOOL_LAYOUT_CACHE_KEY = (__name__, "kpool_query_lens")
 _CP_MERGED_POSITIONS_KEY = (__name__, "cp_merged_positions")
 _CP_ATTENTION_MASK_KEY = (__name__, "cp_attention_mask")
-
-
-def _span_lens(num_rows: int, num_tokens: int) -> list[int]:
-    """Fallback request spans when no explicit query lengths are available."""
-    if num_rows == 1:
-        return [num_tokens]
-    if num_rows == num_tokens:
-        return [1] * num_tokens
-    return _current_q_seq_lens(num_rows, num_tokens)
-
-
-def _kpool_update_query_lens(ctx: KPoolMlaIndexContext, num_tokens: int) -> list[int]:
-    """Resolve logical request spans for request-owned KPool tail updates."""
-    kpool = ctx.kpool
-    if kpool is not None and kpool.query_lens:
-        query_lens = [int(length) for length in kpool.query_lens]
-        if any(length <= 0 for length in query_lens):
-            raise RuntimeError(f"kPool query spans must be positive: spans={query_lens}")
-        if sum(query_lens) != num_tokens:
-            raise RuntimeError(
-                f"kPool query spans must cover the current token rows: spans={query_lens}, num_tokens={num_tokens}"
-            )
-        return query_lens
-    if ctx.block_table is None:
-        raise RuntimeError("kPool update requires a block table")
-    return _span_lens(ctx.block_table.shape[0], num_tokens)
-
-
-def _kpool_logical_rows(
-    block_table: torch.Tensor,
-    kv_lens: torch.Tensor,
-    query_lens: list[int],
-    query_lens_device: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Collapse token-expanded MTP metadata to one row per request."""
-    num_requests = len(query_lens)
-    num_tokens = sum(query_lens)
-    starts = ends = None
-    if block_table.shape[0] == num_requests:
-        logical_block_table = block_table
-    elif block_table.shape[0] >= num_tokens:
-        starts, ends = _kpool_request_offsets(query_lens, query_lens_device, block_table.device)
-        logical_block_table = block_table.index_select(0, starts)
-    else:
-        raise RuntimeError(
-            "kPool block table does not cover every logical request or query row: "
-            f"block_rows={block_table.shape[0]}, requests={num_requests}, query_rows={num_tokens}"
-        )
-
-    if kv_lens.numel() == num_requests:
-        logical_kv_lens = kv_lens.reshape(-1)
-    elif kv_lens.numel() >= num_tokens:
-        if ends is None or ends.device != kv_lens.device:
-            _, ends = _kpool_request_offsets(query_lens, query_lens_device, kv_lens.device)
-        logical_kv_lens = kv_lens.reshape(-1).index_select(0, ends)
-    else:
-        raise RuntimeError(
-            "kPool KV lengths do not cover every logical request or query row: "
-            f"kv_rows={kv_lens.numel()}, requests={num_requests}, query_rows={num_tokens}"
-        )
-    return logical_block_table, logical_kv_lens
-
-
-def _request_row_starts(query_lens: list[int]) -> list[int]:
-    """First flat row of every request in a ``[1, T, ...]`` varlen batch."""
-    return list(accumulate(query_lens, initial=0))[:-1]
-
-
-def _kpool_request_offsets(
-    query_lens: list[int],
-    query_lens_device: torch.Tensor | None,
-    device: torch.device,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    num_requests = len(query_lens)
-    if query_lens_device is not None:
-        if query_lens_device.numel() != num_requests:
-            raise RuntimeError("device KPool query lengths must match the logical request count")
-        cumulative_lengths = F.pad(
-            torch.cumsum(query_lens_device.reshape(-1), dim=0, dtype=torch.int32),
-            (1, 0),
-        )
-        return (
-            cumulative_lengths[:-1].to(torch.int64),
-            cumulative_lengths[1:].to(torch.int64) - 1,
-        )
-
-    starts = torch.tensor(_request_row_starts(query_lens), dtype=torch.int64, device=device)
-    return starts, starts + torch.tensor(query_lens, dtype=torch.int64, device=device) - 1
-
-
-def _kpool_logical_state_indices(
-    read_indices: torch.Tensor,
-    write_indices: torch.Tensor,
-    query_lens: list[int],
-    query_lens_device: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Collapse token-expanded KPool state slots to one id per request."""
-    num_requests = len(query_lens)
-    num_tokens = sum(query_lens)
-
-    def _collapse(indices: torch.Tensor) -> torch.Tensor:
-        if indices.numel() == num_requests:
-            return indices
-        if indices.numel() < num_tokens:
-            raise RuntimeError(
-                "kPool state indices do not cover every logical request or query row: "
-                f"state_rows={indices.numel()}, requests={num_requests}, query_rows={num_tokens}"
-            )
-        starts, _ = _kpool_request_offsets(query_lens, query_lens_device, indices.device)
-        return indices.reshape(-1).index_select(0, starts)
-
-    if read_indices is write_indices:
-        logical_indices = _collapse(write_indices)
-        return logical_indices, logical_indices
-    return _collapse(read_indices), _collapse(write_indices)
 
 
 def _kpool_valid_rows(attention_mask: torch.Tensor, slot_mapping: torch.Tensor) -> torch.Tensor:
@@ -855,64 +718,42 @@ class Glm5NextIndexer(nn.Module):
     def _select_topk_fused_pa(
         self,
         query: torch.Tensor,
-        projected_weights: torch.Tensor,
+        weights: torch.Tensor,
         kv_seq_lens: torch.Tensor,
         attention_mask: torch.Tensor,
         pool_cache: torch.Tensor,
         pool_block_table: torch.Tensor,
-        query_positions: torch.Tensor | None = None,
-        pool_query_block_table: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
-        """Run PoolKeyIndexer through the paged PA_BBND pool cache."""
-        # A shared tail length cannot describe every prefill/verify query.
         if pool_cache.dtype != query.dtype:
             return None
-
-        batch_size, query_len = query.shape[:2]
-        if query_len == 1:
-            fused_query = query
-            fused_weights = projected_weights
-            token_count = kv_seq_lens.reshape(-1).to(torch.int32)
-            fused_block_table = pool_block_table
-        else:
-            if query_positions is None or query_positions.shape != (batch_size, query_len):
-                return None
-            # PoolKeyIndexer only receives one pool-tail length per batch. An
-            # MTP verify spans several causal positions, so treating its rows
-            # as one S1 sequence loses the historical partial pool whenever the
-            # verify window crosses a pool boundary. Present every query row as
-            # an independent one-token batch with its own visible KV length.
-            fused_query = query.reshape(batch_size * query_len, 1, *query.shape[2:])
-            fused_weights = projected_weights.reshape(batch_size * query_len, 1, *projected_weights.shape[2:])
-            token_count = (query_positions.reshape(-1) + 1).to(torch.int32)
-            token_count = torch.where(
-                attention_mask.reshape(-1),
-                token_count,
-                torch.zeros_like(token_count),
-            )
-            if pool_query_block_table is not None and pool_query_block_table.shape[0] >= batch_size * query_len:
-                fused_block_table = pool_query_block_table[: batch_size * query_len]
-            else:
-                fused_block_table = (
-                    pool_block_table[:, None, :].expand(batch_size, query_len, -1).reshape(batch_size * query_len, -1)
-                )
-        # PA_BBND addresses complete pooled keys and uses pool_tail_k for the
-        # remaining tokens in the current tail pool.
+        rate = self.index_kpool
+        token_count = kv_seq_lens.reshape(-1).to(torch.int32)
         indices, _ = kernels.pool_key_indexer(
-            fused_query,
+            query,
             pool_cache,
-            fused_weights,
-            torch.remainder(token_count, self.index_kpool).contiguous(),
+            weights,
+            torch.remainder(token_count, rate),
             self.topk,
-            self.index_kpool,
+            rate,
             return_value=False,
-            actual_seq_k=torch.div(token_count, self.index_kpool, rounding_mode="floor"),
-            block_table=fused_block_table.to(dtype=torch.int32).contiguous(),
+            actual_seq_k=torch.div(token_count, rate, rounding_mode="floor"),
+            block_table=pool_block_table.to(dtype=torch.int32),
             layout_k="PA_BBND",
         )
-
-        output_width = self.topk + (self.index_kpool - 1 if self.index_kpool_always_select_tail else 0)
-        indices = indices.reshape(batch_size, query_len, -1)[..., :output_width]
+        indices = indices.reshape(*query.shape[:2], -1)
+        if self.index_kpool_always_select_tail and query.shape[1] > 1:
+            query_width = query.shape[1]
+            visible = (token_count[:, None] + torch.arange(1 - query_width, 1, device=query.device)).clamp_min_(0)
+            tail_start = torch.div(visible, rate, rounding_mode="floor") * rate
+            offsets = torch.arange(rate - 1, device=query.device)
+            tail = tail_start[..., None] + offsets
+            tail.masked_fill_(tail >= visible[..., None], -1)
+            scored = F.pad(indices[..., : self.topk], (0, rate - 1), value=-1)
+            destination = tail_start.clamp(max=self.topk)[..., None] + offsets
+            indices = scored.scatter_(-1, destination, tail.to(indices.dtype))
+        else:
+            output_width = self.topk + (rate - 1 if self.index_kpool_always_select_tail else 0)
+            indices = indices[..., :output_width]
         return indices.masked_fill(~attention_mask[..., None], -1).long()
 
     def select_topk(
@@ -930,8 +771,8 @@ class Glm5NextIndexer(nn.Module):
         kv_seq_lens: torch.Tensor | None = None,
         projected_weights: torch.Tensor | None = None,
         query_positions: torch.Tensor | None = None,
-        pool_query_block_table: torch.Tensor | None = None,
         append_unscored_tail: bool = False,
+        is_varlen: bool = False,
     ) -> torch.Tensor:
         """Top-k pool selection over the FULL packed index history.
 
@@ -982,6 +823,7 @@ class Glm5NextIndexer(nn.Module):
         )
         if (
             self.index_kpool_compress
+            and not is_varlen
             and q.device.type == "npu"
             and kernels.supports_pool_key_indexer(self.head_dim, self.topk, self.index_kpool)
             and pool_cache is not None
@@ -995,8 +837,6 @@ class Glm5NextIndexer(nn.Module):
                 attention_mask,
                 pool_cache,
                 pool_block_table,
-                query_positions,
-                pool_query_block_table,
             )
             if fused_indices is not None:
                 return fused_indices
@@ -1148,7 +988,6 @@ class Glm5NextIndexer(nn.Module):
         """Update the selected KPool layout and return SFA token indices."""
         batch_size, seq_len = hidden_states.shape[:2]
         num_tokens = batch_size * seq_len
-        key, weights = self._project_key_weights(hidden_states)
         if ctx.block_table is None:
             raise RuntimeError("GLM-5.3-Flash kPool requires a block table")
 
@@ -1158,51 +997,42 @@ class Glm5NextIndexer(nn.Module):
         uses_compressed_tail = self._uses_npu_compressed_tail and is_compact_kpool_tail(
             kpool.tail if kpool is not None else None
         )
-        # Request-level KPool layout (query spans, logical rows) is identical
-        # for every indexer layer of this forward; compute it once in the
-        # forward context instead of per layer.
-        forward_cache = get_forward_context_or_none()
-        kpool_query_lens = None
-        if uses_compressed_tail:
-            kpool_query_lens = (
-                None if forward_cache is None else forward_cache.layer_shared_cache.get(_KPOOL_LAYOUT_CACHE_KEY)
-            )
-            if kpool_query_lens is None:
-                kpool_query_lens = _kpool_update_query_lens(ctx, num_tokens)
-                if forward_cache is not None:
-                    forward_cache.layer_shared_cache[_KPOOL_LAYOUT_CACHE_KEY] = kpool_query_lens
-        query_lens_device = kpool.query_lens_device if kpool is not None else None
-        if query_lens_device is not None and (
-            query_lens_device.device != hidden_states.device
-            or query_lens_device.dtype != torch.int32
-            or query_lens_device.numel() != len(kpool_query_lens or ())
-        ):
-            query_lens_device = None
-        if uses_compressed_tail and in_acl_graph() and query_lens_device is None:
-            raise RuntimeError("ACL graph compressed KPool requires device query lengths matching its request spans")
+        num_seqs = ctx.block_table.shape[0]
+        if ctx.actual_seq_kv.numel() != num_seqs:
+            raise RuntimeError("KPool requires one KV length per block-table row")
+        forward_context = get_forward_context()
+        cache = forward_context.layer_shared_cache
+        q_lens = cache.get(_KPOOL_LAYOUT_CACHE_KEY)
+        if q_lens is None:
+            metadata = forward_context.metadata
+            lengths = metadata.q_seq_lens_host
+            if lengths is not None:
+                q_lens = lengths.tolist()
+            else:
+                ends = getattr(metadata, "q_cu_seq_lens_host_values", None)
+                if not ends:
+                    q_cu_seq_lens = metadata.q_cu_seq_lens
+                    if q_cu_seq_lens is None or in_acl_graph():
+                        raise RuntimeError("KPool requires host query lengths during graph replay")
+                    ends = q_cu_seq_lens.cpu().tolist()
+                if ends and ends[0] == 0:
+                    ends = ends[1:]
+                q_lens = [end - start for start, end in zip([0, *ends[:-1]], ends)]
+            if len(q_lens) != num_seqs or sum(q_lens) != num_tokens or any(length <= 0 for length in q_lens):
+                raise RuntimeError("KPool query lengths must describe every token and one row per request")
+            cache[_KPOOL_LAYOUT_CACHE_KEY] = q_lens
         kpool_block_table = ctx.block_table
-        pool_query_block_table = kpool_block_table
         kpool_kv_lens = ctx.actual_seq_kv.reshape(-1)
-        if kpool_query_lens is not None:
-            kpool_block_table, kpool_kv_lens = _kpool_logical_rows(
-                kpool_block_table,
-                kpool_kv_lens,
-                kpool_query_lens,
-                query_lens_device,
-            )
+        key, weights = self._project_key_weights(hidden_states)
         if self.index_kpool_compress:
             raw_k, gate_scores = self.get_kpool_states(hidden_states, key)
             if uses_compressed_tail:
                 if kpool is None or kpool.tail_read_indices is None or kpool.tail_write_indices is None:
                     raise RuntimeError("compressed kPool requires linear-state read/write indices")
-                kpool_tail_read_indices, kpool_tail_write_indices = _kpool_logical_state_indices(
-                    kpool.tail_read_indices,
-                    kpool.tail_write_indices,
-                    kpool_query_lens,
-                    query_lens_device,
-                )
+                kpool_tail_read_indices = kpool.tail_read_indices
+                kpool_tail_write_indices = kpool.tail_write_indices
                 kpool_valid_rows = _kpool_valid_rows(attention_mask, ctx.slot_mapping)
-                triton_query_len = _compact_kpool_triton_query_len(kpool_query_lens, self.index_kpool)
+                triton_query_len = _compact_kpool_triton_query_len(q_lens, self.index_kpool)
                 # Decode/spec-verify resolves read/write to the same tensor. A
                 # distinct prefix-restore destination needs the torch path's
                 # explicit old-tail snapshot and copy semantics.
@@ -1238,7 +1068,7 @@ class Glm5NextIndexer(nn.Module):
                         kpool_tail_read_indices,
                         kpool_tail_write_indices,
                         kpool_block_table,
-                        kpool_query_lens,
+                        q_lens,
                         self.index_kpool_compress_ape,
                         self.index_kpool,
                         graph_mode=in_acl_graph(),
@@ -1265,16 +1095,7 @@ class Glm5NextIndexer(nn.Module):
             # kPool index cache is unquantized (no scale side-channel).
             ctx.update_index_cache(packed.reshape(num_tokens, -1), None)
 
-        packed_history = None
-        if pool_cache is not None:
-            num_seqs = len(kpool_query_lens)
-        else:
-            packed_history = backend.gather_index_history(layer)
-            num_seqs = packed_history.shape[0]
-        if kpool_query_lens is not None:
-            q_lens = kpool_query_lens
-        else:
-            q_lens = _span_lens(num_seqs, num_tokens)
+        packed_history = backend.gather_index_history(layer) if pool_cache is None else None
         max_q = max(q_lens)
         is_varlen = max_q * num_seqs != num_tokens
         if not is_varlen:
@@ -1292,7 +1113,7 @@ class Glm5NextIndexer(nn.Module):
             # [num_seqs, max_q, ...] layout by the real sequence boundaries
             # and mask the pad rows; the top-k rows are gathered back to the
             # flat [T, ...] order below.
-            starts_t = torch.tensor(_request_row_starts(q_lens), device=qr.device, dtype=torch.int64)
+            starts_t = torch.tensor(list(accumulate(q_lens, initial=0))[:-1], device=qr.device, dtype=torch.int64)
             lens_t = torch.tensor(q_lens, device=qr.device, dtype=torch.int64)
             q_offsets = torch.arange(max_q, device=qr.device, dtype=torch.int64)
             src = starts_t[:, None] + q_offsets[None, :]
@@ -1339,8 +1160,8 @@ class Glm5NextIndexer(nn.Module):
             pool_cache=pool_cache,
             pool_block_table=kpool_block_table,
             query_positions=positions_bsd,
-            pool_query_block_table=pool_query_block_table,
             append_unscored_tail=uses_compressed_tail and self.index_kpool_always_select_tail,
+            is_varlen=is_varlen,
         )
         if is_varlen:
             topk_indices = topk_indices[valid]

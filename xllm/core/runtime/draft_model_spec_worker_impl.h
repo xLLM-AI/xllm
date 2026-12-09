@@ -85,10 +85,6 @@ class DraftModelSpecWorkerImpl : public SpeculativeWorkerImpl {
       const KVCacheShape& kv_cache_shape,
       absl::FunctionRef<bool(WorkerImpl&, const KVCacheShape&)> allocate);
 
-  // A DCP block-table entry covers one logical KV page per KV split; slot and
-  // expanded-attention metadata use this size, not the physical block size.
-  int32_t logical_block_size() const;
-
   void write_target_prefill_context(const ForwardInput& input,
                                     ForwardOutput& output);
 
@@ -136,7 +132,6 @@ class DraftModelSpecWorkerImpl : public SpeculativeWorkerImpl {
   std::unique_ptr<EmbeddingCache> embedding_cache_;
 
   DraftVocabMapping draft_vocab_;
-  TargetVerifyMode target_verify_mode_ = TargetVerifyMode::GENERIC;
 
  private:
   bool use_orthogonal_cp_consensus() const;

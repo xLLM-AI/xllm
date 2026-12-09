@@ -234,13 +234,13 @@ if current_platform.is_npu():
             raise ValueError("cu_seqlens must be [sequences + 1]")
         sequences = cu_seqlens.numel() - 1
         _check_tensor(tensor=ssm_state_indices, name="ssm_state_indices", dtype=torch.int32, contiguous=False)
-        spec_verify = num_accepted_tokens is not None
-        if spec_verify:
+        has_checkpoint_indices = num_accepted_tokens is not None
+        if has_checkpoint_indices:
             _check_tensor(tensor=num_accepted_tokens, name="num_accepted_tokens", dtype=torch.int32)
             if not inplace_final_state:
-                raise ValueError("spec verify requires in-place checkpoint state")
+                raise ValueError("checkpoint decode requires in-place state updates")
             if ssm_state_indices.ndim != 2 or ssm_state_indices.shape[0] != sequences:
-                raise ValueError("spec verify requires [sequences, checkpoint_capacity] state indices")
+                raise ValueError("checkpoint decode requires [sequences, checkpoint_capacity] state indices")
             if ssm_state_indices.shape[1] == 0 or num_accepted_tokens.shape != (sequences,):
                 raise ValueError("checkpoint capacity must be positive and accepted counts must be [sequences]")
         else:
@@ -282,7 +282,7 @@ if current_platform.is_npu():
             stride_init_state_token=initial_state.stride(dim=0),
             stride_final_state_token=final_state.stride(dim=0),
             stride_indices_seq=ssm_state_indices.stride(dim=0),
-            stride_indices_tok=ssm_state_indices.stride(dim=1) if spec_verify else 1,
+            stride_indices_tok=ssm_state_indices.stride(dim=1) if has_checkpoint_indices else 1,
             IS_BETA_HEADWISE=False,
             USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
             IS_KDA=False,
@@ -290,7 +290,7 @@ if current_platform.is_npu():
             num_stages=3,
         )
         grid = (1, 2, sequences * v.shape[2])
-        if spec_verify:
+        if has_checkpoint_indices:
             _fused_recurrent_gated_delta_rule_spec_fwd_kernel[grid](**common, multibuffer=False)
         else:
             _fused_recurrent_gated_delta_rule_fwd_kernel[grid](

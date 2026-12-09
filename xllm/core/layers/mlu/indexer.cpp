@@ -429,9 +429,6 @@ std::tuple<torch::Tensor, torch::Tensor> IndexerImpl::cp_post(
     const torch::Tensor& gathered_slot_mapping,
     const v32_cp::DeepseekV32CPContext& cp_ctx,
     const std::optional<torch::Tensor>& k_cache_scale) {
-  CHECK(attn_metadata.batch_forward_type.no_decode())
-      << "deepseek_v32 context parallel indexer only supports prefill "
-         "batches.";
   CHECK(attn_metadata.block_table.defined())
       << "deepseek_v32 context parallel indexer requires block_table.";
   CHECK(attn_metadata.slot_mapping.defined())

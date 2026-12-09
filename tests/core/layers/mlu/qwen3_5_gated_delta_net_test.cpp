@@ -198,7 +198,7 @@ class Qwen3_5GatedDeltaNetTest : public ::testing::Test {
     metadata.max_seq_len = seq_len;
     metadata.total_kv_len = batch_size * seq_len;
     metadata.compute_dtype = "half";
-    metadata.batch_forward_type = BatchForwardType::PREFILL;
+    metadata.use_ragged_kv_ = true;
     AttentionMetadataBuilder::build_linear_prefill(
         metadata, kernel::mlu::kCausalConv1dPrefillBlockSize);
     return metadata;
@@ -212,7 +212,6 @@ class Qwen3_5GatedDeltaNetTest : public ::testing::Test {
     metadata.max_seq_len = 1;
     metadata.total_kv_len = batch_size;
     metadata.compute_dtype = "half";
-    metadata.batch_forward_type = BatchForwardType::DECODE;
     return metadata;
   }
 
@@ -227,7 +226,7 @@ class Qwen3_5GatedDeltaNetTest : public ::testing::Test {
     metadata.max_seq_len = q_max_seq_len;
     metadata.total_kv_len = batch_size * q_max_seq_len;
     metadata.compute_dtype = "half";
-    metadata.batch_forward_type = BatchForwardType::CHUNKED_PREFILL;
+    metadata.use_paged_prefill_ = true;
     return metadata;
   }
 

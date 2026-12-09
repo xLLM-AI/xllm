@@ -28,7 +28,6 @@ namespace ffi = tvm::ffi;
 #include <optional>
 #include <string>
 
-#include "core/framework/batch/batch_forward_type.h"
 #include "dsa_metadata.h"
 #include "layers/common/kv_shard_batch_metadata.h"
 
@@ -39,19 +38,6 @@ class AclGraphTaskUpdateContext;
 #endif
 
 namespace xllm::layer {
-
-struct ExpandedDecodeMetadata {
-  torch::Tensor kv_seq_lens;
-  torch::Tensor block_table;
-  torch::Tensor paged_kv_indptr;
-  torch::Tensor paged_kv_indices;
-  torch::Tensor paged_kv_last_page_len;
-  torch::Tensor paged_attention_tiling_data;
-  torch::Tensor kv_seq_lens_host;
-#if defined(USE_NPU)
-  std::vector<int64_t> kv_seq_lens_host_vec;
-#endif
-};
 
 #if defined(USE_NPU)
 struct MegaGdnPrefillIndicesKey {
@@ -122,12 +108,8 @@ class AttentionMetadata {
     return host_query_lengths_ ? host_query_lengths_->maximum_ : 0;
   }
   void use_query_layout(const AttentionMetadata& source);
-  bool is_prefill() const { return batch_forward_type.is_prefill(); }
-  bool is_chunked_prefill() const {
-    return batch_forward_type.is_chunked_prefill() ||
-           batch_forward_type.is_mixed() ||
-           (batch_forward_type.is_decode() && max_query_len() > 1);
-  }
+  bool is_prefill() const { return use_ragged_kv_; }
+  bool is_chunked_prefill() const { return use_paged_prefill_; }
 
   torch::Tensor q_cu_seq_lens;
   torch::Tensor kv_seq_lens_host;
@@ -147,14 +129,14 @@ class AttentionMetadata {
   torch::Tensor linear_state_indices;
   // Prepared Slots own the final read view as well as the live write view.
   torch::Tensor linear_state_read_indices;
-  std::vector<int32_t> kpool_query_lens;
   std::shared_ptr<const KPoolBatchMetadata> kpool_batch_metadata;
   // Cache-shard derivations are immutable batch data shared by all layers.
   std::shared_ptr<const KVShardBatchMetadata> kv_shard_batch_metadata;
   int64_t max_seq_len;
   int64_t total_kv_len = 0;
   std::string compute_dtype;
-  BatchForwardType batch_forward_type;
+  bool use_ragged_kv_ = false;
+  bool use_paged_prefill_ = false;
   // Run prefill attention without writing key/value tensors to paged cache.
   bool prefill_without_cache = false;
   bool is_dummy = false;
@@ -163,8 +145,6 @@ class AttentionMetadata {
 #if defined(USE_DCU)
   bool use_dense_flash_attention = false;
 #endif
-
-  ExpandedDecodeMetadata expanded_decode;
 
   // for mrope
   torch::Tensor mrope_cos;
@@ -238,6 +218,7 @@ class AttentionMetadata {
   // For ACL graph execution - fixed-address device tiling data for
   // CustomPagedAttention replay.
   torch::Tensor paged_attention_tiling_data;
+  torch::Tensor paged_attention_mask;
   // Pre-computed attention mask for npu_fused_infer_attention.
   torch::Tensor fia_attn_mask;
   // Host vectors for npu_fused_infer_attention (kernel requires host memory).

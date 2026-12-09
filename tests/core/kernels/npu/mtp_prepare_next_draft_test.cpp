@@ -179,12 +179,10 @@ TEST_F(MtpPrepareNextDraftTest,
   const torch::Tensor positions = torch::tensor({4, 8}, torch::kInt).to(device);
   const torch::Tensor lengths = torch::tensor({5, 9}, torch::kInt).to(device);
   const torch::Tensor tables =
-      torch::tensor({{10, 11, 12}, {0, 0, 0}}, torch::kInt)
-          .repeat_interleave(3, /*dim=*/0)
+      torch::tensor({{10, 11, 12}, {0, 0, 0}}, /*options=*/torch::kInt)
           .to(device);
   const torch::Tensor shared_tables =
-      torch::tensor({{60, 62, 64}, {60, 60, 60}}, torch::kInt)
-          .repeat_interleave(3, /*dim=*/0)
+      torch::tensor({{60, 62, 64}, {60, 60, 60}}, /*options=*/torch::kInt)
           .to(device);
   const auto token_dtype = torch::kInt;
   const torch::Tensor tokens =
@@ -203,9 +201,8 @@ TEST_F(MtpPrepareNextDraftTest,
   EXPECT_TRUE(
       torch::equal(output->positions.cpu(),
                    torch::tensor(/*data=*/{4, 5, 6, 8, 9, 10}, token_dtype)));
-  EXPECT_TRUE(
-      torch::equal(output->kv_seq_lens.cpu(),
-                   torch::tensor(/*data=*/{5, 6, 7, 9, 10, 11}, token_dtype)));
+  EXPECT_TRUE(torch::equal(output->kv_seq_lens.cpu(),
+                           torch::tensor(/*data=*/{7, 11}, token_dtype)));
   EXPECT_TRUE(
       torch::equal(output->cache_slots.cpu(),
                    torch::tensor(/*data=*/{44, 45, 46, 0, 1, 2}, token_dtype)));

@@ -57,8 +57,8 @@ class FiaVisibility:
 
     def live(
         self,
+        query: torch.Tensor,
         kv_lengths: torch.Tensor,
-        query_width: int,
         key_positions_or_capacity: torch.Tensor | int,
         *,
         causal: bool = False,
@@ -66,6 +66,7 @@ class FiaVisibility:
         decode_workspace: bool = False,
         borrow: bool = False,
     ) -> dict[str, object]:
+        query_width = query.shape[2] if query.ndim == 4 else query.shape[0] // kv_lengths.numel()
         shared_workspace = decode_workspace and shares_execution_workspace()
         if isinstance(key_positions_or_capacity, int):
             key_positions, kv_capacity = None, key_positions_or_capacity
@@ -79,11 +80,19 @@ class FiaVisibility:
                 dtype = torch.int32 if decode_workspace else torch.int64
                 key_positions = torch.arange(kv_capacity, dtype=dtype, device=lengths.device).view(1, 1, 1, -1)
             if shared_workspace:
+                shape = (lengths.shape[0], 1, query_width, kv_capacity)
                 mask = get_execution_workspace(
-                    ("DEVICE_LENGTH_DECODE_MASK", lengths.shape[0], kv_capacity),
-                    lambda: torch.empty(lengths.shape[0] * kv_capacity, dtype=torch.bool, device=lengths.device),
-                ).view(lengths.shape[0], 1, 1, kv_capacity)
-                torch.ge(key_positions, lengths, out=mask)
+                    ("DEVICE_LENGTH_DECODE_MASK", *shape),
+                    lambda: torch.empty(
+                        lengths.numel() * query_width * kv_capacity, dtype=torch.bool, device=lengths.device
+                    ),
+                ).view(shape)
+                if causal and query_width > 1:
+                    offsets = torch.arange(query_width, dtype=lengths.dtype, device=lengths.device)
+                    query_positions = lengths - query_width + offsets.view(1, 1, -1, 1)
+                    torch.gt(key_positions, query_positions, out=mask)
+                else:
+                    torch.ge(key_positions, lengths, out=mask)
             else:
                 if sliding_window > 0 or (causal and query_width > 1):
                     rows = torch.arange(query_width, device=lengths.device).view(1, 1, -1, 1)

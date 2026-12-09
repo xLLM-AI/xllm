@@ -17,8 +17,6 @@ limitations under the License.
 
 #include <torch/types.h>
 
-#include <optional>
-
 #include "core/framework/model_context/model_context.h"
 #include "core/kv_cache/storage/kv_cache.h"
 #include "framework/model/causal_lm.h"
@@ -45,21 +43,22 @@ class Executor final {
                       std::vector<KVCache>& kv_caches,
                       ModelParams& params);
 
-  std::optional<bool> write_context_kv(const torch::Tensor& target_hidden,
-                                       const torch::Tensor& positions,
-                                       const torch::Tensor& slots,
-                                       std::vector<KVCache>& kv_caches,
-                                       const ModelParams& params);
+  bool write_context_kv(const torch::Tensor& target_hidden,
+                        const torch::Tensor& positions,
+                        const torch::Tensor& slots,
+                        std::vector<KVCache>& kv_caches,
+                        const ModelParams& params);
 
   void prepare_graph_input(const torch::Tensor& tokens,
                            const torch::Tensor& positions,
                            std::vector<KVCache>& kv_caches,
                            const ModelParams& params);
 
-  void prepare_static_mtp_graph_tasks(const SpecVerifyGraphTaskSignal& signal,
-                                      const Stream& signal_stream);
+  void prepare_decode_graph_tasks(const DecodeGraphTaskSignal& signal,
+                                  const Stream& signal_stream);
 
  private:
+  CausalLM& model_;
   std::unique_ptr<ExecutorImpl> impl_;
 };
 

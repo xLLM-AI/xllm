@@ -38,8 +38,11 @@ void batch_decode(const std::string& uri,
                   torch::Tensor output,
                   std::optional<torch::Tensor>& output_lse,
                   bool use_tensor_core,
-                  std::optional<torch::Tensor> qo_indptr) {
-  if (use_tensor_core) {
+                  std::optional<torch::Tensor> qo_indptr,
+                  bool is_causal) {
+  const bool grouped_queries =
+      query.size(/*dim=*/0) > paged_kv_last_page_len.numel();
+  if (use_tensor_core || grouped_queries) {
     batch_chunked_prefill(uri,
                           plan_info,
                           float_workspace_buffer,
@@ -55,7 +58,7 @@ void batch_decode(const std::string& uri,
                           output,
                           output_lse,
                           qo_indptr,
-                          /*causal=*/false);
+                          /*causal=*/grouped_queries && is_causal);
   } else {
     VLOG(kGraphExecutorLogVerboseLevel) << "plan_info: " << plan_info;
 

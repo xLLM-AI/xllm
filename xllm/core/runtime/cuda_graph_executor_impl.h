@@ -154,13 +154,6 @@ class CudaGraphPersistentParam {
     }
     return persistent_paged_kv_last_page_len_;
   }
-  torch::Tensor persistent_decode_qo_indptr(uint32_t actual_batch_size) const {
-    if (actual_batch_size > 0) {
-      return persistent_decode_qo_indptr_.slice(
-          /*dim=*/0, /*start=*/0, /*end=*/actual_batch_size + 1);
-    }
-    return persistent_decode_qo_indptr_;
-  }
   torch::Tensor persistent_kv_seq_lens_delta(uint32_t actual_batch_size) const {
     if (actual_batch_size > 0) {
       return persistent_kv_seq_lens_delta_.slice(
@@ -199,6 +192,7 @@ class CudaGraphPersistentParam {
   torch::Tensor persistent_paged_kv_indices_;
   torch::Tensor persistent_paged_kv_last_page_len_;
   torch::Tensor persistent_decode_qo_indptr_;
+  absl::flat_hash_map<int32_t, torch::Tensor> grouped_decode_qo_indptr_;
   torch::Tensor persistent_kv_seq_lens_delta_;
 
   // TODO maybe not used. or use q_cu_seq_lens instead.
@@ -290,8 +284,8 @@ class CudaGraphExecutorImpl final : public ExecutorImpl {
   torch::Device device_;
   runtime::Options options_;
 
-  // Lazy-loaded CUDA graphs for decode phase (by bucket_num_tokens)
-  absl::flat_hash_map<uint32_t, std::unique_ptr<CudaGraph>> graphs_;
+  absl::flat_hash_map<std::pair<uint32_t, uint32_t>, std::unique_ptr<CudaGraph>>
+      graphs_;
 
   // Lazy-loaded CUDA graphs for prefill phase with piecewise capture
   // (by bucket_num_tokens)

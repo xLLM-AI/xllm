@@ -112,7 +112,8 @@ void batch_decode(const std::string& uri,
                   torch::Tensor output,
                   std::optional<torch::Tensor>& output_lse,
                   bool use_tensor_core,
-                  std::optional<torch::Tensor> qo_indptr = std::nullopt);
+                  std::optional<torch::Tensor> qo_indptr,
+                  bool is_causal);
 #endif  // !defined(USE_DCU)
 void rms_norm(torch::Tensor output,
               torch::Tensor input,

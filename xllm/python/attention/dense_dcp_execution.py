@@ -78,8 +78,8 @@ class DenseDcpFia:
         if self._cache is None or self._cache.key is None or self._cache.value is None:
             raise RuntimeError("Dense DCP FIA requires bound layer caches")
         key_cache, value_cache = self._cache.key, self._cache.value
-        num_tokens = len(dcp_metadata.query_seq_ends)
-        if table.shape[0] != num_tokens:
+        num_tokens = dcp_metadata.query_seq_ends[-1]
+        if table.shape[0] != len(dcp_metadata.query_seq_ends):
             raise RuntimeError("Dense DCP graph block-table rows must match the decode capacity")
         block_size = int(key_cache.shape[1])
         head_dim = prod(key_cache.shape[2:]) // self._num_kv_heads

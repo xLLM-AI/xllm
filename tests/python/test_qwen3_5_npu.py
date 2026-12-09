@@ -1433,7 +1433,7 @@ def test_npu_shared_gdn_eager_verify_maps_logical_pages(lengths: tuple[int, int]
 
 
 @pytest.mark.parametrize("width", [3, 5])
-def test_npu_shared_gdn_ordinary_decode_rejects_verify_checkpoints(width: int) -> None:
+def test_npu_shared_gdn_single_token_decode_preserves_checkpoints(width: int) -> None:
     cfg = _linear_config(
         num_hidden_layers=2,
         layer_types=["linear_attention", "full_attention"],
@@ -1446,12 +1446,17 @@ def test_npu_shared_gdn_ordinary_decode_rejects_verify_checkpoints(width: int) -
     builder.bind_layer_caches(_shared_gdn_caches(width))
     source = SimpleNamespace(
         linear_state_indices=torch.tensor([1, 3], dtype=torch.int32),
+        q_seq_lens_host=torch.ones(2, dtype=torch.int32),
+        num_accepted_tokens=torch.tensor([width, 1], dtype=torch.int32),
+        num_accepted_tokens_host_values=(width, 1),
         is_prefill=False,
         is_chunked_prefill=False,
         num_requests=2,
     )
-    with pytest.raises(ValueError, match="requires one SSM row per Conv slot"):
-        builder.build(_input_batch(2, (1, 1)), source)
+    result = builder.build(_input_batch(2, (1, 1)), source)
+    assert isinstance(result, GdnVerifyMetadata)
+    torch.testing.assert_close(result.packed_to_dense, torch.tensor([0, width]))
+    torch.testing.assert_close(result.num_accepted_tokens, source.num_accepted_tokens)
 
 
 @pytest.mark.skipif(
