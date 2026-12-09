@@ -177,6 +177,12 @@ int main(int argc, char* argv[]) {
   const char* profile_dir = argv[protocol::kProfileDirectoryArgumentIndex];
   const bool enable_torch_compile =
       atoi(argv[protocol::kEnableTorchCompileArgumentIndex]) > 0;
+  const auto enable_dsa_multi_stream =
+      protocol::parse_bool(argv[protocol::kEnableDsaMultiStreamArgumentIndex]);
+  if (!enable_dsa_multi_stream) {
+    LOG(ERROR) << "Spawn worker expects 0 or 1 for DSA multi-stream execution.";
+    return 1;
+  }
 
   std::string master_node_addr = std::string(argv[1]);
   int32_t local_rank = atoi(argv[2]);
@@ -262,6 +268,7 @@ int main(int argc, char* argv[]) {
       .npu_kernel_backend(npu_kernel_backend)
       .enable_graph(enable_graph)
       .enable_torch_compile(enable_torch_compile)
+      .enable_dsa_multi_stream(*enable_dsa_multi_stream)
       .enable_fia_decode(*enable_fia_decode)
       .enable_graph_vmm_pool(*enable_graph_vmm_pool)
       .enable_graph_double_buffer(*enable_graph_double_buffer)
@@ -296,6 +303,7 @@ int main(int argc, char* argv[]) {
       << ", npu_kernel_backend = " << npu_kernel_backend
       << ", rank_tablefile = " << rank_tablefile
       << ", enable_graph = " << enable_graph
+      << ", enable_dsa_multi_stream = " << *enable_dsa_multi_stream
       << ", enable_fia_decode = " << enable_fia_decode.value()
       << ", profile_backend = " << profile_backend
       << ", profile_dir = " << profile_dir

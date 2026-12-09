@@ -83,6 +83,7 @@ inline runtime::Options create_runtime_options(
       .server_idx(options.server_idx())
       .enable_graph(options.enable_graph())
       .enable_torch_compile(options.enable_torch_compile())
+      .enable_dsa_multi_stream(options.enable_dsa_multi_stream())
       .enable_fia_decode(options.enable_fia_decode())
       .enable_graph_vmm_pool(options.enable_graph_vmm_pool())
       .enable_graph_mm_encoder(options.enable_graph_mm_encoder())

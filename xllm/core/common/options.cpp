@@ -291,6 +291,7 @@ std::string Options::to_string() const {
      << ", profile_dir: " << profile_dir()
      << ", enable_graph: " << enable_graph()
      << ", enable_torch_compile: " << enable_torch_compile()
+     << ", enable_dsa_multi_stream: " << enable_dsa_multi_stream()
      << ", disable_graph_warmup: " << disable_graph_warmup()
      << ", enable_fia_decode: " << enable_fia_decode()
      << ", enable_graph_vmm_pool: " << enable_graph_vmm_pool()

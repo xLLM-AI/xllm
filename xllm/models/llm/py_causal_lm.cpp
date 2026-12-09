@@ -243,7 +243,7 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
   py::dict constructor_config = model_config.attr(/*key=*/"copy")();
   constructor_config["use_ctc"] = ModelConfig::get_instance().use_ctc();
   constructor_config["enable_dsa_multi_stream"] =
-      execution_config.enable_dsa_multi_stream();
+      context.enable_dsa_multi_stream();
   constructor_config["enable_eplb"] = eplb_config.enabled;
   constructor_config["enable_attn_dp_weight_sharding"] =
       execution_config.enable_attn_dp_weight_sharding();

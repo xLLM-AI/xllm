@@ -132,6 +132,28 @@ TEST_P(RuntimeOptionsCreatorTest, UsesResolvedConfigAtConstruction) {
 }
 
 TEST_P(RuntimeOptionsCreatorTest,
+       DsaMultiStreamUsesIndependentInstanceSnapshots) {
+  ExecutionConfig& config = ExecutionConfig::get_instance();
+  config.enable_dsa_multi_stream(/*value=*/false);
+  options_.enable_dsa_multi_stream(/*value=*/true);
+  const runtime::Options enabled = create_runtime_options(options_, {});
+
+  config.enable_dsa_multi_stream(/*value=*/true);
+  options_.enable_dsa_multi_stream(/*value=*/false);
+  const runtime::Options disabled = create_runtime_options(options_, {});
+
+  Options default_options;
+  default_options.backend(GetParam());
+  const runtime::Options defaults = create_runtime_options(default_options, {});
+  options_.enable_dsa_multi_stream(/*value=*/true);
+  config.enable_dsa_multi_stream(/*value=*/false);
+
+  EXPECT_TRUE(enabled.enable_dsa_multi_stream());
+  EXPECT_FALSE(disabled.enable_dsa_multi_stream());
+  EXPECT_FALSE(defaults.enable_dsa_multi_stream());
+}
+
+TEST_P(RuntimeOptionsCreatorTest,
        ParallelExecutionUsesIndependentInstanceSnapshots) {
   ParallelConfig& config = ParallelConfig::get_instance();
   config.layerwise_split_size(/*value=*/1)
