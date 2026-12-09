@@ -33,6 +33,8 @@ def _check_layer_norm_modulation_preserves_fp32_parameters(
     # Slice tokens and chunk modulation exactly as the model does; neither
     # layout is contiguous when batch > 1.
     hidden = (torch.randn(batch, tokens * 2, width, device="npu", dtype=torch.bfloat16) * magnitude)[:, ::2]
+    if tokens > 1:
+        hidden[:, -1].zero_()
     modulation = torch.randn(batch, 6, width, device="npu", dtype=torch.float32)
     shift, scale = modulation.chunk(6, dim=1)[:2]
     saved = hidden.clone()
@@ -57,10 +59,15 @@ def _check_gated_residual_keeps_separate_fp32_multiply_and_add(wan_kernels: dict
     branch = torch.randn_like(hidden)
     gates = torch.randn(2, 6, 5120, device="npu", dtype=torch.float32)
     gate = gates[:, 2:3]
+    # FMA would produce 3 * 2**-24 here; a BF16 product would produce zero.
+    hidden[:, :, 0] = -1.5
+    branch[:, :, 0] = 1.5
+    gate[:, :, 0] = 1 + 2**-23
     with torch.no_grad():
         expected = (hidden.float() + branch.float() * gate).bfloat16()
         actual = wan_kernels["wan_gated_residual"](hidden, branch, gate)
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    assert torch.all(actual[:, :, 0] == 2**-22)
     assert actual.data_ptr() not in (hidden.data_ptr(), branch.data_ptr())
 
 
