@@ -44,9 +44,8 @@ def _check_layer_norm_modulation_preserves_fp32_parameters(
         actual = wan_kernels["wan_layer_norm_modulation"](hidden, scale, shift, 1e-6)
     delta = actual.float() - expected.float()
     relative_l2 = (delta.norm() / expected.float().norm()).item()
-    # FP32 reduction order can cross a BF16 midpoint; modulation stays FP32.
-    assert relative_l2 < 5e-5, (batch, tokens, width, magnitude, relative_l2, delta.abs().max().item())
-    torch.testing.assert_close(actual, expected, atol=1e-5, rtol=0.008)
+    assert relative_l2 == 0, (batch, tokens, width, magnitude, relative_l2, delta.abs().max().item())
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
     torch.testing.assert_close(hidden, saved, atol=0, rtol=0)
     assert actual.dtype == torch.bfloat16
     assert actual.is_contiguous()
@@ -86,21 +85,24 @@ def _exchange(tensor: torch.Tensor, scatter_heads: bool) -> torch.Tensor:
     return tensor
 
 
-def _check_block_shared_cfg_and_cache_first_block(wan_kernels: dict[str, Callable], cross_attn_norm: bool) -> None:
+def _check_block_shared_cfg_and_cache_first_block(
+    wan_kernels: dict[str, Callable], width: int, ffn_dim: int, cross_attn_norm: bool
+) -> None:
     torch.manual_seed(31)
-    original = WanTransformerBlock(128, 256, 1, cross_attn_norm=cross_attn_norm, added_kv_proj_dim=128).to(
-        device="npu", dtype=torch.bfloat16
-    )
+    original = WanTransformerBlock(
+        width, ffn_dim, width // 128, cross_attn_norm=cross_attn_norm, added_kv_proj_dim=width
+    ).to(device="npu", dtype=torch.bfloat16)
     sp = SequenceParallel(0, 1, _identity, _exchange)
     original.attn1.set_processor(_WanAttentionProcessor(sp))
     original.attn2.set_processor(_WanAttentionProcessor(sp))
+    original.attn1.processor.live_rows = 17
     block = WanI2VBlock(original, wan_kernels["wan_layer_norm_modulation"], wan_kernels["wan_gated_residual"])
     assert block.state_dict().keys() == original.state_dict().keys()
     for name, parameter in block.named_parameters():
         assert parameter is original.get_parameter(name)
-    hidden = torch.randn(1, 17, 128, device="npu", dtype=torch.bfloat16)
-    contexts = [torch.randn(1, 769, 128, device="npu", dtype=torch.bfloat16) for _ in range(2)]
-    timestep = torch.randn(1, 6, 128, device="npu", dtype=torch.bfloat16)
+    hidden = torch.randn(1, 17, width, device="npu", dtype=torch.bfloat16)
+    contexts = [torch.randn(1, 769, width, device="npu", dtype=torch.bfloat16) for _ in range(2)]
+    timestep = torch.randn(1, 6, width, device="npu", dtype=torch.bfloat16)
     rotary = (
         torch.ones(1, 17, 1, 128, device="npu", dtype=torch.float32),
         torch.zeros(1, 17, 1, 128, device="npu", dtype=torch.float32),
@@ -108,7 +110,7 @@ def _check_block_shared_cfg_and_cache_first_block(wan_kernels: dict[str, Callabl
     with torch.no_grad():
         references = [original(hidden, context, timestep, rotary) for context in contexts]
         for context, expected in zip(contexts, references, strict=True):
-            torch.testing.assert_close(block(hidden, context, timestep, rotary), expected, atol=0.008, rtol=0.008)
+            torch.testing.assert_close(block(hidden, context, timestep, rotary), expected, atol=0, rtol=0)
         calls = []
         handle = block.attn1.register_forward_pre_hook(lambda module, args: calls.append(1))
         shared = block.prepare_self_attention(hidden, timestep, rotary)
@@ -123,7 +125,7 @@ def _check_block_shared_cfg_and_cache_first_block(wan_kernels: dict[str, Callabl
         torch.testing.assert_close(shared[0], shared_copy, atol=0, rtol=0)
         assert outputs[0].data_ptr() != outputs[1].data_ptr()
         for actual, expected in zip(outputs, references, strict=True):
-            torch.testing.assert_close(actual, expected, atol=0.008, rtol=0.008)
+            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
 def test_wan_kernels_and_shared_cfg_in_isolated_worker() -> None:
@@ -139,8 +141,8 @@ if __name__ == "__main__":
         _check_layer_norm_modulation_preserves_fp32_parameters(bindings, *shape)
     _check_gated_residual_keeps_separate_fp32_multiply_and_add(bindings)
     _check_modulation_rejects_reduced_precision_parameters(bindings)
-    for cross_norm in (False, True):
-        _check_block_shared_cfg_and_cache_first_block(bindings, cross_norm)
+    for width, ffn_dim, cross_norm in ((128, 256, False), (128, 256, True), (5120, 13824, True)):
+        _check_block_shared_cfg_and_cache_first_block(bindings, width, ffn_dim, cross_norm)
     cache_test = runpy.run_path(str(__file__).replace("test_wan_i2v_modulation.py", "test_wan_i2v_cache_dit.py"))
     for cfg in (False, True):
         cache_test["test_wan_cache_lifecycle_and_cfg_isolation"](cfg, "npu:0", use_fused=True)

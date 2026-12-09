@@ -1,5 +1,5 @@
 # Copyright 2026 The xLLM Authors. Licensed under Apache-2.0.
-"""Wan LayerNorm modulation and gated residual with FP32 arithmetic."""
+"""Wan modulation and gated residual with the original FP32 rounding."""
 
 import torch
 import triton
@@ -11,34 +11,25 @@ from xllm_kernel.registry import register_kernel
 
 
 @triton.jit
-def _layer_norm_modulation_kernel(
-    hidden: tl.tensor,
+def _modulation_kernel(
+    normalized: tl.tensor,
     output: tl.tensor,
     scale: tl.tensor,
     shift: tl.tensor,
-    hidden_batch_stride: tl.tensor,
-    hidden_token_stride: tl.tensor,
     scale_batch_stride: tl.tensor,
     shift_batch_stride: tl.tensor,
     tokens: tl.tensor,
     width: tl.constexpr,
-    eps: tl.constexpr,
     block_size: tl.constexpr,
 ) -> None:
     token = tl.program_id(0)
     batch = tl.program_id(1)
     column = tl.arange(0, block_size)
     valid = column < width
-    values = tl.load(hidden + batch * hidden_batch_stride + token * hidden_token_stride + column, valid, 0).to(
-        tl.float32
-    )
-    mean = tl.sum(values, 0) / width
-    centered = tl.where(valid, values - mean, 0.0)
-    variance = tl.sum(centered * centered, 0) / width
-    normalized = centered * tl.rsqrt(variance + eps)
+    values = tl.load(normalized + (batch * tokens + token) * width + column, valid, 0)
     scales = tl.load(scale + batch * scale_batch_stride + column, valid, 0)
     shifts = tl.load(shift + batch * shift_batch_stride + column, valid, 0)
-    result = normalized * (1.0 + scales) + shifts
+    result = values * (1.0 + scales) + shifts
     tl.store(
         output + (batch * tokens + token) * width + column,
         result.to(tl.bfloat16, fp_downcast_rounding="rtne"),
@@ -105,7 +96,7 @@ def _validate_modulation(hidden: torch.Tensor, modulation: torch.Tensor) -> None
     name="npu.triton.wan_layer_norm_modulation",
     platform=PlatformEnum.NPU,
     execution_modes=("eager",),
-    input_domain="BF16 NPU BSH, non-affine LayerNorm, FP32 B1H scale/shift; unit last strides.",
+    input_domain="BF16 NPU BSH, CANN FP32 non-affine LayerNorm, FP32 B1H scale/shift; unit last strides.",
     solution="triton",
     variant="jit",
     binding="python",
@@ -118,19 +109,19 @@ def wan_layer_norm_modulation(
     _validate_modulation(hidden, scale)
     _validate_modulation(hidden, shift)
     batch, tokens, width = hidden.shape
+    # Keep CANN's FP32 reduction and normalization rounding. A different
+    # reduction order crosses BF16 midpoints and changes Wan's denoising path.
+    normalized = torch.nn.functional.layer_norm(hidden.float(), (width,), eps=eps)
     output = torch.empty(hidden.shape, device=hidden.device, dtype=hidden.dtype)
-    _layer_norm_modulation_kernel[(tokens, batch)](
-        hidden,
+    _modulation_kernel[(tokens, batch)](
+        normalized,
         output,
         scale,
         shift,
-        hidden.stride(0),
-        hidden.stride(1),
         scale.stride(0),
         shift.stride(0),
         tokens,
         width,
-        eps,
         triton.next_power_of_2(width),
         num_warps=8,
         enable_fp_fusion=False,
