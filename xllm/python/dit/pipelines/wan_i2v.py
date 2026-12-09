@@ -16,9 +16,7 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 import torch
-from diffusers import AutoencoderKLWan, UniPCMultistepScheduler, WanImageToVideoPipeline
-from diffusers.models.autoencoders.autoencoder_kl_wan import WanCausalConv3d
-from torch.nn import functional as F
+from diffusers import UniPCMultistepScheduler, WanImageToVideoPipeline
 from transformers import (
     AutoTokenizer,
     CLIPImageProcessor,
@@ -30,31 +28,8 @@ from transformers import (
 
 from xllm.python.dit import ComponentLoad
 from xllm.python.dit.models.transformers.wan_i2v import load_transformer
+from xllm.python.dit.models.vaes.wan_vae import load_vae
 from xllm.python.dit.parallel import SequenceParallel, StateDictShard, TensorParallel, load_component_weights
-
-
-class _WanCausalConv3d(WanCausalConv3d):
-    def __init__(self, convolution: WanCausalConv3d) -> None:
-        width, _, height, _, temporal, _ = convolution._padding
-        super().__init__(
-            convolution.in_channels,
-            convolution.out_channels,
-            convolution.kernel_size,
-            convolution.stride,
-            padding=(temporal // 2, height, width),
-        )
-        self.padding = (0, height, width)
-        self._temporal_padding = temporal
-
-    def forward(self, x: torch.Tensor, cache_x: torch.Tensor | None = None) -> torch.Tensor:
-        temporal_padding = self._temporal_padding
-        if cache_x is not None and temporal_padding:
-            x = torch.cat((cache_x.to(x.device), x), dim=2)
-            temporal_padding -= cache_x.size(2)
-        # PyTorch copies the full tensor when F.pad is called with all zeros.
-        if temporal_padding:
-            x = F.pad(x, (0, 0, 0, 0, temporal_padding, 0))
-        return torch.nn.Conv3d.forward(self, x)
 
 
 class WanI2VPipeline:
@@ -126,13 +101,7 @@ class WanI2VPipeline:
         elif name == "image_processor":
             component = CLIPImageProcessor.from_pretrained(path, local_files_only=True)
         elif name == "vae":
-            config = AutoencoderKLWan.load_config(path)
-            with torch.device("meta"):
-                component = AutoencoderKLWan.from_config(config)
-                for layer_name, layer in component.named_modules():
-                    if isinstance(layer, WanCausalConv3d):
-                        component.set_submodule(layer_name, _WanCausalConv3d(layer))
-            load_component_weights(component, shards, self._device, lambda _: torch.float32)
+            component = load_vae(path, shards, self._device)
         elif name == "scheduler":
             config = UniPCMultistepScheduler.load_config(path)
             if config.get("_class_name") != "UniPCMultistepScheduler" or not config.get("use_flow_sigmas"):
