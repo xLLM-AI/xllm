@@ -19,12 +19,14 @@ limitations under the License.
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 
 #include "core/kv_cache/connector/kv_connector.h"
 #include "core/kv_cache/layout/cache_restore.h"
 #include "core/kv_cache/manager/multi_dp_group_block_manager.h"
+#include "core/kv_cache/prefix/prefix_cache_publication.h"
 #include "core/kv_cache/transfer/kv_transfer_completion.h"
 #include "core/kv_cache/transfer/kv_transfer_coordinator_base.h"
 #include "util/blockingconcurrentqueue.h"
@@ -41,6 +43,7 @@ struct HostPrefixWrite {
   Block src;
   Block dst;
   BlockType block_type = BlockType::KV;
+  std::optional<PrefixCacheEventData> event_data = std::nullopt;
 };
 
 // Owns the Host prefix cache and its pending reads and writes. Loads reuse

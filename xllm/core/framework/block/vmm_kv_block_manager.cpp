@@ -293,11 +293,12 @@ void VmmKVBlockManager::cache(
   }
 }
 
-void VmmKVBlockManager::cache(const std::vector<Block>& blocks) {
+void VmmKVBlockManager::cache(const std::vector<Block>& blocks,
+                              std::vector<PrefixCacheEventData> event_data) {
   if (prefix_cache_) {
     std::lock_guard<std::mutex> cache_lock(prefix_cache_mtx_);
     AUTO_COUNTER(prefix_cache_latency_seconds_insert);
-    prefix_cache_->insert(blocks);
+    prefix_cache_->insert(blocks, {}, std::move(event_data));
   }
 }
 

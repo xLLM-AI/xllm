@@ -47,17 +47,48 @@ void trim_blocks_from_back(std::vector<Block>& blocks, size_t keep) {
   Block::release(std::move(dropped));
 }
 
+void capture_prefix_event_data(HostPrefixWrite& write,
+                               Sequence& sequence,
+                               const BlockManager& leaf,
+                               size_t block_index) {
+  const auto& journal = leaf.options().event_journal();
+  if (!journal || !journal->enabled()) {
+    return;
+  }
+  const size_t block_size = leaf.block_size();
+  const size_t lookahead = leaf.options().num_lookahead_tokens();
+  const auto tokens = sequence.hash_tokens(lookahead);
+  const auto hashes = sequence.block_hashes(block_size, lookahead);
+  const size_t begin = block_index * block_size;
+  write.event_data = PrefixCacheEventData{
+      block_index == 0
+          ? std::string()
+          : KVCacheEventJournal::encode_hash(hashes[block_index - 1].data),
+      std::vector<int32_t>(tokens.begin() + begin,
+                           tokens.begin() + begin + block_size),
+      static_cast<uint32_t>(block_index)};
+}
+
 void finalize_host_blocks(bool publish,
                           std::vector<Block> host_blocks,
                           const std::vector<BlockType>& block_types,
+                          std::vector<PrefixCacheEventData> event_data,
                           const CompositeBlockManager& host_manager) {
   CHECK_EQ(host_blocks.size(), block_types.size());
-  std::unordered_map<BlockType, std::vector<Block>> blocks_by_type;
+  struct HostBlocks {
+    std::vector<Block> blocks;
+    std::vector<PrefixCacheEventData> event_data;
+  };
+  std::unordered_map<BlockType, HostBlocks> blocks_by_type;
   for (size_t i = 0; i < host_blocks.size(); ++i) {
-    blocks_by_type[block_types[i]].emplace_back(std::move(host_blocks[i]));
+    auto& batch = blocks_by_type[block_types[i]];
+    batch.blocks.emplace_back(std::move(host_blocks[i]));
+    if (!event_data.empty()) {
+      batch.event_data.emplace_back(std::move(event_data[i]));
+    }
   }
 
-  for (auto& [type, blocks] : blocks_by_type) {
+  for (auto& [type, batch] : blocks_by_type) {
     BlockManager* leaf = host_manager.leaf_of(type);
     if (leaf == nullptr) {
       LOG(ERROR) << "Missing Host block manager for block type "
@@ -65,9 +96,9 @@ void finalize_host_blocks(bool publish,
       continue;
     }
     if (publish) {
-      leaf->cache(blocks);
+      leaf->cache(batch.blocks, std::move(batch.event_data));
     }
-    Block::release(std::move(blocks));
+    Block::release(std::move(batch.blocks));
   }
 }
 
@@ -595,6 +626,7 @@ class HostKVConnector::WriteReservation final {
   std::vector<Block> sources;
   std::vector<Block> host_blocks;
   std::vector<BlockType> block_types;
+  std::vector<PrefixCacheEventData> event_data;
   ~WriteReservation() {
     Block::release(std::move(sources));
     Block::release(std::move(host_blocks));
@@ -603,6 +635,12 @@ class HostKVConnector::WriteReservation final {
     sources.emplace_back(std::move(page.src));
     host_blocks.emplace_back(std::move(page.dst));
     block_types.emplace_back(page.block_type);
+    if (page.event_data || !event_data.empty()) {
+      event_data.resize(host_blocks.size());
+      if (page.event_data) {
+        event_data.back() = std::move(*page.event_data);
+      }
+    }
   }
 };
 
@@ -797,6 +835,7 @@ void HostKVConnector::complete_write(int32_t dp_rank,
   finalize_host_blocks(result.outcome == Outcome::SUCCEEDED,
                        std::move(write.host_blocks),
                        write.block_types,
+                       std::move(write.event_data),
                        *host_manager(dp_rank));
   if (!snapshot.empty()) {
     snapshot_callback_(dp_rank, std::move(snapshot), write.block_types);
@@ -879,6 +918,8 @@ void HostKVConnector::prepare_prefill_writeback(int32_t dp_rank, Batch& batch) {
           [&](size_t index, const Block& source, const uint8_t* hash) {
             Block& slot = slots[index];
             if (auto reservation = reserve_slot(source, slot, type, hash)) {
+              capture_prefix_event_data(
+                  reservation->write, *seq, *entry.leaf, index);
               write->append(std::move(reservation->write));
             }
           };
@@ -955,6 +996,8 @@ void HostKVConnector::save(Sequence* sequence, bool defer_checkpoint) {
                                        host_destination,
                                        type,
                                        hbm_block.get_immutable_hash_value())) {
+        capture_prefix_event_data(
+            reserved->write, *sequence, *entry.leaf, checkpoint_count - 1);
         pending_writes_[dp_rank].enqueue(
             std::make_shared<HostPrefixWrite>(std::move(reserved->write)));
       }
@@ -995,6 +1038,7 @@ void HostKVConnector::save(Sequence* sequence, bool defer_checkpoint) {
                              ? hashes[i].data
                              : hbm_block.get_immutable_hash_value();
       if (auto reserved = reserve_slot(hbm_block, host_block, type, hash)) {
+        capture_prefix_event_data(reserved->write, *sequence, *entry.leaf, i);
         pending_writes_[dp_rank].enqueue(
             std::make_shared<HostPrefixWrite>(std::move(reserved->write)));
       }

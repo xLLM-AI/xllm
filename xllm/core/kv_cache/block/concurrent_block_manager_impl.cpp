@@ -83,9 +83,11 @@ void ConcurrentBlockManagerImpl::cache(
                 producer);
 }
 
-void ConcurrentBlockManagerImpl::cache(const std::vector<Block>& blocks) {
+void ConcurrentBlockManagerImpl::cache(
+    const std::vector<Block>& blocks,
+    std::vector<PrefixCacheEventData> event_data) {
   std::lock_guard<std::recursive_mutex> lock(mutex_);
-  inner_->cache(blocks);
+  inner_->cache(blocks, std::move(event_data));
 }
 
 std::optional<CacheGrowthReservation>

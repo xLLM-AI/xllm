@@ -18,8 +18,12 @@ limitations under the License.
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
+#include <vector>
 
 namespace xllm {
+
+class PrefixCachePublication;
 
 // A rank-local forward's content dependency. The domain identifies one ordered
 // execution queue, independently of token cursors and physical block ownership.
@@ -58,24 +62,22 @@ class PrefixCacheProducer final {
     State expected = State::PLANNED;
     state_.compare_exchange_strong(expected, State::SUBMITTED);
   }
-  void complete() {
-    State state = state_.load(std::memory_order_relaxed);
-    while (state != State::COMPLETED && state != State::ABORTED &&
-           !state_.compare_exchange_weak(state, State::COMPLETED)) {
-    }
-  }
-  void abort() {
-    State state = state_.load(std::memory_order_relaxed);
-    while (state != State::COMPLETED && state != State::ABORTED &&
-           !state_.compare_exchange_weak(state, State::ABORTED)) {
-    }
-  }
+  void complete() { finish(State::COMPLETED); }
+  void abort() { finish(State::ABORTED); }
+
+  void track_publication(
+      const std::shared_ptr<PrefixCachePublication>& publication);
 
  private:
   enum class State : int8_t { PLANNED, SUBMITTED, COMPLETED, ABORTED };
+  void finish(State next);
+  void finish_publications();
   const uint64_t domain_;
   const uint64_t step_;
   std::atomic<State> state_{State::PLANNED};
+  std::atomic<bool> has_publications_{false};
+  std::mutex publications_mutex_;
+  std::vector<std::weak_ptr<PrefixCachePublication>> publications_;
 };
 
 }  // namespace xllm

@@ -20,10 +20,22 @@ cc_library(
 
 cc_library(
   NAME
+    prefix_cache_producer
+  HDRS
+    prefix_cache_producer.h
+    prefix_cache_publication.h
+  SRCS
+    prefix_cache_producer.cpp
+    prefix_cache_publication.cpp
+  DEPS
+    :kv_cache_events
+)
+
+cc_library(
+  NAME
     prefix_cache
   HDRS
     prefix_cache.h
-    prefix_cache_producer.h
     linear_state_prefix_cache.h
     prefix_cache_factory.h
   SRCS
@@ -31,6 +43,7 @@ cc_library(
     linear_state_prefix_cache.cpp
     prefix_cache_factory.cpp
   DEPS
+    :prefix_cache_producer
     :kv_cache_events
     :block_hasher
     :config

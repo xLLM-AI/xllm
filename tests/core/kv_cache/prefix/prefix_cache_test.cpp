@@ -3,7 +3,9 @@
 #include <gtest/gtest.h>
 
 #include <cstring>
+#include <latch>
 #include <memory>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -15,6 +17,214 @@
 #include "util/hash_util.h"
 
 namespace xllm {
+
+TEST(PrefixCacheEventTest, PublishesOnlyAfterProducerCompletes) {
+  BlockManager::Options options;
+  options.num_blocks(8).block_size(4);
+  BlockManagerImpl allocator(options);
+  auto journal = std::make_shared<KVCacheEventJournal>();
+  const auto initial = journal->read("", 0);
+  PrefixCache cache(/*block_size=*/4);
+  cache.set_event_sink(journal, {"model", 0, "gpu"});
+  const std::vector<int32_t> tokens = {1, 2, 3, 4, 5, 6, 7, 8};
+  auto blocks = allocator.allocate(/*num_blocks=*/2);
+  auto producer = std::make_shared<PrefixCacheProducer>(
+      PrefixCacheProducer::new_domain(), /*step=*/1);
+  KVCacheBlockLease lease({}, {}, producer);
+  cache.insert(
+      tokens, blocks, /*existed_shared_blocks_num=*/0, MMData(), {}, producer);
+  EXPECT_TRUE(journal->read("", 0)["events"].empty());
+  EXPECT_TRUE(cache.match(tokens).empty());
+  EXPECT_EQ(cache.match(tokens, {}, MMData(), {}, producer).size(), 2u);
+  lease.submit_forward();
+  EXPECT_TRUE(journal->read("", 0)["events"].empty());
+  lease.complete_forward();
+  lease.complete_forward();
+  cache.insert(
+      tokens, blocks, /*existed_shared_blocks_num=*/0, MMData(), {}, producer);
+  const auto events = journal->read(initial["epoch"], 0)["events"];
+  ASSERT_EQ(events.size(), 2u);
+  EXPECT_EQ(events[0]["token_ids"], nlohmann::json({1, 2, 3, 4}));
+  EXPECT_EQ(events[1]["token_ids"], nlohmann::json({5, 6, 7, 8}));
+  EXPECT_EQ(events[1]["parent_hash"], events[0]["block_hash"]);
+  EXPECT_EQ(cache.match(tokens).size(), 2u);
+
+  allocator.deallocate(blocks);
+  blocks.clear();
+  EXPECT_EQ(cache.evict(2), 2u);
+  lease.complete_forward();
+  const auto removed = journal->read(initial["epoch"], 2)["events"];
+  ASSERT_EQ(removed.size(), 2u);
+  EXPECT_EQ(removed[0]["type"], "removed");
+  EXPECT_EQ(removed[1]["type"], "removed");
+  EXPECT_TRUE(journal->read("", 0)["events"].empty());
+}
+
+TEST(PrefixCacheEventTest, CompletedProducerPublishesLaterInsert) {
+  BlockManager::Options options;
+  options.num_blocks(4).block_size(4);
+  BlockManagerImpl allocator(options);
+  auto journal = std::make_shared<KVCacheEventJournal>();
+  PrefixCache cache(/*block_size=*/4);
+  cache.set_event_sink(journal, {"model", 0, "gpu"});
+  auto producer = std::make_shared<PrefixCacheProducer>(
+      PrefixCacheProducer::new_domain(), /*step=*/1);
+  producer->complete();
+  auto blocks = allocator.allocate(/*num_blocks=*/1);
+  cache.insert(std::vector<int32_t>{1, 2, 3, 4},
+               blocks,
+               /*existed_shared_blocks_num=*/0,
+               MMData(),
+               {},
+               producer);
+  const auto events = journal->read("", 0)["events"];
+  ASSERT_EQ(events.size(), 1u);
+  EXPECT_EQ(events[0]["token_ids"], nlohmann::json({1, 2, 3, 4}));
+}
+
+TEST(PrefixCacheEventTest, AbortedEntryReplacementIgnoresLateCompletion) {
+  BlockManager::Options options;
+  options.num_blocks(8).block_size(4);
+  BlockManagerImpl allocator(options);
+  auto journal = std::make_shared<KVCacheEventJournal>();
+  const auto initial = journal->read("", 0);
+  PrefixCache cache(/*block_size=*/4);
+  cache.set_event_sink(journal, {"model", 0, "gpu"});
+  const std::vector<int32_t> tokens = {1, 2, 3, 4};
+  auto first = allocator.allocate(/*num_blocks=*/1);
+  auto abandoned = std::make_shared<PrefixCacheProducer>(
+      PrefixCacheProducer::new_domain(), /*step=*/1);
+  {
+    KVCacheBlockLease lease({}, {}, abandoned);
+    cache.insert(tokens,
+                 first,
+                 /*existed_shared_blocks_num=*/0,
+                 MMData(),
+                 {},
+                 abandoned);
+    lease.submit_forward();
+  }
+  EXPECT_TRUE(journal->read("", 0)["events"].empty());
+  auto replacement = allocator.allocate(/*num_blocks=*/1);
+  auto producer = std::make_shared<PrefixCacheProducer>(
+      PrefixCacheProducer::new_domain(), /*step=*/2);
+  cache.insert(tokens,
+               replacement,
+               /*existed_shared_blocks_num=*/0,
+               MMData(),
+               {},
+               producer);
+  abandoned->complete();
+  EXPECT_TRUE(journal->read(initial["epoch"], 0)["events"].empty());
+  producer->complete();
+  const auto events = journal->read(initial["epoch"], 0)["events"];
+  ASSERT_EQ(events.size(), 1u);
+  EXPECT_EQ(events[0]["type"], "stored");
+  EXPECT_EQ(cache.match(tokens).front().id(), replacement.front().id());
+  EXPECT_TRUE(journal->enabled());
+}
+
+TEST(PrefixCacheEventTest, CacheDestructionCancelsPendingPublication) {
+  BlockManager::Options options;
+  options.num_blocks(4).block_size(4);
+  BlockManagerImpl allocator(options);
+  auto journal = std::make_shared<KVCacheEventJournal>();
+  const auto initial = journal->read("", 0);
+  auto producer = std::make_shared<PrefixCacheProducer>(
+      PrefixCacheProducer::new_domain(), /*step=*/1);
+  auto blocks = allocator.allocate(/*num_blocks=*/1);
+  {
+    PrefixCache cache(/*block_size=*/4);
+    cache.set_event_sink(journal, {"model", 0, "gpu"});
+    cache.insert(std::vector<int32_t>{1, 2, 3, 4},
+                 blocks,
+                 /*existed_shared_blocks_num=*/0,
+                 MMData(),
+                 {},
+                 producer);
+  }
+  producer->complete();
+  EXPECT_TRUE(journal->read(initial["epoch"], 0)["events"].empty());
+  EXPECT_TRUE(journal->enabled());
+}
+
+TEST(PrefixCacheEventTest, HashedCopyWaitsForItsProducer) {
+  BlockManager::Options options;
+  options.num_blocks(8).block_size(4);
+  BlockManagerImpl allocator(options);
+  auto journal = std::make_shared<KVCacheEventJournal>();
+  PrefixCache device(/*block_size=*/4);
+  device.set_event_sink(journal, {"model", 0, "gpu"});
+  auto source = allocator.allocate(/*num_blocks=*/1);
+  device.insert(std::vector<int32_t>{1, 2, 3, 4}, source);
+  const auto initial = journal->read("", 0);
+  auto destination = allocator.allocate(/*num_blocks=*/1);
+  destination.front().set_hash_value(source.front().get_immutable_hash_value());
+  auto producer = std::make_shared<PrefixCacheProducer>(
+      PrefixCacheProducer::new_domain(), /*step=*/1);
+  {
+    PrefixCache host(/*block_size=*/4);
+    host.set_event_sink(journal, {"model", 0, "cpu"});
+    host.insert(destination, producer);
+    producer->submit();
+    EXPECT_TRUE(
+        journal->read(initial["epoch"], initial["cursor"])["events"].empty());
+    producer->complete();
+    const auto events =
+        journal->read(initial["epoch"], initial["cursor"])["events"];
+    ASSERT_EQ(events.size(), 1u);
+    EXPECT_EQ(events[0]["medium"], "cpu");
+    EXPECT_EQ(events[0]["token_ids"], nlohmann::json({1, 2, 3, 4}));
+  }
+  const auto events =
+      journal->read(initial["epoch"], initial["cursor"])["events"];
+  ASSERT_EQ(events.size(), 2u);
+  EXPECT_EQ(events[1]["type"], "removed");
+  producer->complete();
+  EXPECT_EQ(journal->read("", 0)["events"].size(), 1u);
+}
+
+TEST(PrefixCacheEventTest, ConcurrentCompletionPreservesStoreBeforeCopy) {
+  BlockManager::Options options;
+  options.num_blocks(8).block_size(4);
+  BlockManagerImpl allocator(options);
+  for (size_t iteration = 0; iteration < 32; ++iteration) {
+    SCOPED_TRACE(iteration);
+    auto journal = std::make_shared<KVCacheEventJournal>();
+    const auto initial = journal->read("", 0);
+    PrefixCache device(/*block_size=*/4);
+    PrefixCache host(/*block_size=*/4);
+    device.set_event_sink(journal, {"model", 0, "gpu"});
+    host.set_event_sink(journal, {"model", 0, "cpu"});
+    auto producer = std::make_shared<PrefixCacheProducer>(
+        PrefixCacheProducer::new_domain(), /*step=*/1);
+    auto source = allocator.allocate(/*num_blocks=*/1);
+    device.insert(std::vector<int32_t>{1, 2, 3, 4},
+                  source,
+                  /*existed_shared_blocks_num=*/0,
+                  MMData(),
+                  {},
+                  producer);
+    auto destination = allocator.allocate(/*num_blocks=*/1);
+    destination.front().set_hash_value(
+        source.front().get_immutable_hash_value());
+    std::latch start(1);
+    std::thread completion([&]() {
+      start.wait();
+      producer->complete();
+    });
+    start.count_down();
+    host.insert(destination, producer);
+    completion.join();
+
+    const auto events = journal->read(initial["epoch"], 0)["events"];
+    ASSERT_TRUE(journal->enabled());
+    ASSERT_EQ(events.size(), 2u);
+    EXPECT_EQ(events[0]["medium"], "gpu");
+    EXPECT_EQ(events[1]["medium"], "cpu");
+    EXPECT_EQ(events[1]["token_ids"], nlohmann::json({1, 2, 3, 4}));
+  }
+}
 
 TEST(PrefixCacheTest, EventsRetainMultimodalHashesAndImageIsolation) {
   BlockManager::Options options;

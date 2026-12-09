@@ -264,11 +264,12 @@ void BlockManagerImpl::cache(
   }
 }
 
-void BlockManagerImpl::cache(const std::vector<Block>& blocks) {
+void BlockManagerImpl::cache(const std::vector<Block>& blocks,
+                             std::vector<PrefixCacheEventData> event_data) {
   if (options_.enable_prefix_cache()) {
     AUTO_COUNTER(prefix_cache_latency_seconds_insert);
     // Add the kv cache to the prefix cache
-    prefix_cache_->insert(blocks);
+    prefix_cache_->insert(blocks, {}, std::move(event_data));
   }
 }
 
