@@ -34,7 +34,7 @@ WAN_LAYER_NORM_MODULATION_OPERATION, WAN_GATED_RESIDUAL_OPERATION = (
         contract,
         (
             BackendModule(
-                module="xllm_kernel.ops.normalization._wan_triton",
+                module=f"xllm_kernel.ops.normalization._triton.{contract.operation}",
                 platform=PlatformEnum.NPU,
                 requires=("torch_npu", "triton"),
                 implementations=(f"npu.triton.{contract.operation}",),

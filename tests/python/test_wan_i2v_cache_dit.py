@@ -43,7 +43,7 @@ def _reference_gated_residual(states: torch.Tensor, branch: torch.Tensor, gate: 
 
 @pytest.mark.parametrize("do_cfg", [False, True])
 @pytest.mark.parametrize("device_name", ["cpu", "npu:0"])
-def test_wan_cache_lifecycle_and_cfg_isolation(do_cfg: bool, device_name: str, use_fused: bool = False) -> None:
+def test_wan_cache_lifecycle_and_cfg_isolation(do_cfg: bool, device_name: str) -> None:
     pytest.importorskip("cache_dit")
     if device_name.startswith("npu") and os.environ.get("XLLM_TEST_NPU") != "1":
         pytest.skip("requires an idle NPU")
@@ -68,14 +68,9 @@ def test_wan_cache_lifecycle_and_cfg_isolation(do_cfg: bool, device_name: str, u
     )
     # The checkpoint loader materializes non-persistent RoPE buffers in FP32.
     model.rope.float()
-    norm_modulation = _reference_modulation
-    gated_residual = _reference_gated_residual
-    if use_fused:
-        from xllm_kernel.ops.normalization import WAN_GATED_RESIDUAL_OPERATION, WAN_LAYER_NORM_MODULATION_OPERATION
-
-        norm_modulation = WAN_LAYER_NORM_MODULATION_OPERATION.get_prepared().function
-        gated_residual = WAN_GATED_RESIDUAL_OPERATION.get_prepared().function
-    model.blocks = torch.nn.ModuleList(WanI2VBlock(block, norm_modulation, gated_residual) for block in model.blocks)
+    model.blocks = torch.nn.ModuleList(
+        WanI2VBlock(block, _reference_modulation, _reference_gated_residual) for block in model.blocks
+    )
     sp = SequenceParallel(0, 1, _identity, _exchange)
     model._sp = sp
     if device.type == "npu":
