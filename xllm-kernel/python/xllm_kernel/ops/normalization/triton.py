@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Triton indexed normalization and residual kernels."""
+"""Triton normalization and residual kernel registration."""
 
 from xllm_kernel.platform import PlatformEnum, current_platform
 from xllm_kernel.registry import register_kernel
@@ -22,7 +22,36 @@ if current_platform.is_npu():
     import triton
     import triton.language as tl
 
-    from xllm_kernel.ops.normalization import INDEXED_ADALN_CONTRACT, INDEXED_GATED_RESIDUAL_CONTRACT
+    from xllm_kernel.ops.normalization import (
+        INDEXED_ADALN_CONTRACT,
+        INDEXED_GATED_RESIDUAL_CONTRACT,
+        WAN_GATED_RESIDUAL_CONTRACT,
+        WAN_LAYER_NORM_MODULATION_CONTRACT,
+    )
+    from xllm_kernel.ops.normalization._triton.wan_gated_residual import wan_gated_residual
+    from xllm_kernel.ops.normalization._triton.wan_layer_norm_modulation import wan_layer_norm_modulation
+
+    register_kernel(
+        name="npu.triton.wan_layer_norm_modulation",
+        platform=PlatformEnum.NPU,
+        execution_modes=("eager",),
+        input_domain="BF16 NPU BSH, CANN FP32 non-affine LayerNorm, FP32 B1H scale/shift; unit last strides.",
+        solution="triton",
+        variant="jit",
+        binding="python",
+        contract=WAN_LAYER_NORM_MODULATION_CONTRACT,
+    )(wan_layer_norm_modulation)
+
+    register_kernel(
+        name="npu.triton.wan_gated_residual",
+        platform=PlatformEnum.NPU,
+        execution_modes=("eager",),
+        input_domain="BF16 NPU BSH hidden/branch and FP32 B1H gate; unit last strides.",
+        solution="triton",
+        variant="jit",
+        binding="python",
+        contract=WAN_GATED_RESIDUAL_CONTRACT,
+    )(wan_gated_residual)
 
     @triton.jit
     def _round_to_bf16(values: tl.tensor) -> tl.tensor:

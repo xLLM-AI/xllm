@@ -5,10 +5,7 @@ import torch
 import triton
 import triton.language as tl
 
-from xllm_kernel.ops.normalization import WAN_LAYER_NORM_MODULATION_CONTRACT
 from xllm_kernel.ops.normalization._triton._validation import _validate_hidden, _validate_modulation
-from xllm_kernel.platform import PlatformEnum
-from xllm_kernel.registry import register_kernel
 
 
 @triton.jit
@@ -38,16 +35,6 @@ def _modulation_kernel(
     )
 
 
-@register_kernel(
-    name="npu.triton.wan_layer_norm_modulation",
-    platform=PlatformEnum.NPU,
-    execution_modes=("eager",),
-    input_domain="BF16 NPU BSH, CANN FP32 non-affine LayerNorm, FP32 B1H scale/shift; unit last strides.",
-    solution="triton",
-    variant="jit",
-    binding="python",
-    contract=WAN_LAYER_NORM_MODULATION_CONTRACT,
-)
 def wan_layer_norm_modulation(
     hidden: torch.Tensor, scale: torch.Tensor, shift: torch.Tensor, eps: float
 ) -> torch.Tensor:
