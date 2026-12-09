@@ -20,7 +20,7 @@ import pytest
 import torch
 
 from xllm.python.dit.models.transformers.wan_i2v import WanI2VBlock, WanI2VTransformer, _WanAttentionProcessor
-from xllm.python.dit.parallel import SequenceParallel
+from xllm.python.dit.parallel import ParallelRMSNorm, SequenceParallel, TensorParallel
 from xllm.python.dit.pipelines.wan_i2v import WanI2VPipeline
 
 
@@ -74,7 +74,21 @@ def test_wan_cache_lifecycle_and_cfg_isolation(do_cfg: bool, device_name: str) -
     sp = SequenceParallel(0, 1, _identity, _exchange)
     model._sp = sp
     if device.type == "npu":
+        from xllm_kernel.ops.normalization import prepare_rms_norm
+
+        rms_norm = prepare_rms_norm().function
+        tp = TensorParallel(0, 1, _identity, _identity)
         for block in model.blocks:
+            for attn in (block.attn1, block.attn2):
+                for name in ("norm_q", "norm_k"):
+                    base = getattr(attn, name)
+                    norm = ParallelRMSNorm(base, tp, rms_norm=rms_norm)
+                    norm.load_state_dict({"weight": base.weight}, assign=True)
+                    setattr(attn, name, norm)
+            base = block.attn2.norm_added_k
+            norm = ParallelRMSNorm(base, tp, rms_norm=rms_norm)
+            norm.load_state_dict({"weight": base.weight}, assign=True)
+            block.attn2.norm_added_k = norm
             block.attn1.set_processor(_WanAttentionProcessor(sp))
             block.attn2.set_processor(_WanAttentionProcessor(sp))
     pipeline = WanI2VPipeline(

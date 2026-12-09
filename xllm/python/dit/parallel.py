@@ -94,16 +94,27 @@ class ParallelLinear(nn.Module):
 class ParallelRMSNorm(nn.Module):
     """Normalize across the full hidden dimension of a TP-sharded projection."""
 
-    def __init__(self, base: nn.RMSNorm, group: TensorParallel) -> None:
+    def __init__(
+        self,
+        base: nn.RMSNorm,
+        group: TensorParallel,
+        *,
+        rms_norm: Callable[[torch.Tensor, torch.Tensor, float], torch.Tensor] | None = None,
+    ) -> None:
         super().__init__()
+        if rms_norm is not None and group.size != 1:
+            raise ValueError("A local RMSNorm kernel requires TP=1")
         self._group = group
         self._eps = base.eps
+        self._rms_norm = rms_norm
         self.weight = nn.Parameter(torch.empty(base.weight.numel() // group.size, device="meta"), requires_grad=False)
 
     def shard(self, value: torch.Tensor, parameter: str) -> torch.Tensor:
         return value.chunk(self._group.size)[self._group.rank]
 
     def forward(self, states: torch.Tensor) -> torch.Tensor:
+        if self._rms_norm is not None:
+            return self._rms_norm(states, self.weight, self._eps)
         values = states.float()
         variance = self._group.reduce(values.square().mean(dim=-1, keepdim=True)) / self._group.size
         normalized = values * torch.rsqrt(variance + self._eps)

@@ -324,13 +324,19 @@ def load_transformer(
     if config["num_attention_heads"] % (tp.size * sp.size) or config["ffn_dim"] % tp.size:
         raise ValueError("Wan attention heads and feed-forward width must be divisible by the TP/SP topology")
     operations = ("wan_layer_norm_modulation", "wan_gated_residual")
+    if device.type == "npu" and tp.size == 1:
+        operations += ("rms_norm",)
     if laser_attention_enabled:
         operations += ("laser_attention",)
     prepared = _load_kernel_package().initialize(device="npu", execution_mode="eager", operations=operations)
     norm_modulation = prepared["wan_layer_norm_modulation"].function
     gated_residual = prepared["wan_gated_residual"].function
     logger.info("Wan block kernels: %s", {name: prepared[name].spec.name for name in operations[:2]})
+    rms_norm = None
     laser = None
+    if "rms_norm" in operations:
+        rms_norm = prepared["rms_norm"].function
+        logger.info("Wan RMSNorm kernel: %s", prepared["rms_norm"].spec.name)
     if laser_attention_enabled:
         from xllm_kernel.ops.attention.laser import laser_attention
 
@@ -345,13 +351,13 @@ def load_transformer(
             for name in ("to_q", "to_k", "to_v"):
                 setattr(attn, name, ParallelLinear(getattr(attn, name), tp))
             attn.to_out[0] = ParallelLinear(attn.to_out[0], tp, row=True)
-            attn.norm_q = ParallelRMSNorm(attn.norm_q, tp)
-            attn.norm_k = ParallelRMSNorm(attn.norm_k, tp)
+            attn.norm_q = ParallelRMSNorm(attn.norm_q, tp, rms_norm=rms_norm)
+            attn.norm_k = ParallelRMSNorm(attn.norm_k, tp, rms_norm=rms_norm)
             attn.heads //= tp.size
             attn.set_processor(_WanAttentionProcessor(sp, laser))
         block.attn2.add_k_proj = ParallelLinear(block.attn2.add_k_proj, tp)
         block.attn2.add_v_proj = ParallelLinear(block.attn2.add_v_proj, tp)
-        block.attn2.norm_added_k = ParallelRMSNorm(block.attn2.norm_added_k, tp)
+        block.attn2.norm_added_k = ParallelRMSNorm(block.attn2.norm_added_k, tp, rms_norm=rms_norm)
         block.ffn.net[0].proj = ParallelLinear(block.ffn.net[0].proj, tp)
         block.ffn.net[2] = ParallelLinear(block.ffn.net[2], tp, row=True)
 
