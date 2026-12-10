@@ -113,9 +113,18 @@ git submodule sync -- third_party/Mooncake
 git submodule update --init third_party/Mooncake
 ```
 
-Development builds install msgpack-cxx, zstd, liburing, xxHash
-and the Go toolchain through `docker/install_mooncake_dependencies.sh`. Go follows
-`GOVER` in the pinned `third_party/Mooncake/dependencies.sh`. Mooncake fetches
+Development builds install Mooncake's system build dependencies through
+`docker/install_mooncake_dependencies.sh`: RDMA, glog/gflags, JSON, unwind,
+NUMA, OpenSSL, Protobuf, yaml-cpp, curl, hiredis, jemalloc, ZeroMQ, zstd,
+liburing, xxHash, msgpack-cxx and CLI11. Ubuntu also installs gRPC development
+tools and standalone Asio; xLLM's ABI-matched gRPC and other configured libraries
+continue to come from vcpkg. Distribution packages provide most libraries;
+Ascend's `MSGPACK_CXX_VERSION` and `CLI11_VERSION` build arguments select the
+header releases when those headers are unavailable.
+
+Go follows `GOVER` in the pinned `third_party/Mooncake/dependencies.sh`
+(currently 1.26.10). Ascend development images install it under `/opt/xllm/go`
+and put its `bin` directory first on PATH. Mooncake fetches
 its pinned yalantinglibs dependency during CMake configuration. BuildKit mounts
 the Mooncake sources only during installation.
 A fresh development container already satisfies the dependency checks used by

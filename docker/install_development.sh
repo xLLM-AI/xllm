@@ -107,7 +107,7 @@ done
 # Shared Mooncake dependencies use the pinned submodule sources and Go version.
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 bash "$SCRIPT_DIR/install_mooncake_dependencies.sh"
-GO_INSTALL_DIR=/usr/local/go bash "$SCRIPT_DIR/install_mooncake_dependencies.sh" --ensure-go
+GO_INSTALL_DIR=/opt/xllm/go bash "$SCRIPT_DIR/install_mooncake_dependencies.sh" --ensure-go
 
 # set up vim and bashrc
 cat >> /root/.vimrc <<'EOF'
