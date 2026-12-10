@@ -98,9 +98,8 @@ class DiTGenerationParams final {
 
   uint32_t num_videos_per_prompt = 1;
 
-  // Default seed for image/audio DiT models when the client omits seed (legacy
-  // behavior). Cola-DLM uses seed_is_set to distinguish explicit seed=0 from
-  // unset (stochastic) requests.
+  // Default seed when the client omits seed. seed_is_set distinguishes an
+  // explicit seed=0 from an unset seed.
   int64_t seed = 0;
   // True when the client explicitly set seed in the request (proto has_seed).
   bool seed_is_set = false;
@@ -135,7 +134,7 @@ class DiTGenerationParams final {
 
   float flow_shift = 1.0f;
 
-  // Text diffusion generation params (for Cola-DLM)
+  // Text diffusion generation params
   int32_t max_new_tokens = 256;
   int32_t diffusion_steps = 16;
   float temperature = 0.0f;

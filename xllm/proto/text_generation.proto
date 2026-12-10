@@ -17,7 +17,7 @@ syntax = "proto3";
 
 package xllm.proto;
 
-// Input for text diffusion models (e.g. Cola-DLM).
+// Input for text diffusion models.
 message TextInput {
   // Prompt text to continue / complete.
   string prompt = 1;
@@ -47,13 +47,13 @@ message TextParameters {
   optional float top_p = 7;
 
   // Repetition penalty applied before temperature/top_k/top_p decoding.
-  // Official Cola-DLM default is 1.1; 1.0 disables the penalty.
+  // 1.0 disables the penalty.
   optional float repetition_penalty = 8;
 }
 
-// Request for text diffusion generation (Cola-DLM).
+// Request for text diffusion generation.
 message TextGenerationRequest {
-  // Model id (e.g. "Cola-DLM").
+  // Model id.
   string model = 1;
 
   TextInput input = 2;

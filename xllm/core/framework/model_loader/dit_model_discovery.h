@@ -31,7 +31,7 @@ struct DitDiscoveredComponent final {
 
 struct DitModelLayout final {
   std::vector<DitDiscoveredComponent> components;
-  // Registered DiT pipeline type (e.g. cola_dlm), resolved via ModelRegistry.
+  // Registered DiT pipeline type, resolved via ModelRegistry.
   std::string pipeline_type;
 };
 

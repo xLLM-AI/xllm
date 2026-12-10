@@ -538,28 +538,28 @@ TEST(DiTRequestParamsTest, RejectsMissingOrInvalidBinaryImagePayload) {
 // ===========================================================================
 
 TEST(DiTRequestParamsTest, TextRequestSetsKindToText) {
-  auto req = MakeTextRequest("Cola-DLM", "hello");
+  auto req = MakeTextRequest("text-diffusion-model", "hello");
   DiTRequestParams params(req, "rid", "rtime");
 
   EXPECT_EQ(params.request_kind, DiTRequestKind::kText);
 }
 
 TEST(DiTRequestParamsTest, TextRequestMapsModel) {
-  auto req = MakeTextRequest("Cola-DLM", "hello");
+  auto req = MakeTextRequest("text-diffusion-model", "hello");
   DiTRequestParams params(req, "rid", "rtime");
 
-  EXPECT_EQ(params.model, "Cola-DLM");
+  EXPECT_EQ(params.model, "text-diffusion-model");
 }
 
 TEST(DiTRequestParamsTest, TextRequestMapsPrompt) {
-  auto req = MakeTextRequest("Cola-DLM", "hello world");
+  auto req = MakeTextRequest("text-diffusion-model", "hello world");
   DiTRequestParams params(req, "rid", "rtime");
 
   EXPECT_EQ(params.input_params.prompt, "hello world");
 }
 
 TEST(DiTRequestParamsTest, TextRequestUsesProvidedRequestId) {
-  auto req = MakeTextRequest("Cola-DLM", "hello");
+  auto req = MakeTextRequest("text-diffusion-model", "hello");
   req.set_request_id("custom-id");
   DiTRequestParams params(req, "rid", "rtime");
 
@@ -567,7 +567,7 @@ TEST(DiTRequestParamsTest, TextRequestUsesProvidedRequestId) {
 }
 
 TEST(DiTRequestParamsTest, TextRequestGeneratesRequestIdWhenAbsent) {
-  auto req = MakeTextRequest("Cola-DLM", "hello");
+  auto req = MakeTextRequest("text-diffusion-model", "hello");
   DiTRequestParams params(req, "rid", "rtime");
 
   EXPECT_FALSE(params.request_id.empty());
@@ -575,7 +575,7 @@ TEST(DiTRequestParamsTest, TextRequestGeneratesRequestIdWhenAbsent) {
 }
 
 TEST(DiTRequestParamsTest, TextRequestMapsXRequestIdAndTime) {
-  auto req = MakeTextRequest("Cola-DLM", "hello");
+  auto req = MakeTextRequest("text-diffusion-model", "hello");
   DiTRequestParams params(req, "xrid-123", "xrtime-456");
 
   EXPECT_EQ(params.x_request_id, "xrid-123");
@@ -583,7 +583,7 @@ TEST(DiTRequestParamsTest, TextRequestMapsXRequestIdAndTime) {
 }
 
 TEST(DiTRequestParamsTest, TextRequestDefaultGenerationParams) {
-  auto req = MakeTextRequest("Cola-DLM", "hello");
+  auto req = MakeTextRequest("text-diffusion-model", "hello");
   DiTRequestParams params(req, "rid", "rtime");
 
   // Default values when no parameters set.
@@ -594,7 +594,7 @@ TEST(DiTRequestParamsTest, TextRequestDefaultGenerationParams) {
 }
 
 TEST(DiTRequestParamsTest, TextRequestMapsSeedAndSetsFlag) {
-  auto req = MakeTextRequest("Cola-DLM", "hello");
+  auto req = MakeTextRequest("text-diffusion-model", "hello");
   auto* p = req.mutable_parameters();
   p->set_seed(42);
   DiTRequestParams params(req, "rid", "rtime");
@@ -604,7 +604,7 @@ TEST(DiTRequestParamsTest, TextRequestMapsSeedAndSetsFlag) {
 }
 
 TEST(DiTRequestParamsTest, TextRequestMapsAllSamplingParams) {
-  auto req = MakeTextRequest("Cola-DLM", "hello");
+  auto req = MakeTextRequest("text-diffusion-model", "hello");
   auto* p = req.mutable_parameters();
   p->set_max_new_tokens(128);
   p->set_diffusion_steps(32);
@@ -626,7 +626,7 @@ TEST(DiTRequestParamsTest, TextRequestMapsAllSamplingParams) {
 }
 
 TEST(DiTRequestParamsTest, TextRequestWithoutParametersUsesDefaults) {
-  auto req = MakeTextRequest("Cola-DLM", "hello");
+  auto req = MakeTextRequest("text-diffusion-model", "hello");
   // Don't set parameters at all.
   DiTRequestParams params(req, "rid", "rtime");
 
@@ -641,7 +641,7 @@ TEST(DiTRequestParamsTest, TextRequestWithoutParametersUsesDefaults) {
 // ===========================================================================
 
 TEST(DiTRequestParamsVerifyTest, TextValidParamsReturnsTrue) {
-  auto req = MakeTextRequest("Cola-DLM", "hello");
+  auto req = MakeTextRequest("text-diffusion-model", "hello");
   auto* p = req.mutable_parameters();
   p->set_max_new_tokens(128);
   p->set_diffusion_steps(16);
@@ -658,7 +658,7 @@ TEST(DiTRequestParamsVerifyTest, TextValidParamsReturnsTrue) {
 }
 
 TEST(DiTRequestParamsVerifyTest, TextEmptyPromptReturnsFalse) {
-  auto req = MakeTextRequest("Cola-DLM", "");
+  auto req = MakeTextRequest("text-diffusion-model", "");
   DiTRequestParams params(req, "rid", "rtime");
 
   StatusCode error_code = StatusCode::OK;
@@ -699,7 +699,7 @@ TEST(DiTRequestParamsVerifyTest, TextEmptyModelReturnsFalse) {
 }
 
 TEST(DiTRequestParamsVerifyTest, TextZeroMaxNewTokensReturnsFalse) {
-  auto req = MakeTextRequest("Cola-DLM", "hello");
+  auto req = MakeTextRequest("text-diffusion-model", "hello");
   auto* p = req.mutable_parameters();
   p->set_max_new_tokens(0);
   p->set_diffusion_steps(16);
@@ -718,7 +718,7 @@ TEST(DiTRequestParamsVerifyTest, TextZeroMaxNewTokensReturnsFalse) {
 }
 
 TEST(DiTRequestParamsVerifyTest, TextNegativeDiffusionStepsReturnsFalse) {
-  auto req = MakeTextRequest("Cola-DLM", "hello");
+  auto req = MakeTextRequest("text-diffusion-model", "hello");
   auto* p = req.mutable_parameters();
   p->set_max_new_tokens(128);
   p->set_diffusion_steps(-1);

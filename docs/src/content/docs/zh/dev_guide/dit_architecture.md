@@ -92,10 +92,8 @@ loader；张量分布复用并行线性层和 collective。复用 mixin 前，�
 
 其他已注册路径包括 [LongCat-Image](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/pipelines/pipeline_longcat_image.h)、
 [LongCat-Image Edit](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/pipelines/pipeline_longcat_image_edit.h)、
-[LongCat AudioDiT](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/pipelines/pipeline_longcat_audiodit.h)
-和 [COLA DLM](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/pipelines/pipeline_cola_dlm.h)。
-其 transformer 未接入通用 DiT Cache mixin 或 Laser 开关。COLA 是文本扩散路径，
-其 KV cache 与 DiT 去噪步骤间的近似复用属于不同机制。模型已注册不等于具备表中
+和 [LongCat AudioDiT](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/pipelines/pipeline_longcat_audiodit.h)。
+其 transformer 未接入通用 DiT Cache mixin 或 Laser 开关。模型已注册不等于具备表中
 图像/视频模型的能力。
 
 ### 配置作用范围与约束

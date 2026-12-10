@@ -35,7 +35,7 @@ class DiTForwardOutput final {
   std::vector<torch::Tensor> tensors;
   // Optional generated audio tensors for video+audio models.
   std::vector<torch::Tensor> audio_tensors;
-  // Generated text for text diffusion models such as Cola-DLM.
+  // Generated text for text diffusion models.
   std::vector<std::string> text_output;
 };
 

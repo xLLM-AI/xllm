@@ -73,8 +73,7 @@ message DiTGenerationParams {
   float true_cfg_scale = 4;
   float guidance_scale = 5;
   uint32 num_images_per_prompt = 6;
-  // Use optional so has_seed() can distinguish "not set" (stochastic for Cola-DLM)
-  // from "seed=0" (deterministic with base_seed=0).
+  // Use optional so has_seed() can distinguish an unset seed from seed=0.
   optional int64 seed = 7;
   int32 max_sequence_length = 8;
   float strength = 9;
@@ -88,7 +87,7 @@ message DiTGenerationParams {
   float boundary_ratio = 17;
   float flow_shift = 18;
   uint32 num_videos_per_prompt = 19;
-  // Text diffusion parameters (Cola-DLM)
+  // Text diffusion parameters
   optional int32 max_new_tokens = 20;
   optional int32 diffusion_steps = 21;
   optional float temperature = 22;

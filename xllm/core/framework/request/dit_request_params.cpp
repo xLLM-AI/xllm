@@ -400,13 +400,13 @@ DiTRequestParams::DiTRequestParams(const proto::ImageGenerationRequest& request,
 }
 
 // ---------------------------------------------------------------------------
-// Text generation constructor (Cola-DLM)
+// Text generation constructor
 // ---------------------------------------------------------------------------
 DiTRequestParams::DiTRequestParams(const proto::TextGenerationRequest& request,
                                    const std::string& x_rid,
                                    const std::string& x_rtime) {
   request_kind = DiTRequestKind::kText;
-  // Cola-DLM official defaults (inference.py / run_cola.py), not image DiT.
+  // Text diffusion defaults differ from image generation defaults.
   generation_params.guidance_scale = 7.0f;
   generation_params.max_new_tokens = 32;
   request_id = request.has_request_id() ? request.request_id()

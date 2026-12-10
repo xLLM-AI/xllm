@@ -58,7 +58,7 @@ class DitModelDiscoveryTest : public ::testing::Test {
 TEST_F(DitModelDiscoveryTest, DiscoversDirectComponentWithConfiguredModelType) {
   const std::filesystem::path component_path = create_component(
       /*name=*/"transformer",
-      /*config=*/R"({"model_type":"cola_transformer"})");
+      /*config=*/R"({"model_type":"test_transformer"})");
 
   auto components = discover_dit_components(model_path_);
 
@@ -66,7 +66,7 @@ TEST_F(DitModelDiscoveryTest, DiscoversDirectComponentWithConfiguredModelType) {
   ASSERT_EQ(components->size(), 1);
   EXPECT_EQ(components->front().name, "transformer");
   EXPECT_EQ(components->front().path, component_path);
-  EXPECT_EQ(components->front().component_type, "cola_transformer");
+  EXPECT_EQ(components->front().component_type, "test_transformer");
 }
 
 TEST_F(DitModelDiscoveryTest, FallsBackToComponentDirectoryName) {
@@ -83,7 +83,7 @@ TEST_F(DitModelDiscoveryTest, FallsBackToComponentDirectoryName) {
 TEST_F(DitModelDiscoveryTest, DiscoversComponentsOneDirectoryBelowRepository) {
   const std::filesystem::path component_path = create_component(
       /*name=*/"pipeline/transformer",
-      /*config=*/R"({"model_type":"cola_transformer"})");
+      /*config=*/R"({"model_type":"test_transformer"})");
 
   auto components = discover_dit_components(model_path_);
 

@@ -71,7 +71,7 @@ DiTForwardInput DiTForwardInputBuilder::build_forward_input() const {
   }
   if (requests_[0]->state().request_kind() == DiTRequestKind::kText) {
     CHECK_EQ(requests_.size(), 1U)
-        << "Cola-DLM text generation supports batch_size=1 only.";
+        << "Text diffusion generation supports batch_size=1 only.";
   }
 
   DiTForwardInput input;

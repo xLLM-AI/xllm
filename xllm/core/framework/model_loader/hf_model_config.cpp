@@ -112,7 +112,7 @@ std::string get_model_backend(const std::filesystem::path& model_path) {
     if (reader.value<std::string>("_diffusers_version").has_value()) {
       return "dit";
     }
-    // DiT models that are not diffusers-based (e.g. Cola-DLM) may have
+    // DiT models that are not diffusers-based may have
     // _class_name but no _diffusers_version. Treat them as dit backend.
     if (reader.value<std::string>("_class_name").has_value()) {
       return "dit";
@@ -121,7 +121,7 @@ std::string get_model_backend(const std::filesystem::path& model_path) {
                << model_path << ", it should contain _diffusers_version key.";
   }
 
-  // Component-subdirectory layout (e.g. Cola-DLM with cola_dit/cola_vae).
+  // Component-subdirectory layout.
   if (auto components = util::discover_dit_components(model_path)) {
     if (!components->empty()) {
       return "dit";
