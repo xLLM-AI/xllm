@@ -197,12 +197,6 @@ def _register_builtin_models() -> None:
         "glm5_next_mtp",
     )
     _register_model_path(
-        "xllm.python.models.joyai_asr",
-        "JoyaiASRForConditionalGeneration",
-        "joyai_asr",
-        "JoyaiASRForConditionalGeneration",
-    )
-    _register_model_path(
         "xllm.python.models.deepseek_ocr",
         "DeepseekOCRForCausalLM",
         "deepseek_ocr",

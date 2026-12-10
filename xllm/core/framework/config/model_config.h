@@ -50,7 +50,6 @@ class ModelConfig final {
          "model_impl",
          "backend",
          "task",
-         "use_ctc",
          "enable_return_embedding_modality_tags",
          "python_model_path",
          "limit_image_per_prompt",
@@ -81,8 +80,6 @@ class ModelConfig final {
   PROPERTY(std::string, backend);
 
   PROPERTY(std::string, task) = "generate";
-
-  PROPERTY(bool, use_ctc) = false;
 
   PROPERTY(bool, enable_return_embedding_modality_tags) = false;
 

@@ -31,7 +31,6 @@
 #### Multimodal and Diffusion
 
 - Add MiniMax-H3 inference with video and audio autoencoders, media processors, and diffusion scheduling.
-- Add JoyAI ASR speech recognition with audio preprocessing and Python model execution.
 - Improve DiT request serialization, media transport, and scheduler wakeups; preserve audio outputs across independent worker routes.
 
 ### Speculative Decoding

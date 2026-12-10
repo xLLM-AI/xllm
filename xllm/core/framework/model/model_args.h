@@ -472,28 +472,6 @@ class ImageVideoArgs final {
   PROPERTY(int64_t, mm_pad_token_id) = 0;
 };
 
-// Audio encoder and CTC configuration used by multimodal models.
-class AudioArgs final {
- public:
-  REFLECT_PROPERTIES(AudioArgs);
-
-  PROPERTY(int64_t, mm_audio_sampling_rate) = 16000;
-  PROPERTY(int64_t, mm_audio_num_mel_bins) = 80;
-  PROPERTY(int64_t, mm_audio_frame_length) = 400;
-  PROPERTY(int64_t, mm_audio_frame_shift) = 160;
-  PROPERTY(int64_t, mm_audio_max_frames) = 3000;
-  PROPERTY(int64_t, mm_audio_downsample_rate) = 2;
-  PROPERTY(std::vector<double>, mm_audio_cmvn_means) = {};
-  PROPERTY(std::vector<double>, mm_audio_cmvn_inverse_std) = {};
-  PROPERTY(int64_t, mm_audio_idim) = 80;
-  PROPERTY(int64_t, mm_audio_d_model) = 1280;
-  PROPERTY(int64_t, mm_audio_n_layers) = 16;
-  PROPERTY(int64_t, mm_audio_n_head) = 20;
-  PROPERTY(int64_t, mm_audio_kernel_size) = 33;
-  PROPERTY(int64_t, mm_audio_pe_maxlen) = 5000;
-  PROPERTY(int64_t, mm_audio_ctc_pad_token_id) = 151643;
-};
-
 // VAE architecture and codec-specific configuration.
 class VaeArgs final {
  public:
@@ -1032,24 +1010,6 @@ struct ModelArgs {
   FORWARD_PROPERTY(bool, mm_use_image_id, image_video_args);
   FORWARD_PROPERTY(int64_t, mm_image_token_index, image_video_args);
   FORWARD_PROPERTY(int64_t, mm_pad_token_id, image_video_args);
-
-  PROPERTY(AudioArgs, audio_args);
-
-  FORWARD_PROPERTY(int64_t, mm_audio_sampling_rate, audio_args);
-  FORWARD_PROPERTY(int64_t, mm_audio_num_mel_bins, audio_args);
-  FORWARD_PROPERTY(int64_t, mm_audio_frame_length, audio_args);
-  FORWARD_PROPERTY(int64_t, mm_audio_frame_shift, audio_args);
-  FORWARD_PROPERTY(int64_t, mm_audio_max_frames, audio_args);
-  FORWARD_PROPERTY(int64_t, mm_audio_downsample_rate, audio_args);
-  FORWARD_PROPERTY(std::vector<double>, mm_audio_cmvn_means, audio_args);
-  FORWARD_PROPERTY(std::vector<double>, mm_audio_cmvn_inverse_std, audio_args);
-  FORWARD_PROPERTY(int64_t, mm_audio_idim, audio_args);
-  FORWARD_PROPERTY(int64_t, mm_audio_d_model, audio_args);
-  FORWARD_PROPERTY(int64_t, mm_audio_n_layers, audio_args);
-  FORWARD_PROPERTY(int64_t, mm_audio_n_head, audio_args);
-  FORWARD_PROPERTY(int64_t, mm_audio_kernel_size, audio_args);
-  FORWARD_PROPERTY(int64_t, mm_audio_pe_maxlen, audio_args);
-  FORWARD_PROPERTY(int64_t, mm_audio_ctc_pad_token_id, audio_args);
 
   PROPERTY(SlidingWindowArgs, sliding_window_args);
 
