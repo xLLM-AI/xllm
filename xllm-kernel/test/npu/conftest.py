@@ -60,6 +60,7 @@ def _prepare_kernels() -> None:
             "fused_qk_norm_rope",
             "mrope",
             "vision_rotary_mul",
+            "wan_rotary_mul",
             "rms_norm_dynamic_quant",
             "hc_pre",
             "hc_post",
