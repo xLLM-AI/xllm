@@ -78,7 +78,7 @@ inline bool is_mla_model_type(std::string_view model_type) {
       "glm5_next",      // GLM-5.3-Flash (absorbed MLA, NoPE, kv_lora=512)
       "glm5_3_flash",   // GLM-5.3-Flash public alias
       "glm5_next_mtp",  // GLM-5.3-Flash MTP draft (same absorbed-MLA attention)
-      "joyai_llm_flash"};
+  };
   return kMlaModelTypeSet.contains(model_type);
 }
 
