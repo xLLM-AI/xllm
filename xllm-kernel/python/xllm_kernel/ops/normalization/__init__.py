@@ -21,6 +21,7 @@ RMS_NORM_GATED_CONTRACT = OpContract("rms_norm_gated", 1, (), False, "fp32_rms_n
 RMS_NORM_DYNAMIC_QUANT_CONTRACT = OpContract("rms_norm_dynamic_quant", 1, (), False, "rms_norm_per_row_int8_quant")
 LAYER_NORM_CONTRACT = OpContract("layer_norm", 1, (), False, "fp32_norm_cast")
 RMS_NORM_CONTRACT = OpContract("rms_norm", 1, (), False, "fp32_norm_cast")
+WAN_RMS_NORM_CONTRACT = OpContract("wan_rms_norm", 1, (), False, "aten_fp32_mean_rsqrt_bf16_cast")
 L2_NORM_CONTRACT = OpContract("l2_norm", 1, (), False, "fp32_sum_squares_eps_rsqrt_cast")
 INDEXED_ADALN_CONTRACT = OpContract("indexed_adaln", 1, (), True, "fp32_rms_norm_bf16_stage_rounding")
 INDEXED_GATED_RESIDUAL_CONTRACT = OpContract("indexed_gated_residual", 1, (), False, "bf16_mul_then_add")
@@ -119,6 +120,19 @@ RMS_NORM_OPERATION = Operation(
     ),
 )
 
+WAN_RMS_NORM_OPERATION = Operation(
+    WAN_RMS_NORM_CONTRACT,
+    (
+        BackendModule(
+            module="xllm_kernel.ops.normalization.triton",
+            platform=PlatformEnum.NPU,
+            requires=("torch_npu", "triton"),
+            implementations=("npu.triton.wan_rms_norm",),
+        ),
+    ),
+    include_by_default=False,
+)
+
 FUSED_ADD_GEMMA_RMS_NORM_OPERATION = Operation(
     FUSED_ADD_GEMMA_RMS_NORM_CONTRACT,
     (
@@ -176,6 +190,7 @@ OPERATIONS = (
     RMS_NORM_DYNAMIC_QUANT_OPERATION,
     LAYER_NORM_OPERATION,
     RMS_NORM_OPERATION,
+    WAN_RMS_NORM_OPERATION,
     GEMMA_RMS_NORM_OPERATION,
     L2_NORM_OPERATION,
     INDEXED_ADALN_OPERATION,
@@ -264,6 +279,16 @@ def layer_norm(value: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, ep
 def rms_norm(input: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
     """Normalize without mutation or aliasing using the startup binding."""
     return RMS_NORM_OPERATION.get_prepared().function(input, weight, eps)
+
+
+def wan_rms_norm(input: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    """Preserve Wan's eager FP32 mean/rsqrt and final BF16 rounding.
+
+    Input is nonempty contiguous BF16 NPU [1, tokens, width]. Weight is
+    contiguous BF16 or FP32 [width] on the same device. Pointwise conversion,
+    squaring, normalization and weighting are fused around ATen statistics.
+    """
+    return WAN_RMS_NORM_OPERATION.get_prepared().function(input, weight, eps)
 
 
 def gemma_rms_norm(value: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
