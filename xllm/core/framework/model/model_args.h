@@ -604,10 +604,7 @@ class DitArgs final {
   PROPERTY(bool, zero_cond_t) = false;
   PROPERTY(bool, use_additional_t_cond) = false;
   PROPERTY(bool, use_layer3d_rope) = false;
-  PROPERTY(double, mlp_width_ratio) = 4.0;
   PROPERTY(int64_t, text_dim) = 4096;
-  PROPERTY(std::vector<int64_t>, rope_dim_list) = { 16, 56, 56 };
-  PROPERTY(int64_t, rope_theta_dit) = 10000;
 };
 
 // T5 encoder architecture and relative-position configuration.
@@ -1169,10 +1166,7 @@ struct ModelArgs {
   FORWARD_PROPERTY(bool, zero_cond_t, dit_args);
   FORWARD_PROPERTY(bool, use_additional_t_cond, dit_args);
   FORWARD_PROPERTY(bool, use_layer3d_rope, dit_args);
-  FORWARD_PROPERTY(double, mlp_width_ratio, dit_args);
   FORWARD_PROPERTY(int64_t, text_dim, dit_args);
-  FORWARD_PROPERTY(std::vector<int64_t>, rope_dim_list, dit_args);
-  FORWARD_PROPERTY(int64_t, rope_theta_dit, dit_args);
 
   PROPERTY(T5Args, t5_args);
 
