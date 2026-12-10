@@ -8,9 +8,9 @@ def _pack_nz(weight: torch.Tensor) -> torch.Tensor:
     if weight.device.type == "cpu":
         return weight
 
-    import torch_npu
+    from xllm_kernel.ops.gemm import pack_fractal_nz
 
-    return torch_npu.npu_format_cast(weight, torch_npu.Format.FRACTAL_NZ)
+    return pack_fractal_nz(weight)
 
 
 def _reorder_rope_axis(

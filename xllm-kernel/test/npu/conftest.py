@@ -124,6 +124,7 @@ def _prepare_kernels() -> None:
             *(("matmul_reduce_scatter",) if has_matmul_reduce_scatter() else ()),
             "grouped_matmul",
             *(("grouped_matmul_out",) if has_grouped_matmul_out() else ()),
+            "pack_fractal_nz",
             *(("mla_preprocess_v2",) if has_mla_preprocess_v2() else ()),
             "dequant_swiglu_quant",
             "moe_gating_top_k_hash",
