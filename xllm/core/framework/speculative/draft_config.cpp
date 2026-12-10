@@ -95,7 +95,6 @@ void adapt_mtp_args(ModelArgs& args, [[maybe_unused]] bool is_python_model) {
       {"deepseek_v32", "deepseek_v32_mtp"},
       {"deepseek_v4", "deepseek_v4_mtp"},
       {"glm_moe_dsa", "glm_moe_dsa_mtp"},
-      {"joyai_llm_flash", "joyai_llm_flash_mtp"},
       {"mimo", "mimo_mtp"},
       {"qwen3_5", "qwen3_5_mtp"},
       {"qwen3_5_moe", "qwen3_5_moe_mtp"},
