@@ -74,8 +74,10 @@ def test_wan_cache_lifecycle_and_cfg_isolation(do_cfg: bool, device_name: str) -
     sp = SequenceParallel(0, 1, _identity, _exchange)
     model._sp = sp
     if device.type == "npu":
+        from xllm_kernel.ops.positional_encoding._triton.wan_rotary_mul import wan_rotary_mul
+
         for block in model.blocks:
-            block.attn1.set_processor(_WanAttentionProcessor(sp))
+            block.attn1.set_processor(_WanAttentionProcessor(sp, rotary=wan_rotary_mul))
             block.attn2.set_processor(_WanAttentionProcessor(sp))
     pipeline = WanI2VPipeline(
         str(device), True, 0, 1, 0, 1, 0, 1, _identity, _identity, _identity, _exchange, _identity

@@ -84,6 +84,24 @@ def _exchange(tensor: torch.Tensor, scatter_heads: bool) -> torch.Tensor:
     return tensor
 
 
+def test_processor_fused_rotary_matches_fp32_path() -> None:
+    from xllm_kernel.ops.positional_encoding._triton.wan_rotary_mul import wan_rotary_mul
+
+    torch.manual_seed(42)
+    sp = SequenceParallel(0, 1, _identity, _exchange)
+    attention = WanAttention(dim=256, heads=2, dim_head=128).to(device="npu:0", dtype=torch.bfloat16)
+    reference = _WanAttentionProcessor(sp)
+    fused = _WanAttentionProcessor(sp, rotary=wan_rotary_mul)
+    reference.live_rows = fused.live_rows = 17
+    states = torch.randn(1, 20, 256, dtype=torch.bfloat16, device="npu:0")
+    angles = torch.randn(1, 20, 1, 64, device="npu:0").repeat_interleave(2, dim=-1)
+    rotary = angles.cos(), angles.sin()
+    with torch.no_grad():
+        expected = reference(attention, states, rotary_emb=rotary)
+        actual = fused(attention, states, rotary_emb=rotary)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
 def test_processor_uses_laser_only_for_self_attention(
     mindiesd_laser: tuple[Callable, list[tuple[int, ...]]],
 ) -> None:
