@@ -32,21 +32,6 @@ import torch
 from xllm_kernel.ops.attention.gdn.mega import shared_linear_state_indices_out
 from xllm_kernel.ops.kv_cache import reshape_paged_cache, shared_full_indices_out
 
-
-def _paged_kv_layout(
-    block_table: torch.Tensor, lengths: list[int], page_size: int
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    page_counts = [(max(length, 1) + page_size - 1) // page_size for length in lengths]
-    offsets = [0, *accumulate(page_counts)]
-    indices = torch.cat([row[:count] for row, count in zip(block_table, page_counts, strict=True)])
-    last_pages = [(max(length, 1) - 1) % page_size + 1 for length in lengths]
-    return (
-        block_table.new_tensor(offsets),
-        indices,
-        block_table.new_tensor(last_pages),
-    )
-
-
 torch_npu = pytest.importorskip("torch_npu", reason="requires the real NPU backend")
 
 pytestmark = pytest.mark.skipif(
@@ -118,7 +103,6 @@ def test_serial_fia_buffers_match_dense_reference(no_padding: bool, monkeypatch:
         inputs[rows] = (tokens, query_host[:rows].to(device).reshape(rows, heads * dimension))
         table = torch.arange(pages, dtype=torch.int32, device=device).expand(rows, -1).contiguous()
         for length in sorted({length for size, length in sequence if size == rows} | {7}):
-            indptr, indices, last_page = _paged_kv_layout(table, [length] * rows, page_size)
             metadata_by_shape[rows, length] = StaticGraphAttentionMetadata(
                 slot_mapping=torch.full((rows,), -1, dtype=torch.int32, device=device),
                 block_table=table,
@@ -127,9 +111,6 @@ def test_serial_fia_buffers_match_dense_reference(no_padding: bool, monkeypatch:
                 q_seq_lens=torch.ones(rows, dtype=torch.int32, device=device),
                 q_cu_seq_lens=torch.arange(rows + 1, dtype=torch.int32, device=device),
                 q_cu_seq_lens_host_values=list(range(rows + 1)),
-                paged_kv_indptr=indptr,
-                paged_kv_indices=indices,
-                paged_kv_last_page_len=last_page,
             )
         # Start the shared TND graph at a short length. Its workspace must
         # handle a longer request without capturing another capacity tier.
@@ -539,6 +520,7 @@ def test_ordinary_slab_replay_refreshes_host_tables_per_graph_entry() -> None:
             block_table=torch.tensor([[1, 0, -1], [2, 0, -1]], dtype=torch.int32, device=device),
             slot_mapping=torch.tensor([129, -1], dtype=torch.int32, device=device),
             q_seq_lens=torch.ones(2, dtype=torch.int32, device=device),
+            q_cu_seq_lens=torch.tensor([0, 1, 2], dtype=torch.int32, device=device),
             q_cu_seq_lens_host_values=[0, 1, 2],
             kv_seq_lens=torch.tensor([6, 4], dtype=torch.int32, device=device),
             kv_seq_lens_host_values=[6, 4],
@@ -1127,7 +1109,6 @@ def test_ordinary_draft_graph_reads_growing_kv_prefix(
 
     def _metadata_for(length: int, *, dummy: bool = False) -> SimpleNamespace:
         lengths = list(range(length, length + rows))
-        indptr, indices, last_page = _paged_kv_layout(table, lengths, page_size)
         metadata = SimpleNamespace(
             is_prefill=False,
             is_chunked_prefill=False,
@@ -1138,9 +1119,6 @@ def test_ordinary_draft_graph_reads_growing_kv_prefix(
             q_seq_lens=torch.ones(rows, dtype=torch.int32, device=device),
             q_cu_seq_lens=torch.arange(rows + 1, dtype=torch.int32, device=device),
             q_cu_seq_lens_host_values=list(range(rows + 1)),
-            paged_kv_indptr=indptr,
-            paged_kv_indices=indices,
-            paged_kv_last_page_len=last_page,
             slot_mapping=torch.full((rows,), -1, dtype=torch.int32, device=device),
             linear_state_indices=None,
         )
@@ -1553,9 +1531,6 @@ def test_non_causal_decode_matches_live_prefix_without_prefill_flags(width: int,
     for lengths in ([5, 9], [11, 7]):
         metadata = StaticGraphAttentionMetadata(
             slot_mapping=torch.full_like(tokens, -1),
-            paged_kv_indptr=torch.tensor([0, 1, 2], dtype=torch.int32, device=device),
-            paged_kv_indices=torch.tensor([1, 2], dtype=torch.int32, device=device),
-            paged_kv_last_page_len=torch.tensor(lengths, dtype=torch.int32, device=device),
             q_seq_lens=torch.full((2,), width, dtype=torch.int32, device=device),
             q_cu_seq_lens=torch.tensor([0, width, 2 * width], dtype=torch.int32, device=device),
             q_cu_seq_lens_host_values=[width, 2 * width],
