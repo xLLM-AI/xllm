@@ -1,0 +1,332 @@
+{
+  "_copyright": "Copyright 2026 The xLLM Authors. Licensed under Apache-2.0.",
+  "schema_version": 1,
+  "probe_iterations": 64,
+  "render_cases": [
+    {
+      "name": "text",
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are a concise assistant."
+        },
+        {
+          "role": "user",
+          "content": "Reply with exactly: baseline ready"
+        }
+      ],
+      "tools": [],
+      "chat_template_kwargs": {
+        "enable_thinking": false
+      }
+    },
+    {
+      "name": "unicode",
+      "messages": [
+        {
+          "role": "user",
+          "content": "你好，世界 🌍\nline two\t\"quoted\""
+        }
+      ],
+      "tools": [],
+      "chat_template_kwargs": {
+        "enable_thinking": false
+      }
+    },
+    {
+      "name": "reasoning",
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are a concise assistant."
+        },
+        {
+          "role": "user",
+          "content": "Reply with exactly: baseline ready"
+        }
+      ],
+      "tools": [],
+      "chat_template_kwargs": {
+        "enable_thinking": true
+      }
+    },
+    {
+      "name": "tool_history",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Weather in Paris?"
+        },
+        {
+          "role": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "call-baseline",
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": {
+                  "city": "Paris"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "call-baseline",
+          "content": "Sunny."
+        }
+      ],
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "description": "Get the weather for a city.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "city"
+              ]
+            }
+          }
+        }
+      ],
+      "chat_template_kwargs": {
+        "enable_thinking": false
+      }
+    }
+  ],
+  "tokenizer_cases": [
+    {
+      "text": ""
+    },
+    {
+      "text": "hello world"
+    },
+    {
+      "text": "你好，世界 🌍"
+    },
+    {
+      "text": "<|im_start|>user\nhello<|im_end|>\n"
+    }
+  ],
+  "http_cases": [
+    {
+      "name": "chat",
+      "path": "/v1/chat/completions",
+      "request": {
+        "model": "__MODEL__",
+        "messages": [
+          {
+            "role": "system",
+            "content": "You are a concise assistant."
+          },
+          {
+            "role": "user",
+            "content": "Reply with exactly: baseline ready"
+          }
+        ],
+        "temperature": 0,
+        "max_tokens": 32,
+        "chat_template_kwargs": {
+          "enable_thinking": false
+        }
+      },
+      "expected_status": 200,
+      "expected_text": "baseline ready"
+    },
+    {
+      "name": "chat_stream",
+      "path": "/v1/chat/completions",
+      "request": {
+        "model": "__MODEL__",
+        "messages": [
+          {
+            "role": "system",
+            "content": "You are a concise assistant."
+          },
+          {
+            "role": "user",
+            "content": "Reply with exactly: baseline ready"
+          }
+        ],
+        "temperature": 0,
+        "max_tokens": 32,
+        "chat_template_kwargs": {
+          "enable_thinking": false
+        },
+        "stream": true,
+        "stream_options": {
+          "include_usage": true
+        }
+      },
+      "expected_status": 200,
+      "expected_text": "baseline ready"
+    },
+    {
+      "name": "reasoning",
+      "path": "/v1/chat/completions",
+      "request": {
+        "model": "__MODEL__",
+        "messages": [
+          {
+            "role": "user",
+            "content": "What is 7 times 8? Think briefly."
+          }
+        ],
+        "temperature": 0,
+        "max_tokens": 32,
+        "chat_template_kwargs": {
+          "enable_thinking": true
+        }
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "tool_call",
+      "path": "/v1/chat/completions",
+      "request": {
+        "model": "__MODEL__",
+        "messages": [
+          {
+            "role": "user",
+            "content": "Use get_weather to look up the weather in Paris."
+          }
+        ],
+        "temperature": 0,
+        "max_tokens": 96,
+        "chat_template_kwargs": {
+          "enable_thinking": false
+        },
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "description": "Get the weather for a city.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "city": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "city"
+                ]
+              }
+            }
+          }
+        ],
+        "tool_choice": "required"
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "completion",
+      "path": "/v1/completions",
+      "request": {
+        "model": "__MODEL__",
+        "prompt": "The capital of France is",
+        "temperature": 0,
+        "max_tokens": 16
+      },
+      "expected_status": 200,
+      "expected_text": "Paris"
+    },
+    {
+      "name": "anthropic",
+      "path": "/v1/messages",
+      "request": {
+        "model": "__MODEL__",
+        "messages": [
+          {
+            "role": "user",
+            "content": "Reply with exactly: baseline ready"
+          }
+        ],
+        "temperature": 0,
+        "max_tokens": 64
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "anthropic_stream",
+      "path": "/v1/messages",
+      "request": {
+        "model": "__MODEL__",
+        "messages": [
+          {
+            "role": "user",
+            "content": "Reply with exactly: baseline ready"
+          }
+        ],
+        "temperature": 0,
+        "max_tokens": 64,
+        "stream": true
+      },
+      "expected_status": 200
+    },
+    {
+      "name": "invalid_temperature",
+      "path": "/v1/chat/completions",
+      "request": {
+        "model": "__MODEL__",
+        "messages": [
+          {
+            "role": "system",
+            "content": "You are a concise assistant."
+          },
+          {
+            "role": "user",
+            "content": "Reply with exactly: baseline ready"
+          }
+        ],
+        "temperature": -1,
+        "max_tokens": 32,
+        "chat_template_kwargs": {
+          "enable_thinking": false
+        }
+      },
+      "expected_status": 400
+    },
+    {
+      "name": "invalid_content",
+      "path": "/v1/chat/completions",
+      "request": {
+        "model": "__MODEL__",
+        "messages": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text"
+              }
+            ]
+          }
+        ],
+        "temperature": 0,
+        "max_tokens": 32,
+        "chat_template_kwargs": {
+          "enable_thinking": false
+        }
+      },
+      "expected_status": 400,
+      "expected_status_by_target": {
+        "service": 500
+      },
+      "error_format_by_target": {
+        "service": "text"
+      },
+      "known_difference": "Gateway normalization currently uses brpc SetFailed (HTTP 500 text); engine input validation returns HTTP 400 JSON. Recorded for a separate API-boundary change."
+    }
+  ]
+}
