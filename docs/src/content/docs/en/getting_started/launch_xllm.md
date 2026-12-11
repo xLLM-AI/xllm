@@ -14,6 +14,15 @@ python setup.py install
 
 Place the model path directly after `serve`, for example `xllm serve /path/to/model`. The existing `--model=/path/to/model` and `--model /path/to/model` forms remain supported; specify the model using either the positional argument or `--model`.
 
+To select a specific Python environment, use the equivalent package command:
+
+```bash
+python -m xllm serve /path/to/model --port=8010
+```
+
+`python -m xllm.launch_server serve ...` remains supported for compatibility.
+Both forms accept the same launcher and server options as `xllm serve`.
+
 For single-machine deployments, set `NNODES` to the number of selected devices (one device per node). The following script supports both single-device and multi-device launches:
 
 ```bash

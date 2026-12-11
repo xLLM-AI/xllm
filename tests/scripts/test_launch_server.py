@@ -29,8 +29,8 @@ from pathlib import Path
 from unittest import mock
 
 import xllm
-from xllm import launch_server
 from xllm._npu_runtime import configure_npu_runtime
+from xllm.entrypoints import launch_server
 
 _CC = shutil.which("cc")
 _COMPILER_PATH = os.environ.get("PATH", os.defpath)
@@ -48,12 +48,12 @@ class LaunchServerArgumentsTest(unittest.TestCase):
         )
         self.binary.chmod(0o755)
 
-    def _run_serve(self, *args: str) -> subprocess.CompletedProcess[str]:
+    def _run_serve(self, *args: str, module: str = "xllm") -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             [
                 sys.executable,
                 "-m",
-                "xllm.launch_server",
+                module,
                 "serve",
                 *args,
                 "--binary-path",
@@ -90,15 +90,31 @@ class LaunchServerArgumentsTest(unittest.TestCase):
                     ],
                 )
 
+    def test_module_help_uses_public_command(self) -> None:
+        for module in ("xllm", "xllm.launch_server"):
+            with self.subTest(module=module):
+                result = self._run_serve("--help", module=module)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("usage: xllm serve", result.stdout)
+
     def test_config_only_launch_preserves_server_flag_values(self) -> None:
         config_path = self.root / "config.json"
         config_path.write_text(json.dumps({"model": "/models/from-config", "port": 8020}), encoding="utf-8")
-        result = self._run_serve("--config_json_file", str(config_path), "--devices", "npu:0")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(
-            json.loads(result.stdout),
-            [f"--config_json_file={config_path}", "--port=8020", "--nnodes=1", "--node_rank=0", "--devices", "npu:0"],
-        )
+        for module in ("xllm", "xllm.launch_server"):
+            with self.subTest(module=module):
+                result = self._run_serve("--config_json_file", str(config_path), "--devices", "npu:0", module=module)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(
+                    json.loads(result.stdout),
+                    [
+                        f"--config_json_file={config_path}",
+                        "--port=8020",
+                        "--nnodes=1",
+                        "--node_rank=0",
+                        "--devices",
+                        "npu:0",
+                    ],
+                )
 
     def test_positional_model_rejects_explicit_model_before_launch(self) -> None:
         for model_args in (["--model=/models/other"], ["--model", "/models/other"]):
@@ -521,7 +537,7 @@ class NpuRuntimeTest(unittest.TestCase):
         installed = self._make_binary(self.root / "installed")
         external = self._make_binary(self.root / "external", bundle=False)
         original = os.environ.copy()
-        with mock.patch.object(launch_server, "__file__", str(installed.parent / "launch_server.py")):
+        with mock.patch.object(launch_server, "__file__", str(installed.parent / "entrypoints" / "launch_server.py")):
             selected = launch_server._resolve_binary_path(str(external))
             configure_npu_runtime(selected)
 
@@ -539,14 +555,15 @@ class NpuRuntimeTest(unittest.TestCase):
         run.assert_called_once_with([str(binary), "--help"], check=False)
 
     def test_direct_binary_invocation_prepares_the_bundle_before_exec(self) -> None:
-        binary = self._make_binary(self.root / "installed")
+        binary = self._make_binary(self.root / "site-packages" / "xllm")
 
         def check_environment(*args: object) -> None:
             self._assert_bundle_environment(binary.parent)
+            self.assertEqual(os.environ["XLLM_PYTHON_MODEL_PATH"], str(binary.parent.parent))
             raise SystemExit(0)
 
         with (
-            mock.patch.object(launch_server, "_resolve_binary_path", return_value=str(binary)),
+            mock.patch.object(launch_server, "__file__", str(binary.parent / "entrypoints" / "launch_server.py")),
             mock.patch.object(launch_server.os, "execv", side_effect=check_environment) as execv,
             self.assertRaises(SystemExit) as raised,
         ):

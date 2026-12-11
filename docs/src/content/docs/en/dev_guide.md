@@ -12,7 +12,7 @@ profiles.
 
 | Page | What it covers |
 | --- | --- |
-| [Code Architecture and Request Flow](/en/dev_guide/code_arch/) | Trace a request from `xllm.cpp` through the scheduler, engine, and workers. |
+| [Code Architecture and Request Flow](/en/dev_guide/code_arch/) | Trace a request from `entrypoints/xllm.cpp` through the scheduler, engine, and workers. |
 | [C++ Serving and Python Model Execution](/en/design/cpp_framework_python_model_architecture/) | Why xLLM runs Python models inside the C++ serving path and how the layers interact. |
 | [DiT Architecture and Capability Matrix](/en/dev_guide/dit_architecture/) | The C++ diffusion inference path and its capability boundaries. |
 | [Graph Execution and Memory Reuse](/en/design/graph_mode_design/) | Graph Mode, dynamic dimensions, piecewise graphs, and the reusable memory pool. |

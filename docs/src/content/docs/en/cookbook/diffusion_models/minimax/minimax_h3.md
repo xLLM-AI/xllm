@@ -75,7 +75,7 @@ export XLLM_BINARY=/path/to/xllm
 export OMP_NUM_THREADS=8
 export HCCL_BUFFSIZE=256
 
-python -m xllm.launch_server serve --binary-path="$XLLM_BINARY" \
+python -m xllm serve --binary-path="$XLLM_BINARY" \
   --nnodes=4 --backend=dit --model="$MODEL_PATH" --model_id=minimax-h3 \
   --tp_size=2 --sp_size=2 --cfg_size=1 --vae_size=4 \
   --text_encoder_tp_size=1 --dit_h3_task_type=fl2va \
