@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 
+import os
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import cache, partial
@@ -47,6 +48,28 @@ _ROPE_FRAME_SCALE = 5 / 3
 _LaserAttention = Callable[[torch.Tensor, torch.Tensor, torch.Tensor, float], torch.Tensor]
 
 
+@dataclass(frozen=True)
+class _TokenShardedFFN:
+    """Keep the attention residual and both FFN gates on the owning TP token shard."""
+
+    rank: int
+    size: int
+    comm_name: Callable[[], str]
+    gather_tokens: Callable[[torch.Tensor], torch.Tensor]
+
+    def project_shard(self, states: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        from xllm_kernel.ops.collectives import matmul_reduce_scatter
+
+        result = matmul_reduce_scatter(states.flatten(0, 1), weight.t(), self.comm_name(), self.size, comm_mode=None)
+        return result.unsqueeze(0)
+
+    def gather_and_project(self, states: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        from xllm_kernel.ops.collectives import all_gather_matmul
+
+        result = all_gather_matmul(states.squeeze(0), weight.t(), self.comm_name(), self.size)
+        return result.unsqueeze(0)
+
+
 def _fused_tp_matmul(
     states: torch.Tensor,
     weight: torch.Tensor,
@@ -54,6 +77,7 @@ def _fused_tp_matmul(
     get_comm_name: Callable[[], str],
     tp_size: int,
     gather_tokens: Callable[[torch.Tensor], torch.Tensor] | None = None,
+    prefer_all_reduce: bool = False,
 ) -> torch.Tensor | None:
     if states.dtype != torch.bfloat16 or torch.is_grad_enabled() or torch.compiler.is_compiling():
         return None
@@ -70,7 +94,7 @@ def _fused_tp_matmul(
 
     matrix = states.reshape(tokens, expected_input_width)
     comm_name = get_comm_name()
-    if gather_tokens is None:
+    if gather_tokens is None or prefer_all_reduce:
         output = matmul_all_reduce(matrix, weight.t(), comm_name)
     else:
         # AIV lowers the communication tail of TP4/TP8 FFN shards on 910B.
@@ -94,6 +118,7 @@ class PackedLayout:
     timestep_indices: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None
     num_condition_video_rows: int = 0
     num_condition_audio_rows: int = 0
+    text_audio_video_order: bool = False
 
     @property
     def video_start(self) -> int:
@@ -110,6 +135,10 @@ class PackedConditioning:
     local_start: int
     local_rows: int
     padded_rows: int
+
+
+def _local_rows(tensor: torch.Tensor, offset: int, start: int, end: int) -> torch.Tensor:
+    return tensor[:, max(0, start - offset) : max(0, end - offset)]
 
 
 @dataclass(frozen=True)
@@ -299,6 +328,7 @@ def _dense_attention(
     laser: _LaserAttention | None = None,
     *,
     fuse_qk: bool = False,
+    token_ffn: _TokenShardedFFN | None = None,
     rainfusion: "MinimaxH3RainfusionRequest | None" = None,
 ) -> torch.Tensor:
     fuse_rotary = fuse_qk and rotary is not None and attn.head_dim == 128 and rotary[0].size(-1) == 96
@@ -345,10 +375,13 @@ def _dense_attention(
             key[:, :live_rows].transpose(1, 2),
             value[:, :live_rows].transpose(1, 2),
             head_dim**-0.5,
-        ).transpose(1, 2)
+        )
         if live_rows != rows:
-            attended = F.pad(attended, (0, 0, 0, 0, 0, rows - live_rows))
-        attended = attended.contiguous()
+            attended = F.pad(attended, (0, 0, 0, rows - live_rows))
+        # Reverse Ulysses already packs the transposed view for All-to-All.
+        attended = attended.transpose(1, 2)
+        if sp is None or sp.size == 1:
+            attended = attended.contiguous()
     else:
         # Each group folds disjoint heads into independent TND documents.
         sequence_ends = [live_rows] if live_rows == rows else [live_rows, rows]
@@ -393,7 +426,10 @@ def _dense_attention(
         attended = sp.exchange(attended, False)
         if head_padding:
             attended = attended.narrow(2, 0, local_heads).contiguous()
-    return attn.to_out[0](attended.flatten(-2))
+    attended = attended.flatten(-2)
+    if token_ffn is not None:
+        return token_ffn.project_shard(attended, attn.to_out[0].weight)
+    return attn.to_out[0](attended)
 
 
 def _supports_fused_block(device: torch.device) -> bool:
@@ -443,9 +479,27 @@ def _forward_block(
         hidden, attn_input = indexed_adaln(
             hidden, modulation_indices, shift_attn, scale_attn, block.norm1.weight, block.norm1.eps
         )
+        token_ffn = getattr(block, "_token_sharded_ffn", None)
+        tokens = hidden.size(1)
+        if token_ffn is not None and (not 8192 <= tokens <= 65536 or tokens % token_ffn.size):
+            token_ffn = None
         attended = _dense_attention(
-            block.attn, attn_input, rotary, sp, live_rows, laser, fuse_qk=True, rainfusion=rainfusion
+            block.attn,
+            attn_input,
+            rotary,
+            sp,
+            live_rows,
+            laser,
+            fuse_qk=True,
+            rainfusion=rainfusion,
+            token_ffn=token_ffn,
         )
+        if token_ffn is not None:
+            # Reduce-scatter writes consecutive token ranges in TP rank order.
+            shard_rows = attended.size(1)
+            start = token_ffn.rank * shard_rows
+            hidden = hidden.narrow(1, start, shard_rows)
+            modulation_indices = modulation_indices.narrow(0, start, shard_rows)
         hidden, ff_input = indexed_adaln(
             hidden,
             modulation_indices,
@@ -457,6 +511,12 @@ def _forward_block(
             branch=attended,
         )
         activation, dropout, projection = block.ff.net
+        if token_ffn is not None:
+            activated = swiglu(token_ffn.gather_and_project(ff_input, activation.proj.weight))
+            ff_output = token_ffn.project_shard(dropout(activated), projection.weight)
+            local = indexed_gated_residual(hidden, modulation_indices, gate_ff, ff_output)
+            # Cache-DiT reads the replicated block output at its normal boundaries.
+            return token_ffn.gather_tokens(local.squeeze(0)).unsqueeze(0)
         activated = swiglu(activation.proj(ff_input))
         ff_output = projection(dropout(activated))
         return indexed_gated_residual(hidden, modulation_indices, gate_ff, ff_output)
@@ -510,8 +570,20 @@ class MiniMaxH3Denoiser(nn.Module):
             operations.append("laser_attention")
         if rainfusion_enabled:
             operations.extend(("minimax_h3_rainfusion_selector", "minimax_h3_rainfusion_attention"))
+        deterministic_tp4 = (
+            tp_collectives is not None
+            and tp.size == 4
+            and sp.size == 1
+            and os.getenv("HCCL_DETERMINISTIC") in {"true", "strict"}
+        )
         if tp_collectives is not None:
             operations.extend(("matmul_all_reduce", "matmul_reduce_scatter"))
+            if deterministic_tp4:
+                _load_kernel_package()
+                from xllm_kernel.ops.collectives import has_all_gather_matmul
+
+                if has_all_gather_matmul():
+                    operations.append("all_gather_matmul")
         if self._fuse_block:
             operations.extend(("indexed_adaln", "indexed_gated_residual", "rms_norm_rotary", "swiglu"))
         if operations:
@@ -542,17 +614,32 @@ class MiniMaxH3Denoiser(nn.Module):
             raise ValueError("MiniMax-H3 checkpoint dimensions are incompatible with the T2VA topology")
 
         attention_matmul = ffn_matmul = None
+        token_ffn = None
         if tp_collectives is not None:
             comm_name, gather_tokens = tp_collectives
             # Resolve the name on first use, after normal TP operations have initialized HCCL.
             get_comm_name = cache(comm_name)
             attention_matmul = partial(_fused_tp_matmul, get_comm_name=get_comm_name, tp_size=tp.size)
+            # The fused AIV reduce-scatter can reorder BF16 contributions on the TP4/SP1 path.
+            if "all_gather_matmul" in operations:
+                token_ffn = _TokenShardedFFN(tp.rank, tp.size, get_comm_name, gather_tokens)
             ffn_matmul = partial(
-                _fused_tp_matmul, get_comm_name=get_comm_name, tp_size=tp.size, gather_tokens=gather_tokens
+                _fused_tp_matmul,
+                get_comm_name=get_comm_name,
+                tp_size=tp.size,
+                gather_tokens=gather_tokens,
+                prefer_all_reduce=deterministic_tp4,
             )
         for index, block in enumerate([*model.transformer_blocks, *model.token_refiner.refiner_blocks]):
             is_transformer_block = index < len(model.transformer_blocks)
             attn = block.attn
+            if (
+                is_transformer_block
+                and token_ffn is not None
+                and (cfg.hidden_size, cfg.ffn_dim, attn.head_dim) == (5376, 14336, 128)
+                and all(layer.bias is None for layer in (attn.to_out[0], block.ff.net[0].proj, block.ff.net[2]))
+            ):
+                block._token_sharded_ffn = token_ffn
             attn.to_q = ParallelLinear(attn.to_q, tp)
             attn.to_k = ParallelLinear(attn.to_k, tp)
             attn.to_v = ParallelLinear(attn.to_v, tp)
@@ -662,11 +749,7 @@ class MiniMaxH3Denoiser(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         model = self.model
         layout = conditioning.layout
-        hidden = conditioning.text.new_zeros((1, conditioning.padded_rows, conditioning.text.size(-1)))
-        hidden.index_copy_(1, layout.text_indices, conditioning.text)
-        hidden.index_copy_(1, layout.video_indices, model.proj_in(video).to(hidden.dtype))
-        hidden.index_copy_(1, layout.audio_indices, model.audio_proj_in(audio).to(hidden.dtype))
-        hidden = hidden.narrow(1, conditioning.local_start, conditioning.local_rows)
+        hidden = self._pack_hidden(video, audio, conditioning)
         temb = model.time_embedder(model.time_proj(timestep))
 
         padding = conditioning.padded_rows - layout.tags.numel()
@@ -700,6 +783,34 @@ class MiniMaxH3Denoiser(nn.Module):
                 )
 
         return self._project_output(hidden, temb, timestep_indices, conditioning)
+
+    def _pack_hidden(self, video: torch.Tensor, audio: torch.Tensor, conditioning: PackedConditioning) -> torch.Tensor:
+        layout = conditioning.layout
+        text = conditioning.text
+        start = conditioning.local_start
+        rows = conditioning.local_rows
+        if not layout.text_audio_video_order:
+            hidden = text.new_zeros((1, conditioning.padded_rows, text.size(-1)))
+            hidden.index_copy_(1, layout.text_indices, text)
+            hidden.index_copy_(1, layout.video_indices, self.model.proj_in(video).to(hidden.dtype))
+            hidden.index_copy_(1, layout.audio_indices, self.model.audio_proj_in(audio).to(hidden.dtype))
+            return hidden.narrow(1, start, rows)
+
+        # T2VA modalities are contiguous and the input projections act on each row independently.
+        end = start + rows
+        audio_offset = text.size(1)
+        video_offset = audio_offset + audio.size(1)
+        parts = [_local_rows(text, 0, start, end)]
+        local_audio = _local_rows(audio, audio_offset, start, end)
+        local_video = _local_rows(video, video_offset, start, end)
+        if local_audio.size(1):
+            parts.append(self.model.audio_proj_in(local_audio).to(text.dtype))
+        if local_video.size(1):
+            parts.append(self.model.proj_in(local_video).to(text.dtype))
+        hidden = torch.cat(parts, dim=1)
+        if hidden.size(1) < rows:
+            hidden = F.pad(hidden, (0, 0, 0, rows - hidden.size(1)))
+        return hidden
 
     def _project_output(
         self,

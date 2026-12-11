@@ -117,6 +117,7 @@ def _build_layout(
             audio_mask.to(device),
             (1 - audio_mask).to(device),
         ),
+        text_audio_video_order=True,
     )
 
 
@@ -398,13 +399,11 @@ class MiniMaxH3Pipeline:
                 audio = audio.reshape(_AUDIO_CHANNELS, audio_latents, -1).transpose(1, 2)
                 waveform = self._audio_decoder.decode(audio * self._audio_std + self._audio_mean, return_dict=False)[0]
                 waveform = waveform.transpose(0, 1)[..., :audio_samples].contiguous()
-        frames_out = self._video_decoder.decode_pixels(video_latents)
+        video_bytes = self._video_decoder.decode_pixels(video_latents, packed_rgb24=True)
         del video_latents
         if audio_stream is None:
             return None
-        assert frames_out is not None
-        # The VAE clamps pixels to [0, 1]. Match the MP4 encoder's RGB8 truncation.
-        video_bytes = frames_out.mul_(255.0).to(torch.uint8)
+        assert video_bytes is not None
         audio_stream.join()
         audio_stream.record_on_current(waveform)
         return video_bytes, waveform

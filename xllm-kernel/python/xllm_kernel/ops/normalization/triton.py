@@ -29,6 +29,7 @@ if current_platform.is_npu():
         WAN_LAYER_NORM_MODULATION_CONTRACT,
         WAN_RMS_NORM_CONTRACT,
     )
+    from xllm_kernel.ops.normalization._triton.indexed_adaln import minimax_h3_residual_mean_square, round_to_bf16
     from xllm_kernel.ops.normalization._triton.wan_gated_residual import wan_gated_residual
     from xllm_kernel.ops.normalization._triton.wan_layer_norm_modulation import wan_layer_norm_modulation
 
@@ -127,10 +128,6 @@ if current_platform.is_npu():
         return output
 
     @triton.jit
-    def _round_to_bf16(values: tl.tensor) -> tl.tensor:
-        return values.to(tl.bfloat16, fp_downcast_rounding="rtne").to(tl.float32)
-
-    @triton.jit
     def _residual_kernel(
         hidden: tl.tensor,
         output: tl.tensor,
@@ -152,7 +149,7 @@ if current_platform.is_npu():
             index = tl.load(indices + token)
             gates = tl.load(gate + index * gate_stride + column, valid, 0).to(tl.float32)
             branches = tl.load(branch + token * branch_stride + column, valid, 0).to(tl.float32)
-            values = _round_to_bf16(values + _round_to_bf16(gates * branches))
+            values = round_to_bf16(values + round_to_bf16(gates * branches))
             tl.store(output + token * width + column, values, valid)
         if squares is not None:
             tl.store(squares + token * width + column, values * values, valid)
@@ -180,8 +177,8 @@ if current_platform.is_npu():
         weights = tl.load(weight + column, valid, 0).to(tl.float32)
         shifts = tl.load(shift + index * shift_stride + column, valid, 0).to(tl.float32)
         scales = tl.load(scale + index * scale_stride + column, valid, 0).to(tl.float32)
-        normalized = _round_to_bf16((values * tl.load(inverse_rms + token)) * weights)
-        result = _round_to_bf16(normalized * _round_to_bf16(1.0 + scales)) + shifts
+        normalized = round_to_bf16((values * tl.load(inverse_rms + token)) * weights)
+        result = round_to_bf16(normalized * round_to_bf16(1.0 + scales)) + shifts
         tl.store(output + token * width + column, result, valid)
 
     def _validate_indexed_inputs(
@@ -286,11 +283,19 @@ if current_platform.is_npu():
             )
         ):
             raise ValueError("Shift, scale and weight must match the hidden width, dtype and device")
-        squares = torch.empty((tokens, width), dtype=torch.float32, device=hidden.device)
-        residual = _residual_and_squares(hidden, indices, gate=gate, branch=branch, squares=squares)
-        # Use the same CANN FP32 mean and BF16 cast boundaries as eager RMSNorm.
-        inverse_rms = squares.mean(dim=-1).add_(eps).rsqrt_()
-        del squares
+        if (
+            width == 5376
+            and tokens in (35072, 37760)
+            and torch.npu.get_device_name(hidden.device).startswith("Ascend910B")
+        ):
+            residual, means = minimax_h3_residual_mean_square(hidden, indices, gate, branch)
+        else:
+            squares = torch.empty((tokens, width), dtype=torch.float32, device=hidden.device)
+            residual = _residual_and_squares(hidden, indices, gate=gate, branch=branch, squares=squares)
+            means = squares.mean(dim=-1)
+            del squares
+        # Keep eager FP32 add and rsqrt. Triton's rsqrt can round differently at BF16 ties.
+        inverse_rms = means.add_(eps).rsqrt_()
         modulated = residual.new_empty(residual.shape)
         _adaln_kernel[(tokens,)](
             residual,

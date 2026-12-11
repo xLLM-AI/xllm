@@ -25,6 +25,9 @@ from torch import nn
 from xllm.python.dit.models.transformers.minimax_h3 import AUDIO_CHANNELS, ReferenceBlock
 from xllm.python.dit.parallel import StateDictShard, TensorParallel, load_component_weights
 
+_VIDEO_TILE_BATCH_SIZE = 2
+_FP16_VIDEO_TILE_BATCH_SIZE = 4
+
 
 @dataclass(frozen=True)
 class TileParallel:
@@ -51,6 +54,12 @@ def _tile_readiness(group: TileParallel, reference: torch.Tensor) -> Iterator[No
 
 
 def _fp32(_name: str) -> torch.dtype:
+    return torch.float32
+
+
+def _video_projection_dtype(name: str) -> torch.dtype:
+    if name.startswith("decoder.transformer_blocks.") and (".attn.to_" in name or ".ff." in name):
+        return torch.float16
     return torch.float32
 
 
@@ -251,10 +260,13 @@ class MiniMaxH3VideoDecoder(AutoencoderKLMiniMaxH3):
         cols = len(x_starts)
         count = len(y_starts) * cols
 
-        def decode_tile(index: int) -> torch.Tensor:
+        def get_tile(index: int) -> torch.Tensor:
             row, col = divmod(index, cols)
             y, x = y_starts[row] // ratio, x_starts[col] // ratio
-            tile = latent[..., y : y + y_lengths[row] // ratio, x : x + x_lengths[col] // ratio]
+            return latent[..., y : y + y_lengths[row] // ratio, x : x + x_lengths[col] // ratio]
+
+        def decode_tile(index: int) -> torch.Tensor:
+            tile = get_tile(index)
             stages = self._decoder_stages
             if stages is None:
                 post_quant = self.post_quant_conv(tile.contiguous())
@@ -272,7 +284,18 @@ class MiniMaxH3VideoDecoder(AutoencoderKLMiniMaxH3):
                 decoded = [decode_tile(index) for index in range(count)]
             else:
                 if partition is None:
-                    local = [decode_tile(index) for index in range(group.rank, count, group.size)]
+                    indices = tuple(range(group.rank, count, group.size))
+                    local = []
+                    # Tiles in one clip have the same spatial shape and decode independently.
+                    batch_size = _FP16_VIDEO_TILE_BATCH_SIZE if self._decode_fp16 else _VIDEO_TILE_BATCH_SIZE
+                    for start in range(0, len(indices), batch_size):
+                        batch = indices[start : start + batch_size]
+                        if len(batch) == 1:
+                            local.append(decode_tile(batch[0]))
+                            continue
+                        tiles = torch.cat([get_tile(index) for index in batch], dim=0)
+                        output = self.decoder(self.post_quant_conv(tiles))
+                        local.extend(output.split(latent.size(0)))
                 else:
                     # Both peers decode the pair's tiles in order and keep their own.
                     pair_begin = group.rank - partition.rank
@@ -297,7 +320,7 @@ class MiniMaxH3VideoDecoder(AutoencoderKLMiniMaxH3):
             rows = [decoded[index : index + cols] for index in range(0, count, cols)]
             return self._stitch_tiles(rows, y_overlaps, x_overlaps)
 
-    def decode_pixels(self, latents: torch.Tensor) -> torch.Tensor | None:
+    def decode_pixels(self, latents: torch.Tensor, *, packed_rgb24: bool = False) -> torch.Tensor | None:
         group = self._tile_parallel
         if not group.is_driver and self._decoder_partition is None:
             (y_starts, _, _), (x_starts, _, _) = self._spatial_tiles(latents)
@@ -316,7 +339,11 @@ class MiniMaxH3VideoDecoder(AutoencoderKLMiniMaxH3):
             return None
         pixel_mean = decoded.new_tensor((0.485, 0.456, 0.406)).view(1, 3, 1, 1, 1)
         pixel_std = decoded.new_tensor((0.229, 0.224, 0.225)).view(1, 3, 1, 1, 1)
-        return decoded.mul_(pixel_std).add_(pixel_mean).clamp_(0, 1).permute(0, 2, 1, 3, 4).contiguous()
+        pixels = decoded.mul_(pixel_std).add_(pixel_mean).clamp_(0, 1)
+        if packed_rgb24:
+            # Quantize before interleaving so the transpose moves RGB bytes.
+            return pixels.mul_(255.0).to(torch.uint8).permute(0, 2, 3, 4, 1).contiguous()
+        return pixels.permute(0, 2, 1, 3, 4).contiguous()
 
     def encode_reference_condition(self, pixels: torch.Tensor, seed: int = 42) -> torch.Tensor:
         mean = pixels.new_tensor(self.config.latents_mean, dtype=torch.float32).view(1, -1, 1, 1, 1)
@@ -363,7 +390,10 @@ def load_video_decoder(
     if partition is not None:
         _partition_decoder_blocks(model.decoder, partition)
         stages = model.decoder.transformer_blocks
-    load_component_weights(model, shards, device, _fp32)
+    # These projections already use FP16 during autocast. Load them at compute precision.
+    use_fp16_weights = decode_fp16 and device.type == "npu" and group.size == 4 and partition is None
+    dtype_for = _video_projection_dtype if use_fp16_weights else _fp32
+    load_component_weights(model, shards, device, dtype_for)
     if stages is not None:
         stages.set_ready(torch.ones((1,), dtype=torch.int32, device=device))
     head_dim = int(model.config.decoder_attention_head_dim * model.config.decoder_rope_dim_ratio)

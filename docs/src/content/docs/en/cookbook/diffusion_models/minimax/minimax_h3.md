@@ -95,7 +95,7 @@ following arguments:
 not contribute to the `TP * SP * CFG * DP` product. It must be positive and
 divide `--nnodes`. The layouts above distribute spatial video tiles across
 all NPUs for decoding, then gather and stitch the results. This setting does
-not parallelize audio VAE decoding. The VAE remains in FP32. Each
+not parallelize audio VAE decoding. This example uses FP32 video decoding. Each
 participating NPU loads the complete video VAE weights and
 holds the gathered tiles; allow device memory for these weights and decode
 intermediates before enabling this configuration.
@@ -132,6 +132,15 @@ Attention from the matching xllm-kernel package.
 | Eight | `2` | `4` | `8` |
 | Eight | `4` | `2` | `8` |
 | Eight | `8` | `1` | `8` |
+
+For the four-NPU Python eager layout on Ascend 910B, set
+`--tp_size=4 --sp_size=1 --vae_size=4` and export `HCCL_DETERMINISTIC=true`
+before starting the workers. With the standard MiniMax-H3 checkpoint and
+Triton-Ascend and the TorchNPU fused collectives available, xLLM distributes
+the feed-forward work by token when the padded sequence has 8,192 to 65,536
+rows. xLLM handles padding internally. Video VAE decoding defaults to FP32.
+To use FP16 video decoding, set `--dit_minimax_h3_video_vae_fp16=true` and
+keep `--dit_minimax_h3_vae_decoder_partition=false`.
 
 TP1 keeps the full Transformer on each NPU. Its standard BF16 weights alone
 occupy about 61.7 GiB; allow additional HBM for the VAE and activations.
