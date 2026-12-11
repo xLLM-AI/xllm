@@ -128,10 +128,6 @@ ensure_go() {
         echo "Go is already installed at $install_dir"
         return
     fi
-    if [ -e "$install_dir" ]; then
-        echo "Remove the incompatible or incomplete Go installation at $install_dir before retrying" >&2
-        exit 1
-    fi
     local arch
     case "$(uname -m)" in
         aarch64|arm64) arch=arm64 ;;
@@ -159,6 +155,7 @@ ensure_go() {
     local toolchain="$WORK_DIR/go"
     [ "$(go_version "$toolchain/bin/go")" = "$REQUIRED_GO_VERSION" ]
     mkdir -p "$(dirname "$install_dir")"
+    rm -rf "$install_dir"
     mv "$toolchain" "$install_dir"
 }
 
