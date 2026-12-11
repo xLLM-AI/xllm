@@ -15,6 +15,8 @@ description: "Wan2.1-I2V-14B 的 Python 和 libtorch 组图"
 `ftfy` 和 `sentencepiece`。文本编码使用 UMT5 SentencePiece tokenizer，
 图像编码使用 CLIP，去噪调度使用 checkpoint 的 UniPC flow-matching 配置。
 
+启动服务前，按 [Ascend NPU 环境指南](/zh/hardware/ascend_npu/) 安装 xLLM wheel。
+
 ## 启动配置
 
 以下是四卡 TP2/SP2 的启动配置，需在模型下载完成后使用：
@@ -22,11 +24,10 @@ description: "Wan2.1-I2V-14B 的 Python 和 libtorch 组图"
 ```bash
 export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
 export MODEL_PATH=/path/to/Wan2.1-I2V-14B-720P-Diffusers
-export XLLM_BINARY=/path/to/xllm
 export OMP_NUM_THREADS=8
 export HCCL_BUFFSIZE=256
 
-python -m xllm serve --binary-path="$XLLM_BINARY" \
+xllm serve \
   --nnodes=4 --backend=dit --model="$MODEL_PATH" --model_id=wan21-i2v \
   --model_impl=python --tp_size=2 --sp_size=2 --cfg_size=1 --vae_size=1 \
   --text_encoder_tp_size=1 --max_requests_per_batch=1 \

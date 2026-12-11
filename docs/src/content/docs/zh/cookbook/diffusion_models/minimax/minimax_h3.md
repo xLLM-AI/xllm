@@ -12,11 +12,11 @@ sidebar:
 ## 环境准备
 
 按照 xLLM [Ascend NPU 环境指南](/zh/hardware/ascend_npu/)
-准备开发环境，并在 xLLM 仓库根目录构建：
+准备开发环境，并在 xLLM 仓库根目录构建和安装：
 
 ```bash
 git submodule update --init --recursive
-python setup.py build --device npu
+python setup.py install --device npu
 ```
 
 运行服务前加载 Ascend 环境及依赖库路径，并安装 FFmpeg，确保
@@ -62,16 +62,15 @@ token 标签放在该张量的 `parameters.prompt_token_tags.int64_tensor_param`
 
 ## 启动服务
 
-在四张可用 NPU 上启动服务。`XLLM_BINARY` 指向构建得到的 xLLM 可执行文件：
+使用已安装的 xLLM，在四张可用 NPU 上启动服务：
 
 ```bash
 export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
 export MODEL_PATH=/path/to/MiniMax-H3
-export XLLM_BINARY=/path/to/xllm
 export OMP_NUM_THREADS=8
 export HCCL_BUFFSIZE=256
 
-python -m xllm serve --binary-path="$XLLM_BINARY" \
+xllm serve \
   --nnodes=4 --backend=dit --model="$MODEL_PATH" --model_id=minimax-h3 \
   --tp_size=2 --sp_size=2 --cfg_size=1 --vae_size=4 \
   --text_encoder_tp_size=1 --dit_h3_task_type=fl2va \
