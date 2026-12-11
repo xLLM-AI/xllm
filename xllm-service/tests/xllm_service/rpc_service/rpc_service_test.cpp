@@ -17,7 +17,10 @@ limitations under the License.
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
+#include "common/call_data.h"
+#include "core/common/types.h"
 #include "disagg_pd.pb.h"
 #include "rpc_service/disagg_generation_adapter.h"
 
@@ -75,6 +78,67 @@ TEST(DisaggGenerationAdapterTest, RejectsNegativeTokenCounts) {
   EXPECT_EQ(result.status.code(), llm::StatusCode::INVALID_ARGUMENT);
   EXPECT_NE(result.status.message().find("non-negative"), std::string::npos);
   EXPECT_FALSE(result.output.has_value());
+}
+
+TEST(DisaggGenerationAdapterTest, EngineErrorsKeepTheirHttpMeaning) {
+  struct ErrorCase {
+    xllm::StatusCode engine_code;
+    llm::StatusCode service_code;
+    int32_t http_status;
+  };
+  const std::vector<ErrorCase> cases = {
+      {xllm::StatusCode::CANCELLED, llm::StatusCode::CANCELLED, 499},
+      {xllm::StatusCode::UNKNOWN, llm::StatusCode::UNKNOWN, 500},
+      {xllm::StatusCode::INVALID_ARGUMENT,
+       llm::StatusCode::INVALID_ARGUMENT,
+       400},
+      {xllm::StatusCode::DEADLINE_EXCEEDED,
+       llm::StatusCode::DEADLINE_EXCEEDED,
+       504},
+      {xllm::StatusCode::RESOURCE_EXHAUSTED,
+       llm::StatusCode::RESOURCE_EXHAUSTED,
+       429},
+      {xllm::StatusCode::UNAVAILABLE, llm::StatusCode::UNAVAILABLE, 503},
+      {xllm::StatusCode::NOT_FOUND, llm::StatusCode::NOT_FOUND, 404},
+      {xllm::StatusCode::RATE_LIMITED, llm::StatusCode::RATE_LIMITED, 429}};
+  for (const ErrorCase& item : cases) {
+    SCOPED_TRACE(static_cast<int32_t>(item.engine_code));
+    auto generation = make_generation(8, 2, 10, 4);
+    generation.mutable_gen_status()->set_status_code(
+        static_cast<int32_t>(item.engine_code));
+    generation.mutable_gen_status()->set_status_msg("engine \"error\"\n参数");
+    RequestOutputConversionResult result =
+        request_output_from_disagg_generation(generation);
+    ASSERT_TRUE(result.status.ok());
+    ASSERT_TRUE(result.output.has_value());
+    ASSERT_TRUE(result.output->status.has_value());
+    const llm::Status& status = *result.output->status;
+    EXPECT_EQ(status.code(), item.service_code);
+    EXPECT_EQ(status.message(), generation.gen_status().status_msg());
+    for (bool anthropic : {false, true}) {
+      const auto [http_status, body] = serialize_http_error(status, anthropic);
+      EXPECT_EQ(http_status, item.http_status);
+      EXPECT_EQ(nlohmann::json::parse(body)["error"]["message"],
+                status.message());
+    }
+  }
+}
+
+TEST(DisaggGenerationAdapterTest, UnknownWireValuesNeverBecomeSuccess) {
+  for (int32_t code : {-1, 9, 255, 256, 65536}) {
+    auto generation = make_generation(8, 2, 10, 4);
+    generation.mutable_gen_status()->set_status_code(code);
+    generation.mutable_gen_status()->set_status_msg("original failure");
+    RequestOutputConversionResult result =
+        request_output_from_disagg_generation(generation);
+    ASSERT_TRUE(result.output.has_value());
+    ASSERT_TRUE(result.output->status.has_value());
+    EXPECT_EQ(result.output->status->code(), llm::StatusCode::UNKNOWN);
+    EXPECT_NE(result.output->status->message().find(std::to_string(code)),
+              std::string::npos);
+    EXPECT_NE(result.output->status->message().find("original failure"),
+              std::string::npos);
+  }
 }
 
 TEST(DisaggGenerationAdapterTest, RejectsCacheHitsGreaterThanPromptTokens) {

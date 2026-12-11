@@ -101,6 +101,10 @@ TEST(CallDataTest, NativeErrorsPreserveHttpStatusAndEscapeMessages) {
   for (const auto& [code, expected_http] :
        {std::pair{llm::StatusCode::INVALID_ARGUMENT, 400},
         std::pair{llm::StatusCode::RESOURCE_EXHAUSTED, 429},
+        std::pair{llm::StatusCode::RATE_LIMITED, 429},
+        std::pair{llm::StatusCode::NOT_FOUND, 404},
+        std::pair{llm::StatusCode::UNAUTHENTICATED, 401},
+        std::pair{llm::StatusCode::UNIMPLEMENTED, 501},
         std::pair{llm::StatusCode::UNAVAILABLE, 503}}) {
     brpc::Controller controller;
     xllm::proto::ChatRequest request;

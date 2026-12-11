@@ -20,8 +20,40 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "core/common/types.h"
+
 namespace xllm_service {
 namespace {
+
+llm::Status status_from_engine(const proto::GenerationStatus& status) {
+  // Engine wire values differ from the gateway's local authentication and
+  // unsupported-operation codes. Switch on int32_t to retain unknown values.
+  const std::string& message = status.status_msg();
+  switch (status.status_code()) {
+    case static_cast<int32_t>(xllm::StatusCode::OK):
+      return {llm::StatusCode::OK, message};
+    case static_cast<int32_t>(xllm::StatusCode::CANCELLED):
+      return {llm::StatusCode::CANCELLED, message};
+    case static_cast<int32_t>(xllm::StatusCode::UNKNOWN):
+      return {llm::StatusCode::UNKNOWN, message};
+    case static_cast<int32_t>(xllm::StatusCode::INVALID_ARGUMENT):
+      return {llm::StatusCode::INVALID_ARGUMENT, message};
+    case static_cast<int32_t>(xllm::StatusCode::DEADLINE_EXCEEDED):
+      return {llm::StatusCode::DEADLINE_EXCEEDED, message};
+    case static_cast<int32_t>(xllm::StatusCode::RESOURCE_EXHAUSTED):
+      return {llm::StatusCode::RESOURCE_EXHAUSTED, message};
+    case static_cast<int32_t>(xllm::StatusCode::UNAVAILABLE):
+      return {llm::StatusCode::UNAVAILABLE, message};
+    case static_cast<int32_t>(xllm::StatusCode::NOT_FOUND):
+      return {llm::StatusCode::NOT_FOUND, message};
+    case static_cast<int32_t>(xllm::StatusCode::RATE_LIMITED):
+      return {llm::StatusCode::RATE_LIMITED, message};
+    default:
+      return {llm::StatusCode::UNKNOWN,
+              "Unknown engine status code " +
+                  std::to_string(status.status_code()) + ": " + message};
+  }
+}
 
 RequestOutputConversionResult invalid_usage(std::string message) {
   return {llm::Status(llm::StatusCode::INVALID_ARGUMENT, std::move(message)),
@@ -63,9 +95,7 @@ RequestOutputConversionResult request_output_from_disagg_generation(
   request_output.request_id = generation.req_id();
   request_output.service_request_id = generation.service_req_id();
   if (generation.has_gen_status()) {
-    request_output.status = llm::Status(
-        static_cast<llm::StatusCode>(generation.gen_status().status_code()),
-        generation.gen_status().status_msg());
+    request_output.status = status_from_engine(generation.gen_status());
   }
   if (generation.has_usage()) {
     llm::Usage usage;
