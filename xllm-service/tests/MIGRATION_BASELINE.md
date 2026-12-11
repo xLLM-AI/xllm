@@ -36,7 +36,11 @@ exercises typed OpenAI/Anthropic adapters and the live engine.
 
 Use a fresh etcd data directory, unused ports, and a unique namespace. Start
 service with the model's tokenizer directory, then start an engine with the same
-model ID and `--enable_service_routing=true --instance_role=DEFAULT`. See the
+model ID and `--enable_service_routing=true --instance_role=DEFAULT`. Start a
+second engine with `--enable_service_routing=false` on a separate idle NPU and
+port for direct HTTP capture. Service-routing mode sends results through the
+gateway callback channel, so its HTTP endpoint cannot be the direct baseline.
+Pass the direct instance URL as `--engine-url`. See the
 service getting-started guide for the registration flow. Record exact commands,
 environment overrides, readiness times, compiler/dependency versions, and binary
 paths in a JSON run manifest. Never stop another task's processes or reuse its
@@ -101,6 +105,12 @@ zero in the local uint8 enum. Local authentication and unsupported-operation
 errors remain HTTP 401/501. The RPC and CallData tests cover these contracts for
 OpenAI and Anthropic; this is an intentional correction, not a compatibility
 baseline to preserve from the old cast.
+
+Live DEFAULT-mode validation also exposed that the gateway attached an empty
+P/D routing message to every request. The engine correctly rejects routed
+requests outside P/D mode. M0 now attaches routing only when the scheduler has
+selected a Decode route, for completion, chat and Anthropic requests. Client
+routing fields are cleared before applying the scheduler's decision.
 
 The invalid-content fixture records a separate existing boundary difference:
 gateway JSON normalization uses bRPC `SetFailed`, while the engine has structured

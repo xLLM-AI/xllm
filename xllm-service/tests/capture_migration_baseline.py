@@ -108,7 +108,11 @@ def _request(url: str, payload: dict[str, Any], timeout: float) -> dict[str, Any
         else:
             chunks.append(response.read())
             raw = b"".join(chunks).decode()
-            body = raw if status >= 400 and "json" not in content_type else json.loads(raw)
+            try:
+                body = json.loads(raw) if "json" in content_type else raw
+            except json.JSONDecodeError:
+                # Preserve malformed responses in the report for diagnosis.
+                body = raw
         usage = _usage(body)
         tokens = usage.get("completion_tokens", usage.get("output_tokens", 0))
         latency_ms = (time.perf_counter() - start) * 1000
@@ -139,6 +143,8 @@ def _check_response(case: dict[str, Any], result: dict[str, Any], target: str) -
             failures.append("missing JSON error envelope")
         return failures
     body = result["body"]
+    if not isinstance(body, (dict, list)):
+        return failures + ["expected a JSON object or SSE events"]
     if "expected_text" in case and case["expected_text"] not in _response_text(body):
         failures.append(f"missing expected generated text: {case['expected_text']}")
     if case["request"].get("stream"):
