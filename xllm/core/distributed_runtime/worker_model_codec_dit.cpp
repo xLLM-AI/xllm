@@ -58,9 +58,6 @@ bool encode_dit_output(const ForwardOutput& output,
       return false;
     }
   }
-  encoded_output->mutable_text_output()->Add(
-      output.dit_forward_output.text_output.begin(),
-      output.dit_forward_output.text_output.end());
   response->Swap(&encoded_response);
   COUNTER_ADD(proto_latency_seconds_o2proto, timer.elapsed_seconds());
   return true;
@@ -94,8 +91,6 @@ bool decode_dit_output(const proto::DITForwardResponse& response,
     decoded_output.dit_forward_output.audio_tensors.emplace_back(
         std::move(tensor));
   }
-  decoded_output.dit_forward_output.text_output.assign(
-      encoded_output.text_output().begin(), encoded_output.text_output().end());
   output = std::move(decoded_output);
   COUNTER_ADD(proto_latency_seconds_proto2o, timer.elapsed_seconds());
   return true;

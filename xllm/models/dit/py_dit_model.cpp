@@ -89,12 +89,6 @@ py::dict build_generation_params(const DiTGenerationParams& params) {
   result["seconds"] = params.seconds;
   result["boundary_ratio"] = params.boundary_ratio;
   result["flow_shift"] = params.flow_shift;
-  result["max_new_tokens"] = params.max_new_tokens;
-  result["diffusion_steps"] = params.diffusion_steps;
-  result["temperature"] = params.temperature;
-  result["top_k"] = params.top_k;
-  result["top_p"] = params.top_p;
-  result["repetition_penalty"] = params.repetition_penalty;
   return result;
 }
 }  // namespace
@@ -331,14 +325,12 @@ DiTForwardOutput PyDiTModel::forward(const DiTModelParams& params) {
   }
   batch["media_sources"] = std::move(media_sources);
 
-  auto [tensors, audio_tensors, text_output] =
+  auto [tensors, audio_tensors] =
       pipeline_.attr("forward")(batch)
           .cast<std::tuple<std::vector<torch::Tensor>,
-                           std::vector<torch::Tensor>,
-                           std::vector<std::string>>>();
+                           std::vector<torch::Tensor>>>();
   return DiTForwardOutput{.tensors = std::move(tensors),
-                          .audio_tensors = std::move(audio_tensors),
-                          .text_output = std::move(text_output)};
+                          .audio_tensors = std::move(audio_tensors)};
 }
 
 }  // namespace xllm

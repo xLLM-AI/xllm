@@ -40,7 +40,6 @@ enum class DiTRequestKind : int8_t {
   kImage = 0,
   kAudio = 1,
   kVideo = 2,
-  kText = 3,
 };
 
 class DiTGenerationParams final {
@@ -68,11 +67,6 @@ class DiTGenerationParams final {
            guidance_scale_2 == other.guidance_scale_2 &&
            seconds == other.seconds && boundary_ratio == other.boundary_ratio &&
            flow_shift == other.flow_shift &&
-           max_new_tokens == other.max_new_tokens &&
-           diffusion_steps == other.diffusion_steps &&
-           temperature == other.temperature && top_k == other.top_k &&
-           top_p == other.top_p &&
-           repetition_penalty == other.repetition_penalty &&
            enable_cache_dit == other.enable_cache_dit &&
            cache_dit_params == other.cache_dit_params;
   }
@@ -98,9 +92,8 @@ class DiTGenerationParams final {
 
   uint32_t num_videos_per_prompt = 1;
 
-  // Default seed for image/audio DiT models when the client omits seed (legacy
-  // behavior). Cola-DLM uses seed_is_set to distinguish explicit seed=0 from
-  // unset (stochastic) requests.
+  // Default seed when the client omits seed. seed_is_set distinguishes an
+  // explicit seed=0 from an unset seed.
   int64_t seed = 0;
   // True when the client explicitly set seed in the request (proto has_seed).
   bool seed_is_set = false;
@@ -134,14 +127,6 @@ class DiTGenerationParams final {
   float boundary_ratio = 0.9f;
 
   float flow_shift = 1.0f;
-
-  // Text diffusion generation params (for Cola-DLM)
-  int32_t max_new_tokens = 256;
-  int32_t diffusion_steps = 16;
-  float temperature = 0.0f;
-  int32_t top_k = 0;
-  float top_p = 1.0f;
-  float repetition_penalty = 1.1f;
 };
 
 struct DiTInputParams {

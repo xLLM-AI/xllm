@@ -16,8 +16,6 @@ set_target_properties(native_library_registry_fixture PROPERTIES
   CXX_VISIBILITY_PRESET default
   VISIBILITY_INLINES_HIDDEN OFF)
 
-add_subdirectory(dit)
-
 cc_test(
   NO_NPU_RUNTIME
   NAME model_registry_registration_test

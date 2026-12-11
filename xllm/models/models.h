@@ -79,7 +79,6 @@ limitations under the License.
 #include "llm/qwen3_5_mtp.h"  // IWYU pragma: keep
 #include "llm/qwen3_next.h"   // IWYU pragma: keep
 #elif defined(USE_CUDA)
-#include "dit/pipelines/pipeline_cola_dlm.h"            // IWYU pragma: keep
 #include "dit/pipelines/pipeline_longcat_audiodit.h"    // IWYU pragma: keep
 #include "dit/pipelines/pipeline_longcat_image.h"       // IWYU pragma: keep
 #include "dit/pipelines/pipeline_longcat_image_edit.h"  // IWYU pragma: keep

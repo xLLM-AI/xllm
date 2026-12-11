@@ -92,7 +92,7 @@ PackedInputDomain packed_input_domain(const ForwardInput& input) {
                                 : PackedInputDomain::LLM;
 }
 constexpr uint64_t kPackedInputMagic = 0x584c4c4d494e5032;
-constexpr uint16_t kPackedInputSchemaVersion = 16;
+constexpr uint16_t kPackedInputSchemaVersion = 17;
 constexpr uint32_t kPackedInputHeaderBytes = 40;
 
 struct RawInputLayoutHeader final {
@@ -176,14 +176,6 @@ struct RawInputSerializeContext final {
 
 inline size_t get_string_size(const std::string& str) {
   return type_size<uint64_t> + str.size();
-}
-
-inline size_t get_string_vector_size(const std::vector<std::string>& vec) {
-  size_t size = type_size<uint64_t>;
-  for (const auto& str : vec) {
-    size += get_string_size(str);
-  }
-  return size;
 }
 
 inline size_t get_tensor_size(const torch::Tensor& tensor) {
@@ -283,7 +275,6 @@ inline size_t get_vector_tensor_size(
 
 inline size_t get_dit_forward_output_size(const DiTForwardOutput& output) {
   return get_vector_tensor_size(output.tensors) +
-         get_string_vector_size(output.text_output) +
          get_vector_tensor_size(output.audio_tensors);
 }
 
@@ -347,15 +338,6 @@ inline void write_string(RawInputSectionCursor& cursor,
   write_data(cursor, len);
   if (len > 0) {
     write_bytes(cursor, str.data(), len);
-  }
-}
-
-inline void write_string_vector(char*& buffer,
-                                const std::vector<std::string>& vec) {
-  const uint64_t size = vec.size();
-  write_data(buffer, size);
-  for (const auto& str : vec) {
-    write_string(buffer, str);
   }
 }
 
@@ -843,12 +825,6 @@ inline void write_dit_generation_params(RawInputSerializeContext& context,
   write_data(context.descriptor, params.boundary_ratio);
   write_data(context.descriptor, params.flow_shift);
   write_data(context.descriptor, params.num_videos_per_prompt);
-  write_data(context.descriptor, params.max_new_tokens);
-  write_data(context.descriptor, params.diffusion_steps);
-  write_data(context.descriptor, params.temperature);
-  write_data(context.descriptor, params.top_k);
-  write_data(context.descriptor, params.top_p);
-  write_data(context.descriptor, params.repetition_penalty);
   write_data(context.descriptor, params.seed_is_set);
   write_data(context.descriptor, params.audio_duration_frames);
   write_data(context.descriptor, params.audio_steps);
@@ -911,7 +887,6 @@ inline void write_dit_forward_input(RawInputSerializeContext& context,
 inline void write_dit_forward_output(char*& buffer,
                                      const DiTForwardOutput& output) {
   write_vector_tensor(buffer, output.tensors);
-  write_string_vector(buffer, output.text_output);
   write_vector_tensor(buffer, output.audio_tensors);
 }
 
@@ -1780,12 +1755,6 @@ inline void read_dit_generation_params(ReadContext& context,
   read_data(context, params.boundary_ratio);
   read_data(context, params.flow_shift);
   read_data(context, params.num_videos_per_prompt);
-  read_data(context, params.max_new_tokens);
-  read_data(context, params.diffusion_steps);
-  read_data(context, params.temperature);
-  read_data(context, params.top_k);
-  read_data(context, params.top_p);
-  read_data(context, params.repetition_penalty);
   read_data(context, params.seed_is_set);
   read_data(context, params.audio_duration_frames);
   read_data(context, params.audio_steps);
@@ -1957,8 +1926,8 @@ class DiTDescriptorValidator final {
     const uint64_t before_cfg_renorm_bytes = 4 * sizeof(int32_t) +
                                              3 * sizeof(float) +
                                              sizeof(uint32_t) + sizeof(int64_t);
-    const uint64_t before_seed_is_set_bytes = 5 * sizeof(int32_t) +
-                                              7 * sizeof(float) +
+    const uint64_t before_seed_is_set_bytes = 2 * sizeof(int32_t) +
+                                              4 * sizeof(float) +
                                               sizeof(uint32_t) + sizeof(double);
     return skip(before_cfg_renorm_bytes) && skip_bool() &&
            skip(before_seed_is_set_bytes) && skip_bool() &&
@@ -2996,21 +2965,6 @@ bool read_raw_sample_output(PackedOutputReader& reader,
          reader.read(sample.speculative_token_stats.verified_rounds);
 }
 
-bool read_string_vector(PackedOutputReader& reader,
-                        std::vector<std::string>& values) {
-  uint64_t count = 0;
-  if (!reader.read_count(count, get_string_size(""))) {
-    return false;
-  }
-  values.resize(count);
-  for (std::string& value : values) {
-    if (!reader.read_string(value)) {
-      return false;
-    }
-  }
-  return true;
-}
-
 bool read_json_object_errors(PackedOutputReader& reader,
                              std::vector<JsonObjectOutputError>& errors) {
   uint64_t count = 0;
@@ -3340,7 +3294,6 @@ bool PackedForwardCodec::write_token_output(
   const torch::Tensor& embeddings = sampled.embeddings;
   if (!output.dit_forward_output.tensors.empty() ||
       !output.dit_forward_output.audio_tensors.empty() ||
-      !output.dit_forward_output.text_output.empty() ||
       (tokens.defined() &&
        (!tokens.device().is_cpu() || !tokens.is_contiguous() ||
         (tokens.scalar_type() != torch::kInt32 &&
@@ -3570,9 +3523,8 @@ bool PackedForwardCodec::dit_output_write(const DiTForwardOutput& output) {
       return false;
     }
   }
-  const bool has_output = !output.tensors.empty() ||
-                          !output.audio_tensors.empty() ||
-                          !output.text_output.empty();
+  const bool has_output =
+      !output.tensors.empty() || !output.audio_tensors.empty();
   // Preserve the existing RAW_OUTPUT framing while writing only DiT data.
   uint64_t payload_bytes =
       3 * sizeof(uint64_t) + sizeof(int64_t) + sizeof(bool);
@@ -3619,9 +3571,6 @@ bool PackedForwardCodec::dit_output_read(RawForwardOutput& output) {
   RawForwardOutput decoded;
   if (has_output) {
     if (!reader.read_tensors(decoded.dit_forward_output.tensors)) {
-      return false;
-    }
-    if (!read_string_vector(reader, decoded.dit_forward_output.text_output)) {
       return false;
     }
     if (!reader.read_tensors(decoded.dit_forward_output.audio_tensors)) {

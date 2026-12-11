@@ -96,12 +96,9 @@ The parallel column concerns the diffusion transformer, not its text encoder.
 
 Other registered paths include [LongCat-Image](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/pipelines/pipeline_longcat_image.h),
 [LongCat-Image Edit](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/pipelines/pipeline_longcat_image_edit.h),
-[LongCat AudioDiT](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/pipelines/pipeline_longcat_audiodit.h),
-and [COLA DLM](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/pipelines/pipeline_cola_dlm.h).
+and [LongCat AudioDiT](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/pipelines/pipeline_longcat_audiodit.h).
 Their transformers do not wire the generic DiT Cache mixin or the Laser flag.
-COLA is a text diffusion path; its KV cache is a different mechanism from
-approximate reuse across DiT denoising steps. Registration alone does not imply
-the image/video capabilities in the table.
+Registration alone does not imply the image/video capabilities in the table.
 
 ### Configuration scope and constraints
 

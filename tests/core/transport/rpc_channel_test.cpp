@@ -28,6 +28,7 @@ limitations under the License.
 
 #include "core/distributed_runtime/remote_worker.h"
 #include "core/transport/worker_transport.h"
+#include "core/util/tensor_codec.h"
 #include "runtime/forward_params.h"
 
 namespace xllm {
@@ -178,7 +179,10 @@ class ModelRoutingService final : public proto::DistributeWorker {
       controller->SetFailed("Unexpected packed input domain");
       return;
     }
-    response->mutable_dit_forward_output()->add_text_output("diffusion");
+    EXPECT_TRUE(util::torch_to_proto(torch::tensor({3.0f}),
+                                     response->mutable_dit_forward_output()
+                                         ->mutable_audio_tensors()
+                                         ->add_tensors()));
   }
 
   void GetLastLLMStepResult(google::protobuf::RpcController* controller,
@@ -320,8 +324,9 @@ TEST_F(RpcChannelTest, RoutesDITInputToItsOwnRpc) {
   channel_.execute_dit_model_async(input, promise);
   const auto output = std::move(future).get();
   ASSERT_TRUE(output.has_value());
-  ASSERT_EQ(output->dit_forward_output.text_output.size(), 1);
-  EXPECT_EQ(output->dit_forward_output.text_output[0], "diffusion");
+  ASSERT_EQ(output->dit_forward_output.audio_tensors.size(), 1);
+  EXPECT_TRUE(torch::equal(output->dit_forward_output.audio_tensors[0],
+                           torch::tensor({3.0f})));
 }
 
 TEST_F(RpcChannelTest, CompletesPromiseWhenLastLLMResultRpcFails) {

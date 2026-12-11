@@ -36,6 +36,7 @@ limitations under the License.
 
 #include "core/framework/config/execution_config.h"
 #include "core/transport/shared_memory_transport.h"
+#include "core/util/tensor_codec.h"
 #include "runtime/forward_params.h"
 #include "util/net.h"
 #include "worker.pb.h"
@@ -77,7 +78,10 @@ class ShmFallbackService final : public proto::DistributeWorker {
                        google::protobuf::Closure* done) override {
     brpc::ClosureGuard guard(done);
     executions_.fetch_add(1);
-    response->mutable_dit_forward_output()->add_text_output("fallback");
+    EXPECT_TRUE(util::torch_to_proto(torch::tensor({3.0f}),
+                                     response->mutable_dit_forward_output()
+                                         ->mutable_audio_tensors()
+                                         ->add_tensors()));
   }
 
   int32_t execution_count() const { return executions_.load(); }
@@ -254,14 +258,16 @@ TEST_F(WorkerTransportTest, ReadsVlmOutputWithoutRpcExecution) {
 
 TEST_F(WorkerTransportTest, ReadsDitOutputWithoutRpcExecution) {
   DiTForwardOutput source;
-  source.text_output = {"shared output"};
+  source.audio_tensors = {torch::tensor({3.0f})};
   ASSERT_TRUE(writer_->dit_output_write(source));
   OutputPromise promise;
   auto future = promise.getSemiFuture();
   channel_->execute_dit_model_async(DiTForwardInput(), promise);
   const auto output = std::move(future).get();
   ASSERT_TRUE(output.has_value());
-  EXPECT_EQ(output->dit_forward_output.text_output, source.text_output);
+  ASSERT_EQ(output->dit_forward_output.audio_tensors.size(), 1);
+  EXPECT_TRUE(torch::equal(output->dit_forward_output.audio_tensors[0],
+                           source.audio_tensors[0]));
   EXPECT_EQ(service_.execution_count(), 0);
 }
 
@@ -364,14 +370,16 @@ TEST_F(WorkerTransportTest, DecodeFailureDoesNotReexecuteAndNextReadRecovers) {
     EXPECT_EQ(service_.execution_count(), 0);
   }
   DiTForwardOutput source;
-  source.text_output = {"recovered output"};
+  source.audio_tensors = {torch::tensor({5.0f})};
   ASSERT_TRUE(writer_->dit_output_write(source));
   OutputPromise promise;
   auto future = promise.getSemiFuture();
   channel_->execute_dit_model_async(DiTForwardInput(), promise);
   const auto output = std::move(future).get();
   ASSERT_TRUE(output.has_value());
-  EXPECT_EQ(output->dit_forward_output.text_output, source.text_output);
+  ASSERT_EQ(output->dit_forward_output.audio_tensors.size(), 1);
+  EXPECT_TRUE(torch::equal(output->dit_forward_output.audio_tensors[0],
+                           source.audio_tensors[0]));
   EXPECT_EQ(service_.execution_count(), 0);
 }
 
