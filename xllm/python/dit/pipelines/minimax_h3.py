@@ -218,6 +218,7 @@ class MiniMaxH3Pipeline:
         *,
         laser_attention_enabled: bool = False,
         rainfusion_enabled: bool = False,
+        w8a8_enabled: bool = False,
         vae_decoder_partition: bool = False,
         video_vae_fp16: bool = False,
         vae_barrier: Callable[[], None] | None = None,
@@ -243,6 +244,7 @@ class MiniMaxH3Pipeline:
         self._prepare_reference_media = prepare_reference_media
         self._prepare_reference_audio = prepare_reference_audio
         self._rainfusion_enabled = rainfusion_enabled
+        self._w8a8_enabled = w8a8_enabled
         self._tp = TensorParallel(tp_rank, tp_size, tp_reduce, tp_gather, tp_broadcast)
         self._sp = MiniMaxH3SequenceParallel(sp_rank, sp_size, sp_gather, sp_exchange, sp_exchange_async)
         self._tiles = TileParallel(vae_rank, vae_size, vae_gather, vae_barrier, is_driver=is_driver)
@@ -296,6 +298,7 @@ class MiniMaxH3Pipeline:
                 laser_attention_enabled=self._laser_attention_enabled,
                 tp_collectives=self._tp_collectives,
                 rainfusion_enabled=self._rainfusion_enabled,
+                w8a8_enabled=self._w8a8_enabled,
             )
         elif name == "vae":
             self._video_decoder = load_video_decoder(

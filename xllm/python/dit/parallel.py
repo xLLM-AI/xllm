@@ -81,13 +81,20 @@ class ParallelLinear(nn.Module):
             return torch.cat([part.chunk(self._group.size)[self._group.rank] for part in value.chunk(2)])
         return value.chunk(self._group.size)[self._group.rank]
 
+    def prepare_weight(self, weight: torch.Tensor) -> torch.Tensor:
+        """Prepare a validated local shard on its execution device."""
+        return weight
+
+    def _project_local(self, hidden_states: torch.Tensor, bias: torch.Tensor | None) -> torch.Tensor:
+        return F.linear(hidden_states, self.weight, bias)
+
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         if self._row:
             result = self._row_matmul(hidden_states, self.weight) if self._row_matmul is not None else None
             if result is None:
-                result = self._group.reduce(F.linear(hidden_states, self.weight))
+                result = self._group.reduce(self._project_local(hidden_states, None))
             return result if self.bias is None else result + self.bias
-        result = F.linear(hidden_states, self.weight, self.bias)
+        result = self._project_local(hidden_states, self.bias)
         return self._group.gather(result) if self._gather else result
 
 
@@ -164,6 +171,8 @@ def load_component_weights(
                     pending_bytes = 0
             else:
                 value = value.to(device=device, dtype=dtype, memory_format=torch.contiguous_format)
+            if key == "weight" and isinstance(module, ParallelLinear):
+                value = module.prepare_weight(value)
             if isinstance(target, nn.Parameter):
                 value = nn.Parameter(value, requires_grad=False)
             for alias in tied_names.get(name, [name]):
