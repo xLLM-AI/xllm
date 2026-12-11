@@ -360,14 +360,24 @@ def _get_mooncake_source_dir(script_path: str) -> str:
 
 def _get_mooncake_go_version(mooncake_source_dir: str) -> str | None:
     dependencies_script = os.path.join(mooncake_source_dir, "dependencies.sh")
+    versions = []
     try:
         with open(dependencies_script, encoding="utf-8") as script_file:
             for line in script_file:
                 key, separator, value = line.strip().partition("=")
                 if separator and key == "GOVER":
-                    return value.strip("\"'")
+                    versions.append(value.strip("\"'"))
+        etcd_module = os.path.join(mooncake_source_dir, "mooncake-common", "etcd", "go.mod")
+        with open(etcd_module, encoding="utf-8") as module_file:
+            for line in module_file:
+                directive, _, version = line.strip().partition(" ")
+                if directive in ("go", "toolchain"):
+                    versions.append(version.removeprefix("go"))
     except OSError as error:
-        logger.error(f"❌ Failed to read Mooncake Go version from {dependencies_script}: {error}")
+        logger.error(f"❌ Failed to read Mooncake Go version from {mooncake_source_dir}: {error}")
+        return None
+    if versions:
+        return max(versions, key=lambda version: tuple(map(int, version.split("."))))
     return None
 
 
