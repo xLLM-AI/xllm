@@ -7,7 +7,9 @@ from xllm_kernel.ops.collectives import OPERATIONS
 from xllm_kernel.platform import PlatformEnum
 from xllm_kernel.registry import register_kernel
 
-for operation, symbol in zip(OPERATIONS[3:], ("npu_mm_reduce_scatter_base", "npu_mm_all_reduce_base"), strict=True):
+_SYMBOLS = ("npu_mm_reduce_scatter_base", "npu_mm_all_reduce_base", "npu_all_gather_base_mm")
+
+for operation, symbol in zip(OPERATIONS[3:], _SYMBOLS, strict=True):
     function = getattr(torch_npu, symbol, None)
     if function is not None:
         register_kernel(

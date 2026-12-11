@@ -16,6 +16,7 @@
 
 import os
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -84,12 +85,12 @@ def parallel_groups(
     return tp_group, sp_group
 
 
-@pytest.mark.parametrize("reduce_scatter", [False, True], ids=["all_reduce", "reduce_scatter"])
+@pytest.mark.parametrize("reduction", ["all_reduce", "reduce_scatter", "deterministic_ffn"])
 @pytest.mark.parametrize("exact", [False, True], ids=["random", "exact"])
 def test_fused_tp_matmul_preserves_distributed_projection(
     distributed_world: None,
     monkeypatch: pytest.MonkeyPatch,
-    reduce_scatter: bool,
+    reduction: str,
     exact: bool,
 ) -> None:
     import torch_npu
@@ -99,6 +100,9 @@ def test_fused_tp_matmul_preserves_distributed_projection(
     # Launch four and eight ranks separately instead of switching TP subgroups.
     tp_group = dist.group.WORLD
     tp_size = dist.get_world_size(tp_group)
+    deterministic_ffn = reduction == "deterministic_ffn"
+    if deterministic_ffn and (tp_size != 4 or os.getenv("HCCL_DETERMINISTIC") not in {"true", "strict"}):
+        pytest.skip("Deterministic FFN requires four ranks and HCCL_DETERMINISTIC=true at startup")
     if not collectives.has_matmul_all_reduce() or not collectives.has_matmul_reduce_scatter():
         pytest.skip("TorchNPU does not provide the fused matmul collectives")
     # The shared test policy omits opt-in MMAR. Use its real TorchNPU binding,
@@ -107,7 +111,8 @@ def test_fused_tp_matmul_preserves_distributed_projection(
     monkeypatch.setattr(torch.npu.matmul, "allow_hf32", False)
     device = torch.device("npu", int(os.environ["LOCAL_RANK"]))
     torch.manual_seed(43 + dist.get_rank())
-    width = (14336 if reduce_scatter else 7168) // tp_size
+    ffn = reduction != "all_reduce"
+    width = (14336 if ffn else 7168) // tp_size
     states = torch.randn(1, 8192, width, dtype=torch.bfloat16, device=device) * 0.1
     weight = torch.randn(5376, width, dtype=states.dtype, device=device) * 0.1
     if exact:
@@ -125,18 +130,26 @@ def test_fused_tp_matmul_preserves_distributed_projection(
         hcom = tp_group._get_backend(device).get_hccl_comm_name(device.index)
 
         def gather_tokens(tensor: torch.Tensor) -> torch.Tensor:
+            assert not deterministic_ffn
             return _gather(tensor, tp_group, 0)
 
-        actual = minimax_h3._fused_tp_matmul(
-            states,
-            weight,
-            get_comm_name=lambda: hcom,
-            tp_size=tp_size,
-            gather_tokens=gather_tokens if reduce_scatter else None,
-        )
+        def project() -> torch.Tensor | None:
+            return minimax_h3._fused_tp_matmul(
+                states,
+                weight,
+                get_comm_name=lambda: hcom,
+                tp_size=tp_size,
+                gather_tokens=gather_tokens if ffn else None,
+                prefer_all_reduce=deterministic_ffn,
+            )
+
+        actual = project()
         assert actual is not None
         assert actual.dtype == states.dtype
         assert actual.shape == expected.shape
+        if deterministic_ffn:
+            for _ in range(3):
+                torch.testing.assert_close(project(), actual, rtol=0, atol=0)
         if exact:
             torch.testing.assert_close(actual.float(), expected, rtol=0, atol=0)
             return
@@ -148,9 +161,9 @@ def test_fused_tp_matmul_preserves_distributed_projection(
         relative_rmse = error.square().mean().sqrt() / signal_rms
         relative_max = error.abs().max() / signal_rms
         logger.info(
-            "TP%s reduce_scatter=%s relative_rmse=%s relative_max=%s",
+            "TP%s reduction=%s relative_rmse=%s relative_max=%s",
             tp_size,
-            reduce_scatter,
+            reduction,
             relative_rmse.item(),
             relative_max.item(),
         )
@@ -162,6 +175,62 @@ def test_fused_tp_matmul_preserves_distributed_projection(
         rounds = tp_size + 1
         gamma = rounds * unit_roundoff / (1 - rounds * unit_roundoff)
         assert (error.abs() <= gamma * partial_magnitudes).all().item()
+
+
+def test_tp4_ffn_token_order(distributed_world: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    import torch_npu
+    from xllm_kernel.ops import collectives
+    from xllm_kernel.selection import select_kernel
+
+    if dist.get_world_size() != 4 or os.getenv("HCCL_DETERMINISTIC") not in {"true", "strict"}:
+        pytest.skip("requires deterministic four-rank projections")
+    if not (
+        collectives.has_matmul_reduce_scatter()
+        and collectives.has_all_gather_matmul()
+        and collectives.has_matmul_all_reduce()
+    ):
+        pytest.skip("requires TorchNPU fused collectives")
+    rank = dist.get_rank()
+    device = torch.device("npu", int(os.environ["LOCAL_RANK"]))
+    hcom = dist.group.WORLD._get_backend(device).get_hccl_comm_name(device.index)
+
+    # Exercise the same opt-in binding that the denoiser prepares at startup.
+    operation = next(op for op in collectives.OPERATIONS if op.contract.operation == "all_gather_matmul")
+    plan = select_kernel(operation.contract, device="npu", execution_mode="eager", override=None)
+    monkeypatch.setattr(operation, "prepared", plan)
+    token_ffn = minimax_h3._TokenShardedFFN(rank, 4, lambda: hcom, lambda x: _gather(x, dist.group.WORLD, 0))
+    torch.manual_seed(1203 + rank)
+    with torch.inference_mode():
+        x = torch.randn((1, 8192, 1792), device=device, dtype=torch.bfloat16)
+        weight = torch.randn((5376, 1792), device=device, dtype=x.dtype) / 32
+        full = torch_npu.npu_mm_all_reduce_base(x.squeeze(0), weight.t(), hcom)
+        shard = token_ffn.project_shard(x, weight)
+        assert torch.equal(shard.squeeze(0), full.chunk(4)[rank])
+        expansion = torch.randn((7168, 5376), device=device, dtype=x.dtype) / 32
+        assert torch.equal(token_ffn.gather_and_project(shard, expansion).squeeze(0), F.linear(full, expansion))
+
+
+def test_h3_long_row_mean_square_matches_eager(distributed_world: None) -> None:
+    from xllm_kernel.ops.normalization._triton.indexed_adaln import h3_residual_mean_square
+
+    # Cover both production lengths and both residual paths across the four ranks.
+    rank = dist.get_rank()
+    rows = (35072, 37760)[rank % 2]
+    device = torch.device("npu", int(os.environ["LOCAL_RANK"]))
+    if not torch.npu.get_device_name(device).startswith("Ascend910B"):
+        pytest.skip("mean-square specialization requires Ascend 910B")
+    torch.manual_seed(17 + rank)
+    with torch.inference_mode():
+        hidden = torch.randn((1, rows, 5376), device=device, dtype=torch.bfloat16)
+        indices = torch.arange(rows, device=device) % 3
+        params = torch.randn((3, 6, 5376), device=device, dtype=hidden.dtype)
+        gate = params[:, 2] if rank % 4 >= 2 else None
+        branch = torch.randn_like(hidden) if gate is not None else None
+        expected_hidden = hidden if gate is None else hidden + gate[indices] * branch
+        residual, means = h3_residual_mean_square(hidden, indices, gate, branch)
+        assert torch.equal(residual, expected_hidden)
+        expected_means = expected_hidden.float().square().mean(-1).squeeze(0)
+        assert torch.equal(means, expected_means)
 
 
 @pytest.mark.parametrize("dual_timestep", [False, True])
@@ -252,6 +321,7 @@ def test_output_heads_preserve_packed_rows(
         audio_indices,
         indices[tags == 1],
         (timesteps, timesteps, timesteps),
+        text_audio_video_order=media_layout == "audio_first",
     )
     hidden = torch.randn(1, padded_rows, 128, dtype=torch.bfloat16).to(device)
     temb = torch.randn(2 if dual_timestep else 1, 64).to(device)
@@ -295,7 +365,7 @@ def test_output_heads_preserve_packed_rows(
     times = torch.tensor([0.73, 0.18] if dual_timestep else [0.73], device=device)
     with torch.no_grad():
         conditioning = denoiser.prepare_conditioning(prompt, layout)
-        local_conditioning = unsharded.prepare_conditioning(prompt, layout)
+        local_conditioning = unsharded.prepare_conditioning(prompt, replace(layout, text_audio_video_order=False))
         predictions = denoiser(video, audio, times, timesteps, conditioning)
         local_predictions = unsharded(video, audio, times, timesteps, local_conditioning)
     for modality, prediction, target in zip(("video", "audio"), predictions, local_predictions, strict=True):

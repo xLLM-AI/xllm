@@ -23,7 +23,7 @@ OPERATIONS = tuple(
                 implementations=(f"npu.{provider}.{name}",),
             ),
         ),
-        include_by_default=name != "matmul_all_reduce",
+        include_by_default=name not in {"matmul_all_reduce", "all_gather_matmul"},
     )
     for name, mutates, provider in (
         ("all_reduce", ("x",), "hccl"),
@@ -31,9 +31,10 @@ OPERATIONS = tuple(
         ("reduce_scatter", ("output",), "hccl"),
         ("matmul_reduce_scatter", (), "torch"),
         ("matmul_all_reduce", (), "torch"),
+        ("all_gather_matmul", (), "torch"),
     )
 )
-_ALL_REDUCE, _ALL_GATHER, _REDUCE_SCATTER, _MATMUL_REDUCE_SCATTER, _MATMUL_ALL_REDUCE = OPERATIONS
+_ALL_REDUCE, _ALL_GATHER, _REDUCE_SCATTER, _MATMUL_REDUCE_SCATTER, _MATMUL_ALL_REDUCE, _ALL_GATHER_MATMUL = OPERATIONS
 HCCL_OPERATIONS = tuple(operation.contract.operation for operation in OPERATIONS[:3])
 
 
@@ -78,3 +79,16 @@ def matmul_reduce_scatter(
     return _MATMUL_REDUCE_SCATTER.get_prepared().function(
         input, weight, hcom, world_size, reduce_op="sum", comm_mode=comm_mode
     )
+
+
+def has_all_gather_matmul() -> bool:
+    """Return whether TorchNPU exposes fused token gathering and projection."""
+    import torch_npu
+
+    return hasattr(torch_npu, "npu_all_gather_base_mm")
+
+
+def all_gather_matmul(input: torch.Tensor, weight: torch.Tensor, hcom: str, world_size: int) -> torch.Tensor:
+    """Gather equal token shards in rank order and project without returning the gathered input."""
+    output, _ = _ALL_GATHER_MATMUL.get_prepared().function(input, weight, hcom, world_size, gather_output=False)
+    return output
