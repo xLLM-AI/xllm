@@ -299,8 +299,8 @@ def _stage_auto_tuning_config(base_dir: str, extdir: str) -> None:
 
     ``xllm/auto_config`` ships one ``<model_type>.json`` base config plus one
     ``<model_type>.py`` tuning module per supported model type. The launcher
-    (``xllm/launch_server.py``) resolves this directory relative to its own
-    location, so it must land under the installed ``xllm`` package as
+    (``xllm/entrypoints/launch_server.py``) imports these profiles from the
+    installed ``xllm`` package, so this directory must be staged as
     ``xllm/auto_config``. ``extdir`` already points at that package dir; do NOT
     add another ``xllm`` segment (see ``_stage_mlu_triton_kernels`` for the
     collision rationale).
@@ -1155,6 +1155,9 @@ if __name__ == "__main__":
         zip_safe=False,
         py_modules=[
             "xllm/launch_server",
+            "xllm/__main__",
+            "xllm/entrypoints/__init__",
+            "xllm/entrypoints/launch_server",
             "xllm/_npu_runtime",
             "xllm/__init__",
             "xllm/pybind/llm",

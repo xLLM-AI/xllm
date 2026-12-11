@@ -109,6 +109,7 @@ def initialize_runtime() -> None:
                 "dynamic_quant",
                 "grouped_matmul",
                 *(("grouped_matmul_out",) if has_grouped_matmul_out() else ()),
+                "pack_fractal_nz",
                 *(("mla_preprocess_v2",) if has_mla_preprocess_v2() else ()),
                 "dequant_swiglu_quant",
                 "moe_gating_top_k_hash",

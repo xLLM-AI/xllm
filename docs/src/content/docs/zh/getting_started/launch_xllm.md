@@ -14,6 +14,15 @@ python setup.py install
 
 模型路径可以直接放在 `serve` 后，例如 `xllm serve /path/to/model`。原有的 `--model=/path/to/model` 和 `--model /path/to/model` 写法仍然支持；不要同时使用位置参数和 `--model` 指定模型。
 
+需要指定 Python 环境时，可以使用等价的包启动命令：
+
+```bash
+python -m xllm serve /path/to/model --port=8010
+```
+
+旧命令 `python -m xllm.launch_server serve ...` 继续兼容。两种写法都接受与
+`xllm serve` 相同的启动器和服务参数。
+
 单机部署时，将 `NNODES` 设置为所选设备的数量（一张卡对应一个 node）。以下脚本适用于单机单卡和单机多卡：
 
 ```bash

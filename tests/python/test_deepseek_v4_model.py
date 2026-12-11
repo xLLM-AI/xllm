@@ -694,7 +694,7 @@ def test_moe_loader_prepares_down_scales_for_each_quantization(
     )
     monkeypatch.setattr(moe.shared_experts.gate_up_proj, "process_weights_after_loading", MagicMock())
     monkeypatch.setattr(moe.shared_experts.down_proj, "process_weights_after_loading", MagicMock())
-    monkeypatch.setattr(deepseek_v4, "torch_npu", SimpleNamespace(npu_format_cast=lambda value, _format: value))
+    monkeypatch.setattr(deepseek_v4, "pack_fractal_nz", lambda value: value)
 
     DeepseekV4ForCausalLM._load_dsv4_moe(moe, loader, "layers.0.", "model.layers.0.", 0, "layers.0.ffn.")
 

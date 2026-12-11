@@ -8,9 +8,25 @@ if current_platform.is_npu():
     import torch
     import triton
 
-    from xllm_kernel.ops.positional_encoding import FUSED_QK_NORM_ROPE_CONTRACT, RMS_NORM_ROTARY_CONTRACT
+    from xllm_kernel.ops.positional_encoding import (
+        FUSED_QK_NORM_ROPE_CONTRACT,
+        RMS_NORM_ROTARY_CONTRACT,
+        WAN_ROTARY_MUL_CONTRACT,
+    )
     from xllm_kernel.ops.positional_encoding._triton._partial_rotary import _rotary_kernel
     from xllm_kernel.ops.positional_encoding._triton._rope import split_qkv_rmsnorm_rope
+    from xllm_kernel.ops.positional_encoding._triton.wan_rotary_mul import wan_rotary_mul
+
+    register_kernel(
+        name="npu.triton.wan_rotary_mul",
+        platform=PlatformEnum.NPU,
+        execution_modes=("eager", "aclgraph"),
+        input_domain="BF16 NPU [B,T,H,128] with FP32 [1,T,1,128] cosine and sine tables.",
+        solution="triton",
+        variant="jit",
+        binding="python",
+        contract=WAN_ROTARY_MUL_CONTRACT,
+    )(wan_rotary_mul)
 
     register_kernel(
         name="npu.triton.fused_qk_norm_rope",

@@ -429,6 +429,7 @@ void WorkerServer::create_spawn_server(int32_t local_rank,
                         options.profile_dir().c_str(),
                         options.enable_torch_compile() ? "1" : "0",
                         options.enable_dsa_multi_stream() ? "1" : "0",
+                        options.enable_attn_dp_weight_sharding() ? "1" : "0",
                         nullptr};
   static_assert(std::size(argv) == spawn_worker_protocol::kArgumentCount + 1);
   pid_t pid;

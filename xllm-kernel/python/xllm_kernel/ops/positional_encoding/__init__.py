@@ -69,6 +69,19 @@ RMS_NORM_ROTARY_OPERATION = Operation(
     ),
     include_by_default=False,
 )
+WAN_ROTARY_MUL_CONTRACT = OpContract("wan_rotary_mul", 1, (), False, "fp32_interleaved_rope_bf16_output")
+WAN_ROTARY_MUL_OPERATION = Operation(
+    WAN_ROTARY_MUL_CONTRACT,
+    (
+        BackendModule(
+            module="xllm_kernel.ops.positional_encoding.triton",
+            platform=PlatformEnum.NPU,
+            requires=("torch_npu", "triton"),
+            implementations=("npu.triton.wan_rotary_mul",),
+        ),
+    ),
+    include_by_default=False,
+)
 SPLIT_QKV_RMSNORM_MROPE_CONTRACT = OpContract("split_qkv_rmsnorm_mrope", 1, (), False, "fp32_rmsnorm_partial_mrope")
 SPLIT_QKV_RMSNORM_MROPE_OPERATION = Operation(
     SPLIT_QKV_RMSNORM_MROPE_CONTRACT,
@@ -106,9 +119,20 @@ OPERATIONS = (
     INPLACE_PARTIAL_ROTARY_MUL_OPERATION,
     FUSED_QK_NORM_ROPE_OPERATION,
     RMS_NORM_ROTARY_OPERATION,
+    WAN_ROTARY_MUL_OPERATION,
     SPLIT_QKV_RMSNORM_MROPE_OPERATION,
     *TORCH_NPU_ROTARY_OPERATIONS,
 )
+
+
+def wan_rotary_mul(value: torch.Tensor, rotary: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
+    """Apply Wan's FP32 interleaved RoPE directly to BF16 [B,T,H,128].
+
+    FP32 cosine/sine tables have shape [1,T,1,128]. Products and addition
+    retain FP32 rounding before the final BF16 cast. The fresh contiguous
+    output can enter the SP exchange without another materialization.
+    """
+    return WAN_ROTARY_MUL_OPERATION.get_prepared().function(value, rotary)
 
 
 def rms_norm_rotary(

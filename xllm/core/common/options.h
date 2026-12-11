@@ -40,8 +40,6 @@ class Options {
 
   void validate() const;
   void validate(std::string_view model_type) const;
-  static void validate(std::string_view model_type,
-                       std::string_view model_impl);
 
   void resolve_prefill_options();
 
@@ -264,6 +262,8 @@ class Options {
   PROPERTY(bool, enable_torch_compile) = false;
   // Overlap projections within the Python GLM DSA indexer.
   PROPERTY(bool, enable_dsa_multi_stream) = false;
+  // Shard Python GLM MLA attention weights across TP and DP ranks.
+  PROPERTY(bool, enable_attn_dp_weight_sharding) = false;
   // skip synthetic graph warmup while retaining lazy graph capture
   PROPERTY(bool, disable_graph_warmup) = false;
   // Use FIA for NPU decode attention.

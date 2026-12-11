@@ -115,6 +115,14 @@ class ModelContext {
     enable_dsa_multi_stream_ = enabled;
   }
 
+  bool enable_attn_dp_weight_sharding() const {
+    return enable_attn_dp_weight_sharding_;
+  }
+
+  void set_enable_attn_dp_weight_sharding(bool enabled) {
+    enable_attn_dp_weight_sharding_ = enabled;
+  }
+
   const ModelBatchLimits& batch_limits() const { return batch_limits_; }
 
   ModelContext with_parallel_args(const ParallelArgs& parallel_args) const;
@@ -160,6 +168,7 @@ class ModelContext {
   bool enable_chunked_prefill_ = true;
   bool enable_fia_decode_ = false;
   bool enable_dsa_multi_stream_ = false;
+  bool enable_attn_dp_weight_sharding_ = false;
   ModelBatchLimits batch_limits_;
   QuantArgs quant_args_;
   ParallelArgs parallel_args_;

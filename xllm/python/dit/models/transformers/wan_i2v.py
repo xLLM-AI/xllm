@@ -35,6 +35,7 @@ from xllm.python.dit.parallel import (
 _LaserAttention = Callable[[torch.Tensor, torch.Tensor, torch.Tensor, float], torch.Tensor]
 _NormModulation = Callable[[torch.Tensor, torch.Tensor, torch.Tensor, float], torch.Tensor]
 _GatedResidual = Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]
+_Rotary = Callable[[torch.Tensor, tuple[torch.Tensor, torch.Tensor]], torch.Tensor]
 
 
 def _apply_rotary(states: torch.Tensor, rotary: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
@@ -76,9 +77,12 @@ def _attention(
 
 
 class _WanAttentionProcessor:
-    def __init__(self, sp: SequenceParallel, laser: _LaserAttention | None = None) -> None:
+    def __init__(
+        self, sp: SequenceParallel, laser: _LaserAttention | None = None, rotary: _Rotary = _apply_rotary
+    ) -> None:
         self._sp = sp
         self._laser = laser
+        self._rotary = rotary
         self.live_rows = 0
 
     def __call__(
@@ -101,8 +105,8 @@ class _WanAttentionProcessor:
         value = attn.to_v(context).unflatten(-1, (attn.heads, -1))
 
         if rotary_emb is not None:
-            query = _apply_rotary(query, rotary_emb)
-            key = _apply_rotary(key, rotary_emb)
+            query = self._rotary(query, rotary_emb)
+            key = self._rotary(key, rotary_emb)
         if encoder_hidden_states is None:
             query = self._sp.exchange(query.contiguous(), True)
             key = self._sp.exchange(key.contiguous(), True)
@@ -323,7 +327,7 @@ def load_transformer(
         raise ValueError("Python Wan I2V requires the dense Wan2.1-I2V-14B checkpoint")
     if config["num_attention_heads"] % (tp.size * sp.size) or config["ffn_dim"] % tp.size:
         raise ValueError("Wan attention heads and feed-forward width must be divisible by the TP/SP topology")
-    operations = ("wan_layer_norm_modulation", "wan_gated_residual")
+    operations = ("wan_layer_norm_modulation", "wan_gated_residual", "wan_rotary_mul")
     if device.type == "npu" and tp.size == 1:
         operations += ("wan_rms_norm",)
     if laser_attention_enabled:
@@ -331,6 +335,8 @@ def load_transformer(
     prepared = _load_kernel_package().initialize(device="npu", execution_mode="eager", operations=operations)
     norm_modulation = prepared["wan_layer_norm_modulation"].function
     gated_residual = prepared["wan_gated_residual"].function
+    rotary = prepared["wan_rotary_mul"].function
+    logger.info("Wan RoPE kernel: %s", prepared["wan_rotary_mul"].spec.name)
     logger.info("Wan block kernels: %s", {name: prepared[name].spec.name for name in operations[:2]})
     rms_norm = None
     laser = None
@@ -354,7 +360,7 @@ def load_transformer(
             attn.norm_q = ParallelRMSNorm(attn.norm_q, tp, rms_norm=rms_norm)
             attn.norm_k = ParallelRMSNorm(attn.norm_k, tp, rms_norm=rms_norm)
             attn.heads //= tp.size
-            attn.set_processor(_WanAttentionProcessor(sp, laser))
+            attn.set_processor(_WanAttentionProcessor(sp, laser, rotary))
         block.attn2.add_k_proj = ParallelLinear(block.attn2.add_k_proj, tp)
         block.attn2.add_v_proj = ParallelLinear(block.attn2.add_v_proj, tp)
         block.attn2.norm_added_k = ParallelRMSNorm(block.attn2.norm_added_k, tp, rms_norm=rms_norm)

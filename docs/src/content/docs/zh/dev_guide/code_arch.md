@@ -10,7 +10,7 @@ title: "代码架构与请求流程"
 
 | 顺序 | 代码入口 | 帮你回答的问题 |
 | --- | --- | --- |
-| 1 | [`xllm/xllm.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/xllm.cpp)：`main()`、`run()` | 配置、master 和 HTTP 服务如何连接起来？ |
+| 1 | [`xllm/entrypoints/xllm.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/entrypoints/xllm.cpp)：`main()`、`run()` | 配置、master 和 HTTP 服务如何连接起来？ |
 | 2 | [`chat_service_impl.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/api_service/chat_service_impl.cpp)：`ChatServiceImpl::process_async_impl()` | 聊天消息如何转换为内部请求，并绑定输出回调？ |
 | 3 | [`llm_master.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/distributed_runtime/llm_master.cpp)：`LLMMaster::handle_request()`、`run()` | 请求如何进入调度器？谁在驱动调度循环？ |
 | 4 | [`continuous_scheduler.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/scheduler/continuous_scheduler.cpp)：`ContinuousSchedulerBase::step()` | 一轮批次如何被调度、执行并处理结果？ |
@@ -37,13 +37,17 @@ title: "代码架构与请求流程"
 ## 仓库目录导航
 
 下面只列出用于定位代码的主要目录，并非完整文件清单。C++ 可执行程序的入口是
-源码目录内的 **`xllm/xllm.cpp`**。
+源码目录内的 **`xllm/entrypoints/xllm.cpp`**。
 
 ```text
 .
 ├── xllm/
-│   ├── xllm.cpp                           # C++ 可执行程序入口
-│   ├── launch_server.py                   # xllm serve 的 Python 启动器
+│   ├── __main__.py                        # python -m xllm 入口
+│   ├── launch_server.py                   # 旧 Python 模块的兼容入口
+│   ├── entrypoints/
+│   │   ├── xllm.cpp                       # C++ 可执行程序入口
+│   │   ├── launch_server.py               # xllm serve 的 Python 启动器
+│   │   └── spawn_worker/                  # Worker 进程入口
 │   ├── server/                            # HTTP 服务生命周期与路由注册
 │   ├── api_service/                       # 请求解析、校验与响应构造
 │   ├── core/
@@ -304,8 +308,9 @@ heartbeat 消费方需要一起升级，不能混用重命名前后的 RPC 路�
 
 ### 启动阶段
 
-[`launch_server.py`](https://github.com/xLLM-AI/xllm/blob/main/xllm/launch_server.py)
-处理 `xllm serve` 启动命令。进入 C++ 可执行程序后，`main()` 初始化配置，`run()`
+[`launch_server.py`](https://github.com/xLLM-AI/xllm/blob/main/xllm/entrypoints/launch_server.py)
+处理 `xllm serve` 和 `python -m xllm serve` 启动命令。包根目录的 `__main__.py`
+和兼容入口 `launch_server.py` 都转发到此实现。进入 C++ 可执行程序后，`main()` 初始化配置，`run()`
 通过 [`create_master()`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/distributed_runtime/master_factory.cpp)
 创建 master。对于 `llm` 后端，`LLMMaster` 建立 engine、scheduler、tokenizer
 和 request factory。`master->run()` 启动循环，提供服务的 rank 通过

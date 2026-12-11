@@ -10,7 +10,7 @@ description: "理解、扩展与验证 xLLM：请求流程、算子开发、自�
 
 | 页面 | 内容 |
 | --- | --- |
-| [代码架构与请求流程](/zh/dev_guide/code_arch/) | 跟踪请求从 `xllm.cpp` 经调度器、Engine 到 Worker 的完整路径。 |
+| [代码架构与请求流程](/zh/dev_guide/code_arch/) | 跟踪请求从 `entrypoints/xllm.cpp` 经调度器、Engine 到 Worker 的完整路径。 |
 | [C++ 服务框架与 Python 模型执行](/zh/design/cpp_framework_python_model_architecture/) | xLLM 在 C++ 服务路径中执行 Python 模型的原因与分层交互方式。 |
 | [DiT 架构与能力矩阵](/zh/dev_guide/dit_architecture/) | C++ 扩散模型推理路径及其能力边界。 |
 | [图执行与显存复用](/zh/design/graph_mode_design/) | Graph Mode 机制、动态维度、Piecewise Graph 与可复用显存池。 |

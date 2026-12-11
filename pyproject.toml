@@ -29,7 +29,7 @@ Documentation = "https://docs.xllm-ai.com/"
 Repository = "https://github.com/xLLM-AI/xllm"
 
 [project.scripts]
-xllm = "xllm.launch_server:main"
+xllm = "xllm.entrypoints.launch_server:main"
 
 [tool.setuptools]
 license-files = ["LICENSE", "xllm-kernel/cmake/glog/COPYING"]

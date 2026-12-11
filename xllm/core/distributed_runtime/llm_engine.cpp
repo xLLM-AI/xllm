@@ -30,7 +30,6 @@ limitations under the License.
 #include <utility>
 
 #include "common/metrics.h"
-#include "common/options.h"
 #include "core/common/global_flags.h"
 #include "core/common/prefill_policy.h"
 #include "core/common/types.h"
@@ -191,7 +190,7 @@ bool LLMEngine::init_model(MasterStatus master_status,
 
   args_ = model_loader->model_args();
   if (options_.is_draft_engine()) {
-    Options::validate(args_.model_type(), options_.model_impl());
+    options_.validate(args_.model_type());
   }
 
   // A draft engine is fed token ids and detokenized by the target, so it

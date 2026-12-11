@@ -26,7 +26,7 @@ limitations under the License.
 
 | 边界 | 源码与职责 |
 | --- | --- |
-| 启动与配置 | [`xllm.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/xllm.cpp) 初始化配置、组装运行选项并创建 master。[`DiTConfig`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/framework/config/dit_config.h) 管理 DiT 参数；[`ParallelConfig`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/framework/config/parallel_config.h) 管理并行规模。 |
+| 启动与配置 | [`xllm.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/entrypoints/xllm.cpp) 初始化配置、组装运行选项并创建 master。[`DiTConfig`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/framework/config/dit_config.h) 管理 DiT 参数；[`ParallelConfig`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/framework/config/parallel_config.h) 管理并行规模。 |
 | Master 与 engine | [`DiTMaster`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/distributed_runtime/dit_master.cpp) 连接 engine、调度器和请求处理。[`DiTEngine::init_model()`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/distributed_runtime/dit_engine.cpp) 通过已有 distributed worker manager 初始化 worker。 |
 | 组件与权重 | [`DiTModelLoader`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/framework/model_loader/dit_model_loader.cpp) 读取 `model_index.json` 和各组件配置，组件 loader 随后转移给 pipeline 加载权重。即使 pipeline 不执行某个组件，索引声明的目录也可能仍须存在。 |
 | 模型构造 | [`DiTWorkerImpl::init_model()`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/runtime/dit_worker_impl.cpp) 构建 `DiTModelContext`，调用 [`create_dit_model()`](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/model_registry.cpp)，加载权重、创建 `DiTExecutor`。Pipeline 注册决定实现；worker 可回退到配置中的 model ID。 |
@@ -86,7 +86,6 @@ loader；张量分布复用并行线性层和 collective。复用 mixin 前，�
 | [Flux](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/pipelines/pipeline_flux.h)、[Fill](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/pipelines/pipeline_flux_fill.h)、[Control](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/pipelines/pipeline_flux_control.h) | Pipeline 内文本编码器 | [Flux transformer](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/transformers/transformer_flux.h) 未显式接入 DiT TP/SP | 未接入 | Pipeline 内图像 VAE |
 | [Flux2](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/pipelines/pipeline_flux2.h) | Pipeline 内文本编码器 | [Transformer](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/transformers/transformer_flux2.h) 已接入 TP，未接入 SP | 未接入 | Pipeline 内图像 VAE |
 | [Qwen-Image Edit Plus](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/pipelines/pipeline_qwenimage_edit_plus.h) | Pipeline 内 Qwen2.5-VL / 外部 embedding | [Transformer](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/transformers/transformer_qwen_image.h) 已接入 SP，未显式接入 DiT TP | 未接入 | 按宽度并行的 VAE；pipeline 读取 `dit_enable_vae_tiling` |
-| [JoyImage Edit Plus](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/pipelines/pipeline_joyimage_edit_plus.h) | Pipeline 内 Qwen3-VL / 外部 embedding | [Transformer](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/transformers/transformer_joyimage_edit_plus.h) 已接入 SP，未显式接入 DiT TP | 未接入 | 复用 Wan VAE，支持宽度并行 |
 | [Wan I2V](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/pipelines/pipeline_wan_i2v.h) | Pipeline 内 UMT5 / 外部 embedding | [Transformer](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/transformers/transformer_wan.h) 已接入 TP、SP | NPU Laser 用于 Q/K 等长路径；稀疏分支优先于 dense/Laser | 按宽度并行的视频 VAE |
 | [MiniMax-H3](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/pipelines/pipeline_minimax_h3.h) | 外部 H3 embedding 和 token tags；不执行原始文本编码 | [Transformer](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/transformers/transformer_minimax_h3.h) 已接入 TP、SP | 可显式开启 NPU Laser；默认 packed dense attention；未接入稀疏路径 | 视频 VAE 支持空间 tile 分发；音频 VAE 在 TP driver 解码 |
 
@@ -102,7 +101,7 @@ loader；张量分布复用并行线性层和 collective。复用 mixin 前，�
 
 | 配置 | 真实作用范围与约束 |
 | --- | --- |
-| `tp_size`、`sp_size`、`cfg_size` | [`DiTMapping`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/framework/parallel_state/dit_mapping.cpp) 检查 `TP × SP × CFG × DP = world_size`；CFG 为 1 或 2。当前 DiT 结果收集假设 DP = 1，且模型必须实际使用相应组。JoyImage/Wan 使用 `CFGParallelMixin`；Qwen-Image 有自己的 CFG 分支。 |
+| `tp_size`、`sp_size`、`cfg_size` | [`DiTMapping`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/framework/parallel_state/dit_mapping.cpp) 检查 `TP × SP × CFG × DP = world_size`；CFG 为 1 或 2。当前 DiT 结果收集假设 DP = 1，且模型必须实际使用相应组。Wan 使用 `CFGParallelMixin`；Qwen-Image 有自己的 CFG 分支。 |
 | `vae_size`、`text_encoder_tp_size` | 在同一个 world 上建立子组，不额外乘入 world size；组大小须整除 world size。所选 VAE/编码器还必须实际使用该组。H3 不执行文本编码器。 |
 | `dit_sp_communication_overlap` | 作用于模型/attention 调用处，不是新的调度模式。H3 用它控制 SP 通信；启用 overlap 不会合并独立的 Q/K/V collective。 |
 | `dit_laser_attention_enabled` | 由 Wan 和 H3 的 NPU attention 读取。Wan 在稀疏分支之后，对 Q/K 等长路径选择 Laser。H3 对有效长度至少为 2,048、head dimension 不超过 128 的输入选择 Laser，并先排除 SP padding。[Laser wrapper](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/kernels/npu/xllm_ops/laser_attention.cpp) 接受 BNSD 张量，保留 BF16/FP16 输入 dtype，并 padding 序列和 head 维度。 |

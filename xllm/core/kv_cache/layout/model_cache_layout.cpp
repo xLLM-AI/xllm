@@ -19,6 +19,7 @@ limitations under the License.
 #include <limits>
 #include <utility>
 
+#include "core/framework/config/kv_cache_config.h"
 #include "core/kv_cache/layout/deepseek_v4_cache_policy.h"
 #include "core/kv_cache/layout/kpool_cache_policy.h"
 #include "core/kv_cache/layout/kv_cache_layout_policy.h"
@@ -323,6 +324,7 @@ ModelCacheLayout::ModelCacheLayout(const ModelArgs& args,
       compress_ratios_(args.compress_ratios()),
       kv_source_layer_ids_(args.kv_source_layer_ids()),
       budget_sliding_window_(args.sliding_window()) {
+  KVCacheConfig::validate_dtype(options.kv_cache_dtype);
   CHECK_GT(options.world_size, 0) << "world_size must be positive";
 #if defined(USE_NPU)
   use_npu_nz_layout_ = use_npu_nz_kv_cache_layout(args.model_type());
@@ -391,6 +393,17 @@ ModelCacheLayout::ModelCacheLayout(const ModelArgs& args,
   enable_indexer_cache_quant_ = options.indexer_cache_dtype == "int8";
   if (options.kv_cache_dtype == "fp8_e4m3") {
     full_kv_dtype_ = CacheScalarType::FLOAT8_E4M3FN;
+#if defined(USE_CUDA)
+    CHECK_EQ(options.kv_split_size, 1)
+        << "Native FP8 KV requires local attention pages.";
+    CHECK(options.dtype == torch::kBFloat16 ||
+          options.dtype == torch::kFloat16);
+    CHECK(!args.enable_mla() && args.index_n_heads() == 0)
+        << "Native CUDA KV formats require standard full attention.";
+    CHECK(args.head_dim() == 128 || args.head_dim() == 256);
+    CHECK_EQ(get_kv_cache_storage_head_dim(args), args.head_dim())
+        << "Native quantized KV does not support padded head dimensions.";
+#endif
   }
   kpool_layout_ = options.kpool_layout.value_or(
       Platform::is_npu() ? (uses_compressed_kpool_tail_cache(args)
@@ -607,25 +620,11 @@ void ModelCacheLayout::initialize_storage_geometry(const ModelArgs& args) {
 
 void ModelCacheLayout::initialize_costs(const ModelArgs& args,
                                         const CacheLayoutOptions& options) {
-#if defined(USE_CUDA)
-  if (options.kv_cache_dtype == "fp8_e4m3") {
-    CHECK_EQ(options.kv_split_size, 1)
-        << "Native FP8 KV requires local attention pages.";
-    CHECK(options.dtype == torch::kBFloat16 ||
-          options.dtype == torch::kFloat16);
-    CHECK(!args.enable_mla() && args.index_n_heads() == 0)
-        << "Native CUDA KV formats require standard full attention.";
-    CHECK(args.head_dim() == 128 || args.head_dim() == 256);
-    CHECK_EQ(get_kv_cache_storage_head_dim(args), args.head_dim())
-        << "Native quantized KV does not support padded head dimensions.";
-  }
-#endif
   const int64_t dtype_size =
       static_cast<int64_t>(torch::elementSize(options.dtype));
   int64_t cache_dtype_size = dtype_size;
-  if (options.kv_cache_dtype == "int8" ||
-      options.kv_cache_dtype == "fp8_e4m3" ||
-      options.kv_cache_dtype == "fp8_e5m2") {
+  if (enable_kv_cache_quant_ ||
+      full_kv_dtype_ == CacheScalarType::FLOAT8_E4M3FN) {
     cache_dtype_size = 1;
   }
   if (args.enable_mla()) {
@@ -656,8 +655,7 @@ void ModelCacheLayout::initialize_costs(const ModelArgs& args,
     slot_size_ = 2 * cache_dtype_size * get_kv_cache_storage_head_dim(args) *
                  n_local_kv_heads_;
   }
-  if (options.kv_cache_dtype != "auto" &&
-      options.kv_cache_dtype != "fp8_e4m3" && !enable_mla_kv_cache_quant_) {
+  if (enable_kv_cache_quant_ && !enable_mla_kv_cache_quant_) {
     scale_slot_size_ = args.enable_mla()
                            ? sizeof(float)
                            : 2 * sizeof(float) * n_local_kv_heads_;

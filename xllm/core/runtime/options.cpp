@@ -37,12 +37,17 @@ void Options::validate_startup() const {
       << "KV cache Store requires Host cache blocks.";
 }
 
+void Options::validate(std::string_view model_type) const {
+  CHECK(!ModelConfig::is_python_model_impl(model_impl()) ||
+        !enable_attn_dp_weight_sharding() || is_glm5_2_family(model_type))
+      << "--enable_attn_dp_weight_sharding only supports Python GLM MLA models";
+}
+
 void Options::validate(std::string_view model_type,
                        const ParallelArgs& parallel_args) const {
   if (!ModelConfig::is_python_model_impl(model_impl())) {
     return;
   }
-  const ExecutionConfig& execution_config = ExecutionConfig::get_instance();
   const int32_t layerwise_split_size = parallel_args.layerwise_split_size();
   ExecutionConfig::validate_python_graph_model(
       model_type, layerwise_split_size, enable_graph(), enable_torch_compile());
@@ -69,9 +74,7 @@ void Options::validate(std::string_view model_type,
   if (!is_draft_engine()) {
     return;
   }
-  CHECK(!execution_config.enable_attn_dp_weight_sharding() ||
-        is_glm5_2_family(model_type))
-      << "--enable_attn_dp_weight_sharding only supports Python GLM MLA models";
+  validate(model_type);
 
 #if defined(USE_NPU)
   if (parallel_args.cp_size() > 1) {

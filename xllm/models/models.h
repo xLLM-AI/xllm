@@ -20,7 +20,6 @@ limitations under the License.
 #include "dit/pipelines/pipeline_flux2.h"                // IWYU pragma: keep
 #include "dit/pipelines/pipeline_flux_control.h"         // IWYU pragma: keep
 #include "dit/pipelines/pipeline_flux_fill.h"            // IWYU pragma: keep
-#include "dit/pipelines/pipeline_joyimage_edit_plus.h"   // IWYU pragma: keep
 #include "dit/pipelines/pipeline_minimax_h3.h"           // IWYU pragma: keep
 #include "dit/pipelines/pipeline_qwenimage_edit_plus.h"  // IWYU pragma: keep
 #include "dit/pipelines/pipeline_wan_i2v.h"              // IWYU pragma: keep
@@ -54,14 +53,12 @@ limitations under the License.
 #include "llm/glm5.h"                             // IWYU pragma: keep
 #include "llm/glm52.h"                            // IWYU pragma: keep
 #include "llm/glm5_next.h"                        // IWYU pragma: keep
-#include "llm/joyai_llm_flash.h"                  // IWYU pragma: keep
 #include "llm/mlu/deepseek_mtp.h"                 // IWYU pragma: keep
 #include "llm/mlu/deepseek_v4.h"                  // IWYU pragma: keep
 #include "llm/mlu/deepseek_v4_mtp.h"              // IWYU pragma: keep
 #include "llm/mlu/glm5_mtp.h"                     // IWYU pragma: keep
 #include "llm/mlu/glm5_next.h"                    // IWYU pragma: keep
 #include "llm/mlu/glm5_next_mtp.h"                // IWYU pragma: keep
-#include "llm/mlu/joyai_llm_flash_mtp.h"          // IWYU pragma: keep
 #include "llm/mlu/qwen3_5_mtp.h"                  // IWYU pragma: keep
 #include "llm/mtp_model_base.h"                   // IWYU pragma: keep
 #include "llm/oxygen.h"                           // IWYU pragma: keep

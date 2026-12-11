@@ -155,9 +155,7 @@ TEST(OptionsTest, PythonExecutionChecksUseInstanceGraphSettings) {
   });
   model.model_impl(/*value=*/"python");
   parallel.layerwise_split_size(/*value=*/1);
-  execution.enable_graph(/*value=*/false)
-      .enable_torch_compile(/*value=*/true)
-      .enable_attn_dp_weight_sharding(/*value=*/false);
+  execution.enable_graph(/*value=*/false).enable_torch_compile(/*value=*/true);
   Options options;
   options.dp_size(/*value=*/2).enable_graph(/*value=*/true);
   options.validate();
@@ -200,6 +198,49 @@ TEST(OptionsTest, PythonExecutionChecksUseInstanceGraphSettings) {
   EXPECT_DEATH(options.validate(/*model_type=*/"glm_moe_dsa_mtp"),
                "Python NPU GLM MTP does not support torch.compile");
 #endif
+}
+
+TEST(OptionsTest, AttentionDpShardingValidatesInstanceSettings) {
+  ExecutionConfig& execution = ExecutionConfig::get_instance();
+  ModelConfig& model = ModelConfig::get_instance();
+  const bool previous_sharding = execution.enable_attn_dp_weight_sharding();
+  const std::string previous_model_impl = model.model_impl();
+  ScopeGuard restore([&] {
+    execution.enable_attn_dp_weight_sharding(previous_sharding);
+    model.model_impl(previous_model_impl);
+  });
+
+  for (const char* model_impl : {"python", "py"}) {
+    SCOPED_TRACE(model_impl);
+    model.model_impl(model_impl);
+    execution.enable_attn_dp_weight_sharding(/*value=*/true);
+    Options options;
+    options.validate(/*model_type=*/"qwen3");
+    options.enable_attn_dp_weight_sharding(/*value=*/false);
+    options.validate(/*model_type=*/"qwen3");
+
+    execution.enable_attn_dp_weight_sharding(/*value=*/false);
+    options.enable_attn_dp_weight_sharding(/*value=*/true);
+    for (const char* model_type : {"glm_moe_dsa", "glm_moe_dsa_mtp"}) {
+      SCOPED_TRACE(model_type);
+      options.validate(model_type);
+    }
+    for (const char* model_type : {"qwen3", ""}) {
+      SCOPED_TRACE(model_type);
+      EXPECT_DEATH(
+          options.validate(model_type),
+          "enable_attn_dp_weight_sharding only supports Python GLM MLA models");
+    }
+  }
+
+  execution.enable_attn_dp_weight_sharding(/*value=*/false);
+  Options native_options;
+  native_options.enable_attn_dp_weight_sharding(/*value=*/true);
+  for (const char* model_impl : {"", "native", "cpp"}) {
+    SCOPED_TRACE(model_impl);
+    model.model_impl(model_impl);
+    native_options.validate(/*model_type=*/"qwen3");
+  }
 }
 
 TEST(OptionsTest, ValidatesNativeFP8BeforeEngineCreation) {

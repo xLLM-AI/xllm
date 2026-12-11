@@ -4,6 +4,7 @@
 import pytest
 import torch
 import torch_npu
+from xllm_kernel.ops.gemm import pack_fractal_nz
 from xllm_kernel.ops.moe import moe_grouped_matmul_swiglu_quant
 
 
@@ -39,7 +40,7 @@ def test_grouped_moe_honors_expert_counts_and_quantization_scales(scale_dtype: t
     groups = torch.tensor([[0, 5], [1, 7], [2, 9], [3, 11]], dtype=torch.int64)
 
     torch.npu.config.allow_internal_format = True
-    nz_weights = torch_npu.npu_format_cast(weights.npu(), torch_npu.Format.FRACTAL_NZ)
+    nz_weights = pack_fractal_nz(weights.npu())
     tokens_npu, channel_scale_npu, token_scale_npu, groups_npu = (
         value.npu() for value in (tokens, channel_scale, token_scale, groups)
     )
