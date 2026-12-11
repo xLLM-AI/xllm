@@ -63,6 +63,9 @@ endif()
 ## -> In modern CMake, the best practice is to explicitly declare a target's dependencies, allowing CMake to automatically determine the correct linking order. 
 ## -> The following code is added to prevent symbol resolution errors when xllm links against mooncake-related static libraries.
 target_link_libraries(mooncake_store PUBLIC transfer_engine cachelib_memory_allocator)
+# Keep the bundled static OpenSSL from interposing Python's system OpenSSL.
+target_link_options(mooncake_store PRIVATE
+  "LINKER:--exclude-libs,libssl.a:libcrypto.a")
 # Mooncake's standalone Folly/fmt shims must not shadow xLLM's full Folly.
 # Mixing their configuration headers turns weak allocator symbols into strong
 # references and breaks consumers of the vcpkg Folly library.
