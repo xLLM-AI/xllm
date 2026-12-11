@@ -122,52 +122,8 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
     pipeline_args["video_vae_fp16"] = config.dit_minimax_h3_video_vae_fp16();
   }
 #endif
-  if (minimax_h3 && config.dit_h3_task_type() == "ref2va") {
+  if (minimax_h3) {
     pipeline_args["task_type"] = config.dit_h3_task_type();
-    pipeline_args["rainfusion_enabled"] =
-        config.dit_minimax_h3_rainfusion_enabled();
-#if defined(USE_NPU)
-    const ModelContext vae_context = context.get_model_context("vae");
-    const auto& patch_size =
-        context.get_model_args("transformer_ref").wan_patch_size();
-    CHECK_EQ(patch_size.size(), 3);
-    const int64_t spatial_ratio = dit::product_checked(
-        vae_context.get_model_args().spatial_downsample_factors());
-    pipeline_args["prepare_reference_media"] = py::cpp_function(
-        [processor = MiniMaxH3VisualProcessor(
-             vae_context, /*canvas_multiple=*/spatial_ratio * patch_size[1])](
-            torch::Tensor pixels,
-            std::optional<double> source_fps,
-            double target_fps,
-            int64_t target_frames) mutable {
-          if (source_fps.has_value()) {
-            const auto [height, width] = processor->resolve_reference_canvas(
-                pixels.size(2), pixels.size(3));
-            return processor->prepare_reference_video(
-                std::move(pixels),
-                *source_fps,
-                target_fps,
-                target_frames,
-                height,
-                width,
-                /*keep_last_frame_if_empty=*/true);
-          }
-          const auto [height, width] = processor->resolve_reference_image_size(
-              pixels.size(1), pixels.size(2));
-          return processor->prepare_reference_image(
-              std::move(pixels), height, width);
-        });
-    pipeline_args["prepare_reference_audio"] = py::cpp_function(
-        [processor = MiniMaxH3AudioProcessor(
-             context.get_model_context("audio_vae"), /*channel_count=*/2)](
-            const torch::Tensor& waveform, int64_t target_frames, double fps) {
-          torch::Tensor trimmed = processor->trim_reference_audio(
-              waveform, processor->max_reference_samples(target_frames, fps));
-          const int64_t latents =
-              processor->reference_audio_latents(trimmed.size(1));
-          return std::make_pair(std::move(trimmed), latents);
-        });
-#endif
     pipeline_args["tp_broadcast"] =
         py::cpp_function([tp](const torch::Tensor& input, int32_t root_rank) {
           torch::Tensor tensor = input.contiguous();
@@ -177,6 +133,69 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
           }
           return tensor;
         });
+#if defined(USE_NPU)
+    const bool ref2va = config.dit_h3_task_type() == "ref2va";
+    const ModelContext vae_context = context.get_model_context("vae");
+    const auto& patch_size =
+        context.get_model_args(ref2va ? "transformer_ref" : "transformer")
+            .wan_patch_size();
+    CHECK_EQ(patch_size.size(), 3);
+    const int64_t spatial_ratio = dit::product_checked(
+        vae_context.get_model_args().spatial_downsample_factors());
+    MiniMaxH3VisualProcessor visual_processor(
+        vae_context, /*canvas_multiple=*/spatial_ratio * patch_size[1]);
+    if (!ref2va) {
+      pipeline_args["prepare_keyframe_image"] = py::cpp_function(
+          [processor = std::move(visual_processor)](torch::Tensor pixels,
+                                                    int64_t height,
+                                                    int64_t width,
+                                                    bool is_follower) mutable {
+            return processor->prepare_keyframe_image(
+                std::move(pixels), height, width, is_follower);
+          });
+    } else {
+      pipeline_args["prepare_reference_media"] =
+          py::cpp_function([processor = std::move(visual_processor)](
+                               torch::Tensor pixels,
+                               std::optional<double> source_fps,
+                               double target_fps,
+                               int64_t target_frames) mutable {
+            if (source_fps.has_value()) {
+              const auto [height, width] = processor->resolve_reference_canvas(
+                  pixels.size(2), pixels.size(3));
+              return processor->prepare_reference_video(
+                  std::move(pixels),
+                  *source_fps,
+                  target_fps,
+                  target_frames,
+                  height,
+                  width,
+                  /*keep_last_frame_if_empty=*/true);
+            }
+            const auto [height, width] =
+                processor->resolve_reference_image_size(pixels.size(1),
+                                                        pixels.size(2));
+            return processor->prepare_reference_image(
+                std::move(pixels), height, width);
+          });
+      pipeline_args["prepare_reference_audio"] = py::cpp_function(
+          [processor = MiniMaxH3AudioProcessor(
+               context.get_model_context("audio_vae"), /*channel_count=*/2)](
+              const torch::Tensor& waveform,
+              int64_t target_frames,
+              double fps) {
+            torch::Tensor trimmed = processor->trim_reference_audio(
+                waveform, processor->max_reference_samples(target_frames, fps));
+            const int64_t latents =
+                processor->reference_audio_latents(trimmed.size(1));
+            return std::make_pair(std::move(trimmed), latents);
+          });
+    }
+#endif
+  }
+  if (minimax_h3 && config.dit_h3_task_type() == "ref2va") {
+    pipeline_args["rainfusion_enabled"] =
+        config.dit_minimax_h3_rainfusion_enabled();
     if (config.dit_minimax_h3_vae_decoder_partition()) {
       CHECK_EQ(group_rank(tp), group_rank(vae) % 2)
           << "MiniMax-H3 video VAE decoder partition requires each TP2 pair to "

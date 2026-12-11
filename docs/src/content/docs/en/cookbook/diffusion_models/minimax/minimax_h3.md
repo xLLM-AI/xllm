@@ -243,6 +243,13 @@ ffprobe -v error -show_entries \
   -of json output.mp4
 ```
 
+For FL2VA with keyframes, add an `input.media_sources` entry for the first
+frame and optionally a second entry for the last frame, in that order. Set
+`name` and `modality` to `image` on each entry. For Base64 input, set `type` to
+`base64` and put the encoded image bytes in `base64`. Generate the prompt
+embedding and token tags with the same images in the same order. This request
+format also works with `--model_impl=python`.
+
 The current service supports batch one and `num_videos_per_prompt=1`.
 Resolution and frame count are aligned to model requirements; the resulting
 duration must be between 5 and 15 seconds. The request above produces

@@ -105,33 +105,37 @@ const char* validate_minimax_h3_prompt_embed(const DiTRequestParams& params,
   }
   const auto* tags = get_tensor_parameter<std::vector<int64_t>>(
       source->get().parameters, "prompt_token_tags");
-  const bool tag_count_matches =
-      tags != nullptr && tags->size() == static_cast<size_t>(embedding.size(0));
-  if (ref2va) {
-    if (!tag_count_matches ||
-        !std::all_of(tags->begin(), tags->end(), [](int64_t tag) {
-          return tag == 0 || tag == 1;
-        })) {
-      return "Python MiniMax-H3 Ref2VA requires L prompt_token_tags with only "
-             "video/text tags";
-    }
-    return nullptr;
+  if (tags == nullptr ||
+      tags->size() != static_cast<size_t>(embedding.size(0)) ||
+      !std::all_of(tags->begin(), tags->end(), [](int64_t tag) {
+        return tag == 0 || tag == 1;
+      })) {
+    return "Python MiniMax-H3 requires L prompt_token_tags with only "
+           "video/text tags";
   }
-  if (!tag_count_matches ||
-      !std::all_of(
-          tags->begin(), tags->end(), [](int64_t tag) { return tag == 1; })) {
-    return "Python MiniMax-H3 T2VA requires L text-only prompt_token_tags";
+  if (!ref2va) {
+    const bool has_keyframes =
+        !params.input_params.media_sources.entries().empty();
+    const bool has_video_tags =
+        std::find(tags->begin(), tags->end(), 0) != tags->end();
+    if (has_keyframes != has_video_tags) {
+      return "Python MiniMax-H3 FL2VA requires image-aware prompt_embed with "
+             "keyframes and text-only prompt_embed without keyframes";
+    }
   }
   return nullptr;
 }
 
-const char* validate_minimax_h3_t2va_request(const DiTRequestParams& params) {
-  if (params.request_kind != DiTRequestKind::kVideo ||
-      !params.input_params.media_sources.entries().empty()) {
-    return "Python MiniMax-H3 supports T2VA with one video per request";
+const char* validate_minimax_h3_fl2va_request(const DiTRequestParams& params) {
+  if (params.request_kind != DiTRequestKind::kVideo) {
+    return "Python MiniMax-H3 supports FL2VA with one video per request";
   }
   if (const char* error =
           validate_python_minimax_h3_generation(params.generation_params)) {
+    return error;
+  }
+  if (const char* error = minimax_h3_media_reject_reason(
+          params.input_params.media_sources, /*is_ref2va=*/false)) {
     return error;
   }
   return validate_minimax_h3_prompt_embed(params, /*ref2va=*/false);
@@ -206,7 +210,7 @@ DiTRequestPolicy resolve_dit_request_policy(const Options& options,
       return {.validator = validate_minimax_h3_ref2va_request,
               .required_batch_size = 1};
     }
-    return {.validator = validate_minimax_h3_t2va_request,
+    return {.validator = validate_minimax_h3_fl2va_request,
             .required_batch_size = 1};
   }
   if (model_type == "WanImageToVideoPipeline") {

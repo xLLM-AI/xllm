@@ -27,12 +27,13 @@ from xllm.python.device_stream import get_device_stream
 from xllm.python.dit import ComponentLoad
 from xllm.python.dit.models.transformers.minimax_h3 import AUDIO_CHANNELS as _AUDIO_CHANNELS
 from xllm.python.dit.models.transformers.minimax_h3 import (
+    ROPE_FRAME_SCALE,
     MiniMaxH3Denoiser,
     MiniMaxH3SequenceParallel,
     PackedConditioning,
     PackedLayout,
     build_reference_layout,
-    build_reference_step_layouts,
+    build_step_layouts,
     fill_audio_rope_positions,
     video_rope_time_positions,
 )
@@ -86,7 +87,11 @@ def _spatial_grid(size: int, patch: int, area_root: float, spatial_ratio: int) -
 
 
 def _build_layout(
-    tags: tuple[int, ...], geometry: _VideoGeometry, audio_latents: int, device: torch.device
+    tags: tuple[int, ...],
+    geometry: _VideoGeometry,
+    audio_latents: int,
+    device: torch.device,
+    keyframe_count: int = 0,
 ) -> PackedLayout:
     text_rows = len(tags)
     audio_rows = _AUDIO_CHANNELS * audio_latents
@@ -94,30 +99,47 @@ def _build_layout(
     height = _spatial_grid(geometry.latent_height, geometry.patch_height, area_root, geometry.spatial_ratio)
     width = _spatial_grid(geometry.latent_width, geometry.patch_width, area_root, geometry.spatial_ratio)
 
-    time_positions, _ = video_rope_time_positions(geometry.latent_frames, float(text_rows), geometry)
+    time_positions, duration = video_rope_time_positions(geometry.latent_frames, float(text_rows), geometry)
     video_pos = torch.cartesian_prod(time_positions, height, width)
+    keyframe_times = [float(text_rows)] if keyframe_count else []
+    if keyframe_count == 2:
+        # The tail anchor excludes the first frame's contribution to the time span.
+        keyframe_times.append(text_rows + (duration - ROPE_FRAME_SCALE))
+    keyframe_pos = torch.cartesian_prod(torch.tensor(keyframe_times, dtype=torch.float64), height, width)
+    condition_rows = keyframe_pos.shape[0]
 
     text_pos = torch.zeros((text_rows, 3), dtype=torch.float64)
     text_pos[:, 0] = torch.arange(text_rows, dtype=torch.float64)
     audio_pos = torch.zeros((audio_rows, 3), dtype=torch.float64)
     fill_audio_rope_positions(audio_pos, audio_latents, float(text_rows), width)
 
-    video_start = text_rows + audio_rows
+    audio_start = text_rows + condition_rows
+    video_start = audio_start + audio_rows
     video_end = video_start + video_pos.shape[0]
-    audio_mask = torch.zeros(video_end, dtype=torch.long)
-    audio_mask[text_rows:video_start] = 1
-    return PackedLayout(
-        positions=torch.cat((text_pos, audio_pos, video_pos)).to(device=device, dtype=torch.float32),
-        tags=torch.tensor(list(tags) + [2] * audio_rows + [0] * video_pos.shape[0], dtype=torch.long).to(device),
-        video_indices=torch.arange(video_start, video_end, dtype=torch.long).to(device),
-        audio_indices=torch.arange(text_rows, video_start, dtype=torch.long).to(device),
-        text_indices=torch.arange(text_rows, dtype=torch.long).to(device),
-        timestep_indices=(
+    video_indices = torch.arange(video_start, video_end, dtype=torch.long)
+    timestep_indices = None
+    if condition_rows:
+        video_indices = torch.cat((torch.arange(text_rows, audio_start, dtype=torch.long), video_indices))
+    else:
+        audio_mask = torch.zeros(video_end, dtype=torch.long)
+        audio_mask[audio_start:video_start] = 1
+        timestep_indices = (
             torch.zeros_like(audio_mask).to(device),
             audio_mask.to(device),
             (1 - audio_mask).to(device),
-        ),
-        text_audio_video_order=True,
+        )
+    return PackedLayout(
+        positions=torch.cat((text_pos, keyframe_pos, audio_pos, video_pos)).to(device=device, dtype=torch.float32),
+        tags=torch.tensor(
+            list(tags) + [0] * condition_rows + [2] * audio_rows + [0] * video_pos.shape[0],
+            dtype=torch.long,
+        ).to(device),
+        video_indices=video_indices.to(device),
+        audio_indices=torch.arange(audio_start, video_start, dtype=torch.long).to(device),
+        text_indices=torch.arange(text_rows, dtype=torch.long).to(device),
+        timestep_indices=timestep_indices,
+        num_condition_video_rows=condition_rows,
+        text_audio_video_order=not condition_rows,
     )
 
 
@@ -197,6 +219,20 @@ def _step_generated_rows(
     return scheduler.step(prediction, timestep, rows, return_dict=False)[0]
 
 
+def _pack_video_conditions(
+    latents: Sequence[torch.Tensor], geometry: _VideoGeometry, scheduler: MiniMaxH3Scheduler, seed: int
+) -> list[torch.Tensor]:
+    generator = torch.Generator(device="cpu").manual_seed(seed)
+    packed = []
+    for latent in latents:
+        noise = torch.randn(latent.shape, generator=generator, dtype=torch.float32, device="cpu").to(latent.device)
+        noised = scheduler.scale_noise(latent, _KEYFRAME_NOISE_AUG, noise)
+        frames, height, width = latent.shape[-3:]
+        condition_geometry = replace(geometry, latent_frames=frames, latent_height=height, latent_width=width)
+        packed.append(condition_geometry.patchify(noised).contiguous())
+    return packed
+
+
 class MiniMaxH3Pipeline:
     def __init__(
         self,
@@ -222,6 +258,7 @@ class MiniMaxH3Pipeline:
         video_vae_fp16: bool = False,
         vae_barrier: Callable[[], None] | None = None,
         sp_exchange_async: Callable[[torch.Tensor, bool], Callable[[], torch.Tensor]] | None = None,
+        prepare_keyframe_image: Callable[[torch.Tensor, int, int, bool], torch.Tensor] | None = None,
         prepare_reference_media: Callable[[torch.Tensor, float | None, float, int], torch.Tensor] | None = None,
         prepare_reference_audio: Callable[[torch.Tensor, int, float], tuple[torch.Tensor, int]] | None = None,
     ) -> None:
@@ -229,6 +266,10 @@ class MiniMaxH3Pipeline:
             raise ValueError("MiniMax-H3 FP16 video VAE decode cannot be combined with VAE decoder partitioning")
         if task_type not in ("fl2va", "ref2va"):
             raise ValueError(f"Unsupported MiniMax-H3 task_type: {task_type}")
+        if task_type == "fl2va" and prepare_keyframe_image is None:
+            raise ValueError("MiniMax-H3 FL2VA requires the xLLM keyframe image processor")
+        if tp_size > 1 and tp_broadcast is None:
+            raise ValueError("MiniMax-H3 requires a TP broadcast callback for media conditioning")
         if task_type == "ref2va" and (prepare_reference_media is None or prepare_reference_audio is None):
             raise ValueError("MiniMax-H3 Ref2VA requires the xLLM reference media processors")
         self._cache_runtime = None
@@ -240,6 +281,7 @@ class MiniMaxH3Pipeline:
         self._video_vae_fp16 = video_vae_fp16
         self._is_driver = is_driver
         self._task_type = task_type
+        self._prepare_keyframe_image = prepare_keyframe_image
         self._prepare_reference_media = prepare_reference_media
         self._prepare_reference_audio = prepare_reference_audio
         self._rainfusion_enabled = rainfusion_enabled
@@ -303,7 +345,7 @@ class MiniMaxH3Pipeline:
                 shards,
                 self._device,
                 self._tiles,
-                with_encoder=self._task_type == "ref2va",
+                with_encoder=self._task_type == "ref2va" or self._tp.rank == 0,
                 partition=self._tp if self._vae_decoder_partition else None,
                 decode_fp16=self._video_vae_fp16,
             )
@@ -333,10 +375,8 @@ class MiniMaxH3Pipeline:
             raise ValueError(f"Unknown MiniMax-H3 component: {name}")
 
     def forward(self, batch: Mapping[str, Any]) -> tuple[list[torch.Tensor], list[torch.Tensor], list[str]]:
-        if self._task_type == "fl2va" and (batch["batch_size"] != 1 or batch["media_sources"]):
-            raise ValueError("MiniMax-H3 T2VA requires one prompt and no reference media")
-        if self._task_type == "ref2va" and batch["batch_size"] != 1:
-            raise ValueError("MiniMax-H3 Ref2VA requires one prompt")
+        if batch["batch_size"] != 1:
+            raise ValueError("MiniMax-H3 requires one prompt")
         _, embedding, parameters = next(source for source in batch["tensor_sources"] if source[0] == "prompt_embed")
         generation = batch["generation_params"]
         cache_parameters = generation["cache_dit_params"] if generation["enable_cache_dit"] else None
@@ -381,6 +421,30 @@ class MiniMaxH3Pipeline:
             ph,
             pw,
         )
+
+    def _prepare_keyframes(
+        self,
+        images: Sequence[torch.Tensor],
+        geometry: _VideoGeometry,
+        scheduler: MiniMaxH3Scheduler,
+        seed: int,
+        condition_rows: int,
+        row_width: int,
+    ) -> torch.Tensor:
+        if self._tp.rank == 0:
+            height = geometry.latent_height * geometry.spatial_ratio
+            width = geometry.latent_width * geometry.spatial_ratio
+            latents = []
+            for index, image in enumerate(images):
+                pixels = self._prepare_keyframe_image(image[0], height, width, index > 0)
+                pixels = pixels.to(self._device, torch.uint8).unsqueeze(0).unsqueeze(2)
+                latents.append(self._video_decoder.encode_reference_condition(pixels))
+            rows = torch.cat(_pack_video_conditions(latents, geometry, scheduler, seed), dim=1)
+        else:
+            rows = torch.empty((1, condition_rows, row_width), device=self._device, dtype=torch.float32)
+        if self._tp.size > 1:
+            rows = self._tp.broadcast(rows, 0)
+        return rows
 
     def _decode_output(
         self,
@@ -439,7 +503,7 @@ class MiniMaxH3Pipeline:
         audio_shape = (1, _AUDIO_CHANNELS * audio_latents, video_config.audio_in_channels)
         # The denoiser reads the initial noise and the scheduler returns new tensors.
         video, audio = self._initial_noise(geometry, video_config.in_channels, audio_shape, seed, self._device)
-        if media_sources:
+        if media_sources and self._task_type == "ref2va":
             references = encode_reference_media(
                 media_sources,
                 geometry.output_frames,
@@ -456,23 +520,23 @@ class MiniMaxH3Pipeline:
                 prompt_tags, references.blocks, geometry, audio_latents, self._device, spatial_grid=_spatial_grid
             )
             if references.video_latents:
-                reference_generator = torch.Generator(device="cpu").manual_seed(seed)
-                packed_references = []
-                for latent in references.video_latents:
-                    noise = torch.randn(latent.shape, generator=reference_generator, dtype=torch.float32).to(
-                        self._device
-                    )
-                    noised = video_scheduler.scale_noise(latent.to(self._device), _KEYFRAME_NOISE_AUG, noise)
-                    ref_frames, ref_height, ref_width = latent.shape[-3:]
-                    reference_geometry = replace(
-                        geometry, latent_frames=ref_frames, latent_height=ref_height, latent_width=ref_width
-                    )
-                    packed_references.append(reference_geometry.patchify(noised).contiguous())
+                packed_references = _pack_video_conditions(references.video_latents, geometry, video_scheduler, seed)
                 video = torch.cat([*packed_references, video], dim=1)
             if references.audio_rows:
                 audio = torch.cat([*references.audio_rows, audio], dim=1)
         else:
-            layout = self._packed_layout(tuple(prompt_tags), geometry, audio_latents, self._device)
+            keyframe_count = len(media_sources)
+            layout = self._packed_layout(tuple(prompt_tags), geometry, audio_latents, self._device, keyframe_count)
+            if keyframe_count:
+                keyframes = self._prepare_keyframes(
+                    [tensor for _, _, tensor, _ in media_sources],
+                    geometry,
+                    video_scheduler,
+                    seed,
+                    layout.num_condition_video_rows,
+                    video.shape[-1],
+                )
+                video = torch.cat((keyframes, video), dim=1)
 
         conditioning = self._denoiser.prepare_conditioning(prompt_embed, layout)
         rainfusion_request = None
@@ -581,7 +645,7 @@ class MiniMaxH3Pipeline:
         rainfusion: "MinimaxH3RainfusionRequest | None",
     ) -> tuple[torch.Tensor, torch.Tensor]:
         layout = conditioning.layout
-        time_inputs = build_reference_step_layouts(layout, video_scheduler.timesteps, step_layouts, _KEYFRAME_NOISE_AUG)
+        time_inputs = build_step_layouts(layout, video_scheduler.timesteps, step_layouts, _KEYFRAME_NOISE_AUG)
         ref2va = self._task_type == "ref2va"
         with self._cache_request(cache_parameters, len(time_inputs)):
             for step, (times, timestep_indices) in enumerate(time_inputs):

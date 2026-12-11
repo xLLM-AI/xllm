@@ -214,6 +214,12 @@ ffprobe -v error -show_entries \
   -of json output.mp4
 ```
 
+使用 FL2VA 关键帧时，在 `input.media_sources` 中先传首帧，可再传一张尾帧。
+每项的 `name` 和 `modality` 都设为 `image`。使用 Base64 传输时，将
+`type` 设为 `base64`，并将编码后的图像数据填入 `base64` 字段。
+生成 prompt embedding 和 token tags 时，使用同一组图片和顺序。
+`--model_impl=python` 支持相同的请求格式。
+
 当前服务仅支持 batch 1 和 `num_videos_per_prompt=1`。分辨率和帧数会按模型要求
 对齐，对齐后时长需在 5～15 秒之间；上述请求生成 1344×768、124 帧、24 FPS 的音视频。
 其他任务、权重格式、精度和并行布局需单独验证。

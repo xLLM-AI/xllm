@@ -43,7 +43,7 @@ if TYPE_CHECKING:
     from xllm.python.dit.pipelines.minimax_h3 import _VideoGeometry
 
 AUDIO_CHANNELS = 2
-_ROPE_FRAME_SCALE = 5 / 3
+ROPE_FRAME_SCALE = 5 / 3
 
 _LaserAttention = Callable[[torch.Tensor, torch.Tensor, torch.Tensor, float], torch.Tensor]
 
@@ -158,7 +158,7 @@ def video_rope_time_positions(num_frames: int, origin: float, geometry: "_VideoG
     for frame in range(num_frames):
         positions.append(position)
         span = 1 if frame % geometry.latents_per_clip == 0 else geometry.temporal_ratio
-        increment = _ROPE_FRAME_SCALE * span
+        increment = ROPE_FRAME_SCALE * span
         position += increment
         duration += increment
     return torch.tensor(positions, dtype=torch.float64), duration
@@ -174,7 +174,7 @@ def fill_audio_rope_positions(
     positions[:, 2] = torch.stack((width_grid[0], width_grid[-1])).repeat_interleave(num_latents)
 
 
-def build_reference_step_layouts(
+def build_step_layouts(
     layout: PackedLayout,
     video_times: torch.Tensor,
     step_layouts: tuple[tuple[torch.Tensor, int], ...],
@@ -183,17 +183,16 @@ def build_reference_step_layouts(
     if layout.timestep_indices is not None:
         return tuple((times, layout.timestep_indices[mode]) for times, mode in step_layouts)
 
-    # Reference conditioning uses the video time for generated rows and fixed
-    # rules for reference rows. Only these three values can affect the layout.
+    # With media conditions, generated rows share the video timestep.
     video_times = video_times.to(device="cpu", dtype=torch.float32)
-    reference_video = video_times.clamp_min(min_video_timestep) if layout.num_condition_video_rows else video_times
-    reference_audio = torch.ones_like(video_times) if layout.num_condition_audio_rows else video_times
+    condition_video = video_times.clamp_min(min_video_timestep) if layout.num_condition_video_rows else video_times
+    condition_audio = torch.ones_like(video_times) if layout.num_condition_audio_rows else video_times
     row_kinds = torch.zeros_like(layout.tags)
     row_kinds[layout.video_indices[: layout.num_condition_video_rows]] = 1
     row_kinds[layout.audio_indices[: layout.num_condition_audio_rows]] = 2
     step_timesteps = [
         torch.unique(values, sorted=True, return_inverse=True)
-        for values in torch.stack((video_times, reference_video, reference_audio), dim=1)
+        for values in torch.stack((video_times, condition_video, condition_audio), dim=1)
     ]
     packed_times = torch.cat([times for times, _ in step_timesteps]).to(layout.tags.device)
     times_on_device = packed_times.split([times.numel() for times, _ in step_timesteps])
