@@ -26,17 +26,16 @@ from xllm.python.attention.csa_attention import (
     DsaAttentionBackend,
     _CompressedAttentionCacheMapping,
     _get_layer_cache_tensor,
-    _scatter_by_slot,
+    scatter_by_slot,
 )
 from xllm.python.attention.dsa_metadata import (
-    DSA_CACHE_SLIDING_WINDOW,
-    DSA_CACHE_TOKEN,
     READ_TABLE_LAYOUT_RING,
     DsaMetadata,
     DsaMetadataBuilder,
     build_deepseek_v41_cache_config,
     last_ring_writes,
 )
+from xllm.python.model_executor.forward_context import get_forward_context
 from xllm.python.models.deepseek_v41 import (
     V41_QUANT_ASCEND,
     V41_QUANT_NONE,
@@ -215,6 +214,9 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             sliding_window,
             n_layers,
         )
+        self._cache_mappings: list[tuple[int, _CompressedAttentionCacheMapping]] = [
+            _CompressedAttentionCacheMapping.from_layer_caches(caches) for caches in self.caches_info
+        ]
         self._builder = DsaMetadataBuilder(
             self.caches_info,
             self.group_infos,
@@ -273,7 +275,6 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             )
 
         self._kv_caches: list[Any] = []
-        self._metadata: Any | None = None
         self._v41_shared: CSA2SharedRuntime | None = None
 
     def reset_forward(self, metadata: AttentionMetadata) -> None:
@@ -287,7 +288,6 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             dsa.seq_lens.zero_()
             dsa.actual_seq_lengths_kv.zero_()
             dsa.kv_cu_seq_lens.zero_()
-            dsa.max_seqlen_kv.zero_()
             dsa.max_seq_len = 0
             dsa.start_pos.copy_(-dsa.seq_lens_q)
             for layer_slots in dsa.slot_mappings:
@@ -298,35 +298,12 @@ class Csa2AttentionBackend(DsaAttentionBackend):
     def _build_precomputed_metadata(self, compressed_metadata: DsaMetadata, metadata: AttentionMetadata) -> None:
         pass
 
-    def _resolve_cache_mapping(self, layer_id: int, compress_ratio: int) -> _CompressedAttentionCacheMapping:
-        mapping = _CompressedAttentionCacheMapping()
-        if layer_id < 0 or layer_id >= len(self.caches_info):
-            return mapping
-        token_indices: list[int] = []
-        swa_indices: list[int] = []
-        for cache_idx, ci in enumerate(self.caches_info[layer_id]):
-            if ci.cache_type == DSA_CACHE_TOKEN:
-                token_indices.append(cache_idx)
-            elif ci.cache_type == DSA_CACHE_SLIDING_WINDOW:
-                swa_indices.append(cache_idx)
-        if token_indices and compress_ratio > 0:
-            mapping.cmp_cache_idx = token_indices[0]
-        if len(token_indices) > 1:
-            mapping.index_cache_idx = token_indices[1]
-        if swa_indices:
-            mapping.ori_cache_idx = swa_indices[0]
-        if len(swa_indices) > 1:
-            mapping.kv_state_cache_idx = swa_indices[1]
-        if len(swa_indices) > 2:
-            mapping.score_state_cache_idx = swa_indices[2]
-        return mapping
-
     def swa_group_metadata(self, dsa: DsaMetadata | None) -> _SwaGroupMetadata | None:
         if dsa is None or not self._kv_caches:
             return None
-        mapping = self._resolve_cache_mapping(0, 0)
+        _, mapping = self._cache_mappings[0]
         layer_cache = self._kv_caches[0]
-        if layer_cache.swa is None or mapping.ori_cache_idx < 0:
+        if layer_cache.swa is None:
             return None
         slot_mapping = _get_layer_cache_tensor(dsa.slot_mappings, 0, mapping.ori_cache_idx)
         block_table = _get_layer_cache_tensor(dsa.block_tables, 0, mapping.ori_cache_idx)
@@ -345,14 +322,14 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         kv: torch.Tensor,
         layer: Any,
     ) -> torch.Tensor:
-        metadata = self._current_forward_metadata()
+        metadata = get_forward_context().metadata
         dsa = getattr(metadata, "dsa_metadata", None)
         if dsa is None:
             raise RuntimeError("DeepSeek-V4.1 requires prepared DSA metadata before attention")
         mode = layer.mode
-        layer_id = layer.layer_id
+        layer_id: int = layer.layer_id
         layer_cache = self._kv_caches[layer_id]
-        mapping = self._resolve_cache_mapping(layer_id, mode.compress_ratio)
+        _, mapping = self._cache_mappings[layer_id]
         ctx = layer._csa2_ctx
         if ctx is None:
             raise RuntimeError(f"DeepSeek-V4.1 layer {layer_id} ran without its CSA2 context")
@@ -376,12 +353,12 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             topk = None
         # Current-chunk KV is read directly; preserve the ring history until
         # all queries have consumed it, even when the chunk wraps the ring.
-        output = self._csa2_attention(q, kv, layer, dsa, q_lens, ctx_lens, topk, shared)
+        output = self._csa2_attention(q, kv, layer, dsa, topk, shared)
         swa_slot = _get_layer_cache_tensor(dsa.slot_mappings, layer_id, mapping.ori_cache_idx)
         if layer_cache.swa is not None and swa_slot is not None and swa_slot.numel() > 0:
             if not dsa.is_acl_graph:
                 swa_slot, kv = last_ring_writes(swa_slot, kv, slot_capacity=layer_cache.swa.numel() // kv.size(-1))
-            _scatter_by_slot(layer_cache.swa, swa_slot, kv)
+            scatter_by_slot(layer_cache.swa, swa_slot, kv)
         return output
 
     def _run_compressor(
@@ -470,8 +447,8 @@ class Csa2AttentionBackend(DsaAttentionBackend):
                     if not dsa.is_acl_graph:
                         park_slot, park_rows = last_ring_writes(park_slot, rows, slot_capacity=kv_state_flat.size(0))
                         park_kv, park_score = kv_seq[park_rows], score_seq[park_rows]
-                    _scatter_by_slot(kv_state_flat, park_slot, park_kv)
-                    _scatter_by_slot(score_state_flat, park_slot, park_score)
+                    scatter_by_slot(kv_state_flat, park_slot, park_kv)
+                    scatter_by_slot(score_state_flat, park_slot, park_score)
                 gate = member_score.softmax(dim=1)
                 pooled = (member_kv * gate).sum(dim=1)
                 # RMSNorm AFTER pooling, BEFORE RoPE.
@@ -509,7 +486,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
                         all_slot_seqs,
                         all_slot_mask,
                     )
-                    _scatter_by_slot(layer_cache.index, index_slots, index_k)
+                    scatter_by_slot(layer_cache.index, index_slots, index_k)
             rotated = apply_interleaved_rope(latent, all_starts, ctx.cos_sin_cache)
             rotated = fp4_act_qdq_e4m3_scale(rotated, 16)
             if layer_cache.key is not None:
@@ -520,7 +497,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
                     all_slot_seqs,
                     all_slot_mask,
                 )
-                _scatter_by_slot(layer_cache.key, key_slots, rotated)
+                scatter_by_slot(layer_cache.key, key_slots, rotated)
         shared.key_cache = layer_cache.key
         shared.key_block_table = key_block_table
         shared.index_cache = layer_cache.index
@@ -641,20 +618,20 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         kv: torch.Tensor,
         layer: Any,
         dsa: DsaMetadata,
-        q_lens: list[int],
-        ctx_lens: torch.Tensor,
         topk: torch.Tensor | None,
         shared: CSA2SharedRuntime,
     ) -> torch.Tensor:
+        q_lens = dsa.seq_lens_q_host
+        ctx_lens = dsa.seq_lens
         mode = layer.mode
-        layer_id = layer.layer_id
+        layer_id: int = layer.layer_id
         ratio = mode.compress_ratio
         head_dim = q.size(-1)
         scale = head_dim**-0.5
         # An absent sink must add zero to the normalizer, not exp(0).
         sinks = layer.attn_sink.to(torch.float32) if getattr(layer, "attn_sink_loaded", False) else None
         layer_cache = self._kv_caches[layer_id]
-        mapping = self._resolve_cache_mapping(layer_id, ratio)
+        _, mapping = self._cache_mappings[layer_id]
         swa_flat = layer_cache.swa.view(-1, head_dim) if layer_cache.swa is not None else None
         swa_bt = _get_layer_cache_tensor(dsa.block_tables, layer_id, mapping.ori_cache_idx)
         swa_bs = layer_cache.swa.size(1) if layer_cache.swa is not None else self.sliding_window

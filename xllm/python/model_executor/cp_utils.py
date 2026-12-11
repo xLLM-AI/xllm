@@ -45,11 +45,40 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from operator import index
+from typing import TYPE_CHECKING, cast
 
 import torch
 from xllm_kernel.ops.attention.cp import build_cp_context as _build_cp_indices
 
 from xllm.python import distributed
+
+if TYPE_CHECKING:
+    from xllm.python.attention.backend import AttentionMetadata
+
+
+def cp_host_seq_lens(
+    metadata: AttentionMetadata,
+    *,
+    include_prefix: bool,
+) -> tuple[list[int], list[int]] | None:
+    """Per-sequence query and KV lengths for the packed prefill batch.
+
+    Read the host-side, non-cumulative lengths without a D2H copy. MLA chunked
+    prefill keeps the full KV length so its cached prefix is visible; non-MLA
+    CP preserves the existing query-only contract by using the query length for
+    both values. Returns None when a required field is absent.
+    """
+    q_lens = metadata.q_seq_lens_host
+    kv_lens = metadata.kv_seq_lens_host if include_prefix else q_lens
+    if q_lens is None or kv_lens is None:
+        return None
+    vectors = (("query", q_lens), ("KV", kv_lens)) if include_prefix else (("query", q_lens),)
+    for name, lengths in vectors:
+        if lengths.device.type != "cpu" or lengths.ndim != 1 or lengths.dtype not in (torch.int32, torch.int64):
+            message = f"CP {name} host lengths must be a CPU int32/int64 vector"
+            raise ValueError(message)
+    query = cast("list[int]", q_lens.tolist())  # pyright: ignore[reportUnknownMemberType]
+    return query, cast("list[int]", kv_lens.tolist()) if include_prefix else query  # pyright: ignore[reportUnknownMemberType]
 
 
 @dataclass(frozen=True)

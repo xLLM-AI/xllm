@@ -17,7 +17,7 @@ from __future__ import annotations
 import torch
 
 from xllm.python.attention.backend import AttentionMetadata
-from xllm.python.model_executor.cp_utils import build_cp_context
+from xllm.python.model_executor.cp_utils import build_cp_context, cp_host_seq_lens
 from xllm.python.model_executor.forward_context import (
     EplbRuntimeState,
     ForwardContext,
@@ -27,28 +27,6 @@ from xllm.python.model_executor.forward_context import (
 )
 from xllm.python.model_executor.input_batch import InputBatch
 from xllm.python.model_executor.runners.base import BaseRunner, ModelExecutionOutput
-
-
-def _per_seq_lens_from_metadata(
-    metadata: AttentionMetadata,
-    *,
-    include_prefix: bool,
-) -> tuple[list[int], list[int]] | None:
-    """Per-sequence query and KV lengths for the packed prefill batch.
-
-    Read the host-side, non-cumulative lengths without a D2H copy. MLA chunked
-    prefill keeps the full KV length so its cached prefix is visible; non-MLA
-    CP preserves the existing query-only contract by using the query length for
-    both values. Returns None when a required field is absent.
-    """
-    q_lens = metadata.q_seq_lens_host
-    kv_lens = metadata.kv_seq_lens_host if include_prefix else q_lens
-    if q_lens is None or kv_lens is None:
-        return None
-    for name, lengths in (("query", q_lens), ("KV", kv_lens)):
-        if lengths.device.type != "cpu" or lengths.ndim != 1 or lengths.dtype not in (torch.int32, torch.int64):
-            raise ValueError(f"CP {name} host lengths must be a CPU int32/int64 vector")
-    return q_lens.tolist(), kv_lens.tolist()
 
 
 class EagerRunner(BaseRunner):
@@ -80,7 +58,7 @@ class EagerRunner(BaseRunner):
         if use_cp_context and is_mla and metadata.is_mixed:
             raise NotImplementedError("Python Context-Parallel does not support mixed batches")
         if use_cp_context:
-            seq_lens = _per_seq_lens_from_metadata(
+            seq_lens = cp_host_seq_lens(
                 metadata,
                 include_prefix=is_mla,
             )

@@ -13,6 +13,7 @@
 # limitations under the License.
 
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import MagicMock
 
 import pytest
@@ -26,10 +27,10 @@ from xllm.python.models.deepseek_v4_dspark import (
 )
 
 
-@pytest.mark.parametrize("record_result", [True, False])
+@pytest.mark.parametrize("stop_after", [None, 1])
 def test_dspark_context_kv_writes_real_decoder_layer_cache(
     monkeypatch: pytest.MonkeyPatch,
-    record_result: bool,
+    stop_after: int | None,
 ) -> None:
     config = DeepseekV4DSparkConfig.from_dict(
         {
@@ -43,44 +44,51 @@ def test_dspark_context_kv_writes_real_decoder_layer_cache(
             "o_groups": 1,
             "max_position_embeddings": 8,
             "moe_intermediate_size": 4,
-            "first_k_dense_replace": 2,
+            "first_k_dense_replace": 3,
             "model_type": "deepseek_v4_dspark",
-            "n_layers": 1,
+            "n_layers": 3,
             "dspark_markov_rank": 4,
             "dtype": torch.float32,
         },
         {},
     )
     model = DeepseekV4DSparkModel(config, torch.device("cpu"))
-    main_proj = torch.nn.Linear(4, 4, bias=False)
-    main_proj.weight.data.copy_(torch.eye(4))
+    main_proj = torch.nn.Linear(12, 4, bias=False)
+    main_proj.weight.data.zero_()
+    main_proj.weight.data[:, :4].copy_(torch.eye(4))
     model.add_module("main_proj", main_proj)
     model.main_norm = torch.nn.Identity()
-    attention = model.layers[0].self_attn
-    attention.kv_proj = torch.nn.Linear(4, 4, bias=False)
-    attention.kv_proj.weight.data.copy_(torch.eye(4))
-    attention.kv_a_layernorm = torch.nn.Identity()
+    for layer_id, layer in enumerate(model.layers):
+        attention = cast("deepseek_v4.DeepseekV4DecoderLayer", layer).self_attn
+        kv_proj = torch.nn.Linear(4, 4, bias=False)
+        kv_proj.weight.data.copy_((layer_id + 1) * torch.eye(4))
+        monkeypatch.setattr(attention, "kv_proj", kv_proj)
+        monkeypatch.setattr(attention, "kv_a_layernorm", torch.nn.Identity())
     monkeypatch.setattr(
         deepseek_v4.kernels,
         "npu_inplace_partial_rotary_mul",
         lambda *_args, **_kwargs: None,
         raising=False,
     )
-    target_hidden = torch.arange(12, dtype=torch.float32).reshape(3, 4)
-    swa_cache = torch.zeros((1, 8, 1, 4), dtype=torch.float32)
-    synchronizer = SimpleNamespace(record_event=MagicMock(return_value=record_result))
+    target_hidden = torch.arange(36, dtype=torch.float32).reshape(3, 12)
+    caches = [LayerCache(key=None, value=None, swa=torch.zeros((1, 8, 1, 4))) for _ in model.layers]
+    synchronizer = SimpleNamespace(record_event=MagicMock(side_effect=lambda layer_id: layer_id != stop_after))
 
     projected = model.write_context_kv(
         target_hidden,
         torch.arange(3),
         torch.tensor([1, 3, 5]),
-        [LayerCache(key=None, value=None, swa=swa_cache)],
+        caches,
         synchronizer,
     )
 
-    if record_result:
-        torch.testing.assert_close(projected, target_hidden)
+    if stop_after is None:
+        torch.testing.assert_close(projected, target_hidden[:, :4])
     else:
         assert projected is None
-    torch.testing.assert_close(swa_cache.view(-1, 4)[[1, 3, 5]], target_hidden)
-    synchronizer.record_event.assert_called_once_with(0)
+    writes = len(caches) if stop_after is None else stop_after + 1
+    assert [call.args[0] for call in synchronizer.record_event.call_args_list] == list(range(writes))
+    for layer_id, cache in enumerate(caches):
+        expected = target_hidden[:, :4] * (layer_id + 1) if layer_id < writes else torch.zeros((3, 4))
+        assert cache.swa is not None
+        torch.testing.assert_close(cache.swa.view(-1, 4)[[1, 3, 5]], expected)

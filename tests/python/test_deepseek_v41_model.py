@@ -28,6 +28,7 @@ import torch
 from tests.python._engram_reference import _tiny_engram_hash_state
 from tests.python.model_config_test_utils import split_parallel_config
 from xllm.python import distributed
+from xllm.python.attention import csa2_attention as csa2_attention_module
 from xllm.python.attention.backend import LayerCache
 from xllm.python.attention.csa2_attention import (
     Csa2AttentionBackend,
@@ -1072,7 +1073,7 @@ def test_compressor_math() -> None:
     layer_caches = _allocate_v41_layer_caches(cfg, n_seqs=1, dtype=torch.float32)
     backend.bind_kv_caches(layer_caches)
     layer = model.layers[2].self_attn
-    mapping = backend._resolve_cache_mapping(2, layer.mode.compress_ratio)
+    _, mapping = backend._cache_mappings[2]
     cos_sin = model.compress_rotary.cos_sin_cache
 
     def build_dsa(kv_len: int, q_len: int, start: int) -> DsaMetadata:
@@ -1150,7 +1151,7 @@ def test_compressor_math() -> None:
     assert (key_cache[0, 6 // 2 :] == 0).all()
 
     layer4 = model.layers[4].self_attn
-    mapping4 = backend._resolve_cache_mapping(4, layer4.mode.compress_ratio)
+    _, mapping4 = backend._cache_mappings[4]
     x = torch.randn(5, cfg.hidden_size)
     ctx = Csa2LayerContext(
         x=x,
@@ -1734,7 +1735,11 @@ def test_swa_cached_long_chunk_preserves_history(monkeypatch: pytest.MonkeyPatch
         is_prefill=False,
         is_chunked_prefill=True,
     )
-    monkeypatch.setattr(backend, "_current_forward_metadata", lambda: SimpleNamespace(dsa_metadata=dsa))
+    monkeypatch.setattr(
+        csa2_attention_module,
+        "get_forward_context",
+        lambda: SimpleNamespace(metadata=SimpleNamespace(dsa_metadata=dsa)),
+    )
     layer = SimpleNamespace(
         layer_id=0,
         mode=CSA2LayerPlan.build(
@@ -1777,7 +1782,11 @@ def test_csa2_sink_normalizer_follows_loaded_flag(monkeypatch: pytest.MonkeyPatc
         is_prefill=False,
         is_chunked_prefill=True,
     )
-    monkeypatch.setattr(backend, "_current_forward_metadata", lambda: SimpleNamespace(dsa_metadata=dsa))
+    monkeypatch.setattr(
+        csa2_attention_module,
+        "get_forward_context",
+        lambda: SimpleNamespace(metadata=SimpleNamespace(dsa_metadata=dsa)),
+    )
     sink = torch.linspace(-1.0, 1.0, cfg.n_heads)
     layer = SimpleNamespace(
         layer_id=0,
@@ -1806,7 +1815,7 @@ def test_compressor_cached_long_chunk_preserves_partial_group() -> None:
     cfg, model = lm.cfg, lm.model
     backend, caches = _make_bound_csa2_backend(cfg)
     layer = model.layers[2].self_attn
-    mapping = backend._resolve_cache_mapping(2, layer.mode.compress_ratio)
+    _, mapping = backend._cache_mappings[2]
     cos_sin = model.compress_rotary.cos_sin_cache
     shared = CSA2SharedRuntime()
 
@@ -1960,7 +1969,7 @@ def test_compressor_mixed_padding_preserves_live_rows(ctx_lens: list[int]) -> No
     caches = _allocate_v41_layer_caches(cfg, n_seqs=2, dtype=torch.float32)
     backend.bind_kv_caches(caches)
     layer = lm.model.layers[2].self_attn
-    mapping = backend._resolve_cache_mapping(2, layer.mode.compress_ratio)
+    _, mapping = backend._cache_mappings[2]
     positions = torch.tensor([max(length - 1, 0) for length in ctx_lens])
     dsa = backend._builder.build(
         multi_block_tables=[
@@ -2140,7 +2149,11 @@ def test_swa_first_prefill_ignores_unwritten_cache_rows(monkeypatch: pytest.Monk
         is_prefill=True,
         is_chunked_prefill=False,
     )
-    monkeypatch.setattr(backend, "_current_forward_metadata", lambda: SimpleNamespace(dsa_metadata=dsa))
+    monkeypatch.setattr(
+        csa2_attention_module,
+        "get_forward_context",
+        lambda: SimpleNamespace(metadata=SimpleNamespace(dsa_metadata=dsa)),
+    )
     layer = SimpleNamespace(
         layer_id=0,
         mode=CSA2LayerPlan.build(
@@ -2193,8 +2206,6 @@ def test_compressed_attention_ignores_uncommitted_capacity(poison: float) -> Non
         torch.ones(length, cfg.head_dim),
         layer,
         dsa,
-        [length],
-        torch.tensor([length], dtype=torch.int32),
         topk,
         shared,
     )
@@ -2237,7 +2248,11 @@ def test_empty_dp_attention_has_no_history_or_cache_writes(
     for layer_slots in dsa.slot_mappings:
         for slots in layer_slots:
             assert torch.all(slots == -1)
-    monkeypatch.setattr(backend, "_current_forward_metadata", lambda: SimpleNamespace(dsa_metadata=dsa))
+    monkeypatch.setattr(
+        csa2_attention_module,
+        "get_forward_context",
+        lambda: SimpleNamespace(metadata=SimpleNamespace(dsa_metadata=dsa)),
+    )
     layer = SimpleNamespace(
         layer_id=0,
         mode=CSA2LayerPlan.build(

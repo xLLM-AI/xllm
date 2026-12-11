@@ -19,13 +19,15 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import partial
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 
 from xllm.python import distributed
+from xllm.python.attention.csa_attention import scatter_by_slot
 from xllm.python.layers.layernorm import RMSNorm
 from xllm.python.layers.qlinear import QLinear
+from xllm.python.layers.rotary_embedding import expand_half_rope_cos_sin
 from xllm.python.model_executor.forward_context import LayerSynchronizer
 from xllm.python.model_loader import StateDictLike, W8A8WeightLoader
 from xllm.python.model_loader.module_loaders import load_w8a8_dynamic_projection
@@ -33,7 +35,6 @@ from xllm.python.models.deepseek_v4 import (
     DeepseekV4Config,
     DeepseekV4ForCausalLM,
     DeepseekV4Model,
-    _expand_half_rope_cos_sin,
     _find_checkpoint_prefix,
     _require_checkpoint_key,
     _require_tensor,
@@ -42,6 +43,7 @@ from xllm.python.models.dspark import DSparkForCausalLMBase
 
 if TYPE_CHECKING:
     from xllm.python.attention.backend import LayerCache
+    from xllm.python.models.deepseek_v4 import DeepseekV4DecoderLayer
 
 
 class _DSparkQuantAwareLinear(QLinear):
@@ -119,23 +121,26 @@ class DeepseekV4DSparkModel(DeepseekV4Model):
         if len(kv_caches) != len(self.layers):
             raise ValueError("DeepSeek-V4 DSpark cache/layer count mismatch")
         expected_width = self.main_proj.in_features
-        if target_hidden.size(-1) != expected_width:
-            raise ValueError(f"DeepSeek-V4 DSpark target hidden width must be {expected_width}")
+        if target_hidden.shape[1:] != (expected_width,):
+            message = f"DeepSeek-V4 DSpark expects target hidden states of shape [tokens, {expected_width}]"
+            raise ValueError(message)
+        if positions.numel() != target_hidden.size(0) or cache_slots.numel() != target_hidden.size(0):
+            message = "DeepSeek-V4 DSpark position and cache slot counts must match target tokens"
+            raise ValueError(message)
+        swa_caches: list[torch.Tensor] = []
+        for layer_id, layer_cache in enumerate(kv_caches):
+            if layer_cache.swa is None:
+                message = f"DeepSeek-V4 DSpark SWA cache is missing for layer {layer_id}"
+                raise RuntimeError(message)
+            swa_caches.append(layer_cache.swa)
 
-        projected = self.main_norm(self.main_proj(target_hidden))
         positions = positions.to(torch.int64).contiguous()
         cos_sin = self.rotary.cos_sin_cache.index_select(0, positions)
-        cos, sin = _expand_half_rope_cos_sin(cos_sin)
-        for layer_id, (layer, layer_cache) in enumerate(zip(self.layers, kv_caches)):
-            if layer_cache.swa is None:
-                raise RuntimeError(f"DeepSeek-V4 DSpark SWA cache is missing for layer {layer_id}")
-            layer.write_context_kv(
-                projected,
-                cos,
-                sin,
-                cache_slots,
-                layer_cache.swa,
-            )
+        cos, sin = expand_half_rope_cos_sin(cos_sin)
+        projected = self.main_norm(self.main_proj(target_hidden))
+        for layer_id, (layer, swa_cache) in enumerate(zip(self.layers, swa_caches, strict=False)):
+            attention = cast("DeepseekV4DecoderLayer", layer).self_attn
+            scatter_by_slot(swa_cache, cache_slots, attention.project_kv(projected, cos, sin))
             if layer_synchronizer is not None and not layer_synchronizer.record_event(layer_id):
                 return None
         return projected

@@ -92,11 +92,6 @@ def test_mtp_fuses_target_hidden_layouts(
     torch.testing.assert_close(fused, expected)
 
 
-def test_mtp_rejects_unknown_hidden_width() -> None:
-    with pytest.raises(ValueError, match=r"hc_mult \* hidden_size \(4\), but got 3"):
-        _fusion_layer()._fuse_hidden_states(torch.ones(1, 2), torch.ones(1, 3))
-
-
 def test_target_and_mtp_hc_merge_match_independent_reference() -> None:
     cfg = SimpleNamespace(rms_norm_eps=1e-6, hc_eps=1e-6)
     hidden = torch.arange(24, dtype=torch.bfloat16).reshape(2, 3, 4)
@@ -129,19 +124,6 @@ def test_target_and_mtp_hc_merge_match_independent_reference() -> None:
     torch.testing.assert_close(draft._merge_hc_hidden(hidden), expected)
 
 
-def test_mtp_dummy_embedding_matches_target_hidden_width() -> None:
-    model = DeepseekV4MtpModel.__new__(DeepseekV4MtpModel)
-    nn.Module.__init__(model)
-    model.cfg = SimpleNamespace(hc_mult=2, hidden_size=3)
-    model.norm = SimpleNamespace(weight=torch.empty(3, dtype=torch.float32))
-
-    embedding = model.make_dummy_input_embedding(torch.tensor([1, 2], dtype=torch.int32))
-
-    assert tuple(embedding.shape) == (2, 6)
-    assert embedding.dtype == torch.float32
-    assert torch.count_nonzero(embedding) == 0
-
-
 def test_mtp_forward_uses_dummy_flag_from_graph_metadata() -> None:
     class Embedding(nn.Module):
         def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
@@ -152,11 +134,9 @@ def test_mtp_forward_uses_dummy_flag_from_graph_metadata() -> None:
             self,
             inputs_embeds: torch.Tensor,
             previous_hidden_states: torch.Tensor,
-            positions: torch.Tensor,
-            cos_sin_cache: torch.Tensor,
             input_ids: torch.Tensor | None = None,
         ) -> tuple[torch.Tensor, torch.Tensor]:
-            del positions, cos_sin_cache, input_ids
+            del input_ids
             assert torch.count_nonzero(previous_hidden_states) == 0
             return inputs_embeds, previous_hidden_states.reshape(-1, 2, 2)
 
@@ -188,23 +168,19 @@ def test_mtp_forward_uses_dummy_flag_from_graph_metadata() -> None:
     model.compress_rotary = model.rotary
     metadata = StaticGraphAttentionMetadata(
         slot_mapping=torch.zeros(1, dtype=torch.int32),
-        paged_kv_indptr=torch.zeros(2, dtype=torch.int32),
-        paged_kv_indices=torch.zeros(1, dtype=torch.int32),
-        paged_kv_last_page_len=torch.ones(1, dtype=torch.int32),
         is_dummy=True,
     )
     backend = SimpleNamespace(
         reset_forward=lambda _metadata: None,
         prepare_dsa_metadata_for_forward=lambda _metadata: None,
-        select_dsa_layer_rope=lambda *_args: None,
     )
 
+    input_ids = torch.tensor([1], dtype=torch.int32)
+    positions = torch.tensor([0], dtype=torch.int32)
     with forward_context(ForwardContext(backend, torch.device("cpu"), metadata, [])):
-        hidden, aux_hidden = model(
-            torch.tensor([1], dtype=torch.int32),
-            torch.tensor([0], dtype=torch.int32),
-            None,
-        )
+        with pytest.raises(ValueError, match="input hidden size"):
+            model(input_ids, positions, torch.empty(1, 3))
+        hidden, aux_hidden = model(input_ids, positions)
 
     assert hidden.shape == (1, 2)
     assert aux_hidden.shape == (1, 4)
