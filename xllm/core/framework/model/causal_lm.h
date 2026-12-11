@@ -307,18 +307,6 @@ class CausalLMImpl : public CausalLM {
     }
   }
 
-  DFlash2CandidateOutput dflash2_candidates(
-      const torch::Tensor& hidden_states,
-      const torch::Tensor& unary_logits,
-      const torch::Tensor& anchor_token_ids) override {
-    if constexpr (detail::has_dflash2_candidates<ModelType>::value) {
-      return model_->dflash2_candidates(
-          hidden_states, unary_logits, anchor_token_ids);
-    }
-    return CausalLM::dflash2_candidates(
-        hidden_states, unary_logits, anchor_token_ids);
-  }
-
   torch::Tensor dspark_markov_bias(
       const torch::Tensor& previous_token_ids) override {
     if constexpr (detail::has_dspark_markov_bias<ModelType>::value) {
