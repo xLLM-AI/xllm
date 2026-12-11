@@ -26,6 +26,7 @@ limitations under the License.
 
 #if defined(USE_NPU)
 #include "acl/acl.h"
+#include "torch_npu/csrc/core/NPUStorageImpl.h"
 #include "torch_npu/csrc/core/npu/NPUCachingAllocator.h"
 #include "torch_npu/csrc/core/npu/NPUFunctions.h"
 #elif defined(USE_MLU)
@@ -39,6 +40,8 @@ limitations under the License.
 #include <numeric>
 #include <optional>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -395,6 +398,10 @@ void WorkerImpl::allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
 
   allocate_kv_caches(kv_caches_, kv_cache_shape, create_options);
   init_hierarchy_kv_transfer(kv_cache_shape, create_options);
+  if (release_model_after_kv_init_) {
+    release_model();
+    release_model_after_kv_init_ = false;
+  }
 }
 
 bool WorkerImpl::allocate_kv_cache(const KVCacheShape& kv_cache_shape) {
@@ -1084,6 +1091,17 @@ folly::SemiFuture<bool> WorkerImpl::init_model_async(
 }
 
 bool WorkerImpl::virtual_memory_sleep(MasterStatus master_status) {
+  if (uses_tensor_weight_storage_) {
+    if (master_status == MasterStatus::LIGHT_SLEEP) {
+      sleeping_model_loader_ =
+          ModelLoader::create(context_.get_model_path(), options_.backend());
+      sleeping_model_loader_->get_state_dicts();
+    } else {
+      sleeping_model_loader_.reset();
+    }
+    release_model();
+    return true;
+  }
   // The memory for kvcache and model weights from hbm is released by the
   // virtual memory manager;
   if (master_status == MasterStatus::LIGHT_SLEEP) {
@@ -1200,6 +1218,15 @@ bool WorkerImpl::stop_profile() {
 
 bool WorkerImpl::wakeup(const WakeupOptions& options) {
   return residency_state_.wakeup(options, [this, &options]() {
+    if (uses_tensor_weight_storage_) {
+      CHECK(init_model(context_));
+      if (!options.remote_addrs.empty()) {
+        // Establish the model's post-load parameter layout before copying a
+        // peer's packed weight region into it.
+        load_model(
+            ModelLoader::create(context_.get_model_path(), options_.backend()));
+      }
+    }
     if (!options.remote_addrs.empty()) {
 #if defined(USE_NPU)
       return wakeup_from_remote_weights(options);
@@ -1209,7 +1236,12 @@ bool WorkerImpl::wakeup(const WakeupOptions& options) {
 #endif
     }
 
-    if (options.master_status == MasterStatus::LIGHT_SLEEP) {
+    if (uses_tensor_weight_storage_) {
+      load_model(sleeping_model_loader_ != nullptr
+                     ? std::move(sleeping_model_loader_)
+                     : ModelLoader::create(context_.get_model_path(),
+                                           options_.backend()));
+    } else if (options.master_status == MasterStatus::LIGHT_SLEEP) {
       model_->reload_model_weights();
     } else if (options.master_status == MasterStatus::DEEP_SLEEP) {
       load_model(
@@ -1270,7 +1302,9 @@ bool WorkerImpl::wakeup_from_remote_weights(const WakeupOptions& options) {
     }
   }
 
-  model_->reload_model_weights_from_device();
+  if (!uses_tensor_weight_storage_) {
+    model_->reload_model_weights_from_device();
+  }
   return true;
 }
 #endif
@@ -1369,6 +1403,13 @@ bool WorkerImpl::init_model_impl(const std::string& model_weights_path,
     return false;
   }
 
+  uses_tensor_weight_storage_ =
+      options_.backend() == "vlm" &&
+      LoadConfig::get_instance().enable_vmm_weights() &&
+      model_->supports_tensor_weight_storage();
+  release_model_after_kv_init_ =
+      uses_tensor_weight_storage_ && master_status != MasterStatus::WAKEUP;
+
   if (tokenizer_) {
     if (ensure_json_object_grammar(/*reasoning_enabled=*/false) == nullptr) {
       LOG(WARNING) << "JSON object grammar warmup failed; will retry lazily";
@@ -1393,7 +1434,12 @@ bool WorkerImpl::init_model_impl(const std::string& model_weights_path,
     if (master_status == MasterStatus::WAKEUP) {
       this->load_model(std::move(model_loader));
     } else if (master_status == MasterStatus::LIGHT_SLEEP) {
-      this->lazy_load_model(std::move(model_loader));
+      if (uses_tensor_weight_storage_) {
+        sleeping_model_loader_ = std::move(model_loader);
+        sleeping_model_loader_->get_state_dicts();
+      } else {
+        this->lazy_load_model(std::move(model_loader));
+      }
     }
   }
 
@@ -1482,10 +1528,72 @@ torch::Tensor WorkerImpl::select_hidden_states_for_embedding(
   return model_output.aux_hidden_states;
 }
 
+void WorkerImpl::release_model() {
+  model_executor_.reset();
+  eplb_executor_.reset();
+  model_.reset();
+}
+
+void WorkerImpl::bind_tensor_weight_storage() {
+#if defined(USE_NPU)
+  torch::NoGradGuard no_grad;
+  std::unordered_map<void*, torch::Tensor> allocations;
+  const auto parameters = model_->weight_parameters();
+  allocations.reserve(parameters.size());
+  std::unordered_set<const void*> bound_parameters;
+  bound_parameters.reserve(parameters.size());
+  size_t total_bytes = 0;
+  for (auto parameter : parameters) {
+    if (parameter.numel() == 0 ||
+        !bound_parameters.insert(parameter.unsafeGetTensorImpl()).second) {
+      continue;
+    }
+    CHECK(parameter.is_contiguous())
+        << "Virtual weight memory requires contiguous model parameters.";
+    void* source = parameter.data_ptr();
+    auto [entry, inserted] = allocations.try_emplace(source);
+    if (inserted) {
+      constexpr size_t kWeightAlignment = 512;
+      const size_t bytes = parameter.storage().nbytes();
+      total_bytes += bytes;
+      const size_t aligned_bytes =
+          (bytes + kWeightAlignment - 1) / kWeightAlignment * kWeightAlignment;
+      void* destination = nullptr;
+      CHECK(WorkerMemoryResources::get_instance().allocate_weight(
+          options_.model_id(), destination, aligned_bytes));
+      // Preserve packed NPU formats, including padding in the storage size.
+      auto storage = get_tensor_from_blob(
+          {static_cast<int64_t>(bytes / parameter.element_size())},
+          parameter.scalar_type(),
+          destination,
+          parameter.device());
+      entry->second =
+          storage.as_strided(parameter.sizes(), parameter.strides());
+      auto* target_storage = static_cast<torch_npu::NPUStorageImpl*>(
+          entry->second.storage().unsafeGetStorageImpl());
+      const auto* source_storage = static_cast<torch_npu::NPUStorageImpl*>(
+          parameter.storage().unsafeGetStorageImpl());
+      target_storage->npu_desc_ = source_storage->npu_desc_;
+      entry->second.copy_(parameter);
+    }
+    CHECK_EQ(parameter.sizes(), entry->second.sizes())
+        << "Aliased virtual weights must have the same shape.";
+    parameter.set_data(entry->second);
+  }
+  CHECK_EQ(device_.synchronize_default_stream(), 0);
+  LOG(INFO) << "Bound model parameters to virtual weight storage: model="
+            << options_.model_id() << ", tensors=" << allocations.size()
+            << ", bytes=" << total_bytes;
+#endif
+}
+
 void WorkerImpl::load_model(std::unique_ptr<ModelLoader> loader) {
   CHECK(model_ != nullptr) << "Model is not initialized.";
 
   model_->load_model(std::move(loader));
+  if (uses_tensor_weight_storage_) {
+    bind_tensor_weight_storage();
+  }
 }
 
 void WorkerImpl::lazy_load_model(std::unique_ptr<ModelLoader> loader) {

@@ -22,7 +22,6 @@ limitations under the License.
 
 #include "api_service.h"
 #include "api_service/serving_mode.h"
-#include "core/common/global_flags.h"
 #include "core/distributed_runtime/dit_master.h"
 #include "core/distributed_runtime/llm_master.h"
 #include "core/distributed_runtime/vlm_master.h"
@@ -55,16 +54,6 @@ void ServiceImplFactory::create(
              llm_master, models, self->master_manager_);
          self->chat_service_impl_ = std::make_unique<ChatServiceImpl>(
              llm_master, models, self->master_manager_);
-         self->embedding_service_impl_ = std::make_unique<EmbeddingServiceImpl>(
-             llm_master, models, self->master_manager_);
-         if (::xllm::ModelConfig::get_instance().enable_qwen3_reranker()) {
-           self->rerank_service_impl_ =
-               std::make_unique<Qwen3RerankServiceImpl>(
-                   llm_master, models, self->master_manager_);
-         } else {
-           self->rerank_service_impl_ = std::make_unique<RerankServiceImpl>(
-               llm_master, models, self->master_manager_);
-         }
        }},
       {static_cast<int8_t>(ServingMode::VLM),
        [](APIService* self,
@@ -116,6 +105,23 @@ void ServiceImplFactory::create(
   } else {
     LOG(FATAL) << "Unsupported serving mode for backend: "
                << master->options().backend();
+  }
+
+  if (mode == ServingMode::LLM ||
+      (mode == ServingMode::VLM &&
+       ModelConfig::is_python_model_impl(
+           ModelConfig::get_instance().model_impl()))) {
+    if (mode == ServingMode::LLM || master->options().task_type() == "embed") {
+      service->embedding_service_impl_ = std::make_unique<EmbeddingServiceImpl>(
+          master, model_names, service->master_manager_);
+    }
+    if (ModelConfig::get_instance().enable_qwen3_reranker()) {
+      service->rerank_service_impl_ = std::make_unique<Qwen3RerankServiceImpl>(
+          master, model_names, service->master_manager_);
+    } else {
+      service->rerank_service_impl_ = std::make_unique<RerankServiceImpl>(
+          master, model_names, service->master_manager_);
+    }
   }
 
   CHECK_EQ(model_names.size(), model_repository_names.size())

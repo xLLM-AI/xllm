@@ -46,8 +46,8 @@ std::unique_ptr<Master> create_master(const std::string& backend,
   return nullptr;
 }
 
-std::unique_ptr<LLMMaster> fork_llm_master(LLMMaster* master,
-                                           const Options& options) {
+std::unique_ptr<Master> fork_generation_master(const Master& master,
+                                               const Options& options) {
   // Forked models share virtual weight storage.
   if (!LoadConfig::get_instance().enable_vmm_weights()) {
     LOG(WARNING) << "fork_master requires --enable_vmm_weights=true";
@@ -55,9 +55,7 @@ std::unique_ptr<LLMMaster> fork_llm_master(LLMMaster* master,
   }
 
   static std::atomic<int64_t> server_idx{1};
-  CHECK(master != nullptr);
-
-  Options new_options = master->options();
+  Options new_options = master.options();
 
   if (!options.model_id().empty()) {
     new_options.model_id() = options.model_id();
@@ -75,7 +73,7 @@ std::unique_ptr<LLMMaster> fork_llm_master(LLMMaster* master,
   if (options.dp_size() > 0 && new_options.dp_size() >= options.dp_size()) {
     new_options.dp_size() = options.dp_size();
   }
-  auto new_master = std::make_unique<LLMMaster>(new_options);
+  auto new_master = create_master(new_options.backend(), new_options);
   new_master->run();
   return new_master;
 }

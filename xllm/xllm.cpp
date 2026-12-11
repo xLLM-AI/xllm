@@ -342,8 +342,10 @@ void validate_config(const std::string& model_type) {
 #endif
 
 #if defined(USE_NPU)
-  CHECK(!load_config.enable_vmm_weights() || model_config.backend() == "llm")
-      << "Weight VMM currently requires --backend=llm.";
+  CHECK(!load_config.enable_vmm_weights() || model_config.backend() == "llm" ||
+        (model_config.backend() == "vlm" &&
+         ModelConfig::is_python_model_impl(model_config.model_impl())))
+      << "Weight VMM requires the LLM backend or Python VLM models.";
   CHECK(!load_config.enable_vmm_weights() ||
         kv_cache_config.enable_vmm_kvcache() || kv_cache_config.vmm_elastic())
       << "Weight-only VMM requires --vmm_elastic=true so ordinary KV cache "

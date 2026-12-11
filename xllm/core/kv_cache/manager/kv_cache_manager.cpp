@@ -773,6 +773,18 @@ size_t KVCacheManager::admission_capacity(int32_t dp_rank) const {
 
 int32_t KVCacheManager::block_size() const { return options_.block_size(); }
 
+bool KVCacheManager::evict_device_prefix_cache() {
+  bool cleared = true;
+  for (size_t rank = 0; rank < device_blocks_->size(); ++rank) {
+    for (const auto& [id, entry] :
+         device_blocks_->at(rank).partition_entries()) {
+      entry.leaf->evict_prefix_cache(entry.leaf->num_blocks_in_prefix_cache());
+      cleared = entry.leaf->num_blocks_in_prefix_cache() == 0 && cleared;
+    }
+  }
+  return cleared;
+}
+
 std::vector<size_t> KVCacheManager::num_blocks_in_prefix_cache() const {
   std::vector<size_t> num_blocks_in_prefix_cache(device_blocks_->size());
   if (!options_.enable_prefix_cache()) {

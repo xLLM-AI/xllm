@@ -615,6 +615,39 @@ bool allocate_with_host_cache_budget(KVCacheManager* pool,
   return pool->allocate(sequence, num_tokens);
 }
 
+TEST_F(CacheTierManagerTest, DevicePrefixEvictionRejectsLiveAliases) {
+  for (const bool virtual_memory : {false, true}) {
+    SCOPED_TRACE(virtual_memory);
+    KVCacheManager::Options options = virtual_memory
+                                          ? make_vmm_host_offload_options()
+                                          : make_flat_kv_options();
+    options.enable_host_offload(false);
+    HostOffloadPageAllocator allocator(/*max_pages=*/4);
+    KVCacheManager pool(
+        options, /*dp_size=*/1, virtual_memory ? &allocator : nullptr);
+    const size_t prefix_tokens = 2 * options.block_size();
+    const std::vector<int32_t> tokens(prefix_tokens + 1, 113);
+    Sequence seed = make_test_sequence(/*index=*/0, tokens);
+    ASSERT_TRUE(pool.allocate(&seed, prefix_tokens));
+    seed.kv_state().set_kv_cache_tokens_num(prefix_tokens);
+    pool.deallocate(&seed);
+    ASSERT_EQ(pool.num_blocks_in_prefix_cache(), (std::vector<size_t>{2}));
+
+    Sequence consumer = make_test_sequence(/*index=*/1, tokens);
+    pool.allocate_shared(&consumer);
+    ASSERT_EQ(consumer.kv_state().kv_cache_tokens_num(), prefix_tokens);
+    EXPECT_FALSE(pool.evict_device_prefix_cache());
+    pool.deallocate(&consumer);
+    EXPECT_TRUE(pool.evict_device_prefix_cache());
+    EXPECT_EQ(pool.num_blocks_in_prefix_cache(), (std::vector<size_t>{0}));
+    EXPECT_EQ(allocator.mapped_pages(), 0u);
+
+    Sequence restored = make_test_sequence(/*index=*/2, tokens);
+    pool.allocate_shared(&restored);
+    EXPECT_EQ(restored.kv_state().kv_cache_tokens_num(), 0u);
+  }
+}
+
 TEST_F(CacheTierManagerTest,
        PdReceiveReservesCapacityWithoutPublishingRemoteContents) {
   KVCacheManager::Options options = make_flat_kv_options();

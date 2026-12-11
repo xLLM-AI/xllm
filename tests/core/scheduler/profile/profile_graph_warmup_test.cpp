@@ -318,6 +318,29 @@ class LinearProfileGraphWarmupTest
   ExecutionConfig original_execution_;
 };
 
+TEST_P(LinearProfileGraphWarmupTest,
+       NonresidentModelDoesNotExecuteProfilingOrWarmup) {
+  for (const bool enable_graph : {false, true}) {
+    RecordingProfileEngine engine(
+        /*overlap=*/std::get<0>(GetParam()),
+        /*dp_size=*/1,
+        /*linear_attention=*/true,
+        InstanceRole::DEFAULT,
+        std::get<1>(GetParam()));
+    ProfileManager::Options profile_options = options(InstanceRole::DEFAULT);
+    profile_options.model_is_resident(false)
+        .enable_graph(enable_graph)
+        .enable_profile_step_time(true)
+        .enable_profile_token_budget(true);
+    ProfileManager profile_manager(&engine, profile_options);
+
+    EXPECT_TRUE(engine.prefill_batches().empty());
+    EXPECT_EQ(engine.decode_sequences(), 0);
+    EXPECT_EQ(engine.kv_cache_manager()->num_used_blocks(),
+              (std::vector<size_t>{0}));
+  }
+}
+
 TEST_P(LinearProfileGraphWarmupTest, PrefillWarmupDoesNotSplitIntoChunks) {
   RecordingProfileEngine engine(
       /*overlap=*/std::get<0>(GetParam()),

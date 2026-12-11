@@ -30,10 +30,12 @@ limitations under the License.
 #include "api_service/completion_response_builder.h"
 #include "api_service/generation_master.h"
 #include "api_service/openai_batch.h"
+#include "api_service/openai_json.h"
 #include "api_service/response_usage.h"
 #include "common/instance_name.h"
 #include "completion.pb.h"
 #include "core/common/types.h"
+#include "core/disaggregation/pd_response.h"
 #include "core/distributed_runtime/llm_master.h"
 #include "core/distributed_runtime/master_manager.h"
 #include "core/distributed_runtime/xservice_client.h"
@@ -174,6 +176,16 @@ void CompletionServiceImpl::process_request_from_service(
 
   // check if model is supported
   RequestParams request_params(rpc_request, x_request_id, x_request_time);
+  if (!rpc_request.has_routing() &&
+      ModelConfig::is_python_model_impl(
+          ModelConfig::get_instance().model_impl())) {
+    request_params.response_formatter = make_service_output_formatter(
+        request_params,
+        /*tool_parser_format=*/"",
+        /*reasoning_parser_format=*/"",
+        api_service::openai_system_fingerprint(master->options(),
+                                               master->model_args()));
+  }
 
   std::optional<std::vector<int>> prompt_tokens = std::nullopt;
   if (rpc_request.token_ids_size() > 0) {

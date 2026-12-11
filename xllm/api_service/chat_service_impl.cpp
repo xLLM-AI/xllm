@@ -32,10 +32,12 @@ limitations under the License.
 #include "api_service/chat_response_builder.h"
 #include "api_service/generation_master.h"
 #include "api_service/openai_http.h"
+#include "api_service/openai_json.h"
 #include "api_service/response_usage.h"
 #include "api_service/stream_output_parser.h"
 #include "core/common/instance_name.h"
 #include "core/common/types.h"
+#include "core/disaggregation/pd_response.h"
 #include "core/distributed_runtime/llm_master.h"
 #include "core/distributed_runtime/master_manager.h"
 #include "core/distributed_runtime/vlm_master.h"
@@ -197,6 +199,16 @@ void ChatServiceImpl::process_request_from_service(
   }
 
   RequestParams request_params(rpc_request, x_request_id, x_request_time);
+  if (!rpc_request.has_routing() &&
+      ModelConfig::is_python_model_impl(
+          ModelConfig::get_instance().model_impl())) {
+    request_params.response_formatter = make_service_output_formatter(
+        request_params,
+        tool_call_parser_format_,
+        reasoning_parser_format_,
+        api_service::openai_system_fingerprint(master->options(),
+                                               master->model_args()));
+  }
   std::vector<Message> messages;
   messages.reserve(rpc_request.messages_size());
   for (const auto& message : rpc_request.messages()) {

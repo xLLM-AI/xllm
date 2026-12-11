@@ -270,6 +270,38 @@ std::shared_ptr<ServiceOutputFormatter> make_chat_output_formatter(
 
 }  // namespace
 
+std::shared_ptr<ServiceOutputFormatter> make_service_output_formatter(
+    const RequestParams& params,
+    const std::string& tool_parser_format,
+    const std::string& reasoning_parser_format,
+    std::string system_fingerprint) {
+  const auto fill_metadata = [&params](auto& response) {
+    response.set_request_id(params.request_id);
+    response.set_service_request_id(params.service_request_id);
+    response.set_source_xservice_addr(params.source_xservice_addr);
+    response.set_model(params.response_model);
+    response.set_stream(params.streaming);
+    *response.mutable_stream_options() = params.response_stream_options;
+  };
+  if (params.response_type == proto::TEXT_COMPLETION) {
+    proto::CompletionRequest response;
+    fill_metadata(response);
+    return make_completion_output_formatter(response,
+                                            std::move(system_fingerprint));
+  }
+  proto::ChatRequest response;
+  fill_metadata(response);
+  response.mutable_tools()->Assign(params.response_tools.begin(),
+                                   params.response_tools.end());
+  response.set_tool_choice(params.response_tool_choice);
+  *response.mutable_chat_template_kwargs() =
+      params.response_chat_template_kwargs;
+  return make_chat_output_formatter(response,
+                                    tool_parser_format,
+                                    reasoning_parser_format,
+                                    std::move(system_fingerprint));
+}
+
 std::shared_ptr<ServiceOutputFormatter> make_decode_output_formatter(
     const proto::DisaggRequest& request,
     const std::string& tool_parser_format,

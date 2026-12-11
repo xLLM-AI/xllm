@@ -734,7 +734,19 @@ void APIService::EmbeddingsHttp(::google::protobuf::RpcController* controller,
                                 const proto::HttpRequest* request,
                                 proto::HttpResponse* response,
                                 ::google::protobuf::Closure* done) {
-  if (embedding_service_impl_) {
+  bool multimodal_request = false;
+  if (embedding_service_impl_ && mm_embedding_service_impl_ &&
+      controller != nullptr) {
+    const auto* ctrl = static_cast<brpc::Controller*>(controller);
+    const auto [status, body] = api_service::openai_request_body(*ctrl);
+    if (status.ok()) {
+      const auto json = nlohmann::json::parse(
+          body, /*cb=*/nullptr, /*allow_exceptions=*/false);
+      multimodal_request = json.is_object() && json.contains("messages") &&
+                           !json.contains("input");
+    }
+  }
+  if (embedding_service_impl_ && !multimodal_request) {
     handle_embedding_request<EmbeddingCall, EmbeddingServiceImpl>(
         embedding_service_impl_,
         controller,

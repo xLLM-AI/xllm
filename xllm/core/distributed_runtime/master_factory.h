@@ -22,12 +22,10 @@ limitations under the License.
 
 namespace xllm {
 
-class LLMMaster;
-
 std::unique_ptr<Master> create_master(const std::string& backend,
                                       const Options& options);
 
-std::unique_ptr<LLMMaster> fork_llm_master(LLMMaster* master,
-                                           const Options& options);
+std::unique_ptr<Master> fork_generation_master(const Master& master,
+                                               const Options& options);
 
 }  // namespace xllm
