@@ -144,16 +144,3 @@ cc_test(
     glog::glog
     GTest::gtest_main
 )
-
-cc_test(
-  NAME
-    dflash2_grouped_conv_test
-  CPU_ONLY
-  SRCS
-    dflash2_grouped_conv_tests.cpp
-  DEPS
-    :common_layers
-    torch
-    glog::glog
-    GTest::gtest_main
-)

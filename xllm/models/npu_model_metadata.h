@@ -42,6 +42,7 @@ namespace xllm::npu::model {
 
 // Backend discovery remains available for Python model implementations.
 REGISTER_MODEL_BACKEND(DFlashDraftModel, "llm");
+REGISTER_MODEL_BACKEND(DFlash2DraftModel, /*Backend=*/"llm");
 REGISTER_MODEL_BACKEND(DSparkDraftModel, "llm");
 REGISTER_MODEL_BACKEND(deepseek_v2, "llm");
 REGISTER_MODEL_BACKEND(deepseek_v3, "llm");
