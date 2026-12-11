@@ -246,6 +246,8 @@ Options create_options(const std::string& instance_name, bool is_local) {
       .enable_graph(execution_config.enable_graph())
       .enable_torch_compile(execution_config.enable_torch_compile())
       .enable_dsa_multi_stream(execution_config.enable_dsa_multi_stream())
+      .enable_attn_dp_weight_sharding(
+          execution_config.enable_attn_dp_weight_sharding())
       .disable_graph_warmup(execution_config.disable_graph_warmup())
       .enable_fia_decode(execution_config.enable_fia_decode())
       .enable_graph_vmm_pool(execution_config.enable_graph_vmm_pool())

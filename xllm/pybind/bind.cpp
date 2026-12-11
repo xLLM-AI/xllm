@@ -124,6 +124,8 @@ PYBIND11_MODULE(xllm_export, m) {
       .def_readwrite("enable_torch_compile", &Options::enable_torch_compile_)
       .def_readwrite("enable_dsa_multi_stream",
                      &Options::enable_dsa_multi_stream_)
+      .def_readwrite("enable_attn_dp_weight_sharding",
+                     &Options::enable_attn_dp_weight_sharding_)
       .def_readwrite("disable_graph_warmup", &Options::disable_graph_warmup_)
       .def_readwrite("enable_fia_decode", &Options::enable_fia_decode_)
       .def_readwrite("enable_graph_vmm_pool", &Options::enable_graph_vmm_pool_)

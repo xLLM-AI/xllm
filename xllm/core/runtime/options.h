@@ -36,6 +36,7 @@ namespace runtime {
 class Options {
  public:
   void validate_startup() const;
+  void validate(std::string_view model_type) const;
   void validate(std::string_view model_type,
                 const ParallelArgs& parallel_args) const;
 
@@ -285,6 +286,7 @@ class Options {
 
   PROPERTY(bool, enable_torch_compile) = false;
   PROPERTY(bool, enable_dsa_multi_stream) = false;
+  PROPERTY(bool, enable_attn_dp_weight_sharding) = false;
   PROPERTY(bool, enable_fia_decode) = false;
   // use VMM-backed memory pools for graph captures across shapes
   PROPERTY(bool, enable_graph_vmm_pool) = true;

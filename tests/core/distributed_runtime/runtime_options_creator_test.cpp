@@ -132,25 +132,35 @@ TEST_P(RuntimeOptionsCreatorTest, UsesResolvedConfigAtConstruction) {
 }
 
 TEST_P(RuntimeOptionsCreatorTest,
-       DsaMultiStreamUsesIndependentInstanceSnapshots) {
+       PythonExecutionSettingsUseIndependentInstanceSnapshots) {
   ExecutionConfig& config = ExecutionConfig::get_instance();
-  config.enable_dsa_multi_stream(/*value=*/false);
-  options_.enable_dsa_multi_stream(/*value=*/true);
+  config.enable_dsa_multi_stream(/*value=*/false)
+      .enable_attn_dp_weight_sharding(/*value=*/true);
+  options_.enable_dsa_multi_stream(/*value=*/true)
+      .enable_attn_dp_weight_sharding(/*value=*/false);
   const runtime::Options enabled = create_runtime_options(options_, {});
 
-  config.enable_dsa_multi_stream(/*value=*/true);
-  options_.enable_dsa_multi_stream(/*value=*/false);
+  config.enable_dsa_multi_stream(/*value=*/true)
+      .enable_attn_dp_weight_sharding(/*value=*/false);
+  options_.enable_dsa_multi_stream(/*value=*/false)
+      .enable_attn_dp_weight_sharding(/*value=*/true);
   const runtime::Options disabled = create_runtime_options(options_, {});
 
   Options default_options;
   default_options.backend(GetParam());
+  config.enable_attn_dp_weight_sharding(/*value=*/true);
   const runtime::Options defaults = create_runtime_options(default_options, {});
-  options_.enable_dsa_multi_stream(/*value=*/true);
-  config.enable_dsa_multi_stream(/*value=*/false);
+  options_.enable_dsa_multi_stream(/*value=*/true)
+      .enable_attn_dp_weight_sharding(/*value=*/false);
+  config.enable_dsa_multi_stream(/*value=*/false)
+      .enable_attn_dp_weight_sharding(/*value=*/false);
 
   EXPECT_TRUE(enabled.enable_dsa_multi_stream());
+  EXPECT_FALSE(enabled.enable_attn_dp_weight_sharding());
   EXPECT_FALSE(disabled.enable_dsa_multi_stream());
+  EXPECT_TRUE(disabled.enable_attn_dp_weight_sharding());
   EXPECT_FALSE(defaults.enable_dsa_multi_stream());
+  EXPECT_FALSE(defaults.enable_attn_dp_weight_sharding());
 }
 
 TEST_P(RuntimeOptionsCreatorTest,

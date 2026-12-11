@@ -162,42 +162,61 @@ TEST(PyCausalLMConfigBridgeTest,
                    .cast<bool>());
 }
 
-TEST(PyCausalLMConfigBridgeTest, PreservesDsaMultiStreamAcrossContextCopies) {
+TEST(PyCausalLMConfigBridgeTest,
+     PreservesPythonExecutionSettingsAcrossContextCopies) {
   ExecutionConfig& global_config = ExecutionConfig::get_instance();
   const bool previous_enabled = global_config.enable_dsa_multi_stream();
-  ScopeGuard restore_config(
-      [&] { global_config.enable_dsa_multi_stream(previous_enabled); });
+  const bool previous_sharding = global_config.enable_attn_dp_weight_sharding();
+  ScopeGuard restore_config([&] {
+    global_config.enable_dsa_multi_stream(previous_enabled)
+        .enable_attn_dp_weight_sharding(previous_sharding);
+  });
 
   for (const bool enabled : {false, true}) {
     SCOPED_TRACE(enabled);
-    global_config.enable_dsa_multi_stream(!enabled);
+    global_config.enable_dsa_multi_stream(!enabled)
+        .enable_attn_dp_weight_sharding(enabled);
     ModelContext context = make_bridge_model_context(kBridgeTestModelType);
     context.set_enable_dsa_multi_stream(enabled);
+    context.set_enable_attn_dp_weight_sharding(!enabled);
     const ModelContext copied_context = context;
     const ModelContext parallel_context =
         copied_context.with_parallel_args(context.get_parallel_args());
     const ModelContext quantized_context =
         parallel_context.with_quant_args(QuantArgs{});
     context.set_enable_dsa_multi_stream(!enabled);
+    context.set_enable_attn_dp_weight_sharding(enabled);
 
     PyCausalLM model(quantized_context, kBridgeTestModelType);
-    global_config.enable_dsa_multi_stream(enabled);
+    global_config.enable_dsa_multi_stream(enabled)
+        .enable_attn_dp_weight_sharding(!enabled);
     py::gil_scoped_acquire gil;
     EXPECT_EQ(model.python_model()
                   .attr(/*key=*/"config")[/*key=*/"enable_dsa_multi_stream"]
                   .cast<bool>(),
               enabled);
+    EXPECT_EQ(
+        model.python_model()
+            .attr(/*key=*/"config")[/*key=*/"enable_attn_dp_weight_sharding"]
+            .cast<bool>(),
+        !enabled);
   }
 
-  global_config.enable_dsa_multi_stream(/*value=*/true);
+  global_config.enable_dsa_multi_stream(/*value=*/true)
+      .enable_attn_dp_weight_sharding(/*value=*/true);
   const ModelContext default_context =
       make_bridge_model_context(kBridgeTestModelType);
   PyCausalLM default_model(default_context, kBridgeTestModelType);
-  global_config.enable_dsa_multi_stream(/*value=*/false);
+  global_config.enable_dsa_multi_stream(/*value=*/false)
+      .enable_attn_dp_weight_sharding(/*value=*/false);
   py::gil_scoped_acquire gil;
   EXPECT_FALSE(default_model.python_model()
                    .attr(/*key=*/"config")[/*key=*/"enable_dsa_multi_stream"]
                    .cast<bool>());
+  EXPECT_FALSE(
+      default_model.python_model()
+          .attr(/*key=*/"config")[/*key=*/"enable_attn_dp_weight_sharding"]
+          .cast<bool>());
 }
 
 TEST(PyCausalLMPoolingTest,

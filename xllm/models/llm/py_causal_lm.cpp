@@ -25,7 +25,6 @@ limitations under the License.
 #include <string>
 
 #include "core/framework/config/eplb_config.h"
-#include "core/framework/config/execution_config.h"
 #include "core/framework/config/kernel_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/model/model_args.h"
@@ -57,7 +56,6 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
 
   const ModelArgs& model_args = context.get_model_args();
   const std::string& model_type = model_args.model_type();
-  const auto& execution_config = ExecutionConfig::get_instance();
   const torch::Device model_device = device();
   const ParallelArgs& parallel_args = context.get_parallel_args();
   tp_group_ = parallel_args.tp_group_;
@@ -246,7 +244,7 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
       context.enable_dsa_multi_stream();
   constructor_config["enable_eplb"] = eplb_config.enabled;
   constructor_config["enable_attn_dp_weight_sharding"] =
-      execution_config.enable_attn_dp_weight_sharding();
+      context.enable_attn_dp_weight_sharding();
 #if defined(USE_NPU)
   const auto& flash_comm1_options = context.get_flash_comm1_options();
   constructor_config["enable_flashcomm1"] =
