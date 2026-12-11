@@ -200,7 +200,15 @@ void KVCacheConfig::initialize(const ParallelConfig& parallel) {
       << "logical KV block size must fit in int32_t";
 }
 
+void KVCacheConfig::validate_dtype(std::string_view dtype) {
+  CHECK(dtype == "auto" || dtype == "int8" || dtype == "fp8_e4m3")
+      << "Unsupported kv_cache_dtype=\"" << dtype
+      << "\". Supported values are exactly \"auto\", \"int8\" and "
+         "\"fp8_e4m3\".";
+}
+
 void KVCacheConfig::validate() const {
+  validate_dtype(kv_cache_dtype_);
   CHECK_GT(block_size_, 0) << "block_size must be positive";
   CHECK(!enable_shared_kv_cache_ || !enable_vmm_kvcache_)
       << "Static shared KV cache and VMM addressing are separate modes.";

@@ -13,12 +13,15 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include <gflags/gflags.h>
 #include <gtest/gtest.h>
 
 #include <cstdint>
 #include <string>
 
 #include "core/framework/config/kv_cache_config.h"
+#include "core/framework/config/parallel_config.h"
+#include "core/util/json_reader.h"
 
 namespace xllm {
 namespace {
@@ -32,8 +35,7 @@ TEST(NativeFP8ConfigTest, XqaPageSizeConstraintIsCudaOnly) {
   }
   for (const int32_t size : {0, -1}) {
     config.block_size(size);
-    config.validate();
-    EXPECT_EQ(config.block_size(), KVCacheConfig::kDefaultBlockSize);
+    EXPECT_DEATH(config.validate(), "block_size must be positive");
   }
   for (const int32_t size : {8, 256}) {
     config.block_size(size);
@@ -48,10 +50,43 @@ TEST(NativeFP8ConfigTest, XqaPageSizeConstraintIsCudaOnly) {
 TEST(NativeFP8ConfigTest, PageSizeRestrictionDoesNotAffectOtherFormats) {
   KVCacheConfig config;
   config.block_size(/*value=*/256);
-  for (const std::string& dtype : {"auto", "int8", "fp8_e5m2"}) {
+  for (const std::string& dtype : {"auto", "int8"}) {
     config.kv_cache_dtype(dtype);
     EXPECT_NO_FATAL_FAILURE(config.validate());
   }
+}
+
+TEST(KVCacheFormatConfigTest, RejectsUnsupportedFormats) {
+  for (const std::string& dtype :
+       {"fp8_e5m2", "fp8", "fp8_e4m3fn", "float16", "INT8", "int_8", ""}) {
+    SCOPED_TRACE(dtype);
+    KVCacheConfig config;
+    config.kv_cache_dtype(dtype);
+    EXPECT_DEATH(config.validate(), "Unsupported kv_cache_dtype");
+  }
+}
+
+TEST(KVCacheFormatConfigTest, RejectsUnsupportedCommandLineFormat) {
+  google::FlagSaver restore_flags;
+  char program[] = "native_fp8_config_test";
+  char argument[] = "--kv_cache_dtype=fp8_e5m2";
+  char* arguments[] = {program, argument, nullptr};
+  char** argv = arguments;
+  int argc = 2;
+  google::ParseCommandLineFlags(&argc, &argv, /*remove_flags=*/true);
+  KVCacheConfig config;
+  EXPECT_DEATH(config.initialize(ParallelConfig()),
+               "Unsupported kv_cache_dtype.*fp8_e5m2");
+}
+
+TEST(KVCacheFormatConfigTest, RejectsUnsupportedJsonFormat) {
+  google::FlagSaver restore_flags;
+  JsonReader json;
+  ASSERT_TRUE(json.parse_text(R"({"kv_cache_dtype":"fp8_e5m2"})"));
+  KVCacheConfig config;
+  config.from_json(json);
+  EXPECT_EQ(config.kv_cache_dtype(), "fp8_e5m2");
+  EXPECT_DEATH(config.validate(), "Unsupported kv_cache_dtype.*fp8_e5m2");
 }
 
 }  // namespace

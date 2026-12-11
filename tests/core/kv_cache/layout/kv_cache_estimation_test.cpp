@@ -20,6 +20,7 @@ limitations under the License.
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -88,6 +89,65 @@ KVCacheEstimateOptions make_estimate_options() {
 }
 
 }  // namespace
+
+TEST(KVCacheEstimationTest, RejectsUnsupportedFormatsBeforeBudgeting) {
+  const ModelArgs args = make_standard_args();
+  KVCacheEstimateOptions options = make_estimate_options();
+  for (const std::string& dtype : {"fp8_e5m2", "fp8", "int_8", ""}) {
+    SCOPED_TRACE(dtype);
+    options.kv_cache_dtype = dtype;
+    EXPECT_DEATH(estimate_kv_cache_capacity(args, options),
+                 "Unsupported kv_cache_dtype");
+  }
+}
+
+TEST(ModelCacheLayoutTest, RejectsUnsupportedFormatsAtBothEntrypoints) {
+  const ModelArgs args = make_standard_args();
+  CacheLayoutOptions options;
+  options.block_size = 16;
+  for (const std::string& dtype : {"fp8_e5m2", "fp8", "int_8", ""}) {
+    SCOPED_TRACE(dtype);
+    options.kv_cache_dtype = dtype;
+    EXPECT_DEATH(ModelCacheLayout(args, options), "Unsupported kv_cache_dtype");
+    EXPECT_DEATH(ModelCacheLayout::for_storage(args, options),
+                 "Unsupported kv_cache_dtype");
+  }
+}
+
+TEST(ModelCacheLayoutTest, StorageRetainsSupportedFormats) {
+  ModelArgs args = make_standard_args();
+  args.head_dim(128);
+  CacheLayoutOptions options;
+  options.block_size = 16;
+  for (const std::string& dtype : {"auto", "int8", "fp8_e4m3"}) {
+    SCOPED_TRACE(dtype);
+    options.kv_cache_dtype = dtype;
+    const ModelCacheLayout layout =
+        ModelCacheLayout::for_storage(args, options);
+    EXPECT_EQ(layout.enable_kv_cache_quant(), dtype == "int8");
+    EXPECT_EQ(layout.full_kv_dtype(),
+              dtype == "fp8_e4m3"
+                  ? std::optional(CacheScalarType::FLOAT8_E4M3FN)
+                  : std::nullopt);
+  }
+}
+
+#if defined(USE_CUDA)
+TEST(ModelCacheLayoutTest, StorageRetainsNativeFp8Restrictions) {
+  ModelArgs args = make_standard_args();
+  args.head_dim(128);
+  CacheLayoutOptions options;
+  options.block_size = 16;
+  options.kv_cache_dtype = "fp8_e4m3";
+  options.kv_split_size = 2;
+  EXPECT_DEATH(ModelCacheLayout::for_storage(args, options),
+               "local attention pages");
+  options.kv_split_size = 1;
+  args.enable_mla(true);
+  EXPECT_DEATH(ModelCacheLayout::for_storage(args, options),
+               "standard full attention");
+}
+#endif
 
 TEST(KVCacheEstimationTest, FullKVComponentsMatchResidentBudget) {
   ModelArgs args;

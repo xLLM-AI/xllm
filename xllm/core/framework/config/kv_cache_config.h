@@ -18,6 +18,7 @@ limitations under the License.
 #include <cstdint>
 #include <nlohmann/json_fwd.hpp>
 #include <string>
+#include <string_view>
 #include <utility>
 
 #include "core/common/macros.h"
@@ -42,6 +43,8 @@ class KVCacheConfig final {
   void append_config_json(nlohmann::ordered_json& config_json) const;
   void initialize(const ParallelConfig& parallel);
   void validate() const;
+  // Shared by configuration and direct layout callers before cache planning.
+  static void validate_dtype(std::string_view dtype);
 
   [[nodiscard]] static const OptionCategory& option_category() {
     static const OptionCategory kOptionCategory = {
