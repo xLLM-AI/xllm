@@ -40,8 +40,11 @@ foreach(dependency gflags glog)
       -DGFLAGS_BUILD_SHARED_LIBS=ON -DGFLAGS_BUILD_STATIC_LIBS=OFF
       -DGFLAGS_BUILD_gflags_nothreads_LIB=OFF)
   else()
+    # Export a target dependency instead of -lgflags, which can select vcpkg's
+    # static archive alongside Mooncake's shared gflags library.
     list(APPEND _logging_options
       -DWITH_GFLAGS=ON -DWITH_GTEST=OFF -DWITH_UNWIND=OFF
+      -DGFLAGS_USE_TARGET_NAMESPACE=ON
       "-Dgflags_DIR=${_logging_prefix}/lib/cmake/gflags")
   endif()
   execute_process(
