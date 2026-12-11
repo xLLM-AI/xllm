@@ -574,7 +574,6 @@ class DeepseekV4Attention(Attention):
             raise ValueError(message)
         num_heads, num_kv_heads = mla_head_split(cfg.n_heads, tp)
         head_dim = cfg.head_dim
-        scale = head_dim**-0.5
         compress_ratio = cfg.compress_ratios[layer_id]
         if compress_ratio not in (1, 4, 128):
             message = f"unsupported DeepSeek-V4 compression ratio: {compress_ratio}"
@@ -583,7 +582,6 @@ class DeepseekV4Attention(Attention):
             num_heads=num_heads,
             num_kv_heads=num_kv_heads,
             head_dim=head_dim,
-            scale=scale,
             sliding_window=cfg.sliding_window,
             layer_id=layer_id,
             causal=cfg.causal,
@@ -1315,19 +1313,13 @@ class _DeepseekV4ForwardSetup:
         cp_ctx = None
         if (
             self.cfg.cp_size > 1
-            and not metadata.is_dummy
+            and len(metadata.q_cu_seq_lens_host_values) > 1
             and (metadata.is_prefill or metadata.is_chunked_prefill)
-            and (q_seq_lens := metadata.q_seq_lens_host) is not None
-            and q_seq_lens.numel() > 0
         ):
-            seq_lens = cp_host_seq_lens(metadata, include_prefix=True)
-            if seq_lens is None:
-                message = "DeepSeek-V4 context parallelism requires host KV sequence lengths"
-                raise ValueError(message)
             cp_ctx = build_deepseek_v4_cp_context(
                 self.cfg.cp_size,
                 self.cfg.cp_rank,
-                *seq_lens,
+                *cp_host_seq_lens(metadata, include_prefix=True),
                 positions.device,
             )
 

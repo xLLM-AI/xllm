@@ -97,7 +97,7 @@ ModelOutput VlmExecutorImpl::run(const torch::Tensor& tokens,
   EncoderEmbeddingGatherVisitor gather(device_,
                                        mm_data.type(),
                                        params.attention.host.kv_seq_lens,
-                                       params.attention.host.q_seq_lens);
+                                       params.attention.host.q_cu_seq_lens);
   mm_data.foreach (gather);
   CHECK(gather.finish(mm_data));
 

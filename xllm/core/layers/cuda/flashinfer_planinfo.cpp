@@ -136,13 +136,14 @@ void update_chunked_prefill_plan_info(const AttentionMetadata& attn_meta,
       to_ffi_tensor(workspace.get_page_locked_int_workspace_buffer());
 
   const bool has_query_offsets =
-      attn_meta.is_chunked_prefill() || attn_meta.max_query_len() > 1;
+      attn_meta.is_chunked_prefill() ||
+      util::max_query_len(attn_meta.q_cu_seq_lens_host_) > 1;
   const bool causal = attn_meta.is_chunked_prefill() ||
                       (has_query_offsets && attn_meta.is_causal);
   const int64_t batch_size = attn_meta.paged_kv_last_page_len.size(/*dim=*/0);
   torch::Tensor qo_indptr_host;
   if (has_query_offsets) {
-    qo_indptr_host = attn_meta.qo_indptr.value().cpu();
+    qo_indptr_host = attn_meta.q_cu_seq_lens.cpu();
   } else {
     qo_indptr_host = get_cache_buffer(batch_size + 1, /*device=*/torch::kCPU);
   }
@@ -184,7 +185,8 @@ void update_decode_plan_info(const AttentionMetadata& attn_meta,
                              int32_t block_size,
                              int32_t sliding_window,
                              bool use_tensor_core) {
-  if (use_tensor_core || attn_meta.max_query_len() > 1) {
+  if (use_tensor_core ||
+      util::max_query_len(attn_meta.q_cu_seq_lens_host_) > 1) {
     update_chunked_prefill_plan_info(attn_meta,
                                      query_dtype,
                                      key_dtype,

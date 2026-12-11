@@ -34,7 +34,6 @@ limitations under the License.
 namespace xllm {
 
 struct Glm52GraphMetadataState final : ModelGraphMetadataState {
-  torch::Tensor q_seq_lens;
   torch::Tensor kv_seq_lens;
   torch::Tensor local_slot_mapping;
   torch::Tensor local_indexer_context_lens;
@@ -98,8 +97,6 @@ class Glm52ModelImpl : public Glm5ModelImpl {
                                                /*compute_dtype=*/"half",
                                                /*attn_mask=*/std::nullopt,
                                                /*device=*/std::nullopt));
-    attention_metadata->q_seq_lens = copy_to_graph_tensor(
-        attention_metadata->q_seq_lens, graph_state->q_seq_lens);
     attention_metadata->kv_seq_lens = copy_to_graph_tensor(
         attention_metadata->kv_seq_lens, graph_state->kv_seq_lens);
 
@@ -121,7 +118,8 @@ class Glm52ModelImpl : public Glm5ModelImpl {
  protected:
   void prepare_attention_metadata(
       layer::AttentionMetadata& attn_metadata) const override {
-    if (!kv_shard_layout_.has_value() || attn_metadata.is_dummy ||
+    if (!kv_shard_layout_.has_value() ||
+        attn_metadata.q_cu_seq_lens_host_.size() == 1 ||
         attn_metadata.kv_shard_batch_metadata != nullptr) {
       return;
     }

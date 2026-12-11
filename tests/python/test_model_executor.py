@@ -82,10 +82,6 @@ class StubAttentionBackend(AttentionBackend):
         return q
 
     @property
-    def num_kv_blocks(self) -> int:
-        return 0
-
-    @property
     def page_size(self) -> int:
         return 1
 
@@ -487,7 +483,7 @@ class TestDecodeCudaGraphDataParallelKeys:
         return SimpleNamespace(
             is_prefill=False,
             is_chunked_prefill=False,
-            max_query_len=query_width,
+            q_cu_seq_lens_host_values=list(range(0, (num_requests + 1) * query_width, query_width)),
             paged_kv_last_page_len=torch.ones(num_requests, dtype=torch.int32),
             dp_execution_token_counts=token_counts,
         )
@@ -549,8 +545,7 @@ class TestDecodeAclGraphSpeculativeMetadata:
             kv_seq_lens_host_values=[4, 8],
             block_table=torch.tensor([[10, 11], [20, 21]], dtype=torch.int32),
             kv_seq_lens=torch.tensor([4, 8], dtype=torch.int32),
-            q_seq_lens=torch.tensor([2, 2], dtype=torch.int32),
-            q_seq_lens_host=torch.tensor([2, 2], dtype=torch.int32),
+            q_cu_seq_lens_host_values=[0, 2, 4],
             num_requests=2,
             is_prefill=False,
             is_chunked_prefill=False,
@@ -568,7 +563,8 @@ class TestDecodeAclGraphSpeculativeMetadata:
             paged_kv_indices=torch.arange(batch_size, dtype=torch.int32),
             paged_kv_last_page_len=torch.ones(batch_size, dtype=torch.int32),
             kv_cu_seq_lens=torch.arange(batch_size + 1, dtype=torch.int32),
-            q_cu_seq_lens=None,
+            q_cu_seq_lens=torch.arange(batch_size + 1, dtype=torch.int32),
+            q_cu_seq_lens_host_values=list(range(batch_size + 1)),
             kv_seq_lens_host_values=[1] * batch_size,
             block_table=torch.arange(batch_size, dtype=torch.int32).view(-1, 1),
             kv_seq_lens=torch.ones(batch_size, dtype=torch.int32),
@@ -837,7 +833,6 @@ def _mtp_graph_metadata(lengths: list[int], device: torch.device) -> SimpleNames
             dtype=torch.int32,
             device=device,
         ),
-        q_seq_lens_host=torch.tensor([width], dtype=torch.int32),
         q_cu_seq_lens=torch.tensor([0, width], dtype=torch.int32, device=device),
         q_cu_seq_lens_host_values=[0, width],
         kv_seq_lens_host_values=[lengths[-1]],
@@ -966,7 +961,7 @@ def test_eager_runner_installs_cp_context(is_mla: bool, model_owned_cp: bool) ->
         is_prefill=not is_mla,
         is_chunked_prefill=is_mla,
         is_mixed=False,
-        q_seq_lens_host=torch.tensor([3, 5], dtype=torch.int32),
+        q_cu_seq_lens_host_values=[0, 3, 8],
         kv_seq_lens_host=torch.tensor(kv_lengths, dtype=torch.int32) if is_mla else None,
     )
     cp_context = object()
@@ -991,6 +986,7 @@ def test_eager_runner_rejects_mixed_cp_before_collective() -> None:
         is_prefill=False,
         is_chunked_prefill=True,
         is_mixed=True,
+        q_cu_seq_lens_host_values=[0, 1],
     )
     with (
         patch("xllm.python.model_executor.runners.eager.build_cp_context") as build,
@@ -1012,7 +1008,7 @@ def test_eager_runner_keeps_spec_verify_rows_replicated() -> None:
         is_chunked_prefill=False,
         is_mixed=False,
         num_requests=2,
-        q_seq_lens_host=torch.tensor([3, 3], dtype=torch.int32),
+        q_cu_seq_lens_host_values=[0, 3, 6],
         kv_seq_lens_host=torch.tensor([129, 10], dtype=torch.int32),
         slot_mapping=torch.tensor([254, 255, 384, 519, 520, 521], dtype=torch.int32),
     )
@@ -1043,51 +1039,17 @@ def test_eager_runner_keeps_spec_verify_rows_replicated() -> None:
     torch.testing.assert_close(indices, topk + 1)
 
 
-def test_eager_runner_preserves_non_cp_fallback() -> None:
-    runner = _make_eager_runner(is_mla=False)
-    metadata = SimpleNamespace(
-        is_prefill=True,
-        is_chunked_prefill=False,
-        is_mixed=False,
-        q_seq_lens_host=None,
-        kv_seq_lens_host=None,
-    )
-
-    def execute_model(input_ids: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
-        assert get_forward_context().cp_context is None
-        return input_ids + positions
-
-    runner.model.side_effect = execute_model
-    with patch("xllm.python.model_executor.runners.eager.build_cp_context") as build_context:
-        output = runner.execute(torch.ones(1), torch.ones(1), metadata)
-
-    build_context.assert_not_called()
-    assert runner.attention_backend._prepared
-    runner.model.assert_called_once()
-    torch.testing.assert_close(output, torch.full((1,), 2.0))
-
-
-@pytest.mark.parametrize(
-    ("q_seq_lens_host", "kv_seq_lens_host"),
-    [
-        (None, torch.tensor([1], dtype=torch.int32)),
-        (torch.tensor([1], dtype=torch.int32), None),
-    ],
-)
-def test_eager_runner_rejects_missing_cp_lengths(
-    q_seq_lens_host: torch.Tensor | None,
-    kv_seq_lens_host: torch.Tensor | None,
-) -> None:
+def test_eager_runner_rejects_missing_cp_kv_lengths() -> None:
     runner = _make_eager_runner()
     metadata = SimpleNamespace(
         is_prefill=True,
         is_chunked_prefill=False,
         is_mixed=False,
-        q_seq_lens_host=q_seq_lens_host,
-        kv_seq_lens_host=kv_seq_lens_host,
+        q_cu_seq_lens_host_values=[0, 1],
+        kv_seq_lens_host=None,
     )
 
-    with pytest.raises(RuntimeError, match="requires host query and KV"):
+    with pytest.raises(RuntimeError, match="requires host KV"):
         runner.execute(torch.zeros(1), torch.zeros(1), metadata)
 
     assert not runner.attention_backend._prepared
@@ -1277,7 +1239,8 @@ def test_executor_admits_startup_graphs_and_runs_larger_serving_batches_eagerly(
             kv_seq_lens=torch.ones(rows, dtype=torch.int32),
             kv_seq_lens_host_values=[1] * rows,
             kv_cu_seq_lens=None,
-            q_cu_seq_lens=None,
+            q_cu_seq_lens=torch.arange(rows + 1, dtype=torch.int32),
+            q_cu_seq_lens_host_values=list(range(rows + 1)),
             paged_kv_indptr=torch.arange(rows + 1, dtype=torch.int32),
             paged_kv_indices=torch.arange(1, rows + 1, dtype=torch.int32),
             paged_kv_last_page_len=torch.ones(rows, dtype=torch.int32),
@@ -1374,7 +1337,7 @@ def test_kv_transfer_uses_eager_and_preserves_step_inputs(is_mtp: bool) -> None:
         executor = ModelExecutor(_FakeModel(), *split_parallel_config({**config, "max_seqs_per_batch": 2}))
     cache = torch.empty(2, 4, 1, 64)
     executor.bind_kv_caches([LayerCache(cache, cache), LayerCache(cache, cache)])
-    metadata = SimpleNamespace(q_cu_seq_lens_host_values=[1, 2])
+    metadata = SimpleNamespace(q_cu_seq_lens_host_values=[0, 1, 2])
     tokens = torch.tensor([13, 17], dtype=torch.int32)
     positions = torch.tensor([7, 19], dtype=torch.int32)
     hidden = torch.zeros(2, 4) if is_mtp else None
@@ -1482,8 +1445,7 @@ def test_eager_runner_skips_cp_for_empty_rank() -> None:
         is_prefill=True,
         is_chunked_prefill=False,
         is_mixed=False,
-        is_dummy=True,
-        q_seq_lens_host=torch.tensor([1], dtype=torch.int32),
+        q_cu_seq_lens_host_values=[0],
         kv_seq_lens_host=torch.tensor([1], dtype=torch.int32),
     )
 
@@ -1521,8 +1483,7 @@ def test_block_diffusion_draft_replays_acl_graph(query_width: int) -> None:
         is_chunked_prefill=False,
         max_query_len=query_width,
         is_causal=False,
-        q_seq_lens=torch.full((2,), query_width, dtype=torch.int32),
-        q_cu_seq_lens_host_values=[query_width, 2 * query_width],
+        q_cu_seq_lens_host_values=[0, query_width, 2 * query_width],
         kv_seq_lens=torch.full((2,), query_width + 1, dtype=torch.int32),
         kv_seq_lens_host_values=[query_width + 1] * 2,
         block_table=torch.ones((2, 2), dtype=torch.int32),

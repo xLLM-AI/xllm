@@ -149,8 +149,8 @@ def test_merged_spec_verify_uses_remapped_state_indices(
         has_initial_state=torch.tensor([1, 1], dtype=torch.int64),
         is_prefill=False,
         is_chunked_prefill=False,
-        num_requests=2,
         q_cu_seq_lens=torch.tensor([0, 2, 4], dtype=torch.int32),
+        q_cu_seq_lens_host_values=[0, 2, 4],
         kv_seq_lens=torch.tensor([4, 8], dtype=torch.int32),
         num_accepted_tokens=torch.ones(2, dtype=torch.int32),
         block_table=None,
@@ -296,8 +296,8 @@ def test_kda_checkpoint_decode_passes_preactivated_gate(
         has_initial_state=torch.tensor([1, 1], dtype=torch.int64),
         is_prefill=False,
         is_chunked_prefill=False,
-        num_requests=2,
         q_cu_seq_lens=torch.tensor([0, 2, 4], dtype=torch.int32),
+        q_cu_seq_lens_host_values=[0, 2, 4],
         kv_seq_lens=torch.tensor([4, 8], dtype=torch.int32),
         num_accepted_tokens=torch.ones(2, dtype=torch.int32),
         block_table=None,
@@ -330,8 +330,8 @@ def test_spec_verify_rejects_nonuniform_widths(kda_test_environment: list[dict])
         linear_state_write_indices=None,
         is_prefill=False,
         is_chunked_prefill=False,
-        num_requests=2,
         q_cu_seq_lens=torch.tensor([0, 2, 5], dtype=torch.int32),
+        q_cu_seq_lens_host_values=[0, 2, 5],
     )
 
     with pytest.raises(ValueError, match="uniform rows per sequence"):
@@ -357,6 +357,7 @@ def test_plain_decode_keeps_fused_gate_without_verify_state(kda_test_environment
         is_prefill=False,
         is_chunked_prefill=False,
         q_cu_seq_lens=torch.arange(3, dtype=torch.int32),
+        q_cu_seq_lens_host_values=[0, 1, 2],
     )
 
     output = backend.execute_linear(
@@ -385,6 +386,7 @@ def test_varlen_prefill_uses_one_native_convolution(
         is_prefill=True,
         is_chunked_prefill=False,
         q_cu_seq_lens=torch.tensor([0, 1, 3, 6], dtype=torch.int32),
+        q_cu_seq_lens_host_values=[0, 1, 3, 6],
     )
 
     output = backend.execute_linear(
@@ -403,12 +405,13 @@ def test_varlen_prefill_uses_one_native_convolution(
 
 
 def _verify_metadata(slots: torch.Tensor, width: int) -> SimpleNamespace:
+    q_cu_seq_lens = list(range(0, slots.numel() * width + 1, width))
     return SimpleNamespace(
         linear_state_indices=slots,
-        num_requests=slots.numel(),
+        q_cu_seq_lens=torch.tensor(q_cu_seq_lens, dtype=torch.int32),
         is_prefill=False,
         is_chunked_prefill=False,
-        q_seq_lens_host=torch.full((slots.numel(),), width, dtype=torch.int32),
+        q_cu_seq_lens_host_values=q_cu_seq_lens,
     )
 
 
@@ -557,12 +560,11 @@ def test_checkpoint_indices_follow_forward_lifetime(kda_test_environment: list[d
     metadata = SimpleNamespace(
         linear_state_indices=torch.tensor([1, 3], dtype=torch.int32),
         num_accepted_tokens=torch.tensor([1, 2], dtype=torch.int32),
-        q_seq_lens_host=torch.full((2,), width, dtype=torch.int32),
+        q_cu_seq_lens=torch.tensor([0, width, 2 * width], dtype=torch.int32),
+        q_cu_seq_lens_host_values=[0, width, 2 * width],
         kv_seq_lens=None,
         is_prefill=False,
         is_chunked_prefill=False,
-        num_requests=2,
-        max_query_len=width,
     )
     backend._metadata = metadata
     capture_cache: dict[object, object] = {}

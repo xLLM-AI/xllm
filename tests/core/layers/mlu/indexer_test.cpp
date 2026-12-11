@@ -24,6 +24,7 @@ limitations under the License.
 #include <sstream>
 
 #include "core/framework/config/kv_cache_config.h"
+#include "core/framework/model/seq_lens.h"
 #include "framework/model/model_args.h"
 #include "framework/parallel_state/parallel_args.h"
 #include "framework/parallel_state/parallel_state.h"
@@ -160,7 +161,8 @@ class IndexerTest : public ::testing::Test {
     metadata.slot_mapping =
         torch::arange(1, batch_size * max_query_len + 1, int_option_);
 
-    metadata.set_query_lengths(std::vector<int32_t>(batch_size, max_query_len));
+    metadata.q_cu_seq_lens_host_ = util::query_start_loc<int64_t>(
+        std::vector<int32_t>(batch_size, max_query_len));
     metadata.max_seq_len = max_seq_len;
     metadata.total_kv_len = batch_size * max_query_len;
     metadata.compute_dtype = "bfloat16";
@@ -214,7 +216,8 @@ class IndexerTest : public ::testing::Test {
     }
     metadata.slot_mapping = torch::tensor(slot_mapping, int_option_);
 
-    metadata.set_query_lengths(std::vector<int32_t>(batch_size, current_len));
+    metadata.q_cu_seq_lens_host_ = util::query_start_loc<int64_t>(
+        std::vector<int32_t>(batch_size, current_len));
     metadata.max_seq_len = total_len;
     metadata.total_kv_len = batch_size * total_len;
     metadata.compute_dtype = "bfloat16";
@@ -476,8 +479,6 @@ class IndexerTest : public ::testing::Test {
     v32_cp::DeepseekV32CPContext cp_ctx;
     cp_ctx.local_attn_metadata = inputs.metadata;
     cp_ctx.local_segments = {segment};
-    cp_ctx.seg_q_starts_cpu = {0};
-    cp_ctx.req_q_offsets_cpu = {0};
     cp_ctx.req_ctx_offsets_cpu = {0};
     cp_ctx.seg_q_cu_lens_2col = segment_prefix;
     cp_ctx.seg_suffix_k_cu_lens_2col = segment_prefix;
@@ -1026,14 +1027,12 @@ TEST_F(IndexerTest, Int8CpPrefillWritesCacheScaleAndSelectsBlocks) {
   EXPECT_EQ(pre_out.q.scalar_type(), torch::kBFloat16);
   EXPECT_FALSE(pre_out.q_scale.has_value());
 
-  auto [block_tables, context_lens] =
-      indexer->cp_post(pre_out,
-                       pre_out.k_local,
-                       inputs.k_cache,
-                       inputs.metadata,
-                       cp_ctx.gathered_slot_mapping,
-                       cp_ctx,
-                       inputs.k_cache_scale);
+  auto [block_tables, context_lens] = indexer->cp_post(pre_out,
+                                                       pre_out.k_local,
+                                                       inputs.k_cache,
+                                                       inputs.metadata,
+                                                       cp_ctx,
+                                                       inputs.k_cache_scale);
 
   expect_select_output(block_tables, context_lens, kTokenNum);
   expect_quantized_cache_updated(inputs);
@@ -1073,7 +1072,6 @@ TEST_F(IndexerTest, Int8CpChunkedPrefillMatchesSingleRankNormalPath) {
                        pre_out.k_local,
                        cp_inputs.k_cache,
                        cp_inputs.metadata,
-                       cp_ctx.gathered_slot_mapping,
                        cp_ctx,
                        cp_inputs.k_cache_scale);
 

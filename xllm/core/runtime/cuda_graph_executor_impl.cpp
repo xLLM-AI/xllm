@@ -181,8 +181,6 @@ CudaGraphPersistentParam::CudaGraphPersistentParam(
       0, max_seqs_per_batch + 1, torch::dtype(torch::kInt).device(device));
   persistent_kv_seq_lens_delta_ = torch::zeros(
       {max_seqs_per_batch}, torch::dtype(torch::kInt).device(device));
-  // will be updated by q_cu_seq_lens, q_cu_seq_lens is the cumulative sum of
-  // q_seq_lens
   persistent_chunked_prefill_qo_indptr_ = torch::zeros(
       {max_seqs_per_batch + 1}, torch::dtype(torch::kInt).device(device));
   // aux_hidden_states will be lazily initialized when needed
@@ -444,7 +442,6 @@ std::shared_ptr<layer::AttentionMetadata> CudaGraphPersistentParam::update(
                                    padded_num_tokens,
                                    metadata_batch);
     attn_metadata->q_cu_seq_lens = query_offsets;
-    attn_metadata->qo_indptr = query_offsets;
   }
   if (use_llm_decode_fast_path) {
     attn_metadata->kv_cu_seq_lens = kv_seq_lens_.slice(
@@ -522,9 +519,6 @@ std::shared_ptr<layer::AttentionMetadata> CudaGraphPersistentParam::update(
     attn_metadata->paged_kv_indices = persistent_paged_kv_indices_;
     attn_metadata->paged_kv_last_page_len =
         persistent_paged_kv_last_page_len(metadata_batch);
-    if (!is_decode) {
-      attn_metadata->qo_indptr = attn_metadata->q_cu_seq_lens;
-    }
   }
   {
     attn_metadata->plan_info->layer_id = 0;

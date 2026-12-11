@@ -24,6 +24,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/common/constants.h"
+#include "core/framework/model/seq_lens.h"
 #include "core/kernels/npu/xllm_ops/mega_gdn_constants.h"
 #include "core/kernels/ops_api.h"
 #include "core/util/tensor_helper.h"
@@ -276,7 +277,7 @@ torch::Tensor Qwen3_5GatedDeltaNetImpl::forward(
     const AttentionMetadata& attn_metadata,
     KVCache& kv_cache,
     const ModelParams& input_params) {
-  if (attn_metadata.is_dummy) {
+  if (attn_metadata.q_cu_seq_lens_host_.size() == 1) {
     return torch::zeros_like(hidden_states);
   }
 
@@ -348,7 +349,8 @@ torch::Tensor Qwen3_5GatedDeltaNetImpl::forward(
   const bool checkpointed_decode =
       checkpoint_stride > 1 && sequence_length > 1 &&
       input_params.meta.batch_forward_type.is_decode();
-  const auto& query_lengths = attn_metadata.q_seq_lens_vec();
+  const auto& query_lengths =
+      util::q_seq_lens_view(attn_metadata.q_cu_seq_lens_host_);
   const auto& live_slots = input_params.embedding.linear_state_ids;
   CHECK_EQ(static_cast<int64_t>(live_slots.size()), batch_size)
       << "linear_state_ids must be sequence-scoped.";
@@ -466,7 +468,8 @@ torch::Tensor Qwen3_5GatedDeltaNetImpl::forward(
         << "prefill cu_seqlens must contain B+1 entries.";
     CHECK_EQ(conv_cache.size(1), checkpoint_stride + 2)
         << "MegaGdnPrefill conv history must be R+2.";
-    CHECK_LE(attn_metadata.max_query_len(), sequence_length);
+    CHECK_LE(util::max_query_len(attn_metadata.q_cu_seq_lens_host_),
+             sequence_length);
     int64_t num_chunks = 0;
     for (const int32_t query_length : query_lengths) {
       CHECK_GT(query_length, 0) << "prefill query lengths must be positive.";

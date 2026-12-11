@@ -86,9 +86,6 @@ class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
   QwenImageEditPlusPipelineImpl(const DiTModelContext& context)
       : context_(context),
         parallel_args_(context.get_parallel_args()),
-#if defined(USE_DCU)
-        vl_image_processor_(context.get_model_args("processor")),
-#endif
         vae_model_args_(context.get_model_args("vae")) {
     options_ = context.get_tensor_options();
     dtype_ = options_.dtype().toScalarType();
@@ -345,10 +342,8 @@ class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
           torch::tensor(seq_lens, torch::kInt).to(tokens.device());
       auto cu_seqlens =
           torch::tensor(cu_seqlens_vec, torch::kInt).to(tokens.device());
-      params.attention.device.q_seq_lens = per_seq_lens;
       params.attention.device.kv_seq_lens = per_seq_lens;
       params.attention.device.q_cu_seq_lens = cu_seqlens;
-      params.attention.host.q_seq_lens = seq_lens;
       params.attention.host.q_cu_seq_lens = cu_seqlens_vec;
       params.attention.host.kv_seq_lens = seq_lens;
       params.meta.batch_forward_type = BatchForwardType::PREFILL;
@@ -1210,7 +1205,8 @@ class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
 #if defined(USE_DCU)
   QwenImageEditTextEncoder text_encoder_{nullptr};
   std::unique_ptr<ProcessGroup> vlm_tp_group_;
-  Qwen2VLImageProcessor vl_image_processor_;
+  Qwen2VLImageProcessor vl_image_processor_{
+      context_.get_model_args(/*component=*/"processor")};
 #endif
   std::unique_ptr<Tokenizer> qwen_tokenizer_;
   std::unique_ptr<Tokenizer> tokenizer_;

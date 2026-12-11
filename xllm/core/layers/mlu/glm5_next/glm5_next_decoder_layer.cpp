@@ -181,7 +181,7 @@ torch::Tensor Glm5NextDecoderLayerImpl::forward(
         kda_->forward(attention_input, attn_metadata, kv_cache, input_params);
   } else {
     std::optional<DsaTopkTransfer> topk_transfer;
-    if (topk_relay != nullptr && !attn_metadata.is_dummy) {
+    if (topk_relay != nullptr && attn_metadata.q_cu_seq_lens_host_.size() > 1) {
       topk_transfer = topk_relay->prepare_layer(topk_share_decision_);
     }
     attention_output =

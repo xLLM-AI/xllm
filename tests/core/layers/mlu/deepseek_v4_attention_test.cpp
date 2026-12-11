@@ -27,6 +27,7 @@ limitations under the License.
 #include <unordered_map>
 #include <vector>
 
+#include "core/framework/model/seq_lens.h"
 #include "core/kv_cache/storage/kv_cache.h"
 #include "core/util/utils.h"
 #include "framework/model/model_args.h"
@@ -652,7 +653,6 @@ class DeepseekV4AttentionTest : public ::testing::Test {
     dsa->kv_cu_seq_lens = torch::tensor(kv_cu, int_options);
     dsa->q_seq_lens = torch::tensor(q_seq, int_options);
     dsa->kv_seq_lens = torch::tensor(kv_seq, int_options);
-    dsa->seq_lens_q = dsa->q_seq_lens;
     dsa->seq_lens = dsa->kv_seq_lens;
     dsa->actual_seq_lengths_query = dsa->q_cu_seq_lens;
     dsa->actual_seq_lengths_kv = dsa->kv_seq_lens;
@@ -793,9 +793,8 @@ class DeepseekV4AttentionTest : public ::testing::Test {
         phase.is_chunked_prefill() || phase.is_mixed();
     attn_metadata.q_cu_seq_lens = dsa->q_cu_seq_lens;
     attn_metadata.kv_cu_seq_lens = dsa->kv_cu_seq_lens;
-    attn_metadata.q_seq_lens = dsa->q_seq_lens;
     attn_metadata.kv_seq_lens = dsa->kv_seq_lens;
-    attn_metadata.set_query_lengths(
+    attn_metadata.q_cu_seq_lens_host_ = util::query_start_loc<int64_t>(
         util::tensor_to_vector<int32_t>(dsa->q_seq_lens.cpu()));
     attn_metadata.max_seq_len = dsa->kv_seq_lens.max().item<int64_t>();
     attn_metadata.total_kv_len = dsa->kv_seq_lens.sum().item<int64_t>();

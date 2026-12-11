@@ -59,7 +59,7 @@ class GraphPersistentParam final {
   torch::Tensor aux_hidden_states_;
 
  private:
-  torch::Tensor q_seq_lens_;
+  torch::Tensor q_cu_seq_lens_;
   torch::Tensor kv_seq_lens_;
   torch::Tensor new_cache_slots_;
   torch::Tensor block_table_;

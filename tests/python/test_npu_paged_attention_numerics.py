@@ -108,7 +108,6 @@ def test_serial_fia_buffers_match_dense_reference(no_padding: bool, monkeypatch:
                 block_table=table,
                 kv_seq_lens=torch.full((rows,), length, dtype=torch.int32, device=device),
                 kv_seq_lens_host_values=[length] * rows,
-                q_seq_lens=torch.ones(rows, dtype=torch.int32, device=device),
                 q_cu_seq_lens=torch.arange(rows + 1, dtype=torch.int32, device=device),
                 q_cu_seq_lens_host_values=list(range(rows + 1)),
             )
@@ -440,7 +439,6 @@ def test_prepared_slab_replay_reads_current_maps_into_each_graph_entry() -> None
         metadata = SimpleNamespace(
             block_table=torch.tensor([[1, 0, -1], [2, 0, -1]], dtype=torch.int32, device=device),
             slot_mapping=torch.tensor([129, -1], dtype=torch.int32, device=device),
-            q_seq_lens=torch.ones(2, dtype=torch.int32, device=device),
             q_cu_seq_lens_host_values=[0, 1, 2],
             kv_seq_lens=torch.tensor([6, 4], dtype=torch.int32, device=device),
             kv_seq_lens_host_values=[6, 4],
@@ -519,7 +517,6 @@ def test_ordinary_slab_replay_refreshes_host_tables_per_graph_entry() -> None:
         metadata = SimpleNamespace(
             block_table=torch.tensor([[1, 0, -1], [2, 0, -1]], dtype=torch.int32, device=device),
             slot_mapping=torch.tensor([129, -1], dtype=torch.int32, device=device),
-            q_seq_lens=torch.ones(2, dtype=torch.int32, device=device),
             q_cu_seq_lens=torch.tensor([0, 1, 2], dtype=torch.int32, device=device),
             q_cu_seq_lens_host_values=[0, 1, 2],
             kv_seq_lens=torch.tensor([6, 4], dtype=torch.int32, device=device),
@@ -624,7 +621,7 @@ def test_shared_full_attention_matches_dense_after_chunked_prefill(layer_id: int
     layout = backends[1].shared_kv_layout
     assert backends[0].shared_kv_layout is None
     assert layout is not None and layout.slot_bytes == page_bytes and layout.conv_row_stride is None
-    attention = Attention(heads, kv_heads, dimension, dimension**-0.5, 0, layer_id)
+    attention = Attention(heads, kv_heads, dimension, 0, layer_id)
     generator = torch.Generator().manual_seed(37031 + layer_id * 7 + width)
     table = [[5, 2], [1, 6]]
     logical_pages = torch.tensor([1, 2, 5, 6], device=device, dtype=torch.int64)
@@ -668,7 +665,6 @@ def test_shared_full_attention_matches_dense_after_chunked_prefill(layer_id: int
         metadata = SimpleNamespace(
             slot_mapping=torch.tensor(slots, device=device, dtype=torch.int32),
             block_table=torch.tensor(blocks, device=device, dtype=torch.int32),
-            q_seq_lens=torch.tensor(counts, device=device, dtype=torch.int32),
             q_cu_seq_lens=torch.tensor(ends, device=device, dtype=torch.int32),
             q_cu_seq_lens_host_values=ends,
             kv_seq_lens=torch.tensor(lengths, device=device, dtype=torch.int32),
@@ -891,7 +887,7 @@ def test_slab_full_device_lengths_ignore_poisoned_writable_scratch(layer_id: int
     layout = backends[1].shared_kv_layout
     assert layout is not None and layout.num_slabs == num_slabs
     assert layout.full_read_padding_row == 6
-    attention = Attention(heads, kv_heads, dimension, dimension**-0.5, 0, layer_id)
+    attention = Attention(heads, kv_heads, dimension, 0, layer_id)
     generator = torch.Generator().manual_seed(70301 + layer_id)
     prefix_tokens = 2 * page_size
     prefix_keys = (torch.randn(prefix_tokens, kv_heads, dimension, generator=generator) * 0.2).to(torch.bfloat16)
@@ -929,7 +925,6 @@ def test_slab_full_device_lengths_ignore_poisoned_writable_scratch(layer_id: int
         metadata = SimpleNamespace(
             slot_mapping=torch.arange(3 * page_size, 3 * page_size + width, dtype=torch.int32, device=device),
             block_table=torch.tensor([[2, 1, 3, 0, 0, 0, 0, 0]] * width, dtype=torch.int32, device=device),
-            q_seq_lens=torch.ones(width, dtype=torch.int32, device=device),
             q_cu_seq_lens=torch.arange(width + 1, dtype=torch.int32, device=device),
             q_cu_seq_lens_host_values=list(range(width + 1)),
             kv_seq_lens=torch.tensor(live_lengths, dtype=torch.int32, device=device),
@@ -1086,7 +1081,7 @@ def test_ordinary_draft_graph_reads_growing_kv_prefix(
         caches = [LayerCache(key=key, value=value)]
     backend.bind_kv_caches(caches)
     assert (backend.shared_kv_layout is not None) == shared_draft
-    attention = Attention(heads, kv_heads, dimension, dimension**-0.5, 0, 0)
+    attention = Attention(heads, kv_heads, dimension, 0, 0)
     query = torch.zeros(rows, heads * dimension, device=device, dtype=key.dtype)
     projected = torch.zeros(rows, kv_heads * dimension, device=device, dtype=key.dtype)
 
@@ -1116,15 +1111,16 @@ def test_ordinary_draft_graph_reads_growing_kv_prefix(
             kv_seq_lens=torch.tensor(lengths, dtype=torch.int32, device=device),
             kv_seq_lens_host_values=lengths,
             kv_cu_seq_lens=None,
-            q_seq_lens=torch.ones(rows, dtype=torch.int32, device=device),
             q_cu_seq_lens=torch.arange(rows + 1, dtype=torch.int32, device=device),
             q_cu_seq_lens_host_values=list(range(rows + 1)),
             slot_mapping=torch.full((rows,), -1, dtype=torch.int32, device=device),
             linear_state_indices=None,
         )
         if shared_draft:
-            metadata.is_dummy = dummy
-            if not dummy:
+            if dummy:
+                metadata.graph_q_cu_seq_lens_host_values = metadata.q_cu_seq_lens_host_values
+                metadata.q_cu_seq_lens_host_values = [0]
+            else:
                 metadata.shared_full_block_table = (12 + 2 * table).contiguous()
                 metadata.shared_full_slot_mapping = metadata.slot_mapping
                 metadata.shared_full_read_padding_page = 6
@@ -1168,7 +1164,7 @@ def test_prepared_decode_slot_reads_its_own_kv_lengths(monkeypatch: pytest.Monke
     key = torch.zeros(33, page_size, kv_heads, dimension, device=device, dtype=torch.bfloat16)
     caches = [LayerCache(key=key, value=values.contiguous().to(device=device, dtype=key.dtype))]
     backend.bind_kv_caches(caches)
-    attention = Attention(heads, kv_heads, dimension, dimension**-0.5, 0, 0)
+    attention = Attention(heads, kv_heads, dimension, 0, 0)
     query = torch.zeros(rows, heads * dimension, device=device, dtype=key.dtype)
     projected = torch.zeros(rows, kv_heads * dimension, device=device, dtype=key.dtype)
 
@@ -1192,7 +1188,6 @@ def test_prepared_decode_slot_reads_its_own_kv_lengths(monkeypatch: pytest.Monke
             kv_seq_lens=torch.tensor(lengths, dtype=torch.int32, device=device),
             kv_seq_lens_host_values=lengths,
             kv_cu_seq_lens=None,
-            q_seq_lens=torch.ones(rows, dtype=torch.int32, device=device),
             q_cu_seq_lens=torch.arange(rows + 1, dtype=torch.int32, device=device),
             q_cu_seq_lens_host_values=list(range(rows + 1)),
             slot_mapping=torch.full((rows,), -1, dtype=torch.int32, device=device),
@@ -1272,8 +1267,7 @@ def test_windowed_draft_attention_matches_global_reference_across_long_contexts(
     for _ in range(2):
         metadata = SimpleNamespace(
             slot_mapping=torch.full((batch * width,), -1, dtype=torch.int32, device=device),
-            q_seq_lens=torch.full((batch,), width, dtype=torch.int32, device=device),
-            q_cu_seq_lens_host_values=[width, 2 * width],
+            q_cu_seq_lens_host_values=[0, width, 2 * width],
             block_table=table_host.to(device),
             kv_seq_lens=torch.full((batch,), width, dtype=torch.int32, device=device),
             kv_seq_lens_host_values=[source_pages * page_size] * batch,
@@ -1353,7 +1347,6 @@ def test_live_device_attention_excludes_rejected_kv_tail(graph: bool) -> None:
     backend.bind_kv_caches([LayerCache(key=key, value=value)])
     metadata = SimpleNamespace(
         slot_mapping=torch.zeros(2, device=device, dtype=torch.int32),
-        q_seq_lens=torch.ones(2, device=device, dtype=torch.int32),
         q_cu_seq_lens_host_values=[0, 1, 2],
         block_table=torch.tensor([[0], [1]], device=device, dtype=torch.int32),
         kv_seq_lens=lengths,
@@ -1457,7 +1450,6 @@ def test_refreshed_attention_hidden_matches_reexecuted_first_body(draft_width: i
         backend.bind_kv_caches([LayerCache(key=key, value=value)])
         metadata = SimpleNamespace(
             slot_mapping=torch.zeros(count, device=device, dtype=torch.int32),
-            q_seq_lens=torch.ones(count, device=device, dtype=torch.int32),
             q_cu_seq_lens_host_values=list(range(count + 1)),
             block_table=torch.tensor(table, device=device, dtype=torch.int32).view(count, 1),
             kv_seq_lens=lengths,
@@ -1587,7 +1579,7 @@ def test_non_causal_decode_matches_live_prefix_without_prefill_flags(width: int,
     caches = [LayerCache(key, value)]
     backend = NpuPagedAttentionBackend(heads, 1, dimension, 0.125, 0, False, device, key.dtype, causal=False)
     backend.bind_kv_caches(caches)
-    attention = Attention(heads, 1, dimension, 0.125, 0, 0, causal=False)
+    attention = Attention(heads, 1, dimension, 0, 0, causal=False, scale=0.125)
     query = torch.zeros(2 * width, heads * dimension, device=device, dtype=key.dtype)
     projected = torch.zeros(2 * width, dimension, device=device, dtype=key.dtype)
 
@@ -1602,13 +1594,11 @@ def test_non_causal_decode_matches_live_prefix_without_prefill_flags(width: int,
     for lengths in ([5, 9], [11, 7]):
         metadata = StaticGraphAttentionMetadata(
             slot_mapping=torch.full_like(tokens, -1),
-            q_seq_lens=torch.full((2,), width, dtype=torch.int32, device=device),
             q_cu_seq_lens=torch.tensor([0, width, 2 * width], dtype=torch.int32, device=device),
-            q_cu_seq_lens_host_values=[width, 2 * width],
+            q_cu_seq_lens_host_values=[0, width, 2 * width],
             block_table=torch.tensor([[1], [2]], dtype=torch.int32, device=device),
             kv_seq_lens=torch.tensor(lengths, dtype=torch.int32, device=device),
             kv_seq_lens_host_values=list(lengths),
-            max_query_len=width,
             is_causal=False,
         )
         if graph:

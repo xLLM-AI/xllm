@@ -315,21 +315,19 @@ class DeepseekV4CompressorTest : public ::testing::Test {
     attn_metadata.use_ragged_kv_ = !has_prefix;
     attn_metadata.use_paged_prefill_ = !is_decode && has_prefix;
     attn_metadata.is_causal = !is_decode;
-    attn_metadata.set_query_lengths({static_cast<int32_t>(q_len)});
+    attn_metadata.q_cu_seq_lens_host_ = {0, static_cast<int32_t>(q_len)};
     attn_metadata.max_seq_len = max_kv_len;
     attn_metadata.total_kv_len = total_kv_len;
     attn_metadata.q_cu_seq_lens = torch::tensor(q_cu_seq_lens, int_options_);
     attn_metadata.kv_cu_seq_lens = torch::tensor(kv_cu_seq_lens, int_options_);
-    attn_metadata.q_seq_lens = torch::tensor(q_seq_lens, int_options_);
     attn_metadata.kv_seq_lens = torch::tensor(kv_seq_lens, int_options_);
     attn_metadata.block_table =
         make_paged_table(batch_size, compressed_blocks, int_options_);
     attn_metadata.slot_mapping = slot_mapping;
     dsa_metadata.q_cu_seq_lens = attn_metadata.q_cu_seq_lens;
     dsa_metadata.kv_cu_seq_lens = attn_metadata.kv_cu_seq_lens;
-    dsa_metadata.q_seq_lens = attn_metadata.q_seq_lens;
+    dsa_metadata.q_seq_lens = torch::tensor(q_seq_lens, int_options_);
     dsa_metadata.kv_seq_lens = attn_metadata.kv_seq_lens;
-    dsa_metadata.seq_lens_q = attn_metadata.q_seq_lens;
     dsa_metadata.seq_lens = attn_metadata.kv_seq_lens;
 
     torch::Tensor hadamard;

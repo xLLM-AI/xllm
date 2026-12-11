@@ -129,7 +129,6 @@ class IndexerImpl : public torch::nn::Module {
       const torch::Tensor& k_gathered,
       torch::Tensor& k_cache,
       const AttentionMetadata& attn_metadata,
-      const torch::Tensor& gathered_slot_mapping,
       const v32_cp::DeepseekV32CPContext& cp_ctx,
       const std::optional<torch::Tensor>& k_cache_scale = std::nullopt);
 

@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import flashinfer
 import torch
@@ -25,7 +25,7 @@ from xllm_kernel.ops.kv_cache import CONVERT_XQA_PAGES_OPERATION, WRITE_FP8_KV_O
 from xllm_kernel.ops.quantization import QUANTIZE_QUERY_FP8_OPERATION, quantize_query_fp8
 
 from scripts.logger import logger
-from xllm.python.attention.backend import AttentionMetadata, LayerCache
+from xllm.python.attention.backend import AttentionMetadata, LayerCache, execution_q_cu_seq_lens, max_query_len
 from xllm.python.attention.flashinfer import FlashInferBackend
 from xllm.python.attention.xqa_decode import _XQA_PAGE_SIZES, XQADecodePlan
 
@@ -125,7 +125,8 @@ class FlashInferFp8KVBackend(FlashInferBackend):
     def prepare(self, metadata: AttentionMetadata, *, graph_mode: bool = False) -> None:
         self._metadata = metadata
         self._active_xqa_plan = None
-        if metadata.is_prefill or metadata.is_chunked_prefill or getattr(metadata, "max_query_len", 1) > 1:
+        self._active_paged_wrapper = None
+        if metadata.is_prefill or metadata.is_chunked_prefill or max_query_len(execution_q_cu_seq_lens(metadata)) > 1:
             wrapper, query_indptr, kv_indptr, last_page = self._paged_query_plan_inputs(metadata, graph_mode)
             wrapper.plan(
                 query_indptr,
@@ -161,9 +162,9 @@ class FlashInferFp8KVBackend(FlashInferBackend):
         metadata = self._metadata
         if metadata is None:
             raise RuntimeError("Native KV prepare() was not called")
-        paged_query = metadata.is_prefill or metadata.is_chunked_prefill or getattr(metadata, "max_query_len", 1) > 1
-        decode_plan = None if paged_query else self._active_xqa_plan
-        if not paged_query and decode_plan is None:
+        decode_plan = self._active_xqa_plan
+        paged_wrapper = self._active_paged_wrapper
+        if paged_wrapper is None and decode_plan is None:
             raise RuntimeError("XQA decode plan must be prepared before writing KV")
         key = k.view(-1, self.num_kv_heads, self.head_dim)
         value = v.view(-1, self.num_kv_heads, self.head_dim)
@@ -173,12 +174,14 @@ class FlashInferFp8KVBackend(FlashInferBackend):
         pages = (cache.key, cache.value)
         write_fp8_kv(key, value, metadata.slot_mapping, *pages, *self._fixed_scales)
         query = q.view(-1, self.num_heads, self.head_dim)
-        if decode_plan is not None:
-            output = decode_plan.run(query, pages, self._decode_workspace, self.scale, *self._fixed_scales)
-        else:
+        if paged_wrapper is not None:
             query = quantize_query_fp8(query, 1.0)
-            output = self._active_paged_wrapper.run(
+            output = paged_wrapper.run(
                 query, pages, k_scale=self._fixed_scales[0], v_scale=self._fixed_scales[1], q_scale=1.0
+            )
+        else:
+            output = cast(XQADecodePlan, decode_plan).run(
+                query, pages, self._decode_workspace, self.scale, *self._fixed_scales
             )
         return output.view(-1, self.num_heads * self.head_dim)
 

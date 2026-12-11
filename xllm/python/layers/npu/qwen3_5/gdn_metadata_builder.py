@@ -15,7 +15,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from itertools import accumulate
+from itertools import pairwise
 from math import gcd
 from typing import TYPE_CHECKING, cast
 
@@ -28,6 +28,7 @@ from xllm.python.attention.backend import (
     LayerCache,
     SharedKVCacheLayout,
     detect_shared_kv_cache_layout,
+    execution_q_cu_seq_lens,
     resolve_linear_state_io_indices,
 )
 from xllm.python.layers.npu.qwen3_5.gdn_metadata import (
@@ -77,14 +78,6 @@ def _build_mega_prefill_indices(
             (conv_read, "ssm"),
             (write_state_indices, "ssm"),
         )
-    )
-
-
-def _compute_mega_prefill_num_matrices(query_lengths: list[int], num_value_heads: int) -> int:
-    if not query_lengths or any(length <= 0 for length in query_lengths):
-        raise ValueError("Qwen3.5 prefill query lengths must be positive")
-    return (
-        sum((length + _MEGA_GDN_CHUNK_SIZE - 1) // _MEGA_GDN_CHUNK_SIZE for length in query_lengths) * num_value_heads
     )
 
 
@@ -201,7 +194,6 @@ class Qwen3_5GdnMetadataBuilder:
             "state_indices",
             "num_accepted_tokens",
             "packed_to_dense",
-            "dense_to_packed",
             "cu_seqlens",
             "conv_read_indices",
             "conv_write_indices",
@@ -232,8 +224,10 @@ class Qwen3_5GdnMetadataBuilder:
     ) -> GdnMetadata:
         if self._state_caches is None or self._checkpoint_stride is None:
             raise RuntimeError("Qwen3.5 GDN state caches must be bound before execution")
+        q_cu_seq_lens = input_batch.query_start_loc
+        num_reqs = len(q_cu_seq_lens) - 1
         # A padded graph entry must capture the stateful path for later replays.
-        if input_batch.is_dummy and input_batch.is_padding is None:
+        if not num_reqs and input_batch.is_padding is None:
             return GdnDummyMetadata(self._state_caches)
         device = input_batch.input_ids.device
         if device != self._device:
@@ -241,8 +235,8 @@ class Qwen3_5GdnMetadataBuilder:
         read_indices, write_indices = resolve_linear_state_io_indices(metadata)
         if read_indices is None or write_indices is None:
             raise RuntimeError("Qwen3.5 GDN requires read/write state indices")
-        if read_indices.dim() != 1 or write_indices.shape != read_indices.shape:
-            raise ValueError("Qwen3.5 GDN state indices must be one-dimensional and shape-aligned")
+        if read_indices.dim() != 1:
+            raise ValueError("Qwen3.5 GDN state indices must be one-dimensional")
         read_indices = read_indices.to(device=device, dtype=torch.int32).contiguous()
         write_indices = write_indices.to(device=device, dtype=torch.int32).contiguous()
         is_prefill = metadata.is_prefill or metadata.is_chunked_prefill
@@ -280,30 +274,14 @@ class Qwen3_5GdnMetadataBuilder:
                 packed_read_state_indices=packed_read,
                 packed_write_state_indices=packed_write,
             )
-        query_lengths_host = metadata.q_seq_lens_host
-        if query_lengths_host is None:
-            raise RuntimeError("Qwen3.5 MegaGdnPrefill requires host query lengths")
-        if (
-            query_lengths_host.device.type != "cpu"
-            or query_lengths_host.dim() != 1
-            or query_lengths_host.dtype not in (torch.int32, torch.int64)
-        ):
-            raise ValueError("Qwen3.5 host query lengths must be a CPU int32/int64 vector")
-        query_lengths: list[int] = query_lengths_host.tolist()
-        query_ends = list(accumulate(query_lengths, initial=0))
-        if (
-            len(query_lengths) != input_batch.num_reqs
-            or tuple(int(value) for value in input_batch.num_scheduled_tokens) != tuple(query_lengths)
-            or tuple(int(value) for value in input_batch.query_start_loc) != tuple(query_ends)
-            or len(input_batch.num_computed_tokens) != input_batch.num_reqs
-            or len(input_batch.is_prefilling) != input_batch.num_reqs
-        ):
-            raise ValueError("Qwen3.5 GDN request layout disagrees with the execution batch")
-        if len(query_lengths) != write_indices.numel() or sum(query_lengths) != input_batch.num_tokens:
-            raise ValueError("Qwen3.5 packed token count does not match host query lengths")
         has_initial_state = metadata.has_initial_state
         if has_initial_state is None:
             raise RuntimeError("has_initial_state is required by Qwen3.5 prefill")
+        if num_reqs != write_indices.numel() or q_cu_seq_lens[-1] != input_batch.num_tokens:
+            raise ValueError("Qwen3.5 packed tokens and state rows must match the execution batch")
+        cu_seqlens = metadata.q_cu_seq_lens
+        if cu_seqlens.shape != (len(q_cu_seq_lens),):
+            raise ValueError("Qwen3.5 cu_seqlens must match the execution batch")
         has_initial_state = has_initial_state.to(device=device, dtype=torch.bool)
         if self._shared_layout is not None and self._shared_layout.num_slabs:
             conv_read, conv_write, ssm_read, ssm_write = self._shared_prefill_indices(
@@ -318,26 +296,6 @@ class Qwen3_5GdnMetadataBuilder:
                 self._shared_layout,
                 self._group_slots,
             )
-        cu_seqlens = metadata.q_cu_seq_lens
-        host_query_ends = getattr(metadata, "q_cu_seq_lens_host_values", None)
-        if host_query_ends and host_query_ends != query_ends and host_query_ends != query_ends[1:]:
-            raise ValueError("Qwen3.5 cumulative query lengths do not match host query lengths")
-        # Prepared Slots expose B cumulative ends for paged attention. GDN's
-        # packed prefill contract instead includes the initial zero (B+1).
-        native_end_only = (
-            cu_seqlens is not None
-            and cu_seqlens.dim() == 1
-            and cu_seqlens.numel() == len(query_lengths)
-            and host_query_ends == query_ends[1:]
-        )
-        if native_end_only and cu_seqlens.device.type == "cpu" and cu_seqlens.tolist() != query_ends[1:]:
-            raise ValueError("Qwen3.5 cumulative query lengths do not match host query lengths")
-        if cu_seqlens is None or native_end_only or (cu_seqlens.device.type != "cpu" and not host_query_ends):
-            cu_seqlens = torch.tensor(query_ends, dtype=torch.int32, device=device)
-        if cu_seqlens.dim() != 1 or cu_seqlens.numel() != len(query_lengths) + 1:
-            raise ValueError("Qwen3.5 cu_seqlens must contain B+1 entries")
-        if cu_seqlens.device.type == "cpu" and cu_seqlens.tolist() != query_ends:
-            raise ValueError("Qwen3.5 cumulative query lengths do not match host query lengths")
         return GdnPrefillMetadata(
             self._state_caches,
             conv_read,
@@ -345,7 +303,11 @@ class Qwen3_5GdnMetadataBuilder:
             ssm_read,
             ssm_write,
             cu_seqlens.to(device=device, dtype=torch.int32).contiguous(),
-            _compute_mega_prefill_num_matrices(query_lengths, self._num_value_heads),
+            sum(
+                (end - start + _MEGA_GDN_CHUNK_SIZE - 1) // _MEGA_GDN_CHUNK_SIZE
+                for start, end in pairwise(input_batch.query_start_loc)
+            )
+            * self._num_value_heads,
             layer_groups=self._layer_groups,
             shared_checkpoint_stride=self._checkpoint_stride if self._shared_layout is not None else None,
         )
@@ -444,7 +406,7 @@ class Qwen3_5GdnMetadataBuilder:
         width = self._checkpoint_stride
         if not 2 <= width <= 17:
             raise ValueError("Qwen3.5 MegaGdnMtpDecode requires 2 to 17 checkpoints per state slot")
-        batch_size = metadata.num_requests
+        batch_size = metadata.q_cu_seq_lens.numel() - 1
         if state_indices.numel() != batch_size:
             raise ValueError("Qwen3.5 MTP requires one state slot per request")
         accepted = metadata.num_accepted_tokens
@@ -461,21 +423,12 @@ class Qwen3_5GdnMetadataBuilder:
             ):
                 raise ValueError("Qwen3.5 MTP requires contiguous int32 accepted lengths per logical sequence")
             return GdnVerifyMetadata(self._state_caches, state_indices, accepted, width, None)
-        query_lengths_host = metadata.q_seq_lens_host
-        if (
-            query_lengths_host is None
-            or query_lengths_host.device.type != "cpu"
-            or query_lengths_host.ndim != 1
-            or query_lengths_host.dtype not in (torch.int32, torch.int64)
-        ):
-            raise ValueError("Qwen3.5 MTP requires sequence-scoped CPU query lengths")
-        lengths = query_lengths_host.tolist()
-        if len(lengths) != batch_size or any(length <= 0 or length > width for length in lengths):
+        q_cu_seq_lens = execution_q_cu_seq_lens(metadata)
+        if len(q_cu_seq_lens) != batch_size + 1 or q_cu_seq_lens[-1] != input_batch.num_tokens_after_padding:
+            raise ValueError("Qwen3.5 MTP q_cu_seq_lens must describe every request and packed token")
+        lengths = [end - start for start, end in pairwise(q_cu_seq_lens)]
+        if any(length <= 0 or length > width for length in lengths):
             raise ValueError("Qwen3.5 MTP query lengths must be in [1, checkpoint stride]")
-        token_count = sum(lengths)
-        # Bound graph metadata includes dummy rows from its static input bucket.
-        if token_count != input_batch.num_tokens_after_padding:
-            raise ValueError("Qwen3.5 MTP query lengths must cover every packed token")
         if accepted is None:
             accepted = torch.ones_like(state_indices)
             accepted_host = (1,) * batch_size

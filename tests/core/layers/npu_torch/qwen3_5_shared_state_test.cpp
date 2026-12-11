@@ -124,8 +124,7 @@ TEST(Qwen35SharedStateTest, PreservesPrefixAcrossPrefillAndDecodeBranches) {
     const int64_t ssm_destination = prefill ? 7 : 9;
     AttentionMetadata metadata;
     metadata.use_ragged_kv_ = prefill;
-    metadata.set_query_lengths({length});
-    metadata.q_seq_lens = torch::tensor({length}, options.dtype(torch::kInt32));
+    metadata.q_cu_seq_lens_host_ = {0, length};
     metadata.q_cu_seq_lens =
         torch::tensor({0, length}, options.dtype(torch::kInt32));
     ModelParams params;
@@ -134,7 +133,7 @@ TEST(Qwen35SharedStateTest, PreservesPrefixAcrossPrefillAndDecodeBranches) {
     params.embedding.linear_state_ids = {write_slot};
     params.embedding.linear_state_read_ids = {read_slot};
     params.linear_state_validity_mask = {1};
-    params.parallel.query_start_loc = {0, length};
+    params.attention.host.q_cu_seq_lens = {0, length};
     const torch::Tensor hidden = weight({length, 64});
     const torch::Tensor expected =
         layer->forward(hidden, metadata, reference, params);

@@ -141,8 +141,8 @@ def test_qwen3_cuda_graph_preserves_outputs_across_replays(
         metadata = SimpleNamespace(
             is_prefill=False,
             is_chunked_prefill=False,
-            max_query_len=query_width,
-            qo_indptr=torch.arange(0, query_width * batch_size + 1, query_width, dtype=torch.int32, device=device),
+            q_cu_seq_lens_host_values=list(range(0, (batch_size + 1) * query_width, query_width)),
+            q_cu_seq_lens=torch.arange(0, query_width * batch_size + 1, query_width, dtype=torch.int32, device=device),
             slot_mapping=pages.repeat_interleave(query_width) * 128 + positions,
             kv_cu_seq_lens=torch.tensor(cumulative_lengths, dtype=torch.int32, device=device),
             kv_seq_lens_host=torch.tensor(per_seq_lengths, dtype=torch.int32),

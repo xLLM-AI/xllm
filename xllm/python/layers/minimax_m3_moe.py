@@ -159,7 +159,9 @@ class MiniMaxM3Dispatch:
             group = self._mc2_group
             mask = layout.pad_dispatch(mask)
         # An empty source can become active on the next replay of this bucket.
-        return MiniMaxM3MoEBatch(layout, mask, group, is_dummy=not graph and metadata.is_dummy)
+        return MiniMaxM3MoEBatch(
+            layout, mask, group, is_dummy=not graph and len(metadata.q_cu_seq_lens_host_values) == 1
+        )
 
 
 class MiniMaxM3MLP(nn.Module):

@@ -58,7 +58,6 @@ inline void Glm5NextGraphMetadataState::prepare(const torch::Tensor& positions,
   params.attn_metadata = metadata_;
   auto& attn = *params.attn_metadata;
   attn.kv_seq_lens = attention.kv_seq_lens;
-  attn.q_seq_lens = attention.q_seq_lens;
 }
 
 }  // namespace xllm::mlu::model
