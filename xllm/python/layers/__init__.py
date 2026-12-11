@@ -19,30 +19,33 @@ models whose native fusion boundaries differ by device keep their lowering in
 ``layers/<device>/`` and select it once when the model is constructed.
 """
 
-from xllm.python.layers.attention import Attention
-from xllm.python.layers.dflash2_grouped_conv import DFlash2GroupedConv
-from xllm.python.layers.embedding import HiddenParallelEmbedding
-from xllm.python.layers.fused_moe import FusedMoE
-from xllm.python.layers.gated_mlp import GatedMLP
-from xllm.python.layers.layernorm import GemmaRMSNorm, RMSNorm
-from xllm.python.layers.linear import ColumnParallelLinear, RowParallelLinear
-from xllm.python.layers.rotary_embedding import (
-    RotaryEmbedding,
-    apply_rotary_half,
-    gather_half_rope_cos_sin,
-)
+from importlib import import_module
+from typing import Any
 
-__all__ = [
-    "Attention",
-    "DFlash2GroupedConv",
-    "FusedMoE",
-    "GatedMLP",
-    "RMSNorm",
-    "GemmaRMSNorm",
-    "RotaryEmbedding",
-    "apply_rotary_half",
-    "gather_half_rope_cos_sin",
-    "ColumnParallelLinear",
-    "RowParallelLinear",
-    "HiddenParallelEmbedding",
-]
+_EXPORT_MODULES = {
+    "Attention": "attention",
+    "DFlash2GroupedConv": "dflash2_grouped_conv",
+    "FusedMoE": "fused_moe",
+    "GatedMLP": "gated_mlp",
+    "RMSNorm": "layernorm",
+    "GemmaRMSNorm": "layernorm",
+    "RotaryEmbedding": "rotary_embedding",
+    "apply_rotary_half": "rotary_embedding",
+    "gather_half_rope_cos_sin": "rotary_embedding",
+    "ColumnParallelLinear": "linear",
+    "RowParallelLinear": "linear",
+    "HiddenParallelEmbedding": "embedding",
+}
+
+
+def __getattr__(name: str) -> Any:
+    # DiT imports individual layers and initializes only its selected kernels.
+    module_name = _EXPORT_MODULES.get(name)
+    if module_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(import_module(f"{__name__}.{module_name}"), name)
+    globals()[name] = value
+    return value
+
+
+__all__ = list(_EXPORT_MODULES)

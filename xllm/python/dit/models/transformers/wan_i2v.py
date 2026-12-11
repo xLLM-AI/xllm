@@ -24,13 +24,13 @@ from torch.nn import functional as F
 from scripts.logger import logger
 from xllm.python import _load_kernel_package
 from xllm.python.dit.parallel import (
-    ParallelLinear,
     ParallelRMSNorm,
     SequenceParallel,
     StateDictShard,
     TensorParallel,
     load_component_weights,
 )
+from xllm.python.layers.parallel_linear import ParallelLinear
 
 _LaserAttention = Callable[[torch.Tensor, torch.Tensor, torch.Tensor, float], torch.Tensor]
 _NormModulation = Callable[[torch.Tensor, torch.Tensor, torch.Tensor, float], torch.Tensor]

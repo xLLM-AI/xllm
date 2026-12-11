@@ -30,13 +30,13 @@ from torch.nn import functional as F
 
 from xllm.python import _load_kernel_package
 from xllm.python.dit.parallel import (
-    ParallelLinear,
     SequenceParallel,
     StateDictShard,
     TensorParallel,
     load_component_weights,
 )
-from xllm.python.dit.quantized_linear import W8A8ParallelLinear
+from xllm.python.layers.npu.quantized_linear import W8A8ParallelLinear
+from xllm.python.layers.parallel_linear import ParallelLinear
 
 if TYPE_CHECKING:
     from xllm_kernel.ops.attention.rainfusion.backend import MinimaxH3RainfusionRequest

@@ -14,7 +14,7 @@
 
 import torch
 
-from xllm.python.dit.parallel import ParallelLinear
+from xllm.python.layers.parallel_linear import ParallelLinear
 
 
 class W8A8ParallelLinear(ParallelLinear):

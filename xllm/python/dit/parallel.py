@@ -18,7 +18,9 @@ from typing import Protocol
 
 import torch
 from torch import nn
-from torch.nn import functional as F
+
+from xllm.python.layers.parallel_linear import ParallelLinear
+from xllm.python.layers.parallel_linear import TensorParallel as TensorParallel
 
 _WEIGHT_TRANSFER_BATCH_BYTES = 256 * 1024**2
 
@@ -29,73 +31,11 @@ class StateDictShard(Protocol):
 
 
 @dataclass(frozen=True)
-class TensorParallel:
-    rank: int
-    size: int
-    reduce: Callable[[torch.Tensor], torch.Tensor]
-    gather: Callable[[torch.Tensor], torch.Tensor]
-    broadcast: Callable[[torch.Tensor, int], torch.Tensor] | None = None
-
-
-@dataclass(frozen=True)
 class SequenceParallel:
     rank: int
     size: int
     gather: Callable[[torch.Tensor], torch.Tensor]
     exchange: Callable[[torch.Tensor, bool], torch.Tensor]
-
-
-class ParallelLinear(nn.Module):
-    def __init__(
-        self,
-        base: nn.Linear,
-        group: TensorParallel,
-        *,
-        row: bool = False,
-        gather: bool = False,
-        packed: bool = False,
-        row_matmul: Callable[[torch.Tensor, torch.Tensor], torch.Tensor | None] | None = None,
-    ) -> None:
-        super().__init__()
-        self._group = group
-        self._row = row
-        self._gather = gather
-        self._packed = packed
-        self._row_matmul = row_matmul
-        axis = 1 if row else 0
-        parts = 2 if packed else 1
-        shape = list(base.weight.shape)
-        if shape[axis] % (group.size * parts):
-            raise ValueError(f"Cannot shard DiT projection {shape} across {group.size} ranks")
-        shape[axis] //= group.size
-        self.weight = nn.Parameter(torch.empty(shape, device="meta"), requires_grad=False)
-        bias_size = base.out_features if row else shape[0]
-        bias = nn.Parameter(torch.empty(bias_size, device="meta"), requires_grad=False)
-        self.register_parameter("bias", bias if base.bias is not None else None)
-
-    def shard(self, value: torch.Tensor, parameter: str) -> torch.Tensor:
-        if self._row:
-            return value if parameter == "bias" else value.chunk(self._group.size, dim=1)[self._group.rank]
-        if self._packed:
-            # The converted SwiGLU projection stores up and gate contiguously.
-            return torch.cat([part.chunk(self._group.size)[self._group.rank] for part in value.chunk(2)])
-        return value.chunk(self._group.size)[self._group.rank]
-
-    def prepare_weight(self, weight: torch.Tensor) -> torch.Tensor:
-        """Prepare a validated local shard on its execution device."""
-        return weight
-
-    def _project_local(self, hidden_states: torch.Tensor, bias: torch.Tensor | None) -> torch.Tensor:
-        return F.linear(hidden_states, self.weight, bias)
-
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        if self._row:
-            result = self._row_matmul(hidden_states, self.weight) if self._row_matmul is not None else None
-            if result is None:
-                result = self._group.reduce(self._project_local(hidden_states, None))
-            return result if self.bias is None else result + self.bias
-        result = self._project_local(hidden_states, self.bias)
-        return self._group.gather(result) if self._gather else result
 
 
 class ParallelRMSNorm(nn.Module):
