@@ -19,6 +19,7 @@ from xllm.python.distributed.npu.hccl import (
     all_reduce_on_current_stream,
     matmul_reduce_scatter_on_current_stream,
     reduce_scatter_on_current_stream,
+    tp_group_options,
 )
 
 __all__ = [
@@ -26,4 +27,5 @@ __all__ = [
     "all_reduce_on_current_stream",
     "matmul_reduce_scatter_on_current_stream",
     "reduce_scatter_on_current_stream",
+    "tp_group_options",
 ]
