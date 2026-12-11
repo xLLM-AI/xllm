@@ -22,6 +22,7 @@ limitations under the License.
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/speculative_config.h"
+#include "core/framework/model/model_args.h"
 #include "core/framework/model/model_type.h"
 #if defined(USE_NPU)
 #include "core/framework/config/kernel_config.h"
@@ -29,6 +30,34 @@ limitations under the License.
 #include "core/framework/parallel_state/parallel_args.h"
 
 namespace xllm::runtime {
+
+CacheNamespace Options::cache_namespace() const {
+  return is_draft_engine() ? CacheNamespace::SPEC_DRAFT : CacheNamespace::MAIN;
+}
+
+Options& Options::cache_namespace(CacheNamespace cache_namespace) {
+  return is_draft_engine(cache_namespace == CacheNamespace::SPEC_DRAFT);
+}
+
+int64_t Options::effective_kv_cache_tp_size(int64_t tp_size) const {
+  return is_draft_engine() && enable_mtp_draft_body_tp1() ? 1 : tp_size;
+}
+
+void Options::validate_shared_python_kv_cache(const ModelArgs& args) const {
+  const auto& model_type = args.model_type();
+  const bool is_draft = is_draft_engine();
+  const bool mtp_draft = is_draft && is_qwen3_5_mtp_model_type(model_type);
+  const bool qwen_target = is_qwen3_5_target_model_type(model_type);
+  CHECK(model_type == "qwen3_next" || qwen_target || mtp_draft)
+      << "Shared Python KV cache requires a supported Qwen hybrid target "
+         "or full-attention MTP draft.";
+  CHECK((num_speculative_tokens() <= 0 && !is_draft) ||
+        (SpeculativeConfig::is_mtp_algorithm(speculative_algorithm()) &&
+         (qwen_target || mtp_draft)))
+      << "Shared Python KV cache supports Qwen3.5 MTP only.";
+  CHECK(!is_draft || (mtp_draft && !has_linear_attention_layers(args)))
+      << "Shared Python KV cache requires a full-attention-only MTP draft.";
+}
 
 void Options::validate_startup() const {
   CHECK_LT(num_speculative_tokens(), std::numeric_limits<int32_t>::max())

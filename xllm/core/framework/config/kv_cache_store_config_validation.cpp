@@ -20,7 +20,6 @@ limitations under the License.
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/kv_cache_store_config.h"
 #include "core/framework/config/model_config.h"
-#include "core/framework/config/speculative_config.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/model/model_type.h"
 #include "core/framework/model_loader/hf_model_args.h"
@@ -80,31 +79,16 @@ void validate_shared_kv_cache_config(const ModelArgs& args,
       << "Shared KV cache requires a native or Python NPU Torch decoder.";
   CHECK(!options.enable_prefill_piecewise_graph())
       << "Shared KV cache does not support piecewise graphs.";
+  const CacheNamespace cache_namespace = options.cache_namespace();
   if (python_model) {
     CHECK_EQ(options.npu_kernel_backend(), "TORCH");
-    const bool mtp_draft =
-        options.is_draft_engine() &&
-        (model_type == "qwen3_5_mtp" || model_type == "qwen3_5_moe_mtp");
-    CHECK(model_type == "qwen3_next" ||
-          is_qwen3_5_target_model_type(model_type) || mtp_draft)
-        << "Shared Python KV cache requires a supported Qwen hybrid target "
-           "or full-attention MTP draft.";
-    const bool speculative =
-        options.num_speculative_tokens() > 0 || options.is_draft_engine();
-    CHECK(
-        !speculative ||
-        (SpeculativeConfig::is_mtp_algorithm(options.speculative_algorithm()) &&
-         (is_qwen3_5_target_model_type(model_type) || mtp_draft)))
-        << "Shared Python KV cache supports Qwen3.5 MTP only.";
-    CHECK(!options.is_draft_engine() ||
-          (mtp_draft && !has_linear_attention_layers(args)))
-        << "Shared Python KV cache requires a full-attention-only MTP draft.";
+    options.validate_shared_python_kv_cache(args);
   } else {
     CHECK(model_type == "qwen3_next" ||
           is_qwen3_5_target_model_type(model_type))
         << "Shared native KV cache requires a supported Qwen hybrid model.";
-    CHECK(options.num_speculative_tokens() == 0 && !options.is_draft_engine() &&
-          !options.enable_graph())
+    CHECK(options.num_speculative_tokens() == 0 &&
+          cache_namespace == CacheNamespace::MAIN && !options.enable_graph())
         << "Shared native KV cache requires ordinary eager decoding.";
   }
   CHECK(!kv_cache_config.enable_vmm_kvcache() && !options.enable_disagg_pd() &&

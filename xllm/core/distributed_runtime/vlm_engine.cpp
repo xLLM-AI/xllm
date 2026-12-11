@@ -215,9 +215,7 @@ bool VLMEngine::init(
 
   auto kv_cache_cap = estimate_kv_cache_capacity();
 
-  if (!allocate_kv_cache(kv_cache_cap,
-                         /*shared_vmm_layout=*/nullptr,
-                         std::move(transfer_coordinator))) {
+  if (!allocate_kv_cache(kv_cache_cap, std::move(transfer_coordinator))) {
     LOG(ERROR) << "Failed to allocate kv cache";
     return false;
   }
@@ -296,22 +294,8 @@ bool VLMEngine::init_model(MasterStatus master_status,
         KVCacheConfig::get_instance().phy_page_granularity_size();
   }
 
-  // init model for each worker in parallel
-  // multiple workers, call async init
-  std::vector<folly::SemiFuture<bool>> futures;
-  futures.reserve(worker_clients_num_);
-  for (auto& worker : worker_clients_) {
-    futures.push_back(worker->init_model_async(
-        model_path, options_.random_seed(), master_status));
-  }
-  // wait for all futures to complete
-  auto results = folly::collectAll(futures).get();
-  for (const auto& result : results) {
-    if (!result.value()) {
-      return false;
-    }
-  }
-  return true;
+  return distributed_worker_manager_->init_model(
+      model_path, options_.random_seed(), master_status);
 }
 
 KVCacheCapacity VLMEngine::estimate_kv_cache_capacity(
@@ -328,8 +312,8 @@ KVCacheCapacity VLMEngine::estimate_kv_cache_capacity(
 
 bool VLMEngine::allocate_kv_cache(
     const KVCacheCapacity& kv_cache_cap,
-    const VmmKVLayout* shared_vmm_layout,
-    std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator) {
+    std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator,
+    const VmmKVLayout* shared_vmm_layout) {
   const bool enable_state_cache = has_linear_attention_layers(args_) ||
                                   kv_cache_cap.kpool_tail_slot_size() > 0;
 

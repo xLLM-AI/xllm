@@ -24,7 +24,6 @@ limitations under the License.
 #include <unordered_map>
 #include <vector>
 
-#include "core/common/types.h"
 #include "core/kv_cache/layout/cache_layout_types.h"
 #include "core/kv_cache/layout/paged_cache_partition.h"
 #include "core/kv_cache/layout/recurrent_cache_partition.h"
@@ -75,14 +74,12 @@ struct CacheLayoutOptions {
   std::optional<int64_t> n_local_linear_k_heads;
   std::optional<int64_t> n_local_linear_v_heads;
   int64_t num_speculative_tokens = 0;
-  bool is_draft_engine = false;
   bool enable_prefix_cache = false;
   // Explicit storage metadata used by shape-only boundary callers.
   std::optional<bool> mla_packed_c8;
   std::optional<int64_t> linear_conv_state_len;
   std::optional<int64_t> linear_ssm_checkpoint_stride;
   std::optional<int64_t> kpool_tail_len;
-  InstanceRole instance_role = InstanceRole::DEFAULT;
 };
 
 // Validated model cache contents and physical costs per logical unit. Capacity
@@ -102,7 +99,6 @@ class ModelCacheLayout final {
                                                  int32_t tp_size) const;
   const std::string& fingerprint() const { return fingerprint_; }
 
-  ModelCacheLayout with_kpool_tail_len(int64_t tail_tokens) const;
   int64_t grouped_block_bytes(const PagedCachePartition& partition) const;
   int32_t prefix_checkpoint_ratio() const { return prefix_checkpoint_ratio_; }
   int64_t budget_sliding_window() const { return budget_sliding_window_; }
@@ -114,9 +110,6 @@ class ModelCacheLayout final {
   int64_t linear_value_head_dim() const { return linear_value_head_dim_; }
   int64_t block_size() const { return block_size_; }
   int32_t kv_split_size() const { return kv_split_size_; }
-  int64_t n_local_kv_heads() const { return n_local_kv_heads_; }
-  int64_t n_local_linear_k_heads() const { return n_local_linear_k_heads_; }
-  int64_t n_local_linear_v_heads() const { return n_local_linear_v_heads_; }
   const std::vector<int32_t>& full_layers() const { return full_layers_; }
   const std::vector<int32_t>& linear_layers() const { return linear_layers_; }
   const std::vector<int32_t>& indexer_layers() const { return indexer_layers_; }

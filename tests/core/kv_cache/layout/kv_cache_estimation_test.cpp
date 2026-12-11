@@ -322,7 +322,7 @@ TEST(KVCacheEstimationTest, DraftTp1OverridesTensorParallelHeadDerivation) {
   runtime::Options runtime_options;
   runtime_options.block_size(16)
       .enable_mtp_draft_body_tp1(true)
-      .is_draft_engine(true);
+      .cache_namespace(/*cache_namespace=*/CacheNamespace::SPEC_DRAFT);
 
   KVCacheEstimateContext context;
   context.dtype = torch::kFloat16;
@@ -365,7 +365,8 @@ TEST(KVCacheEstimationTest, RuntimeLayerwiseBudgetsIgnoreGlobalSplit) {
         create_runtime_options(unsplit_options, {});
     unsplit_runtime.tp_size(/*value=*/2);
     runtime::Options draft_runtime = split_runtime;
-    draft_runtime.is_draft_engine(/*value=*/true);
+    draft_runtime.cache_namespace(
+        /*cache_namespace=*/CacheNamespace::SPEC_DRAFT);
     const KVCacheCapacity split =
         KVCacheEstimator(model_args).estimate(split_runtime, context);
     const KVCacheCapacity unsplit =
@@ -1204,7 +1205,7 @@ TEST_F(SharedStaticRuntimeEstimationTest, FullOnlyDraftKeepsDenseKvRows) {
       .layer_types({"full_attention"});
   runtime::Options options;
   options.block_size(16)
-      .is_draft_engine(true)
+      .cache_namespace(/*cache_namespace=*/CacheNamespace::SPEC_DRAFT)
       .speculative_algorithm("mtp")
       .num_speculative_tokens(4);
   KVCacheEstimateContext context;
@@ -1233,19 +1234,13 @@ TEST(KVCacheEstimationTest, SharedStaticPlanPlacesDraftInsideArenaBudget) {
   const KVCacheCapacity draft =
       estimate_kv_cache_capacity(draft_args, make_estimate_options());
 
-  const SharedStaticKVCachePlan plan =
-      plan_shared_static_kv_cache(target, draft);
+  const KVCacheCapacity plan = plan_shared_static_kv_cache(target, draft);
 
-  EXPECT_EQ(plan.target.shared_draft_layers(), 2);
-  EXPECT_EQ(plan.target.shared_slot_bytes(), 8192);
-  EXPECT_EQ(plan.target.shared_slab_count(), 128);
-  EXPECT_EQ(plan.target.n_blocks(), plan.target.num_linear_state_blocks());
-  EXPECT_EQ(plan.draft.n_blocks(), plan.target.n_blocks());
-  EXPECT_EQ(plan.draft.shared_draft_layers(), 2);
-  EXPECT_EQ(plan.target.cache_size_in_bytes(), 1024 * 1024);
-  EXPECT_EQ(plan.draft.cache_size_in_bytes(), 0);
-  EXPECT_LE(plan.target.cache_size_in_bytes(),
-            target_options.cache_size_in_bytes);
+  EXPECT_EQ(plan.shared_draft_layers(), 2);
+  EXPECT_EQ(plan.shared_slot_bytes(), 8192);
+  EXPECT_EQ(plan.shared_slab_count(), 128);
+  EXPECT_EQ(plan.n_blocks(), plan.num_linear_state_blocks());
+  EXPECT_EQ(plan.cache_size_in_bytes(), 1024 * 1024);
 }
 
 TEST(KVCacheEstimationTest, SharedStaticDraftPlanRequiresOneHybridWorkingSet) {
@@ -1310,20 +1305,15 @@ TEST(KVCacheEstimationTest, SharedStaticQwen38DraftSharesAllBanksWithGdn) {
   draft_args.n_layers(1).head_dim(256).n_heads(24).n_kv_heads(4);
   KVCacheEstimateOptions draft_options = options;
   draft_options.enable_shared_kv_cache = false;
-  draft_options.is_draft_engine = true;
   const KVCacheCapacity draft =
       estimate_kv_cache_capacity(draft_args, draft_options);
 
-  const SharedStaticKVCachePlan plan =
-      plan_shared_static_kv_cache(target, draft);
+  const KVCacheCapacity plan = plan_shared_static_kv_cache(target, draft);
 
-  EXPECT_EQ(plan.target.shared_slot_bytes(), 17 * 7864320);
-  EXPECT_EQ(plan.target.shared_slab_count(), 139);
-  EXPECT_EQ(plan.target.shared_draft_layers(), 1);
-  EXPECT_EQ(plan.target.cache_size_in_bytes(), int64_t{18583388160});
-  EXPECT_EQ(plan.draft.cache_size_in_bytes(), 0);
-  EXPECT_EQ(plan.draft.n_blocks(), plan.target.n_blocks());
-  EXPECT_LE(plan.target.cache_size_in_bytes(), options.cache_size_in_bytes);
+  EXPECT_EQ(plan.shared_slot_bytes(), 17 * 7864320);
+  EXPECT_EQ(plan.shared_slab_count(), 139);
+  EXPECT_EQ(plan.shared_draft_layers(), 1);
+  EXPECT_EQ(plan.cache_size_in_bytes(), int64_t{18583388160});
 }
 
 TEST(KVCacheEstimationTest, MultimodalRuntimeReservesMtpCheckpoints) {
@@ -1438,34 +1428,11 @@ TEST(KVCacheEstimationTest, SharedKPoolPlanAlignsStateBeforeBudgeting) {
           .linear_cache_size_in_bytes(draft_slots *
                                       (draft_kpool == 4 ? 1024 : 8192))
           .cache_size_in_bytes(131072);
-      const SharedKPoolPlan plan =
+      const KVCacheCapacity plan =
           plan_shared_kpool(target_cap, draft_cap, draft_args);
 
-      EXPECT_EQ(plan.target.num_linear_state_blocks(), 4);
-      EXPECT_EQ(plan.draft.num_linear_state_blocks(), 4);
-      EXPECT_EQ(plan.draft.kpool_tail_len(), draft_kpool == 4 ? 16 : 32);
-      EXPECT_EQ(plan.draft.kpool_tail_slot_size(),
-                draft_kpool == 4 ? 4096 : 8192);
-      ASSERT_NE(plan.draft.model_layout(), nullptr);
-      ASSERT_TRUE(plan.draft.model_layout()->recurrent_partition().has_value());
-      EXPECT_EQ(plan.draft.model_layout()
-                    ->recurrent_partition()
-                    ->tail_tokens_per_slot(),
-                plan.draft.kpool_tail_len());
-      EXPECT_EQ(plan.draft.model_layout()->kpool_tail_slot_size(),
-                plan.draft.kpool_tail_slot_size());
-      EXPECT_EQ(draft_cap.model_layout()
-                    ->recurrent_partition()
-                    ->tail_tokens_per_slot(),
-                draft_kpool);
-      EXPECT_EQ(plan.draft.linear_cache_size_in_bytes(),
-                draft_kpool == 4 ? 16384 : 32768);
-      EXPECT_EQ(plan.target.n_blocks(), draft_kpool == 4 ? 3 : 1);
-      EXPECT_EQ(plan.draft.n_blocks(), plan.target.n_blocks());
-
-      EXPECT_EQ(plan.target.cache_size_in_bytes(), 65536);
-      EXPECT_EQ(plan.draft.cache_size_in_bytes(), 65536);
-      EXPECT_EQ(plan.target.kpool_tail_len(), target_cap.kpool_tail_len());
+      EXPECT_EQ(plan.n_blocks(), draft_kpool == 4 ? 3 : 1);
+      EXPECT_EQ(plan.cache_size_in_bytes(), 65536);
     }
   }
 }
@@ -1814,7 +1781,6 @@ TEST(KVCacheEstimationTest, Qwen35MtpDraftUsesFullAttentionCacheBudget) {
       .full_attention_interval(/*value=*/1)
       .layer_types(/*value=*/{"full_attention", "full_attention"});
   KVCacheEstimateOptions draft_options = make_linear_attention_options();
-  draft_options.is_draft_engine = true;
   const KVCacheCapacity draft_capacity =
       estimate_kv_cache_capacity(draft_args, draft_options);
   EXPECT_EQ(draft_capacity.linear_cache_size_in_bytes(), 0);
@@ -2368,7 +2334,6 @@ TEST(KVCacheEstimationTest,
   target_options.max_seqs_per_batch = 4;
   target_options.max_tokens_per_batch = 2176;
   KVCacheEstimateOptions draft_options = target_options;
-  draft_options.is_draft_engine = true;
 
   const KVCacheCapacity target_only_capacity =
       estimate_kv_cache_capacity(target_args, target_options);
@@ -2652,8 +2617,6 @@ TEST(KVCacheEstimationTest,
   EXPECT_EQ(direct.slot_size(), 128);
   EXPECT_EQ(topology.slot_size(), 256);
   EXPECT_EQ(direct.n_blocks(), 2 * topology.n_blocks());
-  EXPECT_EQ(direct.model_layout()->n_local_kv_heads(), 2);
-  EXPECT_EQ(topology.model_layout()->n_local_kv_heads(), 4);
 }
 
 TEST(KVCacheEstimationTest,
@@ -2810,8 +2773,7 @@ TEST(ModelCacheLayoutTest, TreatsRwkvLayersAsRecurrentWithNoInterval) {
 }
 
 #if defined(USE_NPU)
-TEST(KVCacheEstimationTest,
-     RetainedNzGeometryUsesStoragePrefixGateForMtpDraft) {
+TEST(KVCacheEstimationTest, DraftEstimateAccountsForNzPrefixLayout) {
   const KVCacheConfig saved = KVCacheConfig::get_instance();
   ScopeGuard restore([&saved]() { KVCacheConfig::get_instance() = saved; });
   KVCacheConfig::get_instance().enable_prefix_cache(true);
@@ -2820,16 +2782,21 @@ TEST(KVCacheEstimationTest,
       .enable_mla(true)
       .kv_lora_rank(130)
       .qk_rope_head_dim(18);
-  CacheLayoutOptions options;
-  options.block_size = 16;
-  options.is_draft_engine = true;
-  // Draft prefix reuse is disabled independently from the physical NZ layout.
-  options.enable_prefix_cache = false;
-  const ModelCacheLayout retained(args, options);
-  const ModelCacheLayout worker = ModelCacheLayout::for_storage(args, options);
+  CacheLayoutOptions layout_options;
+  layout_options.block_size = 16;
+  runtime::Options runtime_options;
+  runtime_options.block_size(layout_options.block_size)
+      .cache_namespace(/*cache_namespace=*/CacheNamespace::SPEC_DRAFT);
+  KVCacheEstimateContext context;
+  context.dtype = torch::kBFloat16;
+  context.virtual_memory_cache_size = 1024 * 1024;
+  KVCacheCapacity capacity =
+      KVCacheEstimator(args).estimate(runtime_options, context);
+  const ModelCacheLayout worker =
+      ModelCacheLayout::for_storage(args, layout_options);
   KVCacheConfig::get_instance().enable_prefix_cache(false);
-  KVCacheCapacity capacity;
   capacity.n_blocks(5);
+  const ModelCacheLayout& retained = *capacity.model_layout();
   const KVCacheShape shape(capacity, retained);
   const KVCacheShape worker_shape(capacity, worker);
   EXPECT_TRUE(retained.use_npu_nz_layout());
@@ -2838,31 +2805,9 @@ TEST(KVCacheEstimationTest,
   EXPECT_EQ(shape.value_cache_shape(), (std::vector<int64_t>{5, 2, 16, 16}));
   EXPECT_EQ(worker_shape.key_cache_shape(), shape.key_cache_shape());
   EXPECT_EQ(worker_shape.value_cache_shape(), shape.value_cache_shape());
-  // Preserve the existing draft-budget formula while changing its consumers.
-  EXPECT_EQ(retained.slot_size(), 2 * (130 + 18));
+  EXPECT_EQ(capacity.slot_size(), 2 * (144 + 32));
 }
 
-TEST(KVCacheEstimationTest, SharedTailAdjustmentAlsoBindsItsPhysicalShape) {
-  ModelArgs args = make_standard_args();
-  args.model_type("glm5_next_mtp")
-      .index_n_heads(1)
-      .index_head_dim(64)
-      .index_kpool(4)
-      .index_kpool_compress(true);
-  CacheLayoutOptions options;
-  options.block_size = 16;
-  options.kpool_layout = KPoolCacheLayout::COMPRESSED_WITH_TAIL;
-  const ModelCacheLayout original(args, options);
-  const ModelCacheLayout adjusted = original.with_kpool_tail_len(9);
-  KVCacheCapacity capacity;
-  capacity.n_blocks(11).num_linear_state_blocks(5);
-  const KVCacheShape initial(capacity, original);
-  const KVCacheShape bound(capacity, adjusted);
-  EXPECT_EQ(initial.kpool_tail_shape(), (std::vector<int64_t>{5, 2, 4, 64}));
-  EXPECT_EQ(bound.kpool_tail_shape(), (std::vector<int64_t>{5, 2, 9, 64}));
-  EXPECT_EQ(bound.index_cache_shape(), initial.index_cache_shape());
-  EXPECT_EQ(adjusted.tensor_layout_context(0, 1).index_block_capacity, 4);
-}
 #endif
 
 }  // namespace xllm

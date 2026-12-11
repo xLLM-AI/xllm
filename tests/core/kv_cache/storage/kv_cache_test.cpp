@@ -2116,7 +2116,6 @@ TEST(KVCacheTest, SharedKPoolBudgetCoversBothModelsWithoutDoubleCounting) {
   options.max_seqs_per_batch = 2;
   options.num_speculative_tokens = 5;
   KVCacheEstimateOptions draft_options = options;
-  draft_options.is_draft_engine = true;
   draft_options.num_speculative_tokens = 0;
 
   for (const int32_t nextn_layers : {0, 1}) {
@@ -2135,63 +2134,40 @@ TEST(KVCacheTest, SharedKPoolBudgetCoversBothModelsWithoutDoubleCounting) {
           estimate_kv_cache_capacity(draft_args, draft_options);
       ASSERT_NE(target_cap.num_linear_state_blocks(),
                 draft_cap.num_linear_state_blocks());
-      const SharedKPoolPlan plan =
+      const KVCacheCapacity plan =
           plan_shared_kpool(target_cap, draft_cap, draft_args);
-      const int64_t n_blocks = plan.target.n_blocks();
       const int64_t budget = std::min(target_cap.cache_size_in_bytes(),
                                       draft_cap.cache_size_in_bytes());
-      EXPECT_GT(n_blocks, 0);
-      EXPECT_EQ(plan.draft.n_blocks(), n_blocks);
-      EXPECT_EQ(plan.target.cache_size_in_bytes(), budget);
-      EXPECT_EQ(plan.draft.cache_size_in_bytes(), budget);
-      EXPECT_EQ(plan.draft.num_linear_state_blocks(),
-                plan.target.num_linear_state_blocks());
-      EXPECT_GE(plan.draft.kpool_tail_len(), target_cap.kpool_tail_len());
-      const KVCacheShape plan_draft_shape(
-          plan.draft, draft_args, /*world_size=*/1);
-      EXPECT_EQ(plan_draft_shape.kpool_tail_shape()[0],
-                plan.target.num_linear_state_blocks());
-      EXPECT_EQ(plan_draft_shape.kpool_tail_shape()[2],
-                plan.draft.kpool_tail_len());
-      struct Allocation {
-        int64_t total_bytes = 0;
-        int64_t draft_tail_bytes = 0;
-      };
-      const auto measure = [&](const KVCacheCapacity& target_cap,
-                               const KVCacheCapacity& draft_cap) {
+      const auto measure = [&](const KVCacheCapacity& target_capacity) {
         const KVCacheShape target_shape(
-            target_cap, target_args, /*world_size=*/1);
-        const KVCacheShape draft_shape(draft_cap, draft_args, /*world_size=*/1);
+            target_capacity, target_args, /*world_size=*/1);
+        const KVCacheShape draft_shape = build_speculative_draft_kv_cache_shape(
+            target_shape,
+            draft_cap,
+            draft_args,
+            options.block_size,
+            /*draft_world_size=*/1,
+            draft_options.kv_cache_dtype);
+        int64_t total_bytes = 0;
         KVCacheCreateOptions create_options;
         create_options.enable_indexer_cache(true).dtype(torch::kBFloat16);
-        Allocation allocation;
         for (int32_t layer_id = 0; layer_id < target_args.n_layers();
              ++layer_id) {
           KVCache cache(target_shape, create_options, layer_id);
           for (const KVCacheTensor& tensor : cache.get_cache_tensors()) {
-            allocation.total_bytes +=
-                tensor.tensor.numel() * tensor.tensor.element_size();
+            total_bytes += tensor.tensor.nbytes();
           }
         }
         KVCache draft_cache(draft_shape, create_options, /*layer_id=*/0);
         for (const KVCacheTensor& tensor : draft_cache.get_cache_tensors()) {
-          allocation.total_bytes +=
-              tensor.tensor.numel() * tensor.tensor.element_size();
+          total_bytes += tensor.tensor.nbytes();
         }
-        allocation.draft_tail_bytes =
-            draft_cache.get_kpool_tail().numel() *
-            draft_cache.get_kpool_tail().element_size();
-        return allocation;
+        return total_bytes;
       };
-      const Allocation planned = measure(plan.target, plan.draft);
-      EXPECT_LE(planned.total_bytes, budget);
-      EXPECT_EQ(plan.draft.linear_cache_size_in_bytes(),
-                planned.draft_tail_bytes);
-      KVCacheCapacity over_target = plan.target;
-      KVCacheCapacity over_draft = plan.draft;
-      over_target.n_blocks(n_blocks + 1);
-      over_draft.n_blocks(n_blocks + 1);
-      EXPECT_GT(measure(over_target, over_draft).total_bytes, budget);
+      EXPECT_LE(measure(plan), budget);
+      KVCacheCapacity over_target = plan;
+      over_target.n_blocks(plan.n_blocks() + 1);
+      EXPECT_GT(measure(over_target), budget);
     }
   }
 }

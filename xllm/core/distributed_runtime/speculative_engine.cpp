@@ -26,9 +26,11 @@ limitations under the License.
 #include "common/metrics.h"
 #include "core/common/types.h"
 #include "core/distributed_runtime/distributed_vmm_coordinator.h"
+#include "core/distributed_runtime/kv_capacity_planner.h"
 #include "core/framework/config/kv_cache_config.h"
-#include "core/framework/config/speculative_config.h"
 #include "core/framework/eplb/eplb_controller.h"
+#include "core/framework/model_loader/model_loader.h"
+#include "core/framework/speculative/draft_config.h"
 #include "core/kv_cache/layout/kv_cache_estimation.h"
 #include "core/kv_cache/layout/vmm_kv_layout.h"
 #include "core/util/tensor_options.h"
@@ -44,32 +46,10 @@ SpeculativeEngineBase<TargetEngine>::~SpeculativeEngineBase() = default;
 template <typename TargetEngine>
 SpeculativeEngineBase<TargetEngine>::SpeculativeEngineBase(
     const runtime::Options& options)
-    : options_(options) {
-  distributed_worker_manager_ =
-      std::make_shared<DistributedWorkerManager>(options);
-
-  engine_ =
-      std::make_unique<TargetEngine>(options_, distributed_worker_manager_);
-
-  if (!SpeculativeConfig::is_suffix_algorithm(
-          options.speculative_algorithm())) {
-    // draft engine
-    // In vlm mtp case, we'd like to use llm backend instead of vlm backend for
-    // draft engine.
-    runtime::Options draft_engine_options = options_;
-    // The draft engine always runs on the target's device list.
-    draft_engine_options.model_path(options_.draft_model_path().value())
-        .devices(options.devices())
-        .backend("llm")
-        .enable_graph(/*enable_graph=*/false)
-        .is_draft_engine(true);
-    if (KVCacheConfig::get_instance().enable_vmm_kvcache()) {
-      draft_engine_options.model_id(options_.model_id() + "::mtp_draft");
-    }
-    draft_engine_ = std::make_unique<LLMEngine>(draft_engine_options,
-                                                distributed_worker_manager_);
-  }
-}
+    : distributed_worker_manager_(
+          std::make_shared<DistributedWorkerManager>(options)),
+      engine_(std::make_unique<TargetEngine>(options,
+                                             distributed_worker_manager_)) {}
 
 template <typename TargetEngine>
 bool SpeculativeEngineBase<TargetEngine>::init(MasterStatus master_status) {
@@ -81,21 +61,7 @@ bool SpeculativeEngineBase<TargetEngine>::init(
     MasterStatus master_status,
     const LLMEngine::ModelInitCallback& prepare_model,
     std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator) {
-  if (!init_model(master_status, prepare_model)) {
-    return false;
-  }
-
-  if (!allocate_kv_cache(std::move(transfer_coordinator))) {
-    return false;
-  }
-
-  return true;
-}
-
-template <typename TargetEngine>
-bool SpeculativeEngineBase<TargetEngine>::init_model(
-    MasterStatus master_status,
-    const LLMEngine::ModelInitCallback& prepare_model) {
+  const auto& draft_model_path = engine_->options().draft_model_path().value();
   if constexpr (std::is_same_v<TargetEngine, LLMEngine>) {
     if (!engine_->init_model(master_status, prepare_model)) {
       return false;
@@ -107,31 +73,46 @@ bool SpeculativeEngineBase<TargetEngine>::init_model(
   }
 
   model_args_ = engine_->model_args();
+  runtime::Options draft_options = engine_->options();
+  draft_options.model_path(draft_model_path)
+      .backend(/*value=*/"llm")
+      .cache_namespace(/*cache_namespace=*/CacheNamespace::SPEC_DRAFT);
+  auto draft_loader = ModelLoader::create(
+      draft_options.model_path(),
+      draft_options.backend(),
+      build_draft_model_args_adapter(draft_options.speculative_algorithm(),
+                                     draft_options.model_impl()));
+  const ModelArgs draft_model_args = draft_loader->model_args();
+  draft_options.validate(draft_model_args.model_type());
+  const torch::ScalarType draft_dtype = util::parse_dtype(
+      draft_model_args.dtype(), draft_options.devices().front());
+  if (prepare_model && !prepare_model(*draft_loader,
+                                      draft_model_args.n_layers(),
+                                      engine_->dp_size_,
+                                      engine_->dp_local_tp_size_,
+                                      /*master_status=*/MasterStatus::WAKEUP)) {
+    return false;
+  }
+  if (!distributed_worker_manager_->init_model(
+          draft_options.model_path(),
+          draft_options.random_seed(),
+          /*master_status=*/MasterStatus::WAKEUP)) {
+    return false;
+  }
 
-  if (draft_engine_ != nullptr) {
-    if (!draft_engine_->init_model(/*master_status=*/MasterStatus::WAKEUP,
-                                   prepare_model)) {
-      return false;
-    }
+  draft_loader.reset();
 
-    // Draft tokens are detokenized by the target, so the draft engine needs no
-    // tokenizer and no draft/target vocab-compatibility check (not universal;
-    // see llm_engine.cpp).
-
-    // check if the max context length are the same
-    const auto& draft_model_args = draft_engine_->model_args();
-    if (model_args_.max_position_embeddings() !=
-        draft_model_args.max_position_embeddings()) {
-      LOG(WARNING) << "draft and target models have different max context "
-                      "lengths, draft max_position_embeddings: "
-                   << draft_model_args.max_position_embeddings()
-                   << ", target max_position_embeddings: "
-                   << model_args_.max_position_embeddings()
-                   << ", using the minimum between them";
-      model_args_.max_position_embeddings() =
-          std::min(model_args_.max_position_embeddings(),
-                   draft_model_args.max_position_embeddings());
-    }
+  if (model_args_.max_position_embeddings() !=
+      draft_model_args.max_position_embeddings()) {
+    LOG(WARNING) << "draft and target models have different max context "
+                    "lengths, draft max_position_embeddings: "
+                 << draft_model_args.max_position_embeddings()
+                 << ", target max_position_embeddings: "
+                 << model_args_.max_position_embeddings()
+                 << ", using the minimum between them";
+    model_args_.max_position_embeddings() =
+        std::min(model_args_.max_position_embeddings(),
+                 draft_model_args.max_position_embeddings());
   }
 
   engine_->eplb_controller_ =
@@ -141,43 +122,37 @@ bool SpeculativeEngineBase<TargetEngine>::init_model(
                              engine_->options_.eplb_controller_config());
   engine_->forward_input_factory_->set_eplb_controller(
       engine_->eplb_controller_.get());
-  dtype_ = util::parse_dtype(model_args_.dtype(), options_.devices()[0]);
-  return true;
+  const KVCapacityPlanner draft_planner(draft_model_args,
+                                        draft_options,
+                                        draft_dtype,
+                                        engine_->dp_local_tp_size_,
+                                        engine_->worker_clients_,
+                                        /*is_multimodal=*/false);
+  return allocate_kv_cache(
+      draft_model_args, draft_planner, std::move(transfer_coordinator));
 }
 
 template <typename TargetEngine>
 bool SpeculativeEngineBase<TargetEngine>::allocate_kv_cache(
+    const ModelArgs& draft_model_args,
+    const KVCapacityPlanner& draft_planner,
     std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator) {
-  const bool shared_vmm = KVCacheConfig::get_instance().enable_vmm_kvcache() &&
-                          draft_engine_ != nullptr;
+  const bool shared_vmm = KVCacheConfig::get_instance().enable_vmm_kvcache();
   KVCacheCapacity target_kv_cache_cap =
       engine_->estimate_kv_cache_capacity(!shared_vmm);
   std::optional<VmmKVLayout> shared_vmm_layout;
-  const auto allocate_target_cache = [this,
-                                      &transfer_coordinator,
-                                      shared_vmm,
-                                      &shared_vmm_layout](
-                                         const KVCacheCapacity& capacity) {
-    const VmmKVLayout* layout = shared_vmm ? &*shared_vmm_layout : nullptr;
-    if constexpr (std::is_same_v<TargetEngine, LLMEngine>) {
-      return engine_->allocate_kv_cache(capacity, transfer_coordinator, layout);
-    } else {
-      return engine_->allocate_kv_cache(capacity, layout, transfer_coordinator);
-    }
+  const auto allocate_target_cache = [&] {
+    const VmmKVLayout* layout =
+        shared_vmm_layout ? &*shared_vmm_layout : nullptr;
+    return engine_->allocate_kv_cache(
+        target_kv_cache_cap, std::move(transfer_coordinator), layout);
   };
 
-  if (draft_engine_ == nullptr) {
-    return allocate_target_cache(target_kv_cache_cap);
-  }
-
-  KVCacheCapacity draft_kv_cache_cap =
-      draft_engine_->estimate_kv_cache_capacity(!shared_vmm);
+  KVCacheCapacity draft_kv_cache_cap = draft_planner.plan(!shared_vmm);
   if (target_kv_cache_cap.shared_slot_bytes() > 0) {
-    const SharedStaticKVCachePlan plan = plan_shared_static_kv_cache(
-        std::move(target_kv_cache_cap), std::move(draft_kv_cache_cap));
-    return allocate_target_cache(plan.target) &&
-           draft_engine_->allocate_kv_cache(plan.draft,
-                                            std::move(transfer_coordinator));
+    target_kv_cache_cap = plan_shared_static_kv_cache(
+        std::move(target_kv_cache_cap), draft_kv_cache_cap);
+    return allocate_target_cache();
   }
 
   int64_t shared_vmm_blocks = 0;
@@ -210,21 +185,14 @@ bool SpeculativeEngineBase<TargetEngine>::allocate_kv_cache(
 
   if (target_kv_cache_cap.c4_count() > 0 ||
       target_kv_cache_cap.c128_count() > 0) {
-    draft_kv_cache_cap.n_blocks() = target_kv_cache_cap.n_blocks();
-    return allocate_target_cache(target_kv_cache_cap) &&
-           draft_engine_->allocate_kv_cache(draft_kv_cache_cap,
-                                            std::move(transfer_coordinator));
+    return allocate_target_cache();
   }
 
   if (target_kv_cache_cap.kpool_tail_slot_size() > 0 &&
       draft_kv_cache_cap.kpool_tail_slot_size() > 0) {
-    const SharedKPoolPlan plan =
-        plan_shared_kpool(std::move(target_kv_cache_cap),
-                          std::move(draft_kv_cache_cap),
-                          draft_engine_->model_args());
-    return allocate_target_cache(plan.target) &&
-           draft_engine_->allocate_kv_cache(plan.draft,
-                                            std::move(transfer_coordinator));
+    target_kv_cache_cap = plan_shared_kpool(
+        std::move(target_kv_cache_cap), draft_kv_cache_cap, draft_model_args);
+    return allocate_target_cache();
   }
 
   const int64_t kv_cache_size =
@@ -238,14 +206,8 @@ bool SpeculativeEngineBase<TargetEngine>::allocate_kv_cache(
                  : calculate_kv_cache(target_kv_cache_cap, draft_kv_cache_cap);
   CHECK_GT(n_blocks, 0) << "no memory for kv cache";
 
-  // allocate kv cache
-  target_kv_cache_cap.n_blocks() = n_blocks;
-  target_kv_cache_cap.cache_size_in_bytes() = kv_cache_size;
-  draft_kv_cache_cap.n_blocks() = n_blocks;
-  draft_kv_cache_cap.cache_size_in_bytes() = kv_cache_size;
-  return allocate_target_cache(target_kv_cache_cap) &&
-         draft_engine_->allocate_kv_cache(draft_kv_cache_cap,
-                                          std::move(transfer_coordinator));
+  target_kv_cache_cap.n_blocks(n_blocks).cache_size_in_bytes(kv_cache_size);
+  return allocate_target_cache();
 }
 
 // TODO: support dp batches later
@@ -258,10 +220,6 @@ template <typename TargetEngine>
 int64_t SpeculativeEngineBase<TargetEngine>::calculate_kv_cache(
     const KVCacheCapacity& target_kv_cache_cap,
     const KVCacheCapacity& draft_kv_cache_cap) const {
-  CHECK_GT(target_kv_cache_cap.cache_size_in_bytes(), 0)
-      << "no memory for target kv cache";
-  CHECK_GT(draft_kv_cache_cap.cache_size_in_bytes(), 0)
-      << "no memory for draft kv cache";
   const int64_t block_size = target_kv_cache_cap.block_size();
   CHECK_EQ(block_size, draft_kv_cache_cap.block_size())
       << "target and draft kv cache block size must be the same";
@@ -309,7 +267,7 @@ int64_t SpeculativeEngineBase<TargetEngine>::calculate_kv_cache(
       draft_kv_cache_cap.num_indexer_layers() *
           draft_kv_cache_cap.index_block_bytes();
   const int32_t layerwise_split_size =
-      options_.is_draft_engine() ? 1 : options_.layerwise_split_size();
+      engine_->options().layerwise_split_size();
   if (layerwise_split_size > 1) {
     return estimate_layerwise_split_block_count(
         *target_kv_cache_cap.model_layout(),

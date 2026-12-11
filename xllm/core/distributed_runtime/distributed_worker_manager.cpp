@@ -43,6 +43,24 @@ limitations under the License.
 
 namespace xllm {
 
+bool DistributedWorkerManager::init_model(const std::string& model_path,
+                                          int32_t random_seed,
+                                          MasterStatus master_status) const {
+  std::vector<folly::SemiFuture<bool>> futures;
+  futures.reserve(worker_clients_.size());
+  for (const auto& worker : worker_clients_) {
+    futures.push_back(
+        worker->init_model_async(model_path, random_seed, master_status));
+  }
+  const auto results = folly::collectAll(futures).get();
+  for (const auto& result : results) {
+    if (!result.value()) {
+      return false;
+    }
+  }
+  return true;
+}
+
 void DistributedWorkerManager::connect_global_kv_store(
     KVCacheManager& manager,
     const runtime::Options& options) const {
