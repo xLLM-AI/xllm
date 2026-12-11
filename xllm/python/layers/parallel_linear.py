@@ -15,27 +15,30 @@
 """Tensor-parallel linear projections with caller-supplied collectives."""
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from typing import Protocol
 
 import torch
 from torch import nn
 from torch.nn import functional as F
 
 
-@dataclass(frozen=True)
-class TensorParallel:
-    rank: int
-    size: int
-    reduce: Callable[[torch.Tensor], torch.Tensor]
-    gather: Callable[[torch.Tensor], torch.Tensor]
-    broadcast: Callable[[torch.Tensor, int], torch.Tensor] | None = None
+class _TensorParallelGroup(Protocol):
+    @property
+    def rank(self) -> int: ...
+
+    @property
+    def size(self) -> int: ...
+
+    def reduce(self, tensor: torch.Tensor, /) -> torch.Tensor: ...
+
+    def gather(self, tensor: torch.Tensor, /) -> torch.Tensor: ...
 
 
 class ParallelLinear(nn.Module):
     def __init__(
         self,
         base: nn.Linear,
-        group: TensorParallel,
+        group: _TensorParallelGroup,
         *,
         row: bool = False,
         gather: bool = False,

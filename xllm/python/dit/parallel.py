@@ -20,7 +20,6 @@ import torch
 from torch import nn
 
 from xllm.python.layers.parallel_linear import ParallelLinear
-from xllm.python.layers.parallel_linear import TensorParallel as TensorParallel
 
 _WEIGHT_TRANSFER_BATCH_BYTES = 256 * 1024**2
 
@@ -28,6 +27,15 @@ _WEIGHT_TRANSFER_BATCH_BYTES = 256 * 1024**2
 class StateDictShard(Protocol):
     def get_tensor(self, name: str) -> torch.Tensor: ...
     def keys(self) -> list[str]: ...
+
+
+@dataclass(frozen=True)
+class TensorParallel:
+    rank: int
+    size: int
+    reduce: Callable[[torch.Tensor], torch.Tensor]
+    gather: Callable[[torch.Tensor], torch.Tensor]
+    broadcast: Callable[[torch.Tensor, int], torch.Tensor] | None = None
 
 
 @dataclass(frozen=True)
