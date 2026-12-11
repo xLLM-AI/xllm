@@ -122,8 +122,9 @@ continue to come from vcpkg. Distribution packages provide most libraries;
 Ascend's `MSGPACK_CXX_VERSION` and `CLI11_VERSION` build arguments select the
 header releases when those headers are unavailable.
 
-Go follows `GOVER` in the pinned `third_party/Mooncake/dependencies.sh`
-(currently 1.26.10). Ascend development images upgrade `/usr/local/go` in place
+Mooncake is pinned to the official `v0.3.14` release. Go satisfies both `GOVER`
+in `third_party/Mooncake/dependencies.sh` and the etcd module's `go.mod`
+(currently Go 1.26.10). Ascend development images upgrade `/usr/local/go` in place
 and put its `bin` directory first on PATH. Mooncake fetches
 its pinned yalantinglibs dependency during CMake configuration. BuildKit mounts
 the Mooncake sources only during installation.
