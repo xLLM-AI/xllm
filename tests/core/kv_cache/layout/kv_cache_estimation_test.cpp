@@ -35,6 +35,7 @@ limitations under the License.
 #include "core/kv_cache/layout/kv_cache_shape.h"
 #include "core/kv_cache/layout/model_cache_layout.h"
 #include "core/kv_cache/layout/static_kv_layout.h"
+#include "core/kv_cache/storage/kv_tensor_allocator.h"
 #include "core/platform/platform.h"
 #include "core/util/scope_guard.h"
 #include "framework/model/model_args.h"
@@ -600,6 +601,102 @@ KVCacheEstimateOptions make_linear_attention_options() {
 }
 
 }  // namespace
+
+TEST(KVCacheEstimationTest, AsymmetricStateStorageMatchesBudgetedBytes) {
+  for (const int64_t world_size : {1, 2}) {
+    SCOPED_TRACE(world_size);
+    ModelArgs args = make_linear_attention_args();
+    args.model_type("qwen3_next")
+        .linear_num_key_heads(2 * world_size)
+        .linear_num_value_heads(4 * world_size)
+        .linear_key_head_dim(64)
+        .linear_value_head_dim(128)
+        .linear_conv_kernel_dim(4)
+        .mamba_ssm_dtype("float32");
+    KVCacheEstimateOptions options = make_linear_attention_options();
+    options.world_size = world_size;
+    options.n_local_linear_v_heads = 4;
+    options.cache_size_in_bytes = 64 * 1024 * 1024;
+    const KVCacheCapacity capacity = estimate_kv_cache_capacity(args, options);
+    const ModelCacheLayout& layout = *capacity.model_layout();
+    EXPECT_EQ(layout.conv_row_bytes(), 4608);
+    EXPECT_EQ(layout.ssm_row_bytes(), 131072);
+    EXPECT_EQ(capacity.linear_slot_size(), 135680);
+    const KVCacheShape shape(capacity, layout);
+    const int64_t slots = capacity.num_linear_state_blocks();
+    ASSERT_GT(slots, 0);
+#if defined(USE_MUSA)
+    const std::vector<int64_t> expected_conv = {slots, 768, 3};
+#else
+    const std::vector<int64_t> expected_conv = {slots, 3, 768};
+#endif
+#if defined(USE_MUSA) || defined(USE_MLU)
+    const std::vector<int64_t> expected_ssm = {slots, 4, 128, 64};
+#else
+    const std::vector<int64_t> expected_ssm = {slots, 4, 64, 128};
+#endif
+    ASSERT_EQ(shape.conv_cache_shape(), expected_conv);
+    ASSERT_EQ(shape.ssm_cache_shape(), expected_ssm);
+    const auto allocator = default_kv_tensor_allocator();
+    const torch::Tensor conv = allocator->allocate(KVCacheTensorRole::CONV,
+                                                   shape.conv_cache_shape(),
+                                                   torch::kFloat16,
+                                                   torch::kCPU);
+    const torch::Tensor ssm = allocator->allocate(KVCacheTensorRole::SSM,
+                                                  shape.ssm_cache_shape(),
+                                                  torch::kFloat32,
+                                                  torch::kCPU);
+    EXPECT_EQ(conv.sizes().vec(), expected_conv);
+    EXPECT_EQ(ssm.sizes().vec(), expected_ssm);
+    EXPECT_EQ(conv.nbytes(), static_cast<size_t>(slots * 4608));
+    EXPECT_EQ(ssm.nbytes(), static_cast<size_t>(slots * 131072));
+    EXPECT_EQ(ssm.stride(1), 8192);
+    EXPECT_EQ(ssm.stride(2), expected_ssm.back());
+    EXPECT_EQ(conv.nbytes() + ssm.nbytes(),
+              static_cast<size_t>(slots * capacity.linear_slot_size()));
+  }
+}
+
+TEST(ModelCacheLayoutTest, StorageBoundaryPreservesUnequalStateDimensions) {
+  ModelArgs args = make_linear_attention_args();
+  args.linear_num_value_heads(4).linear_key_head_dim(64).linear_value_head_dim(
+      128);
+  CacheLayoutOptions options;
+  options.block_size = 16;
+  options.linear_conv_state_len = 5;
+  options.linear_ssm_checkpoint_stride = 3;
+  const ModelCacheLayout layout = ModelCacheLayout::for_storage(args, options);
+  ASSERT_TRUE(layout.conv_state_shape().has_value());
+  ASSERT_TRUE(layout.ssm_state_shape().has_value());
+#if defined(USE_MUSA)
+  EXPECT_EQ(*layout.conv_state_shape(), (std::vector<int64_t>{768, 5}));
+#else
+  EXPECT_EQ(*layout.conv_state_shape(), (std::vector<int64_t>{5, 768}));
+#endif
+#if defined(USE_MUSA) || defined(USE_MLU)
+  EXPECT_EQ(*layout.ssm_state_shape(), (std::vector<int64_t>{4, 128, 64}));
+#else
+  EXPECT_EQ(*layout.ssm_state_shape(), (std::vector<int64_t>{4, 64, 128}));
+#endif
+  EXPECT_EQ(layout.linear_ssm_checkpoint_stride(), 3);
+}
+
+TEST(ModelCacheLayoutTest, EqualStateDimensionsKeepExistingGeometry) {
+  ModelArgs args = make_linear_attention_args();
+  args.linear_num_value_heads(4).linear_key_head_dim(128).linear_value_head_dim(
+      128);
+  CacheLayoutOptions options;
+  options.block_size = 16;
+  const ModelCacheLayout layout(args, options);
+  ASSERT_TRUE(layout.conv_state_shape().has_value());
+  ASSERT_TRUE(layout.ssm_state_shape().has_value());
+#if defined(USE_MUSA)
+  EXPECT_EQ(*layout.conv_state_shape(), (std::vector<int64_t>{1024, 2}));
+#else
+  EXPECT_EQ(*layout.conv_state_shape(), (std::vector<int64_t>{2, 1024}));
+#endif
+  EXPECT_EQ(*layout.ssm_state_shape(), (std::vector<int64_t>{4, 128, 128}));
+}
 
 TEST(KVCacheEstimationTest, ReservesLinearAttentionState) {
   ModelArgs model_args = make_linear_attention_args();

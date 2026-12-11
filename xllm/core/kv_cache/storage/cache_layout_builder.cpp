@@ -258,6 +258,7 @@ bool append_conv_component(const CacheTensorLayoutContext& context,
                            const std::string& logical_tensor,
                            int64_t global_head_count,
                            int64_t local_head_count,
+                           uint64_t bytes_per_head,
                            uint64_t component_offset_bytes,
                            LogicalShardDescriptor* descriptor,
                            std::string* error) {
@@ -274,9 +275,6 @@ bool append_conv_component(const CacheTensorLayoutContext& context,
   }
   const bool replicated = replica_count > 1;
 
-  const uint64_t bytes_per_head =
-      static_cast<uint64_t>(context.linear_key_head_dim) *
-      tensor.element_size();
   const uint64_t state_count = static_cast<uint64_t>(tensor.size(1));
   const uint64_t physical_state_stride = tensor_stride_bytes(tensor, 1);
   const uint64_t logical_state_stride =
@@ -306,8 +304,7 @@ bool describe_conv(const CacheTensorLayoutContext& context,
                    KVCacheTensor* cache_tensor,
                    std::string* error) {
   const torch::Tensor& tensor = cache_tensor->tensor;
-  if (!tensor.is_contiguous() || tensor.dim() != 3 ||
-      context.linear_key_head_dim <= 0) {
+  if (!tensor.is_contiguous() || tensor.dim() != 3) {
     return fail("CONV cache tensor must use [slot, state, packed_heads]",
                 error);
   }
@@ -321,7 +318,8 @@ bool describe_conv(const CacheTensorLayoutContext& context,
           ? context.linear_value_head_count / context.tp_size
           : 1;
   const int64_t expected_features =
-      context.linear_key_head_dim * (local_key_heads * 2 + local_value_heads);
+      context.linear_key_head_dim * local_key_heads * 2 +
+      context.linear_value_head_dim * local_value_heads;
   if (tensor.size(2) != expected_features) {
     return fail("CONV packed feature size differs from producer metadata",
                 error);
@@ -332,35 +330,40 @@ bool describe_conv(const CacheTensorLayoutContext& context,
   descriptor.resource_scope = CacheResourceScope::SEQUENCE;
   descriptor.spans.reserve(
       static_cast<size_t>(local_key_heads * 2 + local_value_heads));
-  const uint64_t bytes_per_head =
+  const uint64_t key_head_bytes =
       static_cast<uint64_t>(context.linear_key_head_dim) *
       tensor.element_size();
+  const uint64_t value_head_bytes =
+      static_cast<uint64_t>(context.linear_value_head_dim) *
+      tensor.element_size();
+  const uint64_t key_component_bytes = local_key_heads * key_head_bytes;
   if (!append_conv_component(context,
                              tensor,
                              "conv_key_a",
                              context.linear_key_head_count,
                              local_key_heads,
+                             key_head_bytes,
                              /*component_offset_bytes=*/0,
                              &descriptor,
                              error) ||
-      !append_conv_component(
-          context,
-          tensor,
-          "conv_key_b",
-          context.linear_key_head_count,
-          local_key_heads,
-          static_cast<uint64_t>(local_key_heads) * bytes_per_head,
-          &descriptor,
-          error) ||
-      !append_conv_component(
-          context,
-          tensor,
-          "conv_value",
-          context.linear_value_head_count,
-          local_value_heads,
-          static_cast<uint64_t>(local_key_heads * 2) * bytes_per_head,
-          &descriptor,
-          error)) {
+      !append_conv_component(context,
+                             tensor,
+                             "conv_key_b",
+                             context.linear_key_head_count,
+                             local_key_heads,
+                             key_head_bytes,
+                             key_component_bytes,
+                             &descriptor,
+                             error) ||
+      !append_conv_component(context,
+                             tensor,
+                             "conv_value",
+                             context.linear_value_head_count,
+                             local_value_heads,
+                             value_head_bytes,
+                             2 * key_component_bytes,
+                             &descriptor,
+                             error)) {
     return false;
   }
   cache_tensor->shard_descriptor = std::move(descriptor);

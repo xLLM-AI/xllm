@@ -17,6 +17,8 @@ cc_test(
     tests_utils.cpp
   DEPS
     :config
+    :kv_cache
+    :model_cache_layout
     :mlu_layers
     :common_layers
     :block
