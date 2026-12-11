@@ -24,7 +24,7 @@ Each supported model type ships two files named after its `model_type`
   `tune(base_config: dict, context: dict) -> dict` callable that adapts the
   base config to the current machine (device count, hardware/arch).
 
-The launcher (xllm/launch_server.py) resolves this directory relative to its
-own location so the profiles are found both in the source tree and after a
-wheel install.
+The launcher (xllm/entrypoints/launch_server.py) imports these profiles
+from the xllm.auto_config package so the profiles are found both in the source
+tree and after a wheel install.
 """

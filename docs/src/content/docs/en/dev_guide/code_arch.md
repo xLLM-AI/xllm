@@ -11,7 +11,7 @@ immediate callees before exploring platform-specific implementations.
 
 | Order | Entry point | Question it answers |
 | --- | --- | --- |
-| 1 | [`xllm/xllm.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/xllm.cpp): `main()`, `run()` | How are configuration, the master, and the HTTP service connected? |
+| 1 | [`xllm/entrypoints/xllm.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/entrypoints/xllm.cpp): `main()`, `run()` | How are configuration, the master, and the HTTP service connected? |
 | 2 | [`chat_service_impl.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/api_service/chat_service_impl.cpp): `ChatServiceImpl::process_async_impl()` | How do chat messages become an internal request with an output callback? |
 | 3 | [`llm_master.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/distributed_runtime/llm_master.cpp): `LLMMaster::handle_request()`, `run()` | How does a request enter the scheduler, and what drives the scheduling loop? |
 | 4 | [`continuous_scheduler.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/scheduler/continuous_scheduler.cpp): `ContinuousSchedulerBase::step()` | How is one batch scheduled, executed, and processed? |
@@ -39,13 +39,17 @@ same basic flow; you do not need to understand them to locate the main path.
 ## Repository map
 
 This is a navigation map, not an exhaustive file listing. The C++ executable
-entry is **`xllm/xllm.cpp`**, inside the source directory.
+entry is **`xllm/entrypoints/xllm.cpp`**, inside the source directory.
 
 ```text
 .
 ├── xllm/
-│   ├── xllm.cpp                           # C++ executable entry
-│   ├── launch_server.py                   # Python launcher for xllm serve
+│   ├── __main__.py                        # python -m xllm entry
+│   ├── launch_server.py                   # Legacy Python module entry
+│   ├── entrypoints/
+│   │   ├── xllm.cpp                       # C++ executable entry
+│   │   ├── launch_server.py               # Python launcher for xllm serve
+│   │   └── spawn_worker/                  # Worker process entry
 │   ├── server/                            # HTTP server lifecycle and route registration
 │   ├── api_service/                       # Request parsing, validation, and responses
 │   ├── core/
@@ -360,8 +364,10 @@ interfaces; `scheduler/` decides what runs next; `distributed_runtime/` and
 
 ### Startup
 
-[`launch_server.py`](https://github.com/xLLM-AI/xllm/blob/main/xllm/launch_server.py)
-handles the `xllm serve` launch command. In the C++ executable,
+[`launch_server.py`](https://github.com/xLLM-AI/xllm/blob/main/xllm/entrypoints/launch_server.py)
+handles `xllm serve` and `python -m xllm serve`. The package's
+`__main__.py` and legacy `launch_server.py` delegate to this implementation.
+In the C++ executable,
 `main()` initializes configuration, then `run()` creates the master through
 [`create_master()`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/distributed_runtime/master_factory.cpp).
 For the `llm` backend, `LLMMaster` sets up the engine, scheduler, tokenizer,

@@ -79,7 +79,7 @@ cc_binary(
   NAME
     xllm
   SRCS
-    xllm.cpp
+    entrypoints/xllm.cpp
   DEPS
     :distributed_vmm_coordinator
     :worker_memory_resources

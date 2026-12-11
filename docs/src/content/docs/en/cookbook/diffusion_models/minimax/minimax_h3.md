@@ -12,11 +12,11 @@ text-to-video-and-audio (T2VA) when no image conditions are supplied.
 ## Environment
 
 Prepare the xLLM [Ascend NPU development environment](/en/hardware/ascend_npu/),
-then build from the xLLM repository root:
+then build and install from the xLLM repository root:
 
 ```bash
 git submodule update --init --recursive
-python setup.py build --device npu
+python setup.py install --device npu
 ```
 
 Before starting the service, load the Ascend environment and dependency library
@@ -66,16 +66,15 @@ from another model, or mismatched tags are not valid substitutes.
 
 ## Start the service
 
-Start on four available NPUs. Set `XLLM_BINARY` to the built xLLM executable:
+Start the installed xLLM server on four available NPUs:
 
 ```bash
 export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
 export MODEL_PATH=/path/to/MiniMax-H3
-export XLLM_BINARY=/path/to/xllm
 export OMP_NUM_THREADS=8
 export HCCL_BUFFSIZE=256
 
-python -m xllm.launch_server serve --binary-path="$XLLM_BINARY" \
+xllm serve \
   --nnodes=4 --backend=dit --model="$MODEL_PATH" --model_id=minimax-h3 \
   --tp_size=2 --sp_size=2 --cfg_size=1 --vae_size=4 \
   --text_encoder_tp_size=1 --dit_h3_task_type=fl2va \

@@ -26,7 +26,7 @@ limitations under the License.
 
 | 边界 | 源码与职责 |
 | --- | --- |
-| 启动与配置 | [`xllm.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/xllm.cpp) 初始化配置、组装运行选项并创建 master。[`DiTConfig`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/framework/config/dit_config.h) 管理 DiT 参数；[`ParallelConfig`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/framework/config/parallel_config.h) 管理并行规模。 |
+| 启动与配置 | [`xllm.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/entrypoints/xllm.cpp) 初始化配置、组装运行选项并创建 master。[`DiTConfig`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/framework/config/dit_config.h) 管理 DiT 参数；[`ParallelConfig`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/framework/config/parallel_config.h) 管理并行规模。 |
 | Master 与 engine | [`DiTMaster`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/distributed_runtime/dit_master.cpp) 连接 engine、调度器和请求处理。[`DiTEngine::init_model()`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/distributed_runtime/dit_engine.cpp) 通过已有 distributed worker manager 初始化 worker。 |
 | 组件与权重 | [`DiTModelLoader`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/framework/model_loader/dit_model_loader.cpp) 读取 `model_index.json` 和各组件配置，组件 loader 随后转移给 pipeline 加载权重。即使 pipeline 不执行某个组件，索引声明的目录也可能仍须存在。 |
 | 模型构造 | [`DiTWorkerImpl::init_model()`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/runtime/dit_worker_impl.cpp) 构建 `DiTModelContext`，调用 [`create_dit_model()`](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/model_registry.cpp)，加载权重、创建 `DiTExecutor`。Pipeline 注册决定实现；worker 可回退到配置中的 model ID。 |

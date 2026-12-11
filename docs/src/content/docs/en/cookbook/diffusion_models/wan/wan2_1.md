@@ -16,6 +16,9 @@ Install PyTorch, torch_npu, Diffusers 0.43.0, Transformers, `ftfy`, and
 image conditioning uses CLIP, and denoising uses the checkpoint's UniPC
 flow-matching configuration.
 
+Install the xLLM wheel using the [Ascend NPU environment guide](/en/hardware/ascend_npu/)
+before starting the service.
+
 ## Server configuration
 
 Use this four-device TP2/SP2 configuration once the checkpoint is available:
@@ -23,11 +26,10 @@ Use this four-device TP2/SP2 configuration once the checkpoint is available:
 ```bash
 export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
 export MODEL_PATH=/path/to/Wan2.1-I2V-14B-720P-Diffusers
-export XLLM_BINARY=/path/to/xllm
 export OMP_NUM_THREADS=8
 export HCCL_BUFFSIZE=256
 
-python -m xllm.launch_server serve --binary-path="$XLLM_BINARY" \
+xllm serve \
   --nnodes=4 --backend=dit --model="$MODEL_PATH" --model_id=wan21-i2v \
   --model_impl=python --tp_size=2 --sp_size=2 --cfg_size=1 --vae_size=1 \
   --text_encoder_tp_size=1 --max_requests_per_batch=1 \
